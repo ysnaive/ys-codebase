@@ -1,4 +1,7 @@
-"""Single-point RuntimeDispatcher implementing the 5-stage invocation pipeline across Cold/Hot and Tier 0/1."""
+"""職責邊界：五階段中樞RuntimeDispatcher，統籌冷熱路由、雙層執行、事件與靜止；零依賴daemon。
+信任等級：RPC、回呼與caller_env屬不可信邊界，驗深度、淨環境、查幀並剝跨倉權。
+並發不變量：守_bind_lock->位址序雙倉鎖與生命週期鎖序，退場限時排空。
+"""
 
 from __future__ import annotations
 
@@ -31,13 +34,22 @@ from core.execution.runtime.coordinator import (
 )
 from core.execution.runtime.gates import (
     ColdInstallerLockManager, ConfigFingerprintTracker, LifecycleReloadGate, QuiesceResumeResult,
-    SharedWorkspaceState, expand_colocated_tier1_siblings, normalize_drain_deadline, validate_stage1_gates,
+    SharedWorkspaceState, expand_colocated_tier1_siblings, normalize_drain_deadline, rt_abort_gate_for_shutdown,
+    validate_stage1_gates,
 )
-from core.execution.runtime.module_slot import LocalModuleSlotRegistry, StepContextCallbacks
+from core.execution.runtime.module_slot import (
+    LocalModuleSlotRegistry,
+    StepContextCallbacks,
+    assert_kernel_or_host_control_caller,
+    introspect_in_memory_module_tasks,
+    rt_active_slot_modules,
+)
 from core.execution.runtime.route_index import RouteIndexRegistry
 from core.execution.runtime.services import (
     InvocationCorrelationContext,
     active_invocation_correlation_scope,
+    active_step_invocation_scope,
+    resolve_active_call_tree_id,
     resolve_active_correlation,
     resolve_active_profiler,
 )
@@ -86,11 +98,13 @@ TOut = TypeVar("TOut")
 
 
 def _now_utc_and_epoch_ms() -> tuple[str, int]:
+    """無參->取UTC字串與毫秒數->回元組"""
     now_dt = datetime.now(timezone.utc)
     return (now_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), int(now_dt.timestamp() * 1000))
 
 
 def _read_observability_config_map(config_view: Optional[ConfigViewPort]) -> Optional[Mapping[str, JsonValue]]:
+    """入設定埠->讀觀測設定吞異常->回映射或None"""
     if config_view is None:
         return None
     try:
@@ -100,7 +114,11 @@ def _read_observability_config_map(config_view: Optional[ConfigViewPort]) -> Opt
     return raw if isinstance(raw, Mapping) else None
 
 
-def _resolve_slow_threshold_ms(config_view: Optional[ConfigViewPort]) -> float:
+def _resolve_slow_threshold_ms(
+    config_view: Optional[ConfigViewPort],
+    router: Optional[FlightLogRouter] = None,
+) -> float:
+    """入設定埠與可選路由器->優先取設定覆寫，否則回退路由器組態或預設慢門檻->回float"""
     obs_map = _read_observability_config_map(config_view)
     if obs_map is not None and "slow_threshold_ms" in obs_map:
         try:
@@ -109,6 +127,8 @@ def _resolve_slow_threshold_ms(config_view: Optional[ConfigViewPort]) -> float:
                 return val
         except ValueError:
             pass
+    if router is not None:
+        return router.config.slow_threshold_ms
     return FlightLogConfig().slow_threshold_ms
 
 
@@ -116,15 +136,16 @@ def _build_worker_flight_log_config(
     config_view: Optional[ConfigViewPort],
     router: Optional[FlightLogRouter],
 ) -> Optional[JsonObject]:
+    """入設定埠與路由->解碼覆寫啟用態->回字典或None"""
     obs_map = _read_observability_config_map(config_view)
     if obs_map is None and router is None:
         return None
-    base_cfg = FlightLogConfig()
+    base_cfg = router.config if router is not None else FlightLogConfig()
     if obs_map is not None:
         try:
             base_cfg = DataclassCodec.decode(FlightLogConfig, obs_map)
         except (ValueError, TypeError, KeyError, YscbError):
-            base_cfg = FlightLogConfig()
+            base_cfg = router.config if router is not None else FlightLogConfig()
     if router is not None:
         base_cfg = (
             replace(base_cfg, enabled=True, respect_sandbox=False)
@@ -135,6 +156,7 @@ def _build_worker_flight_log_config(
 
 
 def _redacted_error_detail_dict(err: Optional[ErrorDetail]) -> Optional[JsonObject]:
+    """入ErrorDetail->編碼遮罩機密->回字典或None"""
     if err is None:
         return None
     raw = DataclassCodec.encode_object(err)
@@ -143,20 +165,14 @@ def _redacted_error_detail_dict(err: Optional[ErrorDetail]) -> Optional[JsonObje
 
 
 def _collect_dispatched_task_names(primary: TaskId, invoked: Sequence[tuple[HostPath, TaskId]]) -> tuple[str, ...]:
-    seen: list[str] = []
-    for _ws, tid in invoked:
-        s_tid = str(tid)
-        if s_tid not in seen:
-            seen.append(s_tid)
+    """入主TaskId與呼叫組->主任務保序去重彙整已派發任務名（無I/O）->回字串元組"""
+    seen: list[str] = list(dict.fromkeys(str(tid) for _ws, tid in invoked))
     p_str = str(primary)
-    if not seen:
-        seen.append(p_str)
-    elif p_str not in seen:
-        seen.insert(0, p_str)
-    return tuple(seen)
+    return tuple(seen if p_str in seen else [p_str, *seen])
 
 
 def _resolve_authoritative_child_lineage(base_lin: CausalLineage, candidate: CausalLineage) -> CausalLineage:
+    """入父子血緣->驗前綴防偽造->回血緣"""
     base_hops = base_lin.scoped_hops()
     cand_hops = candidate.scoped_hops()
     if len(cand_hops) >= len(base_hops) and cand_hops[: len(base_hops)] == base_hops:
@@ -165,6 +181,7 @@ def _resolve_authoritative_child_lineage(base_lin: CausalLineage, candidate: Cau
 
 
 def _validate_in_memory_modules(raw: object) -> tuple[YscbModule, ...]:
+    """入序列->驗唯一YscbModule->回元組或拋錯"""
     if isinstance(raw, (str, bytes, bytearray, memoryview)) or not isinstance(raw, Sequence):
         raise ValueError("DispatcherHostOptions.in_memory_modules must be a Sequence of YscbModule.")
     mods = tuple(raw)
@@ -185,6 +202,7 @@ def _failed_step_result(
     coalesced: bool = False,
     fatal: Optional[bool] = None,
 ) -> StepExecutionResult[JsonValue]:
+    """入錯誤與TaskId->補來源判搶佔致命態->回結果"""
     det = err.with_fallback_task(str(task_id))
     return StepExecutionResult(
         ok=False,
@@ -197,7 +215,7 @@ def _failed_step_result(
 
 @dataclass(frozen=True, slots=True)
 class DispatcherHostOptions:
-    """Runtime host configuration keeping RuntimeDispatcher construction concise."""
+    """宿主組態，凍結slots，初化驗埠位與唯一。"""
 
     config_view: Optional[ConfigViewPort] = None
     daemon_spawner: Optional[DaemonSpawner] = None
@@ -217,6 +235,7 @@ class DispatcherHostOptions:
     profiler_ring_buffer: Optional[ProfilerRingBuffer] = None
 
     def __post_init__(self) -> None:
+        """無參->驗埠位、旗標與模組唯一->過或拋錯"""
         if self.config_view is not None:
             try:
                 m1, m2, m3 = self.config_view.get_module_value, self.config_view.fingerprint, self.config_view.reload
@@ -257,6 +276,7 @@ class DispatcherHostOptions:
         object.__setattr__(self, "in_memory_modules", _validate_in_memory_modules(self.in_memory_modules))
 @dataclass(slots=True)
 class _CoordinatedStepBundle:
+    """協調步驟容器，slots載結果診斷。"""
     step_result: StepExecutionResult[JsonValue]
     flight: Optional[StepFlight[_CoordinatedStepBundle]] = None
     imm_diagnostics: tuple[ErrorDetail, ...] = ()
@@ -268,6 +288,7 @@ class _CoordinatedStepBundle:
 
 @dataclass(frozen=True, slots=True)
 class _NestedInvokeSpec:
+    """巢狀呼叫規格，凍結slots載目標倉與權限。"""
     child_task_id: TaskId
     raw_input: JsonObject
     target_workspace: HostPath
@@ -284,6 +305,7 @@ class _NestedInvokeSpec:
 
 @dataclass(frozen=True, slots=True)
 class _ImmediateEventDispatchSpec:
+    """即時事件規格，凍結slots載嚴格旗標與期限。"""
     event_id: EventId
     raw_payload: JsonObject
     propagation: CallPropagationContext
@@ -295,7 +317,7 @@ class _ImmediateEventDispatchSpec:
 
 
 class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
-    """Single-point orchestrator executing the 5-stage pipeline across Cold/Hot and Tier 0/1."""
+    """五階段派發中樞；統籌路由、靜止閘、引擎與雙層宿主。"""
 
     def __init__(
         self,
@@ -305,6 +327,8 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         module_provider: ModuleProviderPort,
         options: DispatcherHostOptions = DispatcherHostOptions(),
     ) -> None:
+        """入倉根、快取、模組埠與選項->驗權限組裝->建構"""
+        assert_kernel_or_host_control_caller("RuntimeDispatcher")
         self._workspace_root, self._cache_dir = workspace_root, cache_dir
         self._module_provider, self._opts = module_provider, options
         self._flight_log_router: Optional[FlightLogRouter] = options.flight_log_router
@@ -352,12 +376,14 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             cold_dialect_resolver=_resolve_cold_dialect_policy,
             env_lease_acquire=options.env_lease_acquire, env_touch_used=options.env_touch_used,
             daemon_boot_id=self._daemon_boot_id, flight_log_config=init_fl_cfg,
+            cache_dir=cache_dir,
         )
         self._tier1_pool = HotWorkerPool(
             workspace_root, self._callback_bridge, lifo_stack=self._container.resource_stack,
             host_dir=options.worker_host_dir,
             daemon_boot_id=self._daemon_boot_id,
             flight_log_config=init_fl_cfg,
+            cache_dir=cache_dir,
             host_callbacks=PoolHostCallbacks(
                 on_warmup_reply=self._apply_tier1_warmup_reply,
                 on_module_crashed=self._container.record_degraded,
@@ -398,9 +424,11 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
 
     @property
     def is_daemon_host(self) -> bool:
+        """無參->取常駐旗標->回bool"""
         return self._opts.is_daemon_host
 
     def _bind_shared_coordinators(self, shared_ws: SharedWorkspaceState) -> None:
+        """入共用態->位址序雙鎖無活躍時綁協調器->回None"""
         if self._opts.is_daemon_host and shared_ws is not self._shared_ws:
             return
         ws_key = self._workspace_root.comparison_key
@@ -412,6 +440,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                         return
                     self._coordinator = self._cold_locks.bind_shared(shared_ws, self._coordinator)
                 return
+            # Why: 依鎖位址固定雙倉鎖序，防同儕互綁死鎖。
             first_g, second_g = (
                 (old_ws.guard, shared_ws.guard)
                 if id(old_ws.guard) < id(shared_ws.guard)
@@ -428,43 +457,53 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 self._coordinator = self._cold_locks.bind_shared(shared_ws, self._coordinator)
 
     def _bind_peer_dispatcher_shared_state(self, peer_dispatcher: object) -> None:
+        """入同儕->確異實例後轉綁共用態->回None"""
         if isinstance(peer_dispatcher, RuntimeDispatcher) and peer_dispatcher is not self:
             peer_dispatcher._bind_shared_coordinators(self._shared_ws)
 
     @property
     def cache_dir(self) -> HostPath:
+        """無參->取快取路徑->回HostPath"""
         return self._cache_dir
 
     @property
     def container_lifecycle(self) -> WorkerContainerLifecycle:
+        """無參->取容器狀態機->回狀態機"""
         return self._container
 
     @property
     def tier1_pool(self) -> Tier1WorkerPool:
+        """無參->取子進程池埠->回進程池埠"""
         return self._tier1_pool
 
     @property
     def reload_gate(self) -> LifecycleReloadGate:
+        """無參->取靜止重載閘->回重載閘"""
         return self._gates
 
     @property
     def coordinator(self) -> CoordinatorPort:
+        """無參->取協調器埠->回協調埠"""
         return self._coordinator
 
     @property
     def module_provider(self) -> ModuleProviderPort:
+        """無參->取模組提供埠->回模組埠"""
         return self._module_provider
 
     @property
     def active_turn_count(self) -> int:
+        """無參->查活躍回合數->回int"""
         return self._sessions.active_turn_count
 
     @property
     def flight_log_router(self) -> Optional[FlightLogRouter]:
+        """無參->取飛行日誌路由->回路由器或None"""
         return self._flight_log_router
 
     @property
     def profiler_ring_buffer(self) -> Optional[ProfilerRingBuffer]:
+        """無參->取效能環狀緩衝->回緩衝或None"""
         return self._profiler_ring_buffer
 
     def bind_daemon_observability(
@@ -474,7 +513,8 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         flight_log_router: Optional[FlightLogRouter] = None,
         profiler_ring_buffer: Optional[ProfilerRingBuffer] = None,
     ) -> None:
-        """Attach daemon boot_id, flight log router, and profiler ring buffer when constructed externally."""
+        """入啟動碼、路由與緩衝->驗權限補綁->回None"""
+        assert_kernel_or_host_control_caller("RuntimeDispatcher.bind_daemon_observability")
         require_pure_str(daemon_boot_id, "daemon_boot_id")
         if flight_log_router is not None and not isinstance(flight_log_router, FlightLogRouter):
             raise ValueError("flight_log_router must be FlightLogRouter or None.")
@@ -493,14 +533,18 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             self._sessions.update_observability(daemon_boot_id=self._daemon_boot_id, flight_log_config=fl_cfg)
 
     def drain_teardown_diagnostics(self) -> tuple[ErrorDetail, ...]:
+        """無參->排空取拆卸診斷->回元組"""
         return self._sessions.drain_teardown_diagnostics()
 
     def list_route_specs(self) -> tuple[TaskRouteSpec, ...]:
+        """無參->查有效路由->回元組"""
         return self._routes.list_route_specs()
 
     def subscribed_modules(self, event_id: EventId) -> frozenset[ModuleId]:
+        """入EventId->查訂閱模組集->回frozenset"""
         return self._routes.subscribed_modules_for_event(event_id)
     def _all_known_descriptors(self) -> list[ModuleDescriptor]:
+        """無參->合併提供者與記憶體描述子->回list"""
         descs = list(self._module_provider.list_modules())
         seen = {d.module_id for d in descs}
         for mid, mod_inst in self._in_mem_map.items():
@@ -509,32 +553,35 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                     ModuleDescriptor(
                         module_id=mid,
                         module_dir=self._workspace_root.join(MODULES_DIRNAME, mid.value),
-                        declared_tasks=tuple(bt.route_spec for bt in mod_inst.tasks()),
+                        declared_tasks=tuple(bt.route_spec for bt in introspect_in_memory_module_tasks(mid, mod_inst)),
                     )
                 )
         return descs
 
     def warmup_daemon_container(self, only_modules: Optional[frozenset[ModuleId]] = None) -> None:
-        """Warm up modules declaring eager_warmup=True across Tier 0 and Tier 1 before marking READY."""
+        """入白名單->驗權限預熱推至READY->回None"""
+        assert_kernel_or_host_control_caller("RuntimeDispatcher.warmup_daemon_container")
         if self._gates.is_globally_quiesced():
             return
         prev_base = self._container.base_state
         was_boot = prev_base in (ContainerState.UNINITIALIZED, ContainerState.BOOTING, ContainerState.WARMING)
         if was_boot:
             self._container.transition_boot_phase(ContainerState.WARMING)
+        warm_tree = resolve_active_call_tree_id() or f"warm-{uuid.uuid4().hex}"
         try:
-            descs = self._all_known_descriptors()
-            self._tier0_slots.register_descriptors([d for d in descs if d.venv_python is None])
-            self._container.warmup(dict(self._tier0_slots.warmup_modules(only_modules)))
-            if was_boot and only_modules is None:
-                self._container.transition_boot_phase(ContainerState.WARMING)
-            t1_groups: dict[str, list[ModuleDescriptor]] = {}
-            for d in descs:
-                if d.venv_python is not None:
-                    t1_groups.setdefault(tier1_group_key_for(d), []).append(d)
-            for g_descs in t1_groups.values():
-                if only_modules is None or any(d.module_id in only_modules for d in g_descs):
-                    self._tier1_pool.warmup_group(g_descs, only_modules)
+            with active_step_invocation_scope(None, warm_tree), self._gates.register_draining_exempt_turn(warm_tree):
+                descs = self._all_known_descriptors()
+                self._tier0_slots.register_descriptors([d for d in descs if d.venv_python is None])
+                self._container.warmup(dict(self._tier0_slots.warmup_modules(only_modules)))
+                if was_boot and only_modules is None:
+                    self._container.transition_boot_phase(ContainerState.WARMING)
+                t1_groups: dict[str, list[ModuleDescriptor]] = {}
+                for d in descs:
+                    if d.venv_python is not None:
+                        t1_groups.setdefault(tier1_group_key_for(d), []).append(d)
+                for g_descs in t1_groups.values():
+                    if only_modules is None or any(d.module_id in only_modules for d in g_descs):
+                        self._tier1_pool.warmup_group(g_descs, only_modules)
             if was_boot and only_modules is None:
                 self._container.transition_boot_phase(ContainerState.READY)
         except BaseException:
@@ -546,6 +593,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             raise
 
     def _apply_tier1_warmup_reply(self, eager_mods: Sequence[ModuleId], reply: WorkerWarmupReply) -> None:
+        """入模組組與回覆->記或清降級態->回None"""
         for mid in eager_mods:
             err = reply.degraded.get(str(mid))
             if err is not None:
@@ -569,6 +617,13 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         self, request: InvokeRequest, *, output_type: Optional[type[TOut]] = None,
         cancel_token: Optional[CancellationToken] = None, on_progress: Optional[Callable[[JsonObject], None]] = None,
     ) -> TaskOutcome[TOut] | TaskOutcome[JsonValue]:
+        """入請求與輸出型別->驗特權執行解碼->回結果"""
+        if (
+            bool(request.approval_scope)
+            or request.propagation.is_internal_trigger
+            or request.skip_module_init
+        ):
+            assert_kernel_or_host_control_caller("RuntimeDispatcher.invoke[privileged]")
         raw_res = self._invoke_raw(request, cancel_token=cancel_token, on_progress=on_progress)
         return decode_outcome_as(raw_res.outcome, output_type, source_task=str(request.task_id)) if output_type is not None else raw_res.outcome
 
@@ -576,9 +631,11 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         self, payload: JsonObject, cancel_token: CancellationToken, on_progress: Callable[[JsonObject], None],
         *, pre_turn_id: str = "",
     ) -> DaemonRpcInvokeReply:
-        """Decode, execute, and encode a hot DaemonRpcInvokeEnvelope preserving transitive call lineage."""
+        """入RPC載荷與權杖->驗同倉熱跑封效能樹->回回覆"""
+        assert_kernel_or_host_control_caller("RuntimeDispatcher.invoke_daemon_rpc")
         try:
             rpc_env = DataclassCodec.decode_envelope(DaemonRpcInvokeEnvelope, payload)
+            # Why: IPC入口核對倉根，拒跨倉偽造頂層RPC。
             if rpc_env.workspace_root != self._workspace_root:
                 return DaemonRpcInvokeReply(
                     ok=False, error=ErrorDetail(ErrorCode.SECURITY_GATED, f"Cross-workspace top-level RPC rejected: expected {self._workspace_root}, got {rpc_env.workspace_root}", source_task=str(rpc_env.task_id)),
@@ -623,7 +680,9 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         routing_policy: ClientRoutingPolicy = ClientRoutingPolicy.AUTO_SPAWN,
         approval_scope: frozenset[TaskId] = frozenset(), cancel_token: Optional[CancellationToken] = None,
     ) -> TaskOutcome[TOut]:
-        """Strongly typed SDK entry checking both TIn and TOut at compile time and runtime."""
+        """入TaskMetadata與輸入->編碼委派invoke->回結果"""
+        if bool(approval_scope):
+            assert_kernel_or_host_control_caller("RuntimeDispatcher.invoke_typed[privileged]")
         if not isinstance(task_meta, TaskMetadata):
             return TaskOutcome(ok=False, error=ErrorDetail(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected TaskMetadata, got {task_meta!r}"))
         try:
@@ -636,6 +695,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         )
         return self.invoke(envelope, output_type=task_meta.output_type, cancel_token=cancel_token)
     def _build_runtime_snapshot(self) -> MutableJsonObject:
+        """無參->擷容器與回合進程快照->回dict"""
         fg_cnt, bg_cnt = self._sessions.active_turn_breakdown()
         return {
             "is_daemon_host": self._opts.is_daemon_host,
@@ -664,6 +724,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         write_disk: bool,
         record_ring: bool,
     ) -> None:
+        """入請求、耗時、RSS與結果->寫緩衝與日誌->回None"""
         duration_ms = round(max(0.0, (time.perf_counter_ns() - t0_ns) / 1_000_000.0), 4)
         rss_after = read_process_rss_kb()
         out_ts, out_ms = _now_utc_and_epoch_ms()
@@ -683,7 +744,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             dispatched = (str(request.task_id),)
         exit_code = 0 if ok else 1
         err_code = err.code.value if err is not None else ""
-        attach_diag = (not ok) or (duration_ms >= _resolve_slow_threshold_ms(self._opts.config_view))
+        attach_diag = (not ok) or (duration_ms >= _resolve_slow_threshold_ms(self._opts.config_view, self._flight_log_router))
         trace_rec = ExecutionTraceRecord(
             ts_utc=out_ts,
             epoch_ms=out_ms,
@@ -737,8 +798,9 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         on_progress: Optional[Callable[[JsonObject], None]] = None, turn_guard: Optional[DeadlineGuard] = None,
         initial_timeout_ms: Optional[int] = None,
     ) -> RawInvokeResult:
+        """入請求與權杖->綁追蹤與日誌執行->回結果"""
         prop = request.propagation
-        eff_tree_id = prop.call_tree_id or uuid.uuid4().hex
+        eff_tree_id = prop.call_tree_id or resolve_active_call_tree_id() or uuid.uuid4().hex
         eff_profile_mem = request.profile_mem or prop.profile_mem
         is_top_level = (not prop.is_nested_call) and (not prop.call_stack)
         owns_flight_disk = (
@@ -829,6 +891,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         cancel_token: Optional[CancellationToken] = None,
         on_progress: Optional[Callable[[JsonObject], None]] = None, turn_guard: Optional[DeadlineGuard] = None,
     ) -> RawInvokeResult:
+        """入請求與樹碼->驗深度淨環境分流跨倉->回結果"""
         token = cancel_token or CancellationToken()
         fallback_tid = str(request.task_id)
         if token.is_cancelled:
@@ -862,14 +925,15 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         self, sanitized_req: InvokeRequest, eff_tree_id: str, fallback_tid: str, token: CancellationToken,
         on_progress: Optional[Callable[[JsonObject], None]], turn_guard: Optional[DeadlineGuard],
     ) -> RawInvokeResult:
-        eff_guard = turn_guard
-        if eff_guard is None:
+        """入請求->等解靜止過守門分流遠近->回結果"""
+        gate_guard = turn_guard
+        if gate_guard is None:
             pre_entry = self._routes.lookup(sanitized_req.task_id, ensure_ready=True)
             if pre_entry is not None and pre_entry[1].timeout_ms is not None:
-                eff_guard = DeadlineGuard.from_timeout_ms(pre_entry[1].timeout_ms, token)
+                gate_guard = DeadlineGuard.from_timeout_ms(pre_entry[1].timeout_ms, token)
         if self._opts.is_daemon_host:
             try:
-                gate_tmo = eff_guard.remaining_ms() if eff_guard is not None else None
+                gate_tmo = gate_guard.remaining_ms() if gate_guard is not None else None
                 with resolve_active_profiler().scope_relative("Runtime/QuiesceWait"):
                     self._gates.wait_for_unquiesced(sanitized_req, token, self._step_host.is_reentrant_retiring, timeout_ms=gate_tmo)
             except (TaskCancelledException, YscbError) as exc:
@@ -879,25 +943,24 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         with resolve_active_profiler().scope_relative("Runtime/Route"):
             gate_err, resolved = self._validate_stage1_gates(sanitized_req)
             if gate_err is not None and gate_err.code in (ErrorCode.TASK_NOT_FOUND, ErrorCode.MODULE_DEGRADED) and not self._opts.is_daemon_host:
-                ref_err = self._cold_locks.refresh_cold_routes(token, eff_tree_id, deadline=eff_guard.deadline if eff_guard is not None else None)
+                ref_err = self._cold_locks.refresh_cold_routes(token, eff_tree_id, deadline=gate_guard.deadline if gate_guard is not None else None)
                 if ref_err is not None:
                     return RawInvokeResult(TaskOutcome(ok=False, error=ref_err.with_fallback_task(fallback_tid)))
                 gate_err, resolved = self._validate_stage1_gates(sanitized_req)
             if gate_err is not None:
                 return RawInvokeResult(TaskOutcome(ok=False, error=gate_err.with_fallback_task(fallback_tid)))
             _mod_desc, spec = require_non_none(resolved)
-        if eff_guard is None and spec.timeout_ms is not None:
-            eff_guard = DeadlineGuard.from_timeout_ms(spec.timeout_ms, token)
         if not self._opts.is_daemon_host and not sanitized_req.propagation.is_nested_call:
-            return self._route_external_turn(sanitized_req, spec, token, on_progress, eff_guard)
+            return self._route_external_turn(sanitized_req, spec, token, on_progress, turn_guard)
         return self._run_full_turn_locally(
-            sanitized_req, spec, is_hot=self._opts.is_daemon_host, cancel_token=token, on_progress=on_progress, turn_guard=eff_guard,
+            sanitized_req, spec, is_hot=self._opts.is_daemon_host, cancel_token=token, on_progress=on_progress, turn_guard=turn_guard,
         )
 
     def _delegate_to_child_workspace(
         self, request: InvokeRequest, token: CancellationToken,
         on_progress: Optional[Callable[[JsonObject], None]], turn_guard: Optional[DeadlineGuard],
     ) -> RawInvokeResult:
+        """入跨倉請求->取子派發器執行並收診斷->回結果"""
         if self._opts.child_dispatcher_factory is None:
             err = ErrorDetail(ErrorCode.TASK_NOT_FOUND, f"No child workspace dispatcher configured for {request.workspace_root}", source_task=str(request.task_id))
             return RawInvokeResult(TaskOutcome(ok=False, error=err))
@@ -945,6 +1008,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         self, request: InvokeRequest, spec: TaskRouteSpec, token: CancellationToken,
         on_progress: Optional[Callable[[JsonObject], None]], turn_guard: Optional[DeadlineGuard],
     ) -> RawInvokeResult:
+        """入冷請求->先試RPC失敗冷跑拉常駐->回結果"""
         conn_cfg = self._opts.connection_config
         requires_hot = (
             request.routing_policy == ClientRoutingPolicy.STRICT_HOT
@@ -976,6 +1040,8 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             if auto_spawned and self._opts.daemon_spawner is not None:
                 self._opts.daemon_spawner.try_spawn_background(self._workspace_root)
     def try_quiesce_global(self, *, drain_deadline: Optional[float] = None, leased: bool = False) -> bool:
+        """入期限與租約旗標->驗權限入靜止停模->回bool"""
+        assert_kernel_or_host_control_caller("RuntimeDispatcher.try_quiesce_global")
         safe_dl = normalize_drain_deadline(drain_deadline)
         with self._gates.lifecycle_scope():
             pre_ids = self._sessions.snapshot_active_turn_and_tree_ids() if leased else frozenset()
@@ -983,7 +1049,11 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 return False
             rem_ms = 2000 if safe_dl is None else max(100, min(2000, int(max(0.0, min(10.0, safe_dl - time.monotonic())) * 1000.0)))
             all_descs = self._all_known_descriptors()
-            all_mods = frozenset(d.module_id for d in all_descs if d.module_id != CORE_MODULE_ID)
+            all_mods = (
+                frozenset(d.module_id for d in all_descs)
+                | self._tier1_pool.active_bound_modules()
+                | rt_active_slot_modules(self._tier0_slots)
+            ) - frozenset({CORE_MODULE_ID})
             try:
                 if all_mods:
                     self._sessions.record_host_teardown_diags(self._tier1_pool.stop_groups_for_modules(all_mods, all_descs, grace_ms=rem_ms, drain_in_flight=False))
@@ -1001,6 +1071,8 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 raise
 
     def quiesce_global(self, grace_ms: int = 3000) -> None:
+        """入寬限毫秒->驗權限委派靜止->回None"""
+        assert_kernel_or_host_control_caller("RuntimeDispatcher.quiesce_global")
         if isinstance(grace_ms, bool) or not isinstance(grace_ms, int) or grace_ms < 0:
             raise ValueError(f"grace_ms must be a non-negative int (not bool), got {grace_ms!r}")
         self.try_quiesce_global(drain_deadline=time.monotonic() + ms_to_safe_sec(grace_ms, min_sec=0.05), leased=False)
@@ -1008,6 +1080,8 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
     def execute_daemon_quiesce_resume(
         self, *, expected_epoch: Optional[int], check_core_mutated: Callable[[], bool], on_before_warmup: Callable[[], None],
     ) -> QuiesceResumeResult:
+        """入世代與探針->靜止閘下判交棒或恢復->回結果"""
+        assert_kernel_or_host_control_caller("RuntimeDispatcher.execute_daemon_quiesce_resume")
         if expected_epoch is not None:
             require_pure_int(expected_epoch, "expected_epoch", min_val=0)
 
@@ -1020,9 +1094,12 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         return self._gates.run_global_resume_guarded(expected_epoch, _run_resume_body)
 
     def resume_from_quiesce(self, *, on_before_warmup: Optional[Callable[[], None]] = None) -> None:
+        """入鉤子->驗權限委派核心恢復->回None"""
+        assert_kernel_or_host_control_caller("RuntimeDispatcher.resume_from_quiesce")
         self._resume_quiesce_core(on_before_warmup=on_before_warmup)
 
     def _resume_quiesce_core(self, *, on_before_warmup: Optional[Callable[[], None]]) -> None:
+        """入鉤子->持鎖卸舊模重載預熱->回None"""
         with self._gates.lifecycle_scope():
             prev_descs = self._all_known_descriptors()
             self._module_provider.reload()
@@ -1042,16 +1119,31 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                     self._sessions.sync_cold_slots_on_reload(re_warm, self._all_known_descriptors())
                 )
                 self._container.clear_degraded()
-                self._routes.rebuild()
-                if self._opts.is_daemon_host:
-                    self.warmup_daemon_container()
+                res_tree = resolve_active_call_tree_id() or f"resume-{uuid.uuid4().hex}"
+                with active_step_invocation_scope(None, res_tree), self._gates.register_draining_exempt_turn(res_tree):
+                    self._routes.rebuild()
+                    if self._opts.is_daemon_host:
+                        self.warmup_daemon_container()
 
     def reload_config_and_contributes(self, *, changed_paths: Sequence[str] = (), emit_event: bool = True) -> bool:
+        """入路徑與旗標->重載設定清孤兒發事件->回bool"""
+        assert_kernel_or_host_control_caller("RuntimeDispatcher.reload_config_and_contributes")
         with self._gates.lifecycle_scope():
             changed = self._cfg_tracker.reload_always()
             self._module_provider.reload()
+            fresh_descs = self._all_known_descriptors()
+            live_mids = {d.module_id for d in fresh_descs} | set(self._in_mem_map.keys()) | {CORE_MODULE_ID}
+            orphan_mods = (self._tier1_pool.active_bound_modules() | rt_active_slot_modules(self._tier0_slots)) - live_mids
+            if orphan_mods:
+                self._tier1_pool.bump_groups_epoch(orphan_mods, fresh_descs)
+                self._sessions.record_host_teardown_diags(
+                    self._tier1_pool.stop_groups_for_modules(orphan_mods, fresh_descs, grace_ms=1000, drain_in_flight=True)
+                )
+                self._sessions.record_host_teardown_diags(
+                    self._tier0_slots.unload_modules(orphan_mods, drain_in_flight=True, grace_sec=1.0)
+                )
             self._sessions.record_host_teardown_diags(
-                self._sessions.sync_cold_slots_on_reload(frozenset(), self._all_known_descriptors())
+                self._sessions.sync_cold_slots_on_reload(orphan_mods, fresh_descs)
             )
             self._routes.rebuild()
         st = self._container.state
@@ -1061,10 +1153,17 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         return changed
 
     def reload_affected_modules(self, modules: frozenset[ModuleId], grace_ms: int = 2000) -> None:
+        """入模組集與毫秒->閘門排空後重載預熱->回None"""
+        assert_kernel_or_host_control_caller("RuntimeDispatcher.reload_affected_modules")
         with self._gates.lifecycle_scope():
             all_descs = self._all_known_descriptors()
             reload_all = (not bool(modules)) or (CORE_MODULE_ID in modules)
-            base_mods = (modules - frozenset({CORE_MODULE_ID})) if not reload_all else frozenset(d.module_id for d in all_descs if d.module_id != CORE_MODULE_ID)
+            active_runtime_mods = self._tier1_pool.active_bound_modules() | rt_active_slot_modules(self._tier0_slots)
+            base_mods = (
+                (modules - frozenset({CORE_MODULE_ID}))
+                if not reload_all
+                else ((frozenset(d.module_id for d in all_descs) | active_runtime_mods) - frozenset({CORE_MODULE_ID}))
+            )
             gated_mods = base_mods if reload_all else expand_colocated_tier1_siblings(base_mods, all_descs)
             with self._gates.module_reload_scope(reload_all, gated_mods):
                 self._tier1_pool.bump_groups_epoch(gated_mods, all_descs)
@@ -1074,9 +1173,19 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 self._cfg_tracker.reload_always()
                 self._module_provider.reload()
                 fresh_descs = self._all_known_descriptors()
+                live_after = {d.module_id for d in fresh_descs} | set(self._in_mem_map.keys()) | {CORE_MODULE_ID}
+                post_orphans = (self._tier1_pool.active_bound_modules() | rt_active_slot_modules(self._tier0_slots)) - live_after
+                if post_orphans:
+                    self._tier1_pool.bump_groups_epoch(post_orphans, fresh_descs)
+                    self._sessions.record_host_teardown_diags(
+                        self._tier1_pool.stop_groups_for_modules(post_orphans, fresh_descs, grace_ms=grace_ms, drain_in_flight=True)
+                    )
+                    self._sessions.record_host_teardown_diags(
+                        self._tier0_slots.unload_modules(post_orphans, drain_in_flight=True, grace_sec=grace_s)
+                    )
                 self._sessions.record_host_teardown_diags(
                     self._sessions.sync_cold_slots_on_reload(
-                        base_mods,
+                        base_mods | post_orphans,
                         fresh_descs,
                         grace_sec=grace_s,
                         evict_all=reload_all,
@@ -1093,6 +1202,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
     def emit_background_event(
         self, event_id: EventId, raw_payload: JsonObject, *, ordering: EventOrdering = EventOrdering.UNORDERED,
     ) -> TurnExecutionReport:
+        """入EventId與載荷->建背景回合派發寫追蹤->回報告"""
         tid, caller_tok, turn_cg = uuid.uuid4().hex, CancellationToken(), SharedCancelGroup()
         detach_bg = turn_cg.try_add_participant(caller_tok)
         if self._opts.is_daemon_host:
@@ -1173,7 +1283,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                     else None
                 )
                 ev_ok = report_out is not None and ev_err is None and report_out.primary_result.ok
-                ev_diag = (not ev_ok) or (ev_dur_ms >= _resolve_slow_threshold_ms(self._opts.config_view))
+                ev_diag = (not ev_ok) or (ev_dur_ms >= _resolve_slow_threshold_ms(self._opts.config_view, self._flight_log_router))
                 ev_trace = ExecutionTraceRecord(
                     ts_utc=out_ts,
                     epoch_ms=out_ms,
@@ -1220,11 +1330,15 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                     )
                     router.record_perf(ev_trace)
     def cancel_all_active_turns(self, reason: str = "Forced shutdown") -> None:
+        """入原因->驗權限強排空取消回合->回None"""
+        assert_kernel_or_host_control_caller("RuntimeDispatcher.cancel_all_active_turns")
         require_pure_str(reason, "reason")
         self._force_drain.set()
+        rt_abort_gate_for_shutdown(self._gates)
         self._sessions.cancel_all(reason)
 
     def _wait_in_flight_drain(self, grace_ms: int) -> int:
+        """入毫秒->輪詢等活躍與閘門歸零->回int"""
         now0 = time.monotonic()
         deadline = now0 + ms_to_safe_sec(grace_ms)
         while True:
@@ -1236,9 +1350,12 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         return min(MAX_TIMEOUT_MS, max(100, int((deadline - time.monotonic()) * 1000)))
 
     def shutdown(self, grace_ms: int = 3000) -> tuple[ErrorDetail, ...]:
+        """入毫秒->驗權限排空停池卸模->回診斷元組"""
+        assert_kernel_or_host_control_caller("RuntimeDispatcher.shutdown")
         if isinstance(grace_ms, bool) or not isinstance(grace_ms, int) or grace_ms < 0:
             raise ValueError(f"grace_ms must be a non-negative int (not bool), got {grace_ms!r}")
         safe_grace_ms = min(max(0, grace_ms), MAX_TIMEOUT_MS)
+        rt_abort_gate_for_shutdown(self._gates)
         pre_diags: list[ErrorDetail] = list(self.drain_teardown_diagnostics())
         container_diags: tuple[ErrorDetail, ...] = ()
         pool_diags: tuple[ErrorDetail, ...] = ()
@@ -1255,10 +1372,17 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         return (*pre_diags, *container_diags, *pool_diags, *slot_diags)
 
     def run_primary_step(self, request: InvokeRequest, turn: TurnScope) -> StepExecutionResult[JsonValue]:
+        """入請求與回合->跑主步驟驗致命門閂->回結果"""
         tagged = replace(request, caller_env=sanitize_caller_env(request.caller_env), propagation=replace(request.propagation, turn_id=turn.turn_id))
-        return self._execute_single_step_with_coordination(request=tagged, turn=turn)
+        res = self._execute_single_step_with_coordination(request=tagged, turn=turn)
+        latched = self._sessions.get_latched_fatal_error(turn)
+        if latched is not None and not res.fatal_abort_turn:
+            turn.event_queue.clear()
+            return StepExecutionResult(ok=False, error=latched.with_fallback_task(str(request.task_id)), fatal_abort_turn=True)
+        return res
 
     def run_event_step(self, batch: EventBatchEnvelope, turn: TurnScope) -> Sequence[StepExecutionResult[JsonValue]]:
+        """入批次與回合->篩訂閱者逐一跑步驟->回序列"""
         results: list[StepExecutionResult[JsonValue]] = []
         session = self._sessions.get_or_bind_turn_session(turn)
         with resolve_active_profiler().scope_relative("Runtime/EventDrain", batch.event_id.value):
@@ -1273,12 +1397,17 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 step_res = self._run_matched_event_subscriber(m.desc, m.spec, batch.event_id, filtered, sub_lineage, session)
                 if step_res is None:
                     continue
+                latched_ev = self._sessions.get_latched_fatal_error(turn)
+                if latched_ev is not None and not step_res.fatal_abort_turn:
+                    turn.event_queue.clear()
+                    step_res = StepExecutionResult(ok=False, error=latched_ev.with_fallback_task(str(m.spec.task_id)), fatal_abort_turn=True)
                 results.append(step_res)
                 if step_res.fatal_abort_turn:
                     break
         return results
 
     def finalize_turn_events(self, turn: TurnScope, *, abort_only: bool = False) -> Optional[ErrorDetail]:
+        """入回合與旗標->履行協定空收尾->回None"""
         _ = (turn, abort_only)
         return None
 
@@ -1288,6 +1417,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         filtered: Sequence[JsonObject], wait_tok: CancellationToken,
         ctx_cancel: Optional[CancellationToken], guard: DeadlineGuard,
     ) -> tuple[Optional[ErrorDetail], bool, InvokeRequest]:
+        """入描述子、規格與事件->解靜止映射批次->回元組"""
         req = InvokeRequest(
             task_id=spec.task_id, raw_input={}, workspace_root=self._workspace_root, caller_cwd=self._workspace_root,
             priority=prio,
@@ -1325,6 +1455,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         self, desc: ModuleDescriptor, spec: TaskRouteSpec, event_id: EventId,
         filtered: Sequence[JsonObject], sub_lineage: CausalLineage, session: ActiveTurnSession,
     ) -> Optional[StepExecutionResult[JsonValue]]:
+        """入描述子與事件->併期限映射跑步驟->回結果"""
         turn = session.scope
         step_ctree = (session.root_call_tree_id if session.inherit_call_tree else "") or uuid.uuid4().hex
         spec_dl = (time.monotonic() + ms_to_safe_sec(spec.timeout_ms)) if spec.timeout_ms is not None else None
@@ -1340,6 +1471,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             return None
         return self._execute_single_step_with_coordination(request=mapped_req, turn=turn, parent_prio=session.prio_handle, parent_deadline=spec_dl)
     def _handle_worker_callback(self, env: WorkerCallbackEnvelope, peer_cancel_token: CancellationToken) -> WorkerCallbackReply:
+        """入信封與權杖->驗父存活還原追蹤分派->回回覆"""
         step_bind = self._sessions.lookup_active_step(env.context_meta.step_run_id)
         if step_bind is None:
             if env.callback == WorkerCallbackKind.EMIT_IMM:
@@ -1371,6 +1503,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
     def _on_worker_emit_imm(
         self, env: WorkerCallbackEnvelope, step_bind: ActiveStepBinding, turn: Optional[TurnScope], peer_cancel_token: CancellationToken,
     ) -> WorkerCallbackReply:
+        """入信封與綁定->推血緣派即時事件閂致命錯->回回覆"""
         if turn is None or env.event_id is None:
             return WorkerCallbackReply(ok=False, error=ErrorDetail(ErrorCode.TASK_CANCELLED, "Parent step is no longer active for emit_imm"))
         cb_cancel, detach_cb = CancellationToken.combine(step_bind.cancel_token, peer_cancel_token)
@@ -1392,7 +1525,9 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             )
             return WorkerCallbackReply(ok=True)
         except YscbError as exc:
-            return WorkerCallbackReply(ok=False, error=exc.detail)
+            if is_fatal_error_code(exc.detail.code):
+                self._sessions.latch_fatal_turn_error(turn, exc.detail.with_fallback_task(str(emit_tid) if emit_tid is not None else ""))
+            return WorkerCallbackReply(ok=False, error=exc.detail, fatal_abort_turn=is_fatal_error_code(exc.detail.code))
         except (Exception, SystemExit, GeneratorExit) as exc:
             return WorkerCallbackReply(ok=False, error=ErrorDetail(ErrorCode.BUSINESS_FAILURE, safe_exception_summary(exc), source_task=str(emit_tid) if emit_tid is not None else None))
         finally:
@@ -1401,6 +1536,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
     def _on_worker_invoke_task(
         self, env: WorkerCallbackEnvelope, step_bind: ActiveStepBinding, turn: Optional[TurnScope], peer_cancel_token: CancellationToken,
     ) -> WorkerCallbackReply:
+        """入信封與綁定->驗血緣剝跨倉權跑巢狀->回回覆"""
         if turn is None:
             return WorkerCallbackReply(
                 ok=False,
@@ -1422,8 +1558,8 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             eff_lineage = _resolve_authoritative_child_lineage(auth_prop.lineage, env.lineage)
             nested_spec = _NestedInvokeSpec(
                 child_task_id=env.task_id, raw_input=env.raw_input, target_workspace=target_ws,
-                caller_cwd=env.context_meta.caller_cwd, caller_env=sanitize_caller_env(env.context_meta.caller_env),
-                routing_policy=r_pol, priority=parent_ph.current, approval_scope=step_bind.approval_scope,
+                caller_cwd=(target_ws if target_ws != self._workspace_root else env.context_meta.caller_cwd), caller_env=sanitize_caller_env(env.context_meta.caller_env),
+                routing_policy=r_pol, priority=parent_ph.current, approval_scope=(frozenset() if target_ws != self._workspace_root else step_bind.approval_scope),
                 allow_conditional=step_bind.allow_conditional, propagation=replace(auth_prop, lineage=eff_lineage),
                 parent_prio=parent_ph, step_deadline=step_bind.current_deadline(),
             )
@@ -1434,6 +1570,8 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 coalesced=nested_out.coalesced, executed_hot=nested_out.executed_hot, fatal_abort_turn=False,
             )
         except YscbError as exc:
+            if is_fatal_error_code(exc.detail.code):
+                self._sessions.latch_fatal_turn_error(turn, exc.detail)
             return WorkerCallbackReply(ok=False, error=exc.detail, executed_hot=self._opts.is_daemon_host, fatal_abort_turn=is_fatal_error_code(exc.detail.code))
         except (Exception, SystemExit, GeneratorExit) as exc:
             err = ErrorDetail(ErrorCode.BUSINESS_FAILURE, safe_exception_summary(exc), source_task=str(env.task_id))
@@ -1442,6 +1580,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             detach_cb()
 
     def _cold_bootstrap_hook(self) -> None:
+        """無參->持鎖清降級重載設定與路由->回None"""
         with self._gates.lifecycle_scope():
             self._container.clear_degraded()
             self._cfg_tracker.reload_if_changed()
@@ -1449,9 +1588,11 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             self._routes.rebuild()
 
     def _draining_or_stopped_message(self) -> str:
+        """無參->依常駐身分組排空停止訊息->回str"""
         return "Hot container is draining or stopped." if self._opts.is_daemon_host else "RuntimeDispatcher is draining or stopped."
 
     def _is_draining_or_stopped_for(self, prop: CallPropagationContext) -> bool:
+        """入傳播上下文->判已停止或未准入排空->回bool"""
         c_state = self._container.state
         if c_state == ContainerState.STOPPED:
             return True
@@ -1463,6 +1604,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
     def _validate_stage1_gates(
         self, request: InvokeRequest, *, in_cold_turn: bool = False,
     ) -> tuple[Optional[ErrorDetail], Optional[tuple[ModuleDescriptor, TaskRouteSpec]]]:
+        """入請求與冷旗標->驗排空靜止與守門->回元組"""
         blocked_lifecycle = self._is_draining_or_stopped_for(request.propagation)
         found = self._routes.lookup(request.task_id, ensure_ready=(not blocked_lifecycle))
         mod_id = found[0].module_id if found is not None else request.task_id.module_id
@@ -1479,11 +1621,12 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         )
 
     def _try_remote_daemon_call(
-        self, request: InvokeRequest, spec: TaskRouteSpec, cancel_token: CancellationToken,
+        self, request: InvokeRequest, _spec: TaskRouteSpec, cancel_token: CancellationToken,
         on_progress: Optional[Callable[[JsonObject], None]], turn_guard: Optional[DeadlineGuard],
     ) -> Optional[RawInvokeResult]:
+        """入請求與權杖->呼常駐RPC併效能樹->回結果或None"""
         try:
-            eff_req_tmo = turn_guard.remaining_ms(spec.timeout_ms) if turn_guard is not None else spec.timeout_ms
+            eff_req_tmo = turn_guard.remaining_ms() if turn_guard is not None else None
             client_owns_flight = bool(
                 request.external_flight_owner
                 or (self._flight_log_router is not None and self._flight_log_router.enabled)
@@ -1517,6 +1660,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         self, request: InvokeRequest, spec: TaskRouteSpec, *, is_hot: bool,
         cancel_token: CancellationToken, on_progress: Optional[Callable[[JsonObject], None]], turn_guard: Optional[DeadlineGuard],
     ) -> RawInvokeResult:
+        """入請求與冷熱旗標->建會話經冷鎖或引擎->回結果"""
         raw_prop = request.propagation
         was_admitted = self._sessions.has_admitted_session(raw_prop) or self._gates.has_admitted_rpc_turn(raw_prop.turn_id or "")
         tid, prop = self._sessions.ensure_fresh_turn_id(replace(raw_prop, turn_id=raw_prop.turn_id or uuid.uuid4().hex))
@@ -1545,7 +1689,13 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         session = ActiveTurnSession(
             scope=turn_scope, caller_cancel=cancel_token, prio_handle=PriorityHandle(tagged_req.priority),
             on_progress=on_progress, root_call_tree_id=prop.call_tree_id or tid, primary_task_id=str(tagged_req.task_id),
-            inherit_call_tree=bool(prop.call_stack), turn_deadline=turn_guard.deadline if turn_guard is not None else None,
+            inherit_call_tree=bool(
+                prop.call_stack
+                or resolve_active_call_tree_id()
+                or self._gates.is_draining_exempt_tree(prop.call_tree_id)
+                or self._tier0_slots.is_lifecycle_owner_tree(prop.call_tree_id)
+            ),
+            turn_deadline=turn_guard.deadline if turn_guard is not None else None,
             effective_deadline=deadline, hot_workspaces=prop.hot_workspaces, cold_shared_workspaces=cold_shared,
         )
         try:
@@ -1571,6 +1721,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         self, *, request: InvokeRequest, turn: TurnScope, parent_step_cancel: Optional[CancellationToken] = None,
         parent_prio: Optional[PriorityHandle] = None, parent_deadline: Optional[float] = None,
     ) -> StepExecutionResult[JsonValue]:
+        """入請求與回合->過守門分流直派或協調->回結果"""
         sess = self._sessions.get_or_bind_turn_session(turn)
         self._sessions.record_session_invoked_frame(sess, (request.workspace_root, request.task_id))
         prop = request.propagation
@@ -1626,6 +1777,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
     def _dispatch_parallel_step_safe(
         self, step_env: StepExecutionEnv, ph: PriorityHandle, step_cancel: CancellationToken,
     ) -> StepExecutionResult[JsonValue]:
+        """入環境與權杖->無鎖直派冷端等守門->回結果"""
         try:
             res, guard_ev = self._step_host.dispatch_to_host(step_env, ph, step_cancel, self._build_tier0_callbacks)
             if guard_ev is not None and not guard_ev.is_set() and step_env.turn.kind == TurnKind.COLD:
@@ -1634,6 +1786,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         except (TaskCancelledException, YscbError) as exc:
             return _failed_step_result(exc.detail, step_env.spec.task_id, fatal=False)
     def _build_tier0_callbacks(self, env: StepExecutionEnv, priority_getter: PriorityHandle) -> StepContextCallbacks:
+        """入環境與優先級柄->建事件巢狀進度回呼->回回呼組"""
         step_req, turn = env.step_req, env.turn
         prop = step_req.propagation
         ctree = prop.call_tree_id or turn.turn_id
@@ -1650,9 +1803,9 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 turn,
                 _NestedInvokeSpec(
                     child_task_id=c_tid, raw_input=encoded_in, target_workspace=t_ws or self._workspace_root,
-                    caller_cwd=step_req.caller_cwd, caller_env=dict(step_req.caller_env),
+                    caller_cwd=(t_ws if (t_ws is not None and t_ws != self._workspace_root) else step_req.caller_cwd), caller_env=dict(step_req.caller_env),
                     routing_policy=r_pol or default_nested_routing_policy(bool(t_ws and t_ws != self._workspace_root), step_req.routing_policy),
-                    priority=priority_getter(), approval_scope=step_req.approval_scope, allow_conditional=step_req.allow_conditional,
+                    priority=priority_getter(), approval_scope=(frozenset() if (t_ws is not None and t_ws != self._workspace_root) else step_req.approval_scope), allow_conditional=step_req.allow_conditional,
                     propagation=replace(prop, call_tree_id=ctree), parent_prio=priority_getter, step_deadline=env.current_guard().deadline,
                 ),
                 env.step_cancel,
@@ -1664,6 +1817,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         self, env: StepExecutionEnv, prio_handle: PriorityHandle, eff_cancel: CancellationToken,
         flight: Optional[StepFlight[_CoordinatedStepBundle]],
     ) -> _CoordinatedStepBundle:
+        """入環境與單飛->複驗重載退場直派或單飛->回包"""
         group_descs = self._routes.collect_group_descriptors(env.desc) if env.desc.venv_python is not None else (env.desc,)
         prop = env.step_req.propagation
         ctree = prop.call_tree_id or env.turn.turn_id
@@ -1672,10 +1826,14 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             self._gates.is_step_blocked_by_reload(parent_req, self._step_host.is_reentrant_retiring)
             or self._gates.current_epoch(env.desc.module_id) != env.reload_epoch
         ):
-            return _CoordinatedStepBundle(StepExecutionResult(ok=False), retry_group_busy=True)
+            if flight is not None:
+                flight.seal()
+            return _CoordinatedStepBundle(StepExecutionResult(ok=False), flight=flight, retry_group_busy=True)
         bypass_rel = self._gates.is_request_reload_exempt(parent_req, self._step_host.is_reentrant_retiring)
         if self._tier1_pool.needs_retiring_drain_for_turn(group_descs, env.turn.turn_id, ctree, bypass_rel):
-            return _CoordinatedStepBundle(StepExecutionResult(ok=False), retry_group_busy=True)
+            if flight is not None:
+                flight.seal()
+            return _CoordinatedStepBundle(StepExecutionResult(ok=False), flight=flight, retry_group_busy=True)
         if flight is None:
             try:
                 res, guard_ev = self._step_host.dispatch_to_host(env, prio_handle, eff_cancel, self._build_tier0_callbacks, forbid_retiring_wait=True)
@@ -1688,6 +1846,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         self, env: StepExecutionEnv, prio_handle: PriorityHandle, eff_cancel: CancellationToken,
         flight: StepFlight[_CoordinatedStepBundle],
     ) -> _CoordinatedStepBundle:
+        """入環境與單飛->建中立會話跑步驟收事->回包"""
         flight_tid = flight.flight_id
         step_exec_cancel, unreg_flight_cancel = CancellationToken.combine(eff_cancel)
         flight_scope = TurnScope(turn_id=flight_tid, kind=env.turn.kind, cancel_token=step_exec_cancel)
@@ -1700,8 +1859,8 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         )
         neutral_prop = CallPropagationContext(
             turn_id=flight_tid, call_tree_id=flight_tid, call_stack=((env.step_req.workspace_root, env.spec.task_id),),
+            lineage=env.step_req.propagation.lineage, profile_mem=bool(env.step_req.profile_mem or env.step_req.propagation.profile_mem),
             is_nested_call=False, from_hot_container=self._opts.is_daemon_host, hot_workspaces=hot_ws, cold_shared_workspaces=cold_ws,
-            profile_mem=env.step_req.propagation.profile_mem,
         )
         exec_env = replace(
             env, turn=flight_scope, step_req=replace(env.step_req, propagation=neutral_prop), on_progress=flight.broadcast_progress,
@@ -1712,6 +1871,9 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             with self._sessions.managed_session(flight_sess):
                 try:
                     res, guard_ev = self._step_host.dispatch_to_host(exec_env, prio_handle, step_exec_cancel, self._build_tier0_callbacks, forbid_retiring_wait=True)
+                    latched_fl = self._sessions.get_latched_fatal_error(flight_scope)
+                    if latched_fl is not None and not res.fatal_abort_turn:
+                        res = StepExecutionResult(ok=False, error=latched_fl.with_fallback_task(str(env.spec.task_id)), fatal_abort_turn=True)
                     nested_ev = self._sessions.drain_session_nested_events(flight_sess)
                     if not res.fatal_abort_turn and nested_ev:
                         res = replace(res, committed_events=(*nested_ev, *res.committed_events))
@@ -1733,6 +1895,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         self, flight_id: str, turn_kind: TurnKind, prio_handle: PriorityHandle,
         seed_events: tuple[RawEventRecord, ...], drain_cancel: CancellationToken, deadline_fn: Callable[[], Optional[float]],
     ) -> TurnExecutionReport:
+        """入單飛碼與事件->豁免回合跑後置排空->回報告"""
         tid = f"{flight_id}_step5"
         scope = TurnScope(turn_id=tid, kind=turn_kind, cancel_token=drain_cancel)
         hot_ws = frozenset({self._workspace_root}) if self._opts.is_daemon_host else frozenset()
@@ -1746,6 +1909,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
     def _recheck_hot_step_before_coord(
         self, env: StepExecutionEnv, ext_prio: PriorityHandle,
     ) -> tuple[StepExecutionEnv, Optional[StepExecutionResult[JsonValue]]]:
+        """入環境與優先級->重驗世代轉平行則直派->回元組"""
         prop = env.step_req.propagation
         parent_req = replace(env.step_req, propagation=replace(prop, call_stack=prop.call_stack[:-1]))
         env.step_cancel.raise_if_cancelled()
@@ -1764,12 +1928,13 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
     def _finalize_coalesce_post_step(
         self, env: StepExecutionEnv, bundle: _CoordinatedStepBundle, coord: CoordinatedExecution[_CoordinatedStepBundle],
     ) -> StepExecutionResult[JsonValue]:
+        """入環境與結果包->跑或等後置排空併診斷->回結果"""
         flight = require_non_none(bundle.flight)
         try:
             if bundle.step_result.fatal_abort_turn or not bundle.step_result.committed_events:
                 return replace(bundle.step_result, coalesced=coord.is_follower)
             sess = self._sessions.get_or_bind_turn_session(env.turn)
-            eff_dl = sess.effective_deadline if sess.effective_deadline is not None else sess.current_turn_deadline()
+            eff_dl = sess.current_turn_deadline()
             rem_sec = max(0.0, eff_dl - time.monotonic()) if eff_dl is not None else None
             seed_events = bundle.step_result.committed_events
             try:
@@ -1780,6 +1945,12 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                     ),
                 )
             except (TaskCancelledException, YscbError) as exc:
+                if not bundle.step_result.ok and exc.detail.code in (
+                    ErrorCode.TASK_CANCELLED,
+                    ErrorCode.TASK_PREEMPTED,
+                    ErrorCode.TASK_TIMEOUT,
+                ):
+                    return replace(bundle.step_result, committed_events=(), coalesced=coord.is_follower)
                 return _failed_step_result(exc.detail, env.spec.task_id, coalesced=coord.is_follower, fatal=False)
             if isinstance(post_raw, TurnExecutionReport):
                 for diag in post_raw.event_diagnostics:
@@ -1792,6 +1963,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             flight.detach_post_step(coord.caller_slot_id)
 
     def _coordinate_and_dispatch_step(self, env: StepExecutionEnv, ext_prio: PriorityHandle) -> StepExecutionResult[JsonValue]:
+        """入環境與優先級->退場重試取鎖與排空->回結果"""
         _ = require_non_none(env.spec.resource_key)
         prop = env.step_req.propagation
         allow_coalesce = (env.turn.kind != TurnKind.COLD) and not prop.is_nested_call and not prop.call_stack[:-1] and not prop.in_event_chain
@@ -1838,6 +2010,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         self, env: StepExecutionEnv, group_descs: Sequence[ModuleDescriptor],
         allow_coalesce: bool, equiv_key: Optional[str], ext_prio: PriorityHandle,
     ) -> tuple[CoordinatedExecution[_CoordinatedStepBundle], str]:
+        """入環境與群組->等就緒算鍵交協調器->回元組"""
         prop = env.step_req.propagation
         ctree = prop.call_tree_id or env.turn.turn_id
         parent_req = replace(env.step_req, propagation=replace(prop, call_stack=prop.call_stack[:-1]))
@@ -1855,12 +2028,14 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             self._step_host.compute_isolated_equiv_key(parent_req, EquivCallContext(env.turn, ctree, False, env.step_cancel, bypass_rel, cur_guard))
             if need_equiv else f"{env.spec.task_id}:direct"
         )
+        turn_dl = self._sessions.get_or_bind_turn_session(env.turn).current_turn_deadline()
         acq_spec = ResourceAcquireSpec(
             resource_key=env.spec.resource_key, mode=env.spec.concurrency_mode, equiv_key=eff_eq,
             priority=env.step_req.priority, turn_id=env.turn.turn_id, call_stack=prop.call_stack,
             cancel_token=env.step_cancel, turn_cancel_token=env.turn.cancel_token,
             timeout_ms=cur_guard.remaining_ms(env.spec.timeout_ms), external_priority_handle=ext_prio,
             allow_step_coalesce=eff_allow, call_tree_id=ctree, in_event_chain=prop.in_event_chain, on_progress=env.on_progress,
+            turn_deadline=turn_dl,
         )
         coord = self._coordinator.execute(
             acq_spec, lambda ph, tok, fl: self._run_locked_leader_step(env, ph, tok, fl), extract_release_guard=lambda b: b.release_guard,
@@ -1869,6 +2044,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
     def _invoke_nested_within_turn(
         self, turn: Optional[TurnScope], spec: _NestedInvokeSpec, cancel_token: CancellationToken,
     ) -> TaskOutcome[JsonValue]:
+        """入回合與巢狀規格->剝跨倉權分流路由步驟->回結果"""
         is_cross_ws, prop = spec.target_workspace != self._workspace_root, spec.propagation
         eff_tid = turn.turn_id if turn is not None else (prop.turn_id or "")
         ext_route = (
@@ -1903,6 +2079,8 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             raw_res = self._invoke_raw(nested_req, cancel_token=cancel_token, turn_guard=DeadlineGuard(cancel_token=cancel_token, deadline=spec.step_deadline))
             out = raw_res.outcome
             if not out.ok and out.error is not None and is_fatal_error_code(out.error.code):
+                if turn is not None:
+                    self._sessions.latch_fatal_turn_error(turn, out.error)
                 out.error.raise_as_exception()
             return out
         found = self._routes.lookup(nested_req.task_id, ensure_ready=True)
@@ -1924,13 +2102,15 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                     ),
                     deadline=spec.step_deadline,
                 )
+        if step_res.fatal_abort_turn and step_res.error is not None:
+            self._sessions.latch_fatal_turn_error(turn, step_res.error)
+            step_res.error.raise_as_exception()
         if not step_res.fatal_abort_turn and step_res.committed_events:
             self._sessions.record_nested_committed_events(turn, step_res.committed_events)
-        if step_res.fatal_abort_turn and step_res.error is not None:
-            step_res.error.raise_as_exception()
         return TaskOutcome(ok=step_res.ok, value=step_res.outcome, error=step_res.error, coalesced=step_res.coalesced, executed_hot=self._opts.is_daemon_host)
 
     def _dispatch_immediate_event(self, spec: _ImmediateEventDispatchSpec, turn: TurnScope) -> None:
+        """入即時規格與回合->有序逐一跑訂閱者->回None"""
         if spec.parent_step_cancel is not None:
             spec.parent_step_cancel.raise_if_cancelled()
         sess = self._sessions.get_or_bind_turn_session(turn)
@@ -1946,6 +2126,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 self._run_single_immediate_subscriber(m.desc, m.spec, spec, filtered, eff_ph, sess)
 
     def _fail_or_record_imm_subscriber(self, spec: _ImmediateEventDispatchSpec, turn: TurnScope, sub_task_id: TaskId, err: ErrorDetail) -> None:
+        """入規格與錯誤->嚴格直拋或濾搶佔記診斷->回None"""
         det = err.with_fallback_task(str(sub_task_id))
         if spec.strict:
             det.raise_as_exception()
@@ -1959,6 +2140,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         self, desc: ModuleDescriptor, route_spec: TaskRouteSpec, spec: _ImmediateEventDispatchSpec,
         filtered: tuple[JsonObject, ...], eff_ph: PriorityHandle, sess: ActiveTurnSession,
     ) -> None:
+        """入描述子與即時規格->映射協調跑傳錯與事->回None"""
         turn, prop = sess.scope, spec.propagation
         eff_ctree = prop.call_tree_id or turn.turn_id
         eff_tok = spec.parent_step_cancel or turn.cancel_token
@@ -1977,6 +2159,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             request=mapped_req, turn=turn, parent_step_cancel=spec.parent_step_cancel, parent_prio=eff_ph, parent_deadline=spec.step_deadline,
         )
         if sub_res.fatal_abort_turn and sub_res.error is not None:
+            self._sessions.latch_fatal_turn_error(turn, sub_res.error)
             sub_res.error.raise_as_exception()
         if spec.parent_step_cancel is not None and spec.parent_step_cancel.is_cancelled:
             spec.parent_step_cancel.raise_if_cancelled()

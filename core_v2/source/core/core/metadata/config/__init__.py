@@ -1,4 +1,7 @@
-"""Domain 3.1: Module manifest 2.0, 2x2 configuration matrix, DeepInfiller, and smart SnapshotVault."""
+"""職責：metadata.config 門面，1:1 匯出 config.md 19 項符號，隱藏 cfg_*。
+信任：純重匯出層，驗證由各子模組入口把關。
+並發與 I/O：靜態綁定，無鎖、零 I/O。
+"""
 
 from core.metadata.config.infill import DeepInfiller
 from core.metadata.config.manifest import (
@@ -15,6 +18,8 @@ from core.metadata.config.matrix import (
     ConfigStore,
     HostConfig,
     InstalledModuleRecord,
+    extract_json_schema_defaults,
+    has_regex_redos_risk,
     parse_locale_chain_tokens,
 )
 from core.metadata.config.snapshot import SnapshotMeta, SnapshotRetentionPolicy, SnapshotVault
@@ -31,6 +36,8 @@ __all__ = (
     "SnapshotMeta",
     "SnapshotRetentionPolicy",
     "SnapshotVault",
+    "extract_json_schema_defaults",
+    "has_regex_redos_risk",
     "lookup_compiled_module_root_default_tasks",
     "lookup_compiled_module_surface_meta",
     "parse_locale_chain_tokens",

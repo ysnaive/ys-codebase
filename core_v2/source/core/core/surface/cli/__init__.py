@@ -1,4 +1,7 @@
-"""Domain 6.2: Zero-import static CLI router, 5-layer CallerMode, 4x3 security gate, and 1.x HelpRenderer."""
+"""職責:CLI路由/審批/Help/main門面
+信任:子模組驗argv/env/JSON
+並發:匯入零I/O
+"""
 
 from core.surface.cli.approval import (
     ApprovalTokenStore,

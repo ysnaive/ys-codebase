@@ -3,7 +3,7 @@
 > **狀態**：`Active Architecture Constitution`
 > **工作區位置**：`./core_v2/`（潔淨室隔離重構空間）
 > **目標範疇**：`core 2.0` 六大正交功能域微內核（內化原 `server` 與 `file-space`）、`dev 2.0` 工具鏈，以及全生態系模組強型別 OOP 遷移
-> **最後更新**：`2026-11-26`
+> **最後更新**：`2026-12-11`
 
 ## 1. 核心願景與重構動機 (Vision & Motivation)
 
@@ -27,7 +27,7 @@
 
 ## 3. `Core 2.0` 六大正交功能域與跨分類解耦鐵律 (Orthogonal Domains & DAG)
 
-內核依高內聚變更軸線劃分為 **6 大完全正交功能域（共 17 個內核套件與自舉組裝層）**。為杜絕「雞生蛋」反向耦合，全內核強制執行三大跨分類解耦鐵律（已納入 `Gate 0` AST 匯入白名單與 10 階段物理拔除測試）：
+內核依高內聚變更軸線劃分為 **6 大完全正交功能域（共 17 個內核套件與自舉組裝層）**。為杜絕「雞生蛋」反向耦合，全內核強制執行三大跨分類解耦鐵律（已納入 `Gate 0` AST 匯入白名單與 15 階段物理拔除測試）：
 
 1. **`filesystem` 純機制化（嚴禁匯入 `metadata`）**：`metadata` 僅使用底層物理 `filesystem.fs` 讀取 JSON 並產出純值物件（`MountRule`、`SpaceSpec`）；`vfs` 與 `space` 僅接收建構子顯式傳入的值物件，完全不感知設定檔與擴充檔來源。
 2. **`packaging` 純離線引擎化（嚴禁匯入 `execution`）**：`packaging`（`env` + `installer`）僅執行純靜態磁碟解包、校驗與 `.venv` 建置，不認識 `Task`、`Event` 或 `Daemon`；「通知線上 Daemon `quiesce` 讓位 $\rightarrow$ 發移除前事件 $\rightarrow$ 呼叫 `installer` $\rightarrow$ 發重載事件」之動態編排，統一收斂於上層內建系統管理 `Task`。
@@ -108,9 +108,9 @@ Domain 1: 基礎底座域 (foundation/)  [codec | observability | profiler | pro
 │   └── dev/                  # dev.md (Prototype Draft)
 ├── yscb.py                   # 2.0 超薄自舉啟動器（僅保留 init / self-update 自舉豁免，餘 100% 交棒 surface.cli）
 ├── verify_execution_live.py  # 9 大實測套件總調度入口（gate0 ~ rc_e2e + unplug）
-├── tests/                    # 分域契約、CLI/自舉 E2E、10 階段物理拔除與 RC-01~RC-08 多進程壓測套件
+├── tests/                    # 分域契約、CLI/自舉 E2E、15 階段物理拔除與 RC-01~RC-08 多進程壓測套件
 ├── source/                   # 2.0 模組唯一真理源碼區（100% OOP + Strict Typing）
-│   ├── core/                 # Wave 1.1 + 1.2（已完成並雙平台驗收）：六大功能域微內核（94 檔 / 67,932 LOC） + 真實元資料
+│   ├── core/                 # Wave 1.1 + 1.2（已雙平台全綠封版）：六大功能域微內核（94 檔 / 86,406 LOC） + 真實元資料
 │   ├── dev/                  # Wave 1.3（下一階段）：OOP/強型別/跨分類匯入紅線靜態守門器、打包索引編譯器與跨平台沙盒
 │   ├── vscode-support/       # Wave 2：Tier 0 IDE 路徑與 Contributes JSON Schema 投影模組
 │   ├── agents-workflow/      # Wave 2：Tier 0 多代理研發工作流、模板編譯與計畫管理模組
@@ -129,7 +129,11 @@ Domain 1: 基礎底座域 (foundation/)  [codec | observability | profiler | pro
 
 | 波段 | 目標範疇 | 核心交付內容與架構任務 | 出場驗收門檻 (Exit Gate) |
 | :--- | :--- | :--- | :--- |
-| **Wave 1：<br>內核與工具鏈地基** | `core 2.0` (6 大功能域)<br>`core_v2/yscb.py`<br>`dev 2.0` | 1. **已完成 Wave 1.1 精簡收斂基線與 `surface.sdk` 初版門面**：完成 `Domain 5 (execution)` 5 階段精簡版、`Domain 1 (foundation)` 基礎子集、`Domain 2.fs` 與分域驗證套件基線（完整版基線封存於 `archive/core-v2-maximalist` Tag）。<br>2. **已完成 Wave 1.2 全內核實作、止血收斂、原生可觀測性、雙層 SDK 重構與下游基建高優先回補**：完成 6 大功能域（94 檔 / `67,932 LOC`）與純標準庫 `core_v2/yscb.py`（`3,386 LOC`）；落地 ImTK 風格 `foundation/profiler.py`、3+1 全 JSONL 運行日誌、`--profile`/`--profile-mem`、全核心 `safe_realpath`、20ms 雙條件 Racy-Clean `core_sig_cache`、下游模組 **53+38 雙層 SDK 門面**（`core.surface.sdk` 含 `secret_field` / `core.surface.sdk.advanced`）、`@on_migrate` 跳過新版 `on_init()` 與 `.storage.local` 交易回滾、Tier 0/1 熱 Worker 內呈現與防 CI 假綠、`ConfigStore` `0o600`/`0o700` 與全量 Secret 脫敏（無 `--reveal` 且排除 `.snapshots/`）、`ctx.run_process` 雙向 `stdin` + 無損 `bytes` + 工具鏈環境白名單、一等 `ctx.spaces.{list,status,files,diff,resolve_uri,match_spaces}` 與零樣板模組自動探索；18 份 Active Living Specs 100% 通過 `Gate 0` 雙向校驗，Linux 標準/`-O` 雙模全 9 套件與 Windows 11 `-O` 全變更範疇 8 大套件 + `RC-01`~`04` 全綠（`0 ResourceWarning`）並經 3 輪唯讀盲審獲 `REVIEW_STATUS: PASSED`。<br>3. **待推進 Wave 1.3 (`dev 2.0`)**：拍板 `dev/dev.md` 開放議題，實作 `dev build` 靜態索引打包器、`dev check 2.0` 與跨平台模組測試沙盒（含本地單元測試工作台 `TestBench`）。 | • `core 2.0` 與 `core_v2/yscb.py` 已達成：`0 Any` 洩漏、`0 ResourceWarning`、10 階段物理拔除零反向耦合、18 份活規格 1:1 對齊、Linux + Windows 11 雙平台驗收通過。<br>• 待 `dev 2.0` 落地後完成 Wave 1 全閉環。 |
+| **Wave 1：<br>內核與工具鏈地基** | `core 2.0` (6 大功能域)<br>`core_v2/yscb.py`<br>`dev 2.0` | 1. **已完成 Wave 1.1 精簡收斂基線與 `surface.sdk` 初版門面**：完成 `Domain 5 (execution)` 5 階段精簡版、`Domain 1 (foundation)` 基礎子集、`Domain 2.fs` 與分域驗證套件基線（完整版基線封存於 `archive/core-v2-maximalist` Tag）。<br>2. **已完成 Wave 1.2 全內核實作、預封版多輪審計修復、Agent-First 標註精簡與本地／跨平台複核收斂**：完成 6 大功能域（94 檔 / `86,406 LOC`）與純標準庫 `core_v2/yscb.py`（`4,627 LOC`）；涵蓋 ImTK 階層剖析器、3+1 全 JSONL 運行日誌、**53+38 雙層 SDK 門面**、`@on_migrate` 交易回滾、熱 Worker 呈現、Secret 憑證安全閉環、受管子行程雙向 I/O、下游 5 大 DX 窄門解鎖、線性 $O(|P|\cdot|S|)$ Glob 與未錨定 ReDoS 靜態守門、單模組 `mod_<id>` 預設群組與潔淨室自足 `Gate 0`；18 份 Active Living Specs 100% 通過雙向校驗與 15 階段物理拔除驗證（Linux Python 3.12 `-B`/`-O -B` 雙模與 Windows 11 `-O -B` 實機全 9 套件 100% 全綠）。<br>3. **待推進 Wave 1.3 (`dev 2.0`)**：拍板 `dev/dev.md` 開放議題，實作 `dev build` 靜態索引打包器、`dev check 2.0` 與跨平台模組測試沙盒（含本地單元測試工作台 `TestBench`）。 | • `core 2.0` 與 `core_v2/yscb.py` 已達成：`0 Any` 洩漏、`0 ResourceWarning`、`0 SyntaxWarning`、15 階段物理拔除零反向耦合、18 份活規格 1:1 對齊與 Linux/Windows 雙平台全綠。<br>• 待 `dev 2.0` 落地後完成 Wave 1 全閉環。 |
 | **Wave 2：<br>Tier 0 輕模組移植** | `vscode-support`<br>`agents-workflow`<br>`gdrive-support` | 1. 保留既有模板/技能資產、投影邏輯與三方同步帳本演算法。<br>2. 將所有外部與背景能力全面收斂為 `Task[TIn, TOut]`，拔除自管背景執行緒、`hook.*.py` 與裸字串路徑。 | • Tier 0 全模組 0 `.venv` 秒速運行。<br>• 工作流產物編譯與 Google Drive 離線沙盒同步 100% 通過契約測試。 |
 | **Wave 3：<br>Tier 1 雙引擎削殼** | `ast`<br>`knowledge-db` | 1. 刪除舊版自管 `.bin.gz` 快取、`.kdb_index.lock`、前景 JIT 修補、自管前景活動旗標與動態 `pip`。<br>2. 以 `space -> ast -> kdb` 事件鏈重構更新流，`kdb index` 透過 SDK 調用上游更新並核對世代水位，無變更天然短路。 | • 下游業務模組 0 自管鎖、代碼大幅精簡。<br>• 連續大量改檔背景索引期間，前景查詢恆定毫秒級秒回且零世代撕裂。 |
 | **Wave 4：<br>宿主原子切換與退役** | 根目錄切換至 `2.0.0.0` | 1. 完成本機 Windows 與雲端 Linux VM 全套實機端到端驗收與組態平滑遷移驗證。<br>2. 將 `./core_v2` 扶正為正式主幹，退役 `1.x` 舊源碼及獨立的 `server`、`file-space` 模組（收斂為 7 大模組）。 | • 全倉 7 大模組 100% 運行於 `Core 2.0` 基座，正式發布 `2.0.0.0`。 |
+
+### 封版前全量深度審計修復、Agent-First 標註精簡與本地複核收斂（`2026-12-04`～`2026-12-11`）
+
+- 完成遠端預封版系列計畫（`2026_12_01_1238` `sub_01`～`sub_06`、`2026_12_04_1640`、`2026_12_05_1120`、`2026_12_05_1738`）並於本地計畫 `2026_12_11_0528_core_v2_local_audit_remediation` 根治 Python 3.12 `SyntaxWarning`、熱恢復 `is_trusted_core_filename` 高延遲、`remove()` 跨模組連坐、`mod_` 大小寫前綴繞過、`restore` 誤發 `MODULE_REMOVING`、非 UTF-8 唯讀守門、擁有者穿隧 Fail-Closed、`ensure_env` 排他目錄鎖、`.tmp_prev_*` 唯一副本保護、Tier 0 槽位 ABA、靜默吞錯清理、`test_gate0.py` 潔淨室去耦合及 Windows 11 跨平台實機與 3 路盲審發現之全部 16 項跨平台實質缺陷（`TODO-35`、`TODO-36` 前置契約已凍結，待 Wave 1.3 `dev 2.0` 雙端閉環）。

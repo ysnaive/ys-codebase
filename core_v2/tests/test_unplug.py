@@ -14,7 +14,18 @@ from tests import CORE_SRC_ROOT
 from tests._harness import check, log
 
 _WALK_PACKAGES_PREAMBLE: Final[str] = """
-import importlib, pkgutil
+import gc, importlib, pkgutil, sys, warnings
+warnings.simplefilter("error", ResourceWarning)
+_UNPLUG_RW = []
+_ORIG_UNRAISABLE = sys.unraisablehook
+def _trap_unraisable(args):
+    is_rw = isinstance(args.exc_value, ResourceWarning) or (
+        isinstance(args.exc_type, type) and issubclass(args.exc_type, ResourceWarning)
+    )
+    if is_rw:
+        _UNPLUG_RW.append(repr(args.exc_value))
+    _ORIG_UNRAISABLE(args)
+sys.unraisablehook = _trap_unraisable
 import core
 
 def _verify_unplugged_walk(banned_prefixes, required_packages):
@@ -606,8 +617,168 @@ with tempfile.TemporaryDirectory() as td:
 sys.stdout.write(json.dumps({"stage": "foundation_only", "ok": True}))
 """
 
+_PROBE_STAGE_WITHOUT_BOOTSTRAP: Final[str] = _WALK_PACKAGES_PREAMBLE + """
+import json
+from core.surface.cli import CallerMode, detect_caller_environment, extract_global_flags
+_verify_unplugged_walk(
+    ("core.surface.bootstrap",),
+    ("core.surface.cli", "core.surface.sdk", "core.surface.sdk.advanced", "core.execution.daemon", "core.execution.runtime"),
+)
+gf = extract_global_flags(["--json", "echo", "ping"])
+env_info = detect_caller_environment(env={"CI": "true"})
+if not gf.json_output or gf.remaining_args != ("echo", "ping") or env_info.mode != CallerMode.CI_PIPELINE:
+    raise SystemExit(f"CLI without bootstrap behavioral probe failed: {(gf, env_info)}")
+sys.stdout.write(json.dumps({"stage": "without_bootstrap", "ok": True}))
+"""
+
+_PROBE_STAGE_WITHOUT_CLI: Final[str] = _WALK_PACKAGES_PREAMBLE + """
+import json, tempfile
+from pathlib import Path
+from core.foundation import ModuleId
+from core.surface.sdk import HostPath, Module, ModuleEnv, TaskContext, task
+_verify_unplugged_walk(
+    ("core.surface.bootstrap", "core.surface.cli"),
+    ("core.surface.sdk", "core.surface.sdk.advanced", "core.execution.daemon", "core.execution.runtime"),
+)
+class _ProbeMod(Module):
+    id = "probe"
+
+    @task("hello")
+    def hello(self, ctx: TaskContext) -> str:
+        _ = ctx
+        return "hi:sdk"
+mod_inst = _ProbeMod()
+if mod_inst.id != "probe":
+    raise SystemExit("SDK without CLI behavioral probe failed")
+with tempfile.TemporaryDirectory() as td:
+    ws_dir = Path(td) / "ws"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    with ModuleEnv(HostPath(ws_dir)) as env:
+        env.vfs.write_text("storage.local://@/probe.txt", "ok")
+        if env.vfs.read_text("storage.local://@/probe.txt") != "ok":
+            raise SystemExit("ModuleEnv standalone VFS roundtrip failed")
+sys.stdout.write(json.dumps({"stage": "without_cli", "ok": True}))
+"""
+
+_PROBE_STAGE_WITHOUT_DAEMON: Final[str] = _WALK_PACKAGES_PREAMBLE + """
+import json, tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from core.foundation import HostPath, ModuleId, TaskId
+from core.execution.rpc import DaemonConnectionConfig
+from core.execution.runtime import (
+    ClientRoutingPolicy,
+    DispatcherHostOptions,
+    InvokeRequest,
+    ModuleProviderPort,
+    RuntimeDispatcher,
+    Task,
+    TaskContext,
+    TaskMetadata,
+    YscbModule,
+)
+_verify_unplugged_walk(
+    ("core.surface", "core.execution.daemon"),
+    ("core.execution.runtime", "core.execution.rpc", "core.execution.lifecycle", "core.execution.event"),
+)
+@dataclass(frozen=True, slots=True)
+class _In:
+    x: int = 3
+@dataclass(frozen=True, slots=True)
+class _Out:
+    y: int
+class _T(Task[_In, _Out]):
+    @property
+    def metadata(self) -> TaskMetadata[_In, _Out]:
+        return TaskMetadata(task_id=TaskId("solo.double"), input_type=_In, output_type=_Out)
+    def run(self, req: _In, ctx: TaskContext) -> _Out:
+        _ = ctx
+        return _Out(y=req.x * 2)
+class _M(YscbModule):
+    @property
+    def module_id(self) -> ModuleId:
+        return ModuleId("solo")
+    def tasks(self):
+        return (_T(),)
+class _P(ModuleProviderPort):
+    def list_modules(self):
+        return ()
+    def get_module(self, module_id: ModuleId):
+        _ = module_id
+        return None
+    def reload(self) -> None:
+        return None
+with tempfile.TemporaryDirectory() as td:
+    ws = HostPath(Path(td) / ".yscb")
+    ws.path.mkdir(parents=True, exist_ok=True)
+    disp = RuntimeDispatcher(
+        workspace_root=ws,
+        cache_dir=HostPath(ws.path / ".cache"),
+        module_provider=_P(),
+        options=DispatcherHostOptions(
+            connection_config=DaemonConnectionConfig(enabled=False, auto_spawn=False),
+            in_memory_modules=(_M(),),
+        ),
+    )
+    try:
+        r = disp.invoke(
+            InvokeRequest(task_id=TaskId("solo.double"), raw_input={"x": 7}, workspace_root=ws, caller_cwd=ws, routing_policy=ClientRoutingPolicy.FORCE_COLD),
+            output_type=_Out,
+        )
+        if not r.ok or r.value is None or r.value.y != 14:
+            raise SystemExit(f"Runtime without daemon probe failed: {r}")
+    finally:
+        disp.shutdown()
+sys.stdout.write(json.dumps({"stage": "without_daemon", "ok": True}))
+"""
+
+_PROBE_STAGE_WITHOUT_RUNTIME: Final[str] = _WALK_PACKAGES_PREAMBLE + """
+import json
+from core.execution.rpc import FrameKind, RpcFrame, bind_loopback_ephemeral
+_verify_unplugged_walk(
+    ("core.surface", "core.execution.daemon", "core.execution.runtime"),
+    ("core.execution.rpc", "core.execution.lifecycle", "core.execution.event"),
+)
+frame = RpcFrame(kind=FrameKind.PING, stream_id=1, payload={"seq": 1})
+with bind_loopback_ephemeral() as sock:
+    port = sock.getsockname()[1]
+if frame.kind != FrameKind.PING or frame.payload.get("seq") != 1 or port <= 0:
+    raise SystemExit(f"RPC without runtime behavioral probe failed: {(frame, port)}")
+sys.stdout.write(json.dumps({"stage": "without_runtime", "ok": True}))
+"""
+
+_PROBE_STAGE_WITHOUT_RPC: Final[str] = _WALK_PACKAGES_PREAMBLE + """
+import json
+from dataclasses import dataclass
+from core.foundation import EventId
+from core.execution.event import DoubleBufferedEventQueue, EventMetadata
+from core.execution.lifecycle import LifoResourceStack
+_verify_unplugged_walk(
+    ("core.surface", "core.execution.daemon", "core.execution.runtime", "core.execution.rpc"),
+    ("core.execution.lifecycle", "core.execution.event"),
+)
+@dataclass(frozen=True, slots=True)
+class _Ev:
+    v: int
+closed = []
+stack = LifoResourceStack()
+stack.push_closeable("c1", lambda: closed.append(1))
+stack.push_closeable("c2", lambda: closed.append(2))
+diags = stack.close_all_lifo()
+bus = DoubleBufferedEventQueue()
+meta = EventMetadata(event_id=EventId("demo.tick"), payload_type=_Ev)
+if diags or closed != [2, 1] or bus is None or meta.event_id != EventId("demo.tick"):
+    raise SystemExit(f"Lifecycle/Event without RPC behavioral probe failed: {(diags, closed)}")
+sys.stdout.write(json.dumps({"stage": "without_rpc", "ok": True}))
+"""
+
 _UNPLUG_SEQUENCE: Final[tuple[tuple[str, tuple[str, ...], str], ...]] = (
+    ("Domain 6.bootstrap (core/surface/bootstrap)", ("surface", "bootstrap"), _PROBE_STAGE_WITHOUT_BOOTSTRAP),
+    ("Domain 6.cli (core/surface/cli)", ("surface", "cli"), _PROBE_STAGE_WITHOUT_CLI),
     ("Domain 6 (core/surface)", ("surface",), _PROBE_STAGE_WITHOUT_SURFACE),
+    ("Domain 5.daemon (core/execution/daemon)", ("execution", "daemon"), _PROBE_STAGE_WITHOUT_DAEMON),
+    ("Domain 5.runtime (core/execution/runtime)", ("execution", "runtime"), _PROBE_STAGE_WITHOUT_RUNTIME),
+    ("Domain 5.rpc (core/execution/rpc)", ("execution", "rpc"), _PROBE_STAGE_WITHOUT_RPC),
     ("Domain 5 (core/execution)", ("execution",), _PROBE_STAGE_WITHOUT_EXECUTION),
     ("Domain 4.installer (core/packaging/installer)", ("packaging", "installer"), _PROBE_STAGE_WITHOUT_INSTALLER),
     ("Domain 4 (core/packaging)", ("packaging",), _PROBE_STAGE_WITHOUT_PACKAGING),
@@ -630,6 +801,7 @@ def _build_isolated_unplug_env(isolated_src_root: Path) -> dict[str, str]:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONWARNINGS"] = "error::ResourceWarning"
     return env
 
 
@@ -638,7 +810,8 @@ def _run_unplug_probe(isolated_src_root: Path, stage_label: str, code: str) -> N
     cmd: list[str] = [sys.executable, "-X", "utf8", "-B", "-W", "error::ResourceWarning"]
     if sys.flags.optimize > 0:
         cmd.append("-" + ("O" * sys.flags.optimize))
-    cmd.extend(["-c", code])
+    full_code = code + "\ngc.collect(); gc.collect()\nif _UNPLUG_RW:\n    raise SystemExit(f'Leaked ResourceWarning: {_UNPLUG_RW}')\n"
+    cmd.extend(["-c", full_code])
     cp = subprocess.run(
         cmd,
         cwd=str(isolated_src_root),
@@ -654,6 +827,10 @@ def _run_unplug_probe(isolated_src_root: Path, stage_label: str, code: str) -> N
     check(
         cp.returncode == 0,
         f"Unplug stage '{stage_label}' failed (rc={cp.returncode}): stdout={cp.stdout!r} stderr={cp.stderr!r}",
+    )
+    check(
+        "ResourceWarning" not in cp.stderr and "Exception ignored" not in cp.stderr,
+        f"Unplug stage '{stage_label}' emitted stderr resource warning: {cp.stderr!r}",
     )
     doc = json.loads(cp.stdout.strip())
     check(isinstance(doc, dict) and doc.get("ok") is True, f"Unexpected unplug probe output for '{stage_label}': {doc}")
@@ -689,7 +866,7 @@ def run_unplug_suite(tmp_root: Path) -> None:
         remaining_entries == ["foundation"],
         f"Expected only ['foundation'] left after full unplug chain, got {remaining_entries}",
     )
-    log("[UNPLUG] All 10 top-down domain unplug stages passed with zero reverse coupling.")
+    log("[UNPLUG] All 15 top-down domain unplug stages passed with zero reverse coupling.")
 
 
 __all__ = ("run_unplug_suite",)

@@ -1,4 +1,8 @@
-"""Domain 2.2: Capability-masked semantic virtual filesystem, mount routing, and dual-layer readonly guard."""
+"""VFS 子套件公開匯出門面。
+職責邊界: 匯出 VfsCapabilities、UriMountTable、ReadonlyPolicy、VfsEchoGuard 與 ScopedVfs/VfsHub; 不做解析或 I/O，隱藏內部鉤子。
+信任等級: 公開匯入邊界; 參數不變量由各子模組與 foundation 值物件把關。
+並發與跨平台: 純靜態匯出與不可變 __all__，無單例、無鎖且無 I/O。
+"""
 
 from core.filesystem.vfs.capabilities import VfsCapabilities, VfsStat
 from core.filesystem.vfs.echo import VfsEchoGuard

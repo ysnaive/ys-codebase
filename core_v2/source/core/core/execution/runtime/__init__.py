@@ -1,4 +1,7 @@
-"""Public execution runtime contracts, host configuration, worker snapshots, and single-point dispatcher."""
+"""職責：匯出執行期契約與派發器；無實作。
+信任：由凍結值物件驗。
+並發：純匯出零逆向匯入。
+"""
 
 from core.execution.runtime.contracts import (
     CONFIG_CHANGED_EVENT,
@@ -84,6 +87,8 @@ from core.execution.runtime.module_slot import (
     LocalStepExecutionSpec,
     ProtectedModuleLoader,
     StepContextCallbacks,
+    assert_kernel_or_host_control_caller,
+    assert_privileged_host_surface_allowed,
 )
 from core.execution.runtime.services import (
     build_default_module_services,
@@ -93,6 +98,7 @@ from core.execution.runtime.services import (
     resolve_active_module_services,
 )
 from core.execution.runtime.wire import (
+    DaemonRpcInvokeEnvelope,
     DaemonRpcInvokeReply,
     WorkerBootstrapConfig,
     WorkerEquivReply,
@@ -116,6 +122,7 @@ __all__ = (
     "CoordinatedExecution",
     "CoordinatorPort",
     "DEFAULT_CACHE_DIRNAME",
+    "DaemonRpcInvokeEnvelope",
     "DaemonRpcInvokeReply",
     "DaemonSpawner",
     "DispatchMode",
@@ -185,6 +192,8 @@ __all__ = (
     "WorkerStepReply",
     "YscbModule",
     "YscbModuleConvertible",
+    "assert_kernel_or_host_control_caller",
+    "assert_privileged_host_surface_allowed",
     "build_default_module_services",
     "build_workspace_module_services_factory",
     "decode_outcome_as",

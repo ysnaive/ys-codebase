@@ -1,9 +1,12 @@
-"""Top-level Composition Root (WorkspaceKernelFactory, WorkspaceKernel, and ModuleProviderAdapter) uniting Domains 1-6."""
+"""職責邊界：跨六域組裝根，串接組態、VFS、空間、venv、套件引擎、派發器與Daemon；無Task或CLI解析。
+信任等級：HostPath已驗；磁碟JSON、Tier1輸出與RPC不可信，防穿透驗Codec。
+並發與I/O：鎖序_installer/_space_sync/child->_reload_lock（持鎖禁I/O）；三層檔鎖無環，Win附CREATE_NO_WINDOW。
+"""
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass, field
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 import hashlib
 import inspect
 import json
@@ -15,7 +18,7 @@ import sys
 import threading
 import time
 from types import MappingProxyType
-from typing import Callable, Final, Iterable, Iterator, Mapping, Optional, Sequence
+from typing import Callable, ClassVar, Final, Iterable, Iterator, Mapping, Optional, Sequence, TypeVar, overload
 import uuid
 import weakref
 
@@ -29,8 +32,16 @@ from core.execution.daemon import (
     WorkspaceDaemon,
     query_daemon_control,
 )
-from core.execution.lifecycle import ContainerState
+from core.execution.event import EventBatchEnvelope, EventOrdering
+from core.execution.lifecycle import (
+    ContainerState,
+    StepExecutionResult,
+    TurnExecutionReport,
+    TurnScope,
+    WorkerContainerLifecycle,
+)
 from core.execution.rpc import (
+    DAEMON_ENDPOINT_FILENAME,
     DAEMON_SUBDIR,
     DaemonConnectionConfig,
     FrameKind,
@@ -44,7 +55,9 @@ from core.execution.runtime import (
     ClientRoutingPolicy,
     ConfigViewPort,
     DEFAULT_CACHE_DIRNAME,
+    DaemonRpcInvokeEnvelope,
     DaemonRpcInvokeReply,
+    DispatchMode,
     DispatcherHostOptions,
     ExecutionPriority,
     InvokeRequest,
@@ -53,14 +66,22 @@ from core.execution.runtime import (
     ModuleDescriptor,
     ModuleProviderPort,
     ModuleRuntimeServices,
+    CoordinatorPort,
+    LifecycleReloadGate,
     ProtectedModuleLoader,
+    QuiesceResumeResult,
     RuntimeDispatcher,
+    SelfMutationScope,
+    TaskMetadata,
     TaskOutcome,
     TaskRouteSpec,
+    Tier1WorkerPool,
     YscbModule,
     build_workspace_module_services_factory,
     resolve_active_call_tree_id,
+    assert_privileged_host_surface_allowed,
     resolve_active_caller_module,
+    sanitize_caller_env,
 )
 from core.filesystem.fs import (
     FileLock,
@@ -82,6 +103,7 @@ from core.filesystem.space import (
 )
 from core.filesystem.storage import ModuleDatabase
 from core.filesystem.vfs import (
+    AccessPolicy,
     KernelVfs,
     MountRule,
     ReadonlyPolicy,
@@ -97,6 +119,7 @@ from core.foundation import (
     DataclassCodec,
     ErrorCode,
     ErrorDetail,
+    EventId,
     FlightLogConfig,
     FlightLogRouter,
     HostPath,
@@ -104,11 +127,14 @@ from core.foundation import (
     JsonObject,
     JsonValue,
     LocaleCatalog,
+    MAX_USER_JSON_DEPTH,
     ModuleId,
     NullProfiler,
     Profiler,
     ProfilerNodeSnapshot,
+    decode_profiler_snapshot,
     ProfilerRingBuffer,
+    SchemaExporter,
     SemanticUri,
     TEST_SANDBOX_ENV_KEY,
     TaskId,
@@ -122,10 +148,13 @@ from core.foundation import (
     require_non_none,
     require_pure_bool,
     require_pure_int,
+    safe_exception_summary,
     safe_real_to_float,
     strict_parse_json_object,
+    validate_relative_segment,
+    validate_wire_json_object,
 )
-from core.metadata.config import ConfigStore, ModuleManifest, SnapshotVault
+from core.metadata.config import ConfigStore, ModuleManifest, SnapshotVault, extract_json_schema_defaults
 from core.metadata.contributes import (
     AggregatedContributes,
     ContributesAggregator,
@@ -134,6 +163,7 @@ from core.metadata.contributes import (
     ResolvedProjectRoot,
     bind_locale_getter_dialect,
     bind_locale_getter_owner,
+    compile_extension_points,
     core_builtin_extension_points,
     discover_installed_manifests_map,
     extract_parsed_space_contributions,
@@ -143,8 +173,10 @@ from core.metadata.contributes import (
     is_control_plane_reserved_path,
     is_permitted_contributed_mount_root,
     load_workspace_locale_catalog,
+    lookup_compiled_module_contracts,
     probe_workspace_host_dir,
     register_managed_child_dispatcher,
+    register_sdk_core_modules_binder,
     register_sdk_core_post_call_hook,
     resolve_sdk_core_dispatcher_binder,
     resolve_workspace_project_root,
@@ -165,9 +197,9 @@ from core.surface.bootstrap.system_module import (
     DaemonStartInput,
     SystemKernelPort,
     SystemResultView,
-    bind_system_kernel,
-    lookup_active_system_kernel,
-    unbind_system_kernel,
+    _bind_system_kernel_internal,
+    _lookup_active_system_kernel_internal,
+    _unbind_system_kernel_internal,
 )
 from core.surface.cli import (
     CLI_DEFAULT_PROVIDER_URL,
@@ -190,6 +222,7 @@ DEFAULT_SELF_UPDATE_URL: Final[str] = CLI_DEFAULT_SELF_UPDATE_URL
 
 @dataclass(frozen=True, slots=True)
 class _SpaceNotifyRpcEnvelope:
+    """空間異動凍結RPC信封"""
     task_id: TaskId
     raw_input: JsonObject
     workspace_root: HostPath
@@ -211,7 +244,8 @@ _TIER1_COMPILE_INDEX_SNIPPET: Final[str] = (
     "_proto_out = os.fdopen(_proto_fd, 'w', encoding='utf-8', closefd=True)\n"
     "try:\n"
     "    from core.execution.runtime import ModuleDescriptor, ProtectedModuleLoader\n"
-    "    from core.foundation import DataclassCodec, HostPath, guard_standard_streams\n"
+    "    from core.foundation import DataclassCodec, HostPath, SchemaExporter, guard_standard_streams\n"
+    "    from core.metadata.contributes import compile_extension_points, lookup_compiled_module_contracts\n"
     "    from core.surface.cli import ModuleTasksIndex, compile_tasks_index\n"
     "    ws = HostPath(sys.argv[1])\n"
     "    desc = DataclassCodec.decode(ModuleDescriptor, json.loads(sys.argv[2]))\n"
@@ -223,7 +257,10 @@ _TIER1_COMPILE_INDEX_SNIPPET: Final[str] = (
     "            idx = compile_tasks_index(art.instance)\n"
     "            if not idx.description and mf_desc:\n"
     "                idx = ModuleTasksIndex(module_id=idx.module_id, module_aliases=idx.module_aliases, description=mf_desc, tasks=idx.tasks)\n"
-    "            _payload = json.dumps({'ok': True, 'index': idx.to_json_dict()}, ensure_ascii=False)\n"
+    "            m_cfg, m_eps = lookup_compiled_module_contracts(art.instance)\n"
+    "            cfg_sc = SchemaExporter.export(m_cfg, title=f'{desc.module_id.value}Config') if m_cfg is not None else None\n"
+    "            ext_sc = compile_extension_points(desc.module_id, m_eps).points_schema if m_eps else None\n"
+    "            _payload = json.dumps({'ok': True, 'index': idx.to_json_dict(), 'config_schema': cfg_sc, 'contributes_schema': ext_sc}, ensure_ascii=False)\n"
     "        finally:\n"
     "            loader.cleanup_package(art.package_key)\n"
     "    _proto_out.write(_payload)\n"
@@ -233,7 +270,16 @@ _TIER1_COMPILE_INDEX_SNIPPET: Final[str] = (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _ProbedModuleArtifacts:
+    """索引與Schema凍結產物"""
+    tasks_index: ModuleTasksIndex
+    config_schema: Optional[JsonObject] = None
+    contributes_schema: Optional[JsonObject] = None
+
+
 def _resolve_managed_env_dir_for_python(yscb_root: HostPath, venv_python: HostPath) -> Optional[HostPath]:
+    """入根/py->防穿透查venv->回HostPath?"""
     venv_root = try_resolve_contained_subpath(yscb_root, ".venv")
     if venv_root is None or not os.path.isdir(str(venv_root)) or is_symlink_or_reparse(str(venv_root)):
         return None
@@ -256,16 +302,20 @@ def _resolve_managed_env_dir_for_python(yscb_root: HostPath, venv_python: HostPa
     return env_dir
 
 
-def _build_unready_tier1_sentinel(yscb_root: HostPath, mod_id: ModuleId) -> HostPath:
-    stem = f".yscb_unready_tier1_{mod_id.value}"
+def _build_unready_tier1_sentinel(yscb_root: HostPath, token: str) -> HostPath:
+    """入根/tok->組Tier1哨兵->回HostPath"""
+    stem = f".yscb_unready_tier1_{token}"
     cand_dir = yscb_root.path / stem
-    if os.path.lexists(cand_dir):
-        cand_dir = yscb_root.path / f"{stem}_{uuid.uuid4().hex[:8]}"
+    suffix_idx = 1
+    while os.path.lexists(cand_dir):
+        cand_dir = yscb_root.path / f"{stem}_{suffix_idx}"
+        suffix_idx += 1
     rel_py = ("Scripts", "python.exe") if IS_WINDOWS else ("bin", "python")
     return HostPath(cand_dir.joinpath(*rel_py))
 
 
 def _safe_aggregate_core(contributes: ContributesAggregator) -> AggregatedContributes:
+    """入聚合器->聚core降級->回結果"""
     try:
         return contributes.aggregate(CORE_MODULE_ID, strict=False)
     except YscbError:
@@ -283,6 +333,7 @@ def _build_extra_mount_rules(
     cfg_store: ConfigStore,
     core_agg: AggregatedContributes,
 ) -> tuple[MountRule, ...]:
+    """入路徑/組態->濾越界URI->回tuple"""
     rules: list[MountRule] = []
     caps = (
         VfsCapabilities.READABLE
@@ -333,6 +384,7 @@ def _build_extra_mount_rules(
 
 
 def _extract_contributed_spaces(core_agg: AggregatedContributes) -> tuple[SpaceSpec, ...]:
+    """入貢獻->轉SpaceSpec->回tuple"""
     return tuple(
         SpaceSpec(
             space_id=item.space_id,
@@ -350,6 +402,7 @@ def _extract_contributed_spaces(core_agg: AggregatedContributes) -> tuple[SpaceS
 
 
 def _is_valid_disk_tasks_index(idx_hp: Optional[HostPath], expected_module: ModuleId) -> bool:
+    """入p/mid->防穿透驗索引->回bool"""
     if idx_hp is None or not os.path.isfile(str(idx_hp)) or is_symlink_or_reparse(str(idx_hp)):
         return False
     try:
@@ -367,6 +420,7 @@ def _is_valid_disk_tasks_index(idx_hp: Optional[HostPath], expected_module: Modu
 
 
 def _resolve_launcher_script_path(host_dir: HostPath, explicit: Optional[HostPath]) -> Optional[HostPath]:
+    """入host/p->防穿透探腳本->回HostPath?"""
     if explicit is not None:
         return explicit
     resolved_self = Path(__file__).resolve()
@@ -386,6 +440,7 @@ def _resolve_launcher_script_path(host_dir: HostPath, explicit: Optional[HostPat
 
 
 def _discover_peer_workspace_host_dir(peer_ws: HostPath) -> HostPath:
+    """入peer->查宿主根->回HostPath或拋錯"""
     raw_peer = str(peer_ws)
     if has_symlink_raw_path(raw_peer) or is_symlink_or_reparse(raw_peer) or not os.path.isdir(raw_peer):
         raise YscbError(ErrorCode.ACCESS_DENIED, f"Target workspace '{peer_ws}' does not exist or traverses a symlink.")
@@ -398,8 +453,58 @@ def _discover_peer_workspace_host_dir(peer_ws: HostPath) -> HostPath:
     )
 
 
+def _extract_registered_mids_strict(host_hp: HostPath, expected_yscb_root: HostPath) -> Optional[frozenset[ModuleId]]:
+    """入host/根->驗根取模組->回frozenset?"""
+    cfg_hp = try_resolve_contained_subpath(host_hp, "yscb.config.json")
+    if cfg_hp is None or is_symlink_or_reparse(str(cfg_hp)) or not os.path.isfile(str(cfg_hp)):
+        return None
+    try:
+        raw_b = read_nofollow_regular_bytes(str(cfg_hp), max_bytes=MAX_JSON_FILE_BYTES)
+        if raw_b is None:
+            return frozenset({CORE_MODULE_ID})
+        doc = strict_parse_json_object(raw_b.decode("utf-8"))
+        lcfg_hp = try_resolve_contained_subpath(host_hp, "yscb.config.local.json")
+        ldoc: Optional[Mapping[str, object]] = None
+        if lcfg_hp is not None:
+            if is_symlink_or_reparse(str(lcfg_hp)):
+                return frozenset({CORE_MODULE_ID})
+            if os.path.lexists(str(lcfg_hp)):
+                lraw_b = read_nofollow_regular_bytes(str(lcfg_hp), max_bytes=MAX_JSON_FILE_BYTES)
+                if lraw_b is None:
+                    return frozenset({CORE_MODULE_ID})
+                ldoc = strict_parse_json_object(lraw_b.decode("utf-8"))
+        raw_yr = (
+            ldoc.get("yscb_root")
+            if (ldoc is not None and "yscb_root" in ldoc and ldoc.get("yscb_root") is not None)
+            else doc.get("yscb_root", ".yscb")
+        )
+        if type(raw_yr) is not str or not raw_yr.strip():
+            return frozenset({CORE_MODULE_ID})
+        root_cand = Path(raw_yr.strip())
+        if (root_cand.drive or root_cand.anchor) and not root_cand.is_absolute():
+            return frozenset({CORE_MODULE_ID})
+        raw_root_cand = root_cand if root_cand.is_absolute() else (host_hp.path / root_cand)
+        if has_symlink_raw_path(str(raw_root_cand)) or is_symlink_or_reparse(str(raw_root_cand)):
+            return frozenset({CORE_MODULE_ID})
+        if HostPath(raw_root_cand) != expected_yscb_root:
+            return None
+        raw_im = doc.get("installed_modules")
+        if not isinstance(raw_im, Mapping):
+            return frozenset({CORE_MODULE_ID})
+        mids: set[ModuleId] = {CORE_MODULE_ID}
+        for k, v in raw_im.items():
+            if type(k) is str and isinstance(v, Mapping):
+                try:
+                    mids.add(ModuleId(k))
+                except ValueError:
+                    pass
+        return frozenset(mids)
+    except (OSError, UnicodeDecodeError, ValueError, YscbError):
+        return frozenset({CORE_MODULE_ID})
+
+
 class ModuleProviderAdapter(ModuleProviderPort):
-    """Composition Root adapter bridging Domain 3/4 manifests, .venv pool, and tasks.index.json to ModuleProviderPort."""
+    """清單/venv/索引配接器；_lock護快取"""
 
     def __init__(
         self,
@@ -408,8 +513,13 @@ class ModuleProviderAdapter(ModuleProviderPort):
         env_pool: ImmutableVenvPool,
         core_route_specs: Sequence[TaskRouteSpec],
         on_reload: Optional[Callable[[], None]] = None,
+        host_dir: Optional[HostPath] = None,
     ) -> None:
+        """入根/池/路由->驗型建鎖->回None"""
+        if host_dir is not None and not isinstance(host_dir, HostPath):
+            raise TypeError(f"host_dir must be HostPath or None, got {type(host_dir).__name__}")
         self._yscb_root = yscb_root
+        self._host_dir = host_dir
         self._env_pool = env_pool
         self._core_routes = tuple(core_route_specs)
         self._on_reload = on_reload
@@ -419,17 +529,52 @@ class ModuleProviderAdapter(ModuleProviderPort):
 
     @property
     def pending_evicted(self) -> frozenset[ModuleId]:
+        """入->_lock讀驅逐->回frozenset"""
         with self._lock:
             return self._pending_evicted
 
     def set_pending_evicted(self, modules: frozenset[ModuleId]) -> None:
+        """入m->_lock設驅逐->回None"""
         with self._lock:
             had_evicted = bool(self._pending_evicted)
             self._pending_evicted = modules
             if not modules and had_evicted:
                 self._cached = None
 
+    def _resolve_registered_module_ids(self) -> Optional[frozenset[ModuleId]]:
+        """入->尋組態模組->回frozenset?"""
+        cands: list[Path] = []
+        if self._host_dir is not None:
+            cands.append(self._host_dir.path)
+        cur_p = self._yscb_root.path
+        for _ in range(64):
+            if is_symlink_or_reparse(str(cur_p)):
+                break
+            if cur_p not in cands:
+                cands.append(cur_p)
+            if cur_p.parent == cur_p:
+                break
+            cur_p = cur_p.parent
+        for cand_p in cands:
+            if has_symlink_raw_path(str(cand_p)) or is_symlink_or_reparse(str(cand_p)):
+                continue
+            cand_hp = HostPath(cand_p)
+            cfg_hp = try_resolve_contained_subpath(cand_hp, "yscb.config.json")
+            if cfg_hp is not None and not is_symlink_or_reparse(str(cfg_hp)) and os.path.isfile(str(cfg_hp)):
+                is_direct_host = (
+                    (self._host_dir is not None and cand_p == self._host_dir.path)
+                    or cand_p == self._yscb_root.path
+                    or (self._yscb_root.path.name == ".yscb" and cand_p == self._yscb_root.path.parent)
+                )
+                extracted = _extract_registered_mids_strict(cand_hp, self._yscb_root)
+                if extracted is not None:
+                    return extracted
+                if is_direct_host:
+                    return frozenset({CORE_MODULE_ID})
+        return None
+
     def _build_descriptors(self) -> tuple[ModuleDescriptor, ...]:
+        """入->聚清單索引venv->回tuple"""
         core_dir = resolve_contained_subpath(self._yscb_root, MODULES_DIRNAME, CORE_MODULE_ID.value)
         descs: list[ModuleDescriptor] = [
             ModuleDescriptor(
@@ -438,7 +583,13 @@ class ModuleProviderAdapter(ModuleProviderPort):
                 declared_tasks=self._core_routes,
             )
         ]
-        manifests = discover_installed_manifests_map(self._yscb_root)
+        raw_manifests = discover_installed_manifests_map(self._yscb_root)
+        allowed_mids = self._resolve_registered_module_ids()
+        manifests = (
+            {mid: mf for mid, mf in raw_manifests.items() if mid in allowed_mids}
+            if allowed_mids is not None
+            else raw_manifests
+        )
         active_mfs = tuple(mf for mid, mf in manifests.items() if mid not in self._pending_evicted)
         group_specs = ImmutableVenvPool.resolve_group_specs(active_mfs)
         for mod_id in sorted(manifests.keys(), key=lambda m: m.value):
@@ -468,9 +619,14 @@ class ModuleProviderAdapter(ModuleProviderPort):
             if env_spec is not None:
                 venv_py = self._env_pool.get_python_executable(env_spec)
                 if venv_py is None:
-                    venv_py = _build_unready_tier1_sentinel(self._yscb_root, mod_id)
+                    venv_py = _build_unready_tier1_sentinel(self._yscb_root, env_spec.group)
             elif mf.is_tier1:
-                venv_py = _build_unready_tier1_sentinel(self._yscb_root, mod_id)
+                try:
+                    raw_grp = mf.venv_group if mf.venv_group is not None else f"mod_{mod_id.value}"
+                    unready_tok = validate_relative_segment(raw_grp, label="venv group")
+                except ValueError:
+                    unready_tok = f"mod_{mod_id.value}"
+                venv_py = _build_unready_tier1_sentinel(self._yscb_root, unready_tok)
 
             descs.append(
                 ModuleDescriptor(
@@ -486,22 +642,26 @@ class ModuleProviderAdapter(ModuleProviderPort):
         return tuple(descs)
 
     def list_modules(self) -> Sequence[ModuleDescriptor]:
+        """入->_lock建快取->回Sequence"""
         with self._lock:
             if self._cached is None:
                 self._cached = self._build_descriptors()
             return self._cached
 
     def get_module(self, module_id: ModuleId) -> Optional[ModuleDescriptor]:
+        """入mid->查描述元->回描述元?"""
         for desc in self.list_modules():
             if desc.module_id == module_id:
                 return desc
         return None
 
     def invalidate_cache(self) -> None:
+        """入->_lock清快取->回None"""
         with self._lock:
             self._cached = None
 
     def reload(self) -> None:
+        """入->清快取呼回呼->回None"""
         with self._lock:
             self._cached = None
         if self._on_reload is not None:
@@ -509,6 +669,7 @@ class ModuleProviderAdapter(ModuleProviderPort):
 
 
 def _compute_dir_py_fingerprint(mod_dir: HostPath) -> str:
+    """入dir->掃無連結py->回str"""
     h = hashlib.sha256()
     root_s = str(mod_dir)
     stack: list[tuple[str, str]] = [("", root_s)]
@@ -535,6 +696,7 @@ def _compute_dir_py_fingerprint(mod_dir: HostPath) -> str:
 
 
 def _compute_peer_workspace_fingerprint(peer_host_dir: HostPath, peer_ws: HostPath) -> str:
+    """入peer->雜湊組態與Tier0->回str"""
     h = hashlib.sha256()
     h.update(f"host:{peer_host_dir}\nws:{peer_ws}\n".encode("utf-8"))
     for root_cfg_name in ("yscb.config.json", "yscb.config.local.json"):
@@ -582,6 +744,7 @@ def _compute_peer_workspace_fingerprint(peer_host_dir: HostPath, peer_ws: HostPa
 
 
 def _compute_config_and_contributes_fingerprint(host_dir: HostPath, yscb_root: HostPath, cfg_fp: str) -> str:
+    """入p/fp->雜湊組態表面->回str"""
     h = hashlib.sha256()
     h.update(f"cfg:{cfg_fp}\n".encode("utf-8"))
     hash_workspace_surface_trees(
@@ -596,12 +759,14 @@ def _compute_config_and_contributes_fingerprint(host_dir: HostPath, yscb_root: H
 
 @dataclass(frozen=True, slots=True)
 class _PendingDaemonSync:
+    """延後Daemon恢復或交棒凍結指令"""
     quiesced: bool
     quiesce_epoch: Optional[int]
     core_handoff: bool = False
 
 
 def _close_retired_kernels_safely(kernels: Sequence[WorkspaceKernel]) -> None:
+    """入核序列->逐關拋首錯->回None或拋錯"""
     if not kernels:
         return
     first_exc: Optional[Exception] = None
@@ -624,12 +789,14 @@ def _close_retired_kernels_safely(kernels: Sequence[WorkspaceKernel]) -> None:
 
 @dataclass(frozen=True, slots=True)
 class _DeferredDaemonOutcome:
+    """前景Daemon奪鎖與退出碼凍結紀錄"""
     acquired_lock: bool
     daemon_rc: int
     post_close_rc: int
 
 
 def _capture_kernel_profiler_caller() -> Optional[str]:
+    """入->擷呼叫檔行->回str?"""
     frame = inspect.currentframe()
     try:
         cur = frame.f_back if frame is not None else None
@@ -644,21 +811,25 @@ def _capture_kernel_profiler_caller() -> Optional[str]:
 
 
 class _KernelActiveProfiler:
-    """Profiler adapter delegating to init-time Profiler during boot and active service Profiler at runtime."""
+    """雙階Profiler配接器；固定slots"""
 
     __slots__ = ("_init_profiler", "_svc_profiler")
 
     def __init__(self, init_profiler: Optional[Profiler] = None) -> None:
+        """入prof->設雙階指標->回None"""
         self._init_profiler: Optional[Profiler] = init_profiler
         self._svc_profiler: Optional[Profiler] = None
 
     def bind_runtime_profiler(self, profiler: Profiler) -> None:
+        """入prof->綁執行剖析->回None"""
         self._svc_profiler = profiler
 
     def finish_init(self) -> None:
+        """入->清啟動指標->回None"""
         self._init_profiler = None
 
     def _target(self) -> Profiler:
+        """入->取有效剖析器->回Profiler"""
         if self._init_profiler is not None:
             return self._init_profiler
         if self._svc_profiler is not None:
@@ -672,6 +843,7 @@ class _KernelActiveProfiler:
         *,
         caller: Optional[str] = None,
     ) -> AbstractContextManager[None]:
+        """入p/n->開絕對區間->回CtxMgr"""
         target = self._target()
         if isinstance(target, NullProfiler):
             return target.scope(path, name, caller=caller)
@@ -685,6 +857,7 @@ class _KernelActiveProfiler:
         *,
         caller: Optional[str] = None,
     ) -> AbstractContextManager[None]:
+        """入p/n->開相對區間->回CtxMgr"""
         target = self._target()
         if isinstance(target, NullProfiler):
             return target.scope_relative(path, name, caller=caller)
@@ -697,16 +870,20 @@ class _KernelActiveProfiler:
         *,
         mount_path: Optional[str] = None,
     ) -> None:
+        """入tree->合併子樹->回None"""
         self._target().merge_subtree(subtree, mount_path=mount_path)
 
     def snapshot(self) -> ProfilerNodeSnapshot:
+        """入->取快照->回Snapshot"""
         return self._target().snapshot()
 
     def current_span_path(self) -> str:
+        """入->讀span路徑->回str"""
         return self._target().current_span_path()
 
 
 def _load_flight_log_config(cfg_store: ConfigStore) -> FlightLogConfig:
+    """入store->解碼觀測組態->回設定"""
     try:
         raw_obs = cfg_store.get_module_value(CORE_MODULE_ID, "observability", default=None)
     except (OSError, ValueError, YscbError):
@@ -726,6 +903,7 @@ def _run_deferred_daemon_host(
     run_mode: bool,
     on_ready: Optional[Callable[[], None]],
 ) -> _DeferredDaemonOutcome:
+    """入p/mode->建核跑Daemon->回結果"""
     daemon_kernel = WorkspaceKernelFactory.create(
         host_dir,
         yscb_root,
@@ -751,8 +929,48 @@ def _run_deferred_daemon_host(
         daemon_kernel.close()
 
 
+class _InternalKernelBuildTls(threading.local):
+    """受控建核深度TLS；depth=0"""
+    def __init__(self) -> None:
+        """入->設depth=0->回None"""
+        super().__init__()
+        self.depth: int = 0
+
+
+class _InternalKernelBuildGuard:
+    """受控建核惰性TLS守衛；_LOCK護單例"""
+    _TLS: ClassVar[Optional[_InternalKernelBuildTls]] = None
+    _LOCK: ClassVar[threading.Lock] = threading.Lock()
+
+    @classmethod
+    def _tls(cls) -> _InternalKernelBuildTls:
+        """入->雙檢鎖建TLS->回TLS"""
+        if cls._TLS is None:
+            with cls._LOCK:
+                if cls._TLS is None:
+                    cls._TLS = _InternalKernelBuildTls()
+        return cls._TLS
+
+    @classmethod
+    @contextmanager
+    def scope(cls) -> Iterator[None]:
+        """入->增減建核深度->回CtxMgr"""
+        tls = cls._tls()
+        tls.depth += 1
+        try:
+            yield
+        finally:
+            tls.depth = max(0, tls.depth - 1)
+
+    @classmethod
+    def is_active(cls) -> bool:
+        """入->判depth>0->回bool"""
+        return cls._tls().depth > 0
+
+
+# Why: 組裝根集中串聯 VFS、Config、Contributes、EnvPool 與 RuntimeDispatcher，維持下層子系統零反向耦合。
 class WorkspaceKernel(SystemKernelPort, CliKernelSession):
-    """Fully wired 6-domain microkernel instance for a single (host_dir, yscb_root) workspace."""
+    """六域微內核；_reload_lock與交易/空間鎖護資源"""
 
     def __init__(
         self,
@@ -773,6 +991,9 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         raw_env_locale_override: Optional[str] = None,
         profiler: Optional[Profiler] = None,
     ) -> None:
+        """入路徑/參數->驗特權組六域或回滾->回None或拋錯"""
+        if not _InternalKernelBuildGuard.is_active():
+            assert_privileged_host_surface_allowed("WorkspaceKernel")
         self._kernel_profiler = _KernelActiveProfiler(profiler)
         self._daemon_boot_id: str = uuid.uuid4().hex if is_daemon_host else ""
         self._profiler_ring_buffer: Optional[ProfilerRingBuffer] = (
@@ -808,6 +1029,12 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             CORE_MODULE_ID: core_builtin_extension_points(),
             **dict(extra_live_specs),
         }
+        for ym_extra in extra_modules:
+            m_cfg_t, m_ext_pts = lookup_compiled_module_contracts(ym_extra)
+            if m_cfg_t is not None and ym_extra.module_id not in self._extra_config_types:
+                self._extra_config_types[ym_extra.module_id] = m_cfg_t
+            if m_ext_pts and ym_extra.module_id not in self._live_specs:
+                self._live_specs[ym_extra.module_id] = m_ext_pts
         self._reload_lock = threading.RLock()
         self._refresh_depth_by_tid: dict[int, int] = {}
         self._installer_op_lock = threading.RLock()
@@ -840,6 +1067,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         self._applied_metadata_fp: str = ""
         self._applied_tier0_code_fp: str = ""
         self._last_notified_cfg_fp: str = ""
+        self._extra_module_ids: frozenset[ModuleId] = frozenset(ym.module_id for ym in extra_modules)
 
         with self._kernel_profiler.scope_relative("Kernel/ConfigAndVfs"):
             self._config_store = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
@@ -857,7 +1085,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 self._env_probe = EnvHealthProbe(self._env_pool)
                 self._env_gc = EnvGarbageCollector(self._env_pool)
 
-                manifests_map = discover_installed_manifests_map(yscb_root)
+                manifests_map = self._discover_allowed_manifests()
                 self._contributes = ContributesAggregator(
                     yscb_root=yscb_root,
                     manifests=tuple(manifests_map.values()),
@@ -902,6 +1130,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                     env_pool=self._env_pool,
                     core_route_specs=tuple(bt.route_spec for bt in core_mod.tasks()),
                     on_reload=self._on_provider_reloaded,
+                    host_dir=host_dir,
                 )
                 self._module_provider_opt = self._module_provider
                 self._applied_metadata_fp = self._compute_metadata_state_fingerprint_locked()
@@ -944,7 +1173,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 bind_locale_getter_owner(self._dispatcher, self._locale_getter_fn)
                 self._persist_core_disk_index_if_present()
                 if not self._is_managed_child:
-                    bind_system_kernel(yscb_root, self)
+                    _bind_system_kernel_internal(yscb_root, self)
         except BaseException:
             unbind_locale_getter_dialect(self._locale_getter_fn)
             self._space_db.close()
@@ -954,15 +1183,18 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             self._kernel_profiler.finish_init()
 
     def _acquire_env_lease(self, venv_python: HostPath) -> Optional[Callable[[], None]]:
+        """入py->取venv租約->回回呼?"""
         lease = acquire_env_lease_for_python(self._env_pool, venv_python)
         return lease.release if lease is not None else None
 
     def _touch_env_used_for_python(self, venv_python: HostPath) -> None:
+        """入py->刷venv時戳->回None"""
         env_dir = _resolve_managed_env_dir_for_python(self._yscb_root, venv_python)
         if env_dir is not None:
             touch_env_last_used(env_dir)
 
     def _rebuild_vfs_from_core_agg(self, core_agg: AggregatedContributes) -> None:
+        """入貢獻->建掛載與VfsHub->回None"""
         proj_info = resolve_workspace_project_root(self._host_dir, self._config_store)
         proj_root, proj_disabled = proj_info.project_root, proj_info.disabled
         self._project_root = proj_root
@@ -1010,14 +1242,24 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 self._retired_custom_mount_roots.append(old_r)
         if len(self._retired_custom_mount_roots) > 64:
             del self._retired_custom_mount_roots[:-64]
+        dev_mid = ModuleId("dev")
+        extra_wr: dict[ModuleId, set[str]] = {
+            dev_mid: {"module.source", "module.build", "module.release"},
+        }
+        acc_policy = AccessPolicy(
+            extra_writable_schemes={m_k: frozenset(s_v) for m_k, s_v in extra_wr.items()},
+            readonly_tunnel_modules=frozenset({dev_mid}),
+        )
         self._vfs_hub = VfsHub(
             self._mount_table,
             readonly_policy=self._readonly_policy,
             echo_guard=self._echo_guard,
+            access_policy=acc_policy,
         )
         self._kernel_vfs = self._vfs_hub.for_kernel()
 
     def _rebuild_space_and_services_locked(self, core_agg: AggregatedContributes) -> None:
+        """入貢獻->持鎖建空間與工廠->回None"""
         static_spaces = _extract_contributed_spaces(core_agg)
         self._space_registry = SpaceRegistry(
             self._kernel_vfs,
@@ -1058,6 +1300,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         )
 
     def _collect_expired_retired_children_locked(self, now_mono: float) -> list[WorkspaceKernel]:
+        """入now->篩逾2秒子核->回list"""
         expired: list[WorkspaceKernel] = []
         still_retired: list[WorkspaceKernel] = []
         for ret_k in self._retired_child_kernels:
@@ -1074,6 +1317,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         return expired
 
     def _reap_expired_retired_children(self) -> None:
+        """入->取過期鎖外關->回None"""
         with self._reload_lock:
             if self._closed or self._closing or not self._retired_child_kernels:
                 return
@@ -1081,11 +1325,12 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         _close_retired_kernels_safely(expired)
 
     def _resolve_child_dispatcher(self, peer_ws: HostPath) -> RuntimeDispatcher:
+        """入peer->複用或建子核->回派發器或拋錯"""
         if self._closed or self._closing:
             raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, "Parent WorkspaceKernel is closed.")
         if peer_ws == self._yscb_root:
             return self._dispatcher
-        active_peer = lookup_active_system_kernel(peer_ws)
+        active_peer = _lookup_active_system_kernel_internal(peer_ws)
         if (
             isinstance(active_peer, WorkspaceKernel)
             and not active_peer.is_managed_child
@@ -1168,7 +1413,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                                 self._child_last_checkout_mono.pop(id(cur_child), None)
                                 evicted_to_close.append(cur_child)
                             else:
-                                unbind_system_kernel(peer_ws, cur_child)
+                                _unbind_system_kernel_internal(peer_ws, cur_child)
                                 self._retired_child_kernels.append(cur_child)
             _close_retired_kernels_safely(evicted_to_close)
             if matched_cur_child is not None:
@@ -1216,7 +1461,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                                 self._child_last_checkout_mono.pop(id(reload_existing), None)
                                 reload_evicted_to_close.append(reload_existing)
                             else:
-                                unbind_system_kernel(peer_ws, reload_existing)
+                                _unbind_system_kernel_internal(peer_ws, reload_existing)
                                 if all(k is not reload_existing for k in self._retired_child_kernels):
                                     self._retired_child_kernels.append(reload_existing)
                         else:
@@ -1230,19 +1475,20 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                         reload_existing.apply_caller_dialect(parent_dial, parent_loc_ovr)
                     return reload_existing.dispatcher
 
-            built_child = WorkspaceKernel(
-                host_dir=peer_host_dir,
-                yscb_root=peer_ws,
-                is_daemon_host=False,
-                force_cold=False,
-                extra_modules=(),
-                yscb_script_path=self._yscb_script_path,
-                dialect=parent_dial,
-                is_managed_child=True,
-                allow_auto_spawn=False,
-                inherit_host_env_locale=((not self._is_daemon_host) and self._inherit_host_env_locale),
-                raw_env_locale_override=parent_loc_ovr,
-            )
+            with _InternalKernelBuildGuard.scope():
+                built_child = WorkspaceKernel(
+                    host_dir=peer_host_dir,
+                    yscb_root=peer_ws,
+                    is_daemon_host=False,
+                    force_cold=False,
+                    extra_modules=(),
+                    yscb_script_path=self._yscb_script_path,
+                    dialect=parent_dial,
+                    is_managed_child=True,
+                    allow_auto_spawn=False,
+                    inherit_host_env_locale=((not self._is_daemon_host) and self._inherit_host_env_locale),
+                    raw_env_locale_override=parent_loc_ovr,
+                )
             register_managed_child_dispatcher(built_child.dispatcher)
             built_fp = _compute_peer_workspace_fingerprint(peer_host_dir, peer_ws)
             abort_closed = False
@@ -1259,24 +1505,27 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             return built_child.dispatcher
 
     def _resolve_module_services(self, module_id: ModuleId) -> ModuleRuntimeServices:
+        """入mid->鎖外建服務->回服務"""
         with self._reload_lock:
             factory = self._svc_factory
         return factory(module_id)
 
     def _current_locale(self) -> LocaleCatalog:
+        """入->讀_locale->回語系"""
         return self._locale
 
     def resolve_module_config_type(self, module_id: ModuleId) -> Optional[type[object]]:
+        """入mid->查組態型別->回type?"""
         return self._extra_config_types.get(module_id)
 
     def _effective_raw_env_locale(self) -> Optional[str]:
-        if self._is_daemon_host or not self._inherit_host_env_locale:
-            return self._raw_env_locale_override if self._raw_env_locale_override else None
-        if self._raw_env_locale_override is not None:
-            return self._raw_env_locale_override if self._raw_env_locale_override else None
+        """入->解析環境語系->回str?"""
+        if self._is_daemon_host or not self._inherit_host_env_locale or self._raw_env_locale_override is not None:
+            return self._raw_env_locale_override or None
         return read_public_env_value("YSCB_LOCALE")
 
     def _sync_bound_locale_dialect_locked(self) -> None:
+        """入->持鎖同步方言->回None"""
         if self._closed or self._closing:
             return
         eff_inherit = (not self._is_daemon_host) and self._inherit_host_env_locale
@@ -1291,6 +1540,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         )
 
     def apply_caller_dialect(self, dialect: Optional[str], raw_env_locale: Optional[str] = None) -> None:
+        """入d->持鎖重載語系->回None"""
         if self._is_daemon_host:
             return
         clean = dialect.strip() if isinstance(dialect, str) and dialect.strip() else None
@@ -1321,11 +1571,13 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             self._kernel_profiler.bind_runtime_profiler(self._svc_factory(CORE_MODULE_ID).profiler)
 
     def consume_post_close_exit_code(self) -> Optional[int]:
+        """入->取清退出碼->回int?"""
         rc = self._post_close_exit_code
         self._post_close_exit_code = None
         return rc
 
     def _evict_cached_tier0_output_pkgs_locked(self) -> None:
+        """入->清Tier0卸包->回None"""
         self._tier0_output_cache.clear()
         while self._tier0_loaded_pkgs:
             pkg = self._tier0_loaded_pkgs.pop()
@@ -1338,6 +1590,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         owner: Optional[str] = None,
         allow_any_module_storage: bool = False,
     ) -> bool:
+        """入hp->判控制面路徑->回bool"""
         return is_control_plane_reserved_path(
             hp,
             yscb_root=self._yscb_root,
@@ -1349,6 +1602,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         )
 
     def _rebind_readonly_matcher(self) -> None:
+        """入->綁唯讀匹配器->回None"""
         reg = self._space_registry
 
         def _matches_readonly_space(hp: HostPath) -> bool:
@@ -1368,9 +1622,30 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                         continue
             return False
 
-        self._readonly_policy.update_matcher(_matches_readonly_space)
+        def _matches_readonly_owner(hp: HostPath, owner: str) -> bool:
+            if owner != "core" and self.is_reserved_control_plane_path(hp, owner=owner):
+                return False
+            has_own = False
+            for spec in reg.list_spaces():
+                if spec.space_id.owner == "" or spec.space_id.name != "readonly":
+                    continue
+                sp_owner = spec.space_id.owner
+                if sp_owner != "core" and self.is_reserved_control_plane_path(hp, owner=sp_owner):
+                    continue
+                try:
+                    matched = reg.match_path(spec.space_id, hp).matched
+                except YscbError:
+                    continue
+                if matched:
+                    if sp_owner != owner:
+                        return False
+                    has_own = True
+            return has_own
+
+        self._readonly_policy.update_matcher(_matches_readonly_space, owner_matcher=_matches_readonly_owner)
 
     def _default_daemon_restart_argv(self) -> Optional[tuple[str, ...]]:
+        """入->組重啟argv->回tuple?"""
         if self._resolved_script_path is None:
             return None
         return (
@@ -1385,6 +1660,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         )
 
     def _build_daemon_spawner(self) -> SingleFlightDaemonSpawner:
+        """入->建單飛啟動器->回Spawner"""
         script_hp = self._resolved_script_path
         sandbox = is_public_env_truthy(TEST_SANDBOX_ENV_KEY) or script_hp is None
         host_flag = f"--host-dir={self._host_dir}"
@@ -1403,156 +1679,210 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
 
     @property
     def is_closed(self) -> bool:
+        """入->讀_closed->回bool"""
         return self._closed
 
     @property
     def is_closing(self) -> bool:
+        """入->讀關閉中->回bool"""
         return self._closing or self._closed
 
     @property
     def is_managed_child(self) -> bool:
+        """入->讀子核旗標->回bool"""
         return self._is_managed_child
 
     @property
     def is_daemon_host(self) -> bool:
+        """入->讀宿主旗標->回bool"""
         return self._is_daemon_host
 
     @property
     def is_force_cold(self) -> bool:
+        """入->讀冷跑旗標->回bool"""
         return self._force_cold
 
     @property
     def has_extra_modules(self) -> bool:
+        """入->讀額外模組->回bool"""
         return self._has_extra_modules
 
     @property
     def host_dir(self) -> HostPath:
+        """入->讀宿主根->回HostPath"""
         return self._host_dir
 
     @property
     def yscb_root(self) -> HostPath:
+        """入->讀控制根->回HostPath"""
         return self._yscb_root
 
     @property
     def cache_dir(self) -> HostPath:
+        """入->讀快取根->回HostPath"""
         return self._cache_dir
 
     @property
     def config_store(self) -> ConfigStore:
+        """入->讀組態庫->回CfgStore"""
         return self._config_store
 
     @property
     def snapshot_vault(self) -> SnapshotVault:
+        """入->讀快照庫->回Vault"""
         return self._snapshot_vault
 
     @property
     def contributes_aggregator(self) -> ContributesAggregator:
+        """入->讀聚合器->回聚合器"""
         return self._contributes
 
     @property
     def mount_table(self) -> UriMountTable:
+        """入->持鎖讀掛載->回掛載表"""
         with self._reload_lock:
             return self._mount_table
 
     @property
     def readonly_policy(self) -> ReadonlyPolicy:
+        """入->讀唯讀策略->回策略"""
         return self._readonly_policy
 
     @property
     def echo_guard(self) -> VfsEchoGuard:
+        """入->讀回聲守衛->回守衛"""
         return self._echo_guard
 
     @property
     def kernel_vfs(self) -> KernelVfs:
+        """入->持鎖讀VFS->回Vfs"""
         with self._reload_lock:
             return self._kernel_vfs
 
     def scoped_vfs_for_module(self, module_id: Optional[ModuleId]) -> ScopedVfs:
-        """Return a non-kernel ScopedVfs bound to module_id (or reserved unprivileged 'project' scope when None)."""
+        """入mid->持鎖取VFS->回ScopedVfs"""
         target_mod = module_id if module_id is not None else ModuleId("project")
         with self._reload_lock:
             return self._vfs_hub.for_module(target_mod)
 
     @property
     def space_registry(self) -> SpaceRegistry:
+        """入->持鎖讀空間->回空間表"""
         with self._reload_lock:
             return self._space_registry
 
     @property
     def space_scanner(self) -> SpaceScanner:
+        """入->持鎖讀掃描->回掃描器"""
         with self._reload_lock:
             return self._space_scanner
 
     @property
     def gitignore_materializer(self) -> GitignoreMaterializer:
+        """入->持鎖讀物化->回物化器"""
         with self._reload_lock:
             return self._gitignore
 
     @property
     def env_pool(self) -> ImmutableVenvPool:
+        """入->讀環境池->回環境池"""
         return self._env_pool
 
     @property
     def env_probe(self) -> EnvHealthProbe:
+        """入->讀探測器->回探測器"""
         return self._env_probe
 
     @property
     def env_gc(self) -> EnvGarbageCollector:
+        """入->讀回收器->回回收器"""
         return self._env_gc
 
     @property
     def package_engine(self) -> OfflinePackageEngine:
+        """入->持鎖讀引擎->回引擎"""
         with self._reload_lock:
             return self._package_engine
 
     @property
     def module_provider(self) -> ModuleProviderAdapter:
+        """入->讀提供者->回配接器"""
         return self._module_provider
 
     @property
     def dispatcher(self) -> RuntimeDispatcher:
+        """入->讀派發器->回派發器"""
         return self._dispatcher
 
     def resolve_task_output_type(self, task_id: TaskId) -> Optional[object]:
+        """入tid->查輸出型別->回object?"""
         return self._output_types.get(task_id)
 
     def _resolve_tier0_disk_output_type(self, desc: ModuleDescriptor, task_id: TaskId) -> Optional[object]:
+        """入d/tid->鎖外載入型別持鎖快取->回object?"""
         fp = f"{desc.module_dir.comparison_key}:{desc.entry_file}:{_compute_dir_py_fingerprint(desc.module_dir)}"
         with self._reload_lock:
             if self._closed or self._closing:
                 return None
-            cached = self._tier0_output_cache.get(desc.module_id)
-            if cached is not None and cached.fingerprint == fp:
-                return cached.output_types.get(task_id)
-            loader = ProtectedModuleLoader(self._yscb_root)
-            loaded_pkg_key: Optional[str] = None
-            try:
-                with guard_standard_streams():
-                    art = loader.load_module_artifact(desc)
-                    loaded_pkg_key = art.package_key
-                    mapping: dict[TaskId, object] = {
-                        bt.task_id: bt.metadata.output_type
-                        for bt in art.instance.tasks()
-                    }
-            except (Exception, SystemExit):
+            pre_cached = self._tier0_output_cache.get(desc.module_id)
+            if pre_cached is not None and pre_cached.fingerprint == fp:
+                return pre_cached.output_types.get(task_id)
+            yscb_root = self._yscb_root
+
+        # Why: 外部 Tier 0 模組匯入與 tasks() 可能耗時或反向查詢內核狀態，須於 _reload_lock 鎖外執行防重入死鎖。
+        loader = ProtectedModuleLoader(yscb_root)
+        loaded_pkg_key: Optional[str] = None
+        try:
+            with guard_standard_streams():
+                art = loader.load_module_artifact(desc)
+                loaded_pkg_key = art.package_key
+                mapping: dict[TaskId, object] = {
+                    bt.task_id: bt.metadata.output_type
+                    for bt in art.instance.tasks()
+                }
+        except (Exception, SystemExit):
+            if loaded_pkg_key is not None:
+                ProtectedModuleLoader.cleanup_package(loaded_pkg_key)
+            return None
+        except BaseException:
+            if loaded_pkg_key is not None:
+                ProtectedModuleLoader.cleanup_package(loaded_pkg_key)
+            raise
+
+        stale_pkg_key: Optional[str] = None
+        committed_new_pkg = False
+        try:
+            with self._reload_lock:
+                if self._closed or self._closing:
+                    return None
+                cur_cached = self._tier0_output_cache.get(desc.module_id)
+                if cur_cached is not None and cur_cached.fingerprint == fp:
+                    return cur_cached.output_types.get(task_id)
+                cur_live_fp = (
+                    f"{desc.module_dir.comparison_key}:{desc.entry_file}:{_compute_dir_py_fingerprint(desc.module_dir)}"
+                )
+                if cur_cached is not pre_cached or cur_live_fp != fp:
+                    if cur_cached is not None and cur_cached.fingerprint == cur_live_fp:
+                        return cur_cached.output_types.get(task_id)
+                    return mapping.get(task_id)
+                if cur_cached is not None:
+                    if cur_cached.package_key in self._tier0_loaded_pkgs:
+                        self._tier0_loaded_pkgs.remove(cur_cached.package_key)
+                    stale_pkg_key = cur_cached.package_key
                 if loaded_pkg_key is not None:
-                    ProtectedModuleLoader.cleanup_package(loaded_pkg_key)
-                return None
-            except BaseException:
-                if loaded_pkg_key is not None:
-                    ProtectedModuleLoader.cleanup_package(loaded_pkg_key)
-                raise
-            if cached is not None:
-                if cached.package_key in self._tier0_loaded_pkgs:
-                    self._tier0_loaded_pkgs.remove(cached.package_key)
-                ProtectedModuleLoader.cleanup_package(cached.package_key)
-            self._tier0_loaded_pkgs.append(loaded_pkg_key)
-            self._tier0_output_cache[desc.module_id] = _Tier0OutputCacheEntry(
-                fingerprint=fp,
-                package_key=loaded_pkg_key,
-                output_types=mapping,
-            )
-            return mapping.get(task_id)
+                    self._tier0_loaded_pkgs.append(loaded_pkg_key)
+                    self._tier0_output_cache[desc.module_id] = _Tier0OutputCacheEntry(
+                        fingerprint=fp,
+                        package_key=loaded_pkg_key,
+                        output_types=mapping,
+                    )
+                    committed_new_pkg = True
+                return mapping.get(task_id)
+        finally:
+            if not committed_new_pkg and loaded_pkg_key is not None:
+                ProtectedModuleLoader.cleanup_package(loaded_pkg_key)
+            if stale_pkg_key is not None:
+                ProtectedModuleLoader.cleanup_package(stale_pkg_key)
 
     def resolve_task_presentation(
         self,
@@ -1561,6 +1891,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         *,
         render_human: bool,
     ) -> tuple[Optional[str], Optional[int]]:
+        """入t/v->解碼排版->回tuple"""
         with self._reload_lock:
             if self._closed or self._closing:
                 return (None, None)
@@ -1624,9 +1955,11 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         return (None, None)
 
     def list_route_specs(self) -> Sequence[TaskRouteSpec]:
+        """入->列路由->回Sequence"""
         return self._dispatcher.list_route_specs()
 
     def _persist_core_disk_index_if_present(self) -> None:
+        """入->寫core索引->回None"""
         core_dir = try_resolve_contained_subpath(self._yscb_root, MODULES_DIRNAME, CORE_MODULE_ID.value)
         if core_dir is None or not os.path.isdir(str(core_dir)) or is_symlink_or_reparse(str(core_dir)):
             return
@@ -1653,7 +1986,8 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         venv_py: HostPath,
         desc: ModuleDescriptor,
         mf_description: str,
-    ) -> Optional[ModuleTasksIndex]:
+    ) -> Optional[_ProbedModuleArtifacts]:
+        """入py/d->隔stdout探索引->回產物?"""
         sub_env = build_isolated_python_env()
         sub_env["PYTHONPATH"] = str(Path(__file__).resolve().parents[3])
         sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -1692,21 +2026,32 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             doc = strict_parse_json_object(cp.stdout.strip())
             if doc.get("ok") is not True or not isinstance(doc.get("index"), Mapping):
                 return None
-            return ModuleTasksIndex.from_json_dict(doc["index"])
+            idx_obj = ModuleTasksIndex.from_json_dict(doc["index"])
+            raw_cfg_sc = doc.get("config_schema")
+            raw_ext_sc = doc.get("contributes_schema")
+            return _ProbedModuleArtifacts(
+                tasks_index=idx_obj,
+                config_schema=dict(raw_cfg_sc) if isinstance(raw_cfg_sc, Mapping) else None,
+                contributes_schema=dict(raw_ext_sc) if isinstance(raw_ext_sc, Mapping) else None,
+            )
         except (ValueError, YscbError):
             return None
 
     def ensure_installed_tasks_indices(self, module_ids: Optional[Iterable[ModuleId]] = None) -> None:
+        """入m->補索引Schema->回None"""
         with self._reload_lock:
             if self._closed or self._closing:
                 return
-        manifests = discover_installed_manifests_map(self._yscb_root)
+            if module_ids is not None:
+                self._config_store.reload()
+        manifests = self._discover_allowed_manifests()
         group_specs = ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
         targets = (
             tuple(dict.fromkeys(module_ids))
             if module_ids is not None
             else tuple(sorted(manifests.keys(), key=lambda m: m.value))
         )
+        synthesized_any_schema = False
         for mod_id in targets:
             with self._reload_lock:
                 if self._closed or self._closing:
@@ -1720,10 +2065,27 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             if mod_dir is None or not os.path.isdir(str(mod_dir)) or is_symlink_or_reparse(str(mod_dir)):
                 continue
             idx_hp = try_resolve_contained_subpath(mod_dir, "tasks.index.json")
-            if _is_valid_disk_tasks_index(idx_hp, mod_id):
+            idx_ok = _is_valid_disk_tasks_index(idx_hp, mod_id)
+            cfg_sc_hp = try_resolve_contained_subpath(mod_dir, "config.schema.json")
+            has_cfg_sc = cfg_sc_hp is not None and os.path.isfile(str(cfg_sc_hp)) and not is_symlink_or_reparse(str(cfg_sc_hp))
+            ext_sc_hp = try_resolve_contained_subpath(mod_dir, "contributes", "_schema.json")
+            has_ext_sc = ext_sc_hp is not None and os.path.isfile(str(ext_sc_hp)) and not is_symlink_or_reparse(str(ext_sc_hp))
+            probe_marker_hp = try_resolve_contained_subpath(mod_dir, ".yscb_schemas_probed")
+            marker_ver_ok = False
+            if (
+                probe_marker_hp is not None
+                and os.path.isfile(str(probe_marker_hp))
+                and not is_symlink_or_reparse(str(probe_marker_hp))
+            ):
+                try:
+                    raw_mk_b = read_nofollow_regular_bytes(str(probe_marker_hp), max_bytes=256)
+                    marker_ver_ok = raw_mk_b is not None and raw_mk_b.decode("utf-8").strip() == str(mf.version)
+                except (OSError, UnicodeDecodeError, ValueError, YscbError):
+                    marker_ver_ok = False
+            if idx_ok and ((has_cfg_sc and has_ext_sc) or marker_ver_ok):
                 continue
 
-            compiled_idx: Optional[ModuleTasksIndex] = None
+            probed: Optional[_ProbedModuleArtifacts] = None
             if not mf.is_tier1:
                 probe_desc = ModuleDescriptor(
                     module_id=mod_id,
@@ -1741,6 +2103,17 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                     try:
                         with guard_standard_streams():
                             raw_idx = compile_tasks_index(art.instance)
+                            m_cfg, m_eps = lookup_compiled_module_contracts(art.instance)
+                            cfg_sc_doc = (
+                                SchemaExporter.export(m_cfg, title=f"{mod_id.value}Config")
+                                if (m_cfg is not None and not has_cfg_sc)
+                                else None
+                            )
+                            ext_sc_doc = (
+                                compile_extension_points(mod_id, m_eps).points_schema
+                                if (m_eps and not has_ext_sc)
+                                else None
+                            )
                         if not raw_idx.description and mf.description:
                             raw_idx = ModuleTasksIndex(
                                 module_id=raw_idx.module_id,
@@ -1748,9 +2121,13 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                                 description=mf.description,
                                 tasks=raw_idx.tasks,
                             )
-                        compiled_idx = raw_idx
+                        probed = _ProbedModuleArtifacts(
+                            tasks_index=raw_idx,
+                            config_schema=cfg_sc_doc,
+                            contributes_schema=ext_sc_doc,
+                        )
                     except (Exception, SystemExit):
-                        compiled_idx = None
+                        probed = None
                     finally:
                         ProtectedModuleLoader.cleanup_package(art.package_key)
             else:
@@ -1765,37 +2142,97 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                         venv_python=venv_py,
                         eager_warmup=mf.eager_warmup,
                     )
-                    compiled_idx = self._compile_tier1_tasks_index(venv_py, probe_desc, mf.description)
+                    probed = self._compile_tier1_tasks_index(venv_py, probe_desc, mf.description)
 
-            if compiled_idx is not None:
+            if probed is not None:
+                if not idx_ok:
+                    try:
+                        dest_idx = resolve_contained_subpath(mod_dir, "tasks.index.json")
+                        atomic_write_json(dest_idx, probed.tasks_index.to_json_dict())
+                    except (OSError, ValueError, YscbError):
+                        pass
+                if not has_cfg_sc and probed.config_schema is not None:
+                    try:
+                        dest_cfg_sc = resolve_contained_subpath(mod_dir, "config.schema.json")
+                        atomic_write_json(dest_cfg_sc, probed.config_schema)
+                        raw_defs = probed.config_schema.get("$defs")
+                        defs_obj: JsonObject = raw_defs if isinstance(raw_defs, Mapping) else {}
+                        schema_defaults = extract_json_schema_defaults(probed.config_schema, defs_obj)
+                        staging_cfg_dir = resolve_contained_subpath(mod_dir, "configurable")
+                        _ = self._config_store.deploy_configurable(
+                            mod_id,
+                            staging_cfg_dir,
+                            default_config_template=schema_defaults,
+                        )
+                        synthesized_any_schema = True
+                    except (OSError, ValueError, YscbError):
+                        pass
+                if not has_ext_sc and probed.contributes_schema is not None:
+                    try:
+                        ctb_dir = resolve_contained_subpath(mod_dir, "contributes")
+                        os.makedirs(str(ctb_dir), exist_ok=True)
+                        dest_ext_sc = resolve_contained_subpath(ctb_dir, "_schema.json")
+                        atomic_write_json(dest_ext_sc, probed.contributes_schema)
+                        synthesized_any_schema = True
+                    except (OSError, ValueError, YscbError):
+                        pass
                 try:
-                    dest_idx = resolve_contained_subpath(mod_dir, "tasks.index.json")
-                    atomic_write_json(dest_idx, compiled_idx.to_json_dict())
+                    dest_marker = resolve_contained_subpath(mod_dir, ".yscb_schemas_probed")
+                    Path(str(dest_marker)).write_text(f"{mf.version}\n", encoding="utf-8")
                 except (OSError, ValueError, YscbError):
                     pass
 
+        if synthesized_any_schema:
+            with self._reload_lock:
+                if not self._closed and not self._closing:
+                    self._config_store.reload()
+                    fresh_mfs = self._discover_allowed_manifests()
+                    self._contributes = ContributesAggregator(
+                        yscb_root=self._yscb_root,
+                        manifests=tuple(fresh_mfs.values()),
+                        live_specs=self._live_specs,
+                    )
+                    core_agg = _safe_aggregate_core(self._contributes)
+                    self._rebuild_vfs_from_core_agg(core_agg)
+                    self._rebuild_space_and_services_locked(core_agg)
+
+    def _discover_allowed_manifests(self) -> dict[ModuleId, ModuleManifest]:
+        """入->白名單濾清單->回dict"""
+        raw_mfs = discover_installed_manifests_map(self._yscb_root)
+        cfg_hp = try_resolve_contained_subpath(self._host_dir, "yscb.config.json")
+        has_host_cfg = cfg_hp is not None and not is_symlink_or_reparse(str(cfg_hp)) and os.path.isfile(str(cfg_hp))
+        if not has_host_cfg:
+            return raw_mfs
+        extracted = _extract_registered_mids_strict(self._host_dir, self._yscb_root)
+        allowed = (extracted if extracted is not None else frozenset({CORE_MODULE_ID})) | self._extra_module_ids
+        return {mid: mf for mid, mf in raw_mfs.items() if mid in allowed}
+
     def discover_installed_manifests(self) -> Mapping[ModuleId, ModuleManifest]:
-        return MappingProxyType(discover_installed_manifests_map(self._yscb_root))
+        """入->包唯讀清單->回Mapping"""
+        return MappingProxyType(self._discover_allowed_manifests())
 
     def collect_active_env_specs(self) -> tuple[EnvSpec, ...]:
-        manifests = discover_installed_manifests_map(self._yscb_root)
+        """入->去重環境規格->回tuple"""
+        manifests = self._discover_allowed_manifests()
         group_specs = ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
         specs: list[EnvSpec] = []
         seen: set[str] = set()
         for mod_id in sorted(group_specs.keys(), key=lambda m: m.value):
             spec = group_specs[mod_id]
-            if spec.env_hash.value not in seen:
-                seen.add(spec.env_hash.value)
+            if spec.dirname not in seen:
+                seen.add(spec.dirname)
                 specs.append(spec)
         return tuple(specs)
 
     def _compute_metadata_state_fingerprint_locked(self) -> str:
+        """入->組狀態指紋->回str"""
         evicted_part = ",".join(sorted(m.value for m in self._module_provider_opt.pending_evicted)) if self._module_provider_opt is not None else ""
         return f"{self._config_store.fingerprint()}|{_compute_peer_workspace_fingerprint(self._host_dir, self._yscb_root)}|{evicted_part}"
 
     def _compute_tier0_code_fingerprint(self) -> str:
+        """入->雜湊Tier0碼->回str"""
         h = hashlib.sha256()
-        manifests = discover_installed_manifests_map(self._yscb_root)
+        manifests = self._discover_allowed_manifests()
         for mod_id in sorted(manifests.keys(), key=lambda m: m.value):
             if mod_id == CORE_MODULE_ID or manifests[mod_id].is_tier1:
                 continue
@@ -1805,12 +2242,13 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         return h.hexdigest()
 
     def _refresh_kernel_components_locked(self, *, clear_tier0_output_cache: bool) -> None:
+        """入f->持鎖重載組件->回None"""
         if clear_tier0_output_cache:
             self._evict_cached_tier0_output_pkgs_locked()
         if self._module_provider_opt is not None:
             self._module_provider_opt.invalidate_cache()
         self._config_store.reload()
-        manifests_map = discover_installed_manifests_map(self._yscb_root)
+        manifests_map = self._discover_allowed_manifests()
         self._contributes.reload(
             manifests=tuple(manifests_map.values()),
             live_specs=self._live_specs,
@@ -1822,10 +2260,12 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         self._applied_tier0_code_fp = self._compute_tier0_code_fingerprint()
 
     def _is_current_thread_refreshing_locked(self) -> bool:
+        """入->查重整中->回bool"""
         return self._refresh_depth_by_tid.get(threading.get_ident(), 0) > 0
 
     @contextmanager
     def _kernel_refresh_guard(self) -> Iterator[None]:
+        """入->防遞迴重載->回CtxMgr"""
         tid_num = threading.get_ident()
         with self._reload_lock:
             self._refresh_depth_by_tid[tid_num] = self._refresh_depth_by_tid.get(tid_num, 0) + 1
@@ -1841,6 +2281,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
 
     @contextmanager
     def installer_transaction_lock(self, cancel_token: Optional[CancellationToken] = None) -> Iterator[None]:
+        """入tok->取tx排他鎖->回CtxMgr"""
         with self._installer_op_lock:
             if self._installer_lock_depth > 0:
                 self._installer_lock_depth += 1
@@ -1866,6 +2307,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 flock.release()
 
     def _on_provider_reloaded(self) -> None:
+        """入->驗指紋刷新->回None"""
         with self._reload_lock:
             if self._closed or self._closing or self._is_current_thread_refreshing_locked():
                 return
@@ -1881,9 +2323,11 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                     self._refresh_kernel_components_locked(clear_tier0_output_cache=False)
 
     def is_daemon_quiesced(self) -> bool:
+        """入->判宿主靜默->回bool"""
         return bool(self._is_daemon_host and self._dispatcher.reload_gate.is_globally_quiesced())
 
     def on_config_view_reload_requested(self) -> None:
+        """入->延後或重載->回None"""
         if self.is_daemon_quiesced():
             with self._reload_lock:
                 self._deferred_quiesce_space_sync = True
@@ -1913,6 +2357,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             self._reap_expired_retired_children()
 
     def has_running_daemon(self) -> bool:
+        """入->查運行Daemon->回bool"""
         with self._reload_lock:
             refs = list(self._built_daemons)
         for ref in refs:
@@ -1925,6 +2370,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         return False
 
     def refresh_dynamic_spaces_only(self) -> tuple[str, ...]:
+        """入->重建空間算差異->回tuple或拋錯"""
         with self._kernel_refresh_guard():
             with self._reload_lock:
                 if self._closed:
@@ -1962,6 +2408,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             return diff_ids
 
     def config_and_contributes_fingerprint(self) -> str:
+        """入->算組態指紋->回str"""
         return _compute_config_and_contributes_fingerprint(
             self._host_dir,
             self._yscb_root,
@@ -1969,6 +2416,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         )
 
     def reload_config_only(self, changed_paths: Sequence[str] = ()) -> bool:
+        """入p->刷新組態->回bool或拋錯"""
         with self._kernel_refresh_guard():
             with self._reload_lock:
                 if self._closed:
@@ -1987,6 +2435,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             return bool(disp_changed or meta_changed)
 
     def evict_local_modules_before_remove(self, modules: Sequence[ModuleId]) -> None:
+        """入m->預驅逐卸載->回None或拋錯"""
         with self._reload_lock:
             if self._closed or self._closing:
                 raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, "WorkspaceKernel is closed.")
@@ -2001,6 +2450,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             self._module_provider.set_pending_evicted(frozenset())
 
     def reload_workspace_metadata(self) -> None:
+        """入->重建全組件->回None或拋錯"""
         with self._kernel_refresh_guard():
             with self._reload_lock:
                 if self._closed or self._closing:
@@ -2016,6 +2466,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         quiesce_epoch: Optional[int],
         core_handoff: bool = False,
     ) -> None:
+        """入p->持鎖排同步->回None"""
         with self._reload_lock:
             prev = self._pending_daemon_sync
             if prev is not None:
@@ -2038,6 +2489,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 )
 
     def _deliver_daemon_sync_pair(self, pending_sync: _PendingDaemonSync) -> None:
+        """入s->發交棒恢復重載->回None"""
         if probe_daemon_endpoint(self._cache_dir, self._yscb_root) is None:
             return
         if pending_sync.core_handoff:
@@ -2061,13 +2513,22 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             return
         if pending_sync.quiesced:
             res_payload = DataclassCodec.encode_object(DaemonResumeControl(expected_epoch=pending_sync.quiesce_epoch))
-            _ = query_daemon_control(
+            res_rep = query_daemon_control(
                 self._cache_dir,
                 self._yscb_root,
                 FrameKind.CONTROL_RESUME,
                 res_payload,
                 timeout_ms=5000,
             )
+            if isinstance(res_rep, Mapping) and res_rep.get("reloaded") is False and not res_rep.get("handoff"):
+                rel_payload = DataclassCodec.encode_object(DaemonReloadControl(modules=()))
+                _ = query_daemon_control(
+                    self._cache_dir,
+                    self._yscb_root,
+                    FrameKind.CONTROL_RELOAD,
+                    rel_payload,
+                    timeout_ms=5000,
+                )
         else:
             rel_payload = DataclassCodec.encode_object(DaemonReloadControl(modules=()))
             _ = query_daemon_control(
@@ -2079,6 +2540,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             )
 
     def flush_pending_daemon_sync(self) -> None:
+        """入->鎖外派同步->回None"""
         with self._reload_lock:
             pending_sync = self._pending_daemon_sync
             self._pending_daemon_sync = None
@@ -2090,12 +2552,14 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             self._notify_dynamic_space_mutation()
 
     def rebuild_tasks_index_cache(self) -> None:
+        """入->重建索引快取->回None"""
         self._persist_core_disk_index_if_present()
         core_idx = compile_tasks_index(CoreSystemModule)
-        cache = WorkspaceTasksIndexCache(self._yscb_root, builtin_indices=(core_idx,))
+        cache = WorkspaceTasksIndexCache(self._yscb_root, builtin_indices=(core_idx,), host_dir=self._host_dir)
         _ = cache.load_all(force_rebuild=True)
 
     def _notify_dynamic_space_mutation(self) -> None:
+        """入->發空間RPC->回None"""
         if self._is_daemon_host or self.has_running_daemon():
             return
         if probe_daemon_endpoint(self._cache_dir, self._yscb_root) is None:
@@ -2143,6 +2607,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                     self._pending_dynamic_space_notify = True
 
     def _schedule_or_notify_dynamic_space_mutation(self) -> None:
+        """入->即發或排鉤->回None"""
         if self._is_daemon_host or self.has_running_daemon() or resolve_active_call_tree_id() is None:
             self._notify_dynamic_space_mutation()
             return
@@ -2151,6 +2616,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 self._pending_dynamic_space_notify = True
 
     def set_dynamic_space(self, owner: ModuleId, name: str, spec: SpaceSpec) -> bool:
+        """入p->空間鎖寫入同步->回bool或拋錯"""
         with self.space_sync_guard():
             with self._reload_lock:
                 if self._closed or (self._closing and self._dispatcher.active_turn_count == 0):
@@ -2163,6 +2629,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         return changed
 
     def clear_dynamic_spaces(self, owner: ModuleId, name: Optional[str] = None, *, sync: bool = True) -> int:
+        """入p->空間鎖清除同步->回int或拋錯"""
         with self.space_sync_guard():
             with self._reload_lock:
                 if self._closed or (self._closing and self._dispatcher.active_turn_count == 0):
@@ -2179,6 +2646,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
 
     @contextmanager
     def _space_sync_file_lock(self) -> Iterator[None]:
+        """入->取space檔鎖->回CtxMgr"""
         with self._space_sync_op_lock:
             if self._space_sync_lock_depth > 0:
                 self._space_sync_lock_depth += 1
@@ -2200,10 +2668,12 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
 
     @contextmanager
     def space_sync_guard(self) -> Iterator[None]:
+        """入->入空間互斥->回CtxMgr"""
         with self._space_sync_file_lock():
             yield
 
     def sync_gitignore_and_readonly(self) -> JsonObject:
+        """入->同步忽略唯讀鎖->回dict或拋錯"""
         with self.space_sync_guard():
             with self._reload_lock:
                 if self._closed:
@@ -2436,6 +2906,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         *,
         cancel_token: Optional[CancellationToken] = None,
     ) -> None:
+        """入m/r->冷派發遷移->回None或拋錯"""
         mig_tid = TaskId(f"{module_id.value}.yscb_on_migrate")
         out = self._dispatcher.invoke(
             InvokeRequest(
@@ -2464,6 +2935,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         watcher_debounce_sec: float = 0.5,
         self_restart_argv: Optional[Sequence[str]] = None,
     ) -> WorkspaceDaemon:
+        """入p->組裝Daemon->回實例或拋錯"""
         with self._reload_lock:
             if self._closed or self._closing:
                 raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, "WorkspaceKernel is closed.")
@@ -2517,6 +2989,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         return daemon
 
     def _is_daemon_spawn_in_progress(self) -> bool:
+        """入->驗租約PID->回bool"""
         lease_hp = resolve_contained_subpath(self._cache_dir, DAEMON_SUBDIR, "spawn_lease.json")
         lease_doc = read_json_dict(lease_hp)
         if lease_doc is None:
@@ -2537,9 +3010,11 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         )
 
     def has_deferred_daemon(self) -> bool:
+        """入->查延遲旗標->回bool"""
         return self._deferred_daemon_console_mode is not None
 
     def run_deferred_daemon(self, *, on_ready: Optional[Callable[[], None]] = None) -> tuple[bool, int]:
+        """入cb->跑延遲Daemon->回tuple"""
         run_mode = self._deferred_daemon_console_mode
         self._deferred_daemon_console_mode = None
         if run_mode is None:
@@ -2555,6 +3030,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         return (res.acquired_lock, res.daemon_rc)
 
     def spawn_or_run_daemon(self, *, console: bool, detach: bool, supervisor: bool = False) -> JsonObject:
+        """入f->排前景或拉背景->回dict或拋錯"""
         with self._reload_lock:
             if self._closed or self._closing:
                 raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, "WorkspaceKernel is closed.")
@@ -2603,6 +3079,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         }
 
     def close(self) -> None:
+        """入->關子核Daemon派發DB日誌->回None或拋錯"""
         with self._reload_lock:
             if self._closed or self._closing:
                 return
@@ -2662,7 +3139,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         finally:
             unbind_locale_getter_owner(self._dispatcher)
             unbind_locale_getter_dialect(self._locale_getter_fn)
-            unbind_system_kernel(self._yscb_root, self)
+            _unbind_system_kernel_internal(self._yscb_root, self)
 
         for late_k in reversed(late_children):
             try:
@@ -2703,7 +3180,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
 
 
 class WorkspaceKernelFactory:
-    """Single Composition Root factory constructing wired WorkspaceKernel and CLI/Daemon sessions."""
+    """頂層組裝根靜態工廠；無狀態"""
 
     @staticmethod
     def create(
@@ -2716,6 +3193,8 @@ class WorkspaceKernelFactory:
         yscb_script_path: Optional[HostPath] = None,
         dialect: Optional[str] = None,
     ) -> WorkspaceKernel:
+        """入p/m->驗特權建核->回內核或拋錯"""
+        assert_privileged_host_surface_allowed("WorkspaceKernelFactory.create")
         if not isinstance(host_dir, HostPath) or not isinstance(yscb_root, HostPath):
             raise TypeError("host_dir and yscb_root must be HostPath instances")
         require_pure_bool(is_daemon_host, "is_daemon_host")
@@ -2735,6 +3214,11 @@ class WorkspaceKernelFactory:
                 coerced.append(item.to_yscb_module())
             elif isinstance(item, YscbModule):
                 coerced.append(item)
+                m_cfg, m_eps = lookup_compiled_module_contracts(item)
+                if m_cfg is not None:
+                    extra_cfg_types[item.module_id] = m_cfg
+                if m_eps:
+                    extra_live_specs[item.module_id] = m_eps
             else:
                 raise TypeError(f"Unsupported extra_modules entry: {item!r}")
         return WorkspaceKernel(
@@ -2757,6 +3241,8 @@ class WorkspaceKernelFactory:
         *,
         yscb_script_path: Optional[HostPath] = None,
     ) -> CliKernelSession:
+        """入p/c->驗特權建會期->回會期或拋錯"""
+        assert_privileged_host_surface_allowed("WorkspaceKernelFactory.open_cli_session")
         if not isinstance(host_dir, HostPath) or not isinstance(yscb_root, HostPath):
             raise TypeError("host_dir and yscb_root must be HostPath instances")
         require_pure_bool(force_cold, "force_cold")
@@ -2772,10 +3258,13 @@ class WorkspaceKernelFactory:
         host_dir: HostPath,
         yscb_root: HostPath,
     ) -> tuple[object, Callable[[], None]]:
+        """入p->綁惰性埠至core->回tuple"""
+        assert_privileged_host_surface_allowed("WorkspaceKernelFactory.open_sdk_core_session")
         lazy_port = _LazySdkKernelPort(host_dir=host_dir, yscb_root=yscb_root)
         ymod = CoreSystemModule(lazy_port).to_yscb_module()
         lazy_port.bind_core_module(ymod)
         register_sdk_core_post_call_hook(ymod, lazy_port.flush_pending_daemon_sync)
+        register_sdk_core_modules_binder(ymod, lazy_port.bind_user_modules)
 
         def _close_lazy_port() -> None:
             lazy_port.close()
@@ -2784,51 +3273,159 @@ class WorkspaceKernelFactory:
 
     @staticmethod
     def builtin_cli_indices() -> tuple[ModuleTasksIndex, ...]:
+        """入->編core索引->回tuple"""
         return (compile_tasks_index(CoreSystemModule),)
 
 
+class _SdkChildDispatcherPool:
+    """SDK跨倉子核池；_lock護快取"""
+
+    def __init__(self, host_dir: Optional[HostPath], yscb_root: HostPath) -> None:
+        """入p->建_lock容器->回None"""
+        self._parent_host = host_dir
+        self._parent_root = yscb_root
+        self._lock = threading.RLock()
+        self._closed = False
+        self._children: dict[str, tuple[WorkspaceKernel, str]] = {}
+        self._retired: list[WorkspaceKernel] = []
+
+    def resolve_child(self, peer_ws: HostPath) -> RuntimeDispatcher:
+        """入peer->複用或建子核->回派發器或拋錯"""
+        active_peer = _lookup_active_system_kernel_internal(peer_ws)
+        if (
+            isinstance(active_peer, WorkspaceKernel)
+            and not active_peer.is_managed_child
+            and not active_peer.is_daemon_host
+            and (
+                not active_peer.is_force_cold
+                or active_peer.has_extra_modules
+                or active_peer.dispatcher.active_turn_count > 0
+            )
+            and not active_peer.is_closed
+            and not active_peer.is_closing
+            and active_peer.dispatcher.container_lifecycle.state != ContainerState.STOPPED
+        ):
+            return active_peer.dispatcher
+        peer_host_dir = _discover_peer_workspace_host_dir(peer_ws)
+        peer_fp = _compute_peer_workspace_fingerprint(peer_host_dir, peer_ws)
+        key = peer_ws.comparison_key
+        with self._lock:
+            if self._closed:
+                raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, "SDK child workspace dispatcher pool is closed.")
+            existing = self._children.get(key)
+            if existing is not None:
+                cur_k, cur_fp = existing
+                cur_stopped = cur_k.dispatcher.container_lifecycle.state == ContainerState.STOPPED
+                if not cur_k.is_closed and not cur_k.is_closing and not cur_stopped and cur_k.host_dir == peer_host_dir:
+                    if cur_fp == peer_fp:
+                        return cur_k.dispatcher
+                    try:
+                        cur_k.ensure_installed_tasks_indices()
+                        cur_k.reload_workspace_metadata()
+                        new_fp = _compute_peer_workspace_fingerprint(peer_host_dir, peer_ws)
+                        self._children[key] = (cur_k, new_fp)
+                        return cur_k.dispatcher
+                    except YscbError:
+                        self._children.pop(key, None)
+                        self._retired.append(cur_k)
+                else:
+                    self._children.pop(key, None)
+                    if not cur_k.is_closed and not cur_k.is_closing:
+                        self._retired.append(cur_k)
+            with _InternalKernelBuildGuard.scope():
+                built = WorkspaceKernel(
+                    host_dir=peer_host_dir,
+                    yscb_root=peer_ws,
+                    is_daemon_host=False,
+                    force_cold=False,
+                    extra_modules=(),
+                    yscb_script_path=None,
+                    is_managed_child=True,
+                    allow_auto_spawn=False,
+                )
+            register_managed_child_dispatcher(built.dispatcher)
+            self._children[key] = (built, _compute_peer_workspace_fingerprint(peer_host_dir, peer_ws))
+            return built.dispatcher
+
+    def close(self) -> None:
+        """入->清池鎖外關核->回None"""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            to_close = [*self._retired, *(k for k, _ in self._children.values())]
+            self._retired.clear()
+            self._children.clear()
+        _close_retired_kernels_safely(to_close)
+
+
+def open_sdk_child_dispatcher_pool(
+    host_dir: Optional[HostPath],
+    yscb_root: HostPath,
+) -> tuple[Callable[[HostPath], object], Callable[[], None]]:
+    """入p->驗特權建池->回tuple"""
+    assert_privileged_host_surface_allowed("open_sdk_child_dispatcher_pool")
+    pool = _SdkChildDispatcherPool(host_dir, yscb_root)
+    return (pool.resolve_child, pool.close)
+
+
 class _DaemonConfigViewAdapter(ConfigViewPort):
-    """ConfigViewPort bridge exposing live SpaceRegistry watch roots to WorkspaceDaemon without signature changes."""
+    """監看根與重載配接器；持固定引用"""
 
     def __init__(self, kernel: WorkspaceKernel) -> None:
+        """入k->綁引用->回None"""
         self._kernel = kernel
 
     def get_module_value(self, module_id: ModuleId, dotted_key: str, default: JsonValue = None) -> JsonValue:
+        """入m/k->攔監看根或取值->回JsonValue"""
         if module_id == CORE_MODULE_ID and dotted_key == "_yscb_space_watch_roots":
             return [str(p) for p in self._kernel.space_registry.collect_watch_roots()]
         return self._kernel.config_store.get_module_value(module_id, dotted_key, default=default)
 
     def fingerprint(self) -> str:
+        """入->算組態指紋->回str"""
         return self._kernel.config_and_contributes_fingerprint()
 
     def reload(self) -> None:
+        """入->觸發重載->回None"""
         self._kernel.on_config_view_reload_requested()
 
 
 @dataclass(frozen=True, slots=True)
 class _Tier0OutputCacheEntry:
+    """Tier0指紋與輸出型別凍結快取項"""
     fingerprint: str
     package_key: str
     output_types: Mapping[TaskId, object]
 
 
 class _LazySdkKernelPort(SystemKernelPort):
-    """Zero-overhead lazy SystemKernelPort materializing a cold WorkspaceKernel only on local core.* task execution."""
+    """SDK按需建冷核惰性埠；_lock護單例"""
 
     def __init__(self, *, host_dir: HostPath, yscb_root: HostPath) -> None:
+        """入p->建_lock空槽->回None"""
         self._host_dir = host_dir
         self._yscb_root = yscb_root
         self._lock = threading.RLock()
         self._inner: Optional[WorkspaceKernel] = None
+        self._retired_inners: list[WorkspaceKernel] = []
         self._core_ymod_ref: Optional[weakref.ref[object]] = None
+        self._user_modules: tuple[YscbModule, ...] = ()
         self._bound_inner_id: Optional[int] = None
         self._closed = False
 
     def bind_core_module(self, core_ymod: object) -> None:
+        """入m->_lock存弱引用->回None"""
         with self._lock:
             self._core_ymod_ref = weakref.ref(core_ymod)
 
+    def bind_user_modules(self, user_modules: Sequence[object]) -> None:
+        """入m->_lock存契約->回None"""
+        with self._lock:
+            self._user_modules = tuple(m for m in user_modules if isinstance(m, YscbModule))
+
     def _resolve_effective_host_dir_locked(self) -> HostPath:
+        """入->持鎖查宿主->回HostPath"""
         if self._host_dir != self._yscb_root or (self._host_dir.path / "yscb.config.json").is_file():
             return self._host_dir
         found_host = probe_workspace_host_dir(self._yscb_root)
@@ -2838,26 +3435,37 @@ class _LazySdkKernelPort(SystemKernelPort):
         return self._host_dir
 
     def _ensure(self) -> SystemKernelPort:
-        stale_inner: Optional[WorkspaceKernel] = None
+        """入->_lock建核綁派發->回埠或拋錯"""
         with self._lock:
             if self._closed:
                 raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, f"SDK core session for '{self._yscb_root}' is closed.")
             eff_host = self._resolve_effective_host_dir_locked()
             if self._inner is not None and not self._inner.is_closed and self._inner.host_dir != eff_host:
-                stale_inner = self._inner
+                self._retired_inners.append(self._inner)
                 self._inner = None
                 self._bound_inner_id = None
             if self._inner is None or self._inner.is_closed:
-                self._inner = WorkspaceKernel(
-                    host_dir=eff_host,
-                    yscb_root=self._yscb_root,
-                    is_daemon_host=False,
-                    force_cold=True,
-                    extra_modules=(),
-                    yscb_script_path=None,
-                    is_managed_child=True,
-                    allow_auto_spawn=False,
-                )
+                extra_cfgs: dict[ModuleId, type[object]] = {}
+                extra_specs: dict[ModuleId, Sequence[ExtensionPointSpec[object]]] = {}
+                for um in self._user_modules:
+                    u_cfg, u_eps = lookup_compiled_module_contracts(um)
+                    if u_cfg is not None:
+                        extra_cfgs[um.module_id] = u_cfg
+                    if u_eps:
+                        extra_specs[um.module_id] = u_eps
+                with _InternalKernelBuildGuard.scope():
+                    self._inner = WorkspaceKernel(
+                        host_dir=eff_host,
+                        yscb_root=self._yscb_root,
+                        is_daemon_host=False,
+                        force_cold=True,
+                        extra_modules=(),
+                        yscb_script_path=None,
+                        extra_config_types=extra_cfgs,
+                        extra_live_specs=extra_specs,
+                        is_managed_child=True,
+                        allow_auto_spawn=False,
+                    )
                 self._bound_inner_id = None
             active_inner = self._inner
             if self._bound_inner_id != id(active_inner) and self._core_ymod_ref is not None:
@@ -2867,104 +3475,129 @@ class _LazySdkKernelPort(SystemKernelPort):
                     if binder is not None:
                         binder(active_inner.dispatcher)
                         self._bound_inner_id = id(active_inner)
-        if stale_inner is not None:
-            stale_inner.close()
         return active_inner
 
     def close(self) -> None:
+        """入->取核鎖外關->回None"""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
             inner = self._inner
+            retired = tuple(self._retired_inners)
+            self._retired_inners.clear()
             self._inner = None
+        to_close: list[WorkspaceKernel] = list(retired)
         if inner is not None:
-            inner.close()
+            to_close.append(inner)
+        _close_retired_kernels_safely(to_close)
 
     @property
     def is_closed(self) -> bool:
+        """入->讀_closed->回bool"""
         return self._closed
 
     @property
     def is_closing(self) -> bool:
+        """入->讀_closed->回bool"""
         return self._closed
 
     @property
     def is_managed_child(self) -> bool:
+        """入->固定值->回True"""
         return True
 
     @property
     def host_dir(self) -> HostPath:
+        """入->_lock解宿主->回HostPath"""
         with self._lock:
             return self._resolve_effective_host_dir_locked()
 
     @property
     def yscb_root(self) -> HostPath:
+        """入->讀根路徑->回HostPath"""
         return self._yscb_root
 
     @property
     def cache_dir(self) -> HostPath:
+        """入->_ensure->回HostPath"""
         return self._ensure().cache_dir
 
     @property
     def config_store(self) -> ConfigStore:
+        """入->_ensure->回CfgStore"""
         return self._ensure().config_store
 
     @property
     def snapshot_vault(self) -> SnapshotVault:
+        """入->_ensure->回Vault"""
         return self._ensure().snapshot_vault
 
     @property
     def contributes_aggregator(self) -> ContributesAggregator:
+        """入->_ensure->回聚合器"""
         return self._ensure().contributes_aggregator
 
     @property
     def mount_table(self) -> UriMountTable:
+        """入->_ensure->回掛載表"""
         return self._ensure().mount_table
 
     @property
     def readonly_policy(self) -> ReadonlyPolicy:
+        """入->_ensure->回策略"""
         return self._ensure().readonly_policy
 
     @property
     def kernel_vfs(self) -> KernelVfs:
+        """入->_ensure->回Vfs"""
         return self._ensure().kernel_vfs
 
     @property
     def space_registry(self) -> SpaceRegistry:
+        """入->_ensure->回空間表"""
         return self._ensure().space_registry
 
     @property
     def space_scanner(self) -> SpaceScanner:
+        """入->_ensure->回掃描器"""
         return self._ensure().space_scanner
 
     @property
     def gitignore_materializer(self) -> GitignoreMaterializer:
+        """入->_ensure->回物化器"""
         return self._ensure().gitignore_materializer
 
     @property
     def env_pool(self) -> ImmutableVenvPool:
+        """入->_ensure->回環境池"""
         return self._ensure().env_pool
 
     @property
     def env_probe(self) -> EnvHealthProbe:
+        """入->_ensure->回探測器"""
         return self._ensure().env_probe
 
     @property
     def env_gc(self) -> EnvGarbageCollector:
+        """入->_ensure->回回收器"""
         return self._ensure().env_gc
 
     @property
     def package_engine(self) -> OfflinePackageEngine:
+        """入->_ensure->回引擎"""
         return self._ensure().package_engine
 
     def list_route_specs(self) -> Sequence[TaskRouteSpec]:
+        """入->_ensure->回Sequence"""
         return self._ensure().list_route_specs()
 
     def ensure_installed_tasks_indices(self, module_ids: Optional[Iterable[ModuleId]] = None) -> None:
+        """入m->_ensure->回None"""
         self._ensure().ensure_installed_tasks_indices(module_ids)
 
     def resolve_module_config_type(self, module_id: ModuleId) -> Optional[type[object]]:
+        """入m->_ensure->回type?"""
         return self._ensure().resolve_module_config_type(module_id)
 
     def invoke_internal_migration(
@@ -2975,19 +3608,23 @@ class _LazySdkKernelPort(SystemKernelPort):
         *,
         cancel_token: Optional[CancellationToken] = None,
     ) -> None:
+        """入p->_ensure->回None"""
         self._ensure().invoke_internal_migration(module_id, mig_req, call_tree_id, cancel_token=cancel_token)
 
     @contextmanager
     def installer_transaction_lock(self, cancel_token: Optional[CancellationToken] = None) -> Iterator[None]:
+        """入t->_ensure->回CtxMgr"""
         with self._ensure().installer_transaction_lock(cancel_token):
             yield
 
     @contextmanager
     def space_sync_guard(self) -> Iterator[None]:
+        """入->_ensure->回CtxMgr"""
         with self._ensure().space_sync_guard():
             yield
 
     def has_running_daemon(self) -> bool:
+        """入->免物化查Daemon->回bool"""
         with self._lock:
             inner = self._inner
             closed = self._closed
@@ -2996,6 +3633,7 @@ class _LazySdkKernelPort(SystemKernelPort):
         return inner.has_running_daemon()
 
     def is_daemon_quiesced(self) -> bool:
+        """入->免物化查靜默->回bool"""
         with self._lock:
             inner = self._inner
             closed = self._closed
@@ -3004,15 +3642,19 @@ class _LazySdkKernelPort(SystemKernelPort):
         return inner.is_daemon_quiesced()
 
     def refresh_dynamic_spaces_only(self) -> tuple[str, ...]:
+        """入->_ensure->回tuple"""
         return self._ensure().refresh_dynamic_spaces_only()
 
     def reload_config_only(self, changed_paths: Sequence[str] = ()) -> bool:
+        """入p->_ensure->回bool"""
         return self._ensure().reload_config_only(changed_paths)
 
     def evict_local_modules_before_remove(self, modules: Sequence[ModuleId]) -> None:
+        """入m->_ensure->回None"""
         self._ensure().evict_local_modules_before_remove(modules)
 
     def reload_workspace_metadata(self) -> None:
+        """入->_ensure->回None"""
         self._ensure().reload_workspace_metadata()
 
     def schedule_post_close_daemon_sync(
@@ -3022,6 +3664,7 @@ class _LazySdkKernelPort(SystemKernelPort):
         quiesce_epoch: Optional[int],
         core_handoff: bool = False,
     ) -> None:
+        """入p->_ensure->回None"""
         self._ensure().schedule_post_close_daemon_sync(
             quiesced=quiesced,
             quiesce_epoch=quiesce_epoch,
@@ -3029,6 +3672,7 @@ class _LazySdkKernelPort(SystemKernelPort):
         )
 
     def flush_pending_daemon_sync(self) -> None:
+        """入->已建核沖同步->回None"""
         with self._lock:
             inner = self._inner
             closed = self._closed
@@ -3039,12 +3683,15 @@ class _LazySdkKernelPort(SystemKernelPort):
                 pass
 
     def rebuild_tasks_index_cache(self) -> None:
+        """入->_ensure->回None"""
         self._ensure().rebuild_tasks_index_cache()
 
     def set_dynamic_space(self, owner: ModuleId, name: str, spec: SpaceSpec) -> bool:
+        """入p->_ensure->回bool"""
         return self._ensure().set_dynamic_space(owner, name, spec)
 
     def clear_dynamic_spaces(self, owner: ModuleId, name: Optional[str] = None, *, sync: bool = True) -> int:
+        """入p->_ensure->回int"""
         return self._ensure().clear_dynamic_spaces(owner, name, sync=sync)
 
     def is_reserved_control_plane_path(
@@ -3054,6 +3701,7 @@ class _LazySdkKernelPort(SystemKernelPort):
         owner: Optional[str] = None,
         allow_any_module_storage: bool = False,
     ) -> bool:
+        """入hp->_ensure->回bool"""
         return self._ensure().is_reserved_control_plane_path(
             hp,
             owner=owner,
@@ -3061,35 +3709,165 @@ class _LazySdkKernelPort(SystemKernelPort):
         )
 
     def sync_gitignore_and_readonly(self) -> JsonObject:
+        """入->_ensure->回dict"""
         return self._ensure().sync_gitignore_and_readonly()
 
     def collect_active_env_specs(self) -> tuple[EnvSpec, ...]:
+        """入->_ensure->回tuple"""
         return self._ensure().collect_active_env_specs()
 
     def discover_installed_manifests(self) -> Mapping[ModuleId, ModuleManifest]:
+        """入->_ensure->回Mapping"""
         return self._ensure().discover_installed_manifests()
 
     def spawn_or_run_daemon(self, *, console: bool, detach: bool, supervisor: bool = False) -> JsonObject:
+        """入f->_ensure->回dict"""
         return self._ensure().spawn_or_run_daemon(console=console, detach=detach, supervisor=supervisor)
 
     def scoped_vfs_for_module(self, module_id: Optional[ModuleId]) -> ScopedVfs:
+        """入m->_ensure->回ScopedVfs"""
         return self._ensure().scoped_vfs_for_module(module_id)
 
 
+_TDispIn = TypeVar("_TDispIn")
+_TDispOut = TypeVar("_TDispOut")
+
+
 class _LazyCliDispatcherProxy:
-    """Lightweight CLI dispatcher proxy intercepting foreground daemon start before creating a cold kernel."""
+    """攔前景Daemon與熱RPC之CLI代理；無狀態"""
 
     def __init__(self, session: _LazyCliKernelSession) -> None:
+        """入s->綁會期->回None"""
         self._session = session
+
+    def _real(self) -> RuntimeDispatcher:
+        """入->物化取派發->回派發器"""
+        return self._session.ensure_kernel().dispatcher
+
+    @property
+    def is_daemon_host(self) -> bool:
+        """入->免物化查宿主->回bool"""
+        live = self._session.peek_kernel()
+        return live.dispatcher.is_daemon_host if live is not None else False
+
+    @property
+    def cache_dir(self) -> HostPath:
+        """入->讀快取根->回HostPath"""
+        live = self._session.peek_kernel()
+        return live.dispatcher.cache_dir if live is not None else self._session.cache_dir
+
+    @property
+    def container_lifecycle(self) -> WorkerContainerLifecycle:
+        """入->_real->回生命週期"""
+        return self._real().container_lifecycle
+
+    @property
+    def tier1_pool(self) -> Tier1WorkerPool:
+        """入->_real->回進程池"""
+        return self._real().tier1_pool
+
+    @property
+    def reload_gate(self) -> LifecycleReloadGate:
+        """入->_real->回閘門"""
+        return self._real().reload_gate
+
+    @property
+    def coordinator(self) -> CoordinatorPort:
+        """入->_real->回協調器"""
+        return self._real().coordinator
+
+    @property
+    def module_provider(self) -> ModuleProviderPort:
+        """入->_real->回提供者"""
+        return self._real().module_provider
+
+    @property
+    def active_turn_count(self) -> int:
+        """入->免物化讀輪次->回int"""
+        live = self._session.peek_kernel()
+        return live.dispatcher.active_turn_count if live is not None else 0
+
+    @property
+    def flight_log_router(self) -> Optional[FlightLogRouter]:
+        """入->免物化讀路由->回路由?"""
+        live = self._session.peek_kernel()
+        return live.dispatcher.flight_log_router if live is not None else None
+
+    @property
+    def profiler_ring_buffer(self) -> Optional[ProfilerRingBuffer]:
+        """入->免物化讀緩衝->回緩衝?"""
+        live = self._session.peek_kernel()
+        return live.dispatcher.profiler_ring_buffer if live is not None else None
+
+    def bind_daemon_observability(
+        self,
+        *,
+        daemon_boot_id: str = "",
+        flight_log_router: Optional[FlightLogRouter] = None,
+        profiler_ring_buffer: Optional[ProfilerRingBuffer] = None,
+    ) -> None:
+        """入p->_real->回None"""
+        self._real().bind_daemon_observability(
+            daemon_boot_id=daemon_boot_id,
+            flight_log_router=flight_log_router,
+            profiler_ring_buffer=profiler_ring_buffer,
+        )
+
+    def drain_teardown_diagnostics(self) -> tuple[ErrorDetail, ...]:
+        """入->免物化排診斷->回tuple"""
+        live = self._session.peek_kernel()
+        return live.dispatcher.drain_teardown_diagnostics() if live is not None else ()
+
+    def list_route_specs(self) -> tuple[TaskRouteSpec, ...]:
+        """入->_real->回tuple"""
+        return self._real().list_route_specs()
+
+    def subscribed_modules(self, event_id: EventId) -> frozenset[ModuleId]:
+        """入e->_real->回frozenset"""
+        return self._real().subscribed_modules(event_id)
+
+    def warmup_daemon_container(self, only_modules: Optional[frozenset[ModuleId]] = None) -> None:
+        """入m->_real->回None"""
+        self._real().warmup_daemon_container(only_modules=only_modules)
+
+    @overload
+    def invoke(
+        self,
+        request: InvokeRequest,
+        *,
+        output_type: type[_TDispOut],
+        cancel_token: Optional[CancellationToken] = None,
+        on_progress: Optional[Callable[[JsonObject], None]] = None,
+    ) -> TaskOutcome[_TDispOut]: ...
+
+    @overload
+    def invoke(
+        self,
+        request: InvokeRequest,
+        *,
+        output_type: None = None,
+        cancel_token: Optional[CancellationToken] = None,
+        on_progress: Optional[Callable[[JsonObject], None]] = None,
+    ) -> TaskOutcome[JsonValue]: ...
 
     def invoke(
         self,
         request: InvokeRequest,
         *,
-        output_type: Optional[type[object]] = None,
+        output_type: Optional[type[_TDispOut]] = None,
         cancel_token: Optional[CancellationToken] = None,
         on_progress: Optional[Callable[[JsonObject], None]] = None,
-    ) -> TaskOutcome[object]:
+    ) -> TaskOutcome[_TDispOut] | TaskOutcome[JsonValue]:
+        """入req->驗未取消後試前景或熱RPC否則物化->回Outcome"""
+        if cancel_token is not None and cancel_token.is_cancelled:
+            return TaskOutcome(
+                ok=False,
+                error=ErrorDetail(
+                    ErrorCode.TASK_CANCELLED,
+                    cancel_token.reason or "Task cancelled.",
+                    source_task=str(request.task_id),
+                ),
+            )
         prop = request.propagation
         if (
             request.task_id == TaskId("core.daemon.start")
@@ -3117,6 +3895,14 @@ class _LazyCliDispatcherProxy:
                     profiler=request.active_profiler,
                     include_presentation=request.include_presentation,
                 )
+        if output_type is None:
+            fast_hot = self._session.try_fast_hot_invoke(
+                request,
+                cancel_token=cancel_token,
+                on_progress=on_progress,
+            )
+            if fast_hot is not None:
+                return fast_hot
         kernel = self._session.ensure_kernel(profiler=request.active_profiler)
         return kernel.dispatcher.invoke(
             request,
@@ -3125,9 +3911,116 @@ class _LazyCliDispatcherProxy:
             on_progress=on_progress,
         )
 
+    def invoke_daemon_rpc(
+        self,
+        payload: JsonObject,
+        cancel_token: CancellationToken,
+        on_progress: Callable[[JsonObject], None],
+        *,
+        pre_turn_id: str = "",
+    ) -> DaemonRpcInvokeReply:
+        """入p->_real->回Reply"""
+        return self._real().invoke_daemon_rpc(payload, cancel_token, on_progress, pre_turn_id=pre_turn_id)
+
+    def invoke_typed(
+        self,
+        task_meta: TaskMetadata[_TDispIn, _TDispOut],
+        req: _TDispIn,
+        *,
+        caller_cwd: Optional[HostPath] = None,
+        routing_policy: ClientRoutingPolicy = ClientRoutingPolicy.AUTO_SPAWN,
+        approval_scope: frozenset[TaskId] = frozenset(),
+        cancel_token: Optional[CancellationToken] = None,
+    ) -> TaskOutcome[_TDispOut]:
+        """入m/r->_real->回Outcome"""
+        return self._real().invoke_typed(
+            task_meta,
+            req,
+            caller_cwd=caller_cwd,
+            routing_policy=routing_policy,
+            approval_scope=approval_scope,
+            cancel_token=cancel_token,
+        )
+
+    def try_quiesce_global(self, *, drain_deadline: Optional[float] = None, leased: bool = False) -> bool:
+        """入p->_real->回bool"""
+        return self._real().try_quiesce_global(drain_deadline=drain_deadline, leased=leased)
+
+    def quiesce_global(self, grace_ms: int = 3000) -> None:
+        """入ms->_real->回None"""
+        self._real().quiesce_global(grace_ms=grace_ms)
+
+    def execute_daemon_quiesce_resume(
+        self,
+        *,
+        expected_epoch: Optional[int],
+        check_core_mutated: Callable[[], bool],
+        on_before_warmup: Callable[[], None],
+    ) -> QuiesceResumeResult:
+        """入p->_real->回結果"""
+        return self._real().execute_daemon_quiesce_resume(
+            expected_epoch=expected_epoch,
+            check_core_mutated=check_core_mutated,
+            on_before_warmup=on_before_warmup,
+        )
+
+    def resume_from_quiesce(self, *, on_before_warmup: Optional[Callable[[], None]] = None) -> None:
+        """入cb->_real->回None"""
+        self._real().resume_from_quiesce(on_before_warmup=on_before_warmup)
+
+    def reload_config_and_contributes(
+        self,
+        *,
+        changed_paths: Sequence[str] = (),
+        emit_event: bool = True,
+    ) -> bool:
+        """入p->_real->回bool"""
+        return self._real().reload_config_and_contributes(changed_paths=changed_paths, emit_event=emit_event)
+
+    def reload_affected_modules(self, modules: frozenset[ModuleId], grace_ms: int = 2000) -> None:
+        """入p->_real->回None"""
+        self._real().reload_affected_modules(modules, grace_ms=grace_ms)
+
+    def emit_background_event(
+        self,
+        event_id: EventId,
+        raw_payload: JsonObject,
+        *,
+        ordering: EventOrdering = EventOrdering.UNORDERED,
+    ) -> TurnExecutionReport:
+        """入p->_real->回報告"""
+        return self._real().emit_background_event(event_id, raw_payload, ordering=ordering)
+
+    def cancel_all_active_turns(self, reason: str = "Forced shutdown") -> None:
+        """入r->已建核消輪次->回None"""
+        live = self._session.peek_kernel()
+        if live is not None:
+            live.dispatcher.cancel_all_active_turns(reason=reason)
+
+    def shutdown(self, grace_ms: int = 3000) -> tuple[ErrorDetail, ...]:
+        """入ms->已建核關派發->回tuple"""
+        live = self._session.peek_kernel()
+        return live.dispatcher.shutdown(grace_ms=grace_ms) if live is not None else ()
+
+    def run_primary_step(self, request: InvokeRequest, turn: TurnScope) -> StepExecutionResult[JsonValue]:
+        """入r/t->_real->回結果"""
+        return self._real().run_primary_step(request, turn)
+
+    def run_event_step(
+        self,
+        batch: EventBatchEnvelope,
+        turn: TurnScope,
+    ) -> Sequence[StepExecutionResult[JsonValue]]:
+        """入b/t->_real->回序列"""
+        return self._real().run_event_step(batch, turn)
+
+    def finalize_turn_events(self, turn: TurnScope, *, abort_only: bool = False) -> Optional[ErrorDetail]:
+        """入t/a->_real->回錯誤?"""
+        return self._real().finalize_turn_events(turn, abort_only=abort_only)
+
 
 class _LazyCliKernelSession:
-    """Deferred CliKernelSession avoiding duplicate WorkspaceKernel instantiation on foreground daemon start."""
+    """延遲建核加速熱RPC與前景啟動之CLI會期；_lock護狀態"""
 
     def __init__(
         self,
@@ -3137,6 +4030,7 @@ class _LazyCliKernelSession:
         force_cold: bool,
         yscb_script_path: Optional[HostPath],
     ) -> None:
+        """入p/cold->建_lock代理->回None"""
         self._host_dir = host_dir
         self._yscb_root = yscb_root
         self._cache_dir = resolve_contained_subpath(yscb_root, DEFAULT_CACHE_DIRNAME)
@@ -3145,6 +4039,7 @@ class _LazyCliKernelSession:
         self._lock = threading.RLock()
         self._kernel: Optional[WorkspaceKernel] = None
         self._config_store_cache: Optional[ConfigStore] = None
+        self._core_output_types_cache: Optional[dict[TaskId, object]] = None
         self._dialect: Optional[str] = None
         self._raw_env_locale: Optional[str] = None
         self._dialect_applied = False
@@ -3155,15 +4050,28 @@ class _LazyCliKernelSession:
 
     @property
     def yscb_root(self) -> HostPath:
+        """入->讀根路徑->回HostPath"""
         return self._yscb_root
 
     @property
+    def cache_dir(self) -> HostPath:
+        """入->讀快取根->回HostPath"""
+        return self._cache_dir
+
+    def peek_kernel(self) -> Optional[WorkspaceKernel]:
+        """入->_lock窺內核->回內核?"""
+        with self._lock:
+            return self._kernel
+
+    @property
     def is_closed(self) -> bool:
+        """入->_lock窺關閉->回bool"""
         with self._lock:
             return self._closed
 
     @property
     def dispatcher(self) -> RuntimeDispatcher | _LazyCliDispatcherProxy:
+        """入->回真實或代理->回派發器"""
         with self._lock:
             if self._kernel is not None:
                 return self._kernel.dispatcher
@@ -3171,6 +4079,7 @@ class _LazyCliKernelSession:
 
     @property
     def config_store(self) -> Optional[ConfigStore]:
+        """入->_lock取CfgStore->回實例"""
         with self._lock:
             if self._kernel is not None:
                 return self._kernel.config_store
@@ -3178,7 +4087,205 @@ class _LazyCliKernelSession:
                 self._config_store_cache = ConfigStore(host_dir=self._host_dir, yscb_root=self._yscb_root)
             return self._config_store_cache
 
+    def try_fast_hot_invoke(
+        self,
+        request: InvokeRequest,
+        *,
+        cancel_token: Optional[CancellationToken] = None,
+        on_progress: Optional[Callable[[JsonObject], None]] = None,
+    ) -> Optional[TaskOutcome[object]]:
+        """入req->直連熱RPC（受理斷線禁重跑）->回結果?"""
+        prop = request.propagation
+        with self._lock:
+            if self._closed or self._force_cold or self._kernel is not None:
+                return None
+            cache_dir = self._cache_dir
+            ws_root = self._yscb_root
+        if (
+            request.workspace_root != ws_root
+            or request.task_id == TaskId("core.daemon.start")
+            or request.routing_policy == ClientRoutingPolicy.FORCE_COLD
+            or prop.in_event_chain
+            or bool(prop.call_stack)
+            or prop.from_hot_container
+            or prop.is_nested_call
+            or prop.is_internal_trigger
+            or (ws_root in prop.cold_shared_workspaces and request.routing_policy != ClientRoutingPolicy.STRICT_HOT)
+            or resolve_active_caller_module() is not None
+        ):
+            return None
+        if not (cache_dir.path / DAEMON_SUBDIR / DAEMON_ENDPOINT_FILENAME).is_file():
+            return None
+        if not request.external_flight_owner:
+            fl_env = read_flight_log_env()
+            has_core_cfg = (
+                (ws_root.path / "config" / "core" / "config.project.json").is_file()
+                or (ws_root.path / ".config.local" / "core" / "config.local.json").is_file()
+            )
+            cfg_st = self.config_store if has_core_cfg else None
+            fl_cfg = _load_flight_log_config(cfg_st) if cfg_st is not None else FlightLogConfig()
+            fl_router = FlightLogRouter(
+                resolve_contained_subpath(cache_dir, "logs"),
+                config=fl_cfg,
+                env=fl_env,
+            )
+            fl_enabled = fl_router.enabled
+            fl_router.close()
+            if fl_enabled:
+                return None
+        eff_tok = cancel_token or CancellationToken()
+        if eff_tok.is_cancelled:
+            return None
+        fallback_task = str(request.task_id)
+        try:
+            validate_wire_json_object(request.raw_input, max_depth=MAX_USER_JSON_DEPTH, label="InvokeRequest.raw_input")
+        except (TypeError, ValueError) as exc:
+            return TaskOutcome(
+                ok=False,
+                error=ErrorDetail(
+                    ErrorCode.CODEC_VALIDATION_FAILED,
+                    f"Invalid InvokeRequest.raw_input: {safe_exception_summary(exc)}",
+                    source_task=fallback_task,
+                ),
+            )
+        try:
+            idx_cache = WorkspaceTasksIndexCache(
+                ws_root,
+                builtin_indices=WorkspaceKernelFactory.builtin_cli_indices(),
+                host_dir=self._host_dir,
+            )
+            all_indices = idx_cache.load_all(force_rebuild=False)
+        except (OSError, ValueError, YscbError):
+            return None
+        matched_entry = None
+        for mod_idx in all_indices:
+            if mod_idx.module_id == request.task_id.module_id:
+                for cand_t in mod_idx.tasks:
+                    if cand_t.task_id == request.task_id:
+                        matched_entry = cand_t
+                        break
+                break
+        if matched_entry is None:
+            return None
+        if (
+            matched_entry.dispatch_mode == DispatchMode.COLD_ONLY
+            or matched_entry.mutation_scope != SelfMutationScope.NONE
+            or matched_entry.interactive_tty
+        ):
+            return None
+        req_tmo = matched_entry.timeout_ms
+        rpc_tmo = None if req_tmo is None else req_tmo + 250
+        eff_tree_id = resolve_active_call_tree_id() or prop.call_tree_id or uuid.uuid4().hex
+        eff_prop = replace(prop, call_tree_id=eff_tree_id, profile_mem=request.profile_mem)
+        try:
+            wire_payload = DataclassCodec.encode_envelope(
+                DaemonRpcInvokeEnvelope(
+                    task_id=request.task_id,
+                    raw_input=request.raw_input,
+                    workspace_root=request.workspace_root,
+                    caller_cwd=request.caller_cwd,
+                    caller_env=sanitize_caller_env(request.caller_env),
+                    caller_surface=request.caller_surface,
+                    priority=request.priority,
+                    approval_scope=request.approval_scope,
+                    allow_conditional=request.allow_conditional,
+                    timeout_ms=req_tmo,
+                    propagation=eff_prop,
+                    client_owns_flight_logs=request.external_flight_owner,
+                    include_presentation=request.include_presentation,
+                )
+            )
+        except (YscbError, TypeError, ValueError):
+            return None
+        raw_out = call_ephemeral_daemon_rpc(
+            (cache_dir, ws_root),
+            wire_payload,
+            on_progress=on_progress,
+            cancel_token=eff_tok,
+            timeout_ms=rpc_tmo,
+        )
+        if raw_out is None:
+            return None
+        if not raw_out.was_accepted:
+            if eff_tok.is_cancelled:
+                return TaskOutcome(
+                    ok=False,
+                    error=ErrorDetail(
+                        ErrorCode.TASK_CANCELLED,
+                        eff_tok.reason or "Task cancelled.",
+                        source_task=fallback_task,
+                    ),
+                )
+            if raw_out.error_code in (
+                ErrorCode.CODEC_VALIDATION_FAILED,
+                ErrorCode.PAYLOAD_TOO_LARGE,
+                ErrorCode.TASK_CANCELLED,
+                ErrorCode.TASK_PREEMPTED,
+                ErrorCode.TASK_TIMEOUT,
+            ):
+                return TaskOutcome(
+                    ok=False,
+                    error=ErrorDetail(
+                        raw_out.error_code,
+                        raw_out.error_message or raw_out.error_code.value,
+                        source_task=fallback_task,
+                    ),
+                )
+            return None
+        if raw_out.transport_lost:
+            return TaskOutcome(
+                ok=False,
+                error=ErrorDetail(
+                    ErrorCode.TRANSPORT_LOST,
+                    raw_out.error_message or "Daemon connection lost after CALL_ACCEPTED; refusing automatic re-run.",
+                    source_task=fallback_task,
+                ),
+                executed_hot=True,
+            )
+        if raw_out.error_code is not None:
+            return TaskOutcome(
+                ok=False,
+                error=ErrorDetail(
+                    raw_out.error_code,
+                    raw_out.error_message or raw_out.error_code.value,
+                    source_task=fallback_task,
+                ),
+                executed_hot=True,
+            )
+        if raw_out.result_payload is None:
+            return TaskOutcome(
+                ok=False,
+                error=ErrorDetail(
+                    ErrorCode.TRANSPORT_LOST,
+                    "Daemon returned empty payload after CALL_ACCEPTED; refusing automatic re-run.",
+                    source_task=fallback_task,
+                ),
+                executed_hot=True,
+            )
+        try:
+            reply = DataclassCodec.decode_envelope(DaemonRpcInvokeReply, raw_out.result_payload)
+        except YscbError as exc:
+            return TaskOutcome(ok=False, error=exc.detail.with_fallback_task(fallback_task), executed_hot=True)
+        if request.active_profiler is not None and reply.profiler_tree is not None:
+            decoded_prof = decode_profiler_snapshot(reply.profiler_tree)
+            if decoded_prof is not None:
+                request.active_profiler.merge_subtree(decoded_prof, mount_path="DaemonRPC")
+        err = reply.error.with_fallback_task(fallback_task) if reply.error is not None else None
+        return TaskOutcome(
+            ok=reply.ok,
+            value=reply.raw_value,
+            error=err,
+            event_diagnostics=reply.event_diagnostics,
+            teardown_diagnostics=reply.teardown_diagnostics,
+            coalesced=reply.coalesced,
+            executed_hot=True,
+            rendered_text=reply.rendered_text,
+            exit_code=reply.exit_code,
+        )
+
+    # Why: 零匯入說明與快速前景探測路徑延後實例化重型內核，避免純查詢與錯誤旗標付出啟動成本。
     def ensure_kernel(self, *, profiler: Optional[Profiler] = None) -> WorkspaceKernel:
+        """入選配profiler -> 持_lock驗會話未關並按需實例化套用方言覆寫之WorkspaceKernel -> 回WorkspaceKernel或拋DAEMON_UNAVAILABLE。"""
         with self._lock:
             if self._closed:
                 raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, "CLI kernel session is closed.")
@@ -3186,21 +4293,8 @@ class _LazyCliKernelSession:
                 return self._kernel
             eff_dialect = self._dialect
             eff_raw_loc = self._raw_env_locale if self._dialect_applied else None
-            if profiler is not None:
-                with profiler.scope_relative("Bootstrap/CreateKernel"):
-                    built = WorkspaceKernel(
-                        host_dir=self._host_dir,
-                        yscb_root=self._yscb_root,
-                        is_daemon_host=False,
-                        force_cold=self._force_cold,
-                        extra_modules=(),
-                        yscb_script_path=self._yscb_script_path,
-                        dialect=eff_dialect,
-                        allow_deferred_daemon_console=True,
-                        raw_env_locale_override=eff_raw_loc,
-                        profiler=profiler,
-                    )
-            else:
+            prof_cm = profiler.scope_relative("Bootstrap/CreateKernel") if profiler is not None else nullcontext()
+            with prof_cm, _InternalKernelBuildGuard.scope():
                 built = WorkspaceKernel(
                     host_dir=self._host_dir,
                     yscb_root=self._yscb_root,
@@ -3211,6 +4305,7 @@ class _LazyCliKernelSession:
                     dialect=eff_dialect,
                     allow_deferred_daemon_console=True,
                     raw_env_locale_override=eff_raw_loc,
+                    profiler=profiler,
                 )
             self._kernel = built
             return built
@@ -3224,6 +4319,7 @@ class _LazyCliKernelSession:
         profiler: Optional[Profiler],
         include_presentation: bool = False,
     ) -> TaskOutcome[JsonValue]:
+        """入console/supervisor旗標、取消權杖與profiler -> 驗未取消且非跨倉後先探測既有端點，未跑則排定延遲主控台或委派核心拉起 -> 回TaskOutcome。"""
         if cancel_token is not None and cancel_token.is_cancelled:
             return TaskOutcome(
                 ok=False,
@@ -3284,6 +4380,7 @@ class _LazyCliKernelSession:
         )
 
     def apply_caller_dialect(self, dialect: Optional[str], raw_env_locale: Optional[str] = None) -> None:
+        """入選配dialect與raw_env_locale -> 持_lock記錄呼叫端方言與語系覆寫，若內核已建立則即時同步 -> 回None。"""
         with self._lock:
             self._dialect = dialect.strip() if isinstance(dialect, str) and dialect.strip() else None
             self._raw_env_locale = raw_env_locale.strip() if isinstance(raw_env_locale, str) else None
@@ -3292,13 +4389,26 @@ class _LazyCliKernelSession:
         if kernel is not None:
             kernel.apply_caller_dialect(dialect, raw_env_locale)
 
+    def _resolve_core_output_type(self, task_id: TaskId) -> Optional[object]:
+        """入TaskId -> 持_lock惰性建構並快取CoreSystemModule內建任務輸出型別映射 -> 回輸出型別或None。"""
+        with self._lock:
+            mapping = self._core_output_types_cache
+            if mapping is None:
+                mapping = {
+                    bt.task_id: bt.metadata.output_type
+                    for bt in CoreSystemModule().to_yscb_module().tasks()
+                }
+                self._core_output_types_cache = mapping
+            return mapping.get(task_id)
+
     def resolve_task_output_type(self, task_id: TaskId) -> Optional[object]:
+        """入TaskId -> 已建內核委派內核查詢，未建且屬core任務走快取映射，未建且非core任務回None -> 回輸出型別或None。"""
         with self._lock:
             kernel = self._kernel
         if kernel is not None:
             return kernel.resolve_task_output_type(task_id)
-        if task_id == TaskId("core.daemon.start"):
-            return SystemResultView
+        if task_id.module_id == CORE_MODULE_ID:
+            return self._resolve_core_output_type(task_id)
         return None
 
     def resolve_task_presentation(
@@ -3308,27 +4418,51 @@ class _LazyCliKernelSession:
         *,
         render_human: bool,
     ) -> tuple[Optional[str], Optional[int]]:
+        """入IndexedTaskEntry、原始JSON值與render_human -> 依輸出協定解碼並提取人類可讀摘要與自訂退出碼 -> 回(文字或None, 退出碼或None)。"""
         with self._lock:
             kernel = self._kernel
         if kernel is not None:
             return kernel.resolve_task_presentation(task_entry, raw_value, render_human=render_human)
-        if task_entry.task_id == TaskId("core.daemon.start"):
+        if task_entry.task_id.module_id == CORE_MODULE_ID:
+            core_tp = self._resolve_core_output_type(task_entry.task_id)
+            if core_tp is None:
+                return (None, None)
+            if not render_human and not task_entry.custom_exit_code:
+                return (None, 0)
             try:
-                typed_val = DataclassCodec.decode(SystemResultView, raw_value)
+                with guard_standard_streams():
+                    typed_val = DataclassCodec.decode(core_tp, raw_value)
+                    if not render_human:
+                        eff_code_only = (
+                            require_pure_int(
+                                typed_val.exit_code(),
+                                "ExitCodeProvider.exit_code()",
+                                min_val=None,
+                                max_val=None,
+                            )
+                            if isinstance(typed_val, ExitCodeProvider)
+                            else 0
+                        )
+                        return (None, eff_code_only)
+                    txt, code = format_output(typed_val)
+                eff_code = int(code) if isinstance(typed_val, ExitCodeProvider) else 0
+                return (txt, eff_code)
             except (TypeError, ValueError, YscbError):
                 return (None, None)
-            if not render_human:
-                return (None, typed_val.exit_code())
-            return format_output(typed_val)
-        return (None, None)
+        needs_custom = (render_human and task_entry.custom_render) or task_entry.custom_exit_code
+        if not needs_custom:
+            return (None, None)
+        return self.ensure_kernel().resolve_task_presentation(task_entry, raw_value, render_human=render_human)
 
     def has_deferred_daemon(self) -> bool:
+        """入self -> 持_lock查詢內核或本會話是否掛載待於CLI尾端阻塞執行之前景Daemon -> 回bool。"""
         with self._lock:
             if self._kernel is not None:
                 return self._kernel.has_deferred_daemon()
             return self._deferred_daemon_console_mode is not None
 
     def run_deferred_daemon(self, *, on_ready: Optional[Callable[[], None]] = None) -> tuple[bool, int]:
+        """入選配on_ready回呼 -> 消費延遲前景Daemon旗標並啟動WorkspaceKernel前景監督迴圈 -> 回(是否執行, 退出碼)元組。"""
         with self._lock:
             kernel = self._kernel
             run_mode = self._deferred_daemon_console_mode
@@ -3349,6 +4483,7 @@ class _LazyCliKernelSession:
         return (res.acquired_lock, res.daemon_rc)
 
     def consume_post_close_exit_code(self) -> Optional[int]:
+        """入self -> 持_lock取出並清除關閉後覆寫退出碼（已建內核則委派內核消費） -> 回int或None。"""
         with self._lock:
             kernel = self._kernel
             rc = self._post_close_exit_code
@@ -3358,6 +4493,7 @@ class _LazyCliKernelSession:
         return rc
 
     def close(self) -> None:
+        """入self -> 持_lock標記會話已關閉並冪等關閉已實例化之WorkspaceKernel -> 回None。"""
         with self._lock:
             self._closed = True
             kernel = self._kernel

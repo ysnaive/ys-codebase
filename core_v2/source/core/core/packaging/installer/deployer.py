@@ -1,4 +1,7 @@
-"""Atomic staging extractor, *.tmpl configuration deployer/stripper, 3-stage handle-lock swapper, and space cleaner."""
+"""職責:解壓/剝tmpl/換目/清五空間
+信任:Zip重驗;HostPath已驗
+不變量:_seq_lock護序;鎖檔同步回滾
+"""
 
 from __future__ import annotations
 
@@ -36,7 +39,7 @@ from core.foundation.primitives import (
     strict_parse_json_object,
 )
 from core.foundation.proc import is_process_alive
-from core.metadata.config import ConfigStore, ModuleManifest
+from core.metadata.config import ConfigStore, ModuleManifest, extract_json_schema_defaults
 from core.packaging.installer.models import (
     INS_MAX_ZIP_ARCHIVE_BYTES,
     INS_MAX_ZIP_COMPRESSION_RATIO,
@@ -84,7 +87,7 @@ _MaterializeHook = Callable[
 
 
 class _InsDeployerRegistry:
-    """Weak registry binding AtomicPackageDeployer instances to internal materialization hooks."""
+    """弱引用表;guard鎖護hook"""
 
     guard: ClassVar[threading.Lock] = threading.Lock()
     hooks: ClassVar[weakref.WeakKeyDictionary[AtomicPackageDeployer, _MaterializeHook]] = (
@@ -93,11 +96,13 @@ class _InsDeployerRegistry:
 
     @classmethod
     def register(cls, deployer: AtomicPackageDeployer, hook: _MaterializeHook) -> None:
+        """入實例/hook->持鎖寫表->回None"""
         with cls.guard:
             cls.hooks[deployer] = hook
 
     @classmethod
     def lookup(cls, deployer: AtomicPackageDeployer) -> _MaterializeHook:
+        """入實例->持鎖查->回hook"""
         with cls.guard:
             return cls.hooks[deployer]
 
@@ -110,47 +115,13 @@ def ins_materialize_module(
     release_override: Optional[IndexReleaseRecord] = None,
     deploy_configurable: bool = True,
 ) -> ModuleManifest:
-    """Internal materializer allowing rollback/reconcile paths to skip deploy_configurable."""
+    """入deployer/flag->委派->回mf"""
     hook = _InsDeployerRegistry.lookup(deployer)
     return hook(deployer, module_id, zip_path, release_override, deploy_configurable)
 
 
-def _extract_schema_defaults(
-    props: Mapping[str, object],
-    defs_map: Mapping[str, object],
-    seen_refs: frozenset[str] = frozenset(),
-) -> MutableJsonObject:
-    out: MutableJsonObject = {}
-    for key, raw_spec in props.items():
-        if type(key) is not str or not isinstance(raw_spec, Mapping):
-            continue
-        if "default" in raw_spec:
-            val = raw_spec["default"]
-            if val is None or isinstance(val, (bool, int, float, str, list, dict)):
-                out[key] = val
-            continue
-        ref_str = raw_spec.get("$ref")
-        if type(ref_str) is str and ref_str.startswith("#/$defs/"):
-            def_name = ref_str[len("#/$defs/") :]
-            if def_name in seen_refs:
-                continue
-            target_def = defs_map.get(def_name)
-            if isinstance(target_def, Mapping) and isinstance(target_def.get("properties"), Mapping):
-                nested = _extract_schema_defaults(
-                    target_def["properties"],
-                    defs_map,
-                    seen_refs | {def_name},
-                )
-                req_list = target_def.get("required", ())
-                has_unfilled_req = isinstance(req_list, list) and any(
-                    isinstance(r, str) and r not in nested for r in req_list
-                )
-                if nested and not has_unfilled_req:
-                    out[key] = nested
-    return out
-
-
 def _read_config_schema_defaults(staging_hp: HostPath) -> MutableJsonObject:
+    """入stage->讀綱要預設->回dict"""
     schema_hp = try_resolve_contained_subpath(staging_hp, "config.schema.json")
     if schema_hp is None or not os.path.lexists(str(schema_hp)):
         return {}
@@ -165,15 +136,15 @@ def _read_config_schema_defaults(staging_hp: HostPath) -> MutableJsonObject:
             ErrorCode.PACKAGE_INTEGRITY_ERROR,
             f"Malformed or oversized config.schema.json inside staging '{staging_hp}'.",
         )
-    raw_props = doc.get("properties")
-    if not isinstance(raw_props, Mapping):
-        return {}
     raw_defs = doc.get("$defs")
-    defs_map: Mapping[str, object] = raw_defs if isinstance(raw_defs, Mapping) else {}
-    return _extract_schema_defaults(raw_props, defs_map)
+    if not isinstance(raw_defs, Mapping):
+        raw_defs = doc.get("definitions")
+    defs_map = raw_defs if isinstance(raw_defs, Mapping) else {}
+    return extract_json_schema_defaults(doc, defs_map)
 
 
 def _extract_verified_zip_into_staging(zip_path: HostPath, staging_hp: HostPath) -> None:
+    """入Zip/stage->禁連結解壓->拋錯"""
     raw_zip = str(zip_path)
     try:
         with ins_open_verified_zip_stream(zip_path) as raw_stream, zipfile.ZipFile(raw_stream, "r") as zf:
@@ -267,6 +238,7 @@ def _extract_verified_zip_into_staging(zip_path: HostPath, staging_hp: HostPath)
 
 
 def _strip_staging_templates_and_verify(staging_hp: HostPath) -> None:
+    """入stage->刪tmpl拒連結->拋錯"""
     cfg_dir_raw = os.path.join(str(staging_hp), "configurable")
     if os.path.lexists(cfg_dir_raw):
         ins_robust_rmtree(cfg_dir_raw)
@@ -306,6 +278,7 @@ def _strip_staging_templates_and_verify(staging_hp: HostPath) -> None:
 
 
 def _force_file_writable(raw_path: str) -> None:
+    """入path->補寫權->吞錯"""
     if is_symlink_or_reparse(raw_path):
         return
     try:
@@ -320,6 +293,7 @@ def _force_file_writable(raw_path: str) -> None:
 
 
 def _shares_physical_file_with_any(cand_path: str, peer_paths: tuple[str, ...]) -> bool:
+    """入path組->驗samefile->回bool"""
     if is_symlink_or_reparse(cand_path):
         return False
     for peer in peer_paths:
@@ -334,6 +308,7 @@ def _shares_physical_file_with_any(cand_path: str, peer_paths: tuple[str, ...]) 
 
 
 def _prepare_inplace_file_destination(dst_f: str) -> None:
+    """入dst->清別名賦寫權->回None"""
     parent_dir = os.path.dirname(dst_f)
     target_name = os.path.basename(dst_f)
     target_fold = target_name.casefold()
@@ -357,9 +332,26 @@ def _prepare_inplace_file_destination(dst_f: str) -> None:
             _force_file_writable(dst_f)
 
 
-def _write_nofollow_file_bytes(dst_raw: str, payload: bytes) -> None:
-    fd = os.open(dst_raw, _NOFOLLOW_EXCL_WRITE_FLAGS, 0o644)
+def _read_posix_exec_mode(src_raw: str) -> int:
+    """入path->讀執行位->回int"""
+    if IS_WINDOWS:
+        return 0o644
     try:
+        st = os.lstat(src_raw)
+    except OSError:
+        return 0o644
+    return 0o755 if bool(st.st_mode & 0o111) else 0o644
+
+
+def _write_nofollow_file_bytes(dst_raw: str, payload: bytes, *, mode: int = 0o644) -> None:
+    """入dst/bytes->禁連結寫->重拋"""
+    fd = os.open(dst_raw, _NOFOLLOW_EXCL_WRITE_FLAGS, mode)
+    try:
+        if not IS_WINDOWS and mode == 0o755:
+            try:
+                os.fchmod(fd, 0o755)
+            except OSError:
+                pass
         out_f = os.fdopen(fd, "wb")
     except BaseException:
         os.close(fd)
@@ -370,6 +362,7 @@ def _write_nofollow_file_bytes(dst_raw: str, payload: bytes) -> None:
 
 
 def _ensure_subdir_clearing_blocking_files(base_raw: str, rel_dir: str) -> str:
+    """入base/rel->清阻擋正名->回str"""
     if not rel_dir or rel_dir == ".":
         return base_raw
     cur = base_raw
@@ -421,6 +414,7 @@ def _is_handle_locked_directory_rename(
     target_raw: str,
     seq: int,
 ) -> bool:
+    """入err/dir->測探針->回bool"""
     if not isinstance(err, PermissionError) and err.errno not in (
         errno.EACCES,
         errno.EBUSY,
@@ -454,16 +448,23 @@ def _is_handle_locked_directory_rename(
 
 
 def _backup_existing_files(target_raw: str, backup_raw: str) -> tuple[set[str], set[str]]:
+    """入dir->備份正規檔->回set組"""
     existing_rels: set[str] = set()
     existing_dirs: set[str] = set()
     os.makedirs(backup_raw, exist_ok=True)
     for cur_root, dirs, files in os.walk(target_raw):
-        dirs[:] = [
-            d
-            for d in dirs
-            if not d.startswith((".old_", ".staging_", ".yscb_probe_"))
-            and not is_symlink_or_reparse(os.path.join(cur_root, d))
-        ]
+        kept_walk_dirs: list[str] = []
+        for d in dirs:
+            if d.startswith((".old_", ".staging_", ".yscb_probe_")):
+                continue
+            d_full = os.path.join(cur_root, d)
+            if is_symlink_or_reparse(d_full):
+                raise YscbError(
+                    ErrorCode.SECURITY_GATED,
+                    f"Refusing symlink directory inside live module during backup: '{d_full}'.",
+                )
+            kept_walk_dirs.append(d)
+        dirs[:] = kept_walk_dirs
         rel_dir = "" if cur_root == target_raw else os.path.relpath(cur_root, target_raw)
         if rel_dir:
             existing_dirs.add(rel_dir.replace("\\", "/"))
@@ -472,15 +473,21 @@ def _backup_existing_files(target_raw: str, backup_raw: str) -> tuple[set[str], 
                 continue
             src_file = os.path.join(cur_root, fname)
             if is_symlink_or_reparse(src_file):
-                continue
-            raw_bytes = read_nofollow_regular_bytes(src_file, max_bytes=INS_MAX_ZIP_ARCHIVE_BYTES)
+                raise YscbError(
+                    ErrorCode.SECURITY_GATED,
+                    f"Refusing symlink inside live module directory during backup: '{src_file}'.",
+                )
+            raw_bytes = read_nofollow_regular_bytes(src_file, max_bytes=INS_MAX_ZIP_TOTAL_BYTES)
             if raw_bytes is None:
-                continue
+                raise YscbError(
+                    ErrorCode.PACKAGE_INTEGRITY_ERROR,
+                    f"Unable to back up existing module file '{src_file}' (exceeds {INS_MAX_ZIP_TOTAL_BYTES} bytes or non-regular).",
+                )
             rel_item = os.path.join(rel_dir, fname) if rel_dir else fname
             existing_rels.add(rel_item.replace("\\", "/"))
             dst_bak = os.path.join(backup_raw, rel_item)
             os.makedirs(os.path.dirname(dst_bak), exist_ok=True)
-            _write_nofollow_file_bytes(dst_bak, raw_bytes)
+            _write_nofollow_file_bytes(dst_bak, raw_bytes, mode=_read_posix_exec_mode(src_file))
     return (existing_rels, existing_dirs)
 
 
@@ -491,6 +498,7 @@ def _restore_files_from_backup(
     existing_dirs: set[str],
     seq: int,
 ) -> None:
+    """入bak->寫回清多餘->回None"""
     for saved_dir in sorted(existing_dirs):
         try:
             _ensure_subdir_clearing_blocking_files(target_raw, saved_dir.replace("/", os.sep))
@@ -505,7 +513,7 @@ def _restore_files_from_backup(
         os_rel = norm_rel.replace("/", os.sep)
         bak_f = os.path.join(backup_raw, os_rel)
         dst_f = os.path.join(target_raw, os_rel)
-        bak_bytes = read_nofollow_regular_bytes(bak_f, max_bytes=INS_MAX_ZIP_ARCHIVE_BYTES)
+        bak_bytes = read_nofollow_regular_bytes(bak_f, max_bytes=INS_MAX_ZIP_TOTAL_BYTES)
         if bak_bytes is not None:
             rel_parent = os.path.dirname(os_rel)
             _ensure_subdir_clearing_blocking_files(target_raw, rel_parent)
@@ -515,7 +523,7 @@ def _restore_files_from_backup(
             )
             try:
                 _prepare_inplace_file_destination(dst_f)
-                _write_nofollow_file_bytes(tmp_f, bak_bytes)
+                _write_nofollow_file_bytes(tmp_f, bak_bytes, mode=_read_posix_exec_mode(bak_f))
                 os.replace(tmp_f, dst_f)
             except OSError:
                 if os.path.lexists(tmp_f):
@@ -573,93 +581,93 @@ def _inplace_atomic_sync_directory(
     mod_name: str,
     seq: int,
 ) -> None:
+    """入stage/dst->備份同步->回滾"""
     backup_raw = os.path.join(parent_raw, f".old_backup_{mod_name}_{os.getpid()}_{seq}")
-    existing_rels: set[str] = set()
-    existing_dirs: set[str] = set()
     try:
         existing_rels, existing_dirs = _backup_existing_files(target_raw, backup_raw)
-        staged_rels: set[str] = set()
-        for cur_root, _dirs, files in os.walk(staging_raw):
-            rel_dir = "" if cur_root == staging_raw else os.path.relpath(cur_root, staging_raw)
-            _ensure_subdir_clearing_blocking_files(target_raw, rel_dir)
-            for fname in files:
-                rel_item = os.path.join(rel_dir, fname) if rel_dir else fname
-                staged_rels.add(rel_item.replace("\\", "/"))
-                src_f = os.path.join(cur_root, fname)
-                src_bytes = read_nofollow_regular_bytes(src_f, max_bytes=INS_MAX_ZIP_ARCHIVE_BYTES)
-                if src_bytes is None:
-                    raise YscbError(
-                        ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                        f"Unreadable staged module file '{src_f}'.",
-                    )
-                dst_f = os.path.join(target_raw, rel_item)
-                tmp_dst = os.path.join(os.path.dirname(dst_f), f".yscb_tmp_{os.getpid()}_{seq}_{fname}")
-                try:
-                    _prepare_inplace_file_destination(dst_f)
-                    _write_nofollow_file_bytes(tmp_dst, src_bytes)
-                    os.replace(tmp_dst, dst_f)
-                finally:
-                    if os.path.lexists(tmp_dst):
+        try:
+            staged_rels: set[str] = set()
+            for cur_root, _dirs, files in os.walk(staging_raw):
+                rel_dir = "" if cur_root == staging_raw else os.path.relpath(cur_root, staging_raw)
+                _ensure_subdir_clearing_blocking_files(target_raw, rel_dir)
+                for fname in files:
+                    rel_item = os.path.join(rel_dir, fname) if rel_dir else fname
+                    staged_rels.add(rel_item.replace("\\", "/"))
+                    src_f = os.path.join(cur_root, fname)
+                    src_bytes = read_nofollow_regular_bytes(src_f, max_bytes=INS_MAX_ZIP_ARCHIVE_BYTES)
+                    if src_bytes is None:
+                        raise YscbError(
+                            ErrorCode.PACKAGE_INTEGRITY_ERROR,
+                            f"Unreadable staged module file '{src_f}'.",
+                        )
+                    dst_f = os.path.join(target_raw, rel_item)
+                    tmp_dst = os.path.join(os.path.dirname(dst_f), f".yscb_tmp_{os.getpid()}_{seq}_{fname}")
+                    try:
+                        _prepare_inplace_file_destination(dst_f)
+                        _write_nofollow_file_bytes(tmp_dst, src_bytes, mode=_read_posix_exec_mode(src_f))
+                        os.replace(tmp_dst, dst_f)
+                    finally:
+                        if os.path.lexists(tmp_dst):
+                            try:
+                                os.unlink(tmp_dst)
+                            except OSError:
+                                pass
+
+            staged_by_fold: dict[str, list[str]] = {}
+            for s_rel in staged_rels:
+                staged_by_fold.setdefault(s_rel.casefold(), []).append(
+                    os.path.join(target_raw, s_rel.replace("/", os.sep))
+                )
+            for cur_root, dirs, files in os.walk(target_raw):
+                kept_dirs: list[str] = []
+                for d_name in dirs:
+                    d_path = os.path.join(cur_root, d_name)
+                    if is_symlink_or_reparse(d_path):
+                        ins_robust_rmtree(d_path)
+                    else:
+                        kept_dirs.append(d_name)
+                dirs[:] = kept_dirs
+                rel_dir = "" if cur_root == target_raw else os.path.relpath(cur_root, target_raw)
+                for fname in files:
+                    obs_f = os.path.join(cur_root, fname)
+                    if is_symlink_or_reparse(obs_f):
+                        ins_robust_rmtree(obs_f)
+                        continue
+                    norm_rel = (os.path.join(rel_dir, fname) if rel_dir else fname).replace("\\", "/")
+                    if norm_rel in staged_rels:
+                        continue
+                    peers = tuple(staged_by_fold.get(norm_rel.casefold(), ()))
+                    if _shares_physical_file_with_any(obs_f, peers):
+                        continue
+                    _force_file_writable(obs_f)
+                    os.unlink(obs_f)
+
+            staged_dir_paths: list[str] = []
+            for s_root, s_dirs, _s_files in os.walk(staging_raw):
+                for sd in s_dirs:
+                    s_rel_d = os.path.relpath(os.path.join(s_root, sd), staging_raw)
+                    staged_dir_paths.append(os.path.join(target_raw, s_rel_d))
+            staged_dir_tuple = tuple(staged_dir_paths)
+            for cur_root, dirs, _files in os.walk(target_raw, topdown=False):
+                for d_name in dirs:
+                    d_full = os.path.join(cur_root, d_name)
+                    rel_d = os.path.relpath(d_full, target_raw)
+                    if is_symlink_or_reparse(d_full):
+                        ins_robust_rmtree(d_full)
+                        continue
+                    if not os.path.exists(os.path.join(staging_raw, rel_d)):
+                        if _shares_physical_file_with_any(d_full, staged_dir_tuple):
+                            continue
                         try:
-                            os.unlink(tmp_dst)
+                            if not os.listdir(d_full):
+                                _force_file_writable(os.path.dirname(d_full))
+                                _force_file_writable(d_full)
+                                os.rmdir(d_full)
                         except OSError:
                             pass
-
-        staged_by_fold: dict[str, list[str]] = {}
-        for s_rel in staged_rels:
-            staged_by_fold.setdefault(s_rel.casefold(), []).append(
-                os.path.join(target_raw, s_rel.replace("/", os.sep))
-            )
-        for cur_root, dirs, files in os.walk(target_raw):
-            kept_dirs: list[str] = []
-            for d_name in dirs:
-                d_path = os.path.join(cur_root, d_name)
-                if is_symlink_or_reparse(d_path):
-                    ins_robust_rmtree(d_path)
-                else:
-                    kept_dirs.append(d_name)
-            dirs[:] = kept_dirs
-            rel_dir = "" if cur_root == target_raw else os.path.relpath(cur_root, target_raw)
-            for fname in files:
-                obs_f = os.path.join(cur_root, fname)
-                if is_symlink_or_reparse(obs_f):
-                    ins_robust_rmtree(obs_f)
-                    continue
-                norm_rel = (os.path.join(rel_dir, fname) if rel_dir else fname).replace("\\", "/")
-                if norm_rel in staged_rels:
-                    continue
-                peers = tuple(staged_by_fold.get(norm_rel.casefold(), ()))
-                if _shares_physical_file_with_any(obs_f, peers):
-                    continue
-                _force_file_writable(obs_f)
-                os.unlink(obs_f)
-
-        staged_dir_paths: list[str] = []
-        for s_root, s_dirs, _s_files in os.walk(staging_raw):
-            for sd in s_dirs:
-                s_rel_d = os.path.relpath(os.path.join(s_root, sd), staging_raw)
-                staged_dir_paths.append(os.path.join(target_raw, s_rel_d))
-        staged_dir_tuple = tuple(staged_dir_paths)
-        for cur_root, dirs, _files in os.walk(target_raw, topdown=False):
-            for d_name in dirs:
-                d_full = os.path.join(cur_root, d_name)
-                rel_d = os.path.relpath(d_full, target_raw)
-                if is_symlink_or_reparse(d_full):
-                    ins_robust_rmtree(d_full)
-                    continue
-                if not os.path.exists(os.path.join(staging_raw, rel_d)):
-                    if _shares_physical_file_with_any(d_full, staged_dir_tuple):
-                        continue
-                    try:
-                        if not os.listdir(d_full):
-                            _force_file_writable(os.path.dirname(d_full))
-                            _force_file_writable(d_full)
-                            os.rmdir(d_full)
-                    except OSError:
-                        pass
-    except BaseException:
-        _restore_files_from_backup(target_raw, backup_raw, existing_rels, existing_dirs, seq)
-        raise
+        except BaseException:
+            _restore_files_from_backup(target_raw, backup_raw, existing_rels, existing_dirs, seq)
+            raise
     finally:
         if os.path.lexists(backup_raw):
             ins_robust_rmtree(backup_raw)
@@ -672,6 +680,7 @@ def _replace_directory_with_exdev_fallback(
     mod_name: str,
     seq: int,
 ) -> None:
+    """入src/dst->EXDEV複製->回None"""
     try:
         os.replace(src_raw, dst_raw)
     except OSError as exc:
@@ -696,6 +705,7 @@ def _atomic_swap_staged_module_dir(
     mod_name: str,
     seq: int,
 ) -> None:
+    """入stage/dst->換目或同步->回滾"""
     staging_raw = str(staging_hp)
     target_raw = str(target_hp)
     parent_raw = str(modules_root)
@@ -715,6 +725,7 @@ def _atomic_swap_staged_module_dir(
                 )
             try:
                 _replace_directory_with_exdev_fallback(target_raw, old_raw, parent_raw, mod_name, seq)
+                # Why: 記舊目已移出供異常回滾
                 moved_old = True
             except OSError as rename_err:
                 if _is_handle_locked_directory_rename(rename_err, parent_raw, target_raw, seq):
@@ -760,6 +771,7 @@ def _atomic_swap_staged_module_dir(
 
 
 def _prune_contained_symlinks(root_hp: HostPath) -> int:
+    """入root->摘軟連結->回int"""
     raw_root = str(root_hp)
     if not os.path.isdir(raw_root) or is_symlink_or_reparse(raw_root):
         return 0
@@ -805,9 +817,10 @@ def _prune_contained_symlinks(root_hp: HostPath) -> int:
 
 
 class AtomicPackageDeployer:
-    """Staging assembler, *.tmpl configuration deployer/stripper, atomic directory swapper, and 5-space cleaner."""
+    """部署清理器;_seq_lock護序"""
 
     def __init__(self, *, yscb_root: HostPath, config_store: ConfigStore, vfs: KernelVfs) -> None:
+        """入root/VFS->拒連結註冊->init"""
         if not isinstance(yscb_root, HostPath):
             raise ValueError(f"AtomicPackageDeployer.yscb_root must be HostPath, got {yscb_root!r}")
         if not isinstance(config_store, ConfigStore):
@@ -820,15 +833,18 @@ class AtomicPackageDeployer:
         self._config_store = config_store
         self._vfs = vfs
         self._seq_lock = threading.Lock()
+        # Why: 護序號並以弱引用隔離內部hook
         self._seq = 0
         _InsDeployerRegistry.register(self, AtomicPackageDeployer._materialize_internal)
 
     def _next_seq(self) -> int:
+        """入self->持鎖遞增->回int"""
         with self._seq_lock:
             self._seq += 1
             return self._seq
 
     def _delete_space_entry(self, scheme: str, subdir: str, module_id: ModuleId) -> None:
+        """入scheme/id->VFS刪樹->拋錯"""
         ins_assert_not_reserved_module_id(module_id, label="AtomicPackageDeployer space cleanup")
         if module_id.value == "core":
             raise YscbError(
@@ -868,6 +884,7 @@ class AtomicPackageDeployer:
         release_override: Optional[IndexReleaseRecord],
         deploy_configurable: bool,
     ) -> ModuleManifest:
+        """入id/Zip->解壓剝tmpl換目->回mf"""
         if not isinstance(module_id, ModuleId):
             raise ValueError(f"AtomicPackageDeployer.materialize_module requires ModuleId, got {module_id!r}")
         ins_assert_not_reserved_module_id(module_id, label="AtomicPackageDeployer.materialize_module")
@@ -938,7 +955,7 @@ class AtomicPackageDeployer:
             if deploy_configurable:
                 schema_defaults = _read_config_schema_defaults(staging_hp)
                 staging_cfg_dir = resolve_contained_subpath(staging_hp, "configurable")
-                if os.path.isdir(str(staging_cfg_dir)) or bool(schema_defaults):
+                if os.path.lexists(str(staging_cfg_dir)) or bool(schema_defaults):
                     self._config_store.deploy_configurable(
                         module_id,
                         staging_cfg_dir,
@@ -967,9 +984,11 @@ class AtomicPackageDeployer:
         *,
         release_override: Optional[IndexReleaseRecord] = None,
     ) -> ModuleManifest:
+        """入id/Zip->委派物化->回mf"""
         return self._materialize_internal(module_id, zip_path, release_override, True)
 
     def remove_module(self, module_id: ModuleId, *, purge_level: PurgeLevel = PurgeLevel.NONE) -> None:
+        """入id/level->拒core清空間->拋錯"""
         if not isinstance(module_id, ModuleId):
             raise ValueError(f"AtomicPackageDeployer.remove_module requires ModuleId, got {module_id!r}")
         if not isinstance(purge_level, PurgeLevel):

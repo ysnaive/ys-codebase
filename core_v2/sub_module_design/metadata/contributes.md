@@ -23,7 +23,7 @@
    - `dev build` / `dev check` 僅作為薄呼叫端直接調用 `core.metadata.contributes` API。
 2. **純淨業務負載 + 獨立 `ProvenanceGraph`（零魔術鍵污染）**：
    - 廢除 1.x 偷塞進業務 JSON 字典的 `"__provider__"` / `"__providers__"` / `"__modules__"` 魔術鍵（避免破壞 `DataclassCodec` 嚴格欄位檢查）。
-   - 溯源資訊全數收斂於伴隨之 **`ProvenanceGraph`**（以 JSON Pointer 記錄每一節點之貢獻鏈與最終覆寫者）；需要按來源模組分桶之擴充點（如 `locales`）宣告 `MergeStrategy.BUCKET_BY_DONOR`，直接解碼為 `Mapping[ModuleId, T]`。
+   - 溯源資訊全數收斂於伴隨之 **`ProvenanceGraph`**（以 JSON Pointer 記錄每一節點之貢獻鏈與最終覆寫者）；需要按來源模組分桶之擴充點（如 `locales`）宣告 `MergeStrategy.BUCKET_BY_DONOR`，直接解碼為 `Mapping[str, T]`。
 3. **純記憶體按需聚合（取消 `cache://<target>/contributes.merged.json` 落盤）**：
    - 移除 `commands`（2.0 改由 `@task(cli=...)` + `tasks.index.json` 宣告）後，全倉 `contributes/*.json` 總量僅約 20–30 KB。
    - 熱態（Daemon）常駐記憶體 0 I/O 並隨監視器重載；冷態單次讀取聚合僅 `< 1–2ms`，徹底消除 `contributes.meta.json` 寫盤競態、空檔清理（`DN-02`）與陳舊快取問題。人工除錯改走 `yscb contributes inspect <target> [--provenance] [--json]`。
@@ -48,7 +48,7 @@
 | **`EXTEND`** | `Sequence` / `tuple` | 保序附加元素（具確定性去重選項） |
 | **`REPLACE`** | 任意欄位 | 後序整包取代前序值 |
 | **`UNIQUE`** | `Mapping` 鍵集合 / 識別符 | 禁止不同模組宣告同名鍵（碰撞即報 `CONTRIBUTES_INVALID`）；僅允許專案覆寫（`"project"`）合法覆蓋或合併 |
-| **`BUCKET_BY_DONOR`** | 擴充點層級（如 `locales`） | 依來源 `<donor>` 自動分桶為 `{ "<donor>": <payload> }`，完全隔離同名鍵碰撞，直接解碼為 `Mapping[ModuleId, T]` |
+| **`BUCKET_BY_DONOR`** | 擴充點層級（如 `locales`） | 依來源 `<donor>` 自動分桶為 `{ "<donor>": <payload> }`，完全隔離同名鍵碰撞，直接解碼為 `Mapping[str, T]` |
 
 ---
 
@@ -73,6 +73,7 @@ from core.filesystem.fs import MAX_JSON_FILE_BYTES, has_symlink_raw_path, is_sym
 from core.foundation import DataclassCodec, EnvHash, ErrorCode, EventId, HostPath, INT64_MAX, INT64_MIN, JsonObject, JsonValue, LocaleCatalog, MAX_USER_JSON_DEPTH, ModuleId, MutableJsonObject, SchemaExporter, SemVer4, SemanticUri, SnapshotGen, SpaceId, SpacePath, TaskId, VersionConstraint, YscbError, clone_strict_json_object, is_valid_relative_segment, is_valid_type_annotation, require_pure_bool, require_pure_int, require_pure_str, require_typed_tuple, resolve_dataclass_init_hints, safe_exception_summary, sanitize_utf8_text, strict_parse_json_object
 from core.metadata.config import ConfigStore, ModuleManifest, parse_locale_chain_tokens
 TPoint = TypeVar('TPoint')
+SdkChildDispatcherFactory: TypeAlias = Callable[[Optional[HostPath], HostPath], Optional[tuple[Callable[[HostPath], object], Callable[[], None]]]]
 SdkCoreSessionFactory: TypeAlias = Callable[[HostPath, HostPath], Optional[tuple[object, Callable[[], None]]]]
 
 @contextmanager
@@ -136,10 +137,22 @@ def lookup_owner_locale_dialect(owner: object) -> Optional[BoundLocaleDialect]:
 def probe_workspace_host_dir(target_ws: HostPath) -> Optional[HostPath]:
     ...
 
+def lookup_compiled_module_contracts(yscb_module: object) -> tuple[Optional[type[object]], tuple[ExtensionPointSpec[object], ...]]:
+    ...
+
+def register_compiled_module_contracts(yscb_module: object, *, config_type: Optional[type[object]]=None, extension_points: Sequence[ExtensionPointSpec[object]]=()) -> None:
+    ...
+
 def register_managed_child_dispatcher(dispatcher: object) -> None:
     ...
 
+def register_sdk_child_dispatcher_factory(factory: Optional[SdkChildDispatcherFactory]) -> None:
+    ...
+
 def register_sdk_core_dispatcher_binder(core_module: object, binder: Callable[[object], None]) -> None:
+    ...
+
+def register_sdk_core_modules_binder(core_module: object, binder: Callable[[Sequence[object]], None]) -> None:
     ...
 
 def register_sdk_core_post_call_hook(core_module: object, hook: Callable[[], None]) -> None:
@@ -148,7 +161,13 @@ def register_sdk_core_post_call_hook(core_module: object, hook: Callable[[], Non
 def register_sdk_core_session_factory(factory: Optional[SdkCoreSessionFactory]) -> None:
     ...
 
+def resolve_sdk_child_dispatcher_factory() -> Optional[SdkChildDispatcherFactory]:
+    ...
+
 def resolve_sdk_core_dispatcher_binder(core_module: object) -> Optional[Callable[[object], None]]:
+    ...
+
+def resolve_sdk_core_modules_binder(core_module: object) -> Optional[Callable[[Sequence[object]], None]]:
     ...
 
 def resolve_sdk_core_post_call_hook(core_module: object) -> Optional[Callable[[], None]]:
@@ -209,6 +228,10 @@ class ContribField:
 class ContributesAggregator:
 
     def __init__(self, *, yscb_root: HostPath, manifests: Sequence[ModuleManifest], live_specs: Mapping[ModuleId, Sequence[ExtensionPointSpec[object]]]=...) -> None:
+        ...
+
+    @property
+    def revision(self) -> int:
         ...
 
     def reload(self, manifests: Optional[Sequence[ModuleManifest]]=None, live_specs: Optional[Mapping[ModuleId, Sequence[ExtensionPointSpec[object]]]]=None) -> None:
@@ -354,7 +377,7 @@ class ValidationReport:
 class ValidationSeverity(Enum):
     WARNING = 'warning'
     ERROR = 'error'
-__all__: tuple[str, ...] = ('AggregatedContributes', 'BoundLocaleDialect', 'ColdWorkspaceDialectState', 'ContribField', 'ContributesAggregator', 'ContributesSchemaBundle', 'CoreSpaceContribution', 'CoreUriSchemeContribution', 'ExtensionPointSpec', 'MergeStrategy', 'ParsedSpaceContribution', 'ProvenanceEntry', 'ProvenanceGraph', 'ResolvedProjectRoot', 'SdkCoreSessionFactory', 'ValidatedUriSchemeSpec', 'ValidationIssue', 'ValidationReport', 'ValidationSeverity', 'active_cross_workspace_call_scope', 'bind_locale_getter_dialect', 'bind_locale_getter_owner', 'compile_extension_points', 'core_builtin_extension_points', 'discover_installed_manifests_map', 'extract_parsed_space_contributions', 'extract_validated_uri_schemes', 'hash_json_dir_shallow', 'hash_workspace_surface_trees', 'is_active_cross_workspace_call', 'is_control_plane_reserved_path', 'is_managed_child_dispatcher', 'is_permitted_contributed_mount_root', 'load_workspace_locale_catalog', 'lookup_cold_workspace_dialect', 'lookup_cold_workspace_dialect_state', 'lookup_locale_getter_dialect', 'lookup_owner_locale_dialect', 'parse_locale_chain_tokens', 'probe_workspace_host_dir', 'register_managed_child_dispatcher', 'register_sdk_core_dispatcher_binder', 'register_sdk_core_post_call_hook', 'register_sdk_core_session_factory', 'resolve_sdk_core_dispatcher_binder', 'resolve_sdk_core_post_call_hook', 'resolve_sdk_core_session_factory', 'resolve_workspace_project_root', 'scan_workspace_locale_dictionaries', 'unbind_locale_getter_dialect', 'unbind_locale_getter_owner', 'validate_locale_bundle')
+__all__: tuple[str, ...] = ('AggregatedContributes', 'BoundLocaleDialect', 'ColdWorkspaceDialectState', 'ContribField', 'ContributesAggregator', 'ContributesSchemaBundle', 'CoreSpaceContribution', 'CoreUriSchemeContribution', 'ExtensionPointSpec', 'MergeStrategy', 'ParsedSpaceContribution', 'ProvenanceEntry', 'ProvenanceGraph', 'ResolvedProjectRoot', 'SdkChildDispatcherFactory', 'SdkCoreSessionFactory', 'ValidatedUriSchemeSpec', 'ValidationIssue', 'ValidationReport', 'ValidationSeverity', 'active_cross_workspace_call_scope', 'bind_locale_getter_dialect', 'bind_locale_getter_owner', 'compile_extension_points', 'core_builtin_extension_points', 'discover_installed_manifests_map', 'extract_parsed_space_contributions', 'extract_validated_uri_schemes', 'hash_json_dir_shallow', 'hash_workspace_surface_trees', 'is_active_cross_workspace_call', 'is_control_plane_reserved_path', 'is_managed_child_dispatcher', 'is_permitted_contributed_mount_root', 'load_workspace_locale_catalog', 'lookup_cold_workspace_dialect', 'lookup_cold_workspace_dialect_state', 'lookup_compiled_module_contracts', 'lookup_locale_getter_dialect', 'lookup_owner_locale_dialect', 'parse_locale_chain_tokens', 'probe_workspace_host_dir', 'register_compiled_module_contracts', 'register_managed_child_dispatcher', 'register_sdk_child_dispatcher_factory', 'register_sdk_core_dispatcher_binder', 'register_sdk_core_modules_binder', 'register_sdk_core_post_call_hook', 'register_sdk_core_session_factory', 'resolve_sdk_child_dispatcher_factory', 'resolve_sdk_core_dispatcher_binder', 'resolve_sdk_core_modules_binder', 'resolve_sdk_core_post_call_hook', 'resolve_sdk_core_session_factory', 'resolve_workspace_project_root', 'scan_workspace_locale_dictionaries', 'unbind_locale_getter_dialect', 'unbind_locale_getter_owner', 'validate_locale_bundle')
 ```
 
 ---

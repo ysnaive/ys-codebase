@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import ctypes
 from enum import Enum
 import json
 import math
@@ -14,9 +15,12 @@ import struct
 import subprocess
 import sys
 import threading
+import tempfile
 import time
+import types
+import unittest.mock
 import tracemalloc
-from typing import Annotated, Callable, Generic, Mapping, Optional, Sequence, TypeVar, Union
+from typing import Annotated, Callable, Generic, Literal, Mapping, Optional, Sequence, TypeVar, Union
 from unittest import mock
 
 from core.execution.event import (
@@ -51,6 +55,9 @@ from core.execution.rpc import (
 )
 from core.execution.runtime import WORKER_AUTH_ENV_KEY, sanitize_caller_env
 from core.filesystem.fs import (
+    walk_nonsymlink_dir_tree,
+    ensure_private_dir,
+    sync_tree_from_manifest,
     CrossProcessLockPaths,
     DEFAULT_WATCHER_IGNORED_DIRS,
     FileLock,
@@ -66,6 +73,7 @@ from core.filesystem.fs import (
     try_resolve_contained_subpath,
 )
 from core.foundation import (
+    compile_posix_glob_matcher,
     CancellationToken,
     DaemonLogRecord,
     DailyEventRecord,
@@ -1352,7 +1360,8 @@ def _verify_filesystem_fs(tmp_root: Path) -> None:
         "from core.filesystem.fs import FileLock\n"
         "from core.foundation import HostPath\n"
         "lk = FileLock(HostPath(sys.argv[1]))\n"
-        "assert lk.acquire(shared=False, blocking=False)\n"
+        "if not lk.acquire(shared=False, blocking=False):\n"
+        "    raise SystemExit(2)\n"
         "try:\n"
         "    with open(sys.argv[2], 'w', encoding='utf-8') as f: f.write('held')\n"
         "    while not open_ok(sys.argv[3]): time.sleep(0.02)\n"
@@ -1367,7 +1376,7 @@ def _verify_filesystem_fs(tmp_root: Path) -> None:
     env_cp = os.environ.copy()
     env_cp["PYTHONPATH"] = os.pathsep.join(sys.path)
     lock_proc = subprocess.Popen(
-        [sys.executable, "-c", child_lock_script, str(lock_paths.lock_file.lock_path), str(held_marker), str(release_marker)],
+        [sys.executable, "-B", "-W", "error::ResourceWarning", "-c", child_lock_script, str(lock_paths.lock_file.lock_path), str(held_marker), str(release_marker)],
         env=env_cp,
         creationflags=subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0,
     )
@@ -1899,7 +1908,744 @@ def run_foundation_fs_suite(tmp_root: Path) -> None:
     log("[FOUNDATION-FS] Verifying execution event queue, lifecycle, and RPC channels...")
     _verify_event_and_lifecycle(suite_root)
     _verify_execution_rpc(suite_root)
+    _verify_prefreeze_remediation_regressions(suite_root)
+    _verify_cli_slot_redaction_map_schema_and_nested_watch_roots(suite_root)
     log("[FOUNDATION-FS] All domain checks passed.")
 
 
 __all__ = ("run_foundation_fs_suite",)
+
+
+def _verify_prefreeze_remediation_regressions(tmp_root: Path) -> None:
+    check(compile_posix_glob_matcher("[^]")("^") is True, "Single caret bracket class failed")
+    check(compile_posix_glob_matcher("[^]n]ote1.txt")("note1.txt") is True, "Literal caret+bracket class failed")
+    check(compile_posix_glob_matcher("[--0]")(".") is True, "Leading dash ASCII range failed")
+    check(compile_posix_glob_matcher("**/a/**/a/**/b")("a/a/a/a/c") is False, "Linear glob DP non-match failed")
+
+    rb_dir = tmp_root / "sync_manifest_pycache_case"
+    (rb_dir / "pkg" / "__pycache__").mkdir(parents=True, exist_ok=True)
+    (rb_dir / "pkg" / "__pycache__" / "mod.cpython-311.pyc").write_bytes(b"pyc")
+    (rb_dir / "pkg" / ".tmp_stale").write_bytes(b"tmp")
+    sync_tree_from_manifest(HostPath(rb_dir), {}, exists=False)
+    check(not rb_dir.exists(), "sync_tree_from_manifest(exists=False) must remove __pycache__ and root")
+    _verify_glob_redact_and_hf_toolchain_regressions()
+    _verify_private_dir_and_manifest_sync_edges(tmp_root)
+    _verify_signal_wakeup_guard_nonmain_and_sigterm()
+    _verify_semver_revision_mro_generics_and_negated_glob()
+
+
+def _verify_glob_redact_and_hf_toolchain_regressions() -> None:
+    lead_m = compile_posix_glob_matcher("sub/item.txt", preserve_leading_slash=True)
+    check(lead_m("sub/item.txt") is True and lead_m("/sub/item.txt") is False)
+    root_m = compile_posix_glob_matcher("/**", preserve_leading_slash=True)
+    non_str_obj: object = 42
+    check(root_m(non_str_obj) is False)  # runtime fast-path guard against non-str
+
+    red_eq = redact_cli_args(["config", "set", "mymod", "api_token", "--local=true", "SUPER_SECRET_ALPHA"])
+    check("SUPER_SECRET_ALPHA" not in red_eq and "[REDACTED]" in red_eq, f"Leaked secret in {red_eq}")
+    red_named = redact_cli_args(["config", "set", "--module", "mymod", "--key", "api.token", "--value", "NAMED_SECRET_VAL"])
+    check("NAMED_SECRET_VAL" not in " ".join(red_named) and "--value" in red_named, f"Named config set redaction failed: {red_named}")
+    red_dash = redact_cli_args(["config", "set", "mymod", "api.token", "-p@ssTokenDash"])
+    check("-p@ssTokenDash" not in " ".join(red_dash), f"Dash-prefixed secret leaked: {red_dash}")
+    tc_at = extract_toolchain_env({"HF_ENDPOINT": "https://u:p@ssSecretAt@hf.example.com/v1"})
+    check("ssSecretAt" not in tc_at.get("HF_ENDPOINT", ""), f"@-in-password leaked: {tc_at}")
+    red_mix = redact_cli_args(
+        ["--approve=deadbeef", "--host-dir", "/tmp/ws", "config", "set", "--local", "mymod", "custom_field", "SUPER_SECRET_BETA"]
+    )
+    check("SUPER_SECRET_BETA" not in red_mix and "[REDACTED]" in red_mix, f"Leaked secret in {red_mix}")
+
+    tc_env = extract_toolchain_env(
+        {
+            "HF_ENDPOINT": "https://user_cred:secret_pw@hf-mirror.example.com/custom",
+            "HF_HUB_OFFLINE": "1",
+            "UNLISTED_RANDOM_SECRET": "nope",
+        }
+    )
+    check(tc_env.get("HF_ENDPOINT") == "https://hf-mirror.example.com/custom", f"Unexpected HF_ENDPOINT: {tc_env}")
+    check(tc_env.get("HF_HUB_OFFLINE") == "1" and "UNLISTED_RANDOM_SECRET" not in tc_env)
+
+
+def _verify_private_dir_and_manifest_sync_edges(tmp_root: Path) -> None:
+    priv_dir = tmp_root / "priv_acl_check"
+    ensure_private_dir(HostPath(priv_dir))
+    if not IS_WINDOWS:
+        check((priv_dir.stat().st_mode & 0o777) == 0o700)
+        sym_priv = tmp_root / "priv_symlink_escape"
+        sym_hp = HostPath(sym_priv)
+        sym_priv.symlink_to(priv_dir)
+        expect_yscb_code(lambda: ensure_private_dir(sym_hp), ErrorCode.SECURITY_GATED)
+        chmod_fail_dir = tmp_root / "priv_chmod_denied"
+        with unittest.mock.patch("os.chmod", side_effect=PermissionError("simulated chmod denied")):
+            expect_yscb_code(lambda: ensure_private_dir(HostPath(chmod_fail_dir)), ErrorCode.ACCESS_DENIED)
+        sim_win_dir = tmp_root / "priv_sim_win32_dacl_denied"
+        fake_wintypes = types.SimpleNamespace(
+            HANDLE=ctypes.c_void_p,
+            DWORD=ctypes.c_uint32,
+            BOOL=ctypes.c_int,
+        )
+        with (
+            unittest.mock.patch("core.filesystem.fs.atomic.IS_WINDOWS", True),
+            unittest.mock.patch("core.filesystem.fs.atomic.is_symlink_or_reparse", return_value=False),
+            unittest.mock.patch("core.filesystem.fs.atomic.wintypes", fake_wintypes, create=True),
+            unittest.mock.patch("core.filesystem.fs.atomic._WIN_GET_CURRENT_PROCESS", return_value=1, create=True),
+            unittest.mock.patch("core.filesystem.fs.atomic._WIN_CLOSE_HANDLE", return_value=1, create=True),
+            unittest.mock.patch("core.filesystem.fs.atomic._WIN_OPEN_PROCESS_TOKEN", return_value=0, create=True),
+        ):
+            expect_yscb_code(lambda: ensure_private_dir(HostPath(sim_win_dir)), ErrorCode.ACCESS_DENIED)
+        with (
+            unittest.mock.patch("core.filesystem.fs.atomic.IS_WINDOWS", True),
+            unittest.mock.patch("core.filesystem.fs.atomic.is_symlink_or_reparse", return_value=False),
+            unittest.mock.patch("core.filesystem.fs.atomic.wintypes", fake_wintypes, create=True),
+            unittest.mock.patch("core.filesystem.fs.atomic._WIN_GET_CURRENT_PROCESS", return_value=1, create=True),
+            unittest.mock.patch("core.filesystem.fs.atomic._WIN_CLOSE_HANDLE", return_value=1, create=True),
+            unittest.mock.patch("core.filesystem.fs.atomic._WIN_OPEN_PROCESS_TOKEN", return_value=1, create=True),
+            unittest.mock.patch("core.filesystem.fs.atomic._WIN_GET_TOKEN_INFO", return_value=0, create=True),
+        ):
+            expect_yscb_code(lambda: ensure_private_dir(HostPath(sim_win_dir)), ErrorCode.ACCESS_DENIED)
+    else:
+        win_fail_dir = tmp_root / "priv_win32_dacl_denied"
+        with unittest.mock.patch("core.filesystem.fs.atomic._WIN_OPEN_PROCESS_TOKEN", return_value=0):
+            expect_yscb_code(lambda: ensure_private_dir(HostPath(win_fail_dir)), ErrorCode.ACCESS_DENIED)
+        with unittest.mock.patch("core.filesystem.fs.atomic._WIN_GET_TOKEN_INFO", return_value=0):
+            expect_yscb_code(lambda: ensure_private_dir(HostPath(win_fail_dir)), ErrorCode.ACCESS_DENIED)
+        with unittest.mock.patch("core.filesystem.fs.atomic._WIN_SET_NAMED_SECURITY_INFO_W", return_value=5):
+            expect_yscb_code(lambda: ensure_private_dir(HostPath(win_fail_dir)), ErrorCode.ACCESS_DENIED)
+    file_collision = tmp_root / "priv_file_collision"
+    file_collision.write_bytes(b"not-a-dir")
+    expect_yscb_code(lambda: ensure_private_dir(HostPath(file_collision)), ErrorCode.ACCESS_DENIED)
+
+    file_target = tmp_root / "sync_file_as_target"
+    file_target.write_bytes(b"stale-file")
+    sync_tree_from_manifest(HostPath(file_target), {}, exists=False)
+    check(not file_target.exists(), "exists=False must unlink non-directory target collision")
+
+    assert_raises_val_error(
+        lambda: sync_tree_from_manifest(
+            HostPath(tmp_root / "sync_conflict_dir"),
+            {"a": b"manifest-payload", "a/b": b"manifest-payload"},
+            exists=True,
+        )
+    )
+
+    live_sync = tmp_root / "sync_live_exists"
+    (live_sync / "stale_sub").mkdir(parents=True, exist_ok=True)
+    (live_sync / "stale_sub" / "old.txt").write_bytes(b"old")
+    (live_sync / "stale_sub" / ".stale.tmp_4242_0123456789ab").write_bytes(b"orphan_in_stale")
+    inflight_name = ".config.project.json.tmp_4242_0123456789ab"
+    (live_sync / inflight_name).write_bytes(b"inflight")
+    (live_sync / ".tmp_stray_orphan").write_bytes(b"orphan")
+    if not IS_WINDOWS:
+        os.mkfifo(str(live_sync / "stale_pipe.fifo"))
+    sync_tree_from_manifest(HostPath(live_sync), {"kept/data.bin": b"manifest-payload"}, exists=True, private_mode=False)
+    check((live_sync / "kept" / "data.bin").read_bytes() == b"manifest-payload")
+    check(not (live_sync / "stale_sub").exists() and not (live_sync / ".tmp_stray_orphan").exists())
+    check((live_sync / inflight_name).is_file())
+    if not IS_WINDOWS:
+        check(not (live_sync / "stale_pipe.fifo").exists())
+
+    priv_sync = tmp_root / "sync_priv_exists"
+    priv_sync.mkdir(parents=True, exist_ok=True)
+    (priv_sync / inflight_name).write_bytes(b"secret")
+    sync_tree_from_manifest(HostPath(priv_sync), {"sec.bin": b"manifest-payload"}, exists=True, private_mode=True)
+    check(not (priv_sync / inflight_name).exists() and (priv_sync / "sec.bin").read_bytes() == b"manifest-payload")
+
+
+def _verify_signal_wakeup_guard_nonmain_and_sigterm() -> None:
+    empty_guard = SignalWakeupGuard((), lambda: None)
+    empty_guard.close()
+    wakeup_threads = [t for t in threading.enumerate() if t.name == "yscb-sig-wakeup" and t.is_alive()]
+    check(not wakeup_threads, f"Zero-signal SignalWakeupGuard leaked threads: {wakeup_threads}")
+
+    probe_code = "\n".join((
+        "import os, signal, sys, threading",
+        "from core.foundation import SignalWakeupGuard",
+        "hits = []",
+        "g = SignalWakeupGuard((int(signal.SIGTERM),), lambda: hits.append(1))",
+        "g.install()",
+        "if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:",
+        "    sys.exit(2)",
+        "t = threading.Thread(target=g.close)",
+        "t.start(); t.join(timeout=5.0)",
+        "os.kill(os.getpid(), signal.SIGTERM)",
+        "sys.exit(0)",
+    ))
+    if not IS_WINDOWS:
+        src_root = str(Path(__file__).resolve().parents[1] / "source" / "core")
+        cp = subprocess.run(
+            [sys.executable, "-B", "-W", "error::ResourceWarning", "-c", probe_code],
+            env={**os.environ, "PYTHONPATH": src_root},
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        check(
+            cp.returncode == -int(signal.SIGTERM),
+            f"Process must terminate via SIGTERM after install()+non-main close(), got rc={cp.returncode}, stderr={cp.stderr!r}",
+        )
+
+
+
+_TGenBox = TypeVar("_TGenBox")
+
+
+@dataclass(frozen=True, slots=True)
+class _GenericBasePayload(Generic[_TGenBox]):
+    item: _TGenBox
+    token: str = secret_field(default="hidden")
+
+
+@dataclass(frozen=True, slots=True)
+class _DerivedIntPayload(_GenericBasePayload[int]):
+    label: str = "ok"
+
+
+def _verify_semver_revision_mro_generics_and_negated_glob() -> None:
+    vc_lt = VersionConstraint.parse("<2.0.0")
+    check(vc_lt.satisfies(SemVer4.parse("2.0.0.build")) is False, "Expected <2.0.0 to reject 2.0.0.build")
+    check(vc_lt.satisfies(SemVer4.parse("2.0.0.0")) is False, "Expected <2.0.0 to reject 2.0.0.0")
+    check(vc_lt.satisfies(SemVer4.parse("2.0.0.1")) is False, "Expected <2.0.0 to reject 2.0.0.1")
+    vc_lt4 = VersionConstraint.parse("<2.0.0.2")
+    check(vc_lt4.satisfies(SemVer4.parse("2.0.0.build")) is True and vc_lt4.satisfies(SemVer4.parse("2.0.0.1-rc1")) is True)
+    check(vc_lt4.satisfies(SemVer4.parse("2.0.0.1")) is True and vc_lt4.satisfies(SemVer4.parse("2.0.0.2")) is False)
+    rev_pre = SemVer4.parse("1.2.3.1-alpha.1")
+    base_rel = SemVer4.parse("1.2.3.0")
+    check(rev_pre > base_rel and SemVer4.parse("1.2.3.1") > rev_pre and base_rel > SemVer4.parse("1.2.3.0-beta.1"))
+    check(
+        VersionConstraint.parse("<1.2.3.0").satisfies(rev_pre) is False
+        and VersionConstraint.parse(">=1.2.3.0").satisfies(rev_pre) is True
+        and VersionConstraint.parse("<=1.2.3.0").satisfies(rev_pre) is False
+    )
+
+    neg_cls = compile_posix_glob_matcher("[!]a]")
+    check(neg_cls("b") is True and neg_cls("]") is False and neg_cls("a") is False)
+    caret_note = compile_posix_glob_matcher("[^]n]ote1.txt")
+    check(caret_note("^ote1.txt") is True and caret_note("]ote1.txt") is True and caret_note("note1.txt") is True and caret_note("xote1.txt") is False)
+    caret_pair = compile_posix_glob_matcher("[^][b]")
+    check(caret_pair("^b") is True and caret_pair("]b") is False)
+
+    mixed_red = redact_cli_args(["config", "set", "--module", "alpha", "--key", "api_secret", "PLAIN_MIXED_SECRET"])
+    check("PLAIN_MIXED_SECRET" not in " ".join(mixed_red) and "[REDACTED]" in mixed_red, f"Mixed config set leaked: {mixed_red}")
+
+    decoded_box = DataclassCodec.decode(_DerivedIntPayload, {"item": 42, "token": "sec", "label": "tag"})
+    check(isinstance(decoded_box, _DerivedIntPayload) and decoded_box.item == 42 and decoded_box.label == "tag")
+    bad_box_failed = False
+    try:
+        _ = DataclassCodec.decode(_DerivedIntPayload, {"item": "not-an-int", "token": "sec", "label": "tag"})
+    except YscbError as exc_b:
+        bad_box_failed = exc_b.detail.code == ErrorCode.CODEC_VALIDATION_FAILED
+    check(bad_box_failed, "Expected Generic[T] MRO int field to reject string value")
+    exp_sc = SchemaExporter.export(_DerivedIntPayload)
+    props_sc = exp_sc.get("properties")
+    check(isinstance(props_sc, Mapping) and isinstance(props_sc.get("item"), Mapping) and props_sc["item"].get("type") == "integer")
+    check(isinstance(props_sc, Mapping) and isinstance(props_sc.get("token"), Mapping) and props_sc["token"].get("x-yscb-secret") is True)
+
+
+
+@dataclass(frozen=True, slots=True)
+class _MapSchemaDto:
+    bool_map: dict[bool, int] = field(default_factory=dict)
+    lit_map: dict[Literal["fast", "safe"], str] = field(default_factory=dict)
+
+
+def _verify_cli_slot_redaction_map_schema_and_nested_watch_roots(tmp_root: Path) -> None:
+    red_key_first = redact_cli_args(["config", "set", "--key", "api_secret", "mymod", "SECRET_PAYLOAD_99"])
+    check(
+        "mymod" in red_key_first and "SECRET_PAYLOAD_99" not in " ".join(red_key_first),
+        f"Expected mymod preserved and secret value redacted: {red_key_first}",
+    )
+    red_local_toggle = redact_cli_args(["config", "set", "--local", "--no-local", "mymod", "token_key", "VAL_PUBLIC"])
+    check("VAL_PUBLIC" not in " ".join(red_local_toggle), f"Expected secret key redaction: {red_local_toggle}")
+
+    map_sc = SchemaExporter.export(_MapSchemaDto)
+    m_props = map_sc.get("properties")
+    check(isinstance(m_props, Mapping), f"Expected properties map: {map_sc}")
+    if isinstance(m_props, Mapping):
+        bm_sc = m_props.get("bool_map")
+        lm_sc = m_props.get("lit_map")
+        check(
+            isinstance(bm_sc, Mapping) and isinstance(bm_sc.get("propertyNames"), Mapping),
+            f"Expected propertyNames on dict[bool, int]: {bm_sc}",
+        )
+        check(
+            isinstance(lm_sc, Mapping) and isinstance(lm_sc.get("propertyNames"), Mapping),
+            f"Expected propertyNames on dict[Literal, str]: {lm_sc}",
+        )
+
+    w_base = tmp_root / "nested_ignored_subroot_watch"
+    sub_kept = w_base / "build" / "special"
+    sub_kept.mkdir(parents=True, exist_ok=True)
+    kept_f = sub_kept / "asset.txt"
+    kept_f.write_text("v1", encoding="utf-8")
+    changes: list[frozenset[HostPath]] = []
+    watcher = PollingDirectoryWatcher(
+        (HostPath(w_base), HostPath(sub_kept)),
+        changes.append,
+        debounce_sec=0.02,
+        poll_interval_sec=0.02,
+    )
+    watcher.start()
+    try:
+        resync_diff = watcher.resync_paths((HostPath(w_base),))
+        check(
+            HostPath(kept_f) not in resync_diff and HostPath(kept_f) in watcher.tracked_paths,
+            f"Nested watched root under ignored 'build/' must not be falsely evicted on resync: {resync_diff}",
+        )
+    finally:
+        watcher.stop()
+
+    w_file_sub = w_base / "dist" / "bundle.js"
+    w_dir_sub = w_base / "dist" / "assets"
+    w_dir_sub.mkdir(parents=True, exist_ok=True)
+    w_file_sub.write_text("console.log(1);", encoding="utf-8")
+    (w_dir_sub / "logo.svg").write_text("<svg/>", encoding="utf-8")
+    watcher2 = PollingDirectoryWatcher(
+        (HostPath(w_base), HostPath(w_dir_sub), HostPath(w_file_sub)),
+        changes.append,
+        debounce_sec=0.02,
+        poll_interval_sec=0.02,
+    )
+    watcher2.start()
+    try:
+        diff_root = watcher2.resync_paths((HostPath(w_base),))
+        check(
+            HostPath(w_file_sub) not in diff_root and HostPath(w_file_sub) in watcher2.tracked_paths,
+            f"Regular-file watched sub-root under ignored dir must remain tracked: {diff_root}",
+        )
+        added_asset = w_dir_sub / "icon.svg"
+        added_asset.write_text("<svg/>", encoding="utf-8")
+        diff_inter = watcher2.resync_paths((HostPath(w_base / "dist"),))
+        check(
+            HostPath(added_asset) in diff_inter
+            and HostPath(w_file_sub) in watcher2.tracked_paths
+            and HostPath(w_dir_sub / "logo.svg") in watcher2.tracked_paths,
+            f"Resyncing intermediate ignored dir must discover nested sub-roots without false eviction: {diff_inter}",
+        )
+    finally:
+        watcher2.stop()
+
+    early_val_red = redact_cli_args(["config", "set", "--value", "EARLY_SECRET_VAL", "mymod", "api_token"])
+    early_eq_red = redact_cli_args(["config", "set", "--value=EARLY_EQ_SECRET", "mymod", "api_token"])
+    check(
+        "EARLY_SECRET_VAL" not in " ".join(early_val_red)
+        and "EARLY_EQ_SECRET" not in " ".join(early_eq_red),
+        f"Early --value flag before sensitive positional key leaked: {early_val_red} / {early_eq_red}",
+    )
+    dash_end_rng = compile_posix_glob_matcher("[+--]")
+    check(
+        dash_end_rng("+") is True
+        and dash_end_rng(",") is True
+        and dash_end_rng("-") is True
+        and dash_end_rng(".") is False,
+        "Character range ending in '-' ([+--]) failed to match '+', ',', '-' cleanly",
+    )
+    sec_export = SchemaExporter.export(_DerivedIntPayload)
+    sec_props = sec_export.get("properties")
+    check(
+        isinstance(sec_props, Mapping)
+        and isinstance(sec_props.get("token"), Mapping)
+        and "default" not in sec_props["token"],
+        f"Non-empty secret_field default must be omitted from SchemaExporter: {sec_props}",
+    )
+
+    assert_raises_val_error(lambda: compile_posix_glob_matcher("[a--]"))
+    assert_raises_val_error(lambda: compile_posix_glob_matcher("[!a--]"))
+    assert_raises_val_error(lambda: compile_posix_glob_matcher("[a--b]"))
+
+    zero_deb_root = tmp_root / "watcher_zero_debounce"
+    zero_deb_root.mkdir(parents=True, exist_ok=True)
+    zero_deb_hits: list[frozenset[HostPath]] = []
+    zero_watcher = PollingDirectoryWatcher(
+        (HostPath(zero_deb_root),),
+        zero_deb_hits.append,
+        debounce_sec=0.0,
+        poll_interval_sec=0.01,
+    )
+    zero_watcher.start()
+    try:
+        zf = zero_deb_root / "instant.txt"
+        zf.write_text("ok", encoding="utf-8")
+        deadline_zw = time.monotonic() + 1.5
+        while not zero_deb_hits and time.monotonic() < deadline_zw:
+            time.sleep(0.01)
+        check(bool(zero_deb_hits), "PollingDirectoryWatcher with debounce_sec=0.0 failed to emit change")
+    finally:
+        zero_watcher.stop()
+
+    ext_victim_dir = tmp_root / "external_log_victim"
+    ext_victim_dir.mkdir(parents=True, exist_ok=True)
+    old_victim_jsonl = ext_victim_dir / "1999-01-01.jsonl"
+    old_victim_jsonl.write_text('{"keep": true}\n', encoding="utf-8")
+    old_epoch = time.time() - 86400 * 400
+    os.utime(old_victim_jsonl, (old_epoch, old_epoch))
+    guarded_logs_dir = tmp_root / "symlink_guarded_logs"
+    guarded_logs_dir.mkdir(parents=True, exist_ok=True)
+    sym_ok = True
+    try:
+        os.symlink(str(ext_victim_dir), str(guarded_logs_dir / "daily"), target_is_directory=True)
+    except (OSError, NotImplementedError):
+        sym_ok = False
+    if sym_ok:
+        guarded_router = FlightLogRouter(
+            HostPath(guarded_logs_dir),
+            config=FlightLogConfig(enabled=True, retention_days=1, respect_sandbox=False),
+        )
+        try:
+            expect_yscb_code(lambda: guarded_router.daily_log_path(), ErrorCode.ACCESS_DENIED)
+            guarded_router.record_daily(
+                DailyEventRecord(
+                    ts_utc="2026-12-02T00:00:00Z",
+                    epoch_ms=1796169600000,
+                    kind="IN",
+                    trace_id="tr_sym",
+                    daemon_boot_id="",
+                    pid=1,
+                    exec_mode="cold",
+                    module="core",
+                )
+            )
+        finally:
+            guarded_router.close()
+        check(
+            old_victim_jsonl.is_file() and not (ext_victim_dir / "2026-12-02.jsonl").exists(),
+            "External directory behind symlinked daily log subdir must neither be written to nor pruned",
+        )
+
+    chained_red = redact_cli_args(["--use-token", "--token", "SUPER_SECRET_GAMMA", "--enable-secret", "--password=PW_DELTA"])
+    check(
+        "SUPER_SECRET_GAMMA" not in chained_red and "PW_DELTA" not in chained_red and "--use-token" in chained_red,
+        f"Adjacent sensitive-stem boolean flag leaked subsequent secret value: {chained_red}",
+    )
+    desc_glob = compile_posix_glob_matcher("foo/**", allow_dir_prefix=True, require_trailing_descendant=True)
+    check(
+        desc_glob("foo") is False and desc_glob("foo/bar") is True and desc_glob("foo/bar/baz") is True,
+        "Trailing '**' with allow_dir_prefix=True and require_trailing_descendant=True must reject bare base 'foo'",
+    )
+
+    @dataclass(frozen=True, slots=True)
+    class _FwdDictKeySchemaSample:
+        by_int: dict[int, str]
+        by_mod: dict[ModuleId, int]
+
+    fwd_exported = SchemaExporter.export(_FwdDictKeySchemaSample)
+    fwd_defs = fwd_exported.get("$defs", {})
+    fwd_root = fwd_defs.get("_FwdDictKeySchemaSample", fwd_exported)
+    fwd_props = fwd_root.get("properties", {}) if isinstance(fwd_root, dict) else {}
+    check(
+        isinstance(fwd_props.get("by_int"), dict)
+        and fwd_props["by_int"].get("propertyNames", {}).get("x-yscb-vo") == "int_key"
+        and isinstance(fwd_props.get("by_mod"), dict)
+        and fwd_props["by_mod"].get("propertyNames", {}).get("x-yscb-vo") == "ModuleId",
+        f"SchemaExporter failed to unwrap ForwardRef dict key types under postponed annotations: {fwd_props}",
+    )
+
+    # Verify URL query parameter secret redaction and nested generic dataclass encoding
+    url_redacted = redact_cli_args(
+        [
+            "curl",
+            "https://api.example.com/v1?access_token=QUERY_SECRET_ALPHA&page=1",
+            "https://bob:INLINE_PW_BETA@api.example.com/path?x=1",
+        ]
+    )
+    check(
+        all("QUERY_SECRET_ALPHA" not in arg and "INLINE_PW_BETA" not in arg for arg in url_redacted),
+        f"URL query parameter or inline userinfo secret leaked in redact_cli_args: {url_redacted}",
+    )
+
+    _GenValT = TypeVar("_GenValT")
+
+    @dataclass(frozen=True, slots=True)
+    class _GenericBox(Generic[_GenValT]):
+        mapping: dict[str, _GenValT]
+
+    @dataclass(frozen=True, slots=True)
+    class _GenericEnvelope:
+        box: _GenericBox[int]
+
+    encoded_gen = DataclassCodec.encode(_GenericEnvelope(box=_GenericBox(mapping={"count": 7})))
+    decoded_gen = DataclassCodec.decode(_GenericEnvelope, encoded_gen, localns={"_GenericBox": _GenericBox})
+    check(
+        isinstance(encoded_gen, Mapping)
+        and encoded_gen.get("box") == {"mapping": {"count": 7}}
+        and decoded_gen.box.mapping == {"count": 7},
+        f"Generic dataclass round-trip failed: {encoded_gen} -> {decoded_gen}",
+    )
+
+    @dataclass(frozen=True, slots=True)
+    class _WithCallableField:
+        version: int
+        cb: Optional[Callable[[int], str]] = None
+
+    got_callable_codec_err = False
+    try:
+        DataclassCodec.encode(_WithCallableField(version=1))
+    except YscbError as cb_exc:
+        got_callable_codec_err = cb_exc.detail.code == ErrorCode.CODEC_VALIDATION_FAILED
+    check(got_callable_codec_err, "Expected YscbError(CODEC_VALIDATION_FAILED) for Callable[[int], str] dataclass field")
+
+    # Verify MemoryTrackingGuard thread-safe reference counting under concurrent guards
+    tracemalloc_was_on = tracemalloc.is_tracing()
+    if tracemalloc_was_on:
+        tracemalloc.stop()
+    try:
+        barrier_mem = threading.Barrier(2)
+        mem_still_tracing: list[bool] = []
+
+        def _worker_mem_guard() -> None:
+            with MemoryTrackingGuard(True):
+                barrier_mem.wait(timeout=5.0)
+                time.sleep(0.02)
+
+        t_mem = threading.Thread(target=_worker_mem_guard)
+        t_mem.start()
+        with MemoryTrackingGuard(True):
+            barrier_mem.wait(timeout=5.0)
+        mem_still_tracing.append(tracemalloc.is_tracing())
+        t_mem.join(timeout=5.0)
+        check(
+            mem_still_tracing == [True] and not tracemalloc.is_tracing(),
+            f"Concurrent MemoryTrackingGuard must keep tracemalloc active until last guard exits: {mem_still_tracing}",
+        )
+    finally:
+        if tracemalloc_was_on and not tracemalloc.is_tracing():
+            tracemalloc.start()
+
+    # Verify FileLock displaced unlinked lock inode reopen on POSIX and downgrade_to_shared transition
+    with tempfile.TemporaryDirectory(prefix="yscb_lock_inode_") as lk_tmp_s:
+        lk_root = HostPath(Path(lk_tmp_s))
+        lk_file = lk_root.join("displaced.lock")
+        lock_a = FileLock(lk_file, allow_transitions=True)
+        lock_b = FileLock(lk_file, allow_transitions=True)
+        lock_c = FileLock(lk_file, allow_transitions=True)
+        lock_a.acquire(shared=False, timeout_sec=2.0)
+        try:
+            lock_a.downgrade_to_shared()
+            check(lock_a.is_shared, "FileLock.downgrade_to_shared must transition to shared mode")
+            lock_b.acquire(shared=True, timeout_sec=2.0)
+            lock_b.release()
+        finally:
+            lock_a.release()
+        if not IS_WINDOWS:
+            holder_a = FileLock(lk_file, allow_transitions=False)
+            holder_a.acquire(timeout_sec=2.0)
+            unlinked_while_held = threading.Event()
+            b_acquired_evt = threading.Event()
+            b_errors: list[BaseException] = []
+
+            def _contend_after_unlink() -> None:
+                try:
+                    unlinked_while_held.wait(timeout=5.0)
+                    lock_c.acquire(timeout_sec=3.0)
+                    b_acquired_evt.set()
+                except BaseException as exc_b:
+                    b_errors.append(exc_b)
+
+            t_contend = threading.Thread(target=_contend_after_unlink)
+            t_contend.start()
+            os.unlink(str(lk_file))
+            unlinked_while_held.set()
+            time.sleep(0.05)
+            holder_a.release()
+            t_contend.join(timeout=5.0)
+            try:
+                check(not b_errors and b_acquired_evt.is_set(), f"Waiter failed after lock unlink: {b_errors}")
+                lock_d = FileLock(lk_file, allow_transitions=False)
+                contended_timeout = False
+                try:
+                    lock_d.acquire(timeout_sec=0.05)
+                except YscbError:
+                    contended_timeout = True
+                finally:
+                    lock_d.release()
+                check(contended_timeout, "Displaced lock waiter must lock freshly recreated path inode rather than orphan inode")
+            finally:
+                lock_c.release()
+
+        # Verify PollingDirectoryWatcher re-entrant stop() + resync_paths() inside on_changed without deadlock
+        w_dir = Path(lk_tmp_s) / "watch_reentrant"
+        w_dir.mkdir(parents=True, exist_ok=True)
+        (w_dir / "seed.txt").write_text("v0", encoding="utf-8")
+        cb_done_evt = threading.Event()
+        watcher_holder: list[PollingDirectoryWatcher] = []
+
+        def _reentrant_cb(_changed: tuple[HostPath, ...]) -> None:
+            w_inst = watcher_holder[0]
+            w_inst.resync_paths((HostPath(w_dir / "seed.txt"),))
+            w_inst.stop()
+            cb_done_evt.set()
+
+        w_obj = PollingDirectoryWatcher(
+            (HostPath(w_dir),),
+            _reentrant_cb,
+            poll_interval_sec=0.05,
+            debounce_sec=0.02,
+        )
+        watcher_holder.append(w_obj)
+        w_obj.start()
+        try:
+            time.sleep(0.06)
+            (w_dir / "seed.txt").write_text("v1", encoding="utf-8")
+            check(cb_done_evt.wait(timeout=3.0), "PollingDirectoryWatcher deadlocked on stop()+resync_paths() inside callback")
+        finally:
+            w_obj.stop()
+
+        # Verify POSIX non-UTF-8 lone surrogate isolation in walk_nonsymlink_dir_tree and is_contained_nonsymlink_path
+        if not IS_WINDOWS:
+            sur_dir = Path(lk_tmp_s) / "surrogate_scan"
+            sur_dir.mkdir(parents=True, exist_ok=True)
+            (sur_dir / "clean.txt").write_text("ok", encoding="utf-8")
+            bad_bytes_path = os.fsencode(str(sur_dir)) + b"/bad_\xff_name.txt"
+            created_non_utf8 = False
+            try:
+                fd_bad = os.open(bad_bytes_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                os.close(fd_bad)
+                created_non_utf8 = True
+            except OSError:
+                created_non_utf8 = False
+            if sys.platform.startswith("linux"):
+                check(created_non_utf8, "Linux must support creating non-UTF-8 lone-surrogate test filename")
+            if created_non_utf8:
+                walked_names = [
+                    ent.name
+                    for _d, ents in walk_nonsymlink_dir_tree(str(sur_dir), skip_non_utf8=True)
+                    for ent in ents
+                ]
+                check(
+                    walked_names == ["clean.txt"],
+                    f"walk_nonsymlink_dir_tree(skip_non_utf8=True) must isolate non-UTF-8 sibling files cleanly: {walked_names}",
+                )
+                walked_with_non_utf8 = [
+                    ent.name
+                    for _d, ents in walk_nonsymlink_dir_tree(str(sur_dir), skip_non_utf8=False)
+                    for ent in ents
+                ]
+                expected_bad_name = os.fsdecode(b"bad_\xff_name.txt")
+                check(
+                    "clean.txt" in walked_with_non_utf8 and expected_bad_name in walked_with_non_utf8,
+                    f"walk_nonsymlink_dir_tree(skip_non_utf8=False) must yield lone-surrogate entry: {walked_with_non_utf8!r}",
+                )
+                check(
+                    not is_contained_nonsymlink_path(HostPath(sur_dir), os.fsdecode(bad_bytes_path)),
+                    "is_contained_nonsymlink_path must reject lone-surrogate candidate without raising",
+                )
+
+        # Verify single-segment multi-star glob matcher runs in linear time without backtracking blowup
+        adv_glob_fn = compile_posix_glob_matcher("pkg/*a*a*a*a*a*a*a*a*b")
+        t0_glob = time.perf_counter()
+        matched_adv = adv_glob_fn("pkg/" + ("a" * 80) + "c")
+        dt_glob_ms = (time.perf_counter() - t0_glob) * 1000.0
+        check(
+            matched_adv is False and dt_glob_ms < 100.0,
+            f"Multi-star single-segment glob exceeded linear budget: matched={matched_adv}, ms={dt_glob_ms:.2f}",
+        )
+        check(adv_glob_fn("pkg/" + ("a" * 40) + "b") is True, "Expected positive multi-star glob match")
+        cls_glob_fn = compile_posix_glob_matcher("dir/[!a-c]?[0-9][")
+        check(
+            cls_glob_fn("dir/dx7[") is True
+            and cls_glob_fn("dir/ax7[") is False
+            and cls_glob_fn("dir/d/7[") is False,
+            "Character class and unclosed bracket literal semantics regressed",
+        )
+        got_rev_range = False
+        try:
+            _ = compile_posix_glob_matcher("dir/[z-a]")
+        except ValueError:
+            got_rev_range = True
+        check(got_rev_range, "Reversed character range [z-a] must raise ValueError")
+
+        # Verify case-only rename detection under case-insensitive HostPath comparison_key via public PollingDirectoryWatcher
+        case_watch_dir = Path(lk_tmp_s) / "case_watch_root"
+        case_watch_dir.mkdir(parents=True, exist_ok=True)
+        upper_file = case_watch_dir / "Readme.MD"
+        upper_file.write_text("same_body", encoding="utf-8")
+        orig_st_case = os.lstat(upper_file)
+        case_events: list[tuple[str, ...]] = []
+        case_evt_done = threading.Event()
+
+        def _on_case_changed(batch: frozenset[HostPath]) -> None:
+            case_events.append(tuple(sorted(str(p) for p in batch)))
+            case_evt_done.set()
+
+        orig_normcase = os.path.normcase
+        with unittest.mock.patch("os.path.normcase", side_effect=lambda p: orig_normcase(p).lower()):
+            cw = PollingDirectoryWatcher(
+                [HostPath(case_watch_dir)],
+                _on_case_changed,
+                poll_interval_sec=0.03,
+                debounce_sec=0.02,
+            )
+            cw.start()
+            try:
+                lower_file = case_watch_dir / "readme.md"
+                os.rename(upper_file, lower_file)
+                os.utime(lower_file, ns=(orig_st_case.st_atime_ns, orig_st_case.st_mtime_ns))
+                check(
+                    case_evt_done.wait(timeout=3.0)
+                    and any(any(p.endswith("readme.md") for p in b) for b in case_events)
+                    and [p.path.name for p in cw.tracked_paths] == ["readme.md"],
+                    f"PollingDirectoryWatcher missed case-only rename with equal comparison_key: events={case_events}, tracked={cw.tracked_paths}",
+                )
+            finally:
+                cw.stop()
+
+            single_dir = case_watch_dir / "single_root_case"
+            single_dir.mkdir(parents=True, exist_ok=True)
+            single_upper = single_dir / "HostCfg.JSON"
+            single_lower = single_dir / "hostcfg.json"
+            single_upper.write_text("{}", encoding="utf-8")
+            single_events: list[tuple[str, ...]] = []
+            single_evt_done = threading.Event()
+
+            def _on_single_case(batch_s: frozenset[HostPath]) -> None:
+                single_events.append(tuple(sorted(str(p) for p in batch_s)))
+                single_evt_done.set()
+
+            if single_lower.exists():
+                orig_st_single = os.lstat(single_upper)
+                cw_single = PollingDirectoryWatcher(
+                    [HostPath(single_upper)],
+                    _on_single_case,
+                    poll_interval_sec=0.03,
+                    debounce_sec=0.02,
+                )
+                cw_single.start()
+                try:
+                    os.rename(single_upper, single_lower)
+                    os.utime(single_lower, ns=(orig_st_single.st_atime_ns, orig_st_single.st_mtime_ns))
+                    check(
+                        single_evt_done.wait(timeout=3.0)
+                        and any(any(p.endswith("hostcfg.json") for p in b) for b in single_events)
+                        and [p.path.name for p in cw_single.tracked_paths] == ["hostcfg.json"],
+                        f"Single-file watch root missed case-only rename: events={single_events}, tracked={cw_single.tracked_paths}",
+                    )
+                finally:
+                    cw_single.stop()
+            else:
+                os.link(single_upper, single_lower)
+                renamed_active = [False]
+                orig_hp_init_s = HostPath.__init__
+
+                def _sim_win_single_init(self_hp: HostPath, raw_s: object) -> None:
+                    if renamed_active[0] and str(raw_s).endswith("HostCfg.JSON"):
+                        orig_hp_init_s(self_hp, single_lower)
+                        return
+                    orig_hp_init_s(self_hp, str(raw_s) if not isinstance(raw_s, (Path, HostPath)) else raw_s)
+
+                with unittest.mock.patch.object(HostPath, "__init__", _sim_win_single_init):
+                    cw_single = PollingDirectoryWatcher(
+                        [HostPath(single_upper)],
+                        _on_single_case,
+                        poll_interval_sec=0.03,
+                        debounce_sec=0.02,
+                    )
+                    cw_single.start()
+                    try:
+                        renamed_active[0] = True
+                        check(
+                            single_evt_done.wait(timeout=3.0)
+                            and any(any(p.endswith("hostcfg.json") for p in b) for b in single_events)
+                            and [p.path.name for p in cw_single.tracked_paths] == ["hostcfg.json"],
+                            f"Single-file watch root missed case-only rename: events={single_events}, tracked={cw_single.tracked_paths}",
+                        )
+                    finally:
+                        cw_single.stop()

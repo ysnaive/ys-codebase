@@ -15,13 +15,15 @@
 1. **唯一公開執行單元**：全生態系所有可被 CLI、SDK、跨模組調用、事件、定時排程或升級遷移觸發的能力，**100% 實作為 `Task[TIn, TOut]` 並附帶強型別 `TaskMetadata`**。支援磁碟 `.modules/` 與無磁碟 `DispatcherHostOptions.in_memory_modules` 雙軌註冊；即便兩模組共置於同一 `venv_group` 子進程，跨模組呼叫 `ctx.call()` **仍必須經由主控端 `RuntimeDispatcher` 協調**。
 2. **顯式 11 欄位傳播上下文（`CallPropagationContext`）與跨 Tier 服務注入（`ModuleRuntimeServices`）**：將跨單步/跨進程傳遞之呼叫狀態（含 `profile_mem`）收斂為 11 欄位不可變值物件；透過 `DispatcherHostOptions.module_services_factory` 與 `WorkerBootstrapConfig.host_dir` 對稱注入 `ScopedVfs`、`StructuredLogger`（寫入 `.cache/logs/modules/<module>.jsonl` 並關聯 `trace_id`/`span_id`）、`LocaleCatalog`、`ConfigStore`、`ContributesAggregator` 與 `Profiler`。
 3. **頂層單工作區單飛合併（`StepFlight`）與全域 `QUIESCE` 單屏障（`LifecycleReloadGate`）**：
-   - **頂層同工作區 `StepFlight`**：`COALESCE` 僅於非事件鏈之頂層同工作區熱呼叫啟用對稱單飛合併；任何巢狀呼叫與事件鏈呼叫自動降級為 `SERIALIZE`。
+   - **頂層同工作區 `StepFlight`**：`COALESCE` 僅於非事件鏈之頂層同工作區熱呼叫啟用對稱單飛合併；任何冷回合、巢狀呼叫與事件鏈呼叫自動停用單飛合併，改採不可被搶佔之獨佔序列排隊執行（惟同 `resource_key` 重入仍嚴格限於父子皆顯式宣告 `SERIALIZE -> SERIALIZE`，涉及 `COALESCE` 或 `PREEMPT` 之同鍵重入一律拋出 `ILLEGAL_LOCK_REENTRANCY`）。
    - **全域單一 `QUIESCE` 屏障**：`LifecycleReloadGate` 以全域 `quiesce_epoch` 與單一租約門檻統一控管停止/重載與租約續期／逾時自癒恢復。
 4. **純淨 `sys.meta_path` 隔離套件與零樣板模組載入（`module_slot.py`）**：透過 `_ScopedModuleFinder` 與直接呼叫幀限定之 `importlib.import_module` 轉發，零全域 `sys.path` / `sys.modules` 頂層污染；`ProtectedModuleLoader.load_module_artifact` 優先呼叫 `create_module()`，若缺席則自動偵測入口檔自身定義之唯一具象非抽象模組子類（排除 `ABC` 與 `Protocol`）。
 5. **一等空間門面、受管子行程與強型別系統事件（`contracts.py`）**：`TaskContext` 提供 `module_id`、`spaces: SpaceClient`（透明路由至 `core.space.*`）、`resolve_uri`、`run_process`（復用 `ManagedProcessTree(capture_output=True)` 與隔離環境、保留 `TASK_PREEMPTED` 搶佔語意）及重載統一之 `call(TaskRef | TaskId | str, ...)`，並統一承載 `Empty`、3 組事件 Payload 與 6 組強型別系統 `EventMetadata`（其中 `MODULE_REMOVING_EVENT` 為 `ORDERED`）。
 6. **與 `execution.daemon` 零逆向耦合**：`runtime` 透過 `execution.rpc` 唯讀探測線上 Daemon，並透過外層注入的 `DaemonSpawner(Protocol)` 按需背景拉起 Daemon，**`runtime` 內部 0 行匯入 `execution.daemon`**。
 7. **消費端擁有之 `ModuleProviderPort` 契約**：`ModuleProviderPort` 及 `ModuleDescriptor` / `TaskRouteSpec` 由 `execution.runtime` 定義並擁有。
-8. **跨進程 `SERIALIZE` 單跳 `.pin` 免死鎖重入與 4 階安全分級守門**：`SecurityTier.CRITICAL` 與 `SecurityTier.GATED` 強制要求 `approval_scope`，且 `CRITICAL` 額外阻斷任何非頂層前景呼叫。
+8. **Tier 0 共用直譯器信任邊界與宿主控制平面雙層守門**：Tier 0 模組於主直譯器內執行，透過 `sys.meta_path` / `__import__` 匯入攔截與宿主控制平面執行期呼叫者驗證（`RuntimeDispatcher`、`HotWorkerPool`、`OneShotVenvHost`、`WorkspaceDaemon`、`MultiplexedChannel`）阻斷非核心業務模組直接碰觸控制平面；不受信任或需硬性進程隔離之第三方套件應配置獨立 `venv_group` 於 Tier 1 子進程執行。
+9. **跨進程 `SERIALIZE` 單跳 `.pin` 免死鎖重入與 4 階安全分級守門**：同 `resource_key` 之呼叫棧重入與跨進程單跳 `.pin` 重入嚴格限於父子皆顯式宣告 `ConcurrencyMode.SERIALIZE`（涉及 `COALESCE` 或 `PREEMPT` 一律拋出 `ILLEGAL_LOCK_REENTRANCY`）；`SecurityTier.CRITICAL` 與 `SecurityTier.GATED` 強制要求 `approval_scope`，`CRITICAL` 阻斷非頂層前景呼叫，且跨工作區呼叫一律阻斷 `SecurityTier.GATED` 並清空跨倉 `approval_scope`。
+10. **Tier 1 Worker 安全啟動設定傳遞（`--boot-file` + `_YSCB_WORKER_AUTH_TOKEN`）**：主控端 `worker_pool.py` 於通過非 symlink 與工作區邊界驗證之快取目錄內，以 `os.open(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)`（Windows 略過 `O_NOFOLLOW`）獨佔建立 `.wboot_<boot_id>.json` 寫入 `WorkerBootstrapConfig` JSON，並以 `--boot-file=<path>`（`pipe_stdin=False`）啟動 `worker_entry.worker_main()`；單次啟動驗證密鑰僅經 `_YSCB_WORKER_AUTH_TOKEN`（`WORKER_AUTH_ENV_KEY`）環境變數注入並由子進程啟動首步立即移除。子進程透過 `read_nofollow_regular_bytes` 讀取後於 `finally:` 立即刪除啟動檔，主控端亦於外層 `finally:` 無條件 `unlink(missing_ok=True)`，杜絕權杖／組態殘留與檔案描述符洩漏。
 
 ## 2. 核心契約規格 (`contracts.py` & `services.py` 公開快照)
 
@@ -35,7 +37,7 @@ from core.filesystem.space import SpaceDiffBatch, SpaceFileEntry, SpaceSpec, Spa
 from core.filesystem.vfs import ScopedVfs, VfsHub
 from core.foundation.errors import ErrorDetail
 from core.foundation.observability import CancellationToken, LocaleCatalog, ProgressEvent, StructuredLogger
-from core.foundation.primitives import EventId, HostPath, JsonObject, JsonPrimitive, JsonValue, ModuleId, SemanticUri, SpaceId, TaskId
+from core.foundation.primitives import EventId, HostPath, JsonObject, JsonPrimitive, JsonValue, ModuleId, SemanticUri, SpaceId, SpacePath, TaskId
 from core.foundation.profiler import NullProfiler, Profiler
 from core.metadata.config import ConfigStore
 from core.metadata.contributes import AggregatedContributes, ContributesAggregator
@@ -176,11 +178,18 @@ class SpaceClient:
     def list_files(self, space_id: SpaceId | str, *, pattern: Optional[str] = None) -> tuple[SpaceFileEntry, ...]: ...
     def diff(self, space_id: SpaceId | str, *, consumer: Optional[str] = None) -> SpaceDiffBatch: ...
     def scan(self, space_id: Optional[SpaceId | str] = None, *, force: bool = False) -> tuple[SpaceDiffBatch, ...]: ...
+    def reset_cursor(self, space_id: SpaceId | str, *, consumer: Optional[str] = None) -> int: ...
     def ack_cursor(self, batch: SpaceDiffBatch, *, consumer: Optional[str] = None) -> bool: ...
     def set_dynamic(self, name: str, spec: SpaceSpec) -> bool: ...
     def clear_dynamic(self, name: Optional[str] = None) -> int: ...
     def resolve_uri(self, space_id: SpaceId | str, rel_path: SpacePath | str) -> SemanticUri: ...
     def match_spaces(self, target: SemanticUri | HostPath | str) -> tuple[SpaceId, ...]: ...
+
+
+def assert_kernel_or_host_control_caller(surface_name: str) -> None: ...
+
+
+def assert_privileged_host_surface_allowed(surface_name: str) -> None: ...
 
 
 def sanitize_caller_env(raw_env: Mapping[str, str]) -> dict[str, str]: ...
@@ -417,6 +426,7 @@ class TaskContext(ABC):
     def emit_imm(self, event_meta: EventMetadata[TPayload], payload: TPayload, *, strict: bool = False) -> None: ...
     @property
     def spaces(self) -> SpaceClient: ...
+    def has_foreground_waiters(self) -> bool: ...
     def resolve_uri(self, raw_path: str) -> SemanticUri: ...
     def run_process(
         self,
@@ -569,6 +579,23 @@ from core.foundation.profiler import FlightLogRouter, ProfilerRingBuffer
 
 
 @dataclass(frozen=True, slots=True)
+class DaemonRpcInvokeEnvelope:
+    task_id: TaskId
+    raw_input: JsonObject
+    workspace_root: HostPath
+    caller_cwd: HostPath
+    caller_env: Mapping[str, str] = field(default_factory=dict)
+    caller_surface: CallerSurface = CallerSurface.SDK
+    priority: ExecutionPriority = ExecutionPriority.FOREGROUND
+    approval_scope: frozenset[TaskId] = frozenset()
+    allow_conditional: bool = True
+    timeout_ms: Optional[int] = None
+    propagation: CallPropagationContext = field(default_factory=CallPropagationContext)
+    client_owns_flight_logs: bool = False
+    include_presentation: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class DaemonRpcInvokeReply:
     ok: bool
     raw_value: JsonValue = None
@@ -627,6 +654,7 @@ class LifecycleReloadGate:
     def host_step_scope(self, mod_id: ModuleId, turn_id: str, call_tree_id: str = "") -> Iterator[None]: ...
     @contextmanager
     def register_draining_exempt_turn(self, turn_id: str) -> Iterator[None]: ...
+    def is_draining_exempt_tree(self, tree_id: Optional[str]) -> bool: ...
     def try_begin_global_quiesce(
         self, drain_deadline: Optional[float] = None, *, leased: bool = False, pre_accepted_ids: frozenset[str] = frozenset(),
     ) -> bool: ...
@@ -634,7 +662,7 @@ class LifecycleReloadGate:
     def next_quiesce_wakeup(self) -> Optional[float]: ...
     def due_quiesce_epoch(self) -> Optional[int]: ...
     def postpone_due_lease(self, epoch: int, delay_sec: float) -> None: ...
-    def schedule_deferred_resume(self, expected_epoch: Optional[int]) -> None: ...
+    def schedule_deferred_resume(self, expected_epoch: Optional[int]) -> bool: ...
     def run_global_resume_guarded(self, expected_epoch: Optional[int], body_fn: Callable[[], bool]) -> QuiesceResumeResult: ...
     @contextmanager
     def resume_reload_scope(self) -> Iterator[None]: ...
@@ -778,6 +806,7 @@ class FlightCallerRegistration:
     turn_cancel: CancellationToken
     in_event_chain: bool = False
     deadline: Optional[float] = None
+    turn_deadline: Optional[float] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -812,6 +841,7 @@ class LocalModuleSlotRegistry:
     def warmup_modules(self, only_modules: Optional[frozenset[ModuleId]] = None) -> Mapping[ModuleId, Callable[[], None]]: ...
     def lookup_task(self, task_id: TaskId, *, require_initialized: bool = True) -> BoundTask: ...
     def compute_equiv_locally(self, task_id: TaskId, raw_input: JsonObject) -> WorkerEquivReply: ...
+    def is_lifecycle_owner_tree(self, tree_id: Optional[str]) -> bool: ...
     def map_batch_locally(self, task_id: TaskId, event_id: EventId, event_payloads: Sequence[JsonObject]) -> WorkerMapBatchReply: ...
     def unload_all_modules(self, *, grace_sec: float = 0.2) -> tuple[ErrorDetail, ...]: ...
     def unload_modules(
@@ -833,6 +863,7 @@ class LocalStepExecutionSpec:
     interactive_tty: bool = False
     include_presentation: bool = False
     skip_module_init: bool = False
+    foreground_waiters_probe: Optional[Callable[[], bool]] = None
 
 
 class PriorityHandle:
@@ -867,6 +898,7 @@ class ResourceAcquireSpec:
     call_tree_id: str = ""
     in_event_chain: bool = False
     on_progress: Optional[Callable[[JsonObject], None]] = None
+    turn_deadline: Optional[float] = None
 
 
 class ResourceCoordinator:
@@ -928,6 +960,7 @@ class WorkerBootstrapConfig:
     host_dir: Optional[HostPath] = None
     daemon_boot_id: str = ""
     flight_log_config: Optional[JsonObject] = None
+    cache_dir: Optional[HostPath] = None
 
 
 @dataclass(frozen=True, slots=True)

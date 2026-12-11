@@ -85,10 +85,17 @@ class AccessPolicy:
 
 class KernelVfs(ScopedVfs):
 
+    @property
+    def mount_table(self) -> UriMountTable:
+        ...
+
+    def resolve_terminal_uri(self, uri: SemanticUri | str) -> SemanticUri:
+        ...
+
     def write_bytes_through_readonly(self, uri: SemanticUri | str, data: bytes) -> None:
         ...
 
-    def write_text_through_readonly(self, uri: SemanticUri | str, text: str, *, encoding: str='utf-8') -> None:
+    def write_text_through_readonly(self, uri: SemanticUri | str, text: str, *, encoding: str='utf-8', normalize_lf: bool=True) -> None:
         ...
 
 class MemoryVfsProvider:
@@ -209,10 +216,13 @@ class PhysicalDirectoryProvider:
 
 class ReadonlyPolicy:
 
-    def __init__(self, matcher: Optional[Callable[[HostPath], bool]]=None) -> None:
+    def __init__(self, matcher: Optional[Callable[[HostPath], bool]]=None, *, owner_matcher: Optional[Callable[[HostPath, str], bool]]=None) -> None:
         ...
 
-    def update_matcher(self, matcher: Callable[[HostPath], bool]) -> None:
+    def update_matcher(self, matcher: Callable[[HostPath], bool], *, owner_matcher: Optional[Callable[[HostPath, str], bool]]=None) -> None:
+        ...
+
+    def can_owner_tunnel(self, path: HostPath, owner: str) -> bool:
         ...
 
     def is_protected(self, path: HostPath) -> bool:
@@ -286,10 +296,22 @@ class ScopedVfs:
     def write_json(self, uri: SemanticUri | str, payload: JsonObject, *, indent: int=2) -> None:
         ...
 
+    def write_bytes_through_readonly(self, uri: SemanticUri | str, data: bytes) -> None:
+        ...
+
+    def write_text_through_readonly(self, uri: SemanticUri | str, text: str, *, encoding: str='utf-8', normalize_lf: bool=True) -> None:
+        ...
+
+    def write_json_through_readonly(self, uri: SemanticUri | str, payload: JsonObject, *, indent: int=2) -> None:
+        ...
+
     def mkdir(self, uri: SemanticUri | str, *, parents: bool=True) -> None:
         ...
 
     def delete(self, uri: SemanticUri | str, *, recursive: bool=False) -> bool:
+        ...
+
+    def delete_through_readonly(self, uri: SemanticUri | str, *, recursive: bool=False) -> bool:
         ...
 
     def move(self, src: SemanticUri | str, dst: SemanticUri | str) -> None:
@@ -305,6 +327,9 @@ class ScopedVfs:
         ...
 
     def resolve_caller_uri(self, raw_path: str, caller_cwd: HostPath) -> SemanticUri:
+        ...
+
+    def import_tree_dereferencing_symlinks(self, src_dir: HostPath, dst_uri: SemanticUri | str) -> int:
         ...
 
 class UriMountTable:

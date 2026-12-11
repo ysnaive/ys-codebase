@@ -112,6 +112,10 @@ class MirrorStore:
     def __init__(self, *, yscb_root: HostPath) -> None:
         ...
 
+    @property
+    def yscb_root(self) -> HostPath:
+        ...
+
     def has_package(self, module_id: ModuleId, version: SemVer4) -> bool:
         ...
 
@@ -170,7 +174,7 @@ class ProviderClient:
     def __init__(self, *, yscb_root: HostPath, default_provider: str, offline: bool=False, timeout_sec: float=15.0, host_dir: Optional[HostPath]=None) -> None:
         ...
 
-    def fetch_index(self, module_id: ModuleId, *, provider: Optional[str]=None) -> RemoteModuleIndex:
+    def fetch_index(self, module_id: ModuleId, *, provider: Optional[str]=None, timeout_sec: Optional[float]=None) -> RemoteModuleIndex:
         ...
 
     def fetch_package_zip(self, module_id: ModuleId, version: SemVer4, dest_zip: HostPath, *, provider: Optional[str]=None, expected_sha256: Optional[str]=None, ignore_sha256: bool=False) -> HostPath:

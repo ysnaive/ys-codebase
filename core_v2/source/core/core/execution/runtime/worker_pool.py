@@ -1,4 +1,7 @@
-"""HotWorkerPool, OneShotVenvHost, and PoolHostCallbacks with unified step execution and single-probe isolation."""
+"""職責:熱池與冷宿主生命週期、指紋輪替、崩潰隔離與看門狗;不管路由。
+信任:模組檔與回包不可信,剝劫持env並做無symlink啟動檔與交握。
+並發:_state_cond管代次排空,中止標TAINTED,0o600啟動檔獨佔即刪。
+"""
 
 from __future__ import annotations
 
@@ -17,7 +20,10 @@ import uuid
 
 from core.execution.lifecycle import LifoResourceStack
 from core.execution.rpc import FrameKind, InboundCallHandler, MultiplexedChannel, RemoteCallOutcome, accept_worker_handshake, bind_loopback_ephemeral
+from pathlib import Path
 from core.execution.runtime.contracts import (
+    sanitize_caller_env,
+    DEFAULT_CACHE_DIRNAME,
     WORKER_AUTH_ENV_KEY,
     EnvLeaseAcquireFn,
     EnvTouchUsedFn,
@@ -27,10 +33,13 @@ from core.execution.runtime.contracts import (
 )
 from core.execution.runtime.services import (
     HOST_DIALECT_ENV_KEY,
+    active_step_invocation_scope,
+    resolve_active_call_tree_id,
     resolve_active_profiler,
     resolve_explicit_workspace_host_dialect,
 )
 from core.execution.runtime.coordinator import PriorityHandle, wait_on_event_with_cancel
+from core.execution.runtime.module_slot import assert_kernel_or_host_control_caller
 from core.execution.runtime.wire import (
     WorkerBootstrapConfig, WorkerCommandEnvelope, WorkerCommandKind, WorkerControlAction, WorkerElevateControl,
     WorkerModInitControl, WorkerStopAck, WorkerStopControl, WorkerUnloadReply, WorkerWarmupReply,
@@ -38,25 +47,27 @@ from core.execution.runtime.wire import (
 from core.filesystem.fs import (
     has_symlink_raw_path,
     hash_nofollow_regular_sha256,
+    is_contained_nonsymlink_path,
     is_symlink_or_reparse,
+    resolve_contained_subpath,
     walk_nonsymlink_dir_tree,
 )
 from core.foundation.codec import DataclassCodec
 from core.foundation.errors import ErrorCode, ErrorDetail, TaskCancelledException, YscbError, safe_exception_summary
 from core.foundation.observability import MAX_SAFE_WAIT_SEC, MAX_TIMEOUT_MS, CancellationToken, DeadlineGuard, ms_to_safe_sec
 from core.foundation.primitives import PYTHON_LAUNCHER_HIJACK_ENV_KEYS, decrement_ref_count, HostPath, JsonObject, ModuleId, invoke_observer_safely, require_non_none
-from core.foundation.proc import ManagedProcessTree
+from core.foundation.proc import ManagedProcessTree, build_isolated_python_env, read_flight_log_env
 from core.foundation.profiler import decode_profiler_snapshot
 from core.metadata.contributes import BoundLocaleDialect, lookup_cold_workspace_dialect_state
 
 
 class RetiringGroupBusyError(Exception):
-    """Internal runtime signal indicating a Tier 1 group must finish retiring before running under a resource lock."""
+    """退役忙碌例外;Post-init:禁持鎖等"""
 
 
 @dataclass(frozen=True, slots=True)
 class WorkerCallSpec:
-    """Encapsulated specification for calling a Tier 1 .venv worker pool or Cold Turn host."""
+    """呼叫Spec;Post-init:frozen"""
 
     group_descriptors: Sequence[ModuleDescriptor]
     command: WorkerCommandEnvelope
@@ -70,9 +81,11 @@ class WorkerCallSpec:
     call_tree_id: str = ""
     forbid_retiring_wait: bool = False
     bypass_reload_gate: bool = False
+    deadline_fn: Optional[Callable[[], Optional[float]]] = None
 
 
 class _HandlePhase(Enum):
+    """Handle相位;Post-init:五態單調"""
     HEALTHY = "healthy"
     TAINTED = "tainted"
     RELOAD_DRAINING = "reload_draining"
@@ -81,13 +94,14 @@ class _HandlePhase(Enum):
 
 
 class _ActiveWorkerHandle(InboundCallHandler):
-    """Represents one running Tier 1 .venv subprocess with monotonic phase tracking and callback routing."""
+    """子proc Handle;Post-init:雙鎖護終止"""
 
     def __init__(
         self, proc_tree: ManagedProcessTree, group_key: str, delegate: InboundCallHandler,
         on_module_init: Optional[Callable[[_ActiveWorkerHandle, ModuleId], None]] = None,
         *, venv_python: Optional[HostPath] = None, env_lease_release: Optional[Callable[[], None]] = None,
     ) -> None:
+        """入p,k->init通道與鎖->回None"""
         self.proc_tree, self.group_key, self._delegate, self._on_module_init = proc_tree, group_key, delegate, on_module_init
         self.venv_python: Optional[HostPath] = venv_python
         self._env_lease_release: Optional[Callable[[], None]] = env_lease_release
@@ -109,18 +123,22 @@ class _ActiveWorkerHandle(InboundCallHandler):
 
     @property
     def channel(self) -> MultiplexedChannel:
+        """入()->取RPC通道->回Ch/拋Err"""
         return require_non_none(self._channel)
 
     def bind_channel(self, channel: MultiplexedChannel) -> None:
+        """入ch->綁雙向通道->回None"""
         self._channel = channel
 
     def on_call(
         self, stream_id: int, payload: JsonObject, ack_accepted: Callable[[], bool],
         emit_progress: Callable[[JsonObject], None], peer_cancel_token: CancellationToken,
     ) -> tuple[bool, JsonObject]:
+        """入p->轉逆向RPC->回tuple"""
         return self._delegate.on_call(stream_id, payload, ack_accepted, emit_progress, peer_cancel_token)
 
     def on_control(self, kind: FrameKind, payload: JsonObject) -> JsonObject:
+        """入k,p->攔init或轉發->回dict"""
         if self._on_module_init is not None and kind == FrameKind.CONTROL_REQUEST and payload.get("action") == WorkerControlAction.MODULE_INITIALIZED.value:
             try:
                 ctrl = DataclassCodec.decode(WorkerModInitControl, payload)
@@ -131,6 +149,7 @@ class _ActiveWorkerHandle(InboundCallHandler):
         return self._delegate.on_control(kind, payload)
 
     def record_or_claim_lifo_module(self, mod_id: ModuleId, *, is_committed: bool) -> bool:
+        """入id->lock去重登LIFO->回bool"""
         with self._cond:
             if mod_id in self._lifo_claimed_mods:
                 return False
@@ -141,6 +160,7 @@ class _ActiveWorkerHandle(InboundCallHandler):
             return True
 
     def drain_warmed_lifo_order(self) -> tuple[ModuleId, ...]:
+        """入()->lock排mod序->回tuple"""
         with self._cond:
             out = tuple(self._warmed_lifo_order)
             self._warmed_lifo_order.clear()
@@ -148,26 +168,32 @@ class _ActiveWorkerHandle(InboundCallHandler):
 
     @property
     def stopped_event(self) -> threading.Event:
+        """入()->取停止Event->回Event"""
         return self._stopped_event
 
     @property
     def is_stopped(self) -> bool:
+        """入()->查停止或proc退->回bool"""
         return self._stopped_event.is_set() or not self.proc_tree.peek_alive()
 
     def _enter_closing_phase_locked(self) -> None:
+        """入()->lock進關閉態->回None"""
         self._phase = _HandlePhase.RELOAD_CLOSING if self._phase in (_HandlePhase.RELOAD_DRAINING, _HandlePhase.RELOAD_CLOSING) else _HandlePhase.CLOSING
     @property
     def is_closing_for_reload(self) -> bool:
+        """入()->lock查重載關->回bool"""
         with self._cond:
             return self._phase in (_HandlePhase.RELOAD_DRAINING, _HandlePhase.RELOAD_CLOSING)
 
     def mark_closing_for_reload(self) -> None:
+        """入()->lock標重載排空->回None"""
         with self._cond:
             if self._phase in (_HandlePhase.HEALTHY, _HandlePhase.TAINTED):
                 self._phase = _HandlePhase.RELOAD_DRAINING
 
     @property
     def is_alive(self) -> bool:
+        """入()->驗HEALTHY且活->回bool"""
         with self._cond:
             if self._phase != _HandlePhase.HEALTHY:
                 return False
@@ -175,6 +201,7 @@ class _ActiveWorkerHandle(InboundCallHandler):
         return ch is not None and not self._stopped_event.is_set() and not ch.is_closed and self.proc_tree.peek_alive()
 
     def can_accept_reentrant_turn(self, turn_id: str, call_tree_id: str, *, allow_drain_bypass: bool = False) -> bool:
+        """入t,tr->驗未關可重入->回bool"""
         ch = self._channel
         if ch is None or self._stopped_event.is_set() or ch.is_closed or not self.proc_tree.peek_alive():
             return False
@@ -186,12 +213,14 @@ class _ActiveWorkerHandle(InboundCallHandler):
             return (bool(turn_id) and self._active_turns.get(turn_id, 0) > 0) or (bool(call_tree_id) and self._active_call_trees.get(call_tree_id, 0) > 0)
 
     def _dec_turn_locked(self, turn_id: str, call_tree_id: str) -> None:
+        """入t,tr->lock減計數->回None"""
         decrement_ref_count(self._active_turns, turn_id)
         decrement_ref_count(self._active_call_trees, call_tree_id)
 
     def try_enter_call(
         self, turn_id: str, call_tree_id: str, *, allow_reentrant: bool = False, allow_drain_bypass: bool = False,
     ) -> bool:
+        """入t,tr->lock驗重入增數->回bool"""
         ch = self._channel
         if ch is None or self._stopped_event.is_set() or ch.is_closed or not self.proc_tree.peek_alive():
             return False
@@ -212,6 +241,7 @@ class _ActiveWorkerHandle(InboundCallHandler):
             return True
 
     def mark_tainted_call(self, turn_id: str, call_tree_id: str) -> None:
+        """入t,tr->lock標TAINTED->回None"""
         with self._cond:
             if self._phase == _HandlePhase.HEALTHY:
                 self._phase = _HandlePhase.TAINTED
@@ -220,12 +250,14 @@ class _ActiveWorkerHandle(InboundCallHandler):
             self._cond.notify_all()
 
     def exit_healthy_call(self, turn_id: str, call_tree_id: str) -> None:
+        """入t,tr->lock減數喚醒->回None"""
         with self._cond:
             self._healthy_in_flight = max(0, self._healthy_in_flight - 1)
             self._dec_turn_locked(turn_id, call_tree_id)
             self._cond.notify_all()
 
     def terminate_when_healthy_drained(self, *, max_wait_sec: float) -> None:
+        """入s->標TAINTED排空強殺->回None"""
         kill_now = False
         with self._cond:
             if self._phase == _HandlePhase.HEALTHY:
@@ -248,6 +280,7 @@ class _ActiveWorkerHandle(InboundCallHandler):
     def shutdown_when_healthy_drained(
         self, *, grace_sec: float, max_wait_sec: float, on_drained: Callable[[tuple[ErrorDetail, ...]], None],
     ) -> tuple[bool, tuple[ErrorDetail, ...]]:
+        """入g,w->排空即或背景關->回tuple"""
         stop_now = False
         with self._cond:
             if self._phase in (_HandlePhase.HEALTHY, _HandlePhase.TAINTED):
@@ -273,6 +306,7 @@ class _ActiveWorkerHandle(InboundCallHandler):
         self, max_wait_sec: float, grace_sec: float, force_kill: bool,
         on_drained: Optional[Callable[[tuple[ErrorDetail, ...]], None]] = None,
     ) -> None:
+        """入w,g->等歸零關或殺->回None"""
         deadline = time.monotonic() + max_wait_sec
         with self._cond:
             while self._healthy_in_flight > 0 and time.monotonic() < deadline:
@@ -285,12 +319,14 @@ class _ActiveWorkerHandle(InboundCallHandler):
             on_drained(diags)
 
     def consume_shutdown_diagnostics(self) -> tuple[ErrorDetail, ...]:
+        """入()->lock單次取diags->回tuple"""
         with self._cond:
             if self._diags_consumed or not self._shutdown_diags:
                 return ()
             self._diags_consumed = True
             return self._shutdown_diags
     def _release_env_lease_locked(self) -> None:
+        """入()->lock釋env租約->回None"""
         rel = self._env_lease_release
         if rel is None:
             return
@@ -298,6 +334,7 @@ class _ActiveWorkerHandle(InboundCallHandler):
         invoke_observer_safely(rel)
 
     def shutdown(self, *, grace_sec: float = 1.0) -> tuple[ErrorDetail, ...]:
+        """入g->lock發STOP殺樹->回tuple"""
         with self._cond:
             self._enter_closing_phase_locked()
         with self._stop_lock:
@@ -305,23 +342,27 @@ class _ActiveWorkerHandle(InboundCallHandler):
                 return self.consume_shutdown_diagnostics()
             try:
                 self.proc_tree.snapshot_descendants()
-                if self._channel is not None and not self._channel.is_closed:
-                    drain_ms = max(50, int(grace_sec * 1000))
-                    rep = self._channel.send_control(
-                        FrameKind.CONTROL_STOP, DataclassCodec.encode_object(WorkerStopControl(grace_ms=drain_ms)),
-                        timeout_ms=min(MAX_TIMEOUT_MS, drain_ms + 1000),
-                    )
-                    fb_mod = sorted(str(m) for m in self.bound_modules)[0] if self.bound_modules else None
-                    raw_diags = _decode_stop_diagnostics(rep)
-                    self._shutdown_diags = tuple(d.with_fallback_task(fb_mod) if fb_mod is not None else d for d in raw_diags)
-                    self._channel.close()
-                self.proc_tree.terminate_tree(grace_sec=grace_sec)
+                try:
+                    if self._channel is not None and not self._channel.is_closed:
+                        drain_ms = max(50, int(grace_sec * 1000))
+                        rep = self._channel.send_control(
+                            FrameKind.CONTROL_STOP, DataclassCodec.encode_object(WorkerStopControl(grace_ms=drain_ms)),
+                            timeout_ms=min(MAX_TIMEOUT_MS, drain_ms + 1000),
+                        )
+                        fb_mod = sorted(str(m) for m in self.bound_modules)[0] if self.bound_modules else None
+                        raw_diags = _decode_stop_diagnostics(rep)
+                        self._shutdown_diags = tuple(d.with_fallback_task(fb_mod) if fb_mod is not None else d for d in raw_diags)
+                finally:
+                    if self._channel is not None and not self._channel.is_closed:
+                        self._channel.close()
+                    self.proc_tree.terminate_tree(grace_sec=grace_sec)
             finally:
                 self._release_env_lease_locked()
                 self._stopped_event.set()
         return self.consume_shutdown_diagnostics()
 
     def kill_immediately(self) -> None:
+        """入()->lock強殺proc樹->回None"""
         with self._cond:
             self._enter_closing_phase_locked()
         with self._stop_lock:
@@ -338,6 +379,7 @@ class _ActiveWorkerHandle(InboundCallHandler):
 
 
 def _unload_module_on_handle(handle: _ActiveWorkerHandle, mod_id: ModuleId, *, timeout_sec: float) -> tuple[ErrorDetail, ...]:
+    """入h,id->發UNLOAD取diags->回tuple"""
     if handle.is_stopped or handle.channel.is_closed:
         return ()
     out = handle.channel.call(
@@ -345,6 +387,8 @@ def _unload_module_on_handle(handle: _ActiveWorkerHandle, mod_id: ModuleId, *, t
         timeout_ms=max(200, int(timeout_sec * 1000)),
     )
     if out.transport_lost:
+        if out.was_accepted:
+            return (ErrorDetail(ErrorCode.TEARDOWN_ERROR, f"Worker lost transport while unloading '{mod_id}'.", source_task=str(mod_id)),)
         return ()
     if out.error_code is not None:
         return (ErrorDetail(ErrorCode.TEARDOWN_ERROR, out.error_message or out.error_code.value, source_task=str(mod_id)),)
@@ -357,6 +401,7 @@ def _unload_module_on_handle(handle: _ActiveWorkerHandle, mod_id: ModuleId, *, t
 
 
 def _decode_stop_diagnostics(reply: Optional[JsonObject]) -> tuple[ErrorDetail, ...]:
+    """入r->解StopAck diags->回tuple"""
     if not isinstance(reply, dict):
         return ()
     try:
@@ -366,6 +411,7 @@ def _decode_stop_diagnostics(reply: Optional[JsonObject]) -> tuple[ErrorDetail, 
 
 
 def _fingerprint_tier1_descriptor_files(desc: ModuleDescriptor) -> str:
+    """入d->雜湊venv與源碼->回str"""
     h = hashlib.sha256()
     if desc.venv_python is not None:
         try:
@@ -381,7 +427,7 @@ def _fingerprint_tier1_descriptor_files(desc: ModuleDescriptor) -> str:
         for ent in entries:
             if ent.name.startswith(".") or ent.name in ("__pycache__", ".git", ".venv") or ent.is_symlink() or is_symlink_or_reparse(ent.path):
                 continue
-            if not (ent.name == "manifest.json" or ent.name.endswith(".py")):
+            if not (ent.name == "manifest.json" or ent.name.endswith((".py", ".json", ".so", ".pyd", ".dll", ".dylib"))):
                 continue
             try:
                 if not ent.is_file(follow_symlinks=False):
@@ -399,6 +445,7 @@ def _fingerprint_tier1_descriptor_files(desc: ModuleDescriptor) -> str:
 
 
 def _compute_group_desc_fingerprint(descs: Sequence[ModuleDescriptor]) -> str:
+    """入ds->排序彙算指紋->回str"""
     items = sorted(
         [
             str(d.module_id), d.module_dir.comparison_key, d.entry_file, d.venv_group or "",
@@ -415,6 +462,7 @@ def _accept_authenticated_worker_channel(
     listen_sock: socket.socket, proc_tree: ManagedProcessTree, handle: _ActiveWorkerHandle,
     group_key: str, auth_token: str, boot_id: str, workspace_root: HostPath, guard: DeadlineGuard,
 ) -> MultiplexedChannel:
+    """入s,p->accept驗交握->回Ch/拋Err"""
     listen_sock.settimeout(0.05)
     boot_deadline = time.monotonic() + 8.0
     while time.monotonic() < boot_deadline:
@@ -441,6 +489,7 @@ def _accept_authenticated_worker_channel(
 
 @dataclass(frozen=True, slots=True)
 class _WorkerSpawnOpts:
+    """衍生選項;Post-init:frozen"""
     group_key: str
     is_hot: bool = True
     inherit_tty: bool = False
@@ -450,6 +499,7 @@ class _WorkerSpawnOpts:
     env_lease_acquire: Optional[EnvLeaseAcquireFn] = None
     daemon_boot_id: str = ""
     flight_log_config: Optional[JsonObject] = None
+    cache_dir: Optional[HostPath] = None
 
 
 _STRIPPED_WORKER_PYTHON_ENV_UPPER: frozenset[str] = frozenset(
@@ -479,27 +529,35 @@ _WORKER_CODEX_ENV_KEYS: frozenset[str] = frozenset({
 })
 _WORKER_GEMINI_ENV_KEYS: frozenset[str] = frozenset({"GEMINI_CLI"})
 _WORKER_CURSOR_ENV_KEYS: frozenset[str] = frozenset({"CURSOR_AGENT"})
-_WORKER_SUPPRESS_DIALECT_MODES: frozenset[str] = frozenset({"ci", "ci_pipeline", "non_tty"})
+_WORKER_SUPPRESS_DIALECT_MODES: frozenset[str] = frozenset({"non_tty", "noninteractive"})
 _WORKER_EXPLICIT_MODE_RANK: Final[Mapping[str, int]] = MappingProxyType({
-    "agent": 3,
-    "ci": 3,
-    "ci_pipeline": 3,
+    "agent": 5,
+    "ai_agent": 5,
+    "ci": 4,
+    "ci_pipeline": 4,
+    "__unknown__": 3,
     "non_tty": 2,
+    "noninteractive": 2,
     "human": 1,
+    "human_tty": 1,
 })
 
 
 def _resolve_worker_explicit_caller_mode(env_map: dict[str, str]) -> str:
+    """入env->依嚴格度排名解析YSCB_CALLER_MODE（精確非空鍵優先鎖定）->回str"""
     exact_raw = env_map.get("YSCB_CALLER_MODE")
     if isinstance(exact_raw, str):
-        exact_tok = exact_raw.strip().lower()
-        if exact_tok in _WORKER_EXPLICIT_MODE_RANK:
-            return exact_tok
+        exact_tok = exact_raw.strip().lower().replace("-", "_")
+        if exact_tok:
+            return exact_tok if exact_tok in _WORKER_EXPLICIT_MODE_RANK else "__unknown__"
     best_tok = ""
     best_rank = 0
     for k, v in env_map.items():
         if k.upper() == "YSCB_CALLER_MODE":
-            cand = v.strip().lower()
+            raw_cand = v.strip().lower().replace("-", "_")
+            if not raw_cand:
+                continue
+            cand = raw_cand if raw_cand in _WORKER_EXPLICIT_MODE_RANK else "__unknown__"
             rank = _WORKER_EXPLICIT_MODE_RANK.get(cand, 0)
             if rank > best_rank:
                 best_rank = rank
@@ -508,6 +566,7 @@ def _resolve_worker_explicit_caller_mode(env_map: dict[str, str]) -> str:
 
 
 def _infer_env_host_dialect(env_map: dict[str, str]) -> Optional[str]:
+    """入env->推宿主方言->回str|None"""
     if _resolve_worker_explicit_caller_mode(env_map) in _WORKER_SUPPRESS_DIALECT_MODES:
         return None
     upper_keys = {
@@ -529,19 +588,30 @@ def _infer_env_host_dialect(env_map: dict[str, str]) -> Optional[str]:
 
 
 def _strip_env_key_ci(env_map: dict[str, str], target_key: str) -> None:
+    """入env,k->大小寫刪鍵->回None"""
     target_up = target_key.upper()
     for existing_k in [k for k in env_map if k.upper() == target_up]:
         env_map.pop(existing_k, None)
 
 
 def _build_worker_subproc_env(auth_token: str, workspace_root: HostPath, opts: _WorkerSpawnOpts) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k.upper() not in _STRIPPED_WORKER_PYTHON_ENV_UPPER}
+    """入tok,o->建淨化env->回dict"""
+    raw_host_env = dict(os.environ)
+    env = build_isolated_python_env(include_toolchain_env=True)
+    for pub_k, pub_v in sanitize_caller_env(raw_host_env).items():
+        _strip_env_key_ci(env, pub_k)
+        env[pub_k] = pub_v
+    for fl_k, fl_v in read_flight_log_env().items():
+        _strip_env_key_ci(env, fl_k)
+        env[fl_k] = fl_v
+    for reserved_k in (*_STRIPPED_WORKER_PYTHON_ENV_UPPER, "PYTHONPATH", WORKER_AUTH_ENV_KEY, HOST_DIALECT_ENV_KEY):
+        _strip_env_key_ci(env, reserved_k)
+    env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONPATH"] = str(HostPath(__file__).path.parents[3])
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if sys.flags.optimize > 0:
         env["PYTHONOPTIMIZE"] = str(sys.flags.optimize)
     env[WORKER_AUTH_ENV_KEY] = auth_token
-    _strip_env_key_ci(env, HOST_DIALECT_ENV_KEY)
     if opts.is_hot:
         return env
     bd = opts.bound_dialect
@@ -562,7 +632,7 @@ def _build_worker_subproc_env(auth_token: str, workspace_root: HostPath, opts: _
         if cold_state.dialect is not None:
             env[HOST_DIALECT_ENV_KEY] = cold_state.dialect
         return env
-    inferred_dialect = _infer_env_host_dialect(env)
+    inferred_dialect = _infer_env_host_dialect(raw_host_env)
     if inferred_dialect is not None:
         env[HOST_DIALECT_ENV_KEY] = inferred_dialect
     return env
@@ -572,6 +642,7 @@ def _spawn_connected_worker(
     *, workspace_root: HostPath, descriptors: Sequence[ModuleDescriptor],
     master_callback_handler: InboundCallHandler, opts: _WorkerSpawnOpts, guard: DeadlineGuard,
 ) -> _ActiveWorkerHandle:
+    """入ds->建0o600檔交握->回H/拋Err"""
     group_key = opts.group_key
     py_paths = {require_non_none(d.venv_python) for d in descriptors}
     if len(py_paths) != 1:
@@ -582,6 +653,7 @@ def _spawn_connected_worker(
     proc_tree: Optional[ManagedProcessTree] = None
     channel: Optional[MultiplexedChannel] = None
     handle: Optional[_ActiveWorkerHandle] = None
+    boot_cfg_file: Optional[Path] = None
     try:
         with resolve_active_profiler().scope_relative("WorkerSpawn", group_key):
             if opts.env_lease_acquire is not None:
@@ -605,18 +677,49 @@ def _spawn_connected_worker(
                         opts.host_dir,
                         opts.daemon_boot_id,
                         opts.flight_log_config,
+                        opts.cache_dir,
                     )
                 ),
                 separators=(",", ":"),
                 ensure_ascii=False,
             )
-            argv = [str(venv_python), "-c", "from core.execution.runtime.worker_entry import worker_main; raise SystemExit(worker_main())", cfg_arg]
+            boot_dir_hp = (
+                opts.cache_dir
+                if opts.cache_dir is not None
+                else resolve_contained_subpath(workspace_root, DEFAULT_CACHE_DIRNAME)
+            )
+            if has_symlink_raw_path(str(boot_dir_hp)) or is_symlink_or_reparse(str(boot_dir_hp)):
+                raise YscbError(ErrorCode.SECURITY_GATED, f"Worker bootstrap cache path contains symlink: {boot_dir_hp}")
+            boot_dir_hp.path.mkdir(parents=True, exist_ok=True)
+            if has_symlink_raw_path(str(boot_dir_hp)) or is_symlink_or_reparse(str(boot_dir_hp)):
+                raise YscbError(ErrorCode.SECURITY_GATED, f"Worker bootstrap cache path contains symlink: {boot_dir_hp}")
+            if opts.cache_dir is None and not is_contained_nonsymlink_path(workspace_root.path, boot_dir_hp.path, is_dir=True):
+                raise YscbError(ErrorCode.SECURITY_GATED, f"Worker bootstrap cache directory escaped workspace: {boot_dir_hp}")
+            cand_boot_file = boot_dir_hp.path / f".wboot_{boot_id}.json"
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | (os.O_BINARY if os.name == "nt" else os.O_NOFOLLOW)
+            boot_fd: Optional[int] = os.open(str(cand_boot_file), open_flags, 0o600)
+            boot_cfg_file = cand_boot_file
+            try:
+                bf = os.fdopen(boot_fd, "wb")
+                boot_fd = None
+                with bf:
+                    bf.write(cfg_arg.encode("utf-8"))
+            except BaseException:
+                if boot_fd is not None:
+                    try:
+                        os.close(boot_fd)
+                    except OSError:
+                        pass
+                raise
+            boot_entry_code = "from core.execution.runtime.worker_entry import worker_main; raise SystemExit(worker_main())"
+            argv = [str(venv_python), "-c", boot_entry_code, f"--boot-file={boot_cfg_file}"]
             try:
                 proc_tree = ManagedProcessTree(
                     argv,
                     cwd=workspace_root,
                     env=_build_worker_subproc_env(auth_token, workspace_root, opts),
                     inherit_tty=opts.inherit_tty,
+                    pipe_stdin=False,
                 )
             except OSError as exc:
                 raise YscbError(
@@ -649,6 +752,11 @@ def _spawn_connected_worker(
                 invoke_observer_safely(env_lease_release)
         raise
     finally:
+        if boot_cfg_file is not None:
+            try:
+                boot_cfg_file.unlink(missing_ok=True)
+            except OSError:
+                pass
         if listen_sock is not None:
             try:
                 listen_sock.close()
@@ -660,6 +768,7 @@ def _execute_rpc_call_with_watchdog(
     handle: _ActiveWorkerHandle, wire_payload: JsonObject, spec: WorkerCallSpec,
     effective_timeout_ms: Optional[int], on_uncoop_abort: Callable[[], None],
 ) -> RemoteCallOutcome:
+    """入h,spec->看門狗跑RPC->回Out"""
     ph, srid = spec.priority_handle, spec.command.step_run_id
     if ph is not None and srid and spec.command.priority != ExecutionPriority.FOREGROUND:
         def _push_elevate(_p: ExecutionPriority) -> None:
@@ -668,20 +777,69 @@ def _execute_rpc_call_with_watchdog(
         unreg_prio = ph.register_listener(_push_elevate)
     else:
         unreg_prio = lambda: None
+    dyn_fn = spec.deadline_fn
+    if dyn_fn is None:
+        try:
+            outcome = handle.channel.call(
+                wire_payload, on_progress=spec.on_progress, cancel_token=spec.cancel_token,
+                timeout_ms=effective_timeout_ms, cancel_grace_ms=max(100, spec.grace_ms),
+            )
+            uncoop = spec.cancel_token is not None and spec.cancel_token.is_cancelled and outcome.result_payload is None
+            if outcome.error_code == ErrorCode.TASK_TIMEOUT or outcome.transport_lost or uncoop:
+                on_uncoop_abort()
+            return outcome
+        finally:
+            unreg_prio()
+
+    call_cancel, detach_call_cancel = CancellationToken.combine(
+        *((spec.cancel_token,) if spec.cancel_token is not None else ())
+    )
+    call_done = threading.Event()
+    dyn_timed_out = False
+
+    def _dyn_watchdog() -> None:
+        nonlocal dyn_timed_out
+        while not call_done.is_set() and not call_cancel.is_cancelled:
+            cur_dl = dyn_fn()
+            if cur_dl is None:
+                call_done.wait(timeout=0.05)
+                continue
+            rem = cur_dl - time.monotonic()
+            if rem <= 0.0:
+                re_dl = dyn_fn()
+                if re_dl is not None and time.monotonic() >= re_dl:
+                    dyn_timed_out = True
+                    call_cancel.cancel(reason="Tier 1 dynamic deadline expired")
+                    return
+                continue
+            call_done.wait(timeout=min(MAX_SAFE_WAIT_SEC, max(0.005, rem)))
+
+    threading.Thread(target=_dyn_watchdog, name="yscb-t1-dyn-wd", daemon=True).start()
     try:
         outcome = handle.channel.call(
-            wire_payload, on_progress=spec.on_progress, cancel_token=spec.cancel_token,
-            timeout_ms=effective_timeout_ms, cancel_grace_ms=max(100, spec.grace_ms),
+            wire_payload, on_progress=spec.on_progress, cancel_token=call_cancel,
+            timeout_ms=None, cancel_grace_ms=max(100, spec.grace_ms),
         )
-        uncoop = spec.cancel_token is not None and spec.cancel_token.is_cancelled and outcome.result_payload is None
+        caller_cancelled = spec.cancel_token is not None and spec.cancel_token.is_cancelled
+        if dyn_timed_out and not caller_cancelled and outcome.result_payload is None:
+            on_uncoop_abort()
+            return RemoteCallOutcome(
+                was_accepted=outcome.was_accepted,
+                error_code=ErrorCode.TASK_TIMEOUT,
+                error_message="Tier 1 step timed out.",
+            )
+        uncoop = caller_cancelled and outcome.result_payload is None
         if outcome.error_code == ErrorCode.TASK_TIMEOUT or outcome.transport_lost or uncoop:
             on_uncoop_abort()
         return outcome
     finally:
+        call_done.set()
+        detach_call_cancel()
         unreg_prio()
 
 
 def _abort_warmup_if_caller_stopped(handle: _ActiveWorkerHandle, out: RemoteCallOutcome, guard: DeadlineGuard) -> None:
+    """入h,g->取消逾時強殺->回None/拋Err"""
     if guard.cancel_token is not None and guard.cancel_token.is_cancelled:
         handle.kill_immediately()
         guard.cancel_token.raise_if_cancelled()
@@ -695,7 +853,10 @@ def _abort_warmup_if_caller_stopped(handle: _ActiveWorkerHandle, out: RemoteCall
 
 @dataclass(slots=True)
 class _GroupBootFlight:
+    """單一Tier1群組並發啟動與預熱單飛協調槽；持done_event與取消權杖供同群組等待者合流。"""
     target_fp: str
+    boot_tree_id: str = ""
+    warming_handle: Optional[_ActiveWorkerHandle] = None
     cancel_token: CancellationToken = field(default_factory=CancellationToken)
     done_event: threading.Event = field(default_factory=threading.Event)
     error: Optional[BaseException] = None
@@ -707,6 +868,7 @@ def _filter_non_degraded_eager(
     is_degraded: Optional[Callable[[ModuleId], bool]],
     is_quiesced: Optional[Callable[[ModuleId], bool]],
 ) -> tuple[ModuleId, ...]:
+    """入描述子序列與降級/靜默探針 -> 篩出未降級且未靜默之模組ID供啟動期預熱 -> 回ModuleId元組。"""
     return tuple(
         d.module_id for d in descriptors
         if d.eager_warmup and (is_degraded is None or not is_degraded(d.module_id)) and (is_quiesced is None or not is_quiesced(d.module_id))
@@ -715,7 +877,7 @@ def _filter_non_degraded_eager(
 
 @dataclass(frozen=True, slots=True)
 class PoolHostCallbacks:
-    """Host lifecycle callbacks keeping HotWorkerPool decoupled from RuntimeDispatcher."""
+    """宿主注入HotWorkerPool之預熱回報、崩潰降級、重載靜默查詢與環境租約回呼凍結束（frozen/slots）。"""
 
     on_warmup_reply: Optional[Callable[[Sequence[ModuleId], WorkerWarmupReply], None]] = None
     on_module_crashed: Optional[Callable[[ModuleId, ErrorDetail], None]] = None
@@ -732,6 +894,7 @@ def _invoke_worker_handle_with_taint(
     handle: _ActiveWorkerHandle, wire_payload: JsonObject, spec: WorkerCallSpec,
     timeout_ms: Optional[int], on_detach: Callable[[], None], *, drain_wait_sec: float,
 ) -> tuple[RemoteCallOutcome, Optional[threading.Event]]:
+    """入Worker句柄、負載與WorkerCallSpec -> 進場計數執行看門狗RPC，遇取消或逾時標記TAINTED排空淘汰 -> 回(結果, 停止事件)。"""
     tainted_lock, tainted_by_call = threading.Lock(), False
 
     def _on_abort() -> None:
@@ -772,20 +935,32 @@ _GROUP_WARMUP_TIMEOUT_MS: int = 15000
 _WARMUP_CANCEL_GRACE_MS: int = 200
 
 
+def _notify_handle_env_touched(touch_fn: Optional[EnvTouchUsedFn], handle: _ActiveWorkerHandle) -> None:
+    """入選配時戳回呼與Worker句柄 -> 若具venv_python則以invoke_observer_safely安全刷環境時戳 -> 回None。"""
+    if touch_fn is not None and handle.venv_python is not None:
+        vp = handle.venv_python
+        invoke_observer_safely(lambda: touch_fn(vp))
+
+
 def tier1_group_key_for(desc: ModuleDescriptor) -> str:
+    """入ModuleDescriptor -> 有共享venv_group回群組名，否則回'mod_<id>'獨立鍵（無I/O） -> 回群組鍵str。"""
     return desc.venv_group if desc.venv_group is not None else f"mod_{desc.module_id}"
 class HotWorkerPool:
-    """Manages warm Tier 1 .venv subprocesses grouped by venv_group with single-probe crash isolation."""
+    """常駐Tier1子進程群組池；以_state_cond與每群組鎖統籌單飛啟動、指紋輪替、崩潰隔離重試與優雅退役。"""
 
     def __init__(
         self, workspace_root: HostPath, master_callback_handler: InboundCallHandler, *,
         host_callbacks: PoolHostCallbacks = PoolHostCallbacks(), lifo_stack: Optional[LifoResourceStack] = None,
         host_dir: Optional[HostPath] = None, daemon_boot_id: str = "", flight_log_config: Optional[JsonObject] = None,
+        cache_dir: Optional[HostPath] = None,
     ) -> None:
+        """入倉根、反向RPC處理器、宿主回呼與LIFO堆疊 -> 驗控制面身分並初始化條件變數、群組表與退役表 -> 回None。"""
+        assert_kernel_or_host_control_caller("HotWorkerPool")
         self._workspace_root, self._callback_handler, self._lifo_stack = workspace_root, master_callback_handler, lifo_stack
         self._host_dir = host_dir
         self._daemon_boot_id = daemon_boot_id
         self._flight_log_config = flight_log_config
+        self._cache_dir = cache_dir
         self._on_warmup_reply, self._on_module_crashed = host_callbacks.on_warmup_reply, host_callbacks.on_module_crashed
         self._is_module_degraded, self._is_module_quiesced = host_callbacks.is_module_degraded, host_callbacks.is_module_quiesced
         self._is_group_reloading, self._resolve_group_descs = host_callbacks.is_group_reloading, host_callbacks.resolve_group_descriptors
@@ -805,6 +980,7 @@ class HotWorkerPool:
         daemon_boot_id: str = "",
         flight_log_config: Optional[JsonObject] = None,
     ) -> None:
+        """入daemon_boot_id與飛行日誌組態 -> 持_state_cond更新後續新衍生Worker之觀測注入設定 -> 回None。"""
         with self._state_cond:
             if daemon_boot_id:
                 self._daemon_boot_id = daemon_boot_id
@@ -812,6 +988,7 @@ class HotWorkerPool:
                 self._flight_log_config = flight_log_config
 
     def _register_spawned_worker_lifo(self, group_key: str, spawned: _ActiveWorkerHandle) -> None:
+        """入群組鍵與新Worker句柄 -> 向容器LIFO堆疊註冊群組停機與已預熱模組反向卸載關閉器 -> 回None。"""
         if self._lifo_stack is None:
             return
         tag = f"tier1_pool.{group_key}"
@@ -821,6 +998,7 @@ class HotWorkerPool:
             self._push_module_lifo_closer(group_key, spawned, mid)
 
     def _push_module_lifo_closer(self, group_key: str, handle: _ActiveWorkerHandle, mod_id: ModuleId) -> None:
+        """入群組鍵、句柄與ModuleId -> 將單一Tier1模組UNLOAD關閉器壓入容器LIFO堆疊 -> 回None。"""
         if self._lifo_stack is not None:
             self._lifo_stack.push_diagnostic_closeable(
                 f"tier1_pool.{group_key}.{mod_id}",
@@ -828,11 +1006,13 @@ class HotWorkerPool:
             )
 
     def _claim_and_push_hot_lifo(self, group_key: str, handle: _ActiveWorkerHandle, mod_id: ModuleId) -> None:
+        """入群組鍵、句柄與ModuleId -> 持_state_cond去重認領已提交句柄模組並壓入LIFO卸載棧 -> 回None。"""
         with self._state_cond:
             if handle.record_or_claim_lifo_module(mod_id, is_committed=(self._workers.get(group_key) is handle)):
                 self._push_module_lifo_closer(group_key, handle, mod_id)
 
     def warmup_group(self, group_descriptors: Sequence[ModuleDescriptor], only_modules: Optional[frozenset[ModuleId]] = None) -> None:
+        """入群組描述子與選配模組白名單 -> 單飛啟動群組Worker並對指定模組發送WARMUP同步降級狀態 -> 回None或拋錯。"""
         if not group_descriptors or self._closed or (self._is_module_quiesced is not None and any(self._is_module_quiesced(d.module_id) for d in group_descriptors)):
             return
         targets = tuple(
@@ -849,14 +1029,21 @@ class HotWorkerPool:
                 return
             self._deferred_retire_warmups.pop(gkey, None)
         guard = DeadlineGuard.from_timeout_ms(_GROUP_WARMUP_TIMEOUT_MS, None)
-        spec = WorkerCallSpec(group_descriptors=group_descriptors, command=WorkerCommandEnvelope(action=WorkerCommandKind.WARMUP, modules=targets), timeout_ms=_GROUP_WARMUP_TIMEOUT_MS)
+        warm_tree = resolve_active_call_tree_id() or f"t1boot-{uuid.uuid4().hex}"
+        spec = WorkerCallSpec(
+            group_descriptors=group_descriptors,
+            command=WorkerCommandEnvelope(action=WorkerCommandKind.WARMUP, modules=targets, trace_id=warm_tree),
+            timeout_ms=_GROUP_WARMUP_TIMEOUT_MS,
+            call_tree_id=warm_tree,
+        )
         try:
-            handle = self._ensure_worker(gkey, spec, guard=guard)
-            pending = tuple(m for m in targets if m not in handle.warmed_modules and (self._is_module_degraded is None or not self._is_module_degraded(m)))
-            if pending and not self._try_warmup_explicit_modules(handle, pending, guard):
-                self._detach_worker_only(gkey, handle)
-                handle.terminate_when_healthy_drained(max_wait_sec=5.0)
-                self._ensure_worker(gkey, spec, guard=guard)
+            with active_step_invocation_scope(None, warm_tree):
+                handle = self._ensure_worker(gkey, spec, guard=guard)
+                pending = tuple(m for m in targets if m not in handle.warmed_modules and (self._is_module_degraded is None or not self._is_module_degraded(m)))
+                if pending and not self._try_warmup_explicit_modules(handle, pending, guard, trace_id=warm_tree):
+                    self._detach_worker_only(gkey, handle)
+                    handle.terminate_when_healthy_drained(max_wait_sec=5.0)
+                    self._ensure_worker(gkey, spec, guard=guard)
         except YscbError as exc:
             if exc.detail.code == ErrorCode.DAEMON_UNAVAILABLE or (self._is_module_quiesced is not None and any(self._is_module_quiesced(d.module_id) for d in group_descriptors)):
                 return
@@ -865,10 +1052,22 @@ class HotWorkerPool:
                     if self._is_module_degraded is None or not self._is_module_degraded(mid):
                         self._on_module_crashed(mid, ErrorDetail(ErrorCode.MODULE_DEGRADED, f"Tier 1 warmup failed for '{mid}': {exc.detail.message}"))
 
+    def active_bound_modules(self) -> frozenset[ModuleId]:
+        """入self -> 持_state_cond彙整所有活躍與退役排空中Worker綁定之ModuleId集合 -> 回frozenset[ModuleId]。"""
+        with self._state_cond:
+            mods: set[ModuleId] = set()
+            for wh in self._workers.values():
+                mods.update(wh.bound_modules)
+            for rlist in self._retiring_workers.values():
+                for rh in rlist:
+                    mods.update(rh.bound_modules)
+            return frozenset(mods)
+
     def stop_groups_for_modules(
         self, modules: frozenset[ModuleId], all_descriptors: Sequence[ModuleDescriptor],
         *, grace_ms: int = 1000, drain_in_flight: bool = False,
     ) -> tuple[ErrorDetail, ...]:
+        """入目標模組集、全描述子與寬限毫秒 -> 遞增群組世代、摘除受影響Worker並執行排空停機或強殺 -> 回診斷元組。"""
         if isinstance(grace_ms, bool) or not isinstance(grace_ms, int) or grace_ms < 0:
             raise ValueError(f"grace_ms must be a non-negative int (not bool), got {grace_ms!r}")
         grace_s = ms_to_safe_sec(grace_ms, min_sec=0.1)
@@ -915,6 +1114,7 @@ class HotWorkerPool:
         return tuple(diags)
 
     def _retire_detached_handles(self, pairs: Sequence[tuple[str, _ActiveWorkerHandle]], grace_sec: float) -> tuple[ErrorDetail, ...]:
+        """入摘除之(群組鍵, 句柄)序列與寬限秒數 -> 逐一觸發健康排空後停機，未即停者納入_retiring_workers追蹤 -> 回診斷元組。"""
         diags: list[ErrorDetail] = []
         for g, h in pairs:
             stopped_now, sub_diags = h.shutdown_when_healthy_drained(
@@ -927,9 +1127,11 @@ class HotWorkerPool:
                     self._live_retiring_locked(g)
         return tuple(diags)
     def _any_quiesced(self, descriptors: Sequence[ModuleDescriptor]) -> bool:
+        """入描述子序列 -> 透過宿主回呼檢查任一模組是否處於靜默阻斷態 -> 回bool。"""
         return self._is_module_quiesced is not None and any(self._is_module_quiesced(d.module_id) for d in descriptors)
 
     def _on_retiring_handle_drained(self, group_key: str, diags: tuple[ErrorDetail, ...]) -> None:
+        """入群組鍵與拆卸診斷 -> 回報非同步拆卸診斷並在有延遲重載預熱需求時觸發新群組預熱 -> 回None。"""
         if diags and self._on_teardown_diags is not None:
             self._on_teardown_diags(diags)
         deferred: Optional[tuple[tuple[ModuleDescriptor, ...], Optional[frozenset[ModuleId]]]] = None
@@ -941,6 +1143,7 @@ class HotWorkerPool:
             self.warmup_group(fresh, only_modules=deferred[1])
 
     def _lifo_shutdown_handle(self, group_key: str, handle: _ActiveWorkerHandle) -> tuple[ErrorDetail, ...]:
+        """入群組鍵與句柄 -> 容器LIFO停機階段摘除句柄並執行寬限期優雅STOP -> 回診斷元組。"""
         with self._state_cond:
             if self._workers.get(group_key) is handle:
                 self._workers.pop(group_key, None)
@@ -948,6 +1151,7 @@ class HotWorkerPool:
         return handle.shutdown(grace_sec=grace_s)
 
     def active_worker_snapshots(self) -> tuple[WorkerProcessSnapshot, ...]:
+        """入self -> 持_state_cond擷取各活躍群組PID與存活狀態快照 -> 回WorkerProcessSnapshot元組。"""
         with self._state_cond:
             entries = tuple(self._workers.items())
         return tuple(
@@ -955,9 +1159,26 @@ class HotWorkerPool:
             for k, h in entries
         )
 
+    def _find_reentrant_booting_worker(self, group_key: str, call_tree_id: str) -> Optional[_ActiveWorkerHandle]:
+        """入群組鍵與call_tree_id -> 查找同呼叫樹正在預熱鉤子中發起反向重入之啟動中Worker句柄 -> 回句柄或None。"""
+        if not call_tree_id:
+            return None
+        with self._state_cond:
+            fl = self._boot_flights.get(group_key)
+            wh = (
+                fl.warming_handle
+                if (fl is not None and not fl.done_event.is_set() and fl.boot_tree_id == call_tree_id)
+                else None
+            )
+        return wh if (wh is not None and wh.is_alive) else None
+
     def _find_reentrant_retiring_worker(
         self, group_key: str, turn_id: str, call_tree_id: str, *, allow_drain_bypass: bool = False,
     ) -> Optional[_ActiveWorkerHandle]:
+        """入群組鍵、turn_id與call_tree_id -> 查找允許同回合/同樹重入完成收尾之預熱中或退役中Worker句柄 -> 回句柄或None。"""
+        booting = self._find_reentrant_booting_worker(group_key, call_tree_id)
+        if booting is not None:
+            return booting
         if not turn_id and not call_tree_id and not allow_drain_bypass:
             return None
         with self._state_cond:
@@ -975,6 +1196,7 @@ class HotWorkerPool:
         start_epoch: int,
         flight: _GroupBootFlight,
     ) -> Optional[_ActiveWorkerHandle]:
+        """入群組鍵、描述子、新句柄與起始世代 -> 核對未關閉、未靜默且世代未變後提交入池並註冊LIFO，否則強殺廢棄 -> 回句柄或None。"""
         quiesced_now = self._any_quiesced(descriptors)
         with self._state_cond:
             closed_or_q = self._closed or quiesced_now
@@ -996,6 +1218,7 @@ class HotWorkerPool:
     def _try_spawn_under_group_lock(
         self, group_key: str, descriptors: Sequence[ModuleDescriptor], allow_during_reload: bool, guard: DeadlineGuard,
     ) -> Optional[_ActiveWorkerHandle]:
+        """入群組鍵、描述子與DeadlineGuard -> 協調單飛_GroupBootFlight啟動預熱或輪替指紋變更之舊Worker -> 回就緒句柄或None。"""
         has_eager, target_fp = (any(d.eager_warmup for d in descriptors) and not allow_during_reload), _compute_group_desc_fingerprint(descriptors)
         mismatched_live: Optional[_ActiveWorkerHandle] = None
         with self._state_cond:
@@ -1040,7 +1263,8 @@ class HotWorkerPool:
                         self._group_epochs[group_key] = self._group_epochs.get(group_key, 0) + 1
                     start_epoch = self._group_epochs.get(group_key, 0)
                     if flight is None or flight.done_event.is_set():
-                        flight = _GroupBootFlight(target_fp=target_fp)
+                        b_tree = resolve_active_call_tree_id() or f"t1boot-{uuid.uuid4().hex}"
+                        flight = _GroupBootFlight(target_fp=target_fp, boot_tree_id=b_tree)
                         self._boot_flights[group_key] = flight
                         start_flight = True
         if superseded_flight is not None:
@@ -1080,27 +1304,45 @@ class HotWorkerPool:
             ready = self._workers.get(group_key)
             return ready if (ready is not None and ready.is_alive and ready.boot_fingerprint == target_fp) else None
     def _run_group_boot_flight(self, group_key: str, descriptors: tuple[ModuleDescriptor, ...], start_epoch: int, flight: _GroupBootFlight) -> None:
+        """入群組鍵、描述子、起始世代與單飛槽 -> 執行子進程衍生預熱並設置done_event喚醒所有合流等待者 -> 回None。"""
         pool_guard = DeadlineGuard.from_timeout_ms(_GROUP_WARMUP_TIMEOUT_MS, flight.cancel_token)
         try:
-            spawned = self._spawn_and_warmup_worker(group_key, descriptors, pool_guard)
-            _ = self._commit_spawned_worker_or_abort(group_key, descriptors, spawned, start_epoch, flight)
+            with active_step_invocation_scope(None, flight.boot_tree_id or None):
+                spawned = self._spawn_and_warmup_worker(group_key, descriptors, pool_guard, flight=flight)
+                _ = self._commit_spawned_worker_or_abort(group_key, descriptors, spawned, start_epoch, flight)
         except BaseException as exc:
             if not flight.cancel_token.is_cancelled:
                 flight.error = exc
         finally:
             with self._state_cond:
+                flight.warming_handle = None
                 if self._boot_flights.get(group_key) is flight:
                     self._boot_flights.pop(group_key, None)
                 self._state_cond.notify_all()
             flight.done_event.set()
 
     def _notify_env_touch_used(self, handle: _ActiveWorkerHandle) -> None:
-        touch_fn = self._env_touch_used
-        if touch_fn is not None and handle.venv_python is not None:
-            vp = handle.venv_python
-            invoke_observer_safely(lambda: touch_fn(vp))
+        """入_ActiveWorkerHandle -> 委派_notify_handle_env_touched刷新對應Tier1虛擬環境時戳 -> 回None。"""
+        _notify_handle_env_touched(self._env_touch_used, handle)
 
-    def _spawn_and_warmup_worker(self, group_key: str, descriptors: Sequence[ModuleDescriptor], guard: DeadlineGuard) -> _ActiveWorkerHandle:
+    def _bind_flight_warming_handle(
+        self, flight: Optional[_GroupBootFlight], handle: Optional[_ActiveWorkerHandle],
+    ) -> None:
+        """入選配單飛槽與句柄 -> 持_state_cond綁定預熱中句柄供on_init/on_start反向RPC重入路由 -> 回None。"""
+        if flight is not None:
+            with self._state_cond:
+                flight.warming_handle = handle
+
+    def _spawn_and_warmup_worker(
+        self,
+        group_key: str,
+        descriptors: Sequence[ModuleDescriptor],
+        guard: DeadlineGuard,
+        *,
+        flight: Optional[_GroupBootFlight] = None,
+    ) -> _ActiveWorkerHandle:
+        """入群組鍵、描述子與DeadlineGuard -> 衍生交握Worker並批次預熱模組，若子進程崩潰則轉入逐模組隔離重試 -> 回就緒句柄。"""
+        boot_tid = (flight.boot_tree_id if flight is not None else "") or (resolve_active_call_tree_id() or "")
         spawned = _spawn_connected_worker(
             workspace_root=self._workspace_root, descriptors=descriptors, master_callback_handler=self._callback_handler,
             opts=_WorkerSpawnOpts(
@@ -1110,24 +1352,36 @@ class HotWorkerPool:
                 env_lease_acquire=self._env_lease_acquire,
                 daemon_boot_id=self._daemon_boot_id,
                 flight_log_config=self._flight_log_config,
+                cache_dir=self._cache_dir,
             ),
             guard=guard,
         )
+        self._bind_flight_warming_handle(flight, spawned)
         try:
             eager_mods = _filter_non_degraded_eager(descriptors, self._is_module_degraded, self._is_module_quiesced)
-            if self._try_warmup_explicit_modules(spawned, eager_mods, guard):
+            if self._try_warmup_explicit_modules(spawned, eager_mods, guard, trace_id=boot_tid):
                 return spawned
         except BaseException:
+            self._bind_flight_warming_handle(flight, None)
             spawned.kill_immediately()
             raise
+        self._bind_flight_warming_handle(flight, None)
         spawned.kill_immediately()
-        return self._isolate_crashed_eager_and_respawn(group_key, descriptors, guard)
+        return self._isolate_crashed_eager_and_respawn(group_key, descriptors, guard, flight=flight)
 
-    def _try_warmup_explicit_modules(self, handle: _ActiveWorkerHandle, eager_mods: tuple[ModuleId, ...], guard: DeadlineGuard) -> bool:
+    def _try_warmup_explicit_modules(
+        self,
+        handle: _ActiveWorkerHandle,
+        eager_mods: tuple[ModuleId, ...],
+        guard: DeadlineGuard,
+        *,
+        trace_id: str = "",
+    ) -> bool:
+        """入句柄、模組元組與DeadlineGuard -> 發送WARMUP命令並將回報結果同步宿主降級表 -> 子進程存活回True，崩潰回False。"""
         if not eager_mods:
             return True
         rem_ms = guard.remaining_ms(10000, expired_message="Timed out before Tier 1 auto-warmup.")
-        warm_cmd = WorkerCommandEnvelope(action=WorkerCommandKind.WARMUP, modules=eager_mods)
+        warm_cmd = WorkerCommandEnvelope(action=WorkerCommandKind.WARMUP, modules=eager_mods, trace_id=trace_id)
         out = handle.channel.call(DataclassCodec.encode_envelope(warm_cmd), cancel_token=guard.cancel_token, timeout_ms=rem_ms, cancel_grace_ms=_WARMUP_CANCEL_GRACE_MS)
         _abort_warmup_if_caller_stopped(handle, out, guard)
         if out.transport_lost or out.error_code is not None or out.result_payload is None:
@@ -1143,8 +1397,11 @@ class HotWorkerPool:
             self._on_warmup_reply(eager_mods, rep)
         return True
 
-    def _probe_single_eager_module(self, probe_h: _ActiveWorkerHandle, mod_id: ModuleId, guard: DeadlineGuard) -> tuple[bool, bool]:
-        w_cmd = WorkerCommandEnvelope(action=WorkerCommandKind.WARMUP, modules=(mod_id,))
+    def _probe_single_eager_module(
+        self, probe_h: _ActiveWorkerHandle, mod_id: ModuleId, guard: DeadlineGuard, *, trace_id: str = "",
+    ) -> tuple[bool, bool]:
+        """入探針句柄、單一ModuleId與DeadlineGuard -> 單獨預熱探測該模組是否導致Worker進程崩潰 -> 回(進程存活, 預熱成功)元組。"""
+        w_cmd = WorkerCommandEnvelope(action=WorkerCommandKind.WARMUP, modules=(mod_id,), trace_id=trace_id)
         out = probe_h.channel.call(
             DataclassCodec.encode_envelope(w_cmd), cancel_token=guard.cancel_token,
             timeout_ms=guard.remaining_ms(5000, expired_message="Timed out during Tier 1 probe warmup."), cancel_grace_ms=_WARMUP_CANCEL_GRACE_MS,
@@ -1167,7 +1424,16 @@ class HotWorkerPool:
             self._on_warmup_reply((mod_id,), rep)
         return (True, mod_healthy)
 
-    def _isolate_crashed_eager_and_respawn(self, group_key: str, descriptors: Sequence[ModuleDescriptor], guard: DeadlineGuard) -> _ActiveWorkerHandle:
+    # Why: 共置群組預熱若因單一模組崩潰拖垮子進程，須逐一探測隔離毒丸模組為 WORKER_CRASHED 後重啟健康同儕。
+    def _isolate_crashed_eager_and_respawn(
+        self,
+        group_key: str,
+        descriptors: Sequence[ModuleDescriptor],
+        guard: DeadlineGuard,
+        *,
+        flight: Optional[_GroupBootFlight] = None,
+    ) -> _ActiveWorkerHandle:
+        """入群組鍵、描述子與DeadlineGuard -> 逐一隔離引發崩潰之毒丸模組標記WORKER_CRASHED後重啟乾淨群組Worker -> 回就緒句柄或拋錯。"""
         probe_h: Optional[_ActiveWorkerHandle] = None
         healthy_mods: list[ModuleId] = []
         warmed_on_probe: set[ModuleId] = set()
@@ -1183,11 +1449,15 @@ class HotWorkerPool:
                             env_lease_acquire=self._env_lease_acquire,
                             daemon_boot_id=self._daemon_boot_id,
                             flight_log_config=self._flight_log_config,
+                            cache_dir=self._cache_dir,
                         ),
                         guard=guard,
                     )
-                alive, mod_ok = self._probe_single_eager_module(probe_h, mod_id, guard)
+                    self._bind_flight_warming_handle(flight, probe_h)
+                boot_tid = (flight.boot_tree_id if flight is not None else "") or (resolve_active_call_tree_id() or "")
+                alive, mod_ok = self._probe_single_eager_module(probe_h, mod_id, guard, trace_id=boot_tid)
                 if not alive:
+                    self._bind_flight_warming_handle(flight, None)
                     probe_h.kill_immediately()
                     probe_h = None
                     warmed_on_probe.clear()
@@ -1195,15 +1465,19 @@ class HotWorkerPool:
                     healthy_mods.append(mod_id)
                     warmed_on_probe.add(mod_id)
             if probe_h is not None:
+                boot_tid = (flight.boot_tree_id if flight is not None else "") or (resolve_active_call_tree_id() or "")
                 missing = tuple(m for m in healthy_mods if m not in warmed_on_probe)
-                if not missing or self._try_warmup_explicit_modules(probe_h, missing, guard):
+                if not missing or self._try_warmup_explicit_modules(probe_h, missing, guard, trace_id=boot_tid):
                     return probe_h
+                self._bind_flight_warming_handle(flight, None)
                 probe_h.kill_immediately()
                 probe_h = None
         except BaseException:
+            self._bind_flight_warming_handle(flight, None)
             if probe_h is not None:
                 probe_h.kill_immediately()
             raise
+        boot_tid = (flight.boot_tree_id if flight is not None else "") or (resolve_active_call_tree_id() or "")
         fresh = _spawn_connected_worker(
             workspace_root=self._workspace_root, descriptors=descriptors, master_callback_handler=self._callback_handler,
             opts=_WorkerSpawnOpts(
@@ -1213,20 +1487,25 @@ class HotWorkerPool:
                 env_lease_acquire=self._env_lease_acquire,
                 daemon_boot_id=self._daemon_boot_id,
                 flight_log_config=self._flight_log_config,
+                cache_dir=self._cache_dir,
             ),
             guard=guard,
         )
+        self._bind_flight_warming_handle(flight, fresh)
         try:
             eager_mods = _filter_non_degraded_eager(descriptors, self._is_module_degraded, self._is_module_quiesced)
-            if not self._try_warmup_explicit_modules(fresh, eager_mods, guard):
+            if not self._try_warmup_explicit_modules(fresh, eager_mods, guard, trace_id=boot_tid):
+                self._bind_flight_warming_handle(flight, None)
                 fresh.kill_immediately()
                 raise YscbError(ErrorCode.WORKER_CRASHED, f"Respawned worker '{group_key}' failed auto-warmup.")
             return fresh
         except BaseException:
+            self._bind_flight_warming_handle(flight, None)
             fresh.kill_immediately()
             raise
 
     def _wait_if_group_reloading(self, group_key: str, descriptors: Sequence[ModuleDescriptor], guard: DeadlineGuard) -> None:
+        """入群組鍵、描述子與DeadlineGuard -> 當目標群組正處重載閘控時於_state_cond限時等待放行 -> 回None，逾時拋錯。"""
         while not self._closed:
             with self._state_cond:
                 seen_seq = self._gate_seq
@@ -1240,6 +1519,7 @@ class HotWorkerPool:
                 if not self._closed and self._gate_seq == seen_seq:
                     self._state_cond.wait(timeout=0.02)
     def _ensure_worker(self, group_key: str, spec: WorkerCallSpec, *, guard: DeadlineGuard) -> _ActiveWorkerHandle:
+        """入群組鍵、WorkerCallSpec與DeadlineGuard -> 優先匹配重入句柄，遇退役忙碌拋RetiringGroupBusyError否則確保就緒句柄 -> 回句柄。"""
         allow_during_reload = (spec.command.action == WorkerCommandKind.WARMUP) or spec.bypass_reload_gate
         while True:
             cur_descs = (
@@ -1284,6 +1564,7 @@ class HotWorkerPool:
                     self._state_cond.wait(timeout=0.01)
 
     def _live_retiring_locked(self, group_key: str) -> list[_ActiveWorkerHandle]:
+        """入群組鍵（持_state_cond） -> 清理已停止項並回傳該群組仍在排空之退役句柄串列 -> 回list[_ActiveWorkerHandle]。"""
         cur = self._retiring_workers.get(group_key)
         if not cur:
             return []
@@ -1295,6 +1576,7 @@ class HotWorkerPool:
         return alive_ret
 
     def _await_retiring_group_stopped(self, group_key: str, *, cancel_token: Optional[CancellationToken], timeout_ms: Optional[int]) -> None:
+        """入群組鍵、取消權杖與逾時毫秒 -> 鎖外等待該群組所有退役排空中Worker完全終止 -> 回None或拋逾時取消錯。"""
         with self._state_cond:
             retiring = list(self._live_retiring_locked(group_key))
         if not retiring:
@@ -1307,6 +1589,7 @@ class HotWorkerPool:
             self._live_retiring_locked(group_key)
 
     def _detach_worker_only(self, group_key: str, handle: _ActiveWorkerHandle) -> None:
+        """入群組鍵與故障句柄 -> 持_state_cond將失聯或中毒句柄自活躍表移至退役表並喚醒等待者 -> 回None。"""
         with self._state_cond:
             if self._workers.get(group_key) is handle:
                 self._workers.pop(group_key, None)
@@ -1319,11 +1602,13 @@ class HotWorkerPool:
             self._state_cond.notify_all()
 
     def notify_gate_changed(self) -> None:
+        """入self -> 持_state_cond遞增閘門序號並喚醒所有等待重載或靜默解除之執行緒 -> 回None。"""
         with self._state_cond:
             self._gate_seq += 1
             self._state_cond.notify_all()
 
     def bump_groups_epoch(self, modules: frozenset[ModuleId], all_descriptors: Sequence[ModuleDescriptor]) -> None:
+        """入模組集與全描述子 -> 持_state_cond遞增目標群組世代並取消在途啟動單飛以防舊版Worker復活入池 -> 回None。"""
         groups = {tier1_group_key_for(d) for d in all_descriptors if d.module_id in modules and d.venv_python is not None}
         if not groups:
             return
@@ -1339,6 +1624,7 @@ class HotWorkerPool:
             fl.cancel_token.cancel(reason="Tier 1 group epoch bumped.")
 
     def call_worker_with_guard(self, spec: WorkerCallSpec) -> tuple[RemoteCallOutcome, Optional[threading.Event]]:
+        """入WorkerCallSpec -> 確保群組Worker就緒並執行看門狗RPC，遇收單前閃斷自動重試一次 -> 回(結果, 停止事件)。"""
         try:
             gkey, guard, wire_payload = _prepare_worker_call(spec)
         except YscbError as exc:
@@ -1347,8 +1633,10 @@ class HotWorkerPool:
         for _guard_step in range(8):
             reentrant = self._find_reentrant_retiring_worker(gkey, spec.turn_id, spec.call_tree_id, allow_drain_bypass=spec.bypass_reload_gate)
             try:
-                handle = reentrant if reentrant is not None else self._ensure_worker(gkey, spec, guard=guard)
-                rem_ms = guard.remaining_ms(spec.timeout_ms, expired_message="Timed out before Tier 1 worker call.")
+                eff_guard = DeadlineGuard(cancel_token=spec.cancel_token, deadline=spec.deadline_fn()) if spec.deadline_fn is not None else guard
+                handle = reentrant if reentrant is not None else self._ensure_worker(gkey, spec, guard=eff_guard)
+                eff_call_guard = DeadlineGuard(cancel_token=spec.cancel_token, deadline=spec.deadline_fn()) if spec.deadline_fn is not None else guard
+                rem_ms = eff_call_guard.remaining_ms(None if spec.deadline_fn is not None else spec.timeout_ms, expired_message="Timed out before Tier 1 worker call.")
             except TaskCancelledException as exc:
                 return (RemoteCallOutcome(was_accepted=False, error_code=exc.detail.code, error_message=exc.detail.message), None)
             except YscbError as exc:
@@ -1368,6 +1656,7 @@ class HotWorkerPool:
             return (outcome, release_guard)
         return (RemoteCallOutcome(was_accepted=False, transport_lost=True, error_code=ErrorCode.WORKER_CRASHED), None)
     def prepare_lifo_shutdown(self, *, grace_ms: int = 1000) -> tuple[ErrorDetail, ...]:
+        """入寬限毫秒 -> 標記池關閉、取消在途啟動並排空所有退役Worker -> 回退役拆卸診斷元組。"""
         grace_s = ms_to_safe_sec(grace_ms, min_sec=0.1)
         retiring_handles: list[_ActiveWorkerHandle] = []
         active_boots: list[_GroupBootFlight] = []
@@ -1393,6 +1682,7 @@ class HotWorkerPool:
         return tuple(diags)
 
     def collect_lifo_shutdown_diagnostics(self) -> tuple[ErrorDetail, ...]:
+        """入self -> 清空殘留未經LIFO關閉之Worker句柄並彙整全部停機診斷 -> 回診斷元組。"""
         with self._state_cond:
             stragglers = list(self._workers.values())
             self._workers.clear()
@@ -1403,8 +1693,11 @@ class HotWorkerPool:
         return tuple(diags)
 
     def has_reentrant_retiring_turn(self, group_key: str, turn_id: str, call_tree_id: str) -> bool:
+        """入群組鍵、turn_id與call_tree_id -> 檢查該群組是否存在可受理此回合/呼叫樹重入之預熱或退役句柄 -> 回bool。"""
         if not group_key or (not turn_id and not call_tree_id):
             return False
+        if self._find_reentrant_booting_worker(group_key, call_tree_id) is not None:
+            return True
         with self._state_cond:
             ret_list = list(self._live_retiring_locked(group_key))
         return any(h.can_accept_reentrant_turn(turn_id, call_tree_id) for h in ret_list)
@@ -1412,6 +1705,7 @@ class HotWorkerPool:
     def needs_retiring_drain_for_turn(
         self, group_descs: Sequence[ModuleDescriptor], turn_id: str, call_tree_id: str = "", bypass_reload: bool = False,
     ) -> bool:
+        """入群組描述子、turn_id與call_tree_id -> 判定新呼叫取鎖前是否須先等待舊退役Worker排空釋鎖 -> 回bool。"""
         primary = group_descs[0]
         if primary.venv_python is None or bypass_reload:
             return False
@@ -1429,6 +1723,7 @@ class HotWorkerPool:
         self, group_descs: Sequence[ModuleDescriptor], *, turn_id: str, call_tree_id: str = "",
         bypass_reload: bool = False, cancel_token: CancellationToken, timeout_ms: Optional[int],
     ) -> None:
+        """入群組描述子、turn_id與DeadlineGuard -> 於取協調鎖前等待非重入之退役Worker排空完畢 -> 回None或拋錯。"""
         primary = group_descs[0]
         if primary.venv_python is None or bypass_reload:
             return
@@ -1444,12 +1739,14 @@ class HotWorkerPool:
 
 
 def _prepare_worker_call(spec: WorkerCallSpec) -> tuple[str, DeadlineGuard, JsonObject]:
+    """入WorkerCallSpec -> 驗主描述子具venv_python、算群組鍵並編碼WorkerCommandEnvelope -> 回(群組鍵, DeadlineGuard, 負載dict)。"""
     primary = spec.group_descriptors[0]
     _ = require_non_none(primary.venv_python)
     return (tier1_group_key_for(primary), DeadlineGuard.from_timeout_ms(spec.timeout_ms, spec.cancel_token), DataclassCodec.encode_envelope(spec.command))
 
 
 def _acquire_lock_interruptible(lock: threading.Lock, guard: DeadlineGuard) -> None:
+    """入Lock與DeadlineGuard -> 以20ms分片輪詢取鎖並即時響應取消與逾時 -> 成功回None，中斷拋錯。"""
     while not lock.acquire(timeout=0.02):
         if guard.cancel_token is not None:
             guard.cancel_token.raise_if_cancelled()
@@ -1458,17 +1755,20 @@ def _acquire_lock_interruptible(lock: threading.Lock, guard: DeadlineGuard) -> N
 
 
 def _push_cold_module_lifo(prefix: str, handle: _ActiveWorkerHandle, mod_id: ModuleId, lifo_stack: LifoResourceStack) -> None:
+    """入標籤前綴、句柄、ModuleId與LIFO堆疊 -> 去重認領冷回合已初始化模組並壓入UNLOAD關閉器 -> 回None。"""
     if handle.record_or_claim_lifo_module(mod_id, is_committed=True):
         lifo_stack.push_diagnostic_closeable(f"{prefix}.{mod_id}", lambda m=mod_id, h=handle: _unload_module_on_handle(h, m, timeout_sec=0.4))
 @dataclass(frozen=True, slots=True)
 class _ColdGroupHandleEntry:
+    """冷回合OneShotVenvHost內單一群組Worker句柄與LIFO標籤前綴之不可變紀錄（frozen/slots）。"""
     group_key: str
     handle: _ActiveWorkerHandle
     tag_prefix: str
 
 
+# Why: 冷回合內同群組共用子進程避免連鎖事件重複冷啟動，但互動 TTY 任務獨立派生以隔離終端控制流。
 class OneShotVenvHost:
-    """Executes Cold Turn Tier 1 steps, reusing per-Turn venv_group sessions with TurnScope LIFO teardown."""
+    """冷執行Turn專用Tier1子進程宿主；同一Turn同群組共用單一子進程，互動TTY步驟則啟獨立短命子進程。"""
 
     def __init__(
         self,
@@ -1482,8 +1782,12 @@ class OneShotVenvHost:
         env_touch_used: Optional[EnvTouchUsedFn] = None,
         daemon_boot_id: str = "",
         flight_log_config: Optional[JsonObject] = None,
+        cache_dir: Optional[HostPath] = None,
     ) -> None:
+        """入倉根、反向RPC處理器、host_dir與方言解析器 -> 驗控制面身分並初始化群組句柄表與鎖 -> 回None。"""
+        assert_kernel_or_host_control_caller("OneShotVenvHost")
         self._workspace_root, self._callback_handler, self._host_dir = workspace_root, master_callback_handler, host_dir
+        self._cache_dir = cache_dir
         self._dialect_resolver = dialect_resolver
         self._on_teardown_diags = on_teardown_diagnostics
         self._env_lease_acquire = env_lease_acquire
@@ -1495,15 +1799,15 @@ class OneShotVenvHost:
         self._handles: dict[str, _ColdGroupHandleEntry] = {}
 
     def _notify_env_touch_used(self, handle: _ActiveWorkerHandle) -> None:
-        touch_fn = self._env_touch_used
-        if touch_fn is not None and handle.venv_python is not None:
-            vp = handle.venv_python
-            invoke_observer_safely(lambda: touch_fn(vp))
+        """入_ActiveWorkerHandle -> 委派_notify_handle_env_touched刷新冷執行Tier1環境時戳 -> 回None。"""
+        _notify_handle_env_touched(self._env_touch_used, handle)
 
     def _current_bound_dialect(self) -> Optional[BoundLocaleDialect]:
+        """入self -> 呼叫選配方言解析器取得當前工作區綁定之語系方言快照 -> 回BoundLocaleDialect或None。"""
         return self._dialect_resolver() if self._dialect_resolver is not None else None
 
     def _emit_async_diags(self, diags: Sequence[ErrorDetail]) -> None:
+        """入拆卸診斷元組 -> 非空且具回呼時轉交會話診斷收集器記錄 -> 回None。"""
         if diags and self._on_teardown_diags is not None:
             self._on_teardown_diags(diags)
 
@@ -1514,6 +1818,7 @@ class OneShotVenvHost:
         *,
         grace_sec: float,
     ) -> tuple[ErrorDetail, ...]:
+        """入冷句柄項目、選配LIFO堆疊與寬限秒數 -> 摘除舊LIFO關閉器並執行健康排空停機 -> 回診斷元組。"""
         if lifo_stack is not None:
             lifo_stack.pop_tagged_by_prefixes(frozenset({entry.tag_prefix}))
         _done_sync, diags = entry.handle.shutdown_when_healthy_drained(
@@ -1532,6 +1837,7 @@ class OneShotVenvHost:
         grace_sec: float = 0.4,
         evict_all: bool = False,
     ) -> tuple[ErrorDetail, ...]:
+        """入卸載模組集、最新描述子與LIFO堆疊 -> 冷回合內發生模組安裝重載時淘汰受影響或指紋變更之冷Worker -> 回診斷元組。"""
         grouped: dict[str, list[ModuleDescriptor]] = {}
         for desc in fresh_descriptors:
             if desc.venv_python is not None:
@@ -1561,6 +1867,7 @@ class OneShotVenvHost:
         grace_sec: float = 0.4,
         lifo_stack: Optional[LifoResourceStack] = None,
     ) -> tuple[ErrorDetail, ...]:
+        """入寬限秒數與選配LIFO堆疊 -> 排空關閉本Turn全部殘留冷Worker句柄並清理LIFO項目 -> 回診斷元組。"""
         with self._lock:
             entries = list(self._handles.values())
             self._handles.clear()
@@ -1573,11 +1880,13 @@ class OneShotVenvHost:
     def run_once_with_guard(
         self, spec: WorkerCallSpec, lifo_stack: LifoResourceStack,
     ) -> tuple[RemoteCallOutcome, Optional[threading.Event]]:
+        """入WorkerCallSpec與LIFO堆疊 -> 互動TTY直走獨立短命子進程，一般步驟走Turn內群組複用 -> 回(結果, 停止事件)。"""
         return self._run_ephemeral_tty(spec, lifo_stack) if spec.inherit_tty else self._call_in_turn(spec, lifo_stack)
 
     def _call_in_turn(
         self, spec: WorkerCallSpec, lifo_stack: LifoResourceStack,
     ) -> tuple[RemoteCallOutcome, Optional[threading.Event]]:
+        """入WorkerCallSpec與LIFO堆疊 -> 取得或衍生Turn內群組Worker執行RPC，未收單斷線重試一次 -> 回(結果, 停止事件)。"""
         try:
             gkey, guard, wire_payload = _prepare_worker_call(spec)
         except YscbError as exc:
@@ -1601,6 +1910,7 @@ class OneShotVenvHost:
         return (RemoteCallOutcome(was_accepted=False, transport_lost=True, error_code=ErrorCode.WORKER_CRASHED), None)
 
     def _detach_turn_handle(self, hkey: str, handle: _ActiveWorkerHandle) -> None:
+        """入句柄鍵與故障句柄 -> 持_lock自冷回合句柄表移除失聯或中毒Worker -> 回None。"""
         with self._lock:
             cur = self._handles.get(hkey)
             if cur is not None and cur.handle is handle:
@@ -1609,6 +1919,7 @@ class OneShotVenvHost:
     def _acquire_turn_handle(
         self, hkey: str, gkey: str, spec: WorkerCallSpec, lifo_stack: LifoResourceStack, guard: DeadlineGuard,
     ) -> _ActiveWorkerHandle:
+        """入句柄鍵、群組鍵、呼叫規格與LIFO堆疊 -> 持群組鎖複用同指紋冷Worker或衍生新進程並掛載LIFO關閉器 -> 回句柄。"""
         target_fp = _compute_group_desc_fingerprint(spec.group_descriptors)
         with self._lock:
             fast_entry = self._handles.get(hkey)
@@ -1625,7 +1936,7 @@ class OneShotVenvHost:
             if stale_entry is not None:
                 stale_diags = self._retire_cold_handle(stale_entry, lifo_stack, grace_sec=0.4)
                 self._emit_async_diags(stale_diags)
-            tag_prefix = f"cold_venv.{gkey}"
+            tag_prefix = f"cold_venv.{hkey}.{uuid.uuid4().hex[:6]}"
             bd = self._current_bound_dialect()
             spawned = _spawn_connected_worker(
                 workspace_root=self._workspace_root, descriptors=spec.group_descriptors, master_callback_handler=self._callback_handler,
@@ -1638,6 +1949,7 @@ class OneShotVenvHost:
                     env_lease_acquire=self._env_lease_acquire,
                     daemon_boot_id=self._daemon_boot_id,
                     flight_log_config=self._flight_log_config,
+                    cache_dir=self._cache_dir,
                 ),
                 guard=guard,
             )
@@ -1653,6 +1965,7 @@ class OneShotVenvHost:
             glk.release()
 
     def _close_turn_handle(self, hkey: str, handle: _ActiveWorkerHandle) -> tuple[ErrorDetail, ...]:
+        """入句柄鍵與句柄 -> Turn結束LIFO回呼時移除句柄並優雅發送STOP回收子進程 -> 回診斷元組。"""
         with self._lock:
             cur = self._handles.get(hkey)
             if cur is not None and cur.handle is handle:
@@ -1664,6 +1977,7 @@ class OneShotVenvHost:
     def _run_ephemeral_tty(
         self, spec: WorkerCallSpec, lifo_stack: LifoResourceStack,
     ) -> tuple[RemoteCallOutcome, Optional[threading.Event]]:
+        """入WorkerCallSpec與LIFO堆疊 -> 衍生繼承標準流之一次性Tier1子進程執行互動任務並於結束即關 -> 回(結果, 停止事件)。"""
         try:
             gkey_base, guard, wire_payload = _prepare_worker_call(spec)
         except YscbError as exc:
@@ -1684,6 +1998,7 @@ class OneShotVenvHost:
                     env_lease_acquire=self._env_lease_acquire,
                     daemon_boot_id=self._daemon_boot_id,
                     flight_log_config=self._flight_log_config,
+                    cache_dir=self._cache_dir,
                 ),
                 guard=guard,
             )

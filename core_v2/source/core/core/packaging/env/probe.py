@@ -1,4 +1,7 @@
-"""Tiered virtual environment health probes: O(1) quick marker verification, deep subprocess import checks, and repair."""
+"""職責：環境O(1)快篩、隔離子進程匯入深測與修復轉發。
+信任：EnvSpec與模組名經白名單驗證，磁碟環境視為不可信。
+不變量：深測以-I無TTY子進程限時輪詢清殺，修復委派三層鎖。
+"""
 
 from __future__ import annotations
 
@@ -7,7 +10,7 @@ import time
 from typing import Final, Optional, Sequence
 
 from core.foundation.errors import safe_exception_summary
-from core.foundation.observability import CancellationToken, require_non_negative_sec
+from core.foundation.observability import CancellationToken, clamp_wait_sec
 from core.foundation.primitives import (
     HostPath,
     require_pure_bool,
@@ -27,6 +30,7 @@ _IMPORT_MODULE_NAME_RE: Final[re.Pattern[str]] = re.compile(
 )
 _DEEP_PROBE_CODE: Final[str] = (
     "import sys\n"
+    # Why: 確認子進程啟用虛擬環境隔離而非退回宿主
     "if sys.prefix == sys.base_prefix:\n"
     "    sys.exit(2)\n"
     "for mod_name in sys.argv[1:]:\n"
@@ -35,6 +39,7 @@ _DEEP_PROBE_CODE: Final[str] = (
 
 
 def _validate_import_module_names(import_modules: Sequence[str]) -> tuple[str, ...]:
+    """入模組序列->驗識別字白名單->回元組或拋錯"""
     names = require_typed_tuple(import_modules, str, "import_modules")
     for mod_name in names:
         if _IMPORT_MODULE_NAME_RE.fullmatch(mod_name) is None:
@@ -43,14 +48,16 @@ def _validate_import_module_names(import_modules: Sequence[str]) -> tuple[str, .
 
 
 class EnvHealthProbe:
-    """分級健康探針：日常 O(1) 標記檔快速檢查，異常或 env check 時才開子進程深度驗證。"""
+    """分級健康探針；唯讀綁定ImmutableVenvPool，無可變態。"""
 
     def __init__(self, pool: ImmutableVenvPool) -> None:
+        """入pool->驗ImmutableVenvPool->回None或拋錯"""
         if not isinstance(pool, ImmutableVenvPool):
             raise ValueError(f"pool must be ImmutableVenvPool, got {pool!r}")
         self._pool = pool
 
     def check_quick(self, spec: EnvSpec) -> EnvHealthReport:
+        """入spec->O(1)驗組態與元數據->回EnvHealthReport或拋錯"""
         if not isinstance(spec, EnvSpec):
             raise ValueError(f"spec must be EnvSpec, got {spec!r}")
         env_dir = self._pool.get_env_dir(spec)
@@ -70,10 +77,11 @@ class EnvHealthProbe:
         import_modules: Sequence[str] = (),
         timeout_sec: float = 15.0,
     ) -> EnvHealthReport:
+        """入spec與模組->快篩後啟隔離進程驗匯入->回EnvHealthReport或拋錯"""
         if not isinstance(spec, EnvSpec):
             raise ValueError(f"spec must be EnvSpec, got {spec!r}")
         validated_mods = _validate_import_module_names(import_modules)
-        safe_timeout = require_non_negative_sec(timeout_sec, label="timeout_sec")
+        safe_timeout = clamp_wait_sec(timeout_sec, allow_inf=False, allow_none=False, label="timeout_sec")
         quick_report = self.check_quick(spec)
         if not quick_report.quick_ok:
             return EnvHealthReport(
@@ -124,6 +132,7 @@ class EnvHealthProbe:
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
+                    # Why: 深測逾時立即清殺整棵進程樹防殘留孤兒
                     proc_tree.kill_tree_now()
                     return EnvHealthReport(
                         spec=spec,
@@ -157,6 +166,7 @@ class EnvHealthProbe:
         wheel_cache_dir: Optional[HostPath] = None,
         cancel_token: Optional[CancellationToken] = None,
     ) -> EnvBuildResult:
+        """入spec->驗參委派鎖內重建->回EnvBuildResult或拋錯"""
         if not isinstance(spec, EnvSpec):
             raise ValueError(f"spec must be EnvSpec, got {spec!r}")
         require_pure_bool(offline, "offline")

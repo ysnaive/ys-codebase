@@ -1,4 +1,7 @@
-"""Pure-data double-buffered event bus, batch folding, static pre-filtering, and exact O(V) causal lineage."""
+"""職責:實作EventMetadata/UNORDERED折疊/靜態過濾/ScopedHop驗環,不派發任務
+信任:過濾器與JSON經深拷貝凍結
+並發:零I/O,Outbox與Queue獨立Lock
+"""
 
 from __future__ import annotations
 
@@ -30,7 +33,7 @@ ScopedHop = tuple[str, EventId]
 
 
 class EventOrdering(Enum):
-    """Controls batch folding vs. strict FIFO single-item delivery at freeze_and_swap."""
+    """控制雙緩衝採單輪折疊或FIFO之Enum"""
 
     UNORDERED = "unordered"
     ORDERED = "ordered"
@@ -39,7 +42,7 @@ class EventOrdering(Enum):
 def normalize_payload_filter(
     payload_filter: Optional[Mapping[str, Sequence[JsonPrimitive]]],
 ) -> Optional[Mapping[str, tuple[JsonPrimitive, ...]]]:
-    """Validate and freeze a declarative event payload_filter mapping."""
+    """入Mapping->驗str鍵與基礎序列凍結->回MappingProxyType/拋錯"""
     if payload_filter is None:
         return None
     if not isinstance(payload_filter, Mapping):
@@ -58,7 +61,7 @@ def normalize_payload_filter(
 
 @dataclass(frozen=True, slots=True)
 class EventMetadata(Generic[TPayload]):
-    """Static contract metadata for a strongly typed domain event."""
+    """事件ID/型別/折疊序凍結契約,建構後不可變"""
 
     event_id: EventId
     payload_type: type[TPayload]
@@ -66,6 +69,7 @@ class EventMetadata(Generic[TPayload]):
     description: str = ""
 
     def __post_init__(self) -> None:
+        """入self->驗EventId/type/順序/str->回None/拋ValueError"""
         if not isinstance(self.event_id, EventId):
             raise ValueError(f"EventMetadata.event_id must be EventId, got {self.event_id!r}")
         if not is_valid_type_annotation(self.payload_type):
@@ -76,46 +80,43 @@ class EventMetadata(Generic[TPayload]):
 
 
 def hop_conflicts(existing: ScopedHop, cand_scope: str, cand_id: EventId) -> bool:
-    """Return True when two workspace-scoped event hops collide (empty scope acts as cross-workspace wildcard)."""
+    """入ScopedHop/scope/id->判空scope萬用或同名衝突->回bool"""
     ex_scope, ex_id = existing
     if ex_id != cand_id:
         return False
     return not ex_scope or not cand_scope or ex_scope == cand_scope
 
 
-def _merge_wildcard_hop(merged_hops: list[ScopedHop], h_eid: EventId) -> None:
-    seen_wildcard = False
-    filtered: list[ScopedHop] = []
-    for ex_scope, ex_eid in merged_hops:
-        if ex_eid != h_eid:
-            filtered.append((ex_scope, ex_eid))
-        elif not seen_wildcard:
-            seen_wildcard = True
-            filtered.append(("", h_eid))
-    if not seen_wildcard:
-        filtered.append(("", h_eid))
-    merged_hops[:] = filtered
-
-
 def _merge_single_scoped_hop(merged_hops: list[ScopedHop], hop: ScopedHop) -> None:
+    """入累積跳點串列與新ScopedHop -> 空scope收斂同事件為單一萬用跳點，否則去重原地附加（無I/O） -> 回None。"""
     h_scope, h_eid = hop
     if not h_scope:
-        _merge_wildcard_hop(merged_hops, h_eid)
+        seen_wildcard = False
+        filtered: list[ScopedHop] = []
+        for ex_scope, ex_eid in merged_hops:
+            if ex_eid != h_eid:
+                filtered.append((ex_scope, ex_eid))
+            elif not seen_wildcard:
+                seen_wildcard = True
+                filtered.append(("", h_eid))
+        if not seen_wildcard:
+            filtered.append(("", h_eid))
+        merged_hops[:] = filtered
         return
-    for ex_scope, ex_eid in merged_hops:
-        if ex_eid == h_eid and (not ex_scope or ex_scope == h_scope):
-            return
+    if any(ex_eid == h_eid and (not ex_scope or ex_scope == h_scope) for ex_scope, ex_eid in merged_hops):
+        return
     merged_hops.append(hop)
 
 
 @dataclass(frozen=True, slots=True)
 class CausalLineage:
-    """Immutable deduplicated O(V) ancestor set of workspace-scoped EventIds with zero path truncation."""
+    """事件祖先鏈凍結物件,chain與scopes等長無衝突"""
 
     chain: tuple[EventId, ...] = ()
     scopes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        """入self->轉tuple補空scope攔衝突->回None/拋錯"""
         c_tup = require_typed_tuple(self.chain, EventId, "CausalLineage.chain")
         s_tup = require_typed_tuple(self.scopes, str, "CausalLineage.scopes")
         if len(s_tup) not in (0, len(c_tup)):
@@ -130,6 +131,7 @@ class CausalLineage:
         object.__setattr__(self, "scopes", eff_s)
 
     def scoped_hops(self) -> tuple[ScopedHop, ...]:
+        """入self->配對scopes與chain->回ScopedHop元組"""
         return tuple(zip(self.scopes, self.chain))
 
     def advance(
@@ -139,6 +141,7 @@ class CausalLineage:
         source_task: Optional[str] = None,
         workspace_scope: str = "",
     ) -> CausalLineage:
+        """入id/scope->驗閉環加跳點->回CausalLineage/拋EventCycleError"""
         if not isinstance(next_event_id, EventId):
             raise ValueError(f"next_event_id must be EventId, got {next_event_id!r}")
         require_pure_str(workspace_scope, "workspace_scope")
@@ -158,6 +161,7 @@ class CausalLineage:
 
     @staticmethod
     def merge(lineages: Sequence[CausalLineage]) -> CausalLineage:
+        """入lineages->保序去重收斂萬用->回CausalLineage/拋錯"""
         lin_tup = require_typed_tuple(lineages, CausalLineage, "CausalLineage.merge lineages")
         merged_hops: list[ScopedHop] = []
         for lin in lin_tup:
@@ -171,7 +175,7 @@ class CausalLineage:
 
 @dataclass(frozen=True, slots=True)
 class RawEventRecord:
-    """Validated serialized event record ready to commit to a Turn's staging queue."""
+    """已完成因果推進與深拷貝之凍結事件紀錄"""
 
     event_id: EventId
     emitter_task: TaskId
@@ -180,6 +184,7 @@ class RawEventRecord:
     lineage: CausalLineage = field(default_factory=CausalLineage)
 
     def __post_init__(self) -> None:
+        """入self->驗ID/順序/因果鏈並深拷貝JSON->回None/拋錯"""
         if not isinstance(self.event_id, EventId) or not isinstance(self.emitter_task, TaskId):
             raise ValueError("RawEventRecord requires EventId and TaskId.")
         if not isinstance(self.ordering, EventOrdering) or not isinstance(self.lineage, CausalLineage):
@@ -193,7 +198,7 @@ class RawEventRecord:
 
 @dataclass(frozen=True, slots=True)
 class EventBatchEnvelope:
-    """Pure-data batch envelope yielded by DoubleBufferedEventQueue.freeze_and_swap."""
+    """雙緩衝批次封套,負載深拷貝且因果鏈對齊"""
 
     event_id: EventId
     ordering: EventOrdering
@@ -202,6 +207,7 @@ class EventBatchEnvelope:
     record_lineages: tuple[CausalLineage, ...] = ()
 
     def __post_init__(self) -> None:
+        """入self->深拷貝payloads驗因果鏈對齊->回None/拋錯"""
         if not isinstance(self.event_id, EventId) or not isinstance(self.ordering, EventOrdering):
             raise ValueError("EventBatchEnvelope requires EventId and EventOrdering.")
         if not isinstance(self.merged_lineage, CausalLineage):
@@ -225,7 +231,7 @@ class EventBatchEnvelope:
         self,
         payload_filter: Optional[Mapping[str, tuple[JsonPrimitive, ...]]],
     ) -> tuple[tuple[JsonObject, ...], CausalLineage]:
-        """Filter payloads and merge causal lineage strictly over records matching payload_filter."""
+        """入filter->篩payloads合命中因果鏈->回(tuple,CausalLineage)"""
         norm_filter = normalize_payload_filter(payload_filter)
         if not norm_filter:
             return (self.payloads, self.merged_lineage)
@@ -244,20 +250,26 @@ class EventBatchEnvelope:
 
 
 class BoundEventSubscription(Protocol, Generic[TIn_co]):
-    """Variance-safe protocol allowing a single TaskMetadata[TIn, TOut] to subscribe to heterogeneous event payloads."""
+    """共變安全訂閱Protocol,隔離解碼與輸入轉型"""
 
     @property
-    def event_id(self) -> EventId: ...
+    def event_id(self) -> EventId:
+        """入self->讀事件ID->回EventId"""
+        ...
 
     @property
-    def payload_filter(self) -> Optional[Mapping[str, tuple[JsonPrimitive, ...]]]: ...
+    def payload_filter(self) -> Optional[Mapping[str, tuple[JsonPrimitive, ...]]]:
+        """入self->讀靜態過濾器->回Mapping|None"""
+        ...
 
-    def decode_and_map(self, raw_payloads: Sequence[JsonObject]) -> Optional[TIn_co]: ...
+    def decode_and_map(self, raw_payloads: Sequence[JsonObject]) -> Optional[TIn_co]:
+        """入JSON序列->過濾解碼跑batch_mapper->回TIn_co|None"""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
 class EventSubscriptionSpec(Generic[TPayload, TIn]):
-    """Declarative event subscription binding either EventMetadata[TPayload] directly or an EventId + typed mapper."""
+    """綁EventMetadata或EventId至mapper之凍結訂閱規格"""
 
     event: EventMetadata[TPayload] | EventId
     batch_mapper: Callable[[Sequence[TPayload]], Optional[TIn]]
@@ -265,6 +277,7 @@ class EventSubscriptionSpec(Generic[TPayload, TIn]):
     payload_type: Optional[type[TPayload]] = None
 
     def __post_init__(self) -> None:
+        """入self->驗event/mapper/過濾器預檢推導->回None/拋錯"""
         if not isinstance(self.event, (EventMetadata, EventId)):
             raise ValueError(f"EventSubscriptionSpec.event must be EventMetadata or EventId, got {self.event!r}")
         if not callable(self.batch_mapper):
@@ -277,9 +290,11 @@ class EventSubscriptionSpec(Generic[TPayload, TIn]):
 
     @property
     def event_id(self) -> EventId:
+        """入self->拆EventMetadata或直取ID->回EventId"""
         return self.event.event_id if isinstance(self.event, EventMetadata) else self.event
 
     def _effective_payload_form(self, *, strict_unresolved: bool) -> Optional[object]:
+        """入strict->解析EventMetadata/type/簽章->回型別|None"""
         if isinstance(self.event, EventMetadata):
             return self.event.payload_type
         if self.payload_type is not None:
@@ -288,6 +303,7 @@ class EventSubscriptionSpec(Generic[TPayload, TIn]):
         return inf_tp
 
     def decode_and_map(self, raw_payloads: Sequence[JsonObject]) -> Optional[TIn]:
+        """入JSON序列->過濾解碼或深拷貝並映射->回TIn|None"""
         if self.payload_filter:
             raw_payloads = [item for item in raw_payloads if _payload_matches_filter(item, self.payload_filter)]
             if not raw_payloads:
@@ -301,6 +317,7 @@ class EventSubscriptionSpec(Generic[TPayload, TIn]):
 
 
 def _scalar_matches_allowed(val: JsonValue, allowed_values: Sequence[JsonPrimitive]) -> bool:
+    """入val/允許值->排Enum並分bool/float比對->回bool"""
     if isinstance(val, Enum):
         return False
     for allowed in allowed_values:
@@ -315,6 +332,7 @@ def _payload_matches_filter(
     raw: JsonObject,
     payload_filter: Mapping[str, tuple[JsonPrimitive, ...]],
 ) -> bool:
+    """入raw/filter->逐鍵驗純量或list命中->回bool/拋錯"""
     for field_key, allowed_values in payload_filter.items():
         if isinstance(allowed_values, (str, bytes, bytearray)) or not isinstance(allowed_values, Sequence):
             raise ValueError(f"payload_filter[{field_key!r}] must be a non-string Sequence.")
@@ -330,7 +348,7 @@ def _payload_matches_filter(
 
 
 class TaskLocalOutbox:
-    """Per-step outbox branching each emission off immutable base_lineage (supports sibling multi-emit)."""
+    """單步事件暫存匣,Lock護_staged並自base_lineage分支"""
 
     def __init__(
         self,
@@ -339,6 +357,7 @@ class TaskLocalOutbox:
         *,
         workspace_scope: str = "",
     ) -> None:
+        """入TaskId/基準鏈/scope->驗型別建Lock->回None/拋錯"""
         if not isinstance(emitter_task, TaskId) or not isinstance(base_lineage, CausalLineage):
             raise ValueError("TaskLocalOutbox requires TaskId and CausalLineage.")
         require_pure_str(workspace_scope, "workspace_scope")
@@ -350,9 +369,11 @@ class TaskLocalOutbox:
 
     @property
     def base_lineage(self) -> CausalLineage:
+        """入self->讀入站基準鏈->回CausalLineage"""
         return self._base_lineage
 
     def compute_immediate_lineage(self, event_id: EventId) -> CausalLineage:
+        """入id->自基準鏈算子鏈->回CausalLineage/拋EventCycleError"""
         return self._base_lineage.advance(
             event_id,
             source_task=str(self._emitter_task),
@@ -365,6 +386,8 @@ class TaskLocalOutbox:
         raw_payload: JsonObject,
         ordering: EventOrdering = EventOrdering.UNORDERED,
     ) -> RawEventRecord:
+        # Why: 自基準鏈分支,同單步多發同型事件不誤報自環
+        """入id/負載/順序->分支驗環加鎖暫存->回RawEventRecord/拋錯"""
         branched_lineage = self._base_lineage.advance(
             event_id,
             source_task=str(self._emitter_task),
@@ -382,10 +405,12 @@ class TaskLocalOutbox:
         return record
 
     def discard(self) -> None:
+        """入self->加鎖清_staged->回None"""
         with self._lock:
             self._staged.clear()
 
     def drain_committed(self) -> tuple[RawEventRecord, ...]:
+        """入self->加鎖排空_staged->回RawEventRecord元組"""
         with self._lock:
             committed = tuple(self._staged)
             self._staged.clear()
@@ -393,18 +418,21 @@ class TaskLocalOutbox:
 
 
 class DoubleBufferedEventQueue:
-    """Pure thread-safe double-buffered queue performing atomic freeze_and_swap and UNORDERED folding."""
+    """主控Turn雙緩衝佇列,Lock護寫入與原子交換"""
 
     def __init__(self) -> None:
+        """入self->建Lock與空_staging->回None"""
         self._lock = threading.Lock()
         self._staging: list[RawEventRecord] = []
 
     @property
     def has_pending(self) -> bool:
+        """入self->加鎖判_staging非空->回bool"""
         with self._lock:
             return bool(self._staging)
 
     def append_committed(self, records: Sequence[RawEventRecord]) -> None:
+        """入records->驗型別加鎖追加_staging->回None/拋錯"""
         tup = require_typed_tuple(records, RawEventRecord, "DoubleBufferedEventQueue.append_committed")
         if not tup:
             return
@@ -412,13 +440,16 @@ class DoubleBufferedEventQueue:
             self._staging.extend(tup)
 
     def clear(self) -> None:
+        """入self->加鎖清_staging->回None"""
         with self._lock:
             self._staging.clear()
 
     def freeze_and_swap(self) -> tuple[EventBatchEnvelope, ...]:
+        """入self->加鎖換_staging鎖外折UNORDERED->回封套tuple"""
         with self._lock:
             if not self._staging:
                 return ()
+            # Why: 鎖內僅換指標,折疊與因果合併移出臨界區
             frozen = self._staging
             self._staging = []
 

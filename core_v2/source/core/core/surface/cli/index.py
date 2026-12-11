@@ -1,4 +1,7 @@
-"""Static zero-import CLI task index compiler, schema v2 codec, and fingerprint-cached workspace aggregator."""
+"""職責：負責Module靜態任務索引v2編譯、編解碼與指紋快取聚合；不含詞法解析、審批或業務匯入。
+信任：磁碟索引、manifest與組態JSON不可信，經容器檢查、O_NOFOLLOW限額與純量校驗；編譯端為Module型別。
+並發與I/O：索引DTO凍結無鎖唯讀；快取驗mtime_ns與大小指紋全覆蓋並原子寫回，跨平台拒重解析點。
+"""
 
 from __future__ import annotations
 
@@ -8,6 +11,7 @@ from dataclasses import dataclass
 from enum import Enum
 import math
 import os
+from pathlib import Path
 import stat
 import types
 from typing import (
@@ -48,6 +52,7 @@ from core.metadata.config import (
 from core.filesystem.fs import (
     MAX_JSON_FILE_BYTES,
     atomic_write_json,
+    has_symlink_raw_path,
     is_symlink_or_reparse,
     read_json_dict,
     read_nofollow_regular_bytes,
@@ -88,7 +93,7 @@ from core.surface.sdk import Arg, Empty, ExitCodeProvider, HumanRenderable, Modu
 TASKS_INDEX_SCHEMA_VERSION: Final[int] = 2
 _TASKS_INDEX_FILENAME: Final[str] = "tasks.index.json"
 _RESERVED_GLOBAL_CLI_FLAGS: Final[frozenset[str]] = frozenset(
-    {"-h", "--help", "--json", "--cold", "--approve", "--host-dir", "--profile", "--profile-mem"}
+    {"-h", "--help", "--json", "--cold", "--approve", "--host-dir", "--profile", "--profile-mem", "-y", "--yes"}
 )
 _VALID_CLI_SCALAR_TYPE_NAMES: Final[frozenset[str]] = frozenset(
     {"str", "int", "float", "bool", "dict"}
@@ -104,6 +109,7 @@ _VALID_CLI_BOOL_CHOICE_LITERALS: Final[frozenset[str]] = (
 
 
 def classify_cli_bool_choices(choices: Optional[Sequence[str]]) -> tuple[bool, bool]:
+    """入choices->比對真假集->回雙bool元組"""
     if not choices:
         return (True, True)
     low = {c.strip().lower() for c in choices}
@@ -115,6 +121,7 @@ def _validate_cli_type_and_choices(
     choices: Optional[Sequence[str]],
     label: str,
 ) -> Optional[tuple[str, ...]]:
+    """入型別,choices->驗範圍->回元組/拋錯"""
     require_pure_str(type_name, f"{label}.type_name", non_empty=True)
     if type_name not in _VALID_CLI_TYPE_NAMES:
         raise ValueError(f"Unsupported {label}.type_name: {type_name!r}")
@@ -144,6 +151,7 @@ def _validate_cli_type_and_choices(
 
 
 def _validate_cli_token_seq(seq: Sequence[str], label: str) -> tuple[str, ...]:
+    """入序列->驗無空白控制碼->回元組/拋錯"""
     typed = require_typed_tuple(seq, str, label)
     for tok in typed:
         if not tok or tok != tok.strip() or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in tok):
@@ -152,6 +160,7 @@ def _validate_cli_token_seq(seq: Sequence[str], label: str) -> tuple[str, ...]:
 
 
 def _sanitize_json_default(raw_val: object) -> JsonValue:
+    """入預設值->轉JSON純量清單dict->回值"""
     if raw_val is None or isinstance(raw_val, (bool, int, float, str)):
         return raw_val
     if isinstance(raw_val, list):
@@ -164,6 +173,7 @@ def _sanitize_json_default(raw_val: object) -> JsonValue:
 
 
 def _iter_concrete_type_branches(tp: object) -> tuple[type[object], ...]:
+    """入標註->剝Annotated展Union->回元組"""
     origin = get_origin(tp)
     if origin is Annotated:
         return _iter_concrete_type_branches(get_args(tp)[0])
@@ -180,6 +190,7 @@ def _iter_concrete_type_branches(tp: object) -> tuple[type[object], ...]:
 
 
 def _unwrap_field_type_and_marker(raw_tp: object) -> tuple[object, Optional[Arg | Option], bool]:
+    """入型別->萃Arg/Option->回元組/拋錯"""
     cur = raw_tp
     marker: Optional[Arg | Option] = None
     is_opt = False
@@ -206,6 +217,7 @@ def _unwrap_field_type_and_marker(raw_tp: object) -> tuple[object, Optional[Arg 
 
 
 def _classify_choice_values(raw_vals: Sequence[object]) -> tuple[str, Optional[tuple[str, ...]]]:
+    """入枚舉->驗同質純量->回元組/拋錯"""
     if not raw_vals:
         raise ValueError("CLI Literal or Enum annotation cannot be empty")
     unwrapped = [v.value if isinstance(v, Enum) else v for v in raw_vals]
@@ -222,6 +234,7 @@ def _classify_choice_values(raw_vals: Sequence[object]) -> tuple[str, Optional[t
 
 
 def _extract_choices_and_type_name(tp: object) -> tuple[str, Optional[tuple[str, ...]], bool]:
+    """入Python型別標註 -> 剝除Annotated與Optional並解析Literal候選值、基礎純量或list容器型別名 -> 回(型別名, 候選元組, 是否選填)。"""
     while get_origin(tp) is Annotated:
         tp = get_args(tp)[0]
     origin = get_origin(tp)
@@ -263,6 +276,7 @@ def _extract_choices_and_type_name(tp: object) -> tuple[str, Optional[tuple[str,
 
 
 def _compute_field_default_json(fld: dataclasses.Field[object]) -> tuple[bool, JsonValue]:
+    """入dataclass欄位描述子 -> 提取靜態default或零參default_factory並編碼為純JSON值 -> 回(是否有預設值, JsonValue)。"""
     if fld.default is not dataclasses.MISSING:
         return (True, _sanitize_json_default(DataclassCodec.encode(fld.default)))
     if fld.default_factory is not dataclasses.MISSING:
@@ -273,7 +287,7 @@ def _compute_field_default_json(fld: dataclasses.Field[object]) -> tuple[bool, J
 
 @dataclass(frozen=True, slots=True)
 class CliArgSpec:
-    """Compiled static CLI positional argument contract stored in tasks.index.json."""
+    """單一CLI位置參數之不可變靜態規格（frozen/slots）；保證名稱合法且型別與候選集自洽。"""
 
     field: str
     name: str
@@ -284,6 +298,7 @@ class CliArgSpec:
     default: JsonValue = None
 
     def __post_init__(self) -> None:
+        """入self -> 驗欄位名、CLI語彙單元、純布林、JSON預設值與型別候選相容性並凍結元組 -> 回None或拋錯。"""
         require_pure_str(self.field, "CliArgSpec.field", non_empty=True)
         _ = _validate_cli_token_seq((self.name,), "CliArgSpec.name")
         require_pure_bool(self.required, "CliArgSpec.required")
@@ -295,9 +310,11 @@ class CliArgSpec:
 
     @property
     def is_variadic(self) -> bool:
+        """入self -> 判定參數型別是否為list可變長度序列（無I/O） -> 回bool。"""
         return self.type_name.startswith("list[")
 
     def to_json_dict(self) -> JsonObject:
+        """入self -> 序列化位置參數規格為純JSON字典供寫入tasks.index.json（無I/O） -> 回JsonObject。"""
         out: MutableJsonObject = {
             "field": self.field,
             "name": self.name,
@@ -312,6 +329,7 @@ class CliArgSpec:
 
     @classmethod
     def from_json_dict(cls, doc: Mapping[str, object]) -> CliArgSpec:
+        """入JSON映射 -> 嚴格驗證欄位型別與choices陣列並還原CliArgSpec實例 -> 回CliArgSpec或拋CODEC_VALIDATION_FAILED。"""
         raw_choices = doc.get("choices")
         choices: Optional[tuple[str, ...]] = None
         if raw_choices is not None:
@@ -331,7 +349,7 @@ class CliArgSpec:
 
 @dataclass(frozen=True, slots=True)
 class CliOptionSpec:
-    """Compiled static CLI named option contract stored in tasks.index.json."""
+    """單一CLI具名選項旗標之不可變靜態規格（frozen/slots）；保證長短旗標無衝突且布林預設合法。"""
 
     field: str
     long_name: str
@@ -344,6 +362,7 @@ class CliOptionSpec:
     summary: str = ""
 
     def __post_init__(self) -> None:
+        """入self -> 正規化長短旗標、攔截全域保留字衝突並驗證型別、預設值與分組名稱 -> 回None或拋錯。"""
         require_pure_str(self.field, "CliOptionSpec.field", non_empty=True)
         clean_long = _validate_cli_token_seq((self.long_name,), "CliOptionSpec.long_name")[0].lstrip("-")
         if not clean_long or "=" in clean_long:
@@ -371,9 +390,11 @@ class CliOptionSpec:
 
     @property
     def is_multi(self) -> bool:
+        """入self -> 判定此選項是否支援重複傳入累積為list序列（無I/O） -> 回bool。"""
         return self.type_name.startswith("list[")
 
     def to_json_dict(self) -> JsonObject:
+        """入self -> 序列化具名選項規格為純JSON字典供索引持久化（無I/O） -> 回JsonObject。"""
         return {
             "field": self.field,
             "long_name": self.long_name,
@@ -388,6 +409,7 @@ class CliOptionSpec:
 
     @classmethod
     def from_json_dict(cls, doc: Mapping[str, object]) -> CliOptionSpec:
+        """入JSON映射 -> 嚴格驗證長短旗標、型別與分組欄位並還原CliOptionSpec實例 -> 回CliOptionSpec或拋錯。"""
         raw_short = doc.get("short")
         raw_grp = doc.get("group")
         raw_choices = doc.get("choices")
@@ -409,18 +431,20 @@ class CliOptionSpec:
 
 @dataclass(frozen=True, slots=True)
 class CliSubscriptionSpec:
-    """Static event subscription entry serialized in tasks.index.json."""
+    """CLI索引內嵌之單一事件訂閱與負載過濾條件不可變規格（frozen/slots）。"""
 
     event_id: EventId
     payload_filter: Optional[Mapping[str, tuple[JsonPrimitive, ...]]] = None
 
     def __post_init__(self) -> None:
+        """入self -> 驗EventId實例並深度凍結正規化payload_filter映射與候選值元組 -> 回None或拋ValueError。"""
         if not isinstance(self.event_id, EventId):
             raise ValueError(f"CliSubscriptionSpec.event_id must be EventId, got {self.event_id!r}")
         if self.payload_filter is not None:
             object.__setattr__(self, "payload_filter", normalize_payload_filter(self.payload_filter))
 
     def to_json_dict(self) -> JsonObject:
+        """入self -> 將事件ID與選配負載過濾條件轉為純JSON字典（無I/O） -> 回JsonObject。"""
         filt_json: Optional[MutableJsonObject] = None
         if self.payload_filter is not None:
             filt_json = {k: list(vals) for k, vals in self.payload_filter.items()}
@@ -431,6 +455,7 @@ class CliSubscriptionSpec:
 
     @classmethod
     def from_json_dict(cls, doc: Mapping[str, object]) -> CliSubscriptionSpec:
+        """入JSON映射 -> 驗證event_id與字串陣列過濾器並建構CliSubscriptionSpec -> 回實例或拋錯。"""
         eid = EventId(require_pure_str(doc.get("event_id"), "subscription.event_id", non_empty=True))
         raw_f = doc.get("payload_filter")
         if raw_f is not None and not isinstance(raw_f, Mapping):
@@ -454,7 +479,7 @@ class CliSubscriptionSpec:
 
 @dataclass(frozen=True, slots=True)
 class IndexedTaskEntry:
-    """Complete static task entry inside tasks.index.json."""
+    """單一已編譯任務之零匯入路由、CLI參數選項、安全層級、並行鎖與排程訂閱完整不可變索引項（frozen/slots）。"""
 
     task_id: TaskId
     command_path: tuple[str, ...]
@@ -479,6 +504,7 @@ class IndexedTaskEntry:
     custom_exit_code: bool = False
 
     def __post_init__(self) -> None:
+        """入self -> 校驗TaskId、命令路徑、唯一參數選項旗標、可變參數尾端約束及安全並行枚舉 -> 回None或拋錯。"""
         if not isinstance(self.task_id, TaskId):
             raise ValueError(f"IndexedTaskEntry.task_id must be TaskId, got {self.task_id!r}")
         object.__setattr__(self, "command_path", _validate_cli_token_seq(self.command_path, "command_path"))
@@ -560,6 +586,7 @@ class IndexedTaskEntry:
         require_pure_bool(self.custom_exit_code, "custom_exit_code")
 
     def to_route_spec(self) -> TaskRouteSpec:
+        """入self -> 將靜態任務索引項轉換為執行期RuntimeDispatcher所需之TaskRouteSpec（無I/O） -> 回TaskRouteSpec。"""
         cli_spec: Optional[CliBindingSpec] = None
         if self.exposure == TaskExposure.CLI_AND_SDK:
             eff_cp = self.command_path if self.command_path else (self.task_id.module_id.value,)
@@ -589,6 +616,7 @@ class IndexedTaskEntry:
         )
 
     def to_json_dict(self) -> JsonObject:
+        """入self -> 將任務路由、參數選項與排程訂閱完整序列化為純JSON字典（無I/O） -> 回JsonObject。"""
         periodic_json: JsonValue = None
         if self.periodic is not None:
             periodic_json = {
@@ -623,6 +651,7 @@ class IndexedTaskEntry:
 
     @classmethod
     def from_json_dict(cls, doc: Mapping[str, object]) -> IndexedTaskEntry:
+        """入JSON映射 -> 驗證還原任務所有CLI與執行期元資料欄位為IndexedTaskEntry -> 回實例或拋CODEC_VALIDATION_FAILED。"""
         raw_cmd = doc.get("command_path", [])
         raw_al = doc.get("aliases", [])
         raw_pros = doc.get("usage_pros", [])
@@ -701,7 +730,7 @@ class IndexedTaskEntry:
 
 @dataclass(frozen=True, slots=True)
 class ModuleTasksIndex:
-    """Module-level tasks.index.json schema v2 container."""
+    """單一模組靜態CLI與路由索引根容器（frozen/slots）；保證模組內TaskId與暴露命令路徑無碰撞。"""
 
     module_id: ModuleId
     module_aliases: tuple[str, ...] = ()
@@ -710,6 +739,7 @@ class ModuleTasksIndex:
     schema_version: int = TASKS_INDEX_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
+        """入self -> 驗ModuleId、schema版號、模組別名不與保留字衝突及內部任務ID/命令路徑唯一性 -> 回None或拋錯。"""
         if not isinstance(self.module_id, ModuleId):
             raise ValueError(f"ModuleTasksIndex.module_id must be ModuleId, got {self.module_id!r}")
         object.__setattr__(self, "module_aliases", _validate_cli_token_seq(self.module_aliases, "module_aliases"))
@@ -750,9 +780,11 @@ class ModuleTasksIndex:
             )
 
     def to_route_specs(self) -> tuple[TaskRouteSpec, ...]:
+        """入self -> 批次將模組內所有IndexedTaskEntry轉為TaskRouteSpec元組（無I/O） -> 回TaskRouteSpec元組。"""
         return tuple(entry.to_route_spec() for entry in self.tasks)
 
     def to_json_dict(self) -> JsonObject:
+        """入self -> 序列化整份模組任務索引為可落盤之純JSON字典（無I/O） -> 回JsonObject。"""
         return {
             "schema_version": self.schema_version,
             "module_id": self.module_id.value,
@@ -763,6 +795,7 @@ class ModuleTasksIndex:
 
     @classmethod
     def from_json_dict(cls, doc: Mapping[str, object]) -> ModuleTasksIndex:
+        """入JSON映射 -> 校驗schema_version與任務陣列並還原ModuleTasksIndex，轉譯例外為YscbError -> 回實例或拋錯。"""
         try:
             ver = require_pure_int(doc.get("schema_version"), "schema_version", min_val=1)
             mid = ModuleId(require_pure_str(doc.get("module_id"), "module_id", non_empty=True))
@@ -804,6 +837,7 @@ _CLI_SCALAR_VO_TYPES: frozenset[type[object]] = frozenset(
 
 
 def _substitute_typevars(tp: object, subst: Mapping[object, object]) -> object:
+    """入泛型型別樹與TypeVar替換表 -> 遞迴展開Union/Annotated與泛型參數完成具體型別代換（無I/O） -> 回代換後型別物件。"""
     if not subst:
         return tp
     if isinstance(tp, TypeVar):
@@ -828,6 +862,7 @@ def _substitute_typevars(tp: object, subst: Mapping[object, object]) -> object:
 
 
 def _compile_input_dto_fields(input_type: object, task_id: TaskId) -> tuple[tuple[CliArgSpec, ...], tuple[CliOptionSpec, ...]]:
+    """入任務input_type與TaskId -> 解析泛型基底與dataclass欄位之Arg/Option標記編譯為位置與選項規格元組 -> 回(args, opts)或拋錯。"""
     cur_tp = input_type
     while get_origin(cur_tp) is Annotated:
         cur_tp = get_args(cur_tp)[0]
@@ -934,6 +969,7 @@ def _compile_input_dto_fields(input_type: object, task_id: TaskId) -> tuple[tupl
 
 
 def _compile_bound_task_entry(bound_task: BoundTask, *, is_root_default: bool = False) -> IndexedTaskEntry:
+    """入BoundTask與模組根預設旗標 -> 結合TaskMetadata與DTO欄位編譯產出單一IndexedTaskEntry -> 回IndexedTaskEntry。"""
     meta: TaskMetadata[object, object] = bound_task.metadata
     cli_spec = meta.cli
     args, opts = _compile_input_dto_fields(meta.input_type, meta.task_id) if cli_spec is not None else ((), ())
@@ -971,7 +1007,7 @@ def _compile_bound_task_entry(bound_task: BoundTask, *, is_root_default: bool = 
 
 
 def compile_tasks_index(module_source: type[Module] | Module | YscbModule) -> ModuleTasksIndex:
-    """Compile a declarative Module class/instance or YscbModule into a static ModuleTasksIndex."""
+    """入宣告式Module類別/實例或YscbModule -> 提取模組別名、任務表與根預設任務編譯為靜態ModuleTasksIndex -> 回ModuleTasksIndex。"""
     if isinstance(module_source, type) and issubclass(module_source, Module):
         mod_inst = module_source()
         ymod = mod_inst.to_yscb_module()
@@ -1008,24 +1044,162 @@ def compile_tasks_index(module_source: type[Module] | Module | YscbModule) -> Mo
 
 
 class WorkspaceTasksIndexCache:
-    """Zero-import loader and (.cache/tasks.index.json) fingerprint aggregator for installed module indices."""
+    """以(mtime_ns, size)雙重指紋快取並增量合併工作區.modules各模組tasks.index.json與內建索引之載入器。"""
 
     def __init__(
         self,
         yscb_root: HostPath,
         *,
         builtin_indices: Sequence[ModuleTasksIndex] = (),
+        host_dir: Optional[HostPath] = None,
     ) -> None:
+        """入yscb_root、內建索引序列與選配host_dir -> 驗HostPath與索引型別保存快取查詢根 -> 回None或拋TypeError。"""
         if not isinstance(yscb_root, HostPath):
             raise TypeError(f"yscb_root must be HostPath, got {type(yscb_root).__name__}")
+        if host_dir is not None and not isinstance(host_dir, HostPath):
+            raise TypeError(f"host_dir must be HostPath or None, got {type(host_dir).__name__}")
         self._yscb_root = yscb_root
+        self._host_dir = host_dir
         self._builtins = require_typed_tuple(builtin_indices, ModuleTasksIndex, "builtin_indices")
 
-    def _scan_disk_fingerprints(self) -> dict[str, tuple[HostPath, int, int]]:
+    def _resolve_installed_module_filter(self) -> tuple[Optional[frozenset[str]], Optional[list[int]]]:
+        """入self -> 無連結探測宿主yscb.config.json解析installed_modules白名單與組態檔stat指紋 -> 回(白名單或None, 指紋或None)。"""
+        cands: list[Path] = []
+        if self._host_dir is not None:
+            cands.append(self._host_dir.path)
+        cur_p = self._yscb_root.path
+        for _ in range(64):
+            if is_symlink_or_reparse(str(cur_p)):
+                break
+            if cur_p not in cands:
+                cands.append(cur_p)
+            if cur_p.parent == cur_p:
+                break
+            cur_p = cur_p.parent
+        for cand_p in cands:
+            if has_symlink_raw_path(str(cand_p)) or is_symlink_or_reparse(str(cand_p)):
+                continue
+            cand_hp = HostPath(cand_p)
+            cfg_hp = try_resolve_contained_subpath(cand_hp, "yscb.config.json")
+            if cfg_hp is not None and not is_symlink_or_reparse(str(cfg_hp)):
+                try:
+                    st = os.lstat(str(cfg_hp))
+                except OSError:
+                    st = None
+                if st is not None and stat.S_ISREG(st.st_mode):
+                    is_direct_host = (
+                        (self._host_dir is not None and cand_p == self._host_dir.path)
+                        or cand_p == self._yscb_root.path
+                        or (self._yscb_root.path.name == ".yscb" and cand_p == self._yscb_root.path.parent)
+                    )
+                    doc = read_json_dict(cfg_hp)
+                    if not isinstance(doc, Mapping):
+                        if is_direct_host:
+                            return (frozenset({CORE_MODULE_ID.value}), [int(st.st_mtime_ns), int(st.st_size), -1, -1])
+                    else:
+                        lcfg_hp = try_resolve_contained_subpath(cand_hp, "yscb.config.local.json")
+                        lst: Optional[os.stat_result] = None
+                        ldoc: Optional[Mapping[str, object]] = None
+                        if lcfg_hp is not None and os.path.lexists(str(lcfg_hp)):
+                            if is_symlink_or_reparse(str(lcfg_hp)):
+                                if is_direct_host:
+                                    return (frozenset({CORE_MODULE_ID.value}), [int(st.st_mtime_ns), int(st.st_size), -2, -2])
+                                continue
+                            try:
+                                cand_lst = os.lstat(str(lcfg_hp))
+                                if stat.S_ISREG(cand_lst.st_mode):
+                                    lst = cand_lst
+                                    ldoc = read_json_dict(lcfg_hp)
+                                    if not isinstance(ldoc, Mapping):
+                                        if is_direct_host:
+                                            return (
+                                                frozenset({CORE_MODULE_ID.value}),
+                                                [int(st.st_mtime_ns), int(st.st_size), int(cand_lst.st_mtime_ns), int(cand_lst.st_size)],
+                                            )
+                                        continue
+                            except OSError:
+                                lst = None
+                        raw_rel = (
+                            str(ldoc["yscb_root"]).strip()
+                            if (isinstance(ldoc, Mapping) and type(ldoc.get("yscb_root")) is str and str(ldoc["yscb_root"]).strip())
+                            else (str(doc.get("yscb_root", ".yscb")).strip() if type(doc.get("yscb_root", ".yscb")) is str else ".yscb")
+                        )
+                        resolved_yr: Optional[HostPath] = None
+                        root_cand = Path(raw_rel)
+                        if (root_cand.drive or root_cand.anchor) and not root_cand.is_absolute():
+                            resolved_yr = None
+                        elif root_cand.is_absolute():
+                            if (
+                                ".." not in root_cand.parts
+                                and not has_symlink_raw_path(str(root_cand))
+                                and not is_symlink_or_reparse(str(root_cand))
+                            ):
+                                try:
+                                    resolved_yr = HostPath(root_cand)
+                                except (OSError, ValueError):
+                                    resolved_yr = None
+                        else:
+                            norm_rel = raw_rel.replace("\\", "/").strip()
+                            raw_segs = [seg for seg in norm_rel.split("/") if seg and seg != "."]
+                            if ".." in norm_rel.split("/"):
+                                resolved_yr = None
+                            elif not raw_segs:
+                                resolved_yr = cand_hp
+                            else:
+                                cand_raw = cand_p.joinpath(*raw_segs)
+                                if not has_symlink_raw_path(str(cand_raw)) and not is_symlink_or_reparse(str(cand_raw)):
+                                    try:
+                                        resolved_yr = HostPath(cand_raw)
+                                    except (OSError, ValueError):
+                                        resolved_yr = None
+                        if resolved_yr is not None and resolved_yr == self._yscb_root:
+                            fp_vals = [
+                                int(st.st_mtime_ns),
+                                int(st.st_size),
+                                int(lst.st_mtime_ns) if lst is not None else -1,
+                                int(lst.st_size) if lst is not None else -1,
+                            ]
+                            raw_im = doc.get("installed_modules")
+                            if isinstance(raw_im, Mapping):
+                                allowed = frozenset(
+                                    {str(k) for k, v in raw_im.items() if type(k) is str and isinstance(v, Mapping)}
+                                    | {CORE_MODULE_ID.value}
+                                )
+                                return (allowed, fp_vals)
+                            return (frozenset({CORE_MODULE_ID.value}), fp_vals)
+        return (None, None)
+
+    def _has_valid_module_manifest(self, mod_name: str) -> bool:
+        """入模組目錄名 -> 對非core模組無連結讀取manifest.json核對id欄位與目錄名一致 -> 合法回True，否則回False。"""
+        if mod_name == CORE_MODULE_ID.value:
+            return True
+        mf_hp = try_resolve_contained_subpath(self._yscb_root, MODULES_DIRNAME, mod_name, "manifest.json")
+        if mf_hp is None or is_symlink_or_reparse(str(mf_hp)):
+            return False
+        try:
+            raw_mf = read_nofollow_regular_bytes(str(mf_hp), max_bytes=MAX_JSON_FILE_BYTES)
+        except OSError:
+            return False
+        if raw_mf is None:
+            return False
+        try:
+            mf_doc = strict_parse_json_object(raw_mf.decode("utf-8"))
+            raw_id = mf_doc.get("id")
+            raw_ver = mf_doc.get("version")
+            raw_desc = mf_doc.get("description")
+            if type(raw_id) is not str or raw_id != mod_name or type(raw_ver) is not str or type(raw_desc) is not str:
+                return False
+            _ = SemVer4.parse(raw_ver)
+        except (UnicodeDecodeError, ValueError, YscbError):
+            return False
+        return True
+
+    def _scan_disk_fingerprints(self) -> dict[str, tuple[HostPath, list[int]]]:
+        """入self -> 無連結掃描.modules各子目錄之tasks.index.json與manifest.json擷取4維stat指紋 -> 回指紋字典。"""
         mods_hp = try_resolve_contained_subpath(self._yscb_root, MODULES_DIRNAME)
         if mods_hp is None or not os.path.isdir(str(mods_hp)) or is_symlink_or_reparse(str(mods_hp)):
             return {}
-        found: dict[str, tuple[HostPath, int, int]] = {}
+        found: dict[str, tuple[HostPath, list[int]]] = {}
         try:
             with os.scandir(str(mods_hp)) as it:
                 entries = sorted(it, key=lambda e: e.name)
@@ -1048,25 +1222,39 @@ class WorkspaceTasksIndexCache:
             except OSError:
                 continue
             if stat.S_ISREG(st.st_mode):
-                found[ent.name] = (idx_hp, int(st.st_mtime_ns), int(st.st_size))
+                mf_mt = -1
+                mf_sz = -1
+                mf_hp = try_resolve_contained_subpath(mods_hp, ent.name, "manifest.json")
+                if mf_hp is not None and not is_symlink_or_reparse(str(mf_hp)):
+                    try:
+                        mf_st = os.lstat(str(mf_hp))
+                        if stat.S_ISREG(mf_st.st_mode):
+                            mf_mt = int(mf_st.st_mtime_ns)
+                            mf_sz = int(mf_st.st_size)
+                    except OSError:
+                        pass
+                found[ent.name] = (idx_hp, [int(st.st_mtime_ns), int(st.st_size), mf_mt, mf_sz])
         return found
 
     def load_all(self, *, force_rebuild: bool = False) -> tuple[ModuleTasksIndex, ...]:
-        """Load aggregated ModuleTasksIndex entries using (mtime_ns, size) fingerprint caching."""
+        """入force_rebuild旗標 -> 比對快取指紋與宿主白名單，命中直回快取，失配則重讀驗證各模組索引並原子回寫快取 -> 回ModuleTasksIndex元組。"""
         require_pure_bool(force_rebuild, "force_rebuild")
+        allowed_mods, host_cfg_stat = self._resolve_installed_module_filter()
         disk_fps = self._scan_disk_fingerprints()
         expected_fp_doc: MutableJsonObject = {
-            mod_name: [mtime_ns, size]
-            for mod_name, (_hp, mtime_ns, size) in sorted(disk_fps.items())
+            mod_name: fp_vec
+            for mod_name, (_hp, fp_vec) in sorted(disk_fps.items())
         }
         cache_hp = try_resolve_contained_subpath(self._yscb_root, ".cache", _TASKS_INDEX_FILENAME)
 
+        # Why: 同時比對各模組索引檔、manifest 與宿主組態檔之 (mtime_ns, size) 指紋，確保卸載或升降級後零殘留過期路由。
         if not force_rebuild and cache_hp is not None:
             cached = read_json_dict(cache_hp)
             if (
                 cached is not None
                 and cached.get("schema_version") == TASKS_INDEX_SCHEMA_VERSION
                 and cached.get("fingerprints") == expected_fp_doc
+                and cached.get("host_config_fingerprint") == host_cfg_stat
                 and isinstance(cached.get("modules"), list)
             ):
                 try:
@@ -1095,7 +1283,13 @@ class WorkspaceTasksIndexCache:
         rebuilt_disk: list[ModuleTasksIndex] = []
         skipped_disk: list[str] = []
         for mod_name in sorted(disk_fps):
-            idx_hp, _mt, _sz = disk_fps[mod_name]
+            if allowed_mods is not None and mod_name not in allowed_mods:
+                skipped_disk.append(mod_name)
+                continue
+            if not self._has_valid_module_manifest(mod_name):
+                skipped_disk.append(mod_name)
+                continue
+            idx_hp, _fp_vec = disk_fps[mod_name]
             try:
                 raw_bytes = read_nofollow_regular_bytes(str(idx_hp), max_bytes=MAX_JSON_FILE_BYTES)
             except OSError:
@@ -1122,6 +1316,7 @@ class WorkspaceTasksIndexCache:
                     {
                         "schema_version": TASKS_INDEX_SCHEMA_VERSION,
                         "fingerprints": expected_fp_doc,
+                        "host_config_fingerprint": host_cfg_stat,
                         "skipped_modules": skipped_disk,
                         "modules": [m.to_json_dict() for m in rebuilt_disk],
                     },
@@ -1132,6 +1327,7 @@ class WorkspaceTasksIndexCache:
         return self._merge_with_builtins(rebuilt_disk)
 
     def _merge_with_builtins(self, disk_indices: Sequence[ModuleTasksIndex]) -> tuple[ModuleTasksIndex, ...]:
+        """入磁碟載入之ModuleTasksIndex序列 -> 以內建索引優先、磁碟非重複模組按ID補齊合併 -> 回ModuleTasksIndex元組。"""
         by_id: dict[ModuleId, ModuleTasksIndex] = {b.module_id: b for b in self._builtins}
         for d_idx in disk_indices:
             if d_idx.module_id not in by_id:

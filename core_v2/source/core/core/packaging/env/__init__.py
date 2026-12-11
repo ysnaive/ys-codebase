@@ -1,4 +1,7 @@
-"""Domain 4.1: Immutable content-hashed virtual environment pool, health probes, and rollback-friendly GC."""
+"""職責：匯出環境池、探針、GC與租約鎖門面，不含安裝調度。
+信任：參數由子模組HostPath與EnvSpec驗證。
+不變量：載入零I/O無可變態，同步委派FileLock。
+"""
 
 from core.packaging.env.gc import EnvGarbageCollector
 from core.packaging.env.pool import (

@@ -1,5 +1,17 @@
-"""Domain 1: Foundation primitives, errors, strict codec, JSON Schema, observability, locale, and OS process supervision."""
+"""基礎底座域（`core.foundation`）統一公開門面，匯聚不可變領域值物件、結構化錯誤階層、強型別編解碼器、JSON Schema 導出器、協作取消與日誌輪替、階層式效能剖析器，以及跨平台受管進程原語。
 
+職責邊界：
+- 負責：以純靜態顯式匯入與排序 `__all__` 暴露基礎底座域跨功能域共用契約，維持與活規格 `foundation.md` 之 1:1 AST 對齊。
+- 不負責：不包含任何執行期組態讀取、檔案系統 I/O、全域可變單例或延遲反射載入（禁止 `__getattr__` 或萬用字元匯入），且嚴禁反向匯入 `filesystem`、`metadata`、`packaging`、`execution`、`surface` 等上層功能域。
+
+信任等級：
+- 本門面僅執行編譯期／匯入期符號轉發；外部不可信原始輸入（CLI 字串、環境變數映射、JSON 訊框、作業系統路徑）必須經由本套件匯出之建構正規化值物件或 `strict_parse_json_object` / `DataclassCodec.decode` / `require_pure_*` 邊界守衛轉化後，方可進入內核受信任強型別區。
+
+並發與跨平台不變量：
+- 匯入過程為純函數式零副作用，支援多執行緒同時匯入且不持有模組層級鎖；跨平台差異（`IS_WINDOWS`、POSIX 系統符號連結與 Windows Reparse Tag）均封裝於各子模組具名常數與純函式中。
+"""
+
+# 匯入強型別編解碼器、JSON Schema 導出器與機密欄位標記輔助原語
 from core.foundation.codec import (
     SECRET_FIELD_METADATA_KEY,
     DataclassCodec,
@@ -8,6 +20,7 @@ from core.foundation.codec import (
     resolve_dataclass_init_hints,
     secret_field,
 )
+# 匯入結構化錯誤碼、診斷負載值物件、例外階層與 UTF-8 消毒工具
 from core.foundation.errors import (
     CallCycleError,
     ErrorCode,
@@ -19,6 +32,7 @@ from core.foundation.errors import (
     safe_exception_summary,
     sanitize_utf8_text,
 )
+# 匯入協作取消權杖、截止時間守衛、結構化日誌輪替與多語系查表原語
 from core.foundation.observability import (
     MAX_LOCALE_INTERPOLATION_DEPTH,
     MAX_TIMEOUT_MS,
@@ -33,9 +47,8 @@ from core.foundation.observability import (
     clamp_positive_sec,
     guard_standard_streams,
     ms_to_safe_sec,
-    require_non_negative_sec,
-    validate_non_negative_sec,
 )
+# 匯入不可變領域值物件、環境變數白名單、嚴格 JSON 校驗與線性時間 Glob 匹配器
 from core.foundation.primitives import (
     FORCE_FLIGHT_LOGS_ENV_KEY,
     HOST_DIR_ENV_KEY,
@@ -72,12 +85,15 @@ from core.foundation.primitives import (
     VersionConstraint,
     clamp_wait_sec,
     clone_strict_json_object,
+    compile_posix_glob_matcher,
     decrement_ref_count,
     extract_toolchain_env,
     invoke_observer_safely,
+    is_allowed_posix_root_symlink,
     is_disallowed_reparse_tag,
     is_valid_relative_segment,
     is_valid_type_annotation,
+    normalize_posix_root_alias,
     require_non_none,
     require_pure_bool,
     require_pure_int,
@@ -88,10 +104,10 @@ from core.foundation.primitives import (
     safe_realpath,
     strict_parse_json_object,
     validate_json_primitive,
-    validate_min_sec,
     validate_relative_segment,
     validate_wire_json_object,
 )
+# 匯入跨平台進程樹監管、分離式守護進程啟動與主執行緒訊號喚醒原語
 from core.foundation.proc import (
     ManagedProcessTree,
     SignalWakeupGuard,
@@ -103,6 +119,7 @@ from core.foundation.proc import (
     read_public_env_value,
     spawn_detached,
 )
+# 匯入階層式效能剖析器、記憶體追蹤守衛、敏感參數脫敏與飛行日誌路由器
 from core.foundation.profiler import (
     DaemonLogRecord,
     DailyEventRecord,
@@ -123,6 +140,7 @@ from core.foundation.profiler import (
     render_profiler_tree,
 )
 
+# 顯式列舉基礎底座域公開匯出清冊，供靜態型別檢查與活規格雙向對齊校驗
 __all__ = (
     "CallCycleError",
     "CancellationToken",
@@ -193,6 +211,7 @@ __all__ = (
     "clamp_positive_sec",
     "clamp_wait_sec",
     "clone_strict_json_object",
+    "compile_posix_glob_matcher",
     "decode_profiler_snapshot",
     "decrement_ref_count",
     "extract_toolchain_env",
@@ -200,6 +219,7 @@ __all__ = (
     "guard_standard_streams",
     "infer_sequence_element_dataclass",
     "invoke_observer_safely",
+    "is_allowed_posix_root_symlink",
     "is_disallowed_reparse_tag",
     "is_fatal_error_code",
     "is_process_alive",
@@ -208,13 +228,13 @@ __all__ = (
     "is_valid_relative_segment",
     "is_valid_type_annotation",
     "ms_to_safe_sec",
+    "normalize_posix_root_alias",
     "read_flight_log_env",
     "read_process_rss_kb",
     "read_public_env_value",
     "redact_cli_args",
     "redact_sensitive_value",
     "render_profiler_tree",
-    "require_non_negative_sec",
     "require_non_none",
     "require_pure_bool",
     "require_pure_int",
@@ -230,8 +250,6 @@ __all__ = (
     "spawn_detached",
     "strict_parse_json_object",
     "validate_json_primitive",
-    "validate_min_sec",
-    "validate_non_negative_sec",
     "validate_relative_segment",
     "validate_wire_json_object",
 )

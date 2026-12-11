@@ -1,11 +1,18 @@
-"""Runtime module service bundle, isolated default fallbacks, and workspace-backed service factory."""
+"""職責邊界：組裝對稱ModuleRuntimeServices與局部追蹤上下文；不管排程與鎖協調。
+信任等級：磁碟樹、語系、URI與日誌屬不可信含敏輸入，拒連結護保留徑並遮機密。
+並發不變量：單例與快取各持鎖，表面簽章剔二十毫秒內變動並拒連結與重解析點。
+"""
 
 from __future__ import annotations
+
+from abc import ABC, abstractmethod
 
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import time
+import stat
 import inspect
 import os
 import threading
@@ -20,6 +27,7 @@ from core.filesystem.fs import (
 )
 from core.filesystem.space import HashPolicy, SpaceRegistry, SpaceSpec
 from core.filesystem.vfs import (
+    AccessPolicy,
     MemoryVfsProvider,
     MountRule,
     PhysicalDirectoryProvider,
@@ -38,6 +46,7 @@ from core.foundation import (
     FlightLogRouter,
     HostPath,
     JsonObject,
+    MutableJsonObject,
     LocaleCatalog,
     LogLevel,
     LogRecord,
@@ -76,7 +85,7 @@ from core.metadata.contributes import (
 )
 
 HOST_DIALECT_ENV_KEY: Final[str] = "_YSCB_HOST_DIALECT"
-_RESERVED_NON_MODULE_IDS: Final[frozenset[str]] = frozenset({"locks", "wheels", "daemon", "project"})
+_RESERVED_NON_MODULE_IDS: Final[frozenset[str]] = frozenset({"locks", "wheels", "daemon", "project", "logs"})
 _MEM_RW_CAPS: Final[VfsCapabilities] = (
     VfsCapabilities.READABLE | VfsCapabilities.WRITABLE | VfsCapabilities.ENUMERABLE
 )
@@ -91,53 +100,69 @@ _LOCAL_STORAGE_CAPS: Final[VfsCapabilities] = (
 
 
 class _HostDialectRegistry:
+    """宿主方言註冊表；_LOCK護惰性單例字典。"""
     _LOCK: ClassVar[threading.RLock] = threading.RLock()
-    _DIALECTS: ClassVar[dict[str, str]] = {}
+    _INSTANCE: ClassVar[Optional[_HostDialectRegistry]] = None
+
+    def __init__(self) -> None:
+        """無參->建空方言字典->建構"""
+        self.dialects: dict[str, str] = {}
+
+    @classmethod
+    def _store(cls) -> _HostDialectRegistry:
+        """無參->持鎖惰性建取單例->回註冊表"""
+        if cls._INSTANCE is None:
+            cls._INSTANCE = cls()
+        return cls._INSTANCE
 
     @classmethod
     def bind(cls, yscb_root: HostPath, dialect: Optional[str]) -> None:
+        """入倉根與方言->持_LOCK淨化寫或刪->回None"""
         key = yscb_root.comparison_key
         clean = dialect.strip() if isinstance(dialect, str) and dialect.strip() else None
         with cls._LOCK:
+            dialects = cls._store().dialects
             if clean is None:
-                cls._DIALECTS.pop(key, None)
+                dialects.pop(key, None)
             else:
-                cls._DIALECTS[key] = clean
+                dialects[key] = clean
 
     @classmethod
     def unbind(cls, yscb_root: HostPath) -> None:
+        """入倉根->持_LOCK刪方言->回None"""
         with cls._LOCK:
-            cls._DIALECTS.pop(yscb_root.comparison_key, None)
+            cls._store().dialects.pop(yscb_root.comparison_key, None)
 
     @classmethod
     def resolve(cls, yscb_root: HostPath) -> Optional[str]:
+        """入倉根->持_LOCK查顯式方言->回字串或None"""
         with cls._LOCK:
-            return cls._DIALECTS.get(yscb_root.comparison_key)
+            return cls._store().dialects.get(yscb_root.comparison_key)
 
 
 def register_workspace_host_dialect(yscb_root: HostPath, dialect: Optional[str]) -> None:
-    """Internal runtime hook recording the detected AI host dialect for a workspace."""
+    """入倉根與方言->委派綁宿主方言->回None"""
     _HostDialectRegistry.bind(yscb_root, dialect)
 
 
 def unregister_workspace_host_dialect(yscb_root: HostPath) -> None:
-    """Internal runtime hook clearing the recorded host dialect for a workspace."""
+    """入倉根->委派清宿主方言->回None"""
     _HostDialectRegistry.unbind(yscb_root)
 
 
 def resolve_explicit_workspace_host_dialect(yscb_root: HostPath) -> Optional[str]:
-    """Internal runtime hook retrieving only explicitly bound workspace host dialect, if any."""
+    """入倉根->查顯式宿主方言->回字串或None"""
     return _HostDialectRegistry.resolve(yscb_root)
 
 
 def resolve_workspace_host_dialect(yscb_root: HostPath) -> Optional[str]:
-    """Internal runtime hook retrieving any recorded AI host dialect for a workspace."""
+    """入倉根->回顯式方言或冷偵測->回字串或None"""
     return _HostDialectRegistry.resolve(yscb_root) or lookup_cold_workspace_dialect(yscb_root)
 
 
 @dataclass(frozen=True, slots=True)
 class InvocationCorrelationContext:
-    """Per-invocation correlation metadata and active profiler bound to thread-local runtime state."""
+    """追蹤關聯，凍結slots載trace_id與Profiler。"""
 
     trace_id: str = ""
     task_id: str = ""
@@ -147,21 +172,34 @@ class InvocationCorrelationContext:
     flight_log_router: Optional[FlightLogRouter] = None
 
 
+@dataclass(frozen=True, slots=True)
+class _ActiveServicesEntry:
+    """局部服務項，凍結slots載倉根與載入器。"""
+    workspace_root: HostPath
+    module_id: ModuleId
+    loader: Callable[[], ModuleRuntimeServices]
+
+
 class _ActiveServicesTls(threading.local):
+    """執行緒局部儲存子類，隔離四組狀態棧。"""
     def __init__(self) -> None:
+        """無參->初化父類建四空棧->建構"""
         super().__init__()
-        self.stack: list[ModuleRuntimeServices] = []
+        self.stack: list[_ActiveServicesEntry] = []
         self.invocations: list[tuple[Optional[ModuleId], Optional[str]]] = []
         self.step_env_locales: list[Optional[str]] = []
         self.correlations: list[InvocationCorrelationContext] = []
 
 
+# Why: 以惰性雙檢鎖單例封裝 threading.local，嚴守 Gate 0 禁止類別級可變屬性實例化規範。
 class _ActiveServicesHolder:
+    """局部儲存持有者；_LOCK雙檢惰性建守規範。"""
     _TLS: ClassVar[Optional[_ActiveServicesTls]] = None
     _LOCK: ClassVar[threading.Lock] = threading.Lock()
 
     @classmethod
     def _tls(cls) -> _ActiveServicesTls:
+        """無參->雙檢鎖惰性建實例->回局部實例"""
         if cls._TLS is None:
             with cls._LOCK:
                 if cls._TLS is None:
@@ -170,22 +208,27 @@ class _ActiveServicesHolder:
 
     @classmethod
     def invocations(cls) -> list[tuple[Optional[ModuleId], Optional[str]]]:
+        """無參->取呼叫模組與樹碼棧->回list"""
         return cls._tls().invocations
 
     @classmethod
-    def stack(cls) -> list[ModuleRuntimeServices]:
+    def stack(cls) -> list[_ActiveServicesEntry]:
+        """無參->取活躍服務棧->回list"""
         return cls._tls().stack
 
     @classmethod
     def step_env_locales(cls) -> list[Optional[str]]:
+        """無參->取語系覆寫棧->回list"""
         return cls._tls().step_env_locales
 
     @classmethod
     def correlations(cls) -> list[InvocationCorrelationContext]:
+        """無參->取追蹤關聯棧->回list"""
         return cls._tls().correlations
 
 
 def _capture_proxy_caller() -> Optional[str]:
+    """無參->回溯兩幀擷檔名行號釋幀->回字串或None"""
     cur = inspect.currentframe()
     frame: Optional[types.FrameType] = None
     try:
@@ -202,7 +245,7 @@ def _capture_proxy_caller() -> Optional[str]:
 
 
 class _ActiveBoundProfiler:
-    """Forwarding Profiler delegating to the active thread-local invocation Profiler or NullProfiler."""
+    """無狀態Profiler代理，空slots轉發實例。"""
 
     __slots__ = ()
 
@@ -213,6 +256,7 @@ class _ActiveBoundProfiler:
         *,
         caller: Optional[str] = None,
     ) -> AbstractContextManager[None]:
+        """入選配路徑、名稱與caller -> 解析當前執行緒Profiler並補齊呼叫端位置開啟絕對量測區間 -> 回ContextManager。"""
         target = resolve_active_profiler()
         if isinstance(target, NullProfiler):
             return target.scope(path, name, caller=caller)
@@ -226,6 +270,7 @@ class _ActiveBoundProfiler:
         *,
         caller: Optional[str] = None,
     ) -> AbstractContextManager[None]:
+        """入相對路徑、名稱與caller -> 解析當前執行緒Profiler並補齊呼叫端位置開啟相對量測區間 -> 回ContextManager。"""
         target = resolve_active_profiler()
         if isinstance(target, NullProfiler):
             return target.scope_relative(path, name, caller=caller)
@@ -238,64 +283,87 @@ class _ActiveBoundProfiler:
         *,
         mount_path: Optional[str] = None,
     ) -> None:
+        """入子樹快照與選配掛載路徑 -> 轉發合併至當前執行緒活躍Profiler -> 回None。"""
         resolve_active_profiler().merge_subtree(subtree, mount_path=mount_path)
 
     def snapshot(self) -> ProfilerNodeSnapshot:
+        """入self -> 擷取當前執行緒活躍Profiler之完整剖析樹快照 -> 回ProfilerNodeSnapshot。"""
         return resolve_active_profiler().snapshot()
 
     def current_span_path(self) -> str:
+        """入self -> 查詢當前執行緒活躍Profiler所在區間路徑字串 -> 回str。"""
         return resolve_active_profiler().current_span_path()
 
 
 def unwrap_active_profiler(profiler: Profiler) -> Profiler:
-    """Return the active thread-local Profiler when given a forwarding proxy, else the explicit Profiler."""
+    """入Profiler實例 -> 若為_ActiveBoundProfiler代理則解包為當前執行緒實體Profiler，否則原樣回傳 -> 回Profiler。"""
     if isinstance(profiler, _ActiveBoundProfiler):
         return resolve_active_profiler()
     return profiler
 
 
-class _NullStructuredLogger:
-    """Side-effect-free StructuredLogger used by isolated default/in-memory module environments."""
+class _StructuredLoggerBase(ABC):
+    """提供StructuredLogger共用名稱/參數校驗與四級便捷轉發方法之內部基類。"""
 
     __slots__ = ("_name",)
 
     def __init__(self, name: str) -> None:
+        """入非空logger名稱 -> 驗純str保存名稱（零I/O） -> 回None或拋ValueError。"""
         self._name = require_pure_str(name, "logger name", non_empty=True)
 
-    def log(self, level: LogLevel, message: str, *, fields: Optional[JsonObject] = None) -> None:
+    @staticmethod
+    def _validate_log_inputs(level: LogLevel, message: str, fields: Optional[JsonObject]) -> MutableJsonObject:
+        """入等級、訊息與選配欄位 -> 驗證LogLevel、純str與嚴格JSON欄位深拷貝（零I/O） -> 回乾淨dict或拋錯。"""
         if not isinstance(level, LogLevel):
             raise ValueError(f"StructuredLogger.log level must be LogLevel, got {level!r}")
         require_pure_str(message, "StructuredLogger.log message")
-        if fields is not None:
-            _ = clone_strict_json_object(fields, label="StructuredLogger.log fields")
+        return clone_strict_json_object(fields, label="StructuredLogger.log fields") if fields is not None else {}
+
+    @abstractmethod
+    def log(self, level: LogLevel, message: str, *, fields: Optional[JsonObject] = None) -> None:
+        """入LogLevel、訊息與選配fields -> 由子類別實作驗證或落盤 -> 回None或拋錯。"""
+        raise NotImplementedError
 
     def debug(self, message: str, *, fields: Optional[JsonObject] = None) -> None:
+        """入訊息與選配fields -> 委派self.log記錄DEBUG等級日誌 -> 回None或拋錯。"""
         self.log(LogLevel.DEBUG, message, fields=fields)
 
     def info(self, message: str, *, fields: Optional[JsonObject] = None) -> None:
+        """入訊息與選配fields -> 委派self.log記錄INFO等級日誌 -> 回None或拋錯。"""
         self.log(LogLevel.INFO, message, fields=fields)
 
     def warning(self, message: str, *, fields: Optional[JsonObject] = None) -> None:
+        """入訊息與選配fields -> 委派self.log記錄WARNING等級日誌 -> 回None或拋錯。"""
         self.log(LogLevel.WARNING, message, fields=fields)
 
     def error(self, message: str, *, fields: Optional[JsonObject] = None) -> None:
+        """入訊息與選配fields -> 委派self.log記錄ERROR等級日誌 -> 回None或拋錯。"""
         self.log(LogLevel.ERROR, message, fields=fields)
 
 
-class _RotatorStructuredLogger:
-    """Workspace-backed StructuredLogger writing bounded JSONL records via LogRotator."""
+class _NullStructuredLogger(_StructuredLoggerBase):
+    """無副作用記憶體驗證日誌器；僅校驗LogLevel、純字串訊息與JSON欄位而不落盤。"""
 
-    __slots__ = ("_name", "_rotator")
+    __slots__ = ()
+
+    def log(self, level: LogLevel, message: str, *, fields: Optional[JsonObject] = None) -> None:
+        """入LogLevel、訊息與選配fields -> 驗型別與純JSON結構後直接丟棄（零I/O） -> 回None或拋ValueError。"""
+        _ = self._validate_log_inputs(level, message, fields)
+
+
+class _RotatorStructuredLogger(_StructuredLoggerBase):
+    """綁定LogRotator之工作區結構化JSONL日誌器；自動遮罩機密欄位並注入trace_id與task_id。"""
+
+    __slots__ = ("_rotator",)
 
     def __init__(self, name: str, log_path: HostPath) -> None:
-        self._name = require_pure_str(name, "logger name", non_empty=True)
+        """入非空名稱與log_path -> 驗純str並建立限額輪替LogRotator -> 回None或拋錯。"""
+        super().__init__(name)
         self._rotator = LogRotator(log_path, max_bytes=524288, max_history_files=3)
 
     def log(self, level: LogLevel, message: str, *, fields: Optional[JsonObject] = None) -> None:
-        if not isinstance(level, LogLevel):
-            raise ValueError(f"StructuredLogger.log level must be LogLevel, got {level!r}")
-        require_pure_str(message, "StructuredLogger.log message")
-        clean_fields = clone_strict_json_object(fields, label="StructuredLogger.log fields") if fields is not None else {}
+        """入LogLevel、訊息與選配fields -> 遮罩機密、合併TLS追蹤上下文並經LogRotator寫入JSONL -> 回None或拋錯。"""
+        clean_fields = self._validate_log_inputs(level, message, fields)
         redacted_fields_raw = redact_sensitive_value(clean_fields)
         redacted_fields: JsonObject = redacted_fields_raw if isinstance(redacted_fields_raw, Mapping) else {}
         redacted_msg_raw = redact_sensitive_value(message)
@@ -345,20 +413,11 @@ class _RotatorStructuredLogger:
                     )
                 )
 
-    def debug(self, message: str, *, fields: Optional[JsonObject] = None) -> None:
-        self.log(LogLevel.DEBUG, message, fields=fields)
 
-    def info(self, message: str, *, fields: Optional[JsonObject] = None) -> None:
-        self.log(LogLevel.INFO, message, fields=fields)
-
-    def warning(self, message: str, *, fields: Optional[JsonObject] = None) -> None:
-        self.log(LogLevel.WARNING, message, fields=fields)
-
-    def error(self, message: str, *, fields: Optional[JsonObject] = None) -> None:
-        self.log(LogLevel.ERROR, message, fields=fields)
 
 
 def _can_mount_physical_storage_local(workspace_root: HostPath) -> bool:
+    """入workspace_root -> 檢查路徑無symlink且父目錄存在以決定預設服務可否掛載實體storage_local -> 回bool。"""
     raw_ws = str(workspace_root)
     if has_symlink_raw_path(raw_ws) or is_symlink_or_reparse(raw_ws):
         return False
@@ -366,6 +425,7 @@ def _can_mount_physical_storage_local(workspace_root: HostPath) -> bool:
 
 
 def _build_default_scoped_vfs(workspace_root: HostPath, module_id: ModuleId) -> ScopedVfs:
+    """入workspace_root與ModuleId -> 組裝純記憶體預設掛載表（安全時掛實體storage_local）並回傳隔離ScopedVfs -> 回ScopedVfs。"""
     providers: dict[str, VfsProvider] = {
         "project": MemoryVfsProvider("project", base_capabilities=_MEM_RW_CAPS),
         "config": MemoryVfsProvider("config", base_capabilities=_MEM_RO_CAPS),
@@ -391,13 +451,14 @@ def _build_default_scoped_vfs(workspace_root: HostPath, module_id: ModuleId) -> 
 
 
 def _safe_config_module_id(module_id: ModuleId) -> ModuleId:
+    """入ModuleId -> 若命中組態保留字則加'mod-'前綴避開保留區（無I/O） -> 回安全ModuleId。"""
     if module_id.value in _RESERVED_NON_MODULE_IDS:
         return ModuleId(f"mod-{module_id.value}")
     return module_id
 
 
 def build_default_module_services(workspace_root: HostPath, module_id: ModuleId) -> ModuleRuntimeServices:
-    """Build isolated side-effect-free default runtime services for unit tests and in-memory modules."""
+    """入workspace_root與ModuleId -> 驗型別並組裝無磁碟污染之預設ModuleRuntimeServices供測試與記憶體模組使用 -> 回服務束。"""
     if not isinstance(workspace_root, HostPath):
         raise TypeError(f"workspace_root must be HostPath, got {type(workspace_root).__name__}")
     if not isinstance(module_id, ModuleId):
@@ -441,6 +502,7 @@ def _extract_contributed_mount_rules(
     cfg_store: ConfigStore,
     core_agg: AggregatedContributes,
 ) -> tuple[MountRule, ...]:
+    """入雙根、專案根資訊、ConfigStore與core聚合結果 -> 轉換驗證通過之uri_schemes為額外MountRule元組 -> 回MountRule元組。"""
     rules: list[MountRule] = []
     caps = (
         VfsCapabilities.READABLE
@@ -491,6 +553,7 @@ def _extract_contributed_mount_rules(
 
 
 def _extract_contributed_space_specs(core_agg: AggregatedContributes) -> tuple[SpaceSpec, ...]:
+    """入core聚合結果 -> 將經驗證之spaces擴充貢獻轉換為SpaceSpec元組（無I/O） -> 回SpaceSpec元組。"""
     return tuple(
         SpaceSpec(
             space_id=item.space_id,
@@ -518,6 +581,7 @@ def _create_workspace_services_factory_impl(
     dialect: Optional[str] = None,
     is_hot_container: bool = False,
 ) -> Callable[[ModuleId], ModuleRuntimeServices]:
+    """入雙根與可選組態/聚合/VFS元件 -> 建立以RLock與表面簽章快取按模組產出對稱ModuleRuntimeServices之閉包工廠 -> 回工廠函式。"""
     if not isinstance(host_dir, HostPath) or not isinstance(yscb_root, HostPath):
         raise TypeError("host_dir and yscb_root must be HostPath instances")
     @dataclass(frozen=True, slots=True)
@@ -526,6 +590,7 @@ def _create_workspace_services_factory_impl(
         agg: ContributesAggregator
         hub: VfsHub
 
+    # Why: 工廠內部以 RLock 搭配磁碟表面簽章快取 VFS 與語系目錄，避免每次單步重複掃盤。
     lock = threading.RLock()
     cache: dict[tuple[ModuleId, str], ModuleRuntimeServices] = {}
     loggers_by_module: dict[tuple[ModuleId, str], StructuredLogger] = {}
@@ -536,7 +601,95 @@ def _create_workspace_services_factory_impl(
     owns_config_store = config_store is None
     eff_cfg = config_store if config_store is not None else ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
 
-    def _compute_modules_surface_fingerprint() -> str:
+    cached_surface_stat: list[tuple[bytes, str]] = []
+
+    def _stat_surface_sig() -> Optional[bytes]:
+        now_ns = time.time_ns()
+        racy_floor_ns = now_ns - 20_000_000
+        sig_h = hashlib.blake2b(digest_size=16)
+        for sub_rel in (".modules", "config", ".config.local"):
+            raw_top = os.path.join(str(yscb_root), sub_rel)
+            if is_symlink_or_reparse(raw_top):
+                return None
+            sub_hp = try_resolve_contained_subpath(yscb_root, sub_rel)
+            if sub_hp is None or is_symlink_or_reparse(str(sub_hp)):
+                continue
+            try:
+                top_st = os.lstat(str(sub_hp))
+            except OSError:
+                continue
+            if not stat.S_ISDIR(top_st.st_mode):
+                return None
+            if top_st.st_mtime_ns >= racy_floor_ns:
+                return None
+            sig_h.update(f"{sub_rel}:{top_st.st_mtime_ns}:{top_st.st_size}:{top_st.st_ino}:{top_st.st_mode}\n".encode("utf-8"))
+            is_mods_tree = sub_rel == ".modules"
+            stack = [(sub_rel, str(sub_hp))]
+            while stack:
+                c_rel, c_dir = stack.pop()
+                try:
+                    with os.scandir(c_dir) as it_c:
+                        children = sorted(it_c, key=lambda e: e.name)
+                except OSError:
+                    continue
+                for ch in children:
+                    if ch.name.startswith("__pycache__") or (is_mods_tree and ch.name.startswith(".")):
+                        continue
+                    if ch.is_symlink() or is_symlink_or_reparse(ch.path):
+                        return None
+                    try:
+                        cst = ch.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    is_ch_dir = stat.S_ISDIR(cst.st_mode)
+                    if is_mods_tree and not is_ch_dir and not ch.name.lower().endswith(".json"):
+                        continue
+                    if cst.st_mtime_ns >= racy_floor_ns:
+                        return None
+                    ch_rel = f"{c_rel}/{ch.name}"
+                    sig_h.update(f"{ch_rel}:{cst.st_mtime_ns}:{cst.st_size}:{cst.st_ino}:{cst.st_mode}\n".encode("utf-8"))
+                    if is_ch_dir:
+                        stack.append((ch_rel, ch.path))
+        sp_dir = try_resolve_contained_subpath(yscb_root, ".storage.local", "core", "space")
+        if sp_dir is not None and not is_symlink_or_reparse(str(sp_dir)):
+            try:
+                sp_st = os.lstat(str(sp_dir))
+                sp_is_dir = stat.S_ISDIR(sp_st.st_mode)
+            except OSError:
+                sp_is_dir = False
+            if sp_is_dir:
+                for db_name, hdr_len in (("state.db", 100), ("state.db-wal", 32), ("state.db-shm", 136)):
+                    db_p = sp_dir.path / db_name
+                    if is_symlink_or_reparse(str(db_p)):
+                        return None
+                    try:
+                        dst = db_p.lstat()
+                        if dst.st_mtime_ns >= racy_floor_ns:
+                            return None
+                        sig_h.update(f"sp/{db_name}:{dst.st_mtime_ns}:{dst.st_size}:{dst.st_ino}:{dst.st_mode}\n".encode("utf-8"))
+                        if stat.S_ISREG(dst.st_mode):
+                            with db_p.open("rb") as dbf:
+                                sig_h.update(dbf.read(hdr_len))
+                    except OSError:
+                        continue
+        for base_label, base_hp in (("ws", yscb_root), ("host", host_dir)):
+            for fn in ("yscb.config.json", "yscb.config.local.json"):
+                fp_cand = base_hp.path / fn
+                if is_symlink_or_reparse(str(fp_cand)):
+                    return None
+                try:
+                    fst = fp_cand.lstat()
+                    if fst.st_mtime_ns >= racy_floor_ns:
+                        return None
+                    sig_h.update(f"{base_label}/{fn}:{fst.st_mtime_ns}:{fst.st_size}:{fst.st_ino}:{fst.st_mode}\n".encode("utf-8"))
+                except OSError:
+                    continue
+        return sig_h.digest()
+
+    def _compute_modules_surface_fingerprint() -> tuple[str, Optional[bytes]]:
+        cur_sig = _stat_surface_sig()
+        if cur_sig is not None and cached_surface_stat and cached_surface_stat[0][0] == cur_sig:
+            return (cached_surface_stat[0][1], cur_sig)
         h = hashlib.sha256()
         hash_workspace_surface_trees(
             h.update,
@@ -544,7 +697,13 @@ def _create_workspace_services_factory_impl(
             include_space_db=True,
             include_tasks_index=False,
         )
-        return h.hexdigest()[:24]
+        raw_digest = h.hexdigest()[:24]
+        if cur_sig is None:
+            cached_surface_stat.clear()
+            return (raw_digest, None)
+        mixed = f"{raw_digest}:{cur_sig.hex()[:16]}"
+        cached_surface_stat[:] = [(cur_sig, mixed)]
+        return (mixed, cur_sig)
 
     @dataclass(frozen=True, slots=True)
     class _ResolvedWorkspaceBundle:
@@ -557,8 +716,10 @@ def _create_workspace_services_factory_impl(
         eff_raw_env_loc: Optional[str],
         eff_dialect: Optional[str],
         pre_loc: Optional[LocaleCatalog] = None,
+        *,
+        cacheable: bool = True,
     ) -> _ResolvedWorkspaceBundle:
-        if contributes_aggregator is None and vfs_hub is None and cached_hub_agg and cached_hub_agg[0].base_fp == cfg_fp:
+        if cacheable and contributes_aggregator is None and vfs_hub is None and cached_hub_agg and cached_hub_agg[0].base_fp == cfg_fp:
             agg = cached_hub_agg[0].agg
             hub = cached_hub_agg[0].hub
         else:
@@ -590,9 +751,17 @@ def _create_workspace_services_factory_impl(
                     project_root=proj_info.project_root,
                     extra_rules=extra_rules,
                 )
+                dev_mid = ModuleId("dev")
+                extra_wr: dict[ModuleId, set[str]] = {
+                    dev_mid: {"module.source", "module.build", "module.release"},
+                }
+                acc_policy = AccessPolicy(
+                    extra_writable_schemes={m_k: frozenset(s_v) for m_k, s_v in extra_wr.items()},
+                    readonly_tunnel_modules=frozenset({dev_mid}),
+                )
                 ro_policy = ReadonlyPolicy()
                 mount_tbl = UriMountTable(std_rules)
-                probe_hub = VfsHub(mount_tbl, readonly_policy=ro_policy)
+                probe_hub = VfsHub(mount_tbl, readonly_policy=ro_policy, access_policy=acc_policy)
                 dyn_db_hp = try_resolve_contained_subpath(yscb_root, ".storage.local", "core", "space", "state.db")
                 static_sp = _extract_contributed_space_specs(core_agg)
 
@@ -612,10 +781,16 @@ def _create_workspace_services_factory_impl(
                         static_specs=static_sp,
                         dynamic_db_path=dyn_db_hp,
                         reserved_filter=_reserved_for_owner,
-                    )
+                    ),
+                    owner_matcher=SpaceRegistry.build_stateless_readonly_owner_matcher(
+                        probe_hub.for_kernel(),
+                        static_specs=static_sp,
+                        dynamic_db_path=dyn_db_hp,
+                        reserved_filter=_reserved_for_owner,
+                    ),
                 )
                 hub = probe_hub
-            if contributes_aggregator is None and vfs_hub is None:
+            if cacheable and contributes_aggregator is None and vfs_hub is None:
                 cached_hub_agg[:] = [_CachedSurfaceHubAgg(base_fp=cfg_fp, agg=agg, hub=hub)]
 
         if pre_loc is not None:
@@ -623,11 +798,12 @@ def _create_workspace_services_factory_impl(
         elif locale_getter is not None and resolve_active_step_env_locale() is None:
             loc = locale_getter()
         else:
-            if cached_locale_dicts and cached_locale_dicts[0][0] == cfg_fp:
+            if cacheable and cached_locale_dicts and cached_locale_dicts[0][0] == cfg_fp:
                 loc_dicts = cached_locale_dicts[0][1]
             else:
                 loc_dicts = scan_workspace_locale_dictionaries(yscb_root, contributes_aggregator=agg)
-                cached_locale_dicts[:] = [(cfg_fp, loc_dicts)]
+                if cacheable:
+                    cached_locale_dicts[:] = [(cfg_fp, loc_dicts)]
             chain = parse_locale_chain_tokens(eff_raw_env_loc, eff_cfg, dialect=eff_dialect)
             loc = LocaleCatalog(loc_dicts, default_chain=chain)
         return _ResolvedWorkspaceBundle(hub=hub, agg=agg, loc=loc)
@@ -662,32 +838,48 @@ def _create_workspace_services_factory_impl(
         )
         with lock:
             direct_loc: Optional[LocaleCatalog] = None
-            if injected_mode and locale_getter is not None:
+            is_racy = False
+            if injected_mode and locale_getter is not None and contributes_aggregator is not None:
                 cur_loc = locale_getter()
-                base_fp = f"inj:{id(contributes_aggregator)}:{id(vfs_hub)}:{id(cur_loc)}:{eff_cfg.fingerprint()}"
+                base_fp = f"inj:{id(contributes_aggregator)}@{contributes_aggregator.revision}:{id(vfs_hub)}:{id(cur_loc)}:{eff_cfg.fingerprint()}"
                 if step_loc is None:
                     fp = f"{base_fp}:default"
                     direct_loc = cur_loc
                 else:
                     fp = f"{base_fp}:step:{eff_dial or ''}:{eff_raw_env_loc or ''}"
             else:
-                if owns_config_store:
+                prev_sig = cached_surface_stat[0][0] if cached_surface_stat else None
+                mods_fp, cur_cached_sig = _compute_modules_surface_fingerprint()
+                is_racy = cur_cached_sig is None
+                if prev_sig is None or cur_cached_sig is None or cur_cached_sig != prev_sig:
                     eff_cfg.reload()
                 cfg_fp = eff_cfg.fingerprint()
-                mods_fp = _compute_modules_surface_fingerprint()
                 base_fp = f"{cfg_fp}:{mods_fp}"
                 fp = f"{base_fp}:{eff_dial or ''}:{eff_raw_env_loc or ''}"
-            if active_base_fp[0] != base_fp:
+            if is_racy:
                 cache.clear()
-                active_base_fp[0] = base_fp
-                if injected_mode and locale_getter is not None:
-                    pinned_inj_refs[:] = [contributes_aggregator, vfs_hub, locale_getter()]
-                else:
-                    pinned_inj_refs.clear()
-            cached = cache.get((module_id, fp))
-            if cached is not None:
-                return cached
-            bundle = _resolve_hub_and_agg(base_fp, eff_raw_env_loc, eff_dial, pre_loc=direct_loc)
+                cached_hub_agg.clear()
+                cached_locale_dicts.clear()
+                active_base_fp[0] = ""
+                pinned_inj_refs.clear()
+            else:
+                if active_base_fp[0] != base_fp:
+                    cache.clear()
+                    if len(loggers_by_module) > 32:
+                        installed_mids = set(discover_installed_manifests_map(yscb_root).keys())
+                        for lk_pair in [k for k in loggers_by_module if k[0] not in installed_mids and k[0] != module_id]:
+                            loggers_by_module.pop(lk_pair, None)
+                    active_base_fp[0] = base_fp
+                    if injected_mode and locale_getter is not None:
+                        pinned_inj_refs[:] = [contributes_aggregator, vfs_hub, locale_getter()]
+                    else:
+                        pinned_inj_refs.clear()
+                cached = cache.get((module_id, fp))
+                if cached is not None:
+                    return cached
+            bundle = _resolve_hub_and_agg(
+                base_fp, eff_raw_env_loc, eff_dial, pre_loc=direct_loc, cacheable=(not is_racy),
+            )
             hub, agg, loc = bundle.hub, bundle.agg, bundle.loc
             scoped_vfs = hub.for_module(module_id)
             logs_hp = try_resolve_contained_subpath(yscb_root, ".cache", "logs", "modules", f"{module_id.value}.jsonl")
@@ -703,11 +895,9 @@ def _create_workspace_services_factory_impl(
             eff_cfg_mod = _safe_config_module_id(module_id)
 
             def _load_cfg(config_cls: type[object], _m: ModuleId = eff_cfg_mod) -> object:
-                if owns_config_store:
-                    with lock:
-                        eff_cfg.reload()
-                        return eff_cfg.load_typed(_m, config_cls)
-                return eff_cfg.load_typed(_m, config_cls)
+                with lock:
+                    eff_cfg.reload()
+                    return eff_cfg.load_typed(_m, config_cls)
 
             def _load_contrib(_m: ModuleId = module_id, _agg: ContributesAggregator = agg) -> AggregatedContributes:
                 return _agg.aggregate(_m)
@@ -722,9 +912,10 @@ def _create_workspace_services_factory_impl(
                 contributes_loader=_load_contrib,
                 profiler=_ActiveBoundProfiler(),
             )
-            if len(cache) >= 64:
-                cache.pop(next(iter(cache)), None)
-            cache[(module_id, fp)] = svc
+            if not is_racy:
+                if len(cache) >= 64:
+                    cache.pop(next(iter(cache)), None)
+                cache[(module_id, fp)] = svc
             return svc
 
     return _for_module
@@ -739,7 +930,7 @@ def build_workspace_module_services_factory(
     vfs_hub: Optional[VfsHub] = None,
     locale_getter: Optional[Callable[[], LocaleCatalog]] = None,
 ) -> Callable[[ModuleId], ModuleRuntimeServices]:
-    """Create a thread-safe per-module runtime service factory backed by a live workspace."""
+    """入雙根與宿主內核共享元件 -> 委派建立宿主端模組執行期服務工廠並綁定語系方言擁有者 -> 回工廠函式。"""
     fac = _create_workspace_services_factory_impl(
         host_dir,
         yscb_root,
@@ -760,7 +951,7 @@ def build_worker_module_services_factory(
     dialect: Optional[str] = None,
     is_hot_container: bool = False,
 ) -> Callable[[ModuleId], ModuleRuntimeServices]:
-    """Internal Tier 1 worker service factory wiring workspace configuration, VFS, and host dialect."""
+    """入雙根、方言與常駐容器旗標 -> 建立Tier1子進程對稱模組執行期服務工廠 -> 回工廠函式。"""
     return _create_workspace_services_factory_impl(
         host_dir,
         yscb_root,
@@ -771,8 +962,24 @@ def build_worker_module_services_factory(
 
 @contextmanager
 def active_module_services_scope(services: ModuleRuntimeServices) -> Iterator[None]:
-    """Bind ModuleRuntimeServices onto thread-local state during module lifecycle hooks."""
-    _ActiveServicesHolder.stack().append(services)
+    """入ModuleRuntimeServices -> 壓入當前執行緒活躍服務棧並於finally彈出（無I/O） -> 產出上下文範圍。"""
+    _ActiveServicesHolder.stack().append(
+        _ActiveServicesEntry(services.workspace_root, services.module_id, lambda: services)
+    )
+    try:
+        yield
+    finally:
+        _ActiveServicesHolder.stack().pop()
+
+
+@contextmanager
+def active_lazy_module_services_scope(
+    workspace_root: HostPath,
+    module_id: ModuleId,
+    loader: Callable[[], ModuleRuntimeServices],
+) -> Iterator[None]:
+    """入倉根、ModuleId與惰性loader -> 壓入按需載入服務項至TLS棧並於finally彈出 -> 產出上下文範圍。"""
+    _ActiveServicesHolder.stack().append(_ActiveServicesEntry(workspace_root, module_id, loader))
     try:
         yield
     finally:
@@ -780,16 +987,21 @@ def active_module_services_scope(services: ModuleRuntimeServices) -> Iterator[No
 
 
 def resolve_active_module_services(workspace_root: HostPath, module_id: ModuleId) -> ModuleRuntimeServices:
-    """Return active hook-scoped ModuleRuntimeServices if matching, else safe isolated defaults."""
-    for candidate in reversed(_ActiveServicesHolder.stack()):
-        if candidate.module_id == module_id and candidate.workspace_root == workspace_root:
-            return candidate
+    """入倉根與ModuleId -> 逆序查找當前執行緒匹配之活躍服務，未命中則回退隔離預設服務 -> 回ModuleRuntimeServices。"""
+    active_stack = _ActiveServicesHolder.stack()
+    for entry in reversed(active_stack):
+        if entry.module_id == module_id and entry.workspace_root == workspace_root:
+            return entry.loader()
+    if module_id.value == "standalone":
+        for entry in reversed(active_stack):
+            if entry.workspace_root == workspace_root:
+                return entry.loader()
     return build_default_module_services(workspace_root, module_id)
 
 
 @contextmanager
 def active_step_caller_env_scope(caller_env: Mapping[str, str]) -> Iterator[None]:
-    """Bind per-step caller_env YSCB_LOCALE onto thread-local state across Tier 0 and Tier 1 execution."""
+    """入caller_env映射 -> 萃取淨化YSCB_LOCALE壓入TLS覆寫棧並於finally彈出 -> 產出上下文範圍。"""
     raw_loc = caller_env.get("YSCB_LOCALE")
     clean_loc = raw_loc.strip() if type(raw_loc) is str and raw_loc.strip() else None
     _ActiveServicesHolder.step_env_locales().append(clean_loc)
@@ -800,7 +1012,7 @@ def active_step_caller_env_scope(caller_env: Mapping[str, str]) -> Iterator[None
 
 
 def resolve_active_step_env_locale() -> Optional[str]:
-    """Return the active step's sanitized caller_env YSCB_LOCALE override, if present."""
+    """無參 -> 讀取當前執行緒單步caller_env語系覆寫棧頂（無I/O） -> 回語系字串或None。"""
     stack = _ActiveServicesHolder.step_env_locales()
     return stack[-1] if stack else None
 
@@ -810,7 +1022,7 @@ def active_step_invocation_scope(
     caller_module: Optional[ModuleId],
     call_tree_id: Optional[str],
 ) -> Iterator[None]:
-    """Bind caller module identity and call_tree_id onto thread-local state during Tier 0 step execution."""
+    """入父caller_module與call_tree_id -> 壓入TLS呼叫來源棧並於finally彈出 -> 產出上下文範圍。"""
     _ActiveServicesHolder.invocations().append((caller_module, call_tree_id))
     try:
         yield
@@ -818,21 +1030,27 @@ def active_step_invocation_scope(
         _ActiveServicesHolder.invocations().pop()
 
 
+def resolve_active_executing_module() -> Optional[ModuleId]:
+    """無參 -> 讀取當前執行緒最內層執行中步驟或生命週期鉤子之ModuleId -> 回ModuleId或None。"""
+    active_stack = _ActiveServicesHolder.stack()
+    return active_stack[-1].module_id if active_stack else None
+
+
 def resolve_active_caller_module() -> Optional[ModuleId]:
-    """Return the immediate parent caller ModuleId for the active Tier 0 step, if nested."""
+    """無參 -> 讀取當前執行緒巢狀呼叫之直接父層ModuleId -> 回ModuleId或None。"""
     inv = _ActiveServicesHolder.invocations()
     return inv[-1][0] if inv else None
 
 
 def resolve_active_call_tree_id() -> Optional[str]:
-    """Return the active call_tree_id for the executing Tier 0 step, if bound."""
+    """無參 -> 讀取當前執行緒活躍步驟綁定之call_tree_id -> 回str或None。"""
     inv = _ActiveServicesHolder.invocations()
     return inv[-1][1] if inv else None
 
 
 @contextmanager
 def active_invocation_correlation_scope(ctx: InvocationCorrelationContext) -> Iterator[None]:
-    """Bind per-invocation correlation metadata, profiler, and flight router onto thread-local state."""
+    """入InvocationCorrelationContext -> 壓入追蹤ID、Profiler與日誌路由至TLS棧並於finally彈出 -> 產出上下文範圍。"""
     _ActiveServicesHolder.correlations().append(ctx)
     try:
         yield
@@ -841,13 +1059,13 @@ def active_invocation_correlation_scope(ctx: InvocationCorrelationContext) -> It
 
 
 def resolve_active_correlation() -> Optional[InvocationCorrelationContext]:
-    """Return the innermost active invocation correlation context on the current thread, if any."""
+    """無參 -> 讀取當前執行緒最內層活躍追蹤關聯上下文（無I/O） -> 回InvocationCorrelationContext或None。"""
     stack = _ActiveServicesHolder.correlations()
     return stack[-1] if stack else None
 
 
 def resolve_active_profiler() -> Profiler:
-    """Return the active thread-local invocation Profiler, or NullProfiler outside an invocation."""
+    """無參 -> 回傳當前執行緒活躍追蹤關聯之Profiler，棧空時回退NullProfiler -> 回Profiler。"""
     corr = resolve_active_correlation()
     return corr.profiler if corr is not None else NullProfiler()
 
@@ -856,6 +1074,7 @@ __all__: tuple[str, ...] = (
     "HOST_DIALECT_ENV_KEY",
     "InvocationCorrelationContext",
     "active_invocation_correlation_scope",
+    "active_lazy_module_services_scope",
     "active_module_services_scope",
     "active_step_caller_env_scope",
     "active_step_invocation_scope",
@@ -865,6 +1084,7 @@ __all__: tuple[str, ...] = (
     "register_workspace_host_dialect",
     "resolve_active_call_tree_id",
     "resolve_active_caller_module",
+    "resolve_active_executing_module",
     "resolve_active_correlation",
     "resolve_active_module_services",
     "resolve_active_profiler",

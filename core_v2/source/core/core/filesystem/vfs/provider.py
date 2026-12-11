@@ -1,4 +1,8 @@
-"""Pluggable VfsProvider protocol, symlink-guarded PhysicalDirectoryProvider, and isolated MemoryVfsProvider."""
+"""定義單一 scheme 協定 VfsProvider、防 symlink 逃逸之 PhysicalDirectoryProvider 與純記憶體 MemoryVfsProvider。
+負責單一後端 URI 邊界、VfsCapabilities 檢查、原子寫入與列舉；不負責跨 scheme 路由、@/ 綁定或 Space 配額。
+信任邊界：Provider 攔截跨 scheme 與 @/（HostPath/SemanticUri 已由 foundation 保證語法）；vfs_kernel_* 僅供 KernelVfs 特權旁路。
+並發與 I/O：MemoryVfsProvider 以單一 RLock 護狀態且回呼不爭外鎖；PhysicalDirectoryProvider 靠原子替換、O_NOFOLLOW 雙 stat 與 Windows 退避重試。
+"""
 
 from __future__ import annotations
 
@@ -16,6 +20,7 @@ from weakref import WeakKeyDictionary
 from core.filesystem.fs import (
     BeforeReplaceHook,
     atomic_write_bytes,
+    ensure_private_dir,
     has_symlink_raw_path,
     is_atomic_staging_filename,
     is_symlink_or_reparse,
@@ -36,6 +41,7 @@ from core.foundation.primitives import (
 )
 
 _SCHEME_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)*$")
+# Why: POSIX O_NOFOLLOW 拒末端 symlink，配 O_NONBLOCK 防 FIFO 阻塞；驗明一般檔後切回阻塞。
 _NOFOLLOW_OPEN_FLAGS: Final[int] = (
     os.O_RDONLY
     | (os.O_BINARY if IS_WINDOWS else 0)
@@ -44,13 +50,15 @@ _NOFOLLOW_OPEN_FLAGS: Final[int] = (
 
 
 def _validate_vfs_scheme(scheme: str, *, label: str = "scheme") -> str:
+    """輸入 scheme: str 與 label -> 以 require_pure_str 與 _SCHEME_TOKEN_RE 驗語法（無 OS I/O）-> 回傳 str，不符拋 ValueError。"""
     require_pure_str(scheme, label, non_empty=True)
     if _SCHEME_TOKEN_RE.fullmatch(scheme) is None:
         raise ValueError(f"Invalid VFS {label}: {scheme!r}")
     return scheme
 
 
-def _validate_provider_uri(uri: SemanticUri, expected_scheme: str) -> tuple[str, ...]:
+def _check_provider_uri_head(uri: SemanticUri, expected_scheme: str) -> None:
+    """輸入 SemanticUri 與 expected_scheme -> 依賴 SemanticUri 建構不變量僅驗型別、scheme 與無未綁定 @/（零 I/O）-> 違規拋 ValueError 或 ACCESS_DENIED。"""
     if not isinstance(uri, SemanticUri):
         raise ValueError(f"Expected SemanticUri, got {uri!r}")
     if uri.scheme != expected_scheme:
@@ -60,23 +68,22 @@ def _validate_provider_uri(uri: SemanticUri, expected_scheme: str) -> tuple[str,
             ErrorCode.ACCESS_DENIED,
             f"Unbound module placeholder '@/' cannot be passed directly to VfsProvider: {uri}",
         )
-    if not uri.rel_path:
-        return ()
-    parts = tuple(seg for seg in uri.rel_path.split("/") if seg)
-    if not parts or any(not is_valid_relative_segment(seg) for seg in parts):
-        raise YscbError(ErrorCode.ACCESS_DENIED, f"Illegal or traversing segment in URI: {uri}")
-    return parts
 
 
-def _ensure_realpath_contained(root_dir: HostPath, target: HostPath, *, allow_equal: bool) -> None:
+def _validate_provider_uri(uri: SemanticUri, expected_scheme: str) -> tuple[str, ...]:
+    """輸入 SemanticUri 與 expected_scheme -> 經 _check_provider_uri_head 驗證後直接依 '/' 切分已正規化之 rel_path -> 回傳區段 tuple[str, ...]。"""
+    _check_provider_uri_head(uri, expected_scheme)
+    return tuple(uri.rel_path.split("/")) if uri.rel_path else ()
+
+
+def _ensure_realpath_contained(root_dir: HostPath, target: HostPath) -> None:
+    """輸入 root_dir 與非根 target: HostPath -> 以 safe_realpath 與 normcase 驗嚴格收納於根目錄內 -> 回傳 None，等於根或越界拋 ACCESS_DENIED。"""
     real_root = os.path.normcase(safe_realpath(str(root_dir)))
     real_target = os.path.normcase(safe_realpath(str(target)))
     seps = ("/", "\\") if IS_WINDOWS else ("/",)
     strip_chars = "/\\" if IS_WINDOWS else "/"
     trimmed_root = real_root.rstrip(strip_chars) or real_root
     if real_target == real_root or real_target == trimmed_root:
-        if allow_equal:
-            return
         raise YscbError(ErrorCode.ACCESS_DENIED, f"Operation requires a non-root path inside '{root_dir}'.")
     prefix = trimmed_root if trimmed_root.endswith(seps) else f"{trimmed_root}{os.sep}"
     if not real_target.startswith(prefix):
@@ -84,12 +91,14 @@ def _ensure_realpath_contained(root_dir: HostPath, target: HostPath, *, allow_eq
 
 
 def _is_lstat_readonly(st: os.stat_result) -> bool:
+    """輸入 st: os.stat_result -> Windows 驗 FILE_ATTRIBUTE_READONLY/S_IWRITE、POSIX 驗 0o222（無 I/O）-> 回傳 bool 表 OS 唯讀。"""
     if IS_WINDOWS:
         return bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY) or ((st.st_mode & stat.S_IWRITE) == 0)
     return (stat.S_IMODE(st.st_mode) & 0o222) == 0
 
 
 def _strip_os_readonly_best_effort(raw_path: str, *, is_dir: bool) -> None:
+    """輸入 raw_path: str 與 is_dir: bool -> 驗非 symlink/reparse 後 os.chmod 開讀寫並吞 OSError -> 回傳 None 且不拋錯。"""
     try:
         if is_symlink_or_reparse(raw_path):
             return
@@ -99,7 +108,9 @@ def _strip_os_readonly_best_effort(raw_path: str, *, is_dir: bool) -> None:
         return
 
 
+# Why: Windows 防毒或索引器常致暫時 PermissionError/EBUSY 且唯讀阻刪，故剝唯讀重試並每輪重驗非 symlink。
 def _unlink_with_retry(raw_path: str) -> None:
+    """輸入 raw_path: str -> 最多 6 次重驗非 symlink 並 os.unlink，遇鎖則剝唯讀退避重試 -> 回傳 None，symlink 拋 ACCESS_DENIED，耗盡拋 OSError。"""
     for attempt in range(6):
         if is_symlink_or_reparse(raw_path):
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing to delete symlink or reparse point: {raw_path}")
@@ -122,6 +133,7 @@ def _unlink_with_retry(raw_path: str) -> None:
 
 
 def _rmdir_with_retry(raw_dir: str) -> None:
+    """輸入 raw_dir: str -> 最多 6 次重驗非 symlink 並 os.rmdir，ENOTEMPTY 直拋、鎖則剝唯讀重試 -> 回傳 None，symlink 拋 ACCESS_DENIED。"""
     for attempt in range(6):
         if is_symlink_or_reparse(raw_dir):
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing to remove symlinked directory: {raw_dir}")
@@ -146,8 +158,9 @@ def _rmdir_with_retry(raw_dir: str) -> None:
 
 
 def _robust_rmtree_nonsymlink(target: HostPath) -> None:
+    """輸入 target: HostPath -> 驗無 symlink 後以 os.scandir 掃全樹並先刪檔後逆序 rmdir -> 回傳 None，遇 symlink/reparse 拋 ACCESS_DENIED。"""
     raw_root = str(target)
-    if has_symlink_raw_path(raw_root) or is_symlink_or_reparse(raw_root):
+    if has_symlink_raw_path(raw_root):
         raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing recursive delete across symlink path: {raw_root}")
     dirs_to_scan: list[str] = [raw_root]
     post_order_dirs: list[str] = []
@@ -172,7 +185,8 @@ def _robust_rmtree_nonsymlink(target: HostPath) -> None:
         _rmdir_with_retry(dir_p)
 
 
-def _replace_entry_with_retry(raw_src: str, raw_dst: str) -> None:
+def vfs_replace_entry_with_retry(raw_src: str, raw_dst: str) -> None:
+    """輸入 raw_src, raw_dst: str（VFS 內部共用）-> 最多 6 次重驗雙端無 symlink 並執行 os.replace，遇 PermissionError/EBUSY 退避重試 -> 違規拋 ACCESS_DENIED 或 OSError。"""
     for attempt in range(6):
         if has_symlink_raw_path(raw_src) or has_symlink_raw_path(raw_dst):
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing move across symlink path: {raw_src} -> {raw_dst}")
@@ -190,32 +204,43 @@ def _replace_entry_with_retry(raw_src: str, raw_dst: str) -> None:
             raise
 
 
-def vfs_replace_entry_with_retry(raw_src: str, raw_dst: str) -> None:
-    """Internal VFS helper replacing a physical file or directory with symlink checks and transient lock retry."""
-    _replace_entry_with_retry(raw_src, raw_dst)
-
-
 class VfsProvider(Protocol):
-    """Pluggable storage backend backing a single VFS scheme."""
+    """單一 VFS scheme 後端 Protocol。scheme 與 base_capabilities 唯讀不變；open_read 回傳之 BinaryIO 由呼叫端 close 釋放。"""
 
     @property
-    def scheme(self) -> str: ...
+    def scheme(self) -> str:
+        """唯讀屬性 (no args, no lock, no OS I/O) -> 讀取綁定之小寫 scheme 名稱 (不含 '://') -> 恆回傳非空 str。"""
+        ...
 
     @property
-    def base_capabilities(self) -> VfsCapabilities: ...
+    def base_capabilities(self) -> VfsCapabilities:
+        """唯讀屬性 (no args, no lock, no OS I/O) -> 讀取後端靜態基礎能力集 -> 恆回傳 VfsCapabilities 旗標且不拋錯。"""
+        ...
 
     @property
-    def description(self) -> str: ...
+    def description(self) -> str:
+        """唯讀屬性 (no args, no lock, no OS I/O) -> 讀取供診斷檢視之說明字串 -> 恆回傳 str (預設空字串) 且不影響權限或路由語意。"""
+        ...
 
-    def get_capabilities(self, uri: SemanticUri) -> VfsCapabilities: ...
+    def get_capabilities(self, uri: SemanticUri) -> VfsCapabilities:
+        """輸入本 scheme 之 SemanticUri -> 驗證 URI 與包含邊界後查詢有效能力 -> 回傳 VfsCapabilities，scheme 錯拋 ValueError，越界拋 ACCESS_DENIED。"""
+        ...
 
-    def exists(self, uri: SemanticUri) -> bool: ...
+    def exists(self, uri: SemanticUri) -> bool:
+        """輸入本 scheme 之 SemanticUri -> 驗證邊界並以不跟隨 symlink 方式探測存在性 -> 回傳 bool，遇 symlink/reparse 或越界拋 ACCESS_DENIED。"""
+        ...
 
-    def stat(self, uri: SemanticUri) -> VfsStat: ...
+    def stat(self, uri: SemanticUri) -> VfsStat:
+        """輸入本 scheme 之 SemanticUri -> 驗邊界並讀取 nofollow 狀態 (dir size_bytes=0) -> 回傳 VfsStat (缺失 exists=False)，越界拋 ACCESS_DENIED。"""
+        ...
 
-    def read_bytes(self, uri: SemanticUri) -> bytes: ...
+    def read_bytes(self, uri: SemanticUri) -> bytes:
+        """輸入非根 SemanticUri -> 驗 READABLE 與無 symlink 後讀取全文 -> 回傳 bytes，缺失拋 FileNotFoundError，目錄拋 IsADirectoryError，違規拋 ACCESS_DENIED。"""
+        ...
 
-    def open_read(self, uri: SemanticUri) -> BinaryIO: ...
+    def open_read(self, uri: SemanticUri) -> BinaryIO:
+        """輸入非根 SemanticUri -> 驗 READABLE 並防 symlink 競態開串流 -> 回傳呼叫端須 close 之 BinaryIO，缺失拋 FileNotFoundError，目錄拋 IsADirectoryError。"""
+        ...
 
     def write_bytes_atomic(
         self,
@@ -223,17 +248,29 @@ class VfsProvider(Protocol):
         data: bytes,
         *,
         before_replace: Optional[BeforeReplaceHook] = None,
-    ) -> None: ...
+    ) -> None:
+        """輸入非根 SemanticUri、bytes 與 before_replace -> 驗 WRITABLE、補父目錄並原子寫入 -> 回傳 None，唯讀拋 READONLY_VIOLATION，目錄拋 IsADirectoryError。"""
+        ...
 
-    def delete(self, uri: SemanticUri, *, recursive: bool = False) -> bool: ...
+    def delete(self, uri: SemanticUri, *, recursive: bool = False) -> bool:
+        """輸入非根 SemanticUri 與 bool recursive -> 驗 WRITABLE 並刪檔或目錄樹（拒 symlink）-> 回傳 bool，唯讀拋 READONLY_VIOLATION，非空拋 ENOTEMPTY。"""
+        ...
 
-    def move(self, src: SemanticUri, dst: SemanticUri) -> None: ...
+    def move(self, src: SemanticUri, dst: SemanticUri) -> None:
+        """輸入同 scheme 非根 src, dst: SemanticUri -> 驗 WRITABLE、防自包含與 symlink 後搬移 -> 回傳 None，缺失拋 FileNotFoundError，移入子孫拋 ValueError。"""
+        ...
 
-    def mkdir(self, uri: SemanticUri, *, parents: bool = True) -> None: ...
+    def mkdir(self, uri: SemanticUri, *, parents: bool = True) -> None:
+        """輸入 SemanticUri 與 bool parents -> 驗 WRITABLE 並單層或遞迴建目錄 -> 回傳 None，同名檔案存在拋 FileExistsError，唯讀拋 READONLY_VIOLATION。"""
+        ...
 
-    def iter_entries(self, uri: SemanticUri, *, recursive: bool = False) -> Iterator[SemanticUri]: ...
+    def iter_entries(self, uri: SemanticUri, *, recursive: bool = False) -> Iterator[SemanticUri]:
+        """輸入目錄 SemanticUri, recursive: bool -> 驗 ENUMERABLE 並列舉子項 (濾暫存檔與 symlink) -> 回傳排序 SemanticUri 迭代器，檔案拋 NotADirectoryError。"""
+        ...
 
-    def try_get_physical_path(self, uri: SemanticUri) -> Optional[HostPath]: ...
+    def try_get_physical_path(self, uri: SemanticUri) -> Optional[HostPath]:
+        """輸入本 scheme 之 SemanticUri -> 先驗完整路徑邊界再依 PHYSICAL_PATH 決定揭露與否 -> 具備回傳 HostPath、否則 None，越界拋 ACCESS_DENIED。"""
+        ...
 
 
 def _resolve_physical_dir_target(
@@ -243,9 +280,10 @@ def _resolve_physical_dir_target(
     *,
     allow_root: bool,
 ) -> HostPath:
+    """輸入 scheme、root_dir: HostPath、uri 與 allow_root -> 驗 URI、root 無 symlink 與 realpath 邊界 -> 回傳 HostPath，越界拋 ACCESS_DENIED。"""
     parts = _validate_provider_uri(uri, scheme)
     raw_root = str(root_dir)
-    if is_symlink_or_reparse(raw_root) or has_symlink_raw_path(raw_root):
+    if has_symlink_raw_path(raw_root):
         raise YscbError(ErrorCode.ACCESS_DENIED, f"VFS root directory became a symlink or reparse point: {raw_root}")
     if not parts:
         if not allow_root:
@@ -259,8 +297,103 @@ def _resolve_physical_dir_target(
         raise
     except ValueError as exc:
         raise YscbError(ErrorCode.ACCESS_DENIED, f"Invalid contained subpath for '{uri}': {exc}") from exc
-    _ensure_realpath_contained(root_dir, resolved, allow_equal=False)
+    _ensure_realpath_contained(root_dir, resolved)
     return resolved
+
+
+def _tighten_private_moved_file(file_hp: HostPath) -> None:
+    """輸入搬移後常規檔案 HostPath file_hp -> 驗證非符號連結一般檔案並套用 POSIX 0o600 或透過原子重寫套用 Win32 擁有者專屬 DACL -> 回傳 None。"""
+    raw_f = str(file_hp)
+    if is_symlink_or_reparse(raw_f) or has_symlink_raw_path(raw_f):
+        raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink file target after private move: {raw_f}")
+    st_f = os.lstat(raw_f)
+    if not stat.S_ISREG(st_f.st_mode):
+        raise YscbError(ErrorCode.ACCESS_DENIED, f"Private move file target is not a regular file: {raw_f}")
+    if IS_WINDOWS:
+        payload = read_nofollow_regular_bytes(raw_f, max_bytes=max(1, int(st_f.st_size) + 65536))
+        if payload is None:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), raw_f)
+        atomic_write_bytes(file_hp, payload, file_mode=0o600)
+    else:
+        os.chmod(raw_f, 0o600)
+
+
+def _tighten_private_moved_target(dst_hp: HostPath) -> None:
+    """輸入搬移後目標 HostPath dst_hp -> 針對常規檔套用 0o600／Win32 專屬 DACL，針對目錄子樹逐層收緊目錄 0o700／DACL 與子檔案 0o600／DACL（含非 UTF-8 項目防護）-> 回傳 None。"""
+    raw_dst = str(dst_hp)
+    if is_symlink_or_reparse(raw_dst):
+        raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink target after private move: {raw_dst}")
+    if os.path.isdir(raw_dst):
+        ensure_private_dir(dst_hp)
+        # Why: 強制 skip_non_utf8=False 防止移入 config.local 之非 UTF-8 子項未收緊權限而外洩。
+        for _cur_dir, entries in walk_nonsymlink_dir_tree(raw_dst, ignored_dir_prefixes=(), skip_non_utf8=False):
+            for ent in entries:
+                if is_atomic_staging_filename(ent.name) or ent.is_symlink() or is_symlink_or_reparse(ent.path):
+                    continue
+                is_dir = ent.is_dir(follow_symlinks=False)
+                is_file = False if is_dir else ent.is_file(follow_symlinks=False)
+                if not is_dir and not is_file:
+                    continue
+                try:
+                    child_hp = HostPath(ent.path)
+                except ValueError as exc:
+                    if not IS_WINDOWS:
+                        st_raw = os.lstat(ent.path)
+                        if is_dir and stat.S_ISDIR(st_raw.st_mode):
+                            os.chmod(ent.path, 0o700)
+                            continue
+                        if is_file and stat.S_ISREG(st_raw.st_mode):
+                            os.chmod(ent.path, 0o600)
+                            continue
+                    raise YscbError(
+                        ErrorCode.ACCESS_DENIED,
+                        f"Cannot tighten permissions for non-UTF-8 path in private move target: {ent.path!r}",
+                    ) from exc
+                if is_dir:
+                    ensure_private_dir(child_hp)
+                else:
+                    _tighten_private_moved_file(child_hp)
+    elif os.path.isfile(raw_dst):
+        _tighten_private_moved_file(dst_hp)
+
+
+def _ensure_private_mount_ancestors(root_dir: HostPath, target_dir: HostPath) -> None:
+    """輸入掛載根 root_dir 與目標目錄 target_dir -> 由根至目標逐層執行 ensure_private_dir 套用 0o700 與 Win32 擁有者專屬 DACL -> 回傳 None，含連結拋 ACCESS_DENIED。"""
+    ensure_private_dir(root_dir)
+    if target_dir.comparison_key == root_dir.comparison_key:
+        return
+    rel = os.path.relpath(str(target_dir), str(root_dir))
+    cur = root_dir
+    for seg in Path(rel).parts:
+        if seg in ("", "."):
+            continue
+        cur = cur.join(seg)
+        ensure_private_dir(cur)
+
+
+def vfs_prepare_move_collision(raw_src: str, raw_dst: str, *, err_dst: str) -> None:
+    """輸入來源與目標實體路徑及錯誤顯示標籤 -> 以 lstat 對齊跨平台檔目碰撞例外（EISDIR、ENOTDIR、ENOTEMPTY）並於 Windows 預先移除空目標目錄以支援原子覆蓋；同實體大小寫僅異更名直接放行 -> 回傳 None。"""
+    if not os.path.lexists(raw_dst):
+        return
+    try:
+        if os.path.lexists(raw_src) and os.path.samefile(raw_src, raw_dst):
+            return
+    except OSError:
+        pass
+    if is_symlink_or_reparse(raw_dst):
+        raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing move onto symlink or reparse target: {err_dst}")
+    src_is_dir = os.path.isdir(raw_src) and not is_symlink_or_reparse(raw_src)
+    dst_is_dir = os.path.isdir(raw_dst)
+    if not src_is_dir and dst_is_dir:
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), err_dst)
+    if src_is_dir and not dst_is_dir:
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), err_dst)
+    if src_is_dir and dst_is_dir:
+        with os.scandir(raw_dst) as it:
+            if next(it, None) is not None:
+                raise OSError(errno.ENOTEMPTY, os.strerror(errno.ENOTEMPTY), err_dst)
+        if IS_WINDOWS:
+            os.rmdir(raw_dst)
 
 
 def _physical_write_bytes_atomic(
@@ -270,29 +403,49 @@ def _physical_write_bytes_atomic(
     data: bytes,
     *,
     before_replace: Optional[BeforeReplaceHook] = None,
+    expose_path: bool = True,
 ) -> None:
+    """輸入 scheme、root_dir、uri、data: bytes、before_replace 與 expose_path -> 解析非根目標（config.local 強制 0o700 父鏈與 0o600 檔案權限／Win32 DACL）並呼叫 atomic_write_bytes -> 回傳 None，目錄拋 IsADirectoryError。"""
     if not isinstance(data, bytes):
         raise ValueError(f"write_bytes_atomic requires plain bytes, got {type(data).__name__}")
     target = _resolve_physical_dir_target(scheme, root_dir, uri, allow_root=False)
     raw_t = str(target)
+    err_target = raw_t if expose_path else str(uri)
     if os.path.isdir(raw_t) and not is_symlink_or_reparse(raw_t):
-        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), raw_t)
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), err_target)
+    is_private_scheme = scheme == "config.local"
     try:
-        atomic_write_bytes(target, data, before_replace=before_replace)
+        if is_private_scheme:
+            _ensure_private_mount_ancestors(root_dir, HostPath(target.path.parent))
+        atomic_write_bytes(
+            target,
+            data,
+            before_replace=before_replace,
+            file_mode=0o600 if is_private_scheme else None,
+        )
     except YscbError as exc:
         if exc.detail.code == ErrorCode.SECURITY_GATED:
             raise YscbError(ErrorCode.ACCESS_DENIED, exc.detail.message, remediation=exc.detail.remediation) from exc
         raise
 
 
-def _physical_delete(scheme: str, root_dir: HostPath, uri: SemanticUri, *, recursive: bool = False) -> bool:
+def _physical_delete(
+    scheme: str,
+    root_dir: HostPath,
+    uri: SemanticUri,
+    *,
+    recursive: bool = False,
+    expose_path: bool = True,
+) -> bool:
+    """輸入 scheme、root_dir、uri、recursive 與 expose_path -> 解析非根目標拒 symlink，分派刪樹、rmdir 或 unlink -> 回傳 bool，違規拋 ACCESS_DENIED。"""
     require_pure_bool(recursive, "recursive")
     target = _resolve_physical_dir_target(scheme, root_dir, uri, allow_root=False)
     raw_t = str(target)
+    err_target = raw_t if expose_path else str(uri)
     if not os.path.lexists(raw_t):
         return False
     if is_symlink_or_reparse(raw_t):
-        raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing to delete symlink or reparse target: {raw_t}")
+        raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing to delete symlink or reparse target: {err_target}")
     if os.path.isdir(raw_t):
         if recursive:
             _robust_rmtree_nonsymlink(target)
@@ -303,53 +456,128 @@ def _physical_delete(scheme: str, root_dir: HostPath, uri: SemanticUri, *, recur
     return True
 
 
-def _physical_move(scheme: str, root_dir: HostPath, src: SemanticUri, dst: SemanticUri) -> None:
+def _physical_move(
+    scheme: str,
+    root_dir: HostPath,
+    src: SemanticUri,
+    dst: SemanticUri,
+    *,
+    expose_path: bool = True,
+) -> None:
+    """輸入 scheme、root_dir、src、dst 與 expose_path -> 防移入子孫、掃子樹無 symlink 並重試 os.replace -> 回傳 None，含 symlink 拋 SECURITY_GATED。"""
     src_hp = _resolve_physical_dir_target(scheme, root_dir, src, allow_root=False)
     dst_hp = _resolve_physical_dir_target(scheme, root_dir, dst, allow_root=False)
     raw_src = str(src_hp)
     raw_dst = str(dst_hp)
     if not os.path.lexists(raw_src):
-        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), raw_src)
-    if src_hp == dst_hp:
-        return
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), raw_src if expose_path else str(src))
+    dst_leaf = dst.rel_path.rsplit("/", 1)[-1]
+    if os.path.normpath(raw_src) == os.path.normpath(raw_dst):
+        src_leaf = os.path.basename(raw_src)
+        if src_leaf == dst_leaf:
+            return
+        if src_leaf.casefold() != dst_leaf.casefold():
+            return
+        raw_dst = os.path.join(os.path.dirname(raw_src), dst_leaf)
     trimmed_src = src_hp.comparison_key.rstrip("/\\")
     src_prefix = f"{trimmed_src}{os.sep}"
     if dst_hp.comparison_key.startswith(src_prefix):
         raise ValueError(f"Cannot move directory '{src}' into its own descendant '{dst}'.")
-    os.makedirs(str(dst_hp.path.parent), exist_ok=True)
+    is_private_scheme = scheme == "config.local"
+    if is_private_scheme:
+        _ensure_private_mount_ancestors(root_dir, HostPath(dst_hp.path.parent))
+    else:
+        os.makedirs(str(dst_hp.path.parent), exist_ok=True)
+    if os.path.islink(raw_src) or is_symlink_or_reparse(raw_src):
+        err_src = raw_src if expose_path else str(src)
+        raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing move of symlink or reparse point: {err_src}")
+    if os.path.isdir(raw_src):
+        for cur_r, d_names, f_names in os.walk(raw_src, followlinks=False):
+            for child_n in (*d_names, *f_names):
+                child_p = os.path.join(cur_r, child_n)
+                if os.path.islink(child_p) or is_symlink_or_reparse(child_p):
+                    raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing directory move containing symlink under '{src}'.")
+    err_dst = raw_dst if expose_path else str(dst)
     if has_symlink_raw_path(raw_dst):
-        raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing move destination traversing symlink: {raw_dst}")
-    _replace_entry_with_retry(raw_src, raw_dst)
+        raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing move destination traversing symlink: {err_dst}")
+    vfs_prepare_move_collision(raw_src, raw_dst, err_dst=err_dst)
+    is_same_case_only = False
+    try:
+        is_same_case_only = (
+            os.path.normpath(raw_src) != os.path.normpath(raw_dst)
+            and os.path.lexists(raw_dst)
+            and os.path.samefile(raw_src, raw_dst)
+        )
+    except OSError:
+        is_same_case_only = False
+    if is_same_case_only:
+        parent_dir = os.path.dirname(raw_src)
+        tmp_hop = os.path.join(parent_dir, f".tmp_case_{os.getpid()}_{time.monotonic_ns()}")
+        vfs_replace_entry_with_retry(raw_src, tmp_hop)
+        try:
+            vfs_replace_entry_with_retry(tmp_hop, raw_dst)
+        except BaseException:
+            if os.path.lexists(tmp_hop) and not os.path.lexists(raw_src):
+                try:
+                    vfs_replace_entry_with_retry(tmp_hop, raw_src)
+                except OSError:
+                    pass
+            raise
+    else:
+        vfs_replace_entry_with_retry(raw_src, raw_dst)
+    if is_private_scheme:
+        _tighten_private_moved_target(HostPath(raw_dst))
 
 
-def _physical_mkdir(scheme: str, root_dir: HostPath, uri: SemanticUri, *, parents: bool = True) -> None:
+def _physical_mkdir(
+    scheme: str,
+    root_dir: HostPath,
+    uri: SemanticUri,
+    *,
+    parents: bool = True,
+    expose_path: bool = True,
+) -> None:
+    """輸入 scheme、root_dir、uri、parents 與 expose_path -> 拒同名檔或 symlink 後建目錄（config.local 套用 0o700 與 Win32 擁有者 DACL）並重驗無 symlink -> 回傳 None，衝突拋 FileExistsError。"""
     require_pure_bool(parents, "parents")
     target = _resolve_physical_dir_target(scheme, root_dir, uri, allow_root=True)
     raw_t = str(target)
+    err_target = raw_t if expose_path else str(uri)
+    is_private_scheme = scheme == "config.local"
     if os.path.lexists(raw_t):
         if is_symlink_or_reparse(raw_t):
-            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink target in mkdir: {raw_t}")
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink target in mkdir: {err_target}")
         if not os.path.isdir(raw_t):
-            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), raw_t)
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), err_target)
+        if is_private_scheme:
+            _ensure_private_mount_ancestors(root_dir, target)
         return
-    if parents:
+    if is_private_scheme:
+        if not parents and target.comparison_key != root_dir.comparison_key:
+            ensure_private_dir(root_dir)
+            if not os.path.isdir(str(target.path.parent)):
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), err_target)
+        _ensure_private_mount_ancestors(root_dir, target)
+    elif parents:
         os.makedirs(raw_t, exist_ok=True)
     else:
         os.makedirs(str(root_dir), exist_ok=True)
         os.mkdir(raw_t)
     if has_symlink_raw_path(raw_t):
-        raise YscbError(ErrorCode.ACCESS_DENIED, f"Directory path traverses symlink after mkdir: {raw_t}")
+        raise YscbError(ErrorCode.ACCESS_DENIED, f"Directory path traverses symlink after mkdir: {err_target}")
 
 
 class _VfsProviderInternals:
+    """保存 PhysicalDirectoryProvider 根目錄之內部表。以 WeakKeyDictionary 免阻礙 GC，供 KernelVfs 旁路公開能力遮罩。"""
     physical_roots: ClassVar[WeakKeyDictionary[PhysicalDirectoryProvider, tuple[str, HostPath]]] = WeakKeyDictionary()
 
     @classmethod
     def register_physical(cls, inst: PhysicalDirectoryProvider, scheme: str, root_dir: HostPath) -> None:
+        """輸入已驗證 PhysicalDirectoryProvider、scheme 與 root_dir: HostPath -> 存入 WeakKeyDictionary（無 I/O）-> 回傳 None 供特權反查。"""
         cls.physical_roots[inst] = (scheme, root_dir)
 
     @classmethod
     def resolve_unmasked(cls, prov: VfsProvider, uri: SemanticUri) -> Optional[HostPath]:
+        """輸入 prov: VfsProvider 與 uri: SemanticUri -> 實體後端旁路 PHYSICAL_PATH 解析 HostPath，餘呼 try_get_physical_path -> 回傳 Optional[HostPath]。"""
         if isinstance(prov, PhysicalDirectoryProvider):
             meta = cls.physical_roots.get(prov)
             if meta is not None:
@@ -365,6 +593,7 @@ class _VfsProviderInternals:
         *,
         before_replace: Optional[BeforeReplaceHook] = None,
     ) -> None:
+        """輸入 prov: VfsProvider、uri、data: bytes 與 before_replace -> 實體後端直呼 _physical_write_bytes_atomic 旁路唯讀 -> 回傳 None，餘呼公開方法。"""
         if isinstance(prov, PhysicalDirectoryProvider):
             meta = cls.physical_roots.get(prov)
             if meta is not None:
@@ -374,6 +603,7 @@ class _VfsProviderInternals:
 
     @classmethod
     def kernel_delete(cls, prov: VfsProvider, uri: SemanticUri, *, recursive: bool = False) -> bool:
+        """輸入 prov: VfsProvider、非根 uri 與 recursive: bool -> 實體後端直呼 _physical_delete 旁路 WRITABLE -> 回傳 bool，餘委派公開 delete。"""
         if isinstance(prov, PhysicalDirectoryProvider):
             meta = cls.physical_roots.get(prov)
             if meta is not None:
@@ -382,6 +612,7 @@ class _VfsProviderInternals:
 
     @classmethod
     def kernel_move(cls, prov: VfsProvider, src: SemanticUri, dst: SemanticUri) -> None:
+        """輸入 prov: VfsProvider 與非根 src, dst: SemanticUri -> 實體後端直呼 _physical_move 旁路 WRITABLE -> 回傳 None，餘委派公開 move。"""
         if isinstance(prov, PhysicalDirectoryProvider):
             meta = cls.physical_roots.get(prov)
             if meta is not None:
@@ -391,6 +622,7 @@ class _VfsProviderInternals:
 
     @classmethod
     def kernel_mkdir(cls, prov: VfsProvider, uri: SemanticUri, *, parents: bool = True) -> None:
+        """輸入 prov: VfsProvider、uri 與 parents: bool -> 實體後端直呼 _physical_mkdir 旁路 WRITABLE -> 回傳 None，餘委派公開 mkdir，衝突拋 FileExistsError。"""
         if isinstance(prov, PhysicalDirectoryProvider):
             meta = cls.physical_roots.get(prov)
             if meta is not None:
@@ -400,7 +632,7 @@ class _VfsProviderInternals:
 
 
 def vfs_try_resolve_unmasked_host_path(prov: VfsProvider, uri: SemanticUri) -> Optional[HostPath]:
-    """Internal VFS helper resolving physical HostPath for kernel routing even when PHYSICAL_PATH is masked."""
+    """輸入 prov: VfsProvider 與 uri: SemanticUri（KernelVfs 專用）-> 委派 resolve_unmasked 旁路遮罩解析 -> 回傳 Optional[HostPath]，越界拋 ACCESS_DENIED。"""
     return _VfsProviderInternals.resolve_unmasked(prov, uri)
 
 
@@ -411,27 +643,27 @@ def vfs_kernel_write_bytes_atomic(
     *,
     before_replace: Optional[BeforeReplaceHook] = None,
 ) -> None:
-    """Internal privileged write bypassing PhysicalDirectoryProvider base_capabilities for KernelVfs."""
+    """輸入 prov: VfsProvider, uri, data: bytes, before_replace -> 委派 kernel_write_bytes_atomic 旁路實體唯讀 -> 回傳 None，虛擬唯讀拋 READONLY_VIOLATION。"""
     _VfsProviderInternals.kernel_write_bytes_atomic(prov, uri, data, before_replace=before_replace)
 
 
 def vfs_kernel_delete(prov: VfsProvider, uri: SemanticUri, *, recursive: bool = False) -> bool:
-    """Internal privileged delete bypassing PhysicalDirectoryProvider base_capabilities for KernelVfs."""
+    """輸入 prov: VfsProvider、非根 uri 與 recursive: bool -> 委派 kernel_delete 旁路實體公開唯讀遮罩刪除 -> 回傳 bool，遇 symlink 拋 ACCESS_DENIED。"""
     return _VfsProviderInternals.kernel_delete(prov, uri, recursive=recursive)
 
 
 def vfs_kernel_move(prov: VfsProvider, src: SemanticUri, dst: SemanticUri) -> None:
-    """Internal privileged move bypassing PhysicalDirectoryProvider base_capabilities for KernelVfs."""
+    """輸入 prov: VfsProvider, src, dst: SemanticUri -> 委派 kernel_move 旁路唯讀遮罩搬移 -> 回傳 None，缺拋 FileNotFoundError，symlink 拋 SECURITY_GATED。"""
     _VfsProviderInternals.kernel_move(prov, src, dst)
 
 
 def vfs_kernel_mkdir(prov: VfsProvider, uri: SemanticUri, *, parents: bool = True) -> None:
-    """Internal privileged mkdir bypassing PhysicalDirectoryProvider base_capabilities for KernelVfs."""
+    """輸入 prov: VfsProvider, uri, parents: bool -> 委派 kernel_mkdir 旁路唯讀遮罩建目錄 -> 回傳 None，衝突拋 FileExistsError，越界拋 ACCESS_DENIED。"""
     _VfsProviderInternals.kernel_mkdir(prov, uri, parents=parents)
 
 
 class PhysicalDirectoryProvider:
-    """Sandboxed 1:1 physical directory provider enforcing symlink-free containment and atomic writes."""
+    """1:1 映射宿主目錄之沙盒 Provider。屬性建構後不可變且根無 symlink；無內部鎖，open_read 串流由呼叫端 close 釋放 fd。"""
 
     def __init__(
         self,
@@ -441,6 +673,7 @@ class PhysicalDirectoryProvider:
         base_capabilities: VfsCapabilities,
         description: str = "",
     ) -> None:
+        """輸入 scheme、root_dir: HostPath、base_capabilities 與 description -> 驗型別與根無 symlink 後註冊 -> 回傳 None，違規拋 ValueError 或 ACCESS_DENIED。"""
         clean_scheme = _validate_vfs_scheme(scheme)
         if not isinstance(root_dir, HostPath):
             raise ValueError(f"PhysicalDirectoryProvider requires HostPath root_dir, got {root_dir!r}")
@@ -457,45 +690,53 @@ class PhysicalDirectoryProvider:
 
     @property
     def scheme(self) -> str:
+        """唯讀屬性 (no lock, no OS I/O) -> 回傳建構期通過 _validate_vfs_scheme 之 _scheme -> 恆回傳小寫 str。"""
         return self._scheme
 
     @property
     def base_capabilities(self) -> VfsCapabilities:
+        """唯讀屬性 (no lock, no OS I/O) -> 回傳建構期綁定之 _base_capabilities -> 恆回傳 VfsCapabilities 旗標。"""
         return self._base_capabilities
 
     @property
     def description(self) -> str:
+        """唯讀屬性 (no lock, no OS I/O) -> 回傳建構期驗證為純 str 之 _description -> 恆回傳 str 供診斷使用且絕不拋錯。"""
         return self._description
 
     def _resolve_target(self, uri: SemanticUri, *, allow_root: bool) -> HostPath:
+        """輸入 uri: SemanticUri 與 allow_root: bool -> 委派 _resolve_physical_dir_target 驗 scheme 與 _root_dir 邊界 -> 回傳 HostPath，越界拋 ACCESS_DENIED。"""
         return _resolve_physical_dir_target(self._scheme, self._root_dir, uri, allow_root=allow_root)
 
     def _require_writable(self) -> None:
+        """內部守衛（無參無鎖無 OS I/O）-> 檢查 _base_capabilities 是否含 VfsCapabilities.WRITABLE -> 可寫回傳 None，唯讀拋 READONLY_VIOLATION。"""
         if VfsCapabilities.WRITABLE not in self._base_capabilities:
             raise YscbError(ErrorCode.READONLY_VIOLATION, f"Physical scheme '{self._scheme}://' is read-only.")
 
     def get_capabilities(self, uri: SemanticUri) -> VfsCapabilities:
+        """輸入 uri: SemanticUri -> 呼叫 _resolve_target(allow_root=True) 驗 URI 與根未遭調包 -> 回傳 _base_capabilities，越界拋 ACCESS_DENIED。"""
         _ = self._resolve_target(uri, allow_root=True)
         return self._base_capabilities
 
     def exists(self, uri: SemanticUri) -> bool:
+        """輸入 uri: SemanticUri -> 解析目標拒末端 symlink/reparse 後以 os.path.lexists 探測 -> 回傳 bool，違規依能力遮罩路徑拋 ACCESS_DENIED。"""
         target = self._resolve_target(uri, allow_root=True)
         raw_t = str(target)
         if is_symlink_or_reparse(raw_t):
-            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink or reparse target: {raw_t}")
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink or reparse target: {raw_t if VfsCapabilities.PHYSICAL_PATH in self._base_capabilities else str(uri)}")
         return os.path.lexists(raw_t)
 
     def stat(self, uri: SemanticUri) -> VfsStat:
+        """輸入 uri: SemanticUri -> 解析目標拒 symlink 後以 os.lstat 組 VfsStat（目錄 size_bytes=0）-> 缺失回傳 exists=False，遇 symlink 拋 ACCESS_DENIED。"""
         target = self._resolve_target(uri, allow_root=True)
         raw_t = str(target)
         if is_symlink_or_reparse(raw_t):
-            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink or reparse target: {raw_t}")
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink or reparse target: {raw_t if VfsCapabilities.PHYSICAL_PATH in self._base_capabilities else str(uri)}")
         try:
             st = os.lstat(raw_t)
         except FileNotFoundError:
             return VfsStat(exists=False, is_dir=False, is_readonly=False, size_bytes=0, mtime_ns=0, ino=0)
         if stat.S_ISLNK(st.st_mode):
-            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink target: {raw_t}")
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink target: {raw_t if VfsCapabilities.PHYSICAL_PATH in self._base_capabilities else str(uri)}")
         is_dir = stat.S_ISDIR(st.st_mode)
         return VfsStat(
             exists=True,
@@ -506,73 +747,99 @@ class PhysicalDirectoryProvider:
             ino=int(st.st_ino),
         )
 
+    def _err_label(self, uri: SemanticUri, raw_t: str) -> str:
+        """輸入 uri: SemanticUri 與 raw_t: str（無鎖無 I/O）-> 依 PHYSICAL_PATH 能力擇一回傳 raw_t 或 str(uri) -> 防例外洩漏宿主路徑。"""
+        return raw_t if VfsCapabilities.PHYSICAL_PATH in self._base_capabilities else str(uri)
+
     def read_bytes(self, uri: SemanticUri) -> bytes:
+        """輸入非根 uri: SemanticUri -> 驗 READABLE 後以 read_nofollow_regular_bytes 讀取 -> 回傳 bytes，缺失拋 FileNotFoundError，目錄拋 IsADirectoryError。"""
         if VfsCapabilities.READABLE not in self._base_capabilities:
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Scheme '{self._scheme}://' is not readable.")
         target = self._resolve_target(uri, allow_root=False)
         raw_t = str(target)
-        data = read_nofollow_regular_bytes(raw_t)
+        err_lbl = self._err_label(uri, raw_t)
+        try:
+            data = read_nofollow_regular_bytes(raw_t)
+        except FileNotFoundError as exc:
+            if VfsCapabilities.PHYSICAL_PATH not in self._base_capabilities:
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), err_lbl) from exc
+            raise
         if data is None:
             if os.path.isdir(raw_t) and not is_symlink_or_reparse(raw_t):
-                raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), raw_t)
-            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing to read non-regular or symlinked path: {raw_t}")
+                raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), err_lbl)
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing to read non-regular or symlinked path: {err_lbl}")
         return data
 
     def open_read(self, uri: SemanticUri) -> BinaryIO:
+        """輸入非根 uri -> 驗 READABLE 後最多 6 次重試 lstat、O_NOFOLLOW|O_NONBLOCK 開檔與 fstat inode 比對 -> 回傳 BufferedReader，違規拋 ACCESS_DENIED。"""
         if VfsCapabilities.READABLE not in self._base_capabilities:
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Scheme '{self._scheme}://' is not readable.")
         target = self._resolve_target(uri, allow_root=False)
         raw_t = str(target)
+        err_lbl = self._err_label(uri, raw_t)
         for attempt in range(6):
             if has_symlink_raw_path(raw_t):
-                raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink path in open_read: {raw_t}")
+                raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink path in open_read: {err_lbl}")
             try:
                 l_st = os.lstat(raw_t)
-            except FileNotFoundError:
+            except FileNotFoundError as exc:
                 if IS_WINDOWS and attempt < 5:
                     time.sleep(0.005 * (attempt + 1))
                     continue
+                if VfsCapabilities.PHYSICAL_PATH not in self._base_capabilities:
+                    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), err_lbl) from exc
                 raise
             if stat.S_ISLNK(l_st.st_mode):
-                raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink target in open_read: {raw_t}")
+                raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink target in open_read: {err_lbl}")
             if stat.S_ISDIR(l_st.st_mode):
-                raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), raw_t)
+                raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), err_lbl)
             if not stat.S_ISREG(l_st.st_mode):
-                raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing non-regular file in open_read: {raw_t}")
+                raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing non-regular file in open_read: {err_lbl}")
             try:
+                # Why: 開檔前 lstat 有 TOCTOU 視窗，開檔後須以 fstat 重驗一般檔並核對 (st_ino, st_dev) 未遭置換。
                 fd = os.open(raw_t, _NOFOLLOW_OPEN_FLAGS)
             except PermissionError:
                 if IS_WINDOWS and attempt < 5 and not has_symlink_raw_path(raw_t):
                     time.sleep(0.005 * (attempt + 1))
                     continue
                 raise
-            except FileNotFoundError:
+            except FileNotFoundError as exc:
                 if IS_WINDOWS and attempt < 5:
                     time.sleep(0.005 * (attempt + 1))
                     continue
+                if VfsCapabilities.PHYSICAL_PATH not in self._base_capabilities:
+                    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), err_lbl) from exc
                 raise
             except OSError as exc:
                 if not IS_WINDOWS and exc.errno in (errno.ELOOP, errno.ENXIO, errno.EOPNOTSUPP, errno.EMLINK):
                     raise YscbError(
                         ErrorCode.ACCESS_DENIED,
-                        f"Refusing non-regular or symlink target in open_read: {raw_t}",
+                        f"Refusing non-regular or symlink target in open_read: {err_lbl}",
                     ) from exc
                 raise
             fd_owned = True
             try:
                 f_st = os.fstat(fd)
                 if stat.S_ISDIR(f_st.st_mode):
-                    raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), raw_t)
+                    raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), err_lbl)
                 if not stat.S_ISREG(f_st.st_mode) or has_symlink_raw_path(raw_t):
                     raise YscbError(
                         ErrorCode.ACCESS_DENIED,
-                        f"Refusing non-regular or symlinked file in open_read: {raw_t}",
+                        f"Refusing non-regular or symlinked file in open_read: {err_lbl}",
                     )
-                if IS_WINDOWS and (f_st.st_ino, f_st.st_dev) != (l_st.st_ino, l_st.st_dev) and attempt < 5:
+                if (
+                    (l_st.st_ino != 0 or f_st.st_ino != 0)
+                    and (f_st.st_ino, f_st.st_dev) != (l_st.st_ino, l_st.st_dev)
+                ):
                     os.close(fd)
                     fd_owned = False
-                    time.sleep(0.005 * (attempt + 1))
-                    continue
+                    if attempt < 5:
+                        time.sleep(0.005 * (attempt + 1))
+                        continue
+                    raise YscbError(
+                        ErrorCode.ACCESS_DENIED,
+                        f"Concurrent file inode replacement detected in open_read: {err_lbl}",
+                    )
                 if not IS_WINDOWS:
                     os.set_blocking(fd, True)
                 os.set_inheritable(fd, False)
@@ -586,7 +853,7 @@ class PhysicalDirectoryProvider:
                     except OSError:
                         pass
                 raise
-        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), raw_t)
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), err_lbl)
 
     def write_bytes_atomic(
         self,
@@ -595,33 +862,64 @@ class PhysicalDirectoryProvider:
         *,
         before_replace: Optional[BeforeReplaceHook] = None,
     ) -> None:
+        """輸入非根 uri、data: bytes 與 before_replace -> 驗 _require_writable 後委派 _physical_write_bytes_atomic -> 回傳 None，唯讀拋 READONLY_VIOLATION。"""
         self._require_writable()
-        _physical_write_bytes_atomic(self._scheme, self._root_dir, uri, data, before_replace=before_replace)
+        _physical_write_bytes_atomic(
+            self._scheme,
+            self._root_dir,
+            uri,
+            data,
+            before_replace=before_replace,
+            expose_path=(VfsCapabilities.PHYSICAL_PATH in self._base_capabilities),
+        )
 
     def delete(self, uri: SemanticUri, *, recursive: bool = False) -> bool:
+        """輸入非根 uri: SemanticUri 與 recursive: bool -> 驗 _require_writable 後委派 _physical_delete 防 symlink 刪除 -> 回傳 bool，唯讀拋 READONLY_VIOLATION。"""
         self._require_writable()
-        return _physical_delete(self._scheme, self._root_dir, uri, recursive=recursive)
+        return _physical_delete(
+            self._scheme,
+            self._root_dir,
+            uri,
+            recursive=recursive,
+            expose_path=(VfsCapabilities.PHYSICAL_PATH in self._base_capabilities),
+        )
 
     def move(self, src: SemanticUri, dst: SemanticUri) -> None:
+        """輸入同 scheme 非根 src, dst: SemanticUri -> 驗 _require_writable 後委派 _physical_move 防 symlink 搬移 -> 回傳 None，唯讀拋 READONLY_VIOLATION。"""
         self._require_writable()
-        _physical_move(self._scheme, self._root_dir, src, dst)
+        _physical_move(
+            self._scheme,
+            self._root_dir,
+            src,
+            dst,
+            expose_path=(VfsCapabilities.PHYSICAL_PATH in self._base_capabilities),
+        )
 
     def mkdir(self, uri: SemanticUri, *, parents: bool = True) -> None:
+        """輸入 uri: SemanticUri, parents: bool -> 驗 _require_writable 委派 _physical_mkdir 建目錄 -> 回傳 None，唯讀拋 READONLY_VIOLATION，衝突拋 FileExistsError。"""
         self._require_writable()
-        _physical_mkdir(self._scheme, self._root_dir, uri, parents=parents)
+        _physical_mkdir(
+            self._scheme,
+            self._root_dir,
+            uri,
+            parents=parents,
+            expose_path=(VfsCapabilities.PHYSICAL_PATH in self._base_capabilities),
+        )
 
     def iter_entries(self, uri: SemanticUri, *, recursive: bool = False) -> Iterator[SemanticUri]:
+        """輸入目錄 uri 與 recursive: bool -> 驗 ENUMERABLE 後掃描並濾暫存檔、symlink 與 '@' -> 回傳排序 SemanticUri 迭代器，檔案拋 NotADirectoryError。"""
         require_pure_bool(recursive, "recursive")
         if VfsCapabilities.ENUMERABLE not in self._base_capabilities:
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Scheme '{self._scheme}://' is not enumerable.")
         target = self._resolve_target(uri, allow_root=True)
         raw_t = str(target)
+        err_lbl = self._err_label(uri, raw_t)
         if not os.path.lexists(raw_t):
             return iter(())
         if is_symlink_or_reparse(raw_t):
-            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink directory in iter_entries: {raw_t}")
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink directory in iter_entries: {err_lbl}")
         if not os.path.isdir(raw_t):
-            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), raw_t)
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), err_lbl)
         real_root = safe_realpath(str(self._root_dir))
         collected: list[SemanticUri] = []
         if not recursive:
@@ -635,19 +933,23 @@ class PhysicalDirectoryProvider:
                 child_uri = uri.join(ent.name) if uri.rel_path else SemanticUri(self._scheme, ent.name)
                 collected.append(child_uri)
             return iter(collected)
-        for cur_dir, entries in walk_nonsymlink_dir_tree(raw_t, ignored_dir_prefixes=(".tmp_", ".staging_")):
+        # Why: 列舉濾除 atomic_write_bytes 暫存檔、symlink/reparse 與 '@'，防中介檔外洩或 @/ 佔位符衝突。
+        walk_base = safe_realpath(raw_t) if uri.rel_path else real_root
+        for cur_dir, entries in walk_nonsymlink_dir_tree(raw_t, ignored_dir_prefixes=()):
             for ent in entries:
                 if is_atomic_staging_filename(ent.name) or ent.is_symlink() or is_symlink_or_reparse(ent.path):
                     continue
-                rel_os = os.path.relpath(os.path.join(cur_dir, ent.name), real_root)
+                rel_os = os.path.relpath(os.path.join(cur_dir, ent.name), walk_base)
                 rel_parts = tuple(p for p in Path(rel_os).parts if p not in ("", "."))
-                if not rel_parts or rel_parts[0] == "@" or any(not is_valid_relative_segment(p) for p in rel_parts):
+                if not rel_parts or "@" in rel_parts or any(not is_valid_relative_segment(p) for p in rel_parts):
                     continue
-                collected.append(SemanticUri(self._scheme, "/".join(rel_parts)))
+                sub_rel = "/".join(rel_parts)
+                collected.append(uri.join(sub_rel) if uri.rel_path else SemanticUri(self._scheme, sub_rel))
         collected.sort(key=lambda item: item.rel_path)
         return iter(collected)
 
     def try_get_physical_path(self, uri: SemanticUri) -> Optional[HostPath]:
+        """輸入 uri: SemanticUri -> 先呼叫 _resolve_target(allow_root=True) 驗沙盒邊界再判 PHYSICAL_PATH -> 具備回傳 HostPath、否則 None，越界拋 ACCESS_DENIED。"""
         target = self._resolve_target(uri, allow_root=True)
         if VfsCapabilities.PHYSICAL_PATH not in self._base_capabilities:
             return None
@@ -655,24 +957,28 @@ class PhysicalDirectoryProvider:
 
 
 class _VfsMemFileNode:
+    """MemoryVfsProvider 檔案節點 __slots__ 容器。受外層 _lock 保護，data 存不可變 bytes 且無 OS 資源需釋放。"""
     __slots__ = ("data", "mtime_ns", "ino")
 
     def __init__(self, data: bytes, mtime_ns: int, ino: int) -> None:
+        """輸入 data: bytes、mtime_ns: int 與 ino: int -> 直接寫入 __slots__ 欄位（無鎖無 I/O）-> 回傳 None，供持鎖建立檔案節點。"""
         self.data = data
         self.mtime_ns = mtime_ns
         self.ino = ino
 
 
 class _VfsMemDirNode:
+    """MemoryVfsProvider 目錄節點 __slots__ 容器。受外層 _lock 保護，存 mtime_ns 與 ino，階層由字典鍵前綴維護。"""
     __slots__ = ("mtime_ns", "ino")
 
     def __init__(self, mtime_ns: int, ino: int) -> None:
+        """輸入 mtime_ns: int 與 ino: int -> 直接寫入 __slots__ 欄位（無鎖無 OS I/O）-> 回傳 None，供建構根目錄或持鎖建立子目錄。"""
         self.mtime_ns = mtime_ns
         self.ino = ino
 
 
 class MemoryVfsProvider:
-    """Zero-disk thread-safe in-memory VFS provider without PHYSICAL_PATH capability."""
+    """零磁碟、執行緒安全且禁 PHYSICAL_PATH 之記憶體 Provider。根 '' (ino=1) 常駐 _dirs，狀態全受單一 RLock 保護。"""
 
     def __init__(
         self,
@@ -683,6 +989,7 @@ class MemoryVfsProvider:
         ),
         description: str = "",
     ) -> None:
+        """輸入 scheme、無 PHYSICAL_PATH 之 base_capabilities 與 description -> 驗參後建 RLock 與根 '' (ino=1) -> 回傳 None，違規拋 ValueError。"""
         clean_scheme = _validate_vfs_scheme(scheme)
         if not isinstance(base_capabilities, VfsCapabilities):
             raise ValueError(f"MemoryVfsProvider requires VfsCapabilities, got {base_capabilities!r}")
@@ -699,30 +1006,34 @@ class MemoryVfsProvider:
 
     @property
     def scheme(self) -> str:
+        """唯讀屬性 (no lock, no OS I/O) -> 回傳建構期通過 _validate_vfs_scheme 之 _scheme -> 恆回傳小寫 str。"""
         return self._scheme
 
     @property
     def base_capabilities(self) -> VfsCapabilities:
+        """唯讀屬性 (no lock, no OS I/O) -> 回傳建構期驗證無 PHYSICAL_PATH 之 _base_capabilities -> 回傳 VfsCapabilities。"""
         return self._base_capabilities
 
     @property
     def description(self) -> str:
+        """唯讀屬性 (no lock, no OS I/O) -> 回傳建構期驗證為純 str 之 _description -> 恆回傳 str 供診斷檢視且絕不拋錯。"""
         return self._description
 
     def _alloc_ino_locked(self) -> int:
+        """前提為呼叫端已持 self._lock（無參無 OS I/O）-> 讀取 _next_inode 並遞增計數 -> 回傳 >=2 之唯一單調遞增 int 虛擬 inode。"""
         ino = self._next_inode
         self._next_inode += 1
         return ino
 
     def _validate_uri(self, uri: SemanticUri, *, allow_root: bool) -> str:
-        parts = _validate_provider_uri(uri, self._scheme)
-        if not parts:
-            if not allow_root:
-                raise YscbError(ErrorCode.ACCESS_DENIED, f"Operation requires a non-root path for '{uri}'.")
-            return ""
-        return "/".join(parts)
+        """輸入 uri: SemanticUri 與 allow_root: bool（無鎖無 I/O）-> 經 _check_provider_uri_head 驗證後直接取已正規化之 uri.rel_path -> 回傳 str，違規拋 ACCESS_DENIED。"""
+        _check_provider_uri_head(uri, self._scheme)
+        if not uri.rel_path and not allow_root:
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"Operation requires a non-root path for '{uri}'.")
+        return uri.rel_path
 
     def _ensure_ancestors_not_files_locked(self, rel_path: str) -> list[str]:
+        """前提為持 self._lock 並輸入 rel_path: str -> 由淺至深驗父前綴未在 _files -> 回傳祖先 list[str]，祖先為檔拋 FileExistsError。"""
         segments = rel_path.split("/")
         ancestors: list[str] = []
         cur = ""
@@ -734,15 +1045,18 @@ class MemoryVfsProvider:
         return ancestors
 
     def get_capabilities(self, uri: SemanticUri) -> VfsCapabilities:
+        """輸入 uri: SemanticUri -> 呼叫 _validate_uri(allow_root=True) 驗 scheme 與無 @/（無鎖無 I/O）-> 回傳 _base_capabilities，違規拋錯。"""
         _ = self._validate_uri(uri, allow_root=True)
         return self._base_capabilities
 
     def exists(self, uri: SemanticUri) -> bool:
+        """輸入 uri: SemanticUri -> 驗 URI 後於 self._lock 內查鍵是否在 _files 或 _dirs -> 回傳 bool，scheme 錯拋 ValueError，含 @/ 拋 ACCESS_DENIED。"""
         rel = self._validate_uri(uri, allow_root=True)
         with self._lock:
             return rel in self._files or rel in self._dirs
 
     def stat(self, uri: SemanticUri) -> VfsStat:
+        """輸入 uri: SemanticUri -> 於 self._lock 內查 _files/_dirs 並依 WRITABLE 反轉算 is_readonly -> 回傳 VfsStat（缺失 exists=False）。"""
         rel = self._validate_uri(uri, allow_root=True)
         is_ro = VfsCapabilities.WRITABLE not in self._base_capabilities
         with self._lock:
@@ -769,6 +1083,7 @@ class MemoryVfsProvider:
         return VfsStat(exists=False, is_dir=False, is_readonly=False, size_bytes=0, mtime_ns=0, ino=0)
 
     def read_bytes(self, uri: SemanticUri) -> bytes:
+        """輸入非根 uri: SemanticUri -> 驗 READABLE 後於 _lock 內拒目錄並取 data -> 回傳 bytes，缺失拋 FileNotFoundError，目錄拋 IsADirectoryError。"""
         if VfsCapabilities.READABLE not in self._base_capabilities:
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Scheme '{self._scheme}://' is not readable.")
         rel = self._validate_uri(uri, allow_root=False)
@@ -781,6 +1096,7 @@ class MemoryVfsProvider:
             return fnode.data
 
     def open_read(self, uri: SemanticUri) -> BinaryIO:
+        """輸入非根 uri: SemanticUri -> 呼叫 self.read_bytes 取不可變 bytes 並封裝 io.BytesIO -> 回傳無鎖耦合 BinaryIO，缺失拋 FileNotFoundError。"""
         return io.BytesIO(self.read_bytes(uri))
 
     def write_bytes_atomic(
@@ -790,6 +1106,7 @@ class MemoryVfsProvider:
         *,
         before_replace: Optional[BeforeReplaceHook] = None,
     ) -> None:
+        """輸入非根 uri、data: bytes 與 before_replace -> 驗 WRITABLE 後於 _lock 內補父目錄、配 ino、呼 hook 並寫入 -> 回傳 None，唯讀拋 READONLY_VIOLATION。"""
         if not isinstance(data, bytes):
             raise ValueError(f"write_bytes_atomic requires plain bytes, got {type(data).__name__}")
         if VfsCapabilities.WRITABLE not in self._base_capabilities:
@@ -805,11 +1122,13 @@ class MemoryVfsProvider:
                 if anc not in self._dirs:
                     self._dirs[anc] = _VfsMemDirNode(mtime_ns=now_ns, ino=self._alloc_ino_locked())
             new_ino = self._alloc_ino_locked()
+            # Why: 持鎖寫入前觸發 before_replace(mtime_ns, size, ino) 對齊實體時序；回呼禁爭外鎖防死鎖。
             if before_replace is not None:
                 before_replace(now_ns, len(payload), new_ino)
             self._files[rel] = _VfsMemFileNode(data=payload, mtime_ns=now_ns, ino=new_ino)
 
     def delete(self, uri: SemanticUri, *, recursive: bool = False) -> bool:
+        """輸入非根 uri 與 recursive: bool -> 驗 WRITABLE 後於 _lock 內刪檔或刪空／遞迴子樹 -> 回傳 bool，唯讀拋 READONLY_VIOLATION，非空拋 ENOTEMPTY。"""
         require_pure_bool(recursive, "recursive")
         if VfsCapabilities.WRITABLE not in self._base_capabilities:
             raise YscbError(ErrorCode.READONLY_VIOLATION, f"Memory scheme '{self._scheme}://' is read-only.")
@@ -833,6 +1152,7 @@ class MemoryVfsProvider:
             return True
 
     def move(self, src: SemanticUri, dst: SemanticUri) -> None:
+        """輸入同 scheme 非根 src, dst: SemanticUri -> 驗 WRITABLE 後於 _lock 內防自包含並搬檔或改子樹前綴 -> 回傳 None，缺失拋 FileNotFoundError。"""
         if VfsCapabilities.WRITABLE not in self._base_capabilities:
             raise YscbError(ErrorCode.READONLY_VIOLATION, f"Memory scheme '{self._scheme}://' is read-only.")
         src_rel = self._validate_uri(src, allow_root=False)
@@ -873,6 +1193,7 @@ class MemoryVfsProvider:
             self._files.update(moved_files)
 
     def mkdir(self, uri: SemanticUri, *, parents: bool = True) -> None:
+        """輸入 uri: SemanticUri, parents: bool -> 驗 WRITABLE 於 _lock 內補祖先建節點 -> 回傳 None，衝突拋 FileExistsError，父缺拋 FileNotFoundError。"""
         require_pure_bool(parents, "parents")
         if VfsCapabilities.WRITABLE not in self._base_capabilities:
             raise YscbError(ErrorCode.READONLY_VIOLATION, f"Memory scheme '{self._scheme}://' is read-only.")
@@ -894,6 +1215,7 @@ class MemoryVfsProvider:
             self._dirs[rel] = _VfsMemDirNode(mtime_ns=now_ns, ino=self._alloc_ino_locked())
 
     def iter_entries(self, uri: SemanticUri, *, recursive: bool = False) -> Iterator[SemanticUri]:
+        """輸入目錄 uri: SemanticUri, recursive: bool -> 驗 ENUMERABLE 於 _lock 取鍵集並鎖外排序 -> 回傳 SemanticUri 迭代器，檔案拋 NotADirectoryError。"""
         require_pure_bool(recursive, "recursive")
         if VfsCapabilities.ENUMERABLE not in self._base_capabilities:
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Scheme '{self._scheme}://' is not enumerable.")
@@ -919,5 +1241,6 @@ class MemoryVfsProvider:
         return iter([SemanticUri(self._scheme, p) for p in sorted(matched)])
 
     def try_get_physical_path(self, uri: SemanticUri) -> Optional[HostPath]:
+        """輸入 uri: SemanticUri -> 呼叫 _validate_uri(allow_root=True) 維持與實體後端一致之驗證拋錯（無鎖無 I/O）-> 通過後恆回傳 None。"""
         _ = self._validate_uri(uri, allow_root=True)
         return None

@@ -1,11 +1,15 @@
-"""SpaceRegistry: three-source two-pass space compiler, dynamic spaces, and pruned walker."""
+"""邏輯檔案空間四層兩階段編譯器、動態空間持久化與目錄剪枝探索註冊表。
+負責合併 builtin/static/dynamic/overlay SpaceSpec、展開 presets/compose DAG 與剪枝掃描；不負責快照提交或檔案讀寫。
+信任邊界：公開入口視字串與動態規則為不可信輸入並強制正規化與邊界審計；內部輔助假設 foundation 值物件已驗證。
+並發與鎖序：RLock 保護不可變 _SpcRegistrySnapshot 原子切換；寫入遵循 self._lock -> ModuleDatabase.write_transaction。
+跨平台 I/O 不變量：stat/scandir 與雜湊均於鎖外執行，拒 symlink/reparse，Windows 下以 normcase 對齊 SpacePath。
+"""
 
 from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import dataclass
 import sqlite3
-import fnmatch
 import hashlib
 import json
 import os
@@ -16,7 +20,7 @@ import time
 from typing import Callable, ClassVar, Final, Iterator, Mapping, Optional, Sequence
 from weakref import WeakKeyDictionary
 
-from core.filesystem.fs import IGNORED_FS_PREFIXES, is_atomic_staging_filename, is_symlink_or_reparse
+from core.filesystem.fs import DEFAULT_WATCHER_IGNORED_DIRS, IGNORED_FS_PREFIXES, has_symlink_raw_path, is_atomic_staging_filename, is_symlink_or_reparse
 from core.filesystem.space.hasher import SPC_BLAKE2B_DIGEST_SIZE, spc_compute_file_hash
 from core.filesystem.space.rules import (
     HashPolicy,
@@ -35,7 +39,7 @@ from core.filesystem.space.rules import (
     spc_normalize_space_id,
     spc_sort_owner_keys,
 )
-from core.filesystem.storage import ModuleDatabase
+from core.filesystem.storage import ModuleDatabase, WriteTransaction
 from core.filesystem.vfs import KernelVfs
 from core.foundation.codec import DataclassCodec
 from core.foundation.errors import ErrorCode, YscbError
@@ -47,6 +51,7 @@ from core.foundation.primitives import (
     SemanticUri,
     SpaceId,
     SpacePath,
+    compile_posix_glob_matcher,
     is_valid_relative_segment,
     require_pure_str,
     strict_parse_json_object,
@@ -125,6 +130,7 @@ _BUILTIN_GITIGNORE_INCLUDE: Final[tuple[str, ...]] = (
     "yscb://.build/",
     "yscb://.mirror/",
     "yscb://.snapshots/",
+    "yscb://.temp/",
     "yscb://.cache/",
     "yscb://.config.local/",
     "yscb://.storage.local/",
@@ -140,6 +146,7 @@ _BUILTIN_WORKSPACE_EXCLUDE: Final[tuple[str, ...]] = (
     "yscb://.build/**",
     "yscb://.mirror/**",
     "yscb://.snapshots/**",
+    "yscb://.temp/**",
     "yscb://.cache/**",
     "yscb://.config.local/**",
     "yscb://.storage.local/**",
@@ -165,12 +172,14 @@ _WILDCARD_INC_TOKENS: Final[frozenset[str]] = frozenset({"*", "**", "**/*"})
 
 @dataclass(frozen=True, slots=True)
 class _SpcResolvedEntry:
+    """編譯期入口綁定紀錄，封裝 SemanticUri 與解析後 HostPath（越界或未掛載為 None）。Post-init Invariants：frozen 無鎖無開啟資源。"""
     uri: SemanticUri
     host_path: Optional[HostPath]
 
 
 @dataclass(frozen=True, slots=True)
 class _SpcCompiledSpace:
+    """單一 SpaceId 編譯產物，含生效 include/exclude、反向 presets 與正負 compose。Post-init Invariants：frozen 無 I/O 控制代碼。"""
     spec: SpaceSpec
     resolved_entries: tuple[_SpcResolvedEntry, ...]
     effective_include: tuple[SpcRuleItem, ...]
@@ -185,7 +194,7 @@ class _SpcCompiledSpace:
 
 @dataclass(frozen=True, slots=True)
 class SpcRawFileRecord:
-    """Internal unhashed file discovery record shared with SpaceScanner."""
+    """未雜湊實體常規檔案探索紀錄，供 SpaceScanner 共享。Post-init Invariants：frozen 不可變，abs_path 非連結且 size_bytes/mtime_ns >= 0。"""
 
     rel_path: SpacePath
     abs_path: HostPath
@@ -195,6 +204,7 @@ class SpcRawFileRecord:
 
 @dataclass(frozen=True, slots=True)
 class _SpcRegistrySnapshot:
+    """SpaceRegistry 不可變全景快照，含拓樸規格、編譯映射、Blake2b 雜湊與控制根。Post-init Invariants：由 _lock 保護切換，唯讀免釋放。"""
     ordered_specs: tuple[SpaceSpec, ...]
     compiled_by_id: Mapping[SpaceId, _SpcCompiledSpace]
     config_hashes: Mapping[SpaceId, str]
@@ -204,7 +214,7 @@ class _SpcRegistrySnapshot:
 
 
 def spc_ensure_space_tables(db: ModuleDatabase) -> None:
-    """Initialize all five core.filesystem.space SQLite tables idempotently if missing."""
+    """接收 ModuleDatabase -> 讀快照檢查五張空間表，缺漏始開寫入交易冪等執行 DDL -> 無回傳；db 型別錯拋 ValueError，SQL 異常上拋。"""
     if not isinstance(db, ModuleDatabase):
         raise ValueError(f"Expected ModuleDatabase, got {db!r}")
     with db.read_snapshot() as snap:
@@ -221,6 +231,7 @@ def spc_ensure_space_tables(db: ModuleDatabase) -> None:
 
 
 def _build_builtin_specs() -> tuple[SpaceSpec, ...]:
+    """無參數 -> 純記憶體建構 core/gitignore(watch=False) 與 core/workspace(watch=True) 基底規格，無鎖無 I/O -> 回傳雙元素 SpaceSpec tuple。"""
     project_root_uri = SemanticUri("project", "")
     return (
         SpaceSpec(
@@ -245,6 +256,7 @@ def _build_builtin_specs() -> tuple[SpaceSpec, ...]:
 
 
 def _merge_two_specs_pass1(base: SpaceSpec, incoming: SpaceSpec) -> SpaceSpec:
+    """接收同 SpaceId 基底與覆疊 SpaceSpec -> 記憶體保序去重合併清單、萬用字元收斂 ('*',) 並強制 gitignore/readonly watch=False -> 回傳新 SpaceSpec。"""
     merged_entries: list[SemanticUri] = list(base.entries)
     for ent in incoming.entries:
         if ent not in merged_entries:
@@ -275,6 +287,7 @@ def _merge_two_specs_pass1(base: SpaceSpec, incoming: SpaceSpec) -> SpaceSpec:
         final_include = tuple(combined_inc)
 
     eff_desc = incoming.description if incoming.description else base.description
+    eff_watch = False if base.space_id.name in ("gitignore", "readonly") else incoming.watch
     return SpaceSpec(
         space_id=base.space_id,
         entries=tuple(merged_entries),
@@ -282,10 +295,64 @@ def _merge_two_specs_pass1(base: SpaceSpec, incoming: SpaceSpec) -> SpaceSpec:
         exclude=tuple(merged_exclude),
         presets=tuple(merged_presets),
         compose=tuple(merged_compose),
-        watch=incoming.watch,
+        watch=eff_watch,
         hash_policy=incoming.hash_policy,
         description=eff_desc,
     )
+
+
+_COVERING_ISOLATION_SCHEMES: Final[frozenset[str]] = frozenset(
+    {"config.local", "storage.local", "cache", "config", "storage", "module", "module.build", "module.source", "module.release"}
+)
+
+
+def _bind_space_uri_for_owner(uri: SemanticUri, owner: str) -> tuple[Optional[SemanticUri], Optional[str]]:
+    """接收 SemanticUri 與空間 owner（零 I/O）-> 若含 '@/' 佔位符則驗證非空非 project 並綁定 ModuleId(owner) -> 回傳 (bound_uri, err_msg)。"""
+    if not uri.uses_module_placeholder:
+        return (uri, None)
+    if not owner or owner == "project":
+        return (None, f"Space owner '{owner or 'project'}' cannot use '@/' module placeholder in '{uri}'.")
+    try:
+        return (uri.bind_module(ModuleId(owner)), None)
+    except ValueError as exc:
+        return (None, str(exc))
+
+
+def _audit_and_bind_space_uri(
+    uri: SemanticUri,
+    owner: str,
+    *,
+    is_readonly_space: bool,
+    vfs: Optional[KernelVfs] = None,
+) -> tuple[Optional[str], Optional[SemanticUri]]:
+    """接收 SemanticUri、owner 與可選 KernelVfs -> 單次完成靜態邊界檢查、'@/' 綁定與終端／覆蓋掛載隔離區審計 -> 回傳 (err_msg, bound_uri)。"""
+    direct = spc_check_space_uri_owner_boundary(uri, owner, is_readonly_space=is_readonly_space)
+    if direct is not None:
+        return (direct, None)
+    bound, bind_err = _bind_space_uri_for_owner(uri, owner)
+    if bind_err is not None or bound is None:
+        return (bind_err, None)
+    if owner == "core" or vfs is None:
+        return (None, bound)
+    mt = vfs.mount_table
+    try:
+        term_uri = vfs.resolve_terminal_uri(bound)
+    except YscbError:
+        return (None, bound)
+    term_err = spc_check_space_uri_owner_boundary(term_uri, owner, is_readonly_space=is_readonly_space)
+    if term_err is not None:
+        return (term_err, None)
+    try:
+        hp = vfs.try_get_physical_path(bound)
+    except YscbError:
+        hp = None
+    if hp is not None:
+        for cov_scheme, cov_uri in mt.iter_covering_mounts(hp):
+            if cov_scheme in _COVERING_ISOLATION_SCHEMES:
+                cov_err = spc_check_space_uri_owner_boundary(cov_uri, owner, is_readonly_space=is_readonly_space)
+                if cov_err is not None:
+                    return (cov_err, None)
+    return (None, bound)
 
 
 def _check_space_uri_owner_boundary(
@@ -293,8 +360,11 @@ def _check_space_uri_owner_boundary(
     owner: str,
     *,
     is_readonly_space: bool,
+    vfs: Optional[KernelVfs] = None,
 ) -> Optional[str]:
-    return spc_check_space_uri_owner_boundary(uri, owner, is_readonly_space=is_readonly_space)
+    """接收 SemanticUri、owner 與可選 KernelVfs -> 委派 _audit_and_bind_space_uri 執行跨模組邊界與覆蓋掛載審計 -> 合法回傳 None，越界回傳錯誤字串。"""
+    err, _bound = _audit_and_bind_space_uri(uri, owner, is_readonly_space=is_readonly_space, vfs=vfs)
+    return err
 
 
 def _resolve_uri_safe(
@@ -304,23 +374,18 @@ def _resolve_uri_safe(
     *,
     is_readonly_space: bool = False,
 ) -> Optional[HostPath]:
-    if _check_space_uri_owner_boundary(uri, owner, is_readonly_space=is_readonly_space) is not None:
+    """接收 KernelVfs、SemanticUri 與 owner -> 經 _audit_and_bind_space_uri 單次綁定與審計後查 mount_table.resolve_physical -> 回傳 HostPath 或 None。"""
+    err, bound = _audit_and_bind_space_uri(uri, owner, is_readonly_space=is_readonly_space, vfs=vfs)
+    if err is not None or bound is None:
         return None
-    bound = uri
-    if uri.uses_module_placeholder:
-        if not owner or owner == "project":
-            return None
-        try:
-            bound = uri.bind_module(ModuleId(owner))
-        except ValueError:
-            return None
     try:
-        return vfs.try_get_physical_path(bound)
+        return vfs.mount_table.resolve_physical(bound)
     except YscbError:
         return None
 
 
 def _has_intervening_symlink(cand_path: Path, base_path: Path) -> bool:
+    """接收候選與基準 Path -> 沿 relative_to 區段逐層執行無鎖 OS lstat 偵測 symlink/reparse -> 含連結或非子路徑回傳 True，純實體目錄回傳 False。"""
     if is_symlink_or_reparse(str(base_path)):
         return True
     if cand_path == base_path:
@@ -338,6 +403,7 @@ def _has_intervening_symlink(cand_path: Path, base_path: Path) -> bool:
 
 
 def _has_ignored_space_segments(cand_path: Path, base_path: Path, *, is_dir: bool) -> bool:
+    """接收候選與基準 Path 及 is_dir -> 純記憶體拆解相對區段檢查 IGNORED_FS_PREFIXES 或末端暫存檔，無鎖無 I/O -> 命中回傳 True，否則 False。"""
     try:
         rel_parts = cand_path.relative_to(base_path).parts
     except ValueError:
@@ -360,6 +426,7 @@ def _compute_space_rel_path(
     entry_uri: SemanticUri,
     proj_root: Optional[HostPath],
 ) -> Optional[SpacePath]:
+    """接收檔案與入口 HostPath、入口 URI 與 proj_root -> 優先算專案根相對路徑，否則冠入口名或 scheme 前綴轉 SpacePath，無 I/O -> 回傳 SpacePath 或 None。"""
     if proj_root is not None:
         rel_proj = spc_compute_rel_str(file_abs.path, proj_root.path)
         if rel_proj:
@@ -390,6 +457,7 @@ def _select_deepest_entry_pair(
     default_pair: tuple[SemanticUri, HostPath],
     all_pairs: Sequence[tuple[SemanticUri, HostPath]],
 ) -> tuple[SemanticUri, HostPath]:
+    """接收候選 Path、預設配對與有效入口序列 -> 純記憶體依 HostPath 區段深度掃描涵蓋目標之入口，無鎖無 I/O -> 回傳最深 (SemanticUri, HostPath)。"""
     if len(all_pairs) <= 1:
         return default_pair
     best = default_pair
@@ -405,6 +473,7 @@ def _select_deepest_entry_pair(
 
 
 def _matches_preset_space_fast(preset_comp: _SpcCompiledSpace, coords: SpcCandidateCoords) -> bool:
+    """接收編譯 preset 空間與座標 SpcCandidateCoords -> 純記憶體依 exclude、遞迴 negated_presets、include 快篩，無鎖無 I/O -> 回傳匹配 bool。"""
     if preset_comp.compiled_exclude.matches_fast(coords):
         return False
     if any(_matches_preset_space_fast(sub_neg, coords) for sub_neg in preset_comp.negated_presets):
@@ -413,6 +482,7 @@ def _matches_preset_space_fast(preset_comp: _SpcCompiledSpace, coords: SpcCandid
 
 
 def _find_preset_space_match(preset_comp: _SpcCompiledSpace, coords: SpcCandidateCoords) -> Optional[SpcRuleItem]:
+    """接收編譯 preset 空間與座標 SpcCandidateCoords -> 純記憶體排除 exclude 與遞迴反向 preset 後找首條 include，無鎖無 I/O -> 回傳 SpcRuleItem 或 None。"""
     if preset_comp.compiled_exclude.find_match(coords) is not None:
         return None
     if any(_find_preset_space_match(sub_neg, coords) is not None for sub_neg in preset_comp.negated_presets):
@@ -424,6 +494,7 @@ def _preset_has_potential_descendant_exemption(
     preset_comp: _SpcCompiledSpace,
     dir_coords: SpcCandidateCoords,
 ) -> bool:
+    """接收反向 preset 空間與目錄座標 dir_coords -> 純記憶體檢查其 exclude 或次層反向 preset include 可否豁免子孫，無 I/O -> 回傳 bool 防誤剪枝。"""
     if preset_comp.compiled_exclude.has_potential_descendant_match(dir_coords):
         return True
     for sub_neg in preset_comp.negated_presets:
@@ -441,6 +512,7 @@ def _is_dir_pruned_for_space(
     entry_abs: HostPath,
     proj_root: Optional[HostPath],
 ) -> bool:
+    """接收編譯空間、目錄與入口 HostPath 及 proj_root -> 建構目錄座標判定是否命中 exclude 或無豁免 negated_presets，無 I/O -> 回傳剪枝 bool。"""
     coords = spc_build_candidate_coords(dir_abs, entry_abs, proj_root, is_dir=True)
     if compiled.compiled_exclude.matches_fast(coords):
         return True
@@ -458,6 +530,7 @@ def _is_file_matched_in_own_space(
     entry_abs: HostPath,
     proj_root: Optional[HostPath],
 ) -> bool:
+    """接收編譯空間、檔案與入口 HostPath 及 proj_root -> 純記憶體依 exclude -> negated_presets -> include 判定自身規則，無 I/O -> 回傳匹配 bool。"""
     coords = spc_build_candidate_coords(file_abs, entry_abs, proj_root, is_dir=False)
     if compiled.compiled_exclude.matches_fast(coords):
         return False
@@ -476,6 +549,7 @@ def _explain_file_in_own_entry(
     *,
     is_dir: bool,
 ) -> SpaceMatchExplain:
+    """接收編譯空間、目標與入口座標及 is_dir -> 純記憶體依 exclude、negated_presets、include 找首條決定規則，無 I/O -> 回傳 SpaceMatchExplain。"""
     coords = spc_build_candidate_coords(target_abs, entry_abs, proj_root, is_dir=is_dir)
     exc_hit = compiled.compiled_exclude.find_match(coords)
     if exc_hit is not None:
@@ -522,7 +596,9 @@ def _compile_all_spaces(
     dynamic_specs: Sequence[SpaceSpec],
     overlay_specs: Sequence[SpaceSpec],
 ) -> _SpcRegistrySnapshot:
+    """接收 KernelVfs 與三層規格 -> 執行 Pass1 合併與無主合成、Pass2 DAG 無環編譯、readonly 越界審計與雜湊 -> 回傳快照，非法或成環拋 ValueError/YscbError。"""
     merged_by_id: dict[SpaceId, SpaceSpec] = {}
+    # Why: Pass 1 先依四層優先序同名疊加並合成無主空間（workspace/readonly），確保 Pass 2 展開跨層 presets/compose 前向引用時目標已就緒。
     for layer_spec in (*_build_builtin_specs(), *static_specs, *dynamic_specs, *overlay_specs):
         if not isinstance(layer_spec, SpaceSpec):
             raise ValueError(f"Expected SpaceSpec, got {layer_spec!r}")
@@ -601,6 +677,7 @@ def _compile_all_spaces(
             raise YscbError(ErrorCode.SPACE_NOT_FOUND, f"Referenced preset space '{ref_body}' does not exist.")
         return (parsed,)
 
+    # Why: presets 屬規則層繼承（含 !preset 豁免），須先於集合層 compose 獨立 DFS 展開規則環，隨後再對 compose 做第二道無環驗證。
     def _compile_space_dfs(sid: SpaceId, visiting: tuple[SpaceId, ...]) -> _SpcCompiledSpace:
         cached = compiled_map.get(sid)
         if cached is not None:
@@ -744,9 +821,45 @@ def _compile_all_spaces(
     for sid in ordered_ids:
         _verify_compose_acyclic(sid, ())
 
+    # Why: 非 core 模組 readonly 空間驅動 VFS 寫入攔截，須於編譯期遞迴審計 pos_compose 閉包與規則內嵌 URI，防組合他方空間越權鎖檔。
+    def _audit_readonly_compose_closure(ro_sid: SpaceId) -> None:
+        ro_owner = ro_sid.owner
+        visited_ro: set[SpaceId] = set()
+        stack_ro: list[SpaceId] = [ro_sid]
+        while stack_ro:
+            cur_id = stack_ro.pop()
+            if cur_id in visited_ro:
+                continue
+            visited_ro.add(cur_id)
+            if cur_id != ro_sid and cur_id.owner != ro_owner:
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    f"Non-core readonly space '{ro_sid}' cannot compose foreign or core space '{cur_id}'.",
+                )
+            cur_comp = compiled_map[cur_id]
+            for ent_u in cur_comp.spec.entries:
+                v_msg = _check_space_uri_owner_boundary(ent_u, ro_owner, is_readonly_space=True, vfs=vfs)
+                if v_msg is not None:
+                    raise YscbError(ErrorCode.ACCESS_DENIED, v_msg)
+            for r_it in (*cur_comp.effective_include, *cur_comp.effective_exclude):
+                try:
+                    emb_u = spc_extract_embedded_rule_uri(r_it.raw_pattern)
+                except ValueError as exc:
+                    raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid embedded URI in '{cur_id}': {exc}") from exc
+                if emb_u is not None:
+                    rv_msg = _check_space_uri_owner_boundary(emb_u, ro_owner, is_readonly_space=True, vfs=vfs)
+                    if rv_msg is not None:
+                        raise YscbError(ErrorCode.ACCESS_DENIED, rv_msg)
+            for child_c in cur_comp.pos_compose:
+                stack_ro.append(child_c)
+
+    for sid in ordered_ids:
+        if sid.name == "readonly" and sid.owner not in ("", "core"):
+            _audit_readonly_compose_closure(sid)
+
     cfg_hashes: dict[SpaceId, str] = {}
     for sid in ordered_ids:
-        cfg_hashes[sid] = _compute_single_config_hash(sid, compiled_map)
+        cfg_hashes[sid] = _compute_single_config_hash(sid, compiled_map, vfs)
 
     return _SpcRegistrySnapshot(
         ordered_specs=tuple(compiled_map[sid].spec for sid in ordered_ids),
@@ -758,10 +871,32 @@ def _compile_all_spaces(
     )
 
 
+def _resolve_rule_uri_hash_token(
+    vfs: Optional[KernelVfs],
+    raw_pattern: str,
+    owner: str,
+    *,
+    is_readonly_space: bool,
+) -> Optional[str]:
+    """接收可選 KernelVfs、規則字串與 owner -> 抽內嵌 URI 經 _resolve_uri_safe 轉 comparison_key 或 unresolved，無寫入 -> 回傳字串或 None。"""
+    if vfs is None:
+        return None
+    try:
+        emb_u = spc_extract_embedded_rule_uri(raw_pattern)
+    except ValueError:
+        return None
+    if emb_u is None:
+        return None
+    resolved_hp = _resolve_uri_safe(vfs, emb_u, owner, is_readonly_space=is_readonly_space)
+    return resolved_hp.comparison_key if resolved_hp is not None else f"unresolved:{emb_u}"
+
+
 def _compute_single_config_hash(
     root_id: SpaceId,
     compiled_by_id: Mapping[SpaceId, _SpcCompiledSpace],
+    vfs: Optional[KernelVfs] = None,
 ) -> str:
+    """接收 root_id、編譯映射與可選 KernelVfs -> DFS 收集 compose/negated_presets 閉包並排序計算 Blake2b，無磁碟 I/O -> 回傳 hex，缺鍵拋 KeyError。"""
     visited: set[SpaceId] = set()
     stack: list[SpaceId] = [root_id]
     while stack:
@@ -784,8 +919,32 @@ def _compute_single_config_hash(
                 [str(re_item.uri), re_item.host_path.comparison_key if re_item.host_path is not None else None]
                 for re_item in comp.resolved_entries
             ],
-            "effective_include": [[r.raw_pattern, str(r.source_space)] for r in comp.effective_include],
-            "effective_exclude": [[r.raw_pattern, str(r.source_space)] for r in comp.effective_exclude],
+            "effective_include": [
+                [
+                    r.raw_pattern,
+                    str(r.source_space),
+                    _resolve_rule_uri_hash_token(
+                        vfs,
+                        r.raw_pattern,
+                        dep_id.owner,
+                        is_readonly_space=(dep_id.name == "readonly"),
+                    ),
+                ]
+                for r in comp.effective_include
+            ],
+            "effective_exclude": [
+                [
+                    r.raw_pattern,
+                    str(r.source_space),
+                    _resolve_rule_uri_hash_token(
+                        vfs,
+                        r.raw_pattern,
+                        dep_id.owner,
+                        is_readonly_space=(dep_id.name == "readonly"),
+                    ),
+                ]
+                for r in comp.effective_exclude
+            ],
             "negated_presets": [str(np.spec.space_id) for np in comp.negated_presets],
             "pos_compose": [str(cid) for cid in comp.pos_compose],
             "neg_compose": [str(cid) for cid in comp.neg_compose],
@@ -796,25 +955,34 @@ def _compute_single_config_hash(
     return hasher.hexdigest()
 
 
-def _load_dynamic_specs_from_db(db: ModuleDatabase) -> tuple[SpaceSpec, ...]:
-    with db.read_snapshot() as snap:
-        rows = snap.query_all("SELECT owner, name, spec_json FROM dynamic_spaces")
+def _parse_dynamic_spec_rows(rows: Sequence[Sequence[object]], *, skip_invalid: bool = False) -> tuple[SpaceSpec, ...]:
+    """接收 dynamic_spaces 資料列與容錯旗標 skip_invalid -> 驗純字串、解 JSON 並以 DataclassCodec 解碼排序 -> 回傳有序 SpaceSpec tuple。"""
     by_owner_name: dict[tuple[str, str], SpaceSpec] = {}
     owners: set[str] = set()
     for row in rows:
-        owner_str = require_pure_str(row[0], "dynamic_spaces.owner")
-        name_str = require_pure_str(row[1], "dynamic_spaces.name")
-        raw_json = require_pure_str(row[2], "dynamic_spaces.spec_json")
-        parsed_obj = strict_parse_json_object(raw_json)
-        spec_obj = DataclassCodec.decode(SpaceSpec, parsed_obj)
+        try:
+            owner_str = require_pure_str(row[0], "dynamic_spaces.owner")
+            name_str = require_pure_str(row[1], "dynamic_spaces.name")
+            raw_json = require_pure_str(row[2], "dynamic_spaces.spec_json")
+            spec_obj = DataclassCodec.decode(SpaceSpec, strict_parse_json_object(raw_json))
+        except (TypeError, ValueError, YscbError):
+            if skip_invalid:
+                continue
+            raise
         owners.add(owner_str)
         by_owner_name[(owner_str, name_str)] = spec_obj
     ordered_specs: list[SpaceSpec] = []
     for owner_k in spc_sort_owner_keys(tuple(owners)):
-        names_for_owner = sorted(nm for ow, nm in by_owner_name if ow == owner_k)
-        for nm in names_for_owner:
+        for nm in sorted(nm for ow, nm in by_owner_name if ow == owner_k):
             ordered_specs.append(by_owner_name[(owner_k, nm)])
     return tuple(ordered_specs)
+
+
+def _load_dynamic_specs_from_db(db: ModuleDatabase) -> tuple[SpaceSpec, ...]:
+    """接收 ModuleDatabase -> 開唯讀快照查 dynamic_spaces 全表並交 _parse_dynamic_spec_rows 解碼排序 -> 回傳 SpaceSpec tuple，壞資料拋錯。"""
+    with db.read_snapshot() as snap:
+        rows = snap.query_all("SELECT owner, name, spec_json FROM dynamic_spaces")
+    return _parse_dynamic_spec_rows(rows)
 
 
 def _walk_own_entries(
@@ -823,6 +991,7 @@ def _walk_own_entries(
     control_roots: SpcControlPlaneRoots,
     cancel_token: Optional[CancellationToken] = None,
 ) -> list[SpcRawFileRecord]:
+    """接收編譯空間、根路徑與可選 CancellationToken -> 鎖外以 lstat/scandir 探索入口、拒連結、隔保留區並剪枝 -> 回傳去重 SpcRawFileRecord 列表，取消拋錯。"""
     enforce_cp_carveout = compiled.spec.space_id.owner != "core"
     valid_pairs: list[tuple[SemanticUri, HostPath]] = []
     for res_ent in compiled.resolved_entries:
@@ -847,7 +1016,7 @@ def _walk_own_entries(
         if stat.S_ISREG(ent_st.st_mode):
             if is_atomic_staging_filename(ent_hp.path.name):
                 continue
-            if enforce_cp_carveout and spc_is_control_plane_reserved_path(ent_hp, control_roots, entry_hp=ent_hp):
+            if enforce_cp_carveout and spc_is_control_plane_reserved_path(ent_hp, control_roots, entry_hp=ent_hp, owner=compiled.spec.space_id.owner, is_readonly_space=(compiled.spec.space_id.name == 'readonly')):
                 continue
             best_u, best_h = _select_deepest_entry_pair(ent_hp.path, (ent_uri, ent_hp), valid_pairs)
             if _is_file_matched_in_own_space(compiled, ent_hp, best_h, proj_root):
@@ -866,7 +1035,7 @@ def _walk_own_entries(
 
         if not stat.S_ISDIR(ent_st.st_mode):
             continue
-        if enforce_cp_carveout and spc_is_control_plane_reserved_path(ent_hp, control_roots, entry_hp=ent_hp):
+        if enforce_cp_carveout and spc_is_control_plane_reserved_path(ent_hp, control_roots, entry_hp=ent_hp, owner=compiled.spec.space_id.owner, is_readonly_space=(compiled.spec.space_id.name == 'readonly')):
             continue
         if _is_dir_pruned_for_space(compiled, ent_hp, ent_hp, proj_root):
             continue
@@ -905,7 +1074,7 @@ def _walk_own_entries(
                     (cur_ent_uri, cur_ent_hp),
                     valid_pairs,
                 )
-                if enforce_cp_carveout and spc_is_control_plane_reserved_path(child_hp, control_roots, entry_hp=best_hp):
+                if enforce_cp_carveout and spc_is_control_plane_reserved_path(child_hp, control_roots, entry_hp=best_hp, owner=compiled.spec.space_id.owner, is_readonly_space=(compiled.spec.space_id.name == 'readonly')):
                     continue
                 if is_sub_dir:
                     if _is_dir_pruned_for_space(compiled, child_hp, best_hp, proj_root):
@@ -943,6 +1112,7 @@ def _evaluate_space_file_set(
     memo: dict[SpaceId, tuple[SpcRawFileRecord, ...]],
     cancel_token: Optional[CancellationToken] = None,
 ) -> tuple[SpcRawFileRecord, ...]:
+    """接收 SpaceId、編譯映射、根路徑與 memo -> 鎖外掃自身入口、遞迴聯集 pos_compose、扣 neg_compose 並對 SpacePath 去重快取 -> 回傳 SpcRawFileRecord tuple。"""
     cached = memo.get(sid)
     if cached is not None:
         return cached
@@ -953,24 +1123,39 @@ def _evaluate_space_file_set(
         control_roots,
         cancel_token=cancel_token,
     )
+    enforce_owner_compose = sid.owner not in ("", "core")
+    is_ro_parent = sid.name == "readonly"
     for pos_id in comp.pos_compose:
-        raw_candidates.extend(
-            _evaluate_space_file_set(pos_id, compiled_by_id, proj_root, control_roots, memo, cancel_token=cancel_token)
+        pos_recs = _evaluate_space_file_set(
+            pos_id, compiled_by_id, proj_root, control_roots, memo, cancel_token=cancel_token
         )
+        if enforce_owner_compose and pos_id.owner != sid.owner:
+            pos_recs = tuple(
+                r
+                for r in pos_recs
+                if not spc_is_control_plane_reserved_path(
+                    r.abs_path,
+                    control_roots,
+                    entry_hp=r.abs_path,
+                    owner=sid.owner,
+                    is_readonly_space=is_ro_parent,
+                )
+            )
+        raw_candidates.extend(pos_recs)
 
     if comp.neg_compose and raw_candidates:
         filtered: list[SpcRawFileRecord] = []
         for rec in raw_candidates:
             excluded = False
             for neg_id in comp.neg_compose:
-                if _explain_space_match_recursive(
+                if _matches_space_fast_recursive(
                     compiled_by_id[neg_id],
                     compiled_by_id,
                     rec.abs_path,
                     proj_root,
                     control_roots,
                     is_dir=False,
-                ).matched:
+                ):
                     excluded = True
                     break
             if not excluded:
@@ -991,6 +1176,95 @@ def _evaluate_space_file_set(
     return result
 
 
+def _matches_space_fast_recursive(
+    comp: _SpcCompiledSpace,
+    compiled_by_id: Mapping[SpaceId, _SpcCompiledSpace],
+    target_abs: HostPath,
+    proj_root: Optional[HostPath],
+    control_roots: SpcControlPlaneRoots,
+    *,
+    is_dir: bool,
+) -> bool:
+    """接收編譯空間、映射與目標 HostPath -> 鎖外以 lstat 拒連結與非常規檔，按深度驗自身規則後遞迴評估 pos/neg_compose -> 回傳匹配 bool。"""
+    sid = comp.spec.space_id
+    if is_symlink_or_reparse(str(target_abs)):
+        return False
+    if not is_dir:
+        try:
+            t_st = os.lstat(str(target_abs))
+        except OSError:
+            t_st = None
+        if t_st is not None and not stat.S_ISREG(t_st.st_mode) and not stat.S_ISDIR(t_st.st_mode):
+            return False
+
+    matched_pos = False
+    cand_entries: list[tuple[SemanticUri, HostPath]] = []
+    for res_ent in comp.resolved_entries:
+        ent_hp = res_ent.host_path
+        if ent_hp is None:
+            continue
+        if spc_compute_rel_str(target_abs.path, ent_hp.path) is not None:
+            if _has_intervening_symlink(target_abs.path, ent_hp.path):
+                return False
+            if _has_ignored_space_segments(target_abs.path, ent_hp.path, is_dir=is_dir):
+                continue
+            if sid.owner != "core" and spc_is_control_plane_reserved_path(target_abs, control_roots, entry_hp=ent_hp, owner=sid.owner, is_readonly_space=(sid.name == "readonly")):
+                continue
+            cand_entries.append((res_ent.uri, ent_hp))
+
+    cand_entries.sort(key=lambda pair: len(pair[1].path.parts), reverse=True)
+    for _ent_uri, ent_hp in cand_entries:
+        coords = spc_build_candidate_coords(target_abs, ent_hp, proj_root, is_dir=is_dir)
+        if comp.compiled_exclude.matches_fast(coords):
+            continue
+        if any(_matches_preset_space_fast(neg_p, coords) for neg_p in comp.negated_presets):
+            continue
+        if comp.compiled_include.matches_fast(coords):
+            matched_pos = True
+            break
+
+    if not matched_pos:
+        enforce_owner_compose = sid.owner not in ("", "core")
+        for pos_id in comp.pos_compose:
+            if (
+                enforce_owner_compose
+                and pos_id.owner != sid.owner
+                and not is_dir
+                and spc_is_control_plane_reserved_path(
+                    target_abs,
+                    control_roots,
+                    entry_hp=target_abs,
+                    owner=sid.owner,
+                    is_readonly_space=(sid.name == "readonly"),
+                )
+            ):
+                continue
+            if _matches_space_fast_recursive(
+                compiled_by_id[pos_id],
+                compiled_by_id,
+                target_abs,
+                proj_root,
+                control_roots,
+                is_dir=is_dir,
+            ):
+                matched_pos = True
+                break
+
+    if not matched_pos:
+        return False
+    for neg_id in comp.neg_compose:
+        if _matches_space_fast_recursive(
+            compiled_by_id[neg_id],
+            compiled_by_id,
+            target_abs,
+            proj_root,
+            control_roots,
+            is_dir=is_dir,
+        ):
+            return False
+    return True
+
+
 def _explain_space_match_recursive(
     comp: _SpcCompiledSpace,
     compiled_by_id: Mapping[SpaceId, _SpcCompiledSpace],
@@ -1000,6 +1274,7 @@ def _explain_space_match_recursive(
     *,
     is_dir: bool,
 ) -> SpaceMatchExplain:
+    """接收編譯空間、映射與目標 HostPath -> 鎖外做 lstat、連結與保留區檢查，按深度彙整自身與遞迴 compose 診斷 -> 回傳 SpaceMatchExplain。"""
     sid = comp.spec.space_id
     if is_symlink_or_reparse(str(target_abs)):
         return SpaceMatchExplain(space_id=sid, matched=False, reason="symlink_rejected")
@@ -1036,7 +1311,7 @@ def _explain_space_match_recursive(
         filtered_cands = [
             (u, h)
             for (u, h) in cand_entries
-            if not spc_is_control_plane_reserved_path(target_abs, control_roots, entry_hp=h)
+            if not spc_is_control_plane_reserved_path(target_abs, control_roots, entry_hp=h, owner=sid.owner, is_readonly_space=(sid.name == 'readonly'))
         ]
         if len(filtered_cands) != len(cand_entries):
             saw_ignored_segment = True
@@ -1051,7 +1326,22 @@ def _explain_space_match_recursive(
             best_failure = own_exp
 
     if pos_hit is None:
+        enforce_owner_compose = sid.owner not in ("", "core")
         for pos_id in comp.pos_compose:
+            if (
+                enforce_owner_compose
+                and pos_id.owner != sid.owner
+                and not is_dir
+                and spc_is_control_plane_reserved_path(
+                    target_abs,
+                    control_roots,
+                    entry_hp=target_abs,
+                    owner=sid.owner,
+                    is_readonly_space=(sid.name == "readonly"),
+                )
+            ):
+                saw_ignored_segment = True
+                continue
             pos_exp = _explain_space_match_recursive(
                 compiled_by_id[pos_id],
                 compiled_by_id,
@@ -1110,8 +1400,136 @@ def _explain_space_match_recursive(
     return SpaceMatchExplain(space_id=sid, matched=False, reason="outside_entries")
 
 
+
+
+def _load_stateless_dynamic_specs(dynamic_db_path: Optional[HostPath]) -> tuple[SpaceSpec, ...]:
+    """接收可選 dynamic_db_path -> 驗非連結實體檔後以獨立 SQLite 唯讀載入 dynamic_spaces 並容錯解碼排序 -> 遇錯略過，回傳有效 SpaceSpec tuple。"""
+    if dynamic_db_path is None:
+        return ()
+    raw_db = str(dynamic_db_path)
+    if not os.path.isfile(raw_db) or is_symlink_or_reparse(raw_db) or has_symlink_raw_path(raw_db):
+        return ()
+    rows: list[tuple[object, object, object]] = []
+    try:
+        with closing(sqlite3.connect(raw_db, timeout=5.0)) as conn:
+            cur = conn.execute("SELECT owner, name, spec_json FROM dynamic_spaces")
+            rows = [(r[0], r[1], r[2]) for r in cur.fetchall()]
+    except (OSError, sqlite3.Error):
+        rows = []
+    return _parse_dynamic_spec_rows(rows, skip_invalid=True)
+
+
+def _purge_evicted_space_scan_state_tx(tx: WriteTransaction, evicted_sids: Sequence[SpaceId]) -> None:
+    """接收 WriteTransaction 與逐出 SpaceId 序列 -> 交易內推進 gen_floor/pruned_gen 水位線並刪四張掃描表，有刪除則 bump generation -> 無回傳。"""
+    bumped = False
+    for ev_sid in sorted(set(evicted_sids), key=str):
+        tk = str(ev_sid)
+        snap_row = tx.query_one("SELECT generation FROM space_snapshots WHERE target_key = ?", (tk,))
+        snap_gen = int(snap_row[0] or 0) if snap_row is not None and isinstance(snap_row[0], int) else 0
+        raw_fl = tx.get_watermark(f"gen_floor:{tk}")
+        cur_fl = int(raw_fl) if isinstance(raw_fl, str) and raw_fl.isdigit() else 0
+        raw_pr = tx.get_watermark(f"pruned_gen:{tk}")
+        cur_pr = int(raw_pr) if isinstance(raw_pr, str) and raw_pr.isdigit() else 0
+        new_floor = max(cur_fl, cur_pr, snap_gen)
+        if new_floor > 0:
+            tx.set_watermark(f"gen_floor:{tk}", str(new_floor))
+            tx.set_watermark(f"pruned_gen:{tk}", str(new_floor))
+        del_cnt = tx.execute("DELETE FROM consumer_cursors WHERE target_key = ?", (tk,))
+        del_cnt += tx.execute("DELETE FROM space_change_log WHERE target_key = ?", (tk,))
+        del_cnt += tx.execute("DELETE FROM space_files WHERE target_key = ?", (tk,))
+        del_cnt += tx.execute("DELETE FROM space_snapshots WHERE target_key = ?", (tk,))
+        if del_cnt > 0:
+            bumped = True
+    if bumped:
+        tx.mark_generation_bumped()
+
+
+def _extract_space_dep_closure(
+    root_sid: SpaceId,
+    static_specs: Sequence[SpaceSpec],
+    dyn_specs: Sequence[SpaceSpec],
+) -> Optional[tuple[tuple[SpaceSpec, ...], tuple[SpaceSpec, ...]]]:
+    """接收 root_sid 與靜動態規格 -> 純記憶體模擬 Pass1 合併並追蹤 presets/compose（含無主空間）最小閉包，無 I/O -> 回傳 (sub_static, sub_dyn) 或 None。"""
+    merged: dict[SpaceId, SpaceSpec] = {}
+    for layer_sp in (*_build_builtin_specs(), *static_specs, *dyn_specs):
+        if not isinstance(layer_sp, SpaceSpec):
+            continue
+        existing = merged.get(layer_sp.space_id)
+        merged[layer_sp.space_id] = (
+            _merge_two_specs_pass1(existing, layer_sp) if existing is not None else layer_sp
+        )
+    if root_sid not in merged:
+        return None
+    needed: set[SpaceId] = set()
+    stack: list[SpaceId] = [root_sid]
+    while stack:
+        cur_id = stack.pop()
+        if cur_id in needed:
+            continue
+        cur_sp = merged.get(cur_id)
+        if cur_sp is None:
+            return None
+        needed.add(cur_id)
+        for raw_ref in (*cur_sp.presets, *cur_sp.compose):
+            body = raw_ref[1:].strip() if raw_ref.startswith("!") else raw_ref
+            parsed_ref = spc_normalize_space_id(body)
+            if parsed_ref is None:
+                return None
+            if parsed_ref.owner == "":
+                matched_any = False
+                for cand_id in merged:
+                    if (cand_id.owner != "" and cand_id.name == parsed_ref.name) or cand_id == parsed_ref:
+                        matched_any = True
+                        stack.append(cand_id)
+                if not matched_any and parsed_ref.name != "readonly":
+                    return None
+            else:
+                if parsed_ref not in merged:
+                    return None
+                stack.append(parsed_ref)
+    sub_static = tuple(sp for sp in static_specs if sp.space_id in needed)
+    sub_dyn = tuple(sp for sp in dyn_specs if sp.space_id in needed)
+    return (sub_static, sub_dyn)
+
+
+def _build_stateless_ro_bundles(
+    vfs: KernelVfs,
+    static_specs: Sequence[SpaceSpec],
+    dynamic_db_path: Optional[HostPath],
+) -> tuple[tuple[_SpcCompiledSpace, _SpcRegistrySnapshot], ...]:
+    """接收 KernelVfs、靜態規格與可選庫路徑 -> 載入動態規格優先全量編譯取 readonly 空間，失敗則逐一抽閉包降級重編譯 -> 回傳編譯空間與快照 tuple。"""
+    dyn_specs = _load_stateless_dynamic_specs(dynamic_db_path)
+    try:
+        full_snap = _compile_all_spaces(vfs, static_specs, dyn_specs, ())
+        return tuple(
+            (full_snap.compiled_by_id[sp.space_id], full_snap)
+            for sp in full_snap.ordered_specs
+            if sp.space_id.owner != "" and sp.space_id.name == "readonly"
+        )
+    except YscbError:
+        pass
+    ro_ids: list[SpaceId] = []
+    for sp in (*static_specs, *dyn_specs):
+        if sp.space_id.owner != "" and sp.space_id.name == "readonly" and sp.space_id not in ro_ids:
+            ro_ids.append(sp.space_id)
+    bundles: list[tuple[_SpcCompiledSpace, _SpcRegistrySnapshot]] = []
+    # Why: 旁支動態空間損毀致全量編譯失敗時，退回按模組抽 readonly 最小閉包獨立編譯，確保核心唯讀防線不失效。
+    for ro_id in ro_ids:
+        closure = _extract_space_dep_closure(ro_id, static_specs, dyn_specs)
+        if closure is None:
+            continue
+        try:
+            sub_snap = _compile_all_spaces(vfs, closure[0], closure[1], ())
+        except YscbError:
+            continue
+        comp = sub_snap.compiled_by_id.get(ro_id)
+        if comp is not None:
+            bundles.append((comp, sub_snap))
+    return tuple(bundles)
+
+
 class SpaceRegistry:
-    """Logical file space compiler and query registry merging static, dynamic, and overlay specs."""
+    """邏輯檔案空間註冊表，整合四層 SpaceSpec 提供查詢、剪枝列舉與無狀態唯讀匹配。Post-init Invariants：_lock 保護不可變 _snap 切換，無常駐控制代碼。"""
 
     def __init__(
         self,
@@ -1120,6 +1538,7 @@ class SpaceRegistry:
         *,
         static_specs: Sequence[SpaceSpec] = (),
     ) -> None:
+        """接收 KernelVfs、ModuleDatabase 與 static_specs -> 驗型別、冪等建表並載入動態規格完成首次編譯與弱引用註冊 -> 型別或規格錯拋 ValueError/YscbError。"""
         if not isinstance(vfs, KernelVfs):
             raise ValueError(f"SpaceRegistry requires KernelVfs, got {vfs!r}")
         spc_ensure_space_tables(db)
@@ -1144,6 +1563,7 @@ class SpaceRegistry:
         dynamic_specs: tuple[SpaceSpec, ...],
         overlay_specs: tuple[SpaceSpec, ...],
     ) -> None:
+        """接收 VFS、DB 與三層規格 tuple -> 供 with_overlay 配獨立 RLock 並免查庫編譯覆疊快照與更新弱引用表 -> 無回傳，失敗拋 YscbError。"""
         self._vfs = vfs
         self._db = db
         self._static_specs = static_specs
@@ -1153,6 +1573,7 @@ class SpaceRegistry:
         _SpcRegistryInternals.update(self, self._lock, self._snap)
 
     def _lookup_compiled(self, space_id: SpaceId | str) -> tuple[_SpcRegistrySnapshot, _SpcCompiledSpace]:
+        """接收 SpaceId 或 str -> 正規化後於 self._lock 下 O(1) 取 _SpcRegistrySnapshot 並查編譯空間，無 I/O -> 回傳配對，未註冊拋 SPACE_NOT_FOUND。"""
         norm_id = spc_normalize_space_id(space_id)
         with self._lock:
             snap = self._snap
@@ -1165,6 +1586,7 @@ class SpaceRegistry:
         return (snap, snap.compiled_by_id[norm_id])
 
     def reload(self, static_specs: Optional[Sequence[SpaceSpec]] = None) -> None:
+        """接收可選 static_specs -> 於 self._lock 內重讀 DB 動態規格並全量重編譯，成功始原子替換 _static_specs 與 _snap -> 失敗拋 YscbError 且原快照不變。"""
         with self._lock:
             eff_static = tuple(static_specs) if static_specs is not None else self._static_specs
             dyn_specs = _load_dynamic_specs_from_db(self._db)
@@ -1174,6 +1596,7 @@ class SpaceRegistry:
             _SpcRegistryInternals.update(self, self._lock, compiled_snap)
 
     def with_overlay(self, extra_specs: Sequence[SpaceSpec]) -> SpaceRegistry:
+        """接收 extra_specs -> 於 self._lock 下取規格參照，鎖外以 __new__ 建立並編譯隔離衍生 SpaceRegistry，不寫 DB -> 回傳新實例，非法或成環拋錯。"""
         extra_tuple = tuple(extra_specs)
         with self._lock:
             base_static = self._static_specs
@@ -1183,7 +1606,9 @@ class SpaceRegistry:
         clone._init_overlay_instance(self._vfs, self._db, base_static, base_dyn, combined_overlay)
         return clone
 
+    # Why: 依 self._lock -> write_transaction 鎖序先完成全量預編譯驗證，通過始落盤並切換 _snap，確保壞規格零殘留。
     def set_dynamic_space(self, owner: ModuleId, name: str, spec: SpaceSpec) -> bool:
+        """接收 ModuleId、name 與 SpaceSpec -> 鎖外驗邊界後依 self._lock -> write_transaction 預編譯，通過始 UPSERT 並換 _snap -> 回傳變更 bool，越界或非法拋錯。"""
         if not isinstance(owner, ModuleId):
             raise ValueError(f"owner must be ModuleId, got {owner!r}")
         require_pure_str(name, "name")
@@ -1199,7 +1624,9 @@ class SpaceRegistry:
             )
         is_ro = clean_name == "readonly"
         for entry_uri in spec.entries:
-            violation = _check_space_uri_owner_boundary(entry_uri, owner.value, is_readonly_space=is_ro)
+            if owner.value not in ("core", "project") and entry_uri.scheme == "yscb.host":
+                raise YscbError(ErrorCode.ACCESS_DENIED, f"Module '{owner}' cannot reference 'yscb.host://' in dynamic space.")
+            violation = _check_space_uri_owner_boundary(entry_uri, owner.value, is_readonly_space=is_ro, vfs=self._vfs)
             if violation is not None:
                 raise YscbError(ErrorCode.ACCESS_DENIED, violation)
         for raw_rule in (*spec.include, *spec.exclude):
@@ -1208,7 +1635,7 @@ class SpaceRegistry:
             except ValueError as exc:
                 raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid embedded URI in space rule {raw_rule!r}: {exc}") from exc
             if rule_uri is not None:
-                rule_violation = _check_space_uri_owner_boundary(rule_uri, owner.value, is_readonly_space=is_ro)
+                rule_violation = _check_space_uri_owner_boundary(rule_uri, owner.value, is_readonly_space=is_ro, vfs=self._vfs)
                 if rule_violation is not None:
                     raise YscbError(ErrorCode.ACCESS_DENIED, rule_violation)
 
@@ -1216,26 +1643,27 @@ class SpaceRegistry:
         spec_json = json.dumps(encoded_dict, sort_keys=True, ensure_ascii=False)
 
         with self._lock:
-            with self._db.read_snapshot() as r_snap:
-                existing_row = r_snap.query_one(
+            with self._db.write_transaction() as tx:
+                existing_row = tx.query_one(
                     "SELECT spec_json FROM dynamic_spaces WHERE owner = ? AND name = ?",
                     (owner.value, clean_name),
                 )
-            if existing_row is not None and require_pure_str(existing_row[0], "spec_json") == spec_json:
-                return False
+                if existing_row is not None and require_pure_str(existing_row[0], "spec_json") == spec_json:
+                    return False
 
-            cur_dyn = [s for s in _load_dynamic_specs_from_db(self._db) if s.space_id != expected_id]
-            cur_dyn.append(spec)
-            cur_dyn_sorted = sorted(cur_dyn, key=lambda s: (spc_sort_owner_keys((s.space_id.owner,)), s.space_id.name))
-            preview_snap = _compile_all_spaces(
-                self._vfs,
-                self._static_specs,
-                tuple(cur_dyn_sorted),
-                self._overlay_specs,
-            )
+                all_rows = tx.query_all("SELECT owner, name, spec_json FROM dynamic_spaces")
+                cur_dyn = [s for s in _parse_dynamic_spec_rows(all_rows) if s.space_id != expected_id]
+                cur_dyn.append(spec)
+                owner_rank = {ow: idx for idx, ow in enumerate(spc_sort_owner_keys(tuple({s.space_id.owner for s in cur_dyn})))}
+                cur_dyn_sorted = sorted(cur_dyn, key=lambda s: (owner_rank[s.space_id.owner], s.space_id.name))
+                preview_snap = _compile_all_spaces(
+                    self._vfs,
+                    self._static_specs,
+                    tuple(cur_dyn_sorted),
+                    self._overlay_specs,
+                )
 
-            now_ns = time.time_ns()
-            with self._db.write_transaction() as tx:
+                now_ns = time.time_ns()
                 tx.execute(
                     """
                     INSERT INTO dynamic_spaces (owner, name, spec_json, updated_at_ns)
@@ -1251,6 +1679,7 @@ class SpaceRegistry:
             return True
 
     def remove_dynamic_space(self, owner: ModuleId, name: str) -> bool:
+        """接收 ModuleId 與 name -> 於 self._lock -> write_transaction 預編譯移除後快照、刪紀錄並清逐出狀態表後換 _snap -> 回傳刪除 bool，斷裂拋 YscbError 回滾。"""
         if not isinstance(owner, ModuleId):
             raise ValueError(f"owner must be ModuleId, got {owner!r}")
         require_pure_str(name, "name")
@@ -1259,25 +1688,33 @@ class SpaceRegistry:
             return False
         target_id = SpaceId(owner.value, clean_name)
         with self._lock:
-            with self._db.read_snapshot() as r_snap:
-                row = r_snap.query_one(
+            with self._db.write_transaction() as tx:
+                row = tx.query_one(
                     "SELECT 1 FROM dynamic_spaces WHERE owner = ? AND name = ?",
                     (owner.value, clean_name),
                 )
-            if row is None:
-                return False
-            remaining_dyn = [s for s in _load_dynamic_specs_from_db(self._db) if s.space_id != target_id]
-            preview_snap = _compile_all_spaces(
-                self._vfs,
-                self._static_specs,
-                tuple(remaining_dyn),
-                self._overlay_specs,
-            )
-            with self._db.write_transaction() as tx:
+                if row is None:
+                    return False
+                all_rows = tx.query_all("SELECT owner, name, spec_json FROM dynamic_spaces")
+                remaining_dyn = tuple(s for s in _parse_dynamic_spec_rows(all_rows) if s.space_id != target_id)
+                preview_snap = _compile_all_spaces(
+                    self._vfs,
+                    self._static_specs,
+                    remaining_dyn,
+                    self._overlay_specs,
+                )
                 removed = tx.execute(
                     "DELETE FROM dynamic_spaces WHERE owner = ? AND name = ?",
                     (owner.value, clean_name),
                 )
+                if removed > 0:
+                    evicted = [
+                        sid
+                        for sid in (*self._snap.compiled_by_id.keys(), target_id)
+                        if sid not in preview_snap.compiled_by_id
+                    ]
+                    if evicted:
+                        _purge_evicted_space_scan_state_tx(tx, evicted)
             if removed > 0:
                 self._snap = preview_snap
                 _SpcRegistryInternals.update(self, self._lock, preview_snap)
@@ -1285,31 +1722,41 @@ class SpaceRegistry:
             return False
 
     def clear_dynamic_spaces(self, owner: ModuleId) -> int:
+        """接收 owner ModuleId -> 於 self._lock -> write_transaction 預編譯清空快照、刪庫並清逐出狀態表後換 _snap -> 回傳刪除數 int，非法或斷裂拋錯。"""
         if not isinstance(owner, ModuleId):
             raise ValueError(f"owner must be ModuleId, got {owner!r}")
         with self._lock:
-            with self._db.read_snapshot() as r_snap:
-                cnt_row = r_snap.query_one(
+            with self._db.write_transaction() as tx:
+                cnt_row = tx.query_one(
                     "SELECT COUNT(*) FROM dynamic_spaces WHERE owner = ?",
                     (owner.value,),
                 )
-            if cnt_row is None or int(cnt_row[0] or 0) == 0:
-                return 0
-            remaining_dyn = [s for s in _load_dynamic_specs_from_db(self._db) if s.space_id.owner != owner.value]
-            preview_snap = _compile_all_spaces(
-                self._vfs,
-                self._static_specs,
-                tuple(remaining_dyn),
-                self._overlay_specs,
-            )
-            with self._db.write_transaction() as tx:
+                if cnt_row is None or int(cnt_row[0] or 0) == 0:
+                    return 0
+                all_rows = tx.query_all("SELECT owner, name, spec_json FROM dynamic_spaces")
+                remaining_dyn = tuple(s for s in _parse_dynamic_spec_rows(all_rows) if s.space_id.owner != owner.value)
+                preview_snap = _compile_all_spaces(
+                    self._vfs,
+                    self._static_specs,
+                    remaining_dyn,
+                    self._overlay_specs,
+                )
                 deleted = tx.execute("DELETE FROM dynamic_spaces WHERE owner = ?", (owner.value,))
+                if deleted > 0:
+                    evicted_all = [
+                        sid
+                        for sid in self._snap.compiled_by_id.keys()
+                        if sid not in preview_snap.compiled_by_id
+                    ]
+                    if evicted_all:
+                        _purge_evicted_space_scan_state_tx(tx, evicted_all)
             if deleted > 0:
                 self._snap = preview_snap
                 _SpcRegistryInternals.update(self, self._lock, preview_snap)
             return deleted
 
     def list_spaces(self, *, owner: Optional[str] = None) -> tuple[SpaceSpec, ...]:
+        """接收可選 owner 字串 -> 於 self._lock 下讀取有序 SpaceSpec tuple，指定 owner 時驗純字串後過濾，無 I/O -> 回傳 tuple，非純字串拋 ValueError。"""
         with self._lock:
             specs = self._snap.ordered_specs
         if owner is None:
@@ -1318,14 +1765,17 @@ class SpaceRegistry:
         return tuple(s for s in specs if s.space_id.owner == owner)
 
     def get_space(self, space_id: SpaceId | str) -> SpaceSpec:
+        """接收 SpaceId 或 str -> 經 _lookup_compiled 於 O(1) 鎖下讀取當前快照對應規格，無 OS I/O -> 回傳 SpaceSpec，未註冊拋 SPACE_NOT_FOUND。"""
         _snap, comp = self._lookup_compiled(space_id)
         return comp.spec
 
     def config_hash(self, space_id: SpaceId | str) -> str:
+        """接收 SpaceId 或 str -> 經 _lookup_compiled 取同一快照預先計算之 Blake2b 組態雜湊，無磁碟 I/O -> 回傳 hex 字串，未註冊拋 SPACE_NOT_FOUND。"""
         snap, comp = self._lookup_compiled(space_id)
         return snap.config_hashes[comp.spec.space_id]
 
     def match_path(self, space_id: SpaceId | str, target: HostPath | SemanticUri) -> SpaceMatchExplain:
+        """接收空間識別與 HostPath/SemanticUri -> 取快照並經 VFS 解析 URI（安全攔截轉 symlink_rejected），鎖外探測目錄與診斷 -> 回傳 SpaceMatchExplain，未註冊或型別錯拋錯。"""
         snap, comp = self._lookup_compiled(space_id)
         sid = comp.spec.space_id
         if isinstance(target, SemanticUri):
@@ -1351,12 +1801,17 @@ class SpaceRegistry:
         return _explain_space_match_recursive(comp, snap.compiled_by_id, target_hp, snap.proj_root, snap.control_roots, is_dir=is_d)
 
     def iter_files(self, space_id: SpaceId | str, *, pattern: Optional[str] = None) -> Iterator[SpaceFileEntry]:
+        """接收空間識別與可選 glob pattern -> 取快照後鎖外剪枝掃描排序，於惰性生成器按 HashPolicy 算雜湊並略過消失檔 -> 回傳迭代器，未註冊或壞樣式拋錯。"""
         snap, comp = self._lookup_compiled(space_id)
-        norm_pat: Optional[str] = None
+        pat_matcher: Optional[Callable[[str], bool]] = None
+        name_only_matcher: Optional[Callable[[str], bool]] = None
         if pattern is not None:
             require_pure_str(pattern, "pattern")
             stripped_p = pattern.replace("\\", "/").strip("/")
-            norm_pat = stripped_p if stripped_p else None
+            if stripped_p:
+                pat_matcher = compile_posix_glob_matcher(stripped_p)
+                if "/" not in stripped_p:
+                    name_only_matcher = pat_matcher
 
         file_recs = _evaluate_space_file_set(comp.spec.space_id, snap.compiled_by_id, snap.proj_root, snap.control_roots, {})
         ordered_recs = sorted(file_recs, key=lambda rec: str(rec.rel_path))
@@ -1364,8 +1819,11 @@ class SpaceRegistry:
         def _gen() -> Iterator[SpaceFileEntry]:
             for rec in ordered_recs:
                 rel_s = str(rec.rel_path)
-                if norm_pat is not None:
-                    if not (fnmatch.fnmatch(rel_s, norm_pat) or fnmatch.fnmatch(rec.abs_path.path.name, norm_pat)):
+                if pat_matcher is not None:
+                    matched_p = pat_matcher(rel_s) or (
+                        name_only_matcher is not None and name_only_matcher(rec.abs_path.path.name)
+                    )
+                    if not matched_p:
                         continue
                 try:
                     c_hash = spc_compute_file_hash(
@@ -1389,6 +1847,7 @@ class SpaceRegistry:
         return _gen()
 
     def resolve_file_path(self, space_id: SpaceId | str, rel_path: SpacePath | str) -> HostPath:
+        """接收空間識別與 SpacePath/str -> 正規化後於同一快照反推候選路徑並於鎖外做 lstat 常規檔驗證 -> 回傳首個 HostPath，未註冊、壞路徑或無匹配拋錯。"""
         snap, comp = self._lookup_compiled(space_id)
         sp = rel_path if isinstance(rel_path, SpacePath) else SpacePath.parse(rel_path)
         for resolved_hp in _resolve_candidates_in_space(comp.spec.space_id, sp, snap):
@@ -1399,6 +1858,7 @@ class SpaceRegistry:
         )
 
     def collect_watch_roots(self) -> tuple[HostPath, ...]:
+        """無參數 -> 自快照收集 watch 空間及 pos_compose 閉包入口，鎖外探測檔案並剔除已被上層涵蓋（無忽略中段）之子根 -> 回傳排序最簡 HostPath tuple。"""
         with self._lock:
             snap = self._snap
         seed_stack: list[SpaceId] = [
@@ -1424,12 +1884,23 @@ class SpaceRegistry:
                 if hp is not None and hp not in raw_roots:
                     raw_roots.append(hp)
 
+        ignored_lower = {d.lower() for d in DEFAULT_WATCHER_IGNORED_DIRS}
         ordered = sorted(raw_roots, key=lambda p: (len(p.path.parts), p.comparison_key))
         minimal: list[HostPath] = []
         dir_prefixes: list[str] = []
         for cand in ordered:
             norm_key = cand.comparison_key.rstrip("/\\")
-            if any(norm_key == pfx or norm_key.startswith(f"{pfx}{os.sep}") for pfx in dir_prefixes):
+            covered = False
+            for pfx in dir_prefixes:
+                if norm_key == pfx:
+                    covered = True
+                    break
+                if norm_key.startswith(f"{pfx}{os.sep}"):
+                    rel_tail = norm_key[len(pfx) + len(os.sep) :]
+                    if not any(seg.lower() in ignored_lower for seg in rel_tail.split(os.sep) if seg):
+                        covered = True
+                        break
+            if covered:
                 continue
             minimal.append(cand)
             try:
@@ -1448,105 +1919,102 @@ class SpaceRegistry:
         dynamic_db_path: Optional[HostPath] = None,
         reserved_filter: Optional[Callable[[HostPath, str], bool]] = None,
     ) -> Callable[[HostPath], bool]:
-        """Build a connection-free ReadonlyPolicy matcher over static and persisted dynamic spaces."""
-        if not isinstance(vfs, KernelVfs):
-            raise ValueError(f"Expected KernelVfs, got {vfs!r}")
-        dyn_specs: tuple[SpaceSpec, ...] = ()
-        if dynamic_db_path is not None:
-            raw_db = str(dynamic_db_path)
-            if os.path.isfile(raw_db) and not is_symlink_or_reparse(raw_db):
-                rows: list[tuple[object, object, object]] = []
-                try:
-                    with closing(sqlite3.connect(raw_db, timeout=5.0)) as conn:
-                        cur = conn.execute("SELECT owner, name, spec_json FROM dynamic_spaces")
-                        rows = [(r[0], r[1], r[2]) for r in cur.fetchall()]
-                except (OSError, sqlite3.Error):
-                    rows = []
-                by_owner_name: dict[tuple[str, str], SpaceSpec] = {}
-                owners: set[str] = set()
-                for row in rows:
-                    try:
-                        owner_s = require_pure_str(row[0], "dynamic_spaces.owner")
-                        name_s = require_pure_str(row[1], "dynamic_spaces.name")
-                        spec_s = require_pure_str(row[2], "dynamic_spaces.spec_json")
-                        spec_obj = DataclassCodec.decode(SpaceSpec, strict_parse_json_object(spec_s))
-                    except (ValueError, YscbError):
-                        continue
-                    owners.add(owner_s)
-                    by_owner_name[(owner_s, name_s)] = spec_obj
-                ordered_dyn: list[SpaceSpec] = []
-                for ow_k in spc_sort_owner_keys(tuple(owners)):
-                    for nm_k in sorted(nm for ow, nm in by_owner_name if ow == ow_k):
-                        ordered_dyn.append(by_owner_name[(ow_k, nm_k)])
-                dyn_specs = tuple(ordered_dyn)
-        try:
-            snap = _compile_all_spaces(vfs, static_specs, dyn_specs, ())
-        except YscbError:
-            ro_only_static = tuple(
-                replace_sp
-                for replace_sp in (
-                    SpaceSpec(
-                        space_id=sp.space_id,
-                        entries=sp.entries,
-                        include=sp.include,
-                        exclude=sp.exclude,
-                        watch=sp.watch,
-                        hash_policy=sp.hash_policy,
-                        description=sp.description,
-                    )
-                    for sp in static_specs
-                    if sp.space_id.name == "readonly"
-                )
-            )
-            ro_only_dyn = tuple(
-                SpaceSpec(
-                    space_id=sp.space_id,
-                    entries=sp.entries,
-                    include=sp.include,
-                    exclude=sp.exclude,
-                    watch=sp.watch,
-                    hash_policy=sp.hash_policy,
-                    description=sp.description,
-                )
-                for sp in dyn_specs
-                if sp.space_id.name == "readonly"
-            )
-            try:
-                snap = _compile_all_spaces(vfs, ro_only_static, ro_only_dyn, ())
-            except YscbError:
-                return lambda _hp: False
-
-        ro_compiled = tuple(
-            snap.compiled_by_id[sp.space_id]
-            for sp in snap.ordered_specs
-            if sp.space_id.owner != "" and sp.space_id.name == "readonly"
-        )
-        if not ro_compiled:
+        """接收 KernelVfs、靜態規格、可選庫路徑與過濾器 -> 驗純型別後編譯 readonly 空間包，回傳共用 _matches_ro_bundle_entry 之無鎖閉包；型別不符拋 ValueError。"""
+        _validate_stateless_ro_args(vfs, dynamic_db_path, reserved_filter, "build_stateless_readonly_matcher")
+        bundles = _build_stateless_ro_bundles(vfs, static_specs, dynamic_db_path)
+        if not bundles:
             return lambda _hp: False
 
         def _matches_ro(hp: HostPath) -> bool:
-            for comp in ro_compiled:
-                owner = comp.spec.space_id.owner
-                if owner != "core" and reserved_filter is not None and reserved_filter(hp, owner):
-                    continue
-                try:
-                    if _explain_space_match_recursive(
-                        comp,
-                        snap.compiled_by_id,
-                        hp,
-                        snap.proj_root,
-                        snap.control_roots,
-                        is_dir=False,
-                    ).matched:
-                        return True
-                except YscbError:
-                    continue
-            return False
+            return any(_matches_ro_bundle_entry(comp, b_snap, hp, reserved_filter) for comp, b_snap in bundles)
 
         return _matches_ro
 
+    @staticmethod
+    def build_stateless_readonly_owner_matcher(
+        vfs: KernelVfs,
+        *,
+        static_specs: Sequence[SpaceSpec] = (),
+        dynamic_db_path: Optional[HostPath] = None,
+        reserved_filter: Optional[Callable[[HostPath, str], bool]] = None,
+    ) -> Callable[[HostPath, str], bool]:
+        """接收 KernelVfs、靜態規格、可選庫路徑與過濾器 -> 驗純型別後編譯判定路徑「唯一隸屬呼叫端模組 readonly 空間且無共享」之無鎖閉包；型別不符拋 ValueError。"""
+        _validate_stateless_ro_args(vfs, dynamic_db_path, reserved_filter, "build_stateless_readonly_owner_matcher")
+        bundles = _build_stateless_ro_bundles(vfs, static_specs, dynamic_db_path)
+        if not bundles:
+            return lambda _hp, _owner: False
+
+        def _matches_exclusive_owner(hp: HostPath, caller_owner: str) -> bool:
+            if not caller_owner or caller_owner == "core":
+                return False
+            if reserved_filter is not None and reserved_filter(hp, caller_owner):
+                return False
+            matched_caller = False
+            try:
+                for comp, b_snap in bundles:
+                    if _matches_ro_bundle_entry(
+                        comp, b_snap, hp, reserved_filter, propagate_errors=True
+                    ):
+                        if comp.spec.space_id.owner == caller_owner:
+                            matched_caller = True
+                        else:
+                            return False
+            except YscbError:
+                # Why: Fail-Closed 極性——無論呼叫端或他方擁有者空間包發生 YscbError 一律拒授權，防誤開寫入穿透。
+                return False
+            return matched_caller
+
+        return _matches_exclusive_owner
+
+
+def _validate_stateless_ro_args(
+    vfs: KernelVfs,
+    dynamic_db_path: Optional[HostPath],
+    reserved_filter: Optional[Callable[[HostPath, str], bool]],
+    fn_label: str,
+) -> None:
+    """統一校驗無狀態唯讀匹配器工廠之 vfs、dynamic_db_path 與 reserved_filter 型別（零 I/O）-> 違規拋 ValueError。"""
+    if not isinstance(vfs, KernelVfs):
+        raise ValueError(f"{fn_label} requires KernelVfs, got {vfs!r}")
+    if dynamic_db_path is not None and not isinstance(dynamic_db_path, HostPath):
+        raise ValueError(f"{fn_label} dynamic_db_path must be HostPath or None, got {dynamic_db_path!r}")
+    if reserved_filter is not None and not callable(reserved_filter):
+        raise ValueError(f"{fn_label} reserved_filter must be callable or None.")
+
+
+def _matches_ro_bundle_entry(
+    comp: _SpcCompiledSpace,
+    b_snap: _SpcRegistrySnapshot,
+    hp: HostPath,
+    reserved_filter: Optional[Callable[[HostPath, str], bool]],
+    *,
+    propagate_errors: bool = False,
+) -> bool:
+    """檢查單一已編譯 readonly 空間包是否保護目標 HostPath（含非 core 控制面保留區與 reserved_filter 排除；預設吞除 YscbError，propagate_errors=True 時向外傳遞供擁有者排他判定 Fail-Closed）-> 命中回傳 True。"""
+    owner = comp.spec.space_id.owner
+    if owner != "core":
+        if spc_is_control_plane_reserved_path(
+            hp, b_snap.control_roots, entry_hp=hp, owner=owner, is_readonly_space=True
+        ):
+            return False
+        if reserved_filter is not None and reserved_filter(hp, owner):
+            return False
+    try:
+        return _matches_space_fast_recursive(
+            comp,
+            b_snap.compiled_by_id,
+            hp,
+            b_snap.proj_root,
+            b_snap.control_roots,
+            is_dir=False,
+        )
+    except YscbError:
+        if propagate_errors:
+            raise
+        return False
 
 def _space_path_matches_query(computed: Optional[SpacePath], query: SpacePath) -> bool:
+    """接收計算可選 SpacePath 與查詢 SpacePath -> 純記憶體比對相等性（Windows 以 os.path.normcase 不分大小寫），無鎖無 I/O -> 回傳匹配 bool。"""
     if computed is None:
         return False
     if IS_WINDOWS:
@@ -1559,6 +2027,7 @@ def _resolve_candidates_in_space(
     sp: SpacePath,
     snap: _SpcRegistrySnapshot,
 ) -> list[HostPath]:
+    """接收 SpaceId、SpacePath 與快照 -> 依專案根或前綴反推候選路徑，鎖外經 lstat、無連結與規則驗證後併 pos_compose 扣 neg_compose -> 回傳至多單一 HostPath 列表。"""
     comp = snap.compiled_by_id[sid]
     rel_str = str(sp)
     own_pairs = [(re_ent.uri, re_ent.host_path) for re_ent in comp.resolved_entries if re_ent.host_path is not None]
@@ -1574,21 +2043,17 @@ def _resolve_candidates_in_space(
                 own_cands.append((base_hp, ent_uri, base_hp))
             continue
         if snap.proj_root is not None:
-            if spc_compute_rel_str(base_hp.path, snap.proj_root.path) is not None:
+            under_proj = spc_compute_rel_str(base_hp.path, snap.proj_root.path) is not None
+            anc_of_proj = (not under_proj) and bool(spc_compute_rel_str(snap.proj_root.path, base_hp.path))
+            if under_proj or anc_of_proj:
                 try:
                     proj_cand = snap.proj_root.join(rel_str)
                     if spc_compute_rel_str(proj_cand.path, base_hp.path) is not None:
                         own_cands.append((proj_cand, ent_uri, base_hp))
                 except ValueError:
                     pass
-                continue
-            if bool(spc_compute_rel_str(snap.proj_root.path, base_hp.path)):
-                try:
-                    proj_cand = snap.proj_root.join(rel_str)
-                    if spc_compute_rel_str(proj_cand.path, base_hp.path) is not None:
-                        own_cands.append((proj_cand, ent_uri, base_hp))
-                except ValueError:
-                    pass
+                if under_proj:
+                    continue
         ext_pfx = base_hp.path.name
         if not is_valid_relative_segment(ext_pfx):
             ext_pfx = ent_uri.scheme.replace(".", "_")
@@ -1617,7 +2082,7 @@ def _resolve_candidates_in_space(
     for cand_hp, ent_uri, ent_hp in own_cands:
         if cand_hp in seen_hps or is_atomic_staging_filename(cand_hp.path.name):
             continue
-        if sid.owner != "core" and spc_is_control_plane_reserved_path(cand_hp, snap.control_roots, entry_hp=ent_hp):
+        if sid.owner != "core" and spc_is_control_plane_reserved_path(cand_hp, snap.control_roots, entry_hp=ent_hp, owner=sid.owner, is_readonly_space=(sid.name == "readonly")):
             continue
         raw_c = str(cand_hp)
         if is_symlink_or_reparse(raw_c):
@@ -1639,8 +2104,21 @@ def _resolve_candidates_in_space(
             seen_hps.add(cand_hp)
             matched_hps.append(cand_hp)
 
+    enforce_owner_compose = sid.owner not in ("", "core")
     for pos_id in comp.pos_compose:
         for child_hp in _resolve_candidates_in_space(pos_id, sp, snap):
+            if (
+                enforce_owner_compose
+                and pos_id.owner != sid.owner
+                and spc_is_control_plane_reserved_path(
+                    child_hp,
+                    snap.control_roots,
+                    entry_hp=child_hp,
+                    owner=sid.owner,
+                    is_readonly_space=(sid.name == "readonly"),
+                )
+            ):
+                continue
             if child_hp not in seen_hps:
                 seen_hps.add(child_hp)
                 matched_hps.append(child_hp)
@@ -1649,14 +2127,14 @@ def _resolve_candidates_in_space(
         survived: list[HostPath] = []
         for cand_hp in matched_hps:
             if any(
-                _explain_space_match_recursive(
+                _matches_space_fast_recursive(
                     snap.compiled_by_id[neg_id],
                     snap.compiled_by_id,
                     cand_hp,
                     snap.proj_root,
                     snap.control_roots,
                     is_dir=False,
-                ).matched
+                )
                 for neg_id in comp.neg_compose
             ):
                 continue
@@ -1666,15 +2144,18 @@ def _resolve_candidates_in_space(
 
 
 class SpcCapturedRegistryView:
-    """Immutable atomic snapshot view of SpaceRegistry for tear-free SpaceScanner execution."""
+    """綁定單一 _SpcRegistrySnapshot 之無鎖唯讀檢視器，供 SpaceScanner 免受並發變更撕裂。Post-init Invariants：持不可變快照參照，無鎖無開啟資源。"""
 
     def __init__(self, snap: _SpcRegistrySnapshot) -> None:
+        """接收已編譯不可變 _SpcRegistrySnapshot -> 純記憶體綁定至內部唯讀屬性供跨方法共享同一時間點空間拓樸，無鎖無 I/O -> 無回傳且不拋錯。"""
         self._snap = snap
 
     def list_spaces(self) -> tuple[SpaceSpec, ...]:
+        """無輸入參數 -> 直接讀取綁定快照內已依 owner 優先序與名稱排妥之全部 SpaceSpec，純記憶體無鎖無 I/O -> 回傳不可變 SpaceSpec tuple 且不拋錯。"""
         return self._snap.ordered_specs
 
     def get_space(self, space_id: SpaceId | str) -> SpaceSpec:
+        """接收 SpaceId 或 str -> 正規化識別碼後於綁定之不可變快照映射檢索規格，無鎖無 I/O -> 回傳 SpaceSpec，無效或未註冊拋 SPACE_NOT_FOUND。"""
         norm_id = spc_normalize_space_id(space_id)
         if norm_id is None or norm_id not in self._snap.compiled_by_id:
             raise YscbError(
@@ -1685,10 +2166,12 @@ class SpcCapturedRegistryView:
         return self._snap.compiled_by_id[norm_id].spec
 
     def config_hash(self, space_id: SpaceId | str) -> str:
+        """接收 SpaceId 或 str -> 經 get_space 驗證空間存在於綁定快照後回傳預先計算之 Blake2b 雜湊，無鎖無 I/O -> 回傳 hex 字串，未註冊拋 SPACE_NOT_FOUND。"""
         spec = self.get_space(space_id)
         return self._snap.config_hashes[spec.space_id]
 
     def match_path(self, space_id: SpaceId | str, target_hp: HostPath) -> SpaceMatchExplain:
+        """接收空間識別與 HostPath -> 於綁定快照驗空間存在後，無鎖執行 is_dir/lstat 探測與遞迴規則診斷 -> 回傳 SpaceMatchExplain，未註冊拋 SPACE_NOT_FOUND。"""
         spec = self.get_space(space_id)
         comp = self._snap.compiled_by_id[spec.space_id]
         try:
@@ -1705,6 +2188,7 @@ class SpcCapturedRegistryView:
         )
 
     def collect_positive_closure(self, root_sid: SpaceId) -> tuple[SpaceId, ...]:
+        """接收快照內既有 root_sid -> 純記憶體以堆疊前序展開自身與遞迴 pos_compose 正向依賴並保序去重，無鎖無 I/O -> 回傳 SpaceId tuple，缺鍵拋 KeyError。"""
         visited: list[SpaceId] = []
         stack: list[SpaceId] = [root_sid]
         while stack:
@@ -1722,6 +2206,7 @@ class SpcCapturedRegistryView:
         *,
         cancel_token: Optional[CancellationToken] = None,
     ) -> tuple[SpcRawFileRecord, ...]:
+        """接收 SpaceId 與可選 CancellationToken -> 驗空間存在後於綁定快照無鎖執行 scandir/lstat 剪枝掃描（不算雜湊） -> 回傳有序 SpcRawFileRecord tuple，未註冊或取消拋錯。"""
         _ = self.get_space(space_id)
         recs = _evaluate_space_file_set(
             space_id,
@@ -1734,24 +2219,40 @@ class SpcCapturedRegistryView:
         return tuple(sorted(recs, key=lambda r: str(r.rel_path)))
 
     def extract_gitignore_rules(self) -> dict[str, tuple[tuple[SpcRuleItem, ...], tuple[SpcRuleItem, ...]]]:
+        """無參數 -> 純記憶體遍歷綁定快照內具名 <owner>/gitignore 空間，將 entries 作用域補入未帶 URI 之生效規則，無 I/O -> 回傳 owner 規則組字典。"""
         out: dict[str, tuple[tuple[SpcRuleItem, ...], tuple[SpcRuleItem, ...]]] = {}
         for sid, comp in self._snap.compiled_by_id.items():
             if sid.owner != "" and sid.name == "gitignore":
-                out[sid.owner] = (comp.effective_include, comp.effective_exclude)
+                ent_scope = comp.spec.entries
+                if ent_scope:
+                    inc_scoped = tuple(
+                        SpcRuleItem(r.raw_pattern, r.source_space, r.entry_uris or ent_scope)
+                        for r in comp.effective_include
+                    )
+                    exc_scoped = tuple(
+                        SpcRuleItem(r.raw_pattern, r.source_space, r.entry_uris or ent_scope)
+                        for r in comp.effective_exclude
+                    )
+                    out[sid.owner] = (inc_scoped, exc_scoped)
+                else:
+                    out[sid.owner] = (comp.effective_include, comp.effective_exclude)
         return out
 
 
 class _SpcRegistryInternals:
+    """模組私有橋接表，以 WeakKeyDictionary 維護 SpaceRegistry 至 (RLock, _SpcRegistrySnapshot) 弱引用。Post-init Invariants：不阻 GC，擷取時加鎖保一致。"""
     entries: ClassVar[WeakKeyDictionary[SpaceRegistry, tuple[threading.RLock, _SpcRegistrySnapshot]]] = (
         WeakKeyDictionary()
     )
 
     @classmethod
     def update(cls, reg: SpaceRegistry, lock: threading.RLock, snap: _SpcRegistrySnapshot) -> None:
+        """接收 SpaceRegistry、RLock 與最新 _SpcRegistrySnapshot -> 呼叫端同步更新類別級 WeakKeyDictionary 弱引用配對，純記憶體無 I/O -> 無回傳且不拋錯。"""
         cls.entries[reg] = (lock, snap)
 
     @classmethod
     def capture(cls, reg: SpaceRegistry) -> SpcCapturedRegistryView:
+        """接收 SpaceRegistry -> 自 WeakKeyDictionary 取對應 RLock 後 O(1) 加鎖讀最新快照並封裝，無磁碟 I/O -> 回傳 SpcCapturedRegistryView，未註冊拋 RuntimeError。"""
         pair = cls.entries.get(reg)
         if pair is None:
             raise RuntimeError("SpaceRegistry internal snapshot is not initialized.")
@@ -1762,12 +2263,5 @@ class _SpcRegistryInternals:
 
 
 def spc_capture_registry_view(registry: SpaceRegistry) -> SpcCapturedRegistryView:
-    """Capture an atomic lock-consistent snapshot view of SpaceRegistry."""
+    """接收已初始化 SpaceRegistry -> 委派 _SpcRegistryInternals.capture 於實例鎖保護下取唯讀檢視以隱藏內部型別，無 I/O -> 回傳檢視，未初始化拋 RuntimeError。"""
     return _SpcRegistryInternals.capture(registry)
-
-
-def spc_compile_gitignore_rules(
-    registry: SpaceRegistry,
-) -> dict[str, tuple[tuple[SpcRuleItem, ...], tuple[SpcRuleItem, ...]]]:
-    """Extract precompiled effective include/exclude rules per <owner>/gitignore space."""
-    return spc_capture_registry_view(registry).extract_gitignore_rules()

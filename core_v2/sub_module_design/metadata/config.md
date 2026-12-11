@@ -45,7 +45,7 @@
 }
 ```
 
-- **Tier 判定不變量**：`pip_dependencies` 為空對應 **Tier 0**（內核同進程零 `.venv`）；非空對應 **Tier 1**（經 `packaging.env` 建置雜湊 `.venv` 並由子進程池調度）。
+- **Tier 判定與 `venv_group` 命名不變量**：`pip_dependencies` 為空對應 **Tier 0**（內核同進程零 `.venv`）；非空對應 **Tier 1**（經 `packaging.env` 建置雜湊 `.venv` 並由子進程池調度）。選配之 `venv_group` 須符合 `[A-Za-z0-9_-]+` 相對路徑單段規範且不得以保留前綴 `mod_` 開頭（`mod_<id>` 專供未宣告群組之獨立模組 Worker 槽位識別使用）。
 
 ### 2.2 2×2 組態矩陣與覆疊優先序
 | 維度 | 團隊版控（Git Tracked） | 本機個人（Git Ignored） |
@@ -84,6 +84,12 @@ from core.filesystem.fs import FileLock, IGNORED_FS_PREFIXES, MAX_JSON_FILE_BYTE
 from core.foundation import DataclassCodec, ErrorCode, HostPath, IS_WINDOWS, JsonObject, JsonValue, MAX_USER_JSON_DEPTH, ModuleId, MutableJsonObject, SemVer4, TaskId, VersionConstraint, YscbError, clone_strict_json_object, is_process_alive, is_valid_relative_segment, require_pure_bool, require_pure_int, require_pure_str, require_typed_tuple, resolve_dataclass_init_hints, safe_exception_summary, safe_real_to_float, strict_parse_json_object, validate_relative_segment
 
 TConfig = TypeVar('TConfig')
+
+def extract_json_schema_defaults(schema: JsonObject, defs: JsonObject) -> MutableJsonObject:
+    ...
+
+def has_regex_redos_risk(pattern: str, *, unanchored_search: bool=False) -> bool:
+    ...
 
 def lookup_compiled_module_root_default_tasks(yscb_module: object) -> frozenset[TaskId]:
     ...
@@ -238,6 +244,8 @@ __all__: tuple[str, ...] = (
     "SnapshotMeta",
     "SnapshotRetentionPolicy",
     "SnapshotVault",
+    "extract_json_schema_defaults",
+    "has_regex_redos_risk",
     "lookup_compiled_module_root_default_tasks",
     "lookup_compiled_module_surface_meta",
     "parse_locale_chain_tokens",

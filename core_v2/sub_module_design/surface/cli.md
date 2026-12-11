@@ -3,7 +3,7 @@
 > **所屬功能域**：`Domain 6 — 對外門面域 (surface/)`
 > **模組路徑**：`core_v2/source/core/core/surface/cli/`
 > **建議內部切分**：`index.py`、`caller_mode.py`、`approval.py`、`parser.py`、`help_renderer.py`、`entrypoint.py`、`__init__.py`
-> **依賴上限（Allowed Imports）**：`Domain 1 ~ 5`、`surface.sdk`
+> **依賴上限（Allowed Imports）**：`Domain 1 ~ 5`、`surface.sdk`、`surface.sdk.advanced`
 > **禁止反向依賴（Forbidden Imports）**：冷啟動 `--help`、拼寫建議與參數預驗階段嚴禁匯入任何 `module://` 業務源碼
 > **狀態**：`Active Living Spec — Implementation-Aligned SSOT`
 
@@ -71,7 +71,7 @@
 ### 3.1 `CallerMode` 確定性 5 層分類（高優先覆蓋低優先）
 | 優先序 | 判定條件 | 判定結果 (`CallerMode`) |
 | :---: | :--- | :--- |
-| **1** | 環境變數 `YSCB_CALLER_MODE`（`agent` / `ci` / `non_tty` / `human`）；僅當真實雙向 TTY 且**無任何活躍 AI Agent 或 CI 標記**時才放行 `human`（嚴禁 Agent／CI 於 PTY 下自我降級）；`ci` 顯式覆寫保留最高權 | 顯式模式（受 TTY 與防降級守衛約束） |
+| **1** | 環境變數 `YSCB_CALLER_MODE`（`agent` / `ci` / `non_tty` / `human`）；僅當真實雙向 TTY 且**無任何活躍 AI Agent 或 CI 標記**時才放行 `human`；顯式 `ci`/`ci_pipeline` 亦須 `not is_agent_env`（嚴禁任何活躍 AI Agent 透過環境變數降級切入 `CI_PIPELINE` 繞過兩段式 `--approve=<token>` 審批） | 顯式模式（受 TTY 與防降級守衛約束） |
 | **2** | 命中精準 AI Agent 活躍 Session 鍵（`ANTIGRAVITY_AGENT`、`ANTIGRAVITY_CONVERSATION_ID`、`ANTIGRAVITY_TRAJECTORY_ID`、`ANTIGRAVITY_SESSION`、`AGY_AGENT`、`AGY_SESSION`、`CLAUDECODE`、`CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_SSE_PORT`、`CODEX_SANDBOX`、`CODEX_THREAD_ID`、`CODEX_CI`、`AIDER_SESSION`、`CURSOR_AGENT`、`WINDSURF_AGENT`、`GEMINI_CLI`、`OPENCODE`，以及 `config://core` 擴充之 `security.agent_env_prefixes`）——**優先於 `CI` 與 `isatty()`**，不誤判人類組態鍵（如 `CLAUDE_CODE_USE_VERTEX`、`CODEX_HOME`、`AIDER_MODEL`） | `AGENT` |
 | **3** | 命中標準 CI 環境變數（`CI`、`GITHUB_ACTIONS`、`GITLAB_CI`、`JENKINS_URL`、`TF_BUILD`、`BUILDKITE`、`CIRCLECI`、`TRAVIS`、`BITBUCKET_BUILD_NUMBER`） | `CI_PIPELINE` |
 | **4** | `not stdin.isatty()` 或 `not stdout.isatty()` 或 `TERM == "dumb"` | `NON_TTY` |
@@ -85,7 +85,7 @@
 | :---: | :--- | :--- | :--- |
 | **`SAFE`** | 直接執行 | 直接執行 | 直接執行 |
 | **`CONDITIONAL`** | 直接執行 | 前景本倉直接執行 | 前景本倉直接執行 |
-| **`GATED`** | 印出影響摘要 + 互動 `[y/N]` 確認，同意後簽發 `approval_scope` | **嚴禁靜態 `-y`！** 強制兩段式單次確認碼 `--approve=<token>`（見 §3.3） | 預設阻斷；僅當命中 `CI_PIPELINE` 且組態或 `YSCB_CI_APPROVE_GATED=1` 顯式授權時放行（或走 `--approve`） |
+| **`GATED`** | 印出影響摘要 + 互動 `[y/N]` 確認，同意後簽發 `approval_scope` | **嚴禁靜態 `-y`！** 強制兩段式單次確認碼 `--approve=<token>`（見 §3.3） | 預設阻斷；僅當命中 `CI_PIPELINE` 且組態顯式 `security.ci_approve_gated: true`（若組態顯式設為 `false` 或非布林型別則一律 Fail-Closed 覆蓋 `YSCB_CI_APPROVE_GATED=1`）時放行（或走 `--approve`） |
 | **`CRITICAL`** | 印出醒目警告 + **要求輸入明確確認詞**（如目標模組名或 `CONFIRM`，Enter 預設取消） | **一律硬阻斷**（不簽發 `--approve` 碼，提示交由開發者於人類終端親自執行） | **預設一律硬阻斷**（防 CI 腳本誤刪永久資料） |
 
 ### 3.3 兩段式單次確認碼協議（`ApprovalTokenStore`，防 Compact `-y` 記憶慣性）
@@ -94,7 +94,7 @@
    - 產生 6~8 碼隨機十六進位單次權杖 `token`，原子寫入 `cache://core/pending_approvals.json`（記錄 `token`、`task_id`、`args_hash`、`expires_at_epoch = now + 300.0`，並順手清理過期條目）。
    - 立即以非零退出碼退出並輸出結構化 `ErrorCode.SECURITY_GATED` 錯誤與警語：明確列出本次操作影響摘要，指示 Agent **先向開發者請示取得當次授權**，獲准後帶 `--approve=<token>` 單行重跑。
 2. 當再次帶入 `--approve=<token>` 執行時：
-   - 驗證 `token` 存在、未過期且 `(task_id, args_hash)` 100% 一致；驗證通過後**立即自 `pending_approvals.json` 刪除該權杖（用過即焚）**，將 `task_id` 寫入 `InvokeRequest.approval_scope` 放行至 `RuntimeDispatcher`。
+   - 驗證 `token` 存在、未過期且 `(task_id, args_hash)` 100% 一致；無論驗證通過或 `(task_id, args_hash)` 錯配，**均立即自 `pending_approvals.json` 刪除該權杖（用過或錯配即焚）**，僅於完全匹配時將 `task_id` 寫入 `InvokeRequest.approval_scope` 放行至 `RuntimeDispatcher`。
    - 若組態設定 `security.allow_noninteractive_approve = false`，則 `AGENT`/`NON_TTY` 連確認碼亦不簽發，全面退回人類終端執行。
 
 ---
@@ -119,6 +119,7 @@
 - **子命令與別名**：頂層與群組 `-h` 列出子命令摘要表與 `aliases`；`CallerMode.AGENT` / `NON_TTY` 採純 ASCII 精簡排版節約 Token，`HUMAN_TTY` 採對齊視覺排版。
 
 ### 4.3 執行與出口管線
+- **語境感知雙階段旗標萃取與尾端保護**：傳入非空 `indices` 呼叫 `extract_global_flags(argv, indices)`（及 `cli.main` 內部管線）時，直接對齊靜態命令樹區分中間位置字串選項值（如 `--pattern --json <space>`、`-q -h <target>`、`--pattern=--json` 或雙重 `--pattern --json --json`）與尾端純全域保留旗標後綴（當命令列尾端僅剩單一 `--json` / `-h` / `--help` 等全域旗標時優先保留全域 JSON 錯誤封套與說明攔截語意，避免自動化代理漏填選項值時失去結構化錯誤回報）；若以無索引兩階段呼叫 `fl = extract_global_flags(argv)` 後交由 `resolve_cli_invocation(fl, indices)`，第一階段僅執行純詞法預掃描並保持 `GlobalCliFlags` 凍結雜湊不變，第二階段依靜態索引（含 `dataclasses.replace` 衍生旗標）重新綁定語境選項值與路由。
 ```text
 argv -> CallerMode 5 層分類 -> 萃取全域旗標 (--help / --json / --cold / --approve / --profile / --profile-mem)
      -> 零匯入載入 tasks.index.json (核對指紋自動重建 .cache/tasks.index.json)
@@ -158,7 +159,8 @@ from core.filesystem.fs import FileLock, MAX_JSON_FILE_BYTES, atomic_write_json,
 from core.foundation import CancellationToken, DailyEventRecord, DataclassCodec, EnvHash, ErrorCode, ErrorDetail, EventId, ExecutionTraceRecord, FlightLogConfig, FlightLogRouter, HostPath, INT64_MAX, INT64_MIN, JsonObject, JsonPrimitive, JsonValue, LogLevel, MemoryTrackingGuard, ModuleId, MutableJsonObject, ProfilerNodeSnapshot, ProfilerSession, SemVer4, SemanticUri, SignalWakeupGuard, SnapshotGen, SpaceId, SpacePath, TEST_SANDBOX_ENV_KEY, TaskId, VersionConstraint, YscbError, clamp_positive_sec, clone_strict_json_object, guard_standard_streams, read_process_rss_kb, redact_cli_args, redact_sensitive_value, render_profiler_tree, require_pure_bool, require_pure_int, require_pure_str, require_typed_frozenset, require_typed_tuple, resolve_dataclass_init_hints, safe_exception_summary, safe_real_to_float, strict_parse_json_object
 from core.metadata.config import ConfigStore, lookup_compiled_module_root_default_tasks, lookup_compiled_module_surface_meta, parse_locale_chain_tokens
 from core.packaging.installer import ProviderClient, UpdateCheckReport, UpdateChecker
-from core.surface.sdk import Arg, Empty, ExitCodeProvider, HumanRenderable, Module, Option, format_output
+from core.surface.sdk import Arg, Empty, ExitCodeProvider, HumanRenderable, Module, Option
+from core.surface.sdk.advanced import format_output
 CLI_DEFAULT_PROVIDER_URL: Final[str] = 'https://raw.githubusercontent.com/ysnaive/ys-codebase/releases'
 CLI_DEFAULT_SELF_UPDATE_URL: Final[str] = 'https://raw.githubusercontent.com/ysnaive/ys-codebase/releases/yscb.py'
 CliKernelFactoryFn = Callable[[HostPath, HostPath, bool], CliKernelSession]
@@ -182,7 +184,7 @@ def detect_caller_mode(*, env: Optional[Mapping[str, str]]=None, stdin_stream: O
 def evaluate_security_gate(*, task_id: TaskId, security_tier: SecurityTier, caller_mode: CallerMode, normalized_input: JsonObject, summary: str, token_store: ApprovalTokenStore, approve_token: Optional[str]=None, allow_noninteractive_approve: bool=True, ci_approve_gated: bool=False, stdin_stream: Optional[CliInputStream]=None, stderr_stream: Optional[CliOutputStream]=None) -> SecurityGateResult:
     ...
 
-def extract_global_flags(argv: Sequence[str]) -> GlobalCliFlags:
+def extract_global_flags(argv: Sequence[str], indices: Sequence[ModuleTasksIndex]=()) -> GlobalCliFlags:
     ...
 
 def main(argv: Sequence[str], *, host_dir: HostPath, yscb_root: HostPath, caller_cwd: Optional[HostPath]=None, env: Optional[Mapping[str, str]]=None, stdin_stream: Optional[CliInputStream]=None, stdout_stream: Optional[CliOutputStream]=None, stderr_stream: Optional[CliOutputStream]=None, kernel_factory: Optional[CliKernelFactoryFn]=None, builtin_indices: Optional[Sequence[ModuleTasksIndex]]=None, install_signal_guard: bool=True, boot_start_ns: Optional[int]=None) -> int:
@@ -443,7 +445,7 @@ class SecurityGateResult:
 
 class WorkspaceTasksIndexCache:
 
-    def __init__(self, yscb_root: HostPath, *, builtin_indices: Sequence[ModuleTasksIndex]=()) -> None:
+    def __init__(self, yscb_root: HostPath, *, builtin_indices: Sequence[ModuleTasksIndex]=(), host_dir: Optional[HostPath]=None) -> None:
         ...
 
     def load_all(self, *, force_rebuild: bool=False) -> tuple[ModuleTasksIndex, ...]:

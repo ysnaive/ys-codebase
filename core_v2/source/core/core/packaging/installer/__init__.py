@@ -1,4 +1,7 @@
-"""Domain 4.2: Pure offline package engine, dependency solver, atomic staging deployer, mirror store, and update checker."""
+"""職責:匯出installer契約;無實作
+信任:純門面,驗證委子模組
+不變量:__all__對齊規格,零可變態
+"""
 
 from core.packaging.installer.deployer import AtomicPackageDeployer
 from core.packaging.installer.engine import MigrationRollbackHandle, OfflinePackageEngine

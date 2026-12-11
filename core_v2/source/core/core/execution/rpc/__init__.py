@@ -1,4 +1,7 @@
-"""Full-duplex length-prefixed socket RPC, read-only endpoint discovery, and persistent sessions."""
+"""職責：匯出RPC門面；零路由。
+信任：IPC由channel驗。
+並發：純轉發無狀態。
+"""
 
 from core.execution.rpc.channel import (
     DAEMON_ENDPOINT_FILENAME,
@@ -24,6 +27,7 @@ from core.execution.rpc.channel import (
     query_daemon_control,
     read_active_handoff_boot_id,
     read_daemon_endpoint_file,
+    register_rpc_host_surface_guard,
     wait_for_handoff_daemon_endpoint,
 )
 
@@ -51,5 +55,6 @@ __all__ = (
     "query_daemon_control",
     "read_active_handoff_boot_id",
     "read_daemon_endpoint_file",
+    "register_rpc_host_surface_guard",
     "wait_for_handoff_daemon_endpoint",
 )

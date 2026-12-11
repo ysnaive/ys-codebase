@@ -34,6 +34,7 @@ from core.foundation import (
     TaskId,
     YscbError,
     is_process_alive,
+    safe_realpath,
 )
 from tests._boot import live_host_boot_script_path
 
@@ -358,6 +359,18 @@ def stop_daemon_cleanly(ws: HostPath) -> None:
     check(not alive_pids, lambda: f"Daemon failed to stop cleanly within 7.0s at {ws}: {alive_pids}")
 
 
+def unlink_dir_symlink(path: Path) -> None:
+    if not os.path.lexists(str(path)):
+        return
+    if os.name == "nt":
+        try:
+            os.rmdir(str(path))
+            return
+        except OSError:
+            pass
+    path.unlink(missing_ok=True)
+
+
 def run_cli_subproc(
     ws: HostPath,
     venv_py: Path,
@@ -381,58 +394,142 @@ def run_cli_subproc(
             json.dumps(dict(payload)),
             policy.value,
         ],
+        env={**os.environ, "PYTHONWARNINGS": "error::ResourceWarning"},
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=45.0,
         check=False,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+    check(
+        "ResourceWarning" not in cp.stderr,
+        f"Subprocess cli_oneshot emitted ResourceWarning on stderr: {cp.stderr!r}",
     )
     parsed = json.loads(cp.stdout.strip())
     check(isinstance(parsed, dict))
     return parsed
 
 
-def _proc_matches_tmp_root(entry: Path, marker: str) -> Optional[str]:
+def _tmp_root_markers(tmp_root: Path) -> tuple[str, ...]:
+    raw_m = str(tmp_root)
+    real_m = safe_realpath(raw_m)
+    return (raw_m,) if real_m == raw_m else (raw_m, real_m)
+
+
+def _proc_matches_tmp_root(entry: Path, markers: Sequence[str]) -> Optional[str]:
     try:
         cmd = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore").strip()
     except OSError:
         cmd = ""
-    if marker in cmd:
+    if any(m in cmd for m in markers):
         return cmd
     try:
         cwd_target = os.readlink(entry / "cwd")
     except OSError:
         cwd_target = ""
-    return f"{cmd} [cwd={cwd_target}]" if marker in cwd_target else None
+    return f"{cmd} [cwd={cwd_target}]" if any(m in cwd_target for m in markers) else None
 
 
-def _find_ps_tmp_root_orphans(me: int, marker: str) -> list[tuple[int, str]]:
+def _find_ps_tmp_root_orphans(me: int, markers: Sequence[str]) -> list[tuple[int, str]]:
+    leaked_by_pid: dict[int, str] = {}
+    for ps_cmd in (["ps", "eww", "-ax", "-o", "pid=,command="], ["ps", "-ax", "-o", "pid=,command="]):
+        try:
+            cp = subprocess.run(
+                ps_cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            cp = None
+        if cp is not None and cp.returncode == 0:
+            for line in cp.stdout.splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) == 2 and parts[0].isdigit():
+                    pid = int(parts[0])
+                    if pid != me and any(m in parts[1] for m in markers) and is_process_alive(pid):
+                        leaked_by_pid[pid] = parts[1]
+            break
     try:
-        cp = subprocess.run(
-            ["ps", "-ax", "-o", "pid=,command="],
+        cp_lsof = subprocess.run(
+            ["lsof", "-a", "-d", "cwd", "-Fpfn"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=3.0,
             check=False,
         )
-    except OSError:
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        cp_lsof = None
+    if cp_lsof is not None and cp_lsof.returncode == 0:
+        cur_pid: Optional[int] = None
+        for line in cp_lsof.stdout.splitlines():
+            if line.startswith("p") and line[1:].isdigit():
+                cur_pid = int(line[1:])
+            elif line.startswith("n") and cur_pid is not None and cur_pid != me:
+                cwd_val = line[1:]
+                if any(m in cwd_val for m in markers) and cur_pid not in leaked_by_pid and is_process_alive(cur_pid):
+                    leaked_by_pid[cur_pid] = f"[cwd={cwd_val}]"
+    return sorted(leaked_by_pid.items())
+
+
+def _find_win32_tmp_root_orphans(me: int, markers: Sequence[str]) -> list[tuple[int, str]]:
+    ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "Get-CimInstance Win32_Process | "
+        "Where-Object { $_.CommandLine -ne $null } | "
+        "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
+    )
+    try:
+        cp = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=12.0,
+            check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return []
+    if cp.returncode != 0 or not cp.stdout.strip():
+        return []
+    try:
+        parsed = json.loads(cp.stdout.strip())
+    except ValueError:
+        return []
+    rows = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+    norm_markers = tuple(os.path.normcase(m) for m in markers)
     leaked: list[tuple[int, str]] = []
-    for line in cp.stdout.splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) == 2 and parts[0].isdigit():
-            pid = int(parts[0])
-            if pid != me and marker in parts[1] and is_process_alive(pid):
-                leaked.append((pid, parts[1]))
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        pid_val = row.get("ProcessId")
+        cmd_val = row.get("CommandLine")
+        if isinstance(pid_val, int) and not isinstance(pid_val, bool) and isinstance(cmd_val, str):
+            norm_cmd = os.path.normcase(cmd_val)
+            if pid_val != me and any(nm in norm_cmd for nm in norm_markers) and is_process_alive(pid_val):
+                leaked.append((pid_val, cmd_val))
     return leaked
 
 
 def _collect_live_tmp_root_orphans(tmp_root: Path) -> list[tuple[int, str]]:
     me = os.getpid()
-    marker = str(tmp_root)
+    markers = _tmp_root_markers(tmp_root)
+    if os.name == "nt":
+        return _find_win32_tmp_root_orphans(me, markers)
     if not Path("/proc").is_dir():
-        return _find_ps_tmp_root_orphans(me, marker) if os.name != "nt" else []
+        return _find_ps_tmp_root_orphans(me, markers)
     leaked: list[tuple[int, str]] = []
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
@@ -440,7 +537,7 @@ def _collect_live_tmp_root_orphans(tmp_root: Path) -> list[tuple[int, str]]:
         pid = int(entry.name)
         if pid == me or not is_process_alive(pid):
             continue
-        matched = _proc_matches_tmp_root(entry, marker)
+        matched = _proc_matches_tmp_root(entry, markers)
         if matched is not None:
             leaked.append((pid, matched))
     return leaked
@@ -448,8 +545,22 @@ def _collect_live_tmp_root_orphans(tmp_root: Path) -> list[tuple[int, str]]:
 
 def force_reap_tmp_root_orphans(tmp_root: Path) -> None:
     for pid, _cmd in _collect_live_tmp_root_orphans(tmp_root):
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            continue
         try:
-            os.kill(pid, int(signal.SIGKILL) if os.name != "nt" else int(signal.SIGTERM))
+            os.kill(pid, int(signal.SIGKILL))
         except OSError:
             continue
 
@@ -499,9 +610,7 @@ import os
 import time
 from typing import Callable, Optional, Sequence
 import local_util
-from core.execution.daemon import query_daemon_control
 from core.execution.event import EventMetadata, EventOrdering, EventSubscriptionSpec
-from core.execution.rpc import FrameKind
 from core.execution.runtime import (
     BoundTask, ClientRoutingPolicy, ConcurrencyMode, DispatchMode, SecurityTier,
     SelfMutationScope, Task, TaskContext, TaskExposure, TaskMetadata, YscbModule
@@ -742,13 +851,9 @@ class UpgradeCoreTask(Task[UpgradeCoreIn, SimpleOut]):
         )
     def run(self, req: UpgradeCoreIn, ctx: TaskContext) -> SimpleOut:
         atomic_write_json(ctx.workspace_root.join(".cache", "core_upgraded.json"), {"version": req.version_tag})
-        ack = query_daemon_control(
-            ctx.workspace_root.join(".cache"),
-            ctx.workspace_root,
-            FrameKind.CONTROL_RELOAD,
-            {"modules": ["core"]},
-        )
-        return SimpleOut(ok_msg=f"core_upgraded:{req.version_tag}:handoff={bool(ack and ack.get('handoff'))}", pid=os.getpid())
+        ack_out = ctx.call("core.harness_reload_core", EmptyIn(), output_type=str)
+        ack_msg = ack_out.value if ack_out.ok and ack_out.value is not None else ""
+        return SimpleOut(ok_msg=f"core_upgraded:{req.version_tag}:{ack_msg}", pid=os.getpid())
 
 class ReloadTask(Task[EmptyIn, SimpleOut]):
     @property
@@ -1725,7 +1830,7 @@ class PutTask(Task[PutIn, GdriveOut]):
             TaskId("gdrive.put"), PutIn, GdriveOut,
             security_tier=SecurityTier.CONDITIONAL,
             resource_key="gdrive_sync", concurrency_mode=ConcurrencyMode.SERIALIZE,
-            timeout_ms=1000,
+            timeout_ms=3000,
         )
     def run(self, req: PutIn, ctx: TaskContext) -> GdriveOut:
         runs_f = ctx.workspace_root.join(".cache", "gdrive_put_runs.json")
@@ -2267,7 +2372,7 @@ def provision_tier1_modules(ws: Path, *, include_broken_opt: bool = False) -> No
                     "concurrency_mode": "serialize",
                     "periodic": {"default_interval_sec": 0.10, "enabled_config_key": "auto_sync", "interval_config_key": "interval_sec"},
                 },
-                {"task_id": "gdrive.put", "security_tier": "conditional", "resource_key": "gdrive_sync", "concurrency_mode": "serialize", "timeout_ms": 1000},
+                {"task_id": "gdrive.put", "security_tier": "conditional", "resource_key": "gdrive_sync", "concurrency_mode": "serialize", "timeout_ms": 3000},
             ],
         },
         GDRIVE_MODULE_SRC,
@@ -2333,6 +2438,7 @@ __all__ = (
     "run_cli_subproc",
     "scoped_timer",
     "stop_daemon_cleanly",
+    "unlink_dir_symlink",
     "wait_coalesce_count",
     "wait_file_marker",
     "wait_for_daemon_online",

@@ -1,7 +1,7 @@
 # 專案輕量級待辦與技術債帳本 (TODO Ledger)
 
 > 主題：專案輕量級待辦與技術債帳本  
-> 更新日期：2026-11-26  
+> 更新日期：2026-12-01  
 > 狀態：Active  
 > 最後分配編號：37  
 > 模型：Gemini 4 Neon (XHigh)  
@@ -50,16 +50,6 @@
 - **目標範疇**：`ys_codebase/source/dev/dev/builder.py, ys_codebase/source/core/core/engine.py, yscb.py, .github/workflows/`
 - **備忘與解法要點**：於 5 處 ZipInfo 建構點顯式設定 create_system = 3，避免 Windows 預設 0 與 Linux 預設 3 造成 dev release 之 index.json sha256 被 ci-sha256-gate 攔截
 
-### [TODO-29] 評估 atomic.py Windows ACL/SID 模擬 0o600 權限之必要性
-- **建立日期**：2026-11-21
-- **目標範疇**：`core_v2/source/core/core/filesystem/fs/atomic.py`
-- **備忘與解法要點**：核對本機開發工具場景下 _WinSidAndAttributes 與 Win32 SD/ACL 防護是否值得保留或簡化
-
-### [TODO-30] 補齊 core_v2 測試框架 Windows 孤兒行程查殺
-- **建立日期**：2026-11-25
-- **目標範疇**：`core_v2/tests/_harness.py`
-- **備忘與解法要點**：_collect_live_tmp_root_orphans 在 os.name=='nt' 目前回傳空清單，改以 Win32 API 或 powershell/CIM 掃描帶 tmp_root 標記的殘留測試行程，防止 Windows 異常中斷時孤兒 Daemon 鎖檔
-
 ### [TODO-32] Core 2.0 內建 yscb diag 診斷與報表 CLI UX (perf/logs/inspect/bundle)
 - **建立日期**：2026-11-25
 - **目標範疇**：`core_v2/source/core/core/surface/bootstrap/system_module.py`
@@ -70,20 +60,15 @@
 - **目標範疇**：`core_v2/execution/daemon, core_v2/execution/runtime`
 - **備忘與解法要點**：擴充 DaemonStatusSnapshot 與控制查詢，讓線上卡住或慢跑時可即時看到進行中 trace_id/task_id/耗時、resource_key 持有者與 SERIALIZE/COALESCE/QUIESCE 佇列等候明細及近期背景錯誤內容
 
-### [TODO-34] Core 2.0 CLI 熱轉發路徑瘦身與 Bootstrap/Launcher 耗時剖析優化
-- **建立日期**：2026-11-25
-- **目標範疇**：`core_v2/yscb.py, core_v2/surface/cli, core_v2/surface/bootstrap`
-- **備忘與解法要點**：拆解並縮減 Bootstrap/Launcher (~500ms) 啟動黑箱，並讓純轉發線上 Daemon RPC 之 CLI 請求繞過冷 CreateKernel 與 SpaceDb 初始化 (省去 ~165ms 熱啟動稅)
-
 ### [TODO-35] Core 2.0 與 dev 2.0 協同打通磁碟模組 config.schema.json 與 contributes/_schema.json 編譯載入閉環
 - **建立日期**：2026-11-26
 - **目標範疇**：`core_v2/source/core + core_v2/source/dev`
-- **備忘與解法要點**：盲審 P0-1: WorkspaceKernel._live_specs 與 Tier 1 Worker 未自省磁碟模組, ensure_installed_tasks_indices 僅編譯 tasks.index.json 致 Module.extension_points 與 config_type 在磁碟態靜默失效; 歸屬 Wave 1.3 dev 2.0 build 與 core 安裝/載入閉環協同設計
+- **備忘與解法要點**：Core 2.0 內核載入側與 dev.md 前置契約已於 2026-12-01 凍結對齊；待 Wave 1.3 dev 2.0 build 產出 config.schema.json 與 contributes/_schema.json 編譯產物完成雙端閉環
 
 ### [TODO-36] Core 2.0 與 dev 2.0 協同設計強隔離下的跨模組強型別契約共享機制
 - **建立日期**：2026-11-26
 - **目標範疇**：`core_v2/source/core/execution/runtime + core_v2/source/dev`
-- **備忘與解法要點**：盲審 P0-5: _ScopedModuleFinder 隔離磁碟模組命名空間禁止互 import, 致跨模組 TaskRef / DTO / 自訂 EventMetadata 無法單一真理共享; 需於 Wave 1.3 dev 2.0 協同定義純契約層或 Stub 匯出機制以支撐 Wave 3 kdb 與 ast 協作
+- **備忘與解法要點**：Core 2.0 強隔離匯入邊界與 dev.md 前置契約已於 2026-12-01 凍結對齊；待 Wave 1.3 dev 2.0 落地純契約層 / Stub 匯出工具鏈以支撐 Wave 3 kdb 與 ast 協作
 
 ### [TODO-37] Core 2.0 @periodic 持久化排程基準、長週期與 Daemon Idle TTL 協調及背景錯誤檢視
 - **建立日期**：2026-11-26

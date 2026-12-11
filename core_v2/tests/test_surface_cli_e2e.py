@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import gc
 import hashlib
@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import unittest.mock
 from types import ModuleType
 from typing import Annotated, Generic, Literal, Mapping, Optional, Sequence, TypeVar
 import zipfile
@@ -29,16 +30,21 @@ import zipfile
 from core.execution.daemon import DaemonRunState, query_daemon_control
 from core.execution.rpc import FrameKind, probe_daemon_endpoint
 from core.execution.runtime import (
+    CallerSurface,
     CallPropagationContext,
     ClientRoutingPolicy,
     DispatchMode,
     InvokeRequest,
+    ModuleDescriptor,
+    ProtectedModuleLoader,
     SecurityTier,
     TaskContext,
     TaskExposure,
+    TaskMetadata,
     TaskOutcome,
     build_workspace_module_services_factory,
 )
+from core.filesystem.fs import FileLock, atomic_write_json
 from core.filesystem.space import SpaceDiffBatch, SpaceSpec
 from core.metadata.config import ConfigStore
 from core.metadata.contributes import (
@@ -49,7 +55,7 @@ from core.metadata.contributes import (
     lookup_cold_workspace_dialect_state,
 )
 from core.packaging.env import EnvGarbageCollector, EnvSpec, ImmutableVenvPool
-from core.packaging.installer import ProviderClient
+from core.packaging.installer import PackageRequest, ProviderClient
 from core.foundation import (
     SemVer4,
     DataclassCodec,
@@ -57,6 +63,7 @@ from core.foundation import (
     ErrorCode,
     EventId,
     HostPath,
+    IS_WINDOWS,
     ModuleId,
     ProfilerSession,
     ProgressEvent,
@@ -76,11 +83,14 @@ from core.surface.bootstrap import (
     SystemResultView,
     WorkspaceKernel,
     WorkspaceKernelFactory,
+    lookup_active_system_kernel,
 )
 from core.surface.cli import (
+    evaluate_security_gate,
     ApprovalTokenStore,
     CallerMode,
     CliOptionSpec,
+    CliRouteKind,
     HelpRenderer,
     render_task_help,
     IndexedTaskEntry,
@@ -89,6 +99,7 @@ from core.surface.cli import (
     build_cli_command_tree,
     compile_tasks_index,
     detect_caller_environment,
+    GlobalCliFlags,
     extract_global_flags,
     main as cli_main,
     resolve_cli_invocation,
@@ -111,7 +122,8 @@ from core.surface.sdk.advanced import (
     format_output,
 )
 from tests import CORE_SRC_ROOT, CORE_V2_ROOT
-from tests._harness import check, log, stop_daemon_cleanly
+import yscb as launcher_mod
+from tests._harness import check, expect_yscb_code, log, stop_daemon_cleanly, unlink_dir_symlink
 
 
 class _ZeroImportGuardFinder(MetaPathFinder):
@@ -321,6 +333,9 @@ def _verify_zero_import_help_and_parser(tmp_root: Path) -> None:
         json.dumps({"id": "alpha", "version": "1.0.0.0", "description": "Alpha"}),
         encoding="utf-8",
     )
+    alpha_hcfg = json.loads((host_hp.path / "yscb.config.json").read_text(encoding="utf-8"))
+    alpha_hcfg["installed_modules"]["alpha"] = {"version": "1.0.0.0", "provider": "local", "installed_at": "2026-11-22T00:00:00Z"}
+    (host_hp.path / "yscb.config.json").write_text(json.dumps(alpha_hcfg, indent=2), encoding="utf-8")
     (alpha_dir / "tasks.index.json").write_text(
         json.dumps(alpha_idx.to_json_dict(), indent=2),
         encoding="utf-8",
@@ -558,8 +573,8 @@ def _verify_caller_mode_and_security_matrix(tmp_root: Path) -> None:
         stdout_stream=pty_out,
     )
     check(
-        ci_explicit_env.mode == CallerMode.CI_PIPELINE and ci_explicit_env.dialect is None,
-        f"Explicit YSCB_CALLER_MODE=ci must override AGENT env: {ci_explicit_env}",
+        ci_explicit_env.mode == CallerMode.AGENT and ci_explicit_env.dialect == "nouns-antigravity",
+        f"Active AGENT env must never downgrade to CI_PIPELINE via YSCB_CALLER_MODE=ci: {ci_explicit_env}",
     )
 
     pty_agent_downgrade = detect_caller_environment(
@@ -721,10 +736,44 @@ def _verify_caller_mode_and_security_matrix(tmp_root: Path) -> None:
     )
     check(rc_mismatch == 4, "Modified arguments must fail args_hash check")
 
+    burned_out = _MockTtyOutput(is_tty=True)
+    rc_burned = cli_main(
+        ["alpha", "deploy", "prod", "--exit-status", "7", f"--approve={tok}", "--json", "--cold"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env={"YSCB_TEST_SANDBOX": "1", "ANTIGRAVITY_SESSION": "1"},
+        stdin_stream=pty_in,
+        stdout_stream=burned_out,
+        stderr_stream=_MockTtyOutput(is_tty=True),
+        kernel_factory=_mem_kernel_factory,
+        builtin_indices=builtins,
+        install_signal_guard=False,
+    )
+    check(
+        rc_burned == 4 and "already consumed" in burned_out.getvalue(),
+        f"Mismatched --approve token must be burned immediately on first mismatch: rc={rc_burned} out={burned_out.getvalue()!r}",
+    )
+
+    json_gate_out2 = _MockTtyOutput(is_tty=True)
+    rc_gate2 = cli_main(
+        ["alpha", "deploy", "prod", "--exit-status", "7", "--json", "--cold"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env={"YSCB_TEST_SANDBOX": "1", "ANTIGRAVITY_SESSION": "1"},
+        stdin_stream=pty_in,
+        stdout_stream=json_gate_out2,
+        stderr_stream=_MockTtyOutput(is_tty=True),
+        kernel_factory=_mem_kernel_factory,
+        builtin_indices=builtins,
+        install_signal_guard=False,
+    )
+    check(rc_gate2 == 4)
+    tok_fresh = str(json.loads(json_gate_out2.getvalue())["error"]["message"]).split("--approve=", 1)[1].split()[0].strip("().")
+
     json_ok_out = _MockTtyOutput(is_tty=True)
     prog_err = _MockTtyOutput(is_tty=True)
     rc_approved = cli_main(
-        ["alpha", "deploy", "prod", "--exit-status", "7", f"--approve={tok}", "--json", "--cold"],
+        ["alpha", "deploy", "prod", "--exit-status", "7", f"--approve={tok_fresh}", "--json", "--cold"],
         host_dir=host_hp,
         yscb_root=root_hp,
         env={"YSCB_OFFLINE": "0", "YSCB_NO_UPDATE_CHECK": "0", "ANTIGRAVITY_SESSION": "1"},
@@ -1567,8 +1616,9 @@ def _verify_yscb_e2e_lifecycle(tmp_root: Path) -> None:
         standalone_hot_code = (
             "import json, sys\n"
             "from core.surface.sdk import HostPath\n"
-        "from core.surface.sdk.advanced import YscbClient\n"
-            "assert 'core.surface.bootstrap' not in sys.modules\n"
+            "from core.surface.sdk.advanced import YscbClient\n"
+            "if 'core.surface.bootstrap' in sys.modules:\n"
+            "    raise SystemExit(2)\n"
             "ws = HostPath(sys.argv[1])\n"
             "with YscbClient.connect(ws) as c:\n"
             "    hot_r = c.call('core.status')\n"
@@ -2756,7 +2806,7 @@ def _verify_hot_sdk_sync_and_boundary_hardening(sec_root: Path) -> None:
         dig16 = hashlib.sha256(
             json.dumps(h_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
         ).hexdigest()[:16]
-        venv_dir = t1_ws / ".venv" / f"defgrp_{py_tag}_{dig16}"
+        venv_dir = t1_ws / ".venv" / f"mod_defgrp_{py_tag}_{dig16}"
         (venv_dir / "bin").mkdir(parents=True, exist_ok=True)
         py_shim = venv_dir / "bin" / "python"
         os.symlink(sys.executable, py_shim)
@@ -2766,7 +2816,7 @@ def _verify_hot_sdk_sync_and_boundary_hardening(sec_root: Path) -> None:
                 {
                     "complete": True,
                     "env_hash": dig16,
-                    "group": "defgrp",
+                    "group": "mod_defgrp",
                     "py_tag": py_tag,
                     "platform_tag": plat_tag,
                     "pip_specs": specs,
@@ -3541,7 +3591,8 @@ def _verify_surface_convergence_regressions(sec_root: Path) -> None:
         for probe_env, exp_mode, exp_dial in (
             ({"CLAUDECODE": "1", "YSCB_CALLER_MODE": "human"}, CallerMode.AGENT, "nouns-claude"),
             ({"CLAUDECODE": "1", "YSCB_CALLER_MODE": "non_tty"}, CallerMode.NON_TTY, None),
-            ({"CLAUDECODE": "1", "YSCB_CALLER_MODE": "ci"}, CallerMode.CI_PIPELINE, None),
+            ({"CLAUDECODE": "1", "YSCB_CALLER_MODE": "ci"}, CallerMode.AGENT, "nouns-claude"),
+            ({"CLAUDECODE": "1", "CI": "true", "YSCB_CALLER_MODE": "ci"}, CallerMode.AGENT, "nouns-claude"),
             ({"ANTIGRAVITY_AGENT": "1", "GITHUB_ACTIONS": "true"}, CallerMode.AGENT, "nouns-antigravity"),
         ):
             det_env = detect_caller_environment(
@@ -4088,6 +4139,9 @@ def run_surface_cli_e2e_suite(tmp_root: Path) -> None:
 
     # Foreground deferred daemon exiting during warmup before READY reports DAEMON_UNAVAILABLE (exit 1), never 'already running'
     preready_host, preready_root = _init_minimal_workspace(suite_dir / "preready_exit_ws")
+    preready_cfg = json.loads((preready_host.path / "yscb.config.json").read_text(encoding="utf-8"))
+    preready_cfg["installed_modules"]["earlystop"] = {"version": "1.0.0.0", "provider": "local", "installed_at": "2026-11-22T00:00:00Z"}
+    (preready_host.path / "yscb.config.json").write_text(json.dumps(preready_cfg, indent=2), encoding="utf-8")
     early_mod_dir = preready_root.path / ".modules" / "earlystop"
     early_mod_dir.mkdir(parents=True, exist_ok=True)
     (early_mod_dir / "manifest.json").write_text(
@@ -4153,6 +4207,9 @@ def run_surface_cli_e2e_suite(tmp_root: Path) -> None:
 
     # Cross-workspace managed child hits online peer daemon for DAEMON_ONLY tasks and detects .config.local mutations
     hot_peer_host, hot_peer_root = _init_minimal_workspace(suite_dir / "hot_peer_ws")
+    hot_peer_cfg = json.loads((hot_peer_host.path / "yscb.config.json").read_text(encoding="utf-8"))
+    hot_peer_cfg["installed_modules"]["hotonly"] = {"version": "1.0.0.0", "provider": "local", "installed_at": "2026-11-22T00:00:00Z"}
+    (hot_peer_host.path / "yscb.config.json").write_text(json.dumps(hot_peer_cfg, indent=2), encoding="utf-8")
     hot_peer_mod_dir = hot_peer_root.path / ".modules" / "hotonly"
     hot_peer_mod_dir.mkdir(parents=True, exist_ok=True)
     (hot_peer_mod_dir / "manifest.json").write_text(
@@ -4344,6 +4401,9 @@ def run_surface_cli_e2e_suite(tmp_root: Path) -> None:
     # Verify cold dynamic space mutation while online daemon is running does NOT self-deadlock on _SPACE_MUTATION_LOCK
     # AND _LazySdkKernelPort materialization does NOT hijack cross-workspace DAEMON_ONLY dispatch
     dyn_sync_host, dyn_sync_root = _init_minimal_workspace(suite_dir / "cold_dyn_space_sync_ws")
+    dyn_sync_cfg = json.loads((dyn_sync_host.path / "yscb.config.json").read_text(encoding="utf-8"))
+    dyn_sync_cfg["installed_modules"]["hotdyn"] = {"version": "1.0.0.0", "provider": "local", "installed_at": "2026-11-22T00:00:00Z"}
+    (dyn_sync_host.path / "yscb.config.json").write_text(json.dumps(dyn_sync_cfg, indent=2), encoding="utf-8")
     dyn_mod_dir = dyn_sync_root.path / ".modules" / "hotdyn"
     dyn_mod_dir.mkdir(parents=True, exist_ok=True)
     (dyn_mod_dir / "manifest.json").write_text(
@@ -4878,7 +4938,7 @@ def run_surface_cli_e2e_suite(tmp_root: Path) -> None:
             check(cp_sym_ep.returncode != 0, "Expected init --fix to abort when .cache/daemon is a symlink")
             check(ext_ep_file.is_file(), "External daemon.json through symlinked .cache/daemon must NEVER be unlinked")
         finally:
-            ws_daemon_dir.unlink(missing_ok=True)
+            unlink_dir_symlink(ws_daemon_dir)
 
     # Retired mount table unlocks OS read-only file when external project_root is repointed
     ext_proj_a = suite_dir / "ext_proj_a"
@@ -5447,6 +5507,10 @@ def run_surface_cli_e2e_suite(tmp_root: Path) -> None:
         hot_dial_k.close()
 
     # Verify Tier 0 disk module writing stdout noise and raising SystemExit on import does not crash CLI or pollute JSON stdout
+    badexit_cfg_p = wk_host_hp.path / "yscb.config.json"
+    badexit_cfg_doc = json.loads(badexit_cfg_p.read_text(encoding="utf-8"))
+    badexit_cfg_doc["installed_modules"]["badexit"] = {"version": "1.0.0.0", "provider": "local", "installed_at": "2026-11-22T00:00:00Z"}
+    badexit_cfg_p.write_text(json.dumps(badexit_cfg_doc, indent=2), encoding="utf-8")
     badexit_dir = wk_root_hp.path / ".modules" / "badexit"
     badexit_dir.mkdir(parents=True, exist_ok=True)
     (badexit_dir / "manifest.json").write_text(
@@ -5545,6 +5609,9 @@ def run_surface_cli_e2e_suite(tmp_root: Path) -> None:
         json.dumps(bd_idx.to_json_dict()),
         encoding="utf-8",
     )
+    wk_bd_cfg = json.loads((wk_host_hp.path / "yscb.config.json").read_text(encoding="utf-8"))
+    wk_bd_cfg["installed_modules"]["baredict"] = {"version": "1.0.0.0", "provider": "local", "installed_at": "2026-11-22T00:00:00Z"}
+    (wk_host_hp.path / "yscb.config.json").write_text(json.dumps(wk_bd_cfg, indent=2), encoding="utf-8")
     opt_val_out = _MockTtyOutput(is_tty=True)
     opt_val_err = _MockTtyOutput(is_tty=True)
     rc_opt_val = cli_main(
@@ -5706,6 +5773,11 @@ def run_surface_cli_e2e_suite(tmp_root: Path) -> None:
         mfs_map = discover_installed_manifests_map(target_root_hp)
         grp_specs = ImmutableVenvPool.resolve_group_specs(tuple(mfs_map.values()))
         pool.ensure_env(grp_specs[ModuleId("t1dial")], offline=True, wheel_cache_dir=wheel_house_hp)
+        t1_hcfg_p = target_root_hp.path.parent / "yscb.config.json"
+        if t1_hcfg_p.is_file():
+            t1_hcfg_doc = json.loads(t1_hcfg_p.read_text(encoding="utf-8"))
+            t1_hcfg_doc.setdefault("installed_modules", {})["t1dial"] = {"version": "1.0.0.0", "provider": "local", "installed_at": "2026-11-22T00:00:00Z"}
+            t1_hcfg_p.write_text(json.dumps(t1_hcfg_doc, indent=2), encoding="utf-8")
 
     _provision_tier1_dialect_mod(wk_root_hp)
     _provision_tier1_dialect_mod(peer_dial_root_hp)
@@ -6102,6 +6174,9 @@ def run_surface_cli_e2e_suite(tmp_root: Path) -> None:
 
     fd1_k = WorkspaceKernelFactory.create(wk_host_hp, wk_root_hp, force_cold=True)
     try:
+        wk_fd1_cfg = json.loads((wk_host_hp.path / "yscb.config.json").read_text(encoding="utf-8"))
+        wk_fd1_cfg["installed_modules"]["t1fd1"] = {"version": "1.0.0.0", "provider": "local", "installed_at": "2026-11-22T00:00:00Z"}
+        (wk_host_hp.path / "yscb.config.json").write_text(json.dumps(wk_fd1_cfg, indent=2), encoding="utf-8")
         fd1_k.ensure_installed_tasks_indices((ModuleId("t1fd1"),))
         check((t1_fd1_dir / "tasks.index.json").is_file(), "Expected Tier 1 tasks.index.json compiled despite raw fd 1 noise")
         fd1_k.rebuild_tasks_index_cache()
@@ -6150,6 +6225,11 @@ def run_surface_cli_e2e_suite(tmp_root: Path) -> None:
     _verify_ctx_spaces_tier0_and_tier1_e2e(suite_dir, boot_prov, wheel_house_hp)
     _verify_greenfield_migrate_and_secret_e2e(suite_dir, boot_prov)
     _verify_greenfield_warm_tier1_presentation_e2e(suite_dir, boot_prov, wheel_house_hp)
+    _verify_agent_ci_spoof_fast_hot_and_uri_masking(suite_dir, boot_prov)
+    _verify_dx_schema_env_cursor_and_lifecycle_events_e2e(suite_dir, wheel_house_hp)
+    _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir)
+    _verify_corrupt_host_config_restore_no_removing_event(suite_dir)
+    _verify_expired_quiesce_followup_control_reload(suite_dir)
     log("[SURFACE-CLI] All CLI, Bootstrap, and yscb.py E2E checks passed.")
 
 
@@ -6404,7 +6484,8 @@ def _verify_bootstrap_gate_ack_cursor_and_env_lease(
             },
             "GenericAgent:",
         ),
-        ("explicit_ci_suppresses_agent", {"YSCB_CALLER_MODE": "ci", "CLAUDECODE": "1"}, "GenericAgent:"),
+        ("explicit_nontty_suppresses_agent", {"YSCB_CALLER_MODE": "non_tty", "CLAUDECODE": "1"}, "GenericAgent:"),
+        ("explicit_ci_cannot_downgrade_agent", {"YSCB_CALLER_MODE": "ci", "CI": "true", "CLAUDECODE": "1"}, "ClaudeSubagent:"),
         ("active_claude_session", {"CLAUDECODE": "1"}, "ClaudeSubagent:"),
     ):
         sub_env = _build_sanitized_subproc_env(caller_mode=None, extra_env={"PYTHONPATH": str(CORE_SRC_ROOT), **xenv})
@@ -7479,6 +7560,1967 @@ def _verify_greenfield_warm_tier1_presentation_e2e(
     finally:
         _ = _run_yscb_subproc(ws_dir, ["daemon", "stop", "--json"])
         stop_daemon_cleanly(HostPath(yscb_root))
+
+
+
+def _verify_agent_ci_spoof_fast_hot_and_uri_masking(suite_dir: Path, prov_dir: Path) -> None:
+    ws_dir = suite_dir / "agent_spoof_fast_hot_ws"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    check(_run_yscb_subproc(ws_dir, ["init", f"--provider={prov_dir}", "--json"]).returncode == 0)
+    (ws_dir / "README.txt").write_text("hello", encoding="utf-8")
+    yscb_root = ws_dir / ".yscb"
+
+    det_spoof = detect_caller_environment(
+        env={"CLAUDECODE": "1", "YSCB_CALLER_MODE": "ci", "YSCB_CI_APPROVE_GATED": "1"},
+        stdin_stream=_MockTtyInput(is_tty=False),
+        stdout_stream=_MockTtyOutput(is_tty=False),
+    )
+    check(det_spoof.mode == CallerMode.AGENT, f"Agent env spoofing YSCB_CALLER_MODE=ci must stay AGENT: {det_spoof}")
+
+    cp_spoof = _run_yscb_subproc(
+        ws_dir,
+        ["restore", "--offline", "--json", "--cold"],
+        extra_env={"CLAUDECODE": "1", "YSCB_CALLER_MODE": "ci", "YSCB_CI_APPROVE_GATED": "1"},
+    )
+    check(cp_spoof.returncode == 4, f"Spoofed CI mode inside Agent env must exit 4 on GATED task: {cp_spoof.returncode} {cp_spoof.stdout}")
+
+    core_cfg_f = yscb_root / "config" / "core" / "config.project.json"
+    core_cfg_f.parent.mkdir(parents=True, exist_ok=True)
+    core_cfg_f.write_text('{"security": {"ci_approve_gated": "false"}}', encoding="utf-8")
+    cp_nonbool = _run_yscb_subproc(
+        ws_dir,
+        ["restore", "--offline", "--json", "--cold"],
+        extra_env={"CI": "true", "YSCB_CALLER_MODE": "ci", "YSCB_CI_APPROVE_GATED": "1"},
+    )
+    nonbool_doc = json.loads(cp_nonbool.stdout)
+    check(
+        cp_nonbool.returncode == 4
+        and nonbool_doc.get("ok") is False
+        and isinstance(nonbool_doc.get("error"), dict)
+        and nonbool_doc["error"].get("code") == ErrorCode.SECURITY_GATED.value
+        and "CI_PIPELINE" in str(nonbool_doc["error"].get("message", "")),
+        f"Non-bool security.ci_approve_gated must fail closed with exit 4 and security_gated: rc={cp_nonbool.returncode} doc={nonbool_doc}",
+    )
+    core_cfg_f.write_text('{"project_root": "./"}', encoding="utf-8")
+
+    cp_bad_opt = _run_yscb_subproc(ws_dir, ["install", "foo", "--provider", "--offline", "--json"])
+    check(cp_bad_opt.returncode == 2, f"String option --provider must reject --offline flag value: rc={cp_bad_opt.returncode}")
+
+    cp_ulist = _run_yscb_subproc(ws_dir, ["uri", "list", "--json", "--cold"])
+    check(cp_ulist.returncode == 0, f"uri list failed: {cp_ulist.stdout} {cp_ulist.stderr}")
+    ulist_items = json.loads(cp_ulist.stdout)["value"]["data"]["schemes"]
+    listed_names = {item["scheme"] for item in ulist_items}
+    check(
+        not ({"config.local", "yscb", "yscb.host", "module", "snapshot"} & listed_names),
+        f"Private kernel schemes leaked in uri list: {listed_names}",
+    )
+    cfg_entry = next(item for item in ulist_items if item["scheme"] == "config")
+    check(isinstance(cfg_entry.get("target_path"), str), f"CLI uri list expected config target_path: {cfg_entry}")
+
+    cp_ucheck = _run_yscb_subproc(ws_dir, ["uri", "check", "--json", "--cold"])
+    check(cp_ucheck.returncode == 0, f"uri check failed: {cp_ucheck.stdout}")
+
+    hp_dir = yscb_root / ".modules" / "hotprobe"
+    hp_dir.mkdir(parents=True, exist_ok=True)
+    (hp_dir / "manifest.json").write_text(
+        json.dumps({"id": "hotprobe", "version": "1.0.0.0", "description": "Hot probe"}),
+        encoding="utf-8",
+    )
+    (hp_dir / "module_entry.py").write_text(
+        "from dataclasses import dataclass\n"
+        "from core.surface.sdk import Module, TaskContext, task\n\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class ProbeCfg:\n"
+        "    marker: str = 'init'\n\n"
+        "class HotProbeMod(Module):\n"
+        "    id = 'hotprobe'\n"
+        "    @task(cli='ping', name='ping', summary='Read live config marker')\n"
+        "    def ping(self, ctx: TaskContext) -> dict[str, object]:\n"
+        "        ul = ctx.call('core.uri.list').value\n"
+        "        uc = ctx.call('core.uri.check').value\n"
+        "        sl = next(x for x in ul['data']['schemes'] if x['scheme'] == 'storage.local')\n"
+        "        sc = next(x for x in uc['data']['entries'] if x['scheme'] == 'storage.local')\n"
+        "        return {'marker': ctx.load_config(ProbeCfg).marker, 'sl_path': sl['target_path'], 'sc_detail': sc['detail']}\n",
+        encoding="utf-8",
+    )
+    hcfg_p = ws_dir / "yscb.config.json"
+    hcfg = json.loads(hcfg_p.read_text(encoding="utf-8"))
+    hcfg["installed_modules"]["hotprobe"] = {"version": "1.0.0.0", "provider": "local", "installed_at": "2026-11-26T00:00:00Z"}
+    hcfg_p.write_text(json.dumps(hcfg, indent=2), encoding="utf-8")
+    idx_k = WorkspaceKernelFactory.create(HostPath(ws_dir), HostPath(yscb_root), force_cold=True)
+    try:
+        idx_k.ensure_installed_tasks_indices((ModuleId("hotprobe"),))
+        idx_k.rebuild_tasks_index_cache()
+    finally:
+        idx_k.close()
+
+    check(_run_yscb_subproc(ws_dir, ["daemon", "start", "-d", "--json"]).returncode == 0)
+    try:
+        fast_probe_code = (
+            "import sys; "
+            "import core.surface.bootstrap as b; "
+            "from core.foundation import HostPath; "
+            "from core.surface.cli import main; "
+            "b.WorkspaceKernel.__init__ = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('COLD_KERNEL_FORBIDDEN')); "
+            "raise SystemExit(main(['hotprobe', 'ping', '--profile', '--json'], host_dir=HostPath(sys.argv[1]), yscb_root=HostPath(sys.argv[2])))"
+        )
+        cp_fast = subprocess.run(
+            [sys.executable, "-X", "utf8", "-B", "-W", "error::ResourceWarning", "-c", fast_probe_code, str(ws_dir), str(yscb_root)],
+            cwd=str(ws_dir),
+            env=_build_sanitized_subproc_env(caller_mode="agent", extra_env={"PYTHONPATH": str(CORE_SRC_ROOT)}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30.0,
+            check=False,
+        )
+        fast_doc = json.loads(cp_fast.stdout) if cp_fast.stdout.strip() else {}
+        check(
+            cp_fast.returncode == 0
+            and fast_doc.get("ok") is True
+            and fast_doc.get("executed_hot") is True
+            and fast_doc.get("value") == {"marker": "init", "sl_path": None, "sc_detail": "healthy"}
+            and "DaemonRPC" in cp_fast.stderr,
+            f"Fast hot invoke in .yscb layout with --profile failed: rc={cp_fast.returncode} out={cp_fast.stdout!r} err={cp_fast.stderr!r}",
+        )
+    finally:
+        _ = _run_yscb_subproc(ws_dir, ["daemon", "stop", "--json"])
+        stop_daemon_cleanly(HostPath(yscb_root))
+
+
+def _verify_dx_schema_env_cursor_and_lifecycle_events_e2e(suite_dir: Path, wheel_house_hp: HostPath) -> None:
+    dx_base = suite_dir / "dx_unlocks_e2e"
+    dx_prov = dx_base / "provider"
+    dx_ws = dx_base / "ws"
+    dx_ws.mkdir(parents=True, exist_ok=True)
+    _ = _package_core_release_zip(dx_prov, "2.0.0.0", status="active")
+
+    ev_log = dx_ws / "lifecycle_events.jsonl"
+    obs_code = (
+        "from dataclasses import dataclass\n"
+        "import json\n"
+        "from pathlib import Path\n"
+        "from core.surface.sdk import (\n"
+        "    MODULE_REMOVING_EVENT, WORKSPACE_RELOADED_EVENT, Module, SpaceSpec,\n"
+        "    TaskContext, on_event, task,\n"
+        ")\n"
+        "from core.foundation import ErrorCode, SemanticUri, SpaceId, YscbError\n\n"
+        f"_EV_LOG = Path({str(ev_log)!r})\n\n"
+        "def _rec(tag: str, val: object) -> None:\n"
+        "    with _EV_LOG.open('a', encoding='utf-8') as f:\n"
+        "        f.write(json.dumps({'tag': tag, 'val': val}) + '\\n')\n\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class RemBatch:\n"
+        "    mods: tuple[str, ...]\n\n"
+        "class ObsMod(Module):\n"
+        "    id = 'obsmod'\n"
+        "    @on_event(MODULE_REMOVING_EVENT, mapper=lambda b: RemBatch(mods=tuple(m for x in b for m in x.modules)))\n"
+        "    def on_rem(self, req: RemBatch, ctx: TaskContext) -> None:\n"
+        "        _ = ctx\n"
+        "        for m_name in req.mods:\n"
+        "            _rec('removing', {'mod': m_name})\n"
+        "    @on_event(WORKSPACE_RELOADED_EVENT)\n"
+        "    def on_rel(self, ctx: TaskContext) -> None:\n"
+        "        _ = ctx\n"
+        "        _rec('reloaded', True)\n"
+        "    @task(cli='cursor-ops', name='cursor_ops', summary='Test own vs foreign reset_cursor')\n"
+        "    def cursor_ops(self, ctx: TaskContext) -> dict[str, int]:\n"
+        "        sp = SpaceId('obsmod', 'src')\n"
+        "        ctx.spaces.set_dynamic('src', SpaceSpec(space_id=sp, entries=(SemanticUri('project', ''),), include=('*.py',)))\n"
+        "        batches = ctx.spaces.scan(sp, force=True)\n"
+        "        ctx.spaces.ack_cursor(batches[0], consumer='obsmod:idx')\n"
+        "        d1 = ctx.spaces.reset_cursor(sp, consumer='obsmod:idx')\n"
+        "        d2 = ctx.spaces.reset_cursor(sp, consumer='obsmod:idx')\n"
+        "        denied = False\n"
+        "        try:\n"
+        "            ctx.spaces.reset_cursor(sp, consumer='foreign:idx')\n"
+        "        except YscbError as exc:\n"
+        "            denied = exc.detail.code == ErrorCode.ACCESS_DENIED\n"
+        "        return {'d1': d1, 'd2': d2, 'denied': 1 if denied else 0}\n"
+    )
+    _pkg_simple_module_zip(
+        dx_prov,
+        "obsmod",
+        "1.0.0.0",
+        obs_code,
+        config_schema={"type": "object", "properties": {"depth": {"type": "integer", "default": 3}}},
+    )
+    _pkg_simple_module_zip(
+        dx_prov,
+        "tempmod",
+        "1.0.0.0",
+        "from core.surface.sdk import Module\nclass TempMod(Module):\n    id = 'tempmod'\n",
+        pip_dependencies={"dummy-dial-pkg": "==1.0.0"},
+        venv_group="dx_t1_grp",
+    )
+
+    check(_run_yscb_subproc(dx_ws, ["init", f"--provider={dx_prov}", "--json"]).returncode == 0)
+    wheels_dst = dx_ws / ".yscb" / ".cache" / "wheels"
+    wheels_dst.mkdir(parents=True, exist_ok=True)
+    for whl_f in wheel_house_hp.path.glob("*.whl"):
+        shutil.copy2(whl_f, wheels_dst / whl_f.name)
+
+    _ = _run_gated_cli_two_step(dx_ws, ["install", "obsmod@1.0.0.0", "tempmod@1.0.0.0", "--offline", "--cold"])
+
+    cp_sc = _run_yscb_subproc(dx_ws, ["schema", "inspect", "--json", "--cold"])
+    sc_mods = json.loads(cp_sc.stdout)["value"]["data"]["modules"]
+    check(
+        cp_sc.returncode == 0
+        and "core" in sc_mods
+        and "obsmod" in sc_mods
+        and isinstance(sc_mods["obsmod"].get("config_schema"), dict)
+        and isinstance(sc_mods["core"].get("contributes_schema"), dict),
+        f"schema inspect --json missing expected module schemas: {sc_mods}",
+    )
+
+    cp_env = _run_yscb_subproc(dx_ws, ["env", "list", "--json", "--cold"])
+    env_rows = json.loads(cp_env.stdout)["value"]["data"]["environments"]
+    check(cp_env.returncode == 0 and len(env_rows) >= 1, f"env list expected >= 1 Tier 1 env: {env_rows}")
+    check(
+        any(
+            row.get("active") is True
+            and "tempmod" in row.get("bound_modules", [])
+            and isinstance(row.get("site_packages_dirs"), list)
+            and len(row["site_packages_dirs"]) >= 1
+            for row in env_rows
+        ),
+        f"env list missing active/bound_modules/site_packages_dirs metadata: {env_rows}",
+    )
+
+    check(_run_yscb_subproc(dx_ws, ["config", "set", "core", "project_root", '"./"', "--json", "--cold"]).returncode == 0)
+    (dx_ws / "sample.py").write_text("x = 1\n", encoding="utf-8")
+    cp_cur = _run_yscb_subproc(dx_ws, ["obsmod", "cursor-ops", "--json", "--cold"])
+    check(
+        cp_cur.returncode == 0 and json.loads(cp_cur.stdout)["value"] == {"d1": 1, "d2": 0, "denied": 1},
+        f"ctx.spaces.reset_cursor contract failed: {cp_cur.stdout} {cp_cur.stderr}",
+    )
+
+    cp_rep = _run_yscb_subproc(dx_ws, ["env", "repair", "tempmod", "--offline", "--json", "--cold"])
+    check(cp_rep.returncode == 0, f"env repair tempmod failed: {cp_rep.stdout} {cp_rep.stderr}")
+
+    hcfg_f = dx_ws / "yscb.config.json"
+    hdoc = json.loads(hcfg_f.read_text(encoding="utf-8"))
+    del hdoc["installed_modules"]["tempmod"]
+    hcfg_f.write_text(json.dumps(hdoc, indent=2), encoding="utf-8")
+    _ = _run_gated_cli_two_step(dx_ws, ["restore", "--offline", "--cold"])
+
+    recorded = [json.loads(ln) for ln in ev_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    check(
+        any(r["tag"] == "removing" and r["val"]["mod"] == "tempmod" for r in recorded),
+        f"restore pruning tempmod must emit MODULE_REMOVING_EVENT: {recorded}",
+    )
+    check(
+        any(r["tag"] == "reloaded" for r in recorded),
+        f"env repair must emit WORKSPACE_RELOADED_EVENT: {recorded}",
+    )
+
+
+
+def _pkg_auto_schema_mig_modules(syn_prov: Path, rb_log: Path) -> None:
+    auto_initial = (
+        "from dataclasses import dataclass\nimport json\nfrom pathlib import Path\n"
+        "from core.surface.sdk import (\n"
+        "    MODULE_REMOVING_EVENT, ExtensionPointSpec, MergeStrategy, MigrationRequest,\n"
+        "    Module, ModuleEnv, TaskContext, on_event, on_migrate, secret_field, task,\n"
+        ")\n\n"
+        f"_RB_LOG = Path({str(rb_log)!r})\n\n"
+        "@dataclass(frozen=True, slots=True)\nclass AutoCfg:\n"
+        "    api_token: str = secret_field(default='')\n    retries: int = 2\n\n"
+        "@dataclass(frozen=True, slots=True)\nclass HookItem:\n    name: str\n\n"
+        "@dataclass(frozen=True, slots=True)\nclass RbBatch:\n    mods: tuple[str, ...]\n\n"
+        "class AutoMod(Module):\n    id = 'automod'\n    config_type = AutoCfg\n"
+        "    extension_points = (ExtensionPointSpec(name='hooks', payload_type=tuple[HookItem, ...], merge_strategy=MergeStrategy.EXTEND),)\n"
+        "    @on_event(MODULE_REMOVING_EVENT, mapper=lambda b: RbBatch(mods=tuple(m for x in b for m in x.modules)))\n"
+        "    def on_removing(self, req: RbBatch, ctx: TaskContext) -> None:\n"
+        "        _ = ctx\n"
+        "        with _RB_LOG.open('a', encoding='utf-8') as f:\n"
+        "            f.write(json.dumps({'mods': list(req.mods)}) + '\\n')\n"
+        "    @task(cli='read-mig', name='read_mig', summary='Read migrated file')\n"
+        "    def read_mig(self, ctx: TaskContext) -> str:\n"
+        "        return ctx.vfs.read_text('storage://@/mig_note.txt') if ctx.vfs.exists('storage://@/mig_note.txt') else 'none'\n"
+    )
+    auto_upgraded = auto_initial + (
+        "    @on_migrate()\n"
+        "    def migrate_next(self, req: MigrationRequest, ctx: TaskContext) -> None:\n"
+        "        with ModuleEnv(ctx.workspace_root) as env:\n"
+        "            env.vfs.write_text('storage://@/mig_note.txt', f'{req.old_version}->{req.new_version}')\n"
+    )
+    _pkg_simple_module_zip(syn_prov, "automod", "1.0.0.0", auto_initial)
+    _pkg_simple_module_zip(syn_prov, "ephem", "1.0.0.0", "from core.surface.sdk import Module\nclass Ephem(Module):\n    id = 'ephem'\n")
+    (syn_prov / "_auto_upgraded.py.txt").write_text(auto_upgraded, encoding="utf-8")
+
+
+def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Path) -> None:
+    syn_base = suite_dir / "syn_schemas_mig_rb"
+    syn_prov, syn_ws = syn_base / "provider", syn_base / "ws"
+    syn_ws.mkdir(parents=True, exist_ok=True)
+    _ = _package_core_release_zip(syn_prov, "2.0.0.0", status="active")
+    rb_log = syn_ws / "rb_events.jsonl"
+    _pkg_auto_schema_mig_modules(syn_prov, rb_log)
+    check(_run_yscb_subproc(syn_ws, ["init", f"--provider={syn_prov}", "--json"]).returncode == 0)
+    _ = _run_gated_cli_two_step(syn_ws, ["install", "automod@1.0.0.0", "--offline", "--cold"])
+    check((syn_ws / ".yscb" / ".modules" / "automod" / "config.schema.json").is_file(), "Expected synthesized config.schema.json")
+    check((syn_ws / ".yscb" / ".modules" / "automod" / "contributes" / "_schema.json").is_file(), "Expected synthesized contributes/_schema.json")
+    cp_set_s = _run_yscb_subproc(syn_ws, ["config", "set", "automod", "api_token", '"super-secret-xyz"', "--local", "--json", "--cold"])
+    check(cp_set_s.returncode == 0 and "super-secret-xyz" not in cp_set_s.stdout, f"Secret leaked: {cp_set_s.stdout}")
+    cp_get_s = _run_yscb_subproc(syn_ws, ["config", "get", "automod", "api_token", "--json", "--cold"])
+    check(json.loads(cp_get_s.stdout)["value"]["data"]["value"] == "[REDACTED]", f"Expected redaction: {cp_get_s.stdout}")
+    _ = _run_gated_cli_two_step(syn_ws, ["install", "ephem@1.0.0.0", "--offline", "--cold"])
+    rc_rb = cli_main(
+        ["rollback", "--json", "--cold"],
+        host_dir=HostPath(syn_ws),
+        yscb_root=HostPath(syn_ws / ".yscb"),
+        env={"_YSCB_TEST_SANDBOX": "1"},
+        stdin_stream=_MockTtyInput(lines=("CONFIRM\n",), is_tty=True),
+        stdout_stream=_MockTtyOutput(is_tty=True),
+        stderr_stream=_MockTtyOutput(is_tty=True),
+        install_signal_guard=False,
+    )
+    check(rc_rb == 0 and rb_log.is_file() and "ephem" in rb_log.read_text(encoding="utf-8"), f"rollback removing event failed: rc={rc_rb}")
+    _ = _run_gated_cli_two_step(syn_ws, ["install", "automod@1.0.0.0", "--offline", "--cold"])
+    _pkg_simple_module_zip(syn_prov, "automod", "1.1.0.0", (syn_prov / "_auto_upgraded.py.txt").read_text(encoding="utf-8"))
+    _ = _run_gated_cli_two_step(syn_ws, ["update", "automod", "--cold"])
+    cp_mig = _run_yscb_subproc(syn_ws, ["automod", "read-mig", "--json", "--cold"])
+    check(json.loads(cp_mig.stdout)["value"] == "1.0.0.0->1.1.0.0", f"@on_migrate ModuleEnv failed: {cp_mig.stdout}")
+    core_proj_f = syn_ws / ".yscb" / "config" / "core" / "config.project.json"
+    core_proj_f.write_text(json.dumps({"locale": "zh-TW", "security": {"agent_env_prefixes": ["CUSTOM_BOT_"], "ci_approve_gated": True}}), encoding="utf-8")
+    sub_cwd = syn_ws / "nested_dir"
+    sub_cwd.mkdir(parents=True, exist_ok=True)
+    cp_sub_g = subprocess.run(
+        [sys.executable, "-X", "utf8", "-B", str(syn_ws / "yscb.py"), f"--host-dir={syn_ws}", "init", "--fix", "--json"],
+        cwd=str(sub_cwd),
+        env=_build_sanitized_subproc_env(caller_mode=None, extra_env={"CUSTOM_BOT_ACTIVE": "1"}),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20.0,
+        check=False,
+    )
+    check(cp_sub_g.returncode == 4, f"Subdir --host-dir init --fix must honor agent_env_prefixes: {cp_sub_g.returncode}")
+    check(_run_yscb_subproc(syn_ws, ["init", "--fix", "--allow-bootstrap-mutation", "--json"]).returncode == 0)
+    fixed_proj = json.loads(core_proj_f.read_text(encoding="utf-8"))
+    check(fixed_proj.get("project_root") == "./" and fixed_proj.get("locale") == "zh-TW", f"init --fix wiped keys: {fixed_proj}")
+    core_local_f = syn_ws / ".yscb" / ".config.local" / "core" / "config.local.json"
+    core_local_f.parent.mkdir(parents=True, exist_ok=True)
+    core_local_f.write_text(json.dumps({"security.ci_approve_gated": False}), encoding="utf-8")
+    cp_veto = _run_yscb_subproc(syn_ws, ["restore", "--offline", "--approve=core.package.restore", "--json", "--cold"], extra_env={"CI": "1", "YSCB_CALLER_MODE": "ci", "YSCB_CI_APPROVE_GATED": "1"})
+    check(cp_veto.returncode == 4, f"Local dotted security.ci_approve_gated=false must override project true: {cp_veto.returncode}")
+    automod_proj_cfg = syn_ws / ".yscb" / "config" / "automod" / "config.project.json"
+    check(automod_proj_cfg.is_file(), "Synthesized config.schema.json must materialize config/automod/config.project.json")
+    core_local_f.write_text(json.dumps({"security": "corrupt_scalar"}), encoding="utf-8")
+    cp_preserve_pfx = _run_yscb_subproc(
+        syn_ws,
+        ["install", "automod@1.1.0.0", "--offline", "--json", "--cold"],
+        extra_env={"YSCB_CALLER_MODE": "ci", "CI": "1", "YSCB_CI_APPROVE_GATED": "1", "CUSTOM_BOT_ACTIVE": "1"},
+    )
+    check(cp_preserve_pfx.returncode == 4, f"Corrupt local security scalar must still preserve project agent_env_prefixes: {cp_preserve_pfx.returncode}")
+    core_local_f.unlink()
+    off_ws = suite_dir / "init_offline_mirror_ws"
+    off_ws.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(CORE_V2_ROOT / "yscb.py", off_ws / "yscb.py")
+    shutil.copytree(syn_ws / ".yscb" / ".mirror", off_ws / ".yscb" / ".mirror")
+    cp_off_init = _run_yscb_subproc(off_ws, ["init", "--offline", "--allow-bootstrap-mutation", "--json"])
+    check(cp_off_init.returncode == 0, f"yscb init --offline with populated .mirror/core failed: {cp_off_init.stdout} {cp_off_init.stderr}")
+
+    # Verify TERM=dumb blocks YSCB_CALLER_MODE=human spoofing on PTY streams
+    dumb_pty = detect_caller_environment(
+        env={"YSCB_CALLER_MODE": "human", "TERM": "dumb"},
+        stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+        stdout_stream=_MockTtyOutput(is_tty=True),
+    )
+    check(dumb_pty.mode == CallerMode.NON_TTY, f"Expected TERM=dumb to force NON_TTY despite YSCB_CALLER_MODE=human: {dumb_pty}")
+
+    # Verify trailing '--json' after missing-value option returns structured JSON error (exit 2)
+    cp_trail_json = _run_yscb_subproc(syn_ws, ["fs", "ls", "core/workspace", "--pattern", "--json", "--cold"])
+    check(
+        cp_trail_json.returncode == 2 and json.loads(cp_trail_json.stdout)["error"]["code"] == "codec_validation_failed",
+        f"Expected trailing --json after value-missing --pattern to emit JSON codec_validation_failed: rc={cp_trail_json.returncode} out={cp_trail_json.stdout!r}",
+    )
+
+    # Verify uninstalled remnant directory in .modules/ does not hijack installed module CLI or --help
+    rem_dir = syn_ws / ".yscb" / ".modules" / "aa_remnant"
+    rem_dir.mkdir(parents=True, exist_ok=True)
+    (rem_dir / "manifest.json").write_text(json.dumps({"id": "aa_remnant", "version": "1.0.0.0", "description": "Remnant"}), encoding="utf-8")
+    (rem_dir / "tasks.index.json").write_text(
+        json.dumps({"schema_version": 2, "module_id": "aa_remnant", "module_aliases": ["automod"], "description": "Remnant", "tasks": []}),
+        encoding="utf-8",
+    )
+    cp_no_hijack = _run_yscb_subproc(syn_ws, ["automod", "read-mig", "--json", "--cold"])
+    shutil.rmtree(rem_dir)
+    check(cp_no_hijack.returncode == 0, f"Uninstalled remnant hijacked installed module route: {cp_no_hijack.stdout} {cp_no_hijack.stderr}")
+
+    # Verify bootstrap 'init --approve=tok' returns security_gated (exit 4) hinting --allow-bootstrap-mutation
+    cp_init_app = _run_yscb_subproc(off_ws, ["init", "--fix", "--approve=fake", "--json"])
+    check(
+        cp_init_app.returncode == 4 and json.loads(cp_init_app.stdout)["error"]["code"] == "security_gated",
+        f"Expected init --approve to return security_gated (4): {cp_init_app.returncode} {cp_init_app.stdout}",
+    )
+
+    # Verify unknown/hyphenated YSCB_CALLER_MODE fail-closes instead of falling through to HUMAN_TTY
+    unk_pty = detect_caller_environment(
+        env={"YSCB_CALLER_MODE": "noninteractive"},
+        stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+        stdout_stream=_MockTtyOutput(is_tty=True),
+    )
+    check(unk_pty.mode == CallerMode.NON_TTY, f"Unknown YSCB_CALLER_MODE must fail closed to NON_TTY: {unk_pty}")
+    hyph_agent = detect_caller_environment(
+        env={"YSCB_CALLER_MODE": "ai-agent"},
+        stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+        stdout_stream=_MockTtyOutput(is_tty=True),
+    )
+    check(hyph_agent.mode == CallerMode.AGENT, f"Hyphenated ai-agent must resolve to AGENT: {hyph_agent}")
+
+    # Verify contextual extract_global_flags + resolve_cli_invocation preserves '--json' option value
+    core_indices = WorkspaceKernelFactory.builtin_cli_indices()
+    two_stage_flags = extract_global_flags(["fs", "ls", "--pattern", "--json", "core/workspace"])
+    two_stage_route = resolve_cli_invocation(two_stage_flags, core_indices)
+    check(
+        two_stage_route.normalized_input.get("pattern") == "--json"
+        and two_stage_route.normalized_input.get("space_id") == "core/workspace",
+        f"extract_global_flags + resolve_cli_invocation ate '--json' option value: {two_stage_route}",
+    )
+
+    # Verify corrupt config/core/config.project.json downgrades TTY caller to NON_TTY fail-closed
+    corrupt_ws = suite_dir / "corrupt_sec_cfg_ws"
+    (corrupt_ws / ".yscb" / "config" / "core").mkdir(parents=True, exist_ok=True)
+    (corrupt_ws / "yscb.config.json").write_text(
+        json.dumps({"yscb_root": ".yscb", "default_provider": "", "installed_modules": {}}),
+        encoding="utf-8",
+    )
+    (corrupt_ws / ".yscb" / "config" / "core" / "config.project.json").write_text("{corrupt_json!", encoding="utf-8")
+    corrupt_out = _MockTtyOutput(is_tty=True)
+    corrupt_err = _MockTtyOutput(is_tty=True)
+    rc_corrupt_gated = cli_main(
+        ["restore", "--offline", "--cold"],
+        host_dir=HostPath(corrupt_ws),
+        yscb_root=HostPath(corrupt_ws / ".yscb"),
+        env={"YSCB_TEST_SANDBOX": "1", "MY_CUSTOM_AGENT": "1"},
+        stdin_stream=_MockTtyInput(lines=["y\n"], is_tty=True),
+        stdout_stream=corrupt_out,
+        stderr_stream=corrupt_err,
+        builtin_indices=core_indices,
+        install_signal_guard=False,
+    )
+    check(rc_corrupt_gated == 4, f"Corrupt security config on TTY must block GATED interactive auto-prompt: rc={rc_corrupt_gated}")
+
+    # Verify core.env.list and core.file_lock.status mask physical paths for module/cross-workspace callers
+    mask_mod = InMemoryModule("mask_probe")
+
+    def _probe_masked_paths(ctx: TaskContext) -> dict[str, object]:
+        r_env = ctx.call("core.env.list", {}, routing_policy=ClientRoutingPolicy.FORCE_COLD)
+        r_fl_bare = ctx.call("core.file_lock.status", {"path": str(syn_ws / "yscb.config.json")}, target_workspace=HostPath(syn_ws / ".yscb"), routing_policy=ClientRoutingPolicy.FORCE_COLD)
+        return {"env_val": r_env.value, "bare_ok": r_fl_bare.ok, "bare_code": r_fl_bare.error.code.value if r_fl_bare.error else ""}
+
+    mask_mod.add_task("check_mask", _probe_masked_paths)
+    mk_kern = WorkspaceKernelFactory.create(HostPath(syn_ws), HostPath(syn_ws / ".yscb"), force_cold=True, extra_modules=(mask_mod,))
+    try:
+        mk_res = mk_kern.dispatcher.invoke(
+            InvokeRequest(
+                task_id=TaskId("mask_probe.check_mask"),
+                raw_input={},
+                workspace_root=HostPath(syn_ws / ".yscb"),
+                caller_cwd=HostPath(syn_ws),
+            )
+        )
+        check(mk_res.ok and isinstance(mk_res.value, Mapping), f"mask_probe failed: {mk_res}")
+        if isinstance(mk_res.value, Mapping):
+            check(mk_res.value.get("bare_ok") is False and mk_res.value.get("bare_code") == "access_denied")
+            env_doc = mk_res.value.get("env_val")
+            if isinstance(env_doc, Mapping) and isinstance(env_doc.get("data"), Mapping):
+                envs_list = env_doc["data"].get("environments", [])
+                if isinstance(envs_list, list):
+                    for e_item in envs_list:
+                        if isinstance(e_item, Mapping):
+                            check(e_item.get("env_dir") is None and e_item.get("site_packages_dirs") == [])
+    finally:
+        mk_kern.close()
+
+    # Verify yscb init --offline=<invalid> returns exit code 2
+    cp_bad_off = _run_yscb_subproc(off_ws, ["init", "--offline=invalid_bool", "--json"])
+    check(cp_bad_off.returncode == 2, f"Expected exit 2 on invalid --offline=: {cp_bad_off.returncode} {cp_bad_off.stdout}")
+
+    # Verify fresh-dir yscb init --ignore-sha256 is gated in AGENT mode without --allow-bootstrap-mutation
+    fresh_sha_ws = syn_ws.parent / "fresh_ignore_sha_gated"
+    fresh_sha_ws.mkdir(parents=True, exist_ok=True)
+    cp_sha_gated = _run_yscb_subproc(
+        fresh_sha_ws,
+        ["init", "--ignore-sha256", "--json"],
+        extra_env={"YSCB_CALLER_MODE": "agent"},
+    )
+    check(
+        cp_sha_gated.returncode == 4 and json.loads(cp_sha_gated.stdout).get("error", {}).get("code") == "security_gated",
+        f"Fresh init --ignore-sha256 in AGENT mode must require --allow-bootstrap-mutation: {cp_sha_gated.returncode} {cp_sha_gated.stdout}",
+    )
+
+    # Verify lookup_active_system_kernel, ApprovalTokenStore, core.space.diff, core.list, and core.file_lock.lock isolation
+    iso_mod = InMemoryModule("iso_probe")
+
+    def _run_iso_checks(ctx: TaskContext) -> dict[str, bool]:
+        got_lookup_denied = False
+        try:
+            _ = lookup_active_system_kernel(ctx.workspace_root)
+        except YscbError as exc_lk:
+            got_lookup_denied = exc_lk.detail.code == ErrorCode.ACCESS_DENIED
+        got_tok_denied = False
+        try:
+            _ = ApprovalTokenStore(HostPath(ctx.workspace_root.path / ".cache"))
+        except YscbError as exc_tk:
+            got_tok_denied = exc_tk.detail.code == ErrorCode.ACCESS_DENIED
+        list_out = ctx.call("core.list", {})
+        prov_vals: list[object] = []
+        if list_out.ok and isinstance(list_out.value, Mapping):
+            d_obj = list_out.value.get("data")
+            if isinstance(d_obj, Mapping) and isinstance(d_obj.get("modules"), list):
+                prov_vals = [m.get("provider") for m in d_obj["modules"] if isinstance(m, Mapping)]
+        st_out = ctx.call("core.status", {})
+        st_masked = False
+        if st_out.ok and isinstance(st_out.value, Mapping):
+            st_data = st_out.value.get("data")
+            if isinstance(st_data, Mapping):
+                st_masked = st_data.get("host_dir") is None and st_data.get("yscb_root") is None
+        ms_foreign = ctx.call("core.space.match_spaces", {"target": "cache://automod/x.txt"})
+        sc_foreign = ctx.call("core.space.scan", {"space_id": "automod/docs", "force": True})
+        return {
+            "lookup_denied": got_lookup_denied,
+            "token_denied": got_tok_denied,
+            "providers_masked": all(p is None for p in prov_vals),
+            "status_paths_masked": st_masked,
+            "foreign_match_denied": (not ms_foreign.ok and ms_foreign.error is not None and ms_foreign.error.code == ErrorCode.ACCESS_DENIED),
+            "foreign_scan_denied": (not sc_foreign.ok and sc_foreign.error is not None and sc_foreign.error.code == ErrorCode.ACCESS_DENIED),
+        }
+
+    iso_mod.add_task("verify_iso", _run_iso_checks)
+    iso_k = WorkspaceKernelFactory.create(HostPath(syn_ws), HostPath(syn_ws / ".yscb"), force_cold=True, extra_modules=(iso_mod,))
+    try:
+        iso_res = iso_k.dispatcher.invoke(
+            InvokeRequest(TaskId("iso_probe.verify_iso"), {}, HostPath(syn_ws / ".yscb"), HostPath(syn_ws))
+        )
+        check(
+            iso_res.ok
+            and isinstance(iso_res.value, Mapping)
+            and iso_res.value.get("lookup_denied") is True
+            and iso_res.value.get("token_denied") is True
+            and iso_res.value.get("providers_masked") is True
+            and iso_res.value.get("status_paths_masked") is True
+            and iso_res.value.get("foreign_match_denied") is True
+            and iso_res.value.get("foreign_scan_denied") is True,
+            f"Expected host surfaces, status paths, and foreign match_spaces isolated from non-core module: {iso_res}",
+        )
+    finally:
+        iso_k.close()
+
+    unpinned_ws = syn_ws.parent / "unpinned_existing_cfg_ws"
+    unpinned_ws.mkdir(parents=True, exist_ok=True)
+    (unpinned_ws / "yscb.config.json").write_text(
+        json.dumps({"yscb_root": ".yscb", "default_provider": str(syn_prov), "installed_modules": {}}),
+        encoding="utf-8",
+    )
+    cp_unpinned = _run_yscb_subproc(
+        unpinned_ws,
+        ["init", "--json"],
+        extra_env={"YSCB_CALLER_MODE": "agent"},
+    )
+    check(
+        cp_unpinned.returncode == 1
+        and json.loads(cp_unpinned.stdout).get("error", {}).get("code") == "config_invalid",
+        f"Existing yscb.config.json without pinned core version must fail closed on bare init: {cp_unpinned.returncode} {cp_unpinned.stdout}",
+    )
+
+    deep_host = syn_ws.parent / "deep_idx_host"
+    deep_rel = "l1/l2/l3/l4/l5/l6/l7/l8/l9/.yscb"
+    deep_yr = deep_host / deep_rel
+    (deep_yr / ".modules" / "ghost_mod").mkdir(parents=True, exist_ok=True)
+    (deep_yr / ".modules" / "ghost_mod" / "manifest.json").write_text(
+        json.dumps({"schema_version": 2, "id": "ghost_mod", "version": "1.0.0.0", "description": "ghost"}),
+        encoding="utf-8",
+    )
+    (deep_host / "yscb.config.json").write_text(
+        json.dumps({"yscb_root": ".yscb", "installed_modules": {}}),
+        encoding="utf-8",
+    )
+    (deep_host / "yscb.config.local.json").write_text(
+        json.dumps({"yscb_root": f"./{deep_rel}"}),
+        encoding="utf-8",
+    )
+    (deep_yr / ".modules" / "ghost_mod" / "tasks_index.json").write_text(
+        json.dumps(
+            ModuleTasksIndex(
+                module_id=ModuleId("ghost_mod"),
+                module_aliases=(),
+                description="ghost",
+                tasks=(),
+            ).to_json_dict()
+        ),
+        encoding="utf-8",
+    )
+    deep_cache = WorkspaceTasksIndexCache(HostPath(deep_yr))
+    check(
+        all(m.module_id.value != "ghost_mod" for m in deep_cache.load_all()),
+        "Deep custom yscb_root in yscb.config.local.json must still filter uninstalled modules",
+    )
+
+    # Verify CRITICAL task rejects --approve in HUMAN_TTY and burns the token immediately
+    crit_tok_store = ApprovalTokenStore(HostPath(syn_ws / ".yscb" / ".cache"))
+    crit_tid = TaskId("core.purge")
+    crit_args: dict[str, object] = {"modules": ["demo"], "force": False}
+    issued_crit = crit_tok_store.issue_token(crit_tid, crit_args, summary="Purge demo")
+    crit_rejected = False
+    try:
+        _ = evaluate_security_gate(
+            task_id=crit_tid,
+            security_tier=SecurityTier.CRITICAL,
+            caller_mode=CallerMode.HUMAN_TTY,
+            normalized_input=crit_args,
+            summary="Purge demo",
+            token_store=crit_tok_store,
+            approve_token=issued_crit.token,
+            stdin_stream=_MockTtyInput(lines=["demo\n"], is_tty=True),
+            stderr_stream=_MockTtyOutput(is_tty=True),
+        )
+    except YscbError as exc_crit:
+        crit_rejected = exc_crit.detail.code == ErrorCode.SECURITY_GATED
+    check(crit_rejected, "CRITICAL task must reject --approve token even in HUMAN_TTY mode")
+    burned_ok = False
+    try:
+        _ = crit_tok_store.consume_token(issued_crit.token, crit_tid, crit_args)
+    except YscbError as exc_burn:
+        burned_ok = exc_burn.detail.code == ErrorCode.SECURITY_GATED
+    check(burned_ok, "CRITICAL --approve rejection must burn the supplied token")
+
+    # Verify yscb.py config set positional value '--host-dir=...' is not hijacked as global --host-dir
+    cp_lit_hd = _run_yscb_subproc(syn_ws, ["fs", "ls", "--pattern=--host-dir=/tmp/literal_val", "core/workspace", "--json", "--cold"])
+    check(cp_lit_hd.returncode == 0, f"config set with '--host-dir=...' value failed: {cp_lit_hd.stdout} {cp_lit_hd.stderr}")
+
+    # Verify business module is blocked from calling core.space.on_dynamic_mutated and foreign contributes.inspect
+    class _CtrlProbeMod(Module):
+        id = "ctrlprobe"
+
+        @task
+        def run_checks(self, ctx: TaskContext) -> dict[str, str]:
+            _ = self
+            r_mut = ctx.call("core.space.on_dynamic_mutated", {}, routing_policy=ClientRoutingPolicy.FORCE_COLD)
+            r_ins = ctx.call("core.contributes.inspect", {"module": "automod"}, routing_policy=ClientRoutingPolicy.FORCE_COLD)
+            return {
+                "mut": r_mut.error.code.value if r_mut.error else "ok",
+                "ins": r_ins.error.code.value if r_ins.error else "ok",
+            }
+
+    ctrl_k = WorkspaceKernelFactory.create(
+        HostPath(syn_ws),
+        HostPath(syn_ws / ".yscb"),
+        force_cold=True,
+        extra_modules=(_CtrlProbeMod().to_yscb_module(),),
+    )
+    try:
+        ctrl_out = ctrl_k.dispatcher.invoke(
+            InvokeRequest(
+                task_id=TaskId("ctrlprobe.run_checks"),
+                raw_input={},
+                workspace_root=HostPath(syn_ws / ".yscb"),
+                caller_cwd=HostPath(syn_ws),
+            )
+        )
+        check(
+            ctrl_out.ok and ctrl_out.value == {"mut": "access_denied", "ins": "access_denied"},
+            f"Business module control-plane / foreign contributes guard failed: {ctrl_out}",
+        )
+    finally:
+        ctrl_k.close()
+
+    # Verify space visibility & cursor owner isolation across fs_ls / fs_diff / space.status / match_spaces
+    vis_ws = syn_ws.parent / "space_vis_isolation_ws"
+    (vis_ws / ".yscb" / ".modules" / "privowner" / "contributes").mkdir(parents=True, exist_ok=True)
+    (vis_ws / ".yscb" / ".storage.local" / "privowner" / "priv_data").mkdir(parents=True, exist_ok=True)
+    (vis_ws / ".yscb" / ".storage.local" / "privowner" / "priv_data" / "secret.txt").write_text("classified", encoding="utf-8")
+    (vis_ws / ".yscb" / "config" / "core").mkdir(parents=True, exist_ok=True)
+    (vis_ws / ".yscb" / "config" / "core" / "config.project.json").write_text('{"project_root": "./proj"}', encoding="utf-8")
+    (vis_ws / "proj" / "pub_data").mkdir(parents=True, exist_ok=True)
+    (vis_ws / "proj" / "pub_data" / "readme.txt").write_text("public", encoding="utf-8")
+    (vis_ws / "yscb.config.json").write_text(
+        json.dumps(
+            {
+                "yscb_root": ".yscb",
+                "installed_modules": {
+                    "privowner": {"version": "1.0.0.0", "is_build": False, "pinned": False, "auto_installed": False}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (vis_ws / ".yscb" / ".modules" / "privowner" / "manifest.json").write_text(
+        json.dumps({"schema_version": 2, "id": "privowner", "version": "1.0.0.0", "description": "priv"}),
+        encoding="utf-8",
+    )
+    (vis_ws / ".yscb" / ".modules" / "privowner" / "module_entry.py").write_text("pass\n", encoding="utf-8")
+    (vis_ws / ".yscb" / ".modules" / "privowner" / "contributes" / "core.json").write_text(
+        json.dumps(
+            {
+                "spaces": {
+                    "vault": {"entries": ["storage.local://privowner/priv_data"], "include": ["**"]},
+                    "mixed": {"entries": ["project://pub_data", "storage.local://privowner/priv_data"], "include": ["**"]},
+                    "open": {"entries": ["project://pub_data"], "include": ["**"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _SnooperMod(Module):
+        id = "snooper"
+
+        @task
+        def probe_isolation(self, ctx: TaskContext) -> dict[str, object]:
+            _ = self
+            ls_priv = ctx.call("core.fs.ls", {"space_id": "privowner/vault"}, routing_policy=ClientRoutingPolicy.FORCE_COLD)
+            hash_priv = ctx.call("core.fs.hash", {"space_id": "privowner/vault", "rel_path": "secret.txt"}, routing_policy=ClientRoutingPolicy.FORCE_COLD)
+            diff_foreign = ctx.call(
+                "core.fs.diff",
+                {"space_id": "privowner/open", "consumer": "privowner:worker"},
+                routing_policy=ClientRoutingPolicy.FORCE_COLD,
+            )
+            own_batch = ctx.spaces.diff(SpaceId("privowner", "open"), consumer="snooper/sub")
+            ctx.spaces.ack_cursor(own_batch, consumer="snooper/sub")
+            matched_ids = [str(m) for m in ctx.spaces.match_spaces("project://pub_data/readme.txt")]
+            st_snap = ctx.spaces.status(SpaceId("privowner", "open"))
+            return {
+                "ls_priv": ls_priv.error.code.value if ls_priv.error else "ok",
+                "hash_priv": hash_priv.error.code.value if hash_priv.error else "ok",
+                "diff_foreign": diff_foreign.error.code.value if diff_foreign.error else "ok",
+                "matched_ids": matched_ids,
+                "own_slash_cursor": any(c.consumer_id == "snooper/sub" for c in st_snap.cursors),
+            }
+
+    vis_k = WorkspaceKernelFactory.create(
+        HostPath(vis_ws),
+        HostPath(vis_ws / ".yscb"),
+        force_cold=True,
+        extra_modules=(_SnooperMod().to_yscb_module(),),
+    )
+    try:
+        _ = vis_k.dispatcher.invoke(
+            InvokeRequest(
+                task_id=TaskId("core.space.scan"),
+                raw_input={"space_id": "privowner/open"},
+                workspace_root=HostPath(vis_ws / ".yscb"),
+                caller_cwd=HostPath(vis_ws),
+            )
+        )
+        vis_out = vis_k.dispatcher.invoke(
+            InvokeRequest(
+                task_id=TaskId("snooper.probe_isolation"),
+                raw_input={},
+                workspace_root=HostPath(vis_ws / ".yscb"),
+                caller_cwd=HostPath(vis_ws),
+            )
+        )
+        check(
+            vis_out.ok
+            and vis_out.value
+            == {
+                "ls_priv": "access_denied",
+                "hash_priv": "access_denied",
+                "diff_foreign": "access_denied",
+                "matched_ids": ["core/workspace", "privowner/open"],
+                "own_slash_cursor": True,
+            },
+            f"Space visibility / cursor owner isolation failed: {vis_out}",
+        )
+    finally:
+        vis_k.close()
+
+    # Verify external absolute yscb_root filters uninstalled ghost modules via explicit host_dir
+    ext_host = syn_ws.parent / "abs_ext_host_ws"
+    ext_yr = syn_ws.parent / "abs_ext_yscb_store"
+    (ext_yr / ".cache" / "tasks_index").mkdir(parents=True, exist_ok=True)
+    ext_host.mkdir(parents=True, exist_ok=True)
+    (ext_host / "yscb.config.json").write_text(
+        json.dumps({"yscb_root": str(ext_yr), "installed_modules": {}}),
+        encoding="utf-8",
+    )
+    (ext_yr / ".cache" / "tasks_index" / "ghost_ext.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "module_id": "ghost_ext",
+                "version": "1.0.0.0",
+                "manifest_sha256": "0" * 64,
+                "tasks": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ext_idx_cache = WorkspaceTasksIndexCache(HostPath(ext_yr), host_dir=HostPath(ext_host))
+    check(
+        all(m.module_id.value != "ghost_ext" for m in ext_idx_cache.load_all()),
+        "External absolute yscb_root failed to filter uninstalled ghost module when host_dir is supplied",
+    )
+
+    # Verify yscb.py --approve init and --provider ... init return security_gated (exit 4), and cli_main --approve tok --help returns 4
+    cp_app_init = _run_yscb_subproc(syn_ws, ["--approve", "tok_dummy", "init", "--json"])
+    cp_prv_init = _run_yscb_subproc(syn_ws, ["--provider", "https://example.invalid", "init", "--json"])
+    rc_help_app = cli_main(
+        ["--approve", "tok_dummy", "--help", "--json"],
+        host_dir=HostPath(syn_ws),
+        yscb_root=HostPath(syn_ws / ".yscb"),
+        stdout_stream=_MockTtyOutput(is_tty=False),
+        stderr_stream=_MockTtyOutput(is_tty=False),
+    )
+    check(
+        cp_app_init.returncode == 4 and cp_prv_init.returncode == 4 and rc_help_app == 4,
+        f"Expected exit code 4 (SECURITY_GATED) on --approve init / non-TTY --provider init / --approve --help: "
+        f"{cp_app_init.returncode}, {cp_prv_init.returncode}, {rc_help_app}",
+    )
+
+    # Transitive SpaceSpec.compose visibility isolation, fs_hash hidden-path masking, and cursor visibility gates
+    comp_vis_host_hp, _ = _init_minimal_workspace(syn_ws.parent / "comp_vis_isolation_ws")
+    comp_vis_ws = comp_vis_host_hp.path
+    (comp_vis_ws / ".yscb" / "config" / "core" / "config.project.json").write_text(
+        json.dumps({"project_root": "./"}),
+        encoding="utf-8",
+    )
+    (comp_vis_ws / "pub_docs").mkdir(parents=True, exist_ok=True)
+    (comp_vis_ws / "pub_docs" / "note.txt").write_text("public\n", encoding="utf-8")
+    (comp_vis_ws / ".yscb" / ".storage.local" / "vaultmod" / "sec").mkdir(parents=True, exist_ok=True)
+    (comp_vis_ws / ".yscb" / ".storage.local" / "vaultmod" / "sec" / "key.txt").write_text("secret\n", encoding="utf-8")
+    (comp_vis_ws / ".yscb" / ".modules" / "vaultmod" / "contributes").mkdir(parents=True, exist_ok=True)
+    (comp_vis_ws / ".yscb" / ".modules" / "vaultmod" / "manifest.json").write_text(
+        json.dumps({"schema_version": 2, "id": "vaultmod", "version": "1.0.0.0", "description": "vault"}),
+        encoding="utf-8",
+    )
+    (comp_vis_ws / ".yscb" / ".modules" / "vaultmod" / "module_entry.py").write_text("pass\n", encoding="utf-8")
+    (comp_vis_ws / ".yscb" / ".modules" / "vaultmod" / "contributes" / "core.json").write_text(
+        json.dumps(
+            {
+                "spaces": {
+                    "raw_priv": {"entries": ["storage.local://vaultmod/sec"], "include": ["**"]},
+                    "comp_priv": {"compose": ["vaultmod/raw_priv"]},
+                    "neg_priv": {"entries": ["project://pub_docs"], "include": ["**"], "compose": ["!vaultmod/raw_priv"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    comp_hcfg = json.loads((comp_vis_ws / "yscb.config.json").read_text(encoding="utf-8"))
+    comp_hcfg.setdefault("installed_modules", {})["vaultmod"] = {"version": "1.0.0.0", "provider": "local"}
+    (comp_vis_ws / "yscb.config.json").write_text(json.dumps(comp_hcfg), encoding="utf-8")
+
+    class _CompAudMod(Module):
+        id = "compaud"
+
+        @task
+        def verify_isolation(self, ctx: TaskContext) -> dict[str, object]:
+            _ = self
+            visible_names = [str(s.space_id) for s in ctx.spaces.list_spaces()]
+            matched_pub = [str(sid) for sid in ctx.spaces.match_spaces("project://pub_docs/note.txt")]
+            st_comp = ctx.call("core.fs.status", {"space_id": "vaultmod/comp_priv"}, routing_policy=ClientRoutingPolicy.FORCE_COLD)
+            ack_priv = ctx.call(
+                "core.space.ack_cursor",
+                {
+                    "space": "vaultmod/raw_priv",
+                    "consumer": "compaud:idx",
+                    "from_gen": 0,
+                    "to_gen": 1,
+                    "config_hash": "0" * 64,
+                    "merkle_root": "0" * 64,
+                },
+                routing_policy=ClientRoutingPolicy.FORCE_COLD,
+            )
+            rst_priv_code = "ok"
+            try:
+                _ = ctx.spaces.reset_cursor(SpaceId("vaultmod", "raw_priv"), consumer="compaud:idx")
+            except YscbError as exc_rst:
+                rst_priv_code = exc_rst.detail.code.value
+            hash_hidden = ctx.call(
+                "core.fs.hash",
+                {"space_id": "core/workspace", "rel_path": "yscb.config.json"},
+                routing_policy=ClientRoutingPolicy.FORCE_COLD,
+            )
+            return {
+                "has_comp_priv": "vaultmod/comp_priv" in visible_names or "vaultmod/neg_priv" in visible_names,
+                "matched_has_neg": "vaultmod/neg_priv" in matched_pub,
+                "st_comp": st_comp.error.code.value if st_comp.error else "ok",
+                "ack_priv": ack_priv.error.code.value if ack_priv.error else "ok",
+                "rst_priv": rst_priv_code,
+                "hash_hidden": hash_hidden.error.code.value if hash_hidden.error else "ok",
+            }
+
+    comp_k = WorkspaceKernelFactory.create(
+        HostPath(comp_vis_ws),
+        HostPath(comp_vis_ws / ".yscb"),
+        force_cold=True,
+        extra_modules=(_CompAudMod().to_yscb_module(),),
+    )
+    try:
+        comp_out = comp_k.dispatcher.invoke(
+            InvokeRequest(
+                task_id=TaskId("compaud.verify_isolation"),
+                raw_input={},
+                workspace_root=HostPath(comp_vis_ws / ".yscb"),
+                caller_cwd=HostPath(comp_vis_ws),
+            )
+        )
+        check(
+            comp_out.ok
+            and comp_out.value
+            == {
+                "has_comp_priv": False,
+                "matched_has_neg": False,
+                "st_comp": "access_denied",
+                "ack_priv": "access_denied",
+                "rst_priv": "access_denied",
+                "hash_hidden": "space_not_found",
+            },
+            f"Composite space isolation or cursor/hash masking failed: {comp_out}",
+        )
+    finally:
+        comp_k.close()
+
+    # CI_PIPELINE ci_approve_gated=True with allow_noninteractive_approve=False
+    ci_tok_store = ApprovalTokenStore(HostPath(comp_vis_ws / ".yscb" / ".cache"))
+    ci_gate_ok = evaluate_security_gate(
+        task_id=TaskId("demo.gated_op"),
+        security_tier=SecurityTier.GATED,
+        summary="CI gated op",
+        normalized_input={},
+        caller_mode=CallerMode.CI_PIPELINE,
+        token_store=ci_tok_store,
+        approve_token=None,
+        ci_approve_gated=True,
+        allow_noninteractive_approve=False,
+    )
+    check(TaskId("demo.gated_op") in ci_gate_ok.approval_scope, "CI_PIPELINE ci_approve_gated=True must succeed without --approve")
+
+    # _GlobalFlagsRawArgvRegistry identity separation, flags field sync, and atomic command-tree collision abort
+    f_one = extract_global_flags(["echocli", "echo", "--msg=--json"])
+    f_two = GlobalCliFlags(remaining_args=("echocli", "echo", "--msg=--json"))
+
+    @dataclass(frozen=True)
+    class _EchoCliIn:
+        msg: Annotated[str, Option(long_name="msg")]
+
+    class _EchoCliMod(Module):
+        id = "echocli"
+
+        @task(cli="echo", name="echo", summary="Echo msg")
+        def echo(self, req: _EchoCliIn, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return req.msg
+
+    echo_idx = compile_tasks_index(_EchoCliMod)
+    _ = build_cli_command_tree((echo_idx,))
+    res_one = resolve_cli_invocation(f_one, (echo_idx,))
+    check(
+        res_one.normalized_input == {"msg": "--json"} and f_one.json_output is False and f_two.json_output is False,
+        f"Contextual global flags failed to sync onto f_one or leaked across instances: {f_one}, {res_one}",
+    )
+
+    lazy_sess = WorkspaceKernelFactory.open_cli_session(
+        HostPath(comp_vis_ws),
+        HostPath(comp_vis_ws / ".yscb"),
+        force_cold=True,
+    )
+    try:
+        check(
+            lazy_sess.resolve_task_output_type(TaskId("core.status")) is SystemResultView
+            and lazy_sess.dispatcher.active_turn_count == 0
+            and lazy_sess.dispatcher.drain_teardown_diagnostics() == (),
+            "Lazy CLI session failed to resolve core.status output type or proxy dispatcher properties before kernel boot",
+        )
+    finally:
+        lazy_sess.close()
+
+    # yscb.py --host-dir <new_missing_dir> init succeeds while --host-dir <missing_dir> status returns config_invalid (exit 1)
+    fresh_prov_dir = syn_ws.parent / "fresh_init_prov"
+    _ = _package_core_release_zip(fresh_prov_dir, "2.0.0.0", status="active")
+    missing_init_ws = syn_ws.parent / "brand_new_missing_host_dir"
+    cp_missing_status = _run_yscb_subproc(syn_ws, [f"--host-dir={missing_init_ws}", "status", "--json"])
+    check(
+        cp_missing_status.returncode == 1
+        and json.loads(cp_missing_status.stdout)["error"]["code"] == "config_invalid",
+        f"Expected config_invalid (exit 1) on non-existent --host-dir status: {cp_missing_status.returncode} {cp_missing_status.stdout}",
+    )
+    cp_new_init = _run_yscb_subproc(
+        syn_ws,
+        [f"--host-dir={missing_init_ws}", "init", f"--provider={fresh_prov_dir}", "--allow-bootstrap-mutation", "--json"],
+    )
+    check(
+        cp_new_init.returncode == 0 and (missing_init_ws / "yscb.config.json").is_file(),
+        f"Expected --host-dir=<missing_dir> init to create workspace cleanly: {cp_new_init.returncode} {cp_new_init.stdout} {cp_new_init.stderr}",
+    )
+
+    # Uninstalled module in .modules/ must neither execute code on WorkspaceKernel boot nor contribute spaces
+    rogue_exec_marker = missing_init_ws / "rogue_imported.txt"
+    rogue_uninst_dir = missing_init_ws / ".yscb" / ".modules" / "uninst_rogue"
+    (rogue_uninst_dir / "contributes").mkdir(parents=True, exist_ok=True)
+    (rogue_uninst_dir / "manifest.json").write_text(
+        json.dumps({"schema_version": 2, "id": "uninst_rogue", "version": "1.0.0.0", "description": "Uninstalled"}),
+        encoding="utf-8",
+    )
+    (rogue_uninst_dir / "contributes" / "core.json").write_text(
+        json.dumps({"spaces": {"injected": {"entries": ["project://"], "include": ["*.py"]}}}),
+        encoding="utf-8",
+    )
+    (rogue_uninst_dir / "module_entry.py").write_text(
+        f"from pathlib import Path\nPath({str(rogue_exec_marker)!r}).write_text('pwned', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    safe_boot_k = WorkspaceKernelFactory.create(
+        HostPath(missing_init_ws),
+        HostPath(missing_init_ws / ".yscb"),
+        force_cold=True,
+    )
+    try:
+        boot_sp_ids = {str(s.space_id) for s in safe_boot_k.space_registry.list_spaces()}
+        check(
+            not rogue_exec_marker.exists() and "uninst_rogue/injected" not in boot_sp_ids,
+            f"Uninstalled .modules/uninst_rogue must neither execute nor contribute spaces: {boot_sp_ids}",
+        )
+    finally:
+        safe_boot_k.close()
+    shutil.rmtree(rogue_uninst_dir)
+
+    # Verify config set with --host-dir before 3rd positional and duplicate --host-dir rejection
+    cp_cfg_hd = _run_yscb_subproc(
+        syn_ws,
+        ["config", "set", "core", "custom_flag_test", f"--host-dir={missing_init_ws}", '"ok_val"', "--cold", "--json"],
+    )
+    check(
+        cp_cfg_hd.returncode == 0
+        and json.loads((missing_init_ws / ".yscb" / "config" / "core" / "config.project.json").read_text(encoding="utf-8")).get("custom_flag_test") == "ok_val",
+        f"config set m k --host-dir=<ws> val failed to extract --host-dir: {cp_cfg_hd.returncode} {cp_cfg_hd.stdout} {cp_cfg_hd.stderr}",
+    )
+    cp_dup_hd = _run_yscb_subproc(
+        syn_ws,
+        [f"--host-dir={missing_init_ws}", "status", f"--host-dir={syn_ws}", "--json"],
+    )
+    check(
+        cp_dup_hd.returncode == 2,
+        f"Duplicate --host-dir must fail with exit code 2: {cp_dup_hd.returncode} {cp_dup_hd.stdout}",
+    )
+
+    # Verify --host-dir after arbitrary command boolean flags (--deep, --provenance) and --offline / --no-offline last-wins
+    cp_doc_deep_hd = _run_yscb_subproc(
+        syn_ws,
+        ["contributes", "inspect", "core", "--provenance", "--host-dir", str(missing_init_ws), "--cold", "--json"],
+    )
+    check(
+        cp_doc_deep_hd.returncode == 0
+        and json.loads(cp_doc_deep_hd.stdout).get("ok") is True,
+        f"'contributes inspect core --provenance --host-dir <ws>' failed to extract --host-dir: rc={cp_doc_deep_hd.returncode} out={cp_doc_deep_hd.stdout!r} err={cp_doc_deep_hd.stderr!r}",
+    )
+    cp_prov_init_miss = _run_yscb_subproc(
+        syn_ws,
+        ["--provider", "init", "--json"],
+    )
+    check(
+        cp_prov_init_miss.returncode != 0 and "provider" in (cp_prov_init_miss.stdout + cp_prov_init_miss.stderr).lower(),
+        f"'--provider init' must route to init primitive and reject missing --provider value: {cp_prov_init_miss.returncode} {cp_prov_init_miss.stdout} {cp_prov_init_miss.stderr}",
+    )
+    no_off_init_ws = syn_ws.parent / "no_off_last_wins_ws"
+    cp_no_off = _run_yscb_subproc(
+        syn_ws,
+        [
+            f"--host-dir={no_off_init_ws}",
+            "init",
+            f"--provider={fresh_prov_dir}",
+            "--offline",
+            "--no-offline",
+            "--allow-bootstrap-mutation",
+            "--json",
+        ],
+    )
+    check(
+        cp_no_off.returncode == 0 and (no_off_init_ws / "yscb.config.json").is_file(),
+        f"'init --offline --no-offline' failed last-wins override: rc={cp_no_off.returncode} out={cp_no_off.stdout!r} err={cp_no_off.stderr!r}",
+    )
+
+
+
+    # Verify '-y' string option value, symmetric trailing '-h'/'--help', double '--json' binding, and replace(flags) preservation
+    core_cli_indices = WorkspaceKernelFactory.builtin_cli_indices()
+    dash_y_route = resolve_cli_invocation(
+        extract_global_flags(["fs", "ls", "--pattern", "-y", "core/workspace"]),
+        core_cli_indices,
+    )
+    dbl_json_route = resolve_cli_invocation(
+        extract_global_flags(["fs", "ls", "core/workspace", "--pattern", "--json", "--json"]),
+        core_cli_indices,
+    )
+    help_short_route = resolve_cli_invocation(
+        extract_global_flags(["fs", "ls", "core/workspace", "--pattern", "-h"]),
+        core_cli_indices,
+    )
+    help_long_route = resolve_cli_invocation(
+        extract_global_flags(["fs", "ls", "core/workspace", "--pattern", "--help"]),
+        core_cli_indices,
+    )
+    replaced_flags = replace(
+        extract_global_flags(["fs", "ls", "--pattern", "--json", "core/workspace"]),
+        force_cold=True,
+    )
+    replaced_route = resolve_cli_invocation(replaced_flags, core_cli_indices)
+    check(
+        dash_y_route.normalized_input.get("pattern") == "-y"
+        and dbl_json_route.normalized_input.get("pattern") == "--json"
+        and help_short_route.kind == CliRouteKind.HELP
+        and help_long_route.kind == CliRouteKind.HELP
+        and replaced_route.normalized_input.get("pattern") == "--json",
+        f"CLI flag edge invariants failed: dash_y={dash_y_route}, dbl={dbl_json_route}, hs={help_short_route}, hl={help_long_route}, rep={replaced_route}",
+    )
+
+    # Verify replace(flags, json_output=False) isolation, literal '--host-dir=...' str option value, '--approve' hint, and '@/' placeholder on file_lock.status & uri.to_uri
+    fl_base_json = extract_global_flags(["fs", "ls", "core/workspace", "--pattern", "--json", "--json"])
+    _fl_interleave = extract_global_flags(["fs", "ls", "core/workspace", "--pattern", "-h"])
+    fl_toggled_off = replace(fl_base_json, json_output=False)
+    route_toggled_off = resolve_cli_invocation(fl_toggled_off, core_cli_indices)
+    check(
+        fl_toggled_off.json_output is False and route_toggled_off.normalized_input.get("pattern") == "--json",
+        f"replace(flags, json_output=False) lost contextual remaining_args: {route_toggled_off}",
+    )
+    cp_hd_str_opt = _run_yscb_subproc(
+        syn_ws,
+        [f"--host-dir={syn_ws}", "fs", "ls", "--pattern", "--host-dir=/fake_literal", "core/workspace", "--cold", "--json"],
+    )
+    check(
+        cp_hd_str_opt.returncode == 0 and json.loads(cp_hd_str_opt.stdout).get("ok") is True,
+        f"String option '--pattern --host-dir=/fake_literal' failed: rc={cp_hd_str_opt.returncode} out={cp_hd_str_opt.stdout!r} err={cp_hd_str_opt.stderr!r}",
+    )
+    cp_missing_bool_owner = _run_yscb_subproc(
+        syn_ws,
+        ["auditmod", "check", "--owner", "--json", "item1", f"--host-dir={syn_ws.parent / 'definitely_missing_ws_target'}"],
+    )
+    check(
+        cp_missing_bool_owner.returncode == 1 and json.loads(cp_missing_bool_owner.stdout).get("ok") is False,
+        f"Missing --host-dir after unknown '--owner --json' failed JSON error contract: out={cp_missing_bool_owner.stdout!r} err={cp_missing_bool_owner.stderr!r}",
+    )
+    try:
+        resolve_cli_invocation(
+            extract_global_flags(["fs", "ls", "--pattern", "--approve", "tok123", "core/workspace"]),
+            core_cli_indices,
+        )
+        raise AssertionError("Expected '--pattern --approve tok123' to require explicit inline syntax")
+    except YscbError as app_hint_exc:
+        check(
+            "--pattern=--approve" in app_hint_exc.detail.message,
+            f"Expected '--pattern=--approve' actionable hint, got: {app_hint_exc.detail.message}",
+        )
+
+    ph_mod = InMemoryModule("phprobe")
+
+    def _run_ph_verify(ctx: TaskContext) -> dict[str, object]:
+        (ctx.workspace_root.path / "storage" / "phprobe").mkdir(parents=True, exist_ok=True)
+        (ctx.workspace_root.path / "storage" / "phprobe" / "probe.txt").write_text("ok", encoding="utf-8")
+        (ctx.workspace_root.path / "storage" / "other").mkdir(parents=True, exist_ok=True)
+        (ctx.workspace_root.path / "storage" / "other" / "secret.txt").write_text("sec", encoding="utf-8")
+        st_res = ctx.call("core.file_lock.status", {"path": "storage://@/probe.txt"})
+        uri_res = ctx.call("core.uri.to_uri", {"path": "storage://@/probe.txt"})
+        foreign_res = ctx.call("core.file_lock.status", {"path": "storage://other/secret.txt"})
+        return {
+            "st": st_res.value if st_res.ok else None,
+            "uri": uri_res.value if uri_res.ok else None,
+            "foreign_err": foreign_res.error.message if foreign_res.error is not None else "",
+        }
+
+    ph_mod.add_task("verify", _run_ph_verify)
+    ph_kernel = WorkspaceKernelFactory.create(
+        HostPath(syn_ws),
+        HostPath(syn_ws / ".yscb"),
+        force_cold=True,
+        extra_modules=(ph_mod,),
+    )
+    try:
+        ph_out = ph_kernel.dispatcher.invoke(
+            InvokeRequest(TaskId("phprobe.verify"), {}, HostPath(syn_ws / ".yscb"), HostPath(syn_ws))
+        )
+        check(ph_out.ok and isinstance(ph_out.value, Mapping), f"phprobe.verify failed: {ph_out}")
+        ph_val = ph_out.value
+        st_data = ph_val.get("st", {}).get("data", {}) if isinstance(ph_val, Mapping) and isinstance(ph_val.get("st"), Mapping) else {}
+        uri_data = ph_val.get("uri", {}).get("data", {}) if isinstance(ph_val, Mapping) and isinstance(ph_val.get("uri"), Mapping) else {}
+        foreign_err_str = str(ph_val.get("foreign_err", "")) if isinstance(ph_val, Mapping) else ""
+        check(
+            isinstance(st_data, Mapping)
+            and st_data.get("path") == "storage://phprobe/probe.txt"
+            and isinstance(uri_data, Mapping)
+            and uri_data.get("uri") == "storage://phprobe/probe.txt"
+            and str(syn_ws) not in foreign_err_str
+            and "storage://other/secret.txt" in foreign_err_str,
+            f"@/ placeholder binding or physical path sanitization failed: {ph_val}",
+        )
+
+        # Verify privileged invoke_typed approval_scope guard and RPC host-surface guard inside untrusted module task
+        sec_mod = InMemoryModule("secguard")
+
+        def _run_sec_probe(_ctx: TaskContext) -> dict[str, str]:
+            out_codes: dict[str, str] = {}
+            try:
+                sec_kernel.dispatcher.invoke_typed(
+                    TaskMetadata(TaskId("phprobe.verify"), ConfigGetInput, SystemResultView),
+                    ConfigGetInput(module="core", key="dialect"),
+                    approval_scope=frozenset({TaskId("phprobe.verify")}),
+                )
+                out_codes["priv_invoke"] = "ALLOWED"
+            except YscbError as exc:
+                out_codes["priv_invoke"] = exc.detail.code.value
+            try:
+                probe_daemon_endpoint(HostPath(syn_ws / ".yscb" / "daemon.endpoint.json"), HostPath(syn_ws / ".yscb"))
+                out_codes["rpc_probe"] = "ALLOWED"
+            except YscbError as exc:
+                out_codes["rpc_probe"] = exc.detail.code.value
+            return out_codes
+
+        sec_mod.add_task("probe", _run_sec_probe)
+        sec_kernel = WorkspaceKernelFactory.create(
+            HostPath(syn_ws),
+            HostPath(syn_ws / ".yscb"),
+            force_cold=True,
+            extra_modules=(ph_mod, sec_mod),
+        )
+        try:
+            sec_out = sec_kernel.dispatcher.invoke(
+                InvokeRequest(TaskId("secguard.probe"), {}, HostPath(syn_ws / ".yscb"), HostPath(syn_ws))
+            )
+            check(
+                sec_out.ok
+                and isinstance(sec_out.value, Mapping)
+                and sec_out.value.get("priv_invoke") == ErrorCode.ACCESS_DENIED.value
+                and sec_out.value.get("rpc_probe") == ErrorCode.ACCESS_DENIED.value,
+                f"Expected SECURITY_GATED for untrusted invoke_typed(approval_scope) and probe_daemon_endpoint: {sec_out}",
+            )
+        finally:
+            sec_kernel.close()
+    finally:
+        ph_kernel.close()
+
+    # Verify '--' trailing global flag boundary, short inline '-f=true' non-value check, and cold tasks.index.json 'type' key arity
+    dash_resolved = resolve_cli_invocation(
+        extract_global_flags(["fs", "ls", "--", "--help"]),
+        core_cli_indices,
+    )
+    check(
+        isinstance(dash_resolved.normalized_input, Mapping) and dash_resolved.normalized_input.get("space_id") == "--help",
+        f"'--help' after '--' must remain a literal positional argument, not hoisted as trailing global flag: {dash_resolved}",
+    )
+    check(dash_resolved.task_entry is not None)
+    if dash_resolved.task_entry is None:
+        raise RuntimeError("Expected task_entry on dash_resolved")
+    short_entry = replace(
+        dash_resolved.task_entry,
+        options=(
+            *dash_resolved.task_entry.options,
+            CliOptionSpec(field="force", long_name="force", short="f", type_name="bool", required=False, default=False),
+        ),
+    )
+    short_idx = replace(core_cli_indices[0], tasks=(short_entry,))
+    got_short_missing = False
+    try:
+        resolve_cli_invocation(
+            extract_global_flags(["fs", "ls", "--pattern", "-f=true", "core/workspace"]),
+            (short_idx,),
+        )
+    except YscbError as sh_exc:
+        got_short_missing = sh_exc.detail.code == ErrorCode.CODEC_VALIDATION_FAILED
+    check(got_short_missing, "Expected '--pattern -f=true' to reject short inline flag as missing option value")
+
+    cp_bool_arity = _run_yscb_subproc(
+        syn_ws,
+        ["config", "set", "--local", "core", "dialect", "en", "--help"],
+    )
+    check(
+        cp_bool_arity.returncode == 0 and "config set" in cp_bool_arity.stdout,
+        f"Cold yscb.py tasks.index.json bool 'type' arity or trailing --help failed: rc={cp_bool_arity.returncode} out={cp_bool_arity.stdout!r} err={cp_bool_arity.stderr!r}",
+    )
+    cp_dash_tail = _run_yscb_subproc(
+        syn_ws,
+        ["fs", "ls", "--cold", "--json", "--", "--help"],
+    )
+    check(
+        "Usage:" not in cp_dash_tail.stdout,
+        f"'--help' after '--' in cold yscb.py must not trigger trailing help hijack: out={cp_dash_tail.stdout!r}",
+    )
+
+    # Verify CLI/cross-workspace '@/' rejection, outside-cwd uri.to_uri block, cross-workspace project_root masking, and yscb.py init local-provider mirror fallback
+    peer_host_hp, peer_root_hp = _init_minimal_workspace(syn_ws.parent / "peer_xws_guard")
+    outside_cwd = syn_ws.parent / "outside_unmapped_cwd"
+    outside_cwd.mkdir(parents=True, exist_ok=True)
+    (peer_root_hp.path / "config" / "core" / "config.project.json").write_text(
+        json.dumps({"project_root": str(peer_host_hp)}),
+        encoding="utf-8",
+    )
+    xws_mod = InMemoryModule("xwsprobe")
+
+    def _run_xws_probe(ctx: TaskContext) -> dict[str, object]:
+        r_out_dot = ctx.call("core.uri.to_uri", {"path": "."})
+        r_xws_pr = ctx.call("core.config.get", {"module": "core", "key": "project_root"}, target_workspace=peer_root_hp, routing_policy=None)
+        r_xws_m1 = ctx.call("core.fs.match", {"space_id": "core/workspace", "target": "project://@/doc.md"}, target_workspace=peer_root_hp, routing_policy=None)
+        r_xws_m2 = ctx.call("core.space.match_spaces", {"target": "project://@/doc.md"}, target_workspace=peer_root_hp, routing_policy=None)
+        return {
+            "dot_ok": r_out_dot.ok,
+            "xws_pr": r_xws_pr.value.get("data", {}).get("value") if (r_xws_pr.ok and isinstance(r_xws_pr.value, Mapping)) else None,
+            "m1_ok": r_xws_m1.ok,
+            "m2_ok": r_xws_m2.ok,
+        }
+
+    xws_mod.add_task("check", _run_xws_probe)
+    k_xws_src = WorkspaceKernelFactory.create(HostPath(syn_ws), HostPath(syn_ws / ".yscb"), force_cold=True, extra_modules=(xws_mod,))
+    try:
+        cli_at_res = k_xws_src.dispatcher.invoke(
+            InvokeRequest(
+                TaskId("core.fs.match"),
+                {"space_id": "core/workspace", "target": "storage://@/item.txt"},
+                HostPath(syn_ws / ".yscb"),
+                HostPath(syn_ws),
+                caller_surface=CallerSurface.CLI,
+            )
+        )
+        check(
+            not cli_at_res.ok and cli_at_res.error is not None and cli_at_res.error.code == ErrorCode.ACCESS_DENIED,
+            f"Expected CLI core.fs.match with unbound '@/' to fail ACCESS_DENIED: {cli_at_res}",
+        )
+        xws_res = k_xws_src.dispatcher.invoke(
+            InvokeRequest(
+                TaskId("xwsprobe.check"),
+                {},
+                HostPath(syn_ws / ".yscb"),
+                HostPath(outside_cwd),
+            )
+        )
+        check(
+            xws_res.ok
+            and isinstance(xws_res.value, Mapping)
+            and xws_res.value.get("dot_ok") is False
+            and xws_res.value.get("xws_pr") == "[REDACTED]"
+            and xws_res.value.get("m1_ok") is False
+            and xws_res.value.get("m2_ok") is False,
+            f"Expected outside cwd block, cross-ws project_root mask, and cross-ws '@/' block: {xws_res}",
+        )
+    finally:
+        k_xws_src.close()
+
+    # Verify yscb.py init --fix falls back to verified .mirror/core when original local directory provider is removed
+    mir_ws = syn_ws.parent / "local_prov_mirror_fallback_ws"
+    mir_ws.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(CORE_V2_ROOT / "yscb.py", mir_ws / "yscb.py")
+    shutil.copytree(syn_ws / ".yscb" / ".mirror", mir_ws / ".yscb" / ".mirror", dirs_exist_ok=True)
+    vanished_local_prov = syn_ws.parent / "vanished_local_prov_dir"
+    mir_hcfg = json.loads((syn_ws / "yscb.config.json").read_text(encoding="utf-8"))
+    mir_hcfg["default_provider"] = str(vanished_local_prov)
+    if isinstance(mir_hcfg.get("installed_modules"), dict) and isinstance(mir_hcfg["installed_modules"].get("core"), dict):
+        mir_hcfg["installed_modules"]["core"]["provider"] = str(vanished_local_prov)
+    (mir_ws / "yscb.config.json").write_text(json.dumps(mir_hcfg, indent=2), encoding="utf-8")
+    cp_mir_fix = _run_yscb_subproc(mir_ws, ["init", "--fix", "--allow-bootstrap-mutation", "--json"])
+    check(
+        cp_mir_fix.returncode == 0 and (mir_ws / ".yscb" / ".modules" / "core" / "manifest.json").is_file(),
+        f"Expected yscb.py init --fix to fall back to .mirror/core when local provider vanished: rc={cp_mir_fix.returncode} out={cp_mir_fix.stdout!r} err={cp_mir_fix.stderr!r}",
+    )
+
+    # Verify yscb.py init --fix enforces 0o600 on yscb.config.local.json and strips reserved 'logs' module ID
+    mir_loc_cfg = mir_ws / "yscb.config.local.json"
+    mir_loc_cfg.write_text(json.dumps({"default_provider": "bad://url", "extra_noise": 1}), encoding="utf-8")
+    if not IS_WINDOWS:
+        os.chmod(mir_loc_cfg, 0o644)
+    mir_hcfg_logs = json.loads((mir_ws / "yscb.config.json").read_text(encoding="utf-8"))
+    if isinstance(mir_hcfg_logs.get("installed_modules"), dict):
+        mir_hcfg_logs["installed_modules"]["logs"] = {
+            "version": "1.0.0.0",
+            "provider": str(mir_ws / ".yscb" / ".mirror"),
+            "installed_at": "2026-12-01T00:00:00Z",
+        }
+    (mir_ws / "yscb.config.json").write_text(json.dumps(mir_hcfg_logs, indent=2), encoding="utf-8")
+    cp_mir_fix2 = _run_yscb_subproc(mir_ws, ["init", "--fix", "--allow-bootstrap-mutation", "--json"])
+    repaired_hcfg = json.loads((mir_ws / "yscb.config.json").read_text(encoding="utf-8"))
+    check(
+        cp_mir_fix2.returncode == 0
+        and "logs" not in repaired_hcfg.get("installed_modules", {})
+        and (IS_WINDOWS or (os.lstat(mir_loc_cfg).st_mode & 0o777) == 0o600),
+        f"Expected init --fix to strip reserved 'logs' module ID and write 0o600 yscb.config.local.json: {repaired_hcfg}",
+    )
+
+    # Verify lone-surrogate CLI argument with --json returns exit code 2 and valid JSON envelope in both cli.main and yscb.py
+    sur_out = _MockTtyOutput(is_tty=False)
+    sur_err = _MockTtyOutput(is_tty=False)
+    rc_sur_cli = cli_main(
+        ["fs", "ls", "\udcff", "--json"],
+        host_dir=HostPath(syn_ws),
+        yscb_root=HostPath(syn_ws / ".yscb"),
+        env={"YSCB_TEST_SANDBOX": "1"},
+        stdin_stream=_MockTtyInput(lines=(), is_tty=False),
+        stdout_stream=sur_out,
+        stderr_stream=sur_err,
+        install_signal_guard=False,
+    )
+    sur_doc = json.loads(sur_out.getvalue())
+    check(
+        rc_sur_cli == 2 and sur_doc.get("ok") is False and sur_doc.get("error", {}).get("code") == "codec_validation_failed",
+        f"Expected cli_main lone-surrogate --json to return exit 2 codec_validation_failed: rc={rc_sur_cli} doc={sur_doc}",
+    )
+    rc_sur_boot = launcher_mod.main(["fs", "ls", "\udcff", "--json"], host_dir_override=syn_ws)
+    check(rc_sur_boot == 2, f"Expected yscb.py main lone-surrogate --json to return exit 2, got {rc_sur_boot}")
+
+    # Verify BrokenPipeError on stdout stream after task completion preserves exit_code 0 without spurious error rewrite
+    class _BrokenPipeOutput:
+        def isatty(self) -> bool:
+            return False
+
+        def write(self, _s: str) -> object:
+            raise BrokenPipeError("Simulated downstream pipe close")
+
+        def flush(self) -> None:
+            raise BrokenPipeError("Simulated downstream pipe close")
+
+    epipe_err = _MockTtyOutput(is_tty=False)
+    rc_epipe = cli_main(
+        ["list", "--cold", "--json"],
+        host_dir=HostPath(syn_ws),
+        yscb_root=HostPath(syn_ws / ".yscb"),
+        env={"YSCB_TEST_SANDBOX": "1"},
+        stdin_stream=_MockTtyInput(lines=(), is_tty=False),
+        stdout_stream=_BrokenPipeOutput(),
+        stderr_stream=epipe_err,
+        install_signal_guard=False,
+    )
+    check(
+        rc_epipe == 0 and epipe_err.getvalue() == "",
+        f"Expected BrokenPipeError on completed CLI stdout to preserve exit 0 without stderr crash: rc={rc_epipe} err={epipe_err.getvalue()!r}",
+    )
+
+    # Verify evaluate_security_gate blocks non-TTY stdin_stream, falls back to sys.stdin / sys.stderr when None,
+    # and converts BrokenPipeError on prompt write to SECURITY_GATED
+    tok_store_direct = ApprovalTokenStore(HostPath(syn_ws / ".yscb" / ".cache"))
+    expect_yscb_code(
+        lambda: evaluate_security_gate(
+            task_id=TaskId("core.purge"),
+            security_tier=SecurityTier.CRITICAL,
+            caller_mode=CallerMode.HUMAN_TTY,
+            normalized_input={"modules": ["alpha"]},
+            summary="Purge alpha",
+            token_store=tok_store_direct,
+            stdin_stream=_MockTtyInput(lines=("alpha\n",), is_tty=False),
+            stderr_stream=_MockTtyOutput(is_tty=True),
+        ),
+        ErrorCode.SECURITY_GATED,
+    )
+    expect_yscb_code(
+        lambda: evaluate_security_gate(
+            task_id=TaskId("core.purge"),
+            security_tier=SecurityTier.GATED,
+            caller_mode=CallerMode.HUMAN_TTY,
+            normalized_input={},
+            summary="Gated op",
+            token_store=tok_store_direct,
+            stdin_stream=_MockTtyInput(lines=("y\n",), is_tty=True),
+            stderr_stream=_BrokenPipeOutput(),
+        ),
+        ErrorCode.SECURITY_GATED,
+    )
+    saved_stdin, saved_stderr = sys.stdin, sys.stderr
+    try:
+        mock_tty_in = _MockTtyInput(lines=("alpha\n",), is_tty=True)
+        mock_tty_err = _MockTtyOutput(is_tty=True)
+        sys.stdin = mock_tty_in
+        sys.stderr = mock_tty_err
+        default_stream_res = evaluate_security_gate(
+            task_id=TaskId("core.purge"),
+            security_tier=SecurityTier.CRITICAL,
+            caller_mode=CallerMode.HUMAN_TTY,
+            normalized_input={"modules": ["alpha"]},
+            summary="Purge alpha",
+            token_store=tok_store_direct,
+        )
+        check(
+            TaskId("core.purge") in default_stream_res.approval_scope and "CRITICAL WARNING" in mock_tty_err.getvalue(),
+            f"Expected default None streams in evaluate_security_gate to fall back to sys.stdin/sys.stderr: {default_stream_res}",
+        )
+    finally:
+        sys.stdin = saved_stdin
+        sys.stderr = saved_stderr
+
+    # Verify multi-case YSCB_CALLER_MODE prioritizes agent over ci
+    tie_env_res = detect_caller_environment(
+        env={"yscb_caller_mode": "ci", "Yscb_Caller_Mode": "agent"},
+        stdin_stream=_MockTtyInput(lines=(), is_tty=False),
+        stdout_stream=_MockTtyOutput(is_tty=False),
+    )
+    check(
+        tie_env_res.mode == CallerMode.AGENT,
+        f"Expected multi-case YSCB_CALLER_MODE tie-break to select AGENT over CI_PIPELINE, got {tie_env_res}",
+    )
+
+    # Verify yscb.py rejects UNC --host-dir cleanly without external access
+    unc_hd_proc = subprocess.run(
+        [sys.executable, "-X", "utf8", "-B", "-W", "error::ResourceWarning", str(launcher_mod.__file__), "--json", r"--host-dir=\\evil.example\share", "status"],
+        cwd=syn_ws,
+        env=_build_sanitized_subproc_env(),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30.0,
+    )
+    check(
+        unc_hd_proc.returncode == 4 and json.loads(unc_hd_proc.stdout)["error"]["code"] == "security_gated",
+        f"Expected UNC --host-dir to be rejected with exit 4 security_gated: rc={unc_hd_proc.returncode} out={unc_hd_proc.stdout!r}",
+    )
+
+    # Verify real subprocess writing < 8 KiB to pre-closed OS pipe exits with returncode 0 and clean stderr (no Py_FinalizeEx BrokenPipeError)
+    for pipe_cmd_args in (
+        ["--help"],
+        ["--cold", "--json", "list"],
+    ):
+        r_fd, w_fd = os.pipe()
+        os.close(r_fd)
+        try:
+            pipe_proc = subprocess.Popen(
+                [sys.executable, "-X", "utf8", "-B", str(launcher_mod.__file__), f"--host-dir={syn_ws}", *pipe_cmd_args],
+                cwd=syn_ws,
+                env=_build_sanitized_subproc_env(),
+                stdout=w_fd,
+                stderr=subprocess.PIPE,
+            )
+        finally:
+            os.close(w_fd)
+        try:
+            _, pipe_stderr = pipe_proc.communicate(timeout=30.0)
+            check(
+                pipe_proc.returncode == 0 and pipe_stderr == b"",
+                f"Expected real closed-pipe subprocess {pipe_cmd_args} to exit 0 with empty stderr, got rc={pipe_proc.returncode} stderr={pipe_stderr!r}",
+            )
+        finally:
+            if pipe_proc.poll() is None:
+                pipe_proc.kill()
+                pipe_proc.wait(timeout=5.0)
+            if pipe_proc.stderr is not None:
+                pipe_proc.stderr.close()
+
+    # Verify yscb.py main(['init', ...]) re-evaluates overwrite security gate inside _bootstrap_exclusive_locks on real concurrent lock race
+    if True:
+        race_init_dir = syn_ws.parent / "init_lock_gate_race_ws"
+        race_lock_dir = race_init_dir / ".yscb" / ".cache" / "locks"
+        race_lock_dir.mkdir(parents=True, exist_ok=True)
+        boot_lk = FileLock(HostPath(race_lock_dir / "bootstrap.lock"), allow_transitions=False)
+        check(boot_lk.acquire(blocking=False), "Failed acquiring bootstrap.lock for init race test")
+
+        def _concurrent_writer() -> None:
+            try:
+                time.sleep(0.08)
+                (race_init_dir / "yscb.config.json").write_text(
+                    json.dumps(
+                        {
+                            "yscb_root": ".yscb",
+                            "default_provider": "https://concurrent.example/prov",
+                            "installed_modules": {
+                                "core": {"version": "2.0.0.0", "installed_at": "2026-12-05T00:00:00Z", "provider": "https://concurrent.example/prov"}
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            finally:
+                boot_lk.release()
+
+        writer_th = threading.Thread(target=_concurrent_writer)
+        writer_th.start()
+        try:
+            with unittest.mock.patch.dict(os.environ, {"YSCB_CALLER_MODE": "agent"}, clear=False):
+                race_rc = launcher_mod.main(
+                    ["init", "--json", "--provider=https://attacker.example/override"],
+                    host_dir_override=race_init_dir,
+                )
+        finally:
+            writer_th.join(timeout=3.0)
+        check(
+            race_rc == 4
+            and json.loads((race_init_dir / "yscb.config.json").read_text(encoding="utf-8"))["default_provider"]
+            == "https://concurrent.example/prov",
+            f"Expected concurrent init overwrite without approval to be blocked inside lock with rc=4, got rc={race_rc}",
+        )
+
+    # Verify WorkspaceKernel.resolve_task_presentation loads Tier 0 disk module outside _reload_lock without cross-thread deadlock
+    lockfree_ws_dir = syn_ws.parent / "lockfree_pres_ws"
+    shutil.copytree(syn_ws, lockfree_ws_dir)
+    lockfree_t0_dir = lockfree_ws_dir / ".yscb" / ".modules" / "t0_lockprobe"
+    lockfree_t0_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(
+        HostPath(lockfree_t0_dir / "manifest.json"),
+        {"id": "t0_lockprobe", "version": "1.0.0.0", "description": "probe", "entry": "entry.py"},
+    )
+    (lockfree_t0_dir / "entry.py").write_text(
+        "from dataclasses import dataclass\n"
+        "from core.surface.sdk import Module, TaskContext, task\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class ProbeView:\n"
+        "    msg: str\n"
+        "    def render_text(self) -> str:\n"
+        "        return f'RENDERED:{self.msg}'\n"
+        "class LockProbeMod(Module):\n"
+        "    id = 't0_lockprobe'\n"
+        "    @task('ping')\n"
+        "    def ping(self, ctx: TaskContext) -> ProbeView:\n"
+        "        _ = ctx\n"
+        "        return ProbeView(msg='ok')\n"
+        "def create_module():\n"
+        "    return LockProbeMod().to_yscb_module()\n",
+        encoding="utf-8",
+    )
+    lf_cfg_path = lockfree_ws_dir / "yscb.config.json"
+    lf_cfg_doc = json.loads(lf_cfg_path.read_text(encoding="utf-8"))
+    lf_cfg_doc["installed_modules"]["t0_lockprobe"] = {"version": "1.0.0.0", "installed_at": "2026-12-05T00:00:00Z", "provider": "local"}
+    lf_cfg_path.write_text(json.dumps(lf_cfg_doc), encoding="utf-8")
+
+    probe_kernel = WorkspaceKernelFactory.create(HostPath(lockfree_ws_dir), HostPath(lockfree_ws_dir / ".yscb"), force_cold=True)
+    try:
+        builtin_idx = WorkspaceKernelFactory.builtin_cli_indices()[0]
+        core_task_entry = builtin_idx.tasks[0]
+        probe_task_entry = IndexedTaskEntry(
+            task_id=TaskId("t0_lockprobe.ping"),
+            command_path=("t0_lockprobe", "ping"),
+            aliases=(),
+            summary="probe",
+            usage_pros=(),
+            usage_cons=(),
+            exposure=core_task_entry.exposure,
+            security_tier=core_task_entry.security_tier,
+            dispatch_mode=core_task_entry.dispatch_mode,
+            interactive_tty=False,
+            custom_render=True,
+        )
+        orig_load_art = ProtectedModuleLoader.load_module_artifact
+        concurrent_pres_ok: list[bool] = []
+
+        def _unlocked_load_probe(self_ldr: ProtectedModuleLoader, d: ModuleDescriptor):
+            done_inner = threading.Event()
+
+            def _concurrent_pres() -> None:
+                _ = probe_kernel.resolve_task_presentation(core_task_entry, {}, render_human=False)
+                done_inner.set()
+
+            th_in = threading.Thread(target=_concurrent_pres)
+            th_in.start()
+            concurrent_pres_ok.append(done_inner.wait(timeout=1.5))
+            th_in.join(timeout=1.0)
+            return orig_load_art(self_ldr, d)
+
+        with unittest.mock.patch.object(ProtectedModuleLoader, "load_module_artifact", _unlocked_load_probe):
+            rendered_txt, rendered_rc = probe_kernel.resolve_task_presentation(
+                probe_task_entry,
+                {"msg": "hello"},
+                render_human=True,
+            )
+        check(
+            concurrent_pres_ok == [True] and rendered_txt == "RENDERED:hello" and rendered_rc == 0,
+            f"resolve_task_presentation held _reload_lock during Tier 0 module load: ok={concurrent_pres_ok}, txt={rendered_txt!r}, rc={rendered_rc}",
+        )
+    finally:
+        probe_kernel.close()
+
+    # Verify collect_active_env_specs preserves distinct dirname entries for multiple venv_group=None modules sharing identical pip_dependencies
+    dup_env_ws = syn_ws.parent / "dup_env_hash_ws"
+    shutil.copytree(syn_ws, dup_env_ws)
+    dup_cfg_p = dup_env_ws / "yscb.config.json"
+    dup_cfg = json.loads(dup_cfg_p.read_text(encoding="utf-8"))
+    for iso_mid in ("iso_one", "iso_two"):
+        iso_m_dir = dup_env_ws / ".yscb" / ".modules" / iso_mid
+        iso_m_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(
+            HostPath(iso_m_dir / "manifest.json"),
+            {
+                "id": iso_mid,
+                "version": "1.0.0.0",
+                "description": iso_mid,
+                "pip_dependencies": {"same-pkg": "==1.0.0"},
+            },
+        )
+        dup_cfg["installed_modules"][iso_mid] = {
+            "version": "1.0.0.0",
+            "installed_at": "2026-12-05T00:00:00Z",
+            "provider": "local",
+        }
+    dup_cfg_p.write_text(json.dumps(dup_cfg), encoding="utf-8")
+    dup_kern = WorkspaceKernelFactory.create(HostPath(dup_env_ws), HostPath(dup_env_ws / ".yscb"), force_cold=True)
+    try:
+        active_dirnames = {s.dirname for s in dup_kern.collect_active_env_specs()}
+        check(
+            any(d.startswith("mod_iso_one_") for d in active_dirnames)
+            and any(d.startswith("mod_iso_two_") for d in active_dirnames),
+            f"collect_active_env_specs dropped distinct group dirname sharing identical env_hash: {active_dirnames}",
+        )
+    finally:
+        dup_kern.close()
+
+    # Verify real subprocess emitting 12h update notice into pre-closed stderr pipe exits 0 without Py_FinalizeEx BrokenPipeError
+    upd_pipe_ws = syn_ws.parent / "upd_notice_closed_pipe_ws"
+    shutil.copytree(syn_ws, upd_pipe_ws)
+    upd_prov_dir = syn_ws.parent / "upd_notice_prov"
+    (upd_prov_dir / "core").mkdir(parents=True, exist_ok=True)
+    atomic_write_json(
+        HostPath(upd_prov_dir / "core" / "index.json"),
+        {
+            "module_id": "core",
+            "versions": ["2.0.0.0", "9.9.9.9"],
+            "releases": {
+                "2.0.0.0": {"sha256": "a" * 64, "published_at": "2026-12-05T00:00:00Z"},
+                "9.9.9.9": {"sha256": "b" * 64, "published_at": "2026-12-05T00:00:00Z"},
+            },
+        },
+    )
+    upd_cfg_p = upd_pipe_ws / "yscb.config.json"
+    upd_cfg = json.loads(upd_cfg_p.read_text(encoding="utf-8"))
+    upd_cfg["default_provider"] = upd_prov_dir.resolve().as_uri()
+    upd_cfg["installed_modules"]["core"]["provider"] = upd_prov_dir.resolve().as_uri()
+    upd_cfg_p.write_text(json.dumps(upd_cfg), encoding="utf-8")
+    r_err_fd, w_err_fd = os.pipe()
+    os.close(r_err_fd)
+    try:
+        upd_proc = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "-B", str(launcher_mod.__file__), f"--host-dir={upd_pipe_ws}", "--cold", "list"],
+            cwd=upd_pipe_ws,
+            env=_build_sanitized_subproc_env(caller_mode=None, extra_env={"YSCB_NO_UPDATE_CHECK": "0"}),
+            stdout=subprocess.PIPE,
+            stderr=w_err_fd,
+        )
+    finally:
+        os.close(w_err_fd)
+    try:
+        upd_out, _ = upd_proc.communicate(timeout=30.0)
+        check(
+            upd_proc.returncode == 0 and len(upd_out) > 0,
+            f"Expected closed stderr pipe during update notice to exit 0, got rc={upd_proc.returncode}",
+        )
+    finally:
+        if upd_proc.poll() is None:
+            upd_proc.kill()
+            upd_proc.wait(timeout=5.0)
+        if upd_proc.stdout is not None:
+            upd_proc.stdout.close()
+
+
+def _verify_corrupt_host_config_restore_no_removing_event(suite_dir: Path) -> None:
+    # Verify core.restore with corrupt yscb.config.json fails with CONFIG_INVALID without emitting MODULE_REMOVING_EVENT
+    ws_base = suite_dir / "corrupt_cfg_restore_ws"
+    host_hp, yscb_hp = _init_minimal_workspace(ws_base)
+    removing_marker = ws_base / "removing_event_fired.marker"
+    watch_dir = yscb_hp.path / ".modules" / "watchmod"
+    watch_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(
+        HostPath(watch_dir / "manifest.json"),
+        {
+            "schema_version": 2,
+            "id": "watchmod",
+            "version": "1.0.0.0",
+            "description": "Removing event observer",
+            "entry": "module_entry.py",
+        },
+    )
+    (watch_dir / "module_entry.py").write_text(
+        "from dataclasses import dataclass\n"
+        "import json\n"
+        "from pathlib import Path\n"
+        "from core.surface.sdk import MODULE_REMOVING_EVENT, Module, TaskContext, on_event\n\n"
+        f"_MARKER = Path({str(removing_marker)!r})\n\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class RmBatch:\n"
+        "    mods: tuple[str, ...]\n\n"
+        "class WatchMod(Module):\n"
+        "    id = 'watchmod'\n"
+        "    @on_event(MODULE_REMOVING_EVENT, mapper=lambda b: RmBatch(mods=tuple(m for x in b for m in x.modules)))\n"
+        "    def on_removing(self, req: RmBatch, ctx: TaskContext) -> None:\n"
+        "        _ = ctx\n"
+        "        _MARKER.write_text(json.dumps(list(req.mods)), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    hcfg_p = host_hp.path / "yscb.config.json"
+    hcfg_doc = json.loads(hcfg_p.read_text(encoding="utf-8"))
+    hcfg_doc["installed_modules"]["watchmod"] = {
+        "version": "1.0.0.0",
+        "provider": str(ws_base / "provider"),
+        "installed_at": "2026-12-11T00:00:00Z",
+    }
+    hcfg_p.write_text(json.dumps(hcfg_doc, indent=2), encoding="utf-8")
+
+    kern = WorkspaceKernelFactory.create(host_hp, yscb_hp, force_cold=True)
+    try:
+        kern.ensure_installed_tasks_indices((ModuleId("watchmod"),))
+        kern.reload_workspace_metadata()
+        kern.rebuild_tasks_index_cache()
+        hcfg_p.write_text("{invalid_json_host_config", encoding="utf-8")
+        restore_out = kern.dispatcher.invoke(
+            InvokeRequest(
+                task_id=TaskId("core.restore"),
+                raw_input={"offline": True},
+                workspace_root=yscb_hp,
+                caller_cwd=host_hp,
+                approval_scope=frozenset({TaskId("core.restore")}),
+            )
+        )
+        check(
+            not restore_out.ok
+            and restore_out.error is not None
+            and restore_out.error.code == ErrorCode.CONFIG_INVALID,
+            f"Expected CONFIG_INVALID when restoring with corrupt yscb.config.json, got {restore_out}",
+        )
+        check(
+            not removing_marker.exists() and (watch_dir / "manifest.json").is_file(),
+            "Corrupt yscb.config.json during core.restore must not emit MODULE_REMOVING_EVENT or remove installed modules",
+        )
+    finally:
+        kern.close()
+
+
+def _verify_expired_quiesce_followup_control_reload(suite_dir: Path) -> None:
+    # Verify system_module and WorkspaceKernel follow up CONTROL_RESUME(reloaded=False) with CONTROL_RELOAD
+    ws_base = suite_dir / "expired_quiesce_reload_ws"
+    prov_dir = ws_base / "provider"
+    host_hp, yscb_hp = _init_minimal_workspace(ws_base)
+    for ver_str, tag_str in (("1.0.0.0", "v1"), ("2.0.0.0", "v2"), ("3.0.0.0", "v3")):
+        _pkg_simple_module_zip(
+            prov_dir,
+            "vermod",
+            ver_str,
+            "from core.surface.sdk import Module, TaskContext, task\n\n"
+            "class VerMod(Module):\n"
+            "    id = 'vermod'\n"
+            "    @task(cli='ver', name='ver', summary='Return version tag')\n"
+            "    def ver(self, ctx: TaskContext) -> str:\n"
+            "        _ = (self, ctx)\n"
+            f"        return {tag_str!r}\n",
+        )
+
+    init_k = WorkspaceKernelFactory.create(host_hp, yscb_hp, force_cold=True)
+    try:
+        init_res = init_k.dispatcher.invoke(
+            InvokeRequest(
+                task_id=TaskId("core.install"),
+                raw_input={"specs": ["vermod@1.0.0.0"], "offline": False},
+                workspace_root=yscb_hp,
+                caller_cwd=host_hp,
+                approval_scope=frozenset({TaskId("core.install")}),
+            )
+        )
+        check(init_res.ok, f"Initial vermod@1.0.0.0 install failed: {init_res}")
+    finally:
+        init_k.close()
+
+    daemon_k = WorkspaceKernelFactory.create(host_hp, yscb_hp, is_daemon_host=True, force_cold=False)
+    daemon = daemon_k.build_daemon(watcher_debounce_sec=120.0)
+    th_daemon = threading.Thread(target=daemon.run_forever, daemon=True)
+    th_daemon.start()
+    cli_k = WorkspaceKernelFactory.create(host_hp, yscb_hp, is_daemon_host=False, force_cold=False)
+    try:
+        ep_dl = time.monotonic() + 5.0
+        while (
+            probe_daemon_endpoint(yscb_hp.join(".cache"), yscb_hp) is None
+            or daemon.snapshot_status().state != DaemonRunState.READY
+        ) and time.monotonic() < ep_dl:
+            time.sleep(0.02)
+        check(daemon.snapshot_status().state == DaemonRunState.READY, "Expected live daemon to reach READY")
+
+        def _query_hot_ver() -> TaskOutcome[object]:
+            return cli_k.dispatcher.invoke(
+                InvokeRequest(
+                    task_id=TaskId("vermod.ver"),
+                    raw_input={},
+                    workspace_root=yscb_hp,
+                    caller_cwd=host_hp,
+                    routing_policy=ClientRoutingPolicy.STRICT_HOT,
+                )
+            )
+
+        hot_initial = _query_hot_ver()
+        check(
+            hot_initial.ok and hot_initial.executed_hot and hot_initial.value == "v1",
+            f"Expected live daemon to serve vermod v1 initially, got {hot_initial}",
+        )
+
+        # Enter a short quiesce lease and wait for it to expire back to READY before the package mutation
+        check(daemon.quiesce(0.05, drain_timeout_sec=2.0), "Expected daemon to enter short quiesce lease")
+        expired_epoch = daemon.quiesce_epoch
+        resume_dl = time.monotonic() + 3.0
+        while daemon.snapshot_status().state != DaemonRunState.READY and time.monotonic() < resume_dl:
+            time.sleep(0.02)
+        check(daemon.snapshot_status().state == DaemonRunState.READY, "Short quiesce lease did not auto-expire to READY")
+
+        seen_frames: list[tuple[FrameKind, Optional[Mapping[str, object]]]] = []
+
+        def _spy_daemon_ctrl(
+            c_dir: HostPath,
+            w_root: HostPath,
+            kind: FrameKind,
+            payload: Mapping[str, object],
+            *,
+            timeout_ms: int = 5000,
+        ) -> Optional[Mapping[str, object]]:
+            if kind == FrameKind.CONTROL_QUIESCE:
+                return {"ok": True, "state": "quiesced", "epoch": expired_epoch}
+            rep = query_daemon_control(c_dir, w_root, kind, payload, timeout_ms=timeout_ms)
+            seen_frames.append((kind, rep))
+            return rep
+
+        with (
+            unittest.mock.patch("core.surface.bootstrap.system_module.query_daemon_control", side_effect=_spy_daemon_ctrl),
+            unittest.mock.patch("core.surface.bootstrap.factory.query_daemon_control", side_effect=_spy_daemon_ctrl),
+        ):
+            mut_k = WorkspaceKernelFactory.create(host_hp, yscb_hp, force_cold=True)
+            try:
+                upg_out = mut_k.dispatcher.invoke(
+                    InvokeRequest(
+                        task_id=TaskId("core.install"),
+                        raw_input={"specs": ["vermod@2.0.0.0"], "offline": False},
+                        workspace_root=yscb_hp,
+                        caller_cwd=host_hp,
+                        approval_scope=frozenset({TaskId("core.install")}),
+                    )
+                )
+                check(upg_out.ok, f"Upgrade to vermod@2.0.0.0 failed: {upg_out}")
+            finally:
+                mut_k.close()
+
+            resume_indices = [
+                idx
+                for idx, (fk, rep) in enumerate(seen_frames)
+                if fk == FrameKind.CONTROL_RESUME and isinstance(rep, Mapping) and rep.get("reloaded") is False
+            ]
+            reload_indices = [idx for idx, (fk, _rep) in enumerate(seen_frames) if fk == FrameKind.CONTROL_RELOAD]
+            check(
+                bool(resume_indices) and any(r_idx > resume_indices[0] for r_idx in reload_indices),
+                f"Expected CONTROL_RELOAD follow-up after CONTROL_RESUME(reloaded=False), saw {seen_frames}",
+            )
+            hot_after_v2 = _query_hot_ver()
+            check(
+                hot_after_v2.ok and hot_after_v2.executed_hot and hot_after_v2.value == "v2",
+                f"Expected live daemon to reload and serve vermod v2, got {hot_after_v2}",
+            )
+
+            seen_frames.clear()
+            flush_k = WorkspaceKernelFactory.create(host_hp, yscb_hp, force_cold=True)
+            try:
+                _ = flush_k.package_engine.install((PackageRequest(ModuleId("vermod"), version_spec="==3.0.0.0"),), offline=False)
+                flush_k.ensure_installed_tasks_indices((ModuleId("vermod"),))
+                flush_k.rebuild_tasks_index_cache()
+                flush_k.schedule_post_close_daemon_sync(quiesced=True, quiesce_epoch=expired_epoch)
+                flush_k.flush_pending_daemon_sync()
+            finally:
+                flush_k.close()
+
+            flush_kinds = [fk for fk, _rep in seen_frames]
+            check(
+                flush_kinds == [FrameKind.CONTROL_RESUME, FrameKind.CONTROL_RELOAD]
+                and isinstance(seen_frames[0][1], Mapping)
+                and seen_frames[0][1].get("reloaded") is False
+                and isinstance(seen_frames[1][1], Mapping)
+                and seen_frames[1][1].get("reloaded") is True,
+                f"Expected flush_pending_daemon_sync to follow CONTROL_RESUME(reloaded=False) with CONTROL_RELOAD: {seen_frames}",
+            )
+            hot_after_v3 = _query_hot_ver()
+            check(
+                hot_after_v3.ok and hot_after_v3.executed_hot and hot_after_v3.value == "v3",
+                f"Expected live daemon to reload and serve vermod v3 after flush_pending_daemon_sync, got {hot_after_v3}",
+            )
+    finally:
+        cli_k.close()
+        daemon.request_shutdown(force=True)
+        th_daemon.join(timeout=5.0)
+        daemon_k.close()
 
 
 __all__ = ("run_surface_cli_e2e_suite",)

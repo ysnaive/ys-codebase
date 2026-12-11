@@ -47,6 +47,10 @@
 - **`core.watcher`（`INTERNAL_TRIGGER`）**：收到 `WorkspaceDaemon` 傳入之 `dirty_paths` 或 `startup_catchup=True` $\to$ 呼叫 `SpaceScanner.patch_paths()`（或 `scan()`） $\to$ 若 `batch.has_changes` 則發射 `core.space_updated` 事件（`UNORDERED`），由 `ast` / `knowledge-db` 訂閱追平。
 - **`core.config.on_changed`（`INTERNAL_TRIGGER`）**：組態或模組變更時依序重載 `ConfigStore` $\to$ `ContributesAggregator` $\to$ `UriMountTable` $\to$ `SpaceRegistry` $\to$ 回綁 `ReadonlyPolicy` 匹配器與 `GitignoreMaterializer.sync()` $\to$ 同步更新 `LocaleCatalog`。
 
+### 1.3 CLI 延遲建核與熱 RPC 快速路徑（`_LazyCliKernelSession.try_fast_hot_invoke`）
+- `WorkspaceKernelFactory.open_cli_session(...)` 回傳實作 `CliKernelSession` 協定的私有延遲會期 `_LazyCliKernelSession`，於純查詢、零匯入說明、前景快速探測啟動與直連線上 Daemon 的熱呼叫路徑下延後建立完整 `WorkspaceKernel`，消除不必要之冷啟動成本。
+- `_LazyCliKernelSession.try_fast_hot_invoke(...)` 為熱 RPC 快速路徑（`TODO-34`）：在確認會期未關閉、`force_cold=False`、尚未建核、屬同工作區頂層非事件鏈／非巢狀／非 `core.daemon.start` 呼叫、`.cache/daemon/endpoint.json` 存在且未啟用需宿主自行擁有的 `FlightLogRouter` 後，經 `WorkspaceTasksIndexCache` 驗證目標任務非 `COLD_ONLY`、無自變異（`SelfMutationScope.NONE`）且非 `interactive_tty`，直接編碼 `DaemonRpcInvokeEnvelope` 並透過 `call_ephemeral_daemon_rpc` 派發至線上 Daemon（若已受理 `CALL_ACCEPTED` 後發生斷線，嚴格 fail-closed 回傳 `TRANSPORT_LOST`，絕不自動重跑）；任一前置條件不滿足或受理前探測失敗則回傳 `None`，無縫退回 `ensure_kernel()` 完整建核派發。
+
 ---
 
 ## 2. 內建系統管理 `Task` 清冊（`CoreSystemModule`）
@@ -183,6 +187,9 @@ class ConfigContributesTaskGroup(TaskGroup):
     def config_inspect(self, req: ConfigInspectInput, ctx: TaskContext) -> SystemResultView:
         ...
 
+    def schema_inspect(self, req: ConfigModuleOptInput, ctx: TaskContext) -> SystemResultView:
+        ...
+
     def config_set(self, req: ConfigSetInput, ctx: TaskContext) -> SystemResultView:
         ...
 
@@ -270,6 +277,9 @@ class CoreSystemModule(Module):
         ...
 
     def scan_space(self, req: SpaceScanInput, ctx: TaskContext) -> tuple[SpaceDiffBatch, ...]:
+        ...
+
+    def reset_space_cursor(self, req: SpaceResetCursorInput, ctx: TaskContext) -> int:
         ...
 
     def on_watcher_dirty(self, req: WatcherTriggerInput, ctx: TaskContext) -> None:
@@ -388,7 +398,7 @@ class FsSpacesInput:
 
 class ModuleProviderAdapter(ModuleProviderPort):
 
-    def __init__(self, *, yscb_root: HostPath, env_pool: ImmutableVenvPool, core_route_specs: Sequence[TaskRouteSpec], on_reload: Optional[Callable[[], None]]=None) -> None:
+    def __init__(self, *, yscb_root: HostPath, env_pool: ImmutableVenvPool, core_route_specs: Sequence[TaskRouteSpec], on_reload: Optional[Callable[[], None]]=None, host_dir: Optional[HostPath]=None) -> None:
         ...
 
     @property
@@ -547,6 +557,11 @@ class SpaceListInput:
 @dataclass(frozen=True, slots=True)
 class SpaceMatchSpacesInput:
     target: str
+
+@dataclass(frozen=True, slots=True)
+class SpaceResetCursorInput:
+    space_id: str
+    consumer: str
 
 @dataclass(frozen=True, slots=True)
 class SpaceResolveUriInput:
@@ -1036,6 +1051,7 @@ __all__: tuple[str, ...] = (
     "SpaceGitignoreTaskGroup",
     "SpaceListInput",
     "SpaceMatchSpacesInput",
+    "SpaceResetCursorInput",
     "SpaceResolveUriInput",
     "SpaceScanInput",
     "SpaceStatusInput",

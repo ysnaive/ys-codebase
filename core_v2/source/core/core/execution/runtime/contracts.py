@@ -1,4 +1,8 @@
-"""Strongly typed contracts, TaskMetadata, TaskRouteSpec, BoundTask, TaskContext, YscbModule, and Ports."""
+"""定義runtime強型別契約、Task/YscbModule基類、SpaceClient、子行程與Ports。
+職責邊界：負責路由不變量驗證、環境白名單淨化與編解碼呈現；不管排程、資源鎖或Daemon通訊。
+信任等級：raw_input、caller_env與子行程參數屬外部不可信（強制凍結與憑證遮罩）；HostPath與ScopedVfs屬已驗邊界。
+並發與I/O：DTO皆slots凍結；run_process以背景執行緒限量排空雙管並連動取消終止行程樹。
+"""
 
 from __future__ import annotations
 
@@ -16,6 +20,7 @@ from typing import (
     BinaryIO,
     Callable,
     Generic,
+    Iterator,
     Mapping,
     Optional,
     Protocol,
@@ -47,6 +52,7 @@ from core.foundation.primitives import (
     IS_WINDOWS,
     MAX_PARSE_JSON_DEPTH,
     PRIVATE_ENV_PREFIX,
+    PUBLIC_ENV_ALLOWLIST,
     PYTHON_LAUNCHER_HIJACK_ENV_KEYS,
     TOOLCHAIN_ENV_ALLOWLIST,
     TREE_ID_ENV_KEY,
@@ -104,8 +110,12 @@ _ALLOWED_ENV_EXACT: frozenset[str] = frozenset(
         "COLORTERM",
         "FORCE_COLOR",
         "NO_COLOR",
+        "HF_ENDPOINT",
+        "HF_HUB_OFFLINE",
     }
 )
+_URL_CRED_ENV_UPPER: frozenset[str] = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "HF_ENDPOINT", "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "UV_INDEX_URL", "NPM_CONFIG_REGISTRY"})
+_INLINE_ENV_URL_CRED_RE = re.compile(r"(?:^|(?<=[\s,;]))([a-zA-Z][a-zA-Z0-9+.-]*://|//)?[^/\s?#]+@")
 WORKER_AUTH_ENV_KEY: str = "_YSCB_WORKER_AUTH_TOKEN"
 LOCKS_SUBDIR: str = "locks"
 INSTALLER_LOCK_STEM: str = "installer"
@@ -124,26 +134,26 @@ SPACE_REGISTRY_CHANGED_EVENT_ID: EventId = EventId("core.space_registry_changed"
 
 @dataclass(frozen=True, slots=True)
 class Empty:
-    """Empty payload or output DTO for parameterless or void tasks and events."""
+    """無參Task與事件frozen空DTO"""
 
 
 @dataclass(frozen=True, slots=True)
 class ModuleLifecycleEventPayload:
-    """Event payload emitted on core.module_removing and core.module_installed."""
+    """模組安裝移除frozen載荷DTO"""
 
     modules: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class ConfigChangedEventPayload:
-    """Event payload emitted on core.config_changed."""
+    """組態變更frozen路徑DTO"""
 
     changed_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class SpaceUpdatedEventPayload:
-    """Event payload emitted on core.space_updated and core.space_registry_changed."""
+    """空間異動變更frozen DTO"""
 
     spaces: tuple[str, ...] = ()
 
@@ -187,6 +197,7 @@ WORKSPACE_RELOADED_EVENT: EventMetadata[Empty] = EventMetadata(
 
 
 def _contains_any_type_contract(tp: object) -> bool:
+    """入tp->遞迴查含Any->回bool"""
     if repr(tp) == "typing.Any":
         return True
     origin = get_origin(tp)
@@ -199,13 +210,14 @@ def _contains_any_type_contract(tp: object) -> bool:
 
 @dataclass(frozen=True, slots=True, init=False)
 class TaskRef(Generic[TIn, TOut]):
-    """Lightweight immutable typed cross-module task reference binding task_id, input_type, and output_type."""
+    """綁TaskId與非Any型別frozen參照"""
 
     task_id: TaskId
     input_type: type[TIn]
     output_type: type[TOut]
 
     def __init__(self, task_id: TaskId | str, input_type: type[TIn], output_type: type[TOut]) -> None:
+        """入tid與型別->驗非Any->凍結或拋錯"""
         tid = task_id if isinstance(task_id, TaskId) else TaskId(require_pure_str(task_id, "TaskRef.task_id", non_empty=True))
         for tp_val, label in ((input_type, "input_type"), (output_type, "output_type")):
             if tp_val is type(None) or _contains_any_type_contract(tp_val) or not is_valid_type_annotation(tp_val):
@@ -217,7 +229,7 @@ class TaskRef(Generic[TIn, TOut]):
 
 @dataclass(frozen=True, slots=True)
 class ProcessResult:
-    """Immutable captured outcome from TaskContext.run_process()."""
+    """封裝子行程返回碼與輸出frozen結果"""
 
     returncode: int
     stdout: str
@@ -229,6 +241,7 @@ class ProcessResult:
     stderr_bytes: bytes = b""
 
     def __post_init__(self) -> None:
+        """入欄位->驗純型別與耗時->過或拋錯"""
         require_pure_int(self.returncode, "ProcessResult.returncode", min_val=None, max_val=None)
         require_pure_str(self.stdout, "ProcessResult.stdout")
         require_pure_str(self.stderr, "ProcessResult.stderr")
@@ -245,26 +258,30 @@ class ProcessResult:
 
     @property
     def ok(self) -> bool:
-        """Return True iff the subprocess exited cleanly with returncode 0 and did not time out."""
+        """入self->驗未逾時且rc==0->回bool"""
         return (not self.timed_out) and self.returncode == 0
 
 
 @runtime_checkable
 class HumanRenderable(Protocol):
-    """Optional output protocol rendering human-readable CLI output without altering SDK return values."""
+    """自訂CLI文字之runtime Protocol"""
 
-    def render_text(self) -> str: ...
+    def render_text(self) -> str:
+        """入self->轉CLI可讀文字->回str"""
+        ...
 
 
 @runtime_checkable
 class ExitCodeProvider(Protocol):
-    """Optional output protocol supplying semantic CLI process exit codes."""
+    """提供CLI結束碼runtime Protocol"""
 
-    def exit_code(self) -> int: ...
+    def exit_code(self) -> int:
+        """入self->算CLI結束碼->回int"""
+        ...
 
 
 def format_output(output: object) -> tuple[str, int]:
-    """Extract (rendered_text, exit_code) uniformly from any SDK task return object."""
+    """入output->轉文字與碼->回(str,int)"""
     code = (
         require_pure_int(output.exit_code(), "ExitCodeProvider.exit_code()", min_val=None, max_val=None)
         if isinstance(output, ExitCodeProvider)
@@ -307,13 +324,14 @@ def format_output(output: object) -> tuple[str, int]:
 
 @dataclass(frozen=True, slots=True)
 class EncodedStepOutput:
-    """Typed encoded task step output with optional in-process presentation text and semantic exit code."""
+    """單步JSON與CLI呈現frozen物件"""
 
     raw_output: JsonValue
     rendered_text: Optional[str] = None
     exit_code: Optional[int] = None
 
     def __post_init__(self) -> None:
+        """入欄位->驗str與int碼->過或拋錯"""
         if self.rendered_text is not None and type(self.rendered_text) is not str:
             raise ValueError("EncodedStepOutput.rendered_text must be str or None.")
         if self.exit_code is not None and type(self.exit_code) is not int:
@@ -321,11 +339,14 @@ class EncodedStepOutput:
 
 
 class YscbModuleConvertible(Protocol):
-    """Structural protocol for declarative Module instances convertible into runtime YscbModule."""
+    """宣告模組轉YscbModule之Protocol"""
 
-    def to_yscb_module(self) -> YscbModule: ...
+    def to_yscb_module(self) -> YscbModule:
+        """入self->建容器->回YscbModule"""
+        ...
 
-_ALLOWED_ENV_PREFIXES: tuple[str, ...] = ("LC_", "YSCB_")
+_ALLOWED_ENV_PREFIXES: tuple[str, ...] = ("LC_",)
+_ALLOWED_PUBLIC_YSCB_UPPER: frozenset[str] = PUBLIC_ENV_ALLOWLIST | frozenset({"YSCB_TRACE"})
 _FORBIDDEN_ENV_UPPER: frozenset[str] = frozenset(
     {
         WORKER_AUTH_ENV_KEY.upper(),
@@ -336,6 +357,7 @@ _FORBIDDEN_ENV_UPPER: frozenset[str] = frozenset(
 
 
 def _is_valid_env_str(val: str, *, forbid_eq: bool = False) -> bool:
+    """入val->驗無NUL等號UTF-8->回bool"""
     if "\x00" in val or (forbid_eq and "=" in val):
         return False
     try:
@@ -346,7 +368,7 @@ def _is_valid_env_str(val: str, *, forbid_eq: bool = False) -> bool:
 
 
 def sanitize_caller_env(raw_env: Mapping[str, str]) -> dict[str, str]:
-    """Filter transient caller environment variables against the explicit runtime allowlist and UTF-8/OS safety."""
+    """入raw_env->白名單遮憑證->回dict"""
     cleaned: dict[str, str] = {}
     seen_yscb_upper: dict[str, str] = {}
     for k, v in raw_env.items():
@@ -356,43 +378,49 @@ def sanitize_caller_env(raw_env: Mapping[str, str]) -> dict[str, str]:
         if (
             not k_up.startswith(PRIVATE_ENV_PREFIX)
             and k_up not in _FORBIDDEN_ENV_UPPER
-            and (k in _ALLOWED_ENV_EXACT or k.startswith(_ALLOWED_ENV_PREFIXES))
+            and (k in _ALLOWED_ENV_EXACT or k.startswith(_ALLOWED_ENV_PREFIXES) or k_up in _ALLOWED_PUBLIC_YSCB_UPPER)
             and _is_valid_env_str(k, forbid_eq=True)
             and _is_valid_env_str(v)
         ):
+            # Why: 消除跨平台大小寫撞名歧義，並搭配後續規則遮罩代理與套件庫URL憑證。
             if k_up.startswith("YSCB_"):
                 prev_k = seen_yscb_upper.get(k_up)
                 if prev_k is not None and prev_k != k:
                     cleaned.pop(prev_k, None)
                 seen_yscb_upper[k_up] = k
-            cleaned[k] = v
+            cleaned[k] = _INLINE_ENV_URL_CRED_RE.sub(lambda m: m.group(1) or "", v) if k_up in _URL_CRED_ENV_UPPER else v
     return cleaned
 
 
 class CallerSurface(Enum):
+    """區分SDK與CLI來源之Enum"""
     SDK = "sdk"
     CLI = "cli"
 
 
 class TaskExposure(Enum):
+    """定義任務暴露與內部觸發Enum"""
     CLI_AND_SDK = "cli_and_sdk"
     SDK_ONLY = "sdk_only"
     INTERNAL_TRIGGER = "internal_trigger"
 
 
 class DispatchMode(Enum):
+    """定義混合純冷純常駐派發Enum"""
     HYBRID = "hybrid"
     COLD_ONLY = "cold_only"
     DAEMON_ONLY = "daemon_only"
 
 
 class SelfMutationScope(Enum):
+    """定義模組或核心自變更Enum"""
     NONE = "none"
     MUTATES_MODULES = "mutates_modules"
     MUTATES_CORE = "mutates_core"
 
 
 class SecurityTier(Enum):
+    """定義SAFE至CRITICAL安全Enum"""
     SAFE = "safe"
     CONDITIONAL = "conditional"
     GATED = "gated"
@@ -400,6 +428,7 @@ class SecurityTier(Enum):
 
 
 class ConcurrencyMode(Enum):
+    """定義平行序列單飛搶佔Enum"""
     PARALLEL = "parallel"
     SERIALIZE = "serialize"
     COALESCE = "coalesce"
@@ -407,11 +436,13 @@ class ConcurrencyMode(Enum):
 
 
 class ExecutionPriority(Enum):
+    """定義前景與背景優先級Enum"""
     FOREGROUND = "foreground"
     BACKGROUND = "background"
 
 
 class ClientRoutingPolicy(Enum):
+    """定義自動拉起或冷熱路由Enum"""
     AUTO_SPAWN = "auto_spawn"
     AUTO_NO_SPAWN = "auto_no_spawn"
     FORCE_COLD = "force_cold"
@@ -420,13 +451,14 @@ class ClientRoutingPolicy(Enum):
 
 @dataclass(frozen=True, slots=True)
 class PeriodicScheduleSpec:
-    """Declarative periodic background trigger specification supporting config-gated activation."""
+    """支援組態開關間隔frozen規格"""
 
     default_interval_sec: float
     enabled_config_key: Optional[str] = None
     interval_config_key: Optional[str] = None
 
     def __post_init__(self) -> None:
+        """入間隔與鍵->驗正秒UTF-8->過或拋錯"""
         f_iv = safe_real_to_float(self.default_interval_sec, label="default_interval_sec")
         if not math.isfinite(f_iv) or f_iv <= 0.0:
             raise ValueError(
@@ -445,6 +477,7 @@ class PeriodicScheduleSpec:
 
 @dataclass(frozen=True, slots=True)
 class CliBindingSpec:
+    """宣告CLI路徑與別名frozen規格"""
     command_path: tuple[str, ...]
     summary: str
     aliases: tuple[str, ...] = ()
@@ -452,6 +485,7 @@ class CliBindingSpec:
     usage_cons: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        """入欄位->驗UTF-8禁空白連字號->過或拋錯"""
         cp_tup = require_typed_tuple(self.command_path, str, "CliBindingSpec.command_path")
         al_tup = require_typed_tuple(self.aliases, str, "CliBindingSpec.aliases")
         pros_tup = require_typed_tuple(self.usage_pros, str, "CliBindingSpec.usage_pros")
@@ -483,18 +517,20 @@ class CliBindingSpec:
 
 @dataclass(frozen=True, slots=True)
 class SubscriptionRouteSpec:
-    """Pure-data static subscription entry compiled into tasks.index.json (zero Tier 1 import)."""
+    """免載Tier1靜態訂閱frozen規格"""
 
     event_id: EventId
     payload_filter: Optional[Mapping[str, tuple[JsonPrimitive, ...]]] = None
 
     def __post_init__(self) -> None:
+        """入eid與filter->正規化->過或拋錯"""
         if not isinstance(self.event_id, EventId):
             raise ValueError(f"SubscriptionRouteSpec.event_id must be EventId, got {self.event_id!r}")
         object.__setattr__(self, "payload_filter", normalize_payload_filter(self.payload_filter))
 
 
 def _normalize_resource_key(raw_key: Optional[str]) -> Optional[str]:
+    """入raw_key->去空白驗UTF-8->回str或None"""
     if raw_key is None:
         return None
     require_pure_str(raw_key, "resource_key")
@@ -505,6 +541,7 @@ def _normalize_resource_key(raw_key: Optional[str]) -> Optional[str]:
 
 
 def _validate_route_invariants(spec: TaskRouteSpec) -> None:
+    """入spec->驗鎖鍵TTY自變更安全->過或拋錯"""
     if spec.concurrency_mode != ConcurrencyMode.PARALLEL and not spec.resource_key:
         raise ValueError(f"Task '{spec.task_id}' with mode={spec.concurrency_mode} requires non-empty resource_key.")
     if spec.interactive_tty and spec.dispatch_mode != DispatchMode.COLD_ONLY:
@@ -536,7 +573,7 @@ def _validate_route_invariants(spec: TaskRouteSpec) -> None:
 
 @dataclass(frozen=True, slots=True)
 class TaskRouteSpec:
-    """Pure-data static routing & scheduling descriptor usable by Tier 0 Master without importing Tier 1."""
+    """Tier0免載Tier1守門frozen規格"""
 
     task_id: TaskId
     exposure: TaskExposure = TaskExposure.CLI_AND_SDK
@@ -552,6 +589,7 @@ class TaskRouteSpec:
     periodic: Optional[PeriodicScheduleSpec] = None
 
     def __post_init__(self) -> None:
+        """入欄位->驗Enum與不變量->過或拋錯"""
         if not isinstance(self.task_id, TaskId):
             raise ValueError(f"TaskRouteSpec.task_id must be TaskId, got {self.task_id!r}")
         for enum_val, enum_cls, label in (
@@ -575,6 +613,7 @@ class TaskRouteSpec:
 
 
 def _validate_bound_subscription_item(sub: BoundEventSubscription[object]) -> None:
+    """入sub->驗EventId與回呼->過或拋錯"""
     try:
         eid = sub.event_id
         dm = sub.decode_and_map
@@ -585,6 +624,7 @@ def _validate_bound_subscription_item(sub: BoundEventSubscription[object]) -> No
 
 
 def validate_host_task_pairs(raw: object, label: str) -> tuple[tuple[HostPath, TaskId], ...]:
+    """入raw->驗(HostPath,TaskId)->回tuple"""
     if isinstance(raw, (str, bytes, bytearray, memoryview)) or not isinstance(raw, Sequence):
         raise ValueError(f"{label} must be a Sequence of (HostPath, TaskId).")
     out: list[tuple[HostPath, TaskId]] = []
@@ -600,7 +640,7 @@ def validate_host_task_pairs(raw: object, label: str) -> tuple[tuple[HostPath, T
 
 @dataclass(frozen=True, slots=True)
 class TaskMetadata(Generic[TIn, TOut]):
-    """Complete static declaration governing routing, locking, security, and triggers for a Task."""
+    """宣告Task型別路由安全觸發frozen元資料"""
 
     task_id: TaskId
     input_type: type[TIn]
@@ -619,6 +659,7 @@ class TaskMetadata(Generic[TIn, TOut]):
     periodic: Optional[PeriodicScheduleSpec] = None
 
     def to_route_spec(self) -> TaskRouteSpec:
+        """入self->轉純資料->回TaskRouteSpec"""
         return TaskRouteSpec(
             task_id=self.task_id,
             exposure=self.exposure,
@@ -638,6 +679,7 @@ class TaskMetadata(Generic[TIn, TOut]):
         )
 
     def __post_init__(self) -> None:
+        """入欄位->驗型別訂閱RouteSpec->過或拋錯"""
         for tp_val, label in ((self.input_type, "input_type"), (self.output_type, "output_type")):
             if not is_valid_type_annotation(tp_val):
                 raise ValueError(f"TaskMetadata.{label} must be a valid type or generic alias, got {tp_val!r}")
@@ -655,7 +697,7 @@ class TaskMetadata(Generic[TIn, TOut]):
 
 @dataclass(frozen=True, slots=True)
 class CallPropagationContext:
-    """Immutable cross-hop call tree, causal lineage, profiling flag, and container reentrancy state."""
+    """跨步傳呼叫樹血緣工作區frozen上下文"""
 
     turn_id: Optional[str] = None
     call_tree_id: Optional[str] = None
@@ -670,6 +712,7 @@ class CallPropagationContext:
     profile_mem: bool = False
 
     def __post_init__(self) -> None:
+        """入欄位->驗血緣凍結棧集->過或拋錯"""
         for opt_txt, label in ((self.turn_id, "turn_id"), (self.call_tree_id, "call_tree_id")):
             if opt_txt is not None:
                 require_pure_str(opt_txt, f"CallPropagationContext.{label}")
@@ -693,6 +736,7 @@ class CallPropagationContext:
 
 
 def _validate_profiler_contract(prof: Profiler, label: str) -> None:
+    """入prof->驗五剖析方法->過或拋錯"""
     try:
         m_scope = prof.scope
         m_rel = prof.scope_relative
@@ -711,11 +755,50 @@ def _validate_profiler_contract(prof: Profiler, label: str) -> None:
         raise ValueError(f"Invalid Profiler methods on {label}: {prof!r}")
 
 
+@dataclass(frozen=True, slots=True)
+class _FrozenMappingBase(Mapping[str, TOut]):
+    """提供唯讀MappingProxyType轉發方法之凍結槽基底類別。"""
+
+    _data: Mapping[str, TOut]
+
+    def __getitem__(self, key: str) -> TOut:
+        """入字串鍵 -> 查詢底層唯讀映射（無I/O） -> 回對應值或拋KeyError。"""
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        """入self -> 建立底層唯讀映射鍵迭代器（無I/O） -> 回Iterator[str]。"""
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        """入self -> 計算底層唯讀映射鍵數（無I/O） -> 回非負int。"""
+        return len(self._data)
+
+    def __repr__(self) -> str:
+        """入self -> 轉為標準dict字串表示（無I/O） -> 回str。"""
+        return repr(dict(self._data))
+
+
+@dataclass(frozen=True, slots=True)
+class _FrozenJsonMapping(_FrozenMappingBase[JsonValue]):
+    """包裝MappingProxyType唯讀JSON映射"""
+
+
+@dataclass(frozen=True, slots=True)
+class _FrozenEnvMapping(_FrozenMappingBase[str]):
+    """包裝已驗UTF-8唯讀環境映射"""
+
+
 def _freeze_raw_input_value(val: object, depth: int = 0) -> object:
+    """入val與depth->限深凍結->回值或拋錯"""
     if depth > MAX_PARSE_JSON_DEPTH:
         raise ValueError("InvokeRequest.raw_input exceeded maximum nesting depth.")
+    if isinstance(val, _FrozenJsonMapping):
+        return val
     if isinstance(val, Mapping):
-        return MappingProxyType({k: _freeze_raw_input_value(v, depth + 1) for k, v in val.items()})
+        proxy: Mapping[str, JsonValue] = MappingProxyType(
+            {str(k) if type(k) is str else k: cast(JsonValue, _freeze_raw_input_value(v, depth + 1)) for k, v in val.items()}
+        )
+        return _FrozenJsonMapping(proxy)
     if isinstance(val, (list, tuple)):
         return tuple(_freeze_raw_input_value(item, depth + 1) for item in val)
     if isinstance(val, (set, frozenset)):
@@ -728,6 +811,9 @@ def _freeze_raw_input_value(val: object, depth: int = 0) -> object:
 
 
 def _validate_caller_env_map(raw: object) -> Mapping[str, str]:
+    """入raw->驗UTF-8無等號->回Env映射"""
+    if isinstance(raw, _FrozenEnvMapping):
+        return raw
     if not isinstance(raw, Mapping):
         raise ValueError("InvokeRequest.caller_env must be a Mapping[str, str].")
     frozen_env: dict[str, str] = {}
@@ -737,12 +823,12 @@ def _validate_caller_env_map(raw: object) -> Mapping[str, str]:
         if not _is_valid_env_str(k, forbid_eq=True) or not _is_valid_env_str(v):
             raise ValueError("InvokeRequest.caller_env keys forbid '=' and keys/values forbid NUL and lone surrogates.")
         frozen_env[k] = v
-    return MappingProxyType(frozen_env)
+    return _FrozenEnvMapping(MappingProxyType(frozen_env))
 
 
 @dataclass(frozen=True, slots=True)
 class InvokeRequest:
-    """Invocation envelope validating structural fields and caller_env at construction while freezing raw_input containers and deferring JSON value-domain checks to RuntimeDispatcher.invoke()."""
+    """封裝目標凍結輸入環境授權frozen信封"""
 
     task_id: TaskId
     raw_input: JsonObject
@@ -762,6 +848,7 @@ class InvokeRequest:
     skip_module_init: bool = False
 
     def __post_init__(self) -> None:
+        """入欄位->凍結輸入環境驗列舉->過或拋錯"""
         if not isinstance(self.task_id, TaskId):
             raise ValueError(f"InvokeRequest.task_id must be TaskId, got {self.task_id!r}")
         if not isinstance(self.raw_input, Mapping):
@@ -790,7 +877,7 @@ class InvokeRequest:
 
 @dataclass(frozen=True, slots=True)
 class TaskOutcome(Generic[TOut_co]):
-    """Strongly typed result returned to any CLI, SDK, nested, or background caller."""
+    """承載結果錯誤與診斷frozen容器"""
 
     ok: bool
     value: Optional[TOut_co] = None
@@ -803,6 +890,7 @@ class TaskOutcome(Generic[TOut_co]):
     exit_code: Optional[int] = None
 
     def __post_init__(self) -> None:
+        """入欄位->驗bool錯誤凍結診斷->過或拋錯"""
         for flag, label in ((self.ok, "ok"), (self.coalesced, "coalesced"), (self.executed_hot, "executed_hot")):
             require_pure_bool(flag, f"TaskOutcome.{label}")
         if self.error is not None and not isinstance(self.error, ErrorDetail):
@@ -820,7 +908,7 @@ class TaskOutcome(Generic[TOut_co]):
 
 @dataclass(frozen=True, slots=True)
 class ModuleRuntimeServices:
-    """Managed module runtime service bundle symmetrically injected across Tier 0 and Tier 1."""
+    """對稱注入Tier0/1之frozen服務束"""
 
     module_id: ModuleId
     workspace_root: HostPath
@@ -832,6 +920,7 @@ class ModuleRuntimeServices:
     profiler: Profiler = field(default_factory=NullProfiler)
 
     def __post_init__(self) -> None:
+        """入欄位->驗VFS日誌loader->過或拋錯"""
         if not isinstance(self.module_id, ModuleId):
             raise ValueError(f"ModuleRuntimeServices.module_id must be ModuleId, got {self.module_id!r}")
         if not isinstance(self.workspace_root, HostPath):
@@ -852,6 +941,7 @@ class ModuleRuntimeServices:
 
 
 def _unwrap_space_outcome(outcome: TaskOutcome[TOut]) -> TOut:
+    """入結果->取值或拋例外->回TOut或拋錯"""
     if not outcome.ok:
         if outcome.error is not None:
             outcome.error.raise_as_exception()
@@ -860,36 +950,38 @@ def _unwrap_space_outcome(outcome: TaskOutcome[TOut]) -> TOut:
 
 
 def _normalize_space_id_str(space_id: SpaceId | str, label: str = "space_id") -> str:
+    """入sid->解析驗SpaceId->回str或拋錯"""
     if isinstance(space_id, SpaceId):
         return str(space_id)
     return str(SpaceId.parse(require_pure_str(space_id, label, non_empty=True)))
 
 
 class SpaceClient:
-    """First-class module facade over Core 2.0 logical spaces backed transparently by core.space.* system tasks."""
+    """唯讀綁_ctx委派空間系統任務門面"""
 
     __slots__ = ("_ctx",)
 
     def __init__(self, ctx: TaskContext) -> None:
+        """入ctx->驗TaskContext綁_ctx->過或拋錯"""
         if not isinstance(ctx, TaskContext):
             raise ValueError(f"SpaceClient requires TaskContext, got {ctx!r}")
         self._ctx = ctx
 
     def list_spaces(self, *, owner: Optional[str] = None) -> tuple[SpaceSpec, ...]:
-        """List registered logical spaces, optionally filtered by owner module ID."""
+        """入owner->查空間清單->回SpaceSpec元組"""
         if owner is not None:
             require_pure_str(owner, "owner", non_empty=True)
         out = self._ctx.call("core.space.list", {"owner": owner}, output_type=tuple[SpaceSpec, ...])
         return _unwrap_space_outcome(out)
 
     def status(self, space_id: SpaceId | str) -> SpaceStatusSnapshot:
-        """Return SQLite WAL generation, Merkle root, and consumer cursors for a logical space."""
+        """入sid->查空間狀態->回SpaceStatusSnapshot"""
         sid = _normalize_space_id_str(space_id)
         out = self._ctx.call("core.space.status", {"space_id": sid}, output_type=SpaceStatusSnapshot)
         return _unwrap_space_outcome(out)
 
     def list_files(self, space_id: SpaceId | str, *, pattern: Optional[str] = None) -> tuple[SpaceFileEntry, ...]:
-        """Enumerate matched files inside a logical space with optional glob pattern filtering."""
+        """入sid與pattern->列空間檔案->回元組"""
         sid = _normalize_space_id_str(space_id)
         if pattern is not None:
             require_pure_str(pattern, "pattern", non_empty=True)
@@ -901,7 +993,7 @@ class SpaceClient:
         return _unwrap_space_outcome(out)
 
     def diff(self, space_id: SpaceId | str, *, consumer: Optional[str] = None) -> SpaceDiffBatch:
-        """Read unacknowledged incremental file deltas for a consumer cursor (defaulting to current module_id)."""
+        """入sid與consumer->讀增量差異->回批次"""
         sid = _normalize_space_id_str(space_id)
         eff_consumer = self._ctx.module_id.value if consumer is None else require_pure_str(consumer, "consumer", non_empty=True)
         out = self._ctx.call(
@@ -912,7 +1004,7 @@ class SpaceClient:
         return _unwrap_space_outcome(out)
 
     def scan(self, space_id: Optional[SpaceId | str] = None, *, force: bool = False) -> tuple[SpaceDiffBatch, ...]:
-        """Trigger an incremental two-stage SQLite WAL scan across one or all logical spaces."""
+        """入sid與force->觸發增量掃描->回批次元組"""
         sid = None if space_id is None else _normalize_space_id_str(space_id)
         require_pure_bool(force, "force")
         out = self._ctx.call(
@@ -922,8 +1014,19 @@ class SpaceClient:
         )
         return _unwrap_space_outcome(out)
 
+    def reset_cursor(self, space_id: SpaceId | str, *, consumer: Optional[str] = None) -> int:
+        """入sid與consumer->重置游標->回int或拋錯"""
+        sid = _normalize_space_id_str(space_id)
+        eff_consumer = self._ctx.module_id.value if consumer is None else require_pure_str(consumer, "consumer", non_empty=True)
+        out = self._ctx.call(
+            "core.space.reset_cursor",
+            {"space_id": sid, "consumer": eff_consumer},
+            output_type=int,
+        )
+        return _unwrap_space_outcome(out)
+
     def ack_cursor(self, batch: SpaceDiffBatch, *, consumer: Optional[str] = None) -> bool:
-        """Advance a consumer cursor using compare-and-swap verification against a SpaceDiffBatch."""
+        """入batch與consumer->CAS確認->回bool或拋錯"""
         if not isinstance(batch, SpaceDiffBatch):
             raise ValueError(f"SpaceClient.ack_cursor requires SpaceDiffBatch, got {batch!r}")
         eff_consumer = self._ctx.module_id.value if consumer is None else require_pure_str(consumer, "consumer", non_empty=True)
@@ -948,7 +1051,7 @@ class SpaceClient:
         raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Unexpected core.space.ack_cursor response: {val!r}")
 
     def set_dynamic(self, name: str, spec: SpaceSpec) -> bool:
-        """Register or update a dynamic logical space owned by the calling module."""
+        """入name與spec->設動態空間->回bool或拋錯"""
         require_pure_str(name, "name", non_empty=True)
         if not isinstance(spec, SpaceSpec):
             raise ValueError(f"SpaceClient.set_dynamic requires SpaceSpec, got {spec!r}")
@@ -964,7 +1067,7 @@ class SpaceClient:
         return _unwrap_space_outcome(out)
 
     def clear_dynamic(self, name: Optional[str] = None) -> int:
-        """Remove one or all dynamic logical spaces owned by the calling module."""
+        """入name->清動態空間->回int或拋錯"""
         if name is not None:
             require_pure_str(name, "name", non_empty=True)
         out = self._ctx.call(
@@ -975,7 +1078,7 @@ class SpaceClient:
         return _unwrap_space_outcome(out)
 
     def resolve_uri(self, space_id: SpaceId | str, rel_path: SpacePath | str) -> SemanticUri:
-        """Resolve a space-relative SpacePath into a caller-validated SemanticUri usable with ctx.vfs."""
+        """入sid與rel_path->解析URI->回SemanticUri"""
         sid = _normalize_space_id_str(space_id)
         sp = rel_path if isinstance(rel_path, SpacePath) else SpacePath.parse(require_pure_str(rel_path, "rel_path", non_empty=True))
         out = self._ctx.call(
@@ -986,7 +1089,7 @@ class SpaceClient:
         return _unwrap_space_outcome(out)
 
     def match_spaces(self, target: SemanticUri | HostPath | str) -> tuple[SpaceId, ...]:
-        """Return all logical SpaceIds whose compiled rules match the caller-readable target URI or path."""
+        """入target->比對歸屬空間->回SpaceId元組"""
         if isinstance(target, (SemanticUri, HostPath)):
             raw_target = str(target)
         elif type(target) is str:
@@ -1002,8 +1105,23 @@ class SpaceClient:
 
 
 def _resolve_run_process_cwd(ctx: TaskContext, cwd: Optional[SemanticUri | HostPath | str]) -> HostPath:
+    """入ctx與cwd->VFS解實體目錄->回HostPath"""
     if cwd is None:
-        cwd_hp = ctx.caller_cwd
+        phys_default: Optional[HostPath] = None
+        try:
+            cand_uri = ctx.resolve_uri(str(ctx.caller_cwd))
+            phys_default = ctx.vfs.try_get_physical_path(cand_uri)
+        except YscbError:
+            phys_default = None
+        if phys_default is None:
+            fallback_uri = ctx.resolve_uri("project://")
+            phys_default = ctx.vfs.try_get_physical_path(fallback_uri)
+            if phys_default is None:
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    "Cannot run subprocess: default 'project://' mount has no physical host directory.",
+                )
+        cwd_hp = phys_default
     elif isinstance(cwd, (SemanticUri, HostPath)) or type(cwd) is str:
         raw_target = str(cwd) if isinstance(cwd, (SemanticUri, HostPath)) else cwd
         resolved_uri = ctx.resolve_uri(raw_target)
@@ -1021,9 +1139,13 @@ def _resolve_run_process_cwd(ctx: TaskContext, cwd: Optional[SemanticUri | HostP
     return cwd_hp
 
 
+_PROXY_CASE_PAIR_UPPER: frozenset[str] = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"})
+
+
 def _set_case_normalized_env(env_map: dict[str, str], key: str, value: str) -> None:
-    if IS_WINDOWS:
-        k_up = key.upper()
+    """入env_map與鍵值->消大小寫撞名->就地更新"""
+    k_up = key.upper()
+    if IS_WINDOWS or k_up in _PROXY_CASE_PAIR_UPPER:
         for existing_k in [ek for ek in env_map if ek != key and ek.upper() == k_up]:
             env_map.pop(existing_k, None)
     env_map[key] = value
@@ -1035,6 +1157,7 @@ def _build_run_process_env(
     *,
     inherit_toolchain_env: bool = True,
 ) -> dict[str, str]:
+    """入ctx與env->建隔離環境擋禁鍵->回dict"""
     merged = build_isolated_python_env(include_toolchain_env=inherit_toolchain_env)
     stripped_tc_upper = (TOOLCHAIN_ENV_ALLOWLIST | frozenset({"ALL_PROXY"})) if not inherit_toolchain_env else frozenset()
     if stripped_tc_upper:
@@ -1061,6 +1184,7 @@ def _build_run_process_env(
 
 
 def _write_stdin_bytes(pipe: Optional[BinaryIO], data: bytes, stop_event: threading.Event) -> None:
+    """入pipe與data->分塊寫保底關管->無回傳"""
     if pipe is None:
         return
     try:
@@ -1082,6 +1206,7 @@ def _write_stdin_bytes(pipe: Optional[BinaryIO], data: bytes, stop_event: thread
 
 
 def _drain_pipe_bounded(pipe: Optional[BinaryIO], max_bytes: int, sink: list[bytes], trunc_flag: list[bool]) -> None:
+    """入pipe與上限->限量收排空防死鎖->無回傳"""
     if pipe is None:
         return
     collected = 0
@@ -1106,67 +1231,98 @@ def _drain_pipe_bounded(pipe: Optional[BinaryIO], max_bytes: int, sink: list[byt
 
 
 class TaskContext(ABC):
-    """Explicit execution context passed into Task.run(req, ctx) with zero global singletons."""
+    """無全域單例注入Task之執行上下文基類"""
 
     @property
     @abstractmethod
-    def module_id(self) -> ModuleId: ...
+    def module_id(self) -> ModuleId:
+        """入self->取模組ID->回ModuleId"""
+        ...
 
     @property
     @abstractmethod
-    def workspace_root(self) -> HostPath: ...
+    def workspace_root(self) -> HostPath:
+        """入self->取工作區根路徑->回HostPath"""
+        ...
 
     @property
     @abstractmethod
-    def caller_cwd(self) -> HostPath: ...
+    def caller_cwd(self) -> HostPath:
+        """入self->取呼叫端目錄->回HostPath"""
+        ...
 
     @property
     @abstractmethod
-    def caller_env(self) -> Mapping[str, str]: ...
+    def caller_env(self) -> Mapping[str, str]:
+        """入self->取呼叫端環境->回Mapping[str,str]"""
+        ...
 
     @property
     @abstractmethod
-    def cancel_token(self) -> CancellationToken: ...
+    def cancel_token(self) -> CancellationToken:
+        """入self->取取消權杖->回CancellationToken"""
+        ...
 
     @property
     @abstractmethod
-    def effective_priority(self) -> ExecutionPriority: ...
+    def effective_priority(self) -> ExecutionPriority:
+        """入self->取有效優先級->回ExecutionPriority"""
+        ...
 
     @property
     @abstractmethod
-    def vfs(self) -> ScopedVfs: ...
+    def vfs(self) -> ScopedVfs:
+        """入self->取受限VFS->回ScopedVfs"""
+        ...
 
     @property
     @abstractmethod
-    def logger(self) -> StructuredLogger: ...
+    def logger(self) -> StructuredLogger:
+        """入self->取結構化日誌->回StructuredLogger"""
+        ...
 
     @property
     @abstractmethod
-    def locale(self) -> LocaleCatalog: ...
+    def locale(self) -> LocaleCatalog:
+        """入self->取多語系目錄->回LocaleCatalog"""
+        ...
 
     @property
     def profiler(self) -> Profiler:
+        """入self->回預設NullProfiler->回Profiler"""
         return NullProfiler()
 
     @abstractmethod
-    def load_config(self, config_cls: type[TConfig]) -> TConfig: ...
+    def load_config(self, config_cls: type[TConfig]) -> TConfig:
+        """入config_cls->載強型別組態->回TConfig"""
+        ...
 
     @abstractmethod
-    def load_contributes(self) -> AggregatedContributes: ...
+    def load_contributes(self) -> AggregatedContributes:
+        """入self->載聚合擴充->回AggregatedContributes"""
+        ...
 
     @abstractmethod
-    def emit(self, event_meta: EventMetadata[TPayload], payload: TPayload) -> None: ...
+    def emit(self, event_meta: EventMetadata[TPayload], payload: TPayload) -> None:
+        """入meta與payload->排延遲佇列->無回傳"""
+        ...
 
     @abstractmethod
-    def emit_imm(self, event_meta: EventMetadata[TPayload], payload: TPayload, *, strict: bool = False) -> None: ...
+    def emit_imm(self, event_meta: EventMetadata[TPayload], payload: TPayload, *, strict: bool = False) -> None:
+        """入meta與payload->同步立即派發->無回傳"""
+        ...
 
     @property
     def spaces(self) -> SpaceClient:
-        """Return a first-class SpaceClient bound to this TaskContext."""
+        """入self->建空間門面->回SpaceClient"""
         return SpaceClient(self)
 
+    def has_foreground_waiters(self) -> bool:
+        """入self->探測前景爭用->預設回False"""
+        return False
+
     def resolve_uri(self, raw_path: str) -> SemanticUri:
-        """Resolve a caller-supplied URI or local path relative to caller_cwd into a validated SemanticUri."""
+        """入raw_path->經VFS解析->回SemanticUri"""
         return self.vfs.resolve_caller_uri(raw_path, self.caller_cwd)
 
     def run_process(
@@ -1180,7 +1336,7 @@ class TaskContext(ABC):
         timeout_sec: float = 60.0,
         max_output_bytes: int = 1048576,
     ) -> ProcessResult:
-        """Run a managed child process tree with optional stdin, raw bytes output, cancel_token teardown, and isolated env."""
+        """入argv與逾時->受管行程樹執行->回結果"""
         clean_argv = require_typed_tuple(argv, str, "run_process argv")
         if not clean_argv or any((not seg and idx == 0) or not _is_valid_env_str(seg) for idx, seg in enumerate(clean_argv)):
             raise ValueError("run_process argv must be a non-empty UTF-8 NUL-free Sequence[str] with non-empty program.")
@@ -1263,10 +1419,16 @@ class TaskContext(ABC):
                         step = min(0.015, step * 1.5)
                 finally:
                     stdin_stop.set()
+                    # Why: 保底終止子行程樹並會合限量排空執行緒後關管，防跨平台管道死鎖。
                     if rc is None:
                         tree.terminate_tree()
+                    join_cap = (
+                        0.05
+                        if (timed_out or cancelled or rc is None)
+                        else min(0.15, max(0.02, deadline - time.monotonic()))
+                    )
                     for io_thread in started_threads:
-                        io_thread.join(timeout=2.0)
+                        io_thread.join(timeout=join_cap)
                     tree.close_pipes()
         if cancelled:
             self.cancel_token.raise_if_cancelled()
@@ -1336,39 +1498,55 @@ class TaskContext(ABC):
         output_type: Optional[type[TOut]] = None,
         target_workspace: Optional[HostPath] = None,
         routing_policy: Optional[ClientRoutingPolicy] = None,
-    ) -> TaskOutcome[TOut] | TaskOutcome[JsonValue]: ...
+    ) -> TaskOutcome[TOut] | TaskOutcome[JsonValue]:
+        """入target與input->主控呼叫->回TaskOutcome"""
+        ...
 
     @abstractmethod
-    def report_progress(self, progress: ProgressEvent) -> None: ...
+    def report_progress(self, progress: ProgressEvent) -> None:
+        """入progress->推播進度事件->無回傳"""
+        ...
 
 
 class BoundTask(ABC):
-    """Variance-safe typed adapter implemented automatically by generic Task[TIn, TOut]."""
+    """消泛型變異供容器調度之抽象基類"""
 
     @property
     @abstractmethod
-    def task_id(self) -> TaskId: ...
+    def task_id(self) -> TaskId:
+        """入self->取任務ID->回TaskId"""
+        ...
 
     @property
     @abstractmethod
-    def route_spec(self) -> TaskRouteSpec: ...
+    def route_spec(self) -> TaskRouteSpec:
+        """入self->匯出路由規格->回TaskRouteSpec"""
+        ...
 
     @property
     @abstractmethod
-    def interactive_tty(self) -> bool: ...
+    def interactive_tty(self) -> bool:
+        """入self->查需否互動TTY->回bool"""
+        ...
 
     @abstractmethod
-    def compute_normalized_equivalence(self, raw_input: JsonObject) -> str: ...
+    def compute_normalized_equivalence(self, raw_input: JsonObject) -> str:
+        """入raw_input->算單飛等價鍵->回str或拋錯"""
+        ...
 
     @abstractmethod
     def map_subscription_batch(
         self,
         event_id: EventId,
         raw_payloads: Sequence[JsonObject],
-    ) -> tuple[bool, JsonObject]: ...
+    ) -> tuple[bool, JsonObject]:
+        """入eid與載荷->批次映射->回(skip,JsonObject)"""
+        ...
 
     @abstractmethod
-    def execute_encoded(self, raw_input: JsonObject, ctx: TaskContext) -> JsonValue: ...
+    def execute_encoded(self, raw_input: JsonObject, ctx: TaskContext) -> JsonValue:
+        """入raw_input與ctx->解碼跑編碼->回JsonValue"""
+        ...
 
     def execute_encoded_with_presentation(
         self,
@@ -1377,6 +1555,7 @@ class BoundTask(ABC):
         *,
         include_presentation: bool = False,
     ) -> EncodedStepOutput:
+        """入輸入與ctx->執行取呈現->回EncodedStepOutput"""
         raw_out = self.execute_encoded(raw_input, ctx)
         if not include_presentation:
             return EncodedStepOutput(raw_output=raw_out)
@@ -1385,28 +1564,36 @@ class BoundTask(ABC):
 
 
 class Task(BoundTask, Generic[TIn, TOut]):
-    """Universal strongly typed base class for every public or triggered capability in Core 2.0."""
+    """全系統能力泛型基類，實作BoundTask"""
 
     @property
     @abstractmethod
-    def metadata(self) -> TaskMetadata[TIn, TOut]: ...
+    def metadata(self) -> TaskMetadata[TIn, TOut]:
+        """入self->取靜態元資料->回TaskMetadata"""
+        ...
 
     @abstractmethod
-    def run(self, req: TIn, ctx: TaskContext) -> TOut: ...
+    def run(self, req: TIn, ctx: TaskContext) -> TOut:
+        """入req與ctx->執行業務邏輯->回TOut或拋錯"""
+        ...
 
     @property
     def task_id(self) -> TaskId:
+        """入self->自metadata取ID->回TaskId"""
         return self.metadata.task_id
 
     @property
     def route_spec(self) -> TaskRouteSpec:
+        """入self->轉路由規格->回TaskRouteSpec"""
         return self.metadata.to_route_spec()
 
     @property
     def interactive_tty(self) -> bool:
+        """入self->讀互動TTY旗標->回bool"""
         return self.metadata.interactive_tty
 
     def compute_normalized_equivalence(self, raw_input: JsonObject) -> str:
+        """入raw_input->算等價雜湊鍵->回str或拋錯"""
         typed_in = DataclassCodec.decode(self.metadata.input_type, raw_input)
         eq_fn = self.metadata.equivalence_fn
         if eq_fn is not None:
@@ -1424,6 +1611,7 @@ class Task(BoundTask, Generic[TIn, TOut]):
         event_id: EventId,
         raw_payloads: Sequence[JsonObject],
     ) -> tuple[bool, JsonObject]:
+        """入eid與載荷->映射校驗->回(skip,JsonObject)"""
         sub = next((s for s in self.metadata.subscriptions if s.event_id == event_id), None)
         if sub is None:
             return (True, {})
@@ -1446,6 +1634,7 @@ class Task(BoundTask, Generic[TIn, TOut]):
         return (False, DataclassCodec.encode_object(mapped, expected_type=in_tp))
 
     def execute_encoded(self, raw_input: JsonObject, ctx: TaskContext) -> JsonValue:
+        """入raw_input與ctx->解碼跑run->回JsonValue"""
         typed_in = DataclassCodec.decode(self.metadata.input_type, raw_input)
         typed_out = self.run(typed_in, ctx)
         return DataclassCodec.encode_typed(self.metadata.output_type, typed_out)
@@ -1457,6 +1646,7 @@ class Task(BoundTask, Generic[TIn, TOut]):
         *,
         include_presentation: bool = False,
     ) -> EncodedStepOutput:
+        """入輸入與ctx->跑run取呈現->回EncodedStepOutput"""
         typed_in = DataclassCodec.decode(self.metadata.input_type, raw_input)
         typed_out = self.run(typed_in, ctx)
         raw_out = DataclassCodec.encode_typed(self.metadata.output_type, typed_out)
@@ -1480,27 +1670,33 @@ class Task(BoundTask, Generic[TIn, TOut]):
 
 
 class YscbModule(ABC):
-    """Managed module container base class instantiated via explicit DI (zero global singletons)."""
+    """顯式DI零單例之受管模組抽象基類"""
 
     @property
     @abstractmethod
-    def module_id(self) -> ModuleId: ...
+    def module_id(self) -> ModuleId:
+        """入self->取模組ID->回ModuleId"""
+        ...
 
     @abstractmethod
-    def tasks(self) -> Sequence[BoundTask]: ...
+    def tasks(self) -> Sequence[BoundTask]:
+        """入self->列綁定任務->回Sequence[BoundTask]"""
+        ...
 
     def on_init(self, workspace_root: HostPath) -> Optional[Callable[[], None]]:
+        """入workspace_root->載入鉤子->預設回None"""
         _ = workspace_root
         return None
 
     def on_start(self, workspace_root: HostPath) -> Optional[Callable[[], None]]:
+        """入workspace_root->預熱鉤子->預設回None"""
         _ = workspace_root
         return None
 
 
 @dataclass(frozen=True, slots=True)
 class ModuleDescriptor:
-    """Pure value descriptor describing an installed module strictly inside .modules/<id>."""
+    """描述模組目錄venv群組與路由frozen物件"""
 
     module_id: ModuleId
     module_dir: HostPath
@@ -1511,6 +1707,7 @@ class ModuleDescriptor:
     declared_tasks: tuple[TaskRouteSpec, ...] = ()
 
     def __post_init__(self) -> None:
+        """入欄位->驗路徑群組與路由->過或拋錯"""
         if not isinstance(self.module_id, ModuleId) or not isinstance(self.module_dir, HostPath):
             raise ValueError("ModuleDescriptor requires ModuleId and HostPath.")
         require_pure_str(self.entry_file, "ModuleDescriptor.entry_file", non_empty=True)
@@ -1543,63 +1740,88 @@ class ModuleDescriptor:
 
 
 class ModuleProviderPort(Protocol):
-    """Port abstracting packaging/metadata discovery so runtime stays decoupled from Domain 3/4 internals."""
+    """隔離打包供探索模組之Protocol"""
 
-    def list_modules(self) -> Sequence[ModuleDescriptor]: ...
-    def get_module(self, module_id: ModuleId) -> Optional[ModuleDescriptor]: ...
-    def reload(self) -> None: ...
+    def list_modules(self) -> Sequence[ModuleDescriptor]:
+        """入self->列模組描述子->回描述子序列"""
+        ...
+    def get_module(self, module_id: ModuleId) -> Optional[ModuleDescriptor]:
+        """入module_id->查描述子->回描述子或None"""
+        ...
+    def reload(self) -> None:
+        """入self->重掃刷新描述子->無回傳"""
+        ...
 
 
 class ConfigViewPort(Protocol):
-    """Port providing read-only typed module config values for dynamic scheduling and runtime policy."""
+    """提供唯讀組態與指紋之Protocol"""
 
-    def get_module_value(self, module_id: ModuleId, key: str, default: JsonValue = None) -> JsonValue: ...
-    def fingerprint(self) -> str: ...
-    def reload(self) -> None: ...
+    def get_module_value(self, module_id: ModuleId, key: str, default: JsonValue = None) -> JsonValue:
+        """入module_id與key->讀組態->回JsonValue"""
+        ...
+    def fingerprint(self) -> str:
+        """入self->算組態雜湊指紋->回str"""
+        ...
+    def reload(self) -> None:
+        """入self->重載組態快照->無回傳"""
+        ...
 
 
 class VfsEchoGuardPort(Protocol):
-    """Port tracking self-inflicted VFS writes so file watchers suppress echo loops."""
+    """比對VFS寫入指紋抑回音Protocol"""
 
-    def is_suppressed(self, path: HostPath, mtime_ns: int, size: int, ino: int) -> bool: ...
+    def is_suppressed(self, path: HostPath, mtime_ns: int, size: int, ino: int) -> bool:
+        """入path與mtime/size/ino->判回音->回bool"""
+        ...
 
 
 class DaemonSpawner(Protocol):
-    """Injected background daemon spawner guarding .cache/daemon/spawn.lock."""
+    """守護啟動鎖背景拉起Daemon之Protocol"""
 
-    def can_spawn_in_environment(self) -> bool: ...
-    def try_spawn_background(self, workspace_root: HostPath) -> bool: ...
+    def can_spawn_in_environment(self) -> bool:
+        """入self->探測可否背景拉起->回bool"""
+        ...
+    def try_spawn_background(self, workspace_root: HostPath) -> bool:
+        """入workspace_root->背景啟Daemon->回bool"""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
 class WorkerProcessSnapshot:
-    """Typed status snapshot of an active Tier 1 .venv worker process."""
+    """記錄Tier1群組PID與存活frozen快照"""
 
     group: str
     pid: int
     alive: bool
 
     def __post_init__(self) -> None:
+        """入group、pid與alive->驗正int->過或拋錯"""
         require_pure_str(self.group, "WorkerProcessSnapshot.group", non_empty=True)
         require_pure_int(self.pid, "WorkerProcessSnapshot.pid", min_val=1)
         require_pure_bool(self.alive, "WorkerProcessSnapshot.alive")
 
 
 class CoordinatorPort(Protocol):
-    """Read-only and control-plane management port over ResourceCoordinator."""
+    """唯讀觀測協調器單飛人數Protocol"""
 
-    def coalesce_participant_count(self, resource_key: str) -> int: ...
+    def coalesce_participant_count(self, resource_key: str) -> int:
+        """入resource_key->查單飛人數->回int"""
+        ...
 
 
 class Tier1WorkerPool(Protocol):
-    """Management port over warm Tier 1 .venv subprocess groups."""
+    """管理Tier1子行程預熱停止Protocol"""
 
-    def active_worker_snapshots(self) -> tuple[WorkerProcessSnapshot, ...]: ...
+    def active_worker_snapshots(self) -> tuple[WorkerProcessSnapshot, ...]:
+        """入self->取Worker快照->回快照tuple"""
+        ...
     def warmup_group(
         self,
         group_descriptors: Sequence[ModuleDescriptor],
         only_modules: Optional[frozenset[ModuleId]] = None,
-    ) -> None: ...
+    ) -> None:
+        """入描述子與模組集->預熱Worker->無回傳"""
+        ...
     def stop_groups_for_modules(
         self,
         modules: frozenset[ModuleId],
@@ -1607,7 +1829,9 @@ class Tier1WorkerPool(Protocol):
         *,
         grace_ms: int = 1000,
         drain_in_flight: bool = False,
-    ) -> tuple[ErrorDetail, ...]: ...
+    ) -> tuple[ErrorDetail, ...]:
+        """入模組集與描述子->停群組->回診斷tuple"""
+        ...
 
 
 def decode_outcome_as(
@@ -1616,7 +1840,7 @@ def decode_outcome_as(
     *,
     source_task: Optional[str] = None,
 ) -> TaskOutcome[TOut]:
-    """Decode a JsonValue TaskOutcome into a strongly typed TaskOutcome[TOut]."""
+    """入JsonValue結果與型別->解碼->回TaskOutcome"""
     if not outcome.ok:
         return TaskOutcome(
             ok=False,

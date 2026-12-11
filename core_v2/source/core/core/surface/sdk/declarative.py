@@ -1,4 +1,7 @@
-"""Declarative Task/Module/TaskGroup DSL, CLI schema annotations, output protocols, and test fixtures."""
+"""職責:Module/TaskGroup與零反射DSL
+信任:定義期驗型別、旗標與frozen/slots
+並發:Lock護WeakKeyDictionary,LIFO關DB
+"""
 
 from __future__ import annotations
 
@@ -25,6 +28,7 @@ from typing import (
     get_args,
     get_origin,
     get_type_hints,
+    overload,
 )
 import weakref
 
@@ -45,7 +49,6 @@ from core.execution.runtime import (
     TaskExposure,
     TaskMetadata,
     YscbModule,
-    build_default_module_services,
     resolve_active_module_services,
 )
 from core.filesystem.storage import BlobVault, ModuleDatabase, SchemaMigration, StorageOpenOptions
@@ -79,7 +82,7 @@ from core.foundation import (
     validate_relative_segment,
 )
 from core.metadata.config import register_compiled_module_surface_meta
-from core.metadata.contributes import AggregatedContributes, ExtensionPointSpec, compile_extension_points
+from core.metadata.contributes import AggregatedContributes, ExtensionPointSpec, compile_extension_points, register_compiled_module_contracts
 
 TIn = TypeVar("TIn")
 TPayload = TypeVar("TPayload")
@@ -89,11 +92,12 @@ _TFn = TypeVar("_TFn", bound=Callable[..., object])
 
 _ON_MIGRATE_TASK_SUFFIX = "yscb_on_migrate"
 _RESERVED_GLOBAL_CLI_FLAGS = frozenset(
-    {"-h", "--help", "--json", "--cold", "--approve", "--host-dir", "--profile", "--profile-mem"}
+    {"-h", "--help", "--json", "--cold", "--approve", "--host-dir", "--profile", "--profile-mem", "-y", "--yes"}
 )
 
 
 def _require_token(value: str, label: str) -> str:
+    """入s/lbl->驗非空禁控制碼->回str|拋錯"""
     clean = require_pure_str(value, label, non_empty=True)
     if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean):
         raise ValueError(f"{label} cannot contain whitespace or control characters: {clean!r}")
@@ -101,6 +105,7 @@ def _require_token(value: str, label: str) -> str:
 
 
 def _validate_storage_rel_name(raw_name: str, *, label: str, add_db_ext: bool) -> str:
+    """入s->禁越界/@段補.db->回str|拋錯"""
     clean = require_pure_str(raw_name, label, non_empty=True).strip()
     if not clean or "://" in clean or "\\" in clean or clean.startswith("/") or clean.endswith("/"):
         raise ValueError(f"Invalid {label} {raw_name!r}: must be a clean relative name under storage.local://@/")
@@ -117,12 +122,13 @@ def _validate_storage_rel_name(raw_name: str, *, label: str, add_db_ext: bool) -
 
 @dataclass(frozen=True, slots=True)
 class Arg:
-    """Positional CLI argument metadata attached via typing.Annotated."""
+    """位置參數DTO;驗summary與name禁-"""
 
     summary: str = ""
     name: Optional[str] = None
 
     def __post_init__(self) -> None:
+        """入()->驗summary/name->無|拋錯"""
         require_pure_str(self.summary, "Arg.summary")
         if self.name is not None and (_require_token(self.name, "Arg.name").startswith("-")):
             raise ValueError(f"Arg.name cannot start with '-', got {self.name!r}")
@@ -130,7 +136,7 @@ class Arg:
 
 @dataclass(frozen=True, slots=True)
 class Option:
-    """Named CLI option metadata attached via typing.Annotated."""
+    """選項DTO;驗旗標防撞保留旗標"""
 
     short: Optional[str] = None
     summary: str = ""
@@ -138,6 +144,7 @@ class Option:
     group: Optional[str] = None
 
     def __post_init__(self) -> None:
+        """入()->驗short/long禁撞->無|拋錯"""
         require_pure_str(self.summary, "Option.summary")
         if self.short is not None:
             require_pure_str(self.short, "Option.short", non_empty=True)
@@ -163,23 +170,25 @@ class Option:
 
 @dataclass(frozen=True, slots=True)
 class MigrationRequest:
-    """Input DTO dispatched to a module's @on_migrate handler during version upgrades."""
+    """遷移DTO;保新舊版SemVer4"""
 
     old_version: SemVer4
     new_version: SemVer4
 
     def __post_init__(self) -> None:
+        """入()->驗SemVer4->無|拋錯"""
         if not isinstance(self.old_version, SemVer4) or not isinstance(self.new_version, SemVer4):
             raise ValueError("MigrationRequest old_version and new_version must be SemVer4 instances")
 
 
 class _SdkStateRegistry:
-    """Thread-safe weak-key registry for ModuleEnv closer stacks, services, and compiled declarative classes."""
+    """狀態單例;Lock護WeakKeyDictionary表"""
 
     _INSTANCE: ClassVar[Optional[_SdkStateRegistry]] = None
     _INIT_LOCK: ClassVar[threading.Lock] = threading.Lock()
 
     def __init__(self) -> None:
+        """入()->建Lock與四弱參照表->無"""
         self._lock = threading.Lock()
         self._stacks: weakref.WeakKeyDictionary[ModuleEnv, LifoResourceStack] = weakref.WeakKeyDictionary()
         self._services: weakref.WeakKeyDictionary[ModuleEnv, ModuleRuntimeServices] = weakref.WeakKeyDictionary()
@@ -188,29 +197,44 @@ class _SdkStateRegistry:
 
     @classmethod
     def instance(cls) -> _SdkStateRegistry:
+        """入()->雙檢鎖取單例->回註冊表"""
         if cls._INSTANCE is None:
             with cls._INIT_LOCK:
                 cls._INSTANCE = cls._INSTANCE or cls()
         return cls._INSTANCE
 
     def env_stack(self, env: ModuleEnv) -> LifoResourceStack:
+        """入env->鎖取LIFO堆疊->回堆疊"""
         with self._lock:
             return self._stacks.setdefault(env, LifoResourceStack())
 
     def bind_env_services(self, env: ModuleEnv, services: ModuleRuntimeServices) -> None:
+        """入env/svc->鎖綁服務->無"""
         with self._lock:
             self._services[env] = services
 
+    def close_env(self, env: ModuleEnv) -> None:
+        """入env->彈堆疊LIFO關->無|拋錯"""
+        with self._lock:
+            stack = self._stacks.pop(env, None)
+            self._services.pop(env, None)
+        if stack is not None:
+            diags = stack.close_all_lifo()
+            if diags:
+                diags[0].raise_as_exception()
+
     def env_services(self, env: ModuleEnv) -> ModuleRuntimeServices:
+        """入env->鎖取或建服務->回服務"""
         with self._lock:
             existing = self._services.get(env)
         if existing is not None:
             return existing
-        fallback = build_default_module_services(env.workspace_root, CORE_MODULE_ID)
+        fallback = resolve_active_module_services(env.workspace_root, ModuleId("standalone"))
         with self._lock:
             return self._services.setdefault(env, fallback)
 
     def classify_bases(self, bases: tuple[type[object], ...]) -> Optional[str]:
+        """入bases->鎖判group/module->回str|None"""
         with self._lock:
             for base in bases:
                 for anc in base.__mro__:
@@ -219,74 +243,86 @@ class _SdkStateRegistry:
         return None
 
     def put_meta(self, cls_obj: type[object], meta: _CompiledClassMeta) -> None:
+        """入cls/meta->鎖寫表->無"""
         with self._lock:
             self._classes[cls_obj] = meta
 
     def get_meta(self, cls_obj: type[object]) -> Optional[_CompiledClassMeta]:
+        """入cls->鎖查中繼->回中繼|None"""
         with self._lock:
             return self._classes.get(cls_obj)
 
     def require_entries(self, cls_obj: type[object]) -> tuple[_CompiledMethodEntry, ...]:
+        """入cls->取編譯項->回tuple|拋錯"""
         if (meta := self.get_meta(cls_obj)) is None:
             raise ValueError(f"Unregistered TaskGroup {cls_obj.__name__}")
         return meta.entries
 
     def bind_group_parent(self, group: TaskGroup[Module], module: Module) -> None:
+        """入grp/mod->鎖綁父模組->無"""
         with self._lock:
             self._group_parents[group] = module
 
     def get_group_parent(self, group: TaskGroup[Module]) -> Optional[Module]:
+        """入grp->鎖查父模組->回Module|None"""
         with self._lock:
             return self._group_parents.get(group)
 
 
 class ModuleEnv:
-    """Lifecycle environment passed to Module and TaskGroup init and warmup hooks."""
+    """環境門面;slots存根與弱參照,LIFO管資源"""
 
     __slots__ = ("_workspace_root", "__weakref__")
 
     def __init__(self, workspace_root: HostPath) -> None:
+        """入root->驗HostPath綁定->無|拋錯"""
         if not isinstance(workspace_root, HostPath):
             raise TypeError(f"ModuleEnv.workspace_root must be HostPath, got {type(workspace_root).__name__}")
         self._workspace_root = workspace_root
 
     @property
     def module_id(self) -> ModuleId:
+        """入()->回ModuleId"""
         return _SdkStateRegistry.instance().env_services(self).module_id
 
     @property
     def workspace_root(self) -> HostPath:
+        """入()->回HostPath"""
         return self._workspace_root
 
     @property
     def vfs(self) -> ScopedVfs:
+        """入()->回ScopedVfs"""
         return _SdkStateRegistry.instance().env_services(self).vfs
 
     @property
     def logger(self) -> StructuredLogger:
+        """入()->回Logger"""
         return _SdkStateRegistry.instance().env_services(self).logger
 
     @property
     def locale(self) -> LocaleCatalog:
+        """入()->回LocaleCatalog"""
         return _SdkStateRegistry.instance().env_services(self).locale
 
     @property
     def profiler(self) -> Profiler:
+        """入()->回Profiler"""
         return _SdkStateRegistry.instance().env_services(self).profiler
 
     def register_closer(self, fn: Callable[[], None]) -> None:
-        """Register a zero-argument teardown callback executed in LIFO order on shutdown."""
+        """入fn->驗可呼叫推LIFO->無|拋錯"""
         if not callable(fn):
             raise TypeError("ModuleEnv.register_closer requires a zero-arg callable")
         _SdkStateRegistry.instance().env_stack(self).push_closeable("module_env", fn)
 
     def load_config(self, config_cls: type[TConfig]) -> TConfig:
-        """Decode this module's 2x2 configuration matrix into config_cls."""
+        """入cls->解碼組態->回TConfig"""
         svc = _SdkStateRegistry.instance().env_services(self)
         return cast(TConfig, svc.config_loader(config_cls))
 
     def load_contributes(self) -> AggregatedContributes:
-        """Load aggregated Contributes 2.0 extensions targeting this module."""
+        """入()->載擴充貢獻->回貢獻集"""
         return _SdkStateRegistry.instance().env_services(self).contributes_loader()
 
     def open_database(
@@ -296,7 +332,7 @@ class ModuleEnv:
         migrations: Sequence[SchemaMigration] = (),
         options: StorageOpenOptions = StorageOpenOptions(),
     ) -> ModuleDatabase:
-        """Open a SQLite WAL database under storage.local://@/<name>.db and auto-register LIFO close."""
+        """入name->開WAL DB註LIFO->回DB"""
         rel_db = _validate_storage_rel_name(name, label="database name", add_db_ext=True)
         db = ModuleDatabase(
             self.vfs,
@@ -313,15 +349,28 @@ class ModuleEnv:
         return db
 
     def open_blob_vault(self, name: str) -> BlobVault:
-        """Open a content-addressed/keyed BlobVault rooted at storage.local://@/<name>."""
+        """入name->驗名開庫->回BlobVault"""
         rel_vault = _validate_storage_rel_name(name, label="blob vault name", add_db_ext=False)
         return BlobVault(self.vfs, SemanticUri("storage.local", f"@/{rel_vault}"))
+
+    def close(self) -> None:
+        """入()->LIFO關資源->無|拋錯"""
+        _SdkStateRegistry.instance().close_env(self)
+
+    def __enter__(self) -> ModuleEnv:
+        """入()->進with->回ModuleEnv"""
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        """入exc->調close->無"""
+        _ = (exc_type, exc, tb)
+        self.close()
 
 
 def define_event(
     event_id: str, payload_type: type[TPayload] = Empty, *, ordered: bool = False, description: str = ""
 ) -> EventMetadata[TPayload]:
-    """Declare a typed event metadata contract for @on_event subscriptions."""
+    """入id/tp->禁Any建契約->回EventMetadata|拋錯"""
     eid = event_id if isinstance(event_id, EventId) else EventId(require_pure_str(event_id, "event_id", non_empty=True))
     if _contains_any_type(payload_type) or payload_type is type(None) or not is_valid_type_annotation(payload_type):
         raise ValueError(f"define_event payload_type must be a strict non-Any annotation, got {payload_type!r}")
@@ -331,6 +380,7 @@ def define_event(
 
 @dataclass(frozen=True, slots=True)
 class _TaskDeclSpec:
+    """任務規格DTO;存CLI/安全/鎖/逾時"""
     cli: Optional[tuple[str, ...]] = None
     task_name: Optional[str] = None
     summary: str = ""
@@ -348,6 +398,7 @@ class _TaskDeclSpec:
 
 @dataclass(frozen=True, slots=True)
 class _EventDeclSpec:
+    """訂閱規格DTO;存event/filter/mapper"""
     event: EventMetadata[object] | EventId
     payload_filter: Optional[Mapping[str, tuple[JsonPrimitive, ...]]]
     mapper: Optional[Callable[[Sequence[object]], Optional[object]]]
@@ -356,7 +407,7 @@ class _EventDeclSpec:
 
 @dataclass(frozen=True, slots=True)
 class _DecoratedMethod:
-    """Immutable callable descriptor accumulating @task, @on_event, @periodic, or @on_migrate specs."""
+    """不可變描述符;累積task/event/periodic/migrate"""
 
     fn: Callable[..., object]
     task_spec: Optional[_TaskDeclSpec] = None
@@ -366,17 +417,21 @@ class _DecoratedMethod:
 
     @property
     def __wrapped__(self) -> Callable[..., object]:
+        """入()->回原fn"""
         return self.fn
 
     def __get__(self, instance: object, _owner: Optional[type[object]] = None) -> object:
+        """入inst/cls->綁MethodType或回self->回object"""
         return self if instance is None else types.MethodType(self.fn, instance)
 
     def __call__(self, *args: object, **kwargs: object) -> object:
+        """入args->轉調fn->回object"""
         return self.fn(*args, **kwargs)
 
 
 @dataclass(frozen=True, slots=True)
 class _ParsedCallableSig:
+    """簽名DTO;存參數序與型別"""
     has_req: bool
     ctx_first: bool
     input_type: type[object]
@@ -387,12 +442,14 @@ class _ParsedCallableSig:
 
 @dataclass(frozen=True, slots=True)
 class _CompiledMethodEntry:
+    """編譯項DTO;存名/描述符/簽名"""
     method_name: str
     decorated: _DecoratedMethod
     parsed_sig: _ParsedCallableSig
 
 
 def _resolve_method_hints(fn: Callable[..., object], fn_label: str) -> dict[str, object]:
+    """入fn->取Annotated提示->回dict|拋錯"""
     target = fn if isinstance(fn, (types.FunctionType, types.MethodType, types.BuiltinFunctionType)) else type(fn).__call__
     if isinstance(target, types.BuiltinFunctionType):
         return {}
@@ -415,6 +472,7 @@ def _resolve_method_hints(fn: Callable[..., object], fn_label: str) -> dict[str,
 
 
 def _contains_any_type(tp: object) -> bool:
+    """入tp->遞迴檢Any->回bool"""
     if repr(tp) == "typing.Any" or (origin := get_origin(tp)) is None:
         return repr(tp) == "typing.Any"
     args = get_args(tp)
@@ -439,6 +497,7 @@ _SDK_SCALAR_VO_TYPES: frozenset[type[object]] = frozenset(
 
 
 def _is_non_scalar_dataclass_input(tp: object) -> bool:
+    """入tp->判Empty或DTO->回bool"""
     cur = tp
     while get_origin(cur) is Annotated:
         cur = get_args(cur)[0]
@@ -455,6 +514,7 @@ def _is_non_scalar_dataclass_input(tp: object) -> bool:
 
 
 def _unwrap_cli_dto_field(raw_tp: object) -> tuple[object, object, bool]:
+    """入tp->剝Annotated驗單標記->回tuple|拋錯"""
     cur = raw_tp
     marker: object = None
     is_opt = False
@@ -481,6 +541,7 @@ def _unwrap_cli_dto_field(raw_tp: object) -> tuple[object, object, bool]:
 
 
 def _check_cli_choice_homogeneity_and_is_bool(inner_tp: object) -> tuple[bool, bool]:
+    """入tp->驗序列與同質枚舉->回雙bool|拋錯"""
     cur = inner_tp
     while get_origin(cur) is Annotated:
         cur = get_args(cur)[0]
@@ -519,6 +580,7 @@ def _check_cli_choice_homogeneity_and_is_bool(inner_tp: object) -> tuple[bool, b
 
 
 def _validate_cli_dto_option_flags(task_id: TaskId, input_type: object) -> None:
+    """入id/tp->驗Arg序與旗標碰撞->無|拋錯"""
     cur = input_type
     while get_origin(cur) is Annotated:
         cur = get_args(cur)[0]
@@ -582,6 +644,7 @@ def _validate_cli_dto_option_flags(task_id: TaskId, input_type: object) -> None:
 
 
 def _is_valid_sdk_task_input_type(tp: object) -> bool:
+    """入tp->驗可編dict->回bool"""
     cur = tp
     while get_origin(cur) is Annotated:
         cur = get_args(cur)[0]
@@ -600,6 +663,7 @@ def _is_valid_sdk_task_input_type(tp: object) -> bool:
 
 
 def _validate_sig_type(tp: object, fn_label: str, *, role: str, allow_none: bool) -> type[object]:
+    """入tp/role->禁Any,None轉Empty->回type|拋錯"""
     if tp is type(None) and allow_none:
         return Empty
     if tp is type(None) or (not allow_none and tp is TaskContext) or _contains_any_type(tp) or not is_valid_type_annotation(tp):
@@ -607,8 +671,21 @@ def _validate_sig_type(tp: object, fn_label: str, *, role: str, allow_none: bool
     return cast(type[object], tp)
 
 
+def _is_async_callable_target(fn: object) -> bool:
+    """入fn->檢async函式->回bool"""
+    if inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn):
+        return True
+    if callable(fn) and not isinstance(fn, (types.FunctionType, types.MethodType, type)):
+        call_attr = type(fn).__call__
+        return inspect.iscoroutinefunction(call_attr) or inspect.isasyncgenfunction(call_attr)
+    return False
+
+
 def _parse_callable_signature(fn: Callable[..., object], *, expect_self: bool, require_return_ann: bool) -> _ParsedCallableSig:
+    """入fn->禁async/預設值驗簽名->回簽名DTO"""
     fn_label = fn.__qualname__ if isinstance(fn, (types.FunctionType, types.MethodType, type)) else type(fn).__qualname__
+    if _is_async_callable_target(fn):
+        raise ValueError(f"Async coroutine/generator handler {fn_label} is not supported; define a synchronous handler")
     params = list(inspect.signature(fn).parameters.values())
     if any(p.kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.POSITIONAL_ONLY) or p.default is not inspect.Parameter.empty for p in params):
         raise ValueError(f"Task handler {fn_label} only supports positional parameters without defaults")
@@ -618,13 +695,13 @@ def _parse_callable_signature(fn: Callable[..., object], *, expect_self: bool, r
     has_req, ctx_first, input_type, ctx_p = len(eff) == 2, False, cast(type[object], Empty), eff[0]
     if has_req:
         p0, p1 = eff
-        ctx_first = hints.get(p0.name) is TaskContext or (p0.name == "ctx" and p0.name not in hints and p1.name in hints)
+        ctx_first = hints.get(p0.name) is TaskContext
         ctx_p, req_p = (p0, p1) if ctx_first else (p1, p0)
         if req_p.name not in hints:
             raise ValueError(f"Task parameter {req_p.name!r} on {fn_label} requires a type annotation")
         input_type = _validate_sig_type(hints[req_p.name], fn_label, role="input", allow_none=False)
-    if ctx_p.name in hints and hints[ctx_p.name] is not TaskContext:
-        raise ValueError(f"Task context parameter {ctx_p.name!r} on {fn_label} must be TaskContext")
+    if ctx_p.name not in hints or hints[ctx_p.name] is not TaskContext:
+        raise ValueError(f"Task context parameter {ctx_p.name!r} on {fn_label} must be annotated as TaskContext")
     if "return" not in hints and require_return_ann:
         raise ValueError(f"Task method {fn_label} must declare a return annotation (use -> None for Empty)")
     output_type, none_return = (
@@ -637,6 +714,7 @@ def _parse_callable_signature(fn: Callable[..., object], *, expect_self: bool, r
 
 
 def _qualify_task_id(module_id: ModuleId, raw_name: str, *, label: str = "task name", allow_foreign: bool = False) -> TaskId:
+    """入id/名->補前綴驗歸屬->回TaskId|拋錯"""
     clean = _require_token(raw_name, label)
     if "." not in clean:
         return TaskId(f"{module_id.value}.{clean}")
@@ -649,6 +727,7 @@ def _qualify_task_id(module_id: ModuleId, raw_name: str, *, label: str = "task n
 def _normalize_exec_policy(
     security: SecurityTier, lock: Optional[str], concurrency: Optional[ConcurrencyMode], *, owner: str
 ) -> tuple[SecurityTier, Optional[str], ConcurrencyMode]:
+    """入sec/lock/conc->有鎖設SERIALIZE->回tuple"""
     if not isinstance(security, SecurityTier):
         raise ValueError(f"{owner} security must be SecurityTier, got {security!r}")
     if concurrency is not None and not isinstance(concurrency, ConcurrencyMode):
@@ -659,9 +738,10 @@ def _normalize_exec_policy(
 
 
 def _resolve_task_metadata(module_id: ModuleId, entry: _CompiledMethodEntry, *, allow_foreign_module: bool = False) -> TaskMetadata[object, object]:
+    """入id/項->驗安全與DTO產契約->回契約|拋錯"""
     dec, parsed = entry.decorated, entry.parsed_sig
     if dec.is_migrate:
-        if not parsed.has_req or parsed.input_type is not MigrationRequest or not parsed.none_return:
+        if not parsed.has_req or parsed.ctx_first or parsed.input_type is not MigrationRequest or not parsed.none_return:
             raise ValueError(
                 f"@on_migrate method {entry.method_name!r} must declare (self, req: MigrationRequest, ctx: TaskContext) -> None"
             )
@@ -727,16 +807,19 @@ def _resolve_task_metadata(module_id: ModuleId, entry: _CompiledMethodEntry, *, 
 
 
 class _SdkBoundTask(Task[object, object]):
-    """Concrete Task adapter dispatching calls to a declarative method or InMemoryModule handler."""
+    """任務轉接器;存契約、fn與簽名"""
 
     def __init__(self, metadata: TaskMetadata[object, object], fn: Callable[..., object], parsed: _ParsedCallableSig) -> None:
+        """入meta/fn/sig->存欄位->無"""
         self._metadata, self._fn, self._parsed = metadata, fn, parsed
 
     @property
     def metadata(self) -> TaskMetadata[object, object]:
+        """入()->回TaskMetadata"""
         return self._metadata
 
     def run(self, req: object, ctx: TaskContext) -> object:
+        """入req/ctx->調fn驗None轉Empty->回結果|拋錯"""
         p = self._parsed
         result = self._fn(ctx) if not p.has_req else (self._fn(ctx, req) if p.ctx_first else self._fn(req, ctx))
         if p.none_return and result is not None:
@@ -745,23 +828,28 @@ class _SdkBoundTask(Task[object, object]):
 
 
 class _SdkYscbModule(YscbModule):
-    """Runtime YscbModule adapter bridging declarative Module/TaskGroup or InMemoryModule tasks."""
+    """模組轉接器;封裝任務與LIFO鉤子"""
 
     def __init__(self, module_id: ModuleId, bound_tasks: tuple[BoundTask, ...], module_obj: Optional[Module] = None, group_objs: tuple[TaskGroup[Module], ...] = ()) -> None:
+        """入id/任務/mod/grps->存欄位->無"""
         self._module_id, self._bound_tasks, self._module_obj, self._group_objs = module_id, bound_tasks, module_obj, group_objs
 
     @property
     def module_id(self) -> ModuleId:
+        """入()->回ModuleId"""
         return self._module_id
 
     def tasks(self) -> Sequence[BoundTask]:
+        """入()->回任務Sequence"""
         return self._bound_tasks
 
     def _finish_teardown(self, stack: LifoResourceStack, phase: str) -> None:
+        """入stack/p->LIFO關閉->無|拋錯"""
         if errs := stack.close_all_lifo():
             raise YscbError(ErrorCode.TEARDOWN_ERROR, f"Module {self._module_id.value!r} {phase} failed: {'; '.join(e.message for e in errs)}")
 
     def _run_hook_phase(self, workspace_root: HostPath, *, is_init: bool) -> Optional[Callable[[], None]]:
+        """入root/init->跑鉤子失敗回滾->回fn|None"""
         if self._module_obj is None:
             return None
         registry = _SdkStateRegistry.instance()
@@ -776,19 +864,23 @@ class _SdkYscbModule(YscbModule):
                 else:
                     target.on_warmup(env)
         except BaseException:
+            # Why: LIFO關DB防Windows鎖檔
             stack.close_all_lifo()
             raise
         return lambda: self._finish_teardown(stack, "teardown" if is_init else "warmup teardown")
 
     def on_init(self, workspace_root: HostPath) -> Optional[Callable[[], None]]:
+        """入root->推on_close跑on_init->回fn|None"""
         return self._run_hook_phase(workspace_root, is_init=True)
 
     def on_start(self, workspace_root: HostPath) -> Optional[Callable[[], None]]:
+        """入root->跑on_warmup->回fn|None"""
         return self._run_hook_phase(workspace_root, is_init=False)
 
 
 @dataclass(frozen=True, slots=True)
 class _CompiledClassMeta:
+    """編譯中繼DTO;存kind/id/groups/entries"""
     kind: str
     module_id: Optional[ModuleId]
     groups: tuple[type[TaskGroup[Module]], ...]
@@ -802,6 +894,7 @@ def _validate_task_and_cli_uniqueness(
     root_default_ids: frozenset[TaskId] = frozenset(),
     owner_module_id: Optional[ModuleId] = None,
 ) -> None:
+    """入契約->驗ID與CLI唯一->無|拋錯"""
     if len(root_default_ids) > 1:
         raise ValueError("At most one cli=() root default task is allowed per Module/TaskGroup")
     group_segments = {
@@ -838,6 +931,7 @@ def _validate_task_and_cli_uniqueness(
 
 
 def _collect_entries_from_class(cls_obj: type[object], namespace: Mapping[str, object], registry: _SdkStateRegistry) -> tuple[_CompiledMethodEntry, ...]:
+    """入cls/ns/表->MRO併裝飾方法->回tuple"""
     merged: dict[str, _CompiledMethodEntry] = {}
     for base in reversed(cls_obj.__mro__):
         if base not in (cls_obj, object) and (base_meta := registry.get_meta(base)) is not None and not base_meta.kind.startswith("root_"):
@@ -851,6 +945,7 @@ def _collect_entries_from_class(cls_obj: type[object], namespace: Mapping[str, o
 
 
 def _read_module_groups(cls_obj: type[Module], registry: _SdkStateRegistry) -> tuple[type[TaskGroup[Module]], ...]:
+    """入cls->驗具象互異TaskGroup->回tuple|拋錯"""
     if not isinstance(raw_groups := cls_obj.groups, (tuple, list)):
         raise ValueError(f"{cls_obj.__name__}.groups must be a tuple of TaskGroup subclasses")
     normalized: list[type[TaskGroup[Module]]] = []
@@ -872,6 +967,7 @@ def _read_module_groups(cls_obj: type[Module], registry: _SdkStateRegistry) -> t
 
 
 def _subst_generic_typevars(tp: object, subst_map: Mapping[object, object]) -> object:
+    """入tp/map->代換TypeVar->回object"""
     if tp in subst_map:
         return subst_map[tp]
     origin = get_origin(tp)
@@ -894,6 +990,7 @@ def _subst_generic_typevars(tp: object, subst_map: Mapping[object, object]) -> o
 
 
 def _assert_frozen_slots_dataclass_tree(tp: object, label: str, visited: set[object]) -> None:
+    """入tp->驗frozen+slots禁Any->無|拋錯"""
     if _contains_any_type(tp):
         raise ValueError(f"{label} forbids typing.Any: {tp!r}")
     if isinstance(tp, TypeVar):
@@ -958,6 +1055,7 @@ def _assert_frozen_slots_dataclass_tree(tp: object, label: str, visited: set[obj
 
 
 def _validate_module_config_and_ext_points(mod_cls: type[Module], mod_id: Optional[ModuleId]) -> None:
+    """入cls/id->驗別名/組態/擴充點->無|拋錯"""
     require_pure_str(mod_cls.description, f"{mod_cls.__name__}.description")
     if not isinstance(raw_aliases := mod_cls.aliases, tuple):
         raise ValueError(f"{mod_cls.__name__}.aliases must be tuple[str, ...]")
@@ -991,9 +1089,11 @@ def _validate_module_config_and_ext_points(mod_cls: type[Module], mod_id: Option
             raise ValueError(f"Invalid {mod_cls.__name__}.extension_points: {exc.detail.message}") from exc
 
 
+# Why: 定義期零反射編譯
 def _compile_declarative_class(
     cls_obj: type[object], kind: str, entries: tuple[_CompiledMethodEntry, ...], registry: _SdkStateRegistry, *, is_abstract: bool
 ) -> None:
+    """入cls/kind/項->驗唯一性註冊->無|拋錯"""
     if kind == "task_group":
         if any(e.decorated.is_migrate for e in entries):
             raise ValueError(f"@on_migrate must be declared directly on Module, not TaskGroup {cls_obj.__name__}")
@@ -1045,9 +1145,10 @@ def _compile_declarative_class(
 
 
 class _DeclarativeMeta(ABCMeta):
-    """Metaclass collecting and validating @task, @on_event, @periodic, and @on_migrate schemas on class definition."""
+    """零反射ABCMeta;定義期編譯契約"""
 
     def __new__(mcls, name: str, bases: tuple[type[object], ...], namespace: dict[str, object]) -> _DeclarativeMeta:
+        """入args->建類編譯註冊->回cls"""
         cls_obj = super().__new__(mcls, name, bases, namespace)
         registry = _SdkStateRegistry.instance()
         if (kind := registry.classify_bases(bases)) is None:
@@ -1060,16 +1161,16 @@ class _DeclarativeMeta(ABCMeta):
 
 
 class TaskGroup(Generic[TModule_co], metaclass=_DeclarativeMeta):
-    """Base class for modular groups of @task, @on_event, and @periodic methods."""
+    """任務群組基類;弱參照綁父Module"""
 
     @property
     def parent_module(self) -> Optional[TModule_co]:
-        """Return the owning Module instance bound during to_yscb_module(), if any."""
+        """入()->回父模組|None"""
         return cast(Optional[TModule_co], _SdkStateRegistry.instance().get_group_parent(self))
 
     @property
     def module(self) -> TModule_co:
-        """Return the owning Module instance bound during to_yscb_module(), raising RuntimeError if unbound."""
+        """入()->取父模組未綁拋錯->回TModule_co"""
         parent = _SdkStateRegistry.instance().get_group_parent(self)
         if parent is None:
             raise RuntimeError(
@@ -1078,19 +1179,19 @@ class TaskGroup(Generic[TModule_co], metaclass=_DeclarativeMeta):
         return cast(TModule_co, parent)
 
     def on_init(self, env: ModuleEnv) -> None:
-        """Initialize group-owned resources during module startup."""
+        """入env->空鉤子->無"""
         _ = env
 
     def on_warmup(self, env: ModuleEnv) -> None:
-        """Run non-blocking daemon warmup work after init completes."""
+        """入env->空鉤子->無"""
         _ = env
 
     def on_close(self) -> None:
-        """Release group-owned resources on teardown."""
+        """入()->空鉤子->無"""
 
 
 class Module(metaclass=_DeclarativeMeta):
-    """Declarative base class compiling @task/@on_event/@periodic/@on_migrate methods into a YscbModule."""
+    """宣告式模組基類;定義組態擴充轉YscbModule"""
 
     id: ClassVar[str] = ""
     aliases: ClassVar[tuple[str, ...]] = ()
@@ -1100,18 +1201,18 @@ class Module(metaclass=_DeclarativeMeta):
     extension_points: ClassVar[tuple[ExtensionPointSpec[object], ...]] = ()
 
     def on_init(self, env: ModuleEnv) -> None:
-        """Initialize module-owned resources during startup."""
+        """入env->空鉤子->無"""
         _ = env
 
     def on_warmup(self, env: ModuleEnv) -> None:
-        """Run non-blocking daemon warmup work after init completes."""
+        """入env->空鉤子->無"""
         _ = env
 
     def on_close(self) -> None:
-        """Release module-owned resources on teardown."""
+        """入()->空鉤子->無"""
 
     def to_yscb_module(self) -> YscbModule:
-        """Instantiate declared TaskGroups and adapt this module into a runtime YscbModule."""
+        """入()->綁群組任務註冊契約->回YscbModule|拋錯"""
         cls_obj = type(self)
         registry = _SdkStateRegistry.instance()
         meta = registry.get_meta(cls_obj)
@@ -1137,6 +1238,11 @@ class Module(metaclass=_DeclarativeMeta):
             description=require_pure_str(cls_obj.description, f"{cls_obj.__name__}.description"),
             root_default_tasks=frozenset(root_default_ids),
         )
+        register_compiled_module_contracts(
+            ymod,
+            config_type=cls_obj.config_type,
+            extension_points=tuple(cls_obj.extension_points),
+        )
         return ymod
 
 
@@ -1148,9 +1254,12 @@ def _attach_decl(
     periodic_spec: Optional[PeriodicScheduleSpec] = None,
     is_migrate: bool = False,
 ) -> _TFn:
+    """入fn/spec->禁async與非法疊加->回描述符"""
     if isinstance(target, (classmethod, staticmethod, property)) or not callable(target):
         raise ValueError("@task, @on_event, @periodic, and @on_migrate can only decorate instance methods")
     base = target if isinstance(target, _DecoratedMethod) else _DecoratedMethod(fn=target)
+    if _is_async_callable_target(base.fn):
+        raise ValueError("@task, @on_event, @periodic, and @on_migrate do not support async coroutine/generator methods")
     if is_migrate or base.is_migrate:
         if base.is_migrate and is_migrate:
             raise ValueError("Duplicate @on_migrate decorator on the same method")
@@ -1180,6 +1289,7 @@ def _attach_decl(
 
 
 def _normalize_cli_tokens(cli: Optional[str | tuple[str, ...]]) -> Optional[tuple[str, ...]]:
+    """入cli->切分驗無空白->回tuple|None|拋錯"""
     if cli is None:
         return None
     if type(cli) is str:
@@ -1195,6 +1305,7 @@ def _normalize_cli_tokens(cli: Optional[str | tuple[str, ...]]) -> Optional[tupl
 
 
 def _validate_note_lines(lines: object, label: str) -> tuple[str, ...]:
+    """入lines->驗非空tuple->回tuple|拋錯"""
     if not isinstance(lines, tuple):
         raise ValueError(f"@task {label} must be tuple[str, ...], got {type(lines).__name__}")
     out: list[str] = []
@@ -1206,6 +1317,11 @@ def _validate_note_lines(lines: object, label: str) -> tuple[str, ...]:
     return tuple(out)
 
 
+@overload
+def task(cli: _TFn, /) -> _TFn: ...
+
+
+@overload
 def task(
     cli: Optional[str | tuple[str, ...]] = None,
     *,
@@ -1221,8 +1337,26 @@ def task(
     concurrency: Optional[ConcurrencyMode] = None,
     equivalence_fn: Optional[Callable[[TIn], str]] = None,
     timeout_ms: Optional[int] = None,
-) -> Callable[[_TFn], _TFn]:
-    """Declare an SDK and optional CLI task on a Module or TaskGroup method."""
+) -> Callable[[_TFn], _TFn]: ...
+
+
+def task(
+    cli: _TFn | Optional[str | tuple[str, ...]] = None,
+    *,
+    name: Optional[str] = None,
+    summary: str = "",
+    aliases: tuple[str, ...] = (),
+    usage_pros: tuple[str, ...] = (),
+    usage_cons: tuple[str, ...] = (),
+    dispatch_mode: DispatchMode = DispatchMode.HYBRID,
+    interactive_tty: bool = False,
+    security: SecurityTier = SecurityTier.SAFE,
+    lock: Optional[str] = None,
+    concurrency: Optional[ConcurrencyMode] = None,
+    equivalence_fn: Optional[Callable[[TIn], str]] = None,
+    timeout_ms: Optional[int] = None,
+) -> _TFn | Callable[[_TFn], _TFn]:
+    """入fn或選項->掛規格->回裝飾器|fn"""
     if (
         callable(cli)
         and name is None
@@ -1238,8 +1372,8 @@ def task(
         and equivalence_fn is None
         and timeout_ms is None
     ):
-        return cast(Callable[[_TFn], _TFn], _attach_decl(cast(_TFn, cli), task_spec=_TaskDeclSpec()))
-    cli_tokens = _normalize_cli_tokens(cli)
+        return _attach_decl(cast(_TFn, cli), task_spec=_TaskDeclSpec())
+    cli_tokens = _normalize_cli_tokens(cast(Optional[str | tuple[str, ...]], cli))
     if not isinstance(aliases, tuple):
         raise ValueError(f"@task aliases must be tuple[str, ...], got {type(aliases).__name__}")
     pros_tup = _validate_note_lines(usage_pros, "usage_pros")
@@ -1272,7 +1406,7 @@ def task(
 
 
 def on_migrate() -> Callable[[_TFn], _TFn]:
-    """Mark a Module method (self, req: MigrationRequest, ctx: TaskContext) -> None as its upgrade migration handler."""
+    """入()->建遷移裝飾器->回fn"""
     return lambda target: _attach_decl(target, is_migrate=True)
 
 
@@ -1282,7 +1416,7 @@ def on_event(
     payload_filter: Optional[Mapping[str, Sequence[JsonPrimitive]]] = None,
     mapper: Optional[Callable[[Sequence[TPayload]], Optional[TIn]]] = None,
 ) -> Callable[[_TFn], _TFn]:
-    """Bind a Module or TaskGroup method to an event stream with optional filter and batch mapper."""
+    """入ev/filter/map->掛訂閱->回裝飾器|拋錯"""
     if isinstance(event, EventMetadata):
         evt_ref, payload_type = cast(EventMetadata[object], event), event.payload_type
     elif isinstance(event, EventId) or type(event) is str:
@@ -1296,15 +1430,16 @@ def on_event(
 
 
 def periodic(interval_sec: float, *, enabled_config_key: Optional[str] = None, interval_config_key: Optional[str] = None) -> Callable[[_TFn], _TFn]:
-    """Schedule a Module or TaskGroup method periodically inside the daemon host."""
+    """入秒/鍵->掛排程->回裝飾器"""
     spec = PeriodicScheduleSpec(default_interval_sec=interval_sec, enabled_config_key=enabled_config_key, interval_config_key=interval_config_key)
     return lambda target: _attach_decl(target, periodic_spec=spec)
 
 
 class InMemoryModule:
-    """Mutable test fixture registering callable tasks without .modules/ disk artifacts."""
+    """測試模組建構器;收唯一任務出YscbModule"""
 
     def __init__(self, module_id: str) -> None:
+        """入id->轉ModuleId建串列->無"""
         self._module_id = module_id if isinstance(module_id, ModuleId) else ModuleId(require_pure_str(module_id, "module_id", non_empty=True))
         self._tasks: list[BoundTask] = []
         self._seen_ids: set[TaskId] = set()
@@ -1319,10 +1454,12 @@ class InMemoryModule:
         lock: Optional[str] = None,
         concurrency: Optional[ConcurrencyMode] = None,
     ) -> InMemoryModule:
-        """Register a callable task handler and return self for fluent chaining."""
+        """入name/fn->驗同步唯一註冊->回self"""
         raw_fn = handler.fn if isinstance(handler, _DecoratedMethod) else handler
         if isinstance(raw_fn, (classmethod, staticmethod, property)) or not callable(raw_fn):
             raise ValueError("InMemoryModule.add_task handler must be callable")
+        if _is_async_callable_target(raw_fn):
+            raise ValueError("InMemoryModule.add_task does not support async coroutine/generator handlers")
         eff_sec, norm_lock, eff_conc = _normalize_exec_policy(security, lock, concurrency, owner="InMemoryModule")
         decl = _TaskDeclSpec(task_name=_require_token(name, "InMemoryModule task name"), summary=require_pure_str(summary, "summary"), security=eff_sec, lock=norm_lock, concurrency=eff_conc)
         parsed = _parse_callable_signature(raw_fn, expect_self=False, require_return_ann=False)
@@ -1334,7 +1471,7 @@ class InMemoryModule:
         return self
 
     def to_yscb_module(self) -> YscbModule:
-        """Build an immutable YscbModule adapter from all registered tasks."""
+        """入()->建_SdkYscbModule->回YscbModule"""
         ymod = _SdkYscbModule(self._module_id, tuple(self._tasks))
         register_compiled_module_surface_meta(ymod, aliases=(), description="")
         return ymod

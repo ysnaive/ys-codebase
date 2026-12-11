@@ -1,3 +1,6 @@
-"""Domain 5: Execution engine (event, lifecycle, rpc, runtime, daemon)."""
+"""職責:執行域頂層套件,無業務邏輯
+信任:內部靜態邊界
+並發:零狀態零I/O,空__all__
+"""
 
 __all__: tuple[str, ...] = ()

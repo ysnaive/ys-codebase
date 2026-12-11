@@ -10,7 +10,11 @@ from pathlib import Path
 import signal
 import sys
 import threading
+import gc
 from typing import Final, Mapping, Optional, Sequence
+import warnings
+
+warnings.simplefilter("error", ResourceWarning)
 
 _THIS_DIR: Final[Path] = Path(__file__).resolve().parent
 _CORE_V2_ROOT: Final[Path] = _THIS_DIR.parent
@@ -19,9 +23,10 @@ for _sys_entry in (str(_CORE_V2_ROOT), str(_CORE_SRC_ROOT)):
     if _sys_entry not in sys.path:
         sys.path.insert(0, _sys_entry)
 
-from core.execution.daemon import DaemonWatcherConfig, SingleFlightDaemonSpawner, WorkspaceDaemon
-from core.execution.rpc import DaemonConnectionConfig, PersistentRpcSession
+from core.execution.daemon import DaemonWatcherConfig, SingleFlightDaemonSpawner, WorkspaceDaemon, query_daemon_control
+from core.execution.rpc import DaemonConnectionConfig, FrameKind, PersistentRpcSession
 from core.execution.runtime import (
+    BoundTask,
     CallerSurface,
     CliBindingSpec,
     ClientRoutingPolicy,
@@ -37,9 +42,13 @@ from core.execution.runtime import (
     SecurityTier,
     SelfMutationScope,
     SubscriptionRouteSpec,
+    Task,
+    TaskContext,
     TaskExposure,
+    TaskMetadata,
     TaskRouteSpec,
     VfsEchoGuardPort,
+    YscbModule,
 )
 from core.filesystem.fs import FileLock, atomic_write_json, read_json_dict
 from core.foundation import (
@@ -262,6 +271,42 @@ def resolve_dedicated_venv_py(hint_path: HostPath) -> HostPath:
     return hint_path if hint_path.path.is_file() else HostPath(Path(sys.executable))
 
 
+@dataclass(frozen=True, slots=True)
+class _HarnessEmptyIn:
+    pass
+
+
+class _HarnessReloadCoreTask(Task[_HarnessEmptyIn, str]):
+    @property
+    def metadata(self) -> TaskMetadata[_HarnessEmptyIn, str]:
+        return TaskMetadata(
+            TaskId("core.harness_reload_core"),
+            _HarnessEmptyIn,
+            str,
+            exposure=TaskExposure.SDK_ONLY,
+            dispatch_mode=DispatchMode.COLD_ONLY,
+        )
+
+    def run(self, req: _HarnessEmptyIn, ctx: TaskContext) -> str:
+        _ = req
+        ack = query_daemon_control(
+            ctx.workspace_root.join(".cache"),
+            ctx.workspace_root,
+            FrameKind.CONTROL_RELOAD,
+            {"modules": ["core"]},
+        )
+        return f"handoff={bool(ack and ack.get('handoff'))}"
+
+
+class _HarnessCoreModule(YscbModule):
+    @property
+    def module_id(self) -> ModuleId:
+        return ModuleId("core")
+
+    def tasks(self) -> Sequence[BoundTask]:
+        return (_HarnessReloadCoreTask(),)
+
+
 def build_dispatcher_for_workspace(
     ws: HostPath,
     venv_python: HostPath,
@@ -301,6 +346,7 @@ def build_dispatcher_for_workspace(
             daemon_spawner=None,
             connection_config=DaemonConnectionConfig(enabled=not sandbox_restricted, auto_spawn=False),
             is_daemon_host=False,
+            in_memory_modules=(_HarnessCoreModule(),),
             child_dispatcher_factory=_child_factory,
         )
         return RuntimeDispatcher(workspace_root=child_ws, cache_dir=c_cache, module_provider=c_prov, options=c_opts)
@@ -311,6 +357,7 @@ def build_dispatcher_for_workspace(
         connection_config=DaemonConnectionConfig(enabled=not sandbox_restricted, auto_spawn=not sandbox_restricted),
         is_daemon_host=is_daemon_host,
         persistent_rpc_session=persistent_session,
+        in_memory_modules=(_HarnessCoreModule(),),
         child_dispatcher_factory=_child_factory,
     )
     disp = RuntimeDispatcher(workspace_root=ws, cache_dir=cache_dir, module_provider=provider, options=opts)
@@ -463,11 +510,37 @@ __all__ = (
 
 
 def _main(argv: Sequence[str]) -> int:
-    if argv and argv[0] == "--daemon-entry":
-        return daemon_process_main(argv[1], argv[2], argv[3])
-    if argv and argv[0] == "--cli-oneshot":
-        return cli_oneshot_main(argv[1], argv[2], argv[3], argv[4], argv[5], argv[6])
-    return 2
+    unraisable_rw: list[str] = []
+    prev_hook = sys.unraisablehook
+
+    def _boot_unraisable_hook(args: sys.UnraisableHookArgs) -> None:
+        exc_val = args.exc_value
+        is_rw = isinstance(exc_val, ResourceWarning) or (
+            isinstance(args.exc_type, type) and issubclass(args.exc_type, ResourceWarning)
+        )
+        if is_rw:
+            try:
+                unraisable_rw.append(f"{args.err_msg}: {exc_val!r}")
+            except Exception:
+                unraisable_rw.append(str(args.err_msg))
+        prev_hook(args)
+
+    sys.unraisablehook = _boot_unraisable_hook
+    try:
+        if argv and argv[0] == "--daemon-entry":
+            rc = daemon_process_main(argv[1], argv[2], argv[3])
+        elif argv and argv[0] == "--cli-oneshot":
+            rc = cli_oneshot_main(argv[1], argv[2], argv[3], argv[4], argv[5], argv[6])
+        else:
+            return 2
+        gc.collect()
+        gc.collect()
+        if unraisable_rw:
+            sys.stderr.write(f"ResourceWarning in _boot subprocess: {unraisable_rw}\n")
+            return 99
+        return rc
+    finally:
+        sys.unraisablehook = prev_hook
 
 
 if __name__ == "__main__":

@@ -1,4 +1,8 @@
-"""Semantic URI mount table, Scheme B 15 standard protocols, cycle detection, and health diagnostics."""
+"""語意 URI 掛載路由表、Scheme B 15 標準協定、別名防環與健康診斷。
+職責邊界: 組裝 MountRule 與覆寫 VfsProvider 為無單例 UriMountTable，執行別名展開、能力收緊與 HostPath 雙向轉換; 不做授權裁決。
+信任等級: 路由核心邊界，公開入口強制驗 scheme、值物件型別、未綁定 @/ 與根目錄符號連結/重解析點。
+並發與跨平台: 建構後全不可變(無鎖並發查詢)，反向匹配依 comparison_key 與 normcase 保持決定性。
+"""
 
 from __future__ import annotations
 
@@ -31,6 +35,7 @@ from core.foundation.primitives import (
     require_pure_bool,
     require_pure_str,
     require_typed_tuple,
+    safe_realpath,
 )
 
 _MOUNT_SCHEME_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)*$")
@@ -73,6 +78,7 @@ _CAPS_RW_EPHEMERAL: Final[VfsCapabilities] = (
 
 
 def _validate_mount_scheme_str(scheme: str, *, label: str = "scheme") -> str:
+    """scheme 與 label -> 驗非空純 str 與點分正則 -> scheme，非法拋錯。"""
     require_pure_str(scheme, label, non_empty=True)
     if _MOUNT_SCHEME_RE.fullmatch(scheme) is None:
         raise ValueError(f"Invalid VFS {label}: {scheme!r}")
@@ -80,6 +86,7 @@ def _validate_mount_scheme_str(scheme: str, *, label: str = "scheme") -> str:
 
 
 def _format_undefined_remediation(rule: Optional[MountRule], scheme: str) -> str:
+    """選填 MountRule 與 scheme -> 依模組與 config_binding 組裝 CLI 指引 -> str。"""
     if rule is not None and rule.provider_module is not None and rule.config_binding is not None:
         mod_str = rule.provider_module.value
         key_str = rule.config_binding
@@ -94,6 +101,7 @@ def _format_undefined_remediation(rule: Optional[MountRule], scheme: str) -> str
 
 
 def _resolve_standard_subdir(yscb_root: HostPath, subdir: str) -> HostPath:
+    """yscb_root 與 subdir -> resolve_contained_subpath 驗包含與無連結(含I/O) -> HostPath，SECURITY_GATED 轉 ACCESS_DENIED。"""
     try:
         return resolve_contained_subpath(yscb_root, subdir)
     except YscbError as exc:
@@ -104,7 +112,7 @@ def _resolve_standard_subdir(yscb_root: HostPath, subdir: str) -> HostPath:
 
 @dataclass(frozen=True, slots=True)
 class MountRule:
-    """Pure value-object mount declaration assembled by the workspace composition root."""
+    """協定掛載宣告值物件; Post-init: 雙目標互斥且 @/ 已綁定 provider_module。"""
 
     scheme: str
     target_path: Optional[HostPath] = None
@@ -115,6 +123,7 @@ class MountRule:
     description: str = ""
 
     def __post_init__(self) -> None:
+        """欄位 -> 驗 scheme、雙目標互斥與純型別，並綁定 @/ 佔位符 -> 違規拋錯。"""
         _validate_mount_scheme_str(self.scheme, label="MountRule.scheme")
         if self.target_path is not None and not isinstance(self.target_path, HostPath):
             raise ValueError(f"MountRule.target_path must be HostPath or None, got {self.target_path!r}")
@@ -129,6 +138,7 @@ class MountRule:
         if self.config_binding is not None:
             require_pure_str(self.config_binding, "MountRule.config_binding", non_empty=True)
         require_pure_str(self.description, "MountRule.description")
+        # Why: 建構期綁定 @/ 佔位符，杜絕執行期殘留未解析模組。
         if self.target_uri is not None and self.target_uri.uses_module_placeholder:
             if self.provider_module is None:
                 raise ValueError(
@@ -139,13 +149,14 @@ class MountRule:
 
 @dataclass(frozen=True, slots=True)
 class MountHealthEntry:
-    """Health diagnostic entry for a single mounted VFS scheme."""
+    """協定健康診斷值物件; Post-init: scheme 合法且 healthy/detail 為純 bool/str。"""
 
     scheme: str
     healthy: bool
     detail: str
 
     def __post_init__(self) -> None:
+        """三欄位 -> 驗 scheme 正則、純 bool 與純 str -> 違規拋錯。"""
         _validate_mount_scheme_str(self.scheme, label="MountHealthEntry.scheme")
         require_pure_bool(self.healthy, "MountHealthEntry.healthy")
         require_pure_str(self.detail, "MountHealthEntry.detail")
@@ -158,7 +169,7 @@ def build_standard_mount_rules(
     project_root: Optional[HostPath] = None,
     extra_rules: Sequence[MountRule] = (),
 ) -> tuple[MountRule, ...]:
-    """Build the canonical Scheme B 15 standard semantic VFS mount rules plus validated extra rules."""
+    """host_dir/yscb_root/project_root/extra_rules -> 拒連結根(含I/O)、建 15 標準規則並驗無重名 -> 元組，連結拋 ACCESS_DENIED。"""
     if not isinstance(host_dir, HostPath):
         raise ValueError(f"build_standard_mount_rules requires HostPath host_dir, got {host_dir!r}")
     if not isinstance(yscb_root, HostPath):
@@ -291,9 +302,10 @@ def build_standard_mount_rules(
 
 
 class _VfsUndefinedProvider:
-    """Placeholder provider for !undefined mount rules raising deterministic URI_UNDEFINED on access."""
+    """對應 !undefined 規則之佔位 VfsProvider; 所有操作恆拋附修復指引之 URI_UNDEFINED。"""
 
     def __init__(self, scheme: str, base_capabilities: VfsCapabilities, description: str, remediation: str) -> None:
+        """scheme/能力/描述/remediation -> 存唯讀屬性 -> 無回傳。"""
         self._scheme = scheme
         self._base_capabilities = base_capabilities
         self._description = description
@@ -301,17 +313,21 @@ class _VfsUndefinedProvider:
 
     @property
     def scheme(self) -> str:
+        """屬性 -> 協定名 -> 純 str。"""
         return self._scheme
 
     @property
     def base_capabilities(self) -> VfsCapabilities:
+        """屬性 -> 基礎 VfsCapabilities -> 不拋錯。"""
         return self._base_capabilities
 
     @property
     def description(self) -> str:
+        """屬性 -> 描述 -> 純 str。"""
         return self._description
 
     def _raise_undefined(self, uri: SemanticUri) -> NoReturn:
+        """SemanticUri -> 組裝 remediation 錯誤 -> 恆拋 URI_UNDEFINED。"""
         raise YscbError(
             ErrorCode.URI_UNDEFINED,
             f"Semantic URI scheme '{self._scheme}://' is undefined while accessing '{uri}'.",
@@ -319,18 +335,23 @@ class _VfsUndefinedProvider:
         )
 
     def get_capabilities(self, uri: SemanticUri) -> VfsCapabilities:
+        """URI -> 委派 _raise_undefined -> 拋 URI_UNDEFINED。"""
         self._raise_undefined(uri)
 
     def exists(self, uri: SemanticUri) -> bool:
+        """URI -> 委派 _raise_undefined -> 拋 URI_UNDEFINED。"""
         self._raise_undefined(uri)
 
     def stat(self, uri: SemanticUri) -> VfsStat:
+        """URI -> 委派 _raise_undefined -> 拋 URI_UNDEFINED。"""
         self._raise_undefined(uri)
 
     def read_bytes(self, uri: SemanticUri) -> bytes:
+        """URI -> 委派 _raise_undefined -> 拋 URI_UNDEFINED。"""
         self._raise_undefined(uri)
 
     def open_read(self, uri: SemanticUri) -> BinaryIO:
+        """URI -> 委派 _raise_undefined -> 拋 URI_UNDEFINED。"""
         self._raise_undefined(uri)
 
     def write_bytes_atomic(
@@ -340,31 +361,37 @@ class _VfsUndefinedProvider:
         *,
         before_replace: Optional[BeforeReplaceHook] = None,
     ) -> None:
+        """URI/data/hook -> 委派 _raise_undefined -> 拋 URI_UNDEFINED。"""
         _ = (data, before_replace)
         self._raise_undefined(uri)
 
     def delete(self, uri: SemanticUri, *, recursive: bool = False) -> bool:
+        """URI/recursive -> 委派 _raise_undefined -> 拋 URI_UNDEFINED。"""
         _ = recursive
         self._raise_undefined(uri)
 
     def move(self, src: SemanticUri, dst: SemanticUri) -> None:
+        """src/dst -> 以 src 委派 _raise_undefined -> 拋 URI_UNDEFINED。"""
         _ = dst
         self._raise_undefined(src)
 
     def mkdir(self, uri: SemanticUri, *, parents: bool = True) -> None:
+        """URI/parents -> 委派 _raise_undefined -> 拋 URI_UNDEFINED。"""
         _ = parents
         self._raise_undefined(uri)
 
     def iter_entries(self, uri: SemanticUri, *, recursive: bool = False) -> Iterator[SemanticUri]:
+        """URI/recursive -> 委派 _raise_undefined -> 拋 URI_UNDEFINED。"""
         _ = recursive
         self._raise_undefined(uri)
 
     def try_get_physical_path(self, uri: SemanticUri) -> Optional[HostPath]:
+        """URI -> 委派 _raise_undefined -> 拋 URI_UNDEFINED。"""
         self._raise_undefined(uri)
 
 
 class _VfsSubpathAliasProvider:
-    """Delegating VfsProvider mapping a custom scheme onto a contained subpath of a target scheme."""
+    """映射別名至終端子路徑之委派 VfsProvider; Post-init 以 _effective_capabilities 收緊權限。"""
 
     def __init__(
         self,
@@ -374,6 +401,7 @@ class _VfsSubpathAliasProvider:
         effective_capabilities: VfsCapabilities,
         description: str,
     ) -> None:
+        """scheme/target_provider/prefix_uri/caps/desc -> 綁定不可變欄位 -> 無回傳。"""
         self._scheme = scheme
         self._target_provider = target_provider
         self._prefix_uri = prefix_uri
@@ -382,17 +410,21 @@ class _VfsSubpathAliasProvider:
 
     @property
     def scheme(self) -> str:
+        """屬性 -> 別名協定名 -> 純 str。"""
         return self._scheme
 
     @property
     def base_capabilities(self) -> VfsCapabilities:
+        """屬性 -> 收緊後 VfsCapabilities -> 不拋錯。"""
         return self._effective_capabilities
 
     @property
     def description(self) -> str:
+        """屬性 -> 描述 -> 純 str。"""
         return self._description
 
     def _map_uri(self, uri: SemanticUri, *, allow_root: bool) -> SemanticUri:
+        """URI 與 allow_root -> 驗型別、scheme、無 @/ 與非空根後接 _prefix_uri -> 終端 URI，違規拋錯/ACCESS_DENIED。"""
         if not isinstance(uri, SemanticUri):
             raise ValueError(f"Expected SemanticUri, got {uri!r}")
         if uri.scheme != self._scheme:
@@ -406,29 +438,33 @@ class _VfsSubpathAliasProvider:
         return self._prefix_uri.join(uri.rel_path)
 
     def _unmap_entry(self, target_entry: SemanticUri) -> Optional[SemanticUri]:
+        """終端 URI -> 剝離 _prefix_uri 前綴並濾除空路徑與 @ 區段 -> 別名 URI 或 None。"""
         if target_entry.scheme != self._prefix_uri.scheme:
             return None
         base_rel = self._prefix_uri.rel_path
         if not base_rel:
-            if not target_entry.rel_path or target_entry.rel_path.split("/", 1)[0] == "@":
+            if not target_entry.rel_path or "@" in target_entry.rel_path.split("/"):
                 return None
             return SemanticUri(self._scheme, target_entry.rel_path)
         prefix = f"{base_rel}/"
         if not target_entry.rel_path.startswith(prefix):
             return None
         sub_rel = target_entry.rel_path[len(prefix) :]
-        if not sub_rel or sub_rel.split("/", 1)[0] == "@":
+        if not sub_rel or "@" in sub_rel.split("/"):
             return None
         return SemanticUri(self._scheme, sub_rel)
 
     def get_capabilities(self, uri: SemanticUri) -> VfsCapabilities:
+        """URI -> 映射查底層能力並與 _effective_capabilities 取交集 -> VfsCapabilities。"""
         mapped = self._map_uri(uri, allow_root=True)
         return self._target_provider.get_capabilities(mapped) & self._effective_capabilities
 
     def exists(self, uri: SemanticUri) -> bool:
+        """URI -> 映射終端子路徑委派 exists -> bool。"""
         return self._target_provider.exists(self._map_uri(uri, allow_root=True))
 
     def stat(self, uri: SemanticUri) -> VfsStat:
+        """URI -> 委派 stat，存在且無 WRITABLE 時覆寫 is_readonly=True -> VfsStat。"""
         raw_st = self._target_provider.stat(self._map_uri(uri, allow_root=True))
         if not raw_st.exists:
             return raw_st
@@ -443,11 +479,13 @@ class _VfsSubpathAliasProvider:
         )
 
     def read_bytes(self, uri: SemanticUri) -> bytes:
+        """非根 URI -> 驗 READABLE 後映射讀取 -> bytes，無權或根拋 ACCESS_DENIED。"""
         if VfsCapabilities.READABLE not in self._effective_capabilities:
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Scheme '{self._scheme}://' is not readable.")
         return self._target_provider.read_bytes(self._map_uri(uri, allow_root=False))
 
     def open_read(self, uri: SemanticUri) -> BinaryIO:
+        """非根 URI -> 驗 READABLE 後映射開串流 -> 須關閉之 BinaryIO，無權或根拋 ACCESS_DENIED。"""
         if VfsCapabilities.READABLE not in self._effective_capabilities:
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Scheme '{self._scheme}://' is not readable.")
         return self._target_provider.open_read(self._map_uri(uri, allow_root=False))
@@ -459,6 +497,7 @@ class _VfsSubpathAliasProvider:
         *,
         before_replace: Optional[BeforeReplaceHook] = None,
     ) -> None:
+        """非根 URI/data/hook -> 驗 WRITABLE 後映射原子寫入 -> 唯讀拋 READONLY_VIOLATION，根拋 ACCESS_DENIED。"""
         if VfsCapabilities.WRITABLE not in self._effective_capabilities:
             raise YscbError(ErrorCode.READONLY_VIOLATION, f"Alias scheme '{self._scheme}://' is read-only.")
         self._target_provider.write_bytes_atomic(
@@ -468,11 +507,13 @@ class _VfsSubpathAliasProvider:
         )
 
     def delete(self, uri: SemanticUri, *, recursive: bool = False) -> bool:
+        """非根 URI/recursive -> 驗 WRITABLE 後映射刪除 -> bool，唯讀拋 READONLY_VIOLATION，根拋 ACCESS_DENIED。"""
         if VfsCapabilities.WRITABLE not in self._effective_capabilities:
             raise YscbError(ErrorCode.READONLY_VIOLATION, f"Alias scheme '{self._scheme}://' is read-only.")
         return self._target_provider.delete(self._map_uri(uri, allow_root=False), recursive=recursive)
 
     def move(self, src: SemanticUri, dst: SemanticUri) -> None:
+        """非根 src/dst -> 驗 WRITABLE 後雙端映射搬移 -> 唯讀拋 READONLY_VIOLATION，根或異協定拋錯。"""
         if VfsCapabilities.WRITABLE not in self._effective_capabilities:
             raise YscbError(ErrorCode.READONLY_VIOLATION, f"Alias scheme '{self._scheme}://' is read-only.")
         self._target_provider.move(
@@ -481,9 +522,11 @@ class _VfsSubpathAliasProvider:
         )
 
     def mkdir(self, uri: SemanticUri, *, parents: bool = True) -> None:
+        """URI/parents -> 驗 WRITABLE 後映射，parents=False 時先具現化前綴根再建目錄 -> 唯讀拋 READONLY_VIOLATION。"""
         if VfsCapabilities.WRITABLE not in self._effective_capabilities:
             raise YscbError(ErrorCode.READONLY_VIOLATION, f"Alias scheme '{self._scheme}://' is read-only.")
         mapped = self._map_uri(uri, allow_root=True)
+        # Why: 別名根對應未建子目錄時，自動補齊前綴維持虛擬根語意。
         if not parents and not uri.rel_path and self._prefix_uri.rel_path:
             self._target_provider.mkdir(mapped, parents=True)
             return
@@ -492,6 +535,7 @@ class _VfsSubpathAliasProvider:
         self._target_provider.mkdir(mapped, parents=parents)
 
     def iter_entries(self, uri: SemanticUri, *, recursive: bool = False) -> Iterator[SemanticUri]:
+        """URI/recursive -> 驗 ENUMERABLE 後列舉並以 _unmap_entry 重映射 -> 迭代器，無權拋 ACCESS_DENIED。"""
         if VfsCapabilities.ENUMERABLE not in self._effective_capabilities:
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Scheme '{self._scheme}://' is not enumerable.")
         mapped = self._map_uri(uri, allow_root=True)
@@ -503,7 +547,9 @@ class _VfsSubpathAliasProvider:
         return iter(remapped)
 
     def try_get_physical_path(self, uri: SemanticUri) -> Optional[HostPath]:
+        """URI -> 無 PHYSICAL_PATH 仍跑未遮罩解析觸發安全檢查再回 None，否則委派 -> Optional[HostPath]。"""
         mapped = self._map_uri(uri, allow_root=True)
+        # Why: 遮蔽 PHYSICAL_PATH 仍跑底層解析，確保連結逃逸照常拋錯。
         if VfsCapabilities.PHYSICAL_PATH not in self._effective_capabilities:
             _ = vfs_try_resolve_unmasked_host_path(self._target_provider, mapped)
             return None
@@ -512,19 +558,24 @@ class _VfsSubpathAliasProvider:
 
 @dataclass(frozen=True, slots=True)
 class _VfsResolvedAliasTarget:
+    """別名鏈展開後之終端 scheme、相對前綴與收緊能力紀錄。"""
     terminal_scheme: str
     prefix_rel: str
     tightened_caps: VfsCapabilities
 
 
+# Why: 固定「基底>最長根>可寫>宣告序」四鍵，確保反向轉 URI 唯一決定性。
 @dataclass(order=True, frozen=True, slots=True)
 class _VfsPhysicalReverseEntry:
+    """依(基底、最長根、可寫、宣告序)四鍵排序之實體根反向路由項目。"""
     alias_rank: int
     neg_root_len: int
     ro_rank: int
     order_index: int
     scheme: str
     root_path: HostPath
+    root_cmp_trimmed: str
+    root_cmp_prefix: str
 
 
 def _make_reverse_entry(
@@ -535,33 +586,58 @@ def _make_reverse_entry(
     is_writable: bool,
     order_index: int,
 ) -> _VfsPhysicalReverseEntry:
+    """scheme/root_path/旗標/序號 -> 算比較鍵前綴與排序權重 -> _VfsPhysicalReverseEntry。"""
+    trimmed = root_path.comparison_key.rstrip("/\\")
+    prefix = f"{trimmed}{os.sep}" if trimmed else os.sep
     return _VfsPhysicalReverseEntry(
         alias_rank=1 if is_alias else 0,
-        neg_root_len=-len(root_path.comparison_key.rstrip("/\\")),
+        neg_root_len=-len(trimmed),
         ro_rank=0 if is_writable else 1,
         order_index=order_index,
         scheme=scheme,
         root_path=root_path,
+        root_cmp_trimmed=trimmed,
+        root_cmp_prefix=prefix,
     )
 
 
-def _match_reverse_entry(entry: _VfsPhysicalReverseEntry, abs_path: HostPath) -> Optional[SemanticUri]:
-    if not is_contained_nonsymlink_path(entry.root_path, abs_path, allow_equal=True):
+def _match_reverse_entry_fast(
+    entry: _VfsPhysicalReverseEntry,
+    abs_path: HostPath,
+    cand_trimmed: str,
+) -> Optional[SemanticUri]:
+    """反向項/abs_path/比較鍵 -> 比對前綴並以 OS 排除連結根與 realpath 偏差，切分合法區段 -> SemanticUri 或 None。"""
+    if cand_trimmed != entry.root_cmp_trimmed and not cand_trimmed.startswith(entry.root_cmp_prefix):
         return None
-    if abs_path == entry.root_path:
+    raw_root = str(entry.root_path)
+    if is_symlink_or_reparse(raw_root):
+        return None
+    if os.path.lexists(raw_root) and os.path.normcase(safe_realpath(raw_root)).rstrip("/\\") != entry.root_cmp_trimmed:
+        return None
+    if cand_trimmed == entry.root_cmp_trimmed:
         return SemanticUri(entry.scheme, "")
-    try:
-        rel_os = os.path.relpath(str(abs_path), str(entry.root_path))
-    except ValueError:
-        return None
-    parts = tuple(p for p in Path(rel_os).parts if p not in ("", "."))
-    if not parts or parts[0] == "@" or any(not is_valid_relative_segment(p) for p in parts):
+    raw_abs = str(abs_path)
+    abs_parts = Path(raw_abs).parts
+    root_parts = entry.root_path.path.parts
+    if len(abs_parts) > len(root_parts) and all(
+        os.path.normcase(a) == os.path.normcase(b) for a, b in zip(abs_parts[: len(root_parts)], root_parts)
+    ):
+        parts = tuple(p for p in abs_parts[len(root_parts) :] if p not in ("", "."))
+    else:
+        if not is_contained_nonsymlink_path(entry.root_path, abs_path, allow_equal=True):
+            return None
+        try:
+            rel_os = os.path.relpath(raw_abs, raw_root)
+        except ValueError:
+            return None
+        parts = tuple(p for p in Path(rel_os).parts if p not in ("", "."))
+    if not parts or "@" in parts or any(not is_valid_relative_segment(p) for p in parts):
         return None
     return SemanticUri(entry.scheme, "/".join(parts))
 
 
 class UriMountTable:
-    """Zero-singleton semantic URI routing and mount table with cycle detection and health checks."""
+    """零單例 URI 正反向掛載路由表; Post-init 完成防環展開、提供者綁定與反向排序後不可變，支援無鎖並發查詢。"""
 
     def __init__(
         self,
@@ -569,6 +645,7 @@ class UriMountTable:
         *,
         providers: Optional[Mapping[str, VfsProvider]] = None,
     ) -> None:
+        """rules 與選填 providers -> 驗重名、展開別名防環、建提供者並排序反向根 -> 重名或型別拋 ValueError，成環拋 URI_CYCLE。"""
         validated_rules = require_typed_tuple(rules, MountRule, "rules")
         rules_by_scheme: dict[str, MountRule] = {}
         for rule in validated_rules:
@@ -705,9 +782,11 @@ class UriMountTable:
         )
 
     def list_rules(self) -> tuple[MountRule, ...]:
+        """無參數 -> 凍結 MountRule 元組[無鎖] -> 順序一致。"""
         return self._rules
 
     def get_provider(self, scheme: str) -> VfsProvider:
+        """scheme -> 驗語法後查不可變映射 -> VfsProvider，未註冊拋 URI_UNDEFINED，非法拋錯。"""
         clean_scheme = _validate_mount_scheme_str(scheme)
         prov = self._providers.get(clean_scheme)
         if prov is None:
@@ -719,6 +798,7 @@ class UriMountTable:
         return prov
 
     def resolve_physical(self, uri: SemanticUri) -> HostPath:
+        """無 @/ 之 URI -> 委派 vfs_inspect_mount_route 取未遮罩實體路徑 -> HostPath，未定義拋 URI_UNDEFINED，非實體拋 ACCESS_DENIED。"""
         if not isinstance(uri, SemanticUri):
             raise ValueError(f"resolve_physical requires SemanticUri, got {uri!r}")
         if uri.uses_module_placeholder:
@@ -732,30 +812,34 @@ class UriMountTable:
         return route.unmasked_host_path
 
     def to_uri(self, abs_path: HostPath) -> Optional[SemanticUri]:
+        """HostPath -> 驗無連結後依序跑 _match_reverse_entry_fast -> 首筆 SemanticUri 或 None，型別拋錯。"""
         if not isinstance(abs_path, HostPath):
             raise ValueError(f"to_uri requires HostPath, got {abs_path!r}")
         if has_symlink_raw_path(str(abs_path)):
             return None
+        cand_trimmed = abs_path.comparison_key.rstrip("/\\")
         for entry in self._reverse_entries:
-            matched_uri = _match_reverse_entry(entry, abs_path)
+            matched_uri = _match_reverse_entry_fast(entry, abs_path, cand_trimmed)
             if matched_uri is not None:
                 return matched_uri
         return None
 
     def iter_covering_mounts(self, host_path: HostPath) -> tuple[tuple[str, SemanticUri], ...]:
-        """Return every physical mount (base and alias) whose root covers host_path."""
+        """HostPath -> 驗無連結後收集所有涵蓋之基底與別名掛載 -> (scheme, SemanticUri) 元組，型別拋錯。"""
         if not isinstance(host_path, HostPath):
             raise ValueError(f"iter_covering_mounts requires HostPath, got {host_path!r}")
         if has_symlink_raw_path(str(host_path)):
             return ()
+        cand_trimmed = host_path.comparison_key.rstrip("/\\")
         matches: list[tuple[str, SemanticUri]] = []
         for entry in self._reverse_entries:
-            matched_uri = _match_reverse_entry(entry, host_path)
+            matched_uri = _match_reverse_entry_fast(entry, host_path, cand_trimmed)
             if matched_uri is not None:
                 matches.append((entry.scheme, matched_uri))
         return tuple(matches)
 
     def check_health(self) -> tuple[MountHealthEntry, ...]:
+        """無參數 -> 檢查未定義原因、非實體根 stat 或實體根連結/非目錄衝突(含OS探測) -> MountHealthEntry 元組。"""
         ordered_schemes: list[str] = [rule.scheme for rule in self._rules]
         seen = set(ordered_schemes)
         for scheme_k in self._providers:
@@ -825,6 +909,7 @@ def _resolve_alias_chain(
     rules_by_scheme: Mapping[str, MountRule],
     override_providers: Mapping[str, VfsProvider],
 ) -> _VfsResolvedAliasTarget:
+    """起始規則/規則表/覆寫表 -> 沿 target_uri 展開並以 & 收緊能力 -> _VfsResolvedAliasTarget，成環拋 URI_CYCLE。"""
     visited_order: list[str] = [start_rule.scheme]
     visited_set: set[str] = {start_rule.scheme}
     cur_target = start_rule.target_uri
@@ -835,6 +920,7 @@ def _resolve_alias_chain(
     cur_rel = cur_target.rel_path
 
     while True:
+        # Why: 建構期展開別名鏈並以 visited_set 擋環路，防無限遞迴。
         if cur_scheme in visited_set:
             cycle_chain = " -> ".join([*visited_order, cur_scheme])
             raise YscbError(
@@ -868,7 +954,7 @@ def _resolve_alias_chain(
 
 @dataclass(frozen=True, slots=True)
 class VfsMountRouteInfo:
-    """Internal resolved mount route uniting active provider overrides, alias targets, and physical backing."""
+    """封裝活躍提供者、終端 URI/提供者與未遮罩 HostPath 之內部路由值物件。"""
 
     provider: VfsProvider
     terminal_uri: SemanticUri
@@ -878,6 +964,7 @@ class VfsMountRouteInfo:
 
 @dataclass(frozen=True, slots=True)
 class _VfsMountState:
+    """保存提供者表、別名目標、未定義原因與實體根清單之內部狀態。"""
     providers: Mapping[str, VfsProvider]
     alias_targets: Mapping[str, _VfsResolvedAliasTarget]
     undefined_reasons: Mapping[str, str]
@@ -885,19 +972,23 @@ class _VfsMountState:
 
 
 class _VfsMountInternals:
+    """以 WeakKeyDictionary 關聯 UriMountTable 與 _VfsMountState 之私有內省橋接器。"""
     states: ClassVar[WeakKeyDictionary[UriMountTable, _VfsMountState]] = WeakKeyDictionary()
 
     @classmethod
     def register(cls, table: UriMountTable, state: _VfsMountState) -> None:
+        """table 與 state -> 寫入 WeakKeyDictionary -> 無回傳。"""
         cls.states[table] = state
 
     @classmethod
     def list_physical_roots(cls, table: UriMountTable) -> tuple[tuple[str, HostPath], ...]:
+        """table -> 讀預排序實體根清單 -> (scheme, HostPath) 元組。"""
         state = cls.states.get(table)
         return state.physical_roots if state is not None else ()
 
     @classmethod
     def inspect_route(cls, table: UriMountTable, uri: SemanticUri) -> VfsMountRouteInfo:
+        """table 與 URI -> 解析頂層與終端提供者並取未遮罩 HostPath -> VfsMountRouteInfo，違規拋 YscbError。"""
         prov = table.get_provider(uri.scheme)
         state = cls.states.get(table)
         if state is None:
@@ -924,12 +1015,12 @@ class _VfsMountInternals:
 
 
 def vfs_inspect_mount_route(table: UriMountTable, uri: SemanticUri) -> VfsMountRouteInfo:
-    """Internal VFS route inspector honoring live provider overrides and unmasked physical roots."""
+    """table 與 URI -> 委派 _VfsMountInternals.inspect_route 解析路由與未遮罩 HostPath -> VfsMountRouteInfo。"""
     return _VfsMountInternals.inspect_route(table, uri)
 
 
 def vfs_list_physical_mount_roots(table: UriMountTable) -> tuple[tuple[str, HostPath], ...]:
-    """Internal VFS helper listing all defined physical (scheme, root_path) pairs in mount precedence order."""
+    """table -> 委派 _VfsMountInternals.list_physical_roots 取排序實體根 -> (scheme, HostPath) 元組。"""
     return _VfsMountInternals.list_physical_roots(table)
 
 
@@ -939,6 +1030,7 @@ def _try_extract_root_host_path(
     alias_targets: Mapping[str, _VfsResolvedAliasTarget],
     built_providers: Mapping[str, VfsProvider],
 ) -> Optional[HostPath]:
+    """scheme/prov/映射表 -> 解析基底或別名終端未遮罩根並吞除 YscbError -> HostPath 或 None。"""
     alias_info = alias_targets.get(scheme)
     try:
         if alias_info is not None:

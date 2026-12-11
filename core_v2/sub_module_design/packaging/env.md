@@ -20,18 +20,18 @@
    - **Tier 0 模組**（`manifest.pip_dependencies` 為空）：完全不建立 `.venv`，直接運行於內核 Python 進程。
    - **Tier 1 模組**（`manifest.pip_dependencies` 非空）：僅於安裝／升級／修復階段建立不可變 `.venv/<group>_<py_tag>_<hash16>/`；升級相依套件時直接建置新雜湊目錄並由上層切換新 Worker，舊目錄留待舊進程退出後回收。
 2. **選配 `venv_group` 共置（Co-location）**：
-   - 同組 `venv_group`（未宣告時預設為模組自身 `id`）內所有 Tier 1 模組的 `pip_dependencies` 合併解算為單一共享 `.venv`（例：`ast` 與 `knowledge-db` 共置於 `code_intel`），降低重複磁碟與記憶體開銷；跨模組跨進程呼叫仍 100% 經 `execution.runtime` 協調。
+   - 顯式宣告相同 `venv_group` 之所有 Tier 1 模組的 `pip_dependencies` 合併解算為單一共享 `.venv`（例：`ast` 與 `knowledge-db` 共置於 `code_intel`）；未宣告 `venv_group`（`None`）之單一 Tier 1 模組則無條件獨立映射為保留前綴組名 `f"mod_{manifest.id.value}"`，徹底隔離顯式共享群組命名空間；跨模組跨進程呼叫仍 100% 經 `execution.runtime` 協調。
 3. **100% 保留 1.x 跨平台防坑不變量（`DN-08`, `DN-10`）**：
    - `include-system-site-packages = false`。
    - 強制 `--only-binary=:all:` + `--no-warn-script-location`，嚴禁觸發源碼編譯風暴；無預編譯 Wheel 即拋 `YscbError(ErrorCode.ENV_BUILD_FAILED)`。
-   - 建置前動態實測 `_can_symlink()`，於 `virtiofs` / 無符號連結權限之 Windows 自動降級 `copies=True` 並自宿主 `ensurepip` / wheel 補齊 `pip`。
+   - 建置前動態實測 `_can_symlink()`，於 `virtiofs` / 無符號連結權限之 Windows 自動降級 `copies=True`（`with_pip=False`），透過宿主 `sys.executable -I -m pip --isolated --python <venv_python> install` 直接注入套件（宿主無 `pip` 時始降級於目標環境啟動 `ensurepip`）。
 
 ---
 
 ## 2. 雜湊命名規則與原子 Staging 建置格式
 
 ### 2.1 `EnvHash` 計算因子與目錄命名
-- **組名（`group`）**：`manifest.venv_group or manifest.id.value`（須經 `validate_relative_segment` 驗證）。
+- **組名（`group`）**：`manifest.venv_group if manifest.venv_group is not None else f"mod_{manifest.id.value}"`（須經 `validate_relative_segment` 驗證；顯式 `manifest.venv_group` 須符合 `[A-Za-z0-9_-]+` 且**不分大小寫**禁止以保留前綴 `mod_` 開頭（`group.lower().startswith("mod_")`），確保於 Windows／macOS 大小寫不敏感檔案系統上單模組 `mod_<id>` 槽位與共享群組亦完全正交無碰撞）。
 - **Python 標籤（`py_tag`）**：`f"py{sys.version_info.major}{sys.version_info.minor}"`（例 `py312`）。
 - **規範化 Pip 規格合取（`canonical_pip_specs`）**：
   - 套件名稱依 PEP 503 正規化（小寫、連續 `[-_.]` 折疊為 `-`）。
@@ -67,13 +67,13 @@ import threading
 from typing import Annotated, BinaryIO, Callable, ClassVar, Final, Generic, Literal, Optional, Protocol, TextIO, TypeAlias, TypeVar, overload, runtime_checkable
 
 from core.filesystem.fs import FileLock, atomic_write_json, is_symlink_or_reparse, read_json_dict, read_nofollow_regular_bytes, resolve_contained_subpath, silent_unlink, try_resolve_contained_subpath
-from core.foundation import CancellationToken, EnvHash, ErrorCode, HostPath, IS_WINDOWS, JsonObject, ManagedProcessTree, ModuleId, TaskCancelledException, YscbError, build_isolated_python_env, is_process_alive, is_public_env_truthy, require_non_negative_sec, require_pure_bool, require_pure_int, require_pure_str, require_typed_tuple, safe_exception_summary, safe_real_to_float, validate_relative_segment
+from core.foundation import CancellationToken, EnvHash, ErrorCode, HostPath, IS_WINDOWS, JsonObject, ManagedProcessTree, ModuleId, TaskCancelledException, YscbError, build_isolated_python_env, is_process_alive, clamp_wait_sec, is_public_env_truthy, require_pure_bool, require_pure_int, require_pure_str, require_typed_tuple, safe_exception_summary, safe_real_to_float, validate_relative_segment
 from core.metadata.config import ModuleManifest
 
 def acquire_env_lease_for_python(pool: ImmutableVenvPool, venv_python: HostPath) -> Optional[FileLock]:
     ...
 
-def acquire_env_shared_lease(pool: ImmutableVenvPool, env_hash: EnvHash) -> Optional[FileLock]:
+def acquire_env_shared_lease(pool: ImmutableVenvPool, env_hash: EnvHash, *, blocking: bool=False, timeout_sec: float=5.0) -> Optional[FileLock]:
     ...
 
 def touch_env_last_used(env_dir: HostPath, *, min_interval_sec: float=3600.0) -> bool:
@@ -203,15 +203,15 @@ __all__: tuple[str, ...] = (
 
 ## 4. 關鍵行為與跨平台防坑不變量
 
-1. **單一跨進程建置鎖**：建置特定 `EnvSpec` 時，於 `{cache_dir}/locks/env_{env_hash.short(16)}.lock` 取得 `filesystem.fs.FileLock`，防止並發安裝同一組 Tier 1 模組重複執行 `pip install`；第二位等待者在鎖釋放後直接命中已就緒的 `is_env_ready(spec)` 零成本復用。
+1. **分層跨進程建置與執行期租約鎖**：建置與修復特定 `EnvSpec` 時，對 `{cache_dir}/locks/env_{env_hash.short(16)}.lock` 持共享鎖以防護跨群組 GC 誤刪，並依目錄名稱分別於 `env_build_{spec.dirname}.lock`（建置／修復互斥）與 `env_dir_{spec.dirname}.lock`（Worker 執行期共享租約 vs. 原地修復／GC 排他回收）取得 `filesystem.fs.FileLock`，確保同依賴之獨立 `venv_group` 互不阻塞建置、修復與回收，同時第二位等待同目錄者在鎖釋放後直接命中 `is_env_ready(spec)` 零成本復用。
 2. **`pip install` 嚴格安全旗標（`DN-08`）**：
    - 所有子進程一律透過 `foundation.proc.ManagedProcessTree` 啟動並帶顯式 `timeout_sec` 與 `cancel_token`（中途取消立即清殺整棵子進程樹並刪除 `.staging_*` 殘留目錄）。
    - 固定附加 `--only-binary=:all:`、`--no-warn-script-location`、`--disable-pip-version-check`；若 `offline=True` 或環境變數 `YSCB_OFFLINE=1` 則強制加入 `--no-index`（並於提供 `wheel_cache_dir` 時附加 `--find-links`）。
 3. **`virtiofs` / Windows 符號連結降級（`DN-10`）**：
-   - 建置 `.venv` 前於 `.venv/` 目錄內執行 `_can_symlink()` 實測（建立暫存 symlink、驗證 `realpath`、立即刪除）；探測失敗自動呼叫 `venv.EnvBuilder(symlinks=False, with_pip=False)`（即 `copies=True`）並自宿主 Python 補齊 `pip`。
+   - 建置 `.venv` 前於 `.venv/` 目錄內執行 `_can_symlink()` 實測（建立暫存 symlink、驗證 `realpath`、立即刪除）；一律以 `with_pip=False` 建立輕量虛擬環境（探測失敗時設定 `symlinks=False`，即 `copies=True`），並優先由宿主 `sys.executable -I -m pip --isolated --python <venv_python> install` 執行隔離安裝（僅於宿主缺乏 `pip` 時回退 `ensurepip` 補齊）。
 4. **回滾友善 GC、POSIX 活體共享鎖與節流 `last_used_epoch_sec`（E3-A）**：
    - `EnvGarbageCollector.collect(active_specs)` 優先清理所有孤兒 `.staging_*` 殘留目錄（跳過 PID 仍存活之建置中暫存目錄）。
-   - 運行中之 Tier 1 Worker 透過 `acquire_env_shared_lease` / `acquire_env_lease_for_python` 對 `{cache_dir}/locks/env_{hash16}.lock` 持有非阻塞共享鎖，並經 `touch_env_last_used(env_dir, min_interval_sec=3600.0)` 節流原子刷新 `.yscb_env_meta.json`；GC 執行非阻塞獨占鎖探測失敗時立即記入 `skipped_locked_dirs` 跳過，確保 POSIX 與 Windows 下皆絕不刪毀使用中 `.venv`。
+   - 運行中之 Tier 1 Worker 透過安裝期 `acquire_env_shared_lease`（對 `{cache_dir}/locks/env_{hash16}.lock`）與 Worker 執行期 `acquire_env_lease_for_python`（對 `{cache_dir}/locks/env_dir_{dirname}.lock`）持有非阻塞共享鎖，並經 `touch_env_last_used(env_dir, min_interval_sec=3600.0)` 節流原子刷新 `.yscb_env_meta.json`；GC 執行非阻塞獨占鎖探測失敗時立即記入 `skipped_locked_dirs` 跳過，確保 POSIX 與 Windows 下皆絕不刪毀使用中 `.venv`。
    - 對非活躍且非當前 `active_specs` 之舊環境：若 `force_all=False`，每個 `group` 保留最新 `keep_inactive_per_group`（預設 `1`）份且未超過 `grace_days`（預設 `7` 天）之環境，讓 `yscb rollback` 可毫秒級離線切換回舊環境無須重跑 `pip`；超出門檻者以 `robust_rmtree` 清理，若於 Windows 上仍被舊 Worker 鎖定（`PermissionError`），記入 `skipped_locked_dirs` 並於下次啟動／`yscb env gc` 自動補清。
 5. **跨平台 IDE 路徑輔助**：提供 `get_site_packages_dirs(spec)` 同時輸出 POSIX (`lib/pythonX.Y/site-packages`) 與 Windows (`Lib/site-packages`) 雙候選路徑供 `vscode-support` 消費（`DN-09`）。
 

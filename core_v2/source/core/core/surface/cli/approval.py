@@ -1,14 +1,19 @@
-"""Two-step single-use --approve=<token> store and 4x3 SecurityTier x CallerMode gate."""
+"""職責:--approve權杖庫與4x3守門
+信任:token/JSON強制SHA-256綁定
+並發:FileLock護0o600即焚
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import hmac
+import io
 import secrets
+import sys
 import time
 from typing import Final, Mapping, Optional
 
-from core.execution.runtime import LOCKS_SUBDIR, SecurityTier
+from core.execution.runtime import LOCKS_SUBDIR, SecurityTier, assert_privileged_host_surface_allowed
 from core.filesystem.fs import (
     FileLock,
     atomic_write_json,
@@ -19,6 +24,7 @@ from core.foundation import (
     DataclassCodec,
     ErrorCode,
     HostPath,
+    IS_WINDOWS,
     JsonObject,
     MutableJsonObject,
     TaskId,
@@ -31,6 +37,21 @@ from core.foundation import (
 )
 from core.surface.cli.caller_mode import CallerMode, CliInputStream, CliOutputStream
 
+if not IS_WINDOWS:
+    import termios
+
+    _TERMIOS_ERROR: Final[type[Exception]] = termios.error
+else:
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    _TERMIOS_ERROR = OSError
+    _APPROVAL_K32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _WIN_FLUSH_CONSOLE_INPUT_BUFFER = _APPROVAL_K32.FlushConsoleInputBuffer
+    _WIN_FLUSH_CONSOLE_INPUT_BUFFER.argtypes = (wintypes.HANDLE,)
+    _WIN_FLUSH_CONSOLE_INPUT_BUFFER.restype = wintypes.BOOL
+
 _PENDING_APPROVALS_FILENAME: Final[str] = "pending_approvals.json"
 _APPROVAL_LOCK_FILENAME: Final[str] = "pending_approvals.lock"
 _DEFAULT_APPROVAL_TTL_SEC: Final[float] = 300.0
@@ -38,7 +59,7 @@ _DEFAULT_APPROVAL_TTL_SEC: Final[float] = 300.0
 
 @dataclass(frozen=True, slots=True)
 class PendingApprovalRecord:
-    """Single-use pending approval token persisted in cache://core/pending_approvals.json."""
+    """權杖DTO;驗hex、64碼雜湊與正效期"""
 
     token: str
     task_id: TaskId
@@ -47,6 +68,7 @@ class PendingApprovalRecord:
     summary: str = ""
 
     def __post_init__(self) -> None:
+        """入()->驗hex/id/雜湊/效期->無|拋錯"""
         tok = require_pure_str(self.token, "PendingApprovalRecord.token", non_empty=True)
         if len(tok) < 6 or len(tok) > 32 or not all(ch in "0123456789abcdef" for ch in tok):
             raise ValueError(f"Invalid approval token hex format: {self.token!r}")
@@ -62,6 +84,7 @@ class PendingApprovalRecord:
         require_pure_str(self.summary, "PendingApprovalRecord.summary")
 
     def to_json_dict(self) -> JsonObject:
+        """入()->轉JSON映射->回dict"""
         return {
             "token": self.token,
             "task_id": self.task_id.value,
@@ -72,6 +95,7 @@ class PendingApprovalRecord:
 
     @classmethod
     def try_from_json(cls, doc: object) -> Optional[PendingApprovalRecord]:
+        """入doc->解析損毀回None->回紀錄|None"""
         if not isinstance(doc, Mapping):
             return None
         try:
@@ -93,11 +117,12 @@ class PendingApprovalRecord:
 
 @dataclass(frozen=True, slots=True)
 class SecurityGateResult:
-    """Authorized CLI gate outcome carrying the single-task approval scope."""
+    """守門結果DTO;保TaskId集"""
 
     approval_scope: frozenset[TaskId] = frozenset()
 
     def __post_init__(self) -> None:
+        """入()->驗frozenset->無|拋錯"""
         object.__setattr__(
             self,
             "approval_scope",
@@ -106,7 +131,7 @@ class SecurityGateResult:
 
 
 def compute_approval_args_hash(task_id: TaskId, normalized_input: JsonObject) -> str:
-    """Compute canonical SHA-256 fingerprint over {task_id, normalized_input}."""
+    """入id/in->算SHA-256->回str"""
     if not isinstance(task_id, TaskId):
         raise TypeError(f"task_id must be TaskId, got {type(task_id).__name__}")
     envelope: JsonObject = {
@@ -117,9 +142,11 @@ def compute_approval_args_hash(task_id: TaskId, normalized_input: JsonObject) ->
 
 
 class ApprovalTokenStore:
-    """Atomic burn-on-use single-execution token store under cache://core/pending_approvals.json."""
+    """單次權杖庫;綁路徑、FileLock與TTL"""
 
     def __init__(self, cache_dir: HostPath, *, ttl_sec: float = _DEFAULT_APPROVAL_TTL_SEC) -> None:
+        """入dir/ttl->驗權限解析路徑->無"""
+        assert_privileged_host_surface_allowed("ApprovalTokenStore")
         if not isinstance(cache_dir, HostPath):
             raise TypeError(f"cache_dir must be HostPath, got {type(cache_dir).__name__}")
         self._cache_dir = cache_dir
@@ -128,6 +155,7 @@ class ApprovalTokenStore:
         self._lock_path = resolve_contained_subpath(cache_dir, LOCKS_SUBDIR, _APPROVAL_LOCK_FILENAME)
 
     def _load_active_locked(self, now_epoch: float) -> tuple[dict[str, PendingApprovalRecord], bool]:
+        """入now/鎖->剔損毀過期->回dict與dirty"""
         raw_doc = read_json_dict(self._store_path)
         if raw_doc is None:
             return ({}, False)
@@ -145,6 +173,7 @@ class ApprovalTokenStore:
         return (active, dirty)
 
     def _save_active_locked(self, active: Mapping[str, PendingApprovalRecord]) -> None:
+        """入active/鎖->0o600寫JSON->無"""
         tokens_obj: MutableJsonObject = {
             tok: rec.to_json_dict() for tok, rec in sorted(active.items())
         }
@@ -158,7 +187,8 @@ class ApprovalTokenStore:
         summary: str = "",
         now_epoch: Optional[float] = None,
     ) -> PendingApprovalRecord:
-        """Mint and atomically persist a 6-8 hex char single-use approval token."""
+        """入id/in->鎖簽發token->回紀錄"""
+        assert_privileged_host_surface_allowed("ApprovalTokenStore.issue_token")
         eff_now = time.time() if now_epoch is None else safe_real_to_float(now_epoch, label="now_epoch")
         args_hash = compute_approval_args_hash(task_id, normalized_input)
         lock = FileLock(self._lock_path, allow_transitions=False)
@@ -189,7 +219,8 @@ class ApprovalTokenStore:
         *,
         now_epoch: Optional[float] = None,
     ) -> PendingApprovalRecord:
-        """Verify (token, task_id, args_hash, TTL) and burn the token immediately on match."""
+        """入tok/id/in->鎖驗雜湊焚毀->回紀錄|拋錯"""
+        assert_privileged_host_surface_allowed("ApprovalTokenStore.consume_token")
         clean_tok = require_pure_str(token, "approve token", non_empty=True).strip().lower()
         eff_now = time.time() if now_epoch is None else safe_real_to_float(now_epoch, label="now_epoch")
         expected_hash = compute_approval_args_hash(task_id, normalized_input)
@@ -224,8 +255,9 @@ class ApprovalTokenStore:
                 )
 
             if rec.task_id != task_id or not hmac.compare_digest(rec.args_hash, expected_hash):
-                if dirty:
-                    self._save_active_locked(active)
+                # Why: 常數時間驗雜湊錯配即焚
+                del active[clean_tok]
+                self._save_active_locked(active)
                 raise YscbError(
                     ErrorCode.SECURITY_GATED,
                     f"Approval token '{clean_tok}' does not match target task '{task_id}' or normalized arguments.",
@@ -240,7 +272,64 @@ class ApprovalTokenStore:
             lock.release()
 
 
+def _read_verified_tty_line(
+    stdin_stream: Optional[CliInputStream],
+    stderr_stream: Optional[CliOutputStream],
+    prompt: str,
+    *,
+    task_id: TaskId,
+) -> str:
+    """入選配輸入流、錯誤輸出流、提示詞與TaskId -> 缺省回退sys.stdin/sys.stderr後驗真實TTY並於POSIX安全清空輸入佇列再印提示讀單行 -> 回修剪字串或拋SECURITY_GATED。"""
+    eff_stdin: Optional[CliInputStream] = sys.stdin if stdin_stream is None else stdin_stream
+    eff_stderr: Optional[CliOutputStream] = sys.stderr if stderr_stream is None else stderr_stream
+    is_tty = False
+    if eff_stdin is not None:
+        try:
+            is_tty = bool(eff_stdin.isatty())
+        except Exception:
+            is_tty = False
+    if eff_stdin is None or not is_tty:
+        raise YscbError(
+            ErrorCode.SECURITY_GATED,
+            f"Interactive human TTY input is required for '{task_id}'.",
+            remediation="Execute this command directly in an interactive human terminal.",
+            source_task=task_id.value,
+        )
+    if eff_stdin is sys.stdin or isinstance(eff_stdin, io.IOBase):
+        if not IS_WINDOWS:
+            try:
+                if isinstance(eff_stdin, io.IOBase):
+                    termios.tcflush(eff_stdin.fileno(), termios.TCIFLUSH)
+            except (OSError, ValueError, AttributeError, io.UnsupportedOperation, _TERMIOS_ERROR):
+                pass
+        else:
+            try:
+                if isinstance(eff_stdin, io.IOBase):
+                    _WIN_FLUSH_CONSOLE_INPUT_BUFFER(wintypes.HANDLE(msvcrt.get_osfhandle(eff_stdin.fileno())))
+            except (OSError, ValueError, AttributeError, io.UnsupportedOperation):
+                pass
+    if eff_stderr is not None:
+        try:
+            eff_stderr.write(prompt)
+            eff_stderr.flush()
+        except OSError as exc:
+            raise YscbError(
+                ErrorCode.SECURITY_GATED,
+                f"Interactive terminal output stream closed before confirming '{task_id}': {exc}",
+                source_task=task_id.value,
+            ) from exc
+    try:
+        return eff_stdin.readline().strip()
+    except (OSError, EOFError) as exc:
+        raise YscbError(
+            ErrorCode.SECURITY_GATED,
+            f"Interactive terminal input interrupted while confirming '{task_id}': {exc}",
+            source_task=task_id.value,
+        ) from exc
+
+
 def _extract_critical_confirm_phrase(normalized_input: JsonObject) -> str:
+    """入in->取模組名或CONFIRM->回str"""
     raw_mods = normalized_input.get("modules")
     if isinstance(raw_mods, list) and len(raw_mods) == 1 and type(raw_mods[0]) is str and raw_mods[0].strip():
         return raw_mods[0].strip()
@@ -264,7 +353,7 @@ def evaluate_security_gate(
     stdin_stream: Optional[CliInputStream] = None,
     stderr_stream: Optional[CliOutputStream] = None,
 ) -> SecurityGateResult:
-    """Enforce the 4x3 (SecurityTier x CallerMode) authorization matrix."""
+    """入等級/mode/庫->跑4x3守門->回結果|拋錯"""
     require_pure_bool(allow_noninteractive_approve, "allow_noninteractive_approve")
     require_pure_bool(ci_approve_gated, "ci_approve_gated")
 
@@ -273,7 +362,19 @@ def evaluate_security_gate(
             _ = token_store.consume_token(approve_token, task_id, normalized_input)
         return SecurityGateResult()
 
+    # Why: CRITICAL限HUMAN_TTY
     if security_tier == SecurityTier.CRITICAL:
+        if approve_token is not None:
+            try:
+                _ = token_store.consume_token(approve_token, task_id, normalized_input)
+            except YscbError:
+                pass
+            raise YscbError(
+                ErrorCode.SECURITY_GATED,
+                f"[CRITICAL] Task '{task_id}' ({summary}) forbids '--approve' tokens and requires interactive human confirmation.",
+                remediation="Run this CRITICAL command without '--approve' directly in an interactive human terminal.",
+                source_task=task_id.value,
+            )
         if caller_mode != CallerMode.HUMAN_TTY:
             raise YscbError(
                 ErrorCode.SECURITY_GATED,
@@ -285,13 +386,15 @@ def evaluate_security_gate(
                 source_task=task_id.value,
             )
         phrase = _extract_critical_confirm_phrase(normalized_input)
-        if stderr_stream is not None:
-            stderr_stream.write(
+        answer = _read_verified_tty_line(
+            stdin_stream,
+            stderr_stream,
+            (
                 f"[CRITICAL WARNING] Task '{task_id}': {summary}\n"
                 f"Type '{phrase}' to confirm permanent execution (Enter to cancel): "
-            )
-            stderr_stream.flush()
-        answer = stdin_stream.readline().strip() if stdin_stream is not None else ""
+            ),
+            task_id=task_id,
+        )
         if answer != phrase:
             raise YscbError(
                 ErrorCode.SECURITY_GATED,
@@ -300,7 +403,15 @@ def evaluate_security_gate(
             )
         return SecurityGateResult(approval_scope=frozenset({task_id}))
 
-    if caller_mode in (CallerMode.AGENT, CallerMode.NON_TTY) and not allow_noninteractive_approve:
+    if caller_mode == CallerMode.CI_PIPELINE and ci_approve_gated and approve_token is None:
+        return SecurityGateResult(approval_scope=frozenset({task_id}))
+
+    if caller_mode != CallerMode.HUMAN_TTY and not allow_noninteractive_approve:
+        if approve_token is not None:
+            try:
+                _ = token_store.consume_token(approve_token, task_id, normalized_input)
+            except YscbError:
+                pass
         raise YscbError(
             ErrorCode.SECURITY_GATED,
             f"[GATED] Non-interactive --approve is disabled by policy for '{task_id}'.",
@@ -313,10 +424,12 @@ def evaluate_security_gate(
         return SecurityGateResult(approval_scope=frozenset({task_id}))
 
     if caller_mode == CallerMode.HUMAN_TTY:
-        if stderr_stream is not None:
-            stderr_stream.write(f"[GATED] Task '{task_id}': {summary}\nProceed? [y/N]: ")
-            stderr_stream.flush()
-        reply = stdin_stream.readline().strip().lower() if stdin_stream is not None else ""
+        reply = _read_verified_tty_line(
+            stdin_stream,
+            stderr_stream,
+            f"[GATED] Task '{task_id}': {summary}\nProceed? [y/N]: ",
+            task_id=task_id,
+        ).lower()
         if reply not in ("y", "yes"):
             raise YscbError(
                 ErrorCode.SECURITY_GATED,

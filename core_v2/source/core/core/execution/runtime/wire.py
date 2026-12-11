@@ -1,4 +1,7 @@
-"""Strongly typed frozen wire DTOs for Master <-> Tier 1 Worker and Client <-> Daemon IPC."""
+"""職責：定義Master、Tier1與Daemon凍結信封。
+信任：後置驗純型別深度與剖析樹。
+並發：frozen slots不可變。
+"""
 
 from __future__ import annotations
 
@@ -33,6 +36,7 @@ from core.foundation.profiler import ProfilerNodeSnapshot, decode_profiler_snaps
 
 
 def _snapshot_to_wire_dict(snap: ProfilerNodeSnapshot) -> MutableJsonObject:
+    """入快照->遞迴轉字典->回字典"""
     return {
         "name": snap.name,
         "self_ms": snap.self_ms,
@@ -45,13 +49,16 @@ def _snapshot_to_wire_dict(snap: ProfilerNodeSnapshot) -> MutableJsonObject:
 
 
 def _sanitize_profiler_tree_wire(raw: Optional[JsonValue]) -> Optional[JsonValue]:
+    """入原樹->解碼重轉->回樹或None"""
     if raw is None:
         return None
+    # Why: 跨IPC剖析樹先清洗防污染宿主。
     decoded = decode_profiler_snapshot(raw)
     return _snapshot_to_wire_dict(decoded) if decoded is not None else None
 
 
 class WorkerCommandKind(Enum):
+    """Master派Tier1命令列舉，不可變"""
     WARMUP = "warmup"
     UNLOAD_MODULES = "unload_modules"
     COMPUTE_EQUIV = "compute_equiv"
@@ -60,41 +67,47 @@ class WorkerCommandKind(Enum):
 
 
 class WorkerCallbackKind(Enum):
+    """Tier1反向回呼列舉，不可變"""
     EMIT_IMM = "emit_imm"
     INVOKE_TASK = "invoke_task"
 
 
 class WorkerControlAction(Enum):
+    """初始化與抬升控制列舉，不可變"""
     MODULE_INITIALIZED = "module_initialized"
     ELEVATE_STEP = "elevate_step"
 
 
 @dataclass(frozen=True, slots=True)
 class WorkerModInitControl:
+    """凍結模組初始化完成控制負載"""
     action: WorkerControlAction
     module_id: ModuleId
 
 
 @dataclass(frozen=True, slots=True)
 class WorkerElevateControl:
+    """凍結單步前景抬升控制負載"""
     action: WorkerControlAction
     step_run_id: str
 
 
 @dataclass(frozen=True, slots=True)
 class WorkerStopControl:
+    """凍結子進程停機寬限負載"""
     grace_ms: int = 1000
 
 
 @dataclass(frozen=True, slots=True)
 class WorkerStopAck:
+    """凍結子進程停機與診斷回應"""
     ok: bool = True
     teardown_diagnostics: tuple[ErrorDetail, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class WorkerBootstrapConfig:
-    """Compact startup payload passed to a Tier 1 .venv subprocess (auth_token travels via popped env var)."""
+    """凍結Tier1啟動座標與模組組態"""
 
     host: str
     port: int
@@ -105,11 +118,12 @@ class WorkerBootstrapConfig:
     host_dir: Optional[HostPath] = None
     daemon_boot_id: str = ""
     flight_log_config: Optional[JsonObject] = None
+    cache_dir: Optional[HostPath] = None
 
 
 @dataclass(frozen=True, slots=True)
 class WorkerCallbackContext:
-    """Propagated turn & security context carried across Tier 1 reverse callbacks."""
+    """凍結反向回呼傳播與路由上下文"""
 
     propagation: CallPropagationContext
     caller_cwd: HostPath
@@ -120,7 +134,7 @@ class WorkerCallbackContext:
 
 @dataclass(frozen=True, slots=True)
 class WorkerCommandEnvelope:
-    """Typed Master -> Tier 1 Worker command envelope."""
+    """凍結Master派Tier1命令信封"""
 
     action: WorkerCommandKind
     modules: tuple[ModuleId, ...] = ()
@@ -140,22 +154,26 @@ class WorkerCommandEnvelope:
     exec_mode: str = "worker"
     include_presentation: bool = False
     skip_module_init: bool = False
+    is_background_turn: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class WorkerWarmupReply:
+    """凍結Tier1預熱與降級回應"""
     ok: bool
     degraded: Mapping[str, ErrorDetail] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
 class WorkerUnloadReply:
+    """凍結Tier1卸載與診斷回應"""
     ok: bool
     teardown_diagnostics: tuple[ErrorDetail, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class WorkerEquivReply:
+    """凍結等價鍵成敗與鍵值回應"""
     ok: bool
     equiv_key: str = ""
     error: Optional[ErrorDetail] = None
@@ -163,6 +181,7 @@ class WorkerEquivReply:
 
 @dataclass(frozen=True, slots=True)
 class WorkerMapBatchReply:
+    """凍結事件映射成敗與輸入回應"""
     ok: bool
     skip: bool = False
     mapped_input: JsonObject = field(default_factory=dict)
@@ -171,7 +190,7 @@ class WorkerMapBatchReply:
 
 @dataclass(frozen=True, slots=True)
 class WorkerStepReply:
-    """Typed step result returned both by LocalModuleSlotRegistry and Tier 1 Worker IPC."""
+    """凍結單步產出、事件與剖析樹信封"""
 
     ok: bool
     raw_output: JsonValue = None
@@ -185,6 +204,7 @@ class WorkerStepReply:
     exit_code: Optional[int] = None
 
     def __post_init__(self) -> None:
+        """入欄位->驗呈現淨化樹->過或拋"""
         if self.rendered_text is not None and type(self.rendered_text) is not str:
             raise ValueError("WorkerStepReply.rendered_text must be str or None.")
         if self.exit_code is not None and type(self.exit_code) is not int:
@@ -195,7 +215,7 @@ class WorkerStepReply:
 
 @dataclass(frozen=True, slots=True)
 class WorkerCallbackEnvelope:
-    """Typed Tier 1 Worker -> Master reverse callback envelope."""
+    """凍結Tier1反向呼叫與事件信封"""
 
     callback: WorkerCallbackKind
     context_meta: WorkerCallbackContext
@@ -211,6 +231,7 @@ class WorkerCallbackEnvelope:
 
 @dataclass(frozen=True, slots=True)
 class WorkerCallbackReply:
+    """凍結反向回呼結果與中止回應"""
     ok: bool
     raw_value: JsonValue = None
     error: Optional[ErrorDetail] = None
@@ -223,7 +244,7 @@ class WorkerCallbackReply:
 
 @dataclass(frozen=True, slots=True)
 class DaemonRpcInvokeEnvelope:
-    """Typed Client -> WorkspaceDaemon RPC invocation request composing CallPropagationContext."""
+    """凍結Client發Daemon請求信封"""
 
     task_id: TaskId
     raw_input: JsonObject
@@ -242,7 +263,7 @@ class DaemonRpcInvokeEnvelope:
 
 @dataclass(frozen=True, slots=True)
 class DaemonRpcInvokeReply:
-    """Typed WorkspaceDaemon -> Client RPC invocation reply carrying transitive invoked_tasks."""
+    """凍結Daemon結果、軌跡與診斷信封"""
 
     ok: bool
     raw_value: JsonValue = None
@@ -256,6 +277,7 @@ class DaemonRpcInvokeReply:
     exit_code: Optional[int] = None
 
     def __post_init__(self) -> None:
+        """入欄位->強驗型別深度淨樹->過或拋"""
         require_pure_bool(self.ok, "DaemonRpcInvokeReply.ok")
         require_pure_bool(self.coalesced, "DaemonRpcInvokeReply.coalesced")
         if self.error is not None and not isinstance(self.error, ErrorDetail):
@@ -265,6 +287,7 @@ class DaemonRpcInvokeReply:
         if self.exit_code is not None and type(self.exit_code) is not int:
             raise ValueError("DaemonRpcInvokeReply.exit_code must be int or None.")
         try:
+            # Why: 攔截超深非法JSON護IPC邊界。
             validate_wire_json_object(
                 {"v": self.raw_value},
                 max_depth=MAX_USER_JSON_DEPTH + 1,

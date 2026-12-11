@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""YS-Codebase 2.0 ultra-thin stdlib-only bootstrapper (init, self-update, deterministic core auto-restore, and CLI delegation)."""
+"""職責：純標準庫啟動器，負責初始化、自更新、微內核自癒與CLI委派。
+信任：參數、組態、HTTP與Zip視為不可信，全程零信任驗證。
+不變量：寫入前依序取四把跨進程鎖，防連結、UNC、SSRF與非人類誤寫。
+"""
 
 from __future__ import annotations
 
 import ast
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import errno
 from http.client import HTTPConnection, HTTPException, HTTPMessage, HTTPSConnection
@@ -27,6 +30,7 @@ from typing import IO, Callable, Final, Iterator, Mapping, NoReturn, Optional, S
 
 if os.name == "nt":
     import ctypes
+    from ctypes import wintypes
     import msvcrt
 else:
     import fcntl
@@ -45,6 +49,7 @@ HOST_LOCAL_CONFIG_FILENAME = "yscb.config.local.json"
 _MAX_JSON_BYTES = 8 * 1024 * 1024
 _MAX_ZIP_BYTES = 128 * 1024 * 1024
 _MAX_ZIP_SINGLE_BYTES = 32 * 1024 * 1024
+_MAX_CONFIG_TEMPLATE_BYTES = 64 * 1024 * 1024
 _MAX_ZIP_TOTAL_BYTES = _MAX_ZIP_BYTES * 2
 _ZIP_RATIO_CHECK_MIN_BYTES = 1024 * 1024
 _MAX_ZIP_COMPRESSION_RATIO = 200
@@ -105,6 +110,15 @@ _NON_FSYNCABLE_ERRNOS = frozenset(
     }
 )
 _TRUTHY_OFFLINE_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def _is_boot_offline_env() -> bool:
+    """入無->掃YSCB_OFFLINE真值->回bool"""
+    for k, v in os.environ.items():
+        if isinstance(k, str) and isinstance(v, str) and k.upper() == "YSCB_OFFLINE":
+            if v.strip().lower() in _TRUTHY_OFFLINE_VALUES:
+                return True
+    return False
 _WIN_RESERVED_STEMS = frozenset(
     {
         "con",
@@ -128,61 +142,309 @@ _NOFOLLOW_EXCL_WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | (
 
 
 class _BootstrapPayloadFormatError(ValueError):
-    """Raised when fetched index.json or sidecar bytes are non-UTF8, malformed JSON, or non-object JSON."""
+    """索引或側車格式異常；標記壞UTF-8或JSON供回退。"""
 
 
 class _BootstrapNonFallbackError(RuntimeError):
-    """Security, integrity, or explicit yank violation that must never silently fallback to stale mirror."""
+    """不可回退異常基底；雜湊不符或撤回禁降級鏡像。"""
 
 
 class _BootstrapSecurityError(_BootstrapNonFallbackError):
-    """Local symlink/UNC/traversal or remote SSRF/downgrade violation mapping to security_gated (exit 4)."""
+    """啟動安全違規；連結越界或SSRF映射退出碼4。"""
 
 
 class _BootstrapConfigTypeError(ValueError):
-    """Raised when a host configuration string field contains a non-string, non-null value."""
+    """組態型別異常；標記非字串非空損毀欄位。"""
 
 
 
 def _reconfigure_utf8_standard_streams() -> None:
-    if isinstance(sys.stdout, io.TextIOWrapper):
+    """入無->重設標準流UTF-8替換->回None"""
+    for std_st in (sys.stdout, sys.stderr):
+        if isinstance(std_st, io.TextIOWrapper):
+            try:
+                std_st.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _sanitize_boot_utf8(text: str) -> str:
+    """入字串->替換孤立代理碼位為U+FFFD保合法UTF-8->回str"""
+    if not _has_boot_lone_surrogate(text):
+        return text
+    return "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text)
+
+
+def _has_boot_lone_surrogate(text: str) -> bool:
+    """入字串->驗是否含POSIX孤立代理碼位->回bool"""
+    try:
+        text.encode("utf-8")
+        return False
+    except UnicodeEncodeError:
+        return True
+
+
+def _is_boot_broken_pipe(exc: OSError) -> bool:
+    """入OSError->判定是否為BrokenPipe/EPIPE或Win32管道關閉EINVAL->回bool"""
+    if isinstance(exc, BrokenPipeError):
+        return True
+    return exc.errno == errno.EPIPE or (os.name == "nt" and exc.errno == errno.EINVAL)
+
+
+def _silence_boot_closed_pipe(stream: object) -> None:
+    """入串流->若底層fd為OS管道則dup2至devnull並沖空緩衝防終止階段二次報錯->回None"""
+    if not isinstance(stream, io.IOBase):
+        return
+    try:
+        fd = stream.fileno()
+        if type(fd) is not int or fd < 0 or os.isatty(fd):
+            return
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
         try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except (OSError, ValueError):
-            pass
-    if isinstance(sys.stderr, io.TextIOWrapper):
-        try:
-            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-        except (OSError, ValueError):
-            pass
+            os.dup2(devnull_fd, fd)
+        finally:
+            os.close(devnull_fd)
+        stream.flush()
+    except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+        return
 
 
 def _write_err(msg: str) -> None:
-    sys.stderr.write(msg if msg.endswith("\n") else f"{msg}\n")
-    sys.stderr.flush()
+    """入msg->寫stderr並攔截斷管導向devnull排空->回None"""
+    try:
+        sys.stderr.write(msg if msg.endswith("\n") else f"{msg}\n")
+        sys.stderr.flush()
+    except OSError as exc:
+        if _is_boot_broken_pipe(exc):
+            _silence_boot_closed_pipe(sys.stderr)
+            return
+        raise
 
 
 def _write_out(msg: str) -> None:
-    sys.stdout.write(msg if msg.endswith("\n") else f"{msg}\n")
-    sys.stdout.flush()
+    """入msg->寫stdout並攔截斷管導向devnull排空->回None"""
+    try:
+        sys.stdout.write(msg if msg.endswith("\n") else f"{msg}\n")
+        sys.stdout.flush()
+    except OSError as exc:
+        if _is_boot_broken_pipe(exc):
+            _silence_boot_closed_pipe(sys.stdout)
+            return
+        raise
 
 
-def _has_cli_json_flag(args: Sequence[str]) -> bool:
+@dataclass(slots=True)
+class _BootCliNode:
+    """啟動命令樹節點；存子命令別名與選項型別。"""
+    children: dict[str, _BootCliNode] = field(default_factory=dict)
+    alias_to_child: dict[str, str] = field(default_factory=dict)
+    opt_types: dict[str, str] = field(default_factory=dict)
+    is_cfg_set: bool = False
+
+
+_BUILTIN_BOOT_COMMANDS: Final[tuple[tuple[tuple[str, ...], tuple[str, ...], dict[str, str], bool], ...]] = (
+    (("init",), (), {"--provider": "str", "--yscb-root": "str", "--fix": "bool", "--offline": "bool", "--no-offline": "bool", "--ignore-sha256": "bool"}, False),
+    (("self-update",), (), {"--url": "str", "--sha256": "str", "--offline": "bool", "--no-offline": "bool", "--ignore-sha256": "bool"}, False),
+    (("install",), (), {"--provider": "str", "--force": "bool", "-f": "bool", "--offline": "bool", "--ignore-sha256": "bool"}, False),
+    (("update",), (), {"--provider": "str", "--offline": "bool", "--ignore-sha256": "bool"}, False),
+    (("restore",), (), {"--provider": "str", "--force": "bool", "-f": "bool", "--offline": "bool", "--ignore-sha256": "bool"}, False),
+    (("remove",), ("rm",), {"--clean": "bool", "--force": "bool", "-f": "bool"}, False),
+    (("purge",), (), {"--force": "bool", "-f": "bool"}, False),
+    (("config", "set"), (), {"--local": "bool", "--no-local": "bool"}, True),
+    (("config", "unset"), (), {"--local": "bool", "--no-local": "bool"}, False),
+    (("contributes", "check"), (), {"--strict": "bool", "--no-strict": "bool"}, False),
+    (("contributes", "inspect"), (), {"--provenance": "bool", "--no-provenance": "bool"}, False),
+    (("fs", "spaces"), (), {"--owner": "str"}, False),
+    (("fs", "ls"), (), {"--pattern": "str"}, False),
+    (("fs", "diff"), (), {"--consumer": "str"}, False),
+    (("fs", "scan"), (), {"--force": "bool", "-f": "bool"}, False),
+    (("fs", "clean"), (), {"--consumer": "str"}, False),
+    (("fs", "ack-cursor"), (), {"--space": "str", "--consumer": "str", "--from-gen": "int", "--to-gen": "int", "--config-hash": "str", "--merkle-root": "str"}, False),
+    (("env", "check"), (), {"--deep": "bool", "--no-deep": "bool"}, False),
+    (("env", "repair"), (), {"--offline": "bool", "--no-offline": "bool"}, False),
+    (("env", "gc"), (), {"--all": "bool", "--no-all": "bool"}, False),
+    (("daemon", "start"), (), {"--console": "bool", "--detach": "bool", "-d": "bool", "--supervisor": "bool"}, False),
+    (("daemon", "stop"), (), {"--force": "bool", "-f": "bool"}, False),
+    (("list",), (), {"--remote": "bool", "--no-remote": "bool"}, False),
+)
+
+
+def _seed_builtin_boot_cli_tree() -> _BootCliNode:
+    """入無->建內建啟動命令樹->回_BootCliNode"""
+    root = _BootCliNode()
+    for cmd_path, aliases, opts, is_cfg_set in _BUILTIN_BOOT_COMMANDS:
+        cur = root
+        for seg_idx, seg in enumerate(cmd_path):
+            child = cur.children.get(seg)
+            if child is None:
+                child = _BootCliNode()
+                cur.children[seg] = child
+            if seg_idx == len(cmd_path) - 1:
+                child.opt_types.update(opts)
+                child.is_cfg_set = is_cfg_set
+                for al in aliases:
+                    if al not in cur.children and al not in cur.alias_to_child:
+                        cur.alias_to_child[al] = seg
+            cur = child
+    return root
+
+
+def _is_boot_trailing_global_tail(tokens: Sequence[str], start_idx: int) -> bool:
+    """入權杖與索引->驗尾端純全域旗標->回bool"""
+    if start_idx >= len(tokens) or "--" in tokens[start_idx:]:
+        return False
+    if tokens[start_idx] == "--json" and "--json" in tokens[start_idx + 1 :]:
+        return False
+    pos = start_idx
+    while pos < len(tokens):
+        tok = tokens[pos]
+        low = tok.lower()
+        if (
+            tok in ("-h", "--help", "--json", "--cold", "--offline", "--no-offline", "--profile", "--profile-mem")
+            or low.startswith(("--approve=", "--host-dir=", "--offline="))
+        ):
+            pos += 1
+            continue
+        if low in ("--approve", "--host-dir") and pos + 1 < len(tokens):
+            pos += 2
+            continue
+        return False
+    return True
+
+
+def _lookup_boot_value_option_type(tok: str, node: _BootCliNode) -> Optional[str]:
+    """入tok,node->查帶值非布林選項->回str或None"""
+    if not tok.startswith("-") or tok == "--" or "=" in tok:
+        return None
+    low = tok.lower()
+    if low == "--approve":
+        return "approve"
+    tp = node.opt_types.get(tok)
+    if tp is not None and tp != "bool":
+        return tp
+    return None
+
+
+def _iter_non_value_bootstrap_tokens(
+    args: Sequence[str],
+    boot_root: Optional[_BootCliNode] = None,
+) -> list[str]:
+    """入參數與樹->跳過選項與組態值->回list"""
+    root = boot_root if boot_root is not None else _seed_builtin_boot_cli_tree()
     raw = list(args)
     dd_idx = raw.index("--") if "--" in raw else len(raw)
-    return "--json" in raw[:dd_idx]
+    pre_dd = raw[:dd_idx]
+    out: list[str] = []
+    cur = root
+    in_cmd_prefix = True
+    cfg_pos_count = 0
+    idx = 0
+    while idx < len(pre_dd):
+        tok = pre_dd[idx]
+        low = tok.lower()
+        if (
+            cur.is_cfg_set
+            and cfg_pos_count == 2
+            and not (tok in ("-h", "--help", "--json") and _is_boot_trailing_global_tail(raw, idx))
+            and tok not in ("--cold", "--profile", "--profile-mem", "--local", "--no-local")
+            and not low.startswith(("--approve", "--host-dir"))
+        ):
+            cfg_pos_count += 1
+            idx += 1
+            continue
+        if low == "--host-dir":
+            if idx + 1 < len(pre_dd) and not pre_dd[idx + 1].strip().startswith("-"):
+                idx += 2
+            else:
+                idx += 1
+            continue
+        if low.startswith("--host-dir="):
+            idx += 1
+            continue
+        opt_tp = _lookup_boot_value_option_type(tok, cur)
+        if opt_tp is not None:
+            if opt_tp == "approve":
+                out.append(tok)
+                if idx + 1 < len(pre_dd) and not pre_dd[idx + 1].strip().startswith("-"):
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            if idx + 1 < len(pre_dd):
+                nxt_tok = pre_dd[idx + 1]
+                nxt_low = nxt_tok.lower()
+                tail_global = _is_boot_trailing_global_tail(raw, idx + 1)
+                is_reserved_non_val = (
+                    nxt_tok in ("--help", "--cold", "--profile", "--profile-mem")
+                    or (nxt_tok in ("-h", "--json") and tail_global)
+                    or nxt_low == "--approve"
+                    or nxt_low.startswith("--approve=")
+                    or ((nxt_low == "--host-dir" or nxt_low.startswith("--host-dir=")) and tail_global)
+                    or nxt_tok in cur.opt_types
+                    or (nxt_tok.startswith("--no-") and f"--{nxt_tok[5:]}" in cur.opt_types and cur.opt_types[f"--{nxt_tok[5:]}"] == "bool")
+                )
+                if not is_reserved_non_val and (opt_tp in ("str", "list[str]") or not nxt_tok.startswith("-")):
+                    idx += 2
+                    continue
+            idx += 1
+            continue
+        if in_cmd_prefix:
+            if tok.startswith("-"):
+                if tok not in ("-h", "--help", "--json", "--cold", "--profile", "--profile-mem", "--offline", "--no-offline") and not low.startswith(("--approve=", "--offline=")):
+                    in_cmd_prefix = False
+                out.append(tok)
+                idx += 1
+                continue
+            canon_seg = tok if tok in cur.children else cur.alias_to_child.get(tok, tok)
+            if canon_seg in cur.children:
+                cur = cur.children[canon_seg]
+                out.append(tok)
+                idx += 1
+                continue
+            in_cmd_prefix = False
+        if not tok.startswith("-") and cur.is_cfg_set:
+            cfg_pos_count += 1
+        out.append(tok)
+        idx += 1
+    return out
+
+
+def _has_cli_json_flag(
+    args: Sequence[str],
+    boot_root: Optional[_BootCliNode] = None,
+) -> bool:
+    """入參數與樹->查非值權杖含--json->回bool"""
+    return "--json" in _iter_non_value_bootstrap_tokens(args, boot_root)
 
 
 def _reject_nonfinite_json_constant(token: str) -> NoReturn:
+    """入token->禁NaN與Infinity->必拋ValueError"""
     raise ValueError(f"Non-standard JSON constant {token!r} is forbidden.")
 
 
 def _loads_strict_json(text: str) -> object:
+    """入text->禁非有限常數解JSON->回物件或拋錯"""
     return json.loads(text, parse_constant=_reject_nonfinite_json_constant)
 
 
+def _sanitize_boot_json_value(val: object) -> object:
+    """入任意JSON相容值->遞迴清洗字串孤立代理碼位->回乾淨物件"""
+    if isinstance(val, str):
+        return _sanitize_boot_utf8(val)
+    if isinstance(val, dict):
+        return {(_sanitize_boot_utf8(k) if isinstance(k, str) else k): _sanitize_boot_json_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_boot_json_value(item) for item in val]
+    if isinstance(val, tuple):
+        return [_sanitize_boot_json_value(item) for item in val]
+    return val
+
+
 def _dumps_strict_json(obj: object, *, indent: Optional[int] = None) -> str:
-    return json.dumps(obj, indent=indent, ensure_ascii=False, allow_nan=False)
+    """入obj,indent->清洗孤立代理並禁NaN轉JSON->回str或拋錯"""
+    return json.dumps(_sanitize_boot_json_value(obj), indent=indent, ensure_ascii=False, allow_nan=False)
 
 
 def _emit_bootstrap_result(
@@ -195,6 +457,9 @@ def _emit_bootstrap_result(
     remediation: Optional[str] = None,
     exit_code: int = 0,
 ) -> int:
+    """入模式與結果->印JSON封套或訊息->回int"""
+    clean_msg = _sanitize_boot_utf8(human_msg)
+    clean_rem = _sanitize_boot_utf8(remediation) if isinstance(remediation, str) else None
     if json_mode:
         if ok:
             doc: dict[str, object] = {
@@ -212,8 +477,8 @@ def _emit_bootstrap_result(
                 "value": None,
                 "error": {
                     "code": error_code,
-                    "message": human_msg,
-                    "remediation": remediation,
+                    "message": clean_msg,
+                    "remediation": clean_rem,
                     "source_task": None,
                 },
                 "event_diagnostics": [],
@@ -224,13 +489,14 @@ def _emit_bootstrap_result(
         _write_out(_dumps_strict_json(doc))
         return exit_code
     if ok:
-        _write_out(human_msg)
+        _write_out(clean_msg)
     else:
-        _write_err(human_msg)
+        _write_err(clean_msg)
     return exit_code
 
 
 def _emit_bootstrap_help(help_txt: str, command_path: list[str], *, json_mode: bool) -> int:
+    """入說明與旗標->印說明封套或文字->回0"""
     if json_mode:
         return _emit_bootstrap_result(
             json_mode=True,
@@ -244,12 +510,13 @@ def _emit_bootstrap_help(help_txt: str, command_path: list[str], *, json_mode: b
 
 
 def _utc_now_iso() -> str:
+    """入無->取UTC時間->回ISO8601字串"""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 _BOOT_INT64_MAX = (1 << 63) - 1
 _BOOT_MODULE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,62}$")
-_BOOT_RESERVED_NON_MODULE_IDS = frozenset({"locks", "wheels", "daemon", "project"})
+_BOOT_RESERVED_NON_MODULE_IDS = frozenset({"locks", "wheels", "daemon", "project", "logs"})
 _BOOT_SEMVER4_RE = re.compile(
     r"^(?:v|V)?(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
     r"(?:\.(?P<rev>0|[1-9]\d*|build))?"
@@ -258,6 +525,7 @@ _BOOT_SEMVER4_RE = re.compile(
 
 
 def _compare_boot_prerelease(left: str, right: str) -> int:
+    """入左右碼->逐段比數值與字典序->回int"""
     l_parts = left.split(".")
     r_parts = right.split(".")
     for l_seg, r_seg in zip(l_parts, r_parts):
@@ -277,8 +545,26 @@ def _compare_boot_prerelease(left: str, right: str) -> int:
     return 1 if len(l_parts) > len(r_parts) else -1
 
 
+@dataclass(frozen=True, slots=True, order=True)
+class _BootVersionTriple:
+    """凍結可排序主次修補三元組；供同系列比對。"""
+    major: int
+    minor: int
+    patch: int
+
+
+@dataclass(frozen=True, slots=True)
+class _BootIndexEntryInfo:
+    """凍結索引條目；存狀態、撤回、雜湊與檔名。"""
+    status: str
+    yanked: bool
+    sha256: Optional[str]
+    filenames: tuple[str, ...]
+
+
 @dataclass(frozen=True, slots=True)
 class _BootSemVer4:
+    """啟動器四段版本；凍結實作預發行build修訂序。"""
     major: int
     minor: int
     patch: int
@@ -287,10 +573,12 @@ class _BootSemVer4:
     prerelease: str
 
     @property
-    def triple(self) -> tuple[int, int, int]:
-        return (self.major, self.minor, self.patch)
+    def triple(self) -> _BootVersionTriple:
+        """入self->取主次修補號->回_BootVersionTriple"""
+        return _BootVersionTriple(self.major, self.minor, self.patch)
 
     def compare_precedence(self, other: _BootSemVer4) -> int:
+        """入other->依三元組預發行修訂比序->回int"""
         if self.triple != other.triple:
             return 1 if self.triple > other.triple else -1
         if not self.prerelease and other.prerelease:
@@ -310,12 +598,15 @@ class _BootSemVer4:
         return 0
 
     def __lt__(self, other: _BootSemVer4) -> bool:
+        """入other->比較版本小於->回bool"""
         return self.compare_precedence(other) < 0
 
     def __le__(self, other: _BootSemVer4) -> bool:
+        """入other->比較版本小於等於->回bool"""
         return self.compare_precedence(other) <= 0
 
     def canonical_str(self) -> str:
+        """入self->依規則格式化->回標準版本str"""
         if self.is_build:
             return f"{self.major}.{self.minor}.{self.patch}.build"
         if self.prerelease:
@@ -325,6 +616,7 @@ class _BootSemVer4:
 
 
 def _parse_semver4(ver_str: str) -> _BootSemVer4:
+    """入字串->驗四段正則int64禁前導零->回版本或拋錯"""
     clean = ver_str.strip()
     m = _BOOT_SEMVER4_RE.fullmatch(clean)
     if m is None:
@@ -348,6 +640,7 @@ def _parse_semver4(ver_str: str) -> _BootSemVer4:
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
+    """入path->lstat檢連結或重解析點->回bool"""
     try:
         st = os.lstat(path)
     except OSError:
@@ -362,6 +655,7 @@ def _is_reparse_or_symlink(path: Path) -> bool:
 
 
 def _safe_stream_isatty(stream: Optional[IO[str]]) -> bool:
+    """入stream->安全查isatty->回bool"""
     if stream is None:
         return False
     try:
@@ -371,28 +665,65 @@ def _safe_stream_isatty(stream: Optional[IO[str]]) -> bool:
 
 
 def _is_boot_env_truthy(val: Optional[str]) -> bool:
+    """入val->比對假值集判真->回bool"""
     return val is not None and val.strip().lower() not in _BOOT_FALSY_ENV_TOKENS
 
 
-def _detect_bootstrap_nonhuman_reason() -> Optional[str]:
+def _detect_bootstrap_nonhuman_reason(extra_agent_prefixes: tuple[str, ...] = ()) -> Optional[str]:
+    """入前綴->依5層優先序判環境->回str或None"""
     env_items = tuple(os.environ.items())
-    explicit_modes = {
-        v.strip().lower()
-        for k, v in env_items
-        if isinstance(k, str) and isinstance(v, str) and k.upper() == "YSCB_CALLER_MODE"
+    upper_pfxs = tuple(p.strip().upper() for p in extra_agent_prefixes if isinstance(p, str) and p.strip())
+    is_agent_env = False
+    is_ci_env = False
+    for k, v in env_items:
+        if not (isinstance(k, str) and isinstance(v, str) and _is_boot_env_truthy(v)):
+            continue
+        uk = k.upper()
+        if uk in _BOOT_AGENT_ENV_KEYS or any(uk.startswith(pfx) for pfx in upper_pfxs):
+            is_agent_env = True
+        if uk in _BOOT_CI_ENV_KEYS:
+            is_ci_env = True
+
+    alias_map = {
+        "agent": "agent",
+        "ai_agent": "agent",
+        "ci": "ci",
+        "ci_pipeline": "ci_pipeline",
+        "non_tty": "non_tty",
+        "noninteractive": "non_tty",
+        "human": "human",
+        "human_tty": "human",
     }
-    if "agent" in explicit_modes:
+    rank_map = {"agent": 5, "ci": 4, "ci_pipeline": 4, "__unknown__": 3, "non_tty": 2, "human": 1}
+    explicit_tok = ""
+    if "YSCB_CALLER_MODE" in os.environ and os.environ["YSCB_CALLER_MODE"].strip():
+        norm_exact = os.environ["YSCB_CALLER_MODE"].strip().lower().replace("-", "_")
+        explicit_tok = alias_map.get(norm_exact, "__unknown__")
+    else:
+        best_rank = 0
+        for k, v in env_items:
+            if isinstance(k, str) and isinstance(v, str) and k.upper() == "YSCB_CALLER_MODE" and v.strip():
+                cand = alias_map.get(v.strip().lower().replace("-", "_"), "__unknown__")
+                rk = rank_map.get(cand, 0)
+                if rk > best_rank:
+                    best_rank = rk
+                    explicit_tok = cand
+    if explicit_tok == "agent":
         return "agent"
-    if "ci" in explicit_modes or "ci_pipeline" in explicit_modes:
+    if explicit_tok in ("ci", "ci_pipeline") and not is_agent_env:
         return "ci_pipeline"
-    if "non_tty" in explicit_modes:
+    if explicit_tok == "non_tty":
         return "non_tty"
-    for k, v in env_items:
-        if isinstance(k, str) and isinstance(v, str) and k.upper() in _BOOT_AGENT_ENV_KEYS and _is_boot_env_truthy(v):
+    if explicit_tok == "__unknown__":
+        if is_agent_env:
             return "agent"
-    for k, v in env_items:
-        if isinstance(k, str) and isinstance(v, str) and k.upper() in _BOOT_CI_ENV_KEYS and _is_boot_env_truthy(v):
+        if is_ci_env:
             return "ci_pipeline"
+        return "non_tty"
+    if is_agent_env:
+        return "agent"
+    if is_ci_env:
+        return "ci_pipeline"
     for k, v in env_items:
         if isinstance(k, str) and isinstance(v, str) and k.upper() == "TERM" and v.strip().lower() == "dumb":
             return "non_tty"
@@ -401,15 +732,118 @@ def _detect_bootstrap_nonhuman_reason() -> Optional[str]:
     return None
 
 
+def _extract_boot_layer_agent_prefixes(doc: Optional[Mapping[str, object]]) -> tuple[bool, Optional[tuple[str, ...]]]:
+    """入doc->取agent_env_prefixes陣列->回(bool,元組)"""
+    if not isinstance(doc, Mapping):
+        return (True, None)
+    has_invalid = False
+    cand: object = None
+    has_key = False
+    if "security" in doc:
+        sec_obj = doc["security"]
+        if isinstance(sec_obj, Mapping):
+            if "agent_env_prefixes" in sec_obj:
+                cand = sec_obj["agent_env_prefixes"]
+                has_key = True
+        else:
+            has_invalid = True
+    if "security.agent_env_prefixes" in doc:
+        cand = doc["security.agent_env_prefixes"]
+        has_key = True
+    if not has_key:
+        return (has_invalid, None)
+    if not isinstance(cand, list) or any(type(item) is not str for item in cand):
+        return (True, None)
+    return (has_invalid, tuple(item.strip() for item in cand if type(item) is str and item.strip()))
+
+
+def _read_boot_security_state(
+    host_dir: Optional[Path] = None,
+    yscb_root_override: Optional[str] = None,
+) -> tuple[bool, tuple[str, ...]]:
+    """入目錄->讀雙層組態Agent前綴->回(bool,元組)"""
+    try:
+        base_dir = host_dir if host_dir is not None else Path.cwd()
+        _assert_safe_local_path(base_dir, allow_missing_leaf=False)
+    except (OSError, ValueError, RuntimeError):
+        return (True, ())
+
+    corrupt = False
+    eff_rel: Optional[str] = (
+        yscb_root_override.strip()
+        if isinstance(yscb_root_override, str) and yscb_root_override.strip()
+        else None
+    )
+    for host_fn in (HOST_LOCAL_CONFIG_FILENAME, HOST_CONFIG_FILENAME):
+        p_host = base_dir / host_fn
+        try:
+            _assert_safe_local_path(p_host, allow_missing_leaf=True)
+            if not os.path.lexists(p_host):
+                continue
+            h_doc = _read_json_file(p_host)
+        except (OSError, UnicodeDecodeError, ValueError, RuntimeError):
+            corrupt = True
+            continue
+        if not isinstance(h_doc, dict):
+            corrupt = True
+            continue
+        if eff_rel is None and "yscb_root" in h_doc:
+            if type(h_doc["yscb_root"]) is str and str(h_doc["yscb_root"]).strip():
+                eff_rel = str(h_doc["yscb_root"]).strip()
+            elif h_doc["yscb_root"] is not None:
+                corrupt = True
+
+    target_rel = eff_rel or DEFAULT_YSCB_ROOT_REL
+    try:
+        eff_root = _resolve_yscb_root_path(base_dir, target_rel)
+    except (OSError, ValueError, RuntimeError):
+        return (True, ())
+
+    proj_pfxs: Optional[tuple[str, ...]] = None
+    loc_pfxs: Optional[tuple[str, ...]] = None
+    for is_local, rel_parts in (
+        (False, ("config", "core", "config.project.json")),
+        (True, (".config.local", "core", "config.local.json")),
+    ):
+        p_cfg = eff_root.joinpath(*rel_parts)
+        try:
+            _assert_safe_local_path(p_cfg, allow_missing_leaf=True)
+            if not os.path.lexists(p_cfg):
+                continue
+            doc = _read_json_file(p_cfg)
+        except (OSError, UnicodeDecodeError, ValueError, RuntimeError):
+            corrupt = True
+            continue
+        bad_layer, extracted = _extract_boot_layer_agent_prefixes(doc if isinstance(doc, Mapping) else None)
+        if bad_layer:
+            corrupt = True
+        if extracted is not None:
+            if is_local:
+                loc_pfxs = extracted
+            else:
+                proj_pfxs = extracted
+    resolved_pfxs = loc_pfxs if loc_pfxs is not None else (proj_pfxs if proj_pfxs is not None else ())
+    return (corrupt, resolved_pfxs)
+
+
 def _check_bootstrap_mutation_gate(
     cmd_label: str,
     *,
     allow_mutation: bool,
     json_mode: bool,
+    host_dir: Optional[Path] = None,
+    yscb_root_override: Optional[str] = None,
 ) -> Optional[int]:
+    """入命令與旗標->非人類或損毀時阻斷寫入->回4或None"""
     if allow_mutation:
         return None
-    nonhuman = _detect_bootstrap_nonhuman_reason()
+    corrupt_cfg, boot_pfxs = _read_boot_security_state(
+        host_dir,
+        yscb_root_override=yscb_root_override,
+    )
+    nonhuman = _detect_bootstrap_nonhuman_reason(boot_pfxs)
+    if nonhuman is None and corrupt_cfg:
+        nonhuman = "corrupt_security_config"
     if nonhuman is None:
         return None
     return _emit_bootstrap_result(
@@ -429,6 +863,7 @@ def _check_bootstrap_mutation_gate(
 
 
 def _is_allowed_posix_root_symlink(cur: Path) -> bool:
+    """入cur->驗POSIX根下root系統連結->回bool"""
     if os.name == "nt" or cur.parent != Path("/") or cur.name not in _POSIX_SYS_ROOT_LINKS:
         return False
     try:
@@ -440,11 +875,13 @@ def _is_allowed_posix_root_symlink(cur: Path) -> bool:
 
 
 def _split_raw_tail_segments(raw_tail: str) -> list[str]:
+    """入路徑尾->正規化斜線切段->回list"""
     norm = raw_tail.replace("\\", "/") if os.name == "nt" else raw_tail
     return [seg for seg in norm.split("/") if seg]
 
 
 def _assert_safe_local_path(path: Path, *, allow_missing_leaf: bool = False) -> None:
+    """入path->禁NUL、UNC與連結穿越->回None或拋錯"""
     raw_str = str(path)
     if "\x00" in raw_str:
         raise _BootstrapSecurityError(f"Refusing NUL character in bootstrapper path: {path!r}")
@@ -510,6 +947,7 @@ def _assert_safe_local_path(path: Path, *, allow_missing_leaf: bool = False) -> 
 
 
 def _read_nofollow_regular_bytes(path: Path, max_bytes: int) -> bytes:
+    """入path,上限->禁連結驗inode限額讀->回bytes或拋錯"""
     _assert_safe_local_path(path, allow_missing_leaf=False)
     if _is_reparse_or_symlink(path):
         raise _BootstrapSecurityError(f"Refusing symlink or reparse point file: {path}")
@@ -561,8 +999,103 @@ def _read_nofollow_regular_bytes(path: Path, max_bytes: int) -> bytes:
         os.close(fd)
 
 
+def _open_verified_boot_lock_fd(lock_file: Path, open_flags: int) -> int:
+    """入鎖檔Path與旗標->驗無連結常規檔開啟不可繼承fd->回int或拋錯"""
+    _assert_safe_local_path(lock_file, allow_missing_leaf=True)
+    if _is_reparse_or_symlink(lock_file):
+        raise _BootstrapSecurityError(f"Refusing symlinked lock file: {lock_file}")
+    try:
+        lst = os.lstat(lock_file)
+    except FileNotFoundError:
+        lst = None
+    except OSError as exc:
+        raise RuntimeError(f"Failed to inspect lock file '{lock_file}': {exc}") from exc
+    if lst is not None and (stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode)):
+        raise _BootstrapSecurityError(f"Refusing non-regular lock file: {lock_file}")
+    try:
+        fd = os.open(str(lock_file), open_flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or _is_reparse_or_symlink(lock_file):
+            raise _BootstrapSecurityError(f"Refusing symlinked lock file: {lock_file}") from exc
+        raise
+    try:
+        os.set_inheritable(fd, False)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (os.name == "nt" and _is_reparse_or_symlink(lock_file)):
+            raise _BootstrapSecurityError(f"Refusing non-regular or symlinked lock file: {lock_file}")
+        return fd
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _try_acquire_boot_lock_once(lock_file: Path, fd: int, open_flags: int) -> tuple[bool, bool]:
+    """入鎖檔Path與fd->Win32經.xchg閘門加鎖或POSIX加鎖驗inode->回(是否成功,是否需重開)"""
+    if os.name == "nt":
+        xchg_file = Path(f"{lock_file}.xchg")
+        xchg_fd = _open_verified_boot_lock_fd(xchg_file, open_flags)
+        xchg_locked = False
+        try:
+            os.lseek(xchg_fd, 0, os.SEEK_SET)
+            msvcrt.locking(xchg_fd, msvcrt.LK_NBLCK, 1)
+            xchg_locked = True
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return (True, False)
+        except OSError:
+            return (False, False)
+        finally:
+            if xchg_locked:
+                try:
+                    os.lseek(xchg_fd, 0, os.SEEK_SET)
+                    msvcrt.locking(xchg_fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            try:
+                os.close(xchg_fd)
+            except OSError:
+                pass
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return (False, False)
+    try:
+        f_st = os.fstat(fd)
+        p_st = os.lstat(lock_file)
+        if stat.S_ISREG(p_st.st_mode) and (f_st.st_dev, f_st.st_ino) == (p_st.st_dev, p_st.st_ino):
+            return (True, False)
+    except OSError:
+        pass
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    return (False, True)
+
+
+@contextmanager
+def _bootstrap_exclusive_locks(roots: Sequence[Path], timeout_sec: float = 30.0) -> Iterator[None]:
+    """入多個根路徑與逾時->依normcase字典序去重排序逐一取得排他鎖防ABBA死鎖->回管理器"""
+    ordered_unique: list[tuple[str, Path]] = []
+    seen_keys: set[str] = set()
+    for r in roots:
+        rk = os.path.normcase(str(r))
+        if rk not in seen_keys:
+            seen_keys.add(rk)
+            ordered_unique.append((rk, r))
+    ordered_unique.sort(key=lambda item: item[0])
+    with ExitStack() as stack:
+        for _rk, root_p in ordered_unique:
+            stack.enter_context(_bootstrap_exclusive_lock(root_p, timeout_sec=timeout_sec))
+        yield
+
+
 @contextmanager
 def _bootstrap_exclusive_lock(yscb_root: Path, timeout_sec: float = 30.0) -> Iterator[None]:
+    """入根與逾時->依序取四鎖(含Win32 .xchg與POSIX inode核對)逆序釋放->回管理器或拋錯"""
     _assert_safe_local_path(yscb_root, allow_missing_leaf=True)
     lock_dir = yscb_root / ".cache" / "locks"
     _assert_safe_local_path(lock_dir, allow_missing_leaf=True)
@@ -575,43 +1108,27 @@ def _bootstrap_exclusive_lock(yscb_root: Path, timeout_sec: float = 30.0) -> Ite
     try:
         for lock_name in lock_names:
             lock_file = lock_dir / lock_name
-            _assert_safe_local_path(lock_file, allow_missing_leaf=True)
-            if _is_reparse_or_symlink(lock_file):
-                raise _BootstrapSecurityError(f"Refusing symlinked lock file: {lock_file}")
-            try:
-                lst = os.lstat(lock_file)
-            except FileNotFoundError:
-                lst = None
-            except OSError as exc:
-                raise RuntimeError(f"Failed to inspect lock file '{lock_file}': {exc}") from exc
-            if lst is not None and (stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode)):
-                raise _BootstrapSecurityError(f"Refusing non-regular lock file: {lock_file}")
-            try:
-                fd = os.open(str(lock_file), open_flags, 0o600)
-            except OSError as exc:
-                if exc.errno == errno.ELOOP or _is_reparse_or_symlink(lock_file):
-                    raise _BootstrapSecurityError(f"Refusing symlinked lock file: {lock_file}") from exc
-                raise
+            fd = _open_verified_boot_lock_fd(lock_file, open_flags)
             acquired_fds.append((fd, False))
-            os.set_inheritable(fd, False)
-            fst = os.fstat(fd)
-            if not stat.S_ISREG(fst.st_mode):
-                raise _BootstrapSecurityError(f"Refusing non-regular lock file: {lock_file}")
-            if os.name == "nt" and _is_reparse_or_symlink(lock_file):
-                raise _BootstrapSecurityError(f"Refusing symlinked lock file: {lock_file}")
             while True:
-                try:
-                    if os.name == "nt":
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                    else:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked_ok, need_reopen = _try_acquire_boot_lock_once(lock_file, fd, open_flags)
+                if locked_ok:
                     acquired_fds[-1] = (fd, True)
                     break
-                except OSError as exc:
+                if need_reopen:
+                    acquired_fds.pop()
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
                     if time.monotonic() >= deadline:
-                        raise RuntimeError(f"Timed out acquiring lock '{lock_file}': {exc}") from exc
-                    time.sleep(0.02)
+                        raise RuntimeError(f"Timed out acquiring lock '{lock_file}'.")
+                    fd = _open_verified_boot_lock_fd(lock_file, open_flags)
+                    acquired_fds.append((fd, False))
+                    continue
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Timed out acquiring lock '{lock_file}'.")
+                time.sleep(0.02)
         yield
     finally:
         for fd, is_locked in reversed(acquired_fds):
@@ -636,6 +1153,7 @@ def _bootstrap_exclusive_lock(yscb_root: Path, timeout_sec: float = 30.0) -> Ite
 
 
 def _replace_with_nt_retry(src: Path, dst: Path) -> None:
+    """入src,dst->退避重試替換補寫權->回None或拋錯"""
     for attempt in range(6):
         try:
             os.replace(src, dst)
@@ -652,6 +1170,7 @@ def _replace_with_nt_retry(src: Path, dst: Path) -> None:
 
 
 def _grant_owner_writable_nonsymlink(target: Path) -> None:
+    """入target->非連結補讀寫權->回None"""
     if _is_reparse_or_symlink(target):
         return
     try:
@@ -667,6 +1186,7 @@ def _grant_owner_writable_nonsymlink(target: Path) -> None:
 
 
 def _rmtree_safe(target: Path, *, ignore_errors: bool = False) -> None:
+    """入target->禁穿透刪連結或刪樹->回None或拋錯"""
     if not target.exists() and not _is_reparse_or_symlink(target):
         return
     if _is_reparse_or_symlink(target):
@@ -698,13 +1218,20 @@ def _rmtree_safe(target: Path, *, ignore_errors: bool = False) -> None:
     shutil.rmtree(target, onerror=_on_rm_error)
 
 
-def _atomic_write_bytes(dest: Path, data: bytes, *, preserve_mode: bool = True) -> None:
+def _atomic_write_bytes(
+    dest: Path,
+    data: bytes,
+    *,
+    preserve_mode: bool = True,
+    explicit_mode: Optional[int] = None,
+) -> None:
+    """入dest,data與選配權限->禁連結寫暫存fsync替換->回None或拋錯"""
     _assert_safe_local_path(dest, allow_missing_leaf=True)
     if _is_reparse_or_symlink(dest):
         raise _BootstrapSecurityError(f"Refusing atomic write onto symlink or reparse target: {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     orig_mode: Optional[int] = None
-    if preserve_mode and os.name != "nt":
+    if explicit_mode is None and preserve_mode and os.name != "nt":
         try:
             st_dest = os.lstat(dest)
             if stat.S_ISREG(st_dest.st_mode):
@@ -724,7 +1251,7 @@ def _atomic_write_bytes(dest: Path, data: bytes, *, preserve_mode: bool = True) 
                 if fsync_exc.errno not in _NON_FSYNCABLE_ERRNOS:
                     raise
         if os.name != "nt":
-            target_mode = orig_mode if orig_mode is not None else 0o644
+            target_mode = explicit_mode if explicit_mode is not None else (orig_mode if orig_mode is not None else 0o644)
             try:
                 os.chmod(tmp, target_mode)
             except OSError:
@@ -738,12 +1265,19 @@ def _atomic_write_bytes(dest: Path, data: bytes, *, preserve_mode: bool = True) 
                 pass
 
 
-def _atomic_write_json(dest: Path, payload: Mapping[str, object]) -> None:
+def _atomic_write_json(
+    dest: Path,
+    payload: Mapping[str, object],
+    *,
+    explicit_mode: Optional[int] = None,
+) -> None:
+    """入dest,payload與選配權限->序列化原子寫入->回None或拋錯"""
     encoded = (_dumps_strict_json(payload, indent=2) + "\n").encode("utf-8")
-    _atomic_write_bytes(dest, encoded)
+    _atomic_write_bytes(dest, encoded, explicit_mode=explicit_mode)
 
 
 def _read_json_file(path: Path) -> Optional[dict[str, object]]:
+    """入path->禁連結限額讀JSON物件->回dict或None或拋錯"""
     _assert_safe_local_path(path, allow_missing_leaf=True)
     if not os.path.lexists(path):
         return None
@@ -757,9 +1291,16 @@ def _read_json_file(path: Path) -> Optional[dict[str, object]]:
 
 
 def _classify_ip_tier(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    """入IP->解映射隧道分四級網路->回str"""
     if isinstance(ip_obj, ipaddress.IPv6Address):
         if ip_obj.ipv4_mapped is not None:
             return _classify_ip_tier(ip_obj.ipv4_mapped)
+        if ip_obj in ipaddress.IPv6Network("64:ff9b:1::/48"):
+            return "forbidden"
+        if ip_obj in ipaddress.IPv6Network("64:ff9b::/96"):
+            nat_v4 = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+            nat_tier = _classify_ip_tier(nat_v4)
+            return "forbidden" if nat_tier in ("forbidden", "loopback") else nat_tier
         if ip_obj.sixtofour is not None:
             return _classify_ip_tier(ip_obj.sixtofour)
         if ip_obj.teredo is not None:
@@ -772,6 +1313,11 @@ def _classify_ip_tier(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
             if "private_lan" in (srv_tier, cli_tier):
                 return "private_lan"
             return "public"
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        if ip_obj == ipaddress.IPv4Address("100.100.100.200"):
+            return "forbidden"
+        if ip_obj in ipaddress.IPv4Network("100.64.0.0/10"):
+            return "private_lan"
     if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
         return "forbidden"
     if ip_obj.is_loopback:
@@ -784,6 +1330,7 @@ def _classify_ip_tier(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
 
 
 def _allowed_dest_tiers_for_origin(origin_tier: str) -> frozenset[str]:
+    """入來源等級->算單向允許目標集->回frozenset"""
     if origin_tier == "loopback":
         return frozenset({"loopback", "public"})
     if origin_tier == "private_lan":
@@ -794,6 +1341,7 @@ def _allowed_dest_tiers_for_origin(origin_tier: str) -> frozenset[str]:
 
 
 def _is_loopback_http_host(raw_host: str) -> bool:
+    """入主機->驗localhost或純迴路IP->回bool"""
     clean = raw_host.strip().lower().strip("[]")
     if not clean:
         return False
@@ -809,6 +1357,7 @@ def _is_loopback_http_host(raw_host: str) -> bool:
 
 
 def _classify_host_origin_tier(hostname: str) -> str:
+    """入hostname->解析全IP驗等級純淨->回str"""
     clean = hostname.strip().lower().strip("[]")
     if not clean:
         return "forbidden"
@@ -849,6 +1398,7 @@ def _resolve_and_verify_endpoints(
     port: int,
     allowed_tiers: frozenset[str],
 ) -> list[tuple[int, int, int, tuple[object, ...], str]]:
+    """入主機埠與允許集->解析DNS驗IP合規->回list或拋錯"""
     clean = host.strip().lower().strip("[]")
     if not clean:
         raise RuntimeError("Empty target host in HTTP(S) connection.")
@@ -880,6 +1430,7 @@ def _open_verified_tcp_socket(
     source_address: Optional[tuple[str, int]],
     allowed_tiers: frozenset[str],
 ) -> tuple[socket.socket, str]:
+    """入主機埠與允許集->連已驗IP端點->回(socket,str)或拋錯"""
     endpoints = _resolve_and_verify_endpoints(host, port, allowed_tiers)
     last_err: Optional[OSError] = None
     for af, socktype, proto, sa, conn_tier in endpoints:
@@ -905,30 +1456,50 @@ def _open_verified_tcp_socket(
 
 
 class _HttpTierBudget:
+    """重導向等級預算器；保存允許集並單調收緊。"""
     __slots__ = ("_allowed_tiers",)
 
     def __init__(self, initial_tiers: frozenset[str]) -> None:
+        """入初始集->設允許網路等級->回None"""
         self._allowed_tiers = initial_tiers
 
     @property
     def allowed_tiers(self) -> frozenset[str]:
+        """入self->讀允許等級集->回frozenset"""
         return self._allowed_tiers
 
     def narrow(self, next_tiers: frozenset[str]) -> None:
+        """入下一跳集->交集收緊允許等級->回None"""
         self._allowed_tiers = self._allowed_tiers & next_tiers
 
 
 class _PinnedHttpConnection(HTTPConnection):
-    def __init__(self, host: str, *, tier_budget: _HttpTierBudget, **kwargs: object) -> None:
-        super().__init__(host, **kwargs)  # type: ignore[arg-type]
+    """防重綁定HTTP連線；禁隧道僅連已驗迴路。"""
+    def __init__(
+        self,
+        host: str,
+        port: Optional[int] = None,
+        timeout: Optional[float] = None,
+        source_address: Optional[tuple[str, int]] = None,
+        blocksize: int = 8192,
+        *,
+        tier_budget: _HttpTierBudget,
+    ) -> None:
+        """入主機埠與預算->建HTTP連線->回None"""
+        if timeout is None:
+            super().__init__(host, port=port, source_address=source_address, blocksize=blocksize)
+        else:
+            super().__init__(host, port=port, timeout=timeout, source_address=source_address, blocksize=blocksize)
         self._tier_budget = tier_budget
         self._pinned_tunnel_host: Optional[str] = None
 
     def set_tunnel(self, host: str, port: Optional[int] = None, headers: Optional[Mapping[str, str]] = None) -> None:
+        """入目標->記隧道供connect攔截->回None"""
         self._pinned_tunnel_host = host
         super().set_tunnel(host, port=port, headers=headers)
 
     def connect(self) -> None:
+        """入self->拒隧道僅連已驗迴路->回None或拋錯"""
         if self._pinned_tunnel_host is not None:
             raise _BootstrapSecurityError("HTTP CONNECT proxy tunneling is forbidden in bootstrapper.")
         sock, conn_tier = _open_verified_tcp_socket(
@@ -943,25 +1514,48 @@ class _PinnedHttpConnection(HTTPConnection):
 
 
 class _PinnedHttpsConnection(HTTPSConnection):
+    """防重綁定HTTPS連線；禁隧道釘選IP行SNI握手。"""
     def __init__(
         self,
         host: str,
+        port: Optional[int] = None,
         *,
         tier_budget: _HttpTierBudget,
+        timeout: Optional[float] = None,
+        source_address: Optional[tuple[str, int]] = None,
         context: Optional[ssl.SSLContext] = None,
-        **kwargs: object,
+        blocksize: int = 8192,
     ) -> None:
+        """入主機埠與預算->建TLS連線->回None"""
         eff_ctx = context if context is not None else ssl.create_default_context()
-        super().__init__(host, context=eff_ctx, **kwargs)  # type: ignore[arg-type]
+        if timeout is None:
+            super().__init__(
+                host,
+                port=port,
+                source_address=source_address,
+                context=eff_ctx,
+                blocksize=blocksize,
+            )
+        else:
+            super().__init__(
+                host,
+                port=port,
+                timeout=timeout,
+                source_address=source_address,
+                context=eff_ctx,
+                blocksize=blocksize,
+            )
         self._tier_budget = tier_budget
         self._ssl_ctx = eff_ctx
         self._pinned_tunnel_host: Optional[str] = None
 
     def set_tunnel(self, host: str, port: Optional[int] = None, headers: Optional[Mapping[str, str]] = None) -> None:
+        """入目標->記隧道供connect攔截->回None"""
         self._pinned_tunnel_host = host
         super().set_tunnel(host, port=port, headers=headers)
 
     def connect(self) -> None:
+        """入self->拒隧道連已驗IP行TLS握手->回None或拋錯"""
         if self._pinned_tunnel_host is not None:
             raise _BootstrapSecurityError("HTTP CONNECT proxy tunneling is forbidden in bootstrapper.")
         raw_sock, conn_tier = _open_verified_tcp_socket(
@@ -984,11 +1578,14 @@ class _PinnedHttpsConnection(HTTPSConnection):
 
 
 class _PinnedHttpHandler(urllib.request.HTTPHandler):
+    """自訂HTTP處理器；注入預算器開釘選連線。"""
     def __init__(self, tier_budget: _HttpTierBudget) -> None:
+        """入預算器->建HTTPHandler->回None"""
         super().__init__()
         self._tier_budget = tier_budget
 
     def http_open(self, req: urllib.request.Request) -> object:
+        """入req->開釘選HTTP連線->回回應或拋錯"""
         return self.do_open(
             lambda host, **kw: _PinnedHttpConnection(host, tier_budget=self._tier_budget, **kw),
             req,
@@ -996,11 +1593,14 @@ class _PinnedHttpHandler(urllib.request.HTTPHandler):
 
 
 class _PinnedHttpsHandler(urllib.request.HTTPSHandler):
+    """自訂HTTPS處理器；注入預算器開釘選TLS連線。"""
     def __init__(self, tier_budget: _HttpTierBudget) -> None:
+        """入預算器->建HTTPSHandler->回None"""
         super().__init__()
         self._tier_budget = tier_budget
 
     def https_open(self, req: urllib.request.Request) -> object:
+        """入req->開釘選HTTPS連線->回回應或拋錯"""
         return self.do_open(
             lambda host, **kw: _PinnedHttpsConnection(host, tier_budget=self._tier_budget, **kw),
             req,
@@ -1008,6 +1608,7 @@ class _PinnedHttpsHandler(urllib.request.HTTPSHandler):
 
 
 def _validate_http_url(url: str) -> None:
+    """入url->禁控制字元憑證與非迴路HTTP->回None或拋錯"""
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
         raise _BootstrapSecurityError(f"Control characters forbidden in remote URL: {url!r}")
     parsed = urlparse(url)
@@ -1016,18 +1617,24 @@ def _validate_http_url(url: str) -> None:
     host = (parsed.hostname or "").lower()
     if scheme not in ("https", "http") or not host:
         raise _BootstrapNonFallbackError(f"Unsupported or malformed remote URL: {url}")
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        raise _BootstrapSecurityError("Embedded credentials forbidden in remote bootstrapper URL.")
     if scheme == "http" and not _is_loopback_http_host(host):
         raise _BootstrapSecurityError(f"Refusing insecure non-HTTPS URL: {url}")
 
 
+# Why: 逐跳攔截 HTTP 重導向，阻斷 HTTPS 降級、嵌入式憑證與公網轉內網之 SSRF 跳板攻擊。
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """安全重導向器；限跳數禁降級並逐跳收緊預算。"""
     def __init__(self, *, tier_budget: _HttpTierBudget) -> None:
+        """入預算器->設跳數0綁定預算->回None"""
         super().__init__()
         self._tier_budget = tier_budget
         self._redirect_count = 0
 
     @staticmethod
     def _close_redirect_fp(fp: Optional[IO[bytes]]) -> None:
+        """入fp->安全關流忽略OSError->回None"""
         if fp is not None:
             try:
                 fp.close()
@@ -1036,11 +1643,13 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     @classmethod
     def _reject_redirect(cls, message: str, fp: Optional[IO[bytes]] = None) -> NoReturn:
+        """入訊息與fp->關流拋不可回退異常->必拋錯"""
         cls._close_redirect_fp(fp)
         raise _BootstrapNonFallbackError(message)
 
     @classmethod
     def _reject_security_redirect(cls, message: str, fp: Optional[IO[bytes]] = None) -> NoReturn:
+        """入訊息與fp->關流拋安全異常->必拋錯"""
         cls._close_redirect_fp(fp)
         raise _BootstrapSecurityError(message)
 
@@ -1050,6 +1659,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         fp: IO[bytes],
         headers: HTTPMessage,
     ) -> None:
+        """入標頭->預檢Location控制字元與憑證->回None或拋錯"""
         raw_loc = headers.get("location")
         if raw_loc is None:
             raw_loc = headers.get("uri")
@@ -1072,24 +1682,31 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         dst_host = (dst_parsed.hostname or "").lower()
         if dst_scheme not in ("http", "https") or not dst_host:
             self._reject_redirect(f"Unsupported HTTP redirect scheme or host in '{joined_url}'.", fp=fp)
+        if dst_parsed.username is not None or dst_parsed.password is not None or "@" in (dst_parsed.netloc or ""):
+            self._reject_security_redirect("Embedded credentials forbidden in HTTP redirect URL.", fp=fp)
 
     def http_error_301(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage) -> Optional[IO[bytes]]:
+        """入301回應->預檢標頭委派重導向->回流或拋錯"""
         self._precheck_redirect_headers(req, fp, headers)
         return super().http_error_301(req, fp, code, msg, headers)
 
     def http_error_302(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage) -> Optional[IO[bytes]]:
+        """入302回應->預檢標頭委派重導向->回流或拋錯"""
         self._precheck_redirect_headers(req, fp, headers)
         return super().http_error_302(req, fp, code, msg, headers)
 
     def http_error_303(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage) -> Optional[IO[bytes]]:
+        """入303回應->預檢標頭委派重導向->回流或拋錯"""
         self._precheck_redirect_headers(req, fp, headers)
         return super().http_error_303(req, fp, code, msg, headers)
 
     def http_error_307(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage) -> Optional[IO[bytes]]:
+        """入307重導向請求與標頭 -> 先執行Location標頭安全預檢再委派父類處理重導向 -> 回開啟之回應流或None。"""
         self._precheck_redirect_headers(req, fp, headers)
         return super().http_error_307(req, fp, code, msg, headers)
 
     def http_error_308(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage) -> Optional[IO[bytes]]:
+        """入308重導向請求與標頭 -> 先執行Location標頭安全預檢再委派父類處理重導向 -> 回開啟之回應流或None。"""
         self._precheck_redirect_headers(req, fp, headers)
         return super().http_error_308(req, fp, code, msg, headers)
 
@@ -1102,6 +1719,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: HTTPMessage,
         newurl: str,
     ) -> Optional[urllib.request.Request]:
+        """入原請求、回應流、狀態碼與新URL -> 限制重導向次數、阻擋HTTPS降級與跨網段SSRF跳轉 -> 回新Request或拋錯。"""
         self._redirect_count += 1
         if self._redirect_count > _MAX_HTTP_REDIRECTS:
             self._close_redirect_fp(fp)
@@ -1128,6 +1746,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _build_safe_http_opener(initial_url: str) -> urllib.request.OpenerDirector:
+    """入初始URL -> 依來源網段計算允許目標層級預算並組裝無Proxy之DNS釘選HTTP/HTTPS與安全重導向Opener -> 回OpenerDirector。"""
     parsed = urlparse(initial_url)
     host_only = (parsed.hostname or "").lower()
     origin_tier = _classify_host_origin_tier(host_only)
@@ -1142,6 +1761,7 @@ def _build_safe_http_opener(initial_url: str) -> urllib.request.OpenerDirector:
 
 
 def _fetch_bytes_from_source(source: str, host_dir: Path, max_bytes: int) -> bytes:
+    """入HTTP/file來源或本機路徑、host_dir與位元組上限 -> 經防SSRF限時下載或無連結本機讀取取得內容 -> 回bytes或拋錯。"""
     clean = source.strip()
     lower = clean.lower()
     if lower.startswith(("http://", "https://")):
@@ -1152,7 +1772,10 @@ def _fetch_bytes_from_source(source: str, host_dir: Path, max_bytes: int) -> byt
             with opener.open(req, timeout=15.0) as resp:
                 chunks: list[bytes] = []
                 total = 0
+                dl_deadline = time.monotonic() + 45.0
                 while True:
+                    if time.monotonic() > dl_deadline:
+                        raise TimeoutError(f"Bootstrap remote download exceeded deadline: {clean}")
                     chunk = resp.read(65536)
                     if not chunk:
                         break
@@ -1181,6 +1804,7 @@ def _fetch_bytes_from_source(source: str, host_dir: Path, max_bytes: int) -> byt
                 or ":" in dec_u_path[3:]
             ):
                 raise _BootstrapSecurityError(f"Invalid Windows drive file:// path in bootstrapper: {clean}")
+            raw_u_path = re.sub(r"^/([A-Za-z])%3[Aa]/", r"/\1:/", raw_u_path)
         elif raw_u_path.startswith("//"):
             raw_u_path = "/" + raw_u_path.lstrip("/")
         local_p = Path(urllib.request.url2pathname(raw_u_path))
@@ -1197,6 +1821,7 @@ def _fetch_bytes_from_source(source: str, host_dir: Path, max_bytes: int) -> byt
 
 
 def _validate_safe_archive_name(raw_name: str) -> str:
+    """入原始歸檔檔名 -> 驗.zip副檔名、無路徑穿越、無控制字元且非Windows保留裝置名 -> 回乾淨檔名或拋錯。"""
     clean = raw_name.strip()
     if (
         not clean
@@ -1214,6 +1839,7 @@ def _validate_safe_archive_name(raw_name: str) -> str:
 
 
 def _join_provider_subpath(provider: str, *parts: str) -> str:
+    """入provider基底與子路徑片段 -> 逐段攔截穿越與非法字元後拼接URL或本機路徑（無I/O） -> 回完整來源位置字串。"""
     raw_clean = provider.strip()
     safe_parts: list[str] = []
     for part in parts:
@@ -1242,6 +1868,7 @@ def _select_core_release_from_index(
     idx_doc: Mapping[str, object],
     pinned_version: Optional[str],
 ) -> tuple[str, Optional[str], tuple[str, ...]]:
+    """入core索引字典與選配釘選版號 -> 篩選未撤回穩定版或精確匹配版並解析預期SHA256與候選檔名 -> 回(版號, sha256, 檔名元組)。"""
     raw_releases = idx_doc.get("releases")
     releases = raw_releases if isinstance(raw_releases, Mapping) else {}
     raw_versions = idx_doc.get("versions")
@@ -1252,7 +1879,7 @@ def _select_core_release_from_index(
         if isinstance(k, str) and k not in ver_list:
             ver_list.append(k)
 
-    def _entry_info(ver_s: str, sv_obj: _BootSemVer4) -> tuple[str, bool, Optional[str], tuple[str, ...]]:
+    def _entry_info(ver_s: str, sv_obj: _BootSemVer4) -> _BootIndexEntryInfo:
         rec = releases.get(ver_s)
         if not isinstance(rec, Mapping):
             rec = releases.get(sv_obj.canonical_str())
@@ -1263,7 +1890,7 @@ def _select_core_release_from_index(
                 if cand_zip not in default_names:
                     default_names.append(cand_zip)
         if not isinstance(rec, Mapping):
-            return ("active", False, None, tuple(default_names))
+            return _BootIndexEntryInfo("active", False, None, tuple(default_names))
         status = str(rec.get("status", "active"))
         yanked = bool(rec.get("yanked", False))
         sha = str(rec["sha256"]).lower() if isinstance(rec.get("sha256"), str) and rec.get("sha256") else None
@@ -1272,7 +1899,7 @@ def _select_core_release_from_index(
             fnames = (_validate_safe_archive_name(str(explicit_fn)),)
         else:
             fnames = tuple(default_names)
-        return (status, yanked, sha, fnames)
+        return _BootIndexEntryInfo(status, yanked, sha, fnames)
 
     if pinned_version is None:
         stable_cands: list[tuple[_BootSemVer4, str, Optional[str], tuple[str, ...]]] = []
@@ -1284,7 +1911,8 @@ def _select_core_release_from_index(
                 continue
             if sv.is_build:
                 continue
-            status, yanked, sha, fnames = _entry_info(v_str, sv)
+            e_inf = _entry_info(v_str, sv)
+            status, yanked, sha, fnames = e_inf.status, e_inf.yanked, e_inf.sha256, e_inf.filenames
             if status == "active" and not yanked:
                 if sv.prerelease:
                     pre_cands.append((sv, sv.canonical_str(), sha, fnames))
@@ -1306,7 +1934,8 @@ def _select_core_release_from_index(
             continue
         if cand_sv != pin_sv:
             continue
-        status, yanked, sha, fnames = _entry_info(v_str, cand_sv)
+        e_inf = _entry_info(v_str, cand_sv)
+        status, yanked, sha, fnames = e_inf.status, e_inf.yanked, e_inf.sha256, e_inf.filenames
         if status == "active" and not yanked:
             return (cand_sv.canonical_str(), sha, fnames)
         if yanked:
@@ -1328,7 +1957,8 @@ def _select_core_release_from_index(
             continue
         if not explicitly_pruned and sv <= pin_sv:
             continue
-        status, yanked, sha, fnames = _entry_info(v_str, sv)
+        e_inf = _entry_info(v_str, sv)
+        status, yanked, sha, fnames = e_inf.status, e_inf.yanked, e_inf.sha256, e_inf.filenames
         if status == "active" and not yanked:
             same_triplet.append((sv, sv.canonical_str(), sha, fnames))
     if same_triplet:
@@ -1342,13 +1972,15 @@ def _select_core_release_from_index(
 
 
 class _BootstrapZipCollisionTracker:
-    """Case-folding ancestor directory consistency and file/directory collision guard."""
+    """啟動期Zip解壓前之大小寫摺疊目錄一致性與檔案/目錄路徑碰撞偵測器；限單次解壓局部使用。"""
 
     def __init__(self) -> None:
+        """入self -> 初始化摺疊目錄映射與摺疊檔案映射空字典 -> 回None。"""
         self._dirs_by_folded: dict[str, tuple[str, str]] = {}
         self._files_by_folded: dict[str, str] = {}
 
     def register(self, parts: list[str], *, is_dir: bool, raw_name: str) -> None:
+        """入路徑分段串列、是否目錄與原始項目名 -> 逐層檢查祖先目錄大小寫一致與檔目碰撞並登記 -> 衝突拋_BootstrapNonFallbackError。"""
         dir_depth_end = len(parts) + 1 if is_dir else len(parts)
         for depth in range(1, dir_depth_end):
             dir_slice = parts[:depth]
@@ -1375,6 +2007,7 @@ class _BootstrapZipCollisionTracker:
 
 
 def _validate_zip_member_segments(raw_filename: str) -> list[str]:
+    """入Zip項目原始路徑字串 -> 攔截絕對路徑、反斜線、NTFS串流冒號、特殊點段與Windows保留名 -> 回乾淨分段串列。"""
     if not raw_filename or any(ch in _WIN_ILLEGAL_ZIP_CHARS or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_filename):
         raise _BootstrapNonFallbackError(f"Illegal character or NTFS stream ':' in archive entry: {raw_filename!r}")
     if "\\" in raw_filename or raw_filename.startswith("/"):
@@ -1393,6 +2026,7 @@ def _validate_zip_member_segments(raw_filename: str) -> list[str]:
 
 
 def _validate_and_extract_zip(zip_bytes: bytes, staging_dir: Path) -> None:
+    """入Zip位元組與staging目錄 -> 預檢項目數、壓縮法、特殊連結屬性、大小寫碰撞與解壓總量上限後安全解壓 -> 回None或拋錯。"""
     _assert_safe_local_path(staging_dir, allow_missing_leaf=True)
     staging_dir.mkdir(parents=True, exist_ok=True)
     tmp_zip = staging_dir.parent / f".core_dl_{os.getpid()}_{uuid.uuid4().hex[:8]}.zip"
@@ -1484,6 +2118,7 @@ def _validate_and_extract_zip(zip_bytes: bytes, staging_dir: Path) -> None:
 
 
 def _deploy_configurable_templates(staging_dir: Path, yscb_root: Path) -> None:
+    """入staging目錄與yscb_root -> 將configurable下模板去.tmpl後不覆蓋既有設定原子寫入config/core並清模板目錄 -> 回None。"""
     cfg_src = staging_dir / "configurable"
     if cfg_src.is_dir() and not _is_reparse_or_symlink(cfg_src):
         cfg_dst_root = yscb_root / "config" / "core"
@@ -1498,14 +2133,10 @@ def _deploy_configurable_templates(staging_dir: Path, yscb_root: Path) -> None:
                     f"Invalid configurable template target derived from '{rel_p}'."
                 )
             out_parts = _validate_zip_member_segments(out_rel)
-            if not out_parts:
-                raise _BootstrapNonFallbackError(
-                    f"Invalid configurable template target derived from '{rel_p}'."
-                )
             dest_p = cfg_dst_root.joinpath(*out_parts)
             _assert_safe_local_path(dest_p, allow_missing_leaf=True)
             if not dest_p.exists():
-                _atomic_write_bytes(dest_p, _read_nofollow_regular_bytes(tmpl_file, _MAX_JSON_BYTES))
+                _atomic_write_bytes(dest_p, _read_nofollow_regular_bytes(tmpl_file, _MAX_CONFIG_TEMPLATE_BYTES))
         _rmtree_safe(cfg_src)
 
     ignore_marker = staging_dir / ".yscbignore"
@@ -1521,6 +2152,7 @@ def _has_cached_mirror_archive(
     canon_ver: str,
     rec_obj: Optional[Mapping[str, object]],
 ) -> bool:
+    """入鏡像core目錄、標準版號與發行紀錄 -> 無連結檢查鏡像目錄下是否存在對應之常規.zip快取檔 -> 存在回True，否則回False。"""
     cand_names: list[str] = []
     if isinstance(rec_obj, Mapping):
         raw_fn = rec_obj.get("filename") or rec_obj.get("archive")
@@ -1550,6 +2182,7 @@ def _persist_verified_core_mirror(
     zip_bytes: bytes,
     actual_sha: str,
 ) -> None:
+    """入鏡像core目錄、索引、版號、檔名、Zip位元組與實測SHA256 -> 原子寫入歸檔、.sha256與合併後index.json快取 -> 回None。"""
     mirror_core_dir.mkdir(parents=True, exist_ok=True)
     std_zip_name = f"{selected_ver}.zip"
     _atomic_write_bytes(mirror_core_dir / std_zip_name, zip_bytes)
@@ -1649,6 +2282,7 @@ def _deploy_core_from_provider(
     pinned_version: Optional[str],
     ignore_sha256: bool = False,
 ) -> str:
+    """入雙根、provider與釘選版號 -> 拉取core索引與歸檔、驗SHA256、安全解壓驗manifest、寫鏡像並原子替換.modules/core -> 回已部署版號字串。"""
     _assert_safe_local_path(yscb_root, allow_missing_leaf=True)
     idx_loc = _join_provider_subpath(provider, "core", "index.json")
     idx_bytes = _fetch_bytes_from_source(idx_loc, host_dir, _MAX_JSON_BYTES)
@@ -1756,9 +2390,9 @@ def _deploy_core_from_provider(
             if backup_dir.exists() and not target_dir.exists():
                 _replace_with_nt_retry(backup_dir, target_dir)
             raise
-        if backup_dir.exists():
-            _rmtree_safe(backup_dir, ignore_errors=True)
     finally:
+        if backup_dir.exists() and target_dir.exists():
+            _rmtree_safe(backup_dir, ignore_errors=True)
         if inner_tmp is not None and inner_tmp.exists():
             _rmtree_safe(inner_tmp, ignore_errors=True)
         if staging_dir.exists():
@@ -1772,6 +2406,7 @@ def _load_host_configs(
     *,
     tolerate_corrupt: bool = False,
 ) -> tuple[Optional[dict[str, object]], Optional[dict[str, object]]]:
+    """入host_dir與tolerate_corrupt旗標 -> 無連結讀取yscb.config.json與yscb.config.local.json，依旗標拋錯或容錯回None -> 回雙組態元組。"""
     try:
         base_cfg = _read_json_file(host_dir / HOST_CONFIG_FILENAME)
     except ValueError as exc:
@@ -1795,6 +2430,7 @@ def _try_extract_safe_yscb_root_rel(
     *,
     tolerate_invalid: bool,
 ) -> Optional[str]:
+    """入選配組態映射、host_dir與容錯旗標 -> 提取純字串yscb_root並在容錯模式下驗證路徑無穿越無連結 -> 回路徑字串或None。"""
     if not isinstance(cfg_doc, Mapping) or "yscb_root" not in cfg_doc:
         return None
     raw_v = cfg_doc.get("yscb_root")
@@ -1819,6 +2455,7 @@ def _sanitize_local_host_config_for_fix(
     explicit_yscb_root_rel: Optional[str],
     explicit_provider: Optional[str] = None,
 ) -> dict[str, object]:
+    """入既有local組態、host_dir與顯式覆寫參數 -> 於init --fix期間剔除損毀或已被覆寫之yscb_root與default_provider欄位 -> 回乾淨字典。"""
     if latest_local is None:
         return {}
     cleaned: dict[str, object] = {
@@ -1851,6 +2488,7 @@ def _extract_config_str_field(
     label: str,
     tolerate_invalid: bool = False,
 ) -> str:
+    """入選配組態映射、鍵名、標籤與容錯旗標 -> 提取修剪純字串欄位，非字串時依容錯旗標回空字串或拋型別錯 -> 回str。"""
     if not isinstance(cfg_doc, Mapping) or key not in cfg_doc:
         return ""
     raw_v = cfg_doc[key]
@@ -1870,6 +2508,7 @@ def _extract_core_install_record(
     *,
     tolerate_invalid: bool = False,
 ) -> Optional[Mapping[str, object]]:
+    """入選配基底組態與容錯旗標 -> 驗證並提取installed_modules.core物件映射 -> 回Mapping或None，型別損毀拋錯。"""
     if not isinstance(base_cfg, Mapping) or "installed_modules" not in base_cfg:
         return None
     raw_im = base_cfg["installed_modules"]
@@ -1893,6 +2532,7 @@ def _extract_strict_yscb_root_rel(
     base_cfg: Optional[Mapping[str, object]],
     local_cfg: Optional[Mapping[str, object]],
 ) -> str:
+    """入基底與本地組態映射 -> 按local優先於base提取非空純字串yscb_root，未設回預設'.yscb' -> 回路徑字串或拋ValueError。"""
     for cfg_src in (local_cfg, base_cfg):
         if isinstance(cfg_src, Mapping) and "yscb_root" in cfg_src:
             raw_v = cfg_src["yscb_root"]
@@ -1903,6 +2543,7 @@ def _extract_strict_yscb_root_rel(
 
 
 def _resolve_yscb_root_path(host_dir: Path, raw_yscb_root: str) -> Path:
+    """入host_dir與原始yscb_root字串 -> 攔截半限定磁碟機、父目錄穿越與symlink後解析最終絕對路徑 -> 回安全Path。"""
     cand = Path(raw_yscb_root.strip() or DEFAULT_YSCB_ROOT_REL)
     if (cand.drive or cand.anchor) and not cand.is_absolute():
         raise _BootstrapSecurityError(f"Refusing half-qualified drive or root-relative yscb_root: {raw_yscb_root!r}")
@@ -1916,6 +2557,7 @@ def _resolve_yscb_root_path(host_dir: Path, raw_yscb_root: str) -> Path:
 
 
 def _normalize_bootstrap_local_source(raw_source: str, host_dir: Path, caller_cwd: Path) -> str:
+    """入原始來源字串、host_dir與caller_cwd -> 分流驗證HTTP/HTTPS、本地file://或無連結檔案系統路徑並正規化 -> 回標準來源字串。"""
     clean = raw_source.strip()
     if not clean:
         return ""
@@ -1943,6 +2585,7 @@ def _normalize_bootstrap_local_source(raw_source: str, host_dir: Path, caller_cw
                 or ":" in dec_u_path[3:]
             ):
                 raise _BootstrapSecurityError(f"Invalid Windows drive file:// path in bootstrapper: {clean}")
+            raw_u_path = re.sub(r"^/([A-Za-z])%3[Aa]/", r"/\1:/", raw_u_path)
         elif raw_u_path.startswith("//"):
             raw_u_path = "/" + raw_u_path.lstrip("/")
         local_u_p = Path(urllib.request.url2pathname(raw_u_path))
@@ -1987,11 +2630,10 @@ _ISOLATED_DAEMON_STOP_SNIPPET: Final[str] = (
 
 
 def _is_pid_alive_bootstrap(pid: int) -> bool:
+    """入整數PID -> 於Windows經OpenProcess/WaitForSingleObject或於POSIX經kill(pid,0)探測進程存活 -> 存活回True，否則回False。"""
     if pid <= 0:
         return False
     if os.name == "nt":
-        from ctypes import wintypes
-
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         open_proc = kernel32.OpenProcess
         open_proc.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
@@ -2022,6 +2664,7 @@ def _is_pid_alive_bootstrap(pid: int) -> bool:
 
 
 def _remove_stale_daemon_endpoint_if_safe(ep_file: Path) -> None:
+    """入端點檔Path -> 驗證路徑無symlink後安全移除殘留之過期daemon.json -> 回None。"""
     _assert_safe_local_path(ep_file, allow_missing_leaf=True)
     if os.path.lexists(ep_file) and not _is_reparse_or_symlink(ep_file):
         try:
@@ -2031,6 +2674,7 @@ def _remove_stale_daemon_endpoint_if_safe(ep_file: Path) -> None:
 
 
 def _try_stop_online_daemon_after_core_fix(yscb_root: Path, verified_core_dir: Optional[Path] = None) -> None:
+    """入yscb_root與選配已驗證core目錄 -> 若線上Daemon存活則以乾淨環境衍生子進程執行daemon stop並清理失聯端點檔 -> 回None。"""
     ep_file = yscb_root / ".cache" / "daemon" / "daemon.json"
     _assert_safe_local_path(ep_file, allow_missing_leaf=True)
     if not ep_file.is_file() or _is_reparse_or_symlink(ep_file):
@@ -2100,11 +2744,13 @@ def _handle_init(
     *,
     json_mode: bool = False,
 ) -> int:
+    """入init子命令argv、host_dir、caller_cwd與json_mode -> 解析參數、取installer獨占鎖部署或修復core並原子寫入宿主組態 -> 回退出碼int。"""
     provider_arg: Optional[str] = None
     yscb_root_rel: Optional[str] = None
     fix_mode = False
     ignore_sha = False
     allow_mutation = False
+    cli_offline = False
 
     idx = 0
     while idx < len(argv):
@@ -2121,11 +2767,33 @@ def _handle_init(
             break
         if tok in ("-h", "--help"):
             return _emit_bootstrap_help(
-                "Usage: yscb init [--provider=<url_or_path>] [--yscb-root=<rel>] [--fix] [--ignore-sha256] [--allow-bootstrap-mutation]\n",
+                "Usage: yscb init [--provider=<url_or_path>] [--yscb-root=<rel>] [--offline] [--fix] [--ignore-sha256] [--allow-bootstrap-mutation]\n",
                 ["init"],
                 json_mode=json_mode,
             )
-        if tok in ("--json", "--cold"):
+        if tok in ("--json", "--cold", "--profile", "--profile-mem"):
+            idx += 1
+            continue
+        if tok == "--approve" or tok.startswith("--approve="):
+            return _emit_bootstrap_result(
+                json_mode=json_mode,
+                ok=False,
+                human_msg="Bootstrap primitive 'yscb init' uses '--allow-bootstrap-mutation' instead of '--approve'.",
+                error_code="security_gated",
+                remediation="Re-run with '--allow-bootstrap-mutation' after explicit human approval.",
+                exit_code=4,
+            )
+        matched_off, off_val = _parse_offline_cli_token(tok)
+        if matched_off:
+            if off_val is None:
+                return _emit_bootstrap_result(
+                    json_mode=json_mode,
+                    ok=False,
+                    human_msg=f"Invalid boolean literal for '--offline=': {tok.split('=', 1)[1]!r}",
+                    error_code="codec_validation_failed",
+                    exit_code=2,
+                )
+            cli_offline = off_val
             idx += 1
             continue
         if tok == "--fix":
@@ -2203,6 +2871,8 @@ def _handle_init(
             "yscb init --fix",
             allow_mutation=allow_mutation,
             json_mode=json_mode,
+            host_dir=host_dir,
+            yscb_root_override=yscb_root_rel,
         )
         if gate_rc is not None:
             return gate_rc
@@ -2227,13 +2897,26 @@ def _handle_init(
             exit_code=1,
         )
 
-    if existing is not None and not fix_mode and (
+    if ignore_sha and not fix_mode:
+        gate_sha_rc = _check_bootstrap_mutation_gate(
+            "yscb init --ignore-sha256",
+            allow_mutation=allow_mutation,
+            json_mode=json_mode,
+            host_dir=host_dir,
+            yscb_root_override=yscb_root_rel,
+        )
+        if gate_sha_rc is not None:
+            return gate_sha_rc
+
+    if (existing is not None or local_cfg is not None) and not fix_mode and (
         provider_arg is not None or yscb_root_rel is not None or ignore_sha
     ):
         gate_rc = _check_bootstrap_mutation_gate(
             "yscb init (overwrite existing workspace)",
             allow_mutation=allow_mutation,
             json_mode=json_mode,
+            host_dir=host_dir,
+            yscb_root_override=yscb_root_rel,
         )
         if gate_rc is not None:
             return gate_rc
@@ -2303,6 +2986,25 @@ def _handle_init(
                 remediation="Run 'python yscb.py init --fix --provider=<url_or_path>'.",
                 exit_code=1,
             )
+        pinned_valid = False
+        if pinned_chk:
+            try:
+                _ = _parse_semver4(pinned_chk)
+                pinned_valid = True
+            except ValueError:
+                pinned_valid = False
+        if not pinned_valid:
+            return _emit_bootstrap_result(
+                json_mode=json_mode,
+                ok=False,
+                human_msg=(
+                    f"Existing {HOST_CONFIG_FILENAME} is missing a valid pinned SemVer4 version for 'core'. "
+                    "Pass '--fix' to repair."
+                ),
+                error_code="config_invalid",
+                remediation="Run 'python yscb.py init --fix'.",
+                exit_code=1,
+            )
 
     persisted_root_rel = (
         yscb_root_rel
@@ -2334,7 +3036,7 @@ def _handle_init(
                 error_code="package_integrity_error",
                 exit_code=1,
             )
-    offline_active = os.environ.get("YSCB_OFFLINE", "").strip().lower() in _TRUTHY_OFFLINE_VALUES
+    offline_active = cli_offline or _is_boot_offline_env()
 
     def _sanitize_provider_for_fix(raw_prov: str) -> str:
         if not raw_prov:
@@ -2382,10 +3084,30 @@ def _handle_init(
         fetch_eff = norm_provider_arg or loc_dflt or core_prov or base_dflt or fallback_url
         return (top_persisted, core_persisted, fetch_eff)
 
+    def _resolve_existing_workspace_root_opt(
+        base_doc: Optional[Mapping[str, object]],
+        loc_doc: Optional[Mapping[str, object]],
+    ) -> Optional[Path]:
+        prev_rel = (
+            _try_extract_safe_yscb_root_rel(loc_doc, host_dir, tolerate_invalid=True)
+            or _try_extract_safe_yscb_root_rel(base_doc, host_dir, tolerate_invalid=True)
+        )
+        if not prev_rel:
+            return None
+        try:
+            return _resolve_yscb_root_path(host_dir, prev_rel)
+        except (OSError, ValueError, RuntimeError):
+            return None
+
     try:
         yscb_root = _resolve_yscb_root_path(host_dir, eff_root_rel)
+        init_prev_root = _resolve_existing_workspace_root_opt(existing, local_cfg)
+        lock_roots: list[Path] = [yscb_root]
+        if init_prev_root is not None and init_prev_root != yscb_root:
+            lock_roots.append(init_prev_root)
         for _lock_attempt in range(3):
-            with _bootstrap_exclusive_lock(yscb_root):
+            locked_norm_set = {os.path.normcase(str(p)) for p in lock_roots}
+            with _bootstrap_exclusive_locks(lock_roots):
                 latest_existing, latest_local = _load_host_configs(host_dir, tolerate_corrupt=fix_mode)
                 sanitized_local: dict[str, object] = {}
                 eff_local_for_init: Optional[Mapping[str, object]] = latest_local
@@ -2408,13 +3130,69 @@ def _handle_init(
                     or persisted_root_rel
                 )
                 locked_yscb_root = _resolve_yscb_root_path(host_dir, locked_eff_root_rel)
-                if locked_yscb_root != yscb_root:
+                latest_prev_root = _resolve_existing_workspace_root_opt(latest_existing, latest_local)
+                needed_roots: list[Path] = [locked_yscb_root]
+                if latest_prev_root is not None and latest_prev_root != locked_yscb_root:
+                    needed_roots.append(latest_prev_root)
+                if not all(os.path.normcase(str(p)) in locked_norm_set for p in needed_roots):
                     if _lock_attempt < 2:
                         yscb_root = locked_yscb_root
+                        lock_roots = needed_roots
                         continue
                     raise RuntimeError(
                         "Workspace yscb_root changed concurrently during bootstrap lock acquisition; retry command."
                     )
+                yscb_root = locked_yscb_root
+                # Why: 鎖外預檢後可能遭並發行程搶先初始化或更新安全組態，必須於排他鎖內針對最新狀態重驗突變閘門與欄位型別。
+                if fix_mode:
+                    locked_fix_rc = _check_bootstrap_mutation_gate(
+                        "yscb init --fix",
+                        allow_mutation=allow_mutation,
+                        json_mode=json_mode,
+                        host_dir=host_dir,
+                        yscb_root_override=yscb_root_rel,
+                    )
+                    if locked_fix_rc is not None:
+                        return locked_fix_rc
+                if ignore_sha and not fix_mode:
+                    locked_sha_rc = _check_bootstrap_mutation_gate(
+                        "yscb init --ignore-sha256",
+                        allow_mutation=allow_mutation,
+                        json_mode=json_mode,
+                        host_dir=host_dir,
+                        yscb_root_override=yscb_root_rel,
+                    )
+                    if locked_sha_rc is not None:
+                        return locked_sha_rc
+                if (latest_existing is not None or latest_local is not None) and not fix_mode and (
+                    provider_arg is not None or yscb_root_rel is not None or ignore_sha
+                ):
+                    locked_gate_rc = _check_bootstrap_mutation_gate(
+                        "yscb init (overwrite existing workspace)",
+                        allow_mutation=allow_mutation,
+                        json_mode=json_mode,
+                        host_dir=host_dir,
+                        yscb_root_override=yscb_root_rel,
+                    )
+                    if locked_gate_rc is not None:
+                        return locked_gate_rc
+                if not fix_mode and (latest_existing is not None or latest_local is not None):
+                    try:
+                        if yscb_root_rel is None:
+                            _ = _extract_strict_yscb_root_rel(latest_existing, latest_local)
+                        _ = _extract_config_str_field(latest_existing, "default_provider", label="default_provider")
+                        _ = _extract_config_str_field(latest_local, "default_provider", label="local.default_provider")
+                        lk_chk_core = _extract_core_install_record(latest_existing)
+                        _ = _extract_config_str_field(lk_chk_core, "version", label="installed_modules.core.version")
+                        _ = _extract_config_str_field(lk_chk_core, "provider", label="installed_modules.core.provider")
+                    except ValueError as exc:
+                        return _emit_bootstrap_result(
+                            json_mode=json_mode,
+                            ok=False,
+                            human_msg=f"Invalid host configuration: {exc}",
+                            error_code="config_invalid",
+                            exit_code=1,
+                        )
                 persisted_provider, persisted_core_provider, eff_provider = _compute_init_providers(
                     latest_existing,
                     eff_local_for_init,
@@ -2439,6 +3217,26 @@ def _handle_init(
                             remediation="Run 'python yscb.py init --fix --provider=<url_or_path>'.",
                             exit_code=1,
                         )
+                    if provider_arg is None and yscb_root_rel is None:
+                        lk_pinned_ok = False
+                        if pinned_core_ver is not None:
+                            try:
+                                _ = _parse_semver4(pinned_core_ver)
+                                lk_pinned_ok = True
+                            except ValueError:
+                                lk_pinned_ok = False
+                        if not lk_pinned_ok:
+                            return _emit_bootstrap_result(
+                                json_mode=json_mode,
+                                ok=False,
+                                human_msg=(
+                                    f"Existing {HOST_CONFIG_FILENAME} is missing a valid pinned SemVer4 version for 'core'. "
+                                    "Pass '--fix' to repair."
+                                ),
+                                error_code="config_invalid",
+                                remediation="Run 'python yscb.py init --fix'.",
+                                exit_code=1,
+                            )
                     if (
                         provider_arg is None
                         and yscb_root_rel is None
@@ -2452,10 +3250,13 @@ def _handle_init(
                             value={"yscb_root": str(yscb_root), "already_initialized": True},
                             exit_code=0,
                         )
+                mirror_root = yscb_root / ".mirror"
+                mirror_idx_file = mirror_root / "core" / "index.json"
+                _assert_safe_local_path(mirror_idx_file, allow_missing_leaf=True)
+                has_safe_mirror = mirror_idx_file.is_file() and not _is_reparse_or_symlink(mirror_idx_file)
                 deploy_provider = eff_provider
                 if offline_active and eff_provider.lower().startswith(("http://", "https://")):
-                    mirror_root = yscb_root / ".mirror"
-                    if provider_arg is None and (mirror_root / "core" / "index.json").is_file():
+                    if provider_arg is None and has_safe_mirror:
                         deploy_provider = str(mirror_root)
                     else:
                         return _emit_bootstrap_result(
@@ -2465,21 +3266,52 @@ def _handle_init(
                             error_code="transport_lost",
                             exit_code=1,
                         )
-                deployed_ver = _deploy_core_from_provider(
-                    host_dir,
-                    yscb_root,
-                    deploy_provider,
-                    pinned_version=(None if fix_mode else pinned_core_ver),
-                    ignore_sha256=ignore_sha,
-                )
+                eff_pin_for_init = None if fix_mode else pinned_core_ver
+                try:
+                    deployed_ver = _deploy_core_from_provider(
+                        host_dir,
+                        yscb_root,
+                        deploy_provider,
+                        pinned_version=eff_pin_for_init,
+                        ignore_sha256=ignore_sha,
+                    )
+                except (_BootstrapNonFallbackError, zipfile.BadZipFile):
+                    raise
+                except _BootstrapPayloadFormatError as fmt_exc:
+                    if provider_arg is None and has_safe_mirror and deploy_provider != str(mirror_root):
+                        deployed_ver = _deploy_core_from_provider(
+                            host_dir,
+                            yscb_root,
+                            str(mirror_root),
+                            pinned_version=eff_pin_for_init,
+                            ignore_sha256=ignore_sha,
+                        )
+                    else:
+                        raise fmt_exc
+                except (OSError, RuntimeError, HTTPError, URLError, HTTPException) as primary_exc:
+                    if provider_arg is None and has_safe_mirror and deploy_provider != str(mirror_root):
+                        deployed_ver = _deploy_core_from_provider(
+                            host_dir,
+                            yscb_root,
+                            str(mirror_root),
+                            pinned_version=eff_pin_for_init,
+                            ignore_sha256=ignore_sha,
+                        )
+                    else:
+                        raise primary_exc
                 core_proj_cfg = yscb_root / "config" / "core" / "config.project.json"
+                _assert_safe_local_path(core_proj_cfg, allow_missing_leaf=True)
                 rewrite_core_proj = not core_proj_cfg.exists()
+                preserved_proj_doc: Optional[dict[str, object]] = None
                 if not rewrite_core_proj and fix_mode:
                     try:
                         proj_doc = _read_json_file(core_proj_cfg)
                     except ValueError:
                         proj_doc = None
-                    if not isinstance(proj_doc, dict) or "project_root" not in proj_doc:
+                    if not isinstance(proj_doc, dict):
+                        rewrite_core_proj = True
+                    elif "project_root" not in proj_doc:
+                        preserved_proj_doc = dict(proj_doc)
                         rewrite_core_proj = True
                     else:
                         raw_pr = proj_doc["project_root"]
@@ -2488,9 +3320,12 @@ def _handle_init(
                             or not raw_pr.strip()
                             or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_pr)
                         ):
+                            preserved_proj_doc = dict(proj_doc)
                             rewrite_core_proj = True
                 if rewrite_core_proj:
-                    _atomic_write_json(core_proj_cfg, {"project_root": "./"})
+                    next_proj_doc = dict(preserved_proj_doc) if preserved_proj_doc is not None else {}
+                    next_proj_doc["project_root"] = "./"
+                    _atomic_write_json(core_proj_cfg, next_proj_doc)
                 if latest_existing is not None and fix_mode:
                     out_doc: dict[str, object] = {
                         k: v
@@ -2544,7 +3379,7 @@ def _handle_init(
                 if fix_mode and os.path.lexists(local_cfg_path):
                     _assert_safe_local_path(local_cfg_path)
                     if latest_local is None or sanitized_local != latest_local:
-                        _atomic_write_json(local_cfg_path, sanitized_local)
+                        _atomic_write_json(local_cfg_path, sanitized_local, explicit_mode=0o600)
                 break
     except _BootstrapSecurityError as exc:
         return _emit_bootstrap_result(
@@ -2600,10 +3435,12 @@ def _handle_self_update(
     *,
     json_mode: bool = False,
 ) -> int:
+    """入self-update子命令argv、雙目錄、腳本路徑與json_mode -> 驗證審批與離線限制、拉取驗雜湊與AST語法後原子替換yscb.py -> 回退出碼int。"""
     target_url = DEFAULT_SELF_UPDATE_URL
     expected_sha: Optional[str] = None
     ignore_sha = False
     allow_mutation = False
+    cli_offline = False
 
     idx = 0
     while idx < len(argv):
@@ -2620,13 +3457,35 @@ def _handle_self_update(
             break
         if tok in ("-h", "--help"):
             return _emit_bootstrap_help(
-                "Usage: yscb self-update [--url=<url_or_path>] [--sha256=<hex>] [--ignore-sha256] [--allow-bootstrap-mutation]\n",
+                "Usage: yscb self-update [--url=<url_or_path>] [--sha256=<hex>] [--offline] [--ignore-sha256] [--allow-bootstrap-mutation]\n",
                 ["self-update"],
                 json_mode=json_mode,
             )
-        if tok in ("--json", "--cold"):
+        if tok in ("--json", "--cold", "--profile", "--profile-mem"):
             idx += 1
             continue
+        matched_off, off_val = _parse_offline_cli_token(tok)
+        if matched_off:
+            if off_val is None:
+                return _emit_bootstrap_result(
+                    json_mode=json_mode,
+                    ok=False,
+                    human_msg=f"Invalid boolean literal for '--offline=': {tok.split('=', 1)[1]!r}",
+                    error_code="codec_validation_failed",
+                    exit_code=2,
+                )
+            cli_offline = off_val
+            idx += 1
+            continue
+        if tok == "--approve" or tok.startswith("--approve="):
+            return _emit_bootstrap_result(
+                json_mode=json_mode,
+                ok=False,
+                human_msg="Bootstrap primitive 'yscb self-update' uses '--allow-bootstrap-mutation' instead of '--approve'.",
+                error_code="security_gated",
+                remediation="Re-run with '--allow-bootstrap-mutation' after explicit human approval.",
+                exit_code=4,
+            )
         if tok == "--ignore-sha256":
             ignore_sha = True
             idx += 1
@@ -2693,15 +3552,26 @@ def _handle_self_update(
             exit_code=2,
         )
 
+    script_host_dir = script_path.parent.resolve()
     gate_rc = _check_bootstrap_mutation_gate(
         "yscb self-update",
         allow_mutation=allow_mutation,
         json_mode=json_mode,
+        host_dir=script_host_dir,
     )
     if gate_rc is not None:
         return gate_rc
+    if host_dir.resolve() != script_host_dir:
+        alt_gate_rc = _check_bootstrap_mutation_gate(
+            "yscb self-update",
+            allow_mutation=allow_mutation,
+            json_mode=json_mode,
+            host_dir=host_dir,
+        )
+        if alt_gate_rc is not None:
+            return alt_gate_rc
 
-    offline_active = os.environ.get("YSCB_OFFLINE", "").strip().lower() in _TRUTHY_OFFLINE_VALUES
+    offline_active = cli_offline or _is_boot_offline_env()
     try:
         eff_target_url = _normalize_bootstrap_local_source(target_url, host_dir, caller_cwd)
         if offline_active and eff_target_url.lower().startswith(("http://", "https://")):
@@ -2727,7 +3597,22 @@ def _handle_self_update(
         has_main = any(isinstance(n, ast.FunctionDef) and n.name == "main" for n in parsed_ast.body)
         if not has_main:
             raise RuntimeError("Downloaded yscb.py failed structural AST validation (missing main()).")
-        _atomic_write_bytes(script_path, script_bytes)
+        lock_root: Optional[Path] = None
+        for cand_hd in (script_host_dir, host_dir.resolve()):
+            try:
+                b_cfg, l_cfg = _load_host_configs(cand_hd, tolerate_corrupt=True)
+                if isinstance(b_cfg, Mapping):
+                    cand_r = _resolve_yscb_root_path(cand_hd, _extract_strict_yscb_root_rel(b_cfg, l_cfg))
+                    if cand_r.is_dir() and not _is_reparse_or_symlink(cand_r):
+                        lock_root = cand_r
+                        break
+            except (OSError, ValueError, RuntimeError):
+                continue
+        if lock_root is not None:
+            with _bootstrap_exclusive_lock(lock_root):
+                _atomic_write_bytes(script_path, script_bytes)
+        else:
+            _atomic_write_bytes(script_path, script_bytes)
     except _BootstrapSecurityError as exc:
         return _emit_bootstrap_result(
             json_mode=json_mode,
@@ -2763,6 +3648,7 @@ def _handle_self_update(
 
 
 def _is_installed_core_healthy(core_dir: Path, expected_ver: str) -> bool:
+    """入core安裝目錄與預期版號 -> 無連結核驗manifest版號及foundation/surface必要套件結構齊備 -> 完好回True，否則回False。"""
     try:
         _assert_safe_local_path(core_dir, allow_missing_leaf=True)
     except RuntimeError:
@@ -2816,19 +3702,37 @@ def _is_installed_core_healthy(core_dir: Path, expected_ver: str) -> bool:
     return False
 
 
-def _is_truthy_offline_cli_token(tok: str) -> bool:
-    if tok == "--offline":
-        return True
-    if tok.lower().startswith("--offline="):
-        return tok.split("=", 1)[1].strip().lower() in _TRUTHY_OFFLINE_VALUES
-    return False
+def _parse_offline_cli_token(tok: str) -> tuple[bool, Optional[bool]]:
+    """入單一CLI旗標字串 -> 解析--offline/--no-offline/--offline=<bool>語法（無I/O） -> 回(是否匹配, 布林值或None)。"""
+    tok_low = tok.lower()
+    if tok_low == "--offline":
+        return (True, True)
+    if tok_low == "--no-offline":
+        return (True, False)
+    if tok_low.startswith("--offline="):
+        raw_v = tok.split("=", 1)[1].strip().lower()
+        if raw_v in _TRUTHY_OFFLINE_VALUES:
+            return (True, True)
+        if raw_v in ("0", "false", "no", "off"):
+            return (True, False)
+        return (True, None)
+    return (False, None)
 
 
-def _has_cli_offline_flag(args: Sequence[str]) -> bool:
-    dd_idx = list(args).index("--") if "--" in args else len(args)
-    return any(_is_truthy_offline_cli_token(tok) for tok in args[:dd_idx])
+def _has_cli_offline_flag(
+    args: Sequence[str],
+    boot_root: Optional[_BootCliNode] = None,
+) -> bool:
+    """入argv與選配啟動命令樹 -> 掃描非選項值Token依最後出現之offline旗標決定離線狀態 -> 回bool。"""
+    state = False
+    for tok in _iter_non_value_bootstrap_tokens(args, boot_root):
+        matched, val = _parse_offline_cli_token(tok)
+        if matched and val is not None:
+            state = val
+    return state
 
 
+# Why: 微內核載入前強制核驗釘選版號與目錄完整性，缺失時持跨進程鎖由鏡像或來源確定性自癒，拒絕盲猜版號。
 def _ensure_deterministic_core_present(
     host_dir: Path,
     base_cfg: Mapping[str, object],
@@ -2838,6 +3742,7 @@ def _ensure_deterministic_core_present(
     cli_offline: bool = False,
     json_mode: bool = False,
 ) -> tuple[Optional[Path], int]:
+    """入host_dir、雙組態、yscb_root與離線/JSON旗標 -> 核驗已安裝core健康度，缺失時持鎖依優先序由來源或本地鏡像自動復原 -> 回(core路徑, 退出碼)。"""
     try:
         core_rec = _extract_core_install_record(base_cfg)
         if core_rec is None:
@@ -2876,8 +3781,8 @@ def _ensure_deterministic_core_present(
         return (yscb_root, 0)
 
     mirror_root = yscb_root / ".mirror"
-    has_mirror_index = (mirror_root / "core" / "index.json").is_file()
-    offline_active = cli_offline or (os.environ.get("YSCB_OFFLINE", "").strip().lower() in _TRUTHY_OFFLINE_VALUES)
+    has_mirror_index = _has_safe_mirror_core_index(mirror_root)
+    offline_active = cli_offline or _is_boot_offline_env()
     if offline_active and eff_provider.strip().lower().startswith(("http://", "https://")):
         if has_mirror_index:
             eff_provider = str(mirror_root)
@@ -2967,7 +3872,7 @@ def _ensure_deterministic_core_present(
                 eff_provider = ref_local_prov or persisted_provider
                 if pinned_ver and _is_installed_core_healthy(core_dir, pinned_ver):
                     return (yscb_root, 0)
-                has_mirror_now = (mirror_root / "core" / "index.json").is_file()
+                has_mirror_now = _has_safe_mirror_core_index(mirror_root)
                 if offline_active and eff_provider.strip().lower().startswith(("http://", "https://")):
                     if has_mirror_now:
                         eff_provider = str(mirror_root)
@@ -3106,6 +4011,7 @@ def _delegate_to_microkernel(
     json_mode: bool = False,
     boot_start_ns: Optional[int] = None,
 ) -> int:
+    """入argv、雙根、cwd、腳本路徑與啟動時間 -> 淨化sys.path載入.modules/core微內核、注入惰性會話工廠並轉發cli.main -> 回退出碼int。"""
     core_dir = yscb_root / ".modules" / "core"
     try:
         init_py = core_dir / "core" / "__init__.py"
@@ -3117,6 +4023,21 @@ def _delegate_to_microkernel(
             raise _BootstrapSecurityError(f"Refusing symlinked tasks.index.json: {idx_file}")
 
         core_mod_root = str(core_dir.resolve())
+        if os.environ.get("_YSCB_TEST_SANDBOX", "").strip().lower() not in ("1", "true", "yes", "on"):
+            script_parent_norm = os.path.normcase(str(script_path.parent.resolve()))
+            core_root_norm = os.path.normcase(core_mod_root)
+            cleaned_sys_path: list[str] = []
+            for entry_p in sys.path:
+                if entry_p == "":
+                    continue
+                try:
+                    entry_norm = os.path.normcase(str(Path(entry_p).resolve()))
+                except OSError:
+                    entry_norm = os.path.normcase(entry_p)
+                if entry_norm == script_parent_norm and entry_norm != core_root_norm:
+                    continue
+                cleaned_sys_path.append(entry_p)
+            sys.path[:] = cleaned_sys_path
         if sys.path[:1] != [core_mod_root]:
             if core_mod_root in sys.path:
                 sys.path.remove(core_mod_root)
@@ -3183,42 +4104,312 @@ def _delegate_to_microkernel(
     )
 
 
-def _extract_host_dir_flag(args: Sequence[str]) -> tuple[Optional[str], list[str]]:
+_BOOT_PRIMITIVE_PREFIX_FLAGS: Final[frozenset[str]] = frozenset(
+    {"--provider", "--yscb-root", "--url", "--sha256", "--approve"}
+)
+
+
+def _try_load_workspace_boot_cli_tree(candidate_host_dir: Optional[Path]) -> _BootCliNode:
+    """入候選host_dir -> 植入內建啟動命令樹並無連結嘗試載入工作區已安裝模組tasks.index.json擴充選項認知 -> 回根_BootCliNode。"""
+    root = _seed_builtin_boot_cli_tree()
+    if candidate_host_dir is None or _has_boot_lone_surrogate(str(candidate_host_dir)):
+        return root
+    try:
+        _assert_safe_local_path(candidate_host_dir, allow_missing_leaf=False)
+        resolved_hd = candidate_host_dir.resolve()
+        _assert_safe_local_path(resolved_hd, allow_missing_leaf=False)
+        if not resolved_hd.is_dir():
+            return root
+        base_cfg, local_cfg = _load_host_configs(resolved_hd, tolerate_corrupt=True)
+        if not isinstance(base_cfg, Mapping):
+            return root
+        raw_root = _extract_strict_yscb_root_rel(base_cfg, local_cfg)
+        yscb_root = _resolve_yscb_root_path(resolved_hd, raw_root)
+        modules_dir = yscb_root / ".modules"
+        if not modules_dir.is_dir() or _is_reparse_or_symlink(modules_dir):
+            return root
+        inst_map = base_cfg.get("installed_modules")
+        mod_names: list[str] = ["core"]
+        if isinstance(inst_map, Mapping):
+            for mk in sorted(k for k in inst_map.keys() if type(k) is str and k != "core"):
+                mod_names.append(mk)
+    except (OSError, ValueError, RuntimeError):
+        return root
+
+    reserved_roots: set[str] = {"init", "self-update", *root.children.keys(), *root.alias_to_child.keys()}
+    for mod_name in mod_names:
+        if not mod_name or "/" in mod_name or "\\" in mod_name or ".." in mod_name:
+            continue
+        mod_dir = modules_dir / mod_name
+        idx_file = mod_dir / "tasks.index.json"
+        try:
+            if not mod_dir.is_dir() or _is_reparse_or_symlink(mod_dir) or _is_reparse_or_symlink(idx_file):
+                continue
+            idx_doc = _read_json_file(idx_file)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if not isinstance(idx_doc, Mapping):
+            continue
+        is_core = mod_name == "core"
+        raw_tasks = idx_doc.get("tasks")
+        if not isinstance(raw_tasks, list):
+            continue
+        if is_core:
+            mount_node = root
+        else:
+            if mod_name in reserved_roots:
+                continue
+            mount_node = root.children.get(mod_name)
+            if mount_node is None:
+                mount_node = _BootCliNode()
+                root.children[mod_name] = mount_node
+            raw_mod_aliases = idx_doc.get("module_aliases")
+            if isinstance(raw_mod_aliases, list):
+                for ma in raw_mod_aliases:
+                    if type(ma) is str and ma and ma not in reserved_roots and ma not in root.children and ma not in root.alias_to_child:
+                        root.alias_to_child[ma] = mod_name
+        for t_doc in raw_tasks:
+            if not isinstance(t_doc, Mapping) or t_doc.get("exposure") != "cli_and_sdk":
+                continue
+            raw_cp = t_doc.get("command_path")
+            if not isinstance(raw_cp, list) or not all(type(s) is str and s for s in raw_cp):
+                continue
+            opts_map: dict[str, str] = {}
+            raw_opts = t_doc.get("options")
+            if isinstance(raw_opts, list):
+                for o_doc in raw_opts:
+                    if not isinstance(o_doc, Mapping):
+                        continue
+                    ln = o_doc.get("long_name")
+                    tp = o_doc.get("type") if "type" in o_doc else o_doc.get("type_name")
+                    sh = o_doc.get("short")
+                    if type(ln) is str and ln and type(tp) is str and tp:
+                        opts_map[f"--{ln}"] = tp
+                    if type(sh) is str and sh and type(tp) is str and tp:
+                        opts_map[f"-{sh}"] = tp
+            if not raw_cp:
+                if not is_core:
+                    mount_node.opt_types.update(opts_map)
+                continue
+            cur = mount_node
+            for s_idx, seg in enumerate(raw_cp):
+                ch_node = cur.children.get(seg)
+                if ch_node is None:
+                    ch_node = _BootCliNode()
+                    cur.children[seg] = ch_node
+                if s_idx == len(raw_cp) - 1:
+                    ch_node.opt_types.update(opts_map)
+                    raw_als = t_doc.get("aliases")
+                    if isinstance(raw_als, list):
+                        for al in raw_als:
+                            if type(al) is str and al and al not in cur.children and al not in cur.alias_to_child:
+                                if not (cur is root and not is_core and al in reserved_roots):
+                                    cur.alias_to_child[al] = seg
+                cur = ch_node
+        if is_core:
+            reserved_roots.update(root.children.keys())
+            reserved_roots.update(root.alias_to_child.keys())
+    return root
+
+
+def _probe_boot_cli_tree_for_argv(
+    raw_args: Sequence[str],
+    *,
+    host_dir_override: Optional[Path],
+    script_path: Path,
+) -> _BootCliNode:
+    """入原始argv、選配host_dir覆寫與腳本路徑 -> 預掃描--host-dir或向上探索宿主目錄以載入對應啟動命令樹 -> 回_BootCliNode。"""
+    if host_dir_override is not None:
+        return _try_load_workspace_boot_cli_tree(host_dir_override)
+    dd_idx = list(raw_args).index("--") if "--" in raw_args else len(raw_args)
+    pre_dd = list(raw_args[:dd_idx])
+    candidates: list[Path] = []
+    i = 0
+    while i < len(pre_dd):
+        tok = pre_dd[i]
+        low = tok.lower()
+        if low.startswith("--host-dir="):
+            v = tok.split("=", 1)[1].strip()
+            if v and not _has_boot_lone_surrogate(v):
+                candidates.append(Path(v))
+            i += 1
+            continue
+        if low == "--host-dir" and i + 1 < len(pre_dd):
+            v = pre_dd[i + 1].strip()
+            if v and not v.startswith("-") and not _has_boot_lone_surrogate(v):
+                candidates.append(Path(v))
+                i += 2
+                continue
+        i += 1
+    if candidates:
+        for cand_p in candidates:
+            try:
+                _assert_safe_local_path(cand_p, allow_missing_leaf=False)
+                cfg_p = cand_p / HOST_CONFIG_FILENAME
+                if not _is_reparse_or_symlink(cfg_p) and stat.S_ISREG(os.lstat(str(cfg_p)).st_mode):
+                    return _try_load_workspace_boot_cli_tree(cand_p)
+            except (OSError, ValueError, RuntimeError):
+                continue
+        return _try_load_workspace_boot_cli_tree(candidates[0])
+    env_hd = os.environ.get("_YSCB_HOST_DIR", "").strip()
+    if env_hd and not _has_boot_lone_surrogate(env_hd):
+        return _try_load_workspace_boot_cli_tree(Path(env_hd))
+    return _try_load_workspace_boot_cli_tree(script_path.parent)
+
+
+def _has_safe_mirror_core_index(mirror_root: Path) -> bool:
+    """入鏡像根目錄 -> 無連結檢查mirror/core/index.json存在且為常規檔案 -> 完好回True，否則回False。"""
+    mirror_core = mirror_root / "core"
+    mirror_idx = mirror_core / "index.json"
+    if (
+        _is_reparse_or_symlink(mirror_root)
+        or _is_reparse_or_symlink(mirror_core)
+        or _is_reparse_or_symlink(mirror_idx)
+    ):
+        return False
+    try:
+        st = os.lstat(str(mirror_idx))
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _has_later_cfg_value_token(tokens: Sequence[str], start_idx: int) -> bool:
+    """入Token序列與起始索引 -> 檢查config set後續位置是否仍存在實際設定值Token以防誤吃--host-dir -> 回bool。"""
+    j = start_idx
+    while j < len(tokens):
+        cand = tokens[j]
+        low = cand.lower()
+        if cand in ("-h", "--help", "--json", "--cold", "--profile", "--profile-mem", "--local", "--no-local") or low.startswith("--approve="):
+            j += 1
+            continue
+        if low == "--approve":
+            j += 2
+            continue
+        return True
+    return False
+
+
+def _extract_host_dir_flag(
+    args: Sequence[str],
+    boot_root: Optional[_BootCliNode] = None,
+) -> tuple[Optional[str], list[str]]:
+    """入原始argv與選配啟動命令樹 -> 上下文感知精確剝離--host-dir及其路徑值並攔截缺值或重複衝突 -> 回(覆寫路徑或None, 淨化參數串列)。"""
+    root = boot_root if boot_root is not None else _seed_builtin_boot_cli_tree()
     raw_list = list(args)
     dd_idx = raw_list.index("--") if "--" in raw_list else len(raw_list)
     pre_dd = raw_list[:dd_idx]
     post_dd = raw_list[dd_idx:]
     found_host: Optional[str] = None
     cleaned: list[str] = []
+    cur = root
+    in_cmd_prefix = True
+    cfg_pos_count = 0
     idx = 0
     while idx < len(pre_dd):
         tok = pre_dd[idx]
-        if tok.startswith("--host-dir="):
+        low = tok.lower()
+        is_hd_eq = low.startswith("--host-dir=")
+        is_hd_sp = low == "--host-dir"
+        if (
+            cur.is_cfg_set
+            and cfg_pos_count == 2
+            and tok not in ("-h", "--help", "--json", "--cold", "--profile", "--profile-mem", "--local", "--no-local")
+            and not low.startswith("--approve")
+        ):
+            if not (is_hd_eq or is_hd_sp):
+                cleaned.append(tok)
+                cfg_pos_count += 1
+                idx += 1
+                continue
+            after_hd_idx = (idx + 1) if is_hd_eq else (idx + 2)
+            if found_host is not None and not _has_later_cfg_value_token(pre_dd, after_hd_idx):
+                cleaned.append(tok)
+                cfg_pos_count += 1
+                idx += 1
+                continue
+
+        if is_hd_eq:
             val = tok.split("=", 1)[1].strip()
             if not val:
                 raise RuntimeError("Global '--host-dir' option requires a non-empty directory path.")
+            if found_host is not None:
+                raise RuntimeError("Duplicate '--host-dir' option is not allowed.")
             found_host = val
             idx += 1
             continue
-        if tok == "--host-dir":
+        if is_hd_sp:
             if idx + 1 >= len(pre_dd) or not pre_dd[idx + 1].strip() or pre_dd[idx + 1].strip().startswith("-"):
                 raise RuntimeError("Missing or empty value for global '--host-dir' option.")
+            if found_host is not None:
+                raise RuntimeError("Duplicate '--host-dir' option is not allowed.")
             found_host = pre_dd[idx + 1].strip()
             idx += 2
             continue
+        opt_tp = _lookup_boot_value_option_type(tok, cur)
+        if opt_tp is not None:
+            cleaned.append(tok)
+            if idx + 1 < len(pre_dd):
+                nxt_cand = pre_dd[idx + 1]
+                nxt_low = nxt_cand.lower()
+                is_nxt_hd = nxt_low == "--host-dir" or nxt_low.startswith("--host-dir=")
+                if is_nxt_hd:
+                    can_consume_literal_hd = (
+                        opt_tp in ("str", "list[str]")
+                        and nxt_low.startswith("--host-dir=")
+                        and (found_host is not None or any(t.lower() == "--host-dir" or t.lower().startswith("--host-dir=") for t in pre_dd[idx + 2 :]))
+                    )
+                    if not can_consume_literal_hd:
+                        raise RuntimeError(f"Option '{tok}' requires a value before '{nxt_cand}'.")
+                elif opt_tp == "approve" and nxt_cand.strip().startswith("-"):
+                    idx += 1
+                    continue
+                elif nxt_cand in cur.opt_types or (
+                    nxt_cand.startswith("--no-")
+                    and f"--{nxt_cand[5:]}" in cur.opt_types
+                    and cur.opt_types[f"--{nxt_cand[5:]}"] == "bool"
+                ):
+                    idx += 1
+                    continue
+                elif opt_tp not in ("str", "list[str]") and nxt_cand.startswith("-"):
+                    idx += 1
+                    continue
+                cleaned.append(nxt_cand)
+                idx += 2
+                continue
+            idx += 1
+            continue
+        if in_cmd_prefix:
+            if tok.startswith("-"):
+                if tok not in ("-h", "--help", "--json", "--cold", "--profile", "--profile-mem", "--offline", "--no-offline") and not low.startswith(("--approve=", "--offline=")):
+                    in_cmd_prefix = False
+                cleaned.append(tok)
+                idx += 1
+                continue
+            canon_seg = tok if tok in cur.children else cur.alias_to_child.get(tok, tok)
+            if canon_seg in cur.children:
+                cur = cur.children[canon_seg]
+                cleaned.append(tok)
+                idx += 1
+                continue
+            in_cmd_prefix = False
+        if not tok.startswith("-") and cur.is_cfg_set:
+            cfg_pos_count += 1
         cleaned.append(tok)
         idx += 1
     return (found_host, [*cleaned, *post_dd])
 
 
 def _extract_bootstrap_primitive(args: Sequence[str]) -> tuple[Optional[str], list[str]]:
+    """入淨化後參數序列 -> 跳過前置旗標判定首個子命令是否為init或self-update啟動器原語 -> 回(原語名或None, 子參數串列)。"""
     dd_idx = list(args).index("--") if "--" in args else len(args)
     pre_dd = list(args[:dd_idx])
     i = 0
     while i < len(pre_dd):
         tok = pre_dd[i]
-        if tok == "--approve":
-            if i + 1 < len(pre_dd) and not pre_dd[i + 1].startswith("-"):
+        tok_low = tok.lower()
+        if tok_low in _BOOT_PRIMITIVE_PREFIX_FLAGS:
+            if i + 1 < len(pre_dd) and not pre_dd[i + 1].startswith("-") and pre_dd[i + 1] not in ("init", "self-update"):
                 i += 2
                 continue
             i += 1
@@ -3238,13 +4429,50 @@ def main(
     *,
     host_dir_override: Optional[Path] = None,
 ) -> int:
-    """Thin stdlib entrypoint handling init, self-update, deterministic core auto-restore, and microkernel handoff."""
-    boot_start_ns = time.perf_counter_ns()
-    _reconfigure_utf8_standard_streams()
-    raw_args = list(argv if argv is not None else sys.argv[1:])
-    json_mode = _has_cli_json_flag(raw_args)
+    """入選配argv與host_dir_override -> 統一執行UTF-8流重設、孤立代理與中斷防護、啟動器原語分流及微內核CLI委派 -> 回進程退出碼int。"""
+    json_mode = False
     try:
-        cli_host_dir, args = _extract_host_dir_flag(raw_args)
+        boot_start_ns = time.perf_counter_ns()
+        _reconfigure_utf8_standard_streams()
+        raw_args = [str(a) for a in (argv if argv is not None else sys.argv[1:])]
+        dd_pos = raw_args.index("--") if "--" in raw_args else len(raw_args)
+        json_mode = "--json" in raw_args[:dd_pos]
+        boot_tree = _probe_boot_cli_tree_for_argv(
+            raw_args,
+            host_dir_override=host_dir_override,
+            script_path=Path(__file__),
+        )
+        json_mode = _has_cli_json_flag(raw_args, boot_tree)
+        if any(_has_boot_lone_surrogate(tok) for tok in raw_args):
+            return _emit_bootstrap_result(
+                json_mode=json_mode,
+                ok=False,
+                human_msg="Error: CLI argument contains invalid non-UTF-8 byte sequence.",
+                error_code="codec_validation_failed",
+                exit_code=2,
+            )
+        return _main_body(raw_args, boot_tree=boot_tree, json_mode=json_mode, host_dir_override=host_dir_override, boot_start_ns=boot_start_ns)
+    except KeyboardInterrupt:
+        return _emit_bootstrap_result(
+            json_mode=json_mode,
+            ok=False,
+            human_msg="Interrupted.",
+            error_code="task_cancelled",
+            exit_code=130,
+        )
+
+
+def _main_body(
+    raw_args: list[str],
+    *,
+    boot_tree: _BootCliNode,
+    json_mode: bool,
+    host_dir_override: Optional[Path],
+    boot_start_ns: int,
+) -> int:
+    """入已驗UTF-8之raw_args、啟動命令樹、json_mode與啟動時戳 -> 執行--host-dir剝離、原語分流、core自癒與CLI委派 -> 回退出碼int。"""
+    try:
+        cli_host_dir, args = _extract_host_dir_flag(raw_args, boot_tree)
     except RuntimeError as exc:
         return _emit_bootstrap_result(
             json_mode=json_mode,
@@ -3254,6 +4482,7 @@ def main(
             exit_code=2,
         )
 
+    prim_cmd, prim_args = _extract_bootstrap_primitive(args)
     raw_script = Path(__file__)
     try:
         _assert_safe_local_path(raw_script, allow_missing_leaf=False)
@@ -3263,6 +4492,9 @@ def main(
         caller_cwd = raw_cwd.resolve()
 
         env_internal_host = os.environ.get("_YSCB_HOST_DIR", "").strip()
+        explicit_host_requested = (
+            host_dir_override is not None or cli_host_dir is not None or bool(env_internal_host)
+        )
         if host_dir_override is not None:
             raw_host_dir = host_dir_override
         elif cli_host_dir is not None:
@@ -3271,12 +4503,15 @@ def main(
             raw_host_dir = Path(env_internal_host)
         else:
             raw_host_dir = script_path.parent
-        _assert_safe_local_path(raw_host_dir, allow_missing_leaf=False)
+        allow_missing_host = prim_cmd == "init"
+        _assert_safe_local_path(raw_host_dir, allow_missing_leaf=allow_missing_host)
         host_dir = raw_host_dir.resolve()
-        _assert_safe_local_path(host_dir, allow_missing_leaf=False)
+        _assert_safe_local_path(host_dir, allow_missing_leaf=allow_missing_host)
         if os.path.lexists(host_dir) and not host_dir.is_dir():
-            raise _BootstrapNonFallbackError(f"Host workspace path exists and is not a directory: {host_dir}")
-    except (OSError, ValueError, RuntimeError) as exc:
+            raise _BootstrapSecurityError(f"Host workspace path exists and is not a directory: {host_dir}")
+        if explicit_host_requested and not allow_missing_host and not os.path.lexists(host_dir):
+            raise FileNotFoundError(f"Host workspace directory does not exist: {host_dir}")
+    except _BootstrapSecurityError as exc:
         return _emit_bootstrap_result(
             json_mode=json_mode,
             ok=False,
@@ -3284,8 +4519,14 @@ def main(
             error_code="security_gated",
             exit_code=4,
         )
-
-    prim_cmd, prim_args = _extract_bootstrap_primitive(args)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return _emit_bootstrap_result(
+            json_mode=json_mode,
+            ok=False,
+            human_msg=f"Invalid host or working directory ({exc})",
+            error_code="config_invalid",
+            exit_code=1,
+        )
     if prim_cmd == "init":
         return _handle_init(prim_args, host_dir, caller_cwd, json_mode=json_mode)
     if prim_cmd == "self-update":
@@ -3365,7 +4606,7 @@ def main(
         base_cfg,
         local_cfg,
         yscb_root,
-        cli_offline=_has_cli_offline_flag(args),
+        cli_offline=_has_cli_offline_flag(args, boot_tree),
         json_mode=json_mode,
     )
     if verified_root is None:

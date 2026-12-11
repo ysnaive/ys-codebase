@@ -31,7 +31,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
-from typing import BinaryIO, Callable, ClassVar, Final, ForwardRef, Generic, NoReturn, Optional, Protocol, TextIO, TypeAlias, TypeVar, overload
+from typing import BinaryIO, Callable, ClassVar, Final, ForwardRef, Generic, Literal, NoReturn, Optional, Protocol, TextIO, TypeAlias, TypeVar, overload
 
 _T = TypeVar("_T")
 T = TypeVar("T")
@@ -85,6 +85,8 @@ TOOLCHAIN_ENV_ALLOWLIST: Final[frozenset[str]] = frozenset({
     'GOPATH',
     'GOMODCACHE',
     'NPM_CONFIG_REGISTRY',
+    'HF_ENDPOINT',
+    'HF_HUB_OFFLINE',
     'XDG_CONFIG_HOME',
     'XDG_CACHE_HOME',
 })
@@ -101,13 +103,24 @@ MutableJsonObject: TypeAlias = dict[str, JsonValue]
 def build_isolated_python_env(*, include_toolchain_env: bool=False) -> dict[str, str]:
     ...
 
-def clamp_positive_sec(val: object, *, min_sec: float, max_sec: float, default_sec: Optional[float]=None, label: str='seconds') -> float:
+def clamp_positive_sec(val: object, *, min_sec: float=0.0, max_sec: float=MAX_SAFE_WAIT_SEC, default_sec: Optional[float]=None, allow_inf: bool=True, label: str='seconds') -> float:
     ...
 
-def clamp_wait_sec(timeout_sec: Optional[float], *, min_sec: float=0.0) -> Optional[float]:
+@overload
+def clamp_wait_sec(timeout_sec: float, *, min_sec: float=0.0, allow_inf: bool=True, allow_none: Literal[False], label: str='timeout_sec') -> float:
+    ...
+
+@overload
+def clamp_wait_sec(timeout_sec: Optional[float], *, min_sec: float=0.0, allow_inf: bool=True, allow_none: bool=True, label: str='timeout_sec') -> Optional[float]:
+    ...
+
+def clamp_wait_sec(timeout_sec: Optional[float], *, min_sec: float=0.0, allow_inf: bool=True, allow_none: bool=True, label: str='timeout_sec') -> Optional[float]:
     ...
 
 def clone_strict_json_object(payload: object, *, max_depth: int=MAX_USER_JSON_DEPTH, label: str='payload') -> MutableJsonObject:
+    ...
+
+def compile_posix_glob_matcher(pattern: str, *, allow_dir_prefix: bool=False, preserve_leading_slash: bool=False, require_trailing_descendant: bool=False) -> Callable[[str], bool]:
     ...
 
 def decode_profiler_snapshot(raw: object, *, max_depth: int=32, max_nodes: int=512) -> Optional[ProfilerNodeSnapshot]:
@@ -130,6 +143,9 @@ def infer_sequence_element_dataclass(fn: object, *, strict_unresolved: bool) -> 
     ...
 
 def invoke_observer_safely(fn: Callable[[], object]) -> None:
+    ...
+
+def is_allowed_posix_root_symlink(raw_path: str | os.PathLike[str]) -> bool:
     ...
 
 def is_disallowed_reparse_tag(reparse_tag: int) -> bool:
@@ -156,6 +172,9 @@ def is_valid_type_annotation(tp_val: object) -> bool:
 def ms_to_safe_sec(ms: int, *, min_sec: float=0.0) -> float:
     ...
 
+def normalize_posix_root_alias(raw_path: str) -> str:
+    ...
+
 def read_flight_log_env() -> dict[str, str]:
     ...
 
@@ -172,9 +191,6 @@ def redact_sensitive_value(value: JsonValue, *, key_hint: str='') -> JsonValue:
     ...
 
 def render_profiler_tree(root: ProfilerNodeSnapshot, *, include_mem: bool=False, include_callers: bool=True) -> str:
-    ...
-
-def require_non_negative_sec(timeout_sec: float, *, label: str='timeout_sec') -> float:
     ...
 
 def require_non_none(val: Optional[_T], message: str='Expected non-None invariant') -> _T:
@@ -220,12 +236,6 @@ def strict_parse_json_object(raw_text: str) -> MutableJsonObject:
     ...
 
 def validate_json_primitive(val: object, label: str='payload') -> JsonPrimitive:
-    ...
-
-def validate_min_sec(min_sec: float) -> float:
-    ...
-
-def validate_non_negative_sec(timeout_sec: Optional[float], *, label: str='timeout_sec') -> Optional[float]:
     ...
 
 def validate_relative_segment(segment: str, *, label: str='path segment') -> str:
@@ -480,6 +490,10 @@ class FlightLogRouter:
 
     @property
     def enabled(self) -> bool:
+        ...
+
+    @property
+    def config(self) -> FlightLogConfig:
         ...
 
     @property

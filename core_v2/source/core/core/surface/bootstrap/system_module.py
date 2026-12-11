@@ -1,4 +1,7 @@
-"""Built-in CoreSystemModule implementing all workspace, daemon, package, config, VFS, space, and env system Tasks."""
+"""職責：實作CoreSystemModule六大TaskGroup與SpaceClient後端；不含求解、VFS驅動與組裝。
+信任：CLI路徑、跨倉與模組呼叫、磁碟JSON及IPC皆不可信，經隔離、O_NOFOLLOW與值物件校驗。
+並發與I/O：套件守installer->tx_orchestrator->package_engine鎖序配靜默喚醒；空間組態持鎖互斥並拒重解析點。
+"""
 
 from __future__ import annotations
 
@@ -24,6 +27,7 @@ from core.execution.daemon import (
 )
 from core.execution.rpc import FrameKind, probe_daemon_endpoint, read_daemon_endpoint_file
 from core.execution.runtime import (
+    assert_privileged_host_surface_allowed,
     BoundTask,
     CONFIG_CHANGED_EVENT,
     CORE_MODULE_ID,
@@ -52,6 +56,7 @@ from core.filesystem.fs import (
     MAX_JSON_FILE_BYTES,
     assert_no_symlink_raw_path,
     has_symlink_raw_path,
+    is_contained_nonsymlink_path,
     is_symlink_or_reparse,
     read_nofollow_regular_bytes,
     try_resolve_contained_subpath,
@@ -66,10 +71,11 @@ from core.filesystem.space import (
     SpaceSpec,
     SpaceStatusSnapshot,
 )
-from core.filesystem.vfs import KernelVfs, ReadonlyPolicy, ScopedVfs, UriMountTable
+from core.filesystem.vfs import KernelVfs, ReadonlyPolicy, ScopedVfs, UriMountTable, VfsCapabilities
 from core.foundation import (
     CancellationToken,
     DataclassCodec,
+    SchemaExporter,
     ErrorCode,
     HostPath,
     INT64_MAX,
@@ -87,6 +93,7 @@ from core.foundation import (
     is_process_alive,
     require_pure_int,
     require_pure_str,
+    safe_exception_summary,
     strict_parse_json_object,
 )
 from core.metadata.config import (
@@ -96,7 +103,7 @@ from core.metadata.config import (
     parse_manifest_dict,
     register_compiled_module_surface_meta,
 )
-from core.metadata.contributes import ContributesAggregator, is_active_cross_workspace_call
+from core.metadata.contributes import ContributesAggregator, discover_installed_manifests_map, is_active_cross_workspace_call
 from core.packaging.env import EnvGarbageCollector, EnvHealthProbe, EnvSpec, ImmutableVenvPool
 from core.packaging.installer import (
     DeploymentReport,
@@ -144,72 +151,118 @@ _KERNEL_ONLY_LOCK_SCHEMES: Final[frozenset[str]] = frozenset(
 )
 
 class SystemKernelPort(Protocol):
-    """Public kernel collaboration port consumed by CoreSystemModule task groups."""
+    """內核協作Protocol，解耦WorkspaceKernel"""
 
     @property
-    def is_closed(self) -> bool: ...
+    def is_closed(self) -> bool:
+        """入self->讀關閉態->回bool"""
+        ...
 
     @property
-    def is_closing(self) -> bool: ...
+    def is_closing(self) -> bool:
+        """入self->讀關閉中態->回bool"""
+        ...
 
     @property
-    def is_managed_child(self) -> bool: ...
+    def is_managed_child(self) -> bool:
+        """入self->讀子分派態->回bool"""
+        ...
 
     @property
-    def host_dir(self) -> HostPath: ...
+    def host_dir(self) -> HostPath:
+        """入self->讀宿主目錄->回HostPath"""
+        ...
 
     @property
-    def yscb_root(self) -> HostPath: ...
+    def yscb_root(self) -> HostPath:
+        """入self->讀控制面根->回HostPath"""
+        ...
 
     @property
-    def cache_dir(self) -> HostPath: ...
+    def cache_dir(self) -> HostPath:
+        """入self->讀快取目錄->回HostPath"""
+        ...
 
     @property
-    def config_store(self) -> ConfigStore: ...
+    def config_store(self) -> ConfigStore:
+        """入self->取組態庫->回ConfigStore"""
+        ...
 
     @property
-    def snapshot_vault(self) -> SnapshotVault: ...
+    def snapshot_vault(self) -> SnapshotVault:
+        """入self->取快照庫->回SnapshotVault"""
+        ...
 
     @property
-    def contributes_aggregator(self) -> ContributesAggregator: ...
+    def contributes_aggregator(self) -> ContributesAggregator:
+        """入self->取擴充聚合->回Aggregator"""
+        ...
 
     @property
-    def mount_table(self) -> UriMountTable: ...
+    def mount_table(self) -> UriMountTable:
+        """入self->取掛載表->回UriMountTable"""
+        ...
 
     @property
-    def readonly_policy(self) -> ReadonlyPolicy: ...
+    def readonly_policy(self) -> ReadonlyPolicy:
+        """入self->取唯讀策略->回ReadonlyPolicy"""
+        ...
 
     @property
-    def kernel_vfs(self) -> KernelVfs: ...
+    def kernel_vfs(self) -> KernelVfs:
+        """入self->取內核VFS->回KernelVfs"""
+        ...
 
-    def scoped_vfs_for_module(self, module_id: Optional[ModuleId]) -> ScopedVfs: ...
-
-    @property
-    def space_registry(self) -> SpaceRegistry: ...
-
-    @property
-    def space_scanner(self) -> SpaceScanner: ...
+    def scoped_vfs_for_module(self, module_id: Optional[ModuleId]) -> ScopedVfs:
+        """入ModuleId->建隔離VFS->回ScopedVfs"""
+        ...
 
     @property
-    def gitignore_materializer(self) -> GitignoreMaterializer: ...
+    def space_registry(self) -> SpaceRegistry:
+        """入self->取空間表->回SpaceRegistry"""
+        ...
 
     @property
-    def env_pool(self) -> ImmutableVenvPool: ...
+    def space_scanner(self) -> SpaceScanner:
+        """入self->取掃描器->回SpaceScanner"""
+        ...
 
     @property
-    def env_probe(self) -> EnvHealthProbe: ...
+    def gitignore_materializer(self) -> GitignoreMaterializer:
+        """入self->取忽略物化->回Materializer"""
+        ...
 
     @property
-    def env_gc(self) -> EnvGarbageCollector: ...
+    def env_pool(self) -> ImmutableVenvPool:
+        """入self->取環境池->回ImmutableVenvPool"""
+        ...
 
     @property
-    def package_engine(self) -> OfflinePackageEngine: ...
+    def env_probe(self) -> EnvHealthProbe:
+        """入self->取環境探針->回EnvHealthProbe"""
+        ...
 
-    def list_route_specs(self) -> Sequence[TaskRouteSpec]: ...
+    @property
+    def env_gc(self) -> EnvGarbageCollector:
+        """入self->取環境回收->回EnvGarbageCollector"""
+        ...
 
-    def ensure_installed_tasks_indices(self, module_ids: Optional[Iterable[ModuleId]] = None) -> None: ...
+    @property
+    def package_engine(self) -> OfflinePackageEngine:
+        """入self->取套件引擎->回OfflinePackageEngine"""
+        ...
 
-    def resolve_module_config_type(self, module_id: ModuleId) -> Optional[type[object]]: ...
+    def list_route_specs(self) -> Sequence[TaskRouteSpec]:
+        """入self->列路由->回TaskRouteSpec序列"""
+        ...
+
+    def ensure_installed_tasks_indices(self, module_ids: Optional[Iterable[ModuleId]] = None) -> None:
+        """入模組集->補索引檔->回None"""
+        ...
+
+    def resolve_module_config_type(self, module_id: ModuleId) -> Optional[type[object]]:
+        """入ModuleId->查組態型別->回type"""
+        ...
 
     def invoke_internal_migration(
         self,
@@ -218,33 +271,61 @@ class SystemKernelPort(Protocol):
         call_tree_id: Optional[str],
         *,
         cancel_token: Optional[CancellationToken] = None,
-    ) -> None: ...
+    ) -> None:
+        """入模組,請求->跑遷移->回None/拋錯"""
+        ...
 
-    def installer_transaction_lock(self, cancel_token: Optional[CancellationToken] = None) -> AbstractContextManager[None]: ...
+    def installer_transaction_lock(self, cancel_token: Optional[CancellationToken] = None) -> AbstractContextManager[None]:
+        """入權杖->取交易鎖->回管理器"""
+        ...
 
-    def space_sync_guard(self) -> AbstractContextManager[None]: ...
+    def space_sync_guard(self) -> AbstractContextManager[None]:
+        """入self->取同步鎖->回管理器"""
+        ...
 
-    def has_running_daemon(self) -> bool: ...
+    def has_running_daemon(self) -> bool:
+        """入self->探Daemon->回bool"""
+        ...
 
-    def is_daemon_quiesced(self) -> bool: ...
+    def is_daemon_quiesced(self) -> bool:
+        """入self->查靜默態->回bool"""
+        ...
 
-    def refresh_dynamic_spaces_only(self) -> tuple[str, ...]: ...
+    def refresh_dynamic_spaces_only(self) -> tuple[str, ...]:
+        """入self->刷動態空間->回str元組"""
+        ...
 
-    def reload_config_only(self, changed_paths: Sequence[str] = ()) -> bool: ...
+    def reload_config_only(self, changed_paths: Sequence[str] = ()) -> bool:
+        """入路徑->重載組態空間->回bool"""
+        ...
 
-    def evict_local_modules_before_remove(self, modules: Sequence[ModuleId]) -> None: ...
+    def evict_local_modules_before_remove(self, modules: Sequence[ModuleId]) -> None:
+        """入模組集->逐本機容器->回None"""
+        ...
 
-    def reload_workspace_metadata(self) -> None: ...
+    def reload_workspace_metadata(self) -> None:
+        """入self->重載元資料->回None"""
+        ...
 
-    def schedule_post_close_daemon_sync(self, *, quiesced: bool, quiesce_epoch: Optional[int], core_handoff: bool = False) -> None: ...
+    def schedule_post_close_daemon_sync(self, *, quiesced: bool, quiesce_epoch: Optional[int], core_handoff: bool = False) -> None:
+        """入參數->排程補發IPC->回None"""
+        ...
 
-    def flush_pending_daemon_sync(self) -> None: ...
+    def flush_pending_daemon_sync(self) -> None:
+        """入self->沖刷待發IPC->回None"""
+        ...
 
-    def rebuild_tasks_index_cache(self) -> None: ...
+    def rebuild_tasks_index_cache(self) -> None:
+        """入self->重建索引快取->回None"""
+        ...
 
-    def set_dynamic_space(self, owner: ModuleId, name: str, spec: SpaceSpec) -> bool: ...
+    def set_dynamic_space(self, owner: ModuleId, name: str, spec: SpaceSpec) -> bool:
+        """入owner,name,spec->寫空間->回bool"""
+        ...
 
-    def clear_dynamic_spaces(self, owner: ModuleId, name: Optional[str] = None, *, sync: bool = True) -> int: ...
+    def clear_dynamic_spaces(self, owner: ModuleId, name: Optional[str] = None, *, sync: bool = True) -> int:
+        """入owner,name->清空間->回int"""
+        ...
 
     def is_reserved_control_plane_path(
         self,
@@ -252,50 +333,71 @@ class SystemKernelPort(Protocol):
         *,
         owner: Optional[str] = None,
         allow_any_module_storage: bool = False,
-    ) -> bool: ...
+    ) -> bool:
+        """入HostPath,owner->判控制面->回bool"""
+        ...
 
-    def sync_gitignore_and_readonly(self) -> JsonObject: ...
+    def sync_gitignore_and_readonly(self) -> JsonObject:
+        """入self->同步忽略唯讀->回JsonObject"""
+        ...
 
-    def collect_active_env_specs(self) -> tuple[EnvSpec, ...]: ...
+    def collect_active_env_specs(self) -> tuple[EnvSpec, ...]:
+        """入self->收活躍環境->回EnvSpec元組"""
+        ...
 
-    def discover_installed_manifests(self) -> Mapping[ModuleId, ModuleManifest]: ...
+    def discover_installed_manifests(self) -> Mapping[ModuleId, ModuleManifest]:
+        """入self->掃清單->回Manifest映射"""
+        ...
 
-    def spawn_or_run_daemon(self, *, console: bool, detach: bool, supervisor: bool = False) -> JsonObject: ...
+    def spawn_or_run_daemon(self, *, console: bool, detach: bool, supervisor: bool = False) -> JsonObject:
+        """入旗標->啟動Daemon->回JsonObject"""
+        ...
 
 
 class _SystemKernelRegistry:
-    """Thread-safe LIFO weakref stack tracking active WorkspaceKernel instances per workspace."""
+    """內核LIFO弱引用表；RLock保護惰性建構"""
 
     _LOCK: ClassVar[threading.RLock] = threading.RLock()
-    _STACKS: ClassVar[dict[str, list[weakref.ReferenceType[SystemKernelPort]]]] = {}
+    _STACKS_INSTANCE: ClassVar[Optional[dict[str, list[weakref.ReferenceType[SystemKernelPort]]]]] = None
+
+    @classmethod
+    def _stacks_locked(cls) -> dict[str, list[weakref.ReferenceType[SystemKernelPort]]]:
+        """入持鎖態->惰性建表->回dict"""
+        if cls._STACKS_INSTANCE is None:
+            cls._STACKS_INSTANCE = {}
+        return cls._STACKS_INSTANCE
 
     @classmethod
     def bind(cls, yscb_root: HostPath, kernel: SystemKernelPort) -> None:
+        """入root,k->持鎖壓弱引用->回None"""
         key = yscb_root.comparison_key
+        # Why: 以 _STACKS_INSTANCE=None 於 RLock 下惰性建表，守 Gate 0 禁類別可變屬性。
         with cls._LOCK:
-            cur = cls._STACKS.get(key, [])
+            cur = cls._stacks_locked().get(key, [])
             alive = [ref for ref in cur if (obj := ref()) is not None and not obj.is_closed and obj is not kernel]
             alive.append(weakref.ref(kernel))
-            cls._STACKS[key] = alive
+            cls._stacks_locked()[key] = alive
 
     @classmethod
     def unbind(cls, yscb_root: HostPath, kernel: SystemKernelPort) -> None:
+        """入root,k->持鎖刪弱引用->回None"""
         key = yscb_root.comparison_key
         with cls._LOCK:
-            cur = cls._STACKS.get(key)
+            cur = cls._stacks_locked().get(key)
             if cur is None:
                 return
             alive = [ref for ref in cur if (obj := ref()) is not None and not obj.is_closed and obj is not kernel]
             if alive:
-                cls._STACKS[key] = alive
+                cls._stacks_locked()[key] = alive
             else:
-                cls._STACKS.pop(key, None)
+                cls._stacks_locked().pop(key, None)
 
     @classmethod
     def lookup(cls, yscb_root: HostPath) -> Optional[SystemKernelPort]:
+        """入root->持鎖取活躍內核->回Port"""
         key = yscb_root.comparison_key
         with cls._LOCK:
-            cur = cls._STACKS.get(key)
+            cur = cls._stacks_locked().get(key)
             if cur is None:
                 return None
             alive: list[weakref.ReferenceType[SystemKernelPort]] = []
@@ -307,13 +409,14 @@ class _SystemKernelRegistry:
                     if not obj.is_closing and not obj.is_managed_child:
                         resolved = obj
             if alive:
-                cls._STACKS[key] = alive
+                cls._stacks_locked()[key] = alive
             else:
-                cls._STACKS.pop(key, None)
+                cls._stacks_locked().pop(key, None)
             return resolved
 
     @classmethod
     def require(cls, yscb_root: HostPath) -> SystemKernelPort:
+        """入root->查活躍內核->回Port/拋錯"""
         found = cls.lookup(yscb_root)
         if found is not None:
             return found
@@ -324,6 +427,7 @@ class _SystemKernelRegistry:
 
 
 def _resolve_bound_kernel(owner: TaskGroup | CoreSystemModule, yscb_root: HostPath) -> SystemKernelPort:
+    """入owner,root->取內核->回Port/拋錯"""
     mod = owner if isinstance(owner, CoreSystemModule) else owner.parent_module
     if isinstance(mod, CoreSystemModule):
         bound_obj = mod.kernel
@@ -338,45 +442,66 @@ def _resolve_bound_kernel(owner: TaskGroup | CoreSystemModule, yscb_root: HostPa
     return _SystemKernelRegistry.require(yscb_root)
 
 
-def bind_system_kernel(yscb_root: HostPath, kernel: SystemKernelPort) -> None:
-    """Bind a WorkspaceKernel instance for CoreSystemModule lookups."""
+def _bind_system_kernel_internal(yscb_root: HostPath, kernel: SystemKernelPort) -> None:
+    """入root,k->委派綁弱引用->回None"""
     _SystemKernelRegistry.bind(yscb_root, kernel)
 
 
-def unbind_system_kernel(yscb_root: HostPath, kernel: SystemKernelPort) -> None:
-    """Unbind a WorkspaceKernel instance on close."""
+def _unbind_system_kernel_internal(yscb_root: HostPath, kernel: SystemKernelPort) -> None:
+    """入root,k->委派解綁引用->回None"""
     _SystemKernelRegistry.unbind(yscb_root, kernel)
 
 
-def lookup_active_system_kernel(yscb_root: HostPath) -> Optional[SystemKernelPort]:
-    """Return an active unclosed SystemKernelPort registered in-process for yscb_root, if any."""
+def _lookup_active_system_kernel_internal(yscb_root: HostPath) -> Optional[SystemKernelPort]:
+    """入root->委派查內核->回選配Port"""
     return _SystemKernelRegistry.lookup(yscb_root)
+
+
+def bind_system_kernel(yscb_root: HostPath, kernel: SystemKernelPort) -> None:
+    """入root,k->驗宿主綁定->回None/拋錯"""
+    assert_privileged_host_surface_allowed("bind_system_kernel")
+    _bind_system_kernel_internal(yscb_root, kernel)
+
+
+def unbind_system_kernel(yscb_root: HostPath, kernel: SystemKernelPort) -> None:
+    """入root,k->驗宿主解綁->回None/拋錯"""
+    assert_privileged_host_surface_allowed("unbind_system_kernel")
+    _unbind_system_kernel_internal(yscb_root, kernel)
+
+
+def lookup_active_system_kernel(yscb_root: HostPath) -> Optional[SystemKernelPort]:
+    """入root->驗宿主查詢->回Port/拋錯"""
+    assert_privileged_host_surface_allowed("lookup_active_system_kernel")
+    return _lookup_active_system_kernel_internal(yscb_root)
 
 
 @dataclass(frozen=True, slots=True)
 class SystemResultView(HumanRenderable, ExitCodeProvider):
-    """Generic structured JSON result with crisp human CLI summary rendering and custom exit code."""
+    """任務結果與退出碼唯讀DTO"""
 
     summary: str
     data: JsonObject = field(default_factory=dict)
     code: int = 0
 
     def __post_init__(self) -> None:
+        """入欄位->驗str與int->凍結/拋錯"""
         require_pure_str(self.summary, "SystemResultView.summary")
         require_pure_int(self.code, "SystemResultView.code", min_val=INT64_MIN, max_val=INT64_MAX)
 
     def render_text(self) -> str:
+        """入self->拼摘要與JSON->回str"""
         if not self.data:
             return self.summary
         return f"{self.summary}\n{json.dumps(DataclassCodec.encode(self.data), indent=2, ensure_ascii=False)}"
 
     def exit_code(self) -> int:
+        """入self->讀退出碼->回int"""
         return self.code
 
 
 @dataclass(frozen=True, slots=True)
 class SetDynamicSpaceInput:
-    """Input DTO for registering or updating a dynamic logical space via core.space.set_dynamic."""
+    """寫動態空間唯讀DTO"""
 
     owner: ModuleId
     name: str
@@ -385,7 +510,7 @@ class SetDynamicSpaceInput:
 
 @dataclass(frozen=True, slots=True)
 class ClearDynamicSpaceInput:
-    """Input DTO for clearing one or all dynamic logical spaces via core.space.clear_dynamic."""
+    """清動態空間唯讀DTO"""
 
     owner: ModuleId
     name: Optional[str] = None
@@ -393,15 +518,33 @@ class ClearDynamicSpaceInput:
 
 @dataclass(frozen=True, slots=True)
 class SpaceScanInput:
-    """Input DTO for triggering an incremental space scan via core.space.scan."""
+    """SDK掃空間唯讀DTO"""
 
     space_id: Optional[str] = None
     force: bool = False
 
 
 @dataclass(frozen=True, slots=True)
+class SpaceResetCursorInput:
+    """重置游標DTO；驗SpaceId"""
+
+    space_id: str
+    consumer: str
+
+    def __post_init__(self) -> None:
+        """入欄位->驗SpaceId->凍結/拋錯"""
+        clean_sid = require_pure_str(self.space_id, "SpaceResetCursorInput.space_id", non_empty=True).strip()
+        clean_cid = require_pure_str(self.consumer, "SpaceResetCursorInput.consumer", non_empty=True).strip()
+        if not clean_sid or not clean_cid:
+            raise ValueError("SpaceResetCursorInput space_id and consumer must be non-empty.")
+        _ = SpaceId.parse(clean_sid)
+        object.__setattr__(self, "space_id", clean_sid)
+        object.__setattr__(self, "consumer", clean_cid)
+
+
+@dataclass(frozen=True, slots=True)
 class SpaceAckCursorInput:
-    """CAS input DTO for advancing a space consumer cursor via core.space.ack_cursor."""
+    """CAS游標DTO；驗單調世代"""
 
     space: str
     consumer: str
@@ -411,6 +554,7 @@ class SpaceAckCursorInput:
     merkle_root: str
 
     def __post_init__(self) -> None:
+        """入六欄->驗SpaceId世代->凍結/拋錯"""
         clean_space = require_pure_str(self.space, "SpaceAckCursorInput.space", non_empty=True).strip()
         if not clean_space:
             raise ValueError("SpaceAckCursorInput.space cannot be blank whitespace")
@@ -432,21 +576,21 @@ class SpaceAckCursorInput:
 
 @dataclass(frozen=True, slots=True)
 class SpaceListInput:
-    """Input DTO for listing compiled logical spaces via core.space.list."""
+    """SDK列空間唯讀DTO"""
 
     owner: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
 class SpaceStatusInput:
-    """Input DTO for querying a logical space SQLite WAL status snapshot via core.space.status."""
+    """SDK空間狀態唯讀DTO"""
 
     space_id: str
 
 
 @dataclass(frozen=True, slots=True)
 class SpaceFilesInput:
-    """Input DTO for enumerating files in a logical space via core.space.files."""
+    """SDK空間檔案唯讀DTO"""
 
     space_id: str
     pattern: Optional[str] = None
@@ -454,7 +598,7 @@ class SpaceFilesInput:
 
 @dataclass(frozen=True, slots=True)
 class SpaceDiffInput:
-    """Input DTO for querying unacknowledged incremental file deltas via core.space.diff."""
+    """SDK空間差異唯讀DTO"""
 
     space_id: str
     consumer: str
@@ -462,7 +606,7 @@ class SpaceDiffInput:
 
 @dataclass(frozen=True, slots=True)
 class SpaceResolveUriInput:
-    """Input DTO for resolving a space-relative SpacePath into a SemanticUri via core.space.resolve_uri."""
+    """SDK轉URI 唯讀DTO"""
 
     space_id: str
     rel_path: str
@@ -470,13 +614,14 @@ class SpaceResolveUriInput:
 
 @dataclass(frozen=True, slots=True)
 class SpaceMatchSpacesInput:
-    """Input DTO for finding all logical SpaceIds matching a target URI or path via core.space.match_spaces."""
+    """SDK配對空間唯讀DTO"""
 
     target: str
 
 
 @dataclass(frozen=True, slots=True)
 class DaemonStartInput:
+    """daemon start 唯讀DTO"""
     console: Annotated[bool, Option(summary="Run daemon supervisor in foreground console mode", group="mode")] = False
     detach: Annotated[bool, Option(short="d", summary="Spawn detached background daemon", group="mode")] = False
     supervisor: Annotated[
@@ -487,21 +632,25 @@ class DaemonStartInput:
 
 @dataclass(frozen=True, slots=True)
 class DaemonStopInput:
+    """daemon stop 唯讀DTO"""
     force: Annotated[bool, Option(short="f", summary="Force immediate shutdown without draining")] = False
 
 
 @dataclass(frozen=True, slots=True)
 class DaemonReloadInput:
+    """daemon reload 唯讀DTO"""
     modules: Annotated[tuple[str, ...], Arg(name="module", summary="Optional module IDs to reload")] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class PackageListInput:
+    """list選項唯讀DTO"""
     remote: Annotated[bool, Option(summary="Also query remote provider index")] = False
 
 
 @dataclass(frozen=True, slots=True)
 class PackageInstallInput:
+    """install規格唯讀DTO"""
     specs: Annotated[tuple[str, ...], Arg(name="spec", summary="Package spec(s) <module[@constraint]>")]
     provider: Annotated[Optional[str], Option(summary="Override package provider URL or path")] = None
     force: Annotated[bool, Option(short="f", summary="Force reinstall even if version matches")] = False
@@ -511,6 +660,7 @@ class PackageInstallInput:
 
 @dataclass(frozen=True, slots=True)
 class PackageUpdateInput:
+    """update選項唯讀DTO"""
     modules: Annotated[tuple[str, ...], Arg(name="module", summary="Optional module ID(s) to update")] = ()
     provider: Annotated[Optional[str], Option(summary="Override package provider URL or path")] = None
     offline: Annotated[bool, Option(summary="Update strictly from local mirror")] = False
@@ -519,6 +669,7 @@ class PackageUpdateInput:
 
 @dataclass(frozen=True, slots=True)
 class PackageRestoreInput:
+    """restore選項唯讀DTO"""
     provider: Annotated[Optional[str], Option(summary="Override package provider URL or path")] = None
     force: Annotated[bool, Option(short="f", summary="Force rematerialization of all modules")] = False
     offline: Annotated[bool, Option(summary="Restore strictly from local mirror")] = False
@@ -527,6 +678,7 @@ class PackageRestoreInput:
 
 @dataclass(frozen=True, slots=True)
 class PackageRemoveInput:
+    """remove選項唯讀DTO"""
     modules: Annotated[tuple[str, ...], Arg(name="module", summary="Target module ID(s)")]
     clean: Annotated[bool, Option(summary="Also clear cache:// and storage.local://")] = False
     force: Annotated[bool, Option(short="f", summary="Force removal despite reverse dependencies")] = False
@@ -534,33 +686,39 @@ class PackageRemoveInput:
 
 @dataclass(frozen=True, slots=True)
 class PackagePurgeInput:
+    """purge高危唯讀DTO"""
     modules: Annotated[tuple[str, ...], Arg(name="module", summary="Target module ID(s) to permanently purge")]
     force: Annotated[bool, Option(short="f", summary="Force purge despite reverse dependencies")] = False
 
 
 @dataclass(frozen=True, slots=True)
 class PackageRollbackInput:
+    """rollback快照唯讀DTO"""
     snapshot_id: Annotated[Optional[str], Arg(name="snapshot-id", summary="Optional snapshot ID (defaults to latest)")] = None
 
 
 @dataclass(frozen=True, slots=True)
 class ConfigModuleOptInput:
+    """選配模組查詢唯讀DTO"""
     module: Annotated[Optional[str], Arg(name="module", summary="Optional target module ID")] = None
 
 
 @dataclass(frozen=True, slots=True)
 class ConfigGetInput:
+    """config get 唯讀DTO"""
     module: Annotated[str, Arg(name="module", summary="Target module ID")]
     key: Annotated[str, Arg(name="key", summary="Dotted configuration key")]
 
 
 @dataclass(frozen=True, slots=True)
 class ConfigInspectInput:
+    """config inspect 唯讀DTO"""
     module: Annotated[str, Arg(name="module", summary="Target module ID")]
 
 
 @dataclass(frozen=True, slots=True)
 class ConfigSetInput:
+    """config set 唯讀DTO"""
     module: Annotated[str, Arg(name="module", summary="Target module ID")]
     key: Annotated[str, Arg(name="key", summary="Dotted configuration key")]
     value: Annotated[str, Arg(name="value", summary="JSON value or string literal")]
@@ -569,6 +727,7 @@ class ConfigSetInput:
 
 @dataclass(frozen=True, slots=True)
 class ConfigUnsetInput:
+    """config unset 唯讀DTO"""
     module: Annotated[str, Arg(name="module", summary="Target module ID")]
     key: Annotated[str, Arg(name="key", summary="Dotted configuration key")]
     local: Annotated[bool, Option(summary="Remove from machine-local .config.local/ layer")] = False
@@ -576,110 +735,130 @@ class ConfigUnsetInput:
 
 @dataclass(frozen=True, slots=True)
 class ContributesCheckInput:
+    """contributes check 唯讀DTO"""
     strict: Annotated[bool, Option(summary="Treat validation issues as strict errors")] = True
 
 
 @dataclass(frozen=True, slots=True)
 class ContributesInspectInput:
+    """contributes inspect 唯讀DTO"""
     module: Annotated[str, Arg(name="module", summary="Target module ID")]
     provenance: Annotated[bool, Option(summary="Include field-level ProvenanceGraph")] = False
 
 
 @dataclass(frozen=True, slots=True)
 class UriResolveInput:
+    """uri resolve 唯讀DTO"""
     uri: Annotated[str, Arg(name="uri", summary="Semantic URI to resolve")]
 
 
 @dataclass(frozen=True, slots=True)
 class UriFromPathInput:
+    """uri to-uri 唯讀DTO"""
     path: Annotated[str, Arg(name="path", summary="Physical path to convert to SemanticUri")]
 
 
 @dataclass(frozen=True, slots=True)
 class FileLockPathOptInput:
+    """file-lock選配唯讀DTO"""
     path: Annotated[Optional[str], Arg(name="path", summary="Optional target file path or URI")] = None
 
 
 @dataclass(frozen=True, slots=True)
 class FileLockPathReqInput:
+    """file-lock必填唯讀DTO"""
     path: Annotated[str, Arg(name="path", summary="Target file path or URI")]
 
 
 @dataclass(frozen=True, slots=True)
 class FsSpacesInput:
+    """fs spaces 唯讀DTO"""
     owner: Annotated[Optional[str], Option(summary="Filter spaces by owner module ID")] = None
 
 
 @dataclass(frozen=True, slots=True)
 class FsMatchInput:
+    """fs match 唯讀DTO"""
     space_id: Annotated[str, Arg(name="space-id", summary="Target space (<owner>/<name>)")]
     target: Annotated[str, Arg(name="target", summary="Target physical path or URI")]
 
 
 @dataclass(frozen=True, slots=True)
 class FsLsInput:
+    """fs ls 唯讀DTO"""
     space_id: Annotated[str, Arg(name="space-id", summary="Target space (<owner>/<name>)")]
     pattern: Annotated[Optional[str], Option(summary="Optional glob filter pattern")] = None
 
 
 @dataclass(frozen=True, slots=True)
 class FsHashInput:
+    """fs hash 唯讀DTO"""
     space_id: Annotated[str, Arg(name="space-id", summary="Target space (<owner>/<name>)")]
     rel_path: Annotated[str, Arg(name="rel-path", summary="Relative path inside space")]
 
 
 @dataclass(frozen=True, slots=True)
 class FsSpaceOptInput:
+    """fs status 唯讀DTO"""
     space_id: Annotated[Optional[str], Arg(name="space-id", summary="Optional space (<owner>/<name>)")] = None
 
 
 @dataclass(frozen=True, slots=True)
 class FsDiffInput:
+    """fs diff 唯讀DTO"""
     space_id: Annotated[str, Arg(name="space-id", summary="Target space (<owner>/<name>)")]
     consumer: Annotated[str, Option(summary="Consumer cursor identifier")] = "cli"
 
 
 @dataclass(frozen=True, slots=True)
 class FsScanInput:
+    """fs scan 唯讀DTO"""
     space_id: Annotated[Optional[str], Arg(name="space-id", summary="Optional space (<owner>/<name>)")] = None
     force: Annotated[bool, Option(short="f", summary="Force full content re-hash")] = False
 
 
 @dataclass(frozen=True, slots=True)
 class FsCleanInput:
+    """fs clean 唯讀DTO"""
     space_id: Annotated[Optional[str], Arg(name="space-id", summary="Optional space (<owner>/<name>)")] = None
     consumer: Annotated[Optional[str], Option(summary="Optional consumer cursor to clear")] = None
 
 
 @dataclass(frozen=True, slots=True)
 class EnvCheckInput:
+    """env check 唯讀DTO"""
     module: Annotated[Optional[str], Arg(name="module", summary="Optional module ID to check")] = None
     deep: Annotated[bool, Option(summary="Run subprocess deep import probe")] = False
 
 
 @dataclass(frozen=True, slots=True)
 class EnvRepairInput:
+    """env repair 唯讀DTO"""
     module: Annotated[str, Arg(name="module", summary="Target Tier 1 module ID to repair")]
     offline: Annotated[bool, Option(summary="Repair using cached wheels only")] = False
 
 
 @dataclass(frozen=True, slots=True)
 class EnvGcInput:
+    """env gc 唯讀DTO"""
     all_inactive: Annotated[bool, Option(long_name="all", summary="Purge all inactive environments ignoring grace window")] = False
 
 
 @dataclass(frozen=True, slots=True)
 class WatcherTriggerInput:
+    """髒路徑觸發唯讀DTO"""
     changed_paths: tuple[str, ...] = ()
     startup_catchup: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class ConfigChangedTriggerInput:
+    """組態變更觸發唯讀DTO"""
     changed_paths: tuple[str, ...] = ()
 
 
 def _parse_package_spec_str(raw: str, provider: Optional[str]) -> PackageRequest:
+    """入規格->析版本build->回Request/拋錯"""
     clean = require_pure_str(raw, "package spec", non_empty=True).strip()
     is_build = False
     if "@" in clean:
@@ -710,6 +889,7 @@ def _normalize_cli_provider_override(
     raw_provider: Optional[str],
     caller_cwd: HostPath,
 ) -> Optional[str]:
+    """入k,來源->驗無symlink->回str/拋錯"""
     if raw_provider is None:
         return None
     clean = require_pure_str(raw_provider, "provider").strip()
@@ -729,6 +909,7 @@ def _normalize_cli_provider_override(
 
 
 def _build_validated_raw_cli_local_path(raw: str, caller_cwd: HostPath) -> str:
+    """入路徑,cwd->拒半限定冒號->回str/拋錯"""
     clean = require_pure_str(raw, "path", non_empty=True).strip()
     cand = Path(clean)
     if (cand.drive or cand.anchor) and not cand.is_absolute():
@@ -740,9 +921,13 @@ def _build_validated_raw_cli_local_path(raw: str, caller_cwd: HostPath) -> str:
 
 
 def _resolve_cli_path_or_uri(kernel: SystemKernelPort, raw: str, caller_cwd: HostPath) -> HostPath:
+    """入k,路徑URI->驗無symlink->回HostPath/拋錯"""
     clean = require_pure_str(raw, "path", non_empty=True).strip()
     if "://" in clean:
         uri = SemanticUri.parse(clean)
+        caller_mod = resolve_active_caller_module()
+        if uri.uses_module_placeholder and caller_mod is not None and not is_active_cross_workspace_call():
+            uri = uri.bind_module(caller_mod)
         return kernel.mount_table.resolve_physical(uri)
     raw_abs = _build_validated_raw_cli_local_path(clean, caller_cwd)
     assert_no_symlink_raw_path(raw_abs)
@@ -750,6 +935,7 @@ def _resolve_cli_path_or_uri(kernel: SystemKernelPort, raw: str, caller_cwd: Hos
 
 
 def _decorator_is_on_migrate(dec: ast.expr) -> bool:
+    """入AST節點->判on_migrate->回bool"""
     target = dec.func if isinstance(dec, ast.Call) else dec
     if isinstance(target, ast.Name):
         return target.id == "on_migrate"
@@ -759,13 +945,12 @@ def _decorator_is_on_migrate(dec: ast.expr) -> bool:
 
 
 def _module_declares_on_migrate(kernel: SystemKernelPort, module_id: ModuleId) -> bool:
+    """入k,ModuleId->查索引掃AST->回bool"""
     target_tid = TaskId(f"{module_id.value}.yscb_on_migrate")
-    if any(s.task_id == target_tid for s in kernel.list_route_specs()):
-        return True
     yscb_root = kernel.yscb_root
     mod_dir = try_resolve_contained_subpath(yscb_root, ".modules", module_id.value)
-    if mod_dir is None or is_symlink_or_reparse(str(mod_dir)):
-        return False
+    if mod_dir is None or not os.path.isdir(str(mod_dir)) or is_symlink_or_reparse(str(mod_dir)):
+        return any(s.task_id == target_tid for s in kernel.list_route_specs())
 
     idx_hp = try_resolve_contained_subpath(mod_dir, "tasks.index.json")
     if idx_hp is not None and not is_symlink_or_reparse(str(idx_hp)):
@@ -777,10 +962,10 @@ def _module_declares_on_migrate(kernel: SystemKernelPort, module_id: ModuleId) -
             try:
                 doc = strict_parse_json_object(raw.decode("utf-8"))
                 tasks = doc.get("tasks")
-                if isinstance(tasks, list):
-                    target_tid = f"{module_id.value}.yscb_on_migrate"
-                    return any(isinstance(t, Mapping) and t.get("task_id") == target_tid for t in tasks)
-            except (UnicodeDecodeError, ValueError):
+                if doc.get("schema_version") == 2 and isinstance(tasks, list):
+                    target_tid_str = target_tid.value
+                    return any(isinstance(t, Mapping) and t.get("task_id") == target_tid_str for t in tasks)
+            except (UnicodeDecodeError, ValueError, YscbError):
                 pass
 
     entry_rel = "module_entry.py"
@@ -851,6 +1036,7 @@ def _module_declares_on_migrate(kernel: SystemKernelPort, module_id: ModuleId) -
 
 
 def _capture_core_install_fingerprint(kernel: SystemKernelPort) -> str:
+    """入k->雜湊core版本清單->回SHA256"""
     h = hashlib.sha256()
     try:
         kernel.config_store.reload()
@@ -880,10 +1066,11 @@ def _capture_core_install_fingerprint(kernel: SystemKernelPort) -> str:
 
 
 def _quiesce_online_daemon(kernel: SystemKernelPort) -> tuple[bool, Optional[int]]:
+    """入k->發QUIESCE排空->回元組/拋錯"""
     ep = probe_daemon_endpoint(kernel.cache_dir, kernel.yscb_root)
     if ep is None:
         return (False, None)
-    payload = DataclassCodec.encode_object(DaemonQuiesceControl(lease_sec=60.0, drain_timeout_sec=5.0))
+    payload = DataclassCodec.encode_object(DaemonQuiesceControl(lease_sec=150.0, drain_timeout_sec=5.0))
     reply = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_QUIESCE, payload, timeout_ms=8000)
     if reply is not None and reply.get("ok") is True:
         raw_ep = reply.get("epoch")
@@ -908,6 +1095,7 @@ def _resume_or_handoff_online_daemon(
     *,
     core_mutated: bool,
 ) -> None:
+    """入k,靜默態->發STOP/RESUME->回None"""
     if probe_daemon_endpoint(kernel.cache_dir, kernel.yscb_root) is None:
         return
     if core_mutated:
@@ -926,6 +1114,11 @@ def _resume_or_handoff_online_daemon(
         reply = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_RESUME, res_payload, timeout_ms=5000)
         if reply is None or reply.get("state") == "quiesced":
             kernel.schedule_post_close_daemon_sync(quiesced=True, quiesce_epoch=quiesce_epoch)
+        elif reply.get("reloaded") is False:
+            reload_payload = DataclassCodec.encode_object(DaemonReloadControl(modules=()))
+            rel_rep = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_RELOAD, reload_payload, timeout_ms=5000)
+            if rel_rep is None or rel_rep.get("deferred") is True:
+                kernel.schedule_post_close_daemon_sync(quiesced=False, quiesce_epoch=None)
     else:
         reload_payload = DataclassCodec.encode_object(DaemonReloadControl(modules=()))
         reply = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_RELOAD, reload_payload, timeout_ms=5000)
@@ -940,18 +1133,37 @@ def _run_space_scan_batches(
     space_id: Optional[str],
     force: bool,
 ) -> tuple[SpaceDiffBatch, ...]:
+    """入k,ctx,參數->驗權掃描發事件->回元組"""
+    caller_mod = resolve_active_caller_module()
+    restricted_caller = caller_mod is not None and caller_mod != CORE_MODULE_ID
     changed_spaces: list[str] = []
     batches: list[SpaceDiffBatch] = []
     if space_id is not None:
-        batch = kernel.space_scanner.scan(space_id, force=force, cancel_token=ctx.cancel_token)
+        if restricted_caller:
+            parsed_sid = SpaceId.parse(space_id)
+            if parsed_sid.owner not in (caller_mod.value, "project") or parsed_sid.name in ("gitignore", "readonly"):
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    f"Module '{caller_mod}' is not permitted to scan foreign or reserved space '{parsed_sid}'.",
+                )
+            _ = _require_visible_space_spec(kernel, parsed_sid)
+        raw_batch = kernel.space_scanner.scan(space_id, force=force, cancel_token=ctx.cancel_token)
+        batch = _filter_caller_diff_batch(kernel, raw_batch)
         batches.append(batch)
         if batch.has_changes:
             changed_spaces.append(str(batch.space_id))
     else:
-        for s_spec in kernel.space_registry.list_spaces():
+        all_specs = kernel.space_registry.list_spaces()
+        for s_spec in all_specs:
             if s_spec.space_id.name in ("gitignore", "readonly"):
                 continue
-            b = kernel.space_scanner.scan(s_spec.space_id, force=force, cancel_token=ctx.cancel_token)
+            if restricted_caller and (
+                s_spec.space_id.owner not in (caller_mod.value, "project")
+                or not _is_space_spec_visible_to_caller(s_spec, all_specs=all_specs, kernel=kernel)
+            ):
+                continue
+            raw_b = kernel.space_scanner.scan(s_spec.space_id, force=force, cancel_token=ctx.cancel_token)
+            b = _filter_caller_diff_batch(kernel, raw_b)
             batches.append(b)
             if b.has_changes:
                 changed_spaces.append(str(b.space_id))
@@ -961,6 +1173,7 @@ def _run_space_scan_batches(
 
 
 def _verify_control_plane_mutation_access(action: str) -> None:
+    """入動作->攔跨倉或非core->回None/拋錯"""
     if is_active_cross_workspace_call():
         raise YscbError(
             ErrorCode.ACCESS_DENIED,
@@ -975,6 +1188,7 @@ def _verify_control_plane_mutation_access(action: str) -> None:
 
 
 def _reject_cross_workspace_mutation(action: str) -> None:
+    """入動作->攔跨倉呼叫->回None/拋錯"""
     if is_active_cross_workspace_call():
         raise YscbError(
             ErrorCode.ACCESS_DENIED,
@@ -983,6 +1197,7 @@ def _reject_cross_workspace_mutation(action: str) -> None:
 
 
 def _is_path_inside_module_owned_storage(kernel: SystemKernelPort, hp: HostPath, mod_id: ModuleId) -> bool:
+    """入k,路徑,模組->判自有空間->回bool"""
     for sub in ("storage", ".storage.local", ".cache"):
         own_root = try_resolve_contained_subpath(kernel.yscb_root, sub, mod_id.value)
         if own_root is not None and own_root.path in hp.path.parents:
@@ -991,39 +1206,44 @@ def _is_path_inside_module_owned_storage(kernel: SystemKernelPort, hp: HostPath,
 
 
 def _verify_file_lock_target_access(kernel: SystemKernelPort, hp: HostPath, *, action: str) -> None:
+    """入k,路徑,動作->驗掛載隔離->回None/拋錯"""
+    caller_mod = resolve_active_caller_module()
+    cross_ws = is_active_cross_workspace_call()
+    hide_phys = cross_ws or (caller_mod is not None and caller_mod != CORE_MODULE_ID)
     uri = kernel.mount_table.to_uri(hp)
     if uri is None:
+        shown_unmapped = "<unmapped-target>" if hide_phys else str(hp)
         raise YscbError(
             ErrorCode.ACCESS_DENIED,
-            f"Cannot {action} '{hp}': path is outside workspace managed mounts.",
+            f"Cannot {action} '{shown_unmapped}': path is outside workspace managed mounts.",
         )
-    caller_mod = resolve_active_caller_module()
+    shown_target = str(uri) if hide_phys else str(hp)
     if caller_mod != CORE_MODULE_ID:
-        if action != "inspect" and is_active_cross_workspace_call():
+        if action != "inspect" and cross_ws:
             raise YscbError(
                 ErrorCode.ACCESS_DENIED,
-                f"Cross-workspace caller is not permitted to {action} '{hp}'.",
+                f"Cross-workspace caller is not permitted to {action} '{shown_target}'.",
             )
         strict_kernel_schemes = _KERNEL_ONLY_LOCK_SCHEMES - {"yscb"}
         if uri.scheme in strict_kernel_schemes:
             raise YscbError(
                 ErrorCode.ACCESS_DENIED,
-                f"Cannot {action} '{hp}': scheme '{uri.scheme}://' is reserved for kernel control plane.",
+                f"Cannot {action} '{shown_target}': scheme '{uri.scheme}://' is reserved for kernel control plane.",
             )
-        if caller_mod is None or is_active_cross_workspace_call():
-            if is_active_cross_workspace_call():
+        if caller_mod is None or cross_ws:
+            if cross_ws:
                 if (
                     uri.scheme in {"config", "config.local", "yscb", "yscb.host", "storage", "storage.local", "cache"}
                     or kernel.is_reserved_control_plane_path(hp, owner=None, allow_any_module_storage=False)
                 ):
                     raise YscbError(
                         ErrorCode.ACCESS_DENIED,
-                        f"Cross-workspace caller is not permitted to {action} '{hp}'.",
+                        f"Cross-workspace caller is not permitted to {action} '{shown_target}'.",
                     )
             elif kernel.is_reserved_control_plane_path(hp, owner=None, allow_any_module_storage=True):
                 raise YscbError(
                     ErrorCode.ACCESS_DENIED,
-                    f"Cannot {action} '{hp}': path belongs to reserved workspace control plane.",
+                    f"Cannot {action} '{shown_target}': path belongs to reserved workspace control plane.",
                 )
         else:
             if action != "inspect" and not _is_path_inside_module_owned_storage(kernel, hp, caller_mod):
@@ -1039,7 +1259,7 @@ def _verify_file_lock_target_access(kernel: SystemKernelPort, hp: HostPath, *, a
             ):
                 raise YscbError(
                     ErrorCode.ACCESS_DENIED,
-                    f"Module '{caller_mod}' is not permitted to {action} '{hp}'.",
+                    f"Module '{caller_mod}' is not permitted to {action} '{shown_target}'.",
                 )
 
 
@@ -1049,14 +1269,17 @@ def _execute_package_transaction(
     operation_fn: Callable[[], DeploymentReport],
     *,
     removing_modules: Sequence[ModuleId] = (),
+    pre_removing_resolver: Optional[Callable[[], Sequence[ModuleId]]] = None,
     force_remove: bool = False,
 ) -> DeploymentReport:
+    """入k,ctx,閉包->持交易鎖編排->回Report"""
     with kernel.installer_transaction_lock(ctx.cancel_token):
         return _execute_package_transaction_locked(
             kernel,
             ctx,
             operation_fn,
             removing_modules=removing_modules,
+            pre_removing_resolver=pre_removing_resolver,
             force_remove=force_remove,
         )
 
@@ -1067,8 +1290,11 @@ def _execute_package_transaction_locked(
     operation_fn: Callable[[], DeploymentReport],
     *,
     removing_modules: Sequence[ModuleId] = (),
+    pre_removing_resolver: Optional[Callable[[], Sequence[ModuleId]]] = None,
     force_remove: bool = False,
 ) -> DeploymentReport:
+    # Why: 持交易鎖先令線上 Daemon 靜默排空並於 finally 喚醒，防物化撕裂。
+    """入持鎖k,閉包->靜默部署或回滾->回Report"""
     quiesced, q_epoch = _quiesce_online_daemon(kernel)
     before_core_fp = _capture_core_install_fingerprint(kernel)
     core_mutated = False
@@ -1076,15 +1302,20 @@ def _execute_package_transaction_locked(
         validated_removing: tuple[ModuleId, ...] = ()
         if removing_modules:
             validated_removing = kernel.package_engine.validate_remove_targets(removing_modules, force=force_remove)
-            if validated_removing:
-                ctx.emit_imm(
-                    MODULE_REMOVING_EVENT,
-                    ModuleLifecycleEventPayload(modules=tuple(m.value for m in validated_removing)),
-                    strict=False,
-                )
-                kernel.evict_local_modules_before_remove(validated_removing)
+        elif pre_removing_resolver is not None:
+            resolved_pre = pre_removing_resolver()
+            validated_removing = tuple(dict.fromkeys(m for m in resolved_pre if m != CORE_MODULE_ID))
+        if validated_removing:
+            ctx.emit_imm(
+                MODULE_REMOVING_EVENT,
+                ModuleLifecycleEventPayload(modules=tuple(m.value for m in validated_removing)),
+                strict=False,
+            )
+            kernel.evict_local_modules_before_remove(validated_removing)
 
         with kernel.package_engine.migration_rollback_scope() as rollback_tx:
+            for rm_target in validated_removing:
+                rollback_tx.snapshot_module_storage_local(rm_target)
             try:
                 report = operation_fn()
             except BaseException:
@@ -1123,7 +1354,7 @@ def _execute_package_transaction_locked(
                 finally:
                     rb_core_fp = _capture_core_install_fingerprint(kernel)
                     core_mutated = before_core_fp != rb_core_fp
-                    kernel.ensure_installed_tasks_indices()
+                    kernel.ensure_installed_tasks_indices(tuple(kernel.discover_installed_manifests().keys()))
                     kernel.reload_workspace_metadata()
                     kernel.rebuild_tasks_index_cache()
                     _ = kernel.sync_gitignore_and_readonly()
@@ -1140,6 +1371,9 @@ def _execute_package_transaction_locked(
         active_specs = kernel.collect_active_env_specs()
         _ = kernel.env_gc.collect(active_specs, force_all=False)
 
+        extra_removed = tuple(str(m) for m in report.removed if m not in validated_removing and m != CORE_MODULE_ID)
+        if extra_removed:
+            ctx.emit(MODULE_REMOVING_EVENT, ModuleLifecycleEventPayload(modules=extra_removed))
         touched = tuple(str(m) for m in report.installed.keys())
         if touched:
             ctx.emit(MODULE_INSTALLED_EVENT, ModuleLifecycleEventPayload(modules=touched))
@@ -1155,7 +1389,7 @@ def _execute_package_transaction_locked(
 
 
 class DaemonTaskGroup(TaskGroup):
-    """Built-in daemon lifecycle control tasks."""
+    """Daemon啟停重載無狀態群組"""
 
     @task(
         cli=("daemon", "status"),
@@ -1165,6 +1399,7 @@ class DaemonTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def daemon_status(self, ctx: TaskContext) -> SystemResultView:
+        """入ctx->查STATUS遮敏->回View/拋錯"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         reply = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_STATUS, {}, timeout_ms=2000)
         if reply is None:
@@ -1172,6 +1407,24 @@ class DaemonTaskGroup(TaskGroup):
         if reply.get("ok") is not True:
             err_msg = str(reply.get("message") or reply.get("error") or "CONTROL_STATUS rejected")
             raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, f"Daemon status query failed: {err_msg}")
+        caller_mod = resolve_active_caller_module()
+        if is_active_cross_workspace_call() or (caller_mod is not None and caller_mod != CORE_MODULE_ID):
+            redacted_status: MutableJsonObject = {
+                k: v
+                for k, v in reply.items()
+                if k
+                not in (
+                    "pid",
+                    "port",
+                    "boot_id",
+                    "active_tier1_workers",
+                    "profiler_summary",
+                    "endpoint",
+                    "pipe_name",
+                    "socket_path",
+                )
+            }
+            return SystemResultView("Daemon is online.", {"online": True, "status": redacted_status})
         return SystemResultView("Daemon is online.", {"online": True, "status": reply})
 
     @task(
@@ -1182,6 +1435,7 @@ class DaemonTaskGroup(TaskGroup):
         security=SecurityTier.CONDITIONAL,
     )
     def daemon_start(self, req: DaemonStartInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->驗權啟Daemon->回View"""
         _verify_control_plane_mutation_access("start workspace daemon")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         eff_detach = req.detach or (not req.console and not req.supervisor)
@@ -1203,6 +1457,7 @@ class DaemonTaskGroup(TaskGroup):
         security=SecurityTier.CONDITIONAL,
     )
     def daemon_stop(self, req: DaemonStopInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->發STOP輪詢->回View/拋錯"""
         _verify_control_plane_mutation_access("stop workspace daemon")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         ep_before = probe_daemon_endpoint(kernel.cache_dir, kernel.yscb_root)
@@ -1260,6 +1515,7 @@ class DaemonTaskGroup(TaskGroup):
         security=SecurityTier.CONDITIONAL,
     )
     def daemon_reload(self, req: DaemonReloadInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->發RELOAD->回View/拋錯"""
         _verify_control_plane_mutation_access("reload workspace daemon")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         mods = tuple(ModuleId(m) for m in req.modules)
@@ -1289,7 +1545,7 @@ class DaemonTaskGroup(TaskGroup):
 
 
 class PackageTaskGroup(TaskGroup):
-    """Built-in transactional offline/online package management tasks."""
+    """套件交易安裝清除回滾無狀態群組"""
 
     @task(
         cli="list",
@@ -1299,6 +1555,15 @@ class PackageTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def list_modules(self, req: PackageListInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->列模組遮本機源->回View"""
+        caller_mod = resolve_active_caller_module()
+        cross_ws = is_active_cross_workspace_call()
+        if cross_ws and req.remote:
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                "Cross-workspace caller is not permitted to trigger remote provider probes via 'core.list'.",
+            )
+        mask_local_prov = cross_ws or (caller_mod is not None and caller_mod != CORE_MODULE_ID)
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         host_cfg = kernel.config_store.load_host_config()
         manifests = kernel.discover_installed_manifests()
@@ -1315,12 +1580,15 @@ class PackageTaskGroup(TaskGroup):
             mod_env_spec = group_specs.get(mod_id)
             if mod_env_spec is not None:
                 venv_ready = kernel.env_probe.check_quick(mod_env_spec).quick_ok
+            shown_prov: Optional[str] = rec.provider
+            if mask_local_prov and shown_prov and not shown_prov.strip().lower().startswith(("http://", "https://")):
+                shown_prov = None
             entry_doc: MutableJsonObject = {
                 "module_id": mod_id.value,
                 "version": str(rec.version),
                 "tier": tier,
                 "venv_ready": venv_ready,
-                "provider": rec.provider,
+                "provider": shown_prov,
             }
             if prov_client is not None:
                 try:
@@ -1339,16 +1607,20 @@ class PackageTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def workspace_status(self, ctx: TaskContext) -> SystemResultView:
+        """入ctx->彙整工作區健康脫敏->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         host_cfg = kernel.config_store.load_host_config()
         ep = probe_daemon_endpoint(kernel.cache_dir, kernel.yscb_root)
         envs = kernel.env_pool.list_envs()
         spaces = kernel.space_registry.list_spaces()
+        cross_ws = is_active_cross_workspace_call()
+        caller_mod = resolve_active_caller_module()
+        expose_physical = not cross_ws and (caller_mod is None or caller_mod == CORE_MODULE_ID)
         return SystemResultView(
             "Workspace status:",
             {
-                "host_dir": str(kernel.host_dir),
-                "yscb_root": str(kernel.yscb_root),
+                "host_dir": str(kernel.host_dir) if expose_physical else None,
+                "yscb_root": str(kernel.yscb_root) if expose_physical else None,
                 "daemon_online": ep is not None,
                 "installed_module_count": len(host_cfg.installed_modules),
                 "registered_space_count": len(spaces),
@@ -1364,6 +1636,7 @@ class PackageTaskGroup(TaskGroup):
         security=SecurityTier.CONDITIONAL,
     )
     def reload_workspace(self, ctx: TaskContext) -> SystemResultView:
+        """入ctx->持鎖自鏡像重物化->回View"""
         _verify_control_plane_mutation_access("reload workspace modules")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         report = _execute_package_transaction(
@@ -1383,6 +1656,8 @@ class PackageTaskGroup(TaskGroup):
         security=SecurityTier.GATED,
     )
     def install_packages(self, req: PackageInstallInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->持鎖交易安裝遷移->回View"""
+        _verify_control_plane_mutation_access("install packages")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         norm_prov = _normalize_cli_provider_override(kernel, req.provider, ctx.caller_cwd)
         pkg_reqs = tuple(_parse_package_spec_str(s, norm_prov) for s in req.specs)
@@ -1407,6 +1682,8 @@ class PackageTaskGroup(TaskGroup):
         security=SecurityTier.GATED,
     )
     def update_packages(self, req: PackageUpdateInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->持鎖同主版升級->回View"""
+        _verify_control_plane_mutation_access("update packages")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         target_mods = tuple(ModuleId(m) for m in req.modules)
         report = _execute_package_transaction(
@@ -1430,7 +1707,24 @@ class PackageTaskGroup(TaskGroup):
         security=SecurityTier.GATED,
     )
     def restore_packages(self, req: PackageRestoreInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->推算多餘並還原->回View"""
+        _verify_control_plane_mutation_access("restore packages")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
+
+        def _resolve_restore_pruned() -> Sequence[ModuleId]:
+            try:
+                kernel.config_store.reload()
+                desired_restore = set(kernel.config_store.load_host_config().installed_modules.keys())
+            except YscbError:
+                raise
+            except (OSError, ValueError) as exc:
+                raise YscbError(
+                    ErrorCode.CONFIG_INVALID,
+                    f"Cannot load host configuration before restore: {safe_exception_summary(exc)}",
+                ) from exc
+            cur_disk_mods = set(discover_installed_manifests_map(kernel.yscb_root).keys())
+            return tuple(sorted(cur_disk_mods - desired_restore - {CORE_MODULE_ID}, key=lambda m: m.value))
+
         report = _execute_package_transaction(
             kernel,
             ctx,
@@ -1441,6 +1735,7 @@ class PackageTaskGroup(TaskGroup):
                 offline=req.offline,
                 cancel_token=ctx.cancel_token,
             ),
+            pre_removing_resolver=_resolve_restore_pruned,
         )
         return SystemResultView("Workspace modules restored.", DataclassCodec.encode_object(report))
 
@@ -1455,6 +1750,8 @@ class PackageTaskGroup(TaskGroup):
         security=SecurityTier.GATED,
     )
     def remove_packages(self, req: PackageRemoveInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->持鎖卸載留資料->回View"""
+        _verify_control_plane_mutation_access("remove packages")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         mods = tuple(ModuleId(m) for m in req.modules)
         p_level = PurgeLevel.CLEAN if req.clean else PurgeLevel.NONE
@@ -1477,6 +1774,8 @@ class PackageTaskGroup(TaskGroup):
         security=SecurityTier.CRITICAL,
     )
     def purge_packages(self, req: PackagePurgeInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->持鎖卸載清5空間->回View"""
+        _verify_control_plane_mutation_access("purge packages")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         mods = tuple(ModuleId(m) for m in req.modules)
         report = _execute_package_transaction(
@@ -1498,20 +1797,76 @@ class PackageTaskGroup(TaskGroup):
         security=SecurityTier.CRITICAL,
     )
     def rollback_workspace(self, req: PackageRollbackInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->比對快照交易還原->回View"""
+        _verify_control_plane_mutation_access("rollback workspace")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
+
+        def _resolve_rollback_removed() -> Sequence[ModuleId]:
+            try:
+                snaps = kernel.snapshot_vault.list_snapshots()
+                target_sid = req.snapshot_id if req.snapshot_id is not None else (snaps[0].snapshot_id if snaps else None)
+                if target_sid is None:
+                    return ()
+                snap_cfg_hp = try_resolve_contained_subpath(kernel.yscb_root, ".snapshots", target_sid, "payload", "host", "yscb.config.json")
+                if snap_cfg_hp is None or is_symlink_or_reparse(str(snap_cfg_hp)):
+                    return ()
+                raw_sc = read_nofollow_regular_bytes(str(snap_cfg_hp), max_bytes=MAX_JSON_FILE_BYTES)
+                if raw_sc is None:
+                    return ()
+                sc_doc = strict_parse_json_object(raw_sc.decode("utf-8"))
+                raw_im = sc_doc.get("installed_modules")
+                if not isinstance(raw_im, Mapping):
+                    return ()
+                desired_rb = {ModuleId(str(k)) for k in raw_im.keys() if type(k) is str}
+                cur_all = set(discover_installed_manifests_map(kernel.yscb_root).keys()) | set(
+                    kernel.config_store.load_host_config().installed_modules.keys()
+                )
+                return tuple(sorted(cur_all - desired_rb - {CORE_MODULE_ID}, key=lambda m: m.value))
+            except (OSError, UnicodeDecodeError, ValueError, YscbError):
+                return ()
+
         report = _execute_package_transaction(
             kernel,
             ctx,
             lambda: kernel.package_engine.rollback(req.snapshot_id),
+            pre_removing_resolver=_resolve_rollback_removed,
         )
         return SystemResultView("Workspace rollback completed.", DataclassCodec.encode_object(report))
 
 
 def _reject_nonfinite_json_constant(token: str) -> object:
+    """入符號->拒NaN/Inf->恆拋ValueError"""
     raise ValueError(f"Non-standard JSON constant forbidden: {token}")
 
 
+def _mask_cross_ws_core_config(mid: ModuleId, doc: Mapping[str, JsonValue]) -> MutableJsonObject:
+    """入ModuleId,dict->遮根路徑->回dict"""
+    out = dict(doc)
+    if is_active_cross_workspace_call() and mid == CORE_MODULE_ID:
+        raw_pr = out.get("project_root")
+        if type(raw_pr) is str and raw_pr and Path(raw_pr).is_absolute():
+            out["project_root"] = "[REDACTED]"
+    return out
+
+
+def _sanitize_isolated_path_error(exc: YscbError, target_label: str, *, hide_phys: bool) -> YscbError:
+    """入例外,旗標->脫敏路徑->回YscbError"""
+    if not hide_phys:
+        return exc
+    return YscbError(
+        exc.detail.code,
+        f"Access or path validation failed for '{target_label}'.",
+        remediation=exc.detail.remediation,
+    )
+
+
+_MASKED_MODULE_MOUNT_SCHEMES: Final[frozenset[str]] = frozenset(
+    {"storage.local", "cache", "config", "storage", "module.build", "module.source", "module.release"}
+)
+
+
 def _verify_config_read_access(target_module: Optional[ModuleId]) -> None:
+    """入ModuleId->驗跨倉模組讀權->回None/拋錯"""
     caller_mod = resolve_active_caller_module()
     if is_active_cross_workspace_call():
         if caller_mod != CORE_MODULE_ID and target_module != CORE_MODULE_ID:
@@ -1529,21 +1884,453 @@ def _verify_config_read_access(target_module: Optional[ModuleId]) -> None:
 
 
 def _verify_config_write_access(target_module: Optional[ModuleId], *, action: str) -> None:
+    """入ModuleId->驗組態寫權->回None/拋錯"""
     if is_active_cross_workspace_call():
         raise YscbError(
             ErrorCode.ACCESS_DENIED,
             f"Cross-workspace caller is not permitted to {action} workspace configuration.",
         )
     caller_mod = resolve_active_caller_module()
-    if caller_mod is not None and caller_mod != CORE_MODULE_ID and target_module is not None:
-        if target_module != caller_mod:
+    if caller_mod is not None and caller_mod != CORE_MODULE_ID:
+        if target_module is None or target_module != caller_mod:
             raise YscbError(
                 ErrorCode.ACCESS_DENIED,
-                f"Module '{caller_mod}' is not permitted to {action} configuration for '{target_module}'.",
+                f"Module '{caller_mod}' is not permitted to {action} configuration for '{target_module or '*'}'.",
             )
 
 
+_PRIVATE_INTERNAL_URI_SCHEMES: Final[frozenset[str]] = frozenset(
+    {
+        "config.local",
+        "yscb",
+        "yscb.host",
+        "yscb.venv",
+        "yscb.mirror",
+        "yscb.snapshots",
+        "module",
+        "module.mirror",
+        "snapshot",
+    }
+)
+
+
+def _verify_uri_inspection_access(kernel: SystemKernelPort, uri: Optional[SemanticUri], hp: Optional[HostPath], *, action: str) -> None:
+    """入k,URI,路徑->攔越權查控制面->回None/拋錯"""
+    caller_mod = resolve_active_caller_module()
+    if caller_mod == CORE_MODULE_ID:
+        return
+    if is_active_cross_workspace_call():
+        if uri is not None and uri.scheme in (_PRIVATE_INTERNAL_URI_SCHEMES | {"storage.local", "cache"}):
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"Cross-workspace caller cannot {action} private scheme '{uri.scheme}://'.")
+        if hp is not None and kernel.is_reserved_control_plane_path(hp, owner=None, allow_any_module_storage=False):
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"Cross-workspace caller cannot {action} reserved control-plane path.")
+        return
+    if caller_mod is not None:
+        if uri is not None:
+            if uri.scheme in _PRIVATE_INTERNAL_URI_SCHEMES:
+                raise YscbError(ErrorCode.ACCESS_DENIED, f"Module '{caller_mod}' cannot {action} scheme '{uri.scheme}://'.")
+            if uri.scheme in {"storage.local", "cache"}:
+                first_seg = uri.rel_path.split("/", 1)[0] if uri.rel_path else ""
+                if first_seg not in (caller_mod.value, "@"):
+                    raise YscbError(ErrorCode.ACCESS_DENIED, f"Module '{caller_mod}' cannot {action} foreign '{uri.scheme}://{uri.rel_path}'.")
+        if hp is not None and kernel.is_reserved_control_plane_path(hp, owner=caller_mod.value):
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"Module '{caller_mod}' cannot {action} reserved control-plane path.")
+
+
+def _is_space_file_visible_to_caller(
+    kernel: SystemKernelPort,
+    abs_hp: HostPath,
+    caller_mod: Optional[ModuleId],
+    cross_ws: bool,
+) -> bool:
+    """入k,路徑,身分->判非控制面->回bool"""
+    if caller_mod == CORE_MODULE_ID and not cross_ws:
+        return True
+    if cross_ws:
+        return not kernel.is_reserved_control_plane_path(abs_hp, owner=None, allow_any_module_storage=False)
+    if caller_mod is not None:
+        return not kernel.is_reserved_control_plane_path(abs_hp, owner=caller_mod.value)
+    return True
+
+
+def _filter_caller_space_entries(
+    kernel: SystemKernelPort,
+    space_id_raw: str | SpaceId,
+    entries: Sequence[SpaceFileEntry],
+) -> tuple[list[SpaceFileEntry], bool]:
+    """入k,空間,項目->濾控制面禁外倉->回元組"""
+    caller_mod = resolve_active_caller_module()
+    cross_ws = is_active_cross_workspace_call()
+    if caller_mod == CORE_MODULE_ID and not cross_ws:
+        return (list(entries), False)
+    if caller_mod is None and not cross_ws:
+        return (list(entries), False)
+    sid = space_id_raw if isinstance(space_id_raw, SpaceId) else SpaceId.parse(space_id_raw)
+    visible = [e for e in entries if _is_space_file_visible_to_caller(kernel, e.abs_path, caller_mod, cross_ws)]
+    if len(visible) < len(entries) and sid.owner not in ("core", "project") and (
+        cross_ws or (caller_mod is not None and sid.owner != caller_mod.value)
+    ):
+        raise YscbError(
+            ErrorCode.ACCESS_DENIED,
+            f"Caller is not permitted to enumerate reserved paths inside foreign space '{sid}'.",
+        )
+    return (visible, cross_ws)
+
+
+def _filter_caller_diff_batch(
+    kernel: SystemKernelPort,
+    batch: SpaceDiffBatch,
+) -> SpaceDiffBatch:
+    """入k,批次->驗閉包濾路徑->回批次/拋錯"""
+    caller_mod = resolve_active_caller_module()
+    cross_ws = is_active_cross_workspace_call()
+    if (caller_mod == CORE_MODULE_ID or caller_mod is None) and not cross_ws:
+        return batch
+    sid = batch.space_id
+    is_foreign_mod_space = sid.owner not in ("core", "project") and (
+        cross_ws or (caller_mod is not None and sid.owner != caller_mod.value)
+    )
+    all_specs_map = {s.space_id: s for s in kernel.space_registry.list_spaces()}
+    closure_specs: list[SpaceSpec] = []
+    seen_sids: set[SpaceId] = set()
+    queue_sids: list[SpaceId] = [sid]
+    while queue_sids:
+        cur_sid = queue_sids.pop(0)
+        if cur_sid in seen_sids:
+            continue
+        seen_sids.add(cur_sid)
+        cur_s = all_specs_map.get(cur_sid)
+        if cur_s is None:
+            continue
+        closure_specs.append(cur_s)
+        for comp_raw in cur_s.compose:
+            comp_sid = _resolve_compose_ref_sid(comp_raw, cur_s.space_id.owner)
+            if comp_sid is not None and comp_sid not in seen_sids:
+                queue_sids.append(comp_sid)
+    entry_roots: list[HostPath] = []
+    for cur_spec in closure_specs:
+        spec_owner = cur_spec.space_id.owner
+        cur_foreign = is_foreign_mod_space or (
+            spec_owner not in ("", "core", "project")
+            and (cross_ws or (caller_mod is not None and spec_owner != caller_mod.value))
+        )
+        for ent_raw in cur_spec.entries:
+            ent_uri: Optional[SemanticUri] = None
+            if isinstance(ent_raw, SemanticUri):
+                ent_uri = ent_raw
+            elif isinstance(ent_raw, str) and "://" in ent_raw:
+                try:
+                    ent_uri = SemanticUri.parse(ent_raw)
+                except (ValueError, YscbError):
+                    ent_uri = None
+            if ent_uri is not None:
+                if spec_owner not in ("", "core", "project") and (
+                    ent_uri.rel_path == "@" or ent_uri.rel_path.startswith("@/")
+                ):
+                    try:
+                        ent_uri = ent_uri.bind_module(ModuleId(spec_owner))
+                    except ValueError:
+                        pass
+                if cur_foreign:
+                    if cross_ws and ent_uri.scheme in (_PRIVATE_INTERNAL_URI_SCHEMES | {"storage", "storage.local", "cache", "config"}):
+                        raise YscbError(
+                            ErrorCode.ACCESS_DENIED,
+                            f"Caller is not permitted to enumerate reserved paths inside foreign space '{sid}'.",
+                        )
+                    if caller_mod is not None:
+                        first_seg = ent_uri.rel_path.split("/", 1)[0] if ent_uri.rel_path else ""
+                        if ent_uri.scheme in (_PRIVATE_INTERNAL_URI_SCHEMES | {"config"}) or (
+                            ent_uri.scheme in {"storage.local", "cache"} and first_seg != caller_mod.value
+                        ):
+                            raise YscbError(
+                                ErrorCode.ACCESS_DENIED,
+                                f"Caller is not permitted to enumerate reserved paths inside foreign space '{sid}'.",
+                            )
+                try:
+                    phys_root = kernel.mount_table.resolve_physical(ent_uri)
+                except YscbError:
+                    phys_root = None
+                if phys_root is not None:
+                    if cur_foreign and not _is_space_file_visible_to_caller(kernel, phys_root, caller_mod, cross_ws):
+                        raise YscbError(
+                            ErrorCode.ACCESS_DENIED,
+                            f"Caller is not permitted to enumerate reserved paths inside foreign space '{sid}'.",
+                        )
+                    entry_roots.append(phys_root)
+
+    try:
+        live_entries = list(kernel.space_registry.iter_files(sid))
+    except YscbError:
+        live_entries = []
+    if live_entries:
+        _, _ = _filter_caller_space_entries(kernel, sid, live_entries)
+    live_abs_by_rel = {fe.rel_path: fe.abs_path for fe in live_entries}
+
+    def _is_rel_visible(rel_sp: SpacePath) -> bool:
+        live_hp = live_abs_by_rel.get(rel_sp)
+        if live_hp is not None:
+            return _is_space_file_visible_to_caller(kernel, live_hp, caller_mod, cross_ws)
+        parts = tuple(p for p in rel_sp.value.split("/") if p)
+        cand_roots = (*entry_roots, kernel.host_dir, kernel.yscb_root)
+        for base_hp in cand_roots:
+            cand_hp = try_resolve_contained_subpath(base_hp, *parts) if parts else base_hp
+            if cand_hp is not None and not _is_space_file_visible_to_caller(kernel, cand_hp, caller_mod, cross_ws):
+                return False
+        return True
+
+    def _filter_seq(seq: Sequence[SpacePath]) -> tuple[SpacePath, ...]:
+        kept: list[SpacePath] = []
+        for sp in seq:
+            if _is_rel_visible(sp):
+                kept.append(sp)
+            elif is_foreign_mod_space:
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    f"Caller is not permitted to enumerate reserved paths inside foreign space '{sid}'.",
+                )
+        return tuple(kept)
+
+    return replace(
+        batch,
+        added=_filter_seq(batch.added),
+        modified=_filter_seq(batch.modified),
+        deleted=_filter_seq(batch.deleted),
+    )
+
+
+def _resolve_compose_ref_sid(raw_comp: str, cur_owner: str) -> Optional[SpaceId]:
+    """入字串,owner->展相對名->回選配SpaceId"""
+    cleaned = raw_comp.strip()
+    if not cleaned:
+        return None
+    body = cleaned[1:].strip() if cleaned.startswith("!") else cleaned
+    if not body:
+        return None
+    if body.startswith(("@.", "@/")):
+        if not cur_owner:
+            return None
+        body = f"{cur_owner}/{body[2:]}"
+    elif "/" not in body:
+        body = f"/{body}"
+    try:
+        return SpaceId.parse(body)
+    except ValueError:
+        return None
+
+
+def _spec_has_private_foreign_entries(
+    spec: SpaceSpec,
+    caller_mod: Optional[ModuleId],
+    cross_ws: bool,
+    *,
+    kernel: Optional[SystemKernelPort] = None,
+) -> bool:
+    """入SpaceSpec,身分->查越權入口->回bool"""
+    hidden_schemes = _PRIVATE_INTERNAL_URI_SCHEMES | {"config", "config.local"}
+    if cross_ws:
+        hidden_schemes = hidden_schemes | {"storage", "storage.local", "cache"}
+    spec_owner = spec.space_id.owner
+    for ent in spec.entries:
+        eff_ent = ent
+        if spec_owner not in ("", "core", "project") and (ent.rel_path == "@" or ent.rel_path.startswith("@/")):
+            try:
+                eff_ent = ent.bind_module(ModuleId(spec_owner))
+            except ValueError:
+                eff_ent = ent
+        check_uris = [eff_ent]
+        if kernel is not None:
+            try:
+                term_u = kernel.kernel_vfs.resolve_terminal_uri(eff_ent)
+            except YscbError:
+                term_u = eff_ent
+            if term_u != eff_ent:
+                check_uris.append(term_u)
+        for cand_u in check_uris:
+            if cand_u.scheme in hidden_schemes:
+                return True
+            if caller_mod is not None and not cross_ws and cand_u.scheme in ("storage.local", "cache"):
+                first_seg = cand_u.rel_path.split("/", 1)[0] if cand_u.rel_path else ""
+                if first_seg != caller_mod.value:
+                    return True
+        if kernel is not None:
+            try:
+                phys_hp = kernel.mount_table.resolve_physical(eff_ent)
+            except YscbError:
+                phys_hp = None
+            if phys_hp is not None:
+                p_obj = phys_hp.path
+                yr_obj = kernel.yscb_root.path
+                if (p_obj == yr_obj or yr_obj in p_obj.parents) and not _is_space_file_visible_to_caller(
+                    kernel, phys_hp, caller_mod, cross_ws
+                ):
+                    return True
+    return False
+
+
+def _is_space_spec_visible_to_caller(
+    spec: SpaceSpec,
+    *,
+    all_specs: Optional[Sequence[SpaceSpec]] = None,
+    kernel: Optional[SystemKernelPort] = None,
+) -> bool:
+    """入SpaceSpec,全集->BFS驗可見->回bool"""
+    caller_mod = resolve_active_caller_module()
+    cross_ws = is_active_cross_workspace_call()
+    if (caller_mod is None or caller_mod == CORE_MODULE_ID) and not cross_ws:
+        return True
+    source_specs = (
+        all_specs
+        if all_specs is not None
+        else (kernel.space_registry.list_spaces() if kernel is not None else (spec,))
+    )
+    specs_by_id = {s.space_id: s for s in source_specs}
+    specs_by_id.setdefault(spec.space_id, spec)
+    visited: set[SpaceId] = set()
+    queue: list[SpaceSpec] = [spec]
+    while queue:
+        cur_spec = queue.pop(0)
+        cur_sid = cur_spec.space_id
+        if cur_sid in visited:
+            continue
+        visited.add(cur_sid)
+        if cur_sid.owner == "" or cur_sid.name in ("gitignore", "readonly"):
+            return False
+        if cross_ws and cur_sid.owner not in ("core", "project"):
+            return False
+        if _spec_has_private_foreign_entries(cur_spec, caller_mod, cross_ws, kernel=kernel):
+            return False
+        for raw_comp in cur_spec.compose:
+            comp_sid = _resolve_compose_ref_sid(raw_comp, cur_sid.owner)
+            if comp_sid is None:
+                return False
+            comp_spec = specs_by_id.get(comp_sid)
+            if comp_spec is None:
+                return False
+            if comp_sid not in visited:
+                queue.append(comp_spec)
+    return True
+
+
+def _require_visible_space_spec(kernel: SystemKernelPort, raw_space_id: str | SpaceId) -> SpaceSpec:
+    """入k,ID->查空間驗可見->回SpaceSpec/拋錯"""
+    sid = raw_space_id if isinstance(raw_space_id, SpaceId) else SpaceId.parse(raw_space_id)
+    all_specs = kernel.space_registry.list_spaces()
+    matched = next((s for s in all_specs if s.space_id == sid), None)
+    if matched is None:
+        raise YscbError(ErrorCode.SPACE_NOT_FOUND, f"Logical space '{sid}' is not registered.")
+    if not _is_space_spec_visible_to_caller(matched, all_specs=all_specs, kernel=kernel):
+        raise YscbError(
+            ErrorCode.ACCESS_DENIED,
+            f"Caller is not permitted to access foreign or reserved space '{sid}'.",
+        )
+    return matched
+
+
+def _is_caller_owned_cursor_name(owner: str, consumer: str) -> bool:
+    """入owner,consumer->驗前綴歸屬->回bool"""
+    return (
+        consumer == owner
+        or consumer.startswith(f"{owner}:")
+        or consumer.startswith(f"{owner}/")
+        or consumer.startswith(f"{owner}.")
+    )
+
+
+def _verify_space_cursor_read_access(consumer: str) -> None:
+    """入consumer->禁跨倉驗前綴->回None/拋錯"""
+    clean_cons = require_pure_str(consumer, "consumer", non_empty=True)
+    caller_mod = resolve_active_caller_module()
+    cross_ws = is_active_cross_workspace_call()
+    if (caller_mod is None or caller_mod == CORE_MODULE_ID) and not cross_ws:
+        return
+    if cross_ws:
+        raise YscbError(
+            ErrorCode.ACCESS_DENIED,
+            "Cross-workspace caller is not permitted to inspect consumer cursors.",
+        )
+    if caller_mod is not None and not _is_caller_owned_cursor_name(caller_mod.value, clean_cons):
+        raise YscbError(
+            ErrorCode.ACCESS_DENIED,
+            f"Module '{caller_mod}' is not permitted to inspect cursor '{clean_cons}'.",
+        )
+
+
+def _scrub_space_spec_for_caller(spec: SpaceSpec) -> SpaceSpec:
+    """入SpaceSpec->剔越權入口->回SpaceSpec"""
+    caller_mod = resolve_active_caller_module()
+    cross_ws = is_active_cross_workspace_call()
+    if (caller_mod is None or caller_mod == CORE_MODULE_ID) and not cross_ws:
+        return spec
+    hidden_schemes = _PRIVATE_INTERNAL_URI_SCHEMES | {"config", "config.local"}
+    if cross_ws:
+        hidden_schemes = hidden_schemes | {"storage", "storage.local", "cache"}
+    spec_owner = spec.space_id.owner
+    kept_entries: list[SemanticUri] = []
+    for ent in spec.entries:
+        eff_ent = ent
+        if spec_owner not in ("", "core", "project") and (ent.rel_path == "@" or ent.rel_path.startswith("@/")):
+            try:
+                eff_ent = ent.bind_module(ModuleId(spec_owner))
+            except ValueError:
+                eff_ent = ent
+        if eff_ent.scheme in hidden_schemes:
+            continue
+        if caller_mod is not None and not cross_ws and eff_ent.scheme in ("storage.local", "cache"):
+            first_seg = eff_ent.rel_path.split("/", 1)[0] if eff_ent.rel_path else ""
+            if first_seg != caller_mod.value:
+                continue
+        kept_entries.append(ent)
+    if len(kept_entries) == len(spec.entries):
+        return spec
+    return replace(spec, entries=tuple(kept_entries))
+
+
+def _filter_visible_space_specs_for_caller(
+    specs: Sequence[SpaceSpec],
+    *,
+    all_specs: Optional[Sequence[SpaceSpec]] = None,
+    kernel: Optional[SystemKernelPort] = None,
+) -> list[SpaceSpec]:
+    """入空間集->篩可見並淨化->回清單"""
+    eff_all = all_specs if all_specs is not None else (kernel.space_registry.list_spaces() if kernel is not None else specs)
+    return [
+        _scrub_space_spec_for_caller(s)
+        for s in specs
+        if _is_space_spec_visible_to_caller(s, all_specs=eff_all, kernel=kernel)
+    ]
+
+
+def _scrub_space_status_for_caller(st: SpaceStatusSnapshot) -> SpaceStatusSnapshot:
+    """入快照->脫敏非自有游標->回快照"""
+    caller_mod = resolve_active_caller_module()
+    cross_ws = is_active_cross_workspace_call()
+    if (caller_mod is None or caller_mod == CORE_MODULE_ID) and not cross_ws:
+        return st
+    if cross_ws:
+        return replace(st, cursors=())
+    if caller_mod is not None:
+        own = caller_mod.value
+        kept_cur = tuple(c for c in st.cursors if _is_caller_owned_cursor_name(own, c.consumer_id))
+        if len(kept_cur) != len(st.cursors):
+            return replace(st, cursors=kept_cur)
+    return st
+
+
+def _resolve_visible_space_status(kernel: SystemKernelPort, raw_space_id: str | SpaceId) -> SpaceStatusSnapshot:
+    """入k,ID->驗可見讀淨化快照->回快照/拋錯"""
+    sid = raw_space_id if isinstance(raw_space_id, SpaceId) else SpaceId.parse(raw_space_id)
+    all_specs = kernel.space_registry.list_spaces()
+    matched = next((s for s in all_specs if s.space_id == sid), None)
+    if matched is not None and not _is_space_spec_visible_to_caller(matched, all_specs=all_specs, kernel=kernel):
+        raise YscbError(
+            ErrorCode.ACCESS_DENIED,
+            f"Caller is not permitted to inspect status for foreign or reserved space '{sid}'.",
+        )
+    return _scrub_space_status_for_caller(kernel.space_scanner.status(sid))
+
+
 def _verify_fs_clean_access(req: FsCleanInput) -> None:
+    """入req->禁跨倉限清自有空間->回None/拋錯"""
     if is_active_cross_workspace_call():
         raise YscbError(
             ErrorCode.ACCESS_DENIED,
@@ -1557,50 +2344,73 @@ def _verify_fs_clean_access(req: FsCleanInput) -> None:
                 f"Module '{caller_mod}' cannot clean all workspace spaces; specify an owned space_id.",
             )
         sp_id = SpaceId.parse(req.space_id)
-        if sp_id.owner != caller_mod.value or (req.consumer is not None and req.consumer != caller_mod.value):
+        if sp_id.owner != caller_mod.value:
             raise YscbError(
                 ErrorCode.ACCESS_DENIED,
                 f"Module '{caller_mod}' is not permitted to clean space '{sp_id}'.",
             )
+        if req.consumer is not None:
+            _verify_space_cursor_owner_access(req.consumer, action="clean")
 
 
-def _verify_fs_ack_cursor_access(req: SpaceAckCursorInput) -> None:
-    _reject_cross_workspace_mutation("acknowledge space consumer cursor")
+def _verify_space_cursor_owner_access(consumer: str, *, action: str) -> None:
+    """入consumer,動作->驗游標權->回None/拋錯"""
+    _reject_cross_workspace_mutation(f"{action} space consumer cursor")
     caller_mod = resolve_active_caller_module()
     if caller_mod is not None and caller_mod != CORE_MODULE_ID:
-        own = caller_mod.value
-        consumer = req.consumer
-        if not (
-            consumer == own
-            or consumer.startswith(f"{own}:")
-            or consumer.startswith(f"{own}/")
-            or consumer.startswith(f"{own}.")
-        ):
+        if not _is_caller_owned_cursor_name(caller_mod.value, consumer):
             raise YscbError(
                 ErrorCode.ACCESS_DENIED,
-                f"Module '{caller_mod}' is not permitted to acknowledge cursor '{consumer}'.",
+                f"Module '{caller_mod}' is not permitted to {action} cursor '{consumer}'.",
             )
 
 
+def _resolve_module_config_schema(kernel: SystemKernelPort, mid: ModuleId) -> Optional[JsonObject]:
+    """入k,ModuleId->O_NOFOLLOW讀Schema->回dict"""
+    schema_hp = try_resolve_contained_subpath(kernel.yscb_root, ".modules", mid.value, "config.schema.json")
+    if schema_hp is not None and not is_symlink_or_reparse(str(schema_hp)):
+        try:
+            raw_b = read_nofollow_regular_bytes(str(schema_hp), max_bytes=MAX_JSON_FILE_BYTES)
+        except OSError:
+            raw_b = None
+        if raw_b is not None:
+            try:
+                return strict_parse_json_object(raw_b.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                pass
+    schema_cls = kernel.resolve_module_config_type(mid)
+    if schema_cls is not None:
+        try:
+            return SchemaExporter.export(schema_cls, title=f"{mid.value}Config")
+        except (ValueError, TypeError, YscbError):
+            return None
+    return None
+
+
 def _lookup_dotted_config_value(doc: JsonObject, dotted_key: str) -> JsonValue:
+    """入dict,鍵->查巢狀或平鋪鍵->回值/拋錯"""
     clean = require_pure_str(dotted_key, "config key", non_empty=True).strip()
     parts = clean.split(".")
     if any(not p for p in parts):
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid dotted configuration key: {dotted_key!r}")
-    if dotted_key in doc:
-        return doc[dotted_key]
-    if clean in doc:
-        return doc[clean]
     cur: JsonValue = doc
+    nested_found = True
     for seg in parts:
         if not isinstance(cur, Mapping) or seg not in cur:
-            return None
+            nested_found = False
+            break
         cur = cur[seg]
-    return cur
+    if nested_found:
+        return cur
+    if clean in doc:
+        return doc[clean]
+    if dotted_key in doc:
+        return doc[dotted_key]
+    return None
 
 
 class ConfigContributesTaskGroup(TaskGroup):
-    """Built-in 2x2 configuration matrix and Contributes 2.0 introspection tasks."""
+    """2x2組態與擴充群組，寫持鎖"""
 
     @task(
         cli=("config", "list"),
@@ -1610,20 +2420,27 @@ class ConfigContributesTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def config_list(self, req: ConfigModuleOptInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->驗權遮罩列組態->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         if req.module is not None:
             mid = ModuleId(req.module)
             _verify_config_read_access(mid)
-            redacted = kernel.config_store.get_module_redacted_dict(
-                mid, schema_cls=kernel.resolve_module_config_type(mid),
+            redacted = _mask_cross_ws_core_config(
+                mid,
+                kernel.config_store.get_module_redacted_dict(
+                    mid, schema_cls=kernel.resolve_module_config_type(mid),
+                ),
             )
             return SystemResultView(f"Config for '{mid}':", {mid.value: redacted})
         _verify_config_read_access(None)
         host_cfg = kernel.config_store.load_host_config()
         merged_all: MutableJsonObject = {}
         for mid in sorted(host_cfg.installed_modules.keys(), key=lambda m: m.value):
-            merged_all[mid.value] = kernel.config_store.get_module_redacted_dict(
-                mid, schema_cls=kernel.resolve_module_config_type(mid),
+            merged_all[mid.value] = _mask_cross_ws_core_config(
+                mid,
+                kernel.config_store.get_module_redacted_dict(
+                    mid, schema_cls=kernel.resolve_module_config_type(mid),
+                ),
             )
         return SystemResultView("Workspace module configurations:", merged_all)
 
@@ -1635,11 +2452,15 @@ class ConfigContributesTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def config_get(self, req: ConfigGetInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->驗權讀點號鍵->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         mid = ModuleId(req.module)
         _verify_config_read_access(mid)
-        redacted = kernel.config_store.get_module_redacted_dict(
-            mid, schema_cls=kernel.resolve_module_config_type(mid),
+        redacted = _mask_cross_ws_core_config(
+            mid,
+            kernel.config_store.get_module_redacted_dict(
+                mid, schema_cls=kernel.resolve_module_config_type(mid),
+            ),
         )
         val = _lookup_dotted_config_value(redacted, req.key)
         return SystemResultView(f"{mid}.{req.key} = {json.dumps(val, ensure_ascii=False)}", {"value": val})
@@ -1652,28 +2473,67 @@ class ConfigContributesTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def config_inspect(self, req: ConfigInspectInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->輸出組態與Schema->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         mid = ModuleId(req.module)
         _verify_config_read_access(mid)
-        merged = kernel.config_store.get_module_redacted_dict(
-            mid, schema_cls=kernel.resolve_module_config_type(mid),
+        merged = _mask_cross_ws_core_config(
+            mid,
+            kernel.config_store.get_module_redacted_dict(
+                mid, schema_cls=kernel.resolve_module_config_type(mid),
+            ),
         )
-        schema_doc: Optional[JsonObject] = None
-        schema_hp = try_resolve_contained_subpath(kernel.yscb_root, ".modules", mid.value, "config.schema.json")
-        if schema_hp is not None and not is_symlink_or_reparse(str(schema_hp)):
-            try:
-                raw_b = read_nofollow_regular_bytes(str(schema_hp), max_bytes=MAX_JSON_FILE_BYTES)
-            except OSError:
-                raw_b = None
-            if raw_b is not None:
-                try:
-                    schema_doc = strict_parse_json_object(raw_b.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError):
-                    schema_doc = None
+        schema_doc = _resolve_module_config_schema(kernel, mid)
         return SystemResultView(
             f"Configuration inspection for '{mid}':",
             {"module": mid.value, "effective": merged, "schema": schema_doc},
         )
+
+    @task(
+        cli=("schema", "inspect"),
+        name="core.schema.inspect",
+        summary="Inspect public configuration and extension-point JSON Schemas without exposing effective values",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+    )
+    def schema_inspect(self, req: ConfigModuleOptInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->彙整公開Schema->回View"""
+        kernel = _resolve_bound_kernel(self, ctx.workspace_root)
+        target = ModuleId(req.module) if req.module is not None else None
+        ext_bundles = kernel.contributes_aggregator.list_extension_points(target)
+        if target is not None:
+            cfg_sc = _resolve_module_config_schema(kernel, target)
+            ctb_bundle = ext_bundles.get(target)
+            ctb_sc = ctb_bundle.points_schema if ctb_bundle is not None else None
+            entry_single: JsonObject = {"config_schema": cfg_sc, "contributes_schema": ctb_sc}
+            return SystemResultView(
+                f"Public schemas for '{target}':",
+                {
+                    "module": target.value,
+                    "config_schema": cfg_sc,
+                    "contributes_schema": ctb_sc,
+                    "modules": {target.value: entry_single},
+                },
+            )
+        known_mods: set[ModuleId] = {
+            CORE_MODULE_ID,
+            *ext_bundles.keys(),
+            *kernel.discover_installed_manifests().keys(),
+            *(rt.task_id.module_id for rt in kernel.list_route_specs()),
+        }
+        try:
+            known_mods.update(kernel.config_store.load_host_config().installed_modules.keys())
+        except (OSError, ValueError, YscbError):
+            pass
+        modules_out: MutableJsonObject = {}
+        for m_item in sorted(known_mods, key=lambda m: m.value):
+            c_sc = _resolve_module_config_schema(kernel, m_item)
+            b_item = ext_bundles.get(m_item)
+            modules_out[m_item.value] = {
+                "config_schema": c_sc,
+                "contributes_schema": b_item.points_schema if b_item is not None else None,
+            }
+        return SystemResultView("Workspace public module schemas:", {"modules": modules_out})
 
     @task(
         cli=("config", "set"),
@@ -1684,6 +2544,7 @@ class ConfigContributesTaskGroup(TaskGroup):
         lock=_SPACE_MUTATION_LOCK,
     )
     def config_set(self, req: ConfigSetInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->持鎖驗Schema寫入->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         mid = ModuleId(req.module)
         _verify_config_write_access(mid, action="modify")
@@ -1709,6 +2570,7 @@ class ConfigContributesTaskGroup(TaskGroup):
         lock=_SPACE_MUTATION_LOCK,
     )
     def config_unset(self, req: ConfigUnsetInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->持鎖刪鍵發事件->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         mid = ModuleId(req.module)
         _verify_config_write_access(mid, action="unset")
@@ -1731,6 +2593,7 @@ class ConfigContributesTaskGroup(TaskGroup):
         lock=_SPACE_MUTATION_LOCK,
     )
     def config_reload(self, ctx: TaskContext) -> SystemResultView:
+        """入ctx->持鎖重載同步發事件->回View"""
         _verify_config_write_access(None, action="reload")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         kernel.reload_config_only(())
@@ -1746,6 +2609,7 @@ class ConfigContributesTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def contributes_list(self, req: ConfigModuleOptInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->列擴充點名->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         target = ModuleId(req.module) if req.module is not None else None
         bundles = kernel.contributes_aggregator.list_extension_points(target)
@@ -1764,6 +2628,14 @@ class ConfigContributesTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def contributes_check(self, req: ContributesCheckInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->限core驗擴充貢獻->回View"""
+        caller_mod = resolve_active_caller_module()
+        cross_ws = is_active_cross_workspace_call()
+        if cross_ws or (caller_mod is not None and caller_mod != CORE_MODULE_ID):
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                "Caller is not permitted to run workspace-wide contributes validation.",
+            )
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         reports = kernel.contributes_aggregator.validate_all(strict=req.strict)
         all_ok = all(r.ok for r in reports)
@@ -1782,8 +2654,16 @@ class ConfigContributesTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def contributes_inspect(self, req: ContributesInspectInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->驗權輸出聚合溯源->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         mid = ModuleId(req.module)
+        caller_mod = resolve_active_caller_module()
+        cross_ws = is_active_cross_workspace_call()
+        if cross_ws or (caller_mod is not None and caller_mod != CORE_MODULE_ID and mid != caller_mod):
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                f"Caller is not permitted to inspect contributes metadata for '{mid}'.",
+            )
         agg = kernel.contributes_aggregator.aggregate(mid, strict=False)
         res: MutableJsonObject = {
             "target_module": mid.value,
@@ -1795,7 +2675,7 @@ class ConfigContributesTaskGroup(TaskGroup):
 
 
 class VfsReadonlyTaskGroup(TaskGroup):
-    """Built-in semantic URI routing and dual-layer readonly file-lock tasks."""
+    """URI與唯讀鎖群組，寫持鎖"""
 
     @task(
         cli=("uri", "list"),
@@ -1805,16 +2685,32 @@ class VfsReadonlyTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def uri_list(self, ctx: TaskContext) -> SystemResultView:
+        """入ctx->列可見URI遮路徑->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
-        rules = [
-            {
-                "scheme": r.scheme,
-                "target_path": str(r.target_path) if r.target_path is not None else None,
-                "target_uri": str(r.target_uri) if r.target_uri is not None else None,
-                "description": r.description,
-            }
-            for r in kernel.mount_table.list_rules()
-        ]
+        caller_mod = resolve_active_caller_module()
+        cross_ws = is_active_cross_workspace_call()
+        private_schemes = set(_PRIVATE_INTERNAL_URI_SCHEMES)
+        if cross_ws:
+            private_schemes = private_schemes | {"storage.local", "cache"}
+        enforce_filter = cross_ws or caller_mod != CORE_MODULE_ID
+        rules: list[JsonValue] = []
+        for r in kernel.mount_table.list_rules():
+            if enforce_filter and r.scheme in private_schemes:
+                continue
+            prov_caps = kernel.mount_table.get_provider(r.scheme).base_capabilities
+            expose_phys = (
+                VfsCapabilities.PHYSICAL_PATH in prov_caps
+                and not (caller_mod is not None and caller_mod != CORE_MODULE_ID and r.scheme in _MASKED_MODULE_MOUNT_SCHEMES)
+                and not cross_ws
+            )
+            rules.append(
+                {
+                    "scheme": r.scheme,
+                    "target_path": str(r.target_path) if (expose_phys and r.target_path is not None) else None,
+                    "target_uri": str(r.target_uri) if r.target_uri is not None else None,
+                    "description": r.description,
+                }
+            )
         return SystemResultView(f"Mounted URI schemes ({len(rules)}):", {"schemes": rules})
 
     @task(
@@ -1825,9 +2721,29 @@ class VfsReadonlyTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def uri_resolve(self, req: UriResolveInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->驗權解析路徑->回View/拋錯"""
+        if is_active_cross_workspace_call():
+            raise YscbError(ErrorCode.ACCESS_DENIED, "Cross-workspace caller cannot resolve physical host paths.")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         uri = SemanticUri.parse(req.uri)
-        resolved = kernel.mount_table.resolve_physical(uri)
+        caller_mod = resolve_active_caller_module()
+        if uri.uses_module_placeholder:
+            if caller_mod is None:
+                raise YscbError(ErrorCode.ACCESS_DENIED, f"Unbound module placeholder '@/' in URI: {uri}")
+            uri = uri.bind_module(caller_mod)
+        _verify_uri_inspection_access(kernel, uri, None, action="resolve")
+        eff_caps = kernel.mount_table.get_provider(uri.scheme).get_capabilities(uri)
+        if VfsCapabilities.PHYSICAL_PATH not in eff_caps:
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                f"Scheme '{uri.scheme}://' does not expose physical host paths.",
+            )
+        hide_phys = caller_mod is not None and caller_mod != CORE_MODULE_ID
+        try:
+            resolved = kernel.mount_table.resolve_physical(uri)
+        except YscbError as exc:
+            raise _sanitize_isolated_path_error(exc, str(uri), hide_phys=hide_phys) from exc
+        _verify_uri_inspection_access(kernel, uri, resolved, action="resolve")
         return SystemResultView(str(resolved), {"uri": str(uri), "path": str(resolved)})
 
     @task(
@@ -1838,9 +2754,37 @@ class VfsReadonlyTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def uri_from_path(self, req: UriFromPathInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->隔離VFS反查URI->回View/拋錯"""
+        if is_active_cross_workspace_call():
+            raise YscbError(ErrorCode.ACCESS_DENIED, "Cross-workspace caller cannot inspect physical host paths.")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
-        hp = _resolve_cli_path_or_uri(kernel, req.path, ctx.caller_cwd)
+        caller_mod = resolve_active_caller_module()
+        if caller_mod is not None and caller_mod != CORE_MODULE_ID:
+            clean_p = require_pure_str(req.path, "path", non_empty=True).strip()
+            if "://" in clean_p:
+                pre_u = SemanticUri.parse(clean_p)
+                if pre_u.uses_module_placeholder:
+                    pre_u = pre_u.bind_module(caller_mod)
+                _verify_uri_inspection_access(kernel, pre_u, None, action="inspect")
+                clean_p = str(pre_u)
+            caller_vfs = kernel.scoped_vfs_for_module(caller_mod)
+            resolved_u = caller_vfs.resolve_caller_uri(clean_p, ctx.caller_cwd)
+            _verify_uri_inspection_access(kernel, resolved_u, None, action="inspect")
+            hp_opt = caller_vfs.try_get_physical_path(resolved_u)
+            _verify_uri_inspection_access(kernel, resolved_u, hp_opt, action="inspect")
+            shown_p = str(hp_opt) if (hp_opt is not None and resolved_u.scheme not in _MASKED_MODULE_MOUNT_SCHEMES) else str(resolved_u)
+            return SystemResultView(str(resolved_u), {"path": shown_p, "uri": str(resolved_u)})
+        clean_cli = require_pure_str(req.path, "path", non_empty=True).strip()
+        if "://" in clean_cli:
+            cli_u = SemanticUri.parse(clean_cli)
+            if cli_u.uses_module_placeholder:
+                if caller_mod is None:
+                    raise YscbError(ErrorCode.ACCESS_DENIED, f"Unbound module placeholder '@/' in URI: {cli_u}")
+                cli_u = cli_u.bind_module(caller_mod)
+            clean_cli = str(cli_u)
+        hp = _resolve_cli_path_or_uri(kernel, clean_cli, ctx.caller_cwd)
         uri = kernel.mount_table.to_uri(hp)
+        _verify_uri_inspection_access(kernel, uri, hp, action="inspect")
         uri_str = str(uri) if uri is not None else None
         return SystemResultView(uri_str or "Unmapped path", {"path": str(hp), "uri": uri_str})
 
@@ -1852,12 +2796,33 @@ class VfsReadonlyTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def uri_check(self, ctx: TaskContext) -> SystemResultView:
+        """入ctx->查掛載健康脫敏->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
-        entries = kernel.mount_table.check_health()
-        all_ok = all(e.healthy for e in entries)
+        caller_mod = resolve_active_caller_module()
+        cross_ws = is_active_cross_workspace_call()
+        private_schemes = set(_PRIVATE_INTERNAL_URI_SCHEMES)
+        if cross_ws:
+            private_schemes = private_schemes | {"storage.local", "cache"}
+        enforce_filter = cross_ws or caller_mod != CORE_MODULE_ID
+        raw_entries = kernel.mount_table.check_health()
+        all_ok = all(e.healthy for e in raw_entries if not (enforce_filter and e.scheme in private_schemes))
+        out_entries: list[JsonValue] = []
+        for e in raw_entries:
+            if enforce_filter and e.scheme in private_schemes:
+                continue
+            prov_caps = kernel.mount_table.get_provider(e.scheme).base_capabilities
+            can_expose_path = (
+                VfsCapabilities.PHYSICAL_PATH in prov_caps
+                and not cross_ws
+                and not (caller_mod is not None and caller_mod != CORE_MODULE_ID and e.scheme in _MASKED_MODULE_MOUNT_SCHEMES)
+            )
+            encoded_e = dict(DataclassCodec.encode_object(e))
+            if not can_expose_path:
+                encoded_e["detail"] = "healthy" if e.healthy else f"Mount '{e.scheme}://' is unhealthy."
+            out_entries.append(encoded_e)
         return SystemResultView(
             f"URI mount health ok={all_ok}.",
-            {"healthy": all_ok, "entries": [DataclassCodec.encode_object(e) for e in entries]},
+            {"healthy": all_ok, "entries": out_entries},
             code=0 if all_ok else 1,
         )
 
@@ -1869,25 +2834,47 @@ class VfsReadonlyTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def file_lock_status(self, req: FileLockPathOptInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->驗權查唯讀鎖->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
+        st_caller = resolve_active_caller_module()
+        cross_ws = is_active_cross_workspace_call()
+        enforce_isolation = (st_caller is not None and st_caller != CORE_MODULE_ID) or cross_ws
+        expose_physical = not enforce_isolation
         if req.path is not None:
-            hp = _resolve_cli_path_or_uri(kernel, req.path, ctx.caller_cwd)
-            if kernel.mount_table.to_uri(hp) is None:
+            clean_st = require_pure_str(req.path, "path", non_empty=True).strip()
+            if enforce_isolation and "://" not in clean_st:
                 raise YscbError(
                     ErrorCode.ACCESS_DENIED,
-                    f"Cannot inspect '{hp}': path is outside workspace managed mounts.",
+                    "Module and cross-workspace callers must pass a SemanticUri to 'core.file_lock.status'.",
                 )
-            st_caller = resolve_active_caller_module()
-            if (st_caller is not None and st_caller != CORE_MODULE_ID) or is_active_cross_workspace_call():
+            if "://" in clean_st:
+                pre_st_u = SemanticUri.parse(clean_st)
+                if pre_st_u.uses_module_placeholder:
+                    if st_caller is not None and not cross_ws:
+                        pre_st_u = pre_st_u.bind_module(st_caller)
+                    else:
+                        raise YscbError(ErrorCode.ACCESS_DENIED, f"Unbound module placeholder '@/' in URI: {pre_st_u}")
+                _verify_uri_inspection_access(kernel, pre_st_u, None, action="inspect")
+                clean_st = str(pre_st_u)
+            try:
+                hp = _resolve_cli_path_or_uri(kernel, clean_st, ctx.caller_cwd)
+            except YscbError as exc:
+                raise _sanitize_isolated_path_error(exc, clean_st, hide_phys=enforce_isolation) from exc
+            mapped_uri = kernel.mount_table.to_uri(hp)
+            if mapped_uri is None:
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    "Cannot inspect target: path is outside workspace managed mounts.",
+                )
+            if enforce_isolation:
                 _verify_file_lock_target_access(kernel, hp, action="inspect")
             prot = kernel.readonly_policy.is_protected(hp)
             os_ro = kernel.readonly_policy.is_os_readonly(hp)
+            shown_path = str(hp) if expose_physical else str(mapped_uri)
             return SystemResultView(
-                f"{hp}: protected={prot}, os_readonly={os_ro}",
-                {"path": str(hp), "protected": prot, "os_readonly": os_ro},
+                f"{shown_path}: protected={prot}, os_readonly={os_ro}",
+                {"path": shown_path, "protected": prot, "os_readonly": os_ro},
             )
-        st_caller_all = resolve_active_caller_module()
-        enforce_isolation = (st_caller_all is not None and st_caller_all != CORE_MODULE_ID) or is_active_cross_workspace_call()
         ro_spaces = [
             s
             for s in kernel.space_registry.list_spaces()
@@ -1908,10 +2895,17 @@ class VfsReadonlyTaskGroup(TaskGroup):
                         _verify_file_lock_target_access(kernel, fe.abs_path, action="inspect")
                     except YscbError:
                         continue
+                if expose_physical:
+                    out_path_str = str(fe.abs_path)
+                else:
+                    fe_uri = kernel.mount_table.to_uri(fe.abs_path)
+                    if fe_uri is None:
+                        continue
+                    out_path_str = str(fe_uri)
                 files.append(
                     {
                         "space": str(sp_spec.space_id),
-                        "path": str(fe.abs_path),
+                        "path": out_path_str,
                         "os_readonly": kernel.readonly_policy.is_os_readonly(fe.abs_path),
                     }
                 )
@@ -1926,6 +2920,7 @@ class VfsReadonlyTaskGroup(TaskGroup):
         lock=_SPACE_MUTATION_LOCK,
     )
     def file_lock_sync(self, ctx: TaskContext) -> SystemResultView:
+        """入ctx->持鎖同步忽略唯讀->回View"""
         _verify_control_plane_mutation_access("synchronize workspace file locks")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         res = kernel.sync_gitignore_and_readonly()
@@ -1940,12 +2935,40 @@ class VfsReadonlyTaskGroup(TaskGroup):
         lock=_SPACE_MUTATION_LOCK,
     )
     def file_lock_lock(self, req: FileLockPathReqInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->持雙鎖加唯讀鎖->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
+        st_caller = resolve_active_caller_module()
+        cross_ws = is_active_cross_workspace_call()
+        enforce_isolation = (st_caller is not None and st_caller != CORE_MODULE_ID) or cross_ws
+        expose_physical = not enforce_isolation
+        clean_raw = require_pure_str(req.path, "path", non_empty=True).strip()
+        if enforce_isolation and "://" not in clean_raw:
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                "Module and cross-workspace callers must pass a SemanticUri to 'core.file_lock.lock'.",
+            )
+        if cross_ws and st_caller != CORE_MODULE_ID:
+            raise YscbError(ErrorCode.ACCESS_DENIED, "Cross-workspace caller is not permitted to lock files.")
+        eff_raw = clean_raw
+        if "://" in clean_raw:
+            parsed_u = SemanticUri.parse(clean_raw)
+            if parsed_u.uses_module_placeholder:
+                if st_caller is not None and not cross_ws:
+                    parsed_u = parsed_u.bind_module(st_caller)
+                else:
+                    raise YscbError(ErrorCode.ACCESS_DENIED, f"Unbound module placeholder '@/' in URI: {parsed_u}")
+            _verify_uri_inspection_access(kernel, parsed_u, None, action="lock")
+            eff_raw = str(parsed_u)
         with kernel.space_sync_guard():
-            hp = _resolve_cli_path_or_uri(kernel, req.path, ctx.caller_cwd)
+            try:
+                hp = _resolve_cli_path_or_uri(kernel, eff_raw, ctx.caller_cwd)
+            except YscbError as exc:
+                raise _sanitize_isolated_path_error(exc, eff_raw, hide_phys=enforce_isolation) from exc
+            mapped_uri = kernel.mount_table.to_uri(hp)
             _verify_file_lock_target_access(kernel, hp, action="lock")
             locked = kernel.readonly_policy.lock_file(hp)
-        return SystemResultView(f"Locked {hp}: {locked}", {"path": str(hp), "locked": locked})
+        shown_path = str(hp) if expose_physical else str(mapped_uri or eff_raw)
+        return SystemResultView(f"Locked {shown_path}: {locked}", {"path": shown_path, "locked": locked})
 
     @task(
         cli=("file-lock", "unlock"),
@@ -1956,16 +2979,44 @@ class VfsReadonlyTaskGroup(TaskGroup):
         lock=_SPACE_MUTATION_LOCK,
     )
     def file_lock_unlock(self, req: FileLockPathReqInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->持雙鎖解唯讀鎖->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
+        st_caller = resolve_active_caller_module()
+        cross_ws = is_active_cross_workspace_call()
+        enforce_isolation = (st_caller is not None and st_caller != CORE_MODULE_ID) or cross_ws
+        expose_physical = not enforce_isolation
+        clean_raw = require_pure_str(req.path, "path", non_empty=True).strip()
+        if enforce_isolation and "://" not in clean_raw:
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                "Module and cross-workspace callers must pass a SemanticUri to 'core.file_lock.unlock'.",
+            )
+        if cross_ws and st_caller != CORE_MODULE_ID:
+            raise YscbError(ErrorCode.ACCESS_DENIED, "Cross-workspace caller is not permitted to unlock files.")
+        eff_raw = clean_raw
+        if "://" in clean_raw:
+            parsed_u = SemanticUri.parse(clean_raw)
+            if parsed_u.uses_module_placeholder:
+                if st_caller is not None and not cross_ws:
+                    parsed_u = parsed_u.bind_module(st_caller)
+                else:
+                    raise YscbError(ErrorCode.ACCESS_DENIED, f"Unbound module placeholder '@/' in URI: {parsed_u}")
+            _verify_uri_inspection_access(kernel, parsed_u, None, action="unlock")
+            eff_raw = str(parsed_u)
         with kernel.space_sync_guard():
-            hp = _resolve_cli_path_or_uri(kernel, req.path, ctx.caller_cwd)
+            try:
+                hp = _resolve_cli_path_or_uri(kernel, eff_raw, ctx.caller_cwd)
+            except YscbError as exc:
+                raise _sanitize_isolated_path_error(exc, eff_raw, hide_phys=enforce_isolation) from exc
+            mapped_uri = kernel.mount_table.to_uri(hp)
             _verify_file_lock_target_access(kernel, hp, action="unlock")
             unlocked = kernel.readonly_policy.unlock_file(hp)
-        return SystemResultView(f"Unlocked {hp}: {unlocked}", {"path": str(hp), "unlocked": unlocked})
+        shown_path = str(hp) if expose_physical else str(mapped_uri or eff_raw)
+        return SystemResultView(f"Unlocked {shown_path}: {unlocked}", {"path": shown_path, "unlocked": unlocked})
 
 
 class SpaceGitignoreTaskGroup(TaskGroup):
-    """Built-in logical file spaces, incremental WAL scanner, and .gitignore materializer tasks."""
+    """空間WAL與gitignore群組，寫持鎖"""
 
     @task(
         cli=("fs", "spaces"),
@@ -1975,8 +3026,11 @@ class SpaceGitignoreTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def fs_spaces(self, req: FsSpacesInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->篩選可見空間->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
-        specs = kernel.space_registry.list_spaces(owner=req.owner)
+        all_specs = kernel.space_registry.list_spaces()
+        target_specs = all_specs if req.owner is None else kernel.space_registry.list_spaces(owner=req.owner)
+        specs = _filter_visible_space_specs_for_caller(target_specs, all_specs=all_specs, kernel=kernel)
         return SystemResultView(
             f"Registered spaces ({len(specs)}):",
             {"spaces": [DataclassCodec.encode_object(s) for s in specs]},
@@ -1990,10 +3044,44 @@ class SpaceGitignoreTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def fs_match(self, req: FsMatchInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->防symlink釋規則->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
-        sp_id = SpaceId.parse(req.space_id)
-        if "://" in req.target:
-            explain = kernel.space_registry.match_path(sp_id, SemanticUri.parse(req.target))
+        sp_id = _require_visible_space_spec(kernel, req.space_id).space_id
+        caller_mod = resolve_active_caller_module()
+        cross_ws = is_active_cross_workspace_call()
+        enforce_isolation = (caller_mod is not None and caller_mod != CORE_MODULE_ID) or cross_ws
+        if enforce_isolation:
+            clean_tgt = require_pure_str(req.target, "target", non_empty=True).strip()
+            if cross_ws:
+                if "://" not in clean_tgt:
+                    raise YscbError(
+                        ErrorCode.ACCESS_DENIED,
+                        "Cross-workspace caller must pass a SemanticUri to 'core.fs.match'.",
+                    )
+                if SemanticUri.parse(clean_tgt).uses_module_placeholder:
+                    raise YscbError(
+                        ErrorCode.ACCESS_DENIED,
+                        f"Unbound module placeholder '@/' in cross-workspace URI: {clean_tgt}",
+                    )
+            caller_vfs = kernel.scoped_vfs_for_module(None if cross_ws else caller_mod)
+            resolved_u = caller_vfs.resolve_caller_uri(clean_tgt, ctx.caller_cwd)
+            target_hp = caller_vfs.try_get_physical_path(resolved_u)
+            _verify_uri_inspection_access(kernel, resolved_u, target_hp, action="match")
+            explain = kernel.space_registry.match_path(
+                sp_id,
+                target_hp if target_hp is not None else resolved_u,
+            )
+        elif "://" in req.target:
+            cli_match_u = SemanticUri.parse(req.target.strip())
+            if cli_match_u.uses_module_placeholder:
+                if caller_mod is not None and not cross_ws:
+                    cli_match_u = cli_match_u.bind_module(caller_mod)
+                else:
+                    raise YscbError(
+                        ErrorCode.ACCESS_DENIED,
+                        f"Unbound module placeholder '@/' in URI: {cli_match_u}",
+                    )
+            explain = kernel.space_registry.match_path(sp_id, cli_match_u)
         else:
             raw_abs = _build_validated_raw_cli_local_path(req.target, ctx.caller_cwd)
             if has_symlink_raw_path(raw_abs) or is_symlink_or_reparse(raw_abs):
@@ -2019,11 +3107,20 @@ class SpaceGitignoreTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def fs_ls(self, req: FsLsInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->列可見檔遮路徑->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
-        entries = list(kernel.space_registry.iter_files(req.space_id, pattern=req.pattern))
+        _ = _require_visible_space_spec(kernel, req.space_id)
+        raw_entries = list(kernel.space_registry.iter_files(req.space_id, pattern=req.pattern))
+        entries, cross_ws = _filter_caller_space_entries(kernel, req.space_id, raw_entries)
+        encoded_files: list[JsonValue] = []
+        for entry in entries:
+            enc = dict(DataclassCodec.encode_object(entry))
+            if cross_ws:
+                enc["abs_path"] = None
+            encoded_files.append(enc)
         return SystemResultView(
             f"Files in '{req.space_id}' ({len(entries)}):",
-            {"files": [DataclassCodec.encode_object(e) for e in entries]},
+            {"files": encoded_files},
         )
 
     @task(
@@ -2034,13 +3131,20 @@ class SpaceGitignoreTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def fs_hash(self, req: FsHashInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->查空間單檔雜湊->回View/拋錯"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
+        sp_spec = _require_visible_space_spec(kernel, req.space_id)
         target_rel = SpacePath.parse(req.rel_path)
-        for entry in kernel.space_registry.iter_files(req.space_id):
+        raw_entries = list(kernel.space_registry.iter_files(sp_spec.space_id))
+        visible_entries, cross_ws = _filter_caller_space_entries(kernel, sp_spec.space_id, raw_entries)
+        for entry in visible_entries:
             if entry.rel_path == target_rel:
+                enc_entry = dict(DataclassCodec.encode_object(entry))
+                if cross_ws:
+                    enc_entry["abs_path"] = None
                 return SystemResultView(
                     f"{entry.rel_path}: {entry.content_hash}",
-                    DataclassCodec.encode_object(entry),
+                    enc_entry,
                 )
         raise YscbError(ErrorCode.SPACE_NOT_FOUND, f"File '{target_rel}' not found in space '{req.space_id}'.")
 
@@ -2052,13 +3156,16 @@ class SpaceGitignoreTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def fs_status(self, req: FsSpaceOptInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->讀空間WAL快照->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         if req.space_id is not None:
-            st = kernel.space_scanner.status(req.space_id)
+            st = _resolve_visible_space_status(kernel, req.space_id)
             return SystemResultView(f"Space '{st.space_id}' gen={st.generation}:", DataclassCodec.encode_object(st))
+        all_specs = kernel.space_registry.list_spaces()
+        visible_specs = _filter_visible_space_specs_for_caller(all_specs, all_specs=all_specs, kernel=kernel)
         snaps = [
-            DataclassCodec.encode_object(kernel.space_scanner.status(s.space_id))
-            for s in kernel.space_registry.list_spaces()
+            DataclassCodec.encode_object(_scrub_space_status_for_caller(kernel.space_scanner.status(s.space_id)))
+            for s in visible_specs
         ]
         return SystemResultView(f"Space statuses ({len(snaps)}):", {"spaces": snaps})
 
@@ -2070,8 +3177,11 @@ class SpaceGitignoreTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def fs_diff(self, req: FsDiffInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->驗權回過濾差異->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
-        batch = kernel.space_scanner.diff(req.space_id, req.consumer)
+        _ = _require_visible_space_spec(kernel, req.space_id)
+        _verify_space_cursor_read_access(req.consumer)
+        batch = _filter_caller_diff_batch(kernel, kernel.space_scanner.diff(req.space_id, req.consumer))
         return SystemResultView(
             f"Diff for '{batch.space_id}' ({batch.from_gen} -> {batch.to_gen}):",
             DataclassCodec.encode_object(batch),
@@ -2086,6 +3196,7 @@ class SpaceGitignoreTaskGroup(TaskGroup):
         lock=_SPACE_MUTATION_LOCK,
     )
     def fs_scan(self, req: FsScanInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->持鎖增量掃描->回View"""
         _reject_cross_workspace_mutation("scan workspace spaces")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         batches = _run_space_scan_batches(kernel, ctx, space_id=req.space_id, force=req.force)
@@ -2106,6 +3217,7 @@ class SpaceGitignoreTaskGroup(TaskGroup):
         lock=_SPACE_MUTATION_LOCK,
     )
     def fs_clean(self, req: FsCleanInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->持鎖清快照游標->回View"""
         _verify_fs_clean_access(req)
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         removed = kernel.space_scanner.clean(req.space_id, consumer_id=req.consumer)
@@ -2120,9 +3232,10 @@ class SpaceGitignoreTaskGroup(TaskGroup):
         lock=_SPACE_MUTATION_LOCK,
     )
     def fs_ack_cursor(self, req: SpaceAckCursorInput, ctx: TaskContext) -> SystemResultView:
-        _verify_fs_ack_cursor_access(req)
+        """入req,ctx->持鎖CAS推游標->回View"""
+        _verify_space_cursor_owner_access(req.consumer, action="acknowledge")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
-        resolved_id = SpaceId.parse(req.space)
+        resolved_id = _require_visible_space_spec(kernel, req.space).space_id
         batch = SpaceDiffBatch(
             space_id=resolved_id,
             from_gen=SnapshotGen(req.from_gen),
@@ -2150,6 +3263,7 @@ class SpaceGitignoreTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def gitignore_status(self, ctx: TaskContext) -> SystemResultView:
+        """入ctx->預覽gitignore區塊->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         block_txt, groups = kernel.gitignore_materializer.render_managed_block()
         return SystemResultView(
@@ -2166,6 +3280,7 @@ class SpaceGitignoreTaskGroup(TaskGroup):
         lock=_SPACE_MUTATION_LOCK,
     )
     def gitignore_sync(self, ctx: TaskContext) -> SystemResultView:
+        """入ctx->持雙鎖同步gitignore->回View"""
         _verify_control_plane_mutation_access("synchronize workspace .gitignore")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         with kernel.space_sync_guard():
@@ -2177,7 +3292,7 @@ class SpaceGitignoreTaskGroup(TaskGroup):
 
 
 class EnvTaskGroup(TaskGroup):
-    """Built-in content-addressed virtual environment pool inspection, probe, repair, and GC tasks."""
+    """Tier1環境探測修復回收無狀態群組"""
 
     @task(
         cli=("env", "list"),
@@ -2187,13 +3302,56 @@ class EnvTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def env_list(self, ctx: TaskContext) -> SystemResultView:
+        """入ctx->列環境與套件目錄->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
+        caller_mod = resolve_active_caller_module()
+        expose_physical = not is_active_cross_workspace_call() and (
+            caller_mod is None or caller_mod == CORE_MODULE_ID
+        )
+        manifests = kernel.discover_installed_manifests()
+        group_specs = ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
+        hash_to_mods: dict[str, list[str]] = {}
+        dirname_to_mods: dict[str, list[str]] = {}
+        for m_id, g_spec in sorted(group_specs.items(), key=lambda kv: kv[0].value):
+            hash_to_mods.setdefault(g_spec.env_hash.value, []).append(m_id.value)
+            dirname_to_mods.setdefault(g_spec.dirname, []).append(m_id.value)
         items: list[JsonValue] = []
         for env_dir, meta in kernel.env_pool.list_envs():
+            bound_mods = list(
+                hash_to_mods.get(meta.env_hash.value, ())
+                if meta is not None
+                else dirname_to_mods.get(env_dir.path.name, ())
+            )
+            sp_dirs: list[str] = []
+            win_sp = try_resolve_contained_subpath(env_dir, "Lib", "site-packages")
+            if win_sp is not None and not is_symlink_or_reparse(str(win_sp)) and os.path.isdir(str(win_sp)):
+                if is_contained_nonsymlink_path(env_dir.path, win_sp.path, is_dir=True):
+                    sp_dirs.append(str(win_sp))
+            for lib_sub in ("lib", "lib64"):
+                lib_hp = try_resolve_contained_subpath(env_dir, lib_sub)
+                if lib_hp is None or is_symlink_or_reparse(str(lib_hp)) or not os.path.isdir(str(lib_hp)):
+                    continue
+                try:
+                    with os.scandir(str(lib_hp)) as it_py:
+                        py_dirs = sorted(it_py, key=lambda e: e.name)
+                except OSError:
+                    continue
+                for py_ent in py_dirs:
+                    if not py_ent.name.startswith("python") or py_ent.is_symlink() or is_symlink_or_reparse(py_ent.path):
+                        continue
+                    sp_cand = Path(py_ent.path) / "site-packages"
+                    if not is_symlink_or_reparse(str(sp_cand)) and os.path.isdir(str(sp_cand)):
+                        if is_contained_nonsymlink_path(env_dir.path, sp_cand, is_dir=True):
+                            sp_s = str(HostPath(sp_cand))
+                            if sp_s not in sp_dirs:
+                                sp_dirs.append(sp_s)
             items.append(
                 {
-                    "env_dir": str(env_dir),
+                    "env_dir": str(env_dir) if expose_physical else None,
                     "metadata": DataclassCodec.encode_object(meta) if meta is not None else None,
+                    "active": bool(bound_mods),
+                    "bound_modules": bound_mods,
+                    "site_packages_dirs": sp_dirs if expose_physical else [],
                 }
             )
         return SystemResultView(f"Virtual environments ({len(items)}):", {"environments": items})
@@ -2206,6 +3364,15 @@ class EnvTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def env_check(self, req: EnvCheckInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->禁跨倉深檢跑探針->回View"""
+        cross_ws = is_active_cross_workspace_call()
+        if cross_ws and req.deep:
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                "Cross-workspace caller is not permitted to run deep subprocess environment probes.",
+            )
+        caller_mod = resolve_active_caller_module()
+        expose_physical = not cross_ws and (caller_mod is None or caller_mod == CORE_MODULE_ID)
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         manifests = kernel.discover_installed_manifests()
         group_specs = ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
@@ -2230,7 +3397,10 @@ class EnvTaskGroup(TaskGroup):
             )
             ok = rep.quick_ok and (rep.deep_import_ok is not False)
             all_ok = all_ok and ok
-            reports.append({"module": mf.id.value, "report": DataclassCodec.encode_object(rep)})
+            encoded_rep = dict(DataclassCodec.encode_object(rep))
+            if not expose_physical:
+                encoded_rep["env_dir"] = None
+            reports.append({"module": mf.id.value, "report": encoded_rep})
         return SystemResultView(
             f"Environment check ok={all_ok}.",
             {"ok": all_ok, "reports": reports},
@@ -2245,6 +3415,7 @@ class EnvTaskGroup(TaskGroup):
         security=SecurityTier.CONDITIONAL,
     )
     def env_repair(self, req: EnvRepairInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->持鎖靜默重建環境->回View"""
         _verify_control_plane_mutation_access("repair workspace virtual environments")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         mid = ModuleId(req.module)
@@ -2256,13 +3427,42 @@ class EnvTaskGroup(TaskGroup):
                 raise YscbError(ErrorCode.CONFIG_INVALID, f"Module '{mid}' is not an installed Tier 1 module.")
             quiesced, q_epoch = _quiesce_online_daemon(kernel)
             try:
-                res = kernel.env_probe.repair(spec, offline=req.offline, cancel_token=ctx.cancel_token)
+                wheel_dir: Optional[HostPath] = None
+                fallback_wheel_dir: Optional[HostPath] = None
+                for w_parts in ((".cache", "wheels"), (".mirror", "wheels")):
+                    w_cand = try_resolve_contained_subpath(kernel.yscb_root, *w_parts)
+                    if w_cand is None or not os.path.isdir(str(w_cand)) or is_symlink_or_reparse(str(w_cand)):
+                        continue
+                    if fallback_wheel_dir is None:
+                        fallback_wheel_dir = w_cand
+                    try:
+                        has_whl = any(
+                            ent.name.lower().endswith(".whl")
+                            and not ent.is_symlink()
+                            and ent.is_file(follow_symlinks=False)
+                            and ent.stat(follow_symlinks=False).st_size > 0
+                            for ent in os.scandir(str(w_cand))
+                        )
+                    except OSError:
+                        has_whl = False
+                    if has_whl:
+                        wheel_dir = w_cand
+                        break
+                if wheel_dir is None:
+                    wheel_dir = fallback_wheel_dir
+                res = kernel.env_probe.repair(
+                    spec,
+                    offline=req.offline,
+                    wheel_cache_dir=wheel_dir,
+                    cancel_token=ctx.cancel_token,
+                )
                 affected_mods = tuple(
                     m_id for m_id, g_spec in group_specs.items() if g_spec.env_hash == spec.env_hash
                 )
                 kernel.ensure_installed_tasks_indices(affected_mods)
                 kernel.reload_workspace_metadata()
                 kernel.rebuild_tasks_index_cache()
+                ctx.emit(WORKSPACE_RELOADED_EVENT, Empty())
             finally:
                 _resume_or_handoff_online_daemon(kernel, quiesced, q_epoch, core_mutated=False)
         return SystemResultView(f"Repaired environment for '{mid}'.", DataclassCodec.encode_object(res))
@@ -2275,6 +3475,7 @@ class EnvTaskGroup(TaskGroup):
         security=SecurityTier.CONDITIONAL,
     )
     def env_gc(self, req: EnvGcInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->持鎖按需靜默回收->回View"""
         _verify_control_plane_mutation_access("garbage-collect workspace virtual environments")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         with kernel.installer_transaction_lock(ctx.cancel_token):
@@ -2289,40 +3490,48 @@ class EnvTaskGroup(TaskGroup):
 
 
 class _CustomizedBoundTask(BoundTask):
-    """Thin BoundTask wrapper binding privileged TaskMetadata."""
+    """特權元資料BoundTask唯讀轉接器"""
 
     def __init__(
         self,
         inner: BoundTask,
         metadata: TaskMetadata[object, object],
     ) -> None:
+        """入任務,元資料->快取路由->建構"""
         self._inner = inner
         self._meta = metadata
         self._route = metadata.to_route_spec()
 
     @property
     def task_id(self):
+        """入self->讀任務ID->回TaskId"""
         return self._meta.task_id
 
     @property
     def route_spec(self) -> TaskRouteSpec:
+        """入self->讀路由->回TaskRouteSpec"""
         return self._route
 
     @property
     def interactive_tty(self) -> bool:
+        """入self->讀TTY旗標->回bool"""
         return self._meta.interactive_tty
 
     @property
     def metadata(self) -> TaskMetadata[object, object]:
+        """入self->讀元資料->回TaskMetadata"""
         return self._meta
 
     def compute_normalized_equivalence(self, raw_input: JsonObject) -> str:
+        """入JsonObject->算指紋->回str"""
         return self._inner.compute_normalized_equivalence(raw_input)
 
     def map_subscription_batch(self, event_id, raw_payloads):
+        """入事件,負載->映射批次->回序列"""
         return self._inner.map_subscription_batch(event_id, raw_payloads)
 
     def execute_encoded(self, raw_input: JsonObject, ctx: TaskContext) -> JsonValue:
+        """入輸入,ctx->委派執行->回JsonValue"""
         return self._inner.execute_encoded(raw_input, ctx)
 
     def execute_encoded_with_presentation(
@@ -2332,6 +3541,7 @@ class _CustomizedBoundTask(BoundTask):
         *,
         include_presentation: bool = False,
     ) -> EncodedStepOutput:
+        """入輸入,旗標->執行附排版->回StepOutput"""
         return self._inner.execute_encoded_with_presentation(
             raw_input,
             ctx,
@@ -2340,28 +3550,33 @@ class _CustomizedBoundTask(BoundTask):
 
 
 class _CustomizedYscbModule(YscbModule):
-    """YscbModule adapter exposing CoreSystemModule tasks with exact SelfMutationScope & INTERNAL_TRIGGER."""
+    """特權任務YscbModule唯讀轉接器"""
 
     def __init__(self, inner: YscbModule, tasks: tuple[BoundTask, ...]) -> None:
+        """入模組,任務集->綁唯讀->建構"""
         self._inner = inner
         self._tasks = tasks
 
     @property
     def module_id(self) -> ModuleId:
+        """入self->讀模組ID->回ModuleId"""
         return self._inner.module_id
 
     def tasks(self) -> Sequence[BoundTask]:
+        """入self->回特權任務->回序列"""
         return self._tasks
 
     def on_init(self, workspace_root: HostPath) -> Optional[Callable[[], None]]:
+        """入HostPath->取初始化鉤子->回Callable"""
         return self._inner.on_init(workspace_root)
 
     def on_start(self, workspace_root: HostPath) -> Optional[Callable[[], None]]:
+        """入HostPath->取啟動鉤子->回Callable"""
         return self._inner.on_start(workspace_root)
 
 
 class CoreSystemModule(Module):
-    """Built-in Tier 0 Core Microkernel system module."""
+    """Tier0系統模組；弱引用綁內核統轄六群組"""
 
     id = "core"
     description = "YS-Codebase Core Microkernel"
@@ -2375,6 +3590,7 @@ class CoreSystemModule(Module):
     )
 
     def __init__(self, kernel: Optional[SystemKernelPort] = None) -> None:
+        """入內核->建基底弱引用->建構"""
         super().__init__()
         self._kernel_ref: Optional[weakref.ReferenceType[SystemKernelPort]] = (
             weakref.ref(kernel) if kernel is not None else None
@@ -2382,7 +3598,7 @@ class CoreSystemModule(Module):
 
     @property
     def kernel(self) -> Optional[SystemKernelPort]:
-        """Return the active SystemKernelPort bound to this module, if any."""
+        """入self->解弱引用->回選配Port"""
         return self._kernel_ref() if self._kernel_ref is not None else None
 
     @task(
@@ -2393,6 +3609,7 @@ class CoreSystemModule(Module):
         lock=_SPACE_MUTATION_LOCK,
     )
     def set_dynamic_space(self, req: SetDynamicSpaceInput, ctx: TaskContext) -> bool:
+        """入req,ctx->持鎖驗權寫空間->回bool"""
         _reject_cross_workspace_mutation("modify dynamic spaces")
         caller_mod = resolve_active_caller_module()
         if caller_mod is None or (caller_mod != CORE_MODULE_ID and caller_mod != req.owner):
@@ -2422,6 +3639,7 @@ class CoreSystemModule(Module):
         lock=_SPACE_MUTATION_LOCK,
     )
     def clear_dynamic_space(self, req: ClearDynamicSpaceInput, ctx: TaskContext) -> int:
+        """入req,ctx->持鎖驗權清空間->回int"""
         _reject_cross_workspace_mutation("clear dynamic spaces")
         caller_mod = resolve_active_caller_module()
         if caller_mod is None or (caller_mod != CORE_MODULE_ID and caller_mod != req.owner):
@@ -2451,8 +3669,11 @@ class CoreSystemModule(Module):
         security=SecurityTier.SAFE,
     )
     def list_spaces(self, req: SpaceListInput, ctx: TaskContext) -> tuple[SpaceSpec, ...]:
+        """入req,ctx->過濾淨化->回SpaceSpec元組"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
-        return tuple(kernel.space_registry.list_spaces(owner=req.owner))
+        all_specs = kernel.space_registry.list_spaces()
+        target_specs = all_specs if req.owner is None else kernel.space_registry.list_spaces(owner=req.owner)
+        return tuple(_filter_visible_space_specs_for_caller(target_specs, all_specs=all_specs, kernel=kernel))
 
     @task(
         name="core.space.status",
@@ -2461,8 +3682,9 @@ class CoreSystemModule(Module):
         security=SecurityTier.SAFE,
     )
     def get_space_status(self, req: SpaceStatusInput, ctx: TaskContext) -> SpaceStatusSnapshot:
+        """入req,ctx->驗可見回快照->回快照"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
-        return kernel.space_scanner.status(req.space_id)
+        return _resolve_visible_space_status(kernel, req.space_id)
 
     @task(
         name="core.space.files",
@@ -2471,8 +3693,14 @@ class CoreSystemModule(Module):
         security=SecurityTier.SAFE,
     )
     def list_space_files(self, req: SpaceFilesInput, ctx: TaskContext) -> tuple[SpaceFileEntry, ...]:
+        """入req,ctx->禁跨倉濾控制面->回元組"""
+        if is_active_cross_workspace_call():
+            raise YscbError(ErrorCode.ACCESS_DENIED, "Cross-workspace caller cannot enumerate physical SpaceFileEntry records.")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
-        return tuple(kernel.space_registry.iter_files(req.space_id, pattern=req.pattern))
+        _ = _require_visible_space_spec(kernel, req.space_id)
+        raw_entries = list(kernel.space_registry.iter_files(req.space_id, pattern=req.pattern))
+        filtered, _cross = _filter_caller_space_entries(kernel, req.space_id, raw_entries)
+        return tuple(filtered)
 
     @task(
         name="core.space.diff",
@@ -2481,8 +3709,11 @@ class CoreSystemModule(Module):
         security=SecurityTier.SAFE,
     )
     def diff_space(self, req: SpaceDiffInput, ctx: TaskContext) -> SpaceDiffBatch:
+        """入req,ctx->驗權回差異->回SpaceDiffBatch"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
-        return kernel.space_scanner.diff(req.space_id, req.consumer)
+        _ = _require_visible_space_spec(kernel, req.space_id)
+        _verify_space_cursor_read_access(req.consumer)
+        return _filter_caller_diff_batch(kernel, kernel.space_scanner.diff(req.space_id, req.consumer))
 
     @task(
         name="core.space.resolve_uri",
@@ -2491,11 +3722,21 @@ class CoreSystemModule(Module):
         security=SecurityTier.SAFE,
     )
     def resolve_space_uri(self, req: SpaceResolveUriInput, ctx: TaskContext) -> SemanticUri:
+        """入req,ctx->驗隔離轉URI->回SemanticUri"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
+        _ = _require_visible_space_spec(kernel, req.space_id)
         caller_mod = resolve_active_caller_module()
-        caller_vfs = kernel.scoped_vfs_for_module(caller_mod)
+        cross_ws = is_active_cross_workspace_call()
+        caller_vfs = kernel.scoped_vfs_for_module(None if cross_ws else caller_mod)
         resolved_hp = kernel.space_registry.resolve_file_path(req.space_id, req.rel_path)
-        return caller_vfs.resolve_caller_uri(str(resolved_hp), ctx.caller_cwd)
+        if not _is_space_file_visible_to_caller(kernel, resolved_hp, caller_mod, cross_ws):
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                f"Caller is not permitted to resolve reserved path '{req.rel_path}' in space '{req.space_id}'.",
+            )
+        resolved_uri = caller_vfs.resolve_caller_uri(str(resolved_hp), ctx.caller_cwd)
+        _verify_uri_inspection_access(kernel, resolved_uri, resolved_hp, action="resolve")
+        return resolved_uri
 
     @task(
         name="core.space.match_spaces",
@@ -2504,18 +3745,41 @@ class CoreSystemModule(Module):
         security=SecurityTier.SAFE,
     )
     def match_spaces(self, req: SpaceMatchSpacesInput, ctx: TaskContext) -> tuple[SpaceId, ...]:
+        """入req,ctx->隔離VFS配對->回SpaceId元組"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         caller_mod = resolve_active_caller_module()
-        caller_vfs = kernel.scoped_vfs_for_module(caller_mod)
-        uri = caller_vfs.resolve_caller_uri(req.target, ctx.caller_cwd)
+        cross_ws = is_active_cross_workspace_call()
+        clean_target = require_pure_str(req.target, "target", non_empty=True).strip()
+        if cross_ws:
+            if "://" not in clean_target:
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    "Cross-workspace caller must pass a SemanticUri to 'core.space.match_spaces'.",
+                )
+            if SemanticUri.parse(clean_target).uses_module_placeholder:
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    f"Unbound module placeholder '@/' in cross-workspace URI: {clean_target}",
+                )
+        caller_vfs = kernel.scoped_vfs_for_module(None if cross_ws else caller_mod)
+        uri = caller_vfs.resolve_caller_uri(clean_target, ctx.caller_cwd)
         target_hp = caller_vfs.try_get_physical_path(uri)
+        _verify_uri_inspection_access(kernel, uri, target_hp, action="match")
         if target_hp is None:
             raise YscbError(
                 ErrorCode.ACCESS_DENIED,
                 f"Cannot match logical spaces against virtual URI without physical path: '{req.target}'.",
             )
+        if not _is_space_file_visible_to_caller(kernel, target_hp, caller_mod, cross_ws):
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                "Caller is not permitted to match reserved control-plane path.",
+            )
         matched: list[SpaceId] = []
-        for spec in kernel.space_registry.list_spaces():
+        all_specs = kernel.space_registry.list_spaces()
+        for spec in all_specs:
+            if spec.space_id.owner == "" or not _is_space_spec_visible_to_caller(spec, all_specs=all_specs, kernel=kernel):
+                continue
             try:
                 if kernel.space_registry.match_path(spec.space_id, target_hp).matched:
                     matched.append(spec.space_id)
@@ -2534,9 +3798,24 @@ class CoreSystemModule(Module):
         lock=_SPACE_MUTATION_LOCK,
     )
     def scan_space(self, req: SpaceScanInput, ctx: TaskContext) -> tuple[SpaceDiffBatch, ...]:
+        """入req,ctx->持鎖增量掃描->回批次元組"""
         _reject_cross_workspace_mutation("scan workspace spaces")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         return _run_space_scan_batches(kernel, ctx, space_id=req.space_id, force=req.force)
+
+    @task(
+        name="core.space.reset_cursor",
+        summary="Reset an owned consumer cursor for a logical space via SDK without touching snapshots",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        lock=_SPACE_MUTATION_LOCK,
+    )
+    def reset_space_cursor(self, req: SpaceResetCursorInput, ctx: TaskContext) -> int:
+        """入req,ctx->持鎖清游標->回int"""
+        _verify_space_cursor_owner_access(req.consumer, action="reset")
+        kernel = _resolve_bound_kernel(self, ctx.workspace_root)
+        resolved_id = _require_visible_space_spec(kernel, req.space_id).space_id
+        return kernel.space_scanner.clean(resolved_id, consumer_id=req.consumer)
 
     @task(
         name="watcher",
@@ -2546,6 +3825,7 @@ class CoreSystemModule(Module):
         lock=_SPACE_MUTATION_LOCK,
     )
     def on_watcher_dirty(self, req: WatcherTriggerInput, ctx: TaskContext) -> None:
+        """入req,ctx->持鎖追平補髒路徑->回None"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         changed_ids: list[str] = []
         if req.startup_catchup:
@@ -2603,6 +3883,7 @@ class CoreSystemModule(Module):
         lock=_SPACE_MUTATION_LOCK,
     )
     def on_config_changed(self, req: ConfigChangedTriggerInput, ctx: TaskContext) -> None:
+        """入req,ctx->持鎖避靜默重載->回None"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         if kernel.is_daemon_quiesced():
             return
@@ -2622,7 +3903,8 @@ class CoreSystemModule(Module):
         lock=_SPACE_MUTATION_LOCK,
     )
     def on_dynamic_space_mutated(self, ctx: TaskContext) -> tuple[str, ...]:
-        _reject_cross_workspace_mutation("refresh dynamic spaces")
+        """入ctx->持鎖刷動態空間->回str元組"""
+        _verify_control_plane_mutation_access("refresh dynamic spaces")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         diff_spaces = kernel.refresh_dynamic_spaces_only()
         if diff_spaces:
@@ -2630,6 +3912,7 @@ class CoreSystemModule(Module):
         return diff_spaces
 
     def to_yscb_module(self) -> YscbModule:
+        """入self->套特權轉接器->回YscbModule"""
         base_mod = super().to_yscb_module()
         customized: list[BoundTask] = []
         for bt in base_mod.tasks():

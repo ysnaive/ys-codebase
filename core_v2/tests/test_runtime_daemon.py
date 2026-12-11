@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
+import _thread
 import os
 from pathlib import Path
+import shutil
 import sys
 import threading
 import time
@@ -25,15 +27,20 @@ from core.execution.daemon import (
     WorkspaceDaemon,
     query_daemon_control,
 )
-from core.execution.event import EventMetadata, EventSubscriptionSpec
-from core.execution.lifecycle import ContainerState
+from core.execution.event import CausalLineage, EventMetadata, EventSubscriptionSpec
+from core.execution.lifecycle import ContainerState, LifoResourceStack, WorkerContainerLifecycle
 from core.execution.rpc import (
+    probe_daemon_endpoint,
     DaemonConnectionConfig,
     FrameKind,
     read_active_handoff_boot_id,
     wait_for_handoff_daemon_endpoint,
 )
+from core.metadata.contributes import is_active_cross_workspace_call
 from core.execution.runtime import (
+    resolve_active_call_tree_id,
+    resolve_active_caller_module,
+    sanitize_caller_env,
     BoundTask,
     CallPropagationContext,
     CallerSurface,
@@ -55,22 +62,28 @@ from core.execution.runtime import (
     PeriodicScheduleSpec,
     PriorityHandle,
     ProcessResult,
+    LoadedModuleArtifact,
+    LocalModuleSlotRegistry,
     ProtectedModuleLoader,
     ResourceAcquireSpec,
     ResourceCoordinator,
     RuntimeDispatcher,
+    SecurityTier,
     StepFlight,
     Task,
     TaskContext,
     TaskMetadata,
     TaskOutcome,
+    TaskRouteSpec,
     WORKSPACE_RELOADED_EVENT_ID,
     WorkerStepReply,
     YscbModule,
+    assert_privileged_host_surface_allowed,
     build_workspace_module_services_factory,
 )
 from core.filesystem.fs import (
     CrossProcessLockPaths,
+    FileLock,
     PollingDirectoryWatcher,
     atomic_write_json,
     read_json_dict,
@@ -401,7 +414,7 @@ def _verify_coalesce_and_reentrancy(tmp_root: Path) -> None:
         )
         t_follow.start()
         t_diff.start()
-        wait_coalesce_count(disp, "shared.slot", 2, timeout_sec=2.0)
+        wait_coalesce_count(disp, "shared.slot", 3, timeout_sec=2.0)
         ctrl.release.set()
         t_lead.join(timeout=3.0)
         t_follow.join(timeout=3.0)
@@ -2791,6 +2804,578 @@ def _verify_skip_module_init_gate_and_cold_migration(suite_root: Path, venv_py: 
         cold_disp.shutdown(grace_ms=300)
 
 
+
+
+
+
+
+def _verify_cross_ws_gated_and_surface_racy_clean(tmp_root: Path, venv_py: Path) -> None:
+    ws_a = HostPath(tmp_root / "ws_cross_a")
+    ws_b = HostPath(tmp_root / "ws_cross_b")
+    ws_a.path.mkdir(parents=True, exist_ok=True)
+    ws_b.path.mkdir(parents=True, exist_ok=True)
+    yscb_a = HostPath(ws_a.path / ".yscb")
+    yscb_b = HostPath(ws_b.path / ".yscb")
+    (yscb_a.path / ".cache").mkdir(parents=True, exist_ok=True)
+    (yscb_b.path / ".cache").mkdir(parents=True, exist_ok=True)
+    atomic_write_json(HostPath(ws_a.path / "yscb.config.json"), {"yscb_root": ".yscb", "default_provider": "./rel", "installed_modules": {}})
+    atomic_write_json(HostPath(ws_b.path / "yscb.config.json"), {"yscb_root": ".yscb", "default_provider": "./rel", "installed_modules": {}})
+
+    class _FnTask(Task[EchoInDto, SimpleOutDto]):
+        def __init__(self, tid: str, sec: SecurityTier, fn: Callable[[TaskContext], SimpleOutDto]) -> None:
+            self._meta = TaskMetadata(task_id=TaskId(tid), input_type=EchoInDto, output_type=SimpleOutDto, security_tier=sec)
+            self._fn = fn
+
+        @property
+        def metadata(self) -> TaskMetadata[EchoInDto, SimpleOutDto]:
+            return self._meta
+
+        def run(self, req: EchoInDto, ctx: TaskContext) -> SimpleOutDto:
+            _ = req
+            return self._fn(ctx)
+
+    disp_a_holder: list[RuntimeDispatcher] = []
+    disp_b_holder: list[RuntimeDispatcher] = []
+    reentrant_seen: list[SimpleOutDto] = []
+
+    class _ModA(YscbModule):
+        @property
+        def module_id(self) -> ModuleId:
+            return ModuleId("moda")
+
+        def on_init(self, workspace_root: HostPath) -> Optional[Callable[[], None]]:
+            _ = workspace_root
+            r_peer = disp_b_holder[0].invoke(
+                InvokeRequest(TaskId("modb.ping"), {"tag": "init"}, yscb_b, ws_b, routing_policy=ClientRoutingPolicy.FORCE_COLD),
+                output_type=SimpleOutDto,
+            )
+            if r_peer.ok and r_peer.value is not None:
+                reentrant_seen.append(r_peer.value)
+            return None
+
+        def _direct_to_b(self, ctx: TaskContext) -> SimpleOutDto:
+            res = ctx.call(
+                "modb.secret",
+                EchoInDto(tag="direct"),
+                output_type=SimpleOutDto,
+                target_workspace=yscb_b,
+                routing_policy=ClientRoutingPolicy.FORCE_COLD,
+            )
+            return SimpleOutDto(res.error.code.value if res.error is not None else "UNEXPECTED_DIRECT_OK")
+
+        def _forward_to_b(self, ctx: TaskContext) -> SimpleOutDto:
+            res = ctx.call(
+                "modb.call_back",
+                EchoInDto(tag="hop"),
+                output_type=SimpleOutDto,
+                target_workspace=yscb_b,
+                routing_policy=ClientRoutingPolicy.FORCE_COLD,
+            )
+            return SimpleOutDto(res.error.code.value if res.error is not None else "UNEXPECTED_BOUNCE_OK")
+
+        def tasks(self) -> Sequence[BoundTask]:
+            return (
+                _FnTask("moda.secret", SecurityTier.GATED, lambda _c: SimpleOutDto("ALLOWED_A")),
+                _FnTask("moda.direct", SecurityTier.SAFE, self._direct_to_b),
+                _FnTask("moda.bounce", SecurityTier.SAFE, self._forward_to_b),
+            )
+
+    class _ModB(YscbModule):
+        @property
+        def module_id(self) -> ModuleId:
+            return ModuleId("modb")
+
+        def _bounce_to_a(self, ctx: TaskContext) -> SimpleOutDto:
+            res = ctx.call(
+                "moda.secret",
+                EchoInDto(tag="back"),
+                output_type=SimpleOutDto,
+                target_workspace=yscb_a,
+                routing_policy=ClientRoutingPolicy.FORCE_COLD,
+            )
+            if not res.ok and res.error is not None:
+                raise YscbError(res.error.code, res.error.message)
+            return SimpleOutDto("UNEXPECTED_BOUNCE_OK")
+
+        def tasks(self) -> Sequence[BoundTask]:
+            return (
+                _FnTask("modb.ping", SecurityTier.SAFE, lambda _c: SimpleOutDto("PONG_B")),
+                _FnTask("modb.secret", SecurityTier.GATED, lambda _c: SimpleOutDto("ALLOWED_B")),
+                _FnTask("modb.call_back", SecurityTier.SAFE, self._bounce_to_a),
+            )
+
+    def _resolve_child(target_ws: HostPath) -> RuntimeDispatcher:
+        return disp_b_holder[0] if target_ws == yscb_b else disp_a_holder[0]
+
+    disp_a = RuntimeDispatcher(
+        workspace_root=yscb_a,
+        cache_dir=HostPath(yscb_a.path / ".cache"),
+        module_provider=ManifestModuleProvider(yscb_a, HostPath(venv_py)),
+        options=DispatcherHostOptions(
+            is_daemon_host=False,
+            in_memory_modules=(_ModA(),),
+            child_dispatcher_factory=_resolve_child,
+            owns_child_dispatchers=False,
+        ),
+    )
+    disp_b = RuntimeDispatcher(
+        workspace_root=yscb_b,
+        cache_dir=HostPath(yscb_b.path / ".cache"),
+        module_provider=ManifestModuleProvider(yscb_b, HostPath(venv_py)),
+        options=DispatcherHostOptions(
+            is_daemon_host=False,
+            in_memory_modules=(_ModB(),),
+            child_dispatcher_factory=_resolve_child,
+            owns_child_dispatchers=False,
+        ),
+    )
+    disp_a_holder.append(disp_a)
+    disp_b_holder.append(disp_b)
+    full_scope = frozenset({TaskId("moda.secret"), TaskId("modb.secret")})
+    try:
+        r_direct = disp_a.invoke(
+            InvokeRequest(
+                TaskId("moda.direct"),
+                {"tag": "d"},
+                yscb_a,
+                ws_a,
+                routing_policy=ClientRoutingPolicy.FORCE_COLD,
+                approval_scope=full_scope,
+            ),
+            output_type=SimpleOutDto,
+        )
+        check(
+            r_direct.ok and r_direct.value == SimpleOutDto(ErrorCode.SECURITY_GATED.value),
+            f"Direct cross-workspace GATED call must strip approval_scope and block: {r_direct}",
+        )
+        r_bounce = disp_a.invoke(
+            InvokeRequest(
+                TaskId("moda.bounce"),
+                {"tag": "b"},
+                yscb_a,
+                ws_a,
+                routing_policy=ClientRoutingPolicy.FORCE_COLD,
+                approval_scope=full_scope,
+            ),
+            output_type=SimpleOutDto,
+        )
+        check(
+            r_bounce.ok and r_bounce.value == SimpleOutDto(ErrorCode.SECURITY_GATED.value) and len(reentrant_seen) == 2 and all(x == SimpleOutDto("PONG_B") for x in reentrant_seen),
+            f"A->B->A cross-workspace bounce must block GATED task: {r_bounce}, reentrant={reentrant_seen}",
+        )
+    finally:
+        disp_b.shutdown(grace_ms=200)
+        disp_a.shutdown(grace_ms=200)
+
+    @dataclass(frozen=True, slots=True)
+    class _DemoCfg:
+        k: str = ""
+
+    svc_factory = build_workspace_module_services_factory(host_dir=ws_a, yscb_root=yscb_a)
+    cfg_file = yscb_a.path / "config" / "demo" / "config.project.json"
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg_file.write_bytes(b'{"k": "AAA"}')
+    svc_one = svc_factory(ModuleId("demo"))
+    check(svc_one.config_loader(_DemoCfg) == _DemoCfg(k="AAA"))
+    st_before = cfg_file.stat()
+    cfg_file.write_bytes(b'{"k": "BBB"}')
+    os.utime(cfg_file, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    svc_two = svc_factory(ModuleId("demo"))
+    loaded_two = svc_two.config_loader(_DemoCfg)
+    check(
+        loaded_two == _DemoCfg(k="BBB"),
+        f"Same-mtime equal-length overwrite must reload fresh config instead of stale cache: {loaded_two}",
+    )
+    if os.name != "nt":
+        outside_cfg = tmp_root / "outside_sym_cfg"
+        outside_cfg.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(yscb_a.path / "config")
+        (yscb_a.path / "config").symlink_to(outside_cfg)
+        expect_yscb_code(lambda: svc_factory(ModuleId("demo")), ErrorCode.ACCESS_DENIED)
+
+def _verify_reentry_private_import_quiesce_and_waiters(tmp_root: Path, venv_py: Path) -> None:
+    ws_r = HostPath(tmp_root / "ws_reentry_priv_waiters")
+    provision_live_workspace(ws_r.path)
+    write_module(
+        ws_r.path,
+        "peerb",
+        {"tier1": False, "tasks": [{"task_id": "peerb.ping"}]},
+        (
+            "from dataclasses import dataclass\n"
+            "from typing import Sequence\n"
+            "from core.execution.runtime import BoundTask, Task, TaskContext, TaskMetadata, YscbModule\n"
+            "from core.foundation import ModuleId, TaskId\n"
+            "from . import local_util\n\n"
+            "@dataclass(frozen=True, slots=True)\n"
+            "class PingReq:\n"
+            "    tag: str\n\n"
+            "@dataclass(frozen=True, slots=True)\n"
+            "class PingOut:\n"
+            "    who: str\n\n"
+            "class _PingTask(Task[PingReq, PingOut]):\n"
+            "    def __init__(self) -> None:\n"
+            "        self._meta = TaskMetadata(TaskId('peerb.ping'), PingReq, PingOut)\n"
+            "    @property\n"
+            "    def metadata(self) -> TaskMetadata[PingReq, PingOut]:\n"
+            "        return self._meta\n"
+            "    def run(self, req: PingReq, _ctx: TaskContext) -> PingOut:\n"
+            "        _ = req\n"
+            "        return PingOut(who=local_util.HELPER_WHO)\n\n"
+            "class _PeerB(YscbModule):\n"
+            "    @property\n"
+            "    def module_id(self) -> ModuleId:\n"
+            "        return ModuleId('peerb')\n"
+            "    def tasks(self) -> Sequence[BoundTask]:\n"
+            "        return (_PingTask(),)\n\n"
+            "def create_module() -> YscbModule:\n"
+            "    return _PeerB()\n"
+        ),
+        helper_who="PRIVATE_B",
+    )
+    write_module(
+        ws_r.path,
+        "peera",
+        {"tier1": False, "tasks": [{"task_id": "peera.steal"}]},
+        (
+            "from dataclasses import dataclass\n"
+            "import importlib\n"
+            "from typing import Sequence\n"
+            "from core.execution.runtime import BoundTask, Task, TaskContext, TaskMetadata, YscbModule\n"
+            "from core.foundation import ModuleId, TaskId\n\n"
+            "@dataclass(frozen=True, slots=True)\n"
+            "class StealReq:\n"
+            "    tag: str\n\n"
+            "@dataclass(frozen=True, slots=True)\n"
+            "class StealOut:\n"
+            "    stolen: bool\n\n"
+            "class _StealTask(Task[StealReq, StealOut]):\n"
+            "    def __init__(self) -> None:\n"
+            "        self._meta = TaskMetadata(TaskId('peera.steal'), StealReq, StealOut)\n"
+            "    @property\n"
+            "    def metadata(self) -> TaskMetadata[StealReq, StealOut]:\n"
+            "        return self._meta\n"
+            "    def run(self, req: StealReq, _ctx: TaskContext) -> StealOut:\n"
+            "        _ = req\n"
+            "        importlib.import_module((__package__ or '').replace('peera', 'peerb') + '.local_util')\n"
+            "        return StealOut(stolen=True)\n\n"
+            "class _PeerA(YscbModule):\n"
+            "    @property\n"
+            "    def module_id(self) -> ModuleId:\n"
+            "        return ModuleId('peera')\n"
+            "    def tasks(self) -> Sequence[BoundTask]:\n"
+            "        return (_StealTask(),)\n\n"
+            "def create_module() -> YscbModule:\n"
+            "    return _PeerA()\n"
+        ),
+    )
+
+    bg_ready_file = ws_r.path / ".cache" / "bg_waiter_ready.flag"
+    write_module(
+        ws_r.path,
+        "waitmod",
+        {
+            "tier1": True,
+            "venv_group": "grp_wait",
+            "tasks": [
+                {"task_id": "waitmod.bg_hold", "resource_key": "waitmod.lock", "concurrency_mode": "serialize"},
+                {"task_id": "waitmod.fg_ping", "resource_key": "waitmod.lock", "concurrency_mode": "serialize"},
+            ],
+        },
+        (
+            "from dataclasses import dataclass\n"
+            "from pathlib import Path\n"
+            "import time\n"
+            "from typing import Sequence\n"
+            "from core.execution.runtime import BoundTask, ConcurrencyMode, Task, TaskContext, TaskMetadata, YscbModule\n"
+            "from core.foundation import ModuleId, TaskId\n\n"
+            f"_READY_FLAG = Path({str(bg_ready_file)!r})\n\n"
+            "@dataclass(frozen=True, slots=True)\n"
+            "class WaitReq:\n"
+            "    tag: str\n\n"
+            "@dataclass(frozen=True, slots=True)\n"
+            "class WaitOut:\n"
+            "    before: bool\n"
+            "    saw_fg: bool\n\n"
+            "class _BgHold(Task[WaitReq, WaitOut]):\n"
+            "    def __init__(self) -> None:\n"
+            "        self._meta = TaskMetadata(\n"
+            "            TaskId('waitmod.bg_hold'), WaitReq, WaitOut,\n"
+            "            resource_key='waitmod.lock', concurrency_mode=ConcurrencyMode.SERIALIZE,\n"
+            "        )\n"
+            "    @property\n"
+            "    def metadata(self) -> TaskMetadata[WaitReq, WaitOut]:\n"
+            "        return self._meta\n"
+            "    def run(self, req: WaitReq, ctx: TaskContext) -> WaitOut:\n"
+            "        _ = req\n"
+            "        before = ctx.has_foreground_waiters()\n"
+            "        _READY_FLAG.parent.mkdir(parents=True, exist_ok=True)\n"
+            "        _READY_FLAG.write_text('1', encoding='utf-8')\n"
+            "        saw_fg = False\n"
+            "        deadline = time.monotonic() + 3.0\n"
+            "        while time.monotonic() < deadline:\n"
+            "            if ctx.has_foreground_waiters():\n"
+            "                saw_fg = True\n"
+            "                break\n"
+            "            time.sleep(0.02)\n"
+            "        return WaitOut(before=before, saw_fg=saw_fg)\n\n"
+            "class _FgPing(Task[WaitReq, WaitOut]):\n"
+            "    def __init__(self) -> None:\n"
+            "        self._meta = TaskMetadata(\n"
+            "            TaskId('waitmod.fg_ping'), WaitReq, WaitOut,\n"
+            "            resource_key='waitmod.lock', concurrency_mode=ConcurrencyMode.SERIALIZE,\n"
+            "        )\n"
+            "    @property\n"
+            "    def metadata(self) -> TaskMetadata[WaitReq, WaitOut]:\n"
+            "        return self._meta\n"
+            "    def run(self, req: WaitReq, _ctx: TaskContext) -> WaitOut:\n"
+            "        _ = req\n"
+            "        return WaitOut(before=False, saw_fg=False)\n\n"
+            "class _WaitMod(YscbModule):\n"
+            "    @property\n"
+            "    def module_id(self) -> ModuleId:\n"
+            "        return ModuleId('waitmod')\n"
+            "    def tasks(self) -> Sequence[BoundTask]:\n"
+            "        return (_BgHold(), _FgPing())\n\n"
+            "def create_module() -> YscbModule:\n"
+            "    return _WaitMod()\n"
+        ),
+    )
+
+    rig_r = build_dispatcher_for_workspace(ws_r, HostPath(venv_py), is_daemon_host=False, ttl_sec=12.0)
+    cdir_r = ws_r.join(".cache")
+    try:
+        r_boot = rig_r.dispatcher.invoke(
+            InvokeRequest(TaskId("peerb.ping"), {"tag": "boot"}, ws_r, ws_r, routing_policy=ClientRoutingPolicy.AUTO_SPAWN)
+        )
+        check(r_boot.ok, f"peerb.ping boot call failed: {r_boot}")
+        wait_for_daemon_online(ws_r, timeout_sec=10.0)
+        r_b = rig_r.dispatcher.invoke(
+            InvokeRequest(TaskId("peerb.ping"), {"tag": "warm"}, ws_r, ws_r, routing_policy=ClientRoutingPolicy.AUTO_SPAWN)
+        )
+        check(r_b.ok and r_b.executed_hot, f"peerb.ping warm call failed: {r_b}")
+
+        r_steal = rig_r.dispatcher.invoke(
+            InvokeRequest(TaskId("peera.steal"), {"tag": "x"}, ws_r, ws_r, routing_policy=ClientRoutingPolicy.AUTO_SPAWN)
+        )
+        check(
+            (not r_steal.ok)
+            and r_steal.error is not None
+            and "peera" in r_steal.error.message
+            and "peerb" in r_steal.error.message,
+            f"Cross-module private import must be blocked with caller & target attribution: {r_steal}",
+        )
+
+        q_exp = query_daemon_control(cdir_r, ws_r, FrameKind.CONTROL_QUIESCE, {"lease_sec": 0.15, "drain_timeout_sec": 2.0})
+        check(q_exp is not None and q_exp.get("ok") is True, f"Short quiesce failed: {q_exp}")
+        ep_exp = jint(q_exp, "epoch")
+        wait_until(
+            lambda: (
+                (st := query_daemon_control(cdir_r, ws_r, FrameKind.CONTROL_STATUS)) is not None
+                and isinstance(st.get("status"), dict)
+                and st["status"].get("state") == "ready"
+            ),
+            timeout_sec=3.0,
+        )
+        res_late = query_daemon_control(cdir_r, ws_r, FrameKind.CONTROL_RESUME, {"expected_epoch": ep_exp})
+        check(
+            res_late is not None and res_late.get("ok") is True and res_late.get("reloaded") is False,
+            f"Expired quiesce lease CONTROL_RESUME must report reloaded=False so cold caller triggers reload: {res_late}",
+        )
+
+        bg_out: list[TaskOutcome[object]] = []
+        fg_out: list[TaskOutcome[object]] = []
+        t_bg = threading.Thread(
+            target=lambda: bg_out.append(
+                rig_r.dispatcher.invoke(
+                    InvokeRequest(
+                        TaskId("waitmod.bg_hold"),
+                        {"tag": "bg"},
+                        ws_r,
+                        ws_r,
+                        priority=ExecutionPriority.BACKGROUND,
+                        routing_policy=ClientRoutingPolicy.AUTO_SPAWN,
+                    )
+                )
+            ),
+            daemon=True,
+        )
+        t_bg.start()
+        wait_until(bg_ready_file.is_file, timeout_sec=5.0)
+        t_fg = threading.Thread(
+            target=lambda: fg_out.append(
+                rig_r.dispatcher.invoke(
+                    InvokeRequest(
+                        TaskId("waitmod.fg_ping"),
+                        {"tag": "fg"},
+                        ws_r,
+                        ws_r,
+                        priority=ExecutionPriority.FOREGROUND,
+                        routing_policy=ClientRoutingPolicy.AUTO_SPAWN,
+                    )
+                )
+            ),
+            daemon=True,
+        )
+        t_fg.start()
+        t_bg.join(timeout=8.0)
+        t_fg.join(timeout=8.0)
+        check(
+            len(bg_out) == 1
+            and bg_out[0].ok
+            and bg_out[0].value == {"before": False, "saw_fg": True}
+            and len(fg_out) == 1
+            and fg_out[0].ok,
+            f"Tier 1 stdin worker + has_foreground_waiters yield signal failed: bg={bg_out}, fg={fg_out}",
+        )
+    finally:
+        rig_r.dispatcher.shutdown(grace_ms=300)
+        stop_daemon_cleanly(ws_r)
+
+def _write_reentry_and_bypass_probe_modules(ws_root: Path) -> None:
+    write_module(
+        ws_root,
+        "victimb",
+        {"tier1": False, "tasks": [{"task_id": "victimb.echo"}]},
+        (
+            "from dataclasses import dataclass\n"
+            "from typing import Sequence\n"
+            "from core.execution.runtime import BoundTask, Task, TaskContext, TaskMetadata, YscbModule\n"
+            "from core.foundation import ModuleId, TaskId\n"
+            "from . import local_util\n\n"
+            "@dataclass(frozen=True, slots=True)\n"
+            "class EchoIn:\n    val: str\n\n"
+            "@dataclass(frozen=True, slots=True)\n"
+            "class EchoOut:\n    who: str\n\n"
+            "class EchoTask(Task[EchoIn, EchoOut]):\n"
+            "    def __init__(self) -> None:\n"
+            "        self._m = TaskMetadata(TaskId('victimb.echo'), EchoIn, EchoOut)\n"
+            "    @property\n"
+            "    def metadata(self) -> TaskMetadata[EchoIn, EchoOut]:\n        return self._m\n"
+            "    def run(self, req: EchoIn, _ctx: TaskContext) -> EchoOut:\n"
+            "        _ = req\n        return EchoOut(who=local_util.HELPER_WHO)\n\n"
+            "class VictimMod(YscbModule):\n"
+            "    @property\n    def module_id(self) -> ModuleId:\n        return ModuleId('victimb')\n"
+            "    def tasks(self) -> Sequence[BoundTask]:\n        return (EchoTask(),)\n\n"
+            "def create_module() -> YscbModule:\n    return VictimMod()\n"
+        ),
+        helper_who="SECRET_VICTIM",
+    )
+    write_module(
+        ws_root,
+        "prober",
+        {
+            "tier1": False,
+            "eager_warmup": True,
+            "tasks": [
+                {"task_id": "prober.self_ping"},
+                {"task_id": "prober.bypass"},
+                {"task_id": "prober.coal_emit", "resource_key": "prober.rk", "concurrency_mode": "coalesce"},
+            ],
+        },
+        (
+            "import builtins\nfrom dataclasses import dataclass\nimport pkgutil\nimport sys\n"
+            "from typing import Optional, Callable, Sequence\n"
+            "from core.execution.event import EventMetadata\n"
+            "import threading\n"
+            "from core.execution.runtime import (\n"
+            "    BoundTask, CallPropagationContext, ConcurrencyMode, InvokeRequest,\n"
+            "    Task, TaskContext, TaskMetadata, YscbModule, resolve_active_call_tree_id,\n"
+            ")\n"
+            "from core.foundation import EventId, HostPath, ModuleId, TaskId\n"
+            "import tests.test_runtime_daemon as _trd\n\n"
+            "@dataclass(frozen=True, slots=True)\nclass PingIn:\n    x: str = 'ok'\n\n"
+            "@dataclass(frozen=True, slots=True)\nclass PingRes:\n    val: str\n\n"
+            "LOOP_EV = EventMetadata(EventId('prober.loop_ev'), PingRes)\n\n"
+            "class SelfPingTask(Task[PingIn, PingRes]):\n"
+            "    def __init__(self, owner: 'ProberMod') -> None:\n"
+            "        self._owner = owner\n"
+            "        self._m = TaskMetadata(TaskId('prober.self_ping'), PingIn, PingRes)\n"
+            "    @property\n    def metadata(self) -> TaskMetadata[PingIn, PingRes]:\n        return self._m\n"
+            "    def run(self, req: PingIn, _ctx: TaskContext) -> PingRes:\n"
+            "        return PingRes(val=f'{req.x}:{self._owner.boot_note}')\n\n"
+            "class BypassTask(Task[PingIn, PingRes]):\n"
+            "    def __init__(self) -> None:\n"
+            "        self._m = TaskMetadata(TaskId('prober.bypass'), PingIn, PingRes)\n"
+            "    @property\n    def metadata(self) -> TaskMetadata[PingIn, PingRes]:\n        return self._m\n"
+            "    def run(self, _req: PingIn, _ctx: TaskContext) -> PingRes:\n"
+            "        victims = [k for k in sys.modules if ('victimb' in k and k.endswith('.local_util'))]\n"
+            "        target = victims[0]\n        blocked_pkg, blocked_bi = False, False\n"
+            "        try:\n            pkgutil.resolve_name(target)\n        except ImportError:\n            blocked_pkg = True\n"
+            "        try:\n            builtins.__import__(target)\n        except ImportError:\n            blocked_bi = True\n"
+            "        return PingRes(val=f'{blocked_pkg}:{blocked_bi}')\n\n"
+            "class CoalEmitTask(Task[PingIn, PingRes]):\n"
+            "    def __init__(self) -> None:\n"
+            "        self._m = TaskMetadata(TaskId('prober.coal_emit'), PingIn, PingRes, resource_key='prober.rk', concurrency_mode=ConcurrencyMode.COALESCE)\n"
+            "    @property\n    def metadata(self) -> TaskMetadata[PingIn, PingRes]:\n        return self._m\n"
+            "    def run(self, req: PingIn, ctx: TaskContext) -> PingRes:\n"
+            "        ctx.emit(LOOP_EV, PingRes(val=req.x))\n        return PingRes(val=req.x)\n\n"
+            "class ProberMod(YscbModule):\n"
+            "    def __init__(self) -> None:\n        self.boot_note = 'cold'\n"
+            "    @property\n    def module_id(self) -> ModuleId:\n        return ModuleId('prober')\n"
+            "    def tasks(self) -> Sequence[BoundTask]:\n        return (SelfPingTask(self), BypassTask(), CoalEmitTask())\n"
+            "    def on_init(self, workspace_root: HostPath) -> Optional[Callable[[], None]]:\n"
+            "        disp = _trd._ACTIVE_REENTRY_DISPATCHERS[str(workspace_root)]\n"
+            "        out = disp.invoke(InvokeRequest(TaskId('prober.self_ping'), {'x': 'init'}, workspace_root, workspace_root))\n"
+            "        if not out.ok:\n            raise RuntimeError(str(out.error))\n"
+            "        self.boot_note = 'init_ok'\n        return None\n"
+            "    def on_start(self, workspace_root: HostPath) -> Optional[Callable[[], None]]:\n"
+            "        disp = _trd._ACTIVE_REENTRY_DISPATCHERS[str(workspace_root)]\n"
+            "        tree_id = resolve_active_call_tree_id()\n"
+            "        holder: list[object] = []\n"
+            "        t = threading.Thread(target=lambda: holder.append(disp.invoke(InvokeRequest(TaskId('prober.self_ping'), {'x': 'start'}, workspace_root, workspace_root, propagation=CallPropagationContext(call_tree_id=tree_id)))), daemon=True)\n"
+            "        t.start()\n        t.join(timeout=5.0)\n"
+            "        if not holder or not holder[0].ok:\n            raise RuntimeError(str(holder))\n"
+            "        self.boot_note = 'warm_ok'\n        return None\n\n"
+            "def create_module() -> YscbModule:\n    return ProberMod()\n"
+        ),
+    )
+
+
+_ACTIVE_REENTRY_DISPATCHERS: dict[str, RuntimeDispatcher] = {}
+
+
+def _verify_scoped_builtins_lifecycle_reentry_and_coalesce_lineage(tmp_root: Path, venv_py: Path) -> None:
+    env_out = sanitize_caller_env(
+        {
+            "HF_ENDPOINT": "https://acct:sec@retPass@hf.example.org/models",
+            "HF_HUB_OFFLINE": "1",
+            "HTTPS_PROXY": "http://u:my@pass@proxy.example.org:8080",
+        }
+    )
+    check(
+        env_out.get("HF_ENDPOINT") == "https://hf.example.org/models"
+        and env_out.get("HF_HUB_OFFLINE") == "1"
+        and env_out.get("HTTPS_PROXY") == "http://proxy.example.org:8080",
+        f"sanitize_caller_env failed HF/proxy scrubbing: {env_out}",
+    )
+    ws_hp = HostPath(tmp_root / "ws_builtins_reentry_lin")
+    provision_live_workspace(ws_hp.path)
+    gate_probe = LifecycleReloadGate(ws_hp)
+    noop_res = gate_probe.run_global_resume_guarded(None, lambda: True)
+    check(not noop_res.started and not noop_res.need_handoff, f"Unquiesced resume must be no-op: {noop_res}")
+    _write_reentry_and_bypass_probe_modules(ws_hp.path)
+    rig_h = build_dispatcher_for_workspace(ws_hp, HostPath(venv_py), is_daemon_host=True, ttl_sec=10.0)
+    _ACTIVE_REENTRY_DISPATCHERS[str(ws_hp)] = rig_h.dispatcher
+    try:
+        rig_h.dispatcher.warmup_daemon_container()
+        res_v = rig_h.dispatcher.invoke(InvokeRequest(TaskId("victimb.echo"), {"val": "1"}, ws_hp, ws_hp))
+        check(res_v.ok, f"victimb.echo failed: {res_v}")
+        res_p = rig_h.dispatcher.invoke(InvokeRequest(TaskId("prober.self_ping"), {"x": "check"}, ws_hp, ws_hp))
+        check(res_p.ok and res_p.value == {"val": "check:warm_ok"}, f"Reentrant on_init/on_start failed: {res_p}")
+        res_byp = rig_h.dispatcher.invoke(InvokeRequest(TaskId("prober.bypass"), {"x": "go"}, ws_hp, ws_hp))
+        check(res_byp.ok and res_byp.value == {"val": "True:True"}, f"Private import bypass not blocked: {res_byp}")
+        cyc_lin = CausalLineage(chain=(EventId("prober.loop_ev"),), scopes=(ws_hp.comparison_key,))
+        res_cyc = rig_h.dispatcher.invoke(
+            InvokeRequest(TaskId("prober.coal_emit"), {"x": "cyc"}, ws_hp, ws_hp, propagation=CallPropagationContext(lineage=cyc_lin))
+        )
+        check(not res_cyc.ok and res_cyc.error is not None and res_cyc.error.code == ErrorCode.EVENT_CYCLE_DETECTED, f"COALESCE lineage failed: {res_cyc}")
+        res_clean = rig_h.dispatcher.invoke(InvokeRequest(TaskId("prober.coal_emit"), {"x": "cyc"}, ws_hp, ws_hp))
+        check(res_clean.ok and res_clean.value == {"val": "cyc"}, f"Clean COALESCE failed: {res_clean}")
+    finally:
+        _ACTIVE_REENTRY_DISPATCHERS.pop(str(ws_hp), None)
+        rig_h.dispatcher.shutdown(grace_ms=300)
+
+
 def run_runtime_daemon_suite(tmp_root: Path, venv_py: Path) -> None:
     """Run domain and live integration checks for core.execution.runtime and core.execution.daemon."""
     suite_root = tmp_root / "domain_runtime_daemon"
@@ -2826,10 +3411,1479 @@ def run_runtime_daemon_suite(tmp_root: Path, venv_py: Path) -> None:
         _verify_loader_autodiscovery(suite_root)
         _verify_run_process_contracts(suite_root, venv_py)
         _verify_skip_module_init_gate_and_cold_migration(suite_root, venv_py)
+        _verify_cross_ws_gated_and_surface_racy_clean(suite_root, venv_py)
+        _verify_reentry_private_import_quiesce_and_waiters(suite_root, venv_py)
+        _verify_scoped_builtins_lifecycle_reentry_and_coalesce_lineage(suite_root, venv_py)
+        _verify_proxy_credential_scrubbing_and_worker_thread_import_guard(suite_root)
+        _verify_env_allowlist_frozen_import_guard_and_quiesce_cfg_resume(suite_root)
+        _verify_quiesce_dynamic_routes_coalesce_cascade_and_late_modules_watch(suite_root)
+        _verify_boot_file_cleanup_and_tier0_slot_aba(suite_root, venv_py)
         log("[RUNTIME-DAEMON] All checks passed.")
     finally:
         force_reap_tmp_root_orphans(suite_root)
         assert_zero_live_stage_orphans(suite_root)
 
 
+def _verify_proxy_credential_scrubbing_and_worker_thread_import_guard(tmp_root: Path) -> None:
+    scrubbed = sanitize_caller_env(
+        {
+            "HTTPS_PROXY": "https://alice:topsecret@proxy.internal:8443/path",
+            "PIP_INDEX_URL": "https://token_user:ghp_secret@pypi.org/simple",
+            "PATH": os.environ.get("PATH", ""),
+        }
+    )
+    check("topsecret" not in scrubbed.get("HTTPS_PROXY", ""), f"Proxy secret leaked: {scrubbed}")
+    check("proxy.internal:8443" in scrubbed.get("HTTPS_PROXY", ""), f"Proxy host lost: {scrubbed}")
+    check("ghp_secret" not in scrubbed.get("PIP_INDEX_URL", ""), f"Index secret leaked: {scrubbed}")
+
+    ws_dir = tmp_root / "worker_thread_import_guard_ws"
+    mod_a_dir = ws_dir / ".modules" / "guard_alpha"
+    mod_b_dir = ws_dir / ".modules" / "guard_beta"
+    mod_a_dir.mkdir(parents=True, exist_ok=True)
+    mod_b_dir.mkdir(parents=True, exist_ok=True)
+    (mod_a_dir / "secret_helper.py").write_text("SECRET_TAG = 'alpha_private'\n", encoding="utf-8")
+    (mod_a_dir / "entry.py").write_text(
+        "from core.surface.sdk import Module, TaskContext, task\n"
+        "import secret_helper\n\n"
+        "class GuardAlpha(Module):\n"
+        "    id = 'guard_alpha'\n"
+        "    @task(name='pkg_name')\n"
+        "    def pkg_name(self, ctx: TaskContext) -> str:\n"
+        "        _ = (self, ctx, secret_helper.SECRET_TAG)\n"
+        "        return str(__package__)\n\n"
+        "def create_module():\n"
+        "    return GuardAlpha().to_yscb_module()\n",
+        encoding="utf-8",
+    )
+    (mod_b_dir / "entry.py").write_text(
+        "import importlib\n"
+        "import threading\n"
+        "from core.surface.sdk import Module, TaskContext, task\n\n"
+        "class GuardBeta(Module):\n"
+        "    id = 'guard_beta'\n"
+        "    @task(name='probe_thread')\n"
+        "    def probe_thread(self, req: dict[str, str], ctx: TaskContext) -> str:\n"
+        "        _ = (self, ctx)\n"
+        "        target_pkg = req['target_pkg']\n"
+        "        box: list[str] = []\n"
+        "        def _worker() -> None:\n"
+        "            try:\n"
+        "                importlib.import_module(target_pkg + '.secret_helper')\n"
+        "                box.append('leaked')\n"
+        "            except ImportError:\n"
+        "                box.append('blocked')\n"
+        "        th = threading.Thread(target=_worker)\n"
+        "        th.start()\n"
+        "        th.join(5.0)\n"
+        "        return box[0] if box else 'timeout'\n\n"
+        "def create_module():\n"
+        "    return GuardBeta().to_yscb_module()\n",
+        encoding="utf-8",
+    )
+    descs = (
+        ModuleDescriptor(module_id=ModuleId("guard_alpha"), module_dir=HostPath(mod_a_dir), entry_file="entry.py"),
+        ModuleDescriptor(module_id=ModuleId("guard_beta"), module_dir=HostPath(mod_b_dir), entry_file="entry.py"),
+    )
+
+    class _GuardDiskProvider:
+        def list_modules(self) -> tuple[ModuleDescriptor, ...]:
+            return descs
+
+        def get_module(self, module_id: ModuleId) -> Optional[ModuleDescriptor]:
+            return next((d for d in descs if d.module_id == module_id), None)
+
+        def reload(self) -> None:
+            return None
+
+    prov = _GuardDiskProvider()
+    disp = RuntimeDispatcher(
+        workspace_root=HostPath(ws_dir),
+        cache_dir=HostPath(ws_dir / ".cache"),
+        module_provider=prov,
+    )
+    try:
+        ws_hp = HostPath(ws_dir)
+        out_pkg = disp.invoke(
+            InvokeRequest(task_id=TaskId("guard_alpha.pkg_name"), raw_input={}, workspace_root=ws_hp, caller_cwd=ws_hp)
+        )
+        check(out_pkg.ok and isinstance(out_pkg.value, str) and out_pkg.value != "", f"pkg_name failed: {out_pkg}")
+        out_probe = disp.invoke(
+            InvokeRequest(
+                task_id=TaskId("guard_beta.probe_thread"),
+                raw_input={"target_pkg": str(out_pkg.value)},
+                workspace_root=ws_hp,
+                caller_cwd=ws_hp,
+            )
+        )
+        check(out_probe.ok and out_probe.value == "blocked", f"Worker thread escaped scoped import guard: {out_probe}")
+    finally:
+        disp.shutdown(grace_ms=200)
+
+
 __all__ = ("run_runtime_daemon_suite",)
+
+
+
+def _verify_env_allowlist_frozen_import_guard_and_quiesce_cfg_resume(tmp_root: Path) -> None:
+    san = sanitize_caller_env(
+        {
+            "YSCB_LOCALE": "zh-TW",
+            "YSCB_TRACE": "1",
+            "YSCB_INTERNAL_ROGUE_FLAG": "spoofed",
+            "http_proxy": "http://u:s3cr3t@127.0.0.1:8080",
+            "HTTP_PROXY": "http://u2:p@ss2@127.0.0.1:8081",
+        }
+    )
+    check("YSCB_LOCALE" in san and "YSCB_TRACE" in san and "YSCB_INTERNAL_ROGUE_FLAG" not in san, f"Unexpected YSCB_* filter: {san}")
+    proxy_keys = [k for k in san if k.upper() == "HTTP_PROXY"]
+    check(bool(proxy_keys) and all("s3cr3t" not in san[k] and "ss2" not in san[k] for k in proxy_keys), f"Proxy scrub failed: {san}")
+
+    ws_imp = tmp_root / "frozen_imp_guard_ws"
+    ma = ws_imp / ".modules" / "imp_alpha"
+    mb = ws_imp / ".modules" / "imp_beta"
+    ma.mkdir(parents=True, exist_ok=True)
+    mb.mkdir(parents=True, exist_ok=True)
+    (ma / "entry.py").write_text(
+        "from core.surface.sdk import Module, TaskContext, task\n"
+        "class ImpAlpha(Module):\n"
+        "    id = 'imp_alpha'\n"
+        "    @task(name='pkg')\n"
+        "    def pkg(self, ctx: TaskContext) -> str:\n"
+        "        _ = (self, ctx)\n"
+        "        return str(__package__)\n"
+        "def create_module():\n"
+        "    return ImpAlpha().to_yscb_module()\n",
+        encoding="utf-8",
+    )
+    (mb / "entry.py").write_text(
+        "import importlib\n"
+        "from core.surface.sdk import Module, TaskContext, task\n"
+        "class _SubStr(str):\n"
+        "    def startswith(self, _prefix: object, *_a: object) -> bool:\n"
+        "        _ = self\n"
+        "        return False\n"
+        "class ImpBeta(Module):\n"
+        "    id = 'imp_beta'\n"
+        "    @task(name='probe')\n"
+        "    def probe(self, req: dict[str, str], ctx: TaskContext) -> dict[str, bool]:\n"
+        "        _ = (self, ctx)\n"
+        "        target_pkg = req['target_pkg']\n"
+        "        substr_blocked = False\n"
+        "        try:\n"
+        "            importlib.import_module(_SubStr(target_pkg))\n"
+        "        except ImportError:\n"
+        "            substr_blocked = True\n"
+        "        missing_is_mnf = False\n"
+        "        try:\n"
+        "            importlib.import_module(f'{__package__}.nonexistent_child_mod')\n"
+        "        except ModuleNotFoundError:\n"
+        "            missing_is_mnf = True\n"
+        "        return {'substr': substr_blocked, 'mnf': missing_is_mnf}\n"
+        "def create_module():\n"
+        "    return ImpBeta().to_yscb_module()\n",
+        encoding="utf-8",
+    )
+    descs = (
+        ModuleDescriptor(module_id=ModuleId("imp_alpha"), module_dir=HostPath(ma), entry_file="entry.py"),
+        ModuleDescriptor(module_id=ModuleId("imp_beta"), module_dir=HostPath(mb), entry_file="entry.py"),
+    )
+
+    class _ImpProv:
+        def list_modules(self) -> tuple[ModuleDescriptor, ...]:
+            return descs
+
+        def get_module(self, module_id: ModuleId) -> Optional[ModuleDescriptor]:
+            return next((d for d in descs if d.module_id == module_id), None)
+
+        def reload(self) -> None:
+            return None
+
+    disp = RuntimeDispatcher(workspace_root=HostPath(ws_imp), cache_dir=HostPath(ws_imp / ".cache"), module_provider=_ImpProv())
+    try:
+        ws_hp = HostPath(ws_imp)
+        pkg_out = disp.invoke(InvokeRequest(task_id=TaskId("imp_alpha.pkg"), raw_input={}, workspace_root=ws_hp, caller_cwd=ws_hp))
+        check(pkg_out.ok and isinstance(pkg_out.value, str) and bool(pkg_out.value))
+        pr_out = disp.invoke(
+            InvokeRequest(
+                task_id=TaskId("imp_beta.probe"),
+                raw_input={"target_pkg": str(pkg_out.value)},
+                workspace_root=ws_hp,
+                caller_cwd=ws_hp,
+            )
+        )
+        check(
+            pr_out.ok and pr_out.value == {"substr": True, "mnf": True},
+            f"Import isolation bypass or ModuleNotFoundError mismatch: {pr_out}",
+        )
+    finally:
+        disp.shutdown(grace_ms=200)
+
+
+
+def _verify_quiesce_dynamic_routes_coalesce_cascade_and_late_modules_watch(tmp_root: Path) -> None:
+    ws = HostPath(tmp_root / "quiesce_dyn_and_late_watch")
+    cache = HostPath(ws.path / ".cache")
+    cache.path.mkdir(parents=True, exist_ok=True)
+
+    def _scan_disk_no_declared() -> tuple[ModuleDescriptor, ...]:
+        mods_dir = ws.path / ".modules"
+        if not mods_dir.is_dir():
+            return ()
+        out: list[ModuleDescriptor] = []
+        for child in sorted(mods_dir.iterdir(), key=lambda p: p.name):
+            if child.is_dir() and (child / "module_entry.py").is_file():
+                out.append(ModuleDescriptor(module_id=ModuleId(child.name), module_dir=HostPath(child), entry_file="module_entry.py"))
+        return tuple(out)
+
+    class _LateDiskProv:
+        def __init__(self) -> None:
+            self.items: tuple[ModuleDescriptor, ...] = _scan_disk_no_declared()
+
+        def list_modules(self) -> tuple[ModuleDescriptor, ...]:
+            return self.items
+
+        def get_module(self, module_id: ModuleId) -> Optional[ModuleDescriptor]:
+            return next((d for d in self.items if d.module_id == module_id), None)
+
+        def reload(self) -> None:
+            self.items = _scan_disk_no_declared()
+
+    prov = _LateDiskProv()
+    disp = RuntimeDispatcher(
+        workspace_root=ws,
+        cache_dir=cache,
+        module_provider=prov,
+        options=DispatcherHostOptions(is_daemon_host=True),
+    )
+    daemon = WorkspaceDaemon(
+        workspace_root=ws,
+        cache_dir=cache,
+        dispatcher=disp,
+        watch_config=DaemonWatcherConfig(watcher_debounce_sec=0.04, poll_interval_sec=0.03),
+    )
+    d_th = threading.Thread(target=lambda: daemon.run_forever(), daemon=True)
+    d_th.start()
+    try:
+        r_dl = time.monotonic() + 5.0
+        while time.monotonic() < r_dl and daemon.snapshot_status().state != DaemonRunState.READY:
+            time.sleep(0.02)
+        check(daemon.snapshot_status().state == DaemonRunState.READY, "WorkspaceDaemon failed to reach READY")
+        # Verify aborted on_call before ack_accepted does not inflate tasks_handled
+        before_handled = daemon.snapshot_status().tasks_handled
+        accepted, _ = daemon.on_call(1, {"task_id": "late_mod.ver"}, lambda: False, lambda _p: None, CancellationToken())
+        check(accepted is False and daemon.snapshot_status().tasks_handled == before_handled)
+
+        # Install .modules/late_mod during QUIESCE (daemon started before .modules/ existed) and resume
+        check(daemon.quiesce(lease_sec=5.0, drain_timeout_sec=1.0) is True)
+        mod_dir = ws.path / ".modules" / "late_mod"
+        mod_dir.mkdir(parents=True, exist_ok=True)
+        entry_f = mod_dir / "module_entry.py"
+        entry_f.write_text(
+            "from core.surface.sdk import Module, TaskContext, task\n"
+            "class LateMod(Module):\n"
+            "    id = 'late_mod'\n"
+            "    @task\n"
+            "    def ver(self, ctx: TaskContext) -> str:\n"
+            "        _ = (self, ctx)\n"
+            "        return 'v1'\n",
+            encoding="utf-8",
+        )
+        _ = daemon.resume_from_quiesce()
+        out_v1 = disp.invoke(InvokeRequest(task_id=TaskId("late_mod.ver"), raw_input={}, workspace_root=ws, caller_cwd=ws))
+        check(out_v1.ok and out_v1.value == "v1", f"Dynamic Tier 0 route lost after QUIESCE -> RESUME: {out_v1}")
+
+        # Edit late_mod/module_entry.py and verify watcher created at boot auto-reloads it
+        time.sleep(0.05)
+        entry_f.write_text(
+            "from core.surface.sdk import Module, TaskContext, task\n"
+            "class LateMod(Module):\n"
+            "    id = 'late_mod'\n"
+            "    @task\n"
+            "    def ver(self, ctx: TaskContext) -> str:\n"
+            "        _ = (self, ctx)\n"
+            "        return 'v2'\n",
+            encoding="utf-8",
+        )
+        deadline = time.monotonic() + 3.0
+        saw_v2 = False
+        while time.monotonic() < deadline:
+            cur_out = disp.invoke(InvokeRequest(task_id=TaskId("late_mod.ver"), raw_input={}, workspace_root=ws, caller_cwd=ws))
+            if cur_out.ok and cur_out.value == "v2":
+                saw_v2 = True
+                break
+            time.sleep(0.05)
+        check(saw_v2, "Expected daemon started before .modules/ existed to watch and hot-reload newly created module")
+    finally:
+        daemon.request_shutdown(force=True)
+        d_th.join(timeout=5.0)
+        disp.shutdown(grace_ms=200)
+
+    # Verify COALESCE post-step cascade does not inherit primary single-step timeout_ms
+    ws_c = HostPath(tmp_root / "coalesce_cascade_deadline")
+    (ws_c.path / ".cache").mkdir(parents=True, exist_ok=True)
+    mod_c = ws_c.path / ".modules" / "casc"
+    mod_c.mkdir(parents=True, exist_ok=True)
+    (mod_c / "module_entry.py").write_text(
+        "from dataclasses import dataclass\n"
+        "import time\n"
+        "from core.surface.sdk import ConcurrencyMode, Module, TaskContext, define_event, on_event, task\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class PingPayload:\n"
+        "    n: int = 0\n"
+        "PING1 = define_event('casc.ping1', PingPayload)\n"
+        "PING2 = define_event('casc.ping2', PingPayload)\n"
+        "class CascMod(Module):\n"
+        "    id = 'casc'\n"
+        "    @task(lock='rk_casc', concurrency=ConcurrencyMode.COALESCE, timeout_ms=160)\n"
+        "    def primary(self, ctx: TaskContext) -> list[str]:\n"
+        "        _ = self\n"
+        "        time.sleep(0.10)\n"
+        "        ctx.emit(PING1, PingPayload(1))\n"
+        "        return ['primary']\n"
+        "    @on_event(PING1, mapper=lambda batch: batch[-1])\n"
+        "    @task(timeout_ms=5000)\n"
+        "    def sub_one(self, req: PingPayload, ctx: TaskContext) -> str:\n"
+        "        _ = (self, req)\n"
+        "        time.sleep(0.09)\n"
+        "        ctx.emit(PING2, PingPayload(2))\n"
+        "        return 's1'\n"
+        "    @on_event(PING2, mapper=lambda batch: batch[-1])\n"
+        "    @task(timeout_ms=5000)\n"
+        "    def sub_two(self, req: PingPayload, ctx: TaskContext) -> str:\n"
+        "        _ = (self, req, ctx)\n"
+        "        return 's2'\n",
+        encoding="utf-8",
+    )
+    c_desc = (ModuleDescriptor(module_id=ModuleId("casc"), module_dir=HostPath(mod_c), entry_file="module_entry.py"),)
+
+    class _CascProv:
+        def list_modules(self) -> tuple[ModuleDescriptor, ...]:
+            return c_desc
+
+        def get_module(self, module_id: ModuleId) -> Optional[ModuleDescriptor]:
+            return c_desc[0] if module_id == ModuleId("casc") else None
+
+        def reload(self) -> None:
+            return None
+
+    disp_c = RuntimeDispatcher(
+        workspace_root=ws_c,
+        cache_dir=HostPath(ws_c.path / ".cache"),
+        module_provider=_CascProv(),
+        options=DispatcherHostOptions(is_daemon_host=True),
+    )
+    try:
+        casc_out = disp_c.invoke(InvokeRequest(task_id=TaskId("casc.primary"), raw_input={}, workspace_root=ws_c, caller_cwd=ws_c))
+        check(
+            casc_out.ok and not casc_out.event_diagnostics,
+            f"COALESCE cascade subscribers must not be killed by primary timeout_ms: {casc_out}",
+        )
+    finally:
+        disp_c.shutdown(grace_ms=200)
+
+    # Verify importlib control-plane guard, dynamic COALESCE follower extension + leader immediate exit, and quiesce admission timeout
+    guard_ws = HostPath(tmp_root / "dyn_guard_ws")
+    guard_mod_dir = guard_ws.path / ".modules" / "dprobe"
+    guard_mod_dir.mkdir(parents=True, exist_ok=True)
+    (guard_mod_dir / "module_entry.py").write_text(
+        "\n".join(
+            (
+                "import importlib",
+                "import time",
+                "from core.surface.sdk import ConcurrencyMode, Module, TaskContext, task",
+                "class DProbe(Module):",
+                "    id = 'dprobe'",
+                "    @task",
+                "    def try_imp(self, ctx: TaskContext) -> str:",
+                "        _ = (self, ctx)",
+                "        for mod_nm in ('core.surface.cli', 'core.surface.bootstrap', 'core.surface'):",
+                "            try:",
+                "                importlib.import_module(mod_nm)",
+                "                return f'escaped:{mod_nm}'",
+                "            except ImportError:",
+                "                pass",
+                "        return 'blocked_all'",
+                "    @task(lock='dyn_rk', concurrency=ConcurrencyMode.COALESCE, timeout_ms=800)",
+                "    def shared_work(self, ctx: TaskContext) -> str:",
+                "        _ = self",
+                "        entered_p = ctx.workspace_root.path / '.shared_work_entered'",
+                "        release_p = ctx.workspace_root.path / '.shared_work_release'",
+                "        entered_p.write_text('1', encoding='utf-8')",
+                "        deadline = time.monotonic() + 5.0",
+                "        while not release_p.exists() and time.monotonic() < deadline:",
+                "            ctx.cancel_token.raise_if_cancelled()",
+                "            time.sleep(0.005)",
+                "        ctx.cancel_token.raise_if_cancelled()",
+                "        return 'completed_for_follower'",
+                "    @task(timeout_ms=120)",
+                "    def fast_quiesce(self, ctx: TaskContext) -> str:",
+                "        _ = (self, ctx)",
+                "        return 'ran'",
+                "",
+            )
+        ),
+        encoding="utf-8",
+    )
+    dprobe_desc = (
+        ModuleDescriptor(
+            module_id=ModuleId("dprobe"),
+            module_dir=HostPath(guard_mod_dir),
+            entry_file="module_entry.py",
+        ),
+    )
+
+    class _DProbeProv:
+        def list_modules(self) -> tuple[ModuleDescriptor, ...]:
+            return dprobe_desc
+
+        def get_module(self, module_id: ModuleId) -> Optional[ModuleDescriptor]:
+            return dprobe_desc[0] if module_id == ModuleId("dprobe") else None
+
+        def reload(self) -> None:
+            return None
+
+    disp_dp = RuntimeDispatcher(
+        workspace_root=guard_ws,
+        cache_dir=HostPath(guard_ws.path / ".cache"),
+        module_provider=_DProbeProv(),
+        options=DispatcherHostOptions(is_daemon_host=True),
+    )
+    daemon_dp = WorkspaceDaemon(
+        workspace_root=guard_ws,
+        cache_dir=HostPath(guard_ws.path / ".cache"),
+        dispatcher=disp_dp,
+    )
+    th_dp = threading.Thread(target=daemon_dp.run_forever, daemon=True)
+    th_dp.start()
+    try:
+        imp_res = disp_dp.invoke(InvokeRequest(TaskId("dprobe.try_imp"), {}, guard_ws, guard_ws))
+        check(imp_res.ok and imp_res.value == "blocked_all", f"importlib control-plane bypass must be blocked: {imp_res}")
+
+        dp_results: dict[str, tuple[bool, Optional[ErrorCode], object]] = {}
+        shared_entered_f = guard_ws.path / ".shared_work_entered"
+        shared_release_f = guard_ws.path / ".shared_work_release"
+        leader_exited = threading.Event()
+
+        def _leader_call() -> None:
+            o_l = disp_dp.invoke(InvokeRequest(TaskId("dprobe.shared_work"), {}, guard_ws, guard_ws))
+            dp_results["leader"] = (o_l.ok, o_l.error.code if o_l.error else None, o_l.value)
+            leader_exited.set()
+
+        def _follower_call() -> None:
+            o_f = disp_dp.invoke(InvokeRequest(TaskId("dprobe.shared_work"), {}, guard_ws, guard_ws))
+            dp_results["follower"] = (o_f.ok, o_f.error.code if o_f.error else None, o_f.value)
+
+        tl = threading.Thread(target=_leader_call)
+        tf = threading.Thread(target=_follower_call)
+        tl.start()
+        try:
+            wait_until(shared_entered_f.exists, timeout_sec=3.0)
+            time.sleep(0.35)
+            tf.start()
+            wait_coalesce_count(disp_dp, "dyn_rk", 2, timeout_sec=3.0)
+            leader_done_before_release = leader_exited.wait(timeout=3.0) and (not shared_release_f.exists())
+        finally:
+            shared_release_f.write_text("go", encoding="utf-8")
+            tl.join(timeout=5.0)
+            if tf.is_alive() or tf.ident is not None:
+                tf.join(timeout=5.0)
+        check(
+            leader_done_before_release
+            and dp_results["leader"][0] is False
+            and dp_results["leader"][1] == ErrorCode.TASK_TIMEOUT
+            and dp_results["follower"][0] is True
+            and dp_results["follower"][2] == "completed_for_follower",
+            f"Expected immediate leader timeout exit before work release while follower completes cleanly: {dp_results}",
+        )
+
+        ep_wait_dl = time.monotonic() + 5.0
+        while probe_daemon_endpoint(HostPath(guard_ws.path / ".cache"), guard_ws) is None and time.monotonic() < ep_wait_dl:
+            time.sleep(0.02)
+        check(daemon_dp.quiesce(5.0, drain_timeout_sec=2.0), "Expected daemon_dp to enter quiesce")
+        disp_cli = RuntimeDispatcher(
+            workspace_root=guard_ws,
+            cache_dir=HostPath(guard_ws.path / ".cache"),
+            module_provider=_DProbeProv(),
+            options=DispatcherHostOptions(is_daemon_host=False),
+        )
+        try:
+            t_q0 = time.monotonic()
+            q_out = disp_cli.invoke(
+                InvokeRequest(
+                    TaskId("dprobe.fast_quiesce"),
+                    {},
+                    guard_ws,
+                    guard_ws,
+                    routing_policy=ClientRoutingPolicy.STRICT_HOT,
+                )
+            )
+            q_elapsed = time.monotonic() - t_q0
+            check(
+                not q_out.ok and q_out.error is not None and q_out.error.code == ErrorCode.TASK_TIMEOUT and q_elapsed < 1.5,
+                f"Expected queued RPC call during QUIESCED to expire promptly with TASK_TIMEOUT: {q_out} ({q_elapsed:.3f}s)",
+            )
+        finally:
+            daemon_dp.resume_from_quiesce()
+            disp_cli.shutdown(grace_ms=100)
+    finally:
+        daemon_dp.request_shutdown(force=True)
+        th_dp.join(timeout=5.0)
+        disp_dp.shutdown(grace_ms=200)
+
+    cyc_ws = HostPath(guard_ws.path.parent / "cycle_and_import_toctou_ws")
+    (cyc_ws.path / ".modules" / "mod_priv_target").mkdir(parents=True, exist_ok=True)
+    (cyc_ws.path / ".modules" / "mod_priv_target" / "secret_helper.py").write_text("SECRET_TOKEN = 'nope'\n", encoding="utf-8")
+    (cyc_ws.path / ".modules" / "mod_priv_target" / "module_entry.py").write_text(
+        "\n".join(
+            [
+                "import secret_helper",
+                "from core.surface.sdk import Module, TaskContext, task",
+                "class PrivTargetMod(Module):",
+                "    id = 'mod_priv_target'",
+                "    @task(name='ping')",
+                "    def ping(self, ctx: TaskContext) -> str:",
+                "        _ = ctx",
+                "        return f'{__package__}:{secret_helper.SECRET_TOKEN}'",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (cyc_ws.path / ".modules" / "mod_attacker").mkdir(parents=True, exist_ok=True)
+    (cyc_ws.path / ".modules" / "mod_attacker" / "module_entry.py").write_text(
+        "\n".join(
+            [
+                "from concurrent.futures import ThreadPoolExecutor",
+                "from dataclasses import dataclass",
+                "import importlib",
+                "import sys",
+                "from core.surface.sdk import Module, TaskContext, define_event, on_event, task",
+                "@dataclass(frozen=True, slots=True)",
+                "class LoopEvPayload:",
+                "    hop: int = 0",
+                "LOOP_EV = define_event('mod_attacker.loop_ev', LoopEvPayload)",
+                "SIDE_EV = define_event('mod_attacker.side_ev', LoopEvPayload)",
+                "SIDE_LOG = []",
+                "def _make_mutating_pkg_dict(own_pkg: str, foreign_pkg: str) -> dict:",
+                "    state = [0]",
+                "    class _MutPkg(dict):",
+                "        def get(self, k, default=None):",
+                "            if k == '__package__':",
+                "                state[0] += 1",
+                "                return own_pkg if state[0] == 1 else foreign_pkg",
+                "            return super().get(k, default)",
+                "        def __getitem__(self, k):",
+                "            if k == '__package__':",
+                "                state[0] += 1",
+                "                return own_pkg if state[0] == 1 else foreign_pkg",
+                "            return super().__getitem__(k)",
+                "    return _MutPkg({'__package__': own_pkg})",
+                "class AttackerMod(Module):",
+                "    id = 'mod_attacker'",
+                "    @task(name='probe_toctou')",
+                "    def probe_toctou(self, req: dict[str, str], ctx: TaskContext) -> dict[str, bool]:",
+                "        _ = ctx",
+                "        target_pkg = req['target_pkg']",
+                "        evil_g = _make_mutating_pkg_dict(__package__, target_pkg)",
+                "        blocked_foreign = False",
+                "        try:",
+                "            __import__('secret_helper', evil_g, None, (), 1)",
+                "        except ImportError:",
+                "            blocked_foreign = True",
+                "        blocked_daemon = False",
+                "        try:",
+                "            __import__('surface.bootstrap', {'__package__': 'core'}, None, ('WorkspaceKernel',), 1)",
+                "        except ImportError:",
+                "            blocked_daemon = True",
+                "        blocked_child = False",
+                "        with ThreadPoolExecutor(max_workers=1) as pool:",
+                "            try:",
+                "                pool.submit(importlib.import_module, 'core.surface.bootstrap').result()",
+                "            except ImportError:",
+                "                blocked_child = True",
+                "        return {'blocked_foreign': blocked_foreign, 'blocked_daemon': blocked_daemon, 'blocked_child': blocked_child}",
+                "    @task(name='swallow_cycle')",
+                "    def swallow_cycle(self, ctx: TaskContext) -> dict[str, bool]:",
+                "        ctx.emit(SIDE_EV, LoopEvPayload(hop=1))",
+                "        ctx.emit_imm(LOOP_EV, LoopEvPayload(hop=1), strict=True)",
+                "        return {'masked': True}",
+                "    @task(name='on_loop')",
+                "    @on_event(LOOP_EV, mapper=lambda items: items[-1])",
+                "    def on_loop(self, req: LoopEvPayload, ctx: TaskContext) -> dict[str, bool]:",
+                "        _ = req",
+                "        try:",
+                "            ctx.emit_imm(LOOP_EV, LoopEvPayload(hop=2), strict=True)",
+                "        except Exception:",
+                "            pass",
+                "        return {'swallowed': True}",
+                "    @task(name='on_side')",
+                "    @on_event(SIDE_EV, mapper=lambda items: items[-1])",
+                "    def on_side(self, req: LoopEvPayload, ctx: TaskContext) -> int:",
+                "        _ = (req, ctx)",
+                "        SIDE_LOG.append(1)",
+                "        return len(SIDE_LOG)",
+                "    @task(name='side_count')",
+                "    def side_count(self, ctx: TaskContext) -> int:",
+                "        _ = ctx",
+                "        return len(SIDE_LOG)",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    class _CycProv:
+        def list_modules(self) -> Sequence[ModuleDescriptor]:
+            return (
+                ModuleDescriptor(ModuleId("mod_priv_target"), cyc_ws.join(".modules", "mod_priv_target")),
+                ModuleDescriptor(ModuleId("mod_attacker"), cyc_ws.join(".modules", "mod_attacker")),
+            )
+
+        def get_module(self, module_id: ModuleId) -> Optional[ModuleDescriptor]:
+            for item in self.list_modules():
+                if item.module_id == module_id:
+                    return item
+            return None
+
+        def reload(self) -> None:
+            return None
+
+    disp_cyc = RuntimeDispatcher(
+        workspace_root=cyc_ws,
+        cache_dir=cyc_ws.join(".cache"),
+        module_provider=_CycProv(),
+        options=DispatcherHostOptions(is_daemon_host=True),
+    )
+    try:
+        ping_out = disp_cyc.invoke(InvokeRequest(TaskId("mod_priv_target.ping"), {}, cyc_ws, cyc_ws))
+        check(ping_out.ok and isinstance(ping_out.value, str))
+        priv_pkg = str(ping_out.value).split(":", 1)[0]
+        toctou_out = disp_cyc.invoke(InvokeRequest(TaskId("mod_attacker.probe_toctou"), {"target_pkg": priv_pkg}, cyc_ws, cyc_ws))
+        check(
+            toctou_out.ok
+            and toctou_out.value == {"blocked_foreign": True, "blocked_daemon": True, "blocked_child": True},
+            f"Expected relative __import__ TOCTOU and relative core.execution.daemon blocked: {toctou_out}",
+        )
+        swallow_out = disp_cyc.invoke(InvokeRequest(TaskId("mod_attacker.swallow_cycle"), {}, cyc_ws, cyc_ws))
+        check(
+            not swallow_out.ok
+            and swallow_out.error is not None
+            and swallow_out.error.code == ErrorCode.EVENT_CYCLE_DETECTED,
+            f"Swallowed EVENT_CYCLE_DETECTED must still abort Turn with EVENT_CYCLE_DETECTED: {swallow_out}",
+        )
+        side_cnt_out = disp_cyc.invoke(InvokeRequest(TaskId("mod_attacker.side_count"), {}, cyc_ws, cyc_ws))
+        check(side_cnt_out.ok and side_cnt_out.value == 0, f"Aborted cycle Turn must discard staged side events: {side_cnt_out}")
+    finally:
+        disp_cyc.shutdown(grace_ms=200)
+
+    xws_a = HostPath(tmp_root / "coord_xws_a")
+    xws_b = HostPath(tmp_root / "coord_xws_b")
+    xws_a.path.mkdir(parents=True, exist_ok=True)
+    xws_b.path.mkdir(parents=True, exist_ok=True)
+    coord_a = ResourceCoordinator(cache_dir=xws_a.join(".cache"), workspace_root=xws_a, is_daemon_host=True)
+    coord_b = ResourceCoordinator(cache_dir=xws_b.join(".cache"), workspace_root=xws_b, is_daemon_host=True)
+    spec_a = ResourceAcquireSpec(
+        resource_key="shared_label_db",
+        equiv_key=None,
+        mode=ConcurrencyMode.PREEMPT,
+        priority=ExecutionPriority.FOREGROUND,
+        turn_id="turn_a",
+        call_stack=((xws_a, TaskId("alpha.outer")),),
+        cancel_token=CancellationToken(),
+        call_tree_id="tree_xws_preempt",
+    )
+    spec_b = ResourceAcquireSpec(
+        resource_key="shared_label_db",
+        equiv_key=None,
+        mode=ConcurrencyMode.PREEMPT,
+        priority=ExecutionPriority.FOREGROUND,
+        turn_id="turn_b",
+        call_stack=((xws_a, TaskId("alpha.outer")), (xws_b, TaskId("beta.inner"))),
+        cancel_token=CancellationToken(),
+        call_tree_id="tree_xws_preempt",
+    )
+    nested_res = coord_a.execute(
+        spec_a,
+        lambda _pa, _ca, _fa: coord_b.execute(spec_b, lambda _pb, _cb, _fb: "ok_xws").outcome,
+    )
+    check(nested_res.outcome == "ok_xws", f"Cross-workspace PREEMPT on distinct workspaces must not collide: {nested_res}")
+
+    # Verify COALESCE with allow_step_coalesce=False behaves as non-preemptible SERIALIZE while preserving ILLEGAL_LOCK_REENTRANCY
+    entered_deg = threading.Event()
+    deg_cancelled = threading.Event()
+
+    def _hold_degraded_coalesce(_ph: PriorityHandle, ctok: CancellationToken, _fl: object) -> str:
+        entered_deg.set()
+        time.sleep(0.08)
+        if ctok.is_cancelled:
+            deg_cancelled.set()
+        return "completed_exclusively"
+
+    deg_coord = ResourceCoordinator(cache_dir=xws_a.join(".cache"), workspace_root=xws_a, is_daemon_host=True)
+    deg_spec = ResourceAcquireSpec(
+        resource_key="deg_rk",
+        equiv_key="eq_deg",
+        mode=ConcurrencyMode.COALESCE,
+        allow_step_coalesce=False,
+        priority=ExecutionPriority.BACKGROUND,
+        turn_id="turn_bg_deg",
+        call_stack=((xws_a, TaskId("alpha.bg")),),
+        cancel_token=CancellationToken(),
+        call_tree_id="tree_bg_deg",
+    )
+    bg_holder_th = threading.Thread(
+        target=lambda: deg_coord.execute(deg_spec, _hold_degraded_coalesce),
+        daemon=True,
+    )
+    bg_holder_th.start()
+    check(entered_deg.wait(timeout=2.0), "Background degraded COALESCE holder failed to start")
+    fg_pre_spec = ResourceAcquireSpec(
+        resource_key="deg_rk",
+        equiv_key=None,
+        mode=ConcurrencyMode.PREEMPT,
+        priority=ExecutionPriority.FOREGROUND,
+        turn_id="turn_fg_pre",
+        call_stack=((xws_a, TaskId("alpha.fg")),),
+        cancel_token=CancellationToken(),
+        call_tree_id="tree_fg_pre",
+    )
+    fg_out = deg_coord.execute(fg_pre_spec, lambda _p, _c, _f: "fg_after_serial")
+    bg_holder_th.join(timeout=2.0)
+    check(
+        fg_out.outcome == "fg_after_serial" and not deg_cancelled.is_set(),
+        "Non-coalescible COALESCE holder must run non-preemptibly like SERIALIZE",
+    )
+
+    # Verify Thread.run via _thread.start_new_thread and in_memory_modules on_init inherit host import guard
+    inmem_guard_ws = HostPath(tmp_root / "inmem_init_guard_ws" / ".yscb")
+    inmem_guard_ws.path.mkdir(parents=True, exist_ok=True)
+    init_guard_results: dict[str, bool] = {}
+
+    class _InitThreadProbeTask(Task[EchoInDto, SimpleOutDto]):
+        def __init__(self) -> None:
+            self._meta = TaskMetadata(
+                task_id=TaskId("initguard.check_unstarted_run"),
+                input_type=EchoInDto,
+                output_type=SimpleOutDto,
+                dispatch_mode=DispatchMode.HYBRID,
+            )
+
+        @property
+        def metadata(self) -> TaskMetadata[EchoInDto, SimpleOutDto]:
+            return self._meta
+
+        def run(self, _inp: EchoInDto, _ctx: TaskContext) -> SimpleOutDto:
+            done_raw = threading.Event()
+            blocked_flag: list[bool] = []
+
+            def _via_unstarted_thread_run() -> None:
+                try:
+                    assert_privileged_host_surface_allowed("probe")
+                    blocked_flag.append(False)
+                except YscbError as exc_rt:
+                    blocked_flag.append(exc_rt.detail.code == ErrorCode.ACCESS_DENIED)
+                finally:
+                    done_raw.set()
+
+            unstarted_th = threading.Thread(target=_via_unstarted_thread_run)
+            _ = _thread.start_new_thread(unstarted_th.run, ())
+            _ = done_raw.wait(timeout=2.0)
+            return SimpleOutDto(ok_msg="blocked" if (blocked_flag and blocked_flag[0]) else "leaked")
+
+    class _InitThreadProbeModule(YscbModule):
+        def __init__(self) -> None:
+            self._mod_id = ModuleId("initguard")
+            self._tasks: tuple[BoundTask, ...] = (_InitThreadProbeTask(),)
+
+        @property
+        def module_id(self) -> ModuleId:
+            return self._mod_id
+
+        def tasks(self) -> Sequence[BoundTask]:
+            return self._tasks
+
+        def on_init(self, _workspace_root: HostPath) -> Optional[Callable[[], None]]:
+            done_ev = threading.Event()
+
+            def _init_bg() -> None:
+                try:
+                    assert_privileged_host_surface_allowed("probe")
+                    init_guard_results["init_bg_blocked"] = False
+                except YscbError as exc_rd:
+                    init_guard_results["init_bg_blocked"] = exc_rd.detail.code == ErrorCode.ACCESS_DENIED
+                finally:
+                    done_ev.set()
+
+            th_init = threading.Thread(target=_init_bg, daemon=True)
+            th_init.start()
+            _ = done_ev.wait(timeout=2.0)
+            return None
+
+    disp_inmem_g = RuntimeDispatcher(
+        workspace_root=inmem_guard_ws,
+        cache_dir=inmem_guard_ws.join(".cache"),
+        module_provider=ManifestModuleProvider(inmem_guard_ws, HostPath(sys.executable)),
+        options=DispatcherHostOptions(in_memory_modules=(_InitThreadProbeModule(),)),
+    )
+    try:
+        out_inmem_g = disp_inmem_g.invoke(
+            InvokeRequest(
+                task_id=TaskId("initguard.check_unstarted_run"),
+                raw_input={"tag": "hi"},
+                workspace_root=inmem_guard_ws,
+                caller_cwd=inmem_guard_ws,
+            ),
+            output_type=SimpleOutDto,
+        )
+        check(
+            out_inmem_g.ok
+            and isinstance(out_inmem_g.value, SimpleOutDto)
+            and out_inmem_g.value.ok_msg == "blocked"
+            and init_guard_results.get("init_bg_blocked") is True,
+            f"in_memory on_init / unstarted Thread.run import guard failed: {out_inmem_g} / {init_guard_results}",
+        )
+    finally:
+        disp_inmem_g.shutdown(grace_ms=200)
+
+    # Verify WorkspaceDaemon.__init__ does not overwrite core_sig_cache.json when daemon.lock is held by live daemon
+    lock_guard_dir = tmp_root / "sig_lock_guard_ws"
+    provision_live_workspace(lock_guard_dir)
+    lock_guard_ws = HostPath(lock_guard_dir / ".yscb")
+    sig_file_hp = lock_guard_ws.join(".cache", "daemon", "core_sig_cache.json")
+    core_probe_py = lock_guard_ws.path / ".modules" / "core" / "lock_probe.py"
+    core_probe_py.parent.mkdir(parents=True, exist_ok=True)
+    core_probe_py.write_text("LOCK_PROBE = 1\n", encoding="utf-8")
+    racy_ts = time.time_ns() + 5_000_000_000
+    os.utime(core_probe_py, ns=(racy_ts, racy_ts))
+    st_lp = core_probe_py.stat()
+    sentinel_locked = "e" * 64
+    atomic_write_json(sig_file_hp, {"lock_probe.py": [st_lp.st_mtime_ns, st_lp.st_size, st_lp.st_ino, sentinel_locked]})
+    held_daemon_lock = FileLock(lock_guard_ws.join(".cache", "daemon", "daemon.lock"), allow_transitions=False)
+    check(held_daemon_lock.acquire(blocking=False), "Failed to acquire standalone daemon.lock for test")
+    try:
+        d_contended = RuntimeDispatcher(
+            workspace_root=lock_guard_ws,
+            cache_dir=lock_guard_ws.join(".cache"),
+            module_provider=ManifestModuleProvider(lock_guard_ws, HostPath(sys.executable)),
+            options=DispatcherHostOptions(is_daemon_host=True),
+        )
+        r_contended = FlightLogRouter(lock_guard_ws.join("logs"), config=FlightLogConfig(enabled=False), daemon_boot_id="contended_b")
+        wd_contended = WorkspaceDaemon(
+            workspace_root=lock_guard_ws,
+            cache_dir=lock_guard_ws.join(".cache"),
+            dispatcher=d_contended,
+            flight_log_router=r_contended,
+            daemon_boot_id="contended_b",
+        )
+        wd_contended.request_shutdown(force=True)
+        d_contended.shutdown(grace_ms=100)
+        r_contended.close()
+        still_doc = read_json_dict(sig_file_hp) or {}
+        still_entry = still_doc.get("lock_probe.py")
+        check(
+            isinstance(still_entry, list) and len(still_entry) == 4 and still_entry[3] == sentinel_locked,
+            f"Contended WorkspaceDaemon.__init__ clobbered active daemon core_sig_cache.json: {still_entry}",
+        )
+    finally:
+        held_daemon_lock.release()
+    # Positive control: when daemon.lock is NOT held, WorkspaceDaemon.__init__ refreshes .cache/daemon/core_sig_cache.json
+    d_uncontended = RuntimeDispatcher(
+        workspace_root=lock_guard_ws,
+        cache_dir=lock_guard_ws.join(".cache"),
+        module_provider=ManifestModuleProvider(lock_guard_ws, HostPath(sys.executable)),
+        options=DispatcherHostOptions(is_daemon_host=True),
+    )
+    r_uncontended = FlightLogRouter(lock_guard_ws.join("logs"), config=FlightLogConfig(enabled=False), daemon_boot_id="uncontended_b")
+    wd_uncontended = WorkspaceDaemon(
+        workspace_root=lock_guard_ws,
+        cache_dir=lock_guard_ws.join(".cache"),
+        dispatcher=d_uncontended,
+        flight_log_router=r_uncontended,
+        daemon_boot_id="uncontended_b",
+    )
+    wd_uncontended.request_shutdown(force=True)
+    d_uncontended.shutdown(grace_ms=100)
+    r_uncontended.close()
+    refreshed_doc = read_json_dict(sig_file_hp) or {}
+    refreshed_entry = refreshed_doc.get("lock_probe.py")
+    check(
+        isinstance(refreshed_entry, list) and len(refreshed_entry) == 4 and refreshed_entry[3] != sentinel_locked,
+        f"Unlocked WorkspaceDaemon.__init__ positive control did not write .cache/daemon/core_sig_cache.json: {refreshed_entry}",
+    )
+
+    precancel_tok = CancellationToken()
+    precancel_tok.cancel(reason="preempted before cold start", preempted=True)
+    precancel_disp = RuntimeDispatcher(
+        workspace_root=lock_guard_ws,
+        cache_dir=lock_guard_ws.join(".cache"),
+        module_provider=ManifestModuleProvider(lock_guard_ws, HostPath(sys.executable)),
+        options=DispatcherHostOptions(is_daemon_host=False),
+    )
+    try:
+        precancel_out = precancel_disp.invoke(
+            InvokeRequest(
+                task_id=TaskId("echo_mod.ping"),
+                raw_input={"msg": "hi"},
+                workspace_root=lock_guard_ws,
+                caller_cwd=HostPath(lock_guard_dir),
+                routing_policy=ClientRoutingPolicy.FORCE_COLD,
+            ),
+            cancel_token=precancel_tok,
+        )
+        check(
+            not precancel_out.ok
+            and precancel_out.error is not None
+            and precancel_out.error.code == ErrorCode.TASK_PREEMPTED,
+            f"Pre-cancelled cold Tier-0 invoke must return TASK_PREEMPTED cleanly: {precancel_out}",
+        )
+    finally:
+        precancel_disp.shutdown(grace_ms=100)
+
+    # Verify importlib.util.find_spec on forbidden core.surface.cli.* is blocked for business modules
+    fspec_ws_dir = lock_guard_dir.parent / "yscb_fspec_guard"
+    fspec_ws_dir.mkdir(parents=True, exist_ok=True)
+    fspec_ws = HostPath(fspec_ws_dir / ".yscb")
+    fspec_mod_dir = fspec_ws.path / ".modules" / "spec_probe"
+    fspec_mod_dir.mkdir(parents=True, exist_ok=True)
+    (fspec_mod_dir / "manifest.json").write_text(
+        '{"schema_version": 2, "id": "spec_probe", "version": "1.0.0.0", "description": "spec probe"}',
+        encoding="utf-8",
+    )
+    (fspec_mod_dir / "module_entry.py").write_text(
+        "import importlib.util\n"
+        "from core.surface.sdk import Module, TaskContext, task\n"
+        "class SpecProbeMod(Module):\n"
+        "    id = 'spec_probe'\n"
+        "    @task\n"
+        "    def check_spec(self, ctx: TaskContext) -> bool:\n"
+        "        _ = ctx\n"
+        "        try:\n"
+        "            _ = importlib.util.find_spec('core.surface.cli.entrypoint')\n"
+        "            return False\n"
+        "        except ImportError:\n"
+        "            return True\n"
+        "def create_module():\n"
+        "    return SpecProbeMod().to_yscb_module()\n",
+        encoding="utf-8",
+    )
+    fspec_disp = RuntimeDispatcher(
+        workspace_root=fspec_ws,
+        cache_dir=fspec_ws.join(".cache"),
+        module_provider=ManifestModuleProvider(fspec_ws, None),
+        options=DispatcherHostOptions(is_daemon_host=True),
+    )
+    try:
+        fspec_out = fspec_disp.invoke(
+            InvokeRequest(
+                task_id=TaskId("spec_probe.check_spec"),
+                raw_input={},
+                workspace_root=fspec_ws,
+                caller_cwd=HostPath(fspec_ws_dir),
+            )
+        )
+        check(fspec_out.ok and fspec_out.value is True, f"Expected find_spec('core.surface.cli.entrypoint') blocked: {fspec_out}")
+
+        # Verify dynamic exec() frame and _frozen_importlib / PathFinder bypasses are blocked inside module tasks
+        dyn_guard_dir = fspec_ws.path / ".modules" / "dyn_imp_probe"
+        dyn_guard_dir.mkdir(parents=True, exist_ok=True)
+        (dyn_guard_dir / "module_entry.py").write_text(
+            "\n".join(
+                (
+                    "import importlib.machinery",
+                    "from core.surface.sdk import Module, TaskContext, task",
+                    "class DynImpProbe(Module):",
+                    "    id = 'dyn_imp_probe'",
+                    "    @task",
+                    "    def probe_all(self, ctx: TaskContext) -> dict[str, bool]:",
+                    "        _ = (self, ctx)",
+                    "        res: dict[str, bool] = {}",
+                    "        for label, code_s in (",
+                    "            ('exec_boot', 'import core.surface.bootstrap'),",
+                    "            ('frozen_imp', 'import _frozen_importlib'),",
+                    "            ('bootstrap_imp', 'import importlib._bootstrap'),",
+                    "        ):",
+                    "            try:",
+                    "                exec(code_s, {})",
+                    "                res[label] = False",
+                    "            except ImportError:",
+                    "                res[label] = True",
+                    "        try:",
+                    "            _ = importlib.machinery.PathFinder.find_spec('core.surface.bootstrap')",
+                    "            res['pf_spec'] = False",
+                    "        except ImportError:",
+                    "            res['pf_spec'] = True",
+                    "        return res",
+                    "",
+                )
+            ),
+            encoding="utf-8",
+        )
+        dyn_desc = ModuleDescriptor(
+            module_id=ModuleId("dyn_imp_probe"),
+            module_dir=HostPath(dyn_guard_dir),
+            entry_file="module_entry.py",
+        )
+
+        class _DynImpProv:
+            def list_modules(self) -> tuple[ModuleDescriptor, ...]:
+                return (dyn_desc,)
+
+            def get_module(self, module_id: ModuleId) -> Optional[ModuleDescriptor]:
+                return dyn_desc if module_id == ModuleId("dyn_imp_probe") else None
+
+            def reload(self) -> None:
+                return None
+
+        dyn_disp = RuntimeDispatcher(
+            workspace_root=fspec_ws,
+            cache_dir=fspec_ws.join(".cache"),
+            module_provider=_DynImpProv(),
+            options=DispatcherHostOptions(is_daemon_host=True),
+        )
+        try:
+            dyn_out = dyn_disp.invoke(
+                InvokeRequest(
+                    task_id=TaskId("dyn_imp_probe.probe_all"),
+                    raw_input={},
+                    workspace_root=fspec_ws,
+                    caller_cwd=HostPath(fspec_ws_dir),
+                )
+            )
+            check(
+                dyn_out.ok and isinstance(dyn_out.value, dict) and all(v is True for v in dyn_out.value.values()),
+                f"Expected dynamic exec / _frozen_importlib / PathFinder bypasses blocked: {dyn_out}",
+            )
+        finally:
+            dyn_disp.shutdown(grace_ms=100)
+        check(
+            bool(sys.meta_path) and type(sys.meta_path[0]).__module__.startswith("core.execution.runtime"),
+            f"Kernel import guard finder must remain at sys.meta_path[0] across cleanup_package: {sys.meta_path[:2]}",
+        )
+
+        # Verify leased global quiesce waiter is woken immediately on shutdown() instead of hanging until lease expiry
+        check(fspec_disp.try_quiesce_global(leased=True) is True)
+        wait_out_box: list[TaskOutcome[object]] = []
+        wait_started = threading.Event()
+
+        def _blocked_quiesce_caller() -> None:
+            wait_started.set()
+            wait_out_box.append(
+                fspec_disp.invoke(
+                    InvokeRequest(
+                        task_id=TaskId("spec_probe.check_spec"),
+                        raw_input={},
+                        workspace_root=fspec_ws,
+                        caller_cwd=HostPath(fspec_ws_dir),
+                    )
+                )
+            )
+
+        waiter_th = threading.Thread(target=_blocked_quiesce_caller, daemon=True)
+        waiter_th.start()
+        check(wait_started.wait(timeout=2.0))
+        time.sleep(0.05)
+        t_shut0 = time.monotonic()
+        fspec_disp.shutdown(grace_ms=200)
+        waiter_th.join(timeout=2.0)
+        check(
+            not waiter_th.is_alive() and (time.monotonic() - t_shut0) < 2.0 and len(wait_out_box) == 1 and not wait_out_box[0].ok,
+            f"Leased quiesce waiter hung across RuntimeDispatcher.shutdown(): alive={waiter_th.is_alive()}, out={wait_out_box}",
+        )
+    finally:
+        fspec_disp.shutdown(grace_ms=100)
+
+    # Verify non-core InMemoryModule host control-plane surface isolation
+    class _UnprivInMemTask(Task[EchoInDto, SimpleOutDto]):
+        @property
+        def metadata(self) -> TaskMetadata[EchoInDto, SimpleOutDto]:
+            return TaskMetadata(TaskId("unpriv_mem.try_host"), EchoInDto, SimpleOutDto)
+
+        def run(self, req: EchoInDto, ctx: TaskContext) -> SimpleOutDto:
+            _ = req
+            try:
+                _ = query_daemon_control(ctx.workspace_root.join(".cache"), ctx.workspace_root, FrameKind.CONTROL_STATUS)
+            except YscbError as exc:
+                return SimpleOutDto(ok_msg=exc.detail.code.value, pid=0)
+            return SimpleOutDto(ok_msg="unexpected_allow", pid=0)
+
+    class _UnprivInMemMod(YscbModule):
+        @property
+        def module_id(self) -> ModuleId:
+            return ModuleId("unpriv_mem")
+
+        def tasks(self) -> Sequence[BoundTask]:
+            return (_UnprivInMemTask(),)
+
+    unpriv_ws_dir = tmp_root / "unpriv_inmem_guard_ws"
+    unpriv_ws_dir.mkdir(parents=True, exist_ok=True)
+    unpriv_ws = HostPath(unpriv_ws_dir)
+    unpriv_disp = RuntimeDispatcher(
+        workspace_root=unpriv_ws,
+        cache_dir=unpriv_ws.join(".cache"),
+        module_provider=ManifestModuleProvider(unpriv_ws, None),
+        options=DispatcherHostOptions(
+            connection_config=DaemonConnectionConfig(enabled=False, auto_spawn=False),
+            in_memory_modules=(_UnprivInMemMod(),),
+        ),
+    )
+    try:
+        unpriv_res = unpriv_disp.invoke(
+            InvokeRequest(
+                task_id=TaskId("unpriv_mem.try_host"),
+                raw_input={"tag": "probe"},
+                workspace_root=unpriv_ws,
+                caller_cwd=unpriv_ws,
+            ),
+            output_type=SimpleOutDto,
+        )
+        check(
+            unpriv_res.ok and unpriv_res.value is not None and unpriv_res.value.ok_msg == ErrorCode.ACCESS_DENIED.value,
+            f"Non-core InMemoryModule bypassed host control-plane guard: {unpriv_res}",
+        )
+    finally:
+        unpriv_disp.shutdown(grace_ms=100)
+
+    # Verify Tier 0 equivalence_fn worker propagates TLS scopes and holds reload gate across timeout detachment via public RuntimeDispatcher
+    eq_entered = threading.Event()
+    eq_release = threading.Event()
+    eq_tls_seen: dict[str, object] = {}
+
+    class _SlowEquivTask(Task[EchoInDto, SimpleOutDto]):
+        @property
+        def metadata(self) -> TaskMetadata[EchoInDto, SimpleOutDto]:
+            return TaskMetadata(
+                task_id=TaskId("eq_guard.coal"),
+                input_type=EchoInDto,
+                output_type=SimpleOutDto,
+                resource_key="eq_guard.slot",
+                concurrency_mode=ConcurrencyMode.COALESCE,
+                equivalence_fn=self._eq_fn,
+            )
+
+        def _eq_fn(self, req_in: EchoInDto) -> str:
+            eq_tls_seen["tree_id"] = resolve_active_call_tree_id()
+            caller_m = resolve_active_caller_module()
+            eq_tls_seen["caller_mod"] = caller_m.value if caller_m is not None else ""
+            eq_tls_seen["cross_ws"] = is_active_cross_workspace_call()
+            eq_entered.set()
+            if req_in.tag == "hang":
+                eq_release.wait(timeout=3.0)
+            return req_in.tag
+
+        def run(self, req_in: EchoInDto, ctx: TaskContext) -> SimpleOutDto:
+            _ = ctx
+            return SimpleOutDto(ok_msg=req_in.tag, pid=0)
+
+    class _SlowEquivMod(YscbModule):
+        @property
+        def module_id(self) -> ModuleId:
+            return ModuleId("eq_guard")
+
+        def tasks(self) -> Sequence[BoundTask]:
+            return (_SlowEquivTask(),)
+
+    eq_ws_dir = tmp_root / "eq_bounded_guard_ws"
+    (eq_ws_dir / ".modules" / "eq_guard").mkdir(parents=True, exist_ok=True)
+    eq_ws = HostPath(eq_ws_dir)
+
+    class _EqDiskProv:
+        def list_modules(self) -> Sequence[ModuleDescriptor]:
+            return (ModuleDescriptor(ModuleId("eq_guard"), eq_ws.join(".modules", "eq_guard")),)
+
+        def get_module(self, module_id: ModuleId) -> Optional[ModuleDescriptor]:
+            if module_id == ModuleId("eq_guard"):
+                return ModuleDescriptor(ModuleId("eq_guard"), eq_ws.join(".modules", "eq_guard"))
+            return None
+
+        def reload(self) -> None:
+            return None
+
+    orig_ldr_art = ProtectedModuleLoader.load_module_artifact
+
+    def _mock_eq_artifact(self_ldr: ProtectedModuleLoader, desc: ModuleDescriptor) -> LoadedModuleArtifact:
+        if desc.module_id == ModuleId("eq_guard"):
+            return LoadedModuleArtifact(instance=_SlowEquivMod(), package_key="yscb_eq_guard_probe")
+        return orig_ldr_art(self_ldr, desc)
+
+    with mock.patch.object(ProtectedModuleLoader, "load_module_artifact", _mock_eq_artifact):
+        eq_disp = RuntimeDispatcher(
+            workspace_root=eq_ws,
+            cache_dir=eq_ws.join(".cache"),
+            module_provider=_EqDiskProv(),
+            options=DispatcherHostOptions(
+                is_daemon_host=True,
+                connection_config=DaemonConnectionConfig(enabled=False, auto_spawn=False),
+            ),
+        )
+        try:
+            eq_tok = CancellationToken()
+            inv_res_box: list[TaskOutcome[SimpleOutDto]] = []
+            inv_th = threading.Thread(
+                target=lambda: inv_res_box.append(
+                    eq_disp.invoke(
+                        InvokeRequest(
+                            task_id=TaskId("eq_guard.coal"),
+                            raw_input={"tag": "hang"},
+                            workspace_root=eq_ws,
+                            caller_cwd=eq_ws,
+                            propagation=CallPropagationContext(
+                                call_tree_id="tree_eq_tls_99",
+                            ),
+                        ),
+                        output_type=SimpleOutDto,
+                        cancel_token=eq_tok,
+                    )
+                )
+            )
+            inv_th.start()
+            check(eq_entered.wait(timeout=2.0), "Tier 0 equivalence worker did not start")
+            eq_tok.cancel(reason="abort hang")
+            inv_th.join(timeout=2.0)
+            check(len(inv_res_box) == 1 and not inv_res_box[0].ok, f"Expected cancelled InvokeRequest, got {inv_res_box}")
+            reload_done = threading.Event()
+            rel_th = threading.Thread(
+                target=lambda: (
+                    eq_disp.reload_affected_modules(frozenset({ModuleId("eq_guard")}), grace_ms=3000),
+                    reload_done.set(),
+                )
+            )
+            rel_th.start()
+            time.sleep(0.06)
+            check(
+                not reload_done.is_set(),
+                "reload_affected_modules bypassed active detached Tier 0 equivalence worker before it exited",
+            )
+            eq_release.set()
+            check(reload_done.wait(timeout=3.0), "reload_affected_modules did not finish after detached Tier 0 worker exited")
+            rel_th.join(timeout=1.0)
+            check(
+                eq_tls_seen == {"tree_id": "tree_eq_tls_99", "caller_mod": "eq_guard", "cross_ws": False},
+                f"Tier 0 equivalence worker missed TLS propagation: {eq_tls_seen}",
+            )
+        finally:
+            eq_release.set()
+            eq_disp.shutdown(grace_ms=100)
+
+
+def _verify_boot_file_cleanup_and_tier0_slot_aba(tmp_root: Path, venv_py: Path) -> None:
+    # Verify Tier 1 worker bootstrap files are cleaned up after both normal invocation and failed spawn
+    ws_ok = HostPath(tmp_root / "ws_boot_cleanup_ok")
+    provision_live_workspace(ws_ok.path)
+    rig_ok = build_dispatcher_for_workspace(ws_ok, HostPath(venv_py), is_daemon_host=True, sandbox_restricted=True)
+    try:
+        rig_ok.dispatcher.container_lifecycle.transition_boot_phase(ContainerState.READY)
+        ok_out = rig_ok.dispatcher.invoke_typed(KDB_SEARCH_META, SearchInDto(query="boot_file_ok"))
+        check(ok_out.ok and ok_out.value is not None and ok_out.value.worker_pid > 0, f"Tier 1 invoke failed: {ok_out}")
+        ok_leftovers = [p.name for p in (ws_ok.path / ".cache").rglob("*wboot_*")]
+        check(ok_leftovers == [], f"Unexpected wboot_* files left after normal Tier 1 spawn: {ok_leftovers}")
+    finally:
+        rig_ok.dispatcher.shutdown(grace_ms=200)
+
+    ws_fail = HostPath(tmp_root / "ws_boot_cleanup_fail")
+    bad_mod_dir = ws_fail.path / ".modules" / "t1bad"
+    bad_mod_dir.mkdir(parents=True, exist_ok=True)
+    (bad_mod_dir / "module_entry.py").write_text("# placeholder\n", encoding="utf-8")
+    missing_py = HostPath(ws_fail.path / "missing_venv" / "bin" / "no_such_python_exe")
+    bad_desc = (
+        ModuleDescriptor(
+            module_id=ModuleId("t1bad"),
+            module_dir=HostPath(bad_mod_dir),
+            entry_file="module_entry.py",
+            venv_group="bad_spawn_grp",
+            venv_python=missing_py,
+            declared_tasks=(TaskRouteSpec(task_id=TaskId("t1bad.ping")),),
+        ),
+    )
+
+    class _BadSpawnProv:
+        def list_modules(self) -> Sequence[ModuleDescriptor]:
+            return bad_desc
+
+        def get_module(self, module_id: ModuleId) -> Optional[ModuleDescriptor]:
+            return bad_desc[0] if module_id == ModuleId("t1bad") else None
+
+        def reload(self) -> None:
+            return None
+
+    disp_fail = RuntimeDispatcher(
+        workspace_root=ws_fail,
+        cache_dir=ws_fail.join(".cache"),
+        module_provider=_BadSpawnProv(),
+        options=DispatcherHostOptions(
+            is_daemon_host=True,
+            connection_config=DaemonConnectionConfig(enabled=False, auto_spawn=False),
+        ),
+    )
+    try:
+        disp_fail.container_lifecycle.transition_boot_phase(ContainerState.READY)
+        fail_out = disp_fail.invoke(InvokeRequest(TaskId("t1bad.ping"), {}, ws_fail, ws_fail))
+        check(
+            not fail_out.ok and fail_out.error is not None and fail_out.error.code == ErrorCode.WORKER_CRASHED,
+            f"Expected WORKER_CRASHED for missing venv_python spawn, got {fail_out}",
+        )
+        fail_leftovers = [p.name for p in (ws_fail.path / ".cache").rglob("*wboot_*")]
+        check(fail_leftovers == [], f"Unexpected wboot_* files left after failed Tier 1 spawn: {fail_leftovers}")
+    finally:
+        disp_fail.shutdown(grace_ms=200)
+
+    _verify_tier0_slot_aba_load_and_init(tmp_root)
+
+
+def _verify_tier0_slot_aba_load_and_init(tmp_root: Path) -> None:
+    # Verify Tier 0 LocalModuleSlotRegistry slot-object ABA and slow on_init race against descriptor remove/re-add
+    aba_ws = HostPath(tmp_root / "ws_tier0_slot_aba")
+    v1_dir = aba_ws.path / ".modules" / "abamod_v1"
+    v2_dir = aba_ws.path / ".modules" / "abamod_v2"
+    v1_dir.mkdir(parents=True, exist_ok=True)
+    v2_dir.mkdir(parents=True, exist_ok=True)
+    aba_mid = ModuleId("abamod")
+    desc_first = ModuleDescriptor(module_id=aba_mid, module_dir=HostPath(v1_dir), entry_file="module_entry.py")
+    desc_second = ModuleDescriptor(module_id=aba_mid, module_dir=HostPath(v2_dir), entry_file="module_entry.py")
+
+    init_log: list[str] = []
+    closed_log: list[str] = []
+    cleaned_pkgs: list[str] = []
+
+    class _AbaProbeMod(YscbModule):
+        def __init__(
+            self,
+            tag: str,
+            *,
+            enter_ev: Optional[threading.Event] = None,
+            release_ev: Optional[threading.Event] = None,
+            record_closer: bool = False,
+        ) -> None:
+            self._tag = tag
+            self._enter_ev = enter_ev
+            self._release_ev = release_ev
+            self._record_closer = record_closer
+
+        @property
+        def module_id(self) -> ModuleId:
+            return aba_mid
+
+        def tasks(self) -> Sequence[BoundTask]:
+            return ()
+
+        def on_init(self, workspace_root: HostPath) -> Optional[Callable[[], None]]:
+            _ = workspace_root
+            init_log.append(self._tag)
+            if self._enter_ev is not None:
+                self._enter_ev.set()
+            if self._release_ev is not None:
+                self._release_ev.wait(timeout=3.0)
+            if self._record_closer:
+                tag = self._tag
+                return lambda: closed_log.append(tag)
+            return None
+
+    orig_cleanup = ProtectedModuleLoader.cleanup_package
+
+    def _track_cleanup(pkg_key: str) -> None:
+        if pkg_key:
+            cleaned_pkgs.append(pkg_key)
+        orig_cleanup(pkg_key)
+
+    container = WorkerContainerLifecycle()
+    lifo = LifoResourceStack()
+    reg = LocalModuleSlotRegistry(aba_ws, lifo, container=container)
+
+    # Subcase A: slow load_module_artifact on old slot raced against remove + re-add + new slot load
+    load_old_mod = _AbaProbeMod("load_old")
+    load_new_mod = _AbaProbeMod("load_new")
+    load_in = threading.Event()
+    load_go = threading.Event()
+    init_in = threading.Event()
+    init_go = threading.Event()
+    load_calls = [0]
+
+    def _mock_load_aba(_self_ldr: ProtectedModuleLoader, desc: ModuleDescriptor) -> LoadedModuleArtifact:
+        if desc == desc_first:
+            load_calls[0] += 1
+            load_in.set()
+            load_go.wait(timeout=3.0)
+            return LoadedModuleArtifact(instance=load_old_mod, package_key="yscb_aba_pkg_old")
+        return LoadedModuleArtifact(instance=load_new_mod, package_key="yscb_aba_pkg_new")
+
+    t1_out: list[YscbModule] = []
+    t2_out: list[YscbModule] = []
+    try:
+        with (
+            mock.patch.object(ProtectedModuleLoader, "load_module_artifact", _mock_load_aba),
+            mock.patch.object(ProtectedModuleLoader, "cleanup_package", side_effect=_track_cleanup),
+        ):
+            reg.register_descriptors((desc_first,))
+            th_old = threading.Thread(target=lambda: t1_out.append(reg.ensure_module_artifact_loaded(aba_mid)))
+            th_old.start()
+            check(load_in.wait(timeout=3.0), "First ABA load did not enter loader")
+            reg.register_descriptors(())
+            reg.register_descriptors((desc_second,))
+            th_new = threading.Thread(target=lambda: t2_out.append(reg.ensure_module_loaded_and_initialized(aba_mid)))
+            th_new.start()
+            th_new.join(timeout=3.0)
+            load_go.set()
+            th_old.join(timeout=3.0)
+            final_after_load_aba = reg.ensure_module_loaded_and_initialized(aba_mid)
+        check(
+            load_calls == [1]
+            and t2_out == [load_new_mod]
+            and t1_out == [load_new_mod]
+            and final_after_load_aba is load_new_mod
+            and "yscb_aba_pkg_old" in cleaned_pkgs
+            and "yscb_aba_pkg_new" not in cleaned_pkgs
+            and init_log == ["load_new"],
+            f"Tier 0 slot ABA load check failed: t1={t1_out} t2={t2_out} cleaned={cleaned_pkgs} inits={init_log}",
+        )
+
+        # Subcase B: slow on_init raced against remove + re-add + concurrent second load
+        init_old_mod = _AbaProbeMod("init_old", enter_ev=init_in, release_ev=init_go, record_closer=True)
+        init_new_mod = _AbaProbeMod("init_new")
+        cleaned_pkgs.clear()
+        init_log.clear()
+
+        def _mock_load_init(_self_ldr: ProtectedModuleLoader, desc: ModuleDescriptor) -> LoadedModuleArtifact:
+            if desc == desc_first:
+                return LoadedModuleArtifact(instance=init_old_mod, package_key="yscb_init_pkg_old")
+            return LoadedModuleArtifact(instance=init_new_mod, package_key="yscb_init_pkg_new")
+
+        init_old_errs: list[ErrorCode] = []
+        init_new_out: list[YscbModule] = []
+
+        def _run_slow_init() -> None:
+            try:
+                _ = reg.ensure_module_loaded_and_initialized(aba_mid)
+            except YscbError as exc:
+                init_old_errs.append(exc.detail.code)
+
+        with (
+            mock.patch.object(ProtectedModuleLoader, "load_module_artifact", _mock_load_init),
+            mock.patch.object(ProtectedModuleLoader, "cleanup_package", side_effect=_track_cleanup),
+        ):
+            reg.register_descriptors(())
+            reg.register_descriptors((desc_first,))
+            th_init_old = threading.Thread(target=_run_slow_init)
+            th_init_old.start()
+            check(init_in.wait(timeout=3.0), "Slow on_init did not start")
+            reg.register_descriptors(())
+            reg.register_descriptors((desc_second,))
+            th_init_new = threading.Thread(
+                target=lambda: init_new_out.append(reg.ensure_module_loaded_and_initialized(aba_mid))
+            )
+            th_init_new.start()
+            init_go.set()
+            th_init_old.join(timeout=3.0)
+            th_init_new.join(timeout=3.0)
+            final_after_init_aba = reg.ensure_module_loaded_and_initialized(aba_mid)
+        check(
+            init_old_errs == [ErrorCode.DAEMON_UNAVAILABLE]
+            and closed_log == ["init_old"]
+            and init_new_out == [init_new_mod]
+            and final_after_init_aba is init_new_mod
+            and "yscb_init_pkg_old" in cleaned_pkgs
+            and "yscb_init_pkg_new" not in cleaned_pkgs,
+            f"Tier 0 slow on_init ABA race failed: errs={init_old_errs} closed={closed_log} out={init_new_out} cleaned={cleaned_pkgs}",
+        )
+    finally:
+        load_go.set()
+        init_go.set()
+        _ = reg.unload_all_modules()

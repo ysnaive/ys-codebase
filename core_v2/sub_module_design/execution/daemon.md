@@ -220,7 +220,7 @@ def query_daemon_control(
 
 - **`CONTROL_STATUS`**：無參數；成功回傳 `{"ok": True, "status": <DaemonStatusSnapshot dict>}`。
 - **`CONTROL_QUIESCE`**（`DaemonQuiesceControl`）：成功進入靜默回傳 `{"ok": True, "state": <str>, "epoch": <int>, "teardown_diagnostics": [<ErrorDetail>, ...]}`；排水逾時或狀態不符回傳 `{"ok": False, "state": <str>, "error": "daemon_busy"}`（且絕不吞沒待排空之 `teardown_diagnostics`）。
-- **`CONTROL_RESUME`**（`DaemonResumeControl`）：回傳 `{"ok": True, "state": <str>, "handoff": <bool>, "teardown_diagnostics": [<ErrorDetail>, ...]}`。
+- **`CONTROL_RESUME`**（`DaemonResumeControl`）：回傳 `{"ok": True, "state": <str>, "handoff": <bool>, "reloaded": <bool>, "teardown_diagnostics": [<ErrorDetail>, ...]}`（若租約先前已到期自癒而本次未實際重載，回傳 `"reloaded": False` 供控制面補發 `CONTROL_RELOAD`）。
 - **`CONTROL_RELOAD`**（`DaemonReloadControl`）：啟動預熱（`warming`）或目標靜默期間排入延遲重載回傳 `{"ok": True, "reloaded": False, "deferred": True}`（若預熱期間含 `core` 變更則於預熱收尾自動觸發交棒重啟）；核心交棒回傳 `{"ok": True, "handoff": <bool>}`；即時重載完成回傳 `{"ok": True, "reloaded": True, "teardown_diagnostics": [<ErrorDetail>, ...]}`；停機排水期間回傳 `{"ok": False, "state": <str>, "error": "daemon_stopping"}`。
 - **`CONTROL_STOP`**（`DaemonStopControl`）：不可逆鎖存終止並排空回傳 `{"ok": True, "teardown_diagnostics": [<ErrorDetail>, ...]}`。
 - **`CONTROL_REQUEST`**：已退役之跨倉轉發控制訊框，收到時直接回傳 `{"ok": False, "error": "codec_validation_failed", "message": <str>}`。

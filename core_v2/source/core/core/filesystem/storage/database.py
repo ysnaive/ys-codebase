@@ -1,4 +1,8 @@
-"""Thin sqlite3 WAL MVCC persistence engine, snapshot readers, serialized write transactions, and schema migrations."""
+"""SQLite WAL MVCC 引擎：提供 SnapshotReader 唯讀池、WriteTransaction 與遷移。
+職責：負責 storage.local:// 開庫、_yscb_* 世代／水位線與錯誤轉譯；不管大型二進位。
+信任：ScopedVfs/值物件保配額與型別；SQL、參數、遷移與 DB/WAL 檔以 Authorizer/lstat 防禦。
+並發：_write_conn 受 _write_lock、唯讀池受 _pool_lock 保護；嚴守 _write_lock->_pool_lock 禁重入。
+"""
 
 from __future__ import annotations
 
@@ -69,7 +73,7 @@ def stg_verify_local_storage_target(
     label: str,
     require_non_root: bool,
 ) -> tuple[SemanticUri, HostPath]:
-    """Verify that target URI resolves to an authorized, non-Git-tracked persistent local path."""
+    """vfs:ScopedVfs,raw_uri,label,require_non_root -> 驗讀寫能力、非 Git 與 storage.local:// 無 symlink -> 回傳 (SemanticUri,HostPath)；違規拋錯。"""
     if not isinstance(vfs, ScopedVfs):
         raise TypeError(f"{label} requires a ScopedVfs instance, got {type(vfs).__name__}")
     if not isinstance(raw_uri, SemanticUri):
@@ -181,6 +185,7 @@ _SQLITE_CORRUPT_TOKENS: Final[tuple[str, ...]] = (
 
 
 def _stg_sqlite_primary_errorcode(exc: sqlite3.Error) -> Optional[int]:
+    """exc:sqlite3.Error -> 讀取正純 int sqlite_errorcode 並以 0xFF 取主碼，無 I/O -> 回傳 Optional[int]，無效 None。"""
     try:
         raw_code = exc.sqlite_errorcode
     except AttributeError:
@@ -191,10 +196,17 @@ def _stg_sqlite_primary_errorcode(exc: sqlite3.Error) -> Optional[int]:
 
 
 def _stg_translate_db_error(exc: sqlite3.Error, uri_text: str) -> YscbError:
-    """Classify sqlite3.Error into TASK_TIMEOUT, BUSINESS_FAILURE, or STORAGE_CORRUPT."""
+    """exc:sqlite3.Error,uri_text -> 依主碼與型別分類，無 I/O -> 回傳 YscbError(ACCESS_DENIED/TASK_TIMEOUT/BUSINESS_FAILURE/STORAGE_CORRUPT)。"""
     primary_code = _stg_sqlite_primary_errorcode(exc)
     msg_low = str(exc).lower()
     summary = safe_exception_summary(exc)
+
+    if primary_code == sqlite3.SQLITE_AUTH or "not authorized" in msg_low:
+        return YscbError(
+            ErrorCode.ACCESS_DENIED,
+            f"Direct DDL/DML on reserved '_yscb_*' internal system tables is forbidden on '{uri_text}': {summary}",
+            remediation="Use WriteTransaction watermark/generation APIs and avoid the reserved '_yscb_' table prefix.",
+        )
 
     if primary_code in _SQLITE_TIMEOUT_CODES or (
         isinstance(exc, sqlite3.OperationalError)
@@ -246,6 +258,7 @@ def _stg_translate_db_error(exc: sqlite3.Error, uri_text: str) -> YscbError:
 
 
 def _stg_normalize_sql_param(val: object) -> SqlParam:
+    """val:object -> type(val) 驗 None/bool/int64/float/UTF-8 str/bytes，無 I/O -> 回傳 SqlParam；違規拋 TypeError/ValueError。"""
     if val is None or type(val) is bool:
         return val
     if type(val) is int:
@@ -265,12 +278,14 @@ def _stg_normalize_sql_param(val: object) -> SqlParam:
 
 
 def _stg_normalize_sql_params(params: SqlParams) -> tuple[SqlParam, ...]:
+    """params:SqlParams -> 驗非 str/bytes Sequence 逐一跑 _stg_normalize_sql_param，無 I/O -> 回傳 tuple[SqlParam,...]；違規拋錯。"""
     if isinstance(params, (str, bytes, bytearray, memoryview)) or not isinstance(params, Sequence):
         raise TypeError(f"SQL params must be a non-string Sequence, got {type(params).__name__}")
     return tuple(_stg_normalize_sql_param(item) for item in params)
 
 
 def _stg_normalize_sql_row(raw_row: Sequence[object]) -> SqlRow:
+    """raw_row:Sequence[object] -> 非 float 驗 _stg_normalize_sql_param，放行 float(NaN/Inf)，無 I/O -> 回傳 SqlRow；違規拋錯。"""
     return tuple(_stg_normalize_sql_param(col) if type(col) is not float else col for col in raw_row)
 
 
@@ -280,6 +295,7 @@ def _stg_exec_sql(
     params: tuple[SqlParam, ...],
     uri_text: str,
 ) -> int:
+    """conn:Connection,sql,params,uri_text -> 跑 conn.execute 並於 finally 關 Cursor -> 回傳非負 int；sqlite3.Error 轉拋 YscbError。"""
     try:
         cur = conn.execute(sql, params)
     except sqlite3.Error as exc:
@@ -297,6 +313,7 @@ def _stg_exec_many_sql(
     param_rows: list[tuple[SqlParam, ...]],
     uri_text: str,
 ) -> int:
+    """conn:Connection,sql,param_rows,uri_text -> 空列回傳 0，否則跑 executemany 並關 Cursor -> 回傳 int；sqlite3.Error 轉拋 YscbError。"""
     if not param_rows:
         return 0
     try:
@@ -316,6 +333,7 @@ def _stg_query_one_sql(
     params: tuple[SqlParam, ...],
     uri_text: str,
 ) -> Optional[SqlRow]:
+    """conn:Connection,sql,params,uri_text -> 跑 fetchone() 並關 Cursor -> 回傳正規化 SqlRow 或 None；sqlite3.Error 轉拋 YscbError。"""
     try:
         cur = conn.execute(sql, params)
     except sqlite3.Error as exc:
@@ -337,6 +355,7 @@ def _stg_query_all_sql(
     params: tuple[SqlParam, ...],
     uri_text: str,
 ) -> list[SqlRow]:
+    """conn:Connection,sql,params,uri_text -> 跑 fetchall() 並關 Cursor -> 回傳正規化 list[SqlRow]；sqlite3.Error 轉拋 YscbError。"""
     try:
         cur = conn.execute(sql, params)
     except sqlite3.Error as exc:
@@ -351,6 +370,7 @@ def _stg_query_all_sql(
 
 
 def _stg_safe_rollback(conn: sqlite3.Connection) -> None:
+    """conn:sqlite3.Connection -> in_transaction 時執行 ROLLBACK 關游標並忽略 sqlite3.Error -> 回傳 None 且保證不拋錯。"""
     try:
         if conn.in_transaction:
             conn.execute("ROLLBACK").close()
@@ -359,6 +379,7 @@ def _stg_safe_rollback(conn: sqlite3.Connection) -> None:
 
 
 def _stg_safe_close_conn(conn: Optional[sqlite3.Connection]) -> None:
+    """conn:Optional[Connection] -> None 直接返回，否則 _stg_safe_rollback 後 conn.close() 忽略 sqlite3.Error -> 回傳 None。"""
     if conn is None:
         return
     _stg_safe_rollback(conn)
@@ -369,6 +390,7 @@ def _stg_safe_close_conn(conn: Optional[sqlite3.Connection]) -> None:
 
 
 def _stg_read_committed_gen(conn: sqlite3.Connection, uri_text: str) -> SnapshotGen:
+    """conn:Connection,uri_text -> 查 _yscb_generation(singleton_id=1) 驗非負純 int -> 回傳 SnapshotGen；損毀拋 STORAGE_CORRUPT。"""
     row = _stg_query_one_sql(
         conn,
         "SELECT committed_gen FROM _yscb_generation WHERE singleton_id = 1",
@@ -385,6 +407,7 @@ def _stg_read_committed_gen(conn: sqlite3.Connection, uri_text: str) -> Snapshot
 
 
 def _stg_read_watermark(conn: sqlite3.Connection, key: str, uri_text: str) -> Optional[str]:
+    """conn,key:str,uri_text -> 驗非空純 str 查 _yscb_watermarks -> 回傳 Optional[str]；違規或損毀拋 TypeError/ValueError/STORAGE_CORRUPT。"""
     clean_key = require_pure_str(key, "watermark key")
     if not clean_key:
         raise ValueError("watermark key must be a non-empty str.")
@@ -406,6 +429,7 @@ def _stg_read_watermark(conn: sqlite3.Connection, key: str, uri_text: str) -> Op
 
 
 def _stg_read_user_version(conn: sqlite3.Connection, uri_text: str) -> int:
+    """conn:Connection,uri_text:str -> 跑 PRAGMA user_version 驗非負純 int -> 回傳 int；異常拋 YscbError(STORAGE_CORRUPT)。"""
     row = _stg_query_one_sql(conn, "PRAGMA user_version", (), uri_text)
     if row is None or type(row[0]) is not int or row[0] < 0:
         raise YscbError(
@@ -417,6 +441,7 @@ def _stg_read_user_version(conn: sqlite3.Connection, uri_text: str) -> int:
 
 
 def _stg_has_initialized_system_tables(conn: sqlite3.Connection, uri_text: str) -> bool:
+    """conn:Connection,uri_text -> 查 sqlite_master 雙 _yscb_* 表與單例世代非負 -> 完整 True、否則 False；DB 異常拋 YscbError。"""
     cnt_row = _stg_query_one_sql(
         conn,
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('_yscb_generation', '_yscb_watermarks')",
@@ -434,7 +459,9 @@ def _stg_has_initialized_system_tables(conn: sqlite3.Connection, uri_text: str) 
     return gen_row is not None and type(gen_row[0]) is int and gen_row[0] >= 0
 
 
+# Why: 開庫前逐一 lstat 主檔與 -wal/-shm/-journal 旁路檔，阻擋攻擊者預置符號連結誘導 SQLite 覆寫外部檔案。
 def _stg_verify_sqlite_files_safe(physical_path: HostPath, uri_text: str) -> None:
+    """physical_path:HostPath,uri_text -> lstat 驗主檔與 -wal/-shm/-journal 無 symlink 一般檔 -> 回傳 None；違規拋 YscbError。"""
     raw_base = str(physical_path)
     if has_symlink_raw_path(raw_base):
         raise YscbError(
@@ -474,14 +501,30 @@ def _stg_open_sqlite_conn(
     *,
     writable: bool,
 ) -> sqlite3.Connection:
+    """physical_path,options,uri_text,writable -> 驗檔後 isolation_level=None 開連線設 WAL/PRAGMA -> 回傳 Connection；失敗關檔拋錯。"""
     _stg_verify_sqlite_files_safe(physical_path, uri_text)
     try:
-        conn = sqlite3.connect(
-            str(physical_path),
-            timeout=options.busy_timeout_ms / 1000.0,
-            isolation_level=None,
-            check_same_thread=False,
-        )
+        if writable:
+            conn = sqlite3.connect(
+                str(physical_path),
+                timeout=options.busy_timeout_ms / 1000.0,
+                isolation_level=None,
+                check_same_thread=False,
+                cached_statements=0,
+            )
+        else:
+            raw_uri = physical_path.path.as_uri()
+            # Why: PureWindowsPath.as_uri() 對 UNC 產出 file://server/share/...，SQLite URI 解析器要求空 authority 之四斜線 file:////server/share/...
+            if raw_uri.startswith("file://") and not raw_uri.startswith("file:///"):
+                raw_uri = "file:////" + raw_uri[7:]
+            conn = sqlite3.connect(
+                f"{raw_uri}?mode=ro",
+                uri=True,
+                timeout=options.busy_timeout_ms / 1000.0,
+                isolation_level=None,
+                check_same_thread=False,
+                cached_statements=0,
+            )
     except sqlite3.Error as exc:
         raise _stg_translate_db_error(exc, uri_text) from exc
     try:
@@ -529,11 +572,13 @@ def _stg_open_sqlite_conn(
 
 @dataclass(frozen=True, slots=True)
 class StorageOpenOptions:
+    """逾時、WAL 與唯讀池設定。Post-init: 純 int(禁 bool)，timeout>=0、autocheckpoint>=0、1<=pool_size<=64。"""
     busy_timeout_ms: int = 5000
     wal_autocheckpoint_pages: int = 1000
     read_only_pool_size: int = 4
 
     def __post_init__(self) -> None:
+        """StorageOpenOptions -> require_pure_int 驗 timeout>=0、autocheckpoint>=0、1<=pool<=64 -> 回傳 None；違規拋 TypeError/ValueError。"""
         require_pure_int(self.busy_timeout_ms, "StorageOpenOptions.busy_timeout_ms", min_val=0)
         require_pure_int(
             self.wal_autocheckpoint_pages,
@@ -550,7 +595,7 @@ class StorageOpenOptions:
 
 @dataclass(frozen=True, slots=True)
 class SchemaMigration:
-    """Unidirectional incremental schema migration step (downgrade strictly forbidden)."""
+    """單向遷移規格。Post-init: version>=1 純 int、純 str 描述、tuple[str,...] SQL、callable/None 回呼。"""
 
     version: int
     description: str
@@ -558,6 +603,7 @@ class SchemaMigration:
     migrate_fn: Optional[Callable[[WriteTransaction], None]] = None
 
     def __post_init__(self) -> None:
+        """SchemaMigration -> 驗 version>=1、純 str 描述、tuple SQL 與 callable 回呼 -> 回傳 None；違規拋 TypeError/ValueError。"""
         require_pure_int(self.version, "SchemaMigration.version", min_val=1)
         require_pure_str(self.description, "SchemaMigration.description")
         norm_stmts = require_typed_tuple(
@@ -570,21 +616,175 @@ class SchemaMigration:
             raise ValueError("SchemaMigration.migrate_fn must be callable or None.")
 
 
+_STG_SAFE_USER_READ_PRAGMAS: Final[frozenset[str]] = frozenset(
+    {
+        "table_info",
+        "table_xinfo",
+        "index_list",
+        "index_info",
+        "foreign_key_list",
+        "foreign_key_check",
+        "integrity_check",
+        "quick_check",
+        "compile_options",
+        "database_list",
+    }
+)
+_STG_SAFE_ARG_READ_PRAGMAS: Final[frozenset[str]] = frozenset(
+    {
+        "table_info",
+        "table_xinfo",
+        "index_list",
+        "index_info",
+        "foreign_key_list",
+        "foreign_key_check",
+        "integrity_check",
+        "quick_check",
+    }
+)
+_STG_READONLY_USER_ACTIONS: Final[frozenset[int]] = frozenset(
+    {
+        sqlite3.SQLITE_SELECT,
+        sqlite3.SQLITE_READ,
+        sqlite3.SQLITE_FUNCTION,
+        sqlite3.SQLITE_RECURSIVE,
+    }
+)
+_STG_AUTH_MUTATION_ACTIONS: Final[frozenset[int]] = frozenset(
+    {
+        sqlite3.SQLITE_CREATE_TABLE,
+        sqlite3.SQLITE_DROP_TABLE,
+        sqlite3.SQLITE_ALTER_TABLE,
+        sqlite3.SQLITE_INSERT,
+        sqlite3.SQLITE_UPDATE,
+        sqlite3.SQLITE_DELETE,
+        sqlite3.SQLITE_CREATE_INDEX,
+        sqlite3.SQLITE_DROP_INDEX,
+        sqlite3.SQLITE_CREATE_TRIGGER,
+        sqlite3.SQLITE_DROP_TRIGGER,
+        sqlite3.SQLITE_CREATE_VIEW,
+        sqlite3.SQLITE_DROP_VIEW,
+        sqlite3.SQLITE_CREATE_TEMP_TABLE,
+        sqlite3.SQLITE_CREATE_TEMP_INDEX,
+        sqlite3.SQLITE_CREATE_TEMP_TRIGGER,
+        sqlite3.SQLITE_CREATE_TEMP_VIEW,
+        sqlite3.SQLITE_DROP_TEMP_TABLE,
+        sqlite3.SQLITE_DROP_TEMP_INDEX,
+        sqlite3.SQLITE_DROP_TEMP_TRIGGER,
+        sqlite3.SQLITE_DROP_TEMP_VIEW,
+        sqlite3.SQLITE_CREATE_VTABLE,
+        sqlite3.SQLITE_DROP_VTABLE,
+        sqlite3.SQLITE_REINDEX,
+        sqlite3.SQLITE_ANALYZE,
+    }
+)
+
+
+@dataclass(slots=True)
+class _StgWriteAuthGate:
+    """Authorizer 閘門。Post-init: 預設 allow_internal=True，user_sql_scope 切 False 擋 _yscb_* 與交易指令。"""
+    allow_internal: bool = True
+
+    @contextmanager
+    def internal_scope(self) -> Iterator[None]:
+        """_StgWriteAuthGate -> 暫設 allow_internal=True 放行內部 _yscb_* 與交易 SQL，finally 還原 -> 回傳 Iterator[None] 不拋錯。"""
+        prev = self.allow_internal
+        self.allow_internal = True
+        try:
+            yield
+        finally:
+            self.allow_internal = prev
+
+    @contextmanager
+    def user_sql_scope(self) -> Iterator[None]:
+        """_StgWriteAuthGate -> 暫設 allow_internal=False 使業務與遷移 SQL 受 Authorizer 管制，finally 還原 -> 回傳 Iterator[None] 不拋錯。"""
+        prev = self.allow_internal
+        self.allow_internal = False
+        try:
+            yield
+        finally:
+            self.allow_internal = prev
+
+
 @dataclass(slots=True)
 class _StgSnapshotLease:
+    """唯讀 Connection、SnapshotGen 與游標租約。Post-init: read_snapshot() 內 active=True，退出關游標。"""
     conn: sqlite3.Connection
     uri_text: str
     snapshot_gen: SnapshotGen
+    auth_gate: _StgWriteAuthGate = field(default_factory=_StgWriteAuthGate)
     active: bool = True
     open_cursors: list[sqlite3.Cursor] = field(default_factory=list)
 
 
+def _stg_is_allowed_user_pragma(arg1: Optional[str], arg2: Optional[str]) -> bool:
+    """arg1:Optional[str],arg2:Optional[str] -> 比對 _STG_SAFE_USER_READ_PRAGMAS 與帶參白名單，無 I/O -> 允許 True、否則 False。"""
+    if not isinstance(arg1, str):
+        return False
+    p_name = arg1.strip().lower()
+    if p_name not in _STG_SAFE_USER_READ_PRAGMAS:
+        return False
+    if arg2 is not None and p_name not in _STG_SAFE_ARG_READ_PRAGMAS:
+        return False
+    return True
+
+
+# Why: 透過 SQLite set_authorizer 在 user_sql_scope 下攔截業務 SQL 私自竄改 _yscb_* 系統表、交易邊界或 ATTACH 外部庫。
+def _stg_install_write_authorizer(conn: sqlite3.Connection, gate: _StgWriteAuthGate) -> None:
+    """conn,gate -> set_authorizer 於 user_sql_scope 拒 TRANSACTION/SAVEPOINT/ATTACH/DETACH、PRAGMA 與 _yscb_* -> 回傳 None。"""
+    def _auth(
+        action: int,
+        arg1: Optional[str],
+        arg2: Optional[str],
+        dbname: Optional[str],
+        source: Optional[str],
+    ) -> int:
+        _ = (dbname, source)
+        if gate.allow_internal:
+            return sqlite3.SQLITE_OK
+        if action in (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT, sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH):
+            return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_PRAGMA:
+            return sqlite3.SQLITE_OK if _stg_is_allowed_user_pragma(arg1, arg2) else sqlite3.SQLITE_DENY
+        if action in _STG_AUTH_MUTATION_ACTIONS:
+            a1 = arg1.lower() if isinstance(arg1, str) else ""
+            a2 = arg2.lower() if isinstance(arg2, str) else ""
+            if a1.startswith("_yscb_") or a2.startswith("_yscb_"):
+                return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(_auth)
+
+
+def _stg_install_read_authorizer(conn: sqlite3.Connection, gate: _StgWriteAuthGate) -> None:
+    """conn,gate -> set_authorizer 於 user_sql_scope 僅許 SELECT/READ/FUNCTION/RECURSIVE 與白名單 PRAGMA -> 回傳 None。"""
+    def _ro_auth(
+        action: int,
+        arg1: Optional[str],
+        arg2: Optional[str],
+        dbname: Optional[str],
+        source: Optional[str],
+    ) -> int:
+        _ = (dbname, source)
+        if gate.allow_internal:
+            return sqlite3.SQLITE_OK
+        if action in _STG_READONLY_USER_ACTIONS:
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_PRAGMA and _stg_is_allowed_user_pragma(arg1, arg2):
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+
+    conn.set_authorizer(_ro_auth)
+
+
 @dataclass(slots=True)
 class _StgWriteLease:
+    """寫入連線、SnapshotGen 與 bumped 租約。Post-init: 僅交易內 active=True，退場立即失效。"""
     conn: sqlite3.Connection
     uri_text: str
     initial_gen: SnapshotGen
     current_gen: SnapshotGen
+    auth_gate: _StgWriteAuthGate = field(default_factory=_StgWriteAuthGate)
     bumped: bool = False
     active: bool = True
 
@@ -595,6 +795,7 @@ def _stg_iter_cursor_batches(
     params: tuple[SqlParam, ...],
     batch_size: int,
 ) -> Iterator[SqlRow]:
+    """_StgSnapshotLease,sql,params,batch_size -> 登錄 Cursor 以 fetchmany 拉取驗 active，finally 關游標 -> 產出 SqlRow；失效拋錯。"""
     if not lease.active:
         raise YscbError(
             ErrorCode.TEARDOWN_ERROR,
@@ -619,6 +820,11 @@ def _stg_iter_cursor_batches(
             if not batch:
                 return
             for raw_row in batch:
+                if not lease.active:
+                    raise YscbError(
+                        ErrorCode.TEARDOWN_ERROR,
+                        f"SnapshotReader for '{lease.uri_text}' closed during row iteration.",
+                    )
                 yield _stg_normalize_sql_row(raw_row)
     finally:
         if cur in lease.open_cursors:
@@ -630,11 +836,12 @@ def _stg_iter_cursor_batches(
 
 
 class SnapshotReader:
-    """Read-only MVCC snapshot reader releasing its WAL snapshot on context exit."""
+    """WAL 快照唯讀介面。Post-init: 要求 _lease.active 且受唯讀 Authorizer 保護；退出釋放快照。"""
 
     _lease: Optional[_StgSnapshotLease] = None
 
     def _active_lease(self) -> _StgSnapshotLease:
+        """SnapshotReader -> 驗 self._lease 非 None 且 active 為 True，無 I/O -> 回傳 _StgSnapshotLease；失效拋 YscbError(TEARDOWN_ERROR)。"""
         lease = self._lease
         if lease is None or not lease.active:
             raise YscbError(
@@ -644,20 +851,25 @@ class SnapshotReader:
         return lease
 
     def committed_gen(self) -> SnapshotGen:
+        """SnapshotReader -> 經 _active_lease() 取 BEGIN DEFERRED 鎖定之 snapshot_gen，無 SQL I/O -> 回傳 SnapshotGen；失效拋 TEARDOWN_ERROR。"""
         return self._active_lease().snapshot_gen
 
     def get_watermark(self, key: str) -> Optional[str]:
+        """SnapshotReader,key:str -> 驗租約於 internal_scope 查 _yscb_watermarks -> 回傳 Optional[str]；違規拋 TypeError/ValueError/YscbError。"""
         lease = self._active_lease()
-        return _stg_read_watermark(lease.conn, key, lease.uri_text)
+        with lease.auth_gate.internal_scope():
+            return _stg_read_watermark(lease.conn, key, lease.uri_text)
 
     def list_watermarks(self) -> dict[str, str]:
+        """SnapshotReader -> internal_scope 升冪查 _yscb_watermarks 驗純 str -> 回傳 dict[str,str]；失效損毀拋 TEARDOWN_ERROR/STORAGE_CORRUPT。"""
         lease = self._active_lease()
-        rows = _stg_query_all_sql(
-            lease.conn,
-            "SELECT watermark_key, watermark_value FROM _yscb_watermarks ORDER BY watermark_key ASC",
-            (),
-            lease.uri_text,
-        )
+        with lease.auth_gate.internal_scope():
+            rows = _stg_query_all_sql(
+                lease.conn,
+                "SELECT watermark_key, watermark_value FROM _yscb_watermarks ORDER BY watermark_key ASC",
+                (),
+                lease.uri_text,
+            )
         out: dict[str, str] = {}
         for row in rows:
             if len(row) != 2 or type(row[0]) is not str or type(row[1]) is not str:
@@ -669,37 +881,43 @@ class SnapshotReader:
             out[row[0]] = row[1]
         return out
 
-    def query_one(self, sql: str, params: SqlParams = ()) -> Optional[SqlRow]:
+    def _prepare_read_query(self, sql: str, params: SqlParams) -> tuple[_StgSnapshotLease, str, tuple[SqlParam, ...]]:
+        """SnapshotReader,sql,params -> 統一驗證活躍唯讀租約、非空純 SQL 字串與綁定參數正規化 -> 回傳 (lease, clean_sql, norm_params)。"""
         lease = self._active_lease()
         clean_sql = require_pure_str(sql, "sql", non_empty=True)
-        norm_params = _stg_normalize_sql_params(params)
+        return (lease, clean_sql, _stg_normalize_sql_params(params))
+
+    def query_one(self, sql: str, params: SqlParams = ()) -> Optional[SqlRow]:
+        """SnapshotReader,sql:str,params -> 經 _prepare_read_query 驗租約與參數後於唯讀 Authorizer 查首列 -> 回傳 SqlRow 或 None。"""
+        lease, clean_sql, norm_params = self._prepare_read_query(sql, params)
         return _stg_query_one_sql(lease.conn, clean_sql, norm_params, lease.uri_text)
 
     def query_all(self, sql: str, params: SqlParams = ()) -> list[SqlRow]:
-        lease = self._active_lease()
-        clean_sql = require_pure_str(sql, "sql", non_empty=True)
-        norm_params = _stg_normalize_sql_params(params)
+        """SnapshotReader,sql:str,params -> 經 _prepare_read_query 驗租約與參數後於唯讀 Authorizer 查全列 -> 回傳 list[SqlRow]。"""
+        lease, clean_sql, norm_params = self._prepare_read_query(sql, params)
         return _stg_query_all_sql(lease.conn, clean_sql, norm_params, lease.uri_text)
 
     def iter_rows(self, sql: str, params: SqlParams = (), *, batch_size: int = 256) -> Iterator[SqlRow]:
-        lease = self._active_lease()
-        clean_sql = require_pure_str(sql, "sql", non_empty=True)
-        norm_params = _stg_normalize_sql_params(params)
+        """SnapshotReader,sql,params,batch_size>=1 -> 經 _prepare_read_query 與批大小校驗後建立游標生成器 -> 回傳 Iterator[SqlRow]。"""
+        lease, clean_sql, norm_params = self._prepare_read_query(sql, params)
         safe_batch = require_pure_int(batch_size, "batch_size", min_val=1)
         return _stg_iter_cursor_batches(lease, clean_sql, norm_params, safe_batch)
 
 
 class _StgSnapshotReader(SnapshotReader):
+    """注入 _StgSnapshotLease 之 SnapshotReader 子類。Post-init: _lease 綁定活躍租約。"""
     def __init__(self, lease: _StgSnapshotLease) -> None:
+        """lease:_StgSnapshotLease -> 綁定至 self._lease 啟用 SnapshotReader 快照查詢介面，無鎖無 SQLite I/O -> 回傳 None 且不拋錯。"""
         self._lease = lease
 
 
 class WriteTransaction:
-    """Serialized BEGIN IMMEDIATE write transaction rolling back automatically on error or cancellation."""
+    """BEGIN IMMEDIATE 寫入介面。Post-init: 持 _write_lock 受 Authorizer/Savepoint 守門；退出提交或回滾。"""
 
     _lease: Optional[_StgWriteLease] = None
 
     def _active_lease(self) -> _StgWriteLease:
+        """WriteTransaction -> 驗 self._lease 非 None 且 active 為 True，無 I/O -> 回傳 _StgWriteLease；失效拋 YscbError(TEARDOWN_ERROR)。"""
         lease = self._lease
         if lease is None or not lease.active:
             raise YscbError(
@@ -710,89 +928,163 @@ class WriteTransaction:
 
     @property
     def current_gen(self) -> SnapshotGen:
+        """WriteTransaction -> 經 _active_lease() 取當前 SnapshotGen(initial_gen 或下一代)，無 I/O -> 回傳 SnapshotGen；失效拋 TEARDOWN_ERROR。"""
         return self._active_lease().current_gen
 
+    def _prepare_write_sql(self, sql: str) -> tuple[_StgWriteLease, str]:
+        """WriteTransaction,sql:str -> 統一驗證活躍寫入租約與非空純 SQL 字串 -> 回傳 (lease, clean_sql)；失效拋 TEARDOWN_ERROR。"""
+        return (self._active_lease(), require_pure_str(sql, "sql", non_empty=True))
+
     def execute(self, sql: str, params: SqlParams = ()) -> int:
-        lease = self._active_lease()
-        clean_sql = require_pure_str(sql, "sql", non_empty=True)
+        """WriteTransaction,sql:str,params -> 經 _prepare_write_sql 與 _stg_guard_ddl_savepoint 守門執行寫入 -> 回傳異動列數 int。"""
+        lease, clean_sql = self._prepare_write_sql(sql)
         norm_params = _stg_normalize_sql_params(params)
-        return _stg_exec_sql(lease.conn, clean_sql, norm_params, lease.uri_text)
+        with _stg_guard_ddl_savepoint(lease, clean_sql):
+            return _stg_exec_sql(lease.conn, clean_sql, norm_params, lease.uri_text)
 
     def executemany(self, sql: str, param_seq: Sequence[SqlParams]) -> int:
-        lease = self._active_lease()
-        clean_sql = require_pure_str(sql, "sql", non_empty=True)
+        """WriteTransaction,sql:str,param_seq -> 經 _prepare_write_sql 正規化參數列並於 _stg_guard_ddl_savepoint 執行批次寫入 -> 回傳 int。"""
+        lease, clean_sql = self._prepare_write_sql(sql)
         if isinstance(param_seq, (str, bytes, bytearray, memoryview)) or not isinstance(param_seq, Sequence):
             raise TypeError(f"param_seq must be a non-string Sequence, got {type(param_seq).__name__}")
         norm_rows = [_stg_normalize_sql_params(row_params) for row_params in param_seq]
-        return _stg_exec_many_sql(lease.conn, clean_sql, norm_rows, lease.uri_text)
+        with _stg_guard_ddl_savepoint(lease, clean_sql):
+            return _stg_exec_many_sql(lease.conn, clean_sql, norm_rows, lease.uri_text)
 
     def query_one(self, sql: str, params: SqlParams = ()) -> Optional[SqlRow]:
-        lease = self._active_lease()
-        clean_sql = require_pure_str(sql, "sql", non_empty=True)
+        """WriteTransaction,sql:str,params -> 經 _prepare_write_sql 與 _stg_guard_ddl_savepoint 查首列（支援 RETURNING）-> 回傳 SqlRow 或 None。"""
+        lease, clean_sql = self._prepare_write_sql(sql)
         norm_params = _stg_normalize_sql_params(params)
-        return _stg_query_one_sql(lease.conn, clean_sql, norm_params, lease.uri_text)
+        with _stg_guard_ddl_savepoint(lease, clean_sql):
+            return _stg_query_one_sql(lease.conn, clean_sql, norm_params, lease.uri_text)
 
     def query_all(self, sql: str, params: SqlParams = ()) -> list[SqlRow]:
-        lease = self._active_lease()
-        clean_sql = require_pure_str(sql, "sql", non_empty=True)
+        """WriteTransaction,sql:str,params -> 經 _prepare_write_sql 與 _stg_guard_ddl_savepoint 查全列（支援 RETURNING）-> 回傳 list[SqlRow]。"""
+        lease, clean_sql = self._prepare_write_sql(sql)
         norm_params = _stg_normalize_sql_params(params)
-        return _stg_query_all_sql(lease.conn, clean_sql, norm_params, lease.uri_text)
+        with _stg_guard_ddl_savepoint(lease, clean_sql):
+            return _stg_query_all_sql(lease.conn, clean_sql, norm_params, lease.uri_text)
 
     def get_watermark(self, key: str) -> Optional[str]:
+        """WriteTransaction,key:str -> 驗非空鍵查寫連線 _yscb_watermarks(含未提交) -> 回傳 Optional[str]；違規拋 TypeError/ValueError/YscbError。"""
         lease = self._active_lease()
         return _stg_read_watermark(lease.conn, key, lease.uri_text)
 
     def set_watermark(self, key: str, value: str) -> None:
+        """WriteTransaction,key:str,value:str -> 驗鍵值於 internal_scope UPSERT _yscb_watermarks -> 回傳 None；違規拋錯。"""
         lease = self._active_lease()
         clean_key = require_pure_str(key, "watermark key")
         if not clean_key:
             raise ValueError("watermark key must be a non-empty str.")
         clean_val = require_pure_str(value, "watermark value")
-        _stg_exec_sql(
-            lease.conn,
-            "INSERT INTO _yscb_watermarks (watermark_key, watermark_value, updated_at_ns) "
-            "VALUES (?, ?, ?) "
-            "ON CONFLICT(watermark_key) DO UPDATE SET "
-            "watermark_value = excluded.watermark_value, "
-            "updated_at_ns = excluded.updated_at_ns",
-            (clean_key, clean_val, time.time_ns()),
-            lease.uri_text,
-        )
+        with lease.auth_gate.internal_scope():
+            _stg_exec_sql(
+                lease.conn,
+                "INSERT INTO _yscb_watermarks (watermark_key, watermark_value, updated_at_ns) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(watermark_key) DO UPDATE SET "
+                "watermark_value = excluded.watermark_value, "
+                "updated_at_ns = excluded.updated_at_ns",
+                (clean_key, clean_val, time.time_ns()),
+                lease.uri_text,
+            )
 
     def delete_watermark(self, key: str) -> None:
+        """WriteTransaction,key:str -> 驗鍵於 internal_scope 刪 _yscb_watermarks(冪等) -> 回傳 None；違規拋 TypeError/ValueError/YscbError。"""
         lease = self._active_lease()
         clean_key = require_pure_str(key, "watermark key")
         if not clean_key:
             raise ValueError("watermark key must be a non-empty str.")
-        _stg_exec_sql(
-            lease.conn,
-            "DELETE FROM _yscb_watermarks WHERE watermark_key = ?",
-            (clean_key,),
-            lease.uri_text,
-        )
+        with lease.auth_gate.internal_scope():
+            _stg_exec_sql(
+                lease.conn,
+                "DELETE FROM _yscb_watermarks WHERE watermark_key = ?",
+                (clean_key,),
+                lease.uri_text,
+            )
 
     def mark_generation_bumped(self) -> SnapshotGen:
+        """WriteTransaction -> 未遞增時以 initial_gen.next() 更新 _yscb_generation(冪等) -> 回傳 SnapshotGen；溢位拋 OverflowError/YscbError。"""
         lease = self._active_lease()
         if lease.bumped:
             return lease.current_gen
         next_gen = lease.initial_gen.next()
-        _stg_exec_sql(
-            lease.conn,
-            "UPDATE _yscb_generation SET committed_gen = ?, updated_at_ns = ? WHERE singleton_id = 1",
-            (next_gen.value, time.time_ns()),
-            lease.uri_text,
-        )
+        with lease.auth_gate.internal_scope():
+            _stg_exec_sql(
+                lease.conn,
+                "UPDATE _yscb_generation SET committed_gen = ?, updated_at_ns = ? WHERE singleton_id = 1",
+                (next_gen.value, time.time_ns()),
+                lease.uri_text,
+            )
         lease.bumped = True
         lease.current_gen = next_gen
         return next_gen
 
 
 class _StgWriteTransaction(WriteTransaction):
+    """注入 _StgWriteLease 之 WriteTransaction 子類。Post-init: _lease 綁定寫入租約。"""
     def __init__(self, lease: _StgWriteLease) -> None:
+        """lease:_StgWriteLease -> 綁定至 self._lease 啟用 WriteTransaction 寫入介面，不取鎖無 SQLite I/O -> 回傳 None 且不拋錯。"""
         self._lease = lease
 
 
+# Why: SQLite ALTER TABLE RENAME TO 可能繞過一般表名攔截，故外包 SAVEPOINT 事後掃描 sqlite_master 驗證無非法 _yscb_* 物件。
+@contextmanager
+def _stg_guard_ddl_savepoint(lease: _StgWriteLease, sql: str) -> Iterator[None]:
+    """_StgWriteLease,sql:str -> 含 'alter'/'_yscb_' 設 SAVEPOINT 稽核 sqlite_master，違規回滾 -> 回傳 Iterator[None]；越權拋 ACCESS_DENIED。"""
+    low = sql.lower()
+    if "alter" not in low and "_yscb_" not in low:
+        yield
+        return
+    with lease.auth_gate.internal_scope():
+        _stg_exec_sql(lease.conn, "SAVEPOINT _yscb_stmt_guard", (), lease.uri_text)
+    ok = False
+    try:
+        yield
+        with lease.auth_gate.internal_scope():
+            _stg_assert_no_unauthorized_internal_objects(lease.conn, lease.uri_text)
+            _stg_exec_sql(lease.conn, "RELEASE SAVEPOINT _yscb_stmt_guard", (), lease.uri_text)
+        ok = True
+    finally:
+        if not ok:
+            with lease.auth_gate.internal_scope():
+                try:
+                    lease.conn.execute("ROLLBACK TO SAVEPOINT _yscb_stmt_guard")
+                    lease.conn.execute("RELEASE SAVEPOINT _yscb_stmt_guard")
+                except sqlite3.Error:
+                    pass
+
+
+_STG_ALLOWED_INTERNAL_TABLES: Final[frozenset[str]] = frozenset({"_yscb_generation", "_yscb_watermarks"})
+
+
+def _stg_assert_no_unauthorized_internal_objects(conn: sqlite3.Connection, uri_text: str) -> None:
+    """conn,uri_text -> 查 sqlite_master/temp_master '_yscb_' 僅限兩系統表 -> 回傳 None；違規拋 YscbError(ACCESS_DENIED)。"""
+    rows = _stg_query_all_sql(
+        conn,
+        "SELECT name, tbl_name FROM sqlite_master "
+        "WHERE lower(name) LIKE '_yscb_%' OR lower(tbl_name) LIKE '_yscb_%' "
+        "UNION ALL "
+        "SELECT name, tbl_name FROM sqlite_temp_master "
+        "WHERE lower(name) LIKE '_yscb_%' OR lower(tbl_name) LIKE '_yscb_%'",
+        (),
+        uri_text,
+    )
+    for row in rows:
+        obj_name = str(row[0]).lower() if isinstance(row[0], str) else ""
+        tbl_name = str(row[1]).lower() if isinstance(row[1], str) else ""
+        if tbl_name not in _STG_ALLOWED_INTERNAL_TABLES or (
+            obj_name.startswith("_yscb_") and obj_name not in _STG_ALLOWED_INTERNAL_TABLES
+        ):
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                f"Unauthorized reserved '_yscb_*' schema object '{row[0]}' in '{uri_text}'.",
+                remediation="Rename user tables, triggers, views, and indices to avoid the reserved '_yscb_' prefix.",
+            )
+
+
 def _stg_validate_migration_plan(migrations: Sequence[SchemaMigration]) -> tuple[SchemaMigration, ...]:
+    """migrations:Sequence[SchemaMigration] -> 轉 tuple 驗 version 由 1 連續遞增 -> 回傳 tuple；違規拋 TypeError/SCHEMA_MIGRATION_ERROR。"""
     steps = require_typed_tuple(migrations, SchemaMigration, "migrations")
     for expected_ver, step in enumerate(steps, start=1):
         if step.version != expected_ver:
@@ -808,7 +1100,9 @@ def _stg_bootstrap_and_migrate(
     write_conn: sqlite3.Connection,
     steps: tuple[SchemaMigration, ...],
     uri_text: str,
+    auth_gate: _StgWriteAuthGate,
 ) -> int:
+    """write_conn,steps,uri_text,auth_gate -> BEGIN IMMEDIATE 建表、user_sql_scope 遷移稽核後 COMMIT -> 回傳 int；失敗回滾拋錯。"""
     target_ver = len(steps)
     _stg_exec_sql(write_conn, "BEGIN IMMEDIATE", (), uri_text)
     committed = False
@@ -831,6 +1125,7 @@ def _stg_bootstrap_and_migrate(
             uri_text=uri_text,
             initial_gen=init_gen,
             current_gen=init_gen,
+            auth_gate=auth_gate,
         )
         tx: WriteTransaction = _StgWriteTransaction(lease)
         try:
@@ -838,11 +1133,13 @@ def _stg_bootstrap_and_migrate(
                 if step.version <= db_ver:
                     continue
                 try:
-                    for stmt_sql in step.sql_statements:
-                        if stmt_sql.strip():
-                            _stg_exec_sql(write_conn, stmt_sql, (), uri_text)
-                    if step.migrate_fn is not None:
-                        step.migrate_fn(tx)
+                    with auth_gate.user_sql_scope():
+                        for stmt_sql in step.sql_statements:
+                            if stmt_sql.strip():
+                                _stg_exec_sql(write_conn, stmt_sql, (), uri_text)
+                        if step.migrate_fn is not None:
+                            step.migrate_fn(tx)
+                    _stg_assert_no_unauthorized_internal_objects(write_conn, uri_text)
                     _stg_exec_sql(write_conn, f"PRAGMA user_version = {step.version}", (), uri_text)
                 except YscbError as exc:
                     if exc.detail.code != ErrorCode.BUSINESS_FAILURE:
@@ -872,7 +1169,7 @@ def _stg_bootstrap_and_migrate(
 
 
 class ModuleDatabase:
-    """Module-scoped SQLite WAL MVCC persistence engine strictly restricted to storage.local://."""
+    """storage.local:// SQLite WAL 引擎。Post-init: 嚴守 _write_lock->_pool_lock 禁重入；close() 排空讀者關檔。"""
 
     def __init__(
         self,
@@ -883,6 +1180,7 @@ class ModuleDatabase:
         options: StorageOpenOptions = StorageOpenOptions(),
         profiler: Optional[Profiler] = None,
     ) -> None:
+        """vfs:ScopedVfs,db_uri,migrations,options,profiler -> 驗無 symlink、開 WAL 寫連線裝 Authorizer 並遷移，建鎖池 -> 回傳 None；失敗關檔拋錯。"""
         if not isinstance(options, StorageOpenOptions):
             raise TypeError(f"options must be StorageOpenOptions, got {type(options).__name__}")
         steps = _stg_validate_migration_plan(migrations)
@@ -900,15 +1198,18 @@ class ModuleDatabase:
         active_profiler: Profiler = profiler if profiler is not None else NullProfiler()
         uri_text = str(bound_uri)
         _stg_verify_sqlite_files_safe(phys, uri_text)
+        write_auth_gate = _StgWriteAuthGate()
         with active_profiler.scope_relative("Storage/Open"):
             write_conn = _stg_open_sqlite_conn(phys, options, uri_text, writable=True)
+            _stg_install_write_authorizer(write_conn, write_auth_gate)
         try:
             with active_profiler.scope_relative("Storage/Migrate"):
-                final_ver = _stg_bootstrap_and_migrate(write_conn, steps, uri_text)
+                final_ver = _stg_bootstrap_and_migrate(write_conn, steps, uri_text, write_auth_gate)
         except BaseException:
             _stg_safe_close_conn(write_conn)
             raise
 
+        self._write_auth_gate: _StgWriteAuthGate = write_auth_gate
         self._db_uri: SemanticUri = bound_uri
         self._uri_text: str = uri_text
         self._physical_path: HostPath = phys
@@ -920,29 +1221,34 @@ class ModuleDatabase:
         self._pool_cond = threading.Condition(self._pool_lock)
         self._write_owner_tid: Optional[int] = None
         self._write_conn: Optional[sqlite3.Connection] = write_conn
-        self._idle_readers: list[sqlite3.Connection] = []
+        self._idle_readers: list[tuple[sqlite3.Connection, _StgWriteAuthGate]] = []
         self._borrowed_readers: int = 0
         self._reader_counts_by_tid: dict[int, int] = {}
         self._closed: bool = False
 
     @property
     def db_uri(self) -> SemanticUri:
+        """ModuleDatabase -> 無鎖無 I/O 讀取經 ScopedVfs 綁定之不可變 self._db_uri -> 回傳 storage.local:// SemanticUri 且不拋錯。"""
         return self._db_uri
 
     @property
     def physical_path(self) -> HostPath:
+        """ModuleDatabase -> 無鎖無 I/O 讀取驗證無 symlink 之不可變 self._physical_path -> 回傳 SQLite 主檔 HostPath 且不拋錯。"""
         return self._physical_path
 
     @property
     def schema_version(self) -> int:
+        """ModuleDatabase -> 無鎖無 I/O 讀取啟動引導與遷移提交後之 self._schema_version -> 回傳非負 int 結構版本號且不拋錯。"""
         return self._schema_version
 
     @property
     def is_closed(self) -> bool:
+        """ModuleDatabase -> 於 self._pool_lock 保護下讀 self._closed 旗標，無 I/O -> 已呼叫 close() 回傳 True、否則 False 不拋錯。"""
         with self._pool_lock:
             return self._closed
 
     def _ensure_open(self) -> None:
+        """ModuleDatabase -> 於 self._pool_lock 保護下驗 self._closed 旗標，無 I/O -> 未關回傳 None，已關拋 YscbError(TEARDOWN_ERROR)。"""
         with self._pool_lock:
             if self._closed:
                 raise YscbError(
@@ -951,6 +1257,7 @@ class ModuleDatabase:
                 )
 
     def _decrement_reader_locked(self, borrower_tid: int) -> None:
+        """持 _pool_lock/_pool_cond 傳 borrower_tid:int -> 減借出與執行緒計數，_closed 歸零則 notify_all() -> 回傳 None 不拋錯。"""
         self._borrowed_readers = max(0, self._borrowed_readers - 1)
         prev_cnt = self._reader_counts_by_tid.get(borrower_tid, 0)
         if prev_cnt <= 1:
@@ -960,7 +1267,8 @@ class ModuleDatabase:
         if self._closed and self._borrowed_readers == 0:
             self._pool_cond.notify_all()
 
-    def _borrow_read_conn(self) -> tuple[sqlite3.Connection, int]:
+    def _borrow_read_conn(self) -> tuple[sqlite3.Connection, _StgWriteAuthGate, int]:
+        """ModuleDatabase -> _pool_lock 增計數取閒置連線，池空鎖外開 ?mode=ro 裝 Authorizer -> 回傳 (conn,gate,tid)；失敗關檔回退拋 YscbError。"""
         tid = threading.get_ident()
         with self._pool_lock:
             if self._closed:
@@ -971,8 +1279,10 @@ class ModuleDatabase:
             self._borrowed_readers += 1
             self._reader_counts_by_tid[tid] = self._reader_counts_by_tid.get(tid, 0) + 1
             if self._idle_readers:
-                return (self._idle_readers.pop(), tid)
+                r_conn, r_gate = self._idle_readers.pop()
+                return (r_conn, r_gate, tid)
         conn: Optional[sqlite3.Connection] = None
+        read_gate = _StgWriteAuthGate()
         try:
             conn = _stg_open_sqlite_conn(
                 self._physical_path,
@@ -980,9 +1290,10 @@ class ModuleDatabase:
                 self._uri_text,
                 writable=False,
             )
+            _stg_install_read_authorizer(conn, read_gate)
             with self._pool_lock:
                 if not self._closed:
-                    return (conn, tid)
+                    return (conn, read_gate, tid)
         except BaseException:
             _stg_safe_close_conn(conn)
             with self._pool_cond:
@@ -996,12 +1307,14 @@ class ModuleDatabase:
             f"ModuleDatabase '{self._uri_text}' closed while opening snapshot reader.",
         )
 
-    def _return_read_conn(self, conn: sqlite3.Connection, borrower_tid: int) -> None:
-        _stg_safe_rollback(conn)
+    def _return_read_conn(self, conn: sqlite3.Connection, read_gate: _StgWriteAuthGate, borrower_tid: int) -> None:
+        """conn,read_gate,borrower_tid -> internal_scope 回滾，_pool_lock 未滿回收否則關檔，_pool_cond 減計數 -> 回傳 None 不拋錯。"""
+        with read_gate.internal_scope():
+            _stg_safe_rollback(conn)
         close_outside = False
         with self._pool_lock:
             if not self._closed and len(self._idle_readers) < self._options.read_only_pool_size:
-                self._idle_readers.append(conn)
+                self._idle_readers.append((conn, read_gate))
             else:
                 close_outside = True
         if close_outside:
@@ -1010,6 +1323,7 @@ class ModuleDatabase:
             self._decrement_reader_locked(borrower_tid)
 
     def _acquire_write_lock(self, cancel_token: Optional[CancellationToken]) -> None:
+        """cancel_token -> _pool_lock 拒同執行緒讀寫重入，10ms 輪詢 _write_lock 驗取消與關閉 -> 回傳 None；重入、取消或關閉拋錯。"""
         tid = threading.get_ident()
         with self._pool_lock:
             if self._closed:
@@ -1029,20 +1343,24 @@ class ModuleDatabase:
 
     @contextmanager
     def read_snapshot(self) -> Iterator[SnapshotReader]:
+        """ModuleDatabase -> 借唯讀連線 BEGIN DEFERRED 讀 SnapshotGen 產 SnapshotReader；finally 關游標還連線 -> 回傳 Iterator；異常拋錯。"""
         with self._profiler.scope_relative("Storage/ReadSnap"):
-            conn, borrower_tid = self._borrow_read_conn()
+            conn, read_gate, borrower_tid = self._borrow_read_conn()
             lease: Optional[_StgSnapshotLease] = None
             try:
-                _stg_exec_sql(conn, "PRAGMA query_only = ON", (), self._uri_text)
-                _stg_exec_sql(conn, "BEGIN DEFERRED", (), self._uri_text)
-                snap_gen = _stg_read_committed_gen(conn, self._uri_text)
+                with read_gate.internal_scope():
+                    _stg_exec_sql(conn, "PRAGMA query_only = ON", (), self._uri_text)
+                    _stg_exec_sql(conn, "BEGIN DEFERRED", (), self._uri_text)
+                    snap_gen = _stg_read_committed_gen(conn, self._uri_text)
                 lease = _StgSnapshotLease(
                     conn=conn,
                     uri_text=self._uri_text,
                     snapshot_gen=snap_gen,
+                    auth_gate=read_gate,
                 )
                 reader: SnapshotReader = _StgSnapshotReader(lease)
-                yield reader
+                with read_gate.user_sql_scope():
+                    yield reader
             finally:
                 if lease is not None:
                     lease.active = False
@@ -1052,7 +1370,7 @@ class ModuleDatabase:
                         except sqlite3.Error:
                             pass
                     lease.open_cursors.clear()
-                self._return_read_conn(conn, borrower_tid)
+                self._return_read_conn(conn, read_gate, borrower_tid)
 
     @contextmanager
     def write_transaction(
@@ -1060,6 +1378,7 @@ class ModuleDatabase:
         *,
         cancel_token: Optional[CancellationToken] = None,
     ) -> Iterator[WriteTransaction]:
+        """cancel_token -> 取 _write_lock 開 BEGIN IMMEDIATE 產 WriteTransaction；驗取消與 _yscb_* 後 COMMIT，遇錯回滾 -> 回傳 Iterator。"""
         if cancel_token is not None and not isinstance(cancel_token, CancellationToken):
             raise TypeError(f"cancel_token must be CancellationToken or None, got {type(cancel_token).__name__}")
         if cancel_token is not None:
@@ -1088,11 +1407,14 @@ class ModuleDatabase:
                             uri_text=self._uri_text,
                             initial_gen=init_gen,
                             current_gen=init_gen,
+                            auth_gate=self._write_auth_gate,
                         )
                         tx: WriteTransaction = _StgWriteTransaction(lease)
-                        yield tx
+                        with self._write_auth_gate.user_sql_scope():
+                            yield tx
                         if cancel_token is not None:
                             cancel_token.raise_if_cancelled()
+                        _stg_assert_no_unauthorized_internal_objects(write_conn, self._uri_text)
                         lease.active = False
                         _stg_exec_sql(write_conn, "COMMIT", (), self._uri_text)
                         committed = True
@@ -1108,14 +1430,17 @@ class ModuleDatabase:
                 self._write_lock.release()
 
     def committed_gen(self) -> SnapshotGen:
+        """ModuleDatabase -> 開啟 read_snapshot() 讀取鎖定之已提交世代並歸還連線 -> 回傳 SnapshotGen；已關閉或損毀拋 YscbError。"""
         with self.read_snapshot() as reader:
             return reader.committed_gen()
 
     def get_watermark(self, key: str) -> Optional[str]:
+        """ModuleDatabase,key:str -> 開 read_snapshot() 查 _yscb_watermarks 還連線 -> 回傳 Optional[str]；違規拋 TypeError/ValueError/YscbError。"""
         with self.read_snapshot() as reader:
             return reader.get_watermark(key)
 
     def checkpoint(self, *, truncate: bool = False) -> tuple[int, int]:
+        """truncate:bool -> 驗純 bool 後取 _write_lock 執行 PRAGMA wal_checkpoint(TRUNCATE|PASSIVE) -> 回傳 (total_frames,checkpointed_frames) 二元組；已關閉拋 TEARDOWN_ERROR。"""
         require_pure_bool(truncate, "truncate")
         with self._profiler.scope_relative("Storage/Checkpoint"):
             self._acquire_write_lock(None)
@@ -1138,6 +1463,7 @@ class ModuleDatabase:
                 self._write_lock.release()
 
     def verify_integrity(self) -> bool:
+        """ModuleDatabase -> 開 read_snapshot() 依序執行 PRAGMA integrity_check 與 foreign_key_check -> 全數通過回傳 True，否則回傳 False。"""
         with self.read_snapshot() as reader:
             integrity_rows = reader.query_all("PRAGMA integrity_check")
             if len(integrity_rows) != 1 or integrity_rows[0] != ("ok",):
@@ -1146,6 +1472,7 @@ class ModuleDatabase:
             return len(fk_rows) == 0
 
     def close(self) -> None:
+        """ModuleDatabase -> 攔截活躍讀寫重入後標記 _closed，於 _pool_cond 等待在途讀者歸零並關閉唯讀池與 _write_conn -> 回傳 None；重入拋 ILLEGAL_LOCK_REENTRANCY。"""
         tid = threading.get_ident()
         with self._pool_cond:
             if self._write_owner_tid == tid:
@@ -1161,9 +1488,10 @@ class ModuleDatabase:
             self._closed = True
             idle_conns = list(self._idle_readers)
             self._idle_readers.clear()
+            # Why: close() 先於 _pool_cond 等待在途唯讀連線歸還後再依 _write_lock -> _pool_lock 鎖序關閉寫連線，杜絕死鎖與懸空控制代碼。
             while self._borrowed_readers > 0:
                 self._pool_cond.wait()
-        for r_conn in idle_conns:
+        for r_conn, _r_gate in idle_conns:
             _stg_safe_close_conn(r_conn)
         with self._write_lock:
             with self._pool_lock:
@@ -1172,9 +1500,11 @@ class ModuleDatabase:
             _stg_safe_close_conn(write_conn)
 
     def __enter__(self) -> ModuleDatabase:
+        """ModuleDatabase -> 呼叫 _ensure_open() 驗證未關閉後回傳 self -> 已關閉拋 YscbError(TEARDOWN_ERROR)。"""
         self._ensure_open()
         return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        """exc_type,exc,tb -> 離開區塊時呼叫 self.close() 排空讀者並釋放所有 SQLite 連線控制代碼 -> 回傳 None（不吞沒業務例外）。"""
         _ = (exc_type, exc, tb)
         self.close()

@@ -1,4 +1,7 @@
-"""Primary public SDK entrypoint re-exporting the 53 high-frequency Core 2.0 business-module contracts."""
+"""職責:主SDK 53符號門面
+信任:foundation/declarative守門
+並發:唯讀零I/O
+"""
 
 from core.execution.event import EventMetadata
 from core.execution.runtime import (

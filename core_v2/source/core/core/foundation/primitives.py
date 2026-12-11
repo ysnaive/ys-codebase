@@ -1,14 +1,28 @@
-"""Immutable, construction-normalized domain value objects and JSON type aliases for Core 2.0."""
+"""提供全內核零外部依賴之不可變領域值物件（Domain Value Objects）、受控環境變數白名單與工具鏈環境萃取、跨平台路徑與重解析點安全原語、嚴格 int64/UTF-8/有限浮點 JSON 解析與深拷貝，以及線性時間無回溯 POSIX Glob 匹配器。
+
+職責邊界：
+- 負責：在資料進入內核時一次性完成型別收窄、字串正規化、路徑穿越與保留裝置名封鎖、JSON 數值／深度／重複鍵／孤立 surrogate 攔截，提供下游各功能域可直接信賴其建構不變量之基礎型別與純驗證函式。
+- 不負責：不建立或修改任何磁碟檔案、不管理檔案鎖或進程生命週期、不執行結構化 `ErrorCode` 包裝（本模組驗證失敗統一拋出標準 `ValueError` / `TypeError` / `RuntimeError`，由上層編解碼器或邊界轉譯為 `YscbError`）。
+
+信任等級：
+- 邊界守衛入口（承接外部不可信原始輸入）：各值物件建構子與 `.parse()`、`extract_toolchain_env`、`is_valid_relative_segment` / `validate_relative_segment`、`strict_parse_json_object` / `clone_strict_json_object` / `validate_wire_json_object` / `validate_json_primitive`、`require_pure_*` / `require_typed_*`、`clamp_wait_sec`、`compile_posix_glob_matcher`。
+- 內部強型別受信任區：一旦取得 `ModuleId`、`TaskId`、`EventId`、`HostPath`、`SemVer4`、`VersionConstraint`、`SemanticUri`、`SpaceId`、`SpacePath`、`SnapshotGen`、`EnvHash` 實例，其內部欄位不變量恆成立，下游模組無須重複檢核格式或編碼。
+
+並發與跨平台不變量：
+- 所有匯出常數與值物件皆為不可變（`Final`、`frozenset`、`tuple`、`@dataclass(frozen=True, slots=True)`），零模組層級可變全域狀態，可跨多執行緒無鎖共享。
+- 路徑區段驗證於所有作業系統一致強制套用 Windows 保留裝置名、尾隨點空白與 NTFS `:` 資料流禁令，確保跨平台工作區與離線套件包 100% 互通；所有執行期關鍵不變量均不使用 `assert`，於 `python3 -O` 最佳化模式下維持同等防禦強度。
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import json
 import math
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import stat
 import sys
 import threading
 from typing import (
@@ -16,15 +30,19 @@ from typing import (
     Final,
     ForwardRef,
     Iterable,
+    Literal,
     Mapping,
     Optional,
     Sequence,
     TypeAlias,
     TypeVar,
+    cast,
     get_args,
     get_origin,
+    overload,
 )
 
+# 定義嚴格 JSON 遞迴型別別名、跨平台旗標與公開／工具鏈環境變數白名單
 JsonPrimitive: TypeAlias = None | bool | int | float | str
 JsonValue: TypeAlias = JsonPrimitive | Sequence["JsonValue"] | Mapping[str, "JsonValue"]
 JsonObject: TypeAlias = Mapping[str, JsonValue]
@@ -71,6 +89,8 @@ TOOLCHAIN_ENV_ALLOWLIST: Final[frozenset[str]] = frozenset(
         "GOPATH",
         "GOMODCACHE",
         "NPM_CONFIG_REGISTRY",
+        "HF_ENDPOINT",
+        "HF_HUB_OFFLINE",
         "XDG_CONFIG_HOME",
         "XDG_CACHE_HOME",
     }
@@ -82,11 +102,20 @@ PYTHON_LAUNCHER_HIJACK_ENV_KEYS: Final[tuple[str, ...]] = (
 )
 
 
+_HIJACK_ENV_UPPER: Final[frozenset[str]] = frozenset(k.upper() for k in PYTHON_LAUNCHER_HIJACK_ENV_KEYS)
+_INLINE_PROXY_CRED_RE: Final[re.Pattern[str]] = re.compile(r"(?:^|(?<=[\s,;]))([a-zA-Z][a-zA-Z0-9+.-]*://|//)?[^/\s?#]+@")
+
+
+def _scrub_inline_url_credentials(raw_val: str) -> str:
+    """輸入前提：`raw_val` 為環境變數 URL 純 `str`。核心轉換：以正則剝除 URL 協議頭後方內嵌之 `user:pass@` 憑證區段。回傳保證與拋錯條件：回傳脫敏後純 `str`，不拋出例外。"""
+    return _INLINE_PROXY_CRED_RE.sub(lambda m: m.group(1) or "", raw_val)
+
+
+# 從不可信宿主環境篩選安全開發工具鏈變數，剝除內嵌憑證與命令注入字元
 def extract_toolchain_env(raw_env: Mapping[str, str]) -> dict[str, str]:
-    """Filter a raw environment mapping to non-credential developer toolchain, proxy, CA, and SSH agent keys."""
+    """輸入前提：`raw_env` 必須實作 `Mapping` 介面（通常為 `os.environ` 或呼叫端環境字典；內部會逐項過濾非純 `str` 鍵值）。核心轉換／檢查：以大小寫不敏感方式篩選命中 `TOOLCHAIN_ENV_ALLOWLIST` 之開發工具鏈、代理、CA 憑證路徑與 SSH Agent 變數；強制剔除含空字串、`=`、NUL 字元、孤立 UTF-16 surrogate、`PYTHON_LAUNCHER_HIJACK_ENV_KEYS`、`PYTHON*`、`PIP_*`、`_YSCB_*`、`YSCB_*`、`VIRTUAL_ENV`，攔截含命令注入字元之 `GIT_SSH_COMMAND`，並剝除代理與套件庫 URL 內嵌之 `user:pass@` 憑證。回傳保證與拋錯條件：當 `raw_env` 非 `Mapping` 時拋出 `ValueError`；否則回傳已完成憑證脫敏與注入過濾之全新 `dict[str, str]`。"""
     if not isinstance(raw_env, Mapping):
         raise ValueError(f"extract_toolchain_env requires a Mapping[str, str], got {type(raw_env).__name__}")
-    hijack_upper = {k.upper() for k in PYTHON_LAUNCHER_HIJACK_ENV_KEYS}
     out: dict[str, str] = {}
     for k, v in raw_env.items():
         if type(k) is not str or type(v) is not str or not k or "=" in k or "\x00" in k or "\x00" in v:
@@ -98,15 +127,22 @@ def extract_toolchain_env(raw_env: Mapping[str, str]) -> dict[str, str]:
             continue
         ku = k.upper()
         if (
-            ku in hijack_upper
+            ku in _HIJACK_ENV_UPPER
             or ku.startswith(("PYTHON", "PIP_", PRIVATE_ENV_PREFIX, "YSCB_"))
             or ku == "VIRTUAL_ENV"
         ):
             continue
         if ku in TOOLCHAIN_ENV_ALLOWLIST:
-            out[k] = v
+            if ku == "GIT_SSH_COMMAND" and any(ch in v for ch in (";", "&", "|", "`", "\n", "\r", "$", "<", ">")):
+                continue
+            if ku in ("HTTP_PROXY", "HTTPS_PROXY", "NPM_CONFIG_REGISTRY", "HF_ENDPOINT"):
+                out[k] = _scrub_inline_url_credentials(v)
+            else:
+                out[k] = v
     return out
+_POSIX_SYS_ROOT_LINKS: Final[frozenset[str]] = frozenset({"tmp", "var", "etc", "run"})
 MutableJsonObject: TypeAlias = dict[str, JsonValue]
+# JSON 巢狀深度護欄與跨平台（含 Windows 保留裝置名與重解析點）路徑區段驗證原語
 MAX_USER_JSON_DEPTH: Final[int] = 128
 MAX_ENVELOPE_JSON_DEPTH: Final[int] = MAX_USER_JSON_DEPTH + 6
 MAX_PARSE_JSON_DEPTH: Final[int] = MAX_ENVELOPE_JSON_DEPTH + 2
@@ -138,7 +174,7 @@ _WIN_DEVICE_NS_RE: Final[re.Pattern[str]] = re.compile(r"^[\\/]{2,}[.?](?:[\\/]|
 
 
 def is_valid_relative_segment(segment: str) -> bool:
-    """Return True iff segment is a single non-traversing cross-platform safe path component."""
+    """輸入前提：`segment` 為待檢驗之任意執行期物件（函式內部以 `type(segment) is str` 嚴格把關）。核心轉換／檢查：驗證 `segment` 為非空純 `str`、不為 `.` 或 `..`、不含控制字元與 Windows 非法字元（涵蓋 `< > : " / | ? *` 與反斜線）、不以 `.` 或空白結尾、可通過嚴格 UTF-8 編碼，且主檔名不命中 Windows 保留裝置名稱。回傳保證與拋錯條件：永不拋出例外；僅當區段在 POSIX 與 Windows 雙平台皆為安全單層相對名稱時回傳 `True`，否則回傳 `False`。"""
     if type(segment) is not str or not segment or segment in (".", ".."):
         return False
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _WIN_ILLEGAL_SEGMENT_CHARS for ch in segment):
@@ -154,7 +190,7 @@ def is_valid_relative_segment(segment: str) -> bool:
 
 
 def validate_relative_segment(segment: str, *, label: str = "path segment") -> str:
-    """Validate and return a single non-traversing cross-platform safe path segment."""
+    """輸入前提：`segment` 預期為單層相對路徑區段純 `str`；`label` 為錯誤訊息標籤字串。核心轉換／檢查：先呼叫 `require_pure_str` 驗證精確 `str` 與合法 UTF-8，再透過 `is_valid_relative_segment` 執行跨平台單層路徑區段安全檢核。回傳保證與拋錯條件：若非精確 `str`、含孤立 surrogate、含路徑穿越／分隔符／NTFS `:`／尾隨點空白或命中 Windows 保留裝置名，拋出 `ValueError`；成功時原樣回傳 `segment`。"""
     require_pure_str(segment, label)
     if not is_valid_relative_segment(segment):
         raise ValueError(f"Invalid {label}: {segment!r}")
@@ -162,7 +198,7 @@ def validate_relative_segment(segment: str, *, label: str = "path segment") -> s
 
 
 def is_disallowed_reparse_tag(reparse_tag: int) -> bool:
-    """Return True iff ``reparse_tag`` is a Windows symlink or mount-point/junction reparse tag."""
+    """輸入前提：`reparse_tag` 必須為非負精確 `int`（通常取自 Windows `os.lstat(path).st_reparse_tag`，拒絕 `bool`）。核心轉換／檢查：經 `require_pure_int(..., min_val=0)` 校驗後，僅比對是否等於 `IO_REPARSE_TAG_SYMLINK` 或 `IO_REPARSE_TAG_MOUNT_POINT`，放行雲端佔位檔與透明壓縮等無目錄逃逸風險之系統重解析標籤。回傳保證與拋錯條件：當 `reparse_tag` 非精確非負 `int` 或超出 `INT64_MAX` 時拋出 `ValueError`；命中危險重解析點時回傳 `True`，否則回傳 `False`。"""
     clean_tag = require_pure_int(reparse_tag, "reparse_tag", min_val=0)
     return clean_tag in (IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_MOUNT_POINT)
 
@@ -181,13 +217,15 @@ _ENV_HASH_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{16,64}$")
 _CONSTRAINT_OPS: Final[tuple[str, ...]] = (">=", "<=", "!=", "==", "~=", "^=", "^", ">", "<", "=")
 
 
+# 核心識別符與宿主實體路徑不可變值物件（建構時完成正規化，下游免重複驗證）
 @dataclass(frozen=True, slots=True)
 class ModuleId:
-    """Validated module identifier (e.g., 'core', 'knowledge-db')."""
+    """經驗證並去除首尾空白之模組唯一識別符不可變值物件（如 `'core'`、`'knowledge-db'`）。生命週期角色：作為全內核模組註冊、組態隔離、VFS `@` 展開與依賴歸屬主鍵。Post-init Invariants：凍結可雜湊，`value` 保證為已 `strip()` 之純 ASCII `str` 且匹配 `^[a-z0-9][a-z0-9_-]*$`（絕不含 `.`、`/`、反斜線或空白）。"""
 
     value: str
 
     def __post_init__(self) -> None:
+        """輸入前提：由 `@dataclass` 建構子寫入 `self.value` 後自動呼叫。核心轉換／檢查：檢查 `type(self.value) is str`，執行 `.strip()` 並驗證匹配 `_MODULE_ID_RE`，以 `object.__setattr__` 寫回正規化字串。回傳保證與拋錯條件：型別不符或格式不符時拋出 `ValueError`；成功時回傳 `None`。"""
         if type(self.value) is not str:
             raise ValueError(f"ModuleId requires a plain str, got {self.value!r}")
         cleaned = self.value.strip()
@@ -196,16 +234,18 @@ class ModuleId:
         object.__setattr__(self, "value", cleaned)
 
     def __str__(self) -> str:
+        """輸入前提：`self` 為已驗證之 `ModuleId` 實例。核心轉換／檢查：直接回傳已正規化之 `self.value`。回傳保證與拋錯條件：永不拋錯；回傳匹配 `^[a-z0-9][a-z0-9_-]*$` 之純 `str`。"""
         return self.value
 
 
 @dataclass(frozen=True, slots=True)
 class TaskId:
-    """Validated qualified task identifier '<module>.<task_name>'."""
+    """經驗證之限定任務識別符不可變值物件（格式 `'<module>.<task_name>'`）。生命週期角色：作為 `execution.runtime` 任務派發、同步防環與飛行日誌追蹤之路由鍵。Post-init Invariants：凍結可雜湊，`value` 為已 `strip()` 之純 ASCII `str`，至少含一個 `.` 且首段必為合法 `ModuleId`。"""
 
     value: str
 
     def __post_init__(self) -> None:
+        """輸入前提：由 `@dataclass` 建構子寫入 `self.value` 後自動呼叫。核心轉換／檢查：檢查 `type(self.value) is str`，去除首尾空白後驗證匹配 `_QUALIFIED_ID_RE` 並寫回。回傳保證與拋錯條件：非精確 `str`、缺少 `.` 或區段含非法字元時拋出 `ValueError`；成功時回傳 `None`。"""
         if type(self.value) is not str:
             raise ValueError(f"TaskId requires a plain str, got {self.value!r}")
         cleaned = self.value.strip()
@@ -215,19 +255,22 @@ class TaskId:
 
     @property
     def module_id(self) -> ModuleId:
+        """輸入前提：`self` 為已驗證之 `TaskId` 實例。核心轉換／檢查：以首個 `.` 切分 `self.value` 取出最左段並封裝為 `ModuleId`。回傳保證與拋錯條件：永不拋錯，回傳所屬模組之 `ModuleId`。"""
         return ModuleId(self.value.split(".", 1)[0])
 
     def __str__(self) -> str:
+        """輸入前提：`self` 為已驗證之 `TaskId` 實例。核心轉換／檢查：直接回傳 `self.value`。回傳保證與拋錯條件：永不拋錯；回傳正規化之 `'<module>.<name>'` 純 `str`。"""
         return self.value
 
 
 @dataclass(frozen=True, slots=True)
 class EventId:
-    """Validated qualified event identifier '<module>.<event_name>'."""
+    """經驗證之限定領域事件識別符不可變值物件（格式 `'<module>.<event_name>'`）。生命週期角色：作為雙緩衝事件匯流排路由、訂閱匹配與因果血緣防環主鍵。Post-init Invariants：凍結可雜湊，`value` 為已 `strip()` 之純 ASCII `str`，至少含一個 `.` 且首段必為合法 `ModuleId`。"""
 
     value: str
 
     def __post_init__(self) -> None:
+        """輸入前提：由 `@dataclass` 建構子寫入 `self.value` 後自動呼叫。核心轉換／檢查：檢查 `type(self.value) is str`，執行 `.strip()` 並驗證匹配 `_QUALIFIED_ID_RE` 後寫回。回傳保證與拋錯條件：非精確 `str` 或格式不符時拋出 `ValueError`；成功時回傳 `None`。"""
         if type(self.value) is not str:
             raise ValueError(f"EventId requires a plain str, got {self.value!r}")
         cleaned = self.value.strip()
@@ -237,20 +280,23 @@ class EventId:
 
     @property
     def module_id(self) -> ModuleId:
+        """輸入前提：`self` 為已驗證之 `EventId` 實例。核心轉換／檢查：擷取 `self.value` 首個 `.` 前區段並建構 `ModuleId`。回傳保證與拋錯條件：永不拋錯；回傳發出該事件之模組 `ModuleId`。"""
         return ModuleId(self.value.split(".", 1)[0])
 
     def __str__(self) -> str:
+        """輸入前提：`self` 為已驗證之 `EventId` 實例。核心轉換／檢查：直接回傳 `self.value`。回傳保證與拋錯條件：永不拋錯；回傳正規化之 `'<module>.<event_name>'` 純 `str`。"""
         return self.value
 
 
 @dataclass(frozen=True, slots=True)
 class HostPath:
-    """Canonicalized absolute real host filesystem path free of implicit process cwd coupling."""
+    """經符號連結解析、跨平台區段消毒與大小寫正規化比較鍵封裝之宿主實體絕對路徑值物件。生命週期角色：內核操作宿主磁碟之唯一受信任實體路徑載體，徹底解耦隱式 `os.getcwd()`。Post-init Invariants：凍結且以 `os.path.normcase` 之 `comparison_key` 定義相等與雜湊；`path` 為已絕對化且經 `safe_realpath` 解析之 `Path`（保留 `.venv` Python 啟動器頂層符號連結），所有區段保證無 NUL、無孤立 surrogate、無 NTFS ADS `:` 與無 Windows 保留裝置名。"""
 
     path: Path
     comparison_key: str
 
     def __init__(self, raw: str | os.PathLike[str] | Path) -> None:
+        """輸入前提：`raw` 必須為代表絕對路徑之精確 `str`、`Path` 或 `os.PathLike[str]`（拒絕 `bytes`、`Enum`、`str` 子類別及相對路徑）。核心轉換／檢查：經 `os.fspath` 取純 `str`，驗證非空、無 NUL、具絕對錨點且合法 UTF-8；對原始與 `_resolve_canonical_host_path` 解析後路徑雙重驗證區段合法性（並檢核尾隨斜線目標必為目錄），最後寫入 `comparison_key`。回傳保證與拋錯條件：違反任一條件時拋出 `ValueError`；成功時完成凍結欄位綁定。"""
         if isinstance(raw, (bytes, bytearray, Enum)) or (isinstance(raw, str) and type(raw) is not str):
             raise ValueError(f"HostPath requires a plain str or PathLike[str], got {raw!r}")
         try:
@@ -276,6 +322,7 @@ class HostPath:
         object.__setattr__(self, "comparison_key", norm_key)
 
     def join(self, *parts: str) -> HostPath:
+        """輸入前提：`self` 為合法 `HostPath`；`parts` 為零或多個相對路徑字串區段（禁止空字串、絕對路徑、磁碟機錨點、`:`、`..` 或 `.`）。核心轉換／檢查：若 `parts` 為空回傳 `self`；否則逐段以 `require_pure_str` 與 `is_valid_relative_segment` 驗證，保留最末參數尾隨分隔符語意後拼接並建構新 `HostPath`。回傳保證與拋錯條件：任一區段非法或尾隨斜線指向現存檔案時拋出 `ValueError`；成功時回傳新 `HostPath`。"""
         if not parts:
             return self
         seps = "/\\" if IS_WINDOWS else "/"
@@ -295,6 +342,7 @@ class HostPath:
         return HostPath(prefix + os.sep.join(cleaned))
 
     def resolve_caller_relative(self, target: str | os.PathLike[str]) -> HostPath:
+        """輸入前提：`self` 為基準目錄 `HostPath`；`target` 為相對或絕對 `str | os.PathLike[str]`。核心轉換／檢查：絕對路徑於 Windows 額外攔截從本機磁碟跳轉至未授權 UNC 路徑後建構 `HostPath`；相對路徑拒絕磁碟機前綴與 `:`，允許 `.` 與 `..` 同時驗證一般區段合法性，拼接於 `self` 後正規化解析。回傳保證與拋錯條件：型別非法、空路徑、本機跳 UNC 或區段非法時拋出 `ValueError`；成功時回傳 `HostPath`。"""
         if isinstance(target, (bytes, bytearray, Enum)) or (isinstance(target, str) and type(target) is not str):
             raise ValueError(f"resolve_caller_relative requires plain str or PathLike[str], got {target!r}")
         try:
@@ -306,6 +354,9 @@ class HostPath:
             raise ValueError(f"resolve_caller_relative requires non-empty path: {target!r}")
         cand = Path(raw_t)
         if cand.is_absolute():
+            if IS_WINDOWS and _has_unc_slash_prefix(raw_t):
+                if _extract_unc_share_pair(raw_t) != _extract_unc_share_pair(str(self.path)):
+                    raise ValueError(f"Uncovered UNC network target forbidden from HostPath: {target!r}")
             return HostPath(raw_t)
         if bool(cand.anchor) or raw_t.startswith(("/", "\\")) or ":" in raw_t:
             raise ValueError(f"Anchor-relative or stream path forbidden in resolve_caller_relative: {target!r}")
@@ -323,18 +374,23 @@ class HostPath:
         return HostPath(f"{prefix}{norm_rel}")
 
     def __str__(self) -> str:
+        """輸入前提：`self` 為合法 `HostPath` 實例。核心轉換／檢查：將 `self.path` 轉為作業系統原生路徑字串。回傳保證與拋錯條件：永不拋錯；回傳合法 UTF-8 之絕對路徑 `str`。"""
         return str(self.path)
 
     def __eq__(self, other: object) -> bool:
+        """輸入前提：`other` 為任意物件。核心轉換／檢查：非 `HostPath` 回傳 `NotImplemented`，否則比對雙方經 `os.path.normcase` 正規化之 `comparison_key`。回傳保證與拋錯條件：永不拋錯，於 Windows 大小寫不敏感、於 POSIX 大小寫敏感判定相等。"""
         if not isinstance(other, HostPath):
             return NotImplemented
         return self.comparison_key == other.comparison_key
 
     def __hash__(self) -> int:
+        """輸入前提：`self` 為合法 `HostPath`。核心轉換：直接計算 `hash(self.comparison_key)` 以維持與 `__eq__` 嚴格一致之雜湊契約。回傳保證與拋錯條件：永不拋錯，回傳 `int`。"""
         return hash(self.comparison_key)
 
 
+# 四段式語義化版本 SemVer4 與逗號交集版本約束 VersionConstraint 解析引擎
 def _compare_prerelease_tags(left_pre: str, right_pre: str) -> int:
+    """輸入前提：`left_pre` 與 `right_pre` 為非空預發布標籤純 `str`。核心轉換：依點號切分並逐段按 SemVer 規則比較（純數字區段按整數值比較且優先序低於英數區段，前綴相同時段數較多者較大）。回傳保證與拋錯條件：回傳 `-1`、`0` 或 `1`，不拋出例外。"""
     if left_pre == right_pre:
         return 0
     left_parts = left_pre.split(".")
@@ -362,7 +418,7 @@ def _compare_prerelease_tags(left_pre: str, right_pre: str) -> int:
 
 @dataclass(frozen=True, slots=True)
 class SemVer4:
-    """Four-segment semantic version: major.minor.patch.revision[-prerelease] or major.minor.patch.build."""
+    """四段式語義化版本不可變值物件（支援 `major.minor.patch[.revision][-prerelease]` 與開發態 `major.minor.patch.build`）。Post-init Invariants：四段整數皆為 `[0, INT64_MAX]` 純 `int`；`is_build=True` 時強制 `revision == 0` 且無 `prerelease`，非空 `prerelease` 符合無前導零數字區段之 SemVer 規範。"""
 
     major: int
     minor: int
@@ -372,6 +428,7 @@ class SemVer4:
     prerelease: str = ""
 
     def __post_init__(self) -> None:
+        """輸入前提：由 `@dataclass` 建構後自動觸發。核心轉換／檢查：驗證四段非負 int64 純整數、`is_build` 純布林與 `prerelease` 格式（阻擋 `is_build` 混用非零 `revision` 或 `prerelease`，並拒絕數字預發布區段含前導零）。回傳保證與拋錯條件：通過回傳 `None`；違反任一規則拋出 `ValueError`。"""
         require_pure_int(self.major, "SemVer4.major", min_val=0, max_val=INT64_MAX)
         require_pure_int(self.minor, "SemVer4.minor", min_val=0, max_val=INT64_MAX)
         require_pure_int(self.patch, "SemVer4.patch", min_val=0, max_val=INT64_MAX)
@@ -390,6 +447,7 @@ class SemVer4:
 
     @classmethod
     def parse(cls, raw: str) -> SemVer4:
+        """輸入前提：`raw` 為非空純 `str` 版本字串（允許首尾空白與前導 `v`/`V`）。核心轉換：以 `_SEMVER4_RE` 解析三段或四段版號、`.build` 開發標記與 `-prerelease` 標籤並建構 `SemVer4`。回傳保證與拋錯條件：回傳合法 `SemVer4`；語法或區間非法時拋出 `ValueError`。"""
         require_pure_str(raw, "SemVer4", non_empty=True)
         cleaned = raw.strip()
         m = _SEMVER4_RE.fullmatch(cleaned)
@@ -406,9 +464,11 @@ class SemVer4:
         return cls(major=major, minor=minor, patch=patch, revision=revision, is_build=False, prerelease=prerelease)
 
     def triple(self) -> tuple[int, ...]:
+        """輸入前提：`self` 為合法 `SemVer4`。核心轉換：提取前三段主次修訂版號組裝為三元組。回傳保證與拋錯條件：永不拋錯，回傳 `(major, minor, patch)`。"""
         return (self.major, self.minor, self.patch)
 
     def compare_precedence(self, other: SemVer4) -> int:
+        """輸入前提：`other` 必須為 `SemVer4` 實例。核心轉換：依序比較 `(major, minor, patch)`、正式版高於 `.build`、`revision` 大小、正式版高於預發布版，最後委派 `_compare_prerelease_tags`。回傳保證與拋錯條件：回傳 `-1`、`0` 或 `1`；`other` 非 `SemVer4` 時拋出 `ValueError`。"""
         if not isinstance(other, SemVer4):
             raise ValueError(f"SemVer4.compare_precedence requires SemVer4, got {other!r}")
         self_trip = (self.major, self.minor, self.patch)
@@ -416,6 +476,14 @@ class SemVer4:
         if self_trip > other_trip:
             return 1
         if self_trip < other_trip:
+            return -1
+        if not self.is_build and other.is_build:
+            return 1
+        if self.is_build and not other.is_build:
+            return -1
+        if self.revision > other.revision:
+            return 1
+        if self.revision < other.revision:
             return -1
         if not self.prerelease and other.prerelease:
             return 1
@@ -425,37 +493,34 @@ class SemVer4:
             pre_cmp = _compare_prerelease_tags(self.prerelease, other.prerelease)
             if pre_cmp != 0:
                 return pre_cmp
-        if not self.is_build and other.is_build:
-            return 1
-        if self.is_build and not other.is_build:
-            return -1
-        if self.revision > other.revision:
-            return 1
-        if self.revision < other.revision:
-            return -1
         return 0
 
     def __lt__(self, other: SemVer4) -> bool:
+        """輸入前提：`other` 為任意物件。核心轉換：非 `SemVer4` 回傳 `NotImplemented`，否則回傳 `self.compare_precedence(other) < 0`。回傳保證與拋錯條件：永不拋錯。"""
         if not isinstance(other, SemVer4):
             return NotImplemented
         return self.compare_precedence(other) < 0
 
     def __le__(self, other: SemVer4) -> bool:
+        """輸入前提：`other` 為任意物件。核心轉換：非 `SemVer4` 回傳 `NotImplemented`，否則回傳 `self.compare_precedence(other) <= 0`。回傳保證與拋錯條件：永不拋錯。"""
         if not isinstance(other, SemVer4):
             return NotImplemented
         return self.compare_precedence(other) <= 0
 
     def __gt__(self, other: SemVer4) -> bool:
+        """輸入前提：`other` 為任意物件。核心轉換：非 `SemVer4` 回傳 `NotImplemented`，否則回傳 `self.compare_precedence(other) > 0`。回傳保證與拋錯條件：永不拋錯。"""
         if not isinstance(other, SemVer4):
             return NotImplemented
         return self.compare_precedence(other) > 0
 
     def __ge__(self, other: SemVer4) -> bool:
+        """輸入前提：`other` 為任意物件。核心轉換：非 `SemVer4` 回傳 `NotImplemented`，否則回傳 `self.compare_precedence(other) >= 0`。回傳保證與拋錯條件：永不拋錯。"""
         if not isinstance(other, SemVer4):
             return NotImplemented
         return self.compare_precedence(other) >= 0
 
     def __str__(self) -> str:
+        """輸入前提：`self` 為合法 `SemVer4`。核心轉換：格式化為正規字串（`.build` 輸出四段 `.build`；預發布且 `revision == 0` 省略第四段；一般正式版固定輸出四段）。回傳保證與拋錯條件：永不拋錯，回傳純 `str`。"""
         if self.is_build:
             return f"{self.major}.{self.minor}.{self.patch}.build"
         if self.prerelease:
@@ -466,6 +531,7 @@ class SemVer4:
 
 @dataclass(frozen=True, slots=True)
 class _FndConstraintClause:
+    """單一版本約束子句之內部已解析結構（承載正規化比較運算子、萬用字元前綴或目標 `SemVer4` 及是否顯式指定第四段）。Post-init Invariants：實例凍結不可變，僅由 `_parse_single_constraint_clause` 產生。"""
     op: str
     wildcard_prefix: Optional[tuple[int, ...]] = None
     target: Optional[SemVer4] = None
@@ -473,6 +539,7 @@ class _FndConstraintClause:
 
 
 def _parse_single_constraint_clause(raw_clause: str) -> _FndConstraintClause:
+    """輸入前提：`raw_clause` 為逗號切分後之單一版本約束純 `str`。核心轉換／檢查：正規化前導運算子（`=` 轉 `==`、`^` 轉 `^=`），分別解析全萬用 `*`、`build` 相等比對、`X.Y.*` 前綴萬用或標準 `SemVer4` 目標與第四段顯式旗標。回傳保證與拋錯條件：回傳 `_FndConstraintClause`；語法或運算子組合非法時拋出 `ValueError`。"""
     clause = raw_clause.strip()
     if not clause:
         raise ValueError("Empty VersionConstraint clause.")
@@ -510,6 +577,7 @@ def _parse_single_constraint_clause(raw_clause: str) -> _FndConstraintClause:
 
 
 def _eval_constraint_clause(clause: _FndConstraintClause, ver: SemVer4) -> bool:
+    """輸入前提：`clause` 為合法 `_FndConstraintClause`，`ver` 為待測 `SemVer4`。核心轉換：執行萬用字元、`build` 標記、三段式家族匹配（不含預發布與 `.build`）、預發布 `<` 邊界排除或同 `major` 相容（`~=`/`^=`）判定。回傳保證與拋錯條件：回傳純 `bool`，不拋出例外。"""
     if clause.op == "*":
         return True
     if clause.op == "build_eq":
@@ -533,7 +601,7 @@ def _eval_constraint_clause(clause: _FndConstraintClause, ver: SemVer4) -> bool:
         return ver.compare_precedence(target) >= 0
     if clause.op == "<":
         if (not target.prerelease) and (not target.is_build) and (ver.prerelease or ver.is_build):
-            return ver.triple() < target.triple()
+            return (*ver.triple(), ver.revision) < (*target.triple(), target.revision)
         return ver.compare_precedence(target) < 0
     if clause.op == "<=":
         return (in_three_family or ver.compare_precedence(target) <= 0) if is_three_seg else (ver.compare_precedence(target) <= 0)
@@ -544,41 +612,48 @@ def _eval_constraint_clause(clause: _FndConstraintClause, ver: SemVer4) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class VersionConstraint:
-    """Dependency version constraint supporting ==, =, !=, >, >=, <, <=, ~=, ^, * and comma conjunctions."""
+    """支援多子句逗號交集（AND）之依賴版本約束不可變值物件。Post-init Invariants：`raw` 為已去除首尾空白之非空純 `str`，且預解析子句快取於私有 `_clauses` 元組免除後續重複正則解析。"""
 
     raw: str
+    _clauses: tuple[_FndConstraintClause, ...] = field(default=(), init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        """輸入前提：由 `@dataclass` 建構後自動觸發。核心轉換／檢查：驗證 `self.raw` 為非空純 `str`，切分逗號子句拒絕空白空項，將 `_parse_single_constraint_clause` 解析結果快取至 `_clauses` 並寫回 `cleaned`。回傳保證與拋錯條件：通過回傳 `None`；任一子句非法時拋出 `ValueError`。"""
         require_pure_str(self.raw, "VersionConstraint", non_empty=True)
         cleaned = self.raw.strip()
         parts = [p.strip() for p in cleaned.split(",")]
         if not parts or any(not p for p in parts):
             raise ValueError(f"Invalid VersionConstraint: {self.raw!r}")
-        for part in parts:
-            _parse_single_constraint_clause(part)
+        clauses = tuple(_parse_single_constraint_clause(part) for part in parts)
         object.__setattr__(self, "raw", cleaned)
+        object.__setattr__(self, "_clauses", clauses)
 
     @classmethod
     def parse(cls, raw: str) -> VersionConstraint:
+        """輸入前提：`raw` 為版本約束字串。核心轉換：直接委派建構子 `cls(raw=raw)` 執行正規化與語法校驗。回傳保證與拋錯條件：回傳 `VersionConstraint`；非法輸入拋出 `ValueError`。"""
         return cls(raw=raw)
 
     @classmethod
     def compatible_same_major(cls, ver: SemVer4) -> VersionConstraint:
+        """輸入前提：`ver` 必須為 `SemVer4` 實例。核心轉換：建立同主版號相容約束 `^{ver}`。回傳保證與拋錯條件：回傳 `VersionConstraint`；`ver` 非 `SemVer4` 時拋出 `ValueError`。"""
         if not isinstance(ver, SemVer4):
             raise ValueError(f"compatible_same_major requires SemVer4, got {ver!r}")
         return cls(raw=f"^{ver}")
 
     def satisfies(self, ver: SemVer4) -> bool:
+        """輸入前提：`ver` 必須為 `SemVer4` 實例。核心轉換：直接走訪建構期預解析快取之 `self._clauses` 評估所有約束子句是否同時對 `ver` 成立。回傳保證與拋錯條件：全部滿足回傳 `True`，否則回傳 `False`；`ver` 非 `SemVer4` 時拋出 `ValueError`。"""
         if not isinstance(ver, SemVer4):
             raise ValueError(f"VersionConstraint.satisfies requires SemVer4, got {ver!r}")
-        clauses = [_parse_single_constraint_clause(part) for part in self.raw.split(",")]
-        return all(_eval_constraint_clause(cl, ver) for cl in clauses)
+        return all(_eval_constraint_clause(cl, ver) for cl in self._clauses)
 
     def __str__(self) -> str:
+        """輸入前提：`self` 為合法 `VersionConstraint`。核心轉換：回傳已去空白之原始約束字串 `self.raw`。回傳保證與拋錯條件：永不拋錯。"""
         return self.raw
 
 
+# 語義化 URI、邏輯檔案空間識別符、快照世代與環境雜湊值物件
 def _normalize_semantic_rel_path(raw_rel: str, *, allow_leading_at: bool) -> str:
+    """輸入前提：`raw_rel` 為純 `str`，`allow_leading_at` 控制是否允許首段為模組佔位符 `'@'`。核心轉換／檢查：拒絕控制字元，統一反斜線為 `'/'` 並折疊重複斜線，逐段驗證安全相對名稱（阻擋 `.`、`..`、`:` 與保留裝置名）。回傳保證與拋錯條件：回傳正規化 POSIX 相對路徑字串（根路徑為 `''`）；違規時拋出 `ValueError`。"""
     require_pure_str(raw_rel, "SemanticUri.rel_path")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_rel):
         raise ValueError(f"Control characters forbidden in SemanticUri path: {raw_rel!r}")
@@ -595,22 +670,26 @@ def _normalize_semantic_rel_path(raw_rel: str, *, allow_leading_at: bool) -> str
 
 @dataclass(frozen=True, slots=True)
 class SemanticUri:
-    """Immutable semantic URI value object requiring an explicit scheme:// without path traversal."""
+    """強制顯式 `<scheme>://` 且杜絕路徑穿越之語義化 URI 不可變值物件。Post-init Invariants：`scheme` 為小寫正規格式，`rel_path` 為無前導／尾隨斜線之正規 POSIX 相對路徑（僅首段允許為 `'@'` 模組佔位符）。"""
 
     scheme: str
     rel_path: str = ""
 
     def __post_init__(self) -> None:
+        """輸入前提：由 `@dataclass` 建構後自動觸發。核心轉換／檢查：驗證 `scheme` 轉小寫後匹配 `_URI_SCHEME_RE`，並以 `_normalize_semantic_rel_path` 正規化 `rel_path`（僅於值有變更時寫回）。回傳保證與拋錯條件：通過回傳 `None`；`scheme` 或路徑區段非法時拋出 `ValueError`。"""
         require_pure_str(self.scheme, "SemanticUri.scheme", non_empty=True)
-        clean_scheme = self.scheme.strip().lower()
+        clean_scheme = self.scheme if self.scheme.islower() and self.scheme == self.scheme.strip() else self.scheme.strip().lower()
         if _URI_SCHEME_RE.fullmatch(clean_scheme) is None:
             raise ValueError(f"Invalid SemanticUri scheme: {self.scheme!r}")
         clean_rel = _normalize_semantic_rel_path(self.rel_path, allow_leading_at=True)
-        object.__setattr__(self, "scheme", clean_scheme)
-        object.__setattr__(self, "rel_path", clean_rel)
+        if clean_scheme != self.scheme:
+            object.__setattr__(self, "scheme", clean_scheme)
+        if clean_rel != self.rel_path:
+            object.__setattr__(self, "rel_path", clean_rel)
 
     @classmethod
     def parse(cls, raw: str) -> SemanticUri:
+        """輸入前提：`raw` 為非空純 `str` 且必須包含顯式 `'://'`。核心轉換：切分 `scheme`（禁止含空白）與 `rel_path` 並建構 `SemanticUri`。回傳保證與拋錯條件：回傳 `SemanticUri`；缺少 `'://'` 或格式非法時拋出 `ValueError`。"""
         require_pure_str(raw, "SemanticUri", non_empty=True)
         if "://" not in raw:
             raise ValueError(f"SemanticUri requires explicit '<scheme>://': {raw!r}")
@@ -621,22 +700,26 @@ class SemanticUri:
 
     @property
     def uses_module_placeholder(self) -> bool:
+        """輸入前提：唯讀屬性。核心轉換：檢查 `self.rel_path` 是否為 `'@'` 或以 `'@/'` 開頭。回傳保證與拋錯條件：回傳純 `bool`，永不拋錯。"""
         return self.rel_path == "@" or self.rel_path.startswith("@/")
 
     @property
     def name(self) -> str:
+        """輸入前提：唯讀屬性。核心轉換：回傳 `rel_path` 最末端區段名稱（空路徑回傳 `''`）。回傳保證與拋錯條件：回傳純 `str`，永不拋錯。"""
         if not self.rel_path:
             return ""
         return PurePosixPath(self.rel_path).name
 
     @property
     def suffix(self) -> str:
+        """輸入前提：唯讀屬性。核心轉換：回傳末端區段副檔名（空路徑或單獨 `'@'` 回傳 `''`）。回傳保證與拋錯條件：回傳純 `str`，永不拋錯。"""
         if not self.rel_path or self.rel_path == "@":
             return ""
         return PurePosixPath(self.rel_path).suffix
 
     @property
     def parent(self) -> Optional[SemanticUri]:
+        """輸入前提：唯讀屬性。核心轉換：若已位於 `scheme://` 根部則回傳 `None`，否則剝除最末段回傳父層 `SemanticUri`。回傳保證與拋錯條件：回傳 `Optional[SemanticUri]`，永不拋錯。"""
         if not self.rel_path:
             return None
         if "/" not in self.rel_path:
@@ -645,6 +728,7 @@ class SemanticUri:
         return SemanticUri(scheme=self.scheme, rel_path=parent_rel)
 
     def bind_module(self, module_id: ModuleId) -> SemanticUri:
+        """輸入前提：`module_id` 必須為 `ModuleId` 實例。核心轉換：若首段含 `'@'` 佔位符則替換為 `module_id.value` 並回傳新 `SemanticUri`，否則原樣回傳 `self`。回傳保證與拋錯條件：回傳已綁定之 `SemanticUri`；`module_id` 非 `ModuleId` 時拋出 `ValueError`。"""
         if not isinstance(module_id, ModuleId):
             raise ValueError(f"SemanticUri.bind_module requires ModuleId, got {module_id!r}")
         if not self.uses_module_placeholder:
@@ -654,41 +738,38 @@ class SemanticUri:
         return SemanticUri(scheme=self.scheme, rel_path=f"{module_id.value}/{self.rel_path[2:]}")
 
     def join(self, *parts: str) -> SemanticUri:
+        """輸入前提：`*parts` 為零或多個非空純 `str` 相對子路徑。核心轉換／檢查：拒絕前導斜線與空區段，複用 `_normalize_semantic_rel_path` 驗證新增子路徑（僅當前綴為空且為首參數首段時允許 `'@'`）後組裝新 `SemanticUri`。回傳保證與拋錯條件：回傳拼接後 `SemanticUri`；任一區段非法時拋出 `ValueError`。"""
         if not parts:
             return self
-        joined_segs: list[str] = self.rel_path.split("/") if self.rel_path else []
+        joined_segs: list[str] = [self.rel_path] if self.rel_path else []
         for idx, part in enumerate(parts):
             require_pure_str(part, "SemanticUri.join part", non_empty=True)
-            if part.startswith(("/", "\\")) or ":" in part or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in part):
+            if part.startswith(("/", "\\")):
                 raise ValueError(f"Invalid SemanticUri.join segment: {part!r}")
-            sub_segs = [s for s in part.replace("\\", "/").split("/") if s]
-            if not sub_segs:
+            norm_part = _normalize_semantic_rel_path(part, allow_leading_at=(not joined_segs and idx == 0))
+            if not norm_part:
                 raise ValueError(f"Empty SemanticUri.join segment: {part!r}")
-            for sub_idx, seg in enumerate(sub_segs):
-                if seg == "@":
-                    if not joined_segs and idx == 0 and sub_idx == 0:
-                        joined_segs.append(seg)
-                        continue
-                    raise ValueError(f"Module placeholder '@' forbidden in non-leading SemanticUri.join: {part!r}")
-                validate_relative_segment(seg, label="SemanticUri.join segment")
-                joined_segs.append(seg)
+            joined_segs.append(norm_part)
         return SemanticUri(scheme=self.scheme, rel_path="/".join(joined_segs))
 
     def __truediv__(self, part: str) -> SemanticUri:
+        """輸入前提：`part` 為單一相對路徑純 `str`。核心轉換：語法糖直接委派 `self.join(part)`。回傳保證與拋錯條件：回傳新 `SemanticUri`；區段非法拋出 `ValueError`。"""
         return self.join(part)
 
     def __str__(self) -> str:
+        """輸入前提：`self` 為合法 `SemanticUri`。核心轉換：格式化為 `'{scheme}://{rel_path}'`。回傳保證與拋錯條件：永不拋錯，回傳純 `str`。"""
         return f"{self.scheme}://{self.rel_path}"
 
 
 @dataclass(frozen=True, slots=True)
 class SpaceId:
-    """Logical file space identifier: named '<owner>/<name>' or synthetic union '/<name>' (owner='')."""
+    """邏輯檔案空間識別符不可變值物件（具名空間 `'<owner>/<name>'` 或 `owner=''` 之合成聯集空間 `'/<name>'`）。Post-init Invariants：`name` 必符合 `_MODULE_ID_RE`，`owner` 為 `''` 或符合 `_MODULE_ID_RE`。"""
 
     owner: str
     name: str
 
     def __post_init__(self) -> None:
+        """輸入前提：由 `@dataclass` 建構後自動觸發。核心轉換／檢查：驗證 `owner`（禁止純空白字串）與 `name` 純型別及 `_MODULE_ID_RE` 語法後去除首尾空白寫回。回傳保證與拋錯條件：通過回傳 `None`；格式不符拋出 `ValueError`。"""
         require_pure_str(self.owner, "SpaceId.owner")
         require_pure_str(self.name, "SpaceId.name", non_empty=True)
         clean_owner = self.owner.strip()
@@ -704,6 +785,7 @@ class SpaceId:
 
     @classmethod
     def parse(cls, raw: str) -> SpaceId:
+        """輸入前提：`raw` 為非空純 `str`，格式須為 `'<owner>/<name>'` 或 `'/<name>'`（恰含一個 `'/'`）。核心轉換：切分擁有者與空間名並建構 `SpaceId`。回傳保證與拋錯條件：回傳 `SpaceId`；斜線數量或名稱不合法時拋出 `ValueError`。"""
         require_pure_str(raw, "SpaceId", non_empty=True)
         cleaned = raw.strip()
         if "/" not in cleaned:
@@ -715,19 +797,22 @@ class SpaceId:
 
     @property
     def is_synthetic(self) -> bool:
+        """輸入前提：唯讀屬性。核心轉換：判定 `self.owner == ''` 是否成立（代表跨模組合成空間）。回傳保證與拋錯條件：回傳純 `bool`，永不拋錯。"""
         return self.owner == ""
 
     def __str__(self) -> str:
+        """輸入前提：`self` 為合法 `SpaceId`。核心轉換：合成空間輸出 `'/{name}'`，具名空間輸出 `'{owner}/{name}'`。回傳保證與拋錯條件：永不拋錯，回傳純 `str`。"""
         return f"/{self.name}" if not self.owner else f"{self.owner}/{self.name}"
 
 
 @dataclass(frozen=True, slots=True)
 class SpacePath:
-    """Normalized POSIX relative path inside a logical space without leading slash or traversal."""
+    """邏輯空間內部無前導／尾隨斜線且無穿越區段之正規 POSIX 相對路徑值物件。Post-init Invariants：`rel_path` 為非空 `'/'` 分隔字串，且每一段皆通過 `validate_relative_segment` 雙平台檔名安全驗證。"""
 
     rel_path: str
 
     def __post_init__(self) -> None:
+        """輸入前提：由 `@dataclass` 建構後自動觸發。核心轉換／檢查：拒絕前導或尾隨斜線、轉換反斜線為 `'/'`、拒絕空區段並逐段執行 `validate_relative_segment` 後寫回。回傳保證與拋錯條件：通過回傳 `None`；含斜線邊界、空段或非法區段時拋出 `ValueError`。"""
         require_pure_str(self.rel_path, "SpacePath.rel_path", non_empty=True)
         if self.rel_path.startswith(("/", "\\")) or self.rel_path.endswith(("/", "\\")):
             raise ValueError(f"SpacePath forbids leading or trailing slashes: {self.rel_path!r}")
@@ -741,30 +826,36 @@ class SpacePath:
 
     @classmethod
     def parse(cls, raw: str) -> SpacePath:
+        """輸入前提：`raw` 為相對路徑字串。核心轉換：直接委派 `cls(rel_path=raw)` 建構。回傳保證與拋錯條件：回傳 `SpacePath`；非法路徑拋出 `ValueError`。"""
         return cls(rel_path=raw)
 
     def __str__(self) -> str:
+        """輸入前提：`self` 為合法 `SpacePath`。核心轉換：直接回傳 `self.rel_path`。回傳保證與拋錯條件：永不拋錯，回傳純 `str`。"""
         return self.rel_path
 
 
 @dataclass(frozen=True, slots=True)
 class SnapshotGen:
-    """Monotonically non-decreasing non-negative integer snapshot generation (>= 0)."""
+    """單調非遞減之非負整數快照世代編號不可變值物件。Post-init Invariants：`value` 保證為 `[0, INT64_MAX]` 範圍內之精確純 `int`（排除 `bool`）。"""
 
     value: int
 
     def __post_init__(self) -> None:
+        """輸入前提：由 `@dataclass` 建構後自動觸發。核心轉換／檢查：呼叫 `require_pure_int` 驗證 `0 <= self.value <= INT64_MAX`。回傳保證與拋錯條件：通過回傳 `None`；負數、溢位或非純 `int` 拋出 `ValueError`。"""
         require_pure_int(self.value, "SnapshotGen.value", min_val=0, max_val=INT64_MAX)
 
     def next(self) -> SnapshotGen:
+        """輸入前提：`self` 為合法 `SnapshotGen`。核心轉換：建構並回傳世代值加 1 之新 `SnapshotGen`。回傳保證與拋錯條件：回傳下一世代 `SnapshotGen`；超過 `INT64_MAX` 時拋出 `ValueError`。"""
         return SnapshotGen(self.value + 1)
 
     def __lt__(self, other: SnapshotGen) -> bool:
+        """輸入前提：`other` 為任意物件。核心轉換：非 `SnapshotGen` 回傳 `NotImplemented`，否則比較 `self.value < other.value`。回傳保證與拋錯條件：永不拋錯。"""
         if not isinstance(other, SnapshotGen):
             return NotImplemented
         return self.value < other.value
 
     def __le__(self, other: SnapshotGen) -> bool:
+        """輸入前提：`other` 為任意物件。核心轉換：非 `SnapshotGen` 回傳 `NotImplemented`，否則比較 `self.value <= other.value`。回傳保證與拋錯條件：永不拋錯。"""
         if not isinstance(other, SnapshotGen):
             return NotImplemented
         return self.value <= other.value
@@ -772,11 +863,12 @@ class SnapshotGen:
 
 @dataclass(frozen=True, slots=True)
 class EnvHash:
-    """Immutable virtual environment hash identifier (lowercase hex, 16..64 chars)."""
+    """不可變虛擬環境內容雜湊識別符值物件（16 至 64 位小寫十六進位字串）。Post-init Invariants：`value` 為已 `strip()` 且嚴格匹配 `^[0-9a-f]{16,64}$` 之純 ASCII `str`。"""
 
     value: str
 
     def __post_init__(self) -> None:
+        """輸入前提：由 `@dataclass` 建構後自動觸發。核心轉換／檢查：驗證非空純 `str`、去除空白並檢核 16..64 位小寫 hex 格式後寫回。回傳保證與拋錯條件：通過回傳 `None`；長度或字元不符時拋出 `ValueError`。"""
         require_pure_str(self.value, "EnvHash.value", non_empty=True)
         cleaned = self.value.strip()
         if _ENV_HASH_RE.fullmatch(cleaned) is None:
@@ -784,19 +876,39 @@ class EnvHash:
         object.__setattr__(self, "value", cleaned)
 
     def short(self, length: int = 16) -> str:
+        """輸入前提：`length` 為 `[1, 64]` 範圍內且不超過 `len(self.value)` 之純 `int`（預設 `16`）。核心轉換：截取前 `length` 位十六進位前綴供目錄命名使用。回傳保證與拋錯條件：回傳前綴純 `str`；型別錯誤或長度越界時拋出 `ValueError`。"""
         require_pure_int(length, "EnvHash.short length", min_val=1, max_val=64)
         if length > len(self.value):
             raise ValueError(f"Requested short length {length} exceeds EnvHash length {len(self.value)}.")
         return self.value[:length]
 
     def __str__(self) -> str:
+        """輸入前提：`self` 為合法 `EnvHash`。核心轉換：回傳完整雜湊字串 `self.value`。回傳保證與拋錯條件：永不拋錯。"""
         return self.value
 
 
+# HostPath 底層跨平台路徑錨點檢核與保留 .venv 啟動器符號連結之正規化解析
+def _has_unc_slash_prefix(raw: str) -> bool:
+    """輸入前提：`raw` 為純 `str` 路徑。核心轉換：檢查是否以雙斜線（正或反斜線）開頭或具 UNC drive 前綴。回傳保證與拋錯條件：回傳純 `bool`，不拋出例外。"""
+    return (len(raw) >= 2 and raw[0] in ("\\", "/") and raw[1] in ("\\", "/")) or PureWindowsPath(raw).drive.startswith("\\\\")
+
+
+def _extract_unc_share_pair(raw: str) -> Optional[tuple[str, str]]:
+    """輸入前提：`raw` 為純 `str` 路徑。核心轉換：詞法提取 UNC 路徑前兩段 `(server, share)` 小寫二元組（零系統呼叫）。回傳保證與拋錯條件：非 UNC 回傳 `None`，不完整 UNC 回傳 `('', '')`，永不拋錯。"""
+    if not _has_unc_slash_prefix(raw):
+        return None
+    body = raw[8:] if raw[:8].replace("/", "\\").lower() == "\\\\?\\unc\\" else raw.lstrip("\\/")
+    parts = [p for p in re.split(r"[\\/]+", body) if p]
+    if len(parts) < 2:
+        return ("", "")
+    return (parts[0].lower(), parts[1].lower())
+
+
 def _validate_windows_path_str(path_str: str) -> None:
+    """輸入前提：`path_str` 為待驗 Windows 路徑純 `str`。核心轉換／檢查：封鎖 Win32 裝置命名空間前綴（`\\\\.\\` / `\\\\?\\`），分別驗證 UNC `\\\\server\\share` 或標準磁碟機錨點 `C:\\`，並攔截後續區段中之 NTFS ADS `:` 與非法檔名。回傳保證與拋錯條件：通過回傳 `None`；違規時拋出 `ValueError`。"""
     if _WIN_DEVICE_NS_RE.match(path_str) is not None:
         raise ValueError(f"Win32 device or verbatim namespace forbidden in HostPath: {path_str!r}")
-    if path_str.startswith(("\\\\", "//")):
+    if _has_unc_slash_prefix(path_str):
         unc_parts = [p for p in re.split(r"[\\/]+", path_str.lstrip("\\/")) if p]
         if len(unc_parts) < 2:
             raise ValueError(f"Incomplete Windows UNC path in HostPath: {path_str!r}")
@@ -820,6 +932,7 @@ def _validate_windows_path_str(path_str: str) -> None:
 
 
 def _validate_host_path_segments(path_str: str) -> None:
+    """輸入前提：`path_str` 為絕對路徑純 `str`。核心轉換／檢查：於 Windows 委派 `_validate_windows_path_str`；於 POSIX 剝離根錨點後攔截 `:` 資料流語法並對所有非 `.`/`..` 區段執行 `is_valid_relative_segment`。回傳保證與拋錯條件：通過回傳 `None`；含非法區段時拋出 `ValueError`。"""
     if IS_WINDOWS:
         _validate_windows_path_str(path_str)
         return
@@ -833,6 +946,7 @@ def _validate_host_path_segments(path_str: str) -> None:
 
 
 def _strip_win_extended_prefix(path_str: str) -> str:
+    """輸入前提：`path_str` 為 `os.path.realpath` 產出之純 `str`。核心轉換：將暫態 `\\\\?\\UNC\\server\\share` 還原為 `\\\\server\\share`，並將 `\\\\?\\C:\\...` 還原為 `C:\\...`。回傳保證與拋錯條件：回傳剝除擴充前綴後之純 `str`，不拋出例外。"""
     if path_str.startswith("\\\\?\\UNC\\"):
         return "\\\\" + path_str[8:]
     if path_str.startswith("\\\\?\\") and len(path_str) >= 6 and path_str[4].isalpha() and path_str[5] == ":":
@@ -841,7 +955,7 @@ def _strip_win_extended_prefix(path_str: str) -> str:
 
 
 def safe_realpath(raw_path: str) -> str:
-    """Resolve realpath while stripping transient Windows extended drive/UNC prefixes left by ntpath races."""
+    """輸入前提：`raw_path` 必須為精確純 `str`。核心轉換：呼叫 `os.path.realpath` 解析符號連結，並在 Windows 且原始輸入不含 `\\\\?\\` 時自動剝除 `ntpath.realpath` 殘留之長路徑前綴。回傳保證與拋錯條件：回傳解析後路徑 `str`；非純 `str` 拋出 `ValueError`。"""
     require_pure_str(raw_path, "raw_path")
     rp = os.path.realpath(raw_path)
     if IS_WINDOWS and not raw_path.startswith("\\\\?\\"):
@@ -850,6 +964,7 @@ def safe_realpath(raw_path: str) -> str:
 
 
 def _resolve_canonical_host_path(raw_str: str) -> Path:
+    """輸入前提：`raw_str` 為已通過初步區段檢查之絕對路徑純 `str`。核心轉換／檢查：若具尾隨斜線則解析並確認已存在目標必為目錄；若末端位於含 `pyvenv.cfg` 之 `.venv/{bin,Scripts}` 下且為指向實體檔案之符號連結，刻意保留該啟動器連結本身而不穿透至系統 Python，其餘一律完全 `safe_realpath` 解析。回傳保證與拋錯條件：回傳正規化 `Path`；尾隨斜線指向非目錄時拋出 `ValueError`。"""
     seps = ("/", "\\") if IS_WINDOWS else ("/",)
     anchor = Path(raw_str).anchor
     if len(raw_str) > len(anchor) and raw_str.endswith(seps):
@@ -864,6 +979,7 @@ def _resolve_canonical_host_path(raw_str: str) -> Path:
     real_parent = Path(safe_realpath(parent_str))
     cand = real_parent / tail
     if (
+        # Why: 虛擬環境 bin/python 常為指向系統直譯器之符號連結，必須保留該頂層連結本身否則 Python 將找不到同層級 pyvenv.cfg
         os.path.islink(cand)
         and os.path.normcase(real_parent.name) in ("bin", "scripts")
         and (real_parent.parent / "pyvenv.cfg").is_file()
@@ -874,11 +990,13 @@ def _resolve_canonical_host_path(raw_str: str) -> Path:
     return Path(safe_realpath(str(cand)))
 
 
+# 純型別執行期收窄守衛與無別名共享之嚴格 int64/UTF-8 JSON 解析與深拷貝原語
 INT64_MIN: Final[int] = -(1 << 63)
 INT64_MAX: Final[int] = (1 << 63) - 1
 
 
 def _parse_bounded_json_int(token: str) -> int:
+    """輸入前提：`token` 為 `json.loads` 傳入之整數字元序列。核心轉換／檢查：先以 20 位數上限防禦超大整數轉換 DoS，再轉為 `int` 並驗證落於 `[INT64_MIN, INT64_MAX]`。回傳保證與拋錯條件：回傳有號 64 位元 `int`；溢位時拋出 `ValueError`。"""
     digits = token[1:] if token[:1] in ("+", "-") else token
     if len(digits) > 20:
         raise ValueError("JSON integer out of int64 range.")
@@ -889,6 +1007,7 @@ def _parse_bounded_json_int(token: str) -> int:
 
 
 def require_pure_str(val: object, label: str = "value", *, non_empty: bool = False) -> str:
+    """輸入前提：`val` 為待驗物件，`label` 為欄位標籤，`non_empty` 控制是否要求去空白後非空。核心轉換／檢查：以 `type(val) is str` 拒絕 `str` 子類別與非字串，呼叫 `.encode('utf-8')` 攔截孤立 surrogate，並檢查非空條件。回傳保證與拋錯條件：原樣回傳純 `str`；違規時拋出 `ValueError`。"""
     if type(val) is not str:
         raise ValueError(f"{label} must be an exact str, got {val!r}")
     val.encode("utf-8")
@@ -904,6 +1023,7 @@ def require_pure_int(
     min_val: Optional[int] = INT64_MIN,
     max_val: Optional[int] = INT64_MAX,
 ) -> int:
+    """輸入前提：`val` 為待驗物件，`min_val`/`max_val` 預設限制於 `[INT64_MIN, INT64_MAX]`。核心轉換／檢查：以 `type(val) is int` 嚴格排除 `bool` 與 `IntEnum` 子類別，並驗證上下限閉區間。回傳保證與拋錯條件：原樣回傳純 `int`；型別或範圍違規拋出 `ValueError`。"""
     if type(val) is not int:
         raise ValueError(f"{label} must be an exact int, got {val!r}")
     if (min_val is not None and val < min_val) or (max_val is not None and val > max_val):
@@ -912,7 +1032,7 @@ def require_pure_int(
 
 
 def invoke_observer_safely(fn: Callable[[], object]) -> None:
-    """Execute an observer or progress callback isolating Exception, SystemExit, and GeneratorExit."""
+    """輸入前提：`fn` 為零參數觀察者或進度回呼。核心轉換：執行 `fn()` 並隔離吞沒 `Exception`、`SystemExit` 與 `GeneratorExit`（保留 `KeyboardInterrupt` 等致命訊號傳播），防止外部回呼崩潰中斷內核主流程。回傳保證與拋錯條件：回傳 `None`。"""
     try:
         fn()
     except (Exception, SystemExit, GeneratorExit):
@@ -920,7 +1040,7 @@ def invoke_observer_safely(fn: Callable[[], object]) -> None:
 
 
 def decrement_ref_count(table: dict[_T, int], key: _T) -> int:
-    """Decrement positive integer ref-count for truthy key, popping entry when <= 0."""
+    """輸入前提：`table` 為鍵至正整數引用計數之可變 `dict`，`key` 為目標鍵。核心轉換：對真值 `key` 將計數減 1，當剩餘計數 `<= 0` 時自 `table` 移除該鍵以防空殼累積。回傳保證與拋錯條件：回傳非負剩餘計數 `int`，不拋出例外。"""
     if not key:
         return 0
     rem = table.get(key, 0) - 1
@@ -932,39 +1052,45 @@ def decrement_ref_count(table: dict[_T, int], key: _T) -> int:
 
 
 def require_pure_bool(val: object, label: str = "value") -> bool:
+    """輸入前提：`val` 為待驗物件，`label` 為錯誤訊息標籤。核心轉換／檢查：以 `type(val) is bool` 嚴格驗證純布林值（拒絕 `0`/`1` 整數）。回傳保證與拋錯條件：原樣回傳純 `bool`；非布林時拋出 `ValueError`。"""
     if type(val) is not bool:
         raise ValueError(f"{label} must be a bool, got {val!r}")
     return val
 
 
+def _validate_typed_elem(item: object, elem_type: type[_T], label: str) -> _T:
+    """輸入前提：`item` 為待驗容器元素，`elem_type` 為目標型別，`label` 為錯誤前綴。核心轉換／檢查：對基礎純量強制 `type(item) is elem_type`（`str` 額外驗證 UTF-8），對一般類別執行 `isinstance` 檢查。回傳保證與拋錯條件：回傳通過校驗之元素；型別或 UTF-8 違規時拋出 `ValueError`。"""
+    if elem_type in (str, int, float, bool):
+        if type(item) is not elem_type:
+            raise ValueError(f"{label} elements must be exact {elem_type.__name__}, got {item!r}")
+    elif not isinstance(item, elem_type):
+        raise ValueError(f"{label} elements must be {elem_type.__name__}, got {item!r}")
+    if elem_type is str and type(item) is str:
+        item.encode("utf-8")
+    return cast(_T, item)
+
+
 def require_typed_tuple(items: object, elem_type: type[_T], label: str = "items") -> tuple[_T, ...]:
+    """輸入前提：`items` 為非字串／位元組之 `Sequence`，`elem_type` 為預期元素型別。核心轉換／檢查：攔截 `str`/`bytes`/`bytearray`/`memoryview` 誤當序列展開，單次迭代驗證每個元素並收斂為 `tuple`。回傳保證與拋錯條件：回傳不可變 `tuple[_T, ...]`；容器或元素違規拋出 `ValueError`。"""
     if isinstance(items, (str, bytes, bytearray, memoryview)) or not isinstance(items, Sequence):
         raise ValueError(f"{label} must be a non-string Sequence of {elem_type.__name__}.")
-    tup = tuple(items)
-    exact_scalars = (str, int, float, bool)
-    for item in tup:
-        if elem_type in exact_scalars:
-            if type(item) is not elem_type:
-                raise ValueError(f"{label} elements must be exact {elem_type.__name__}, got {item!r}")
-        elif not isinstance(item, elem_type):
-            raise ValueError(f"{label} elements must be {elem_type.__name__}, got {item!r}")
-        if elem_type is str and type(item) is str:
-            item.encode("utf-8")
-    return tup
+    return tuple(_validate_typed_elem(item, elem_type, label) for item in items)
 
 
 def require_typed_frozenset(items: object, elem_type: type[_T], label: str = "items") -> frozenset[_T]:
-    """Validate an arbitrary non-string/bytes Iterable into a strongly typed frozenset."""
+    """輸入前提：`items` 為非字串／位元組之 `Iterable`，`elem_type` 為預期可雜湊元素型別。核心轉換／檢查：攔截字串與位元組串流，單次迭代以 `_validate_typed_elem` 驗證所有元素後直接收斂為 `frozenset`（零中繼 `tuple` 配置）。回傳保證與拋錯條件：回傳不可變 `frozenset[_T]`；違規時拋出 `ValueError`。"""
     if isinstance(items, (str, bytes, bytearray, memoryview)) or not isinstance(items, Iterable):
         raise ValueError(f"{label} must be an Iterable of {elem_type.__name__} (not str/bytes), got {items!r}")
-    return frozenset(require_typed_tuple(tuple(items), elem_type, label))
+    return frozenset(_validate_typed_elem(item, elem_type, label) for item in items)
 
 
 def is_valid_type_annotation(tp_val: object) -> bool:
+    """輸入前提：`tp_val` 為任意執行期物件。核心轉換／檢查：排除 `bool` 後，判定是否為具名 `type` 或具備泛型 `get_origin` 之合法型別標記。回傳保證與拋錯條件：回傳純 `bool`，不拋出例外。"""
     return not isinstance(tp_val, bool) and (isinstance(tp_val, type) or get_origin(tp_val) is not None)
 
 
 def _check_strict_json_scalar(val: object, *, label: str) -> JsonPrimitive:
+    """輸入前提：`val` 為待驗純量物件，`label` 為錯誤前綴。核心轉換／檢查：明確拒絕未編碼 `Enum` 與 `int`/`float`/`str` 自訂子類別，驗證 `None`、純 `bool`、int64 純 `int`、有限純 `float` 與合法 UTF-8 純 `str`。回傳保證與拋錯條件：回傳合法 `JsonPrimitive`；子類別或數值越界拋出 `ValueError`，不支援型別拋出 `TypeError`。"""
     if isinstance(val, Enum):
         raise ValueError(f"{label} forbids unencoded Enum {type(val).__name__}")
     if val is None or type(val) is bool:
@@ -986,6 +1112,7 @@ def _check_strict_json_scalar(val: object, *, label: str) -> JsonPrimitive:
 
 
 def validate_json_primitive(val: object, label: str = "payload") -> JsonPrimitive:
+    """輸入前提：`val` 為待驗 JSON 純量物件。核心轉換：呼叫 `_check_strict_json_scalar` 並將 `TypeError` 統一轉譯為 `ValueError`。回傳保證與拋錯條件：回傳合法 `JsonPrimitive`；任何非合法純量皆拋出 `ValueError`。"""
     try:
         return _check_strict_json_scalar(val, label=label)
     except TypeError as exc:
@@ -1000,6 +1127,7 @@ def _walk_strict_json(
     *,
     clone: bool,
 ) -> JsonValue:
+    """輸入前提：`cur` 為待走訪 JSON 結構，`depth`/`max_depth` 控制巢狀深度，`clone` 指定是否同步建構深拷貝。核心轉換／檢查：遞迴驗證深度上限、`Mapping` 鍵必為合法 UTF-8 純 `str`、序列僅限 `list`/`tuple` 且葉節點符合 `_check_strict_json_scalar`；`clone=True` 時回傳全新 `dict`/`list` 樹。回傳保證與拋錯條件：回傳深拷貝樹或 `None`；超深、非法型別或數值越界拋出 `ValueError` / `TypeError`。"""
     if depth > max_depth:
         raise ValueError(f"{label} exceeded maximum JSON nesting depth ({max_depth}).")
     if isinstance(cur, Mapping):
@@ -1027,7 +1155,7 @@ def validate_wire_json_object(
     max_depth: int = MAX_ENVELOPE_JSON_DEPTH,
     label: str = "payload",
 ) -> None:
-    """Validate an outbound JSON object symmetrically with strict_parse_json_object."""
+    """輸入前提：`payload` 預期為頂層 JSON 物件 `Mapping`，`max_depth` 預設為 `MAX_ENVELOPE_JSON_DEPTH`。核心轉換／檢查：不配置複本（`clone=False`）直接走訪驗證整棵樹符合嚴格線路 JSON 規範，並將 `RecursionError` 轉為 `ValueError`。回傳保證與拋錯條件：通過回傳 `None`；頂層或鍵型別錯誤拋出 `TypeError`，深度／數值／UTF-8 違規拋出 `ValueError`。"""
     if not isinstance(payload, Mapping):
         raise TypeError(f"{label} must be a JSON object Mapping, got {type(payload).__name__}")
     try:
@@ -1042,7 +1170,7 @@ def clone_strict_json_object(
     max_depth: int = MAX_USER_JSON_DEPTH,
     label: str = "payload",
 ) -> MutableJsonObject:
-    """Deep-validate and deep-copy a JSON object (int64, UTF-8, finite float, no Enum, no container aliasing)."""
+    """輸入前提：`payload` 預期為 JSON 物件 `Mapping`，`max_depth` 預設為 `MAX_USER_JSON_DEPTH`。核心轉換／檢查：以 `clone=True` 執行完整嚴格 JSON 驗證並產生無容器別名共享（将 `tuple` 正規化為 `list`）之全新可變字典。回傳保證與拋錯條件：回傳全新 `MutableJsonObject`；任何型別、深度或數值違規統一拋出 `ValueError`。"""
     if not isinstance(payload, Mapping):
         raise ValueError(f"{label} must be a JSON object Mapping, got {payload!r}")
     try:
@@ -1055,13 +1183,14 @@ def clone_strict_json_object(
 
 
 def require_non_none(val: Optional[_T], message: str = "Expected non-None invariant") -> _T:
-    """Narrow an Optional value at runtime under both standard and -O optimized execution."""
+    """輸入前提：`val` 為 `Optional[_T]`，`message` 為斷言失敗訊息。核心轉換／檢查：以顯式 `if val is None: raise RuntimeError` 取代會在 `python3 -O` 下被剝除之 `assert`，收窄執行期型別。回傳保證與拋錯條件：非 `None` 時原樣回傳 `val`；為 `None` 時拋出 `RuntimeError`。"""
     if val is None:
         raise RuntimeError(message)
     return val
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, JsonValue]]) -> MutableJsonObject:
+    """輸入前提：`pairs` 為 `json.loads` `object_pairs_hook` 傳入之 `(key, value)` 序列。核心轉換／檢查：逐對寫入新字典，一旦發現同名鍵重複出現立即拒絕，防止權限或組態欄位遭重複鍵覆寫攻擊。回傳保證與拋錯條件：回傳無重複鍵之 `MutableJsonObject`；遇重複鍵拋出 `ValueError`。"""
     out: MutableJsonObject = {}
     for key, val in pairs:
         if key in out:
@@ -1071,7 +1200,7 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, JsonValue]]) -> MutableJs
 
 
 def strict_parse_json_object(raw_text: str) -> MutableJsonObject:
-    """Parse a JSON object rejecting non-str input, deep recursion, duplicate keys, NaN/Inf, and surrogates."""
+    """輸入前提：`raw_text` 為原始 JSON 文字純 `str`。核心轉換／檢查：驗證 `raw_text` 為合法 UTF-8 純字串後呼叫 `json.loads`（掛載重複鍵攔截、int64 範圍限制與 `NaN`/`Infinity` 常數拒絕），確認頂層為 `dict` 並透過 `validate_wire_json_object` 攔截超深巢狀與 `\\uD800` 轉義產生之孤立 surrogate。回傳保證與拋錯條件：回傳全新 `MutableJsonObject`；語法、型別、深度或編碼違規一律拋出 `ValueError`。"""
     require_pure_str(raw_text, "raw_text")
 
     def _parse_float(token: str) -> float:
@@ -1095,15 +1224,17 @@ def strict_parse_json_object(raw_text: str) -> MutableJsonObject:
         raise ValueError("JSON nesting depth limit exceeded.") from exc
     if not isinstance(decoded, dict):
         raise ValueError("Expected top-level JSON object.")
+    # Why: json.loads 雖已過濾數值範圍，但合法 ASCII 轉義 \uD800 會解出孤立 surrogate 且需強制限制巢狀深度，故必須二次走訪驗證
     validate_wire_json_object(decoded, max_depth=MAX_PARSE_JSON_DEPTH, label="JSON")
     return decoded
 
 
+# 跨平台安全等待秒數夾限、POSIX 系統根目錄符號連結白名單與線性 DP Glob 匹配器
 MAX_SAFE_WAIT_SEC: Final[float] = min(86400.0 * 7.0, float(threading.TIMEOUT_MAX) * 0.5)
 
 
 def safe_real_to_float(val: object, *, label: str = "value") -> float:
-    """Convert exact int/float (excluding bool/Enum/subclasses) to pure float, clamping huge ints within [-1e18, 1e18]."""
+    """輸入前提：`val` 必須為精確 `int` 或 `float`（拒絕 `bool`、`Enum` 與數值子類別）。核心轉換：對超大純 `int` 先夾限於 `[-10**18, 10**18]` 防 `OverflowError` 再轉為純 `float`。回傳保證與拋錯條件：回傳純 `float`；型別不符時拋出 `ValueError`。"""
     if type(val) not in (int, float):
         raise ValueError(f"{label} must be an exact int or float, got {val!r}")
     if type(val) is int:
@@ -1111,20 +1242,310 @@ def safe_real_to_float(val: object, *, label: str = "value") -> float:
     return val
 
 
-def validate_min_sec(min_sec: float) -> float:
-    """Validate non-negative finite minimum wait bound clamped to MAX_SAFE_WAIT_SEC."""
+def _validate_min_sec(min_sec: float) -> float:
+    """輸入前提：`min_sec` 為待驗最小等待秒數下限。核心轉換／檢查：經 `safe_real_to_float` 驗證有限且 `>= 0.0`，並截斷至不超過平台安全上限 `MAX_SAFE_WAIT_SEC`。回傳保證與拋錯條件：回傳 `[0.0, MAX_SAFE_WAIT_SEC]` 內之 `float`；負數、`NaN`、`Inf` 或非純數值拋出 `ValueError`。"""
     f_min = safe_real_to_float(min_sec, label="min_sec")
     if not math.isfinite(f_min) or f_min < 0.0:
         raise ValueError(f"min_sec must be finite and >= 0, got {min_sec!r}")
     return min(MAX_SAFE_WAIT_SEC, f_min)
 
 
-def clamp_wait_sec(timeout_sec: Optional[float], *, min_sec: float = 0.0) -> Optional[float]:
-    """Validate optional wait seconds (rejecting bool and NaN) and clamp within [min_sec, MAX_SAFE_WAIT_SEC]."""
-    safe_min = validate_min_sec(min_sec)
+@overload
+def clamp_wait_sec(
+    timeout_sec: float,
+    *,
+    min_sec: float = 0.0,
+    allow_inf: bool = True,
+    allow_none: Literal[False],
+    label: str = "timeout_sec",
+) -> float: ...
+
+
+@overload
+def clamp_wait_sec(
+    timeout_sec: Optional[float],
+    *,
+    min_sec: float = 0.0,
+    allow_inf: bool = True,
+    allow_none: bool = True,
+    label: str = "timeout_sec",
+) -> Optional[float]: ...
+
+
+def clamp_wait_sec(
+    timeout_sec: Optional[float],
+    *,
+    min_sec: float = 0.0,
+    allow_inf: bool = True,
+    allow_none: bool = True,
+    label: str = "timeout_sec",
+) -> Optional[float]:
+    """輸入前提：`timeout_sec` 為等待秒數或 `None`（由 `allow_none` 控制是否允許 `None`，`allow_inf` 控制是否允許無窮大或負值夾限），`min_sec` 為非負有限下限。核心轉換：驗證 `min_sec` 與旗標；`allow_inf=False` 時嚴格要求有限且 `>= 0.0`，`allow_inf=True` 時攔截 `NaN` 並將數值夾限於 `[safe_min, MAX_SAFE_WAIT_SEC]`。回傳保證與拋錯條件：回傳 `None`（僅當 `allow_none=True` 且輸入為 `None`）或安全區間內 `float`；違規時拋出 `ValueError`。"""
+    safe_min = _validate_min_sec(min_sec)
+    require_pure_bool(allow_inf, "clamp_wait_sec.allow_inf")
+    require_pure_bool(allow_none, "clamp_wait_sec.allow_none")
     if timeout_sec is None:
+        if not allow_none:
+            raise ValueError(f"{label} must not be None")
         return None
-    f_val = safe_real_to_float(timeout_sec, label="timeout_sec")
-    if math.isnan(f_val):
-        raise ValueError(f"timeout_sec must not be bool or NaN, got {timeout_sec!r}")
+    f_val = safe_real_to_float(timeout_sec, label=label)
+    if allow_inf:
+        if math.isnan(f_val):
+            raise ValueError(f"{label} must not be bool or NaN, got {timeout_sec!r}")
+    elif not math.isfinite(f_val) or f_val < 0.0:
+        raise ValueError(f"{label} must be finite and >= 0, got {timeout_sec!r}")
     return min(MAX_SAFE_WAIT_SEC, max(safe_min, f_val))
+
+def is_allowed_posix_root_symlink(raw_path: str | os.PathLike[str]) -> bool:
+    """輸入前提：`raw_path` 為絕對或相對路徑。核心轉換／檢查：僅於非 Windows 平台且路徑為根目錄直接子項 `/tmp`、`/var`、`/etc`、`/run` 時，以 `os.lstat` 確認該連結本身為 `uid == 0`（root 擁有）之 symlink 且目標為真實目錄（相容 macOS `/var -> /private/var` 與 Linux `/run`）。回傳保證與拋錯條件：符合系統根別名條件回傳 `True`，其餘或 `OSError` 回傳 `False`；不拋出例外。"""
+    if IS_WINDOWS:
+        return False
+    cand = Path(os.fspath(raw_path))
+    if not cand.is_absolute() or cand.parent != Path("/") or cand.name not in _POSIX_SYS_ROOT_LINKS:
+        return False
+    try:
+        l_st = os.lstat(cand)
+        if not stat.S_ISLNK(l_st.st_mode) or l_st.st_uid != 0:
+            return False
+        r_st = os.stat(cand)
+    except OSError:
+        return False
+    return stat.S_ISDIR(r_st.st_mode)
+
+
+def normalize_posix_root_alias(raw_path: str) -> str:
+    """輸入前提：`raw_path` 為精確純 `str` 路徑。核心轉換：若於 POSIX 平台且頂層區段命中經 `is_allowed_posix_root_symlink` 認證之系統根符號連結，僅將該頂層前綴展開為真實目錄並保留後方相對子路徑不解析。回傳保證與拋錯條件：回傳正規化路徑 `str`；`raw_path` 非純 `str` 拋出 `ValueError`。"""
+    require_pure_str(raw_path, "raw_path")
+    if IS_WINDOWS or not raw_path.startswith("/"):
+        return raw_path
+    trimmed = raw_path.lstrip("/")
+    top, sep, rest = trimmed.partition("/")
+    if top not in _POSIX_SYS_ROOT_LINKS:
+        return raw_path
+    top_abs = f"/{top}"
+    if not is_allowed_posix_root_symlink(top_abs):
+        return raw_path
+    real_top = safe_realpath(top_abs).rstrip("/")
+    if not real_top:
+        return raw_path
+    return f"{real_top}/{rest}" if sep else real_top
+
+
+_GlobCharClassSpec: TypeAlias = tuple[frozenset[str], tuple[tuple[int, int], ...], bool]
+_GlobSegToken: TypeAlias = tuple[str, str | _GlobCharClassSpec]
+
+
+def _compile_single_glob_segment_matcher(seg_pat: str) -> Callable[[str], bool]:
+    """輸入前提：`seg_pat` 為不含 `'/'` 之單層 POSIX Glob 區段字串。核心轉換／檢查：將連續 `*` 折疊為單一萬用權杖、解析 `[!...]` 字元集並檢核 `ord(c1) <= ord(c2)`，產生雙指標單星號回退之線性時間匹配閉包（最壞時間 O(|P|*|S|) 且零回溯堆疊）。回傳保證與拋錯條件：回傳 `Callable[[str], bool]`；反向字元範圍如 `[z-a]` 時拋出 `ValueError`。"""
+    idx = 0
+    length = len(seg_pat)
+    seg_tokens: list[_GlobSegToken] = []
+    while idx < length:
+        ch = seg_pat[idx]
+        idx += 1
+        if ch == "*":
+            while idx < length and seg_pat[idx] == "*":
+                idx += 1
+            seg_tokens.append(("*", ""))
+        elif ch == "?":
+            seg_tokens.append(("?", ""))
+        elif ch == "[":
+            cur = idx
+            if cur < length and seg_pat[cur] == "!":
+                cur += 1
+                if cur < length and seg_pat[cur] == "]":
+                    cur += 1
+            elif (
+                cur + 1 < length
+                and seg_pat[cur] == "^"
+                and seg_pat[cur + 1] == "]"
+                and "]" in seg_pat[cur + 2 :]
+                and "[" not in seg_pat[cur + 2 : seg_pat.index("]", cur + 2)]
+            ):
+                cur += 2
+            elif cur < length and seg_pat[cur] == "]":
+                cur += 1
+            while cur < length and seg_pat[cur] != "]":
+                cur += 1
+            if cur >= length:
+                seg_tokens.append(("L", "["))
+            else:
+                body = seg_pat[idx:cur]
+                idx = cur + 1
+                negated = body.startswith("!")
+                inner = body[1:] if negated else body
+                lit_chars: set[str] = set()
+                ord_ranges: list[tuple[int, int]] = []
+                pos_in = 0
+                in_len = len(inner)
+                while pos_in < in_len:
+                    if pos_in + 2 < in_len and inner[pos_in + 1] == "-":
+                        c1 = inner[pos_in]
+                        c2 = inner[pos_in + 2]
+                        if ord(c1) > ord(c2):
+                            raise ValueError(
+                                f"Invalid POSIX glob segment {seg_pat!r}: reversed character range '{c1}-{c2}'."
+                            )
+                        ord_ranges.append((ord(c1), ord(c2)))
+                        pos_in += 3
+                    else:
+                        lit_chars.add(inner[pos_in])
+                        pos_in += 1
+                cls_spec: _GlobCharClassSpec = (frozenset(lit_chars), tuple(ord_ranges), negated)
+                seg_tokens.append(("C", cls_spec))
+        else:
+            seg_tokens.append(("L", ch))
+
+    frozen_toks = tuple(seg_tokens)
+    t_len = len(frozen_toks)
+    if t_len == 1 and frozen_toks[0][0] == "*":
+        return lambda seg: "/" not in seg
+
+    def _match_seg(cand_seg: str) -> bool:
+        if "/" in cand_seg:
+            return False
+        p_i = 0
+        s_i = 0
+        s_len = len(cand_seg)
+        star_i = -1
+        match_s = 0
+        while s_i < s_len:
+            if p_i < t_len and frozen_toks[p_i][0] == "*":
+                star_i = p_i
+                match_s = s_i
+                p_i += 1
+            elif p_i < t_len:
+                tk = frozen_toks[p_i]
+                tk_kind = tk[0]
+                c_ch = cand_seg[s_i]
+                matched_one = False
+                if tk_kind == "?":
+                    matched_one = True
+                elif tk_kind == "L":
+                    matched_one = c_ch == tk[1]
+                else:
+                    cls_p = tk[1]
+                    if isinstance(cls_p, tuple):
+                        c_set, r_tup, is_neg = cls_p
+                        cp_v = ord(c_ch)
+                        in_c = (c_ch in c_set) or any(lo <= cp_v <= hi for lo, hi in r_tup)
+                        matched_one = (not in_c) if is_neg else in_c
+                if matched_one:
+                    p_i += 1
+                    s_i += 1
+                elif star_i != -1:
+                    p_i = star_i + 1
+                    match_s += 1
+                    s_i = match_s
+                else:
+                    return False
+            elif star_i != -1:
+                p_i = star_i + 1
+                match_s += 1
+                s_i = match_s
+            else:
+                return False
+        while p_i < t_len and frozen_toks[p_i][0] == "*":
+            p_i += 1
+        return p_i == t_len
+
+    return _match_seg
+
+
+def compile_posix_glob_matcher(
+    pattern: str,
+    *,
+    allow_dir_prefix: bool = False,
+    preserve_leading_slash: bool = False,
+    require_trailing_descendant: bool = False,
+) -> Callable[[str], bool]:
+    """輸入前提：`pattern` 為非空純 `str`，三項匹配策略旗標為純 `bool`。核心轉換：折疊連續 `**` 並將各單層區段預編譯為無回溯正則，回傳基於一維狀態陣列動態規劃（DP）之閉包匹配器，徹底消除惡意多星號萬用字元引發之指數級 ReDoS 回溯風險。回傳保證與拋錯條件：回傳執行緒安全之 `Callable[[str], bool]`（對非 `str` 候選安全回傳 `False`）；非法 pattern 或旗標型別拋出 `ValueError`。"""
+    require_pure_str(pattern, "pattern", non_empty=True)
+    require_pure_bool(allow_dir_prefix, "allow_dir_prefix")
+    require_pure_bool(preserve_leading_slash, "preserve_leading_slash")
+    require_pure_bool(require_trailing_descendant, "require_trailing_descendant")
+
+    leading_slashes = ""
+    if preserve_leading_slash:
+        slash_cnt = len(pattern) - len(pattern.lstrip("/"))
+        leading_slashes = "/" * slash_cnt
+    body_pat = pattern[len(leading_slashes) :] if leading_slashes else pattern
+    raw_segs = [seg for seg in body_pat.split("/") if seg]
+    collapsed: list[str] = []
+    for seg in raw_segs:
+        if seg == "**" and collapsed and collapsed[-1] == "**":
+            continue
+        collapsed.append(seg)
+
+    def _extract_glob_sub(candidate: str) -> Optional[str]:
+        if type(candidate) is not str:
+            return None
+        if preserve_leading_slash:
+            if leading_slashes:
+                if not candidate.startswith(leading_slashes):
+                    return None
+                rem = candidate[len(leading_slashes) :]
+                return None if rem.startswith("/") else rem
+            return None if candidate.startswith("/") else candidate
+        return candidate
+
+    if not collapsed:
+        if allow_dir_prefix:
+            return lambda cand: _extract_glob_sub(cand) is not None
+        return lambda cand: (sub := _extract_glob_sub(cand)) is not None and not sub.strip("/")
+
+    if collapsed == ["**"]:
+        if require_trailing_descendant:
+            return lambda cand: (sub := _extract_glob_sub(cand)) is not None and bool(sub.strip("/"))
+        return lambda cand: _extract_glob_sub(cand) is not None
+
+    compiled_tokens: list[Optional[Callable[[str], bool]]] = []
+    for seg in collapsed:
+        if seg == "**":
+            compiled_tokens.append(None)
+        else:
+            compiled_tokens.append(_compile_single_glob_segment_matcher(seg))
+
+    tokens = tuple(compiled_tokens)
+    num_tokens = len(tokens)
+    trailing_ds_strict = require_trailing_descendant and tokens[-1] is None
+
+    def _advance_epsilon(states: list[bool], *, allow_final_ds: bool) -> None:
+        for t_idx in range(num_tokens):
+            if states[t_idx] and tokens[t_idx] is None:
+                if t_idx == num_tokens - 1 and not allow_final_ds:
+                    continue
+                states[t_idx + 1] = True
+
+    def _match(candidate: str) -> bool:
+        sub = _extract_glob_sub(candidate)
+        if sub is None:
+            return False
+        cand_segs = [s for s in sub.split("/") if s]
+        states = [False] * (num_tokens + 1)
+        states[0] = True
+        _advance_epsilon(states, allow_final_ds=(not trailing_ds_strict))
+        if not cand_segs:
+            return states[num_tokens]
+        for s_idx, c_seg in enumerate(cand_segs):
+            nxt = [False] * (num_tokens + 1)
+            consumed_final_ds = False
+            for t_idx in range(num_tokens):
+                if not states[t_idx]:
+                    continue
+                tok_fn = tokens[t_idx]
+                if tok_fn is None:
+                    nxt[t_idx] = True
+                    if t_idx == num_tokens - 1:
+                        consumed_final_ds = True
+                elif tok_fn(c_seg):
+                    nxt[t_idx + 1] = True
+            _advance_epsilon(nxt, allow_final_ds=(not trailing_ds_strict))
+            if consumed_final_ds:
+                nxt[num_tokens] = True
+            states = nxt
+            if allow_dir_prefix and states[num_tokens] and s_idx < len(cand_segs) - 1:
+                return True
+        return states[num_tokens]
+
+    return _match

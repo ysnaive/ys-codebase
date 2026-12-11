@@ -1,4 +1,7 @@
-"""Domain value objects, integrity validators, and manifest/index codecs for core.packaging.installer."""
+"""職責:定義DTO,idx/mf編解碼,Zip驗簽與刪樹
+信任:JSON與Zip不可信,嚴驗限額壓縮比
+不變量:DTO皆frozen唯讀;O_NOFOLLOW驗inode
+"""
 
 from __future__ import annotations
 
@@ -11,7 +14,7 @@ import re
 import stat
 import time
 from types import MappingProxyType
-from typing import BinaryIO, Final, Mapping, Optional
+from typing import BinaryIO, Final, Mapping, Optional, TypeVar
 import zipfile
 import zlib
 
@@ -43,7 +46,7 @@ from core.metadata.config import (
 )
 from core.packaging.env import EnvSpec
 
-INS_RESERVED_NON_MODULE_IDS: Final[frozenset[str]] = frozenset({"locks", "wheels", "daemon", "project"})
+INS_RESERVED_NON_MODULE_IDS: Final[frozenset[str]] = frozenset({"locks", "wheels", "daemon", "logs", "project"})
 INS_NON_FALLBACK_ERROR_CODES: Final[frozenset[ErrorCode]] = frozenset(
     {
         ErrorCode.PACKAGE_INTEGRITY_ERROR,
@@ -69,65 +72,37 @@ _ZIP_NOFOLLOW_OPEN_FLAGS: Final[int] = (
 
 
 def _unset_deps_factory() -> Mapping[ModuleId, VersionConstraint]:
+    """入無->回空哨兵->區分未覆寫"""
     return _UNSET_DEPS_SENTINEL
 
 
 class PurgeLevel(Enum):
-    """Data-space cleanup scope when removing an installed module."""
+    """清理等級列舉(NONE/CLEAN/PURGE)"""
 
     NONE = "none"
     CLEAN = "clean"
     PURGE = "purge"
 
 
-def _freeze_dependency_map(
-    raw: Mapping[ModuleId, VersionConstraint],
+_TMapVal = TypeVar("_TMapVal")
+
+
+def _freeze_typed_module_map(
+    raw: Mapping[ModuleId, _TMapVal],
+    val_type: type[_TMapVal],
     *,
     label: str,
-) -> Mapping[ModuleId, VersionConstraint]:
+) -> Mapping[ModuleId, _TMapVal]:
+    """入映射與目標值型別 -> 驗ModuleId鍵與指定值型別並封裝MappingProxyType（無I/O） -> 回唯讀映射或拋ValueError。"""
     if not isinstance(raw, Mapping):
-        raise ValueError(f"{label} must be a Mapping[ModuleId, VersionConstraint], got {raw!r}")
-    out: dict[ModuleId, VersionConstraint] = {}
-    for mod_id, constraint in raw.items():
+        raise ValueError(f"{label} must be a Mapping[ModuleId, {val_type.__name__}], got {raw!r}")
+    out: dict[ModuleId, _TMapVal] = {}
+    for mod_id, val in raw.items():
         if not isinstance(mod_id, ModuleId):
             raise ValueError(f"{label} key must be ModuleId, got {mod_id!r}")
-        if not isinstance(constraint, VersionConstraint):
-            raise ValueError(f"{label}[{mod_id}] must be VersionConstraint, got {constraint!r}")
-        out[mod_id] = constraint
-    return MappingProxyType(out)
-
-
-def _freeze_version_map(
-    raw: Mapping[ModuleId, SemVer4],
-    *,
-    label: str,
-) -> Mapping[ModuleId, SemVer4]:
-    if not isinstance(raw, Mapping):
-        raise ValueError(f"{label} must be a Mapping[ModuleId, SemVer4], got {raw!r}")
-    out: dict[ModuleId, SemVer4] = {}
-    for mod_id, ver in raw.items():
-        if not isinstance(mod_id, ModuleId):
-            raise ValueError(f"{label} key must be ModuleId, got {mod_id!r}")
-        if not isinstance(ver, SemVer4):
-            raise ValueError(f"{label}[{mod_id}] must be SemVer4, got {ver!r}")
-        out[mod_id] = ver
-    return MappingProxyType(out)
-
-
-def _freeze_env_spec_map(
-    raw: Mapping[ModuleId, EnvSpec],
-    *,
-    label: str,
-) -> Mapping[ModuleId, EnvSpec]:
-    if not isinstance(raw, Mapping):
-        raise ValueError(f"{label} must be a Mapping[ModuleId, EnvSpec], got {raw!r}")
-    out: dict[ModuleId, EnvSpec] = {}
-    for mod_id, spec in raw.items():
-        if not isinstance(mod_id, ModuleId):
-            raise ValueError(f"{label} key must be ModuleId, got {mod_id!r}")
-        if not isinstance(spec, EnvSpec):
-            raise ValueError(f"{label}[{mod_id}] must be EnvSpec, got {spec!r}")
-        out[mod_id] = spec
+        if not isinstance(val, val_type):
+            raise ValueError(f"{label}[{mod_id}] must be {val_type.__name__}, got {val!r}")
+        out[mod_id] = val
     return MappingProxyType(out)
 
 
@@ -136,6 +111,7 @@ def _freeze_onboarding_map(
     *,
     label: str,
 ) -> Mapping[ModuleId, tuple[str, ...]]:
+    """入map->驗id對str組->回唯讀表"""
     if not isinstance(raw, Mapping):
         raise ValueError(f"{label} must be a Mapping[ModuleId, tuple[str, ...]], got {raw!r}")
     out: dict[ModuleId, tuple[str, ...]] = {}
@@ -148,7 +124,7 @@ def _freeze_onboarding_map(
 
 @dataclass(frozen=True, slots=True)
 class IndexReleaseRecord:
-    """Immutable release ledger record for a single published module version."""
+    """發行DTO;正規化hex凍結deps"""
 
     version: SemVer4
     sha256: str
@@ -159,6 +135,7 @@ class IndexReleaseRecord:
     yanked: bool = False
 
     def __post_init__(self) -> None:
+        """入self->驗ver/hex凍結->拋錯"""
         if not isinstance(self.version, SemVer4):
             raise ValueError(f"IndexReleaseRecord.version must be SemVer4, got {self.version!r}")
         require_pure_str(self.sha256, "IndexReleaseRecord.sha256")
@@ -173,7 +150,7 @@ class IndexReleaseRecord:
             object.__setattr__(
                 self,
                 "dependencies",
-                _freeze_dependency_map(self.dependencies, label="IndexReleaseRecord.dependencies"),
+                _freeze_typed_module_map(self.dependencies, VersionConstraint, label="IndexReleaseRecord.dependencies"),
             )
         if not isinstance(self.urgency, ReleaseUrgency):
             raise ValueError(f"IndexReleaseRecord.urgency must be ReleaseUrgency, got {self.urgency!r}")
@@ -182,19 +159,20 @@ class IndexReleaseRecord:
 
 
 def ins_has_dependencies_override(rec: Optional[IndexReleaseRecord]) -> bool:
-    """Return True only when an IndexReleaseRecord explicitly specifies a dependencies map."""
+    """入rec->驗非哨兵->回bool"""
     return rec is not None and rec.dependencies is not _UNSET_DEPS_SENTINEL
 
 
 @dataclass(frozen=True, slots=True)
 class RemoteModuleIndex:
-    """Immutable module release index containing active window versions and historical release metadata."""
+    """遠端idx DTO;凍結版號與發行表"""
 
     module_id: ModuleId
     versions: tuple[SemVer4, ...]
     releases: Mapping[str, IndexReleaseRecord]
 
     def __post_init__(self) -> None:
+        """入self->驗鍵值防重->拋錯"""
         if not isinstance(self.module_id, ModuleId):
             raise ValueError(f"RemoteModuleIndex.module_id must be ModuleId, got {self.module_id!r}")
         object.__setattr__(
@@ -227,7 +205,7 @@ class RemoteModuleIndex:
 
 @dataclass(frozen=True, slots=True)
 class PackageRequest:
-    """Target module specification for offline package installation."""
+    """請求DTO;凍結id/spec/來源"""
 
     module_id: ModuleId
     version_spec: Optional[str] = None
@@ -235,6 +213,7 @@ class PackageRequest:
     provider_override: Optional[str] = None
 
     def __post_init__(self) -> None:
+        """入self->驗id/bool/str->拋錯"""
         if not isinstance(self.module_id, ModuleId):
             raise ValueError(f"PackageRequest.module_id must be ModuleId, got {self.module_id!r}")
         if self.version_spec is not None:
@@ -246,7 +225,7 @@ class PackageRequest:
 
 @dataclass(frozen=True, slots=True)
 class UpgradeTransition:
-    """Version transition emitted for upper-layer system tasks to dispatch module migrations."""
+    """升降級DTO;供上層派發遷移"""
 
     module_id: ModuleId
     old_version: Optional[SemVer4]
@@ -254,6 +233,7 @@ class UpgradeTransition:
     is_upgrade: bool
 
     def __post_init__(self) -> None:
+        """入self->驗id/ver/bool->拋錯"""
         if not isinstance(self.module_id, ModuleId):
             raise ValueError(f"UpgradeTransition.module_id must be ModuleId, got {self.module_id!r}")
         if self.old_version is not None and not isinstance(self.old_version, SemVer4):
@@ -267,7 +247,7 @@ class UpgradeTransition:
 
 @dataclass(frozen=True, slots=True)
 class DeploymentReport:
-    """Immutable outcome of an offline package transaction."""
+    """部署報告DTO;全欄位凍結唯讀"""
 
     installed: Mapping[ModuleId, SemVer4]
     removed: tuple[ModuleId, ...]
@@ -278,10 +258,11 @@ class DeploymentReport:
     onboarding_hints: Mapping[ModuleId, tuple[str, ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        """入self->凍結map與tuple->拋錯"""
         object.__setattr__(
             self,
             "installed",
-            _freeze_version_map(self.installed, label="DeploymentReport.installed"),
+            _freeze_typed_module_map(self.installed, SemVer4, label="DeploymentReport.installed"),
         )
         object.__setattr__(
             self,
@@ -296,7 +277,7 @@ class DeploymentReport:
         object.__setattr__(
             self,
             "env_specs",
-            _freeze_env_spec_map(self.env_specs, label="DeploymentReport.env_specs"),
+            _freeze_typed_module_map(self.env_specs, EnvSpec, label="DeploymentReport.env_specs"),
         )
         if self.snapshot_id is not None:
             require_pure_str(self.snapshot_id, "DeploymentReport.snapshot_id", non_empty=True)
@@ -318,7 +299,7 @@ class DeploymentReport:
 
 @dataclass(frozen=True, slots=True)
 class UpdateCandidate:
-    """Available module upgrade summary aggregated across intermediate releases."""
+    """更新DTO;凍結ver/緊急度/摘要"""
 
     module_id: ModuleId
     current_version: SemVer4
@@ -327,6 +308,7 @@ class UpdateCandidate:
     summaries: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        """入self->驗ver與緊急度->拋錯"""
         if not isinstance(self.module_id, ModuleId):
             raise ValueError(f"UpdateCandidate.module_id must be ModuleId, got {self.module_id!r}")
         if not isinstance(self.current_version, SemVer4):
@@ -346,7 +328,7 @@ class UpdateCandidate:
 
 @dataclass(frozen=True, slots=True)
 class UpdateCheckReport:
-    """Throttled non-blocking update check result."""
+    """檢查報告DTO;凍結候選/漂移"""
 
     candidates: tuple[UpdateCandidate, ...] = ()
     yscb_host_drift: bool = False
@@ -354,6 +336,7 @@ class UpdateCheckReport:
     throttled: bool = False
 
     def __post_init__(self) -> None:
+        """入self->驗候選與旗標->拋錯"""
         object.__setattr__(
             self,
             "candidates",
@@ -365,13 +348,13 @@ class UpdateCheckReport:
 
 
 def ins_utc_now_iso(epoch_sec: Optional[float] = None) -> str:
-    """Format a UTC epoch timestamp as an ISO-8601 Z string."""
+    """入ts->轉UTC->回ISO字串"""
     ts = time.time() if epoch_sec is None else epoch_sec
     return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def ins_is_build_spec(version_spec: Optional[str]) -> bool:
-    """Return True when a version_spec string targets a local build artifact."""
+    """入spec->判build->回bool"""
     if version_spec is None:
         return False
     cleaned = version_spec.strip()
@@ -386,7 +369,7 @@ def ins_is_build_spec(version_spec: Optional[str]) -> bool:
 
 
 def ins_is_build_request(req: PackageRequest) -> bool:
-    """Return True when a PackageRequest targets a local build package."""
+    """入req->驗build->回bool"""
     return req.is_build or ins_is_build_spec(req.version_spec)
 
 
@@ -396,6 +379,7 @@ def ins_assert_not_reserved_module_id(
     code: ErrorCode = ErrorCode.CONFIG_INVALID,
     label: str = "module_id",
 ) -> None:
+    """入id->拒保留名->拋錯"""
     if mod_id.value in INS_RESERVED_NON_MODULE_IDS:
         raise YscbError(
             code,
@@ -404,6 +388,7 @@ def ins_assert_not_reserved_module_id(
 
 
 def _parse_dep_dict(raw_deps: object, *, context_label: str) -> dict[ModuleId, VersionConstraint]:
+    """入JSON->解約束拒保留字->回dict"""
     if not isinstance(raw_deps, Mapping):
         raise YscbError(
             ErrorCode.PACKAGE_INTEGRITY_ERROR,
@@ -434,6 +419,7 @@ def _parse_dep_dict(raw_deps: object, *, context_label: str) -> dict[ModuleId, V
 
 
 def _parse_release_urgency(raw_urgency: object, raw_type: object, *, context_label: str) -> ReleaseUrgency:
+    """入欄位->轉緊急度->拋錯"""
     if raw_urgency is not None and type(raw_urgency) is not str:
         raise YscbError(
             ErrorCode.PACKAGE_INTEGRITY_ERROR,
@@ -459,7 +445,7 @@ def _parse_release_urgency(raw_urgency: object, raw_type: object, *, context_lab
 
 
 def ins_parse_remote_index(raw_doc: JsonObject, expected_module_id: ModuleId) -> RemoteModuleIndex:
-    """Validate and decode a JSON index payload into an immutable RemoteModuleIndex."""
+    """入dict/id->嚴驗欄位->回idx"""
     ins_assert_not_reserved_module_id(
         expected_module_id,
         code=ErrorCode.PACKAGE_INTEGRITY_ERROR,
@@ -607,7 +593,7 @@ def ins_parse_remote_index(raw_doc: JsonObject, expected_module_id: ModuleId) ->
 
 
 def ins_encode_remote_index(index: RemoteModuleIndex) -> MutableJsonObject:
-    """Serialize a RemoteModuleIndex into a strict JSON-compatible dictionary."""
+    """入idx->序列化保覆寫->回dict"""
     releases_out: MutableJsonObject = {}
     for ver_key, rec in index.releases.items():
         rel_entry: MutableJsonObject = {
@@ -621,6 +607,7 @@ def ins_encode_remote_index(index: RemoteModuleIndex) -> MutableJsonObject:
             rel_entry["dependencies"] = {
                 mod_id.value: constraint.raw for mod_id, constraint in rec.dependencies.items()
             }
+        # Why: 保未覆寫哨兵與空依賴差異
         releases_out[ver_key] = rel_entry
     return {
         "module_id": index.module_id.value,
@@ -634,7 +621,7 @@ def ins_parse_manifest_dict(
     *,
     expected_module_id: Optional[ModuleId] = None,
 ) -> ModuleManifest:
-    """Parse and validate a manifest.json 2.0 dictionary into a ModuleManifest."""
+    """入dict->解mf轉錯碼->回mf"""
     label = f"manifest.json({expected_module_id})" if expected_module_id is not None else "manifest.json"
     try:
         return parse_manifest_dict(raw_doc, expected_id=expected_module_id)
@@ -651,7 +638,7 @@ def ins_override_manifest_dependencies(
     manifest: ModuleManifest,
     dependencies: Mapping[ModuleId, VersionConstraint],
 ) -> ModuleManifest:
-    """Return a copy of ModuleManifest with overridden dependencies."""
+    """入mf/deps->換依賴->回新mf"""
     return ModuleManifest(
         id=manifest.id,
         version=manifest.version,
@@ -672,7 +659,7 @@ def ins_rewrite_manifest_dependencies_json(
     raw_doc: JsonObject,
     dependencies: Mapping[ModuleId, VersionConstraint],
 ) -> MutableJsonObject:
-    """Build an updated manifest.json 2.0 dict with overridden dependencies."""
+    """入dict/deps->設schema=2->回dict"""
     updated: MutableJsonObject = dict(raw_doc)
     updated["schema_version"] = 2
     updated["dependencies"] = {
@@ -682,9 +669,10 @@ def ins_rewrite_manifest_dependencies_json(
 
 
 class InsZipPathCollisionTracker:
-    """Cross-platform casefold ancestor consistency and file/directory prefix collision guard."""
+    """Zip碰撞器;casefold攔衝突"""
 
     def __init__(self) -> None:
+        """入self->建casefold表->init"""
         self._dirs_by_folded: dict[str, tuple[str, str]] = {}
         self._files_by_folded: dict[str, str] = {}
 
@@ -696,6 +684,7 @@ class InsZipPathCollisionTracker:
         raw_name: str,
         archive_label: str,
     ) -> None:
+        """入parts->驗碰撞->拋錯"""
         dir_depth_end = len(parts) + 1 if is_dir else len(parts)
         for depth in range(1, dir_depth_end):
             dir_slice = parts[:depth]
@@ -737,7 +726,7 @@ class InsZipPathCollisionTracker:
 
 
 def ins_open_verified_zip_stream(zip_path: HostPath) -> BinaryIO:
-    """Open a regular non-symlink zip archive via O_NOFOLLOW|O_NONBLOCK and verify S_ISREG and size bounds."""
+    """入path->禁連結驗inode->回IO"""
     if not isinstance(zip_path, HostPath):
         raise ValueError(f"zip_path must be HostPath, got {zip_path!r}")
     raw_zip = str(zip_path)
@@ -772,6 +761,7 @@ def ins_open_verified_zip_stream(zip_path: HostPath) -> BinaryIO:
             f"Failed opening package zip archive '{zip_path}': {safe_exception_summary(exc)}",
         ) from exc
     try:
+        # Why: 複驗inode防TOCTOU抽換
         f_st = os.fstat(fd)
         if not stat.S_ISREG(f_st.st_mode):
             raise YscbError(
@@ -797,7 +787,7 @@ def ins_open_verified_zip_stream(zip_path: HostPath) -> BinaryIO:
 
 
 def ins_validate_zip_member_info(info: zipfile.ZipInfo, *, archive_label: str) -> tuple[str, ...]:
-    """Validate a ZipInfo entry against Zip Slip, Windows reserved names, control chars, and symlinks."""
+    """入info->拒穿越連結->回tuple"""
     raw_name = info.filename
     if type(raw_name) is not str or not raw_name or "\x00" in raw_name:
         raise YscbError(
@@ -865,7 +855,7 @@ def ins_verify_zip_archive(
     expected_sha256: Optional[str] = None,
     ignore_sha256: bool = False,
 ) -> None:
-    """Verify regular non-symlink file status, SHA-256 digest, Zip format, Zip Slip, bomb bounds, and CRC."""
+    """入Zip->驗SHA256壓縮比->拋錯"""
     if not isinstance(zip_path, HostPath):
         raise ValueError(f"zip_path must be HostPath, got {zip_path!r}")
     require_pure_bool(ignore_sha256, "ignore_sha256")
@@ -989,7 +979,7 @@ def ins_peek_zip_manifest(
     expected_module_id: Optional[ModuleId] = None,
     expected_version: Optional[SemVer4] = None,
 ) -> ModuleManifest:
-    """Read and validate manifest.json directly from a regular non-symlink zip archive."""
+    """入Zip->讀mf驗版->回mf"""
     raw_zip = str(zip_path)
     try:
         with ins_open_verified_zip_stream(zip_path) as raw_stream, zipfile.ZipFile(raw_stream, "r") as zf:
@@ -1050,7 +1040,7 @@ def ins_read_manifest_file(
     *,
     expected_module_id: Optional[ModuleId] = None,
 ) -> Optional[ModuleManifest]:
-    """Read and parse a regular non-symlink manifest.json file, returning None if absent."""
+    """入path->拒連結讀mf->回mf|None"""
     try:
         raw_bytes = read_nofollow_regular_bytes(str(manifest_path), max_bytes=MAX_JSON_FILE_BYTES)
     except FileNotFoundError:
@@ -1078,6 +1068,7 @@ def ins_read_manifest_file(
 
 
 def _make_path_writable(raw_path: str) -> None:
+    """入path->補寫權->吞錯"""
     if not raw_path or is_symlink_or_reparse(raw_path):
         return
     try:
@@ -1095,6 +1086,7 @@ def _make_path_writable(raw_path: str) -> None:
 
 
 def _unlink_single_nonsymlink_or_link(raw_entry: str) -> None:
+    """入path->不隨連結刪->回None"""
     if is_symlink_or_reparse(raw_entry):
         try:
             os.unlink(raw_entry)
@@ -1121,16 +1113,10 @@ def _unlink_single_nonsymlink_or_link(raw_entry: str) -> None:
 
 
 def _iterative_rmtree_once(raw_root: str) -> None:
+    """入root->清唯讀刪樹->拋錯"""
     if not os.path.lexists(raw_root):
         return
-    if is_symlink_or_reparse(raw_root):
-        _unlink_single_nonsymlink_or_link(raw_root)
-        return
-    try:
-        top_st = os.lstat(raw_root)
-    except FileNotFoundError:
-        return
-    if not stat.S_ISDIR(top_st.st_mode):
+    if is_symlink_or_reparse(raw_root) or not os.path.isdir(raw_root):
         _unlink_single_nonsymlink_or_link(raw_root)
         return
     stack: list[tuple[str, bool]] = [(raw_root, False)]
@@ -1153,16 +1139,14 @@ def _iterative_rmtree_once(raw_root: str) -> None:
             continue
         for ent in entries:
             ent_path = ent.path
-            if ent.is_symlink() or is_symlink_or_reparse(ent_path):
-                _unlink_single_nonsymlink_or_link(ent_path)
-            elif ent.is_dir(follow_symlinks=False):
+            if not ent.is_symlink() and not is_symlink_or_reparse(ent_path) and ent.is_dir(follow_symlinks=False):
                 stack.append((ent_path, False))
             else:
                 _unlink_single_nonsymlink_or_link(ent_path)
 
 
 def ins_robust_rmtree(raw_dir: str) -> None:
-    """Remove a file or directory tree clearing OS read-only bits without following symlinks."""
+    """入dir->退避刪樹->重拋"""
     if not raw_dir or not os.path.lexists(raw_dir):
         return
     for attempt in range(4):

@@ -1,3 +1,6 @@
-"""Domain 4: Immutable content-hashed virtual environments and offline module package engine."""
+"""職責：packaging頂層空間，無實作或I/O。
+信任：內部骨架，無外部輸入。
+不變量：唯讀空__all__，零可變態。
+"""
 
 __all__: tuple[str, ...] = ()

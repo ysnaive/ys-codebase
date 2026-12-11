@@ -1,9 +1,12 @@
-"""Transactional offline package engine orchestrating SnapshotVault, ProviderClient, MirrorStore, DependencySolver, ImmutableVenvPool, and AtomicPackageDeployer."""
+"""職責:編排安裝/升級/還原/移除/回滾
+信任:遠端不可信;快照/守衛/日誌保一致
+不變量:_op_lock->FileLock->租約;失敗回滾
+"""
 
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import shutil
@@ -17,12 +20,15 @@ from core.filesystem.fs import (
     FileLock,
     assert_no_symlink_raw_path,
     atomic_write_bytes,
+    ensure_private_dir,
     has_symlink_raw_path,
     is_atomic_staging_filename,
     is_symlink_or_reparse,
+    hash_nofollow_regular_sha256,
     read_nofollow_regular_bytes,
     resolve_contained_subpath,
     silent_unlink,
+    sync_tree_from_manifest,
     try_resolve_contained_subpath,
     walk_nonsymlink_dir_tree,
 )
@@ -39,7 +45,7 @@ from core.foundation.primitives import (
     require_pure_str,
     require_typed_tuple,
 )
-from core.foundation.proc import is_public_env_truthy
+from core.foundation.proc import is_process_alive, is_public_env_truthy
 from core.metadata.config import (
     ConfigStore,
     HostConfig,
@@ -47,7 +53,8 @@ from core.metadata.config import (
     ModuleManifest,
     SnapshotVault,
 )
-from core.packaging.env import EnvSpec, ImmutableVenvPool
+from core.packaging.env import acquire_env_shared_lease, EnvSpec, ImmutableVenvPool
+from core.packaging.installer.solver import ins_version_satisfies_constraint
 from core.packaging.installer.deployer import AtomicPackageDeployer, ins_materialize_module
 from core.packaging.installer.mirror import MirrorStore
 from core.packaging.installer.models import (
@@ -68,7 +75,11 @@ from core.packaging.installer.models import (
     ins_utc_now_iso,
 )
 from core.packaging.installer.provider import ProviderClient, ins_is_http_provider, ins_is_provider_offline
-from core.packaging.installer.solver import DependencySolver, ins_reconcile_installed_with_overrides
+from core.packaging.installer.solver import (
+    DependencySolver,
+    ins_reconcile_installed_with_overrides,
+    ins_resolve_install_plan_with_overrides,
+)
 
 _CORE_MODULE_ID: Final[ModuleId] = ModuleId("core")
 _MAX_RECONCILE_ROUNDS: Final[int] = 32
@@ -82,6 +93,7 @@ _TX_GUARD_AREAS: Final[tuple[tuple[str, str], ...]] = (
 
 @dataclass(frozen=True, slots=True)
 class _InsPlannedPackage:
+    """待部署DTO;凍結ver/prov/mf"""
     module_id: ModuleId
     version: SemVer4
     release_record: Optional[IndexReleaseRecord]
@@ -92,13 +104,19 @@ class _InsPlannedPackage:
 
 @dataclass(frozen=True, slots=True)
 class _InsTxWorkspaceGuard:
+    """守衛DTO;凍結cfg與備份態"""
     guard_dir: HostPath
     had_host_cfg: bool
     host_cfg_bytes: Optional[bytes]
+    had_host_local_cfg: bool
+    host_local_cfg_bytes: Optional[bytes]
     area_present: Mapping[str, bool]
+    captured_areas: tuple[tuple[str, str], ...] = _TX_GUARD_AREAS
+    storage_local_backups: dict[ModuleId, bool] = field(default_factory=dict)
 
 
 def _snapshot_existing_mirror_indices(yscb_root: HostPath) -> dict[HostPath, bytes]:
+    """入root->讀鏡像idx->回dict"""
     captured: dict[HostPath, bytes] = {}
     mirror_root = try_resolve_contained_subpath(yscb_root, ".mirror")
     if mirror_root is None or not os.path.isdir(str(mirror_root)) or is_symlink_or_reparse(str(mirror_root)):
@@ -126,18 +144,41 @@ def _snapshot_existing_mirror_indices(yscb_root: HostPath) -> dict[HostPath, byt
 
 
 class _InsMirrorTxJournal:
-    """Transactional backup journal for overwritten or newly staged .mirror/*.zip and index.json files."""
+    """鏡像日誌;記變更供回滾"""
 
     def __init__(self, yscb_root: HostPath, seq: int) -> None:
+        """入root/seq->快照idx->init"""
         self._yscb_root = yscb_root
         self._seq = seq
         self._backup_dir: Optional[HostPath] = None
         self._overwritten: dict[HostPath, HostPath] = {}
         self._newly_created: set[HostPath] = set()
+        self._overwritten_sidecars: dict[HostPath, bytes] = {}
+        self._newly_created_sidecars: set[HostPath] = set()
         self._initial_indices: dict[HostPath, bytes] = _snapshot_existing_mirror_indices(yscb_root)
         self._item_seq = 0
 
+    def record_sidecar_before_mutate(self, sidecar_hp: HostPath) -> None:
+        """入path->備份或記新->回None"""
+        if sidecar_hp in self._overwritten_sidecars or sidecar_hp in self._newly_created_sidecars:
+            return
+        raw_sc = str(sidecar_hp)
+        if not os.path.lexists(raw_sc):
+            self._newly_created_sidecars.add(sidecar_hp)
+            return
+        sc_bytes = read_nofollow_regular_bytes(raw_sc, max_bytes=4096)
+        if sc_bytes is not None:
+            self._overwritten_sidecars[sidecar_hp] = sc_bytes
+        else:
+            self._newly_created_sidecars.add(sidecar_hp)
+
     def record_before_fetch(self, mirror_zip: HostPath) -> None:
+        """入Zip->備份舊檔->回None"""
+        if mirror_zip.path.name.endswith(".zip"):
+            ver_stem = mirror_zip.path.name[:-4]
+            sc_cand = try_resolve_contained_subpath(HostPath(mirror_zip.path.parent), f".{ver_stem}.accepted_sha256")
+            if sc_cand is not None:
+                self.record_sidecar_before_mutate(sc_cand)
         if mirror_zip in self._overwritten or mirror_zip in self._newly_created:
             return
         raw_zip = str(mirror_zip)
@@ -161,6 +202,14 @@ class _InsMirrorTxJournal:
         self._overwritten[mirror_zip] = bak_file
 
     def restore_on_failure(self) -> None:
+        """入self->還原刪新->回None"""
+        for sc_hp, sc_bytes in self._overwritten_sidecars.items():
+            try:
+                atomic_write_bytes(sc_hp, sc_bytes)
+            except (OSError, YscbError):
+                pass
+        for created_sc in self._newly_created_sidecars:
+            silent_unlink(created_sc)
         for target_zip, bak_file in self._overwritten.items():
             try:
                 bak_bytes = read_nofollow_regular_bytes(str(bak_file), max_bytes=INS_MAX_ZIP_ARCHIVE_BYTES)
@@ -209,6 +258,7 @@ class _InsMirrorTxJournal:
                         pass
 
     def cleanup(self) -> None:
+        """入self->刪備份->回None"""
         if self._backup_dir is not None and os.path.lexists(str(self._backup_dir)):
             try:
                 ins_robust_rmtree(str(self._backup_dir))
@@ -217,7 +267,53 @@ class _InsMirrorTxJournal:
         _remove_empty_temp_root(self._yscb_root)
 
 
+def _extract_prefixed_temp_pid(entry_name: str, prefixes: tuple[str, ...], min_parts: int) -> Optional[int]:
+    """入暫存項目名、前綴組與最少分段數 -> 解析倒數第二段十進位PID（無I/O） -> 回int或None。"""
+    if not entry_name.startswith(prefixes):
+        return None
+    parts = entry_name.split("_")
+    if len(parts) >= min_parts and parts[-2].isdigit() and len(parts[-2]) <= 10 and parts[-1].isdigit():
+        return int(parts[-2])
+    return None
+
+
+def _sweep_orphan_tx_temp_dirs(yscb_root: HostPath) -> None:
+    """入root->清死行程目->回None"""
+    my_pid = os.getpid()
+    raw_yscb = str(yscb_root)
+    if os.path.isdir(raw_yscb) and not is_symlink_or_reparse(raw_yscb):
+        try:
+            with os.scandir(raw_yscb) as root_it:
+                for r_ent in root_it:
+                    st_pid = _extract_prefixed_temp_pid(r_ent.name, (".staging_txguard_", ".tmp_txprev_"), 5)
+                    if st_pid is None or st_pid == my_pid or is_process_alive(st_pid):
+                        continue
+                    try:
+                        ins_robust_rmtree(r_ent.path)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    temp_root = try_resolve_contained_subpath(yscb_root, ".temp")
+    if temp_root is None or not os.path.isdir(str(temp_root)) or is_symlink_or_reparse(str(temp_root)):
+        return
+    try:
+        with os.scandir(str(temp_root)) as it:
+            entries = list(it)
+    except OSError:
+        return
+    for ent in entries:
+        owner_pid = _extract_prefixed_temp_pid(ent.name, ("tx_guard_", "mirror_tx_"), 4)
+        if owner_pid is None or owner_pid == my_pid or is_process_alive(owner_pid):
+            continue
+        try:
+            ins_robust_rmtree(ent.path)
+        except OSError:
+            pass
+
+
 def _remove_empty_temp_root(yscb_root: HostPath) -> None:
+    """入root->空根rmdir->吞錯"""
     temp_root = try_resolve_contained_subpath(yscb_root, ".temp")
     if temp_root is not None:
         raw_temp = str(temp_root)
@@ -229,20 +325,34 @@ def _remove_empty_temp_root(yscb_root: HostPath) -> None:
 
 
 def _core_first_key(mod_id: ModuleId) -> tuple[int, str]:
+    """入id->core置首->回tuple"""
     return (0 if mod_id == _CORE_MODULE_ID else 1, mod_id.value)
 
 
 def _check_cancel(cancel_token: Optional[CancellationToken]) -> None:
+    """入token->驗取消->拋錯"""
     if cancel_token is not None:
         cancel_token.raise_if_cancelled()
 
 
 def _resolve_wheel_cache_dir(yscb_root: HostPath) -> Optional[HostPath]:
+    """入root->挑whl目->回HostPath|None"""
+    first_existing: Optional[HostPath] = None
     for parts in ((".cache", "wheels"), (".mirror", "wheels")):
         cand = try_resolve_contained_subpath(yscb_root, *parts)
         if cand is not None and os.path.isdir(str(cand)) and not is_symlink_or_reparse(str(cand)):
-            return cand
-    return None
+            if first_existing is None:
+                first_existing = cand
+            try:
+                with os.scandir(str(cand)) as it:
+                    if any(
+                        ent.name.endswith(".whl") and not ent.is_symlink() and ent.is_file(follow_symlinks=False)
+                        for ent in it
+                    ):
+                        return cand
+            except OSError:
+                continue
+    return first_existing
 
 
 def _select_same_triplet_active_fallback(
@@ -252,6 +362,7 @@ def _select_same_triplet_active_fallback(
     module_id: ModuleId,
     provider_url: str,
 ) -> Optional[tuple[SemVer4, Optional[IndexReleaseRecord]]]:
+    """入ver->挑同三元組版->回tuple|None"""
     if requested_version.is_build:
         return None
     try:
@@ -288,11 +399,14 @@ def _select_same_triplet_active_fallback(
 
     if not candidates:
         return None
-    best_v = max(candidates)
+    mirrored_cands = [c for c in candidates if mirror.has_package(module_id, c)]
+    prefer_mirrored = not provider_url or (ins_is_provider_offline(provider) and ins_is_http_provider(provider_url))
+    best_v = max(mirrored_cands) if (prefer_mirrored and mirrored_cands) else max(candidates)
     return (best_v, idx.releases.get(str(best_v)))
 
 
 def _replace_dir_with_retry(src_raw: str, dst_raw: str) -> None:
+    """入src/dst->退避replace->重拋"""
     last_exc: Optional[OSError] = None
     for attempt in range(5):
         try:
@@ -307,6 +421,7 @@ def _replace_dir_with_retry(src_raw: str, dst_raw: str) -> None:
 
 
 def _chmod_private_tx_dir(path_str: str) -> None:
+    """入path->設0o700->防窺探"""
     if IS_WINDOWS:
         return
     try:
@@ -316,6 +431,7 @@ def _chmod_private_tx_dir(path_str: str) -> None:
 
 
 def _tighten_private_tree_permissions(root_str: str) -> None:
+    """入root->設0o700/0o600->回None"""
     if IS_WINDOWS or not os.path.isdir(root_str):
         return
     _chmod_private_tx_dir(root_str)
@@ -333,16 +449,27 @@ def _tighten_private_tree_permissions(root_str: str) -> None:
                     pass
 
 
-def _capture_tx_workspace_guard(host_dir: HostPath, yscb_root: HostPath, seq: int) -> _InsTxWorkspaceGuard:
+def _capture_tx_workspace_guard(
+    host_dir: HostPath,
+    yscb_root: HostPath,
+    seq: int,
+    *,
+    local_only: bool = False,
+) -> _InsTxWorkspaceGuard:
+    """入dir->備份cfg與區->回守衛"""
+    _sweep_orphan_tx_temp_dirs(yscb_root)
     temp_root = resolve_contained_subpath(yscb_root, ".temp")
-    os.makedirs(str(temp_root), mode=0o700, exist_ok=True)
+    ensure_private_dir(temp_root)
     _chmod_private_tx_dir(str(temp_root))
     guard_dir = resolve_contained_subpath(temp_root, f"tx_guard_{os.getpid()}_{seq}")
     if os.path.lexists(str(guard_dir)):
         ins_robust_rmtree(str(guard_dir))
     os.makedirs(str(guard_dir), mode=0o700, exist_ok=False)
-    _chmod_private_tx_dir(str(guard_dir))
+    ensure_private_dir(guard_dir)
 
+    active_areas: tuple[tuple[str, str], ...] = (
+        (("config_local", ".config.local"),) if local_only else _TX_GUARD_AREAS
+    )
     try:
         host_cfg_hp = resolve_contained_subpath(host_dir, "yscb.config.json")
         raw_host_cfg = str(host_cfg_hp)
@@ -355,8 +482,19 @@ def _capture_tx_workspace_guard(host_dir: HostPath, yscb_root: HostPath, seq: in
             if host_bytes is None:
                 raise YscbError(ErrorCode.CONFIG_INVALID, f"Unreadable yscb.config.json: '{host_cfg_hp}'")
 
+        host_loc_hp = resolve_contained_subpath(host_dir, "yscb.config.local.json")
+        raw_host_loc = str(host_loc_hp)
+        had_host_loc = os.path.lexists(raw_host_loc)
+        host_loc_bytes: Optional[bytes] = None
+        if had_host_loc:
+            if is_symlink_or_reparse(raw_host_loc) or has_symlink_raw_path(raw_host_loc):
+                raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlinked yscb.config.local.json: '{host_loc_hp}'")
+            host_loc_bytes = read_nofollow_regular_bytes(raw_host_loc, max_bytes=MAX_JSON_FILE_BYTES)
+            if host_loc_bytes is None:
+                raise YscbError(ErrorCode.CONFIG_INVALID, f"Unreadable yscb.config.local.json: '{host_loc_hp}'")
+
         area_present: dict[str, bool] = {}
-        for area_key, subdir_name in _TX_GUARD_AREAS:
+        for area_key, subdir_name in active_areas:
             live_hp = resolve_contained_subpath(yscb_root, subdir_name)
             raw_live = str(live_hp)
             if not os.path.lexists(raw_live):
@@ -394,7 +532,10 @@ def _capture_tx_workspace_guard(host_dir: HostPath, yscb_root: HostPath, seq: in
             guard_dir=guard_dir,
             had_host_cfg=had_host,
             host_cfg_bytes=host_bytes,
+            had_host_local_cfg=had_host_loc,
+            host_local_cfg_bytes=host_loc_bytes,
             area_present=area_present,
+            captured_areas=active_areas,
         )
     except BaseException:
         if os.path.lexists(str(guard_dir)):
@@ -412,70 +553,38 @@ def _sync_guard_backup_in_place(
     *,
     private_mode: bool = False,
 ) -> None:
-    raw_live = str(live_hp)
-    assert_no_symlink_raw_path(raw_live)
-    target_dirs: set[str] = set()
+    """入live/bak->sync_tree->回None"""
+    target_dirs: list[str] = []
     target_files: dict[str, bytes] = {}
-    if bak_area is not None and os.path.isdir(str(bak_area)):
+    if bak_area is not None:
+        if not os.path.isdir(str(bak_area)):
+            raise YscbError(
+                ErrorCode.CONFIG_INVALID,
+                f"Missing rollback backup directory: '{bak_area}'",
+            )
         raw_bak = str(bak_area)
         for cur_dir, entries in walk_nonsymlink_dir_tree(raw_bak):
             rel_cur = os.path.relpath(cur_dir, raw_bak)
             dir_parts = () if rel_cur in ("", ".") else tuple(Path(rel_cur).parts)
-            for idx in range(1, len(dir_parts) + 1):
-                target_dirs.add("/".join(dir_parts[:idx]))
+            if dir_parts:
+                target_dirs.append("/".join(dir_parts))
             for ent in entries:
                 if ent.is_file(follow_symlinks=False):
                     f_bytes = read_nofollow_regular_bytes(ent.path)
-                    if f_bytes is not None:
-                        target_files["/".join((*dir_parts, ent.name))] = f_bytes
+                    if f_bytes is None:
+                        raise YscbError(
+                            ErrorCode.CONFIG_INVALID,
+                            f"Unreadable rollback backup file: '{ent.path}'",
+                        )
+                    target_files["/".join((*dir_parts, ent.name))] = f_bytes
 
-    if bak_area is not None:
-        os.makedirs(raw_live, exist_ok=True)
-        for rel_dir in sorted(target_dirs, key=lambda d: (d.count("/"), d)):
-            sub_hp = resolve_contained_subpath(live_hp, *rel_dir.split("/"))
-            raw_sub = str(sub_hp)
-            if is_symlink_or_reparse(raw_sub):
-                raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink inside '{live_hp}': '{raw_sub}'")
-            if os.path.lexists(raw_sub) and not os.path.isdir(raw_sub):
-                silent_unlink(sub_hp)
-            os.makedirs(raw_sub, exist_ok=True)
-        for rel_posix, f_bytes in sorted(target_files.items()):
-            f_hp = resolve_contained_subpath(live_hp, *rel_posix.split("/"))
-            raw_f = str(f_hp)
-            if is_symlink_or_reparse(raw_f):
-                raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink inside '{live_hp}': '{raw_f}'")
-            if os.path.isdir(raw_f):
-                ins_robust_rmtree(raw_f)
-            atomic_write_bytes(f_hp, f_bytes, file_mode=(0o600 if private_mode else None))
-
-    if not os.path.isdir(raw_live):
-        return
-    existing_dirs: list[tuple[str, str]] = []
-    for cur_dir, entries in walk_nonsymlink_dir_tree(raw_live):
-        rel_cur = os.path.relpath(cur_dir, raw_live)
-        dir_parts = () if rel_cur in ("", ".") else tuple(Path(rel_cur).parts)
-        if dir_parts:
-            existing_dirs.append(("/".join(dir_parts), cur_dir))
-        for ent in entries:
-            if ent.name.startswith(IGNORED_FS_PREFIXES) or is_atomic_staging_filename(ent.name):
-                continue
-            if ent.is_symlink() or is_symlink_or_reparse(ent.path):
-                raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink inside '{live_hp}': '{ent.path}'")
-            if ent.is_file(follow_symlinks=False):
-                rel_file = "/".join((*dir_parts, ent.name))
-                if bak_area is None or rel_file not in target_files:
-                    silent_unlink(resolve_contained_subpath(live_hp, *rel_file.split("/")))
-    for rel_dir, raw_dir in sorted(existing_dirs, key=lambda item: item[0].count("/"), reverse=True):
-        if bak_area is None or rel_dir not in target_dirs:
-            try:
-                os.rmdir(raw_dir)
-            except OSError:
-                pass
-    if bak_area is None:
-        try:
-            os.rmdir(raw_live)
-        except OSError:
-            pass
+    sync_tree_from_manifest(
+        live_hp,
+        target_files,
+        dirs=target_dirs,
+        exists=(bak_area is not None),
+        private_mode=private_mode,
+    )
 
 
 def _restore_single_tx_guard_area(
@@ -485,6 +594,7 @@ def _restore_single_tx_guard_area(
     subdir_name: str,
     seq: int,
 ) -> None:
+    """入guard/key->還原單區->拋錯"""
     live_hp = resolve_contained_subpath(yscb_root, subdir_name)
     _restore_contained_dir_from_backup(
         yscb_root=yscb_root,
@@ -497,6 +607,7 @@ def _restore_single_tx_guard_area(
 
 
 def _copy_private_tree_to_stage(bak_area: HostPath, stage_hp: HostPath) -> None:
+    """入bak/stage->0o600複製->拋錯"""
     os.makedirs(str(stage_hp), exist_ok=True)
     _chmod_private_tx_dir(str(stage_hp))
     raw_bak = str(bak_area)
@@ -515,8 +626,12 @@ def _copy_private_tree_to_stage(bak_area: HostPath, stage_hp: HostPath) -> None:
                 _chmod_private_tx_dir(str(sub_hp))
             elif ent.is_file(follow_symlinks=False):
                 f_bytes = read_nofollow_regular_bytes(ent.path)
-                if f_bytes is not None:
-                    atomic_write_bytes(resolve_contained_subpath(dst_dir_hp, ent.name), f_bytes, file_mode=0o600)
+                if f_bytes is None:
+                    raise YscbError(
+                        ErrorCode.PACKAGE_INTEGRITY_ERROR,
+                        f"Unreadable private backup file during rollback staging: '{ent.path}'",
+                    )
+                atomic_write_bytes(resolve_contained_subpath(dst_dir_hp, ent.name), f_bytes, file_mode=0o600)
 
 
 def _restore_contained_dir_from_backup(
@@ -527,7 +642,9 @@ def _restore_contained_dir_from_backup(
     tag: str,
     seq: int,
     private_mode: bool = False,
+    private_parent: bool = False,
 ) -> None:
+    """入live/bak->換目或同步->回滾"""
     raw_live = str(live_hp)
     stage_hp = resolve_contained_subpath(yscb_root, f".staging_txguard_{tag}_{os.getpid()}_{seq}")
     prev_hp = resolve_contained_subpath(yscb_root, f".tmp_txprev_{tag}_{os.getpid()}_{seq}")
@@ -539,15 +656,18 @@ def _restore_contained_dir_from_backup(
     moved_prev = False
     try:
         if bak_area is not None:
+            if not os.path.isdir(str(bak_area)):
+                raise YscbError(
+                    ErrorCode.CONFIG_INVALID,
+                    f"Missing rollback backup directory: '{bak_area}'",
+                )
             os.makedirs(str(live_hp.path.parent), exist_ok=True)
-            if os.path.isdir(str(bak_area)):
-                if private_mode:
-                    _copy_private_tree_to_stage(bak_area, stage_hp)
-                else:
-                    shutil.copytree(str(bak_area), raw_stage, symlinks=False)
-            else:
-                os.makedirs(raw_stage, exist_ok=True)
             if private_mode:
+                _copy_private_tree_to_stage(bak_area, stage_hp)
+            else:
+                shutil.copytree(str(bak_area), raw_stage, symlinks=False)
+            if private_mode:
+                ensure_private_dir(stage_hp)
                 _tighten_private_tree_permissions(raw_stage)
             if os.path.lexists(raw_live):
                 if is_symlink_or_reparse(raw_live):
@@ -573,6 +693,10 @@ def _restore_contained_dir_from_backup(
                         pass
                 raise
             if private_mode:
+                parent_hp = HostPath(live_hp.path.parent)
+                if private_parent and parent_hp != yscb_root:
+                    ensure_private_dir(parent_hp)
+                ensure_private_dir(live_hp)
                 _tighten_private_tree_permissions(raw_live)
         elif os.path.lexists(raw_live):
             if is_symlink_or_reparse(raw_live):
@@ -598,24 +722,64 @@ def _restore_tx_workspace_guard(
     yscb_root: HostPath,
     guard: _InsTxWorkspaceGuard,
     seq: int,
+    *,
+    restore_host_cfg: bool = True,
 ) -> None:
+    """入guard->還原各區cfg->重拋"""
+    if not os.path.isdir(str(guard.guard_dir)):
+        raise YscbError(
+            ErrorCode.CONFIG_INVALID,
+            f"Transaction workspace guard directory is missing: '{guard.guard_dir}'",
+        )
     first_err: Optional[BaseException] = None
-    for area_key, subdir_name in _TX_GUARD_AREAS:
+    for area_key, subdir_name in guard.captured_areas:
         try:
             _restore_single_tx_guard_area(yscb_root, guard, area_key, subdir_name, seq)
         except BaseException as area_exc:
             if first_err is None:
                 first_err = area_exc
 
+    for st_mod_id, st_existed in guard.storage_local_backups.items():
+        try:
+            live_mod_hp = resolve_contained_subpath(yscb_root, ".storage.local", st_mod_id.value)
+            bak_mod_hp = (
+                resolve_contained_subpath(guard.guard_dir, "storage_local", st_mod_id.value)
+                if st_existed
+                else None
+            )
+            _restore_contained_dir_from_backup(
+                yscb_root=yscb_root,
+                live_hp=live_mod_hp,
+                bak_area=bak_mod_hp,
+                tag=f"stloc_{st_mod_id.value}",
+                seq=seq,
+                private_mode=True,
+                private_parent=True,
+            )
+        except BaseException as st_exc:
+            if first_err is None:
+                first_err = st_exc
+
+    if restore_host_cfg:
+        try:
+            host_cfg_hp = resolve_contained_subpath(host_dir, "yscb.config.json")
+            if guard.had_host_cfg and guard.host_cfg_bytes is not None:
+                atomic_write_bytes(host_cfg_hp, guard.host_cfg_bytes)
+            elif not guard.had_host_cfg:
+                silent_unlink(host_cfg_hp)
+        except BaseException as cfg_exc:
+            if first_err is None:
+                first_err = cfg_exc
+
     try:
-        host_cfg_hp = resolve_contained_subpath(host_dir, "yscb.config.json")
-        if guard.had_host_cfg and guard.host_cfg_bytes is not None:
-            atomic_write_bytes(host_cfg_hp, guard.host_cfg_bytes)
-        elif not guard.had_host_cfg:
-            silent_unlink(host_cfg_hp)
-    except BaseException as cfg_exc:
+        host_loc_hp = resolve_contained_subpath(host_dir, "yscb.config.local.json")
+        if guard.had_host_local_cfg and guard.host_local_cfg_bytes is not None:
+            atomic_write_bytes(host_loc_hp, guard.host_local_cfg_bytes, file_mode=0o600)
+        elif not guard.had_host_local_cfg:
+            silent_unlink(host_loc_hp)
+    except BaseException as loc_exc:
         if first_err is None:
-            first_err = cfg_exc
+            first_err = loc_exc
 
     if first_err is not None:
         raise first_err
@@ -626,6 +790,7 @@ def _capture_module_storage_local_backup(
     guard_dir: HostPath,
     module_id: ModuleId,
 ) -> bool:
+    """入id->0o600備份儲存->回bool"""
     live_mod_hp = resolve_contained_subpath(yscb_root, ".storage.local", module_id.value)
     raw_live = str(live_mod_hp)
     if not os.path.lexists(raw_live):
@@ -661,7 +826,7 @@ def _capture_module_storage_local_backup(
 
 
 class MigrationRollbackHandle:
-    """Callable transactional rollback handle supporting on-demand per-module .storage.local backup and restore."""
+    """遷移回滾柄;封裝快照還原閉包"""
 
     def __init__(
         self,
@@ -669,25 +834,41 @@ class MigrationRollbackHandle:
         snapshot_fn: Callable[[ModuleId], None],
         restore_fn: Callable[[], None],
     ) -> None:
+        """入二fn->綁閉包->init"""
         self._snapshot_fn = snapshot_fn
         self._restore_fn = restore_fn
 
     def snapshot_module_storage_local(self, module_id: ModuleId) -> None:
-        """Capture an idempotent pre-migration snapshot of .storage.local/<module_id> before running @on_migrate."""
+        """入id->冪等備份->逾域拋錯"""
         if not isinstance(module_id, ModuleId):
             raise ValueError(f"snapshot_module_storage_local requires ModuleId, got {module_id!r}")
         self._snapshot_fn(module_id)
 
     def restore(self) -> None:
-        """Atomically restore pre-transaction workspace state and any snapshotted module .storage.local directories."""
+        """入self->還原工作區->拋錯"""
         self._restore_fn()
 
     def __call__(self) -> None:
+        """入self->呼叫restore->回None"""
         self.restore()
 
 
+def _ins_read_accepted_sha256_sidecar(mirror_zip: HostPath, version: SemVer4) -> Optional[str]:
+    """入Zip/ver->讀hex->回str|None"""
+    acc_sidecar = resolve_contained_subpath(HostPath(mirror_zip.path.parent), f".{version}.accepted_sha256")
+    if not os.path.lexists(str(acc_sidecar)):
+        return None
+    acc_bytes = read_nofollow_regular_bytes(str(acc_sidecar), max_bytes=128)
+    if acc_bytes is None:
+        return None
+    acc_hex = acc_bytes.decode("ascii", errors="ignore").strip().lower()
+    if len(acc_hex) == 64 and all(ch in "0123456789abcdef" for ch in acc_hex):
+        return acc_hex
+    return None
+
+
 class OfflinePackageEngine:
-    """Pure offline batch transactional package engine."""
+    """離線交易引擎;雙層鎖護元件"""
 
     def __init__(
         self,
@@ -699,6 +880,7 @@ class OfflinePackageEngine:
         env_pool: ImmutableVenvPool,
         vfs: KernelVfs,
     ) -> None:
+        """入元件->拒連結建鎖->init"""
         if not isinstance(host_dir, HostPath):
             raise ValueError(f"OfflinePackageEngine.host_dir must be HostPath, got {host_dir!r}")
         if not isinstance(yscb_root, HostPath):
@@ -736,16 +918,20 @@ class OfflinePackageEngine:
         self._tx_seq = 0
         self._op_lock = threading.RLock()
         self._op_lock_depth = 0
+        self._active_scope_mirror_journal: Optional[_InsMirrorTxJournal] = None
 
     def _next_tx_seq(self) -> int:
+        """入self->持鎖遞增->回int"""
         with self._tx_lock:
             self._tx_seq += 1
             return self._tx_seq
 
     @contextlib.contextmanager
     def _engine_tx_lock(self, cancel_token: Optional[CancellationToken] = None) -> Iterator[None]:
+        """入token->_op_lock配FileLock->釋放"""
         with self._op_lock:
             file_lock: Optional[FileLock] = None
+            # Why: 先_op_lock再FileLock防重入死鎖
             if self._op_lock_depth == 0:
                 locks_dir = resolve_contained_subpath(self._yscb_root, ".cache", "locks")
                 os.makedirs(str(locks_dir), exist_ok=True)
@@ -766,74 +952,104 @@ class OfflinePackageEngine:
                     file_lock.release()
 
     def _begin_workspace_tx_protection(self, tag: str) -> tuple[str, Optional[_InsTxWorkspaceGuard]]:
+        """入tag->建快照守衛->回tuple"""
         snap = self._snapshot_vault.create_snapshot(tag)
-        tx_guard: Optional[_InsTxWorkspaceGuard] = (
-            _capture_tx_workspace_guard(self._host_dir, self._yscb_root, self._next_tx_seq())
-            if snap.reused
-            else None
+        tx_guard = _capture_tx_workspace_guard(
+            self._host_dir,
+            self._yscb_root,
+            self._next_tx_seq(),
+            local_only=(not snap.reused),
         )
         return (snap.snapshot_id, tx_guard)
 
     @contextlib.contextmanager
     def migration_rollback_scope(self) -> Iterator[MigrationRollbackHandle]:
-        """Capture an exact pre-transaction workspace guard for post-deploy @on_migrate rollback."""
+        """入self->持鎖產柄->退出清理"""
         with self._engine_tx_lock():
-            guard = _capture_tx_workspace_guard(self._host_dir, self._yscb_root, self._next_tx_seq())
-        storage_snaps: dict[ModuleId, bool] = {}
+            scope_seq = self._next_tx_seq()
+            guard = _capture_tx_workspace_guard(self._host_dir, self._yscb_root, scope_seq)
+            scope_mirror = _InsMirrorTxJournal(self._yscb_root, scope_seq)
+            prev_scope_mirror = self._active_scope_mirror_journal
+            self._active_scope_mirror_journal = scope_mirror
+            storage_snaps: dict[ModuleId, bool] = {}
+            closed_state = [False]
 
-        def _snapshot_storage_local(mod_id: ModuleId) -> None:
-            with self._engine_tx_lock():
-                if mod_id in storage_snaps:
-                    return
-                storage_snaps[mod_id] = _capture_module_storage_local_backup(
-                    self._yscb_root, guard.guard_dir, mod_id,
-                )
+            def _snapshot_storage_local(mod_id: ModuleId) -> None:
+                if closed_state[0]:
+                    raise YscbError(
+                        ErrorCode.SCHEMA_MIGRATION_ERROR,
+                        "MigrationRollbackHandle has already exited its rollback scope.",
+                    )
+                with self._engine_tx_lock():
+                    if mod_id in storage_snaps:
+                        return
+                    storage_snaps[mod_id] = _capture_module_storage_local_backup(
+                        self._yscb_root, guard.guard_dir, mod_id,
+                    )
 
-        def _restore_pre_transaction() -> None:
-            with self._engine_tx_lock():
-                first_err: Optional[BaseException] = None
-                try:
-                    _restore_tx_workspace_guard(self._host_dir, self._yscb_root, guard, self._next_tx_seq())
-                except BaseException as base_exc:
-                    first_err = base_exc
-                for mod_id, existed in storage_snaps.items():
+            def _restore_pre_transaction() -> None:
+                if closed_state[0]:
+                    raise YscbError(
+                        ErrorCode.SCHEMA_MIGRATION_ERROR,
+                        "MigrationRollbackHandle has already exited its rollback scope.",
+                    )
+                with self._engine_tx_lock():
+                    first_err: Optional[BaseException] = None
                     try:
-                        live_mod_hp = resolve_contained_subpath(self._yscb_root, ".storage.local", mod_id.value)
-                        bak_mod_hp = (
-                            resolve_contained_subpath(guard.guard_dir, "storage_local", mod_id.value)
-                            if existed
-                            else None
-                        )
-                        _restore_contained_dir_from_backup(
-                            yscb_root=self._yscb_root,
-                            live_hp=live_mod_hp,
-                            bak_area=bak_mod_hp,
-                            tag=f"stloc_{mod_id.value}",
-                            seq=self._next_tx_seq(),
-                        )
-                    except BaseException as st_exc:
+                        scope_mirror.restore_on_failure()
+                    except BaseException as mir_exc:
+                        first_err = mir_exc
+                    try:
+                        _restore_tx_workspace_guard(self._host_dir, self._yscb_root, guard, self._next_tx_seq())
+                    except BaseException as base_exc:
                         if first_err is None:
-                            first_err = st_exc
-                self._config_store.reload()
-                self._reconcile_materialized_modules_from_mirror()
-                if first_err is not None:
-                    raise first_err
+                            first_err = base_exc
+                    for mod_id, existed in storage_snaps.items():
+                        try:
+                            live_mod_hp = resolve_contained_subpath(self._yscb_root, ".storage.local", mod_id.value)
+                            bak_mod_hp = (
+                                resolve_contained_subpath(guard.guard_dir, "storage_local", mod_id.value)
+                                if existed
+                                else None
+                            )
+                            _restore_contained_dir_from_backup(
+                                yscb_root=self._yscb_root,
+                                live_hp=live_mod_hp,
+                                bak_area=bak_mod_hp,
+                                tag=f"stloc_{mod_id.value}",
+                                seq=self._next_tx_seq(),
+                                private_mode=True,
+                                private_parent=True,
+                            )
+                        except BaseException as st_exc:
+                            if first_err is None:
+                                first_err = st_exc
+                    self._config_store.reload()
+                    try:
+                        self._reconcile_materialized_modules_from_mirror(strict_errors=True)
+                    except BaseException as rec_exc:
+                        if first_err is None:
+                            first_err = rec_exc
+                    if first_err is not None:
+                        raise first_err
 
-        handle = MigrationRollbackHandle(
-            snapshot_fn=_snapshot_storage_local,
-            restore_fn=_restore_pre_transaction,
-        )
-        try:
-            yield handle
-        finally:
-            with self._engine_tx_lock():
-                self._cleanup_tx_guard(guard)
+            handle = MigrationRollbackHandle(
+                snapshot_fn=_snapshot_storage_local,
+                restore_fn=_restore_pre_transaction,
+            )
+            try:
+                yield handle
+            finally:
+                closed_state[0] = True
+                self._active_scope_mirror_journal = prev_scope_mirror
+                self._cleanup_tx_guard(guard, scope_mirror)
 
     def _cleanup_tx_guard(
         self,
         tx_guard: Optional[_InsTxWorkspaceGuard],
         mirror_journal: Optional[_InsMirrorTxJournal] = None,
     ) -> None:
+        """入guard->刪備份->回None"""
         if mirror_journal is not None:
             mirror_journal.cleanup()
         if tx_guard is not None and os.path.lexists(str(tx_guard.guard_dir)):
@@ -844,6 +1060,7 @@ class OfflinePackageEngine:
         _remove_empty_temp_root(self._yscb_root)
 
     def _is_module_healthy_on_disk(self, module_id: ModuleId, expected_version: SemVer4) -> bool:
+        """入id/ver->驗清單入口->回bool"""
         mf_hp = try_resolve_contained_subpath(
             self._yscb_root,
             ".modules",
@@ -870,6 +1087,7 @@ class OfflinePackageEngine:
         return entry_hp is not None and os.path.isfile(str(entry_hp))
 
     def _list_materialized_module_ids(self) -> tuple[ModuleId, ...]:
+        """入self->掃模組core置首->回tuple"""
         mods_dir = try_resolve_contained_subpath(self._yscb_root, ".modules")
         if mods_dir is None or not os.path.isdir(str(mods_dir)):
             return ()
@@ -890,6 +1108,7 @@ class OfflinePackageEngine:
         return tuple(found)
 
     def _read_materialized_disk_versions(self) -> dict[ModuleId, SemVer4]:
+        """入self->讀完好版號->回dict"""
         versions: dict[ModuleId, SemVer4] = {}
         for mod_id in self._list_materialized_module_ids():
             mf_hp = try_resolve_contained_subpath(
@@ -909,6 +1128,7 @@ class OfflinePackageEngine:
         return versions
 
     def _read_installed_manifest(self, module_id: ModuleId, version: SemVer4) -> Optional[ModuleManifest]:
+        """入id/ver->讀mf套覆寫->回mf|None"""
         mf_hp = try_resolve_contained_subpath(
             self._yscb_root,
             ".modules",
@@ -940,6 +1160,7 @@ class OfflinePackageEngine:
         provider_client: ProviderClient,
         eff_provider: str,
     ) -> Optional[IndexReleaseRecord]:
+        """入id/ver->查拉idx->回rec|None"""
         if version.is_build:
             return None
         cached_idx = self._mirror.load_index_cache(module_id)
@@ -982,6 +1203,7 @@ class OfflinePackageEngine:
         ignore_sha256: bool,
         mirror_journal: Optional[_InsMirrorTxJournal] = None,
     ) -> _InsPlannedPackage:
+        """入id/ver->拉鏡像驗簽->回DTO"""
         mirror_zip = self._mirror.get_package_path(module_id, version)
         has_mirror_pkg = self._mirror.has_package(module_id, version)
         need_fetch = force_fetch or version.is_build or not has_mirror_pkg
@@ -1002,6 +1224,8 @@ class OfflinePackageEngine:
                 )
 
         if need_fetch:
+            if self._active_scope_mirror_journal is not None:
+                self._active_scope_mirror_journal.record_before_fetch(mirror_zip)
             if mirror_journal is not None:
                 mirror_journal.record_before_fetch(mirror_zip)
             provider_client.fetch_package_zip(
@@ -1012,11 +1236,28 @@ class OfflinePackageEngine:
                 expected_sha256=expected_sha,
                 ignore_sha256=ignore_sha256 or version.is_build,
             )
+        effective_expected_sha = expected_sha
+        if not need_fetch and not ignore_sha256 and not version.is_build and effective_expected_sha is not None:
+            accepted_hex = _ins_read_accepted_sha256_sidecar(mirror_zip, version)
+            if accepted_hex is not None:
+                effective_expected_sha = accepted_hex
         self._mirror.verify_zip_integrity(
             mirror_zip,
-            expected_sha256=expected_sha,
-            ignore_sha256=ignore_sha256 or version.is_build or expected_sha is None,
+            expected_sha256=effective_expected_sha,
+            ignore_sha256=ignore_sha256 or version.is_build or effective_expected_sha is None,
         )
+        acc_sidecar = resolve_contained_subpath(HostPath(mirror_zip.path.parent), f".{version}.accepted_sha256")
+        if (ignore_sha256 and not version.is_build) or (need_fetch and not ignore_sha256):
+            if self._active_scope_mirror_journal is not None:
+                self._active_scope_mirror_journal.record_sidecar_before_mutate(acc_sidecar)
+            if mirror_journal is not None:
+                mirror_journal.record_sidecar_before_mutate(acc_sidecar)
+        if ignore_sha256 and not version.is_build:
+            actual_digest = hash_nofollow_regular_sha256(str(mirror_zip))
+            if actual_digest:
+                atomic_write_bytes(acc_sidecar, actual_digest.encode("ascii"))
+        elif need_fetch and not ignore_sha256:
+            silent_unlink(acc_sidecar)
         mf = ins_peek_zip_manifest(
             mirror_zip,
             expected_module_id=module_id,
@@ -1038,6 +1279,7 @@ class OfflinePackageEngine:
         merged_versions: Mapping[ModuleId, SemVer4],
         staged_by_id: Mapping[ModuleId, _InsPlannedPackage],
     ) -> bool:
+        """入ver表->核相依->回bool"""
         for mod_id, ver in merged_versions.items():
             staged = staged_by_id.get(mod_id)
             mf = staged.manifest if staged is not None else self._read_installed_manifest(mod_id, ver)
@@ -1045,9 +1287,24 @@ class OfflinePackageEngine:
                 continue
             for dep_id, dep_c in mf.dependencies.items():
                 cur_dep_ver = merged_versions.get(dep_id)
-                if cur_dep_ver is None or (not cur_dep_ver.is_build and not dep_c.satisfies(cur_dep_ver)):
+                if cur_dep_ver is None or not ins_version_satisfies_constraint(cur_dep_ver, dep_c):
                     return True
         return False
+
+    def _installed_manifest_matches_override(
+        self,
+        module_id: ModuleId,
+        version: SemVer4,
+        rel_rec: Optional[IndexReleaseRecord],
+    ) -> bool:
+        """入id/rec->比對覆寫->回bool"""
+        if not ins_has_dependencies_override(rel_rec) or rel_rec is None or rel_rec.dependencies is None:
+            return True
+        disk_mf = self._read_installed_manifest(module_id, version)
+        if disk_mf is None:
+            return False
+        patched = ins_override_manifest_dependencies(disk_mf, rel_rec.dependencies)
+        return dict(disk_mf.dependencies) == dict(patched.dependencies)
 
     def _solve_and_stage_constrained_plan(
         self,
@@ -1062,20 +1319,34 @@ class OfflinePackageEngine:
         ignore_sha256: bool,
         mirror_journal: _InsMirrorTxJournal,
     ) -> list[_InsPlannedPackage]:
+        """入reqs->多輪求解拉鏡像->回list"""
         staged_cache: dict[tuple[ModuleId, SemVer4], _InsPlannedPackage] = {}
+        known_mods: set[ModuleId] = set(cur_installed.keys()) | {r.module_id for r in reqs}
         for _round in range(_MAX_RECONCILE_ROUNDS):
-            plan = self._solver.resolve_install_plan(
-                reqs,
-                cur_installed,
-                provider_client,
-                self._mirror,
-                same_major_only=same_major_only,
-            )
+            solver_prov_ov = {m: prov_lookup(m) for m in known_mods}
+            if type(self._solver) is DependencySolver:
+                plan = ins_resolve_install_plan_with_overrides(
+                    reqs,
+                    cur_installed,
+                    provider_client,
+                    self._mirror,
+                    solver_prov_ov,
+                    same_major_only=same_major_only,
+                )
+            else:
+                plan = self._solver.resolve_install_plan(
+                    reqs,
+                    cur_installed,
+                    provider_client,
+                    self._mirror,
+                    same_major_only=same_major_only,
+                )
+            known_mods.update(plan.keys())
             selected_plan = (
                 {
                     m: (v, rec)
                     for m, (v, rec) in plan.items()
-                    if cur_installed.get(m) != v or v.is_build
+                    if cur_installed.get(m) != v or v.is_build or not self._installed_manifest_matches_override(m, v, rec)
                 }
                 if only_changed
                 else dict(plan)
@@ -1127,6 +1398,7 @@ class OfflinePackageEngine:
         ignore_sha256: bool,
         mirror_journal: _InsMirrorTxJournal,
     ) -> list[_InsPlannedPackage]:
+        """入items->補相依閉包->回list"""
         base_versions: dict[ModuleId, SemVer4] = dict(merged_versions)
         base_staged: dict[ModuleId, _InsPlannedPackage] = {
             it.module_id: it for it in staged_items
@@ -1186,15 +1458,16 @@ class OfflinePackageEngine:
         offline: bool,
         cancel_token: Optional[CancellationToken],
     ) -> Mapping[ModuleId, EnvSpec]:
+        """入mfs->建venv->回map"""
         env_specs = ImmutableVenvPool.resolve_group_specs(all_manifests)
         wheel_dir = _resolve_wheel_cache_dir(self._yscb_root)
-        seen_hashes: set[str] = set()
+        seen_dirs: set[str] = set()
         for mod_id in sorted(env_specs.keys(), key=_core_first_key):
             spec = env_specs[mod_id]
-            h_str = str(spec.env_hash)
-            if h_str in seen_hashes:
+            d_str = spec.dirname
+            if d_str in seen_dirs:
                 continue
-            seen_hashes.add(h_str)
+            seen_dirs.add(d_str)
             _check_cancel(cancel_token)
             self._env_pool.ensure_env(
                 spec,
@@ -1204,16 +1477,18 @@ class OfflinePackageEngine:
             )
         return env_specs
 
-    def _reconcile_materialized_modules_from_mirror(self) -> None:
+    def _reconcile_materialized_modules_from_mirror(self, *, strict_errors: bool = False) -> None:
+        """入flag->重物化建venv->拋錯"""
         self._config_store.reload()
         restored_cfg = self._config_store.load_host_config()
         desired_ids = set(restored_cfg.installed_modules.keys())
+        reconcile_errors: list[str] = []
         for disk_mod in self._list_materialized_module_ids():
             if disk_mod not in desired_ids and disk_mod != _CORE_MODULE_ID:
                 try:
                     self._deployer.remove_module(disk_mod, purge_level=PurgeLevel.NONE)
-                except (OSError, YscbError):
-                    pass
+                except (OSError, YscbError) as rm_exc:
+                    reconcile_errors.append(f"remove {disk_mod}: {rm_exc}")
         for mod_id in sorted(desired_ids, key=_core_first_key):
             rec = restored_cfg.installed_modules[mod_id]
             if self._mirror.has_package(mod_id, rec.version):
@@ -1228,8 +1503,28 @@ class OfflinePackageEngine:
                         release_override=rel_ov,
                         deploy_configurable=False,
                     )
-                except (OSError, YscbError):
-                    pass
+                except (OSError, YscbError) as mat_exc:
+                    reconcile_errors.append(f"materialize {mod_id}@{rec.version}: {mat_exc}")
+            elif strict_errors:
+                reconcile_errors.append(f"missing mirror package for {mod_id}@{rec.version}")
+        restored_mfs: list[ModuleManifest] = []
+        for mod_id in sorted(desired_ids, key=_core_first_key):
+            mf_hp = try_resolve_contained_subpath(self._yscb_root, ".modules", mod_id.value, "manifest.json")
+            if mf_hp is not None and os.path.isfile(str(mf_hp)) and not is_symlink_or_reparse(str(mf_hp)):
+                try:
+                    restored_mfs.append(ins_read_manifest_file(mf_hp, expected_module_id=mod_id))
+                except (OSError, ValueError, YscbError) as mf_exc:
+                    reconcile_errors.append(f"manifest {mod_id}: {mf_exc}")
+        if restored_mfs:
+            try:
+                _ = self._ensure_tier1_envs(tuple(restored_mfs), offline=True, cancel_token=None)
+            except (OSError, YscbError) as env_exc:
+                reconcile_errors.append(f"tier1 env restore: {env_exc}")
+        if strict_errors and reconcile_errors:
+            raise YscbError(
+                ErrorCode.PACKAGE_INTEGRITY_ERROR,
+                f"Rollback failed to reconcile materialized modules: {'; '.join(reconcile_errors)}",
+            )
 
     def _rollback_write_failure_quietly(
         self,
@@ -1237,6 +1532,7 @@ class OfflinePackageEngine:
         tx_guard: Optional[_InsTxWorkspaceGuard],
         mirror_journal: Optional[_InsMirrorTxJournal] = None,
     ) -> None:
+        """入id/guard->靜默還原->吞錯"""
         if mirror_journal is not None:
             try:
                 mirror_journal.restore_on_failure()
@@ -1244,18 +1540,35 @@ class OfflinePackageEngine:
                 pass
         if tx_guard is None and not snapshot_id:
             return
-        try:
-            if tx_guard is not None:
+        if tx_guard is not None and tx_guard.captured_areas == _TX_GUARD_AREAS:
+            try:
                 _restore_tx_workspace_guard(
                     self._host_dir,
                     self._yscb_root,
                     tx_guard,
                     self._next_tx_seq(),
                 )
-            elif snapshot_id:
-                self._snapshot_vault.restore_snapshot(snapshot_id)
-        except (OSError, ValueError, YscbError):
-            pass
+            except (OSError, ValueError, YscbError):
+                pass
+        else:
+            snap_restored = False
+            if snapshot_id:
+                try:
+                    self._snapshot_vault.restore_snapshot(snapshot_id)
+                    snap_restored = True
+                except (OSError, ValueError, YscbError):
+                    snap_restored = False
+            if tx_guard is not None:
+                try:
+                    _restore_tx_workspace_guard(
+                        self._host_dir,
+                        self._yscb_root,
+                        tx_guard,
+                        self._next_tx_seq(),
+                        restore_host_cfg=(not snap_restored),
+                    )
+                except (OSError, ValueError, YscbError):
+                    pass
         try:
             self._reconcile_materialized_modules_from_mirror()
         except (OSError, ValueError, YscbError):
@@ -1274,6 +1587,7 @@ class OfflinePackageEngine:
         baseline_versions: Optional[Mapping[ModuleId, SemVer4]] = None,
         prune_unlisted_modules: bool = False,
     ) -> DeploymentReport:
+        """入items->建venv持租約->回DTO"""
         cur_versions: dict[ModuleId, SemVer4] = (
             dict(baseline_versions)
             if baseline_versions is not None
@@ -1305,7 +1619,80 @@ class OfflinePackageEngine:
             offline=eff_offline,
             cancel_token=cancel_token,
         )
+        with self._hold_shared_env_leases(env_specs, offline=eff_offline, cancel_token=cancel_token):
+            return self._commit_planned_deployment_under_env_leases(
+                host_cfg=host_cfg,
+                planned_items=planned_items,
+                cur_versions=cur_versions,
+                final_versions=final_versions,
+                explicit_requested_ids=explicit_requested_ids,
+                snapshot_id=snapshot_id,
+                env_specs=env_specs,
+                force_materialize=force_materialize,
+                prune_unlisted_modules=prune_unlisted_modules,
+                cancel_token=cancel_token,
+            )
 
+    @contextlib.contextmanager
+    def _hold_shared_env_leases(
+        self,
+        env_specs: Mapping[ModuleId, EnvSpec],
+        *,
+        offline: bool = False,
+        cancel_token: Optional[CancellationToken] = None,
+    ) -> Iterator[None]:
+        # Why: 按雜湊序持租約防venv回收死鎖
+        """入specs->排序鎖租約->釋放"""
+        held_locks: list[FileLock] = []
+        unique_by_short: dict[str, EnvSpec] = {}
+        unique_by_dirname: dict[str, EnvSpec] = {}
+        for spec in env_specs.values():
+            unique_by_short.setdefault(spec.env_hash.short(16), spec)
+            unique_by_dirname.setdefault(spec.dirname, spec)
+        wheel_dir = _resolve_wheel_cache_dir(self._yscb_root)
+        try:
+            for short_h in sorted(unique_by_short.keys()):
+                spec = unique_by_short[short_h]
+                fl = acquire_env_shared_lease(self._env_pool, spec.env_hash, blocking=True, timeout_sec=5.0)
+                if fl is None:
+                    raise YscbError(
+                        ErrorCode.ILLEGAL_LOCK_REENTRANCY,
+                        f"Timed out acquiring shared environment lease '{short_h}'.",
+                    )
+                held_locks.append(fl)
+            for d_name in sorted(unique_by_dirname.keys()):
+                spec = unique_by_dirname[d_name]
+                if not self._env_pool.is_env_ready(spec):
+                    _check_cancel(cancel_token)
+                    self._env_pool.ensure_env(
+                        spec,
+                        offline=offline,
+                        wheel_cache_dir=wheel_dir,
+                        cancel_token=cancel_token,
+                    )
+            yield
+        finally:
+            for fl in reversed(held_locks):
+                try:
+                    fl.release()
+                except OSError:
+                    pass
+
+    def _commit_planned_deployment_under_env_leases(
+        self,
+        *,
+        host_cfg: HostConfig,
+        planned_items: Sequence[_InsPlannedPackage],
+        cur_versions: Mapping[ModuleId, SemVer4],
+        final_versions: Mapping[ModuleId, SemVer4],
+        explicit_requested_ids: frozenset[ModuleId],
+        snapshot_id: str,
+        env_specs: Mapping[ModuleId, EnvSpec],
+        force_materialize: bool,
+        prune_unlisted_modules: bool,
+        cancel_token: Optional[CancellationToken],
+    ) -> DeploymentReport:
+        """入items->物化存cfg->回DTO"""
         _check_cancel(cancel_token)
         transitions: list[UpgradeTransition] = []
         installed_out: dict[ModuleId, SemVer4] = {}
@@ -1325,6 +1712,7 @@ class OfflinePackageEngine:
                 and old_ver == item.version
                 and not item.version.is_build
                 and self._is_module_healthy_on_disk(mod_id, item.version)
+                and self._installed_manifest_matches_override(mod_id, item.version, item.release_record)
             )
             if force_materialize or not already_same:
                 mat_mf = self._deployer.materialize_module(
@@ -1389,6 +1777,7 @@ class OfflinePackageEngine:
         offline: bool = False,
         cancel_token: Optional[CancellationToken] = None,
     ) -> DeploymentReport:
+        """入reqs->求解部署->失敗回滾"""
         req_tuple = require_typed_tuple(requests, PackageRequest, "requests")
         for req_item in req_tuple:
             ins_assert_not_reserved_module_id(req_item.module_id, label="OfflinePackageEngine.install module_id")
@@ -1485,6 +1874,7 @@ class OfflinePackageEngine:
         offline: bool = False,
         cancel_token: Optional[CancellationToken] = None,
     ) -> DeploymentReport:
+        """入ids->鎖主版部署->失敗回滾"""
         mod_tuple = require_typed_tuple(modules, ModuleId, "modules")
         for upd_mod in mod_tuple:
             ins_assert_not_reserved_module_id(upd_mod, label="OfflinePackageEngine.update module_id")
@@ -1616,6 +2006,7 @@ class OfflinePackageEngine:
         offline: bool = False,
         cancel_token: Optional[CancellationToken] = None,
     ) -> DeploymentReport:
+        """入flag->補位自癒部署->回滾"""
         if provider is not None:
             require_pure_str(provider, "provider")
         require_pure_bool(force, "force")
@@ -1796,6 +2187,7 @@ class OfflinePackageEngine:
         *,
         force: bool = False,
     ) -> tuple[ModuleId, ...]:
+        """入ids->拒core驗相依->回tuple"""
         mod_tuple = require_typed_tuple(modules, ModuleId, "modules")
         for rm_mod in mod_tuple:
             ins_assert_not_reserved_module_id(rm_mod, label="OfflinePackageEngine.remove module_id")
@@ -1843,6 +2235,7 @@ class OfflinePackageEngine:
         purge_level: PurgeLevel = PurgeLevel.NONE,
         force: bool = False,
     ) -> DeploymentReport:
+        """入ids/level->驗相依移除->回滾"""
         mod_tuple = require_typed_tuple(modules, ModuleId, "modules")
         for rm_mod in mod_tuple:
             ins_assert_not_reserved_module_id(rm_mod, label="OfflinePackageEngine.remove module_id")
@@ -1872,31 +2265,62 @@ class OfflinePackageEngine:
             mirror_journal = _InsMirrorTxJournal(self._yscb_root, self._next_tx_seq())
             snap_id, tx_guard = self._begin_workspace_tx_protection("remove")
             try:
-
-                for mod_id in deduped:
-                    self._deployer.remove_module(mod_id, purge_level=purge_level)
+                if purge_level in (PurgeLevel.CLEAN, PurgeLevel.PURGE) and tx_guard is not None:
+                    for mod_id in deduped:
+                        tx_guard.storage_local_backups[mod_id] = _capture_module_storage_local_backup(
+                            self._yscb_root,
+                            tx_guard.guard_dir,
+                            mod_id,
+                        )
 
                 remaining_records = {
                     m: rec for m, rec in host_cfg.installed_modules.items() if m not in removing_set
                 }
-                self._config_store.save_host_config(
-                    HostConfig(
-                        yscb_root=host_cfg.yscb_root,
-                        default_provider=host_cfg.default_provider,
-                        installed_modules=remaining_records,
-                    )
-                )
                 rem_manifests = [
                     mf
                     for m, rec in remaining_records.items()
                     if (mf := self._read_installed_manifest(m, rec.version)) is not None
                 ]
-                env_specs = ImmutableVenvPool.resolve_group_specs(rem_manifests)
+                removed_manifests = [
+                    mf
+                    for m in deduped
+                    if (rec := host_cfg.installed_modules.get(m)) is not None
+                    and (mf := self._read_installed_manifest(m, rec.version)) is not None
+                ]
+                affected_shared_groups = {
+                    mf.venv_group
+                    for mf in removed_manifests
+                    if mf.venv_group is not None and bool(mf.pip_dependencies)
+                }
+                affected_manifests = tuple(
+                    mf
+                    for mf in rem_manifests
+                    if mf.venv_group is not None
+                    and mf.venv_group in affected_shared_groups
+                    and bool(mf.pip_dependencies)
+                )
+                # Why: 僅移除顯式共享 venv_group 成員才會改變存活兄弟模組之合併雜湊；僅離線物化並租用受影響群組環境，避免無關模組破損環境阻斷 remove()。
+                affected_env_specs = self._ensure_tier1_envs(
+                    affected_manifests,
+                    offline=True,
+                    cancel_token=None,
+                )
+                with self._hold_shared_env_leases(affected_env_specs, offline=True, cancel_token=None):
+                    for mod_id in deduped:
+                        self._deployer.remove_module(mod_id, purge_level=purge_level)
+
+                    self._config_store.save_host_config(
+                        HostConfig(
+                            yscb_root=host_cfg.yscb_root,
+                            default_provider=host_cfg.default_provider,
+                            installed_modules=remaining_records,
+                        )
+                    )
                 return DeploymentReport(
                     installed={},
                     removed=tuple(deduped),
                     transitions=(),
-                    env_specs=env_specs,
+                    env_specs=ImmutableVenvPool.resolve_group_specs(rem_manifests),
                     snapshot_id=snap_id,
                 )
             except BaseException:
@@ -1912,6 +2336,7 @@ class OfflinePackageEngine:
         deploy_configurable: bool,
         mirror_journal: Optional[_InsMirrorTxJournal] = None,
     ) -> DeploymentReport:
+        """入flag->驗鏡像物化->回DTO"""
         eff_offline = offline or is_public_env_truthy("YSCB_OFFLINE")
         host_cfg = self._config_store.load_host_config()
         provider_client = ProviderClient(
@@ -1947,10 +2372,15 @@ class OfflinePackageEngine:
                 prepared.append(staged)
                 continue
             mirror_zip = self._mirror.get_package_path(mod_id, ver)
+            exp_sha = rel_rec.sha256 if (rel_rec is not None and rel_rec.sha256) else None
+            if exp_sha is not None and not ver.is_build:
+                accepted_hex = _ins_read_accepted_sha256_sidecar(mirror_zip, ver)
+                if accepted_hex is not None:
+                    exp_sha = accepted_hex
             self._mirror.verify_zip_integrity(
                 mirror_zip,
-                expected_sha256=(rel_rec.sha256 if (rel_rec is not None and rel_rec.sha256) else None),
-                ignore_sha256=(rel_rec is None or not rel_rec.sha256 or ver.is_build),
+                expected_sha256=exp_sha,
+                ignore_sha256=(exp_sha is None or ver.is_build),
             )
             mf = ins_peek_zip_manifest(
                 mirror_zip,
@@ -1976,32 +2406,34 @@ class OfflinePackageEngine:
             cancel_token=None,
         )
 
-        installed_map: dict[ModuleId, SemVer4] = {}
-        for item in prepared:
-            ins_materialize_module(
-                self._deployer,
-                item.module_id,
-                item.zip_path,
-                release_override=item.release_record,
-                deploy_configurable=deploy_configurable,
+        with self._hold_shared_env_leases(env_specs, offline=eff_offline, cancel_token=None):
+            installed_map: dict[ModuleId, SemVer4] = {}
+            for item in prepared:
+                ins_materialize_module(
+                    self._deployer,
+                    item.module_id,
+                    item.zip_path,
+                    release_override=item.release_record,
+                    deploy_configurable=deploy_configurable,
+                )
+                installed_map[item.module_id] = item.version
+
+            removed_extra: list[ModuleId] = []
+            for disk_mod in self._list_materialized_module_ids():
+                if disk_mod not in desired_ids and disk_mod != _CORE_MODULE_ID:
+                    self._deployer.remove_module(disk_mod, purge_level=PurgeLevel.NONE)
+                    removed_extra.append(disk_mod)
+
+            return DeploymentReport(
+                installed=installed_map,
+                removed=tuple(removed_extra),
+                transitions=(),
+                env_specs=env_specs,
+                snapshot_id=None,
             )
-            installed_map[item.module_id] = item.version
-
-        removed_extra: list[ModuleId] = []
-        for disk_mod in self._list_materialized_module_ids():
-            if disk_mod not in desired_ids and disk_mod != _CORE_MODULE_ID:
-                self._deployer.remove_module(disk_mod, purge_level=PurgeLevel.NONE)
-                removed_extra.append(disk_mod)
-
-        return DeploymentReport(
-            installed=installed_map,
-            removed=tuple(removed_extra),
-            transitions=(),
-            env_specs=env_specs,
-            snapshot_id=None,
-        )
 
     def reload_from_mirror(self, *, offline: bool = True) -> DeploymentReport:
+        """入offline->持鎖重物化->回滾"""
         require_pure_bool(offline, "offline")
         with self._engine_tx_lock():
             tx_seq = self._next_tx_seq()
@@ -2020,6 +2452,7 @@ class OfflinePackageEngine:
                 self._cleanup_tx_guard(rl_guard, mirror_journal)
 
     def rollback(self, snapshot_id: Optional[str] = None) -> DeploymentReport:
+        """入snap_id->還原重物化->回DTO"""
         if snapshot_id is not None:
             require_pure_str(snapshot_id, "snapshot_id", non_empty=True)
 
@@ -2037,6 +2470,24 @@ class OfflinePackageEngine:
             try:
                 restored_meta = self._snapshot_vault.restore_snapshot(snapshot_id)
                 self._config_store.reload()
+                host_cfg_hp = resolve_contained_subpath(self._host_dir, "yscb.config.json")
+                if not os.path.lexists(str(host_cfg_hp)):
+                    removed_pre_init: list[ModuleId] = []
+                    for disk_mod in self._list_materialized_module_ids():
+                        if disk_mod != _CORE_MODULE_ID:
+                            self._deployer.remove_module(disk_mod, purge_level=PurgeLevel.NONE)
+                            removed_pre_init.append(disk_mod)
+                    removed_all = sorted(
+                        (set(prev_installed.keys()) | set(removed_pre_init)) - {_CORE_MODULE_ID},
+                        key=_core_first_key,
+                    )
+                    return DeploymentReport(
+                        installed={},
+                        removed=tuple(removed_all),
+                        transitions=(),
+                        env_specs={},
+                        snapshot_id=restored_meta.snapshot_id,
+                    )
                 restored_cfg = self._config_store.load_host_config()
 
                 desired_ids = set(restored_cfg.installed_modules.keys())

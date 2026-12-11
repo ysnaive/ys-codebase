@@ -119,6 +119,9 @@ class ModuleEnv:
         options: StorageOpenOptions = StorageOpenOptions(),
     ) -> ModuleDatabase: ...
     def open_blob_vault(self, name: str) -> BlobVault: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> ModuleEnv: ...
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None: ...
 
 
 def define_event(
@@ -154,6 +157,11 @@ class Module:
     def to_yscb_module(self) -> YscbModule: ...
 
 
+@overload
+def task(cli: _TFn, /) -> _TFn: ...
+
+
+@overload
 def task(
     cli: Optional[str | tuple[str, ...]] = None,
     *,
@@ -170,6 +178,24 @@ def task(
     equivalence_fn: Optional[Callable[[TIn], str]] = None,
     timeout_ms: Optional[int] = None,
 ) -> Callable[[_TFn], _TFn]: ...
+
+
+def task(
+    cli: _TFn | Optional[str | tuple[str, ...]] = None,
+    *,
+    name: Optional[str] = None,
+    summary: str = "",
+    aliases: tuple[str, ...] = (),
+    usage_pros: tuple[str, ...] = (),
+    usage_cons: tuple[str, ...] = (),
+    dispatch_mode: DispatchMode = DispatchMode.HYBRID,
+    interactive_tty: bool = False,
+    security: SecurityTier = SecurityTier.SAFE,
+    lock: Optional[str] = None,
+    concurrency: Optional[ConcurrencyMode] = None,
+    equivalence_fn: Optional[Callable[[TIn], str]] = None,
+    timeout_ms: Optional[int] = None,
+) -> _TFn | Callable[[_TFn], _TFn]: ...
 
 
 def on_migrate() -> Callable[[_TFn], _TFn]: ...
@@ -253,18 +279,18 @@ __all__: tuple[str, ...] = (
 1. **類別定義期驗證（`ABCMeta.__new__`）**：
    - 具體 `Module` 子類必須宣告非空且合法之 `ModuleId`（`id`）；`Module` 本身與抽象 `ABC` 中間基類可省略 `id`。
    - `Module.groups` 必須皆為互異之具體 `TaskGroup` 子類（禁止重複或抽象基類）；`config_type` 若非 `None` 必須為 `@dataclass(frozen=True, slots=True)` 且無 `Any`；`extension_points` 必須通過 `compile_extension_points` 不可變型別檢核。
-   - 同一 `Module` 最多宣告 1 個 `@on_migrate` 方法，簽名必須為 `(self, req: MigrationRequest, ctx: TaskContext) -> None`，編譯為 `TaskId(f"{id}.yscb_on_migrate")`（`TaskExposure.INTERNAL_TRIGGER`），禁止疊加 `@task`/`@on_event`/`@periodic`。
+   - 同一 `Module` 最多宣告 1 個 `@on_migrate` 方法，簽名必須為 `(self, req: MigrationRequest, ctx: TaskContext) -> None`，編譯為 `TaskId(f"{id}.yscb_on_migrate")`（`TaskExposure.INTERNAL_TRIGGER`），禁止疊加 `@task`/`@on_event`/`@periodic`；因升級遷移於 `skip_module_init=True`（早於 `on_init`）下執行，若需開啟資料庫或儲存體應於遷移方法內以 `with ModuleEnv(ctx.workspace_root) as env:` 局部取得並自動逆序釋放資源。
    - `SecurityTier.GATED`、`SecurityTier.CRITICAL` 與 `DispatchMode.COLD_ONLY` 任務嚴禁綁定 `@on_event` 或 `@periodic`。
 2. **LIFO 資源卸載隔離**：
    - `ModuleEnv.open_database(name)` 強制落點於 `storage.local://@/<name>.db` 並自動 `register_closer(db.close)`；卸載時嚴格逆序（LIFO）執行 `env.register_closer(...)`、`group.on_close()` 與 `module.on_close()`。
 
 
-## 4. 主入口 52 符號分組總表（進階 38 符號見 `sdk_advanced.md`）
+## 4. 主入口 53 符號分組總表（進階 38 符號見 `sdk_advanced.md`）
 
-| 分組 | 匯出符號（共 52 個） |
+| 分組 | 匯出符號（共 53 個） |
 | :--- | :--- |
 | **宣告式 DSL 與 CLI（14 個）** | `Arg`, `Empty`, `ExitCodeProvider`, `HumanRenderable`, `MigrationRequest`, `Module`, `ModuleEnv`, `Option`, `TaskGroup`, `define_event`, `on_event`, `on_migrate`, `periodic`, `task` |
 | **執行、跨模組與受管子行程（10 個）** | `CancellationToken`, `ConcurrencyMode`, `DispatchMode`, `EventMetadata`, `ProcessResult`, `SecurityTier`, `SpaceClient`, `TaskContext`, `TaskOutcome`, `TaskRef` |
 | **強型別系統事件與 Payload（9 個）** | `CONFIG_CHANGED_EVENT`, `MODULE_INSTALLED_EVENT`, `MODULE_REMOVING_EVENT`, `SPACE_REGISTRY_CHANGED_EVENT`, `SPACE_UPDATED_EVENT`, `WORKSPACE_RELOADED_EVENT`, `ConfigChangedEventPayload`, `ModuleLifecycleEventPayload`, `SpaceUpdatedEventPayload` |
 | **VFS、儲存與邏輯空間模型（10 個）** | `BlobVault`, `ModuleDatabase`, `SchemaMigration`, `ScopedVfs`, `SpaceDiffBatch`, `SpaceFileEntry`, `SpaceId`, `SpacePath`, `SpaceSpec`, `SpaceStatusSnapshot` |
-| **錯誤、進度、擴充與路徑（9 個）** | `ContribField`, `ErrorCode`, `ExtensionPointSpec`, `HostPath`, `MergeStrategy`, `ProgressEvent`, `SemanticUri`, `TaskCancelledException`, `YscbError` |
+| **錯誤、進度、擴充與路徑（10 個）** | `ContribField`, `ErrorCode`, `ExtensionPointSpec`, `HostPath`, `MergeStrategy`, `ProgressEvent`, `SemanticUri`, `TaskCancelledException`, `YscbError`, `secret_field` |

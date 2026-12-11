@@ -1,4 +1,7 @@
-"""1.x-faithful HelpRenderer formatting Security/Dispatch badges, Arguments, grouped Options, Pros/Cons, and Subcommands."""
+"""職責邊界：將靜態命令樹節點與任務索引格式化為人類對齊雙欄或Agent緊湊單行之CLI說明文本；不執行命令解析或任務派發。
+信任等級：輸入皆為已完成欄位校驗之CliCommandNode與IndexedTaskEntry強型別結構。
+並發與I/O：HelpRenderer實例僅持不可變CallerMode枚舉，全數渲染方法皆為純記憶體字串組裝、零I/O且執行緒安全。
+"""
 
 from __future__ import annotations
 
@@ -12,13 +15,15 @@ from core.surface.cli.parser import CliCommandNode
 
 
 def _format_arg_token(arg: CliArgSpec) -> str:
-    choice_Part = f"=[{' | '.join(arg.choices)}]" if arg.choices else ""
+    """入CliArgSpec -> 組裝必填尖括號或選填方括號、枚舉候選集與可變長省略號標記（無I/O） -> 回參數語法字串。"""
+    choice_part = f"=[{' | '.join(arg.choices)}]" if arg.choices else ""
     ellipsis = "..." if arg.is_variadic else ""
-    body = f"{arg.name}{choice_Part}{ellipsis}"
+    body = f"{arg.name}{choice_part}{ellipsis}"
     return f"<{body}>" if arg.required else f"[{body}]"
 
 
 def _format_option_flag_spec(opt: CliOptionSpec) -> str:
+    """入CliOptionSpec -> 依短旗標、布林正反雙向開關或型別/枚舉提示組裝完整選項標頭（無I/O） -> 回選項語法字串。"""
     short_prefix = f"-{opt.short}, " if opt.short is not None else ""
     if opt.type_name == "bool":
         has_true, has_false = classify_cli_bool_choices(opt.choices)
@@ -32,6 +37,7 @@ def _format_option_flag_spec(opt: CliOptionSpec) -> str:
 
 
 def _format_option_meta_suffix(opt: CliOptionSpec) -> str:
+    """入CliOptionSpec -> 彙整必填、JSON序列化預設值與可重複標記為括號後綴（無I/O） -> 回後綴字串或空字串。"""
     parts: list[str] = []
     if opt.required:
         parts.append("required")
@@ -41,19 +47,21 @@ def _format_option_meta_suffix(opt: CliOptionSpec) -> str:
 
 
 class HelpRenderer:
-    """Zero-import 1.x-compatible CLI help card renderer with compact ASCII mode for AI/non-TTY callers."""
+    """感知CallerMode之零匯入CLI說明渲染器；對HUMAN_TTY輸出雙欄對齊排版，對AGENT與NON_TTY輸出省Token緊湊格式。"""
 
     def __init__(self, caller_mode: CallerMode = CallerMode.HUMAN_TTY) -> None:
+        """入CallerMode枚舉 -> 驗型別並保存目標呼叫者模式（零I/O） -> 回None或拋TypeError。"""
         if not isinstance(caller_mode, CallerMode):
             raise TypeError(f"caller_mode must be CallerMode, got {type(caller_mode).__name__}")
         self._caller_mode = caller_mode
 
     @property
     def compact_mode(self) -> bool:
+        """入self -> 判定當前模式是否屬AGENT或NON_TTY緊湊渲染模式（無I/O） -> 回bool。"""
         return self._caller_mode in (CallerMode.AGENT, CallerMode.NON_TTY)
 
     def render_node(self, node: CliCommandNode) -> str:
-        """Render complete help text for root, module/group, or leaf task nodes."""
+        """入CliCommandNode -> 組裝Usage、安全與派發徽章、優劣指引、位置參數、分組選項、子命令與全域旗標 -> 回完整說明字串。"""
         cmd_prefix = " ".join(("yscb", *node.canonical_path))
         task_entry = node.default_task
         lines: list[str] = []
@@ -117,6 +125,7 @@ class HelpRenderer:
         return "\n".join(lines) + "\n"
 
     def _render_subcommands(self, node: CliCommandNode) -> list[str]:
+        """入CliCommandNode -> 按字典序排列子節點名稱、別名與摘要並雙欄格式化（無I/O） -> 回區段行串列。"""
         rows: list[tuple[str, str]] = []
         for child_name in sorted(node.children):
             child = node.children[child_name]
@@ -126,6 +135,7 @@ class HelpRenderer:
         return self._format_two_col(rows)
 
     def _render_arguments(self, args: Sequence[CliArgSpec]) -> list[str]:
+        """入CliArgSpec序列 -> 組合位置參數語法標記與必填選填摘要並雙欄格式化（無I/O） -> 回區段行串列。"""
         rows: list[tuple[str, str]] = []
         for arg in args:
             req_tag = "required" if arg.required else "optional"
@@ -134,6 +144,7 @@ class HelpRenderer:
         return self._format_two_col(rows)
 
     def _render_options(self, options: Sequence[CliOptionSpec]) -> list[str]:
+        """入CliOptionSpec序列 -> 區分未分組選項與具名互斥/正交群組並渲染雙欄說明區塊（無I/O） -> 回區段行串列。"""
         ungrouped: list[CliOptionSpec] = []
         grouped: dict[str, list[CliOptionSpec]] = {}
         for opt in options:
@@ -162,6 +173,7 @@ class HelpRenderer:
         return out
 
     def _render_global_options(self) -> list[str]:
+        """入self -> 產生全域保留旗標（--help/--json/--cold/--approve/--profile等）說明區塊 -> 回區段行串列。"""
         rows: list[tuple[str, str]] = [
             ("-h, --help", "Show zero-import command help and exit"),
             ("--json", "Emit strict single-object TaskOutcome JSON to stdout"),
@@ -179,8 +191,10 @@ class HelpRenderer:
         *,
         indent: str = "  ",
     ) -> list[str]:
+        """入左右欄字串對序列與縮排 -> 緊湊模式以冒號單行連接，一般模式計算欄寬對齊或折行縮排 -> 回格式化行串列。"""
         if not rows:
             return []
+        # Why: Agent 與非互動管道無需視覺空白填充，改採緊湊鍵值行減少上下文 Token 消耗。
         if self.compact_mode:
             return [
                 f"{indent}{left} : {right}" if right else f"{indent}{left}"
@@ -204,7 +218,7 @@ def render_task_help(
     caller_mode: CallerMode = CallerMode.HUMAN_TTY,
     module_prefix: Optional[str] = None,
 ) -> str:
-    """Convenience helper rendering standalone leaf task help."""
+    """入IndexedTaskEntry、CallerMode與選配模組前綴 -> 封裝臨時葉節點並委派HelpRenderer渲染單一任務說明 -> 回說明字串。"""
     eff_prefix = (
         (None if task_entry.task_id.module_id == CORE_MODULE_ID else task_entry.task_id.module_id.value)
         if module_prefix is None

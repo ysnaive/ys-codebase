@@ -329,7 +329,7 @@ def _verify_rc02_preempt_and_static_filter(ws2: HostPath, ws2_path: Path, disp2:
 def verify_rc03_coalesce_priority_and_nested_group(ws2: HostPath, ws2_path: Path, disp2: RuntimeDispatcher) -> None:
     """Verify snapshot reads, priority inheritance, COALESCE semantics, and nested SERIALIZE fallback."""
     log("[RC-03] Testing snapshot read, priority inheritance, normalized/custom COALESCE, leader-cancel & subscriber fault isolation...")
-    bg_sleep_ms = 800 if os.name == "nt" else 260
+    bg_sleep_ms = 900 if os.name == "nt" else 500
     bg_in_loop = threading.Event()
     progress_seen: list[JsonObject] = []
     follower_progress: list[JsonObject] = []
@@ -378,20 +378,22 @@ def verify_rc03_coalesce_priority_and_nested_group(ws2: HostPath, ws2_path: Path
 
 
 def _verify_rc03_custom_equiv_cancel_and_step5(ws2: HostPath, ws2_path: Path, disp2: RuntimeDispatcher) -> None:
+    vsc_sleep_ms = 900 if os.name == "nt" else 420
+    coalesce_sleep_ms = 800 if os.name == "nt" else 420
     leader_tok = CancellationToken()
     fl_in = threading.Event()
     ff_joined = threading.Event()
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         fl = pool.submit(
             disp2.invoke,
-            InvokeRequest(task_id=TaskId("vsc.sync"), raw_input={"trace_note": "alpha", "sleep_ms": 360}, workspace_root=ws2, caller_cwd=ws2),
+            InvokeRequest(task_id=TaskId("vsc.sync"), raw_input={"trace_note": "alpha", "sleep_ms": vsc_sleep_ms}, workspace_root=ws2, caller_cwd=ws2),
             cancel_token=leader_tok,
             on_progress=lambda _p: fl_in.set(),
         )
         check(fl_in.wait(timeout=5.0))
         ff = pool.submit(
             disp2.invoke,
-            InvokeRequest(task_id=TaskId("vsc.sync"), raw_input={"trace_note": "beta", "sleep_ms": 360}, workspace_root=ws2, caller_cwd=ws2),
+            InvokeRequest(task_id=TaskId("vsc.sync"), raw_input={"trace_note": "beta", "sleep_ms": vsc_sleep_ms}, workspace_root=ws2, caller_cwd=ws2),
             on_progress=lambda _p: ff_joined.set(),
         )
         check(ff_joined.wait(timeout=5.0))
@@ -412,11 +414,11 @@ def _verify_rc03_custom_equiv_cancel_and_step5(ws2: HostPath, ws2_path: Path, di
 
     sub_fault_in = threading.Event()
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        f1 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": 260, "trigger_step5_error": True}, workspace_root=ws2, caller_cwd=ws2), on_progress=lambda _p: sub_fault_in.set())
+        f1 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": coalesce_sleep_ms, "trigger_step5_error": True}, workspace_root=ws2, caller_cwd=ws2), on_progress=lambda _p: sub_fault_in.set())
         check(sub_fault_in.wait(timeout=5.0))
-        f2 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": 260, "trigger_step5_error": True}, workspace_root=ws2, caller_cwd=ws2))
+        f2 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": coalesce_sleep_ms, "trigger_step5_error": True}, workspace_root=ws2, caller_cwd=ws2))
         o1, o2 = f1.result(timeout=10), f2.result(timeout=10)
-    check(o1.ok and o2.ok and o2.coalesced is True)
+    check(o1.ok and o2.ok and o2.coalesced is True, f"Expected coalesced step5 error follower: o1={o1}, o2={o2}")
     check(len(o1.event_diagnostics) == 1 and len(o2.event_diagnostics) == 1)
     check(ws2.join(".cache", "sibling_sub_ok.json").path.is_file())
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -427,21 +429,22 @@ def _verify_rc03_custom_equiv_cancel_and_step5(ws2: HostPath, ws2_path: Path, di
 
     fc1_in = threading.Event()
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        fc1 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": 260, "fail_primary": True}, workspace_root=ws2, caller_cwd=ws2), on_progress=lambda _p: fc1_in.set())
+        fc1 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": coalesce_sleep_ms, "fail_primary": True}, workspace_root=ws2, caller_cwd=ws2), on_progress=lambda _p: fc1_in.set())
         check(fc1_in.wait(timeout=5.0))
-        fc2 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": 260, "fail_primary": True}, workspace_root=ws2, caller_cwd=ws2))
+        fc2 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": coalesce_sleep_ms, "fail_primary": True}, workspace_root=ws2, caller_cwd=ws2))
         oc1, oc2 = fc1.result(timeout=10), fc2.result(timeout=10)
-    check(not oc1.ok and oc1.error is not None and oc1.error.code == ErrorCode.BUSINESS_FAILURE)
-    check(not oc2.ok and oc2.coalesced is True and oc2.error is not None and oc2.error.code == ErrorCode.BUSINESS_FAILURE)
+    check(not oc1.ok and oc1.error is not None and oc1.error.code == ErrorCode.BUSINESS_FAILURE, f"Expected primary failure: oc1={oc1}")
+    check(not oc2.ok and oc2.coalesced is True and oc2.error is not None and oc2.error.code == ErrorCode.BUSINESS_FAILURE, f"Expected coalesced failure: oc2={oc2}")
 
 
 def _verify_rc03_cross_layer_and_step5_fatal_coalesce(ws2: HostPath, disp2: RuntimeDispatcher) -> None:
+    coalesce_sleep_ms = 800 if os.name == "nt" else 420
     gen_before = jint(read_json_dict(ws2.join(".cache", "kdb_state.json")), "kdb_gen", 0)
     entered_1 = threading.Event()
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         ft = pool.submit(
             disp2.invoke,
-            InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"force": False, "sleep_ms": 260}, workspace_root=ws2, caller_cwd=ws2),
+            InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"force": False, "sleep_ms": coalesce_sleep_ms}, workspace_root=ws2, caller_cwd=ws2),
             on_progress=lambda _p: entered_1.set(),
         )
         check(entered_1.wait(timeout=5.0))
@@ -458,7 +461,7 @@ def _verify_rc03_cross_layer_and_step5_fatal_coalesce(ws2: HostPath, disp2: Runt
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         ftc = pool.submit(
             disp2.invoke,
-            InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"force": False, "sleep_ms": 260, "trigger_step5_error": True}, workspace_root=ws2, caller_cwd=ws2),
+            InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"force": False, "sleep_ms": coalesce_sleep_ms, "trigger_step5_error": True}, workspace_root=ws2, caller_cwd=ws2),
             cancel_token=tok_top_c,
             on_progress=lambda _p: entered_2.set(),
         )
@@ -473,19 +476,19 @@ def _verify_rc03_cross_layer_and_step5_fatal_coalesce(ws2: HostPath, disp2: Runt
 
     fe1_in = threading.Event()
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        fe1 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": 260, "trigger_ev_cycle": True}, workspace_root=ws2, caller_cwd=ws2), on_progress=lambda _p: fe1_in.set())
+        fe1 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": coalesce_sleep_ms, "trigger_ev_cycle": True}, workspace_root=ws2, caller_cwd=ws2), on_progress=lambda _p: fe1_in.set())
         check(fe1_in.wait(timeout=5.0))
-        fe2 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": 260, "trigger_ev_cycle": True}, workspace_root=ws2, caller_cwd=ws2))
+        fe2 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": coalesce_sleep_ms, "trigger_ev_cycle": True}, workspace_root=ws2, caller_cwd=ws2))
         oe1, oe2 = fe1.result(timeout=10), fe2.result(timeout=10)
     check(not oe1.ok and oe1.error is not None and oe1.error.code == ErrorCode.EVENT_CYCLE_DETECTED)
-    check(not oe2.ok and oe2.coalesced is True and oe2.error is not None and oe2.error.code == ErrorCode.EVENT_CYCLE_DETECTED)
+    check(not oe2.ok and oe2.coalesced is True and oe2.error is not None and oe2.error.code == ErrorCode.EVENT_CYCLE_DETECTED, f"Expected coalesced event cycle: oe2={oe2}")
 
     sync_m.unlink(missing_ok=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         fn_first = pool.submit(disp2.invoke_typed, KDB_SEARCH_META, SearchInDto(query="ev_cyc", sync=True))
         wait_file_marker(sync_m, timeout_sec=5.0)
         time.sleep(0.04)
-        ft_second = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"force": False, "sleep_ms": 260, "trigger_ev_cycle": True}, workspace_root=ws2, caller_cwd=ws2))
+        ft_second = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"force": False, "sleep_ms": coalesce_sleep_ms, "trigger_ev_cycle": True}, workspace_root=ws2, caller_cwd=ws2))
         r_nf, r_ts = fn_first.result(timeout=10), ft_second.result(timeout=10)
     check(not r_nf.ok and r_nf.error is not None and r_nf.error.code == ErrorCode.EVENT_CYCLE_DETECTED)
     check(not r_ts.ok and r_ts.coalesced is False and r_ts.error is not None and r_ts.error.code == ErrorCode.EVENT_CYCLE_DETECTED)
@@ -705,7 +708,7 @@ def _verify_rc05_worker_p0_p3_and_timeout(tmp_root: Path, venv_py: Path) -> None
             InvokeRequest(task_id=TaskId("gdrive.put"), raw_input={"local_rel": "./sample.py"}, workspace_root=ws5b, caller_cwd=HostPath(ws5b_path / "sub_dir")),
             output_type=GdriveOutDto,
         )
-        check(put_init.ok and put_init.executed_hot and put_init.value is not None)
+        check(put_init.ok and put_init.executed_hot and put_init.value is not None, f"put_init failed: {put_init}")
         warm_pid = put_init.value.worker_pid
 
         att0 = jint(read_json_dict(ws5b.join(".cache", "gdrive_put_runs.json")), "attempts")
@@ -716,24 +719,25 @@ def _verify_rc05_worker_p0_p3_and_timeout(tmp_root: Path, venv_py: Path) -> None
             InvokeRequest(task_id=TaskId("gdrive.put"), raw_input={"local_rel": "./sample.py"}, workspace_root=ws5b, caller_cwd=HostPath(ws5b_path / "sub_dir")),
             output_type=GdriveOutDto,
         )
-        check(put_p0.ok and put_p0.value is not None and put_p0.value.worker_pid != warm_pid)
+        check(put_p0.ok and put_p0.value is not None and put_p0.value.worker_pid != warm_pid, f"put_p0 failed: {put_p0}")
         check(jint(read_json_dict(ws5b.join(".cache", "gdrive_put_runs.json")), "attempts") == att0 + 1)
 
         att1 = jint(read_json_dict(ws5b.join(".cache", "gdrive_put_runs.json")), "attempts")
         put_p3 = disp5b.invoke(InvokeRequest(task_id=TaskId("gdrive.put"), raw_input={"local_rel": "./sample.py", "crash_after_accept": True}, workspace_root=ws5b, caller_cwd=HostPath(ws5b_path / "sub_dir")))
-        check(not put_p3.ok and put_p3.error is not None and put_p3.error.code == ErrorCode.TRANSPORT_LOST)
+        check(not put_p3.ok and put_p3.error is not None and put_p3.error.code == ErrorCode.TRANSPORT_LOST, f"put_p3 failed: {put_p3}")
         check(jint(read_json_dict(ws5b.join(".cache", "gdrive_put_runs.json")), "attempts") == att1 + 1)
 
         put_pre_to = disp5b.invoke(
             InvokeRequest(task_id=TaskId("gdrive.put"), raw_input={"local_rel": "./sample.py"}, workspace_root=ws5b, caller_cwd=HostPath(ws5b_path / "sub_dir")),
             output_type=GdriveOutDto,
         )
-        check(put_pre_to.ok and put_pre_to.value is not None)
+        check(put_pre_to.ok and put_pre_to.value is not None, f"put_pre_to failed: {put_pre_to}")
         hung_pid = put_pre_to.value.worker_pid
-        put_to = disp5b.invoke(InvokeRequest(task_id=TaskId("gdrive.put"), raw_input={"local_rel": "./sample.py", "hang_ms": 1500}, workspace_root=ws5b, caller_cwd=HostPath(ws5b_path / "sub_dir")))
-        check(not put_to.ok and put_to.error is not None and put_to.error.code == ErrorCode.TASK_TIMEOUT)
+        put_to = disp5b.invoke(InvokeRequest(task_id=TaskId("gdrive.put"), raw_input={"local_rel": "./sample.py", "hang_ms": 4500}, workspace_root=ws5b, caller_cwd=HostPath(ws5b_path / "sub_dir")))
+        check(not put_to.ok and put_to.error is not None and put_to.error.code == ErrorCode.TASK_TIMEOUT, f"put_to failed: {put_to}")
         check(not is_process_alive(hung_pid))
-        check(disp5b.invoke(InvokeRequest(task_id=TaskId("gdrive.put"), raw_input={"local_rel": "./sample.py"}, workspace_root=ws5b, caller_cwd=HostPath(ws5b_path / "sub_dir"))).ok)
+        put_after_to = disp5b.invoke(InvokeRequest(task_id=TaskId("gdrive.put"), raw_input={"local_rel": "./sample.py"}, workspace_root=ws5b, caller_cwd=HostPath(ws5b_path / "sub_dir")))
+        check(put_after_to.ok, f"put_after_to failed: {put_after_to}")
     finally:
         stop_daemon_cleanly(ws5b)
         disp5b.shutdown()
@@ -932,7 +936,7 @@ def _verify_rc07_real_sigint_tree_and_lifo(ws7_host: Path, venv_py: Path) -> Non
             "dev.run_sandbox", json.dumps({"child_workspace": str(ws7_host), "spawn_sleep_child": True}),
             ClientRoutingPolicy.FORCE_COLD.value,
         ],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
         creationflags=popen_flags,
         startupinfo=popen_si,
     )

@@ -1,4 +1,8 @@
-"""Two-stage SQLite WAL incremental scanner, surgical dirty-path patcher, and multi-consumer cursors."""
+"""職責：實作 SpaceScanner SQLite WAL 增量掃描、patch_paths 修補、日誌折疊與多消費者游標，走訪委派 SpaceRegistry。
+信任：公開入口嚴驗 force/consumer_id/dirty_paths/batch，對 DB 欄位執行 _col_str/_col_int 純型別重驗。
+並發：嚴守 _scan_lock(RLock) -> DB write_transaction -> _inflight_lock(葉鎖不外呼) 防死鎖，讀走無鎖快照。
+I/O：20ms Racy-Clean 重算同 Tick 雜湊，Windows 修補核對 safe_realpath，gen_floor 保跨 clean() 世代遞增。
+"""
 
 from __future__ import annotations
 
@@ -22,8 +26,10 @@ from core.filesystem.space.rules import (
     ConsumerCursor,
     SpaceDiffBatch,
     SpaceStatusSnapshot,
+    spc_normalize_space_id,
 )
 from core.filesystem.storage import ModuleDatabase, SnapshotReader, WriteTransaction
+from core.foundation.errors import ErrorCode, YscbError
 from core.foundation.observability import CancellationToken
 from core.foundation.primitives import (
     IS_WINDOWS,
@@ -43,6 +49,7 @@ _RACY_CLEAN_WINDOW_NS: Final[int] = 20_000_000
 
 @dataclass(frozen=True, slots=True)
 class _SpcStoredFile:
+    """space_files 表列唯讀紀錄。保存純 str 路徑／雜湊與純 int 大小、mtime_ns 及 updated_gen。"""
     rel_path: str
     abs_path: str
     size_bytes: int
@@ -53,6 +60,7 @@ class _SpcStoredFile:
 
 @dataclass(frozen=True, slots=True)
 class _SpcStoredSnapshot:
+    """space_snapshots 表列唯讀元資料。exists=False 全零空值，否則反映已提交世代。"""
     exists: bool
     generation: int
     config_hash: str
@@ -62,14 +70,17 @@ class _SpcStoredSnapshot:
 
 
 def _col_str(row: Sequence[object], idx: int) -> str:
+    """以 require_pure_str 驗 SQLite row[idx] 為純 str；回傳 str，違規拋錯。"""
     return require_pure_str(row[idx], f"sql_col[{idx}]")
 
 
 def _col_int(row: Sequence[object], idx: int) -> int:
+    """以 require_pure_int 驗 SQLite row[idx] 為純 int 排除 bool；回傳 int，違規拋錯。"""
     return require_pure_int(row[idx], f"sql_col[{idx}]")
 
 
 def _read_snapshot_meta(reader: SnapshotReader, target_key: str) -> _SpcStoredSnapshot:
+    """於 reader 查 target_key 快照元資料並驗型別；回傳 _SpcStoredSnapshot(無則exists=False)。"""
     row = reader.query_one(
         "SELECT generation, config_hash, merkle_root, file_count, updated_at_ns "
         "FROM space_snapshots WHERE target_key = ?",
@@ -88,6 +99,7 @@ def _read_snapshot_meta(reader: SnapshotReader, target_key: str) -> _SpcStoredSn
 
 
 def _read_stored_files(reader: SnapshotReader, target_key: str) -> dict[str, _SpcStoredFile]:
+    """於 reader 讀 target_key 全部 space_files 列並驗型別；回傳 {rel_path: _SpcStoredFile}。"""
     rows = reader.query_all(
         "SELECT rel_path, abs_path, size_bytes, mtime_ns, content_hash, updated_gen "
         "FROM space_files WHERE target_key = ?",
@@ -108,30 +120,93 @@ def _read_stored_files(reader: SnapshotReader, target_key: str) -> dict[str, _Sp
 
 
 def _pruned_gen_watermark_key(target_key: str) -> str:
+    """組裝日誌裁剪上限水位鍵 'pruned_gen:<target_key>'；回傳 str。"""
     return f"pruned_gen:{target_key}"
 
 
 def _gen_floor_watermark_key(target_key: str) -> str:
+    """組裝跨 clean() 世代下界水位鍵 'gen_floor:<target_key>'；回傳 str。"""
     return f"gen_floor:{target_key}"
 
 
+def _read_int_watermark(reader_or_tx: SnapshotReader | WriteTransaction, key: str) -> int:
+    """讀取指定水位鍵 key 並於純十進位數字字串時轉為非負 int；未設定或格式不符回傳 0。"""
+    raw = reader_or_tx.get_watermark(key)
+    return int(raw) if (raw is not None and raw.isdigit()) else 0
+
+
 def _read_pruned_gen(reader_or_tx: SnapshotReader | WriteTransaction, target_key: str) -> int:
-    raw = reader_or_tx.get_watermark(_pruned_gen_watermark_key(target_key))
-    if raw is not None and raw.isdigit():
-        return int(raw)
-    return 0
+    """讀取 target_key 之 pruned_gen 水位；回傳非負 int，未設回傳 0。"""
+    return _read_int_watermark(reader_or_tx, _pruned_gen_watermark_key(target_key))
 
 
 def _read_gen_floor(reader_or_tx: SnapshotReader | WriteTransaction, target_key: str) -> int:
-    raw = reader_or_tx.get_watermark(_gen_floor_watermark_key(target_key))
-    if raw is not None and raw.isdigit():
-        return int(raw)
-    return 0
+    """讀取 target_key 之 gen_floor 水位；回傳非負 int，未設回傳 0。"""
+    return _read_int_watermark(reader_or_tx, _gen_floor_watermark_key(target_key))
+
+
+def _is_cursor_ack_eligible(
+    *,
+    snap_gen: int,
+    snap_cfg: str,
+    snap_merkle: str,
+    floor_gen: int,
+    cur_row: Optional[Sequence[object]],
+    batch: SpaceDiffBatch,
+) -> bool:
+    """純記憶體檢驗 SpaceDiffBatch 與當前快照世代／組態雜湊／Merkle 根及既有游標單調性是否滿足推進條件 -> 可推進回傳 True，過期或冪等重複回傳 False。"""
+    target_gen = batch.to_gen.value
+    from_gen_val = batch.from_gen.value
+    if (
+        target_gen <= floor_gen
+        or target_gen > snap_gen
+        or (target_gen == snap_gen and (batch.config_hash != snap_cfg or batch.merkle_root != snap_merkle))
+    ):
+        return False
+    raw_acked = _col_int(cur_row, 0) if cur_row is not None else 0
+    eff_acked = raw_acked if (cur_row is not None and raw_acked > floor_gen) else 0
+    if from_gen_val > eff_acked:
+        return False
+    if cur_row is not None:
+        if raw_acked > target_gen:
+            return False
+        if raw_acked == target_gen and _col_str(cur_row, 1) == batch.config_hash and _col_str(cur_row, 2) == batch.merkle_root:
+            return False
+    return True
+
+
+def _raise_floor_and_delete_space_tables_tx(
+    tx: WriteTransaction,
+    snaps: Sequence[tuple[str, int]],
+    *,
+    single_target_key: Optional[str],
+) -> int:
+    """於寫入交易內先將目標空間之最高世代墊高至 gen_floor 與 pruned_gen 水位，再依序刪除四張空間表紀錄並視需要推進資料庫世代 -> 回傳總刪除列數。"""
+    # Why: clean 清空快照前將最高世代寫入 gen_floor 水位，確保重建空間時 SnapshotGen 嚴格單調遞增
+    for tk, sg in snaps:
+        nf = max(_read_gen_floor(tx, tk), _read_pruned_gen(tx, tk), sg)
+        if nf > 0:
+            tx.set_watermark(_gen_floor_watermark_key(tk), str(nf))
+            tx.set_watermark(_pruned_gen_watermark_key(tk), str(nf))
+    if single_target_key is not None:
+        removed = tx.execute("DELETE FROM consumer_cursors WHERE target_key = ?", (single_target_key,))
+        removed += tx.execute("DELETE FROM space_change_log WHERE target_key = ?", (single_target_key,))
+        removed += tx.execute("DELETE FROM space_files WHERE target_key = ?", (single_target_key,))
+        removed += tx.execute("DELETE FROM space_snapshots WHERE target_key = ?", (single_target_key,))
+    else:
+        removed = tx.execute("DELETE FROM consumer_cursors")
+        removed += tx.execute("DELETE FROM space_change_log")
+        removed += tx.execute("DELETE FROM space_files")
+        removed += tx.execute("DELETE FROM space_snapshots")
+    if removed > 0:
+        tx.mark_generation_bumped()
+    return removed
 
 
 def _fold_change_log_ops(
     rows: Sequence[Sequence[object]],
 ) -> tuple[tuple[SpacePath, ...], tuple[SpacePath, ...], tuple[SpacePath, ...]]:
+    """以狀態機折疊升冪日誌列 rows(A+D抵銷/D+A轉M)轉排序 SpacePath；回傳互斥 (added, modified, deleted)。"""
     states: dict[str, Optional[str]] = {}
     for row in rows:
         rel_p = _col_str(row, 0)
@@ -155,11 +230,13 @@ def _fold_change_log_ops(
     return (added, modified, deleted)
 
 
+# Why: 檔案 mtime_ns 落於掃描起點或上次快照 20ms 內可能同時間戳改寫內容，強制重算雜湊防漏檢
 def _is_racy_clean_candidate(
     cur_mtime_ns: int,
     scan_start_ns: int,
     prev_snap_updated_ns: int,
 ) -> bool:
+    """判定 cur_mtime_ns 相對掃描起點或前次快照是否落於 20ms Racy-Clean 視窗；需重算回傳 True。"""
     if (scan_start_ns - cur_mtime_ns) < _RACY_CLEAN_WINDOW_NS:
         return True
     if prev_snap_updated_ns > 0 and cur_mtime_ns >= (prev_snap_updated_ns - _RACY_CLEAN_WINDOW_NS):
@@ -171,7 +248,7 @@ def _is_racy_clean_candidate(
 
 
 class SpaceScanner:
-    """Two-stage incremental scanner, surgical dirty-path patcher, and multi-consumer cursor engine."""
+    """SQLite WAL 增量掃描、局部修補與多消費者游標引擎。建表就緒，以 _scan_lock 串行化寫掃並以 _inflight_lock 釘選飛行世代。"""
 
     def __init__(
         self,
@@ -180,6 +257,7 @@ class SpaceScanner:
         *,
         profiler: Optional[Profiler] = None,
     ) -> None:
+        """驗 SpaceRegistry 型別、呼叫 spc_ensure_space_tables 建表並初始化雙鎖；型別不符拋 ValueError。"""
         if not isinstance(registry, SpaceRegistry):
             raise ValueError(f"SpaceScanner requires SpaceRegistry, got {registry!r}")
         spc_ensure_space_tables(db)
@@ -191,6 +269,7 @@ class SpaceScanner:
         self._inflight_from_gens: dict[str, list[int]] = {}
 
     def _prune_consumed_change_logs(self, tx: WriteTransaction, target_key: str) -> None:
+        """於 tx 取最小 acked_gen 與 _inflight_lock 釘選下界 cutoff，刪 gen<=cutoff 日誌並推進 pruned_gen。"""
         min_row = tx.query_one(
             "SELECT MIN(acked_gen) FROM consumer_cursors WHERE target_key = ?",
             (target_key,),
@@ -227,6 +306,7 @@ class SpaceScanner:
         view: SpcCapturedRegistryView,
         cancel_token: Optional[CancellationToken],
     ) -> SpaceDiffBatch:
+        """呼叫 _commit_snapshot_delta_once 提交，若基底世代過期(None)則回退 _scan_locked 重掃；回傳 SpaceDiffBatch。"""
         with self._profiler.scope_relative("Commit"):
             batch = self._commit_snapshot_delta_once(
                 resolved_id=resolved_id,
@@ -259,6 +339,7 @@ class SpaceScanner:
         is_full_scan: bool,
         cancel_token: Optional[CancellationToken],
     ) -> Optional[SpaceDiffBatch]:
+        """算差集與 Merkle Root，無變僅刷 stat，有變於寫交易驗基底未漂移、按 max(base, gen_floor)+1 寫表裁日誌；過期回傳 None。"""
         added_rels = sorted(rel for rel in next_files if rel not in prev_files)
         deleted_rels = sorted(rel for rel in prev_files if rel not in next_files)
         modified_rels = sorted(
@@ -424,6 +505,7 @@ class SpaceScanner:
         )
 
     def status(self, space_id: SpaceId | str) -> SpaceStatusSnapshot:
+        """擷取註冊表視圖與 read_snapshot 讀元資料及排序游標；回傳 SpaceStatusSnapshot，未知空間拋 YscbError(SPACE_NOT_FOUND)。"""
         view = spc_capture_registry_view(self._registry)
         spec = view.get_space(space_id)
         resolved_id = spec.space_id
@@ -464,6 +546,7 @@ class SpaceScanner:
         force: bool = False,
         cancel_token: Optional[CancellationToken] = None,
     ) -> SpaceDiffBatch:
+        """驗 force 與取消後持 _scan_lock 委派 _scan_locked 增量或強制全掃；回傳 SpaceDiffBatch，取消或未知空間拋錯。"""
         require_pure_bool(force, "force")
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
@@ -479,6 +562,7 @@ class SpaceScanner:
         cancel_token: Optional[CancellationToken],
         view: Optional[SpcCapturedRegistryView] = None,
     ) -> SpaceDiffBatch:
+        """須持 _scan_lock；讀快照走訪檔案，非 force、stat 未變且非 Racy-Clean 重用雜湊，餘重算（略 OSError／連結）後提交；回傳 SpaceDiffBatch。"""
         active_view = view if view is not None else spc_capture_registry_view(self._registry)
         spec = active_view.get_space(space_id)
         resolved_id = spec.space_id
@@ -568,6 +652,7 @@ class SpaceScanner:
         *,
         cancel_token: Optional[CancellationToken] = None,
     ) -> tuple[SpaceDiffBatch, ...]:
+        """驗取消與 dirty_paths 元素為 HostPath（空回傳 ()），持 _scan_lock 委派修補；回傳變更批次 tuple，型別錯誤拋 ValueError。"""
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
         if not dirty_paths:
@@ -586,6 +671,7 @@ class SpaceScanner:
         *,
         cancel_token: Optional[CancellationToken],
     ) -> tuple[SpaceDiffBatch, ...]:
+        """須持 _scan_lock；watch 空間遇無快照／組態變／目錄／多入口／compose／新檔回退全掃，單入口既有常規檔局部 lstat 算雜湊提交；回傳變更 tuple。"""
         view = spc_capture_registry_view(self._registry)
         patch_start_ns = time.time_ns()
         with self._db.read_snapshot() as snap:
@@ -716,7 +802,7 @@ class SpaceScanner:
                         stat_refreshed.append(rel_s)
                 next_files[rel_s] = _SpcStoredFile(
                     rel_path=rel_s,
-                    abs_path=raw_d,
+                    abs_path=actual_abs,
                     size_bytes=cur_sz,
                     mtime_ns=cur_mt,
                     content_hash=c_hash,
@@ -749,6 +835,7 @@ class SpaceScanner:
         return tuple(batches)
 
     def diff(self, space_id: SpaceId | str, consumer_id: str) -> SpaceDiffBatch:
+        """驗非空白純 str consumer_id 後委派 _diff_validated 無鎖讀取未確認差異；回傳 SpaceDiffBatch，空白 ID 或未知空間拋錯。"""
         require_pure_str(consumer_id, "consumer_id")
         clean_cid = consumer_id.strip()
         if not clean_cid:
@@ -757,6 +844,7 @@ class SpaceScanner:
             return self._diff_validated(space_id, clean_cid)
 
     def _diff_validated(self, space_id: SpaceId | str, clean_cid: str) -> SpaceDiffBatch:
+        """於 read_snapshot 讀快照與游標：首次消費、組態雜湊變更或 acked_gen 已被裁剪時退回全量 added 快照，否則折疊 space_change_log 回傳增量 SpaceDiffBatch。"""
         view = spc_capture_registry_view(self._registry)
         spec = view.get_space(space_id)
         resolved_id = spec.space_id
@@ -846,6 +934,7 @@ class SpaceScanner:
         )
 
     def ack_cursor(self, space_id: SpaceId | str, consumer_id: str, batch: SpaceDiffBatch) -> bool:
+        """驗非空白純 str consumer_id 與 SpaceDiffBatch 實例後委派 _ack_cursor_validated 推進游標；回傳是否更新 bool，參數非法拋 ValueError。"""
         require_pure_str(consumer_id, "consumer_id")
         clean_cid = consumer_id.strip()
         if not clean_cid:
@@ -856,6 +945,7 @@ class SpaceScanner:
             return self._ack_cursor_validated(space_id, clean_cid, batch)
 
     def _ack_cursor_validated(self, space_id: SpaceId | str, clean_cid: str, batch: SpaceDiffBatch) -> bool:
+        """核對空間一致後先於唯讀快照快篩、再於 write_transaction 雙重檢驗世代區間與 Merkle/config 雜湊未漂移，UPSERT 游標並順帶裁剪已消費日誌；過期或冪等重複回傳 False。"""
         spec = self._registry.get_space(space_id)
         resolved_id = spec.space_id
         if batch.space_id != resolved_id:
@@ -875,27 +965,15 @@ class SpaceScanner:
                 "FROM consumer_cursors WHERE consumer_id = ? AND target_key = ?",
                 (clean_cid, target_key),
             )
-        if (
-            not snap_meta.exists
-            or target_gen <= snap_floor
-            or target_gen > snap_meta.generation
-            or (
-                target_gen == snap_meta.generation
-                and (batch.config_hash != snap_meta.config_hash or batch.merkle_root != snap_meta.merkle_root)
-            )
+        if not snap_meta.exists or not _is_cursor_ack_eligible(
+            snap_gen=snap_meta.generation,
+            snap_cfg=snap_meta.config_hash,
+            snap_merkle=snap_meta.merkle_root,
+            floor_gen=snap_floor,
+            cur_row=cur_row,
+            batch=batch,
         ):
             return False
-        raw_acked = _col_int(cur_row, 0) if cur_row is not None else 0
-        eff_acked = raw_acked if (cur_row is not None and raw_acked > snap_floor) else 0
-        if from_gen_val > eff_acked:
-            return False
-        if cur_row is not None:
-            cur_cfg = _col_str(cur_row, 1)
-            cur_merkle = _col_str(cur_row, 2)
-            if raw_acked == target_gen and cur_cfg == batch.config_hash and cur_merkle == batch.merkle_root:
-                return False
-            if raw_acked > target_gen:
-                return False
 
         now_ns = time.time_ns()
         with self._db.write_transaction() as tx:
@@ -903,34 +981,23 @@ class SpaceScanner:
                 "SELECT generation, config_hash, merkle_root FROM space_snapshots WHERE target_key = ?",
                 (target_key,),
             )
-            tx_floor = _read_gen_floor(tx, target_key)
             if tx_snap_row is None:
                 return False
-            tx_gen = _col_int(tx_snap_row, 0)
-            tx_cfg = _col_str(tx_snap_row, 1)
-            tx_merkle = _col_str(tx_snap_row, 2)
-            if (
-                target_gen <= tx_floor
-                or target_gen > tx_gen
-                or (target_gen == tx_gen and (batch.config_hash != tx_cfg or batch.merkle_root != tx_merkle))
-            ):
-                return False
+            tx_floor = _read_gen_floor(tx, target_key)
             recheck = tx.query_one(
                 "SELECT acked_gen, config_hash, merkle_root "
                 "FROM consumer_cursors WHERE consumer_id = ? AND target_key = ?",
                 (clean_cid, target_key),
             )
-            tx_raw_acked = _col_int(recheck, 0) if recheck is not None else 0
-            tx_eff_acked = tx_raw_acked if (recheck is not None and tx_raw_acked > tx_floor) else 0
-            if from_gen_val > tx_eff_acked:
+            if not _is_cursor_ack_eligible(
+                snap_gen=_col_int(tx_snap_row, 0),
+                snap_cfg=_col_str(tx_snap_row, 1),
+                snap_merkle=_col_str(tx_snap_row, 2),
+                floor_gen=tx_floor,
+                cur_row=recheck,
+                batch=batch,
+            ):
                 return False
-            if recheck is not None:
-                rc_cfg = _col_str(recheck, 1)
-                rc_merkle = _col_str(recheck, 2)
-                if tx_raw_acked == target_gen and rc_cfg == batch.config_hash and rc_merkle == batch.merkle_root:
-                    return False
-                if tx_raw_acked > target_gen:
-                    return False
 
             tx.execute(
                 """
@@ -950,9 +1017,11 @@ class SpaceScanner:
 
     @contextmanager
     def consume_diff(self, space_id: SpaceId | str, consumer_id: str) -> Iterator[SpaceDiffBatch]:
+        """上下文管理器：於 _inflight_lock 釘選飛行世代防止並發裁剪日誌，讀取 diff 產出予區塊處理，區塊無例外退出後自動 ack_cursor 並於 finally 解除釘選。"""
         resolved_key = str(self._registry.get_space(space_id).space_id)
         with self._inflight_lock:
             pre_pin = self._inflight_from_gens.setdefault(resolved_key, [])
+            # Why: consume_diff 讀取快照前先以 0 預釘選下界，阻擋並發寫入提前裁掉即將讀取之變更日誌
             pre_pin.append(0)
         batch: Optional[SpaceDiffBatch] = None
         pinned_val = 0
@@ -983,10 +1052,21 @@ class SpaceScanner:
         *,
         consumer_id: Optional[str] = None,
     ) -> int:
+        """按選填 space_id 與 consumer_id 清理游標或整組空間快照／檔案／日誌表，清除空間時同步墊高 gen_floor 與 pruned_gen 防未來世代號倒退；回傳刪除總列數 int。"""
         target_key: Optional[str] = None
+        unregistered_err: Optional[YscbError] = None
         if space_id is not None:
-            resolved_id = self._registry.get_space(space_id).space_id
-            target_key = str(resolved_id)
+            try:
+                resolved_id = self._registry.get_space(space_id).space_id
+                target_key = str(resolved_id)
+            except YscbError as exc:
+                if exc.detail.code != ErrorCode.SPACE_NOT_FOUND:
+                    raise
+                norm_sid = space_id if isinstance(space_id, SpaceId) else spc_normalize_space_id(space_id)
+                if norm_sid is None or norm_sid.owner == "":
+                    raise
+                target_key = str(norm_sid)
+                unregistered_err = exc
 
         clean_cid: Optional[str] = None
         if consumer_id is not None:
@@ -997,6 +1077,15 @@ class SpaceScanner:
 
         with self._scan_lock:
             with self._db.write_transaction() as tx:
+                if unregistered_err is not None and target_key is not None:
+                    has_residual = (
+                        tx.query_one("SELECT 1 FROM space_snapshots WHERE target_key = ? LIMIT 1", (target_key,)) is not None
+                        or tx.query_one("SELECT 1 FROM space_files WHERE target_key = ? LIMIT 1", (target_key,)) is not None
+                        or tx.query_one("SELECT 1 FROM space_change_log WHERE target_key = ? LIMIT 1", (target_key,)) is not None
+                        or tx.query_one("SELECT 1 FROM consumer_cursors WHERE target_key = ? LIMIT 1", (target_key,)) is not None
+                    )
+                    if not has_residual:
+                        raise unregistered_err
                 if clean_cid is not None and target_key is not None:
                     return tx.execute(
                         "DELETE FROM consumer_cursors WHERE consumer_id = ? AND target_key = ?",
@@ -1010,29 +1099,13 @@ class SpaceScanner:
                         (target_key,),
                     )
                     snap_gen = _col_int(snap_row, 0) if snap_row is not None else 0
-                    new_floor = max(_read_gen_floor(tx, target_key), _read_pruned_gen(tx, target_key), snap_gen)
-                    if new_floor > 0:
-                        tx.set_watermark(_gen_floor_watermark_key(target_key), str(new_floor))
-                        tx.set_watermark(_pruned_gen_watermark_key(target_key), str(new_floor))
-                    removed = tx.execute("DELETE FROM consumer_cursors WHERE target_key = ?", (target_key,))
-                    removed += tx.execute("DELETE FROM space_change_log WHERE target_key = ?", (target_key,))
-                    removed += tx.execute("DELETE FROM space_files WHERE target_key = ?", (target_key,))
-                    removed += tx.execute("DELETE FROM space_snapshots WHERE target_key = ?", (target_key,))
-                    if removed > 0:
-                        tx.mark_generation_bumped()
-                    return removed
-                all_snaps = tx.query_all("SELECT target_key, generation FROM space_snapshots")
-                for s_row in all_snaps:
-                    tk = _col_str(s_row, 0)
-                    sg = _col_int(s_row, 1)
-                    nf = max(_read_gen_floor(tx, tk), _read_pruned_gen(tx, tk), sg)
-                    if nf > 0:
-                        tx.set_watermark(_gen_floor_watermark_key(tk), str(nf))
-                        tx.set_watermark(_pruned_gen_watermark_key(tk), str(nf))
-                removed_all = tx.execute("DELETE FROM consumer_cursors")
-                removed_all += tx.execute("DELETE FROM space_change_log")
-                removed_all += tx.execute("DELETE FROM space_files")
-                removed_all += tx.execute("DELETE FROM space_snapshots")
-                if removed_all > 0:
-                    tx.mark_generation_bumped()
-                return removed_all
+                    return _raise_floor_and_delete_space_tables_tx(
+                        tx,
+                        ((target_key, snap_gen),),
+                        single_target_key=target_key,
+                    )
+                all_snaps = [
+                    (_col_str(s_row, 0), _col_int(s_row, 1))
+                    for s_row in tx.query_all("SELECT target_key, generation FROM space_snapshots")
+                ]
+                return _raise_floor_and_delete_space_tables_tx(tx, all_snaps, single_target_key=None)

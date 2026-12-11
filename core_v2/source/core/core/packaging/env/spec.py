@@ -1,4 +1,7 @@
-"""Immutable virtual environment specifications, metadata codecs, quick health checks, and tree cleanup helpers."""
+"""職責：環境規格值物件、PEP503/440雜湊、元數據讀寫與防連結刪樹。
+信任：相依字串與JSON視為不可信，禁穿越與封存後綴。
+不變量：值物件凍結不可變，元數據原子落盤，刪樹禁穿透連結。
+"""
 
 from __future__ import annotations
 
@@ -61,7 +64,7 @@ _FORBIDDEN_ARCHIVE_SUFFIXES: Final[tuple[str, ...]] = (
 
 
 def env_validate_group_name(group: str) -> str:
-    """Validate an environment group identifier rejecting traversal and hidden dot prefixes."""
+    """入group->驗英數底線連字號->回str或拋錯"""
     validated = validate_relative_segment(group, label="venv group")
     if _ENV_GROUP_NAME_RE.fullmatch(validated) is None:
         raise ValueError(f"Environment group must match ^[A-Za-z0-9_-]+$: {group!r}")
@@ -69,6 +72,7 @@ def env_validate_group_name(group: str) -> str:
 
 
 def _normalize_pep503_token(raw_token: str, *, label: str) -> str:
+    """入token->小寫折疊驗PEP503->回str或拋錯"""
     require_pure_str(raw_token, label, non_empty=True)
     collapsed = _PEP503_SEP_RE.sub("-", raw_token.strip()).lower()
     if _PEP503_NAME_RE.fullmatch(collapsed) is None:
@@ -76,11 +80,12 @@ def _normalize_pep503_token(raw_token: str, *, label: str) -> str:
     return collapsed
 
 
-def _normalize_pip_package_key(raw_key: str) -> str:
+def _parse_pip_package_and_extras(raw_key: str) -> tuple[str, frozenset[str]]:
+    """入鍵->拆解正規化套件與extras->回元組或拋錯"""
     require_pure_str(raw_key, "pip package name", non_empty=True)
     cleaned = raw_key.strip()
     if "[" not in cleaned and "]" not in cleaned:
-        return _normalize_pep503_token(cleaned, label="pip package name")
+        return (_normalize_pep503_token(cleaned, label="pip package name"), frozenset())
     if not cleaned.endswith("]") or cleaned.count("[") != 1 or cleaned.count("]") != 1:
         raise ValueError(f"Malformed extras in pip package name: {raw_key!r}")
     base_part, extras_part = cleaned[:-1].split("[", 1)
@@ -88,11 +93,12 @@ def _normalize_pip_package_key(raw_key: str) -> str:
     raw_extras = [item.strip() for item in extras_part.split(",")]
     if not raw_extras or any(not item for item in raw_extras):
         raise ValueError(f"Empty extra identifier in pip package name: {raw_key!r}")
-    norm_extras = sorted({_normalize_pep503_token(item, label="pip package extra") for item in raw_extras})
-    return f"{norm_base}[{','.join(norm_extras)}]"
+    norm_extras = frozenset(_normalize_pep503_token(item, label="pip package extra") for item in raw_extras)
+    return (norm_base, norm_extras)
 
 
 def _parse_pip_constraint_clauses(raw_constraint: str) -> tuple[str, ...]:
+    """入約束->禁控制字元排序PEP440->回元組或拋錯"""
     require_pure_str(raw_constraint, "pip version constraint")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_constraint):
         raise ValueError(f"Control characters forbidden in pip version constraint: {raw_constraint!r}")
@@ -114,6 +120,7 @@ def _parse_pip_constraint_clauses(raw_constraint: str) -> tuple[str, ...]:
 
 
 def _validate_pip_spec_entry(raw_entry: str) -> str:
+    """入規格->禁旗標特殊字元與封存後綴->回str或拋錯"""
     require_pure_str(raw_entry, "EnvSpec.pip_specs entry", non_empty=True)
     cleaned = raw_entry.strip()
     if (
@@ -125,17 +132,18 @@ def _validate_pip_spec_entry(raw_entry: str) -> str:
         )
     ):
         raise ValueError(f"Invalid canonical pip requirement entry: {raw_entry!r}")
+    # Why: 禁本機封存路徑，確保雜湊由套件約束唯一決定
     if cleaned.lower().endswith(_FORBIDDEN_ARCHIVE_SUFFIXES):
         raise ValueError(f"Archive path or wheel filename forbidden in EnvSpec.pip_specs: {raw_entry!r}")
     op_match = _PIP_SPEC_OP_SEARCH_RE.search(cleaned)
     if op_match is None:
-        _normalize_pip_package_key(cleaned)
+        _parse_pip_package_and_extras(cleaned)
     else:
         pkg_part = cleaned[: op_match.start()]
         ver_part = cleaned[op_match.start() :]
         if not pkg_part:
             raise ValueError(f"Missing package name in EnvSpec.pip_specs entry: {raw_entry!r}")
-        _normalize_pip_package_key(pkg_part)
+        _parse_pip_package_and_extras(pkg_part)
         parsed_clauses = _parse_pip_constraint_clauses(ver_part)
         if not parsed_clauses:
             raise ValueError(f"Non-canonical wildcard constraint in EnvSpec.pip_specs entry: {raw_entry!r}")
@@ -144,7 +152,7 @@ def _validate_pip_spec_entry(raw_entry: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class EnvSpec:
-    """不可變 Tier 1 虛擬環境規格描述。"""
+    """不可變環境規格；凍結驗群組、標籤、pip_specs與EnvHash。"""
 
     group: str
     py_tag: str
@@ -153,6 +161,7 @@ class EnvSpec:
     env_hash: EnvHash
 
     def __post_init__(self) -> None:
+        """入欄位->驗群組標籤EnvHash與規格->回None或拋錯"""
         env_validate_group_name(self.group)
         validate_relative_segment(self.py_tag, label="EnvSpec.py_tag")
         require_pure_str(self.platform_tag, "EnvSpec.platform_tag", non_empty=True)
@@ -164,12 +173,13 @@ class EnvSpec:
 
     @property
     def dirname(self) -> str:
+        """入self->拼接群組、py_tag與短雜湊->回str"""
         return f"{self.group}_{self.py_tag}_{self.env_hash.short(16)}"
 
 
 @dataclass(frozen=True, slots=True)
 class EnvMetadata:
-    """落盤於 <env_dir>/.yscb_env_meta.json 之完成標記與審計元數據。"""
+    """不可變環境元數據；凍結驗規格、非負時間戳與純布林。"""
 
     group: str
     env_hash: EnvHash
@@ -181,6 +191,7 @@ class EnvMetadata:
     complete: bool = True
 
     def __post_init__(self) -> None:
+        """入欄位->驗規格與非負有限秒數->回None或拋錯"""
         env_validate_group_name(self.group)
         if not isinstance(self.env_hash, EnvHash):
             raise ValueError(f"EnvMetadata.env_hash must be EnvHash, got {self.env_hash!r}")
@@ -201,6 +212,7 @@ class EnvMetadata:
 
 @dataclass(frozen=True, slots=True)
 class EnvBuildResult:
+    """不可變建置結果；凍結驗EnvSpec、雙HostPath與非負耗時。"""
     spec: EnvSpec
     env_dir: HostPath
     python_exe: HostPath
@@ -208,6 +220,7 @@ class EnvBuildResult:
     duration_ms: int
 
     def __post_init__(self) -> None:
+        """入欄位->驗spec、雙路徑與耗時->回None或拋錯"""
         if not isinstance(self.spec, EnvSpec):
             raise ValueError(f"EnvBuildResult.spec must be EnvSpec, got {self.spec!r}")
         if not isinstance(self.env_dir, HostPath):
@@ -220,6 +233,7 @@ class EnvBuildResult:
 
 @dataclass(frozen=True, slots=True)
 class EnvHealthReport:
+    """不可變健康報告；凍結驗HostPath、布林與issues元組。"""
     spec: Optional[EnvSpec]
     env_dir: HostPath
     quick_ok: bool
@@ -227,6 +241,7 @@ class EnvHealthReport:
     issues: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        """入欄位->驗路徑與布林並凍結issues->回None或拋錯"""
         if self.spec is not None and not isinstance(self.spec, EnvSpec):
             raise ValueError(f"EnvHealthReport.spec must be EnvSpec or None, got {self.spec!r}")
         if not isinstance(self.env_dir, HostPath):
@@ -240,12 +255,13 @@ class EnvHealthReport:
 
 @dataclass(frozen=True, slots=True)
 class EnvGcPolicy:
-    """回滾友善孤兒環境回收策略（與 SnapshotVault 7 天視窗對齊，退化為即時回收僅需設為 0）。"""
+    """不可變回收策略；凍結保證非負有限寬限天數與保留數。"""
 
     grace_days: float = 7.0
     keep_inactive_per_group: int = 1
 
     def __post_init__(self) -> None:
+        """入欄位->驗非負有限天數與保留數->回None或拋錯"""
         f_grace = safe_real_to_float(self.grace_days, label="EnvGcPolicy.grace_days")
         if not math.isfinite(f_grace) or f_grace < 0.0:
             raise ValueError(f"EnvGcPolicy.grace_days must be finite and >= 0, got {self.grace_days!r}")
@@ -255,12 +271,14 @@ class EnvGcPolicy:
 
 @dataclass(frozen=True, slots=True)
 class EnvGcResult:
+    """不可變回收統計；將四組目錄轉凍結HostPath元組。"""
     removed_dirs: tuple[HostPath, ...] = ()
     skipped_locked_dirs: tuple[HostPath, ...] = ()
     retained_rollback_dirs: tuple[HostPath, ...] = ()
     cleaned_staging_dirs: tuple[HostPath, ...] = ()
 
     def __post_init__(self) -> None:
+        """入四組序列->轉凍結HostPath元組->回None或拋錯"""
         object.__setattr__(
             self,
             "removed_dirs",
@@ -284,20 +302,24 @@ class EnvGcResult:
 
 
 def env_compute_spec_from_deps(group: str, pip_dependencies: Mapping[str, str]) -> EnvSpec:
-    """Compute a deterministic content-addressed EnvSpec from a group name and pip requirement map."""
+    """入group與映射->合併約束算雜湊->回EnvSpec或拋錯"""
     clean_group = env_validate_group_name(group)
     if not isinstance(pip_dependencies, Mapping) or not pip_dependencies:
         raise ValueError("pip_dependencies must be a non-empty Mapping[str, str].")
     clauses_by_pkg: dict[str, set[str]] = {}
+    extras_by_pkg: dict[str, set[str]] = {}
     for raw_pkg, raw_ver in pip_dependencies.items():
-        norm_pkg = _normalize_pip_package_key(raw_pkg)
+        norm_base, extras = _parse_pip_package_and_extras(raw_pkg)
         clauses = _parse_pip_constraint_clauses(raw_ver)
-        bucket = clauses_by_pkg.setdefault(norm_pkg, set())
-        bucket.update(clauses)
-    canonical_specs = tuple(
-        f"{pkg}{','.join(sorted(clauses_by_pkg[pkg]))}" if clauses_by_pkg[pkg] else pkg
-        for pkg in sorted(clauses_by_pkg)
-    )
+        clauses_by_pkg.setdefault(norm_base, set()).update(clauses)
+        extras_by_pkg.setdefault(norm_base, set()).update(extras)
+    canonical_list: list[str] = []
+    for base_pkg in sorted(clauses_by_pkg):
+        ext_set = extras_by_pkg[base_pkg]
+        pkg_head = f"{base_pkg}[{','.join(sorted(ext_set))}]" if ext_set else base_pkg
+        cls_set = clauses_by_pkg[base_pkg]
+        canonical_list.append(f"{pkg_head}{','.join(sorted(cls_set))}" if cls_set else pkg_head)
+    canonical_specs = tuple(canonical_list)
     py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
     machine_lower = platform.machine().lower()
     platform_tag = f"{sys.platform}_{machine_lower}"
@@ -319,11 +341,12 @@ def env_compute_spec_from_deps(group: str, pip_dependencies: Mapping[str, str]) 
 
 
 def env_resolve_manifest_specs(manifests: Sequence[ModuleManifest]) -> Mapping[ModuleId, EnvSpec]:
-    """Co-locate Tier 1 manifests sharing a venv_group into deterministic shared EnvSpec instances."""
+    """入manifests->驗無重ID共置合併->回唯讀映射或拋錯"""
     manifest_tup = require_typed_tuple(manifests, ModuleManifest, "manifests")
     seen_ids: set[ModuleId] = set()
     members_by_group: dict[str, list[ModuleId]] = {}
     clauses_by_group: dict[str, dict[str, set[str]]] = {}
+    extras_by_group: dict[str, dict[str, set[str]]] = {}
     for manifest in manifest_tup:
         if manifest.id in seen_ids:
             raise ValueError(f"Duplicate ModuleManifest id in resolve_group_specs: {manifest.id}")
@@ -332,20 +355,25 @@ def env_resolve_manifest_specs(manifests: Sequence[ModuleManifest]) -> Mapping[M
             continue
         if not isinstance(manifest.pip_dependencies, Mapping) or not manifest.pip_dependencies:
             continue
-        raw_group = manifest.venv_group if manifest.venv_group else manifest.id.value
+        raw_group = manifest.venv_group if manifest.venv_group is not None else f"mod_{manifest.id.value}"
         clean_group = env_validate_group_name(raw_group)
         members_by_group.setdefault(clean_group, []).append(manifest.id)
         pkg_map = clauses_by_group.setdefault(clean_group, {})
+        ext_map = extras_by_group.setdefault(clean_group, {})
         for raw_pkg, raw_ver in manifest.pip_dependencies.items():
-            norm_pkg = _normalize_pip_package_key(raw_pkg)
+            norm_base, extras = _parse_pip_package_and_extras(raw_pkg)
             clauses = _parse_pip_constraint_clauses(raw_ver)
-            pkg_map.setdefault(norm_pkg, set()).update(clauses)
+            pkg_map.setdefault(norm_base, set()).update(clauses)
+            ext_map.setdefault(norm_base, set()).update(extras)
     resolved: dict[ModuleId, EnvSpec] = {}
     for clean_group, mod_ids in members_by_group.items():
         pkg_map = clauses_by_group[clean_group]
+        ext_map = extras_by_group[clean_group]
         merged_deps = {
-            pkg: (",".join(sorted(clauses)) if clauses else "*")
-            for pkg, clauses in sorted(pkg_map.items())
+            (f"{base_pkg}[{','.join(sorted(ext_map[base_pkg]))}]" if ext_map[base_pkg] else base_pkg): (
+                ",".join(sorted(clauses)) if clauses else "*"
+            )
+            for base_pkg, clauses in sorted(pkg_map.items())
         }
         group_spec = env_compute_spec_from_deps(clean_group, merged_deps)
         for mod_id in mod_ids:
@@ -354,7 +382,7 @@ def env_resolve_manifest_specs(manifests: Sequence[ModuleManifest]) -> Mapping[M
 
 
 def env_read_metadata(env_dir: HostPath) -> Optional[EnvMetadata]:
-    """Read and validate <env_dir>/.yscb_env_meta.json, returning None if missing or malformed."""
+    """入env_dir->讀JSON驗原生型別->回EnvMetadata或None"""
     doc = read_json_dict(env_dir, _ENV_META_FILENAME)
     if doc is None:
         return None
@@ -394,7 +422,7 @@ def env_read_metadata(env_dir: HostPath) -> Optional[EnvMetadata]:
 
 
 def env_write_metadata(env_dir: HostPath, meta: EnvMetadata) -> None:
-    """Atomically persist EnvMetadata to <env_dir>/.yscb_env_meta.json."""
+    """入env_dir,meta->原子寫元數據JSON->回None或拋錯"""
     dest = resolve_contained_subpath(env_dir, _ENV_META_FILENAME)
     payload: JsonObject = {
         "group": meta.group,
@@ -410,6 +438,7 @@ def env_write_metadata(env_dir: HostPath, meta: EnvMetadata) -> None:
 
 
 def _pyvenv_cfg_disables_system_site(raw_cfg_bytes: bytes) -> bool:
+    """入位元組->驗關閉系統套件區->回bool"""
     text = raw_cfg_bytes.decode("utf-8", errors="replace")
     found = False
     for line in text.splitlines():
@@ -425,7 +454,7 @@ def _pyvenv_cfg_disables_system_site(raw_cfg_bytes: bytes) -> bool:
 
 
 def env_find_python_exe(env_dir: HostPath) -> Optional[HostPath]:
-    """Locate a valid, non-broken virtual environment Python interpreter path inside env_dir."""
+    """入env_dir->禁連結驗直譯器可執行->回HostPath或None"""
     raw_env = str(env_dir)
     if is_symlink_or_reparse(raw_env) or not os.path.isdir(raw_env):
         return None
@@ -449,7 +478,7 @@ def env_find_python_exe(env_dir: HostPath) -> Optional[HostPath]:
 
 
 def env_quick_probe_issues(env_dir: HostPath, spec: EnvSpec) -> tuple[str, ...]:
-    """Run O(1) structural and metadata verification on env_dir against spec."""
+    """入env_dir,spec->O(1)驗組態直譯器元數據->回問題元組"""
     raw_env = str(env_dir)
     if is_symlink_or_reparse(raw_env) or not os.path.isdir(raw_env):
         return ("Environment directory is missing or is a symbolic link.",)
@@ -485,6 +514,7 @@ def env_quick_probe_issues(env_dir: HostPath, spec: EnvSpec) -> tuple[str, ...]:
 
 
 def _ensure_dir_writable(raw_dir: str, *, clear_readonly: bool) -> None:
+    """入目錄與旗標->非連結目錄補讀寫權->回None"""
     if not clear_readonly or is_symlink_or_reparse(raw_dir):
         return
     try:
@@ -497,6 +527,7 @@ def _ensure_dir_writable(raw_dir: str, *, clear_readonly: bool) -> None:
 
 
 def _unlink_file_or_reparse_entry(raw_entry_path: str, *, clear_readonly_files: bool) -> None:
+    """入路徑與旗標->禁跟隨刪檔或重解析點->回None或拋錯"""
     if is_symlink_or_reparse(raw_entry_path):
         try:
             os.unlink(raw_entry_path)
@@ -505,6 +536,7 @@ def _unlink_file_or_reparse_entry(raw_entry_path: str, *, clear_readonly_files: 
             return
         except OSError:
             try:
+                # Why: Windows目錄連結與Junction須改用rmdir僅刪連結
                 os.rmdir(raw_entry_path)
             except FileNotFoundError:
                 return
@@ -521,7 +553,7 @@ def _unlink_file_or_reparse_entry(raw_entry_path: str, *, clear_readonly_files: 
 
 
 def env_robust_rmtree(target_dir: Path, *, clear_readonly_files: bool) -> None:
-    """Iteratively remove target_dir without following symlinks or NTFS reparse points."""
+    """入目錄與旗標->堆疊後序刪樹禁穿透連結->回None或拋錯"""
     raw_root = str(target_dir)
     if not os.path.lexists(raw_root):
         return

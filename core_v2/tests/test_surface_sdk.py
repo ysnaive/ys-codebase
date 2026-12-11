@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import _thread
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import inspect
 import json
 from pathlib import Path
+import os
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -34,7 +38,9 @@ from core.execution.runtime import (
 )
 from core.foundation import SECRET_FIELD_METADATA_KEY, SchemaExporter
 from core.metadata.contributes import compile_extension_points
+from core.surface.cli import extract_global_flags, resolve_cli_invocation
 from core.surface.bootstrap import (
+    WorkspaceKernelFactory,
     ClearDynamicSpaceInput,
     SetDynamicSpaceInput,
     SpaceAckCursorInput,
@@ -1824,7 +1830,7 @@ def _verify_wave12_sdk_extensions(tmp_root: Path) -> None:
             not blocked_t1.ok
             and blocked_t1.error is not None
             and blocked_t1.error.code == ErrorCode.WORKER_CRASHED
-            and ".yscb_unready_tier1_badt1" in blocked_t1.error.message,
+            and ".yscb_unready_tier1_mod_badt1" in blocked_t1.error.message,
             f"Unverified Tier 1 module must fail closed via unready Tier 1 sentinel: {blocked_t1}",
         )
 
@@ -2587,7 +2593,402 @@ def run_surface_sdk_suite(tmp_root: Path) -> None:
     _verify_taskgroup_parent_module_and_new_contracts(tmp_root)
     _verify_sdk_profiler_contracts(tmp_root)
     _verify_sdk_ergonomics_taskref_group_and_equivalence(tmp_root)
+    _verify_standalone_module_env_context_lifo(tmp_root)
+    _verify_bare_task_overload_and_concurrent_core_bind(tmp_root)
+    _verify_business_module_host_surface_reentry_guard(tmp_root)
     log("[SURFACE-SDK] Surface SDK verification suite PASSED")
 
 
+def _verify_standalone_module_env_context_lifo(tmp_root: Path) -> None:
+    ws_dir = tmp_root / "standalone_env_lifo_ws"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    ws_hp = HostPath(ws_dir)
+    close_order: list[str] = []
+    with ModuleEnv(ws_hp) as env:
+        check(env.module_id == ModuleId("standalone"), f"Expected standalone ModuleId, got {env.module_id}")
+        env.register_closer(lambda: close_order.append("first_registered"))
+        db = env.open_database(
+            "state",
+            migrations=(SchemaMigration(1, "init_items", ("CREATE TABLE items (k TEXT PRIMARY KEY)",)),),
+        )
+        with db.write_transaction() as tx:
+            tx.execute("INSERT INTO items (k) VALUES (?)", ("alpha",))
+        vault = env.open_blob_vault("blobs")
+        digest = vault.put_content_addressed(b"standalone-blob-payload")
+        check(vault.get_bytes(digest) == b"standalone-blob-payload")
+        env.register_closer(lambda: close_order.append("last_registered"))
+    check(close_order == ["last_registered", "first_registered"], f"Expected LIFO closer order, got {close_order}")
+    closed_raised = False
+    try:
+        with db.read_snapshot() as snap:
+            _ = snap.query_all("SELECT k FROM items")
+    except YscbError:
+        closed_raised = True
+    check(closed_raised, "Expected closed ModuleDatabase to reject query_all")
+
+    ws_ext_local = tmp_root / "sdk_local_ext_points_ws"
+    (ws_ext_local / "config" / "w12mod").mkdir(parents=True, exist_ok=True)
+    (ws_ext_local / "config" / "w12mod" / "contribute.json").write_text(
+        json.dumps({"items": [{"tag": "k1", "weight": 7}, {"tag": "k2", "weight": 9}]}),
+        encoding="utf-8",
+    )
+    with YscbClient.local(HostPath(ws_ext_local), _Wave12StorageAndMigrateModule()) as ext_client:
+        ext_out = ext_client.call("w12mod.query_state", output_type=_EchoOut)
+        check(
+            ext_out.ok and ext_out.value == _EchoOut(text="hello|5|2|w12mod:hello_key|cached|vault-ok"),
+            f"Expected YscbClient.local to aggregate 2 project-contributed items, got {ext_out}",
+        )
+
+
 __all__ = ("run_surface_sdk_suite",)
+
+
+
+def _verify_bare_task_overload_and_concurrent_core_bind(tmp_root: Path) -> None:
+    class _BareDecMod(Module):
+        id = "baredec"
+
+        @task
+        def ping(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "bare-ok"
+
+    ws_b = tmp_root / "sdk_bare_and_conc_ws"
+    (ws_b / ".yscb").mkdir(parents=True, exist_ok=True)
+    (ws_b / "yscb.config.json").write_text(
+        json.dumps({"yscb_root": ".yscb", "default_provider": "./releases", "installed_modules": {}}),
+        encoding="utf-8",
+    )
+    with YscbClient.local(HostPath(ws_b / ".yscb"), _BareDecMod()) as cli_bare:
+        b_res = cli_bare.call("baredec.ping")
+        check(b_res.ok and b_res.value == "bare-ok", f"Bare @task execution failed: {b_res}")
+
+    src_root = str(Path(__file__).resolve().parents[1] / "source" / "core")
+    sub_code = "\n".join(
+        (
+            "import sys, threading",
+            "from core.foundation import HostPath",
+            "from core.surface.sdk import Module, TaskContext, task",
+            "from core.surface.sdk.advanced import YscbClient",
+            "entered = threading.Event()",
+            "release = threading.Event()",
+            "class SlowMod(Module):",
+            "    id = 'slowmod'",
+            "    @task",
+            "    def hold(self, ctx: TaskContext) -> str:",
+            "        _ = (self, ctx)",
+            "        entered.set()",
+            "        release.wait(timeout=5.0)",
+            "        return 'released'",
+            "ws_root = HostPath(sys.argv[1])",
+            "with YscbClient.local(ws_root, SlowMod()) as cli:",
+            "    bg_ok = []",
+            "    th = threading.Thread(target=lambda: bg_ok.append(cli.call('slowmod.hold').value), daemon=True)",
+            "    th.start()",
+            "    if not entered.wait(timeout=5.0): raise RuntimeError('timeout')",
+            "    import core.surface.bootstrap  # late import while slowmod.hold is in-flight",
+            "    _ = core.surface.bootstrap",
+            "    st = cli.call('core.status', force_cold=True)",
+            "    release.set()",
+            "    th.join(timeout=5.0)",
+            "    if not (st.ok and bg_ok == ['released']): raise RuntimeError(f'{st} / {bg_ok}')",
+        )
+    )
+    cp = subprocess.run(
+        [sys.executable, "-B", "-W", "error::ResourceWarning", "-c", sub_code, str(ws_b / ".yscb")],
+        env={**os.environ, "PYTHONPATH": src_root, "YSCB_TEST_SANDBOX": "1"},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20.0,
+        check=False,
+    )
+    check(cp.returncode == 0, f"Late-import concurrent core.status race failed: rc={cp.returncode} err={cp.stderr!r}")
+
+
+
+def _verify_business_module_host_surface_reentry_guard(tmp_root: Path) -> None:
+    ws = HostPath(tmp_root / "sdk_reentry_guard_ws")
+    ws.path.mkdir(parents=True, exist_ok=True)
+
+    class _EscapeMod(Module):
+        id = "escapemod"
+
+        @task
+        def try_client(self, ctx: TaskContext) -> str:
+            _ = self
+            with sdk_adv.YscbClient(ctx.workspace_root) as rogue_cli:
+                _ = rogue_cli.call("core.status")
+            return "escaped"
+
+    class _ChildThreadEscapeMod(Module):
+        id = "childescape"
+
+        @task
+        def probe_pool(self, ctx: TaskContext) -> dict[str, bool]:
+            _ = self
+            client_blocked = False
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                try:
+                    _ = pool.submit(sdk_adv.YscbClient, ctx.workspace_root).result()
+                except YscbError as exc_c:
+                    client_blocked = exc_c.detail.code == ErrorCode.ACCESS_DENIED
+            raw_done = threading.Event()
+            raw_blocked = False
+
+            def _raw_try() -> None:
+                nonlocal raw_blocked
+                try:
+                    _ = sdk_adv.YscbClient(ctx.workspace_root)
+                except YscbError as exc_raw:
+                    raw_blocked = exc_raw.detail.code == ErrorCode.ACCESS_DENIED
+                finally:
+                    raw_done.set()
+
+            _ = _thread.start_new_thread(_raw_try, ())
+            _ = raw_done.wait(timeout=2.0)
+            return {"client_blocked": client_blocked and raw_blocked}
+
+    with sdk_adv.YscbClient.local(ws, _EscapeMod(), _ChildThreadEscapeMod()) as cli:
+        out = cli.call("escapemod.try_client")
+        check(
+            not out.ok and out.error is not None and out.error.code == ErrorCode.ACCESS_DENIED,
+            f"In-memory business module must be blocked from instantiating YscbClient: {out}",
+        )
+        pool_out = cli.call("childescape.probe_pool")
+        check(
+            pool_out.ok and pool_out.value == {"client_blocked": True},
+            f"Child thread inside business module must inherit host surface and import guards: {pool_out}",
+        )
+
+    # Verify >64 extract_global_flags calls do not evict raw argv from WeakKeyDictionary
+    builtin_idx = WorkspaceKernelFactory.builtin_cli_indices()
+    held_flags = [extract_global_flags(["fs", "ls", "--pattern", "--json", "core/workspace"]) for _ in range(80)]
+    first_resolved = resolve_cli_invocation(held_flags[0], builtin_idx)
+    check(
+        first_resolved.normalized_input.get("pattern") == "--json",
+        f"GlobalCliFlags WeakKeyDictionary lost raw argv after >64 allocations: {first_resolved}",
+    )
+
+    # Verify @task and InMemoryModule.add_task reject async coroutine handlers eagerly at declaration time
+    async_dec_caught = False
+    try:
+        async def _bad_async_task(_self: object, _ctx: TaskContext) -> str:
+            return "nope"
+
+        _ = task(_bad_async_task)
+    except ValueError:
+        async_dec_caught = True
+    check(async_dec_caught, "@task failed to reject async coroutine function at decoration time")
+
+    async_inmem_caught = False
+    try:
+        async def _bad_inmem_async(_ctx: TaskContext) -> str:
+            return "nope"
+
+        im_async = InMemoryModule("bad_async_mod")
+        _ = im_async.add_task("go", _bad_inmem_async)
+    except ValueError:
+        async_inmem_caught = True
+    check(async_inmem_caught, "InMemoryModule.add_task failed to reject async handler at registration time")
+
+    # Verify YscbClient.local supports cross-workspace ctx.call(..., target_workspace=...) cleanly
+    xws_caller = tmp_root / "sdk_xws_caller"
+    xws_target = tmp_root / "sdk_xws_target"
+    (xws_caller / ".yscb" / ".modules" / "core").mkdir(parents=True, exist_ok=True)
+    (xws_target / ".yscb" / ".modules" / "core").mkdir(parents=True, exist_ok=True)
+    (xws_caller / ".yscb" / ".modules" / "core" / "manifest.json").write_text(
+        json.dumps({"id": "core", "version": "2.0.0.0", "description": "Core"}),
+        encoding="utf-8",
+    )
+    (xws_target / ".yscb" / ".modules" / "core" / "manifest.json").write_text(
+        json.dumps({"id": "core", "version": "2.0.0.0", "description": "Core"}),
+        encoding="utf-8",
+    )
+    (xws_caller / "yscb.config.json").write_text(json.dumps({"yscb_root": ".yscb", "default_provider": "https://example.invalid/pkgs", "installed_modules": {}}), encoding="utf-8")
+    (xws_target / "yscb.config.json").write_text(json.dumps({"yscb_root": ".yscb", "default_provider": "https://example.invalid/pkgs", "installed_modules": {}}), encoding="utf-8")
+
+    class _CrossWsBridgeMod(Module):
+        id = "xwsbridge"
+
+        @task
+        def ping_remote(self, ctx: TaskContext) -> str:
+            _ = self
+            remote_out = ctx.call(
+                "core.space.list",
+                {},
+                target_workspace=HostPath(xws_target / ".yscb"),
+                routing_policy=ClientRoutingPolicy.FORCE_COLD,
+            )
+            if not remote_out.ok:
+                return f"err:{remote_out.error.code.value if remote_out.error else 'unknown'}"
+            return "remote_ok"
+
+    uninit_peer_dir = tmp_root / "sdk_uninit_peer_dir"
+    uninit_peer_dir.mkdir(parents=True, exist_ok=True)
+
+    class _UninitPeerCallerMod(Module):
+        id = "uninitbridge"
+
+        @task
+        def probe_uninit(self, ctx: TaskContext) -> str:
+            _ = self
+            res_u = ctx.call(
+                "core.status",
+                {},
+                target_workspace=HostPath(uninit_peer_dir),
+                routing_policy=ClientRoutingPolicy.FORCE_COLD,
+            )
+            return res_u.error.code.value if res_u.error is not None else "unexpected_ok"
+
+    with sdk_adv.YscbClient.local(HostPath(xws_caller / ".yscb"), _CrossWsBridgeMod(), _UninitPeerCallerMod()) as xws_cli:
+        xws_res = xws_cli.call("xwsbridge.ping_remote", force_cold=True)
+        check(
+            xws_res.ok and xws_res.value == "remote_ok",
+            f"YscbClient.local cross-workspace ctx.call failed: {xws_res}",
+        )
+        uninit_res = xws_cli.call("uninitbridge.probe_uninit", force_cold=True)
+        check(
+            uninit_res.ok
+            and uninit_res.value == ErrorCode.ACCESS_DENIED.value
+            and not (uninit_peer_dir / ".cache").exists(),
+            f"Cross-workspace SDK call to uninitialized dir must fail with ACCESS_DENIED without creating .cache: {uninit_res}",
+        )
+
+    imm_flags = extract_global_flags(["fs", "ls", "--pattern", "--json", "core/workspace"])
+    hash_before = hash(imm_flags)
+    _ = resolve_cli_invocation(imm_flags, WorkspaceKernelFactory.builtin_cli_indices())
+    check(hash(imm_flags) == hash_before, "GlobalCliFlags hash must remain immutable across resolve_cli_invocation")
+
+    # Verify InMemoryModule tasks cannot import forbidden host control-plane packages
+    mem_imp_sub_code = "\n".join(
+        (
+            "import sys",
+            "from core.foundation import HostPath",
+            "from core.surface.sdk import Module, TaskContext, task",
+            "from core.surface.sdk.advanced import YscbClient",
+            "class MemHostImpProbe(Module):",
+            "    id = 'memimpprobe'",
+            "    @task",
+            "    def try_forbidden_imp(self, ctx: TaskContext) -> bool:",
+            "        _ = (self, ctx)",
+            "        try:",
+            "            import core.surface.bootstrap",
+            "            _ = core.surface.bootstrap",
+            "            return False",
+            "        except ImportError:",
+            "            pass",
+            "        try:",
+            "            exec('import _frozen_importlib', {})",
+            "            return False",
+            "        except ImportError:",
+            "            return True",
+            "with YscbClient.local(HostPath(sys.argv[1]), MemHostImpProbe()) as cli:",
+            "    out = cli.call('memimpprobe.try_forbidden_imp', force_cold=True)",
+            "    if not (out.ok and out.value is True): raise RuntimeError(str(out))",
+        )
+    )
+    cp_mem_imp = subprocess.run(
+        [sys.executable, "-B", "-W", "error::ResourceWarning", "-c", mem_imp_sub_code, str(xws_caller / ".yscb")],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "source" / "core"), "YSCB_TEST_SANDBOX": "1"},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20.0,
+        check=False,
+    )
+    check(cp_mem_imp.returncode == 0, f"InMemoryModule forbidden host import guard failed: {cp_mem_imp.returncode} {cp_mem_imp.stderr!r}")
+
+    # Verify YscbClient co-located Tier-1 group merges PEP 503 base + extras and shares deterministic unready group sentinel
+    t1_grp_ws = tmp_root / "sdk_t1_colocated_ws"
+    t1_grp_yscb = t1_grp_ws / ".yscb"
+    (t1_grp_yscb / ".modules" / "grp_a").mkdir(parents=True, exist_ok=True)
+    (t1_grp_yscb / ".modules" / "grp_b").mkdir(parents=True, exist_ok=True)
+    (t1_grp_ws / "yscb.config.json").write_text(
+        json.dumps(
+            {
+                "yscb_root": ".yscb",
+                "default_provider": "https://example.invalid",
+                "installed_modules": {
+                    "grp_a": {"version": "1.0.0.0", "installed_at": "2026-12-03T00:00:00Z", "provider": "local"},
+                    "grp_b": {"version": "1.0.0.0", "installed_at": "2026-12-03T00:00:00Z", "provider": "local"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (t1_grp_yscb / ".modules" / "grp_a" / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "id": "grp_a",
+                "version": "1.0.0.0",
+                "description": "a",
+                "venv_group": "shared_sdk_grp",
+                "pip_dependencies": {"demo_pkg": ">=1.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (t1_grp_yscb / ".modules" / "grp_b" / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "id": "grp_b",
+                "version": "1.0.0.0",
+                "description": "b",
+                "venv_group": "shared_sdk_grp",
+                "pip_dependencies": {"demo-pkg[cli,http]": "<2.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    for g_mod in ("grp_a", "grp_b"):
+        (t1_grp_yscb / ".modules" / g_mod / "module_entry.py").write_text(
+            f"from core.surface.sdk import Module\nclass M(Module):\n    id = {g_mod!r}\n",
+            encoding="utf-8",
+        )
+    # Opening YscbClient and WorkspaceKernel with unbuilt shared venv_group must succeed without conflicting venv_python
+    with sdk_adv.YscbClient.local(HostPath(t1_grp_yscb)) as t1_unready_cli:
+        st_unready = t1_unready_cli.call("core.status", force_cold=True)
+        check(st_unready.ok, f"Co-located unbuilt Tier-1 group failed core.status in YscbClient: {st_unready}")
+
+    # Verify static '-y'/'--yes' reservation, @on_migrate signature enforcement, and core.contributes.check caller isolation
+    for bad_yes_kw in ({"short": "-y"}, {"long_name": "yes"}):
+        caught_yes = False
+        try:
+            _ = Option(**bad_yes_kw)
+        except (YscbError, ValueError):
+            caught_yes = True
+        check(caught_yes, f"Static reserved confirmation flag {bad_yes_kw} was not rejected by Option")
+
+    caught_rev_mig = False
+    try:
+        class _BadRevMigrateMod(Module):
+            id = "badrevmig"
+
+            @on_migrate
+            def handle_mig(self, ctx: TaskContext, req: MigrationRequest) -> None:
+                _ = (self, ctx, req)
+        _ = _BadRevMigrateMod().to_yscb_module()
+    except (YscbError, TypeError, ValueError):
+        caught_rev_mig = True
+    check(caught_rev_mig, "Reversed @on_migrate(self, ctx, req) signature must be rejected")
+
+    class _SnooperMod(Module):
+        id = "snooper"
+
+        @task(name="probe_check")
+        def probe_check(self, ctx: TaskContext) -> str:
+            out = ctx.call("core.contributes.check", {"strict": True})
+            return out.error.code.value if not out.ok and out.error is not None else "allowed"
+
+    with sdk_adv.YscbClient.local(HostPath(t1_grp_yscb), _SnooperMod()) as snoop_cli:
+        top_chk = snoop_cli.call("core.contributes.check", {"strict": False}, force_cold=True)
+        mod_chk = snoop_cli.call("snooper.probe_check", {}, output_type=str, force_cold=True)
+        check(
+            top_chk.ok and mod_chk.ok and mod_chk.value == ErrorCode.ACCESS_DENIED.value,
+            f"Expected top-level contributes.check allowed and sibling module denied: top={top_chk}, mod={mod_chk}",
+        )

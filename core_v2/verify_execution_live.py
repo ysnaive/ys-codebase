@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from typing import Final, Optional, Sequence
+from typing import Final, Optional, Protocol, Sequence
 import warnings
 
 warnings.simplefilter("error", ResourceWarning)
@@ -50,6 +52,56 @@ _ALL_ORDER: Final[tuple[str, ...]] = (
 )
 _VENV_REQUIRED: Final[frozenset[str]] = frozenset({"runtime_daemon", "rc_e2e", *RC_SUITE_MAP.keys()})
 _VALID_SUITES: Final[frozenset[str]] = frozenset({"all", *_ALL_ORDER, *RC_SUITE_MAP.keys()})
+
+
+class _UnraisableArgsProto(Protocol):
+    exc_type: type[BaseException]
+    exc_value: Optional[BaseException]
+    exc_traceback: object
+    err_msg: Optional[str]
+    object: object
+
+
+class _UnraisableResourceWarningTrap:
+    """Capture unraisable ResourceWarning exceptions raised inside __del__ finalizers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._records: list[str] = []
+        self._prev_hook = sys.unraisablehook
+
+    def __enter__(self) -> _UnraisableResourceWarningTrap:
+        self._prev_hook = sys.unraisablehook
+        sys.unraisablehook = self._on_unraisable
+        return self
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        sys.unraisablehook = self._prev_hook
+
+    def _on_unraisable(self, args: _UnraisableArgsProto) -> None:
+        exc_val = args.exc_value
+        is_rw = isinstance(exc_val, ResourceWarning) or (
+            isinstance(args.exc_type, type) and issubclass(args.exc_type, ResourceWarning)
+        )
+        if is_rw:
+            try:
+                formatted = f"{args.err_msg}: {exc_val!r} (object={args.object!r})"
+            except Exception:
+                formatted = f"{args.err_msg}: {type(exc_val).__name__}"
+            with self._lock:
+                self._records.append(formatted)
+        self._prev_hook(args)
+
+    def flush_and_assert_clean(self, stage_label: str) -> None:
+        gc.collect()
+        gc.collect()
+        with self._lock:
+            leaked = list(self._records)
+            self._records.clear()
+        check(
+            not leaked,
+            f"Unraisable ResourceWarning detected during '{stage_label}': {leaked}",
+        )
 
 
 def _parse_suite_selection(raw_suites: Sequence[str]) -> tuple[str, ...]:
@@ -93,44 +145,48 @@ def _create_isolated_venvs(tmp_root: Path) -> Path:
 
 def _run_selected_suites(selected: Sequence[str]) -> None:
     started = time.monotonic()
-    if "gate0" in selected:
-        t0 = time.monotonic()
-        log("[Gate 0] Verifying explicit allowlist DAG, Living-Spec 1:1 parity, zero Any/print/getattr & multi-file self-audit...")
-        verify_gate0_ast_architecture(include_runner=True)
-        log(f"  -> PASS: Gate 0 verified ({time.monotonic() - t0:.2f}s).")
-    live_suites = tuple(s for s in selected if s != "gate0")
-    if not live_suites:
-        log(f"\nSELECTED VERIFICATIONS PASSED ({', '.join(selected)}, {time.monotonic() - started:.2f}s, 0 ResourceWarning)!")
-        return
-    needs_venv = any(s in _VENV_REQUIRED for s in live_suites)
-    with tempfile.TemporaryDirectory(prefix="yscb_v2_live_") as tmp_dir_str:
-        tmp_root = Path(tmp_dir_str)
-        venv_py = _create_isolated_venvs(tmp_root) if needs_venv else Path(sys.executable)
-        try:
-            for suite_name in live_suites:
-                t_s = time.monotonic()
-                if suite_name == "foundation_fs":
-                    run_foundation_fs_suite(tmp_root)
-                elif suite_name == "vfs_storage_space":
-                    run_vfs_storage_space_suite(tmp_root)
-                elif suite_name == "metadata_packaging":
-                    run_metadata_packaging_suite(tmp_root)
-                elif suite_name == "surface_sdk":
-                    run_surface_sdk_suite(tmp_root)
-                elif suite_name == "surface_cli_e2e":
-                    run_surface_cli_e2e_suite(tmp_root)
-                elif suite_name == "unplug":
-                    run_unplug_suite(tmp_root)
-                elif suite_name == "runtime_daemon":
-                    run_runtime_daemon_suite(tmp_root, venv_py)
-                elif suite_name == "rc_e2e":
-                    run_all_rc_e2e(tmp_root, venv_py)
-                else:
-                    RC_SUITE_MAP[suite_name](tmp_root, venv_py)
-                assert_zero_live_stage_orphans(tmp_root)
-                log(f"  -> PASS: suite '{suite_name}' completed ({time.monotonic() - t_s:.2f}s).")
-        finally:
-            force_reap_tmp_root_orphans(tmp_root)
+    with _UnraisableResourceWarningTrap() as rw_trap:
+        if "gate0" in selected:
+            t0 = time.monotonic()
+            log("[Gate 0] Verifying explicit allowlist DAG, Living-Spec 1:1 parity, zero Any/print/getattr & multi-file self-audit...")
+            verify_gate0_ast_architecture(include_runner=True)
+            rw_trap.flush_and_assert_clean("gate0")
+            log(f"  -> PASS: Gate 0 verified ({time.monotonic() - t0:.2f}s).")
+        live_suites = tuple(s for s in selected if s != "gate0")
+        if not live_suites:
+            log(f"\nSELECTED VERIFICATIONS PASSED ({', '.join(selected)}, {time.monotonic() - started:.2f}s, 0 ResourceWarning)!")
+            return
+        needs_venv = any(s in _VENV_REQUIRED for s in live_suites)
+        with tempfile.TemporaryDirectory(prefix="yscb_v2_live_") as tmp_dir_str:
+            tmp_root = Path(tmp_dir_str)
+            venv_py = _create_isolated_venvs(tmp_root) if needs_venv else Path(sys.executable)
+            try:
+                for suite_name in live_suites:
+                    t_s = time.monotonic()
+                    if suite_name == "foundation_fs":
+                        run_foundation_fs_suite(tmp_root)
+                    elif suite_name == "vfs_storage_space":
+                        run_vfs_storage_space_suite(tmp_root)
+                    elif suite_name == "metadata_packaging":
+                        run_metadata_packaging_suite(tmp_root)
+                    elif suite_name == "surface_sdk":
+                        run_surface_sdk_suite(tmp_root)
+                    elif suite_name == "surface_cli_e2e":
+                        run_surface_cli_e2e_suite(tmp_root)
+                    elif suite_name == "unplug":
+                        run_unplug_suite(tmp_root)
+                    elif suite_name == "runtime_daemon":
+                        run_runtime_daemon_suite(tmp_root, venv_py)
+                    elif suite_name == "rc_e2e":
+                        run_all_rc_e2e(tmp_root, venv_py)
+                    else:
+                        RC_SUITE_MAP[suite_name](tmp_root, venv_py)
+                    rw_trap.flush_and_assert_clean(suite_name)
+                    assert_zero_live_stage_orphans(tmp_root)
+                    log(f"  -> PASS: suite '{suite_name}' completed ({time.monotonic() - t_s:.2f}s).")
+            finally:
+                force_reap_tmp_root_orphans(tmp_root)
+        rw_trap.flush_and_assert_clean("final")
     log(f"\nALL SELECTED LIVE VERIFICATIONS PASSED ({', '.join(selected)}, {time.monotonic() - started:.2f}s, 0 ResourceWarning)!")
 
 

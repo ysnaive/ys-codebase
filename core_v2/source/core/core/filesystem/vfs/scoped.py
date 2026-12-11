@@ -1,4 +1,9 @@
-"""Workspace VfsHub, AccessPolicy, module-isolated ScopedVfs, and privileged KernelVfs."""
+"""工作區 VFS 沙盒與門面層（VfsHub、AccessPolicy、ScopedVfs、KernelVfs）。
+職責：負責 `@/` 綁定、跨模組讀寫隔離、控制面遮蔽、唯讀穿透與 VfsEchoGuard 登記；原子寫入與掛載解析委派 provider 與 mount。
+信任等級：`resolve_caller_uri`、`import_tree_dereferencing_symlinks`、`read_json` 與寫入入口視輸入不可信；內部信賴 HostPath、ModuleId、SemanticUri 不變量。
+並發與鎖順序：門面無狀態，鎖委派 UriMountTable、ReadonlyPolicy、VfsEchoGuard，僅 `authorized_write_tunnel` 於單檔寫入時局部解鎖重鎖。
+跨平台不變量：拒 `..` 摺疊前 Symlink 與 Reparse Point、擋未掛載 UNC 與 `:` 串流，統一 LF 與刪除回滾。
+"""
 
 from __future__ import annotations
 
@@ -7,17 +12,17 @@ from dataclasses import dataclass, field
 import errno
 import json
 import os
-from pathlib import Path
-import re
+from pathlib import Path, PureWindowsPath
 import stat
 from types import MappingProxyType
-from typing import BinaryIO, Final, Iterator, Mapping, Optional, Sequence
+from typing import BinaryIO, Callable, Final, Iterator, Mapping, Optional, Sequence
 
 from core.filesystem.fs import (
     MAX_JSON_FILE_BYTES,
     has_symlink_raw_path,
     is_atomic_staging_filename,
     is_symlink_or_reparse,
+    read_nofollow_regular_bytes,
     walk_nonsymlink_dir_tree,
 )
 from core.filesystem.vfs.capabilities import VfsCapabilities, VfsStat
@@ -33,11 +38,13 @@ from core.filesystem.vfs.provider import (
     vfs_kernel_mkdir,
     vfs_kernel_move,
     vfs_kernel_write_bytes_atomic,
+    vfs_prepare_move_collision,
     vfs_replace_entry_with_retry,
 )
-from core.filesystem.vfs.readonly import ReadonlyPolicy
+from core.filesystem.vfs.readonly import ReadonlyPolicy, vfs_relocate_readonly_entry
 from core.foundation.errors import ErrorCode, YscbError
 from core.foundation.primitives import (
+    IS_WINDOWS,
     MAX_USER_JSON_DEPTH,
     HostPath,
     JsonObject,
@@ -46,6 +53,11 @@ from core.foundation.primitives import (
     MutableJsonObject,
     SemanticUri,
     clone_strict_json_object,
+    compile_posix_glob_matcher,
+    is_allowed_posix_root_symlink,
+    normalize_posix_root_alias,
+    safe_realpath,
+    validate_relative_segment,
     require_pure_bool,
     require_pure_int,
     require_pure_str,
@@ -101,6 +113,7 @@ _HOST_CONTROL_FILENAMES: Final[frozenset[str]] = frozenset(
 def _freeze_extra_writable_schemes(
     raw: Mapping[ModuleId, frozenset[str]],
 ) -> Mapping[ModuleId, frozenset[str]]:
+    """接收 `Mapping[ModuleId, frozenset[str]]` → 驗型別並禁非 `core` 持核心/隔離 scheme（無鎖/I/O）→ 回傳 `MappingProxyType`，違規拋 `ValueError`。"""
     if not isinstance(raw, Mapping):
         raise ValueError("AccessPolicy.extra_writable_schemes must be a Mapping[ModuleId, frozenset[str]].")
     frozen_map: dict[ModuleId, frozenset[str]] = {}
@@ -110,11 +123,16 @@ def _freeze_extra_writable_schemes(
         clean_set = require_typed_frozenset(schemes, str, f"AccessPolicy.extra_writable_schemes[{mod_id}]")
         for s_tok in clean_set:
             require_pure_str(s_tok, "AccessPolicy scheme", non_empty=True)
+            if mod_id.value != "core" and (s_tok in _KERNEL_ONLY_SCHEMES or s_tok in _MODULE_ISOLATED_SCHEMES):
+                raise ValueError(
+                    f"AccessPolicy cannot grant kernel/module-isolated scheme '{s_tok}' to module '{mod_id}'."
+                )
         frozen_map[mod_id] = clean_set
     return MappingProxyType(frozen_map)
 
 
 def _reject_duplicate_pairs(pairs: list[tuple[str, JsonValue]]) -> MutableJsonObject:
+    """接收 `json.loads` 之 `(key, val)` 串列 → 純記憶體建字典並攔截重複鍵（無鎖/I/O）→ 回傳 `MutableJsonObject`，重複鍵拋 `ValueError`。"""
     out: MutableJsonObject = {}
     for key, val in pairs:
         if key in out:
@@ -124,10 +142,12 @@ def _reject_duplicate_pairs(pairs: list[tuple[str, JsonValue]]) -> MutableJsonOb
 
 
 def _reject_nonfinite_json_constant(token: str) -> None:
+    """接收 `json.loads` 非有限數 token（`NaN`/`Infinity`）→ 純記憶體攔截（無鎖/I/O）→ 永不回傳，必拋 `ValueError` 強制有限 JSON。"""
     raise ValueError(f"Non-finite JSON constant rejected: {token}")
 
 
 def _strict_parse_any_json_value(raw_text: str) -> JsonValue:
+    """接收 `raw_text: str` → 驗純字串、禁重複鍵與非有限數解析 JSON 並驗深度上限（無 I/O）→ 回傳 `JsonValue`，違規拋 `ValueError`。"""
     require_pure_str(raw_text, "raw_text")
     try:
         decoded: JsonValue = json.loads(
@@ -145,12 +165,13 @@ def _strict_parse_any_json_value(raw_text: str) -> JsonValue:
 
 @dataclass(frozen=True, slots=True)
 class AccessPolicy:
-    """Module-level write allowlist and readonly-tunnel privilege configuration."""
+    """模組可寫白名單與唯讀穿透不可變策略，無鎖共享。Post-init Invariants：`extra_writable_schemes` 凍結且非 `core` 不含核心/隔離 scheme，`readonly_tunnel_modules` 為 `frozenset[ModuleId]`，無 I/O 資源。"""
 
     extra_writable_schemes: Mapping[ModuleId, frozenset[str]] = field(default_factory=dict)
     readonly_tunnel_modules: frozenset[ModuleId] = frozenset()
 
     def __post_init__(self) -> None:
+        """於 `AccessPolicy` 建構時執行 → 呼叫 `_freeze_extra_writable_schemes` 凍結白名單與穿透集合（無鎖/I/O）→ 回傳 `None`，違規拋 `ValueError`。"""
         object.__setattr__(
             self,
             "extra_writable_schemes",
@@ -169,6 +190,7 @@ class AccessPolicy:
 
 @dataclass(frozen=True, slots=True)
 class _VfsScopeConfig:
+    """封裝掛載表、唯讀策略、回音守衛、存取策略、`module_id` 與 `is_kernel` 不可變組態。Post-init Invariants：欄位唯讀無控制代碼，鎖委派共享元件。"""
     mount_table: UriMountTable
     readonly_policy: ReadonlyPolicy
     echo_guard: VfsEchoGuard
@@ -185,24 +207,116 @@ def _check_single_uri_scheme_policy(
     allow_bound_grant: bool,
     bound_scheme: str,
 ) -> Optional[ErrorCode]:
+    """接收 `_VfsScopeConfig`、URI 與授權集 → 查掛載表（含鎖，無 I/O）驗核心 scheme、補償授權與 `module_id` 隔離 → 過關回傳 `None`，越權回傳 `ACCESS_DENIED`。"""
     sch = candidate_uri.scheme
     if sch in _KERNEL_ONLY_SCHEMES:
         return ErrorCode.ACCESS_DENIED
-    bound_compensated = allow_bound_grant and (bound_scheme in granted_schemes)
+    bound_rule = next((r for r in cfg.mount_table.list_rules() if r.scheme == bound_scheme), None)
+    is_kernel_authored_bound = bound_rule is not None and (
+        bound_rule.provider_module is None or bound_rule.provider_module == _KERNEL_MODULE_ID
+    )
+    bound_compensated = allow_bound_grant and (bound_scheme in granted_schemes) and is_kernel_authored_bound
     if sch in _EXTRA_GRANTABLE_SCHEMES and sch not in granted_schemes and not bound_compensated:
         return ErrorCode.ACCESS_DENIED
-    if sch in _MODULE_ISOLATED_SCHEMES and sch not in granted_schemes and not bound_compensated:
+    if sch in ("config.local", "storage.local", "cache"):
+        first_seg = candidate_uri.rel_path.split("/", 1)[0] if candidate_uri.rel_path else ""
+        if first_seg != cfg.module_id.value:
+            return ErrorCode.ACCESS_DENIED
+    elif sch == "storage" and not bound_compensated:
         first_seg = candidate_uri.rel_path.split("/", 1)[0] if candidate_uri.rel_path else ""
         if first_seg != cfg.module_id.value:
             return ErrorCode.ACCESS_DENIED
     return None
 
 
+def _has_git_control_segment(rel_path: str) -> bool:
+    """接收相對 POSIX `rel_path: str` → 依 `/` 切分並忽略大小寫比對 `.git` 區段（無鎖/I/O）→ 命中回傳 `True` 否則 `False`，不拋錯。"""
+    return any(seg.lower() == ".git" for seg in rel_path.split("/") if seg)
+
+
 def _is_host_control_uri(host_uri: SemanticUri) -> bool:
+    """接收 `yscb.host` 之 `SemanticUri` → 依賴 `rel_path` 正規化不變量忽略大小寫驗 `.git` 或首段 `_HOST_CONTROL_FILENAMES`（無鎖/I/O）→ 命中回傳 `True` 否則 `False`。"""
     if not host_uri.rel_path:
         return False
-    first_seg = host_uri.rel_path.split("/", 1)[0].lower()
-    return first_seg == ".git" or first_seg in _HOST_CONTROL_FILENAMES
+    if _has_git_control_segment(host_uri.rel_path):
+        return True
+    return host_uri.rel_path.split("/", 1)[0].lower() in _HOST_CONTROL_FILENAMES
+
+
+_YSCB_ROOT_RESERVED_FIRST_SEGS: Final[frozenset[str]] = frozenset(
+    {
+        ".modules",
+        ".build",
+        ".snapshots",
+        ".temp",
+        ".venv",
+        ".mirror",
+        ".cache",
+        "config",
+        ".config.local",
+        "storage",
+        ".storage.local",
+        "yscb.config.json",
+        "yscb.config.local.json",
+        ".yscbignore",
+        "release",
+    }
+)
+
+
+def _is_yscb_root_control_uri(yscb_uri: SemanticUri) -> bool:
+    """接收 `yscb` 之 `SemanticUri` → 忽略大小寫驗 `.git`、`source/core`、保留首段或暫存前綴（無鎖/I/O）→ 命中回傳 `True` 否則 `False`。"""
+    if not yscb_uri.rel_path:
+        return False
+    if _has_git_control_segment(yscb_uri.rel_path):
+        return True
+    low = yscb_uri.rel_path.lower()
+    if low == "source/core" or low.startswith("source/core/"):
+        return True
+    first_seg = low.split("/", 1)[0]
+    return first_seg in _YSCB_ROOT_RESERVED_FIRST_SEGS or first_seg.startswith((".staging_", ".tmp_"))
+
+
+def _is_project_control_uri(proj_uri: SemanticUri) -> bool:
+    """接收 `project` 之 `SemanticUri` → 忽略大小寫驗 `.git` 區段或根層 `.gitignore`（無鎖/I/O）→ 屬控制面回傳 `True` 否則 `False`。"""
+    if not proj_uri.rel_path:
+        return False
+    if _has_git_control_segment(proj_uri.rel_path):
+        return True
+    return "/" not in proj_uri.rel_path and proj_uri.rel_path.lower() == ".gitignore"
+
+
+# Why: project:// 與 yscb.host:// 或 yscb:// 共址時須豁免非控制面外層掛載，防一般專案檔遭核心掛載誤擋。
+def _compute_effective_covering_schemes(
+    covering: tuple[tuple[str, SemanticUri], ...],
+    root_len_by_scheme: dict[str, int],
+) -> tuple[frozenset[str], bool, bool]:
+    """接收涵蓋 `(scheme, SemanticUri)` 與根長表 → `project` 共址非控制面時豁免 `yscb.host`/`yscb` 算最深 scheme（無 I/O）→ 回傳最深集與雙豁免旗標。"""
+    cov_map = dict(covering)
+    has_project = "project" in cov_map
+    proj_len = root_len_by_scheme.get("project", -1)
+    yscb_len = root_len_by_scheme.get("yscb", -1)
+    exempt_host = (
+        has_project
+        and "yscb.host" in cov_map
+        and not _is_host_control_uri(cov_map["yscb.host"])
+    )
+    exempt_yscb = (
+        has_project
+        and "yscb" in cov_map
+        and yscb_len <= proj_len
+        and not _is_yscb_root_control_uri(cov_map["yscb"])
+    )
+    filtered = [
+        (m_sch, m_uri)
+        for m_sch, m_uri in covering
+        if not (m_sch == "yscb.host" and exempt_host)
+        and not (m_sch == "yscb" and exempt_yscb)
+    ]
+    eff_source = filtered if filtered else list(covering)
+    max_len = max((root_len_by_scheme.get(m_sch, 0) for m_sch, _ in eff_source), default=0)
+    deepest_schs = frozenset(m_sch for m_sch, _ in eff_source if root_len_by_scheme.get(m_sch, 0) == max_len)
+    return (deepest_schs, exempt_host, exempt_yscb)
 
 
 def _is_foreign_read_isolated_uri(
@@ -211,6 +325,11 @@ def _is_foreign_read_isolated_uri(
     *,
     allow_storage_local_root: bool,
 ) -> bool:
+    """接收 `_VfsScopeConfig`、URI 與根放行旗標 → 檢查是否命中 `yscb` 暫存區或他模組 `config.local`/`storage.local`（無 I/O）→ 隔離回傳 `True` 否則 `False`。"""
+    if candidate_uri.scheme == "yscb" and candidate_uri.rel_path:
+        y_first = candidate_uri.rel_path.split("/", 1)[0].lower()
+        if y_first == ".temp" or y_first.startswith((".staging_", ".tmp_")):
+            return True
     if candidate_uri.scheme not in _MODULE_READ_ISOLATED_SCHEMES:
         return False
     if not candidate_uri.rel_path:
@@ -226,6 +345,7 @@ def _check_scheme_read_error(
     *,
     allow_storage_local_root: bool = False,
 ) -> Optional[ErrorCode]:
+    """接收 `_VfsScopeConfig`、URI 與路由 → 核心放行，模組查涵蓋掛載（含鎖，無 I/O）驗讀取隔離 → 允許回傳 `None`，越權回傳 `ACCESS_DENIED`。"""
     if cfg.is_kernel:
         return None
     allow_root = (
@@ -250,6 +370,7 @@ def _assert_scheme_read_allowed(
     *,
     allow_storage_local_root: bool = False,
 ) -> None:
+    """接收 `_VfsScopeConfig`、URI 與路由 → 呼叫 `_check_scheme_read_error` 驗讀取隔離（無 I/O）→ 通過回傳 `None`，遭拒拋 `YscbError(ACCESS_DENIED)`。"""
     err_code = _check_scheme_read_error(
         cfg,
         bound,
@@ -267,6 +388,7 @@ def _filter_readable_entries(
     cfg: _VfsScopeConfig,
     raw_entries: Iterator[SemanticUri],
 ) -> Iterator[SemanticUri]:
+    """接收 `_VfsScopeConfig` 與 `Iterator[SemanticUri]` → 惰性查路由過濾讀取隔離違規項（取掛載表鎖）→ `yield` 可讀 `SemanticUri`，異常拋 `YscbError`。"""
     for entry_uri in raw_entries:
         entry_route = vfs_inspect_mount_route(cfg.mount_table, entry_uri)
         if _check_scheme_read_error(cfg, entry_uri, entry_route) is None:
@@ -278,6 +400,7 @@ def _check_scheme_write_error(
     bound: SemanticUri,
     route: VfsMountRouteInfo,
 ) -> Optional[ErrorCode]:
+    """接收 `_VfsScopeConfig`、URI 與路由 → 查掛載表與 provider 驗寫入權與控制面遮蔽 → 可寫回傳 `None`，違規回傳 `ACCESS_DENIED` 或 `READONLY_VIOLATION`。"""
     if cfg.is_kernel:
         if route.unmasked_host_path is not None:
             return None
@@ -307,21 +430,21 @@ def _check_scheme_write_error(
                 m_sch: len(m_root.comparison_key.rstrip("/\\"))
                 for m_sch, m_root in vfs_list_physical_mount_roots(cfg.mount_table)
             }
-            max_root_len = max((root_len_by_scheme.get(m_sch, 0) for m_sch, _ in covering), default=0)
-            co_deepest_schemes = frozenset(
-                m_sch for m_sch, _ in covering if root_len_by_scheme.get(m_sch, 0) == max_root_len
+            co_deepest_schemes, exempt_host, exempt_yscb = _compute_effective_covering_schemes(
+                covering, root_len_by_scheme
             )
-            has_colocated_project = ("project" in co_deepest_schemes) and ("yscb.host" in co_deepest_schemes)
             for m_scheme, m_uri in covering:
-                if m_scheme == "yscb.host":
-                    if _is_host_control_uri(m_uri):
-                        return ErrorCode.ACCESS_DENIED
-                    if (m_scheme in co_deepest_schemes) and not has_colocated_project:
-                        return ErrorCode.ACCESS_DENIED
-                    continue
-                if m_scheme == "yscb":
-                    if m_scheme in co_deepest_schemes:
-                        return ErrorCode.ACCESS_DENIED
+                if _is_covering_mount_control_blocked(
+                    m_scheme,
+                    m_uri,
+                    covering,
+                    co_deepest_schemes,
+                    exempt_host=exempt_host,
+                    exempt_yscb=exempt_yscb,
+                    root_len_by_scheme=root_len_by_scheme,
+                ):
+                    return ErrorCode.ACCESS_DENIED
+                if m_scheme in ("yscb.host", "yscb"):
                     continue
                 allow_grant = m_scheme in (bound.scheme, route.terminal_uri.scheme)
                 cov_err = _check_single_uri_scheme_policy(
@@ -342,7 +465,105 @@ def _check_scheme_write_error(
     return None
 
 
-def _assert_no_protected_submount_descendant(cfg: _VfsScopeConfig, target_hp: HostPath, op_label: str) -> None:
+def _is_covering_mount_control_blocked(
+    m_scheme: str,
+    m_uri: SemanticUri,
+    covering: tuple[tuple[str, SemanticUri], ...],
+    co_deepest_schemes: frozenset[str],
+    *,
+    exempt_host: bool,
+    exempt_yscb: bool,
+    root_len_by_scheme: dict[str, int],
+) -> bool:
+    """接收單一涵蓋掛載 `(m_scheme, m_uri)` 與共深豁免上下文（零 I/O）→ 統一判定是否命中 `project`/`yscb.host`/`yscb` 控制面遮蔽 → 受阻擋回傳 `True`。"""
+    if m_scheme == "project":
+        return _is_project_control_uri(m_uri)
+    if m_scheme == "yscb.host":
+        return _is_host_control_uri(m_uri) or ((not exempt_host) and (m_scheme in co_deepest_schemes))
+    if m_scheme == "yscb":
+        if _has_git_control_segment(m_uri.rel_path):
+            return True
+        if _is_yscb_root_control_uri(m_uri) and ("project" in co_deepest_schemes):
+            max_other_len = max(
+                (root_len_by_scheme.get(s, 0) for s, _ in covering if s not in ("project", "yscb.host")),
+                default=0,
+            )
+            if root_len_by_scheme.get("yscb", 0) >= max_other_len:
+                return True
+        return (not exempt_yscb) and (m_scheme in co_deepest_schemes)
+    return False
+
+
+def _is_covering_control_host_path(
+    cfg: _VfsScopeConfig,
+    target_hp: HostPath,
+    root_len_by_scheme: dict[str, int],
+) -> bool:
+    """接收 `_VfsScopeConfig`、`HostPath` 與根長表 → 查涵蓋掛載（含鎖，無 I/O）並委派 `_is_covering_mount_control_blocked` → 非核心命中回傳 `True` 否則 `False`。"""
+    if cfg.is_kernel:
+        return False
+    covering = cfg.mount_table.iter_covering_mounts(target_hp)
+    if not covering:
+        return False
+    co_deepest_schemes, exempt_host, exempt_yscb = _compute_effective_covering_schemes(
+        covering, root_len_by_scheme
+    )
+    return any(
+        _is_covering_mount_control_blocked(
+            m_scheme,
+            m_uri,
+            covering,
+            co_deepest_schemes,
+            exempt_host=exempt_host,
+            exempt_yscb=exempt_yscb,
+            root_len_by_scheme=root_len_by_scheme,
+        )
+        for m_scheme, m_uri in covering
+    )
+
+
+def _assert_no_covering_control_in_subtree(
+    cfg: _VfsScopeConfig,
+    root_hp: HostPath,
+    bound_label: SemanticUri,
+    op_label: str,
+) -> None:
+    """接收 `_VfsScopeConfig`、`HostPath` 與標籤 → 非核心時 `os.walk(followlinks=False)` 擋 `.git` 與控制面子項 → 安全回傳 `None`，命中拋 `YscbError`。"""
+    if cfg.is_kernel or not os.path.isdir(str(root_hp)):
+        return
+    root_len_by_scheme = {
+        m_sch: len(m_root.comparison_key.rstrip("/\\"))
+        for m_sch, m_root in vfs_list_physical_mount_roots(cfg.mount_table)
+    }
+    cov_schemes = {m_sch for m_sch, _ in cfg.mount_table.iter_covering_mounts(root_hp)}
+    checks_git = bool(cov_schemes & {"project", "yscb.host", "yscb"})
+    for cur_dir, sub_dirs, sub_files in os.walk(str(root_hp), followlinks=False):
+        for entry_nm in (*sub_dirs, *sub_files):
+            if checks_git and entry_nm.lower() == ".git":
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    f"Module '{cfg.module_id}' cannot {op_label} '.git' control metadata under '{bound_label}'.",
+                )
+            sub_raw = os.path.join(cur_dir, entry_nm)
+            try:
+                sub_hp = HostPath(sub_raw)
+            except ValueError:
+                continue
+            if _is_covering_control_host_path(cfg, sub_hp, root_len_by_scheme):
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    f"Module '{cfg.module_id}' cannot {op_label} protected control path '{entry_nm}' under '{bound_label}'.",
+                )
+
+
+def _assert_no_protected_submount_descendant(
+    cfg: _VfsScopeConfig,
+    target_hp: HostPath,
+    op_label: str,
+    *,
+    forbid_any_mount_root: bool = True,
+) -> None:
+    """接收 `_VfsScopeConfig`、`HostPath` 與禁令旗標 → 比對實體掛載根前綴防父目錄操作波及子掛載 → 安全回傳 `None`，違規拋 `YscbError(ACCESS_DENIED)`。"""
     if cfg.is_kernel:
         return
     t_key = target_hp.comparison_key.rstrip("/\\")
@@ -350,6 +571,11 @@ def _assert_no_protected_submount_descendant(cfg: _VfsScopeConfig, target_hp: Ho
     for m_scheme, m_root_hp in vfs_list_physical_mount_roots(cfg.mount_table):
         m_key = m_root_hp.comparison_key.rstrip("/\\")
         if m_key == t_key or m_key.startswith(t_prefix):
+            if forbid_any_mount_root:
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    f"Module '{cfg.module_id}' cannot {op_label} '{target_hp}' spanning mount root '{m_scheme}://'.",
+                )
             m_root_uri = SemanticUri(m_scheme, "")
             m_route = vfs_inspect_mount_route(cfg.mount_table, m_root_uri)
             if _check_scheme_write_error(cfg, m_root_uri, m_route) is not None:
@@ -359,27 +585,94 @@ def _assert_no_protected_submount_descendant(cfg: _VfsScopeConfig, target_hp: Ho
                 )
 
 
-def _has_tunnel_privilege(cfg: _VfsScopeConfig, *, force_tunnel: bool) -> bool:
-    return force_tunnel or cfg.is_kernel or (cfg.module_id in cfg.access_policy.readonly_tunnel_modules)
+def _has_tunnel_privilege(
+    cfg: _VfsScopeConfig,
+    *,
+    force_tunnel: bool,
+    owner_tunnel: bool = False,
+    backing_hp: Optional[HostPath] = None,
+) -> bool:
+    """接收 `_VfsScopeConfig`、穿透旗標與選填 `HostPath` → 驗核心身分、穿透白名單或 `can_owner_tunnel`（含鎖，無 I/O）→ 具權回傳 `True` 否則 `False`。"""
+    if force_tunnel or cfg.is_kernel or (cfg.module_id in cfg.access_policy.readonly_tunnel_modules):
+        return True
+    if owner_tunnel and backing_hp is not None:
+        return cfg.readonly_policy.can_owner_tunnel(backing_hp, cfg.module_id.value)
+    return False
 
 
-def _assert_subtree_not_readonly_protected(readonly_policy: ReadonlyPolicy, dir_hp: HostPath) -> None:
+def _has_lone_surrogate(text: str) -> bool:
+    """接收路徑字串 → 以嚴格 UTF-8 編碼檢測是否含孤立代理碼位（無 I/O）→ 含孤立代理回傳 `True`，否則 `False`。"""
+    try:
+        text.encode("utf-8", errors="strict")
+        return False
+    except UnicodeEncodeError:
+        return True
+
+
+def _is_raw_entry_os_readonly(raw_path: str) -> bool:
+    """接收原始實體路徑字串 → 以 `os.lstat` 檢查 OS 唯讀位元 → 唯讀回傳 `True`，否則或失敗回傳 `False`。"""
+    try:
+        st_raw = os.lstat(raw_path)
+    except OSError:
+        return False
+    return (
+        bool(st_raw.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY) or ((st_raw.st_mode & stat.S_IWRITE) == 0)
+        if IS_WINDOWS
+        else ((st_raw.st_mode & stat.S_IWUSR) == 0)
+    )
+
+
+def _assert_subtree_not_readonly_protected(
+    readonly_policy: ReadonlyPolicy,
+    dir_hp: HostPath,
+    *,
+    owner_for_tunnel: Optional[str] = None,
+) -> None:
+    """接收 `ReadonlyPolicy`、`HostPath` 與選填擁有者 → 走訪非 Symlink 子樹做 `lstat` 與唯讀檢查（允擁有者穿透，非 UTF-8 項目 Fail-Closed）→ 安全回傳 `None`，違規拋 `YscbError`。"""
     raw_dir = str(dir_hp)
     if not os.path.isdir(raw_dir):
         return
-    for cur_dir, entries in walk_nonsymlink_dir_tree(raw_dir, ignored_dir_prefixes=(".tmp_", ".staging_")):
+    unvalidated_non_utf8: Optional[str] = None
+    # Why: 強制 skip_non_utf8=False 防止孤立代理檔名或目錄名逃逸唯讀保護檢查。
+    for cur_dir, entries in walk_nonsymlink_dir_tree(raw_dir, ignored_dir_prefixes=(), skip_non_utf8=False):
         for ent in entries:
-            if ent.is_symlink() or ent.is_dir(follow_symlinks=False):
+            if ent.is_symlink():
                 continue
-            child_hp = HostPath(os.path.join(cur_dir, ent.name))
+            raw_child = os.path.join(cur_dir, ent.name)
+            try:
+                is_subdir = ent.is_dir(follow_symlinks=False)
+            except OSError:
+                is_subdir = False
+            try:
+                child_hp = HostPath(raw_child)
+            except ValueError:
+                if _is_raw_entry_os_readonly(raw_child):
+                    kind = "directory" if is_subdir else "file"
+                    raise YscbError(
+                        ErrorCode.READONLY_VIOLATION,
+                        f"Cannot delete directory '{dir_hp}' containing readonly-protected {kind} {raw_child!r}.",
+                    ) from None
+                if _has_lone_surrogate(raw_child) and unvalidated_non_utf8 is None:
+                    unvalidated_non_utf8 = raw_child
+                continue
+            if is_subdir:
+                continue
             if readonly_policy.is_protected(child_hp) or readonly_policy.is_os_readonly(child_hp):
+                if owner_for_tunnel is not None and readonly_policy.can_owner_tunnel(child_hp, owner_for_tunnel):
+                    continue
                 raise YscbError(
                     ErrorCode.READONLY_VIOLATION,
                     f"Cannot delete directory '{dir_hp}' containing readonly-protected file '{child_hp}'.",
                 )
+    if unvalidated_non_utf8 is not None:
+        raise YscbError(
+            ErrorCode.ACCESS_DENIED,
+            f"Cannot delete directory '{dir_hp}' containing non-UTF-8 path {unvalidated_non_utf8!r} that cannot be validated against readonly protection.",
+        )
 
 
 def _collect_subtree_regular_files(dir_hp: HostPath, *, limit: int) -> list[tuple[HostPath, str]]:
+    """接收目錄 `HostPath` 與 `limit` → 拒 Symlink 根後走訪子樹略過暫存檔收集一般檔（`scandir`/`lstat`）→ 回傳至多 `limit` 筆 `(HostPath, rel_sub)`。"""
     raw_dir = str(dir_hp)
     if not os.path.isdir(raw_dir) or has_symlink_raw_path(raw_dir):
         return []
@@ -405,57 +698,8 @@ def _collect_subtree_regular_files(dir_hp: HostPath, *, limit: int) -> list[tupl
     return out
 
 
-def _glob_segment_to_regex(segment: str) -> str:
-    out: list[str] = []
-    idx = 0
-    length = len(segment)
-    while idx < length:
-        ch = segment[idx]
-        if ch == "*":
-            out.append("[^/]*")
-            idx += 1
-        elif ch == "?":
-            out.append("[^/]")
-            idx += 1
-        elif ch == "[":
-            end = idx + 1
-            if end < length and segment[end] in ("!", "^"):
-                end += 1
-            if end < length and segment[end] == "]":
-                end += 1
-            while end < length and segment[end] != "]":
-                end += 1
-            if end >= length:
-                out.append(r"\[")
-                idx += 1
-            else:
-                body = segment[idx + 1 : end]
-                neg = ""
-                if body.startswith("!"):
-                    neg = "^/"
-                    inner = body[1:]
-                else:
-                    inner = body
-                escaped_inner = (
-                    inner.replace("\\", r"\\")
-                    .replace("[", r"\[")
-                    .replace("]", r"\]")
-                    .replace("--", r"\-\-")
-                    .replace("&&", r"\&\&")
-                    .replace("~~", r"\~\~")
-                    .replace("||", r"\|\|")
-                )
-                if not neg and escaped_inner.startswith("^"):
-                    escaped_inner = r"\^" + escaped_inner[1:]
-                out.append(f"[{neg}{escaped_inner}]")
-                idx = end + 1
-        else:
-            out.append(re.escape(ch))
-            idx += 1
-    return "".join(out)
-
-
-def _compile_posix_glob_pattern(pattern: str) -> re.Pattern[str]:
+def _compile_posix_glob_pattern(pattern: str) -> Callable[[str], bool]:
+    """接收相對 POSIX `pattern: str` → 拒 `/` 前綴、`\\`、控制字元與 `.`/`..` 後編譯比對器（無 I/O）→ 回傳 `Callable[[str], bool]`，違規拋 `ValueError`。"""
     require_pure_str(pattern, "pattern", non_empty=True)
     if (
         pattern.startswith("/")
@@ -466,41 +710,29 @@ def _compile_posix_glob_pattern(pattern: str) -> re.Pattern[str]:
     raw_segs = pattern.split("/")
     if any(seg in ("", ".", "..") for seg in raw_segs):
         raise ValueError(f"VFS glob pattern must contain clean relative POSIX segments: {pattern!r}")
-    segs: list[str] = []
-    for seg in raw_segs:
-        if seg == "**" and segs and segs[-1] == "**":
-            continue
-        segs.append(seg)
-    parts: list[str] = ["^"]
-    last_idx = len(segs) - 1
-    for idx, seg in enumerate(segs):
-        if seg == "**":
-            if idx == last_idx:
-                parts.append(".+" if idx == 0 else "/.+")
-            else:
-                parts.append("(?:.+/)?" if idx == 0 else "/(?:.+/)?")
-        else:
-            if idx > 0 and segs[idx - 1] != "**":
-                parts.append("/")
-            parts.append(_glob_segment_to_regex(seg))
-    parts.append("$")
-    try:
-        return re.compile("".join(parts))
-    except re.error as exc:
-        raise ValueError(f"Invalid VFS glob pattern {pattern!r}: {exc}") from exc
+    return compile_posix_glob_matcher(
+        pattern,
+        allow_dir_prefix=False,
+        preserve_leading_slash=False,
+        require_trailing_descendant=(raw_segs[-1] == "**"),
+    )
 
 
+# Why: normpath 會先消去 `symlink/..` 致漏檢；須於摺疊前逐段驗 lstat/reparse（僅豁免 POSIX 根別名）。
 def _assert_no_uncollapsed_raw_symlink(raw_joined: str, raw_label: str) -> None:
-    cand = Path(raw_joined)
+    """接收未摺疊路徑 `raw_joined` → 逐段執行 `is_symlink_or_reparse`（豁免 POSIX 根別名）防 `symlink/..` 逃逸 → 安全回傳 `None`，命中拋 `YscbError`。"""
+    cand = Path(normalize_posix_root_alias(raw_joined))
     acc: Optional[Path] = None
     for part in cand.parts:
         if part == "..":
-            if acc is not None and (is_symlink_or_reparse(str(acc)) or has_symlink_raw_path(str(acc))):
+            if acc is not None and not is_allowed_posix_root_symlink(acc) and (
+                is_symlink_or_reparse(str(acc)) or has_symlink_raw_path(str(acc))
+            ):
                 raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink traversal in path: '{raw_label}'.")
             acc = acc.parent if acc is not None else Path("..")
             continue
         acc = Path(part) if acc is None else (acc / part)
-        if is_symlink_or_reparse(str(acc)):
+        if is_symlink_or_reparse(str(acc)) and not is_allowed_posix_root_symlink(acc):
             raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink path: '{raw_label}'.")
 
 
@@ -509,6 +741,7 @@ def _select_deepest_allowed_mounts(
     target_hp: HostPath,
     raw_label: str,
 ) -> tuple[tuple[str, SemanticUri], ...]:
+    """接收 `_VfsScopeConfig`、`HostPath` 與標籤 → 查涵蓋掛載（含鎖），核心排共址 `yscb.host`、模組擋控制面與核心掛載 → 回傳最深 `(scheme, SemanticUri)`，越權拋 `YscbError`。"""
     covering = cfg.mount_table.iter_covering_mounts(target_hp)
     if not covering:
         raise YscbError(
@@ -519,31 +752,49 @@ def _select_deepest_allowed_mounts(
         m_sch: len(m_root.comparison_key.rstrip("/\\"))
         for m_sch, m_root in vfs_list_physical_mount_roots(cfg.mount_table)
     }
-    max_root_len = max((root_len_by_scheme.get(m_sch, 0) for m_sch, _ in covering), default=0)
-    deepest = tuple((m_sch, m_uri) for m_sch, m_uri in covering if root_len_by_scheme.get(m_sch, 0) == max_root_len)
-    deepest_schemes = frozenset(m_sch for m_sch, _ in deepest)
-    has_colocated_project = ("project" in deepest_schemes) and ("yscb.host" in deepest_schemes)
-    if not cfg.is_kernel:
-        for m_sch in deepest_schemes:
-            if m_sch in _KERNEL_ONLY_SCHEMES and not (m_sch == "yscb.host" and has_colocated_project):
-                raise YscbError(
-                    ErrorCode.ACCESS_DENIED,
-                    f"Module '{cfg.module_id}' cannot resolve path '{raw_label}' inside protected mount '{m_sch}://'.",
-                )
-    return tuple(
+    if cfg.is_kernel:
+        max_root_len = max((root_len_by_scheme.get(m_sch, 0) for m_sch, _ in covering), default=0)
+        deepest_k = tuple((m_sch, m_uri) for m_sch, m_uri in covering if root_len_by_scheme.get(m_sch, 0) == max_root_len)
+        deepest_k_schs = frozenset(m_sch for m_sch, _ in deepest_k)
+        has_coloc_k = ("project" in deepest_k_schs) and ("yscb.host" in deepest_k_schs)
+        return tuple((m_sch, m_uri) for m_sch, m_uri in deepest_k if not (m_sch == "yscb.host" and has_coloc_k))
+
+    cov_map = dict(covering)
+    if "project" in cov_map and _is_project_control_uri(cov_map["project"]):
+        raise YscbError(
+            ErrorCode.ACCESS_DENIED,
+            f"Module '{cfg.module_id}' cannot resolve control-plane path '{raw_label}'.",
+        )
+    if "yscb.host" in cov_map and _is_host_control_uri(cov_map["yscb.host"]):
+        raise YscbError(
+            ErrorCode.ACCESS_DENIED,
+            f"Module '{cfg.module_id}' cannot resolve control-plane path '{raw_label}'.",
+        )
+    deepest_schemes, exempt_host, exempt_yscb = _compute_effective_covering_schemes(covering, root_len_by_scheme)
+    for m_sch in deepest_schemes:
+        if m_sch in _KERNEL_ONLY_SCHEMES:
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                f"Module '{cfg.module_id}' cannot resolve path '{raw_label}' inside protected mount '{m_sch}://'.",
+            )
+    eff_candidates = tuple(
         (m_sch, m_uri)
-        for m_sch, m_uri in deepest
-        if (cfg.is_kernel or m_sch not in _KERNEL_ONLY_SCHEMES)
-        and not (m_sch == "yscb.host" and has_colocated_project)
+        for m_sch, m_uri in covering
+        if not (m_sch == "yscb.host" and exempt_host)
+        and not (m_sch == "yscb" and exempt_yscb)
+        and m_sch in deepest_schemes
+        and m_sch not in _KERNEL_ONLY_SCHEMES
     )
+    return eff_candidates
 
 
 class ScopedVfs:
-    """Module-scoped VFS facade enforcing '@/' expansion, cross-module isolation, and readonly guards."""
+    """綁定 `ModuleId` 之沙盒門面，執行 `@/` 展開、讀寫隔離、控制面遮蔽與唯讀穿透。Post-init Invariants：僅由 `VfsHub` 鑄造並以 `__slots__` 持不可變 `_VfsScopeConfig`，無自身鎖或控制代碼。"""
 
     __slots__ = ("_scope_cfg",)
 
     def _cfg(self) -> _VfsScopeConfig:
+        """要求實例經 `VfsHub` 鑄造 → 讀 `_scope_cfg` slot 並驗 `_VfsScopeConfig` 型別（無鎖/I/O）→ 回傳組態，直接呼叫 `ScopedVfs()` 拋 `RuntimeError`。"""
         try:
             cfg = self._scope_cfg
         except AttributeError as exc:
@@ -554,9 +805,11 @@ class ScopedVfs:
 
     @property
     def module_id(self) -> ModuleId:
+        """唯讀屬性，要求已初始化 → 經 `_cfg()` 讀取綁定之 `ModuleId`（核心為 `ModuleId('core')`，無鎖/I/O）→ 回傳 `ModuleId`，未初始化拋 `RuntimeError`。"""
         return self._cfg().module_id
 
     def bind_uri(self, uri: SemanticUri | str) -> SemanticUri:
+        """接收 `SemanticUri` 或純 `str`（拒子類別）→ 解析並以 `bind_module` 展開 `@`/`@/` 為 `module_id`（無鎖/I/O）→ 回傳 `SemanticUri`，違規拋 `ValueError`。"""
         cfg = self._cfg()
         if isinstance(uri, SemanticUri):
             parsed = uri
@@ -567,6 +820,7 @@ class ScopedVfs:
         return parsed.bind_module(cfg.module_id)
 
     def get_capabilities(self, uri: SemanticUri | str) -> VfsCapabilities:
+        """接收 `SemanticUri | str` → 查 provider 能力並依讀取隔離、寫入權及唯讀/`lstat` 遮罩位元 → 回傳 `VfsCapabilities`，異常拋 `ValueError`/`YscbError`。"""
         cfg = self._cfg()
         bound = self.bind_uri(uri)
         route = vfs_inspect_mount_route(cfg.mount_table, bound)
@@ -589,12 +843,15 @@ class ScopedVfs:
         return caps
 
     def can_read(self, uri: SemanticUri | str) -> bool:
+        """接收 `SemanticUri | str` → 委派 `get_capabilities(uri)` 驗路由與讀取隔離（含鎖與 OS 檢查）→ 回傳具 `READABLE` 之 `bool`，異常拋 `ValueError`/`YscbError`。"""
         return VfsCapabilities.READABLE in self.get_capabilities(uri)
 
     def can_write(self, uri: SemanticUri | str) -> bool:
+        """接收 `SemanticUri | str` → 委派 `get_capabilities(uri)` 驗寫入權、控制面與唯讀（含鎖/`lstat`）→ 回傳具 `WRITABLE` 之 `bool`，異常拋 `ValueError`/`YscbError`。"""
         return VfsCapabilities.WRITABLE in self.get_capabilities(uri)
 
     def exists(self, uri: SemanticUri | str) -> bool:
+        """接收 `SemanticUri | str` → 綁定 URI 驗讀取隔離後委派 `provider.exists` 做無 Symlink 探測 → 回傳 `bool`，越權或違規拋 `ValueError`/`YscbError`。"""
         cfg = self._cfg()
         bound = self.bind_uri(uri)
         route = vfs_inspect_mount_route(cfg.mount_table, bound)
@@ -602,6 +859,7 @@ class ScopedVfs:
         return route.provider.exists(bound)
 
     def stat(self, uri: SemanticUri | str) -> VfsStat:
+        """接收 `SemanticUri | str` → 驗讀取隔離後經 `provider.stat` 做 `lstat`，合併 `ReadonlyPolicy` 至 `is_readonly` → 回傳 `VfsStat`，越權拋 `YscbError`。"""
         cfg = self._cfg()
         bound = self.bind_uri(uri)
         route = vfs_inspect_mount_route(cfg.mount_table, bound)
@@ -623,6 +881,7 @@ class ScopedVfs:
         )
 
     def read_bytes(self, uri: SemanticUri | str) -> bytes:
+        """接收檔案 `SemanticUri | str` → 驗讀取隔離後委派 `provider.read_bytes` 防 Symlink 讀檔 → 回傳 `bytes`，缺檔、目錄或越權拋 OS 例外或 `YscbError`。"""
         cfg = self._cfg()
         bound = self.bind_uri(uri)
         route = vfs_inspect_mount_route(cfg.mount_table, bound)
@@ -630,10 +889,12 @@ class ScopedVfs:
         return route.provider.read_bytes(bound)
 
     def read_text(self, uri: SemanticUri | str, *, encoding: str = "utf-8") -> str:
+        """接收 URI 與 `encoding: str` → 驗編碼後經 `read_bytes` 讀檔解碼（不改換行）→ 回傳 `str`，異常拋 `ValueError`、`UnicodeDecodeError` 或 `YscbError`。"""
         require_pure_str(encoding, "encoding", non_empty=True)
         return self.read_bytes(uri).decode(encoding)
 
     def read_json(self, uri: SemanticUri | str) -> JsonValue:
+        """接收 JSON 檔 URI → 經 `read_bytes` 驗 `MAX_JSON_FILE_BYTES` 並禁重複鍵/非有限數解析 → 回傳 `JsonValue`，超限或越權拋 `YscbError`、語法錯拋 `ValueError`。"""
         raw_bytes = self.read_bytes(uri)
         if len(raw_bytes) > MAX_JSON_FILE_BYTES:
             raise YscbError(
@@ -643,7 +904,7 @@ class ScopedVfs:
         return _strict_parse_any_json_value(raw_bytes.decode("utf-8"))
 
     def open_read(self, uri: SemanticUri | str) -> BinaryIO:
-        """Open a readable binary stream for uri under module scope and read-isolation guards."""
+        """接收檔案 `SemanticUri | str` → 驗讀取隔離後經 `provider.open_read` 開啟唯讀串流 → 回傳呼叫端負責關閉之 `BinaryIO`，異常拋 OS 例外或 `YscbError`。"""
         cfg = self._cfg()
         bound = self.bind_uri(uri)
         route = vfs_inspect_mount_route(cfg.mount_table, bound)
@@ -655,7 +916,9 @@ class ScopedVfs:
         bound: SemanticUri,
         *,
         force_tunnel: bool,
+        owner_tunnel: bool = False,
     ) -> tuple[VfsMountRouteInfo, bool]:
+        """接收綁定 `SemanticUri` 與穿透旗標 → 解析路由、驗寫入權與唯讀穿透資格（不寫磁碟）→ 回傳 `(route, needs_tunnel)`，越權或唯讀違規拋 `YscbError`。"""
         cfg = self._cfg()
         route = vfs_inspect_mount_route(cfg.mount_table, bound)
         err_code = _check_scheme_write_error(cfg, bound, route)
@@ -669,7 +932,12 @@ class ScopedVfs:
         if backing_hp is not None:
             is_prot = cfg.readonly_policy.is_protected(backing_hp) or cfg.readonly_policy.is_os_readonly(backing_hp)
             if is_prot:
-                if not _has_tunnel_privilege(cfg, force_tunnel=force_tunnel):
+                if not _has_tunnel_privilege(
+                    cfg,
+                    force_tunnel=force_tunnel,
+                    owner_tunnel=owner_tunnel,
+                    backing_hp=backing_hp,
+                ):
                     raise YscbError(
                         ErrorCode.READONLY_VIOLATION,
                         f"Write denied on readonly-protected path '{backing_hp}' ('{bound}').",
@@ -679,12 +947,24 @@ class ScopedVfs:
                 needs_tunnel = True
         return (route, needs_tunnel)
 
-    def _write_bytes_impl(self, uri: SemanticUri | str, data: bytes, *, force_tunnel: bool) -> None:
+    def _write_bytes_impl(
+        self,
+        uri: SemanticUri | str,
+        data: bytes,
+        *,
+        force_tunnel: bool,
+        owner_tunnel: bool = False,
+    ) -> None:
+        """接收非根 URI、`bytes` 與穿透旗標 → 驗權後按需進 `authorized_write_tunnel` 解鎖、原子替換並記 `VfsEchoGuard` → 回傳 `None`，違規拋 `ValueError`/`YscbError`。"""
         if not isinstance(data, bytes):
             raise ValueError(f"write_bytes requires plain bytes, got {type(data).__name__}")
         cfg = self._cfg()
         bound = self.bind_uri(uri)
-        route, needs_tunnel = self._prepare_mutation(bound, force_tunnel=force_tunnel)
+        route, needs_tunnel = self._prepare_mutation(
+            bound,
+            force_tunnel=force_tunnel,
+            owner_tunnel=owner_tunnel,
+        )
         if not bound.rel_path:
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Operation requires a non-root file URI: '{bound}'.")
         provider = route.provider
@@ -722,6 +1002,7 @@ class ScopedVfs:
             _perform_write()
 
     def write_bytes(self, uri: SemanticUri | str, data: bytes) -> None:
+        """接收非根 URI 與 `data: bytes` → 委派 `_write_bytes_impl(force_tunnel=False)` 原子寫入並記回音指紋 → 回傳 `None`，違規拋 `ValueError`/`YscbError`。"""
         self._write_bytes_impl(uri, data, force_tunnel=False)
 
     def write_text(
@@ -732,24 +1013,34 @@ class ScopedVfs:
         encoding: str = "utf-8",
         normalize_lf: bool = True,
     ) -> None:
-        require_pure_str(text, "text")
-        require_pure_str(encoding, "encoding", non_empty=True)
-        require_pure_bool(normalize_lf, "normalize_lf")
-        out_text = text.replace("\r\n", "\n").replace("\r", "\n") if normalize_lf else text
-        self.write_bytes(uri, out_text.encode(encoding))
+        """接收 URI、`text: str`、`encoding` 與 `normalize_lf` → 經 `_encode_vfs_text` 驗純型別與 LF 編碼後委派 `write_bytes` 原子寫入 → 違規拋 `ValueError`/`YscbError`。"""
+        self.write_bytes(uri, _encode_vfs_text(text, encoding=encoding, normalize_lf=normalize_lf))
 
     def write_json(self, uri: SemanticUri | str, payload: JsonObject, *, indent: int = 2) -> None:
-        safe_indent = require_pure_int(indent, "indent", min_val=0, max_val=16)
-        normalized = clone_strict_json_object(payload, max_depth=MAX_USER_JSON_DEPTH, label="write_json payload")
-        try:
-            encoded = (json.dumps(normalized, indent=safe_indent, ensure_ascii=False, allow_nan=False) + "\n").encode(
-                "utf-8"
-            )
-        except RecursionError as exc:
-            raise ValueError("write_json payload exceeded maximum recursion depth.") from exc
-        self.write_bytes(uri, encoded)
+        """接收 URI、`JsonObject` 與 `indent`（`0..16`）→ 經 `_encode_vfs_json` 驗嚴格 JSON 與 UTF-8+LF 編碼後委派 `write_bytes` 寫入 → 違規拋 `ValueError`/`YscbError`。"""
+        self.write_bytes(uri, _encode_vfs_json(payload, indent=indent, label="write_json"))
+
+    def write_bytes_through_readonly(self, uri: SemanticUri | str, data: bytes) -> None:
+        """接收非根 URI 與 `data: bytes` → 以 `owner_tunnel=True` 經 `_write_bytes_impl` 解鎖、原子覆寫並重鎖 → 回傳 `None`，無權拋 `ValueError`/`YscbError`。"""
+        self._write_bytes_impl(uri, data, force_tunnel=False, owner_tunnel=True)
+
+    def write_text_through_readonly(
+        self,
+        uri: SemanticUri | str,
+        text: str,
+        *,
+        encoding: str = "utf-8",
+        normalize_lf: bool = True,
+    ) -> None:
+        """接收 URI、`text: str`、`encoding` 與 `normalize_lf` → 經 `_encode_vfs_text` 編碼後動態分派 `self.write_bytes_through_readonly` 寫入 → 違規拋 `ValueError`/`YscbError`。"""
+        self.write_bytes_through_readonly(uri, _encode_vfs_text(text, encoding=encoding, normalize_lf=normalize_lf))
+
+    def write_json_through_readonly(self, uri: SemanticUri | str, payload: JsonObject, *, indent: int = 2) -> None:
+        """接收 URI、`JsonObject` 與 `indent` → 經 `_encode_vfs_json` 編碼後動態分派 `self.write_bytes_through_readonly` 穿透寫入 → 違規拋 `ValueError`/`YscbError`。"""
+        self.write_bytes_through_readonly(uri, _encode_vfs_json(payload, indent=indent, label="write_json_through_readonly"))
 
     def mkdir(self, uri: SemanticUri | str, *, parents: bool = True) -> None:
+        """接收目錄 URI 與 `parents: bool` → 審核寫入權後經 `provider.mkdir`（核心別名轉 `vfs_kernel_mkdir`）建目錄 → 回傳 `None`，異常拋 `YscbError`/`OSError`。"""
         require_pure_bool(parents, "parents")
         cfg = self._cfg()
         bound = self.bind_uri(uri)
@@ -770,38 +1061,116 @@ class ScopedVfs:
             return
         provider.mkdir(bound, parents=parents)
 
-    def delete(self, uri: SemanticUri | str, *, recursive: bool = False) -> bool:
+    def _delete_impl(
+        self,
+        uri: SemanticUri | str,
+        *,
+        recursive: bool,
+        owner_tunnel: bool,
+    ) -> bool:
+        """接收非根 URI、`recursive` 與 `owner_tunnel` → 驗子掛載/控制面/唯讀，穿透解鎖失敗逆序回滾並記 `-1` 墓碑 → 回傳刪除 `bool`，違規拋 `YscbError`。"""
         require_pure_bool(recursive, "recursive")
         cfg = self._cfg()
         bound = self.bind_uri(uri)
-        route, needs_tunnel = self._prepare_mutation(bound, force_tunnel=False)
+        route, needs_tunnel = self._prepare_mutation(bound, force_tunnel=False, owner_tunnel=owner_tunnel)
         if not bound.rel_path:
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Delete operation requires a non-root URI: '{bound}'.")
         provider = route.provider
         backing_hp = route.unmasked_host_path
+        has_global_tunnel = _has_tunnel_privilege(cfg, force_tunnel=False)
+        if backing_hp is not None:
+            _assert_no_protected_submount_descendant(cfg, backing_hp, "delete")
         if backing_hp is not None and recursive:
-            _assert_no_protected_submount_descendant(cfg, backing_hp, "recursively delete")
-            if not _has_tunnel_privilege(cfg, force_tunnel=False):
-                _assert_subtree_not_readonly_protected(cfg.readonly_policy, backing_hp)
+            _assert_no_covering_control_in_subtree(cfg, backing_hp, bound, "recursively delete")
+            if not has_global_tunnel:
+                _assert_subtree_not_readonly_protected(
+                    cfg.readonly_policy,
+                    backing_hp,
+                    owner_for_tunnel=(cfg.module_id.value if owner_tunnel else None),
+                )
         subtree_files: list[tuple[HostPath, str]] = (
             _collect_subtree_regular_files(backing_hp, limit=_MAX_SUBTREE_ECHO_FILES)
             if (backing_hp is not None and recursive)
             else []
         )
-        with ExitStack() as stack:
-            if backing_hp is not None and needs_tunnel and os.path.isfile(str(backing_hp)):
-                stack.enter_context(cfg.readonly_policy.authorized_write_tunnel(backing_hp))
-            if cfg.is_kernel:
-                deleted = vfs_kernel_delete(route.terminal_provider, route.terminal_uri, recursive=recursive)
-            else:
-                deleted = provider.delete(bound, recursive=recursive)
+        unlocked_files_rb: list[HostPath] = []
+        unlocked_raw_files_rb: list[tuple[str, int]] = []
+        unlocked_dirs_rb: list[tuple[str, int]] = []
+        try:
+            with ExitStack() as stack:
+                if backing_hp is not None and needs_tunnel and os.path.isfile(str(backing_hp)):
+                    stack.enter_context(cfg.readonly_policy.authorized_write_tunnel(backing_hp))
+                elif backing_hp is not None and recursive and (owner_tunnel or has_global_tunnel) and os.path.isdir(str(backing_hp)):
+                    for cur_d, ents in walk_nonsymlink_dir_tree(str(backing_hp), ignored_dir_prefixes=()):
+                        if not IS_WINDOWS:
+                            try:
+                                d_mode = stat.S_IMODE(os.lstat(cur_d).st_mode)
+                                if (d_mode & (stat.S_IWUSR | stat.S_IXUSR)) != (stat.S_IWUSR | stat.S_IXUSR):
+                                    os.chmod(cur_d, d_mode | stat.S_IWUSR | stat.S_IXUSR)
+                                    unlocked_dirs_rb.append((cur_d, d_mode))
+                            except OSError:
+                                pass
+                        for ent in ents:
+                            if ent.is_symlink() or is_symlink_or_reparse(ent.path) or ent.is_dir(follow_symlinks=False):
+                                continue
+                            try:
+                                c_hp = HostPath(ent.path)
+                            except ValueError:
+                                if not IS_WINDOWS:
+                                    try:
+                                        f_mode = stat.S_IMODE(os.lstat(ent.path).st_mode)
+                                        if (f_mode & stat.S_IWUSR) == 0:
+                                            os.chmod(ent.path, f_mode | stat.S_IWUSR)
+                                            unlocked_raw_files_rb.append((ent.path, f_mode))
+                                    except OSError:
+                                        pass
+                                continue
+                            if cfg.readonly_policy.is_os_readonly(c_hp):
+                                cfg.readonly_policy.unlock_file(c_hp)
+                                unlocked_files_rb.append(c_hp)
+                if cfg.is_kernel:
+                    deleted = vfs_kernel_delete(route.terminal_provider, route.terminal_uri, recursive=recursive)
+                else:
+                    deleted = provider.delete(bound, recursive=recursive)
+        # Why: 遞迴穿透刪除失敗時須確認非 Symlink 後逆序還原檔案與目錄唯讀位元，防殘留半解鎖子樹。
+        except BaseException as exc:
+            for raw_f, orig_fm in reversed(unlocked_raw_files_rb):
+                if os.path.isfile(raw_f) and not is_symlink_or_reparse(raw_f):
+                    try:
+                        os.chmod(raw_f, orig_fm)
+                    except OSError:
+                        pass
+            for c_hp in unlocked_files_rb:
+                if os.path.isfile(str(c_hp)) and not is_symlink_or_reparse(str(c_hp)):
+                    try:
+                        cfg.readonly_policy.lock_file(c_hp)
+                    except (OSError, YscbError):
+                        pass
+            for raw_d, orig_m in reversed(unlocked_dirs_rb):
+                if os.path.isdir(raw_d) and not is_symlink_or_reparse(raw_d):
+                    try:
+                        os.chmod(raw_d, orig_m)
+                    except OSError:
+                        pass
+            if isinstance(exc, PermissionError):
+                raise YscbError(ErrorCode.ACCESS_DENIED, f"Permission denied deleting '{bound}': {exc}") from exc
+            raise
         if deleted and backing_hp is not None:
             cfg.echo_guard.record_write(backing_hp, -1, -1, -1)
             for child_hp, _rel_sub in subtree_files:
                 cfg.echo_guard.record_write(child_hp, -1, -1, -1)
         return deleted
 
+    def delete(self, uri: SemanticUri | str, *, recursive: bool = False) -> bool:
+        """接收非根 URI 與 `recursive: bool` → 以 `owner_tunnel=False` 經 `_delete_impl` 擋控制面與唯讀項 → 已刪回傳 `True`、缺檔 `False`，違規拋 `OSError`/`YscbError`。"""
+        return self._delete_impl(uri, recursive=recursive, owner_tunnel=False)
+
+    def delete_through_readonly(self, uri: SemanticUri | str, *, recursive: bool = False) -> bool:
+        """接收非根 URI 與 `recursive: bool` → 以 `owner_tunnel=True` 經 `_delete_impl` 解鎖刪除唯讀項 → 回傳是否刪除之 `bool`，無擁有權或越權拋 `YscbError`。"""
+        return self._delete_impl(uri, recursive=recursive, owner_tunnel=True)
+
     def move(self, src: SemanticUri | str, dst: SemanticUri | str) -> None:
+        """接收非根雙端 URI → 驗寫入/子掛載/控制面/Symlink/唯讀，原子搬移並遷唯讀與回音，`EXDEV` 轉跨掛載搬移 → 回傳 `None`，違規拋例外。"""
         cfg = self._cfg()
         bound_src = self.bind_uri(src)
         bound_dst = self.bind_uri(dst)
@@ -818,8 +1187,11 @@ class ScopedVfs:
             _assert_no_protected_submount_descendant(cfg, src_hp, "move")
             if not _has_tunnel_privilege(cfg, force_tunnel=False):
                 _assert_subtree_not_readonly_protected(cfg.readonly_policy, src_hp)
+        has_move_tunnel = _has_tunnel_privilege(cfg, force_tunnel=False)
         if dst_hp is not None:
             _assert_no_protected_submount_descendant(cfg, dst_hp, "overwrite via move")
+            if not has_move_tunnel and os.path.lexists(str(dst_hp)):
+                _assert_subtree_not_readonly_protected(cfg.readonly_policy, dst_hp)
 
         src_st = self.stat(bound_src)
         if not src_st.exists:
@@ -827,7 +1199,12 @@ class ScopedVfs:
 
         term_src = src_route.terminal_uri
         term_dst = dst_route.terminal_uri
-        if term_src == term_dst or (src_hp is not None and dst_hp is not None and src_hp == dst_hp):
+        if term_src == term_dst or (
+            src_hp is not None
+            and dst_hp is not None
+            and os.path.normpath(str(src_hp)) == os.path.normpath(str(dst_hp))
+            and term_src.rel_path.rsplit("/", 1)[-1] == term_dst.rel_path.rsplit("/", 1)[-1]
+        ):
             return
 
         if src_hp is not None and dst_hp is not None:
@@ -836,11 +1213,121 @@ class ScopedVfs:
             if norm_dst.startswith(f"{norm_src}{os.sep}") or norm_src.startswith(f"{norm_dst}{os.sep}"):
                 raise ValueError(f"Cannot move overlapping ancestor/descendant paths: '{bound_src}' -> '{bound_dst}'")
 
-        moved_children: list[tuple[HostPath, str]] = (
-            _collect_subtree_regular_files(src_hp, limit=_MAX_SUBTREE_ECHO_FILES // 2)
-            if (src_st.is_dir and src_hp is not None)
-            else []
+        relocated_ro_children: list[tuple[HostPath, HostPath, bool, bool, bool]] = []
+        moved_children: list[tuple[HostPath, str]] = []
+        echo_limit = _MAX_SUBTREE_ECHO_FILES // 2
+        single_src_ro = (
+            (not src_st.is_dir)
+            and src_hp is not None
+            and dst_hp is not None
+            and cfg.readonly_policy.is_os_readonly(src_hp)
         )
+        single_src_prot = (
+            (not src_st.is_dir)
+            and src_hp is not None
+            and cfg.readonly_policy.is_protected(src_hp)
+        )
+        if src_st.is_dir and src_hp is not None and dst_hp is not None:
+            if os.path.isdir(str(dst_hp)):
+                _assert_no_covering_control_in_subtree(cfg, dst_hp, bound_dst, "overwrite via move")
+            move_root_lens = {
+                m_sch: len(m_root.comparison_key.rstrip("/\\"))
+                for m_sch, m_root in vfs_list_physical_mount_roots(cfg.mount_table)
+            }
+            src_cov_schemes = {
+                m_sch for m_sch, _ in cfg.mount_table.iter_covering_mounts(src_hp)
+            } | {bound_src.scheme, src_route.terminal_uri.scheme}
+            dst_cov_schemes = {
+                m_sch for m_sch, _ in cfg.mount_table.iter_covering_mounts(dst_hp)
+            } | {bound_dst.scheme, dst_route.terminal_uri.scheme}
+            checks_git_ctrl = (not cfg.is_kernel) and bool((src_cov_schemes | dst_cov_schemes) & {"project", "yscb.host", "yscb"})
+            for cur_root, dirnames, filenames in os.walk(str(src_hp), followlinks=False):
+                rel_dir = os.path.relpath(cur_root, str(src_hp)).replace("\\", "/")
+                rel_prefix = "" if rel_dir == "." else f"{rel_dir}/"
+                for sub_name in (*dirnames, *filenames):
+                    sub_full = os.path.join(cur_root, sub_name)
+                    if os.path.islink(sub_full) or is_symlink_or_reparse(sub_full):
+                        raise YscbError(
+                            ErrorCode.SECURITY_GATED,
+                            f"Refusing to move directory subtree containing symlink or reparse point under '{bound_src}'.",
+                        )
+                if checks_git_ctrl and any(d.lower() == ".git" for d in (*dirnames, *filenames)):
+                    raise YscbError(
+                        ErrorCode.ACCESS_DENIED,
+                        f"Module '{cfg.module_id}' cannot move '.git' control metadata from '{bound_src}' to '{bound_dst}'.",
+                    )
+                for dn in dirnames:
+                    rel_d = f"{rel_prefix}{dn}"
+                    try:
+                        cand_src_dir = HostPath(os.path.join(cur_root, dn))
+                    except ValueError as exc:
+                        raise YscbError(
+                            ErrorCode.ACCESS_DENIED,
+                            f"Invalid source directory segment '{dn}' during move from '{bound_src}': {exc}",
+                        ) from exc
+                    if _is_covering_control_host_path(cfg, cand_src_dir, move_root_lens):
+                        raise YscbError(
+                            ErrorCode.ACCESS_DENIED,
+                            f"Module '{cfg.module_id}' cannot move protected control path '{dn}' under '{bound_src}'.",
+                        )
+                    try:
+                        cand_dst_dir = HostPath(os.path.join(str(dst_hp), *rel_d.split("/")))
+                    except ValueError as exc:
+                        raise YscbError(
+                            ErrorCode.ACCESS_DENIED,
+                            f"Invalid directory segment '{rel_d}' during move to '{bound_dst}': {exc}",
+                        ) from exc
+                    if _is_covering_control_host_path(cfg, cand_dst_dir, move_root_lens):
+                        raise YscbError(
+                            ErrorCode.ACCESS_DENIED,
+                            f"Module '{cfg.module_id}' cannot move directory '{rel_d}' onto protected control path under '{bound_dst}'.",
+                        )
+                for fn in filenames:
+                    rel_sub = f"{rel_prefix}{fn}"
+                    try:
+                        cand_src_child = HostPath(os.path.join(cur_root, fn))
+                    except ValueError as exc:
+                        raise YscbError(
+                            ErrorCode.ACCESS_DENIED,
+                            f"Invalid source file segment '{fn}' during move from '{bound_src}': {exc}",
+                        ) from exc
+                    if _is_covering_control_host_path(cfg, cand_src_child, move_root_lens):
+                        raise YscbError(
+                            ErrorCode.ACCESS_DENIED,
+                            f"Module '{cfg.module_id}' cannot move protected control path '{fn}' under '{bound_src}'.",
+                        )
+                    try:
+                        cand_dst_child = HostPath(os.path.join(str(dst_hp), *rel_sub.split("/")))
+                    except ValueError as exc:
+                        raise YscbError(
+                            ErrorCode.ACCESS_DENIED,
+                            f"Invalid file segment '{rel_sub}' during move to '{bound_dst}': {exc}",
+                        ) from exc
+                    if _is_covering_control_host_path(cfg, cand_dst_child, move_root_lens):
+                        raise YscbError(
+                            ErrorCode.ACCESS_DENIED,
+                            f"Module '{cfg.module_id}' cannot move file '{rel_sub}' onto protected control path under '{bound_dst}'.",
+                        )
+                    dst_child_prot = cfg.readonly_policy.is_protected(cand_dst_child)
+                    if dst_child_prot and not has_move_tunnel:
+                        raise YscbError(
+                            ErrorCode.READONLY_VIOLATION,
+                            f"Move destination child '{rel_sub}' under '{bound_dst}' is protected by ReadonlyPolicy.",
+                        )
+                    src_child_prot = cfg.readonly_policy.is_protected(cand_src_child)
+                    src_child_ro = cfg.readonly_policy.is_os_readonly(cand_src_child)
+                    if dst_child_prot or src_child_prot or src_child_ro:
+                        relocated_ro_children.append(
+                            (cand_src_child, cand_dst_child, src_child_prot, dst_child_prot, src_child_ro)
+                        )
+                    if (
+                        len(moved_children) < echo_limit
+                        and not is_atomic_staging_filename(fn)
+                        and not any(seg.startswith((".tmp_", ".staging_")) for seg in rel_sub.split("/")[:-1])
+                    ):
+                        moved_children.append((cand_src_child, os.path.normpath(rel_sub)))
+        elif src_st.is_dir and src_hp is not None:
+            moved_children = _collect_subtree_regular_files(src_hp, limit=echo_limit)
 
         if term_src.scheme == term_dst.scheme:
             s_rel = term_src.rel_path
@@ -849,19 +1336,42 @@ class ScopedVfs:
                 raise ValueError(f"Cannot move overlapping ancestor/descendant URIs: '{bound_src}' -> '{bound_dst}'")
             term_prov = src_route.terminal_provider
             if cfg.is_kernel or VfsCapabilities.WRITABLE in term_prov.base_capabilities:
-                with ExitStack() as stack:
-                    if src_tunnel and src_hp is not None and os.path.isfile(str(src_hp)):
-                        stack.enter_context(cfg.readonly_policy.authorized_write_tunnel(src_hp))
-                    if dst_tunnel and dst_hp is not None:
-                        stack.enter_context(cfg.readonly_policy.authorized_write_tunnel(dst_hp))
-                    if cfg.is_kernel:
-                        vfs_kernel_move(term_prov, term_src, term_dst)
-                    else:
-                        term_prov.move(term_src, term_dst)
-                self._record_move_echo(src_hp, dst_hp, moved_children)
-                return
+                try:
+                    with ExitStack() as stack:
+                        if src_tunnel and src_hp is not None and os.path.isfile(str(src_hp)):
+                            stack.enter_context(cfg.readonly_policy.authorized_write_tunnel(src_hp))
+                        if dst_tunnel and dst_hp is not None:
+                            stack.enter_context(cfg.readonly_policy.authorized_write_tunnel(dst_hp))
+                        if cfg.is_kernel:
+                            vfs_kernel_move(term_prov, term_src, term_dst)
+                        else:
+                            term_prov.move(term_src, term_dst)
+                    if not src_st.is_dir and src_hp is not None and dst_hp is not None:
+                        vfs_relocate_readonly_entry(
+                            cfg.readonly_policy,
+                            src_hp,
+                            dst_hp,
+                            src_protected=single_src_prot,
+                            dst_protected=cfg.readonly_policy.is_protected(dst_hp),
+                            was_src_os_ro=single_src_ro,
+                        )
+                    for s_ch, d_ch, s_pr, d_pr, s_ro in relocated_ro_children:
+                        vfs_relocate_readonly_entry(
+                            cfg.readonly_policy,
+                            s_ch,
+                            d_ch,
+                            src_protected=s_pr,
+                            dst_protected=d_pr,
+                            was_src_os_ro=s_ro,
+                        )
+                    self._record_move_echo(src_hp, dst_hp, moved_children)
+                    return
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
 
-        if src_hp is not None and dst_hp is not None:
+        # Why: 跨 Scheme 移入 config.local:// 必須經由 _cross_provider_move 原子重寫以強制套用 0o700/0o600 與 Win32 擁有者專屬 DACL，禁止直接 os.replace 帶入外部寬鬆權限。
+        if src_hp is not None and dst_hp is not None and term_dst.scheme != "config.local":
             raw_src = str(src_hp)
             raw_dst = str(dst_hp)
             if has_symlink_raw_path(raw_src) or has_symlink_raw_path(raw_dst):
@@ -878,7 +1388,26 @@ class ScopedVfs:
                         stack.enter_context(cfg.readonly_policy.authorized_write_tunnel(src_hp))
                     if dst_tunnel:
                         stack.enter_context(cfg.readonly_policy.authorized_write_tunnel(dst_hp))
+                    vfs_prepare_move_collision(raw_src, raw_dst, err_dst=str(bound_dst))
                     vfs_replace_entry_with_retry(raw_src, raw_dst)
+                if not src_st.is_dir:
+                    vfs_relocate_readonly_entry(
+                        cfg.readonly_policy,
+                        src_hp,
+                        dst_hp,
+                        src_protected=single_src_prot,
+                        dst_protected=cfg.readonly_policy.is_protected(dst_hp),
+                        was_src_os_ro=single_src_ro,
+                    )
+                for s_ch, d_ch, s_pr, d_pr, s_ro in relocated_ro_children:
+                    vfs_relocate_readonly_entry(
+                        cfg.readonly_policy,
+                        s_ch,
+                        d_ch,
+                        src_protected=s_pr,
+                        dst_protected=d_pr,
+                        was_src_os_ro=s_ro,
+                    )
                 self._record_move_echo(src_hp, dst_hp, moved_children)
                 return
             except OSError as exc:
@@ -893,6 +1422,7 @@ class ScopedVfs:
         dst_hp: Optional[HostPath],
         moved_children: Sequence[tuple[HostPath, str]],
     ) -> None:
+        """接收選填雙端 `HostPath` 與子檔清單 → 來源寫 `VfsEchoGuard` `-1` 墓碑，目的 `lstat` 記 `(mtime_ns, size, ino)` → 回傳 `None`，缺檔略過 `OSError`。"""
         cfg = self._cfg()
         if src_hp is not None:
             cfg.echo_guard.record_write(src_hp, -1, -1, -1)
@@ -918,27 +1448,77 @@ class ScopedVfs:
                     continue
 
     def _cross_provider_move(self, bound_src: SemanticUri, bound_dst: SemanticUri) -> None:
+        """接收跨掛載雙端 URI → 驗空目錄及子樹 `.git`/寫入/唯讀防線，以 `mkdir`/`read_bytes`/`write_bytes` 複製後刪來源 → 回傳 `None`，違規拋 `OSError`/`YscbError`。"""
         src_st = self.stat(bound_src)
         if not src_st.exists:
             raise FileNotFoundError(f"Source URI does not exist: '{bound_src}'")
+        dst_st = self.stat(bound_dst)
         if not src_st.is_dir:
+            if dst_st.exists and dst_st.is_dir:
+                raise IsADirectoryError(errno.EISDIR, "Destination is a directory", str(bound_dst))
             payload = self.read_bytes(bound_src)
             self.write_bytes(bound_dst, payload)
             self.delete(bound_src, recursive=False)
             return
-        self.mkdir(bound_dst, parents=True)
+        if dst_st.exists:
+            if not dst_st.is_dir:
+                raise NotADirectoryError(errno.ENOTDIR, "Destination is not a directory", str(bound_dst))
+            if any(True for _ in self.iter_entries(bound_dst, recursive=False)):
+                raise OSError(errno.ENOTEMPTY, "Destination directory is not empty", str(bound_dst))
+        cfg = self._cfg()
+        src_route_chk, _ = self._prepare_mutation(bound_src, force_tunnel=False)
+        dst_route_chk, _ = self._prepare_mutation(bound_dst, force_tunnel=False)
+        has_move_tunnel = _has_tunnel_privilege(cfg, force_tunnel=False)
+        src_root_hp = src_route_chk.unmasked_host_path
+        dst_root_hp = dst_route_chk.unmasked_host_path
+        checks_git_ctrl = False
+        if not cfg.is_kernel:
+            src_cov_schemes = (
+                {m_sch for m_sch, _ in cfg.mount_table.iter_covering_mounts(src_root_hp)}
+                if src_root_hp is not None
+                else set()
+            ) | {bound_src.scheme, src_route_chk.terminal_uri.scheme}
+            dst_cov_schemes = (
+                {m_sch for m_sch, _ in cfg.mount_table.iter_covering_mounts(dst_root_hp)}
+                if dst_root_hp is not None
+                else set()
+            ) | {bound_dst.scheme, dst_route_chk.terminal_uri.scheme}
+            checks_git_ctrl = bool((src_cov_schemes | dst_cov_schemes) & {"project", "yscb.host", "yscb"})
+            if checks_git_ctrl and _has_git_control_segment(bound_dst.rel_path):
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    f"Module '{cfg.module_id}' cannot move into '.git' control metadata '{bound_dst}'.",
+                )
         base_len = len(bound_src.rel_path) + (1 if bound_src.rel_path else 0)
+        planned: list[tuple[SemanticUri, SemanticUri, bool]] = []
         for child_uri in list(self.iter_entries(bound_src, recursive=True)):
             sub_rel = child_uri.rel_path[base_len:]
+            if checks_git_ctrl and any(seg.lower() == ".git" for seg in sub_rel.split("/") if seg):
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    f"Module '{cfg.module_id}' cannot move '.git' control metadata into '{bound_dst}'.",
+                )
             target_child = bound_dst.join(sub_rel)
+            child_dst_route, _ = self._prepare_mutation(target_child, force_tunnel=False)
+            _ = self._prepare_mutation(child_uri, force_tunnel=False)
+            child_dst_hp = child_dst_route.unmasked_host_path
+            if child_dst_hp is not None and cfg.readonly_policy.is_protected(child_dst_hp) and not has_move_tunnel:
+                raise YscbError(
+                    ErrorCode.READONLY_VIOLATION,
+                    f"Move destination child '{sub_rel}' under '{bound_dst}' is protected by ReadonlyPolicy.",
+                )
             child_st = self.stat(child_uri)
-            if child_st.is_dir:
+            planned.append((child_uri, target_child, child_st.is_dir))
+        self.mkdir(bound_dst, parents=True)
+        for child_uri, target_child, is_dir_child in planned:
+            if is_dir_child:
                 self.mkdir(target_child, parents=True)
             else:
                 self.write_bytes(target_child, self.read_bytes(child_uri))
         self.delete(bound_src, recursive=True)
 
     def iter_entries(self, uri: SemanticUri | str, *, recursive: bool = False) -> Iterator[SemanticUri]:
+        """接收目錄 URI 與 `recursive: bool` → 驗讀取隔離後經 `provider.iter_entries` 惰性列舉並過濾 → 回傳 `Iterator[SemanticUri]`，違規拋例外。"""
         require_pure_bool(recursive, "recursive")
         cfg = self._cfg()
         bound = self.bind_uri(uri)
@@ -950,6 +1530,7 @@ class ScopedVfs:
         return _filter_readable_entries(cfg, raw_entries)
 
     def try_get_physical_path(self, uri: SemanticUri | str) -> Optional[HostPath]:
+        """接收 `SemanticUri | str` → 驗讀取隔離（允探 `storage.local://` 根）後查實體路徑（無寫入）→ 實體回傳 `HostPath`、虛擬 `None`，越權拋 `YscbError`。"""
         cfg = self._cfg()
         bound = self.bind_uri(uri)
         route = vfs_inspect_mount_route(cfg.mount_table, bound)
@@ -957,8 +1538,8 @@ class ScopedVfs:
         return route.provider.try_get_physical_path(bound)
 
     def glob(self, uri_dir: SemanticUri | str, pattern: str) -> tuple[SemanticUri, ...]:
-        """Return deterministically sorted file SemanticUris under uri_dir matching a relative POSIX glob pattern."""
-        rx = _compile_posix_glob_pattern(pattern)
+        """接收 `uri_dir` 與相對 `pattern` → 編譯萬用字元並驗讀取權（缺檔回傳 `()`），遞迴篩一般檔排序 → 回傳 `tuple[SemanticUri, ...]`，違規拋 `ValueError`/`YscbError`。"""
+        glob_matches = _compile_posix_glob_pattern(pattern)
         cfg = self._cfg()
         bound_dir = self.bind_uri(uri_dir)
         route = vfs_inspect_mount_route(cfg.mount_table, bound_dir)
@@ -975,7 +1556,7 @@ class ScopedVfs:
                 rel_sub = entry_uri.rel_path[len(base_prefix) :]
             else:
                 rel_sub = entry_uri.rel_path
-            if not rel_sub or not rx.fullmatch(rel_sub):
+            if not rel_sub or not glob_matches(rel_sub):
                 continue
             ent_st = self.stat(entry_uri)
             if not ent_st.exists or ent_st.is_dir:
@@ -984,7 +1565,7 @@ class ScopedVfs:
         return tuple(sorted(matches, key=str))
 
     def resolve_caller_uri(self, raw_path: str, caller_cwd: HostPath) -> SemanticUri:
-        """Resolve a caller-supplied URI or local relative/absolute path into an accessible SemanticUri."""
+        """不可信入口，接收 `raw_path` 與 `caller_cwd` → 擋控制字元、UNC、`:` 與 Symlink，收斂至最深掛載 → 回傳 `SemanticUri`，違規拋 `ValueError`/`YscbError`。"""
         require_pure_str(raw_path, "raw_path", non_empty=True)
         if not isinstance(caller_cwd, HostPath):
             raise ValueError(f"resolve_caller_uri requires HostPath caller_cwd, got {caller_cwd!r}")
@@ -994,6 +1575,11 @@ class ScopedVfs:
         cfg = self._cfg()
         if "://" in clean:
             bound = self.bind_uri(clean)
+            if not cfg.is_kernel and bound.scheme in _KERNEL_ONLY_SCHEMES:
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    f"Module '{cfg.module_id}' is not permitted to resolve protected URI '{bound}'.",
+                )
             try:
                 route = vfs_inspect_mount_route(cfg.mount_table, bound)
             except YscbError as exc:
@@ -1002,6 +1588,22 @@ class ScopedVfs:
                     isinstance(cause, YscbError) and cause.detail.code == ErrorCode.SECURITY_GATED
                 ):
                     raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink path behind URI '{bound}'.") from exc
+                if exc.detail.code == ErrorCode.URI_UNDEFINED:
+                    rules_by_scheme = {r.scheme: r for r in cfg.mount_table.list_rules()}
+                    cur_scheme = bound.scheme
+                    visited_schemes: set[str] = set()
+                    while cur_scheme not in visited_schemes:
+                        visited_schemes.add(cur_scheme)
+                        if not cfg.is_kernel and cur_scheme in _KERNEL_ONLY_SCHEMES:
+                            raise YscbError(
+                                ErrorCode.ACCESS_DENIED,
+                                f"Module '{cfg.module_id}' is not permitted to resolve protected URI '{bound}'.",
+                            ) from exc
+                        rule = rules_by_scheme.get(cur_scheme)
+                        if rule is None or rule.target_uri is None:
+                            break
+                        cur_scheme = rule.target_uri.scheme
+                    raise
                 raise YscbError(ErrorCode.ACCESS_DENIED, f"Mount scheme is unavailable for '{bound}': {exc.detail.message}") from exc
             if not cfg.is_kernel and (
                 bound.scheme in _KERNEL_ONLY_SCHEMES or route.terminal_uri.scheme in _KERNEL_ONLY_SCHEMES
@@ -1017,6 +1619,19 @@ class ScopedVfs:
                     raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink path behind URI '{bound}'.")
                 _ = _select_deepest_allowed_mounts(cfg, route.unmasked_host_path, clean)
             return bound
+        is_unc_input = (len(clean) >= 2 and clean[0] in ("\\", "/") and clean[1] in ("\\", "/")) or PureWindowsPath(clean).drive.startswith("\\\\")
+        if IS_WINDOWS and is_unc_input:
+            cand_share = PureWindowsPath(clean.replace("/", "\\")).drive.lower()
+            allowed_shares = {
+                PureWindowsPath(str(m_root).replace("/", "\\")).drive.lower()
+                for _m_sch, m_root in vfs_list_physical_mount_roots(cfg.mount_table)
+                if PureWindowsPath(str(m_root).replace("/", "\\")).drive.startswith("\\\\")
+            }
+            if not cand_share or cand_share not in allowed_shares:
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    f"UNC network path '{clean}' is outside all mounted local workspace VFS roots.",
+                )
         cand = Path(clean)
         if (cand.drive or cand.anchor) and not cand.is_absolute():
             raise ValueError(f"Half-qualified drive or root-relative path is forbidden: {raw_path!r}")
@@ -1025,7 +1640,7 @@ class ScopedVfs:
             raise ValueError(f"Illegal drive or stream syntax in path: {raw_path!r}")
         raw_joined = str(cand) if cand.is_absolute() else os.path.join(str(caller_cwd), clean)
         _assert_no_uncollapsed_raw_symlink(raw_joined, clean)
-        norm_raw = os.path.normpath(raw_joined)
+        norm_raw = os.path.normpath(normalize_posix_root_alias(raw_joined))
         if has_symlink_raw_path(norm_raw) or is_symlink_or_reparse(norm_raw):
             raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink path: '{clean}'.")
         target_hp = HostPath(norm_raw)
@@ -1044,13 +1659,322 @@ class ScopedVfs:
         _assert_scheme_read_allowed(cfg, chosen_uri, chosen_route)
         return chosen_uri
 
+    def import_tree_dereferencing_symlinks(self, src_dir: HostPath, dst_uri: SemanticUri | str) -> int:
+        """外部匯入入口，接收 `src_dir: HostPath` 與 `dst_uri` → 驗不重疊與隔離，40 跳內解參考相對 Symlink 並 `O_NOFOLLOW` 讀寫 → 回傳檔數 `int`，違規拋 `YscbError`。"""
+        if not isinstance(src_dir, HostPath):
+            raise ValueError(f"import_tree_dereferencing_symlinks requires HostPath src_dir, got {src_dir!r}")
+        raw_input_src = str(src_dir)
+        if not os.path.lexists(raw_input_src):
+            raise FileNotFoundError(f"Source directory does not exist: '{src_dir}'")
+        if is_symlink_or_reparse(raw_input_src) or has_symlink_raw_path(raw_input_src):
+            raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink or reparse import root: '{src_dir}'")
+        raw_root = safe_realpath(raw_input_src)
+        if not os.path.isdir(raw_root):
+            raise FileNotFoundError(f"Source directory does not exist: '{src_dir}'")
+        norm_root = os.path.normcase(raw_root)
+
+        cfg = self._cfg()
+        bound_dst = self.bind_uri(dst_uri)
+        dst_route = vfs_inspect_mount_route(cfg.mount_table, bound_dst)
+        w_err = _check_scheme_write_error(cfg, bound_dst, dst_route)
+        if w_err is not None:
+            raise YscbError(w_err, f"Module '{cfg.module_id}' is not permitted to write '{bound_dst}'.")
+
+        src_hp = HostPath(raw_root)
+        if not cfg.is_kernel:
+            covering = cfg.mount_table.iter_covering_mounts(src_hp)
+            for _m_sch, m_uri in covering:
+                if _is_foreign_read_isolated_uri(cfg, m_uri, allow_storage_local_root=False):
+                    raise YscbError(ErrorCode.ACCESS_DENIED, f"Module '{cfg.module_id}' cannot import foreign private path '{src_dir}'.")
+            if covering:
+                phys_roots = {
+                    m_sch: len(safe_realpath(str(m_root)).rstrip("/\\"))
+                    for m_sch, m_root in vfs_list_physical_mount_roots(cfg.mount_table)
+                }
+                eff_deepest_schs, _ex_h, _ex_y = _compute_effective_covering_schemes(covering, phys_roots)
+                if eff_deepest_schs & _KERNEL_ONLY_SCHEMES:
+                    raise YscbError(ErrorCode.ACCESS_DENIED, f"Module '{cfg.module_id}' cannot import kernel-reserved path '{src_dir}'.")
+                for m_sch, m_uri in covering:
+                    if (m_sch == "project" and _is_project_control_uri(m_uri)) or (
+                        m_sch == "yscb.host" and _is_host_control_uri(m_uri)
+                    ):
+                        raise YscbError(ErrorCode.ACCESS_DENIED, f"Module '{cfg.module_id}' cannot import control-plane path '{src_dir}'.")
+            for m_sch, m_root in vfs_list_physical_mount_roots(cfg.mount_table):
+                if m_sch in (_MODULE_READ_ISOLATED_SCHEMES | _KERNEL_ONLY_SCHEMES):
+                    norm_m = os.path.normcase(safe_realpath(str(m_root)))
+                    try:
+                        anc_overlap = os.path.commonpath([norm_root, norm_m]) == norm_root and norm_root != norm_m
+                    except ValueError:
+                        anc_overlap = False
+                    if anc_overlap:
+                        raise YscbError(ErrorCode.ACCESS_DENIED, f"Import source '{src_dir}' overlaps protected mount '{m_sch}://'.")
+
+        if dst_route.unmasked_host_path is not None:
+            norm_dst = os.path.normcase(safe_realpath(str(dst_route.unmasked_host_path)))
+            try:
+                common_sd = os.path.commonpath([norm_root, norm_dst])
+            except ValueError:
+                common_sd = ""
+            if common_sd in (norm_root, norm_dst):
+                raise YscbError(ErrorCode.SECURITY_GATED, f"Import source '{src_dir}' and destination '{bound_dst}' must not overlap.")
+
+        def _is_within_root(cand_raw: str) -> bool:
+            norm_c = os.path.normcase(os.path.normpath(cand_raw))
+            try:
+                return os.path.commonpath([norm_root, norm_c]) == norm_root
+            except ValueError:
+                return False
+
+        resolved_memo: dict[str, tuple[str, os.stat_result]] = {}
+
+        # Why: 外部暫存樹不可信，禁絕對連結與 Reparse Point，40 跳內逐段驗 `..` 真實目錄與根邊界防逃逸。
+        def _resolve_contained_path(
+            entry_raw: str,
+            hop_budget: Optional[list[int]] = None,
+            resolving: Optional[set[str]] = None,
+        ) -> tuple[str, os.stat_result]:
+            budget = hop_budget if hop_budget is not None else [0]
+            active_links = resolving if resolving is not None else set()
+            cur = os.path.normpath(entry_raw)
+            init_key = os.path.normcase(cur)
+            if init_key in resolved_memo:
+                return resolved_memo[init_key]
+            visited_chain: list[str] = []
+            while True:
+                if not _is_within_root(cur):
+                    raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing path escaping import root '{src_dir}': '{entry_raw}'")
+                cur_key = os.path.normcase(cur)
+                if cur_key in resolved_memo:
+                    ans = resolved_memo[cur_key]
+                    for v_p in visited_chain:
+                        v_key = os.path.normcase(v_p)
+                        resolved_memo[v_key] = ans
+                        active_links.discard(v_key)
+                    return ans
+                if os.path.islink(cur):
+                    norm_cur_key = os.path.normcase(cur)
+                    if norm_cur_key in active_links:
+                        raise YscbError(ErrorCode.SECURITY_GATED, f"Symlink loop during tree import: '{entry_raw}'")
+                    budget[0] += 1
+                    if budget[0] > 40:
+                        raise YscbError(ErrorCode.SECURITY_GATED, f"Symlink hop budget exceeded during tree import: '{entry_raw}'")
+                    active_links.add(norm_cur_key)
+                    visited_chain.append(cur)
+                    try:
+                        link_raw = os.readlink(cur)
+                    except OSError as exc:
+                        raise YscbError(ErrorCode.SECURITY_GATED, f"Unreadable symlink '{cur}': {exc}") from exc
+                    if (
+                        os.path.isabs(link_raw)
+                        or link_raw.startswith(("/", "\\"))
+                        or (len(link_raw) >= 2 and link_raw[1] == ":")
+                    ):
+                        raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing absolute symlink inside '{src_dir}': '{cur}' -> '{link_raw}'")
+                    hop_cur = os.path.dirname(cur)
+                    segs = [s for s in link_raw.replace("\\", "/").split("/") if s and s != "."]
+                    if not segs:
+                        cur = hop_cur
+                        continue
+                    for idx_s, seg in enumerate(segs):
+                        if seg == "..":
+                            try:
+                                pre_st = os.lstat(hop_cur)
+                            except OSError as exc:
+                                raise YscbError(
+                                    ErrorCode.SECURITY_GATED,
+                                    f"Missing intermediate directory before '..' in '{entry_raw}': {exc}",
+                                ) from exc
+                            if not stat.S_ISDIR(pre_st.st_mode):
+                                raise YscbError(
+                                    ErrorCode.SECURITY_GATED,
+                                    f"Non-directory intermediate hop before '..' in '{entry_raw}'",
+                                )
+                            hop_cur = os.path.dirname(hop_cur)
+                            if not _is_within_root(hop_cur):
+                                raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink hop escaping '{src_dir}': '{entry_raw}'")
+                            continue
+                        hop_cur = os.path.join(hop_cur, seg)
+                        if not _is_within_root(hop_cur):
+                            raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink hop escaping '{src_dir}': '{entry_raw}'")
+                        if idx_s < len(segs) - 1:
+                            if os.path.islink(hop_cur) or is_symlink_or_reparse(hop_cur):
+                                inter_resolved, inter_st = _resolve_contained_path(hop_cur, budget, active_links)
+                                if not stat.S_ISDIR(inter_st.st_mode):
+                                    raise YscbError(ErrorCode.SECURITY_GATED, f"Non-directory intermediate symlink hop in '{entry_raw}'")
+                                hop_cur = inter_resolved
+                            else:
+                                try:
+                                    inter_dir_st = os.lstat(hop_cur)
+                                except OSError as exc:
+                                    raise YscbError(
+                                        ErrorCode.SECURITY_GATED,
+                                        f"Missing intermediate directory hop in '{entry_raw}': {exc}",
+                                    ) from exc
+                                if not stat.S_ISDIR(inter_dir_st.st_mode):
+                                    raise YscbError(
+                                        ErrorCode.SECURITY_GATED,
+                                        f"Non-directory intermediate hop in '{entry_raw}'",
+                                    )
+                    cur = hop_cur
+                    continue
+                if is_symlink_or_reparse(cur):
+                    raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing non-symlink reparse point inside '{src_dir}': '{cur}'")
+                try:
+                    st_final = os.lstat(cur)
+                except OSError as exc:
+                    raise YscbError(ErrorCode.SECURITY_GATED, f"Broken or unreadable entry during tree import: '{entry_raw}' ({exc})") from exc
+                ans_final = (cur, st_final)
+                for v_p in visited_chain:
+                    v_key = os.path.normcase(v_p)
+                    resolved_memo[v_key] = ans_final
+                    active_links.discard(v_key)
+                resolved_memo[os.path.normcase(cur)] = ans_final
+                return ans_final
+
+        max_import_depth = 32
+        max_import_entries = 4096
+        max_single_bytes = 64 * 1024 * 1024
+        max_total_bytes = 256 * 1024 * 1024
+        # Why: 對不可信外部目錄強制施加最大遞迴深度、展開總項目數與累計位元組配額，並於規劃階段僅保存檔案元資料而非全樹 bytes，防禦無環菱形 Symlink DAG 組合爆炸與 OOM。
+        counters = [0, 0]
+        planned_dirs: list[SemanticUri] = []
+        planned_files: list[tuple[SemanticUri, str, tuple[int, int, int, int]]] = []
+
+        def _stage_contained(cur_phys_dir: str, rel_parts: tuple[str, ...], active_dirs: frozenset[tuple[int, int]]) -> None:
+            if len(rel_parts) > max_import_depth:
+                raise YscbError(
+                    ErrorCode.SECURITY_GATED,
+                    f"Import tree depth exceeds maximum quota ({max_import_depth}) inside '{src_dir}'.",
+                )
+            try:
+                with os.scandir(cur_phys_dir) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+            except OSError as exc:
+                raise YscbError(ErrorCode.ACCESS_DENIED, f"Failed scanning '{cur_phys_dir}': {exc}") from exc
+            for ent in entries:
+                if is_atomic_staging_filename(ent.name):
+                    continue
+                counters[0] += 1
+                if counters[0] > max_import_entries:
+                    raise YscbError(
+                        ErrorCode.SECURITY_GATED,
+                        f"Import tree expanded entry count exceeds maximum quota ({max_import_entries}) inside '{src_dir}'.",
+                    )
+                if ent.name == "@":
+                    raise YscbError(
+                        ErrorCode.SECURITY_GATED,
+                        f"Refusing reserved root segment '@' during tree import: '{ent.path}'",
+                    )
+                validate_relative_segment(ent.name, label="imported tree segment")
+                resolved_ent, t_st = _resolve_contained_path(ent.path)
+                next_parts = (*rel_parts, ent.name)
+                rel_uri_str = "/".join(next_parts)
+                target_child = bound_dst.join(rel_uri_str) if bound_dst.rel_path else SemanticUri(bound_dst.scheme, rel_uri_str)
+                if stat.S_ISDIR(t_st.st_mode):
+                    dir_sig = (int(t_st.st_dev), int(t_st.st_ino))
+                    if dir_sig in active_dirs:
+                        raise YscbError(
+                            ErrorCode.SECURITY_GATED,
+                            f"Refusing cyclic directory symlink inside '{src_dir}': '{ent.path}'",
+                        )
+                    planned_dirs.append(target_child)
+                    _stage_contained(resolved_ent, next_parts, active_dirs | {dir_sig})
+                elif stat.S_ISREG(t_st.st_mode):
+                    f_size = int(t_st.st_size)
+                    if f_size > max_single_bytes:
+                        raise YscbError(
+                            ErrorCode.SECURITY_GATED,
+                            f"Imported file exceeds single-file byte quota ({max_single_bytes}): '{ent.path}'",
+                        )
+                    counters[1] += f_size
+                    if counters[1] > max_total_bytes:
+                        raise YscbError(
+                            ErrorCode.SECURITY_GATED,
+                            f"Import tree cumulative byte size exceeds maximum quota ({max_total_bytes}) inside '{src_dir}'.",
+                        )
+                    expected_sig = (int(t_st.st_dev), int(t_st.st_ino), f_size, int(t_st.st_mtime_ns))
+                    planned_files.append((target_child, resolved_ent, expected_sig))
+                else:
+                    raise YscbError(
+                        ErrorCode.SECURITY_GATED,
+                        f"Refusing non-regular special file during tree import: '{ent.path}'",
+                    )
+
+        root_st = os.lstat(raw_root)
+        _stage_contained(raw_root, (), frozenset({(int(root_st.st_dev), int(root_st.st_ino))}))
+
+        cfg = self._cfg()
+        dst_root_route, _ = self._prepare_mutation(bound_dst, force_tunnel=False)
+        dst_root_hp = dst_root_route.unmasked_host_path
+        if dst_root_hp is not None:
+            _assert_no_protected_submount_descendant(
+                cfg, dst_root_hp, "import tree into", forbid_any_mount_root=False
+            )
+            if os.path.lexists(str(dst_root_hp)) and not os.path.isdir(str(dst_root_hp)):
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    f"Import destination '{bound_dst}' collides with an existing non-directory.",
+                )
+        for d_uri in planned_dirs:
+            d_route, _ = self._prepare_mutation(d_uri, force_tunnel=False)
+            d_hp = d_route.unmasked_host_path
+            if d_hp is not None:
+                _assert_no_protected_submount_descendant(
+                    cfg, d_hp, "import directory into", forbid_any_mount_root=False
+                )
+                if os.path.lexists(str(d_hp)) and not os.path.isdir(str(d_hp)):
+                    raise YscbError(
+                        ErrorCode.ACCESS_DENIED,
+                        f"Import directory '{d_uri}' collides with an existing non-directory.",
+                    )
+        for f_uri, _res_ent, _exp_sig in planned_files:
+            f_route, _ = self._prepare_mutation(f_uri, force_tunnel=False)
+            f_hp = f_route.unmasked_host_path
+            if f_hp is not None:
+                _assert_no_protected_submount_descendant(cfg, f_hp, "import file over")
+                if os.path.isdir(str(f_hp)) and not os.path.islink(str(f_hp)):
+                    raise YscbError(
+                        ErrorCode.ACCESS_DENIED,
+                        f"Import file '{f_uri}' collides with an existing directory.",
+                    )
+
+        self.mkdir(bound_dst, parents=True)
+        for d_uri in planned_dirs:
+            self.mkdir(d_uri, parents=True)
+        for f_uri, resolved_ent, expected_sig in planned_files:
+            try:
+                cur_st = os.lstat(resolved_ent)
+            except OSError as exc:
+                raise YscbError(ErrorCode.ACCESS_DENIED, f"Imported file vanished during commit: '{resolved_ent}'") from exc
+            if is_symlink_or_reparse(resolved_ent) or not stat.S_ISREG(cur_st.st_mode):
+                raise YscbError(ErrorCode.SECURITY_GATED, f"Imported file mutated into non-regular/symlink: '{resolved_ent}'")
+            cur_sig = (int(cur_st.st_dev), int(cur_st.st_ino), int(cur_st.st_size), int(cur_st.st_mtime_ns))
+            if cur_sig != expected_sig:
+                raise YscbError(ErrorCode.SECURITY_GATED, f"Concurrent modification detected during tree import: '{resolved_ent}'")
+            data = read_nofollow_regular_bytes(resolved_ent, max_bytes=max_single_bytes)
+            if data is None or len(data) != expected_sig[2]:
+                raise YscbError(ErrorCode.ACCESS_DENIED, f"Unreadable or concurrently resized regular file: '{resolved_ent}'")
+            self.write_bytes(f_uri, data)
+        return len(planned_files)
+
 
 class KernelVfs(ScopedVfs):
-    """Privileged kernel VFS facade for installer, config, gitignore, and lock management."""
+    """繼承 `ScopedVfs` 之核心特權門面（`core`、`is_kernel=True`），存取核心 scheme 並強制穿透唯讀。Post-init Invariants：`__slots__ = ()` 無額外狀態，共享 `VfsHub` 鎖且無控制代碼。"""
 
     __slots__ = ()
 
+    @property
+    def mount_table(self) -> UriMountTable:
+        """核心唯讀屬性，要求經 `VfsHub.for_kernel()` 鑄造 → 由 `_cfg()` 讀取共享 `UriMountTable`（無鎖/I/O）→ 回傳 `UriMountTable`，未初始化拋 `RuntimeError`。"""
+        return self._cfg().mount_table
+
+    def resolve_terminal_uri(self, uri: SemanticUri | str) -> SemanticUri:
+        """接收 `SemanticUri | str` → 綁定 `core` 後經 `vfs_inspect_mount_route` 展開別名鏈（含鎖與路徑檢查）→ 回傳終端 `SemanticUri`，未定義或環路拋 `YscbError`。"""
+        cfg = self._cfg()
+        return vfs_inspect_mount_route(cfg.mount_table, self.bind_uri(uri)).terminal_uri
+
     def write_bytes_through_readonly(self, uri: SemanticUri | str, data: bytes) -> None:
+        """接收非根 URI 與 `data: bytes` → 以 `force_tunnel=True` 經 `_write_bytes_impl` 強制解鎖、覆寫並重鎖唯讀檔 → 回傳 `None`，違規拋 `ValueError`/`YscbError`。"""
         self._write_bytes_impl(uri, data, force_tunnel=True)
 
     def write_text_through_readonly(
@@ -1059,27 +1983,47 @@ class KernelVfs(ScopedVfs):
         text: str,
         *,
         encoding: str = "utf-8",
+        normalize_lf: bool = True,
     ) -> None:
-        require_pure_str(text, "text")
-        require_pure_str(encoding, "encoding", non_empty=True)
-        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-        self.write_bytes_through_readonly(uri, normalized.encode(encoding))
+        """接收 URI、`text: str`、`encoding` 與 `normalize_lf` → 委派父類 `write_text_through_readonly` 並經 `KernelVfs.write_bytes_through_readonly` 強制寫入 → 違規拋對應例外。"""
+        super().write_text_through_readonly(uri, text, encoding=encoding, normalize_lf=normalize_lf)
+
+
+def _encode_vfs_text(text: str, *, encoding: str, normalize_lf: bool) -> bytes:
+    """接收 `text`、`encoding` 與 `normalize_lf`（零 I/O）→ 驗證純型別並依旗標正規化 LF 後編碼為 `bytes` → 違規拋 `TypeError`/`ValueError`/`LookupError`。"""
+    require_pure_str(text, "text")
+    require_pure_str(encoding, "encoding", non_empty=True)
+    require_pure_bool(normalize_lf, "normalize_lf")
+    out_text = text.replace("\r\n", "\n").replace("\r", "\n") if normalize_lf else text
+    return out_text.encode(encoding)
+
+
+def _encode_vfs_json(payload: JsonObject, *, indent: int, label: str) -> bytes:
+    """接收 `JsonObject`、`indent`（`0..16`）與呼叫標籤（零 I/O）→ 驗證嚴格 JSON 物件並序列化為尾隨 LF 之 UTF-8 `bytes` → 超深或非法型別拋 `TypeError`/`ValueError`。"""
+    safe_indent = require_pure_int(indent, "indent", min_val=0, max_val=16)
+    normalized = clone_strict_json_object(payload, max_depth=MAX_USER_JSON_DEPTH, label=f"{label} payload")
+    try:
+        return (json.dumps(normalized, indent=safe_indent, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    except RecursionError as exc:
+        raise ValueError(f"{label} payload exceeded maximum recursion depth.") from exc
 
 
 def _mint_scoped_vfs(cfg: _VfsScopeConfig) -> ScopedVfs:
+    """接收非核心 `_VfsScopeConfig` → 配置 `ScopedVfs` 並以 `object.__setattr__` 寫入 `_scope_cfg` slot（無鎖/I/O）防繞過 `VfsHub` → 回傳 `ScopedVfs`。"""
     inst = ScopedVfs()
     object.__setattr__(inst, "_scope_cfg", cfg)
     return inst
 
 
 def _mint_kernel_vfs(cfg: _VfsScopeConfig) -> KernelVfs:
+    """接收綁定 `core` 且 `is_kernel=True` 之 `_VfsScopeConfig` → 配置 `KernelVfs` 寫入 `_scope_cfg` slot（無鎖/I/O）→ 回傳 `KernelVfs`，不拋錯。"""
     inst = KernelVfs()
     object.__setattr__(inst, "_scope_cfg", cfg)
     return inst
 
 
 class VfsHub:
-    """Workspace-level VFS coordination root minting isolated ScopedVfs and KernelVfs facades."""
+    """工作區 VFS 協調根，持共享掛載表、唯讀策略、回音守衛與存取策略鑄造門面。Post-init Invariants：四項引用不可變且執行緒安全共享，無開啟控制代碼。"""
 
     def __init__(
         self,
@@ -1089,6 +2033,7 @@ class VfsHub:
         echo_guard: Optional[VfsEchoGuard] = None,
         access_policy: Optional[AccessPolicy] = None,
     ) -> None:
+        """接收必填 `UriMountTable` 與選填策略元件 → 嚴格驗執行期型別並補預設實例（無鎖/I/O）→ 完成 `VfsHub` 初始化，任一參數型別不符拋 `ValueError`。"""
         if not isinstance(mount_table, UriMountTable):
             raise ValueError(f"VfsHub requires UriMountTable, got {mount_table!r}")
         if readonly_policy is not None and not isinstance(readonly_policy, ReadonlyPolicy):
@@ -1104,17 +2049,21 @@ class VfsHub:
 
     @property
     def mount_table(self) -> UriMountTable:
+        """唯讀屬性 → 純記憶體回傳建構時綁定之 `UriMountTable` 引用（無鎖/I/O）→ 保證與衍生 `ScopedVfs`/`KernelVfs` 共享同一掛載表，不拋錯。"""
         return self._mount_table
 
     @property
     def readonly_policy(self) -> ReadonlyPolicy:
+        """唯讀屬性 → 純記憶體回傳共享 `ReadonlyPolicy` 引用（無鎖/I/O），管理唯讀保護與穿透擁有權 → 保證回傳執行緒安全之 `ReadonlyPolicy`，不拋錯。"""
         return self._readonly_policy
 
     @property
     def echo_guard(self) -> VfsEchoGuard:
+        """唯讀屬性 → 純記憶體回傳共享 `VfsEchoGuard` 引用（無鎖/I/O），供監控端核對並抑制 VFS 自發回音 → 保證回傳合法 `VfsEchoGuard` 實例，不拋錯。"""
         return self._echo_guard
 
     def for_module(self, module_id: ModuleId) -> ScopedVfs:
+        """接收 `module_id: ModuleId` → 驗型別後組裝 `is_kernel=False` 之 `_VfsScopeConfig`（無鎖/I/O）鑄造門面 → 回傳 `ScopedVfs`，非 `ModuleId` 拋 `ValueError`。"""
         if not isinstance(module_id, ModuleId):
             raise ValueError(f"VfsHub.for_module requires ModuleId, got {module_id!r}")
         return _mint_scoped_vfs(
@@ -1129,6 +2078,7 @@ class VfsHub:
         )
 
     def for_kernel(self) -> KernelVfs:
+        """無額外參數 → 組裝綁定 `_KERNEL_MODULE_ID`（`core`）且 `is_kernel=True` 之 `_VfsScopeConfig`（無鎖/I/O）鑄造門面 → 回傳 `KernelVfs`，不拋錯。"""
         return _mint_kernel_vfs(
             _VfsScopeConfig(
                 mount_table=self._mount_table,

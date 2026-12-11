@@ -1,4 +1,7 @@
-"""Non-blocking rollback-friendly virtual environment garbage collector with lock-tolerant skipping."""
+"""職責：非阻塞清孤兒暫存與逾視窗舊環境，不含建置。
+信任：pool與EnvSpec已驗，磁碟目錄與元數據防連結。
+不變量：試取雜湊->目錄->建置鎖驗簽章防TOCTOU，鎖檔跳過。
+"""
 
 from __future__ import annotations
 
@@ -26,9 +29,10 @@ from core.packaging.env.pool import (
     ImmutableVenvPool,
     env_extract_dirname_tail_hash,
     env_resolve_venv_root,
-    env_try_acquire_hash_lock_nonblocking,
+    env_try_acquire_gc_locks_nonblocking,
 )
 from core.packaging.env.spec import (
+    env_find_python_exe,
     EnvGcPolicy,
     EnvGcResult,
     EnvMetadata,
@@ -53,23 +57,36 @@ _LOCKED_ERRNOS: Final[frozenset[int]] = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class _EnvInactiveCandidate:
+    """非活躍候選；凍結封裝HostPath與EnvMetadata。"""
     env_dir: HostPath
     meta: EnvMetadata
 
 
 def _extract_staging_owner_pid(entry_name: str) -> Optional[int]:
+    """入項目名->剖析暫存後綴->回PID或None"""
     if not entry_name.startswith(_STAGING_PREFIX):
         return None
     tail = entry_name[len(_STAGING_PREFIX) :]
     if not tail:
         return None
     tokens = tail.split("_")
+    if (
+        len(tokens) >= 4
+        and tokens[0] in ("orphan", "evict")
+        and tokens[-3].isdigit()
+        and len(tokens[-3]) <= 10
+        and tokens[-2].isdigit()
+        and len(tokens[-1]) == 8
+        and all(ch in "0123456789abcdef" for ch in tokens[-1])
+    ):
+        return int(tokens[-3])
     if len(tokens) >= 3 and tokens[-2].isdigit() and len(tokens[-2]) <= 10 and tokens[-1].isdigit():
         return int(tokens[-2])
     return None
 
 
 def _is_locked_os_error(exc: OSError) -> bool:
+    """入OSError->判別鎖檔碼->回bool"""
     if isinstance(exc, PermissionError):
         return True
     if exc.errno in _LOCKED_ERRNOS:
@@ -82,6 +99,7 @@ def _is_locked_os_error(exc: OSError) -> bool:
 
 
 def _try_remove_env_tree(target_dir: HostPath) -> bool:
+    """入目錄->禁穿透刪樹遇鎖略過->回bool或拋OSError"""
     try:
         env_robust_rmtree(target_dir.path, clear_readonly_files=True)
         return True
@@ -96,6 +114,7 @@ def _sweep_orphan_staging_dirs(
     cleaned_staging: list[HostPath],
     skipped_locked: list[HostPath],
 ) -> None:
+    """入根與串列->略活PID清孤兒->回None"""
     try:
         with os.scandir(str(venv_root)) as entries_it:
             entries = sorted(entries_it, key=lambda item: item.name)
@@ -105,8 +124,10 @@ def _sweep_orphan_staging_dirs(
         name = entry.name
         if not name.startswith(_STAGING_PREFIX):
             continue
+        abandoned_marker = os.path.join(entry.path, ".yscb_abandoned")
+        is_abandoned = os.path.isfile(abandoned_marker) and not os.path.islink(abandoned_marker)
         owner_pid = _extract_staging_owner_pid(name)
-        if owner_pid is not None and is_process_alive(owner_pid):
+        if not is_abandoned and owner_pid is not None and is_process_alive(owner_pid):
             continue
         if entry.is_symlink() or is_symlink_or_reparse(entry.path):
             try:
@@ -127,6 +148,7 @@ def _sweep_orphan_staging_dirs(
 
 
 def _stat_env_meta_sig(env_dir: HostPath) -> Optional[tuple[int, int]]:
+    """入env_dir->lstat取指紋->回tuple或None"""
     meta_raw = os.path.join(str(env_dir), ".yscb_env_meta.json")
     try:
         st = os.lstat(meta_raw)
@@ -138,7 +160,7 @@ def _stat_env_meta_sig(env_dir: HostPath) -> Optional[tuple[int, int]]:
 
 
 class EnvGarbageCollector:
-    """非阻塞孤兒環境回收器（保留近期離線回滾環境；Windows 鎖檔跳過不阻斷升級）。"""
+    """非阻塞回收器；綁定池與策略，_seq_lock護序號。"""
 
     def __init__(
         self,
@@ -146,6 +168,7 @@ class EnvGarbageCollector:
         *,
         policy: EnvGcPolicy = EnvGcPolicy(),
     ) -> None:
+        """入pool,policy->驗型別建鎖->回None或拋錯"""
         if not isinstance(pool, ImmutableVenvPool):
             raise ValueError(f"pool must be ImmutableVenvPool, got {pool!r}")
         if not isinstance(policy, EnvGcPolicy):
@@ -156,6 +179,7 @@ class EnvGarbageCollector:
         self._gc_seq = 0
 
     def _next_gc_seq(self) -> int:
+        """入self->持鎖遞增序號->回int"""
         with self._seq_lock:
             self._gc_seq += 1
             return self._gc_seq
@@ -166,6 +190,7 @@ class EnvGarbageCollector:
         *,
         force_all: bool = False,
     ) -> EnvGcResult:
+        """入規格集與旗標->清孤兒留回滾試鎖刪舊->回EnvGcResult或拋錯"""
         active_tup = require_typed_tuple(active_specs, EnvSpec, "active_specs")
         require_pure_bool(force_all, "force_all")
         try:
@@ -199,6 +224,7 @@ class EnvGarbageCollector:
                 and grace_sec > 0.0
                 and meta is not None
                 and meta.complete
+                and env_find_python_exe(env_dir) is not None
                 and (scan_started_epoch - meta.last_used_epoch_sec) < grace_sec
             ):
                 eligible_by_group.setdefault(meta.group, []).append(
@@ -226,12 +252,13 @@ class EnvGarbageCollector:
                 if target_meta is not None
                 else env_extract_dirname_tail_hash(target_dir.path.name)
             )
-            held_lock = (
-                env_try_acquire_hash_lock_nonblocking(self._pool, cand_hash)
-                if cand_hash is not None
-                else None
+            # Why: 非阻塞試取三獨占鎖，競爭即跳過保零阻塞
+            held_locks = env_try_acquire_gc_locks_nonblocking(
+                self._pool,
+                target_dir.path.name,
+                cand_hash,
             )
-            if cand_hash is not None and held_lock is None:
+            if held_locks is None:
                 skipped_locked.append(target_dir)
                 continue
             try:
@@ -244,6 +271,7 @@ class EnvGarbageCollector:
                         if (target_meta is not None and target_meta.complete)
                         else -1.0
                     )
+                    # Why: 獲鎖重驗簽章防掃描後復活之TOCTOU誤刪
                     fresh_sig = _stat_env_meta_sig(target_dir)
                     if (
                         fresh_meta.last_used_epoch_sec > scan_started_epoch
@@ -287,8 +315,9 @@ class EnvGarbageCollector:
                         pass
                     skipped_locked.append(target_dir)
             finally:
-                if held_lock is not None:
-                    held_lock.release()
+                if held_locks is not None:
+                    for lk in reversed(held_locks):
+                        lk.release()
 
         return EnvGcResult(
             removed_dirs=tuple(removed),

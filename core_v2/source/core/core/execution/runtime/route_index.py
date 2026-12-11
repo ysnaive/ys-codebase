@@ -1,4 +1,7 @@
-"""Route index registry, O(1) subscriber lookup, and atomic index-degraded SSOT synchronization."""
+"""職責：維護路由表、事件索引與降級同步。
+信任：衝突轉MODULE_DEGRADED。
+並發：守installer.lock->lifecycle_scope->_lock。
+"""
 
 from __future__ import annotations
 
@@ -19,7 +22,7 @@ from core.execution.runtime.contracts import (
     YscbModule,
 )
 from core.execution.runtime.gates import LifecycleReloadGate
-from core.execution.runtime.module_slot import LocalModuleSlotRegistry
+from core.execution.runtime.module_slot import LocalModuleSlotRegistry, introspect_in_memory_module_tasks
 from core.execution.runtime.worker_pool import tier1_group_key_for
 from core.filesystem.fs import try_acquire_contained_lock
 from core.foundation.errors import ErrorCode, ErrorDetail, YscbError, safe_exception_summary
@@ -28,7 +31,7 @@ from core.foundation.primitives import EventId, HostPath, ModuleId, TaskId
 
 @dataclass(frozen=True, slots=True)
 class MatchedSubscriber:
-    """Resolved module descriptor, task route, and matching subscription specification."""
+    """凍結命中事件之描述子與訂閱配對"""
 
     desc: ModuleDescriptor
     spec: TaskRouteSpec
@@ -38,6 +41,7 @@ class MatchedSubscriber:
 def _build_event_indexes(
     route_entries: Sequence[tuple[ModuleDescriptor, TaskRouteSpec]],
 ) -> tuple[dict[EventId, tuple[MatchedSubscriber, ...]], dict[EventId, frozenset[ModuleId]]]:
+    """入路由序列->彙整訂閱->回雙表"""
     by_ev: dict[EventId, list[MatchedSubscriber]] = {}
     mods_by_ev: dict[EventId, set[ModuleId]] = {}
     for desc, spec in route_entries:
@@ -51,7 +55,7 @@ def _build_event_indexes(
 
 
 class RouteIndexRegistry:
-    """Thread-safe route table synchronizing ModuleProviderPort manifests, O(1) event maps, and index diagnostics."""
+    """執行緒安全路由表，_lock護快照"""
 
     def __init__(
         self,
@@ -64,6 +68,7 @@ class RouteIndexRegistry:
         gates: LifecycleReloadGate,
         in_memory_modules: Mapping[ModuleId, YscbModule] = MappingProxyType({}),
     ) -> None:
+        """入依賴->建可重入鎖空表->回實例"""
         self._workspace_root = tier0_slots.workspace_root
         self._cache_dir = cache_dir
         self._is_daemon_host = is_daemon_host
@@ -80,6 +85,7 @@ class RouteIndexRegistry:
         self._deferred_boot_index = False
 
     def init_index(self) -> None:
+        """入啟動->鎖忙僅建清單->回None"""
         if not self._is_daemon_host:
             self.rebuild()
             return
@@ -91,14 +97,17 @@ class RouteIndexRegistry:
                 probe.release()
             return
         with self._lock:
+            # Why: 安裝鎖忙退回清單防讀半寫入態。
             self._deferred_boot_index = True
         self.rebuild(manifest_only=True)
 
     def _has_deferred_boot_index(self) -> bool:
+        """入表->持鎖讀延遲旗標->回bool"""
         with self._lock:
             return self._deferred_boot_index
 
     def ensure_ready(self) -> None:
+        """入查詢->待補建取雙鎖建->回None"""
         if not self._has_deferred_boot_index():
             return
         probe = try_acquire_contained_lock(self._cache_dir, LOCKS_SUBDIR, INSTALLER_LOCK_FILENAME, shared=True)
@@ -118,27 +127,32 @@ class RouteIndexRegistry:
         *,
         ensure_ready: bool = False,
     ) -> Optional[tuple[ModuleDescriptor, TaskRouteSpec]]:
+        """入TaskId->持鎖查表->回對或None"""
         if ensure_ready:
             self.ensure_ready()
         with self._lock:
             return self._route_index.get(task_id)
 
     def list_route_specs(self) -> tuple[TaskRouteSpec, ...]:
+        """入查詢->補建持鎖讀規格->回元組"""
         self.ensure_ready()
         with self._lock:
             return self._route_specs
 
     def find_matching_subscribers(self, event_id: EventId) -> list[MatchedSubscriber]:
+        """入EventId->複製訂閱者->回列表"""
         self.ensure_ready()
         with self._lock:
             return list(self._subscribers_by_event.get(event_id, ()))
 
     def subscribed_modules_for_event(self, event_id: EventId) -> frozenset[ModuleId]:
+        """入EventId->查訂閱模組->回凍集"""
         self.ensure_ready()
         with self._lock:
             return self._subscribed_modules_by_event.get(event_id, frozenset())
 
     def collect_group_descriptors(self, primary: ModuleDescriptor) -> list[ModuleDescriptor]:
+        """入描述子->收同群組模組->回列表"""
         gkey = tier1_group_key_for(primary)
         all_mods = self._module_provider.list_modules()
         grouped = [d for d in all_mods if d.venv_python is not None and tier1_group_key_for(d) == gkey]
@@ -149,6 +163,7 @@ class RouteIndexRegistry:
         group_key: str,
         fallback: Sequence[ModuleDescriptor],
     ) -> Sequence[ModuleDescriptor]:
+        """入群組鍵->篩同群組或回備援"""
         all_mods = self._module_provider.list_modules()
         fresh = [d for d in all_mods if d.venv_python is not None and tier1_group_key_for(d) == group_key]
         return fresh if fresh else fallback
@@ -160,6 +175,7 @@ class RouteIndexRegistry:
         turn_id: str,
         call_tree_id: str,
     ) -> bool:
+        """入TaskId->判重入退役群組->回bool"""
         found = self.lookup(task_id)
         desc = found[0] if found is not None else self._module_provider.get_module(task_id.module_id)
         if desc is None or desc.venv_python is None:
@@ -167,6 +183,7 @@ class RouteIndexRegistry:
         return has_retiring_fn(tier1_group_key_for(desc), turn_id, call_tree_id)
 
     def rebuild(self, *, manifest_only: bool = False) -> None:
+        """入旗標->驗群組內省換表->回None"""
         descriptors = list(self._module_provider.list_modules())
         existing_mids = {d.module_id for d in descriptors}
         for mid, mod_inst in self._in_memory_modules.items():
@@ -176,7 +193,7 @@ class RouteIndexRegistry:
                     ModuleDescriptor(
                         module_id=mid,
                         module_dir=mod_dir,
-                        declared_tasks=tuple(bt.route_spec for bt in mod_inst.tasks()),
+                        declared_tasks=tuple(bt.route_spec for bt in introspect_in_memory_module_tasks(mid, mod_inst)),
                     )
                 )
         tier0_descs = [d for d in descriptors if d.venv_python is None]
@@ -206,6 +223,7 @@ class RouteIndexRegistry:
         subs_by_ev, mods_by_ev = _build_event_indexes(entries)
         self._container.sync_index_degraded(next_errors)
         with self._lock:
+            # Why: 鎖外同步降級再持鎖換表防死鎖。
             self._route_index = new_index
             self._route_specs = tuple(spec for _desc, spec in entries)
             self._subscribers_by_event = subs_by_ev
@@ -214,6 +232,7 @@ class RouteIndexRegistry:
                 self._deferred_boot_index = False
 
     def _should_skip_dynamic_introspection(self, manifest_only: bool) -> bool:
+        """入旗標->檢停機靜默->回略過bool"""
         if manifest_only:
             return True
         if not self._is_daemon_host:
@@ -230,6 +249,7 @@ class RouteIndexRegistry:
         next_errors: dict[ModuleId, ErrorDetail],
         manifest_only: bool,
     ) -> Sequence[TaskRouteSpec]:
+        """入描述子->取宣告舊表或內省->回列"""
         if desc.declared_tasks:
             return desc.declared_tasks
         if desc.venv_python is not None:
@@ -245,6 +265,7 @@ class RouteIndexRegistry:
         descriptor: ModuleDescriptor,
         next_errors: dict[ModuleId, ErrorDetail],
     ) -> tuple[TaskRouteSpec, ...]:
+        """入描述子->查槽或臨時內省->回元組"""
         if self._is_daemon_host:
             return _load_routes_from_slots(self._tier0_slots, descriptor.module_id, next_errors)
         temp_stack = LifoResourceStack()
@@ -262,6 +283,7 @@ class RouteIndexRegistry:
 
 
 def _detect_conflicting_venv_group_modules(descriptors: Sequence[ModuleDescriptor]) -> dict[ModuleId, ErrorDetail]:
+    """入序列->檢同群組異路徑->回錯表"""
     by_grp: dict[str, list[ModuleDescriptor]] = {}
     for d in descriptors:
         if d.venv_python is not None and d.venv_group is not None:
@@ -283,6 +305,7 @@ def _index_module_routes(
     out_index: dict[TaskId, tuple[ModuleDescriptor, TaskRouteSpec]],
     next_errors: dict[ModuleId, ErrorDetail],
 ) -> None:
+    """入描述子路由->驗無撞號入表->回None"""
     mod_routes: list[TaskRouteSpec] = []
     seen_ids: set[TaskId] = set()
     for spec in specs:
@@ -303,6 +326,7 @@ def _load_routes_from_slots(
     mod_id: ModuleId,
     next_errors: dict[ModuleId, ErrorDetail],
 ) -> tuple[TaskRouteSpec, ...]:
+    """入槽與模組號->捕錯記降級->回元組"""
     try:
         return slots.introspect_bound_route_specs(mod_id)
     except YscbError as exc:

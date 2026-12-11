@@ -1,4 +1,8 @@
-"""Value objects and symmetric three-coordinate rule compilation for core.filesystem.space."""
+"""職責：定義公開不可變 DTO、三座標(uri/rel/name)對稱 glob 編譯與剪枝器及控制面邊界檢查，無磁碟或 DB I/O。
+信任：公開 DTO __post_init__ 嚴驗純型別與互斥不變量，內部 Spc*/spc_* 假設 HostPath/SemanticUri 已驗。
+並發：全部 DTO 與 SpcCompiledRuleSet 建構後唯讀不可變，跨執行緒零鎖共享。
+I/O：純記憶體路徑代數，以 os.path.normcase 與 POSIX '/' 對齊跨平台語意。
+"""
 
 from __future__ import annotations
 
@@ -6,10 +10,10 @@ from dataclasses import dataclass
 from enum import Enum
 import os
 from pathlib import Path
-import re
 from types import MappingProxyType
-from typing import Callable, Final, Mapping, Optional, Pattern, Sequence
+from typing import Callable, Final, Mapping, Optional, Sequence
 
+from core.foundation.errors import ErrorCode, YscbError
 from core.foundation.primitives import (
     HostPath,
     ModuleId,
@@ -17,6 +21,7 @@ from core.foundation.primitives import (
     SnapshotGen,
     SpaceId,
     SpacePath,
+    compile_posix_glob_matcher,
     require_non_none,
     require_pure_bool,
     require_pure_int,
@@ -30,7 +35,7 @@ _UNIVERSAL_GLOBS: Final[frozenset[str]] = frozenset({"*", "**", "**/*"})
 
 
 class HashPolicy(Enum):
-    """Content fingerprinting policy for logical file space scanning."""
+    """空間指紋策略不可變字串列舉(STAT_ONLY/ADAPTIVE/FULL_HASH)。"""
 
     STAT_ONLY = "stat_only"
     ADAPTIVE = "adaptive"
@@ -39,7 +44,7 @@ class HashPolicy(Enum):
 
 @dataclass(frozen=True, slots=True)
 class SpaceSpec:
-    """Immutable declaration of a logical file space or pure rule preset."""
+    """邏輯空間或純規則預設集不可變契約。entries 與無控制字元規則序列皆凍結為 tuple。"""
 
     space_id: SpaceId
     entries: tuple[SemanticUri, ...] = ()
@@ -52,6 +57,7 @@ class SpaceSpec:
     description: str = ""
 
     def __post_init__(self) -> None:
+        """驗純型別，去空白並攔截規則 \\r/\\n/\\x00 控制字元後轉 tuple；違規拋錯。"""
         if not isinstance(self.space_id, SpaceId):
             raise ValueError(f"SpaceSpec.space_id must be SpaceId, got {self.space_id!r}")
         if not isinstance(self.hash_policy, HashPolicy):
@@ -75,6 +81,8 @@ class SpaceSpec:
             cleaned_items: list[str] = []
             for raw_item in raw_seq:
                 require_pure_str(raw_item, f"SpaceSpec.{attr_name} item")
+                if any(c in raw_item for c in ("\r", "\n", "\x00")):
+                    raise ValueError(f"Control/newline characters forbidden in SpaceSpec.{attr_name} item: {raw_item!r}")
                 stripped = raw_item.strip()
                 if stripped:
                     cleaned_items.append(stripped)
@@ -83,7 +91,7 @@ class SpaceSpec:
 
 @dataclass(frozen=True, slots=True)
 class SpaceFileEntry:
-    """Single canonical file entry resolved within a logical file space."""
+    """空間單檔快照值物件。保證 SpacePath/HostPath、非負純 int 大小與 mtime_ns 及純 str 雜湊。"""
 
     rel_path: SpacePath
     abs_path: HostPath
@@ -92,6 +100,7 @@ class SpaceFileEntry:
     content_hash: str
 
     def __post_init__(self) -> None:
+        """驗 SpacePath、HostPath、非負純 int size_bytes/mtime_ns 與純 str content_hash；違規拋錯。"""
         if not isinstance(self.rel_path, SpacePath):
             raise ValueError(f"SpaceFileEntry.rel_path must be SpacePath, got {self.rel_path!r}")
         if not isinstance(self.abs_path, HostPath):
@@ -103,7 +112,7 @@ class SpaceFileEntry:
 
 @dataclass(frozen=True, slots=True)
 class SpaceMatchExplain:
-    """Single-point diagnostic explanation for SpaceRegistry.match_path."""
+    """match_path 單點診斷值物件。凍結保存 SpaceId、命中結果與來源空間／規則。"""
 
     space_id: SpaceId
     matched: bool
@@ -114,6 +123,7 @@ class SpaceMatchExplain:
     reason: str = ""
 
     def __post_init__(self) -> None:
+        """驗 space_id、matched、reason 及可選 SemanticUri/SpaceId/純 str 欄位；違規拋錯。"""
         if not isinstance(self.space_id, SpaceId):
             raise ValueError(f"SpaceMatchExplain.space_id must be SpaceId, got {self.space_id!r}")
         require_pure_bool(self.matched, "SpaceMatchExplain.matched")
@@ -130,7 +140,7 @@ class SpaceMatchExplain:
 
 @dataclass(frozen=True, slots=True)
 class SpaceDiffBatch:
-    """Orthogonal incremental delta batch between two space generations."""
+    """跨世代正交增量變更批次。added/modified/deleted 為兩兩互斥之 SpacePath tuple。"""
 
     space_id: SpaceId
     from_gen: SnapshotGen
@@ -142,6 +152,7 @@ class SpaceDiffBatch:
     deleted: tuple[SpacePath, ...] = ()
 
     def __post_init__(self) -> None:
+        """驗 SpaceId、SnapshotGen、雜湊與 SpacePath 序列轉 tuple，強制三集合互斥；重疊或型別錯誤拋錯。"""
         if not isinstance(self.space_id, SpaceId):
             raise ValueError(f"SpaceDiffBatch.space_id must be SpaceId, got {self.space_id!r}")
         if not isinstance(self.from_gen, SnapshotGen) or not isinstance(self.to_gen, SnapshotGen):
@@ -169,17 +180,19 @@ class SpaceDiffBatch:
 
     @property
     def has_changes(self) -> bool:
+        """檢查 added/modified/deleted 任一非空；有異動回傳 True，否則 False。"""
         return bool(self.added or self.modified or self.deleted)
 
     @property
     def dirty_files(self) -> tuple[SpacePath, ...]:
+        """聯集 added 與 modified 並按字串排序（排除 deleted）；回傳 tuple[SpacePath, ...]。"""
         combined = sorted({*self.added, *self.modified}, key=str)
         return tuple(combined)
 
 
 @dataclass(frozen=True, slots=True)
 class ConsumerCursor:
-    """Per-consumer acknowledged snapshot watermark stored in state.db."""
+    """消費者已確認世代游標值物件。保證非空白 consumer_id 並綁定 SpaceId 與 SnapshotGen。"""
 
     consumer_id: str
     space_id: SpaceId
@@ -188,6 +201,7 @@ class ConsumerCursor:
     merkle_root: str
 
     def __post_init__(self) -> None:
+        """驗非空白純 str consumer_id、SpaceId、SnapshotGen 與雜湊純 str；違規拋錯。"""
         require_pure_str(self.consumer_id, "ConsumerCursor.consumer_id")
         if not self.consumer_id.strip():
             raise ValueError("ConsumerCursor.consumer_id must not be empty.")
@@ -201,7 +215,7 @@ class ConsumerCursor:
 
 @dataclass(frozen=True, slots=True)
 class SpaceStatusSnapshot:
-    """Read-only status summary of a logical space snapshot and its consumer cursors."""
+    """空間世代與消費者游標唯讀摘要。保證 file_count >= 0 且 cursors 凍結為 tuple。"""
 
     space_id: SpaceId
     generation: SnapshotGen
@@ -211,6 +225,7 @@ class SpaceStatusSnapshot:
     cursors: tuple[ConsumerCursor, ...] = ()
 
     def __post_init__(self) -> None:
+        """驗 SpaceId、SnapshotGen、雜湊、非負 file_count 與 ConsumerCursor 序列轉 tuple；違規拋錯。"""
         if not isinstance(self.space_id, SpaceId):
             raise ValueError(f"SpaceStatusSnapshot.space_id must be SpaceId, got {self.space_id!r}")
         if not isinstance(self.generation, SnapshotGen):
@@ -228,13 +243,14 @@ class SpaceStatusSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class GitignoreSyncResult:
-    """Outcome of GitignoreMaterializer.sync."""
+    """gitignore 同步結果值物件。groups 驗純字串並封裝為 MappingProxyType。"""
 
     changed: bool
     target_uri: SemanticUri
     groups: Mapping[str, tuple[str, ...]]
 
     def __post_init__(self) -> None:
+        """驗純 bool changed、SemanticUri 與非空 groups 鍵值純 str 後封裝 MappingProxyType；違規拋錯。"""
         require_pure_bool(self.changed, "GitignoreSyncResult.changed")
         if not isinstance(self.target_uri, SemanticUri):
             raise ValueError(f"GitignoreSyncResult.target_uri must be SemanticUri, got {self.target_uri!r}")
@@ -249,15 +265,16 @@ class GitignoreSyncResult:
 
 @dataclass(frozen=True, slots=True)
 class SpcRuleItem:
-    """Internal rule item tracking pattern text and originating SpaceId."""
+    """內部規則溯源單元。保存 raw_pattern、source_space 與展開入口 entry_uris。"""
 
     raw_pattern: str
     source_space: SpaceId
+    entry_uris: tuple[SemanticUri, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class SpcCandidateCoords:
-    """Normalized three-coordinate representation of a candidate file or directory."""
+    """候選路徑三座標結構。保存 normcase POSIX 三座標、區段 parts 與祖先旗標。"""
 
     norm_abs: str
     project_rel: Optional[str]
@@ -269,20 +286,20 @@ class SpcCandidateCoords:
 
 @dataclass(frozen=True, slots=True)
 class _SpcCompiledRule:
-    """Precompiled representation of a single include or exclude rule."""
+    """單條預編譯規則。依 coordinate(all/uri/rel/name) 保存精確值、前綴、副檔名或 matcher。"""
 
     item: SpcRuleItem
     coordinate: str
     exact_val: Optional[str] = None
     prefix_val: Optional[str] = None
     ext_suffix: Optional[str] = None
-    regex: Optional[Pattern[str]] = None
+    matcher: Optional[Callable[[str], bool]] = None
     dir_only: bool = False
     static_rel_prefix: str = ""
 
 
 def spc_sort_owner_keys(owners: Sequence[str]) -> tuple[str, ...]:
-    """Order module owner identifiers with 'core' first, alphabetical middle, and 'project' last."""
+    """去空與重複，按 'core' 置首、模組字典序居中、'project' 置尾排列 owners；回傳 tuple[str, ...]。"""
     unique = set(owners)
     unique.discard("")
     ordered: list[str] = []
@@ -299,7 +316,7 @@ def spc_sort_owner_keys(owners: Sequence[str]) -> tuple[str, ...]:
 
 
 def spc_normalize_space_id(raw: SpaceId | str) -> Optional[SpaceId]:
-    """Normalize a SpaceId, '/<name>', '<owner>/<name>', or bare '<name>' alias into SpaceId."""
+    """將 SpaceId 或別名 str 去空白、裸名補 '/' 後交 SpaceId.parse；回傳 SpaceId 或 None，非 str/SpaceId 拋 ValueError。"""
     if isinstance(raw, SpaceId):
         return raw
     if type(raw) is not str:
@@ -316,7 +333,7 @@ def spc_normalize_space_id(raw: SpaceId | str) -> Optional[SpaceId]:
 
 
 def spc_compute_rel_str(target_abs: Path, base_abs: Path) -> Optional[str]:
-    """Return POSIX relative path of target_abs inside base_abs, '' if equal, or None if outside."""
+    """以 Path.relative_to 算無首尾 '/' 之 POSIX 相對路徑；相等回傳 ''，非子路徑回傳 None。"""
     try:
         rel = target_abs.relative_to(base_abs).as_posix()
     except ValueError:
@@ -335,7 +352,7 @@ def spc_build_candidate_coords(
     *,
     is_dir: bool,
 ) -> SpcCandidateCoords:
-    """Construct normalized three-coordinate descriptors for rule evaluation."""
+    """由 HostPath 組裝 normcase POSIX 三座標、去重 parts 與 is_project_ancestor；回傳 SpcCandidateCoords。"""
     norm_abs = os.path.normcase(cand_abs.path.as_posix()).replace("\\", "/").rstrip("/")
     proj_rel_raw = spc_compute_rel_str(cand_abs.path, proj_root.path) if proj_root is not None else None
     proj_rel = os.path.normcase(proj_rel_raw).replace("\\", "/") if proj_rel_raw is not None else None
@@ -362,6 +379,7 @@ def spc_build_candidate_coords(
         seg_list = list(dir_segs)
     else:
         seg_list = [*dir_segs, norm_fname] if norm_fname else list(dir_segs)
+    # Why: 入口在 proj_root 上層時標記祖先，防相對剪枝跳過專案樹
     is_proj_anc = bool(
         is_dir
         and proj_root is not None
@@ -378,96 +396,55 @@ def spc_build_candidate_coords(
     )
 
 
-def _translate_single_segment_glob(seg_pat: str) -> str:
-    """Translate a single path segment glob into a regex fragment that never matches '/'."""
-    idx = 0
-    length = len(seg_pat)
-    parts: list[str] = []
-    while idx < length:
-        ch = seg_pat[idx]
-        idx += 1
-        if ch == "*":
-            while idx < length and seg_pat[idx] == "*":
-                idx += 1
-            parts.append(r"[^/]*")
-        elif ch == "?":
-            parts.append(r"[^/]")
-        elif ch == "[":
-            cur = idx
-            if cur < length and seg_pat[cur] in ("!", "^"):
-                cur += 1
-            if cur < length and seg_pat[cur] == "]":
-                cur += 1
-            while cur < length and seg_pat[cur] != "]":
-                cur += 1
-            if cur >= length:
-                parts.append(r"\[")
-            else:
-                stuff = seg_pat[idx:cur]
-                idx = cur + 1
-                negated = False
-                if stuff and stuff[0] in ("!", "^"):
-                    negated = True
-                    stuff = stuff[1:]
-                escaped = stuff.replace("\\", r"\\")
-                escaped = re.sub(r"([&~|])", r"\\\1", escaped)
-                escaped = re.sub(r"([^-])-", lambda m: f"{m.group(1)}-", escaped)
-                if escaped.startswith("-"):
-                    escaped = r"\-" + escaped[1:]
-                cls_expr = f"[^{escaped}]" if negated else f"[{escaped}]"
-                parts.append(f"(?:(?=[^/]){cls_expr})")
-        else:
-            parts.append(re.escape(ch))
-    return "".join(parts)
+def _normalize_gitignore_caret_classes(pat: str) -> str:
+    """掃描 pat 內封閉 '[...]'（留字面 ']'）將首字元 '[^' 轉 POSIX '[!'；回傳 str。"""
+    if "[^" not in pat:
+        return pat
+    out: list[str] = []
+    i = 0
+    n = len(pat)
+    while i < n:
+        if pat[i] == "[":
+            j = i + 1
+            has_caret = j < n and pat[j] == "^"
+            if j < n and pat[j] in ("!", "^"):
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j < n:
+                if has_caret:
+                    out.append("[!" + pat[i + 2 : j + 1])
+                else:
+                    out.append(pat[i : j + 1])
+                i = j + 1
+                continue
+        out.append(pat[i])
+        i += 1
+    return "".join(out)
 
 
-def _compile_glob_regex(
+def _compile_glob_matcher(
     norm_pat: str,
     *,
     allow_dir_prefix: bool,
     preserve_leading_slash: bool = False,
-) -> Pattern[str]:
-    leading_slashes = ""
-    if preserve_leading_slash:
-        slash_cnt = len(norm_pat) - len(norm_pat.lstrip("/"))
-        leading_slashes = "/" * slash_cnt
-    raw_segs = [seg for seg in norm_pat.split("/") if seg]
-    collapsed: list[str] = []
-    for seg in raw_segs:
-        if seg == "**" and collapsed and collapsed[-1] == "**":
-            continue
-        collapsed.append(seg)
-    if not collapsed or collapsed == ["**"]:
-        return re.compile(f"(?s:^{leading_slashes}.*\\Z)")
-
-    has_leading_ds = False
-    has_trailing_ds = False
-    if collapsed[0] == "**":
-        has_leading_ds = True
-        collapsed = collapsed[1:]
-    if collapsed and collapsed[-1] == "**":
-        has_trailing_ds = True
-        collapsed = collapsed[:-1]
-    if not collapsed:
-        return re.compile(f"(?s:^{leading_slashes}.*\\Z)")
-
-    runs: list[str] = []
-    cur_run: list[str] = []
-    for seg in collapsed:
-        if seg == "**":
-            runs.append("/".join(cur_run))
-            cur_run = []
-        else:
-            cur_run.append(_translate_single_segment_glob(seg))
-    runs.append("/".join(cur_run))
-
-    body = r"(?:/|/.+/)".join(runs)
-    prefix = r"(?:.+/)?" if has_leading_ds else ""
-    suffix = r"(?:/.*)?" if (has_trailing_ds or allow_dir_prefix) else ""
-    return re.compile(f"(?s:^{leading_slashes}{prefix}{body}{suffix}\\Z)")
+) -> Callable[[str], bool]:
+    """轉 norm_pat 內 '[^...]' 後委派 compile_posix_glob_matcher；回傳閉包，非法拋 YscbError(CONFIG_INVALID)。"""
+    try:
+        return compile_posix_glob_matcher(
+            _normalize_gitignore_caret_classes(norm_pat),
+            allow_dir_prefix=allow_dir_prefix,
+            preserve_leading_slash=preserve_leading_slash,
+            require_trailing_descendant=False,
+        )
+    except ValueError as exc:
+        raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid glob pattern {norm_pat!r}: {exc}") from exc
 
 
 def _extract_static_rel_prefix(norm_pat: str) -> str:
+    """擷取 norm_pat 首個萬用字元區段前靜態前綴(純字面多段取父目錄)；回傳 str 或 ''。"""
     segs = [s for s in norm_pat.split("/") if s]
     static_segs: list[str] = []
     for seg in segs:
@@ -488,6 +465,7 @@ def _compile_uri_coordinate_rule(
     owner: str,
     uri_resolver: SpcUriResolver,
 ) -> Optional[_SpcCompiledRule]:
+    """解析 norm_raw 靜態基底 URI 為物理路徑建立 uri 座標規則；回傳 _SpcCompiledRule 或 None，非法 glob 拋 YscbError。"""
     scheme_part, rest_part = norm_raw.split("://", 1)
     scheme_clean = scheme_part.strip()
     rest_stripped = rest_part.strip("/")
@@ -551,7 +529,7 @@ def _compile_uri_coordinate_rule(
         item=item,
         coordinate="uri",
         prefix_val=f"{base_posix}/",
-        regex=_compile_glob_regex(full_glob, allow_dir_prefix=True, preserve_leading_slash=True),
+        matcher=_compile_glob_matcher(full_glob, allow_dir_prefix=True, preserve_leading_slash=True),
         dir_only=eff_dir_only,
     )
 
@@ -561,6 +539,7 @@ def _compile_single_spc_rule(
     owner: str,
     uri_resolver: SpcUriResolver,
 ) -> Optional[_SpcCompiledRule]:
+    """略空白與 '#'，依結構編譯為 uri/all/rel/name 規則；回傳 _SpcCompiledRule 或 None，非法 glob 拋 YscbError。"""
     raw = item.raw_pattern.strip()
     if not raw or raw.startswith("#"):
         return None
@@ -570,10 +549,11 @@ def _compile_single_spc_rule(
     if "://" in norm_raw:
         return _compile_uri_coordinate_rule(item, norm_raw, dir_only, owner, uri_resolver)
 
+    had_path_slash = "/" in norm_raw.rstrip("/")
     clean_pat = norm_raw.strip("/")
     if not clean_pat:
         return None
-    if clean_pat in _UNIVERSAL_GLOBS:
+    if clean_pat in _UNIVERSAL_GLOBS and not norm_raw.startswith("/"):
         return _SpcCompiledRule(item=item, coordinate="all", dir_only=dir_only)
 
     if clean_pat.endswith("/**"):
@@ -582,16 +562,9 @@ def _compile_single_spc_rule(
     has_wildcard = any(ch in _WILDCARD_CHARS for ch in clean_pat)
     norm_pat = os.path.normcase(clean_pat).replace("\\", "/")
 
-    if "/" in norm_pat:
+    if "/" in norm_pat or had_path_slash:
         if norm_pat.endswith("/**") and not any(ch in _WILDCARD_CHARS for ch in norm_pat[:-3]):
             base_seg = norm_pat[:-3].strip("/")
-            if "/" not in base_seg:
-                return _SpcCompiledRule(
-                    item=item,
-                    coordinate="name",
-                    exact_val=base_seg,
-                    dir_only=True,
-                )
             return _SpcCompiledRule(
                 item=item,
                 coordinate="rel",
@@ -612,7 +585,7 @@ def _compile_single_spc_rule(
         return _SpcCompiledRule(
             item=item,
             coordinate="rel",
-            regex=_compile_glob_regex(norm_pat, allow_dir_prefix=True),
+            matcher=_compile_glob_matcher(norm_pat, allow_dir_prefix=True),
             dir_only=dir_only,
             static_rel_prefix=_extract_static_rel_prefix(norm_pat),
         )
@@ -624,13 +597,14 @@ def _compile_single_spc_rule(
     return _SpcCompiledRule(
         item=item,
         coordinate="name",
-        regex=_compile_glob_regex(norm_pat, allow_dir_prefix=False),
+        matcher=_compile_glob_matcher(norm_pat, allow_dir_prefix=False),
         dir_only=dir_only,
     )
 
 
 def _rule_matches_coords(comp: _SpcCompiledRule, coords: SpcCandidateCoords) -> bool:
-    """Symmetric rule evaluation: allow_dir_prefix=True and match_any_segment_for_name=True."""
+    """對稱評估 comp 對 coords 命中(目錄前綴/區段名/dir_only父目錄)；回傳 bool。"""
+    # Why: 尾隨 '/' 目錄規則命中父目錄時，後代常規檔對稱命中
     if comp.dir_only and not coords.is_dir:
         dir_segs = coords.parts[:-1]
         if comp.coordinate == "all":
@@ -640,29 +614,27 @@ def _rule_matches_coords(comp: _SpcCompiledRule, coords: SpcCandidateCoords) -> 
                 return comp.exact_val in dir_segs
             if comp.ext_suffix is not None:
                 return any(seg.endswith(comp.ext_suffix) for seg in dir_segs)
-            if comp.regex is not None:
-                return any(comp.regex.match(seg) is not None for seg in dir_segs)
+            if comp.matcher is not None:
+                return any(comp.matcher(seg) for seg in dir_segs)
             return False
         if comp.coordinate == "rel":
             rels = [r for r in (coords.project_rel, coords.entry_rel) if r]
             for rel_v in rels:
                 if comp.prefix_val is not None and rel_v.startswith(comp.prefix_val):
                     return True
-                if comp.regex is not None and "/" in rel_v:
+                if comp.matcher is not None and "/" in rel_v:
                     parent_rel = rel_v.rsplit("/", 1)[0]
-                    if comp.regex.match(parent_rel) is not None:
+                    if comp.matcher(parent_rel):
                         return True
             return False
         if comp.coordinate == "uri":
             if comp.prefix_val is not None and coords.norm_abs.startswith(comp.prefix_val):
-                if comp.regex is None:
+                if comp.matcher is None:
                     return True
                 if "/" in coords.norm_abs:
                     parent_abs = coords.norm_abs.rsplit("/", 1)[0]
                     base_dir = comp.prefix_val[:-1]
-                    if (parent_abs == base_dir or parent_abs.startswith(comp.prefix_val)) and (
-                        comp.regex.match(parent_abs) is not None
-                    ):
+                    if (parent_abs == base_dir or parent_abs.startswith(comp.prefix_val)) and comp.matcher(parent_abs):
                         return True
             return False
         return False
@@ -681,7 +653,7 @@ def _rule_matches_coords(comp: _SpcCompiledRule, coords: SpcCandidateCoords) -> 
             and not coords.norm_abs.startswith(comp.prefix_val)
         ):
             return False
-        return bool(comp.regex is not None and comp.regex.match(coords.norm_abs) is not None)
+        return bool(comp.matcher is not None and comp.matcher(coords.norm_abs))
 
     if comp.coordinate == "rel":
         rels = [r for r in (coords.project_rel, coords.entry_rel) if r]
@@ -691,7 +663,7 @@ def _rule_matches_coords(comp: _SpcCompiledRule, coords: SpcCandidateCoords) -> 
                     return True
                 if comp.prefix_val is not None and rel_v.startswith(comp.prefix_val):
                     return True
-            elif comp.regex is not None and comp.regex.match(rel_v) is not None:
+            elif comp.matcher is not None and comp.matcher(rel_v):
                 return True
         return False
 
@@ -700,13 +672,13 @@ def _rule_matches_coords(comp: _SpcCompiledRule, coords: SpcCandidateCoords) -> 
             return comp.exact_val in coords.parts
         if comp.ext_suffix is not None:
             return any(seg.endswith(comp.ext_suffix) for seg in coords.parts)
-        if comp.regex is not None:
-            return any(comp.regex.match(seg) is not None for seg in coords.parts)
+        if comp.matcher is not None:
+            return any(comp.matcher(seg) for seg in coords.parts)
     return False
 
 
 class SpcCompiledRuleSet:
-    """Symmetric precompiled rule matcher with fast-path lookup and subtree exemption detection."""
+    """對稱預編譯規則集與剪枝器。拆分為 O(1) 集合／前後綴快篩表與 _fallback tuple，唯讀無鎖。"""
 
     def __init__(
         self,
@@ -715,6 +687,7 @@ class SpcCompiledRuleSet:
         owner: str,
         uri_resolver: SpcUriResolver,
     ) -> None:
+        """編譯 rules，非 dir_only 精確／前後綴入快篩表，餘入 _fallback；非法 glob 拋 YscbError(CONFIG_INVALID)。"""
         self._rules: tuple[SpcRuleItem, ...] = tuple(rules)
         compiled_items: list[_SpcCompiledRule] = []
         fallback_items: list[_SpcCompiledRule] = []
@@ -744,18 +717,18 @@ class SpcCompiledRuleSet:
                     ext_suffixes.append(comp.ext_suffix)
                     covered = True
             elif comp.coordinate == "rel":
-                if comp.exact_val is not None and not comp.dir_only and comp.regex is None:
+                if comp.exact_val is not None and not comp.dir_only and comp.matcher is None:
                     rel_exact.add(comp.exact_val)
                     covered = True
-                if comp.prefix_val is not None and comp.regex is None:
+                if comp.prefix_val is not None and comp.matcher is None:
                     rel_prefixes.append(comp.prefix_val)
                     if comp.dir_only:
                         covered = False
             elif comp.coordinate == "uri":
-                if comp.exact_val is not None and not comp.dir_only and comp.regex is None:
+                if comp.exact_val is not None and not comp.dir_only and comp.matcher is None:
                     uri_exact.add(comp.exact_val)
                     covered = True
-                if comp.prefix_val is not None and comp.regex is None:
+                if comp.prefix_val is not None and comp.matcher is None:
                     uri_prefixes.append(comp.prefix_val)
                     if comp.dir_only:
                         covered = False
@@ -774,19 +747,23 @@ class SpcCompiledRuleSet:
 
     @property
     def items(self) -> tuple[SpcRuleItem, ...]:
+        """回傳原始規則元組 _rules；回傳 tuple[SpcRuleItem, ...]，不拋錯。"""
         return self._rules
 
     @property
     def is_empty(self) -> bool:
+        """檢查 _compiled 是否為空；回傳 bool。"""
         return len(self._compiled) == 0
 
     def find_match(self, coords: SpcCandidateCoords) -> Optional[SpcRuleItem]:
+        """按宣告順序走訪 _compiled 找首條命中供診斷溯源；回傳 SpcRuleItem 或 None。"""
         for comp in self._compiled:
             if _rule_matches_coords(comp, coords):
                 return comp.item
         return None
 
     def matches_fast(self, coords: SpcCandidateCoords) -> bool:
+        """先查 _has_all、frozenset 精確表與前後綴快篩，未中再測 _fallback；回傳 bool。"""
         if self._has_all:
             return True
         if self._exact_names and any(seg in self._exact_names for seg in coords.parts):
@@ -813,7 +790,7 @@ class SpcCompiledRuleSet:
         return False
 
     def has_potential_descendant_match(self, dir_coords: SpcCandidateCoords) -> bool:
-        """Return True if any compiled rule could potentially match a descendant inside dir_coords."""
+        """保守判定 dir_coords 子樹是否有後代可能命中（驗 all/name、前綴與 is_project_ancestor）；回傳 bool。"""
         if not self._compiled:
             return False
         dir_abs_prefix = f"{dir_coords.norm_abs.rstrip('/')}/"
@@ -837,9 +814,10 @@ class SpcCompiledRuleSet:
                     return True
                 continue
             if comp.coordinate == "rel":
+                # Why: 根或專案祖先座標下任何 rel 規則皆可能命中後代，禁剪枝
                 if has_root_rel or not rel_prefixes:
                     return True
-                if comp.regex is not None:
+                if comp.matcher is not None:
                     if not comp.static_rel_prefix:
                         return True
                     if any(
@@ -870,13 +848,13 @@ _SPC_PRIVATE_MODULE_SCHEMES: frozenset[str] = frozenset(
     {"config.local", "cache", "storage.local"}
 )
 _SPC_HOST_ROOT_CONTROL_FILENAMES: frozenset[str] = frozenset(
-    {"yscb.config.json", "yscb.config.local.json", "yscb.py", ".gitignore"}
+    {"yscb.config.json", "yscb.config.local.json", "yscb.py", ".gitignore", ".yscbignore"}
 )
 
 
 @dataclass(frozen=True, slots=True)
 class SpcControlPlaneRoots:
-    """Physical control-plane roots excluded from non-core space enumeration and locking."""
+    """控制面物理根值物件。保存可選 yscb_root/host_dir/proj_root 供邊界檢查參照。"""
 
     yscb_root: Optional[HostPath] = None
     host_dir: Optional[HostPath] = None
@@ -889,13 +867,13 @@ def spc_check_space_uri_owner_boundary(
     *,
     is_readonly_space: bool = False,
 ) -> Optional[str]:
-    """Verify that a space owner is permitted to reference a SemanticUri in entries or rules."""
+    """'core' 放行，餘攔截核心 scheme、'@/' 誤用、他模組私有區與唯讀越權鎖定；合法回傳 None，違規回傳原因 str。"""
     if owner == "core":
         return None
     scheme = uri.scheme
     if scheme in _SPC_KERNEL_ONLY_SCHEMES:
         return f"Non-core space owner '{owner or 'project'}' cannot reference kernel-reserved scheme '{scheme}://'."
-    if is_readonly_space and scheme in ("config", "yscb.host"):
+    if is_readonly_space and scheme in ("config", "yscb.host", "module.release"):
         return f"Non-core readonly space '{owner}/readonly' cannot lock '{scheme}://'."
     bound = uri
     if uri.uses_module_placeholder:
@@ -906,11 +884,13 @@ def spc_check_space_uri_owner_boundary(
         except ValueError as exc:
             return str(exc)
     first_seg = bound.rel_path.split("/", 1)[0] if bound.rel_path else ""
+    if owner in ("", "project") and scheme in ("config.local", "storage.local"):
+        return f"Non-core space owner '{owner or 'project'}' cannot reference module-private scheme '{scheme}://'."
     if is_readonly_space:
-        if owner in ("", "project") and scheme in (*_SPC_PRIVATE_MODULE_SCHEMES, "storage"):
+        if owner in ("", "project") and scheme in (*_SPC_PRIVATE_MODULE_SCHEMES, "storage", "module.source", "module.build"):
             return f"Non-core readonly space '{owner or 'project'}/readonly' cannot lock '{scheme}://'."
-        if owner not in ("", "project") and scheme == "storage" and first_seg != owner:
-            return f"Module readonly space '{owner}/readonly' cannot lock foreign storage URI '{uri}'."
+        if owner not in ("", "project") and scheme in ("storage", "module.source", "module.build") and first_seg != owner:
+            return f"Module readonly space '{owner}/readonly' cannot lock foreign '{scheme}://' URI '{uri}'."
     if owner and owner != "project":
         if scheme in _SPC_PRIVATE_MODULE_SCHEMES and first_seg != owner:
             return f"Module space owner '{owner}' cannot reference foreign module-isolated URI '{uri}'."
@@ -920,7 +900,7 @@ def spc_check_space_uri_owner_boundary(
 
 
 def spc_extract_embedded_rule_uri(raw_pattern: str) -> Optional[SemanticUri]:
-    """Extract and parse the base SemanticUri from an include/exclude rule containing '://', if present."""
+    """剝空白／註解／'!'，擷取 '://' 後萬用字元前靜態基底交 SemanticUri.parse；回傳 SemanticUri 或 None，非法拋 ValueError。"""
     cleaned = raw_pattern.strip()
     if not cleaned or cleaned.startswith("#"):
         return None
@@ -950,6 +930,7 @@ _SPC_YSCB_PROTECTED_SUBTREES: tuple[str, ...] = (
     ".build",
     ".mirror",
     ".snapshots",
+    ".temp",
     ".venv",
     "config/core",
     ".config.local/core",
@@ -958,7 +939,44 @@ _SPC_YSCB_PROTECTED_SUBTREES: tuple[str, ...] = (
     ".cache/core",
     ".cache/locks",
     ".cache/daemon",
+    ".cache/wheels",
+    "release",
+    "source/core",
+    ".yscbignore",
+    "yscb.config.json",
+    "yscb.config.local.json",
 )
+
+
+def _spc_is_foreign_yscb_subtree(rel_yscb: str, owner: str, *, is_readonly_space: bool) -> bool:
+    """判定非 'core' 於 rel_yscb 是否觸及他模組私有區或唯讀禁鎖子樹；越界回傳 True。"""
+    if owner == "core":
+        return False
+    parts = [p for p in rel_yscb.split("/") if p]
+    if not parts:
+        return True
+    area = parts[0].lower()
+    sub_owner = parts[1] if len(parts) >= 2 else ""
+    if area in (".config.local", ".storage.local"):
+        if owner in ("", "project") or not sub_owner or sub_owner != owner:
+            return True
+    elif area == ".cache":
+        if is_readonly_space and owner in ("", "project"):
+            return True
+        if owner not in ("", "project") and (not sub_owner or sub_owner != owner):
+            return True
+    elif area == "config":
+        if is_readonly_space:
+            return True
+        if owner not in ("", "project") and (not sub_owner or sub_owner != owner):
+            return True
+    elif area == "storage":
+        if is_readonly_space and (owner in ("", "project") or not sub_owner or sub_owner != owner):
+            return True
+    elif area == "source":
+        if is_readonly_space and (owner in ("", "project") or not sub_owner or sub_owner != owner):
+            return True
+    return False
 
 
 def spc_is_control_plane_reserved_path(
@@ -966,17 +984,34 @@ def spc_is_control_plane_reserved_path(
     roots: SpcControlPlaneRoots,
     *,
     entry_hp: Optional[HostPath] = None,
+    owner: Optional[str] = None,
+    is_readonly_space: bool = False,
 ) -> bool:
-    """Return True when cand_hp lies on a reserved workspace control-plane file or directory."""
+    """檢查 cand_hp 是否落於受保護 yscb 子樹、暫存項、他模組區、控制檔、proj_root/.gitignore 或 .git；回傳 bool。"""
     cand_p = cand_hp.path
     if roots.yscb_root is not None:
         rel_yscb = spc_compute_rel_str(cand_p, roots.yscb_root.path)
         if rel_yscb is not None:
-            if entry_hp is None or spc_compute_rel_str(entry_hp.path, roots.yscb_root.path) is None:
+            is_flat_or_sub_proj = (
+                roots.proj_root is not None
+                and spc_compute_rel_str(roots.proj_root.path, roots.yscb_root.path) is not None
+                and spc_compute_rel_str(cand_p, roots.proj_root.path) is not None
+            )
+            if not is_flat_or_sub_proj and (
+                entry_hp is None or spc_compute_rel_str(entry_hp.path, roots.yscb_root.path) is None
+            ):
                 return True
             norm_rel = rel_yscb.lower()
-            if norm_rel == "" or any(
+            norm_first = norm_rel.split("/", 1)[0]
+            if norm_first.startswith((".staging_", ".tmp_")) or any(
                 norm_rel == pfx or norm_rel.startswith(f"{pfx}/") for pfx in _SPC_YSCB_PROTECTED_SUBTREES
+            ):
+                return True
+            if norm_rel == "":
+                if not is_flat_or_sub_proj:
+                    return True
+            elif owner is not None and _spc_is_foreign_yscb_subtree(
+                rel_yscb, owner, is_readonly_space=is_readonly_space
             ):
                 return True
     if roots.host_dir is not None and cand_p.parent == roots.host_dir.path:

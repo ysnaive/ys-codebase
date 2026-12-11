@@ -1,8 +1,12 @@
-"""Domain 6.3: Top-level Composition Root, built-in CoreSystemModule, and default CLI/SDK kernel registration."""
+"""職責邊界：組裝根門面，重匯出內核、系統模組與DTO並註冊CLI/SDK工廠；無實作。
+信任等級：純匯出與回呼綁定，輸入由下游模組驗證。
+並發與I/O：註冊冪等安全，零I/O，支援拔除測試。
+"""
 
 from core.metadata.contributes import (
     CoreSpaceContribution,
     CoreUriSchemeContribution,
+    register_sdk_child_dispatcher_factory,
     register_sdk_core_session_factory,
 )
 from core.surface.bootstrap.factory import (
@@ -11,6 +15,7 @@ from core.surface.bootstrap.factory import (
     ModuleProviderAdapter,
     WorkspaceKernel,
     WorkspaceKernelFactory,
+    open_sdk_child_dispatcher_pool,
 )
 from core.surface.bootstrap.system_module import (
     ClearDynamicSpaceInput,
@@ -59,6 +64,7 @@ from core.surface.bootstrap.system_module import (
     SpaceGitignoreTaskGroup,
     SpaceListInput,
     SpaceMatchSpacesInput,
+    SpaceResetCursorInput,
     SpaceResolveUriInput,
     SpaceScanInput,
     SpaceStatusInput,
@@ -80,6 +86,7 @@ register_cli_kernel_factory(
     builtin_indices_fn=WorkspaceKernelFactory.builtin_cli_indices,
 )
 register_sdk_core_session_factory(WorkspaceKernelFactory.open_sdk_core_session)
+register_sdk_child_dispatcher_factory(open_sdk_child_dispatcher_pool)
 
 __all__: tuple[str, ...] = (
     "ClearDynamicSpaceInput",
@@ -133,6 +140,7 @@ __all__: tuple[str, ...] = (
     "SpaceGitignoreTaskGroup",
     "SpaceListInput",
     "SpaceMatchSpacesInput",
+    "SpaceResetCursorInput",
     "SpaceResolveUriInput",
     "SpaceScanInput",
     "SpaceStatusInput",

@@ -1,4 +1,7 @@
-"""Advanced public SDK subpackage for external clients, low-level adapters, profilers, and dev tooling."""
+"""職責:進階SDK 38符號門面
+信任:特權入口驗沙盒權限
+並發:唯讀零I/O
+"""
 
 from core.execution.runtime import (
     CONFIG_CHANGED_EVENT_ID,

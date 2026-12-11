@@ -1,4 +1,7 @@
-"""Active turn session lifecycle, step binding tracking, and cold per-turn slot allocation."""
+"""職責：管回合計數、單步綁定、軌跡與冷槽。
+信任：已關LRU防重放幽靈重綁。
+並發：_lock護表，冷槽卸載於鎖外跑。
+"""
 
 from __future__ import annotations
 
@@ -36,6 +39,7 @@ from core.metadata.contributes import BoundLocaleDialect
 
 
 def merge_deadlines(d1: Optional[float], d2: Optional[float]) -> Optional[float]:
+    """入雙時限->取非空較早->回秒或None"""
     if d1 is None:
         return d2
     if d2 is None:
@@ -45,7 +49,7 @@ def merge_deadlines(d1: Optional[float], d2: Optional[float]) -> Optional[float]
 
 @dataclass(slots=True)
 class ActiveTurnSession:
-    """Unified per-Turn runtime session tracking scoped resources and transitive invoked frames."""
+    """單Turn計數、優先柄、冷槽與致命錯會話"""
 
     scope: TurnScope
     caller_cancel: CancellationToken
@@ -66,8 +70,10 @@ class ActiveTurnSession:
     invoked_tasks: dict[tuple[HostPath, TaskId], None] = field(default_factory=dict)
     extra_teardown_diags: list[ErrorDetail] = field(default_factory=list)
     nested_committed_events: list[RawEventRecord] = field(default_factory=list)
+    latched_fatal_error: Optional[ErrorDetail] = None
 
     def current_turn_deadline(self) -> Optional[float]:
+        """入會話->併靜動態時限->回秒或None"""
         if self.turn_deadline_fn is not None:
             return merge_deadlines(self.turn_deadline, self.turn_deadline_fn())
         return self.turn_deadline
@@ -75,6 +81,7 @@ class ActiveTurnSession:
 
 @dataclass(frozen=True, slots=True)
 class ActiveStepBinding:
+    """凍結在途Tier1權杖、核准與關聯綁定"""
     cancel_token: CancellationToken
     prio_handle: PriorityHandle
     turn_id: str = ""
@@ -86,11 +93,12 @@ class ActiveStepBinding:
     correlation: Optional[InvocationCorrelationContext] = None
 
     def current_deadline(self) -> Optional[float]:
+        """入綁定->求動態時限->回秒或None"""
         return self.deadline_fn() if self.deadline_fn is not None else None
 
 
 class TurnSessionRegistry:
-    """Thread-safe active turn session and step binding tracker."""
+    """回合與冷資源註冊表，_lock護狀態"""
 
     def __init__(
         self,
@@ -107,8 +115,11 @@ class TurnSessionRegistry:
         env_touch_used: Optional[EnvTouchUsedFn] = None,
         daemon_boot_id: str = "",
         flight_log_config: Optional[JsonObject] = None,
+        cache_dir: Optional[HostPath] = None,
     ) -> None:
+        """入依賴->建鎖會話表佇列->回實例"""
         self._workspace_root = workspace_root
+        self._cache_dir = cache_dir
         self._module_provider = module_provider
         self._tier0_slots = tier0_slots
         self._callback_bridge = callback_bridge
@@ -133,6 +144,7 @@ class TurnSessionRegistry:
         daemon_boot_id: str = "",
         flight_log_config: Optional[JsonObject] = None,
     ) -> None:
+        """入組態->持鎖更新觀測->回None"""
         with self._lock:
             if daemon_boot_id:
                 self._daemon_boot_id = daemon_boot_id
@@ -141,22 +153,26 @@ class TurnSessionRegistry:
 
     @property
     def active_turn_count(self) -> int:
+        """入表->持鎖計活躍會話->回int"""
         with self._lock:
             return len(self._sessions)
 
     def active_turn_breakdown(self) -> tuple[int, int]:
+        """入表->分計前景背景回合->回雙int"""
         with self._lock:
             fg = sum(1 for s in self._sessions.values() if s.scope.kind != TurnKind.HOT_BACKGROUND)
             bg = len(self._sessions) - fg
             return (fg, bg)
 
     def record_host_teardown_diags(self, diags: Sequence[ErrorDetail]) -> None:
+        """入診斷->持鎖推宿主佇列->回None"""
         if not diags:
             return
         with self._lock:
             self._pending_host_teardown_diags.extend(diags)
 
     def drain_teardown_diagnostics(self) -> tuple[ErrorDetail, ...]:
+        """入排空->併槽與宿主診斷->回元組"""
         slot_pending = self._tier0_slots.drain_pending_teardown_diagnostics()
         with self._lock:
             if not self._pending_host_teardown_diags and not slot_pending:
@@ -166,6 +182,7 @@ class TurnSessionRegistry:
             return out
 
     def record_step_teardown_diags(self, turn: TurnScope, diags: Sequence[ErrorDetail]) -> None:
+        """入診斷->寫會話或宿主列->回None"""
         if not diags:
             return
         recorded = False
@@ -178,6 +195,7 @@ class TurnSessionRegistry:
             self.record_host_teardown_diags(diags)
 
     def snapshot_active_turn_and_tree_ids(self) -> frozenset[str]:
+        """入快照->收活躍回合樹號->回凍集"""
         ids: set[str] = set()
         with self._lock:
             for tid, sess in self._sessions.items():
@@ -188,11 +206,13 @@ class TurnSessionRegistry:
         return frozenset(ids)
 
     def has_admitted_session(self, prop: CallPropagationContext) -> bool:
+        """入上下文->驗號在活躍表->回bool"""
         tid = prop.turn_id or ""
         with self._lock:
             return bool(tid) and tid in self._sessions
 
     def ensure_fresh_turn_id(self, prop: CallPropagationContext) -> tuple[str, CallPropagationContext]:
+        """入上下文->撞號重配護樹號->回元組"""
         tid = prop.turn_id or uuid.uuid4().hex
         with self._lock:
             if tid in self._sessions or tid in self._closed_turn_ids:
@@ -210,6 +230,7 @@ class TurnSessionRegistry:
         return (tid, prop)
 
     def cancel_all(self, reason: str) -> None:
+        """入原因->快照鎖外觸發取消->回None"""
         with self._lock:
             sessions = list(self._sessions.values())
         for sess in sessions:
@@ -217,18 +238,22 @@ class TurnSessionRegistry:
             sess.caller_cancel.cancel(reason=reason)
 
     def bind_active_step(self, step_run_id: str, binding: ActiveStepBinding) -> None:
+        """入號與綁定->持鎖登錄單步->回None"""
         with self._lock:
             self._active_steps[step_run_id] = binding
 
     def unbind_active_step(self, step_run_id: str) -> None:
+        """入步驟號->持鎖除綁定->回None"""
         with self._lock:
             self._active_steps.pop(step_run_id, None)
 
     def lookup_active_step(self, step_run_id: str) -> Optional[ActiveStepBinding]:
+        """入步驟號->持鎖查綁定->回項或None"""
         with self._lock:
             return self._active_steps.get(step_run_id)
 
     def try_retain_session_scope(self, turn_id: str) -> Optional[TurnScope]:
+        """入號->驗未關增refs->回回合或None"""
         if not turn_id:
             return None
         with self._lock:
@@ -240,6 +265,7 @@ class TurnSessionRegistry:
 
     @contextmanager
     def managed_session(self, session: ActiveTurnSession) -> Iterator[None]:
+        """入會話->登錄掛棧退出關->產上下文"""
         tid = session.scope.turn_id
         with self._lock:
             self._sessions[tid] = session
@@ -253,10 +279,12 @@ class TurnSessionRegistry:
             self.close_managed_session(session)
 
     def snapshot_session_invoked_tasks(self, session: ActiveTurnSession) -> tuple[tuple[HostPath, TaskId], ...]:
+        """入會話->持鎖取調用對->回元組"""
         with self._lock:
             return tuple(session.invoked_tasks.keys())
 
     def _mark_turn_closed_locked(self, turn_id: str) -> None:
+        """入號->記已關LRU限512->回None"""
         if not turn_id:
             return
         self._closed_turn_ids[turn_id] = None
@@ -264,8 +292,10 @@ class TurnSessionRegistry:
             self._closed_turn_ids.popitem(last=False)
 
     def _drain_session_resources(self, session: ActiveTurnSession) -> tuple[ErrorDetail, ...]:
+        """入會話->解綁鎖外卸載->回診斷"""
         with self._lock:
             cold_reg = session.cold_slots
+            # Why: 先解綁再鎖外卸載防重入死鎖。
             session.cold_slots = None
             cold_venv = session.cold_venv_host
             session.cold_venv_host = None
@@ -277,17 +307,27 @@ class TurnSessionRegistry:
             return extra
 
     def close_managed_session(self, session: ActiveTurnSession) -> tuple[ErrorDetail, ...]:
+        """入會話->減refs歸零排空->回診斷"""
         tid = session.scope.turn_id
+        should_drain_now = False
         with self._lock:
             already_closing = session.closing
             session.closing = True
             self._mark_turn_closed_locked(tid)
-        extra = self._drain_session_resources(session)
-        if not already_closing:
-            self.release_turn_session(tid)
-        return extra
+            if not already_closing:
+                if session.refs <= 1:
+                    self._sessions.pop(tid, None)
+                    should_drain_now = True
+                else:
+                    session.refs -= 1
+            elif tid not in self._sessions:
+                should_drain_now = True
+        if should_drain_now:
+            return self._drain_session_resources(session)
+        return ()
 
     def get_or_bind_turn_session(self, turn: TurnScope, *, retain: bool = False) -> ActiveTurnSession:
+        """入回合->複用或建已關拋錯->回會話"""
         created: Optional[ActiveTurnSession] = None
         with self._lock:
             sess = self._sessions.get(turn.turn_id)
@@ -313,7 +353,24 @@ class TurnSessionRegistry:
         )
         return created
 
+    def latch_fatal_turn_error(self, turn: TurnScope, err: ErrorDetail) -> None:
+        """入錯->閂鎖並清事件佇列->回None"""
+        with self._lock:
+            sess = self._sessions.get(turn.turn_id)
+            if sess is not None:
+                if sess.latched_fatal_error is None:
+                    sess.latched_fatal_error = err
+                sess.nested_committed_events.clear()
+        turn.event_queue.clear()
+
+    def get_latched_fatal_error(self, turn: TurnScope) -> Optional[ErrorDetail]:
+        """入回合->持鎖讀致命錯->回錯或None"""
+        with self._lock:
+            sess = self._sessions.get(turn.turn_id)
+            return sess.latched_fatal_error if sess is not None else None
+
     def release_turn_session(self, turn_id: str) -> None:
+        """入號->減refs歸零鎖外回收->回None"""
         final_sess: Optional[ActiveTurnSession] = None
         with self._lock:
             sess = self._sessions.get(turn_id)
@@ -335,6 +392,7 @@ class TurnSessionRegistry:
         self,
         provider_descriptors: Optional[Sequence[ModuleDescriptor]] = None,
     ) -> list[ModuleDescriptor]:
+        """入序列->篩Tier0補記憶體->回列表"""
         src = provider_descriptors if provider_descriptors is not None else self._module_provider.list_modules()
         tier0 = [d for d in src if d.venv_python is None]
         existing_mids = {d.module_id for d in tier0}
@@ -350,6 +408,7 @@ class TurnSessionRegistry:
         return tier0
 
     def slots_for_turn(self, turn: Optional[TurnScope]) -> LocalModuleSlotRegistry:
+        """入回合->熱回常駐冷樂觀建槽->回槽"""
         if turn is None or turn.kind != TurnKind.COLD:
             return self._tier0_slots
         sess = self.get_or_bind_turn_session(turn)
@@ -366,6 +425,7 @@ class TurnSessionRegistry:
                     raise YscbError(ErrorCode.TASK_CANCELLED, f"Turn '{turn.turn_id}' is closing.")
                 if sess.cold_slots is not None:
                     return sess.cold_slots
+                # Why: 序號樂觀重試防過期描述子入槽。
                 if self._reload_seq != seq_before:
                     continue
                 reg = LocalModuleSlotRegistry(
@@ -387,6 +447,7 @@ class TurnSessionRegistry:
         grace_sec: float = 0.2,
         evict_all: bool = False,
     ) -> tuple[ErrorDetail, ...]:
+        """入卸載集->增序號鎖外同步->回診斷"""
         with self._lock:
             self._reload_seq += 1
             cold_regs = [
@@ -427,6 +488,7 @@ class TurnSessionRegistry:
         return tuple(diags)
 
     def evict_cold_tier1_for_quiesce(self, *, grace_sec: float = 0.4) -> tuple[ErrorDetail, ...]:
+        """入秒->鎖外全關冷宿主->回診斷"""
         with self._lock:
             cold_venvs = [
                 (sess.cold_venv_host, sess.scope.scoped_stack)
@@ -439,6 +501,7 @@ class TurnSessionRegistry:
         return tuple(diags)
 
     def cold_venv_for_turn(self, turn: TurnScope) -> OneShotVenvHost:
+        """入冷回合->持鎖惰性建宿主->回宿主"""
         sess = self.get_or_bind_turn_session(turn)
         with self._lock:
             if sess.closing:
@@ -454,10 +517,12 @@ class TurnSessionRegistry:
                     env_touch_used=self._env_touch_used,
                     daemon_boot_id=self._daemon_boot_id,
                     flight_log_config=self._flight_log_config,
+                    cache_dir=self._cache_dir,
                 )
             return sess.cold_venv_host
 
     def record_session_invoked_frame(self, sess: ActiveTurnSession, frame: tuple[HostPath, TaskId]) -> None:
+        """入對->持鎖去重記軌跡->回None"""
         with self._lock:
             sess.invoked_tasks.setdefault(frame, None)
 
@@ -466,6 +531,7 @@ class TurnSessionRegistry:
         prop: CallPropagationContext,
         invoked: Sequence[tuple[HostPath, TaskId]],
     ) -> None:
+        """入序列->持鎖併入軌跡->回None"""
         if not invoked or not prop.turn_id:
             return
         with self._lock:
@@ -479,6 +545,7 @@ class TurnSessionRegistry:
         turn: TurnScope,
         events: tuple[RawEventRecord, ...],
     ) -> None:
+        """入事件->記緩衝推佇列->回None"""
         if not events:
             return
         with self._lock:
@@ -488,6 +555,7 @@ class TurnSessionRegistry:
         turn.event_queue.append_committed(events)
 
     def drain_session_nested_events(self, session: ActiveTurnSession) -> tuple[RawEventRecord, ...]:
+        """入會話->持鎖取空嵌套事件->回元組"""
         with self._lock:
             if not session.nested_committed_events:
                 return ()
@@ -500,4 +568,5 @@ class TurnSessionRegistry:
         turn: TurnScope,
         detail: ErrorDetail,
     ) -> None:
+        """入診斷->寫回合診斷器->回None"""
         turn.record_event_diagnostic(detail)

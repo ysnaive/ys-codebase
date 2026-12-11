@@ -1,4 +1,7 @@
-"""WorkspaceDaemon, _DirtyPathsAccumulator, SingleFlightDaemonSpawner, IdleTtlMonitor, and PeriodicTriggerLoop."""
+"""職責:實作WorkspaceDaemon監督迴圈/背景觸發/單飛拉起/交棒,委派RuntimeDispatcher
+信任:RPC/JSON/路徑經Codec與禁symlink校驗
+並發:_handoff_lease_lock->_cond,檔案鎖置外;先釋鎖後交棒
+"""
 
 from __future__ import annotations
 
@@ -23,6 +26,7 @@ from core.execution.rpc import (
     read_active_handoff_boot_id,
 )
 from core.execution.runtime import (
+    assert_kernel_or_host_control_caller,
     CONFIG_CHANGED_EVENT_ID, CORE_MODULE_ID, INSTALLER_LOCK_FILENAME, LOCKS_SUBDIR, MODULES_DIRNAME,
     CallPropagationContext, ConfigViewPort, DaemonRpcInvokeReply, DaemonSpawner, ExecutionPriority,
     InvokeRequest, RuntimeDispatcher, TaskRouteSpec, VfsEchoGuardPort, WorkerProcessSnapshot,
@@ -35,7 +39,7 @@ from core.filesystem.fs import (
 )
 from core.foundation.codec import DataclassCodec
 from core.foundation.errors import ErrorCode, ErrorDetail, YscbError, safe_exception_summary
-from core.foundation.observability import CancellationToken, LogLevel, clamp_positive_sec, validate_non_negative_sec
+from core.foundation.observability import CancellationToken, LogLevel, clamp_positive_sec, clamp_wait_sec, ms_to_safe_sec
 from core.foundation.primitives import (
     IS_WINDOWS, MAX_SAFE_WAIT_SEC, HostPath, JsonObject, ModuleId, MutableJsonObject, TaskId,
     clone_strict_json_object, require_non_none, require_pure_bool, require_pure_int, require_pure_str,
@@ -47,6 +51,7 @@ from core.foundation.profiler import (
     ExecutionTraceRecord,
     FlightLogConfig,
     FlightLogRouter,
+    redact_sensitive_value,
     ProfilerRingBuffer,
     ProfilerSession,
     read_process_rss_kb,
@@ -63,7 +68,7 @@ _RACY_CLEAN_WINDOW_NS: Final[int] = 20_000_000
 
 @dataclass(frozen=True, slots=True)
 class DaemonStatusSnapshot:
-    """Immutable point-in-time status snapshot reported by CONTROL_STATUS and snapshot_status()."""
+    """守護狀態/計數/工作者/剖析凍結快照,映射唯讀"""
 
     state: ContainerState
     pid: int
@@ -79,16 +84,14 @@ class DaemonStatusSnapshot:
     profiler_summary: JsonObject = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        """入self->驗非負int/夾限/tuple凍結摘要->回None/拋錯"""
         if not isinstance(self.state, ContainerState):
             raise ValueError(f"DaemonStatusSnapshot.state must be ContainerState, got {self.state!r}")
         for iv, nm, mx in ((self.pid, "pid", None), (self.port, "port", 65535), (self.active_foreground_calls, "active_foreground_calls", None), (self.tasks_handled, "tasks_handled", None), (self.background_error_count, "background_error_count", None)):
             require_pure_int(iv, f"DaemonStatusSnapshot.{nm}", min_val=0, max_val=mx)
-        up_s = validate_non_negative_sec(self.uptime_sec, label="uptime_sec")
-        if up_s is None:
-            raise ValueError("DaemonStatusSnapshot.uptime_sec required.")
-        object.__setattr__(self, "uptime_sec", up_s)
+        object.__setattr__(self, "uptime_sec", clamp_wait_sec(self.uptime_sec, allow_inf=False, allow_none=False, label="uptime_sec"))
         if self.idle_ttl_remaining_sec is not None:
-            object.__setattr__(self, "idle_ttl_remaining_sec", validate_non_negative_sec(self.idle_ttl_remaining_sec, label="idle_ttl_remaining_sec"))
+            object.__setattr__(self, "idle_ttl_remaining_sec", clamp_wait_sec(self.idle_ttl_remaining_sec, allow_inf=False, label="idle_ttl_remaining_sec"))
         require_pure_str(self.boot_id, "DaemonStatusSnapshot.boot_id")
         object.__setattr__(self, "active_tier1_workers", require_typed_tuple(self.active_tier1_workers, WorkerProcessSnapshot, "active_tier1_workers"))
         object.__setattr__(self, "degraded_modules", require_typed_tuple(self.degraded_modules, str, "degraded_modules"))
@@ -98,55 +101,56 @@ class DaemonStatusSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class DaemonQuiesceControl:
-    """Control payload requesting global daemon quiesce and active-work drain."""
+    """全域靜默租約與排水秒數之凍結控制負載"""
 
     lease_sec: float = 10.0
     drain_timeout_sec: float = 3.0
 
     def __post_init__(self) -> None:
-        s_lease, s_drain = validate_non_negative_sec(self.lease_sec, label="lease_sec"), validate_non_negative_sec(self.drain_timeout_sec, label="drain_timeout_sec")
-        if s_lease is None or s_lease <= 0.0 or s_drain is None or s_drain <= 0.0:
-            raise ValueError("DaemonQuiesceControl lease_sec and drain_timeout_sec must be finite and > 0.")
-        object.__setattr__(self, "lease_sec", s_lease)
-        object.__setattr__(self, "drain_timeout_sec", s_drain)
+        """入self->夾限租約與排水正float->回None/拋錯"""
+        object.__setattr__(self, "lease_sec", clamp_positive_sec(self.lease_sec, allow_inf=False, label="lease_sec"))
+        object.__setattr__(self, "drain_timeout_sec", clamp_positive_sec(self.drain_timeout_sec, allow_inf=False, label="drain_timeout_sec"))
 
 
 @dataclass(frozen=True, slots=True)
 class DaemonResumeControl:
-    """Control payload releasing global daemon quiesce with optional epoch guard."""
+    """解除全域靜默與選填epoch之凍結負載"""
 
     expected_epoch: Optional[int] = None
 
     def __post_init__(self) -> None:
+        """入self->非空驗expected_epoch非負int->回None/拋錯"""
         if self.expected_epoch is not None:
             require_pure_int(self.expected_epoch, "DaemonResumeControl.expected_epoch", min_val=0)
 
 
 @dataclass(frozen=True, slots=True)
 class DaemonReloadControl:
-    """Control payload requesting disk reload of all or targeted modules."""
+    """請求重載指定或全量模組之凍結負載"""
 
     modules: tuple[ModuleId, ...] = ()
 
     def __post_init__(self) -> None:
+        """入self->驗轉ModuleId之tuple->回None/拋錯"""
         object.__setattr__(self, "modules", require_typed_tuple(self.modules, ModuleId, "DaemonReloadControl.modules"))
 
 
 @dataclass(frozen=True, slots=True)
 class DaemonStopControl:
-    """Control payload requesting daemon shutdown or core-upgrade handoff."""
+    """請求守護停機或核心交棒之凍結負載"""
 
     force: bool = False
     core_handoff: bool = False
 
     def __post_init__(self) -> None:
+        """入self->驗force與handoff純bool->回None/拋錯"""
         require_pure_bool(self.force, "DaemonStopControl.force")
         require_pure_bool(self.core_handoff, "DaemonStopControl.core_handoff")
 
 
 @dataclass(frozen=True, slots=True)
 class DaemonWatcherConfig:
-    """Watcher and background callback configuration for WorkspaceDaemon."""
+    """監視根/防抖輪詢秒/echo_guard/任務之凍結組態"""
 
     echo_guard: Optional[VfsEchoGuardPort] = None
     space_watch_roots: tuple[HostPath, ...] = ()
@@ -157,23 +161,18 @@ class DaemonWatcherConfig:
     poll_interval_sec: Optional[float] = None
 
     def __post_init__(self) -> None:
+        """入self->驗HostPath元組/TaskId/正float->回None/拋錯"""
         object.__setattr__(self, "space_watch_roots", require_typed_tuple(self.space_watch_roots, HostPath, "space_watch_roots"))
         object.__setattr__(self, "config_watch_roots", require_typed_tuple(self.config_watch_roots, HostPath, "config_watch_roots"))
         for tv, lb in ((self.on_space_changed_task, "on_space_changed_task"), (self.on_config_changed_task, "on_config_changed_task")):
             if tv is not None and not isinstance(tv, TaskId):
                 raise ValueError(f"{lb} must be TaskId or None.")
-        safe_deb = validate_non_negative_sec(self.watcher_debounce_sec, label="watcher_debounce_sec")
-        if safe_deb is None or safe_deb <= 0.0:
-            raise ValueError(f"watcher_debounce_sec must be finite and > 0, got {self.watcher_debounce_sec!r}")
-        object.__setattr__(self, "watcher_debounce_sec", safe_deb)
+        object.__setattr__(self, "watcher_debounce_sec", clamp_positive_sec(self.watcher_debounce_sec, allow_inf=False, label="watcher_debounce_sec"))
         if self.poll_interval_sec is not None:
-            safe_poll = validate_non_negative_sec(self.poll_interval_sec, label="poll_interval_sec")
-            if safe_poll is None or safe_poll <= 0.0:
-                raise ValueError(f"poll_interval_sec must be finite and > 0, got {self.poll_interval_sec!r}")
-            object.__setattr__(self, "poll_interval_sec", safe_poll)
+            object.__setattr__(self, "poll_interval_sec", clamp_positive_sec(self.poll_interval_sec, allow_inf=False, label="poll_interval_sec"))
 
     def effective_poll_interval_sec(self) -> float:
-        """Compute the polling cadence honoring explicit overrides without a 100ms hard cap."""
+        """入self->取覆寫或防抖減半夾限0.02->回float"""
         if self.poll_interval_sec is not None:
             return max(0.02, self.poll_interval_sec)
         return max(0.02, min(2.0, self.watcher_debounce_sec * 0.5))
@@ -181,6 +180,7 @@ class DaemonWatcherConfig:
 
 @dataclass(frozen=True, slots=True)
 class _CoreFileSig:
+    """核心檔size/sha256與不比較之mtime_ns/ino簽章"""
     mtime_ns: int = field(compare=False)
     size: int
     ino: int = field(compare=False)
@@ -189,6 +189,7 @@ class _CoreFileSig:
 
 @dataclass(frozen=True, slots=True)
 class _DirtyBatch:
+    """單趟排空之全量旗標與四類髒路徑frozenset"""
     reload_all: bool = False
     reload_modules: frozenset[ModuleId] = frozenset()
     module_paths: frozenset[HostPath] = frozenset()
@@ -198,15 +199,17 @@ class _DirtyBatch:
 
     @property
     def has_any(self) -> bool:
+        """入self->判任一旗標或frozenset非空->回bool"""
         return bool(self.reload_all or self.reload_modules or self.module_paths or self.config_paths or self.notify_config_paths or self.space_paths)
 
 
 class _DirtyPathsAccumulator:
-    """Thread-safe O(1) dirty-path buffer decoupling Watchers from Daemon lifecycle locks."""
+    """獨立Lock護髒路徑累積器,解耦監視與主鎖"""
 
     __slots__ = ("_lock", "_reload_all", "_reload_modules", "_module_paths", "_config_paths", "_notify_config_paths", "_space_paths")
 
     def __init__(self) -> None:
+        """入self->建Lock/全量旗標/四類set->回None"""
         self._lock, self._reload_all = threading.Lock(), False
         self._reload_modules: set[ModuleId] = set()
         self._module_paths: set[HostPath] = set()
@@ -216,10 +219,12 @@ class _DirtyPathsAccumulator:
 
     @property
     def has_pending(self) -> bool:
+        """入self->加鎖判待處理重載或路徑->回bool"""
         with self._lock:
             return bool(self._reload_all or self._reload_modules or self._module_paths or self._config_paths or self._notify_config_paths or self._space_paths)
 
     def add_reload(self, modules: frozenset[ModuleId]) -> None:
+        """入modules->加鎖併入或空集標全量->回None"""
         with self._lock:
             if modules:
                 self._reload_modules.update(modules)
@@ -227,12 +232,14 @@ class _DirtyPathsAccumulator:
                 self._reload_all = True
 
     def add_paths(self, kind: str, paths: frozenset[HostPath]) -> None:
+        """入kind/paths->非空加鎖併入set->回None"""
         if not paths:
             return
         with self._lock:
             {"module": self._module_paths, "config": self._config_paths, "notify_config": self._notify_config_paths, "space": self._space_paths}[kind].update(paths)
 
     def drain(self, *, modules_only: bool = False) -> _DirtyBatch:
+        """入modules_only->加鎖取快照清set->回_DirtyBatch"""
         with self._lock:
             batch = _DirtyBatch(
                 reload_all=self._reload_all, reload_modules=frozenset(self._reload_modules), module_paths=frozenset(self._module_paths),
@@ -250,24 +257,28 @@ class _DirtyPathsAccumulator:
             return batch
 
     def drain_config_paths(self) -> frozenset[HostPath]:
+        """入self->加鎖排空_config_paths->回frozenset"""
         with self._lock:
             cfg = frozenset(self._config_paths)
             self._config_paths.clear()
             return cfg
 
     def drain_notify_config_paths(self) -> frozenset[HostPath]:
+        """入self->加鎖排空_notify_config_paths->回frozenset"""
         with self._lock:
             ncfg = frozenset(self._notify_config_paths)
             self._notify_config_paths.clear()
             return ncfg
 
     def clear_all_modules(self) -> None:
+        """入self->加鎖清全量旗標與模組set->回None"""
         with self._lock:
             self._reload_all = False
             self._reload_modules.clear()
             self._module_paths.clear()
 
     def prune_modules(self, mods: frozenset[ModuleId], mods_root: Optional[Path]) -> None:
+        """入mods/root->加鎖剔匹配模組與路徑->回None"""
         if not mods:
             return
         with self._lock:
@@ -276,25 +287,31 @@ class _DirtyPathsAccumulator:
                 self._module_paths = {p for p in self._module_paths if _extract_module_id_under(p, mods_root) not in mods}
 
     def has_explicit_core_reload(self) -> bool:
+        """入self->加鎖判_reload_modules含core->回bool"""
         with self._lock:
             return CORE_MODULE_ID in self._reload_modules
 
 
 class SingleFlightDaemonSpawner(DaemonSpawner):
-    """Implements DaemonSpawner using non-blocking .cache/daemon/spawn.lock and wall-clock spawn lease."""
+    """單飛啟動器,非阻塞spawn鎖與租約防啟動風暴"""
 
     def __init__(
         self, cache_dir: HostPath, daemon_argv_builder: Callable[[HostPath], Sequence[str]],
         *, lease_cooldown_sec: float = 1.5, sandbox_restricted: bool = False,
     ) -> None:
+        """入cache/builder->驗身分夾限冷卻秒->回None/拋錯"""
+        assert_kernel_or_host_control_caller("SingleFlightDaemonSpawner")
         self._cache_dir, self._argv_builder = cache_dir, daemon_argv_builder
-        self._lease_cooldown_sec = require_non_none(validate_non_negative_sec(lease_cooldown_sec, label="lease_cooldown_sec"))
+        self._lease_cooldown_sec = clamp_wait_sec(lease_cooldown_sec, allow_inf=False, allow_none=False, label="lease_cooldown_sec")
         self._sandbox_restricted = sandbox_restricted
 
     def can_spawn_in_environment(self) -> bool:
+        """入self->依沙盒旗標判可否拉起->回bool"""
         return not self._sandbox_restricted
 
     def try_spawn_background(self, workspace_root: HostPath) -> bool:
+        """入root->驗身分探端點持spawn鎖拉起->回bool"""
+        assert_kernel_or_host_control_caller("SingleFlightDaemonSpawner.try_spawn_background")
         if not self.can_spawn_in_environment() or probe_daemon_endpoint(self._cache_dir, workspace_root) is not None:
             return False
         try:
@@ -326,6 +343,7 @@ def _is_spawn_lease_active(
     *,
     ignore_pid: Optional[int] = None,
 ) -> bool:
+    """入dict/時戳/冷卻秒->驗視窗內且PID存活->回bool"""
     if lease_data is None:
         return False
     ts_raw, pid_raw = lease_data.get("spawned_epoch", 0.0), lease_data.get("pid", 0)
@@ -344,6 +362,7 @@ def _is_spawn_lease_active(
 
 
 def _normalize_idle_ttl_sec(ttl_sec: Optional[float]) -> Optional[float]:
+    """入ttl->拒NaN將非正或inf轉None夾限->回float|None"""
     if ttl_sec is None:
         return None
     f_val = safe_real_to_float(ttl_sec, label="ttl_sec")
@@ -353,22 +372,26 @@ def _normalize_idle_ttl_sec(ttl_sec: Optional[float]) -> Optional[float]:
 
 
 class IdleTtlMonitor:
-    """Tracks external foreground activity timestamps without allowing background polls to reset Idle TTL."""
+    """前景活動單調時鐘計時器,Lock護_last_activity"""
 
     def __init__(self, ttl_sec: Optional[float]) -> None:
+        """入ttl->正規化記初始monotonic->回None/拋錯"""
         self._ttl_sec = _normalize_idle_ttl_sec(ttl_sec)
         self._lock = threading.Lock()
         self._last_activity = time.monotonic()
 
     @property
     def ttl_sec(self) -> Optional[float]:
+        """入self->讀_ttl_sec->回float|None"""
         return self._ttl_sec
 
     def record_external_activity(self) -> None:
+        """入self->加鎖刷_last_activity->回None"""
         with self._lock:
             self._last_activity = time.monotonic()
 
     def remaining_sec(self) -> Optional[float]:
+        """入self->算單調時鐘非負剩餘秒->回float|None"""
         if self._ttl_sec is None:
             return None
         with self._lock:
@@ -376,18 +399,20 @@ class IdleTtlMonitor:
         return max(0.0, self._ttl_sec - elapsed)
 
     def is_expired(self) -> bool:
+        """入self->判啟用計時且剩餘歸零->回bool"""
         rem = self.remaining_sec()
         return rem is not None and rem <= 0.0
 
 
 class PeriodicTriggerLoop:
-    """Zero-wakeup idle, exact-sleep, config-gated fixed-delay periodic task trigger."""
+    """組態閘控fixed-delay排程器,Condition護休眠排水"""
 
     def __init__(
         self, *, dispatcher: RuntimeDispatcher, config_view: Optional[ConfigViewPort],
         can_run_background: Callable[[], bool], execute_periodic_task: Callable[[TaskId], None],
         can_run_task: Optional[Callable[[TaskId], bool]] = None, on_error: Optional[Callable[[ErrorDetail], None]] = None,
     ) -> None:
+        """入dispatcher/cfg/回呼->建_cond/到期dict/在途set->回None"""
         self._dispatcher, self._config_view = dispatcher, config_view
         self._can_run_bg, self._can_run_task, self._exec_periodic, self._on_error = can_run_background, can_run_task, execute_periodic_task, on_error
         self._cond = threading.Condition()
@@ -398,7 +423,7 @@ class PeriodicTriggerLoop:
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
-        """Start the background scheduler thread idempotently after initial schedule computation."""
+        """入self->冪等算排程啟執行緒->回None/拋錯"""
         with self._cond:
             if (self._thread is not None and self._thread.is_alive()) or self._starting:
                 return
@@ -422,7 +447,7 @@ class PeriodicTriggerLoop:
             self._thread = t
 
     def refresh_schedules(self) -> None:
-        """Re-evaluate periodic task config gates and wake the scheduler loop."""
+        """入self->讀路由重算_next_due喚醒->回None"""
         now, specs = time.monotonic(), self._dispatcher.list_route_specs()
         with self._cond:
             seen_ids: set[TaskId] = set()
@@ -445,14 +470,14 @@ class PeriodicTriggerLoop:
             self._cond.notify_all()
 
     def wake(self) -> None:
-        """Wake the scheduler thread to re-check runnable gates without recomputing intervals."""
+        """入self->加鎖增_wake_seq並notify_all->回None"""
         with self._cond:
             self._wake_seq += 1
             self._cond.notify_all()
 
     def stop(self, *, drain_timeout_sec: float = 3.0) -> None:
-        """Stop scheduling new ticks and drain active periodic executions up to drain_timeout_sec."""
-        safe_drain = max(0.05, require_non_none(validate_non_negative_sec(drain_timeout_sec, label="drain_timeout_sec")))
+        """入逾時秒->標停止join並限時等_in_flight->回None"""
+        safe_drain = clamp_wait_sec(drain_timeout_sec, min_sec=0.05, allow_inf=False, allow_none=False, label="drain_timeout_sec")
         with self._cond:
             self._stopped = True
             self._cond.notify_all()
@@ -465,10 +490,12 @@ class PeriodicTriggerLoop:
                 self._cond.wait(timeout=0.02)
 
     def _emit_error(self, message: str, *, source_task: Optional[str] = None) -> None:
+        """入msg/任務->封裝BUSINESS_FAILURE交回呼->回None"""
         if self._on_error is not None:
             self._on_error(ErrorDetail(ErrorCode.BUSINESS_FAILURE, message, source_task=source_task))
 
     def _resolve_periodic_config(self, spec: TaskRouteSpec) -> tuple[bool, float]:
+        """入spec->查組態開關與間隔夾限->回(bool,float)"""
         p = require_non_none(spec.periodic)
         mod_id = spec.task_id.module_id
         enabled = True if p.enabled_config_key is None else (self._config_view is not None and self._config_view.get_module_value(mod_id, p.enabled_config_key, False) is True)
@@ -480,6 +507,7 @@ class PeriodicTriggerLoop:
         return (enabled, interval)
 
     def _loop(self) -> None:
+        """入self->等到期開執行緒跑並隔離異常->回None"""
         while True:
             with self._cond:
                 if self._stopped:
@@ -502,6 +530,7 @@ class PeriodicTriggerLoop:
                     self._emit_error(f"Periodic thread spawn failed for '{spec.task_id}': {safe_exception_summary(exc)}", source_task=str(spec.task_id))
 
     def _wait_and_pop_due_specs(self) -> list[TaskRouteSpec]:
+        """入self->核序號休眠或彈到期入_in_flight->回list"""
         with self._cond:
             snap_seq = self._wake_seq
         runnable = (
@@ -529,6 +558,7 @@ class PeriodicTriggerLoop:
             return due_specs
 
     def _run_periodic_once(self, spec: TaskRouteSpec) -> None:
+        """入spec->跑回呼並fixed-delay重算_next_due->回None"""
         try:
             self._exec_periodic(spec.task_id)
         except (Exception, SystemExit, GeneratorExit) as exc:
@@ -560,6 +590,7 @@ class PeriodicTriggerLoop:
 
 
 def _extract_module_id_under(p: HostPath, mods_root: Optional[Path]) -> Optional[ModuleId]:
+    """入path/root->取首層非隱藏目錄轉ID->回ModuleId|None"""
     if mods_root is None:
         return None
     try:
@@ -575,6 +606,7 @@ def _extract_module_id_under(p: HostPath, mods_root: Optional[Path]) -> Optional
 
 
 def _write_handoff_lease(cache_dir: HostPath, old_boot_id: str, ttl_sec: float) -> None:
+    """入cache/id/ttl->夾限原子寫交棒JSON->回None"""
     try:
         lease_file = resolve_contained_subpath(cache_dir, *_HANDOFF_LEASE_SUBPATH)
         clamped_ttl = clamp_positive_sec(ttl_sec, min_sec=0.5, max_sec=30.0, default_sec=10.0)
@@ -584,6 +616,7 @@ def _write_handoff_lease(cache_dir: HostPath, old_boot_id: str, ttl_sec: float) 
 
 
 def _now_utc_and_epoch_ms() -> tuple[str, int]:
+    """入()->取UTC字串與毫秒時戳->回(str,int)"""
     now_dt = datetime.now(timezone.utc)
     return (now_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), int(now_dt.timestamp() * 1000))
 
@@ -593,6 +626,7 @@ def _build_daemon_flight_config(
     *,
     force_ignore_sandbox: bool = False,
 ) -> FlightLogConfig:
+    """入cfg/旗標->安全解碼組態->回FlightLogConfig"""
     cfg = FlightLogConfig()
     if config_view is not None:
         try:
@@ -610,6 +644,7 @@ def _build_daemon_flight_config(
 
 
 def _is_valid_sha256_hex(val: object) -> bool:
+    """入val->驗64字元十六進位str->回bool"""
     return type(val) is str and len(val) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in val)
 
 
@@ -617,6 +652,7 @@ def _load_persisted_core_sig_cache(
     cache_dir: HostPath,
     core_root: HostPath,
 ) -> tuple[dict[str, _CoreFileSig], bool, int]:
+    """入cache/root->防穿越讀雜湊快取與時戳->回tuple"""
     cache_hp = try_resolve_contained_subpath(cache_dir, DAEMON_SUBDIR, _CORE_SIG_CACHE_FILENAME)
     if cache_hp is None:
         return ({}, False, 0)
@@ -649,18 +685,25 @@ def _load_persisted_core_sig_cache(
         ):
             continue
         loaded[os.path.join(core_root_str, *parts)] = _CoreFileSig(m_ns, sz, ino, str(digest))
-    return (loaded, True, cache_st.st_mtime_ns)
+    raw_scan_ns = raw_doc.get("__scan_started_ns__")
+    eff_scan_ns = min(raw_scan_ns, cache_st.st_mtime_ns) if (type(raw_scan_ns) is int and raw_scan_ns > 0) else cache_st.st_mtime_ns
+    return (loaded, True, eff_scan_ns)
 
 
 def _save_persisted_core_sig_cache(
     cache_dir: HostPath,
     core_root: HostPath,
     snap: Mapping[str, _CoreFileSig],
+    *,
+    scan_started_ns: int = 0,
 ) -> None:
+    """入cache/root/snap->濾相對路徑原子寫JSON->回None"""
     try:
         cache_hp = resolve_contained_subpath(cache_dir, DAEMON_SUBDIR, _CORE_SIG_CACHE_FILENAME)
         core_root_str = str(core_root)
         payload: MutableJsonObject = {}
+        if scan_started_ns > 0:
+            payload["__scan_started_ns__"] = scan_started_ns
         for fpath in sorted(snap.keys()):
             sig = snap[fpath]
             if not sig.sha256:
@@ -682,6 +725,7 @@ def _scan_core_module_tree(
     persist_cache: bool = False,
     cached_at_ns: int = 0,
 ) -> dict[str, _CoreFileSig]:
+    """入root/快取->禁symlink走訪搭20ms視窗雜湊->回dict"""
     core_hp = try_resolve_contained_subpath(workspace_root, MODULES_DIRNAME, str(CORE_MODULE_ID))
     if core_hp is None or not os.path.isdir(str(core_hp)):
         return {}
@@ -726,12 +770,12 @@ def _scan_core_module_tree(
                 cache_dirty = True
     if persist_cache and cache_dir is not None:
         if cache_dirty or eff_cached is None or set(snap.keys()) != set(eff_cached.keys()):
-            _save_persisted_core_sig_cache(cache_dir, core_hp, snap)
+            _save_persisted_core_sig_cache(cache_dir, core_hp, snap, scan_started_ns=now_ns)
     return snap
 
 
 class WorkspaceDaemon(InboundCallHandler):
-    """Per-workspace daemon shell delegating dispatch and global quiesce gates to RuntimeDispatcher."""
+    """每專案守護外殼,單一_cond協調RPC/監視/靜默/交棒"""
 
     def __init__(
         self, *, workspace_root: HostPath, cache_dir: HostPath, dispatcher: RuntimeDispatcher,
@@ -739,6 +783,8 @@ class WorkspaceDaemon(InboundCallHandler):
         self_restart_argv: Optional[Sequence[str]] = None,
         flight_log_router: Optional[FlightLogRouter] = None, daemon_boot_id: str = "",
     ) -> None:
+        """入root/cache/dispatcher->驗身分建鎖與監視取基線->回None"""
+        assert_kernel_or_host_control_caller("WorkspaceDaemon")
         require_pure_str(daemon_boot_id, "WorkspaceDaemon.daemon_boot_id")
         if flight_log_router is not None and not isinstance(flight_log_router, FlightLogRouter):
             raise ValueError("WorkspaceDaemon.flight_log_router must be FlightLogRouter or None.")
@@ -768,14 +814,8 @@ class WorkspaceDaemon(InboundCallHandler):
                 daemon_boot_id=self._boot_id,
             )
             self._owns_flight_router = True
-        dispatcher.bind_daemon_observability(
-            daemon_boot_id=self._boot_id,
-            flight_log_router=self._flight_log_router,
-            profiler_ring_buffer=self._profiler_ring_buffer,
-        )
         self._cond, self._handoff_lease_lock = threading.Condition(), threading.Lock()
         self._space_watcher_lock = threading.Lock()
-        dispatcher.container_lifecycle.transition_boot_phase(ContainerState.BOOTING)
         self._active_fg_calls = self._active_bg_turns = self._lifecycle_ops_in_flight = self._tasks_handled = self._quiesce_waiters = 0
         self._stopping = self._stopped = self._explicit_stop_latched = self._pending_core_handoff = False
         self._force_shutdown = self._supervisor_active = self._shutdown_started = self._dispatcher_stopped = False
@@ -784,6 +824,7 @@ class WorkspaceDaemon(InboundCallHandler):
         self._bg_teardown_diags: deque[ErrorDetail] = deque(maxlen=256)
         self._bg_error_diags: deque[ErrorDetail] = deque(maxlen=256)
         self._cfg_notify_queue: deque[frozenset[HostPath]] = deque()
+        self._cfg_task_done_paths: set[HostPath] = set()
         self._cfg_notify_worker_running = False
         self._started_at, self._dirty = time.monotonic(), _DirtyPathsAccumulator()
         self._inst_wait_cancels: set[CancellationToken] = set()
@@ -804,7 +845,29 @@ class WorkspaceDaemon(InboundCallHandler):
         self._space_watcher: Optional[PollingDirectoryWatcher] = None
         self._active_space_watch_roots: tuple[HostPath, ...] = ()
         self._boot_core_snapshot_ns = time.time_ns()
-        self._boot_core_snapshot = _scan_core_module_tree(workspace_root, cache_dir=cache_dir, persist_cache=True)
+        self._boot_sig_persisted = False
+        try:
+            got_init_lk = self._daemon_lock.acquire(blocking=False)
+        except (OSError, YscbError):
+            got_init_lk = False
+        try:
+            if got_init_lk:
+                dispatcher.bind_daemon_observability(
+                    daemon_boot_id=self._boot_id,
+                    flight_log_router=self._flight_log_router,
+                    profiler_ring_buffer=self._profiler_ring_buffer,
+                )
+                if dispatcher.container_lifecycle.base_state == ContainerState.UNINITIALIZED:
+                    dispatcher.container_lifecycle.transition_boot_phase(ContainerState.BOOTING)
+            self._boot_core_snapshot = _scan_core_module_tree(
+                workspace_root,
+                cache_dir=cache_dir,
+                persist_cache=got_init_lk,
+            )
+            self._boot_sig_persisted = got_init_lk
+        finally:
+            if got_init_lk:
+                self._daemon_lock.release()
         self._dispatcher.reload_gate.register_gate_listener(self._wake_cond)
 
     def _log_daemon_event(
@@ -816,6 +879,7 @@ class WorkspaceDaemon(InboundCallHandler):
         task_id: str = "",
         detail: Optional[JsonObject] = None,
     ) -> None:
+        """入event/level/detail->遮罩敏感值寫日誌->回None"""
         ts_utc, epoch_ms = _now_utc_and_epoch_ms()
         self._flight_log_router.record_daemon(
             DaemonLogRecord(
@@ -827,7 +891,11 @@ class WorkspaceDaemon(InboundCallHandler):
                 level=level,
                 trace_id=trace_id,
                 task_id=task_id,
-                detail=detail if detail is not None else {},
+                detail=(
+                    {k: redact_sensitive_value(v, key_hint=k) for k, v in detail.items()}
+                    if detail is not None
+                    else {}
+                ),
             )
         )
 
@@ -841,6 +909,7 @@ class WorkspaceDaemon(InboundCallHandler):
         ok: bool,
         error_detail: Optional[JsonObject] = None,
     ) -> None:
+        """入id/prof/耗時RSS->寫環形緩衝與效能日誌->回None"""
         ts_utc, epoch_ms = _now_utc_and_epoch_ms()
         rss_after = read_process_rss_kb()
         trace = ExecutionTraceRecord(
@@ -869,17 +938,20 @@ class WorkspaceDaemon(InboundCallHandler):
         self._flight_log_router.record_perf(trace)
 
     def _wake_cond(self) -> None:
+        """入self->喚醒_cond與_periodic_loop->回None"""
         with self._cond:
             self._cond.notify_all()
         self._periodic_loop.wake()
 
     @property
     def quiesce_epoch(self) -> int:
+        """入self->讀reload_gate靜默紀元->回int"""
         return self._dispatcher.reload_gate.quiesce_epoch
 
     def _record_bg_diags(
         self, teardown_diags: Sequence[ErrorDetail] = (), event_diags: Sequence[ErrorDetail] = (), error: Optional[ErrorDetail] = None,
     ) -> None:
+        """入診斷/err->加鎖追加有界deque->回None"""
         if not teardown_diags and not event_diags and error is None:
             return
         with self._cond:
@@ -889,13 +961,14 @@ class WorkspaceDaemon(InboundCallHandler):
                 self._bg_error_diags.append(error)
 
     def drain_background_errors(self) -> tuple[ErrorDetail, ...]:
-        """Drain bounded background watcher and periodic execution errors."""
+        """入self->加鎖排空_bg_error_diags->回診斷tuple"""
         with self._cond:
             out = tuple(self._bg_error_diags)
             self._bg_error_diags.clear()
             return out
 
     def _base_phase_locked(self) -> ContainerState:
+        """入self->持_cond結合停機預熱修正階段->回ContainerState"""
         lc_base = self._dispatcher.container_lifecycle.base_state
         if self._stopped or lc_base == ContainerState.STOPPED:
             return ContainerState.STOPPED
@@ -906,18 +979,21 @@ class WorkspaceDaemon(InboundCallHandler):
         return lc_base
 
     def _effective_state_locked(self) -> ContainerState:
+        """入self->持_cond疊加QUIESCED判有效態->回ContainerState"""
         base = self._base_phase_locked()
         if base in (ContainerState.WARMING, ContainerState.READY) and self._dispatcher.container_lifecycle.state == ContainerState.QUIESCED:
             return ContainerState.QUIESCED
         return base
 
     def _can_run_any_background(self) -> bool:
+        """入self->判READY無延遲預熱且未閘控->回bool"""
         with self._cond:
             if self._base_phase_locked() != ContainerState.READY or self._deferred_boot_warmup:
                 return False
         return not self._dispatcher.reload_gate.is_globally_gated()
 
     def _resolve_default_idle_ttl(self) -> Optional[float]:
+        """入self->讀idle_timeout_sec夾限或回1800->回float|None"""
         default_ttl = 1800.0
         if self._config_view is None:
             return default_ttl
@@ -933,18 +1009,35 @@ class WorkspaceDaemon(InboundCallHandler):
         self, *, ttl_override_sec: Optional[float] = None, console_mode: bool = False,
         ready_callback: Optional[Callable[[], None]] = None,
     ) -> int:
-        """Acquire daemon.lock, boot RPC/watchers, run supervisor loop, and handle core handoff."""
+        """入ttl/回呼->取daemon鎖啟服務跑監督釋鎖交棒->回0"""
+        assert_kernel_or_host_control_caller("WorkspaceDaemon.run_forever")
         eff_ttl = ttl_override_sec if ttl_override_sec is not None else (None if console_mode else self._resolve_default_idle_ttl())
         norm_ttl = _normalize_idle_ttl_sec(eff_ttl)
         got_lock = self._daemon_lock.acquire(blocking=False)
-        if not got_lock:
-            retry_sec = 0.25 if read_active_handoff_boot_id(self._cache_dir) is not None else 0.05
+        if not got_lock and read_active_handoff_boot_id(self._cache_dir) is not None:
             try:
-                got_lock = self._daemon_lock.acquire(shared=False, blocking=True, timeout_sec=retry_sec)
+                got_lock = self._daemon_lock.acquire(shared=False, blocking=True, timeout_sec=0.25)
             except YscbError:
                 got_lock = False
         if not got_lock:
             return 0
+        self._dispatcher.bind_daemon_observability(
+            daemon_boot_id=self._boot_id,
+            flight_log_router=self._flight_log_router,
+            profiler_ring_buffer=self._profiler_ring_buffer,
+        )
+        if self._dispatcher.container_lifecycle.base_state == ContainerState.UNINITIALIZED:
+            self._dispatcher.container_lifecycle.transition_boot_phase(ContainerState.BOOTING)
+        if not self._boot_sig_persisted:
+            core_hp = try_resolve_contained_subpath(self._workspace_root, MODULES_DIRNAME, str(CORE_MODULE_ID))
+            if core_hp is not None and self._boot_core_snapshot:
+                _save_persisted_core_sig_cache(
+                    self._cache_dir,
+                    core_hp,
+                    self._boot_core_snapshot,
+                    scan_started_ns=self._boot_core_snapshot_ns,
+                )
+            self._boot_sig_persisted = True
         pending_handoff = False
         handoff_argv: Optional[tuple[str, ...]] = None
         sig_guard: Optional[SignalWakeupGuard] = None
@@ -986,6 +1079,7 @@ class WorkspaceDaemon(InboundCallHandler):
         return 0
 
     def _run_supervisor_loop(self) -> None:
+        """入self->_cond統籌TTL停機/租約恢復/預熱/髒批次->回None"""
         gate = self._dispatcher.reload_gate
         while True:
             due_epoch: Optional[int] = None
@@ -1054,6 +1148,7 @@ class WorkspaceDaemon(InboundCallHandler):
                 self._cond.wait(timeout=0.05)
 
     def _requeue_config_notifications_from_worker(self, current_paths: frozenset[HostPath]) -> None:
+        """入未完成組態路徑集 -> 持_cond塞回dirty累積器並喚醒監督與排程迴圈 -> 回None。"""
         with self._cond:
             if not (self._stopping or self._stopped):
                 self._dirty.add_paths("notify_config", current_paths)
@@ -1067,7 +1162,9 @@ class WorkspaceDaemon(InboundCallHandler):
         self._periodic_loop.wake()
 
     def _drain_async_config_notifications_worker(self) -> None:
+        """入背景通知執行緒 -> 於閘門放行時排空組態變更、同步空間監視並派發core.config_changed -> 回None。"""
         gate = self._dispatcher.reload_gate
+        in_flight_cfg: Optional[frozenset[HostPath]] = None
         try:
             while True:
                 with self._cond:
@@ -1090,17 +1187,32 @@ class WorkspaceDaemon(InboundCallHandler):
                         self._cond.notify_all()
                         return
                     cfg_paths = self._cfg_notify_queue.popleft()
+                    in_flight_cfg = cfg_paths
                 path_strs = [str(p) for p in sorted(cfg_paths, key=str)]
                 cfg_task = self._watch_cfg.on_config_changed_task
+                cfg_subs = self._dispatcher.subscribed_modules(CONFIG_CHANGED_EVENT_ID)
+                if (
+                    gate.is_globally_gated()
+                    or (cfg_task is not None and gate.is_call_gated_for_quiesce(cfg_task.module_id))
+                    or any(gate.is_call_gated_for_quiesce(mid) for mid in cfg_subs)
+                ):
+                    self._requeue_config_notifications_from_worker(cfg_paths)
+                    return
                 if cfg_task is not None:
-                    if gate.is_call_gated_for_quiesce(cfg_task.module_id):
-                        self._requeue_config_notifications_from_worker(cfg_paths)
-                        return
-                    self._run_acquired_bg_task(cfg_task, {"changed_paths": path_strs})
+                    with self._cond:
+                        task_pending = frozenset(cfg_paths - self._cfg_task_done_paths)
+                    if task_pending:
+                        self._run_acquired_bg_task(
+                            cfg_task,
+                            {"changed_paths": [str(p) for p in sorted(task_pending, key=str)]},
+                        )
+                        with self._cond:
+                            self._cfg_task_done_paths.update(task_pending)
                 self._sync_space_watcher(resync_existing=False)
                 with self._cond:
                     if self._stopping or self._stopped:
                         self._cfg_notify_queue.clear()
+                        self._cfg_task_done_paths.clear()
                         self._cfg_notify_worker_running = False
                         self._active_bg_turns = max(0, self._active_bg_turns - 1)
                         self._cond.notify_all()
@@ -1110,11 +1222,23 @@ class WorkspaceDaemon(InboundCallHandler):
                     self._requeue_config_notifications_from_worker(cfg_paths)
                     return
                 rep = self._dispatcher.emit_background_event(CONFIG_CHANGED_EVENT_ID, {"changed_paths": path_strs})
-                self._record_bg_diags(rep.teardown_diagnostics, rep.event_diagnostics, rep.fatal_event_error or rep.primary_result.error)
+                bg_err = rep.fatal_event_error or rep.primary_result.error
+                if bg_err is not None and bg_err.code == ErrorCode.DAEMON_UNAVAILABLE:
+                    with self._cond:
+                        shutting_down = self._stopping or self._stopped
+                    if not shutting_down:
+                        self._requeue_config_notifications_from_worker(cfg_paths)
+                        return
+                with self._cond:
+                    self._cfg_task_done_paths.difference_update(cfg_paths)
+                    in_flight_cfg = None
+                self._record_bg_diags(rep.teardown_diagnostics, rep.event_diagnostics, bg_err)
         except BaseException:
             with self._cond:
                 if self._cfg_notify_worker_running:
                     if not (self._stopping or self._stopped):
+                        if in_flight_cfg is not None:
+                            self._dirty.add_paths("notify_config", in_flight_cfg)
                         while self._cfg_notify_queue:
                             self._dirty.add_paths("notify_config", self._cfg_notify_queue.popleft())
                     else:
@@ -1125,6 +1249,7 @@ class WorkspaceDaemon(InboundCallHandler):
             raise
 
     def _run_async_config_notifications(self, cfg_paths: frozenset[HostPath]) -> None:
+        """入組態路徑集 -> 若全域閘控則退回dirty，否則入佇列單飛拉起通知執行緒 -> 回None。"""
         if not cfg_paths:
             return
         gate = self._dispatcher.reload_gate
@@ -1161,6 +1286,7 @@ class WorkspaceDaemon(InboundCallHandler):
                 raise
 
     def _spawn_handoff_successor(self, handoff_argv: Sequence[str]) -> None:
+        """入交棒啟動參數 -> 持spawn鎖確認無活躍租約後拉起繼任Daemon子進程 -> 回None。"""
         lock: Optional[FileLock] = None
         can_cleanup_handoff = False
         try:
@@ -1189,6 +1315,7 @@ class WorkspaceDaemon(InboundCallHandler):
                 lock.release()
 
     def _boot_and_publish_endpoint(self, norm_ttl: Optional[float], ready_callback: Optional[Callable[[], None]]) -> None:
+        """入正規化TTL與就緒回呼 -> 綁RPC監聽器、寫端點JSON、啟監視器並做初次預熱 -> 回None或拋錯。"""
         self._idle_monitor = IdleTtlMonitor(norm_ttl)
         with self._cond:
             if self._stopping or self._stopped:
@@ -1234,6 +1361,7 @@ class WorkspaceDaemon(InboundCallHandler):
             )
 
     def _consume_and_fire_post_boot_hooks(self) -> None:
+        """入self -> 容器達READY時啟動週期觸發器、觸發ready_callback並沖刷延遲組態通知 -> 回None。"""
         with self._cond:
             if self._base_phase_locked() != ContainerState.READY:
                 return
@@ -1257,10 +1385,15 @@ class WorkspaceDaemon(InboundCallHandler):
                 cb()
             except (Exception, SystemExit, GeneratorExit) as exc:
                 self._record_bg_diags(error=ErrorDetail(ErrorCode.BUSINESS_FAILURE, f"ready_callback failed: {safe_exception_summary(exc)}"))
-        if do_catchup and catchup_task is not None and not self._dispatcher.reload_gate.is_call_gated_for_quiesce(catchup_task.module_id):
-            self._dispatch_bg_task(catchup_task, {"changed_paths": [], "startup_catchup": True}, detached=True)
+        if do_catchup and catchup_task is not None:
+            if self._dispatcher.reload_gate.is_call_gated_for_quiesce(catchup_task.module_id):
+                with self._cond:
+                    self._pending_startup_catchup = True
+            else:
+                self._dispatch_bg_task(catchup_task, {"changed_paths": [], "startup_catchup": True}, detached=True)
 
     def _acquire_cancellable_shared_installer_lock(self, *, timeout_sec: float) -> tuple[Optional[FileLock], bool]:
+        """入逾時秒數 -> 註冊可取消權杖嘗試取得installer.lock共享鎖 -> 回(FileLock或None, 是否取消)。"""
         tok = CancellationToken()
         with self._cond:
             if self._stopping or self._stopped:
@@ -1274,6 +1407,7 @@ class WorkspaceDaemon(InboundCallHandler):
                 self._inst_wait_cancels.discard(tok)
 
     def _run_locked_boot_warmup(self, *, deferred_boot: bool) -> None:
+        """入deferred_boot旗標 -> 於安裝共享鎖下檢查core異動交棒或預熱容器並觸發啟動後鉤子 -> 回None。"""
         with self._cond:
             if self._stopping or self._stopped or (deferred_boot and not self._deferred_boot_warmup):
                 return
@@ -1294,12 +1428,21 @@ class WorkspaceDaemon(InboundCallHandler):
                     if self._stopping or self._stopped:
                         return
                 mods = self._extract_touched_modules(queued)
-                if CORE_MODULE_ID in mods or (queued.reload_all and self._has_deferred_core_mutation()):
+                if CORE_MODULE_ID in queued.reload_modules or (
+                    (queued.reload_all or CORE_MODULE_ID in mods) and self._has_deferred_core_mutation()
+                ):
                     self.request_shutdown(core_handoff=True)
                     return
-                confirmed_boot_cfg = self._apply_locked_module_reload(mods, reload_all=queued.reload_all)
-                if confirmed_boot_cfg:
-                    self._dirty.add_paths("notify_config", confirmed_boot_cfg)
+                if CORE_MODULE_ID in mods:
+                    self._resync_modules_watcher(frozenset({CORE_MODULE_ID}))
+                non_core_mods = mods - frozenset({CORE_MODULE_ID})
+                if queued.reload_all or non_core_mods:
+                    confirmed_boot_cfg = self._apply_locked_module_reload(
+                        non_core_mods,
+                        reload_all=queued.reload_all,
+                    )
+                    if confirmed_boot_cfg:
+                        self._dirty.add_paths("notify_config", confirmed_boot_cfg)
                 queued = self._dirty.drain(modules_only=True)
         finally:
             with self._cond:
@@ -1308,6 +1451,8 @@ class WorkspaceDaemon(InboundCallHandler):
         self._consume_and_fire_post_boot_hooks()
 
     def _run_initial_boot_warmup(self) -> None:
+        # Why: 啟動與恢復皆非阻塞試取安裝共享鎖，若外部正執行套件交易則退回延遲重試不卡死監督迴圈。
+        """入self -> 試取共享安裝鎖執行預熱，鎖忙則標記_deferred_boot_warmup延後補跑 -> 回None。"""
         inst_lk, cancelled = self._acquire_cancellable_shared_installer_lock(timeout_sec=0.05)
         if cancelled:
             return
@@ -1323,6 +1468,7 @@ class WorkspaceDaemon(InboundCallHandler):
             inst_lk.release()
 
     def _execute_full_shutdown(self, *, force: bool = False) -> None:
+        """入force旗標 -> 冪等停收RPC、中止閘門、停排程與監視器、排空派發器並刪端點檔 -> 回None。"""
         already_started = False
         with self._cond:
             if force:
@@ -1392,7 +1538,8 @@ class WorkspaceDaemon(InboundCallHandler):
         silent_unlink_contained(self._cache_dir, DAEMON_SUBDIR, DAEMON_ENDPOINT_FILENAME)
 
     def request_shutdown(self, *, force: bool = False, core_handoff: bool = False) -> None:
-        """Signal the supervisor loop to drain and shut down cleanly or hand off after core upgrade."""
+        """入force與core_handoff純bool -> 驗控制面呼叫端後設停機交棒旗標並喚醒監督迴圈 -> 回None或拋錯。"""
+        assert_kernel_or_host_control_caller("WorkspaceDaemon.request_shutdown")
         require_pure_bool(force, "WorkspaceDaemon.request_shutdown.force")
         require_pure_bool(core_handoff, "WorkspaceDaemon.request_shutdown.core_handoff")
         ep = self._listener.endpoint
@@ -1428,10 +1575,10 @@ class WorkspaceDaemon(InboundCallHandler):
         self._periodic_loop.wake()
 
     def quiesce(self, lease_sec: float = 10.0, *, drain_timeout_sec: float = 3.0) -> bool:
-        """Enter global QUIESCED state with a monotonic lease and drain active non-core work."""
-        s_lease, s_drain = validate_non_negative_sec(lease_sec, label="lease_sec"), validate_non_negative_sec(drain_timeout_sec, label="drain_timeout_sec")
-        if s_lease is None or s_lease <= 0.0 or s_drain is None or s_drain <= 0.0:
-            raise ValueError("WorkspaceDaemon.quiesce lease_sec and drain_timeout_sec must be finite and > 0.")
+        """入lease_sec與drain_timeout_sec -> 驗控制面身分後令閘門排空非core任務進入QUIESCED租約 -> 回bool。"""
+        assert_kernel_or_host_control_caller("WorkspaceDaemon.quiesce")
+        s_lease = clamp_positive_sec(lease_sec, allow_inf=False, label="lease_sec")
+        s_drain = clamp_positive_sec(drain_timeout_sec, allow_inf=False, label="drain_timeout_sec")
         dl = time.monotonic() + s_drain
         with self._cond:
             if self._base_phase_locked() in (ContainerState.DRAINING, ContainerState.STOPPED):
@@ -1460,6 +1607,7 @@ class WorkspaceDaemon(InboundCallHandler):
         return True
 
     def _has_deferred_core_mutation(self) -> bool:
+        """入self -> 檢查dirty顯式core重載旗標或掃描core檔案樹雜湊異動 -> 有異動回True，否則回False。"""
         return (
             self._dirty.has_explicit_core_reload()
             or _scan_core_module_tree(
@@ -1470,30 +1618,58 @@ class WorkspaceDaemon(InboundCallHandler):
         )
 
     def _prepare_deferred_warmup_state(self) -> None:
-        self._resync_modules_watcher(None)
-        if self._config_watcher is not None:
-            self._config_watcher.resync_paths(self._watch_cfg.config_watch_roots)
-        self._sync_space_watcher(resync_existing=True)
-        self._dirty.drain_config_paths()
+        """入self -> 清除延遲預熱旗標、重同步監視器並重載組態與空間監視根 -> 回None。"""
         with self._cond:
             was_deferred_boot = self._deferred_boot_warmup
             self._deferred_boot_warmup = False
             self._cond.notify_all()
+        self._resync_modules_watcher(None)
         if was_deferred_boot:
+            if self._config_watcher is not None:
+                self._config_watcher.resync_paths(self._watch_cfg.config_watch_roots)
+            self._sync_space_watcher(resync_existing=True)
+            self._dirty.drain_config_paths()
             self._dirty.drain_notify_config_paths()
+        else:
+            resynced_cfg = (
+                self._config_watcher.resync_paths(self._watch_cfg.config_watch_roots)
+                if self._config_watcher is not None
+                else frozenset()
+            )
+            drained_cfg = self._dirty.drain_config_paths()
+            combined_cfg = set(resynced_cfg) | set(drained_cfg)
+            if combined_cfg:
+                self._dirty.add_paths("notify_config", frozenset(combined_cfg))
+            # Why: 以專用鎖串行化空間監視器啟停替換，避免持主 _cond 執行執行緒 join 造成死鎖。
+            with self._space_watcher_lock:
+                cur_sp_w = self._space_watcher
+                cur_sp_roots = self._active_space_watch_roots
+            if cur_sp_w is not None and cur_sp_roots:
+                sp_diff = cur_sp_w.resync_paths(cur_sp_roots)
+                if sp_diff:
+                    self._record_watched_dirty("space", sp_diff)
+            self._sync_space_watcher(resync_existing=False)
 
-    def _execute_resume_under_lock(self, expected_epoch: Optional[int]) -> bool:
+    def _execute_resume_under_lock(self, expected_epoch: Optional[int]) -> tuple[bool, bool]:
+        """入選配expected_epoch -> 於共享安裝鎖下恢復靜默或觸發core交棒停機並補發通知 -> 回(已恢復, 交棒)元組。"""
         res = self._dispatcher.execute_daemon_quiesce_resume(
             expected_epoch=expected_epoch, check_core_mutated=self._has_deferred_core_mutation, on_before_warmup=self._prepare_deferred_warmup_state,
         )
         if res.need_handoff:
             self.request_shutdown(core_handoff=True)
-            return True
+            with self._cond:
+                actual_handoff = self._pending_core_handoff
+            return (actual_handoff, actual_handoff)
         if res.started:
             self._consume_and_fire_post_boot_hooks()
-        return False
+            pending_cfg = self._dirty.drain_notify_config_paths()
+            if pending_cfg:
+                self._run_async_config_notifications(pending_cfg)
+            return (False, True)
+        return (False, False)
 
     def _run_pending_warmup_or_resume(self, due_epoch: Optional[int]) -> None:
+        """入選配到期epoch -> 取得共享安裝鎖後執行到期靜默自動恢復或延遲啟動預熱 -> 回None。"""
         inst_lk, cancelled = self._acquire_cancellable_shared_installer_lock(timeout_sec=0.05)
         if cancelled:
             return
@@ -1503,33 +1679,39 @@ class WorkspaceDaemon(InboundCallHandler):
             return
         try:
             if due_epoch is not None:
-                self._execute_resume_under_lock(due_epoch)
+                _ = self._execute_resume_under_lock(due_epoch)
             else:
                 self._run_locked_boot_warmup(deferred_boot=True)
         finally:
             inst_lk.release()
 
-    def resume_from_quiesce(self, *, expected_epoch: Optional[int] = None) -> bool:
-        """Resume daemon from global QUIESCED state, returning True when a core upgrade handoff is triggered."""
+    def _resume_from_quiesce_detailed(self, *, expected_epoch: Optional[int] = None) -> tuple[bool, bool]:
+        """入選配expected_epoch -> 核對世代後取共享安裝鎖執行恢復，鎖忙則排入延遲恢復 -> 回(已處理, 交棒)元組。"""
         if expected_epoch is not None:
             require_pure_int(expected_epoch, "expected_epoch", min_val=0)
         with self._cond:
             if self._stopping or self._stopped:
-                return False
+                return (False, False)
         inst_lk, cancelled = self._acquire_cancellable_shared_installer_lock(timeout_sec=0.05)
         if cancelled:
-            return False
+            return (False, False)
         if inst_lk is None:
-            self._dispatcher.reload_gate.schedule_deferred_resume(expected_epoch)
-            self._wake_cond()
-            return False
+            scheduled = self._dispatcher.reload_gate.schedule_deferred_resume(expected_epoch)
+            if scheduled:
+                self._wake_cond()
+            return (False, False)
         try:
             return self._execute_resume_under_lock(expected_epoch)
         finally:
             inst_lk.release()
 
+    def resume_from_quiesce(self, *, expected_epoch: Optional[int] = None) -> bool:
+        """入選配expected_epoch -> 驗控制面身分後解除全域QUIESCED並回報是否觸發core交棒 -> 回bool。"""
+        assert_kernel_or_host_control_caller("WorkspaceDaemon.resume_from_quiesce")
+        return self._resume_from_quiesce_detailed(expected_epoch=expected_epoch)[0]
+
     def snapshot_status(self) -> DaemonStatusSnapshot:
-        """Return an immutable point-in-time status snapshot of the daemon shell."""
+        """入self -> 彙整端點、容器有效態、活躍回合、Tier1快照與效能剖析摘要 -> 回凍結DaemonStatusSnapshot。"""
         ep = self._listener.endpoint
         t1_workers = self._dispatcher.tier1_pool.active_worker_snapshots()
         deg_mods = tuple(sorted(str(m) for m in self._dispatcher.container_lifecycle.degraded_modules.keys()))
@@ -1548,7 +1730,7 @@ class WorkspaceDaemon(InboundCallHandler):
         self, stream_id: int, payload: JsonObject, ack_accepted: Callable[[], bool],
         emit_progress: Callable[[JsonObject], None], peer_cancel_token: CancellationToken,
     ) -> tuple[bool, JsonObject]:
-        """Admit, track, and dispatch an inbound RPC call frame through RuntimeDispatcher."""
+        """入串流號、負載與收單/進度回呼 -> 過RPC閘門、刷收單幀並委派invoke_daemon_rpc執行 -> 回(是否保持連線, 回覆dict)。"""
         _ = stream_id
         task_id_raw, prop_raw = payload.get("task_id"), payload.get("propagation")
         task_id_str = task_id_raw if isinstance(task_id_raw, str) else ""
@@ -1565,7 +1747,24 @@ class WorkspaceDaemon(InboundCallHandler):
         is_bg = payload.get("priority") == ExecutionPriority.BACKGROUND.value
         call_id = (prop.turn_id if prop is not None and prop.turn_id else "") or uuid.uuid4().hex
         trace_id = (prop.call_tree_id if prop is not None and prop.call_tree_id else "") or call_id
-        if not self._wait_and_admit_rpc_call(target_mod, call_id, prop, is_bg, peer_cancel_token):
+        admit_t0 = time.monotonic()
+        raw_caller_tmo = payload.get("timeout_ms")
+        caller_tmo_ms: Optional[int] = raw_caller_tmo if type(raw_caller_tmo) is int else None
+        if caller_tmo_ms is not None and caller_tmo_ms <= 0:
+            raise YscbError(ErrorCode.TASK_TIMEOUT, f"RPC call '{task_id_str}' timed out immediately.")
+        pre_tmo_ms = self._resolve_rpc_admission_timeout_ms(task_id_str, payload)
+        if pre_tmo_ms is not None and pre_tmo_ms <= 0:
+            raise YscbError(ErrorCode.TASK_TIMEOUT, f"RPC call '{task_id_str}' timed out immediately.")
+        admit_dl = (admit_t0 + ms_to_safe_sec(pre_tmo_ms)) if pre_tmo_ms is not None else None
+        if not self._wait_and_admit_rpc_call(
+            target_mod,
+            call_id,
+            prop,
+            is_bg,
+            peer_cancel_token,
+            deadline=admit_dl,
+            task_label=task_id_str,
+        ):
             return (False, {"ok": False})
         t0_ns = time.perf_counter_ns()
         rpc_ok = False
@@ -1573,10 +1772,30 @@ class WorkspaceDaemon(InboundCallHandler):
         rpc_disconnected = False
         rpc_coalesced = False
         try:
+            elapsed_ms = int((time.monotonic() - admit_t0) * 1000.0)
+            post_tmo_ms = self._resolve_rpc_admission_timeout_ms(task_id_str, payload)
+            if post_tmo_ms is not None and (post_tmo_ms - elapsed_ms) <= 0:
+                raise YscbError(
+                    ErrorCode.TASK_TIMEOUT,
+                    f"RPC call '{task_id_str}' timed out after {post_tmo_ms}ms waiting for daemon admission.",
+                )
+            eff_payload: JsonObject = payload
+            if caller_tmo_ms is not None:
+                rem_caller_ms = caller_tmo_ms - elapsed_ms
+                if rem_caller_ms <= 0:
+                    raise YscbError(
+                        ErrorCode.TASK_TIMEOUT,
+                        f"RPC call '{task_id_str}' timed out after {caller_tmo_ms}ms waiting for daemon admission.",
+                    )
+                eff_payload = {**payload, "timeout_ms": rem_caller_ms}
             if not ack_accepted():
                 rpc_disconnected = True
                 return (False, {"ok": False})
-            reply: DaemonRpcInvokeReply = self._dispatcher.invoke_daemon_rpc(payload, peer_cancel_token, emit_progress, pre_turn_id=call_id)
+            with self._cond:
+                self._tasks_handled += 1
+                if not is_bg:
+                    self._idle_monitor.record_external_activity()
+            reply: DaemonRpcInvokeReply = self._dispatcher.invoke_daemon_rpc(eff_payload, peer_cancel_token, emit_progress, pre_turn_id=call_id)
             rpc_ok = reply.ok
             rpc_coalesced = reply.coalesced
             rpc_err_code = reply.error.code.value if reply.error is not None else ""
@@ -1614,9 +1833,32 @@ class WorkspaceDaemon(InboundCallHandler):
                     self._active_fg_calls = max(0, self._active_fg_calls - 1)
                 self._cond.notify_all()
 
+    def _resolve_rpc_admission_timeout_ms(self, task_id_str: str, payload: JsonObject) -> Optional[int]:
+        """入任務ID字串與請求負載 -> 合併呼叫端timeout_ms與路由預設逾時取較小正整數 -> 回毫秒int或None。"""
+        raw_req_tmo = payload.get("timeout_ms")
+        req_tmo = raw_req_tmo if type(raw_req_tmo) is int else None
+        route_tmo: Optional[int] = None
+        if task_id_str:
+            for r_spec in self._dispatcher.list_route_specs():
+                if r_spec.task_id.value == task_id_str:
+                    route_tmo = r_spec.timeout_ms
+                    break
+        if req_tmo is not None and route_tmo is not None:
+            return min(req_tmo, route_tmo)
+        return req_tmo if req_tmo is not None else route_tmo
+
     def _wait_and_admit_rpc_call(
-        self, target_mod: ModuleId, call_id: str, prop: Optional[CallPropagationContext], is_bg: bool, peer_cancel_token: CancellationToken,
+        self,
+        target_mod: ModuleId,
+        call_id: str,
+        prop: Optional[CallPropagationContext],
+        is_bg: bool,
+        peer_cancel_token: CancellationToken,
+        *,
+        deadline: Optional[float] = None,
+        task_label: str = "",
     ) -> bool:
+        """入目標模組、call_id與傳播上下文 -> 於_cond等待閘門放行並登記活躍RPC呼叫 -> 回准入bool，逾時拋TASK_TIMEOUT。"""
         if peer_cancel_token.is_cancelled:
             return False
         reentrant, gate = prop is not None and (prop.is_nested_call or bool(prop.call_stack)), self._dispatcher.reload_gate
@@ -1632,16 +1874,23 @@ class WorkspaceDaemon(InboundCallHandler):
                             self._active_bg_turns += 1
                         else:
                             self._active_fg_calls += 1
-                            self._idle_monitor.record_external_activity()
-                        self._tasks_handled += 1
                         return True
+                    wait_slice = 0.05
+                    if deadline is not None:
+                        rem_sec = deadline - time.monotonic()
+                        if rem_sec <= 0.0:
+                            raise YscbError(
+                                ErrorCode.TASK_TIMEOUT,
+                                f"RPC call '{task_label}' timed out waiting for daemon admission.",
+                            )
+                        wait_slice = min(wait_slice, rem_sec)
                     wake = gate.next_quiesce_wakeup()
-                    self._cond.wait(timeout=min(0.05, wake) if wake is not None else 0.05)
+                    self._cond.wait(timeout=min(wait_slice, wake) if wake is not None else wait_slice)
         finally:
             unreg()
 
     def on_control(self, kind: FrameKind, payload: JsonObject) -> JsonObject:
-        """Handle inbound CONTROL_* frames with strict DataclassCodec validation."""
+        """入控制訊框類型與負載 -> 經DataclassCodec嚴格解碼分派STOP/STATUS/QUIESCE/RESUME/RELOAD -> 回回應JsonObject。"""
         if kind == FrameKind.CONTROL_STATUS:
             return {"ok": False, "error": ErrorCode.CODEC_VALIDATION_FAILED.value, "message": "CONTROL_STATUS accepts no payload fields."} if payload else {"ok": True, "status": DataclassCodec.encode_envelope(self.snapshot_status())}
         ctrl_cls = {FrameKind.CONTROL_QUIESCE: DaemonQuiesceControl, FrameKind.CONTROL_RESUME: DaemonResumeControl, FrameKind.CONTROL_RELOAD: DaemonReloadControl, FrameKind.CONTROL_STOP: DaemonStopControl}.get(kind)
@@ -1656,9 +1905,9 @@ class WorkspaceDaemon(InboundCallHandler):
             diags, cur_st = [DataclassCodec.encode_envelope(d) for d in self._dispatcher.drain_teardown_diagnostics()], self.snapshot_status().state.value
             return {"ok": True, "state": cur_st, "epoch": self.quiesce_epoch, "teardown_diagnostics": diags} if entered else {"ok": False, "state": cur_st, "error": "daemon_busy", "teardown_diagnostics": diags}
         if isinstance(ctrl, DaemonResumeControl):
-            handoff = self.resume_from_quiesce(expected_epoch=ctrl.expected_epoch)
+            handoff, reloaded = self._resume_from_quiesce_detailed(expected_epoch=ctrl.expected_epoch)
             diags = [DataclassCodec.encode_envelope(d) for d in self._dispatcher.drain_teardown_diagnostics()]
-            return {"ok": True, "state": self.snapshot_status().state.value, "handoff": handoff, "teardown_diagnostics": diags}
+            return {"ok": True, "state": self.snapshot_status().state.value, "handoff": handoff, "reloaded": reloaded, "teardown_diagnostics": diags}
         if isinstance(ctrl, DaemonReloadControl):
             return self._handle_control_reload(ctrl)
         self.request_shutdown(force=ctrl.force, core_handoff=ctrl.core_handoff)
@@ -1667,6 +1916,7 @@ class WorkspaceDaemon(InboundCallHandler):
             return {"ok": True, "teardown_diagnostics": [DataclassCodec.encode_envelope(d) for d in self._shutdown_diagnostics]}
 
     def _handle_control_reload(self, ctrl: DaemonReloadControl) -> JsonObject:
+        """入DaemonReloadControl -> 若涉core異動則交棒停機，否則取共享安裝鎖重載模組與組態 -> 回狀態JsonObject。"""
         mods = frozenset(ctrl.modules)
         reload_all = not mods
         immediate_handoff = False
@@ -1704,22 +1954,28 @@ class WorkspaceDaemon(InboundCallHandler):
                 self._dirty.add_reload(mods)
                 self._wake_cond()
                 return {"ok": True, "reloaded": False, "deferred": True}
+            notify_after_reload: frozenset[HostPath] = frozenset()
+            reload_resp: JsonObject
             try:
                 if reload_all and self._has_deferred_core_mutation():
                     self.request_shutdown(core_handoff=True)
-                    return {"ok": True, "handoff": True}
+                    with self._cond:
+                        return {"ok": True, "handoff": self._pending_core_handoff}
                 confirmed_cfg = self._apply_locked_module_reload(mods, reload_all=reload_all)
-                if confirmed_cfg:
-                    self._dirty.add_paths("notify_config", confirmed_cfg)
-                return {"ok": True, "reloaded": True, "teardown_diagnostics": [DataclassCodec.encode_envelope(d) for d in self._dispatcher.drain_teardown_diagnostics()]}
+                notify_after_reload = confirmed_cfg
+                reload_resp = {"ok": True, "reloaded": True, "teardown_diagnostics": [DataclassCodec.encode_envelope(d) for d in self._dispatcher.drain_teardown_diagnostics()]}
             finally:
                 inst_lk.release()
+            if notify_after_reload:
+                self._run_async_config_notifications(notify_after_reload)
+            return reload_resp
         finally:
             with self._cond:
                 self._lifecycle_ops_in_flight = max(0, self._lifecycle_ops_in_flight - 1)
                 self._cond.notify_all()
 
     def _resolve_effective_space_watch_roots(self) -> tuple[HostPath, ...]:
+        """入self -> 自ConfigViewPort讀取動態空間監視根並過濾無連結存在的目錄 -> 回HostPath元組。"""
         if self._config_view is not None:
             try:
                 raw_roots = self._config_view.get_module_value(CORE_MODULE_ID, "_yscb_space_watch_roots", None)
@@ -1747,6 +2003,7 @@ class WorkspaceDaemon(InboundCallHandler):
         return self._watch_cfg.space_watch_roots
 
     def _sync_space_watcher(self, *, resync_existing: bool) -> None:
+        """入resync_existing旗標 -> 持_space_watcher_lock比對目標監視根，變更時替換重啟監視器 -> 回None。"""
         with self._space_watcher_lock:
             desired = self._resolve_effective_space_watch_roots()
             with self._cond:
@@ -1791,10 +2048,11 @@ class WorkspaceDaemon(InboundCallHandler):
                 old_w.stop()
 
     def _start_watchers_only(self) -> None:
+        """入self -> 建立並啟動.modules、config與語意空間三組PollingDirectoryWatcher -> 回None。"""
         echo_guard, deb = self._watch_cfg.echo_guard, self._watch_cfg.watcher_debounce_sec
         supp, poll = (echo_guard.is_suppressed if echo_guard is not None else None), self._watch_cfg.effective_poll_interval_sec()
         mods_hp = try_resolve_contained_subpath(self._workspace_root, MODULES_DIRNAME)
-        if mods_hp is not None and os.path.isdir(str(mods_hp)):
+        if mods_hp is not None and not is_symlink_or_reparse(str(mods_hp)):
             self._modules_watcher = PollingDirectoryWatcher((mods_hp,), lambda ps: self._record_watched_dirty("module", ps), debounce_sec=deb, poll_interval_sec=poll, is_suppressed=supp)
             self._watchers.append(self._modules_watcher)
         if self._watch_cfg.config_watch_roots:
@@ -1816,6 +2074,7 @@ class WorkspaceDaemon(InboundCallHandler):
             raise
 
     def _record_watched_dirty(self, kind: str, paths: frozenset[HostPath]) -> None:
+        """入髒路徑類別與HostPath集 -> 非停機時刷外部活動時鐘、寫入dirty累積器並喚醒監督迴圈 -> 回None。"""
         if not paths:
             return
         with self._cond:
@@ -1827,11 +2086,13 @@ class WorkspaceDaemon(InboundCallHandler):
         self._log_daemon_event("watcher_dirty", detail={"kind": kind, "path_count": len(paths)})
 
     def _extract_touched_modules(self, batch: _DirtyBatch) -> frozenset[ModuleId]:
+        """入_DirtyBatch -> 將異動檔案路徑映射回.modules下對應之受影響ModuleId集合 -> 回frozenset[ModuleId]。"""
         hp_root = try_resolve_contained_subpath(self._workspace_root, MODULES_DIRNAME)
         mods_root = hp_root.path if hp_root is not None else None
         return frozenset(batch.reload_modules) | {mid for hp in batch.module_paths if (mid := _extract_module_id_under(hp, mods_root)) is not None}
 
     def _resync_modules_watcher(self, modules: Optional[frozenset[ModuleId]]) -> None:
+        """入重載完成之ModuleId集 -> 清理dirty對應項目並通知_modules_watcher刷新基線快照 -> 回None。"""
         hp_root = try_resolve_contained_subpath(self._workspace_root, MODULES_DIRNAME)
         mods_root = hp_root.path if hp_root is not None else None
         if not modules:
@@ -1851,6 +2112,7 @@ class WorkspaceDaemon(InboundCallHandler):
         reload_all: bool,
         extra_config_paths: frozenset[HostPath] = frozenset(),
     ) -> frozenset[HostPath]:
+        """入受影響模組集與全量旗標 -> 於共享安裝鎖下重載組態、路由與受影響模組並記錄剖析軌跡 -> 回待通知組態路徑集。"""
         target_mods = frozenset() if reload_all else modules
         mod_names = sorted(str(m) for m in target_mods)
         self._log_daemon_event("reload_start", detail={"reload_all": reload_all, "modules": mod_names})
@@ -1906,6 +2168,7 @@ class WorkspaceDaemon(InboundCallHandler):
             )
 
     def _process_dirty_batch(self, batch: _DirtyBatch) -> frozenset[HostPath]:
+        """入_DirtyBatch -> 取共享安裝鎖偵測core交棒、重載異動模組組態並派發watcher背景掃描 -> 回待通知組態路徑集。"""
         inst_lk, cancelled = self._acquire_cancellable_shared_installer_lock(timeout_sec=0.1)
         if cancelled:
             return frozenset()
@@ -1953,14 +2216,18 @@ class WorkspaceDaemon(InboundCallHandler):
                 self._sync_space_watcher(resync_existing=False)
                 self._periodic_loop.refresh_schedules()
             sp_tid = self._watch_cfg.on_space_changed_task
-            if batch.space_paths and sp_tid is not None and not self._dispatcher.reload_gate.is_call_gated_for_quiesce(sp_tid.module_id):
-                self._dispatch_bg_task(sp_tid, {"changed_paths": [str(p) for p in sorted(batch.space_paths, key=str)], "startup_catchup": False}, detached=True)
+            if batch.space_paths and sp_tid is not None:
+                if self._dispatcher.reload_gate.is_call_gated_for_quiesce(sp_tid.module_id):
+                    self._record_watched_dirty("space", batch.space_paths)
+                else:
+                    self._dispatch_bg_task(sp_tid, {"changed_paths": [str(p) for p in sorted(batch.space_paths, key=str)], "startup_catchup": False}, detached=True)
             return frozenset(pending_notify)
         finally:
             if inst_lk is not None:
                 inst_lk.release()
 
     def _dispatch_bg_task(self, task_id: TaskId, raw_input: JsonObject, *, detached: bool = False) -> None:
+        """入TaskId、輸入字典與detached旗標 -> 容器就緒且未閘控時同步或開背景執行緒執行內部任務 -> 回None。"""
         with self._cond:
             if self._base_phase_locked() != ContainerState.READY or self._deferred_boot_warmup or self._dispatcher.reload_gate.is_call_gated_for_quiesce(task_id.module_id):
                 return
@@ -1986,6 +2253,7 @@ class WorkspaceDaemon(InboundCallHandler):
             raise
 
     def _run_acquired_bg_task(self, task_id: TaskId, raw_input: JsonObject) -> None:
+        """入TaskId與輸入字典 -> 呼叫dispatcher.invoke記錄背景錯誤診斷並同步空間監視根 -> 回None。"""
         out = self._dispatcher.invoke(InvokeRequest(
             task_id=task_id, raw_input=raw_input, workspace_root=self._workspace_root, caller_cwd=self._workspace_root,
             priority=ExecutionPriority.BACKGROUND, propagation=CallPropagationContext(is_internal_trigger=True),

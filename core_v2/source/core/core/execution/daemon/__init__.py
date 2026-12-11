@@ -1,4 +1,7 @@
-"""Thin per-workspace daemon shell and four autonomous background triggers."""
+"""職責:匯出WorkspaceDaemon/控制負載/單飛啟動器/觸發器門面
+信任:RPC經Codec校驗,建構受守門
+並發:守daemon鎖/spawn鎖/_cond階層
+"""
 
 from core.execution.daemon.service import (
     DaemonQuiesceControl,

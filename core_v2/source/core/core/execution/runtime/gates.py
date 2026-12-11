@@ -1,4 +1,8 @@
-"""Admission gates, coalesce context isolation, single global quiesce/reload barrier, and cold installer locks."""
+"""實作准入守門、COALESCE上下文隔離、全域QUIESCE/重載屏障與冷安裝鎖管理。
+職責邊界：負責安全與冷熱檢查、LifecycleReloadGate狀態機及安裝鎖重入升級；不管編解碼或Worker池。
+信任等級：傳播上下文與跨進程owner檔屬需校驗輸入（驗授權、呼叫環與存活PID/呼叫樹）；路由規格屬已驗物件。
+並發與鎖順序：閘門守_op_lock->_cond且鎖外回呼；冷鎖守op_lock->reentry_lock並於鎖外收放OS鎖與pin刪除。
+"""
 
 from __future__ import annotations
 
@@ -7,10 +11,13 @@ from dataclasses import dataclass, field, replace
 import math
 import os
 import threading
+import types
 import time
-from typing import Callable, Iterator, Mapping, Optional, Sequence
+from typing import Callable, ClassVar, Iterator, Mapping, Optional, Sequence
+from weakref import WeakKeyDictionary
 import weakref
 
+from core.execution.event import CausalLineage
 from core.execution.lifecycle import ColdTurnRunner, StepExecutionResult, TurnEngine, TurnExecutionReport, TurnScope
 from core.execution.runtime.contracts import (
     LOCKS_SUBDIR, CallPropagationContext, CallerSurface, ClientRoutingPolicy, CORE_MODULE_ID, ConfigViewPort,
@@ -18,6 +25,7 @@ from core.execution.runtime.contracts import (
     SelfMutationScope, TaskExposure, TaskRouteSpec, WATCHER_TASK_ID, sanitize_caller_env,
 )
 from core.execution.runtime.coordinator import ResourceCoordinator
+from core.execution.runtime.services import resolve_active_call_tree_id
 from core.execution.runtime.worker_pool import tier1_group_key_for
 from core.filesystem.fs import (
     CrossProcessLockPaths, FileLock, acquire_verified_cross_proc_pin, read_live_owner_dict,
@@ -34,18 +42,20 @@ from core.foundation.primitives import (
 
 @dataclass(frozen=True, slots=True)
 class QuiesceResumeResult:
-    """Typed outcome of execute_daemon_quiesce_resume avoiding anonymous bool tuples."""
+    """封裝靜止恢復啟動與交棒frozen結果"""
 
     started: bool
     need_handoff: bool
 
     def __post_init__(self) -> None:
+        """入兩旗標->驗皆為bool->過或拋錯"""
         for flag, label in ((self.started, "started"), (self.need_handoff, "need_handoff")):
             if not isinstance(flag, bool):
                 raise ValueError(f"QuiesceResumeResult.{label} must be a bool.")
 
 
 def normalize_drain_deadline(drain_deadline: Optional[float]) -> Optional[float]:
+    """入deadline->+inf轉None拒負NaN->回float或None"""
     if drain_deadline is None:
         return None
     f_dl = safe_real_to_float(drain_deadline, label="drain_deadline")
@@ -58,7 +68,7 @@ def normalize_drain_deadline(drain_deadline: Optional[float]) -> Optional[float]
 
 @dataclass(slots=True)
 class _ColdLockLease:
-    """Refcounted per-(call_tree_id, lock_path) cold installer lock lease."""
+    """以op_lock護冷鎖計數與pin之租約"""
 
     lock: Optional[FileLock]
     pin_lock: Optional[FileLock] = None
@@ -71,9 +81,11 @@ class _ColdLockLease:
 
     @property
     def is_exclusive(self) -> bool:
+        """入self->驗獨佔計數或pin->回bool"""
         return self.excl_refs > 0 or self.cross_proc_excl
 
     def dec_counts(self, was_excl: bool) -> tuple[int, bool]:
+        """入was_excl->減計數判降鎖->回(int,bool)"""
         if was_excl:
             self.excl_refs = max(0, self.excl_refs - 1)
         else:
@@ -87,7 +99,7 @@ class _ColdLockLease:
 
 @dataclass(slots=True)
 class SharedWorkspaceState:
-    """Shared in-process cross-workspace coordinator registry and cold installer locks."""
+    """以guard護共用協調器與冷鎖租約容器"""
 
     coordinators: weakref.WeakValueDictionary[str, ResourceCoordinator] = field(default_factory=weakref.WeakValueDictionary)
     installer_leases: dict[tuple[str, str], _ColdLockLease] = field(default_factory=dict)
@@ -100,22 +112,27 @@ def compute_coalesce_context_suffix(
     approval_scope: frozenset[TaskId],
     allow_conditional: bool,
     include_presentation: bool = False,
+    lineage: CausalLineage = CausalLineage(),
+    profile_mem: bool = False,
 ) -> str:
-    """Isolate COALESCE equivalence keys across caller security scopes, presentation flags, and working directories."""
+    """入cwd、env與授權血緣->雜湊24碼->回str"""
     env_pairs = tuple(sorted(sanitize_caller_env(caller_env).items()))
     approvals = tuple(sorted(str(t) for t in approval_scope))
+    lin_hops = sorted([sc, eid.value] for sc, eid in lineage.scoped_hops()) if lineage.chain else []
     digest_doc: JsonObject = {
         "cwd": caller_cwd.comparison_key,
         "env": [[k, v] for k, v in env_pairs],
         "apr": list(approvals),
         "cond": allow_conditional,
         "pres": bool(include_presentation),
+        "pmem": bool(profile_mem),
+        "lin": lin_hops,
     }
     return DataclassCodec.canonical_hash(digest_doc)[:24]
 
 
 def expand_colocated_tier1_siblings(target_mods: frozenset[ModuleId], all_descs: Sequence[ModuleDescriptor]) -> frozenset[ModuleId]:
-    """Expand target modules to include all co-located Tier 1 venv_group siblings."""
+    """入target_mods與描述子->擴同群組->回frozenset"""
     affected_groups = {tier1_group_key_for(d) for d in all_descs if d.module_id in target_mods and d.venv_python is not None}
     if not affected_groups:
         return target_mods
@@ -123,7 +140,7 @@ def expand_colocated_tier1_siblings(target_mods: frozenset[ModuleId], all_descs:
 
 
 def check_exposure_and_security_gates(request: InvokeRequest, spec: TaskRouteSpec) -> Optional[ErrorDetail]:
-    """Validate task exposure surface, skip_module_init authority, and conditional/gated security tier authorization."""
+    """入request與spec->驗暴露安全授權->回錯或None"""
     prop, sid = request.propagation, str(request.task_id)
     if request.skip_module_init:
         if (
@@ -143,8 +160,17 @@ def check_exposure_and_security_gates(request: InvokeRequest, spec: TaskRouteSpe
     if spec.security_tier == SecurityTier.CONDITIONAL and (not request.allow_conditional or prop.in_event_chain or any(ws != request.workspace_root for ws, _ in prop.call_stack)):
         return ErrorDetail(ErrorCode.SECURITY_GATED, f"CONDITIONAL Task '{request.task_id}' blocked by caller policy, event chain, or cross-workspace boundary.", source_task=sid)
     if spec.security_tier == SecurityTier.GATED:
-        if prop.is_internal_trigger or prop.in_event_chain or request.priority == ExecutionPriority.BACKGROUND:
-            return ErrorDetail(ErrorCode.SECURITY_GATED, f"GATED Task '{request.task_id}' cannot run in background or event-triggered context.", source_task=sid)
+        if (
+            prop.is_internal_trigger
+            or prop.in_event_chain
+            or request.priority == ExecutionPriority.BACKGROUND
+            or any(ws != request.workspace_root for ws, _ in prop.call_stack)
+        ):
+            return ErrorDetail(
+                ErrorCode.SECURITY_GATED,
+                f"GATED Task '{request.task_id}' cannot run in background, event-triggered, or cross-workspace context.",
+                source_task=sid,
+            )
         if request.task_id not in request.approval_scope:
             return ErrorDetail(ErrorCode.SECURITY_GATED, f"Task '{request.task_id}' requires explicit GATED approval token.", source_task=sid)
     if spec.security_tier == SecurityTier.CRITICAL:
@@ -162,7 +188,7 @@ def check_exposure_and_security_gates(request: InvokeRequest, spec: TaskRouteSpe
 def check_host_and_mutation_gates(
     request: InvokeRequest, spec: TaskRouteSpec, *, is_daemon_host: bool, conn_enabled: bool, in_cold_turn: bool = False,
 ) -> Optional[ErrorDetail]:
-    """Validate interactive TTY, environment self-mutation, and cold/hot dispatch mode constraints."""
+    """入request與冷熱旗標->驗TTY自變更->回錯或None"""
     prop, sid = request.propagation, str(request.task_id)
     if request.skip_module_init and (
         is_daemon_host
@@ -200,7 +226,7 @@ def validate_stage1_gates(
     request: InvokeRequest, found: Optional[tuple[ModuleDescriptor, TaskRouteSpec]],
     module_block_error: Optional[ErrorDetail], *, is_daemon_host: bool, conn_enabled: bool, in_cold_turn: bool = False,
 ) -> tuple[Optional[ErrorDetail], Optional[tuple[ModuleDescriptor, TaskRouteSpec]]]:
-    """Run complete admission checks surfacing quiesce/degradation before TASK_NOT_FOUND."""
+    """入請求與查找->驗安全冷熱呼叫環->回(錯,結果)"""
     if module_block_error is not None:
         return (module_block_error, None)
     if found is None:
@@ -220,6 +246,7 @@ def validate_stage1_gates(
 
 @dataclass(slots=True)
 class _GlobalQuiesceState:
+    """受_cond護之靜止世代租約與豁免狀態"""
     epoch: int = 0
     draining: bool = False
     quiesced: bool = False
@@ -232,12 +259,36 @@ class _GlobalQuiesceState:
     pre_quiesce_ids: set[str] = field(default_factory=set)
 
 
+class _GateShutdownInternals:
+    """以WeakKeyDictionary橋接關閉之內部類"""
+    _ABORT_HOOKS: ClassVar[WeakKeyDictionary[LifecycleReloadGate, Callable[[], None]]] = WeakKeyDictionary()
+
+    @classmethod
+    def bind(cls, gate: LifecycleReloadGate, abort_fn: Callable[[], None]) -> None:
+        """入gate與abort_fn->綁弱鍵回呼->無回傳"""
+        cls._ABORT_HOOKS[gate] = abort_fn
+
+    @classmethod
+    def abort(cls, gate: LifecycleReloadGate) -> None:
+        """入gate->觸發關閉中止回呼->無回傳"""
+        hook = cls._ABORT_HOOKS.get(gate)
+        if hook is not None:
+            hook()
+
+
+def rt_abort_gate_for_shutdown(gate: LifecycleReloadGate) -> None:
+    """入gate->經橋接中止並喚醒->無回傳"""
+    _GateShutdownInternals.abort(gate)
+
+
 class LifecycleReloadGate:
-    """Single authoritative global state machine for step tracking, quiesce barrier, and reload gates."""
+    """以_op_lock與_cond統管在途步與靜止重載狀態機"""
 
     def __init__(self, workspace_root: HostPath) -> None:
+        """入workspace_root->建雙鎖計數綁回呼->完成"""
         self._workspace_root = workspace_root
-        self._gate_listeners: list[Callable[[], None]] = []
+        self._gate_listeners: list[object] = []
+        # Why: 生命週期鎖與條件變數分離，嚴守 _op_lock -> _cond 順序且禁止持 _cond 執行外部回呼。
         self._op_lock = threading.RLock()
         self._cond = threading.Condition(threading.Lock())
         self._in_flight_turns: dict[str, int] = {}
@@ -252,22 +303,37 @@ class LifecycleReloadGate:
         self._global_reload_epoch: int = 0
         self._reloading_all_count: int = 0
         self._transition_seq: int = 0
+        self._shutdown_aborted: bool = False
+        _GateShutdownInternals.bind(self, self._abort_for_shutdown)
+
+    def _abort_for_shutdown(self) -> None:
+        """入self->於_cond標中止清租約喚醒->無回傳"""
+        with self._cond:
+            self._shutdown_aborted = True
+            self._q.leased = False
+            self._q.lease_deadline = None
+            self._cond.notify_all()
+        self._fire_gate_change()
 
     @property
     def quiesce_epoch(self) -> int:
+        """入self->於_cond讀靜止世代->回int"""
         with self._cond:
             return self._q.epoch
 
     @property
     def transition_seq(self) -> int:
+        """入self->於_cond讀轉移序號->回int"""
         with self._cond:
             return self._transition_seq
 
     def lifecycle_scope(self) -> threading.RLock:
+        """入self->取生命週期鎖->回RLock"""
         return self._op_lock
 
     @contextmanager
     def try_lifecycle_scope(self, timeout_sec: Optional[float] = None) -> Iterator[bool]:
+        """入timeout_sec->試獲_op_lock保底放->產出bool"""
         acq = self._op_lock.acquire() if timeout_sec is None else self._op_lock.acquire(blocking=True, timeout=max(0.0, timeout_sec))
         try:
             yield acq
@@ -276,6 +342,7 @@ class LifecycleReloadGate:
                 self._op_lock.release()
 
     def has_any_active_work(self) -> bool:
+        """入self->於_cond查在途步或RPC->回bool"""
         with self._cond:
             return (
                 any(c > 0 for c in self._in_flight_mods.values())
@@ -284,41 +351,63 @@ class LifecycleReloadGate:
             )
 
     def has_any_quiesced(self) -> bool:
+        """入self->於_cond查靜止排空恢復->回bool"""
         with self._cond:
             return self._q.quiesced or self._q.draining or self._q.resuming
 
     def register_gate_listener(self, listener: Callable[[], None]) -> None:
+        """入listener->轉WeakMethod註冊->無回傳"""
+        ref_or_cb: object = weakref.WeakMethod(listener) if isinstance(listener, types.MethodType) else listener
         with self._cond:
-            self._gate_listeners.append(listener)
+            self._gate_listeners.append(ref_or_cb)
 
     def _fire_gate_change(self) -> None:
+        """入self->於_cond增序清弱引用鎖外回呼->無回傳"""
+        resolved_cbs: list[Callable[[], None]] = []
         with self._cond:
             self._transition_seq += 1
-            listeners = tuple(self._gate_listeners)
-        for cb in listeners:
+            alive_entries: list[object] = []
+            for entry in self._gate_listeners:
+                if isinstance(entry, weakref.WeakMethod):
+                    target = entry()
+                    if target is not None:
+                        alive_entries.append(entry)
+                        resolved_cbs.append(target)
+                elif callable(entry):
+                    alive_entries.append(entry)
+                    resolved_cbs.append(entry)
+            self._gate_listeners[:] = alive_entries
+        for cb in resolved_cbs:
             invoke_observer_safely(cb)
 
     def is_globally_quiesced(self) -> bool:
+        """入self->於_cond查靜止或排空->回bool"""
         with self._cond:
             return self._q.quiesced or self._q.draining
 
     def is_globally_gated(self) -> bool:
+        """入self->於_cond查靜止排空恢復->回bool"""
         with self._cond:
             return self._q.quiesced or self._q.draining or self._q.resuming
 
     def is_call_gated_for_quiesce(self, target_mod: Optional[ModuleId]) -> bool:
+        """入target_mod->豁免core查閘門->回bool"""
         if target_mod is None or target_mod == CORE_MODULE_ID:
             return False
         with self._cond:
             return self._q.quiesced or self._q.draining or self._q.resuming
 
     def is_module_slot_quiesced(self, target_mod: Optional[ModuleId]) -> bool:
-        """Return True once module slots are quiesced/resuming, allowing draining turns to finish."""
+        """入target_mod->依豁免判槽靜止->回bool"""
         if target_mod is None or target_mod == CORE_MODULE_ID:
             return False
+        cur_tree = resolve_active_call_tree_id()
         with self._cond:
+            if cur_tree and cur_tree in self._draining_exempt_turns:
+                return self._q.quiesced
             return self._q.quiesced or self._q.resuming
     def _is_prop_reentrant_draining_locked(self, prop: CallPropagationContext) -> bool:
+        """入prop（持_cond）->驗豁免在途同倉棧->回bool"""
         tid, ctree = prop.turn_id or "", prop.call_tree_id or ""
         if self._q.draining and (
             (bool(tid) and tid in self._draining_exempt_turns)
@@ -332,31 +421,45 @@ class LifecycleReloadGate:
         return self._q.draining and any(ws == self._workspace_root for ws, _ in prop.call_stack)
 
     def _is_prop_pre_quiesce_locked(self, prop: CallPropagationContext) -> bool:
+        """入prop（持_cond）->驗靜止前已受理->回bool"""
         tid, ctree = prop.turn_id or "", prop.call_tree_id or ""
         return (bool(tid) and tid in self._q.pre_quiesce_ids) or (bool(ctree) and ctree in self._q.pre_quiesce_ids)
 
+    def _is_prop_exempt_turn_or_tree_locked(self, prop: Optional[CallPropagationContext]) -> bool:
+        """入prop（持_cond）->驗列排空豁免->回bool"""
+        if prop is None:
+            return False
+        tid, ctree = prop.turn_id or "", prop.call_tree_id or ""
+        return (bool(tid) and tid in self._draining_exempt_turns) or (
+            bool(ctree) and ctree in self._draining_exempt_turns
+        )
+
     def _is_rpc_blocked_locked(self, target_mod: ModuleId, prop: Optional[CallPropagationContext]) -> bool:
+        """入模組與prop（持_cond）->判RPC阻斷->回bool"""
         if target_mod == CORE_MODULE_ID:
             return False
         if self._q.resuming:
-            return True
+            return not self._is_prop_exempt_turn_or_tree_locked(prop)
         if self._q.draining and (prop is None or not self._is_prop_reentrant_draining_locked(prop)):
             return True
         return self._q.quiesced
 
     def is_rpc_call_gated(self, target_mod: Optional[ModuleId], prop: Optional[CallPropagationContext] = None) -> bool:
+        """入target_mod與prop->於_cond查阻斷->回bool"""
         if target_mod is None or target_mod == CORE_MODULE_ID:
             return False
         with self._cond:
             return self._is_rpc_blocked_locked(target_mod, prop)
 
     def has_admitted_rpc_turn(self, call_id: str) -> bool:
+        """入call_id->於_cond查在途RPC->回bool"""
         if not call_id:
             return False
         with self._cond:
             return any(cid == call_id and cnt > 0 for (cid, _m), cnt in self._admitted_rpc_turns.items())
 
     def enter_rpc_call(self, mod_id: ModuleId, call_id: str, prop: Optional[CallPropagationContext] = None) -> bool:
+        """入模組與call_id->於_cond過閘增數->回bool"""
         with self._cond:
             if mod_id != CORE_MODULE_ID and self._is_rpc_blocked_locked(mod_id, prop):
                 return False
@@ -365,11 +468,13 @@ class LifecycleReloadGate:
             return True
 
     def exit_rpc_call(self, mod_id: ModuleId, call_id: str) -> None:
+        """入模組與call_id->於_cond減數廣播->無回傳"""
         with self._cond:
             decrement_ref_count(self._admitted_rpc_turns, (call_id or "_", mod_id))
             self._cond.notify_all()
 
     def enter_host_step(self, mod_id: ModuleId, turn_id: str, call_tree_id: str = "") -> None:
+        """入模組turn與tree->於_cond增計數->無回傳"""
         with self._cond:
             self._in_flight_mods[mod_id] = self._in_flight_mods.get(mod_id, 0) + 1
             if turn_id:
@@ -378,6 +483,7 @@ class LifecycleReloadGate:
                 self._in_flight_trees[call_tree_id] = self._in_flight_trees.get(call_tree_id, 0) + 1
 
     def exit_host_step(self, mod_id: ModuleId, turn_id: str, call_tree_id: str = "") -> None:
+        """入模組turn與tree->於_cond減數廣播->無回傳"""
         with self._cond:
             decrement_ref_count(self._in_flight_mods, mod_id)
             decrement_ref_count(self._in_flight_turns, turn_id)
@@ -386,15 +492,23 @@ class LifecycleReloadGate:
 
     @contextmanager
     def host_step_scope(self, mod_id: ModuleId, turn_id: str, call_tree_id: str = "") -> Iterator[None]:
+        """入模組turn與tree->登記保底退出->產出範圍"""
         self.enter_host_step(mod_id, turn_id, call_tree_id)
         try:
             yield
         finally:
             self.exit_host_step(mod_id, turn_id, call_tree_id)
 
+    def is_draining_exempt_tree(self, tree_id: Optional[str]) -> bool:
+        """入tree_id->於_cond查樹排空豁免->回bool"""
+        if not tree_id:
+            return False
+        with self._cond:
+            return self._draining_exempt_turns.get(tree_id, 0) > 0
+
     @contextmanager
     def register_draining_exempt_turn(self, turn_id: str) -> Iterator[None]:
-        """Exempt an active post-step turn from global QUIESCE draining gates while keeping drain aware of it."""
+        """入turn_id->於_cond登記後置豁免->產出範圍"""
         if not turn_id:
             yield
             return
@@ -409,6 +523,7 @@ class LifecycleReloadGate:
                 self._cond.notify_all()
 
     def _has_non_core_active_work_locked(self) -> bool:
+        """入self（持_cond）->查非core在途->回bool"""
         return (
             any(m != CORE_MODULE_ID and c > 0 for m, c in self._in_flight_mods.items())
             or any(m != CORE_MODULE_ID and c > 0 for (_cid, m), c in self._admitted_rpc_turns.items())
@@ -418,6 +533,7 @@ class LifecycleReloadGate:
     def try_begin_global_quiesce(
         self, drain_deadline: Optional[float] = None, *, leased: bool = False, pre_accepted_ids: frozenset[str] = frozenset(),
     ) -> bool:
+        """入截止與leased->排空非core切世代->回bool"""
         safe_dl = normalize_drain_deadline(drain_deadline)
         with self._cond:
             prev_draining = self._q.draining
@@ -450,6 +566,7 @@ class LifecycleReloadGate:
         return not aborted_busy
 
     def record_quiesce_lease(self, lease_sec: float) -> None:
+        """入lease_sec->於_cond增世代展截止->無回傳"""
         exp_at = time.monotonic() + clamp_positive_sec(lease_sec, min_sec=0.05, max_sec=3600.0, label="lease_sec")
         with self._cond:
             self._q.epoch += 1
@@ -460,6 +577,7 @@ class LifecycleReloadGate:
         self._fire_gate_change()
 
     def next_quiesce_wakeup(self) -> Optional[float]:
+        """入self->於_cond算距到期秒->回float或None"""
         with self._cond:
             if self._q.resuming or not self._q.quiesced:
                 return None
@@ -468,6 +586,7 @@ class LifecycleReloadGate:
             return min(MAX_SAFE_WAIT_SEC, max(0.01, self._q.lease_deadline - time.monotonic())) if self._q.lease_deadline is not None else None
 
     def due_quiesce_epoch(self) -> Optional[int]:
+        """入self->於_cond驗到期->回epoch或None"""
         with self._cond:
             if self._q.resuming or not self._q.quiesced:
                 return None
@@ -476,23 +595,30 @@ class LifecycleReloadGate:
             return None
 
     def postpone_due_lease(self, epoch: int, delay_sec: float) -> None:
+        """入epoch與delay->於_cond順延截止->無回傳"""
         require_pure_int(epoch, "epoch", min_val=0)
         bump_dl = time.monotonic() + clamp_positive_sec(delay_sec, min_sec=0.05, max_sec=3600.0, label="delay_sec")
         with self._cond:
             if self._q.epoch == epoch and self._q.quiesced and not self._q.deferred_resume:
                 self._q.lease_deadline = max(self._q.lease_deadline or 0.0, bump_dl)
-    def schedule_deferred_resume(self, expected_epoch: Optional[int]) -> None:
+    def schedule_deferred_resume(self, expected_epoch: Optional[int]) -> bool:
+        """入expected_epoch->於_cond排恢復->回bool"""
         if expected_epoch is not None:
             require_pure_int(expected_epoch, "expected_epoch", min_val=0)
+        scheduled = False
         with self._cond:
             if expected_epoch is not None and self._q.epoch != expected_epoch:
-                return
+                return False
             if self._q.quiesced:
                 self._q.deferred_resume = True
+                scheduled = True
                 self._cond.notify_all()
-        self._fire_gate_change()
+        if scheduled:
+            self._fire_gate_change()
+        return scheduled
 
     def run_global_resume_guarded(self, expected_epoch: Optional[int], body_fn: Callable[[], bool]) -> QuiesceResumeResult:
+        """入epoch與body_fn->單飛恢復記交棒->回結果"""
         if expected_epoch is not None:
             require_pure_int(expected_epoch, "expected_epoch", min_val=0)
         with self._cond:
@@ -508,8 +634,8 @@ class LifecycleReloadGate:
             target_ep = expected_epoch if expected_epoch is not None else self._q.epoch
             if self._q.epoch != target_ep:
                 return QuiesceResumeResult(started=False, need_handoff=False)
-            if not self._q.quiesced and expected_epoch is not None:
-                if self._q.last_resumed_epoch == expected_epoch:
+            if not self._q.quiesced:
+                if expected_epoch is not None and self._q.last_resumed_epoch == expected_epoch:
                     return QuiesceResumeResult(started=False, need_handoff=self._q.last_resume_handoff)
                 return QuiesceResumeResult(started=False, need_handoff=False)
             self._q.resuming = True
@@ -532,6 +658,7 @@ class LifecycleReloadGate:
 
     @contextmanager
     def resume_reload_scope(self) -> Iterator[None]:
+        """入self->清靜止增重載世代保底減->產出範圍"""
         with self._cond:
             self._q.quiesced = self._q.leased = self._q.deferred_resume = False
             self._q.lease_deadline = None
@@ -550,6 +677,7 @@ class LifecycleReloadGate:
 
     @contextmanager
     def module_reload_scope(self, reload_all: bool, initial_gated: frozenset[ModuleId]) -> Iterator[None]:
+        """入全量與模組集->豁免在途鎖計數->產出範圍"""
         with self._cond:
             exempt_now = (
                 frozenset(k for k in self._in_flight_turns if k)
@@ -578,25 +706,32 @@ class LifecycleReloadGate:
             self._fire_gate_change()
 
     def bump_reload_epochs(self, mods: frozenset[ModuleId]) -> None:
+        """入mods->於_cond增局部世代->無回傳"""
         with self._cond:
             for m in mods:
                 self._module_reload_epochs[m] = self._module_reload_epochs.get(m, 0) + 1
 
     def any_descriptor_reloading(self, descriptors: Sequence[ModuleDescriptor]) -> bool:
+        """入descriptors->於_cond查重載中->回bool"""
         with self._cond:
             return self._reloading_all_count > 0 or any(d.module_id in self._reloading_mod_counts for d in descriptors)
 
     def has_leased_pre_quiesce(self, turn_id: str, call_tree_id: str) -> bool:
+        """入turn與tree->於_cond查靜止前->回bool"""
         with self._cond:
             return any(bool(k) and k in self._q.pre_quiesce_ids for k in (turn_id, call_tree_id))
 
     def _can_wait_leased_quiesce_locked(self, request: InvokeRequest) -> bool:
+        """入request（持_cond）->判靜止可等->回bool"""
         if not self._q.leased:
             return False
         return True if self._is_prop_pre_quiesce_locked(request.propagation) else not request.propagation.in_event_chain
 
     def _is_reload_exempt_locked(self, request: InvokeRequest) -> bool:
+        """入request（持_cond）->查豁免或重載棧->回bool"""
         prop = request.propagation
+        if self._is_prop_exempt_turn_or_tree_locked(prop):
+            return True
         if (bool(prop.turn_id) and prop.turn_id in self._reload_exempt_turns) or (
             bool(prop.call_tree_id) and prop.call_tree_id in self._reload_exempt_turns
         ):
@@ -605,15 +740,19 @@ class LifecycleReloadGate:
         return any(ws == self._workspace_root and (all_rel or tid.module_id in rel_mods) for ws, tid in prop.call_stack)
 
     def _should_wait_on_gate_locked(self, request: InvokeRequest, target_mod: ModuleId) -> bool:
+        """入request與模組（持_cond）->判等閘門->回bool"""
         if target_mod == CORE_MODULE_ID:
             return False
-        if self._q.resuming or (self._q.draining and not self._is_prop_reentrant_draining_locked(request.propagation)):
+        if self._q.resuming and not self._is_prop_exempt_turn_or_tree_locked(request.propagation):
+            return True
+        if self._q.draining and not self._is_prop_reentrant_draining_locked(request.propagation):
             return True
         if self._q.quiesced and self._can_wait_leased_quiesce_locked(request):
             return True
         return not self._is_reload_exempt_locked(request) and (self._reloading_all_count > 0 or target_mod in self._reloading_mod_counts)
 
     def is_quiesced_blocked(self, request: InvokeRequest, target_mod: ModuleId, is_daemon_host: bool) -> bool:
+        """入request與宿主旗標->判無租約拒->回bool"""
         if not is_daemon_host or target_mod == CORE_MODULE_ID:
             return False
         with self._cond:
@@ -622,20 +761,24 @@ class LifecycleReloadGate:
             return not self._can_wait_leased_quiesce_locked(request)
 
     def current_epoch(self, mod_id: ModuleId) -> int:
+        """入mod_id->於_cond加總重載世代->回int"""
         with self._cond:
             return self._global_reload_epoch + self._module_reload_epochs.get(mod_id, 0)
 
     def has_turn_or_tree_exempt(self, turn_id: str, call_tree_id: str) -> bool:
+        """入turn與tree->於_cond查重載豁免->回bool"""
         with self._cond:
             return (bool(turn_id) and turn_id in self._reload_exempt_turns) or (bool(call_tree_id) and call_tree_id in self._reload_exempt_turns)
 
     def is_request_reload_exempt(self, request: InvokeRequest, is_reentrant_retiring: Callable[[InvokeRequest], bool]) -> bool:
+        """入request與探針->驗退役或豁免->回bool"""
         if is_reentrant_retiring(request):
             return True
         with self._cond:
             return self._is_reload_exempt_locked(request)
 
     def is_step_blocked_by_reload(self, parent_req: InvokeRequest, is_reentrant_retiring: Callable[[InvokeRequest], bool]) -> bool:
+        """入父請求與退役重入探針 -> 豁免退役重入後持_cond判定是否受重載或靜默阻斷 -> 回bool。"""
         if is_reentrant_retiring(parent_req):
             return False
         with self._cond:
@@ -645,6 +788,7 @@ class LifecycleReloadGate:
         self, request: InvokeRequest, token: CancellationToken, is_reentrant_retiring: Callable[[InvokeRequest], bool],
         *, timeout_ms: Optional[int] = None,
     ) -> None:
+        """入請求、取消權杖與逾時 -> 持_cond等待靜默與模組重載解除，停機拋DAEMON_UNAVAILABLE、逾時拋TASK_TIMEOUT -> 回None。"""
         deadline = (time.monotonic() + ms_to_safe_sec(timeout_ms)) if timeout_ms is not None else None
         target_mod = request.task_id.module_id
 
@@ -656,6 +800,12 @@ class LifecycleReloadGate:
         try:
             while not token.is_cancelled and not is_reentrant_retiring(request):
                 with self._cond:
+                    if self._shutdown_aborted:
+                        raise YscbError(
+                            ErrorCode.DAEMON_UNAVAILABLE,
+                            "RuntimeDispatcher is shutting down.",
+                            source_task=str(request.task_id),
+                        )
                     if not self._should_wait_on_gate_locked(request, target_mod) or token.is_cancelled:
                         return
                     if deadline is not None and time.monotonic() >= deadline:
@@ -664,6 +814,7 @@ class LifecycleReloadGate:
         finally:
             unreg()
 def _is_same_tree_installer_owner(owner_path: HostPath, call_tree_id: str) -> bool:
+    """入owner檔路徑與call_tree_id -> 讀取存活鎖主JSON核對是否屬同一呼叫樹跨進程重入 -> 回bool。"""
     if not call_tree_id:
         return False
     doc = read_live_owner_dict(owner_path)
@@ -672,11 +823,13 @@ def _is_same_tree_installer_owner(owner_path: HostPath, call_tree_id: str) -> bo
 
 
 def _abort_cold_turn_scope(turn_scope: TurnScope, detail: ErrorDetail, *, fatal_abort: bool = False) -> TurnExecutionReport:
+    """入TurnScope、錯誤詳情與致命旗標 -> LIFO關閉回合資源棧並封裝失敗TurnExecutionReport -> 回報告實例。"""
     td_errs = turn_scope.close_scoped_stack_recorded()
     return TurnExecutionReport(turn_id=turn_scope.turn_id, primary_result=StepExecutionResult(ok=False, error=detail, fatal_abort_turn=fatal_abort), teardown_diagnostics=td_errs)
 
 
 def _rem_lock_sec(deadline: Optional[float], default_sec: float, lock_path: HostPath) -> float:
+    """入選配deadline、預設秒數與鎖路徑 -> 計算剩餘正秒數，已屆期則拋TASK_TIMEOUT -> 回float。"""
     if deadline is None:
         return default_sec
     rem = deadline - time.monotonic()
@@ -686,23 +839,27 @@ def _rem_lock_sec(deadline: Optional[float], default_sec: float, lock_path: Host
 
 
 class ColdInstallerLockManager:
-    """Manages cross-process installer.lock shared/exclusive reentrancy and nested cold lock upgrades."""
+    """冷執行路徑installer.lock跨進程共享/獨占鎖與同呼叫樹重入升降級管理器；以reentry_lock與租約op_lock保護。"""
 
     def __init__(
         self, workspace_root: HostPath, cache_dir: HostPath, turn_engine: TurnEngine[InvokeRequest], bootstrap_hook: Callable[[], None],
     ) -> None:
+        """入倉根、快取目錄、TurnEngine與啟動鉤子 -> 初始化ColdTurnRunner、重入鎖與活躍租約表 -> 回None。"""
         self._workspace_root, self._cache_dir, self._bootstrap_hook = workspace_root, cache_dir, bootstrap_hook
         self._cold_runner = ColdTurnRunner(turn_engine, on_bootstrap_check=lambda _s: bootstrap_hook())
         self.reentry_lock: threading.RLock = threading.RLock()
         self.leases: dict[tuple[str, str], _ColdLockLease] = {}
 
     def _installer_paths(self) -> CrossProcessLockPaths:
+        """入self -> 解析快取locks子目錄下installer鎖、pin與owner三檔路徑 -> 回CrossProcessLockPaths。"""
         return CrossProcessLockPaths.for_stem(resolve_contained_subpath(self._cache_dir, LOCKS_SUBDIR), INSTALLER_LOCK_STEM)
 
     def _lock_scope_key(self, scope_id: str) -> tuple[str, str]:
+        """入scope_id -> 組合呼叫樹或回合ID與快取目錄比較鍵（無I/O） -> 回(str, str)租約查找鍵。"""
         return (scope_id, self._cache_dir.comparison_key)
 
     def _downgrade_lease_os_lock(self, lock_key: tuple[str, str], lease: _ColdLockLease, rem_shared: int) -> None:
+        """入租約鍵、租約與剩餘共享數 -> 持pin鎖安全刪除owner檔並將OS獨占鎖降級回共享鎖 -> 回None。"""
         lk_ref = require_non_none(lease.lock)
 
         def _do_downgrade() -> None:
@@ -718,6 +875,8 @@ class ColdInstallerLockManager:
         unlink_owner_under_pin(paths.owner_path, paths.pin_path, _do_downgrade)
 
     def _release_lease_slot(self, lock_key: tuple[str, str], lease: _ColdLockLease, *, was_excl: bool) -> None:
+        # Why: 冷安裝鎖升降級依序持 lease.op_lock -> reentry_lock，OS 鎖操作移至 reentry_lock 外防互鎖。
+        """入租約鍵、租約與獨占旗標 -> 依計數執行OS鎖降級或釋放底層FileLock與pin鎖 -> 回None。"""
         with lease.op_lock:
             with self.reentry_lock:
                 rem_shared, need_downgrade = lease.dec_counts(was_excl)
@@ -742,6 +901,7 @@ class ColdInstallerLockManager:
             idle_lock.release()
 
     def bind_shared(self, shared_ws: SharedWorkspaceState, own_coordinator: ResourceCoordinator) -> ResourceCoordinator:
+        """入SharedWorkspaceState與自有協調器 -> 持guard綁定同倉共用協調器與冷鎖租約表 -> 回ResourceCoordinator。"""
         with shared_ws.guard:
             existing = shared_ws.coordinators.get(self._workspace_root.comparison_key)
             if isinstance(existing, ResourceCoordinator):
@@ -753,6 +913,7 @@ class ColdInstallerLockManager:
         return chosen
 
     def run_cold_event_turn(self, turn_scope: TurnScope, fn: Callable[[], TurnExecutionReport]) -> TurnExecutionReport:
+        """入TurnScope與回呼fn -> 取installer共享鎖執行啟動鉤子與fn並確保釋鎖 -> 回TurnExecutionReport。"""
         lock_key = self._lock_scope_key(turn_scope.turn_id)
         try:
             lock = self._installer_paths().lock_file
@@ -784,6 +945,7 @@ class ColdInstallerLockManager:
                 lock.release()
 
     def _invoke_bootstrap_safely(self) -> Optional[ErrorDetail]:
+        """入self -> 執行冷啟動鉤子並將例外轉譯為ErrorDetail（無洩漏） -> 成功回None，失敗回ErrorDetail。"""
         try:
             self._bootstrap_hook()
             return None
@@ -792,6 +954,7 @@ class ColdInstallerLockManager:
         except (Exception, SystemExit, GeneratorExit) as exc:
             return ErrorDetail(ErrorCode.BUSINESS_FAILURE, safe_exception_summary(exc))
     def refresh_cold_routes(self, token: CancellationToken, call_tree_id: str, *, deadline: Optional[float] = None) -> Optional[ErrorDetail]:
+        """入取消權杖、call_tree_id與期限 -> 同樹已持鎖直跑鉤子，否則取共享鎖刷新冷路由 -> 回ErrorDetail或None。"""
         lock_key = self._lock_scope_key(call_tree_id)
         with self.reentry_lock:
             in_mem_held = bool(call_tree_id) and (lock_key in self.leases)
@@ -823,6 +986,7 @@ class ColdInstallerLockManager:
     def run_cold_turn(
         self, tagged_req: InvokeRequest, spec: TaskRouteSpec, turn_scope: TurnScope, *, deadline: Optional[float] = None,
     ) -> TurnExecutionReport:
+        """入請求、TaskRouteSpec與TurnScope -> 協調同進程/跨進程重入或新取installer鎖執行冷回合 -> 回TurnExecutionReport。"""
         prop, need_excl = tagged_req.propagation, spec.mutation_scope != SelfMutationScope.NONE
         eff_ctree = prop.call_tree_id or turn_scope.turn_id
         in_cold_shared = self._workspace_root in prop.cold_shared_workspaces
@@ -880,6 +1044,7 @@ class ColdInstallerLockManager:
     def _try_reenter_in_memory_cold_lease(
         self, lock_key: tuple[str, str], task_id: TaskId, *, need_excl: bool, in_cold_shared_ws: bool,
     ) -> tuple[Optional[_ColdLockLease], Optional[ErrorDetail]]:
+        """入租約鍵、TaskId與獨占需求 -> 持reentry_lock重用同樹記憶體租約並攔截無獨占鎖之core自變更 -> 回(租約, 拒絕報告)。"""
         err_up = ErrorDetail(ErrorCode.ILLEGAL_LOCK_REENTRANCY, f"Cannot upgrade shared installer.lock to exclusive in '{task_id}'.", source_task=str(task_id))
         with self.reentry_lock:
             cand = self.leases.get(lock_key)
@@ -898,6 +1063,7 @@ class ColdInstallerLockManager:
     def _install_or_join_cold_lease(
         self, lock_key: tuple[str, str], new_lease: _ColdLockLease, eff_ctree: str, *, as_excl: bool,
     ) -> tuple[_ColdLockLease, bool]:
+        """入租約鍵、新租約與獨占旗標 -> 併發同樹競爭時合流既有租約並釋放多餘新鎖 -> 回(有效租約, 是否已寫owner)。"""
         while True:
             with new_lease.op_lock:
                 with self.reentry_lock:
@@ -929,6 +1095,7 @@ class ColdInstallerLockManager:
     def _run_pinned_cross_proc_cold(
         self, next_req: InvokeRequest, lock_key: tuple[str, str], pin_lk: FileLock, turn_scope: TurnScope,
     ) -> TurnExecutionReport:
+        """入請求、租約鍵、pin鎖與TurnScope -> 跨進程借用存活父鎖執行冷回合並於結束釋放pin鎖 -> 回TurnExecutionReport。"""
         cand = _ColdLockLease(lock=None, pin_lock=pin_lk, excl_refs=1, cross_proc_excl=True)
         try:
             lease, joined = self._install_or_join_cold_lease(lock_key, cand, "", as_excl=True)
@@ -947,6 +1114,7 @@ class ColdInstallerLockManager:
             self._release_lease_slot(lock_key, lease, was_excl=True)
 
     def _evict_broken_lease(self, lock_key: tuple[str, str], lease: _ColdLockLease) -> None:
+        """入租約鍵與受損租約 -> 持reentry_lock移除升降級失敗之失步租約 -> 回None。"""
         with self.reentry_lock:
             if self.leases.get(lock_key) is lease:
                 self.leases.pop(lock_key, None)
@@ -955,6 +1123,7 @@ class ColdInstallerLockManager:
         self, lock_key: tuple[str, str], lease: _ColdLockLease, eff_ctree: str,
         task_id: TaskId, cancel_token: CancellationToken, deadline: Optional[float],
     ) -> Optional[StepExecutionResult[JsonValue]]:
+        """入租約鍵、租約與TaskId -> 將共享installer鎖升級為獨占並寫入owner檔，失敗回滾 -> 成功回None，失敗回錯誤結果。"""
         lk_ref, paths = require_non_none(lease.lock), self._installer_paths()
         try:
             lk_ref.upgrade_to_exclusive(timeout_sec=_rem_lock_sec(deadline, 10.0, lk_ref.lock_path), cancel_token=cancel_token)
@@ -983,6 +1152,7 @@ class ColdInstallerLockManager:
         return None
 
     def _rollback_failed_lease_upgrade(self, lock_key: tuple[str, str], lease: _ColdLockLease, owner_path: HostPath, *, try_downgrade: bool) -> None:
+        """入租約鍵、租約與owner路徑 -> 清理owner檔並嘗試降回共享鎖，無法恢復則釋鎖逐出租約 -> 回None。"""
         lease.os_exclusive = False
         silent_unlink(owner_path)
         lk = require_non_none(lease.lock)
@@ -1002,6 +1172,7 @@ class ColdInstallerLockManager:
         self, lock_key: tuple[str, str], lease: _ColdLockLease, eff_ctree: str,
         task_id: TaskId, cancel_token: CancellationToken, deadline: Optional[float],
     ) -> tuple[bool, Optional[StepExecutionResult[JsonValue]]]:
+        """入租約鍵、租約與TaskId -> 計數重入既有獨占態或觸發OS鎖升級 -> 回(是否取得, 失敗StepExecutionResult)。"""
         with lease.op_lock:
             with self.reentry_lock:
                 if self.leases.get(lock_key) is not lease or lease.lock is None or not lease.lock.is_acquired:
@@ -1020,6 +1191,7 @@ class ColdInstallerLockManager:
         self, eff_ctree: str, task_id: TaskId, cancel_token: CancellationToken,
         step_fn: Callable[[], StepExecutionResult[JsonValue]], *, deadline: Optional[float] = None,
     ) -> StepExecutionResult[JsonValue]:
+        """入call_tree_id、TaskId與step_fn -> 將同樹共享冷鎖臨時升級為獨占執行模組自變更後降級還原 -> 回StepExecutionResult。"""
         lock_key = self._lock_scope_key(eff_ctree)
         with self.reentry_lock:
             lease = self.leases.get(lock_key)
@@ -1058,14 +1230,15 @@ class ColdInstallerLockManager:
 
 
 class ConfigFingerprintTracker:
-    """Tracks config fingerprint reloads under unified lifecycle lock."""
+    """輕量組態指紋追蹤器；快取前次ConfigViewPort指紋以抑制無變更重複重載。"""
 
     def __init__(self, config_view: Optional[ConfigViewPort]) -> None:
+        """入選配ConfigViewPort -> 擷取初始組態指紋建立追蹤基線 -> 回None。"""
         self._config_view = config_view
         self._last_fp: Optional[str] = config_view.fingerprint() if config_view is not None else None
 
     def reload_always(self) -> bool:
-        """Reload config view unconditionally and return True when the fingerprint changed."""
+        """入self -> 強制呼叫reload重算指紋並更新基線 -> 指紋有變回True，無變或無視圖回False。"""
         if self._config_view is None:
             return False
         prev = self._last_fp
@@ -1074,6 +1247,7 @@ class ConfigFingerprintTracker:
         return prev is not None and self._last_fp != prev
 
     def reload_if_changed(self) -> bool:
+        """入self -> 比對當前指紋與基線，僅於異動時呼叫reload更新基線 -> 有異動回True，否則回False。"""
         if self._config_view is None:
             return False
         cur_fp = self._config_view.fingerprint()

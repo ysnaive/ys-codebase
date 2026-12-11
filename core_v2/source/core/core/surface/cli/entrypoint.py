@@ -1,9 +1,14 @@
-"""Unified CLI entrypoint orchestrating zero-import routing, 4x3 security gates, dual-track output, profiling, 3+1 flight logs, and 12h update checks."""
+"""職責邊界：統一負責CLI零匯入靜態路由、4x3安全審批閘門、雙軌JSON/人類可讀輸出、剖析器掛載、3+1飛行日誌寫入與12小時背景更新提示。
+信任等級：命令列argv、環境變數與標準流皆視為不可信外部輸入，經HostPath邊界驗證、機密遮罩與組態損毀防降級保護。
+並發與I/O：單次CLI調用主執行緒串行協調內核會話，SIGINT交由取消權杖優雅中斷，飛行日誌與更新快取採無連結限額原子I/O。
+"""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 import io
+import errno
+import stat
 import json
 import os
 import re
@@ -24,9 +29,10 @@ from core.execution.runtime import (
     InvokeRequest,
     RuntimeDispatcher,
     TaskOutcome,
+    assert_privileged_host_surface_allowed,
     sanitize_caller_env,
 )
-from core.filesystem.fs import has_symlink_raw_path, is_symlink_or_reparse, resolve_contained_subpath
+from core.filesystem.fs import has_symlink_raw_path, is_symlink_or_reparse, read_json_dict, resolve_contained_subpath, try_resolve_contained_subpath
 from core.foundation import (
     CancellationToken,
     DailyEventRecord,
@@ -37,6 +43,7 @@ from core.foundation import (
     FlightLogConfig,
     FlightLogRouter,
     HostPath,
+    IS_WINDOWS,
     JsonObject,
     JsonValue,
     LogLevel,
@@ -68,27 +75,45 @@ from core.surface.cli.caller_mode import (
 )
 from core.surface.cli.help_renderer import HelpRenderer
 from core.surface.cli.index import IndexedTaskEntry, ModuleTasksIndex, WorkspaceTasksIndexCache
-from core.surface.cli.parser import CliRouteKind, extract_contextual_global_flags, resolve_cli_invocation
+from core.surface.cli.parser import (
+    CliRouteKind,
+    build_cli_command_tree,
+    extract_contextual_global_flags,
+    resolve_cli_invocation_with_tree,
+)
 from core.surface.sdk import ExitCodeProvider
 from core.surface.sdk.advanced import format_output
 
 CLI_DEFAULT_PROVIDER_URL: Final[str] = "https://raw.githubusercontent.com/ysnaive/ys-codebase/releases"
 CLI_DEFAULT_SELF_UPDATE_URL: Final[str] = "https://raw.githubusercontent.com/ysnaive/ys-codebase/releases/yscb.py"
 _TRUTHY_ENV_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+_CLI_CANCEL_SIGNALS: Final[tuple[int, ...]] = (
+    (int(signal.SIGINT), int(signal.SIGTERM), int(signal.SIGBREAK))
+    if IS_WINDOWS
+    else (int(signal.SIGINT), int(signal.SIGTERM))
+)
 
 
 class CliKernelSession(Protocol):
-    """Port abstracting WorkspaceKernel lifecycle so core.surface.cli never reverse-imports bootstrap."""
+    """CLI入口對組裝根內核會話之結構化Protocol契約；隔離cli套件對bootstrap與daemon之直接依賴。"""
 
     @property
-    def dispatcher(self) -> RuntimeDispatcher: ...
+    def dispatcher(self) -> RuntimeDispatcher:
+        """入self -> 取得綁定當前工作區之RuntimeDispatcher實例 -> 回RuntimeDispatcher。"""
+        ...
 
     @property
-    def config_store(self) -> Optional[ConfigStore]: ...
+    def config_store(self) -> Optional[ConfigStore]:
+        """入self -> 取得會話關聯之ConfigStore（若可用） -> 回ConfigStore或None。"""
+        ...
 
-    def apply_caller_dialect(self, dialect: Optional[str], raw_env_locale: Optional[str] = None) -> None: ...
+    def apply_caller_dialect(self, dialect: Optional[str], raw_env_locale: Optional[str] = None) -> None:
+        """入選配dialect與raw_env_locale -> 將偵測所得宿主方言與環境語系同步至內核會話 -> 回None。"""
+        ...
 
-    def resolve_task_output_type(self, task_id: TaskId) -> Optional[object]: ...
+    def resolve_task_output_type(self, task_id: TaskId) -> Optional[object]:
+        """入TaskId -> 查詢目標任務宣告之強型別輸出DTO類別 -> 回型別物件或None。"""
+        ...
 
     def resolve_task_presentation(
         self,
@@ -96,22 +121,32 @@ class CliKernelSession(Protocol):
         raw_value: JsonValue,
         *,
         render_human: bool,
-    ) -> tuple[Optional[str], Optional[int]]: ...
+    ) -> tuple[Optional[str], Optional[int]]:
+        """入IndexedTaskEntry、原始JSON結果與render_human -> 解碼任務輸出並計算人類可讀文本與退出碼 -> 回(文本或None, 退出碼或None)。"""
+        ...
 
-    def has_deferred_daemon(self) -> bool: ...
+    def has_deferred_daemon(self) -> bool:
+        """入self -> 查詢會話是否排定於CLI會話釋放前轉入前景阻塞Daemon模式 -> 回bool。"""
+        ...
 
-    def run_deferred_daemon(self, *, on_ready: Optional[Callable[[], None]] = None) -> tuple[bool, int]: ...
+    def run_deferred_daemon(self, *, on_ready: Optional[Callable[[], None]] = None) -> tuple[bool, int]:
+        """入選配on_ready回呼 -> 執行排定之前景阻塞Daemon迴圈並回傳執行狀態與退出碼 -> 回(bool, int)。"""
+        ...
 
-    def consume_post_close_exit_code(self) -> Optional[int]: ...
+    def consume_post_close_exit_code(self) -> Optional[int]:
+        """入self -> 取出並清除會話關閉後需覆寫之最終進程退出碼 -> 回int或None。"""
+        ...
 
-    def close(self) -> None: ...
+    def close(self) -> None:
+        """入self -> 冪等關閉CLI內核會話並釋放底層連接與資源 -> 回None。"""
+        ...
 
 
 CliKernelFactoryFn = Callable[[HostPath, HostPath, bool], CliKernelSession]
 
 
 class _CliKernelRegistry:
-    """Thread-safe holder for default CliKernelFactoryFn and built-in ModuleTasksIndex entries."""
+    """保存組裝根注入之CLI內核會話工廠與內建任務索引回呼之執行緒安全註冊表；以類別級_LOCK保護。"""
 
     _LOCK: ClassVar[threading.Lock] = threading.Lock()
     _FACTORY: ClassVar[Optional[CliKernelFactoryFn]] = None
@@ -124,6 +159,7 @@ class _CliKernelRegistry:
         *,
         builtin_indices_fn: Optional[Callable[[], Sequence[ModuleTasksIndex]]] = None,
     ) -> None:
+        """入選配factory與builtin_indices_fn -> 持_LOCK更新或清除全域CLI內核工廠與內建索引提供者 -> 回None。"""
         with cls._LOCK:
             cls._FACTORY = factory
             if builtin_indices_fn is not None or factory is None:
@@ -131,11 +167,13 @@ class _CliKernelRegistry:
 
     @classmethod
     def get_factory(cls) -> Optional[CliKernelFactoryFn]:
+        """入cls -> 持_LOCK讀取目前已註冊之CLI內核會話工廠函式 -> 回CliKernelFactoryFn或None。"""
         with cls._LOCK:
             return cls._FACTORY
 
     @classmethod
     def get_builtin_indices(cls) -> tuple[ModuleTasksIndex, ...]:
+        """入cls -> 持_LOCK呼叫內建索引回呼並凍結為元組，未註冊時回空元組 -> 回ModuleTasksIndex元組。"""
         with cls._LOCK:
             fn = cls._BUILTIN_INDICES_FN
         if fn is None:
@@ -148,11 +186,13 @@ def register_cli_kernel_factory(
     *,
     builtin_indices_fn: Optional[Callable[[], Sequence[ModuleTasksIndex]]] = None,
 ) -> None:
-    """Register or clear the Composition Root factory backing CLI task execution."""
+    """入選配factory與builtin_indices_fn -> 驗特權宿主呼叫面後寫入_CliKernelRegistry供啟動器接線 -> 回None或拋ACCESS_DENIED。"""
+    assert_privileged_host_surface_allowed("register_cli_kernel_factory")
     _CliKernelRegistry.register(factory, builtin_indices_fn=builtin_indices_fn)
 
 
 def _lookup_env_case_insensitive(env_map: Mapping[str, str], key: str) -> str:
+    """入環境映射與目標鍵名 -> 先精確查找再不分大小寫掃描並修剪首尾空白（無I/O） -> 回字串或空字串。"""
     direct = env_map.get(key)
     if direct is not None:
         return direct.strip()
@@ -164,42 +204,118 @@ def _lookup_env_case_insensitive(env_map: Mapping[str, str], key: str) -> str:
 
 
 class _CliSecurityPolicySnapshot:
-    __slots__ = ("agent_env_prefixes", "allow_noninteractive_approve", "ci_approve_gated")
+    """CLI安全閘門組態快照；封裝擴充Agent環境前綴、非互動審批開關、CI閘控與組態損毀旗標。"""
+    __slots__ = ("agent_env_prefixes", "allow_noninteractive_approve", "ci_approve_gated", "corrupt_security_config")
 
     def __init__(
         self,
         agent_env_prefixes: tuple[str, ...] = (),
         allow_noninteractive_approve: bool = True,
         ci_approve_gated: bool = False,
+        corrupt_security_config: bool = False,
     ) -> None:
+        """入擴充前綴元組與三項安全布林旗標 -> 保存CLI安全策略欄位供呼叫者偵測與4x3閘門使用 -> 回None。"""
         self.agent_env_prefixes = agent_env_prefixes
         self.allow_noninteractive_approve = allow_noninteractive_approve
         self.ci_approve_gated = ci_approve_gated
+        self.corrupt_security_config = corrupt_security_config
+
+
+def _extract_layer_security_prefixes(layer_doc: Optional[Mapping[str, JsonValue]]) -> tuple[bool, Optional[tuple[str, ...]]]:
+    """入選配組態層字典 -> 檢查security區段型別並提取非空agent_env_prefixes字串元組 -> 回(是否損毀, 前綴元組或None)。"""
+    if not isinstance(layer_doc, Mapping):
+        return (False, None)
+    has_sec_invalid = False
+    cand_val: JsonValue = None
+    has_cand = False
+    if "security" in layer_doc:
+        sec_v = layer_doc["security"]
+        if isinstance(sec_v, Mapping):
+            if "agent_env_prefixes" in sec_v:
+                cand_val = sec_v["agent_env_prefixes"]
+                has_cand = True
+        else:
+            has_sec_invalid = True
+    if "security.agent_env_prefixes" in layer_doc:
+        cand_val = layer_doc["security.agent_env_prefixes"]
+        has_cand = True
+    if not has_cand:
+        return (has_sec_invalid, None)
+    if not isinstance(cand_val, list):
+        return (True, None)
+    return (has_sec_invalid, tuple(x.strip() for x in cand_val if type(x) is str and x.strip()))
+
+
+def _read_optional_core_layer_doc(yscb_root: Optional[HostPath], *parts: str) -> tuple[bool, Optional[JsonObject]]:
+    """入選配yscb_root與子路徑片段 -> 無連結解析並讀取core組態層JSON物件，攔截損毀標記 -> 回(是否損毀, JsonObject或None)。"""
+    if yscb_root is None:
+        return (False, None)
+    hp = try_resolve_contained_subpath(yscb_root, *parts)
+    if hp is None:
+        return (True, None)
+    if not os.path.lexists(str(hp)):
+        return (False, None)
+    try:
+        return (False, read_json_dict(hp))
+    except (OSError, ValueError, YscbError):
+        return (True, None)
 
 
 def _load_cli_security_policy(
-    host_dir: HostPath,
-    yscb_root: HostPath,
+    store: ConfigStore,
     env_map: Mapping[str, str],
+    *,
+    host_dir: Optional[HostPath] = None,
+    yscb_root: Optional[HostPath] = None,
 ) -> _CliSecurityPolicySnapshot:
+    """入ConfigStore、環境映射與雙根路徑 -> 合併多層組態與環境覆寫解析安全策略，遇損毀時採Fail-Closed收緊權限 -> 回_CliSecurityPolicySnapshot。"""
     env_ci_approve = _lookup_env_case_insensitive(env_map, "YSCB_CI_APPROVE_GATED").lower() in _TRUTHY_ENV_VALUES
-    try:
-        store = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
-        raw_pfxs = store.get_module_value(CORE_MODULE_ID, "security.agent_env_prefixes", default=[])
-        raw_allow = store.get_module_value(CORE_MODULE_ID, "security.allow_noninteractive_approve", default=True)
-        raw_ci = store.get_module_value(CORE_MODULE_ID, "security.ci_approve_gated", default=False)
-    except (OSError, ValueError, YscbError):
-        return _CliSecurityPolicySnapshot((), True, env_ci_approve)
+    proj_err, proj_doc = _read_optional_core_layer_doc(yscb_root, "config", "core", "config.project.json")
+    loc_err, loc_doc = _read_optional_core_layer_doc(yscb_root, ".config.local", "core", "config.local.json")
+    proj_bad, proj_pfxs = _extract_layer_security_prefixes(proj_doc)
+    loc_bad, loc_pfxs = _extract_layer_security_prefixes(loc_doc)
+    fallback_pfxs: tuple[str, ...] = (
+        loc_pfxs if loc_pfxs is not None else (proj_pfxs if proj_pfxs is not None else ())
+    )
+    host_err, _ = _read_optional_core_layer_doc(host_dir, "yscb.config.json")
+    hloc_err, _ = _read_optional_core_layer_doc(host_dir, "yscb.config.local.json")
+    any_layer_corrupt = host_err or hloc_err or proj_err or loc_err or proj_bad or loc_bad
 
-    pfxs: tuple[str, ...] = ()
+    try:
+        core_doc = store.get_module_dict(CORE_MODULE_ID)
+    except (OSError, ValueError, YscbError):
+        return _CliSecurityPolicySnapshot(fallback_pfxs, False, False, True)
+
+    if "security" in core_doc and not isinstance(core_doc["security"], Mapping):
+        return _CliSecurityPolicySnapshot(fallback_pfxs, False, False, True)
+    sec_map = core_doc["security"] if isinstance(core_doc.get("security"), Mapping) else {}
+    raw_pfxs = store.get_module_value(CORE_MODULE_ID, "security.agent_env_prefixes", None)
+    raw_allow = store.get_module_value(CORE_MODULE_ID, "security.allow_noninteractive_approve", True)
+    has_explicit_ci_cfg = "ci_approve_gated" in sec_map or "security.ci_approve_gated" in core_doc
+    raw_ci = store.get_module_value(CORE_MODULE_ID, "security.ci_approve_gated", None)
+
     if isinstance(raw_pfxs, list):
+        if any(type(x) is not str for x in raw_pfxs):
+            any_layer_corrupt = True
         pfxs = tuple(x.strip() for x in raw_pfxs if type(x) is str and x.strip())
-    allow_ni = raw_allow if type(raw_allow) is bool else True
-    ci_ok = env_ci_approve or (raw_ci is True)
+    elif raw_pfxs is None:
+        pfxs = fallback_pfxs
+    else:
+        any_layer_corrupt = True
+        pfxs = fallback_pfxs
+
+    if any_layer_corrupt:
+        return _CliSecurityPolicySnapshot(pfxs, False, False, True)
+    allow_ni = raw_allow if type(raw_allow) is bool else False
+    if has_explicit_ci_cfg or raw_ci is not None:
+        ci_ok = True if raw_ci is True else False
+    else:
+        ci_ok = env_ci_approve
     return _CliSecurityPolicySnapshot(pfxs, allow_ni, ci_ok)
 
 
 def _map_error_exit_code(code: ErrorCode) -> int:
+    """入ErrorCode -> 將取消映射130、驗證失敗映射2、權限閘控映射4、未找到任務映射3、逾時映射124、其餘映射1（無I/O） -> 回標準CLI退出碼int。"""
     if code == ErrorCode.TASK_CANCELLED:
         return 130
     if code == ErrorCode.CODEC_VALIDATION_FAILED:
@@ -213,11 +329,52 @@ def _map_error_exit_code(code: ErrorCode) -> int:
     return 1
 
 
+def _is_broken_pipe_os_error(exc: OSError) -> bool:
+    """入OSError -> 判定是否屬下游管道關閉引發之BrokenPipeError、EPIPE或Windows EINVAL -> 回bool。"""
+    if isinstance(exc, BrokenPipeError):
+        return True
+    return exc.errno == errno.EPIPE or (os.name == "nt" and exc.errno == errno.EINVAL)
+
+
+def _silence_closed_pipe_stream(stream: CliOutputStream) -> None:
+    """入輸出流物件 -> 若底層fd為真實OS管道則dup2導向devnull並排空Python緩衝區，防Py_FinalizeEx二次崩潰 -> 回None。"""
+    if not isinstance(stream, io.IOBase):
+        return
+    try:
+        fd = stream.fileno()
+        if type(fd) is not int or fd < 0 or os.isatty(fd):
+            return
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull_fd, fd)
+        finally:
+            os.close(devnull_fd)
+        stream.flush()
+    except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+        return
+
+
+def _safe_write_cli_stream(stream: CliOutputStream, text: str) -> None:
+    """入CLI輸出流與字串 -> 寫入並沖刷緩衝，攔截下游管道關閉錯誤並導向devnull排空殘留緩衝 -> 回None。"""
+    if not text:
+        return
+    try:
+        stream.write(text)
+        stream.flush()
+    except OSError as exc:
+        if _is_broken_pipe_os_error(exc):
+            _silence_closed_pipe_stream(stream)
+            return
+        raise
+
+
 def _write_json_outcome(stdout_stream: CliOutputStream, outcome: TaskOutcome[object]) -> None:
+    """入stdout流與TaskOutcome -> 經DataclassCodec編碼並剔除內部展示欄位後安全輸出單行UTF-8 JSON -> 回None。"""
     raw = DataclassCodec.encode_object(outcome)
     encoded = {k: v for k, v in raw.items() if k not in ("rendered_text", "exit_code")}
-    stdout_stream.write(json.dumps(encoded, ensure_ascii=False) + "\n")
-    stdout_stream.flush()
+    _safe_write_cli_stream(stdout_stream, json.dumps(encoded, ensure_ascii=False) + "\n")
 
 
 def _fallback_decode_output(
@@ -227,6 +384,7 @@ def _fallback_decode_output(
     *,
     render_human: bool,
 ) -> tuple[Optional[str], Optional[int]]:
+    """入會話、任務索引項、原始JSON值與render_human -> 先委派會話展示解析，未命中再回退本地DTO解碼格式化 -> 回(文本或None, 退出碼或None)。"""
     try:
         resolved_txt, resolved_code = session.resolve_task_presentation(
             task_entry,
@@ -265,6 +423,7 @@ def _render_human_outcome(
     stdout_stream: CliOutputStream,
     stderr_stream: CliOutputStream,
 ) -> int:
+    """入TaskOutcome、任務項、會話與標準輸出錯誤流 -> 失敗印錯誤與補救建議至stderr，成功格式化人類文本至stdout -> 回最終退出碼int。"""
     if not outcome.ok:
         err = outcome.error or ErrorDetail(ErrorCode.BUSINESS_FAILURE, "Task execution failed.")
         stderr_stream.write(f"Error [{err.code.value}]: {err.message}\n")
@@ -319,11 +478,13 @@ def _render_human_outcome(
 
 
 def _now_utc_and_epoch_ms() -> tuple[str, int]:
+    """無參 -> 擷取當前UTC ISO8601微秒字串與非負毫秒時間戳（無I/O） -> 回(str, int)元組。"""
     now_dt = datetime.now(timezone.utc)
     return (now_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), max(0, int(now_dt.timestamp() * 1000.0)))
 
 
 def _is_initialized_workspace(host_dir: HostPath, yscb_root: HostPath) -> bool:
+    """入host_dir與yscb_root -> 無連結檢查雙根目錄與yscb.config.json皆存在且非重解析點 -> 已初始化回True，否則回False。"""
     raw_host = str(host_dir)
     raw_root = str(yscb_root)
     if not os.path.isdir(raw_host) or is_symlink_or_reparse(raw_host) or has_symlink_raw_path(raw_host):
@@ -335,6 +496,7 @@ def _is_initialized_workspace(host_dir: HostPath, yscb_root: HostPath) -> bool:
 
 
 def _load_cli_flight_log_config(host_dir: HostPath, yscb_root: HostPath) -> FlightLogConfig:
+    """入host_dir與yscb_root -> 自ConfigStore讀取core.observability解碼FlightLogConfig，異常回退預設值 -> 回FlightLogConfig。"""
     try:
         store = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
         raw_obs = store.get_module_value(CORE_MODULE_ID, "observability", default=None)
@@ -355,6 +517,7 @@ def _open_cli_flight_router(
     *,
     config: FlightLogConfig,
 ) -> Optional[FlightLogRouter]:
+    """入雙根、環境映射與FlightLogConfig -> 確認工作區已初始化後建立指向.cache/logs之FlightLogRouter -> 回路由器或None。"""
     if not _is_initialized_workspace(host_dir, yscb_root):
         return None
     try:
@@ -365,6 +528,7 @@ def _open_cli_flight_router(
 
 
 def _read_live_daemon_boot_id(yscb_root: HostPath) -> str:
+    """入yscb_root -> 讀取快取下daemon.json端點檔提取當前存活boot_id，不存在或異常回空字串 -> 回str。"""
     try:
         cache_dir = resolve_contained_subpath(yscb_root, DEFAULT_CACHE_DIRNAME)
         ep = read_daemon_endpoint_file(cache_dir, yscb_root)
@@ -378,6 +542,7 @@ _INLINE_QUOTED_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"(?i)(\btoken\s+['
 
 
 def _scrub_log_text(text: str, *, raw_approve_token: Optional[str] = None) -> str:
+    """入原始字串與選配approve權杖 -> 套用通用機密遮罩並抹除行內--approve與引號權杖明文（無I/O） -> 回脫敏字串。"""
     redacted = redact_sensitive_value(text)
     out = redacted if isinstance(redacted, str) else text
     out = _INLINE_APPROVE_FLAG_RE.sub(r"\1[REDACTED]", out)
@@ -394,6 +559,7 @@ def _redacted_error_detail_dict(
     *,
     raw_approve_token: Optional[str] = None,
 ) -> Optional[JsonObject]:
+    """入選配ErrorDetail與原始approve權杖 -> 編碼錯誤結構並遞迴遮罩敏感值與審批權杖供飛行日誌落盤 -> 回JsonObject或None。"""
     if err is None:
         return None
     raw = DataclassCodec.encode_object(err)
@@ -412,6 +578,7 @@ def _collect_dispatched_tasks_from_tree(
     primary_task_id: str,
     snap: Optional[ProfilerNodeSnapshot],
 ) -> tuple[str, ...]:
+    """入主任務ID與選配ProfilerNodeSnapshot -> 深度優先掃描剖析樹提取所有實際派發之子任務名稱保序去重 -> 回任務名元組。"""
     seen: list[str] = [primary_task_id]
     if snap is None:
         return tuple(seen)
@@ -439,6 +606,7 @@ def _record_pre_dispatch_failure(
     err_det: ErrorDetail,
     raw_approve_token: Optional[str] = None,
 ) -> None:
+    """入雙根、環境、參數、錯誤詳情與耗時 -> 於未進派發器即攔截失敗時獨立寫入脫敏之3+1飛行日誌紀錄 -> 回None。"""
     fl_cfg = _load_cli_flight_log_config(host_dir, yscb_root)
     router = _open_cli_flight_router(host_dir, yscb_root, env_map, config=fl_cfg)
     if router is None:
@@ -521,6 +689,7 @@ def _maybe_emit_update_notice(
     *,
     suppress: bool,
 ) -> None:
+    """入雙根、環境映射、stderr流與抑制旗標 -> 非抑制且工作區就緒時按12小時週期檢查更新並輸出提示至stderr -> 回None。"""
     if suppress or _lookup_env_case_insensitive(env_map, TEST_SANDBOX_ENV_KEY).lower() in _TRUTHY_ENV_VALUES:
         return
     if _lookup_env_case_insensitive(env_map, "YSCB_OFFLINE").lower() in _TRUTHY_ENV_VALUES:
@@ -545,11 +714,15 @@ def _maybe_emit_update_notice(
                 f"{c.module_id.value} ({c.current_version} -> {c.latest_version})"
                 for c in report.candidates
             )
-            stderr_stream.write(f"[Update Available] {mods_str}. Run 'yscb update' to upgrade.\n")
-            stderr_stream.flush()
+            _safe_write_cli_stream(
+                stderr_stream,
+                f"[Update Available] {mods_str}. Run 'yscb update' to upgrade.\n",
+            )
         if report.yscb_host_drift:
-            stderr_stream.write("[Launcher Update] Newer yscb.py detected. Run 'yscb self-update' to sync.\n")
-            stderr_stream.flush()
+            _safe_write_cli_stream(
+                stderr_stream,
+                "[Launcher Update] Newer yscb.py detected. Run 'yscb self-update' to sync.\n",
+            )
     except (OSError, ValueError, YscbError):
         pass
 
@@ -569,23 +742,20 @@ def main(
     install_signal_guard: bool = True,
     boot_start_ns: Optional[int] = None,
 ) -> int:
-    """Execute the complete zero-import CLI routing, 4x3 security gate, dispatch, and exit pipeline."""
+    """入argv、雙根路徑與可選流/環境/工廠覆寫 -> 串聯呼叫端偵測、零匯入路由、4x3審批閘門、內核派發、雙軌輸出與飛行日誌 -> 回進程退出碼int。"""
+    assert_privileged_host_surface_allowed("cli.main")
     cli_entry_ns = time.perf_counter_ns()
     if not isinstance(host_dir, HostPath) or not isinstance(yscb_root, HostPath):
         raise TypeError("cli.main requires explicit HostPath host_dir and yscb_root")
     require_pure_bool(install_signal_guard, "install_signal_guard")
     if boot_start_ns is not None:
         require_pure_int(boot_start_ns, "boot_start_ns", min_val=0)
-    if stdout_stream is None and isinstance(sys.stdout, io.TextIOWrapper):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except (OSError, ValueError):
-            pass
-    if stderr_stream is None and isinstance(sys.stderr, io.TextIOWrapper):
-        try:
-            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-        except (OSError, ValueError):
-            pass
+    for custom_st, std_st in ((stdout_stream, sys.stdout), (stderr_stream, sys.stderr)):
+        if custom_st is None and isinstance(std_st, io.TextIOWrapper):
+            try:
+                std_st.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
 
     eff_cwd = caller_cwd if caller_cwd is not None else host_dir
     env_map: Mapping[str, str] = dict(env) if env is not None else dict(os.environ)
@@ -594,13 +764,22 @@ def main(
     eff_err: CliOutputStream = stderr_stream if stderr_stream is not None else sys.stderr
     argv_tup = tuple(str(a) for a in argv)
 
-    sec_policy = _load_cli_security_policy(host_dir, yscb_root, env_map)
+    shared_cfg_store = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
+    sec_policy = _load_cli_security_policy(shared_cfg_store, env_map, host_dir=host_dir, yscb_root=yscb_root)
     caller_env: CallerEnvironment = detect_caller_environment(
         env=env_map,
         stdin_stream=eff_in,
         stdout_stream=eff_out,
         extra_agent_env_prefixes=sec_policy.agent_env_prefixes,
     )
+    # Why: 安全組態層若發生型別損毀須強制由 HUMAN_TTY 降級為 NON_TTY，防止攻擊者藉損毀組態繞過自動審批限制。
+    if sec_policy.corrupt_security_config and caller_env.mode == CallerMode.HUMAN_TTY:
+        caller_env = CallerEnvironment(
+            CallerMode.NON_TTY,
+            caller_env.dialect,
+            caller_env.stdin_isatty,
+            caller_env.stdout_isatty,
+        )
 
     dd_stop = argv_tup.index("--") if "--" in argv_tup else len(argv_tup)
     json_mode_requested = "--json" in argv_tup[:dd_stop]
@@ -609,32 +788,60 @@ def main(
             indices = WorkspaceTasksIndexCache(
                 yscb_root,
                 builtin_indices=tuple(builtin_indices),
+                host_dir=host_dir,
             ).load_all()
         else:
-            indices = WorkspaceTasksIndexCache(yscb_root, builtin_indices=()).load_all()
+            indices = WorkspaceTasksIndexCache(yscb_root, builtin_indices=(), host_dir=host_dir).load_all()
             if not any(m.module_id == CORE_MODULE_ID for m in indices):
                 fallback_builtins = _CliKernelRegistry.get_builtin_indices()
                 if fallback_builtins:
                     indices = WorkspaceTasksIndexCache(
                         yscb_root,
                         builtin_indices=fallback_builtins,
+                        host_dir=host_dir,
                     ).load_all()
-        flags = extract_contextual_global_flags(argv_tup, indices)
+        cmd_tree = build_cli_command_tree(indices)
+        flags = extract_contextual_global_flags(argv_tup, indices, prebuilt_root=cmd_tree)
         rem_dd = flags.remaining_args.index("--") if "--" in flags.remaining_args else len(flags.remaining_args)
         pre_dd_rem = flags.remaining_args[:rem_dd]
         json_mode_requested = flags.json_output or (bool(pre_dd_rem) and pre_dd_rem[-1] == "--json")
-        route = resolve_cli_invocation(flags, indices)
+        route = resolve_cli_invocation_with_tree(flags, cmd_tree)
         json_mode_requested = flags.json_output
+        if (route.kind == CliRouteKind.HELP or route.task_entry is None) and flags.approve_token is not None:
+            raise YscbError(
+                ErrorCode.SECURITY_GATED,
+                "Approval token '--approve' requires a concrete target task invocation.",
+                remediation="Pass '--approve <token>' together with the exact gated command being approved.",
+            )
+    except KeyboardInterrupt:
+        pre_cancel_err = ErrorDetail(ErrorCode.TASK_CANCELLED, "Interrupted by SIGINT.", source_task="cli.parse")
+        if json_mode_requested:
+            _write_json_outcome(eff_out, TaskOutcome(ok=False, error=pre_cancel_err))
+        else:
+            _safe_write_cli_stream(eff_err, "Interrupted.\n")
+        _record_pre_dispatch_failure(
+            host_dir,
+            yscb_root,
+            env_map,
+            task_id_str="cli.parse",
+            argv_tuple=argv_tup,
+            caller_mode_str=caller_env.mode.value,
+            caller_cwd=eff_cwd,
+            exit_code=130,
+            cli_entry_ns=cli_entry_ns,
+            err_det=pre_cancel_err,
+        )
+        return 130
     except YscbError as exc:
         err_det = exc.detail
         code = _map_error_exit_code(err_det.code)
         if json_mode_requested:
             _write_json_outcome(eff_out, TaskOutcome(ok=False, error=err_det))
         else:
-            eff_err.write(f"Error [{err_det.code.value}]: {err_det.message}\n")
+            err_msg = f"Error [{err_det.code.value}]: {err_det.message}\n"
             if err_det.remediation:
-                eff_err.write(f"Hint: {err_det.remediation}\n")
-            eff_err.flush()
+                err_msg += f"Hint: {err_det.remediation}\n"
+            _safe_write_cli_stream(eff_err, err_msg)
         _record_pre_dispatch_failure(
             host_dir,
             yscb_root,
@@ -663,8 +870,7 @@ def main(
                 ),
             )
         else:
-            eff_out.write(help_txt)
-            eff_out.flush()
+            _safe_write_cli_stream(eff_out, help_txt)
         return 0
 
     task_entry = route.task_entry
@@ -687,11 +893,17 @@ def main(
             )
         cache_dir = resolve_contained_subpath(yscb_root, DEFAULT_CACHE_DIRNAME)
         token_store = ApprovalTokenStore(cache_dir)
+        bound_gate_input: dict[str, JsonValue] = dict(route.normalized_input)
+        bound_gate_input["__yscb_cli_ctx__"] = {
+            "caller_cwd": eff_cwd.comparison_key,
+            "force_cold": flags.force_cold,
+            "host_dir": host_dir.comparison_key,
+        }
         gate_res = evaluate_security_gate(
             task_id=task_entry.task_id,
             security_tier=task_entry.security_tier,
             caller_mode=caller_env.mode,
-            normalized_input=route.normalized_input,
+            normalized_input=bound_gate_input,
             summary=task_entry.summary,
             token_store=token_store,
             approve_token=flags.approve_token,
@@ -709,8 +921,7 @@ def main(
         if flags.json_output or json_mode_requested:
             _write_json_outcome(eff_out, TaskOutcome(ok=False, error=gate_cancel_err))
         else:
-            eff_err.write("Interrupted.\n")
-            eff_err.flush()
+            _safe_write_cli_stream(eff_err, "Interrupted.\n")
         _record_pre_dispatch_failure(
             host_dir,
             yscb_root,
@@ -730,10 +941,10 @@ def main(
         if flags.json_output or json_mode_requested:
             _write_json_outcome(eff_out, TaskOutcome(ok=False, error=err_det))
         else:
-            eff_err.write(f"Error [{err_det.code.value}]: {err_det.message}\n")
+            gate_msg = f"Error [{err_det.code.value}]: {err_det.message}\n"
             if err_det.remediation:
-                eff_err.write(f"Hint: {err_det.remediation}\n")
-            eff_err.flush()
+                gate_msg += f"Hint: {err_det.remediation}\n"
+            _safe_write_cli_stream(eff_err, gate_msg)
         _record_pre_dispatch_failure(
             host_dir,
             yscb_root,
@@ -764,8 +975,7 @@ def main(
         if type(msg) is str and msg:
             parts.append(msg)
         if len(parts) > 1:
-            eff_err.write(" ".join(parts) + "\n")
-            eff_err.flush()
+            _safe_write_cli_stream(eff_err, " ".join(parts) + "\n")
 
     eff_profile_mem = bool(
         flags.profile_mem
@@ -831,7 +1041,7 @@ def main(
             cfg_for_loc = (
                 session.config_store
                 if session.config_store is not None
-                else ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
+                else shared_cfg_store
             )
             eff_chain = parse_locale_chain_tokens(
                 raw_user_loc if raw_user_loc else None,
@@ -863,7 +1073,10 @@ def main(
             )
             with guard_standard_streams(allow_interactive_tty=task_entry.interactive_tty):
                 if install_signal_guard and threading.current_thread() is threading.main_thread():
-                    sig_guard = SignalWakeupGuard((int(signal.SIGINT),), lambda: cancel_token.cancel(reason="SIGINT"))
+                    sig_guard = SignalWakeupGuard(
+                        _CLI_CANCEL_SIGNALS,
+                        lambda: cancel_token.cancel(reason="Signal interrupt"),
+                    )
                     sig_guard.install()
                     try:
                         outcome = session.dispatcher.invoke(
@@ -924,10 +1137,13 @@ def main(
                 nonlocal emitted_ready
                 emitted_ready = True
                 if flags.json_output:
+                    # Why: --json 模式嚴格保證 stdout 僅輸出單一 TaskOutcome JSON 物件，所有更新提示均被抑制。
                     _write_json_outcome(eff_out, outcome)
                 elif pre_human_txt:
-                    eff_out.write(pre_human_txt if pre_human_txt.endswith("\n") else f"{pre_human_txt}\n")
-                    eff_out.flush()
+                    _safe_write_cli_stream(
+                        eff_out,
+                        pre_human_txt if pre_human_txt.endswith("\n") else f"{pre_human_txt}\n",
+                    )
 
             acquired_lock, daemon_rc = session.run_deferred_daemon(on_ready=_emit_daemon_ready)
             post_close_rc = daemon_rc
@@ -954,8 +1170,7 @@ def main(
                     if flags.json_output:
                         _write_json_outcome(eff_out, outcome)
                     else:
-                        eff_out.write("Daemon is already running.\n")
-                        eff_out.flush()
+                        _safe_write_cli_stream(eff_out, "Daemon is already running.\n")
                 else:
                     fail_rc = daemon_rc if daemon_rc != 0 else 1
                     post_close_rc = fail_rc
@@ -976,8 +1191,7 @@ def main(
                     if flags.json_output:
                         _write_json_outcome(eff_out, outcome)
                     else:
-                        eff_err.write(f"Error [{boot_err.code.value}]: {boot_err.message}\n")
-                        eff_err.flush()
+                        _safe_write_cli_stream(eff_err, f"Error [{boot_err.code.value}]: {boot_err.message}\n")
         else:
             buf_out = io.StringIO()
             buf_err = io.StringIO()
@@ -1038,14 +1252,8 @@ def main(
             if flags.json_output:
                 _write_json_outcome(eff_out, outcome)
             else:
-                out_str = buf_out.getvalue()
-                err_str = buf_err.getvalue()
-                if out_str:
-                    eff_out.write(out_str)
-                    eff_out.flush()
-                if err_str:
-                    eff_err.write(err_str)
-                    eff_err.flush()
+                _safe_write_cli_stream(eff_out, buf_out.getvalue())
+                _safe_write_cli_stream(eff_err, buf_err.getvalue())
     except KeyboardInterrupt:
         exit_code = 130
         cancel_err = ErrorDetail(
@@ -1057,8 +1265,7 @@ def main(
         if (flags.json_output or json_mode_requested) and not emitted_ready:
             _write_json_outcome(eff_out, outcome)
         else:
-            eff_err.write("Interrupted.\n")
-            eff_err.flush()
+            _safe_write_cli_stream(eff_err, "Interrupted.\n")
     except Exception as exc:
         err_det = (
             exc.detail
@@ -1070,10 +1277,10 @@ def main(
         if (flags.json_output or json_mode_requested) and not emitted_ready:
             _write_json_outcome(eff_out, outcome)
         else:
-            eff_err.write(f"Error [{err_det.code.value}]: {err_det.message}\n")
+            exc_msg = f"Error [{err_det.code.value}]: {err_det.message}\n"
             if err_det.remediation:
-                eff_err.write(f"Hint: {err_det.remediation}\n")
-            eff_err.flush()
+                exc_msg += f"Hint: {err_det.remediation}\n"
+            _safe_write_cli_stream(eff_err, exc_msg)
     finally:
         if session is not None and not session_closed:
             try:
@@ -1165,25 +1372,40 @@ def main(
             if flight_router is not None:
                 flight_router.close()
         if show_profile_stderr:
-            eff_err.write(render_profiler_tree(snap, include_mem=eff_profile_mem) + "\n")
-            eff_err.flush()
+            _safe_write_cli_stream(eff_err, render_profiler_tree(snap, include_mem=eff_profile_mem) + "\n")
 
-    offline_cli_requested = bool(route.normalized_input.get("offline")) or any(
-        tok == "--offline"
-        or (tok.lower().startswith("--offline=") and tok.split("=", 1)[1].strip().lower() in {"1", "true", "yes", "on"})
-        for tok in argv_tup[:dd_stop]
+    scanned_offline: Optional[bool] = None
+    for tok in argv_tup[:dd_stop]:
+        tok_low = tok.lower()
+        if tok_low == "--offline":
+            scanned_offline = True
+        elif tok_low == "--no-offline":
+            scanned_offline = False
+        elif tok_low.startswith("--offline="):
+            raw_ov = tok.split("=", 1)[1].strip().lower()
+            if raw_ov in {"1", "true", "yes", "on"}:
+                scanned_offline = True
+            elif raw_ov in {"0", "false", "no", "off"}:
+                scanned_offline = False
+    offline_cli_requested = (
+        bool(route.normalized_input["offline"])
+        if "offline" in route.normalized_input
+        else bool(scanned_offline)
     )
-    _maybe_emit_update_notice(
-        host_dir,
-        yscb_root,
-        env_map,
-        eff_err,
-        suppress=(
-            flags.json_output
-            or offline_cli_requested
-            or cancel_token.is_cancelled
-            or exit_code == 130
-            or emitted_ready
-        ),
-    )
+    try:
+        _maybe_emit_update_notice(
+            host_dir,
+            yscb_root,
+            env_map,
+            eff_err,
+            suppress=(
+                flags.json_output
+                or offline_cli_requested
+                or cancel_token.is_cancelled
+                or exit_code == 130
+                or emitted_ready
+            ),
+        )
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass
     return exit_code

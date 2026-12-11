@@ -1,4 +1,7 @@
-"""Zero-import static CLI command-tree router, DN-13 group default resolver, and orthogonal Option.group parser."""
+"""職責邊界：負責零匯入靜態命令樹建構、全域保留旗標上下文感知提取、群組預設任務解析、正交/互斥選項群組檢查與模糊拼寫建議。
+信任等級：所有CLI字串Token視為不可信輸入，強制執行純量型別轉換、64位元整數範圍邊界、有限浮點數與未知旗標攔截。
+並發與I/O：全模組為純記憶體確定性解析器，零檔案或網路I/O；同次呼叫內命令樹節點局部組裝後即唯讀查表。
+"""
 
 from __future__ import annotations
 
@@ -43,6 +46,7 @@ _NUMERIC_POSITIONAL_TYPES: Final[frozenset[str]] = frozenset(
 
 
 def _next_positional_accepts_negative_number(task_entry: IndexedTaskEntry, filled_count: int) -> bool:
+    """入IndexedTaskEntry與已填位置參數數 -> 判定下一個待填位置槽是否接受int/float/json負數值字面量（無I/O） -> 回bool。"""
     if not task_entry.args:
         return False
     if filled_count < len(task_entry.args):
@@ -54,7 +58,31 @@ def _next_positional_accepts_negative_number(task_entry: IndexedTaskEntry, fille
     return target_arg.type_name in _NUMERIC_POSITIONAL_TYPES
 
 
+def _assert_valid_utf8_cli_token(tok: str, label: str = "CLI argument") -> None:
+    """入單一CLI字串Token與標籤 -> 驗證字串不含孤立代理碼位且可嚴格編碼為UTF-8（無I/O） -> 合法回None，否則拋CODEC_VALIDATION_FAILED。"""
+    try:
+        tok.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise YscbError(
+            ErrorCode.CODEC_VALIDATION_FAILED,
+            f"{label} contains invalid non-UTF-8 byte sequence.",
+        ) from exc
+
+
+def _coerce_cli_argv_tokens(argv: Sequence[str]) -> tuple[str, ...]:
+    """入原始argv序列 -> 先驗證非字串容器且全數元素為純str，再逐一檢查合法UTF-8編碼（無I/O） -> 回字串元組，孤立代理拋CODEC_VALIDATION_FAILED。"""
+    if isinstance(argv, (str, bytes, bytearray)):
+        raise ValueError("argv must be a non-string Sequence[str]")
+    items = tuple(argv)
+    for elem in items:
+        if type(elem) is not str:
+            raise ValueError(f"argv elements must be pure str, got {type(elem).__name__}")
+        _assert_valid_utf8_cli_token(elem)
+    return require_typed_tuple(items, str, "argv")
+
+
 def _clone_default_value(val: JsonValue) -> JsonValue:
+    """入預設JsonValue -> 遞迴深拷貝list與dict容器避免跨次解析共享可變預設值（無I/O） -> 回獨立JsonValue副本。"""
     if isinstance(val, list):
         return [_clone_default_value(item) for item in val]
     if isinstance(val, Mapping):
@@ -63,15 +91,37 @@ def _clone_default_value(val: JsonValue) -> JsonValue:
 
 
 class CliRouteKind(Enum):
-    """Static resolution outcome kind for a CLI argv sequence."""
+    """CLI靜態路由解析結果種類枚舉：區分HELP說明輸出與INVOKE任務執行。"""
 
     HELP = "help"
     TASK = "task"
 
 
+class _ContextualRemainingTuple(tuple[str, ...]):
+    """攜帶原始Token序列與初次全域旗標快照之tuple子類別；供雙階段命令樹感知重解析無損還原上下文。"""
+    raw_tokens: tuple[str, ...]
+    orig_flags: Optional[GlobalCliFlags]
+    missing_val_pair: Optional[tuple[str, str]]
+
+    def __new__(
+        cls,
+        items: Sequence[str],
+        raw_tokens: tuple[str, ...],
+        orig_flags: Optional[GlobalCliFlags] = None,
+        missing_val_pair: Optional[tuple[str, str]] = None,
+    ) -> _ContextualRemainingTuple:
+        """入剩餘字串序列、原始Token元組、原旗標與缺值旗標對 -> 驗型別建構不可變元組並附掛解析上下文屬性 -> 回實例。"""
+        validated = require_typed_tuple(items, str, "remaining_args")
+        inst = super().__new__(cls, validated)
+        inst.raw_tokens = raw_tokens
+        inst.orig_flags = orig_flags
+        inst.missing_val_pair = missing_val_pair
+        return inst
+
+
 @dataclass(frozen=True, slots=True)
 class GlobalCliFlags:
-    """Extracted global flags alongside remaining command/task tokens."""
+    """全域保留CLI旗標解析結果不可變容器（frozen/slots）；含help/json/cold/approve/profile與剩餘參數。"""
 
     help_requested: bool = False
     json_output: bool = False
@@ -82,6 +132,7 @@ class GlobalCliFlags:
     profile_mem: bool = False
 
     def __post_init__(self) -> None:
+        """入self -> 驗全數布林旗標、非空approve權杖與純字串remaining_args元組（保留上下文子類別） -> 回None或拋錯。"""
         require_pure_bool(self.help_requested, "help_requested")
         require_pure_bool(self.json_output, "json_output")
         require_pure_bool(self.force_cold, "force_cold")
@@ -89,12 +140,21 @@ class GlobalCliFlags:
         require_pure_bool(self.profile_mem, "profile_mem")
         if self.approve_token is not None:
             require_pure_str(self.approve_token, "approve_token", non_empty=True)
-        object.__setattr__(self, "remaining_args", require_typed_tuple(self.remaining_args, str, "remaining_args"))
+        if isinstance(self.remaining_args, _ContextualRemainingTuple):
+            bound_rem = _ContextualRemainingTuple(
+                self.remaining_args,
+                self.remaining_args.raw_tokens,
+                self.remaining_args.orig_flags if self.remaining_args.orig_flags is not None else self,
+                self.remaining_args.missing_val_pair,
+            )
+            object.__setattr__(self, "remaining_args", bound_rem)
+        else:
+            object.__setattr__(self, "remaining_args", require_typed_tuple(self.remaining_args, str, "remaining_args"))
 
 
 @dataclass(slots=True)
 class CliCommandNode:
-    """Node in the static zero-import CLI routing tree."""
+    """靜態CLI命令樹節點；維護標準路徑、摘要、別名映射、所屬模組、群組預設任務與子節點字典。"""
 
     canonical_path: tuple[str, ...]
     summary: str = ""
@@ -107,7 +167,7 @@ class CliCommandNode:
 
 @dataclass(frozen=True, slots=True)
 class CliRouteResolution:
-    """Resolved CLI route (either a Help target node or a validated Task + normalized DTO dict)."""
+    """CLI路由最終解析結果不可變容器（frozen/slots）；封裝路由種類、命中節點、目標任務與正規化輸入字典。"""
 
     kind: CliRouteKind
     node: CliCommandNode
@@ -115,9 +175,14 @@ class CliRouteResolution:
     normalized_input: JsonObject = field(default_factory=dict)
 
 
-def extract_global_flags(argv: Sequence[str]) -> GlobalCliFlags:
-    """Extract global reserved flags (--help/-h, --json, --cold, --approve, --profile, --profile-mem) before '--'."""
-    tokens = require_typed_tuple(argv, str, "argv")
+def extract_global_flags(
+    argv: Sequence[str],
+    indices: Sequence[ModuleTasksIndex] = (),
+) -> GlobalCliFlags:
+    """入原始argv與選配索引序列 -> 預提取全域保留旗標並保留原始序列上下文供後續命令樹精確校正 -> 回GlobalCliFlags或拋錯。"""
+    tokens = _coerce_cli_argv_tokens(argv)
+    if indices:
+        return extract_contextual_global_flags(tokens, indices)
     help_req = False
     json_out = False
     cold = False
@@ -128,6 +193,7 @@ def extract_global_flags(argv: Sequence[str]) -> GlobalCliFlags:
     idx = 0
     after_double_dash = False
 
+    # Why: 僅於遇到首個旗標或雙橫線前沿命令樹下鑽，確保任務層級位置參數與負數值不會被誤當子命令匹配。
     while idx < len(tokens):
         tok = tokens[idx]
         if after_double_dash:
@@ -180,13 +246,14 @@ def extract_global_flags(argv: Sequence[str]) -> GlobalCliFlags:
         json_output=json_out,
         force_cold=cold,
         approve_token=approve_tok,
-        remaining_args=tuple(rem),
+        remaining_args=_ContextualRemainingTuple(rem, tokens),
         profile=profile_req,
         profile_mem=profile_mem_req,
     )
 
 
 def _prune_inactive_node_aliases(node: CliCommandNode) -> None:
+    """入CliCommandNode -> 遞迴剔除已被同名正式子命令或高優先模組覆蓋之失效別名（無I/O） -> 回None。"""
     for seg_name, child in node.children.items():
         child.aliases = tuple(
             al for al in child.aliases if al not in node.children and node.alias_to_child.get(al) == seg_name
@@ -195,7 +262,7 @@ def _prune_inactive_node_aliases(node: CliCommandNode) -> None:
 
 
 def build_cli_command_tree(indices: Sequence[ModuleTasksIndex]) -> CliCommandNode:
-    """Construct the complete root command tree from static ModuleTasksIndex records."""
+    """入ModuleTasksIndex序列 -> 以core優先與模組字典序建構完整命令樹、掛載別名與群組預設任務並清理失效別名 -> 回根CliCommandNode。"""
     root = CliCommandNode(canonical_path=(), summary="YS-Codebase 2.0 Microkernel CLI")
     ordered_indices = sorted(indices, key=lambda idx_item: (0 if idx_item.module_id.value == "core" else 1, idx_item.module_id.value))
     reserved_root_tokens: set[str] = {"init", "self-update"}
@@ -242,13 +309,24 @@ def build_cli_command_tree(indices: Sequence[ModuleTasksIndex]) -> CliCommandNod
                     if not mod_idx.description and task_entry.summary:
                         mount_root.summary = task_entry.summary
                 continue
-            cur = mount_root
-            full_prefix = list(cur.canonical_path)
+            probe = mount_root
             aborted_path = False
-            for seg_idx, seg in enumerate(task_entry.command_path):
-                if cur is root and not is_core and seg in reserved_root_tokens:
+            for seg in task_entry.command_path:
+                if probe is root and not is_core and seg in reserved_root_tokens:
                     aborted_path = True
                     break
+                existing_child = probe.children.get(seg)
+                if existing_child is None:
+                    break
+                if existing_child.owner_module is not None and existing_child.owner_module != mod_idx.module_id and not is_core:
+                    aborted_path = True
+                    break
+                probe = existing_child
+            if aborted_path:
+                continue
+            cur = mount_root
+            full_prefix = list(cur.canonical_path)
+            for seg_idx, seg in enumerate(task_entry.command_path):
                 full_prefix.append(seg)
                 is_leaf = seg_idx == len(task_entry.command_path) - 1
                 child = cur.children.get(seg)
@@ -261,13 +339,10 @@ def build_cli_command_tree(indices: Sequence[ModuleTasksIndex]) -> CliCommandNod
                     )
                     cur.children[seg] = child
                     cur.alias_to_child.pop(seg, None)
-                elif child.owner_module is not None and child.owner_module != mod_idx.module_id and not is_core:
-                    aborted_path = True
-                    break
                 elif is_leaf:
                     child.summary = task_entry.summary or child.summary
                     child.aliases = task_entry.aliases
-                if is_leaf and not aborted_path:
+                if is_leaf:
                     child.default_task = task_entry
                     for al in task_entry.aliases:
                         if cur is root and not is_core and al in reserved_root_tokens:
@@ -283,14 +358,11 @@ def build_cli_command_tree(indices: Sequence[ModuleTasksIndex]) -> CliCommandNod
     return root
 
 
-def _suggest_closest_command(unknown: str, node: CliCommandNode) -> Optional[str]:
+def _raise_unknown_command_error(unknown: str, node: CliCommandNode) -> NoReturn:
+    """入未知命令Token與當前節點 -> 查找編輯距離最相近子命令或別名並拋出CODEC_VALIDATION_FAILED -> 必定拋YscbError。"""
     candidates = sorted(set(node.children.keys()) | set(node.alias_to_child.keys()))
     matches = difflib.get_close_matches(unknown, candidates, n=1, cutoff=0.55)
-    return matches[0] if matches else None
-
-
-def _raise_unknown_command_error(unknown: str, node: CliCommandNode) -> NoReturn:
-    suggestion = _suggest_closest_command(unknown, node)
+    suggestion = matches[0] if matches else None
     ctx_path = " ".join(("yscb", *node.canonical_path))
     hint = f" Did you mean '{suggestion}'?" if suggestion is not None else ""
     remed = f"Run '{ctx_path} --help' to list available commands."
@@ -304,6 +376,7 @@ def _raise_unknown_command_error(unknown: str, node: CliCommandNode) -> NoReturn
 
 
 def _validate_bool_choice(val: bool, choices: Optional[tuple[str, ...]], label: str) -> None:
+    """入布林值、選配Literal候選元組與標籤 -> 核對目標布林值是否落於宣告允許之真假集合內 -> 合法回None，違規拋錯。"""
     if choices is None:
         return
     allowed: set[bool] = set()
@@ -327,6 +400,7 @@ def _coerce_scalar_value(
     choices: Optional[tuple[str, ...]],
     label: str,
 ) -> JsonValue:
+    """入原始字串、目標型別名、候選元組與標籤 -> 嚴格轉換bool/int64/有限float/json/str並核對枚舉候選 -> 回JsonValue或拋錯。"""
     if type_name == "bool":
         low = raw_val.strip().lower()
         if low in _TRUE_LITERALS:
@@ -407,15 +481,69 @@ def _coerce_scalar_value(
 _GLOBAL_RESERVED_FLAGS: Final[frozenset[str]] = frozenset(
     {"-h", "--help", "--json", "--cold", "--approve", "--host-dir", "--profile", "--profile-mem"}
 )
+_LONG_RESERVED_NON_VALUE_FLAGS: Final[frozenset[str]] = frozenset(
+    {"--help", "--cold", "--approve", "--host-dir", "--profile", "--profile-mem"}
+)
+
+
+def _is_trailing_global_flag_tail(tokens: Sequence[str], start_idx: int) -> bool:
+    """入Token序列與起始索引 -> 判定剩餘尾端是否全數由合法全域保留旗標組成以免誤當選項值吞入 -> 回bool。"""
+    if start_idx >= len(tokens) or "--" in tokens[start_idx:]:
+        return False
+    dd_end = len(tokens)
+    if tokens[start_idx] == "--json" and "--json" in tokens[start_idx + 1 : dd_end]:
+        return False
+    pos = start_idx
+    while pos < dd_end:
+        tok = tokens[pos]
+        if tok in ("--json", "--cold", "--profile", "--profile-mem", "-h", "--help") or tok.startswith(
+            ("--approve=", "--host-dir=")
+        ):
+            pos += 1
+            continue
+        if tok in ("--approve", "--host-dir") and pos + 1 < dd_end:
+            pos += 2
+            continue
+        return False
+    return True
 
 
 def _is_non_value_flag_token(
     next_tok: str,
     task_entry: Optional[IndexedTaskEntry],
     opt_spec: Optional[CliOptionSpec] = None,
+    *,
+    trailing_global_tail: bool = False,
 ) -> bool:
+    """入下一Token、目標任務、當前選項與尾端全域旗標提示 -> 判定該Token是否屬獨立旗標而非前一選項之參數值 -> 回bool。"""
     if next_tok == "--":
         return True
+    explicit_choice_match = (
+        opt_spec is not None
+        and opt_spec.choices is not None
+        and next_tok in opt_spec.choices
+    )
+    if not explicit_choice_match:
+        if (
+            next_tok in _LONG_RESERVED_NON_VALUE_FLAGS
+            or (next_tok in ("-h", "--json") and trailing_global_tail)
+            or next_tok.startswith("--approve=")
+        ):
+            return True
+        if task_entry is not None:
+            if next_tok.startswith("--") and len(next_tok) > 2:
+                body_pre = next_tok[2:]
+                cand_pre = body_pre.split("=", 1)[0]
+                has_eq_pre = "=" in body_pre
+                for decl_opt in task_entry.options:
+                    if decl_opt.long_name == cand_pre:
+                        return True
+                    if not has_eq_pre and decl_opt.type_name == "bool" and cand_pre == f"no-{decl_opt.long_name}":
+                        return True
+            elif next_tok.startswith("-") and not next_tok.startswith("--") and len(next_tok) > 1:
+                cand_s = next_tok[1:].split("=", 1)[0]
+                if any(decl_opt.short == cand_s for decl_opt in task_entry.options if decl_opt.short is not None):
+                    return True
     allows_arbitrary_str = (
         opt_spec is not None
         and opt_spec.type_name in ("str", "list[str]")
@@ -465,6 +593,7 @@ def _bind_parsed_option(
     multi_accum: dict[str, list[JsonValue]],
     group_hits: dict[str, dict[str, str]],
 ) -> int:
+    """入選項規格、Token序列、當前索引與累加器 -> 解析單值或多值選項、檢查重複與群組互斥並寫入結果表 -> 回推進後索引int。"""
     if opt_spec.group is not None:
         hits = group_hits.setdefault(opt_spec.group, {})
         hits.setdefault(opt_spec.field, group_label)
@@ -485,9 +614,14 @@ def _bind_parsed_option(
         next_idx = idx + 1
     else:
         if idx + 1 >= len(tokens) or _is_non_value_flag_token(tokens[idx + 1], task_entry, opt_spec):
+            hint_suffix = (
+                f" (use '{error_label}=--approve' to pass literal '--approve')"
+                if idx + 1 < len(tokens) and tokens[idx + 1] == "--approve" and error_label.startswith("--")
+                else ""
+            )
             raise YscbError(
                 ErrorCode.CODEC_VALIDATION_FAILED,
-                f"Option '{error_label}' requires a value.",
+                f"Option '{error_label}' requires a value.{hint_suffix}",
             )
         raw_v = tokens[idx + 1]
         next_idx = idx + 2
@@ -504,6 +638,7 @@ def _bind_parsed_option(
 
 
 def _parse_task_tokens(task_entry: IndexedTaskEntry, tokens: Sequence[str]) -> JsonObject:
+    """入IndexedTaskEntry與尾端Token序列 -> 解析長短選項、正交互斥群組、雙橫線分隔與位置參數並補齊預設值 -> 回正規化JsonObject。"""
     by_long: dict[str, CliOptionSpec] = {opt.long_name: opt for opt in task_entry.options}
     by_short: dict[str, CliOptionSpec] = {
         opt.short: opt for opt in task_entry.options if opt.short is not None
@@ -525,7 +660,7 @@ def _parse_task_tokens(task_entry: IndexedTaskEntry, tokens: Sequence[str]) -> J
             after_dd = True
             idx += 1
             continue
-        if tok in ("-y", "--yes") and "yes" not in by_long and "y" not in by_short:
+        if tok in ("-y", "--yes"):
             raise YscbError(
                 ErrorCode.CODEC_VALIDATION_FAILED,
                 f"Static '{tok}' bypass flag is forbidden on '{task_entry.task_id}'; use --approve=<token> when gated.",
@@ -682,6 +817,7 @@ def _parse_task_tokens(task_entry: IndexedTaskEntry, tokens: Sequence[str]) -> J
 
 
 def _lookup_value_taking_option(tok: str, task_entry: Optional[IndexedTaskEntry]) -> Optional[CliOptionSpec]:
+    """入旗標Token與選配任務項 -> 查詢該旗標於目標任務中是否為需消耗下一個Token作為值之選項（無I/O） -> 回CliOptionSpec或None。"""
     if (
         task_entry is None
         or not tok.startswith("-")
@@ -708,10 +844,12 @@ def _lookup_value_taking_option(tok: str, task_entry: Optional[IndexedTaskEntry]
 def extract_contextual_global_flags(
     argv: Sequence[str],
     indices: Sequence[ModuleTasksIndex],
+    *,
+    prebuilt_root: Optional[CliCommandNode] = None,
 ) -> GlobalCliFlags:
-    """Extract global flags while preserving option values of matched task options."""
-    tokens = require_typed_tuple(argv, str, "argv")
-    root = build_cli_command_tree(indices)
+    """入argv、索引序列與選配預建命令樹 -> 結合命令樹與任務選項規格精確剝離全域旗標而不誤吞業務參數值 -> 回GlobalCliFlags。"""
+    tokens = _coerce_cli_argv_tokens(argv)
+    root = prebuilt_root if prebuilt_root is not None else build_cli_command_tree(indices)
     cur = root
     in_cmd_prefix = True
     after_double_dash = False
@@ -722,6 +860,7 @@ def extract_contextual_global_flags(
     profile_mem_req = False
     approve_tok: Optional[str] = None
     rem: list[str] = []
+    missing_val_pair: Optional[tuple[str, str]] = None
     idx = 0
 
     while idx < len(tokens):
@@ -739,13 +878,23 @@ def extract_contextual_global_flags(
         matched_val_opt = _lookup_value_taking_option(tok, cur.default_task) if not in_cmd_prefix else None
         if matched_val_opt is not None:
             rem.append(tok)
-            if idx + 1 < len(tokens) and not _is_non_value_flag_token(
-                tokens[idx + 1], cur.default_task, matched_val_opt
-            ):
-                rem.append(tokens[idx + 1])
-                idx += 2
-            else:
-                idx += 1
+            if idx + 1 < len(tokens):
+                nxt_t = tokens[idx + 1]
+                if not _is_non_value_flag_token(
+                    nxt_t,
+                    cur.default_task,
+                    matched_val_opt,
+                    trailing_global_tail=_is_trailing_global_flag_tail(tokens, idx + 1),
+                ):
+                    rem.append(nxt_t)
+                    idx += 2
+                    continue
+                if missing_val_pair is None and (
+                    nxt_t in ("-h", "--help", "--json", "--cold", "--profile", "--profile-mem", "--approve")
+                    or nxt_t.startswith("--approve=")
+                ):
+                    missing_val_pair = (tok, nxt_t)
+            idx += 1
             continue
         if tok in ("-h", "--help"):
             help_req = True
@@ -800,7 +949,7 @@ def extract_contextual_global_flags(
         json_output=json_out,
         force_cold=cold,
         approve_token=approve_tok,
-        remaining_args=tuple(rem),
+        remaining_args=_ContextualRemainingTuple(rem, tokens, missing_val_pair=missing_val_pair),
         profile=profile_req,
         profile_mem=profile_mem_req,
     )
@@ -810,9 +959,51 @@ def resolve_cli_invocation(
     flags: GlobalCliFlags,
     indices: Sequence[ModuleTasksIndex],
 ) -> CliRouteResolution:
-    """Resolve CLI tokens against the static command tree with DN-13 group default & fuzzy suggestions."""
-    root = build_cli_command_tree(indices)
-    tokens = flags.remaining_args
+    """入GlobalCliFlags與ModuleTasksIndex序列 -> 建構命令樹並委派解析路由、群組預設任務或說明請求 -> 回CliRouteResolution。"""
+    return resolve_cli_invocation_with_tree(flags, build_cli_command_tree(indices))
+
+
+def resolve_cli_invocation_with_tree(
+    flags: GlobalCliFlags,
+    root: CliCommandNode,
+) -> CliRouteResolution:
+    """入GlobalCliFlags與預建根節點 -> 沿命令樹下鑽匹配子命令、處理--help與群組預設回退並驗證任務參數 -> 回CliRouteResolution或拋錯。"""
+    rem_obj = flags.remaining_args
+    # Why: 先做無樹全域旗標快篩再於已知命令樹下重解析，避免將子命令同名選項參數（如 --message --json）誤判為全域旗標。
+    if isinstance(rem_obj, _ContextualRemainingTuple) and rem_obj.orig_flags is not None:
+        orig_flags = rem_obj.orig_flags
+        raw_argv = rem_obj.raw_tokens
+        ctx_flags = extract_contextual_global_flags(raw_argv, (), prebuilt_root=root)
+        if orig_flags is flags:
+            eff_flags = ctx_flags
+        else:
+            eff_flags = GlobalCliFlags(
+                help_requested=(
+                    flags.help_requested if flags.help_requested != orig_flags.help_requested else ctx_flags.help_requested
+                ),
+                json_output=(
+                    flags.json_output if flags.json_output != orig_flags.json_output else ctx_flags.json_output
+                ),
+                force_cold=(
+                    flags.force_cold if flags.force_cold != orig_flags.force_cold else ctx_flags.force_cold
+                ),
+                approve_token=(
+                    flags.approve_token if flags.approve_token != orig_flags.approve_token else ctx_flags.approve_token
+                ),
+                remaining_args=ctx_flags.remaining_args,
+                profile=(flags.profile if flags.profile != orig_flags.profile else ctx_flags.profile),
+                profile_mem=(
+                    flags.profile_mem if flags.profile_mem != orig_flags.profile_mem else ctx_flags.profile_mem
+                ),
+            )
+    else:
+        eff_flags = flags
+    if eff_flags.approve_token is not None:
+        _assert_valid_utf8_cli_token(eff_flags.approve_token, "Flag '--approve'")
+    raw_seq = eff_flags.remaining_args.raw_tokens if isinstance(eff_flags.remaining_args, _ContextualRemainingTuple) else eff_flags.remaining_args
+    for raw_t in raw_seq:
+        _assert_valid_utf8_cli_token(raw_t)
+    tokens = eff_flags.remaining_args
     cur = root
     idx = 0
 
@@ -828,7 +1019,7 @@ def resolve_cli_invocation(
         break
 
     tail_tokens = tokens[idx:]
-    if flags.help_requested:
+    if eff_flags.help_requested:
         if (
             tail_tokens
             and not tail_tokens[0].startswith("-")
@@ -849,10 +1040,18 @@ def resolve_cli_invocation(
             first_tail = tail_tokens[0]
             if not first_tail.startswith("-"):
                 _raise_unknown_command_error(first_tail, cur)
+            grp_name = " ".join(("yscb", *cur.canonical_path))
+            help_cmd = f"yscb {' '.join(cur.canonical_path)} --help".replace("  ", " ")
+            if first_tail == "--host-dir" or first_tail.startswith("--host-dir="):
+                raise YscbError(
+                    ErrorCode.CODEC_VALIDATION_FAILED,
+                    f"Option '--host-dir' is handled by launcher 'yscb.py' and cannot be passed as an argument token to '{grp_name}'.",
+                    remediation="Pass host_dir=HostPath(...) directly when calling core.surface.cli.main().",
+                )
             raise YscbError(
                 ErrorCode.CODEC_VALIDATION_FAILED,
-                f"Command group '{' '.join(('yscb', *cur.canonical_path))}' requires a subcommand.",
-                remediation=f"Run 'yscb {' '.join(cur.canonical_path)} --help' to inspect subcommands.",
+                f"Unknown option '{first_tail}' for command group '{grp_name}'; a subcommand is required.",
+                remediation=f"Run '{help_cmd}' to inspect subcommands and global options.",
             )
         if tail_tokens and not tail_tokens[0].startswith("-") and tail_tokens[0] != "--":
             if not cur.default_task.args:
@@ -861,6 +1060,18 @@ def resolve_cli_invocation(
     if cur.default_task is None:
         _raise_unknown_command_error(tokens[0], root)
 
+    eff_rem_obj = eff_flags.remaining_args
+    if isinstance(eff_rem_obj, _ContextualRemainingTuple) and eff_rem_obj.missing_val_pair is not None:
+        miss_opt, miss_by = eff_rem_obj.missing_val_pair
+        app_hint = (
+            f" (use '{miss_opt}=--approve' to pass literal '--approve')"
+            if (miss_by == "--approve" or miss_by.startswith("--approve=")) and miss_opt.startswith("--")
+            else ""
+        )
+        raise YscbError(
+            ErrorCode.CODEC_VALIDATION_FAILED,
+            f"Option '{miss_opt}' requires a value.{app_hint}",
+        )
     normalized_dto = _parse_task_tokens(cur.default_task, tail_tokens)
     return CliRouteResolution(
         kind=CliRouteKind.TASK,

@@ -74,3 +74,10 @@
    - Tier 1 重型依賴模組（如 `ast` / `knowledge-db`）在乾淨沙盒內的本地 wheel/env 快取透傳與 `--cold-network` 切換策略。
 3. **既有 `core_v2/tests/` 整合時機**：
    - `test_gate0.py` 規則抽入 `dev.checker` 的切分方式，以及既有分域測試套件（`foundation_fs` / `surface_sdk` / `runtime_daemon` / `rc_e2e`）與 `dev test core` 的接軌邊界。
+
+
+## Frozen Pre-M05 Contract Notes
+
+- **Status Alignment**: Core M00–M04 kernel contracts are implemented and verified; `core.dev` implementation remains scheduled for M05.
+- **`contributes/dev.json` Test/Check Extension Namespace**: `manifest.json` strictly enforces its closed 12-key top-level schema (`CONFIG_INVALID` on unknown keys); downstream test/check metadata for `core.dev` is contributed via `contributes/dev.json` (and project overrides in `config/dev/contribute.json`) once M05 activates `core.dev`.
+- **`TaskRef` Callback Boundary**: Cross-task callbacks in `core.dev` must pass serializable `TaskRef` (`ModuleId` + task name) identifiers rather than live Python callables so Tier-1 isolated worker boundaries remain strictly serializable.

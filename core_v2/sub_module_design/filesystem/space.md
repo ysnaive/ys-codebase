@@ -47,6 +47,9 @@
 3. **`compose` 純檔案集代數（零母空間二次過濾）**：
    $$\text{Files}(S) = \Big(\text{OwnEntries}(S) \;\cup\; \bigcup_{P \in \text{PosCompose}(S)} \text{Files}(P)\Big) \;\setminus\; \bigcup_{N \in \text{NegCompose}(S)} \text{Files}(N)$$
    母空間自身之 `include`/`exclude` **僅過濾母空間自身之 `entries`**，絕不對 `compose` 子空間結果二次過濾；展開 `presets` 與 `compose` 時執行 DFS 環路偵測，遇環立即拋出 `YscbError(ErrorCode.SPACE_CYCLE)`。
+4. **`SpaceRegistry.iter_files(pattern=...)` 鎖定 POSIX Glob 語意**：
+   - `pattern` 經反斜線正規化為 `/` 並去除頭尾 `/` 後，統一以 `compile_posix_glob_matcher` 編譯比對：`*` 僅匹配單一區段且**不跨越 `/`**，`**` 跨越零或多層路徑區段，且**跨平台（POSIX 與 Windows）一律區分大小寫**。
+   - 當正規化後之 `pattern` 不含 `/`（純檔名模式）時，同時比對完整 `rel_path` 與檔案基底名（basename）。
 
 ---
 
@@ -186,6 +189,10 @@ class SpaceRegistry:
 
     @staticmethod
     def build_stateless_readonly_matcher(vfs: KernelVfs, *, static_specs: Sequence[SpaceSpec]=(), dynamic_db_path: Optional[HostPath]=None, reserved_filter: Optional[Callable[[HostPath, str], bool]]=None) -> Callable[[HostPath], bool]:
+        ...
+
+    @staticmethod
+    def build_stateless_readonly_owner_matcher(vfs: KernelVfs, *, static_specs: Sequence[SpaceSpec]=(), dynamic_db_path: Optional[HostPath]=None, reserved_filter: Optional[Callable[[HostPath, str], bool]]=None) -> Callable[[HostPath, str], bool]:
         ...
 
 class SpaceScanner:

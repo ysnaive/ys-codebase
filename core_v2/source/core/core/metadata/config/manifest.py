@@ -1,4 +1,7 @@
-"""Strongly-typed immutable representation and validation for manifest.json 2.0."""
+"""職責：manifest.json 2.0 模型、PEP 503/440 驗證與表面註冊；不涉讀檔或安裝。
+信任：parse_manifest_dict 強制 12 鍵白名單與路徑/旗標攔截。
+並發與 I/O：零 I/O；模型凍結，_CompiledModuleSurfaceRegistry 以 Lock 護 WeakKeyDictionary。
+"""
 
 from __future__ import annotations
 
@@ -24,7 +27,7 @@ from core.foundation.primitives import (
     validate_relative_segment,
 )
 
-CFG_RESERVED_NON_MODULE_IDS: Final[frozenset[str]] = frozenset({"locks", "wheels", "daemon", "project"})
+CFG_RESERVED_NON_MODULE_IDS: Final[frozenset[str]] = frozenset({"locks", "wheels", "daemon", "logs", "project"})
 _CFG_MANIFEST_ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
     {
         "schema_version",
@@ -55,6 +58,7 @@ _CFG_PEP440_CLAUSE_RE: Final[re.Pattern[str]] = re.compile(
 
 
 def cfg_assert_not_reserved_module_id(mod_id: ModuleId, label: str) -> None:
+    """入 mod_id, label -> 驗非 CFG_RESERVED_NON_MODULE_IDS(無I/O) -> 回 None，撞名拋 CONFIG_INVALID。"""
     if mod_id.value in CFG_RESERVED_NON_MODULE_IDS:
         raise YscbError(
             ErrorCode.CONFIG_INVALID,
@@ -63,6 +67,7 @@ def cfg_assert_not_reserved_module_id(mod_id: ModuleId, label: str) -> None:
 
 
 def _cfg_has_control_chars(text: str) -> bool:
+    """入 text: str -> 掃描是否含 <0x20 或 0x7F 控制字元(無鎖無I/O) -> 命中回 True，否則回 False。"""
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
 
 
@@ -73,6 +78,7 @@ def _cfg_validate_pure_str(
     non_empty: bool = False,
     forbid_control: bool = False,
 ) -> str:
+    """入 val, label, 旗標 -> require_pure_str 驗純 str 並禁空/控制字元(無I/O) -> 回 str 或拋 CONFIG_INVALID。"""
     try:
         checked = require_pure_str(val, label, non_empty=non_empty)
     except ValueError as exc:
@@ -86,6 +92,7 @@ def _cfg_validate_pure_str(
 
 
 def _cfg_validate_entry_rel_path(raw_entry: object) -> str:
+    """入 raw_entry -> 禁控制字元/斜線異常並驗相對段(無I/O) -> 回 POSIX str 或拋 CONFIG_INVALID。"""
     entry = _cfg_validate_pure_str(
         raw_entry,
         "ModuleManifest.entry",
@@ -112,6 +119,7 @@ def _cfg_validate_entry_rel_path(raw_entry: object) -> str:
 
 
 def _cfg_validate_venv_group(raw_group: Optional[str]) -> Optional[str]:
+    """入 raw_group -> 修剪驗單段識別字且禁 mod_ 前綴(無I/O) -> 回 str|None 或拋 CONFIG_INVALID。"""
     if raw_group is None:
         return None
     group = _cfg_validate_pure_str(
@@ -123,11 +131,12 @@ def _cfg_validate_venv_group(raw_group: Optional[str]) -> Optional[str]:
     if (
         not is_valid_relative_segment(group)
         or _CFG_VENV_GROUP_RE.fullmatch(group) is None
-        or group.startswith("mod_")
+        # Why: mod_<id> 保留給單模組獨立槽位，不分大小寫禁共享群組撞名（防 Windows/macOS 衝突）。
+        or group.lower().startswith("mod_")
     ):
         raise YscbError(
             ErrorCode.CONFIG_INVALID,
-            f"Invalid ModuleManifest.venv_group (must be safe identifier not starting with 'mod_'): {raw_group!r}",
+            f"Invalid ModuleManifest.venv_group (must be safe identifier not starting with 'mod_' case-insensitively): {raw_group!r}",
         )
     return group
 
@@ -135,6 +144,7 @@ def _cfg_validate_venv_group(raw_group: Optional[str]) -> Optional[str]:
 def _cfg_freeze_dependencies(
     raw: object,
 ) -> Mapping[ModuleId, VersionConstraint]:
+    """入 raw -> 驗 Mapping[非保留ModuleId, VersionConstraint]（無I/O） -> 回 MappingProxyType 或拋錯。"""
     if not isinstance(raw, Mapping):
         raise YscbError(
             ErrorCode.CONFIG_INVALID,
@@ -160,6 +170,7 @@ def _cfg_freeze_dependencies(
 def _cfg_freeze_optional_dependencies(
     raw: object,
 ) -> Mapping[ModuleId, OptionalDependencySpec]:
+    """入 raw -> 驗 Mapping[非保留ModuleId, OptionalDependencySpec](無I/O) -> 回唯讀映射或拋 CONFIG_INVALID。"""
     if not isinstance(raw, Mapping):
         raise YscbError(
             ErrorCode.CONFIG_INVALID,
@@ -183,6 +194,7 @@ def _cfg_freeze_optional_dependencies(
 
 
 def _cfg_normalize_pep503_token(raw_token: str, *, label: str) -> str:
+    """入 raw_token, label -> 轉小寫摺疊 [-_.]+ 為 - 並驗 PEP 503(無I/O) -> 回 str 或拋 CONFIG_INVALID。"""
     collapsed = _CFG_PEP503_SEP_RE.sub("-", raw_token.strip()).lower()
     if not collapsed or _CFG_PEP503_NAME_RE.fullmatch(collapsed) is None:
         raise YscbError(
@@ -193,6 +205,7 @@ def _cfg_normalize_pep503_token(raw_token: str, *, label: str) -> str:
 
 
 def _cfg_normalize_pip_package_key(clean_pkg: str, raw_pkg: object) -> str:
+    """入 clean_pkg, raw_pkg -> 正規化名與排序 extras（無I/O） -> 回 PEP 503 鍵或拋錯。"""
     if "[" not in clean_pkg and "]" not in clean_pkg:
         return _cfg_normalize_pep503_token(clean_pkg, label="pip package name")
     if not clean_pkg.endswith("]") or clean_pkg.count("[") != 1 or clean_pkg.count("]") != 1:
@@ -223,7 +236,20 @@ def _cfg_normalize_pip_package_key(clean_pkg: str, raw_pkg: object) -> str:
     return f"{canon_base}[{','.join(norm_extras)}]" 
 
 
+_CFG_ARCHIVE_SPEC_SUFFIXES: Final[tuple[str, ...]] = (
+    ".whl",
+    ".zip",
+    ".tar.gz",
+    ".tgz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tar",
+)
+
+
+# Why: 禁 - 旗標與歸檔後綴，防由版本字串注入 pip 參數。
 def _cfg_validate_pip_version_spec(clean_spec: str, clean_pkg: str, raw_spec: object) -> None:
+    """入 clean_spec, clean_pkg -> 禁 - 旗標與歸檔後綴並驗 PEP 440(無I/O) -> 回 None 或拋 CONFIG_INVALID。"""
     if clean_spec.startswith("-"):
         raise YscbError(
             ErrorCode.CONFIG_INVALID,
@@ -238,6 +264,11 @@ def _cfg_validate_pip_version_spec(clean_spec: str, clean_pkg: str, raw_spec: ob
             f"Malformed comma clause in ModuleManifest.pip_dependencies[{clean_pkg!r}]: {raw_spec!r}",
         )
     for seg in parts:
+        if seg.lower().endswith(_CFG_ARCHIVE_SPEC_SUFFIXES):
+            raise YscbError(
+                ErrorCode.CONFIG_INVALID,
+                f"Archive filename syntax forbidden in ModuleManifest.pip_dependencies[{clean_pkg!r}]: {raw_spec!r}",
+            )
         compact = _CFG_PEP440_CLAUSE_OP_SPACE_RE.sub(r"\1", seg)
         if compact in ("*", "==*"):
             continue
@@ -249,6 +280,7 @@ def _cfg_validate_pip_version_spec(clean_spec: str, clean_pkg: str, raw_spec: ob
 
 
 def _cfg_freeze_pip_dependencies(raw: object) -> Mapping[str, str]:
+    """入 raw -> 正規化 PEP 503 鍵防碰撞並驗 PEP 440(無I/O) -> 回 MappingProxyType 或拋 CONFIG_INVALID。"""
     if not isinstance(raw, Mapping):
         raise YscbError(
             ErrorCode.CONFIG_INVALID,
@@ -282,7 +314,7 @@ def _cfg_freeze_pip_dependencies(raw: object) -> Mapping[str, str]:
 
 
 class ReleaseUrgency(Enum):
-    """Urgency classification for module release metadata."""
+    """發布緊急度封閉列舉(optional/recommended/critical)，實例不可變。"""
 
     OPTIONAL = "optional"
     RECOMMENDED = "recommended"
@@ -291,12 +323,13 @@ class ReleaseUrgency(Enum):
 
 @dataclass(frozen=True, slots=True)
 class OptionalDependencySpec:
-    """Optional peer module dependency specification and capability hint."""
+    """選配依賴凍結值物件(frozen/slots)；保證 version 為 VersionConstraint 且 hint 為純 str。"""
 
     version: VersionConstraint
     hint: str = ""
 
     def __post_init__(self) -> None:
+        """入 version, hint -> 驗 VersionConstraint 實例與純 str(無I/O) -> 回 None 或拋 CONFIG_INVALID。"""
         if not isinstance(self.version, VersionConstraint):
             raise YscbError(
                 ErrorCode.CONFIG_INVALID,
@@ -307,13 +340,14 @@ class OptionalDependencySpec:
 
 @dataclass(frozen=True, slots=True)
 class ReleaseMeta:
-    """Release note metadata attached to a module manifest."""
+    """發布附註凍結值物件(frozen/slots)；保證 release_type 非空無控制字元且 urgency 為列舉。"""
 
     release_type: str = "patch"
     urgency: ReleaseUrgency = ReleaseUrgency.RECOMMENDED
     summary: str = ""
 
     def __post_init__(self) -> None:
+        """入三欄位 -> 驗型別並寫回修剪後 release_type(無I/O) -> 回 None 或拋 CONFIG_INVALID。"""
         clean_type = _cfg_validate_pure_str(
             self.release_type,
             "ReleaseMeta.release_type",
@@ -331,7 +365,7 @@ class ReleaseMeta:
 
 @dataclass(frozen=True, slots=True)
 class ModuleManifest:
-    """Strongly-typed immutable representation of manifest.json 2.0."""
+    """manifest.json 2.0 凍結模型(frozen/slots)；保證 schema_version==2、id 非保留字且依賴唯讀。"""
 
     id: ModuleId
     version: SemVer4
@@ -347,6 +381,7 @@ class ModuleManifest:
     release: Optional[ReleaseMeta] = None
 
     def __post_init__(self) -> None:
+        """入 12 欄位 -> 驗型別、schema_version==2 並凍結依賴(無I/O) -> 違規拋 CONFIG_INVALID。"""
         if not isinstance(self.id, ModuleId):
             raise YscbError(
                 ErrorCode.CONFIG_INVALID,
@@ -399,6 +434,7 @@ class ModuleManifest:
 
     @property
     def is_tier1(self) -> bool:
+        """入 ModuleManifest -> 檢查唯讀 pip_dependencies 非空(無鎖無I/O) -> Tier 1 回 True，否則回 False。"""
         return bool(self.pip_dependencies)
 
 
@@ -408,6 +444,7 @@ def _cfg_validate_mapping_keys(
     *,
     label: str,
 ) -> None:
+    """入 raw, allowed, label -> 驗鍵全為純 str 且無未知鍵(無I/O) -> 回 None 或拋 CONFIG_INVALID。"""
     non_str = [repr(k) for k in raw.keys() if type(k) is not str]
     if non_str:
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Non-string keys {non_str} in {label}.")
@@ -417,6 +454,7 @@ def _cfg_validate_mapping_keys(
 
 
 def _cfg_parse_raw_dependencies(raw_deps: object, *, label: str) -> dict[ModuleId, VersionConstraint]:
+    """入 raw_deps, label -> 驗純 str 映射並解析 ModuleId/VersionConstraint(無I/O) -> 回 dict 或拋錯。"""
     if not isinstance(raw_deps, Mapping):
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid dependencies object in {label}: expected JSON object.")
     parsed: dict[ModuleId, VersionConstraint] = {}
@@ -437,6 +475,7 @@ def _cfg_parse_raw_dependencies(raw_deps: object, *, label: str) -> dict[ModuleI
 
 
 def _cfg_parse_raw_optional_specs(raw_opt: object, *, label: str) -> dict[ModuleId, OptionalDependencySpec]:
+    """入 raw_opt, label -> 驗白名單並解析 ModuleId/OptionalDependencySpec(無I/O) -> 回 dict 或拋錯。"""
     if not isinstance(raw_opt, Mapping):
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid 'optional' field in {label}: expected JSON object.")
     out: dict[ModuleId, OptionalDependencySpec] = {}
@@ -459,6 +498,7 @@ def _cfg_parse_raw_optional_specs(raw_opt: object, *, label: str) -> dict[Module
 
 
 def _cfg_parse_raw_pip_dependencies(raw_pip: object, *, label: str) -> dict[str, str]:
+    """入 raw_pip, label -> 驗純 str 映射並攔截重複鍵與 - 旗標(無I/O) -> 回 dict 或拋 CONFIG_INVALID。"""
     if not isinstance(raw_pip, Mapping):
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid 'pip_dependencies' in {label}: expected JSON object.")
     out: dict[str, str] = {}
@@ -468,17 +508,12 @@ def _cfg_parse_raw_pip_dependencies(raw_pip: object, *, label: str) -> dict[str,
         clean_pkg = pkg_k.strip()
         if clean_pkg in out:
             raise YscbError(ErrorCode.CONFIG_INVALID, f"Duplicate pip_dependencies key {pkg_k!r} in {label}.")
-        clean_spec = spec_v.strip()
-        if clean_spec.startswith("-"):
-            raise YscbError(
-                ErrorCode.CONFIG_INVALID,
-                f"Option flag syntax forbidden in pip_dependencies[{pkg_k!r}] of {label}.",
-            )
-        out[clean_pkg] = clean_spec
+        out[clean_pkg] = spec_v.strip()
     return out
 
 
 def _cfg_parse_raw_release_meta(raw_rel: object, *, label: str) -> Optional[ReleaseMeta]:
+    """入 raw_rel, label -> 驗白名單、禁 type/release_type 並存並轉 ReleaseMeta(無I/O) -> 回實例/None 或拋錯。"""
     if raw_rel is None:
         return None
     if not isinstance(raw_rel, Mapping):
@@ -507,7 +542,9 @@ def _cfg_parse_raw_release_meta(raw_rel: object, *, label: str) -> Optional[Rele
     return ReleaseMeta(release_type=raw_t.strip(), urgency=urgency, summary=raw_sum)
 
 
+# Why: Lock+WeakKeyDictionary 旁路掛載元資料，守住禁跨類別存取 _private 且不阻 GC。
 class _CompiledModuleSurfaceRegistry:
+    """YscbModule 表面元資料旁路表；類別 _LOCK 護 WeakKeyDictionary，隨 GC 釋放。"""
     _LOCK: ClassVar[threading.Lock] = threading.Lock()
     _META: ClassVar[WeakKeyDictionary[object, tuple[tuple[str, ...], str, frozenset[TaskId]]]] = WeakKeyDictionary()
 
@@ -519,6 +556,7 @@ class _CompiledModuleSurfaceRegistry:
         description: str,
         root_default_tasks: frozenset[TaskId] = frozenset(),
     ) -> None:
+        """入 yscb_module, aliases, desc, roots -> 驗型別持 _LOCK 寫 WeakKeyDictionary(無I/O) -> 非法拋錯。"""
         clean_aliases = require_typed_tuple(aliases, str, "module aliases")
         clean_desc = _cfg_validate_pure_str(description, "module description")
         clean_roots = frozenset(t for t in root_default_tasks if isinstance(t, TaskId))
@@ -527,12 +565,14 @@ class _CompiledModuleSurfaceRegistry:
 
     @classmethod
     def lookup(cls, yscb_module: object) -> tuple[tuple[str, ...], str]:
+        """入 yscb_module -> 持 _LOCK 查 WeakKeyDictionary(無I/O) -> 回 (aliases, desc)，缺省 ((), '')。"""
         with cls._LOCK:
             found = cls._META.get(yscb_module)
         return (found[0], found[1]) if found is not None else ((), "")
 
     @classmethod
     def lookup_root_defaults(cls, yscb_module: object) -> frozenset[TaskId]:
+        """入 yscb_module -> 持 _LOCK 查根預設任務(無I/O) -> 回 frozenset[TaskId]，未註冊回空集合。"""
         with cls._LOCK:
             found = cls._META.get(yscb_module)
         return found[2] if found is not None else frozenset()
@@ -545,17 +585,17 @@ def register_compiled_module_surface_meta(
     description: str = "",
     root_default_tasks: frozenset[TaskId] = frozenset(),
 ) -> None:
-    """Associate static CLI aliases, description, and root-default tasks with a compiled YscbModule instance."""
+    """入 yscb_module 與表面參數 -> 委派 register 加鎖弱引用綁定(無I/O) -> 回 None，非法拋錯。"""
     _CompiledModuleSurfaceRegistry.register(yscb_module, aliases, description, root_default_tasks)
 
 
 def lookup_compiled_module_surface_meta(yscb_module: object) -> tuple[tuple[str, ...], str]:
-    """Retrieve (aliases, description) registered for a compiled YscbModule instance."""
+    """入 yscb_module -> 委派 lookup 加鎖讀別名與描述(無I/O) -> 回 (aliases, desc) 或空值。"""
     return _CompiledModuleSurfaceRegistry.lookup(yscb_module)
 
 
 def lookup_compiled_module_root_default_tasks(yscb_module: object) -> frozenset[TaskId]:
-    """Retrieve module-root default CLI task IDs (cli=()) registered for a compiled YscbModule instance."""
+    """入 yscb_module -> 委派 lookup_root_defaults 加鎖讀 cli=() 任務(無I/O) -> 回 frozenset[TaskId]。"""
     return _CompiledModuleSurfaceRegistry.lookup_root_defaults(yscb_module)
 
 
@@ -564,7 +604,7 @@ def parse_manifest_dict(
     *,
     expected_id: Optional[ModuleId] = None,
 ) -> ModuleManifest:
-    """Parse and strictly validate a raw manifest.json 2.0 dictionary into an immutable ModuleManifest."""
+    """入 raw, expected_id -> 驗 12 鍵白名單與 schema_version==2 建構 ModuleManifest(無I/O) -> 違規拋錯。"""
     if expected_id is not None and not isinstance(expected_id, ModuleId):
         raise YscbError(ErrorCode.CONFIG_INVALID, f"expected_id must be ModuleId or None, got {expected_id!r}")
     label = f"manifest.json({expected_id})" if expected_id is not None else "manifest.json"
@@ -595,7 +635,6 @@ def parse_manifest_dict(
         ver = SemVer4.parse(raw_ver)
     except ValueError as exc:
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid id or version in {label}: {exc}") from exc
-    cfg_assert_not_reserved_module_id(mod_id, f"{label}.id")
     if expected_id is not None and mod_id != expected_id:
         raise YscbError(
             ErrorCode.CONFIG_INVALID,
@@ -608,7 +647,7 @@ def parse_manifest_dict(
     opt_specs = _cfg_parse_raw_optional_specs(raw.get("optional", {}), label=label)
     pip_deps = _cfg_parse_raw_pip_dependencies(raw.get("pip_dependencies", {}), label=label)
     raw_group = raw.get("venv_group")
-    if raw_group is not None and (type(raw_group) is not str or not is_valid_relative_segment(raw_group)):
+    if raw_group is not None and type(raw_group) is not str:
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid 'venv_group' {raw_group!r} in {label}.")
     raw_warmup = raw.get("eager_warmup", False)
     if type(raw_warmup) is not bool:

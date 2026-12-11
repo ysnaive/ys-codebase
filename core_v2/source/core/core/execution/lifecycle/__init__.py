@@ -1,4 +1,7 @@
-"""TurnEngine, ColdTurnRunner, WorkerContainerLifecycle, and LifoResourceStack."""
+"""職責:匯出TurnEngine/ColdTurnRunner/狀態機/LIFO堆疊門面
+信任:收已驗ID/權杖/Protocol
+並發:RLock護狀態,鎖外跑關閉器
+"""
 
 from core.execution.lifecycle.engine import (
     ColdTurnRunner,

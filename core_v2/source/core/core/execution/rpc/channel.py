@@ -1,4 +1,7 @@
-"""Full-duplex multiplexed length-prefixed socket protocol and persistent auto-reconnecting session."""
+"""職責：全雙工Socket、握手與重連；零路由。
+信任：限64MiB、嚴格JSON與hmac。
+並發：奇偶流防撞，鎖外關埠，Windows獨佔埠。
+"""
 
 from __future__ import annotations
 
@@ -15,7 +18,7 @@ import socket
 import struct
 import threading
 import time
-from typing import Callable, Mapping, Optional, Protocol, Sequence
+from typing import Callable, ClassVar, Mapping, Optional, Protocol, Sequence
 import uuid
 
 from core.filesystem.fs import read_json_dict
@@ -24,10 +27,10 @@ from core.foundation.observability import (
     MAX_SAFE_WAIT_SEC,
     CancellationToken,
     DeadlineGuard,
+    clamp_positive_sec,
     clamp_wait_sec,
     ms_to_safe_sec,
     safe_real_to_float,
-    validate_non_negative_sec,
 )
 from core.foundation.primitives import (
     IS_WINDOWS,
@@ -61,7 +64,7 @@ _HEADER_STRUCT = struct.Struct(">I")
 
 
 class FrameKind(Enum):
-    """Wire frame kinds over full-duplex length-prefixed TCP loopback sockets."""
+    """全雙工訊框列舉，不可變"""
 
     HELLO = "hello"
     HELLO_ACK = "hello_ack"
@@ -95,13 +98,14 @@ _INBOUND_CONTROL_KINDS: frozenset[FrameKind] = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class DaemonConnectionConfig:
-    """Client-side daemon connection policy owned by execution.rpc to prevent reverse imports."""
+    """凍結連線策略，純bool"""
 
     enabled: bool = True
     auto_spawn: bool = True
     strict_hot_dispatch: bool = False
 
     def __post_init__(self) -> None:
+        """入欄位->驗純bool->過或拋"""
         require_pure_bool(self.enabled, "DaemonConnectionConfig.enabled")
         require_pure_bool(self.auto_spawn, "DaemonConnectionConfig.auto_spawn")
         require_pure_bool(self.strict_hot_dispatch, "DaemonConnectionConfig.strict_hot_dispatch")
@@ -109,7 +113,7 @@ class DaemonConnectionConfig:
 
 @dataclass(frozen=True, slots=True)
 class RpcEndpointInfo:
-    """Verified coordinates of a live RPC listener."""
+    """凍結座標，限127.0.0.1正埠"""
 
     pid: int
     host: str
@@ -119,6 +123,7 @@ class RpcEndpointInfo:
     workspace_root: HostPath
 
     def __post_init__(self) -> None:
+        """入座標->驗正埠迴路->過或拋"""
         require_pure_int(self.pid, "RpcEndpointInfo.pid", min_val=1)
         require_pure_int(self.port, "RpcEndpointInfo.port", min_val=1, max_val=65535)
         if not isinstance(self.workspace_root, HostPath):
@@ -132,7 +137,7 @@ class RpcEndpointInfo:
 
 @dataclass(frozen=True, slots=True)
 class RpcFrame:
-    """Single multiplexed wire frame separating out-of-band transport meta from application payload."""
+    """凍結訊框，隔離payload與meta"""
 
     kind: FrameKind
     stream_id: int
@@ -140,6 +145,7 @@ class RpcFrame:
     meta: JsonObject = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        """入欄位->驗流號深拷->過或拋"""
         if not isinstance(self.kind, FrameKind):
             raise ValueError(f"RpcFrame.kind must be FrameKind, got {self.kind!r}")
         require_pure_int(self.stream_id, "RpcFrame.stream_id", min_val=0, max_val=0x7FFFFFFF)
@@ -164,7 +170,7 @@ class RpcFrame:
 
 @dataclass(frozen=True, slots=True)
 class RemoteCallOutcome:
-    """Uniform non-throwing call outcome distinguishing pre-accept vs. post-accept failures."""
+    """凍結結果，was_accepted分收單"""
 
     was_accepted: bool
     transport_lost: bool = False
@@ -176,6 +182,7 @@ class RemoteCallOutcome:
     error_source_task: Optional[str] = None
 
     def __post_init__(self) -> None:
+        """入欄位->驗型別深度->過或拋"""
         for flag, label in (
             (self.was_accepted, "was_accepted"),
             (self.transport_lost, "transport_lost"),
@@ -205,6 +212,7 @@ class RemoteCallOutcome:
 
 
 def _frame_from_trusted_wire(kind: FrameKind, stream_id: int, payload: JsonObject, meta: JsonObject) -> RpcFrame:
+    """入已驗四元組->直配->回幀"""
     inst = object.__new__(RpcFrame)
     object.__setattr__(inst, "kind", kind)
     object.__setattr__(inst, "stream_id", stream_id)
@@ -214,7 +222,7 @@ def _frame_from_trusted_wire(kind: FrameKind, stream_id: int, payload: JsonObjec
 
 
 class InboundCallHandler(Protocol):
-    """Implemented by Daemon, Runtime master callback router, and Tier 1 Worker host."""
+    """入站串流與控制幀協定"""
 
     def on_call(
         self,
@@ -223,9 +231,12 @@ class InboundCallHandler(Protocol):
         ack_accepted: Callable[[], bool],
         emit_progress: Callable[[JsonObject], None],
         peer_cancel_token: CancellationToken,
-    ) -> tuple[bool, JsonObject]: ...
+    ) -> tuple[bool, JsonObject]:
+        """入流與回呼->跑入站->回元組"""
+        ...
 
     def on_control(self, kind: FrameKind, payload: JsonObject) -> JsonObject:
+        """入控制幀->拒收->回錯字典"""
         _ = payload
         return {
             "ok": False,
@@ -235,6 +246,7 @@ class InboundCallHandler(Protocol):
 
 
 def _enable_tcp_nodelay(sock: socket.socket) -> None:
+    """入sock->開NODELAY->回None"""
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     except OSError:
@@ -242,7 +254,7 @@ def _enable_tcp_nodelay(sock: socket.socket) -> None:
 
 
 def bind_loopback_ephemeral(*, backlog: int = 64) -> socket.socket:
-    """Bind an ephemeral loopback TCP socket securely without Windows SO_REUSEADDR port hijacking."""
+    """入backlog->綁獨佔埠->回sock"""
     safe_backlog = min(require_pure_int(backlog, "backlog", min_val=1, max_val=None), 4096)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
@@ -251,6 +263,7 @@ def bind_loopback_ephemeral(*, backlog: int = 64) -> socket.socket:
                 srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             except (AttributeError, OSError):
                 pass
+        # Why: 綁迴路搭Windows獨佔埠防劫持。
         srv.bind(("127.0.0.1", 0))
         srv.listen(safe_backlog)
         return srv
@@ -263,6 +276,7 @@ def bind_loopback_ephemeral(*, backlog: int = 64) -> socket.socket:
 
 
 def _shutdown_and_close_sock(sock: socket.socket) -> None:
+    """入sock->雙向關埠->回None"""
     try:
         sock.shutdown(socket.SHUT_RDWR)
     except OSError:
@@ -274,6 +288,7 @@ def _shutdown_and_close_sock(sock: socket.socket) -> None:
 
 
 def _wait_sock_readable(sock: socket.socket, timeout_sec: float) -> Optional[bool]:
+    """入sock秒->等可讀->回bool或None"""
     if sock.fileno() < 0:
         return None
     try:
@@ -293,6 +308,7 @@ def _wait_sock_readable(sock: socket.socket, timeout_sec: float) -> Optional[boo
 
 
 def _recv_exact(sock: socket.socket, n: int, *, deadline: Optional[float] = None) -> Optional[bytes]:
+    """入sock長->讀滿->回bytes或None"""
     chunks: list[bytes] = []
     remaining = n
     while remaining > 0:
@@ -329,6 +345,7 @@ def _read_raw_frame(
     max_frame_bytes: int,
     deadline: Optional[float] = None,
 ) -> Optional[RpcFrame]:
+    """入sock->讀頭解幀->回幀或拋"""
     header = _recv_exact(sock, _HEADER_STRUCT.size, deadline=deadline)
     if header is None:
         return None
@@ -357,6 +374,7 @@ def _read_raw_frame(
 
 
 def _resolve_msg_dontwait() -> int:
+    """入平台->取DONTWAIT->回int"""
     if IS_WINDOWS:
         return 0
     try:
@@ -369,6 +387,7 @@ _MSG_DONTWAIT: int = _resolve_msg_dontwait()
 
 
 def _encode_raw_frame(frame: RpcFrame, *, max_frame_bytes: int) -> bytes:
+    """入幀->編JSON加頭->回bytes或拋"""
     wire_doc: dict[str, object] = {
         "kind": frame.kind.value,
         "stream_id": frame.stream_id,
@@ -391,6 +410,7 @@ def _encode_raw_frame(frame: RpcFrame, *, max_frame_bytes: int) -> bytes:
 
 
 def _is_sock_writable_ready(sock: socket.socket, timeout_sec: float) -> Optional[bool]:
+    """入sock秒->探可寫->回bool或None"""
     try:
         with selectors.DefaultSelector() as sel:
             sel.register(sock, selectors.EVENT_WRITE)
@@ -400,6 +420,7 @@ def _is_sock_writable_ready(sock: socket.socket, timeout_sec: float) -> Optional
 
 
 def _try_send_slice(sock: socket.socket, view: memoryview) -> Optional[int]:
+    """入切片->非阻塞寫->回寫數或None"""
     try:
         return sock.send(view, _MSG_DONTWAIT)
     except (BlockingIOError, InterruptedError):
@@ -410,6 +431,7 @@ def _try_send_slice(sock: socket.socket, view: memoryview) -> Optional[int]:
 
 @dataclass(frozen=True, slots=True)
 class _OutboundFrameItem:
+    """凍結出站項，含bytes與事件"""
     data: bytes
     flushed_ev: Optional[threading.Event] = None
     flush_ok: Optional[list[bool]] = None
@@ -417,6 +439,7 @@ class _OutboundFrameItem:
 
 
 def _finish_outbound_item(item: _OutboundFrameItem, ok: bool) -> None:
+    """入項成敗->填盒設事件->回None"""
     if item.flush_ok is not None:
         item.flush_ok.append(ok)
     if item.flushed_ev is not None:
@@ -429,6 +452,7 @@ def _send_frame_bounded(
     stall_sec: float,
     is_closed_fn: Callable[[], bool],
 ) -> bool:
+    """入sock與bytes->限時寫->回bool"""
     mv = memoryview(data)
     offset = 0
     total = len(data)
@@ -451,7 +475,9 @@ def _send_frame_bounded(
 
 
 class _PendingCallState:
+    """在途流態，prog_lock護進度列"""
     def __init__(self, on_progress: Optional[Callable[[JsonObject], None]]) -> None:
+        """入回呼->建事件佇列->回None"""
         self.on_progress = on_progress
         self.done = threading.Event()
         self.wake = threading.Event()
@@ -470,6 +496,7 @@ class _PendingCallState:
         self.cancel_reason = ""
 
     def enqueue_progress(self, payload: JsonObject) -> None:
+        """入進度->持鎖汰舊入列->回None"""
         if self.on_progress is None:
             return
         with self.prog_lock:
@@ -479,6 +506,7 @@ class _PendingCallState:
             self.wake.set()
 
     def drain_progress_inline(self) -> None:
+        """入在途態->鎖外排進度->回None"""
         cb = self.on_progress
         if cb is None:
             return
@@ -490,6 +518,7 @@ class _PendingCallState:
             invoke_observer_safely(lambda cur=item: cb(cur))
 
     def to_outcome(self) -> RemoteCallOutcome:
+        """入在途態->免驗組裝->回結果"""
         inst = object.__new__(RemoteCallOutcome)
         object.__setattr__(inst, "was_accepted", self.was_accepted)
         object.__setattr__(inst, "transport_lost", self.transport_lost)
@@ -503,6 +532,7 @@ class _PendingCallState:
 
 
 def _settle_stream_outcome(pending: _PendingCallState, outcome: RemoteCallOutcome) -> RemoteCallOutcome:
+    """入態結果->排進度->回原結果"""
     if not outcome.transport_lost:
         pending.drain_progress_inline()
     return outcome
@@ -510,13 +540,14 @@ def _settle_stream_outcome(pending: _PendingCallState, outcome: RemoteCallOutcom
 
 @dataclass(frozen=True, slots=True)
 class _PendingControlWait:
+    """凍結控制等待項，含事件容器"""
     expected_kind: FrameKind
     done: threading.Event
     holder: dict[str, JsonObject]
 
 
 class MultiplexedChannel:
-    """Full-duplex multiplexed socket channel with odd/even stream IDs and table-driven dispatch."""
+    """雙向多工通道，_cond護流與列"""
 
     def __init__(
         self,
@@ -528,15 +559,15 @@ class MultiplexedChannel:
         on_closed: Optional[Callable[[MultiplexedChannel], None]] = None,
         write_stall_timeout_sec: float = 15.0,
     ) -> None:
-        stall_v = validate_non_negative_sec(write_stall_timeout_sec, label="write_stall_timeout_sec")
-        if stall_v is None or stall_v <= 0.0:
-            raise ValueError("write_stall_timeout_sec must be finite and > 0.")
+        """入sock->驗權啟讀寫->回通道"""
+        _RpcHostSurfaceGuard.check("MultiplexedChannel")
+        stall_v = clamp_positive_sec(write_stall_timeout_sec, min_sec=0.2, allow_inf=False, label="write_stall_timeout_sec")
         self._sock = sock
         _enable_tcp_nodelay(self._sock)
         self._sock.setblocking(False)
         self._handler = handler
         self._max_frame_bytes = require_pure_int(max_frame_bytes, "max_frame_bytes", min_val=1, max_val=None)
-        self._write_stall_sec = max(0.2, stall_v)
+        self._write_stall_sec = stall_v
         self._on_closed = on_closed
         self._cond = threading.Condition(threading.RLock())
         self._ctrl_out_queue: deque[_OutboundFrameItem] = deque()
@@ -580,15 +611,18 @@ class MultiplexedChannel:
 
     @property
     def is_closed(self) -> bool:
+        """入通道->持鎖讀關閉->回bool"""
         with self._cond:
             return self._closed
 
     @property
     def is_usable(self) -> bool:
+        """入通道->驗未關未退->回bool"""
         with self._cond:
             return not self._closed and not self._retiring
 
     def _closed_or_retiring_outcome_locked(self) -> Optional[RemoteCallOutcome]:
+        """入持鎖通道->判關退->回結果"""
         if self._closed:
             return RemoteCallOutcome(
                 was_accepted=False,
@@ -607,6 +641,7 @@ class MultiplexedChannel:
         return None
 
     def wait_until_closed(self, timeout_sec: Optional[float] = None) -> bool:
+        """入秒->join讀寫->回is_closed"""
         safe_sec = clamp_wait_sec(timeout_sec)
         end_at = (time.monotonic() + safe_sec) if safe_sec is not None else None
         if self._reader_thread is not threading.current_thread() and self._reader_thread.is_alive():
@@ -617,7 +652,8 @@ class MultiplexedChannel:
         return self.is_closed
 
     def wait_inbound_controls_flushed(self, timeout_sec: float = 1.0) -> None:
-        safe_sec = max(0.05, require_non_none(validate_non_negative_sec(timeout_sec, label="timeout_sec")))
+        """入秒->持鎖等佇列空->回None"""
+        safe_sec = clamp_wait_sec(timeout_sec, min_sec=0.05, allow_inf=False, allow_none=False, label="timeout_sec")
         deadline = time.monotonic() + safe_sec
         with self._cond:
             while (
@@ -642,6 +678,7 @@ class MultiplexedChannel:
         timeout_ms: Optional[int] = None,
         cancel_grace_ms: Optional[int] = None,
     ) -> RemoteCallOutcome:
+        """入負載時限->開流等->回結果"""
         if timeout_ms is not None:
             require_pure_int(timeout_ms, "timeout_ms", min_val=None, max_val=None)
         if cancel_grace_ms is not None:
@@ -672,6 +709,7 @@ class MultiplexedChannel:
         payload: JsonObject,
         on_progress: Optional[Callable[[JsonObject], None]],
     ) -> tuple[Optional[RemoteCallOutcome], int, Optional[_PendingCallState]]:
+        """入負載->配流編碼入列->回元組"""
         with self._cond:
             early = self._closed_or_retiring_outcome_locked()
             if early is not None:
@@ -733,6 +771,7 @@ class MultiplexedChannel:
         return (None, stream_id, pending)
 
     def _drop_unsent_call_start_locked(self, stream_id: int) -> bool:
+        """入流號->刪未發起始幀->回bool"""
         for item in tuple(self._data_out_queue):
             if item.call_start_sid == stream_id:
                 self._data_out_queue.remove(item)
@@ -747,6 +786,7 @@ class MultiplexedChannel:
         reason: str,
         cancel_grace_ms: Optional[int],
     ) -> None:
+        """入流號->刪幀或發CANCEL->喚醒"""
         dropped_unsent = False
         with self._cond:
             if self._drop_unsent_call_start_locked(stream_id):
@@ -777,6 +817,7 @@ class MultiplexedChannel:
             pending.wake.set()
 
     def _abandon_cancelled_outbound_stream(self, stream_id: int, pending: _PendingCallState) -> RemoteCallOutcome:
+        """入逾寬限流->彈出檢退->回結果"""
         already: Optional[RemoteCallOutcome] = None
         with self._cond:
             popped = self._pending_calls.pop(stream_id, None)
@@ -796,6 +837,7 @@ class MultiplexedChannel:
         pending: _PendingCallState,
         timeout_ms: Optional[int],
     ) -> RemoteCallOutcome:
+        """入逾時流->刪幀或補取消->回逾時"""
         already: Optional[RemoteCallOutcome] = None
         send_cancel = False
         with self._cond:
@@ -821,6 +863,7 @@ class MultiplexedChannel:
         pending: _PendingCallState,
         deadline: Optional[float],
     ) -> tuple[bool, bool, Optional[float]]:
+        """入流時限->算寬限差->回等待秒"""
         now = time.monotonic()
         with self._cond:
             grace_dl = pending.cancel_grace_deadline
@@ -841,6 +884,7 @@ class MultiplexedChannel:
         deadline: Optional[float],
         timeout_ms: Optional[int],
     ) -> RemoteCallOutcome:
+        """入流時限->排進度等待->回結果"""
         while True:
             pending.wake.clear()
             with self._cond:
@@ -867,6 +911,7 @@ class MultiplexedChannel:
         clamped_sec: Optional[float],
         cancel_grace_ms: Optional[int],
     ) -> RemoteCallOutcome:
+        """入流->掛取消等待->回結果"""
         unregister_cancel: Optional[Callable[[], None]] = None
         try:
             if cancel_token is not None:
@@ -898,6 +943,7 @@ class MultiplexedChannel:
         *,
         timeout_ms: int = 5000,
     ) -> Optional[JsonObject]:
+        """入控制幀->掛號等ACK->回字典"""
         require_pure_int(timeout_ms, "timeout_ms", min_val=None, max_val=None)
         if (kind not in _INBOUND_CONTROL_KINDS and kind != FrameKind.PING) or timeout_ms <= 0:
             return None
@@ -926,6 +972,7 @@ class MultiplexedChannel:
             self._check_retire_idle()
 
     def post_control(self, kind: FrameKind, payload: JsonObject) -> bool:
+        """入控制幀->單向入列->回bool"""
         if kind not in _INBOUND_CONTROL_KINDS and kind != FrameKind.PING:
             return False
         try:
@@ -935,15 +982,18 @@ class MultiplexedChannel:
         return self._try_send_frame(out_frame)
 
     def ping(self, *, timeout_ms: int = 2000) -> bool:
+        """入毫秒->發PING等PONG->回bool"""
         resp = self.send_control(FrameKind.PING, {}, timeout_ms=timeout_ms)
         return bool(resp and resp.get("ok") is True)
 
     def close_when_idle(self) -> None:
+        """入通道->標退役檢空關->回None"""
         with self._cond:
             self._retiring = True
         self._check_retire_idle()
 
     def _check_retire_idle(self) -> None:
+        """入通道->驗退役全空則關->回None"""
         should_close = False
         with self._cond:
             if (
@@ -963,6 +1013,7 @@ class MultiplexedChannel:
             self.close()
 
     def close(self) -> None:
+        """入通道->結算斷線鎖外關埠->回None"""
         with self._cond:
             if self._closed:
                 return
@@ -1000,7 +1051,8 @@ class MultiplexedChannel:
             )
         finally:
             if self._on_closed is not None:
-                self._on_closed(self)
+                on_closed_cb = self._on_closed
+                invoke_observer_safely(lambda: on_closed_cb(self))
 
     def _enqueue_outbound_bytes(
         self,
@@ -1009,6 +1061,7 @@ class MultiplexedChannel:
         priority: bool = False,
         wait_flushed: bool = False,
     ) -> bool:
+        """入bytes->分流入列等待->回bool"""
         ev = threading.Event() if wait_flushed else None
         ok_box: Optional[list[bool]] = [] if wait_flushed else None
         item = _OutboundFrameItem(data, ev, ok_box)
@@ -1038,6 +1091,7 @@ class MultiplexedChannel:
         return bool(ok_box and ok_box[0])
 
     def _try_send_frame(self, frame: RpcFrame, *, wait_flushed: bool = False) -> bool:
+        """入幀->編碼分流入列->回bool"""
         try:
             encoded = _encode_raw_frame(frame, max_frame_bytes=self._max_frame_bytes)
         except (OverflowError, TypeError, ValueError):
@@ -1046,6 +1100,7 @@ class MultiplexedChannel:
         return self._enqueue_outbound_bytes(encoded, priority=prio, wait_flushed=wait_flushed)
 
     def _pop_outbound_frame(self) -> Optional[_OutboundFrameItem]:
+        """入迴圈->先控次資取項->回項"""
         became_drain_idle = False
         with self._cond:
             was_sending = self._writer_sending
@@ -1064,6 +1119,7 @@ class MultiplexedChannel:
             return self._ctrl_out_queue.popleft() if self._ctrl_out_queue else self._data_out_queue.popleft()
 
     def _writer_loop(self) -> None:
+        """入寫緒->限時寫埠失敗關->回None"""
         try:
             while True:
                 nxt = self._pop_outbound_frame()
@@ -1079,6 +1135,7 @@ class MultiplexedChannel:
                 self._writer_sending = False
 
     def _reader_loop(self) -> None:
+        """入讀緒->讀幀分派違規關->回None"""
         try:
             while True:
                 try:
@@ -1092,6 +1149,7 @@ class MultiplexedChannel:
             self.close()
 
     def _is_valid_inbound_stream_id(self, frame: RpcFrame) -> bool:
+        """入幀->驗控制0與奇偶->回bool"""
         if frame.kind in (FrameKind.HELLO, FrameKind.HELLO_ACK):
             return False
         sid = frame.stream_id
@@ -1110,6 +1168,7 @@ class MultiplexedChannel:
         return (sid % 2) == own_init_parity
 
     def _dispatch_frame(self, frame: RpcFrame) -> None:
+        """入幀->驗流號查表分派->違規關"""
         if not self._is_valid_inbound_stream_id(frame):
             self.close()
             return
@@ -1121,6 +1180,7 @@ class MultiplexedChannel:
             self._dispatch_inbound_control(frame)
 
     def _dispatch_inbound_control(self, frame: RpcFrame) -> None:
+        """入控制幀->驗上限啟緒->回None"""
         raw_rid = frame.meta.get("req_id")
         req_id = raw_rid if type(raw_rid) is str else ""
         overloaded = False
@@ -1156,18 +1216,21 @@ class MultiplexedChannel:
                 raise
 
     def _on_frame_accepted(self, frame: RpcFrame) -> None:
+        """入收單幀->持鎖標收單->回None"""
         with self._cond:
             p = self._pending_calls.get(frame.stream_id)
             if p is not None:
                 p.was_accepted = True
 
     def _on_frame_progress(self, frame: RpcFrame) -> None:
+        """入進度幀->入列喚醒->回None"""
         with self._cond:
             p = self._pending_calls.get(frame.stream_id)
         if p is not None:
             p.enqueue_progress(frame.payload)
 
     def _on_frame_result(self, frame: RpcFrame) -> None:
+        """入結果幀->彈出填結果->回None"""
         err_code: Optional[ErrorCode] = None
         err_code_raw = frame.meta.get("error_code")
         if type(err_code_raw) is str:
@@ -1196,6 +1259,7 @@ class MultiplexedChannel:
         self._check_retire_idle()
 
     def _on_frame_cancel(self, frame: RpcFrame) -> None:
+        """入取消幀->異步派取消->回None"""
         with self._cond:
             tok = self._inbound_cancels.get(frame.stream_id)
         if tok is not None:
@@ -1206,6 +1270,7 @@ class MultiplexedChannel:
             _dispatch_cancel_thunks(thunks, from_io_thread=True)
 
     def _on_frame_control_ack(self, frame: RpcFrame) -> None:
+        """入ACK幀->配號喚醒->回None"""
         req_id_raw = frame.meta.get("req_id")
         if type(req_id_raw) is not str or not req_id_raw:
             return
@@ -1220,11 +1285,13 @@ class MultiplexedChannel:
         self._check_retire_idle()
 
     def _on_frame_ping(self, frame: RpcFrame) -> None:
+        """入PING幀->帶號回PONG->回None"""
         raw_rid = frame.meta.get("req_id")
         meta_out: JsonObject = {"req_id": raw_rid if type(raw_rid) is str else ""}
         self._try_send_frame(RpcFrame(kind=FrameKind.PONG, stream_id=0, payload={"ok": True}, meta=meta_out))
 
     def _on_frame_call_start(self, frame: RpcFrame) -> None:
+        """入起始幀->驗無重號啟緒->回None"""
         peer_token = CancellationToken()
         duplicate_sid = False
         overloaded = False
@@ -1258,6 +1325,7 @@ class MultiplexedChannel:
         self._spawn_inbound_call_worker(frame, peer_token)
 
     def _spawn_inbound_call_worker(self, frame: RpcFrame, peer_token: CancellationToken) -> None:
+        """入幀->啟緒失敗回滾關埠->回None"""
         try:
             threading.Thread(
                 target=self._handle_inbound_call,
@@ -1276,6 +1344,7 @@ class MultiplexedChannel:
                 raise
 
     def _handle_inbound_control(self, kind: FrameKind, payload: JsonObject, req_id: str) -> None:
+        """入控制->調處理器回ACK->減數"""
         try:
             resp: JsonObject = {"ok": False}
             if self._handler is not None:
@@ -1302,6 +1371,7 @@ class MultiplexedChannel:
         payload: JsonObject,
         peer_token: CancellationToken,
     ) -> None:
+        """入流負載->先刷收單再跑->回幀"""
         accepted_sent = False
         accept_lock = threading.Lock()
 
@@ -1315,6 +1385,7 @@ class MultiplexedChannel:
                     wait_flushed=True,
                 )
                 if ok:
+                    # Why: 先刷收單幀再跑防斷線重跑。
                     accepted_sent = True
                 return ok
 
@@ -1377,6 +1448,7 @@ class MultiplexedChannel:
         res_payload: JsonObject,
         ack_accepted: Callable[[], bool],
     ) -> None:
+        """入流結果->刷收單發幀->回None"""
         eff_accepted = accepted and ack_accepted()
         res_meta: JsonObject = {"rejected_before_accept": True} if not eff_accepted else {}
         accepted = eff_accepted
@@ -1409,6 +1481,7 @@ class MultiplexedChannel:
 
 
 def _is_valid_protocol_version(payload: Mapping[str, object]) -> bool:
+    """入映射->驗協定版本->回bool"""
     proto = payload.get("protocol")
     return isinstance(proto, int) and not isinstance(proto, bool) and proto == _PROTOCOL_VERSION
 
@@ -1419,6 +1492,7 @@ def _is_valid_hello_payload(
     expected_boot_id: str,
     expected_workspace_root: Optional[HostPath],
 ) -> bool:
+    """入HELLO->hmac驗憑證->回bool"""
     if not _is_valid_protocol_version(payload):
         return False
     tok_raw = payload.get("auth_token")
@@ -1437,6 +1511,7 @@ def _is_valid_hello_payload(
 
 
 def _const_time_utf8_eq(left: str, right: str) -> bool:
+    """入雙字串->hmac比對->回bool"""
     try:
         return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
     except UnicodeEncodeError:
@@ -1444,6 +1519,7 @@ def _const_time_utf8_eq(left: str, right: str) -> bool:
 
 
 def _send_reject_ack_quietly(conn: socket.socket, max_frame_bytes: int) -> None:
+    """入sock->發失敗ACK吞錯->回None"""
     try:
         conn.settimeout(2.0)
         conn.sendall(
@@ -1464,6 +1540,7 @@ def _verify_inbound_hello(
     max_frame_bytes: int,
     timeout_sec: float = 2.0,
 ) -> bool:
+    """入sock->讀HELLO驗身分->回bool"""
     try:
         _enable_tcp_nodelay(conn)
         hs_cap = min(max_frame_bytes, _MAX_HANDSHAKE_FRAME_BYTES)
@@ -1493,6 +1570,7 @@ def _open_accepted_peer_channel(
     max_frame_bytes: int,
     on_closed: Optional[Callable[[MultiplexedChannel], None]] = None,
 ) -> Optional[MultiplexedChannel]:
+    """入sock->發ACK建通道->回通道"""
     try:
         conn.sendall(
             _encode_raw_frame(
@@ -1528,7 +1606,8 @@ def accept_worker_handshake(
     expected_workspace_root: Optional[HostPath] = None,
     max_frame_bytes: int = MAX_FRAME_BYTES,
 ) -> Optional[MultiplexedChannel]:
-    """Perform server-side constant-time HELLO handshake on an accepted peer socket."""
+    """入sock憑證->驗權與握手->回通道"""
+    _RpcHostSurfaceGuard.check("accept_worker_handshake")
     try:
         safe_max = require_pure_int(max_frame_bytes, "max_frame_bytes", min_val=1, max_val=None)
         sock_tmo = conn.gettimeout()
@@ -1545,6 +1624,33 @@ def accept_worker_handshake(
     return _open_accepted_peer_channel(conn, boot_id, handler, safe_max)
 
 
+class _RpcHostSurfaceGuard:
+    """宿主驗證單例，鎖護零可變態"""
+    _LOCK: ClassVar[threading.Lock] = threading.Lock()
+    _CHECKER: ClassVar[Optional[Callable[[str], None]]] = None
+
+    @classmethod
+    def bind(cls, checker: Callable[[str], None]) -> None:
+        """入驗證器->驗舊權更新->回None"""
+        existing = cls._CHECKER
+        if existing is not None and existing is not checker:
+            existing("register_rpc_host_surface_guard")
+        with cls._LOCK:
+            cls._CHECKER = checker
+
+    @classmethod
+    def check(cls, surface_name: str) -> None:
+        """入表面名->攔截呼叫者->過或拋"""
+        fn = cls._CHECKER
+        if fn is not None:
+            fn(surface_name)
+
+
+def register_rpc_host_surface_guard(checker: Callable[[str], None]) -> None:
+    """入驗證器->綁守門單例->回None"""
+    _RpcHostSurfaceGuard.bind(checker)
+
+
 def connect_and_handshake(
     endpoint: RpcEndpointInfo,
     *,
@@ -1552,8 +1658,9 @@ def connect_and_handshake(
     connect_timeout_sec: float = 1.0,
     max_frame_bytes: int = MAX_FRAME_BYTES,
 ) -> Optional[MultiplexedChannel]:
-    """Connect to a loopback RPC endpoint, complete HELLO/HELLO_ACK handshake, and return a MultiplexedChannel."""
-    safe_timeout = max(0.05, require_non_none(validate_non_negative_sec(connect_timeout_sec, label="connect_timeout_sec")))
+    """入座標->連迴路雙向握手->回通道"""
+    _RpcHostSurfaceGuard.check("connect_and_handshake")
+    safe_timeout = clamp_wait_sec(connect_timeout_sec, min_sec=0.05, allow_inf=False, allow_none=False, label="connect_timeout_sec")
     safe_max = require_pure_int(max_frame_bytes, "max_frame_bytes", min_val=1, max_val=None)
     deadline = time.monotonic() + safe_timeout
     hs_cap = min(safe_max, _MAX_HANDSHAKE_FRAME_BYTES)
@@ -1616,7 +1723,7 @@ def connect_and_handshake(
 
 
 def build_daemon_endpoint_dict(info: RpcEndpointInfo) -> JsonObject:
-    """Serialize RpcEndpointInfo using the canonical daemon.json field schema."""
+    """入端點->轉端點字典->回字典"""
     if not isinstance(info, RpcEndpointInfo):
         raise ValueError(f"Expected RpcEndpointInfo, got {info!r}")
     return {
@@ -1630,7 +1737,7 @@ def build_daemon_endpoint_dict(info: RpcEndpointInfo) -> JsonObject:
 
 
 def build_handoff_lease_dict(old_boot_id: str, expires_epoch: float) -> JsonObject:
-    """Serialize core handoff lease metadata using the canonical handoff_lease.json field schema."""
+    """入號與秒->驗有限組字典->回字典"""
     require_pure_str(old_boot_id, "old_boot_id", non_empty=True)
     exp = safe_real_to_float(expires_epoch)
     if not math.isfinite(exp):
@@ -1639,7 +1746,8 @@ def build_handoff_lease_dict(old_boot_id: str, expires_epoch: float) -> JsonObje
 
 
 def read_daemon_endpoint_file(cache_dir: HostPath, workspace_root: HostPath) -> Optional[RpcEndpointInfo]:
-    """Read and validate daemon.json coordinates without opening a network socket or following symlinks."""
+    """入路徑->唯讀驗存活->回端點"""
+    _RpcHostSurfaceGuard.check("read_daemon_endpoint_file")
     data = read_json_dict(cache_dir, DAEMON_SUBDIR, DAEMON_ENDPOINT_FILENAME)
     if not data:
         return None
@@ -1675,8 +1783,9 @@ def probe_daemon_endpoint(
     *,
     timeout_sec: float = 0.6,
 ) -> Optional[RpcEndpointInfo]:
-    """Read-only endpoint discovery and mutual HELLO/HELLO_ACK probe (never mutates daemon.json)."""
-    safe_timeout = max(0.05, require_non_none(validate_non_negative_sec(timeout_sec, label="timeout_sec")))
+    """入路徑->唯讀握手不刪檔->回端點"""
+    _RpcHostSurfaceGuard.check("probe_daemon_endpoint")
+    safe_timeout = clamp_wait_sec(timeout_sec, min_sec=0.05, allow_inf=False, allow_none=False, label="timeout_sec")
     info = read_daemon_endpoint_file(cache_dir, workspace_root)
     if info is None:
         return None
@@ -1688,7 +1797,8 @@ def probe_daemon_endpoint(
 
 
 def read_active_handoff_boot_id(cache_dir: HostPath) -> Optional[str]:
-    """Return old_boot_id if a cross-process core handoff lease is currently active, otherwise None."""
+    """入快取->驗30秒交棒租約->回號"""
+    _RpcHostSurfaceGuard.check("read_active_handoff_boot_id")
     data = read_json_dict(cache_dir, DAEMON_SUBDIR, DAEMON_HANDOFF_FILENAME)
     if not data:
         return None
@@ -1712,34 +1822,42 @@ def wait_for_handoff_daemon_endpoint(
     max_wait_sec: float = 8.0,
     previous_boot_id: Optional[str] = None,
 ) -> Optional[RpcEndpointInfo]:
-    """Wait for a replacement Daemon endpoint across core handoff, including fast-booted successors."""
-    safe_wait = max(0.05, require_non_none(validate_non_negative_sec(max_wait_sec, label="max_wait_sec")))
+    """入路徑->輪詢交棒等握手->回端點"""
+    _RpcHostSurfaceGuard.check("wait_for_handoff_daemon_endpoint")
+    safe_wait = clamp_wait_sec(max_wait_sec, min_sec=0.05, allow_inf=False, allow_none=False, label="max_wait_sec")
+    if cancel_token is not None and cancel_token.is_cancelled:
+        return None
+    deadline = time.monotonic() + safe_wait
     old_boot = read_active_handoff_boot_id(cache_dir)
     if old_boot is None:
         if previous_boot_id is None and read_json_dict(cache_dir, DAEMON_SUBDIR, DAEMON_HANDOFF_FILENAME) is not None:
             return None
-        probed_now = probe_daemon_endpoint(cache_dir, workspace_root)
+        probed_now = probe_daemon_endpoint(
+            cache_dir,
+            workspace_root,
+            timeout_sec=max(0.05, min(0.6, deadline - time.monotonic())),
+        )
         if probed_now is not None and (previous_boot_id is None or probed_now.boot_id != previous_boot_id):
             return probed_now
         return None
-    deadline = time.monotonic() + safe_wait
     while time.monotonic() < deadline:
         if cancel_token is not None and cancel_token.is_cancelled:
             return None
+        rem_probe = max(0.05, min(0.6, deadline - time.monotonic()))
         info = read_daemon_endpoint_file(cache_dir, workspace_root)
         if info is not None and info.boot_id != old_boot:
-            probed = probe_daemon_endpoint(cache_dir, workspace_root)
+            probed = probe_daemon_endpoint(cache_dir, workspace_root, timeout_sec=rem_probe)
             if probed is not None and probed.boot_id != old_boot:
                 return probed
         if read_active_handoff_boot_id(cache_dir) is None:
-            probed = probe_daemon_endpoint(cache_dir, workspace_root)
+            probed = probe_daemon_endpoint(cache_dir, workspace_root, timeout_sec=rem_probe)
             return probed if (probed is not None and probed.boot_id != old_boot) else None
         time.sleep(0.03)
     return None
 
 
 class PersistentRpcSession:
-    """Long-lived client session auto-healing across Daemon Idle TTL shutdowns and handoffs."""
+    """跨休眠交棒自癒會話，_lock護代"""
 
     def __init__(
         self,
@@ -1750,12 +1868,14 @@ class PersistentRpcSession:
         max_frame_bytes: int = MAX_FRAME_BYTES,
         connect_timeout_sec: float = 0.8,
     ) -> None:
+        """入路徑->驗權建鎖與權杖->回會話"""
+        _RpcHostSurfaceGuard.check("PersistentRpcSession")
         self._cache_dir = cache_dir
         self._workspace_root = workspace_root
         self._handler = handler
         self._max_frame_bytes = require_pure_int(max_frame_bytes, "max_frame_bytes", min_val=1, max_val=None)
-        self._connect_timeout_sec = max(
-            0.05, require_non_none(validate_non_negative_sec(connect_timeout_sec, label="connect_timeout_sec"))
+        self._connect_timeout_sec = clamp_wait_sec(
+            connect_timeout_sec, min_sec=0.05, allow_inf=False, allow_none=False, label="connect_timeout_sec"
         )
         self._lock = threading.RLock()
         self._closed = False
@@ -1766,11 +1886,13 @@ class PersistentRpcSession:
 
     @property
     def is_connected(self) -> bool:
+        """入會話->持鎖驗未關->回bool"""
         with self._lock:
             return self._channel is not None and not self._channel.is_closed
 
     @property
     def channel_generation(self) -> int:
+        """入會話->持鎖讀世代數->回int"""
         with self._lock:
             return self._generation
 
@@ -1783,6 +1905,7 @@ class PersistentRpcSession:
         timeout_ms: Optional[int] = None,
         on_reconnect_wait: Optional[Callable[[Optional[CancellationToken]], bool]] = None,
     ) -> RemoteCallOutcome:
+        """入負載->併關閉權杖呼叫->回結果"""
         if timeout_ms is not None:
             require_pure_int(timeout_ms, "timeout_ms", min_val=None, max_val=None)
         if self._closed:
@@ -1819,6 +1942,7 @@ class PersistentRpcSession:
         timeout_ms: Optional[int] = None,
         on_reconnect_wait: Optional[Callable[[Optional[CancellationToken]], bool]] = None,
     ) -> tuple[RemoteCallOutcome, bool]:
+        """入負載->收單前斷線重連->回元組"""
         if timeout_ms is not None:
             require_pure_int(timeout_ms, "timeout_ms", min_val=None, max_val=None)
         if cancel_token is not None and cancel_token.is_cancelled:
@@ -1851,11 +1975,59 @@ class PersistentRpcSession:
                     RemoteCallOutcome(was_accepted=False, error_code=ErrorCode.TASK_TIMEOUT, error_message=exc.detail.message),
                     reached_any,
                 )
-            ch = self._ensure_channel()
+            if cancel_token is not None and cancel_token.is_cancelled:
+                c_code = ErrorCode.TASK_PREEMPTED if cancel_token.is_preempted else ErrorCode.TASK_CANCELLED
+                return (
+                    RemoteCallOutcome(
+                        was_accepted=False,
+                        error_code=c_code,
+                        error_message=cancel_token.reason or "RPC call cancelled before connect.",
+                    ),
+                    reached_any,
+                )
+            ch = self._ensure_channel(guard=guard, cancel_token=cancel_token)
             if ch is None:
+                if cancel_token is not None and cancel_token.is_cancelled:
+                    c_code = ErrorCode.TASK_PREEMPTED if cancel_token.is_preempted else ErrorCode.TASK_CANCELLED
+                    return (
+                        RemoteCallOutcome(
+                            was_accepted=False,
+                            error_code=c_code,
+                            error_message=cancel_token.reason or "RPC call cancelled during connect.",
+                        ),
+                        reached_any,
+                    )
+                if guard.deadline is not None and time.monotonic() >= guard.deadline:
+                    return (
+                        RemoteCallOutcome(
+                            was_accepted=False,
+                            error_code=ErrorCode.TASK_TIMEOUT,
+                            error_message=f"RPC call timed out after {timeout_ms}ms.",
+                        ),
+                        reached_any,
+                    )
                 if attempt < 2 and self._can_retry_missing(guard, on_reconnect_wait):
                     attempt += 1
                     continue
+                if cancel_token is not None and cancel_token.is_cancelled:
+                    c_code = ErrorCode.TASK_PREEMPTED if cancel_token.is_preempted else ErrorCode.TASK_CANCELLED
+                    return (
+                        RemoteCallOutcome(
+                            was_accepted=False,
+                            error_code=c_code,
+                            error_message=cancel_token.reason or "RPC call cancelled.",
+                        ),
+                        reached_any,
+                    )
+                if guard.deadline is not None and time.monotonic() >= guard.deadline:
+                    return (
+                        RemoteCallOutcome(
+                            was_accepted=False,
+                            error_code=ErrorCode.TASK_TIMEOUT,
+                            error_message=f"RPC call timed out after {timeout_ms}ms.",
+                        ),
+                        reached_any,
+                    )
                 return (
                     RemoteCallOutcome(
                         was_accepted=False,
@@ -1889,6 +2061,7 @@ class PersistentRpcSession:
         guard: DeadlineGuard,
         on_reconnect_wait: Optional[Callable[[Optional[CancellationToken]], bool]],
     ) -> bool:
+        """入守衛->取舊號等新端點->回bool"""
         with self._lock:
             if self._closed:
                 return False
@@ -1902,6 +2075,7 @@ class PersistentRpcSession:
         )
 
     def close(self) -> None:
+        """入會話->標關閉鎖外關埠->回None"""
         with self._lock:
             self._closed = True
             ch = self._channel
@@ -1910,20 +2084,34 @@ class PersistentRpcSession:
         if ch is not None:
             ch.close()
 
-    def _ensure_channel(self) -> Optional[MultiplexedChannel]:
+    def _ensure_channel(
+        self,
+        *,
+        guard: Optional[DeadlineGuard] = None,
+        cancel_token: Optional[CancellationToken] = None,
+    ) -> Optional[MultiplexedChannel]:
+        """入守衛->複用或握手建通道->回通道"""
         with self._lock:
             if self._closed:
                 return None
             if self._channel is not None and self._channel.is_usable:
                 return self._channel
             self._channel = None
+        if cancel_token is not None and cancel_token.is_cancelled:
+            return None
+        eff_conn_sec = self._connect_timeout_sec
+        if guard is not None and guard.deadline is not None:
+            rem_s = guard.deadline - time.monotonic()
+            if rem_s <= 0.0:
+                return None
+            eff_conn_sec = max(0.01, min(eff_conn_sec, rem_s))
         info = read_daemon_endpoint_file(self._cache_dir, self._workspace_root)
         if info is None:
             return None
         new_ch = connect_and_handshake(
             info,
             handler=self._handler,
-            connect_timeout_sec=self._connect_timeout_sec,
+            connect_timeout_sec=eff_conn_sec,
             max_frame_bytes=self._max_frame_bytes,
         )
         if new_ch is None:
@@ -1948,6 +2136,7 @@ class PersistentRpcSession:
         guard: DeadlineGuard,
         on_reconnect_wait: Optional[Callable[[Optional[CancellationToken]], bool]],
     ) -> bool:
+        """入未收單->排終態汰舊重連->回bool"""
         aborted = outcome.error_code in (
             ErrorCode.TASK_CANCELLED,
             ErrorCode.TASK_PREEMPTED,
@@ -1971,12 +2160,11 @@ class PersistentRpcSession:
         )
 
     def _discard_channel(self, target: MultiplexedChannel, *, force_close: bool) -> None:
-        was_current = False
+        """入通道->解綁強關或退役->回None"""
         with self._lock:
             if self._channel is target:
                 self._channel = None
-                was_current = True
-        if force_close and (was_current or target.is_closed or target.is_usable):
+        if force_close:
             target.close()
         else:
             target.close_when_idle()
@@ -1990,6 +2178,7 @@ def _wait_before_rpc_retry(
     *,
     previous_boot_id: Optional[str],
 ) -> bool:
+    """入守衛->跑回呼或輪詢->回bool"""
     cancel_token = guard.cancel_token
     if cancel_token is not None and cancel_token.is_cancelled:
         return False
@@ -2025,9 +2214,15 @@ def call_ephemeral_daemon_rpc(
     timeout_ms: Optional[int] = None,
     on_reconnect_wait: Optional[Callable[[Optional[CancellationToken]], bool]] = None,
 ) -> Optional[RemoteCallOutcome]:
-    """Single-call RPC helper sharing pre-accept reconnect semantics with PersistentRpcSession."""
+    """入目錄負載->短命單次呼叫->回結果"""
+    _RpcHostSurfaceGuard.check("call_ephemeral_daemon_rpc")
     cache_dir, workspace_root = endpoint_dirs
-    session = PersistentRpcSession(cache_dir, workspace_root, connect_timeout_sec=2.5)
+    conn_cap = (
+        min(2.5, ms_to_safe_sec(timeout_ms, min_sec=0.02))
+        if (type(timeout_ms) is int and timeout_ms > 0)
+        else 2.5
+    )
+    session = PersistentRpcSession(cache_dir, workspace_root, connect_timeout_sec=conn_cap)
     try:
         outcome, reached = session.call_with_reachability(
             payload,
@@ -2048,6 +2243,7 @@ def call_ephemeral_daemon_rpc(
 
 
 def _dispatch_cancel_thunks(thunks: Sequence[Callable[[], None]], *, from_io_thread: bool = True) -> None:
+    """入回呼->改派背景跑->回None"""
     if not thunks:
         return
     packed = tuple(thunks)
@@ -2066,6 +2262,7 @@ def _dispatch_cancel_thunks(thunks: Sequence[Callable[[], None]], *, from_io_thr
 
 
 def _encode_control_ack_bytes(req_id: str, resp: JsonObject, max_frame_bytes: int) -> Optional[bytes]:
+    """入號回應->編ACK或錯幀->回bytes"""
     meta_out: JsonObject = {"req_id": req_id}
     try:
         frame = RpcFrame(kind=FrameKind.CONTROL_ACK, stream_id=0, payload=resp, meta=meta_out)
@@ -2089,25 +2286,30 @@ def query_daemon_control(
     *,
     timeout_ms: int = 15000,
 ) -> Optional[JsonObject]:
-    """Single-shot control frame request/ack helper against a live workspace daemon."""
+    """入路徑型別->握手發控制幀->回字典"""
+    _RpcHostSurfaceGuard.check("query_daemon_control")
     safe_ms = require_pure_int(timeout_ms, "timeout_ms", min_val=1, max_val=None)
     if kind not in _INBOUND_CONTROL_KINDS and kind != FrameKind.PING:
         return None
+    t0 = time.monotonic()
     ep = read_daemon_endpoint_file(cache_dir, workspace_root)
     if ep is None:
         return None
-    conn_sec = min(1.0, ms_to_safe_sec(safe_ms, min_sec=0.05))
+    conn_sec = min(1.0, ms_to_safe_sec(safe_ms, min_sec=0.01))
     ch = connect_and_handshake(ep, connect_timeout_sec=conn_sec)
     if ch is None:
         return None
     try:
-        return ch.send_control(kind, payload or {}, timeout_ms=safe_ms)
+        rem_ms = safe_ms - int((time.monotonic() - t0) * 1000.0)
+        if rem_ms <= 0:
+            return None
+        return ch.send_control(kind, payload or {}, timeout_ms=rem_ms)
     finally:
         ch.close()
 
 
 class RpcServerListener:
-    """Loopback TCP listener separating stop_accepting() from channel draining and cleanup."""
+    """動態埠監聽器，雙鎖分停收與排空"""
 
     def __init__(
         self,
@@ -2118,6 +2320,8 @@ class RpcServerListener:
         auth_token: Optional[str] = None,
         max_frame_bytes: int = MAX_FRAME_BYTES,
     ) -> None:
+        """入工作區->驗權建雙鎖->回實例"""
+        _RpcHostSurfaceGuard.check("RpcServerListener")
         self._workspace_root = workspace_root
         self._handler = handler
         self._boot_id = boot_id or uuid.uuid4().hex
@@ -2138,10 +2342,12 @@ class RpcServerListener:
 
     @property
     def endpoint(self) -> Optional[RpcEndpointInfo]:
+        """入監聽器->持鎖讀端點->回端點"""
         with self._admitted_cond:
             return self._endpoint
 
     def start(self, *, pid: Optional[int] = None) -> RpcEndpointInfo:
+        """入pid->綁埠啟接受緒->回端點"""
         with self._stop_lock:
             with self._admitted_cond:
                 if self._server_sock is not None:
@@ -2177,6 +2383,7 @@ class RpcServerListener:
             return info
 
     def stop_accepting(self) -> None:
+        """入監聽器->關埠收握手緒->回None"""
         with self._stop_lock:
             with self._admitted_cond:
                 self._stop_accept = True
@@ -2200,7 +2407,8 @@ class RpcServerListener:
                 ht.join(timeout=1.0)
 
     def flush_inbound_controls(self, timeout_sec: float = 1.0) -> None:
-        safe_sec = max(0.05, require_non_none(validate_non_negative_sec(timeout_sec, label="timeout_sec")))
+        """入秒->等握手逐通道排空->回None"""
+        safe_sec = clamp_wait_sec(timeout_sec, min_sec=0.05, allow_inf=False, allow_none=False, label="timeout_sec")
         deadline = time.monotonic() + safe_sec
         with self._admitted_cond:
             while self._admitted_handshakes > 0 and time.monotonic() < deadline:
@@ -2210,6 +2418,7 @@ class RpcServerListener:
             ch.wait_inbound_controls_flushed(timeout_sec=max(0.05, deadline - time.monotonic()))
 
     def close_all(self) -> None:
+        """入監聽器->停收排空強關->回None"""
         self.stop_accepting()
         self.flush_inbound_controls(timeout_sec=1.0)
         with self._admitted_cond:
@@ -2220,6 +2429,7 @@ class RpcServerListener:
             ch.close()
 
     def _accept_loop(self) -> None:
+        """入執行緒->取號誌啟握手->退出"""
         while True:
             with self._admitted_cond:
                 srv = None if self._stop_accept else self._server_sock
@@ -2259,10 +2469,12 @@ class RpcServerListener:
                     raise
 
     def _remove_closed_channel(self, ch: MultiplexedChannel) -> None:
+        """入已關通道->持鎖移除->回None"""
         with self._admitted_cond:
             self._channels.discard(ch)
 
     def _try_admit_handshake_sock(self, conn: socket.socket) -> bool:
+        """入已驗sock->驗未停增數->回bool"""
         with self._admitted_cond:
             self._handshaking_socks.discard(conn)
             if self._stop_accept or self._closed_all:
@@ -2271,6 +2483,7 @@ class RpcServerListener:
             return True
 
     def _finish_admitted_handshake(self, ch: Optional[MultiplexedChannel]) -> None:
+        """入新通道->納管或退件關->回None"""
         reject = False
         with self._admitted_cond:
             if ch is not None:
@@ -2284,6 +2497,7 @@ class RpcServerListener:
             ch.close()
 
     def _handshake_client(self, conn: socket.socket) -> None:
+        """入sock->驗HELLO建通道->回None"""
         try:
             with self._admitted_cond:
                 info = None if self._stop_accept else self._endpoint

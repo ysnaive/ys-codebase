@@ -18,7 +18,7 @@
 ```python
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -52,6 +52,9 @@ def atomic_write_bytes(dest: HostPath, data: bytes, *, before_replace: Optional[
     ...
 
 def atomic_write_json(dest: HostPath, payload: JsonObject, *, before_replace: Optional[BeforeReplaceHook]=None, file_mode: Optional[int]=None) -> None:
+    ...
+
+def ensure_private_dir(target_dir: HostPath) -> None:
     ...
 
 def has_symlink_raw_path(raw_path: str) -> bool:
@@ -90,6 +93,9 @@ def silent_unlink(target: HostPath) -> None:
 def silent_unlink_contained(root: HostPath, *parts: str) -> None:
     ...
 
+def sync_tree_from_manifest(target_dir: HostPath, files_map: Mapping[str, bytes], *, dirs: Sequence[str]=(), exists: bool=True, private_mode: bool=False) -> None:
+    ...
+
 def try_acquire_contained_lock(root: HostPath, *parts: str, shared: bool=True, timeout_sec: Optional[float]=None, cancel_token: Optional[CancellationToken]=None) -> Optional[FileLock]:
     ...
 
@@ -99,7 +105,7 @@ def try_resolve_contained_subpath(root: HostPath, *parts: str) -> Optional[HostP
 def unlink_owner_under_pin(owner_path: HostPath, pin_path: HostPath, after_unlink: Callable[[], None], *, grace_timeout_sec: float=5.0) -> None:
     ...
 
-def walk_nonsymlink_dir_tree(root_dir: str, *, ignored_dir_prefixes: tuple[str, ...]=('.tmp_', '.staging_', '__pycache__'), ignored_dir_names: frozenset[str]=frozenset()) -> Iterator[tuple[str, tuple[os.DirEntry[str], ...]]]:
+def walk_nonsymlink_dir_tree(root_dir: str, *, ignored_dir_prefixes: tuple[str, ...]=('.tmp_', '.staging_', '__pycache__'), ignored_dir_names: frozenset[str]=frozenset(), skip_non_utf8: bool=True) -> Iterator[tuple[str, tuple[os.DirEntry[str], ...]]]:
     ...
 
 def write_cross_proc_owner_json(owner_path: HostPath, payload: JsonObject) -> None:
