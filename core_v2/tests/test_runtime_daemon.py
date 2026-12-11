@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields
 import _thread
+import inspect
 import os
 from pathlib import Path
 import shutil
@@ -11,6 +12,7 @@ import sys
 import threading
 import time
 import tracemalloc
+import types
 from typing import Callable, Optional, Sequence
 from unittest import mock
 
@@ -72,6 +74,7 @@ from core.execution.runtime import (
     StepFlight,
     Task,
     TaskContext,
+    TaskExposure,
     TaskMetadata,
     TaskOutcome,
     TaskRouteSpec,
@@ -3418,6 +3421,12 @@ def run_runtime_daemon_suite(tmp_root: Path, venv_py: Path) -> None:
         _verify_env_allowlist_frozen_import_guard_and_quiesce_cfg_resume(suite_root)
         _verify_quiesce_dynamic_routes_coalesce_cascade_and_late_modules_watch(suite_root)
         _verify_boot_file_cleanup_and_tier0_slot_aba(suite_root, venv_py)
+        log("[RUNTIME-DAEMON] Verifying C-1 module public SDK DAG, Tier 0/1 isolation, and reverse-DAG reload...")
+        _verify_module_public_sdk_dag_and_reload(suite_root, venv_py)
+        log("[RUNTIME-DAEMON] Verifying C-2 ModuleDescriptor.venv_group case-insensitive guard...")
+        _verify_venv_group_case_insensitive_contract(suite_root)
+        log("[RUNTIME-DAEMON] Verifying C-3 periodic persistence, long-period TTL exemption, and recent bg errors...")
+        _verify_periodic_persistence_long_ttl_and_bg_errors(suite_root)
         log("[RUNTIME-DAEMON] All checks passed.")
     finally:
         force_reap_tmp_root_orphans(suite_root)
@@ -4887,3 +4896,872 @@ def _verify_tier0_slot_aba_load_and_init(tmp_root: Path) -> None:
         load_go.set()
         init_go.set()
         _ = reg.unload_all_modules()
+
+
+
+class _StaticDescProvider:
+    """Minimal static ModuleProviderPort for SDK DAG and multi-workspace tests."""
+
+    def __init__(self, descriptors: Sequence[ModuleDescriptor]) -> None:
+        self._descs = tuple(descriptors)
+
+    def list_modules(self) -> Sequence[ModuleDescriptor]:
+        return self._descs
+
+    def get_module(self, module_id: ModuleId) -> Optional[ModuleDescriptor]:
+        for desc in self._descs:
+            if desc.module_id == module_id:
+                return desc
+        return None
+
+    def reload(self) -> None:
+        return None
+
+
+def _write_sdk_consumer_entry(mod_dir: Path, mod_id: str) -> None:
+    (mod_dir / "module_entry.py").write_text(
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
+        "import importlib\n"
+        "import os\n"
+        "from core.surface.sdk import Module, TaskContext, task\n"
+        "from yscb.dep_alpha.sdk import ALPHA_ECHO_REF, AlphaInDto, AlphaOutDto, SDK_VER\n"
+        "from yscb.dep_alpha.sdk.models import AlphaNote, SDK_VER as MODEL_VER\n"
+        "import yscb.dep_alpha.sdk\n"
+        "from yscb.dep_single.sdk import SINGLE_VER, SingleDto\n\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class ConsumerIn:\n"
+        "    msg: str\n\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class ConsumerOut:\n"
+        "    sdk_ver: str\n"
+        "    model_ver: str\n"
+        "    shell_ver: str\n"
+        "    shell_leaked: bool\n"
+        "    sub_blocked: bool\n"
+        "    single_label: str\n"
+        "    echo: str\n"
+        "    out_sdk_ver: str\n"
+        "    reply_note: str\n"
+        "    dto_module: str\n"
+        "    pid: int\n\n"
+        "class ConsumerMod(Module):\n"
+        f"    id = {mod_id!r}\n\n"
+        "    @task(name='run')\n"
+        "    def run(self, req: ConsumerIn, ctx: TaskContext) -> ConsumerOut:\n"
+        "        _ = self\n"
+        "        shell_ver = yscb.dep_alpha.sdk.SDK_VER\n"
+        "        shell_leaked = False\n"
+        "        try:\n"
+        "            _ = yscb.unauth_c\n"
+        "            shell_leaked = True\n"
+        "        except AttributeError:\n"
+        "            pass\n"
+        "        try:\n"
+        "            _ = yscb.dep_single\n"
+        "            shell_leaked = True\n"
+        "        except AttributeError:\n"
+        "            pass\n"
+        "        sub_blocked = False\n"
+        "        try:\n"
+        "            importlib.import_module('yscb.dep_single.sdk.nope')\n"
+        "        except ImportError:\n"
+        "            sub_blocked = True\n"
+        "        out = ctx.call(ALPHA_ECHO_REF, AlphaInDto(msg=req.msg, note=AlphaNote(tag='in_note')))\n"
+        "        if not out.ok or not isinstance(out.value, AlphaOutDto) or not isinstance(out.value.note, AlphaNote):\n"
+        "            raise RuntimeError(f'Typed SDK ctx.call failed: {out}')\n"
+        "        single_dto = SingleDto(label=SINGLE_VER)\n"
+        "        return ConsumerOut(\n"
+        "            sdk_ver=SDK_VER,\n"
+        "            model_ver=MODEL_VER,\n"
+        "            shell_ver=shell_ver,\n"
+        "            shell_leaked=shell_leaked,\n"
+        "            sub_blocked=sub_blocked,\n"
+        "            single_label=single_dto.label,\n"
+        "            echo=out.value.echo,\n"
+        "            out_sdk_ver=out.value.sdk_ver,\n"
+        "            reply_note=out.value.note.tag,\n"
+        "            dto_module=AlphaInDto.__module__,\n"
+        "            pid=os.getpid(),\n"
+        "        )\n\n"
+        "def create_module():\n"
+        "    return ConsumerMod().to_yscb_module()\n",
+        encoding="utf-8",
+    )
+
+
+def _write_sdk_try_entry(mod_dir: Path, mod_id: str, import_stmt: str) -> None:
+    (mod_dir / "module_entry.py").write_text(
+        "from core.surface.sdk import Module, TaskContext, task\n\n"
+        "class TryMod(Module):\n"
+        f"    id = {mod_id!r}\n\n"
+        "    @task(name='try_sdk')\n"
+        "    def try_sdk(self, ctx: TaskContext) -> str:\n"
+        "        _ = (self, ctx)\n"
+        "        VAL = ''\n"
+        "        try:\n"
+        f"            {import_stmt}\n"
+        "            return f'ok:{VAL}'\n"
+        "        except ImportError as exc:\n"
+        "            return f'err:{exc}'\n\n"
+        "def create_module():\n"
+        "    return TryMod().to_yscb_module()\n",
+        encoding="utf-8",
+    )
+
+
+def _verify_sdk_negative_guards_and_cycles(tmp_root: Path) -> None:
+    ws_dir = tmp_root / "ws_sdk_neg_cycles"
+    ws_hp = HostPath(ws_dir)
+    mods_root = ws_dir / ".modules"
+    d_priv = mods_root / "bad-priv"
+    d_rel = mods_root / "bad-rel"
+    d_3p = mods_root / "bad-thirdparty"
+    d_boot = mods_root / "bad-bootstrap"
+    d_fnd = mods_root / "bad-fnd"
+    d_gcd = mods_root / "bad-gcd"
+    d_ca = mods_root / "cyc-a"
+    d_cb = mods_root / "cyc-b"
+    for d in (d_priv, d_rel, d_3p, d_boot, d_fnd, d_gcd, d_ca, d_cb):
+        d.mkdir(parents=True, exist_ok=True)
+    (d_priv / "private_helper.py").write_text("SECRET = 'priv'\n", encoding="utf-8")
+    (d_priv / "sdk.py").write_text("import private_helper\nVAL = private_helper.SECRET\n", encoding="utf-8")
+    _write_sdk_try_entry(d_priv, "bad-priv", "from yscb.bad_priv.sdk import VAL")
+    (d_rel / "private_helper.py").write_text("SECRET = 'priv'\n", encoding="utf-8")
+    (d_rel / "sdk").mkdir(parents=True, exist_ok=True)
+    (d_rel / "sdk" / "__init__.py").write_text("from .. import private_helper\nVAL = private_helper.SECRET\n", encoding="utf-8")
+    _write_sdk_try_entry(d_rel, "bad-rel", "from yscb.bad_rel.sdk import VAL")
+    (d_3p / "sdk.py").write_text("import tests._harness\nVAL = str(tests._harness.__name__)\n", encoding="utf-8")
+    _write_sdk_try_entry(d_3p, "bad-thirdparty", "from yscb.bad_thirdparty.sdk import VAL")
+    (d_boot / "sdk.py").write_text("import core.surface.bootstrap\nVAL = str(core.surface.bootstrap.__name__)\n", encoding="utf-8")
+    _write_sdk_try_entry(d_boot, "bad-bootstrap", "from yscb.bad_bootstrap.sdk import VAL")
+    (d_fnd / "sdk.py").write_text("from core.foundation import spawn_detached\nVAL = str(spawn_detached)\n", encoding="utf-8")
+    _write_sdk_try_entry(d_fnd, "bad-fnd", "from yscb.bad_fnd.sdk import VAL")
+    (d_gcd / "sdk.py").write_text("import sys\n_fi = sys.modules['_frozen_importlib']\nVAL = str(_fi._gcd_import('tests._harness'))\n", encoding="utf-8")
+    _write_sdk_try_entry(d_gcd, "bad-gcd", "from yscb.bad_gcd.sdk import VAL")
+    (d_ca / "sdk.py").write_text("from yscb.cyc_b.sdk import VAL_B\nVAL = f'a:{VAL_B}'\n", encoding="utf-8")
+    _write_sdk_try_entry(d_ca, "cyc-a", "from yscb.cyc_a.sdk import VAL")
+    (d_cb / "sdk.py").write_text("from yscb.cyc_a.sdk import VAL\nVAL_B = f'b:{VAL}'\n", encoding="utf-8")
+    _write_sdk_try_entry(d_cb, "cyc-b", "from yscb.cyc_b.sdk import VAL_B as VAL")
+    descs = (
+        ModuleDescriptor(ModuleId("bad-priv"), HostPath(d_priv)),
+        ModuleDescriptor(ModuleId("bad-rel"), HostPath(d_rel)),
+        ModuleDescriptor(ModuleId("bad-thirdparty"), HostPath(d_3p)),
+        ModuleDescriptor(ModuleId("bad-bootstrap"), HostPath(d_boot)),
+        ModuleDescriptor(ModuleId("bad-fnd"), HostPath(d_fnd)),
+        ModuleDescriptor(ModuleId("bad-gcd"), HostPath(d_gcd)),
+        ModuleDescriptor(ModuleId("cyc-a"), HostPath(d_ca), direct_dependencies=(ModuleId("cyc-b"),)),
+        ModuleDescriptor(ModuleId("cyc-b"), HostPath(d_cb), direct_dependencies=(ModuleId("cyc-a"),)),
+    )
+    disp = RuntimeDispatcher(
+        workspace_root=ws_hp,
+        cache_dir=ws_hp.join(".cache"),
+        module_provider=_StaticDescProvider(descs),
+        options=DispatcherHostOptions(is_daemon_host=True, connection_config=DaemonConnectionConfig(enabled=False, auto_spawn=False)),
+    )
+    try:
+        disp.container_lifecycle.transition_boot_phase(ContainerState.READY)
+        for mod_name in ("bad-priv", "bad-rel", "bad-thirdparty", "bad-bootstrap", "bad-fnd", "bad-gcd"):
+            res = disp.invoke(InvokeRequest(TaskId(f"{mod_name}.try_sdk"), {}, ws_hp, ws_hp))
+            check(res.ok and isinstance(res.value, str) and res.value.startswith("err:"), f"Expected ImportError for {mod_name}: {res}")
+        res_cyc = disp.invoke(InvokeRequest(TaskId("cyc-a.try_sdk"), {}, ws_hp, ws_hp))
+        check(
+            res_cyc.ok and isinstance(res_cyc.value, str) and res_cyc.value.startswith("err:") and "Circular" in res_cyc.value,
+            f"Expected circular SDK ImportError: {res_cyc}",
+        )
+        leftover = [
+            k for k in sys.modules
+            if k.startswith("_yscb_v2_sdk_")
+            and any(tag in k for tag in ("bad_priv", "bad_rel", "bad_thirdparty", "bad_bootstrap", "bad_fnd", "bad_gcd", "cyc_a", "cyc_b"))
+        ]
+        check(leftover == [], f"Broken SDK entries leaked in sys.modules: {leftover}")
+        (d_cb / "sdk.py").write_text("VAL_B = 'fixed_b'\n", encoding="utf-8")
+        res_fixed = disp.invoke(InvokeRequest(TaskId("cyc-a.try_sdk"), {}, ws_hp, ws_hp))
+        check(res_fixed.ok and res_fixed.value == "ok:a:fixed_b", f"SDK cycle failure poisoned cache: {res_fixed}")
+    finally:
+        disp.shutdown(grace_ms=200)
+        ProtectedModuleLoader.invalidate_module_sdk(ws_hp.comparison_key)
+
+
+def _verify_sdk_multi_workspace_isolation(tmp_root: Path) -> None:
+    ws_pairs: list[tuple[HostPath, RuntimeDispatcher, str]] = []
+    try:
+        for idx, ver_tag in ((1, "ws1_sdk_v1"), (2, "ws2_sdk_v2")):
+            ws_dir = tmp_root / f"ws_sdk_iso_{idx}"
+            ws_hp = HostPath(ws_dir)
+            d_dep = ws_dir / ".modules" / "dep-alpha"
+            d_con = ws_dir / ".modules" / "consumer-b"
+            d_dep.mkdir(parents=True, exist_ok=True)
+            d_con.mkdir(parents=True, exist_ok=True)
+            (d_dep / "sdk.py").write_text(f"WS_SDK_VER = {ver_tag!r}\n", encoding="utf-8")
+            (d_dep / "module_entry.py").write_text(
+                "from core.surface.sdk import Module, TaskContext, task\n"
+                "from yscb.dep_alpha.sdk import WS_SDK_VER\n\n"
+                "class DepIsoMod(Module):\n"
+                "    id = 'dep-alpha'\n"
+                "    @task(name='ver')\n"
+                "    def ver(self, ctx: TaskContext) -> str:\n"
+                "        _ = (self, ctx)\n"
+                "        return WS_SDK_VER\n\n"
+                "def create_module():\n"
+                "    return DepIsoMod().to_yscb_module()\n",
+                encoding="utf-8",
+            )
+            (d_con / "module_entry.py").write_text(
+                "from core.surface.sdk import Module, TaskContext, task\n"
+                "from yscb.dep_alpha.sdk import WS_SDK_VER\n\n"
+                "class ConIsoMod(Module):\n"
+                "    id = 'consumer-b'\n"
+                "    @task(name='ver')\n"
+                "    def ver(self, ctx: TaskContext) -> str:\n"
+                "        _ = (self, ctx)\n"
+                "        return WS_SDK_VER\n\n"
+                "def create_module():\n"
+                "    return ConIsoMod().to_yscb_module()\n",
+                encoding="utf-8",
+            )
+            descs = (
+                ModuleDescriptor(ModuleId("dep-alpha"), HostPath(d_dep)),
+                ModuleDescriptor(ModuleId("consumer-b"), HostPath(d_con), direct_dependencies=(ModuleId("dep-alpha"),)),
+            )
+            disp = RuntimeDispatcher(
+                workspace_root=ws_hp,
+                cache_dir=ws_hp.join(".cache"),
+                module_provider=_StaticDescProvider(descs),
+                options=DispatcherHostOptions(
+                    is_daemon_host=True,
+                    connection_config=DaemonConnectionConfig(enabled=False, auto_spawn=False),
+                ),
+            )
+            disp.container_lifecycle.transition_boot_phase(ContainerState.READY)
+            ws_pairs.append((ws_hp, disp, ver_tag))
+        for ws_hp, disp, expected_ver in ws_pairs:
+            out = disp.invoke(InvokeRequest(TaskId("consumer-b.ver"), {}, ws_hp, ws_hp))
+            check(out.ok and out.value == expected_ver, f"Multi-workspace SDK mismatch: got={out}, want={expected_ver}")
+        ws1_hp, disp1, ver1 = ws_pairs[0]
+        recheck = disp1.invoke(InvokeRequest(TaskId("consumer-b.ver"), {}, ws1_hp, ws1_hp))
+        check(recheck.ok and recheck.value == ver1, f"Workspace 1 SDK polluted by workspace 2: {recheck}")
+    finally:
+        for ws_hp, disp, _ in reversed(ws_pairs):
+            disp.shutdown(grace_ms=200)
+            ProtectedModuleLoader.invalidate_module_sdk(ws_hp.comparison_key)
+
+
+def _verify_venv_group_case_insensitive_contract(tmp_root: Path) -> None:
+    mod_dir = tmp_root / "ws_venv_group_case" / ".modules" / "case_probe"
+    mod_dir.mkdir(parents=True, exist_ok=True)
+    mod_hp = HostPath(mod_dir)
+    for bad_group in ("MOD_foo", "Mod_bar", "mOd_baz"):
+        assert_raises_val_error(
+            lambda grp=bad_group: ModuleDescriptor(
+                module_id=ModuleId("case_probe"),
+                module_dir=mod_hp,
+                venv_group=grp,
+            )
+        )
+    ok_desc = ModuleDescriptor(module_id=ModuleId("case_probe"), module_dir=mod_hp, venv_group="grp_mod_ok")
+    check(ok_desc.venv_group == "grp_mod_ok", f"Valid venv_group rejected: {ok_desc}")
+
+
+def _write_c1_sdk_workspace(ws_dir: Path, venv_py: Path) -> tuple[tuple[ModuleDescriptor, ...], Path]:
+    mods_root = ws_dir / ".modules"
+    d_alpha = mods_root / "dep-alpha"
+    d_single = mods_root / "dep-single"
+    d_con0 = mods_root / "consumer-b"
+    d_con1 = mods_root / "consumer-b-t1"
+    d_unauth = mods_root / "unauth-c"
+    for d in (d_alpha / "sdk", d_single, d_con0, d_con1, d_unauth):
+        d.mkdir(parents=True, exist_ok=True)
+    models_py = d_alpha / "sdk" / "models.py"
+    models_py.write_text(
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
+        "from typing import Optional\n"
+        "from core.surface.sdk import TaskRef\n\n"
+        "SDK_VER = 'v1'\n\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class AlphaInDto:\n"
+        "    msg: str\n"
+        "    note: Optional[AlphaNote] = None\n\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class AlphaOutDto:\n"
+        "    echo: str\n"
+        "    sdk_ver: str\n"
+        "    note: Optional[AlphaNote] = None\n\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class AlphaNote:\n"
+        "    tag: str\n\n"
+        "ALPHA_ECHO_REF = TaskRef('dep-alpha.echo', AlphaInDto, AlphaOutDto)\n",
+        encoding="utf-8",
+    )
+    (d_alpha / "sdk" / "__init__.py").write_text(
+        "from .models import ALPHA_ECHO_REF, AlphaInDto, AlphaNote, AlphaOutDto, SDK_VER\n"
+        "_ = (ALPHA_ECHO_REF, AlphaInDto, AlphaNote, AlphaOutDto, SDK_VER)\n"
+        "__all__ = ('ALPHA_ECHO_REF', 'AlphaInDto', 'AlphaNote', 'AlphaOutDto', 'SDK_VER')\n",
+        encoding="utf-8",
+    )
+    (d_alpha / "module_entry.py").write_text(
+        "from core.surface.sdk import Module, TaskContext, task\n"
+        "from yscb.dep_alpha.sdk import AlphaInDto, AlphaNote, AlphaOutDto, SDK_VER\n\n"
+        "class DepAlphaMod(Module):\n"
+        "    id = 'dep-alpha'\n\n"
+        "    @task(name='echo')\n"
+        "    def echo(self, req: AlphaInDto, ctx: TaskContext) -> AlphaOutDto:\n"
+        "        _ = (self, ctx)\n"
+        "        note_tag = req.note.tag if req.note is not None else 'none'\n"
+        "        return AlphaOutDto(echo=f'{req.msg}:{note_tag}:{SDK_VER}', sdk_ver=SDK_VER, note=AlphaNote(tag=f'reply:{note_tag}'))\n\n"
+        "def create_module():\n"
+        "    return DepAlphaMod().to_yscb_module()\n",
+        encoding="utf-8",
+    )
+    (d_single / "sdk.py").write_text(
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n\n"
+        "SINGLE_VER = 's1'\n\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class SingleDto:\n"
+        "    label: str\n",
+        encoding="utf-8",
+    )
+    (d_single / "module_entry.py").write_text(
+        "from core.surface.sdk import Module, TaskContext, task\n"
+        "from yscb.dep_single.sdk import SINGLE_VER, SingleDto\n\n"
+        "class DepSingleMod(Module):\n"
+        "    id = 'dep-single'\n\n"
+        "    @task(name='ping')\n"
+        "    def ping(self, req: SingleDto, ctx: TaskContext) -> SingleDto:\n"
+        "        _ = (self, ctx)\n"
+        "        return SingleDto(label=f'{req.label}:{SINGLE_VER}')\n\n"
+        "def create_module():\n"
+        "    return DepSingleMod().to_yscb_module()\n",
+        encoding="utf-8",
+    )
+    _write_sdk_consumer_entry(d_con0, "consumer-b")
+    _write_sdk_consumer_entry(d_con1, "consumer-b-t1")
+    (d_unauth / "module_entry.py").write_text(
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
+        "import importlib\n"
+        "from core.surface.sdk import Module, TaskContext, task\n\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class UnauthIn:\n"
+        "    internal_sdk_mod: str\n\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class UnauthOut:\n"
+        "    transitive_blocked: bool\n"
+        "    undeclared_blocked: bool\n"
+        "    internal_blocked: bool\n"
+        "    bare_yscb_blocked: bool\n"
+        "    non_sdk_blocked: bool\n\n"
+        "class UnauthMod(Module):\n"
+        "    id = 'unauth-c'\n\n"
+        "    @task(name='probe')\n"
+        "    def probe(self, req: UnauthIn, ctx: TaskContext) -> UnauthOut:\n"
+        "        _ = (self, ctx)\n"
+        "        flags = {'tr': False, 'un': False, 'in': False, 'by': False, 'ns': False}\n"
+        "        try:\n"
+        "            importlib.import_module('yscb.dep_alpha.sdk')\n"
+        "        except ImportError:\n"
+        "            flags['tr'] = True\n"
+        "        try:\n"
+        "            importlib.import_module('yscb.dep_single.sdk')\n"
+        "        except ImportError:\n"
+        "            flags['un'] = True\n"
+        "        try:\n"
+        "            importlib.import_module(req.internal_sdk_mod)\n"
+        "        except ImportError:\n"
+        "            flags['in'] = True\n"
+        "        try:\n"
+        "            importlib.import_module('yscb')\n"
+        "        except ImportError:\n"
+        "            flags['by'] = True\n"
+        "        try:\n"
+        "            importlib.import_module('yscb.consumer_b.module_entry')\n"
+        "        except ImportError:\n"
+        "            flags['ns'] = True\n"
+        "        return UnauthOut(flags['tr'], flags['un'], flags['in'], flags['by'], flags['ns'])\n\n"
+        "def create_module():\n"
+        "    return UnauthMod().to_yscb_module()\n",
+        encoding="utf-8",
+    )
+    descs = (
+        ModuleDescriptor(ModuleId("dep-alpha"), HostPath(d_alpha)),
+        ModuleDescriptor(ModuleId("dep-single"), HostPath(d_single)),
+        ModuleDescriptor(
+            ModuleId("consumer-b"),
+            HostPath(d_con0),
+            direct_dependencies=(ModuleId("dep-alpha"), ModuleId("dep-single")),
+        ),
+        ModuleDescriptor(
+            ModuleId("consumer-b-t1"),
+            HostPath(d_con1),
+            venv_group="grp_sdk_t1",
+            venv_python=HostPath(venv_py),
+            declared_tasks=(TaskRouteSpec(task_id=TaskId("consumer-b-t1.run"), exposure=TaskExposure.SDK_ONLY),),
+            direct_dependencies=(ModuleId("dep-alpha"), ModuleId("dep-single")),
+        ),
+        ModuleDescriptor(
+            ModuleId("unauth-c"),
+            HostPath(d_unauth),
+            direct_dependencies=(ModuleId("consumer-b"),),
+        ),
+    )
+    return (descs, models_py)
+
+
+def _verify_module_public_sdk_dag_and_reload(tmp_root: Path, venv_py: Path) -> None:
+    ws_dir = tmp_root / "ws_sdk_dag_reload"
+    ws_hp = HostPath(ws_dir)
+    descs, models_py = _write_c1_sdk_workspace(ws_dir, venv_py)
+    had_yscb = "yscb" in sys.modules
+    prev_yscb = sys.modules.get("yscb")
+    pre_yscb_subs = {k for k in sys.modules if k.startswith("yscb.")}
+    class _FakeHostYscbMod(types.ModuleType):
+        HOST_SENTINEL: str = "launcher_untouched"
+
+    fake_host_yscb = _FakeHostYscbMod("yscb")
+    orig_host_keys = {k for k, _ in inspect.getmembers(fake_host_yscb)}
+    sys.modules["yscb"] = fake_host_yscb
+    disp = RuntimeDispatcher(
+        workspace_root=ws_hp,
+        cache_dir=ws_hp.join(".cache"),
+        module_provider=_StaticDescProvider(descs),
+        options=DispatcherHostOptions(
+            is_daemon_host=True,
+            connection_config=DaemonConnectionConfig(enabled=False, auto_spawn=False),
+        ),
+    )
+    try:
+        disp.container_lifecycle.transition_boot_phase(ContainerState.READY)
+        self_out = disp.invoke(InvokeRequest(TaskId("dep-alpha.echo"), {"msg": "self_ok", "note": {"tag": "n0"}}, ws_hp, ws_hp))
+        check(
+            self_out.ok and isinstance(self_out.value, dict) and self_out.value.get("echo") == "self_ok:n0:v1",
+            f"dep-alpha self SDK import failed: {self_out}",
+        )
+        t0_out = disp.invoke(InvokeRequest(TaskId("consumer-b.run"), {"msg": "t0_hi"}, ws_hp, ws_hp))
+        check(t0_out.ok and isinstance(t0_out.value, dict), f"Tier 0 consumer-b failed: {t0_out}")
+        t0_v = t0_out.value
+        check(
+            t0_v.get("sdk_ver") == "v1"
+            and t0_v.get("model_ver") == "v1"
+            and t0_v.get("shell_ver") == "v1"
+            and t0_v.get("shell_leaked") is False
+            and t0_v.get("sub_blocked") is True
+            and t0_v.get("single_label") == "s1"
+            and t0_v.get("echo") == "t0_hi:in_note:v1"
+            and t0_v.get("out_sdk_ver") == "v1"
+            and t0_v.get("reply_note") == "reply:in_note"
+            and isinstance(t0_v.get("dto_module"), str)
+            and str(t0_v.get("dto_module")).startswith("_yscb_v2_sdk_")
+            and t0_v.get("pid") == os.getpid(),
+            f"Tier 0 SDK payload mismatch: {t0_v}",
+        )
+        t1_out = disp.invoke(InvokeRequest(TaskId("consumer-b-t1.run"), {"msg": "t1_hi"}, ws_hp, ws_hp))
+        check(t1_out.ok and isinstance(t1_out.value, dict), f"Tier 1 consumer-b-t1 failed: {t1_out}")
+        t1_v = t1_out.value
+        check(
+            t1_v.get("sdk_ver") == "v1"
+            and t1_v.get("model_ver") == "v1"
+            and t1_v.get("shell_ver") == "v1"
+            and t1_v.get("shell_leaked") is False
+            and t1_v.get("sub_blocked") is True
+            and t1_v.get("single_label") == "s1"
+            and t1_v.get("echo") == "t1_hi:in_note:v1"
+            and t1_v.get("out_sdk_ver") == "v1"
+            and t1_v.get("reply_note") == "reply:in_note"
+            and isinstance(t1_v.get("pid"), int)
+            and t1_v.get("pid") != os.getpid(),
+            f"Tier 1 SDK payload mismatch: {t1_v}",
+        )
+        unauth_out = disp.invoke(
+            InvokeRequest(TaskId("unauth-c.probe"), {"internal_sdk_mod": str(t0_v.get("dto_module", ""))}, ws_hp, ws_hp)
+        )
+        check(
+            unauth_out.ok
+            and isinstance(unauth_out.value, dict)
+            and all(
+                unauth_out.value.get(k) is True
+                for k in ("transitive_blocked", "undeclared_blocked", "internal_blocked", "bare_yscb_blocked", "non_sdk_blocked")
+            ),
+            f"Negative DAG/internal SDK gate failed: {unauth_out}",
+        )
+        check(
+            sys.modules.get("yscb") is fake_host_yscb
+            and {k for k, _ in inspect.getmembers(fake_host_yscb)} == orig_host_keys
+            and fake_host_yscb.HOST_SENTINEL == "launcher_untouched"
+            and {k for k in sys.modules if k.startswith("yscb.")} == pre_yscb_subs,
+            "Host sys.modules['yscb'] was modified or polluted by virtual SDK imports.",
+        )
+        old_alpha_mod = str(t0_v.get("dto_module", ""))
+        old_alpha_root = old_alpha_mod.split(".", 1)[0]
+        check(old_alpha_mod in sys.modules, f"Expected loaded dep-alpha SDK in sys.modules: {old_alpha_mod}")
+        # Invalidating prefix-sibling module 'dep' must NOT evict 'dep-alpha' SDK
+        ProtectedModuleLoader.invalidate_module_sdk(ws_hp.comparison_key, ModuleId("dep"))
+        check(old_alpha_mod in sys.modules, f"Invalidating prefix 'dep' mistakenly evicted '{old_alpha_mod}'")
+        models_py.write_text(
+            models_py.read_text(encoding="utf-8").replace("SDK_VER = 'v1'", "SDK_VER = 'v2'"),
+            encoding="utf-8",
+        )
+        evicted_codec_pfxs: list[str] = []
+        orig_evict = DataclassCodec.evict_module_prefix
+
+        def _spy_evict(pfx: str) -> None:
+            evicted_codec_pfxs.append(pfx)
+            orig_evict(pfx)
+
+        with mock.patch.object(DataclassCodec, "evict_module_prefix", side_effect=_spy_evict):
+            disp.reload_affected_modules(frozenset({ModuleId("dep-alpha")}))
+        check(
+            old_alpha_mod not in sys.modules
+            and old_alpha_root not in sys.modules
+            and old_alpha_root in evicted_codec_pfxs,
+            f"Reload did not evict old SDK module/codec cache for {old_alpha_root}: evicted={evicted_codec_pfxs}",
+        )
+        t0_v2 = disp.invoke(InvokeRequest(TaskId("consumer-b.run"), {"msg": "t0_v2"}, ws_hp, ws_hp))
+        check(
+            t0_v2.ok
+            and isinstance(t0_v2.value, dict)
+            and t0_v2.value.get("sdk_ver") == "v2"
+            and t0_v2.value.get("model_ver") == "v2"
+            and t0_v2.value.get("shell_ver") == "v2"
+            and t0_v2.value.get("echo") == "t0_v2:in_note:v2",
+            f"Reverse-DAG reload did not update Tier 0 consumer-b: {t0_v2}",
+        )
+        t1_v2 = disp.invoke(InvokeRequest(TaskId("consumer-b-t1.run"), {"msg": "t1_v2"}, ws_hp, ws_hp))
+        check(
+            t1_v2.ok
+            and isinstance(t1_v2.value, dict)
+            and t1_v2.value.get("sdk_ver") == "v2"
+            and t1_v2.value.get("model_ver") == "v2"
+            and t1_v2.value.get("echo") == "t1_v2:in_note:v2"
+            and t1_v2.value.get("pid") != os.getpid(),
+            f"Reverse-DAG reload did not update Tier 1 consumer-b-t1: {t1_v2}",
+        )
+    finally:
+        disp.shutdown(grace_ms=300)
+        ProtectedModuleLoader.invalidate_module_sdk(ws_hp.comparison_key)
+        if had_yscb and prev_yscb is not None:
+            sys.modules["yscb"] = prev_yscb
+        else:
+            sys.modules.pop("yscb", None)
+    _verify_sdk_negative_guards_and_cycles(tmp_root)
+    _verify_sdk_multi_workspace_isolation(tmp_root)
+
+
+def _verify_periodic_state_persistence_and_resilience(tmp_root: Path) -> None:
+    ws_per = HostPath(tmp_root / "ws_periodic_persist")
+    ws_per.path.mkdir(parents=True, exist_ok=True)
+    state_path = ws_per.join(".cache", "daemon", "periodic_state.json")
+    tick_lock = threading.Lock()
+    tick_count = [0]
+    tick_ev = threading.Event()
+    per_errors: list[ErrorDetail] = []
+
+    class _PersistPerTask(Task[_InMemReqDto, _InMemRespDto]):
+        def __init__(self) -> None:
+            self._meta = TaskMetadata(
+                task_id=TaskId("per_persist.tick"),
+                input_type=_InMemReqDto,
+                output_type=_InMemRespDto,
+                periodic=PeriodicScheduleSpec(default_interval_sec=60.0),
+            )
+
+        @property
+        def metadata(self) -> TaskMetadata[_InMemReqDto, _InMemRespDto]:
+            return self._meta
+
+        def run(self, req: _InMemReqDto, _ctx: TaskContext) -> _InMemRespDto:
+            return _InMemRespDto(echo=req.key)
+
+    class _PersistPerMod(YscbModule):
+        @property
+        def module_id(self) -> ModuleId:
+            return ModuleId("per_persist")
+
+        def tasks(self) -> Sequence[BoundTask]:
+            return (_PersistPerTask(),)
+
+    disp = RuntimeDispatcher(
+        workspace_root=ws_per,
+        cache_dir=ws_per.join(".cache"),
+        module_provider=_EmptyModuleProvider(),
+        options=DispatcherHostOptions(
+            is_daemon_host=True,
+            connection_config=DaemonConnectionConfig(enabled=False, auto_spawn=False),
+            in_memory_modules=(_PersistPerMod(),),
+        ),
+    )
+
+    def _exec_tick(_tid: TaskId) -> None:
+        with tick_lock:
+            tick_count[0] += 1
+        tick_ev.set()
+
+    def _new_loop() -> PeriodicTriggerLoop:
+        return PeriodicTriggerLoop(
+            dispatcher=disp,
+            config_view=None,
+            can_run_background=lambda: True,
+            execute_periodic_task=_exec_tick,
+            on_error=per_errors.append,
+            state_path=state_path,
+        )
+
+    try:
+        disp.container_lifecycle.transition_boot_phase(ContainerState.READY)
+        loop1 = _new_loop()
+        try:
+            loop1.start()
+            check(tick_ev.wait(timeout=3.0), "Initial periodic tick did not fire")
+            wait_until(lambda: (read_json_dict(state_path) or {}).get("per_persist.tick") is not None, timeout_sec=3.0)
+        finally:
+            loop1.stop(drain_timeout_sec=2.0)
+        doc1 = read_json_dict(state_path)
+        check(
+            doc1 is not None
+            and isinstance(doc1.get("per_persist.tick"), (int, float))
+            and abs(float(doc1["per_persist.tick"]) - time.time()) < 15.0,
+            f"periodic_state.json missing valid UTC epoch: {doc1}",
+        )
+
+        # Restart with fresh state_path & interval=60.0 -> must NOT re-run immediately
+        tick_ev.clear()
+        with tick_lock:
+            tick_count[0] = 0
+        loop2 = _new_loop()
+        try:
+            loop2.start()
+            time.sleep(0.22)
+            with tick_lock:
+                c2 = tick_count[0]
+            check(c2 == 0, f"Unexpired periodic task re-ran immediately after restart: count={c2}")
+        finally:
+            loop2.stop(drain_timeout_sec=2.0)
+
+        # Overdue timestamp (now - 120s) -> catches up once immediately, does not spin
+        atomic_write_json(state_path, {"per_persist.tick": time.time() - 120.0})
+        tick_ev.clear()
+        with tick_lock:
+            tick_count[0] = 0
+        loop3 = _new_loop()
+        try:
+            loop3.start()
+            check(tick_ev.wait(timeout=3.0), "Overdue periodic task failed to catch up immediately")
+            time.sleep(0.15)
+            with tick_lock:
+                c3 = tick_count[0]
+            check(c3 == 1, f"Overdue periodic task should run once, got {c3}")
+        finally:
+            loop3.stop(drain_timeout_sec=2.0)
+
+        # Clock rollback (future timestamp +3600s) -> fail-open triggers immediately
+        atomic_write_json(state_path, {"per_persist.tick": time.time() + 3600.0})
+        tick_ev.clear()
+        loop4 = _new_loop()
+        try:
+            loop4.start()
+            check(tick_ev.wait(timeout=3.0), "Clock-rollback periodic state did not fail-open immediately")
+        finally:
+            loop4.stop(drain_timeout_sec=2.0)
+
+        # Corrupt JSON -> fail-open without crash
+        state_path.path.write_text("{not_valid_json", encoding="utf-8")
+        tick_ev.clear()
+        loop5 = _new_loop()
+        try:
+            loop5.start()
+            check(tick_ev.wait(timeout=3.0), "Corrupt periodic_state.json did not fail-open")
+        finally:
+            loop5.stop(drain_timeout_sec=2.0)
+
+        # POSIX Symlink -> fail-open & never overwrites symlink target
+        if os.name != "nt":
+            outside_target = tmp_root / "outside_periodic_target.json"
+            atomic_write_json(HostPath(outside_target), {"sentinel": 1, "per_persist.tick": time.time()})
+            state_path.path.unlink(missing_ok=True)
+            state_path.path.symlink_to(outside_target)
+            tick_ev.clear()
+            loop6 = _new_loop()
+            try:
+                loop6.start()
+                check(tick_ev.wait(timeout=3.0), "Symlink periodic_state.json did not fail-open")
+            finally:
+                loop6.stop(drain_timeout_sec=2.0)
+                outside_doc = read_json_dict(HostPath(outside_target))
+                check(
+                    state_path.path.is_symlink() and outside_doc is not None and outside_doc.get("sentinel") == 1,
+                    f"Symlink periodic_state.json target was mutated: {outside_doc}",
+                )
+                state_path.path.unlink(missing_ok=True)
+        check(per_errors == [], f"Unexpected periodic persistence errors: {per_errors}")
+    finally:
+        disp.shutdown(grace_ms=200)
+
+
+def _verify_periodic_persistence_long_ttl_and_bg_errors(tmp_root: Path) -> None:
+    _verify_periodic_state_persistence_and_resilience(tmp_root)
+
+    ws_ttl = HostPath(tmp_root / "ws_long_period_ttl_and_bg_errors")
+    ws_ttl.path.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(ws_ttl.join("config", "longper.json"), {"enabled": True, "fail_enabled": False})
+    cfg_view = FileConfigView(ws_ttl)
+
+    @dataclass(frozen=True, slots=True)
+    class _LongPerIn:
+        key: str = "ok"
+
+    fail_counter = [0]
+    fail_twenty_ev = threading.Event()
+
+    class _LongPerTask(Task[_LongPerIn, _InMemRespDto]):
+        def __init__(self) -> None:
+            self._meta = TaskMetadata(
+                task_id=TaskId("longper.tick"),
+                input_type=_LongPerIn,
+                output_type=_InMemRespDto,
+                periodic=PeriodicScheduleSpec(
+                    default_interval_sec=2.0,
+                    enabled_config_key="enabled",
+                ),
+            )
+
+        @property
+        def metadata(self) -> TaskMetadata[_LongPerIn, _InMemRespDto]:
+            return self._meta
+
+        def run(self, req: _LongPerIn, _ctx: TaskContext) -> _InMemRespDto:
+            return _InMemRespDto(echo=req.key)
+
+    class _BgFailPerTask(Task[_LongPerIn, _InMemRespDto]):
+        def __init__(self) -> None:
+            self._meta = TaskMetadata(
+                task_id=TaskId("longper.fail_tick"),
+                input_type=_LongPerIn,
+                output_type=_InMemRespDto,
+                periodic=PeriodicScheduleSpec(
+                    default_interval_sec=0.05,
+                    enabled_config_key="fail_enabled",
+                ),
+            )
+
+        @property
+        def metadata(self) -> TaskMetadata[_LongPerIn, _InMemRespDto]:
+            return self._meta
+
+        def run(self, req: _LongPerIn, _ctx: TaskContext) -> _InMemRespDto:
+            idx = fail_counter[0]
+            if idx >= 20:
+                fail_twenty_ev.set()
+                return _InMemRespDto(echo=req.key)
+            fail_counter[0] = idx + 1
+            if fail_counter[0] >= 20:
+                fail_twenty_ev.set()
+            raise RuntimeError(f"bg_fail_{idx} Authorization: Bearer raw_bg_secret_999")
+
+    class _LongPerMod(YscbModule):
+        @property
+        def module_id(self) -> ModuleId:
+            return ModuleId("longper")
+
+        def tasks(self) -> Sequence[BoundTask]:
+            return (_LongPerTask(), _BgFailPerTask())
+
+    disp_ttl = RuntimeDispatcher(
+        workspace_root=ws_ttl,
+        cache_dir=ws_ttl.join(".cache"),
+        module_provider=_EmptyModuleProvider(),
+        options=DispatcherHostOptions(
+            config_view=cfg_view,
+            is_daemon_host=True,
+            connection_config=DaemonConnectionConfig(enabled=False, auto_spawn=False),
+            in_memory_modules=(_LongPerMod(),),
+        ),
+    )
+    daemon_ttl = WorkspaceDaemon(
+        workspace_root=ws_ttl,
+        cache_dir=ws_ttl.join(".cache"),
+        dispatcher=disp_ttl,
+        config_view=cfg_view,
+        watch_config=DaemonWatcherConfig(),
+    )
+    ready_ev = threading.Event()
+    th_ttl = threading.Thread(
+        target=lambda: daemon_ttl.run_forever(ttl_override_sec=0.45, ready_callback=ready_ev.set),
+        name="test-long-period-ttl",
+        daemon=True,
+    )
+    th_ttl.start()
+    try:
+        check(ready_ev.wait(timeout=5.0), "Long-period TTL daemon did not reach READY")
+        time.sleep(0.90)
+        check(th_ttl.is_alive(), "Daemon with enabled long-period task exited prematurely under Idle TTL")
+        snap_exempt = daemon_ttl.snapshot_status()
+        check(
+            snap_exempt.state == DaemonRunState.READY and snap_exempt.idle_ttl_remaining_sec is None,
+            f"Long-period TTL exemption snapshot mismatch: {snap_exempt}",
+        )
+
+        # Trigger 20 real failing periodic background runs with a bearer secret; verify ring cap (16), redaction, and non-destructive status reads
+        atomic_write_json(ws_ttl.join("config", "longper.json"), {"enabled": True, "fail_enabled": True})
+        cfg_view.reload()
+        rel_bg_on = query_daemon_control(ws_ttl.join(".cache"), ws_ttl, FrameKind.CONTROL_RELOAD, {})
+        check(rel_bg_on.get("reloaded") is True, f"CONTROL_RELOAD (bg fail on) failed: {rel_bg_on}")
+        check(fail_twenty_ev.wait(timeout=10.0), f"Failing periodic task did not reach 20 runs: count={fail_counter[0]}")
+        wait_until(lambda: daemon_ttl.snapshot_status().background_error_count >= 20, timeout_sec=5.0)
+        atomic_write_json(ws_ttl.join("config", "longper.json"), {"enabled": True, "fail_enabled": False})
+        cfg_view.reload()
+        rel_bg_off = query_daemon_control(ws_ttl.join(".cache"), ws_ttl, FrameKind.CONTROL_RELOAD, {})
+        check(rel_bg_off.get("reloaded") is True, f"CONTROL_RELOAD (bg fail off) failed: {rel_bg_off}")
+        snap_bg1 = daemon_ttl.snapshot_status()
+        check(
+            len(snap_bg1.recent_background_errors) == 16 and snap_bg1.background_error_count == 20,
+            f"Expected 16 recent bg errors and 20 queued count, got len={len(snap_bg1.recent_background_errors)} count={snap_bg1.background_error_count}",
+        )
+        msgs = [str(item.get("message", "")) for item in snap_bg1.recent_background_errors]
+        check(
+            all("raw_bg_secret_999" not in m and "[REDACTED]" in m for m in msgs)
+            and "bg_fail_4 " in msgs[0]
+            and "bg_fail_19 " in msgs[-1],
+            f"Recent background errors ring/redaction mismatch: {msgs}",
+        )
+        snap_bg2 = daemon_ttl.snapshot_status()
+        check(
+            snap_bg2.recent_background_errors == snap_bg1.recent_background_errors,
+            "Repeated snapshot_status() mutated or cleared recent_background_errors",
+        )
+        drained = daemon_ttl.drain_background_errors()
+        check(
+            len(drained) == 20
+            and "bg_fail_0 " in drained[0].message
+            and "bg_fail_19 " in drained[-1].message,
+            f"drain_background_errors() did not preserve full 20 errors: len={len(drained)}",
+        )
+        snap_bg3 = daemon_ttl.snapshot_status()
+        check(
+            len(snap_bg3.recent_background_errors) == 16 and snap_bg3.background_error_count == 0,
+            f"recent_background_errors should survive drain_background_errors(): {snap_bg3}",
+        )
+
+        # Dynamically disable the long-period task and trigger reload -> TTL resumes without instant shutdown, then exits after ~0.45s
+        atomic_write_json(ws_ttl.join("config", "longper.json"), {"enabled": False})
+        rel_ack = query_daemon_control(ws_ttl.join(".cache"), ws_ttl, FrameKind.CONTROL_RELOAD, {})
+        check(rel_ack is not None and rel_ack.get("reloaded") is True, f"Expected CONTROL_RELOAD ack: {rel_ack}")
+        t_disabled = time.monotonic()
+        snap_resumed = daemon_ttl.snapshot_status()
+        check(
+            th_ttl.is_alive()
+            and snap_resumed.state == DaemonRunState.READY
+            and snap_resumed.idle_ttl_remaining_sec is not None
+            and snap_resumed.idle_ttl_remaining_sec > 0.0,
+            f"Disabling long-period task must restore positive Idle TTL without instant shutdown: {snap_resumed}",
+        )
+        th_ttl.join(timeout=4.0)
+        elapsed_after_disable = time.monotonic() - t_disabled
+        check(
+            not th_ttl.is_alive() and 0.25 <= elapsed_after_disable <= 3.8,
+            f"Daemon did not shut down cleanly after Idle TTL (~0.45s): alive={th_ttl.is_alive()} elapsed={elapsed_after_disable:.3f}s",
+        )
+    finally:
+        daemon_ttl.request_shutdown(force=True)
+        th_ttl.join(timeout=2.0)
+        disp_ttl.shutdown(grace_ms=200)

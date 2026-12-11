@@ -1705,9 +1705,10 @@ class ModuleDescriptor:
     venv_python: Optional[HostPath] = None
     eager_warmup: bool = False
     declared_tasks: tuple[TaskRouteSpec, ...] = ()
+    direct_dependencies: tuple[ModuleId, ...] = ()
 
     def __post_init__(self) -> None:
-        """入欄位->驗路徑群組與路由->過或拋錯"""
+        """入欄位->驗路徑群組路由與直接依賴->過或拋錯"""
         if not isinstance(self.module_id, ModuleId) or not isinstance(self.module_dir, HostPath):
             raise ValueError("ModuleDescriptor requires ModuleId and HostPath.")
         require_pure_str(self.entry_file, "ModuleDescriptor.entry_file", non_empty=True)
@@ -1715,7 +1716,7 @@ class ModuleDescriptor:
             raise ValueError("ModuleDescriptor.entry_file contains NUL or lone surrogates.")
         if self.venv_group is not None:
             require_pure_str(self.venv_group, "ModuleDescriptor.venv_group", non_empty=True)
-            if not re.fullmatch(r"[A-Za-z0-9_-]+", self.venv_group) or self.venv_group.startswith("mod_"):
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", self.venv_group) or self.venv_group.lower().startswith("mod_"):
                 raise ValueError(
                     f"ModuleDescriptor.venv_group must match [A-Za-z0-9_-]+ and not start with 'mod_', got {self.venv_group!r}"
                 )
@@ -1737,6 +1738,18 @@ class ModuleDescriptor:
                 raise ValueError(f"Duplicate task_id '{t.task_id}' in ModuleDescriptor.declared_tasks.")
             seen_tids.add(t.task_id)
         object.__setattr__(self, "declared_tasks", dt_tup)
+        if isinstance(self.direct_dependencies, (str, bytes)) or not isinstance(self.direct_dependencies, Sequence):
+            raise ValueError("ModuleDescriptor.direct_dependencies must be a Sequence of ModuleId.")
+        dd_list: list[ModuleId] = []
+        seen_deps: set[ModuleId] = set()
+        for dep in self.direct_dependencies:
+            if not isinstance(dep, ModuleId):
+                raise ValueError("ModuleDescriptor.direct_dependencies elements must be ModuleId.")
+            if dep == CORE_MODULE_ID or dep == self.module_id or dep in seen_deps:
+                continue
+            seen_deps.add(dep)
+            dd_list.append(dep)
+        object.__setattr__(self, "direct_dependencies", tuple(dd_list))
 
 
 class ModuleProviderPort(Protocol):

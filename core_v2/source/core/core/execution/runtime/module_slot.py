@@ -13,6 +13,7 @@ import dataclasses
 from collections import deque
 from dataclasses import dataclass, field, replace
 from enum import Enum
+import hashlib
 import importlib
 import inspect
 import operator
@@ -62,7 +63,7 @@ from core.execution.runtime.services import (
     resolve_active_profiler,
     unwrap_active_profiler,
 )
-from core.execution.runtime.wire import WorkerEquivReply, WorkerMapBatchReply, WorkerStepReply
+from core.execution.runtime.wire import ModuleSdkCatalogEntry, WorkerEquivReply, WorkerMapBatchReply, WorkerStepReply
 from core.filesystem.vfs import ScopedVfs
 from core.filesystem.fs import (
     IGNORED_FS_PREFIXES,
@@ -87,6 +88,7 @@ from core.foundation.primitives import (
     TaskId,
     invoke_observer_safely,
     require_non_none,
+    require_pure_str,
 )
 
 TIn = TypeVar("TIn")
@@ -95,6 +97,14 @@ TPayload = TypeVar("TPayload")
 TConfig = TypeVar("TConfig")
 
 _SCOPED_PKG_PREFIX = "_yscb_v2_mod_"
+_SDK_PKG_PREFIX = "_yscb_v2_sdk_"
+_SDK_ALLOWED_CORE_MODULES: frozenset[str] = frozenset(
+    {
+        "core.surface.sdk",
+        "core.foundation.primitives",
+        "core.foundation.errors",
+    }
+)
 _FORBIDDEN_BUSINESS_CORE_IMPORT_PREFIXES: tuple[str, ...] = (
     "core.surface.bootstrap",
     "core.surface.cli",
@@ -138,6 +148,7 @@ _FORBIDDEN_BUSINESS_RUNTIME_ATTRS: frozenset[str] = frozenset(
         "SharedWorkspaceState",
         "DaemonRpcInvokeEnvelope",
         "DaemonRpcInvokeReply",
+        "ModuleSdkCatalogEntry",
         "WorkerBootstrapConfig",
         "WorkerCallbackBridge",
         "WorkerCallbackContext",
@@ -485,7 +496,7 @@ def _find_immediate_non_core_import_caller(*, skip_entry_frames: bool = False) -
         while frame is not None:
             code_pkg = finder.lookup_code_owner(frame.f_code)
             mod_name = frame.f_globals.get("__name__")
-            if code_pkg is None and isinstance(mod_name, str) and mod_name.startswith(_SCOPED_PKG_PREFIX):
+            if code_pkg is None and isinstance(mod_name, str) and mod_name.startswith((_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
                 code_pkg = mod_name.split(".", 1)[0]
             if code_pkg is not None:
                 owner = finder.get_package_owner(code_pkg) or code_pkg
@@ -601,7 +612,7 @@ def _find_non_core_scoped_stack_owner() -> Optional[str]:
             pkg = finder.lookup_code_owner(frame.f_code)
             if pkg is None:
                 mod_name = frame.f_globals.get("__name__")
-                if isinstance(mod_name, str) and mod_name.startswith(_SCOPED_PKG_PREFIX):
+                if isinstance(mod_name, str) and mod_name.startswith((_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
                     pkg = mod_name.split(".", 1)[0]
             if pkg is not None:
                 owner = finder.get_package_owner(pkg) or pkg
@@ -671,6 +682,24 @@ def assert_kernel_or_host_control_caller(surface_name: str) -> None:
 register_rpc_host_surface_guard(assert_kernel_or_host_control_caller)
 
 
+def _is_frozen_parent_bootstrap() -> bool:
+    """入()->判是否為frozen載入父套件呼叫->回bool"""
+    cur_f = inspect.currentframe()
+    caller = cur_f.f_back.f_back if (cur_f is not None and cur_f.f_back is not None) else None
+    try:
+        if caller is None:
+            return False
+        mod_nm = caller.f_globals.get("__name__")
+        return mod_nm == "_frozen_importlib" and caller.f_code.co_name in (
+            "_find_and_load_unlocked",
+            "_handle_fromlist",
+            "_call_with_frames_removed",
+        )
+    finally:
+        del caller
+        del cur_f
+
+
 def _infer_caller_scoped_pkg() -> Optional[str]:
     """入()->推呼叫pkg->回str|None"""
     finder = _ScopedFinderState.instance().finder
@@ -689,7 +718,7 @@ def _infer_caller_scoped_pkg() -> Optional[str]:
             if not is_int:
                 return (
                     mod_name.split(".", 1)[0]
-                    if (isinstance(mod_name, str) and mod_name.startswith(_SCOPED_PKG_PREFIX))
+                    if (isinstance(mod_name, str) and mod_name.startswith((_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)))
                     else None
                 )
             frame = frame.f_back
@@ -711,7 +740,7 @@ def _find_enclosing_scoped_pkg() -> Optional[str]:
             if code_pkg is not None:
                 return code_pkg
             mod_name = frame.f_globals.get("__name__")
-            if isinstance(mod_name, str) and mod_name.startswith(_SCOPED_PKG_PREFIX):
+            if isinstance(mod_name, str) and mod_name.startswith((_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
                 return mod_name.split(".", 1)[0]
             if _is_verified_core_frame(frame, finder):
                 if mod_name == __name__:
@@ -857,9 +886,211 @@ def _extract_globals_package_hint(globals_ns: Optional[Mapping[str, object]]) ->
     return None
 
 
-def _assert_same_scoped_owner(caller_pkg: Optional[str], target_fullname: str) -> None:
-    """入p,t->驗pkg同源->回None/拋Err"""
+def _normalize_sdk_workspace_key(workspace_key: str) -> str:
+    """入ws_key->驗非空正規化->回str"""
+    clean_ws = require_pure_str(workspace_key, "workspace_key", non_empty=True)
+    return os.path.normcase(clean_ws)
+
+
+def _sdk_workspace_hash(norm_ws_key: str) -> str:
+    """入ws->雜湊8碼工作區簽章->回str"""
+    return hashlib.sha256(norm_ws_key.encode("utf-8")).hexdigest()[:8]
+
+
+def build_sdk_catalog_entries(descriptors: Sequence[ModuleDescriptor]) -> tuple[ModuleSdkCatalogEntry, ...]:
+    """入描述子序列->擷非core模組SDK目錄->回排序元組"""
+    by_id: dict[ModuleId, ModuleSdkCatalogEntry] = {}
+    for desc in descriptors:
+        if desc.module_id == CORE_MODULE_ID:
+            continue
+        by_id[desc.module_id] = ModuleSdkCatalogEntry(
+            module_id=desc.module_id,
+            module_dir=desc.module_dir,
+            direct_dependencies=desc.direct_dependencies,
+        )
+    return tuple(by_id[mid] for mid in sorted(by_id.keys(), key=lambda m: m.value))
+
+
+def expand_reverse_dependent_modules(
+    seed_modules: frozenset[ModuleId],
+    all_descriptors: Sequence[ModuleDescriptor],
+) -> frozenset[ModuleId]:
+    """入異動模組集與全描述子->沿反向依賴DAG展開下游->回frozenset"""
+    if not seed_modules:
+        return frozenset()
+    rev_adj: dict[ModuleId, list[ModuleId]] = {}
+    for desc in all_descriptors:
+        for dep in desc.direct_dependencies:
+            rev_adj.setdefault(dep, []).append(desc.module_id)
+    expanded: set[ModuleId] = set(seed_modules)
+    queue: deque[ModuleId] = deque(seed_modules)
+    while queue:
+        cur = queue.popleft()
+        for child in rev_adj.get(cur, ()):
+            if child != CORE_MODULE_ID and child not in expanded:
+                expanded.add(child)
+                queue.append(child)
+    return frozenset(expanded)
+
+
+class _YscbVirtualNamespaceShell(types.ModuleType):
+    """單次授權虛擬命名空間殼層;Post-init:僅暴露單一授權子屬性"""
+
+    def __init__(self, name: str, child_name: str, child_obj: object) -> None:
+        """入名與授權子物件->建輕量殼層->回None"""
+        super().__init__(name)
+        self._shell_name = name
+        self._child_name = child_name
+        self._child_obj = child_obj
+
+    def __getattr__(self, attr: str) -> object:
+        """入屬性名->核對單一授權子項->回物件或拋AttributeError"""
+        if attr == self._child_name:
+            return self._child_obj
+        raise AttributeError(f"module {self._shell_name!r} has no attribute {attr!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedVirtualSdkTarget:
+    """解析後之yscb.<mod>.sdk目標描述"""
+
+    mod_pkg: str
+    sub_parts: tuple[str, ...]
+    is_from_mod_import_sdk: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _SdkRootMeta:
+    """已註冊公開SDK根模組之物理邊界與封裝型態"""
+
+    root_dir: Path
+    entry_file: Path
+    is_package: bool
+
+
+def _parse_virtual_sdk_target(
+    raw_name: str,
+    fromlist: Optional[Sequence[object]],
+) -> _ParsedVirtualSdkTarget:
+    """入虛擬名與fromlist->驗yscb.<mod>.sdk語法->回目標或拋ImportError"""
+    if raw_name == "yscb":
+        raise ImportError(
+            "Direct import of virtual namespace 'yscb' is forbidden; import 'yscb.<module>.sdk' instead.",
+            name=raw_name,
+        )
+    parts = raw_name.split(".")
+    if len(parts) < 2 or parts[0] != "yscb" or not parts[1]:
+        raise ImportError(f"Invalid virtual SDK import path '{raw_name}'.", name=raw_name)
+    if len(parts) == 2:
+        only_sdk = bool(fromlist) and all(type(s) is str and s == "sdk" for s in fromlist)
+        if not only_sdk:
+            raise ImportError(
+                f"Module cannot import '{raw_name}'; only 'yscb.<module>.sdk' is exposed.",
+                name=raw_name,
+            )
+        return _ParsedVirtualSdkTarget(mod_pkg=parts[1], sub_parts=(), is_from_mod_import_sdk=True)
+    if parts[2] != "sdk":
+        raise ImportError(
+            f"Module cannot import '{raw_name}'; only 'yscb.<module>.sdk' is exposed.",
+            name=raw_name,
+        )
+    sub_parts = tuple(parts[3:])
+    if any(not seg or seg.startswith(".") for seg in sub_parts):
+        raise ImportError(f"Invalid virtual SDK submodule path '{raw_name}'.", name=raw_name)
+    return _ParsedVirtualSdkTarget(mod_pkg=parts[1], sub_parts=sub_parts, is_from_mod_import_sdk=False)
+
+
+def _assert_sdk_pure_import_allowed(
+    owner_mod: str,
+    sdk_unique_pkg: str,
+    target_mod: str,
+    fromlist: Optional[Sequence[object]] = (),
+    *,
+    is_relative: bool = False,
+) -> None:
+    """入SDK主與目標->執行純契約白名單守門->過或拋ImportError"""
+    if is_relative:
+        if target_mod == sdk_unique_pkg or target_mod.startswith(f"{sdk_unique_pkg}."):
+            return
+        raise ImportError(
+            f"Public SDK of module '{owner_mod}' cannot perform relative import outside sdk/ root ('{target_mod}').",
+            name=target_mod,
+        )
+    if not target_mod:
+        return
+    if target_mod.startswith((_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
+        raise ImportError(
+            f"Public SDK of module '{owner_mod}' cannot import private internal namespace '{target_mod}'.",
+            name=target_mod,
+        )
+    _assert_business_import_allowed(owner_mod, target_mod, fromlist)
+    if target_mod == "core":
+        if bool(fromlist) and all(type(s) is str and s in ("surface", "foundation") for s in fromlist):
+            return
+        raise ImportError(
+            f"Public SDK of module '{owner_mod}' is restricted to pure contract imports; '{target_mod}' is forbidden.",
+            name=target_mod,
+        )
+    if target_mod == "core.surface":
+        if bool(fromlist) and all(type(s) is str and s == "sdk" for s in fromlist):
+            return
+        raise ImportError(
+            f"Public SDK of module '{owner_mod}' is restricted to pure contract imports; '{target_mod}' is forbidden.",
+            name=target_mod,
+        )
+    if target_mod == "core.foundation":
+        if bool(fromlist) and all(type(s) is str and s in ("primitives", "errors") for s in fromlist):
+            return
+        raise ImportError(
+            f"Public SDK of module '{owner_mod}' is restricted to pure contract imports; only 'core.foundation.primitives' and 'core.foundation.errors' are permitted.",
+            name=target_mod,
+        )
+    if target_mod in _SDK_ALLOWED_CORE_MODULES:
+        if target_mod == "core.surface.sdk" and fromlist and any(type(s) is str and s == "advanced" for s in fromlist):
+            raise ImportError(
+                f"Public SDK of module '{owner_mod}' cannot import 'core.surface.sdk.advanced'.",
+                name="core.surface.sdk.advanced",
+            )
+        return
+    if target_mod.startswith("core."):
+        raise ImportError(
+            f"Public SDK of module '{owner_mod}' is restricted to pure contract imports; '{target_mod}' is forbidden.",
+            name=target_mod,
+        )
+    top = target_mod.split(".", 1)[0]
+    if top in sys.stdlib_module_names or top in sys.builtin_module_names:
+        return
+    raise ImportError(
+        f"Public SDK of module '{owner_mod}' cannot import third-party or private module '{target_mod}'; only Python stdlib, pure core contracts, and direct upstream yscb.<dep>.sdk are permitted.",
+        name=target_mod,
+    )
+
+
+def _assert_same_scoped_owner(
+    caller_pkg: Optional[str],
+    target_fullname: str,
+    *,
+    allow_self_sdk_relative: bool = False,
+    deny_scoped_direct_sdk: bool = False,
+) -> None:
+    """入p,t->驗pkg同源與內部SDK禁直引->回None/拋Err"""
     pure_target = str(target_fullname)
+    if str.startswith(pure_target, _SDK_PKG_PREFIX):
+        target_sdk_pkg = str.split(pure_target, ".", 1)[0]
+        st = _ScopedFinderState.instance()
+        if st.is_load_authorized(target_sdk_pkg):
+            return
+        if deny_scoped_direct_sdk and caller_pkg is not None:
+            raise ImportError(
+                f"Direct import of internal SDK namespace '{pure_target}' is forbidden; use 'yscb.<module>.sdk' instead.",
+                name=pure_target,
+            )
+        if allow_self_sdk_relative and caller_pkg == target_sdk_pkg:
+            return
+        raise ImportError(
+            f"Direct import of internal SDK namespace '{pure_target}' is forbidden; use 'yscb.<module>.sdk' instead.",
+            name=pure_target,
+        )
     if not str.startswith(pure_target, _SCOPED_PKG_PREFIX):
         return
     target_pkg = str.split(pure_target, ".", 1)[0]
@@ -892,7 +1123,7 @@ def _check_dunder_import_scoped_target(
     globals_ns: Optional[Mapping[str, object]],
     level: object,
 ) -> _ValidatedDunderImport:
-    """入p,n,l->驗同源->回項/拋Err"""
+    """入p,n,l->驗同源與內部SDK禁直引->回項/拋Err"""
     if not isinstance(name, str):
         raise TypeError(f"__import__() argument 1 must be str, not {type(name).__name__}")
     pure_name = str(name)
@@ -903,19 +1134,200 @@ def _check_dunder_import_scoped_target(
         pkg_hint = _extract_globals_package_hint(globals_ns)
         resolved_abs = ""
         if isinstance(pkg_hint, str) and pkg_hint:
-            if str.startswith(pkg_hint, _SCOPED_PKG_PREFIX):
-                _assert_same_scoped_owner(caller_pkg, pkg_hint)
+            if str.startswith(pkg_hint, (_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
+                _assert_same_scoped_owner(caller_pkg, pkg_hint, allow_self_sdk_relative=True)
             rel_name = "." * norm_level + pure_name
             resolved_abs = str(importlib.util.resolve_name(rel_name, pkg_hint))
-            if str.startswith(resolved_abs, _SCOPED_PKG_PREFIX):
-                _assert_same_scoped_owner(caller_pkg, resolved_abs)
+            if str.startswith(resolved_abs, (_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
+                _assert_same_scoped_owner(caller_pkg, resolved_abs, allow_self_sdk_relative=True)
             safe_globals: Mapping[str, object] = {"__package__": pkg_hint}
         else:
             safe_globals = {}
         return _ValidatedDunderImport(pure_name, norm_level, resolved_abs, safe_globals)
-    if str.startswith(pure_name, _SCOPED_PKG_PREFIX):
-        _assert_same_scoped_owner(caller_pkg, pure_name)
+    if str.startswith(pure_name, (_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
+        _assert_same_scoped_owner(caller_pkg, pure_name, deny_scoped_direct_sdk=True)
     return _ValidatedDunderImport(pure_name, norm_level, "", globals_ns)
+
+
+def _resolve_sdk_entry_file(mod_dir: Path, raw_name: str, target_mod_id: ModuleId) -> tuple[Path, bool]:
+    """入模組目錄->禁symlink解析sdk/__init__.py或sdk.py->回(路徑, 是否封裝)"""
+    sdk_init = mod_dir / "sdk" / "__init__.py"
+    if sdk_init.is_file() and is_contained_nonsymlink_path(mod_dir, sdk_init):
+        return (sdk_init, True)
+    sdk_file = mod_dir / "sdk.py"
+    if sdk_file.is_file() and is_contained_nonsymlink_path(mod_dir, sdk_file):
+        return (sdk_file, False)
+    raise ImportError(
+        f"Module '{target_mod_id}' does not expose a public SDK (missing sdk.py or sdk/__init__.py).",
+        name=raw_name,
+    )
+
+
+def _import_virtual_sdk(
+    caller_pkg: str,
+    raw_name: str,
+    fromlist: Optional[Sequence[object]],
+    *,
+    return_top_shell: bool,
+) -> object:
+    """入呼叫端pkg與虛擬SDK名->驗直接依賴DAG、純契約載入與循環偵測->回模組或單次授權殼"""
+    parsed = _parse_virtual_sdk_target(raw_name, fromlist)
+    st = _ScopedFinderState.instance()
+    finder = st.finder
+    caller_is_sdk = finder.is_sdk_package(caller_pkg)
+    caller_owner = finder.get_package_owner(caller_pkg)
+    ws_key = finder.get_package_workspace(caller_pkg)
+    if caller_owner is None or ws_key is None:
+        raise ImportError(
+            f"Scoped module '{caller_pkg}' is missing workspace metadata required to resolve '{raw_name}'.",
+            name=raw_name,
+        )
+    caller_mod_pkg = caller_owner.replace("-", "_")
+    target_mod_pkg = parsed.mod_pkg
+    target_entry = finder.get_sdk_catalog_entry(ws_key, target_mod_pkg)
+    if target_entry is None and not caller_is_sdk and target_mod_pkg == caller_mod_pkg:
+        caller_root = finder.get_package_root(caller_pkg)
+        if caller_root is not None:
+            caller_deps = finder.get_package_direct_deps(caller_pkg) or frozenset()
+            target_entry = ModuleSdkCatalogEntry(
+                module_id=ModuleId(caller_owner),
+                module_dir=HostPath(caller_root),
+                direct_dependencies=tuple(sorted(caller_deps, key=lambda m: m.value)),
+            )
+    if target_entry is None:
+        raise ImportError(
+            f"Module '{caller_owner}' cannot import 'yscb.{target_mod_pkg}.sdk': target module is not registered in this workspace.",
+            name=raw_name,
+        )
+    if target_mod_pkg != caller_mod_pkg:
+        caller_entry = finder.get_sdk_catalog_entry(ws_key, caller_mod_pkg)
+        if caller_is_sdk:
+            allowed_deps = frozenset(caller_entry.direct_dependencies) if caller_entry is not None else frozenset()
+        else:
+            pkg_deps = finder.get_package_direct_deps(caller_pkg)
+            allowed_deps = (
+                pkg_deps
+                if (pkg_deps is not None and bool(pkg_deps))
+                else (frozenset(caller_entry.direct_dependencies) if caller_entry is not None else frozenset())
+            )
+        if target_entry.module_id not in allowed_deps:
+            raise ImportError(
+                f"Direct dependency gate denied: module '{caller_owner}' does not directly declare '{target_entry.module_id}' in dependencies or optional.",
+                name=raw_name,
+            )
+    return _load_and_wrap_virtual_sdk(
+        st,
+        ws_key=ws_key,
+        caller_owner=caller_owner,
+        caller_mod_pkg=caller_mod_pkg,
+        target_entry=target_entry,
+        parsed=parsed,
+        raw_name=raw_name,
+        fromlist=fromlist,
+        return_top_shell=return_top_shell,
+    )
+
+
+def _load_and_wrap_virtual_sdk(
+    st: _ScopedFinderState,
+    *,
+    ws_key: str,
+    caller_owner: str,
+    caller_mod_pkg: str,
+    target_entry: ModuleSdkCatalogEntry,
+    parsed: _ParsedVirtualSdkTarget,
+    raw_name: str,
+    fromlist: Optional[Sequence[object]],
+    return_top_shell: bool,
+) -> object:
+    """入驗證後目標->持sdk_load_lock隔離載入並視需求包單次授權殼->回模組物件"""
+    finder = st.finder
+    target_mod_pkg = parsed.mod_pkg
+    raw_std_import = st.raw_dunder_import()
+    with st.sdk_load_lock:
+        active_mods = st.active_sdk_mods()
+        active_fulls = st.active_sdk_fulls()
+        mod_key = (ws_key, target_mod_pkg)
+        if target_mod_pkg != caller_mod_pkg and mod_key in active_mods:
+            raise ImportError(
+                f"Circular SDK dependency detected while importing 'yscb.{target_mod_pkg}.sdk' from '{caller_owner}'.",
+                name=raw_name,
+            )
+        if target_mod_pkg == caller_mod_pkg and not parsed.sub_parts and mod_key in active_mods:
+            raise ImportError(
+                f"Circular self SDK import detected in '{caller_owner}'.",
+                name=raw_name,
+            )
+        newly_created_root = False
+        with st.lock:
+            cached_root = finder.get_loaded_sdk_root(ws_key, target_mod_pkg)
+            if cached_root is not None and cached_root in sys.modules:
+                sdk_unique_pkg = cached_root
+                existing_meta = finder.get_sdk_root_meta(sdk_unique_pkg)
+                is_pkg_sdk = existing_meta.is_package if existing_meta is not None else False
+            else:
+                entry_file, is_pkg_sdk = _resolve_sdk_entry_file(target_entry.module_dir.path, raw_name, target_entry.module_id)
+                ws8 = _sdk_workspace_hash(ws_key)
+                gen = finder.get_sdk_generation(ws_key, target_mod_pkg)
+                sdk_unique_pkg = f"{_SDK_PKG_PREFIX}{ws8}_{target_mod_pkg}_{gen}"
+                sdk_root_dir = (target_entry.module_dir.path / "sdk") if is_pkg_sdk else target_entry.module_dir.path
+                finder.register_sdk_package(
+                    sdk_unique_pkg,
+                    sdk_root_dir,
+                    target_entry.module_id.value,
+                    ws_key,
+                    entry_file,
+                    is_pkg_sdk,
+                )
+                newly_created_root = True
+        if parsed.sub_parts and not is_pkg_sdk:
+            if newly_created_root:
+                with st.lock:
+                    finder.unregister_package(sdk_unique_pkg)
+            raise ModuleNotFoundError(
+                f"No module named '{raw_name}'; 'yscb.{target_mod_pkg}.sdk' is not a package",
+                name=raw_name,
+            )
+        internal_full = ".".join((sdk_unique_pkg, *parsed.sub_parts)) if parsed.sub_parts else sdk_unique_pkg
+        if internal_full in active_fulls:
+            raise ImportError(f"Circular SDK submodule import detected for '{raw_name}'.", name=raw_name)
+        pushed_mod = mod_key not in active_mods
+        if pushed_mod:
+            active_mods.append(mod_key)
+        active_fulls.append(internal_full)
+        try:
+            with st.authorize_load(sdk_unique_pkg):
+                eff_fl = () if parsed.is_from_mod_import_sdk else (fromlist or ())
+                if eff_fl:
+                    loaded_mod = raw_std_import(internal_full, None, None, eff_fl, 0)
+                else:
+                    loaded_mod = raw_std_import(internal_full, None, None, ("__doc__",), 0)
+            if newly_created_root:
+                with st.lock:
+                    finder.mark_sdk_root_loaded(ws_key, target_mod_pkg, sdk_unique_pkg)
+            sdk_root_mod = sys.modules[sdk_unique_pkg]
+        except BaseException:
+            if newly_created_root:
+                with st.lock:
+                    finder.unregister_package(sdk_unique_pkg)
+                DataclassCodec.evict_module_prefix(sdk_unique_pkg)
+            raise
+        finally:
+            if active_fulls and active_fulls[-1] == internal_full:
+                active_fulls.pop()
+            elif internal_full in active_fulls:
+                active_fulls.remove(internal_full)
+            if pushed_mod:
+                if active_mods and active_mods[-1] == mod_key:
+                    active_mods.pop()
+                elif mod_key in active_mods:
+                    active_mods.remove(mod_key)
+    if parsed.is_from_mod_import_sdk:
+        return _YscbVirtualNamespaceShell(f"yscb.{target_mod_pkg}", "sdk", sdk_root_mod)
+    if return_top_shell:
+        mod_shell = _YscbVirtualNamespaceShell(f"yscb.{target_mod_pkg}", "sdk", sdk_root_mod)
+        return _YscbVirtualNamespaceShell("yscb", target_mod_pkg, mod_shell)
+    return loaded_mod
 
 
 def _register_code_tree_owners(finder: _ScopedModuleFinder, code_obj: types.CodeType, unique_pkg: str) -> None:
@@ -929,7 +1341,7 @@ def _register_code_tree_owners(finder: _ScopedModuleFinder, code_obj: types.Code
                 stack.append(const_item)
 
 
-def _make_scoped_builtins(unique_pkg: str, mod_dir: Path) -> dict[str, object]:
+def _make_scoped_builtins(unique_pkg: str, mod_dir: Path, *, is_sdk: bool = False) -> dict[str, object]:
     """入pkg,d->建隔離builtins->回dict"""
     scoped_builtins_mod = types.ModuleType("builtins")
 
@@ -953,6 +1365,11 @@ def _make_scoped_builtins(unique_pkg: str, mod_dir: Path) -> dict[str, object]:
             if pure_name == "builtins":
                 return scoped_builtins_mod
             norm_fl = _materialize_import_fromlist(fromlist)
+            if pure_name == "yscb" or pure_name.startswith("yscb."):
+                return _import_virtual_sdk(unique_pkg, pure_name, norm_fl, return_top_shell=(not bool(norm_fl)))
+            if is_sdk:
+                _assert_sdk_pure_import_allowed(owner_mod or unique_pkg, unique_pkg, pure_name, norm_fl, is_relative=False)
+                return raw_std_import(pure_name, eff_globals, locals_ns, norm_fl or (), 0)
             if owner_mod != CORE_MODULE_ID.value:
                 _assert_business_import_allowed(owner_mod or unique_pkg, pure_name, norm_fl)
             resolved = _resolve_scoped_sibling_target(unique_pkg, mod_dir, pure_name)
@@ -965,6 +1382,9 @@ def _make_scoped_builtins(unique_pkg: str, mod_dir: Path) -> dict[str, object]:
                 return sys.modules[scoped_top]
             return raw_std_import(pure_name, eff_globals, locals_ns, norm_fl or (), 0)
         norm_fl_rel = _materialize_import_fromlist(fromlist)
+        if is_sdk:
+            _assert_sdk_pure_import_allowed(owner_mod or unique_pkg, unique_pkg, resolved_abs, norm_fl_rel, is_relative=True)
+            return raw_std_import(pure_name, eff_globals, locals_ns, norm_fl_rel or (), norm_level)
         if owner_mod != CORE_MODULE_ID.value and resolved_abs:
             _assert_business_import_allowed(owner_mod or unique_pkg, resolved_abs, norm_fl_rel)
         return raw_std_import(pure_name, eff_globals, locals_ns, norm_fl_rel or (), norm_level)
@@ -978,11 +1398,12 @@ def _make_scoped_builtins(unique_pkg: str, mod_dir: Path) -> dict[str, object]:
 class _ScopedSourceLoader(SourceFileLoader):
     """隔離Loader;Post-init:禁symlink"""
 
-    def __init__(self, fullname: str, path_str: str, unique_pkg: str, mod_dir: Path) -> None:
+    def __init__(self, fullname: str, path_str: str, unique_pkg: str, mod_dir: Path, *, is_sdk: bool = False) -> None:
         """入n,p,pkg->init->回None"""
         super().__init__(fullname, path_str)
         self._unique_pkg = unique_pkg
         self._mod_dir = mod_dir
+        self._is_sdk = is_sdk
 
     def get_data(self, path: str) -> bytes:
         """入p->禁symlink讀->回bytes/拋Err"""
@@ -1002,7 +1423,7 @@ class _ScopedSourceLoader(SourceFileLoader):
 
     def exec_module(self, module: types.ModuleType) -> None:
         """入m->注builtins跑->回None"""
-        module.__dict__["__builtins__"] = _make_scoped_builtins(self._unique_pkg, self._mod_dir)
+        module.__dict__["__builtins__"] = _make_scoped_builtins(self._unique_pkg, self._mod_dir, is_sdk=self._is_sdk)
         super().exec_module(module)
 
 
@@ -1011,12 +1432,14 @@ def _build_contained_subspec(
     unique_pkg: str,
     mod_dir: Path,
     rel_parts: Sequence[str],
+    *,
+    is_sdk: bool = False,
 ) -> Optional[ModuleSpec]:
     """入n,d->建受限Spec->回Spec|None"""
     rel_target = mod_dir.joinpath(*rel_parts)
     init_py = rel_target / "__init__.py"
     if init_py.is_file() and is_contained_nonsymlink_path(mod_dir, init_py):
-        loader = _ScopedSourceLoader(fullname, str(init_py), unique_pkg, mod_dir)
+        loader = _ScopedSourceLoader(fullname, str(init_py), unique_pkg, mod_dir, is_sdk=is_sdk)
         pkg_spec = spec_from_file_location(
             fullname,
             str(init_py),
@@ -1028,8 +1451,10 @@ def _build_contained_subspec(
         return pkg_spec
     mod_py = rel_target.with_suffix(".py")
     if mod_py.is_file() and is_contained_nonsymlink_path(mod_dir, mod_py):
-        loader = _ScopedSourceLoader(fullname, str(mod_py), unique_pkg, mod_dir)
+        loader = _ScopedSourceLoader(fullname, str(mod_py), unique_pkg, mod_dir, is_sdk=is_sdk)
         return spec_from_file_location(fullname, str(mod_py), loader=loader)
+    if is_sdk:
+        return None
     top_chk = rel_parts[0] if len(rel_parts) == 1 else None
     if not rel_parts[-1].startswith((".", *IGNORED_FS_PREFIXES)) and _dir_is_scoped_package(
         rel_target, mod_dir, top_name=top_chk
@@ -1044,10 +1469,18 @@ class _ScopedModuleFinder(MetaPathFinder):
     """隔離Finder;Post-init:RLock護表"""
 
     def __init__(self, lock: threading.RLock) -> None:
-        """入lk->建pkg表->回None"""
+        """入lk->建pkg與SDK表->回None"""
         self._lock = lock
         self._roots: dict[str, Path] = {}
         self._owners: dict[str, str] = {}
+        self._pkg_ws: dict[str, str] = {}
+        self._pkg_direct_deps: dict[str, frozenset[ModuleId]] = {}
+        self._sdk_pkgs: set[str] = set()
+        self._sdk_root_meta: dict[str, _SdkRootMeta] = {}
+        self._sdk_catalog: dict[str, dict[str, ModuleSdkCatalogEntry]] = {}
+        self._dir_to_ws: dict[str, str] = {}
+        self._sdk_generations: dict[tuple[str, str], int] = {}
+        self._sdk_loaded_roots: dict[tuple[str, str], str] = {}
         self._code_to_pkg: dict[int, tuple[types.CodeType, str]] = {}
         self._pkg_code_ids: dict[str, list[int]] = {}
 
@@ -1065,12 +1498,41 @@ class _ScopedModuleFinder(MetaPathFinder):
             return entry[1]
         return None
 
-    def register_package(self, unique_pkg: str, mod_dir: Path, owner_module: str = "") -> None:
-        """入pkg,d->lock登pkg->回None"""
+    def register_package(
+        self,
+        unique_pkg: str,
+        mod_dir: Path,
+        owner_module: str = "",
+        *,
+        workspace_key: str = "",
+        direct_dependencies: Sequence[ModuleId] = (),
+    ) -> None:
+        """入pkg,d->lock登pkg與工作區依賴->回None"""
         with self._lock:
             self._roots[unique_pkg] = mod_dir
             if owner_module:
                 self._owners[unique_pkg] = owner_module
+            eff_ws = os.path.normcase(workspace_key) if workspace_key else self._dir_to_ws.get(os.path.normcase(str(mod_dir)), "")
+            if eff_ws:
+                self._pkg_ws[unique_pkg] = eff_ws
+            self._pkg_direct_deps[unique_pkg] = frozenset(direct_dependencies)
+
+    def register_sdk_package(
+        self,
+        sdk_pkg: str,
+        sdk_root_dir: Path,
+        owner_module: str,
+        workspace_key: str,
+        entry_file: Path,
+        is_package: bool,
+    ) -> None:
+        """入sdk_pkg與邊界->lock登錄公開SDK套件->回None"""
+        with self._lock:
+            self._roots[sdk_pkg] = sdk_root_dir
+            self._owners[sdk_pkg] = owner_module
+            self._pkg_ws[sdk_pkg] = workspace_key
+            self._sdk_pkgs.add(sdk_pkg)
+            self._sdk_root_meta[sdk_pkg] = _SdkRootMeta(root_dir=sdk_root_dir, entry_file=entry_file, is_package=is_package)
 
     def get_package_root(self, unique_pkg: str) -> Optional[Path]:
         """入pkg->lock查根->回Path|None"""
@@ -1082,6 +1544,125 @@ class _ScopedModuleFinder(MetaPathFinder):
         with self._lock:
             return self._owners.get(unique_pkg)
 
+    def get_package_workspace(self, unique_pkg: str) -> Optional[str]:
+        """入pkg->lock查所屬工作區->回str|None"""
+        with self._lock:
+            return self._pkg_ws.get(unique_pkg)
+
+    def get_package_direct_deps(self, unique_pkg: str) -> Optional[frozenset[ModuleId]]:
+        """入pkg->lock查直接依賴->回frozenset|None"""
+        with self._lock:
+            return self._pkg_direct_deps.get(unique_pkg)
+
+    def is_sdk_package(self, unique_pkg: str) -> bool:
+        """入pkg->lock判是否公開SDK->回bool"""
+        with self._lock:
+            return unique_pkg in self._sdk_pkgs
+
+    def get_sdk_root_meta(self, sdk_pkg: str) -> Optional[_SdkRootMeta]:
+        """入sdk_pkg->lock查SDK根元資料->回Meta|None"""
+        with self._lock:
+            return self._sdk_root_meta.get(sdk_pkg)
+
+    def get_sdk_catalog_entry(self, workspace_key: str, mod_pkg: str) -> Optional[ModuleSdkCatalogEntry]:
+        """入ws,mod_pkg->lock查目錄項->回Entry|None"""
+        with self._lock:
+            return self._sdk_catalog.get(workspace_key, {}).get(mod_pkg)
+
+    def get_sdk_generation(self, workspace_key: str, mod_pkg: str) -> int:
+        """入ws,mod_pkg->lock讀SDK世代->回int"""
+        with self._lock:
+            return self._sdk_generations.get((workspace_key, mod_pkg), 0)
+
+    def get_loaded_sdk_root(self, workspace_key: str, mod_pkg: str) -> Optional[str]:
+        """入ws,mod_pkg->lock查已載入SDK根名->回str|None"""
+        with self._lock:
+            return self._sdk_loaded_roots.get((workspace_key, mod_pkg))
+
+    def mark_sdk_root_loaded(self, workspace_key: str, mod_pkg: str, sdk_pkg: str) -> None:
+        """入ws,mod_pkg,sdk_pkg->lock標已載入->回None"""
+        with self._lock:
+            self._sdk_loaded_roots[(workspace_key, mod_pkg)] = sdk_pkg
+
+    def register_sdk_catalog(
+        self,
+        workspace_key: str,
+        entries: Sequence[ModuleSdkCatalogEntry],
+    ) -> tuple[str, ...]:
+        """入ws與目錄序列->lock取代目錄並淘汰變更項->回待清Codec前綴"""
+        with self._lock:
+            old_cat = self._sdk_catalog.get(workspace_key, {})
+            new_cat: dict[str, ModuleSdkCatalogEntry] = {}
+            for entry in entries:
+                if entry.module_id == CORE_MODULE_ID:
+                    continue
+                mod_pkg = entry.module_id.value.replace("-", "_")
+                new_cat[mod_pkg] = entry
+                self._dir_to_ws[entry.module_dir.comparison_key] = workspace_key
+            evict_prefixes: list[str] = []
+            for old_pkg, old_entry in old_cat.items():
+                new_entry = new_cat.get(old_pkg)
+                if new_entry is None or new_entry != old_entry:
+                    evict_prefixes.extend(self.invalidate_sdk(workspace_key, old_entry.module_id))
+            self._sdk_catalog[workspace_key] = new_cat
+            return tuple(evict_prefixes)
+
+    def ensure_sdk_catalog_entries(
+        self,
+        workspace_key: str,
+        entries: Sequence[ModuleSdkCatalogEntry],
+    ) -> None:
+        """入ws與目錄序列->lock補登缺失項不覆寫既有跨Tier項->回None"""
+        with self._lock:
+            cur_cat = self._sdk_catalog.setdefault(workspace_key, {})
+            for entry in entries:
+                if entry.module_id == CORE_MODULE_ID:
+                    continue
+                mod_pkg = entry.module_id.value.replace("-", "_")
+                if mod_pkg not in cur_cat:
+                    cur_cat[mod_pkg] = entry
+                    self._dir_to_ws[entry.module_dir.comparison_key] = workspace_key
+
+    def invalidate_sdk(
+        self,
+        workspace_key: str,
+        module_id: Optional[ModuleId] = None,
+    ) -> tuple[str, ...]:
+        """入ws與選填mod_id->lock清除已載入SDK並升代->回待清Codec前綴"""
+        ws8 = _sdk_workspace_hash(workspace_key)
+        evict_pkgs: set[str] = set()
+        with self._lock:
+            if module_id is None:
+                all_pkgs = {k[1] for k in self._sdk_loaded_roots if k[0] == workspace_key} | set(
+                    self._sdk_catalog.get(workspace_key, {}).keys()
+                )
+                for mod_pkg in all_pkgs:
+                    loaded_pkg = self._sdk_loaded_roots.pop((workspace_key, mod_pkg), None)
+                    if loaded_pkg is not None:
+                        evict_pkgs.add(loaded_pkg.split(".", 1)[0])
+                        self.unregister_package(loaded_pkg)
+                    self._sdk_generations[(workspace_key, mod_pkg)] = self._sdk_generations.get((workspace_key, mod_pkg), 0) + 1
+                ws_pfx = f"{_SDK_PKG_PREFIX}{ws8}_"
+                for key in list(sys.modules.keys()):
+                    if key.startswith(ws_pfx):
+                        sys.modules.pop(key, None)
+                        evict_pkgs.add(key.split(".", 1)[0])
+            else:
+                mod_pkg = module_id.value.replace("-", "_")
+                loaded_pkg = self._sdk_loaded_roots.pop((workspace_key, mod_pkg), None)
+                if loaded_pkg is not None:
+                    evict_pkgs.add(loaded_pkg.split(".", 1)[0])
+                    self.unregister_package(loaded_pkg)
+                self._sdk_generations[(workspace_key, mod_pkg)] = self._sdk_generations.get((workspace_key, mod_pkg), 0) + 1
+                mod_pfx = f"{_SDK_PKG_PREFIX}{ws8}_{mod_pkg}_"
+                for key in list(sys.modules.keys()):
+                    if key.startswith(mod_pfx):
+                        tail = key[len(mod_pfx) :]
+                        if tail.split(".", 1)[0].isdigit():
+                            sys.modules.pop(key, None)
+                            evict_pkgs.add(key.split(".", 1)[0])
+        return tuple(sorted(evict_pkgs))
+
     def unregister_package(self, pkg_or_entry: str) -> bool:
         """入pkg->lock清pkg表->回bool"""
         unique_pkg = pkg_or_entry.split(".", 1)[0]
@@ -1089,6 +1670,10 @@ class _ScopedModuleFinder(MetaPathFinder):
         with self._lock:
             self._roots.pop(unique_pkg, None)
             self._owners.pop(unique_pkg, None)
+            self._pkg_ws.pop(unique_pkg, None)
+            self._pkg_direct_deps.pop(unique_pkg, None)
+            self._sdk_pkgs.discard(unique_pkg)
+            self._sdk_root_meta.pop(unique_pkg, None)
             for cid in self._pkg_code_ids.pop(unique_pkg, ()):
                 self._code_to_pkg.pop(cid, None)
             sys.modules.pop(unique_pkg, None)
@@ -1109,6 +1694,29 @@ class _ScopedModuleFinder(MetaPathFinder):
         caller_owner = _find_immediate_non_core_import_caller()
         if caller_owner is not None and pure_full not in ("core", "core.surface"):
             _assert_business_import_allowed(caller_owner, pure_full)
+        if str.startswith(pure_full, _SDK_PKG_PREFIX):
+            caller_pkg = _find_enclosing_scoped_pkg()
+            _assert_same_scoped_owner(caller_pkg, pure_full, allow_self_sdk_relative=True)
+            parts = str.split(pure_full, ".")
+            meta = self.get_sdk_root_meta(parts[0])
+            if meta is None:
+                return None
+            if len(parts) == 1:
+                loader = _ScopedSourceLoader(pure_full, str(meta.entry_file), parts[0], meta.root_dir, is_sdk=True)
+                if meta.is_package:
+                    pkg_spec = spec_from_file_location(
+                        pure_full,
+                        str(meta.entry_file),
+                        loader=loader,
+                        submodule_search_locations=[],
+                    )
+                    if pkg_spec is not None and pkg_spec.submodule_search_locations is not None:
+                        pkg_spec.submodule_search_locations.clear()
+                    return pkg_spec
+                return spec_from_file_location(pure_full, str(meta.entry_file), loader=loader)
+            if not meta.is_package:
+                return None
+            return _build_contained_subspec(pure_full, parts[0], meta.root_dir, parts[1:], is_sdk=True)
         if not str.startswith(pure_full, _SCOPED_PKG_PREFIX):
             return None
         caller_pkg = _find_enclosing_scoped_pkg()
@@ -1166,7 +1774,9 @@ class _ScopedFinderState:
 
     lock: threading.RLock
     finder: _ScopedModuleFinder
+    sdk_load_lock: threading.RLock = field(default_factory=threading.RLock)
     auth_tls: threading.local = field(default_factory=threading.local)
+    sdk_tls: threading.local = field(default_factory=threading.local)
     active_wrapper: Optional[Callable[[str, Optional[str]], types.ModuleType]] = None
     prev_import_module: Optional[Callable[[str, Optional[str]], types.ModuleType]] = None
     active_dunder_import: Optional[Callable[..., object]] = None
@@ -1210,6 +1820,24 @@ class _ScopedFinderState:
         except AttributeError:
             return False
         return bool(stack) and target_pkg in stack
+
+    def active_sdk_mods(self) -> list[tuple[str, str]]:
+        """入()->取當執行緒載入中SDK模組棧->回list"""
+        try:
+            stack = self.sdk_tls.mods
+        except AttributeError:
+            stack = []
+            self.sdk_tls.mods = stack
+        return stack
+
+    def active_sdk_fulls(self) -> list[str]:
+        """入()->取當執行緒載入中SDK子模組棧->回list"""
+        try:
+            stack = self.sdk_tls.fulls
+        except AttributeError:
+            stack = []
+            self.sdk_tls.fulls = stack
+        return stack
 
     @classmethod
     def instance(cls) -> _ScopedFinderState:
@@ -1257,6 +1885,20 @@ def _ensure_scoped_finder_and_import_guards() -> _ScopedModuleFinder:
                     imp_chk.eff_globals,
                 )
                 norm_fl_g = _materialize_import_fromlist(fromlist)
+                if enclosing_pkg is not None and norm_level == 0 and (pure_name == "yscb" or pure_name.startswith("yscb.")):
+                    return _import_virtual_sdk(
+                        enclosing_pkg,
+                        pure_name,
+                        norm_fl_g,
+                        return_top_shell=(not bool(norm_fl_g)),
+                    )
+                imm_pkg = _infer_caller_scoped_pkg()
+                if imm_pkg is not None and st.finder.is_sdk_package(imm_pkg):
+                    sdk_owner = st.finder.get_package_owner(imm_pkg) or imm_pkg
+                    if norm_level == 0:
+                        _assert_sdk_pure_import_allowed(sdk_owner, imm_pkg, pure_name, norm_fl_g, is_relative=False)
+                    elif resolved_abs:
+                        _assert_sdk_pure_import_allowed(sdk_owner, imm_pkg, resolved_abs, norm_fl_g, is_relative=True)
                 caller_owner = _find_immediate_non_core_import_caller()
                 if caller_owner is not None:
                     if norm_level == 0:
@@ -1286,25 +1928,36 @@ def _ensure_scoped_finder_and_import_guards() -> _ScopedModuleFinder:
                     return prev_fn(pure_name, pure_pkg)
                 enclosing_pkg = _find_enclosing_scoped_pkg()
                 caller_owner = _find_immediate_non_core_import_caller()
+                active_pkg = _infer_caller_scoped_pkg()
                 if pure_name:
                     if not str.startswith(pure_name, "."):
-                        _assert_same_scoped_owner(enclosing_pkg, pure_name)
+                        _assert_same_scoped_owner(enclosing_pkg, pure_name, deny_scoped_direct_sdk=True)
+                        if enclosing_pkg is not None and (pure_name == "yscb" or pure_name.startswith("yscb.")):
+                            return cast(
+                                types.ModuleType,
+                                _import_virtual_sdk(enclosing_pkg, pure_name, None, return_top_shell=False),
+                            )
+                        if active_pkg is not None and st.finder.is_sdk_package(active_pkg):
+                            sdk_owner_w = st.finder.get_package_owner(active_pkg) or active_pkg
+                            _assert_sdk_pure_import_allowed(sdk_owner_w, active_pkg, pure_name, (), is_relative=False)
                         if caller_owner is not None:
                             _assert_business_import_allowed(caller_owner, pure_name)
                     elif isinstance(pure_pkg, str) and pure_pkg:
-                        if str.startswith(pure_pkg, _SCOPED_PKG_PREFIX):
-                            _assert_same_scoped_owner(enclosing_pkg, pure_pkg)
+                        if str.startswith(pure_pkg, (_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
+                            _assert_same_scoped_owner(enclosing_pkg, pure_pkg, allow_self_sdk_relative=True)
                         try:
                             resolved_rel = str(importlib.util.resolve_name(pure_name, pure_pkg))
                         except (ImportError, ValueError):
                             resolved_rel = ""
-                        if str.startswith(resolved_rel, _SCOPED_PKG_PREFIX):
-                            _assert_same_scoped_owner(enclosing_pkg, resolved_rel)
+                        if str.startswith(resolved_rel, (_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
+                            _assert_same_scoped_owner(enclosing_pkg, resolved_rel, allow_self_sdk_relative=True)
+                        if active_pkg is not None and st.finder.is_sdk_package(active_pkg) and resolved_rel:
+                            sdk_owner_wr = st.finder.get_package_owner(active_pkg) or active_pkg
+                            _assert_sdk_pure_import_allowed(sdk_owner_wr, active_pkg, resolved_rel, (), is_relative=True)
                         if caller_owner is not None and resolved_rel:
                             _assert_business_import_allowed(caller_owner, resolved_rel)
-                active_pkg = _infer_caller_scoped_pkg()
                 mod_root = st.finder.get_package_root(active_pkg) if active_pkg is not None else None
-                if mod_root is not None and active_pkg is not None and pure_name:
+                if mod_root is not None and active_pkg is not None and not st.finder.is_sdk_package(active_pkg) and pure_name:
                     with st.authorize_load(active_pkg):
                         scoped_mod = _try_import_in_scoped_package(prev_fn, active_pkg, mod_root, pure_name, pure_pkg)
                     if scoped_mod is not None:
@@ -1329,15 +1982,15 @@ def _ensure_scoped_finder_and_import_guards() -> _ScopedModuleFinder:
                 caller_owner = _find_immediate_non_core_import_caller()
                 if pure_name:
                     if not str.startswith(pure_name, "."):
-                        _assert_same_scoped_owner(enclosing_pkg, pure_name)
+                        _assert_same_scoped_owner(enclosing_pkg, pure_name, deny_scoped_direct_sdk=True)
                         if caller_owner is not None:
                             _assert_business_import_allowed(caller_owner, pure_name)
                     elif isinstance(pure_pkg, str) and pure_pkg:
-                        if str.startswith(pure_pkg, _SCOPED_PKG_PREFIX):
-                            _assert_same_scoped_owner(enclosing_pkg, pure_pkg)
+                        if str.startswith(pure_pkg, (_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
+                            _assert_same_scoped_owner(enclosing_pkg, pure_pkg, allow_self_sdk_relative=True)
                         resolved_fs = str(importlib.util.resolve_name(pure_name, pure_pkg))
-                        if str.startswith(resolved_fs, _SCOPED_PKG_PREFIX):
-                            _assert_same_scoped_owner(enclosing_pkg, resolved_fs)
+                        if str.startswith(resolved_fs, (_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
+                            _assert_same_scoped_owner(enclosing_pkg, resolved_fs, allow_self_sdk_relative=True)
                         if caller_owner is not None and resolved_fs:
                             _assert_business_import_allowed(caller_owner, resolved_fs)
                 return prev_fspec(pure_name, pure_pkg)
@@ -1357,7 +2010,7 @@ def _ensure_scoped_finder_and_import_guards() -> _ScopedModuleFinder:
                 mod_name = str(module.__name__)
                 enclosing_pkg = _find_enclosing_scoped_pkg()
                 caller_owner = _find_immediate_non_core_import_caller()
-                _assert_same_scoped_owner(enclosing_pkg, mod_name)
+                _assert_same_scoped_owner(enclosing_pkg, mod_name, deny_scoped_direct_sdk=True)
                 if caller_owner is not None:
                     _assert_business_import_allowed(caller_owner, mod_name)
                 return prev_rel(module)
@@ -1380,24 +2033,55 @@ def _ensure_scoped_finder_and_import_guards() -> _ScopedModuleFinder:
                     if st.active_gcd_import is not _guarded_gcd_import:
                         return prev_gcd(name, package, level)
                     enclosing_pkg = _find_enclosing_scoped_pkg()
+                    imm_pkg = _infer_caller_scoped_pkg()
                     caller_owner = _find_immediate_non_core_import_caller()
                     if isinstance(name, str):
                         pure_nm = str(name)
                         norm_lvl = operator.index(level) if level is not None else 0
                         if norm_lvl == 0 and pure_nm:
-                            _assert_same_scoped_owner(enclosing_pkg, pure_nm)
+                            frozen_parent = _is_frozen_parent_bootstrap()
+                            is_frozen_self_sdk = (
+                                frozen_parent
+                                and imm_pkg is not None
+                                and st.finder.is_sdk_package(imm_pkg)
+                                and (pure_nm == imm_pkg or pure_nm.startswith(f"{imm_pkg}."))
+                            )
+                            _assert_same_scoped_owner(
+                                enclosing_pkg,
+                                pure_nm,
+                                allow_self_sdk_relative=is_frozen_self_sdk,
+                                deny_scoped_direct_sdk=not is_frozen_self_sdk,
+                            )
+                            if (
+                                imm_pkg is not None
+                                and st.finder.is_sdk_package(imm_pkg)
+                                and not is_frozen_self_sdk
+                                and not (
+                                    pure_nm.startswith(_SDK_PKG_PREFIX)
+                                    and st.is_load_authorized(pure_nm.split(".", 1)[0])
+                                )
+                                and not (
+                                    frozen_parent
+                                    and pure_nm in ("core", "core.surface", "core.foundation")
+                                )
+                            ):
+                                sdk_owner = st.finder.get_package_owner(imm_pkg) or imm_pkg
+                                _assert_sdk_pure_import_allowed(sdk_owner, imm_pkg, pure_nm, (), is_relative=False)
                             if caller_owner is not None:
                                 _assert_business_import_allowed(caller_owner, pure_nm)
                         elif norm_lvl > 0 and isinstance(package, str) and package:
                             pure_pkg_g = str(package)
-                            if str.startswith(pure_pkg_g, _SCOPED_PKG_PREFIX):
-                                _assert_same_scoped_owner(enclosing_pkg, pure_pkg_g)
+                            if str.startswith(pure_pkg_g, (_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
+                                _assert_same_scoped_owner(enclosing_pkg, pure_pkg_g, allow_self_sdk_relative=True)
                             try:
                                 resolved_g = str(importlib.util.resolve_name("." * norm_lvl + pure_nm, pure_pkg_g))
                             except (ImportError, ValueError):
                                 resolved_g = ""
                             if resolved_g:
-                                _assert_same_scoped_owner(enclosing_pkg, resolved_g)
+                                _assert_same_scoped_owner(enclosing_pkg, resolved_g, allow_self_sdk_relative=True)
+                                if imm_pkg is not None and st.finder.is_sdk_package(imm_pkg):
+                                    sdk_owner = st.finder.get_package_owner(imm_pkg) or imm_pkg
+                                    _assert_sdk_pure_import_allowed(sdk_owner, imm_pkg, resolved_g, (), is_relative=True)
                                 if caller_owner is not None:
                                     _assert_business_import_allowed(caller_owner, resolved_g)
                     return prev_gcd(name, package, level)
@@ -1454,6 +2138,45 @@ class ProtectedModuleLoader:
             sys.meta_path.insert(0, st.finder)
 
     @classmethod
+    def register_sdk_catalog(
+        cls,
+        workspace_key: str,
+        entries: Sequence[ModuleSdkCatalogEntry],
+    ) -> None:
+        """入工作區鍵與SDK目錄->驗身分登錄並汰換變更SDK->回None"""
+        assert_kernel_or_host_control_caller("ProtectedModuleLoader.register_sdk_catalog")
+        norm_ws = _normalize_sdk_workspace_key(workspace_key)
+        if isinstance(entries, (str, bytes)) or not isinstance(entries, Sequence):
+            raise ValueError("entries must be a Sequence of ModuleSdkCatalogEntry.")
+        valid_entries = tuple(entries)
+        for item in valid_entries:
+            if not isinstance(item, ModuleSdkCatalogEntry):
+                raise ValueError("entries elements must be ModuleSdkCatalogEntry.")
+        st = _ScopedFinderState.instance()
+        with st.sdk_load_lock:
+            finder = cls._ensure_finder()
+            evict_prefixes = finder.register_sdk_catalog(norm_ws, valid_entries)
+        for pfx in evict_prefixes:
+            DataclassCodec.evict_module_prefix(pfx)
+
+    @classmethod
+    def invalidate_module_sdk(
+        cls,
+        workspace_key: str,
+        module_id: Optional[ModuleId] = None,
+    ) -> None:
+        """入工作區鍵與選填ModuleId->驗身分清除SDK快取與Codec->回None"""
+        assert_kernel_or_host_control_caller("ProtectedModuleLoader.invalidate_module_sdk")
+        norm_ws = _normalize_sdk_workspace_key(workspace_key)
+        if module_id is not None and not isinstance(module_id, ModuleId):
+            raise ValueError("module_id must be ModuleId or None.")
+        st = _ScopedFinderState.instance()
+        with st.sdk_load_lock:
+            evict_prefixes = st.finder.invalidate_sdk(norm_ws, module_id)
+        for pfx in evict_prefixes:
+            DataclassCodec.evict_module_prefix(pfx)
+
+    @classmethod
     def cleanup_package(cls, pkg_or_entry: str) -> None:
         """入pkg->清pkg與Codec->回None"""
         unique_pkg = pkg_or_entry.split(".", 1)[0]
@@ -1474,7 +2197,13 @@ class ProtectedModuleLoader:
         mod_dir = mod_hp.path
         with _ScopedFinderState.instance().lock:
             finder = self._ensure_finder()
-            finder.register_package(unique_pkg, mod_dir, str(descriptor.module_id))
+            finder.register_package(
+                unique_pkg,
+                mod_dir,
+                str(descriptor.module_id),
+                workspace_key=self._workspace_root.comparison_key,
+                direct_dependencies=descriptor.direct_dependencies,
+            )
         try:
             pkg_mod = types.ModuleType(unique_pkg)
             pkg_mod.__path__ = []
@@ -2206,6 +2935,12 @@ class LocalModuleSlotRegistry:
 
     def register_descriptors(self, descriptors: Sequence[ModuleDescriptor]) -> None:
         """入ds->升epoch卸變更->回None"""
+        sdk_entries = build_sdk_catalog_entries(descriptors)
+        if sdk_entries:
+            _ScopedFinderState.instance().finder.ensure_sdk_catalog_entries(
+                self._workspace_root.comparison_key,
+                sdk_entries,
+            )
         changed_slots: list[_ModuleSlot] = []
         with self._lock:
             new_map = {d.module_id: d for d in descriptors}
@@ -2218,6 +2953,7 @@ class LocalModuleSlotRegistry:
                     or new_d.module_dir != old_d.module_dir
                     or new_d.entry_file != old_d.entry_file
                     or new_d.declared_tasks != old_d.declared_tasks
+                    or new_d.direct_dependencies != old_d.direct_dependencies
                 )
                 if changed and (slot.artifact is not None or old_d is not None):
                     slot.epoch += 1

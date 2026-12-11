@@ -100,6 +100,7 @@ from core.execution.runtime.services import (
 from core.execution.runtime.wire import (
     DaemonRpcInvokeEnvelope,
     DaemonRpcInvokeReply,
+    ModuleSdkCatalogEntry,
     WorkerBootstrapConfig,
     WorkerEquivReply,
     WorkerMapBatchReply,
@@ -152,6 +153,7 @@ __all__ = (
     "ModuleLifecycleEventPayload",
     "ModuleProviderPort",
     "ModuleRuntimeServices",
+    "ModuleSdkCatalogEntry",
     "PeriodicScheduleSpec",
     "PriorityHandle",
     "ProcessResult",

@@ -22,7 +22,12 @@ from core.execution.runtime.contracts import (
     YscbModule,
 )
 from core.execution.runtime.gates import LifecycleReloadGate
-from core.execution.runtime.module_slot import LocalModuleSlotRegistry, introspect_in_memory_module_tasks
+from core.execution.runtime.module_slot import (
+    LocalModuleSlotRegistry,
+    ProtectedModuleLoader,
+    build_sdk_catalog_entries,
+    introspect_in_memory_module_tasks,
+)
 from core.execution.runtime.worker_pool import tier1_group_key_for
 from core.filesystem.fs import try_acquire_contained_lock
 from core.foundation.errors import ErrorCode, ErrorDetail, YscbError, safe_exception_summary
@@ -196,6 +201,10 @@ class RouteIndexRegistry:
                         declared_tasks=tuple(bt.route_spec for bt in introspect_in_memory_module_tasks(mid, mod_inst)),
                     )
                 )
+        ProtectedModuleLoader.register_sdk_catalog(
+            self._workspace_root.comparison_key,
+            build_sdk_catalog_entries(descriptors),
+        )
         tier0_descs = [d for d in descriptors if d.venv_python is None]
         self._tier0_slots.register_descriptors(tier0_descs)
         present_mods = {d.module_id for d in descriptors}

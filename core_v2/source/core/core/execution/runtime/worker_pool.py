@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 import hashlib
@@ -41,6 +42,7 @@ from core.execution.runtime.services import (
 from core.execution.runtime.coordinator import PriorityHandle, wait_on_event_with_cancel
 from core.execution.runtime.module_slot import assert_kernel_or_host_control_caller
 from core.execution.runtime.wire import (
+    ModuleSdkCatalogEntry,
     WorkerBootstrapConfig, WorkerCommandEnvelope, WorkerCommandKind, WorkerControlAction, WorkerElevateControl,
     WorkerModInitControl, WorkerStopAck, WorkerStopControl, WorkerUnloadReply, WorkerWarmupReply,
 )
@@ -444,17 +446,89 @@ def _fingerprint_tier1_descriptor_files(desc: ModuleDescriptor) -> str:
     return h.hexdigest()
 
 
-def _compute_group_desc_fingerprint(descs: Sequence[ModuleDescriptor]) -> str:
-    """入ds->排序彙算指紋->回str"""
+def _fingerprint_module_sdk_files(mod_dir: HostPath) -> str:
+    """入模組目錄->雜湊sdk.py與sdk/下無連結py檔->回str"""
+    h = hashlib.sha256()
+    root_s = str(mod_dir)
+    if has_symlink_raw_path(root_s) or is_symlink_or_reparse(root_s):
+        return h.hexdigest()
+    file_hashes: list[tuple[str, str]] = []
+    sdk_file = mod_dir.path / "sdk.py"
+    if sdk_file.is_file() and is_contained_nonsymlink_path(mod_dir.path, sdk_file):
+        try:
+            digest = hash_nofollow_regular_sha256(str(sdk_file))
+            if digest:
+                file_hashes.append(("sdk.py", digest))
+        except (OSError, ValueError, YscbError):
+            pass
+    sdk_dir = mod_dir.path / "sdk"
+    if sdk_dir.is_dir() and is_contained_nonsymlink_path(mod_dir.path, sdk_dir, is_dir=True):
+        for _cur_dir, entries in walk_nonsymlink_dir_tree(str(sdk_dir), ignored_dir_prefixes=(".", "__pycache__")):
+            for ent in entries:
+                if ent.name.startswith(".") or ent.name == "__pycache__" or ent.is_symlink() or is_symlink_or_reparse(ent.path):
+                    continue
+                if not ent.name.endswith(".py"):
+                    continue
+                try:
+                    if not ent.is_file(follow_symlinks=False):
+                        continue
+                    digest = hash_nofollow_regular_sha256(ent.path)
+                    if not digest:
+                        continue
+                    rel_name = os.path.relpath(ent.path, root_s).replace("\\", "/")
+                    file_hashes.append((rel_name, digest))
+                except (OSError, ValueError, YscbError):
+                    continue
+    for rel_name, digest in sorted(file_hashes):
+        h.update(f"sdk:{rel_name}:{digest}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _compute_group_desc_fingerprint(
+    descs: Sequence[ModuleDescriptor],
+    sdk_catalog: Sequence[ModuleSdkCatalogEntry] = (),
+) -> str:
+    """入ds與SDK目錄->排序彙算群組與上游SDK指紋->回str"""
     items = sorted(
         [
             str(d.module_id), d.module_dir.comparison_key, d.entry_file, d.venv_group or "",
             d.venv_python.comparison_key if d.venv_python is not None else "",
             d.eager_warmup, [DataclassCodec.encode_object(t) for t in d.declared_tasks],
+            [str(dep) for dep in d.direct_dependencies],
             _fingerprint_tier1_descriptor_files(d),
         ]
         for d in descs
     )
+    if sdk_catalog:
+        cat_by_id = {entry.module_id: entry for entry in sdk_catalog}
+        visited: set[ModuleId] = set()
+        queue: deque[ModuleId] = deque()
+        for d in descs:
+            for dep in d.direct_dependencies:
+                if dep not in visited:
+                    visited.add(dep)
+                    queue.append(dep)
+        upstream_items: list[list[object]] = []
+        while queue:
+            cur_id = queue.popleft()
+            entry = cat_by_id.get(cur_id)
+            if entry is None:
+                continue
+            upstream_items.append(
+                [
+                    str(entry.module_id),
+                    entry.module_dir.comparison_key,
+                    [str(sub_dep) for sub_dep in entry.direct_dependencies],
+                    _fingerprint_module_sdk_files(entry.module_dir),
+                ]
+            )
+            for sub_dep in entry.direct_dependencies:
+                if sub_dep not in visited:
+                    visited.add(sub_dep)
+                    queue.append(sub_dep)
+        if upstream_items:
+            upstream_items.sort()
+            return DataclassCodec.canonical_hash([items, upstream_items])
     return DataclassCodec.canonical_hash(items)
 
 
@@ -500,6 +574,7 @@ class _WorkerSpawnOpts:
     daemon_boot_id: str = ""
     flight_log_config: Optional[JsonObject] = None
     cache_dir: Optional[HostPath] = None
+    sdk_catalog: tuple[ModuleSdkCatalogEntry, ...] = ()
 
 
 _STRIPPED_WORKER_PYTHON_ENV_UPPER: frozenset[str] = frozenset(
@@ -662,7 +737,14 @@ def _spawn_connected_worker(
             port = int(listen_sock.getsockname()[1])
             boot_id, auth_token = uuid.uuid4().hex, uuid.uuid4().hex
             mods = tuple(
-                ModuleDescriptor(module_id=d.module_id, module_dir=d.module_dir, entry_file=d.entry_file, eager_warmup=d.eager_warmup, declared_tasks=d.declared_tasks)
+                ModuleDescriptor(
+                    module_id=d.module_id,
+                    module_dir=d.module_dir,
+                    entry_file=d.entry_file,
+                    eager_warmup=d.eager_warmup,
+                    declared_tasks=d.declared_tasks,
+                    direct_dependencies=d.direct_dependencies,
+                )
                 for d in descriptors
             )
             cfg_arg = json.dumps(
@@ -678,6 +760,7 @@ def _spawn_connected_worker(
                         opts.daemon_boot_id,
                         opts.flight_log_config,
                         opts.cache_dir,
+                        opts.sdk_catalog,
                     )
                 ),
                 separators=(",", ":"),
@@ -737,7 +820,7 @@ def _spawn_connected_worker(
             env_lease_release = None
             channel = _accept_authenticated_worker_channel(listen_sock, proc_tree, handle, group_key, auth_token, boot_id, workspace_root, guard)
             handle.bind_channel(channel)
-            handle.boot_fingerprint = _compute_group_desc_fingerprint(descriptors)
+            handle.boot_fingerprint = _compute_group_desc_fingerprint(descriptors, opts.sdk_catalog)
             handle.bound_modules = frozenset(d.module_id for d in descriptors)
             return handle
     except BaseException:
@@ -888,6 +971,7 @@ class PoolHostCallbacks:
     on_teardown_diagnostics: Optional[Callable[[Sequence[ErrorDetail]], None]] = None
     env_lease_acquire: Optional[EnvLeaseAcquireFn] = None
     env_touch_used: Optional[EnvTouchUsedFn] = None
+    resolve_sdk_catalog: Optional[Callable[[], tuple[ModuleSdkCatalogEntry, ...]]] = None
 
 
 def _invoke_worker_handle_with_taint(
@@ -966,6 +1050,7 @@ class HotWorkerPool:
         self._is_group_reloading, self._resolve_group_descs = host_callbacks.is_group_reloading, host_callbacks.resolve_group_descriptors
         self._on_teardown_diags = host_callbacks.on_teardown_diagnostics
         self._env_lease_acquire, self._env_touch_used = host_callbacks.env_lease_acquire, host_callbacks.env_touch_used
+        self._resolve_sdk_catalog = host_callbacks.resolve_sdk_catalog
         self._state_cond = threading.Condition()
         self._gate_seq, self._closed, self._shutdown_grace_sec = 0, False, 1.0
         self._group_epochs: dict[str, int] = {}
@@ -973,6 +1058,10 @@ class HotWorkerPool:
         self._workers: dict[str, _ActiveWorkerHandle] = {}
         self._retiring_workers: dict[str, list[_ActiveWorkerHandle]] = {}
         self._deferred_retire_warmups: dict[str, tuple[tuple[ModuleDescriptor, ...], Optional[frozenset[ModuleId]]]] = {}
+
+    def _current_sdk_catalog(self) -> tuple[ModuleSdkCatalogEntry, ...]:
+        """入self -> 透過宿主回呼取得全工作區公開SDK目錄快照 -> 回ModuleSdkCatalogEntry元組。"""
+        return self._resolve_sdk_catalog() if self._resolve_sdk_catalog is not None else ()
 
     def update_observability(
         self,
@@ -1219,7 +1308,10 @@ class HotWorkerPool:
         self, group_key: str, descriptors: Sequence[ModuleDescriptor], allow_during_reload: bool, guard: DeadlineGuard,
     ) -> Optional[_ActiveWorkerHandle]:
         """入群組鍵、描述子與DeadlineGuard -> 協調單飛_GroupBootFlight啟動預熱或輪替指紋變更之舊Worker -> 回就緒句柄或None。"""
-        has_eager, target_fp = (any(d.eager_warmup for d in descriptors) and not allow_during_reload), _compute_group_desc_fingerprint(descriptors)
+        has_eager, target_fp = (
+            (any(d.eager_warmup for d in descriptors) and not allow_during_reload),
+            _compute_group_desc_fingerprint(descriptors, self._current_sdk_catalog()),
+        )
         mismatched_live: Optional[_ActiveWorkerHandle] = None
         with self._state_cond:
             cur_h = self._workers.get(group_key)
@@ -1353,6 +1445,7 @@ class HotWorkerPool:
                 daemon_boot_id=self._daemon_boot_id,
                 flight_log_config=self._flight_log_config,
                 cache_dir=self._cache_dir,
+                sdk_catalog=self._current_sdk_catalog(),
             ),
             guard=guard,
         )
@@ -1450,6 +1543,7 @@ class HotWorkerPool:
                             daemon_boot_id=self._daemon_boot_id,
                             flight_log_config=self._flight_log_config,
                             cache_dir=self._cache_dir,
+                            sdk_catalog=self._current_sdk_catalog(),
                         ),
                         guard=guard,
                     )
@@ -1488,6 +1582,7 @@ class HotWorkerPool:
                 daemon_boot_id=self._daemon_boot_id,
                 flight_log_config=self._flight_log_config,
                 cache_dir=self._cache_dir,
+                sdk_catalog=self._current_sdk_catalog(),
             ),
             guard=guard,
         )
@@ -1783,11 +1878,13 @@ class OneShotVenvHost:
         daemon_boot_id: str = "",
         flight_log_config: Optional[JsonObject] = None,
         cache_dir: Optional[HostPath] = None,
+        sdk_catalog_resolver: Optional[Callable[[], tuple[ModuleSdkCatalogEntry, ...]]] = None,
     ) -> None:
         """入倉根、反向RPC處理器、host_dir與方言解析器 -> 驗控制面身分並初始化群組句柄表與鎖 -> 回None。"""
         assert_kernel_or_host_control_caller("OneShotVenvHost")
         self._workspace_root, self._callback_handler, self._host_dir = workspace_root, master_callback_handler, host_dir
         self._cache_dir = cache_dir
+        self._sdk_catalog_resolver = sdk_catalog_resolver
         self._dialect_resolver = dialect_resolver
         self._on_teardown_diags = on_teardown_diagnostics
         self._env_lease_acquire = env_lease_acquire
@@ -1801,6 +1898,10 @@ class OneShotVenvHost:
     def _notify_env_touch_used(self, handle: _ActiveWorkerHandle) -> None:
         """入_ActiveWorkerHandle -> 委派_notify_handle_env_touched刷新冷執行Tier1環境時戳 -> 回None。"""
         _notify_handle_env_touched(self._env_touch_used, handle)
+
+    def _current_sdk_catalog(self) -> tuple[ModuleSdkCatalogEntry, ...]:
+        """入self -> 透過宿主回呼取得全工作區公開SDK目錄快照 -> 回ModuleSdkCatalogEntry元組。"""
+        return self._sdk_catalog_resolver() if self._sdk_catalog_resolver is not None else ()
 
     def _current_bound_dialect(self) -> Optional[BoundLocaleDialect]:
         """入self -> 呼叫選配方言解析器取得當前工作區綁定之語系方言快照 -> 回BoundLocaleDialect或None。"""
@@ -1842,7 +1943,8 @@ class OneShotVenvHost:
         for desc in fresh_descriptors:
             if desc.venv_python is not None:
                 grouped.setdefault(tier1_group_key_for(desc), []).append(desc)
-        fresh_fps = {gk: _compute_group_desc_fingerprint(ds) for gk, ds in grouped.items()}
+        cur_sdk_cat = self._current_sdk_catalog()
+        fresh_fps = {gk: _compute_group_desc_fingerprint(ds, cur_sdk_cat) for gk, ds in grouped.items()}
         evicted: list[_ColdGroupHandleEntry] = []
         with self._lock:
             for hkey, entry in list(self._handles.items()):
@@ -1920,7 +2022,8 @@ class OneShotVenvHost:
         self, hkey: str, gkey: str, spec: WorkerCallSpec, lifo_stack: LifoResourceStack, guard: DeadlineGuard,
     ) -> _ActiveWorkerHandle:
         """入句柄鍵、群組鍵、呼叫規格與LIFO堆疊 -> 持群組鎖複用同指紋冷Worker或衍生新進程並掛載LIFO關閉器 -> 回句柄。"""
-        target_fp = _compute_group_desc_fingerprint(spec.group_descriptors)
+        cur_sdk_cat = self._current_sdk_catalog()
+        target_fp = _compute_group_desc_fingerprint(spec.group_descriptors, cur_sdk_cat)
         with self._lock:
             fast_entry = self._handles.get(hkey)
             if fast_entry is not None and fast_entry.handle.is_alive and fast_entry.handle.boot_fingerprint == target_fp:
@@ -1950,6 +2053,7 @@ class OneShotVenvHost:
                     daemon_boot_id=self._daemon_boot_id,
                     flight_log_config=self._flight_log_config,
                     cache_dir=self._cache_dir,
+                    sdk_catalog=cur_sdk_cat,
                 ),
                 guard=guard,
             )
@@ -1999,6 +2103,7 @@ class OneShotVenvHost:
                     daemon_boot_id=self._daemon_boot_id,
                     flight_log_config=self._flight_log_config,
                     cache_dir=self._cache_dir,
+                    sdk_catalog=self._current_sdk_catalog(),
                 ),
                 guard=guard,
             )

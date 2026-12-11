@@ -7,10 +7,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Sequence
 
 from core.execution.event import CausalLineage, RawEventRecord
 from core.execution.runtime.contracts import (
+    CORE_MODULE_ID,
     validate_host_task_pairs,
     CallPropagationContext,
     CallerSurface,
@@ -106,6 +107,32 @@ class WorkerStopAck:
 
 
 @dataclass(frozen=True, slots=True)
+class ModuleSdkCatalogEntry:
+    """凍結單一模組公開SDK目錄座標與直接依賴項目"""
+
+    module_id: ModuleId
+    module_dir: HostPath
+    direct_dependencies: tuple[ModuleId, ...] = ()
+
+    def __post_init__(self) -> None:
+        """入欄位->驗型別並去重直接依賴->過或拋錯"""
+        if not isinstance(self.module_id, ModuleId) or not isinstance(self.module_dir, HostPath):
+            raise ValueError("ModuleSdkCatalogEntry requires ModuleId and HostPath.")
+        if isinstance(self.direct_dependencies, (str, bytes)) or not isinstance(self.direct_dependencies, Sequence):
+            raise ValueError("ModuleSdkCatalogEntry.direct_dependencies must be a Sequence of ModuleId.")
+        dd_list: list[ModuleId] = []
+        seen_deps: set[ModuleId] = set()
+        for dep in self.direct_dependencies:
+            if not isinstance(dep, ModuleId):
+                raise ValueError("ModuleSdkCatalogEntry.direct_dependencies elements must be ModuleId.")
+            if dep == CORE_MODULE_ID or dep == self.module_id or dep in seen_deps:
+                continue
+            seen_deps.add(dep)
+            dd_list.append(dep)
+        object.__setattr__(self, "direct_dependencies", tuple(dd_list))
+
+
+@dataclass(frozen=True, slots=True)
 class WorkerBootstrapConfig:
     """凍結Tier1啟動座標與模組組態"""
 
@@ -119,6 +146,7 @@ class WorkerBootstrapConfig:
     daemon_boot_id: str = ""
     flight_log_config: Optional[JsonObject] = None
     cache_dir: Optional[HostPath] = None
+    sdk_catalog: tuple[ModuleSdkCatalogEntry, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

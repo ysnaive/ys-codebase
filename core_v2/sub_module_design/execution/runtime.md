@@ -17,7 +17,7 @@
 3. **頂層單工作區單飛合併（`StepFlight`）與全域 `QUIESCE` 單屏障（`LifecycleReloadGate`）**：
    - **頂層同工作區 `StepFlight`**：`COALESCE` 僅於非事件鏈之頂層同工作區熱呼叫啟用對稱單飛合併；任何冷回合、巢狀呼叫與事件鏈呼叫自動停用單飛合併，改採不可被搶佔之獨佔序列排隊執行（惟同 `resource_key` 重入仍嚴格限於父子皆顯式宣告 `SERIALIZE -> SERIALIZE`，涉及 `COALESCE` 或 `PREEMPT` 之同鍵重入一律拋出 `ILLEGAL_LOCK_REENTRANCY`）。
    - **全域單一 `QUIESCE` 屏障**：`LifecycleReloadGate` 以全域 `quiesce_epoch` 與單一租約門檻統一控管停止/重載與租約續期／逾時自癒恢復。
-4. **純淨 `sys.meta_path` 隔離套件與零樣板模組載入（`module_slot.py`）**：透過 `_ScopedModuleFinder` 與直接呼叫幀限定之 `importlib.import_module` 轉發，零全域 `sys.path` / `sys.modules` 頂層污染；`ProtectedModuleLoader.load_module_artifact` 優先呼叫 `create_module()`，若缺席則自動偵測入口檔自身定義之唯一具象非抽象模組子類（排除 `ABC` 與 `Protocol`）。
+4. **純淨 `sys.meta_path` 隔離套件、`yscb.<mod>.sdk` 公開純契約通道與零樣板模組載入（`module_slot.py`）**：透過 `_ScopedModuleFinder` 與直接呼叫幀限定之 `importlib.import_module` 轉發，零全域 `sys.path` / `sys.modules` 頂層污染；跨模組契約共享統一透過虛擬命名空間 `yscb.<mod_pkg>.sdk`（`-` 正規化為 `_`，支援 `sdk.py` 與 `sdk/__init__.py`）以內部唯一前綴隔離載入（絕不修改宿主 `sys.modules["yscb"]`、禁直引內部名），強制直接依賴 DAG 門禁（`ModuleDescriptor.direct_dependencies`）、純契約匯入守門（僅限 Python 標準庫、純核心契約、自身 `sdk/` 子模組與直接上游 `yscb.<dep>.sdk`）、循環阻斷與反向依賴 DAG 熱重載連動（`ProtectedModuleLoader.register_sdk_catalog` / `invalidate_module_sdk`）；`ProtectedModuleLoader.load_module_artifact` 優先呼叫 `create_module()`，若缺席則自動偵測入口檔自身定義之唯一具象非抽象模組子類（排除 `ABC` 與 `Protocol`）。
 5. **一等空間門面、受管子行程與強型別系統事件（`contracts.py`）**：`TaskContext` 提供 `module_id`、`spaces: SpaceClient`（透明路由至 `core.space.*`）、`resolve_uri`、`run_process`（復用 `ManagedProcessTree(capture_output=True)` 與隔離環境、保留 `TASK_PREEMPTED` 搶佔語意）及重載統一之 `call(TaskRef | TaskId | str, ...)`，並統一承載 `Empty`、3 組事件 Payload 與 6 組強型別系統 `EventMetadata`（其中 `MODULE_REMOVING_EVENT` 為 `ORDERED`）。
 6. **與 `execution.daemon` 零逆向耦合**：`runtime` 透過 `execution.rpc` 唯讀探測線上 Daemon，並透過外層注入的 `DaemonSpawner(Protocol)` 按需背景拉起 Daemon，**`runtime` 內部 0 行匯入 `execution.daemon`**。
 7. **消費端擁有之 `ModuleProviderPort` 契約**：`ModuleProviderPort` 及 `ModuleDescriptor` / `TaskRouteSpec` 由 `execution.runtime` 定義並擁有。
@@ -528,6 +528,7 @@ class ModuleDescriptor:
     venv_python: Optional[HostPath] = None
     eager_warmup: bool = False
     declared_tasks: tuple[TaskRouteSpec, ...] = ()
+    direct_dependencies: tuple[ModuleId, ...] = ()
 
 
 class ModuleProviderPort(Protocol):
@@ -878,6 +879,10 @@ class PriorityHandle:
 class ProtectedModuleLoader:
     def __init__(self, workspace_root: HostPath) -> None: ...
     @classmethod
+    def register_sdk_catalog(cls, workspace_key: str, entries: Sequence[ModuleSdkCatalogEntry]) -> None: ...
+    @classmethod
+    def invalidate_module_sdk(cls, workspace_key: str, module_id: Optional[ModuleId] = None) -> None: ...
+    @classmethod
     def cleanup_package(cls, pkg_or_entry: str) -> None: ...
     def load_module_artifact(self, descriptor: ModuleDescriptor) -> LoadedModuleArtifact: ...
 
@@ -950,6 +955,13 @@ class StepFlight(Generic[TVal]):
 
 
 @dataclass(frozen=True, slots=True)
+class ModuleSdkCatalogEntry:
+    module_id: ModuleId
+    module_dir: HostPath
+    direct_dependencies: tuple[ModuleId, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class WorkerBootstrapConfig:
     host: str
     port: int
@@ -961,6 +973,7 @@ class WorkerBootstrapConfig:
     daemon_boot_id: str = ""
     flight_log_config: Optional[JsonObject] = None
     cache_dir: Optional[HostPath] = None
+    sdk_catalog: tuple[ModuleSdkCatalogEntry, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

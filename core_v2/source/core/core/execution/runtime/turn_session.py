@@ -29,8 +29,9 @@ from core.execution.runtime.contracts import (
     YscbModule,
 )
 from core.execution.runtime.coordinator import PriorityHandle
-from core.execution.runtime.module_slot import LocalModuleSlotRegistry
+from core.execution.runtime.module_slot import LocalModuleSlotRegistry, ProtectedModuleLoader
 from core.execution.runtime.services import InvocationCorrelationContext
+from core.execution.runtime.wire import ModuleSdkCatalogEntry
 from core.execution.runtime.worker_pool import OneShotVenvHost
 from core.foundation.errors import ErrorCode, ErrorDetail, YscbError
 from core.foundation.observability import CancellationToken
@@ -116,10 +117,12 @@ class TurnSessionRegistry:
         daemon_boot_id: str = "",
         flight_log_config: Optional[JsonObject] = None,
         cache_dir: Optional[HostPath] = None,
+        sdk_catalog_resolver: Optional[Callable[[], tuple[ModuleSdkCatalogEntry, ...]]] = None,
     ) -> None:
         """入依賴->建鎖會話表佇列->回實例"""
         self._workspace_root = workspace_root
         self._cache_dir = cache_dir
+        self._sdk_catalog_resolver = sdk_catalog_resolver
         self._module_provider = module_provider
         self._tier0_slots = tier0_slots
         self._callback_bridge = callback_bridge
@@ -420,6 +423,11 @@ class TurnSessionRegistry:
                     return sess.cold_slots
                 seq_before = self._reload_seq
             tier0 = self._build_cold_tier0_descriptors()
+            if self._sdk_catalog_resolver is not None:
+                ProtectedModuleLoader.register_sdk_catalog(
+                    self._workspace_root.comparison_key,
+                    self._sdk_catalog_resolver(),
+                )
             with self._lock:
                 if sess.closing:
                     raise YscbError(ErrorCode.TASK_CANCELLED, f"Turn '{turn.turn_id}' is closing.")
@@ -518,6 +526,7 @@ class TurnSessionRegistry:
                     daemon_boot_id=self._daemon_boot_id,
                     flight_log_config=self._flight_log_config,
                     cache_dir=self._cache_dir,
+                    sdk_catalog_resolver=self._sdk_catalog_resolver,
                 )
             return sess.cold_venv_host
 

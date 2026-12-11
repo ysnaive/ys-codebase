@@ -66,6 +66,7 @@ from core.execution.runtime import (
     ModuleDescriptor,
     ModuleProviderPort,
     ModuleRuntimeServices,
+    ModuleSdkCatalogEntry,
     CoordinatorPort,
     LifecycleReloadGate,
     ProtectedModuleLoader,
@@ -243,14 +244,16 @@ _TIER1_COMPILE_INDEX_SNIPPET: Final[str] = (
     "os.dup2(2, 1)\n"
     "_proto_out = os.fdopen(_proto_fd, 'w', encoding='utf-8', closefd=True)\n"
     "try:\n"
-    "    from core.execution.runtime import ModuleDescriptor, ProtectedModuleLoader\n"
+    "    from core.execution.runtime import ModuleDescriptor, ModuleSdkCatalogEntry, ProtectedModuleLoader\n"
     "    from core.foundation import DataclassCodec, HostPath, SchemaExporter, guard_standard_streams\n"
     "    from core.metadata.contributes import compile_extension_points, lookup_compiled_module_contracts\n"
     "    from core.surface.cli import ModuleTasksIndex, compile_tasks_index\n"
     "    ws = HostPath(sys.argv[1])\n"
     "    desc = DataclassCodec.decode(ModuleDescriptor, json.loads(sys.argv[2]))\n"
     "    mf_desc = sys.argv[3]\n"
+    "    sdk_entries = tuple(DataclassCodec.decode(ModuleSdkCatalogEntry, item) for item in json.loads(sys.argv[4])) if len(sys.argv) > 4 and sys.argv[4] else ()\n"
     "    with guard_standard_streams():\n"
+    "        ProtectedModuleLoader.register_sdk_catalog(ws.comparison_key, sdk_entries)\n"
     "        loader = ProtectedModuleLoader(ws)\n"
     "        art = loader.load_module_artifact(desc)\n"
     "        try:\n"
@@ -268,6 +271,41 @@ _TIER1_COMPILE_INDEX_SNIPPET: Final[str] = (
     "finally:\n"
     "    _proto_out.close()\n"
 )
+
+
+def _resolve_manifest_direct_dependencies(
+    mf: ModuleManifest,
+    installed_manifests: Mapping[ModuleId, ModuleManifest],
+) -> tuple[ModuleId, ...]:
+    """入清單與已安裝表->取非core非自身直接依賴->回排序元組"""
+    deps = {
+        dep
+        for dep in (*mf.dependencies.keys(), *mf.optional.keys())
+        if dep != CORE_MODULE_ID and dep != mf.id and dep in installed_manifests
+    }
+    return tuple(sorted(deps, key=lambda m: m.value))
+
+
+def _build_manifest_sdk_catalog(
+    yscb_root: HostPath,
+    manifests: Mapping[ModuleId, ModuleManifest],
+) -> tuple[ModuleSdkCatalogEntry, ...]:
+    """入倉根與清單表->建全工作區公開SDK目錄->回排序元組"""
+    entries: list[ModuleSdkCatalogEntry] = []
+    for mod_id in sorted(manifests.keys(), key=lambda m: m.value):
+        if mod_id == CORE_MODULE_ID:
+            continue
+        mod_dir = try_resolve_contained_subpath(yscb_root, MODULES_DIRNAME, mod_id.value)
+        if mod_dir is None or not os.path.isdir(str(mod_dir)) or is_symlink_or_reparse(str(mod_dir)):
+            continue
+        entries.append(
+            ModuleSdkCatalogEntry(
+                module_id=mod_id,
+                module_dir=mod_dir,
+                direct_dependencies=_resolve_manifest_direct_dependencies(manifests[mod_id], manifests),
+            )
+        )
+    return tuple(entries)
 
 
 @dataclass(frozen=True, slots=True)
@@ -590,7 +628,8 @@ class ModuleProviderAdapter(ModuleProviderPort):
             if allowed_mids is not None
             else raw_manifests
         )
-        active_mfs = tuple(mf for mid, mf in manifests.items() if mid not in self._pending_evicted)
+        active_manifests = {mid: mf for mid, mf in manifests.items() if mid not in self._pending_evicted}
+        active_mfs = tuple(active_manifests.values())
         group_specs = ImmutableVenvPool.resolve_group_specs(active_mfs)
         for mod_id in sorted(manifests.keys(), key=lambda m: m.value):
             if mod_id == CORE_MODULE_ID or mod_id in self._pending_evicted:
@@ -637,6 +676,7 @@ class ModuleProviderAdapter(ModuleProviderPort):
                     venv_python=venv_py,
                     eager_warmup=mf.eager_warmup,
                     declared_tasks=declared,
+                    direct_dependencies=_resolve_manifest_direct_dependencies(mf, active_manifests),
                 )
             )
         return tuple(descs)
@@ -1830,6 +1870,16 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             yscb_root = self._yscb_root
 
         # Why: 外部 Tier 0 模組匯入與 tasks() 可能耗時或反向查詢內核狀態，須於 _reload_lock 鎖外執行防重入死鎖。
+        disk_sdk_entries = tuple(
+            ModuleSdkCatalogEntry(
+                module_id=d.module_id,
+                module_dir=d.module_dir,
+                direct_dependencies=d.direct_dependencies,
+            )
+            for d in self._module_provider.list_modules()
+            if d.module_id != CORE_MODULE_ID
+        )
+        ProtectedModuleLoader.register_sdk_catalog(yscb_root.comparison_key, disk_sdk_entries)
         loader = ProtectedModuleLoader(yscb_root)
         loaded_pkg_key: Optional[str] = None
         try:
@@ -1986,6 +2036,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         venv_py: HostPath,
         desc: ModuleDescriptor,
         mf_description: str,
+        sdk_catalog: Sequence[ModuleSdkCatalogEntry] = (),
     ) -> Optional[_ProbedModuleArtifacts]:
         """入py/d->隔stdout探索引->回產物?"""
         sub_env = build_isolated_python_env()
@@ -1994,6 +2045,11 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         sub_env["PYTHONUTF8"] = "1"
         sub_env["PYTHONIOENCODING"] = "utf-8"
         desc_json = json.dumps(DataclassCodec.encode_object(desc), separators=(",", ":"), ensure_ascii=False)
+        sdk_cat_json = json.dumps(
+            [DataclassCodec.encode_object(entry) for entry in sdk_catalog],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
         win_flags = subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0
         try:
             cp = subprocess.run(
@@ -2007,6 +2063,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                     str(self._yscb_root),
                     desc_json,
                     mf_description,
+                    sdk_cat_json,
                 ],
                 cwd=str(self._yscb_root),
                 env=sub_env,
@@ -2046,6 +2103,8 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 self._config_store.reload()
         manifests = self._discover_allowed_manifests()
         group_specs = ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
+        sdk_catalog = _build_manifest_sdk_catalog(self._yscb_root, manifests)
+        ProtectedModuleLoader.register_sdk_catalog(self._yscb_root.comparison_key, sdk_catalog)
         targets = (
             tuple(dict.fromkeys(module_ids))
             if module_ids is not None
@@ -2086,12 +2145,14 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 continue
 
             probed: Optional[_ProbedModuleArtifacts] = None
+            direct_deps = _resolve_manifest_direct_dependencies(mf, manifests)
             if not mf.is_tier1:
                 probe_desc = ModuleDescriptor(
                     module_id=mod_id,
                     module_dir=mod_dir,
                     entry_file=mf.entry,
                     eager_warmup=mf.eager_warmup,
+                    direct_dependencies=direct_deps,
                 )
                 loader = ProtectedModuleLoader(self._yscb_root)
                 try:
@@ -2141,8 +2202,9 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                         venv_group=mf.venv_group,
                         venv_python=venv_py,
                         eager_warmup=mf.eager_warmup,
+                        direct_dependencies=direct_deps,
                     )
-                    probed = self._compile_tier1_tasks_index(venv_py, probe_desc, mf.description)
+                    probed = self._compile_tier1_tasks_index(venv_py, probe_desc, mf.description, sdk_catalog)
 
             if probed is not None:
                 if not idx_ok:

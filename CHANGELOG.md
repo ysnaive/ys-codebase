@@ -1,5 +1,12 @@
 # 專案變更歷史 (Changelog)
 
+## 2026_12_11_1048_core_v2_module_sdk_and_final_hardening (Completed)
+
+- **Core 2.0 模組公開 SDK 單向純淨拓樸引用、啟動器鎖檔原地回退與 `@periodic` 持久化收尾補強 (`FR-01` ~ `FR-04`, `EC-01` ~ `EC-05`, `NFR-01` ~ `NFR-02`)**：
+  - **C-1 模組公開 SDK 單向純淨 DAG 機制 (`execution/runtime/{contracts,wire,__init__,module_slot,route_index,turn_session,worker_pool,worker_entry,dispatcher}.py`, `surface/bootstrap/factory.py`, `execution/runtime.md`，結案 `TODO-36`)**：於 `ProtectedModuleLoader` 與 `_ScopedModuleFinder` 落地 `yscb.<mod_pkg>.sdk` 虛擬命名空間（`-` 正規化為 `_`，支援 `sdk.py` 與 `sdk/__init__.py` 子套件），嚴格限制呼叫模組僅可匯入自身或 `ModuleDescriptor.direct_dependencies`（源自 `manifest.dependencies` 與已安裝 `manifest.optional`）中之直接上游 SDK、攔截跳層遞移與循環引用，並對 SDK 內部施加純契約白名單守門（僅允許 Python 標準庫、`core.surface.sdk`、`core.foundation.{primitives,errors}`、自身 `sdk/` 相對匯入與直接上游 `yscb.<dep>.sdk`，涵蓋 `_global_dunder_import`/`_scoped_wrapper`/`_guarded_gcd_import`）；以內部唯一鍵 `_yscb_v2_sdk_<ws8>_<mod_pkg>_<gen>` 註冊於 `sys.modules` 支撐 `DataclassCodec` 解析 PEP 563 且絕不觸碰宿主 `sys.modules["yscb"]`，全路徑透傳 `sdk_catalog` 至 Tier 0、Tier 1（`WorkerBootstrapConfig`）、`OneShotVenvHost` 與冷探測 `ensure_installed_tasks_indices`，並於上游重載時依反向依賴 DAG 失效跨 Tier 下游槽位與精準清理 `DataclassCodec.evict_module_prefix`。
+  - **C-2 啟動器鎖檔原地原子同步回退與契約對齊 (`core_v2/yscb.py`, `execution/runtime/contracts.py`)**：於 `_deploy_core_from_provider` 遇 Windows `.modules/core` 鎖檔 `PermissionError` 時自動降級為同目錄寫入探針、備份清單、唯讀位剝除、逐檔原子覆寫、清理多餘舊檔與中途失敗完整回滾（全程拒絕 Symlink/Reparse）；同步將 `ModuleDescriptor.venv_group` 保留前綴檢查對齊為大小寫不敏感 `lower().startswith("mod_")`。
+  - **C-3 `@periodic` UTC 持久化、長週期 Idle TTL 豁免與背景錯誤明細 (`execution/daemon/service.py`, `surface/bootstrap/system_module.py`, `execution/daemon.md`，結案 `TODO-37`)**：為 `PeriodicTriggerLoop` 新增獨立 `_persist_lock` 鎖外原子持久化 `.cache/daemon/periodic_state.json`（重啟續等剩餘秒數、逾期補跑一次、時鐘回撥安全夾限、損毀/Symlink fail-open）；存在已啟用長週期任務（`interval > eff_idle_ttl`）時自動豁免 Daemon Idle TTL 並於解除豁免時重置閒置計時（完整保留 `RC-04`/`RC-05` 短週期停機契約）；於 `DaemonStatusSnapshot` 與 `core.daemon.status` 公開非破壞性脫敏 16 筆環形緩衝 `recent_background_errors`（不影響 `drain_background_errors()`，非 core／跨倉調用自動遮蔽）；全 9 大驗證套件於 Linux `-B`（`512.82s`）與 `-O -B`（`544.97s`）雙模 100% 通過（`0 ResourceWarning`、`0 SyntaxWarning`），Pre-UX Blind Static Reviewer Round 2 獲 `REVIEW_STATUS: PASSED`，且 `core.surface.sdk`（53+38）、1.x `ys_codebase/source/**`、`docs/**` 與 `.vscode/settings.json` 全程零異動。
+
 ## 2026_12_11_0528_core_v2_local_audit_remediation (Completed)
 
 - **Core 2.0 遠端同步批次本地複核缺陷修復、跨平台加固、潔淨室純化與文檔合規收斂 (`FR-01` ~ `FR-05`, `EC-01` ~ `EC-06`, `NFR-01` ~ `NFR-03`)**：

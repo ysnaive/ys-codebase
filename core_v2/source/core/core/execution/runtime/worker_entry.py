@@ -35,8 +35,10 @@ from core.execution.runtime.contracts import (
 from core.execution.runtime.module_slot import (
     LocalModuleSlotRegistry,
     LocalStepExecutionSpec,
+    ProtectedModuleLoader,
     StepContextCallbacks,
     activate_worker_process_host_guard,
+    build_sdk_catalog_entries,
     worker_rpc_thread_guard_scope,
 )
 from core.execution.runtime.services import (
@@ -360,7 +362,13 @@ class WorkerSubprocessHandler(InboundCallHandler):
             return (False, {"ok": False})
         fb_mod = str(cmd.modules[0]) if cmd.modules else None
         try:
-            diags = self._slots.unload_modules(frozenset(cmd.modules), drain_in_flight=False)
+            unloaded_set = frozenset(cmd.modules)
+            for unloaded_mid in unloaded_set:
+                ProtectedModuleLoader.invalidate_module_sdk(
+                    self._slots.workspace_root.comparison_key,
+                    unloaded_mid,
+                )
+            diags = self._slots.unload_modules(unloaded_set, drain_in_flight=False)
         except (Exception, SystemExit, GeneratorExit) as exc:
             diags = (ErrorDetail(code=ErrorCode.TEARDOWN_ERROR, message=safe_exception_summary(exc), source_task=fb_mod),)
         return (True, DataclassCodec.encode_envelope(WorkerUnloadReply(ok=True, teardown_diagnostics=diags)))
@@ -624,6 +632,8 @@ def worker_main(
     # Why: 載入業務碼前鎖定非特權態並啟匯入守門。
     activate_worker_process_host_guard()
     descriptors = cfg.modules
+    eff_sdk_catalog = cfg.sdk_catalog if cfg.sdk_catalog else build_sdk_catalog_entries(descriptors)
+    ProtectedModuleLoader.register_sdk_catalog(cfg.workspace_root.comparison_key, eff_sdk_catalog)
     fl_router = _build_worker_flight_log_router(
         cfg.workspace_root,
         cfg.daemon_boot_id,

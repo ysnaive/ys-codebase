@@ -84,8 +84,8 @@ Domain 1: 基礎底座域 (foundation/)  [codec | observability | profiler | pro
 14. **`event`**：強型別雙緩衝事件佇列與因果環路偵測器（`EventMetadata`、`EventOrdering`、`EventBatchEnvelope`、`DoubleBufferedEventQueue`、`CausalLineage`）。
 15. **`lifecycle`**：三大執行期生命週期狀態機引擎（`ColdTurnRunner` 冷派發 1～6 步、`TurnEngine` 熱請求與事件排空 2～5 步、`StepExecutionResult` 攜帶呈現欄位、`WorkerContainerLifecycle` 常駐七態單一權威狀態機）。
 16. **`rpc`**：純標準庫 `socket` 長度前綴全雙工多工訊框協議（`RpcFrame`、`MultiplexedChannel`、`PersistentRpcSession`、`RpcServerListener`），強制執行伺服端先送達 `CALL_ACCEPTED` 再產生副作用鐵律。
-17. **`runtime`**：全系統唯一派發與執行協調中樞（`Task`、`TaskMetadata`、`TaskRef[TIn, TOut]`、`HumanRenderable`/`ExitCodeProvider`/`format_output`、`EncodedStepOutput`、`ProcessResult(+stdout_bytes, stderr_bytes)`、`SpaceClient(+resolve_uri, match_spaces)`、6 組強型別系統 `EventMetadata`、`TaskContext.{module_id,spaces,call,resolve_uri,run_process(+input, inherit_toolchain_env)}`、`ProtectedModuleLoader` 唯一具象子類零樣板自動載入、`skip_module_init` 冷遷移隔離守門、`include_presentation` 熱 Worker 呈現管線、`RuntimeDispatcher`、`ResourceCoordinator`、`StepFlight` 同工作區頂層單飛、`LifecycleReloadGate` 全域單一 `QUIESCE` 屏障、`HotWorkerPool`、`OneShotVenvHost`、`LocalModuleSlotRegistry` 與跨 Tier 0/1 對稱 `ModuleRuntimeServices` 注入）。
-18. **`daemon`**：超薄每專案常駐守護外殼（`WorkspaceDaemon`、`SingleFlightDaemonSpawner`、`IdleTtlMonitor`、`DaemonWatcherConfig`、空間/模組/組態三路監視實例、`PeriodicTriggerLoop` 與 20ms 雙條件 Racy-Clean `.cache/daemon/core_sig_cache.json` 啟動快取）。
+17. **`runtime`**：全系統唯一派發與執行協調中樞（`Task`、`TaskMetadata`、`TaskRef[TIn, TOut]`、`HumanRenderable`/`ExitCodeProvider`/`format_output`、`EncodedStepOutput`、`ProcessResult(+stdout_bytes, stderr_bytes)`、`SpaceClient(+resolve_uri, match_spaces)`、6 組強型別系統 `EventMetadata`、`TaskContext.{module_id,spaces,call,resolve_uri,run_process(+input, inherit_toolchain_env)}`、`ProtectedModuleLoader`（唯一具象子類零樣板自動載入 + `yscb.<mod>.sdk` 模組公開 SDK 單向純淨 DAG 門禁、宿主 `sys.modules["yscb"]` 零污染、反向依賴重載連動與 Tier 0/1/冷探測透傳）、`skip_module_init` 冷遷移隔離守門、`include_presentation` 熱 Worker 呈現管線、`RuntimeDispatcher`、`ResourceCoordinator`、`StepFlight` 同工作區頂層單飛、`LifecycleReloadGate` 全域單一 `QUIESCE` 屏障、`HotWorkerPool`、`OneShotVenvHost`、`LocalModuleSlotRegistry` 與跨 Tier 0/1 對稱 `ModuleRuntimeServices` 注入）。
+18. **`daemon`**：超薄每專案常駐守護外殼（`WorkspaceDaemon`、`SingleFlightDaemonSpawner`、`IdleTtlMonitor`、`DaemonWatcherConfig`、空間/模組/組態三路監視實例、`PeriodicTriggerLoop` 含 `.cache/daemon/periodic_state.json` UTC 持久化基準與長週期 Idle TTL 自動豁免、`DaemonStatusSnapshot.recent_background_errors` 脫敏環形緩衝與 20ms 雙條件 Racy-Clean `.cache/daemon/core_sig_cache.json` 啟動快取）。
 
 #### Domain 6：對外門面與組裝域（`surface/` — 公開契約、CLI 與組裝根）
 19a. **`sdk` / `sdk.advanced`**：下游業務模組雙層零反射公開門面——主入口 `core.surface.sdk` 收斂為業務模組高頻必用之精確 **53 符號**（含 `secret_field`、`Module` + 協變 `TaskGroup[TModule_co]`/`.module`、`@task(..., equivalence_fn=...)`/`@on_event`/`@periodic`/`@on_migrate`、`Arg`/`Option(group=...)`、`ModuleEnv` LIFO 資料庫/Blob 自動關閉、`TaskRef`/`SpaceClient`/`ProcessResult`/6 組強型別系統事件常數）；進階子套件 `core.surface.sdk.advanced` 承接外部客戶端（`YscbClient.call(TaskRef)`）、剖析器、低階轉接與值物件之精確 **38 符號**（與主入口零交集）。
@@ -110,7 +110,7 @@ Domain 1: 基礎底座域 (foundation/)  [codec | observability | profiler | pro
 ├── verify_execution_live.py  # 9 大實測套件總調度入口（gate0 ~ rc_e2e + unplug）
 ├── tests/                    # 分域契約、CLI/自舉 E2E、15 階段物理拔除與 RC-01~RC-08 多進程壓測套件
 ├── source/                   # 2.0 模組唯一真理源碼區（100% OOP + Strict Typing）
-│   ├── core/                 # Wave 1.1 + 1.2（已雙平台全綠封版）：六大功能域微內核（94 檔 / 86,406 LOC） + 真實元資料
+│   ├── core/                 # Wave 1.1 + 1.2（已封版）：六大功能域微內核（94 檔 / 87,562 LOC） + 真實元資料
 │   ├── dev/                  # Wave 1.3（下一階段）：OOP/強型別/跨分類匯入紅線靜態守門器、打包索引編譯器與跨平台沙盒
 │   ├── vscode-support/       # Wave 2：Tier 0 IDE 路徑與 Contributes JSON Schema 投影模組
 │   ├── agents-workflow/      # Wave 2：Tier 0 多代理研發工作流、模板編譯與計畫管理模組

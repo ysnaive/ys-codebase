@@ -63,6 +63,8 @@ _DAEMON_LOCK_FILENAME: str = "daemon.lock"
 _SPAWN_LOCK_FILENAME: str = "spawn.lock"
 _SPAWN_LEASE_FILENAME: str = "spawn_lease.json"
 _CORE_SIG_CACHE_FILENAME: Final[str] = "core_sig_cache.json"
+_PERIODIC_STATE_FILENAME: Final[str] = "periodic_state.json"
+_RECENT_BG_ERRORS_MAXLEN: Final[int] = 16
 _RACY_CLEAN_WINDOW_NS: Final[int] = 20_000_000
 
 
@@ -82,9 +84,10 @@ class DaemonStatusSnapshot:
     degraded_modules: tuple[str, ...] = ()
     background_error_count: int = 0
     profiler_summary: JsonObject = field(default_factory=dict)
+    recent_background_errors: tuple[JsonObject, ...] = ()
 
     def __post_init__(self) -> None:
-        """入self->驗非負int/夾限/tuple凍結摘要->回None/拋錯"""
+        """入self->驗非負int/夾限/tuple凍結摘要與近期背景錯誤->回None/拋錯"""
         if not isinstance(self.state, ContainerState):
             raise ValueError(f"DaemonStatusSnapshot.state must be ContainerState, got {self.state!r}")
         for iv, nm, mx in ((self.pid, "pid", None), (self.port, "port", 65535), (self.active_foreground_calls, "active_foreground_calls", None), (self.tasks_handled, "tasks_handled", None), (self.background_error_count, "background_error_count", None)):
@@ -97,6 +100,13 @@ class DaemonStatusSnapshot:
         object.__setattr__(self, "degraded_modules", require_typed_tuple(self.degraded_modules, str, "degraded_modules"))
         cloned_summary = clone_strict_json_object(self.profiler_summary, label="DaemonStatusSnapshot.profiler_summary")
         object.__setattr__(self, "profiler_summary", MappingProxyType(cloned_summary))
+        if isinstance(self.recent_background_errors, (str, bytes, bytearray, memoryview)) or not isinstance(self.recent_background_errors, Sequence):
+            raise ValueError(f"DaemonStatusSnapshot.recent_background_errors must be a Sequence of JsonObject, got {self.recent_background_errors!r}")
+        frozen_errors = tuple(
+            MappingProxyType(clone_strict_json_object(item, label=f"DaemonStatusSnapshot.recent_background_errors[{idx}]"))
+            for idx, item in enumerate(self.recent_background_errors)
+        )
+        object.__setattr__(self, "recent_background_errors", frozen_errors)
 
 
 @dataclass(frozen=True, slots=True)
@@ -405,16 +415,21 @@ class IdleTtlMonitor:
 
 
 class PeriodicTriggerLoop:
-    """組態閘控fixed-delay排程器,Condition護休眠排水"""
+    """組態閘控fixed-delay排程器,Condition護休眠排水與獨立鎖落盤UTC基準"""
 
     def __init__(
         self, *, dispatcher: RuntimeDispatcher, config_view: Optional[ConfigViewPort],
         can_run_background: Callable[[], bool], execute_periodic_task: Callable[[TaskId], None],
         can_run_task: Optional[Callable[[TaskId], bool]] = None, on_error: Optional[Callable[[ErrorDetail], None]] = None,
+        state_path: Optional[HostPath] = None,
     ) -> None:
-        """入dispatcher/cfg/回呼->建_cond/到期dict/在途set->回None"""
+        """入dispatcher/cfg/回呼/state_path->建_cond/_persist_lock/到期dict/在途set->回None"""
+        if state_path is not None and not isinstance(state_path, HostPath):
+            raise ValueError(f"PeriodicTriggerLoop.state_path must be HostPath or None, got {state_path!r}")
         self._dispatcher, self._config_view = dispatcher, config_view
         self._can_run_bg, self._can_run_task, self._exec_periodic, self._on_error = can_run_background, can_run_task, execute_periodic_task, on_error
+        self._state_path = state_path
+        self._persist_lock = threading.Lock()
         self._cond = threading.Condition()
         self._wake_seq, self._stopped, self._starting = 0, True, False
         self._next_due: dict[TaskId, float] = {}
@@ -447,8 +462,10 @@ class PeriodicTriggerLoop:
             self._thread = t
 
     def refresh_schedules(self) -> None:
-        """入self->讀路由重算_next_due喚醒->回None"""
-        now, specs = time.monotonic(), self._dispatcher.list_route_specs()
+        """入self->鎖外載入持久化UTC基準與路由重算_next_due喚醒->回None"""
+        now, now_utc = time.monotonic(), time.time()
+        specs = self._dispatcher.list_route_specs()
+        persisted_utc = self._load_persisted_state()
         with self._cond:
             seen_ids: set[TaskId] = set()
             for spec in specs:
@@ -461,13 +478,90 @@ class PeriodicTriggerLoop:
                     self._last_base.pop(spec.task_id, None)
                 elif spec.task_id not in self._in_flight:
                     base = self._last_base.get(spec.task_id)
-                    self._next_due[spec.task_id] = max(now, base + interval) if base is not None else now
+                    if base is not None:
+                        self._next_due[spec.task_id] = max(now, base + interval)
+                    else:
+                        last_done_utc = persisted_utc.get(spec.task_id)
+                        if last_done_utc is None or last_done_utc > now_utc + 1.0:
+                            self._next_due[spec.task_id] = now
+                        else:
+                            remaining = (last_done_utc + interval) - now_utc
+                            if remaining > 0.0:
+                                clamped_rem = min(interval, remaining)
+                                self._next_due[spec.task_id] = now + clamped_rem
+                                self._last_base[spec.task_id] = now - (interval - clamped_rem)
+                            else:
+                                self._next_due[spec.task_id] = now
             for stale_tid in tuple(self._next_due.keys() | self._last_base.keys()):
                 if stale_tid not in seen_ids:
                     self._next_due.pop(stale_tid, None)
                     self._last_base.pop(stale_tid, None)
             self._wake_seq += 1
             self._cond.notify_all()
+
+    def has_long_period_task(self, idle_ttl_sec: float) -> bool:
+        """入idle_ttl_sec->查是否存在已啟用且週期嚴格大於idle_ttl_sec之任務->回bool"""
+        ttl_val = safe_real_to_float(idle_ttl_sec, label="idle_ttl_sec")
+        if math.isnan(ttl_val) or ttl_val <= 0.0 or math.isinf(ttl_val):
+            return False
+        for spec in self._dispatcher.list_route_specs():
+            if spec.periodic is None:
+                continue
+            enabled, interval = self._resolve_periodic_config(spec)
+            if enabled and interval > ttl_val:
+                return True
+        return False
+
+    def _load_persisted_state(self) -> dict[TaskId, float]:
+        """入self->於_cond外持_persist_lock無連結讀取periodic_state.json(fail-open)->回dict"""
+        if self._state_path is None:
+            return {}
+        with self._persist_lock:
+            raw_path = str(self._state_path)
+            if has_symlink_raw_path(raw_path) or is_symlink_or_reparse(raw_path):
+                return {}
+            raw_doc = read_json_dict(self._state_path)
+            if raw_doc is None:
+                return {}
+            loaded: dict[TaskId, float] = {}
+            for raw_tid, raw_ts in raw_doc.items():
+                if type(raw_tid) is not str or isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+                    continue
+                try:
+                    tid = TaskId(raw_tid)
+                    ts_val = safe_real_to_float(raw_ts)
+                except ValueError:
+                    continue
+                if math.isfinite(ts_val) and ts_val > 0.0:
+                    loaded[tid] = ts_val
+            return loaded
+
+    def _persist_task_done_utc(self, task_id: TaskId, done_utc: float) -> None:
+        """入id/utc->於_cond外持_persist_lock原子寫入periodic_state.json(fail-open)->回None"""
+        if self._state_path is None or not math.isfinite(done_utc) or done_utc <= 0.0:
+            return
+        with self._persist_lock:
+            try:
+                raw_path = str(self._state_path)
+                if has_symlink_raw_path(raw_path) or is_symlink_or_reparse(raw_path):
+                    return
+                existing = read_json_dict(self._state_path)
+                payload: MutableJsonObject = {}
+                if existing is not None:
+                    for raw_tid, raw_ts in existing.items():
+                        if type(raw_tid) is not str or isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+                            continue
+                        try:
+                            norm_tid = str(TaskId(raw_tid))
+                            ts_val = safe_real_to_float(raw_ts)
+                        except ValueError:
+                            continue
+                        if math.isfinite(ts_val) and ts_val > 0.0:
+                            payload[norm_tid] = ts_val
+                payload[str(task_id)] = done_utc
+                atomic_write_json(self._state_path, payload)
+            except (OSError, ValueError, YscbError):
+                return
 
     def wake(self) -> None:
         """入self->加鎖增_wake_seq並notify_all->回None"""
@@ -558,12 +652,14 @@ class PeriodicTriggerLoop:
             return due_specs
 
     def _run_periodic_once(self, spec: TaskRouteSpec) -> None:
-        """入spec->跑回呼並fixed-delay重算_next_due->回None"""
+        """入spec->跑回呼、鎖外原子落盤UTC並fixed-delay重算_next_due->回None"""
         try:
             self._exec_periodic(spec.task_id)
         except (Exception, SystemExit, GeneratorExit) as exc:
             self._emit_error(f"Periodic task '{spec.task_id}' raised: {safe_exception_summary(exc)}", source_task=str(spec.task_id))
         finally:
+            done_utc = time.time()
+            self._persist_task_done_utc(spec.task_id, done_utc)
             while True:
                 with self._cond:
                     snap_seq = self._wake_seq
@@ -619,6 +715,18 @@ def _now_utc_and_epoch_ms() -> tuple[str, int]:
     """入()->取UTC字串與毫秒時戳->回(str,int)"""
     now_dt = datetime.now(timezone.utc)
     return (now_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), int(now_dt.timestamp() * 1000))
+
+
+def _redact_error_detail(err: ErrorDetail) -> JsonObject:
+    """入ErrorDetail->編碼脫敏並凍結為唯讀JsonObject->回JsonObject"""
+    try:
+        encoded = DataclassCodec.encode_object(err)
+        redacted = redact_sensitive_value(encoded)
+        if isinstance(redacted, Mapping):
+            return MappingProxyType(clone_strict_json_object(redacted, label="recent_background_error"))
+    except (YscbError, ValueError, TypeError):
+        pass
+    return MappingProxyType({"code": err.code.value, "message": str(redact_sensitive_value(err.message))})
 
 
 def _build_daemon_flight_config(
@@ -823,6 +931,8 @@ class WorkspaceDaemon(InboundCallHandler):
         self._shutdown_diagnostics: tuple[ErrorDetail, ...] = ()
         self._bg_teardown_diags: deque[ErrorDetail] = deque(maxlen=256)
         self._bg_error_diags: deque[ErrorDetail] = deque(maxlen=256)
+        self._recent_bg_errors: deque[JsonObject] = deque(maxlen=_RECENT_BG_ERRORS_MAXLEN)
+        self._long_period_ttl_exempt = False
         self._cfg_notify_queue: deque[frozenset[HostPath]] = deque()
         self._cfg_task_done_paths: set[HostPath] = set()
         self._cfg_notify_worker_running = False
@@ -838,6 +948,7 @@ class WorkspaceDaemon(InboundCallHandler):
             can_run_task=lambda tid: self._can_run_any_background() and not dispatcher.reload_gate.is_call_gated_for_quiesce(tid.module_id),
             execute_periodic_task=lambda tid: self._dispatch_bg_task(tid, {}, detached=False),
             on_error=lambda d: self._record_bg_diags(error=d),
+            state_path=try_resolve_contained_subpath(cache_dir, DAEMON_SUBDIR, _PERIODIC_STATE_FILENAME),
         )
         self._watchers: list[PollingDirectoryWatcher] = []
         self._modules_watcher: Optional[PollingDirectoryWatcher] = None
@@ -951,14 +1062,40 @@ class WorkspaceDaemon(InboundCallHandler):
     def _record_bg_diags(
         self, teardown_diags: Sequence[ErrorDetail] = (), event_diags: Sequence[ErrorDetail] = (), error: Optional[ErrorDetail] = None,
     ) -> None:
-        """入診斷/err->加鎖追加有界deque->回None"""
+        """入診斷/err->鎖外脫敏後加鎖追加有界deque與近期背景錯誤環形緩衝->回None"""
         if not teardown_diags and not event_diags and error is None:
             return
+        all_errs: list[ErrorDetail] = list(event_diags)
+        if error is not None:
+            all_errs.append(error)
+        redacted_errs = [_redact_error_detail(err) for err in all_errs]
         with self._cond:
             self._bg_teardown_diags.extend(teardown_diags)
-            self._bg_error_diags.extend(event_diags)
-            if error is not None:
-                self._bg_error_diags.append(error)
+            self._bg_error_diags.extend(all_errs)
+            self._recent_bg_errors.extend(redacted_errs)
+
+    def _sync_long_period_ttl_exemption(self) -> None:
+        """入self->鎖外檢查長週期定時任務豁免，解除時重置閒置時鐘防瞬間到期->回None"""
+        base_ttl = self._idle_monitor.ttl_sec
+        exempt = False
+        if base_ttl is not None:
+            try:
+                exempt = self._periodic_loop.has_long_period_task(base_ttl)
+            except Exception as exc:
+                exempt = False
+                self._record_bg_diags(
+                    error=ErrorDetail(
+                        ErrorCode.BUSINESS_FAILURE,
+                        f"Long-period Idle TTL exemption check failed: {safe_exception_summary(exc)}",
+                    )
+                )
+        with self._cond:
+            was_exempt = self._long_period_ttl_exempt
+            self._long_period_ttl_exempt = exempt
+            if was_exempt and not exempt:
+                self._idle_monitor.record_external_activity()
+            if was_exempt != exempt:
+                self._cond.notify_all()
 
     def drain_background_errors(self) -> tuple[ErrorDetail, ...]:
         """入self->加鎖排空_bg_error_diags->回診斷tuple"""
@@ -1085,14 +1222,16 @@ class WorkspaceDaemon(InboundCallHandler):
             due_epoch: Optional[int] = None
             dirty_batch: Optional[_DirtyBatch] = None
             probe_deferred_boot = stop_due_to_ttl = False
+            self._sync_long_period_ttl_exemption()
             with self._cond:
                 base = self._base_phase_locked()
                 if base in (ContainerState.DRAINING, ContainerState.STOPPED):
                     return
                 due_epoch = gate.due_quiesce_epoch() if gate.has_any_quiesced() else None
+                ttl_exempt = self._long_period_ttl_exempt
                 ttl_expired = (
                     base == ContainerState.READY and not gate.has_any_quiesced() and self._active_fg_calls == 0
-                    and self._active_bg_turns == 0 and self._idle_monitor.is_expired() and not self._dirty.has_pending
+                    and self._active_bg_turns == 0 and not ttl_exempt and self._idle_monitor.is_expired() and not self._dirty.has_pending
                 )
                 if due_epoch is None and ttl_expired:
                     self._stopping = stop_due_to_ttl = True
@@ -1111,7 +1250,7 @@ class WorkspaceDaemon(InboundCallHandler):
                         self._lifecycle_ops_in_flight += 1
                 if due_epoch is None and not stop_due_to_ttl and not probe_deferred_boot and dirty_batch is None:
                     wake_q = gate.next_quiesce_wakeup()
-                    rem_ttl = self._idle_monitor.remaining_sec() if base == ContainerState.READY else None
+                    rem_ttl = None if ttl_exempt else (self._idle_monitor.remaining_sec() if base == ContainerState.READY else None)
                     ttl_s = min(MAX_SAFE_WAIT_SEC, max(0.01, rem_ttl)) if rem_ttl is not None else None
                     raw_sleep = min(wake_q, ttl_s) if (wake_q is not None and ttl_s is not None) else (wake_q if wake_q is not None else ttl_s)
                     self._cond.wait(timeout=min(MAX_SAFE_WAIT_SEC, max(0.001, raw_sleep)) if raw_sleep is not None else None)
@@ -1318,6 +1457,7 @@ class WorkspaceDaemon(InboundCallHandler):
         """入正規化TTL與就緒回呼 -> 綁RPC監聽器、寫端點JSON、啟監視器並做初次預熱 -> 回None或拋錯。"""
         self._idle_monitor = IdleTtlMonitor(norm_ttl)
         with self._cond:
+            self._long_period_ttl_exempt = False
             if self._stopping or self._stopped:
                 return
             self._pending_ready_callback = ready_callback
@@ -1372,6 +1512,7 @@ class WorkspaceDaemon(InboundCallHandler):
             self._pending_startup_catchup = False
         self._periodic_loop.start()
         self._periodic_loop.refresh_schedules()
+        self._sync_long_period_ttl_exemption()
         ep_ready = self._listener.endpoint
         self._log_daemon_event(
             "ready",
@@ -1711,19 +1852,21 @@ class WorkspaceDaemon(InboundCallHandler):
         return self._resume_from_quiesce_detailed(expected_epoch=expected_epoch)[0]
 
     def snapshot_status(self) -> DaemonStatusSnapshot:
-        """入self -> 彙整端點、容器有效態、活躍回合、Tier1快照與效能剖析摘要 -> 回凍結DaemonStatusSnapshot。"""
+        """入self -> 彙整端點、容器有效態、活躍回合、Tier1快照、近期背景錯誤與效能剖析摘要 -> 回凍結DaemonStatusSnapshot。"""
         ep = self._listener.endpoint
         t1_workers = self._dispatcher.tier1_pool.active_worker_snapshots()
         deg_mods = tuple(sorted(str(m) for m in self._dispatcher.container_lifecycle.degraded_modules.keys()))
         prof_summary = self._profiler_ring_buffer.summarize()
+        self._sync_long_period_ttl_exemption()
         with self._cond:
+            eff_ttl_rem = None if self._long_period_ttl_exempt else self._idle_monitor.remaining_sec()
             return DaemonStatusSnapshot(
                 state=self._effective_state_locked(), pid=ep.pid if ep is not None else os.getpid(),
                 boot_id=ep.boot_id if ep is not None else self._boot_id, port=ep.port if ep is not None else 0,
-                uptime_sec=max(0.0, time.monotonic() - self._started_at), idle_ttl_remaining_sec=self._idle_monitor.remaining_sec(),
+                uptime_sec=max(0.0, time.monotonic() - self._started_at), idle_ttl_remaining_sec=eff_ttl_rem,
                 active_foreground_calls=self._active_fg_calls, tasks_handled=self._tasks_handled,
                 active_tier1_workers=t1_workers, degraded_modules=deg_mods, background_error_count=len(self._bg_error_diags),
-                profiler_summary=prof_summary,
+                profiler_summary=prof_summary, recent_background_errors=tuple(self._recent_bg_errors),
             )
 
     def on_call(
@@ -2146,6 +2289,7 @@ class WorkspaceDaemon(InboundCallHandler):
             with rel_prof.scope_relative("Daemon/RefreshTriggers"):
                 self._sync_space_watcher(resync_existing=False)
                 self._periodic_loop.refresh_schedules()
+                self._sync_long_period_ttl_exemption()
             rel_ok = True
             return touched_cfg if cfg_changed else frozenset()
         except BaseException as exc:
@@ -2215,6 +2359,7 @@ class WorkspaceDaemon(InboundCallHandler):
                         pending_notify.update(touched_cfg)
                 self._sync_space_watcher(resync_existing=False)
                 self._periodic_loop.refresh_schedules()
+                self._sync_long_period_ttl_exemption()
             sp_tid = self._watch_cfg.on_space_changed_task
             if batch.space_paths and sp_tid is not None:
                 if self._dispatcher.reload_gate.is_call_gated_for_quiesce(sp_tid.module_id):

@@ -39,8 +39,11 @@ from core.execution.runtime.gates import (
 )
 from core.execution.runtime.module_slot import (
     LocalModuleSlotRegistry,
+    ProtectedModuleLoader,
     StepContextCallbacks,
     assert_kernel_or_host_control_caller,
+    build_sdk_catalog_entries,
+    expand_reverse_dependent_modules,
     introspect_in_memory_module_tasks,
     rt_active_slot_modules,
 )
@@ -60,7 +63,7 @@ from core.execution.runtime.step_host import (
 )
 from core.execution.runtime.turn_session import ActiveStepBinding, ActiveTurnSession, TurnSessionRegistry, merge_deadlines
 from core.execution.runtime.wire import (
-    DaemonRpcInvokeEnvelope, DaemonRpcInvokeReply, WorkerCallbackEnvelope, WorkerCallbackKind,
+    DaemonRpcInvokeEnvelope, DaemonRpcInvokeReply, ModuleSdkCatalogEntry, WorkerCallbackEnvelope, WorkerCallbackKind,
     WorkerCallbackReply, WorkerWarmupReply,
 )
 from core.execution.runtime.worker_pool import HotWorkerPool, PoolHostCallbacks, RetiringGroupBusyError, tier1_group_key_for
@@ -377,6 +380,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             env_lease_acquire=options.env_lease_acquire, env_touch_used=options.env_touch_used,
             daemon_boot_id=self._daemon_boot_id, flight_log_config=init_fl_cfg,
             cache_dir=cache_dir,
+            sdk_catalog_resolver=self._resolve_workspace_sdk_catalog,
         )
         self._tier1_pool = HotWorkerPool(
             workspace_root, self._callback_bridge, lifo_stack=self._container.resource_stack,
@@ -394,6 +398,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 on_teardown_diagnostics=self._sessions.record_host_teardown_diags,
                 env_lease_acquire=options.env_lease_acquire,
                 env_touch_used=options.env_touch_used,
+                resolve_sdk_catalog=self._resolve_workspace_sdk_catalog,
             ),
         )
         self._gates.register_gate_listener(self._tier1_pool.notify_gate_changed)
@@ -557,6 +562,10 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                     )
                 )
         return descs
+
+    def _resolve_workspace_sdk_catalog(self) -> tuple[ModuleSdkCatalogEntry, ...]:
+        """無參->組裝全工作區公開SDK目錄快照->回元組"""
+        return build_sdk_catalog_entries(self._all_known_descriptors())
 
     def warmup_daemon_container(self, only_modules: Optional[frozenset[ModuleId]] = None) -> None:
         """入白名單->驗權限預熱推至READY->回None"""
@@ -1058,6 +1067,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 if all_mods:
                     self._sessions.record_host_teardown_diags(self._tier1_pool.stop_groups_for_modules(all_mods, all_descs, grace_ms=rem_ms, drain_in_flight=False))
                     self._sessions.record_host_teardown_diags(self._tier0_slots.unload_modules(all_mods, drain_in_flight=True, grace_sec=ms_to_safe_sec(rem_ms, min_sec=0.1)))
+                ProtectedModuleLoader.invalidate_module_sdk(self._workspace_root.comparison_key)
                 self._sessions.record_host_teardown_diags(
                     self._sessions.evict_cold_tier1_for_quiesce(grace_sec=ms_to_safe_sec(rem_ms, min_sec=0.1))
                 )
@@ -1110,6 +1120,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                     stop_descs = (*prev_descs, *(d for d in plan_descs if d not in prev_descs))
                     self._sessions.record_host_teardown_diags(self._tier1_pool.stop_groups_for_modules(re_warm, stop_descs, grace_ms=1000, drain_in_flight=False))
                     self._sessions.record_host_teardown_diags(self._tier0_slots.unload_modules(re_warm, drain_in_flight=True, grace_sec=1.0))
+                ProtectedModuleLoader.invalidate_module_sdk(self._workspace_root.comparison_key)
                 self._sessions.record_host_teardown_diags(self._sessions.evict_cold_tier1_for_quiesce(grace_sec=1.0))
                 if on_before_warmup is not None:
                     on_before_warmup()
@@ -1135,6 +1146,8 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             live_mids = {d.module_id for d in fresh_descs} | set(self._in_mem_map.keys()) | {CORE_MODULE_ID}
             orphan_mods = (self._tier1_pool.active_bound_modules() | rt_active_slot_modules(self._tier0_slots)) - live_mids
             if orphan_mods:
+                for orphan_mid in orphan_mods:
+                    ProtectedModuleLoader.invalidate_module_sdk(self._workspace_root.comparison_key, orphan_mid)
                 self._tier1_pool.bump_groups_epoch(orphan_mods, fresh_descs)
                 self._sessions.record_host_teardown_diags(
                     self._tier1_pool.stop_groups_for_modules(orphan_mods, fresh_descs, grace_ms=1000, drain_in_flight=True)
@@ -1153,19 +1166,25 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         return changed
 
     def reload_affected_modules(self, modules: frozenset[ModuleId], grace_ms: int = 2000) -> None:
-        """入模組集與毫秒->閘門排空後重載預熱->回None"""
+        """入模組集與毫秒->沿反向依賴DAG展開並閘門排空重載預熱->回None"""
         assert_kernel_or_host_control_caller("RuntimeDispatcher.reload_affected_modules")
+        ws_key = self._workspace_root.comparison_key
         with self._gates.lifecycle_scope():
             all_descs = self._all_known_descriptors()
             reload_all = (not bool(modules)) or (CORE_MODULE_ID in modules)
             active_runtime_mods = self._tier1_pool.active_bound_modules() | rt_active_slot_modules(self._tier0_slots)
             base_mods = (
-                (modules - frozenset({CORE_MODULE_ID}))
+                expand_reverse_dependent_modules(modules - frozenset({CORE_MODULE_ID}), all_descs)
                 if not reload_all
                 else ((frozenset(d.module_id for d in all_descs) | active_runtime_mods) - frozenset({CORE_MODULE_ID}))
             )
             gated_mods = base_mods if reload_all else expand_colocated_tier1_siblings(base_mods, all_descs)
             with self._gates.module_reload_scope(reload_all, gated_mods):
+                if reload_all:
+                    ProtectedModuleLoader.invalidate_module_sdk(ws_key)
+                else:
+                    for aff_mid in (base_mods | gated_mods):
+                        ProtectedModuleLoader.invalidate_module_sdk(ws_key, aff_mid)
                 self._tier1_pool.bump_groups_epoch(gated_mods, all_descs)
                 self._sessions.record_host_teardown_diags(self._tier1_pool.stop_groups_for_modules(gated_mods, all_descs, grace_ms=grace_ms, drain_in_flight=True))
                 grace_s = ms_to_safe_sec(grace_ms, min_sec=0.1)
@@ -1175,27 +1194,36 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 fresh_descs = self._all_known_descriptors()
                 live_after = {d.module_id for d in fresh_descs} | set(self._in_mem_map.keys()) | {CORE_MODULE_ID}
                 post_orphans = (self._tier1_pool.active_bound_modules() | rt_active_slot_modules(self._tier0_slots)) - live_after
-                if post_orphans:
-                    self._tier1_pool.bump_groups_epoch(post_orphans, fresh_descs)
+                post_extra = (
+                    (expand_reverse_dependent_modules(base_mods, fresh_descs) - base_mods) - frozenset({CORE_MODULE_ID})
+                    if not reload_all
+                    else frozenset()
+                )
+                post_unload = post_orphans | post_extra
+                if post_unload:
+                    for extra_mid in post_unload:
+                        ProtectedModuleLoader.invalidate_module_sdk(ws_key, extra_mid)
+                    self._tier1_pool.bump_groups_epoch(post_unload, fresh_descs)
                     self._sessions.record_host_teardown_diags(
-                        self._tier1_pool.stop_groups_for_modules(post_orphans, fresh_descs, grace_ms=grace_ms, drain_in_flight=True)
+                        self._tier1_pool.stop_groups_for_modules(post_unload, fresh_descs, grace_ms=grace_ms, drain_in_flight=True)
                     )
                     self._sessions.record_host_teardown_diags(
-                        self._tier0_slots.unload_modules(post_orphans, drain_in_flight=True, grace_sec=grace_s)
+                        self._tier0_slots.unload_modules(post_unload, drain_in_flight=True, grace_sec=grace_s)
                     )
                 self._sessions.record_host_teardown_diags(
                     self._sessions.sync_cold_slots_on_reload(
-                        base_mods | post_orphans,
+                        base_mods | post_unload,
                         fresh_descs,
                         grace_sec=grace_s,
                         evict_all=reload_all,
                     )
                 )
                 fresh_ids = frozenset(d.module_id for d in fresh_descs if d.module_id != CORE_MODULE_ID)
-                now_mods = fresh_ids if reload_all else ((gated_mods | expand_colocated_tier1_siblings(base_mods, fresh_descs)) & fresh_ids)
-                self._container.reload_modules(None if reload_all else gated_mods)
+                expanded_now = base_mods | post_extra
+                now_mods = fresh_ids if reload_all else ((gated_mods | expand_colocated_tier1_siblings(expanded_now, fresh_descs)) & fresh_ids)
+                self._container.reload_modules(None if reload_all else (gated_mods | post_extra))
                 self._routes.rebuild()
-                self._gates.bump_reload_epochs(base_mods | gated_mods | now_mods)
+                self._gates.bump_reload_epochs(base_mods | gated_mods | post_extra | now_mods)
                 if self._opts.is_daemon_host and (reload_all or now_mods) and not self._gates.is_globally_quiesced():
                     self.warmup_daemon_container(only_modules=None if reload_all else now_mods)
 
@@ -1369,6 +1397,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 pool_diags = self._tier1_pool.collect_lifo_shutdown_diagnostics()
             finally:
                 slot_diags = self._tier0_slots.unload_all_modules(grace_sec=0.05)
+                ProtectedModuleLoader.invalidate_module_sdk(self._workspace_root.comparison_key)
         return (*pre_diags, *container_diags, *pool_diags, *slot_diags)
 
     def run_primary_step(self, request: InvokeRequest, turn: TurnScope) -> StepExecutionResult[JsonValue]:

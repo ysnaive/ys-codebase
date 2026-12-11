@@ -2274,6 +2274,457 @@ def _persist_verified_core_mirror(
     _atomic_write_json(mirror_core_dir / "index.json", mirror_idx)
 
 
+def _read_core_posix_exec_mode(src_path: Path) -> int:
+    """入來源Path->於POSIX讀取執行權限位元->回0o755或0o644"""
+    if os.name == "nt":
+        return 0o644
+    try:
+        st = os.lstat(src_path)
+    except OSError:
+        return 0o644
+    return 0o755 if bool(st.st_mode & 0o111) else 0o644
+
+
+def _write_nofollow_core_bytes(dst_path: Path, payload: bytes, *, mode: int = 0o644) -> None:
+    """入目標Path與位元組->禁連結獨占建立並寫入->回None或拋錯"""
+    fd = os.open(str(dst_path), _NOFOLLOW_EXCL_WRITE_FLAGS, mode)
+    try:
+        if os.name != "nt" and mode == 0o755:
+            try:
+                os.fchmod(fd, 0o755)
+            except OSError:
+                pass
+        out_f = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with out_f:
+        out_f.write(payload)
+        out_f.flush()
+
+
+def _shares_physical_core_file(cand_path: Path, peer_paths: tuple[Path, ...]) -> bool:
+    """入候選Path與對照組->非連結比對samefile->回bool"""
+    if _is_reparse_or_symlink(cand_path):
+        return False
+    for peer in peer_paths:
+        if not os.path.lexists(peer) or _is_reparse_or_symlink(peer):
+            continue
+        try:
+            if os.path.samefile(cand_path, peer):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _remove_core_path_safe(target: Path) -> None:
+    """入目標Path->安全移除連結、目錄或正規檔不穿透->回None"""
+    if not os.path.lexists(target):
+        return
+    if _is_reparse_or_symlink(target):
+        _rmtree_safe(target)
+        return
+    if target.is_dir():
+        _rmtree_safe(target)
+        return
+    _grant_owner_writable_nonsymlink(target.parent)
+    _grant_owner_writable_nonsymlink(target)
+    target.unlink()
+
+
+def _prepare_inplace_core_file_dest(dst_path: Path, *, reject_symlinks: bool = True) -> None:
+    """入目標檔Path->防連結、清大小寫別名並解除唯讀位->回None或拋錯"""
+    parent_dir = dst_path.parent
+    if _is_reparse_or_symlink(parent_dir):
+        if reject_symlinks:
+            raise _BootstrapSecurityError(f"Refusing symlink parent directory during core sync: {parent_dir}")
+        return
+    target_name = dst_path.name
+    target_fold = target_name.casefold()
+    _grant_owner_writable_nonsymlink(parent_dir)
+    try:
+        with os.scandir(parent_dir) as it:
+            for ent in it:
+                if ent.name != target_name and ent.name.casefold() == target_fold:
+                    ent_p = Path(ent.path)
+                    if _is_reparse_or_symlink(ent_p):
+                        if reject_symlinks:
+                            raise _BootstrapSecurityError(
+                                f"Refusing symlink case-alias during core sync: {ent_p}"
+                            )
+                        _remove_core_path_safe(ent_p)
+                        continue
+                    if os.path.lexists(dst_path) and _shares_physical_core_file(ent_p, (dst_path,)):
+                        _grant_owner_writable_nonsymlink(ent_p)
+                        try:
+                            ent_p.unlink()
+                        except OSError:
+                            pass
+    except OSError:
+        pass
+    if os.path.lexists(dst_path):
+        if _is_reparse_or_symlink(dst_path):
+            if reject_symlinks:
+                raise _BootstrapSecurityError(f"Refusing symlink or reparse file during core sync: {dst_path}")
+            _remove_core_path_safe(dst_path)
+        elif dst_path.is_dir():
+            _rmtree_safe(dst_path)
+        else:
+            _grant_owner_writable_nonsymlink(dst_path)
+
+
+def _ensure_core_subdir_clearing_files(
+    base_dir: Path,
+    rel_dir: str,
+    *,
+    reject_symlinks: bool = True,
+) -> Path:
+    """入基底目錄與相對子目錄->防連結清阻擋檔並正名建目->回目錄Path"""
+    if not rel_dir or rel_dir == ".":
+        return base_dir
+    cur = base_dir
+    for part in Path(rel_dir).parts:
+        parent_dir = cur
+        next_cur = parent_dir / part
+        if os.path.lexists(next_cur):
+            if _is_reparse_or_symlink(next_cur):
+                if reject_symlinks:
+                    raise _BootstrapSecurityError(
+                        f"Refusing symlink or reparse directory during core sync: {next_cur}"
+                    )
+                _remove_core_path_safe(next_cur)
+            elif not next_cur.is_dir():
+                _grant_owner_writable_nonsymlink(parent_dir)
+                _grant_owner_writable_nonsymlink(next_cur)
+                next_cur.unlink()
+            elif parent_dir.is_dir():
+                part_fold = part.casefold()
+                matched_actual: Optional[Path] = None
+                try:
+                    with os.scandir(parent_dir) as it:
+                        for ent in it:
+                            if ent.name != part and ent.name.casefold() == part_fold:
+                                ent_p = Path(ent.path)
+                                if _is_reparse_or_symlink(ent_p):
+                                    if reject_symlinks:
+                                        raise _BootstrapSecurityError(
+                                            f"Refusing symlink directory alias during core sync: {ent_p}"
+                                        )
+                                    continue
+                                if _shares_physical_core_file(ent_p, (next_cur,)):
+                                    matched_actual = ent_p
+                                    break
+                except OSError:
+                    matched_actual = None
+                if matched_actual is not None and not _is_reparse_or_symlink(matched_actual):
+                    _grant_owner_writable_nonsymlink(parent_dir)
+                    _grant_owner_writable_nonsymlink(matched_actual)
+                    case_tmp = parent_dir / f".yscb_case_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+                    if os.path.lexists(case_tmp):
+                        _remove_core_path_safe(case_tmp)
+                    os.replace(matched_actual, case_tmp)
+                    try:
+                        os.replace(case_tmp, next_cur)
+                    except BaseException:
+                        if os.path.lexists(case_tmp) and not os.path.lexists(matched_actual):
+                            try:
+                                os.replace(case_tmp, matched_actual)
+                            except OSError:
+                                pass
+                        raise
+                _grant_owner_writable_nonsymlink(next_cur)
+        _grant_owner_writable_nonsymlink(parent_dir)
+        next_cur.mkdir(exist_ok=True)
+        cur = next_cur
+    return cur
+
+
+def _is_handle_locked_core_dir_rename(err: OSError, parent_dir: Path, target_dir: Path) -> bool:
+    """入OSError與雙目錄->驗寫入權與同目錄寫入探針判控制代碼鎖定->回bool"""
+    if not isinstance(err, PermissionError) and err.errno not in (
+        errno.EACCES,
+        errno.EBUSY,
+        errno.EPERM,
+    ):
+        return False
+    if _is_reparse_or_symlink(parent_dir) or _is_reparse_or_symlink(target_dir):
+        return False
+    if not parent_dir.is_dir() or not target_dir.is_dir():
+        return False
+    req_mode = os.W_OK if os.name == "nt" else (os.W_OK | os.X_OK)
+    if not os.access(parent_dir, req_mode) or not os.access(target_dir, req_mode):
+        return False
+
+    tok = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    probe_src = target_dir / f".yscb_probe_src_{tok}"
+    probe_dst = target_dir / f".yscb_probe_dst_{tok}"
+    try:
+        _write_nofollow_core_bytes(probe_src, b"1", mode=0o600)
+        os.replace(probe_src, probe_dst)
+        probe_dst.unlink()
+        return True
+    except OSError:
+        return False
+    finally:
+        for cand in (probe_src, probe_dst):
+            if os.path.lexists(cand):
+                try:
+                    cand.unlink()
+                except OSError:
+                    pass
+
+
+def _backup_existing_core_files(target_dir: Path, backup_dir: Path) -> tuple[set[str], set[str]]:
+    """入既有與備份目錄->拒連結備份所有正規檔與目錄清單->回(檔案集,目錄集)"""
+    existing_rels: set[str] = set()
+    existing_dirs: set[str] = set()
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    for cur_root_s, dirs, files in os.walk(str(target_dir), followlinks=False):
+        cur_p = Path(cur_root_s)
+        kept_dirs: list[str] = []
+        for d_name in dirs:
+            d_p = cur_p / d_name
+            if _is_reparse_or_symlink(d_p):
+                raise _BootstrapSecurityError(
+                    f"Refusing symlink or reparse directory inside live core during backup: {d_p}"
+                )
+            if d_name.startswith((".old_", ".staging_", ".backup_core_", ".yscb_probe_")):
+                continue
+            kept_dirs.append(d_name)
+        dirs[:] = kept_dirs
+        rel_dir = "" if cur_p == target_dir else os.path.relpath(cur_root_s, str(target_dir))
+        if rel_dir:
+            existing_dirs.add(rel_dir.replace("\\", "/"))
+        for fname in files:
+            src_p = cur_p / fname
+            if _is_reparse_or_symlink(src_p):
+                raise _BootstrapSecurityError(
+                    f"Refusing symlink or reparse file inside live core during backup: {src_p}"
+                )
+            if fname.startswith((".yscb_probe_", ".yscb_tmp_", ".yscb_restore_")):
+                continue
+            raw_bytes = _read_nofollow_regular_bytes(src_p, _MAX_ZIP_TOTAL_BYTES)
+            rel_item = os.path.join(rel_dir, fname) if rel_dir else fname
+            existing_rels.add(rel_item.replace("\\", "/"))
+            dst_bak = backup_dir / rel_item
+            dst_bak.parent.mkdir(parents=True, exist_ok=True)
+            _write_nofollow_core_bytes(dst_bak, raw_bytes, mode=_read_core_posix_exec_mode(src_p))
+    return (existing_rels, existing_dirs)
+
+
+def _restore_core_files_from_backup(
+    target_dir: Path,
+    backup_dir: Path,
+    existing_rels: set[str],
+    existing_dirs: set[str],
+    sync_tok: str,
+) -> None:
+    """入目標與備份目錄及清單->原子寫回備份並清除新建殘留檔與空目錄->回None"""
+    for saved_dir in sorted(existing_dirs):
+        try:
+            _ensure_core_subdir_clearing_files(target_dir, saved_dir.replace("/", os.sep), reject_symlinks=False)
+        except OSError:
+            pass
+    existing_by_fold: dict[str, list[Path]] = {}
+    for rel_key in existing_rels:
+        existing_by_fold.setdefault(rel_key.casefold(), []).append(target_dir / rel_key.replace("/", os.sep))
+    for idx, norm_rel in enumerate(sorted(existing_rels)):
+        os_rel = norm_rel.replace("/", os.sep)
+        bak_p = backup_dir / os_rel
+        dst_p = target_dir / os_rel
+        try:
+            bak_bytes = _read_nofollow_regular_bytes(bak_p, _MAX_ZIP_TOTAL_BYTES)
+        except (OSError, RuntimeError):
+            continue
+        rel_parent = os.path.dirname(os_rel)
+        tmp_f = dst_p.parent / f".yscb_restore_{os.getpid()}_{sync_tok}_{idx}"
+        try:
+            _ensure_core_subdir_clearing_files(target_dir, rel_parent, reject_symlinks=False)
+            _prepare_inplace_core_file_dest(dst_p, reject_symlinks=False)
+            _write_nofollow_core_bytes(tmp_f, bak_bytes, mode=_read_core_posix_exec_mode(bak_p))
+            _replace_with_nt_retry(tmp_f, dst_p)
+        except OSError:
+            pass
+        finally:
+            if os.path.lexists(tmp_f):
+                try:
+                    tmp_f.unlink()
+                except OSError:
+                    pass
+    for cur_root_s, dirs, files in os.walk(str(target_dir), followlinks=False):
+        cur_p = Path(cur_root_s)
+        kept_dirs: list[str] = []
+        for d_name in dirs:
+            d_p = cur_p / d_name
+            if _is_reparse_or_symlink(d_p):
+                try:
+                    _remove_core_path_safe(d_p)
+                except OSError:
+                    pass
+            else:
+                kept_dirs.append(d_name)
+        dirs[:] = kept_dirs
+        rel_dir = "" if cur_p == target_dir else os.path.relpath(cur_root_s, str(target_dir))
+        for fname in files:
+            norm_rel = (os.path.join(rel_dir, fname) if rel_dir else fname).replace("\\", "/")
+            if norm_rel in existing_rels:
+                continue
+            extra_p = cur_p / fname
+            if _is_reparse_or_symlink(extra_p):
+                try:
+                    _remove_core_path_safe(extra_p)
+                except OSError:
+                    pass
+                continue
+            peers = tuple(existing_by_fold.get(norm_rel.casefold(), ()))
+            if _shares_physical_core_file(extra_p, peers):
+                continue
+            _grant_owner_writable_nonsymlink(cur_p)
+            _grant_owner_writable_nonsymlink(extra_p)
+            try:
+                extra_p.unlink()
+            except OSError:
+                pass
+    existing_dir_paths = tuple(target_dir / d.replace("/", os.sep) for d in existing_dirs)
+    for cur_root_s, dirs, _files in os.walk(str(target_dir), topdown=False, followlinks=False):
+        cur_p = Path(cur_root_s)
+        for d_name in dirs:
+            d_p = cur_p / d_name
+            rel_d = os.path.relpath(str(d_p), str(target_dir)).replace("\\", "/")
+            if rel_d in existing_dirs:
+                continue
+            if _is_reparse_or_symlink(d_p):
+                try:
+                    _remove_core_path_safe(d_p)
+                except OSError:
+                    pass
+                continue
+            if _shares_physical_core_file(d_p, existing_dir_paths):
+                continue
+            try:
+                if not os.listdir(d_p):
+                    _grant_owner_writable_nonsymlink(d_p.parent)
+                    _grant_owner_writable_nonsymlink(d_p)
+                    os.rmdir(d_p)
+            except OSError:
+                pass
+
+
+def _sync_core_dir_in_place_with_rollback(
+    staging_dir: Path,
+    target_dir: Path,
+    backup_dir: Path,
+) -> None:
+    """入暫存、目標與備份目錄->拒連結備份後逐檔原子覆寫、清理多餘舊檔並於異常時完整回滾->回None或拋錯"""
+    _assert_safe_local_path(staging_dir, allow_missing_leaf=False)
+    _assert_safe_local_path(target_dir, allow_missing_leaf=False)
+    _assert_safe_local_path(backup_dir, allow_missing_leaf=True)
+    if (
+        _is_reparse_or_symlink(staging_dir)
+        or _is_reparse_or_symlink(target_dir)
+        or _is_reparse_or_symlink(backup_dir)
+    ):
+        raise _BootstrapSecurityError(
+            f"Refusing symlink or reparse directory during in-place core sync: {target_dir}"
+        )
+    if os.path.lexists(backup_dir):
+        _remove_core_path_safe(backup_dir)
+
+    sync_tok = uuid.uuid4().hex[:8]
+    try:
+        existing_rels, existing_dirs = _backup_existing_core_files(target_dir, backup_dir)
+        try:
+            staged_rels: set[str] = set()
+            staged_dirs: set[str] = set()
+            file_seq = 0
+            for cur_root_s, s_dirs, s_files in os.walk(str(staging_dir), followlinks=False):
+                cur_p = Path(cur_root_s)
+                for d_name in s_dirs:
+                    d_p = cur_p / d_name
+                    if _is_reparse_or_symlink(d_p):
+                        raise _BootstrapSecurityError(f"Refusing symlink directory in staged core: {d_p}")
+                rel_dir = "" if cur_p == staging_dir else os.path.relpath(cur_root_s, str(staging_dir))
+                if rel_dir:
+                    staged_dirs.add(rel_dir.replace("\\", "/"))
+                _ensure_core_subdir_clearing_files(target_dir, rel_dir)
+                for fname in s_files:
+                    src_p = cur_p / fname
+                    if _is_reparse_or_symlink(src_p):
+                        raise _BootstrapSecurityError(f"Refusing symlink file in staged core: {src_p}")
+                    rel_item = os.path.join(rel_dir, fname) if rel_dir else fname
+                    staged_rels.add(rel_item.replace("\\", "/"))
+                    src_bytes = _read_nofollow_regular_bytes(src_p, _MAX_ZIP_TOTAL_BYTES)
+                    dst_p = target_dir / rel_item
+                    file_seq += 1
+                    tmp_dst = dst_p.parent / f".yscb_tmp_{os.getpid()}_{sync_tok}_{file_seq}"
+                    try:
+                        _prepare_inplace_core_file_dest(dst_p)
+                        _write_nofollow_core_bytes(tmp_dst, src_bytes, mode=_read_core_posix_exec_mode(src_p))
+                        _replace_with_nt_retry(tmp_dst, dst_p)
+                    finally:
+                        if os.path.lexists(tmp_dst):
+                            try:
+                                tmp_dst.unlink()
+                            except OSError:
+                                pass
+
+            staged_by_fold: dict[str, list[Path]] = {}
+            for s_rel in staged_rels:
+                staged_by_fold.setdefault(s_rel.casefold(), []).append(target_dir / s_rel.replace("/", os.sep))
+            for cur_root_s, dirs, files in os.walk(str(target_dir), followlinks=False):
+                cur_p = Path(cur_root_s)
+                for d_name in dirs:
+                    d_p = cur_p / d_name
+                    if _is_reparse_or_symlink(d_p):
+                        raise _BootstrapSecurityError(
+                            f"Refusing symlink or reparse directory inside live core during prune: {d_p}"
+                        )
+                rel_dir = "" if cur_p == target_dir else os.path.relpath(cur_root_s, str(target_dir))
+                for fname in files:
+                    obs_p = cur_p / fname
+                    if _is_reparse_or_symlink(obs_p):
+                        raise _BootstrapSecurityError(
+                            f"Refusing symlink or reparse file inside live core during prune: {obs_p}"
+                        )
+                    norm_rel = (os.path.join(rel_dir, fname) if rel_dir else fname).replace("\\", "/")
+                    if norm_rel in staged_rels:
+                        continue
+                    peers = tuple(staged_by_fold.get(norm_rel.casefold(), ()))
+                    if _shares_physical_core_file(obs_p, peers):
+                        continue
+                    _grant_owner_writable_nonsymlink(cur_p)
+                    _grant_owner_writable_nonsymlink(obs_p)
+                    obs_p.unlink()
+
+            staged_dir_paths = tuple(target_dir / sd.replace("/", os.sep) for sd in staged_dirs)
+            for cur_root_s, dirs, _files in os.walk(str(target_dir), topdown=False, followlinks=False):
+                cur_p = Path(cur_root_s)
+                for d_name in dirs:
+                    d_p = cur_p / d_name
+                    if _is_reparse_or_symlink(d_p):
+                        raise _BootstrapSecurityError(
+                            f"Refusing symlink or reparse directory inside live core during prune: {d_p}"
+                        )
+                    rel_d = os.path.relpath(str(d_p), str(target_dir)).replace("\\", "/")
+                    if rel_d not in staged_dirs:
+                        if _shares_physical_core_file(d_p, staged_dir_paths):
+                            continue
+                        try:
+                            if not os.listdir(d_p):
+                                _grant_owner_writable_nonsymlink(d_p.parent)
+                                _grant_owner_writable_nonsymlink(d_p)
+                                os.rmdir(d_p)
+                        except OSError:
+                            pass
+        except BaseException:
+            _restore_core_files_from_backup(target_dir, backup_dir, existing_rels, existing_dirs, sync_tok)
+            raise
+    finally:
+        if os.path.lexists(backup_dir):
+            _rmtree_safe(backup_dir, ignore_errors=True)
+
+
 def _deploy_core_from_provider(
     host_dir: Path,
     yscb_root: Path,
@@ -2379,17 +2830,27 @@ def _deploy_core_from_provider(
         if ep_probe.is_file() and not _is_reparse_or_symlink(ep_probe):
             _try_stop_online_daemon_after_core_fix(yscb_root, staging_dir)
 
+        synced_in_place = False
         if _is_reparse_or_symlink(target_dir):
             _rmtree_safe(target_dir)
         elif target_dir.exists():
             _assert_safe_local_path(target_dir)
-            _replace_with_nt_retry(target_dir, backup_dir)
-        try:
-            _replace_with_nt_retry(staging_dir, target_dir)
-        except BaseException:
-            if backup_dir.exists() and not target_dir.exists():
-                _replace_with_nt_retry(backup_dir, target_dir)
-            raise
+            try:
+                _replace_with_nt_retry(target_dir, backup_dir)
+            except OSError as rename_err:
+                if _is_handle_locked_core_dir_rename(rename_err, modules_dir, target_dir):
+                    # Why: Windows 下目錄被進程控制代碼鎖定無法整夾重命名時，降級為同目錄逐檔原子覆寫並具異常完整回滾。
+                    _sync_core_dir_in_place_with_rollback(staging_dir, target_dir, backup_dir)
+                    synced_in_place = True
+                else:
+                    raise
+        if not synced_in_place:
+            try:
+                _replace_with_nt_retry(staging_dir, target_dir)
+            except BaseException:
+                if backup_dir.exists() and not target_dir.exists():
+                    _replace_with_nt_retry(backup_dir, target_dir)
+                raise
     finally:
         if backup_dir.exists() and target_dir.exists():
             _rmtree_safe(backup_dir, ignore_errors=True)

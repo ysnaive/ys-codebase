@@ -1409,21 +1409,29 @@ class DaemonTaskGroup(TaskGroup):
             raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, f"Daemon status query failed: {err_msg}")
         caller_mod = resolve_active_caller_module()
         if is_active_cross_workspace_call() or (caller_mod is not None and caller_mod != CORE_MODULE_ID):
+            hidden_keys = (
+                "pid",
+                "port",
+                "boot_id",
+                "active_tier1_workers",
+                "profiler_summary",
+                "endpoint",
+                "pipe_name",
+                "socket_path",
+            )
             redacted_status: MutableJsonObject = {
-                k: v
+                k: ([] if k == "recent_background_errors" else v)
                 for k, v in reply.items()
-                if k
-                not in (
-                    "pid",
-                    "port",
-                    "boot_id",
-                    "active_tier1_workers",
-                    "profiler_summary",
-                    "endpoint",
-                    "pipe_name",
-                    "socket_path",
-                )
+                if k not in hidden_keys
             }
+            inner_status = redacted_status.get("status")
+            if isinstance(inner_status, Mapping):
+                redacted_inner: MutableJsonObject = {
+                    k: ([] if k == "recent_background_errors" else v)
+                    for k, v in inner_status.items()
+                    if k not in hidden_keys
+                }
+                redacted_status["status"] = redacted_inner
             return SystemResultView("Daemon is online.", {"online": True, "status": redacted_status})
         return SystemResultView("Daemon is online.", {"online": True, "status": reply})
 

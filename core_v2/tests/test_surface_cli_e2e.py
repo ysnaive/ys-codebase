@@ -114,6 +114,7 @@ from core.surface.sdk import (
     Option,
     TaskGroup,
     on_migrate,
+    periodic,
     task,
 )
 from core.surface.sdk.advanced import (
@@ -6230,6 +6231,9 @@ def run_surface_cli_e2e_suite(tmp_root: Path) -> None:
     _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir)
     _verify_corrupt_host_config_restore_no_removing_event(suite_dir)
     _verify_expired_quiesce_followup_control_reload(suite_dir)
+    _verify_sdk_cross_module_tasks_index_compilation(suite_dir)
+    _verify_yscb_locked_core_inplace_sync_and_rollback(suite_dir)
+    _verify_daemon_status_recent_bg_errors_visibility_and_masking(suite_dir)
     log("[SURFACE-CLI] All CLI, Bootstrap, and yscb.py E2E checks passed.")
 
 
@@ -9517,6 +9521,483 @@ def _verify_expired_quiesce_followup_control_reload(suite_dir: Path) -> None:
                 f"Expected live daemon to reload and serve vermod v3 after flush_pending_daemon_sync, got {hot_after_v3}",
             )
     finally:
+        cli_k.close()
+        daemon.request_shutdown(force=True)
+        th_daemon.join(timeout=5.0)
+        daemon_k.close()
+
+
+def _verify_sdk_cross_module_tasks_index_compilation(suite_dir: Path) -> None:
+    log("[SURFACE-CLI] Verifying ensure_installed_tasks_indices cross-module yscb.<dep>.sdk compilation (Tier 0 & Tier 1)...")
+    ws_base = suite_dir / "sdk_index_compile_ws"
+    host_hp, yscb_hp = _init_minimal_workspace(ws_base)
+    mods_root = yscb_hp.path / ".modules"
+
+    dep_dir = mods_root / "dep-sdk"
+    dep_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(
+        HostPath(dep_dir / "manifest.json"),
+        {
+            "schema_version": 2,
+            "id": "dep-sdk",
+            "version": "1.0.0.0",
+            "description": "Upstream SDK contract provider",
+            "entry": "module_entry.py",
+        },
+    )
+    (dep_dir / "sdk.py").write_text(
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
+        "from typing import Annotated\n"
+        "from core.surface.sdk import Arg\n\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class DepSdkReq:\n"
+        "    query: Annotated[str, Arg(name='query', summary='Upstream query payload')]\n\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class DepSdkResp:\n"
+        "    echoed: str\n",
+        encoding="utf-8",
+    )
+    (dep_dir / "module_entry.py").write_text(
+        "from core.surface.sdk import Module\n\n"
+        "class DepSdkMod(Module):\n"
+        "    id = 'dep-sdk'\n",
+        encoding="utf-8",
+    )
+
+    consumer_specs = (
+        ("t0-sdk-consumer", {"dep-sdk": ">=1.0.0.0"}, {}),
+        ("t1-sdk-consumer", {"dep-sdk": ">=1.0.0.0"}, {"dummy-t1-pkg": ">=1.0.0"}),
+        ("unauth-sdk-consumer", {}, {}),
+    )
+    hcfg_p = host_hp.path / "yscb.config.json"
+    hcfg_doc = json.loads(hcfg_p.read_text(encoding="utf-8"))
+    hcfg_doc["installed_modules"]["dep-sdk"] = {
+        "version": "1.0.0.0",
+        "provider": str(ws_base / "provider"),
+        "installed_at": "2026-12-11T00:00:00Z",
+    }
+    for mod_name, deps_map, pip_map in consumer_specs:
+        m_dir = mods_root / mod_name
+        m_dir.mkdir(parents=True, exist_ok=True)
+        mf_doc: dict[str, object] = {
+            "schema_version": 2,
+            "id": mod_name,
+            "version": "1.0.0.0",
+            "description": f"Consumer {mod_name}",
+            "entry": "module_entry.py",
+            "dependencies": deps_map,
+        }
+        if pip_map:
+            mf_doc["pip_dependencies"] = pip_map
+        atomic_write_json(HostPath(m_dir / "manifest.json"), mf_doc)
+        (m_dir / "module_entry.py").write_text(
+            "from __future__ import annotations\n"
+            "from core.surface.sdk import Module, TaskContext, task\n"
+            "from yscb.dep_sdk.sdk import DepSdkReq, DepSdkResp\n\n"
+            "class ConsumerMod(Module):\n"
+            f"    id = {mod_name!r}\n\n"
+            "    @task(cli='echo', name='echo', summary='Echo via dep-sdk DTO')\n"
+            "    def echo(self, req: DepSdkReq, ctx: TaskContext) -> DepSdkResp:\n"
+            "        _ = (self, ctx)\n"
+            f"        return DepSdkResp(echoed=f'{mod_name}:{{req.query}}')\n",
+            encoding="utf-8",
+        )
+        hcfg_doc["installed_modules"][mod_name] = {
+            "version": "1.0.0.0",
+            "provider": str(ws_base / "provider"),
+            "installed_at": "2026-12-11T00:00:00Z",
+        }
+    hcfg_p.write_text(json.dumps(hcfg_doc, indent=2), encoding="utf-8")
+
+    kern = WorkspaceKernelFactory.create(host_hp, yscb_hp, force_cold=True)
+    try:
+        t1_venv_lookups: list[str] = []
+
+        def _fake_get_python(spec: EnvSpec) -> HostPath:
+            t1_venv_lookups.append(spec.dirname)
+            return HostPath(sys.executable)
+
+        with unittest.mock.patch.object(kern.env_pool, "get_python_executable", side_effect=_fake_get_python):
+            kern.ensure_installed_tasks_indices(
+                (
+                    ModuleId("t0-sdk-consumer"),
+                    ModuleId("t1-sdk-consumer"),
+                    ModuleId("unauth-sdk-consumer"),
+                )
+            )
+
+        check(
+            bool(t1_venv_lookups),
+            "Expected Tier 1 ensure_installed_tasks_indices path to query env_pool.get_python_executable",
+        )
+        for ok_mod in ("t0-sdk-consumer", "t1-sdk-consumer"):
+            idx_path = mods_root / ok_mod / "tasks.index.json"
+            check(idx_path.is_file(), f"Expected tasks.index.json generated for {ok_mod}")
+            parsed_idx = ModuleTasksIndex.from_json_dict(json.loads(idx_path.read_text(encoding="utf-8")))
+            echo_tasks = [t for t in parsed_idx.tasks if t.task_id == TaskId(f"{ok_mod}.echo")]
+            check(
+                len(echo_tasks) == 1
+                and echo_tasks[0].command_path == ("echo",)
+                and any(a.name == "query" and a.type_name == "str" for a in echo_tasks[0].args),
+                f"Expected {ok_mod}.echo with 'query' arg from yscb.dep_sdk.sdk DTO, got {parsed_idx}",
+            )
+        check(
+            not (mods_root / "unauth-sdk-consumer" / "tasks.index.json").exists(),
+            "Undeclared dependency consumer must fail DAG gate and not emit tasks.index.json",
+        )
+        check(
+            sys.modules.get("yscb") is launcher_mod,
+            "ensure_installed_tasks_indices cross-module yscb.<dep>.sdk import must never pollute host sys.modules['yscb']",
+        )
+    finally:
+        kern.close()
+
+
+def _verify_yscb_locked_core_inplace_sync_and_rollback(suite_dir: Path) -> None:
+    log("[SURFACE-CLI] Verifying yscb.py locked .modules/core in-place atomic sync, rollback, and symlink rejection...")
+    base_dir = suite_dir / "yscb_locked_inplace_ws"
+    prov_dir = base_dir / "provider"
+    _ = _package_core_release_zip(prov_dir, "2.0.2.0", status="active")
+
+    sub_script = (
+        "import errno, json, os, sys\n"
+        "from pathlib import Path\n"
+        "import yscb\n"
+        "mode, host_s, root_s, prov_s, pinned = sys.argv[1:6]\n"
+        "host_dir, yscb_root = Path(host_s), Path(root_s)\n"
+        "target_dir = yscb_root / '.modules' / 'core'\n"
+        "orig_replace = yscb.os.replace\n"
+        "state = {'dir_lock_hits': 0, 'inplace_hits': 0}\n"
+        "def hooked_replace(src, dst):\n"
+        "    sp, dp = Path(src), Path(dst)\n"
+        "    if sp == target_dir and dp.name.startswith('.backup_core_'):\n"
+        "        state['dir_lock_hits'] += 1\n"
+        "        raise PermissionError(errno.EACCES, 'Simulated Windows handle lock on .modules/core', str(src), None, str(dst))\n"
+        "    if sp.name.startswith('.yscb_tmp_'):\n"
+        "        state['inplace_hits'] += 1\n"
+        "        if mode == 'fail_second' and state['inplace_hits'] == 2:\n"
+        "            raise OSError(errno.EIO, 'Simulated disk write failure on 2nd inplace file')\n"
+        "    return orig_replace(src, dst)\n"
+        "yscb.os.replace = hooked_replace\n"
+        "try:\n"
+        "    ver = yscb._deploy_core_from_provider(host_dir, yscb_root, prov_s, pinned_version=pinned)\n"
+        "    sys.stdout.write(json.dumps({'ok': True, 'ver': ver, 'state': state}) + '\\n')\n"
+        "except BaseException as exc:\n"
+        "    sys.stdout.write(json.dumps({'ok': False, 'exc_type': type(exc).__name__, 'exc_msg': str(exc), 'state': state}) + '\\n')\n"
+    )
+    sub_env = _build_sanitized_subproc_env(extra_env={"PYTHONPATH": str(CORE_V2_ROOT)})
+
+    def _run_case(mode: str, h_hp: HostPath, r_hp: HostPath) -> dict[str, object]:
+        cp = subprocess.run(
+            [
+                sys.executable,
+                "-X",
+                "utf8",
+                "-B",
+                "-W",
+                "error::ResourceWarning",
+                "-c",
+                sub_script,
+                mode,
+                str(h_hp),
+                str(r_hp),
+                str(prov_dir),
+                "2.0.2.0",
+            ],
+            cwd=str(h_hp),
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=45.0,
+        )
+        check(
+            cp.returncode == 0 and bool(cp.stdout.strip()),
+            f"Controlled yscb.py inplace subprocess ({mode}) failed: rc={cp.returncode} out={cp.stdout!r} err={cp.stderr!r}",
+        )
+        return json.loads(cp.stdout.strip().splitlines()[-1])
+
+    def _snapshot_tree_bytes(root_p: Path) -> dict[str, bytes]:
+        snap: dict[str, bytes] = {}
+        for cur_s, _dirs, files in os.walk(str(root_p), followlinks=False):
+            cur_p = Path(cur_s)
+            for fn in files:
+                fp = cur_p / fn
+                snap[fp.relative_to(root_p).as_posix()] = fp.read_bytes()
+        return snap
+
+    def _restore_writable_tree(root_p: Path) -> None:
+        if not root_p.exists():
+            return
+        for cur_s, _dirs, files in os.walk(str(root_p), followlinks=False):
+            for fn in files:
+                fp = Path(cur_s) / fn
+                if not fp.is_symlink():
+                    try:
+                        os.chmod(fp, stat.S_IREAD | stat.S_IWRITE)
+                    except OSError:
+                        pass
+
+    # 1. Positive path: locked target_dir falls back to in-place sync, overwrites read-only file, and prunes stale files/dirs
+    pos_h, pos_r = _init_minimal_workspace(base_dir / "pos_ws")
+    pos_core = pos_r.path / ".modules" / "core"
+    pos_ro_overwrite = pos_core / "tasks.index.json"
+    pos_ro_overwrite.write_text("OLD_READONLY_TASKS_INDEX", encoding="utf-8")
+    os.chmod(pos_ro_overwrite, stat.S_IREAD)
+    pos_stale_file = pos_core / "stale_extra.txt"
+    pos_stale_file.write_text("STALE_EXTRA", encoding="utf-8")
+    pos_stale_ro = pos_core / "stale_ro.txt"
+    pos_stale_ro.write_text("STALE_RO", encoding="utf-8")
+    os.chmod(pos_stale_ro, stat.S_IREAD)
+    (pos_core / "stale_dir").mkdir(parents=True, exist_ok=True)
+    (pos_core / "stale_dir" / "old_nested.txt").write_text("OLD_NESTED", encoding="utf-8")
+    try:
+        pos_doc = _run_case("positive", pos_h, pos_r)
+        pos_state = pos_doc["state"]
+        check(
+            pos_doc.get("ok") is True
+            and pos_doc.get("ver") == "2.0.2.0"
+            and isinstance(pos_state, Mapping)
+            and int(pos_state.get("dir_lock_hits", 0)) >= 1
+            and int(pos_state.get("inplace_hits", 0)) >= 2,
+            f"Expected positive locked in-place core sync to succeed: {pos_doc}",
+        )
+        new_mf = json.loads((pos_core / "manifest.json").read_text(encoding="utf-8"))
+        new_idx = json.loads(pos_ro_overwrite.read_text(encoding="utf-8"))
+        check(
+            new_mf.get("version") == "2.0.2.0"
+            and new_idx.get("module_id") == "core"
+            and (pos_core / "core" / "__init__.py").is_file()
+            and not pos_stale_file.exists()
+            and not pos_stale_ro.exists()
+            and not (pos_core / "stale_dir").exists()
+            and not any(p.name.startswith((".backup_core_", ".staging_core_")) for p in (pos_r.path / ".modules").iterdir()),
+            "In-place core sync must update read-only files, prune stale files/dirs, and leave no staging/backup remnants",
+        )
+    finally:
+        _restore_writable_tree(pos_core)
+
+    # 2. Failure rollback path: inject OSError on 2nd in-place file replace -> 100% old contents restored and half-written files removed
+    rb_h, rb_r = _init_minimal_workspace(base_dir / "rb_ws")
+    rb_core = rb_r.path / ".modules" / "core"
+    rb_ro_file = rb_core / "tasks.index.json"
+    rb_ro_file.write_text("OLD_RO_TASKS_INDEX_V2000", encoding="utf-8")
+    os.chmod(rb_ro_file, stat.S_IREAD)
+    (rb_core / "legacy_keep.txt").write_text("OLD_LEGACY_KEEP", encoding="utf-8")
+    (rb_core / "legacy_dir").mkdir(parents=True, exist_ok=True)
+    (rb_core / "legacy_dir" / "keep.txt").write_text("OLD_SUBDIR_KEEP", encoding="utf-8")
+    pre_rb_snap = _snapshot_tree_bytes(rb_core)
+    try:
+        rb_doc = _run_case("fail_second", rb_h, rb_r)
+        rb_state = rb_doc["state"]
+        check(
+            rb_doc.get("ok") is False
+            and rb_doc.get("exc_type") == "OSError"
+            and "2nd inplace file" in str(rb_doc.get("exc_msg", ""))
+            and isinstance(rb_state, Mapping)
+            and int(rb_state.get("dir_lock_hits", 0)) >= 1
+            and int(rb_state.get("inplace_hits", 0)) == 2,
+            f"Expected injected OSError on 2nd in-place file replace: {rb_doc}",
+        )
+        post_rb_snap = _snapshot_tree_bytes(rb_core)
+        check(
+            post_rb_snap == pre_rb_snap
+            and not any(p.name.startswith((".backup_core_", ".staging_core_")) for p in (rb_r.path / ".modules").iterdir()),
+            f"Expected 100% byte-identical rollback with zero half-written files: pre={sorted(pre_rb_snap)} post={sorted(post_rb_snap)}",
+        )
+    finally:
+        _restore_writable_tree(rb_core)
+
+    # 3. Symlink rejection path (POSIX): symlink inside .modules/core must abort with _BootstrapSecurityError without touching external target
+    if not IS_WINDOWS:
+        sym_h, sym_r = _init_minimal_workspace(base_dir / "sym_ws")
+        sym_core = sym_r.path / ".modules" / "core"
+        outside_sentinel = base_dir / "sym_outside_sentinel.txt"
+        outside_sentinel.write_text("OUTSIDE_UNTOUCHED", encoding="utf-8")
+        os.symlink(str(outside_sentinel), str(sym_core / "evil_link.txt"))
+        sym_doc = _run_case("symlink", sym_h, sym_r)
+        sym_state = sym_doc["state"]
+        check(
+            sym_doc.get("ok") is False
+            and sym_doc.get("exc_type") == "_BootstrapSecurityError"
+            and isinstance(sym_state, Mapping)
+            and int(sym_state.get("dir_lock_hits", 0)) >= 1
+            and outside_sentinel.read_text(encoding="utf-8") == "OUTSIDE_UNTOUCHED"
+            and not any(p.name.startswith((".backup_core_", ".staging_core_")) for p in (sym_r.path / ".modules").iterdir()),
+            f"Expected symlink inside .modules/core to abort with _BootstrapSecurityError without polluting outside target: {sym_doc}",
+        )
+
+
+def _verify_daemon_status_recent_bg_errors_visibility_and_masking(suite_dir: Path) -> None:
+    log("[SURFACE-CLI] Verifying core.daemon.status recent_background_errors visibility and non-core/cross-workspace masking...")
+    ws_base = suite_dir / "daemon_status_bg_err_ws"
+    peer_base = suite_dir / "daemon_status_bg_err_peer_ws"
+    host_hp, yscb_hp = _init_minimal_workspace(ws_base)
+    peer_host_hp, peer_yscb_hp = _init_minimal_workspace(peer_base)
+
+    fired_once = threading.Event()
+
+    class _BgErrPeriodicMod(Module):
+        id = "bgerrprobe"
+
+        @task(cli="tick", name="tick", summary="Trigger a single redacted background error")
+        @periodic(0.05)
+        def tick(self, ctx: TaskContext) -> None:
+            _ = (self, ctx)
+            if not fired_once.is_set():
+                fired_once.set()
+                raise RuntimeError("bg sync failed Authorization=Bearer tok_super_secret_999")
+
+    biz_mod = InMemoryModule("bizprobe")
+
+    def _biz_query_status(ctx: TaskContext) -> dict[str, object]:
+        out = ctx.call("core.daemon.status", {}, output_type=SystemResultView)
+        check(out.ok and isinstance(out.value, SystemResultView), f"bizprobe core.daemon.status failed: {out}")
+        return dict(out.value.data) if isinstance(out.value, SystemResultView) else {}
+
+    biz_mod.add_task("query_status", _biz_query_status)
+
+    peer_mod = InMemoryModule("peerprobe")
+
+    def _peer_query_status(ctx: TaskContext) -> dict[str, object]:
+        out = ctx.call(
+            "core.daemon.status",
+            {},
+            output_type=SystemResultView,
+            target_workspace=yscb_hp,
+            routing_policy=None,
+        )
+        check(out.ok and isinstance(out.value, SystemResultView), f"peerprobe cross-ws core.daemon.status failed: {out}")
+        return dict(out.value.data) if isinstance(out.value, SystemResultView) else {}
+
+    peer_mod.add_task("query_status", _peer_query_status)
+
+    daemon_k = WorkspaceKernelFactory.create(
+        host_hp,
+        yscb_hp,
+        is_daemon_host=True,
+        force_cold=False,
+        extra_modules=(_BgErrPeriodicMod().to_yscb_module(),),
+    )
+    daemon = daemon_k.build_daemon(watcher_debounce_sec=120.0)
+    th_daemon = threading.Thread(target=daemon.run_forever, daemon=True)
+    th_daemon.start()
+    cli_k = WorkspaceKernelFactory.create(
+        host_hp,
+        yscb_hp,
+        is_daemon_host=False,
+        force_cold=True,
+        extra_modules=(biz_mod,),
+    )
+    peer_k = WorkspaceKernelFactory.create(
+        peer_host_hp,
+        peer_yscb_hp,
+        is_daemon_host=False,
+        force_cold=True,
+        extra_modules=(peer_mod,),
+    )
+    try:
+        dl = time.monotonic() + 5.0
+        while (
+            probe_daemon_endpoint(yscb_hp.join(".cache"), yscb_hp) is None
+            or daemon.snapshot_status().state != DaemonRunState.READY
+            or not daemon.snapshot_status().recent_background_errors
+        ) and time.monotonic() < dl:
+            time.sleep(0.02)
+        check(
+            daemon.snapshot_status().state == DaemonRunState.READY and bool(daemon.snapshot_status().recent_background_errors),
+            f"Expected live daemon to reach READY and record periodic background error: {daemon.snapshot_status()}",
+        )
+
+        # 1. Same-workspace core caller sees redacted recent_background_errors & profiler_summary (non-destructive)
+        for attempt in (1, 2):
+            core_out = cli_k.dispatcher.invoke(
+                InvokeRequest(
+                    task_id=TaskId("core.daemon.status"),
+                    raw_input={},
+                    workspace_root=yscb_hp,
+                    caller_cwd=host_hp,
+                    caller_surface=CallerSurface.CLI,
+                )
+            )
+            check(
+                core_out.ok and isinstance(core_out.value, Mapping) and isinstance(core_out.value.get("data"), Mapping),
+                f"core.daemon.status #{attempt} failed: {core_out}",
+            )
+            core_data = core_out.value.get("data", {}) if isinstance(core_out.value, Mapping) else {}
+            core_inner = core_data.get("status", {}).get("status", {}) if isinstance(core_data.get("status"), Mapping) else {}
+            bg_errs = core_inner.get("recent_background_errors") if isinstance(core_inner, Mapping) else None
+            bg_blob = json.dumps(bg_errs, ensure_ascii=False)
+            check(
+                core_data.get("online") is True
+                and isinstance(core_inner, Mapping)
+                and "profiler_summary" in core_inner
+                and isinstance(bg_errs, (list, tuple))
+                and len(bg_errs) >= 1
+                and "bg sync failed" in bg_blob
+                and "[REDACTED]" in bg_blob
+                and "tok_super_secret_999" not in bg_blob,
+                f"Expected same-ws core caller #{attempt} to see redacted recent_background_errors & profiler_summary: {core_inner}",
+            )
+
+        # 2. Same-workspace non-core business module caller must have recent_background_errors=[] and profiler_summary hidden
+        biz_out = cli_k.dispatcher.invoke(
+            InvokeRequest(task_id=TaskId("bizprobe.query_status"), raw_input={}, workspace_root=yscb_hp, caller_cwd=host_hp)
+        )
+        biz_data = biz_out.value if (biz_out.ok and isinstance(biz_out.value, Mapping)) else {}
+        biz_inner = biz_data.get("status", {}).get("status", {}) if isinstance(biz_data.get("status"), Mapping) else {}
+        check(
+            biz_out.ok
+            and biz_data.get("online") is True
+            and isinstance(biz_inner, Mapping)
+            and biz_inner.get("recent_background_errors") == []
+            and "profiler_summary" not in biz_inner
+            and "pid" not in biz_inner,
+            f"Expected non-core module call to mask recent_background_errors=[] and hide profiler_summary: out={biz_out} inner={biz_inner}",
+        )
+
+        # 3. Cross-workspace business module & cross-workspace core calls must both mask recent_background_errors=[] and profiler_summary
+        peer_out = peer_k.dispatcher.invoke(
+            InvokeRequest(task_id=TaskId("peerprobe.query_status"), raw_input={}, workspace_root=peer_yscb_hp, caller_cwd=peer_host_hp)
+        )
+        peer_data = peer_out.value if (peer_out.ok and isinstance(peer_out.value, Mapping)) else {}
+        peer_inner = peer_data.get("status", {}).get("status", {}) if isinstance(peer_data.get("status"), Mapping) else {}
+        check(
+            peer_out.ok
+            and peer_data.get("online") is True
+            and isinstance(peer_inner, Mapping)
+            and peer_inner.get("recent_background_errors") == []
+            and "profiler_summary" not in peer_inner
+            and "pid" not in peer_inner,
+            f"Expected cross-workspace module call to mask recent_background_errors=[] and hide profiler_summary: out={peer_out} inner={peer_inner}",
+        )
+
+        xcore_out = cli_k.dispatcher.invoke(
+            InvokeRequest(
+                task_id=TaskId("core.daemon.status"),
+                raw_input={},
+                workspace_root=yscb_hp,
+                caller_cwd=host_hp,
+                propagation=CallPropagationContext(
+                    call_stack=((peer_yscb_hp, TaskId("core.list")),),
+                    is_nested_call=True,
+                ),
+            )
+        )
+        xcore_data = xcore_out.value.get("data", {}) if (xcore_out.ok and isinstance(xcore_out.value, Mapping)) else {}
+        xcore_inner = xcore_data.get("status", {}).get("status", {}) if isinstance(xcore_data.get("status"), Mapping) else {}
+        check(
+            xcore_out.ok
+            and xcore_data.get("online") is True
+            and isinstance(xcore_inner, Mapping)
+            and xcore_inner.get("recent_background_errors") == []
+            and "profiler_summary" not in xcore_inner,
+            f"Expected cross-workspace core call to mask recent_background_errors=[] and hide profiler_summary: {xcore_inner}",
+        )
+    finally:
+        peer_k.close()
         cli_k.close()
         daemon.request_shutdown(force=True)
         th_daemon.join(timeout=5.0)
