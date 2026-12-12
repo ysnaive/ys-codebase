@@ -264,7 +264,8 @@ def _parse_subscription_specs(raw_subs: object) -> tuple[SubscriptionRouteSpec, 
                         raise ValueError("Non-primitive in payload_filter")
                 parsed_f[key_s] = tuple(prims)
             norm_f = normalize_payload_filter(parsed_f)
-        out.append(SubscriptionRouteSpec(event_id=eid, payload_filter=norm_f))
+        bg_only = require_pure_bool(sub_item.get("background_only", False), "subscription.background_only")
+        out.append(SubscriptionRouteSpec(event_id=eid, payload_filter=norm_f, background_only=bg_only))
     return tuple(out)
 
 

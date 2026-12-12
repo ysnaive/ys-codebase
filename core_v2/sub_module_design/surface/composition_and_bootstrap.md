@@ -81,7 +81,7 @@
 | **空間／忽略** | `fs spaces\|match\|ls\|hash\|status\|diff\|ack-cursor` | `SAFE` | `HYBRID` | `NONE` | SQLite WAL 唯讀快照查詢、規則來源診斷與 6 欄 CAS 游標確認（`core.space.ack_cursor`） |
 | | `fs scan\|clean` / `gitignore sync` | `CONDITIONAL` | `HYBRID` | `NONE` | 執行增量掃描、清游標或手動同步 `project://.gitignore` |
 | | `gitignore status` | `SAFE` | `HYBRID` | `NONE` | 檢視各模組 `# [<owner>]` 分組忽略規則 |
-| **虛擬環境** | `env list\|check [--deep]` | `SAFE` | `HYBRID` | `NONE` | 檢視 `.venv` 池狀態、快檢或子進程深檢 |
+| **虛擬環境** | `env list\|check [--deep]` | `SAFE` | `HYBRID` | `NONE` | 檢視 `.venv` 池狀態（同倉公開 `site_packages_uris` 語意 URI，非 `core` 與跨倉續遮實體路徑）、快檢或子進程深檢 |
 | | `env repair\|gc [--all]` | `CONDITIONAL` | `COLD_ONLY` | `MUTATES_MODULES` | 修復損毀環境或執行孤兒環境回收 |
 
 

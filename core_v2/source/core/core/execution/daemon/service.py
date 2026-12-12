@@ -28,7 +28,7 @@ from core.execution.rpc import (
 from core.execution.runtime import (
     assert_kernel_or_host_control_caller,
     CONFIG_CHANGED_EVENT_ID, CORE_MODULE_ID, INSTALLER_LOCK_FILENAME, LOCKS_SUBDIR, MODULES_DIRNAME,
-    CallPropagationContext, ConfigViewPort, DaemonRpcInvokeReply, DaemonSpawner, ExecutionPriority,
+    CallPropagationContext, ConfigViewPort, DaemonRpcInvokeReply, DaemonSpawner, DeferredBackgroundSubscriberBatch, ExecutionPriority,
     InvokeRequest, RuntimeDispatcher, TaskRouteSpec, VfsEchoGuardPort, WorkerProcessSnapshot,
 )
 from core.filesystem.fs import (
@@ -936,6 +936,8 @@ class WorkspaceDaemon(InboundCallHandler):
         self._cfg_notify_queue: deque[frozenset[HostPath]] = deque()
         self._cfg_task_done_paths: set[HostPath] = set()
         self._cfg_notify_worker_running = False
+        self._deferred_ev_queue: deque[DeferredBackgroundSubscriberBatch] = deque()
+        self._deferred_ev_worker_running = False
         self._started_at, self._dirty = time.monotonic(), _DirtyPathsAccumulator()
         self._inst_wait_cancels: set[CancellationToken] = set()
         self._pending_ready_callback: Optional[Callable[[], None]] = None
@@ -1163,6 +1165,7 @@ class WorkspaceDaemon(InboundCallHandler):
             flight_log_router=self._flight_log_router,
             profiler_ring_buffer=self._profiler_ring_buffer,
         )
+        self._dispatcher.bind_daemon_background_event_scheduler(self._enqueue_deferred_bg_event)
         if self._dispatcher.container_lifecycle.base_state == ContainerState.UNINITIALIZED:
             self._dispatcher.container_lifecycle.transition_boot_phase(ContainerState.BOOTING)
         if not self._boot_sig_persisted:
@@ -1424,6 +1427,94 @@ class WorkspaceDaemon(InboundCallHandler):
                     self._cond.notify_all()
                 raise
 
+    def _enqueue_deferred_bg_event(self, batch: DeferredBackgroundSubscriberBatch) -> bool:
+        """入定向脫鉤批次 -> 拒收停機中批次、UNORDERED原地折疊並單飛拉起排空執行緒 -> 回bool。"""
+        spawn_worker = False
+        with self._cond:
+            if self._stopping or self._stopped:
+                return False
+            merged = False
+            if batch.is_unordered:
+                for idx, existing in enumerate(self._deferred_ev_queue):
+                    if existing.is_unordered and existing.target_task_id == batch.target_task_id and existing.event_id == batch.event_id:
+                        self._deferred_ev_queue[idx] = existing.merge_with(batch)
+                        merged = True
+                        break
+            if not merged:
+                self._deferred_ev_queue.append(batch)
+            if not self._deferred_ev_worker_running:
+                self._deferred_ev_worker_running = True
+                self._active_bg_turns += 1
+                spawn_worker = True
+            self._cond.notify_all()
+        if spawn_worker:
+            try:
+                threading.Thread(
+                    target=self._drain_deferred_bg_events_worker,
+                    name="yscb-daemon-bg-events",
+                    daemon=True,
+                ).start()
+            except BaseException:
+                with self._cond:
+                    self._deferred_ev_queue.clear()
+                    self._deferred_ev_worker_running = False
+                    self._active_bg_turns = max(0, self._active_bg_turns - 1)
+                    self._cond.notify_all()
+                raise
+        return True
+
+    def _drain_deferred_bg_events_worker(self) -> None:
+        """無參 -> 排空脫鉤背景訂閱佇列，遇QUIESCE等待恢復、遇停機安全收斂並記錄診斷 -> 回None。"""
+        gate = self._dispatcher.reload_gate
+        try:
+            while True:
+                with self._cond:
+                    while True:
+                        if not self._deferred_ev_queue:
+                            self._deferred_ev_worker_running = False
+                            self._active_bg_turns = max(0, self._active_bg_turns - 1)
+                            self._cond.notify_all()
+                            return
+                        if self._stopped or self._force_shutdown:
+                            self._deferred_ev_queue.clear()
+                            self._deferred_ev_worker_running = False
+                            self._active_bg_turns = max(0, self._active_bg_turns - 1)
+                            self._cond.notify_all()
+                            return
+                        head = self._deferred_ev_queue[0]
+                        gated = (
+                            self._deferred_boot_warmup
+                            or gate.is_globally_gated()
+                            or gate.is_call_gated_for_quiesce(head.target_task_id.module_id)
+                        )
+                        if not gated:
+                            next_batch = self._deferred_ev_queue.popleft()
+                            break
+                        if self._stopping:
+                            self._deferred_ev_queue.clear()
+                            self._deferred_ev_worker_running = False
+                            self._active_bg_turns = max(0, self._active_bg_turns - 1)
+                            self._cond.notify_all()
+                            return
+                        self._cond.wait(timeout=0.05)
+                rep = self._dispatcher.run_deferred_background_subscriber(next_batch)
+                bg_err = rep.fatal_event_error or rep.primary_result.error
+                if bg_err is not None and bg_err.code == ErrorCode.DAEMON_UNAVAILABLE:
+                    with self._cond:
+                        if not (self._stopping or self._stopped or self._force_shutdown):
+                            self._deferred_ev_queue.appendleft(next_batch)
+                            self._cond.wait(timeout=0.05)
+                            continue
+                self._record_bg_diags(rep.teardown_diagnostics, rep.event_diagnostics, bg_err)
+        except BaseException:
+            with self._cond:
+                self._deferred_ev_queue.clear()
+                if self._deferred_ev_worker_running:
+                    self._deferred_ev_worker_running = False
+                    self._active_bg_turns = max(0, self._active_bg_turns - 1)
+                    self._cond.notify_all()
+            raise
+
     def _spawn_handoff_successor(self, handoff_argv: Sequence[str]) -> None:
         """入交棒啟動參數 -> 持spawn鎖確認無活躍租約後拉起繼任Daemon子進程 -> 回None。"""
         lock: Optional[FileLock] = None
@@ -1661,6 +1752,7 @@ class WorkspaceDaemon(InboundCallHandler):
         try:
             disp_diags = self._dispatcher.shutdown(grace_ms=200 if eff_force else 3000)
         finally:
+            self._dispatcher.bind_daemon_background_event_scheduler(None)
             with self._cond:
                 bg_diags = tuple(self._bg_teardown_diags)
                 self._bg_teardown_diags.clear()

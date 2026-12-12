@@ -206,6 +206,7 @@ def on_event(
     *,
     payload_filter: Optional[Mapping[str, Sequence[JsonPrimitive]]] = None,
     mapper: Optional[Callable[[Sequence[TPayload]], Optional[TIn]]] = None,
+    background_only: bool = False,
 ) -> Callable[[_TFn], _TFn]: ...
 
 

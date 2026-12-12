@@ -1,5 +1,11 @@
 # 專案變更歷史 (Changelog)
 
+## 2026_12_12_1015_core_v2_downstream_readiness_fixes (Completed)
+
+- **Core 2.0 下游對接前置修復：事件訂閱背景脫鉤派發與 `core.env.list` 同倉語意 URI 輸出 (`FR-01` ~ `FR-04`, `EC-01` ~ `EC-06`, `NFR-01` ~ `NFR-03`)**：
+  - **訂閱端背景脫鉤派發 (`execution/event/engine.py`, `execution/runtime/{contracts,module_slot,__init__,dispatcher}.py`, `execution/daemon/service.py`, `surface/sdk/{declarative,client}.py`, `surface/cli/index.py`)**：全鏈路支援 `@on_event(..., background_only=False)`、`EventSubscriptionSpec`/`BoundEventSubscription`/`SubscriptionRouteSpec`/`CliSubscriptionSpec`（`tasks.index.json` 舊鍵預設 `False`）與嚴格純布林校驗；Daemon 熱前景（含 `COALESCE` 與 `emit_imm`）命中 `background_only=True` 訂閱者時封裝定向 `DeferredBackgroundSubscriberBatch`（內聚 `is_unordered`/`merge_with` 維持 `daemon` 零匯入 `event`，控制面符號納入 `_FORBIDDEN_BUSINESS_RUNTIME_ATTRS`）交由持 `daemon.lock` 綁定之單飛背景排空佇列（支援 `UNORDERED` 折疊、`QUIESCE` 等待、`DRAINING` 收斂與跨 Turn `CausalLineage` 環路偵測）以獨立 `HOT_BACKGROUND` Turn 非同步執行，前景請求立即返回不被重型訂閱者阻塞；熱背景直接內聯執行；冷模式優先（早於 `DAEMON_ONLY` 靜默跳過）確定性略過並記錄非致命 `ErrorCode.DAEMON_UNAVAILABLE` 至 `event_diagnostics`；獨立 `is_daemon_host=True` 實例亦具內建背景排空兜底。
+  - **`core.env.list` 同倉語意 URI 輸出 (`surface/bootstrap/system_module.py`)**：保留既有對非 `core` 業務模組與跨倉呼叫之實體路徑遮罩（`env_dir=None`、`site_packages_dirs=[]`），新增同倉可見、跨倉嚴格遮蔽之 `site_packages_uris`（標準 `yscb.venv://<dirname>/...` 語意 URI），供下游模組（如 `vscode-support`）零繞路投影活躍 `.venv` 路徑；1:1 同步 6 份 Active Living Specs（`event`/`runtime`/`daemon`/`sdk`/`cli`/`composition_and_bootstrap`），通過 `gate0`（`-B`/`-O -B`）、`unplug` 15 階段物理拔除（`-O -B`）、`surface_sdk`（`-B`/`-O -B`）、`runtime_daemon`（`-B` 全套件 + `-O -B` 靶向）與 `surface_cli_e2e`（`-B`）驗證（`0 ResourceWarning`、`0 SyntaxWarning`），`core.surface.sdk`（53+38）與 1.x 主線零異動。
+
 ## 2026_12_11_1048_core_v2_module_sdk_and_final_hardening (Completed)
 
 - **Core 2.0 模組公開 SDK 單向純淨拓樸引用、啟動器鎖檔原地回退與 `@periodic` 持久化收尾補強 (`FR-01` ~ `FR-04`, `EC-01` ~ `EC-05`, `NFR-01` ~ `NFR-02`)**：

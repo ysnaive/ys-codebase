@@ -21,6 +21,7 @@ from core.foundation.primitives import (
     TaskId,
     clone_strict_json_object,
     is_valid_type_annotation,
+    require_pure_bool,
     require_pure_str,
     require_typed_tuple,
     validate_json_primitive,
@@ -262,6 +263,11 @@ class BoundEventSubscription(Protocol, Generic[TIn_co]):
         """入self->讀靜態過濾器->回Mapping|None"""
         ...
 
+    @property
+    def background_only(self) -> bool:
+        """入self->讀背景脫鉤旗標->回bool"""
+        ...
+
     def decode_and_map(self, raw_payloads: Sequence[JsonObject]) -> Optional[TIn_co]:
         """入JSON序列->過濾解碼跑batch_mapper->回TIn_co|None"""
         ...
@@ -275,15 +281,17 @@ class EventSubscriptionSpec(Generic[TPayload, TIn]):
     batch_mapper: Callable[[Sequence[TPayload]], Optional[TIn]]
     payload_filter: Optional[Mapping[str, tuple[JsonPrimitive, ...]]] = None
     payload_type: Optional[type[TPayload]] = None
+    background_only: bool = False
 
     def __post_init__(self) -> None:
-        """入self->驗event/mapper/過濾器預檢推導->回None/拋錯"""
+        """入self->驗event/mapper/過濾器/背景旗標預檢推導->回None/拋錯"""
         if not isinstance(self.event, (EventMetadata, EventId)):
             raise ValueError(f"EventSubscriptionSpec.event must be EventMetadata or EventId, got {self.event!r}")
         if not callable(self.batch_mapper):
             raise ValueError("EventSubscriptionSpec.batch_mapper must be callable.")
         if self.payload_type is not None and not is_valid_type_annotation(self.payload_type):
             raise ValueError(f"EventSubscriptionSpec.payload_type must be a valid type or alias, got {self.payload_type!r}")
+        require_pure_bool(self.background_only, "EventSubscriptionSpec.background_only")
         object.__setattr__(self, "payload_filter", normalize_payload_filter(self.payload_filter))
         if not isinstance(self.event, EventMetadata) and self.payload_type is None:
             infer_sequence_element_dataclass(self.batch_mapper, strict_unresolved=False)

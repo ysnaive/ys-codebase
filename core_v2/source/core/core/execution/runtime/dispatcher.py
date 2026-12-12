@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import math
@@ -25,7 +26,7 @@ from core.execution.rpc import DaemonConnectionConfig, PersistentRpcSession, cal
 from core.execution.runtime.contracts import (
     CONFIG_CHANGED_EVENT_ID, CORE_MODULE_ID, MODULES_DIRNAME, WATCHER_TASK_ID,
     CallPropagationContext, CallerSurface, ClientRoutingPolicy, ConcurrencyMode, ConfigViewPort, CoordinatorPort,
-    DaemonSpawner, DispatchMode, EnvLeaseAcquireFn, EnvTouchUsedFn, ExecutionPriority, InvokeRequest, ModuleDescriptor,
+    DaemonSpawner, DeferredBackgroundEventScheduler, DeferredBackgroundSubscriberBatch, DispatchMode, EnvLeaseAcquireFn, EnvTouchUsedFn, ExecutionPriority, InvokeRequest, ModuleDescriptor,
     ModuleProviderPort, ModuleRuntimeServices, SelfMutationScope, TaskMetadata, TaskOutcome, TaskRouteSpec,
     Tier1WorkerPool, YscbModule, decode_outcome_as, sanitize_caller_env,
 )
@@ -425,6 +426,12 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
 
                 register_sdk_core_dispatcher_binder(core_ym, _bind_sdk_inner_dispatcher)
         self._force_drain = threading.Event()
+        self._bg_event_scheduler: Optional[DeferredBackgroundEventScheduler] = None
+        self._local_bg_cond = threading.Condition()
+        self._local_bg_queue: deque[DeferredBackgroundSubscriberBatch] = deque()
+        self._local_bg_worker_running = False
+        self._local_bg_stopping = False
+        self._local_bg_thread: Optional[threading.Thread] = None
         self._routes.init_index()
 
     @property
@@ -536,6 +543,82 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             fl_cfg = _build_worker_flight_log_config(self._opts.config_view, self._flight_log_router)
             self._tier1_pool.update_observability(daemon_boot_id=self._daemon_boot_id, flight_log_config=fl_cfg)
             self._sessions.update_observability(daemon_boot_id=self._daemon_boot_id, flight_log_config=fl_cfg)
+
+    def bind_daemon_background_event_scheduler(
+        self,
+        scheduler: Optional[DeferredBackgroundEventScheduler],
+    ) -> None:
+        """入排程回呼或None->驗控制面權限並綁定/解綁脫鉤背景事件通道->回None"""
+        assert_kernel_or_host_control_caller("RuntimeDispatcher.bind_daemon_background_event_scheduler")
+        if scheduler is not None and not callable(scheduler):
+            raise ValueError("scheduler must be callable or None.")
+        with self._bind_lock:
+            self._bg_event_scheduler = scheduler
+
+    def _schedule_deferred_background_subscriber(self, batch: DeferredBackgroundSubscriberBatch) -> bool:
+        """入定向脫鉤批次->優先委派常駐排程器或啟用獨立背景排空緒->回bool"""
+        with self._bind_lock:
+            sched = self._bg_event_scheduler
+        if sched is not None:
+            return bool(sched(batch))
+        if not self._opts.is_daemon_host:
+            return False
+        spawn_worker = False
+        with self._local_bg_cond:
+            if self._local_bg_stopping or self._container.state in (ContainerState.DRAINING, ContainerState.STOPPED):
+                return False
+            merged = False
+            if batch.is_unordered:
+                for idx, existing in enumerate(self._local_bg_queue):
+                    if existing.is_unordered and existing.target_task_id == batch.target_task_id and existing.event_id == batch.event_id:
+                        self._local_bg_queue[idx] = existing.merge_with(batch)
+                        merged = True
+                        break
+            if not merged:
+                self._local_bg_queue.append(batch)
+            if not self._local_bg_worker_running:
+                self._local_bg_worker_running = True
+                spawn_worker = True
+            self._local_bg_cond.notify_all()
+        if spawn_worker:
+            th = threading.Thread(
+                target=self._drain_local_deferred_bg_worker,
+                name="yscb-runtime-bg-events",
+                daemon=True,
+            )
+            with self._local_bg_cond:
+                self._local_bg_thread = th
+            try:
+                th.start()
+            except BaseException:
+                with self._local_bg_cond:
+                    self._local_bg_worker_running = False
+                    self._local_bg_thread = None
+                    self._local_bg_cond.notify_all()
+                raise
+        return True
+
+    def _drain_local_deferred_bg_worker(self) -> None:
+        """無參->排空獨立is_daemon_host之脫鉤背景訂閱佇列->回None"""
+        try:
+            while True:
+                with self._local_bg_cond:
+                    if not self._local_bg_queue or self._local_bg_stopping or self._container.state in (ContainerState.DRAINING, ContainerState.STOPPED):
+                        if self._local_bg_stopping or self._container.state in (ContainerState.DRAINING, ContainerState.STOPPED):
+                            self._local_bg_queue.clear()
+                        self._local_bg_worker_running = False
+                        self._local_bg_cond.notify_all()
+                        return
+                    next_batch = self._local_bg_queue.popleft()
+                rep = self.run_deferred_background_subscriber(next_batch)
+                if rep.teardown_diagnostics:
+                    self._sessions.record_host_teardown_diags(rep.teardown_diagnostics)
+        except BaseException:
+            with self._local_bg_cond:
+                self._local_bg_queue.clear()
+                self._local_bg_worker_running = False
+                self._local_bg_cond.notify_all()
+            raise
 
     def drain_teardown_diagnostics(self) -> tuple[ErrorDetail, ...]:
         """無參->排空取拆卸診斷->回元組"""
@@ -1377,12 +1460,144 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             time.sleep(min(0.01, max(0.001, rem)))
         return min(MAX_TIMEOUT_MS, max(100, int((deadline - time.monotonic()) * 1000)))
 
+    def run_deferred_background_subscriber(
+        self,
+        batch: DeferredBackgroundSubscriberBatch,
+    ) -> TurnExecutionReport:
+        """入定向脫鉤批次->於獨立HOT_BACKGROUND回合執行目標訂閱者並排空衍生事件->回報告"""
+        assert_kernel_or_host_control_caller("RuntimeDispatcher.run_deferred_background_subscriber")
+        if not isinstance(batch, DeferredBackgroundSubscriberBatch):
+            raise ValueError(f"batch must be DeferredBackgroundSubscriberBatch, got {batch!r}")
+        tid, caller_tok, turn_cg = uuid.uuid4().hex, CancellationToken(), SharedCancelGroup()
+        detach_bg = turn_cg.try_add_participant(caller_tok)
+        scope = None if self._gates.is_globally_quiesced() else self._container.begin_hot_turn(
+            TurnKind.HOT_BACKGROUND, cancel_token=turn_cg.host_token, turn_id=tid,
+        )
+        if scope is None:
+            if detach_bg is not None:
+                detach_bg()
+            turn_cg.close_all()
+            return TurnExecutionReport(
+                turn_id=tid,
+                primary_result=StepExecutionResult(
+                    ok=False,
+                    error=ErrorDetail(
+                        ErrorCode.DAEMON_UNAVAILABLE,
+                        "Container is draining, stopped, or quiesced.",
+                        source_task=str(batch.target_task_id),
+                    ),
+                ),
+            )
+        session = ActiveTurnSession(
+            scope=scope,
+            caller_cancel=caller_tok,
+            prio_handle=PriorityHandle(ExecutionPriority.BACKGROUND),
+            hot_workspaces=frozenset({self._workspace_root}),
+            cold_shared_workspaces=frozenset(),
+        )
+        ev_label = f"event:{batch.event_id.value}->{batch.target_task_id.value}"
+        ev_prof = ProfilerSession(root_name=ev_label)
+        router = self._flight_log_router
+        write_disk = router is not None and router.enabled
+        record_ring = self._profiler_ring_buffer is not None
+        corr = InvocationCorrelationContext(
+            trace_id=tid,
+            task_id=ev_label,
+            exec_mode="hot",
+            daemon_boot_id=self._daemon_boot_id,
+            profiler=ev_prof,
+            flight_log_router=router,
+        )
+        rss_before = read_process_rss_kb() if (write_disk or record_ring) else 0
+        t0_ns = time.perf_counter_ns()
+        report_out: Optional[TurnExecutionReport] = None
+        stack_closed = False
+        try:
+            with active_invocation_correlation_scope(corr), self._sessions.managed_session(session):
+                resolved = self._routes.lookup(batch.target_task_id)
+                if resolved is None:
+                    td_diags = scope.close_scoped_stack_recorded()
+                    stack_closed = True
+                    report_out = TurnExecutionReport(
+                        turn_id=tid,
+                        primary_result=StepExecutionResult(ok=True),
+                        event_diagnostics=scope.snapshot_event_diagnostics(),
+                        teardown_diagnostics=td_diags,
+                    )
+                    return report_out
+                desc, spec = resolved
+                step_res = self._run_matched_event_subscriber(
+                    desc, spec, batch.event_id, batch.payloads, batch.lineage, session,
+                )
+                latched_ev = self._sessions.get_latched_fatal_error(scope)
+                fatal_err: Optional[ErrorDetail] = None
+                primary_res: StepExecutionResult[JsonValue] = StepExecutionResult(ok=True)
+                if step_res is not None:
+                    if latched_ev is not None and not step_res.fatal_abort_turn:
+                        scope.event_queue.clear()
+                        step_res = StepExecutionResult(
+                            ok=False,
+                            error=latched_ev.with_fallback_task(str(spec.task_id)),
+                            fatal_abort_turn=True,
+                        )
+                    primary_res = step_res
+                    if step_res.fatal_abort_turn:
+                        fatal_err = step_res.error
+                    elif step_res.ok and step_res.committed_events and not scope.cancel_token.is_cancelled:
+                        scope.event_queue.append_committed(step_res.committed_events)
+                        fatal_err = self._turn_engine.drain_turn_scope(scope)
+                        if fatal_err is not None:
+                            primary_res = StepExecutionResult(ok=False, error=fatal_err, fatal_abort_turn=True)
+                td_diags = scope.close_scoped_stack_recorded()
+                stack_closed = True
+                report_out = TurnExecutionReport(
+                    turn_id=tid,
+                    primary_result=primary_res,
+                    event_diagnostics=scope.snapshot_event_diagnostics(),
+                    teardown_diagnostics=td_diags,
+                    fatal_event_error=fatal_err,
+                )
+                return report_out
+        finally:
+            if not stack_closed:
+                scope.close_scoped_stack_recorded()
+            if detach_bg is not None:
+                detach_bg()
+            turn_cg.close_all()
+            if write_disk or record_ring:
+                ev_dur_ms = round(max(0.0, (time.perf_counter_ns() - t0_ns) / 1_000_000.0), 4)
+                ev_rss = read_process_rss_kb()
+                out_ts, out_ms = _now_utc_and_epoch_ms()
+                ev_err = (report_out.fatal_event_error or report_out.primary_result.error) if report_out is not None else None
+                ev_ok = report_out is not None and ev_err is None and report_out.primary_result.ok
+                ev_diag = (not ev_ok) or (ev_dur_ms >= _resolve_slow_threshold_ms(self._opts.config_view, self._flight_log_router))
+                ev_trace = ExecutionTraceRecord(
+                    ts_utc=out_ts, epoch_ms=out_ms, trace_id=tid, daemon_boot_id=self._daemon_boot_id,
+                    pid=os.getpid(), task_id=ev_label, args=(), caller_mode="event",
+                    caller_cwd=str(self._workspace_root), executed_hot=True,
+                    exit_code=0 if ev_ok else 1, ok=ev_ok, duration_ms=ev_dur_ms,
+                    rss_kb=ev_rss, rss_delta_kb=ev_rss - rss_before, mem_tracked=False,
+                    dispatched_tasks=(str(batch.target_task_id),), profiler_tree=ev_prof.snapshot(),
+                    error_code=ev_err.code.value if ev_err is not None else "",
+                    error_detail=_redacted_error_detail_dict(ev_err) if ev_diag else None,
+                    runtime_snapshot=self._build_runtime_snapshot() if ev_diag else None,
+                )
+                if record_ring and self._profiler_ring_buffer is not None:
+                    self._profiler_ring_buffer.record(ev_trace)
+                if write_disk and router is not None:
+                    router.record_perf(ev_trace)
+
     def shutdown(self, grace_ms: int = 3000) -> tuple[ErrorDetail, ...]:
         """入毫秒->驗權限排空停池卸模->回診斷元組"""
         assert_kernel_or_host_control_caller("RuntimeDispatcher.shutdown")
         if isinstance(grace_ms, bool) or not isinstance(grace_ms, int) or grace_ms < 0:
             raise ValueError(f"grace_ms must be a non-negative int (not bool), got {grace_ms!r}")
         safe_grace_ms = min(max(0, grace_ms), MAX_TIMEOUT_MS)
+        with self._local_bg_cond:
+            self._local_bg_stopping = True
+            self._local_bg_queue.clear()
+            bg_thread = self._local_bg_thread
+            self._local_bg_cond.notify_all()
         rt_abort_gate_for_shutdown(self._gates)
         pre_diags: list[ErrorDetail] = list(self.drain_teardown_diagnostics())
         container_diags: tuple[ErrorDetail, ...] = ()
@@ -1393,6 +1608,8 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 on_drain=lambda gms: pre_diags.extend(self._tier1_pool.prepare_lifo_shutdown(grace_ms=self._wait_in_flight_drain(gms))),
             )
         finally:
+            if bg_thread is not None and bg_thread is not threading.current_thread():
+                bg_thread.join(timeout=min(2.0, max(0.2, ms_to_safe_sec(safe_grace_ms))))
             try:
                 pool_diags = self._tier1_pool.collect_lifo_shutdown_diagnostics()
             finally:
@@ -1410,18 +1627,54 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             return StepExecutionResult(ok=False, error=latched.with_fallback_task(str(request.task_id)), fatal_abort_turn=True)
         return res
 
+    @staticmethod
+    def _deferred_background_skip_diagnostic(task_id: TaskId, event_id: EventId, *, cold_mode: bool) -> ErrorDetail:
+        """入任務與事件ID->建背景脫鉤略過或未受理非致命診斷->回ErrorDetail"""
+        if cold_mode:
+            return ErrorDetail(
+                ErrorCode.DAEMON_UNAVAILABLE,
+                f"Deferred background_only subscriber '{task_id}' for event '{event_id}' skipped in cold dispatch.",
+                remediation="Start the workspace daemon or run the target task explicitly to catch up.",
+                source_task=str(task_id),
+            )
+        return ErrorDetail(
+            ErrorCode.DAEMON_UNAVAILABLE,
+            f"Deferred background_only subscriber '{task_id}' for event '{event_id}' could not be scheduled because the daemon is stopping or unavailable.",
+            remediation="Retry once the workspace daemon is ready or run the target task explicitly.",
+            source_task=str(task_id),
+        )
+
     def run_event_step(self, batch: EventBatchEnvelope, turn: TurnScope) -> Sequence[StepExecutionResult[JsonValue]]:
-        """入批次與回合->篩訂閱者逐一跑步驟->回序列"""
+        """入批次與回合->篩訂閱者依background_only分流或逐一跑步驟->回序列"""
         results: list[StepExecutionResult[JsonValue]] = []
         session = self._sessions.get_or_bind_turn_session(turn)
         with resolve_active_profiler().scope_relative("Runtime/EventDrain", batch.event_id.value):
             for m in self._routes.find_matching_subscribers(batch.event_id):
                 if turn.cancel_token.is_cancelled:
                     break
-                if turn.kind == TurnKind.COLD and m.spec.dispatch_mode == DispatchMode.DAEMON_ONLY:
-                    continue
                 filtered, sub_lineage = batch.filter_for_subscription(m.sub.payload_filter)
                 if not filtered:
+                    continue
+                if m.sub.background_only:
+                    if turn.kind == TurnKind.COLD:
+                        turn.record_event_diagnostic(
+                            self._deferred_background_skip_diagnostic(m.spec.task_id, batch.event_id, cold_mode=True)
+                        )
+                        continue
+                    if turn.kind == TurnKind.HOT_FOREGROUND:
+                        deferred_batch = DeferredBackgroundSubscriberBatch(
+                            target_task_id=m.spec.task_id,
+                            event_id=batch.event_id,
+                            ordering=batch.ordering,
+                            payloads=filtered,
+                            lineage=sub_lineage,
+                        )
+                        if not self._schedule_deferred_background_subscriber(deferred_batch):
+                            turn.record_event_diagnostic(
+                                self._deferred_background_skip_diagnostic(m.spec.task_id, batch.event_id, cold_mode=False)
+                            )
+                        continue
+                if turn.kind == TurnKind.COLD and m.spec.dispatch_mode == DispatchMode.DAEMON_ONLY:
                     continue
                 step_res = self._run_matched_event_subscriber(m.desc, m.spec, batch.event_id, filtered, sub_lineage, session)
                 if step_res is None:
@@ -2148,11 +2401,33 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         for m in self._routes.find_matching_subscribers(spec.event_id):
             if spec.parent_step_cancel is not None and spec.parent_step_cancel.is_cancelled:
                 spec.parent_step_cancel.raise_if_cancelled()
+            filtered, sub_lineage = batch.filter_for_subscription(m.sub.payload_filter)
+            if not filtered:
+                continue
+            if m.sub.background_only:
+                if turn.kind == TurnKind.COLD:
+                    self._sessions.record_imm_or_turn_diagnostic(
+                        turn,
+                        self._deferred_background_skip_diagnostic(m.spec.task_id, spec.event_id, cold_mode=True),
+                    )
+                    continue
+                if turn.kind == TurnKind.HOT_FOREGROUND:
+                    deferred_batch = DeferredBackgroundSubscriberBatch(
+                        target_task_id=m.spec.task_id,
+                        event_id=spec.event_id,
+                        ordering=EventOrdering.ORDERED,
+                        payloads=filtered,
+                        lineage=sub_lineage,
+                    )
+                    if not self._schedule_deferred_background_subscriber(deferred_batch):
+                        self._sessions.record_imm_or_turn_diagnostic(
+                            turn,
+                            self._deferred_background_skip_diagnostic(m.spec.task_id, spec.event_id, cold_mode=False),
+                        )
+                    continue
             if turn.kind == TurnKind.COLD and m.spec.dispatch_mode == DispatchMode.DAEMON_ONLY:
                 continue
-            filtered, _ = batch.filter_for_subscription(m.sub.payload_filter)
-            if filtered:
-                self._run_single_immediate_subscriber(m.desc, m.spec, spec, filtered, eff_ph, sess)
+            self._run_single_immediate_subscriber(m.desc, m.spec, spec, filtered, eff_ph, sess)
 
     def _fail_or_record_imm_subscriber(self, spec: _ImmediateEventDispatchSpec, turn: TurnScope, sub_task_id: TaskId, err: ErrorDetail) -> None:
         """入規格與錯誤->嚴格直拋或濾搶佔記診斷->回None"""

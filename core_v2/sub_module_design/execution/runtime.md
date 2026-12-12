@@ -264,6 +264,22 @@ class CliBindingSpec:
 class SubscriptionRouteSpec:
     event_id: EventId
     payload_filter: Optional[Mapping[str, tuple[JsonPrimitive, ...]]] = None
+    background_only: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class DeferredBackgroundSubscriberBatch:
+    target_task_id: TaskId
+    event_id: EventId
+    ordering: EventOrdering
+    payloads: tuple[JsonObject, ...]
+    lineage: CausalLineage = field(default_factory=CausalLineage)
+    @property
+    def is_unordered(self) -> bool: ...
+    def merge_with(self, other: DeferredBackgroundSubscriberBatch) -> DeferredBackgroundSubscriberBatch: ...
+
+
+DeferredBackgroundEventScheduler = Callable[[DeferredBackgroundSubscriberBatch], bool]
 
 
 @dataclass(frozen=True, slots=True)
@@ -732,6 +748,9 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         self, *, daemon_boot_id: str = "", flight_log_router: Optional[FlightLogRouter] = None,
         profiler_ring_buffer: Optional[ProfilerRingBuffer] = None,
     ) -> None: ...
+    def bind_daemon_background_event_scheduler(
+        self, scheduler: Optional[DeferredBackgroundEventScheduler],
+    ) -> None: ...
     def drain_teardown_diagnostics(self) -> tuple[ErrorDetail, ...]: ...
     def list_route_specs(self) -> tuple[TaskRouteSpec, ...]: ...
     def subscribed_modules(self, event_id: EventId) -> frozenset[ModuleId]: ...
@@ -770,6 +789,9 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
     def reload_affected_modules(self, modules: frozenset[ModuleId], grace_ms: int = 2000) -> None: ...
     def emit_background_event(
         self, event_id: EventId, raw_payload: JsonObject, *, ordering: EventOrdering = EventOrdering.UNORDERED,
+    ) -> TurnExecutionReport: ...
+    def run_deferred_background_subscriber(
+        self, batch: DeferredBackgroundSubscriberBatch,
     ) -> TurnExecutionReport: ...
     def cancel_all_active_turns(self, reason: str = "Forced shutdown") -> None: ...
     def shutdown(self, grace_ms: int = 3000) -> tuple[ErrorDetail, ...]: ...

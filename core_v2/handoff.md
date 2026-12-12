@@ -1,9 +1,9 @@
 # Core 2.0 跨對話與遠端異步開發交接快照 (`core_v2/handoff.md`)
 
-> **最後更新**：`2026-12-11`
-> **當前狀態**：**Wave 1.1 + Wave 1.2 全內核 6 大功能域 + 預封版深度審計修復（`2026_12_01_1238`）+ Agent-First 標註精簡（`2026_12_04_1640`）+ 雙輪標註後盲審修復（`2026_12_05_1120`、`2026_12_05_1738`）+ 本地複核與跨平台缺陷收斂（`2026_12_11_0528`）+ 模組公開 SDK 單向純淨拓樸引用與最終收尾補強（`2026_12_11_1048`）+ `core_v2/yscb.py` + 18 份正式活規格已全數落地，並通過 Linux Python 3.12 `-B`/`-O -B` 雙模全 9 套件驗證，正式就緒推進 Wave 1.3 (`dev 2.0`) / Wave 2**
+> **最後更新**：`2026-12-12`
+> **當前狀態**：**Wave 1.1 + Wave 1.2 全內核 6 大功能域 + 預封版深度審計修復（`2026_12_01_1238`）+ Agent-First 標註精簡（`2026_12_04_1640`）+ 雙輪標註後盲審修復（`2026_12_05_1120`、`2026_12_05_1738`）+ 本地複核與跨平台缺陷收斂（`2026_12_11_0528`）+ 模組公開 SDK 單向純淨拓樸引用與最終收尾補強（`2026_12_11_1048`）+ 下游對接前置修復（`2026_12_12_1015`：`@on_event(background_only=True)` 背景脫鉤派發與 `core.env.list` 同倉 `site_packages_uris`）+ `core_v2/yscb.py` + 18 份正式活規格已全數落地，正式就緒推進 Wave 1.3 (`dev 2.0`) / Wave 2 / Wave 3**
 > **關聯總路線圖**：[ROADMAP.md](./ROADMAP.md)
-> **關聯計畫**：[2026_12_11_1048_core_v2_module_sdk_and_final_hardening](../plans/2026_12_11_1048_core_v2_module_sdk_and_final_hardening/P07_walkthrough.md)（承接 [2026_12_11_0528](../plans/archived/2026/12/2026_12_11_0528_core_v2_local_audit_remediation/P07_walkthrough.md) 等歷史封版計畫）
+> **關聯計畫**：[2026_12_12_1015_core_v2_downstream_readiness_fixes](../plans/2026_12_12_1015_core_v2_downstream_readiness_fixes/P07_walkthrough.md)（承接 [2026_12_11_1048](../plans/2026_12_11_1048_core_v2_module_sdk_and_final_hardening/P07_walkthrough.md) 等歷史封版計畫）
 > **封存完整版基線 Tag**：`archive/core-v2-maximalist`（`9847b1a`）
 
 ---

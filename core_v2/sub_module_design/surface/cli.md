@@ -342,6 +342,7 @@ class CliRouteResolution:
 class CliSubscriptionSpec:
     event_id: EventId
     payload_filter: Optional[Mapping[str, tuple[JsonPrimitive, ...]]] = None
+    background_only: bool = False
 
     def to_json_dict(self) -> JsonObject:
         ...

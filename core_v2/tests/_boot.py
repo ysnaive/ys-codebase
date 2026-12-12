@@ -162,6 +162,7 @@ def _parse_task_route(raw_r: Mapping[str, JsonValue]) -> TaskRouteSpec:
                     SubscriptionRouteSpec(
                         event_id=EventId(str(s["event_id"])),
                         payload_filter=_parse_payload_filter(s.get("payload_filter")),
+                        background_only=bool(s.get("background_only", False)),
                     )
                 )
     cli_raw = raw_r.get("cli_path")

@@ -521,12 +521,64 @@ class SubscriptionRouteSpec:
 
     event_id: EventId
     payload_filter: Optional[Mapping[str, tuple[JsonPrimitive, ...]]] = None
+    background_only: bool = False
 
     def __post_init__(self) -> None:
-        """入eid與filter->正規化->過或拋錯"""
+        """入eid與filter->正規化並驗背景旗標->過或拋錯"""
         if not isinstance(self.event_id, EventId):
             raise ValueError(f"SubscriptionRouteSpec.event_id must be EventId, got {self.event_id!r}")
+        require_pure_bool(self.background_only, "SubscriptionRouteSpec.background_only")
         object.__setattr__(self, "payload_filter", normalize_payload_filter(self.payload_filter))
+
+
+@dataclass(frozen=True, slots=True)
+class DeferredBackgroundSubscriberBatch:
+    """定向移交背景Turn之不可變訂閱批次（含因果鏈與UNORDERED折疊能力）。"""
+
+    target_task_id: TaskId
+    event_id: EventId
+    ordering: EventOrdering
+    payloads: tuple[JsonObject, ...]
+    lineage: CausalLineage = field(default_factory=CausalLineage)
+
+    def __post_init__(self) -> None:
+        """入欄位->驗型別並深拷貝負載序列->回None/拋錯"""
+        if not isinstance(self.target_task_id, TaskId):
+            raise ValueError(f"DeferredBackgroundSubscriberBatch.target_task_id must be TaskId, got {self.target_task_id!r}")
+        if not isinstance(self.event_id, EventId):
+            raise ValueError(f"DeferredBackgroundSubscriberBatch.event_id must be EventId, got {self.event_id!r}")
+        if not isinstance(self.ordering, EventOrdering):
+            raise ValueError(f"DeferredBackgroundSubscriberBatch.ordering must be EventOrdering, got {self.ordering!r}")
+        if not isinstance(self.lineage, CausalLineage):
+            raise ValueError(f"DeferredBackgroundSubscriberBatch.lineage must be CausalLineage, got {self.lineage!r}")
+        if isinstance(self.payloads, (str, bytes, bytearray)) or not isinstance(self.payloads, Sequence) or not self.payloads:
+            raise ValueError("DeferredBackgroundSubscriberBatch.payloads must be a non-empty Sequence of JSON objects.")
+        frozen_payloads = tuple(clone_strict_json_object(p) for p in self.payloads)
+        object.__setattr__(self, "payloads", frozen_payloads)
+
+    @property
+    def is_unordered(self) -> bool:
+        """無參->判是否允許同鍵背景折疊->回bool"""
+        return self.ordering == EventOrdering.UNORDERED
+
+    def merge_with(self, other: DeferredBackgroundSubscriberBatch) -> DeferredBackgroundSubscriberBatch:
+        """入同目標與同事件之UNORDERED批次->合併負載與因果血緣->回新批次/拋錯"""
+        if not isinstance(other, DeferredBackgroundSubscriberBatch):
+            raise ValueError(f"other must be DeferredBackgroundSubscriberBatch, got {other!r}")
+        if not self.is_unordered or not other.is_unordered:
+            raise ValueError("Only UNORDERED deferred batches can be merged.")
+        if self.target_task_id != other.target_task_id or self.event_id != other.event_id:
+            raise ValueError("Cannot merge deferred batches with different target_task_id or event_id.")
+        return DeferredBackgroundSubscriberBatch(
+            target_task_id=self.target_task_id,
+            event_id=self.event_id,
+            ordering=EventOrdering.UNORDERED,
+            payloads=(*self.payloads, *other.payloads),
+            lineage=CausalLineage.merge((self.lineage, other.lineage)),
+        )
+
+
+DeferredBackgroundEventScheduler = Callable[[DeferredBackgroundSubscriberBatch], bool]
 
 
 def _normalize_resource_key(raw_key: Optional[str]) -> Optional[str]:
@@ -613,14 +665,16 @@ class TaskRouteSpec:
 
 
 def _validate_bound_subscription_item(sub: BoundEventSubscription[object]) -> None:
-    """入sub->驗EventId與回呼->過或拋錯"""
+    """入sub->驗EventId/背景旗標與回呼->過或拋錯"""
     try:
         eid = sub.event_id
         dm = sub.decode_and_map
+        bg_only = sub.background_only
     except AttributeError as exc:
         raise ValueError(f"Invalid BoundEventSubscription: {sub!r}") from exc
     if not isinstance(eid, EventId) or not callable(dm):
         raise ValueError(f"Invalid BoundEventSubscription contract on {sub!r}")
+    require_pure_bool(bg_only, "BoundEventSubscription.background_only")
 
 
 def validate_host_task_pairs(raw: object, label: str) -> tuple[tuple[HostPath, TaskId], ...]:
@@ -672,7 +726,11 @@ class TaskMetadata(Generic[TIn, TOut]):
             concurrency_mode=self.concurrency_mode,
             timeout_ms=self.timeout_ms,
             subscriptions=tuple(
-                SubscriptionRouteSpec(event_id=s.event_id, payload_filter=s.payload_filter)
+                SubscriptionRouteSpec(
+                    event_id=s.event_id,
+                    payload_filter=s.payload_filter,
+                    background_only=s.background_only,
+                )
                 for s in self.subscriptions
             ),
             periodic=self.periodic,

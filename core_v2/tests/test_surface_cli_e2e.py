@@ -7787,9 +7787,12 @@ def _verify_dx_schema_env_cursor_and_lifecycle_events_e2e(suite_dir: Path, wheel
             and "tempmod" in row.get("bound_modules", [])
             and isinstance(row.get("site_packages_dirs"), list)
             and len(row["site_packages_dirs"]) >= 1
+            and isinstance(row.get("site_packages_uris"), list)
+            and len(row["site_packages_uris"]) >= 1
+            and all(isinstance(u, str) and u.startswith("yscb.venv://") and u.endswith("/site-packages") for u in row["site_packages_uris"])
             for row in env_rows
         ),
-        f"env list missing active/bound_modules/site_packages_dirs metadata: {env_rows}",
+        f"env list missing active/bound_modules/site_packages_dirs/site_packages_uris metadata: {env_rows}",
     )
 
     check(_run_yscb_subproc(dx_ws, ["config", "set", "core", "project_root", '"./"', "--json", "--cold"]).returncode == 0)
@@ -8009,13 +8012,29 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
     )
     check(rc_corrupt_gated == 4, f"Corrupt security config on TTY must block GATED interactive auto-prompt: rc={rc_corrupt_gated}")
 
-    # Verify core.env.list and core.file_lock.status mask physical paths for module/cross-workspace callers
+    # Verify core.env.list masks physical paths for module/cross-workspace callers while exposing same-workspace site_packages_uris
+    syn_env_sp = syn_ws / ".yscb" / ".venv" / "mod_probe_py312_0123456789abcdef" / "Lib" / "site-packages"
+    syn_env_sp.mkdir(parents=True, exist_ok=True)
     mask_mod = InMemoryModule("mask_probe")
 
     def _probe_masked_paths(ctx: TaskContext) -> dict[str, object]:
         r_env = ctx.call("core.env.list", {}, routing_policy=ClientRoutingPolicy.FORCE_COLD)
         r_fl_bare = ctx.call("core.file_lock.status", {"path": str(syn_ws / "yscb.config.json")}, target_workspace=HostPath(syn_ws / ".yscb"), routing_policy=ClientRoutingPolicy.FORCE_COLD)
-        return {"env_val": r_env.value, "bare_ok": r_fl_bare.ok, "bare_code": r_fl_bare.error.code.value if r_fl_bare.error else ""}
+        uri_exists_ok = False
+        if r_env.ok and isinstance(r_env.value, Mapping) and isinstance(r_env.value.get("data"), Mapping):
+            envs_val = r_env.value["data"].get("environments", [])
+            if isinstance(envs_val, list):
+                for row in envs_val:
+                    if isinstance(row, Mapping):
+                        uris = row.get("site_packages_uris", [])
+                        if isinstance(uris, list) and uris and all(isinstance(u, str) and ctx.vfs.exists(u) for u in uris):
+                            uri_exists_ok = True
+        return {
+            "env_val": r_env.value,
+            "uri_exists_ok": uri_exists_ok,
+            "bare_ok": r_fl_bare.ok,
+            "bare_code": r_fl_bare.error.code.value if r_fl_bare.error else "",
+        }
 
     mask_mod.add_task("check_mask", _probe_masked_paths)
     mk_kern = WorkspaceKernelFactory.create(HostPath(syn_ws), HostPath(syn_ws / ".yscb"), force_cold=True, extra_modules=(mask_mod,))
@@ -8031,15 +8050,65 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
         check(mk_res.ok and isinstance(mk_res.value, Mapping), f"mask_probe failed: {mk_res}")
         if isinstance(mk_res.value, Mapping):
             check(mk_res.value.get("bare_ok") is False and mk_res.value.get("bare_code") == "access_denied")
+            check(mk_res.value.get("uri_exists_ok") is True, f"Same-workspace module must receive valid readable site_packages_uris: {mk_res.value}")
             env_doc = mk_res.value.get("env_val")
             if isinstance(env_doc, Mapping) and isinstance(env_doc.get("data"), Mapping):
                 envs_list = env_doc["data"].get("environments", [])
+                check(isinstance(envs_list, list) and len(envs_list) >= 1, f"Expected >= 1 env row: {envs_list}")
                 if isinstance(envs_list, list):
                     for e_item in envs_list:
                         if isinstance(e_item, Mapping):
                             check(e_item.get("env_dir") is None and e_item.get("site_packages_dirs") == [])
+                            uris = e_item.get("site_packages_uris")
+                            check(
+                                isinstance(uris, list)
+                                and len(uris) >= 1
+                                and all(isinstance(u, str) and u.startswith("yscb.venv://") for u in uris),
+                                f"Expected non-empty yscb.venv:// site_packages_uris for same-workspace module: {e_item}",
+                            )
     finally:
         mk_kern.close()
+
+    # Cross-workspace caller must have site_packages_uris masked to [] as well
+    xws_peer = suite_dir / "xws_env_peer"
+    (xws_peer / ".yscb" / "config" / "core").mkdir(parents=True, exist_ok=True)
+    (xws_peer / "yscb.config.json").write_text(
+        json.dumps({"yscb_root": ".yscb", "default_provider": "", "installed_modules": {}}),
+        encoding="utf-8",
+    )
+    xws_mod = InMemoryModule("xws_env_probe")
+
+    def _probe_xws_env(ctx: TaskContext) -> dict[str, object]:
+        r_x = ctx.call("core.env.list", {}, target_workspace=HostPath(syn_ws / ".yscb"), routing_policy=ClientRoutingPolicy.FORCE_COLD)
+        return {"ok": r_x.ok, "val": r_x.value}
+
+    xws_mod.add_task("probe", _probe_xws_env)
+    xws_kern = WorkspaceKernelFactory.create(HostPath(xws_peer), HostPath(xws_peer / ".yscb"), force_cold=True, extra_modules=(xws_mod,))
+    try:
+        x_res = xws_kern.dispatcher.invoke(
+            InvokeRequest(
+                task_id=TaskId("xws_env_probe.probe"),
+                raw_input={},
+                workspace_root=HostPath(xws_peer / ".yscb"),
+                caller_cwd=HostPath(xws_peer),
+            )
+        )
+        check(x_res.ok and isinstance(x_res.value, Mapping) and x_res.value.get("ok") is True, f"Cross-workspace env.list probe failed: {x_res}")
+        x_envs = x_res.value["val"]["data"]["environments"] if isinstance(x_res.value, Mapping) else []
+        check(
+            isinstance(x_envs, list)
+            and len(x_envs) >= 1
+            and all(
+                row.get("env_dir") is None
+                and row.get("site_packages_dirs") == []
+                and row.get("site_packages_uris") == []
+                for row in x_envs
+                if isinstance(row, Mapping)
+            ),
+            f"Cross-workspace env.list must mask env_dir, site_packages_dirs, and site_packages_uris: {x_envs}",
+        )
+    finally:
+        xws_kern.close()
 
     # Verify yscb init --offline=<invalid> returns exit code 2
     cp_bad_off = _run_yscb_subproc(off_ws, ["init", "--offline=invalid_bool", "--json"])

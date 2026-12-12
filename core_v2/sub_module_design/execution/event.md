@@ -130,6 +130,8 @@ class BoundEventSubscription(Protocol, Generic[TIn_co]):
     def event_id(self) -> EventId: ...
     @property
     def payload_filter(self) -> Optional[Mapping[str, tuple[JsonPrimitive, ...]]]: ...
+    @property
+    def background_only(self) -> bool: ...
     def decode_and_map(self, raw_payloads: Sequence[JsonObject]) -> Optional[TIn_co]: ...
 
 
@@ -140,6 +142,7 @@ class EventSubscriptionSpec(Generic[TPayload, TIn]):
     batch_mapper: Callable[[Sequence[TPayload]], Optional[TIn]]
     payload_filter: Optional[Mapping[str, tuple[JsonPrimitive, ...]]] = None
     payload_type: Optional[type[TPayload]] = None
+    background_only: bool = False
 
     @property
     def event_id(self) -> EventId: ...

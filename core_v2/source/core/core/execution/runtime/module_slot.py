@@ -148,6 +148,8 @@ _FORBIDDEN_BUSINESS_RUNTIME_ATTRS: frozenset[str] = frozenset(
         "SharedWorkspaceState",
         "DaemonRpcInvokeEnvelope",
         "DaemonRpcInvokeReply",
+        "DeferredBackgroundEventScheduler",
+        "DeferredBackgroundSubscriberBatch",
         "ModuleSdkCatalogEntry",
         "WorkerBootstrapConfig",
         "WorkerCallbackBridge",

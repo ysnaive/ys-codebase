@@ -431,31 +431,34 @@ class CliOptionSpec:
 
 @dataclass(frozen=True, slots=True)
 class CliSubscriptionSpec:
-    """CLI索引內嵌之單一事件訂閱與負載過濾條件不可變規格（frozen/slots）。"""
+    """CLI索引內嵌之單一事件訂閱、負載過濾與背景脫鉤不可變規格（frozen/slots）。"""
 
     event_id: EventId
     payload_filter: Optional[Mapping[str, tuple[JsonPrimitive, ...]]] = None
+    background_only: bool = False
 
     def __post_init__(self) -> None:
-        """入self -> 驗EventId實例並深度凍結正規化payload_filter映射與候選值元組 -> 回None或拋ValueError。"""
+        """入self -> 驗EventId與背景旗標並深度凍結正規化payload_filter -> 回None或拋ValueError。"""
         if not isinstance(self.event_id, EventId):
             raise ValueError(f"CliSubscriptionSpec.event_id must be EventId, got {self.event_id!r}")
+        require_pure_bool(self.background_only, "CliSubscriptionSpec.background_only")
         if self.payload_filter is not None:
             object.__setattr__(self, "payload_filter", normalize_payload_filter(self.payload_filter))
 
     def to_json_dict(self) -> JsonObject:
-        """入self -> 將事件ID與選配負載過濾條件轉為純JSON字典（無I/O） -> 回JsonObject。"""
+        """入self -> 將事件ID、負載過濾與背景旗標轉為純JSON字典（無I/O） -> 回JsonObject。"""
         filt_json: Optional[MutableJsonObject] = None
         if self.payload_filter is not None:
             filt_json = {k: list(vals) for k, vals in self.payload_filter.items()}
         return {
             "event_id": self.event_id.value,
             "payload_filter": filt_json,
+            "background_only": self.background_only,
         }
 
     @classmethod
     def from_json_dict(cls, doc: Mapping[str, object]) -> CliSubscriptionSpec:
-        """入JSON映射 -> 驗證event_id與字串陣列過濾器並建構CliSubscriptionSpec -> 回實例或拋錯。"""
+        """入JSON映射 -> 驗證event_id、過濾器與background_only並建構CliSubscriptionSpec -> 回實例或拋錯。"""
         eid = EventId(require_pure_str(doc.get("event_id"), "subscription.event_id", non_empty=True))
         raw_f = doc.get("payload_filter")
         if raw_f is not None and not isinstance(raw_f, Mapping):
@@ -474,7 +477,8 @@ class CliSubscriptionSpec:
                     else:
                         raise ValueError(f"Invalid non-primitive in payload_filter: {item!r}")
                 parsed_f[key_s] = tuple(prim_list)
-        return cls(event_id=eid, payload_filter=parsed_f)
+        bg_only = require_pure_bool(doc.get("background_only", False), "subscription.background_only")
+        return cls(event_id=eid, payload_filter=parsed_f, background_only=bg_only)
 
 
 @dataclass(frozen=True, slots=True)
@@ -609,7 +613,11 @@ class IndexedTaskEntry:
             concurrency_mode=self.concurrency_mode,
             timeout_ms=self.timeout_ms,
             subscriptions=tuple(
-                SubscriptionRouteSpec(event_id=s.event_id, payload_filter=s.payload_filter)
+                SubscriptionRouteSpec(
+                    event_id=s.event_id,
+                    payload_filter=s.payload_filter,
+                    background_only=s.background_only,
+                )
                 for s in self.subscriptions
             ),
             periodic=self.periodic,
@@ -974,7 +982,11 @@ def _compile_bound_task_entry(bound_task: BoundTask, *, is_root_default: bool = 
     cli_spec = meta.cli
     args, opts = _compile_input_dto_fields(meta.input_type, meta.task_id) if cli_spec is not None else ((), ())
     subs = tuple(
-        CliSubscriptionSpec(event_id=s.event_id, payload_filter=s.payload_filter)
+        CliSubscriptionSpec(
+            event_id=s.event_id,
+            payload_filter=s.payload_filter,
+            background_only=s.background_only,
+        )
         for s in meta.subscriptions
     )
     concrete_out_branches = _iter_concrete_type_branches(meta.output_type)

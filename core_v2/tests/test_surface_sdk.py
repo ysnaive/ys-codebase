@@ -20,16 +20,18 @@ from typing import Literal, Annotated, ClassVar, Optional, Sequence, TypeVar, ca
 import core.execution.runtime as rt_mod
 import core.surface.sdk as sdk
 import core.surface.sdk.advanced as sdk_adv
-from core.execution.event import EventOrdering, EventSubscriptionSpec
+from core.execution.event import CausalLineage, EventOrdering, EventSubscriptionSpec
 from core.execution.runtime import (
     CallPropagationContext,
     CliBindingSpec,
+    DeferredBackgroundSubscriberBatch,
     DispatcherHostOptions,
     InvokeRequest,
     ModuleDescriptor,
     ModuleProviderPort,
     PeriodicScheduleSpec,
     RuntimeDispatcher,
+    SubscriptionRouteSpec,
     Task,
     TaskExposure,
     TaskRouteSpec,
@@ -38,7 +40,7 @@ from core.execution.runtime import (
 )
 from core.foundation import SECRET_FIELD_METADATA_KEY, SchemaExporter
 from core.metadata.contributes import compile_extension_points
-from core.surface.cli import extract_global_flags, resolve_cli_invocation
+from core.surface.cli import CliSubscriptionSpec, compile_tasks_index, extract_global_flags, resolve_cli_invocation
 from core.surface.bootstrap import (
     WorkspaceKernelFactory,
     ClearDynamicSpaceInput,
@@ -2992,3 +2994,134 @@ def _verify_business_module_host_surface_reentry_guard(tmp_root: Path) -> None:
             top_chk.ok and mod_chk.ok and mod_chk.value == ErrorCode.ACCESS_DENIED.value,
             f"Expected top-level contributes.check allowed and sibling module denied: top={top_chk}, mod={mod_chk}",
         )
+
+    # Verify @on_event(background_only=...) contract propagation, CLI index/client JSON round-trip, and negative bool validation
+    bg_ev_meta = define_event("bgdemo.changed", Empty)
+
+    class _BgSubMod(Module):
+        id = "bgdemo"
+
+        @on_event(bg_ev_meta, background_only=True)
+        def on_bg_changed(self, ctx: TaskContext) -> None:
+            _ = (self, ctx)
+
+        @on_event(bg_ev_meta)
+        def on_sync_changed(self, ctx: TaskContext) -> None:
+            _ = (self, ctx)
+
+    bg_ymod = _BgSubMod().to_yscb_module()
+    bg_routes = {t.task_id.value: t.route_spec for t in bg_ymod.tasks()}
+    check(
+        bg_routes["bgdemo.on_bg_changed"].subscriptions[0].background_only is True
+        and bg_routes["bgdemo.on_sync_changed"].subscriptions[0].background_only is False,
+        f"background_only not preserved in TaskRouteSpec: {bg_routes}",
+    )
+    compiled_idx = compile_tasks_index(_BgSubMod)
+    idx_doc = compiled_idx.to_json_dict()
+    reloaded_idx = type(compiled_idx).from_json_dict(idx_doc)
+    reloaded_routes = {t.task_id.value: t.to_route_spec() for t in reloaded_idx.tasks}
+    check(
+        reloaded_routes["bgdemo.on_bg_changed"].subscriptions[0].background_only is True
+        and reloaded_routes["bgdemo.on_sync_changed"].subscriptions[0].background_only is False,
+        f"CliSubscriptionSpec round-trip failed: {reloaded_routes}",
+    )
+    # Legacy JSON without background_only key defaults to False; explicit background_only=True survives YscbClient disk index loading
+    legacy_cli_sub = CliSubscriptionSpec.from_json_dict({"event_id": "bgdemo.changed", "payload_filter": None})
+    check(legacy_cli_sub.background_only is False, f"Legacy CliSubscriptionSpec default mismatch: {legacy_cli_sub}")
+    idx_ws = tmp_root / "bg_idx_client_ws"
+    idx_yscb = idx_ws / ".yscb"
+    (idx_yscb / ".modules" / "bgdisk").mkdir(parents=True, exist_ok=True)
+    (idx_yscb / "config" / "core").mkdir(parents=True, exist_ok=True)
+    (idx_ws / "yscb.config.json").write_text(
+        json.dumps({"yscb_root": ".yscb", "default_provider": "", "installed_modules": {"bgdisk": {"version": "1.0.0.0"}}}),
+        encoding="utf-8",
+    )
+    (idx_yscb / ".modules" / "bgdisk" / "manifest.json").write_text(
+        json.dumps({"schema_version": 2, "id": "bgdisk", "version": "1.0.0.0", "description": "bgdisk"}),
+        encoding="utf-8",
+    )
+    (idx_yscb / ".modules" / "bgdisk" / "module_entry.py").write_text(
+        "from core.surface.sdk import Empty, Module, TaskContext, define_event, on_event, task\n"
+        "EV = define_event('bgdisk.ev', Empty)\n"
+        "class M(Module):\n"
+        "    id = 'bgdisk'\n"
+        "    @task(name='fire')\n"
+        "    def fire(self, ctx: TaskContext) -> str:\n"
+        "        ctx.emit(EV, Empty())\n"
+        "        return 'ok'\n"
+        "    @on_event(EV, background_only=True)\n"
+        "    def on_bg(self, ctx: TaskContext) -> None:\n"
+        "        _ = (self, ctx)\n",
+        encoding="utf-8",
+    )
+    (idx_yscb / ".modules" / "bgdisk" / "tasks.index.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "module_id": "bgdisk",
+                "tasks": [
+                    {"task_id": "bgdisk.fire", "command_path": ["fire"], "exposure": "sdk_only", "security_tier": "safe", "dispatch_mode": "hybrid"},
+                    {
+                        "task_id": "bgdisk.on_bg",
+                        "command_path": [],
+                        "exposure": "internal_trigger",
+                        "security_tier": "safe",
+                        "dispatch_mode": "hybrid",
+                        "subscriptions": [{"event_id": "bgdisk.ev", "payload_filter": None, "background_only": True}],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with sdk_adv.YscbClient.local(HostPath(idx_yscb)) as bgdisk_cli:
+        bgdisk_out = bgdisk_cli.call("bgdisk.fire", {}, output_type=str, force_cold=True)
+        check(
+            bgdisk_out.ok
+            and bgdisk_out.value == "ok"
+            and any(d.code == ErrorCode.DAEMON_UNAVAILABLE and d.source_task == "bgdisk.on_bg" for d in bgdisk_out.event_diagnostics),
+            f"YscbClient disk tasks.index.json background_only=True not honored in cold mode: {bgdisk_out}",
+        )
+    for bad_bg in (1, 0, "true", None):
+        for fn_label, fn_call in (
+            ("on_event", lambda b=bad_bg: on_event(bg_ev_meta, background_only=b)),
+            ("EventSubscriptionSpec", lambda b=bad_bg: EventSubscriptionSpec(bg_ev_meta, lambda batch: Empty(), background_only=b)),
+            ("SubscriptionRouteSpec", lambda b=bad_bg: SubscriptionRouteSpec(bg_ev_meta.event_id, background_only=b)),
+            ("CliSubscriptionSpec", lambda b=bad_bg: CliSubscriptionSpec(bg_ev_meta.event_id, background_only=b)),
+            ("CliSubscriptionSpec.from_json_dict", lambda b=bad_bg: CliSubscriptionSpec.from_json_dict({"event_id": "bgdemo.changed", "background_only": b})),
+        ):
+            raised_bad = False
+            try:
+                fn_call()
+            except ValueError:
+                raised_bad = True
+            check(raised_bad, f"{fn_label} accepted non-pure bool background_only={bad_bg!r}")
+
+    # Verify DeferredBackgroundSubscriberBatch folding and negative validation
+    lin_a = CausalLineage().advance(bg_ev_meta.event_id, workspace_scope="ws1")
+    lin_b = CausalLineage().advance(EventId("bgdemo.other"), workspace_scope="ws1")
+    b1 = DeferredBackgroundSubscriberBatch(TaskId("bgdemo.on_bg_changed"), bg_ev_meta.event_id, EventOrdering.UNORDERED, ({"n": 1},), lin_a)
+    b2 = DeferredBackgroundSubscriberBatch(TaskId("bgdemo.on_bg_changed"), bg_ev_meta.event_id, EventOrdering.UNORDERED, ({"n": 2},), lin_b)
+    merged_b = b1.merge_with(b2)
+    check(
+        b1.is_unordered is True
+        and len(merged_b.payloads) == 2
+        and merged_b.payloads[0]["n"] == 1
+        and merged_b.payloads[1]["n"] == 2
+        and bg_ev_meta.event_id in merged_b.lineage.chain
+        and EventId("bgdemo.other") in merged_b.lineage.chain,
+        f"DeferredBackgroundSubscriberBatch.merge_with mismatch: {merged_b}",
+    )
+    b_ord = DeferredBackgroundSubscriberBatch(TaskId("bgdemo.on_bg_changed"), bg_ev_meta.event_id, EventOrdering.ORDERED, ({"n": 3},), lin_a)
+    b_other = DeferredBackgroundSubscriberBatch(TaskId("bgdemo.other_task"), bg_ev_meta.event_id, EventOrdering.UNORDERED, ({"n": 4},), lin_a)
+    for bad_op_label, bad_op in (
+        ("ordered_merge", lambda: b_ord.merge_with(b1)),
+        ("target_mismatch", lambda: b1.merge_with(b_other)),
+        ("empty_payloads", lambda: DeferredBackgroundSubscriberBatch(TaskId("bgdemo.on_bg_changed"), bg_ev_meta.event_id, EventOrdering.UNORDERED, (), lin_a)),
+    ):
+        caught_batch = False
+        try:
+            bad_op()
+        except ValueError:
+            caught_batch = True
+        check(caught_batch, f"DeferredBackgroundSubscriberBatch failed to reject {bad_op_label}")

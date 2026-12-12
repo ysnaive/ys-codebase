@@ -84,6 +84,13 @@ from core.execution.runtime import (
     assert_privileged_host_surface_allowed,
     build_workspace_module_services_factory,
 )
+from core.surface.sdk import (
+    Empty as SdkEmpty,
+    Module as SdkModule,
+    define_event as sdk_define_event,
+    on_event as sdk_on_event,
+    task as sdk_task,
+)
 from core.filesystem.fs import (
     CrossProcessLockPaths,
     FileLock,
@@ -3427,6 +3434,8 @@ def run_runtime_daemon_suite(tmp_root: Path, venv_py: Path) -> None:
         _verify_venv_group_case_insensitive_contract(suite_root)
         log("[RUNTIME-DAEMON] Verifying C-3 periodic persistence, long-period TTL exemption, and recent bg errors...")
         _verify_periodic_persistence_long_ttl_and_bg_errors(suite_root)
+        log("[RUNTIME-DAEMON] Verifying @on_event(background_only=True) deferral, cold diagnostics, coalescing, and cycle detection...")
+        _verify_background_only_event_subscriptions(suite_root)
         log("[RUNTIME-DAEMON] All checks passed.")
     finally:
         force_reap_tmp_root_orphans(suite_root)
@@ -5765,3 +5774,280 @@ def _verify_periodic_persistence_long_ttl_and_bg_errors(tmp_root: Path) -> None:
         daemon_ttl.request_shutdown(force=True)
         th_ttl.join(timeout=2.0)
         disp_ttl.shutdown(grace_ms=200)
+
+
+@dataclass(frozen=True, slots=True)
+class _BgBatchCountReq:
+    count: int
+
+
+def _verify_background_only_event_subscriptions(tmp_root: Path) -> None:
+    ws_bg_ev = HostPath(tmp_root / "bg_only_event_ws")
+    ws_bg_ev.path.mkdir(parents=True, exist_ok=True)
+    ev_work = sdk_define_event("bgsub.work", SdkEmpty)
+    ev_down = sdk_define_event("bgsub.downstream", SdkEmpty)
+    ev_cyc = sdk_define_event("bgsub.cycle", SdkEmpty)
+
+    sync_runs: list[str] = []
+    bg_batches: list[tuple[int, str]] = []
+    bg_daemon_only_runs: list[str] = []
+    down_runs: list[str] = []
+    bg_entered_ev = threading.Event()
+    bg_release_ev = threading.Event()
+    bg_first_done_ev = threading.Event()
+    bg_second_done_ev = threading.Event()
+    bg_imm_done_ev = threading.Event()
+    bg_imm_runs: list[str] = []
+    ev_imm = sdk_define_event("bgsub.imm_ev", SdkEmpty)
+
+    class _BgSubRuntimeMod(SdkModule):
+        id = "bgsub"
+
+        @sdk_task(name="emit_fg")
+        def emit_fg(self, ctx: TaskContext) -> str:
+            ctx.emit(ev_work, SdkEmpty())
+            return "fg_done"
+
+        @sdk_task(name="emit_imm_fg")
+        def emit_imm_fg(self, ctx: TaskContext) -> str:
+            ctx.emit_imm(ev_imm, SdkEmpty(), strict=True)
+            return "imm_fg_done"
+
+        @sdk_task(name="emit_cycle_fg")
+        def emit_cycle_fg(self, ctx: TaskContext) -> str:
+            ctx.emit(ev_cyc, SdkEmpty())
+            return "cycle_fg_done"
+
+        @sdk_on_event(ev_work)
+        def on_work_sync(self, ctx: TaskContext) -> None:
+            sync_runs.append(ctx.effective_priority.value)
+
+        @sdk_on_event(ev_work, mapper=lambda batch: SdkEmpty() if batch else None, background_only=True)
+        def on_work_bg(self, ctx: TaskContext) -> None:
+            idx = len(bg_batches)
+            bg_batches.append((idx, ctx.effective_priority.value))
+            if idx == 0:
+                bg_entered_ev.set()
+                bg_release_ev.wait(timeout=5.0)
+                ctx.emit(ev_down, SdkEmpty())
+                bg_first_done_ev.set()
+            else:
+                bg_second_done_ev.set()
+
+        @sdk_task(name="on_work_bg_daemon_only", dispatch_mode=DispatchMode.DAEMON_ONLY)
+        @sdk_on_event(ev_work, background_only=True)
+        def on_work_bg_daemon_only(self, ctx: TaskContext) -> None:
+            bg_daemon_only_runs.append(ctx.effective_priority.value)
+
+        @sdk_on_event(ev_down)
+        def on_downstream(self, ctx: TaskContext) -> None:
+            down_runs.append(ctx.effective_priority.value)
+
+        @sdk_on_event(ev_imm, background_only=True)
+        def on_imm_bg(self, ctx: TaskContext) -> None:
+            bg_imm_runs.append(ctx.effective_priority.value)
+            bg_imm_done_ev.set()
+
+        @sdk_on_event(ev_cyc, background_only=True)
+        def on_cycle_bg(self, ctx: TaskContext) -> None:
+            ctx.emit(ev_cyc, SdkEmpty())
+
+    bg_mod_inst = _BgSubRuntimeMod().to_yscb_module()
+
+    # 1. Cold mode: sync runs, background_only (including DAEMON_ONLY) skipped with non-fatal DAEMON_UNAVAILABLE diagnostics
+    disp_cold_bg = RuntimeDispatcher(
+        workspace_root=ws_bg_ev,
+        cache_dir=ws_bg_ev.join(".cache"),
+        module_provider=_EmptyModuleProvider(),
+        options=DispatcherHostOptions(is_daemon_host=False, in_memory_modules=(bg_mod_inst,)),
+    )
+    try:
+        r_cold = disp_cold_bg.invoke(
+            InvokeRequest(
+                task_id=TaskId("bgsub.emit_fg"),
+                raw_input={},
+                workspace_root=ws_bg_ev,
+                caller_cwd=ws_bg_ev,
+                routing_policy=ClientRoutingPolicy.FORCE_COLD,
+            )
+        )
+        diag_sources = {d.source_task for d in r_cold.event_diagnostics if d.code == ErrorCode.DAEMON_UNAVAILABLE}
+        check(
+            r_cold.ok
+            and r_cold.value == "fg_done"
+            and len(sync_runs) == 1
+            and len(bg_batches) == 0
+            and len(bg_daemon_only_runs) == 0
+            and "bgsub.on_work_bg" in diag_sources
+            and "bgsub.on_work_bg_daemon_only" in diag_sources,
+            f"Cold mode background_only skip/diagnostic mismatch: res={r_cold}, sync={sync_runs}, bg={bg_batches}",
+        )
+        r_cold_imm = disp_cold_bg.invoke(
+            InvokeRequest(
+                task_id=TaskId("bgsub.emit_imm_fg"),
+                raw_input={},
+                workspace_root=ws_bg_ev,
+                caller_cwd=ws_bg_ev,
+                routing_policy=ClientRoutingPolicy.FORCE_COLD,
+            )
+        )
+        imm_diag_sources = {d.source_task for d in r_cold_imm.event_diagnostics if d.code == ErrorCode.DAEMON_UNAVAILABLE}
+        check(
+            r_cold_imm.ok
+            and r_cold_imm.value == "imm_fg_done"
+            and len(bg_imm_runs) == 0
+            and "bgsub.on_imm_bg" in imm_diag_sources,
+            f"Cold emit_imm(strict=True) background_only skip mismatch: {r_cold_imm}",
+        )
+    finally:
+        disp_cold_bg.shutdown(grace_ms=200)
+
+    # 2. Hot WorkspaceDaemon: non-blocking foreground return, UNORDERED coalescing, downstream drain,
+    #    HOT_BACKGROUND inline, emit_imm hot deferral, and cross-turn EventCycleError detection
+    sync_runs.clear()
+    bg_batches.clear()
+    bg_daemon_only_runs.clear()
+    down_runs.clear()
+    bg_imm_runs.clear()
+    batch_sizes: list[int] = []
+    ev_batch = sdk_define_event("bgsub.batch_ev", SdkEmpty)
+
+    class _BgBatchMod(SdkModule):
+        id = "bgbatch"
+
+        @sdk_task(name="fire")
+        def fire(self, ctx: TaskContext) -> str:
+            ctx.emit(ev_batch, SdkEmpty())
+            return "fired"
+
+        @sdk_on_event(ev_batch, mapper=lambda batch: _BgBatchCountReq(len(batch)) if batch else None, background_only=True)
+        def on_batch(self, req: _BgBatchCountReq, ctx: TaskContext) -> None:
+            _ = ctx
+            batch_sizes.append(req.count)
+            if len(batch_sizes) == 1:
+                bg_entered_ev.set()
+                bg_release_ev.wait(timeout=5.0)
+                bg_first_done_ev.set()
+            else:
+                bg_second_done_ev.set()
+
+    ws_bg_hot = HostPath(tmp_root / "bg_only_hot_ws")
+    ws_bg_hot.path.mkdir(parents=True, exist_ok=True)
+    disp_hot_bg = RuntimeDispatcher(
+        workspace_root=ws_bg_hot,
+        cache_dir=ws_bg_hot.join(".cache"),
+        module_provider=_EmptyModuleProvider(),
+        options=DispatcherHostOptions(is_daemon_host=True, in_memory_modules=(bg_mod_inst, _BgBatchMod().to_yscb_module())),
+    )
+    daemon_bg = WorkspaceDaemon(workspace_root=ws_bg_hot, cache_dir=ws_bg_hot.join(".cache"), dispatcher=disp_hot_bg)
+    ready_bg_ev = threading.Event()
+    th_bg = threading.Thread(
+        target=lambda: daemon_bg.run_forever(ttl_override_sec=10.0, ready_callback=ready_bg_ev.set),
+        daemon=True,
+    )
+    th_bg.start()
+    try:
+        check(ready_bg_ev.wait(timeout=5.0), "Hot background_only daemon did not reach READY")
+        ep_bg = probe_daemon_endpoint(ws_bg_hot.join(".cache"), ws_bg_hot)
+        check(ep_bg is not None, "Expected daemon endpoint for bg_only_hot_ws")
+        # Trigger blocked background_only task from foreground -> foreground returns immediately before bg finishes
+        r_fg_batch1 = disp_hot_bg.invoke(
+            InvokeRequest(task_id=TaskId("bgbatch.fire"), raw_input={}, workspace_root=ws_bg_hot, caller_cwd=ws_bg_hot)
+        )
+        check(r_fg_batch1.ok and r_fg_batch1.value == "fired", f"Foreground fire 1 failed: {r_fg_batch1}")
+        check(bg_entered_ev.wait(timeout=5.0), "Background subscriber did not start asynchronously")
+        check(not bg_first_done_ev.is_set(), "Background subscriber unexpectedly finished before gate release")
+        # Fire 2 more UNORDERED events while first bg task is blocked -> must coalesce into a single batch of size 2
+        r_fg_batch2 = disp_hot_bg.invoke(
+            InvokeRequest(task_id=TaskId("bgbatch.fire"), raw_input={}, workspace_root=ws_bg_hot, caller_cwd=ws_bg_hot)
+        )
+        r_fg_batch3 = disp_hot_bg.invoke(
+            InvokeRequest(task_id=TaskId("bgbatch.fire"), raw_input={}, workspace_root=ws_bg_hot, caller_cwd=ws_bg_hot)
+        )
+        check(r_fg_batch2.ok and r_fg_batch3.ok, "Subsequent foreground UNORDERED fires failed")
+        bg_release_ev.set()
+        check(bg_first_done_ev.wait(timeout=5.0) and bg_second_done_ev.wait(timeout=5.0), f"Deferred batches did not finish: {batch_sizes}")
+        check(batch_sizes == [1, 2], f"Expected UNORDERED deferred coalescing [1, 2], got {batch_sizes}")
+
+        # Verify foreground emit with sync + background_only + downstream event drain + emit_imm deferral
+        bg_entered_ev.clear()
+        bg_first_done_ev.clear()
+        r_fg_work = disp_hot_bg.invoke(
+            InvokeRequest(task_id=TaskId("bgsub.emit_fg"), raw_input={}, workspace_root=ws_bg_hot, caller_cwd=ws_bg_hot)
+        )
+        check(r_fg_work.ok and len(sync_runs) == 1 and sync_runs[0] == "foreground", f"Sync subscriber mismatch: {sync_runs}")
+        check(bg_first_done_ev.wait(timeout=5.0), "bgsub.on_work_bg did not finish in background")
+        wait_until(lambda: len(down_runs) >= 1 and len(bg_daemon_only_runs) >= 1, timeout_sec=5.0)
+        check(
+            bg_batches[0][1] == "background"
+            and down_runs[0] == "background"
+            and bg_daemon_only_runs[0] == "background",
+            f"Expected background priority on deferred & downstream turns: bg={bg_batches}, down={down_runs}, do={bg_daemon_only_runs}",
+        )
+        r_fg_imm = disp_hot_bg.invoke(
+            InvokeRequest(task_id=TaskId("bgsub.emit_imm_fg"), raw_input={}, workspace_root=ws_bg_hot, caller_cwd=ws_bg_hot)
+        )
+        check(r_fg_imm.ok and bg_imm_done_ev.wait(timeout=5.0) and bg_imm_runs == ["background"], f"Hot emit_imm deferral failed: {r_fg_imm}, {bg_imm_runs}")
+
+        # Verify HOT_BACKGROUND runs background_only inline without re-deferring
+        prev_bg_do = len(bg_daemon_only_runs)
+        rep_bg_inline = disp_hot_bg.emit_background_event(ev_work.event_id, {})
+        check(
+            rep_bg_inline.primary_result.ok and len(bg_daemon_only_runs) == prev_bg_do + 1,
+            f"HOT_BACKGROUND should run background_only inline: {rep_bg_inline}",
+        )
+
+        # Verify cross-turn causal cycle detection: foreground emits ev_cyc -> background subscriber re-emits ev_cyc -> EVENT_CYCLE_DETECTED
+        r_fg_cyc = disp_hot_bg.invoke(
+            InvokeRequest(task_id=TaskId("bgsub.emit_cycle_fg"), raw_input={}, workspace_root=ws_bg_hot, caller_cwd=ws_bg_hot)
+        )
+        check(r_fg_cyc.ok, f"Foreground cycle emitter should succeed before background catches cycle: {r_fg_cyc}")
+        wait_until(
+            lambda: any(
+                item.get("code") == ErrorCode.EVENT_CYCLE_DETECTED.value
+                for item in daemon_bg.snapshot_status().recent_background_errors
+            ),
+            timeout_sec=5.0,
+        )
+    finally:
+        bg_release_ev.set()
+        daemon_bg.request_shutdown(force=False)
+        th_bg.join(timeout=5.0)
+        disp_hot_bg.shutdown(grace_ms=300)
+
+    # 3. Standalone is_daemon_host=True (without WorkspaceDaemon) fallback queue + clean shutdown + control-plane import guard
+    ws_bg_solo = HostPath(tmp_root / "bg_only_solo_ws")
+    ws_bg_solo.path.mkdir(parents=True, exist_ok=True)
+    bg_imm_done_ev.clear()
+    bg_imm_runs.clear()
+    disp_solo = RuntimeDispatcher(
+        workspace_root=ws_bg_solo,
+        cache_dir=ws_bg_solo.join(".cache"),
+        module_provider=_EmptyModuleProvider(),
+        options=DispatcherHostOptions(is_daemon_host=True, in_memory_modules=(bg_mod_inst,)),
+    )
+    try:
+        disp_solo.warmup_daemon_container()
+        r_solo = disp_solo.invoke(
+            InvokeRequest(task_id=TaskId("bgsub.emit_imm_fg"), raw_input={}, workspace_root=ws_bg_solo, caller_cwd=ws_bg_solo)
+        )
+        check(r_solo.ok and bg_imm_done_ev.wait(timeout=5.0) and bg_imm_runs == ["background"], f"Standalone is_daemon_host deferral failed: {r_solo}")
+    finally:
+        solo_td = disp_solo.shutdown(grace_ms=500)
+        check(not solo_td, f"Standalone shutdown had teardown diagnostics: {solo_td}")
+
+    # Verify control-plane import guard blocks sandboxed business modules from importing DeferredBackgroundSubscriberBatch
+    guard_ws = HostPath(tmp_root / "bg_guard_ws")
+    bad_mod_dir = guard_ws.join(".modules", "bad_bg_imp")
+    bad_mod_dir.path.mkdir(parents=True, exist_ok=True)
+    (bad_mod_dir.path / "module_entry.py").write_text(
+        "from core.execution.runtime import DeferredBackgroundSubscriberBatch\n_ = DeferredBackgroundSubscriberBatch\n",
+        encoding="utf-8",
+    )
+    guard_loader = ProtectedModuleLoader(guard_ws)
+    blocked_ctrl_imp = False
+    try:
+        guard_loader.load_module_artifact(ModuleDescriptor(module_id=ModuleId("bad_bg_imp"), module_dir=bad_mod_dir))
+    except (ImportError, YscbError):
+        blocked_ctrl_imp = True
+    check(blocked_ctrl_imp, "Business module was able to import DeferredBackgroundSubscriberBatch from core.execution.runtime")

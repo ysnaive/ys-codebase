@@ -3310,12 +3310,14 @@ class EnvTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def env_list(self, ctx: TaskContext) -> SystemResultView:
-        """入ctx->列環境與套件目錄->回View"""
+        """入ctx->列環境、實體套件目錄(僅core)與同倉語意URI->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         caller_mod = resolve_active_caller_module()
-        expose_physical = not is_active_cross_workspace_call() and (
+        cross_ws = is_active_cross_workspace_call()
+        expose_physical = not cross_ws and (
             caller_mod is None or caller_mod == CORE_MODULE_ID
         )
+        expose_uris = not cross_ws
         manifests = kernel.discover_installed_manifests()
         group_specs = ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
         hash_to_mods: dict[str, list[str]] = {}
@@ -3330,11 +3332,14 @@ class EnvTaskGroup(TaskGroup):
                 if meta is not None
                 else dirname_to_mods.get(env_dir.path.name, ())
             )
+            env_dirname = env_dir.path.name
             sp_dirs: list[str] = []
+            sp_uris: list[str] = []
             win_sp = try_resolve_contained_subpath(env_dir, "Lib", "site-packages")
             if win_sp is not None and not is_symlink_or_reparse(str(win_sp)) and os.path.isdir(str(win_sp)):
                 if is_contained_nonsymlink_path(env_dir.path, win_sp.path, is_dir=True):
                     sp_dirs.append(str(win_sp))
+                    sp_uris.append(str(SemanticUri("yscb.venv", f"{env_dirname}/Lib/site-packages")))
             for lib_sub in ("lib", "lib64"):
                 lib_hp = try_resolve_contained_subpath(env_dir, lib_sub)
                 if lib_hp is None or is_symlink_or_reparse(str(lib_hp)) or not os.path.isdir(str(lib_hp)):
@@ -3353,6 +3358,9 @@ class EnvTaskGroup(TaskGroup):
                             sp_s = str(HostPath(sp_cand))
                             if sp_s not in sp_dirs:
                                 sp_dirs.append(sp_s)
+                            uri_s = str(SemanticUri("yscb.venv", f"{env_dirname}/{lib_sub}/{py_ent.name}/site-packages"))
+                            if uri_s not in sp_uris:
+                                sp_uris.append(uri_s)
             items.append(
                 {
                     "env_dir": str(env_dir) if expose_physical else None,
@@ -3360,6 +3368,7 @@ class EnvTaskGroup(TaskGroup):
                     "active": bool(bound_mods),
                     "bound_modules": bound_mods,
                     "site_packages_dirs": sp_dirs if expose_physical else [],
+                    "site_packages_uris": sp_uris if expose_uris else [],
                 }
             )
         return SystemResultView(f"Virtual environments ({len(items)}):", {"environments": items})

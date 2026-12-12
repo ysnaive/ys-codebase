@@ -398,11 +398,12 @@ class _TaskDeclSpec:
 
 @dataclass(frozen=True, slots=True)
 class _EventDeclSpec:
-    """訂閱規格DTO;存event/filter/mapper"""
+    """訂閱規格DTO;存event/filter/mapper/background_only"""
     event: EventMetadata[object] | EventId
     payload_filter: Optional[Mapping[str, tuple[JsonPrimitive, ...]]]
     mapper: Optional[Callable[[Sequence[object]], Optional[object]]]
     payload_type: Optional[type[object]]
+    background_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -797,6 +798,7 @@ def _resolve_task_metadata(module_id: ModuleId, entry: _CompiledMethodEntry, *, 
     subs = tuple(EventSubscriptionSpec(
         event=ev.event, payload_filter=ev.payload_filter, payload_type=ev.payload_type,
         batch_mapper=ev.mapper if ev.mapper is not None else (lambda batch: Empty() if batch else None),
+        background_only=ev.background_only,
     ) for ev in dec.events)
     return TaskMetadata(
         task_id=tid, input_type=parsed.input_type, output_type=parsed.output_type, exposure=exposure, cli=cli_spec,
@@ -1415,8 +1417,9 @@ def on_event(
     *,
     payload_filter: Optional[Mapping[str, Sequence[JsonPrimitive]]] = None,
     mapper: Optional[Callable[[Sequence[TPayload]], Optional[TIn]]] = None,
+    background_only: bool = False,
 ) -> Callable[[_TFn], _TFn]:
-    """入ev/filter/map->掛訂閱->回裝飾器|拋錯"""
+    """入ev/filter/map/bg->掛訂閱->回裝飾器|拋錯"""
     if isinstance(event, EventMetadata):
         evt_ref, payload_type = cast(EventMetadata[object], event), event.payload_type
     elif isinstance(event, EventId) or type(event) is str:
@@ -1425,7 +1428,14 @@ def on_event(
         raise ValueError(f"@on_event requires EventMetadata, EventId, or non-empty str, got {event!r}")
     if mapper is not None and not callable(mapper):
         raise ValueError("@on_event mapper must be callable or None")
-    decl = _EventDeclSpec(evt_ref, normalize_payload_filter(payload_filter), cast(Optional[Callable[[Sequence[object]], Optional[object]]], mapper), payload_type)
+    require_pure_bool(background_only, "background_only")
+    decl = _EventDeclSpec(
+        evt_ref,
+        normalize_payload_filter(payload_filter),
+        cast(Optional[Callable[[Sequence[object]], Optional[object]]], mapper),
+        payload_type,
+        background_only,
+    )
     return lambda target: _attach_decl(target, event_spec=decl)
 
 
