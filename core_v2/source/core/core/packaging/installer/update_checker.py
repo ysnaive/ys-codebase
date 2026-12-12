@@ -46,7 +46,6 @@ from core.packaging.installer.models import (
 )
 from core.packaging.installer.provider import (
     ProviderClient,
-    ins_assert_lexical_unc_same_share,
     ins_build_safe_http_opener,
     ins_is_provider_offline,
     ins_resolve_file_uri_to_host_path,
@@ -254,9 +253,9 @@ def _fetch_remote_or_local_yscb_bytes(
     elif "://" in cleaned:
         return None
     else:
-        # Why: 必須先完成零系統呼叫之詞法 UNC 同源檢查再觸碰檔案系統，防止惡意路徑於拒絕前先行觸發外發 SMB lstat。
+        if cleaned.startswith(("\\\\", "//")):
+            return None
         try:
-            ins_assert_lexical_unc_same_share(cleaned, (host_dir,))
             raw_cand = cleaned if os.path.isabs(cleaned) else os.path.join(str(host_dir), cleaned)
             if has_symlink_raw_path(raw_cand):
                 return None

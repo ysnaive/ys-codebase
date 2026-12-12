@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import threading
 from typing import Callable, ClassVar, Final, Mapping, Optional
 import weakref
@@ -19,7 +19,6 @@ from core.filesystem.fs import (
 )
 from core.foundation import (
     HostPath,
-    IS_WINDOWS,
     ModuleId,
     SemanticUri,
     SpaceId,
@@ -294,28 +293,12 @@ def lookup_cold_workspace_dialect(yscb_root: HostPath) -> Optional[str]:
     return _LocaleGetterDialectRegistry.lookup_cold_root(yscb_root)
 
 
-def _is_safe_lexical_local_or_same_share(base_dir: Path, raw_text: str) -> bool:
-    """base_dir 與候選字串 -> 零系統呼叫詞法攔截 NUL、非 Windows 雙斜線與異源 Windows UNC 路徑（無I/O） -> 安全回傳 True，越界回傳 False。"""
-    trimmed = raw_text.strip()
-    if not trimmed or "\x00" in trimmed:
-        return False
-    if not IS_WINDOWS:
-        return not trimmed.startswith(("\\\\", "//"))
-    norm_raw = trimmed.replace("/", "\\")
-    cand_drive = PureWindowsPath(norm_raw).drive.lower()
-    if norm_raw.startswith("\\\\") or cand_drive.startswith("\\\\"):
-        if not cand_drive.startswith("\\\\") or cand_drive in ("\\\\.\\unc", "\\\\?\\unc"):
-            return False
-        base_drive = PureWindowsPath(str(base_dir).replace("/", "\\")).drive.lower()
-        return cand_drive == base_drive
-    return True
-
-
 def _try_resolve_nonsymlink_host_path(base_dir: Path, raw_text: str) -> Optional[HostPath]:
-    """base_dir 與候選字串 -> 先執行零系統呼叫詞法 UNC 同源檢查，再攔截半限定路徑與 symlink 正規化為 HostPath（唯讀I/O） -> 合法回傳 HostPath，否則 None。"""
-    if not _is_safe_lexical_local_or_same_share(base_dir, raw_text):
+    """base_dir 與候選字串 -> 攔截空值、NUL、UNC、半限定路徑與 symlink 正規化為 HostPath（唯讀I/O） -> 合法回傳 HostPath，否則 None。"""
+    trimmed = raw_text.strip()
+    if not trimmed or "\x00" in trimmed or trimmed.startswith(("\\\\", "//")):
         return None
-    cand = Path(raw_text.strip())
+    cand = Path(trimmed)
     if (cand.drive or cand.anchor) and not cand.is_absolute():
         return None
     raw_target = str(cand) if cand.is_absolute() else str(base_dir / cand)
@@ -628,8 +611,6 @@ def extract_validated_uri_schemes(
                         if proj_info is None:
                             proj_info = resolve_workspace_project_root(host_dir, cfg_store)
                         if proj_info.project_root is None or proj_info.disabled:
-                            continue
-                        if not _is_safe_lexical_local_or_same_share(proj_info.project_root.path, bound_val):
                             continue
                 cand_hp = _try_resolve_nonsymlink_host_path(host_dir.path, bound_val)
                 if cand_hp is None:

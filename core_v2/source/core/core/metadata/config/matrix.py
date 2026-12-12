@@ -1,5 +1,5 @@
-"""職責：負責宿主與模組 2x2 組態離線讀寫、Schema 驗證、ReDoS 守門、機密遮罩、.tmpl 部署與指紋；不管 manifest、SnapshotVault 或 project://。
-信任邊界：磁碟 JSON、config.schema.json、.tmpl 與環境變數屬不可信輸入，經 filesystem.fs 防 symlink、4MiB、$ref 預算與 ReDoS 驗證；HostPath、ModuleId 與 DataclassCodec 屬已驗邊界。
+"""職責：負責宿主與模組 2x2 組態離線讀寫、Schema 驗證、機密遮罩、.tmpl 部署與指紋；不管 manifest、SnapshotVault 或 project://。
+信任邊界：磁碟 JSON、config.schema.json、.tmpl 與環境變數屬不可信輸入，經 filesystem.fs 防 symlink、4MiB 與 $ref 預算驗證；HostPath、ModuleId 與 DataclassCodec 屬已驗邊界。
 並發與 I/O：讀持 RLock(_guard) 搭雙重 stat 防髒快取；寫依序持 _guard 與 FileLock(config_store.lock)，原子落盤且 .config.local 採 0o700/0o600，零依賴 ScopedVfs。
 """
 
@@ -11,9 +11,8 @@ import collections.abc as cabc
 import base64
 import binascii
 import dataclasses
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import decimal
-import bisect
 import hashlib
 import json
 import math
@@ -24,7 +23,7 @@ import stat
 import threading
 import types
 from types import MappingProxyType
-from typing import Annotated, Callable, ClassVar, Final, Iterator, Mapping, Optional, Sequence, TypeAlias, TypeVar, Union, get_args, get_origin
+from typing import Annotated, Callable, Final, Iterator, Mapping, Optional, Sequence, TypeAlias, TypeVar, Union, get_args, get_origin
 
 from core.filesystem.fs import (
     IGNORED_FS_PREFIXES,
@@ -52,7 +51,6 @@ from core.foundation.primitives import (
     EnvHash,
     EventId,
     HostPath,
-    IS_WINDOWS,
     INT64_MAX,
     INT64_MIN,
     SnapshotGen,
@@ -237,172 +235,6 @@ def _cfg_validate_snapshot_gen_str(raw: str) -> SnapshotGen:
     return SnapshotGen(_cfg_validate_int_key(raw))
 
 
-_CFG_WIN_DEVICE_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^[\\/]{2}[.?][\\/]")
-
-
-def _cfg_check_lexical_host_path_unc(raw_str: str, anchor: Optional[HostPath]) -> None:
-    """入 raw_str, anchor -> Windows 下零系統呼叫攔截裝置命名空間與跨 Share 或未授權外部 UNC -> 違規拋 ValueError。"""
-    if not IS_WINDOWS or type(raw_str) is not str:
-        return
-    if _CFG_WIN_DEVICE_PREFIX_RE.match(raw_str) is not None:
-        if raw_str[:8].replace("/", "\\").lower() != "\\\\?\\unc\\":
-            raise ValueError(f"Win32 device namespace forbidden in HostPath: {raw_str!r}")
-        unc_body = raw_str[8:]
-    elif len(raw_str) >= 2 and raw_str[0] in ("\\", "/") and raw_str[1] in ("\\", "/"):
-        unc_body = raw_str.lstrip("\\/")
-    else:
-        return
-    cand_parts = [p for p in re.split(r"[\\/]+", unc_body) if p]
-    if len(cand_parts) < 2:
-        raise ValueError(f"Incomplete Windows UNC path in HostPath: {raw_str!r}")
-    cand_share = (cand_parts[0].lower(), cand_parts[1].lower())
-    anchor_share: Optional[tuple[str, str]] = None
-    if anchor is not None:
-        anc_s = str(anchor)
-        if len(anc_s) >= 2 and anc_s[0] in ("\\", "/") and anc_s[1] in ("\\", "/"):
-            anc_body = anc_s[8:] if anc_s[:8].replace("/", "\\").lower() == "\\\\?\\unc\\" else anc_s.lstrip("\\/")
-            anc_parts = [p for p in re.split(r"[\\/]+", anc_body) if p]
-            if len(anc_parts) >= 2:
-                anchor_share = (anc_parts[0].lower(), anc_parts[1].lower())
-    if cand_share != anchor_share:
-        raise ValueError(f"External or cross-share UNC path forbidden in HostPath: {raw_str!r}")
-
-
-def _cfg_extract_generic_type_params(dc_cls: type[object]) -> tuple[object, ...]:
-    """入泛型或一般 @dataclass 類別 -> 安全讀取 __parameters__ 型別參數序列 -> 回傳 tuple。"""
-    try:
-        raw_p = dc_cls.__parameters__
-    except AttributeError:
-        return ()
-    return raw_p if isinstance(raw_p, tuple) else ()
-
-
-def _cfg_substitute_hint_typevars(tp: object, tv_map: Mapping[object, object]) -> object:
-    """入型別標註與 TypeVar 代換表 -> 遞迴展開參數化泛型欄位型別（零 I/O） -> 回傳具體化型別標註。"""
-    if not tv_map:
-        return tp
-    if isinstance(tp, TypeVar):
-        return tv_map.get(tp, tp)
-    orig = get_origin(tp)
-    args = get_args(tp)
-    if orig is None or not args:
-        return tp
-    if orig is Annotated:
-        sub_first = _cfg_substitute_hint_typevars(args[0], tv_map)
-        return Annotated[(sub_first, *args[1:])] if sub_first != args[0] else tp
-    new_args = tuple(_cfg_substitute_hint_typevars(a, tv_map) for a in args)
-    if new_args == args:
-        return tp
-    if orig is Union or orig is types.UnionType:
-        acc = new_args[0]
-        for nxt in new_args[1:]:
-            acc = Union[acc, nxt]
-        return acc
-    try:
-        return orig[new_args]
-    except TypeError:
-        return tp
-
-
-def _cfg_precheck_typed_host_paths(
-    hint_tp: object,
-    raw_val: object,
-    anchor: Optional[HostPath],
-    seen_containers: frozenset[int] = frozenset(),
-    depth: int = 0,
-    tv_map: Optional[Mapping[object, object]] = None,
-) -> None:
-    """入型別註記、原始 JSON 值與基準根 -> 支援自遞迴與泛型 @dataclass 遞迴攔截越界 UNC HostPath（零 I/O） -> 違規或超深拋 ValueError。"""
-    if not IS_WINDOWS or hint_tp is None or raw_val is None:
-        return
-    if depth > 128:
-        raise ValueError("Maximum nesting depth exceeded during HostPath precheck")
-    eff_tv: Mapping[object, object] = tv_map if tv_map is not None else {}
-    cur_tp = _cfg_substitute_hint_typevars(hint_tp, eff_tv) if eff_tv else hint_tp
-    if isinstance(cur_tp, TypeVar):
-        if cur_tp in eff_tv and eff_tv[cur_tp] is not cur_tp:
-            _cfg_precheck_typed_host_paths(eff_tv[cur_tp], raw_val, anchor, seen_containers, depth, eff_tv)
-            return
-        if cur_tp.__constraints__:
-            for c_tp in cur_tp.__constraints__:
-                _cfg_precheck_typed_host_paths(c_tp, raw_val, anchor, seen_containers, depth, eff_tv)
-            return
-        if cur_tp.__bound__ is not None:
-            _cfg_precheck_typed_host_paths(cur_tp.__bound__, raw_val, anchor, seen_containers, depth, eff_tv)
-        return
-    orig = get_origin(cur_tp)
-    if orig is Annotated:
-        args = get_args(cur_tp)
-        if args:
-            _cfg_precheck_typed_host_paths(args[0], raw_val, anchor, seen_containers, depth, eff_tv)
-        return
-    if cur_tp is HostPath:
-        if type(raw_val) is str:
-            _cfg_check_lexical_host_path_unc(raw_val, anchor)
-        return
-    if orig is Union or orig is types.UnionType:
-        for arg in get_args(cur_tp):
-            if arg is not type(None):
-                _cfg_precheck_typed_host_paths(arg, raw_val, anchor, seen_containers, depth, eff_tv)
-        return
-    if isinstance(raw_val, (list, tuple, Mapping)):
-        vid = id(raw_val)
-        if vid in seen_containers:
-            raise ValueError("Circular container reference detected during HostPath precheck")
-        next_seen = seen_containers | {vid}
-    else:
-        next_seen = seen_containers
-    if orig is tuple and isinstance(raw_val, (list, tuple)):
-        t_args = get_args(cur_tp)
-        if t_args and Ellipsis not in t_args:
-            for sub_v, sub_tp in zip(raw_val, t_args):
-                _cfg_precheck_typed_host_paths(sub_tp, sub_v, anchor, next_seen, depth + 1, eff_tv)
-            return
-        for sub_tp in t_args:
-            if sub_tp is not Ellipsis:
-                for sub_v in raw_val:
-                    _cfg_precheck_typed_host_paths(sub_tp, sub_v, anchor, next_seen, depth + 1, eff_tv)
-        return
-    if orig in (list, Sequence, cabc.Sequence, set, frozenset) and isinstance(raw_val, (list, tuple)):
-        for sub_tp in get_args(cur_tp):
-            if sub_tp is not Ellipsis:
-                for sub_v in raw_val:
-                    _cfg_precheck_typed_host_paths(sub_tp, sub_v, anchor, next_seen, depth + 1, eff_tv)
-        return
-    if orig in (dict, Mapping, cabc.Mapping) and isinstance(raw_val, Mapping):
-        m_args = get_args(cur_tp)
-        if len(m_args) == 2:
-            for mk, mv in raw_val.items():
-                _cfg_precheck_typed_host_paths(m_args[0], mk, anchor, next_seen, depth + 1, eff_tv)
-                _cfg_precheck_typed_host_paths(m_args[1], mv, anchor, next_seen, depth + 1, eff_tv)
-        return
-    target_tp = orig if isinstance(orig, type) else cur_tp
-    if isinstance(target_tp, type) and dataclasses.is_dataclass(target_tp) and isinstance(raw_val, Mapping):
-        try:
-            hints = resolve_dataclass_init_hints(target_tp)
-        except (YscbError, NameError, TypeError, ValueError):
-            return
-        child_tv_map: Mapping[object, object] = eff_tv
-        if isinstance(orig, type):
-            params = _cfg_extract_generic_type_params(orig)
-            g_args = get_args(cur_tp)
-            if params and g_args:
-                merged_tv = dict(eff_tv)
-                for p_var, a_val in zip(params, g_args):
-                    merged_tv[p_var] = _cfg_substitute_hint_typevars(a_val, eff_tv)
-                child_tv_map = merged_tv
-        for fld in dataclasses.fields(target_tp):
-            if fld.init and fld.name in raw_val and fld.name in hints:
-                _cfg_precheck_typed_host_paths(
-                    hints[fld.name],
-                    raw_val[fld.name],
-                    anchor,
-                    next_seen,
-                    depth + 1,
-                    child_tv_map,
-                )
-
-
 _CFG_VO_VALIDATORS: Final[Mapping[str, Callable[[str], object]]] = MappingProxyType(
     {
         "ModuleId": ModuleId,
@@ -563,929 +395,7 @@ def _cfg_extract_json_schema_defaults_bounded(
     return out
 
 
-_RxIntvSet: TypeAlias = tuple[tuple[int, int], ...]
-_RX_MAX_SYM: Final[int] = 0x10FFFF
-_RX_ALL_SYMS: Final[_RxIntvSet] = ((0, _RX_MAX_SYM),)
-_RX_ASCII_DIGIT: Final[_RxIntvSet] = ((48, 57),)
-_RX_ASCII_WORD: Final[_RxIntvSet] = ((48, 57), (65, 90), (95, 95), (97, 122))
-_RX_ASCII_SPACE: Final[_RxIntvSet] = ((9, 13), (32, 32))
-_RX_UNICODE_DIGIT_SPAN_RE: Final[re.Pattern[str]] = re.compile(r"\d+")
-_RX_UNICODE_WORD_SPAN_RE: Final[re.Pattern[str]] = re.compile(r"\w+")
-_RX_UNICODE_SPACE_SPAN_RE: Final[re.Pattern[str]] = re.compile(r"\s+")
-
-
-@dataclass(frozen=True, slots=True)
-class _RxUnicodeCategories:
-    """Unicode \\d/\\w/\\s 閉區間不可變容器(frozen/slots)，唯讀共享。"""
-    digit: _RxIntvSet
-    word: _RxIntvSet
-    space: _RxIntvSet
-
-
-class _RxUnicodeCategoryTable:
-    """Unicode 分類單例；以 _LOCK 雙重檢查護 _TABLES 單次建構。"""
-    _LOCK: ClassVar[threading.Lock] = threading.Lock()
-    _TABLES: ClassVar[Optional[_RxUnicodeCategories]] = None
-
-    @classmethod
-    def ensure_tables(cls) -> _RxUnicodeCategories:
-        """無參 classmethod -> 持 _LOCK 建非代理區 \\d/\\w/\\s 表 -> 快取回 _RxUnicodeCategories。"""
-        cached = cls._TABLES
-        if cached is not None:
-            return cached
-        with cls._LOCK:
-            if cls._TABLES is not None:
-                return cls._TABLES
-            low_s = "".join(chr(cp) for cp in range(0xD800))
-            high_s = "".join(chr(cp) for cp in range(0xE000, 0x110000))
-            uni_d = _rx_merge_intervals(
-                [(m.start(), m.end() - 1) for m in _RX_UNICODE_DIGIT_SPAN_RE.finditer(low_s)]
-                + [(0xE000 + m.start(), 0xE000 + m.end() - 1) for m in _RX_UNICODE_DIGIT_SPAN_RE.finditer(high_s)]
-            )
-            uni_w = _rx_merge_intervals(
-                [(m.start(), m.end() - 1) for m in _RX_UNICODE_WORD_SPAN_RE.finditer(low_s)]
-                + [(0xE000 + m.start(), 0xE000 + m.end() - 1) for m in _RX_UNICODE_WORD_SPAN_RE.finditer(high_s)]
-            )
-            uni_s = _rx_merge_intervals(
-                [(m.start(), m.end() - 1) for m in _RX_UNICODE_SPACE_SPAN_RE.finditer(low_s)]
-                + [(0xE000 + m.start(), 0xE000 + m.end() - 1) for m in _RX_UNICODE_SPACE_SPAN_RE.finditer(high_s)]
-            )
-            built = _RxUnicodeCategories(digit=uni_d, word=uni_w, space=uni_s)
-            cls._TABLES = built
-            return built
-
-
-def _rx_merge_intervals(raw: Sequence[tuple[int, int]]) -> _RxIntvSet:
-    """入 (lo, hi) 序列 -> 裁至 [0, 0x10FFFF] 排序合併交疊項 -> 回正規化 _RxIntvSet。"""
-    filtered = sorted((max(0, lo), min(_RX_MAX_SYM, hi)) for lo, hi in raw if lo <= hi)
-    if not filtered:
-        return ()
-    merged: list[tuple[int, int]] = [filtered[0]]
-    for lo, hi in filtered[1:]:
-        prev_lo, prev_hi = merged[-1]
-        if lo <= prev_hi + 1:
-            merged[-1] = (prev_lo, max(prev_hi, hi))
-        else:
-            merged.append((lo, hi))
-    return tuple(merged)
-
-
-def _rx_union(a: _RxIntvSet, b: _RxIntvSet) -> _RxIntvSet:
-    """入 a, b: _RxIntvSet -> 空集短路，否則串接呼叫 _rx_merge_intervals -> 回聯集 _RxIntvSet。"""
-    if not a:
-        return b
-    if not b:
-        return a
-    return _rx_merge_intervals((*a, *b))
-
-
-def _rx_complement(a: _RxIntvSet) -> _RxIntvSet:
-    """入有序 _RxIntvSet -> 線性算 [0, 0x10FFFF] 補集 -> 回補集 _RxIntvSet(空集回全域)。"""
-    if not a:
-        return _RX_ALL_SYMS
-    out: list[tuple[int, int]] = []
-    cur = 0
-    for lo, hi in a:
-        if cur < lo:
-            out.append((cur, lo - 1))
-        cur = hi + 1
-    if cur <= _RX_MAX_SYM:
-        out.append((cur, _RX_MAX_SYM))
-    return tuple(out)
-
-
-def _rx_intersects(a: _RxIntvSet, b: _RxIntvSet) -> bool:
-    """入 a, b: _RxIntvSet -> 雙指標線性檢查區間交疊 -> 共享字碼回 True，否則回 False。"""
-    i = 0
-    j = 0
-    na = len(a)
-    nb = len(b)
-    while i < na and j < nb:
-        lo_a, hi_a = a[i]
-        lo_b, hi_b = b[j]
-        if max(lo_a, lo_b) <= min(hi_a, hi_b):
-            return True
-        if hi_a < hi_b:
-            i += 1
-        else:
-            j += 1
-    return False
-
-
-class _RxUnicodeCaseIndex:
-    """Unicode 大小寫等價單例；以 _LOCK 護字碼與 MappingProxyType。"""
-    _LOCK: ClassVar[threading.Lock] = threading.Lock()
-    _CASED_CPS: ClassVar[Optional[tuple[int, ...]]] = None
-    _EQUIV_MAP: ClassVar[Optional[Mapping[int, tuple[int, ...]]]] = None
-
-    @classmethod
-    def ensure_table(cls) -> tuple[tuple[int, ...], Mapping[int, tuple[int, ...]]]:
-        """無參 classmethod -> 持 _LOCK 建 Unicode 大小寫等價類並凍結 -> 回 (cps, eq_map)。"""
-        cps = cls._CASED_CPS
-        eq_map = cls._EQUIV_MAP
-        if cps is not None and eq_map is not None:
-            return (cps, eq_map)
-        with cls._LOCK:
-            if cls._CASED_CPS is not None and cls._EQUIV_MAP is not None:
-                return (cls._CASED_CPS, cls._EQUIV_MAP)
-            buckets_by_key: dict[str, list[int]] = {}
-            for cp in range(0x110000):
-                if 0xD800 <= cp <= 0xDFFF:
-                    continue
-                ch = chr(cp)
-                cf = ch.casefold()
-                lo = ch.lower()
-                up = ch.upper()
-                if cf == ch and lo == ch and up == ch:
-                    continue
-                buckets_by_key.setdefault(cf, []).append(cp)
-                if len(lo) == 1 and lo != cf:
-                    buckets_by_key.setdefault(lo.casefold(), []).append(cp)
-                if len(up) == 1 and up.casefold() != cf:
-                    buckets_by_key.setdefault(up.casefold(), []).append(cp)
-            adj: dict[int, set[int]] = {}
-            for members in buckets_by_key.values():
-                if len(members) < 2:
-                    for single_cp in members:
-                        ch_s = chr(single_cp)
-                        cands = {single_cp}
-                        for c_v in (ch_s.lower(), ch_s.upper(), ch_s.title(), ch_s.casefold()):
-                            if len(c_v) == 1:
-                                cands.add(ord(c_v))
-                        if len(cands) > 1:
-                            for x_cp in cands:
-                                adj.setdefault(x_cp, set()).update(cands)
-                    continue
-                uniq = set(members)
-                for m_cp in uniq:
-                    adj.setdefault(m_cp, set()).update(uniq)
-            built_map: dict[int, tuple[int, ...]] = {}
-            for root_cp in sorted(adj):
-                if root_cp in built_map:
-                    continue
-                comp: set[int] = set()
-                stack = [root_cp]
-                while stack:
-                    cur = stack.pop()
-                    if cur in comp:
-                        continue
-                    comp.add(cur)
-                    stack.extend(adj.get(cur, ()))
-                tup = tuple(sorted(comp))
-                if len(tup) > 1:
-                    for member_cp in tup:
-                        built_map[member_cp] = tup
-            sorted_cps = tuple(sorted(built_map))
-            frozen_map = MappingProxyType(built_map)
-            cls._CASED_CPS = sorted_cps
-            cls._EQUIV_MAP = frozen_map
-            return (sorted_cps, frozen_map)
-
-
-def _rx_casefold_intervals(intvs: _RxIntvSet, *, ascii_only: bool = False) -> _RxIntvSet:
-    """入 intvs, ascii_only -> 展開 ASCII 或二分查表合併等價字碼 -> 回封閉 _RxIntvSet。"""
-    if not intvs:
-        return ()
-    raw: list[tuple[int, int]] = list(intvs)
-    if ascii_only:
-        for lo, hi in intvs:
-            ov_up_lo = max(lo, 0x41)
-            ov_up_hi = min(hi, 0x5A)
-            if ov_up_lo <= ov_up_hi:
-                raw.append((ov_up_lo + 32, ov_up_hi + 32))
-            ov_lo_lo = max(lo, 0x61)
-            ov_lo_hi = min(hi, 0x7A)
-            if ov_lo_lo <= ov_lo_hi:
-                raw.append((ov_lo_lo - 32, ov_lo_hi - 32))
-        return _rx_merge_intervals(raw)
-    cased_cps, eq_map = _RxUnicodeCaseIndex.ensure_table()
-    for lo, hi in intvs:
-        if lo > 0x10FFFF:
-            continue
-        clamp_hi = min(hi, 0x10FFFF)
-        start_i = bisect.bisect_left(cased_cps, lo)
-        end_i = bisect.bisect_right(cased_cps, clamp_hi)
-        for idx in range(start_i, end_i):
-            for v_cp in eq_map[cased_cps[idx]]:
-                raw.append((v_cp, v_cp))
-    return _rx_merge_intervals(raw)
-
-
-class _RxUnsafeError(Exception):
-    """_RxAnalyzer 偵測 ReDoS、禁用語法或正則異常之內部例外。"""
-    pass
-
-
-@dataclass(frozen=True, slots=True)
-class _RxFlags:
-    """正則 ignore_case/dotall/ascii_only/multiline 不可變旗標(frozen/slots)。"""
-    ignore_case: bool = False
-    dotall: bool = False
-    ascii_only: bool = False
-    multiline: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class _RxBraceBounds:
-    """{m,n} 量詞 min_rep/max_rep/next_idx 不可變結構(frozen/slots)。"""
-    min_rep: int
-    max_rep: Optional[int]
-    next_idx: int
-
-
-@dataclass(frozen=True, slots=True)
-class _RxNode:
-    """正則子樹可空性、字元集與歧義步數不可變節點(frozen/slots)。"""
-    nullable: bool
-    first_set: _RxIntvSet
-    all_chars_set: _RxIntvSet
-    tail_var_set: _RxIntvSet
-    has_var_quant: bool
-    has_any_quant: bool
-    has_alt: bool
-    has_lookaround: bool = False
-    alt_branches: tuple[_RxNode, ...] = ()
-    seq_items: tuple[_RxNode, ...] = ()
-    ambig_tail_set: _RxIntvSet = ()
-    ambig_chain_steps: int = 0
-    has_unbounded_quant: bool = False
-    can_scan_and_fail: bool = False
-    anchored_start: bool = False
-    is_start_anchor: bool = False
-    is_fallible_assertion: bool = False
-
-
-def _rx_parse_brace_bounds(pattern: str, brace_idx: int) -> Optional[_RxBraceBounds]:
-    """入 pattern, brace_idx -> 解析 ASCII {m,n} 驗 max>=min -> 回 _RxBraceBounds 或 None。"""
-    n = len(pattern)
-    if brace_idx >= n or pattern[brace_idx] != "{":
-        return None
-    end_q = pattern.find("}", brace_idx + 1)
-    if end_q == -1:
-        return None
-    spec = pattern[brace_idx + 1 : end_q]
-    if not spec or spec == ",":
-        return None
-    if "," not in spec:
-        if not spec.isascii() or not spec.isdigit():
-            return None
-        exact = int(spec)
-        return _RxBraceBounds(exact, exact, end_q + 1)
-    low_s, high_s = spec.split(",", 1)
-    if (low_s and (not low_s.isascii() or not low_s.isdigit())) or (high_s and (not high_s.isascii() or not high_s.isdigit())):
-        return None
-    low_v = int(low_s) if low_s else 0
-    high_v = int(high_s) if high_s else None
-    if high_v is not None and high_v < low_v:
-        return None
-    return _RxBraceBounds(low_v, high_v, end_q + 1)
-
-
-def _rx_apply_flag_str(cur: _RxFlags, add_s: str, sub_s: str) -> _RxFlags:
-    """入 cur: _RxFlags, add_s, sub_s -> 套用 i/s/a/u/m 拒 x/L -> 回 _RxFlags 或拋 _RxUnsafeError。"""
-    if "x" in add_s or "L" in add_s:
-        raise _RxUnsafeError("Unsupported verbose or locale flag")
-    ic = cur.ignore_case
-    da = cur.dotall
-    ao = cur.ascii_only
-    ml = cur.multiline
-    for ch in add_s:
-        if ch == "i":
-            ic = True
-        elif ch == "s":
-            da = True
-        elif ch == "a":
-            ao = True
-        elif ch == "u":
-            ao = False
-        elif ch == "m":
-            ml = True
-    for ch in sub_s:
-        if ch == "i":
-            ic = False
-        elif ch == "s":
-            da = False
-        elif ch == "m":
-            ml = False
-    return _RxFlags(ignore_case=ic, dotall=da, ascii_only=ao, multiline=ml)
-
-
-def _rx_make_char_node(intvs: _RxIntvSet) -> _RxNode:
-    """入 intvs: _RxIntvSet -> 建不可空單字元節點 -> 回 first_set=all_chars_set 之 _RxNode。"""
-    return _RxNode(
-        nullable=False,
-        first_set=intvs,
-        all_chars_set=intvs,
-        tail_var_set=(),
-        has_var_quant=False,
-        has_any_quant=False,
-        has_alt=False,
-    )
-
-
-def _rx_make_empty_node(
-    *,
-    has_lookaround: bool = False,
-    anchored_start: bool = False,
-    is_start_anchor: bool = False,
-    is_fallible_assertion: bool = False,
-) -> _RxNode:
-    """入環視、起點錨定與可失敗斷言旗標 -> 建可空且空字元集之錨點節點 -> 回不可變 _RxNode。"""
-    return _RxNode(
-        nullable=True,
-        first_set=(),
-        all_chars_set=(),
-        tail_var_set=(),
-        has_var_quant=False,
-        has_any_quant=False,
-        has_alt=False,
-        has_lookaround=has_lookaround,
-        anchored_start=anchored_start,
-        is_start_anchor=is_start_anchor,
-        is_fallible_assertion=is_fallible_assertion or has_lookaround,
-    )
-
-
-# Why: 靜態攔截可空重複群組、無定界巢狀量詞與重疊分支前綴，防惡意 Schema 正則引發 ReDoS。
-def _rx_validate_repeated_unit(inner: _RxNode) -> None:
-    """入 inner: _RxNode -> 驗不可空、無環視、定界與分支互斥 -> 回 None 或拋 _RxUnsafeError。"""
-    if inner.has_lookaround:
-        raise _RxUnsafeError("Lookaround inside repeated group")
-    if inner.nullable:
-        raise _RxUnsafeError("Nullable repeated group")
-    if inner.has_alt and inner.has_var_quant:
-        raise _RxUnsafeError("Repeated group mixes alternation and variable quantifier")
-    if inner.has_var_quant:
-        if _rx_intersects(inner.tail_var_set, inner.first_set):
-            raise _RxUnsafeError("Repeated group tail overlaps own first set")
-        items = inner.seq_items
-        if len(items) < 2:
-            raise _RxUnsafeError("Nested quantifier without delimiter")
-        lead = items[0]
-        lead_ok = False
-        if not lead.nullable and not lead.has_any_quant and not lead.has_alt and lead.first_set:
-            rest_chars: _RxIntvSet = ()
-            for sub_it in items[1:]:
-                rest_chars = _rx_union(rest_chars, sub_it.all_chars_set)
-            if not _rx_intersects(lead.first_set, rest_chars):
-                lead_ok = True
-        trail = items[-1]
-        trail_ok = False
-        if not trail.nullable and not trail.has_any_quant and not trail.has_alt and trail.all_chars_set:
-            prec_chars: _RxIntvSet = ()
-            for sub_it in items[:-1]:
-                prec_chars = _rx_union(prec_chars, sub_it.all_chars_set)
-            if not _rx_intersects(trail.all_chars_set, prec_chars):
-                trail_ok = True
-        if not (lead_ok or trail_ok):
-            raise _RxUnsafeError("Repeated quantified group lacks disjoint delimiter")
-    if inner.has_alt:
-        branches = inner.alt_branches
-        if len(branches) < 2:
-            raise _RxUnsafeError("Nested alternation inside repeated wrapper")
-        seen_first: _RxIntvSet = ()
-        for br in branches:
-            if br.nullable or br.has_alt or br.has_var_quant or not br.first_set:
-                raise _RxUnsafeError("Non-deterministic branch inside repeated alternation")
-            if _rx_intersects(seen_first, br.first_set):
-                raise _RxUnsafeError("Overlapping branch prefixes inside repeated alternation")
-            seen_first = _rx_union(seen_first, br.first_set)
-
-
-def _rx_apply_quantifier(atom: _RxNode, min_r: int, max_r: Optional[int]) -> _RxNode:
-    """入 atom, min_r, max_r -> 驗重複安全、拒量化環視並算尾集 -> 回 _RxNode 或拋 _RxUnsafeError。"""
-    is_multi = max_r is None or max_r > 1
-    if is_multi:
-        _rx_validate_repeated_unit(atom)
-    if max_r == 0:
-        return _rx_make_empty_node()
-    is_var = max_r is None or min_r != max_r
-    nullable = min_r == 0 or atom.nullable
-    tail_v = atom.all_chars_set if is_var else atom.tail_var_set
-    ambig_t = atom.all_chars_set if is_var else atom.ambig_tail_set
-    if atom.has_lookaround and (min_r != 1 or max_r != 1):
-        raise _RxUnsafeError("Quantified lookaround group")
-    return _RxNode(
-        nullable=nullable,
-        first_set=atom.first_set,
-        all_chars_set=atom.all_chars_set,
-        tail_var_set=tail_v,
-        has_var_quant=is_var or atom.has_var_quant,
-        has_any_quant=True,
-        has_alt=atom.has_alt,
-        has_lookaround=atom.has_lookaround,
-        ambig_tail_set=ambig_t,
-        ambig_chain_steps=atom.ambig_chain_steps,
-        has_unbounded_quant=(max_r is None) or atom.has_unbounded_quant,
-        can_scan_and_fail=atom.can_scan_and_fail,
-        anchored_start=(min_r >= 1 and atom.anchored_start),
-        is_start_anchor=(min_r >= 1 and atom.is_start_anchor),
-        is_fallible_assertion=(min_r >= 1 and atom.is_fallible_assertion),
-    )
-
-
-class _RxAnalyzer:
-    """單次掃描遞迴下降正則分析器，以 _pos 判 ReDoS；單執行緒單次用。"""
-    def __init__(self, pattern: str) -> None:
-        """入 pattern: str -> 設 _pat、_n 與 _pos=0 且無 I/O -> 完成初始化並回 None。"""
-        self._pat = pattern
-        self._n = len(pattern)
-        self._pos = 0
-
-    @staticmethod
-    def _category_set(esc_ch: str, flags: _RxFlags) -> _RxIntvSet:
-        """入 esc_ch, flags: _RxFlags -> 查 ASCII/Unicode 表處理折疊補集 -> 回 _RxIntvSet。"""
-        if flags.ascii_only:
-            if esc_ch in ("d", "D"):
-                return _rx_complement(_RX_ASCII_DIGIT) if esc_ch == "D" else _RX_ASCII_DIGIT
-            if esc_ch in ("w", "W"):
-                base_a = _rx_casefold_intervals(_RX_ASCII_WORD, ascii_only=True) if flags.ignore_case else _RX_ASCII_WORD
-                return _rx_complement(base_a) if esc_ch == "W" else base_a
-            return _rx_complement(_RX_ASCII_SPACE) if esc_ch == "S" else _RX_ASCII_SPACE
-        cats = _RxUnicodeCategoryTable.ensure_tables()
-        if esc_ch in ("d", "D"):
-            return _rx_complement(cats.digit) if esc_ch == "D" else cats.digit
-        if esc_ch in ("w", "W"):
-            base_w = _rx_casefold_intervals(cats.word, ascii_only=False) if flags.ignore_case else cats.word
-            return _rx_complement(base_w) if esc_ch == "W" else base_w
-        return _rx_complement(cats.space) if esc_ch == "S" else cats.space
-
-    def _read_escaped_codepoint(self, *, in_char_class: bool) -> Optional[int]:
-        """於 '\\' 後依 in_char_class 推進 _pos -> 解析跳脫字碼 -> 回 int 或拋 _RxUnsafeError。"""
-        if self._pos >= self._n:
-            raise _RxUnsafeError("Trailing backslash")
-        ch = self._pat[self._pos]
-        self._pos += 1
-        simple_map = {"t": 9, "n": 10, "v": 11, "f": 12, "r": 13, "a": 7}
-        if ch in simple_map:
-            return simple_map[ch]
-        if ch == "b" and in_char_class:
-            return 8
-        if ch == "x" and self._pos + 2 <= self._n:
-            hx = self._pat[self._pos : self._pos + 2]
-            if all(c in "0123456789abcdefABCDEF" for c in hx):
-                self._pos += 2
-                return int(hx, 16)
-        if ch == "u" and self._pos + 4 <= self._n:
-            hx4 = self._pat[self._pos : self._pos + 4]
-            if all(c in "0123456789abcdefABCDEF" for c in hx4):
-                self._pos += 4
-                return int(hx4, 16)
-        if ch == "U" and self._pos + 8 <= self._n:
-            hx8 = self._pat[self._pos : self._pos + 8]
-            if all(c in "0123456789abcdefABCDEF" for c in hx8):
-                cp8 = int(hx8, 16)
-                if cp8 > 0x10FFFF:
-                    raise _RxUnsafeError("Invalid code point")
-                self._pos += 8
-                return cp8
-        if ch == "N":
-            raise _RxUnsafeError("Named unicode escape fail-closed")
-        if ch in "01234567":
-            oct_digits = ch
-            for _ in range(2):
-                if self._pos < self._n and self._pat[self._pos] in "01234567":
-                    oct_digits += self._pat[self._pos]
-                    self._pos += 1
-                else:
-                    break
-            if not in_char_class and ch != "0" and len(oct_digits) < 3:
-                raise _RxUnsafeError("Backreference forbidden")
-            return int(oct_digits, 8)
-        if not in_char_class and ch in "89":
-            raise _RxUnsafeError("Backreference forbidden")
-        if ch.isascii() and ch.isalpha():
-            raise _RxUnsafeError("Unsupported alpha escape")
-        return ord(ch)
-
-    def _parse_char_class(self, flags: _RxFlags) -> _RxIntvSet:
-        """於 '[' 後入 flags 解析字元集 -> 合併區間處理折疊與 '^' -> 回 _RxIntvSet 或拋錯。"""
-        negated = False
-        if self._pos < self._n and self._pat[self._pos] == "^":
-            negated = True
-            self._pos += 1
-        raw_intvs: list[tuple[int, int]] = []
-        first_item = True
-        while self._pos < self._n:
-            ch = self._pat[self._pos]
-            if ch == "]" and not first_item:
-                self._pos += 1
-                pos_set = _rx_merge_intervals(raw_intvs)
-                if flags.ignore_case:
-                    pos_set = _rx_casefold_intervals(pos_set, ascii_only=flags.ascii_only)
-                return _rx_complement(pos_set) if negated else pos_set
-            first_item = False
-            start_cp: Optional[int] = None
-            if ch == "\\":
-                self._pos += 1
-                if self._pos < self._n and self._pat[self._pos] in ("d", "D", "w", "W", "s", "S"):
-                    cat_c = self._pat[self._pos]
-                    self._pos += 1
-                    raw_intvs.extend(self._category_set(cat_c, flags))
-                    continue
-                start_cp = self._read_escaped_codepoint(in_char_class=True)
-            else:
-                self._pos += 1
-                start_cp = ord(ch)
-            if start_cp is None:
-                continue
-            if self._pos + 1 < self._n and self._pat[self._pos] == "-" and self._pat[self._pos + 1] != "]":
-                self._pos += 1
-                if self._pat[self._pos] == "\\":
-                    self._pos += 1
-                    if self._pos < self._n and self._pat[self._pos] in ("d", "D", "w", "W", "s", "S"):
-                        raise _RxUnsafeError("Category in character range")
-                    end_cp = self._read_escaped_codepoint(in_char_class=True)
-                else:
-                    end_cp = ord(self._pat[self._pos])
-                    self._pos += 1
-                if end_cp is None or end_cp < start_cp:
-                    raise _RxUnsafeError("Invalid range")
-                raw_intvs.append((start_cp, end_cp))
-            else:
-                raw_intvs.append((start_cp, start_cp))
-        raise _RxUnsafeError("Unclosed character class")
-
-    def _parse_group(self, flags: _RxFlags) -> tuple[_RxNode, _RxFlags]:
-        """於 '(' 後入 flags 解析群組 -> 處理非捕獲/命名/環視拒條件群組 -> 回 (_RxNode, _RxFlags) 或拋錯。"""
-        if self._pos < self._n and self._pat[self._pos] == "?":
-            self._pos += 1
-            if self._pos >= self._n:
-                raise _RxUnsafeError("Malformed group")
-            nxt = self._pat[self._pos]
-            if nxt == "#":
-                end_c = self._pat.find(")", self._pos + 1)
-                if end_c == -1:
-                    raise _RxUnsafeError("Unclosed comment")
-                self._pos = end_c + 1
-                return (_rx_make_empty_node(), flags)
-            if nxt == ":":
-                self._pos += 1
-                inner = self.parse_expr(flags, stop_at_paren=True)
-                return (inner, flags)
-            if nxt == ">":
-                self._pos += 1
-                inner_at = self.parse_expr(flags, stop_at_paren=True)
-                return (inner_at, flags)
-            if nxt == "P":
-                self._pos += 1
-                if self._pos < self._n and self._pat[self._pos] == "<":
-                    end_nm = self._pat.find(">", self._pos + 1)
-                    if end_nm == -1:
-                        raise _RxUnsafeError("Malformed named group")
-                    self._pos = end_nm + 1
-                    inner_nm = self.parse_expr(flags, stop_at_paren=True)
-                    return (inner_nm, flags)
-                raise _RxUnsafeError("Named backreference forbidden")
-            if nxt == "(":
-                raise _RxUnsafeError("Conditional regex group forbidden")
-            if nxt in ("=", "!"):
-                self._pos += 1
-                la = self.parse_expr(flags, stop_at_paren=True)
-                if la.has_any_quant or la.has_alt or la.has_lookaround:
-                    raise _RxUnsafeError("Quantified or nested lookaround forbidden")
-                return (_rx_make_empty_node(has_lookaround=True), flags)
-            if nxt == "<" and self._pos + 1 < self._n and self._pat[self._pos + 1] in ("=", "!"):
-                self._pos += 2
-                lb = self.parse_expr(flags, stop_at_paren=True)
-                if lb.has_any_quant or lb.has_alt or lb.has_lookaround:
-                    raise _RxUnsafeError("Quantified or nested lookbehind forbidden")
-                return (_rx_make_empty_node(has_lookaround=True), flags)
-            add_f = ""
-            sub_f = ""
-            in_sub = False
-            while self._pos < self._n and self._pat[self._pos] not in (":", ")"):
-                fc = self._pat[self._pos]
-                self._pos += 1
-                if fc == "-":
-                    in_sub = True
-                elif fc in "aiLmsux":
-                    if in_sub:
-                        sub_f += fc
-                    else:
-                        add_f += fc
-                else:
-                    raise _RxUnsafeError("Unknown inline flag")
-            if self._pos >= self._n:
-                raise _RxUnsafeError("Unclosed inline flag")
-            sep_c = self._pat[self._pos]
-            self._pos += 1
-            scoped_flags = _rx_apply_flag_str(flags, add_f, sub_f)
-            if sep_c == ")":
-                if sub_f:
-                    raise _RxUnsafeError("Invalid global inline flag negation")
-                return (_rx_make_empty_node(), scoped_flags)
-            inner_sc = self.parse_expr(scoped_flags, stop_at_paren=True)
-            return (inner_sc, flags)
-        inner_cap = self.parse_expr(flags, stop_at_paren=True)
-        return (inner_cap, flags)
-
-    def _parse_sequence(
-        self,
-        flags: _RxFlags,
-        *,
-        stop_at_paren: bool,
-        implicit_unanchored_prefix: bool = False,
-    ) -> tuple[_RxNode, _RxFlags]:
-        """入 flags, stop_at_paren 與未錨定旗標 -> 解析串接項攔未錨定無界量詞與尾集交疊 -> 回 (_RxNode, _RxFlags) 或拋錯。"""
-        items: list[_RxNode] = []
-        cur_flags = flags
-        while self._pos < self._n:
-            ch = self._pat[self._pos]
-            if ch == "|" or (stop_at_paren and ch == ")"):
-                break
-            if ch in ("*", "+", "?"):
-                raise _RxUnsafeError("Dangling quantifier")
-            if ch == "(":
-                self._pos += 1
-                atom, cur_flags = self._parse_group(cur_flags)
-            elif ch == "[":
-                self._pos += 1
-                atom = _rx_make_char_node(self._parse_char_class(cur_flags))
-            elif ch == ".":
-                self._pos += 1
-                dot_set = _RX_ALL_SYMS if cur_flags.dotall else _rx_complement(((10, 10),))
-                atom = _rx_make_char_node(dot_set)
-            elif ch == "^":
-                self._pos += 1
-                is_str_start = not cur_flags.multiline
-                atom = _rx_make_empty_node(
-                    anchored_start=is_str_start,
-                    is_start_anchor=is_str_start,
-                    is_fallible_assertion=True,
-                )
-            elif ch == "$":
-                self._pos += 1
-                atom = _rx_make_empty_node(is_fallible_assertion=True)
-            elif ch == "\\":
-                self._pos += 1
-                if self._pos >= self._n:
-                    raise _RxUnsafeError("Trailing escape")
-                esc_c = self._pat[self._pos]
-                if esc_c == "A":
-                    self._pos += 1
-                    atom = _rx_make_empty_node(
-                        anchored_start=True,
-                        is_start_anchor=True,
-                        is_fallible_assertion=True,
-                    )
-                elif esc_c in ("Z", "b", "B"):
-                    self._pos += 1
-                    atom = _rx_make_empty_node(is_fallible_assertion=True)
-                elif esc_c in ("d", "D", "w", "W", "s", "S"):
-                    self._pos += 1
-                    atom = _rx_make_char_node(self._category_set(esc_c, cur_flags))
-                else:
-                    cp_e = self._read_escaped_codepoint(in_char_class=False)
-                    intv_e: _RxIntvSet = ((cp_e, cp_e),) if cp_e is not None else ()
-                    if cur_flags.ignore_case and intv_e:
-                        intv_e = _rx_casefold_intervals(intv_e, ascii_only=cur_flags.ascii_only)
-                    atom = _rx_make_char_node(intv_e)
-            else:
-                self._pos += 1
-                cp_lit = ord(ch)
-                intv_l: _RxIntvSet = ((cp_lit, cp_lit),)
-                if cur_flags.ignore_case:
-                    intv_l = _rx_casefold_intervals(intv_l, ascii_only=cur_flags.ascii_only)
-                atom = _rx_make_char_node(intv_l)
-
-            if self._pos < self._n:
-                q_ch = self._pat[self._pos]
-                q_bounds: Optional[tuple[int, Optional[int]]] = None
-                if q_ch == "*":
-                    self._pos += 1
-                    q_bounds = (0, None)
-                elif q_ch == "+":
-                    self._pos += 1
-                    q_bounds = (1, None)
-                elif q_ch == "?":
-                    self._pos += 1
-                    q_bounds = (0, 1)
-                elif q_ch == "{":
-                    parsed_b = _rx_parse_brace_bounds(self._pat, self._pos)
-                    if parsed_b is not None:
-                        self._pos = parsed_b.next_idx
-                        q_bounds = (parsed_b.min_rep, parsed_b.max_rep)
-                if q_bounds is not None:
-                    if self._pos < self._n and self._pat[self._pos] in ("?", "+"):
-                        self._pos += 1
-                    if self._pos < self._n and self._pat[self._pos] in ("*", "+", "?", "{"):
-                        if self._pat[self._pos] != "{" or _rx_parse_brace_bounds(self._pat, self._pos) is not None:
-                            raise _RxUnsafeError("Chained quantifier")
-                    atom = _rx_apply_quantifier(atom, q_bounds[0], q_bounds[1])
-            items.append(atom)
-
-        seq_anchored_start = False
-        for raw_it in items:
-            if raw_it.anchored_start or raw_it.is_start_anchor:
-                seq_anchored_start = True
-                break
-            if raw_it.nullable and not raw_it.first_set and not raw_it.has_any_quant and not raw_it.has_alt:
-                continue
-            break
-
-        seq_can_scan_and_fail = any(it.can_scan_and_fail for it in items)
-        if not seq_can_scan_and_fail:
-            suffix_fallible = False
-            for rev_it in reversed(items):
-                if rev_it.has_unbounded_quant and suffix_fallible:
-                    seq_can_scan_and_fail = True
-                    break
-                if not rev_it.nullable or rev_it.is_fallible_assertion:
-                    suffix_fallible = True
-
-        has_la = any(it.has_lookaround for it in items)
-        has_fallible_assert = any(it.is_fallible_assertion for it in items)
-        non_empty_items = [
-            it for it in items if not (it.nullable and not it.first_set and not it.has_any_quant and not it.has_alt)
-        ]
-        if not non_empty_items:
-            return (
-                _rx_make_empty_node(
-                    has_lookaround=has_la,
-                    anchored_start=seq_anchored_start,
-                    is_fallible_assertion=has_fallible_assert,
-                ),
-                cur_flags,
-            )
-
-        # Why: re.search 未錨定匹配等價於隱式前綴 [\s\S]*，無界量詞後方若接續可失敗後綴或斷言將引發 O(N^2) 二次方掃描回溯。
-        unanchored_prefix_active = implicit_unanchored_prefix and not seq_anchored_start
-        if unanchored_prefix_active and seq_can_scan_and_fail:
-            raise _RxUnsafeError("Unanchored unbounded quantifier with fallible suffix under search")
-
-        if len(non_empty_items) == 1 and not unanchored_prefix_active:
-            only_it = non_empty_items[0]
-            if (
-                (has_la and not only_it.has_lookaround)
-                or (seq_anchored_start and not only_it.anchored_start)
-                or (seq_can_scan_and_fail and not only_it.can_scan_and_fail)
-                or (has_fallible_assert and not only_it.is_fallible_assertion)
-            ):
-                only_it = replace(
-                    only_it,
-                    has_lookaround=(has_la or only_it.has_lookaround),
-                    can_scan_and_fail=(seq_can_scan_and_fail or only_it.can_scan_and_fail),
-                    anchored_start=(seq_anchored_start or only_it.anchored_start),
-                    is_fallible_assertion=(has_fallible_assert or only_it.is_fallible_assertion),
-                )
-            return (only_it, cur_flags)
-
-        active_tail_var: _RxIntvSet = ()
-        active_ambig_tail: _RxIntvSet = _RX_ALL_SYMS if unanchored_prefix_active else ()
-        ambig_steps = 0
-        seq_nullable = True
-        seq_first: _RxIntvSet = ()
-        seq_all: _RxIntvSet = ()
-        seq_has_var = False
-        seq_has_unbounded = False
-        seq_has_any = False
-        seq_has_alt = False
-
-        for it in non_empty_items:
-            if active_tail_var and it.has_var_quant and _rx_intersects(active_tail_var, it.first_set):
-                raise _RxUnsafeError("Adjacent overlapping quantified subexpressions")
-            ambig_steps += it.ambig_chain_steps
-            if active_ambig_tail and it.ambig_tail_set and _rx_intersects(active_ambig_tail, it.first_set):
-                ambig_steps += 1
-            if ambig_steps >= 3:
-                raise _RxUnsafeError("Chained overlapping ambiguous subexpressions")
-            if seq_nullable:
-                seq_first = _rx_union(seq_first, it.first_set)
-            if not it.nullable:
-                seq_nullable = False
-            seq_all = _rx_union(seq_all, it.all_chars_set)
-            seq_has_var = seq_has_var or it.has_var_quant
-            seq_has_unbounded = seq_has_unbounded or it.has_unbounded_quant
-            seq_has_any = seq_has_any or it.has_any_quant
-            seq_has_alt = seq_has_alt or it.has_alt
-
-            if it.nullable:
-                active_tail_var = _rx_union(active_tail_var, it.tail_var_set)
-            elif it.has_var_quant:
-                active_tail_var = it.tail_var_set if it.tail_var_set else ()
-            else:
-                if active_tail_var and _rx_intersects(active_tail_var, it.all_chars_set):
-                    active_tail_var = _rx_union(active_tail_var, it.tail_var_set)
-                else:
-                    active_tail_var = it.tail_var_set
-
-            if it.nullable:
-                active_ambig_tail = _rx_union(active_ambig_tail, it.ambig_tail_set)
-            elif it.ambig_tail_set:
-                active_ambig_tail = it.ambig_tail_set
-            else:
-                if active_ambig_tail and _rx_intersects(active_ambig_tail, it.all_chars_set):
-                    active_ambig_tail = _rx_union(active_ambig_tail, it.ambig_tail_set)
-                else:
-                    active_ambig_tail = ()
-
-        return (
-            _RxNode(
-                nullable=seq_nullable,
-                first_set=seq_first,
-                all_chars_set=seq_all,
-                tail_var_set=active_tail_var,
-                has_var_quant=seq_has_var,
-                has_any_quant=seq_has_any,
-                has_alt=seq_has_alt,
-                has_lookaround=has_la,
-                seq_items=tuple(non_empty_items),
-                ambig_tail_set=active_ambig_tail,
-                ambig_chain_steps=ambig_steps,
-                has_unbounded_quant=seq_has_unbounded,
-                can_scan_and_fail=seq_can_scan_and_fail,
-                anchored_start=seq_anchored_start,
-                is_fallible_assertion=has_fallible_assert,
-            ),
-            cur_flags,
-        )
-
-    def parse_expr(
-        self,
-        flags: _RxFlags,
-        *,
-        stop_at_paren: bool,
-        implicit_unanchored_prefix: bool = False,
-    ) -> _RxNode:
-        """入 flags, stop_at_paren 與未錨定旗標 -> 解析 '|' 分支驗括號聯集首尾集 -> 回 _RxNode 或拋錯。"""
-        branches: list[_RxNode] = []
-        cur_flags = flags
-        while True:
-            seq_node, cur_flags = self._parse_sequence(
-                cur_flags,
-                stop_at_paren=stop_at_paren,
-                implicit_unanchored_prefix=implicit_unanchored_prefix,
-            )
-            branches.append(seq_node)
-            if self._pos < self._n and self._pat[self._pos] == "|":
-                self._pos += 1
-                continue
-            break
-        if stop_at_paren:
-            if self._pos >= self._n or self._pat[self._pos] != ")":
-                raise _RxUnsafeError("Unclosed group")
-            self._pos += 1
-        elif self._pos < self._n:
-            raise _RxUnsafeError("Unexpected closing parenthesis")
-        if len(branches) == 1:
-            return branches[0]
-        alt_null = any(b.nullable for b in branches)
-        alt_first: _RxIntvSet = ()
-        alt_all: _RxIntvSet = ()
-        alt_tail: _RxIntvSet = ()
-        alt_ambig_sub: _RxIntvSet = ()
-        first_overlap = False
-        for b in branches:
-            if _rx_intersects(alt_first, b.first_set):
-                first_overlap = True
-            alt_first = _rx_union(alt_first, b.first_set)
-            alt_all = _rx_union(alt_all, b.all_chars_set)
-            alt_tail = _rx_union(alt_tail, b.tail_var_set)
-            alt_ambig_sub = _rx_union(alt_ambig_sub, b.ambig_tail_set)
-        is_optional_alt = alt_null and bool(alt_all)
-        eff_tail_var = _rx_union(alt_tail, alt_all) if is_optional_alt else alt_tail
-        eff_ambig_tail = alt_all if (first_overlap or is_optional_alt) else alt_ambig_sub
-        max_branch_steps = max((b.ambig_chain_steps for b in branches), default=0)
-        return _RxNode(
-            nullable=alt_null,
-            first_set=alt_first,
-            all_chars_set=alt_all,
-            tail_var_set=eff_tail_var,
-            has_var_quant=is_optional_alt or any(b.has_var_quant for b in branches),
-            has_any_quant=any(b.has_any_quant for b in branches),
-            has_alt=True,
-            has_lookaround=any(b.has_lookaround for b in branches),
-            alt_branches=tuple(branches),
-            ambig_tail_set=eff_ambig_tail,
-            ambig_chain_steps=max_branch_steps,
-            has_unbounded_quant=any(b.has_unbounded_quant for b in branches),
-            can_scan_and_fail=any(b.can_scan_and_fail for b in branches),
-            anchored_start=all(b.anchored_start for b in branches),
-            is_fallible_assertion=any(b.is_fallible_assertion for b in branches),
-        )
-
-
-def has_regex_redos_risk(pattern: str, *, unanchored_search: bool = False) -> bool:
-    """入 pattern 與 unanchored_search -> 驗型別拒>512 並以 _RxAnalyzer 靜態檢測回溯風險 -> 危險 True、安全 False。"""
-    require_pure_str(pattern, "pattern")
-    require_pure_bool(unanchored_search, "unanchored_search")
-    if len(pattern) > 512:
-        return True
-    try:
-        re.compile(pattern)
-    except re.error:
-        return False
-    try:
-        analyzer = _RxAnalyzer(pattern)
-        _ = analyzer.parse_expr(
-            _RxFlags(),
-            stop_at_paren=False,
-            implicit_unanchored_prefix=unanchored_search,
-        )
-    except (RecursionError, _RxUnsafeError):
-        return True
-    return False
+_CFG_MAX_REGEX_PATTERN_LEN: Final[int] = 512
 
 
 def extract_json_schema_defaults(schema: JsonObject, defs: JsonObject) -> MutableJsonObject:
@@ -1544,7 +454,6 @@ def _cfg_validate_json_schema_node(
     memo: Optional[dict[tuple[object, int, str], Optional[str]]] = None,
     pinned_schemas: Optional[list[object]] = None,
     in_progress: Optional[set[tuple[object, int, str]]] = None,
-    unc_anchor: Optional[HostPath] = None,
 ) -> None:
     """入 val, raw_schema 與預算 -> 解 $ref 攔深>32/節點>4096/循環快取 -> 違規拋 YscbError。"""
     loc = ptr or "/"
@@ -1593,7 +502,6 @@ def _cfg_validate_json_schema_node(
             eff_memo,
             eff_pinned,
             eff_in_prog,
-            unc_anchor,
         )
     except (_CfgSchemaDefinitionError, _CfgUnproductiveCycleError):
         raise
@@ -1616,10 +524,9 @@ def _cfg_validate_json_schema_node_body(
     eff_memo: dict[tuple[object, int, str], Optional[str]],
     eff_pinned: list[object],
     eff_in_prog: set[tuple[object, int, str]],
-    unc_anchor: Optional[HostPath] = None,
 ) -> None:
 
-    """入 schema, val -> 驗組合器、型別、Decimal、ReDoS 正則/base64/VO 與容器 -> 違規拋 YscbError。"""
+    """入 schema, val -> 驗組合器、型別、Decimal、正則/base64/VO 與容器 -> 違規拋 YscbError。"""
     if "const" in schema:
         expected_c = schema["const"]
         if type(val) is not type(expected_c) or val != expected_c:
@@ -1635,7 +542,7 @@ def _cfg_validate_json_schema_node_body(
         matched_not = False
         saw_not_cycle = False
         try:
-            _cfg_validate_json_schema_node(val, not_sc, defs, ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog, unc_anchor)
+            _cfg_validate_json_schema_node(val, not_sc, defs, ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
             matched_not = True
         except _CfgSchemaDefinitionError:
             raise
@@ -1653,7 +560,7 @@ def _cfg_validate_json_schema_node_body(
         if isinstance(comb_list, list):
             for sub_sc in comb_list:
                 if isinstance(sub_sc, Mapping) or type(sub_sc) is bool:
-                    _cfg_validate_json_schema_node(val, sub_sc, defs, ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog, unc_anchor)
+                    _cfg_validate_json_schema_node(val, sub_sc, defs, ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
 
     any_of = schema.get("anyOf")
     if isinstance(any_of, list):
@@ -1666,7 +573,7 @@ def _cfg_validate_json_schema_node_body(
             if branch is False or not isinstance(branch, Mapping):
                 continue
             try:
-                _cfg_validate_json_schema_node(val, branch, defs, ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog, unc_anchor)
+                _cfg_validate_json_schema_node(val, branch, defs, ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
                 matched_any = True
                 break
             except _CfgSchemaDefinitionError:
@@ -1691,7 +598,7 @@ def _cfg_validate_json_schema_node_body(
             if branch is False or not isinstance(branch, Mapping):
                 continue
             try:
-                _cfg_validate_json_schema_node(val, branch, defs, ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog, unc_anchor)
+                _cfg_validate_json_schema_node(val, branch, defs, ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
                 match_cnt += 1
             except _CfgSchemaDefinitionError:
                 raise
@@ -1759,10 +666,10 @@ def _cfg_validate_json_schema_node_body(
             raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': string longer than maxLength {max_l}.")
         raw_pat = schema.get("pattern")
         if type(raw_pat) is str:
-            if has_regex_redos_risk(raw_pat, unanchored_search=True):
+            if len(raw_pat) > _CFG_MAX_REGEX_PATTERN_LEN:
                 raise _CfgSchemaDefinitionError(
                     ErrorCode.CONFIG_INVALID,
-                    f"Unsafe or oversized regex pattern at '{loc}'.",
+                    f"Oversized regex pattern (>{_CFG_MAX_REGEX_PATTERN_LEN} chars) at '{loc}'.",
                 )
             try:
                 compiled_pat = re.compile(raw_pat)
@@ -1782,8 +689,6 @@ def _cfg_validate_json_schema_node_body(
         vo_tag = schema.get("x-yscb-vo")
         if type(vo_tag) is str and vo_tag in _CFG_VO_VALIDATORS:
             try:
-                if vo_tag == "HostPath":
-                    _cfg_check_lexical_host_path_unc(val, unc_anchor)
                 _CFG_VO_VALIDATORS[vo_tag](val)
             except (TypeError, ValueError) as exc:
                 raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': invalid {vo_tag} {val!r}: {exc}") from exc
@@ -1808,14 +713,14 @@ def _cfg_validate_json_schema_node_body(
                 raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': tuple array exceeds {len(pfx_items)} elements.")
             for idx, (sub_v, sub_s) in enumerate(zip(val, pfx_items)):
                 if isinstance(sub_s, Mapping) or type(sub_s) is bool:
-                    _cfg_validate_json_schema_node(sub_v, sub_s, defs, f"{ptr}/{idx}", depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog, unc_anchor)
+                    _cfg_validate_json_schema_node(sub_v, sub_s, defs, f"{ptr}/{idx}", depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
         items_sc = schema.get("items")
         if items_sc is False and not isinstance(pfx_items, list) and len(val) > 0:
             raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': non-empty array rejected by items: false.")
         if isinstance(items_sc, Mapping):
             start_i = len(pfx_items) if isinstance(pfx_items, list) else 0
             for idx in range(start_i, len(val)):
-                _cfg_validate_json_schema_node(val[idx], items_sc, defs, f"{ptr}/{idx}", depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog, unc_anchor)
+                _cfg_validate_json_schema_node(val[idx], items_sc, defs, f"{ptr}/{idx}", depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
 
     if isinstance(val, Mapping):
         min_p = schema.get("minProperties")
@@ -1837,10 +742,10 @@ def _cfg_validate_json_schema_node_body(
         if isinstance(pat_props, Mapping):
             for p_rx_raw, p_rx_sc in pat_props.items():
                 if type(p_rx_raw) is str and (isinstance(p_rx_sc, Mapping) or type(p_rx_sc) is bool):
-                    if has_regex_redos_risk(p_rx_raw, unanchored_search=True):
+                    if len(p_rx_raw) > _CFG_MAX_REGEX_PATTERN_LEN:
                         raise _CfgSchemaDefinitionError(
                             ErrorCode.CONFIG_INVALID,
-                            f"Unsafe or oversized patternProperties regex at '{loc}'.",
+                            f"Oversized patternProperties regex (>{_CFG_MAX_REGEX_PATTERN_LEN} chars) at '{loc}'.",
                         )
                     try:
                         pat_props_list.append((re.compile(p_rx_raw), p_rx_sc))
@@ -1853,23 +758,23 @@ def _cfg_validate_json_schema_node_body(
         for k, v in val.items():
             child_ptr = f"{ptr}/{k}"
             if (isinstance(prop_names_sc, Mapping) or type(prop_names_sc) is bool) and type(k) is str:
-                _cfg_validate_json_schema_node(k, prop_names_sc, defs, child_ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog, unc_anchor)
+                _cfg_validate_json_schema_node(k, prop_names_sc, defs, child_ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
             matched_prop_or_pat = False
             if k in props_map:
                 matched_prop_or_pat = True
                 p_sc = props_map[k]
                 if isinstance(p_sc, Mapping) or type(p_sc) is bool:
-                    _cfg_validate_json_schema_node(v, p_sc, defs, child_ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog, unc_anchor)
+                    _cfg_validate_json_schema_node(v, p_sc, defs, child_ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
             if type(k) is str and pat_props_list:
                 for comp_rx, rx_sc in pat_props_list:
                     if comp_rx.search(k) is not None:
                         matched_prop_or_pat = True
-                        _cfg_validate_json_schema_node(v, rx_sc, defs, child_ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog, unc_anchor)
+                        _cfg_validate_json_schema_node(v, rx_sc, defs, child_ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
             if not matched_prop_or_pat:
                 if add_props is False:
                     raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': unknown configuration property {k!r}.")
                 if isinstance(add_props, Mapping):
-                    _cfg_validate_json_schema_node(v, add_props, defs, child_ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog, unc_anchor)
+                    _cfg_validate_json_schema_node(v, add_props, defs, child_ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
 
 
 def _cfg_validate_against_loaded_schema(
@@ -1877,9 +782,8 @@ def _cfg_validate_against_loaded_schema(
     candidate_doc: JsonObject,
     *,
     defaults_doc: Optional[JsonObject] = None,
-    unc_anchor: Optional[HostPath] = None,
 ) -> None:
-    """入已載入之可選 schema_doc、候選組態與基準根 -> 覆疊預設值後驗證 JSON Schema 契約 -> 違規拋 YscbError。"""
+    """入已載入之可選 schema_doc 與候選組態 -> 覆疊預設值後驗證 JSON Schema 契約 -> 違規拋 YscbError。"""
     if schema_doc is None:
         return
     raw_defs = schema_doc.get("$defs")
@@ -1888,7 +792,7 @@ def _cfg_validate_against_loaded_schema(
     defs_map: JsonObject = raw_defs if isinstance(raw_defs, Mapping) else {}
     eff_defaults = defaults_doc if defaults_doc is not None else extract_json_schema_defaults(schema_doc, defs_map)
     effective_doc = cfg_deep_merge_json_objects(eff_defaults, candidate_doc)
-    _cfg_validate_json_schema_node(effective_doc, schema_doc, defs_map, "", unc_anchor=unc_anchor)
+    _cfg_validate_json_schema_node(effective_doc, schema_doc, defs_map, "")
 
 
 
@@ -2066,7 +970,7 @@ def _cfg_collect_schema_secret_paths(
     if isinstance(pat_props, Mapping):
         for pat_key, pat_sc in pat_props.items():
             if type(pat_key) is str and isinstance(pat_sc, Mapping):
-                safe_tok = pat_key if (len(pat_key) <= 512 and not has_regex_redos_risk(pat_key, unanchored_search=True)) else ""
+                safe_tok = pat_key if len(pat_key) <= _CFG_MAX_REGEX_PATTERN_LEN else ""
                 _cfg_collect_schema_secret_paths(pat_sc, defs, (*prefix, (True, safe_tok)), out, depth + 1, seen_refs, eff_budget, eff_memo)
     add_props = node.get("additionalProperties")
     if isinstance(add_props, Mapping):
@@ -2172,7 +1076,7 @@ def _cfg_advance_schema_for_prop(
         if isinstance(pat_props, Mapping):
             for pat_k, pat_sc in pat_props.items():
                 if type(pat_k) is str and isinstance(pat_sc, Mapping):
-                    if has_regex_redos_risk(pat_k, unanchored_search=True):
+                    if len(pat_k) > _CFG_MAX_REGEX_PATTERN_LEN:
                         next_nodes.append((pat_sc, defs))
                         continue
                     try:
@@ -2363,14 +1267,11 @@ def _cfg_extract_dataclass_defaults(schema_cls: type[object]) -> MutableJsonObje
 def _cfg_decode_with_schema(
     schema_cls: type[TConfig],
     merged_doc: JsonObject,
-    *,
-    unc_anchor: Optional[HostPath] = None,
 ) -> TConfig:
-    """入 schema_cls、merged_doc 與可選基準根 -> 預檢 UNC HostPath、覆疊預設值經 DataclassCodec 解碼 -> 回 TConfig 或拋錯。"""
+    """入 schema_cls 與 merged_doc -> 覆疊預設值經 DataclassCodec 解碼 -> 回 TConfig 或拋錯。"""
     base_defaults = _cfg_extract_dataclass_defaults(schema_cls)
     effective_doc = cfg_deep_merge_json_objects(base_defaults, merged_doc)
     try:
-        _cfg_precheck_typed_host_paths(schema_cls, effective_doc, unc_anchor)
         return DataclassCodec.decode(schema_cls, effective_doc)
     except YscbError as exc:
         if exc.detail.code == ErrorCode.CONFIG_INVALID:
@@ -2838,7 +1739,6 @@ class ConfigStore:
             if base_doc is None:
                 raise YscbError(ErrorCode.CONFIG_INVALID, "Missing yscb.config.json")
             try:
-                _cfg_precheck_typed_host_paths(HostConfig, base_doc, self._host_dir)
                 base_cfg = DataclassCodec.decode(HostConfig, base_doc)
             except YscbError as exc:
                 if exc.detail.code == ErrorCode.CONFIG_INVALID:
@@ -2861,7 +1761,6 @@ class ConfigStore:
                 )
             effective = cfg_deep_merge_json_objects(base_doc, local_doc)
             try:
-                _cfg_precheck_typed_host_paths(HostConfig, effective, self._host_dir)
                 return DataclassCodec.decode(HostConfig, effective)
             except YscbError as exc:
                 if exc.detail.code == ErrorCode.CONFIG_INVALID:
@@ -2947,7 +1846,7 @@ class ConfigStore:
         """入 module_id, config_cls -> 合併組態覆疊預設值解碼 -> 回 TConfig 或拋 YscbError。"""
         mod_id = _cfg_require_module_id(module_id)
         merged = self.get_module_dict(mod_id)
-        return _cfg_decode_with_schema(config_cls, merged, unc_anchor=self._yscb_root)
+        return _cfg_decode_with_schema(config_cls, merged)
 
     def set_value(
         self,
@@ -3009,9 +1908,9 @@ class ConfigStore:
             cand_local = target_doc if local else _cfg_expand_dotted_layer_keys(local_doc, literal_schema_props=lit_props)
             cand_merged = cfg_deep_merge_json_objects(cand_proj, cand_local)
             if schema_cls is not None:
-                _cfg_decode_with_schema(schema_cls, cand_merged, unc_anchor=self._yscb_root)
+                _cfg_decode_with_schema(schema_cls, cand_merged)
                 if not local:
-                    _cfg_decode_with_schema(schema_cls, cand_proj, unc_anchor=self._yscb_root)
+                    _cfg_decode_with_schema(schema_cls, cand_proj)
             if disk_schema is not None:
                 raw_defs = disk_schema.get("$defs")
                 if not isinstance(raw_defs, Mapping):
@@ -3022,14 +1921,12 @@ class ConfigStore:
                     disk_schema,
                     cand_merged,
                     defaults_doc=schema_defaults,
-                    unc_anchor=self._yscb_root,
                 )
                 if not local:
                     _cfg_validate_against_loaded_schema(
                         disk_schema,
                         cand_proj,
                         defaults_doc=schema_defaults,
-                        unc_anchor=self._yscb_root,
                     )
             dest = resolve_contained_subpath(
                 self._yscb_root,
@@ -3108,14 +2005,12 @@ class ConfigStore:
                     disk_schema,
                     cand_merged,
                     defaults_doc=schema_defaults,
-                    unc_anchor=self._yscb_root,
                 )
                 if not local:
                     _cfg_validate_against_loaded_schema(
                         disk_schema,
                         cand_proj,
                         defaults_doc=schema_defaults,
-                        unc_anchor=self._yscb_root,
                     )
             dest = resolve_contained_subpath(self._yscb_root, sub_dir, mod_id.value, fname)
             if local:

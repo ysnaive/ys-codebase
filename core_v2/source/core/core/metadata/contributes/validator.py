@@ -6,10 +6,8 @@
 
 from __future__ import annotations
 
-import collections.abc as cabc
 import base64
 import binascii
-import dataclasses
 from dataclasses import dataclass, field
 import difflib
 from enum import Enum
@@ -17,8 +15,7 @@ import json
 import math
 import os
 import re
-import types
-from typing import TypeVar, Annotated, Final, Mapping, Optional, Sequence, Union, get_args, get_origin
+from typing import Final, Mapping, Optional, Sequence
 
 from core.filesystem.fs import (
     MAX_JSON_FILE_BYTES,
@@ -27,12 +24,10 @@ from core.filesystem.fs import (
     read_nofollow_regular_bytes,
     resolve_contained_subpath,
 )
-from core.foundation.codec import resolve_dataclass_init_hints
 from core.foundation.errors import YscbError, safe_exception_summary, sanitize_utf8_text
 from core.foundation.primitives import (
     INT64_MAX,
     INT64_MIN,
-    IS_WINDOWS,
     MAX_USER_JSON_DEPTH,
     EnvHash,
     EventId,
@@ -54,176 +49,14 @@ from core.foundation.primitives import (
     require_typed_tuple,
     strict_parse_json_object,
 )
-from core.metadata.config import has_regex_redos_risk
 from core.metadata.contributes.provenance import ctb_join_pointer
 from core.metadata.contributes.spec import ContributesSchemaBundle
 
 _CTB_LOCALE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\{\{|\}\}|\{([a-zA-Z0-9_.:-]+)\}")
 _CTB_CANONICAL_INT_STR_RE: Final[re.Pattern[str]] = re.compile(r"^(?:0|-?[1-9][0-9]*)$")
-_CTB_WIN_DEVICE_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^[\\/]{2}[.?][\\/]")
+_CTB_MAX_REGEX_PATTERN_LEN: Final[int] = 512
 
 
-def ctb_check_lexical_host_path_unc(raw_str: str, anchor: Optional[HostPath]) -> None:
-    """接收待驗字串與基準根 -> Windows 下零系統呼叫攔截裝置前綴與跨 Share 或未授權外部 UNC -> 違規拋 ValueError。"""
-    if not IS_WINDOWS or type(raw_str) is not str:
-        return
-    if _CTB_WIN_DEVICE_PREFIX_RE.match(raw_str) is not None:
-        if raw_str[:8].replace("/", "\\").lower() != "\\\\?\\unc\\":
-            raise ValueError(f"Win32 device namespace forbidden in HostPath: {raw_str!r}")
-        unc_body = raw_str[8:]
-    elif len(raw_str) >= 2 and raw_str[0] in ("\\", "/") and raw_str[1] in ("\\", "/"):
-        unc_body = raw_str.lstrip("\\/")
-    else:
-        return
-    cand_parts = [p for p in re.split(r"[\\/]+", unc_body) if p]
-    if len(cand_parts) < 2:
-        raise ValueError(f"Incomplete Windows UNC path in HostPath: {raw_str!r}")
-    cand_share = (cand_parts[0].lower(), cand_parts[1].lower())
-    anchor_share: Optional[tuple[str, str]] = None
-    if anchor is not None:
-        anc_s = str(anchor)
-        if len(anc_s) >= 2 and anc_s[0] in ("\\", "/") and anc_s[1] in ("\\", "/"):
-            anc_body = anc_s[8:] if anc_s[:8].replace("/", "\\").lower() == "\\\\?\\unc\\" else anc_s.lstrip("\\/")
-            anc_parts = [p for p in re.split(r"[\\/]+", anc_body) if p]
-            if len(anc_parts) >= 2:
-                anchor_share = (anc_parts[0].lower(), anc_parts[1].lower())
-    if cand_share != anchor_share:
-        raise ValueError(f"External or cross-share UNC path forbidden in HostPath: {raw_str!r}")
-
-
-def _ctb_extract_generic_type_params(dc_cls: type[object]) -> tuple[object, ...]:
-    """接收泛型或一般 @dataclass 類別 -> 安全讀取 __parameters__ 型別參數序列 -> 回傳 tuple。"""
-    try:
-        raw_p = dc_cls.__parameters__
-    except AttributeError:
-        return ()
-    return raw_p if isinstance(raw_p, tuple) else ()
-
-
-def _ctb_substitute_hint_typevars(tp: object, tv_map: Mapping[object, object]) -> object:
-    """接收型別標註與 TypeVar 代換表 -> 遞迴展開參數化泛型欄位型別（零 I/O） -> 回傳具體化型別標註。"""
-    if not tv_map:
-        return tp
-    if isinstance(tp, TypeVar):
-        return tv_map.get(tp, tp)
-    orig = get_origin(tp)
-    args = get_args(tp)
-    if orig is None or not args:
-        return tp
-    if orig is Annotated:
-        sub_first = _ctb_substitute_hint_typevars(args[0], tv_map)
-        return Annotated[(sub_first, *args[1:])] if sub_first != args[0] else tp
-    new_args = tuple(_ctb_substitute_hint_typevars(a, tv_map) for a in args)
-    if new_args == args:
-        return tp
-    if orig is Union or orig is types.UnionType:
-        acc = new_args[0]
-        for nxt in new_args[1:]:
-            acc = Union[acc, nxt]
-        return acc
-    try:
-        return orig[new_args]
-    except TypeError:
-        return tp
-
-
-def ctb_precheck_typed_host_paths(
-    hint_tp: object,
-    raw_val: object,
-    anchor: Optional[HostPath],
-    seen_containers: frozenset[int] = frozenset(),
-    depth: int = 0,
-    tv_map: Optional[Mapping[object, object]] = None,
-) -> None:
-    """接收型別標註、原始 JSON 值與基準根 -> 支援自遞迴與泛型 @dataclass 遞迴攔截越界 UNC HostPath（零 I/O） -> 違規或超深拋 ValueError。"""
-    if not IS_WINDOWS or hint_tp is None or raw_val is None:
-        return
-    if depth > 128:
-        raise ValueError("Maximum nesting depth exceeded during HostPath precheck")
-    eff_tv: Mapping[object, object] = tv_map if tv_map is not None else {}
-    cur_tp = _ctb_substitute_hint_typevars(hint_tp, eff_tv) if eff_tv else hint_tp
-    if isinstance(cur_tp, TypeVar):
-        if cur_tp in eff_tv and eff_tv[cur_tp] is not cur_tp:
-            ctb_precheck_typed_host_paths(eff_tv[cur_tp], raw_val, anchor, seen_containers, depth, eff_tv)
-            return
-        if cur_tp.__constraints__:
-            for c_tp in cur_tp.__constraints__:
-                ctb_precheck_typed_host_paths(c_tp, raw_val, anchor, seen_containers, depth, eff_tv)
-            return
-        if cur_tp.__bound__ is not None:
-            ctb_precheck_typed_host_paths(cur_tp.__bound__, raw_val, anchor, seen_containers, depth, eff_tv)
-        return
-    orig = get_origin(cur_tp)
-    if orig is Annotated:
-        args = get_args(cur_tp)
-        if args:
-            ctb_precheck_typed_host_paths(args[0], raw_val, anchor, seen_containers, depth, eff_tv)
-        return
-    if cur_tp is HostPath:
-        if type(raw_val) is str:
-            ctb_check_lexical_host_path_unc(raw_val, anchor)
-        return
-    if orig is Union or orig is types.UnionType:
-        for arg in get_args(cur_tp):
-            if arg is not type(None):
-                ctb_precheck_typed_host_paths(arg, raw_val, anchor, seen_containers, depth, eff_tv)
-        return
-    if isinstance(raw_val, (list, tuple, Mapping)):
-        vid = id(raw_val)
-        if vid in seen_containers:
-            raise ValueError("Circular container reference detected during HostPath precheck")
-        next_seen = seen_containers | {vid}
-    else:
-        next_seen = seen_containers
-    if orig is tuple and isinstance(raw_val, (list, tuple)):
-        t_args = get_args(cur_tp)
-        if t_args and Ellipsis not in t_args:
-            for sub_v, sub_tp in zip(raw_val, t_args):
-                ctb_precheck_typed_host_paths(sub_tp, sub_v, anchor, next_seen, depth + 1, eff_tv)
-            return
-        for sub_tp in t_args:
-            if sub_tp is not Ellipsis:
-                for sub_v in raw_val:
-                    ctb_precheck_typed_host_paths(sub_tp, sub_v, anchor, next_seen, depth + 1, eff_tv)
-        return
-    if orig in (list, Sequence, cabc.Sequence, set, frozenset) and isinstance(raw_val, (list, tuple)):
-        for sub_tp in get_args(cur_tp):
-            if sub_tp is not Ellipsis:
-                for sub_v in raw_val:
-                    ctb_precheck_typed_host_paths(sub_tp, sub_v, anchor, next_seen, depth + 1, eff_tv)
-        return
-    if orig in (dict, Mapping, cabc.Mapping) and isinstance(raw_val, Mapping):
-        m_args = get_args(cur_tp)
-        if len(m_args) == 2:
-            for mk, mv in raw_val.items():
-                ctb_precheck_typed_host_paths(m_args[0], mk, anchor, next_seen, depth + 1, eff_tv)
-                ctb_precheck_typed_host_paths(m_args[1], mv, anchor, next_seen, depth + 1, eff_tv)
-        return
-    target_tp = orig if isinstance(orig, type) else cur_tp
-    if isinstance(target_tp, type) and dataclasses.is_dataclass(target_tp) and isinstance(raw_val, Mapping):
-        try:
-            hints = resolve_dataclass_init_hints(target_tp)
-        except (YscbError, NameError, TypeError, ValueError):
-            return
-        child_tv_map: Mapping[object, object] = eff_tv
-        if isinstance(orig, type):
-            params = _ctb_extract_generic_type_params(orig)
-            g_args = get_args(cur_tp)
-            if params and g_args:
-                merged_tv = dict(eff_tv)
-                for p_var, a_val in zip(params, g_args):
-                    merged_tv[p_var] = _ctb_substitute_hint_typevars(a_val, eff_tv)
-                child_tv_map = merged_tv
-        for fld in dataclasses.fields(target_tp):
-            if fld.init and fld.name in raw_val and fld.name in hints:
-                ctb_precheck_typed_host_paths(
-                    hints[fld.name],
-                    raw_val[fld.name],
-                    anchor,
-                    next_seen,
-                    depth + 1,
-                    child_tv_map,
-                )
 _CTB_UNIQUE_ID_FIELDS: Final[tuple[str, ...]] = ("token", "id", "name", "key")
 
 
@@ -334,7 +167,6 @@ class _CtbSchemaEvalCtx:
     strict: bool
     point_strict_fields: bool
     is_project_override: bool
-    yscb_root: Optional[HostPath] = None
     visit_budget: list[int] = field(default_factory=lambda: [_CTB_MAX_SCHEMA_VISITS])
     memo: dict[_CtbMemoKey, tuple[_CtbNodeValidation, tuple[ValidationIssue, ...]]] = field(
         default_factory=dict
@@ -465,10 +297,8 @@ def _ctb_issue_severity(strict: bool) -> ValidationSeverity:
 def _ctb_validate_vo_string(
     vo_tag: str,
     raw_str: str,
-    *,
-    yscb_root: Optional[HostPath] = None,
 ) -> Optional[str]:
-    """接收 x-yscb-vo 標籤、字串與可選基準根 -> 先執行詞法 UNC 守門再分派值物件解析 -> 合規回傳 None，違規回傳淨化錯誤摘要。"""
+    """接收 x-yscb-vo 標籤與字串 -> 分派值物件解析 -> 合規回傳 None，違規回傳淨化錯誤摘要。"""
     try:
         if vo_tag == "ModuleId":
             ModuleId(raw_str)
@@ -477,7 +307,6 @@ def _ctb_validate_vo_string(
         elif vo_tag == "EventId":
             EventId(raw_str)
         elif vo_tag == "HostPath":
-            ctb_check_lexical_host_path_unc(raw_str, yscb_root)
             HostPath(raw_str)
         elif vo_tag == "SemVer4":
             SemVer4.parse(raw_str)
@@ -549,14 +378,13 @@ def _ctb_validate_string_constraints(
         return False
     pat = schema.get("pattern")
     if type(pat) is str:
-        # Why: 外部或跨階層模組 _schema.json 自磁碟載入，匹配正則前須限制長度並攔截巢狀量詞以防範災難性回溯 (ReDoS)。
-        if has_regex_redos_risk(pat, unanchored_search=True):
+        if len(pat) > _CTB_MAX_REGEX_PATTERN_LEN:
             issues.append(
                 ValidationIssue(
                     severity=_ctb_issue_severity(ctx.strict),
                     source_label=ctx.source_label,
                     json_pointer=ptr,
-                    message=f"Unsafe or oversized regex pattern {pat!r}.",
+                    message=f"Oversized regex pattern (>{_CTB_MAX_REGEX_PATTERN_LEN} chars).",
                 )
             )
             return False
@@ -596,7 +424,7 @@ def _ctb_validate_string_constraints(
             return False
     vo_tag = schema.get("x-yscb-vo")
     if type(vo_tag) is str:
-        vo_err = _ctb_validate_vo_string(vo_tag, val, yscb_root=ctx.yscb_root)
+        vo_err = _ctb_validate_vo_string(vo_tag, val)
         if vo_err is not None:
             issues.append(
                 ValidationIssue(
@@ -1286,17 +1114,14 @@ def ctb_schema_branch_matches_strict(
     val: JsonValue,
     branch: JsonObject,
     defs: JsonObject,
-    *,
-    yscb_root: Optional[HostPath] = None,
 ) -> bool:
-    """接收 JsonValue、branch、defs 與可選 yscb_root -> 以獨立嚴格上下文執行純記憶體零副作用試探驗證（零鎖零 I/O） -> 節點有效且零診斷回傳 True，否則回傳 False 且不拋錯。"""
+    """接收 JsonValue、branch 與 defs -> 以獨立嚴格上下文執行純記憶體零副作用試探驗證（零鎖零 I/O） -> 節點有效且零診斷回傳 True，否則回傳 False 且不拋錯。"""
     ctx = _CtbSchemaEvalCtx(
         source_label="<branch_probe>",
         defs=defs,
         strict=True,
         point_strict_fields=True,
         is_project_override=False,
-        yscb_root=yscb_root,
     )
     probe_issues: list[ValidationIssue] = []
     res = _ctb_validate_schema_value(
@@ -1321,7 +1146,6 @@ def ctb_validate_donor_payload(
     is_project_override: bool = False,
     existing_merged: Optional[JsonObject] = None,
     installed_donor_ids: frozenset[str] = frozenset(),
-    yscb_root: Optional[HostPath] = None,
 ) -> _CtbDonorValidation:
     """接收標籤、ModuleId 與不可信負載 -> 深拷貝驗純 JSON 物件，逐點評估並分流分桶覆寫與阻擋 core 保留 spaces（零鎖零 I/O） -> 回傳 _CtbDonorValidation 不拋錯。"""
     if not isinstance(raw_payload, Mapping):
@@ -1416,7 +1240,6 @@ def ctb_validate_donor_payload(
             strict=strict,
             point_strict_fields=strict_fields,
             is_project_override=is_project_override,
-            yscb_root=yscb_root,
         )
         pre_issue_len = len(issues)
         # Why: config/<target>/contribute.json 採頂層同構格式，需辨識 <donor>/<subkey> 或已知模組鍵分流跨模組分桶覆寫，並阻擋覆寫 core 保留 spaces。

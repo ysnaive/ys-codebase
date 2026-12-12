@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 import unittest.mock
-from typing import Annotated, Generic, Mapping, Optional, TypeVar, Union
+from typing import Annotated, Mapping, Optional, Union
 from unittest import mock
 import warnings
 import weakref
@@ -62,7 +62,6 @@ from core.metadata.config import (
     SnapshotMeta,
     SnapshotRetentionPolicy,
     SnapshotVault,
-    has_regex_redos_risk,
     parse_manifest_dict,
 )
 from core.metadata.contributes import (
@@ -1670,76 +1669,6 @@ if not (dead_first.throttled is False and dead_second.throttled is True):
     )
 
 
-def _verify_dual_dns_public_to_private_ssrf_guard(yscb_root: HostPath, srv_port: int) -> None:
-    child_script = """
-from pathlib import Path
-import socket
-import sys
-
-from core.foundation import ErrorCode, HostPath, ModuleId, YscbError
-from core.packaging.installer import ProviderClient
-
-yscb_root = HostPath(Path(sys.argv[1]))
-port_num = int(sys.argv[2])
-real_getaddrinfo = socket.getaddrinfo
-
-
-def fake_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-    clean_h = host.strip().lower() if isinstance(host, str) else ""
-    if clean_h == "dual-origin.example":
-        if port is None:
-            return [
-                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),
-                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0)),
-            ]
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port)))]
-    if clean_h == "public-only.example":
-        if port is None:
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port)))]
-    return real_getaddrinfo(host, port, family, type, proto, flags)
-
-
-socket.getaddrinfo = fake_getaddrinfo
-client = ProviderClient(yscb_root=yscb_root, default_provider=f"http://127.0.0.1:{port_num}", offline=False)
-for origin_host in ("dual-origin.example", "public-only.example"):
-    for scheme_tok in ("http", "https"):
-        try:
-            client.fetch_index(ModuleId("evil"), provider=f"{scheme_tok}://{origin_host}:{port_num}/loopbackredir")
-        except YscbError as exc:
-            if exc.detail.code != ErrorCode.SECURITY_GATED:
-                raise SystemExit(f"Expected SECURITY_GATED for {scheme_tok}://{origin_host}, got {exc.detail.code}")
-        else:
-            raise SystemExit(f"Expected SSRF / DNS-rebinding block for {scheme_tok}://{origin_host}")
-
-for forbidden_url in (
-    f"https://169.254.169.254:{port_num}/latest/meta-data",
-    f"https://0.0.0.0:{port_num}/meta",
-):
-    try:
-        client.fetch_index(ModuleId("evil"), provider=forbidden_url)
-    except YscbError as exc:
-        if exc.detail.code != ErrorCode.SECURITY_GATED:
-            raise SystemExit(f"Expected SECURITY_GATED for {forbidden_url}, got {exc.detail.code}")
-    else:
-        raise SystemExit(f"Expected link-local / unspecified IP block for {forbidden_url}")
-"""
-    proc = subprocess.run(
-        [sys.executable, "-B", "-c", child_script, str(yscb_root.path), str(srv_port)],
-        env=_build_sanitized_subprocess_env(),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=20.0,
-        check=False,
-    )
-    check(
-        proc.returncode == 0,
-        f"Dual-DNS public-to-private SSRF subprocess test failed (rc={proc.returncode}): {proc.stderr or proc.stdout}",
-    )
-
-
 def _verify_locked_workspace_dirs_snapshot_and_tx_rollback(base_root: Path) -> None:
     lock_ws = base_root / "ext_contract_suite" / "locked_rollback_ws"
     lock_ws.mkdir(parents=True, exist_ok=True)
@@ -3083,7 +3012,6 @@ def _verify_boundary_hardening_and_tx_recovery(suite_root: Path) -> None:
     srv, srv_thr, srv_url = _start_test_http_mirror(http_state)
     http_state.redirects["/loopbackredir/evil/index.json"] = f"{srv_url}/evil/index.json"
     try:
-        _verify_dual_dns_public_to_private_ssrf_guard(yscb_root, int(srv.server_address[1]))
         prov_cli = ProviderClient(yscb_root=yscb_root, default_provider=srv_url)
         expect_yscb_code(
             lambda: prov_cli.fetch_index(ModuleId("evil"), provider=f"{srv_url}/badredir"),
@@ -4935,15 +4863,6 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
         f"Expected dotted local config key paths.assets to bind external scheme: {dot_specs}",
     )
 
-    ssrf_pc = ProviderClient(yscb_root=int_cfg_ws, default_provider="https://0.0.0.1/repo", host_dir=int_cfg_ws)
-    for bad_prov_url in ("https://0.0.0.1/repo", "https://[2002:7f00:0001::1]/repo"):
-        got_ssrf_blk = False
-        try:
-            _ = ssrf_pc.fetch_index(ModuleId("alpha"), provider=bad_prov_url)
-        except YscbError as exc_ss:
-            got_ssrf_blk = exc_ss.detail.code in (ErrorCode.SECURITY_GATED, ErrorCode.TRANSPORT_LOST)
-        check(got_ssrf_blk, f"Expected SSRF block on {bad_prov_url}")
-
     orph_dir = env_iso_ws.path / ".venv" / f".staging_orphan_grp_alpha_{os.getpid()}_1_deadbeef"
     orph_dir.mkdir(parents=True, exist_ok=True)
     _ = EnvGarbageCollector(iso_pool, policy=EnvGcPolicy(grace_days=0.0, keep_inactive_per_group=0)).collect((), force_all=True)
@@ -5231,16 +5150,6 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
     expect_yscb_code(lambda: kw_store.set_value(ModuleId("kwmod"), "extra", 1, local=True), ErrorCode.CONFIG_INVALID)
     kw_store.set_value(ModuleId("kwmod"), "step", 1.5, local=True)
 
-    imds_client = ProviderClient(
-        yscb_root=int_cfg_ws,
-        default_provider="https://[fd00:ec2::254]/latest/meta-data",
-        host_dir=int_cfg_ws,
-    )
-    expect_yscb_code(
-        lambda: imds_client.fetch_index(ModuleId("alpha")),
-        ErrorCode.SECURITY_GATED,
-    )
-
     def _pack_min_zip(mod_name: str, ver_str: str) -> tuple[bytes, str]:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf_m:
@@ -5355,25 +5264,6 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
         heal_cfg.reload()
         vo_loaded = heal_cfg.load_typed(ModuleId("voschema"), _VoSchemaCfg)
         check(vo_loaded.target_task == TaskId("demo.run"), f"SchemaExporter built-in VO regexes failed ConfigStore load: {vo_loaded}")
-        bad_redos_dir = heal_root.path / ".modules" / "badredos"
-        bad_redos_dir.mkdir(parents=True, exist_ok=True)
-        (bad_redos_dir / "manifest.json").write_text(
-            json.dumps({"schema_version": 2, "id": "badredos", "version": "1.0.0.0", "description": "redos"}),
-            encoding="utf-8",
-        )
-        (bad_redos_dir / "config.schema.json").write_text(
-            json.dumps({"type": "object", "properties": {"evil": {"type": "string", "pattern": "^(a+)+$"}}}),
-            encoding="utf-8",
-        )
-        (heal_root.path / "config" / "badredos").mkdir(parents=True, exist_ok=True)
-        (heal_root.path / "config" / "badredos" / "config.project.json").write_text(
-            json.dumps({"evil": "aaa"}),
-            encoding="utf-8",
-        )
-        expect_yscb_code(lambda: heal_cfg.set_value(ModuleId("badredos"), "evil", "aaa"), ErrorCode.CONFIG_INVALID)
-        shutil.rmtree(bad_redos_dir, ignore_errors=True)
-        shutil.rmtree(heal_root.path / "config" / "badredos", ignore_errors=True)
-        heal_cfg.reload()
 
         assert_raises_val_error(lambda: ProviderClient(yscb_root=heal_root, default_provider=heal_base_url, timeout_sec=0.0))
         assert_raises_val_error(lambda: heal_prov.fetch_index(ModuleId("healmod"), timeout_sec=-2.0))
@@ -5470,7 +5360,7 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
             f"Positive control valid contributes pattern schema must succeed: {rep_pat_ctrl}",
         )
 
-        for bad_pat in ("^((a+))+$", "^(a+){0,100}$", "^(a|aa)+$", "[unclosed"):
+        for bad_pat in ("[unclosed", "a" * 513):
             _write_redos_bundle({"pt": {"type": "string", "pattern": bad_pat}})
             (redos_dir / "redos_chk.json").write_text(json.dumps({"pt": "a" * 28 + "!"}), encoding="utf-8")
             rep_bad = ContributesAggregator(yscb_root=heal_root, manifests=redos_mf).validate_all(strict=True)
@@ -5731,30 +5621,6 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
             ErrorCode.CONFIG_INVALID,
         )
 
-        redos_ws = ign_ws.path.parent / "redos_cfg_ws"
-        check(has_regex_redos_risk("([a](?=a))+") is True and has_regex_redos_risk("((?#[)(?=a)b)+") is True and has_regex_redos_risk("((?ai:k|\u212a))+") is False and has_regex_redos_risk("((?i:k|\u212a))+") is True)
-        redos_ws.mkdir(parents=True, exist_ok=True)
-        (redos_ws / ".modules" / "rxmod" / "schemas").mkdir(parents=True, exist_ok=True)
-        (redos_ws / ".modules" / "rxmod" / "manifest.json").write_text(
-            json.dumps({"schema_version": 2, "id": "rxmod", "version": "1.0.0.0", "description": "rx"}),
-            encoding="utf-8",
-        )
-        (redos_ws / ".modules" / "rxmod" / "config.schema.json").write_text(
-            json.dumps({"type": "object", "properties": {"expr": {"type": "string", "pattern": "([a](?=a))+"}}}),
-            encoding="utf-8",
-        )
-        rx_store = ConfigStore(host_dir=HostPath(redos_ws), yscb_root=HostPath(redos_ws))
-        expect_yscb_code(
-            lambda: rx_store.set_value(ModuleId("rxmod"), "expr", "aaa", local=False),
-            ErrorCode.CONFIG_INVALID,
-        )
-        (redos_ws / ".modules" / "rxmod" / "config.schema.json").write_text(
-            json.dumps({"type": "object", "properties": {"expr": {"type": "string", "pattern": r"((?ai:k|\u212a))+"}}}),
-            encoding="utf-8",
-        )
-        rx_store_ascii = ConfigStore(host_dir=HostPath(redos_ws), yscb_root=HostPath(redos_ws))
-        rx_store_ascii.set_value(ModuleId("rxmod"), "expr", "kk", local=False)
-
         uniq_ws = ign_ws.path.parent / "uniq_partial_override_ws"
         (uniq_ws / ".modules" / "donor_a" / "contributes").mkdir(parents=True, exist_ok=True)
         (uniq_ws / "config" / "uniqmod").mkdir(parents=True, exist_ok=True)
@@ -5784,25 +5650,7 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
             f"Partial project UNIQUE override failed strict validation or merge: {uniq_reports} / {uniq_merged}",
         )
 
-        # Verify Unicode category ReDoS detection, unquantified ambiguous alternation chains, cyclic anyOf->$ref, and diamond DAG bounds
-        for bad_rx in (
-            r"^(\351|\w)+$",
-            r"^([\u00a1-\u20ac]|\w)+$",
-            r"^([\u0660-\u0669]|\d)+$",
-            r"^([\u2000-\u200a]|\s)+$",
-            "^" + "(a|aa)" * 28 + "$",
-            "^" + "(a|ab|b)" * 28 + "$",
-            "^" + "(a|aa)a" * 28 + "$",
-            "^" + "(a|)" * 28 + "a" * 28 + "$",
-        ):
-            check(has_regex_redos_risk(bad_rx) is True, f"Expected ReDoS detection on {bad_rx!r}")
-        for good_rx in (
-            r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
-            r"^(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$",
-            "^" + "(a|b)" * 30 + "$",
-        ):
-            check(has_regex_redos_risk(good_rx) is False, f"Expected safe regex verdict on {good_rx!r}")
-
+        # Verify cyclic anyOf->$ref and diamond DAG bounds
         cyc_ws = uniq_ws.parent / "cyc_and_diamond_ws"
         (cyc_ws / ".modules" / "cyc_tgt" / "contributes").mkdir(parents=True, exist_ok=True)
         (cyc_ws / ".modules" / "cyc_don" / "contributes").mkdir(parents=True, exist_ok=True)
@@ -6203,276 +6051,6 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
             f"Expected invalid readonly spaces to be dropped while preserving valid project/source: {parsed_ro_filtered}",
         )
 
-        # Verify unanchored_search=True static ReDoS guard in has_regex_redos_risk, ConfigStore, and ContributesAggregator
-        for bad_unanchored in (
-            r"[a-z]+@",
-            r"[a-z]+^",
-            r"[a-z]+\A",
-            r"(?:[a-z]+)(?:^)",
-            r"(?:[a-z0-9]+-)+end",
-            r"(?m)^[a-z]+@",
-            r"^a|b+c",
-            r"foo_[0-9]+!",
-        ):
-            check(
-                has_regex_redos_risk(bad_unanchored, unanchored_search=True) is True,
-                f"Expected unanchored_search=True to flag {bad_unanchored!r}",
-            )
-        for safe_unanchored in (
-            r"^[a-z]+@$",
-            r"(?m)\A[a-z]+@\Z",
-            r"(?i)^[a-z0-9_-]+$",
-            r"^(?:foo|bar+)$",
-            r"[0-9]{4}-[0-9]{2}-[0-9]{2}",
-            r"https?://example\.com",
-        ):
-            check(
-                has_regex_redos_risk(safe_unanchored, unanchored_search=True) is False,
-                f"Expected unanchored_search=True to allow {safe_unanchored!r}",
-            )
-        unanc_ws = ro_guard_yscb.parent / "unanchored_rx_ws"
-        (unanc_ws / ".modules" / "rx_mod" / "contributes").mkdir(parents=True, exist_ok=True)
-        (unanc_ws / "config" / "rx_mod").mkdir(parents=True, exist_ok=True)
-        atomic_write_json(
-            HostPath(unanc_ws / ".modules" / "rx_mod" / "config.schema.json"),
-            {"type": "object", "properties": {"mail": {"type": "string", "pattern": "[a-z]+@"}}},
-        )
-        unanc_cfg_store = ConfigStore(host_dir=HostPath(unanc_ws), yscb_root=HostPath(unanc_ws))
-        expect_yscb_code(
-            lambda: unanc_cfg_store.set_value(ModuleId("rx_mod"), "mail", "user@example.com"),
-            ErrorCode.CONFIG_INVALID,
-        )
-        unanc_bundle = ContributesSchemaBundle(
-            target_module=ModuleId("rx_mod"),
-            schema_version=2,
-            points_schema={"type": "object", "properties": {"mail": {"type": "string", "pattern": "[a-z]+@"}}},
-        )
-        atomic_write_json(HostPath(unanc_ws / ".modules" / "rx_mod" / "contributes" / "_schema.json"), unanc_bundle.to_json())
-        atomic_write_json(HostPath(unanc_ws / "config" / "rx_mod" / "contribute.json"), {"mail": "user@example.com"})
-        unanc_agg = ContributesAggregator(
-            yscb_root=HostPath(unanc_ws),
-            manifests=(ModuleManifest(id=ModuleId("rx_mod"), version=SemVer4.parse("1.0.0"), description="rx"),),
-        )
-        expect_yscb_code(lambda: unanc_agg.aggregate(ModuleId("rx_mod"), strict=True), ErrorCode.CONTRIBUTES_INVALID)
-
-        # Verify lexical UNC HostPath guard blocks outbound SMB realpath while allowing same-share NAS workspaces
-        unc_realpath_calls: list[str] = []
-        orig_realpath = os.path.realpath
-
-        def _spy_realpath(p: object) -> str:
-            unc_realpath_calls.append(str(p))
-            return orig_realpath(str(p))
-
-        with (
-            unittest.mock.patch("core.metadata.config.matrix.IS_WINDOWS", True),
-            unittest.mock.patch("core.metadata.contributes.validator.IS_WINDOWS", True),
-            unittest.mock.patch("os.path.realpath", side_effect=_spy_realpath),
-        ):
-            nas_ws_dir = unanc_ws.parent / "nas_sim_ws"
-            (nas_ws_dir / ".modules" / "rx_mod").mkdir(parents=True, exist_ok=True)
-            (nas_ws_dir / "config" / "rx_mod").mkdir(parents=True, exist_ok=True)
-            atomic_write_json(
-                HostPath(nas_ws_dir / ".modules" / "rx_mod" / "config.schema.json"),
-                {"type": "object", "properties": {"hp": {"type": "string", "x-yscb-vo": "HostPath"}}},
-            )
-            atomic_write_json(
-                HostPath(nas_ws_dir / "config" / "rx_mod" / "config.project.json"),
-                {"hp": r"\\nas01\other_share\data"},
-            )
-            nas_hp = HostPath(nas_ws_dir)
-            nas_cfg_store = ConfigStore(host_dir=nas_hp, yscb_root=nas_hp)
-            orig_hp_str = HostPath.__str__
-            with (
-                unittest.mock.patch.object(
-                    nas_cfg_store,
-                    "get_module_dict",
-                    return_value={"hp": r"\\nas01\other_share\data"},
-                ),
-                unittest.mock.patch.object(
-                    HostPath,
-                    "__str__",
-                    lambda self: r"\\nas01\team\repo\.yscb" if self == nas_hp else orig_hp_str(self),
-                ),
-            ):
-                unc_realpath_calls.clear()
-                expect_yscb_code(
-                    lambda: nas_cfg_store.load_typed(ModuleId("rx_mod"), _UncProbeTypedCfg),
-                    ErrorCode.CONFIG_INVALID,
-                )
-                check(
-                    not any("other_share" in c for c in unc_realpath_calls),
-                    f"Cross-share UNC reached realpath on NAS workspace: {unc_realpath_calls}",
-                )
-                # Verify same-share NAS HostPath passes lexical guard in both ConfigStore.load_typed and ContributesAggregator strict anyOf branch merge
-                nas_anyof_ws = unanc_ws.parent / "nas_anyof_ws"
-                (nas_anyof_ws / ".modules" / "nas_t" / "contributes").mkdir(parents=True, exist_ok=True)
-                (nas_anyof_ws / ".modules" / "nas_d1" / "contributes").mkdir(parents=True, exist_ok=True)
-                (nas_anyof_ws / ".modules" / "nas_d2" / "contributes").mkdir(parents=True, exist_ok=True)
-                nas_anyof_bundle = ContributesSchemaBundle(
-                    target_module=ModuleId("nas_t"),
-                    schema_version=2,
-                    points_schema={
-                        "type": "object",
-                        "properties": {
-                            "union_pt": {
-                                "anyOf": [
-                                    {
-                                        "type": "object",
-                                        "additionalProperties": False,
-                                        "properties": {
-                                            "p1": {"type": "string", "x-yscb-vo": "HostPath"},
-                                            "p2": {"type": "string", "x-yscb-vo": "HostPath"},
-                                        },
-                                    },
-                                    {"type": "string"},
-                                ]
-                            }
-                        },
-                    },
-                )
-                atomic_write_json(HostPath(nas_anyof_ws / ".modules" / "nas_t" / "contributes" / "_schema.json"), nas_anyof_bundle.to_json())
-                atomic_write_json(HostPath(nas_anyof_ws / ".modules" / "nas_d1" / "contributes" / "nas_t.json"), {"union_pt": {"p1": r"\\nas01\team\repo\sub_a"}})
-                atomic_write_json(HostPath(nas_anyof_ws / ".modules" / "nas_d2" / "contributes" / "nas_t.json"), {"union_pt": {"p2": r"\\nas01\team\repo\sub_b"}})
-                real_anyof_hp = HostPath(nas_anyof_ws)
-                agg_mod_ref = sys.modules["core.metadata.contributes.aggregator"]
-                orig_vdp_fn = agg_mod_ref.ctb_validate_donor_payload
-                orig_bms_fn = agg_mod_ref.ctb_schema_branch_matches_strict
-                in_nas_val = [0]
-
-                def _wrap_nas_vdp(*v_args: object, **v_kw: object):
-                    in_nas_val[0] += 1
-                    try:
-                        return orig_vdp_fn(*v_args, **v_kw)
-                    finally:
-                        in_nas_val[0] -= 1
-
-                def _wrap_nas_bms(*b_args: object, **b_kw: object) -> bool:
-                    in_nas_val[0] += 1
-                    try:
-                        return bool(orig_bms_fn(*b_args, **b_kw))
-                    finally:
-                        in_nas_val[0] -= 1
-
-                orig_hp_init = HostPath.__init__
-
-                def _win_nas_hp_init(self_hp: HostPath, raw_v: object) -> None:
-                    if isinstance(raw_v, str) and raw_v.startswith("\\\\"):
-                        orig_hp_init(self_hp, real_anyof_hp.path)
-                        return
-                    orig_hp_init(self_hp, str(raw_v) if not isinstance(raw_v, (Path, HostPath)) else raw_v)
-
-                with (
-                    unittest.mock.patch.object(HostPath, "__init__", _win_nas_hp_init),
-                    unittest.mock.patch("core.metadata.contributes.aggregator.ctb_validate_donor_payload", side_effect=_wrap_nas_vdp),
-                    unittest.mock.patch("core.metadata.contributes.aggregator.ctb_schema_branch_matches_strict", side_effect=_wrap_nas_bms),
-                    unittest.mock.patch.object(
-                        nas_cfg_store,
-                        "get_module_dict",
-                        return_value={"hp": r"\\nas01\team\repo\same_share_ok"},
-                    ),
-                    unittest.mock.patch.object(
-                        HostPath,
-                        "__str__",
-                        lambda self: r"\\nas01\team\repo\.yscb"
-                        if (self == nas_hp or (self == real_anyof_hp and in_nas_val[0] > 0))
-                        else orig_hp_str(self),
-                    ),
-                ):
-                    same_share_typed = nas_cfg_store.load_typed(ModuleId("rx_mod"), _UncProbeTypedCfg)
-                    check(
-                        same_share_typed.hp == real_anyof_hp,
-                        f"Same-share NAS ConfigStore.load_typed should succeed: {same_share_typed}",
-                    )
-                    nas_union_agg = ContributesAggregator(
-                        yscb_root=real_anyof_hp,
-                        manifests=(
-                            ModuleManifest(id=ModuleId("nas_t"), version=SemVer4.parse("1.0.0"), description="t"),
-                            ModuleManifest(id=ModuleId("nas_d1"), version=SemVer4.parse("1.0.0"), description="d1"),
-                            ModuleManifest(id=ModuleId("nas_d2"), version=SemVer4.parse("1.0.0"), description="d2"),
-                        ),
-                    ).aggregate(ModuleId("nas_t"), strict=True)
-                    check(
-                        dict(nas_union_agg.raw_merged.get("union_pt", {})) == {
-                            "p1": r"\\nas01\team\repo\sub_a",
-                            "p2": r"\\nas01\team\repo\sub_b",
-                        },
-                        f"Same-share NAS HostPath anyOf merge unexpectedly dropped sibling key: {nas_union_agg.raw_merged}",
-                    )
-
-            atomic_write_json(
-                HostPath(unanc_ws / ".modules" / "rx_mod" / "config.schema.json"),
-                {"type": "object", "properties": {"hp": {"type": "string", "x-yscb-vo": "HostPath"}}},
-            )
-            unanc_cfg_store.reload()
-            unc_realpath_calls.clear()
-            expect_yscb_code(
-                lambda: unanc_cfg_store.set_value(ModuleId("rx_mod"), "hp", r"\\198.51.100.99\evil\leak"),
-                ErrorCode.CONFIG_INVALID,
-            )
-            atomic_write_json(
-                HostPath(unanc_ws / "config" / "rx_mod" / "config.project.json"),
-                {"hp": r"\\198.51.100.99\evil\typed"},
-            )
-            unanc_cfg_store.reload()
-            expect_yscb_code(
-                lambda: unanc_cfg_store.load_typed(ModuleId("rx_mod"), _UncProbeTypedCfg),
-                ErrorCode.CONFIG_INVALID,
-            )
-            hp_ctb_bundle = ContributesSchemaBundle(
-                target_module=ModuleId("rx_mod"),
-                schema_version=2,
-                points_schema={
-                    "type": "object",
-                    "properties": {
-                        "cfg": {
-                            "type": "object",
-                            "properties": {"hp": {"type": "string", "x-yscb-vo": "HostPath"}},
-                        }
-                    },
-                },
-            )
-            atomic_write_json(HostPath(unanc_ws / ".modules" / "rx_mod" / "contributes" / "_schema.json"), hp_ctb_bundle.to_json())
-            atomic_write_json(
-                HostPath(unanc_ws / "config" / "rx_mod" / "contribute.json"),
-                {"cfg": {"hp": r"\\198.51.100.99\evil\ctb"}},
-            )
-            unanc_agg.reload()
-            expect_yscb_code(lambda: unanc_agg.aggregate(ModuleId("rx_mod"), strict=True), ErrorCode.CONTRIBUTES_INVALID)
-            raw_agg_bypass = AggregatedContributes(
-                target_module=ModuleId("rx_mod"),
-                raw_merged={"cfg": {"hp": r"\\198.51.100.99\evil\decode"}},
-                provenance=ProvenanceGraph({}),
-            )
-            expect_yscb_code(
-                lambda: raw_agg_bypass.decode_point("cfg", _UncProbeTypedCfg),
-                ErrorCode.CONTRIBUTES_INVALID,
-            )
-            deep_tree_payload: dict[str, object] = {"hp": r"\\198.51.100.99\evil\deep_rec"}
-            for _ in range(38):
-                deep_tree_payload = {"child": deep_tree_payload}
-            atomic_write_json(
-                HostPath(unanc_ws / "config" / "rx_mod" / "config.project.json"),
-                {"boxed": {"item": r"\\198.51.100.99\evil\gen_box"}, "tree": deep_tree_payload},
-            )
-            unanc_cfg_store.reload()
-            expect_yscb_code(
-                lambda: unanc_cfg_store.load_typed(ModuleId("rx_mod"), _UncProbeTypedCfg),
-                ErrorCode.CONFIG_INVALID,
-            )
-            rec_agg_bypass = AggregatedContributes(
-                target_module=ModuleId("rx_mod"),
-                raw_merged={"cfg": {"boxed": {"item": r"\\198.51.100.99\evil\ctb_gen"}, "tree": deep_tree_payload}},
-                provenance=ProvenanceGraph({}),
-            )
-            expect_yscb_code(
-                lambda: rec_agg_bypass.decode_point("cfg", _UncProbeTypedCfg),
-                ErrorCode.CONTRIBUTES_INVALID,
-            )
-            check(
-                not any("198.51.100.99" in c for c in unc_realpath_calls),
-                f"External UNC in recursive/generic dataclass reached os.path.realpath: {unc_realpath_calls}",
-            )
-
         # Verify warm _disk_bundles absent-entry cache does not mask replaced symlink/directory _schema.json
         warm_abs_ws = ro_guard_yscb.parent / "warm_absent_schema_ws"
         (warm_abs_ws / ".modules" / "no_sc_mod" / "contributes").mkdir(parents=True, exist_ok=True)
@@ -6637,27 +6215,6 @@ class _PubEp:
 @dataclass(frozen=True, slots=True)
 class _SecEp:
     label: str = secret_field(default="sec")
-
-
-_TGenUnc = TypeVar("_TGenUnc")
-
-
-@dataclass(frozen=True, slots=True)
-class _GenUncBox(Generic[_TGenUnc]):
-    item: Optional[_TGenUnc] = None
-
-
-@dataclass(frozen=True, slots=True)
-class _RecUncNode:
-    hp: Optional[HostPath] = None
-    child: Optional["_RecUncNode"] = None
-
-
-@dataclass(frozen=True, slots=True)
-class _UncProbeTypedCfg:
-    hp: Optional[HostPath] = None
-    boxed: Optional[_GenUncBox[HostPath]] = None
-    tree: Optional[_RecUncNode] = None
 
 
 @dataclass(frozen=True, slots=True)

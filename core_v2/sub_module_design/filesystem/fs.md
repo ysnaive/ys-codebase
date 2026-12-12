@@ -105,7 +105,7 @@ def try_resolve_contained_subpath(root: HostPath, *parts: str) -> Optional[HostP
 def unlink_owner_under_pin(owner_path: HostPath, pin_path: HostPath, after_unlink: Callable[[], None], *, grace_timeout_sec: float=5.0) -> None:
     ...
 
-def walk_nonsymlink_dir_tree(root_dir: str, *, ignored_dir_prefixes: tuple[str, ...]=('.tmp_', '.staging_', '__pycache__'), ignored_dir_names: frozenset[str]=frozenset(), skip_non_utf8: bool=True) -> Iterator[tuple[str, tuple[os.DirEntry[str], ...]]]:
+def walk_nonsymlink_dir_tree(root_dir: str, *, ignored_dir_prefixes: tuple[str, ...]=('.tmp_', '.staging_', '__pycache__'), ignored_dir_names: frozenset[str]=frozenset()) -> Iterator[tuple[str, tuple[os.DirEntry[str], ...]]]:
     ...
 
 def write_cross_proc_owner_json(owner_path: HostPath, payload: JsonObject) -> None:

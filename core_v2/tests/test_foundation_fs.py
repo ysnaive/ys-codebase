@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import ctypes
 from enum import Enum
 import json
 import math
@@ -17,7 +16,6 @@ import sys
 import threading
 import tempfile
 import time
-import types
 import unittest.mock
 import tracemalloc
 from typing import Annotated, Callable, Generic, Literal, Mapping, Optional, Sequence, TypeVar, Union
@@ -55,7 +53,6 @@ from core.execution.rpc import (
 )
 from core.execution.runtime import WORKER_AUTH_ENV_KEY, sanitize_caller_env
 from core.filesystem.fs import (
-    walk_nonsymlink_dir_tree,
     ensure_private_dir,
     sync_tree_from_manifest,
     CrossProcessLockPaths,
@@ -1977,39 +1974,6 @@ def _verify_private_dir_and_manifest_sync_edges(tmp_root: Path) -> None:
         chmod_fail_dir = tmp_root / "priv_chmod_denied"
         with unittest.mock.patch("os.chmod", side_effect=PermissionError("simulated chmod denied")):
             expect_yscb_code(lambda: ensure_private_dir(HostPath(chmod_fail_dir)), ErrorCode.ACCESS_DENIED)
-        sim_win_dir = tmp_root / "priv_sim_win32_dacl_denied"
-        fake_wintypes = types.SimpleNamespace(
-            HANDLE=ctypes.c_void_p,
-            DWORD=ctypes.c_uint32,
-            BOOL=ctypes.c_int,
-        )
-        with (
-            unittest.mock.patch("core.filesystem.fs.atomic.IS_WINDOWS", True),
-            unittest.mock.patch("core.filesystem.fs.atomic.is_symlink_or_reparse", return_value=False),
-            unittest.mock.patch("core.filesystem.fs.atomic.wintypes", fake_wintypes, create=True),
-            unittest.mock.patch("core.filesystem.fs.atomic._WIN_GET_CURRENT_PROCESS", return_value=1, create=True),
-            unittest.mock.patch("core.filesystem.fs.atomic._WIN_CLOSE_HANDLE", return_value=1, create=True),
-            unittest.mock.patch("core.filesystem.fs.atomic._WIN_OPEN_PROCESS_TOKEN", return_value=0, create=True),
-        ):
-            expect_yscb_code(lambda: ensure_private_dir(HostPath(sim_win_dir)), ErrorCode.ACCESS_DENIED)
-        with (
-            unittest.mock.patch("core.filesystem.fs.atomic.IS_WINDOWS", True),
-            unittest.mock.patch("core.filesystem.fs.atomic.is_symlink_or_reparse", return_value=False),
-            unittest.mock.patch("core.filesystem.fs.atomic.wintypes", fake_wintypes, create=True),
-            unittest.mock.patch("core.filesystem.fs.atomic._WIN_GET_CURRENT_PROCESS", return_value=1, create=True),
-            unittest.mock.patch("core.filesystem.fs.atomic._WIN_CLOSE_HANDLE", return_value=1, create=True),
-            unittest.mock.patch("core.filesystem.fs.atomic._WIN_OPEN_PROCESS_TOKEN", return_value=1, create=True),
-            unittest.mock.patch("core.filesystem.fs.atomic._WIN_GET_TOKEN_INFO", return_value=0, create=True),
-        ):
-            expect_yscb_code(lambda: ensure_private_dir(HostPath(sim_win_dir)), ErrorCode.ACCESS_DENIED)
-    else:
-        win_fail_dir = tmp_root / "priv_win32_dacl_denied"
-        with unittest.mock.patch("core.filesystem.fs.atomic._WIN_OPEN_PROCESS_TOKEN", return_value=0):
-            expect_yscb_code(lambda: ensure_private_dir(HostPath(win_fail_dir)), ErrorCode.ACCESS_DENIED)
-        with unittest.mock.patch("core.filesystem.fs.atomic._WIN_GET_TOKEN_INFO", return_value=0):
-            expect_yscb_code(lambda: ensure_private_dir(HostPath(win_fail_dir)), ErrorCode.ACCESS_DENIED)
-        with unittest.mock.patch("core.filesystem.fs.atomic._WIN_SET_NAMED_SECURITY_INFO_W", return_value=5):
-            expect_yscb_code(lambda: ensure_private_dir(HostPath(win_fail_dir)), ErrorCode.ACCESS_DENIED)
     file_collision = tmp_root / "priv_file_collision"
     file_collision.write_bytes(b"not-a-dir")
     expect_yscb_code(lambda: ensure_private_dir(HostPath(file_collision)), ErrorCode.ACCESS_DENIED)
@@ -2488,46 +2452,6 @@ def _verify_cli_slot_redaction_map_schema_and_nested_watch_roots(tmp_root: Path)
             check(cb_done_evt.wait(timeout=3.0), "PollingDirectoryWatcher deadlocked on stop()+resync_paths() inside callback")
         finally:
             w_obj.stop()
-
-        # Verify POSIX non-UTF-8 lone surrogate isolation in walk_nonsymlink_dir_tree and is_contained_nonsymlink_path
-        if not IS_WINDOWS:
-            sur_dir = Path(lk_tmp_s) / "surrogate_scan"
-            sur_dir.mkdir(parents=True, exist_ok=True)
-            (sur_dir / "clean.txt").write_text("ok", encoding="utf-8")
-            bad_bytes_path = os.fsencode(str(sur_dir)) + b"/bad_\xff_name.txt"
-            created_non_utf8 = False
-            try:
-                fd_bad = os.open(bad_bytes_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                os.close(fd_bad)
-                created_non_utf8 = True
-            except OSError:
-                created_non_utf8 = False
-            if sys.platform.startswith("linux"):
-                check(created_non_utf8, "Linux must support creating non-UTF-8 lone-surrogate test filename")
-            if created_non_utf8:
-                walked_names = [
-                    ent.name
-                    for _d, ents in walk_nonsymlink_dir_tree(str(sur_dir), skip_non_utf8=True)
-                    for ent in ents
-                ]
-                check(
-                    walked_names == ["clean.txt"],
-                    f"walk_nonsymlink_dir_tree(skip_non_utf8=True) must isolate non-UTF-8 sibling files cleanly: {walked_names}",
-                )
-                walked_with_non_utf8 = [
-                    ent.name
-                    for _d, ents in walk_nonsymlink_dir_tree(str(sur_dir), skip_non_utf8=False)
-                    for ent in ents
-                ]
-                expected_bad_name = os.fsdecode(b"bad_\xff_name.txt")
-                check(
-                    "clean.txt" in walked_with_non_utf8 and expected_bad_name in walked_with_non_utf8,
-                    f"walk_nonsymlink_dir_tree(skip_non_utf8=False) must yield lone-surrogate entry: {walked_with_non_utf8!r}",
-                )
-                check(
-                    not is_contained_nonsymlink_path(HostPath(sur_dir), os.fsdecode(bad_bytes_path)),
-                    "is_contained_nonsymlink_path must reject lone-surrogate candidate without raising",
-                )
 
         # Verify single-segment multi-star glob matcher runs in linear time without backtracking blowup
         adv_glob_fn = compile_posix_glob_matcher("pkg/*a*a*a*a*a*a*a*a*b")

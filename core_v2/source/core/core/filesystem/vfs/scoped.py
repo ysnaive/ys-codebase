@@ -600,15 +600,6 @@ def _has_tunnel_privilege(
     return False
 
 
-def _has_lone_surrogate(text: str) -> bool:
-    """接收路徑字串 → 以嚴格 UTF-8 編碼檢測是否含孤立代理碼位（無 I/O）→ 含孤立代理回傳 `True`，否則 `False`。"""
-    try:
-        text.encode("utf-8", errors="strict")
-        return False
-    except UnicodeEncodeError:
-        return True
-
-
 def _is_raw_entry_os_readonly(raw_path: str) -> bool:
     """接收原始實體路徑字串 → 以 `os.lstat` 檢查 OS 唯讀位元 → 唯讀回傳 `True`，否則或失敗回傳 `False`。"""
     try:
@@ -628,13 +619,11 @@ def _assert_subtree_not_readonly_protected(
     *,
     owner_for_tunnel: Optional[str] = None,
 ) -> None:
-    """接收 `ReadonlyPolicy`、`HostPath` 與選填擁有者 → 走訪非 Symlink 子樹做 `lstat` 與唯讀檢查（允擁有者穿透，非 UTF-8 項目 Fail-Closed）→ 安全回傳 `None`，違規拋 `YscbError`。"""
+    """接收 `ReadonlyPolicy`、`HostPath` 與選填擁有者 → 走訪非 Symlink 子樹做 `lstat` 與唯讀檢查（允擁有者穿透）→ 安全回傳 `None`，違規拋 `YscbError`。"""
     raw_dir = str(dir_hp)
     if not os.path.isdir(raw_dir):
         return
-    unvalidated_non_utf8: Optional[str] = None
-    # Why: 強制 skip_non_utf8=False 防止孤立代理檔名或目錄名逃逸唯讀保護檢查。
-    for cur_dir, entries in walk_nonsymlink_dir_tree(raw_dir, ignored_dir_prefixes=(), skip_non_utf8=False):
+    for cur_dir, entries in walk_nonsymlink_dir_tree(raw_dir, ignored_dir_prefixes=()):
         for ent in entries:
             if ent.is_symlink():
                 continue
@@ -652,8 +641,6 @@ def _assert_subtree_not_readonly_protected(
                         ErrorCode.READONLY_VIOLATION,
                         f"Cannot delete directory '{dir_hp}' containing readonly-protected {kind} {raw_child!r}.",
                     ) from None
-                if _has_lone_surrogate(raw_child) and unvalidated_non_utf8 is None:
-                    unvalidated_non_utf8 = raw_child
                 continue
             if is_subdir:
                 continue
@@ -664,11 +651,6 @@ def _assert_subtree_not_readonly_protected(
                     ErrorCode.READONLY_VIOLATION,
                     f"Cannot delete directory '{dir_hp}' containing readonly-protected file '{child_hp}'.",
                 )
-    if unvalidated_non_utf8 is not None:
-        raise YscbError(
-            ErrorCode.ACCESS_DENIED,
-            f"Cannot delete directory '{dir_hp}' containing non-UTF-8 path {unvalidated_non_utf8!r} that cannot be validated against readonly protection.",
-        )
 
 
 def _collect_subtree_regular_files(dir_hp: HostPath, *, limit: int) -> list[tuple[HostPath, str]]:
@@ -1725,127 +1707,30 @@ class ScopedVfs:
             except ValueError:
                 return False
 
-        resolved_memo: dict[str, tuple[str, os.stat_result]] = {}
-
-        # Why: 外部暫存樹不可信，禁絕對連結與 Reparse Point，40 跳內逐段驗 `..` 真實目錄與根邊界防逃逸。
-        def _resolve_contained_path(
-            entry_raw: str,
-            hop_budget: Optional[list[int]] = None,
-            resolving: Optional[set[str]] = None,
-        ) -> tuple[str, os.stat_result]:
-            budget = hop_budget if hop_budget is not None else [0]
-            active_links = resolving if resolving is not None else set()
-            cur = os.path.normpath(entry_raw)
-            init_key = os.path.normcase(cur)
-            if init_key in resolved_memo:
-                return resolved_memo[init_key]
-            visited_chain: list[str] = []
-            while True:
-                if not _is_within_root(cur):
-                    raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing path escaping import root '{src_dir}': '{entry_raw}'")
-                cur_key = os.path.normcase(cur)
-                if cur_key in resolved_memo:
-                    ans = resolved_memo[cur_key]
-                    for v_p in visited_chain:
-                        v_key = os.path.normcase(v_p)
-                        resolved_memo[v_key] = ans
-                        active_links.discard(v_key)
-                    return ans
-                if os.path.islink(cur):
-                    norm_cur_key = os.path.normcase(cur)
-                    if norm_cur_key in active_links:
-                        raise YscbError(ErrorCode.SECURITY_GATED, f"Symlink loop during tree import: '{entry_raw}'")
-                    budget[0] += 1
-                    if budget[0] > 40:
-                        raise YscbError(ErrorCode.SECURITY_GATED, f"Symlink hop budget exceeded during tree import: '{entry_raw}'")
-                    active_links.add(norm_cur_key)
-                    visited_chain.append(cur)
-                    try:
-                        link_raw = os.readlink(cur)
-                    except OSError as exc:
-                        raise YscbError(ErrorCode.SECURITY_GATED, f"Unreadable symlink '{cur}': {exc}") from exc
-                    if (
-                        os.path.isabs(link_raw)
-                        or link_raw.startswith(("/", "\\"))
-                        or (len(link_raw) >= 2 and link_raw[1] == ":")
-                    ):
-                        raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing absolute symlink inside '{src_dir}': '{cur}' -> '{link_raw}'")
-                    hop_cur = os.path.dirname(cur)
-                    segs = [s for s in link_raw.replace("\\", "/").split("/") if s and s != "."]
-                    if not segs:
-                        cur = hop_cur
-                        continue
-                    for idx_s, seg in enumerate(segs):
-                        if seg == "..":
-                            try:
-                                pre_st = os.lstat(hop_cur)
-                            except OSError as exc:
-                                raise YscbError(
-                                    ErrorCode.SECURITY_GATED,
-                                    f"Missing intermediate directory before '..' in '{entry_raw}': {exc}",
-                                ) from exc
-                            if not stat.S_ISDIR(pre_st.st_mode):
-                                raise YscbError(
-                                    ErrorCode.SECURITY_GATED,
-                                    f"Non-directory intermediate hop before '..' in '{entry_raw}'",
-                                )
-                            hop_cur = os.path.dirname(hop_cur)
-                            if not _is_within_root(hop_cur):
-                                raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink hop escaping '{src_dir}': '{entry_raw}'")
-                            continue
-                        hop_cur = os.path.join(hop_cur, seg)
-                        if not _is_within_root(hop_cur):
-                            raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink hop escaping '{src_dir}': '{entry_raw}'")
-                        if idx_s < len(segs) - 1:
-                            if os.path.islink(hop_cur) or is_symlink_or_reparse(hop_cur):
-                                inter_resolved, inter_st = _resolve_contained_path(hop_cur, budget, active_links)
-                                if not stat.S_ISDIR(inter_st.st_mode):
-                                    raise YscbError(ErrorCode.SECURITY_GATED, f"Non-directory intermediate symlink hop in '{entry_raw}'")
-                                hop_cur = inter_resolved
-                            else:
-                                try:
-                                    inter_dir_st = os.lstat(hop_cur)
-                                except OSError as exc:
-                                    raise YscbError(
-                                        ErrorCode.SECURITY_GATED,
-                                        f"Missing intermediate directory hop in '{entry_raw}': {exc}",
-                                    ) from exc
-                                if not stat.S_ISDIR(inter_dir_st.st_mode):
-                                    raise YscbError(
-                                        ErrorCode.SECURITY_GATED,
-                                        f"Non-directory intermediate hop in '{entry_raw}'",
-                                    )
-                    cur = hop_cur
-                    continue
-                if is_symlink_or_reparse(cur):
-                    raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing non-symlink reparse point inside '{src_dir}': '{cur}'")
+        def _resolve_contained_path(entry_raw: str) -> tuple[str, os.stat_result]:
+            if os.path.islink(entry_raw):
                 try:
-                    st_final = os.lstat(cur)
+                    link_raw = os.readlink(entry_raw)
                 except OSError as exc:
-                    raise YscbError(ErrorCode.SECURITY_GATED, f"Broken or unreadable entry during tree import: '{entry_raw}' ({exc})") from exc
-                ans_final = (cur, st_final)
-                for v_p in visited_chain:
-                    v_key = os.path.normcase(v_p)
-                    resolved_memo[v_key] = ans_final
-                    active_links.discard(v_key)
-                resolved_memo[os.path.normcase(cur)] = ans_final
-                return ans_final
+                    raise YscbError(ErrorCode.SECURITY_GATED, f"Unreadable symlink '{entry_raw}': {exc}") from exc
+                if os.path.isabs(link_raw) or link_raw.startswith(("/", "\\")) or (len(link_raw) >= 2 and link_raw[1] == ":"):
+                    raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing absolute symlink inside '{src_dir}': '{entry_raw}' -> '{link_raw}'")
+            try:
+                resolved = safe_realpath(entry_raw)
+            except OSError as exc:
+                raise YscbError(ErrorCode.SECURITY_GATED, f"Broken or unreadable entry during tree import: '{entry_raw}' ({exc})") from exc
+            if not _is_within_root(resolved):
+                raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing path escaping import root '{src_dir}': '{entry_raw}'")
+            try:
+                st_final = os.lstat(resolved)
+            except OSError as exc:
+                raise YscbError(ErrorCode.SECURITY_GATED, f"Broken or unreadable entry during tree import: '{entry_raw}' ({exc})") from exc
+            return (resolved, st_final)
 
-        max_import_depth = 32
-        max_import_entries = 4096
-        max_single_bytes = 64 * 1024 * 1024
-        max_total_bytes = 256 * 1024 * 1024
-        # Why: 對不可信外部目錄強制施加最大遞迴深度、展開總項目數與累計位元組配額，並於規劃階段僅保存檔案元資料而非全樹 bytes，防禦無環菱形 Symlink DAG 組合爆炸與 OOM。
-        counters = [0, 0]
         planned_dirs: list[SemanticUri] = []
-        planned_files: list[tuple[SemanticUri, str, tuple[int, int, int, int]]] = []
+        planned_files: list[tuple[SemanticUri, str]] = []
 
         def _stage_contained(cur_phys_dir: str, rel_parts: tuple[str, ...], active_dirs: frozenset[tuple[int, int]]) -> None:
-            if len(rel_parts) > max_import_depth:
-                raise YscbError(
-                    ErrorCode.SECURITY_GATED,
-                    f"Import tree depth exceeds maximum quota ({max_import_depth}) inside '{src_dir}'.",
-                )
             try:
                 with os.scandir(cur_phys_dir) as it:
                     entries = sorted(it, key=lambda e: e.name)
@@ -1854,17 +1739,8 @@ class ScopedVfs:
             for ent in entries:
                 if is_atomic_staging_filename(ent.name):
                     continue
-                counters[0] += 1
-                if counters[0] > max_import_entries:
-                    raise YscbError(
-                        ErrorCode.SECURITY_GATED,
-                        f"Import tree expanded entry count exceeds maximum quota ({max_import_entries}) inside '{src_dir}'.",
-                    )
                 if ent.name == "@":
-                    raise YscbError(
-                        ErrorCode.SECURITY_GATED,
-                        f"Refusing reserved root segment '@' during tree import: '{ent.path}'",
-                    )
+                    raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing reserved root segment '@' during tree import: '{ent.path}'")
                 validate_relative_segment(ent.name, label="imported tree segment")
                 resolved_ent, t_st = _resolve_contained_path(ent.path)
                 next_parts = (*rel_parts, ent.name)
@@ -1873,32 +1749,13 @@ class ScopedVfs:
                 if stat.S_ISDIR(t_st.st_mode):
                     dir_sig = (int(t_st.st_dev), int(t_st.st_ino))
                     if dir_sig in active_dirs:
-                        raise YscbError(
-                            ErrorCode.SECURITY_GATED,
-                            f"Refusing cyclic directory symlink inside '{src_dir}': '{ent.path}'",
-                        )
+                        raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing cyclic directory symlink inside '{src_dir}': '{ent.path}'")
                     planned_dirs.append(target_child)
                     _stage_contained(resolved_ent, next_parts, active_dirs | {dir_sig})
                 elif stat.S_ISREG(t_st.st_mode):
-                    f_size = int(t_st.st_size)
-                    if f_size > max_single_bytes:
-                        raise YscbError(
-                            ErrorCode.SECURITY_GATED,
-                            f"Imported file exceeds single-file byte quota ({max_single_bytes}): '{ent.path}'",
-                        )
-                    counters[1] += f_size
-                    if counters[1] > max_total_bytes:
-                        raise YscbError(
-                            ErrorCode.SECURITY_GATED,
-                            f"Import tree cumulative byte size exceeds maximum quota ({max_total_bytes}) inside '{src_dir}'.",
-                        )
-                    expected_sig = (int(t_st.st_dev), int(t_st.st_ino), f_size, int(t_st.st_mtime_ns))
-                    planned_files.append((target_child, resolved_ent, expected_sig))
+                    planned_files.append((target_child, resolved_ent))
                 else:
-                    raise YscbError(
-                        ErrorCode.SECURITY_GATED,
-                        f"Refusing non-regular special file during tree import: '{ent.path}'",
-                    )
+                    raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing non-regular special file during tree import: '{ent.path}'")
 
         root_st = os.lstat(raw_root)
         _stage_contained(raw_root, (), frozenset({(int(root_st.st_dev), int(root_st.st_ino))}))
@@ -1907,53 +1764,31 @@ class ScopedVfs:
         dst_root_route, _ = self._prepare_mutation(bound_dst, force_tunnel=False)
         dst_root_hp = dst_root_route.unmasked_host_path
         if dst_root_hp is not None:
-            _assert_no_protected_submount_descendant(
-                cfg, dst_root_hp, "import tree into", forbid_any_mount_root=False
-            )
+            _assert_no_protected_submount_descendant(cfg, dst_root_hp, "import tree into", forbid_any_mount_root=False)
             if os.path.lexists(str(dst_root_hp)) and not os.path.isdir(str(dst_root_hp)):
-                raise YscbError(
-                    ErrorCode.ACCESS_DENIED,
-                    f"Import destination '{bound_dst}' collides with an existing non-directory.",
-                )
+                raise YscbError(ErrorCode.ACCESS_DENIED, f"Import destination '{bound_dst}' collides with an existing non-directory.")
         for d_uri in planned_dirs:
             d_route, _ = self._prepare_mutation(d_uri, force_tunnel=False)
             d_hp = d_route.unmasked_host_path
             if d_hp is not None:
-                _assert_no_protected_submount_descendant(
-                    cfg, d_hp, "import directory into", forbid_any_mount_root=False
-                )
+                _assert_no_protected_submount_descendant(cfg, d_hp, "import directory into", forbid_any_mount_root=False)
                 if os.path.lexists(str(d_hp)) and not os.path.isdir(str(d_hp)):
-                    raise YscbError(
-                        ErrorCode.ACCESS_DENIED,
-                        f"Import directory '{d_uri}' collides with an existing non-directory.",
-                    )
-        for f_uri, _res_ent, _exp_sig in planned_files:
+                    raise YscbError(ErrorCode.ACCESS_DENIED, f"Import directory '{d_uri}' collides with an existing non-directory.")
+        for f_uri, _res_ent in planned_files:
             f_route, _ = self._prepare_mutation(f_uri, force_tunnel=False)
             f_hp = f_route.unmasked_host_path
             if f_hp is not None:
                 _assert_no_protected_submount_descendant(cfg, f_hp, "import file over")
                 if os.path.isdir(str(f_hp)) and not os.path.islink(str(f_hp)):
-                    raise YscbError(
-                        ErrorCode.ACCESS_DENIED,
-                        f"Import file '{f_uri}' collides with an existing directory.",
-                    )
+                    raise YscbError(ErrorCode.ACCESS_DENIED, f"Import file '{f_uri}' collides with an existing directory.")
 
         self.mkdir(bound_dst, parents=True)
         for d_uri in planned_dirs:
             self.mkdir(d_uri, parents=True)
-        for f_uri, resolved_ent, expected_sig in planned_files:
-            try:
-                cur_st = os.lstat(resolved_ent)
-            except OSError as exc:
-                raise YscbError(ErrorCode.ACCESS_DENIED, f"Imported file vanished during commit: '{resolved_ent}'") from exc
-            if is_symlink_or_reparse(resolved_ent) or not stat.S_ISREG(cur_st.st_mode):
-                raise YscbError(ErrorCode.SECURITY_GATED, f"Imported file mutated into non-regular/symlink: '{resolved_ent}'")
-            cur_sig = (int(cur_st.st_dev), int(cur_st.st_ino), int(cur_st.st_size), int(cur_st.st_mtime_ns))
-            if cur_sig != expected_sig:
-                raise YscbError(ErrorCode.SECURITY_GATED, f"Concurrent modification detected during tree import: '{resolved_ent}'")
-            data = read_nofollow_regular_bytes(resolved_ent, max_bytes=max_single_bytes)
-            if data is None or len(data) != expected_sig[2]:
-                raise YscbError(ErrorCode.ACCESS_DENIED, f"Unreadable or concurrently resized regular file: '{resolved_ent}'")
+        for f_uri, resolved_ent in planned_files:
+            data = read_nofollow_regular_bytes(resolved_ent)
+            if data is None:
+                raise YscbError(ErrorCode.ACCESS_DENIED, f"Unreadable regular file during tree import: '{resolved_ent}'")
             self.write_bytes(f_uri, data)
         return len(planned_files)
 

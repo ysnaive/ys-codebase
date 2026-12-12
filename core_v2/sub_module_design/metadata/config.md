@@ -88,9 +88,6 @@ TConfig = TypeVar('TConfig')
 def extract_json_schema_defaults(schema: JsonObject, defs: JsonObject) -> MutableJsonObject:
     ...
 
-def has_regex_redos_risk(pattern: str, *, unanchored_search: bool=False) -> bool:
-    ...
-
 def lookup_compiled_module_root_default_tasks(yscb_module: object) -> frozenset[TaskId]:
     ...
 
@@ -245,7 +242,6 @@ __all__: tuple[str, ...] = (
     "SnapshotRetentionPolicy",
     "SnapshotVault",
     "extract_json_schema_defaults",
-    "has_regex_redos_risk",
     "lookup_compiled_module_root_default_tasks",
     "lookup_compiled_module_surface_meta",
     "parse_locale_chain_tokens",

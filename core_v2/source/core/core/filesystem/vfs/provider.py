@@ -302,31 +302,25 @@ def _resolve_physical_dir_target(
 
 
 def _tighten_private_moved_file(file_hp: HostPath) -> None:
-    """輸入搬移後常規檔案 HostPath file_hp -> 驗證非符號連結一般檔案並套用 POSIX 0o600 或透過原子重寫套用 Win32 擁有者專屬 DACL -> 回傳 None。"""
+    """輸入搬移後常規檔案 HostPath file_hp -> 驗證非符號連結一般檔案並於 POSIX 套用 0o600 -> 回傳 None。"""
     raw_f = str(file_hp)
     if is_symlink_or_reparse(raw_f) or has_symlink_raw_path(raw_f):
         raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink file target after private move: {raw_f}")
     st_f = os.lstat(raw_f)
     if not stat.S_ISREG(st_f.st_mode):
         raise YscbError(ErrorCode.ACCESS_DENIED, f"Private move file target is not a regular file: {raw_f}")
-    if IS_WINDOWS:
-        payload = read_nofollow_regular_bytes(raw_f, max_bytes=max(1, int(st_f.st_size) + 65536))
-        if payload is None:
-            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), raw_f)
-        atomic_write_bytes(file_hp, payload, file_mode=0o600)
-    else:
+    if not IS_WINDOWS:
         os.chmod(raw_f, 0o600)
 
 
 def _tighten_private_moved_target(dst_hp: HostPath) -> None:
-    """輸入搬移後目標 HostPath dst_hp -> 針對常規檔套用 0o600／Win32 專屬 DACL，針對目錄子樹逐層收緊目錄 0o700／DACL 與子檔案 0o600／DACL（含非 UTF-8 項目防護）-> 回傳 None。"""
+    """輸入搬移後目標 HostPath dst_hp -> 針對常規檔套用 0o600，針對目錄子樹逐層收緊目錄 0o700 與子檔案 0o600 -> 回傳 None。"""
     raw_dst = str(dst_hp)
     if is_symlink_or_reparse(raw_dst):
         raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink target after private move: {raw_dst}")
     if os.path.isdir(raw_dst):
         ensure_private_dir(dst_hp)
-        # Why: 強制 skip_non_utf8=False 防止移入 config.local 之非 UTF-8 子項未收緊權限而外洩。
-        for _cur_dir, entries in walk_nonsymlink_dir_tree(raw_dst, ignored_dir_prefixes=(), skip_non_utf8=False):
+        for _cur_dir, entries in walk_nonsymlink_dir_tree(raw_dst, ignored_dir_prefixes=()):
             for ent in entries:
                 if is_atomic_staging_filename(ent.name) or ent.is_symlink() or is_symlink_or_reparse(ent.path):
                     continue
@@ -334,21 +328,7 @@ def _tighten_private_moved_target(dst_hp: HostPath) -> None:
                 is_file = False if is_dir else ent.is_file(follow_symlinks=False)
                 if not is_dir and not is_file:
                     continue
-                try:
-                    child_hp = HostPath(ent.path)
-                except ValueError as exc:
-                    if not IS_WINDOWS:
-                        st_raw = os.lstat(ent.path)
-                        if is_dir and stat.S_ISDIR(st_raw.st_mode):
-                            os.chmod(ent.path, 0o700)
-                            continue
-                        if is_file and stat.S_ISREG(st_raw.st_mode):
-                            os.chmod(ent.path, 0o600)
-                            continue
-                    raise YscbError(
-                        ErrorCode.ACCESS_DENIED,
-                        f"Cannot tighten permissions for non-UTF-8 path in private move target: {ent.path!r}",
-                    ) from exc
+                child_hp = HostPath(ent.path)
                 if is_dir:
                     ensure_private_dir(child_hp)
                 else:

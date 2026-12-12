@@ -1,6 +1,6 @@
 """職責邊界：提供無符號連結（Nonsymlink）路徑收納解析、同目錄暫存檔原子寫入（bytes/JSON）、擁有者專屬私有目錄建立、無連結常規檔安全讀取／雜湊與宣告式目錄樹 Manifest 同步；不負責跨行程鎖協調或變更事件派發。
-信任等級：raw_path 探針承接不可信字串並攔截空字串、NUL、越界區段與任意祖先 Symlink/Reparse Point；變更型 API 要求 HostPath 並在每次開啟／取代／刪除前執行無連結驗證。
-並發與跨平台 I/O 不變量：原子寫入統一以同目錄 .tmp_<pid>_<hex12> 建立、完整寫入並 fsync 後執行 os.replace（finally 保證清理殘留暫存檔）；POSIX 強制 O_NOFOLLOW|O_NONBLOCK 與父目錄 fsync，Win32 顯式檢驗 Reparse Tag、綁定擁有者專屬 SDDL DACL 並對防毒／索引器暫時鎖檔施行有限退避重試。
+信任等級：raw_path 探針承接不可信字串並攔截空字串、NUL、越界區段與符號連結；變更型 API 要求 HostPath 並在開啟／取代／刪除前執行無連結驗證。
+並發與跨平台 I/O 不變量：原子寫入統一以同目錄 .tmp_<pid>_<hex12> 建立、完整寫入並 fsync 後執行 os.replace（finally 保證清理殘留暫存檔）；POSIX 套用 0o700/0o600 權限與父目錄 fsync，Win32 對短暫鎖檔施行有限退避重試。
 """
 
 from __future__ import annotations
@@ -27,126 +27,18 @@ from core.foundation.primitives import (
     JsonObject,
     MutableJsonObject,
     clone_strict_json_object,
-    is_disallowed_reparse_tag,
     is_valid_relative_segment,
     normalize_posix_root_alias,
-    require_pure_bool,
     require_pure_int,
     safe_realpath,
     strict_parse_json_object,
     validate_relative_segment,
 )
 
-import ctypes
-
-if IS_WINDOWS:
-    from ctypes import wintypes
-    import msvcrt
-
-    class _WinSecurityAttributes(ctypes.Structure):
-        """封裝 Win32 SECURITY_ATTRIBUTES C 結構以於建立檔案控制代碼時掛載自訂安全描述符。Post-init Invariants：nLength 吻合結構體大小、lpSecurityDescriptor 指向有效 SD 緩衝區且 bInheritHandle 固定為 False 防止子行程繼承。"""
-        _fields_ = (
-            ("nLength", wintypes.DWORD),
-            ("lpSecurityDescriptor", ctypes.c_void_p),
-            ("bInheritHandle", wintypes.BOOL),
-        )
-
-    _ADV32 = ctypes.WinDLL("advapi32", use_last_error=True)
-    _K32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _WIN_GET_CURRENT_PROCESS = _K32.GetCurrentProcess
-    _WIN_GET_CURRENT_PROCESS.argtypes = ()
-    _WIN_GET_CURRENT_PROCESS.restype = wintypes.HANDLE
-    _WIN_OPEN_PROCESS_TOKEN = _ADV32.OpenProcessToken
-    _WIN_OPEN_PROCESS_TOKEN.argtypes = (
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        ctypes.POINTER(wintypes.HANDLE),
-    )
-    _WIN_OPEN_PROCESS_TOKEN.restype = wintypes.BOOL
-    _WIN_GET_TOKEN_INFO = _ADV32.GetTokenInformation
-    _WIN_GET_TOKEN_INFO.argtypes = (
-        wintypes.HANDLE,
-        ctypes.c_int,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD),
-    )
-    _WIN_GET_TOKEN_INFO.restype = wintypes.BOOL
-    _WIN_CONVERT_SID_TO_STR = _ADV32.ConvertSidToStringSidW
-    _WIN_CONVERT_SID_TO_STR.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
-    _WIN_CONVERT_SID_TO_STR.restype = wintypes.BOOL
-    _WIN_CONVERT_STR_TO_SD = _ADV32.ConvertStringSecurityDescriptorToSecurityDescriptorW
-    _WIN_CONVERT_STR_TO_SD.argtypes = (
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(wintypes.ULONG),
-    )
-    _WIN_CONVERT_STR_TO_SD.restype = wintypes.BOOL
-    _WIN_LOCAL_FREE = _K32.LocalFree
-    _WIN_LOCAL_FREE.argtypes = (wintypes.HLOCAL,)
-    _WIN_LOCAL_FREE.restype = wintypes.HLOCAL
-    _WIN_CLOSE_HANDLE = _K32.CloseHandle
-    _WIN_CLOSE_HANDLE.argtypes = (wintypes.HANDLE,)
-    _WIN_CLOSE_HANDLE.restype = wintypes.BOOL
-    _WIN_CREATE_FILE_W = _K32.CreateFileW
-    _WIN_CREATE_FILE_W.argtypes = (
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.POINTER(_WinSecurityAttributes),
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    )
-    _WIN_CREATE_FILE_W.restype = wintypes.HANDLE
-    _WIN_GET_SECURITY_DESCRIPTOR_DACL = _ADV32.GetSecurityDescriptorDacl
-    _WIN_GET_SECURITY_DESCRIPTOR_DACL.argtypes = (
-        ctypes.c_void_p,
-        ctypes.POINTER(wintypes.BOOL),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(wintypes.BOOL),
-    )
-    _WIN_GET_SECURITY_DESCRIPTOR_DACL.restype = wintypes.BOOL
-    _WIN_SET_NAMED_SECURITY_INFO_W = _ADV32.SetNamedSecurityInfoW
-    _WIN_SET_NAMED_SECURITY_INFO_W.argtypes = (
-        wintypes.LPWSTR,
-        ctypes.c_int,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-    )
-    _WIN_SET_NAMED_SECURITY_INFO_W.restype = wintypes.DWORD
-    _WIN_INVALID_HANDLE_VAL: int = int(ctypes.c_void_p(-1).value or -1)
-
-
-class _WinSidAndAttributes(ctypes.Structure):
-    """封裝 Win32 SID_AND_ATTRIBUTES C 結構供 GetTokenInformation 解析目前行程擁有者 SID。Post-init Invariants：Sid 指標生命週期嚴格依附呼叫端配置之 TOKEN_USER 原始位元組緩衝區。"""
-    _fields_ = (
-        ("Sid", ctypes.c_void_p),
-        ("Attributes", ctypes.c_uint32),
-    )
-
 BeforeReplaceHook = Callable[[int, int, int], None]
 MAX_JSON_FILE_BYTES: Final[int] = 4 * 1024 * 1024
 IGNORED_FS_PREFIXES: Final[tuple[str, ...]] = (".tmp_", ".staging_", "__pycache__")
 _ATOMIC_STAGING_RE = re.compile(r"\.tmp_\d+_[0-9a-f]{12}$")
-_NOFOLLOW_READ_FLAGS: Final[int] = (
-    os.O_RDONLY
-    | (os.O_BINARY if IS_WINDOWS else 0)
-    | (0 if IS_WINDOWS else os.O_NOFOLLOW | os.O_NONBLOCK)
-)
-
-
-def _has_lone_surrogate(text: str) -> bool:
-    """接收字串 text，嘗試以嚴格 UTF-8 編碼檢查是否含 POSIX surrogateescape 孤立代理碼位（零磁碟 I/O）；含孤立代理回傳 True，合法 UTF-8 回傳 False。"""
-    try:
-        text.encode("utf-8")
-        return False
-    except UnicodeEncodeError:
-        return True
 
 
 def is_atomic_staging_filename(name: str) -> bool:
@@ -154,20 +46,17 @@ def is_atomic_staging_filename(name: str) -> bool:
     return _ATOMIC_STAGING_RE.search(name) is not None
 
 
-# Why: Win32 NTFS Junction 未必被 os.path.islink 識別，必須同時查驗 lstat Reparse Tag 攔截目錄掛載點逃逸。
 def is_symlink_or_reparse(raw_path: str) -> bool:
-    """接收原始路徑字串 raw_path，依序檢查 os.path.islink 及 Win32 os.lstat 之 FILE_ATTRIBUTE_REPARSE_POINT 與禁止 Reparse Tag；命中符號連結或掛載點回傳 True，路徑不存在或 OSError 回傳 False。"""
-    if os.path.islink(raw_path):
-        return True
-    if IS_WINDOWS:
-        try:
+    """接收原始路徑字串 raw_path，檢查是否為符號連結或 Windows 重解析點（含 Junction）；命中回傳 True，否則回傳 False。"""
+    try:
+        if os.path.islink(raw_path):
+            return True
+        if IS_WINDOWS:
             st = os.lstat(raw_path)
-            return bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT) and is_disallowed_reparse_tag(
-                st.st_reparse_tag
-            )
-        except OSError:
-            return False
-    return False
+            return bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return False
+    except (OSError, ValueError):
+        return False
 
 
 def resolve_contained_subpath(root: HostPath, *parts: str) -> HostPath:
@@ -212,30 +101,9 @@ def try_resolve_contained_subpath(root: HostPath, *parts: str) -> Optional[HostP
         return None
 
 
-def _step_nonsymlink_segment(cur: str, seg: str) -> Optional[str]:
-    """接收已驗證無連結之當前絕對路徑 cur 與單一區段 seg，摺疊 . / .. 或驗證區段合法性後拼接，若目標存在則以 lstat/realpath 確認非 Symlink/Reparse；回傳推進後路徑字串，非法或命中連結回傳 None。"""
-    if seg in (".", ".."):
-        if not os.path.isdir(cur) or is_symlink_or_reparse(cur):
-            return None
-        if seg == ".":
-            return cur
-        parent = os.path.dirname(cur)
-        return None if is_symlink_or_reparse(parent) else parent
-    if not is_valid_relative_segment(seg):
-        return None
-    if os.path.lexists(cur) and not os.path.isdir(cur):
-        return None
-    nxt = os.path.join(cur, seg)
-    if is_symlink_or_reparse(nxt):
-        return None
-    if os.path.lexists(nxt) and os.path.normcase(safe_realpath(nxt)) != os.path.normcase(os.path.normpath(nxt)):
-        return None
-    return nxt
-
-
 def _walk_nonsymlink_path(raw_path: str) -> Optional[str]:
-    """接收原始路徑字串 raw_path，拒絕空字串、NUL 與孤立代理字元後正規化絕對路徑與平台根別名，自磁碟根錨點逐段步進驗證全程無 Symlink/Reparse 且最終 realpath 一致；回傳無連結標準路徑字串，違規回傳 None。"""
-    if not raw_path or "\x00" in raw_path or _has_lone_surrogate(raw_path):
+    """接收原始路徑字串 raw_path，攔截空值、NUL、半限定路徑與任何符號連結；乾淨回傳標準路徑，違規回傳 None。"""
+    if not raw_path or "\x00" in raw_path:
         return None
     walk_path = normalize_posix_root_alias(raw_path)
     if is_symlink_or_reparse(walk_path):
@@ -243,103 +111,37 @@ def _walk_nonsymlink_path(raw_path: str) -> Optional[str]:
     cand = Path(walk_path)
     if (cand.drive or cand.anchor) and not cand.is_absolute():
         return None
-    sep_pat = r"[\\/]+" if IS_WINDOWS else r"/+"
-    if cand.is_absolute():
-        anchor = cand.anchor
-        if is_symlink_or_reparse(anchor):
-            return None
-        cur: Optional[str] = safe_realpath(anchor)
-        tail = walk_path[len(anchor):]
-    else:
-        cur = safe_realpath(".")
-        tail = walk_path
-    for seg in (s for s in re.split(sep_pat, tail) if s):
-        if cur is None:
-            return None
-        cur = _step_nonsymlink_segment(cur, seg)
-    if cur is None:
+    abs_p = Path(walk_path) if cand.is_absolute() else (Path(safe_realpath(".")) / walk_path)
+    anchor = abs_p.anchor
+    if not anchor or is_symlink_or_reparse(anchor):
         return None
+    cur = safe_realpath(anchor)
+    sep_pat = r"[\\/]+" if IS_WINDOWS else r"/+"
+    for seg in (s for s in re.split(sep_pat, str(abs_p)[len(anchor):]) if s):
+        if seg == ".":
+            if os.path.lexists(cur) and not os.path.isdir(cur):
+                return None
+            continue
+        if seg == "..":
+            if not os.path.isdir(cur) or is_symlink_or_reparse(cur):
+                return None
+            cur = os.path.dirname(cur)
+            if is_symlink_or_reparse(cur):
+                return None
+            continue
+        if not is_valid_relative_segment(seg):
+            return None
+        if os.path.lexists(cur) and not os.path.isdir(cur):
+            return None
+        cur = os.path.join(cur, seg)
+        if is_symlink_or_reparse(cur):
+            return None
     seps = ("/", "\\") if IS_WINDOWS else ("/",)
     if walk_path.endswith(seps) and os.path.lexists(cur) and not os.path.isdir(cur):
         return None
     if os.path.lexists(walk_path) and os.path.normcase(safe_realpath(walk_path)) != os.path.normcase(cur):
         return None
     return cur
-
-
-def _resolve_nonsymlink_root_spec(
-    root: HostPath | Path | str,
-) -> Optional[tuple[str, Optional[tuple[str, tuple[str, ...]]]]]:
-    """接收 HostPath 或字串基準根 root，優先以 _walk_nonsymlink_path 驗證整條祖先鏈無連結；若傳入非 HostPath 且因系統暫存根別名未通過，退回建構無末端連結之 (real_root, lex_spec) 配對，失敗回傳 None。"""
-    raw_root = str(root)
-    if not raw_root or "\x00" in raw_root:
-        return None
-    walked_root = _walk_nonsymlink_path(raw_root)
-    if walked_root is not None:
-        return (walked_root, None)
-    if isinstance(root, HostPath):
-        return None
-    seps = "/\\" if IS_WINDOWS else "/"
-    p_root = Path(raw_root)
-    stripped = raw_root.rstrip(seps) if len(raw_root) > len(p_root.anchor) else raw_root
-    if not stripped or is_symlink_or_reparse(stripped):
-        return None
-    abs_root = stripped if Path(stripped).is_absolute() else os.path.join(safe_realpath("."), stripped)
-    sep_pat = r"[\\/]+" if IS_WINDOWS else r"/+"
-    p_abs = Path(abs_root)
-    anchor = p_abs.anchor
-    if not anchor or is_symlink_or_reparse(anchor):
-        return None
-    segs = tuple(s for s in re.split(sep_pat, abs_root[len(anchor) :]) if s)
-    if any(s in (".", "..") or not is_valid_relative_segment(s) for s in segs):
-        return None
-    real_root = safe_realpath(abs_root)
-    if os.path.lexists(real_root) and raw_root.endswith(tuple(seps)) and not os.path.isdir(real_root):
-        return None
-    lex_spec = (os.path.normcase(anchor), tuple(os.path.normcase(s) for s in segs))
-    return (real_root, lex_spec)
-
-
-def _extract_candidate_tail_segs(
-    raw_cand: str,
-    real_root: str,
-    allowed_lex_root: Optional[tuple[str, tuple[str, ...]]],
-) -> Optional[tuple[str, ...]]:
-    """接收候選路徑字串 raw_cand 與基準根之 (real_root, lex_root)，比對詞法前綴或自根錨點無連結步進對齊 real_root 後切出相對尾段；回傳區段 tuple[str, ...]，不屬於該根或中途含連結回傳 None。"""
-    abs_cand = raw_cand if Path(raw_cand).is_absolute() else os.path.join(safe_realpath("."), raw_cand)
-    sep_pat = r"[\\/]+" if IS_WINDOWS else r"/+"
-    norm_real_root = os.path.normcase(real_root)
-    if allowed_lex_root is not None:
-        req_anchor, req_segs = allowed_lex_root
-        p_c = Path(abs_cand)
-        c_anchor = p_c.anchor
-        c_segs = tuple(s for s in re.split(sep_pat, abs_cand[len(c_anchor) :]) if s)
-        n_req = len(req_segs)
-        if (
-            c_anchor
-            and os.path.normcase(c_anchor) == req_anchor
-            and len(c_segs) >= n_req
-            and tuple(os.path.normcase(s) for s in c_segs[:n_req]) == req_segs
-        ):
-            matched_base = os.path.join(c_anchor, *c_segs[:n_req]) if n_req else c_anchor
-            if not is_symlink_or_reparse(matched_base) and os.path.normcase(safe_realpath(matched_base)) == norm_real_root:
-                return c_segs[n_req:]
-    walk_cand = normalize_posix_root_alias(abs_cand)
-    p_w = Path(walk_cand)
-    w_anchor = p_w.anchor
-    if not w_anchor or is_symlink_or_reparse(w_anchor):
-        return None
-    w_segs = tuple(s for s in re.split(sep_pat, walk_cand[len(w_anchor) :]) if s)
-    cur: Optional[str] = safe_realpath(w_anchor)
-    if os.path.normcase(cur) == norm_real_root:
-        return w_segs
-    for idx, seg in enumerate(w_segs):
-        if cur is None:
-            return None
-        cur = _step_nonsymlink_segment(cur, seg)
-        if cur is not None and os.path.normcase(cur) == norm_real_root:
-            return w_segs[idx + 1 :]
-    return None
 
 
 def is_contained_nonsymlink_path(
@@ -351,41 +153,25 @@ def is_contained_nonsymlink_path(
     ignored_dir_prefixes: tuple[str, ...] = (),
     ignored_dir_names: frozenset[str] = frozenset(),
 ) -> bool:
-    """接收基準根 root、候選路徑 candidate 與相等／型態／忽略目錄過濾旗標，擷取相對尾段並逐段檢驗無連結、忽略規則、commonpath 收納與目錄／常規檔型態；全程不拋錯並回傳 bool。"""
-    root_spec = _resolve_nonsymlink_root_spec(root)
-    raw_cand = str(candidate)
-    if (
-        root_spec is None
-        or not raw_cand
-        or "\x00" in raw_cand
-        or _has_lone_surrogate(raw_cand)
-        or is_symlink_or_reparse(raw_cand)
-    ):
+    """接收基準根與候選路徑，驗證無符號連結、commonpath 收納與忽略目錄規則；全程不拋錯回傳 bool。"""
+    raw_root, raw_cand = str(root), str(candidate)
+    if not raw_root or "\x00" in raw_root or not raw_cand or "\x00" in raw_cand or is_symlink_or_reparse(raw_cand):
         return False
-    real_root, allowed_lex_root = root_spec
-    tail_segs = _extract_candidate_tail_segs(raw_cand, real_root, allowed_lex_root)
-    if tail_segs is None:
-        return False
-    norm_root = os.path.normcase(real_root)
-    cur: Optional[str] = real_root
-    for seg in tail_segs:
-        if cur is None or (seg == ".." and os.path.normcase(cur) == norm_root):
+    real_root = _walk_nonsymlink_path(raw_root)
+    if real_root is None:
+        if isinstance(root, HostPath) or is_symlink_or_reparse(raw_root):
             return False
-        cur = _step_nonsymlink_segment(cur, seg)
-    if cur is None:
+        real_root = safe_realpath(raw_root)
+    real_cand = _walk_nonsymlink_path(raw_cand)
+    if real_cand is None:
         return False
-    seps = ("/", "\\") if IS_WINDOWS else ("/",)
-    if raw_cand.endswith(seps) and os.path.lexists(cur) and not os.path.isdir(cur):
-        return False
-    if os.path.lexists(cur) and os.path.normcase(safe_realpath(cur)) != os.path.normcase(cur):
-        return False
-    norm_cand = os.path.normcase(cur)
+    norm_root, norm_cand = os.path.normcase(real_root), os.path.normcase(real_cand)
     if norm_cand == norm_root:
         return allow_equal
     try:
         if os.path.commonpath([norm_root, norm_cand]) != norm_root:
             return False
-        rel = os.path.relpath(cur, real_root)
+        rel = os.path.relpath(real_cand, real_root)
     except ValueError:
         return False
     rel_parts = tuple(p for p in Path(rel).parts if p not in ("", "."))
@@ -461,84 +247,6 @@ def assert_no_symlink_raw_path(raw_path: str) -> None:
         raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing filesystem operation across symlink path: {raw_path}")
 
 
-def _extract_sid_pointer_from_token_user(buf: ctypes.Array[ctypes.c_char]) -> ctypes.c_void_p:
-    """接收 Win32 GetTokenInformation 填寫之 TOKEN_USER ctypes 緩衝區 buf，驗證緩衝區未截斷且 Sid 指標非 NULL；回傳有效 c_void_p SID 指標，截斷或空指標拋 YscbError(ACCESS_DENIED)。"""
-    if len(buf) < ctypes.sizeof(_WinSidAndAttributes):
-        raise YscbError(ErrorCode.ACCESS_DENIED, "Win32 GetTokenInformation returned truncated TOKEN_USER buffer.")
-    sid_addr = ctypes.cast(buf, ctypes.POINTER(_WinSidAndAttributes)).contents.Sid
-    if not sid_addr:
-        raise YscbError(ErrorCode.ACCESS_DENIED, "Win32 TOKEN_USER contained NULL owner SID pointer.")
-    return ctypes.c_void_p(sid_addr)
-
-
-@contextmanager
-def _windows_owner_only_sd(target_label: str) -> Iterator[ctypes.c_void_p]:
-    """於 Win32 環境查詢當前行程 Token User SID 並合成僅授予擁有者、SYSTEM 與內建管理員（BA）完全控制之 D:P SDDL 安全描述符指標（退出時於 finally 呼叫 LocalFree 釋放）；失敗拋 OSError 或 YscbError(ACCESS_DENIED)。"""
-    tok = wintypes.HANDLE()
-    if not _WIN_OPEN_PROCESS_TOKEN(_WIN_GET_CURRENT_PROCESS(), 0x0008, ctypes.byref(tok)):
-        err = ctypes.get_last_error()
-        raise ctypes.WinError(err, f"OpenProcessToken failed while securing {target_label} (winerr={err})")
-    try:
-        needed = wintypes.DWORD(0)
-        _WIN_GET_TOKEN_INFO(tok, 1, None, 0, ctypes.byref(needed))
-        if needed.value < ctypes.sizeof(_WinSidAndAttributes):
-            err = ctypes.get_last_error()
-            raise ctypes.WinError(err, f"GetTokenInformation size probe failed for {target_label} (winerr={err})")
-        buf = ctypes.create_string_buffer(needed.value)
-        if not _WIN_GET_TOKEN_INFO(tok, 1, ctypes.cast(buf, ctypes.c_void_p), needed, ctypes.byref(needed)):
-            err = ctypes.get_last_error()
-            raise ctypes.WinError(err, f"GetTokenInformation failed while securing {target_label} (winerr={err})")
-        sid_ptr = _extract_sid_pointer_from_token_user(buf)
-        str_sid_ptr = ctypes.c_void_p()
-        if not _WIN_CONVERT_SID_TO_STR(sid_ptr, ctypes.byref(str_sid_ptr)) or not str_sid_ptr.value:
-            err = ctypes.get_last_error()
-            raise ctypes.WinError(err, f"ConvertSidToStringSidW failed while securing {target_label} (winerr={err})")
-        try:
-            sid_text = ctypes.wstring_at(str_sid_ptr.value)
-            sddl = f"D:P(A;;FA;;;{sid_text})(A;;FA;;;SY)(A;;FA;;;BA)"
-        finally:
-            _WIN_LOCAL_FREE(str_sid_ptr)
-        sd_ptr = ctypes.c_void_p()
-        if not _WIN_CONVERT_STR_TO_SD(sddl, 1, ctypes.byref(sd_ptr), None) or not sd_ptr.value:
-            err = ctypes.get_last_error()
-            raise ctypes.WinError(err, f"ConvertStringSecurityDescriptorToSecurityDescriptorW failed (winerr={err})")
-        try:
-            yield sd_ptr
-        finally:
-            _WIN_LOCAL_FREE(sd_ptr)
-    finally:
-        _WIN_CLOSE_HANDLE(tok)
-
-
-# Why: Win32 os.chmod 無法收緊 NTFS ACL，須於 CreateFileW(CREATE_NEW, ShareMode=0) 建立當下直接綁定擁有者專屬 SDDL。
-def _open_windows_owner_only_temp_fd(tmp_path: str) -> int:
-    """於 Win32 環境掛載擁有者專屬安全描述符呼叫 CreateFileW(CREATE_NEW, dwShareMode=0) 建立獨占暫存檔並轉換為 C 執行期 fd；成功回傳 int fd，失敗確保關閉原生 HANDLE 後拋出 OSError。"""
-    with _windows_owner_only_sd(tmp_path) as sd_ptr:
-        sec_attr = _WinSecurityAttributes(
-            nLength=ctypes.sizeof(_WinSecurityAttributes),
-            lpSecurityDescriptor=sd_ptr.value,
-            bInheritHandle=False,
-        )
-        handle = _WIN_CREATE_FILE_W(
-            tmp_path,
-            0x40000000,
-            0,
-            ctypes.byref(sec_attr),
-            1,
-            0x00000080,
-            None,
-        )
-        h_int = int(handle) if handle is not None else _WIN_INVALID_HANDLE_VAL
-        if handle is None or h_int in (0, _WIN_INVALID_HANDLE_VAL):
-            err = ctypes.get_last_error()
-            raise ctypes.WinError(err, f"CreateFileW owner-only exclusive creation failed for {tmp_path} (winerr={err})")
-        try:
-            return msvcrt.open_osfhandle(h_int, os.O_WRONLY | os.O_BINARY)
-        except BaseException:
-            _WIN_CLOSE_HANDLE(handle)
-            raise
-
-
 _FSYNC_IGNORABLE_ERRNOS: Final[frozenset[int]] = frozenset(
     {
         errno.EINVAL,
@@ -591,14 +299,10 @@ def _existing_posix_file_mode(dst_str: str) -> Optional[int]:
 
 
 def _write_and_fsync_temp(tmp_path: str, data: bytes, file_mode: Optional[int]) -> None:
-    """接收同目錄暫存檔路徑 tmp_path、位元組資料與目標權限模式，以 O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW（Win32 為擁有者專屬 SDDL 控制代碼）寫入全部位元組、套用權限並執行 os.fsync 後關閉；失敗拋 OSError。"""
-    is_owner_only = file_mode is not None and (file_mode & 0o077) == 0
-    if IS_WINDOWS and is_owner_only:
-        fd = _open_windows_owner_only_temp_fd(tmp_path)
-    else:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | (0 if IS_WINDOWS else os.O_NOFOLLOW)
-        mode = file_mode if (file_mode is not None and not IS_WINDOWS) else 0o666
-        fd = os.open(tmp_path, flags, mode)
+    """接收同目錄暫存檔路徑 tmp_path、位元組資料與目標權限模式，以 O_WRONLY|O_CREAT|O_EXCL 寫入全部位元組、於 POSIX 套用權限並執行 os.fsync 後關閉；失敗拋 OSError。"""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | (os.O_BINARY if IS_WINDOWS else os.O_NOFOLLOW)
+    mode = file_mode if (file_mode is not None and not IS_WINDOWS) else 0o666
+    fd = os.open(tmp_path, flags, mode)
     try:
         f = os.fdopen(fd, "wb")
     except BaseException:
@@ -701,86 +405,8 @@ def silent_unlink_contained(root: HostPath, *parts: str) -> None:
     silent_unlink(resolved)
 
 
-def _tighten_windows_private_path_dacl(raw_target: str, *, inherit_children: bool) -> None:
-    """於 Win32 環境為既有私有目錄或常規檔案合成僅授予擁有者、SYSTEM 與內建管理員（BA）之受保護 SDDL 並呼叫 SetNamedSecurityInfoW 覆寫 DACL（finally 釋放原生緩衝區）；失敗拋 YscbError(ACCESS_DENIED)。"""
-    if not IS_WINDOWS:
-        return
-    tok = wintypes.HANDLE()
-    if not _WIN_OPEN_PROCESS_TOKEN(_WIN_GET_CURRENT_PROCESS(), 0x0008, ctypes.byref(tok)):
-        raise YscbError(ErrorCode.ACCESS_DENIED, f"Failed opening process token to secure path '{raw_target}'.")
-    try:
-        needed = wintypes.DWORD(0)
-        _WIN_GET_TOKEN_INFO(tok, 1, None, 0, ctypes.byref(needed))
-        if needed.value < ctypes.sizeof(_WinSidAndAttributes):
-            raise YscbError(
-                ErrorCode.ACCESS_DENIED,
-                f"GetTokenInformation size query failed while securing path '{raw_target}'.",
-            )
-        buf = ctypes.create_string_buffer(needed.value)
-        if not _WIN_GET_TOKEN_INFO(tok, 1, ctypes.cast(buf, ctypes.c_void_p), needed, ctypes.byref(needed)):
-            raise YscbError(
-                ErrorCode.ACCESS_DENIED,
-                f"GetTokenInformation payload query failed while securing path '{raw_target}'.",
-            )
-        sid_ptr = _extract_sid_pointer_from_token_user(buf)
-        str_sid_ptr = ctypes.c_void_p()
-        if not _WIN_CONVERT_SID_TO_STR(sid_ptr, ctypes.byref(str_sid_ptr)) or not str_sid_ptr.value:
-            raise YscbError(
-                ErrorCode.ACCESS_DENIED,
-                f"ConvertSidToStringSidW failed while securing path '{raw_target}'.",
-            )
-        try:
-            sid_text = ctypes.wstring_at(str_sid_ptr.value)
-            if inherit_children:
-                sddl = f"D:PAI(A;OICI;FA;;;{sid_text})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-            else:
-                sddl = f"D:P(A;;FA;;;{sid_text})(A;;FA;;;SY)(A;;FA;;;BA)"
-        finally:
-            _WIN_LOCAL_FREE(str_sid_ptr)
-        sd_ptr = ctypes.c_void_p()
-        if not _WIN_CONVERT_STR_TO_SD(sddl, 1, ctypes.byref(sd_ptr), None) or not sd_ptr.value:
-            raise YscbError(
-                ErrorCode.ACCESS_DENIED,
-                f"ConvertStringSecurityDescriptorToSecurityDescriptorW failed for '{raw_target}'.",
-            )
-        try:
-            dacl_present = wintypes.BOOL(False)
-            dacl_defaulted = wintypes.BOOL(False)
-            dacl_ptr = ctypes.c_void_p()
-            if not (
-                _WIN_GET_SECURITY_DESCRIPTOR_DACL(
-                    sd_ptr,
-                    ctypes.byref(dacl_present),
-                    ctypes.byref(dacl_ptr),
-                    ctypes.byref(dacl_defaulted),
-                )
-                and dacl_present.value
-            ):
-                raise YscbError(ErrorCode.ACCESS_DENIED, f"Failed building private DACL for '{raw_target}'.")
-            win_rc = _WIN_SET_NAMED_SECURITY_INFO_W(
-                ctypes.create_unicode_buffer(raw_target),
-                1,
-                0x80000004,
-                None,
-                None,
-                dacl_ptr,
-                None,
-            )
-            if win_rc != 0:
-                raise YscbError(ErrorCode.ACCESS_DENIED, f"SetNamedSecurityInfoW failed ({win_rc}) for '{raw_target}'.")
-        finally:
-            _WIN_LOCAL_FREE(sd_ptr)
-    finally:
-        _WIN_CLOSE_HANDLE(tok)
-
-
-def _tighten_windows_private_dir_dacl(raw_dir: str) -> None:
-    """接收原始目錄路徑 raw_dir，委派 _tighten_windows_private_path_dacl 套用繼承型受保護 DACL；失敗拋 YscbError(ACCESS_DENIED)。"""
-    _tighten_windows_private_path_dacl(raw_dir, inherit_children=True)
-
-
 def ensure_private_dir(target_dir: HostPath) -> None:
-    """接收目標目錄 HostPath target，驗證無連結後以 0o700 建立目錄並確認為真實非連結目錄，隨後套用 Win32 受保護擁有者 DACL 或 POSIX chmod(0o700)；非目錄或含連結拋 ValueError/YscbError。"""
+    """接收目標目錄 HostPath target，驗證無連結後以 0o700 建立目錄並於 POSIX 套用 chmod(0o700)；非目錄或含連結拋 ValueError/YscbError。"""
     if not isinstance(target_dir, HostPath):
         raise ValueError(f"ensure_private_dir requires HostPath, got {target_dir!r}")
     raw_dir = str(target_dir)
@@ -793,9 +419,7 @@ def ensure_private_dir(target_dir: HostPath) -> None:
     assert_no_symlink_raw_path(raw_dir)
     if not stat.S_ISDIR(st_dir.st_mode):
         raise YscbError(ErrorCode.ACCESS_DENIED, f"Private directory target '{raw_dir}' is not a directory.")
-    if IS_WINDOWS:
-        _tighten_windows_private_dir_dacl(raw_dir)
-    else:
+    if not IS_WINDOWS:
         try:
             os.chmod(raw_dir, 0o700)
         except OSError as exc:
@@ -922,7 +546,7 @@ def _rmtree_blocking_subdir_strict(raw_dir: str) -> None:
     """接收阻擋檔案寫入之非連結子目錄 raw_dir，透過 walk_nonsymlink_dir_tree 逆序由下而上逐一嚴格刪除內部常規檔與空子目錄，最後移除根子目錄；含連結拋 SECURITY_GATED，殘留拋 ACCESS_DENIED。"""
     _make_entry_writable_nofollow(os.path.dirname(raw_dir))
     _make_entry_writable_nofollow(raw_dir)
-    for cur_dir, entries in list(_walk_nonsymlink_dir_tree_impl(raw_dir, ignored_dir_prefixes=(), skip_non_utf8=False))[::-1]:
+    for cur_dir, entries in list(_walk_nonsymlink_dir_tree_impl(raw_dir, ignored_dir_prefixes=()))[::-1]:
         _make_entry_writable_nofollow(cur_dir)
         for ent in entries:
             if ent.is_symlink() or is_symlink_or_reparse(ent.path):
@@ -1021,7 +645,7 @@ def sync_tree_from_manifest(
         folded_targets.setdefault(rel_k, []).append(phys_p)
 
     existing_dirs: list[tuple[str, str]] = []
-    for cur_dir, entries in _walk_nonsymlink_dir_tree_impl(raw_live, ignored_dir_prefixes=(), skip_non_utf8=False):
+    for cur_dir, entries in _walk_nonsymlink_dir_tree_impl(raw_live, ignored_dir_prefixes=()):
         rel_cur = os.path.relpath(cur_dir, raw_live)
         dir_parts = () if rel_cur in ("", ".") else tuple(Path(rel_cur).parts)
         if dir_parts:
@@ -1067,7 +691,6 @@ def sync_tree_from_manifest(
         _rmdir_strict_with_retry(raw_live, "rollback root")
 
 
-# Why: 以 O_NOFOLLOW|O_NONBLOCK 開啟並核對開檔前後 (st_ino, st_dev)，同時阻斷末端 Symlink TOCTOU 掉包與命名管道 FIFO 永久阻塞。
 @contextmanager
 def _open_verified_nofollow_regular(
     raw_path: str,
@@ -1075,37 +698,22 @@ def _open_verified_nofollow_regular(
     max_bytes: Optional[int] = None,
     expected_stat: Optional[os.stat_result] = None,
 ) -> Iterator[Optional[io.BufferedReader]]:
-    """接收原始路徑 raw_path、可選位元組上限與預期 stat，驗證無連結與常規檔後以 O_RDONLY|O_NOFOLLOW|O_NONBLOCK 開啟，核對 fstat (st_ino, st_dev) 一致並切回阻塞模式產出二進位 reader（finally 必關檔）；超限回傳 None，違規拋錯。"""
+    """接收原始路徑 raw_path、可選上限與預期 stat，驗證無連結與常規檔後開啟二進位 reader（Win32 遇短暫鎖檔退避重試，finally 必關檔）；超限或非目標檔回傳 None。"""
+    flags = os.O_RDONLY | (os.O_BINARY if IS_WINDOWS else os.O_NOFOLLOW)
     max_attempts = 1 if expected_stat is not None else 6
     for attempt in range(max_attempts):
         if has_symlink_raw_path(raw_path):
             yield None
             return
-        l_st: Optional[os.stat_result] = expected_stat
-        if l_st is None:
-            try:
-                l_st = os.stat(raw_path, follow_symlinks=False)
-            except PermissionError:
-                if IS_WINDOWS and attempt + 1 < max_attempts and not has_symlink_raw_path(raw_path):
-                    time.sleep(0.005 * (attempt + 1))
-                    continue
-                raise
-            except FileNotFoundError:
-                if IS_WINDOWS and attempt + 1 < max_attempts and os.path.lexists(raw_path):
-                    continue
-                raise
-        if l_st is not None and (not stat.S_ISREG(l_st.st_mode) or (max_bytes is not None and l_st.st_size > max_bytes)):
-            yield None
-            return
         try:
-            fd = os.open(raw_path, _NOFOLLOW_READ_FLAGS)
+            l_st = expected_stat if expected_stat is not None else os.stat(raw_path, follow_symlinks=False)
+            if not stat.S_ISREG(l_st.st_mode) or (max_bytes is not None and l_st.st_size > max_bytes):
+                yield None
+                return
+            fd = os.open(raw_path, flags)
         except PermissionError:
-            if IS_WINDOWS and expected_stat is None and attempt + 1 < max_attempts and not has_symlink_raw_path(raw_path):
+            if IS_WINDOWS and attempt + 1 < max_attempts:
                 time.sleep(0.005 * (attempt + 1))
-                continue
-            raise
-        except FileNotFoundError:
-            if IS_WINDOWS and expected_stat is None and attempt + 1 < max_attempts and os.path.lexists(raw_path):
                 continue
             raise
         except OSError as exc:
@@ -1113,43 +721,25 @@ def _open_verified_nofollow_regular(
                 yield None
                 return
             raise
-        raw_io: Optional[io.BufferedReader] = None
-        fd_closed = False
         try:
             f_st = os.fstat(fd)
             if not stat.S_ISREG(f_st.st_mode) or (max_bytes is not None and f_st.st_size > max_bytes):
                 os.close(fd)
-                fd_closed = True
-            else:
-                if not IS_WINDOWS:
-                    os.set_blocking(fd, True)
-                raw_io = os.fdopen(fd, "rb")
-                fd_closed = True
+                yield None
+                return
+            if l_st.st_ino and f_st.st_ino and (f_st.st_ino, f_st.st_dev) != (l_st.st_ino, l_st.st_dev):
+                os.close(fd)
+                if expected_stat is None and attempt + 1 < max_attempts:
+                    continue
+                yield None
+                return
+            raw_io = os.fdopen(fd, "rb")
         except BaseException:
-            if not fd_closed:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
             raise
-        if raw_io is None:
-            yield None
-            return
-        if has_symlink_raw_path(raw_path):
-            raw_io.close()
-            yield None
-            return
-        same_id = (
-            True
-            if l_st is None
-            else not (l_st.st_ino and f_st.st_ino and (f_st.st_ino, f_st.st_dev) != (l_st.st_ino, l_st.st_dev))
-        )
-        if not same_id:
-            raw_io.close()
-            if expected_stat is None and attempt + 1 < max_attempts:
-                continue
-            yield None
-            return
         with raw_io as handle:
             yield handle
             return
@@ -1162,12 +752,12 @@ def read_nofollow_regular_bytes(
     max_bytes: Optional[int] = None,
     expected_stat: Optional[os.stat_result] = None,
 ) -> Optional[bytes]:
-    """接收原始路徑 raw_path、可選上限 max_bytes 與預期 stat，經 _open_verified_nofollow_regular 開啟後多讀 1 byte 偵測超限，並於 Win32 讀取後二次複驗無連結防 TOCTOU；正常回傳 bytes，超限回傳 None，缺檔或連結拋錯。"""
+    """接收原始路徑 raw_path、可選上限 max_bytes 與預期 stat，開啟常規檔並驗證不超過上限；正常回傳 bytes，超限或非目標回傳 None。"""
     with _open_verified_nofollow_regular(raw_path, max_bytes=max_bytes, expected_stat=expected_stat) as handle:
         if handle is None:
             return None
         data = handle.read(max_bytes + 1) if max_bytes is not None else handle.read()
-    if (max_bytes is not None and len(data) > max_bytes) or (IS_WINDOWS and has_symlink_raw_path(raw_path)):
+    if max_bytes is not None and len(data) > max_bytes:
         return None
     return data
 
@@ -1177,7 +767,7 @@ def hash_nofollow_regular_sha256(
     *,
     expected_stat: Optional[os.stat_result] = None,
 ) -> str:
-    """接收原始路徑 raw_path 與可選預期 stat，經 _open_verified_nofollow_regular 安全開啟常規檔後以 64KiB 區塊串流計算 SHA-256 十六進位摘要（Win32 事後複驗無連結）；成功回傳 64 字元小寫 hex 字串，不符條件回傳空字串。"""
+    """接收原始路徑 raw_path 與可選預期 stat，串流計算常規檔 SHA-256 十六進位摘要；成功回傳 64 字元小寫 hex 字串，不符條件回傳空字串。"""
     with _open_verified_nofollow_regular(raw_path, expected_stat=expected_stat) as handle:
         if handle is None:
             return ""
@@ -1187,7 +777,7 @@ def hash_nofollow_regular_sha256(
             if not chunk:
                 break
             hasher.update(chunk)
-    return "" if (IS_WINDOWS and has_symlink_raw_path(raw_path)) else hasher.hexdigest()
+    return hasher.hexdigest()
 
 
 def _try_admit_walk_dir(
@@ -1195,21 +785,15 @@ def _try_admit_walk_dir(
     real_root_norm: Optional[str],
     visited_inodes: set[tuple[int, int]],
     visited_paths: set[str],
-    *,
-    skip_non_utf8: bool = True,
 ) -> Optional[str]:
-    """接收待走訪目錄 raw_dir、正規化根路徑與已造訪路徑／inode 集合，驗證非連結真實目錄、realpath 收納於根內且無 (st_dev, st_ino) 循環後登記造訪紀錄；准入回傳 real_dir 字串，否則回傳 None。"""
-    if (skip_non_utf8 and _has_lone_surrogate(raw_dir)) or is_symlink_or_reparse(raw_dir):
+    """接收待走訪目錄 raw_dir、正規化根路徑與已造訪集合，驗證非連結真實目錄、收納於根內且無循環後登記；准入回傳 real_dir，否則回傳 None。"""
+    if is_symlink_or_reparse(raw_dir):
         return None
     try:
         st = os.lstat(raw_dir)
         if not stat.S_ISDIR(st.st_mode):
             return None
-        real_dir = (
-            os.path.realpath(raw_dir)
-            if (not skip_non_utf8 and _has_lone_surrogate(raw_dir))
-            else safe_realpath(raw_dir)
-        )
+        real_dir = safe_realpath(raw_dir)
     except OSError:
         return None
     norm_real = os.path.normcase(real_dir)
@@ -1235,14 +819,12 @@ def _walk_nonsymlink_dir_tree_impl(
     *,
     ignored_dir_prefixes: tuple[str, ...] = (".tmp_", ".staging_", "__pycache__"),
     ignored_dir_names: frozenset[str] = frozenset(),
-    skip_non_utf8: bool = True,
 ) -> Iterator[tuple[str, tuple[os.DirEntry[str], ...]]]:
-    """接收根目錄路徑字串、忽略規則與 skip_non_utf8 旗標，准入根目錄後以穩定 DFS 執行 os.scandir，跳過符號連結、inode 循環與選配隔離非 UTF-8 孤立代理項目；逐層產出 (cur_dir, entries)。"""
-    if not _has_lone_surrogate(root_dir):
-        root_dir = normalize_posix_root_alias(root_dir)
+    """接收根目錄路徑字串與忽略規則，准入根目錄後以穩定 DFS 執行 os.scandir，跳過符號連結與 inode 循環；逐層產出 (cur_dir, entries)。"""
+    root_dir = normalize_posix_root_alias(root_dir)
     visited_inodes: set[tuple[int, int]] = set()
     visited_paths: set[str] = set()
-    real_root = _try_admit_walk_dir(root_dir, None, visited_inodes, visited_paths, skip_non_utf8=skip_non_utf8)
+    real_root = _try_admit_walk_dir(root_dir, None, visited_inodes, visited_paths)
     if real_root is None:
         return
     norm_ignored_names = frozenset(os.path.normcase(n) for n in ignored_dir_names) if ignored_dir_names else frozenset()
@@ -1252,14 +834,9 @@ def _walk_nonsymlink_dir_tree_impl(
         cur_dir = stack.pop()
         try:
             with os.scandir(cur_dir) as it:
-                raw_entries = tuple(it)
+                entries = tuple(it)
         except OSError:
             continue
-        entries = (
-            tuple(ent for ent in raw_entries if not _has_lone_surrogate(ent.name))
-            if skip_non_utf8
-            else raw_entries
-        )
         yield (cur_dir, entries)
         subdirs: list[str] = []
         for ent in entries:
@@ -1281,7 +858,6 @@ def _walk_nonsymlink_dir_tree_impl(
                 real_root_norm,
                 visited_inodes,
                 visited_paths,
-                skip_non_utf8=skip_non_utf8,
             )
             if admitted is not None:
                 subdirs.append(admitted)
@@ -1293,15 +869,12 @@ def walk_nonsymlink_dir_tree(
     *,
     ignored_dir_prefixes: tuple[str, ...] = (".tmp_", ".staging_", "__pycache__"),
     ignored_dir_names: frozenset[str] = frozenset(),
-    skip_non_utf8: bool = True,
 ) -> Iterator[tuple[str, tuple[os.DirEntry[str], ...]]]:
-    """接收根目錄路徑字串 root_dir、忽略前綴／目錄名集合與 skip_non_utf8 旗標，准入根目錄後以字典序穩定 DFS 執行 os.scandir，自動跳過符號連結、越界目錄、inode 循環、忽略項與（skip_non_utf8=True 時）非 UTF-8 孤立代理項目；逐層 yield (cur_dir, entries)。"""
-    require_pure_bool(skip_non_utf8, "skip_non_utf8")
+    """接收根目錄路徑字串 root_dir 與忽略前綴／目錄名集合，准入根目錄後以字典序穩定 DFS 執行 os.scandir，跳過符號連結、越界目錄與 inode 循環；逐層 yield (cur_dir, entries)。"""
     return _walk_nonsymlink_dir_tree_impl(
         root_dir,
         ignored_dir_prefixes=ignored_dir_prefixes,
         ignored_dir_names=ignored_dir_names,
-        skip_non_utf8=skip_non_utf8,
     )
 
 

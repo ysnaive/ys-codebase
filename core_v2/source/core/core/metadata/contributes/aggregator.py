@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import heapq
 import os
 import stat
@@ -42,7 +42,6 @@ from core.metadata.config import ModuleManifest
 from core.metadata.contributes.compiler import compile_extension_points
 from core.metadata.contributes.provenance import (
     CtbProvenanceTracker,
-    CtbWorkspaceProvenanceGraph,
     ProvenanceGraph,
     ctb_join_pointer,
 )
@@ -61,7 +60,6 @@ from core.metadata.contributes.validator import (
     ctb_deref_schema,
     ctb_deref_schema_info,
     ctb_extract_unique_item_id,
-    ctb_precheck_typed_host_paths,
     ctb_schema_branch_matches_strict,
     ctb_validate_donor_payload,
     validate_locale_bundle,
@@ -78,7 +76,6 @@ class AggregatedContributes:
     raw_merged: JsonObject
     provenance: ProvenanceGraph
     warnings: tuple[ValidationIssue, ...] = ()
-    _yscb_root: Optional[HostPath] = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """輸入建構欄位 -> 驗證型別並將 raw_merged 深拷貝與遞迴凍結（無鎖無 I/O） -> 無回傳；型別或純 JSON 違規拋錯。"""
@@ -100,8 +97,6 @@ class AggregatedContributes:
             "warnings",
             require_typed_tuple(self.warnings, ValidationIssue, "AggregatedContributes.warnings"),
         )
-        bound_root = self.provenance.workspace_root if isinstance(self.provenance, CtbWorkspaceProvenanceGraph) else None
-        object.__setattr__(self, "_yscb_root", bound_root)
 
     def has_point(self, point_name: str) -> bool:
         """輸入 point_name -> 驗證非空純 str 後查唯讀 raw_merged 頂層鍵（無鎖無 I/O） -> 存在回傳 True 否則 False；非法字串拋錯。"""
@@ -122,7 +117,6 @@ class AggregatedContributes:
                 f"Extension point '{point_name}' is not present in aggregated contributes for '{self.target_module.value}'.",
             )
         try:
-            ctb_precheck_typed_host_paths(target_cls, self.raw_merged[point_name], self._yscb_root)
             decoded: TPoint = DataclassCodec.decode(target_cls, self.raw_merged[point_name])
             return decoded
         except (YscbError, TypeError, ValueError) as exc:
@@ -150,7 +144,6 @@ class AggregatedContributes:
         decoded_bucket: dict[str, TPoint] = {}
         for donor_key, donor_payload in raw_bucket.items():
             try:
-                ctb_precheck_typed_host_paths(item_cls, donor_payload, self._yscb_root)
                 decoded_item: TPoint = DataclassCodec.decode(item_cls, donor_payload)
             except (YscbError, TypeError, ValueError) as exc:
                 raise YscbError(
@@ -169,7 +162,6 @@ class _CtbMergeCtx:
     is_project_override: bool
     unique_owners: dict[str, dict[str, str]]
     issues: list[ValidationIssue]
-    yscb_root: Optional[HostPath] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -517,13 +509,11 @@ def _ctb_select_branch_for_value(
     schema: JsonObject,
     val: JsonValue,
     defs: JsonObject,
-    *,
-    yscb_root: Optional[HostPath] = None,
 ) -> JsonObject:
-    """輸入 Schema、JsonValue、$defs 與可選 yscb_root -> 展開分支後依序嘗試嚴格與寬鬆匹配，未命中回退首分支或解參照節點（無 I/O） -> 回傳單一 JsonObject 分支不拋錯。"""
+    """輸入 Schema、JsonValue 與 $defs -> 展開分支後依序嘗試嚴格與寬鬆匹配，未命中回退首分支或解參照節點（無 I/O） -> 回傳單一 JsonObject 分支不拋錯。"""
     cands = _ctb_iter_candidate_branches(schema, defs)
     for cand in cands:
-        if ctb_schema_branch_matches_strict(val, cand, defs, yscb_root=yscb_root):
+        if ctb_schema_branch_matches_strict(val, cand, defs):
             return cand
     for cand in cands:
         if _ctb_branch_matches_value(cand, val, defs):
@@ -536,18 +526,16 @@ def _ctb_resolve_compatible_branch(
     existing: JsonValue,
     incoming: JsonValue,
     defs: JsonObject,
-    *,
-    yscb_root: Optional[HostPath] = None,
 ) -> Optional[JsonObject]:
-    """輸入聯集 Schema、新舊值、$defs 與可選 yscb_root -> 求匹配分支交集並對雙映射預組淺合併驗相容性（無 I/O） -> 相容回傳共同分支，互斥變體回傳 None 觸發替換。"""
+    """輸入聯集 Schema、新舊值與 $defs -> 求匹配分支交集並對雙映射預組淺合併驗相容性（無 I/O） -> 相容回傳共同分支，互斥變體回傳 None 觸發替換。"""
     cands = _ctb_iter_candidate_branches(schema, defs)
     if len(cands) <= 1:
         return cands[0] if cands else ctb_deref_schema(schema, defs)
     strict_exist = [
-        idx for idx, c in enumerate(cands) if ctb_schema_branch_matches_strict(existing, c, defs, yscb_root=yscb_root)
+        idx for idx, c in enumerate(cands) if ctb_schema_branch_matches_strict(existing, c, defs)
     ]
     strict_inc = [
-        idx for idx, c in enumerate(cands) if ctb_schema_branch_matches_strict(incoming, c, defs, yscb_root=yscb_root)
+        idx for idx, c in enumerate(cands) if ctb_schema_branch_matches_strict(incoming, c, defs)
     ]
     exist_matches = strict_exist if strict_exist else [idx for idx, c in enumerate(cands) if _ctb_branch_matches_value(c, existing, defs)]
     inc_matches = strict_inc if strict_inc else [idx for idx, c in enumerate(cands) if _ctb_branch_matches_value(c, incoming, defs)]
@@ -560,7 +548,7 @@ def _ctb_resolve_compatible_branch(
                 if isinstance(existing, Mapping) and isinstance(incoming, Mapping):
                     preview: dict[str, JsonValue] = {**existing, **incoming}
                     ok_prev = (
-                        ctb_schema_branch_matches_strict(preview, cand, defs, yscb_root=yscb_root)
+                        ctb_schema_branch_matches_strict(preview, cand, defs)
                         if use_strict_preview
                         else _ctb_branch_matches_value(cand, preview, defs)
                     )
@@ -577,15 +565,13 @@ def _ctb_extract_child_strategy(
     raw_child_sc: JsonObject,
     defs: JsonObject,
     child_val: JsonValue,
-    *,
-    yscb_root: Optional[HostPath] = None,
 ) -> tuple[JsonObject, Optional[MergeStrategy]]:
-    """輸入原始子欄位 Schema、$defs、可選子值與 yscb_root -> 解參照保留標籤並解析顯式 x-yscb-merge（無 I/O） -> 回傳 (子 Schema, 策略或 None)。"""
+    """輸入原始子欄位 Schema、$defs 與可選子值 -> 解參照保留標籤並解析顯式 x-yscb-merge（無 I/O） -> 回傳 (子 Schema, 策略或 None)。"""
     deref_sc = _ctb_deref_preserving_meta(raw_child_sc, defs)
     raw_m = deref_sc.get("x-yscb-merge")
     if raw_m is None:
         branch_sc = (
-            _ctb_select_branch_for_value(deref_sc, child_val, defs, yscb_root=yscb_root)
+            _ctb_select_branch_for_value(deref_sc, child_val, defs)
             if child_val is not None
             else _ctb_unwrap_non_null_branch(deref_sc, defs)
         )
@@ -599,17 +585,15 @@ def _ctb_resolve_child_schema(
     key: str,
     defs: JsonObject,
     child_val: JsonValue = None,
-    *,
-    yscb_root: Optional[HostPath] = None,
 ) -> tuple[JsonObject, Optional[MergeStrategy]]:
-    """輸入父 Schema、子鍵、$defs、可選子值與 yscb_root -> 剝除非空分支查 properties 或 additionalProperties（無 I/O） -> 回傳 (子 Schema, 策略或 None)。"""
+    """輸入父 Schema、子鍵、$defs 與可選子值 -> 剝除非空分支查 properties 或 additionalProperties（無 I/O） -> 回傳 (子 Schema, 策略或 None)。"""
     resolved_parent = _ctb_unwrap_non_null_branch(parent_schema, defs)
     props = resolved_parent.get("properties")
     if isinstance(props, Mapping) and isinstance(props.get(key), Mapping):
-        return _ctb_extract_child_strategy(props[key], defs, child_val, yscb_root=yscb_root)
+        return _ctb_extract_child_strategy(props[key], defs, child_val)
     add_props = resolved_parent.get("additionalProperties")
     if isinstance(add_props, Mapping):
-        return _ctb_extract_child_strategy(add_props, defs, child_val, yscb_root=yscb_root)
+        return _ctb_extract_child_strategy(add_props, defs, child_val)
     return ({}, None)
 
 
@@ -644,7 +628,7 @@ def _ctb_seed_unique_owners_recursive(
 ) -> None:
     """輸入新節點 ptr、val、schema、$defs、donor 與上下文 -> 對 UNIQUE 層登記擁有者並遞迴走訪子樹（無 I/O） -> 原地更新 unique_owners 不拋錯。"""
     resolved = _ctb_deref_preserving_meta(schema, defs)
-    active_sc = _ctb_select_branch_for_value(resolved, val, defs, yscb_root=ctx.yscb_root)
+    active_sc = _ctb_select_branch_for_value(resolved, val, defs)
     raw_m = resolved.get("x-yscb-merge")
     if raw_m is None:
         raw_m = active_sc.get("x-yscb-merge")
@@ -661,7 +645,7 @@ def _ctb_seed_unique_owners_recursive(
             owners["__self__"] = donor
     if isinstance(val, Mapping):
         for k, v in val.items():
-            child_sc, _ = _ctb_resolve_child_schema(active_sc, k, defs, v, yscb_root=ctx.yscb_root)
+            child_sc, _ = _ctb_resolve_child_schema(active_sc, k, defs, v)
             _ctb_seed_unique_owners_recursive(ctb_join_pointer(ptr, k), v, child_sc, defs, donor, ctx)
     elif isinstance(val, list):
         pfx = active_sc.get("prefixItems")
@@ -724,13 +708,13 @@ def _ctb_merge_unique_container(
     severity = ValidationSeverity.ERROR if ctx.strict else ValidationSeverity.WARNING
 
     if isinstance(existing, dict) and isinstance(incoming, Mapping):
-        active_map_sc = _ctb_resolve_compatible_branch(schema, existing, incoming, defs, yscb_root=ctx.yscb_root)
+        active_map_sc = _ctb_resolve_compatible_branch(schema, existing, incoming, defs)
         if active_map_sc is None:
-            active_map_sc = _ctb_select_branch_for_value(schema, incoming, defs, yscb_root=ctx.yscb_root)
+            active_map_sc = _ctb_select_branch_for_value(schema, incoming, defs)
         touched_any = False
         for key, raw_inc in incoming.items():
             child_ptr = ctb_join_pointer(ptr, key)
-            child_sc, _ = _ctb_resolve_child_schema(active_map_sc, key, defs, raw_inc, yscb_root=ctx.yscb_root)
+            child_sc, _ = _ctb_resolve_child_schema(active_map_sc, key, defs, raw_inc)
             if key in existing:
                 prev_owner = owners.get(key, _UNKNOWN_UNIQUE_OWNER)
                 if not ctx.is_project_override and prev_owner != donor:
@@ -784,7 +768,7 @@ def _ctb_merge_unique_container(
         return existing
 
     if isinstance(existing, list) and isinstance(incoming, list):
-        active_list_sc = _ctb_select_branch_for_value(schema, incoming, defs, yscb_root=ctx.yscb_root)
+        active_list_sc = _ctb_select_branch_for_value(schema, incoming, defs)
         item_sc = _ctb_resolve_array_item_schema(active_list_sc, defs)
         id_to_idx: dict[str, int] = {
             ctb_extract_unique_item_id(elem): idx for idx, elem in enumerate(existing)
@@ -895,7 +879,7 @@ def _ctb_merge_node(
 
     if strategy == MergeStrategy.EXTEND:
         if isinstance(existing, list) and isinstance(incoming, list):
-            compat_list_sc = _ctb_resolve_compatible_branch(schema, existing, incoming, defs, yscb_root=ctx.yscb_root)
+            compat_list_sc = _ctb_resolve_compatible_branch(schema, existing, incoming, defs)
             if compat_list_sc is not None and "prefixItems" not in compat_list_sc:
                 dedupe = (schema.get("x-yscb-dedupe") is not False) and (
                     compat_list_sc.get("x-yscb-dedupe") is not False
@@ -904,7 +888,7 @@ def _ctb_merge_node(
         return _ctb_replace_subtree(incoming, ptr, schema, defs, donor, prov, ctx)
 
     if isinstance(existing, dict) and isinstance(incoming, Mapping):
-        compat_obj_sc = _ctb_resolve_compatible_branch(schema, existing, incoming, defs, yscb_root=ctx.yscb_root)
+        compat_obj_sc = _ctb_resolve_compatible_branch(schema, existing, incoming, defs)
         if compat_obj_sc is None:
             return _ctb_replace_subtree(incoming, ptr, schema, defs, donor, prov, ctx)
         if not incoming:
@@ -913,7 +897,7 @@ def _ctb_merge_node(
         any_child_touched = False
         for key, raw_inc in incoming.items():
             child_ptr = ctb_join_pointer(ptr, key)
-            child_sc, explicit_strat = _ctb_resolve_child_schema(compat_obj_sc, key, defs, raw_inc, yscb_root=ctx.yscb_root)
+            child_sc, explicit_strat = _ctb_resolve_child_schema(compat_obj_sc, key, defs, raw_inc)
             if key in existing:
                 eff_strat = explicit_strat if explicit_strat is not None else MergeStrategy.MERGE
                 existing[key] = _ctb_merge_node(
@@ -932,7 +916,7 @@ def _ctb_merge_node(
         return existing
 
     if isinstance(existing, list) and isinstance(incoming, list):
-        compat_arr_sc = _ctb_resolve_compatible_branch(schema, existing, incoming, defs, yscb_root=ctx.yscb_root)
+        compat_arr_sc = _ctb_resolve_compatible_branch(schema, existing, incoming, defs)
         if compat_arr_sc is None or "prefixItems" in schema or "prefixItems" in compat_arr_sc:
             return _ctb_replace_subtree(incoming, ptr, schema, defs, donor, prov, ctx)
         dedupe = (schema.get("x-yscb-dedupe") is not False) and (compat_arr_sc.get("x-yscb-dedupe") is not False)
@@ -1759,7 +1743,6 @@ def _ctb_apply_validated_donor_points(
     unique_owners: dict[str, dict[str, str]],
     issues: list[ValidationIssue],
     donor_bucket_overrides: Optional[Mapping[str, Mapping[str, MutableJsonObject]]] = None,
-    yscb_root: Optional[HostPath] = None,
 ) -> None:
     """輸入累積 raw_merged、淨化擴充點與桶覆寫、Bundle、溯源器及唯一鍵表 -> 套用專案桶覆寫與分桶或策略合併並更新溯源（無 I/O） -> 原地更新無回傳不拋錯。"""
     if (not sanitized_points and not donor_bucket_overrides) or bundle is None:
@@ -1775,7 +1758,6 @@ def _ctb_apply_validated_donor_points(
         is_project_override=is_project_override,
         unique_owners=unique_owners,
         issues=issues,
-        yscb_root=yscb_root,
     )
 
     if is_project_override and donor_bucket_overrides:
@@ -2221,7 +2203,6 @@ class ContributesAggregator:
                 strict=strict,
                 is_project_override=False,
                 existing_merged=raw_merged,
-                yscb_root=yscb_root,
             )
             if record_read_issues:
                 issues.extend(val_res.issues)
@@ -2245,7 +2226,6 @@ class ContributesAggregator:
                 prov=prov,
                 unique_owners=unique_owners,
                 issues=issues,
-                yscb_root=yscb_root,
             )
 
     @staticmethod
@@ -2424,7 +2404,6 @@ class ContributesAggregator:
                     is_project_override=True,
                     existing_merged=raw_merged,
                     installed_donor_ids=installed_donor_set,
-                    yscb_root=yscb_root,
                 )
                 issues.extend(proj_val.issues)
                 eff_proj_points, eff_proj_bucket_ov = _ctb_validate_core_builtin_extras(
@@ -2451,7 +2430,6 @@ class ContributesAggregator:
                     unique_owners=unique_owners,
                     issues=issues,
                     donor_bucket_overrides=eff_proj_bucket_ov,
-                    yscb_root=yscb_root,
                 )
 
         warnings_tuple = tuple(i for i in issues if i.severity == ValidationSeverity.WARNING)
@@ -2570,7 +2548,6 @@ class ContributesAggregator:
             is_project_override=is_proj,
             existing_merged=proj_base_merged,
             installed_donor_ids=installed_ids_for_proj,
-            yscb_root=yscb_root,
         )
         all_issues: list[ValidationIssue] = list(res.issues)
         inferred_donor: Optional[ModuleId] = None

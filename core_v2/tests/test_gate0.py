@@ -85,10 +85,6 @@ _IMMUTABLE_GLOBAL_CALLS: Final[frozenset[str]] = frozenset(
         "Struct",
         "_resolve_msg_dontwait",
         "isfile",
-        "IPv4Address",
-        "IPv4Network",
-        "IPv6Network",
-        "_SsrfSpecialNetworks",
     }
 )
 _IMMUTABLE_CLASS_EXTRA_CALLS: Final[frozenset[str]] = frozenset({"field", "auto", "DaemonConnectionConfig"})

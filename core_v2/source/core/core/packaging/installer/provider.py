@@ -1,21 +1,18 @@
 """職責:提供HTTPS/本機/build與同版源碼打包擷取
-信任:URL/URI/源碼不可信,行SSRF與無連結驗證
-不變量:重導單向收緊防重綁定;限20MiB驗簽替換
+信任:URL/URI/源碼不可信,行協定、跳數、大小與無連結驗證
+不變量:非loopback強制HTTPS與重導禁降級;限20MiB驗簽替換
 """
 
 from __future__ import annotations
 
 import fnmatch
-from http.client import HTTPConnection, HTTPException, HTTPMessage, HTTPSConnection
+from http.client import HTTPException, HTTPMessage
 from dataclasses import dataclass
 import io
-import ipaddress
 import json
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import re
-import socket
-import ssl
 import stat
 import threading
 import time
@@ -109,479 +106,40 @@ def ins_is_http_provider(raw_provider: str) -> bool:
     return lowered.startswith(("http://", "https://"))
 
 
-@dataclass(frozen=True, slots=True)
-class _SsrfSpecialNetworks:
-    """SSRF網段DTO;凍結NAT64等"""
-    nat64_well_known: ipaddress.IPv6Network
-    nat64_local: ipaddress.IPv6Network
-    cgnat_shared: ipaddress.IPv4Network
-    this_host_v4: ipaddress.IPv4Network
-    cloud_metadata_cgnat: ipaddress.IPv4Address
-    cloud_metadata_ipv6: ipaddress.IPv6Address
-
-
-_SSRF_SPECIAL_NETWORKS: Final[_SsrfSpecialNetworks] = _SsrfSpecialNetworks(
-    nat64_well_known=ipaddress.IPv6Network("64:ff9b::/96"),
-    nat64_local=ipaddress.IPv6Network("64:ff9b:1::/48"),
-    cgnat_shared=ipaddress.IPv4Network("100.64.0.0/10"),
-    this_host_v4=ipaddress.IPv4Network("0.0.0.0/8"),
-    cloud_metadata_cgnat=ipaddress.IPv4Address("100.100.100.200"),
-    cloud_metadata_ipv6=ipaddress.IPv6Address("fd00:ec2::254"),
-)
-
-
-class _SharedSslContextHolder:
-    """SSL持有者;_LOCK護單例"""
-    _LOCK: ClassVar[threading.Lock] = threading.Lock()
-    _CTX: ClassVar[Optional[ssl.SSLContext]] = None
-
-    @classmethod
-    def get(cls) -> ssl.SSLContext:
-        """入cls->雙檢鎖建SSL->回實例"""
-        if cls._CTX is not None:
-            return cls._CTX
-        with cls._LOCK:
-            if cls._CTX is None:
-                cls._CTX = ssl.create_default_context()
-            return cls._CTX
-
-
-def _classify_ip_tier(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
-    """入IP->拆隧道分級->回str"""
-    special = _SSRF_SPECIAL_NETWORKS
-    if isinstance(ip_obj, ipaddress.IPv6Address):
-        if ip_obj == special.cloud_metadata_ipv6:
-            return "forbidden"
-        if ip_obj.ipv4_mapped is not None:
-            return _classify_ip_tier(ip_obj.ipv4_mapped)
-        if ip_obj in special.nat64_local:
-            return "forbidden"
-        if ip_obj in special.nat64_well_known:
-            embedded_v4 = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
-            mapped_nat_tier = _classify_ip_tier(embedded_v4)
-            return "forbidden" if mapped_nat_tier in ("forbidden", "loopback") else mapped_nat_tier
-        if ip_obj.sixtofour is not None:
-            return _classify_ip_tier(ip_obj.sixtofour)
-        if ip_obj.teredo is not None:
-            srv_tier = _classify_ip_tier(ip_obj.teredo[0])
-            cli_tier = _classify_ip_tier(ip_obj.teredo[1])
-            if "forbidden" in (srv_tier, cli_tier) or {srv_tier, cli_tier} == {"loopback", "private_lan"}:
-                return "forbidden"
-            if "loopback" in (srv_tier, cli_tier):
-                return "loopback"
-            if "private_lan" in (srv_tier, cli_tier):
-                return "private_lan"
-            return "public"
-    if isinstance(ip_obj, ipaddress.IPv4Address):
-        if ip_obj == special.cloud_metadata_cgnat or ip_obj in special.this_host_v4:
-            return "forbidden"
-        if ip_obj in special.cgnat_shared:
-            return "private_lan"
-    if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
-        return "forbidden"
-    if ip_obj.is_loopback:
-        return "loopback"
-    if ip_obj.is_reserved:
-        return "forbidden"
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.is_site_local:
-        return "private_lan"
-    if ip_obj.is_global:
-        return "public"
-    return "private_lan"
-
-
-def _allowed_dest_tiers_for_origin(origin_tier: str) -> frozenset[str]:
-    """入tier->查目標層->回set"""
-    if origin_tier == "loopback":
-        return frozenset({"loopback", "public"})
-    if origin_tier == "private_lan":
-        return frozenset({"private_lan", "public"})
-    if origin_tier == "public":
-        return frozenset({"public"})
-    return frozenset()
-
-
 def _is_loopback_http_host(raw_host: str) -> bool:
     """入host->判迴路->回bool"""
     clean = raw_host.strip().rstrip(".").lower().strip("[]")
-    if not clean:
-        return False
-    if clean == "localhost" or clean.endswith(".localhost"):
-        return True
-    try:
-        ip_obj = ipaddress.ip_address(clean.split("%", 1)[0])
-    except ValueError:
-        return False
-    if isinstance(ip_obj, ipaddress.IPv6Address) and (
-        ip_obj.ipv4_mapped is not None or ip_obj.sixtofour is not None or ip_obj.teredo is not None
-    ):
-        return False
-    return ip_obj.is_loopback
+    return clean in _LOOPBACK_HOSTS or clean.endswith(".localhost")
 
 
-def _classify_host_origin_tier(hostname: str) -> str:
-    """入host->解DNS拒混層->回str"""
-    clean = hostname.strip().rstrip(".").lower().strip("[]")
-    if not clean:
-        return "forbidden"
-    if clean in _LOOPBACK_HOSTS or clean.endswith(".localhost"):
-        return "loopback"
-    try:
-        ip_lit = ipaddress.ip_address(clean.split("%", 1)[0])
-        if isinstance(ip_lit, ipaddress.IPv6Address) and (
-            ip_lit.ipv4_mapped is not None or ip_lit.sixtofour is not None or ip_lit.teredo is not None
-        ):
-            tun_tier = _classify_ip_tier(ip_lit)
-            return "forbidden" if tun_tier == "loopback" else tun_tier
-        return _classify_ip_tier(ip_lit)
-    except ValueError:
-        pass
-    try:
-        infos = socket.getaddrinfo(clean, None, type=socket.SOCK_STREAM)
-    except OSError:
-        return "public"
-    if not infos:
-        return "public"
-    tiers: set[str] = set()
-    for info in infos:
-        addr_raw = info[4][0]
-        if not isinstance(addr_raw, str):
-            return "forbidden"
-        try:
-            tiers.add(_classify_ip_tier(ipaddress.ip_address(addr_raw.split("%", 1)[0])))
-        except ValueError:
-            return "forbidden"
-    if "forbidden" in tiers or "loopback" in tiers or len(tiers) > 1:
-        return "forbidden"
-    if "private_lan" in tiers:
-        return "private_lan"
-    return "public"
-
-
-def _reject_ssrf_connection(message: str, *, raise_security_error: bool) -> NoReturn:
+def _reject_http_url(message: str, *, raise_security_error: bool) -> NoReturn:
     """入msg->拋安全錯|URLError->阻斷"""
     if raise_security_error:
         raise YscbError(ErrorCode.SECURITY_GATED, message)
     raise URLError(message)
 
 
-@dataclass(frozen=True, slots=True)
-class _ResolvedAddrCandidate:
-    """位址DTO;凍結af/sa/tier"""
-    af: int
-    socktype: int
-    proto: int
-    sa: tuple[object, ...]
-    tier: str
-    addr_raw: str
-    is_link_local: bool
-
-
-def _open_verified_provider_socket(
-    host: str,
-    port: int,
-    timeout: Optional[float],
-    source_address: Optional[tuple[str, int]],
-    allowed_tiers: frozenset[str],
-    *,
-    raise_security_error: bool,
-) -> tuple[socket.socket, str]:
-    """入host/port->驗DNS連->回tuple"""
-    clean = host.strip().lower().strip("[]")
-    if not clean:
-        _reject_ssrf_connection("Empty target host in HTTP(S) connection.", raise_security_error=raise_security_error)
-    infos = socket.getaddrinfo(clean, port, 0, socket.SOCK_STREAM)
-    if not infos:
-        raise OSError(f"Unable to resolve host '{host}'.")
-    resolved_candidates: list[_ResolvedAddrCandidate] = []
-    for af, socktype, proto, _canon, sa in infos:
-        addr_raw = sa[0]
-        if not isinstance(addr_raw, str):
-            _reject_ssrf_connection(
-                f"Unsupported socket address for host '{host}'.",
-                raise_security_error=raise_security_error,
-            )
-        try:
-            ip_obj = ipaddress.ip_address(addr_raw.split("%", 1)[0])
-        except ValueError:
-            _reject_ssrf_connection(
-                f"Invalid resolved IP '{addr_raw}' for host '{host}'.",
-                raise_security_error=raise_security_error,
-            )
-        tier = _classify_ip_tier(ip_obj)
-        resolved_candidates.append(
-            _ResolvedAddrCandidate(af, socktype, proto, sa, tier, addr_raw, bool(ip_obj.is_link_local))
-        )
-    if _is_loopback_http_host(clean) and any(c.tier == "loopback" for c in resolved_candidates):
-        resolved_candidates = [c for c in resolved_candidates if not c.is_link_local]
-    for cand in resolved_candidates:
-        if cand.tier not in allowed_tiers:
-            _reject_ssrf_connection(
-                f"Refusing connection to '{host}' ({cand.addr_raw}, tier={cand.tier}); allowed={sorted(allowed_tiers)}.",
-                raise_security_error=raise_security_error,
-            )
-    last_err: Optional[OSError] = None
-    for cand in resolved_candidates:
-        af, socktype, proto, sa, conn_tier = cand.af, cand.socktype, cand.proto, cand.sa, cand.tier
-        sock: Optional[socket.socket] = None
-        try:
-            sock = socket.socket(af, socktype, proto)
-            if timeout is not None:
-                sock.settimeout(timeout)
-            if source_address is not None:
-                sock.bind(source_address)
-            sock.connect(sa)
-            return (sock, conn_tier)
-        except OSError as exc:
-            last_err = exc
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-    if last_err is not None:
-        raise last_err
-    raise OSError(f"Failed to connect to '{host}:{port}'.")
-
-
-def _split_http_authority_host_port(authority: str, *, default_port: int) -> tuple[str, int]:
-    """入auth->拆主機埠->回tuple"""
-    parsed = urlparse(f"http://{authority}")
-    host_val = parsed.hostname or authority
-    port_val = parsed.port if parsed.port is not None else default_port
-    return (host_val, port_val)
-
-
-class _ProviderHttpTierBudget:
-    """層級預算器;重導交集收緊"""
-    __slots__ = ("_allowed_tiers",)
-
-    def __init__(self, initial_tiers: frozenset[str]) -> None:
-        """入tiers->存槽位->init"""
-        self._allowed_tiers = initial_tiers
-
-    @property
-    def allowed_tiers(self) -> frozenset[str]:
-        """入self->讀允許層->回set"""
-        return self._allowed_tiers
-
-    def narrow(self, next_tiers: frozenset[str]) -> None:
-        """入tiers->交集收緊->回None"""
-        self._allowed_tiers = self._allowed_tiers & next_tiers
-
-
-class _PinnedProviderHttpConnection(HTTPConnection):
-    """受控HTTP連線;禁隧道限迴路"""
-    def __init__(
-        self,
-        host: str,
-        *,
-        tier_budget: _ProviderHttpTierBudget,
-        raise_security_error: bool,
-        timeout: Optional[float] = None,
-        source_address: Optional[tuple[str, int]] = None,
-        blocksize: int = 8192,
-    ) -> None:
-        """入host/預算->建父類->init"""
-        if timeout is None:
-            super().__init__(host, source_address=source_address, blocksize=blocksize)
-        else:
-            super().__init__(host, timeout=timeout, source_address=source_address, blocksize=blocksize)
-        self._target_host, self._target_port = _split_http_authority_host_port(host, default_port=80)
-        self._conn_timeout = timeout
-        self._conn_source_address = source_address
-        self._tier_budget = tier_budget
-        self._raise_security_error = raise_security_error
-        self._pinned_tunnel_host: Optional[str] = None
-
-    def set_tunnel(
-        self,
-        host: str,
-        port: Optional[int] = None,
-        headers: Optional[Mapping[str, str]] = None,
-    ) -> None:
-        """入host->記主機攔截->委派"""
-        self._pinned_tunnel_host = host
-        super().set_tunnel(host, port=port, headers=headers)
-
-    def connect(self) -> None:
-        """入self->限迴路連->收緊"""
-        if self._pinned_tunnel_host is not None:
-            _reject_ssrf_connection(
-                "HTTP CONNECT proxy tunneling is forbidden for package provider connections.",
-                raise_security_error=self._raise_security_error,
-            )
-        eff_tmo = self._conn_timeout if isinstance(self._conn_timeout, (int, float)) else None
-        sock, conn_tier = _open_verified_provider_socket(
-            self._target_host,
-            self._target_port,
-            eff_tmo,
-            self._conn_source_address,
-            self._tier_budget.allowed_tiers & frozenset({"loopback"}),
-            raise_security_error=self._raise_security_error,
-        )
-        self._tier_budget.narrow(_allowed_dest_tiers_for_origin(conn_tier))
-        self.sock = sock
-
-
-class _PinnedProviderHttpsConnection(HTTPSConnection):
-    """受控HTTPS連線;禁隧道握TLS"""
-    def __init__(
-        self,
-        host: str,
-        *,
-        tier_budget: _ProviderHttpTierBudget,
-        raise_security_error: bool,
-        timeout: Optional[float] = None,
-        source_address: Optional[tuple[str, int]] = None,
-        context: Optional[ssl.SSLContext] = None,
-        blocksize: int = 8192,
-    ) -> None:
-        """入host/SSL->綁憑證->init"""
-        eff_ctx = context if context is not None else _SharedSslContextHolder.get()
-        if timeout is None:
-            super().__init__(host, source_address=source_address, context=eff_ctx, blocksize=blocksize)
-        else:
-            super().__init__(
-                host,
-                timeout=timeout,
-                source_address=source_address,
-                context=eff_ctx,
-                blocksize=blocksize,
-            )
-        self._target_host, self._target_port = _split_http_authority_host_port(host, default_port=443)
-        self._conn_timeout = timeout
-        self._conn_source_address = source_address
-        self._tier_budget = tier_budget
-        self._raise_security_error = raise_security_error
-        self._ssl_ctx = eff_ctx
-        self._pinned_tunnel_host: Optional[str] = None
-
-    def set_tunnel(
-        self,
-        host: str,
-        port: Optional[int] = None,
-        headers: Optional[Mapping[str, str]] = None,
-    ) -> None:
-        """入host->記主機攔截->委派"""
-        self._pinned_tunnel_host = host
-        super().set_tunnel(host, port=port, headers=headers)
-
-    def connect(self) -> None:
-        """入self->拒隧道握TLS->失敗關fd"""
-        if self._pinned_tunnel_host is not None:
-            _reject_ssrf_connection(
-                "HTTP CONNECT proxy tunneling is forbidden for package provider connections.",
-                raise_security_error=self._raise_security_error,
-            )
-        eff_tmo = self._conn_timeout if isinstance(self._conn_timeout, (int, float)) else None
-        raw_sock, conn_tier = _open_verified_provider_socket(
-            self._target_host,
-            self._target_port,
-            eff_tmo,
-            self._conn_source_address,
-            self._tier_budget.allowed_tiers,
-            raise_security_error=self._raise_security_error,
-        )
-        self._tier_budget.narrow(_allowed_dest_tiers_for_origin(conn_tier))
-        try:
-            sni_host = self._target_host.strip("[]")
-            self.sock = self._ssl_ctx.wrap_socket(raw_sock, server_hostname=sni_host)
-        except BaseException:
-            try:
-                raw_sock.close()
-            except OSError:
-                pass
-            raise
-
-
-class _PinnedProviderHttpHandler(urllib.request.HTTPHandler):
-    """HTTP處理器;注入受控工廠"""
-    def __init__(self, *, tier_budget: _ProviderHttpTierBudget, raise_security_error: bool) -> None:
-        """入預算->存策略->init"""
-        super().__init__()
-        self._tier_budget = tier_budget
-        self._raise_security_error = raise_security_error
-
-    def _make_conn(
-        self,
-        host: str,
-        timeout: Optional[float] = None,
-        source_address: Optional[tuple[str, int]] = None,
-        blocksize: int = 8192,
-    ) -> HTTPConnection:
-        """入host->建HTTP連線->回conn"""
-        return _PinnedProviderHttpConnection(
-            host,
-            tier_budget=self._tier_budget,
-            raise_security_error=self._raise_security_error,
-            timeout=timeout,
-            source_address=source_address,
-            blocksize=blocksize,
-        )
-
-    def http_open(self, req: urllib.request.Request) -> object:
-        """入req->受控do_open->回resp"""
-        return self.do_open(self._make_conn, req)
-
-
-class _PinnedProviderHttpsHandler(urllib.request.HTTPSHandler):
-    """HTTPS處理器;注入TLS工廠"""
-    def __init__(self, *, tier_budget: _ProviderHttpTierBudget, raise_security_error: bool) -> None:
-        """入預算->存策略->init"""
-        super().__init__()
-        self._tier_budget = tier_budget
-        self._raise_security_error = raise_security_error
-
-    def _make_conn(
-        self,
-        host: str,
-        timeout: Optional[float] = None,
-        source_address: Optional[tuple[str, int]] = None,
-        context: Optional[ssl.SSLContext] = None,
-        blocksize: int = 8192,
-    ) -> HTTPSConnection:
-        """入host->建HTTPS連線->回conn"""
-        return _PinnedProviderHttpsConnection(
-            host,
-            tier_budget=self._tier_budget,
-            raise_security_error=self._raise_security_error,
-            timeout=timeout,
-            source_address=source_address,
-            context=context,
-            blocksize=blocksize,
-        )
-
-    def https_open(self, req: urllib.request.Request) -> object:
-        """入req->安全do_open->回resp"""
-        return self.do_open(self._make_conn, req)
-
-
 class _SafeHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """安全重導器;限5跳禁降級收緊"""
-    def __init__(self, *, tier_budget: _ProviderHttpTierBudget, raise_security_error: bool) -> None:
-        """入預算->歸零計數->init"""
+    """精簡標準重導器;限跳數、驗協定與非loopback禁明文HTTP、異常前關fp"""
+
+    def __init__(self, *, raise_security_error: bool, max_redirects: int = _MAX_HTTP_REDIRECTS) -> None:
+        """入旗標與上限->初始化跳數->init"""
         super().__init__()
-        self._tier_budget = tier_budget
         self._raise_security_error = raise_security_error
+        self._max_redirects = max_redirects
         self._redirect_count = 0
 
     def _reject_redirect(self, message: str, fp: Optional[IO[bytes]] = None) -> NoReturn:
-        """入msg/fp->關fp拋錯->阻斷"""
+        """入msg/fp->先關fp再拋錯->阻斷"""
         if fp is not None:
             try:
                 fp.close()
             except OSError:
                 pass
-        _reject_ssrf_connection(message, raise_security_error=self._raise_security_error)
+        _reject_http_url(message, raise_security_error=self._raise_security_error)
 
-    def _precheck_redirect_headers(
-        self,
-        req: urllib.request.Request,
-        fp: IO[bytes],
-        headers: HTTPMessage,
-    ) -> None:
-        """入hdrs->驗控制碼帳密->拋錯"""
+    def _check_redirect_location(self, req: urllib.request.Request, fp: IO[bytes], headers: HTTPMessage) -> None:
+        """入hdrs->驗控制字元、合法協定與禁內嵌憑證->違規先關fp拋錯"""
         raw_loc = headers.get("location")
         if raw_loc is None:
             raw_loc = headers.get("uri")
@@ -607,18 +165,6 @@ class _SafeHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
         if dst_parsed.username is not None or dst_parsed.password is not None or "@" in (dst_parsed.netloc or ""):
             self._reject_redirect("Embedded credentials forbidden in HTTP redirect target URL.", fp=fp)
 
-    def http_error_301(
-        self,
-        req: urllib.request.Request,
-        fp: IO[bytes],
-        code: int,
-        msg: str,
-        headers: HTTPMessage,
-    ) -> Optional[IO[bytes]]:
-        """入301->預檢委派->回resp"""
-        self._precheck_redirect_headers(req, fp, headers)
-        return super().http_error_301(req, fp, code, msg, headers)
-
     def http_error_302(
         self,
         req: urllib.request.Request,
@@ -627,45 +173,11 @@ class _SafeHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
         msg: str,
         headers: HTTPMessage,
     ) -> Optional[IO[bytes]]:
-        """入302->預檢委派->回resp"""
-        self._precheck_redirect_headers(req, fp, headers)
+        """入30x->先驗Location再委派->回resp"""
+        self._check_redirect_location(req, fp, headers)
         return super().http_error_302(req, fp, code, msg, headers)
 
-    def http_error_303(
-        self,
-        req: urllib.request.Request,
-        fp: IO[bytes],
-        code: int,
-        msg: str,
-        headers: HTTPMessage,
-    ) -> Optional[IO[bytes]]:
-        """入303->預檢委派->回resp"""
-        self._precheck_redirect_headers(req, fp, headers)
-        return super().http_error_303(req, fp, code, msg, headers)
-
-    def http_error_307(
-        self,
-        req: urllib.request.Request,
-        fp: IO[bytes],
-        code: int,
-        msg: str,
-        headers: HTTPMessage,
-    ) -> Optional[IO[bytes]]:
-        """入307->預檢委派->回resp"""
-        self._precheck_redirect_headers(req, fp, headers)
-        return super().http_error_307(req, fp, code, msg, headers)
-
-    def http_error_308(
-        self,
-        req: urllib.request.Request,
-        fp: IO[bytes],
-        code: int,
-        msg: str,
-        headers: HTTPMessage,
-    ) -> Optional[IO[bytes]]:
-        """入308->預檢委派->回resp"""
-        self._precheck_redirect_headers(req, fp, headers)
-        return super().http_error_308(req, fp, code, msg, headers)
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
     def redirect_request(
         self,
@@ -676,13 +188,10 @@ class _SafeHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: HTTPMessage,
         newurl: str,
     ) -> Optional[urllib.request.Request]:
-        """入url->驗跳數禁降級->回req"""
+        """入url->驗跳數與禁降級->回req"""
         self._redirect_count += 1
-        if self._redirect_count > _MAX_HTTP_REDIRECTS:
-            self._reject_redirect(
-                f"Exceeded maximum HTTP redirects ({_MAX_HTTP_REDIRECTS}) at '{newurl}'.",
-                fp=fp,
-            )
+        if self._redirect_count > self._max_redirects:
+            self._reject_redirect(f"Exceeded maximum HTTP redirects ({self._max_redirects}) at '{newurl}'.", fp=fp)
         try:
             src_parsed = urlparse(req.full_url)
             dst_parsed = urlparse(newurl)
@@ -698,54 +207,33 @@ class _SafeHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
             self._reject_redirect(f"Refusing HTTPS-to-HTTP protocol downgrade redirect to '{newurl}'.", fp=fp)
         if dst_scheme == "http" and not _is_loopback_http_host(dst_host):
             self._reject_redirect(f"Refusing plaintext HTTP redirect to non-loopback host '{dst_host}'.", fp=fp)
-        dst_tier = _classify_host_origin_tier(dst_host)
-        if dst_tier not in self._tier_budget.allowed_tiers:
-            self._reject_redirect(
-                f"Refusing redirect to disallowed host '{dst_host}' (tier={dst_tier}).",
-                fp=fp,
-            )
-        self._tier_budget.narrow(_allowed_dest_tiers_for_origin(dst_tier))
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def ins_build_safe_http_opener(
     initial_url: str,
     *,
-    raise_security_error: bool,
+    raise_security_error: bool = True,
+    max_redirects: int = _MAX_HTTP_REDIRECTS,
 ) -> urllib.request.OpenerDirector:
-    """入url->驗起源禁代理->回Opener"""
+    """入url->驗協定與非loopback強制HTTPS->回標準Opener"""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in initial_url):
+        _reject_http_url("Control characters forbidden in HTTP(S) URL.", raise_security_error=raise_security_error)
     parsed = urlparse(initial_url)
     if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
-        _reject_ssrf_connection("Embedded credentials in HTTP(S) URL are forbidden.", raise_security_error=raise_security_error)
+        _reject_http_url("Embedded credentials in HTTP(S) URL are forbidden.", raise_security_error=raise_security_error)
     _ = parsed.port
     scheme = (parsed.scheme or "").lower()
     host_only = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host_only:
+        _reject_http_url(f"Unsupported or invalid HTTP(S) URL: '{initial_url}'.", raise_security_error=raise_security_error)
     if scheme == "http" and not _is_loopback_http_host(host_only):
-        _reject_ssrf_connection(
-            f"Refusing insecure non-HTTPS remote URL: '{initial_url}'.",
-            raise_security_error=raise_security_error,
-        )
-    origin_tier = _classify_host_origin_tier(host_only)
-    allowed_tiers = _allowed_dest_tiers_for_origin(origin_tier)
-    if not allowed_tiers:
-        _reject_ssrf_connection(
-            f"Refusing connection to forbidden host '{host_only}'.",
-            raise_security_error=raise_security_error,
-        )
-    budget = _ProviderHttpTierBudget(allowed_tiers)
-    http_h = _PinnedProviderHttpHandler(
-        tier_budget=budget,
-        raise_security_error=raise_security_error,
-    )
-    https_h = _PinnedProviderHttpsHandler(
-        tier_budget=budget,
-        raise_security_error=raise_security_error,
-    )
+        _reject_http_url(f"Refusing insecure non-HTTPS remote URL: '{initial_url}'.", raise_security_error=raise_security_error)
     redirect_handler = _SafeHttpRedirectHandler(
-        tier_budget=budget,
         raise_security_error=raise_security_error,
+        max_redirects=max_redirects,
     )
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), http_h, https_h, redirect_handler)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), redirect_handler)
 
 
 _WIN_FILE_URI_LOCAL_PATH_RE: Final[re.Pattern[str]] = re.compile(r"^/[A-Za-z]:/")
@@ -756,25 +244,6 @@ def _validate_windows_file_uri_path(raw_path: str, *, raw_uri: str) -> None:
     decoded = unquote(raw_path)
     if "\x00" in decoded or "|" in decoded or _WIN_FILE_URI_LOCAL_PATH_RE.match(decoded) is None or ":" in decoded[3:]:
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid Windows drive file:// URI path: {raw_uri!r}")
-
-
-def ins_assert_lexical_unc_same_share(raw_path: str, allowed_roots: Sequence[HostPath]) -> None:
-    r"""輸入前提：raw_path 為待驗本地路徑字串，allowed_roots 為受信任工作區基準根序列。核心轉換／檢查：零系統呼叫純詞法解析雙反斜線或 Windows UNC 前綴，僅當候選 `\\server\share` 與 allowed_roots 其中之一完全同源時放行（杜絕先 lstat 觸發外發 SMB/NTLMv2 洩漏或跨平台髒組態越界）。回傳保證與拋錯條件：非 UNC 或同源共享時回傳 None；殘缺 UNC 拋 CONFIG_INVALID，跨伺服器或本機跳 UNC 拋 SECURITY_GATED。"""
-    trimmed = raw_path.strip()
-    if not IS_WINDOWS and not trimmed.startswith("\\\\"):
-        return
-    norm_raw = trimmed.replace("/", "\\")
-    cand_drive = PureWindowsPath(norm_raw).drive.lower()
-    if not (norm_raw.startswith("\\\\") or cand_drive.startswith("\\\\")):
-        return
-    if not cand_drive.startswith("\\\\"):
-        raise YscbError(ErrorCode.CONFIG_INVALID, f"Incomplete Windows UNC provider path: {raw_path!r}")
-    allowed_drives = {PureWindowsPath(str(r).replace("/", "\\")).drive.lower() for r in allowed_roots}
-    if cand_drive not in allowed_drives:
-        raise YscbError(
-            ErrorCode.SECURITY_GATED,
-            f"Unauthorized external Windows UNC share forbidden for local provider path: {raw_path!r}",
-        )
 
 
 def ins_resolve_file_uri_to_host_path(raw_uri: str) -> HostPath:
@@ -926,7 +395,8 @@ def _resolve_local_provider_dir(yscb_root: HostPath, raw_provider: str) -> HostP
         return ins_resolve_file_uri_to_host_path(cleaned)
     if "://" in cleaned:
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Unsupported provider URI scheme: {raw_provider!r}")
-    ins_assert_lexical_unc_same_share(cleaned, (yscb_root,))
+    if cleaned.startswith(("\\\\", "//")):
+        raise YscbError(ErrorCode.SECURITY_GATED, f"Remote UNC provider path is unsupported: {raw_provider!r}")
     cand_p = Path(cleaned)
     if not cand_p.is_absolute() and bool(cand_p.drive or cand_p.anchor):
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Drive- or root-relative provider path is unsupported: {raw_provider!r}")

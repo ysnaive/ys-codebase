@@ -1,5 +1,12 @@
 # 專案變更歷史 (Changelog)
 
+## 2026_12_12_1032_core_v2_skeleton_slimming_umbrella / sub_02 (Completed)
+
+- **Core 2.0 精簡骨架瘦身第 2 刀：敵對微觀安全防線減法重構 (`FR-01` ~ `FR-06`, `EC-01` ~ `EC-05`, `NFR-01` ~ `NFR-02`)**：
+  - **`metadata` 與 `packaging/installer` 瘦身 (`metadata/config/{matrix,__init__}.py`, `metadata/contributes/{validator,aggregator,surface_helpers}.py`, `packaging/installer/{provider,update_checker}.py`)**：移除 911 行正則 ReDoS 代數分析引擎（`has_regex_redos_risk` / `_RxAnalyzer`）、全套詞法 UNC 預檢與 600 行 NAT64/IP-tier SSRF Pinned Socket 堆疊；保留 512 字元正則上限、`re.compile()`、`secret_field` `[REDACTED]` 與精簡標準 `urllib.request` Opener（非 loopback 強制 HTTPS、重導向跳數與串流上限、異常先關 `fp`）。
+  - **`filesystem/{fs,vfs}` 與 `system_module.py` 收斂 (`filesystem/fs/atomic.py`, `filesystem/vfs/{provider,scoped}.py`, `surface/bootstrap/system_module.py`)**：拔除 Win32 `ctypes` `advapi32` DACL 黑魔法、逐段 symlink TOCTOU 輔助、局部 `_has_lone_surrogate` 與 `walk_nonsymlink_dir_tree.skip_non_utf8`（保留 POSIX `0o700`/`0o600`、Windows 並發開檔重試與 NTFS Junction 偵測）；精簡 `ScopedVfs.import_tree_dereferencing_symlinks`（移除四維配額與雙遍指紋複驗，保留循環與邊界檢查）；於 `system_module.py` 放開同倉業務模組實體路徑可見性（同時保留 `site_packages_uris`），嚴格維持所有 `is_active_cross_workspace_call()` 跨倉隔離與控制面／私有 Scheme 授權守門。
+  - **活規格對齊與雙模回歸 (`core_v2/sub_module_design/{metadata/config,filesystem/fs,surface/composition_and_bootstrap}.md`, `core_v2/tests/*`)**：全倉 19 檔淨刪 **3,023 行**（`+275 / -3,298`，`sub_01` + `sub_02` 累計淨刪 **8,189 行**）；1:1 同步活規格並通過 `gate0`（`-B`/`-O -B`）、`unplug`（`-O -B`）、`foundation_fs`（`-B`/`-O -B`）、`vfs_storage_space`（`-B`/`-O -B`）、`metadata_packaging`（`-B`/`-O -B`）、`surface_sdk`（`-B`/`-O -B`）與 `surface_cli_e2e`（`-B`）全綠驗證（0 `ResourceWarning` / 0 `SyntaxWarning`）及 Pre-UX 獨立盲眼審查（`REVIEW_STATUS: PASSED`）；`foundation/`、`execution/` 與 1.x 主線零異動。
+
 ## 2026_12_12_1032_core_v2_skeleton_slimming_umbrella / sub_01 (Completed)
 
 - **Core 2.0 精簡骨架瘦身第 1 刀：`core_v2/yscb.py` 啟動器與 `execution/runtime/module_slot.py` 模組載入器 (`FR-01` ~ `FR-05`, `EC-01` ~ `EC-05`, `NFR-01` ~ `NFR-02`)**：

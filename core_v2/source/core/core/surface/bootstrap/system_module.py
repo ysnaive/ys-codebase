@@ -1205,7 +1205,7 @@ def _verify_file_lock_target_access(kernel: SystemKernelPort, hp: HostPath, *, a
     """入k,路徑,動作->驗掛載隔離->回None/拋錯"""
     caller_mod = resolve_active_caller_module()
     cross_ws = is_active_cross_workspace_call()
-    hide_phys = cross_ws or (caller_mod is not None and caller_mod != CORE_MODULE_ID)
+    hide_phys = cross_ws
     uri = kernel.mount_table.to_uri(hp)
     if uri is None:
         shown_unmapped = "<unmapped-target>" if hide_phys else str(hp)
@@ -1559,15 +1559,14 @@ class PackageTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def list_modules(self, req: PackageListInput, ctx: TaskContext) -> SystemResultView:
-        """入req,ctx->列模組遮本機源->回View"""
-        caller_mod = resolve_active_caller_module()
+        """入req,ctx->列模組（跨倉遮本機源）->回View"""
         cross_ws = is_active_cross_workspace_call()
         if cross_ws and req.remote:
             raise YscbError(
                 ErrorCode.ACCESS_DENIED,
                 "Cross-workspace caller is not permitted to trigger remote provider probes via 'core.list'.",
             )
-        mask_local_prov = cross_ws or (caller_mod is not None and caller_mod != CORE_MODULE_ID)
+        mask_local_prov = cross_ws
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         host_cfg = kernel.config_store.load_host_config()
         manifests = kernel.discover_installed_manifests()
@@ -1618,8 +1617,7 @@ class PackageTaskGroup(TaskGroup):
         envs = kernel.env_pool.list_envs()
         spaces = kernel.space_registry.list_spaces()
         cross_ws = is_active_cross_workspace_call()
-        caller_mod = resolve_active_caller_module()
-        expose_physical = not cross_ws and (caller_mod is None or caller_mod == CORE_MODULE_ID)
+        expose_physical = not cross_ws
         return SystemResultView(
             "Workspace status:",
             {
@@ -1862,11 +1860,6 @@ def _sanitize_isolated_path_error(exc: YscbError, target_label: str, *, hide_phy
         f"Access or path validation failed for '{target_label}'.",
         remediation=exc.detail.remediation,
     )
-
-
-_MASKED_MODULE_MOUNT_SCHEMES: Final[frozenset[str]] = frozenset(
-    {"storage.local", "cache", "config", "storage", "module.build", "module.source", "module.release"}
-)
 
 
 def _verify_config_read_access(target_module: Optional[ModuleId]) -> None:
@@ -2702,11 +2695,7 @@ class VfsReadonlyTaskGroup(TaskGroup):
             if enforce_filter and r.scheme in private_schemes:
                 continue
             prov_caps = kernel.mount_table.get_provider(r.scheme).base_capabilities
-            expose_phys = (
-                VfsCapabilities.PHYSICAL_PATH in prov_caps
-                and not (caller_mod is not None and caller_mod != CORE_MODULE_ID and r.scheme in _MASKED_MODULE_MOUNT_SCHEMES)
-                and not cross_ws
-            )
+            expose_phys = VfsCapabilities.PHYSICAL_PATH in prov_caps and not cross_ws
             rules.append(
                 {
                     "scheme": r.scheme,
@@ -2742,11 +2731,7 @@ class VfsReadonlyTaskGroup(TaskGroup):
                 ErrorCode.ACCESS_DENIED,
                 f"Scheme '{uri.scheme}://' does not expose physical host paths.",
             )
-        hide_phys = caller_mod is not None and caller_mod != CORE_MODULE_ID
-        try:
-            resolved = kernel.mount_table.resolve_physical(uri)
-        except YscbError as exc:
-            raise _sanitize_isolated_path_error(exc, str(uri), hide_phys=hide_phys) from exc
+        resolved = kernel.mount_table.resolve_physical(uri)
         _verify_uri_inspection_access(kernel, uri, resolved, action="resolve")
         return SystemResultView(str(resolved), {"uri": str(uri), "path": str(resolved)})
 
@@ -2776,7 +2761,7 @@ class VfsReadonlyTaskGroup(TaskGroup):
             _verify_uri_inspection_access(kernel, resolved_u, None, action="inspect")
             hp_opt = caller_vfs.try_get_physical_path(resolved_u)
             _verify_uri_inspection_access(kernel, resolved_u, hp_opt, action="inspect")
-            shown_p = str(hp_opt) if (hp_opt is not None and resolved_u.scheme not in _MASKED_MODULE_MOUNT_SCHEMES) else str(resolved_u)
+            shown_p = str(hp_opt) if hp_opt is not None else str(resolved_u)
             return SystemResultView(str(resolved_u), {"path": shown_p, "uri": str(resolved_u)})
         clean_cli = require_pure_str(req.path, "path", non_empty=True).strip()
         if "://" in clean_cli:
@@ -2815,11 +2800,7 @@ class VfsReadonlyTaskGroup(TaskGroup):
             if enforce_filter and e.scheme in private_schemes:
                 continue
             prov_caps = kernel.mount_table.get_provider(e.scheme).base_capabilities
-            can_expose_path = (
-                VfsCapabilities.PHYSICAL_PATH in prov_caps
-                and not cross_ws
-                and not (caller_mod is not None and caller_mod != CORE_MODULE_ID and e.scheme in _MASKED_MODULE_MOUNT_SCHEMES)
-            )
+            can_expose_path = VfsCapabilities.PHYSICAL_PATH in prov_caps and not cross_ws
             encoded_e = dict(DataclassCodec.encode_object(e))
             if not can_expose_path:
                 encoded_e["detail"] = "healthy" if e.healthy else f"Mount '{e.scheme}://' is unhealthy."
@@ -2843,7 +2824,7 @@ class VfsReadonlyTaskGroup(TaskGroup):
         st_caller = resolve_active_caller_module()
         cross_ws = is_active_cross_workspace_call()
         enforce_isolation = (st_caller is not None and st_caller != CORE_MODULE_ID) or cross_ws
-        expose_physical = not enforce_isolation
+        expose_physical = not cross_ws
         if req.path is not None:
             clean_st = require_pure_str(req.path, "path", non_empty=True).strip()
             if enforce_isolation and "://" not in clean_st:
@@ -2863,7 +2844,7 @@ class VfsReadonlyTaskGroup(TaskGroup):
             try:
                 hp = _resolve_cli_path_or_uri(kernel, clean_st, ctx.caller_cwd)
             except YscbError as exc:
-                raise _sanitize_isolated_path_error(exc, clean_st, hide_phys=enforce_isolation) from exc
+                raise _sanitize_isolated_path_error(exc, clean_st, hide_phys=cross_ws) from exc
             mapped_uri = kernel.mount_table.to_uri(hp)
             if mapped_uri is None:
                 raise YscbError(
@@ -2944,7 +2925,7 @@ class VfsReadonlyTaskGroup(TaskGroup):
         st_caller = resolve_active_caller_module()
         cross_ws = is_active_cross_workspace_call()
         enforce_isolation = (st_caller is not None and st_caller != CORE_MODULE_ID) or cross_ws
-        expose_physical = not enforce_isolation
+        expose_physical = not cross_ws
         clean_raw = require_pure_str(req.path, "path", non_empty=True).strip()
         if enforce_isolation and "://" not in clean_raw:
             raise YscbError(
@@ -2967,7 +2948,7 @@ class VfsReadonlyTaskGroup(TaskGroup):
             try:
                 hp = _resolve_cli_path_or_uri(kernel, eff_raw, ctx.caller_cwd)
             except YscbError as exc:
-                raise _sanitize_isolated_path_error(exc, eff_raw, hide_phys=enforce_isolation) from exc
+                raise _sanitize_isolated_path_error(exc, eff_raw, hide_phys=cross_ws) from exc
             mapped_uri = kernel.mount_table.to_uri(hp)
             _verify_file_lock_target_access(kernel, hp, action="lock")
             locked = kernel.readonly_policy.lock_file(hp)
@@ -2988,7 +2969,7 @@ class VfsReadonlyTaskGroup(TaskGroup):
         st_caller = resolve_active_caller_module()
         cross_ws = is_active_cross_workspace_call()
         enforce_isolation = (st_caller is not None and st_caller != CORE_MODULE_ID) or cross_ws
-        expose_physical = not enforce_isolation
+        expose_physical = not cross_ws
         clean_raw = require_pure_str(req.path, "path", non_empty=True).strip()
         if enforce_isolation and "://" not in clean_raw:
             raise YscbError(
@@ -3011,7 +2992,7 @@ class VfsReadonlyTaskGroup(TaskGroup):
             try:
                 hp = _resolve_cli_path_or_uri(kernel, eff_raw, ctx.caller_cwd)
             except YscbError as exc:
-                raise _sanitize_isolated_path_error(exc, eff_raw, hide_phys=enforce_isolation) from exc
+                raise _sanitize_isolated_path_error(exc, eff_raw, hide_phys=cross_ws) from exc
             mapped_uri = kernel.mount_table.to_uri(hp)
             _verify_file_lock_target_access(kernel, hp, action="unlock")
             unlocked = kernel.readonly_policy.unlock_file(hp)
@@ -3306,13 +3287,10 @@ class EnvTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def env_list(self, ctx: TaskContext) -> SystemResultView:
-        """入ctx->列環境、實體套件目錄(僅core)與同倉語意URI->回View"""
+        """入ctx->列環境、實體套件目錄與語意URI（跨倉遮蔽）->回View"""
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
-        caller_mod = resolve_active_caller_module()
         cross_ws = is_active_cross_workspace_call()
-        expose_physical = not cross_ws and (
-            caller_mod is None or caller_mod == CORE_MODULE_ID
-        )
+        expose_physical = not cross_ws
         expose_uris = not cross_ws
         manifests = kernel.discover_installed_manifests()
         group_specs = ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
@@ -3384,8 +3362,7 @@ class EnvTaskGroup(TaskGroup):
                 ErrorCode.ACCESS_DENIED,
                 "Cross-workspace caller is not permitted to run deep subprocess environment probes.",
             )
-        caller_mod = resolve_active_caller_module()
-        expose_physical = not cross_ws and (caller_mod is None or caller_mod == CORE_MODULE_ID)
+        expose_physical = not cross_ws
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         manifests = kernel.discover_installed_manifests()
         group_specs = ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))

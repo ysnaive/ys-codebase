@@ -3447,22 +3447,6 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
         got_enotempty = exc_ne.errno == errno.ENOTEMPTY
     check(got_enotempty, "Moving directory onto non-empty directory must raise OSError(ENOTEMPTY)")
 
-    # Verify import_tree_dereferencing_symlinks enforces depth quota against deep symlink chains without RAM exhaustion
-    if not IS_WINDOWS:
-        deep_ext = sep_root / "deep_symlink_dag"
-        (deep_ext / "target_leaf").mkdir(parents=True, exist_ok=True)
-        (deep_ext / "target_leaf" / "ok.txt").write_bytes(b"ok")
-        cur_chain = deep_ext / "chain"
-        cur_chain.mkdir(parents=True, exist_ok=True)
-        for d_idx in range(36):
-            cur_chain = cur_chain / f"d{d_idx}"
-            cur_chain.mkdir(parents=True, exist_ok=True)
-        (cur_chain / "too_deep.txt").write_bytes(b"deep")
-        expect_yscb_code(
-            lambda: alpha_vfs.import_tree_dereferencing_symlinks(HostPath(deep_ext / "chain"), "cache://@/imported_deep"),
-            ErrorCode.SECURITY_GATED,
-        )
-
     # Verify Windows UNC PureWindowsPath.as_uri() normalizes to 4-slash empty-authority SQLite read-only URI via public ModuleDatabase
     captured_ro_uris: list[str] = []
     real_sqlite_connect = sqlite3.connect
