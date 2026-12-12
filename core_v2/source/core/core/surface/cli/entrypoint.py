@@ -29,7 +29,6 @@ from core.execution.runtime import (
     InvokeRequest,
     RuntimeDispatcher,
     TaskOutcome,
-    assert_privileged_host_surface_allowed,
     sanitize_caller_env,
 )
 from core.filesystem.fs import has_symlink_raw_path, is_symlink_or_reparse, read_json_dict, resolve_contained_subpath, try_resolve_contained_subpath
@@ -186,8 +185,7 @@ def register_cli_kernel_factory(
     *,
     builtin_indices_fn: Optional[Callable[[], Sequence[ModuleTasksIndex]]] = None,
 ) -> None:
-    """入選配factory與builtin_indices_fn -> 驗特權宿主呼叫面後寫入_CliKernelRegistry供啟動器接線 -> 回None或拋ACCESS_DENIED。"""
-    assert_privileged_host_surface_allowed("register_cli_kernel_factory")
+    """入選配factory與builtin_indices_fn -> 寫入_CliKernelRegistry供啟動器接線 -> 回None。"""
     _CliKernelRegistry.register(factory, builtin_indices_fn=builtin_indices_fn)
 
 
@@ -743,7 +741,6 @@ def main(
     boot_start_ns: Optional[int] = None,
 ) -> int:
     """入argv、雙根路徑與可選流/環境/工廠覆寫 -> 串聯呼叫端偵測、零匯入路由、4x3審批閘門、內核派發、雙軌輸出與飛行日誌 -> 回進程退出碼int。"""
-    assert_privileged_host_surface_allowed("cli.main")
     cli_entry_ns = time.perf_counter_ns()
     if not isinstance(host_dir, HostPath) or not isinstance(yscb_root, HostPath):
         raise TypeError("cli.main requires explicit HostPath host_dir and yscb_root")

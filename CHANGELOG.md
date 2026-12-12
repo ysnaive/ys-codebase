@@ -1,5 +1,12 @@
 # 專案變更歷史 (Changelog)
 
+## 2026_12_12_1032_core_v2_skeleton_slimming_umbrella / sub_01 (Completed)
+
+- **Core 2.0 精簡骨架瘦身第 1 刀：`core_v2/yscb.py` 啟動器與 `execution/runtime/module_slot.py` 模組載入器 (`FR-01` ~ `FR-05`, `EC-01` ~ `EC-05`, `NFR-01` ~ `NFR-02`)**：
+  - **威脅模型收斂與歷史封存 (`AGENTS.md`, Tag `archive/core-v2-hardened`)**：於 `572ecb92` 釘選只讀歷史封存 Tag `archive/core-v2-hardened`，並於根目錄 `AGENTS.md` §4 建立 `Honest-but-Buggy` 開發基底深度準則。
+  - **模組載入器零黑魔法化 (`execution/runtime/{module_slot,__init__,dispatcher,worker_pool,worker_entry}.py`, `execution/rpc/{__init__,channel}.py`, `execution/daemon/service.py`, `surface/{bootstrap/factory,bootstrap/system_module,cli/approval,cli/entrypoint,sdk/client}.py`)**：全面移除全域 `builtins.__import__`/`importlib.*`/`_frozen_importlib.*`/`PathFinder.find_spec`/`threading.Thread.start`/`_thread.start_new_thread` Monkey-Patch、全部 `sys._getframe` 堆疊幀掃描、宿主控制面呼叫者守門（含無主 `_RpcHostSurfaceGuard`）與執行期純契約匯入白名單（移交 Wave 1.3 `dev check 2.0`），`module_slot.py` 由 3,679 降至 2,352 LOC（`-36.1%`）；完整保留標準 `_ScopedModuleFinder`、局部 `__builtins__["__import__"]`（含 `if not is_sdk:` 守衛）、`yscb.<mod>.sdk` 跨模組直接依賴 DAG／循環阻斷／工作區隔離／反向熱重載與 `LocalModuleSlotRegistry`。
+  - **啟動器瘦身與雙模回歸 (`core_v2/yscb.py`, `core_v2/sub_module_design/{execution/runtime,execution/rpc,surface/composition_and_bootstrap}.md`, `core_v2/tests/*`)**：拔除 NAT64/IP-tier SSRF Pinned Socket 堆疊、`%3A`/詞法 UNC 同源檢核、`.xchg`+inode 四鎖、逐段 symlink TOCTOU、孤立代理洗滌與 450 行 Windows 原地逐檔回退引擎，`core_v2/yscb.py` 由 5,081 降至 2,233 LOC（`-56.1%`，全倉 21 檔淨刪 **5,166 行**）；保留 `init`/`self-update`、`--allow-bootstrap-mutation`、`pruned` 確定性還原、鏡像回退、SHA-256/CRC/Zip Slip/Zip Bomb 校驗與 CLI 委派，1:1 同步 3 份活規格，通過 `gate0`（`-B`/`-O -B`）、`unplug`（`-O -B`）、`surface_sdk`（`-B`/`-O -B`）、`runtime_daemon`（`-B`/`-O -B`）與 `surface_cli_e2e`（`-B`）全綠驗證（0 `ResourceWarning` / 0 `SyntaxWarning`）與 Pre-UX 獨立盲眼審查（`REVIEW_STATUS: PASSED`）。
+
 ## 2026_12_12_1015_core_v2_downstream_readiness_fixes (Completed)
 
 - **Core 2.0 下游對接前置修復：事件訂閱背景脫鉤派發與 `core.env.list` 同倉語意 URI 輸出 (`FR-01` ~ `FR-04`, `EC-01` ~ `EC-06`, `NFR-01` ~ `NFR-03`)**：

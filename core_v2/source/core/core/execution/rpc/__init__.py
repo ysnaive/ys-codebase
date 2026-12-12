@@ -27,7 +27,6 @@ from core.execution.rpc.channel import (
     query_daemon_control,
     read_active_handoff_boot_id,
     read_daemon_endpoint_file,
-    register_rpc_host_surface_guard,
     wait_for_handoff_daemon_endpoint,
 )
 
@@ -55,6 +54,5 @@ __all__ = (
     "query_daemon_control",
     "read_active_handoff_boot_id",
     "read_daemon_endpoint_file",
-    "register_rpc_host_surface_guard",
     "wait_for_handoff_daemon_endpoint",
 )

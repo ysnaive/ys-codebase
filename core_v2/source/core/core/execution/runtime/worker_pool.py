@@ -40,7 +40,6 @@ from core.execution.runtime.services import (
     resolve_explicit_workspace_host_dialect,
 )
 from core.execution.runtime.coordinator import PriorityHandle, wait_on_event_with_cancel
-from core.execution.runtime.module_slot import assert_kernel_or_host_control_caller
 from core.execution.runtime.wire import (
     ModuleSdkCatalogEntry,
     WorkerBootstrapConfig, WorkerCommandEnvelope, WorkerCommandKind, WorkerControlAction, WorkerElevateControl,
@@ -1038,8 +1037,7 @@ class HotWorkerPool:
         host_dir: Optional[HostPath] = None, daemon_boot_id: str = "", flight_log_config: Optional[JsonObject] = None,
         cache_dir: Optional[HostPath] = None,
     ) -> None:
-        """入倉根、反向RPC處理器、宿主回呼與LIFO堆疊 -> 驗控制面身分並初始化條件變數、群組表與退役表 -> 回None。"""
-        assert_kernel_or_host_control_caller("HotWorkerPool")
+        """入倉根、反向RPC處理器、宿主回呼與LIFO堆疊 -> 初始化條件變數、群組表與退役表 -> 回None。"""
         self._workspace_root, self._callback_handler, self._lifo_stack = workspace_root, master_callback_handler, lifo_stack
         self._host_dir = host_dir
         self._daemon_boot_id = daemon_boot_id
@@ -1880,8 +1878,7 @@ class OneShotVenvHost:
         cache_dir: Optional[HostPath] = None,
         sdk_catalog_resolver: Optional[Callable[[], tuple[ModuleSdkCatalogEntry, ...]]] = None,
     ) -> None:
-        """入倉根、反向RPC處理器、host_dir與方言解析器 -> 驗控制面身分並初始化群組句柄表與鎖 -> 回None。"""
-        assert_kernel_or_host_control_caller("OneShotVenvHost")
+        """入倉根、反向RPC處理器、host_dir與方言解析器 -> 初始化群組句柄表與鎖 -> 回None。"""
         self._workspace_root, self._callback_handler, self._host_dir = workspace_root, master_callback_handler, host_dir
         self._cache_dir = cache_dir
         self._sdk_catalog_resolver = sdk_catalog_resolver

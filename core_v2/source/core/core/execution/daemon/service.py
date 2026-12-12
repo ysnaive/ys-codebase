@@ -26,7 +26,6 @@ from core.execution.rpc import (
     read_active_handoff_boot_id,
 )
 from core.execution.runtime import (
-    assert_kernel_or_host_control_caller,
     CONFIG_CHANGED_EVENT_ID, CORE_MODULE_ID, INSTALLER_LOCK_FILENAME, LOCKS_SUBDIR, MODULES_DIRNAME,
     CallPropagationContext, ConfigViewPort, DaemonRpcInvokeReply, DaemonSpawner, DeferredBackgroundSubscriberBatch, ExecutionPriority,
     InvokeRequest, RuntimeDispatcher, TaskRouteSpec, VfsEchoGuardPort, WorkerProcessSnapshot,
@@ -309,8 +308,7 @@ class SingleFlightDaemonSpawner(DaemonSpawner):
         self, cache_dir: HostPath, daemon_argv_builder: Callable[[HostPath], Sequence[str]],
         *, lease_cooldown_sec: float = 1.5, sandbox_restricted: bool = False,
     ) -> None:
-        """入cache/builder->驗身分夾限冷卻秒->回None/拋錯"""
-        assert_kernel_or_host_control_caller("SingleFlightDaemonSpawner")
+        """入cache/builder->夾限冷卻秒->回None/拋錯"""
         self._cache_dir, self._argv_builder = cache_dir, daemon_argv_builder
         self._lease_cooldown_sec = clamp_wait_sec(lease_cooldown_sec, allow_inf=False, allow_none=False, label="lease_cooldown_sec")
         self._sandbox_restricted = sandbox_restricted
@@ -320,8 +318,7 @@ class SingleFlightDaemonSpawner(DaemonSpawner):
         return not self._sandbox_restricted
 
     def try_spawn_background(self, workspace_root: HostPath) -> bool:
-        """入root->驗身分探端點持spawn鎖拉起->回bool"""
-        assert_kernel_or_host_control_caller("SingleFlightDaemonSpawner.try_spawn_background")
+        """入root->探端點持spawn鎖拉起->回bool"""
         if not self.can_spawn_in_environment() or probe_daemon_endpoint(self._cache_dir, workspace_root) is not None:
             return False
         try:
@@ -891,8 +888,7 @@ class WorkspaceDaemon(InboundCallHandler):
         self_restart_argv: Optional[Sequence[str]] = None,
         flight_log_router: Optional[FlightLogRouter] = None, daemon_boot_id: str = "",
     ) -> None:
-        """入root/cache/dispatcher->驗身分建鎖與監視取基線->回None"""
-        assert_kernel_or_host_control_caller("WorkspaceDaemon")
+        """入root/cache/dispatcher->建鎖與監視取基線->回None"""
         require_pure_str(daemon_boot_id, "WorkspaceDaemon.daemon_boot_id")
         if flight_log_router is not None and not isinstance(flight_log_router, FlightLogRouter):
             raise ValueError("WorkspaceDaemon.flight_log_router must be FlightLogRouter or None.")
@@ -1149,7 +1145,6 @@ class WorkspaceDaemon(InboundCallHandler):
         ready_callback: Optional[Callable[[], None]] = None,
     ) -> int:
         """入ttl/回呼->取daemon鎖啟服務跑監督釋鎖交棒->回0"""
-        assert_kernel_or_host_control_caller("WorkspaceDaemon.run_forever")
         eff_ttl = ttl_override_sec if ttl_override_sec is not None else (None if console_mode else self._resolve_default_idle_ttl())
         norm_ttl = _normalize_idle_ttl_sec(eff_ttl)
         got_lock = self._daemon_lock.acquire(blocking=False)
@@ -1771,8 +1766,7 @@ class WorkspaceDaemon(InboundCallHandler):
         silent_unlink_contained(self._cache_dir, DAEMON_SUBDIR, DAEMON_ENDPOINT_FILENAME)
 
     def request_shutdown(self, *, force: bool = False, core_handoff: bool = False) -> None:
-        """入force與core_handoff純bool -> 驗控制面呼叫端後設停機交棒旗標並喚醒監督迴圈 -> 回None或拋錯。"""
-        assert_kernel_or_host_control_caller("WorkspaceDaemon.request_shutdown")
+        """入force與core_handoff純bool -> 設停機交棒旗標並喚醒監督迴圈 -> 回None或拋錯。"""
         require_pure_bool(force, "WorkspaceDaemon.request_shutdown.force")
         require_pure_bool(core_handoff, "WorkspaceDaemon.request_shutdown.core_handoff")
         ep = self._listener.endpoint
@@ -1808,8 +1802,7 @@ class WorkspaceDaemon(InboundCallHandler):
         self._periodic_loop.wake()
 
     def quiesce(self, lease_sec: float = 10.0, *, drain_timeout_sec: float = 3.0) -> bool:
-        """入lease_sec與drain_timeout_sec -> 驗控制面身分後令閘門排空非core任務進入QUIESCED租約 -> 回bool。"""
-        assert_kernel_or_host_control_caller("WorkspaceDaemon.quiesce")
+        """入lease_sec與drain_timeout_sec -> 令閘門排空非core任務進入QUIESCED租約 -> 回bool。"""
         s_lease = clamp_positive_sec(lease_sec, allow_inf=False, label="lease_sec")
         s_drain = clamp_positive_sec(drain_timeout_sec, allow_inf=False, label="drain_timeout_sec")
         dl = time.monotonic() + s_drain
@@ -1939,8 +1932,7 @@ class WorkspaceDaemon(InboundCallHandler):
             inst_lk.release()
 
     def resume_from_quiesce(self, *, expected_epoch: Optional[int] = None) -> bool:
-        """入選配expected_epoch -> 驗控制面身分後解除全域QUIESCED並回報是否觸發core交棒 -> 回bool。"""
-        assert_kernel_or_host_control_caller("WorkspaceDaemon.resume_from_quiesce")
+        """入選配expected_epoch -> 解除全域QUIESCED並回報是否觸發core交棒 -> 回bool。"""
         return self._resume_from_quiesce_detailed(expected_epoch=expected_epoch)[0]
 
     def snapshot_status(self) -> DaemonStatusSnapshot:

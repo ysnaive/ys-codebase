@@ -1,14 +1,12 @@
-"""職責:隔離載入_ScopedModuleFinder、匯入守門與模組槽狀態機;不管池。
-信任:路徑防symlink,Tier 0攔控制平面匯入;描述符經契約驗證。
+"""職責:隔離載入_ScopedModuleFinder、yscb.<mod>.sdk虛擬命名空間與模組槽狀態機;不管池。
+信任:Honest-but-Buggy;路徑防symlink,yscb.<mod>.sdk驗直接依賴DAG;描述符經契約驗證。
 並發:先放_lock再取load_lock跑鉤,以epoch與in_flight防復活。
 """
 
 from __future__ import annotations
 
-import _thread
 from abc import ABC
 import builtins
-from contextlib import contextmanager
 import dataclasses
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -16,7 +14,6 @@ from enum import Enum
 import hashlib
 import importlib
 import inspect
-import operator
 from importlib.abc import MetaPathFinder
 from importlib.machinery import ModuleSpec, PathFinder, SourceFileLoader
 from importlib.util import spec_from_file_location
@@ -26,14 +23,12 @@ import sys
 import threading
 import time
 import types
-from typing import Callable, ClassVar, Mapping, Optional, Protocol, Sequence, TypeVar, cast, overload, Iterator
+from typing import Callable, ClassVar, Mapping, Optional, Protocol, Sequence, TypeVar, cast, overload
 import uuid
-import weakref
 from weakref import WeakKeyDictionary
 
 from core.execution.event import CausalLineage, EventMetadata, TaskLocalOutbox
 from core.execution.lifecycle import ContainerState, LifoResourceStack, WorkerContainerLifecycle
-from core.execution.rpc import register_rpc_host_surface_guard
 from core.execution.runtime.contracts import (
     MODULES_DIRNAME,
     CORE_MODULE_ID,
@@ -58,8 +53,6 @@ from core.execution.runtime.services import (
     active_step_invocation_scope,
     build_default_module_services,
     resolve_active_call_tree_id,
-    resolve_active_caller_module,
-    resolve_active_executing_module,
     resolve_active_profiler,
     unwrap_active_profiler,
 )
@@ -78,7 +71,7 @@ from core.foundation.codec import DataclassCodec
 from core.foundation.errors import ErrorCode, ErrorDetail, TaskCancelledException, YscbError, is_fatal_error_code, safe_exception_summary
 from core.foundation.observability import CancellationToken, LocaleCatalog, ProgressEvent, StructuredLogger, clamp_wait_sec, guard_standard_streams
 from core.foundation.profiler import Profiler
-from core.metadata.contributes import AggregatedContributes, is_active_cross_workspace_call
+from core.metadata.contributes import AggregatedContributes
 from core.foundation.primitives import (
     EventId,
     HostPath,
@@ -98,669 +91,7 @@ TConfig = TypeVar("TConfig")
 
 _SCOPED_PKG_PREFIX = "_yscb_v2_mod_"
 _SDK_PKG_PREFIX = "_yscb_v2_sdk_"
-_SDK_ALLOWED_CORE_MODULES: frozenset[str] = frozenset(
-    {
-        "core.surface.sdk",
-        "core.foundation.primitives",
-        "core.foundation.errors",
-    }
-)
-_FORBIDDEN_BUSINESS_CORE_IMPORT_PREFIXES: tuple[str, ...] = (
-    "core.surface.bootstrap",
-    "core.surface.cli",
-    "core.packaging",
-    "core.execution.daemon",
-    "core.execution.rpc",
-    "core.execution.lifecycle",
-    "core.execution.runtime.coordinator",
-    "core.execution.runtime.dispatcher",
-    "core.execution.runtime.gates",
-    "core.execution.runtime.module_slot",
-    "core.execution.runtime.route_index",
-    "core.execution.runtime.services",
-    "core.execution.runtime.step_host",
-    "core.execution.runtime.turn_session",
-    "core.execution.runtime.wire",
-    "core.execution.runtime.worker_entry",
-    "core.execution.runtime.worker_pool",
-    "_frozen_importlib",
-    "_frozen_importlib_external",
-    "importlib._bootstrap",
-    "importlib._bootstrap_external",
-)
-_FORBIDDEN_BUSINESS_RUNTIME_ATTRS: frozenset[str] = frozenset(
-    {
-        "RuntimeDispatcher",
-        "DispatcherHostOptions",
-        "HotWorkerPool",
-        "OneShotVenvHost",
-        "Tier1WorkerPool",
-        "PoolHostCallbacks",
-        "ProtectedModuleLoader",
-        "LocalModuleSlotRegistry",
-        "LoadedModuleArtifact",
-        "RouteIndexRegistry",
-        "TurnSessionRegistry",
-        "StepHostRunner",
-        "ResourceCoordinator",
-        "ColdInstallerLockManager",
-        "LifecycleReloadGate",
-        "SharedWorkspaceState",
-        "DaemonRpcInvokeEnvelope",
-        "DaemonRpcInvokeReply",
-        "DeferredBackgroundEventScheduler",
-        "DeferredBackgroundSubscriberBatch",
-        "ModuleSdkCatalogEntry",
-        "WorkerBootstrapConfig",
-        "WorkerCallbackBridge",
-        "WorkerCallbackContext",
-        "WorkerCallbackEnvelope",
-        "WorkerCallbackKind",
-        "WorkerCommandEnvelope",
-        "WorkerCommandKind",
-        "WorkerElevateControl",
-        "WorkerEquivReply",
-        "WorkerMapBatchReply",
-        "WorkerStepReply",
-        "WorkerStopAck",
-        "WorkerStopControl",
-        "WorkerWarmupReply",
-        "assert_kernel_or_host_control_caller",
-        "assert_privileged_host_surface_allowed",
-        "activate_worker_process_host_guard",
-        "worker_rpc_thread_guard_scope",
-        "coordinator",
-        "dispatcher",
-        "gates",
-        "module_slot",
-        "route_index",
-        "services",
-        "step_host",
-        "turn_session",
-        "wire",
-        "worker_entry",
-        "worker_pool",
-        "*",
-    }
-)
 TaggedCloser = tuple[str, Callable[[], Sequence[ErrorDetail]]]
-
-
-class _WorkerHostGuardTls(threading.local):
-    """深度TLS;Post-init:depth>=0"""
-    def __init__(self) -> None:
-        """入()->設depth=0->回None"""
-        super().__init__()
-        self.depth: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class _InheritedThreadGuard:
-    """安全快照;Post-init:frozen"""
-    owner_module: str
-    scoped_pkg: Optional[str]
-    cross_workspace: bool
-    worker_thread: bool
-
-
-class _InheritedThreadGuardTls(threading.local):
-    """快照TLS;Post-init:私有stack"""
-    def __init__(self) -> None:
-        """入()->建stack->回None"""
-        super().__init__()
-        self.stack: list[_InheritedThreadGuard] = []
-
-
-class _WorkerHostGuardState:
-    """守門槽;Post-init:_LOCK護TLS"""
-    _TLS: ClassVar[Optional[_WorkerHostGuardTls]] = None
-    _INHERITED_TLS: ClassVar[Optional[_InheritedThreadGuardTls]] = None
-    _LOCK: ClassVar[threading.Lock] = threading.Lock()
-    _PROCESS_WIDE: ClassVar[bool] = False
-    _THREAD_HOOKED: ClassVar[bool] = False
-    _TRUSTED_CORE_ROOT: ClassVar[Optional[str]] = None
-    _TRUSTED_FILE_CACHE_PAIR: ClassVar[Optional[tuple[str, dict[str, bool]]]] = None
-    _TRUSTED_FILE_CACHE_MAX: ClassVar[int] = 4096
-    _STARTED_THREADS: ClassVar[weakref.WeakSet[threading.Thread]] = weakref.WeakSet()
-
-    @classmethod
-    def is_trusted_core_filename(cls, raw_filename: object) -> bool:
-        """入p->絕對路徑原子快取比對core根->回bool"""
-        if type(raw_filename) is not str or not raw_filename or raw_filename.startswith("<"):
-            return False
-        root = cls._TRUSTED_CORE_ROOT
-        if root is None:
-            with cls._LOCK:
-                if cls._TRUSTED_CORE_ROOT is None:
-                    cls._TRUSTED_CORE_ROOT = os.path.normcase(
-                        os.path.realpath(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
-                    )
-                root = cls._TRUSTED_CORE_ROOT
-        is_abs = os.path.isabs(raw_filename)
-        if is_abs:
-            pair = cls._TRUSTED_FILE_CACHE_PAIR
-            if pair is not None and pair[0] == root:
-                cached = pair[1].get(raw_filename)
-                if cached is not None:
-                    return cached
-        cand = os.path.normcase(os.path.realpath(raw_filename))
-        trusted = cand == root or cand.startswith(f"{root}{os.sep}")
-        if is_abs:
-            with cls._LOCK:
-                cur_pair = cls._TRUSTED_FILE_CACHE_PAIR
-                if cur_pair is None or cur_pair[0] != root or len(cur_pair[1]) >= cls._TRUSTED_FILE_CACHE_MAX:
-                    cls._TRUSTED_FILE_CACHE_PAIR = (root, {raw_filename: trusted})
-                else:
-                    cur_pair[1][raw_filename] = trusted
-        return trusted
-
-    @classmethod
-    def _tls(cls) -> _WorkerHostGuardTls:
-        """入()->lock建TLS->回TLS"""
-        if cls._TLS is None:
-            with cls._LOCK:
-                if cls._TLS is None:
-                    cls._TLS = _WorkerHostGuardTls()
-        return cls._TLS
-
-    @classmethod
-    def _inh_tls(cls) -> _InheritedThreadGuardTls:
-        """入()->lock建繼承TLS->回TLS"""
-        if cls._INHERITED_TLS is None:
-            with cls._LOCK:
-                if cls._INHERITED_TLS is None:
-                    cls._INHERITED_TLS = _InheritedThreadGuardTls()
-        return cls._INHERITED_TLS
-
-    @classmethod
-    def mark_worker_process(cls) -> None:
-        """入()->標Worker態->回None"""
-        cls._PROCESS_WIDE = True
-
-    @classmethod
-    def current_inherited(cls) -> Optional[_InheritedThreadGuard]:
-        """入()->讀頂層snap->回snap|None"""
-        stk = cls._inh_tls().stack
-        return stk[-1] if stk else None
-
-    @classmethod
-    @contextmanager
-    def enter_inherited(cls, guard: _InheritedThreadGuard) -> Iterator[None]:
-        """入g->推彈TLS->回Iter"""
-        stk = cls._inh_tls().stack
-        stk.append(guard)
-        try:
-            yield
-        finally:
-            stk.pop()
-
-    @classmethod
-    @contextmanager
-    def enter_worker_thread(cls) -> Iterator[None]:
-        """入()->增減depth->回Iter"""
-        cls.ensure_thread_hook_installed()
-        tls = cls._tls()
-        tls.depth += 1
-        try:
-            yield
-        finally:
-            tls.depth = max(0, tls.depth - 1)
-
-    @classmethod
-    def is_worker_thread(cls) -> bool:
-        """入()->查Worker態->回bool"""
-        inh = cls.current_inherited()
-        return cls._PROCESS_WIDE or cls._tls().depth > 0 or bool(inh is not None and inh.worker_thread)
-
-    @classmethod
-    def ensure_thread_hook_installed(cls) -> None:
-        """入()->lock掛Thread鉤->回None"""
-        if cls._THREAD_HOOKED:
-            return
-        with cls._LOCK:
-            if cls._THREAD_HOOKED:
-                return
-            orig_start = threading.Thread.start
-            orig_raw_start = _thread.start_new_thread
-
-            def _guarded_thread_start(thread_self: threading.Thread) -> None:
-                snap = _capture_child_thread_security_snapshot()
-                if snap is not None:
-                    orig_run = thread_self.run
-
-                    def _wrapped_run() -> None:
-                        with cls.enter_inherited(snap):
-                            orig_run()
-
-                    thread_self.run = _wrapped_run
-                with cls._LOCK:
-                    cls._STARTED_THREADS.add(thread_self)
-                try:
-                    orig_start(thread_self)
-                finally:
-                    with cls._LOCK:
-                        cls._STARTED_THREADS.discard(thread_self)
-
-            def _guarded_raw_start_new_thread(
-                func: Callable[..., object],
-                args: tuple[object, ...],
-                kwargs: Optional[dict[str, object]] = None,
-            ) -> int:
-                if isinstance(func, types.MethodType) and isinstance(func.__self__, threading.Thread):
-                    with cls._LOCK:
-                        already_hooked = func.__self__ in cls._STARTED_THREADS
-                    if already_hooked:
-                        return orig_raw_start(func, args) if kwargs is None else orig_raw_start(func, args, kwargs)
-                snap = _capture_child_thread_security_snapshot()
-                if snap is None:
-                    return orig_raw_start(func, args) if kwargs is None else orig_raw_start(func, args, kwargs)
-
-                def _wrapped_raw(*a: object, **kw: object) -> object:
-                    with cls.enter_inherited(snap):
-                        return func(*a, **kw)
-
-                return orig_raw_start(_wrapped_raw, args) if kwargs is None else orig_raw_start(_wrapped_raw, args, kwargs)
-
-            threading.Thread.start = _guarded_thread_start
-            _thread.start_new_thread = _guarded_raw_start_new_thread
-            # Why: 掛鉤執行緒衍生傳遞安全快照防繞過守門。
-            cls._THREAD_HOOKED = True
-
-
-def _is_verified_core_frame(frame: types.FrameType, finder: _ScopedModuleFinder) -> bool:
-    """入f->驗core實檔幀->回bool"""
-    if finder.lookup_code_owner(frame.f_code) is not None:
-        return False
-    mod_name = frame.f_globals.get("__name__")
-    if not isinstance(mod_name, str) or not (mod_name == "core" or mod_name.startswith("core.")):
-        return False
-    mod_obj = sys.modules.get(mod_name)
-    if not isinstance(mod_obj, types.ModuleType) or mod_obj.__dict__ is not frame.f_globals:
-        return False
-    return _WorkerHostGuardState.is_trusted_core_filename(frame.f_code.co_filename)
-
-
-def _is_internal_core_thread_spawner() -> bool:
-    """入()->判core生thread->回bool"""
-    finder = _ScopedFinderState.instance().finder
-    cur_f = inspect.currentframe()
-    frame: Optional[types.FrameType] = None
-    try:
-        frame = cur_f.f_back if cur_f is not None else None
-        while frame is not None:
-            if finder.lookup_code_owner(frame.f_code) is not None:
-                return False
-            mod_name = frame.f_globals.get("__name__")
-            if _is_verified_core_frame(frame, finder):
-                if mod_name == __name__ and frame.f_code.co_name in (
-                    "_guarded_thread_start",
-                    "_guarded_raw_start_new_thread",
-                    "_capture_child_thread_security_snapshot",
-                    "_is_internal_core_thread_spawner",
-                ):
-                    frame = frame.f_back
-                    continue
-                return True
-            if isinstance(mod_name, str) and (
-                mod_name in ("threading", "_thread") or mod_name.startswith("concurrent.futures")
-            ):
-                mod_obj = sys.modules.get(mod_name)
-                if isinstance(mod_obj, types.ModuleType) and mod_obj.__dict__ is frame.f_globals:
-                    frame = frame.f_back
-                    continue
-            return False
-        return False
-    finally:
-        del frame
-        del cur_f
-
-
-def _capture_child_thread_security_snapshot() -> Optional[_InheritedThreadGuard]:
-    """入()->擷安全snap->回snap|None"""
-    if _is_internal_core_thread_spawner():
-        return None
-    inh = _WorkerHostGuardState.current_inherited()
-    exec_mod = resolve_active_executing_module()
-    caller_mod = resolve_active_caller_module()
-    scoped_pkg = _find_enclosing_scoped_pkg()
-    stack_owner = _find_non_core_scoped_stack_owner()
-    owner_str = ""
-    if exec_mod is not None and exec_mod != CORE_MODULE_ID:
-        owner_str = exec_mod.value
-    elif stack_owner is not None:
-        owner_str = stack_owner
-    elif caller_mod is not None and caller_mod != CORE_MODULE_ID:
-        owner_str = caller_mod.value
-    elif inh is not None and inh.owner_module:
-        owner_str = inh.owner_module
-    cross_ws = is_active_cross_workspace_call() or bool(inh is not None and inh.cross_workspace)
-    is_wrk = _WorkerHostGuardState.is_worker_thread()
-    eff_pkg = scoped_pkg if scoped_pkg is not None else (inh.scoped_pkg if inh is not None else None)
-    if not owner_str and not cross_ws and not is_wrk and eff_pkg is None:
-        return None
-    return _InheritedThreadGuard(
-        owner_module=owner_str,
-        scoped_pkg=eff_pkg,
-        cross_workspace=cross_ws,
-        worker_thread=is_wrk,
-    )
-
-
-def activate_worker_process_host_guard() -> None:
-    """入()->啟Worker守門->回None"""
-    _WorkerHostGuardState.mark_worker_process()
-    _ = _ensure_scoped_finder_and_import_guards()
-
-
-@contextmanager
-def worker_rpc_thread_guard_scope() -> Iterator[None]:
-    """入()->標RPC thread->回Iter"""
-    with _WorkerHostGuardState.enter_worker_thread():
-        yield
-
-
-def _is_stdlib_import_machinery_frame(frame: types.FrameType) -> bool:
-    """入f->判importlib幀->回bool"""
-    mod_name = frame.f_globals.get("__name__")
-    if not isinstance(mod_name, str):
-        return False
-    if mod_name == "importlib" or mod_name.startswith(("importlib.", "_frozen_importlib")):
-        mod_obj = sys.modules.get(mod_name)
-        return isinstance(mod_obj, types.ModuleType) and mod_obj.__dict__ is frame.f_globals
-    return False
-
-
-def _advance_past_guard_entry_frames(cur_f: Optional[types.FrameType]) -> Optional[types.FrameType]:
-    """入f->略守門幀->回Frame|None"""
-    if cur_f is None:
-        return None
-    f_guard = cur_f.f_back
-    if f_guard is None:
-        return None
-    f_entry = f_guard.f_back
-    if f_entry is None:
-        return None
-    entry_mod = f_entry.f_globals.get("__name__")
-    if entry_mod == "core.execution.rpc.channel" and f_entry.f_code.co_name == "check":
-        f_rpc_api = f_entry.f_back
-        return f_rpc_api.f_back if f_rpc_api is not None else None
-    return f_entry.f_back
-
-
-def _find_immediate_non_core_import_caller(*, skip_entry_frames: bool = False) -> Optional[str]:
-    """入s->溯非core端->回str|None"""
-    finder = _ScopedFinderState.instance().finder
-    cur_f = inspect.currentframe()
-    frame: Optional[types.FrameType] = None
-    saw_unverified_caller = False
-    try:
-        frame = _advance_past_guard_entry_frames(cur_f) if skip_entry_frames else (cur_f.f_back if cur_f is not None else None)
-        while frame is not None:
-            code_pkg = finder.lookup_code_owner(frame.f_code)
-            mod_name = frame.f_globals.get("__name__")
-            if code_pkg is None and isinstance(mod_name, str) and mod_name.startswith((_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
-                code_pkg = mod_name.split(".", 1)[0]
-            if code_pkg is not None:
-                owner = finder.get_package_owner(code_pkg) or code_pkg
-                return None if owner == CORE_MODULE_ID.value else owner
-            if _is_verified_core_frame(frame, finder):
-                if not skip_entry_frames and mod_name == __name__:
-                    frame = frame.f_back
-                    continue
-                if not saw_unverified_caller:
-                    return None
-                if not _WorkerHostGuardState.is_worker_thread() and (
-                    resolve_active_executing_module() == CORE_MODULE_ID
-                    or (mod_name == "core.execution.runtime.dispatcher" and frame.f_code.co_name == "_delegate_to_child_workspace")
-                ):
-                    return None
-                frame = frame.f_back
-                continue
-            if not _is_stdlib_import_machinery_frame(frame):
-                saw_unverified_caller = True
-            frame = frame.f_back
-        exec_mod = resolve_active_executing_module()
-        if exec_mod is not None:
-            if exec_mod == CORE_MODULE_ID and not _WorkerHostGuardState.is_worker_thread():
-                return None
-            return exec_mod.value
-        caller_mod = resolve_active_caller_module()
-        if caller_mod is not None and caller_mod != CORE_MODULE_ID:
-            return caller_mod.value
-        inh = _WorkerHostGuardState.current_inherited()
-        if inh is not None:
-            if inh.owner_module and inh.owner_module != CORE_MODULE_ID.value:
-                return inh.owner_module
-            if inh.worker_thread:
-                return "worker"
-        if _WorkerHostGuardState.is_worker_thread():
-            return "worker"
-        return None
-    finally:
-        del frame
-        del cur_f
-
-
-def _materialize_import_fromlist(fromlist: object) -> Optional[tuple[object, ...]]:
-    """入fl->轉tuple->回tuple|None"""
-    if fromlist is None:
-        return None
-    if isinstance(fromlist, (str, bytes, bytearray)):
-        return tuple(str(ch) if isinstance(ch, str) else ch for ch in fromlist)
-    return tuple(str(item) if isinstance(item, str) else item for item in fromlist)
-
-
-def _assert_business_import_allowed(
-    owner_mod: str,
-    target_mod: str,
-    fromlist: Optional[Sequence[object]] = (),
-) -> None:
-    """入m->驗白名單->回None/拋Err"""
-    if not target_mod:
-        return
-    if target_mod == "core.surface":
-        only_sdk = bool(fromlist) and all(type(s) is str and s == "sdk" for s in fromlist)
-        if not only_sdk:
-            raise ImportError(
-                f"Module '{owner_mod}' is not permitted to import host control-plane package 'core.surface'.",
-                name="core.surface",
-            )
-        return
-    if target_mod == "core.execution":
-        only_exec_contracts = bool(fromlist) and all(type(s) is str and s in ("event", "runtime") for s in fromlist)
-        if not only_exec_contracts:
-            raise ImportError(
-                f"Module '{owner_mod}' is not permitted to import host control-plane package 'core.execution'.",
-                name="core.execution",
-            )
-        return
-    if target_mod == "core.execution.runtime":
-        if not fromlist:
-            raise ImportError(
-                f"Module '{owner_mod}' must explicitly import contract symbols from 'core.execution.runtime'.",
-                name="core.execution.runtime",
-            )
-        for rt_sym in fromlist:
-            if type(rt_sym) is str and rt_sym in _FORBIDDEN_BUSINESS_RUNTIME_ATTRS:
-                raise ImportError(
-                    f"Module '{owner_mod}' is not permitted to import host control-plane symbol 'core.execution.runtime.{rt_sym}'.",
-                    name="core.execution.runtime",
-                )
-        return
-    cand_targets = [target_mod]
-    if fromlist:
-        for sub_attr in fromlist:
-            if type(sub_attr) is str and sub_attr and sub_attr != "*":
-                cand_targets.append(f"{target_mod}.{sub_attr}")
-    for cand_mod in cand_targets:
-        if cand_mod in ("core.surface", "core.execution") or any(
-            cand_mod == bad_pfx or cand_mod.startswith(f"{bad_pfx}.")
-            for bad_pfx in _FORBIDDEN_BUSINESS_CORE_IMPORT_PREFIXES
-        ):
-            raise ImportError(
-                f"Module '{owner_mod}' is not permitted to import host control-plane package '{cand_mod}'.",
-                name=cand_mod,
-            )
-
-
-def _find_non_core_scoped_stack_owner() -> Optional[str]:
-    """入()->找非core主->回str|None"""
-    finder = _ScopedFinderState.instance().finder
-    cur_f = inspect.currentframe()
-    frame: Optional[types.FrameType] = None
-    try:
-        frame = cur_f.f_back if cur_f is not None else None
-        while frame is not None:
-            pkg = finder.lookup_code_owner(frame.f_code)
-            if pkg is None:
-                mod_name = frame.f_globals.get("__name__")
-                if isinstance(mod_name, str) and mod_name.startswith((_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
-                    pkg = mod_name.split(".", 1)[0]
-            if pkg is not None:
-                owner = finder.get_package_owner(pkg) or pkg
-                if owner != CORE_MODULE_ID.value:
-                    return owner
-            frame = frame.f_back
-        return None
-    finally:
-        del frame
-        del cur_f
-
-
-def assert_privileged_host_surface_allowed(surface_name: str) -> None:
-    """入s->阻非core跨倉->回None/拋Err"""
-    exec_mod = resolve_active_executing_module()
-    if exec_mod is not None and exec_mod != CORE_MODULE_ID:
-        raise YscbError(
-            ErrorCode.ACCESS_DENIED,
-            f"Business module '{exec_mod}' cannot invoke privileged host surface '{surface_name}'; dispatch via TaskContext.call(...) instead.",
-        )
-    caller_mod = resolve_active_caller_module()
-    if caller_mod is not None and caller_mod != CORE_MODULE_ID:
-        raise YscbError(
-            ErrorCode.ACCESS_DENIED,
-            f"Business module '{caller_mod}' cannot invoke privileged host surface '{surface_name}'; dispatch via TaskContext.call(...) instead.",
-        )
-    if is_active_cross_workspace_call():
-        raise YscbError(
-            ErrorCode.ACCESS_DENIED,
-            f"Cross-workspace execution cannot invoke privileged host surface '{surface_name}'.",
-        )
-    if _WorkerHostGuardState.is_worker_thread():
-        raise YscbError(
-            ErrorCode.ACCESS_DENIED,
-            f"Managed Tier 1 worker context cannot invoke privileged host surface '{surface_name}'; dispatch via TaskContext.call(...) instead.",
-        )
-    inh = _WorkerHostGuardState.current_inherited()
-    if inh is not None:
-        if inh.owner_module and inh.owner_module != CORE_MODULE_ID.value:
-            raise YscbError(
-                ErrorCode.ACCESS_DENIED,
-                f"Business module '{inh.owner_module}' child thread cannot invoke privileged host surface '{surface_name}'; dispatch via TaskContext.call(...) instead.",
-            )
-        if inh.cross_workspace:
-            raise YscbError(
-                ErrorCode.ACCESS_DENIED,
-                f"Cross-workspace execution cannot invoke privileged host surface '{surface_name}'.",
-            )
-    stack_owner = _find_non_core_scoped_stack_owner()
-    if stack_owner is not None:
-        raise YscbError(
-            ErrorCode.ACCESS_DENIED,
-            f"Scoped business module '{stack_owner}' cannot invoke privileged host surface '{surface_name}'; dispatch via TaskContext.call(...) instead.",
-        )
-
-
-def assert_kernel_or_host_control_caller(surface_name: str) -> None:
-    """入s->驗core宿主->回None/拋Err"""
-    caller_owner = _find_immediate_non_core_import_caller(skip_entry_frames=True)
-    if caller_owner is not None:
-        raise YscbError(
-            ErrorCode.ACCESS_DENIED,
-            f"Business or worker caller '{caller_owner}' cannot invoke host control-plane surface '{surface_name}'; dispatch via TaskContext.call(...) instead.",
-        )
-
-
-register_rpc_host_surface_guard(assert_kernel_or_host_control_caller)
-
-
-def _is_frozen_parent_bootstrap() -> bool:
-    """入()->判是否為frozen載入父套件呼叫->回bool"""
-    cur_f = inspect.currentframe()
-    caller = cur_f.f_back.f_back if (cur_f is not None and cur_f.f_back is not None) else None
-    try:
-        if caller is None:
-            return False
-        mod_nm = caller.f_globals.get("__name__")
-        return mod_nm == "_frozen_importlib" and caller.f_code.co_name in (
-            "_find_and_load_unlocked",
-            "_handle_fromlist",
-            "_call_with_frames_removed",
-        )
-    finally:
-        del caller
-        del cur_f
-
-
-def _infer_caller_scoped_pkg() -> Optional[str]:
-    """入()->推呼叫pkg->回str|None"""
-    finder = _ScopedFinderState.instance().finder
-    cur_f = inspect.currentframe()
-    frame: Optional[types.FrameType] = None
-    try:
-        frame = cur_f.f_back if cur_f is not None else None
-        while frame is not None:
-            code_pkg = finder.lookup_code_owner(frame.f_code)
-            if code_pkg is not None:
-                return code_pkg
-            mod_name = frame.f_globals.get("__name__")
-            is_int = isinstance(mod_name, str) and (
-                mod_name in (__name__, "importlib") or mod_name.startswith(("importlib.", "_frozen_importlib"))
-            )
-            if not is_int:
-                return (
-                    mod_name.split(".", 1)[0]
-                    if (isinstance(mod_name, str) and mod_name.startswith((_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)))
-                    else None
-                )
-            frame = frame.f_back
-        return None
-    finally:
-        del frame
-        del cur_f
-
-
-def _find_enclosing_scoped_pkg() -> Optional[str]:
-    """入()->取外圍pkg->回str|None"""
-    finder = _ScopedFinderState.instance().finder
-    cur_f = inspect.currentframe()
-    frame: Optional[types.FrameType] = None
-    try:
-        frame = cur_f.f_back if cur_f is not None else None
-        while frame is not None:
-            code_pkg = finder.lookup_code_owner(frame.f_code)
-            if code_pkg is not None:
-                return code_pkg
-            mod_name = frame.f_globals.get("__name__")
-            if isinstance(mod_name, str) and mod_name.startswith((_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
-                return mod_name.split(".", 1)[0]
-            if _is_verified_core_frame(frame, finder):
-                if mod_name == __name__:
-                    if frame.f_code.co_name in (
-                        "load_module_artifact",
-                        "_run_counted_local_step",
-                        "_run_slot_lifecycle_hook",
-                    ):
-                        return None
-                    frame = frame.f_back
-                    continue
-                return None
-            frame = frame.f_back
-        inh = _WorkerHostGuardState.current_inherited()
-        return inh.scoped_pkg if inh is not None else None
-    finally:
-        del frame
-        del cur_f
 
 
 @dataclass(slots=True)
@@ -858,34 +189,6 @@ def _resolve_scoped_sibling_target(
     if top == "core" or top.startswith(_SCOPED_PKG_PREFIX) or not _has_contained_sibling(mod_dir, top):
         return None
     return (f"{unique_pkg}.{name}", f"{unique_pkg}.{top}")
-
-
-def _extract_globals_package_hint(globals_ns: Optional[Mapping[str, object]]) -> Optional[str]:
-    """入ns->提pkg提示->回str|None"""
-    if not isinstance(globals_ns, Mapping):
-        return None
-    raw_pkg = globals_ns.get("__package__")
-    if isinstance(raw_pkg, str):
-        clean_pkg = str(raw_pkg)
-        if clean_pkg:
-            return clean_pkg
-    raw_spec = globals_ns.get("__spec__")
-    if raw_spec is not None:
-        try:
-            spec_parent = raw_spec.parent  # matches CPython _calc___package__ duck-typed .parent read
-        except AttributeError:
-            spec_parent = None
-        if isinstance(spec_parent, str):
-            clean_parent = str(spec_parent)
-            if clean_parent:
-                return clean_parent
-    raw_name = globals_ns.get("__name__")
-    if isinstance(raw_name, str):
-        clean_name = str(raw_name)
-        if "." in clean_name:
-            return str.rsplit(clean_name, ".", 1)[0]
-        return clean_name
-    return None
 
 
 def _normalize_sdk_workspace_key(workspace_key: str) -> str:
@@ -1002,155 +305,6 @@ def _parse_virtual_sdk_target(
     return _ParsedVirtualSdkTarget(mod_pkg=parts[1], sub_parts=sub_parts, is_from_mod_import_sdk=False)
 
 
-def _assert_sdk_pure_import_allowed(
-    owner_mod: str,
-    sdk_unique_pkg: str,
-    target_mod: str,
-    fromlist: Optional[Sequence[object]] = (),
-    *,
-    is_relative: bool = False,
-) -> None:
-    """入SDK主與目標->執行純契約白名單守門->過或拋ImportError"""
-    if is_relative:
-        if target_mod == sdk_unique_pkg or target_mod.startswith(f"{sdk_unique_pkg}."):
-            return
-        raise ImportError(
-            f"Public SDK of module '{owner_mod}' cannot perform relative import outside sdk/ root ('{target_mod}').",
-            name=target_mod,
-        )
-    if not target_mod:
-        return
-    if target_mod.startswith((_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
-        raise ImportError(
-            f"Public SDK of module '{owner_mod}' cannot import private internal namespace '{target_mod}'.",
-            name=target_mod,
-        )
-    _assert_business_import_allowed(owner_mod, target_mod, fromlist)
-    if target_mod == "core":
-        if bool(fromlist) and all(type(s) is str and s in ("surface", "foundation") for s in fromlist):
-            return
-        raise ImportError(
-            f"Public SDK of module '{owner_mod}' is restricted to pure contract imports; '{target_mod}' is forbidden.",
-            name=target_mod,
-        )
-    if target_mod == "core.surface":
-        if bool(fromlist) and all(type(s) is str and s == "sdk" for s in fromlist):
-            return
-        raise ImportError(
-            f"Public SDK of module '{owner_mod}' is restricted to pure contract imports; '{target_mod}' is forbidden.",
-            name=target_mod,
-        )
-    if target_mod == "core.foundation":
-        if bool(fromlist) and all(type(s) is str and s in ("primitives", "errors") for s in fromlist):
-            return
-        raise ImportError(
-            f"Public SDK of module '{owner_mod}' is restricted to pure contract imports; only 'core.foundation.primitives' and 'core.foundation.errors' are permitted.",
-            name=target_mod,
-        )
-    if target_mod in _SDK_ALLOWED_CORE_MODULES:
-        if target_mod == "core.surface.sdk" and fromlist and any(type(s) is str and s == "advanced" for s in fromlist):
-            raise ImportError(
-                f"Public SDK of module '{owner_mod}' cannot import 'core.surface.sdk.advanced'.",
-                name="core.surface.sdk.advanced",
-            )
-        return
-    if target_mod.startswith("core."):
-        raise ImportError(
-            f"Public SDK of module '{owner_mod}' is restricted to pure contract imports; '{target_mod}' is forbidden.",
-            name=target_mod,
-        )
-    top = target_mod.split(".", 1)[0]
-    if top in sys.stdlib_module_names or top in sys.builtin_module_names:
-        return
-    raise ImportError(
-        f"Public SDK of module '{owner_mod}' cannot import third-party or private module '{target_mod}'; only Python stdlib, pure core contracts, and direct upstream yscb.<dep>.sdk are permitted.",
-        name=target_mod,
-    )
-
-
-def _assert_same_scoped_owner(
-    caller_pkg: Optional[str],
-    target_fullname: str,
-    *,
-    allow_self_sdk_relative: bool = False,
-    deny_scoped_direct_sdk: bool = False,
-) -> None:
-    """入p,t->驗pkg同源與內部SDK禁直引->回None/拋Err"""
-    pure_target = str(target_fullname)
-    if str.startswith(pure_target, _SDK_PKG_PREFIX):
-        target_sdk_pkg = str.split(pure_target, ".", 1)[0]
-        st = _ScopedFinderState.instance()
-        if st.is_load_authorized(target_sdk_pkg):
-            return
-        if deny_scoped_direct_sdk and caller_pkg is not None:
-            raise ImportError(
-                f"Direct import of internal SDK namespace '{pure_target}' is forbidden; use 'yscb.<module>.sdk' instead.",
-                name=pure_target,
-            )
-        if allow_self_sdk_relative and caller_pkg == target_sdk_pkg:
-            return
-        raise ImportError(
-            f"Direct import of internal SDK namespace '{pure_target}' is forbidden; use 'yscb.<module>.sdk' instead.",
-            name=pure_target,
-        )
-    if not str.startswith(pure_target, _SCOPED_PKG_PREFIX):
-        return
-    target_pkg = str.split(pure_target, ".", 1)[0]
-    st = _ScopedFinderState.instance()
-    if caller_pkg == target_pkg:
-        return
-    if caller_pkg is None and st.is_load_authorized(target_pkg):
-        return
-    finder = st.finder
-    caller_owner = (finder.get_package_owner(caller_pkg) or caller_pkg) if caller_pkg is not None else "external"
-    target_owner = finder.get_package_owner(target_pkg) or target_pkg
-    raise ImportError(
-        f"Cross-module private import forbidden: module '{caller_owner}' cannot import private namespace '{pure_target}' owned by '{target_owner}'.",
-        name=pure_target,
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class _ValidatedDunderImport:
-    """匯入項;Post-init:frozen"""
-    pure_name: str
-    norm_level: int
-    resolved_abs: str
-    eff_globals: Optional[Mapping[str, object]]
-
-
-def _check_dunder_import_scoped_target(
-    caller_pkg: Optional[str],
-    name: object,
-    globals_ns: Optional[Mapping[str, object]],
-    level: object,
-) -> _ValidatedDunderImport:
-    """入p,n,l->驗同源與內部SDK禁直引->回項/拋Err"""
-    if not isinstance(name, str):
-        raise TypeError(f"__import__() argument 1 must be str, not {type(name).__name__}")
-    pure_name = str(name)
-    norm_level = operator.index(level) if level is not None else 0
-    if norm_level < 0:
-        raise ValueError("level must be >= 0")
-    if norm_level > 0:
-        pkg_hint = _extract_globals_package_hint(globals_ns)
-        resolved_abs = ""
-        if isinstance(pkg_hint, str) and pkg_hint:
-            if str.startswith(pkg_hint, (_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
-                _assert_same_scoped_owner(caller_pkg, pkg_hint, allow_self_sdk_relative=True)
-            rel_name = "." * norm_level + pure_name
-            resolved_abs = str(importlib.util.resolve_name(rel_name, pkg_hint))
-            if str.startswith(resolved_abs, (_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
-                _assert_same_scoped_owner(caller_pkg, resolved_abs, allow_self_sdk_relative=True)
-            safe_globals: Mapping[str, object] = {"__package__": pkg_hint}
-        else:
-            safe_globals = {}
-        return _ValidatedDunderImport(pure_name, norm_level, resolved_abs, safe_globals)
-    if str.startswith(pure_name, (_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
-        _assert_same_scoped_owner(caller_pkg, pure_name, deny_scoped_direct_sdk=True)
-    return _ValidatedDunderImport(pure_name, norm_level, "", globals_ns)
-
-
 def _resolve_sdk_entry_file(mod_dir: Path, raw_name: str, target_mod_id: ModuleId) -> tuple[Path, bool]:
     """入模組目錄->禁symlink解析sdk/__init__.py或sdk.py->回(路徑, 是否封裝)"""
     sdk_init = mod_dir / "sdk" / "__init__.py"
@@ -1245,7 +399,6 @@ def _load_and_wrap_virtual_sdk(
     """入驗證後目標->持sdk_load_lock隔離載入並視需求包單次授權殼->回模組物件"""
     finder = st.finder
     target_mod_pkg = parsed.mod_pkg
-    raw_std_import = st.raw_dunder_import()
     with st.sdk_load_lock:
         active_mods = st.active_sdk_mods()
         active_fulls = st.active_sdk_fulls()
@@ -1298,12 +451,11 @@ def _load_and_wrap_virtual_sdk(
             active_mods.append(mod_key)
         active_fulls.append(internal_full)
         try:
-            with st.authorize_load(sdk_unique_pkg):
-                eff_fl = () if parsed.is_from_mod_import_sdk else (fromlist or ())
-                if eff_fl:
-                    loaded_mod = raw_std_import(internal_full, None, None, eff_fl, 0)
-                else:
-                    loaded_mod = raw_std_import(internal_full, None, None, ("__doc__",), 0)
+            eff_fl = () if parsed.is_from_mod_import_sdk else (fromlist or ())
+            if eff_fl:
+                loaded_mod = builtins.__import__(internal_full, None, None, eff_fl, 0)
+            else:
+                loaded_mod = builtins.__import__(internal_full, None, None, ("__doc__",), 0)
             if newly_created_root:
                 with st.lock:
                     finder.mark_sdk_root_loaded(ws_key, target_mod_pkg, sdk_unique_pkg)
@@ -1332,20 +484,8 @@ def _load_and_wrap_virtual_sdk(
     return loaded_mod
 
 
-def _register_code_tree_owners(finder: _ScopedModuleFinder, code_obj: types.CodeType, unique_pkg: str) -> None:
-    """入c,pkg->登Code歸屬->回None"""
-    stack: list[types.CodeType] = [code_obj]
-    while stack:
-        cur = stack.pop()
-        finder.register_code_owner(cur, unique_pkg)
-        for const_item in cur.co_consts:
-            if isinstance(const_item, types.CodeType):
-                stack.append(const_item)
-
-
 def _make_scoped_builtins(unique_pkg: str, mod_dir: Path, *, is_sdk: bool = False) -> dict[str, object]:
-    """入pkg,d->建隔離builtins->回dict"""
-    scoped_builtins_mod = types.ModuleType("builtins")
+    """入pkg,d->建模組局部builtins轉發->回dict"""
 
     def _scoped_import(
         name: str,
@@ -1354,46 +494,22 @@ def _make_scoped_builtins(unique_pkg: str, mod_dir: Path, *, is_sdk: bool = Fals
         fromlist: Sequence[str] = (),
         level: int = 0,
     ) -> object:
-        raw_std_import = _ScopedFinderState.instance().raw_dunder_import()
-        imp_chk = _check_dunder_import_scoped_target(unique_pkg, name, globals_ns, level)
-        pure_name, norm_level, resolved_abs, eff_globals = (
-            imp_chk.pure_name,
-            imp_chk.norm_level,
-            imp_chk.resolved_abs,
-            imp_chk.eff_globals,
-        )
-        owner_mod = _ScopedFinderState.instance().finder.get_package_owner(unique_pkg)
-        if norm_level == 0:
-            if pure_name == "builtins":
-                return scoped_builtins_mod
-            norm_fl = _materialize_import_fromlist(fromlist)
-            if pure_name == "yscb" or pure_name.startswith("yscb."):
-                return _import_virtual_sdk(unique_pkg, pure_name, norm_fl, return_top_shell=(not bool(norm_fl)))
-            if is_sdk:
-                _assert_sdk_pure_import_allowed(owner_mod or unique_pkg, unique_pkg, pure_name, norm_fl, is_relative=False)
-                return raw_std_import(pure_name, eff_globals, locals_ns, norm_fl or (), 0)
-            if owner_mod != CORE_MODULE_ID.value:
-                _assert_business_import_allowed(owner_mod or unique_pkg, pure_name, norm_fl)
-            resolved = _resolve_scoped_sibling_target(unique_pkg, mod_dir, pure_name)
-            if resolved is not None:
-                scoped_full, scoped_top = resolved
-                with _ScopedFinderState.instance().authorize_load(unique_pkg):
-                    if norm_fl:
-                        return raw_std_import(scoped_full, eff_globals, locals_ns, norm_fl, 0)
-                    raw_std_import(scoped_full, eff_globals, locals_ns, ("__doc__",), 0)
-                return sys.modules[scoped_top]
-            return raw_std_import(pure_name, eff_globals, locals_ns, norm_fl or (), 0)
-        norm_fl_rel = _materialize_import_fromlist(fromlist)
-        if is_sdk:
-            _assert_sdk_pure_import_allowed(owner_mod or unique_pkg, unique_pkg, resolved_abs, norm_fl_rel, is_relative=True)
-            return raw_std_import(pure_name, eff_globals, locals_ns, norm_fl_rel or (), norm_level)
-        if owner_mod != CORE_MODULE_ID.value and resolved_abs:
-            _assert_business_import_allowed(owner_mod or unique_pkg, resolved_abs, norm_fl_rel)
-        return raw_std_import(pure_name, eff_globals, locals_ns, norm_fl_rel or (), norm_level)
+        if level == 0:
+            if name == "yscb" or name.startswith("yscb."):
+                norm_fl = tuple(fromlist) if fromlist else ()
+                return _import_virtual_sdk(unique_pkg, name, norm_fl, return_top_shell=(not bool(norm_fl)))
+            if not is_sdk:
+                resolved = _resolve_scoped_sibling_target(unique_pkg, mod_dir, name)
+                if resolved is not None:
+                    scoped_full, scoped_top = resolved
+                    if fromlist:
+                        return builtins.__import__(scoped_full, globals_ns, locals_ns, fromlist, 0)
+                    builtins.__import__(scoped_full, globals_ns, locals_ns, ("__doc__",), 0)
+                    return sys.modules[scoped_top]
+        return builtins.__import__(name, globals_ns, locals_ns, fromlist, level)
 
     ns = dict(builtins.__dict__)
     ns["__import__"] = _scoped_import
-    scoped_builtins_mod.__dict__.update(ns)
     return ns
 
 
@@ -1416,15 +532,8 @@ class _ScopedSourceLoader(SourceFileLoader):
             raise OSError(f"Module source is not a readable non-symlink regular file: {path}")
         return data
 
-    def get_code(self, fullname: str) -> types.CodeType:
-        """入n->編譯登歸屬->回CodeType"""
-        src_path = self.get_filename(fullname)
-        code_obj = self.source_to_code(self.get_data(src_path), src_path)
-        _register_code_tree_owners(_ScopedFinderState.instance().finder, code_obj, self._unique_pkg)
-        return code_obj
-
     def exec_module(self, module: types.ModuleType) -> None:
-        """入m->注builtins跑->回None"""
+        """入m->注模組局部builtins跑->回None"""
         module.__dict__["__builtins__"] = _make_scoped_builtins(self._unique_pkg, self._mod_dir, is_sdk=self._is_sdk)
         super().exec_module(module)
 
@@ -1483,22 +592,6 @@ class _ScopedModuleFinder(MetaPathFinder):
         self._dir_to_ws: dict[str, str] = {}
         self._sdk_generations: dict[tuple[str, str], int] = {}
         self._sdk_loaded_roots: dict[tuple[str, str], str] = {}
-        self._code_to_pkg: dict[int, tuple[types.CodeType, str]] = {}
-        self._pkg_code_ids: dict[str, list[int]] = {}
-
-    def register_code_owner(self, code_obj: types.CodeType, unique_pkg: str) -> None:
-        """入c,pkg->lock登歸屬->回None"""
-        cid = id(code_obj)
-        with self._lock:
-            self._code_to_pkg[cid] = (code_obj, unique_pkg)
-            self._pkg_code_ids.setdefault(unique_pkg, []).append(cid)
-
-    def lookup_code_owner(self, code_obj: types.CodeType) -> Optional[str]:
-        """入c->查所屬pkg->回str|None"""
-        entry = self._code_to_pkg.get(id(code_obj))
-        if entry is not None and entry[0] is code_obj:
-            return entry[1]
-        return None
 
     def register_package(
         self,
@@ -1676,8 +769,6 @@ class _ScopedModuleFinder(MetaPathFinder):
             self._pkg_direct_deps.pop(unique_pkg, None)
             self._sdk_pkgs.discard(unique_pkg)
             self._sdk_root_meta.pop(unique_pkg, None)
-            for cid in self._pkg_code_ids.pop(unique_pkg, ()):
-                self._code_to_pkg.pop(cid, None)
             sys.modules.pop(unique_pkg, None)
             for key, val in list(sys.modules.items()):
                 if key.startswith(prefix) or (isinstance(val, types.ModuleType) and val.__name__.startswith(prefix)):
@@ -1690,24 +781,18 @@ class _ScopedModuleFinder(MetaPathFinder):
         path: Optional[Sequence[str]] = None,
         target: Optional[types.ModuleType] = None,
     ) -> Optional[ModuleSpec]:
-        """入n->驗權限建Spec->回Spec|None"""
+        """入n->依已註冊套件與SDK表建Spec->回Spec|None"""
         _ = (path, target)
-        pure_full = str(fullname)
-        caller_owner = _find_immediate_non_core_import_caller()
-        if caller_owner is not None and pure_full not in ("core", "core.surface"):
-            _assert_business_import_allowed(caller_owner, pure_full)
-        if str.startswith(pure_full, _SDK_PKG_PREFIX):
-            caller_pkg = _find_enclosing_scoped_pkg()
-            _assert_same_scoped_owner(caller_pkg, pure_full, allow_self_sdk_relative=True)
-            parts = str.split(pure_full, ".")
+        if fullname.startswith(_SDK_PKG_PREFIX):
+            parts = fullname.split(".")
             meta = self.get_sdk_root_meta(parts[0])
             if meta is None:
                 return None
             if len(parts) == 1:
-                loader = _ScopedSourceLoader(pure_full, str(meta.entry_file), parts[0], meta.root_dir, is_sdk=True)
+                loader = _ScopedSourceLoader(fullname, str(meta.entry_file), parts[0], meta.root_dir, is_sdk=True)
                 if meta.is_package:
                     pkg_spec = spec_from_file_location(
-                        pure_full,
+                        fullname,
                         str(meta.entry_file),
                         loader=loader,
                         submodule_search_locations=[],
@@ -1715,113 +800,31 @@ class _ScopedModuleFinder(MetaPathFinder):
                     if pkg_spec is not None and pkg_spec.submodule_search_locations is not None:
                         pkg_spec.submodule_search_locations.clear()
                     return pkg_spec
-                return spec_from_file_location(pure_full, str(meta.entry_file), loader=loader)
+                return spec_from_file_location(fullname, str(meta.entry_file), loader=loader)
             if not meta.is_package:
                 return None
-            return _build_contained_subspec(pure_full, parts[0], meta.root_dir, parts[1:], is_sdk=True)
-        if not str.startswith(pure_full, _SCOPED_PKG_PREFIX):
+            return _build_contained_subspec(fullname, parts[0], meta.root_dir, parts[1:], is_sdk=True)
+        if not fullname.startswith(_SCOPED_PKG_PREFIX):
             return None
-        caller_pkg = _find_enclosing_scoped_pkg()
-        _assert_same_scoped_owner(caller_pkg, pure_full)
-        parts = str.split(pure_full, ".")
+        parts = fullname.split(".")
         if len(parts) < 2:
             return None
         mod_dir = self.get_package_root(parts[0])
         if mod_dir is None:
             return None
-        return _build_contained_subspec(pure_full, parts[0], mod_dir, parts[1:])
-
-
-def _resolve_scoped_relative_package(
-    orig_fn: Callable[[str, Optional[str]], types.ModuleType],
-    active_pkg: str,
-    mod_dir: Path,
-    package: Optional[str],
-) -> Optional[str]:
-    """入pkg->解相對pkg->回str|None"""
-    if not package or package == "__entry__" or package == f"{active_pkg}.__entry__":
-        return active_pkg
-    if package.endswith(".__entry__") and package.startswith(f"{active_pkg}."):
-        return package[: -len(".__entry__")]
-    if package == active_pkg or package.startswith(f"{active_pkg}."):
-        return package
-    pkg_top = package.split(".", 1)[0]
-    if not package.startswith(_SCOPED_PKG_PREFIX) and _has_contained_sibling(mod_dir, pkg_top):
-        scoped_pkg = f"{active_pkg}.{package}"
-        orig_fn(scoped_pkg, None)
-        return scoped_pkg
-    return None
-
-
-def _try_import_in_scoped_package(
-    orig_fn: Callable[[str, Optional[str]], types.ModuleType],
-    active_pkg: str,
-    mod_dir: Path,
-    name: str,
-    package: Optional[str],
-) -> Optional[types.ModuleType]:
-    """入n->隔離匯入->回Mod|None"""
-    if name.startswith("."):
-        scoped_pkg = _resolve_scoped_relative_package(orig_fn, active_pkg, mod_dir, package)
-        return orig_fn(name, scoped_pkg) if scoped_pkg is not None else None
-    resolved = _resolve_scoped_sibling_target(active_pkg, mod_dir, name)
-    return orig_fn(resolved[0], None) if resolved is not None else None
+        return _build_contained_subspec(fullname, parts[0], mod_dir, parts[1:])
 
 
 @dataclass(slots=True)
 class _ScopedFinderState:
-    """守門單例;Post-init:RLock護鉤"""
+    """Finder單例;Post-init:RLock護表"""
     _INSTANCE: ClassVar[Optional[_ScopedFinderState]] = None
     _INIT_LOCK: ClassVar[threading.Lock] = threading.Lock()
 
     lock: threading.RLock
     finder: _ScopedModuleFinder
     sdk_load_lock: threading.RLock = field(default_factory=threading.RLock)
-    auth_tls: threading.local = field(default_factory=threading.local)
     sdk_tls: threading.local = field(default_factory=threading.local)
-    active_wrapper: Optional[Callable[[str, Optional[str]], types.ModuleType]] = None
-    prev_import_module: Optional[Callable[[str, Optional[str]], types.ModuleType]] = None
-    active_dunder_import: Optional[Callable[..., object]] = None
-    prev_builtins_import: Optional[Callable[..., object]] = None
-    prev_importlib_import: Optional[Callable[..., object]] = None
-    prev_frozen_import: Optional[Callable[..., object]] = None
-    active_find_spec: Optional[Callable[..., Optional[ModuleSpec]]] = None
-    prev_find_spec: Optional[Callable[..., Optional[ModuleSpec]]] = None
-    active_reload: Optional[Callable[[types.ModuleType], types.ModuleType]] = None
-    prev_reload: Optional[Callable[[types.ModuleType], types.ModuleType]] = None
-    active_gcd_import: Optional[Callable[..., object]] = None
-    prev_gcd_import: Optional[Callable[..., object]] = None
-    active_pf_find_spec: Optional[Callable[..., Optional[ModuleSpec]]] = None
-    prev_pf_find_spec: Optional[Callable[..., Optional[ModuleSpec]]] = None
-
-    def raw_dunder_import(self) -> Callable[..., object]:
-        """入()->取原__import__->回fn"""
-        return self.prev_builtins_import if self.prev_builtins_import is not None else builtins.__import__
-
-    @contextmanager
-    def authorize_load(self, unique_pkg: str) -> Iterator[None]:
-        """入pkg->TLS授權->回Iter"""
-        try:
-            stack = self.auth_tls.pkgs
-        except AttributeError:
-            stack = []
-            self.auth_tls.pkgs = stack
-        stack.append(unique_pkg)
-        try:
-            yield
-        finally:
-            if stack and stack[-1] == unique_pkg:
-                stack.pop()
-            elif unique_pkg in stack:
-                stack.remove(unique_pkg)
-
-    def is_load_authorized(self, target_pkg: str) -> bool:
-        """入pkg->查TLS授權->回bool"""
-        try:
-            stack = self.auth_tls.pkgs
-        except AttributeError:
-            return False
-        return bool(stack) and target_pkg in stack
 
     def active_sdk_mods(self) -> list[tuple[str, str]]:
         """入()->取當執行緒載入中SDK模組棧->回list"""
@@ -1854,282 +857,29 @@ class _ScopedFinderState:
             return cls._INSTANCE
 
 
-def _ensure_scoped_finder_and_import_guards() -> _ScopedModuleFinder:
-    """入()->置頂掛守門->回Finder"""
-    _WorkerHostGuardState.ensure_thread_hook_installed()
+def _ensure_scoped_finder() -> _ScopedModuleFinder:
+    """入()->確保Finder置於meta_path首位->回Finder"""
     st = _ScopedFinderState.instance()
     with st.lock:
         if not sys.meta_path or sys.meta_path[0] is not st.finder:
             while st.finder in sys.meta_path:
                 sys.meta_path.remove(st.finder)
             sys.meta_path.insert(0, st.finder)
-        if st.active_dunder_import is None or builtins.__import__ is not st.active_dunder_import:
-            prev_bi = builtins.__import__
-            prev_il = importlib.__import__
-            frozen_mod = sys.modules.get("_frozen_importlib")
-            prev_fr = frozen_mod.__import__ if isinstance(frozen_mod, types.ModuleType) else None
-
-            def _global_dunder_import(
-                name: str,
-                globals_ns: Optional[Mapping[str, object]] = None,
-                locals_ns: Optional[Mapping[str, object]] = None,
-                fromlist: Sequence[str] = (),
-                level: int = 0,
-            ) -> object:
-                if st.active_dunder_import is not _global_dunder_import:
-                    return prev_bi(name, globals_ns, locals_ns, fromlist, level)
-                enclosing_pkg = _find_enclosing_scoped_pkg()
-                imp_chk = _check_dunder_import_scoped_target(enclosing_pkg, name, globals_ns, level)
-                pure_name, norm_level, resolved_abs, eff_globals = (
-                    imp_chk.pure_name,
-                    imp_chk.norm_level,
-                    imp_chk.resolved_abs,
-                    imp_chk.eff_globals,
-                )
-                norm_fl_g = _materialize_import_fromlist(fromlist)
-                if enclosing_pkg is not None and norm_level == 0 and (pure_name == "yscb" or pure_name.startswith("yscb.")):
-                    return _import_virtual_sdk(
-                        enclosing_pkg,
-                        pure_name,
-                        norm_fl_g,
-                        return_top_shell=(not bool(norm_fl_g)),
-                    )
-                imm_pkg = _infer_caller_scoped_pkg()
-                if imm_pkg is not None and st.finder.is_sdk_package(imm_pkg):
-                    sdk_owner = st.finder.get_package_owner(imm_pkg) or imm_pkg
-                    if norm_level == 0:
-                        _assert_sdk_pure_import_allowed(sdk_owner, imm_pkg, pure_name, norm_fl_g, is_relative=False)
-                    elif resolved_abs:
-                        _assert_sdk_pure_import_allowed(sdk_owner, imm_pkg, resolved_abs, norm_fl_g, is_relative=True)
-                caller_owner = _find_immediate_non_core_import_caller()
-                if caller_owner is not None:
-                    if norm_level == 0:
-                        _assert_business_import_allowed(caller_owner, pure_name, norm_fl_g)
-                    elif resolved_abs:
-                        _assert_business_import_allowed(caller_owner, resolved_abs, norm_fl_g)
-                return prev_bi(pure_name, eff_globals, locals_ns, norm_fl_g or (), norm_level)
-
-            st.prev_builtins_import = prev_bi
-            st.prev_importlib_import = prev_il
-            st.prev_frozen_import = prev_fr
-            st.active_dunder_import = _global_dunder_import
-            builtins.__import__ = _global_dunder_import
-            importlib.__import__ = _global_dunder_import
-            if isinstance(frozen_mod, types.ModuleType) and prev_fr is not None:
-                frozen_mod.__import__ = _global_dunder_import
-
-        if st.active_wrapper is None or importlib.import_module is not st.active_wrapper:
-            prev_fn = importlib.import_module
-
-            def _scoped_wrapper(name: str, package: Optional[str] = None) -> types.ModuleType:
-                if not isinstance(name, str):
-                    raise TypeError(f"import_module() name must be str, not {type(name).__name__}")
-                pure_name = str(name)
-                pure_pkg = str(package) if isinstance(package, str) else package
-                if st.active_wrapper is not _scoped_wrapper:
-                    return prev_fn(pure_name, pure_pkg)
-                enclosing_pkg = _find_enclosing_scoped_pkg()
-                caller_owner = _find_immediate_non_core_import_caller()
-                active_pkg = _infer_caller_scoped_pkg()
-                if pure_name:
-                    if not str.startswith(pure_name, "."):
-                        _assert_same_scoped_owner(enclosing_pkg, pure_name, deny_scoped_direct_sdk=True)
-                        if enclosing_pkg is not None and (pure_name == "yscb" or pure_name.startswith("yscb.")):
-                            return cast(
-                                types.ModuleType,
-                                _import_virtual_sdk(enclosing_pkg, pure_name, None, return_top_shell=False),
-                            )
-                        if active_pkg is not None and st.finder.is_sdk_package(active_pkg):
-                            sdk_owner_w = st.finder.get_package_owner(active_pkg) or active_pkg
-                            _assert_sdk_pure_import_allowed(sdk_owner_w, active_pkg, pure_name, (), is_relative=False)
-                        if caller_owner is not None:
-                            _assert_business_import_allowed(caller_owner, pure_name)
-                    elif isinstance(pure_pkg, str) and pure_pkg:
-                        if str.startswith(pure_pkg, (_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
-                            _assert_same_scoped_owner(enclosing_pkg, pure_pkg, allow_self_sdk_relative=True)
-                        try:
-                            resolved_rel = str(importlib.util.resolve_name(pure_name, pure_pkg))
-                        except (ImportError, ValueError):
-                            resolved_rel = ""
-                        if str.startswith(resolved_rel, (_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
-                            _assert_same_scoped_owner(enclosing_pkg, resolved_rel, allow_self_sdk_relative=True)
-                        if active_pkg is not None and st.finder.is_sdk_package(active_pkg) and resolved_rel:
-                            sdk_owner_wr = st.finder.get_package_owner(active_pkg) or active_pkg
-                            _assert_sdk_pure_import_allowed(sdk_owner_wr, active_pkg, resolved_rel, (), is_relative=True)
-                        if caller_owner is not None and resolved_rel:
-                            _assert_business_import_allowed(caller_owner, resolved_rel)
-                mod_root = st.finder.get_package_root(active_pkg) if active_pkg is not None else None
-                if mod_root is not None and active_pkg is not None and not st.finder.is_sdk_package(active_pkg) and pure_name:
-                    with st.authorize_load(active_pkg):
-                        scoped_mod = _try_import_in_scoped_package(prev_fn, active_pkg, mod_root, pure_name, pure_pkg)
-                    if scoped_mod is not None:
-                        return scoped_mod
-                return prev_fn(pure_name, pure_pkg)
-
-            st.prev_import_module = prev_fn
-            st.active_wrapper = _scoped_wrapper
-            importlib.import_module = _scoped_wrapper
-
-        if st.active_find_spec is None or importlib.util.find_spec is not st.active_find_spec:
-            prev_fspec = importlib.util.find_spec
-
-            def _scoped_find_spec(name: str, package: Optional[str] = None) -> Optional[ModuleSpec]:
-                if not isinstance(name, str):
-                    raise TypeError(f"find_spec() name must be str, not {type(name).__name__}")
-                pure_name = str(name)
-                pure_pkg = str(package) if isinstance(package, str) else package
-                if st.active_find_spec is not _scoped_find_spec:
-                    return prev_fspec(pure_name, pure_pkg)
-                enclosing_pkg = _find_enclosing_scoped_pkg()
-                caller_owner = _find_immediate_non_core_import_caller()
-                if pure_name:
-                    if not str.startswith(pure_name, "."):
-                        _assert_same_scoped_owner(enclosing_pkg, pure_name, deny_scoped_direct_sdk=True)
-                        if caller_owner is not None:
-                            _assert_business_import_allowed(caller_owner, pure_name)
-                    elif isinstance(pure_pkg, str) and pure_pkg:
-                        if str.startswith(pure_pkg, (_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
-                            _assert_same_scoped_owner(enclosing_pkg, pure_pkg, allow_self_sdk_relative=True)
-                        resolved_fs = str(importlib.util.resolve_name(pure_name, pure_pkg))
-                        if str.startswith(resolved_fs, (_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
-                            _assert_same_scoped_owner(enclosing_pkg, resolved_fs, allow_self_sdk_relative=True)
-                        if caller_owner is not None and resolved_fs:
-                            _assert_business_import_allowed(caller_owner, resolved_fs)
-                return prev_fspec(pure_name, pure_pkg)
-
-            st.prev_find_spec = prev_fspec
-            st.active_find_spec = _scoped_find_spec
-            importlib.util.find_spec = _scoped_find_spec
-
-        if st.active_reload is None or importlib.reload is not st.active_reload:
-            prev_rel = importlib.reload
-
-            def _scoped_reload(module: types.ModuleType) -> types.ModuleType:
-                if not isinstance(module, types.ModuleType):
-                    raise TypeError("reload() argument must be a module")
-                if st.active_reload is not _scoped_reload:
-                    return prev_rel(module)
-                mod_name = str(module.__name__)
-                enclosing_pkg = _find_enclosing_scoped_pkg()
-                caller_owner = _find_immediate_non_core_import_caller()
-                _assert_same_scoped_owner(enclosing_pkg, mod_name, deny_scoped_direct_sdk=True)
-                if caller_owner is not None:
-                    _assert_business_import_allowed(caller_owner, mod_name)
-                return prev_rel(module)
-
-            st.prev_reload = prev_rel
-            st.active_reload = _scoped_reload
-            importlib.reload = _scoped_reload
-
-        frozen_mod = sys.modules.get("_frozen_importlib")
-        if isinstance(frozen_mod, types.ModuleType):
-            cur_gcd = frozen_mod._gcd_import
-            if st.active_gcd_import is None or cur_gcd is not st.active_gcd_import:
-                prev_gcd = cur_gcd
-
-                def _guarded_gcd_import(
-                    name: str,
-                    package: Optional[str] = None,
-                    level: int = 0,
-                ) -> object:
-                    if st.active_gcd_import is not _guarded_gcd_import:
-                        return prev_gcd(name, package, level)
-                    enclosing_pkg = _find_enclosing_scoped_pkg()
-                    imm_pkg = _infer_caller_scoped_pkg()
-                    caller_owner = _find_immediate_non_core_import_caller()
-                    if isinstance(name, str):
-                        pure_nm = str(name)
-                        norm_lvl = operator.index(level) if level is not None else 0
-                        if norm_lvl == 0 and pure_nm:
-                            frozen_parent = _is_frozen_parent_bootstrap()
-                            is_frozen_self_sdk = (
-                                frozen_parent
-                                and imm_pkg is not None
-                                and st.finder.is_sdk_package(imm_pkg)
-                                and (pure_nm == imm_pkg or pure_nm.startswith(f"{imm_pkg}."))
-                            )
-                            _assert_same_scoped_owner(
-                                enclosing_pkg,
-                                pure_nm,
-                                allow_self_sdk_relative=is_frozen_self_sdk,
-                                deny_scoped_direct_sdk=not is_frozen_self_sdk,
-                            )
-                            if (
-                                imm_pkg is not None
-                                and st.finder.is_sdk_package(imm_pkg)
-                                and not is_frozen_self_sdk
-                                and not (
-                                    pure_nm.startswith(_SDK_PKG_PREFIX)
-                                    and st.is_load_authorized(pure_nm.split(".", 1)[0])
-                                )
-                                and not (
-                                    frozen_parent
-                                    and pure_nm in ("core", "core.surface", "core.foundation")
-                                )
-                            ):
-                                sdk_owner = st.finder.get_package_owner(imm_pkg) or imm_pkg
-                                _assert_sdk_pure_import_allowed(sdk_owner, imm_pkg, pure_nm, (), is_relative=False)
-                            if caller_owner is not None:
-                                _assert_business_import_allowed(caller_owner, pure_nm)
-                        elif norm_lvl > 0 and isinstance(package, str) and package:
-                            pure_pkg_g = str(package)
-                            if str.startswith(pure_pkg_g, (_SCOPED_PKG_PREFIX, _SDK_PKG_PREFIX)):
-                                _assert_same_scoped_owner(enclosing_pkg, pure_pkg_g, allow_self_sdk_relative=True)
-                            try:
-                                resolved_g = str(importlib.util.resolve_name("." * norm_lvl + pure_nm, pure_pkg_g))
-                            except (ImportError, ValueError):
-                                resolved_g = ""
-                            if resolved_g:
-                                _assert_same_scoped_owner(enclosing_pkg, resolved_g, allow_self_sdk_relative=True)
-                                if imm_pkg is not None and st.finder.is_sdk_package(imm_pkg):
-                                    sdk_owner = st.finder.get_package_owner(imm_pkg) or imm_pkg
-                                    _assert_sdk_pure_import_allowed(sdk_owner, imm_pkg, resolved_g, (), is_relative=True)
-                                if caller_owner is not None:
-                                    _assert_business_import_allowed(caller_owner, resolved_g)
-                    return prev_gcd(name, package, level)
-
-                st.prev_gcd_import = prev_gcd
-                st.active_gcd_import = _guarded_gcd_import
-                frozen_mod._gcd_import = _guarded_gcd_import
-
-        if st.active_pf_find_spec is None or PathFinder.find_spec is not st.active_pf_find_spec:
-            prev_pf = PathFinder.find_spec
-
-            def _scoped_pathfinder_find_spec(
-                fullname: str,
-                path: Optional[Sequence[str]] = None,
-                target: Optional[types.ModuleType] = None,
-            ) -> Optional[ModuleSpec]:
-                if st.active_pf_find_spec is not _scoped_pathfinder_find_spec:
-                    return prev_pf(fullname, path, target)
-                if isinstance(fullname, str):
-                    pure_pf = str(fullname)
-                    enclosing_pkg = _find_enclosing_scoped_pkg()
-                    _assert_same_scoped_owner(enclosing_pkg, pure_pf)
-                    caller_owner = _find_immediate_non_core_import_caller()
-                    if caller_owner is not None and pure_pf not in ("core", "core.surface", "core.execution", "core.execution.runtime"):
-                        _assert_business_import_allowed(caller_owner, pure_pf)
-                return prev_pf(fullname, path, target)
-
-            st.prev_pf_find_spec = prev_pf
-            st.active_pf_find_spec = _scoped_pathfinder_find_spec
-            PathFinder.find_spec = _scoped_pathfinder_find_spec
-        return st.finder
+    return st.finder
 
 
 
 class ProtectedModuleLoader:
-    """Loader;Post-init:限控制平面"""
+    """隔離模組載入器;Post-init:透過sys.meta_path載入與清理"""
 
     def __init__(self, workspace_root: HostPath) -> None:
-        """入root->驗身分綁根->回None/拋Err"""
-        assert_kernel_or_host_control_caller("ProtectedModuleLoader")
+        """入root->綁定工作區根->回None"""
         self._workspace_root = workspace_root
 
     @staticmethod
     def _ensure_finder() -> _ScopedModuleFinder:
-        """入()->確保守門->回Finder"""
-        return _ensure_scoped_finder_and_import_guards()
+        """入()->確保Finder置頂->回Finder"""
+        return _ensure_scoped_finder()
 
     @staticmethod
     def _ensure_finder_pinned_at_head_locked(st: _ScopedFinderState) -> None:
@@ -2145,8 +895,7 @@ class ProtectedModuleLoader:
         workspace_key: str,
         entries: Sequence[ModuleSdkCatalogEntry],
     ) -> None:
-        """入工作區鍵與SDK目錄->驗身分登錄並汰換變更SDK->回None"""
-        assert_kernel_or_host_control_caller("ProtectedModuleLoader.register_sdk_catalog")
+        """入工作區鍵與SDK目錄->登錄並汰換變更SDK->回None"""
         norm_ws = _normalize_sdk_workspace_key(workspace_key)
         if isinstance(entries, (str, bytes)) or not isinstance(entries, Sequence):
             raise ValueError("entries must be a Sequence of ModuleSdkCatalogEntry.")
@@ -2167,8 +916,7 @@ class ProtectedModuleLoader:
         workspace_key: str,
         module_id: Optional[ModuleId] = None,
     ) -> None:
-        """入工作區鍵與選填ModuleId->驗身分清除SDK快取與Codec->回None"""
-        assert_kernel_or_host_control_caller("ProtectedModuleLoader.invalidate_module_sdk")
+        """入工作區鍵與選填ModuleId->清除SDK快取與Codec->回None"""
         norm_ws = _normalize_sdk_workspace_key(workspace_key)
         if module_id is not None and not isinstance(module_id, ModuleId):
             raise ValueError("module_id must be ModuleId or None.")
@@ -2213,22 +961,21 @@ class ProtectedModuleLoader:
             sys.modules[unique_pkg] = pkg_mod
             rel_parts = entry_path.path.relative_to(mod_dir).parts[:-1]
             parent_pkg = ".".join((unique_pkg, *rel_parts)) if rel_parts else unique_pkg
-            with _ScopedFinderState.instance().authorize_load(unique_pkg):
-                if entry_path.path.name == "__init__.py" and rel_parts:
-                    py_mod = importlib.import_module(parent_pkg)
-                    entry_mod_name = parent_pkg
-                else:
-                    if rel_parts:
-                        importlib.import_module(parent_pkg)
-                    entry_mod_name = f"{parent_pkg}.__entry__"
-                    loader = _ScopedSourceLoader(entry_mod_name, str(entry_path), unique_pkg, mod_dir)
-                    spec = spec_from_file_location(entry_mod_name, str(entry_path), loader=loader)
-                    if spec is None:
-                        raise YscbError(ErrorCode.MODULE_DEGRADED, f"Cannot create module spec for {entry_path}")
-                    py_mod = importlib.util.module_from_spec(spec)
-                    py_mod.__package__ = parent_pkg
-                    sys.modules[entry_mod_name] = py_mod
-                    loader.exec_module(py_mod)
+            if entry_path.path.name == "__init__.py" and rel_parts:
+                py_mod = importlib.import_module(parent_pkg)
+                entry_mod_name = parent_pkg
+            else:
+                if rel_parts:
+                    importlib.import_module(parent_pkg)
+                entry_mod_name = f"{parent_pkg}.__entry__"
+                loader = _ScopedSourceLoader(entry_mod_name, str(entry_path), unique_pkg, mod_dir)
+                spec = spec_from_file_location(entry_mod_name, str(entry_path), loader=loader)
+                if spec is None:
+                    raise YscbError(ErrorCode.MODULE_DEGRADED, f"Cannot create module spec for {entry_path}")
+                py_mod = importlib.util.module_from_spec(spec)
+                py_mod.__package__ = parent_pkg
+                sys.modules[entry_mod_name] = py_mod
+                loader.exec_module(py_mod)
             if "create_module" in py_mod.__dict__:
                 factory = py_mod.__dict__.get("create_module")
                 if not callable(factory):
@@ -2323,16 +1070,6 @@ class _ScopedCancelTokenProxy(CancellationToken):
         self._module_id = module_id
         self._fallback_tree_id = fallback_tree_id
         self._services_getter = services_getter
-        self._default_snap = (
-            _InheritedThreadGuard(
-                owner_module=(module_id.value if module_id != CORE_MODULE_ID else ""),
-                scoped_pkg=_find_enclosing_scoped_pkg(),
-                cross_workspace=is_active_cross_workspace_call(),
-                worker_thread=_WorkerHostGuardState.is_worker_thread(),
-            )
-            if (module_id != CORE_MODULE_ID or is_active_cross_workspace_call() or _WorkerHostGuardState.is_worker_thread())
-            else None
-        )
 
     @property
     def is_cancelled(self) -> bool:
@@ -2366,30 +1103,20 @@ class _ScopedCancelTokenProxy(CancellationToken):
         self._inner.raise_if_cancelled()
 
     def register_callback(self, fn: Callable[[bool, str], None]) -> Callable[[], None]:
-        """入fn->包隔離登回呼->回fn"""
+        """入fn->包服務範疇登回呼->回fn"""
         captured_tree = resolve_active_call_tree_id() or self._fallback_tree_id
-        captured_snap = _capture_child_thread_security_snapshot() or self._default_snap
         ws_root = self._workspace_root
         mod_id = self._module_id
         svc_getter = self._services_getter
 
         def _scoped_cb(preempted: bool, reason: str) -> None:
-            _ = _ensure_scoped_finder_and_import_guards()
-            if captured_snap is not None:
-                with (
-                    _WorkerHostGuardState.enter_inherited(captured_snap),
-                    guard_standard_streams(),
-                    active_step_invocation_scope(mod_id, captured_tree),
-                    active_lazy_module_services_scope(ws_root, mod_id, svc_getter),
-                ):
-                    fn(preempted, reason)
-            else:
-                with (
-                    guard_standard_streams(),
-                    active_step_invocation_scope(mod_id, captured_tree),
-                    active_lazy_module_services_scope(ws_root, mod_id, svc_getter),
-                ):
-                    fn(preempted, reason)
+            _ = _ensure_scoped_finder()
+            with (
+                guard_standard_streams(),
+                active_step_invocation_scope(mod_id, captured_tree),
+                active_lazy_module_services_scope(ws_root, mod_id, svc_getter),
+            ):
+                fn(preempted, reason)
 
         return self._inner.register_callback(_scoped_cb)
 
@@ -2758,25 +1485,8 @@ def _validate_and_bind_module_tasks(
 
 
 def introspect_in_memory_module_tasks(module_id: ModuleId, mod_inst: YscbModule) -> tuple[BoundTask, ...]:
-    """入id,m->隔離取Task->回tuple"""
-    _ = _ensure_scoped_finder_and_import_guards()
-    inh_snap = (
-        _InheritedThreadGuard(
-            owner_module=module_id.value,
-            scoped_pkg=None,
-            cross_workspace=is_active_cross_workspace_call(),
-            worker_thread=_WorkerHostGuardState.is_worker_thread(),
-        )
-        if (module_id != CORE_MODULE_ID or is_active_cross_workspace_call() or _WorkerHostGuardState.is_worker_thread())
-        else None
-    )
-    if inh_snap is not None:
-        with (
-            _WorkerHostGuardState.enter_inherited(inh_snap),
-            guard_standard_streams(),
-            active_step_invocation_scope(module_id, f"introspect-{module_id.value}"),
-        ):
-            return tuple(mod_inst.tasks())
+    """入id,m->取Task->回tuple"""
+    _ = _ensure_scoped_finder()
     with (
         guard_standard_streams(),
         active_step_invocation_scope(module_id, f"introspect-{module_id.value}"),
@@ -2791,35 +1501,17 @@ def _wrap_guarded_closer(
     services_getter: Callable[[], ModuleRuntimeServices],
     close_fn: Callable[[], None],
 ) -> Callable[[], None]:
-    """入id,fn->包隔離closer->回fn"""
-    inh_snap = (
-        _InheritedThreadGuard(
-            owner_module=(module_id.value if module_id != CORE_MODULE_ID else ""),
-            scoped_pkg=(pkg_key or None),
-            cross_workspace=is_active_cross_workspace_call(),
-            worker_thread=_WorkerHostGuardState.is_worker_thread(),
-        )
-        if (module_id != CORE_MODULE_ID or pkg_key or is_active_cross_workspace_call() or _WorkerHostGuardState.is_worker_thread())
-        else None
-    )
+    """入id,fn->包服務範疇closer->回fn"""
+    _ = pkg_key
 
     def _guarded() -> None:
-        _ = _ensure_scoped_finder_and_import_guards()
-        if inh_snap is not None:
-            with (
-                _WorkerHostGuardState.enter_inherited(inh_snap),
-                guard_standard_streams(),
-                active_step_invocation_scope(module_id, f"teardown-{module_id.value}"),
-                active_lazy_module_services_scope(workspace_root, module_id, services_getter),
-            ):
-                close_fn()
-        else:
-            with (
-                guard_standard_streams(),
-                active_step_invocation_scope(module_id, f"teardown-{module_id.value}"),
-                active_lazy_module_services_scope(workspace_root, module_id, services_getter),
-            ):
-                close_fn()
+        _ = _ensure_scoped_finder()
+        with (
+            guard_standard_streams(),
+            active_step_invocation_scope(module_id, f"teardown-{module_id.value}"),
+            active_lazy_module_services_scope(workspace_root, module_id, services_getter),
+        ):
+            close_fn()
 
     return _guarded
 
@@ -2860,11 +1552,10 @@ class LocalModuleSlotRegistry:
         in_memory_modules: Mapping[ModuleId, YscbModule] = types.MappingProxyType({}),
         module_services_factory: Optional[Callable[[ModuleId], ModuleRuntimeServices]] = None,
     ) -> None:
-        """入root,lifo->驗身分建表->回None"""
-        assert_kernel_or_host_control_caller("LocalModuleSlotRegistry")
+        """入root,lifo->建表->回None"""
         self._workspace_root = workspace_root
         self._loader = ProtectedModuleLoader(workspace_root)
-        _ = _ensure_scoped_finder_and_import_guards()
+        _ = _ensure_scoped_finder()
         self._lifo_stack = lifo_stack
         self._container = container or WorkerContainerLifecycle()
         self._is_quiesced_fn = is_module_quiesced
@@ -3091,19 +1782,8 @@ class LocalModuleSlotRegistry:
             in_mem = self._in_memory_modules.get(module_id)
             with resolve_active_profiler().scope_relative("LoadModule", module_id.value):
                 with guard_standard_streams():
-                    load_snap = (
-                        _InheritedThreadGuard(
-                            owner_module=module_id.value,
-                            scoped_pkg=None,
-                            cross_workspace=is_active_cross_workspace_call(),
-                            worker_thread=_WorkerHostGuardState.is_worker_thread(),
-                        )
-                        if module_id != CORE_MODULE_ID
-                        else None
-                    )
-                    if load_snap is not None:
+                    if module_id != CORE_MODULE_ID:
                         with (
-                            _WorkerHostGuardState.enter_inherited(load_snap),
                             active_step_invocation_scope(module_id, resolve_active_call_tree_id() or f"load-{module_id.value}"),
                             active_lazy_module_services_scope(
                                 self._workspace_root,
@@ -3279,7 +1959,7 @@ class LocalModuleSlotRegistry:
         hook_tree_id: str,
     ) -> YscbModule:
         """入id,m->跑鉤敗逐出->回Mod"""
-        _ = _ensure_scoped_finder_and_import_guards()
+        _ = _ensure_scoped_finder()
         try:
             with guard_standard_streams(), active_step_invocation_scope(module_id, hook_tree_id):
                 if self._require_eager_start:
@@ -3458,7 +2138,6 @@ class LocalModuleSlotRegistry:
 
     def compute_equiv_locally(self, task_id: TaskId, raw_input: JsonObject) -> WorkerEquivReply:
         """入tid,in->釘選算等價鍵->回Rep"""
-        _WorkerHostGuardState.ensure_thread_hook_installed()
         pinned_art: Optional[LoadedModuleArtifact] = None
         try:
             with (
@@ -3483,7 +2162,6 @@ class LocalModuleSlotRegistry:
 
     def map_batch_locally(self, task_id: TaskId, event_id: EventId, event_payloads: Sequence[JsonObject]) -> WorkerMapBatchReply:
         """入tid,eid->釘選映事件->回Rep"""
-        _WorkerHostGuardState.ensure_thread_hook_installed()
         pinned_art: Optional[LoadedModuleArtifact] = None
         try:
             with (
@@ -3615,7 +2293,6 @@ class LocalModuleSlotRegistry:
 
     def _run_counted_local_step(self, spec: LocalStepExecutionSpec, pinned_box: list[LoadedModuleArtifact]) -> WorkerStepReply:
         """入spec->建Context跑單步->回Rep"""
-        _WorkerHostGuardState.ensure_thread_hook_installed()
         outbox = TaskLocalOutbox(spec.task_id, spec.base_lineage, workspace_scope=self._workspace_root.comparison_key)
         svc_box: list[ModuleRuntimeServices] = []
 

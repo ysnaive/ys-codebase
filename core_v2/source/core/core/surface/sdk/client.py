@@ -51,7 +51,6 @@ from core.execution.runtime import (
     YscbModule,
     build_default_module_services,
     build_workspace_module_services_factory,
-    assert_privileged_host_surface_allowed,
     resolve_active_call_tree_id,
 )
 from core.foundation import (
@@ -1382,7 +1381,6 @@ class YscbClient:
         modules: Sequence[Module | InMemoryModule] = (),
     ) -> None:
         """入root/mods->建RPC與束->無|拋錯"""
-        assert_privileged_host_surface_allowed("YscbClient")
         if not isinstance(workspace_root, HostPath):
             raise TypeError(f"workspace_root must be HostPath, got {type(workspace_root).__name__}")
         user_modules = _coerce_yscb_modules(modules)
@@ -1650,7 +1648,6 @@ class YscbClient:
         on_progress: Optional[Callable[[ProgressEvent], None]] = None,
     ) -> TaskOutcome[TOut] | TaskOutcome[JsonValue]:
         """入id/req->持租約派發->回TaskOutcome|拋錯"""
-        assert_privileged_host_surface_allowed("YscbClient.call")
         ident = threading.get_ident()
         call_tree_id = resolve_active_call_tree_id() or f"sdk-{uuid.uuid4().hex}"
         with self._lifecycle_cond:

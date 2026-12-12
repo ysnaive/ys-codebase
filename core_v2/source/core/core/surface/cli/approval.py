@@ -13,7 +13,7 @@ import sys
 import time
 from typing import Final, Mapping, Optional
 
-from core.execution.runtime import LOCKS_SUBDIR, SecurityTier, assert_privileged_host_surface_allowed
+from core.execution.runtime import LOCKS_SUBDIR, SecurityTier
 from core.filesystem.fs import (
     FileLock,
     atomic_write_json,
@@ -145,8 +145,7 @@ class ApprovalTokenStore:
     """單次權杖庫;綁路徑、FileLock與TTL"""
 
     def __init__(self, cache_dir: HostPath, *, ttl_sec: float = _DEFAULT_APPROVAL_TTL_SEC) -> None:
-        """入dir/ttl->驗權限解析路徑->無"""
-        assert_privileged_host_surface_allowed("ApprovalTokenStore")
+        """入dir/ttl->解析路徑->無"""
         if not isinstance(cache_dir, HostPath):
             raise TypeError(f"cache_dir must be HostPath, got {type(cache_dir).__name__}")
         self._cache_dir = cache_dir
@@ -188,7 +187,6 @@ class ApprovalTokenStore:
         now_epoch: Optional[float] = None,
     ) -> PendingApprovalRecord:
         """入id/in->鎖簽發token->回紀錄"""
-        assert_privileged_host_surface_allowed("ApprovalTokenStore.issue_token")
         eff_now = time.time() if now_epoch is None else safe_real_to_float(now_epoch, label="now_epoch")
         args_hash = compute_approval_args_hash(task_id, normalized_input)
         lock = FileLock(self._lock_path, allow_transitions=False)
@@ -220,7 +218,6 @@ class ApprovalTokenStore:
         now_epoch: Optional[float] = None,
     ) -> PendingApprovalRecord:
         """入tok/id/in->鎖驗雜湊焚毀->回紀錄|拋錯"""
-        assert_privileged_host_surface_allowed("ApprovalTokenStore.consume_token")
         clean_tok = require_pure_str(token, "approve token", non_empty=True).strip().lower()
         eff_now = time.time() if now_epoch is None else safe_real_to_float(now_epoch, label="now_epoch")
         expected_hash = compute_approval_args_hash(task_id, normalized_input)

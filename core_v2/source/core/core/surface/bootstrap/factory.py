@@ -80,7 +80,6 @@ from core.execution.runtime import (
     YscbModule,
     build_workspace_module_services_factory,
     resolve_active_call_tree_id,
-    assert_privileged_host_surface_allowed,
     resolve_active_caller_module,
     sanitize_caller_env,
 )
@@ -1032,8 +1031,6 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         profiler: Optional[Profiler] = None,
     ) -> None:
         """入路徑/參數->驗特權組六域或回滾->回None或拋錯"""
-        if not _InternalKernelBuildGuard.is_active():
-            assert_privileged_host_surface_allowed("WorkspaceKernel")
         self._kernel_profiler = _KernelActiveProfiler(profiler)
         self._daemon_boot_id: str = uuid.uuid4().hex if is_daemon_host else ""
         self._profiler_ring_buffer: Optional[ProfilerRingBuffer] = (
@@ -3255,8 +3252,7 @@ class WorkspaceKernelFactory:
         yscb_script_path: Optional[HostPath] = None,
         dialect: Optional[str] = None,
     ) -> WorkspaceKernel:
-        """入p/m->驗特權建核->回內核或拋錯"""
-        assert_privileged_host_surface_allowed("WorkspaceKernelFactory.create")
+        """入p/m->建核->回內核或拋錯"""
         if not isinstance(host_dir, HostPath) or not isinstance(yscb_root, HostPath):
             raise TypeError("host_dir and yscb_root must be HostPath instances")
         require_pure_bool(is_daemon_host, "is_daemon_host")
@@ -3303,8 +3299,7 @@ class WorkspaceKernelFactory:
         *,
         yscb_script_path: Optional[HostPath] = None,
     ) -> CliKernelSession:
-        """入p/c->驗特權建會期->回會期或拋錯"""
-        assert_privileged_host_surface_allowed("WorkspaceKernelFactory.open_cli_session")
+        """入p/c->建會期->回會期或拋錯"""
         if not isinstance(host_dir, HostPath) or not isinstance(yscb_root, HostPath):
             raise TypeError("host_dir and yscb_root must be HostPath instances")
         require_pure_bool(force_cold, "force_cold")
@@ -3321,7 +3316,6 @@ class WorkspaceKernelFactory:
         yscb_root: HostPath,
     ) -> tuple[object, Callable[[], None]]:
         """入p->綁惰性埠至core->回tuple"""
-        assert_privileged_host_surface_allowed("WorkspaceKernelFactory.open_sdk_core_session")
         lazy_port = _LazySdkKernelPort(host_dir=host_dir, yscb_root=yscb_root)
         ymod = CoreSystemModule(lazy_port).to_yscb_module()
         lazy_port.bind_core_module(ymod)
@@ -3425,8 +3419,7 @@ def open_sdk_child_dispatcher_pool(
     host_dir: Optional[HostPath],
     yscb_root: HostPath,
 ) -> tuple[Callable[[HostPath], object], Callable[[], None]]:
-    """入p->驗特權建池->回tuple"""
-    assert_privileged_host_surface_allowed("open_sdk_child_dispatcher_pool")
+    """入p->建池->回tuple"""
     pool = _SdkChildDispatcherPool(host_dir, yscb_root)
     return (pool.resolve_child, pool.close)
 

@@ -18,7 +18,7 @@ import socket
 import struct
 import threading
 import time
-from typing import Callable, ClassVar, Mapping, Optional, Protocol, Sequence
+from typing import Callable, Mapping, Optional, Protocol, Sequence
 import uuid
 
 from core.filesystem.fs import read_json_dict
@@ -560,7 +560,6 @@ class MultiplexedChannel:
         write_stall_timeout_sec: float = 15.0,
     ) -> None:
         """入sock->驗權啟讀寫->回通道"""
-        _RpcHostSurfaceGuard.check("MultiplexedChannel")
         stall_v = clamp_positive_sec(write_stall_timeout_sec, min_sec=0.2, allow_inf=False, label="write_stall_timeout_sec")
         self._sock = sock
         _enable_tcp_nodelay(self._sock)
@@ -1607,7 +1606,6 @@ def accept_worker_handshake(
     max_frame_bytes: int = MAX_FRAME_BYTES,
 ) -> Optional[MultiplexedChannel]:
     """入sock憑證->驗權與握手->回通道"""
-    _RpcHostSurfaceGuard.check("accept_worker_handshake")
     try:
         safe_max = require_pure_int(max_frame_bytes, "max_frame_bytes", min_val=1, max_val=None)
         sock_tmo = conn.gettimeout()
@@ -1624,33 +1622,6 @@ def accept_worker_handshake(
     return _open_accepted_peer_channel(conn, boot_id, handler, safe_max)
 
 
-class _RpcHostSurfaceGuard:
-    """宿主驗證單例，鎖護零可變態"""
-    _LOCK: ClassVar[threading.Lock] = threading.Lock()
-    _CHECKER: ClassVar[Optional[Callable[[str], None]]] = None
-
-    @classmethod
-    def bind(cls, checker: Callable[[str], None]) -> None:
-        """入驗證器->驗舊權更新->回None"""
-        existing = cls._CHECKER
-        if existing is not None and existing is not checker:
-            existing("register_rpc_host_surface_guard")
-        with cls._LOCK:
-            cls._CHECKER = checker
-
-    @classmethod
-    def check(cls, surface_name: str) -> None:
-        """入表面名->攔截呼叫者->過或拋"""
-        fn = cls._CHECKER
-        if fn is not None:
-            fn(surface_name)
-
-
-def register_rpc_host_surface_guard(checker: Callable[[str], None]) -> None:
-    """入驗證器->綁守門單例->回None"""
-    _RpcHostSurfaceGuard.bind(checker)
-
-
 def connect_and_handshake(
     endpoint: RpcEndpointInfo,
     *,
@@ -1659,7 +1630,6 @@ def connect_and_handshake(
     max_frame_bytes: int = MAX_FRAME_BYTES,
 ) -> Optional[MultiplexedChannel]:
     """入座標->連迴路雙向握手->回通道"""
-    _RpcHostSurfaceGuard.check("connect_and_handshake")
     safe_timeout = clamp_wait_sec(connect_timeout_sec, min_sec=0.05, allow_inf=False, allow_none=False, label="connect_timeout_sec")
     safe_max = require_pure_int(max_frame_bytes, "max_frame_bytes", min_val=1, max_val=None)
     deadline = time.monotonic() + safe_timeout
@@ -1747,7 +1717,6 @@ def build_handoff_lease_dict(old_boot_id: str, expires_epoch: float) -> JsonObje
 
 def read_daemon_endpoint_file(cache_dir: HostPath, workspace_root: HostPath) -> Optional[RpcEndpointInfo]:
     """入路徑->唯讀驗存活->回端點"""
-    _RpcHostSurfaceGuard.check("read_daemon_endpoint_file")
     data = read_json_dict(cache_dir, DAEMON_SUBDIR, DAEMON_ENDPOINT_FILENAME)
     if not data:
         return None
@@ -1784,7 +1753,6 @@ def probe_daemon_endpoint(
     timeout_sec: float = 0.6,
 ) -> Optional[RpcEndpointInfo]:
     """入路徑->唯讀握手不刪檔->回端點"""
-    _RpcHostSurfaceGuard.check("probe_daemon_endpoint")
     safe_timeout = clamp_wait_sec(timeout_sec, min_sec=0.05, allow_inf=False, allow_none=False, label="timeout_sec")
     info = read_daemon_endpoint_file(cache_dir, workspace_root)
     if info is None:
@@ -1798,7 +1766,6 @@ def probe_daemon_endpoint(
 
 def read_active_handoff_boot_id(cache_dir: HostPath) -> Optional[str]:
     """入快取->驗30秒交棒租約->回號"""
-    _RpcHostSurfaceGuard.check("read_active_handoff_boot_id")
     data = read_json_dict(cache_dir, DAEMON_SUBDIR, DAEMON_HANDOFF_FILENAME)
     if not data:
         return None
@@ -1823,7 +1790,6 @@ def wait_for_handoff_daemon_endpoint(
     previous_boot_id: Optional[str] = None,
 ) -> Optional[RpcEndpointInfo]:
     """入路徑->輪詢交棒等握手->回端點"""
-    _RpcHostSurfaceGuard.check("wait_for_handoff_daemon_endpoint")
     safe_wait = clamp_wait_sec(max_wait_sec, min_sec=0.05, allow_inf=False, allow_none=False, label="max_wait_sec")
     if cancel_token is not None and cancel_token.is_cancelled:
         return None
@@ -1868,8 +1834,7 @@ class PersistentRpcSession:
         max_frame_bytes: int = MAX_FRAME_BYTES,
         connect_timeout_sec: float = 0.8,
     ) -> None:
-        """入路徑->驗權建鎖與權杖->回會話"""
-        _RpcHostSurfaceGuard.check("PersistentRpcSession")
+        """入路徑->建鎖與權杖->回會話"""
         self._cache_dir = cache_dir
         self._workspace_root = workspace_root
         self._handler = handler
@@ -2215,7 +2180,6 @@ def call_ephemeral_daemon_rpc(
     on_reconnect_wait: Optional[Callable[[Optional[CancellationToken]], bool]] = None,
 ) -> Optional[RemoteCallOutcome]:
     """入目錄負載->短命單次呼叫->回結果"""
-    _RpcHostSurfaceGuard.check("call_ephemeral_daemon_rpc")
     cache_dir, workspace_root = endpoint_dirs
     conn_cap = (
         min(2.5, ms_to_safe_sec(timeout_ms, min_sec=0.02))
@@ -2287,7 +2251,6 @@ def query_daemon_control(
     timeout_ms: int = 15000,
 ) -> Optional[JsonObject]:
     """入路徑型別->握手發控制幀->回字典"""
-    _RpcHostSurfaceGuard.check("query_daemon_control")
     safe_ms = require_pure_int(timeout_ms, "timeout_ms", min_val=1, max_val=None)
     if kind not in _INBOUND_CONTROL_KINDS and kind != FrameKind.PING:
         return None
@@ -2320,8 +2283,7 @@ class RpcServerListener:
         auth_token: Optional[str] = None,
         max_frame_bytes: int = MAX_FRAME_BYTES,
     ) -> None:
-        """入工作區->驗權建雙鎖->回實例"""
-        _RpcHostSurfaceGuard.check("RpcServerListener")
+        """入工作區->建雙鎖->回實例"""
         self._workspace_root = workspace_root
         self._handler = handler
         self._boot_id = boot_id or uuid.uuid4().hex

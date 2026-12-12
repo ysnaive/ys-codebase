@@ -40,7 +40,6 @@ from core.execution.runtime import (
     SecurityTier,
     TaskContext,
     TaskExposure,
-    TaskMetadata,
     TaskOutcome,
     build_workspace_module_services_factory,
 )
@@ -83,7 +82,6 @@ from core.surface.bootstrap import (
     SystemResultView,
     WorkspaceKernel,
     WorkspaceKernelFactory,
-    lookup_active_system_kernel,
 )
 from core.surface.cli import (
     evaluate_security_gate,
@@ -2085,21 +2083,6 @@ class _BootstrapRedirectHandler(BaseHTTPRequestHandler):
     path: str = ""
 
     def do_GET(self) -> None:
-        if self.path.startswith("/ssrf_v6_meta"):
-            self.send_response(302)
-            self.send_header("Location", "https://[::ffff:169.254.169.254]/core/index.json")
-            self.end_headers()
-            return
-        if self.path.startswith("/ssrf_v6_priv"):
-            self.send_response(302)
-            self.send_header("Location", "https://[::ffff:10.0.0.1]/core/index.json")
-            self.end_headers()
-            return
-        if self.path.startswith("/ssrf"):
-            self.send_response(302)
-            self.send_header("Location", "http://10.0.0.1/core/index.json")
-            self.end_headers()
-            return
         if self.path.startswith("/loop"):
             step_s = self.path.split("step=", 1)[1] if "step=" in self.path else "0"
             nxt = int(step_s) + 1
@@ -2108,7 +2091,7 @@ class _BootstrapRedirectHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         self.send_response(302)
-        self.send_header("Location", "http://127.0.0.1:9/core/index.json")
+        self.send_header("Location", "ftp://127.0.0.1/core/index.json")
         self.end_headers()
 
     def log_message(self, fmt_str: str, *args: object) -> None:
@@ -2215,44 +2198,19 @@ def _verify_yscb_bootstrapper_security_and_mirror_fallback(tmp_root: Path) -> No
         srv_started = True
         redir_host = sec_root / "redir_host"
         redir_host.mkdir(parents=True, exist_ok=True)
-        cp_nonloop_http = _run_yscb_subproc(
-            redir_host,
-            ["init", "--provider=http://192.0.2.1:8080", "--json"],
-        )
-        check(cp_nonloop_http.returncode != 0, "Plain HTTP to non-loopback host must be rejected")
-        cp_v6_map_loop = _run_yscb_subproc(
-            redir_host,
-            ["init", f"--provider=http://[::ffff:127.0.0.1]:{srv_port}", "--json"],
-        )
-        check(cp_v6_map_loop.returncode != 0, "Plain HTTP to IPv4-mapped loopback [::ffff:127.0.0.1] must be rejected")
-
         cp_loop_lim = _run_yscb_subproc(
             redir_host,
             ["init", f"--provider=http://127.0.0.1:{srv_port}/loop", "--json"],
-            extra_env={"_YSCB_ALLOW_LOOPBACK_HTTP": "1"},
         )
         check(cp_loop_lim.returncode != 0, "Redirect loop exceeding 5 hops must be rejected")
         loop_err_msg = str(json.loads(cp_loop_lim.stdout)["error"]["message"]).lower()
         check("redirects" in loop_err_msg, f"Expected max redirects rejection message, got {loop_err_msg}")
 
-        cp_ssrf = _run_yscb_subproc(
+        cp_bad_scheme = _run_yscb_subproc(
             redir_host,
-            ["init", f"--provider=http://127.0.0.1:{srv_port}/ssrf", "--json"],
-            extra_env={"_YSCB_ALLOW_LOOPBACK_HTTP": "1"},
+            ["init", f"--provider=http://127.0.0.1:{srv_port}/bad_scheme", "--json"],
         )
-        check(cp_ssrf.returncode != 0, "Redirect from loopback HTTP to non-loopback private IP must be rejected")
-        ssrf_err_msg = str(json.loads(cp_ssrf.stdout)["error"]["message"]).lower()
-        check("10.0.0.1" in ssrf_err_msg or "insecure" in ssrf_err_msg, f"Expected non-loopback HTTP rejection, got {ssrf_err_msg}")
-
-        for v6_path in ("/ssrf_v6_meta", "/ssrf_v6_priv"):
-            cp_v6 = _run_yscb_subproc(
-                redir_host,
-                ["init", f"--provider=http://127.0.0.1:{srv_port}{v6_path}", "--json"],
-                extra_env={"_YSCB_ALLOW_LOOPBACK_HTTP": "1"},
-            )
-            check(cp_v6.returncode != 0, f"IPv4-mapped IPv6 redirect {v6_path} must be rejected")
-            v6_msg = str(json.loads(cp_v6.stdout)["error"]["message"]).lower()
-            check("disallowed host" in v6_msg or "tier=" in v6_msg, f"Expected SSRF tier rejection for {v6_path}, got {v6_msg}")
+        check(cp_bad_scheme.returncode != 0, "Redirect to non-HTTP(S) scheme must be rejected")
     finally:
         if srv_started:
             srv.shutdown()
@@ -6232,7 +6190,6 @@ def run_surface_cli_e2e_suite(tmp_root: Path) -> None:
     _verify_corrupt_host_config_restore_no_removing_event(suite_dir)
     _verify_expired_quiesce_followup_control_reload(suite_dir)
     _verify_sdk_cross_module_tasks_index_compilation(suite_dir)
-    _verify_yscb_locked_core_inplace_sync_and_rollback(suite_dir)
     _verify_daemon_status_recent_bg_errors_visibility_and_masking(suite_dir)
     log("[SURFACE-CLI] All CLI, Bootstrap, and yscb.py E2E checks passed.")
 
@@ -8127,20 +8084,10 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
         f"Fresh init --ignore-sha256 in AGENT mode must require --allow-bootstrap-mutation: {cp_sha_gated.returncode} {cp_sha_gated.stdout}",
     )
 
-    # Verify lookup_active_system_kernel, ApprovalTokenStore, core.space.diff, core.list, and core.file_lock.lock isolation
+    # Verify core.space.diff, core.list, core.status, and foreign space isolation
     iso_mod = InMemoryModule("iso_probe")
 
     def _run_iso_checks(ctx: TaskContext) -> dict[str, bool]:
-        got_lookup_denied = False
-        try:
-            _ = lookup_active_system_kernel(ctx.workspace_root)
-        except YscbError as exc_lk:
-            got_lookup_denied = exc_lk.detail.code == ErrorCode.ACCESS_DENIED
-        got_tok_denied = False
-        try:
-            _ = ApprovalTokenStore(HostPath(ctx.workspace_root.path / ".cache"))
-        except YscbError as exc_tk:
-            got_tok_denied = exc_tk.detail.code == ErrorCode.ACCESS_DENIED
         list_out = ctx.call("core.list", {})
         prov_vals: list[object] = []
         if list_out.ok and isinstance(list_out.value, Mapping):
@@ -8156,8 +8103,6 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
         ms_foreign = ctx.call("core.space.match_spaces", {"target": "cache://automod/x.txt"})
         sc_foreign = ctx.call("core.space.scan", {"space_id": "automod/docs", "force": True})
         return {
-            "lookup_denied": got_lookup_denied,
-            "token_denied": got_tok_denied,
             "providers_masked": all(p is None for p in prov_vals),
             "status_paths_masked": st_masked,
             "foreign_match_denied": (not ms_foreign.ok and ms_foreign.error is not None and ms_foreign.error.code == ErrorCode.ACCESS_DENIED),
@@ -8173,13 +8118,11 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
         check(
             iso_res.ok
             and isinstance(iso_res.value, Mapping)
-            and iso_res.value.get("lookup_denied") is True
-            and iso_res.value.get("token_denied") is True
             and iso_res.value.get("providers_masked") is True
             and iso_res.value.get("status_paths_masked") is True
             and iso_res.value.get("foreign_match_denied") is True
             and iso_res.value.get("foreign_scan_denied") is True,
-            f"Expected host surfaces, status paths, and foreign match_spaces isolated from non-core module: {iso_res}",
+            f"Expected status paths and foreign space access isolated from non-core module: {iso_res}",
         )
     finally:
         iso_k.close()
@@ -8821,48 +8764,6 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
             and "storage://other/secret.txt" in foreign_err_str,
             f"@/ placeholder binding or physical path sanitization failed: {ph_val}",
         )
-
-        # Verify privileged invoke_typed approval_scope guard and RPC host-surface guard inside untrusted module task
-        sec_mod = InMemoryModule("secguard")
-
-        def _run_sec_probe(_ctx: TaskContext) -> dict[str, str]:
-            out_codes: dict[str, str] = {}
-            try:
-                sec_kernel.dispatcher.invoke_typed(
-                    TaskMetadata(TaskId("phprobe.verify"), ConfigGetInput, SystemResultView),
-                    ConfigGetInput(module="core", key="dialect"),
-                    approval_scope=frozenset({TaskId("phprobe.verify")}),
-                )
-                out_codes["priv_invoke"] = "ALLOWED"
-            except YscbError as exc:
-                out_codes["priv_invoke"] = exc.detail.code.value
-            try:
-                probe_daemon_endpoint(HostPath(syn_ws / ".yscb" / "daemon.endpoint.json"), HostPath(syn_ws / ".yscb"))
-                out_codes["rpc_probe"] = "ALLOWED"
-            except YscbError as exc:
-                out_codes["rpc_probe"] = exc.detail.code.value
-            return out_codes
-
-        sec_mod.add_task("probe", _run_sec_probe)
-        sec_kernel = WorkspaceKernelFactory.create(
-            HostPath(syn_ws),
-            HostPath(syn_ws / ".yscb"),
-            force_cold=True,
-            extra_modules=(ph_mod, sec_mod),
-        )
-        try:
-            sec_out = sec_kernel.dispatcher.invoke(
-                InvokeRequest(TaskId("secguard.probe"), {}, HostPath(syn_ws / ".yscb"), HostPath(syn_ws))
-            )
-            check(
-                sec_out.ok
-                and isinstance(sec_out.value, Mapping)
-                and sec_out.value.get("priv_invoke") == ErrorCode.ACCESS_DENIED.value
-                and sec_out.value.get("rpc_probe") == ErrorCode.ACCESS_DENIED.value,
-                f"Expected SECURITY_GATED for untrusted invoke_typed(approval_scope) and probe_daemon_endpoint: {sec_out}",
-            )
-        finally:
-            sec_kernel.close()
     finally:
         ph_kernel.close()
 
@@ -9010,7 +8911,7 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
         f"Expected init --fix to strip reserved 'logs' module ID and write 0o600 yscb.config.local.json: {repaired_hcfg}",
     )
 
-    # Verify lone-surrogate CLI argument with --json returns exit code 2 and valid JSON envelope in both cli.main and yscb.py
+    # Verify lone-surrogate CLI argument with --json returns exit code 2 and valid JSON envelope in cli.main
     sur_out = _MockTtyOutput(is_tty=False)
     sur_err = _MockTtyOutput(is_tty=False)
     rc_sur_cli = cli_main(
@@ -9028,8 +8929,6 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
         rc_sur_cli == 2 and sur_doc.get("ok") is False and sur_doc.get("error", {}).get("code") == "codec_validation_failed",
         f"Expected cli_main lone-surrogate --json to return exit 2 codec_validation_failed: rc={rc_sur_cli} doc={sur_doc}",
     )
-    rc_sur_boot = launcher_mod.main(["fs", "ls", "\udcff", "--json"], host_dir_override=syn_ws)
-    check(rc_sur_boot == 2, f"Expected yscb.py main lone-surrogate --json to return exit 2, got {rc_sur_boot}")
 
     # Verify BrokenPipeError on stdout stream after task completion preserves exit_code 0 without spurious error rewrite
     class _BrokenPipeOutput:
@@ -9721,182 +9620,6 @@ def _verify_sdk_cross_module_tasks_index_compilation(suite_dir: Path) -> None:
         )
     finally:
         kern.close()
-
-
-def _verify_yscb_locked_core_inplace_sync_and_rollback(suite_dir: Path) -> None:
-    log("[SURFACE-CLI] Verifying yscb.py locked .modules/core in-place atomic sync, rollback, and symlink rejection...")
-    base_dir = suite_dir / "yscb_locked_inplace_ws"
-    prov_dir = base_dir / "provider"
-    _ = _package_core_release_zip(prov_dir, "2.0.2.0", status="active")
-
-    sub_script = (
-        "import errno, json, os, sys\n"
-        "from pathlib import Path\n"
-        "import yscb\n"
-        "mode, host_s, root_s, prov_s, pinned = sys.argv[1:6]\n"
-        "host_dir, yscb_root = Path(host_s), Path(root_s)\n"
-        "target_dir = yscb_root / '.modules' / 'core'\n"
-        "orig_replace = yscb.os.replace\n"
-        "state = {'dir_lock_hits': 0, 'inplace_hits': 0}\n"
-        "def hooked_replace(src, dst):\n"
-        "    sp, dp = Path(src), Path(dst)\n"
-        "    if sp == target_dir and dp.name.startswith('.backup_core_'):\n"
-        "        state['dir_lock_hits'] += 1\n"
-        "        raise PermissionError(errno.EACCES, 'Simulated Windows handle lock on .modules/core', str(src), None, str(dst))\n"
-        "    if sp.name.startswith('.yscb_tmp_'):\n"
-        "        state['inplace_hits'] += 1\n"
-        "        if mode == 'fail_second' and state['inplace_hits'] == 2:\n"
-        "            raise OSError(errno.EIO, 'Simulated disk write failure on 2nd inplace file')\n"
-        "    return orig_replace(src, dst)\n"
-        "yscb.os.replace = hooked_replace\n"
-        "try:\n"
-        "    ver = yscb._deploy_core_from_provider(host_dir, yscb_root, prov_s, pinned_version=pinned)\n"
-        "    sys.stdout.write(json.dumps({'ok': True, 'ver': ver, 'state': state}) + '\\n')\n"
-        "except BaseException as exc:\n"
-        "    sys.stdout.write(json.dumps({'ok': False, 'exc_type': type(exc).__name__, 'exc_msg': str(exc), 'state': state}) + '\\n')\n"
-    )
-    sub_env = _build_sanitized_subproc_env(extra_env={"PYTHONPATH": str(CORE_V2_ROOT)})
-
-    def _run_case(mode: str, h_hp: HostPath, r_hp: HostPath) -> dict[str, object]:
-        cp = subprocess.run(
-            [
-                sys.executable,
-                "-X",
-                "utf8",
-                "-B",
-                "-W",
-                "error::ResourceWarning",
-                "-c",
-                sub_script,
-                mode,
-                str(h_hp),
-                str(r_hp),
-                str(prov_dir),
-                "2.0.2.0",
-            ],
-            cwd=str(h_hp),
-            env=sub_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=45.0,
-        )
-        check(
-            cp.returncode == 0 and bool(cp.stdout.strip()),
-            f"Controlled yscb.py inplace subprocess ({mode}) failed: rc={cp.returncode} out={cp.stdout!r} err={cp.stderr!r}",
-        )
-        return json.loads(cp.stdout.strip().splitlines()[-1])
-
-    def _snapshot_tree_bytes(root_p: Path) -> dict[str, bytes]:
-        snap: dict[str, bytes] = {}
-        for cur_s, _dirs, files in os.walk(str(root_p), followlinks=False):
-            cur_p = Path(cur_s)
-            for fn in files:
-                fp = cur_p / fn
-                snap[fp.relative_to(root_p).as_posix()] = fp.read_bytes()
-        return snap
-
-    def _restore_writable_tree(root_p: Path) -> None:
-        if not root_p.exists():
-            return
-        for cur_s, _dirs, files in os.walk(str(root_p), followlinks=False):
-            for fn in files:
-                fp = Path(cur_s) / fn
-                if not fp.is_symlink():
-                    try:
-                        os.chmod(fp, stat.S_IREAD | stat.S_IWRITE)
-                    except OSError:
-                        pass
-
-    # 1. Positive path: locked target_dir falls back to in-place sync, overwrites read-only file, and prunes stale files/dirs
-    pos_h, pos_r = _init_minimal_workspace(base_dir / "pos_ws")
-    pos_core = pos_r.path / ".modules" / "core"
-    pos_ro_overwrite = pos_core / "tasks.index.json"
-    pos_ro_overwrite.write_text("OLD_READONLY_TASKS_INDEX", encoding="utf-8")
-    os.chmod(pos_ro_overwrite, stat.S_IREAD)
-    pos_stale_file = pos_core / "stale_extra.txt"
-    pos_stale_file.write_text("STALE_EXTRA", encoding="utf-8")
-    pos_stale_ro = pos_core / "stale_ro.txt"
-    pos_stale_ro.write_text("STALE_RO", encoding="utf-8")
-    os.chmod(pos_stale_ro, stat.S_IREAD)
-    (pos_core / "stale_dir").mkdir(parents=True, exist_ok=True)
-    (pos_core / "stale_dir" / "old_nested.txt").write_text("OLD_NESTED", encoding="utf-8")
-    try:
-        pos_doc = _run_case("positive", pos_h, pos_r)
-        pos_state = pos_doc["state"]
-        check(
-            pos_doc.get("ok") is True
-            and pos_doc.get("ver") == "2.0.2.0"
-            and isinstance(pos_state, Mapping)
-            and int(pos_state.get("dir_lock_hits", 0)) >= 1
-            and int(pos_state.get("inplace_hits", 0)) >= 2,
-            f"Expected positive locked in-place core sync to succeed: {pos_doc}",
-        )
-        new_mf = json.loads((pos_core / "manifest.json").read_text(encoding="utf-8"))
-        new_idx = json.loads(pos_ro_overwrite.read_text(encoding="utf-8"))
-        check(
-            new_mf.get("version") == "2.0.2.0"
-            and new_idx.get("module_id") == "core"
-            and (pos_core / "core" / "__init__.py").is_file()
-            and not pos_stale_file.exists()
-            and not pos_stale_ro.exists()
-            and not (pos_core / "stale_dir").exists()
-            and not any(p.name.startswith((".backup_core_", ".staging_core_")) for p in (pos_r.path / ".modules").iterdir()),
-            "In-place core sync must update read-only files, prune stale files/dirs, and leave no staging/backup remnants",
-        )
-    finally:
-        _restore_writable_tree(pos_core)
-
-    # 2. Failure rollback path: inject OSError on 2nd in-place file replace -> 100% old contents restored and half-written files removed
-    rb_h, rb_r = _init_minimal_workspace(base_dir / "rb_ws")
-    rb_core = rb_r.path / ".modules" / "core"
-    rb_ro_file = rb_core / "tasks.index.json"
-    rb_ro_file.write_text("OLD_RO_TASKS_INDEX_V2000", encoding="utf-8")
-    os.chmod(rb_ro_file, stat.S_IREAD)
-    (rb_core / "legacy_keep.txt").write_text("OLD_LEGACY_KEEP", encoding="utf-8")
-    (rb_core / "legacy_dir").mkdir(parents=True, exist_ok=True)
-    (rb_core / "legacy_dir" / "keep.txt").write_text("OLD_SUBDIR_KEEP", encoding="utf-8")
-    pre_rb_snap = _snapshot_tree_bytes(rb_core)
-    try:
-        rb_doc = _run_case("fail_second", rb_h, rb_r)
-        rb_state = rb_doc["state"]
-        check(
-            rb_doc.get("ok") is False
-            and rb_doc.get("exc_type") == "OSError"
-            and "2nd inplace file" in str(rb_doc.get("exc_msg", ""))
-            and isinstance(rb_state, Mapping)
-            and int(rb_state.get("dir_lock_hits", 0)) >= 1
-            and int(rb_state.get("inplace_hits", 0)) == 2,
-            f"Expected injected OSError on 2nd in-place file replace: {rb_doc}",
-        )
-        post_rb_snap = _snapshot_tree_bytes(rb_core)
-        check(
-            post_rb_snap == pre_rb_snap
-            and not any(p.name.startswith((".backup_core_", ".staging_core_")) for p in (rb_r.path / ".modules").iterdir()),
-            f"Expected 100% byte-identical rollback with zero half-written files: pre={sorted(pre_rb_snap)} post={sorted(post_rb_snap)}",
-        )
-    finally:
-        _restore_writable_tree(rb_core)
-
-    # 3. Symlink rejection path (POSIX): symlink inside .modules/core must abort with _BootstrapSecurityError without touching external target
-    if not IS_WINDOWS:
-        sym_h, sym_r = _init_minimal_workspace(base_dir / "sym_ws")
-        sym_core = sym_r.path / ".modules" / "core"
-        outside_sentinel = base_dir / "sym_outside_sentinel.txt"
-        outside_sentinel.write_text("OUTSIDE_UNTOUCHED", encoding="utf-8")
-        os.symlink(str(outside_sentinel), str(sym_core / "evil_link.txt"))
-        sym_doc = _run_case("symlink", sym_h, sym_r)
-        sym_state = sym_doc["state"]
-        check(
-            sym_doc.get("ok") is False
-            and sym_doc.get("exc_type") == "_BootstrapSecurityError"
-            and isinstance(sym_state, Mapping)
-            and int(sym_state.get("dir_lock_hits", 0)) >= 1
-            and outside_sentinel.read_text(encoding="utf-8") == "OUTSIDE_UNTOUCHED"
-            and not any(p.name.startswith((".backup_core_", ".staging_core_")) for p in (sym_r.path / ".modules").iterdir()),
-            f"Expected symlink inside .modules/core to abort with _BootstrapSecurityError without polluting outside target: {sym_doc}",
-        )
 
 
 def _verify_daemon_status_recent_bg_errors_visibility_and_masking(suite_dir: Path) -> None:

@@ -89,8 +89,6 @@ from core.execution.runtime.module_slot import (
     LocalStepExecutionSpec,
     ProtectedModuleLoader,
     StepContextCallbacks,
-    assert_kernel_or_host_control_caller,
-    assert_privileged_host_surface_allowed,
 )
 from core.execution.runtime.services import (
     build_default_module_services,
@@ -198,8 +196,6 @@ __all__ = (
     "WorkerStepReply",
     "YscbModule",
     "YscbModuleConvertible",
-    "assert_kernel_or_host_control_caller",
-    "assert_privileged_host_surface_allowed",
     "build_default_module_services",
     "build_workspace_module_services_factory",
     "decode_outcome_as",

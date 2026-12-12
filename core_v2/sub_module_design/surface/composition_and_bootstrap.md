@@ -110,7 +110,7 @@
 1. **唯二無依賴冷自舉原語與非互動環境守門**：
    - `yscb init [--provider=<url_or_path>] [--yscb-root=<rel>] [--fix] [--allow-bootstrap-mutation]`：建立或修復 `yscb.config.json`，向 Provider 探測並下載驗證 `core` 套件（SHA-256 + CRC + Zip Slip），原子物化至 `.modules/core/`。空工作區全新 `init` 免阻擋；`--fix` 修復模式於非人類互動 TTY（`AGENT`/`CI`/`NON_TTY`）下須顯式傳入 `--allow-bootstrap-mutation`，否則回傳 `security_gated`（退出碼 `4`）。
    - `yscb self-update [--url=<url>] [--sha256=<hex>] [--ignore-sha256] [--allow-bootstrap-mutation]`：使用與 `DEFAULT_PROVIDER_URL` 物理獨立之 `DEFAULT_SELF_UPDATE_URL`（指向 `releases` 孤兒分支），驗證伴隨 `.sha256` 與 AST 結構完整性後原子替換自身 `yscb.py`；於非人類互動 TTY 下須顯式傳入 `--allow-bootstrap-mutation`，否則回傳 `security_gated`（退出碼 `4`）。
-   - Windows 重解析點守門僅攔截 `IO_REPARSE_TAG_SYMLINK`（`0xA000000C`）與 `IO_REPARSE_TAG_MOUNT_POINT`（`0xA0000003`），放行 OneDrive／WOF 重解析點。
+   - Windows 重解析點守門僅攔截 `IO_REPARSE_TAG_SYMLINK`（`0xA000000C`）與 `IO_REPARSE_TAG_MOUNT_POINT`（`0xA0000003`），放行 OneDrive／WOF 重解析點；並依 `Honest-but-Buggy` 基準採標準跨平台檔案鎖（`bootstrap.lock` + `installer.lock`）、標準 `urllib.request`（`http`/`https` 協定與重導向上限）及 `staging -> backup -> swap` 替換與異常回滾。
 2. **新環境缺失 `.modules/core` 確定性自舉還原（`DN-12`, `DN-14`）**：
    - 當 `yscb.config.json` 存在但 `.modules/core` 缺失（或版本不健康）時，嚴格依組態中的確定性 `provider` 與 `installed_modules["core"]["version"]`（支援 `pruned` 同三元組最高 `active` 補位並同步更新 `yscb.config.json`）拉取還原 `core`。
    - **零盲猜紅線**：探測或來源失敗時明確印出修復指引並退出，**嚴禁硬編碼預設版本號或私自 fallback 至官方遠端 URL**。

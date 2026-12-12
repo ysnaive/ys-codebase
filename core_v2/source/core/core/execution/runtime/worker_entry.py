@@ -37,9 +37,7 @@ from core.execution.runtime.module_slot import (
     LocalStepExecutionSpec,
     ProtectedModuleLoader,
     StepContextCallbacks,
-    activate_worker_process_host_guard,
     build_sdk_catalog_entries,
-    worker_rpc_thread_guard_scope,
 )
 from core.execution.runtime.services import (
     HOST_DIALECT_ENV_KEY,
@@ -320,16 +318,15 @@ class WorkerSubprocessHandler(InboundCallHandler):
         emit_progress: Callable[[JsonObject], None],
         peer_cancel_token: CancellationToken,
     ) -> tuple[bool, JsonObject]:
-        """入p->守門分派指令->回tuple"""
+        """入p->分派指令->回tuple"""
         _ = stream_id
-        with worker_rpc_thread_guard_scope():
-            cmd = DataclassCodec.decode_envelope(WorkerCommandEnvelope, payload)
-            if cmd.action == WorkerCommandKind.RUN_STEP:
-                return self._handle_run_step(cmd, ack_accepted, emit_progress, peer_cancel_token)
-            simple_fn = self._simple_commands.get(cmd.action)
-            if simple_fn is None:
-                return (False, {"ok": False})
-            return simple_fn(cmd, ack_accepted)
+        cmd = DataclassCodec.decode_envelope(WorkerCommandEnvelope, payload)
+        if cmd.action == WorkerCommandKind.RUN_STEP:
+            return self._handle_run_step(cmd, ack_accepted, emit_progress, peer_cancel_token)
+        simple_fn = self._simple_commands.get(cmd.action)
+        if simple_fn is None:
+            return (False, {"ok": False})
+        return simple_fn(cmd, ack_accepted)
 
     def _handle_warmup(
         self,
@@ -555,9 +552,8 @@ class WorkerSubprocessHandler(InboundCallHandler):
                 self._pre_elevated_steps.popitem(last=False)
 
     def on_control(self, kind: FrameKind, payload: JsonObject) -> JsonObject:
-        """入k,p->守門處控制訊框->回dict"""
-        with worker_rpc_thread_guard_scope():
-            return self._on_control_guarded(kind, payload)
+        """入k,p->處控制訊框->回dict"""
+        return self._on_control_guarded(kind, payload)
 
     def _on_control_guarded(self, kind: FrameKind, payload: JsonObject) -> JsonObject:
         """入k,p->處STOP或提權->回dict"""
@@ -629,8 +625,6 @@ def worker_main(
         cfg = DataclassCodec.decode(WorkerBootstrapConfig, raw_cfg)
     except (OSError, UnicodeDecodeError, ValueError, YscbError, KeyError, TypeError, RecursionError):
         return 2
-    # Why: 載入業務碼前鎖定非特權態並啟匯入守門。
-    activate_worker_process_host_guard()
     descriptors = cfg.modules
     eff_sdk_catalog = cfg.sdk_catalog if cfg.sdk_catalog else build_sdk_catalog_entries(descriptors)
     ProtectedModuleLoader.register_sdk_catalog(cfg.workspace_root.comparison_key, eff_sdk_catalog)

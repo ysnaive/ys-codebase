@@ -42,7 +42,6 @@ from core.execution.runtime.module_slot import (
     LocalModuleSlotRegistry,
     ProtectedModuleLoader,
     StepContextCallbacks,
-    assert_kernel_or_host_control_caller,
     build_sdk_catalog_entries,
     expand_reverse_dependent_modules,
     introspect_in_memory_module_tasks,
@@ -331,8 +330,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         module_provider: ModuleProviderPort,
         options: DispatcherHostOptions = DispatcherHostOptions(),
     ) -> None:
-        """入倉根、快取、模組埠與選項->驗權限組裝->建構"""
-        assert_kernel_or_host_control_caller("RuntimeDispatcher")
+        """入倉根、快取、模組埠與選項->組裝->建構"""
         self._workspace_root, self._cache_dir = workspace_root, cache_dir
         self._module_provider, self._opts = module_provider, options
         self._flight_log_router: Optional[FlightLogRouter] = options.flight_log_router
@@ -525,8 +523,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         flight_log_router: Optional[FlightLogRouter] = None,
         profiler_ring_buffer: Optional[ProfilerRingBuffer] = None,
     ) -> None:
-        """入啟動碼、路由與緩衝->驗權限補綁->回None"""
-        assert_kernel_or_host_control_caller("RuntimeDispatcher.bind_daemon_observability")
+        """入啟動碼、路由與緩衝->補綁->回None"""
         require_pure_str(daemon_boot_id, "daemon_boot_id")
         if flight_log_router is not None and not isinstance(flight_log_router, FlightLogRouter):
             raise ValueError("flight_log_router must be FlightLogRouter or None.")
@@ -548,8 +545,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         self,
         scheduler: Optional[DeferredBackgroundEventScheduler],
     ) -> None:
-        """入排程回呼或None->驗控制面權限並綁定/解綁脫鉤背景事件通道->回None"""
-        assert_kernel_or_host_control_caller("RuntimeDispatcher.bind_daemon_background_event_scheduler")
+        """入排程回呼或None->綁定/解綁脫鉤背景事件通道->回None"""
         if scheduler is not None and not callable(scheduler):
             raise ValueError("scheduler must be callable or None.")
         with self._bind_lock:
@@ -651,8 +647,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         return build_sdk_catalog_entries(self._all_known_descriptors())
 
     def warmup_daemon_container(self, only_modules: Optional[frozenset[ModuleId]] = None) -> None:
-        """入白名單->驗權限預熱推至READY->回None"""
-        assert_kernel_or_host_control_caller("RuntimeDispatcher.warmup_daemon_container")
+        """入白名單->預熱推至READY->回None"""
         if self._gates.is_globally_quiesced():
             return
         prev_base = self._container.base_state
@@ -709,13 +704,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         self, request: InvokeRequest, *, output_type: Optional[type[TOut]] = None,
         cancel_token: Optional[CancellationToken] = None, on_progress: Optional[Callable[[JsonObject], None]] = None,
     ) -> TaskOutcome[TOut] | TaskOutcome[JsonValue]:
-        """入請求與輸出型別->驗特權執行解碼->回結果"""
-        if (
-            bool(request.approval_scope)
-            or request.propagation.is_internal_trigger
-            or request.skip_module_init
-        ):
-            assert_kernel_or_host_control_caller("RuntimeDispatcher.invoke[privileged]")
+        """入請求與輸出型別->執行解碼->回結果"""
         raw_res = self._invoke_raw(request, cancel_token=cancel_token, on_progress=on_progress)
         return decode_outcome_as(raw_res.outcome, output_type, source_task=str(request.task_id)) if output_type is not None else raw_res.outcome
 
@@ -724,7 +713,6 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         *, pre_turn_id: str = "",
     ) -> DaemonRpcInvokeReply:
         """入RPC載荷與權杖->驗同倉熱跑封效能樹->回回覆"""
-        assert_kernel_or_host_control_caller("RuntimeDispatcher.invoke_daemon_rpc")
         try:
             rpc_env = DataclassCodec.decode_envelope(DaemonRpcInvokeEnvelope, payload)
             # Why: IPC入口核對倉根，拒跨倉偽造頂層RPC。
@@ -773,8 +761,6 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         approval_scope: frozenset[TaskId] = frozenset(), cancel_token: Optional[CancellationToken] = None,
     ) -> TaskOutcome[TOut]:
         """入TaskMetadata與輸入->編碼委派invoke->回結果"""
-        if bool(approval_scope):
-            assert_kernel_or_host_control_caller("RuntimeDispatcher.invoke_typed[privileged]")
         if not isinstance(task_meta, TaskMetadata):
             return TaskOutcome(ok=False, error=ErrorDetail(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected TaskMetadata, got {task_meta!r}"))
         try:
@@ -1132,8 +1118,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             if auto_spawned and self._opts.daemon_spawner is not None:
                 self._opts.daemon_spawner.try_spawn_background(self._workspace_root)
     def try_quiesce_global(self, *, drain_deadline: Optional[float] = None, leased: bool = False) -> bool:
-        """入期限與租約旗標->驗權限入靜止停模->回bool"""
-        assert_kernel_or_host_control_caller("RuntimeDispatcher.try_quiesce_global")
+        """入期限與租約旗標->入靜止停模->回bool"""
         safe_dl = normalize_drain_deadline(drain_deadline)
         with self._gates.lifecycle_scope():
             pre_ids = self._sessions.snapshot_active_turn_and_tree_ids() if leased else frozenset()
@@ -1164,8 +1149,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 raise
 
     def quiesce_global(self, grace_ms: int = 3000) -> None:
-        """入寬限毫秒->驗權限委派靜止->回None"""
-        assert_kernel_or_host_control_caller("RuntimeDispatcher.quiesce_global")
+        """入寬限毫秒->委派靜止->回None"""
         if isinstance(grace_ms, bool) or not isinstance(grace_ms, int) or grace_ms < 0:
             raise ValueError(f"grace_ms must be a non-negative int (not bool), got {grace_ms!r}")
         self.try_quiesce_global(drain_deadline=time.monotonic() + ms_to_safe_sec(grace_ms, min_sec=0.05), leased=False)
@@ -1174,7 +1158,6 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         self, *, expected_epoch: Optional[int], check_core_mutated: Callable[[], bool], on_before_warmup: Callable[[], None],
     ) -> QuiesceResumeResult:
         """入世代與探針->靜止閘下判交棒或恢復->回結果"""
-        assert_kernel_or_host_control_caller("RuntimeDispatcher.execute_daemon_quiesce_resume")
         if expected_epoch is not None:
             require_pure_int(expected_epoch, "expected_epoch", min_val=0)
 
@@ -1187,8 +1170,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         return self._gates.run_global_resume_guarded(expected_epoch, _run_resume_body)
 
     def resume_from_quiesce(self, *, on_before_warmup: Optional[Callable[[], None]] = None) -> None:
-        """入鉤子->驗權限委派核心恢復->回None"""
-        assert_kernel_or_host_control_caller("RuntimeDispatcher.resume_from_quiesce")
+        """入鉤子->委派核心恢復->回None"""
         self._resume_quiesce_core(on_before_warmup=on_before_warmup)
 
     def _resume_quiesce_core(self, *, on_before_warmup: Optional[Callable[[], None]]) -> None:
@@ -1221,7 +1203,6 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
 
     def reload_config_and_contributes(self, *, changed_paths: Sequence[str] = (), emit_event: bool = True) -> bool:
         """入路徑與旗標->重載設定清孤兒發事件->回bool"""
-        assert_kernel_or_host_control_caller("RuntimeDispatcher.reload_config_and_contributes")
         with self._gates.lifecycle_scope():
             changed = self._cfg_tracker.reload_always()
             self._module_provider.reload()
@@ -1250,7 +1231,6 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
 
     def reload_affected_modules(self, modules: frozenset[ModuleId], grace_ms: int = 2000) -> None:
         """入模組集與毫秒->沿反向依賴DAG展開並閘門排空重載預熱->回None"""
-        assert_kernel_or_host_control_caller("RuntimeDispatcher.reload_affected_modules")
         ws_key = self._workspace_root.comparison_key
         with self._gates.lifecycle_scope():
             all_descs = self._all_known_descriptors()
@@ -1441,8 +1421,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                     )
                     router.record_perf(ev_trace)
     def cancel_all_active_turns(self, reason: str = "Forced shutdown") -> None:
-        """入原因->驗權限強排空取消回合->回None"""
-        assert_kernel_or_host_control_caller("RuntimeDispatcher.cancel_all_active_turns")
+        """入原因->強排空取消回合->回None"""
         require_pure_str(reason, "reason")
         self._force_drain.set()
         rt_abort_gate_for_shutdown(self._gates)
@@ -1465,7 +1444,6 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         batch: DeferredBackgroundSubscriberBatch,
     ) -> TurnExecutionReport:
         """入定向脫鉤批次->於獨立HOT_BACKGROUND回合執行目標訂閱者並排空衍生事件->回報告"""
-        assert_kernel_or_host_control_caller("RuntimeDispatcher.run_deferred_background_subscriber")
         if not isinstance(batch, DeferredBackgroundSubscriberBatch):
             raise ValueError(f"batch must be DeferredBackgroundSubscriberBatch, got {batch!r}")
         tid, caller_tok, turn_cg = uuid.uuid4().hex, CancellationToken(), SharedCancelGroup()
@@ -1588,8 +1566,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                     router.record_perf(ev_trace)
 
     def shutdown(self, grace_ms: int = 3000) -> tuple[ErrorDetail, ...]:
-        """入毫秒->驗權限排空停池卸模->回診斷元組"""
-        assert_kernel_or_host_control_caller("RuntimeDispatcher.shutdown")
+        """入毫秒->排空停池卸模->回診斷元組"""
         if isinstance(grace_ms, bool) or not isinstance(grace_ms, int) or grace_ms < 0:
             raise ValueError(f"grace_ms must be a non-negative int (not bool), got {grace_ms!r}")
         safe_grace_ms = min(max(0, grace_ms), MAX_TIMEOUT_MS)

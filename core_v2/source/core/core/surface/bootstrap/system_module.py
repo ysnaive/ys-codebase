@@ -27,7 +27,6 @@ from core.execution.daemon import (
 )
 from core.execution.rpc import FrameKind, probe_daemon_endpoint, read_daemon_endpoint_file
 from core.execution.runtime import (
-    assert_privileged_host_surface_allowed,
     BoundTask,
     CONFIG_CHANGED_EVENT,
     CORE_MODULE_ID,
@@ -458,20 +457,17 @@ def _lookup_active_system_kernel_internal(yscb_root: HostPath) -> Optional[Syste
 
 
 def bind_system_kernel(yscb_root: HostPath, kernel: SystemKernelPort) -> None:
-    """入root,k->驗宿主綁定->回None/拋錯"""
-    assert_privileged_host_surface_allowed("bind_system_kernel")
+    """入root,k->綁定系統內核->回None/拋錯"""
     _bind_system_kernel_internal(yscb_root, kernel)
 
 
 def unbind_system_kernel(yscb_root: HostPath, kernel: SystemKernelPort) -> None:
-    """入root,k->驗宿主解綁->回None/拋錯"""
-    assert_privileged_host_surface_allowed("unbind_system_kernel")
+    """入root,k->解綁系統內核->回None/拋錯"""
     _unbind_system_kernel_internal(yscb_root, kernel)
 
 
 def lookup_active_system_kernel(yscb_root: HostPath) -> Optional[SystemKernelPort]:
-    """入root->驗宿主查詢->回Port/拋錯"""
-    assert_privileged_host_surface_allowed("lookup_active_system_kernel")
+    """入root->查詢系統內核->回Port/拋錯"""
     return _lookup_active_system_kernel_internal(yscb_root)
 
 

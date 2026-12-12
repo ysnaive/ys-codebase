@@ -428,7 +428,7 @@ _ALLOWED_KERNEL_REFLECTION_FUNCS: Final[dict[str, frozenset[str]]] = {
         }
     ),
     "core/execution/runtime/module_slot.py": frozenset(
-        {"_make_scoped_builtins", "exec_module", "_ensure_finder", "_ensure_scoped_finder_and_import_guards", "_deactivate_finder_if_empty_locked", "load_module_artifact", "_is_verified_core_frame", "_is_internal_core_thread_spawner", "_is_stdlib_import_machinery_frame"}
+        {"_make_scoped_builtins", "exec_module", "load_module_artifact"}
     ),
 }
 
@@ -1076,8 +1076,6 @@ def _assert_no_cross_collaborator_private_calls(tree: ast.AST, label: str) -> No
             elif cls_stack and node.attr in cls_privs.get(cls_stack[-1], set()):
                 allowed = True
             elif label.endswith("foundation/codec.py") and isinstance(val, ast.Name) and val.id == "typing" and node.attr == "_cleanups":
-                allowed = True
-            elif label.endswith("execution/runtime/module_slot.py") and isinstance(val, ast.Name) and val.id == "frozen_mod" and node.attr == "_gcd_import":
                 allowed = True
             if not allowed:
                 raise AssertionError(

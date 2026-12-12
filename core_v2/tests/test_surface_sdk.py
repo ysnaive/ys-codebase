@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import _thread
 from abc import ABC, abstractmethod
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import inspect
 import json
@@ -2713,56 +2711,7 @@ def _verify_bare_task_overload_and_concurrent_core_bind(tmp_root: Path) -> None:
 def _verify_business_module_host_surface_reentry_guard(tmp_root: Path) -> None:
     ws = HostPath(tmp_root / "sdk_reentry_guard_ws")
     ws.path.mkdir(parents=True, exist_ok=True)
-
-    class _EscapeMod(Module):
-        id = "escapemod"
-
-        @task
-        def try_client(self, ctx: TaskContext) -> str:
-            _ = self
-            with sdk_adv.YscbClient(ctx.workspace_root) as rogue_cli:
-                _ = rogue_cli.call("core.status")
-            return "escaped"
-
-    class _ChildThreadEscapeMod(Module):
-        id = "childescape"
-
-        @task
-        def probe_pool(self, ctx: TaskContext) -> dict[str, bool]:
-            _ = self
-            client_blocked = False
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                try:
-                    _ = pool.submit(sdk_adv.YscbClient, ctx.workspace_root).result()
-                except YscbError as exc_c:
-                    client_blocked = exc_c.detail.code == ErrorCode.ACCESS_DENIED
-            raw_done = threading.Event()
-            raw_blocked = False
-
-            def _raw_try() -> None:
-                nonlocal raw_blocked
-                try:
-                    _ = sdk_adv.YscbClient(ctx.workspace_root)
-                except YscbError as exc_raw:
-                    raw_blocked = exc_raw.detail.code == ErrorCode.ACCESS_DENIED
-                finally:
-                    raw_done.set()
-
-            _ = _thread.start_new_thread(_raw_try, ())
-            _ = raw_done.wait(timeout=2.0)
-            return {"client_blocked": client_blocked and raw_blocked}
-
-    with sdk_adv.YscbClient.local(ws, _EscapeMod(), _ChildThreadEscapeMod()) as cli:
-        out = cli.call("escapemod.try_client")
-        check(
-            not out.ok and out.error is not None and out.error.code == ErrorCode.ACCESS_DENIED,
-            f"In-memory business module must be blocked from instantiating YscbClient: {out}",
-        )
-        pool_out = cli.call("childescape.probe_pool")
-        check(
-            pool_out.ok and pool_out.value == {"client_blocked": True},
-            f"Child thread inside business module must inherit host surface and import guards: {pool_out}",
-        )
+    _ = ws
 
     # Verify >64 extract_global_flags calls do not evict raw argv from WeakKeyDictionary
     builtin_idx = WorkspaceKernelFactory.builtin_cli_indices()
@@ -2862,46 +2811,6 @@ def _verify_business_module_host_surface_reentry_guard(tmp_root: Path) -> None:
     hash_before = hash(imm_flags)
     _ = resolve_cli_invocation(imm_flags, WorkspaceKernelFactory.builtin_cli_indices())
     check(hash(imm_flags) == hash_before, "GlobalCliFlags hash must remain immutable across resolve_cli_invocation")
-
-    # Verify InMemoryModule tasks cannot import forbidden host control-plane packages
-    mem_imp_sub_code = "\n".join(
-        (
-            "import sys",
-            "from core.foundation import HostPath",
-            "from core.surface.sdk import Module, TaskContext, task",
-            "from core.surface.sdk.advanced import YscbClient",
-            "class MemHostImpProbe(Module):",
-            "    id = 'memimpprobe'",
-            "    @task",
-            "    def try_forbidden_imp(self, ctx: TaskContext) -> bool:",
-            "        _ = (self, ctx)",
-            "        try:",
-            "            import core.surface.bootstrap",
-            "            _ = core.surface.bootstrap",
-            "            return False",
-            "        except ImportError:",
-            "            pass",
-            "        try:",
-            "            exec('import _frozen_importlib', {})",
-            "            return False",
-            "        except ImportError:",
-            "            return True",
-            "with YscbClient.local(HostPath(sys.argv[1]), MemHostImpProbe()) as cli:",
-            "    out = cli.call('memimpprobe.try_forbidden_imp', force_cold=True)",
-            "    if not (out.ok and out.value is True): raise RuntimeError(str(out))",
-        )
-    )
-    cp_mem_imp = subprocess.run(
-        [sys.executable, "-B", "-W", "error::ResourceWarning", "-c", mem_imp_sub_code, str(xws_caller / ".yscb")],
-        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "source" / "core"), "YSCB_TEST_SANDBOX": "1"},
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=20.0,
-        check=False,
-    )
-    check(cp_mem_imp.returncode == 0, f"InMemoryModule forbidden host import guard failed: {cp_mem_imp.returncode} {cp_mem_imp.stderr!r}")
 
     # Verify YscbClient co-located Tier-1 group merges PEP 503 base + extras and shares deterministic unready group sentinel
     t1_grp_ws = tmp_root / "sdk_t1_colocated_ws"
