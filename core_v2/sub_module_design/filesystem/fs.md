@@ -10,7 +10,7 @@
 ## 1. 核心職責與設計不變量
 
 1. **零符號連結／重解析點穿越與原子寫入（`atomic.py`）**：所有受管檔案寫入均透過同目錄 `.tmp_*` 暫存、`fsync` 與 `os.replace` 原子替換完成；`resolve_contained_subpath`、`resolve_contained_child_dir`、`is_contained_nonsymlink_path` 與 `walk_nonsymlink_dir_tree` 全鏈路拒絕符號連結、Windows Symlink／Mount Point 重解析點（經 `core.foundation.is_disallowed_reparse_tag` 精準放行 OneDrive／WOF）、NTFS `:` 資料流與保留裝置逃逸，並支援僅針對監聽根以下相對子目錄之選配 `ignored_dir_names` 剪枝。
-2. **支援升降級防死鎖與純 OS 存活校驗之跨進程檔案鎖（`lock.py`）**：`FileLock` 追蹤共享／排他持鎖狀態（`is_shared`），以 `.upg` 升級預約鎖即時攔截雙共享持有者同時升級死鎖並保留 POSIX 既有共享鎖不被中斷摧毀；`read_live_owner_dict` 與 `write_cross_proc_owner_json` 僅檢驗純 OS `pid` 存活與 `start_tag` 防重用，零耦合上層 `execution` 呼叫樹欄位。
+2. **支援升降級防死鎖之單檔跨進程檔案鎖（`lock.py`）**：`FileLock` 追蹤共享／排他持鎖狀態（`is_shared`），以 `.upg` 升級預約鎖即時攔截雙共享持有者同時升級死鎖並保留 POSIX 既有共享鎖不被中斷摧毀，零耦合上層 `execution` 呼叫樹欄位。
 3. **純標準庫防抖與免回音目錄監聽器（`watcher.py`）**：`PollingDirectoryWatcher` 支援遞迴快照比對、防抖合併、`EchoSuppressionHook` 自寫抑制、`resync_paths` 即時同步，並預設透過 `DEFAULT_WATCHER_IGNORED_DIRS` 剪枝監聽根以下之大型衍生目錄（`.git`、`node_modules`、`.venv`、`.cache`、`build`、`dist`、`target`）。
 
 ## 2. 公開契約規格 (`core.filesystem.fs.__all__` 完整快照)
@@ -42,9 +42,6 @@ BeforeReplaceHook = Callable[[int, int, int], None]
 
 EchoSuppressionHook = Callable[[HostPath, int, int, int], bool]
 
-def acquire_verified_cross_proc_pin(owner_path: HostPath, pin_path: HostPath, owner_pred: Callable[[HostPath], bool], *, timeout_sec: float, cancel_token: CancellationToken) -> Optional[FileLock]:
-    ...
-
 def assert_no_symlink_raw_path(raw_path: str) -> None:
     ...
 
@@ -75,9 +72,6 @@ def is_symlink_or_reparse(raw_path: str) -> bool:
 def read_json_dict(src: HostPath, *subparts: str, max_bytes: int=MAX_JSON_FILE_BYTES) -> Optional[MutableJsonObject]:
     ...
 
-def read_live_owner_dict(owner_path: HostPath) -> Optional[JsonObject]:
-    ...
-
 def read_nofollow_regular_bytes(raw_path: str, *, max_bytes: Optional[int]=None, expected_stat: Optional[os.stat_result]=None) -> Optional[bytes]:
     ...
 
@@ -102,24 +96,8 @@ def try_acquire_contained_lock(root: HostPath, *parts: str, shared: bool=True, t
 def try_resolve_contained_subpath(root: HostPath, *parts: str) -> Optional[HostPath]:
     ...
 
-def unlink_owner_under_pin(owner_path: HostPath, pin_path: HostPath, after_unlink: Callable[[], None], *, grace_timeout_sec: float=5.0) -> None:
-    ...
-
 def walk_nonsymlink_dir_tree(root_dir: str, *, ignored_dir_prefixes: tuple[str, ...]=('.tmp_', '.staging_', '__pycache__'), ignored_dir_names: frozenset[str]=frozenset()) -> Iterator[tuple[str, tuple[os.DirEntry[str], ...]]]:
     ...
-
-def write_cross_proc_owner_json(owner_path: HostPath, payload: JsonObject) -> None:
-    ...
-
-@dataclass(frozen=True, slots=True)
-class CrossProcessLockPaths:
-    lock_file: FileLock
-    owner_path: HostPath
-    pin_path: HostPath
-
-    @classmethod
-    def for_stem(cls, locks_dir: HostPath, stem: str, *, allow_transitions: bool=True) -> CrossProcessLockPaths:
-        ...
 
 class FileLock:
 

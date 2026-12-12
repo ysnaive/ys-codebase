@@ -1,36 +1,30 @@
-"""職責邊界：提供跨行程／跨執行緒可取消建議鎖 FileLock（支援共享鎖、獨占鎖與無死鎖升降級）以及三件式跨行程租約釘選原語（.lock / .owner.json / .pin）；不負責業務狀態持久化或 VFS 路徑權限判定。
+"""職責邊界：提供跨行程／跨執行緒可取消建議鎖 FileLock（支援共享鎖、獨占鎖與無死鎖升降級）；不負責業務狀態持久化或 VFS 路徑權限判定。
 信任等級：公開建構與輔助函式要求已正規化之 HostPath 與純型別控制參數，且在開啟鎖檔與轉換閘門檔前後強制執行無 Symlink/Reparse 驗證與 S_ISREG 常規檔核對。
 並發與跨平台 I/O 不變量：以 Condition(RLock) _guard 保護五階段狀態機與 _acquire_gen 世代號，支援任意執行緒安全呼叫 release() 中斷等待；鎖升級嚴格遵守 .upg 預留閘 -> .xchg 轉換閘 -> 主鎖之全域鎖序，封裝 POSIX flock 原地轉換（含 inode 置換偵測）與 Win32 LockFileEx [0, 1) 位元組區間重鎖。
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import errno
 from enum import Enum
 import os
 import stat
 import threading
 import time
-import uuid
-from typing import Callable, Optional
+from typing import Optional
 
 from core.filesystem.fs.atomic import (
     is_symlink_or_reparse,
     assert_no_symlink_raw_path,
-    atomic_write_json,
     has_symlink_raw_path,
-    read_json_dict,
     resolve_contained_subpath,
-    silent_unlink,
 )
 from core.foundation.errors import ErrorCode, TaskCancelledException, YscbError, safe_exception_summary
 from core.foundation.observability import (
     CancellationToken,
     clamp_wait_sec,
 )
-from core.foundation.primitives import IS_WINDOWS, HostPath, JsonObject, require_pure_bool, require_pure_str
-from core.foundation.proc import get_process_start_tag, is_process_alive
+from core.foundation.primitives import IS_WINDOWS, HostPath, require_pure_bool
 
 if IS_WINDOWS:
     import ctypes
@@ -693,143 +687,6 @@ class FileLock:
         """支援 with 上下文管理器退出點，無條件呼叫 self.release() 釋放作業系統鎖並關閉底層 fd，回傳 None 不吞除區塊內例外。"""
         _ = (exc_type, exc, tb)
         self.release()
-
-
-@dataclass(frozen=True, slots=True)
-class CrossProcessLockPaths:
-    """封裝單一鎖定主題之三件式跨行程協調路徑（主鎖 lock_path、存活租約 owner_path、讀取釘選閘 pin_path）不可變值物件。Post-init Invariants：三個欄位皆為已通過無連結收納驗證之同目錄 HostPath。"""
-
-    lock_file: FileLock
-    owner_path: HostPath
-    pin_path: HostPath
-
-    @classmethod
-    def for_stem(
-        cls,
-        locks_dir: HostPath,
-        stem: str,
-        *,
-        allow_transitions: bool = True,
-    ) -> CrossProcessLockPaths:
-        """接收鎖目錄 HostPath locks_dir 與非空純字串主題名 stem，驗證 stem 為合法單一相對區段後解析出 <stem>.lock、<stem>.owner.json 與 <stem>.pin 三個收納 HostPath 建構實例；違規拋 TypeError/ValueError/YscbError。"""
-        require_pure_str(stem, "lock stem", non_empty=True)
-        return cls(
-            lock_file=FileLock(
-                resolve_contained_subpath(locks_dir, f"{stem}.lock"),
-                allow_transitions=allow_transitions,
-            ),
-            owner_path=resolve_contained_subpath(locks_dir, f"{stem}.owner.json"),
-            pin_path=resolve_contained_subpath(locks_dir, f"{stem}.pin"),
-        )
-
-
-def read_live_owner_dict(owner_path: HostPath) -> Optional[JsonObject]:
-    """接收租約檔 HostPath owner_path，以無連結模式讀取 JSON 物件並驗證 pid 為正整數、對應行程仍存活且 process_start_tag 與作業系統實際啟動指紋吻合（防範 PID 重用誤判）；有效回傳 JsonObject，否則回傳 None。"""
-    doc = read_json_dict(owner_path)
-    if doc is None:
-        return None
-    pid_raw = doc.get("pid")
-    if type(pid_raw) is not int or pid_raw <= 0 or not is_process_alive(pid_raw):
-        return None
-    rec_tag = doc.get("start_tag")
-    if type(rec_tag) is str and rec_tag:
-        live_tag = get_process_start_tag(pid_raw)
-        if live_tag is None:
-            if not is_process_alive(pid_raw):
-                return None
-        elif live_tag != rec_tag:
-            return None
-    return doc
-
-
-def write_cross_proc_owner_json(owner_path: HostPath, payload: JsonObject) -> None:
-    """接收租約檔 HostPath owner_path 與元資料映射 payload，複製並自動補齊隨機 lease_nonce 與當前 pid 之 process_start_tag 後委派 atomic_write_json 原子落盤；非法映射或 I/O 失敗拋錯。"""
-    enriched = dict(payload)
-    enriched.setdefault("lease_nonce", uuid.uuid4().hex)
-    pid_raw = enriched.get("pid")
-    if type(pid_raw) is int and pid_raw > 0 and "start_tag" not in enriched:
-        st_tag = get_process_start_tag(pid_raw)
-        if st_tag is not None:
-            enriched["start_tag"] = st_tag
-    try:
-        atomic_write_json(owner_path, enriched)
-    except OSError as exc:
-        raise _map_lock_os_error(str(owner_path), exc) from exc
-
-
-# Why: 取得 .pin 共享鎖前後雙重核對 owner_pred，配合退出端獨占 .pin 刪除閘門，徹底消除跨行程探活與關機間之 TOCTOU。
-def acquire_verified_cross_proc_pin(
-    owner_path: HostPath,
-    pin_path: HostPath,
-    owner_pred: Callable[[HostPath], bool],
-    *,
-    timeout_sec: float,
-    cancel_token: CancellationToken,
-) -> Optional[FileLock]:
-    """接收 owner_path、pin_path 與租約驗證述詞 owner_pred，先預檢租約有效再取得 pin_path 共享鎖，持鎖後二次重讀驗證同一租約未於競態視窗內更動或退出；通過回傳已持共享鎖之 FileLock，否則釋鎖回傳 None。"""
-    if not owner_pred(owner_path):
-        return None
-    pin_lk = FileLock(pin_path, allow_transitions=False)
-    pin_lk.acquire(shared=True, blocking=True, timeout_sec=timeout_sec, cancel_token=cancel_token)
-    try:
-        if owner_pred(owner_path):
-            return pin_lk
-    except BaseException:
-        pin_lk.release()
-        raise
-    pin_lk.release()
-    return None
-
-
-def _spawn_deferred_owner_unlink(owner_path: HostPath, pin_path: HostPath, expected_doc: JsonObject) -> None:
-    """於 unlink_owner_under_pin 寬限期內仍有外部讀者釘選 .pin 時啟動背景 daemon 執行緒，在最多 30 秒內等待取得 .pin 獨占鎖並核對磁碟 JSON 與預期舊租約完全一致後才執行 silent_unlink，避免誤刪新任擁有者租約。"""
-    def _reap_when_unpinned() -> None:
-        reap_gate = FileLock(pin_path, allow_transitions=False)
-        acquired = False
-        try:
-            acquired = reap_gate.acquire(shared=False, blocking=True, timeout_sec=30.0)
-            if acquired and read_json_dict(owner_path) == expected_doc:
-                silent_unlink(owner_path)
-        except YscbError:
-            return
-        finally:
-            if acquired:
-                reap_gate.release()
-
-    try:
-        threading.Thread(target=_reap_when_unpinned, name="yscb-owner-pin-reap", daemon=True).start()
-    except RuntimeError:
-        return
-
-
-def unlink_owner_under_pin(
-    owner_path: HostPath,
-    pin_path: HostPath,
-    after_unlink: Callable[[], None],
-    *,
-    grace_timeout_sec: float = 5.0,
-) -> None:
-    """於主鎖保護下安全移除跨行程租約檔：在 grace_timeout_sec 內嘗試取得 pin_path 獨占鎖等在途讀者排空後刪除 owner_path，若逾時則委派背景延遲比對刪除，並保證於 finally 執行 after_unlink 回呼與釋放 pin 鎖。"""
-    safe_grace = clamp_wait_sec(grace_timeout_sec, min_sec=0.05, allow_inf=False, allow_none=False, label="grace_timeout_sec")
-    pin_gate = FileLock(pin_path, allow_transitions=False)
-    pin_acquired = False
-    try:
-        try:
-            pin_acquired = pin_gate.acquire(shared=False, blocking=True, timeout_sec=safe_grace)
-        except YscbError:
-            pin_acquired = False
-        if pin_acquired:
-            silent_unlink(owner_path)
-        else:
-            snap_doc = read_json_dict(owner_path)
-            if snap_doc is not None:
-                _spawn_deferred_owner_unlink(owner_path, pin_path, snap_doc)
-    finally:
-        try:
-            after_unlink()
-        finally:
-            if pin_acquired:
-                pin_gate.release()
 
 
 def try_acquire_contained_lock(

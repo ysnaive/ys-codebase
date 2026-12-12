@@ -67,7 +67,6 @@ from core.execution.runtime import (
     ModuleProviderPort,
     ModuleRuntimeServices,
     ModuleSdkCatalogEntry,
-    CoordinatorPort,
     LifecycleReloadGate,
     ProtectedModuleLoader,
     QuiesceResumeResult,
@@ -798,10 +797,10 @@ def _compute_config_and_contributes_fingerprint(host_dir: HostPath, yscb_root: H
 
 @dataclass(frozen=True, slots=True)
 class _PendingDaemonSync:
-    """延後Daemon恢復或交棒凍結指令"""
+    """延後Daemon恢復或重啟停機凍結指令"""
     quiesced: bool
     quiesce_epoch: Optional[int]
-    core_handoff: bool = False
+    core_restart: bool = False
 
 
 def _close_retired_kernels_safely(kernels: Sequence[WorkspaceKernel]) -> None:
@@ -1681,21 +1680,6 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
 
         self._readonly_policy.update_matcher(_matches_readonly_space, owner_matcher=_matches_readonly_owner)
 
-    def _default_daemon_restart_argv(self) -> Optional[tuple[str, ...]]:
-        """入->組重啟argv->回tuple?"""
-        if self._resolved_script_path is None:
-            return None
-        return (
-            sys.executable,
-            "-X",
-            "utf8",
-            str(self._resolved_script_path),
-            f"--host-dir={self._host_dir}",
-            "daemon",
-            "start",
-            "--supervisor",
-        )
-
     def _build_daemon_spawner(self) -> SingleFlightDaemonSpawner:
         """入->建單飛啟動器->回Spawner"""
         script_hp = self._resolved_script_path
@@ -2523,7 +2507,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         *,
         quiesced: bool,
         quiesce_epoch: Optional[int],
-        core_handoff: bool = False,
+        core_restart: bool = False,
     ) -> None:
         """入p->持鎖排同步->回None"""
         with self._reload_lock:
@@ -2538,21 +2522,21 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 self._pending_daemon_sync = _PendingDaemonSync(
                     quiesced=eff_quiesced,
                     quiesce_epoch=eff_epoch,
-                    core_handoff=(prev.core_handoff or core_handoff),
+                    core_restart=(prev.core_restart or core_restart),
                 )
             else:
                 self._pending_daemon_sync = _PendingDaemonSync(
                     quiesced=quiesced,
                     quiesce_epoch=quiesce_epoch,
-                    core_handoff=core_handoff,
+                    core_restart=core_restart,
                 )
 
     def _deliver_daemon_sync_pair(self, pending_sync: _PendingDaemonSync) -> None:
-        """入s->發交棒恢復重載->回None"""
+        """入s->發停機恢復重載->回None"""
         if probe_daemon_endpoint(self._cache_dir, self._yscb_root) is None:
             return
-        if pending_sync.core_handoff:
-            stop_payload = DataclassCodec.encode_object(DaemonStopControl(force=False, core_handoff=True))
+        if pending_sync.core_restart:
+            stop_payload = DataclassCodec.encode_object(DaemonStopControl(force=False))
             stop_rep = query_daemon_control(
                 self._cache_dir,
                 self._yscb_root,
@@ -2561,7 +2545,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 timeout_ms=10000,
             )
             if (stop_rep is None or stop_rep.get("ok") is not True) and pending_sync.quiesced:
-                force_payload = DataclassCodec.encode_object(DaemonStopControl(force=True, core_handoff=True))
+                force_payload = DataclassCodec.encode_object(DaemonStopControl(force=True))
                 _ = query_daemon_control(
                     self._cache_dir,
                     self._yscb_root,
@@ -2579,7 +2563,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 res_payload,
                 timeout_ms=5000,
             )
-            if isinstance(res_rep, Mapping) and res_rep.get("reloaded") is False and not res_rep.get("handoff"):
+            if isinstance(res_rep, Mapping) and res_rep.get("reloaded") is False and not res_rep.get("restart_required"):
                 rel_payload = DataclassCodec.encode_object(DaemonReloadControl(modules=()))
                 _ = query_daemon_control(
                     self._cache_dir,
@@ -2992,7 +2976,6 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         self,
         *,
         watcher_debounce_sec: float = 0.5,
-        self_restart_argv: Optional[Sequence[str]] = None,
     ) -> WorkspaceDaemon:
         """入p->組裝Daemon->回實例或拋錯"""
         with self._reload_lock:
@@ -3025,11 +3008,6 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             on_config_changed_task=TaskId("core.config.on_changed"),
             watcher_debounce_sec=watcher_debounce_sec,
         )
-        eff_restart = (
-            self_restart_argv
-            if self_restart_argv is not None
-            else self._default_daemon_restart_argv()
-        )
         use_kernel_router = bool(self._daemon_boot_id)
         daemon = WorkspaceDaemon(
             workspace_root=self._yscb_root,
@@ -3037,7 +3015,6 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             dispatcher=self._dispatcher,
             config_view=_DaemonConfigViewAdapter(self),
             watch_config=watch_cfg,
-            self_restart_argv=eff_restart,
             flight_log_router=self._flight_log_router if use_kernel_router else None,
             daemon_boot_id=self._daemon_boot_id if use_kernel_router else "",
         )
@@ -3717,13 +3694,13 @@ class _LazySdkKernelPort(SystemKernelPort):
         *,
         quiesced: bool,
         quiesce_epoch: Optional[int],
-        core_handoff: bool = False,
+        core_restart: bool = False,
     ) -> None:
         """入p->_ensure->回None"""
         self._ensure().schedule_post_close_daemon_sync(
             quiesced=quiesced,
             quiesce_epoch=quiesce_epoch,
-            core_handoff=core_handoff,
+            core_restart=core_restart,
         )
 
     def flush_pending_daemon_sync(self) -> None:
@@ -3825,11 +3802,6 @@ class _LazyCliDispatcherProxy:
     def reload_gate(self) -> LifecycleReloadGate:
         """入->_real->回閘門"""
         return self._real().reload_gate
-
-    @property
-    def coordinator(self) -> CoordinatorPort:
-        """入->_real->回協調器"""
-        return self._real().coordinator
 
     @property
     def module_provider(self) -> ModuleProviderPort:
@@ -4332,7 +4304,6 @@ class _LazyCliKernelSession:
             error=err,
             event_diagnostics=reply.event_diagnostics,
             teardown_diagnostics=reply.teardown_diagnostics,
-            coalesced=reply.coalesced,
             executed_hot=True,
             rendered_text=reply.rendered_text,
             exit_code=reply.exit_code,

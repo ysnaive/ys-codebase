@@ -29,7 +29,6 @@ from core.execution.rpc import (
     probe_daemon_endpoint,
     query_daemon_control,
     read_daemon_endpoint_file,
-    wait_for_handoff_daemon_endpoint,
 )
 from core.execution.runtime import (
     CallPropagationContext,
@@ -327,13 +326,12 @@ def _verify_rc02_preempt_and_static_filter(ws2: HostPath, ws2_path: Path, disp2:
 
 
 def verify_rc03_coalesce_priority_and_nested_group(ws2: HostPath, ws2_path: Path, disp2: RuntimeDispatcher) -> None:
-    """Verify snapshot reads, priority inheritance, COALESCE semantics, and nested SERIALIZE fallback."""
-    log("[RC-03] Testing snapshot read, priority inheritance, normalized/custom COALESCE, leader-cancel & subscriber fault isolation...")
-    bg_sleep_ms = 900 if os.name == "nt" else 500
+    """Verify snapshot reads, priority inheritance, serialized execution, and subscriber fault isolation."""
+    log("[RC-03] Testing snapshot read, priority inheritance, serialized lock, cancel & subscriber fault isolation...")
+    bg_sleep_ms = 600 if os.name == "nt" else 360
     bg_in_loop = threading.Event()
     progress_seen: list[JsonObject] = []
-    follower_progress: list[JsonObject] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         f_bg = pool.submit(
             disp2.invoke,
             InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": bg_sleep_ms}, workspace_root=ws2, caller_cwd=ws2, priority=ExecutionPriority.BACKGROUND),
@@ -341,12 +339,6 @@ def verify_rc03_coalesce_priority_and_nested_group(ws2: HostPath, ws2_path: Path
             on_progress=lambda _p: bg_in_loop.set(),
         )
         check(bg_in_loop.wait(timeout=5.0), "Background kdb.index did not enter progress loop")
-        f_fg_eq = pool.submit(
-            disp2.invoke,
-            InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"force": False, "export_path": "", "sleep_ms": bg_sleep_ms}, workspace_root=ws2, caller_cwd=ws2),
-            output_type=IndexOutDto,
-            on_progress=follower_progress.append,
-        )
         f_fg_diff = pool.submit(
             disp2.invoke,
             InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"force": True, "export_path": "./exported_bundle.json", "sleep_ms": 60}, workspace_root=ws2, caller_cwd=HostPath(ws2_path / "sub_dir")),
@@ -355,20 +347,16 @@ def verify_rc03_coalesce_priority_and_nested_group(ws2: HostPath, ws2_path: Path
         )
         read_out = disp2.invoke_typed(KDB_SEARCH_META, SearchInDto(query="fast", sync=False))
         check(not f_bg.done(), "Lock-free read should finish while slow kdb.index still holds kdb lock!")
-        r_bg, r_fg_eq, r_fg_diff = f_bg.result(timeout=10), f_fg_eq.result(timeout=10), f_fg_diff.result(timeout=10)
+        r_bg, r_fg_diff = f_bg.result(timeout=10), f_fg_diff.result(timeout=10)
 
     check(read_out.ok and read_out.value is not None and read_out.value.warm_model_ready is True, lambda: f"Unexpected read_out: {read_out}")
     check(
         r_bg.ok and r_bg.value is not None and r_bg.value.observed_priority == "foreground",
-        lambda: f"Expected background leader elevated to foreground: r_bg={r_bg}, r_fg_eq={r_fg_eq}, follower_progress={len(follower_progress)}",
+        lambda: f"Expected background leader elevated to foreground: r_bg={r_bg}",
     )
     check(
-        r_fg_eq.ok and r_fg_eq.coalesced is True and len(follower_progress) >= 1,
-        lambda: f"Expected coalesced foreground follower with progress: r_fg_eq={r_fg_eq}, follower_progress={len(follower_progress)}",
-    )
-    check(
-        r_fg_diff.ok and r_fg_diff.coalesced is False and (ws2_path / "sub_dir" / "exported_bundle.json").is_file(),
-        lambda: f"Unexpected non-equivalent foreground outcome: r_fg_diff={r_fg_diff}",
+        r_fg_diff.ok and (ws2_path / "sub_dir" / "exported_bundle.json").is_file(),
+        lambda: f"Unexpected foreground outcome: r_fg_diff={r_fg_diff}",
     )
     check(len(progress_seen) >= 2 and progress_seen[0].get("phase") == "indexing", lambda: f"Unexpected progress_seen: {progress_seen}")
 
@@ -378,30 +366,6 @@ def verify_rc03_coalesce_priority_and_nested_group(ws2: HostPath, ws2_path: Path
 
 
 def _verify_rc03_custom_equiv_cancel_and_step5(ws2: HostPath, ws2_path: Path, disp2: RuntimeDispatcher) -> None:
-    vsc_sleep_ms = 900 if os.name == "nt" else 420
-    coalesce_sleep_ms = 800 if os.name == "nt" else 420
-    leader_tok = CancellationToken()
-    fl_in = threading.Event()
-    ff_joined = threading.Event()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        fl = pool.submit(
-            disp2.invoke,
-            InvokeRequest(task_id=TaskId("vsc.sync"), raw_input={"trace_note": "alpha", "sleep_ms": vsc_sleep_ms}, workspace_root=ws2, caller_cwd=ws2),
-            cancel_token=leader_tok,
-            on_progress=lambda _p: fl_in.set(),
-        )
-        check(fl_in.wait(timeout=5.0))
-        ff = pool.submit(
-            disp2.invoke,
-            InvokeRequest(task_id=TaskId("vsc.sync"), raw_input={"trace_note": "beta", "sleep_ms": vsc_sleep_ms}, workspace_root=ws2, caller_cwd=ws2),
-            on_progress=lambda _p: ff_joined.set(),
-        )
-        check(ff_joined.wait(timeout=5.0))
-        leader_tok.cancel()
-        out_l, out_f = fl.result(timeout=10), ff.result(timeout=10)
-    check(not out_l.ok and out_l.error is not None and out_l.error.code == ErrorCode.TASK_CANCELLED)
-    check(out_f.ok and out_f.coalesced is True)
-
     nested_prog: list[JsonObject] = []
     ast_probe = disp2.invoke_typed(AST_OUTLINE_META, OutlineInDto(rel_file="./sample.py"), caller_cwd=HostPath(ws2_path / "sub_dir"))
     synced = disp2.invoke(
@@ -412,14 +376,8 @@ def _verify_rc03_custom_equiv_cancel_and_step5(ws2: HostPath, ws2_path: Path, di
     check(ast_probe.ok and ast_probe.value is not None and synced.ok and synced.value is not None)
     check(ast_probe.value.worker_pid == synced.value.worker_pid and len(nested_prog) >= 1)
 
-    sub_fault_in = threading.Event()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        f1 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": coalesce_sleep_ms, "trigger_step5_error": True}, workspace_root=ws2, caller_cwd=ws2), on_progress=lambda _p: sub_fault_in.set())
-        check(sub_fault_in.wait(timeout=5.0))
-        f2 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": coalesce_sleep_ms, "trigger_step5_error": True}, workspace_root=ws2, caller_cwd=ws2))
-        o1, o2 = f1.result(timeout=10), f2.result(timeout=10)
-    check(o1.ok and o2.ok and o2.coalesced is True, f"Expected coalesced step5 error follower: o1={o1}, o2={o2}")
-    check(len(o1.event_diagnostics) == 1 and len(o2.event_diagnostics) == 1)
+    o1 = disp2.invoke(InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": 60, "trigger_step5_error": True}, workspace_root=ws2, caller_cwd=ws2))
+    check(o1.ok and len(o1.event_diagnostics) == 1, f"Expected step5 error diagnostic: o1={o1}")
     check(ws2.join(".cache", "sibling_sub_ok.json").path.is_file())
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         fb1 = pool.submit(disp2.emit_background_event, EventId("kdb.trigger_step5_fail"), {"query": "x"})
@@ -427,30 +385,24 @@ def _verify_rc03_custom_equiv_cancel_and_step5(ws2: HostPath, ws2_path: Path, di
         rb1, rb2 = fb1.result(timeout=10), fb2.result(timeout=10)
     check(len(rb1.event_diagnostics) == 1 and len(rb2.event_diagnostics) == 1)
 
-    fc1_in = threading.Event()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        fc1 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": coalesce_sleep_ms, "fail_primary": True}, workspace_root=ws2, caller_cwd=ws2), on_progress=lambda _p: fc1_in.set())
-        check(fc1_in.wait(timeout=5.0))
-        fc2 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": coalesce_sleep_ms, "fail_primary": True}, workspace_root=ws2, caller_cwd=ws2))
-        oc1, oc2 = fc1.result(timeout=10), fc2.result(timeout=10)
+    oc1 = disp2.invoke(InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": 40, "fail_primary": True}, workspace_root=ws2, caller_cwd=ws2))
     check(not oc1.ok and oc1.error is not None and oc1.error.code == ErrorCode.BUSINESS_FAILURE, f"Expected primary failure: oc1={oc1}")
-    check(not oc2.ok and oc2.coalesced is True and oc2.error is not None and oc2.error.code == ErrorCode.BUSINESS_FAILURE, f"Expected coalesced failure: oc2={oc2}")
 
 
 def _verify_rc03_cross_layer_and_step5_fatal_coalesce(ws2: HostPath, disp2: RuntimeDispatcher) -> None:
-    coalesce_sleep_ms = 800 if os.name == "nt" else 420
+    ser_sleep_ms = 500 if os.name == "nt" else 300
     gen_before = jint(read_json_dict(ws2.join(".cache", "kdb_state.json")), "kdb_gen", 0)
     entered_1 = threading.Event()
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         ft = pool.submit(
             disp2.invoke,
-            InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"force": False, "sleep_ms": coalesce_sleep_ms}, workspace_root=ws2, caller_cwd=ws2),
+            InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"force": False, "sleep_ms": ser_sleep_ms}, workspace_root=ws2, caller_cwd=ws2),
             on_progress=lambda _p: entered_1.set(),
         )
         check(entered_1.wait(timeout=5.0))
         fn = pool.submit(disp2.invoke_typed, KDB_SEARCH_META, SearchInDto(query="nested_serialize", sync=True))
         r_ft, r_fn = ft.result(timeout=10), fn.result(timeout=10)
-        check(r_ft.ok and not r_ft.coalesced and r_fn.ok and r_fn.value is not None)
+        check(r_ft.ok and r_fn.ok and r_fn.value is not None)
     check(jint(read_json_dict(ws2.join(".cache", "kdb_state.json")), "kdb_gen", 0) == gen_before + 2)
 
     ws2.join(".cache", "sibling_sub_ok.json").path.unlink(missing_ok=True)
@@ -461,7 +413,7 @@ def _verify_rc03_cross_layer_and_step5_fatal_coalesce(ws2: HostPath, disp2: Runt
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         ftc = pool.submit(
             disp2.invoke,
-            InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"force": False, "sleep_ms": coalesce_sleep_ms, "trigger_step5_error": True}, workspace_root=ws2, caller_cwd=ws2),
+            InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"force": False, "sleep_ms": ser_sleep_ms, "trigger_step5_error": True}, workspace_root=ws2, caller_cwd=ws2),
             cancel_token=tok_top_c,
             on_progress=lambda _p: entered_2.set(),
         )
@@ -474,24 +426,11 @@ def _verify_rc03_cross_layer_and_step5_fatal_coalesce(ws2: HostPath, disp2: Runt
     check(not rtc.ok and rtc.error is not None and rtc.error.code == ErrorCode.TASK_CANCELLED)
     check(rnc.ok and ws2.join(".cache", "sibling_sub_ok.json").path.is_file())
 
-    fe1_in = threading.Event()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        fe1 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": coalesce_sleep_ms, "trigger_ev_cycle": True}, workspace_root=ws2, caller_cwd=ws2), on_progress=lambda _p: fe1_in.set())
-        check(fe1_in.wait(timeout=5.0))
-        fe2 = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": coalesce_sleep_ms, "trigger_ev_cycle": True}, workspace_root=ws2, caller_cwd=ws2))
-        oe1, oe2 = fe1.result(timeout=10), fe2.result(timeout=10)
+    oe1 = disp2.invoke(InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"sleep_ms": 40, "trigger_ev_cycle": True}, workspace_root=ws2, caller_cwd=ws2))
     check(not oe1.ok and oe1.error is not None and oe1.error.code == ErrorCode.EVENT_CYCLE_DETECTED)
-    check(not oe2.ok and oe2.coalesced is True and oe2.error is not None and oe2.error.code == ErrorCode.EVENT_CYCLE_DETECTED, f"Expected coalesced event cycle: oe2={oe2}")
 
-    sync_m.unlink(missing_ok=True)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        fn_first = pool.submit(disp2.invoke_typed, KDB_SEARCH_META, SearchInDto(query="ev_cyc", sync=True))
-        wait_file_marker(sync_m, timeout_sec=5.0)
-        time.sleep(0.04)
-        ft_second = pool.submit(disp2.invoke, InvokeRequest(task_id=TaskId("kdb.index"), raw_input={"force": False, "sleep_ms": coalesce_sleep_ms, "trigger_ev_cycle": True}, workspace_root=ws2, caller_cwd=ws2))
-        r_nf, r_ts = fn_first.result(timeout=10), ft_second.result(timeout=10)
+    r_nf = disp2.invoke_typed(KDB_SEARCH_META, SearchInDto(query="ev_cyc", sync=True))
     check(not r_nf.ok and r_nf.error is not None and r_nf.error.code == ErrorCode.EVENT_CYCLE_DETECTED)
-    check(not r_ts.ok and r_ts.coalesced is False and r_ts.error is not None and r_ts.error.code == ErrorCode.EVENT_CYCLE_DETECTED)
 
 
 def verify_rc04_multiplex_cancel_and_ttl(tmp_root: Path, venv_py: Path) -> None:
@@ -567,13 +506,12 @@ def _verify_rc04_hot_reconnect_and_draining(
     check(st_b2["boot_id"] != old_boot_id)
     hot_b2 = disp4.invoke(InvokeRequest(task_id=TaskId("space.daemon_metrics"), raw_input={}, workspace_root=ws4, caller_cwd=ws4, routing_policy=ClientRoutingPolicy.STRICT_HOT))
     check(hot_b2.ok and hot_b2.executed_hot)
-    query_daemon_control(ws4.join(".cache"), ws4, FrameKind.CONTROL_RELOAD, {"modules": ["core"]})
-    deadline = time.monotonic() + (12.0 if os.name == "nt" else 6.0)
-    while time.monotonic() < deadline:
-        st_cand = query_daemon_control(ws4.join(".cache"), ws4, FrameKind.CONTROL_STATUS)
-        if st_cand and st_cand.get("ok") and isinstance(st_cand.get("status"), Mapping) and st_cand["status"].get("boot_id") != st_b2["boot_id"]:
-            break
-        time.sleep(0.05)
+    rel_core = query_daemon_control(ws4.join(".cache"), ws4, FrameKind.CONTROL_RELOAD, {"modules": ["core"]})
+    check(rel_core is not None and rel_core.get("restart_required") is True)
+    wait_until(lambda: probe_daemon_endpoint(ws4.join(".cache"), ws4) is None, timeout_sec=10.0)
+    run_cli_subproc(ws4, venv_py, str(ws4), "space.echo_tier0", {"tag": "boot3"}, ClientRoutingPolicy.AUTO_SPAWN)
+    st_b3 = wait_for_daemon_online(ws4)
+    check(st_b3["boot_id"] != st_b2["boot_id"])
     hot_b3 = disp4.invoke(InvokeRequest(task_id=TaskId("space.daemon_metrics"), raw_input={}, workspace_root=ws4, caller_cwd=ws4, routing_policy=ClientRoutingPolicy.STRICT_HOT))
     check(hot_b3.ok and hot_b3.executed_hot)
 
@@ -862,20 +800,16 @@ def _verify_rc06_live_reload_and_core_handoff(
         draining_fg = pool.submit(disp6.invoke, InvokeRequest(task_id=TaskId("space.hold_lock_ms"), raw_input={"hold_ms": 180}, workspace_root=ws6, caller_cwd=ws6))
         time.sleep(0.04)
         upg_out = disp6.invoke(InvokeRequest(task_id=TaskId("space.upgrade_core"), raw_input={"version_tag": "2.1.0"}, workspace_root=ws6, caller_cwd=ws6, approval_scope=frozenset({TaskId("space.upgrade_core")})), output_type=SimpleOutDto)
-        check(upg_out.ok and upg_out.value is not None and "handoff=True" in upg_out.value.ok_msg)
+        check(upg_out.ok and upg_out.value is not None and "restart_required=True" in upg_out.value.ok_msg)
         check(draining_fg.result(timeout=5.0).ok)
     check(read_json_dict(ws6.join(".cache", "core_upgraded.json")) == {"version": "2.1.0"})
 
-    deadline = time.monotonic() + (12.0 if os.name == "nt" else 6.0)
-    st6_after: Optional[JsonObject] = None
-    while time.monotonic() < deadline:
-        cand = query_daemon_control(ws6.join(".cache"), ws6, FrameKind.CONTROL_STATUS)
-        if cand and cand.get("ok") and isinstance(cand.get("status"), Mapping) and cand["status"].get("boot_id") != st6_before["boot_id"]:
-            st6_after = cand["status"]
-            break
-        time.sleep(0.06)
-    check(st6_after is not None and st6_after["pid"] != st6_before["pid"])
-    return st6_after or {}
+    wait_until(lambda: probe_daemon_endpoint(ws6.join(".cache"), ws6) is None, timeout_sec=10.0)
+    respawn_out = disp6.invoke_typed(ECHO_TIER0_META, EchoInDto(tag="post_upgrade"))
+    check(respawn_out.ok)
+    st6_after = wait_for_daemon_online(ws6)
+    check(st6_after["boot_id"] != st6_before["boot_id"] and st6_after["pid"] != st6_before["pid"])
+    return st6_after
 
 
 def _verify_rc06_empty_quiesce_fast_core_handoff(
@@ -897,24 +831,13 @@ def _verify_rc06_empty_quiesce_fast_core_handoff(
     st_reboot = wait_for_daemon_online(ws6)
     q_ack = query_daemon_control(ws6.join(".cache"), ws6, FrameKind.CONTROL_QUIESCE, {})
     check(q_ack is not None and q_ack.get("ok") is True)
-    atomic_write_bytes(HostPath(core_mod_dir / "fast_patch.py"), b"PATCH_REV = 2\n")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as h_pool:
-        queued_strict = h_pool.submit(
-            disp6.invoke,
-            InvokeRequest(
-                task_id=TaskId("space.daemon_metrics"),
-                raw_input={},
-                workspace_root=ws6,
-                caller_cwd=ws6,
-                routing_policy=ClientRoutingPolicy.STRICT_HOT,
-            ),
-            output_type=SimpleOutDto,
-        )
-        time.sleep(0.05)
-        r_ack = query_daemon_control(ws6.join(".cache"), ws6, FrameKind.CONTROL_RESUME, {})
-        check(r_ack is not None and r_ack.get("handoff") is True)
-        q_res = queued_strict.result(timeout=10.0)
-    check(q_res.ok and q_res.executed_hot is True)
+    time.sleep(0.03)
+    atomic_write_bytes(HostPath(core_mod_dir / "fast_patch.py"), b"PATCH_REV = 200\n")
+    r_ack = query_daemon_control(ws6.join(".cache"), ws6, FrameKind.CONTROL_RESUME, {})
+    check(r_ack is not None and r_ack.get("restart_required") is True)
+    wait_until(lambda: probe_daemon_endpoint(ws6.join(".cache"), ws6) is None, timeout_sec=10.0)
+    re_call = disp6.invoke_typed(ECHO_TIER0_META, EchoInDto(tag="post_quiesce_restart"))
+    check(re_call.ok)
     st_post = wait_for_daemon_online(ws6)
     check(st_post["boot_id"] != st_reboot["boot_id"])
 
@@ -1120,8 +1043,6 @@ def _verify_rc08_security_and_topology_gates(ws8: HostPath, venv_py: Path, disp8
 
     self_pre = disp8.invoke(InvokeRequest(task_id=TaskId("space.bad_self_preempt"), raw_input={}, workspace_root=ws8, caller_cwd=ws8))
     check(not self_pre.ok and self_pre.error is not None and self_pre.error.code == ErrorCode.ILLEGAL_LOCK_REENTRANCY)
-    self_coa = disp8.invoke(InvokeRequest(task_id=TaskId("space.bad_self_coalesce"), raw_input={}, workspace_root=ws8, caller_cwd=ws8))
-    check(not self_coa.ok and self_coa.error is not None and self_coa.error.code == ErrorCode.ILLEGAL_LOCK_REENTRANCY)
 
     call_cyc = disp8.invoke(InvokeRequest(task_id=TaskId("space.cycle_a"), raw_input={}, workspace_root=ws8, caller_cwd=ws8), output_type=SimpleOutDto)
     check(not call_cyc.ok and call_cyc.error is not None and call_cyc.error.code == ErrorCode.CALL_CYCLE_DETECTED)
@@ -1259,7 +1180,7 @@ def _verify_cold_isolation_and_queued_coalesce(ws8: HostPath, disp8: RuntimeDisp
         )
         rca, rcb = fca.result(timeout=15.0), fcb.result(timeout=15.0)
     check(rca.ok and rcb.ok and rca.value is not None and rcb.value is not None)
-    check(rcb.coalesced is False and rcb.value.kdb_gen == rca.value.kdb_gen + 10)
+    check(rcb.value.kdb_gen == rca.value.kdb_gen + 10)
 
     disp8.emit_background_event(EventId("core.config_changed"), {"changed_paths": []})
     check(disp8.active_turn_count == 0)
@@ -1429,13 +1350,6 @@ def _verify_codec_nan_union_key_and_lease_bounds(ws8: HostPath, disp8: RuntimeDi
         {"tag": nan_val},
     )
     check(not bad_typed.ok and bad_typed.error is not None and bad_typed.error.code == ErrorCode.CODEC_VALIDATION_FAILED)
-
-    lease_cdir = ws8.join(".cache_reboot_probe")
-    atomic_write_json(
-        lease_cdir.join("daemon", "handoff_lease.json"),
-        {"old_boot_id": "pre_reboot_boot", "expires_epoch": time.time() + 86400.0},
-    )
-    check(wait_for_handoff_daemon_endpoint(lease_cdir, ws8, max_wait_sec=0.2) is None)
 
 
 def _verify_daemon_hygiene_and_local_union(ws8: HostPath) -> None:

@@ -218,7 +218,6 @@ class StepExecutionResult(Generic[TOut_co]):
     outcome: Optional[TOut_co] = None
     error: Optional[ErrorDetail] = None
     preempted: bool = False
-    coalesced: bool = False
     fatal_abort_turn: bool = False
     committed_events: tuple[RawEventRecord, ...] = ()
     rendered_text: Optional[str] = None
@@ -229,7 +228,6 @@ class StepExecutionResult(Generic[TOut_co]):
         for flag, label in (
             (self.ok, "ok"),
             (self.preempted, "preempted"),
-            (self.coalesced, "coalesced"),
             (self.fatal_abort_turn, "fatal_abort_turn"),
         ):
             if not isinstance(flag, bool):
@@ -327,7 +325,7 @@ class TurnEngine(Generic[TReq]):
                 if fatal_event_error is None and cas_err is not None:
                     primary_res, fatal_event_error = _apply_cascade_finalize_error(primary_res, cas_err)
                 if primary_res.ok and fatal_event_error is None and scope.cancel_token.is_cancelled:
-                    primary_res = _cancelled_turn_result(scope.cancel_token, primary_res.coalesced)
+                    primary_res = _cancelled_turn_result(scope.cancel_token)
         except KeyboardInterrupt:
             try:
                 self._executor.finalize_turn_events(scope, abort_only=True)
@@ -374,7 +372,7 @@ class TurnEngine(Generic[TReq]):
             elif cas_err is not None:
                 primary_res, fatal_err = _apply_cascade_finalize_error(primary_res, cas_err)
             if primary_res.ok and fatal_err is None and scope.cancel_token.is_cancelled:
-                primary_res = _cancelled_turn_result(scope.cancel_token, False)
+                primary_res = _cancelled_turn_result(scope.cancel_token)
         except KeyboardInterrupt:
             try:
                 self._executor.finalize_turn_events(scope, abort_only=True)
@@ -462,20 +460,18 @@ def _apply_cascade_finalize_error(
                 ok=False,
                 error=cas_err,
                 preempted=(cas_err.code == ErrorCode.TASK_PREEMPTED),
-                coalesced=primary_res.coalesced,
             ),
             None,
         )
     return (primary_res, cas_err)
 
 
-def _cancelled_turn_result(tok: CancellationToken, coalesced: bool) -> StepExecutionResult[JsonValue]:
-    """入tok/coalesced->依搶占或取消建失敗結果->回StepExecutionResult"""
+def _cancelled_turn_result(tok: CancellationToken) -> StepExecutionResult[JsonValue]:
+    """入tok->依搶占或取消建失敗結果->回StepExecutionResult"""
     code = ErrorCode.TASK_PREEMPTED if tok.is_preempted else ErrorCode.TASK_CANCELLED
     return StepExecutionResult(
         ok=False,
         preempted=tok.is_preempted,
-        coalesced=coalesced,
         error=ErrorDetail(code=code, message=tok.reason or "Turn cancelled during event drain"),
     )
 

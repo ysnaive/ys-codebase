@@ -12,7 +12,6 @@ import shutil
 import subprocess
 import sys
 import threading
-import time
 from typing import Literal, Annotated, ClassVar, Optional, Sequence, TypeVar, cast, get_args, get_type_hints
 
 import core.execution.runtime as rt_mod
@@ -2405,7 +2404,7 @@ class _ErgonomicsProbeModule(Module):
 
     @task(
         lock="ergo.eq_slot",
-        concurrency=ConcurrencyMode.COALESCE,
+        concurrency=ConcurrencyMode.SERIALIZE,
         equivalence_fn=lambda req: req.bucket,
     )
     def coalesced_bucket(self, req: _EqCoalesceIn, ctx: TaskContext) -> _EchoOut:
@@ -2481,60 +2480,6 @@ def _verify_sdk_ergonomics_taskref_group_and_equivalence(tmp_root: Path) -> None
         eq_bt.compute_normalized_equivalence({"bucket": "other", "detail": "a"}) == "ergo.coalesced_bucket:custom:other",
         "Custom equivalence_fn must distinguish distinct bucket keys",
     )
-
-    hot_ws = HostPath(ws_ergo / "hot_eq")
-    hot_ws.path.mkdir(parents=True, exist_ok=True)
-
-    class _EmptyModProvider(ModuleProviderPort):
-        def list_modules(self) -> Sequence[ModuleDescriptor]:
-            return ()
-
-        def get_module(self, module_id: ModuleId) -> Optional[ModuleDescriptor]:
-            _ = module_id
-            return None
-
-        def reload(self) -> None:
-            pass
-
-    hot_disp = RuntimeDispatcher(
-        workspace_root=hot_ws,
-        cache_dir=hot_ws.join(".cache"),
-        module_provider=_EmptyModProvider(),
-        options=DispatcherHostOptions(is_daemon_host=True, in_memory_modules=(ergo_ymod,)),
-    )
-    try:
-        results: list[TaskOutcome[_EchoOut]] = []
-
-        def _invoke_eq(detail: str) -> None:
-            results.append(
-                hot_disp.invoke(
-                    InvokeRequest(
-                        TaskId("ergo.coalesced_bucket"),
-                        {"bucket": "same", "detail": detail},
-                        hot_ws,
-                        hot_ws,
-                    ),
-                    output_type=_EchoOut,
-                )
-            )
-
-        t1 = threading.Thread(target=_invoke_eq, args=("first",))
-        t2 = threading.Thread(target=_invoke_eq, args=("second_different_detail",))
-        t1.start()
-        check(ergo_mod.entered.wait(timeout=2.0), "First coalesced task did not enter")
-        t2.start()
-        time.sleep(0.15)
-        ergo_mod.release.set()
-        t1.join(timeout=3.0)
-        t2.join(timeout=3.0)
-        check(
-            len(results) == 2 and all(r.ok and r.value == _EchoOut(text="bucket:same") for r in results),
-            f"Coalesced equivalence_fn calls failed: {results}",
-        )
-        check(len(ergo_mod.runs) == 1, f"Expected custom equivalence_fn to coalesce into 1 run, got {ergo_mod.runs}")
-        check(any(r.coalesced for r in results), f"Expected coalesced=True on follower outcome: {results}")
-    finally:
-        hot_disp.shutdown(grace_ms=300)
 
 
 def _verify_secret_field_and_presentation_ssot() -> None:

@@ -1,11 +1,11 @@
-# 子模組架構設計規格：`core.execution.runtime`（全系統唯一 Task 派發、對稱單飛合併與隔離執行協調中樞）
+# 子模組架構設計規格：`core.execution.runtime`（全系統唯一 Task 派發與隔離執行協調中樞）
 
 > **所屬功能域**：`Domain 5 — 執行與常駐調度域 (execution/)`
 > **模組路徑**：`core_v2/source/core/core/execution/runtime/`
 > **內部模組職責切分**：`contracts.py`、`coordinator.py`、`gates.py`、`module_slot.py`、`route_index.py`、`services.py`、`turn_session.py`、`step_host.py`、`worker_entry.py`、`worker_pool.py`、`wire.py`、`dispatcher.py`
 > **依賴上限（Allowed Imports）**：`foundation/*`、`filesystem.{fs, vfs, storage, space}`、`metadata.{config, contributes}`、`execution.{rpc, lifecycle, event}`
 > **禁止反向依賴（Forbidden Imports）**：`execution.daemon`、`packaging/*`、`surface/*`
-> **狀態**：`Active Living Spec — Single-Flight Top-Level Coalesce, Global Quiesce Barrier & Symmetric Module Services`
+> **狀態**：`Active Living Spec — Global Quiesce Barrier & Symmetric Module Services`
 
 ## 1. 核心公理與單點封閉使命 (Core Axiom & Single-Point Mission)
 
@@ -14,15 +14,15 @@
 ### 1.1 萬物皆 `Task`、顯式傳播組合與零逆向依賴邊界
 1. **唯一公開執行單元**：全生態系所有可被 CLI、SDK、跨模組調用、事件、定時排程或升級遷移觸發的能力，**100% 實作為 `Task[TIn, TOut]` 並附帶強型別 `TaskMetadata`**。支援磁碟 `.modules/` 與無磁碟 `DispatcherHostOptions.in_memory_modules` 雙軌註冊；即便兩模組共置於同一 `venv_group` 子進程，跨模組呼叫 `ctx.call()` **仍必須經由主控端 `RuntimeDispatcher` 協調**。
 2. **顯式 11 欄位傳播上下文（`CallPropagationContext`）與跨 Tier 服務注入（`ModuleRuntimeServices`）**：將跨單步/跨進程傳遞之呼叫狀態（含 `profile_mem`）收斂為 11 欄位不可變值物件；透過 `DispatcherHostOptions.module_services_factory` 與 `WorkerBootstrapConfig.host_dir` 對稱注入 `ScopedVfs`、`StructuredLogger`（寫入 `.cache/logs/modules/<module>.jsonl` 並關聯 `trace_id`/`span_id`）、`LocaleCatalog`、`ConfigStore`、`ContributesAggregator` 與 `Profiler`。
-3. **頂層單工作區單飛合併（`StepFlight`）與全域 `QUIESCE` 單屏障（`LifecycleReloadGate`）**：
-   - **頂層同工作區 `StepFlight`**：`COALESCE` 僅於非事件鏈之頂層同工作區熱呼叫啟用對稱單飛合併；任何冷回合、巢狀呼叫與事件鏈呼叫自動停用單飛合併，改採不可被搶佔之獨佔序列排隊執行（惟同 `resource_key` 重入仍嚴格限於父子皆顯式宣告 `SERIALIZE -> SERIALIZE`，涉及 `COALESCE` 或 `PREEMPT` 之同鍵重入一律拋出 `ILLEGAL_LOCK_REENTRANCY`）。
+3. **三模式並發協調（`PARALLEL`/`SERIALIZE`/`PREEMPT`）與全域 `QUIESCE` 單屏障（`LifecycleReloadGate`）**：
+   - **同鍵協調與同進程重入**：`ResourceCoordinator` 以單檔 `FileLock` 與桶佇列統籌 `PARALLEL`、`SERIALIZE`（含同進程 `SERIALIZE -> SERIALIZE` 記憶體呼叫棧重入）與 `PREEMPT`（前景優先搶佔；涉及 `PREEMPT` 之同鍵重入一律拋出 `ILLEGAL_LOCK_REENTRANCY`）。
    - **全域單一 `QUIESCE` 屏障**：`LifecycleReloadGate` 以全域 `quiesce_epoch` 與單一租約門檻統一控管停止/重載與租約續期／逾時自癒恢復。
 4. **純淨 `sys.meta_path` 隔離套件、`yscb.<mod>.sdk` 公開純契約通道與零樣板模組載入（`module_slot.py`）**：透過標準 `sys.meta_path` `_ScopedModuleFinder` 與模組局部 `__builtins__["__import__"]` 轉發（零全域 `builtins`/`importlib`/`_frozen_importlib`/`threading` Monkey-Patching、零 `sys._getframe` 掃描），零全域 `sys.path` / `sys.modules` 頂層污染；跨模組契約共享統一透過虛擬命名空間 `yscb.<mod_pkg>.sdk`（`-` 正規化為 `_`，支援 `sdk.py` 與 `sdk/__init__.py`）以內部唯一前綴隔離載入（絕不修改宿主 `sys.modules["yscb"]`、單檔 `sdk.py` 透過 `if not is_sdk:` 隔離模組私有 sibling），強制直接依賴 DAG 門禁（`ModuleDescriptor.direct_dependencies`）、循環阻斷與反向依賴 DAG 熱重載連動（`ProtectedModuleLoader.register_sdk_catalog` / `invalidate_module_sdk`）；`ProtectedModuleLoader.load_module_artifact` 優先呼叫 `create_module()`，若缺席則自動偵測入口檔自身定義之唯一具象非抽象模組子類（排除 `ABC` 與 `Protocol`）。跨模組純契約與控制面匯入紀律由靜態 AST 檢查（Wave 1.3 `dev check 2.0`）承接。
 5. **一等空間門面、受管子行程與強型別系統事件（`contracts.py`）**：`TaskContext` 提供 `module_id`、`spaces: SpaceClient`（透明路由至 `core.space.*`）、`resolve_uri`、`run_process`（復用 `ManagedProcessTree(capture_output=True)` 與隔離環境、保留 `TASK_PREEMPTED` 搶佔語意）及重載統一之 `call(TaskRef | TaskId | str, ...)`，並統一承載 `Empty`、3 組事件 Payload 與 6 組強型別系統 `EventMetadata`（其中 `MODULE_REMOVING_EVENT` 為 `ORDERED`）。
 6. **與 `execution.daemon` 零逆向耦合**：`runtime` 透過 `execution.rpc` 唯讀探測線上 Daemon，並透過外層注入的 `DaemonSpawner(Protocol)` 按需背景拉起 Daemon，**`runtime` 內部 0 行匯入 `execution.daemon`**。
 7. **消費端擁有之 `ModuleProviderPort` 契約**：`ModuleProviderPort` 及 `ModuleDescriptor` / `TaskRouteSpec` 由 `execution.runtime` 定義並擁有。
 8. **Tier 0 共用直譯器信任邊界（`Honest-but-Buggy`）**：Tier 0 模組於主直譯器內執行，依 `Honest-but-Buggy` 基準透過標準 `sys.meta_path` `_ScopedModuleFinder` 與模組局部 `__builtins__["__import__"]` 實現命名空間隔離與 `yscb.<mod>.sdk` 直接依賴門禁，不於執行期覆寫全域直譯器／執行緒鉤子或掃描堆疊幀；跨模組匯入合規由靜態 AST 檢查（`dev check 2.0`）把關；需硬性進程或依賴隔離之模組應配置獨立 `venv_group` 於 Tier 1 子進程執行。
-9. **跨進程 `SERIALIZE` 單跳 `.pin` 免死鎖重入與 4 階安全分級守門**：同 `resource_key` 之呼叫棧重入與跨進程單跳 `.pin` 重入嚴格限於父子皆顯式宣告 `ConcurrencyMode.SERIALIZE`（涉及 `COALESCE` 或 `PREEMPT` 一律拋出 `ILLEGAL_LOCK_REENTRANCY`）；`SecurityTier.CRITICAL` 與 `SecurityTier.GATED` 強制要求 `approval_scope`，`CRITICAL` 阻斷非頂層前景呼叫，且跨工作區呼叫一律阻斷 `SecurityTier.GATED` 並清空跨倉 `approval_scope`。
+9. **同進程 `SERIALIZE` 重入與 4 階安全分級守門**：同 `resource_key` 之呼叫棧重入嚴格限於同進程父子皆顯式宣告 `ConcurrencyMode.SERIALIZE`（涉及 `PREEMPT` 一律拋出 `ILLEGAL_LOCK_REENTRANCY`）；`SecurityTier.CRITICAL` 與 `SecurityTier.GATED` 強制要求 `approval_scope`，`CRITICAL` 阻斷非頂層前景呼叫，且跨工作區呼叫一律阻斷 `SecurityTier.GATED` 並清空跨倉 `approval_scope`。
 10. **Tier 1 Worker 安全啟動設定傳遞（`--boot-file` + `_YSCB_WORKER_AUTH_TOKEN`）**：主控端 `worker_pool.py` 於通過非 symlink 與工作區邊界驗證之快取目錄內，以 `os.open(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)`（Windows 略過 `O_NOFOLLOW`）獨佔建立 `.wboot_<boot_id>.json` 寫入 `WorkerBootstrapConfig` JSON，並以 `--boot-file=<path>`（`pipe_stdin=False`）啟動 `worker_entry.worker_main()`；單次啟動驗證密鑰僅經 `_YSCB_WORKER_AUTH_TOKEN`（`WORKER_AUTH_ENV_KEY`）環境變數注入並由子進程啟動首步立即移除。子進程透過 `read_nofollow_regular_bytes` 讀取後於 `finally:` 立即刪除啟動檔，主控端亦於外層 `finally:` 無條件 `unlink(missing_ok=True)`，杜絕權杖／組態殘留與檔案描述符洩漏。
 
 ## 2. 核心契約規格 (`contracts.py` & `services.py` 公開快照)
@@ -222,7 +222,6 @@ class SecurityTier(Enum):
 class ConcurrencyMode(Enum):
     PARALLEL = "parallel"
     SERIALIZE = "serialize"
-    COALESCE = "coalesce"
     PREEMPT = "preempt"
 
 
@@ -355,7 +354,6 @@ class TaskOutcome(Generic[TOut_co]):
     error: Optional[ErrorDetail] = None
     event_diagnostics: tuple[ErrorDetail, ...] = ()
     teardown_diagnostics: tuple[ErrorDetail, ...] = ()
-    coalesced: bool = False
     executed_hot: bool = False
     rendered_text: Optional[str] = None
     exit_code: Optional[int] = None
@@ -614,7 +612,6 @@ class DaemonRpcInvokeReply:
     event_diagnostics: tuple[ErrorDetail, ...] = ()
     teardown_diagnostics: tuple[ErrorDetail, ...] = ()
     invoked_tasks: tuple[tuple[HostPath, TaskId], ...] = ()
-    coalesced: bool = False
     profiler_tree: Optional[JsonValue] = None
     rendered_text: Optional[str] = None
     exit_code: Optional[int] = None
@@ -623,11 +620,7 @@ class DaemonRpcInvokeReply:
 @dataclass(frozen=True, slots=True)
 class QuiesceResumeResult:
     started: bool
-    need_handoff: bool
-
-
-class CoordinatorPort(Protocol):
-    def coalesce_participant_count(self, resource_key: str) -> int: ...
+    need_restart: bool
 
 
 class Tier1WorkerPool(Protocol):
@@ -729,8 +722,6 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
     @property
     def reload_gate(self) -> LifecycleReloadGate: ...
     @property
-    def coordinator(self) -> CoordinatorPort: ...
-    @property
     def module_provider(self) -> ModuleProviderPort: ...
     @property
     def active_turn_count(self) -> int: ...
@@ -803,27 +794,12 @@ from typing import Callable, Generic, Mapping, MutableMapping, Optional, Sequenc
 from core.execution.event import CausalLineage, RawEventRecord
 from core.execution.lifecycle import LifoResourceStack, WorkerContainerLifecycle
 
-TVal = TypeVar("TVal")
 TResult = TypeVar("TResult")
 
 
 @dataclass(frozen=True, slots=True)
 class CoordinatedExecution(Generic[TResult]):
-    is_follower: bool
-    caller_slot_id: int
-    outcome: Optional[TResult]
-
-
-@dataclass(frozen=True, slots=True)
-class FlightCallerRegistration:
-    caller_turn_id: str
-    call_tree_id: str
-    caller_stack: tuple[tuple[HostPath, TaskId], ...]
-    step_cancel: CancellationToken
-    turn_cancel: CancellationToken
-    in_event_chain: bool = False
-    deadline: Optional[float] = None
-    turn_deadline: Optional[float] = None
+    outcome: Optional[TResult] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -857,7 +833,6 @@ class LocalModuleSlotRegistry:
     def ensure_module_loaded_and_initialized(self, module_id: ModuleId) -> YscbModule: ...
     def warmup_modules(self, only_modules: Optional[frozenset[ModuleId]] = None) -> Mapping[ModuleId, Callable[[], None]]: ...
     def lookup_task(self, task_id: TaskId, *, require_initialized: bool = True) -> BoundTask: ...
-    def compute_equiv_locally(self, task_id: TaskId, raw_input: JsonObject) -> WorkerEquivReply: ...
     def is_lifecycle_owner_tree(self, tree_id: Optional[str]) -> bool: ...
     def map_batch_locally(self, task_id: TaskId, event_id: EventId, event_payloads: Sequence[JsonObject]) -> WorkerMapBatchReply: ...
     def unload_all_modules(self, *, grace_sec: float = 0.2) -> tuple[ErrorDetail, ...]: ...
@@ -907,19 +882,14 @@ class ProtectedModuleLoader:
 class ResourceAcquireSpec:
     resource_key: Optional[str]
     mode: ConcurrencyMode
-    equiv_key: str
     priority: ExecutionPriority
     turn_id: str
     call_stack: tuple[tuple[HostPath, TaskId], ...]
     cancel_token: CancellationToken
-    turn_cancel_token: Optional[CancellationToken] = None
     timeout_ms: Optional[int] = None
     external_priority_handle: Optional[PriorityHandle] = None
-    allow_step_coalesce: bool = True
     call_tree_id: str = ""
     in_event_chain: bool = False
-    on_progress: Optional[Callable[[JsonObject], None]] = None
-    turn_deadline: Optional[float] = None
 
 
 class ResourceCoordinator:
@@ -929,10 +899,9 @@ class ResourceCoordinator:
     ) -> None: ...
     @property
     def is_daemon_host(self) -> bool: ...
-    def coalesce_participant_count(self, resource_key: str) -> int: ...
     def execute(
         self, spec: ResourceAcquireSpec,
-        leader_fn: Callable[[PriorityHandle, CancellationToken, Optional[StepFlight[TResult]]], TResult],
+        leader_fn: Callable[[PriorityHandle, CancellationToken], TResult],
         *, extract_release_guard: Optional[Callable[[TResult], Optional[threading.Event]]] = None,
     ) -> CoordinatedExecution[TResult]: ...
 
@@ -951,23 +920,6 @@ class StepContextCallbacks:
     on_emit_imm: Callable[[EventId, JsonObject, CausalLineage, bool], None]
     on_invoke_task: Callable[[TaskId, JsonObject, Optional[HostPath], Optional[ClientRoutingPolicy]], TaskOutcome[JsonValue]]
     on_progress: Callable[[JsonObject], None]
-
-
-class StepFlight(Generic[TVal]):
-    def __init__(self, priority_handle: PriorityHandle) -> None: ...
-    def slot_wake_event(self, slot_id: int) -> threading.Event: ...
-    def seal(self) -> None: ...
-    def active_caller_count(self) -> int: ...
-    def effective_deadline(self) -> Optional[float]: ...
-    def effective_post_step_deadline(self) -> Optional[float]: ...
-    def add_caller(self, reg: FlightCallerRegistration, on_progress: Optional[Callable[[JsonObject], None]]) -> tuple[int, Optional[Callable[[], None]]]: ...
-    def detach_post_step(self, slot_id: int) -> None: ...
-    def broadcast_progress(self, payload: JsonObject) -> None: ...
-    def complete(self, *, outcome: Optional[TVal] = None, raised_exc: Optional[BaseException] = None) -> None: ...
-    def run_or_await_post_step(
-        self, slot_id: int, turn_cancel: CancellationToken, timeout_sec: Optional[float],
-        drain_fn: Callable[[CancellationToken, Callable[[], Optional[float]]], object],
-    ) -> object: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -990,13 +942,6 @@ class WorkerBootstrapConfig:
     flight_log_config: Optional[JsonObject] = None
     cache_dir: Optional[HostPath] = None
     sdk_catalog: tuple[ModuleSdkCatalogEntry, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class WorkerEquivReply:
-    ok: bool
-    equiv_key: str = ""
-    error: Optional[ErrorDetail] = None
 
 
 @dataclass(frozen=True, slots=True)

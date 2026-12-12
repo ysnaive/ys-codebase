@@ -175,7 +175,6 @@ def _emit_bootstrap_result(
             },
             "event_diagnostics": [],
             "teardown_diagnostics": [],
-            "coalesced": False,
             "executed_hot": False,
         }
         _write_stream(sys.stdout, _dumps_strict_json(doc))
@@ -1357,7 +1356,7 @@ _ISOLATED_DAEMON_STOP_SNIPPET: Final[str] = (
     "from core.execution.rpc import FrameKind, probe_daemon_endpoint; "
     "from core.foundation import DataclassCodec, HostPath; "
     "r = HostPath(Path(sys.argv[1])); c = HostPath(Path(sys.argv[1]) / '.cache'); "
-    "p = DataclassCodec.encode_object(DaemonStopControl(force=False, core_handoff=False)); "
+    "p = DataclassCodec.encode_object(DaemonStopControl(force=False)); "
     "(query_daemon_control(c, r, FrameKind.CONTROL_STOP, p, timeout_ms=3000) "
     "if probe_daemon_endpoint(c, r) is not None else None)"
 )

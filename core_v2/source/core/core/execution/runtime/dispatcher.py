@@ -25,13 +25,13 @@ from core.execution.lifecycle import (
 from core.execution.rpc import DaemonConnectionConfig, PersistentRpcSession, call_ephemeral_daemon_rpc
 from core.execution.runtime.contracts import (
     CONFIG_CHANGED_EVENT_ID, CORE_MODULE_ID, MODULES_DIRNAME, WATCHER_TASK_ID,
-    CallPropagationContext, CallerSurface, ClientRoutingPolicy, ConcurrencyMode, ConfigViewPort, CoordinatorPort,
+    CallPropagationContext, CallerSurface, ClientRoutingPolicy, ConcurrencyMode, ConfigViewPort,
     DaemonSpawner, DeferredBackgroundEventScheduler, DeferredBackgroundSubscriberBatch, DispatchMode, EnvLeaseAcquireFn, EnvTouchUsedFn, ExecutionPriority, InvokeRequest, ModuleDescriptor,
     ModuleProviderPort, ModuleRuntimeServices, SelfMutationScope, TaskMetadata, TaskOutcome, TaskRouteSpec,
     Tier1WorkerPool, YscbModule, decode_outcome_as, sanitize_caller_env,
 )
 from core.execution.runtime.coordinator import (
-    CoordinatedExecution, PriorityHandle, ResourceAcquireSpec, ResourceCoordinator, SharedCancelGroup, StepFlight,
+    CoordinatedExecution, PriorityHandle, ResourceAcquireSpec, ResourceCoordinator, SharedCancelGroup,
 )
 from core.execution.runtime.gates import (
     ColdInstallerLockManager, ConfigFingerprintTracker, LifecycleReloadGate, QuiesceResumeResult,
@@ -202,7 +202,6 @@ def _failed_step_result(
     err: ErrorDetail,
     task_id: TaskId,
     *,
-    coalesced: bool = False,
     fatal: Optional[bool] = None,
 ) -> StepExecutionResult[JsonValue]:
     """入錯誤與TaskId->補來源判搶佔致命態->回結果"""
@@ -212,7 +211,6 @@ def _failed_step_result(
         error=det,
         preempted=(det.code == ErrorCode.TASK_PREEMPTED),
         fatal_abort_turn=(fatal if fatal is not None else is_fatal_error_code(det.code)),
-        coalesced=coalesced,
     )
 
 
@@ -279,12 +277,8 @@ class DispatcherHostOptions:
         object.__setattr__(self, "in_memory_modules", _validate_in_memory_modules(self.in_memory_modules))
 @dataclass(slots=True)
 class _CoordinatedStepBundle:
-    """協調步驟容器，slots載結果診斷。"""
+    """協調步驟容器，slots載結果與守門。"""
     step_result: StepExecutionResult[JsonValue]
-    flight: Optional[StepFlight[_CoordinatedStepBundle]] = None
-    imm_diagnostics: tuple[ErrorDetail, ...] = ()
-    step_td_diags: tuple[ErrorDetail, ...] = ()
-    invoked_tasks: tuple[tuple[HostPath, TaskId], ...] = ()
     release_guard: Optional[threading.Event] = None
     retry_group_busy: bool = False
 
@@ -490,11 +484,6 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
     def reload_gate(self) -> LifecycleReloadGate:
         """無參->取靜止重載閘->回重載閘"""
         return self._gates
-
-    @property
-    def coordinator(self) -> CoordinatorPort:
-        """無參->取協調器埠->回協調埠"""
-        return self._coordinator
 
     @property
     def module_provider(self) -> ModuleProviderPort:
@@ -750,7 +739,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         out = raw_res.outcome
         return DaemonRpcInvokeReply(
             ok=out.ok, raw_value=out.value, error=out.error, event_diagnostics=out.event_diagnostics,
-            teardown_diagnostics=out.teardown_diagnostics, invoked_tasks=raw_res.invoked_tasks, coalesced=out.coalesced,
+            teardown_diagnostics=out.teardown_diagnostics, invoked_tasks=raw_res.invoked_tasks,
             profiler_tree=DataclassCodec.encode_object(rpc_prof.snapshot()),
             rendered_text=out.rendered_text, exit_code=out.exit_code,
         )
@@ -1523,7 +1512,10 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                         fatal_err = step_res.error
                     elif step_res.ok and step_res.committed_events and not scope.cancel_token.is_cancelled:
                         scope.event_queue.append_committed(step_res.committed_events)
-                        fatal_err = self._turn_engine.drain_turn_scope(scope)
+                        try:
+                            fatal_err = self._turn_engine.drain_turn_scope(scope)
+                        finally:
+                            self._sessions.release_step5_drain_exempt(tid)
                         if fatal_err is not None:
                             primary_res = StepExecutionResult(ok=False, error=fatal_err, fatal_abort_turn=True)
                 td_diags = scope.close_scoped_stack_recorded()
@@ -1666,8 +1658,9 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         return results
 
     def finalize_turn_events(self, turn: TurnScope, *, abort_only: bool = False) -> Optional[ErrorDetail]:
-        """入回合與旗標->履行協定空收尾->回None"""
-        _ = (turn, abort_only)
+        """入回合與旗標->釋放Step5排空豁免->回None"""
+        _ = abort_only
+        self._sessions.release_step5_drain_exempt(turn.turn_id)
         return None
 
     def _prepare_and_map_subscriber(
@@ -1826,7 +1819,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             return WorkerCallbackReply(
                 ok=nested_out.ok, raw_value=nested_out.value, error=nested_out.error,
                 event_diagnostics=nested_out.event_diagnostics, teardown_diagnostics=nested_out.teardown_diagnostics,
-                coalesced=nested_out.coalesced, executed_hot=nested_out.executed_hot, fatal_abort_turn=False,
+                executed_hot=nested_out.executed_hot, fatal_abort_turn=False,
             )
         except YscbError as exc:
             if is_fatal_error_code(exc.detail.code):
@@ -2074,9 +2067,8 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
 
     def _run_locked_leader_step(
         self, env: StepExecutionEnv, prio_handle: PriorityHandle, eff_cancel: CancellationToken,
-        flight: Optional[StepFlight[_CoordinatedStepBundle]],
     ) -> _CoordinatedStepBundle:
-        """入環境與單飛->複驗重載退場直派或單飛->回包"""
+        """入環境與取消->複驗重載退場直派宿主->回包"""
         group_descs = self._routes.collect_group_descriptors(env.desc) if env.desc.venv_python is not None else (env.desc,)
         prop = env.step_req.propagation
         ctree = prop.call_tree_id or env.turn.turn_id
@@ -2085,85 +2077,15 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             self._gates.is_step_blocked_by_reload(parent_req, self._step_host.is_reentrant_retiring)
             or self._gates.current_epoch(env.desc.module_id) != env.reload_epoch
         ):
-            if flight is not None:
-                flight.seal()
-            return _CoordinatedStepBundle(StepExecutionResult(ok=False), flight=flight, retry_group_busy=True)
+            return _CoordinatedStepBundle(StepExecutionResult(ok=False), retry_group_busy=True)
         bypass_rel = self._gates.is_request_reload_exempt(parent_req, self._step_host.is_reentrant_retiring)
         if self._tier1_pool.needs_retiring_drain_for_turn(group_descs, env.turn.turn_id, ctree, bypass_rel):
-            if flight is not None:
-                flight.seal()
-            return _CoordinatedStepBundle(StepExecutionResult(ok=False), flight=flight, retry_group_busy=True)
-        if flight is None:
-            try:
-                res, guard_ev = self._step_host.dispatch_to_host(env, prio_handle, eff_cancel, self._build_tier0_callbacks, forbid_retiring_wait=True)
-            except RetiringGroupBusyError:
-                return _CoordinatedStepBundle(StepExecutionResult(ok=False), retry_group_busy=True)
-            return _CoordinatedStepBundle(step_result=res, release_guard=guard_ev)
-        return self._run_neutral_coalesce_flight(env, prio_handle, eff_cancel, flight)
-
-    def _run_neutral_coalesce_flight(
-        self, env: StepExecutionEnv, prio_handle: PriorityHandle, eff_cancel: CancellationToken,
-        flight: StepFlight[_CoordinatedStepBundle],
-    ) -> _CoordinatedStepBundle:
-        """入環境與單飛->建中立會話跑步驟收事->回包"""
-        flight_tid = flight.flight_id
-        step_exec_cancel, unreg_flight_cancel = CancellationToken.combine(eff_cancel)
-        flight_scope = TurnScope(turn_id=flight_tid, kind=env.turn.kind, cancel_token=step_exec_cancel)
-        hot_ws = frozenset({self._workspace_root}) if self._opts.is_daemon_host else frozenset()
-        cold_ws = frozenset({self._workspace_root}) if not self._opts.is_daemon_host else frozenset()
-        flight_sess = ActiveTurnSession(
-            scope=flight_scope, caller_cancel=step_exec_cancel, prio_handle=prio_handle,
-            root_call_tree_id=flight_tid, primary_task_id=str(env.spec.task_id),
-            hot_workspaces=hot_ws, cold_shared_workspaces=cold_ws,
-        )
-        neutral_prop = CallPropagationContext(
-            turn_id=flight_tid, call_tree_id=flight_tid, call_stack=((env.step_req.workspace_root, env.spec.task_id),),
-            lineage=env.step_req.propagation.lineage, profile_mem=bool(env.step_req.profile_mem or env.step_req.propagation.profile_mem),
-            is_nested_call=False, from_hot_container=self._opts.is_daemon_host, hot_workspaces=hot_ws, cold_shared_workspaces=cold_ws,
-        )
-        exec_env = replace(
-            env, turn=flight_scope, step_req=replace(env.step_req, propagation=neutral_prop), on_progress=flight.broadcast_progress,
-            step_guard=DeadlineGuard(cancel_token=step_exec_cancel, deadline=None), dynamic_deadline_fn=flight.effective_deadline,
-        )
-        step_td: tuple[ErrorDetail, ...] = ()
+            return _CoordinatedStepBundle(StepExecutionResult(ok=False), retry_group_busy=True)
         try:
-            with self._sessions.managed_session(flight_sess):
-                try:
-                    res, guard_ev = self._step_host.dispatch_to_host(exec_env, prio_handle, step_exec_cancel, self._build_tier0_callbacks, forbid_retiring_wait=True)
-                    latched_fl = self._sessions.get_latched_fatal_error(flight_scope)
-                    if latched_fl is not None and not res.fatal_abort_turn:
-                        res = StepExecutionResult(ok=False, error=latched_fl.with_fallback_task(str(env.spec.task_id)), fatal_abort_turn=True)
-                    nested_ev = self._sessions.drain_session_nested_events(flight_sess)
-                    if not res.fatal_abort_turn and nested_ev:
-                        res = replace(res, committed_events=(*nested_ev, *res.committed_events))
-                    inv_tasks = self._sessions.snapshot_session_invoked_tasks(flight_sess)
-                finally:
-                    step_td = flight_scope.scoped_stack.close_all_lifo()
+            res, guard_ev = self._step_host.dispatch_to_host(env, prio_handle, eff_cancel, self._build_tier0_callbacks, forbid_retiring_wait=True)
         except RetiringGroupBusyError:
-            flight.seal()
-            return _CoordinatedStepBundle(StepExecutionResult(ok=False), flight=flight, retry_group_busy=True)
-        finally:
-            unreg_flight_cancel()
-            imm_diags = flight_scope.snapshot_event_diagnostics()
-            flight.seal()
-        return _CoordinatedStepBundle(
-            step_result=res, flight=flight, imm_diagnostics=imm_diags, step_td_diags=step_td, invoked_tasks=inv_tasks, release_guard=guard_ev,
-        )
-
-    def _drain_flight_step5(
-        self, flight_id: str, turn_kind: TurnKind, prio_handle: PriorityHandle,
-        seed_events: tuple[RawEventRecord, ...], drain_cancel: CancellationToken, deadline_fn: Callable[[], Optional[float]],
-    ) -> TurnExecutionReport:
-        """入單飛碼與事件->豁免回合跑後置排空->回報告"""
-        tid = f"{flight_id}_step5"
-        scope = TurnScope(turn_id=tid, kind=turn_kind, cancel_token=drain_cancel)
-        hot_ws = frozenset({self._workspace_root}) if self._opts.is_daemon_host else frozenset()
-        sess = ActiveTurnSession(
-            scope=scope, caller_cancel=drain_cancel, prio_handle=prio_handle,
-            hot_workspaces=hot_ws, turn_deadline_fn=deadline_fn,
-        )
-        with self._gates.register_draining_exempt_turn(tid), self._sessions.managed_session(sess):
-            return self._turn_engine.execute_event_turn(scope, seed_events)
+            return _CoordinatedStepBundle(StepExecutionResult(ok=False), retry_group_busy=True)
+        return _CoordinatedStepBundle(step_result=res, release_guard=guard_ev)
 
     def _recheck_hot_step_before_coord(
         self, env: StepExecutionEnv, ext_prio: PriorityHandle,
@@ -2184,50 +2106,11 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         if not next_env.spec.resource_key or next_env.spec.concurrency_mode == ConcurrencyMode.PARALLEL:
             return (next_env, self._dispatch_parallel_step_safe(next_env, ext_prio, next_env.step_cancel))
         return (next_env, None)
-    def _finalize_coalesce_post_step(
-        self, env: StepExecutionEnv, bundle: _CoordinatedStepBundle, coord: CoordinatedExecution[_CoordinatedStepBundle],
-    ) -> StepExecutionResult[JsonValue]:
-        """入環境與結果包->跑或等後置排空併診斷->回結果"""
-        flight = require_non_none(bundle.flight)
-        try:
-            if bundle.step_result.fatal_abort_turn or not bundle.step_result.committed_events:
-                return replace(bundle.step_result, coalesced=coord.is_follower)
-            sess = self._sessions.get_or_bind_turn_session(env.turn)
-            eff_dl = sess.current_turn_deadline()
-            rem_sec = max(0.0, eff_dl - time.monotonic()) if eff_dl is not None else None
-            seed_events = bundle.step_result.committed_events
-            try:
-                post_raw = flight.run_or_await_post_step(
-                    coord.caller_slot_id, env.turn.cancel_token, rem_sec,
-                    lambda drain_c, dl_fn: self._drain_flight_step5(
-                        flight.flight_id, env.turn.kind, flight.priority_handle, seed_events, drain_c, dl_fn
-                    ),
-                )
-            except (TaskCancelledException, YscbError) as exc:
-                if not bundle.step_result.ok and exc.detail.code in (
-                    ErrorCode.TASK_CANCELLED,
-                    ErrorCode.TASK_PREEMPTED,
-                    ErrorCode.TASK_TIMEOUT,
-                ):
-                    return replace(bundle.step_result, committed_events=(), coalesced=coord.is_follower)
-                return _failed_step_result(exc.detail, env.spec.task_id, coalesced=coord.is_follower, fatal=False)
-            if isinstance(post_raw, TurnExecutionReport):
-                for diag in post_raw.event_diagnostics:
-                    env.turn.record_event_diagnostic(diag)
-                self._sessions.record_step_teardown_diags(env.turn, post_raw.teardown_diagnostics)
-                if post_raw.fatal_event_error is not None:
-                    return _failed_step_result(post_raw.fatal_event_error, env.spec.task_id, coalesced=coord.is_follower, fatal=True)
-            return replace(bundle.step_result, committed_events=(), coalesced=coord.is_follower)
-        finally:
-            flight.detach_post_step(coord.caller_slot_id)
 
     def _coordinate_and_dispatch_step(self, env: StepExecutionEnv, ext_prio: PriorityHandle) -> StepExecutionResult[JsonValue]:
-        """入環境與優先級->退場重試取鎖與排空->回結果"""
+        """入環境與優先級->退場重試取鎖派發->回結果"""
         _ = require_non_none(env.spec.resource_key)
-        prop = env.step_req.propagation
-        allow_coalesce = (env.turn.kind != TurnKind.COLD) and not prop.is_nested_call and not prop.call_stack[:-1] and not prop.in_event_chain
         group_descs: Sequence[ModuleDescriptor] = tuple(self._routes.collect_group_descriptors(env.desc)) if env.desc.venv_python is not None else (env.desc,)
-        equiv_key: Optional[str] = None
         while True:
             try:
                 if self._opts.is_daemon_host:
@@ -2235,17 +2118,15 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                     if early_res is not None:
                         return early_res
                     if next_env is not env:
-                        env, equiv_key = next_env, None
+                        env = next_env
                         group_descs = tuple(self._routes.collect_group_descriptors(env.desc)) if env.desc.venv_python is not None else (env.desc,)
-                coord, equiv_key = self._acquire_single_coord_attempt(env, group_descs, allow_coalesce, equiv_key, ext_prio)
+                coord = self._acquire_single_coord_attempt(env, group_descs, ext_prio)
             except TaskCancelledException as exc:
                 return _failed_step_result(exc.detail, env.spec.task_id, fatal=False)
             except YscbError as exc:
                 return _failed_step_result(exc.detail, env.spec.task_id)
             bundle = require_non_none(coord.outcome)
             if bundle.retry_group_busy:
-                if bundle.flight is not None:
-                    bundle.flight.detach_post_step(coord.caller_slot_id)
                 try:
                     env.step_cancel.raise_if_cancelled()
                     env.current_guard().remaining_ms(None, expired_message="Timed out waiting for retiring worker group.")
@@ -2255,51 +2136,31 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                     return _failed_step_result(exc.detail, env.spec.task_id)
                 env.step_cancel.wait(0.005)
                 continue
-            if bundle.invoked_tasks:
-                self._sessions.record_transitive_invoked_tasks(env.step_req.propagation, bundle.invoked_tasks)
-            for diag in bundle.imm_diagnostics:
-                self._sessions.record_imm_or_turn_diagnostic(env.turn, diag)
-            if bundle.step_td_diags:
-                self._sessions.record_step_teardown_diags(env.turn, bundle.step_td_diags)
-            if bundle.flight is None:
-                return replace(bundle.step_result, coalesced=coord.is_follower)
-            return self._finalize_coalesce_post_step(env, bundle, coord)
+            return bundle.step_result
 
     def _acquire_single_coord_attempt(
-        self, env: StepExecutionEnv, group_descs: Sequence[ModuleDescriptor],
-        allow_coalesce: bool, equiv_key: Optional[str], ext_prio: PriorityHandle,
-    ) -> tuple[CoordinatedExecution[_CoordinatedStepBundle], str]:
-        """入環境與群組->等就緒算鍵交協調器->回元組"""
+        self, env: StepExecutionEnv, group_descs: Sequence[ModuleDescriptor], ext_prio: PriorityHandle,
+    ) -> CoordinatedExecution[_CoordinatedStepBundle]:
+        """入環境與群組->等就緒交協調器->回結果"""
         prop = env.step_req.propagation
         ctree = prop.call_tree_id or env.turn.turn_id
         parent_req = replace(env.step_req, propagation=replace(prop, call_stack=prop.call_stack[:-1]))
         bypass_rel = self._gates.is_request_reload_exempt(parent_req, self._step_host.is_reentrant_retiring)
-        q_pre = self._gates.has_leased_pre_quiesce(env.turn.turn_id, ctree)
-        eff_allow = allow_coalesce and not bypass_rel and not q_pre
         env.step_cancel.raise_if_cancelled()
         cur_guard = env.current_guard()
         self._tier1_pool.await_group_ready_before_lock(
             group_descs, turn_id=env.turn.turn_id, call_tree_id=ctree, bypass_reload=bypass_rel,
             cancel_token=env.step_cancel, timeout_ms=cur_guard.remaining_ms(env.spec.timeout_ms),
         )
-        need_equiv = env.spec.concurrency_mode == ConcurrencyMode.COALESCE and eff_allow
-        eff_eq = equiv_key or (
-            self._step_host.compute_isolated_equiv_key(parent_req, EquivCallContext(env.turn, ctree, False, env.step_cancel, bypass_rel, cur_guard))
-            if need_equiv else f"{env.spec.task_id}:direct"
-        )
-        turn_dl = self._sessions.get_or_bind_turn_session(env.turn).current_turn_deadline()
         acq_spec = ResourceAcquireSpec(
-            resource_key=env.spec.resource_key, mode=env.spec.concurrency_mode, equiv_key=eff_eq,
+            resource_key=env.spec.resource_key, mode=env.spec.concurrency_mode,
             priority=env.step_req.priority, turn_id=env.turn.turn_id, call_stack=prop.call_stack,
-            cancel_token=env.step_cancel, turn_cancel_token=env.turn.cancel_token,
-            timeout_ms=cur_guard.remaining_ms(env.spec.timeout_ms), external_priority_handle=ext_prio,
-            allow_step_coalesce=eff_allow, call_tree_id=ctree, in_event_chain=prop.in_event_chain, on_progress=env.on_progress,
-            turn_deadline=turn_dl,
+            cancel_token=env.step_cancel, timeout_ms=cur_guard.remaining_ms(env.spec.timeout_ms),
+            external_priority_handle=ext_prio, call_tree_id=ctree, in_event_chain=prop.in_event_chain,
         )
-        coord = self._coordinator.execute(
-            acq_spec, lambda ph, tok, fl: self._run_locked_leader_step(env, ph, tok, fl), extract_release_guard=lambda b: b.release_guard,
+        return self._coordinator.execute(
+            acq_spec, lambda ph, tok: self._run_locked_leader_step(env, ph, tok), extract_release_guard=lambda b: b.release_guard,
         )
-        return (coord, eff_eq)
     def _invoke_nested_within_turn(
         self, turn: Optional[TurnScope], spec: _NestedInvokeSpec, cancel_token: CancellationToken,
     ) -> TaskOutcome[JsonValue]:
@@ -2366,7 +2227,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             step_res.error.raise_as_exception()
         if not step_res.fatal_abort_turn and step_res.committed_events:
             self._sessions.record_nested_committed_events(turn, step_res.committed_events)
-        return TaskOutcome(ok=step_res.ok, value=step_res.outcome, error=step_res.error, coalesced=step_res.coalesced, executed_hot=self._opts.is_daemon_host)
+        return TaskOutcome(ok=step_res.ok, value=step_res.outcome, error=step_res.error, executed_hot=self._opts.is_daemon_host)
 
     def _dispatch_immediate_event(self, spec: _ImmediateEventDispatchSpec, turn: TurnScope) -> None:
         """入即時規格與回合->有序逐一跑訂閱者->回None"""

@@ -694,7 +694,7 @@ class SystemKernelPort(Protocol):
     def reload_workspace_metadata(self) -> None:
         ...
 
-    def schedule_post_close_daemon_sync(self, *, quiesced: bool, quiesce_epoch: Optional[int], core_handoff: bool=False) -> None:
+    def schedule_post_close_daemon_sync(self, *, quiesced: bool, quiesce_epoch: Optional[int], core_restart: bool=False) -> None:
         ...
 
     def flush_pending_daemon_sync(self) -> None:
@@ -941,7 +941,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
     def reload_workspace_metadata(self) -> None:
         ...
 
-    def schedule_post_close_daemon_sync(self, *, quiesced: bool, quiesce_epoch: Optional[int], core_handoff: bool=False) -> None:
+    def schedule_post_close_daemon_sync(self, *, quiesced: bool, quiesce_epoch: Optional[int], core_restart: bool=False) -> None:
         ...
 
     def flush_pending_daemon_sync(self) -> None:
@@ -966,7 +966,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
     def invoke_internal_migration(self, module_id: ModuleId, mig_req: MigrationRequest, call_tree_id: Optional[str], *, cancel_token: Optional[CancellationToken]=None) -> None:
         ...
 
-    def build_daemon(self, *, watcher_debounce_sec: float=0.5, self_restart_argv: Optional[Sequence[str]]=None) -> WorkspaceDaemon:
+    def build_daemon(self, *, watcher_debounce_sec: float=0.5) -> WorkspaceDaemon:
         ...
 
     def has_deferred_daemon(self) -> bool:

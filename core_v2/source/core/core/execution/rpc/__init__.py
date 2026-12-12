@@ -5,7 +5,6 @@
 
 from core.execution.rpc.channel import (
     DAEMON_ENDPOINT_FILENAME,
-    DAEMON_HANDOFF_FILENAME,
     DAEMON_SUBDIR,
     MAX_FRAME_BYTES,
     DaemonConnectionConfig,
@@ -20,19 +19,15 @@ from core.execution.rpc.channel import (
     accept_worker_handshake,
     bind_loopback_ephemeral,
     build_daemon_endpoint_dict,
-    build_handoff_lease_dict,
     call_ephemeral_daemon_rpc,
     connect_and_handshake,
     probe_daemon_endpoint,
     query_daemon_control,
-    read_active_handoff_boot_id,
     read_daemon_endpoint_file,
-    wait_for_handoff_daemon_endpoint,
 )
 
 __all__ = (
     "DAEMON_ENDPOINT_FILENAME",
-    "DAEMON_HANDOFF_FILENAME",
     "DAEMON_SUBDIR",
     "MAX_FRAME_BYTES",
     "DaemonConnectionConfig",
@@ -47,12 +42,9 @@ __all__ = (
     "accept_worker_handshake",
     "bind_loopback_ephemeral",
     "build_daemon_endpoint_dict",
-    "build_handoff_lease_dict",
     "call_ephemeral_daemon_rpc",
     "connect_and_handshake",
     "probe_daemon_endpoint",
     "query_daemon_control",
-    "read_active_handoff_boot_id",
     "read_daemon_endpoint_file",
-    "wait_for_handoff_daemon_endpoint",
 )

@@ -428,10 +428,9 @@ class SecurityTier(Enum):
 
 
 class ConcurrencyMode(Enum):
-    """定義平行序列單飛搶佔Enum"""
+    """定義平行序列與搶佔Enum"""
     PARALLEL = "parallel"
     SERIALIZE = "serialize"
-    COALESCE = "coalesce"
     PREEMPT = "preempt"
 
 
@@ -942,14 +941,13 @@ class TaskOutcome(Generic[TOut_co]):
     error: Optional[ErrorDetail] = None
     event_diagnostics: tuple[ErrorDetail, ...] = ()
     teardown_diagnostics: tuple[ErrorDetail, ...] = ()
-    coalesced: bool = False
     executed_hot: bool = False
     rendered_text: Optional[str] = None
     exit_code: Optional[int] = None
 
     def __post_init__(self) -> None:
         """入欄位->驗bool錯誤凍結診斷->過或拋錯"""
-        for flag, label in ((self.ok, "ok"), (self.coalesced, "coalesced"), (self.executed_hot, "executed_hot")):
+        for flag, label in ((self.ok, "ok"), (self.executed_hot, "executed_hot")):
             require_pure_bool(flag, f"TaskOutcome.{label}")
         if self.error is not None and not isinstance(self.error, ErrorDetail):
             raise ValueError("TaskOutcome.error must be ErrorDetail or None.")
@@ -1872,14 +1870,6 @@ class WorkerProcessSnapshot:
         require_pure_bool(self.alive, "WorkerProcessSnapshot.alive")
 
 
-class CoordinatorPort(Protocol):
-    """唯讀觀測協調器單飛人數Protocol"""
-
-    def coalesce_participant_count(self, resource_key: str) -> int:
-        """入resource_key->查單飛人數->回int"""
-        ...
-
-
 class Tier1WorkerPool(Protocol):
     """管理Tier1子行程預熱停止Protocol"""
 
@@ -1919,7 +1909,6 @@ def decode_outcome_as(
             error=outcome.error,
             event_diagnostics=outcome.event_diagnostics,
             teardown_diagnostics=outcome.teardown_diagnostics,
-            coalesced=outcome.coalesced,
             executed_hot=outcome.executed_hot,
         )
     try:
@@ -1930,7 +1919,6 @@ def decode_outcome_as(
             error=None,
             event_diagnostics=outcome.event_diagnostics,
             teardown_diagnostics=outcome.teardown_diagnostics,
-            coalesced=outcome.coalesced,
             executed_hot=outcome.executed_hot,
             rendered_text=outcome.rendered_text,
             exit_code=outcome.exit_code,
@@ -1942,6 +1930,5 @@ def decode_outcome_as(
             error=exc.detail.with_fallback_task(source_task) if source_task else exc.detail,
             event_diagnostics=outcome.event_diagnostics,
             teardown_diagnostics=outcome.teardown_diagnostics,
-            coalesced=outcome.coalesced,
             executed_hot=outcome.executed_hot,
         )

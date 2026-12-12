@@ -41,9 +41,9 @@
 ```
 
 ### 2.2 體系二：熱派發請求生命週期（`TurnEngine`：僅 Steps 2 ～ 5）
-適用於已啟動常駐容器承接單次請求或同工作區頂層 `StepFlight` 單飛排空：
-- **省略 Step 1 與全域 Step 6**：複用常駐底座與預熱模組實例，結束時僅釋放單次 `TurnScope.scoped_stack` 暫態資源；事件觸發型背景 Turn 與頂層單飛 `StepFlight` 衍生鏈共用 `execute_event_turn()` 走同一條 BFS + LIFO 管線。
-- **Turn 級別佇列隔離與頂層 `COALESCE` 衍生收斂**：每個前景 `HOT_FOREGROUND`、背景 `HOT_BACKGROUND` 與頂層同工作區 `StepFlight` 各自擁有獨立 `TurnScope` 與 `DoubleBufferedEventQueue`；多方合併（`COALESCE`）時，衍生鏈於 `StepFlight` 單次排空並將 `event_diagnostics`、`teardown_diagnostics` 與 `fatal_error` 精確傳播予所有存活等待者（巢狀與事件鏈呼叫自動停用單飛合併並改採獨佔序列排隊執行；同 `resource_key` 重入仍嚴格限於顯式 `SERIALIZE -> SERIALIZE`）。
+適用於已啟動常駐容器承接單次請求：
+- **省略 Step 1 與全域 Step 6**：複用常駐底座與預熱模組實例，結束時僅釋放單次 `TurnScope.scoped_stack` 暫態資源；事件觸發型背景 Turn 透過 `execute_event_turn()` 走同一條 BFS + LIFO 管線。
+- **Turn 級別佇列隔離**：每個前景 `HOT_FOREGROUND` 與背景 `HOT_BACKGROUND` 各自擁有獨立 `TurnScope` 與 `DoubleBufferedEventQueue`（同 `resource_key` 重入嚴格限於同進程顯式 `SERIALIZE -> SERIALIZE`）。
 
 ### 2.3 體系三：後台常駐容器生命週期（`WorkerContainerLifecycle`：統一狀態機與預熱故障隔離）
 適用於常駐守護進程（`DaemonRunState = ContainerState` 共用同一狀態列舉）與長駐容器主控：
@@ -141,7 +141,6 @@ class StepExecutionResult(Generic[TOut_co]):
     outcome: Optional[TOut_co] = None
     error: Optional[ErrorDetail] = None
     preempted: bool = False
-    coalesced: bool = False
     fatal_abort_turn: bool = False
     committed_events: tuple[RawEventRecord, ...] = ()
     rendered_text: Optional[str] = None
@@ -253,5 +252,5 @@ class WorkerContainerLifecycle:
 
 1. **冷派發共享部署鎖、組態指紋校驗與 LIFO 異常隔離測試**：驗證外部安裝器持獨佔鎖期間冷啟動安全等待，且單一 `close()` 拋錯記錄 `TEARDOWN_ERROR` 不影響底層句柄釋放與 `0 ResourceWarning`。
 2. **`WARMING` 單模組預熱失敗隔離測試**：模擬單一擴充模組 `on_start` 拋錯，驗證容器正常進入 `READY` 且其餘模組正常服務。
-3. **對稱 `COALESCE` Step 5 崩潰與診斷傳播測試**：模擬共享衍生鏈在事件排空階段發生錯誤或環路，驗證所有存活搭便車等待者精確收到對應診斷或致命錯誤而不誤拿乾淨成功。
+3. **Step 5 事件排空崩潰與致命環路傳播測試**：模擬衍生事件鏈在事件排空階段發生錯誤或環路，驗證非致命診斷與致命 `EventCycleError` 皆正確寫入 `TurnExecutionReport` 並中止殘餘佇列。
 4. **`QUIESCED <-> READY` 完整往返與 `EventCycleError` 立即中止測試**。

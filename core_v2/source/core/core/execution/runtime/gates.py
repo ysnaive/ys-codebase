@@ -1,7 +1,7 @@
-"""實作准入守門、COALESCE上下文隔離、全域QUIESCE/重載屏障與冷安裝鎖管理。
-職責邊界：負責安全與冷熱檢查、LifecycleReloadGate狀態機及安裝鎖重入升級；不管編解碼或Worker池。
-信任等級：傳播上下文與跨進程owner檔屬需校驗輸入（驗授權、呼叫環與存活PID/呼叫樹）；路由規格屬已驗物件。
-並發與鎖順序：閘門守_op_lock->_cond且鎖外回呼；冷鎖守op_lock->reentry_lock並於鎖外收放OS鎖與pin刪除。
+"""實作准入守門、全域QUIESCE/重載屏障與冷安裝鎖管理。
+職責邊界：負責安全與冷熱檢查、LifecycleReloadGate狀態機及同進程安裝鎖重入升級；不管編解碼或Worker池。
+信任等級：傳播上下文屬需校驗輸入（驗授權與呼叫環）；路由規格屬已驗物件。
+並發與鎖順序：閘門守_op_lock->_cond且鎖外回呼；冷鎖守op_lock->reentry_lock並於鎖外收放單檔OS鎖。
 """
 
 from __future__ import annotations
@@ -9,47 +9,41 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import math
-import os
 import threading
 import types
 import time
-from typing import Callable, ClassVar, Iterator, Mapping, Optional, Sequence
+from typing import Callable, ClassVar, Iterator, Optional, Sequence
 from weakref import WeakKeyDictionary
 import weakref
 
-from core.execution.event import CausalLineage
 from core.execution.lifecycle import ColdTurnRunner, StepExecutionResult, TurnEngine, TurnExecutionReport, TurnScope
 from core.execution.runtime.contracts import (
-    LOCKS_SUBDIR, CallPropagationContext, CallerSurface, ClientRoutingPolicy, CORE_MODULE_ID, ConfigViewPort,
-    DispatchMode, ExecutionPriority, INSTALLER_LOCK_STEM, InvokeRequest, ModuleDescriptor, SecurityTier,
-    SelfMutationScope, TaskExposure, TaskRouteSpec, WATCHER_TASK_ID, sanitize_caller_env,
+    INSTALLER_LOCK_FILENAME, LOCKS_SUBDIR, CallPropagationContext, CallerSurface, ClientRoutingPolicy, CORE_MODULE_ID, ConfigViewPort,
+    DispatchMode, ExecutionPriority, InvokeRequest, ModuleDescriptor, SecurityTier,
+    SelfMutationScope, TaskExposure, TaskRouteSpec, WATCHER_TASK_ID,
 )
 from core.execution.runtime.coordinator import ResourceCoordinator
 from core.execution.runtime.services import resolve_active_call_tree_id
 from core.execution.runtime.worker_pool import tier1_group_key_for
-from core.filesystem.fs import (
-    CrossProcessLockPaths, FileLock, acquire_verified_cross_proc_pin, read_live_owner_dict,
-    resolve_contained_subpath, silent_unlink, unlink_owner_under_pin, write_cross_proc_owner_json,
-)
-from core.foundation.codec import DataclassCodec
+from core.filesystem.fs import FileLock, resolve_contained_subpath
 from core.foundation.errors import CallCycleError, ErrorCode, ErrorDetail, TaskCancelledException, YscbError, safe_exception_summary
 from core.foundation.observability import CancellationToken, MAX_SAFE_WAIT_SEC, clamp_positive_sec, ms_to_safe_sec, safe_real_to_float
 from core.foundation.primitives import (
-    HostPath, JsonObject, JsonValue, ModuleId, TaskId, decrement_ref_count, invoke_observer_safely,
+    HostPath, JsonValue, ModuleId, TaskId, decrement_ref_count, invoke_observer_safely,
     require_non_none, require_pure_int,
 )
 
 
 @dataclass(frozen=True, slots=True)
 class QuiesceResumeResult:
-    """封裝靜止恢復啟動與交棒frozen結果"""
+    """封裝靜止恢復啟動與重啟需求frozen結果"""
 
     started: bool
-    need_handoff: bool
+    need_restart: bool
 
     def __post_init__(self) -> None:
         """入兩旗標->驗皆為bool->過或拋錯"""
-        for flag, label in ((self.started, "started"), (self.need_handoff, "need_handoff")):
+        for flag, label in ((self.started, "started"), (self.need_restart, "need_restart")):
             if not isinstance(flag, bool):
                 raise ValueError(f"QuiesceResumeResult.{label} must be a bool.")
 
@@ -68,21 +62,18 @@ def normalize_drain_deadline(drain_deadline: Optional[float]) -> Optional[float]
 
 @dataclass(slots=True)
 class _ColdLockLease:
-    """以op_lock護冷鎖計數與pin之租約"""
+    """以op_lock護同進程冷鎖計數之租約"""
 
     lock: Optional[FileLock]
-    pin_lock: Optional[FileLock] = None
     shared_refs: int = 0
     excl_refs: int = 0
-    cross_proc_excl: bool = False
     os_exclusive: bool = False
-    has_owner_file: bool = False
     op_lock: threading.RLock = field(default_factory=threading.RLock)
 
     @property
     def is_exclusive(self) -> bool:
-        """入self->驗獨佔計數或pin->回bool"""
-        return self.excl_refs > 0 or self.cross_proc_excl
+        """入self->驗獨佔計數->回bool"""
+        return self.excl_refs > 0
 
     def dec_counts(self, was_excl: bool) -> tuple[int, bool]:
         """入was_excl->減計數判降鎖->回(int,bool)"""
@@ -93,7 +84,6 @@ class _ColdLockLease:
         need_down = self.os_exclusive and self.excl_refs == 0 and self.shared_refs > 0
         if need_down:
             self.os_exclusive = False
-            self.has_owner_file = False
         return (self.shared_refs, need_down)
 
 
@@ -104,31 +94,6 @@ class SharedWorkspaceState:
     coordinators: weakref.WeakValueDictionary[str, ResourceCoordinator] = field(default_factory=weakref.WeakValueDictionary)
     installer_leases: dict[tuple[str, str], _ColdLockLease] = field(default_factory=dict)
     guard: threading.RLock = field(default_factory=threading.RLock)
-
-
-def compute_coalesce_context_suffix(
-    caller_cwd: HostPath,
-    caller_env: Mapping[str, str],
-    approval_scope: frozenset[TaskId],
-    allow_conditional: bool,
-    include_presentation: bool = False,
-    lineage: CausalLineage = CausalLineage(),
-    profile_mem: bool = False,
-) -> str:
-    """入cwd、env與授權血緣->雜湊24碼->回str"""
-    env_pairs = tuple(sorted(sanitize_caller_env(caller_env).items()))
-    approvals = tuple(sorted(str(t) for t in approval_scope))
-    lin_hops = sorted([sc, eid.value] for sc, eid in lineage.scoped_hops()) if lineage.chain else []
-    digest_doc: JsonObject = {
-        "cwd": caller_cwd.comparison_key,
-        "env": [[k, v] for k, v in env_pairs],
-        "apr": list(approvals),
-        "cond": allow_conditional,
-        "pres": bool(include_presentation),
-        "pmem": bool(profile_mem),
-        "lin": lin_hops,
-    }
-    return DataclassCodec.canonical_hash(digest_doc)[:24]
 
 
 def expand_colocated_tier1_siblings(target_mods: frozenset[ModuleId], all_descs: Sequence[ModuleDescriptor]) -> frozenset[ModuleId]:
@@ -255,7 +220,7 @@ class _GlobalQuiesceState:
     deferred_resume: bool = False
     resuming: bool = False
     last_resumed_epoch: int = -1
-    last_resume_handoff: bool = False
+    last_resume_restart: bool = False
     pre_quiesce_ids: set[str] = field(default_factory=set)
 
 
@@ -618,7 +583,7 @@ class LifecycleReloadGate:
         return scheduled
 
     def run_global_resume_guarded(self, expected_epoch: Optional[int], body_fn: Callable[[], bool]) -> QuiesceResumeResult:
-        """入epoch與body_fn->單飛恢復記交棒->回結果"""
+        """入epoch與body_fn->單飛恢復記重啟需求->回結果"""
         if expected_epoch is not None:
             require_pure_int(expected_epoch, "expected_epoch", min_val=0)
         with self._cond:
@@ -629,32 +594,32 @@ class LifecycleReloadGate:
                 same_done = self._q.last_resumed_epoch == wait_ep
                 return QuiesceResumeResult(
                     started=same_done,
-                    need_handoff=self._q.last_resume_handoff if same_done else False,
+                    need_restart=self._q.last_resume_restart if same_done else False,
                 )
             target_ep = expected_epoch if expected_epoch is not None else self._q.epoch
             if self._q.epoch != target_ep:
-                return QuiesceResumeResult(started=False, need_handoff=False)
+                return QuiesceResumeResult(started=False, need_restart=False)
             if not self._q.quiesced:
                 if expected_epoch is not None and self._q.last_resumed_epoch == expected_epoch:
-                    return QuiesceResumeResult(started=False, need_handoff=self._q.last_resume_handoff)
-                return QuiesceResumeResult(started=False, need_handoff=False)
+                    return QuiesceResumeResult(started=False, need_restart=self._q.last_resume_restart)
+                return QuiesceResumeResult(started=False, need_restart=False)
             self._q.resuming = True
             self._cond.notify_all()
         self._fire_gate_change()
         completed = False
-        need_handoff = False
+        need_restart = False
         try:
-            need_handoff = bool(body_fn())
+            need_restart = bool(body_fn())
             completed = True
         finally:
             with self._cond:
                 if completed:
                     self._q.last_resumed_epoch = target_ep
-                    self._q.last_resume_handoff = need_handoff
+                    self._q.last_resume_restart = need_restart
                 self._q.resuming = False
                 self._cond.notify_all()
             self._fire_gate_change()
-        return QuiesceResumeResult(started=True, need_handoff=need_handoff)
+        return QuiesceResumeResult(started=True, need_restart=need_restart)
 
     @contextmanager
     def resume_reload_scope(self) -> Iterator[None]:
@@ -813,15 +778,6 @@ class LifecycleReloadGate:
                     self._cond.wait(timeout=0.02 if deadline is None else min(0.02, max(0.001, deadline - time.monotonic())))
         finally:
             unreg()
-def _is_same_tree_installer_owner(owner_path: HostPath, call_tree_id: str) -> bool:
-    """入owner檔路徑與call_tree_id -> 讀取存活鎖主JSON核對是否屬同一呼叫樹跨進程重入 -> 回bool。"""
-    if not call_tree_id:
-        return False
-    doc = read_live_owner_dict(owner_path)
-    raw_tree = doc.get("call_tree_id") if doc is not None else None
-    return type(raw_tree) is str and bool(raw_tree) and raw_tree == call_tree_id
-
-
 def _abort_cold_turn_scope(turn_scope: TurnScope, detail: ErrorDetail, *, fatal_abort: bool = False) -> TurnExecutionReport:
     """入TurnScope、錯誤詳情與致命旗標 -> LIFO關閉回合資源棧並封裝失敗TurnExecutionReport -> 回報告實例。"""
     td_errs = turn_scope.close_scoped_stack_recorded()
@@ -850,33 +806,28 @@ class ColdInstallerLockManager:
         self.reentry_lock: threading.RLock = threading.RLock()
         self.leases: dict[tuple[str, str], _ColdLockLease] = {}
 
-    def _installer_paths(self) -> CrossProcessLockPaths:
-        """入self -> 解析快取locks子目錄下installer鎖、pin與owner三檔路徑 -> 回CrossProcessLockPaths。"""
-        return CrossProcessLockPaths.for_stem(resolve_contained_subpath(self._cache_dir, LOCKS_SUBDIR), INSTALLER_LOCK_STEM)
+    def _installer_lock_file(self) -> FileLock:
+        """入self -> 解析快取locks子目錄下installer.lock單檔鎖 -> 回FileLock。"""
+        return FileLock(resolve_contained_subpath(self._cache_dir, LOCKS_SUBDIR, INSTALLER_LOCK_FILENAME), allow_transitions=True)
 
     def _lock_scope_key(self, scope_id: str) -> tuple[str, str]:
         """入scope_id -> 組合呼叫樹或回合ID與快取目錄比較鍵（無I/O） -> 回(str, str)租約查找鍵。"""
         return (scope_id, self._cache_dir.comparison_key)
 
     def _downgrade_lease_os_lock(self, lock_key: tuple[str, str], lease: _ColdLockLease, rem_shared: int) -> None:
-        """入租約鍵、租約與剩餘共享數 -> 持pin鎖安全刪除owner檔並將OS獨占鎖降級回共享鎖 -> 回None。"""
+        """入租約鍵、租約與剩餘共享數 -> 將OS獨占鎖降級回共享鎖 -> 回None。"""
         lk_ref = require_non_none(lease.lock)
-
-        def _do_downgrade() -> None:
-            if rem_shared <= 0 or not lk_ref.is_acquired:
-                return
-            try:
-                lk_ref.downgrade_to_shared()
-            except BaseException:
-                self._evict_broken_lease(lock_key, lease)
-                raise
-
-        paths = self._installer_paths()
-        unlink_owner_under_pin(paths.owner_path, paths.pin_path, _do_downgrade)
+        if rem_shared <= 0 or not lk_ref.is_acquired:
+            return
+        try:
+            lk_ref.downgrade_to_shared()
+        except BaseException:
+            self._evict_broken_lease(lock_key, lease)
+            raise
 
     def _release_lease_slot(self, lock_key: tuple[str, str], lease: _ColdLockLease, *, was_excl: bool) -> None:
         # Why: 冷安裝鎖升降級依序持 lease.op_lock -> reentry_lock，OS 鎖操作移至 reentry_lock 外防互鎖。
-        """入租約鍵、租約與獨占旗標 -> 依計數執行OS鎖降級或釋放底層FileLock與pin鎖 -> 回None。"""
+        """入租約鍵、租約與獨占旗標 -> 依計數執行OS鎖降級或釋放底層FileLock -> 回None。"""
         with lease.op_lock:
             with self.reentry_lock:
                 rem_shared, need_downgrade = lease.dec_counts(was_excl)
@@ -884,20 +835,11 @@ class ColdInstallerLockManager:
                 self._downgrade_lease_os_lock(lock_key, lease, rem_shared)
             with self.reentry_lock:
                 idle_lock: Optional[FileLock] = None
-                idle_pin: Optional[FileLock] = None
-                unlink_ow = False
                 if lease.excl_refs <= 0 and lease.shared_refs <= 0:
                     if self.leases.get(lock_key) is lease:
                         self.leases.pop(lock_key, None)
-                    idle_lock, idle_pin, unlink_ow = lease.lock, lease.pin_lock, lease.has_owner_file
-                    lease.pin_lock = None
-                    lease.has_owner_file = False
-        if idle_pin is not None:
-            idle_pin.release()
-        if unlink_ow:
-            paths = self._installer_paths()
-            unlink_owner_under_pin(paths.owner_path, paths.pin_path, lambda: idle_lock.release() if idle_lock is not None else None)
-        elif idle_lock is not None:
+                    idle_lock = lease.lock
+        if idle_lock is not None:
             idle_lock.release()
 
     def bind_shared(self, shared_ws: SharedWorkspaceState, own_coordinator: ResourceCoordinator) -> ResourceCoordinator:
@@ -916,7 +858,7 @@ class ColdInstallerLockManager:
         """入TurnScope與回呼fn -> 取installer共享鎖執行啟動鉤子與fn並確保釋鎖 -> 回TurnExecutionReport。"""
         lock_key = self._lock_scope_key(turn_scope.turn_id)
         try:
-            lock = self._installer_paths().lock_file
+            lock = self._installer_lock_file()
             lock.acquire(shared=True, blocking=True, timeout_sec=30.0, cancel_token=turn_scope.cancel_token)
         except (TaskCancelledException, YscbError) as exc:
             return _abort_cold_turn_scope(turn_scope, exc.detail.with_fallback_task(str(WATCHER_TASK_ID)))
@@ -960,21 +902,8 @@ class ColdInstallerLockManager:
             in_mem_held = bool(call_tree_id) and (lock_key in self.leases)
         if in_mem_held:
             return self._invoke_bootstrap_safely()
-        paths = self._installer_paths()
+        lock = self._installer_lock_file()
         try:
-            pin_lk = (
-                acquire_verified_cross_proc_pin(
-                    paths.owner_path, paths.pin_path, lambda ow: _is_same_tree_installer_owner(ow, call_tree_id),
-                    timeout_sec=_rem_lock_sec(deadline, 10.0, paths.pin_path), cancel_token=token,
-                )
-                if call_tree_id else None
-            )
-            if pin_lk is not None:
-                try:
-                    return self._invoke_bootstrap_safely()
-                finally:
-                    pin_lk.release()
-            lock = paths.lock_file
             lock.acquire(shared=True, blocking=True, timeout_sec=_rem_lock_sec(deadline, 10.0, lock.lock_path), cancel_token=token)
         except (TaskCancelledException, YscbError) as exc:
             return exc.detail
@@ -986,7 +915,7 @@ class ColdInstallerLockManager:
     def run_cold_turn(
         self, tagged_req: InvokeRequest, spec: TaskRouteSpec, turn_scope: TurnScope, *, deadline: Optional[float] = None,
     ) -> TurnExecutionReport:
-        """入請求、TaskRouteSpec與TurnScope -> 協調同進程/跨進程重入或新取installer鎖執行冷回合 -> 回TurnExecutionReport。"""
+        """入請求、TaskRouteSpec與TurnScope -> 協調同進程重入或新取installer單檔鎖執行冷回合 -> 回TurnExecutionReport。"""
         prop, need_excl = tagged_req.propagation, spec.mutation_scope != SelfMutationScope.NONE
         eff_ctree = prop.call_tree_id or turn_scope.turn_id
         in_cold_shared = self._workspace_root in prop.cold_shared_workspaces
@@ -1000,24 +929,14 @@ class ColdInstallerLockManager:
                 return self._cold_runner.execute_leased_turn(next_req, scope=turn_scope, fallback_task=str(next_req.task_id))
             finally:
                 self._release_lease_slot(lock_key, reentered, was_excl=need_excl)
-        host_token, lock, pin_lk = turn_scope.cancel_token, None, None
+        host_token, lock = turn_scope.cancel_token, None
         try:
             try:
-                paths = self._installer_paths()
-                if paths.lock_file.acquire(shared=not need_excl, blocking=False):
-                    lock = paths.lock_file
-                else:
-                    pin_lk = acquire_verified_cross_proc_pin(
-                        paths.owner_path, paths.pin_path, lambda ow: _is_same_tree_installer_owner(ow, eff_ctree),
-                        timeout_sec=_rem_lock_sec(deadline, 10.0, paths.pin_path), cancel_token=host_token,
-                    )
-                    if pin_lk is None:
-                        paths.lock_file.acquire(shared=not need_excl, blocking=True, timeout_sec=_rem_lock_sec(deadline, 30.0, paths.lock_file.lock_path), cancel_token=host_token)
-                        lock = paths.lock_file
+                lock_file = self._installer_lock_file()
+                lock_file.acquire(shared=not need_excl, blocking=True, timeout_sec=_rem_lock_sec(deadline, 30.0, lock_file.lock_path), cancel_token=host_token)
+                lock = lock_file
             except (TaskCancelledException, YscbError) as exc:
                 return _abort_cold_turn_scope(turn_scope, exc.detail.with_fallback_task(str(next_req.task_id)))
-            if pin_lk is not None:
-                return self._run_pinned_cross_proc_cold(next_req, lock_key, pin_lk, turn_scope)
         except BaseException:
             if lock is not None:
                 lock.release()
@@ -1026,7 +945,7 @@ class ColdInstallerLockManager:
         lock = require_non_none(lock)
         cand = _ColdLockLease(lock=lock, shared_refs=0 if need_excl else 1, excl_refs=1 if need_excl else 0, os_exclusive=need_excl)
         try:
-            lease, joined = self._install_or_join_cold_lease(lock_key, cand, eff_ctree, as_excl=need_excl)
+            lease, joined = self._install_or_join_cold_lease(lock_key, cand, as_excl=need_excl)
         except YscbError as exc:
             lock.release()
             return _abort_cold_turn_scope(turn_scope, exc.detail.with_fallback_task(str(next_req.task_id)), fatal_abort=True)
@@ -1061,27 +980,16 @@ class ColdInstallerLockManager:
         return (None, None)
 
     def _install_or_join_cold_lease(
-        self, lock_key: tuple[str, str], new_lease: _ColdLockLease, eff_ctree: str, *, as_excl: bool,
+        self, lock_key: tuple[str, str], new_lease: _ColdLockLease, *, as_excl: bool,
     ) -> tuple[_ColdLockLease, bool]:
-        """入租約鍵、新租約與獨占旗標 -> 併發同樹競爭時合流既有租約並釋放多餘新鎖 -> 回(有效租約, 是否已寫owner)。"""
+        """入租約鍵、新租約與獨占旗標 -> 併發同樹競爭時合流既有租約並釋放多餘新鎖 -> 回(有效租約, 是否已合流)。"""
         while True:
             with new_lease.op_lock:
                 with self.reentry_lock:
                     cur = self.leases.get(lock_key)
                     if cur is None:
                         self.leases[lock_key] = new_lease
-                        cur = None
-                if cur is None:
-                    if as_excl and not new_lease.cross_proc_excl:
-                        owner_p = self._installer_paths().owner_path
-                        try:
-                            write_cross_proc_owner_json(owner_p, {"pid": os.getpid(), "call_tree_id": eff_ctree})
-                            new_lease.has_owner_file = True
-                        except BaseException:
-                            silent_unlink(owner_p)
-                            self._evict_broken_lease(lock_key, new_lease)
-                            raise
-                    return (new_lease, False)
+                        return (new_lease, False)
             with cur.op_lock, self.reentry_lock:
                 if self.leases.get(lock_key) is not cur:
                     continue
@@ -1092,26 +1000,6 @@ class ColdInstallerLockManager:
                     cur.excl_refs += 1
                     return (cur, True)
                 raise YscbError(ErrorCode.ILLEGAL_LOCK_REENTRANCY, "Cannot upgrade shared cold installer.lock lease without explicit upgrade path.")
-    def _run_pinned_cross_proc_cold(
-        self, next_req: InvokeRequest, lock_key: tuple[str, str], pin_lk: FileLock, turn_scope: TurnScope,
-    ) -> TurnExecutionReport:
-        """入請求、租約鍵、pin鎖與TurnScope -> 跨進程借用存活父鎖執行冷回合並於結束釋放pin鎖 -> 回TurnExecutionReport。"""
-        cand = _ColdLockLease(lock=None, pin_lock=pin_lk, excl_refs=1, cross_proc_excl=True)
-        try:
-            lease, joined = self._install_or_join_cold_lease(lock_key, cand, "", as_excl=True)
-        except YscbError as exc:
-            pin_lk.release()
-            return _abort_cold_turn_scope(turn_scope, exc.detail.with_fallback_task(str(next_req.task_id)), fatal_abort=True)
-        except BaseException:
-            pin_lk.release()
-            turn_scope.close_scoped_stack_recorded()
-            raise
-        if joined:
-            pin_lk.release()
-        try:
-            return self._cold_runner.execute_leased_turn(next_req, scope=turn_scope, fallback_task=str(next_req.task_id))
-        finally:
-            self._release_lease_slot(lock_key, lease, was_excl=True)
 
     def _evict_broken_lease(self, lock_key: tuple[str, str], lease: _ColdLockLease) -> None:
         """入租約鍵與受損租約 -> 持reentry_lock移除升降級失敗之失步租約 -> 回None。"""
@@ -1120,11 +1008,11 @@ class ColdInstallerLockManager:
                 self.leases.pop(lock_key, None)
 
     def _upgrade_lease_os_lock(
-        self, lock_key: tuple[str, str], lease: _ColdLockLease, eff_ctree: str,
+        self, lock_key: tuple[str, str], lease: _ColdLockLease,
         task_id: TaskId, cancel_token: CancellationToken, deadline: Optional[float],
     ) -> Optional[StepExecutionResult[JsonValue]]:
-        """入租約鍵、租約與TaskId -> 將共享installer鎖升級為獨占並寫入owner檔，失敗回滾 -> 成功回None，失敗回錯誤結果。"""
-        lk_ref, paths = require_non_none(lease.lock), self._installer_paths()
+        """入租約鍵、租約與TaskId -> 將共享installer鎖升級為獨占 -> 成功回None，失敗回錯誤結果。"""
+        lk_ref = require_non_none(lease.lock)
         try:
             lk_ref.upgrade_to_exclusive(timeout_sec=_rem_lock_sec(deadline, 10.0, lk_ref.lock_path), cancel_token=cancel_token)
             lease.os_exclusive = True
@@ -1137,39 +1025,10 @@ class ColdInstallerLockManager:
             if not lk_ref.is_acquired:
                 self._evict_broken_lease(lock_key, lease)
             raise
-        try:
-            write_cross_proc_owner_json(paths.owner_path, {"pid": os.getpid(), "call_tree_id": eff_ctree})
-        except YscbError as exc:
-            self._rollback_failed_lease_upgrade(lock_key, lease, paths.owner_path, try_downgrade=True)
-            return StepExecutionResult(ok=False, error=exc.detail.with_fallback_task(str(task_id)), fatal_abort_turn=not lk_ref.is_acquired)
-        except Exception:
-            self._rollback_failed_lease_upgrade(lock_key, lease, paths.owner_path, try_downgrade=True)
-            raise
-        except BaseException:
-            self._rollback_failed_lease_upgrade(lock_key, lease, paths.owner_path, try_downgrade=False)
-            raise
-        lease.has_owner_file = True
         return None
 
-    def _rollback_failed_lease_upgrade(self, lock_key: tuple[str, str], lease: _ColdLockLease, owner_path: HostPath, *, try_downgrade: bool) -> None:
-        """入租約鍵、租約與owner路徑 -> 清理owner檔並嘗試降回共享鎖，無法恢復則釋鎖逐出租約 -> 回None。"""
-        lease.os_exclusive = False
-        silent_unlink(owner_path)
-        lk = require_non_none(lease.lock)
-        if not try_downgrade:
-            lk.release()
-            self._evict_broken_lease(lock_key, lease)
-            return
-        try:
-            lk.downgrade_to_shared(timeout_sec=2.0)
-        except BaseException as sub_exc:
-            lk.release()
-            self._evict_broken_lease(lock_key, lease)
-            if not isinstance(sub_exc, Exception):
-                raise
-
     def _enter_upgraded_lease(
-        self, lock_key: tuple[str, str], lease: _ColdLockLease, eff_ctree: str,
+        self, lock_key: tuple[str, str], lease: _ColdLockLease,
         task_id: TaskId, cancel_token: CancellationToken, deadline: Optional[float],
     ) -> tuple[bool, Optional[StepExecutionResult[JsonValue]]]:
         """入租約鍵、租約與TaskId -> 計數重入既有獨占態或觸發OS鎖升級 -> 回(是否取得, 失敗StepExecutionResult)。"""
@@ -1178,7 +1037,7 @@ class ColdInstallerLockManager:
                 if self.leases.get(lock_key) is not lease or lease.lock is None or not lease.lock.is_acquired:
                     return (False, None)
             if not lease.os_exclusive:
-                up_err = self._upgrade_lease_os_lock(lock_key, lease, eff_ctree, task_id, cancel_token, deadline)
+                up_err = self._upgrade_lease_os_lock(lock_key, lease, task_id, cancel_token, deadline)
                 if up_err is not None:
                     return (True, up_err)
             with self.reentry_lock:
@@ -1191,20 +1050,12 @@ class ColdInstallerLockManager:
         self, eff_ctree: str, task_id: TaskId, cancel_token: CancellationToken,
         step_fn: Callable[[], StepExecutionResult[JsonValue]], *, deadline: Optional[float] = None,
     ) -> StepExecutionResult[JsonValue]:
-        """入call_tree_id、TaskId與step_fn -> 將同樹共享冷鎖臨時升級為獨占執行模組自變更後降級還原 -> 回StepExecutionResult。"""
+        """入call_tree_id、TaskId與step_fn -> 將同樹同進程共享冷鎖臨時升級為獨占執行模組自變更後降級還原 -> 回StepExecutionResult。"""
         lock_key = self._lock_scope_key(eff_ctree)
         with self.reentry_lock:
             lease = self.leases.get(lock_key)
-        if lease is not None and (lease.cross_proc_excl or lease.lock is None):
-            with lease.op_lock, self.reentry_lock:
-                if self.leases.get(lock_key) is lease:
-                    lease.excl_refs += 1
-                    try:
-                        return step_fn()
-                    finally:
-                        self._release_lease_slot(lock_key, lease, was_excl=True)
         if lease is not None:
-            claimed, up_err = self._enter_upgraded_lease(lock_key, lease, eff_ctree, task_id, cancel_token, deadline)
+            claimed, up_err = self._enter_upgraded_lease(lock_key, lease, task_id, cancel_token, deadline)
             if up_err is not None:
                 return up_err
             if claimed:
@@ -1212,19 +1063,6 @@ class ColdInstallerLockManager:
                     return step_fn()
                 finally:
                     self._release_lease_slot(lock_key, lease, was_excl=True)
-        try:
-            paths = self._installer_paths()
-            pin_lk = acquire_verified_cross_proc_pin(
-                paths.owner_path, paths.pin_path, lambda ow: _is_same_tree_installer_owner(ow, eff_ctree),
-                timeout_sec=_rem_lock_sec(deadline, 10.0, paths.pin_path), cancel_token=cancel_token,
-            )
-        except (TaskCancelledException, YscbError) as exc:
-            return StepExecutionResult(ok=False, error=exc.detail.with_fallback_task(str(task_id)))
-        if pin_lk is not None:
-            try:
-                return step_fn()
-            finally:
-                pin_lk.release()
         err = ErrorDetail(ErrorCode.ILLEGAL_LOCK_REENTRANCY, f"Cannot upgrade shared installer.lock across processes in '{task_id}'.", source_task=str(task_id))
         return StepExecutionResult(ok=False, error=err, fatal_abort_turn=True)
 

@@ -40,12 +40,12 @@
 | **`CONTROL_REQUEST` / `CONTROL_QUIESCE` / `RESUME` / `STATUS` / `RELOAD` / `STOP` / `ACK`** | `0` | 雙向控制流 | 管理控制幀（全域讓位釋鎖 `CONTROL_QUIESCE`、恢復 `CONTROL_RESUME`、狀態查詢 `CONTROL_STATUS`、熱重載 `CONTROL_RELOAD`、停機 `CONTROL_STOP`；`CONTROL_REQUEST` 僅供 `Daemon <-> Worker` 內部優先級抬升與初始化通知，外部 Daemon 控制面已退役拒收）及確認幀 `CONTROL_ACK`（透過 `meta.req_id` 配對）。 |
 | **`PING` / `PONG`** | `0` | 雙向控制流 | 連線健康度探針與長任務心跳（`MultiplexedChannel.ping()`，不刷新 Daemon 業務 Idle TTL）。 |
 
-### 3.2 按需動態重入、一致斷線契約與長連線跨休眠/交棒透明重連
+### 3.2 按需動態重入、一致斷線契約與長連線跨休眠透明重連
 1. **無飢餓動態重入（On-Demand Reentrant Dispatch）**：`MultiplexedChannel` 將「I/O 讀取執行緒」與「入站執行器」分離，入站重入採用按需動態執行緒（嵌套深度由 `CallStack` 無環檢查自然封頂），杜絕多層 `Daemon <-> Worker` 嵌套反向呼叫飢餓死鎖。
 2. **一致值物件斷線契約（`RemoteCallOutcome`）**：`MultiplexedChannel.call()` 對網路斷線、超長訊框或對端 EOF **統一回傳值物件 `RemoteCallOutcome(was_accepted=..., transport_lost=..., rejected_before_accept=..., error_code=...)`**，讓上層以單一布林判準 `outcome.was_accepted` 區分收單前（`False`，安全重連/重拉/冷降級）與收單後（`True`，回報 `TRANSPORT_LOST` 嚴禁重跑）。
 3. **持久連線與臨時呼叫自癒（`PersistentRpcSession` & `call_ephemeral_daemon_rpc`）**：
    - 空閒未發單之長連線 Socket 不阻擋服務端 `Idle TTL` 停機（服務端停機呼叫 `stop_accepting()` 排空在途握手並於 `close_all()` 主動斷開空閒 Socket；單一連線關閉時透過 `on_closed` 立即從伺服器清單移除零殘留），且重連握手於會話互斥鎖外進行，取消時設定 `cancel_grace_ms=500` 防止無協作阻塞。
-   - 當發送請求收到 `was_accepted=False` 或端點短暫消失（如舊 Daemon 已休眠關機或正在執行 `core` 自重啟交棒）時，內建 `wait_for_handoff_daemon_endpoint`（或自訂 `on_reconnect_wait`）自動依單調 `DeadlineGuard` 剩餘預算等待 `daemon/handoff_lease.json` 交棒新端點並透明重試，確保零誤報斷線。
+   - 當發送請求收到 `was_accepted=False` 或端點短暫消失（如舊 Daemon 已休眠關機或因 `core` 異動安全退出）時，透過自訂 `on_reconnect_wait`（觸發 `auto_spawn`）或端點檔重現探測依單調 `DeadlineGuard` 剩餘預算透明重試，確保零誤報斷線。
 
 ### 3.3 伺服端「先確認收單再產生副作用」鐵律與本機迴路信任邊界
 1. **先送達 `CALL_ACCEPTED` 再執行業務副作用（Ack-Before-Side-Effects Rule）**：為使客戶端 `was_accepted=False` 透明重連與非冪等任務「收單後絕不重跑」承諾在雙端嚴格成立，所有 `InboundCallHandler.on_call` 實作（含 `WorkspaceDaemon` 與 `WorkerSubprocessHandler`）**必須在呼叫業務派發或修改任何模組/環境狀態前先行呼叫 `ack_accepted()` 並確認其回傳 `True`**；一旦 `ack_accepted()` 因底層連線中斷回傳 `False`，伺服端必須立即中止而不執行目標步驟。
@@ -65,7 +65,6 @@ from core.foundation.primitives import HostPath, JsonObject
 MAX_FRAME_BYTES: int = 64 * 1024 * 1024  # 64 MiB 硬上限
 DAEMON_SUBDIR: str = "daemon"
 DAEMON_ENDPOINT_FILENAME: str = "daemon.json"
-DAEMON_HANDOFF_FILENAME: str = "handoff_lease.json"
 
 
 class FrameKind(Enum):
@@ -132,9 +131,6 @@ def bind_loopback_ephemeral(*, backlog: int = 64) -> socket.socket: ...
 def build_daemon_endpoint_dict(info: RpcEndpointInfo) -> JsonObject: ...
 
 
-def build_handoff_lease_dict(old_boot_id: str, expires_epoch: float) -> JsonObject: ...
-
-
 def read_daemon_endpoint_file(cache_dir: HostPath, workspace_root: HostPath) -> Optional[RpcEndpointInfo]: ...
 
 
@@ -146,19 +142,6 @@ def probe_daemon_endpoint(
 ) -> Optional[RpcEndpointInfo]:
     """100% 唯讀探測並驗證 daemon.json（嚴禁修改或刪除檔案）。"""
     ...
-
-
-def read_active_handoff_boot_id(cache_dir: HostPath) -> Optional[str]: ...
-
-
-def wait_for_handoff_daemon_endpoint(
-    cache_dir: HostPath,
-    workspace_root: HostPath,
-    cancel_token: Optional[CancellationToken] = None,
-    *,
-    max_wait_sec: float = 8.0,
-    previous_boot_id: Optional[str] = None,
-) -> Optional[RpcEndpointInfo]: ...
 
 
 class InboundCallHandler(Protocol):
@@ -308,5 +291,5 @@ class RpcServerListener:
 ## 5. 必測驗收門檻 (Verification Gate — 對標 `verify_execution_live.py` `RC-01, RC-04, RC-05, RC-08`)
 
 1. **高並發多路亂序回傳、單流 `CANCEL`（含 `preempted=True` 語意保留）、`PING/PONG` 與三層重入無飢餓壓測**：驗證同連線快任務不被慢任務阻塞、取消單流不斷連線，且 16 路三層重入零死鎖。
-2. **`PersistentRpcSession` 跨 Daemon 停機/換埠與 `handoff_lease.json` 透明重連及 `was_accepted` 契約測試**：驗證舊 Daemon 關機或交棒期間長連線與臨時客戶端於 `was_accepted=False` 自動重連新 Daemon 成功，而收單後斷線恆回報 `was_accepted=True, transport_lost=True`。
+2. **`PersistentRpcSession` 跨 Daemon 停機/換埠透明重連及 `was_accepted` 契約測試**：驗證舊 Daemon 安全停機後由 `on_reconnect_wait` 或端點檔重現於 `was_accepted=False` 自動重連新 Daemon 成功，而收單後斷線恆回報 `was_accepted=True, transport_lost=True`。
 3. **唯讀探測不刪檔、帶外標頭零碰撞與 `64 MiB` 訊框上限攔截測試**：驗證慢速客戶端不刪新 `daemon.json`、業務負載含任意保留字不干擾控制/錯誤狀態，且超長負載立即回報 `PAYLOAD_TOO_LARGE`。

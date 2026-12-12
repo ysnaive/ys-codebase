@@ -1161,7 +1161,6 @@ def main(
                                 value=patched_val,
                                 event_diagnostics=outcome.event_diagnostics,
                                 teardown_diagnostics=outcome.teardown_diagnostics,
-                                coalesced=outcome.coalesced,
                                 executed_hot=outcome.executed_hot,
                             )
                     if flags.json_output:
@@ -1182,7 +1181,6 @@ def main(
                         error=boot_err,
                         event_diagnostics=outcome.event_diagnostics,
                         teardown_diagnostics=outcome.teardown_diagnostics,
-                        coalesced=outcome.coalesced,
                         executed_hot=outcome.executed_hot,
                     )
                     if flags.json_output:
@@ -1216,7 +1214,6 @@ def main(
                                 ),
                                 event_diagnostics=outcome.event_diagnostics,
                                 teardown_diagnostics=outcome.teardown_diagnostics,
-                                coalesced=outcome.coalesced,
                                 executed_hot=outcome.executed_hot,
                             )
                         else:

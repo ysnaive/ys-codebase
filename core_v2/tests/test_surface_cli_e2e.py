@@ -1668,14 +1668,26 @@ def _verify_yscb_e2e_lifecycle(tmp_root: Path) -> None:
         cp_dreload = _run_yscb_subproc(host_dir, ["daemon", "reload", "--json"])
         check(cp_dreload.returncode == 0 and json.loads(cp_dreload.stdout)["value"]["data"]["reloaded"] is True)
 
-        # Verify online daemon core handoff via 'daemon reload core' spawns a fresh successor boot_id
+        # Verify online daemon core restart via 'daemon reload core' safely exits and next call auto-spawns a fresh boot_id
         ep_json_path = yscb_root / ".cache" / "daemon" / "daemon.json"
         pre_ho_boot = str(json.loads(ep_json_path.read_text(encoding="utf-8"))["boot_id"])
         cp_dreload_core = _run_yscb_subproc(host_dir, ["daemon", "reload", "core", "--json"])
         check(
-            cp_dreload_core.returncode == 0 and json.loads(cp_dreload_core.stdout)["value"]["data"]["handoff"] is True,
-            f"Expected daemon reload core to initiate core handoff: {cp_dreload_core.stdout}",
+            cp_dreload_core.returncode == 0 and json.loads(cp_dreload_core.stdout)["value"]["data"]["restart_required"] is True,
+            f"Expected daemon reload core to signal restart_required: {cp_dreload_core.stdout}",
         )
+        stop_deadline = time.monotonic() + 8.0
+        while time.monotonic() < stop_deadline:
+            cp_st_mid = _run_yscb_subproc(host_dir, ["daemon", "status", "--json"])
+            if cp_st_mid.returncode == 0 and json.loads(cp_st_mid.stdout)["value"]["data"].get("online") is False:
+                break
+            time.sleep(0.05)
+        check(
+            not ep_json_path.is_file(),
+            f"Expected old daemon to exit cleanly and remove daemon.json after core reload",
+        )
+        cp_trigger = _run_yscb_subproc(host_dir, ["demo", "info", "--json"])
+        check(cp_trigger.returncode == 0, f"Follow-up CLI call after core stop failed: {cp_trigger.stdout} {cp_trigger.stderr}")
         ho_deadline = time.monotonic() + 8.0
         post_ho_boot = ""
         while time.monotonic() < ho_deadline:
@@ -1693,7 +1705,7 @@ def _verify_yscb_e2e_lifecycle(tmp_root: Path) -> None:
             time.sleep(0.05)
         check(
             bool(post_ho_boot) and post_ho_boot != pre_ho_boot,
-            f"Expected online daemon core handoff to transition to a new boot_id (was {pre_ho_boot!r}, got {post_ho_boot!r})",
+            f"Expected next CLI call after core reload stop to auto-spawn a new boot_id (was {pre_ho_boot!r}, got {post_ho_boot!r})",
         )
 
         _ = _run_gated_cli_two_step(host_dir, ["remove", "demo"])
@@ -3973,7 +3985,7 @@ def run_surface_cli_e2e_suite(tmp_root: Path) -> None:
     )
     # Cold dynamic space mutation on 'core' refreshes online daemon SpaceRegistry without triggering core handoff
     dyn_hot_kernel = WorkspaceKernelFactory.create(HostPath(fv_ws), HostPath(fv_ws / ".yscb"), is_daemon_host=True)
-    dyn_daemon = dyn_hot_kernel.build_daemon(watcher_debounce_sec=0.2, self_restart_argv=None)
+    dyn_daemon = dyn_hot_kernel.build_daemon(watcher_debounce_sec=0.2)
     dyn_ready = threading.Event()
     dyn_th = threading.Thread(
         target=lambda: dyn_daemon.run_forever(ready_callback=dyn_ready.set),
@@ -6714,10 +6726,6 @@ def _verify_single_kernel_fast_daemon_boot(ws_obs: Path, obs_root: Path) -> None
         init_modes == [True],
         f"Foreground daemon start must instantiate WorkspaceKernel EXACTLY ONCE (is_daemon_host=True), got {init_modes}",
     )
-    sig_cache_p = obs_root / ".cache" / "daemon" / "core_sig_cache.json"
-    check(sig_cache_p.is_file(), f"Expected core_sig_cache.json persisted at {sig_cache_p}")
-    sig_doc = json.loads(sig_cache_p.read_text(encoding="utf-8"))
-    check(isinstance(sig_doc, dict) and bool(sig_doc), f"Expected non-empty core_sig_cache.json, got {sig_doc}")
 
 
 def _verify_three_process_observability_e2e(ws_obs: Path, obs_root: Path) -> None:

@@ -72,6 +72,7 @@ class ActiveTurnSession:
     extra_teardown_diags: list[ErrorDetail] = field(default_factory=list)
     nested_committed_events: list[RawEventRecord] = field(default_factory=list)
     latched_fatal_error: Optional[ErrorDetail] = None
+    step5_drain_release: Optional[Callable[[], None]] = None
 
     def current_turn_deadline(self) -> Optional[float]:
         """入會話->併靜動態時限->回秒或None"""
@@ -294,14 +295,54 @@ class TurnSessionRegistry:
         while len(self._closed_turn_ids) > 512:
             self._closed_turn_ids.popitem(last=False)
 
+    def ensure_step5_drain_exempt(
+        self,
+        turn_id: str,
+        enter_fn: Callable[[], Callable[[], None]],
+    ) -> None:
+        """入turn_id與進入回呼->單次登記Step5排空豁免並於鎖外處理重入->無回傳"""
+        if not turn_id:
+            return
+        with self._lock:
+            sess = self._sessions.get(turn_id)
+            if sess is None or sess.closing or sess.step5_drain_release is not None:
+                return
+        release_fn = enter_fn()
+        redundant: Optional[Callable[[], None]] = None
+        with self._lock:
+            sess = self._sessions.get(turn_id)
+            if sess is not None and not sess.closing and sess.step5_drain_release is None:
+                sess.step5_drain_release = release_fn
+            else:
+                redundant = release_fn
+        if redundant is not None:
+            redundant()
+
+    def release_step5_drain_exempt(self, turn_id: str) -> None:
+        """入turn_id->釋放已登記之Step5排空豁免->無回傳"""
+        if not turn_id:
+            return
+        release_fn: Optional[Callable[[], None]] = None
+        with self._lock:
+            sess = self._sessions.get(turn_id)
+            if sess is not None and sess.step5_drain_release is not None:
+                release_fn = sess.step5_drain_release
+                sess.step5_drain_release = None
+        if release_fn is not None:
+            release_fn()
+
     def _drain_session_resources(self, session: ActiveTurnSession) -> tuple[ErrorDetail, ...]:
         """入會話->解綁鎖外卸載->回診斷"""
         with self._lock:
+            step5_rel = session.step5_drain_release
+            session.step5_drain_release = None
             cold_reg = session.cold_slots
             # Why: 先解綁再鎖外卸載防重入死鎖。
             session.cold_slots = None
             cold_venv = session.cold_venv_host
             session.cold_venv_host = None
+        if step5_rel is not None:
+            step5_rel()
         cold_diags = cold_reg.unload_all_modules() if cold_reg is not None else ()
         venv_diags = cold_venv.close_all(grace_sec=0.4, lifo_stack=session.scope.scoped_stack) if cold_venv is not None else ()
         with self._lock:

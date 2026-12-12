@@ -296,7 +296,7 @@ class _HarnessReloadCoreTask(Task[_HarnessEmptyIn, str]):
             FrameKind.CONTROL_RELOAD,
             {"modules": ["core"]},
         )
-        return f"handoff={bool(ack and ack.get('handoff'))}"
+        return f"restart_required={bool(ack and ack.get('restart_required'))}"
 
 
 class _HarnessCoreModule(YscbModule):
@@ -402,17 +402,6 @@ def daemon_process_main(ws_str: str, venv_py_str: str, ttl_str: str) -> int:
         dispatcher=disp,
         config_view=cfg_view,
         watch_config=watch_cfg,
-        self_restart_argv=[
-            sys.executable,
-            "-B",
-            "-W",
-            "error::ResourceWarning",
-            str(live_host_boot_script_path()),
-            "--daemon-entry",
-            ws_str,
-            venv_py_str,
-            ttl_str,
-        ],
     )
     return daemon.run_forever(ttl_override_sec=ttl)
 
@@ -483,7 +472,6 @@ def cli_oneshot_main(
                     "ok": out.ok,
                     "value": out.value,
                     "executed_hot": out.executed_hot,
-                    "coalesced": out.coalesced,
                     "error": out.error.code.value if out.error else None,
                     "teardown_count": len(out.teardown_diagnostics),
                 }

@@ -56,7 +56,7 @@ from core.execution.runtime.services import (
     resolve_active_profiler,
     unwrap_active_profiler,
 )
-from core.execution.runtime.wire import ModuleSdkCatalogEntry, WorkerEquivReply, WorkerMapBatchReply, WorkerStepReply
+from core.execution.runtime.wire import ModuleSdkCatalogEntry, WorkerMapBatchReply, WorkerStepReply
 from core.filesystem.vfs import ScopedVfs
 from core.filesystem.fs import (
     IGNORED_FS_PREFIXES,
@@ -2135,30 +2135,6 @@ class LocalModuleSlotRegistry:
                 raise YscbError(ErrorCode.TASK_NOT_FOUND, f"Task '{task_id}' not found in module '{task_id.module_id}'.", source_task=str(task_id))
             return task
         raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, f"Module '{task_id.module_id}' concurrently reloaded during lookup.", source_task=str(task_id))
-
-    def compute_equiv_locally(self, task_id: TaskId, raw_input: JsonObject) -> WorkerEquivReply:
-        """入tid,in->釘選算等價鍵->回Rep"""
-        pinned_art: Optional[LoadedModuleArtifact] = None
-        try:
-            with (
-                active_lazy_module_services_scope(
-                    self._workspace_root,
-                    task_id.module_id,
-                    lambda: self._resolve_module_services(task_id.module_id),
-                ),
-                active_step_invocation_scope(task_id.module_id, resolve_active_call_tree_id()),
-                guard_standard_streams(),
-            ):
-                task, pinned_art = self._acquire_pinned_task(task_id, skip_module_init=True)
-                eq_val = task.compute_normalized_equivalence(raw_input)
-            return WorkerEquivReply(ok=True, equiv_key=eq_val)
-        except (TaskCancelledException, YscbError) as exc:
-            return WorkerEquivReply(ok=False, error=exc.detail.with_fallback_task(str(task_id)))
-        except (Exception, SystemExit, GeneratorExit) as exc:
-            return WorkerEquivReply(ok=False, error=ErrorDetail(ErrorCode.BUSINESS_FAILURE, f"Equivalence failed for '{task_id}': {safe_exception_summary(exc)}", source_task=str(task_id)))
-        finally:
-            if pinned_art is not None:
-                self._release_artifact_in_flight(task_id.module_id, pinned_art)
 
     def map_batch_locally(self, task_id: TaskId, event_id: EventId, event_payloads: Sequence[JsonObject]) -> WorkerMapBatchReply:
         """入tid,eid->釘選映事件->回Rep"""

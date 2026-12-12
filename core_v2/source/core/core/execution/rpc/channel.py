@@ -30,7 +30,6 @@ from core.foundation.observability import (
     clamp_positive_sec,
     clamp_wait_sec,
     ms_to_safe_sec,
-    safe_real_to_float,
 )
 from core.foundation.primitives import (
     IS_WINDOWS,
@@ -52,7 +51,6 @@ from core.foundation.proc import is_process_alive
 MAX_FRAME_BYTES: int = 64 * 1024 * 1024
 DAEMON_SUBDIR: str = "daemon"
 DAEMON_ENDPOINT_FILENAME: str = "daemon.json"
-DAEMON_HANDOFF_FILENAME: str = "handoff_lease.json"
 _MAX_HANDSHAKE_FRAME_BYTES: int = 64 * 1024
 _RECV_CHUNK_BYTES: int = 64 * 1024
 _MAX_CONCURRENT_HANDSHAKES: int = 32
@@ -435,7 +433,6 @@ class _OutboundFrameItem:
     data: bytes
     flushed_ev: Optional[threading.Event] = None
     flush_ok: Optional[list[bool]] = None
-    call_start_sid: int = 0
 
 
 def _finish_outbound_item(item: _OutboundFrameItem, ok: bool) -> None:
@@ -765,17 +762,9 @@ class MultiplexedChannel:
                     None,
                 )
             self._pending_calls[stream_id] = pending
-            self._data_out_queue.append(_OutboundFrameItem(frame_bytes, call_start_sid=stream_id))
+            self._data_out_queue.append(_OutboundFrameItem(frame_bytes))
             self._cond.notify_all()
         return (None, stream_id, pending)
-
-    def _drop_unsent_call_start_locked(self, stream_id: int) -> bool:
-        """入流號->刪未發起始幀->回bool"""
-        for item in tuple(self._data_out_queue):
-            if item.call_start_sid == stream_id:
-                self._data_out_queue.remove(item)
-                return True
-        return False
 
     def _on_caller_cancel_outbound(
         self,
@@ -785,20 +774,7 @@ class MultiplexedChannel:
         reason: str,
         cancel_grace_ms: Optional[int],
     ) -> None:
-        """入流號->刪幀或發CANCEL->喚醒"""
-        dropped_unsent = False
-        with self._cond:
-            if self._drop_unsent_call_start_locked(stream_id):
-                dropped_unsent = True
-                self._pending_calls.pop(stream_id, None)
-                pending.was_accepted = False
-                pending.error_code = ErrorCode.TASK_PREEMPTED if preempted else ErrorCode.TASK_CANCELLED
-                pending.error_message = reason or "RPC call cancelled before dispatch."
-                pending.done.set()
-        if dropped_unsent:
-            pending.wake.set()
-            self._check_retire_idle()
-            return
+        """入流號->發CANCEL與寬限->喚醒"""
         self._try_send_frame(
             RpcFrame(
                 kind=FrameKind.CANCEL,
@@ -836,16 +812,15 @@ class MultiplexedChannel:
         pending: _PendingCallState,
         timeout_ms: Optional[int],
     ) -> RemoteCallOutcome:
-        """入逾時流->刪幀或補取消->回逾時"""
+        """入逾時流->彈出並補取消->回逾時"""
         already: Optional[RemoteCallOutcome] = None
         send_cancel = False
         with self._cond:
-            dropped = self._drop_unsent_call_start_locked(stream_id)
             popped = self._pending_calls.pop(stream_id, None)
             if popped is None and pending.done.is_set():
                 already = pending.to_outcome()
-            accepted = False if dropped else pending.was_accepted
-            send_cancel = not dropped and already is None
+            accepted = pending.was_accepted
+            send_cancel = already is None
         if send_cancel:
             self._try_send_frame(RpcFrame(kind=FrameKind.CANCEL, stream_id=stream_id, payload={}))
         self._check_retire_idle()
@@ -922,9 +897,8 @@ class MultiplexedChannel:
         except BaseException:
             send_cancel = False
             with self._cond:
-                dropped = self._drop_unsent_call_start_locked(stream_id)
                 self._pending_calls.pop(stream_id, None)
-                send_cancel = not dropped and not pending.done.is_set()
+                send_cancel = not pending.done.is_set()
             if send_cancel:
                 self._try_send_frame(
                     RpcFrame(kind=FrameKind.CANCEL, stream_id=stream_id, payload={"reason": "Caller interrupted"})
@@ -1706,15 +1680,6 @@ def build_daemon_endpoint_dict(info: RpcEndpointInfo) -> JsonObject:
     }
 
 
-def build_handoff_lease_dict(old_boot_id: str, expires_epoch: float) -> JsonObject:
-    """入號與秒->驗有限組字典->回字典"""
-    require_pure_str(old_boot_id, "old_boot_id", non_empty=True)
-    exp = safe_real_to_float(expires_epoch)
-    if not math.isfinite(exp):
-        raise ValueError("expires_epoch must be finite")
-    return {"old_boot_id": old_boot_id, "expires_epoch": exp}
-
-
 def read_daemon_endpoint_file(cache_dir: HostPath, workspace_root: HostPath) -> Optional[RpcEndpointInfo]:
     """入路徑->唯讀驗存活->回端點"""
     data = read_json_dict(cache_dir, DAEMON_SUBDIR, DAEMON_ENDPOINT_FILENAME)
@@ -1764,66 +1729,8 @@ def probe_daemon_endpoint(
     return info
 
 
-def read_active_handoff_boot_id(cache_dir: HostPath) -> Optional[str]:
-    """入快取->驗30秒交棒租約->回號"""
-    data = read_json_dict(cache_dir, DAEMON_SUBDIR, DAEMON_HANDOFF_FILENAME)
-    if not data:
-        return None
-    exp_raw = data.get("expires_epoch", 0.0)
-    try:
-        exp = safe_real_to_float(exp_raw)
-    except ValueError:
-        return None
-    now_epoch = time.time()
-    if not math.isfinite(exp) or exp <= now_epoch or (exp - now_epoch) > 30.0:
-        return None
-    old_raw = data.get("old_boot_id")
-    return old_raw if (type(old_raw) is str and bool(old_raw)) else None
-
-
-def wait_for_handoff_daemon_endpoint(
-    cache_dir: HostPath,
-    workspace_root: HostPath,
-    cancel_token: Optional[CancellationToken] = None,
-    *,
-    max_wait_sec: float = 8.0,
-    previous_boot_id: Optional[str] = None,
-) -> Optional[RpcEndpointInfo]:
-    """入路徑->輪詢交棒等握手->回端點"""
-    safe_wait = clamp_wait_sec(max_wait_sec, min_sec=0.05, allow_inf=False, allow_none=False, label="max_wait_sec")
-    if cancel_token is not None and cancel_token.is_cancelled:
-        return None
-    deadline = time.monotonic() + safe_wait
-    old_boot = read_active_handoff_boot_id(cache_dir)
-    if old_boot is None:
-        if previous_boot_id is None and read_json_dict(cache_dir, DAEMON_SUBDIR, DAEMON_HANDOFF_FILENAME) is not None:
-            return None
-        probed_now = probe_daemon_endpoint(
-            cache_dir,
-            workspace_root,
-            timeout_sec=max(0.05, min(0.6, deadline - time.monotonic())),
-        )
-        if probed_now is not None and (previous_boot_id is None or probed_now.boot_id != previous_boot_id):
-            return probed_now
-        return None
-    while time.monotonic() < deadline:
-        if cancel_token is not None and cancel_token.is_cancelled:
-            return None
-        rem_probe = max(0.05, min(0.6, deadline - time.monotonic()))
-        info = read_daemon_endpoint_file(cache_dir, workspace_root)
-        if info is not None and info.boot_id != old_boot:
-            probed = probe_daemon_endpoint(cache_dir, workspace_root, timeout_sec=rem_probe)
-            if probed is not None and probed.boot_id != old_boot:
-                return probed
-        if read_active_handoff_boot_id(cache_dir) is None:
-            probed = probe_daemon_endpoint(cache_dir, workspace_root, timeout_sec=rem_probe)
-            return probed if (probed is not None and probed.boot_id != old_boot) else None
-        time.sleep(0.03)
-    return None
-
-
 class PersistentRpcSession:
-    """跨休眠交棒自癒會話，_lock護代"""
+    """跨休眠停機自癒會話，_lock護代"""
 
     def __init__(
         self,
@@ -1846,7 +1753,6 @@ class PersistentRpcSession:
         self._closed = False
         self._close_token = CancellationToken()
         self._channel: Optional[MultiplexedChannel] = None
-        self._last_boot_id: Optional[str] = None
         self._generation = 0
 
     @property
@@ -2026,17 +1932,15 @@ class PersistentRpcSession:
         guard: DeadlineGuard,
         on_reconnect_wait: Optional[Callable[[Optional[CancellationToken]], bool]],
     ) -> bool:
-        """入守衛->取舊號等新端點->回bool"""
+        """入守衛->等重連回呼或端點->回bool"""
         with self._lock:
             if self._closed:
                 return False
-            prev_boot = self._last_boot_id
         return _wait_before_rpc_retry(
             self._cache_dir,
             self._workspace_root,
             guard,
             on_reconnect_wait,
-            previous_boot_id=prev_boot,
         )
 
     def close(self) -> None:
@@ -2085,7 +1989,6 @@ class PersistentRpcSession:
         with self._lock:
             if not self._closed and (self._channel is None or not self._channel.is_usable):
                 self._channel = new_ch
-                self._last_boot_id = info.boot_id
                 self._generation += 1
                 return new_ch
             if not self._closed:
@@ -2114,14 +2017,11 @@ class PersistentRpcSession:
             self._discard_channel(ch, force_close=False)
         if attempt >= 2:
             return False
-        with self._lock:
-            prev_boot = self._last_boot_id
         return _wait_before_rpc_retry(
             self._cache_dir,
             self._workspace_root,
             guard,
             on_reconnect_wait,
-            previous_boot_id=prev_boot,
         )
 
     def _discard_channel(self, target: MultiplexedChannel, *, force_close: bool) -> None:
@@ -2140,10 +2040,8 @@ def _wait_before_rpc_retry(
     workspace_root: HostPath,
     guard: DeadlineGuard,
     on_reconnect_wait: Optional[Callable[[Optional[CancellationToken]], bool]],
-    *,
-    previous_boot_id: Optional[str],
 ) -> bool:
-    """入守衛->跑回呼或輪詢->回bool"""
+    """入守衛->跑回呼或探端點->回bool"""
     cancel_token = guard.cancel_token
     if cancel_token is not None and cancel_token.is_cancelled:
         return False
@@ -2151,19 +2049,6 @@ def _wait_before_rpc_retry(
         return False
     if on_reconnect_wait is not None and on_reconnect_wait(cancel_token):
         return True
-    if on_reconnect_wait is None:
-        max_w = 8.0 if guard.deadline is None else max(0.05, min(8.0, guard.deadline - time.monotonic()))
-        if (
-            wait_for_handoff_daemon_endpoint(
-                cache_dir,
-                workspace_root,
-                cancel_token,
-                max_wait_sec=max_w,
-                previous_boot_id=previous_boot_id,
-            )
-            is not None
-        ):
-            return True
     if read_daemon_endpoint_file(cache_dir, workspace_root) is not None:
         time.sleep(0.03)
         return True

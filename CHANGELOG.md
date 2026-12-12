@@ -1,5 +1,12 @@
 # 專案變更歷史 (Changelog)
 
+## 2026_12_12_1032_core_v2_skeleton_slimming_umbrella / sub_03 (Completed)
+
+- **Core 2.0 精簡骨架瘦身第 3 刀：執行引擎、Daemon 與併發狀態機減法重構 (`FR-01` ~ `FR-05`, `EC-01` ~ `EC-05`, `NFR-01` ~ `NFR-03`)**：
+  - **移除 `COALESCE` 與 `StepFlight` 並補齊 Step 5 `draining_exempt` (`execution/runtime/{contracts,coordinator,gates,dispatcher,step_host,turn_session,module_slot,worker_entry,wire,__init__}.py`, `execution/lifecycle/engine.py`, `surface/cli/entrypoint.py`, `core_v2/yscb.py`)**：拔除 `ConcurrencyMode.COALESCE`、`StepFlight`、`FlightCallerRegistration`、`CoordinatorPort`、`COMPUTE_EQUIV`/`WorkerEquivReply` 與全鏈路 `coalesced` 欄位（保留 `PARALLEL`/`SERIALIZE`/`PREEMPT`、`PriorityHandle`、`SharedCancelGroup` 與公開 SDK `@task(..., equivalence_fn=...)` 凍結簽名）；同步於 `turn_session.py`/`step_host.py`/`dispatcher.py` 補齊非 `core` 回合 Step 5 `draining_exempt` 交接與防洩漏釋放，消除多波事件於 `QUIESCE` 排空期死鎖。
+  - **Daemon `core` 異動安全停機退出與純記憶體快照 (`execution/daemon/service.py`, `execution/rpc/{channel,__init__}.py`, `surface/bootstrap/{factory,system_module}.py`)**：移除 `handoff_lease.json`、`self_restart_argv`、`_spawn_handoff_successor`、`DaemonStopControl.core_handoff`、`core_sig_cache.json` 磁碟快取與 `rpc/channel.py` 交棒輪詢／`_drop_unsent_call_start_locked`；改以純記憶體內容 SHA-256（含 `manifest.json` 預設欄位正規化防回滾誤報）偵測 `core` 異動，回報 `restart_required: True` 後安全排空停機並由下次請求 `auto_spawn` 拉起新版；完整保留雙向多工、`close_when_idle`、`PING/PONG` 與 `PersistentRpcSession` 經 `on_reconnect_wait` 重連。
+  - **拔除跨進程 `.pin` 借鎖、活規格對齊與全套件雙模回歸 (`filesystem/fs/{lock,__init__}.py`, `core_v2/sub_module_design/*`, `core_v2/tests/*`)**：移除三件式跨進程 `.pin`/`.owner.json` 原語與 `coordinator.py`/`.chain.lock` 跨進程借鎖分支（保留單檔 `FileLock`、同進程 `SERIALIZE -> SERIALIZE` 重入與 `ColdInstallerLockManager` 同進程升降級）；全倉 34 檔淨刪 **2,613 行**（`+572 / -3,185`，`sub_01`~`sub_03` 累計淨刪 **10,802 行**），1:1 同步 7 份活規格並通過全 9 大驗證套件雙模（`-B`/`-O -B`、`0 ResourceWarning`）與 Pre-UX 獨立盲眼審查（`REVIEW_STATUS: PASSED`）；1.x 主線與 `docs/` 零異動。
+
 ## 2026_12_12_1032_core_v2_skeleton_slimming_umbrella / sub_02 (Completed)
 
 - **Core 2.0 精簡骨架瘦身第 2 刀：敵對微觀安全防線減法重構 (`FR-01` ~ `FR-06`, `EC-01` ~ `EC-05`, `NFR-01` ~ `NFR-02`)**：

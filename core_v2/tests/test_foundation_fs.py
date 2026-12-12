@@ -55,7 +55,6 @@ from core.execution.runtime import WORKER_AUTH_ENV_KEY, sanitize_caller_env
 from core.filesystem.fs import (
     ensure_private_dir,
     sync_tree_from_manifest,
-    CrossProcessLockPaths,
     DEFAULT_WATCHER_IGNORED_DIRS,
     FileLock,
     IGNORED_FS_PREFIXES,
@@ -1328,9 +1327,9 @@ def _verify_filesystem_fs(tmp_root: Path) -> None:
                 link_dir.unlink(missing_ok=True)
 
     locks_dir = resolve_contained_subpath(fs_root, "locks")
-    lock_paths = CrossProcessLockPaths.for_stem(locks_dir, "domain_res")
-    lk_main = lock_paths.lock_file
-    lk_peer = FileLock(lock_paths.lock_file.lock_path)
+    lock_file_path = resolve_contained_subpath(locks_dir, "domain_res.lock")
+    lk_main = FileLock(lock_file_path)
+    lk_peer = FileLock(lock_file_path)
     check(lk_main.acquire(shared=False, blocking=False), "Initial exclusive lock failed")
     try:
         try:
@@ -1373,7 +1372,7 @@ def _verify_filesystem_fs(tmp_root: Path) -> None:
     env_cp = os.environ.copy()
     env_cp["PYTHONPATH"] = os.pathsep.join(sys.path)
     lock_proc = subprocess.Popen(
-        [sys.executable, "-B", "-W", "error::ResourceWarning", "-c", child_lock_script, str(lock_paths.lock_file.lock_path), str(held_marker), str(release_marker)],
+        [sys.executable, "-B", "-W", "error::ResourceWarning", "-c", child_lock_script, str(lock_file_path), str(held_marker), str(release_marker)],
         env=env_cp,
         creationflags=subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0,
     )

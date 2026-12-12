@@ -34,27 +34,20 @@ from core.execution.rpc import (
     probe_daemon_endpoint,
     DaemonConnectionConfig,
     FrameKind,
-    read_active_handoff_boot_id,
-    wait_for_handoff_daemon_endpoint,
 )
-from core.metadata.contributes import is_active_cross_workspace_call
 from core.execution.runtime import (
-    resolve_active_call_tree_id,
-    resolve_active_caller_module,
     sanitize_caller_env,
     BoundTask,
     CallPropagationContext,
     CallerSurface,
     ClientRoutingPolicy,
     ConcurrencyMode,
-    CoordinatedExecution,
     DaemonRpcInvokeReply,
     DispatchMode,
     DispatcherHostOptions,
     EnvLeaseAcquireFn,
     EnvTouchUsedFn,
     ExecutionPriority,
-    FlightCallerRegistration,
     InvokeRequest,
     LifecycleReloadGate,
     MODULE_INSTALLED_EVENT_ID,
@@ -70,7 +63,6 @@ from core.execution.runtime import (
     ResourceCoordinator,
     RuntimeDispatcher,
     SecurityTier,
-    StepFlight,
     Task,
     TaskContext,
     TaskExposure,
@@ -90,12 +82,9 @@ from core.surface.sdk import (
     task as sdk_task,
 )
 from core.filesystem.fs import (
-    CrossProcessLockPaths,
-    FileLock,
     PollingDirectoryWatcher,
     atomic_write_json,
     read_json_dict,
-    resolve_contained_subpath,
 )
 from core.foundation import (
     CancellationToken,
@@ -112,7 +101,6 @@ from core.foundation import (
     ProfilerNodeSnapshot,
     ProfilerRingBuffer,
     ProfilerSession,
-    TaskCancelledException,
     TaskId,
     YscbError,
     is_process_alive,
@@ -143,7 +131,6 @@ from tests._harness import (
     log,
     provision_live_workspace,
     stop_daemon_cleanly,
-    wait_coalesce_count,
     wait_for_daemon_online,
     wait_until,
     write_module,
@@ -242,7 +229,7 @@ def _build_coord_test_module(ctrl: _CoalesceControl) -> YscbModule:
                 output_type=_CoordOutDto,
                 dispatch_mode=DispatchMode.HYBRID,
                 resource_key="shared.slot",
-                concurrency_mode=ConcurrencyMode.SERIALIZE,
+                concurrency_mode=ConcurrencyMode.PREEMPT,
             )
 
         @property
@@ -261,7 +248,7 @@ def _build_coord_test_module(ctrl: _CoalesceControl) -> YscbModule:
                 output_type=_CoordOutDto,
                 dispatch_mode=DispatchMode.HYBRID,
                 resource_key="shared.slot",
-                concurrency_mode=ConcurrencyMode.COALESCE,
+                concurrency_mode=ConcurrencyMode.SERIALIZE,
                 equivalence_fn=lambda r: r.eq_key,
             )
             self._serial_meta = serial_meta
@@ -387,7 +374,6 @@ def _verify_coalesce_and_reentrancy(tmp_root: Path) -> None:
     try:
         disp.container_lifecycle.transition_boot_phase(ContainerState.READY)
         res_pair: list[TaskOutcome[object]] = []
-        res_diff: list[TaskOutcome[object]] = []
 
         def _invoke_coal(
             eq_key: str,
@@ -413,57 +399,21 @@ def _verify_coalesce_and_reentrancy(tmp_root: Path) -> None:
             target=_invoke_coal, args=("k_alpha", "wait", ExecutionPriority.BACKGROUND, res_pair)
         )
         t_lead.start()
-        check(ctrl.entered.wait(timeout=2.0), "Leader did not enter COALESCE")
+        check(ctrl.entered.wait(timeout=2.0), "Leader did not enter SERIALIZE")
         t_follow = threading.Thread(
             target=_invoke_coal, args=("k_alpha", "normal", ExecutionPriority.FOREGROUND, res_pair)
         )
-        t_diff = threading.Thread(
-            target=_invoke_coal, args=("k_beta", "normal", ExecutionPriority.BACKGROUND, res_diff)
-        )
         t_follow.start()
-        t_diff.start()
-        wait_coalesce_count(disp, "shared.slot", 3, timeout_sec=2.0)
+        time.sleep(0.08)
         ctrl.release.set()
         t_lead.join(timeout=3.0)
         t_follow.join(timeout=3.0)
-        t_diff.join(timeout=3.0)
-        check(len(res_pair) == 2 and all(o.ok for o in res_pair), f"COALESCE pair failed: {res_pair}")
-        check(any(o.coalesced for o in res_pair) and any(not o.coalesced for o in res_pair), "Expected 1 leader + 1 follower")
+        check(len(res_pair) == 2 and all(o.ok for o in res_pair), f"SERIALIZE pair failed: {res_pair}")
         check(
             all(isinstance(o.value, dict) and o.value.get("seen_priority") == "foreground" for o in res_pair),
             f"PriorityHandle elevation missing: {res_pair}",
         )
-        check(len(res_diff) == 1 and res_diff[0].ok and not res_diff[0].coalesced, "Different eq_key must not coalesce")
-        check(ctrl.runs == 2, f"Expected 2 runs (1 alpha + 1 beta), got {ctrl.runs}")
-
-        ctrl.entered.clear()
-        ctrl.release.clear()
-        ctrl.saw_cancelled = False
-        surv_out: list[TaskOutcome[object]] = []
-        lead_tok = CancellationToken()
-        wait_tok = CancellationToken()
-        t_s1 = threading.Thread(
-            target=_invoke_coal, args=("k_surv", "wait", ExecutionPriority.BACKGROUND, surv_out, lead_tok)
-        )
-        t_s1.start()
-        check(ctrl.entered.wait(timeout=2.0), "Leader survival step did not start")
-        t_s2 = threading.Thread(
-            target=_invoke_coal, args=("k_surv", "normal", ExecutionPriority.BACKGROUND, surv_out, wait_tok)
-        )
-        t_s2.start()
-        wait_coalesce_count(disp, "shared.slot", 2, timeout_sec=2.0)
-        lead_tok.cancel(reason="leader_aborted")
-        ctrl.release.set()
-        t_s1.join(timeout=3.0)
-        t_s2.join(timeout=3.0)
-        check(not ctrl.saw_cancelled, "Leader cancel must NOT abort active waiter")
-        ok_surv = [o for o in surv_out if o.ok]
-        err_surv = [o for o in surv_out if not o.ok]
-        check(
-            len(ok_surv) == 1 and ok_surv[0].coalesced and len(err_surv) == 1 and err_surv[0].error is not None
-            and err_surv[0].error.code == ErrorCode.TASK_CANCELLED,
-            f"Leader cancel survival mismatch: {surv_out}",
-        )
+        check(ctrl.runs == 2, f"Expected 2 sequential runs, got {ctrl.runs}")
     finally:
         disp.shutdown(grace_ms=200)
 
@@ -508,73 +458,28 @@ def _verify_coord_edge_cases(tmp_root: Path) -> None:
 
         all_abort_res: list[TaskOutcome[object]] = []
         tok_a = CancellationToken()
-        tok_b = CancellationToken()
         t_a = threading.Thread(
             target=lambda: all_abort_res.append(_invoke("cmod.coal", "k_abort", "wait", ExecutionPriority.BACKGROUND, tok_a))
         )
         t_a.start()
-        check(ctrl.entered.wait(timeout=2.0), "All-waiter abort step did not start")
-        t_b = threading.Thread(
-            target=lambda: all_abort_res.append(_invoke("cmod.coal", "k_abort", "normal", ExecutionPriority.FOREGROUND, tok_b))
-        )
-        t_b.start()
-        wait_coalesce_count(disp, "shared.slot", 2, timeout_sec=2.0)
+        check(ctrl.entered.wait(timeout=2.0), "Cancel probe step did not start")
         tok_a.cancel(reason="abort_a")
-        tok_b.cancel(reason="abort_b")
         ctrl.release.set()
         t_a.join(timeout=3.0)
-        t_b.join(timeout=3.0)
-        check(ctrl.saw_cancelled, "All-waiter cancel must cancel host step token")
+        check(ctrl.saw_cancelled, "Caller cancel must cancel host step token")
         check(
-            len(all_abort_res) == 2 and all((not o.ok) and o.error is not None and o.error.code == ErrorCode.TASK_CANCELLED for o in all_abort_res),
-            f"All-waiter cancel results mismatch: {all_abort_res}",
+            len(all_abort_res) == 1 and (not all_abort_res[0].ok) and all_abort_res[0].error is not None and all_abort_res[0].error.code == ErrorCode.TASK_CANCELLED,
+            f"Cancel result mismatch: {all_abort_res}",
         )
 
         ctrl.entered.clear()
         ctrl.release.clear()
         ctrl.saw_cancelled = False
-        diag_res: list[TaskOutcome[object]] = []
-        t_d1 = threading.Thread(
-            target=lambda: diag_res.append(_invoke("cmod.coal", "k_diag", "wait", ExecutionPriority.BACKGROUND, emit_bad=True))
-        )
-        t_d1.start()
-        check(ctrl.entered.wait(timeout=2.0), "Diag coalesce step did not start")
-        t_d2 = threading.Thread(
-            target=lambda: diag_res.append(_invoke("cmod.coal", "k_diag", "normal", ExecutionPriority.FOREGROUND, emit_bad=True))
-        )
-        t_d2.start()
-        wait_coalesce_count(disp, "shared.slot", 2, timeout_sec=2.0)
-        ctrl.release.set()
-        t_d1.join(timeout=3.0)
-        t_d2.join(timeout=3.0)
+        diag_out = _invoke("cmod.coal", "k_diag", "normal", ExecutionPriority.FOREGROUND, emit_bad=True)
         check(
-            len(diag_res) == 2 and all(any("<unprintable exception>" in d.message for d in o.event_diagnostics) for o in diag_res),
-            f"Step 5 event diagnostics failed to propagate to all coalesce callers: {diag_res}",
+            any("<unprintable exception>" in d.message for d in diag_out.event_diagnostics),
+            f"Step 5 event diagnostics missing: {diag_out}",
         )
-
-        before_runs = ctrl.runs
-        for prop_flag in (
-            CallPropagationContext(turn_id="tn", call_tree_id="tn", is_nested_call=True),
-            CallPropagationContext(turn_id="te", call_tree_id="te", in_event_chain=True),
-        ):
-            ctrl.entered.clear()
-            ctrl.release.clear()
-            deg_res: list[TaskOutcome[object]] = []
-            t_deg1 = threading.Thread(
-                target=lambda p=prop_flag: deg_res.append(_invoke("cmod.coal", "k_deg", "wait", ExecutionPriority.BACKGROUND, prop=p))
-            )
-            t_deg1.start()
-            check(ctrl.entered.wait(timeout=2.0), "Degraded SERIALIZE step did not enter")
-            t_deg2 = threading.Thread(
-                target=lambda p=prop_flag: deg_res.append(_invoke("cmod.coal", "k_deg", "normal", ExecutionPriority.FOREGROUND, prop=p))
-            )
-            t_deg2.start()
-            time.sleep(0.08)
-            ctrl.release.set()
-            t_deg1.join(timeout=3.0)
-            t_deg2.join(timeout=3.0)
-            check(len(deg_res) == 2 and all(o.ok and not o.coalesced for o in deg_res), f"Degraded call coalesced: {deg_res}")
-        check(ctrl.runs == before_runs + 4, f"Expected 4 sequential runs after degradation, got {ctrl.runs - before_runs}")
 
         ill_out = _invoke("cmod.coal", "k_ill", "reenter_illegal")
         check(
@@ -620,43 +525,26 @@ def _verify_step5_cycle_and_cross_proc_reentrancy(tmp_root: Path, venv_py: Path)
     )
     try:
         disp_c.container_lifecycle.transition_boot_phase(ContainerState.READY)
-        cyc_res: list[TaskOutcome[object]] = []
-
-        def _run_cyc(prio: ExecutionPriority, mode_tag: str) -> None:
-            req = InvokeRequest(
+        ctrl_c.release.set()
+        cyc_out = disp_c.invoke(
+            InvokeRequest(
                 task_id=TaskId("cmod.coal"),
-                raw_input={"eq_key": "k_cyc", "mode_tag": mode_tag, "emit_bad_event": True},
+                raw_input={"eq_key": "k_cyc", "mode_tag": "wait_cycle", "emit_bad_event": True},
                 workspace_root=ws_cyc,
                 caller_cwd=ws_cyc,
                 routing_policy=ClientRoutingPolicy.AUTO_SPAWN,
-                priority=prio,
+                priority=ExecutionPriority.FOREGROUND,
             )
-            cyc_res.append(disp_c.invoke(req))
-
-        t_c1 = threading.Thread(target=_run_cyc, args=(ExecutionPriority.BACKGROUND, "wait_cycle"))
-        t_c1.start()
-        check(ctrl_c.entered.wait(timeout=2.0), "Cycle coalesce step did not start")
-        t_c2 = threading.Thread(target=_run_cyc, args=(ExecutionPriority.FOREGROUND, "normal"))
-        t_c2.start()
-        wait_coalesce_count(disp_c, "shared.slot", 2, timeout_sec=2.0)
-        ctrl_c.release.set()
-        t_c1.join(timeout=3.0)
-        t_c2.join(timeout=3.0)
+        )
         check(
-            len(cyc_res) == 2
-            and all((not o.ok) and o.error is not None and o.error.code == ErrorCode.EVENT_CYCLE_DETECTED for o in cyc_res),
-            f"Step 5 derived EventCycleError failed to propagate across coalesce: {cyc_res}",
+            (not cyc_out.ok) and cyc_out.error is not None and cyc_out.error.code == ErrorCode.EVENT_CYCLE_DETECTED,
+            f"Step 5 derived EventCycleError failed: {cyc_out}",
         )
     finally:
         disp_c.shutdown(grace_ms=200)
 
     ws_cp = HostPath(tmp_root / "ws_cross_proc")
     provision_live_workspace(ws_cp.path)
-    locks_dir = resolve_contained_subpath(ws_cp, "locks")
-    cp_paths = CrossProcessLockPaths.for_stem(locks_dir, "res_probe")
-    check(str(cp_paths.lock_file.lock_path).endswith(".lock"), "CrossProcessLockPaths missing .lock")
-    check(str(cp_paths.owner_path).endswith(".owner.json"), "CrossProcessLockPaths missing .owner.json")
-    check(str(cp_paths.pin_path).endswith(".pin"), "CrossProcessLockPaths missing .pin")
 
     outer_code = (
         "from dataclasses import dataclass\n"
@@ -748,7 +636,7 @@ def _verify_step5_cycle_and_cross_proc_reentrancy(tmp_root: Path, venv_py: Path)
         "    def __init__(self) -> None:\n"
         "        self._meta = TaskMetadata(\n"
         "            TaskId('xs_inner.coal'), InnerReq, InnerOut,\n"
-        "            resource_key='xre.shared', concurrency_mode=ConcurrencyMode.COALESCE,\n"
+        "            resource_key='xre.shared', concurrency_mode=ConcurrencyMode.PREEMPT,\n"
         "        )\n"
         "    @property\n"
         "    def metadata(self) -> TaskMetadata[InnerReq, InnerOut]:\n"
@@ -790,7 +678,7 @@ def _verify_step5_cycle_and_cross_proc_reentrancy(tmp_root: Path, venv_py: Path)
             "venv_group": "grp_xre",
             "tasks": [
                 {"task_id": "xs_inner.step", "resource_key": "xre.shared", "concurrency_mode": "serialize"},
-                {"task_id": "xs_inner.coal", "resource_key": "xre.shared", "concurrency_mode": "coalesce"},
+                {"task_id": "xs_inner.coal", "resource_key": "xre.shared", "concurrency_mode": "preempt"},
             ],
         },
         inner_code,
@@ -827,7 +715,7 @@ def _verify_step5_cycle_and_cross_proc_reentrancy(tmp_root: Path, venv_py: Path)
         check(
             (not out_bad.ok) and out_bad.error is not None
             and out_bad.error.code == ErrorCode.ILLEGAL_LOCK_REENTRANCY,
-            f"Expected cross-proc ILLEGAL_LOCK_REENTRANCY on SERIALIZE->COALESCE, got {out_bad}",
+            f"Expected cross-proc ILLEGAL_LOCK_REENTRANCY on SERIALIZE->PREEMPT, got {out_bad}",
         )
 
         hot_mut = rig_cp.dispatcher.invoke(
@@ -877,7 +765,7 @@ def _verify_global_quiesce_and_controls(tmp_root: Path, venv_py: Path) -> None:
     stale_resume = gate.run_global_resume_guarded(ep_first, lambda: False)
     check(not stale_resume.started, "Stale expected_epoch should not resume")
     ok_resume = gate.run_global_resume_guarded(ep_cur, lambda: False)
-    check(ok_resume.started and not ok_resume.need_handoff, "Matching expected_epoch failed to resume")
+    check(ok_resume.started and not ok_resume.need_restart, "Matching expected_epoch failed to resume")
 
     gate_exp = LifecycleReloadGate(ws_gate)
     check(gate_exp.try_begin_global_quiesce(leased=True), "Second gate quiesce failed")
@@ -1111,21 +999,15 @@ def _verify_core_diff_handoff_and_diagnostics(tmp_root: Path, venv_py: Path) -> 
         first_boot_id = str(ep_first.get("boot_id", ""))
         check(bool(first_boot_id), f"Missing initial daemon boot_id: {ep_first}")
 
-        st_core = core_extra.stat()
-        os.utime(core_extra, ns=(st_core.st_atime_ns, st_core.st_mtime_ns + 50_000_000))
-        rep_touch = query_daemon_control(cdir_c, ws_core, FrameKind.CONTROL_RELOAD, {})
-        check(
-            rep_touch is not None and rep_touch.get("handoff") is not True,
-            f"mtime-only touch on .modules/core triggered false core handoff: {rep_touch}",
-        )
-
-        core_extra.write_text("CORE_PROBE_VER = 2\n", encoding="utf-8")
-        rep_handoff = query_daemon_control(cdir_c, ws_core, FrameKind.CONTROL_RELOAD, {})
-        check(rep_handoff is not None and rep_handoff.get("handoff") is True, f"Core content change missed handoff: {rep_handoff}")
-        ep_second = wait_for_handoff_daemon_endpoint(
-            cdir_c, ws_core, max_wait_sec=10.0, previous_boot_id=first_boot_id
-        )
-        check(ep_second is not None and ep_second.boot_id != first_boot_id, f"Successor daemon did not replace boot_id: {ep_second}")
+        time.sleep(0.03)
+        core_extra.write_text("CORE_PROBE_VER = 200\n", encoding="utf-8")
+        rep_restart = query_daemon_control(cdir_c, ws_core, FrameKind.CONTROL_RELOAD, {})
+        check(rep_restart is not None and rep_restart.get("restart_required") is True, f"Core content change missed restart_required: {rep_restart}")
+        wait_until(lambda: probe_daemon_endpoint(cdir_c, ws_core) is None, timeout_sec=10.0)
+        w_after = rig_c.dispatcher.invoke_typed(ECHO_TIER0_META, EchoInDto(tag="reboot_core"))
+        check(w_after.ok, f"Post-restart auto_spawn call failed: {w_after}")
+        ep_second = wait_for_daemon_online(ws_core, timeout_sec=10.0)
+        check(str(ep_second.get("boot_id", "")) != first_boot_id, f"Auto-spawned daemon did not replace boot_id: {ep_second}")
     finally:
         rig_c.dispatcher.shutdown(grace_ms=300)
         stop_daemon_cleanly(ws_core)
@@ -1282,8 +1164,8 @@ def _verify_daemon_shell_and_controls(tmp_root: Path, venv_py: Path) -> None:
         ErrorCode.CODEC_VALIDATION_FAILED,
     )
     rel_ctrl = DataclassCodec.decode_envelope(DaemonReloadControl, {})
-    stop_ctrl = DataclassCodec.decode_envelope(DaemonStopControl, {"force": True, "core_handoff": False})
-    check(rel_ctrl.modules == () and stop_ctrl.force and not stop_ctrl.core_handoff, "Daemon control DTO decode failed")
+    stop_ctrl = DataclassCodec.decode_envelope(DaemonStopControl, {"force": True})
+    check(rel_ctrl.modules == () and stop_ctrl.force, "Daemon control DTO decode failed")
 
     ws_sh = HostPath(tmp_root / "ws_daemon_shell")
     provision_live_workspace(ws_sh.path)
@@ -1324,7 +1206,7 @@ def _verify_daemon_shell_and_controls(tmp_root: Path, venv_py: Path) -> None:
         daemon.request_shutdown(force=True)
         rig_sh.dispatcher.shutdown(grace_ms=200)
 
-    # Verify CONTROL_RELOAD during pending config watcher debounce does not swallow on_config_changed_task & cleans handoff_lease when self_restart_argv is None
+    # Verify CONTROL_RELOAD during pending config watcher debounce does not swallow on_config_changed_task
     ws_rel_cfg = HostPath(tmp_root / "ws_reload_preserves_cfg_notify")
     provision_live_workspace(ws_rel_cfg.path)
     cfg_seen: list[list[str]] = []
@@ -1431,7 +1313,6 @@ def _verify_daemon_shell_and_controls(tmp_root: Path, venv_py: Path) -> None:
             on_config_changed_task=TaskId("core.on_cfg"),
             watcher_debounce_sec=0.35,
         ),
-        self_restart_argv=None,
     )
     ready_ev = threading.Event()
     th_rc = threading.Thread(
@@ -1486,13 +1367,9 @@ def _verify_daemon_shell_and_controls(tmp_root: Path, venv_py: Path) -> None:
             any(str(target_cfg) in batch for batch in cfg_ev_seen),
             f"Deferred core.config_changed event must deliver after CONTROL_RESUME without loss: {cfg_ev_seen}",
         )
-        daemon_rc.request_shutdown(core_handoff=True)
+        daemon_rc.request_shutdown(force=False)
         th_rc.join(timeout=5.0)
         check(not th_rc.is_alive(), "Embedded daemon thread did not exit cleanly")
-        check(
-            read_active_handoff_boot_id(ws_rel_cfg.join(".cache")) is None,
-            "Dangling handoff_lease.json must be cleaned up when run_forever exits with self_restart_argv=None",
-        )
     finally:
         daemon_rc.request_shutdown(force=True)
         th_rc.join(timeout=2.0)
@@ -1507,209 +1384,6 @@ class _Step5DrainEvDto:
 @dataclass(frozen=True, slots=True)
 class _Step5DrainOutDto:
     stage: str
-
-
-def _verify_queued_coalesce_leader_cancel_and_timeout(tmp_root: Path) -> None:
-    ws_q = HostPath(tmp_root / "ws_queued_coal_cancel")
-    ws_q.path.mkdir(parents=True, exist_ok=True)
-    blk_entered = threading.Event()
-    blk_release = threading.Event()
-    coal_runs = [0]
-
-    class _HoldSerialTask(Task[_CoordReqDto, _CoordOutDto]):
-        def __init__(self) -> None:
-            self._meta = TaskMetadata(
-                task_id=TaskId("qmod.hold_serial"),
-                input_type=_CoordReqDto,
-                output_type=_CoordOutDto,
-                dispatch_mode=DispatchMode.HYBRID,
-                resource_key="queued.slot",
-                concurrency_mode=ConcurrencyMode.SERIALIZE,
-            )
-
-        @property
-        def metadata(self) -> TaskMetadata[_CoordReqDto, _CoordOutDto]:
-            return self._meta
-
-        def run(self, _req: _CoordReqDto, ctx: TaskContext) -> _CoordOutDto:
-            blk_entered.set()
-            blk_release.wait(timeout=3.0)
-            return _CoordOutDto(seen_priority=ctx.effective_priority.value, run_seq=0)
-
-    class _QueuedCoalTask(Task[_CoordReqDto, _CoordOutDto]):
-        def __init__(self) -> None:
-            self._meta = TaskMetadata(
-                task_id=TaskId("qmod.coal_work"),
-                input_type=_CoordReqDto,
-                output_type=_CoordOutDto,
-                dispatch_mode=DispatchMode.HYBRID,
-                resource_key="queued.slot",
-                concurrency_mode=ConcurrencyMode.COALESCE,
-                equivalence_fn=lambda r: r.eq_key,
-            )
-
-        @property
-        def metadata(self) -> TaskMetadata[_CoordReqDto, _CoordOutDto]:
-            return self._meta
-
-        def run(self, _req: _CoordReqDto, ctx: TaskContext) -> _CoordOutDto:
-            coal_runs[0] += 1
-            return _CoordOutDto(seen_priority=ctx.effective_priority.value, run_seq=coal_runs[0])
-
-    class _QueuedMod(YscbModule):
-        def __init__(self) -> None:
-            self._tasks = (_HoldSerialTask(), _QueuedCoalTask())
-
-        @property
-        def module_id(self) -> ModuleId:
-            return ModuleId("qmod")
-
-        def tasks(self) -> Sequence[BoundTask]:
-            return self._tasks
-
-    disp = RuntimeDispatcher(
-        workspace_root=ws_q,
-        cache_dir=ws_q.join(".cache"),
-        module_provider=_EmptyModuleProvider(),
-        options=DispatcherHostOptions(
-            is_daemon_host=True,
-            connection_config=DaemonConnectionConfig(enabled=False, auto_spawn=False),
-            in_memory_modules=(_QueuedMod(),),
-        ),
-    )
-    try:
-        disp.container_lifecycle.transition_boot_phase(ContainerState.READY)
-        blk_res: list[TaskOutcome[object]] = []
-        lead_res: list[TaskOutcome[object]] = []
-        foll_res: list[TaskOutcome[object]] = []
-        lead_tok = CancellationToken()
-        foll_tok = CancellationToken()
-
-        t_blk = threading.Thread(
-            target=lambda: blk_res.append(
-                disp.invoke(InvokeRequest(TaskId("qmod.hold_serial"), {"eq_key": "blk"}, ws_q, ws_q))
-            )
-        )
-        t_blk.start()
-        check(blk_entered.wait(timeout=2.0), "Blocker did not acquire queued.slot")
-
-        t_lead = threading.Thread(
-            target=lambda: lead_res.append(
-                disp.invoke(
-                    InvokeRequest(TaskId("qmod.coal_work"), {"eq_key": "same"}, ws_q, ws_q),
-                    cancel_token=lead_tok,
-                )
-            )
-        )
-        t_lead.start()
-        wait_coalesce_count(disp, "queued.slot", 1, timeout_sec=2.0)
-
-        t_foll = threading.Thread(
-            target=lambda: foll_res.append(
-                disp.invoke(
-                    InvokeRequest(TaskId("qmod.coal_work"), {"eq_key": "same"}, ws_q, ws_q),
-                    cancel_token=foll_tok,
-                )
-            )
-        )
-        t_foll.start()
-        wait_coalesce_count(disp, "queued.slot", 2, timeout_sec=2.0)
-
-        lead_tok.cancel(reason="queued_leader_cancelled")
-        time.sleep(0.05)
-        blk_release.set()
-        t_blk.join(timeout=3.0)
-        t_lead.join(timeout=3.0)
-        t_foll.join(timeout=3.0)
-
-        check(len(blk_res) == 1 and blk_res[0].ok, f"Blocker failed: {blk_res}")
-        check(
-            len(lead_res) == 1 and (not lead_res[0].ok) and lead_res[0].error is not None
-            and lead_res[0].error.code == ErrorCode.TASK_CANCELLED,
-            f"Cancelled queued leader mismatch: {lead_res}",
-        )
-        check(
-            len(foll_res) == 1 and foll_res[0].ok and foll_res[0].coalesced and coal_runs[0] == 1,
-            f"Surviving follower failed after queued leader cancel: {foll_res}, runs={coal_runs[0]}",
-        )
-    finally:
-        disp.shutdown(grace_ms=200)
-
-    coord = ResourceCoordinator(cache_dir=ws_q.join(".cache"), workspace_root=ws_q, is_daemon_host=True)
-    os_blk_in = threading.Event()
-    os_blk_rel = threading.Event()
-    lead_err_box: list[BaseException] = []
-    foll_exec_box: list[CoordinatedExecution[str]] = []
-
-    def _run_blk() -> None:
-        blk_spec = ResourceAcquireSpec(
-            resource_key="queued.timeout.slot",
-            mode=ConcurrencyMode.SERIALIZE,
-            equiv_key="blk",
-            priority=ExecutionPriority.FOREGROUND,
-            turn_id="turn_blk",
-            call_stack=((ws_q, TaskId("qmod.hold_serial")),),
-            cancel_token=CancellationToken(),
-        )
-        def _blk_body(_ph: PriorityHandle, _tok: CancellationToken, _fl: Optional[StepFlight[str]]) -> str:
-            os_blk_in.set()
-            os_blk_rel.wait(timeout=3.0)
-            return "blk"
-
-        coord.execute(blk_spec, _blk_body)
-
-    def _run_short_leader() -> None:
-        short_spec = ResourceAcquireSpec(
-            resource_key="queued.timeout.slot",
-            mode=ConcurrencyMode.COALESCE,
-            equiv_key="same_timeout",
-            priority=ExecutionPriority.BACKGROUND,
-            turn_id="turn_short",
-            call_stack=((ws_q, TaskId("qmod.coal_work")),),
-            cancel_token=CancellationToken(),
-            timeout_ms=60,
-        )
-        try:
-            coord.execute(short_spec, lambda _ph, _tok, _fl: "shared_ok")
-        except BaseException as exc:
-            lead_err_box.append(exc)
-
-    def _run_long_follower() -> None:
-        long_spec = ResourceAcquireSpec(
-            resource_key="queued.timeout.slot",
-            mode=ConcurrencyMode.COALESCE,
-            equiv_key="same_timeout",
-            priority=ExecutionPriority.FOREGROUND,
-            turn_id="turn_long",
-            call_stack=((ws_q, TaskId("qmod.coal_work")),),
-            cancel_token=CancellationToken(),
-            timeout_ms=4000,
-        )
-        foll_exec_box.append(coord.execute(long_spec, lambda _ph, _tok, _fl: "unused"))
-
-    t_ob = threading.Thread(target=_run_blk)
-    t_ob.start()
-    check(os_blk_in.wait(timeout=2.0), "Coordinator blocker did not enter")
-    t_sl = threading.Thread(target=_run_short_leader)
-    t_sl.start()
-    wait_until(lambda: coord.coalesce_participant_count("queued.timeout.slot") == 1, timeout_sec=2.0)
-    t_lf = threading.Thread(target=_run_long_follower)
-    t_lf.start()
-    wait_until(lambda: coord.coalesce_participant_count("queued.timeout.slot") == 2, timeout_sec=2.0)
-    time.sleep(0.10)
-    os_blk_rel.set()
-    t_ob.join(timeout=3.0)
-    t_sl.join(timeout=3.0)
-    t_lf.join(timeout=3.0)
-    check(
-        len(foll_exec_box) == 1 and foll_exec_box[0].is_follower and foll_exec_box[0].outcome == "shared_ok",
-        f"Follower did not survive queued short-timeout leader: {foll_exec_box}",
-    )
-    check(
-        len(lead_err_box) == 1 and isinstance(lead_err_box[0], YscbError)
-        and lead_err_box[0].detail.code == ErrorCode.TASK_TIMEOUT,
-        f"Timed-out queued leader did not receive TASK_TIMEOUT: {lead_err_box}",
-    )
 
 
 def _verify_step5_quiesce_draining_no_deadlock(tmp_root: Path) -> None:
@@ -1729,8 +1403,7 @@ def _verify_step5_quiesce_draining_no_deadlock(tmp_root: Path) -> None:
                 output_type=_Step5DrainOutDto,
                 dispatch_mode=DispatchMode.HYBRID,
                 resource_key="qstep5.slot",
-                concurrency_mode=ConcurrencyMode.COALESCE,
-                equivalence_fn=lambda r: r.eq_key,
+                concurrency_mode=ConcurrencyMode.SERIALIZE,
             )
 
         @property
@@ -1823,30 +1496,11 @@ def _verify_step5_quiesce_draining_no_deadlock(tmp_root: Path) -> None:
         sub_a_release.set()
         t_coal.join(timeout=3.0)
         t_quiesce.join(timeout=3.0)
-        check(len(coal_out) == 1 and coal_out[0].ok, f"COALESCE Step 5 failed during QUIESCE drain: {coal_out}")
+        check(len(coal_out) == 1 and coal_out[0].ok, f"SERIALIZE Step 5 failed during QUIESCE drain: {coal_out}")
         check(sub_b_ran.is_set(), "Step 5 second-wave subscriber blocked by QUIESCE draining")
         check(quiesce_ok == [True], f"Global QUIESCE failed to drain cleanly across Step 5: {quiesce_ok}")
     finally:
         disp.shutdown(grace_ms=200)
-
-    fl: StepFlight[str] = StepFlight(PriorityHandle(ExecutionPriority.FOREGROUND))
-    step_tok = CancellationToken()
-    turn_tok = CancellationToken()
-    slot_id, det_step4 = fl.add_caller(
-        FlightCallerRegistration("t_cancel", "t_cancel", (), step_tok, turn_tok, deadline=time.monotonic() + 5.0),
-        None,
-    )
-    check(slot_id >= 0 and det_step4 is not None, "StepFlight add_caller failed")
-    step_tok.cancel(reason="all_step_cancelled")
-    turn_tok.cancel(reason="all_turn_cancelled")
-    check(fl.effective_deadline() is None, f"Cancelled StepFlight must not return expired 0.0 deadline: {fl.effective_deadline()}")
-    check(fl.effective_post_step_deadline() is None, f"Cancelled StepFlight post_step deadline must be None: {fl.effective_post_step_deadline()}")
-    got_cancelled = False
-    try:
-        fl.run_or_await_post_step(slot_id, turn_tok, 1.0, lambda _c, _dl: "never")
-    except TaskCancelledException:
-        got_cancelled = True
-    check(got_cancelled, "Cancelled StepFlight post_step must raise TaskCancelledException")
 
 
 def _verify_watcher_poll_interval_and_env_lease_di(tmp_root: Path, venv_py: Path) -> None:
@@ -2295,12 +1949,6 @@ def _verify_daemon_flight_logs_ring_summary_and_core_sig_cache(tmp_root: Path, v
     th_df.start()
     try:
         check(ready_ev.wait(timeout=6.0), "Flight-log WorkspaceDaemon failed to reach READY")
-        sig_cache_hp = ws_df.join(".cache", "daemon", "core_sig_cache.json")
-        sig_doc = read_json_dict(sig_cache_hp)
-        check(
-            sig_doc is not None and isinstance(sig_doc.get("sig_probe.py"), list) and len(sig_doc["sig_probe.py"]) == 4,
-            f"Missing persisted core_sig_cache.json entry: {sig_doc}",
-        )
 
         cli_prof = ProfilerSession(root_name="cli_rpc_root")
         cli_out = disp_cli.invoke(
@@ -2361,69 +2009,6 @@ def _verify_daemon_flight_logs_ring_summary_and_core_sig_cache(tmp_root: Path, v
     perf_tids = [str(r.get("task_id")) for r in perf_recs]
     check("daemon.boot" in perf_tids and "daemon.reload" in perf_tids, f"Missing daemon boot/reload perf traces: {perf_tids}")
     check("space.echo_tier0" not in perf_tids, f"Daemon duplicated CLI-owned task perf record: {perf_tids}")
-
-    st_set = sig_probe.stat()
-    sentinel_a = "a" * 64
-    cached_doc = dict(read_json_dict(sig_cache_hp) or {})
-    cached_doc["sig_probe.py"] = [st_set.st_mtime_ns, st_set.st_size, st_set.st_ino, sentinel_a]
-    atomic_write_json(sig_cache_hp, cached_doc)
-
-    def _boot_and_read_sig_entry() -> list[object]:
-        d_probe = RuntimeDispatcher(
-            workspace_root=ws_df, cache_dir=ws_df.join(".cache"), module_provider=provider,
-            options=DispatcherHostOptions(is_daemon_host=True),
-        )
-        r_probe = FlightLogRouter(logs_dir, config=FlightLogConfig(enabled=False), daemon_boot_id="boot_cache")
-        wd_probe = WorkspaceDaemon(
-            workspace_root=ws_df, cache_dir=ws_df.join(".cache"), dispatcher=d_probe,
-            flight_log_router=r_probe, daemon_boot_id="boot_cache",
-        )
-        wd_probe.request_shutdown(force=True)
-        d_probe.shutdown(grace_ms=100)
-        r_probe.close()
-        after_doc = read_json_dict(sig_cache_hp) or {}
-        entry = after_doc.get("sig_probe.py")
-        check(isinstance(entry, list) and len(entry) == 4, f"Corrupted sig cache entry: {entry}")
-        return list(entry)
-
-    # 1. Settled file (-5s) with freshly written cache -> cache HIT
-    e_settled = _boot_and_read_sig_entry()
-    check(e_settled[3] == sentinel_a, f"Settled file ignored persisted core_sig_cache: {e_settled}")
-
-    # 2. Cross-boot cache_mtime_ns Racy-Clean: file & cache share stale timestamp (-5s, outside now_ns-20ms window)
-    sig_probe.write_text("SIG_VER = 2\n", encoding="utf-8")
-    stale_racy_ns = time.time_ns() - 5_000_000_000
-    os.utime(sig_probe, ns=(stale_racy_ns, stale_racy_ns))
-    st_stale = sig_probe.stat()
-    racy_cache_doc = dict(read_json_dict(sig_cache_hp) or {})
-    racy_cache_doc["sig_probe.py"] = [st_stale.st_mtime_ns, st_stale.st_size, st_stale.st_ino, "b" * 64]
-    atomic_write_json(sig_cache_hp, racy_cache_doc)
-    os.utime(sig_cache_hp.path, ns=(stale_racy_ns, stale_racy_ns))
-    e_racy_cache = _boot_and_read_sig_entry()
-    check(e_racy_cache[3] != "b" * 64, f"Cross-boot cache_mtime_ns Racy-Clean failed to recompute live SHA-256: {e_racy_cache}")
-    check(
-        sig_cache_hp.path.stat().st_mtime_ns > stale_racy_ns + 1_000_000_000,
-        "core_sig_cache.json mtime was not refreshed after cross-boot Racy-Clean recompute",
-    )
-
-    # 2b. Once refreshed cache mtime is ahead of file mtime, subsequent boot hits cache (no infinite re-hash)
-    sentinel_c = "c" * 64
-    post_doc = dict(read_json_dict(sig_cache_hp) or {})
-    post_doc["sig_probe.py"] = [st_stale.st_mtime_ns, st_stale.st_size, st_stale.st_ino, sentinel_c]
-    atomic_write_json(sig_cache_hp, post_doc)
-    e_post = _boot_and_read_sig_entry()
-    check(e_post[3] == sentinel_c, f"Refreshed core_sig_cache failed to settle after racy recompute: {e_post}")
-
-    # 3. Current-scan fresh/future Racy-Clean (+5s symmetric margin immune to Windows NTFS fsync jitter)
-    sig_probe.write_text("SIG_VER = 3\n", encoding="utf-8")
-    fresh_ns = time.time_ns() + 5_000_000_000
-    os.utime(sig_probe, ns=(fresh_ns, fresh_ns))
-    st_fresh = sig_probe.stat()
-    racy_fresh_doc = dict(read_json_dict(sig_cache_hp) or {})
-    racy_fresh_doc["sig_probe.py"] = [st_fresh.st_mtime_ns, st_fresh.st_size, st_fresh.st_ino, "d" * 64]
-    atomic_write_json(sig_cache_hp, racy_fresh_doc)
-    e_fresh = _boot_and_read_sig_entry()
-    check(e_fresh[3] != "d" * 64, f"Fresh-mtime Racy-Clean guard failed to recompute live SHA-256: {e_fresh}")
 
 
 def _verify_loader_autodiscovery(suite_root: Path) -> None:
@@ -3266,7 +2851,7 @@ def _write_reentry_and_bypass_probe_modules(ws_root: Path) -> None:
             "tasks": [
                 {"task_id": "prober.self_ping"},
                 {"task_id": "prober.bypass"},
-                {"task_id": "prober.coal_emit", "resource_key": "prober.rk", "concurrency_mode": "coalesce"},
+                {"task_id": "prober.coal_emit", "resource_key": "prober.rk", "concurrency_mode": "serialize"},
             ],
         },
         (
@@ -3302,7 +2887,7 @@ def _write_reentry_and_bypass_probe_modules(ws_root: Path) -> None:
             "        return PingRes(val=f'{blocked_pkg}:{blocked_bi}')\n\n"
             "class CoalEmitTask(Task[PingIn, PingRes]):\n"
             "    def __init__(self) -> None:\n"
-            "        self._m = TaskMetadata(TaskId('prober.coal_emit'), PingIn, PingRes, resource_key='prober.rk', concurrency_mode=ConcurrencyMode.COALESCE)\n"
+            "        self._m = TaskMetadata(TaskId('prober.coal_emit'), PingIn, PingRes, resource_key='prober.rk', concurrency_mode=ConcurrencyMode.SERIALIZE)\n"
             "    @property\n    def metadata(self) -> TaskMetadata[PingIn, PingRes]:\n        return self._m\n"
             "    def run(self, req: PingIn, ctx: TaskContext) -> PingRes:\n"
             "        ctx.emit(LOOP_EV, PingRes(val=req.x))\n        return PingRes(val=req.x)\n\n"
@@ -3349,7 +2934,7 @@ def _verify_scoped_builtins_lifecycle_reentry_and_coalesce_lineage(tmp_root: Pat
     provision_live_workspace(ws_hp.path)
     gate_probe = LifecycleReloadGate(ws_hp)
     noop_res = gate_probe.run_global_resume_guarded(None, lambda: True)
-    check(not noop_res.started and not noop_res.need_handoff, f"Unquiesced resume must be no-op: {noop_res}")
+    check(not noop_res.started and not noop_res.need_restart, f"Unquiesced resume must be no-op: {noop_res}")
     _write_reentry_and_bypass_probe_modules(ws_hp.path)
     rig_h = build_dispatcher_for_workspace(ws_hp, HostPath(venv_py), is_daemon_host=True, ttl_sec=10.0)
     _ACTIVE_REENTRY_DISPATCHERS[str(ws_hp)] = rig_h.dispatcher
@@ -3376,19 +2961,17 @@ def run_runtime_daemon_suite(tmp_root: Path, venv_py: Path) -> None:
     suite_root = tmp_root / "domain_runtime_daemon"
     suite_root.mkdir(parents=True, exist_ok=True)
     try:
-        log("[RUNTIME-DAEMON] Verifying COALESCE single-flight, priority elevation, and cancel survival...")
+        log("[RUNTIME-DAEMON] Verifying SERIALIZE, PREEMPT, and reentrancy guard...")
         _verify_coalesce_and_reentrancy(suite_root)
-        log("[RUNTIME-DAEMON] Verifying COALESCE edge cases, degradation, reentrancy, and PREEMPT...")
+        log("[RUNTIME-DAEMON] Verifying coordinator edge cases, reentrancy, and PREEMPT...")
         _verify_coord_edge_cases(suite_root)
-        log("[RUNTIME-DAEMON] Verifying queued COALESCE leader cancel and short-timeout survival...")
-        _verify_queued_coalesce_leader_cancel_and_timeout(suite_root)
-        log("[RUNTIME-DAEMON] Verifying Step 5 QUIESCE draining exemption and cancel deadline semantics...")
+        log("[RUNTIME-DAEMON] Verifying Step 5 QUIESCE draining exemption...")
         _verify_step5_quiesce_draining_no_deadlock(suite_root)
-        log("[RUNTIME-DAEMON] Verifying Step 5 cycle error, CrossProcessLockPaths, and cross-proc SERIALIZE...")
+        log("[RUNTIME-DAEMON] Verifying Step 5 cycle error and same-process Tier 0->1 SERIALIZE...")
         _verify_step5_cycle_and_cross_proc_reentrancy(suite_root, venv_py)
         log("[RUNTIME-DAEMON] Verifying Global QUIESCE barrier, lease auto-heal, and reload deferral...")
         _verify_global_quiesce_and_controls(suite_root, venv_py)
-        log("[RUNTIME-DAEMON] Verifying diagnostics isolation, core diff SHA-256, and handoff...")
+        log("[RUNTIME-DAEMON] Verifying diagnostics isolation, in-memory core change detection, and clean shutdown...")
         _verify_core_diff_handoff_and_diagnostics(suite_root, venv_py)
         log("[RUNTIME-DAEMON] Verifying IdleTtlMonitor, PeriodicTriggerLoop, and Tier1WorkerPool stop...")
         _verify_ttl_periodic_and_worker_pool_stop(suite_root, venv_py)
@@ -3560,8 +3143,8 @@ def _verify_quiesce_dynamic_routes_coalesce_cascade_and_late_modules_watch(tmp_r
         d_th.join(timeout=5.0)
         disp.shutdown(grace_ms=200)
 
-    # Verify COALESCE post-step cascade does not inherit primary single-step timeout_ms
-    ws_c = HostPath(tmp_root / "coalesce_cascade_deadline")
+    # Verify SERIALIZE post-step cascade does not inherit primary single-step timeout_ms
+    ws_c = HostPath(tmp_root / "serialize_cascade_deadline")
     (ws_c.path / ".cache").mkdir(parents=True, exist_ok=True)
     mod_c = ws_c.path / ".modules" / "casc"
     mod_c.mkdir(parents=True, exist_ok=True)
@@ -3576,7 +3159,7 @@ def _verify_quiesce_dynamic_routes_coalesce_cascade_and_late_modules_watch(tmp_r
         "PING2 = define_event('casc.ping2', PingPayload)\n"
         "class CascMod(Module):\n"
         "    id = 'casc'\n"
-        "    @task(lock='rk_casc', concurrency=ConcurrencyMode.COALESCE, timeout_ms=160)\n"
+        "    @task(lock='rk_casc', concurrency=ConcurrencyMode.SERIALIZE, timeout_ms=160)\n"
         "    def primary(self, ctx: TaskContext) -> list[str]:\n"
         "        _ = self\n"
         "        time.sleep(0.10)\n"
@@ -3623,29 +3206,16 @@ def _verify_quiesce_dynamic_routes_coalesce_cascade_and_late_modules_watch(tmp_r
     finally:
         disp_c.shutdown(grace_ms=200)
 
-    # Verify dynamic COALESCE follower extension + leader immediate exit, and quiesce admission timeout
+    # Verify quiesce admission timeout
     guard_ws = HostPath(tmp_root / "dyn_guard_ws")
     guard_mod_dir = guard_ws.path / ".modules" / "dprobe"
     guard_mod_dir.mkdir(parents=True, exist_ok=True)
     (guard_mod_dir / "module_entry.py").write_text(
         "\n".join(
             (
-                "import time",
-                "from core.surface.sdk import ConcurrencyMode, Module, TaskContext, task",
+                "from core.surface.sdk import Module, TaskContext, task",
                 "class DProbe(Module):",
                 "    id = 'dprobe'",
-                "    @task(lock='dyn_rk', concurrency=ConcurrencyMode.COALESCE, timeout_ms=800)",
-                "    def shared_work(self, ctx: TaskContext) -> str:",
-                "        _ = self",
-                "        entered_p = ctx.workspace_root.path / '.shared_work_entered'",
-                "        release_p = ctx.workspace_root.path / '.shared_work_release'",
-                "        entered_p.write_text('1', encoding='utf-8')",
-                "        deadline = time.monotonic() + 5.0",
-                "        while not release_p.exists() and time.monotonic() < deadline:",
-                "            ctx.cancel_token.raise_if_cancelled()",
-                "            time.sleep(0.005)",
-                "        ctx.cancel_token.raise_if_cancelled()",
-                "        return 'completed_for_follower'",
                 "    @task(timeout_ms=120)",
                 "    def fast_quiesce(self, ctx: TaskContext) -> str:",
                 "        _ = (self, ctx)",
@@ -3687,43 +3257,6 @@ def _verify_quiesce_dynamic_routes_coalesce_cascade_and_late_modules_watch(tmp_r
     th_dp = threading.Thread(target=daemon_dp.run_forever, daemon=True)
     th_dp.start()
     try:
-        dp_results: dict[str, tuple[bool, Optional[ErrorCode], object]] = {}
-        shared_entered_f = guard_ws.path / ".shared_work_entered"
-        shared_release_f = guard_ws.path / ".shared_work_release"
-        leader_exited = threading.Event()
-
-        def _leader_call() -> None:
-            o_l = disp_dp.invoke(InvokeRequest(TaskId("dprobe.shared_work"), {}, guard_ws, guard_ws))
-            dp_results["leader"] = (o_l.ok, o_l.error.code if o_l.error else None, o_l.value)
-            leader_exited.set()
-
-        def _follower_call() -> None:
-            o_f = disp_dp.invoke(InvokeRequest(TaskId("dprobe.shared_work"), {}, guard_ws, guard_ws))
-            dp_results["follower"] = (o_f.ok, o_f.error.code if o_f.error else None, o_f.value)
-
-        tl = threading.Thread(target=_leader_call)
-        tf = threading.Thread(target=_follower_call)
-        tl.start()
-        try:
-            wait_until(shared_entered_f.exists, timeout_sec=3.0)
-            time.sleep(0.35)
-            tf.start()
-            wait_coalesce_count(disp_dp, "dyn_rk", 2, timeout_sec=3.0)
-            leader_done_before_release = leader_exited.wait(timeout=3.0) and (not shared_release_f.exists())
-        finally:
-            shared_release_f.write_text("go", encoding="utf-8")
-            tl.join(timeout=5.0)
-            if tf.is_alive() or tf.ident is not None:
-                tf.join(timeout=5.0)
-        check(
-            leader_done_before_release
-            and dp_results["leader"][0] is False
-            and dp_results["leader"][1] == ErrorCode.TASK_TIMEOUT
-            and dp_results["follower"][0] is True
-            and dp_results["follower"][2] == "completed_for_follower",
-            f"Expected immediate leader timeout exit before work release while follower completes cleanly: {dp_results}",
-        )
-
         ep_wait_dl = time.monotonic() + 5.0
         while probe_daemon_endpoint(HostPath(guard_ws.path / ".cache"), guard_ws) is None and time.monotonic() < ep_wait_dl:
             time.sleep(0.02)
@@ -3866,7 +3399,6 @@ def _verify_quiesce_dynamic_routes_coalesce_cascade_and_late_modules_watch(tmp_r
     coord_b = ResourceCoordinator(cache_dir=xws_b.join(".cache"), workspace_root=xws_b, is_daemon_host=True)
     spec_a = ResourceAcquireSpec(
         resource_key="shared_label_db",
-        equiv_key=None,
         mode=ConcurrencyMode.PREEMPT,
         priority=ExecutionPriority.FOREGROUND,
         turn_id="turn_a",
@@ -3876,7 +3408,6 @@ def _verify_quiesce_dynamic_routes_coalesce_cascade_and_late_modules_watch(tmp_r
     )
     spec_b = ResourceAcquireSpec(
         resource_key="shared_label_db",
-        equiv_key=None,
         mode=ConcurrencyMode.PREEMPT,
         priority=ExecutionPriority.FOREGROUND,
         turn_id="turn_b",
@@ -3886,15 +3417,15 @@ def _verify_quiesce_dynamic_routes_coalesce_cascade_and_late_modules_watch(tmp_r
     )
     nested_res = coord_a.execute(
         spec_a,
-        lambda _pa, _ca, _fa: coord_b.execute(spec_b, lambda _pb, _cb, _fb: "ok_xws").outcome,
+        lambda _pa, _ca: coord_b.execute(spec_b, lambda _pb, _cb: "ok_xws").outcome,
     )
     check(nested_res.outcome == "ok_xws", f"Cross-workspace PREEMPT on distinct workspaces must not collide: {nested_res}")
 
-    # Verify COALESCE with allow_step_coalesce=False behaves as non-preemptible SERIALIZE while preserving ILLEGAL_LOCK_REENTRANCY
+    # Verify SERIALIZE holder is non-preemptible by foreground PREEMPT caller
     entered_deg = threading.Event()
     deg_cancelled = threading.Event()
 
-    def _hold_degraded_coalesce(_ph: PriorityHandle, ctok: CancellationToken, _fl: object) -> str:
+    def _hold_serial_bg(_ph: PriorityHandle, ctok: CancellationToken) -> str:
         entered_deg.set()
         time.sleep(0.08)
         if ctok.is_cancelled:
@@ -3904,9 +3435,7 @@ def _verify_quiesce_dynamic_routes_coalesce_cascade_and_late_modules_watch(tmp_r
     deg_coord = ResourceCoordinator(cache_dir=xws_a.join(".cache"), workspace_root=xws_a, is_daemon_host=True)
     deg_spec = ResourceAcquireSpec(
         resource_key="deg_rk",
-        equiv_key="eq_deg",
-        mode=ConcurrencyMode.COALESCE,
-        allow_step_coalesce=False,
+        mode=ConcurrencyMode.SERIALIZE,
         priority=ExecutionPriority.BACKGROUND,
         turn_id="turn_bg_deg",
         call_stack=((xws_a, TaskId("alpha.bg")),),
@@ -3914,14 +3443,13 @@ def _verify_quiesce_dynamic_routes_coalesce_cascade_and_late_modules_watch(tmp_r
         call_tree_id="tree_bg_deg",
     )
     bg_holder_th = threading.Thread(
-        target=lambda: deg_coord.execute(deg_spec, _hold_degraded_coalesce),
+        target=lambda: deg_coord.execute(deg_spec, _hold_serial_bg),
         daemon=True,
     )
     bg_holder_th.start()
-    check(entered_deg.wait(timeout=2.0), "Background degraded COALESCE holder failed to start")
+    check(entered_deg.wait(timeout=2.0), "Background SERIALIZE holder failed to start")
     fg_pre_spec = ResourceAcquireSpec(
         resource_key="deg_rk",
-        equiv_key=None,
         mode=ConcurrencyMode.PREEMPT,
         priority=ExecutionPriority.FOREGROUND,
         turn_id="turn_fg_pre",
@@ -3929,78 +3457,16 @@ def _verify_quiesce_dynamic_routes_coalesce_cascade_and_late_modules_watch(tmp_r
         cancel_token=CancellationToken(),
         call_tree_id="tree_fg_pre",
     )
-    fg_out = deg_coord.execute(fg_pre_spec, lambda _p, _c, _f: "fg_after_serial")
+    fg_out = deg_coord.execute(fg_pre_spec, lambda _p, _c: "fg_after_serial")
     bg_holder_th.join(timeout=2.0)
     check(
         fg_out.outcome == "fg_after_serial" and not deg_cancelled.is_set(),
-        "Non-coalescible COALESCE holder must run non-preemptibly like SERIALIZE",
+        "SERIALIZE holder must run non-preemptibly against foreground PREEMPT",
     )
 
-    # Verify WorkspaceDaemon.__init__ does not overwrite core_sig_cache.json when daemon.lock is held by live daemon
     lock_guard_dir = tmp_root / "sig_lock_guard_ws"
     provision_live_workspace(lock_guard_dir)
     lock_guard_ws = HostPath(lock_guard_dir / ".yscb")
-    sig_file_hp = lock_guard_ws.join(".cache", "daemon", "core_sig_cache.json")
-    core_probe_py = lock_guard_ws.path / ".modules" / "core" / "lock_probe.py"
-    core_probe_py.parent.mkdir(parents=True, exist_ok=True)
-    core_probe_py.write_text("LOCK_PROBE = 1\n", encoding="utf-8")
-    racy_ts = time.time_ns() + 5_000_000_000
-    os.utime(core_probe_py, ns=(racy_ts, racy_ts))
-    st_lp = core_probe_py.stat()
-    sentinel_locked = "e" * 64
-    atomic_write_json(sig_file_hp, {"lock_probe.py": [st_lp.st_mtime_ns, st_lp.st_size, st_lp.st_ino, sentinel_locked]})
-    held_daemon_lock = FileLock(lock_guard_ws.join(".cache", "daemon", "daemon.lock"), allow_transitions=False)
-    check(held_daemon_lock.acquire(blocking=False), "Failed to acquire standalone daemon.lock for test")
-    try:
-        d_contended = RuntimeDispatcher(
-            workspace_root=lock_guard_ws,
-            cache_dir=lock_guard_ws.join(".cache"),
-            module_provider=ManifestModuleProvider(lock_guard_ws, HostPath(sys.executable)),
-            options=DispatcherHostOptions(is_daemon_host=True),
-        )
-        r_contended = FlightLogRouter(lock_guard_ws.join("logs"), config=FlightLogConfig(enabled=False), daemon_boot_id="contended_b")
-        wd_contended = WorkspaceDaemon(
-            workspace_root=lock_guard_ws,
-            cache_dir=lock_guard_ws.join(".cache"),
-            dispatcher=d_contended,
-            flight_log_router=r_contended,
-            daemon_boot_id="contended_b",
-        )
-        wd_contended.request_shutdown(force=True)
-        d_contended.shutdown(grace_ms=100)
-        r_contended.close()
-        still_doc = read_json_dict(sig_file_hp) or {}
-        still_entry = still_doc.get("lock_probe.py")
-        check(
-            isinstance(still_entry, list) and len(still_entry) == 4 and still_entry[3] == sentinel_locked,
-            f"Contended WorkspaceDaemon.__init__ clobbered active daemon core_sig_cache.json: {still_entry}",
-        )
-    finally:
-        held_daemon_lock.release()
-    # Positive control: when daemon.lock is NOT held, WorkspaceDaemon.__init__ refreshes .cache/daemon/core_sig_cache.json
-    d_uncontended = RuntimeDispatcher(
-        workspace_root=lock_guard_ws,
-        cache_dir=lock_guard_ws.join(".cache"),
-        module_provider=ManifestModuleProvider(lock_guard_ws, HostPath(sys.executable)),
-        options=DispatcherHostOptions(is_daemon_host=True),
-    )
-    r_uncontended = FlightLogRouter(lock_guard_ws.join("logs"), config=FlightLogConfig(enabled=False), daemon_boot_id="uncontended_b")
-    wd_uncontended = WorkspaceDaemon(
-        workspace_root=lock_guard_ws,
-        cache_dir=lock_guard_ws.join(".cache"),
-        dispatcher=d_uncontended,
-        flight_log_router=r_uncontended,
-        daemon_boot_id="uncontended_b",
-    )
-    wd_uncontended.request_shutdown(force=True)
-    d_uncontended.shutdown(grace_ms=100)
-    r_uncontended.close()
-    refreshed_doc = read_json_dict(sig_file_hp) or {}
-    refreshed_entry = refreshed_doc.get("lock_probe.py")
-    check(
-        isinstance(refreshed_entry, list) and len(refreshed_entry) == 4 and refreshed_entry[3] != sentinel_locked,
-        f"Unlocked WorkspaceDaemon.__init__ positive control did not write .cache/daemon/core_sig_cache.json: {refreshed_entry}",
-    )
 
     precancel_tok = CancellationToken()
     precancel_tok.cancel(reason="preempted before cold start", preempted=True)
@@ -4090,127 +3556,6 @@ def _verify_quiesce_dynamic_routes_coalesce_cascade_and_late_modules_watch(tmp_r
         )
     finally:
         fspec_disp.shutdown(grace_ms=100)
-
-    # Verify Tier 0 equivalence_fn worker propagates TLS scopes and holds reload gate across timeout detachment via public RuntimeDispatcher
-    eq_entered = threading.Event()
-    eq_release = threading.Event()
-    eq_tls_seen: dict[str, object] = {}
-
-    class _SlowEquivTask(Task[EchoInDto, SimpleOutDto]):
-        @property
-        def metadata(self) -> TaskMetadata[EchoInDto, SimpleOutDto]:
-            return TaskMetadata(
-                task_id=TaskId("eq_guard.coal"),
-                input_type=EchoInDto,
-                output_type=SimpleOutDto,
-                resource_key="eq_guard.slot",
-                concurrency_mode=ConcurrencyMode.COALESCE,
-                equivalence_fn=self._eq_fn,
-            )
-
-        def _eq_fn(self, req_in: EchoInDto) -> str:
-            eq_tls_seen["tree_id"] = resolve_active_call_tree_id()
-            caller_m = resolve_active_caller_module()
-            eq_tls_seen["caller_mod"] = caller_m.value if caller_m is not None else ""
-            eq_tls_seen["cross_ws"] = is_active_cross_workspace_call()
-            eq_entered.set()
-            if req_in.tag == "hang":
-                eq_release.wait(timeout=3.0)
-            return req_in.tag
-
-        def run(self, req_in: EchoInDto, ctx: TaskContext) -> SimpleOutDto:
-            _ = ctx
-            return SimpleOutDto(ok_msg=req_in.tag, pid=0)
-
-    class _SlowEquivMod(YscbModule):
-        @property
-        def module_id(self) -> ModuleId:
-            return ModuleId("eq_guard")
-
-        def tasks(self) -> Sequence[BoundTask]:
-            return (_SlowEquivTask(),)
-
-    eq_ws_dir = tmp_root / "eq_bounded_guard_ws"
-    (eq_ws_dir / ".modules" / "eq_guard").mkdir(parents=True, exist_ok=True)
-    eq_ws = HostPath(eq_ws_dir)
-
-    class _EqDiskProv:
-        def list_modules(self) -> Sequence[ModuleDescriptor]:
-            return (ModuleDescriptor(ModuleId("eq_guard"), eq_ws.join(".modules", "eq_guard")),)
-
-        def get_module(self, module_id: ModuleId) -> Optional[ModuleDescriptor]:
-            if module_id == ModuleId("eq_guard"):
-                return ModuleDescriptor(ModuleId("eq_guard"), eq_ws.join(".modules", "eq_guard"))
-            return None
-
-        def reload(self) -> None:
-            return None
-
-    orig_ldr_art = ProtectedModuleLoader.load_module_artifact
-
-    def _mock_eq_artifact(self_ldr: ProtectedModuleLoader, desc: ModuleDescriptor) -> LoadedModuleArtifact:
-        if desc.module_id == ModuleId("eq_guard"):
-            return LoadedModuleArtifact(instance=_SlowEquivMod(), package_key="yscb_eq_guard_probe")
-        return orig_ldr_art(self_ldr, desc)
-
-    with mock.patch.object(ProtectedModuleLoader, "load_module_artifact", _mock_eq_artifact):
-        eq_disp = RuntimeDispatcher(
-            workspace_root=eq_ws,
-            cache_dir=eq_ws.join(".cache"),
-            module_provider=_EqDiskProv(),
-            options=DispatcherHostOptions(
-                is_daemon_host=True,
-                connection_config=DaemonConnectionConfig(enabled=False, auto_spawn=False),
-            ),
-        )
-        try:
-            eq_tok = CancellationToken()
-            inv_res_box: list[TaskOutcome[SimpleOutDto]] = []
-            inv_th = threading.Thread(
-                target=lambda: inv_res_box.append(
-                    eq_disp.invoke(
-                        InvokeRequest(
-                            task_id=TaskId("eq_guard.coal"),
-                            raw_input={"tag": "hang"},
-                            workspace_root=eq_ws,
-                            caller_cwd=eq_ws,
-                            propagation=CallPropagationContext(
-                                call_tree_id="tree_eq_tls_99",
-                            ),
-                        ),
-                        output_type=SimpleOutDto,
-                        cancel_token=eq_tok,
-                    )
-                )
-            )
-            inv_th.start()
-            check(eq_entered.wait(timeout=2.0), "Tier 0 equivalence worker did not start")
-            eq_tok.cancel(reason="abort hang")
-            inv_th.join(timeout=2.0)
-            check(len(inv_res_box) == 1 and not inv_res_box[0].ok, f"Expected cancelled InvokeRequest, got {inv_res_box}")
-            reload_done = threading.Event()
-            rel_th = threading.Thread(
-                target=lambda: (
-                    eq_disp.reload_affected_modules(frozenset({ModuleId("eq_guard")}), grace_ms=3000),
-                    reload_done.set(),
-                )
-            )
-            rel_th.start()
-            time.sleep(0.06)
-            check(
-                not reload_done.is_set(),
-                "reload_affected_modules bypassed active detached Tier 0 equivalence worker before it exited",
-            )
-            eq_release.set()
-            check(reload_done.wait(timeout=3.0), "reload_affected_modules did not finish after detached Tier 0 worker exited")
-            rel_th.join(timeout=1.0)
-            check(
-                eq_tls_seen == {"tree_id": "tree_eq_tls_99", "caller_mod": "eq_guard", "cross_ws": False},
-                f"Tier 0 equivalence worker missed TLS propagation: {eq_tls_seen}",
-            )
-        finally:
-            eq_release.set()
-            eq_disp.shutdown(grace_ms=100)
 
 
 def _verify_boot_file_cleanup_and_tier0_slot_aba(tmp_root: Path, venv_py: Path) -> None:

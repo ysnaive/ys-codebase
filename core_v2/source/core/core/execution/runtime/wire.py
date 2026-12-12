@@ -62,7 +62,6 @@ class WorkerCommandKind(Enum):
     """Master派Tier1命令列舉，不可變"""
     WARMUP = "warmup"
     UNLOAD_MODULES = "unload_modules"
-    COMPUTE_EQUIV = "compute_equiv"
     MAP_BATCH = "map_batch"
     RUN_STEP = "run_step"
 
@@ -200,14 +199,6 @@ class WorkerUnloadReply:
 
 
 @dataclass(frozen=True, slots=True)
-class WorkerEquivReply:
-    """凍結等價鍵成敗與鍵值回應"""
-    ok: bool
-    equiv_key: str = ""
-    error: Optional[ErrorDetail] = None
-
-
-@dataclass(frozen=True, slots=True)
 class WorkerMapBatchReply:
     """凍結事件映射成敗與輸入回應"""
     ok: bool
@@ -265,7 +256,6 @@ class WorkerCallbackReply:
     error: Optional[ErrorDetail] = None
     event_diagnostics: tuple[ErrorDetail, ...] = ()
     teardown_diagnostics: tuple[ErrorDetail, ...] = ()
-    coalesced: bool = False
     executed_hot: bool = False
     fatal_abort_turn: bool = False
 
@@ -299,7 +289,6 @@ class DaemonRpcInvokeReply:
     event_diagnostics: tuple[ErrorDetail, ...] = ()
     teardown_diagnostics: tuple[ErrorDetail, ...] = ()
     invoked_tasks: tuple[tuple[HostPath, TaskId], ...] = ()
-    coalesced: bool = False
     profiler_tree: Optional[JsonValue] = None
     rendered_text: Optional[str] = None
     exit_code: Optional[int] = None
@@ -307,7 +296,6 @@ class DaemonRpcInvokeReply:
     def __post_init__(self) -> None:
         """入欄位->強驗型別深度淨樹->過或拋"""
         require_pure_bool(self.ok, "DaemonRpcInvokeReply.ok")
-        require_pure_bool(self.coalesced, "DaemonRpcInvokeReply.coalesced")
         if self.error is not None and not isinstance(self.error, ErrorDetail):
             raise ValueError("DaemonRpcInvokeReply.error must be ErrorDetail or None.")
         if self.rendered_text is not None and type(self.rendered_text) is not str:

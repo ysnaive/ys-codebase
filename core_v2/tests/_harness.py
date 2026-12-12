@@ -111,7 +111,6 @@ class SandboxOutDto:
 @dataclass(frozen=True, slots=True)
 class CoordProbeOut:
     ok_tag: str
-    coalesced_sub: bool = False
 
 
 ECHO_TIER0_META: Final[TaskMetadata[EchoInDto, SimpleOutDto]] = TaskMetadata(
@@ -244,20 +243,6 @@ def wait_file_marker(marker: Path, timeout_sec: float = 2.0) -> None:
     raise AssertionError(f"Timed out waiting for marker {marker.name}")
 
 
-def wait_coalesce_count(
-    coord: RuntimeDispatcher,
-    resource_key: str,
-    min_count: int,
-    timeout_sec: float = 4.0,
-) -> None:
-    dl = time.monotonic() + timeout_sec
-    while time.monotonic() < dl:
-        if coord.coordinator.coalesce_participant_count(resource_key) >= min_count:
-            return
-        time.sleep(0.01)
-    raise AssertionError(f"Timed out waiting for coalesce_participant_count({resource_key!r}) >= {min_count}")
-
-
 def wait_for_daemon_online(ws: HostPath, timeout_sec: float = 15.0) -> JsonObject:
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
@@ -286,8 +271,6 @@ def _recorded_daemon_pids(cache_dir: HostPath) -> tuple[int, ...]:
 
 
 def _has_pending_daemon_lease(cache_dir: HostPath) -> bool:
-    if read_json_dict(cache_dir.join("daemon", "handoff_lease.json")) is not None:
-        return True
     return any(is_process_alive(p) for p in _recorded_daemon_pids(cache_dir))
 
 
@@ -913,21 +896,6 @@ class BadSelfPreemptInnerTask(Task[EmptyIn, SimpleOut]):
     def run(self, req: EmptyIn, ctx: TaskContext) -> SimpleOut:
         return SimpleOut(ok_msg="inner")
 
-class BadSelfCoalesceTask(Task[EmptyIn, SimpleOut]):
-    @property
-    def metadata(self) -> TaskMetadata[EmptyIn, SimpleOut]:
-        return TaskMetadata(TaskId("space.bad_self_coalesce"), EmptyIn, SimpleOut, resource_key="self_c", concurrency_mode=ConcurrencyMode.SERIALIZE)
-    def run(self, req: EmptyIn, ctx: TaskContext) -> SimpleOut:
-        ctx.call("space.bad_self_coalesce_inner", EmptyIn())
-        return SimpleOut(ok_msg="unexpected")
-
-class BadSelfCoalesceInnerTask(Task[EmptyIn, SimpleOut]):
-    @property
-    def metadata(self) -> TaskMetadata[EmptyIn, SimpleOut]:
-        return TaskMetadata(TaskId("space.bad_self_coalesce_inner"), EmptyIn, SimpleOut, resource_key="self_c", concurrency_mode=ConcurrencyMode.COALESCE)
-    def run(self, req: EmptyIn, ctx: TaskContext) -> SimpleOut:
-        return SimpleOut(ok_msg="inner")
-
 class CycleATask(Task[EmptyIn, SimpleOut]):
     @property
     def metadata(self) -> TaskMetadata[EmptyIn, SimpleOut]:
@@ -1021,7 +989,7 @@ class SpaceModule(YscbModule):
             Tier0TimeoutTask(), GiantReplyTask(), OrchestrateChildWsTask(), RemoveAndInstallTask(),
             UpgradeCoreTask(), ReloadTask(), PartialCommitParentTask(), BadHotMutateTask(),
             BadHotCoreMutateTask(), BadEscalateTask(), BadSelfPreemptTask(), BadSelfPreemptInnerTask(),
-            BadSelfCoalesceTask(), BadSelfCoalesceInnerTask(), CycleATask(), CycleBTask(),
+            CycleATask(), CycleBTask(),
             EvCycleStartTask(), EvCycleSub1Task(), EvCycleSub2Task(), MixCycleEmitTask(), MixCycleSubTask(),
         )
 
@@ -1111,7 +1079,7 @@ class VscSyncTask(Task[VscSyncIn, VscOut]):
     def metadata(self) -> TaskMetadata[VscSyncIn, VscOut]:
         return TaskMetadata(
             TaskId("vsc.sync"), VscSyncIn, VscOut,
-            resource_key="vsc", concurrency_mode=ConcurrencyMode.COALESCE,
+            resource_key="vsc", concurrency_mode=ConcurrencyMode.SERIALIZE,
             equivalence_fn=lambda _req: "vsc_canonical_all",
             subscriptions=(EventSubscriptionSpec(EventId("space.reloaded"), lambda _p: VscSyncIn(), payload_type=EmptyIn),),
         )
@@ -1516,7 +1484,7 @@ class AstModule(YscbModule):
             def metadata(self) -> TaskMetadata[AstSyncIn, AstSyncOut]:
                 return TaskMetadata(
                     TaskId("ast.sync"), AstSyncIn, AstSyncOut,
-                    resource_key="ast", concurrency_mode=ConcurrencyMode.COALESCE,
+                    resource_key="ast", concurrency_mode=ConcurrencyMode.SERIALIZE,
                     subscriptions=(
                         EventSubscriptionSpec(
                             EventId("space.updated"),
@@ -1604,11 +1572,11 @@ class BgIndexIn:
 
 AST_SYNC_META: TaskMetadata[AstSyncIn, AstSyncOut] = TaskMetadata(
     TaskId("ast.sync"), AstSyncIn, AstSyncOut,
-    resource_key="ast", concurrency_mode=ConcurrencyMode.COALESCE,
+    resource_key="ast", concurrency_mode=ConcurrencyMode.SERIALIZE,
 )
 KDB_INDEX_META: TaskMetadata[IndexIn, IndexOut] = TaskMetadata(
     TaskId("kdb.index"), IndexIn, IndexOut,
-    resource_key="kdb", concurrency_mode=ConcurrencyMode.COALESCE,
+    resource_key="kdb", concurrency_mode=ConcurrencyMode.SERIALIZE,
 )
 TRIGGER_FAIL_EV = EventMetadata(EventId("kdb.trigger_step5_fail"), SearchIn, EventOrdering.UNORDERED)
 
@@ -1633,8 +1601,6 @@ class SearchTask(Task[SearchIn, SearchOut]):
             idx_out = ctx.call(KDB_INDEX_META.task_id, idx_in, output_type=KDB_INDEX_META.output_type)
             if not idx_out.ok:
                 raise RuntimeError(f"Sync index failed: {idx_out.error}")
-            if req.query == "cross_layer_must_coalesce" and not idx_out.coalesced:
-                raise RuntimeError("Expected nested kdb.index to coalesce with in-flight top-level kdb.index!")
         if req.sleep_ms > 0:
             atomic_write_json(ctx.workspace_root.join(".cache", "kdb_search_in.json"), {"q": req.query})
         for _ in range(req.sleep_ms // 20 if req.sleep_ms > 0 else 0):
@@ -1711,7 +1677,7 @@ class FailSubTask(Task[SearchIn, SearchOut]):
         return TaskMetadata(
             TaskId("kdb.fail_sub"), SearchIn, SearchOut,
             exposure=TaskExposure.INTERNAL_TRIGGER,
-            resource_key="kdb_fail_sub_res", concurrency_mode=ConcurrencyMode.COALESCE,
+            resource_key="kdb_fail_sub_res", concurrency_mode=ConcurrencyMode.SERIALIZE,
             subscriptions=(EventSubscriptionSpec(EventId("kdb.trigger_step5_fail"), lambda _p: SearchIn(query="x"), payload_type=SearchIn),),
         )
     def run(self, req: SearchIn, ctx: TaskContext) -> SearchOut:
@@ -1880,15 +1846,14 @@ class ProbeIn:
 @dataclass(frozen=True, slots=True)
 class ProbeOut:
     ok_tag: str
-    coalesced_sub: bool = False
 
 EV_SLOW = EventMetadata(EventId("cprobe.slow_ev"), ProbeIn, EventOrdering.UNORDERED)
 EV_CYC = EventMetadata(EventId("cprobe.cyc_ev"), ProbeIn, EventOrdering.UNORDERED)
 EV_ORPH = EventMetadata(EventId("cprobe.orph_ev"), ProbeIn, EventOrdering.UNORDERED)
 CHILD_META = TaskMetadata(TaskId("cprobe.child_slow"), ProbeIn, ProbeOut, resource_key="cp_child", concurrency_mode=ConcurrencyMode.SERIALIZE)
-COAL_C1B_META = TaskMetadata(TaskId("cprobe.coal_c1b"), ProbeIn, ProbeOut, resource_key="cp_c1b", concurrency_mode=ConcurrencyMode.COALESCE)
-COAL_C2_META = TaskMetadata(TaskId("cprobe.coal_c2"), ProbeIn, ProbeOut, resource_key="cp_c2", concurrency_mode=ConcurrencyMode.COALESCE, equivalence_fn=lambda r: f"c2:{r.mode}:{r.hold_ms}")
-COAL_C3_META = TaskMetadata(TaskId("cprobe.coal_c3"), ProbeIn, ProbeOut, resource_key="cp_c3", concurrency_mode=ConcurrencyMode.COALESCE, timeout_ms=520)
+COAL_C1B_META = TaskMetadata(TaskId("cprobe.coal_c1b"), ProbeIn, ProbeOut, resource_key="cp_c1b", concurrency_mode=ConcurrencyMode.SERIALIZE)
+COAL_C2_META = TaskMetadata(TaskId("cprobe.coal_c2"), ProbeIn, ProbeOut, resource_key="cp_c2", concurrency_mode=ConcurrencyMode.SERIALIZE, equivalence_fn=lambda r: f"c2:{r.mode}:{r.hold_ms}")
+COAL_C3_META = TaskMetadata(TaskId("cprobe.coal_c3"), ProbeIn, ProbeOut, resource_key="cp_c3", concurrency_mode=ConcurrencyMode.SERIALIZE, timeout_ms=520)
 
 class ChildSlowTask(Task[ProbeIn, ProbeOut]):
     @property
@@ -1934,7 +1899,7 @@ class OuterJoinC1bTask(Task[ProbeIn, ProbeOut]):
         r = ctx.call(COAL_C1B_META.task_id, req, output_type=COAL_C1B_META.output_type)
         if not r.ok:
             raise RuntimeError(f"c1b join failed: {r.error}")
-        return ProbeOut(ok_tag="joined_ok", coalesced_sub=r.coalesced)
+        return ProbeOut(ok_tag="joined_ok")
 
 class CoalC2Task(Task[ProbeIn, ProbeOut]):
     @property
@@ -1962,18 +1927,18 @@ class OuterC2Task(Task[ProbeIn, ProbeOut]):
         for _ in range(req.after_ms // 15):
             ctx.cancel_token.raise_if_cancelled()
             time.sleep(0.015)
-        return ProbeOut(ok_tag="outer_c2_ok", coalesced_sub=r.coalesced)
+        return ProbeOut(ok_tag="outer_c2_ok")
 
 class OuterC2HopTask(Task[ProbeIn, ProbeOut]):
     @property
     def metadata(self) -> TaskMetadata[ProbeIn, ProbeOut]:
-        return TaskMetadata(TaskId("cprobe.outer_c2_hop"), ProbeIn, ProbeOut, resource_key="cp_hop", concurrency_mode=ConcurrencyMode.COALESCE)
+        return TaskMetadata(TaskId("cprobe.outer_c2_hop"), ProbeIn, ProbeOut, resource_key="cp_hop", concurrency_mode=ConcurrencyMode.SERIALIZE)
     def run(self, req: ProbeIn, ctx: TaskContext) -> ProbeOut:
         time.sleep(0.03)
         r = ctx.call(COAL_C2_META.task_id, req, output_type=COAL_C2_META.output_type)
         if not r.ok:
             raise RuntimeError(f"c2 hop failed: {r.error}")
-        return ProbeOut(ok_tag="hop_ok", coalesced_sub=r.coalesced)
+        return ProbeOut(ok_tag="hop_ok")
 
 class OuterC2ThrowTask(Task[ProbeIn, ProbeOut]):
     @property
@@ -2021,7 +1986,7 @@ class OuterC2TimedTask(Task[ProbeIn, ProbeOut]):
         r = ctx.call(COAL_C2_META.task_id, req, output_type=COAL_C2_META.output_type)
         if not r.ok:
             raise RuntimeError(f"c2 timed failed: {r.error}")
-        return ProbeOut(ok_tag="outer_c2_timed_ok", coalesced_sub=r.coalesced)
+        return ProbeOut(ok_tag="outer_c2_timed_ok")
 
 class SlowSubTask(Task[ProbeIn, ProbeOut]):
     @property
@@ -2088,7 +2053,7 @@ class OuterC3FollowerTask(Task[ProbeIn, ProbeOut]):
         sub = ctx.call(COAL_C3_META.task_id, req, output_type=COAL_C3_META.output_type)
         if not sub.ok:
             raise RuntimeError(f"c3 follower failed: {sub.error}")
-        return ProbeOut(ok_tag="foll_ok", coalesced_sub=sub.coalesced)
+        return ProbeOut(ok_tag="foll_ok")
 
 class OrphSubTask(Task[ProbeIn, ProbeOut]):
     @property
@@ -2151,7 +2116,7 @@ XGRP_INNER_SRC: Final[str] = (
     "@dataclass(frozen=True, slots=True)\nclass YOut:\n    v: int = 77\n"
     "class InnerT(Task[YIn, YOut]):\n"
     "    @property\n    def metadata(self) -> TaskMetadata[YIn, YOut]:\n"
-    "        return TaskMetadata(TaskId('xg2.inner'), YIn, YOut, resource_key='rk_xg2', concurrency_mode=ConcurrencyMode.COALESCE)\n"
+    "        return TaskMetadata(TaskId('xg2.inner'), YIn, YOut, resource_key='rk_xg2', concurrency_mode=ConcurrencyMode.SERIALIZE)\n"
     "    def run(self, req: YIn, ctx: TaskContext) -> YOut: return YOut()\n"
     "class Xg2Mod(YscbModule):\n"
     "    @property\n    def module_id(self) -> ModuleId: return ModuleId('xg2')\n"
@@ -2176,7 +2141,7 @@ PRIVATE_FATAL_MOD_SRC: Final[str] = (
     "def _mp(items: Sequence[PIn]) -> PIn: return items[0] if items else PIn()\n"
     "class Prod(Task[PIn, POut]):\n"
     "    @property\n    def metadata(self) -> TaskMetadata[PIn, POut]:\n"
-    "        return TaskMetadata(TaskId('pfm.prod'), PIn, POut, resource_key='rk_pf', concurrency_mode=ConcurrencyMode.COALESCE, equivalence_fn=lambda _r: 'p')\n"
+    "        return TaskMetadata(TaskId('pfm.prod'), PIn, POut, resource_key='rk_pf', concurrency_mode=ConcurrencyMode.SERIALIZE, equivalence_fn=lambda _r: 'p')\n"
     "    def run(self, req: PIn, ctx: TaskContext) -> POut:\n"
     "        atomic_write_json(ctx.workspace_root.join('.cache', 'pfm_in.json'), {'in': True})\n"
     "        time.sleep(0.14)\n        ctx.emit(EV_OK, PIn())\n        return POut()\n"
@@ -2260,8 +2225,6 @@ def provision_core_tier0_modules(ws: Path) -> None:
                 {"task_id": "space.bad_escalate"},
                 {"task_id": "space.bad_self_preempt", "resource_key": "self_p", "concurrency_mode": "serialize"},
                 {"task_id": "space.bad_self_preempt_inner", "resource_key": "self_p", "concurrency_mode": "preempt"},
-                {"task_id": "space.bad_self_coalesce", "resource_key": "self_c", "concurrency_mode": "serialize"},
-                {"task_id": "space.bad_self_coalesce_inner", "resource_key": "self_c", "concurrency_mode": "coalesce"},
                 {"task_id": "space.cycle_a"},
                 {"task_id": "space.cycle_b"},
                 {"task_id": "space.ev_cycle_start"},
@@ -2285,7 +2248,7 @@ def provision_vsc_and_dev_modules(ws: Path) -> None:
             "tier1": False,
             "eager_warmup": True,
             "tasks": [
-                {"task_id": "vsc.sync", "resource_key": "vsc", "concurrency_mode": "coalesce", "subscriptions": [{"event_id": "space.reloaded"}]},
+                {"task_id": "vsc.sync", "resource_key": "vsc", "concurrency_mode": "serialize", "subscriptions": [{"event_id": "space.reloaded"}]},
                 {"task_id": "vsc.on_removing", "exposure": "internal_trigger", "subscriptions": [{"event_id": "space.removing", "payload_filter": {"space": ["vsc", "fail_strict"]}}]},
                 {"task_id": "vsc.on_ordered_audit", "exposure": "internal_trigger", "subscriptions": [{"event_id": "space.ordered_audit"}]},
                 {"task_id": "vsc.sibling_ok_sub", "exposure": "internal_trigger", "subscriptions": [{"event_id": "kdb.trigger_step5_fail"}]},
@@ -2333,7 +2296,7 @@ def provision_tier1_modules(ws: Path, *, include_broken_opt: bool = False) -> No
                 {
                     "task_id": "ast.sync",
                     "resource_key": "ast",
-                    "concurrency_mode": "coalesce",
+                    "concurrency_mode": "serialize",
                     "subscriptions": [{"event_id": "space.updated", "payload_filter": {"space": ["source", "docs"]}}],
                 },
             ],
@@ -2350,9 +2313,9 @@ def provision_tier1_modules(ws: Path, *, include_broken_opt: bool = False) -> No
             "eager_warmup": True,
             "tasks": [
                 {"task_id": "kdb.search"},
-                {"task_id": "kdb.index", "resource_key": "kdb", "concurrency_mode": "coalesce"},
+                {"task_id": "kdb.index", "resource_key": "kdb", "concurrency_mode": "serialize"},
                 {"task_id": "kdb.bg_preempt_index", "exposure": "internal_trigger", "resource_key": "kdb_bg", "concurrency_mode": "preempt", "subscriptions": [{"event_id": "ast.graph_updated"}]},
-                {"task_id": "kdb.fail_sub", "exposure": "internal_trigger", "resource_key": "kdb_fail_sub_res", "concurrency_mode": "coalesce", "subscriptions": [{"event_id": "kdb.trigger_step5_fail"}]},
+                {"task_id": "kdb.fail_sub", "exposure": "internal_trigger", "resource_key": "kdb_fail_sub_res", "concurrency_mode": "serialize", "subscriptions": [{"event_id": "kdb.trigger_step5_fail"}]},
             ],
         },
         KDB_MODULE_SRC,
@@ -2439,7 +2402,6 @@ __all__ = (
     "scoped_timer",
     "stop_daemon_cleanly",
     "unlink_dir_symlink",
-    "wait_coalesce_count",
     "wait_file_marker",
     "wait_for_daemon_online",
     "wait_until",

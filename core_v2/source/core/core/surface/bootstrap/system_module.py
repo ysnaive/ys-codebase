@@ -306,7 +306,7 @@ class SystemKernelPort(Protocol):
         """入self->重載元資料->回None"""
         ...
 
-    def schedule_post_close_daemon_sync(self, *, quiesced: bool, quiesce_epoch: Optional[int], core_handoff: bool = False) -> None:
+    def schedule_post_close_daemon_sync(self, *, quiesced: bool, quiesce_epoch: Optional[int], core_restart: bool = False) -> None:
         """入參數->排程補發IPC->回None"""
         ...
 
@@ -1052,12 +1052,16 @@ def _capture_core_install_fingerprint(kernel: SystemKernelPort) -> str:
             except OSError:
                 raw_mf = None
             if raw_mf is not None:
-                h.update(hashlib.sha256(raw_mf).digest())
-            try:
-                st = os.lstat(str(mf_hp))
-                h.update(f":{st.st_mtime_ns}:{st.st_size}".encode("ascii"))
-            except OSError:
-                pass
+                try:
+                    mf_norm = dict(strict_parse_json_object(raw_mf.decode("utf-8")))
+                    if mf_norm.get("schema_version") == 2:
+                        mf_norm.pop("schema_version", None)
+                    if mf_norm.get("dependencies") == {}:
+                        mf_norm.pop("dependencies", None)
+                    mf_canon = json.dumps(mf_norm, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                    h.update(hashlib.sha256(mf_canon).digest())
+                except (UnicodeDecodeError, ValueError):
+                    h.update(hashlib.sha256(raw_mf).digest())
     return h.hexdigest()
 
 
@@ -1084,7 +1088,7 @@ def _quiesce_online_daemon(kernel: SystemKernelPort) -> tuple[bool, Optional[int
     )
 
 
-def _resume_or_handoff_online_daemon(
+def _resume_or_shutdown_online_daemon(
     kernel: SystemKernelPort,
     quiesced: bool,
     quiesce_epoch: Optional[int],
@@ -1095,14 +1099,14 @@ def _resume_or_handoff_online_daemon(
     if probe_daemon_endpoint(kernel.cache_dir, kernel.yscb_root) is None:
         return
     if core_mutated:
-        stop_payload = DataclassCodec.encode_object(DaemonStopControl(force=False, core_handoff=True))
+        stop_payload = DataclassCodec.encode_object(DaemonStopControl(force=False))
         reply_stop = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_STOP, stop_payload, timeout_ms=15000)
         if reply_stop is None or reply_stop.get("ok") is not True:
             if probe_daemon_endpoint(kernel.cache_dir, kernel.yscb_root) is not None:
                 kernel.schedule_post_close_daemon_sync(
                     quiesced=quiesced,
                     quiesce_epoch=quiesce_epoch,
-                    core_handoff=True,
+                    core_restart=True,
                 )
         return
     if quiesced:
@@ -1110,7 +1114,7 @@ def _resume_or_handoff_online_daemon(
         reply = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_RESUME, res_payload, timeout_ms=5000)
         if reply is None or reply.get("state") == "quiesced":
             kernel.schedule_post_close_daemon_sync(quiesced=True, quiesce_epoch=quiesce_epoch)
-        elif reply.get("reloaded") is False:
+        elif reply.get("reloaded") is False and not reply.get("restart_required"):
             reload_payload = DataclassCodec.encode_object(DaemonReloadControl(modules=()))
             rel_rep = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_RELOAD, reload_payload, timeout_ms=5000)
             if rel_rep is None or rel_rep.get("deferred") is True:
@@ -1376,7 +1380,7 @@ def _execute_package_transaction_locked(
         ctx.emit(WORKSPACE_RELOADED_EVENT, Empty())
         return report
     finally:
-        _resume_or_handoff_online_daemon(
+        _resume_or_shutdown_online_daemon(
             kernel,
             quiesced,
             q_epoch,
@@ -1465,7 +1469,7 @@ class DaemonTaskGroup(TaskGroup):
         _verify_control_plane_mutation_access("stop workspace daemon")
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         ep_before = probe_daemon_endpoint(kernel.cache_dir, kernel.yscb_root)
-        payload = DataclassCodec.encode_object(DaemonStopControl(force=req.force, core_handoff=False))
+        payload = DataclassCodec.encode_object(DaemonStopControl(force=req.force))
         stop_timeout_ms = 5000 if req.force else 15000
         reply = query_daemon_control(
             kernel.cache_dir,
@@ -1514,7 +1518,7 @@ class DaemonTaskGroup(TaskGroup):
     @task(
         cli=("daemon", "reload"),
         name="core.daemon.reload",
-        summary="Trigger warm reload of installed modules or core handoff",
+        summary="Trigger warm reload of installed modules or safe stop on core change",
         dispatch_mode=DispatchMode.COLD_ONLY,
         security=SecurityTier.CONDITIONAL,
     )
@@ -1528,23 +1532,23 @@ class DaemonTaskGroup(TaskGroup):
         if reply is None:
             return SystemResultView(
                 "Daemon is offline; nothing to reload.",
-                {"reloaded": False, "deferred": False, "handoff": False},
+                {"reloaded": False, "deferred": False, "restart_required": False},
             )
         if reply.get("ok") is not True:
             err_msg = str(reply.get("message") or reply.get("error") or "CONTROL_RELOAD rejected")
             raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, f"Daemon reload failed: {err_msg}")
         reloaded = reply.get("reloaded") is True
         deferred = reply.get("deferred") is True
-        handoff = reply.get("handoff") is True
-        if handoff:
-            summary = "Daemon core handoff initiated."
+        restart_required = reply.get("restart_required") is True
+        if restart_required:
+            summary = "Daemon stopping for core restart (next call will auto-spawn)."
         elif deferred:
             summary = "Daemon reload deferred."
         else:
             summary = "Daemon reload completed."
         return SystemResultView(
             summary,
-            {"reloaded": reloaded, "deferred": deferred, "handoff": handoff, "reply": reply},
+            {"reloaded": reloaded, "deferred": deferred, "restart_required": restart_required, "reply": reply},
         )
 
 
@@ -3454,7 +3458,7 @@ class EnvTaskGroup(TaskGroup):
                 kernel.rebuild_tasks_index_cache()
                 ctx.emit(WORKSPACE_RELOADED_EVENT, Empty())
             finally:
-                _resume_or_handoff_online_daemon(kernel, quiesced, q_epoch, core_mutated=False)
+                _resume_or_shutdown_online_daemon(kernel, quiesced, q_epoch, core_mutated=False)
         return SystemResultView(f"Repaired environment for '{mid}'.", DataclassCodec.encode_object(res))
 
     @task(
@@ -3475,7 +3479,7 @@ class EnvTaskGroup(TaskGroup):
                 gc_res = kernel.env_gc.collect(active_specs, force_all=req.all_inactive)
             finally:
                 if quiesced:
-                    _resume_or_handoff_online_daemon(kernel, quiesced, q_epoch, core_mutated=False)
+                    _resume_or_shutdown_online_daemon(kernel, quiesced, q_epoch, core_mutated=False)
         return SystemResultView("Environment GC completed.", DataclassCodec.encode_object(gc_res))
 
 

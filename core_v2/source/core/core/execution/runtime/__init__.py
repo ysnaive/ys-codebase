@@ -31,7 +31,6 @@ from core.execution.runtime.contracts import (
     ConcurrencyMode,
     ConfigChangedEventPayload,
     ConfigViewPort,
-    CoordinatorPort,
     DaemonSpawner,
     DeferredBackgroundEventScheduler,
     DeferredBackgroundSubscriberBatch,
@@ -73,13 +72,11 @@ from core.execution.runtime.contracts import (
 )
 from core.execution.runtime.coordinator import (
     CoordinatedExecution,
-    FlightCallerRegistration,
     HolderIdentity,
     PriorityHandle,
     ResourceAcquireSpec,
     ResourceCoordinator,
     SharedCancelGroup,
-    StepFlight,
 )
 from core.execution.runtime.dispatcher import DispatcherHostOptions, RuntimeDispatcher
 from core.execution.runtime.gates import LifecycleReloadGate, QuiesceResumeResult
@@ -102,7 +99,6 @@ from core.execution.runtime.wire import (
     DaemonRpcInvokeReply,
     ModuleSdkCatalogEntry,
     WorkerBootstrapConfig,
-    WorkerEquivReply,
     WorkerMapBatchReply,
     WorkerStepReply,
 )
@@ -121,7 +117,6 @@ __all__ = (
     "ConfigChangedEventPayload",
     "ConfigViewPort",
     "CoordinatedExecution",
-    "CoordinatorPort",
     "DEFAULT_CACHE_DIRNAME",
     "DaemonRpcInvokeEnvelope",
     "DaemonRpcInvokeReply",
@@ -136,7 +131,6 @@ __all__ = (
     "EnvTouchUsedFn",
     "ExecutionPriority",
     "ExitCodeProvider",
-    "FlightCallerRegistration",
     "HolderIdentity",
     "HumanRenderable",
     "INSTALLER_LOCK_FILENAME",
@@ -174,7 +168,6 @@ __all__ = (
     "SpaceClient",
     "SpaceUpdatedEventPayload",
     "StepContextCallbacks",
-    "StepFlight",
     "SubscriptionRouteSpec",
     "Task",
     "TaskContext",
@@ -190,7 +183,6 @@ __all__ = (
     "WORKSPACE_RELOADED_EVENT",
     "WORKSPACE_RELOADED_EVENT_ID",
     "WorkerBootstrapConfig",
-    "WorkerEquivReply",
     "WorkerMapBatchReply",
     "WorkerProcessSnapshot",
     "WorkerStepReply",

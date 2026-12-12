@@ -58,7 +58,6 @@ from core.execution.runtime.wire import (
     WorkerCommandKind,
     WorkerControlAction,
     WorkerElevateControl,
-    WorkerEquivReply,
     WorkerMapBatchReply,
     WorkerModInitControl,
     WorkerStopAck,
@@ -209,7 +208,6 @@ def _unwrap_invoke_task_callback(cb_out: RemoteCallOutcome, child_tid: TaskId) -
         error=rep.error,
         event_diagnostics=rep.event_diagnostics,
         teardown_diagnostics=rep.teardown_diagnostics,
-        coalesced=rep.coalesced,
         executed_hot=rep.executed_hot,
     )
 
@@ -263,7 +261,6 @@ class WorkerSubprocessHandler(InboundCallHandler):
         ] = {
             WorkerCommandKind.WARMUP: self._handle_warmup,
             WorkerCommandKind.UNLOAD_MODULES: self._handle_unload_modules,
-            WorkerCommandKind.COMPUTE_EQUIV: self._handle_compute_equiv,
             WorkerCommandKind.MAP_BATCH: self._handle_map_batch,
         }
 
@@ -369,19 +366,6 @@ class WorkerSubprocessHandler(InboundCallHandler):
         except (Exception, SystemExit, GeneratorExit) as exc:
             diags = (ErrorDetail(code=ErrorCode.TEARDOWN_ERROR, message=safe_exception_summary(exc), source_task=fb_mod),)
         return (True, DataclassCodec.encode_envelope(WorkerUnloadReply(ok=True, teardown_diagnostics=diags)))
-
-    def _handle_compute_equiv(
-        self,
-        cmd: WorkerCommandEnvelope,
-        ack_accepted: Callable[[], bool],
-    ) -> tuple[bool, JsonObject]:
-        """入c,ack->算等價鍵->回tuple"""
-        if cmd.task_id is None:
-            err = ErrorDetail(ErrorCode.CODEC_VALIDATION_FAILED, "COMPUTE_EQUIV requires task_id.")
-            return (True, DataclassCodec.encode_envelope(WorkerEquivReply(ok=False, error=err)))
-        if not ack_accepted():
-            return (False, {"ok": False})
-        return (True, DataclassCodec.encode_envelope(self._slots.compute_equiv_locally(cmd.task_id, cmd.raw_input)))
 
     def _handle_map_batch(
         self,

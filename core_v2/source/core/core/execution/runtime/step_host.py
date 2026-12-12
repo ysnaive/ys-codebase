@@ -1,4 +1,4 @@
-"""職責：跑Tier0與Tier1單步、映射、等價鍵與轉譯。
+"""職責：跑Tier0與Tier1單步、映射與轉譯。
 信任：IPC經編解碼轉契約。
 並發：協調器保單次釋閘，先綁單步護重入。
 """
@@ -16,10 +16,10 @@ from core.execution.lifecycle import (
 )
 from core.execution.rpc import InboundCallHandler, RemoteCallOutcome
 from core.execution.runtime.contracts import (
-    ClientRoutingPolicy, ExecutionPriority, InvokeRequest, ModuleDescriptor, TaskOutcome, TaskRouteSpec,
+    CORE_MODULE_ID, ClientRoutingPolicy, ExecutionPriority, InvokeRequest, ModuleDescriptor, TaskOutcome, TaskRouteSpec,
 )
 from core.execution.runtime.coordinator import PriorityHandle
-from core.execution.runtime.gates import LifecycleReloadGate, compute_coalesce_context_suffix
+from core.execution.runtime.gates import LifecycleReloadGate
 from core.execution.runtime.module_slot import LocalStepExecutionSpec, StepContextCallbacks
 from core.execution.runtime.route_index import RouteIndexRegistry
 from core.execution.runtime.services import (
@@ -32,7 +32,7 @@ from core.metadata.contributes import active_cross_workspace_call_scope
 from core.execution.runtime.turn_session import ActiveStepBinding, TurnSessionRegistry, merge_deadlines
 from core.execution.runtime.wire import (
     DaemonRpcInvokeReply, WorkerCallbackContext, WorkerCallbackEnvelope, WorkerCallbackReply,
-    WorkerCommandEnvelope, WorkerCommandKind, WorkerEquivReply, WorkerMapBatchReply, WorkerStepReply,
+    WorkerCommandEnvelope, WorkerCommandKind, WorkerMapBatchReply, WorkerStepReply,
 )
 from core.execution.runtime.worker_pool import HotWorkerPool, WorkerCallSpec
 from core.foundation.codec import DataclassCodec
@@ -217,7 +217,7 @@ def translate_remote_daemon_outcome(
     return RawInvokeResult(
         TaskOutcome(
             ok=reply.ok, value=reply.raw_value, error=err, event_diagnostics=reply.event_diagnostics,
-            teardown_diagnostics=reply.teardown_diagnostics, coalesced=reply.coalesced, executed_hot=True,
+            teardown_diagnostics=reply.teardown_diagnostics, executed_hot=True,
             rendered_text=reply.rendered_text, exit_code=reply.exit_code,
         ),
         reply.invoked_tasks,
@@ -274,7 +274,7 @@ def report_to_outcome(report: TurnExecutionReport, *, is_hot: bool, fallback_tas
     return TaskOutcome(
         ok=ok, value=prim.outcome if ok else None, error=err,
         event_diagnostics=report.event_diagnostics, teardown_diagnostics=report.teardown_diagnostics,
-        coalesced=prim.coalesced, executed_hot=is_hot,
+        executed_hot=is_hot,
         rendered_text=prim.rendered_text if ok else None,
         exit_code=prim.exit_code if ok else None,
     )
@@ -419,7 +419,7 @@ def _finalize_tier0_reply(task_id: TaskId, reply: WorkerStepReply, step_cancel: 
 
 
 class StepHostRunner:
-    """統一驅動Tier0執行緒宿主與Tier1子進程池單步執行、事件批次映射與等價鍵計算之執行器；_fg_lock護前景計數。"""
+    """統一驅動Tier0執行緒宿主與Tier1子進程池單步執行與事件批次映射之執行器；_fg_lock護前景計數。"""
 
     def __init__(
         self, *, is_daemon_host: bool, tier1_pool: HotWorkerPool, container: WorkerContainerLifecycle,
@@ -475,6 +475,13 @@ class StepHostRunner:
             else:
                 res, gev = self._run_tier1_step(active_env, priority_getter, forbid_retiring_wait=forbid_retiring_wait)
             host_ok = res.ok
+            if self._is_daemon_host and mod_id != CORE_MODULE_ID and res.committed_events and not res.fatal_abort_turn:
+                def _enter_step5() -> Callable[[], None]:
+                    cm = self._gates.register_draining_exempt_turn(tid)
+                    cm.__enter__()
+                    return lambda: cm.__exit__(None, None, None)
+
+                self._sessions.ensure_step5_drain_exempt(tid, _enter_step5)
             return (res, gev)
         finally:
             detach_attempt()
@@ -742,111 +749,3 @@ class StepHostRunner:
         except (Exception, SystemExit, GeneratorExit) as exc:
             err = ErrorDetail(ErrorCode.BUSINESS_FAILURE, f"Event mapper failed for {task_id}: {safe_exception_summary(exc)}", source_task=str(task_id))
             return WorkerMapBatchReply(ok=False, error=err)
-
-    def compute_isolated_equiv_key(self, req: InvokeRequest, ctx: EquivCallContext) -> str:
-        """入InvokeRequest與EquivCallContext -> 結合路由隔離計算單飛正規化輸入雜湊與安全上下文後綴 -> 回等價鍵str或拋錯。"""
-        entry = self._routes.lookup(req.task_id)
-        if entry is None:
-            base_key = f"{req.task_id}:{DataclassCodec.canonical_hash(req.raw_input)}"
-        elif entry[0].venv_python is None:
-            base_key = self._compute_tier0_equiv_key(entry[0], req, ctx)
-        else:
-            base_key = self._compute_tier1_equiv_key(entry[0], req, ctx)
-        ctx_suf = compute_coalesce_context_suffix(
-            req.caller_cwd,
-            req.caller_env,
-            req.approval_scope,
-            req.allow_conditional,
-            req.include_presentation,
-            req.propagation.lineage,
-            bool(req.profile_mem or req.propagation.profile_mem),
-        )
-        return f"{base_key}|ctx:{ctx_suf}"
-
-    def _compute_tier0_equiv_key(self, desc: ModuleDescriptor, req: InvokeRequest, ctx: EquivCallContext) -> str:
-        """入描述子、請求與上下文 -> 等候閘門放行後於受退出協調器與TLS保護之Tier0執行緒計算等價鍵 -> 回鍵字串或拋YscbError。"""
-        turn = ctx.turn
-        tid = turn.turn_id if turn is not None else ""
-        ctree = ctx.call_tree_id or req.propagation.call_tree_id or tid
-        eff_tok = ctx.cancel_token or (turn.cancel_token if turn is not None else CancellationToken())
-        if self._is_daemon_host and not ctx.bypass_reload and not ctx.is_nested:
-            self._gates.wait_for_unquiesced(req, eff_tok, self.is_reentrant_retiring, timeout_ms=ctx.guard.remaining_ms(3000))
-        if turn is not None:
-            self._sessions.get_or_bind_turn_session(turn, retain=True)
-        self._gates.enter_host_step(desc.module_id, tid, ctree)
-
-        def _on_equiv_exit() -> None:
-            self._gates.exit_host_step(desc.module_id, tid, ctree)
-            if turn is not None:
-                self._sessions.release_turn_session(turn.turn_id)
-
-        exit_coord = Tier0HostExitCoordinator(_on_equiv_exit)
-        c_stack = req.propagation.call_stack
-        is_cross_ws = len(c_stack) >= 1 and any(ws != req.workspace_root for ws, _ in c_stack)
-        direct_cross_ws = len(c_stack) >= 1 and c_stack[-1][0] != req.workspace_root
-        parent_mod = c_stack[-1][1].module_id if (len(c_stack) >= 1 and not direct_cross_ws) else None
-        try:
-            slots = self._sessions.slots_for_turn(turn)
-            step_corr = self._build_auxiliary_tier0_corr(req.task_id, ctree)
-            rep = _run_tier0_bounded(
-                lambda: slots.compute_equiv_locally(req.task_id, req.raw_input),
-                ctx.guard,
-                eff_tok,
-                3000,
-                req.task_id,
-                "Equivalence key",
-                exit_coord=exit_coord,
-                turn=turn,
-                step_corr=step_corr,
-                parent_mod=parent_mod,
-                call_tree_id=ctree,
-                is_cross_ws_caller=is_cross_ws,
-            )
-            if not rep.ok or not rep.equiv_key:
-                err = rep.error or ErrorDetail(ErrorCode.BUSINESS_FAILURE, f"Equivalence failed for '{req.task_id}'", source_task=str(req.task_id))
-                err.raise_as_exception()
-            return rep.equiv_key
-        finally:
-            exit_coord.caller_exit()
-
-    def _compute_tier1_equiv_key(self, desc: ModuleDescriptor, req: InvokeRequest, ctx: EquivCallContext) -> str:
-        """入描述子、請求與上下文 -> 等候閘門放行後發送COMPUTE_EQUIV至Tier1宿主解碼等價鍵 -> 回鍵字串或拋YscbError。"""
-        task_id, turn = req.task_id, ctx.turn
-        tid = turn.turn_id if turn is not None else ""
-        ctree = ctx.call_tree_id or tid
-        eff_tok = ctx.cancel_token or (turn.cancel_token if turn is not None else None)
-        bypass_rel = ctx.bypass_reload or ctx.is_nested or not self._is_daemon_host
-        if not bypass_rel:
-            self._gates.wait_for_unquiesced(req, eff_tok or CancellationToken(), self.is_reentrant_retiring, timeout_ms=ctx.guard.remaining_ms(3000))
-            found = self._routes.lookup(task_id)
-            desc = found[0] if found is not None else desc
-        eff_tmo = ctx.guard.remaining_ms(3000)
-        with self._gates.host_step_scope(desc.module_id, tid, ctree):
-            call_spec = WorkerCallSpec(
-                group_descriptors=self._routes.collect_group_descriptors(desc),
-                command=WorkerCommandEnvelope(action=WorkerCommandKind.COMPUTE_EQUIV, task_id=task_id, raw_input=req.raw_input),
-                cancel_token=eff_tok, timeout_ms=eff_tmo, turn_id=tid, call_tree_id=ctree, bypass_reload_gate=bypass_rel,
-            )
-            out = self._tier1_pool.call_worker_with_guard(call_spec)[0]
-        if (
-            eff_tok is not None
-            and eff_tok.is_cancelled
-            and out.result_payload is None
-            and out.error_code not in (ErrorCode.TASK_TIMEOUT, ErrorCode.PAYLOAD_TOO_LARGE)
-        ):
-            raise TaskCancelledException(
-                eff_tok.reason or f"Equivalence key cancelled for '{task_id}'",
-                preempted=eff_tok.is_preempted,
-                source_task=str(task_id),
-            )
-        if out.error_code is not None:
-            raise YscbError(out.error_code, out.error_message or out.error_code.value, source_task=str(task_id))
-        if out.transport_lost or out.result_payload is None:
-            raise YscbError(ErrorCode.WORKER_CRASHED, f"Equivalence worker lost for '{task_id}'", source_task=str(task_id))
-        rep = DataclassCodec.decode_envelope(WorkerEquivReply, out.result_payload)
-        if not rep.ok or not rep.equiv_key:
-            err = rep.error or ErrorDetail(ErrorCode.BUSINESS_FAILURE, f"Equivalence failed for '{task_id}'")
-            if err.code == ErrorCode.MODULE_DEGRADED and (turn is None or turn.kind != TurnKind.COLD):
-                self._container.record_degraded(desc.module_id, err)
-            raise YscbError(err.code, err.message, remediation=err.remediation, source_task=err.source_task or str(task_id))
-        return rep.equiv_key
