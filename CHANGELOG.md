@@ -1,5 +1,12 @@
 # 專案變更歷史 (Changelog)
 
+## 2026_12_13_1140_core_v2_dev_toolchain_umbrella / sub_01 (Completed)
+
+- **Core 2.0 統一無特例能力橋接與 Dev 2.0 Stage 1 (`dev create` / `dev build`) 落地 (`FR-01` ~ `FR-06`, `EC-01` ~ `EC-07`, `NFR-01` ~ `NFR-03`)**：
+  - **組態驅動統一 `AccessPolicy` (`execution/runtime/{services,__init__}.py`, `surface/bootstrap/factory.py`, `core/configurable/config.project.json.tmpl`)**：拔除 Core 內硬編碼 `ModuleId("dev")` 特例，新增共用 `resolve_vfs_access_policy(config_view)` 讀取 `config://core` 之 `vfs_access.{extra_writable_schemes, readonly_tunnel_modules}`（具備顯式可授權協議白名單守門與拒 `core` 覆寫，缺席時預設含 `dev` 開箱即用且可完整覆寫或授予任意自訂工具模組）。
+  - **公開 `SDK_ONLY` 契約編譯任務與 `_schema.json` Bug 修復（閉環 `TODO-35`） (`execution/runtime/module_slot.py`, `surface/bootstrap/{factory,system_module,__init__}.py`)**：修復 `factory.py` fallback probe 寫入 `_schema.json` 誤存 `.points_schema` 之 Bug（改用 `ContributesSchemaBundle.to_json()`）；新增 `core.compile_contracts`（透過 `SystemKernelPort` / `WorkspaceKernel.compile_module_source_contracts` 實作），支援 `core` 內建編譯與 Tier 0/1 兩段式隔離子行程編譯（優先 Core Python，遇 `ImportError` 且 Tier 1 僅查既有已安裝 `.venv`，絕不隱式 `pip install`）。
+  - **首個純 SDK 下游模組 `core_v2/source/dev/` 與雙模驗證 (`core_v2/source/dev/**`, `core_v2/sub_module_design/{execution/runtime,surface/composition_and_bootstrap,dev/dev}.md`, `core_v2/tests/{test_dev_build_create,test_gate0}.py`)**：建立 `dev 2.0`（`2.0.0.0`、Tier 0、100% 純 `core.surface.sdk`/`sdk.advanced` 與標準庫、零裸 I/O），實作 `dev create` 與確定性 `dev build`（零源碼樹污染、`ZipInfo.create_system = 3`、保留 `tests/`、失敗不破壞舊產物）；通過 `test_dev_build_create.py`（含 `dev build dev` $\to$ `core.install dev@build` 實機安裝自舉）與 `gate0` 雙模（`-B` / `-O -B`、`0 ResourceWarning` / `0 SyntaxWarning`）及 Pre-Code / Pre-UX 雙盲審（`REVIEW_STATUS: PASSED`），1.x 主線零異動。
+
 ## 2026_12_12_1032_core_v2_skeleton_slimming_umbrella / sub_04 & Umbrella Completed
 
 - **Core 2.0 精簡骨架瘦身第 4 刀與主計畫總結案：組裝根、CLI 代理與底座精簡收斂 (`FR-01` ~ `FR-06`, `EC-01` ~ `EC-04`, `NFR-01` ~ `NFR-03`)**：

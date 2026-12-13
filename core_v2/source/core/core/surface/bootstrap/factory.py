@@ -69,6 +69,7 @@ from core.execution.runtime import (
     build_workspace_module_services_factory,
     resolve_active_call_tree_id,
     resolve_active_caller_module,
+    resolve_vfs_access_policy,
     sanitize_caller_env,
 )
 from core.filesystem.fs import (
@@ -91,7 +92,6 @@ from core.filesystem.space import (
 )
 from core.filesystem.storage import ModuleDatabase
 from core.filesystem.vfs import (
-    AccessPolicy,
     KernelVfs,
     MountRule,
     ReadonlyPolicy,
@@ -141,7 +141,7 @@ from core.foundation import (
     validate_relative_segment,
     validate_wire_json_object,
 )
-from core.metadata.config import ConfigStore, ModuleManifest, SnapshotVault, extract_json_schema_defaults
+from core.metadata.config import ConfigStore, ModuleManifest, SnapshotVault, extract_json_schema_defaults, parse_manifest_dict
 from core.metadata.contributes import (
     AggregatedContributes,
     ContributesAggregator,
@@ -180,6 +180,7 @@ from core.packaging.env import (
 )
 from core.packaging.installer import OfflinePackageEngine
 from core.surface.bootstrap.system_module import (
+    CompileContractsOutput,
     CoreSystemModule,
     DaemonStartInput,
     SystemKernelPort,
@@ -239,20 +240,26 @@ _TIER1_COMPILE_INDEX_SNIPPET: Final[str] = (
     "    desc = DataclassCodec.decode(ModuleDescriptor, json.loads(sys.argv[2]))\n"
     "    mf_desc = sys.argv[3]\n"
     "    sdk_entries = tuple(DataclassCodec.decode(ModuleSdkCatalogEntry, item) for item in json.loads(sys.argv[4])) if len(sys.argv) > 4 and sys.argv[4] else ()\n"
-    "    with guard_standard_streams():\n"
-    "        ProtectedModuleLoader.register_sdk_catalog(ws.comparison_key, sdk_entries)\n"
-    "        loader = ProtectedModuleLoader(ws)\n"
-    "        art = loader.load_module_artifact(desc)\n"
-    "        try:\n"
-    "            idx = compile_tasks_index(art.instance)\n"
-    "            if not idx.description and mf_desc:\n"
-    "                idx = ModuleTasksIndex(module_id=idx.module_id, module_aliases=idx.module_aliases, description=mf_desc, tasks=idx.tasks)\n"
-    "            m_cfg, m_eps = lookup_compiled_module_contracts(art.instance)\n"
-    "            cfg_sc = SchemaExporter.export(m_cfg, title=f'{desc.module_id.value}Config') if m_cfg is not None else None\n"
-    "            ext_sc = compile_extension_points(desc.module_id, m_eps).points_schema if m_eps else None\n"
-    "            _payload = json.dumps({'ok': True, 'index': idx.to_json_dict(), 'config_schema': cfg_sc, 'contributes_schema': ext_sc}, ensure_ascii=False)\n"
-    "        finally:\n"
-    "            loader.cleanup_package(art.package_key)\n"
+    "    mod_root = HostPath(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else None\n"
+    "    try:\n"
+    "        with guard_standard_streams():\n"
+    "            ProtectedModuleLoader.register_sdk_catalog(ws.comparison_key, sdk_entries)\n"
+    "            loader = ProtectedModuleLoader(ws, modules_root=mod_root)\n"
+    "            art = loader.load_module_artifact(desc)\n"
+    "            try:\n"
+    "                idx = compile_tasks_index(art.instance)\n"
+    "                if not idx.description and mf_desc:\n"
+    "                    idx = ModuleTasksIndex(module_id=idx.module_id, module_aliases=idx.module_aliases, description=mf_desc, tasks=idx.tasks)\n"
+    "                m_cfg, m_eps = lookup_compiled_module_contracts(art.instance)\n"
+    "                cfg_sc = SchemaExporter.export(m_cfg, title=f'{desc.module_id.value}Config') if m_cfg is not None else None\n"
+    "                ext_sc = compile_extension_points(desc.module_id, m_eps).to_json() if m_eps else None\n"
+    "                _payload = json.dumps({'ok': True, 'index': idx.to_json_dict(), 'config_schema': cfg_sc, 'contributes_schema': ext_sc}, ensure_ascii=False)\n"
+    "            finally:\n"
+    "                loader.cleanup_package(art.package_key)\n"
+    "    except ImportError as _imp_exc:\n"
+    "        _payload = json.dumps({'ok': False, 'error_kind': 'import_error', 'error': f'{type(_imp_exc).__name__}: {_imp_exc}'}, ensure_ascii=False)\n"
+    "    except Exception as _cmp_exc:\n"
+    "        _payload = json.dumps({'ok': False, 'error_kind': 'compile_error', 'error': f'{type(_cmp_exc).__name__}: {_cmp_exc}'}, ensure_ascii=False)\n"
     "    _proto_out.write(_payload)\n"
     "    _proto_out.flush()\n"
     "finally:\n"
@@ -1228,14 +1235,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 self._retired_custom_mount_roots.append(old_r)
         if len(self._retired_custom_mount_roots) > 64:
             del self._retired_custom_mount_roots[:-64]
-        dev_mid = ModuleId("dev")
-        extra_wr: dict[ModuleId, set[str]] = {
-            dev_mid: {"module.source", "module.build", "module.release"},
-        }
-        acc_policy = AccessPolicy(
-            extra_writable_schemes={m_k: frozenset(s_v) for m_k, s_v in extra_wr.items()},
-            readonly_tunnel_modules=frozenset({dev_mid}),
-        )
+        acc_policy = resolve_vfs_access_policy(self._config_store)
         self._vfs_hub = VfsHub(
             self._mount_table,
             readonly_policy=self._readonly_policy,
@@ -1961,14 +1961,16 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         except (OSError, ValueError, YscbError):
             pass
 
-    def _compile_tier1_tasks_index(
+    def _run_contract_compile_subprocess(
         self,
-        venv_py: HostPath,
+        python_exe: HostPath,
         desc: ModuleDescriptor,
         mf_description: str,
         sdk_catalog: Sequence[ModuleSdkCatalogEntry] = (),
-    ) -> Optional[_ProbedModuleArtifacts]:
-        """入py/d->隔stdout探索引->回產物?"""
+        *,
+        modules_root: Optional[HostPath] = None,
+    ) -> tuple[Optional[_ProbedModuleArtifacts], str, str]:
+        """入py/d/選配modules_root->隔離子行程編譯契約->回(產物?,錯誤類,詳情)"""
         sub_env = build_isolated_python_env()
         sub_env["PYTHONPATH"] = str(Path(__file__).resolve().parents[3])
         sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -1980,11 +1982,12 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             separators=(",", ":"),
             ensure_ascii=False,
         )
+        mod_root_arg = str(modules_root) if modules_root is not None else ""
         win_flags = subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0
         try:
             cp = subprocess.run(
                 [
-                    str(venv_py),
+                    str(python_exe),
                     "-X",
                     "utf8",
                     "-B",
@@ -1994,6 +1997,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                     desc_json,
                     mf_description,
                     sdk_cat_json,
+                    mod_root_arg,
                 ],
                 cwd=str(self._yscb_root),
                 env=sub_env,
@@ -2005,24 +2009,227 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 check=False,
                 creationflags=win_flags,
             )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if cp.returncode != 0 or not cp.stdout.strip():
-            return None
+        except (OSError, subprocess.SubprocessError) as exc:
+            return (None, "subprocess_error", safe_exception_summary(exc))
+        raw_out = cp.stdout.strip()
+        if not raw_out:
+            err_msg = cp.stderr.strip() or f"subprocess exited with code {cp.returncode}"
+            return (None, "subprocess_error", err_msg)
         try:
-            doc = strict_parse_json_object(cp.stdout.strip())
-            if doc.get("ok") is not True or not isinstance(doc.get("index"), Mapping):
-                return None
+            doc = strict_parse_json_object(raw_out)
+            if doc.get("ok") is not True:
+                err_kind = str(doc.get("error_kind") or "compile_error")
+                err_txt = str(doc.get("error") or cp.stderr.strip() or "unknown compile error")
+                return (None, err_kind, err_txt)
+            if not isinstance(doc.get("index"), Mapping):
+                return (None, "compile_error", "Missing 'index' object in contract compiler output.")
             idx_obj = ModuleTasksIndex.from_json_dict(doc["index"])
             raw_cfg_sc = doc.get("config_schema")
             raw_ext_sc = doc.get("contributes_schema")
-            return _ProbedModuleArtifacts(
-                tasks_index=idx_obj,
-                config_schema=dict(raw_cfg_sc) if isinstance(raw_cfg_sc, Mapping) else None,
-                contributes_schema=dict(raw_ext_sc) if isinstance(raw_ext_sc, Mapping) else None,
+            return (
+                _ProbedModuleArtifacts(
+                    tasks_index=idx_obj,
+                    config_schema=dict(raw_cfg_sc) if isinstance(raw_cfg_sc, Mapping) else None,
+                    contributes_schema=dict(raw_ext_sc) if isinstance(raw_ext_sc, Mapping) else None,
+                ),
+                "",
+                "",
             )
-        except (ValueError, YscbError):
-            return None
+        except (ValueError, YscbError) as exc:
+            return (None, "compile_error", safe_exception_summary(exc))
+
+    def _compile_tier1_tasks_index(
+        self,
+        venv_py: HostPath,
+        desc: ModuleDescriptor,
+        mf_description: str,
+        sdk_catalog: Sequence[ModuleSdkCatalogEntry] = (),
+    ) -> Optional[_ProbedModuleArtifacts]:
+        """入py/d->隔stdout探索引->回產物?"""
+        art, _kind, _err = self._run_contract_compile_subprocess(
+            venv_py,
+            desc,
+            mf_description,
+            sdk_catalog,
+        )
+        return art
+
+    def _build_compile_sdk_catalog(
+        self,
+        target_mf: ModuleManifest,
+        target_source_dir: HostPath,
+    ) -> tuple[tuple[ModuleSdkCatalogEntry, ...], dict[ModuleId, ModuleManifest]]:
+        """入目標清單與源碼目錄->合併已安裝與source/兄弟模組SDK目錄->回(條目元組,合併清單表)"""
+        manifests: dict[ModuleId, ModuleManifest] = dict(self._discover_allowed_manifests())
+        dirs_by_id: dict[ModuleId, HostPath] = {}
+        for mod_id in manifests:
+            if mod_id == CORE_MODULE_ID:
+                continue
+            mod_dir = try_resolve_contained_subpath(self._yscb_root, MODULES_DIRNAME, mod_id.value)
+            if mod_dir is not None and os.path.isdir(str(mod_dir)) and not is_symlink_or_reparse(str(mod_dir)):
+                dirs_by_id[mod_id] = mod_dir
+        src_root = try_resolve_contained_subpath(self._yscb_root, "source")
+        if src_root is not None and os.path.isdir(str(src_root)) and not is_symlink_or_reparse(str(src_root)):
+            try:
+                with os.scandir(str(src_root)) as it:
+                    for ent in it:
+                        if ent.is_symlink() or not ent.is_dir(follow_symlinks=False):
+                            continue
+                        sib_dir = try_resolve_contained_subpath(src_root, ent.name)
+                        if sib_dir is None or is_symlink_or_reparse(str(sib_dir)):
+                            continue
+                        mf_hp = try_resolve_contained_subpath(sib_dir, "manifest.json")
+                        if mf_hp is None or not os.path.isfile(str(mf_hp)) or is_symlink_or_reparse(str(mf_hp)):
+                            continue
+                        try:
+                            sib_mf = parse_manifest_dict(read_json_dict(mf_hp))
+                        except (OSError, ValueError, YscbError):
+                            continue
+                        if sib_mf.id != CORE_MODULE_ID:
+                            manifests[sib_mf.id] = sib_mf
+                            dirs_by_id[sib_mf.id] = sib_dir
+            except OSError:
+                pass
+        manifests[target_mf.id] = target_mf
+        if target_mf.id != CORE_MODULE_ID:
+            dirs_by_id[target_mf.id] = target_source_dir
+        entries: list[ModuleSdkCatalogEntry] = []
+        for mod_id in sorted(dirs_by_id.keys(), key=lambda m: m.value):
+            entries.append(
+                ModuleSdkCatalogEntry(
+                    module_id=mod_id,
+                    module_dir=dirs_by_id[mod_id],
+                    direct_dependencies=_resolve_manifest_direct_dependencies(manifests[mod_id], manifests),
+                )
+            )
+        return (tuple(entries), manifests)
+
+    def compile_module_source_contracts(
+        self,
+        module_id: ModuleId,
+        source_dir: HostPath,
+    ) -> CompileContractsOutput:
+        """入模組ID與源碼路徑->驗證manifest.json並隔離編譯三份靜態契約->回CompileContractsOutput"""
+        if is_symlink_or_reparse(str(source_dir)) or not os.path.isdir(str(source_dir)):
+            raise YscbError(
+                ErrorCode.BUSINESS_FAILURE,
+                f"Module source directory not found: '{source_dir}'.",
+            )
+        mf_hp = try_resolve_contained_subpath(source_dir, "manifest.json")
+        if mf_hp is None or is_symlink_or_reparse(str(mf_hp)) or not os.path.isfile(str(mf_hp)):
+            raise YscbError(
+                ErrorCode.BUSINESS_FAILURE,
+                f"Missing manifest.json in module source directory '{source_dir}'.",
+            )
+        try:
+            raw_mf = read_json_dict(mf_hp)
+        except (OSError, ValueError, YscbError) as exc:
+            raise YscbError(
+                ErrorCode.CONFIG_INVALID,
+                f"Failed to read manifest.json for '{module_id.value}': {safe_exception_summary(exc)}",
+            ) from exc
+        mf = parse_manifest_dict(raw_mf, expected_id=module_id)
+        tier = 1 if mf.pip_dependencies else 0
+        if module_id == CORE_MODULE_ID:
+            raw_idx = compile_tasks_index(CoreSystemModule)
+            if not raw_idx.description and mf.description:
+                raw_idx = ModuleTasksIndex(
+                    module_id=raw_idx.module_id,
+                    module_aliases=raw_idx.module_aliases,
+                    description=mf.description,
+                    tasks=raw_idx.tasks,
+                )
+            ext_sc = compile_extension_points(CORE_MODULE_ID, core_builtin_extension_points()).to_json()
+            return CompileContractsOutput(
+                module_id=mf.id.value,
+                version=str(mf.version),
+                tier=tier,
+                tasks_index=raw_idx.to_json_dict(),
+                config_schema=None,
+                contributes_schema=ext_sc,
+                compiled_with="core_builtin",
+            )
+        entry_hp = try_resolve_contained_subpath(source_dir, mf.entry)
+        if entry_hp is None or is_symlink_or_reparse(str(entry_hp)) or not os.path.isfile(str(entry_hp)):
+            raise YscbError(
+                ErrorCode.BUSINESS_FAILURE,
+                f"Module '{module_id.value}' entry file '{mf.entry}' not found under '{source_dir}'.",
+            )
+        sdk_catalog, all_manifests = self._build_compile_sdk_catalog(mf, source_dir)
+        direct_deps = _resolve_manifest_direct_dependencies(mf, all_manifests)
+        src_parent = HostPath(str(source_dir.path.parent))
+        base_desc = ModuleDescriptor(
+            module_id=module_id,
+            module_dir=source_dir,
+            entry_file=mf.entry,
+            venv_group=mf.venv_group,
+            eager_warmup=mf.eager_warmup,
+            direct_dependencies=direct_deps,
+        )
+        probed, err_kind, err_detail = self._run_contract_compile_subprocess(
+            HostPath(sys.executable),
+            base_desc,
+            mf.description,
+            sdk_catalog,
+            modules_root=src_parent,
+        )
+        compiled_with = "core_subprocess"
+        if probed is None and err_kind == "import_error" and tier == 1:
+            installed_manifests = dict(self._discover_allowed_manifests())
+            candidate_manifest_sets: list[tuple[ModuleManifest, ...]] = []
+            if module_id in installed_manifests:
+                merged_installed = dict(installed_manifests)
+                merged_installed[module_id] = mf
+                candidate_manifest_sets.append(tuple(merged_installed.values()))
+                candidate_manifest_sets.append(tuple(installed_manifests.values()))
+            candidate_manifest_sets.append((mf,))
+            venv_py: Optional[HostPath] = None
+            for cand_mfs in candidate_manifest_sets:
+                try:
+                    group_specs = ImmutableVenvPool.resolve_group_specs(cand_mfs)
+                except (ValueError, YscbError):
+                    continue
+                env_spec = group_specs.get(module_id)
+                if env_spec is not None:
+                    found_py = self._env_pool.get_python_executable(env_spec)
+                    if found_py is not None:
+                        venv_py = found_py
+                        break
+            if venv_py is None:
+                raise YscbError(
+                    ErrorCode.ENV_BUILD_FAILED,
+                    f"Tier 1 module '{module_id.value}' failed to import during contract compilation and no matching .venv is installed: {err_detail}",
+                    remediation="Defer third-party pip imports inside on_init()/@task methods, or install the module's .venv before running dev build.",
+                )
+            venv_desc = replace(base_desc, venv_python=venv_py)
+            probed, err_kind, err_detail = self._run_contract_compile_subprocess(
+                venv_py,
+                venv_desc,
+                mf.description,
+                sdk_catalog,
+                modules_root=src_parent,
+            )
+            compiled_with = "venv_subprocess"
+            if probed is None and err_kind == "import_error":
+                raise YscbError(
+                    ErrorCode.ENV_BUILD_FAILED,
+                    f"Tier 1 module '{module_id.value}' failed to import even inside its .venv: {err_detail}",
+                    remediation="Verify pip_dependencies in manifest.json and run 'yscb env repair' before rebuilding.",
+                )
+        if probed is None:
+            raise YscbError(
+                ErrorCode.BUSINESS_FAILURE,
+                f"Failed to compile contracts for module '{module_id.value}': {err_detail}",
+            )
+        return CompileContractsOutput(
+            module_id=mf.id.value,
+            version=str(mf.version),
+            tier=tier,
+            tasks_index=probed.tasks_index.to_json_dict(),
+            config_schema=probed.config_schema,
+            contributes_schema=probed.contributes_schema,
+            compiled_with=compiled_with,
+        )
 
     def ensure_installed_tasks_indices(self, module_ids: Optional[Iterable[ModuleId]] = None) -> None:
         """入m->補索引Schema->回None"""
@@ -2101,7 +2308,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                                 else None
                             )
                             ext_sc_doc = (
-                                compile_extension_points(mod_id, m_eps).points_schema
+                                compile_extension_points(mod_id, m_eps).to_json()
                                 if (m_eps and not has_ext_sc)
                                 else None
                             )
@@ -3578,6 +3785,14 @@ class _LazySdkKernelPort(SystemKernelPort):
     def resolve_module_config_type(self, module_id: ModuleId) -> Optional[type[object]]:
         """入m->_ensure->回type?"""
         return self._ensure().resolve_module_config_type(module_id)
+
+    def compile_module_source_contracts(
+        self,
+        module_id: ModuleId,
+        source_dir: HostPath,
+    ) -> CompileContractsOutput:
+        """入模組ID與源碼路徑->_ensure編譯契約->回CompileContractsOutput"""
+        return self._ensure().compile_module_source_contracts(module_id, source_dir)
 
     def invoke_internal_migration(
         self,

@@ -71,9 +71,10 @@
 | | `remove <mods...> [--clean]` | `GATED` | `COLD_ONLY` | `MUTATES_MODULES` | 卸載模組（保留 `config://` & `storage://`），自動清動態空間與 `.gitignore` |
 | | `purge <mods...>` | **`CRITICAL`** | `COLD_ONLY` | `MUTATES_MODULES` | **獨立高危任務**：卸載並永久清除五大資料空間（限人類互動終端確認） |
 | | `rollback [snap_id]` | **`CRITICAL`** | `COLD_ONLY` | `MUTATES_CORE` | **獨立高危任務**：還原 `SnapshotVault` 並由不可變鏡像重物化（限人類終端） |
-| **組態擴充** | `config list\|get\|inspect` | `SAFE` | `HYBRID` | `NONE` | 讀取 2×2 組態矩陣與型別 Schema 說明 |
+| **組態擴充** | `config list\|get\|inspect` | `SAFE` | `HYBRID` | `NONE` | 讀取 2×2 組態矩陣與型別 Schema 說明（含 `vfs_access` 泛型 VFS 授權策略） |
 | | `config set\|unset\|reload` | `CONDITIONAL` | `HYBRID` | `NONE` | 寫前 Schema 驗證、單檔原子寫入並發射 `core.config_changed` |
 | | `contributes list\|check\|inspect` | `SAFE` | `HYBRID` | `NONE` | 零匯入自省、`Strict Egress` 校驗與 `--provenance` 溯源檢視 |
+| **契約編譯** | `core.compile_contracts` (`SDK_ONLY`) | `SAFE` | `HYBRID` | `NONE` | 公開唯讀源碼契約編譯任務：驗證 `manifest.json` 並隔離編譯回傳 `tasks.index.json`、`config.schema.json` 與 `contributes/_schema.json`（Tier 1 支援 Core Python $\to$ 既有 `.venv` 兩段式回退，絕不隱式 `pip install`） |
 | **URI／唯讀** | `uri list\|resolve\|to-uri\|check` | `SAFE` | `HYBRID` | `NONE` | 檢視 Scheme B 15 協議與模組自訂協議健康狀態 |
 | | `file-lock status` | `SAFE` | `HYBRID` | `NONE` | 診斷 `/readonly` 空間與單檔 OS 唯讀鎖狀態 |
 | | `file-lock sync\|lock` | `CONDITIONAL` | `HYBRID` | `NONE` | 同步施加 OS 唯讀屬性 |
@@ -256,6 +257,9 @@ class CoreSystemModule(Module):
         ...
 
     def clear_dynamic_space(self, req: ClearDynamicSpaceInput, ctx: TaskContext) -> int:
+        ...
+
+    def compile_contracts(self, req: CompileContractsInput, ctx: TaskContext) -> CompileContractsOutput:
         ...
 
     def list_spaces(self, req: SpaceListInput, ctx: TaskContext) -> tuple[SpaceSpec, ...]:
@@ -551,6 +555,21 @@ class SpaceFilesInput:
     pattern: Optional[str] = None
 
 @dataclass(frozen=True, slots=True)
+class CompileContractsInput:
+    module_id: str
+    source_uri: str = ''
+
+@dataclass(frozen=True, slots=True)
+class CompileContractsOutput:
+    module_id: str
+    version: str
+    tier: int
+    tasks_index: JsonObject
+    config_schema: Optional[JsonObject] = None
+    contributes_schema: Optional[JsonObject] = None
+    compiled_with: str = 'core_subprocess'
+
+@dataclass(frozen=True, slots=True)
 class SpaceListInput:
     owner: Optional[str] = None
 
@@ -667,6 +686,9 @@ class SystemKernelPort(Protocol):
     def resolve_module_config_type(self, module_id: ModuleId) -> Optional[type[object]]:
         ...
 
+    def compile_module_source_contracts(self, module_id: ModuleId, source_dir: HostPath) -> CompileContractsOutput:
+        ...
+
     def invoke_internal_migration(self, module_id: ModuleId, mig_req: MigrationRequest, call_tree_id: Optional[str], *, cancel_token: Optional[CancellationToken]=None) -> None:
         ...
 
@@ -781,6 +803,9 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         ...
 
     def resolve_module_config_type(self, module_id: ModuleId) -> Optional[type[object]]:
+        ...
+
+    def compile_module_source_contracts(self, module_id: ModuleId, source_dir: HostPath) -> CompileContractsOutput:
         ...
 
     def apply_caller_dialect(self, dialect: Optional[str], raw_env_locale: Optional[str]=None) -> None:
@@ -1001,6 +1026,8 @@ class WorkspaceKernelFactory:
 
 __all__: tuple[str, ...] = (
     "ClearDynamicSpaceInput",
+    "CompileContractsInput",
+    "CompileContractsOutput",
     "ConfigChangedEventPayload",
     "ConfigChangedTriggerInput",
     "ConfigContributesTaskGroup",

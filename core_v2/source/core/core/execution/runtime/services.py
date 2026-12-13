@@ -17,9 +17,9 @@ import inspect
 import os
 import threading
 import types
-from typing import Callable, ClassVar, Final, Iterator, Mapping, Optional
+from typing import Callable, ClassVar, Final, Iterator, Mapping, Optional, Sequence
 
-from core.execution.runtime.contracts import CORE_MODULE_ID, ModuleRuntimeServices
+from core.execution.runtime.contracts import CORE_MODULE_ID, ConfigViewPort, ModuleRuntimeServices
 from core.filesystem.fs import (
     has_symlink_raw_path,
     is_symlink_or_reparse,
@@ -85,6 +85,135 @@ from core.metadata.contributes import (
 )
 
 HOST_DIALECT_ENV_KEY: Final[str] = "_YSCB_HOST_DIALECT"
+_DEFAULT_VFS_EXTRA_WRITABLE_SCHEMES: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
+    ("dev", ("module.source", "module.build", "module.release")),
+)
+_DEFAULT_VFS_READONLY_TUNNEL_MODULES: Final[frozenset[str]] = frozenset({"dev"})
+_GRANTABLE_VFS_SCHEMES: Final[frozenset[str]] = frozenset(
+    {"module.source", "module.build", "module.release", "config"}
+)
+_VFS_ACCESS_CONFIG_KEYS: Final[frozenset[str]] = frozenset(
+    {"extra_writable_schemes", "readonly_tunnel_modules"}
+)
+
+
+def resolve_vfs_access_policy(config_view: ConfigViewPort) -> AccessPolicy:
+    """輸入 ConfigViewPort -> 讀取 config://core 之 vfs_access（缺席回退可覆寫 dev 預設）並由 AccessPolicy 守門 -> 回傳 AccessPolicy，違規拋 CONFIG_INVALID。"""
+    raw_vfs = config_view.get_module_value(CORE_MODULE_ID, "vfs_access", None)
+    default_extra: dict[ModuleId, frozenset[str]] = {
+        ModuleId(mod_s): frozenset(schemes)
+        for mod_s, schemes in _DEFAULT_VFS_EXTRA_WRITABLE_SCHEMES
+    }
+    default_tunnel: frozenset[ModuleId] = frozenset(
+        ModuleId(mod_s) for mod_s in _DEFAULT_VFS_READONLY_TUNNEL_MODULES
+    )
+    if raw_vfs is None:
+        return AccessPolicy(
+            extra_writable_schemes=default_extra,
+            readonly_tunnel_modules=default_tunnel,
+        )
+    if not isinstance(raw_vfs, Mapping):
+        raise YscbError(
+            ErrorCode.CONFIG_INVALID,
+            "config://core 'vfs_access' must be a JSON object.",
+            remediation="Set 'vfs_access' in config/core/config.project.json to an object with optional 'extra_writable_schemes' and 'readonly_tunnel_modules' keys.",
+        )
+    unknown_keys = sorted(str(k) for k in raw_vfs if not isinstance(k, str) or k not in _VFS_ACCESS_CONFIG_KEYS)
+    if unknown_keys:
+        raise YscbError(
+            ErrorCode.CONFIG_INVALID,
+            f"Unknown keys in config://core 'vfs_access': {unknown_keys}",
+            remediation="Allowed keys under 'vfs_access' are 'extra_writable_schemes' and 'readonly_tunnel_modules'.",
+        )
+    extra_map: dict[ModuleId, frozenset[str]] = default_extra
+    if "extra_writable_schemes" in raw_vfs:
+        raw_extra = raw_vfs["extra_writable_schemes"]
+        if not isinstance(raw_extra, Mapping):
+            raise YscbError(
+                ErrorCode.CONFIG_INVALID,
+                "config://core 'vfs_access.extra_writable_schemes' must be a JSON object mapping module IDs to scheme lists.",
+            )
+        parsed_extra: dict[ModuleId, frozenset[str]] = {}
+        for raw_mod, raw_schemes in raw_extra.items():
+            if type(raw_mod) is not str:
+                raise YscbError(
+                    ErrorCode.CONFIG_INVALID,
+                    f"Module ID key in 'vfs_access.extra_writable_schemes' must be a string, got {raw_mod!r}.",
+                )
+            try:
+                mid = ModuleId(raw_mod)
+            except ValueError as exc:
+                raise YscbError(
+                    ErrorCode.CONFIG_INVALID,
+                    f"Invalid module ID '{raw_mod}' in 'vfs_access.extra_writable_schemes': {exc}",
+                ) from exc
+            if mid == CORE_MODULE_ID:
+                raise YscbError(
+                    ErrorCode.CONFIG_INVALID,
+                    "Cannot override 'core' in 'vfs_access.extra_writable_schemes'; kernel privileges are fixed.",
+                )
+            if isinstance(raw_schemes, (str, bytes)) or not isinstance(raw_schemes, Sequence):
+                raise YscbError(
+                    ErrorCode.CONFIG_INVALID,
+                    f"Schemes for module '{mid.value}' in 'vfs_access.extra_writable_schemes' must be a list of strings.",
+                )
+            scheme_tokens: list[str] = []
+            for raw_tok in raw_schemes:
+                if type(raw_tok) is not str or not raw_tok.strip():
+                    raise YscbError(
+                        ErrorCode.CONFIG_INVALID,
+                        f"Invalid scheme token {raw_tok!r} for module '{mid.value}' in 'vfs_access.extra_writable_schemes'.",
+                    )
+                clean_tok = raw_tok.strip()
+                if clean_tok not in _GRANTABLE_VFS_SCHEMES:
+                    raise YscbError(
+                        ErrorCode.CONFIG_INVALID,
+                        f"Scheme '{clean_tok}' for module '{mid.value}' is not grantable in 'vfs_access.extra_writable_schemes'.",
+                        remediation=f"Allowed grantable schemes are: {sorted(_GRANTABLE_VFS_SCHEMES)}.",
+                    )
+                scheme_tokens.append(clean_tok)
+            parsed_extra[mid] = frozenset(scheme_tokens)
+        extra_map = parsed_extra
+    tunnel_set: frozenset[ModuleId] = default_tunnel
+    if "readonly_tunnel_modules" in raw_vfs:
+        raw_tunnel = raw_vfs["readonly_tunnel_modules"]
+        if isinstance(raw_tunnel, (str, bytes)) or not isinstance(raw_tunnel, Sequence):
+            raise YscbError(
+                ErrorCode.CONFIG_INVALID,
+                "config://core 'vfs_access.readonly_tunnel_modules' must be a list of module ID strings.",
+            )
+        parsed_tunnel: list[ModuleId] = []
+        for raw_mod in raw_tunnel:
+            if type(raw_mod) is not str:
+                raise YscbError(
+                    ErrorCode.CONFIG_INVALID,
+                    f"Entry in 'vfs_access.readonly_tunnel_modules' must be a string, got {raw_mod!r}.",
+                )
+            try:
+                t_mid = ModuleId(raw_mod)
+            except ValueError as exc:
+                raise YscbError(
+                    ErrorCode.CONFIG_INVALID,
+                    f"Invalid module ID '{raw_mod}' in 'vfs_access.readonly_tunnel_modules': {exc}",
+                ) from exc
+            if t_mid == CORE_MODULE_ID:
+                raise YscbError(
+                    ErrorCode.CONFIG_INVALID,
+                    "Cannot override 'core' in 'vfs_access.readonly_tunnel_modules'; kernel privileges are fixed.",
+                )
+            parsed_tunnel.append(t_mid)
+        tunnel_set = frozenset(parsed_tunnel)
+    try:
+        return AccessPolicy(
+            extra_writable_schemes=extra_map,
+            readonly_tunnel_modules=tunnel_set,
+        )
+    except (ValueError, TypeError) as exc:
+        raise YscbError(
+            ErrorCode.CONFIG_INVALID,
+            f"Invalid config://core 'vfs_access' policy: {exc}",
+            remediation="Only grantable schemes ('module.source', 'module.build', 'module.release', 'config') may be configured in 'vfs_access.extra_writable_schemes'.",
+        ) from exc
 _RESERVED_NON_MODULE_IDS: Final[frozenset[str]] = frozenset({"locks", "wheels", "daemon", "project", "logs"})
 _MEM_RW_CAPS: Final[VfsCapabilities] = (
     VfsCapabilities.READABLE | VfsCapabilities.WRITABLE | VfsCapabilities.ENUMERABLE
@@ -751,14 +880,7 @@ def _create_workspace_services_factory_impl(
                     project_root=proj_info.project_root,
                     extra_rules=extra_rules,
                 )
-                dev_mid = ModuleId("dev")
-                extra_wr: dict[ModuleId, set[str]] = {
-                    dev_mid: {"module.source", "module.build", "module.release"},
-                }
-                acc_policy = AccessPolicy(
-                    extra_writable_schemes={m_k: frozenset(s_v) for m_k, s_v in extra_wr.items()},
-                    readonly_tunnel_modules=frozenset({dev_mid}),
-                )
+                acc_policy = resolve_vfs_access_policy(eff_cfg)
                 ro_policy = ReadonlyPolicy()
                 mount_tbl = UriMountTable(std_rules)
                 probe_hub = VfsHub(mount_tbl, readonly_policy=ro_policy, access_policy=acc_policy)

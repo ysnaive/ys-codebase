@@ -93,6 +93,7 @@ from core.execution.runtime.services import (
     resolve_active_call_tree_id,
     resolve_active_caller_module,
     resolve_active_module_services,
+    resolve_vfs_access_policy,
 )
 from core.execution.runtime.wire import (
     DaemonRpcInvokeEnvelope,
@@ -195,6 +196,7 @@ __all__ = (
     "resolve_active_call_tree_id",
     "resolve_active_caller_module",
     "resolve_active_module_services",
+    "resolve_vfs_access_policy",
     "sanitize_caller_env",
     "worker_main",
 )

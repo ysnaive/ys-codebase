@@ -12,5 +12,17 @@
     "retention_days": 7,
     "max_daemon_files": 10,
     "slow_threshold_ms": 1000.0
+  },
+  "vfs_access": {
+    "extra_writable_schemes": {
+      "dev": [
+        "module.source",
+        "module.build",
+        "module.release"
+      ]
+    },
+    "readonly_tunnel_modules": [
+      "dev"
+    ]
   }
 }

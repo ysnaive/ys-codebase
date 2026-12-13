@@ -34,7 +34,7 @@ from enum import Enum
 from typing import Callable, Generic, Mapping, Optional, Protocol, Sequence, TypeVar, overload, runtime_checkable
 from core.execution.event import BoundEventSubscription, CausalLineage, EventMetadata, EventOrdering
 from core.filesystem.space import SpaceDiffBatch, SpaceFileEntry, SpaceSpec, SpaceStatusSnapshot
-from core.filesystem.vfs import ScopedVfs, VfsHub
+from core.filesystem.vfs import AccessPolicy, ScopedVfs, VfsHub
 from core.foundation.errors import ErrorDetail
 from core.foundation.observability import CancellationToken, LocaleCatalog, ProgressEvent, StructuredLogger
 from core.foundation.primitives import EventId, HostPath, JsonObject, JsonPrimitive, JsonValue, ModuleId, SemanticUri, SpaceId, SpacePath, TaskId
@@ -392,6 +392,9 @@ def resolve_active_caller_module() -> Optional[ModuleId]: ...
 
 
 def resolve_active_call_tree_id() -> Optional[str]: ...
+
+
+def resolve_vfs_access_policy(config_view: ConfigViewPort) -> AccessPolicy: ...
 
 
 class TaskContext(ABC):
@@ -868,7 +871,7 @@ class PriorityHandle:
 
 
 class ProtectedModuleLoader:
-    def __init__(self, workspace_root: HostPath) -> None: ...
+    def __init__(self, workspace_root: HostPath, *, modules_root: Optional[HostPath] = None) -> None: ...
     @classmethod
     def register_sdk_catalog(cls, workspace_key: str, entries: Sequence[ModuleSdkCatalogEntry]) -> None: ...
     @classmethod

@@ -263,6 +263,14 @@ class SystemKernelPort(Protocol):
         """入ModuleId->查組態型別->回type"""
         ...
 
+    def compile_module_source_contracts(
+        self,
+        module_id: ModuleId,
+        source_dir: HostPath,
+    ) -> CompileContractsOutput:
+        """入模組ID與源碼路徑->校驗清單並隔離編譯契約->回CompileContractsOutput"""
+        ...
+
     def invoke_internal_migration(
         self,
         module_id: ModuleId,
@@ -568,6 +576,27 @@ class SpaceAckCursorInput:
         object.__setattr__(self, "consumer", clean_consumer)
         object.__setattr__(self, "config_hash", cfg_h)
         object.__setattr__(self, "merkle_root", merkle)
+
+
+@dataclass(frozen=True, slots=True)
+class CompileContractsInput:
+    """SDK編譯模組靜態契約唯讀輸入DTO"""
+
+    module_id: str
+    source_uri: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class CompileContractsOutput:
+    """SDK編譯模組靜態契約唯讀輸出DTO"""
+
+    module_id: str
+    version: str
+    tier: int
+    tasks_index: JsonObject
+    config_schema: Optional[JsonObject] = None
+    contributes_schema: Optional[JsonObject] = None
+    compiled_with: str = "core_subprocess"
 
 
 @dataclass(frozen=True, slots=True)
@@ -3655,6 +3684,46 @@ class CoreSystemModule(Module):
                 cleared_ids = tuple(diff_ids) if diff_ids else tuple(sorted(before_specs.keys()))
             ctx.emit(SPACE_REGISTRY_CHANGED_EVENT, SpaceUpdatedEventPayload(spaces=cleared_ids))
         return removed
+
+    @task(
+        name="core.compile_contracts",
+        summary="Validate manifest.json and compile tasks.index.json, config.schema.json, and contributes/_schema.json for a module source directory",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+    )
+    def compile_contracts(self, req: CompileContractsInput, ctx: TaskContext) -> CompileContractsOutput:
+        """入req,ctx->隔離VFS定位源碼並委派內核編譯契約->回CompileContractsOutput"""
+        raw_mid = require_pure_str(req.module_id, "CompileContractsInput.module_id", non_empty=True).strip()
+        try:
+            mid = ModuleId(raw_mid)
+        except ValueError as exc:
+            raise YscbError(
+                ErrorCode.CODEC_VALIDATION_FAILED,
+                f"Invalid module_id '{raw_mid}': {exc}",
+            ) from exc
+        raw_uri = require_pure_str(req.source_uri, "CompileContractsInput.source_uri").strip()
+        target_uri_str = raw_uri if raw_uri else f"module.source://{mid.value}"
+        try:
+            parsed_uri = SemanticUri.parse(target_uri_str)
+        except ValueError as exc:
+            raise YscbError(
+                ErrorCode.CODEC_VALIDATION_FAILED,
+                f"Invalid source_uri '{target_uri_str}': {exc}",
+            ) from exc
+        kernel = _resolve_bound_kernel(self, ctx.workspace_root)
+        caller_mod = resolve_active_caller_module()
+        if parsed_uri.uses_module_placeholder:
+            if caller_mod is None:
+                raise YscbError(ErrorCode.ACCESS_DENIED, f"Unbound module placeholder '@/' in URI: {parsed_uri}")
+            parsed_uri = parsed_uri.bind_module(caller_mod)
+        caller_vfs = kernel.scoped_vfs_for_module(caller_mod)
+        src_hp = caller_vfs.try_get_physical_path(parsed_uri)
+        if src_hp is None:
+            raise YscbError(
+                ErrorCode.BUSINESS_FAILURE,
+                f"Source URI '{parsed_uri}' does not resolve to an accessible physical directory.",
+            )
+        return kernel.compile_module_source_contracts(mid, src_hp)
 
     @task(
         name="core.space.list",

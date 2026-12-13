@@ -872,9 +872,10 @@ def _ensure_scoped_finder() -> _ScopedModuleFinder:
 class ProtectedModuleLoader:
     """隔離模組載入器;Post-init:透過sys.meta_path載入與清理"""
 
-    def __init__(self, workspace_root: HostPath) -> None:
-        """入root->綁定工作區根->回None"""
+    def __init__(self, workspace_root: HostPath, *, modules_root: Optional[HostPath] = None) -> None:
+        """入root與選配模組根->綁定工作區與載入邊界->回None"""
         self._workspace_root = workspace_root
+        self._modules_root = modules_root
 
     @staticmethod
     def _ensure_finder() -> _ScopedModuleFinder:
@@ -1027,7 +1028,11 @@ class ProtectedModuleLoader:
 
     def _verify_containment_and_resolve_entry(self, descriptor: ModuleDescriptor) -> tuple[HostPath, HostPath]:
         """入d->驗無symlink入口->回tuple/拋Err"""
-        mods_hp = try_resolve_contained_subpath(self._workspace_root, MODULES_DIRNAME)
+        mods_hp = (
+            self._modules_root
+            if self._modules_root is not None
+            else try_resolve_contained_subpath(self._workspace_root, MODULES_DIRNAME)
+        )
         mod_hp = (
             resolve_contained_child_dir(mods_hp, descriptor.module_dir, guarded_name=str(descriptor.module_id))
             if mods_hp is not None

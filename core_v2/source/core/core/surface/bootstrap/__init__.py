@@ -19,6 +19,8 @@ from core.surface.bootstrap.factory import (
 )
 from core.surface.bootstrap.system_module import (
     ClearDynamicSpaceInput,
+    CompileContractsInput,
+    CompileContractsOutput,
     ConfigChangedEventPayload,
     ConfigChangedTriggerInput,
     ConfigContributesTaskGroup,
@@ -90,6 +92,8 @@ register_sdk_child_dispatcher_factory(open_sdk_child_dispatcher_pool)
 
 __all__: tuple[str, ...] = (
     "ClearDynamicSpaceInput",
+    "CompileContractsInput",
+    "CompileContractsOutput",
     "ConfigChangedEventPayload",
     "ConfigChangedTriggerInput",
     "ConfigContributesTaskGroup",

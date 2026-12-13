@@ -1,0 +1,21 @@
+# 計畫變更紀錄 (Changelog)
+
+> 功能名稱：Core 2.0 Dev 模組工具鏈增量演進計畫  
+> 建立日期：2026-12-13  
+> 所屬主計畫：2026_12_13_1140_core_v2_dev_toolchain_umbrella  
+> 狀態：In Progress  
+> 模型：Unknown  
+
+> 模板版本：v1.1  
+
+---
+
+> 按時間倒序排列。每條記錄包含日期時間、類型標籤、模型、摘要；「模型」欄記錄該事件當輪平台宣告之模型（原樣照抄，無法確認填 `Unknown`）。
+
+## 變更紀錄
+
+| 日期時間 | 類型 | 模型 | 摘要 |
+| :--- | :---: | :--- | :--- |
+| 2026-12-13 12:33 | `PHASE` | Unknown | 完成 sub_01 結案與里程碑 1（閉環 TODO-35） |
+| 2026-12-13 11:50 | `PHASE` | Unknown | 啟動 sub_01_core_bridge_and_dev_build_create 並鎖定 P00 統一無特例架構與 CoreConfig 可覆寫預設值 |
+| 2026-12-13 11:40 | `PHASE` | Unknown | 開立 Incremental Umbrella 主計畫目錄，建立 `umbrella_overview.md` 與本變更日誌（含漸進專門測試與後續移植策略） |

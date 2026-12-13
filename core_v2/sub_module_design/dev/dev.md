@@ -2,8 +2,8 @@
 
 > **所屬功能域**：`獨立開發工具鏈模組 (core_v2/source/dev/)`
 > **模組類型**：`Tier 0`（100% Python 3.11+ 標準庫，零第三方依賴）
-> **依賴上限（Allowed Imports）**：`core.surface.sdk`、`core.foundation.{primitives, errors, proc}`（以及僅供 `dev check` / `dev build` 靜態分析使用的標準庫 `ast` / `zipfile`）
-> **狀態**：`Draft — Prototype Design`（核心方向已對齊，細部介面與 CI 宣告格式待後續專題討論定案）
+> **依賴上限（Allowed Imports）**：`core.surface.sdk`、`core.surface.sdk.advanced`（純下游統一邊界，零內部 `core.*` 豁免；僅依賴 Python 3.11+ 標準庫）
+> **狀態**：`Incremental Active Draft — Stage 1 Landed (dev create / dev build + Core Unified Capability Bridge)`
 
 ---
 
@@ -78,6 +78,6 @@
 
 ## Frozen Pre-M05 Contract Notes
 
-- **Status Alignment**: Core M00–M04 kernel contracts are implemented and verified; `core.dev` implementation remains scheduled for M05.
+- **Status Alignment**: Stage 1 (`sub_01_core_bridge_and_dev_build_create`) landed: `core_v2/source/dev/` (`2.0.0.0`, Tier 0, pure SDK facade) implements `dev create` and `dev build`; Core 2.0 exposes unified `config://core` `vfs_access` (`resolve_vfs_access_policy`) and `SDK_ONLY` `core.compile_contracts` so `dev` requires zero hardcoded Core special-cases. Remaining stages (`dev check`, `dev test`, `dev release`) roll out incrementally under `2026_12_13_1140_core_v2_dev_toolchain_umbrella`.
 - **`contributes/dev.json` Test/Check Extension Namespace**: `manifest.json` strictly enforces its closed 12-key top-level schema (`CONFIG_INVALID` on unknown keys); downstream test/check metadata for `core.dev` is contributed via `contributes/dev.json` (and project overrides in `config/dev/contribute.json`) once M05 activates `core.dev`.
 - **`TaskRef` Callback Boundary**: Cross-task callbacks in `core.dev` must pass serializable `TaskRef` (`ModuleId` + task name) identifiers rather than live Python callables so Tier-1 isolated worker boundaries remain strictly serializable.
