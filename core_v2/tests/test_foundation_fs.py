@@ -390,6 +390,7 @@ def _verify_wave12_value_objects_and_env() -> None:
             "YSCB_CALLER_MODE",
             "YSCB_CI_APPROVE_GATED",
             "YSCB_PROFILE_MEM",
+            "YSCB_TEST_SANDBOX",
         }
     )
     check(PUBLIC_ENV_ALLOWLIST == expected_allowlist, f"PUBLIC_ENV_ALLOWLIST mismatch: {PUBLIC_ENV_ALLOWLIST}")

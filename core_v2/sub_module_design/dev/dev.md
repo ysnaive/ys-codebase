@@ -3,7 +3,7 @@
 > **所屬功能域**：`獨立開發工具鏈模組 (core_v2/source/dev/)`
 > **模組類型**：`Tier 0`（100% Python 3.11+ 標準庫，零第三方依賴）
 > **依賴上限（Allowed Imports）**：`core.surface.sdk`、`core.surface.sdk.advanced`（純下游統一邊界，零內部 `core.*` 豁免；僅依賴 Python 3.11+ 標準庫）
-> **狀態**：`Incremental Active Draft — Stage 2 Landed (dev create / dev check / dev build + DevConfig Declarative Rules)`
+> **狀態**：`Incremental Active Draft — Stage 3 Landed (dev create / dev check / dev build / dev test 2.0 + dev.testing TestFixture Toolkit)`
 
 ---
 
@@ -32,21 +32,21 @@
 4. **D. 隱式狀態與宿主隔離 (`ISOLATION`)**：禁 `os.getcwd`/`chdir`/`.abspath()`/`Path.cwd()`、`sys.path` 寫入、`os.environ`/`getenv`/`putenv`/`unsetenv`、裸 `open()`、`os.path`、`pathlib.Path`（放行純路徑 `PurePath`/`PurePosixPath`/`PureWindowsPath`）、`subprocess` 與 `threading.Lock`/`RLock`。
 5. **E. 契約可編譯性 (`CONTRACT`)**：預設呼叫 `core.compile_contracts` 驗證最新源碼契約可編譯（`--static-only` 可略過子行程編譯）；`tests/**` 目錄僅執行語法檢核（豁免 B/C/D）；`dev build` 預設於打包前自動預跑 `dev check --static-only`（附 `--no-check` 略過）。
 
-### 2.2 `dev test 2.0`（二層部署導向測試模型 + Core 專屬壓測）
+### 2.2 `dev test 2.0`（對標 YsLib 三軸正交宣告 + 二層隔離沙盒 + 兩段平行／串行引擎）
 
-全層強制啟用 `-W error::ResourceWarning` 與防宿主穿透守門（`_YSCB_TEST_SANDBOX=1` + 顯式 `HostPath`，嚴禁回退 `os.getcwd()`）：
+全層強制啟用 `-X utf8 -B -W error::ResourceWarning`、`sys.unraisablehook` 析構洩漏攔截、公開沙盒鍵 `YSCB_TEST_SANDBOX=1`（非 `--network` 另帶 `YSCB_OFFLINE=1`）與三層基類強制 `dev test` 派發守門（禁止裸跑繞過 Core 守門，徹底淘汰 `mark_passed()` 與 `scripts/hook.*.py`）：
 
-1. **層級 1：日常邏輯與契約測試（共用單一沙盒 + 受測 `@build`）**
-   - 維護單一工作區級共用沙盒，避免反覆建置目錄與 I/O 開銷。
-   - **非受測模組**：從當前 `yscb.config` 取用，且**僅限受測模組 `manifest.dependencies` 宣告之依賴閉包**（防止漏宣告隱性依賴）。
-   - **受測模組**：一律以打包後之 **`@build` 產物**引入沙盒（提早攔截漏打資產、`contributes/` 或 `tasks.index.json` 錯誤）。
-   - 支援在測試內搭配 `YscbClient.local` 執行快速業務邏輯與事件契約驗證，並內建 Auto-Contract 2.0 動態契約測試。
-   - 禁止於共用沙盒執行破壞全域環境的模組卸載／升級操作。
-2. **層級 2：獨立乾淨部署測試（Clean-Room Deploy E2E）**
-   - 建立 **100% 空白隔離目錄**（不拷貝宿主環境），由下游或模組宣告完整的 **CI 建置指令** 與 **測試指令**（涵蓋初始化、安裝 `@build`、寫入組態、執行實際驗證），達成「本機測試與遠端 CI 同構」的真部署驗收。
-   - 執行完畢由標準 `TestResult` 自動裁決：通過即銷毀，失敗則保留除錯現場（延續 1.x 滾動上限 3 個沙盒與全通清空機制）。
-3. **Core 內核專屬壓力套件（Kernel Live Stress）**
-   - 現行 `RC-01~RC-08` 屬於 `core` 內核獨有之多進程競態／交棒／跨進程鎖壓測，保留為 `core` 專屬高壓套件，後續掛載於 `dev test core` 的高壓模式，不強制耦合至一般業務模組測試基類。
+1. **三軸正交宣告系統（`from dev.testing import ...`）**：
+   - **軸 1（種類與 `Explicit` 軌道防火牆）**：日常預設軌道僅跑 `@logical_test` + `@contract_test`（含 Auto-Contract 2.0）；`@e2e_test`、`@stress_test`、`@perf_test`、`@manual_test` 均為 `Explicit=True` 預設排除（CLI 支援 `--e2e` / `--stress` / `--perf` / `--manual` / `--full` / `--all-scopes` / `--network`），且 `Stress` / `Performance` / `Manual` 自動鎖串行。
+   - **軸 2（環境能力聯集與門禁）**：`@requires(TestRequirement.*)` 沿 MRO 與覆寫鏈聯集；`TestRequirementGate` 對純 `Logical` 宣告重型需求（`CLEAN_ROOM`/`NETWORK`/`VENV`）判架構衝突 `FAIL`，對宿主缺能力判優雅 `SKIP`；獨佔能力（`CLEAN_ROOM`/`VENV`）或 `@non_parallelizable` 自動鎖串行且與裝飾器順序無關。
+   - **軸 3（分層超時與參數化）**：方法 `@test_timeout` > 方法 `@stress_test` > 類別 `@test_timeout` > 類別 `@stress_test` > `default_timeout_ms`（30,000ms），`@test_timeout(0)` 停用超時；`@parametrize` 於 `LogicalTestFixture.__init_subclass__` 延遲展開為 `test_<name>[<id>]` 並無損繼承外層元資料。
+2. **三層測試基類與 Auto-Contract 2.0**：
+   - `LogicalTestFixture`（無工作台沙盒、僅輕量 `temp_dir`、強型別斷言、`StressTestGuard`、`PerformanceAssert`）；
+   - `WorkspaceTestFixture`（層級 1 閉包模板 + `@build.zip` 工作台沙盒、`ISOLATED_SANDBOX` 單測複本、`client()`/`run_cli()`/`set_module_config()`/`create_mock_source_module()`/`create_mock_package()`）；
+   - `CleanRoomTestFixture`（層級 2 100% 空白目錄 E2E、`run_yscb()`）；
+   - `AutoContractTestCase`（installed `manifest.json` v2 + `tasks.index.json`/Schema JSON + `YscbClient.local` 0 `ResourceWarning` + `--help` 渲染）。
+3. **四階段兩段平行／串行引擎與輸出節流**：
+   - Stage 1 自動 `dev build` + `cache://dev/sandboxes/<run_id>/_template_<mod>/` 閉包模板 -> Stage 2 隔離 Discovery（`--list` 提早返回）-> Stage 3 Parallel Phase（僅含 `WorkspaceTestFixture`/Auto-Contract 之單元複製模板）+ Serial Phase -> Stage 4 完整日誌落檔至 `cache://dev/test-logs/<target>_latest.log`、滾動保留 3 份失敗沙盒（`--all` 全綠清空）、反零執行假綠守門與 `--perf` 0-skip 守門。
 
 ### 2.3 `dev build 2.0` & `dev release 2.0`
 * `dev build`：靜態掃描並編譯 `tasks.index.json`，產出本機開發驗證包 `@build.zip`（供層級 1/2 測試與本機 Dogfooding）。
@@ -77,6 +77,6 @@
 
 ## Frozen Pre-M05 Contract Notes
 
-- **Status Alignment**: Stage 1 (`sub_01`) & Stage 2 (`sub_02_dev_check_v2`) landed: `core_v2/source/dev/` (`2.0.0.0`, Tier 0, pure SDK facade) implements `dev create`, `dev check` (universal zero-special-case A~E static/contract governance + `DevConfig` declarative `rule_overrides`/`rule_severities`), and `dev build` (with default pre-build static check and `--no-check`). `core_v2/tests/` suites are transitional scaffolding to be progressively retired once `dev test 2.0` (`sub_03`) lands; remaining stages (`dev test`, `dev release`) roll out incrementally under `2026_12_13_1140_core_v2_dev_toolchain_umbrella`.
+- **Status Alignment**: Stage 1 (`sub_01`), Stage 2 (`sub_02_dev_check_v2`), & Stage 3 (`sub_03_dev_test_v2_engine_and_fixtures`) landed: `core_v2/source/dev/` (`2.0.0.0`, Tier 0, pure SDK facade) implements `dev create`, `dev check` (universal zero-special-case A~E static/contract governance + `DevConfig` declarative `rule_overrides`/`rule_severities`), `dev build` (with default pre-build static check and `--no-check`), and `dev test` + `dev.testing` (YsLib-aligned 3-axis declarations, 3-tier fixtures with mandatory `dev test` guard, Auto-Contract 2.0, 2-tier sandboxes, and 2-phase parallel/serial worker runner; Core `YSCB_TEST_SANDBOX` public bridge). Next: `sub_04` (`dev` self-tests onboarding), `sub_05` (`core` test migration & retiring `core_v2/tests/`), and `sub_06` (`dev release` & Active Living Spec promotion).
 - **`contributes/dev.json` Test/Check Extension Namespace**: `manifest.json` strictly enforces its closed 12-key top-level schema (`CONFIG_INVALID` on unknown keys); downstream test/check metadata for `core.dev` is contributed via `contributes/dev.json` (and project overrides in `config/dev/contribute.json`) once M05 activates `core.dev`.
 - **`TaskRef` Callback Boundary**: Cross-task callbacks in `core.dev` must pass serializable `TaskRef` (`ModuleId` + task name) identifiers rather than live Python callables so Tier-1 isolated worker boundaries remain strictly serializable.

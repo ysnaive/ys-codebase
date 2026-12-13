@@ -49,10 +49,10 @@ from core.foundation import (
     ProfilerNodeSnapshot,
     ProfilerSession,
     SignalWakeupGuard,
-    TEST_SANDBOX_ENV_KEY,
     TaskId,
     YscbError,
     guard_standard_streams,
+    is_test_sandbox_active,
     read_process_rss_kb,
     redact_cli_args,
     redact_sensitive_value,
@@ -734,7 +734,7 @@ def _maybe_emit_update_notice(
     suppress: bool,
 ) -> None:
     """入雙根、環境映射、stderr流與抑制旗標 -> 非抑制且工作區就緒時按12小時週期檢查更新並輸出提示至stderr -> 回None。"""
-    if suppress or _lookup_env_case_insensitive(env_map, TEST_SANDBOX_ENV_KEY).lower() in _TRUTHY_ENV_VALUES:
+    if suppress or is_test_sandbox_active(env_map):
         return
     if _lookup_env_case_insensitive(env_map, "YSCB_OFFLINE").lower() in _TRUTHY_ENV_VALUES:
         return

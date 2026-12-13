@@ -16,6 +16,8 @@
 
 | 日期時間 | 類型 | 模型 | 摘要 |
 | :--- | :---: | :--- | :--- |
+| 2026-12-13 15:33 | `PHASE` | Unknown | 完成 sub_03_dev_test_v2_engine_and_fixtures 結案（dev test 2.0 引擎、dev.testing 工具集與 Core YSCB_TEST_SANDBOX 橋接） |
+| 2026-12-13 14:02 | `PHASE` | Unknown | 立項啟動 sub_03_dev_test_v2_engine_and_fixtures 並滾動規劃 sub_04/sub_05/sub_06 里程碑 |
 | 2026-12-13 13:28 | `PHASE` | Unknown | 完成 sub_02_dev_check_v2 結案與里程碑 2（統一無特例 dev check 2.0、DevConfig 宣告式覆寫與 dev build 預檢連動） |
 | 2026-12-13 12:50 | `PHASE` | Unknown | 啟動 sub_02_dev_check_v2 並鎖定 P00 統一無特例通用靜態憲法規則引擎與 config://dev 宣告式覆寫設計 |
 | 2026-12-13 12:33 | `PHASE` | Unknown | 完成 sub_01 結案與里程碑 1（閉環 TODO-35） |

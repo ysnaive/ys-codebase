@@ -58,7 +58,9 @@ PUBLIC_ENV_ALLOWLIST: Final[frozenset[str]] = frozenset({
     'YSCB_CALLER_MODE',
     'YSCB_CI_APPROVE_GATED',
     'YSCB_PROFILE_MEM',
+    'YSCB_TEST_SANDBOX',
 })
+PUBLIC_TEST_SANDBOX_ENV_KEY: Final[str] = 'YSCB_TEST_SANDBOX'
 PYTHON_LAUNCHER_HIJACK_ENV_KEYS: Final[tuple[str, ...]] = ('__PYVENV_LAUNCHER__', 'PYTHONSTARTUP', 'PYTHONINSPECT')
 ROOT_DIR_ENV_KEY: Final[str] = '_YSCB_ROOT_DIR'
 SECRET_FIELD_METADATA_KEY: Final[str] = 'yscb_secret'
@@ -156,6 +158,9 @@ def is_public_env_truthy(key: str) -> bool:
     ...
 
 def is_sensitive_key(key: str) -> bool:
+    ...
+
+def is_test_sandbox_active(env: Optional[Mapping[str, str]]=None) -> bool:
     ...
 
 def is_valid_relative_segment(segment: str) -> bool:

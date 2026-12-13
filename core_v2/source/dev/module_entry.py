@@ -21,8 +21,11 @@ from .dev.models import (
     CreateModuleInput,
     CreateModuleOutput,
     DevConfig,
+    TestModuleInput,
+    TestModuleOutput,
 )
 from .dev.scaffold import create_module_scaffold
+from .dev.tester import run_tests
 
 
 class ScaffoldGroup(TaskGroup["DevModule"]):
@@ -79,10 +82,29 @@ class BuildGroup(TaskGroup["DevModule"]):
         return build_modules(ctx, req)
 
 
+class TestGroup(TaskGroup["DevModule"]):
+    """二層隔離沙盒與三軸軌道測試執行指令群組。"""
+
+    @task(
+        cli=("test",),
+        summary="Run isolated two-tier sandbox tests and Auto-Contract 2.0 on module(s)",
+        usage_pros=(
+            "預設自動打包 @build 並於閉包模板沙盒執行日常 Logical + Contract 平行測試（強制 -W error::ResourceWarning）",
+            "支援 --e2e / --stress / --perf / --manual / --full / --all-scopes 軌道防火牆、-k 篩選、--list 與反零假綠守門",
+        ),
+        usage_cons=("預設執行前置 dev build 與靜態預檢（可改用 --no-build 或 --no-check）；失敗沙盒將滾動保留至 cache://dev/sandboxes/",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+    )
+    def test(self, req: TestModuleInput, ctx: TaskContext) -> TestModuleOutput:
+        """執行單一或全量源碼模組之隔離沙盒測試與 Auto-Contract 2.0 驗證。"""
+        return run_tests(ctx, req)
+
+
 class DevModule(Module):
     """YS-Codebase 2.0 官方開發者工具鏈模組（Tier 0，純標準庫與純 SDK 邊界）。"""
 
     id = "dev"
-    description = "YS-Codebase 2.0 developer toolchain module (scaffold, static governance, and contract build)"
+    description = "YS-Codebase 2.0 developer toolchain module (scaffold, static governance, contract build, and isolated test runner)"
     config_type = DevConfig
-    groups = (ScaffoldGroup, CheckGroup, BuildGroup)
+    groups = (ScaffoldGroup, CheckGroup, BuildGroup, TestGroup)

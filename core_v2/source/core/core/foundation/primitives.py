@@ -50,6 +50,7 @@ IS_WINDOWS: Final[bool] = sys.platform == "win32"
 PRIVATE_ENV_PREFIX: Final[str] = "_YSCB_"
 TREE_ID_ENV_KEY: Final[str] = "_YSCB_TREE_ID"
 TEST_SANDBOX_ENV_KEY: Final[str] = "_YSCB_TEST_SANDBOX"
+PUBLIC_TEST_SANDBOX_ENV_KEY: Final[str] = "YSCB_TEST_SANDBOX"
 FORCE_FLIGHT_LOGS_ENV_KEY: Final[str] = "_YSCB_FORCE_FLIGHT_LOGS"
 HOST_DIR_ENV_KEY: Final[str] = "_YSCB_HOST_DIR"
 ROOT_DIR_ENV_KEY: Final[str] = "_YSCB_ROOT_DIR"
@@ -64,6 +65,7 @@ PUBLIC_ENV_ALLOWLIST: Final[frozenset[str]] = frozenset(
         "YSCB_CALLER_MODE",
         "YSCB_CI_APPROVE_GATED",
         "YSCB_PROFILE_MEM",
+        "YSCB_TEST_SANDBOX",
     }
 )
 TOOLCHAIN_ENV_ALLOWLIST: Final[frozenset[str]] = frozenset(

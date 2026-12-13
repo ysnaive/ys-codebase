@@ -123,13 +123,12 @@ from core.foundation import (
     ProfilerRingBuffer,
     SchemaExporter,
     SemanticUri,
-    TEST_SANDBOX_ENV_KEY,
     TaskId,
     YscbError,
     build_isolated_python_env,
     guard_standard_streams,
     is_process_alive,
-    is_public_env_truthy,
+    is_test_sandbox_active,
     read_flight_log_env,
     read_public_env_value,
     require_non_none,
@@ -1632,7 +1631,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
     def _build_daemon_spawner(self) -> SingleFlightDaemonSpawner:
         """入->建單飛啟動器->回Spawner"""
         script_hp = self._resolved_script_path
-        sandbox = is_public_env_truthy(TEST_SANDBOX_ENV_KEY) or script_hp is None
+        sandbox = is_test_sandbox_active() or script_hp is None
         host_flag = f"--host-dir={self._host_dir}"
 
         def _build_argv(_ws: HostPath) -> Sequence[str]:

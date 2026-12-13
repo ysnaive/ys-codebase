@@ -132,12 +132,40 @@ class CheckSeverity(Enum):
     OFF = "OFF"
 
 
+def _default_check_rule_overrides() -> dict[str, dict[str, tuple[str, ...]]]:
+    """dev 模組預設宣告式靜態例外（僅涵蓋隔離子行程 dev/testing/*.py，可於 config://dev 完全覆寫）。"""
+    return {
+        "dev": {
+            "FORBIDDEN_HOST_PATHLIB": (
+                "dev/testing/requirements.py",
+                "dev/testing/sandbox.py",
+                "dev/testing/fixtures.py",
+                "dev/testing/contract.py",
+                "dev/testing/worker.py",
+            ),
+            "FORBIDDEN_OS_ENVIRON": ("dev/testing/sandbox.py",),
+            "FORBIDDEN_SUBPROCESS": ("dev/testing/sandbox.py",),
+            "FORBIDDEN_DYNAMIC_REFLECTION": ("dev/testing/fixtures.py",),
+            "FORBIDDEN_SYS_PATH_MUTATION": ("dev/testing/worker.py",),
+        }
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class CheckConfig:
     """dev check 宣告式規則組態（支援任意模組檔案級豁免與規則嚴重度覆寫）。"""
 
-    rule_overrides: Mapping[str, Mapping[str, tuple[str, ...]]] = field(default_factory=dict)
+    rule_overrides: Mapping[str, Mapping[str, tuple[str, ...]]] = field(default_factory=_default_check_rule_overrides)
     rule_severities: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class TestConfig:
+    """dev test 執行與沙盒保留組態（對應 config://dev 之 test 區段）。"""
+
+    max_kept_sandboxes: int = 3
+    default_timeout_sec: float = 300.0
+    default_jobs: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +173,7 @@ class DevConfig:
     """dev 模組強型別組態（對應 config://dev 與 config.schema.json）。"""
 
     check: CheckConfig = field(default_factory=CheckConfig)
+    test: TestConfig = field(default_factory=TestConfig)
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,4 +247,126 @@ class CheckModuleOutput:
                     f" ({issue.file_path})" if issue.file_path else ""
                 )
                 lines.append(f"  - [{issue.severity}] [{issue.category}/{issue.rule_id}]{loc} {issue.message}")
+        return "\n".join(lines)
+
+
+
+@dataclass(frozen=True, slots=True)
+class TestModuleInput:
+    """dev test 指令輸入 DTO（支援 YsLib 三軸軌道防火牆、篩選與平行／串行調度）。"""
+
+    name: Annotated[Optional[str], Arg(summary="Target module ID under module.source://")] = None
+    all: Annotated[bool, Option(short="a", summary="Test all modules under module.source://")] = False
+    e2e: Annotated[bool, Option(summary="Include E2E track")] = False
+    stress: Annotated[bool, Option(summary="Include Stress track (serial)")] = False
+    perf: Annotated[bool, Option(summary="Include Performance track (serial, 0-skip enforced)")] = False
+    manual: Annotated[bool, Option(summary="Include Manual track (serial, explicit opt-in)")] = False
+    full: Annotated[bool, Option(summary="Run Logical+Contract+E2E+Stress tracks")] = False
+    all_scopes: Annotated[bool, Option(summary="Run Logical+Contract+E2E+Stress+Performance tracks")] = False
+    network: Annotated[bool, Option(summary="Allow network-requiring tests (omit YSCB_OFFLINE=1)")] = False
+    filter: Annotated[Optional[str], Option(short="k", summary="Substring filter on <file>::<Class>.<method>")] = None
+    list_only: Annotated[bool, Option(long_name="list", summary="List matched tests and metadata without executing")] = False
+    no_contract: Annotated[bool, Option(summary="Skip Auto-Contract 2.0 tests")] = False
+    no_build: Annotated[bool, Option(summary="Reuse latest module.build://<mod>/*.build.zip without rebuilding")] = False
+    no_check: Annotated[bool, Option(summary="Skip pre-build static check when building target module")] = False
+    jobs: Annotated[int, Option(short="j", summary="Max parallel workers (0=auto, 1=serial)")] = 0
+    sequential: Annotated[bool, Option(summary="Force sequential execution (equivalent to -j 1)")] = False
+    timeout: Annotated[Optional[float], Option(summary="Per-worker hard timeout in seconds (0 disables)")] = None
+    keep_sandbox: Annotated[bool, Option(summary="Retain sandboxes even when all tests pass")] = False
+    max_failures: Annotated[int, Option(summary="Max failure tracebacks expanded in terminal summary")] = 10
+    verbose: Annotated[bool, Option(short="v", summary="Print per-case execution timings")] = False
+    allow_empty: Annotated[bool, Option(summary="Allow zero executed test cases without failing")] = False
+
+
+@dataclass(frozen=True, slots=True)
+class TestCaseRecord:
+    """單筆測試個案之結構化回報 DTO。"""
+
+    node_id: str
+    kind: str
+    status: str
+    duration_ms: float = 0.0
+    phase: str = "parallel"
+    requirements: tuple[str, ...] = ()
+    message: str = ""
+    traceback: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ModuleTestReport:
+    """單一模組執行測試後之彙總報告 DTO。"""
+
+    module_id: str
+    ok: bool
+    passed: int = 0
+    failed: int = 0
+    errors: int = 0
+    skipped: int = 0
+    listed: int = 0
+    duration_ms: float = 0.0
+    log_uri: str = ""
+    kept_sandboxes: tuple[str, ...] = ()
+    error: str = ""
+    cases: tuple[TestCaseRecord, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TestModuleOutput:
+    """dev test 指令輸出 DTO（實作 HumanRenderable 與 ExitCodeProvider）。"""
+
+    reports: tuple[ModuleTestReport, ...]
+    list_only: bool = False
+    verbose: bool = False
+    max_failures: int = 10
+
+    @property
+    def all_ok(self) -> bool:
+        """全部目標模組測試通過時回傳 True。"""
+        return bool(self.reports) and all(rep.ok for rep in self.reports)
+
+    def exit_code(self) -> int:
+        """全部通過回傳 0，任一模組失敗回傳 1。"""
+        return 0 if self.all_ok else 1
+
+    def render_text(self) -> str:
+        """渲染極簡節流終端摘要（完整日誌另存 cache://dev/test-logs/）。"""
+        lines: list[str] = []
+        shown_failures = 0
+        fail_cap = max(0, self.max_failures)
+        for rep in self.reports:
+            if self.list_only:
+                lines.append(f"[LIST] {rep.module_id} (matched={rep.listed})")
+                for case in rep.cases:
+                    req_txt = ",".join(case.requirements) if case.requirements else "NONE"
+                    lines.append(f"  - [{case.kind}/{case.phase}] {case.node_id} (reqs={req_txt})")
+                if rep.error:
+                    lines.append(f"  [ERROR] {rep.error}")
+                continue
+            tag = "PASS" if rep.ok else "FAIL"
+            lines.append(
+                f"[{tag}] {rep.module_id} (passed={rep.passed}, failed={rep.failed}, "
+                f"errors={rep.errors}, skipped={rep.skipped}, {rep.duration_ms:.1f}ms)"
+            )
+            if rep.error:
+                lines.append(f"  ! {rep.error}")
+            if self.verbose:
+                for case in rep.cases:
+                    lines.append(f"  [{case.status.upper()}] {case.node_id} ({case.duration_ms:.1f}ms)")
+            for case in rep.cases:
+                if case.status not in ("failed", "error"):
+                    continue
+                if shown_failures < fail_cap:
+                    shown_failures += 1
+                    lines.append(f"  x [{case.status.upper()}] {case.node_id}: {case.message}")
+                    if case.traceback:
+                        tb_lines = [ln for ln in case.traceback.strip().splitlines()[-8:]]
+                        for ln in tb_lines:
+                            lines.append(f"      {ln}")
+            if rep.log_uri:
+                lines.append(f"  log: {rep.log_uri}")
+            for sb_uri in rep.kept_sandboxes:
+                lines.append(f"  sandbox: {sb_uri}")
+        total_bad = sum(rep.failed + rep.errors for rep in self.reports)
+        if not self.list_only and total_bad > shown_failures:
+            lines.append(f"... ({total_bad - shown_failures} additional failure(s) omitted; see full log file)")
         return "\n".join(lines)

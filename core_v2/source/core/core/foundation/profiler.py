@@ -38,6 +38,7 @@ from core.foundation.primitives import (
     INT64_MIN,
     IS_WINDOWS,
     MAX_USER_JSON_DEPTH,
+    PUBLIC_TEST_SANDBOX_ENV_KEY,
     TEST_SANDBOX_ENV_KEY,
     HostPath,
     JsonObject,
@@ -88,7 +89,7 @@ else:
 
 _REDACTED_LITERAL: Final[str] = "[REDACTED]"
 _MAX_CALLERS_PER_NODE: Final[int] = 16
-_LEGACY_TEST_SANDBOX_ENV_KEY: Final[str] = "YSCB_TEST_SANDBOX"
+_LEGACY_TEST_SANDBOX_ENV_KEY: Final[str] = PUBLIC_TEST_SANDBOX_ENV_KEY
 _TRUTHY_ENV_STRINGS: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 _SENSITIVE_KEY_TOKENS: Final[tuple[str, ...]] = (
     "token",

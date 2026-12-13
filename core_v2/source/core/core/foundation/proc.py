@@ -33,6 +33,7 @@ from core.foundation.primitives import (
     FORCE_FLIGHT_LOGS_ENV_KEY,
     IS_WINDOWS,
     PUBLIC_ENV_ALLOWLIST,
+    PUBLIC_TEST_SANDBOX_ENV_KEY,
     PYTHON_LAUNCHER_HIJACK_ENV_KEYS,
     TEST_SANDBOX_ENV_KEY,
     TREE_ID_ENV_KEY,
@@ -1596,11 +1597,25 @@ def is_public_env_truthy(key: str) -> bool:
     return val is not None and val.lower() in ("1", "true", "yes", "on")
 
 
+def is_test_sandbox_active(env: Optional[Mapping[str, str]] = None) -> bool:
+    """輸入前提：`env` 為 `None`（讀 `os.environ`）或 `Mapping[str, str]`。核心轉換：雙相容檢查公開鍵 `YSCB_TEST_SANDBOX` 與舊私有鍵 `_YSCB_TEST_SANDBOX`（不分大小寫）是否為真值 `('1', 'true', 'yes', 'on')`。回傳保證與拋錯條件：回傳純 `bool`；若 `env` 非 `None` 且非 `Mapping` 則拋出 `ValueError`。"""
+    if env is None:
+        return is_public_env_truthy(PUBLIC_TEST_SANDBOX_ENV_KEY) or is_public_env_truthy(TEST_SANDBOX_ENV_KEY)
+    if not isinstance(env, Mapping):
+        raise ValueError(f"is_test_sandbox_active requires Mapping[str, str] or None, got {type(env).__name__}")
+    target_upper = (PUBLIC_TEST_SANDBOX_ENV_KEY.upper(), TEST_SANDBOX_ENV_KEY.upper())
+    for k, v in env.items():
+        if type(k) is str and type(v) is str and k.upper() in target_upper:
+            if v.strip().lower() in ("1", "true", "yes", "on"):
+                return True
+    return False
+
+
 def read_flight_log_env() -> dict[str, str]:
     """輸入前提：無參數。OS 互動：自 `os.environ` 安全擷取測試沙盒（`_YSCB_TEST_SANDBOX` / `YSCB_TEST_SANDBOX`）與強制飛行日誌（`_YSCB_FORCE_FLIGHT_LOGS`）三項控制旗標快照（過濾 NUL 字元並正規化大寫鍵名）。回傳保證與拋錯條件：回傳乾淨 `dict[str, str]`，不拋出例外。"""
     allowed_upper = (
         TEST_SANDBOX_ENV_KEY.upper(),
-        "YSCB_TEST_SANDBOX",
+        PUBLIC_TEST_SANDBOX_ENV_KEY.upper(),
         FORCE_FLIGHT_LOGS_ENV_KEY.upper(),
     )
     out: dict[str, str] = {}

@@ -27,7 +27,6 @@ from core.filesystem.fs import (
 )
 from core.foundation.errors import YscbError
 from core.foundation.primitives import (
-    TEST_SANDBOX_ENV_KEY,
     HostPath,
     JsonValue,
     ModuleId,
@@ -36,7 +35,7 @@ from core.foundation.primitives import (
     require_pure_bool,
     require_pure_str,
 )
-from core.foundation.proc import is_public_env_truthy
+from core.foundation.proc import is_public_env_truthy, is_test_sandbox_active
 from core.metadata.config import ConfigStore, ReleaseUrgency
 from core.packaging.installer.models import (
     RemoteModuleIndex,
@@ -355,7 +354,7 @@ class UpdateChecker:
             or ins_is_provider_offline(self._provider)
             or is_public_env_truthy("YSCB_OFFLINE")
             or is_public_env_truthy("YSCB_NO_UPDATE_CHECK")
-            or is_public_env_truthy(TEST_SANDBOX_ENV_KEY)
+            or is_test_sandbox_active()
         ):
             return UpdateCheckReport()
 

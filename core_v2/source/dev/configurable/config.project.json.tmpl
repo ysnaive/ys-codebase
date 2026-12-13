@@ -1,6 +1,33 @@
 {
   "check": {
-    "rule_overrides": {},
+    "rule_overrides": {
+      "dev": {
+        "FORBIDDEN_HOST_PATHLIB": [
+          "dev/testing/requirements.py",
+          "dev/testing/sandbox.py",
+          "dev/testing/fixtures.py",
+          "dev/testing/contract.py",
+          "dev/testing/worker.py"
+        ],
+        "FORBIDDEN_OS_ENVIRON": [
+          "dev/testing/sandbox.py"
+        ],
+        "FORBIDDEN_SUBPROCESS": [
+          "dev/testing/sandbox.py"
+        ],
+        "FORBIDDEN_DYNAMIC_REFLECTION": [
+          "dev/testing/fixtures.py"
+        ],
+        "FORBIDDEN_SYS_PATH_MUTATION": [
+          "dev/testing/worker.py"
+        ]
+      }
+    },
     "rule_severities": {}
+  },
+  "test": {
+    "max_kept_sandboxes": 3,
+    "default_timeout_sec": 300.0,
+    "default_jobs": 0
   }
 }
