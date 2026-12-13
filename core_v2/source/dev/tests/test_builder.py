@@ -1,0 +1,204 @@
+"""Dev 2.0 deterministic contract builder (`dev build`) self-hosted tests."""
+
+from __future__ import annotations
+
+import json
+import zipfile
+
+from core.surface.sdk import ErrorCode
+
+from dev.testing import (
+    TestRequirement,
+    WorkspaceTestFixture,
+    assert_outcome_error,
+    assert_outcome_ok,
+    requires,
+)
+from yscb.dev.sdk import (
+    DEV_BUILD_REF,
+    DEV_CREATE_REF,
+    BuildModuleInput,
+    CreateModuleInput,
+)
+
+_CONTRACTS_DEMO_ENTRY: str = (
+    "from __future__ import annotations\n"
+    "from dataclasses import dataclass\n"
+    "from typing import Annotated\n"
+    "from core.surface.sdk import (\n"
+    "    ContribField,\n"
+    "    ExtensionPointSpec,\n"
+    "    MergeStrategy,\n"
+    "    Module,\n"
+    "    SecurityTier,\n"
+    "    TaskContext,\n"
+    "    task,\n"
+    ")\n"
+    "\n"
+    "@dataclass(frozen=True, slots=True)\n"
+    "class SampleConfig:\n"
+    "    retries: int = 3\n"
+    "\n"
+    "@dataclass(frozen=True, slots=True)\n"
+    "class HookContribution:\n"
+    "    tags: Annotated[tuple[str, ...], ContribField(merge=MergeStrategy.EXTEND)] = ()\n"
+    "\n"
+    "class ContractsDemoModule(Module):\n"
+    '    id = "contracts_demo"\n'
+    '    description = "Demo module with config_type and extension_points"\n'
+    "    config_type = SampleConfig\n"
+    "    extension_points = (\n"
+    "        ExtensionPointSpec(\n"
+    '            name="hooks",\n'
+    "            payload_type=HookContribution,\n"
+    '            description="Demo hook point",\n'
+    "        ),\n"
+    "    )\n"
+    "\n"
+    '    @task(cli=("ping",), summary="Ping demo", security=SecurityTier.SAFE)\n'
+    "    def ping(self, ctx: TaskContext) -> str:\n"
+    "        _ = ctx\n"
+    '        return "pong"\n'
+)
+
+_TIER1_LAZY_ENTRY: str = (
+    "from __future__ import annotations\n"
+    "from core.surface.sdk import Module, SecurityTier, TaskContext, task\n"
+    "\n"
+    "class Tier1LazyModule(Module):\n"
+    '    id = "tier1_lazy"\n'
+    '    description = "Tier 1 lazy import module"\n'
+    "\n"
+    '    @task(cli=("info",), summary="Show info", security=SecurityTier.SAFE)\n'
+    "    def info(self, ctx: TaskContext) -> str:\n"
+    "        _ = ctx\n"
+    '        return "lazy-ok"\n'
+)
+
+_TIER1_EAGER_ENTRY: str = (
+    "from __future__ import annotations\n"
+    "import nonexistent_pkg_xyz_999\n"
+    "from core.surface.sdk import Module\n"
+    "\n"
+    "class Tier1EagerModule(Module):\n"
+    '    id = "tier1_eager"\n'
+    '    description = "Tier 1 eager import module"\n'
+    "    _ref = nonexistent_pkg_xyz_999\n"
+)
+
+
+class TestDevBuilder(WorkspaceTestFixture):
+    """Verify deterministic `.build.zip`, contract compilation, Tier 1 behavior, and pre-build checks."""
+
+    def test_build_deterministic_zip_and_clean_vs_no_clean(self) -> None:
+        src_dir = self.create_mock_source_module(
+            "contracts_demo",
+            version="1.2.3.4",
+            entry_source=_CONTRACTS_DEMO_ENTRY,
+        )
+        (src_dir / "tests").mkdir(parents=True, exist_ok=True)
+        (src_dir / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        with self.client() as cli:
+            first = assert_outcome_ok(self, cli.call(DEV_BUILD_REF, BuildModuleInput(name="contracts_demo")))
+            second = assert_outcome_ok(self, cli.call(DEV_BUILD_REF, BuildModuleInput(name="contracts_demo")))
+            self.assertTrue(first.all_ok and second.all_ok)
+            self.assertEqual(first.results[0].sha256, second.results[0].sha256)
+            self.assertEqual(
+                set(first.results[0].contracts),
+                {"tasks.index.json", "config.schema.json", "contributes/_schema.json"},
+            )
+
+            src_dir = self.sandbox.yscb_root / "source" / "contracts_demo"
+            self.assertFalse((src_dir / "tasks.index.json").exists(), "Build must not pollute source/")
+            zip_path = self.sandbox.yscb_root / ".build" / "contracts_demo" / "1.2.3.4.build.zip"
+            self.assertTrue(zip_path.is_file())
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                infos = zf.infolist()
+                names = {zi.filename for zi in infos}
+                self.assertIn("tasks.index.json", names)
+                self.assertIn("config.schema.json", names)
+                self.assertIn("contributes/_schema.json", names)
+                self.assertIn("tests/__init__.py", names)
+                self.assertNotIn(".yscbignore", names)
+                self.assertTrue(all(zi.create_system == 3 for zi in infos))
+                self.assertTrue(all(zi.date_time == (2020, 1, 1, 0, 0, 0) for zi in infos))
+                schema_doc = json.loads(zf.read("contributes/_schema.json").decode("utf-8"))
+                self.assertEqual(schema_doc.get("target_module"), "contracts_demo")
+
+            stale_marker = self.sandbox.yscb_root / ".build" / "contracts_demo" / "stale.zip"
+            stale_marker.write_bytes(b"stale")
+            assert_outcome_ok(self, cli.call(DEV_BUILD_REF, BuildModuleInput(name="contracts_demo", no_clean=True)))
+            self.assertTrue(stale_marker.is_file(), "--no-clean must preserve stale files")
+            assert_outcome_ok(self, cli.call(DEV_BUILD_REF, BuildModuleInput(name="contracts_demo")))
+            self.assertFalse(stale_marker.exists(), "Default build must clean stale files")
+
+    def test_build_tier1_lazy_vs_eager_without_implicit_venv(self) -> None:
+        self.create_mock_source_module(
+            "tier1_lazy",
+            entry_source=_TIER1_LAZY_ENTRY,
+            manifest_extra={"pip_dependencies": {"nonexistent-pkg-xyz": ">=1.0.0"}},
+        )
+        self.create_mock_source_module(
+            "tier1_eager",
+            entry_source=_TIER1_EAGER_ENTRY,
+            manifest_extra={"pip_dependencies": {"nonexistent-pkg-xyz": ">=1.0.0"}},
+        )
+        with self.client() as cli:
+            lazy_out = assert_outcome_ok(self, cli.call(DEV_BUILD_REF, BuildModuleInput(name="tier1_lazy")))
+            self.assertTrue(lazy_out.all_ok)
+            self.assertEqual(lazy_out.results[0].tier, 1)
+            self.assertEqual(lazy_out.results[0].compiled_with, "core_subprocess")
+            self.assertFalse((self.sandbox.yscb_root / ".venv").exists())
+
+            eager_outcome = cli.call(DEV_BUILD_REF, BuildModuleInput(name="tier1_eager"))
+            err = assert_outcome_error(self, eager_outcome, ErrorCode.ENV_BUILD_FAILED)
+            self.assertTrue(bool(err.remediation), "Missing .venv error must carry remediation")
+            self.assertFalse((self.sandbox.yscb_root / ".venv").exists())
+
+    def test_build_precheck_blocks_and_all_partial_failure_preserves_prev(self) -> None:
+        io_dir = self.create_mock_source_module("io_mod")
+        (io_dir / "bad_io.py").write_text(
+            "from __future__ import annotations\n"
+            "def read_raw() -> object:\n"
+            "    return open('a.txt')\n",
+            encoding="utf-8",
+        )
+        self.create_mock_source_module("clean_mod")
+        prev_zip = self.sandbox.yscb_root / ".build" / "io_mod" / "prev.build.zip"
+        prev_zip.parent.mkdir(parents=True, exist_ok=True)
+        prev_zip.write_bytes(b"keep-prev")
+
+        with self.client() as cli:
+            blocked = cli.call(DEV_BUILD_REF, BuildModuleInput(name="io_mod"))
+            assert_outcome_error(self, blocked, ErrorCode.BUSINESS_FAILURE)
+            self.assertTrue(prev_zip.is_file(), "Pre-build failure must preserve previous .build/<mod>/")
+
+            partial = assert_outcome_ok(self, cli.call(DEV_BUILD_REF, BuildModuleInput(all=True)))
+            self.assertFalse(partial.all_ok)
+            self.assertEqual(partial.exit_code(), 1)
+            self.assertTrue(prev_zip.is_file())
+            self.assertTrue((self.sandbox.yscb_root / ".build" / "clean_mod" / "0.1.0.0.build.zip").is_file())
+
+            bypassed = assert_outcome_ok(self, cli.call(DEV_BUILD_REF, BuildModuleInput(name="io_mod", no_check=True)))
+            self.assertTrue(bypassed.all_ok)
+            self.assertEqual(bypassed.exit_code(), 0)
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_build_and_install_at_build_dogfood(self) -> None:
+        with self.client() as cli:
+            assert_outcome_ok(self, cli.call(DEV_CREATE_REF, CreateModuleInput(name="dog_mod", desc="Dogfood test")))
+            built = assert_outcome_ok(self, cli.call(DEV_BUILD_REF, BuildModuleInput(name="dog_mod")))
+            self.assertTrue(built.all_ok)
+
+        res = self.run_cli(["install", "dog_mod@build", "--force"])
+        if res.returncode == 4 and "--approve=" in res.stderr:
+            token = res.stderr.split("--approve=", 1)[1].split()[0].strip()
+            res = self.run_cli(["install", "dog_mod@build", "--force", f"--approve={token}"])
+        self.assertEqual(res.returncode, 0, f"install dog_mod@build failed: {res.stderr}\n{res.stdout}")
+        installed_dir = self.sandbox.yscb_root / ".modules" / "dog_mod"
+        self.assertTrue((installed_dir / "tasks.index.json").is_file())
+        self.assertFalse((installed_dir / "configurable").exists(), "Installed module must strip configurable/")
+
+        st_res = self.run_cli(["dog_mod", "status"])
+        self.assertEqual(st_res.returncode, 0, f"dog_mod status failed: {st_res.stderr}")
+        self.assertIn("[dog_mod] ok=True", st_res.stdout)

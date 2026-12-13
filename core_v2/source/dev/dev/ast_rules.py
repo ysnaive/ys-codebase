@@ -381,10 +381,11 @@ def _check_single_import_target(
         )
         return
     if top == "yscb":
+        own_mod_pkg = ctx.module_id.replace("-", "_")
         parts = full_mod.split(".")
         if len(parts) == 2 and imported_names and all(nm == "sdk" for nm in imported_names):
             dep_pkg = parts[1]
-            if dep_pkg not in ctx.declared_dep_pkgs:
+            if dep_pkg != own_mod_pkg and dep_pkg not in ctx.declared_dep_pkgs:
                 findings.append(
                     CheckFinding(
                         rule_id="INVALID_YSCB_SDK_IMPORT",
@@ -405,7 +406,7 @@ def _check_single_import_target(
             )
             return
         dep_pkg = parts[1]
-        if dep_pkg not in ctx.declared_dep_pkgs:
+        if dep_pkg != own_mod_pkg and dep_pkg not in ctx.declared_dep_pkgs:
             findings.append(
                 CheckFinding(
                     rule_id="INVALID_YSCB_SDK_IMPORT",
@@ -619,4 +620,60 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
                 if dec_name in _FORBIDDEN_CACHE_NAMES:
                     findings.append(CheckFinding("FORBIDDEN_PROCESS_CACHE", "QUALITY", f"Process-global decorator '@{dec_name}' is forbidden.", node.lineno))
 
+    return findings
+
+
+def audit_test_base_classes(tree: ast.Module) -> list[CheckFinding]:
+    """掃描 tests/**/test_*.py，攔截測試類別直接繼承 unittest.TestCase（須繼承 dev.testing 基類）。"""
+    unittest_aliases: set[str] = set()
+    unittest_case_aliases: set[str] = set()
+    testcase_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for al in node.names:
+                if al.name == "unittest":
+                    unittest_aliases.add(al.asname or "unittest")
+                elif al.name == "unittest.case":
+                    if al.asname:
+                        unittest_case_aliases.add(al.asname)
+                    else:
+                        unittest_aliases.add("unittest")
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            if node.module in {"unittest", "unittest.case"}:
+                for al in node.names:
+                    if al.name == "TestCase":
+                        testcase_aliases.add(al.asname or "TestCase")
+                    elif node.module == "unittest" and al.name == "case":
+                        unittest_case_aliases.add(al.asname or "case")
+
+    findings: list[CheckFinding] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        for base in node.bases:
+            is_direct_unittest = False
+            if isinstance(base, ast.Name) and base.id in testcase_aliases:
+                is_direct_unittest = True
+            elif isinstance(base, ast.Attribute) and base.attr == "TestCase":
+                if isinstance(base.value, ast.Name) and base.value.id in (unittest_aliases | unittest_case_aliases):
+                    is_direct_unittest = True
+                elif (
+                    isinstance(base.value, ast.Attribute)
+                    and base.value.attr == "case"
+                    and isinstance(base.value.value, ast.Name)
+                    and base.value.value.id in unittest_aliases
+                ):
+                    is_direct_unittest = True
+            if is_direct_unittest:
+                findings.append(
+                    CheckFinding(
+                        rule_id="TEST_BASE_CLASS_VIOLATION",
+                        category="STRUCTURE",
+                        message=(
+                            f"Test class '{node.name}' directly inherits unittest.TestCase; "
+                            "inherit LogicalTestFixture, WorkspaceTestFixture, or CleanRoomTestFixture instead."
+                        ),
+                        line=node.lineno,
+                    )
+                )
     return findings

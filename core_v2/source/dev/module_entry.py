@@ -11,9 +11,7 @@ from core.surface.sdk import (
     task,
 )
 
-from .dev.builder import build_modules
-from .dev.checker import check_modules
-from .dev.models import (
+from yscb.dev.sdk import (
     BuildModuleInput,
     BuildModuleOutput,
     CheckModuleInput,
@@ -24,6 +22,9 @@ from .dev.models import (
     TestModuleInput,
     TestModuleOutput,
 )
+
+from .dev.builder import build_modules
+from .dev.checker import check_modules
 from .dev.scaffold import create_module_scaffold
 from .dev.tester import run_tests
 

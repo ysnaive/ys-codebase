@@ -48,8 +48,6 @@ import core.surface.sdk.advanced as sdk_adv_pkg
 from tests import CORE_SRC_ROOT, CORE_V2_ROOT, TESTS_ROOT
 import yscb as launcher_mod
 import tests._harness as _test_harness_mod
-import tests.test_dev_build_create as _t_dev_build_create
-import tests.test_dev_check as _t_dev_check
 import tests.test_foundation_fs as _t_foundation_fs
 import tests.test_metadata_packaging as _t_metadata_packaging
 import tests.test_rc_e2e as _t_rc_e2e
@@ -1491,8 +1489,6 @@ def audit_self_test_ast(include_runner: bool = True) -> None:
         _audit_inline_module_entry_literals(tree)
     all_suite_mods = (
         _test_harness_mod,
-        _t_dev_build_create,
-        _t_dev_check,
         _t_foundation_fs,
         _t_metadata_packaging,
         _t_rc_e2e,
@@ -1504,7 +1500,7 @@ def audit_self_test_ast(include_runner: bool = True) -> None:
         _verify_runner_mod,
         launcher_mod,
     )
-    check(len(all_suite_mods) == 13, "Expected all suite modules loaded for runtime hint audit")
+    check(len(all_suite_mods) == 11, "Expected all suite modules loaded for runtime hint audit")
     for mod_p in py_paths:
         resolved_p = mod_p.resolve()
         if resolved_p == Path(__file__).resolve() and "tests.test_gate0" not in sys.modules:

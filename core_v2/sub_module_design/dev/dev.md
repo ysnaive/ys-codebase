@@ -3,7 +3,7 @@
 > **所屬功能域**：`獨立開發工具鏈模組 (core_v2/source/dev/)`
 > **模組類型**：`Tier 0`（100% Python 3.11+ 標準庫，零第三方依賴）
 > **依賴上限（Allowed Imports）**：`core.surface.sdk`、`core.surface.sdk.advanced`（純下游統一邊界，零內部 `core.*` 豁免；僅依賴 Python 3.11+ 標準庫）
-> **狀態**：`Incremental Active Draft — Stage 3 Landed (dev create / dev check / dev build / dev test 2.0 + dev.testing TestFixture Toolkit)`
+> **狀態**：`Incremental Active Draft — Stage 4 Landed (yscb.dev.sdk Public Surface + dev check 34 Rules + Self-Hosted dev test dev)`
 
 ---
 
@@ -26,8 +26,8 @@
 
 ### 2.1 `dev check 2.0`（統一無特例通用靜態憲法與契約守門器）
 採與 `config://core` `vfs_access` 一致之「統一無特例」哲學，對所有模組一視同仁，引擎內嚴禁硬編碼任何模組名稱豁免；所有規則預設皆為 `FAIL`，並透過 `DevModule.config_type = DevConfig`（`config://dev`：`check.rule_overrides` 檔案級 POSIX glob 豁免、`check.rule_severities` 嚴重度覆寫 `FAIL`/`WARN`/`OFF`，模板預設為空 `{}`）集中宣告審計例外：
-1. **A. Manifest 與結構 (`MANIFEST` / `STRUCTURE`)**：驗證 `manifest.json` v2 12 鍵閉集、`id == 目錄名`、`SemVer4`、保留系統 ID、`entry` 合法存在與依賴/PEP440 語法；禁 1.x `scripts/hook.*.py` 與源碼內殘留手寫編譯產物（`tasks.index.json`、`config.schema.json`、`contributes/_schema.json`）。
-2. **B. 統一跨模組匯入邊界 (`IMPORT`)**：自身內部套件自由匯入，跨模組僅允許公開 SDK（`yscb.<dep>.sdk` 且 `<dep>` 宣告於 `dependencies`/`optional`；非 `core` 模組匯入 `core.*` 僅允許 `core.surface.sdk` 與 `core.surface.sdk.advanced`）；Tier 0 禁未宣告第三方套件；禁 `pickle`。
+1. **A. Manifest 與結構 (`MANIFEST` / `STRUCTURE`)**：驗證 `manifest.json` v2 12 鍵閉集、`id == 目錄名`、`SemVer4`、保留系統 ID、`entry` 合法存在與依賴/PEP440 語法；禁 1.x `scripts/hook.*.py` 與源碼內殘留手寫編譯產物（`tasks.index.json`、`config.schema.json`、`contributes/_schema.json`）；攔截根目錄散落設定檔（`SCATTERED_CONFIG_FILE`）、`configurable/` 非標準檔名或損毀 JSON（`INVALID_CONFIGURABLE_FILE`）、殘留暫存檔（`LEFTOVER_TEMP_FILE`）、`docs/**/*.md` 硬編碼 `project://source/`（`DOCS_PATH_POLLUTION`）與 `tests/**/test_*.py` 直接繼承 `unittest.TestCase`（`TEST_BASE_CLASS_VIOLATION`）。
+2. **B. 統一跨模組匯入邊界 (`IMPORT`)**：自身內部套件與自身公開 SDK（`yscb.<self>.sdk`）自由匯入，跨模組僅允許公開 SDK（`yscb.<dep>.sdk` 且 `<dep>` 宣告於 `dependencies`/`optional`；非 `core` 模組匯入 `core.*` 僅允許 `core.surface.sdk` 與 `core.surface.sdk.advanced`）；Tier 0 禁未宣告第三方套件；禁 `pickle`。
 3. **C. 語法、型別與反模式 (`QUALITY`)**：`ast.parse`（含 0 `SyntaxWarning`）、`symtable` 零未定義符號與未使用局部變數、禁重複/未使用頂層 import、重複函式定義、可變預設參數、禁 `Any`、`# type: ignore`、裸 `assert`、裸 `print()`、`@lru_cache`/`@cache` 與動態反射（`eval`/`exec`/`__import__`/`getattr`/`setattr`/`hasattr`/`delattr`/`vars`/`dir`/`__dict__`）。
 4. **D. 隱式狀態與宿主隔離 (`ISOLATION`)**：禁 `os.getcwd`/`chdir`/`.abspath()`/`Path.cwd()`、`sys.path` 寫入、`os.environ`/`getenv`/`putenv`/`unsetenv`、裸 `open()`、`os.path`、`pathlib.Path`（放行純路徑 `PurePath`/`PurePosixPath`/`PureWindowsPath`）、`subprocess` 與 `threading.Lock`/`RLock`。
 5. **E. 契約可編譯性 (`CONTRACT`)**：預設呼叫 `core.compile_contracts` 驗證最新源碼契約可編譯（`--static-only` 可略過子行程編譯）；`tests/**` 目錄僅執行語法檢核（豁免 B/C/D）；`dev build` 預設於打包前自動預跑 `dev check --static-only`（附 `--no-check` 略過）。
@@ -77,6 +77,6 @@
 
 ## Frozen Pre-M05 Contract Notes
 
-- **Status Alignment**: Stage 1 (`sub_01`), Stage 2 (`sub_02_dev_check_v2`), & Stage 3 (`sub_03_dev_test_v2_engine_and_fixtures`) landed: `core_v2/source/dev/` (`2.0.0.0`, Tier 0, pure SDK facade) implements `dev create`, `dev check` (universal zero-special-case A~E static/contract governance + `DevConfig` declarative `rule_overrides`/`rule_severities`), `dev build` (with default pre-build static check and `--no-check`), and `dev test` + `dev.testing` (YsLib-aligned 3-axis declarations, 3-tier fixtures with mandatory `dev test` guard, Auto-Contract 2.0, 2-tier sandboxes, and 2-phase parallel/serial worker runner; Core `YSCB_TEST_SANDBOX` public bridge). Next: `sub_04` (`dev` self-tests onboarding), `sub_05` (`core` test migration & retiring `core_v2/tests/`), and `sub_06` (`dev release` & Active Living Spec promotion).
+- **Status Alignment**: Stage 1 (`sub_01`), Stage 2 (`sub_02_dev_check_v2`), Stage 3 (`sub_03_dev_test_v2_engine_and_fixtures`), & Stage 4 (`sub_04_dev_self_tests_onboarding`) landed: `core_v2/source/dev/` (`2.0.0.0`, Tier 0, pure SDK facade) exposes pure-contract `sdk.py` (`yscb.dev.sdk` with `DEV_{CREATE,CHECK,BUILD,TEST}_REF` and public DTOs), `dev create`, `dev check` (34 universal zero-special-case A~E rules including file placement and test base class governance), `dev build`, `dev test` + `dev.testing` (with read-only worker `sys.meta_path` SDK shim), and full self-hosted `core_v2/source/dev/tests/` (retiring transitional `core_v2/tests/test_dev_{build_create,check}.py`). Next: `sub_05` (`core` test migration & retiring `core_v2/tests/`) and `sub_06` (`dev release` & Active Living Spec promotion).
 - **`contributes/dev.json` Test/Check Extension Namespace**: `manifest.json` strictly enforces its closed 12-key top-level schema (`CONFIG_INVALID` on unknown keys); downstream test/check metadata for `core.dev` is contributed via `contributes/dev.json` (and project overrides in `config/dev/contribute.json`) once M05 activates `core.dev`.
 - **`TaskRef` Callback Boundary**: Cross-task callbacks in `core.dev` must pass serializable `TaskRef` (`ModuleId` + task name) identifiers rather than live Python callables so Tier-1 isolated worker boundaries remain strictly serializable.

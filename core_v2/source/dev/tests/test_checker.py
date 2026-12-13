@@ -1,0 +1,380 @@
+"""Dev 2.0 universal static & contract checker (`dev check`) self-hosted tests."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Sequence
+
+from core.surface.sdk import ErrorCode
+
+from dev.testing import (
+    TestRequirement,
+    WorkspaceTestFixture,
+    assert_outcome_error,
+    assert_outcome_ok,
+    requires,
+)
+from yscb.dev.sdk import (
+    DEV_CHECK_REF,
+    CheckModuleInput,
+    ModuleCheckReport,
+)
+
+
+def _write_lines(path: Path, lines: Sequence[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _rule_ids(rep: ModuleCheckReport) -> set[str]:
+    return {item.rule_id for item in rep.issues}
+
+
+class TestDevChecker(WorkspaceTestFixture):
+    """Verify all 34 universal `dev check` rules, config overrides, and edge cases."""
+
+    def test_input_validation_and_missing_module(self) -> None:
+        with self.client() as cli:
+            assert_outcome_error(
+                self,
+                cli.call(DEV_CHECK_REF, CheckModuleInput(name="x", all=True)),
+                ErrorCode.CODEC_VALIDATION_FAILED,
+            )
+            assert_outcome_error(
+                self,
+                cli.call(DEV_CHECK_REF, CheckModuleInput()),
+                ErrorCode.CODEC_VALIDATION_FAILED,
+            )
+            assert_outcome_error(
+                self,
+                cli.call(DEV_CHECK_REF, CheckModuleInput(name="Bad Name!")),
+                ErrorCode.CODEC_VALIDATION_FAILED,
+            )
+            assert_outcome_error(
+                self,
+                cli.call(DEV_CHECK_REF, CheckModuleInput(name="no_such_mod")),
+                ErrorCode.BUSINESS_FAILURE,
+            )
+
+    def test_universal_rules_manifest_import_quality_isolation(self) -> None:
+        src_root = self.sandbox.yscb_root / "source"
+        self.create_mock_source_module("peer_mod")
+
+        bad_mf = src_root / "bad_mf"
+        bad_mf.mkdir(parents=True, exist_ok=True)
+        (bad_mf / "manifest.json").write_text(
+            json.dumps(
+                {"schema_version": 1, "id": "wrong_id", "version": "1.0", "entry": "missing.py", "extra_key": True}
+            ),
+            encoding="utf-8",
+        )
+        _write_lines(bad_mf / "scripts" / "hook.dev.py", ("x = 1",))
+        (bad_mf / "tasks.index.json").write_text("{}\n", encoding="utf-8")
+
+        imp_bad = self.create_mock_source_module(
+            "imp_bad",
+            manifest_extra={"dependencies": {"core": ">=2.0.0.0", "dep_ok": ">=1.0.0.0"}},
+        )
+        _write_lines(
+            imp_bad / "bad_imports.py",
+            (
+                "from __future__ import annotations",
+                "import pickle",
+                "import core.foundation",
+                "import peer_mod",
+                "import unknown_third_party_xyz",
+                "from yscb.dep_ok.sdk import helper",
+                "from yscb.dep_ok.internal import secret",
+                "from yscb.undeclared_dep.sdk import missing_dep",
+                "USED = (pickle, core, peer_mod, unknown_third_party_xyz, helper, secret, missing_dep)",
+            ),
+        )
+
+        tier1_ok = self.create_mock_source_module(
+            "tier1_ok",
+            manifest_extra={"pip_dependencies": {"some-third-party": ">=1.0"}},
+        )
+        _write_lines(
+            tier1_ok / "ext_use.py",
+            ("from __future__ import annotations", "import some_third_party", "VAL = some_third_party"),
+        )
+
+        qual_bad = self.create_mock_source_module("qual_bad")
+        _write_lines(
+            qual_bad / "quality_cases.py",
+            (
+                "from __future__ import annotations",
+                "from functools import lru_cache",
+                "import json",
+                "from pathlib import Path, PurePosixPath",
+                "import os",
+                "import subprocess",
+                "import sys",
+                "import threading",
+                "from typing import Any",
+                "type_ign_val = 1  # type" + ": ignore",
+                "",
+                "@lru_cache(maxsize=4)",
+                "def dup_fn(items: list[str] = []) -> Any:",
+                "    unused_var = 1",
+                "    assert items is not None",
+                "    print(unknown_sym_xyz)",
+                "    _ = eval('1')",
+                "    _ = os.getcwd()",
+                "    _ = os.path.join('a', 'b')",
+                "    _ = os.environ.get('_YSCB_HOST_DIR')",
+                "    _ = open('x.txt')",
+                "    _ = Path('x.txt')",
+                "    _ = PurePosixPath('a/b')",
+                "    _ = subprocess.PIPE",
+                "    _ = threading.Lock()",
+                "    sys.path.append('/tmp')",
+                "    return items",
+                "",
+                "def dup_fn() -> int:",
+                "    return 0",
+            ),
+        )
+        _write_lines(qual_bad / "warn_esc.py", ("BAD_ESC = '\\d'",))
+        _write_lines(qual_bad / "tests" / "test_ok.py", ("from pathlib import Path", "assert Path('.') is not None", "_ = open"))
+        _write_lines(qual_bad / "tests" / "test_syntax.py", ("def broken(:",))
+
+        with self.client() as cli:
+            mf_rep = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="bad_mf", static_only=True))).reports[0]
+            self.assertTrue({"MANIFEST_INVALID", "LEGACY_HOOK_FILE", "STALE_CONTRACT_ARTIFACT"}.issubset(_rule_ids(mf_rep)))
+
+            imp_rep = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="imp_bad", static_only=True))).reports[0]
+            expected_imp = {
+                "FORBIDDEN_PICKLE_IMPORT",
+                "FORBIDDEN_CORE_IMPORT",
+                "CROSS_MODULE_SOURCE_IMPORT",
+                "UNDECLARED_THIRD_PARTY_IMPORT",
+                "INVALID_YSCB_SDK_IMPORT",
+            }
+            self.assertTrue(expected_imp.issubset(_rule_ids(imp_rep)))
+            self.assertFalse(any("yscb.dep_ok.sdk" in it.message for it in imp_rep.issues))
+
+            t1_rep = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="tier1_ok", static_only=True))).reports[0]
+            self.assertTrue(t1_rep.ok)
+
+            q_rep = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="qual_bad", static_only=True))).reports[0]
+            expected_qd = {
+                "SYNTAX_ERROR", "SYMTABLE_UNDEFINED", "SYMTABLE_UNUSED_LOCAL", "UNUSED_OR_DUPLICATE_IMPORT",
+                "DUPLICATE_DEF", "MUTABLE_DEFAULT_ARG", "FORBIDDEN_ANY", "FORBIDDEN_TYPE_IGNORE",
+                "FORBIDDEN_ASSERT", "FORBIDDEN_PRINT", "FORBIDDEN_PROCESS_CACHE", "FORBIDDEN_DYNAMIC_REFLECTION",
+                "FORBIDDEN_IMPLICIT_CWD", "FORBIDDEN_SYS_PATH_MUTATION", "FORBIDDEN_OS_ENVIRON",
+                "FORBIDDEN_RAW_OPEN", "FORBIDDEN_OS_PATH", "FORBIDDEN_HOST_PATHLIB",
+                "FORBIDDEN_SUBPROCESS", "FORBIDDEN_THREADING_LOCK",
+            }
+            self.assertTrue(expected_qd.issubset(_rule_ids(q_rep)))
+            self.assertFalse(any(it.file_path == "tests/test_ok.py" for it in q_rep.issues))
+            self.assertTrue(any(it.file_path == "tests/test_syntax.py" and it.rule_id == "SYNTAX_ERROR" for it in q_rep.issues))
+
+    def test_file_placement_docs_and_test_base_class_rules(self) -> None:
+        mod = self.create_mock_source_module("layout_bad")
+        (mod / "config.project.json").write_text("{}\n", encoding="utf-8")
+        (mod / "config.extra.json.tmpl").write_text("{}\n", encoding="utf-8")
+        (mod / "configurable").mkdir(parents=True, exist_ok=True)
+        (mod / "configurable" / "notes.txt").write_text("bad\n", encoding="utf-8")
+        (mod / "configurable" / "config.project.json.tmpl").write_text("{broken-json", encoding="utf-8")
+        (mod / "scratch.tmp").write_text("tmp", encoding="utf-8")
+        (mod / "backup.bak").write_text("bak", encoding="utf-8")
+        (mod / "docs").mkdir(parents=True, exist_ok=True)
+        (mod / "docs" / "guide.md").write_text("See project://source/layout_bad/README.md\n", encoding="utf-8")
+        _write_lines(
+            mod / "tests" / "test_bad_bases.py",
+            (
+                "import unittest",
+                "import unittest as ut",
+                "from unittest import TestCase as RawTC",
+                "from dev.testing import LogicalTestFixture",
+                "",
+                "class BadDirect(unittest.TestCase): pass",
+                "class BadAlias(ut.TestCase): pass",
+                "class BadFrom(RawTC): pass",
+                "class GoodFixture(LogicalTestFixture): pass",
+            ),
+        )
+
+        mod_clean = self.create_mock_source_module("layout_ok")
+        (mod_clean / "configurable").mkdir(parents=True, exist_ok=True)
+        (mod_clean / "configurable" / "config.project.json.tmpl").write_text("{}\n", encoding="utf-8")
+        (mod_clean / "configurable" / "_format.json").write_text("{}\n", encoding="utf-8")
+        (mod_clean / "docs").mkdir(parents=True, exist_ok=True)
+        (mod_clean / "docs" / "guide.md").write_text("Use module://layout_ok/docs/guide.md\n", encoding="utf-8")
+        (mod_clean / ".yscbignore").write_text("*.tmp\n", encoding="utf-8")
+        (mod_clean / "ignored.tmp").write_text("ignored", encoding="utf-8")
+        _write_lines(
+            mod_clean / "tests" / "test_good.py",
+            (
+                "from dev.testing import LogicalTestFixture",
+                "class CustomMid(LogicalTestFixture): pass",
+                "class ChildTest(CustomMid): pass",
+            ),
+        )
+
+        with self.client() as cli:
+            bad_rep = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="layout_bad", static_only=True))).reports[0]
+            self.assertFalse(bad_rep.ok)
+            self.assertEqual(
+                {
+                    "SCATTERED_CONFIG_FILE",
+                    "INVALID_CONFIGURABLE_FILE",
+                    "LEFTOVER_TEMP_FILE",
+                    "TEST_BASE_CLASS_VIOLATION",
+                    "DOCS_PATH_POLLUTION",
+                },
+                _rule_ids(bad_rep),
+            )
+            tb_hits = [it for it in bad_rep.issues if it.rule_id == "TEST_BASE_CLASS_VIOLATION"]
+            self.assertEqual(len(tb_hits), 3, f"Expected 3 direct unittest.TestCase violations: {tb_hits}")
+
+            ok_rep = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="layout_ok", static_only=True))).reports[0]
+            self.assertTrue(ok_rep.ok, f"Clean layout must pass: {ok_rep}")
+
+    def test_self_sdk_import_allowed_in_both_forms(self) -> None:
+        mod = self.create_mock_source_module("my-self-mod")
+        _write_lines(mod / "sdk.py", ("from __future__ import annotations", "TOKEN: str = 'ok'"))
+        _write_lines(
+            mod / "use_self_sdk.py",
+            (
+                "from __future__ import annotations",
+                "from yscb.my_self_mod import sdk as self_sdk",
+                "from yscb.my_self_mod.sdk import TOKEN",
+                "RESULT = (self_sdk, TOKEN)",
+            ),
+        )
+        with self.client() as cli:
+            rep = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="my-self-mod", static_only=True))).reports[0]
+            self.assertTrue(rep.ok, f"Self SDK imports must pass: {rep}")
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_config_overrides_severities_contracts_and_validation(self) -> None:
+        io_mod = self.create_mock_source_module("io_mod")
+        _write_lines(io_mod / "allowed_io.py", ("from __future__ import annotations", "def r1() -> object:", "    return open('a')"))
+        _write_lines(io_mod / "other" / "allowed_io.py", ("from __future__ import annotations", "def r2() -> object:", "    return open('b')"))
+        _write_lines(io_mod / "sub" / "ok.py", ("from __future__ import annotations", "def r3() -> object:", "    return open('c')"))
+        _write_lines(io_mod / "sub" / "deep" / "x.py", ("from __future__ import annotations", "def r4() -> object:", "    return open('d')"))
+
+        no_cls = self.create_mock_source_module(
+            "no_mod_cls",
+            entry_source="from __future__ import annotations\nVALUE: int = 1\n",
+        )
+        _ = no_cls
+
+        with self.client() as cli:
+            st_ok = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="no_mod_cls", static_only=True)))
+            self.assertEqual(st_ok.exit_code(), 0)
+            full_fail = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="no_mod_cls")))
+            self.assertEqual(full_fail.exit_code(), 1)
+            self.assertIn("CONTRACT_COMPILE_FAILED", _rule_ids(full_fail.reports[0]))
+            self.assertIn("contract=fail", full_fail.render_text())
+
+        self.set_module_config(
+            "dev",
+            {
+                "check": {
+                    "rule_overrides": {"io_mod": {"FORBIDDEN_RAW_OPEN": ["allowed_io.py", "sub/*.py"]}},
+                    "rule_severities": {"FORBIDDEN_RAW_OPEN": "WARN"},
+                }
+            },
+        )
+        with self.client() as cli:
+            warn_out = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="io_mod", static_only=True)))
+            self.assertEqual(warn_out.exit_code(), 0)
+            self.assertEqual(warn_out.reports[0].fail_count, 0)
+            self.assertEqual({it.file_path for it in warn_out.reports[0].issues}, {"other/allowed_io.py", "sub/deep/x.py"})
+            strict_out = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="io_mod", static_only=True, strict=True)))
+            self.assertEqual(strict_out.exit_code(), 1)
+
+        self.set_module_config("dev", {"check": {"rule_severities": {"FORBIDDEN_RAW_OPEN": "OFF"}}})
+        with self.client() as cli:
+            off_out = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="io_mod", static_only=True)))
+            self.assertEqual(off_out.reports[0].issues, ())
+
+        for bad_cfg in (
+            {"check": {"rule_overrides": {"io_mod": {"UNKNOWN_RULE": ["a.py"]}}}},
+            {"check": {"rule_overrides": {"io_mod": {"FORBIDDEN_RAW_OPEN": ["../escape.py"]}}}},
+            {"check": {"rule_severities": {"FORBIDDEN_RAW_OPEN": "CRITICAL"}}},
+            {"check": {"rule_overrides": {"locks": {"FORBIDDEN_RAW_OPEN": ["a.py"]}}}},
+        ):
+            self.set_module_config("dev", bad_cfg)
+            with self.client() as cli:
+                assert_outcome_error(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="io_mod", static_only=True)), ErrorCode.CONFIG_INVALID)
+
+    def test_manifest_edge_cases_builtins_reflection_and_partial_all(self) -> None:
+        good_adv = self.create_mock_source_module(
+            "good_adv",
+            manifest_extra={"pip_dependencies": {"requests[socks]": ">= 2.0", "pkg_star": "*", "pkg_eq": "==*"}},
+        )
+        _write_lines(
+            good_adv / "clean_helpers.py",
+            (
+                "from __future__ import annotations",
+                "import urllib",
+                "import urllib.parse",
+                "import urllib.request",
+                "class Runner:",
+                "    def eval(self) -> str:",
+                "        _ = urllib",
+                "        return urllib.parse.quote('a')",
+                "    def exec(self) -> object:",
+                "        return urllib.request",
+                "def run_all(r: Runner) -> tuple[str, object]:",
+                "    return (r.eval(), r.exec())",
+            ),
+        )
+        omitted = self.create_mock_source_module("omitted_defaults")
+        (omitted / "manifest.json").write_text(
+            json.dumps({"id": "omitted_defaults", "version": "0.1.0.0", "description": "Defaults"}),
+            encoding="utf-8",
+        )
+        bad_entry = self.create_mock_source_module("bad_entry_mod")
+        (bad_entry / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 2, "id": "bad_entry_mod", "version": "0.1.0.0",
+                    "description": "Bad entry", "entry": "bad:entry.py",
+                    "pip_dependencies": {"pkg\n": ">=1.0"}, "venv_group": "grp\t",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (bad_entry / "non_utf8.py").write_bytes(b"\xff\xfe\x00\x80")
+        dyn_bad = self.create_mock_source_module("dyn_bad")
+        _write_lines(
+            dyn_bad / "bypass.py",
+            (
+                "from __future__ import annotations",
+                "import builtins",
+                "def leak(obj: object) -> tuple[object, object, object]:",
+                "    return (builtins.__import__('json'), builtins.vars(obj), builtins.dir(obj))",
+            ),
+        )
+        strict_mf = self.create_mock_source_module("strict_mf")
+        (strict_mf / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 2, "id": "strict_mf", "version": "0.1.0.0",
+                    "description": "   ", "entry": "module_entry.py", "dependencies": {},
+                    "optional": {"dep_x": ">=1.0.0.0"}, "pip_dependencies": {"pkg": "foo.whl"},
+                    "onboarding": [""], "release": {"type": "patch", "release_type": "minor", "urgency": "bogus"},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with self.client() as cli:
+            self.assertTrue(assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="good_adv", static_only=True))).all_ok)
+            self.assertTrue(assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="omitted_defaults", static_only=True))).all_ok)
+            be_rep = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="bad_entry_mod", static_only=True))).reports[0]
+            self.assertTrue({"MANIFEST_INVALID", "SYNTAX_ERROR"}.issubset(_rule_ids(be_rep)))
+            dyn_rep = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="dyn_bad", static_only=True))).reports[0]
+            self.assertEqual(len([it for it in dyn_rep.issues if it.rule_id == "FORBIDDEN_DYNAMIC_REFLECTION"]), 3)
+            smf_rep = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="strict_mf", static_only=True))).reports[0]
+            smf_msgs = " | ".join(it.message for it in smf_rep.issues)
+            for needle in ("description", "optional", "pip_dependencies", "onboarding", "release_type", "urgency"):
+                self.assertIn(needle, smf_msgs)
+            chk_all = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(all=True, static_only=True)))
+            self.assertEqual(chk_all.exit_code(), 1)

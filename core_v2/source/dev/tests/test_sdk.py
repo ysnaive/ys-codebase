@@ -1,0 +1,140 @@
+"""Dev 2.0 public SDK (`yscb.dev.sdk`) pure-contract and cross-module call tests."""
+
+from __future__ import annotations
+
+import ast
+import importlib
+import inspect
+from pathlib import Path
+import sys
+
+from core.surface.sdk import ErrorCode
+
+import dev.models as dev_models
+from dev.testing import (
+    LogicalTestFixture,
+    TestRequirement,
+    WorkspaceTestFixture,
+    assert_outcome_error,
+    assert_outcome_ok,
+    requires,
+)
+import yscb.dev.sdk as dev_sdk
+
+
+class TestDevSdkPureContract(LogicalTestFixture):
+    """Verify `yscb.dev.sdk` single-source identity, pure-contract AST, and worker shim behavior."""
+
+    def test_sdk_identity_and_task_refs_alignment(self) -> None:
+        self.assertIs(dev_models.CheckModuleInput, dev_sdk.CheckModuleInput)
+        self.assertIs(dev_models.BuildModuleOutput, dev_sdk.BuildModuleOutput)
+        self.assertIs(dev_models.DevConfig, dev_sdk.DevConfig)
+        self.assertEqual(str(dev_sdk.DEV_CREATE_REF.task_id), "dev.create")
+        self.assertEqual(str(dev_sdk.DEV_CHECK_REF.task_id), "dev.check")
+        self.assertEqual(str(dev_sdk.DEV_BUILD_REF.task_id), "dev.build")
+        self.assertEqual(str(dev_sdk.DEV_TEST_REF.task_id), "dev.test")
+        for sym_name in dev_sdk.__all__:
+            self.assertTrue(hasattr(dev_sdk, sym_name), f"Missing exported SDK symbol: {sym_name}")
+
+    def test_sdk_source_has_zero_private_or_advanced_imports(self) -> None:
+        sdk_path = Path(inspect.getfile(dev_sdk))
+        tree = ast.parse(sdk_path.read_text(encoding="utf-8"), filename=str(sdk_path))
+        allowed_roots = {"__future__", "dataclasses", "enum", "typing", "core"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for al in node.names:
+                    top = al.name.split(".", 1)[0]
+                    self.assertIn(top, allowed_roots, f"Unexpected import in sdk.py: {al.name}")
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0, "sdk.py must not use relative imports")
+                mod_name = node.module or ""
+                top = mod_name.split(".", 1)[0]
+                self.assertIn(top, allowed_roots, f"Unexpected from-import in sdk.py: {mod_name}")
+                if top == "core":
+                    self.assertEqual(
+                        mod_name,
+                        "core.surface.sdk",
+                        f"sdk.py must only import core.surface.sdk, got {mod_name}",
+                    )
+
+    def test_worker_sdk_shim_rejects_missing_module_cleanly(self) -> None:
+        missing_mod = "yscb.nonexistent_mod_xyz_404.sdk"
+        with self.assertRaises(ModuleNotFoundError):
+            importlib.import_module(missing_mod)
+        self.assertNotIn("yscb.nonexistent_mod_xyz_404", sys.modules)
+        self.assertNotIn(missing_mod, sys.modules)
+
+
+class TestDevSdkCrossModuleCall(WorkspaceTestFixture):
+    """Verify downstream module imports `yscb.dev.sdk` and invokes `dev` tasks via `ctx.call`."""
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_downstream_module_calls_dev_via_public_sdk(self) -> None:
+        consumer_entry = (
+            "from __future__ import annotations\n"
+            "from core.surface.sdk import Module, SecurityTier, TaskContext, task\n"
+            "from yscb.dev.sdk import (\n"
+            "    DEV_CHECK_REF,\n"
+            "    DEV_CREATE_REF,\n"
+            "    CheckModuleInput,\n"
+            "    CreateModuleInput,\n"
+            ")\n"
+            "\n"
+            "class ConsumerModule(Module):\n"
+            '    id = "consumer_mod"\n'
+            '    description = "Downstream consumer calling dev via yscb.dev.sdk"\n'
+            "\n"
+            '    @task(cli=("scaffold-and-check",), summary="Create and check a module", security=SecurityTier.SAFE)\n'
+            "    def scaffold_and_check(self, ctx: TaskContext) -> str:\n"
+            '        c_out = ctx.call(DEV_CREATE_REF, CreateModuleInput(name="sdk_spawned", desc="Spawned via SDK"))\n'
+            "        if not c_out.ok or c_out.value is None:\n"
+            '            return f"create_err:{c_out.error}"\n'
+            '        k_out = ctx.call(DEV_CHECK_REF, CheckModuleInput(name="sdk_spawned"))\n'
+            "        if not k_out.ok or k_out.value is None:\n"
+            '            return f"check_err:{k_out.error}"\n'
+            '        return f"ok:{c_out.value.module_id}:{k_out.value.all_ok}"\n'
+        )
+        self.create_mock_source_module(
+            "consumer_mod",
+            entry_source=consumer_entry,
+            manifest_extra={"dependencies": {"core": ">=2.0.0.0", "dev": ">=2.0.0.0"}},
+        )
+        build_res = self.run_cli(["dev", "build", "consumer_mod"])
+        self.assertEqual(build_res.returncode, 0, f"Build consumer_mod failed: {build_res.stderr}\n{build_res.stdout}")
+        inst_res = self.run_cli(["install", "consumer_mod@build", "--force"])
+        if inst_res.returncode == 4 and "--approve=" in inst_res.stderr:
+            token = inst_res.stderr.split("--approve=", 1)[1].split()[0].strip()
+            inst_res = self.run_cli(["install", "consumer_mod@build", "--force", f"--approve={token}"])
+        self.assertEqual(inst_res.returncode, 0, f"Install consumer_mod failed: {inst_res.stderr}\n{inst_res.stdout}")
+
+        run_res = self.run_cli(["consumer_mod", "scaffold-and-check"])
+        self.assertEqual(run_res.returncode, 0, f"consumer_mod call failed: {run_res.stderr}\n{run_res.stdout}")
+        self.assertIn("ok:sdk_spawned:True", run_res.stdout)
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_undeclared_downstream_cannot_import_dev_sdk(self) -> None:
+        rogue_entry = (
+            "from __future__ import annotations\n"
+            "from core.surface.sdk import Module, SecurityTier, TaskContext, task\n"
+            "from yscb.dev.sdk import DEV_CHECK_REF\n"
+            "\n"
+            "class RogueModule(Module):\n"
+            '    id = "rogue_mod"\n'
+            '    description = "Missing dev dependency"\n'
+            "\n"
+            '    @task(cli=("probe",), summary="Probe", security=SecurityTier.SAFE)\n'
+            "    def probe(self, ctx: TaskContext) -> str:\n"
+            "        _ = ctx\n"
+            "        return DEV_CHECK_REF.task_id\n"
+        )
+        self.create_mock_source_module("rogue_mod", entry_source=rogue_entry)
+        with self.client() as cli:
+            chk = assert_outcome_ok(
+                self,
+                cli.call(dev_sdk.DEV_CHECK_REF, dev_sdk.CheckModuleInput(name="rogue_mod", static_only=True)),
+            )
+            self.assertFalse(chk.all_ok)
+            self.assertIn("INVALID_YSCB_SDK_IMPORT", {it.rule_id for it in chk.reports[0].issues})
+
+            bld = cli.call(dev_sdk.DEV_BUILD_REF, dev_sdk.BuildModuleInput(name="rogue_mod", no_check=True))
+            assert_outcome_error(self, bld, ErrorCode.BUSINESS_FAILURE, contains="Direct dependency gate denied")

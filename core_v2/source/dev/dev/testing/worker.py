@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import argparse
 import gc
+import importlib
+import importlib.abc
+from importlib.machinery import ModuleSpec
 import importlib.util
 import inspect
 import io
@@ -21,6 +24,120 @@ from types import ModuleType, TracebackType
 from typing import Callable, Mapping, Optional, Sequence, TextIO, TypeAlias
 import unittest
 import warnings
+
+
+class _SandboxSdkMetaFinder(importlib.abc.MetaPathFinder):
+    """只讀測試 Worker 專用 `yscb.<mod>.sdk` 虛擬命名空間映射器（掛載於 `sys.meta_path` 尾部）。"""
+
+    def __init__(
+        self,
+        sandbox_modules_dir: Optional[str],
+        dev_root: str,
+        target_module: str,
+        target_in_sandbox: bool,
+    ) -> None:
+        self._mods_dir: Optional[Path] = Path(sandbox_modules_dir).resolve() if sandbox_modules_dir else None
+        self._dev_root: Optional[Path] = (
+            None if (target_module == "dev" and target_in_sandbox) else (Path(dev_root).resolve() if dev_root else None)
+        )
+
+    def _find_module_dir(self, mod_pkg: str) -> Optional[Path]:
+        if self._mods_dir is not None and self._mods_dir.is_dir():
+            for cand_name in (mod_pkg, mod_pkg.replace("_", "-")):
+                cand = self._mods_dir / cand_name
+                if cand.is_dir() and not cand.is_symlink():
+                    return cand
+            for entry in sorted(self._mods_dir.iterdir(), key=lambda p: p.name):
+                if entry.is_dir() and not entry.is_symlink() and entry.name.replace("-", "_") == mod_pkg:
+                    return entry
+        if mod_pkg == "dev" and self._dev_root is not None and self._dev_root.is_dir() and not self._dev_root.is_symlink():
+            return self._dev_root
+        return None
+
+    def _resolve_sdk_entry(self, mod_pkg: str) -> Optional[tuple[Path, bool]]:
+        mod_dir = self._find_module_dir(mod_pkg)
+        if mod_dir is None:
+            return None
+        sdk_init = mod_dir / "sdk" / "__init__.py"
+        if sdk_init.is_file() and not sdk_init.is_symlink() and not sdk_init.parent.is_symlink():
+            return (sdk_init, True)
+        sdk_file = mod_dir / "sdk.py"
+        if sdk_file.is_file() and not sdk_file.is_symlink():
+            return (sdk_file, False)
+        return None
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Optional[Sequence[str]] = None,
+        target: Optional[ModuleType] = None,
+    ) -> Optional[ModuleSpec]:
+        _ = (path, target)
+        if fullname == "yscb":
+            spec = ModuleSpec("yscb", None, is_package=True)
+            spec.submodule_search_locations = []
+            return spec
+        if not fullname.startswith("yscb."):
+            return None
+        parts = fullname.split(".")
+        if len(parts) < 2 or not parts[1]:
+            return None
+        mod_pkg = parts[1]
+        resolved = self._resolve_sdk_entry(mod_pkg)
+        if resolved is None:
+            return None
+        entry_file, is_pkg = resolved
+        if len(parts) == 2:
+            spec = ModuleSpec(fullname, None, is_package=True)
+            spec.submodule_search_locations = []
+            return spec
+        if parts[2] != "sdk":
+            return None
+        if len(parts) == 3:
+            if is_pkg:
+                return importlib.util.spec_from_file_location(
+                    fullname,
+                    str(entry_file),
+                    submodule_search_locations=[str(entry_file.parent)],
+                )
+            return importlib.util.spec_from_file_location(fullname, str(entry_file))
+        if not is_pkg:
+            return None
+        sub_parts = parts[3:]
+        if any(not seg or seg in {".", ".."} for seg in sub_parts):
+            return None
+        sdk_dir = entry_file.parent.resolve()
+        sub_base = sdk_dir.joinpath(*sub_parts)
+        sub_init = sub_base / "__init__.py"
+        if sub_init.is_file() and not sub_init.is_symlink() and sub_init.resolve().is_relative_to(sdk_dir):
+            return importlib.util.spec_from_file_location(
+                fullname,
+                str(sub_init),
+                submodule_search_locations=[str(sub_init.parent)],
+            )
+        sub_py = sub_base.with_suffix(".py")
+        if sub_py.is_file() and not sub_py.is_symlink() and sub_py.resolve().is_relative_to(sdk_dir):
+            return importlib.util.spec_from_file_location(fullname, str(sub_py))
+        return None
+
+
+def _install_sandbox_sdk_finder(
+    *,
+    sandbox_modules_dir: Optional[str],
+    dev_root: str,
+    target_module: str,
+    target_in_sandbox: bool,
+) -> None:
+    """冪等於 `sys.meta_path` 尾部掛載只讀 SDK 映射器（絕不搶佔 `ProtectedModuleLoader` 置頂權）。"""
+    sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _SandboxSdkMetaFinder)]
+    sys.meta_path.append(
+        _SandboxSdkMetaFinder(
+            sandbox_modules_dir=sandbox_modules_dir,
+            dev_root=dev_root,
+            target_module=target_module,
+            target_in_sandbox=target_in_sandbox,
+        )
+    )
 
 
 def _bootstrap_worker_sys_path(
@@ -36,6 +153,7 @@ def _bootstrap_worker_sys_path(
         sys.path.pop(0)
     ordered: list[str] = []
     target_in_sandbox = False
+    core_in_sandbox = False
     if sandbox_modules_dir:
         mods_p = Path(sandbox_modules_dir)
         target_p = mods_p / target_module
@@ -45,6 +163,7 @@ def _bootstrap_worker_sys_path(
             target_in_sandbox = True
         if core_p.is_dir() and str(core_p) not in ordered:
             ordered.append(str(core_p))
+            core_in_sandbox = True
     if not (target_module == "dev" and target_in_sandbox):
         dev_p = str(Path(dev_root))
         if dev_p not in ordered:
@@ -57,6 +176,14 @@ def _bootstrap_worker_sys_path(
         if entry in sys.path:
             sys.path.remove(entry)
         sys.path.insert(0, entry)
+    _install_sandbox_sdk_finder(
+        sandbox_modules_dir=sandbox_modules_dir,
+        dev_root=dev_root,
+        target_module=target_module,
+        target_in_sandbox=target_in_sandbox,
+    )
+    if core_in_sandbox:
+        importlib.import_module("core.surface.bootstrap")
 
 
 def _load_test_module(file_path: Path, index: int) -> ModuleType:

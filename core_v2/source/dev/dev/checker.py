@@ -15,7 +15,13 @@ from typing import Final, Mapping, Optional
 from core.surface.sdk import ErrorCode, TaskContext, YscbError
 from core.surface.sdk.advanced import ModuleId, SemVer4, VersionConstraint
 
-from .ast_rules import CheckFinding, SourceAuditContext, audit_python_source, check_file_syntax
+from .ast_rules import (
+    CheckFinding,
+    SourceAuditContext,
+    audit_python_source,
+    audit_test_base_classes,
+    check_file_syntax,
+)
 from .discovery import discover_source_modules, is_excluded_rel_path, match_posix_glob, parse_ignore_patterns
 from .models import (
     CORE_COMPILE_CONTRACTS_REF,
@@ -34,6 +40,11 @@ KNOWN_RULE_IDS: Final[frozenset[str]] = frozenset(
         "MANIFEST_INVALID",
         "LEGACY_HOOK_FILE",
         "STALE_CONTRACT_ARTIFACT",
+        "SCATTERED_CONFIG_FILE",
+        "INVALID_CONFIGURABLE_FILE",
+        "LEFTOVER_TEMP_FILE",
+        "TEST_BASE_CLASS_VIOLATION",
+        "DOCS_PATH_POLLUTION",
         "FORBIDDEN_CORE_IMPORT",
         "INVALID_YSCB_SDK_IMPORT",
         "CROSS_MODULE_SOURCE_IMPORT",
@@ -450,6 +461,73 @@ def _emit_finding(
     )
 
 
+_LEFTOVER_TEMP_SUFFIXES: Final[tuple[str, ...]] = (".tmp", ".bak", ".orig", "~")
+_CONFIGURABLE_ALLOWED_SUFFIXES: Final[tuple[str, ...]] = (".json", ".json.tmpl")
+_DOCS_POLLUTION_NEEDLE: Final[str] = "project://source/"
+
+
+def _is_scattered_config_file(parts: tuple[str, ...]) -> bool:
+    return len(parts) == 1 and parts[0].startswith("config.") and parts[0].endswith(_CONFIGURABLE_ALLOWED_SUFFIXES)
+
+
+def _is_valid_configurable_name(parts: tuple[str, ...]) -> bool:
+    if len(parts) != 2 or parts[0] != "configurable":
+        return False
+    fname = parts[1]
+    return fname == "_format.json" or (fname.startswith("config.") and fname.endswith(_CONFIGURABLE_ALLOWED_SUFFIXES))
+
+
+def _check_configurable_file(ctx: TaskContext, entry_uri: str, parts: tuple[str, ...], rel_posix: str) -> list[CheckFinding]:
+    if not _is_valid_configurable_name(parts):
+        return [
+            CheckFinding(
+                "INVALID_CONFIGURABLE_FILE",
+                "STRUCTURE",
+                f"Non-standard file '{rel_posix}' under configurable/; expected 'config.*.json', 'config.*.json.tmpl', or '_format.json'.",
+                0,
+            )
+        ]
+    try:
+        raw_text = ctx.vfs.read_text(entry_uri)
+        json.loads(raw_text)
+    except (UnicodeDecodeError, ValueError, YscbError) as exc:
+        return [
+            CheckFinding(
+                "INVALID_CONFIGURABLE_FILE",
+                "STRUCTURE",
+                f"Invalid UTF-8 JSON in '{rel_posix}': {exc}",
+                0,
+            )
+        ]
+    return []
+
+
+def _check_docs_pollution(ctx: TaskContext, entry_uri: str, rel_posix: str) -> list[CheckFinding]:
+    try:
+        raw_text = ctx.vfs.read_text(entry_uri)
+    except (UnicodeDecodeError, ValueError, YscbError) as exc:
+        return [
+            CheckFinding(
+                "DOCS_PATH_POLLUTION",
+                "STRUCTURE",
+                f"Unreadable or non-UTF-8 Markdown doc '{rel_posix}': {exc}",
+                0,
+            )
+        ]
+    findings: list[CheckFinding] = []
+    for lineno, line in enumerate(raw_text.splitlines(), start=1):
+        if _DOCS_POLLUTION_NEEDLE in line:
+            findings.append(
+                CheckFinding(
+                    "DOCS_PATH_POLLUTION",
+                    "STRUCTURE",
+                    f"Hardcoded '{_DOCS_POLLUTION_NEEDLE}' path is forbidden in module docs; use 'module://<mod>/' URI instead.",
+                    lineno,
+                )
+            )
+    return findings
+
+
 def _load_validated_policy(ctx: TaskContext, check_config: Optional[CheckConfig]) -> _ValidatedCheckPolicy:
     effective_cfg = check_config if check_config is not None else ctx.load_config(DevConfig).check
     overrides, severities = validate_check_config(effective_cfg)
@@ -504,6 +582,37 @@ def check_single_module(
         if not rel_posix or is_excluded_rel_path(rel_posix, ignore_patterns):
             continue
         parts = PurePosixPath(rel_posix).parts
+        if parts and parts[-1].endswith(_LEFTOVER_TEMP_SUFFIXES):
+            _emit_finding(
+                CheckFinding("LEFTOVER_TEMP_FILE", "STRUCTURE", f"Leftover temporary/backup file '{rel_posix}' must be removed.", 0),
+                mod_id=mod_id,
+                file_path=rel_posix,
+                policy=policy,
+                issues=issues,
+            )
+            continue
+        if _is_scattered_config_file(parts):
+            _emit_finding(
+                CheckFinding(
+                    "SCATTERED_CONFIG_FILE",
+                    "STRUCTURE",
+                    f"Scattered config template '{rel_posix}' at module root must be placed under 'configurable/'.",
+                    0,
+                ),
+                mod_id=mod_id,
+                file_path=rel_posix,
+                policy=policy,
+                issues=issues,
+            )
+            continue
+        if parts and parts[0] == "configurable":
+            for finding in _check_configurable_file(ctx, str(entry_uri), parts, rel_posix):
+                _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
+            continue
+        if parts and parts[0] == "docs" and rel_posix.endswith(".md"):
+            for finding in _check_docs_pollution(ctx, str(entry_uri), rel_posix):
+                _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
+            continue
         if len(parts) == 2 and parts[0] == "scripts" and parts[1].startswith("hook.") and parts[1].endswith(".py"):
             _emit_finding(
                 CheckFinding("LEGACY_HOOK_FILE", "STRUCTURE", f"Legacy 1.x hook script '{rel_posix}' is forbidden in Core 2.0.", 0),
@@ -540,7 +649,12 @@ def check_single_module(
         tree, syn_findings = check_file_syntax(raw_text, rel_posix)
         for finding in syn_findings:
             _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
-        if tree is None or (parts and parts[0] == "tests"):
+        if tree is None:
+            continue
+        if parts and parts[0] == "tests":
+            if parts[-1].startswith("test_"):
+                for finding in audit_test_base_classes(tree):
+                    _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
             continue
         audit_ctx = SourceAuditContext(
             module_id=mod_id,
