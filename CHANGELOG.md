@@ -1,5 +1,12 @@
 # 專案變更歷史 (Changelog)
 
+## 2026_12_12_1032_core_v2_skeleton_slimming_umbrella / sub_04 & Umbrella Completed
+
+- **Core 2.0 精簡骨架瘦身第 4 刀與主計畫總結案：組裝根、CLI 代理與底座精簡收斂 (`FR-01` ~ `FR-06`, `EC-01` ~ `EC-04`, `NFR-01` ~ `NFR-03`)**：
+  - **組裝根死守衛移除與 CLI 代理契約收窄 (`surface/cli/{entrypoint,__init__}.py`, `surface/bootstrap/factory.py`)**：刪除零呼叫端之 `_InternalKernelBuildTls` / `_InternalKernelBuildGuard` 與 4 處 `scope()`；於 `core.surface.cli` 公開定義並匯出精簡 `CliDispatcherPort` Protocol（`invoke`、`active_turn_count`、`drain_teardown_diagnostics`）收窄 `CliKernelSession.dispatcher`，拔除 `_LazyCliDispatcherProxy` 22 個未使用轉發方法與 12 個未用匯入。
+  - **底座與 Client 統一基本 Symlink、拔除日誌側車鎖與單例計數 (`foundation/{__init__,primitives,observability,profiler}.py`, `surface/sdk/client.py`, `filesystem/fs/__init__.py`)**：移除 `IO_REPARSE_TAG_MOUNT_POINT`、`IO_REPARSE_TAG_SYMLINK` 與 `is_disallowed_reparse_tag`（顯式保留 `is_allowed_posix_root_symlink`、`normalize_posix_root_alias` 與 `require_pure_*`）；拔除 `LogRotator` 之 Win32 `ctypes` `LockFileEx`/`_ObsOverlapped`、`fcntl.flock`、`.lock` 側車鎖與 `O_NOFOLLOW`/`O_NONBLOCK` 樣板（保留進程內 `RLock`、基本 Symlink 保護、`O_APPEND` 追加與 `.tmp -> os.replace` 重試）；將 `MemoryTrackingGuard` 簡化為實例級 `_started_by_self` 守衛並簡化 `sdk/client.py` 限額常規檔讀取。
+  - **18 份活規格對齊、總覽文檔更新與全主計畫四刀收官 (`core_v2/sub_module_design/*`, `core_v2/{handoff,ROADMAP}.md`, `core_v2/tests/test_foundation_fs.py`)**：1:1 同步 4 份活規格與刷新 `handoff.md` / `ROADMAP.md`；`sub_04` 淨刪 **477 行**，全主計畫 `sub_01`~`sub_04` 相較只讀封存基線 `archive/core-v2-hardened` (`572ecb92`) 累計 60 檔淨刪 **11,279 行**（生產碼 `core` 81,970 + `yscb.py` 2,235 = 84,205 LOC，較 93,121 LOC 減 8,916 行；測試集減 2,271 行）；全 9 大驗證套件通過 `-B` / `-O -B` 完整雙模驗證（`0 ResourceWarning` / `0 SyntaxWarning`）及 Pre-UX 盲審複核（`REVIEW_STATUS: PASSED`），1.x 主線與 `docs/` 全程零異動。
+
 ## 2026_12_12_1032_core_v2_skeleton_slimming_umbrella / sub_03 (Completed)
 
 - **Core 2.0 精簡骨架瘦身第 3 刀：執行引擎、Daemon 與併發狀態機減法重構 (`FR-01` ~ `FR-05`, `EC-01` ~ `EC-05`, `NFR-01` ~ `NFR-03`)**：

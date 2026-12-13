@@ -48,7 +48,7 @@
 - **`core.config.on_changed`（`INTERNAL_TRIGGER`）**：組態或模組變更時依序重載 `ConfigStore` $\to$ `ContributesAggregator` $\to$ `UriMountTable` $\to$ `SpaceRegistry` $\to$ 回綁 `ReadonlyPolicy` 匹配器與 `GitignoreMaterializer.sync()` $\to$ 同步更新 `LocaleCatalog`。
 
 ### 1.3 CLI 延遲建核與熱 RPC 快速路徑（`_LazyCliKernelSession.try_fast_hot_invoke`）
-- `WorkspaceKernelFactory.open_cli_session(...)` 回傳實作 `CliKernelSession` 協定的私有延遲會期 `_LazyCliKernelSession`，於純查詢、零匯入說明、前景快速探測啟動與直連線上 Daemon 的熱呼叫路徑下延後建立完整 `WorkspaceKernel`，消除不必要之冷啟動成本。
+- `WorkspaceKernelFactory.open_cli_session(...)` 回傳實作 `CliKernelSession` 協定的私有延遲會期 `_LazyCliKernelSession`（其 `dispatcher` 屬性對外暴露精簡 `CliDispatcherPort` 代理 `_LazyCliDispatcherProxy`），於純查詢、零匯入說明、前景快速探測啟動與直連線上 Daemon 的熱呼叫路徑下延後建立完整 `WorkspaceKernel`，消除不必要之冷啟動成本。
 - `_LazyCliKernelSession.try_fast_hot_invoke(...)` 為熱 RPC 快速路徑（`TODO-34`）：在確認會期未關閉、`force_cold=False`、尚未建核、屬同工作區頂層非事件鏈／非巢狀／非 `core.daemon.start` 呼叫、`.cache/daemon/endpoint.json` 存在且未啟用需宿主自行擁有的 `FlightLogRouter` 後，經 `WorkspaceTasksIndexCache` 驗證目標任務非 `COLD_ONLY`、無自變異（`SelfMutationScope.NONE`）且非 `interactive_tty`，直接編碼 `DaemonRpcInvokeEnvelope` 並透過 `call_ephemeral_daemon_rpc` 派發至線上 Daemon（若已受理 `CALL_ACCEPTED` 後發生斷線，嚴格 fail-closed 回傳 `TRANSPORT_LOST`，絕不自動重跑）；任一前置條件不滿足或受理前探測失敗則回傳 `None`，無縫退回 `ensure_kernel()` 完整建核派發。
 
 ---
@@ -62,7 +62,7 @@
 | **`daemon`** | `daemon status` | `SAFE` | `COLD_ONLY` | `NONE` | 透過 `query_daemon_control(CONTROL_STATUS)` 查詢，不續命 TTL |
 | | `daemon start [--console\|-d]` | `CONDITIONAL` | `COLD_ONLY` | `NONE` | 單實例鎖啟動 `WorkspaceDaemon`（`-d` 走 `SingleFlightDaemonSpawner`） |
 | | `daemon stop [--force]` | `CONDITIONAL` | `COLD_ONLY` | `NONE` | 發送 `CONTROL_STOP` 並回報 `teardown_diagnostics` |
-| | `daemon reload [modules...]` | `CONDITIONAL` | `COLD_ONLY` | `NONE` | 發送 `CONTROL_RELOAD` 觸發熱重載或 `core` 交棒 |
+| | `daemon reload [modules...]` | `CONDITIONAL` | `COLD_ONLY` | `NONE` | 發送 `CONTROL_RELOAD` 觸發熱重載或 `core` 異動安全停機 |
 | **套件管理** | `list [--remote]` / `status` | `SAFE` | `HYBRID` | `NONE` | 檢視已安裝模組、版本、Tier 與 `.venv` 狀態 |
 | | `reload` | `CONDITIONAL` | `COLD_ONLY` | `MUTATES_MODULES` | 依 `QUIESCE -> reload_from_mirror -> RESUME` 重物化與同步 |
 | | `install <mod[@ver]...>` | `GATED` | `COLD_ONLY` | `MUTATES_MODULES` / `MUTATES_CORE` | 完整編排見 §2.1（支援 `--provider`/`--force`/`--offline`/`--ignore-sha256`） |
@@ -88,7 +88,7 @@
 ### 2.1 套件異動標準編排時序（`install` / `update` / `restore` / `remove` / `purge` / `rollback`）
 所有改變 `.modules/` 或組態矩陣之內建系統 `Task` 統一執行以下防撕裂閉環：
 1. **前置守門與單向鎖階層**：確認為頂層前景冷呼叫（`COLD_ONLY` + `SelfMutationScope`），由 `RuntimeDispatcher` 自變異守門先取得最外層跨進程 `.cache/locks/installer.lock` 排他鎖，進入交易編排時再由 `WorkspaceKernel.installer_transaction_lock()` 取得中層 `.cache/locks/tx_orchestrator.lock` （底層 `OfflinePackageEngine` 內層則持有 `.cache/locks/package_engine.lock`，嚴格遵循 `installer.lock -> tx_orchestrator.lock -> package_engine.lock` 單向無環鎖序）。
-2. **通知線上 Daemon 全域靜默**：若探測到線上 Daemon，發送 `CONTROL_QUIESCE(lease_sec=...)` 排空非核心在途任務（`finally` 中必然發送 `CONTROL_RESUME`，若更新了 `core` 則觸發 Daemon 自重啟交棒）。
+2. **通知線上 Daemon 全域靜默**：若探測到線上 Daemon，發送 `CONTROL_QUIESCE(lease_sec=...)` 排空非核心在途任務（`finally` 中必然發送 `CONTROL_RESUME`，若更新了 `core` 則觸發 Daemon 安全停機退出，由下次 CLI `auto_spawn` 拉起新版）。
 3. **移除前置事件（僅 `remove` / `purge`）**：先向將卸載之模組發射 `MODULE_REMOVING_EVENT_ID`（`ORDERED`），並呼叫 `SpaceRegistry.clear_dynamic_spaces(mod)` 清除其動態空間。
 4. **純離線套件引擎執行**：委派 `packaging.installer.OfflinePackageEngine` 完成 `SnapshotVault` 保護快照 $\to$ 依賴求解 $\to$ 下載校驗 $\to$ Tier 1 `.venv` 建置 $\to$ Staging 物化與 `*.tmpl` 整目錄剝離 $\to$ 原子目錄替換。
 5. **跨版資料遷移 `Task` 派發**：依 `DeploymentReport.transitions` 中 `is_upgrade == True` 且目標模組宣告 `@on_migrate` 者，經 `RuntimeDispatcher` 派發內部遷移任務（帶 `MigrationRequest(old_version, new_version)`）；**任一遷移失敗立即觸發 `SnapshotVault.restore_snapshot()` 與鏡像重物化回滾**。
@@ -151,7 +151,7 @@ from core.metadata.config import ConfigStore, ModuleManifest, SnapshotVault, par
 from core.metadata.contributes import AggregatedContributes, ContributesAggregator, CoreSpaceContribution, CoreUriSchemeContribution, ExtensionPointSpec, ProvenanceGraph, ResolvedProjectRoot, bind_locale_getter_dialect, bind_locale_getter_owner, core_builtin_extension_points, discover_installed_manifests_map, extract_parsed_space_contributions, extract_validated_uri_schemes, hash_workspace_surface_trees, is_active_cross_workspace_call, is_control_plane_reserved_path, is_permitted_contributed_mount_root, load_workspace_locale_catalog, probe_workspace_host_dir, register_managed_child_dispatcher, register_sdk_core_post_call_hook, register_sdk_core_session_factory, resolve_sdk_core_dispatcher_binder, resolve_workspace_project_root, unbind_locale_getter_dialect, unbind_locale_getter_owner
 from core.packaging.env import EnvGarbageCollector, EnvHealthProbe, EnvSpec, ImmutableVenvPool, acquire_env_lease_for_python, touch_env_last_used
 from core.packaging.installer import DeploymentReport, OfflinePackageEngine, PackageRequest, ProviderClient, PurgeLevel
-from core.surface.cli import CLI_DEFAULT_PROVIDER_URL, CLI_DEFAULT_SELF_UPDATE_URL, CliKernelSession, IndexedTaskEntry, ModuleTasksIndex, WorkspaceTasksIndexCache, compile_tasks_index, register_cli_kernel_factory
+from core.surface.cli import CLI_DEFAULT_PROVIDER_URL, CLI_DEFAULT_SELF_UPDATE_URL, CliDispatcherPort, CliKernelSession, IndexedTaskEntry, ModuleTasksIndex, WorkspaceTasksIndexCache, compile_tasks_index, register_cli_kernel_factory
 from core.surface.sdk import Arg, ExitCodeProvider, HumanRenderable, MigrationRequest, Module, Option, TaskGroup, task
 from core.surface.sdk.advanced import InMemoryModule, format_output
 
@@ -1076,4 +1076,4 @@ __all__: tuple[str, ...] = (
 
 1. **對外門面與磁碟契約一致性**：`core.surface.sdk`（[sdk.md](./sdk.md)）、基礎值物件與觀測底座（[foundation.md](../foundation/foundation.md)）、磁碟 JSON 格式（`manifest.json` 2.0、`tasks.index.json`、`contributes/_schema.json`、`config.schema.json`、`*.tmpl`、`yscb.config.json`）與六域單向 DAG 均經 `Gate 0` 1:1 強制守門。
 2. **跨領域物理拔除驗證（`--suite unplug`）**：由頂向下依序物理移除 `surface` $\to$ `execution` $\to$ `packaging` $\to$ `metadata` $\to$ `filesystem.{space,storage,vfs,fs}`，驗證底層各域零反向耦合且獨立執行全數通過。
-3. **自舉與套件異動端到端閉環（`--suite surface_cli_e2e`）**：驗證 `yscb.py init` $\to$ `pruned` 同三元組確定性還原 $\to$ `install` $\to$ `daemon` 熱派發與線上 `core` 交棒 $\to$ `@on_migrate` 成功升級與失敗自動快照回滾，全程 `0 ResourceWarning`、`0 Any`。
+3. **自舉與套件異動端到端閉環（`--suite surface_cli_e2e`）**：驗證 `yscb.py init` $\to$ `pruned` 同三元組確定性還原 $\to$ `install` $\to$ `daemon` 熱派發與線上 `core` 異動安全停機重啟 $\to$ `@on_migrate` 成功升級與失敗自動快照回滾，全程 `0 ResourceWarning`、`0 Any`。

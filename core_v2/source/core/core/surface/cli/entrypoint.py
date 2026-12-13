@@ -16,7 +16,7 @@ import signal
 import sys
 import threading
 import time
-from typing import Callable, ClassVar, Final, Mapping, Optional, Protocol, Sequence
+from typing import Callable, ClassVar, Final, Mapping, Optional, Protocol, Sequence, TypeVar, overload
 import uuid
 
 from core.execution.rpc import read_daemon_endpoint_file
@@ -27,7 +27,6 @@ from core.execution.runtime import (
     ClientRoutingPolicy,
     DEFAULT_CACHE_DIRNAME,
     InvokeRequest,
-    RuntimeDispatcher,
     TaskOutcome,
     sanitize_caller_env,
 )
@@ -93,12 +92,59 @@ _CLI_CANCEL_SIGNALS: Final[tuple[int, ...]] = (
 )
 
 
+_TCliDispOut = TypeVar("_TCliDispOut")
+
+
+class CliDispatcherPort(Protocol):
+    """CLI會話對外暴露之極簡派發Protocol契約；同時相容RuntimeDispatcher與延遲建核代理。"""
+
+    @property
+    def active_turn_count(self) -> int:
+        """入self -> 查詢當前活躍調度輪次數 -> 回int。"""
+        ...
+
+    def drain_teardown_diagnostics(self) -> tuple[ErrorDetail, ...]:
+        """入self -> 排空並回傳關閉期診斷錯誤清單 -> 回tuple[ErrorDetail, ...]。"""
+        ...
+
+    @overload
+    def invoke(
+        self,
+        request: InvokeRequest,
+        *,
+        output_type: type[_TCliDispOut],
+        cancel_token: Optional[CancellationToken] = None,
+        on_progress: Optional[Callable[[JsonObject], None]] = None,
+    ) -> TaskOutcome[_TCliDispOut]: ...
+
+    @overload
+    def invoke(
+        self,
+        request: InvokeRequest,
+        *,
+        output_type: None = None,
+        cancel_token: Optional[CancellationToken] = None,
+        on_progress: Optional[Callable[[JsonObject], None]] = None,
+    ) -> TaskOutcome[JsonValue]: ...
+
+    def invoke(
+        self,
+        request: InvokeRequest,
+        *,
+        output_type: Optional[type[_TCliDispOut]] = None,
+        cancel_token: Optional[CancellationToken] = None,
+        on_progress: Optional[Callable[[JsonObject], None]] = None,
+    ) -> TaskOutcome[_TCliDispOut] | TaskOutcome[JsonValue]:
+        """入InvokeRequest與選配output_type/cancel_token/on_progress -> 執行任務派發 -> 回TaskOutcome。"""
+        ...
+
+
 class CliKernelSession(Protocol):
     """CLI入口對組裝根內核會話之結構化Protocol契約；隔離cli套件對bootstrap與daemon之直接依賴。"""
 
     @property
-    def dispatcher(self) -> RuntimeDispatcher:
-        """入self -> 取得綁定當前工作區之RuntimeDispatcher實例 -> 回RuntimeDispatcher。"""
+    def dispatcher(self) -> CliDispatcherPort:
+        """入self -> 取得綁定當前工作區之派發埠實例 -> 回CliDispatcherPort。"""
         ...
 
     @property

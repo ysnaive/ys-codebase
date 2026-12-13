@@ -2,7 +2,7 @@
 
 【職責邊界】
 - 負責：提供無全域單例之階層式執行追蹤樹（`Profiler`、`ProfilerSession`、`NullProfiler`、`ProfilerNodeSnapshot`、`MemoryTrackingGuard`、`render_profiler_tree`）、跨進程子樹反序列化與雙重計時扣除合併、跨平台進程常駐記憶體（RSS）探測並統一轉為 KiB（`read_process_rss_kb`）、遙測結構與 CLI 參數機密遮罩（`is_sensitive_key`、`redact_sensitive_value`、`redact_cli_args`）、耗時百分位環形緩衝（`ProfilerRingBuffer`）及 3+1 JSONL 飛行日誌路由（`FlightLogRouter`）。
-- 不負責：底層跨進程單檔鎖與輪替實作（委派 `observability.LogRotator`）、通用業務模型編解碼（歸屬 `codec.py`）。
+- 不負責：底層單檔滾動輪替實作（委派 `observability.LogRotator`）、通用業務模型編解碼（歸屬 `codec.py`）。
 
 【信任等級】
 - 外部與不可信輸入邊界：`redact_cli_args` 與 `redact_sensitive_value` 執行非變異脫敏與深度截斷；`decode_profiler_snapshot` 與 `read_recent_perf` 強制樹深／節點上限且遇損毀 fail-open；`FlightLogRouter` 攔截 Symlink 與重解析點且寫盤異常一律 fail-open 保護主命令。
@@ -28,10 +28,10 @@ import threading
 import time
 import tracemalloc
 from types import MappingProxyType
-from typing import ClassVar, Final, Mapping, Optional, Protocol, Sequence, cast
+from typing import Final, Mapping, Optional, Protocol, Sequence, cast
 
 from core.foundation.errors import ErrorCode, YscbError, sanitize_utf8_text
-from core.foundation.observability import LogLevel, LogRotator, _obs_is_reparse_stat
+from core.foundation.observability import LogLevel, LogRotator, _is_symlink_path
 from core.foundation.primitives import (
     FORCE_FLIGHT_LOGS_ENV_KEY,
     INT64_MAX,
@@ -1282,69 +1282,29 @@ class ProfilerSession:
 
 
 # tracemalloc 所有權守衛、飛行日誌資料載體與延遲百分位環形緩衝區
-@dataclass(slots=True)
-class _TracemallocGuardState:
-    """全進程唯一之 `tracemalloc` 活躍參照計數與所有權同步容器。Post-init Invariants：`guard_lock` 串行保護 `active_guards` 與 `owned_by_guards`，確保多執行緒並發任務不會提前關閉在途記憶體追蹤。"""
-
-    _INSTANCE: ClassVar[Optional[_TracemallocGuardState]] = None
-    _INIT_LOCK: ClassVar[threading.Lock] = threading.Lock()
-
-    guard_lock: threading.Lock
-    active_guards: int = 0
-    owned_by_guards: bool = False
-
-    @classmethod
-    def instance(cls) -> _TracemallocGuardState:
-        """輸入前提：無參數類別方法。核心轉換：以雙重檢查鎖初始化全進程唯一 `_TracemallocGuardState`。回傳保證與拋錯條件：回傳單例狀態實例，不拋出例外。"""
-        inst = cls._INSTANCE
-        if inst is not None:
-            return inst
-        with cls._INIT_LOCK:
-            if cls._INSTANCE is None:
-                cls._INSTANCE = _TracemallocGuardState(guard_lock=threading.Lock())
-            return cls._INSTANCE
-
-    def acquire_guard(self) -> None:
-        """輸入前提：由啟用追蹤之守衛進入時呼叫。核心轉換：於 `guard_lock` 下在計數 `0 -> 1` 且外部未啟動 `tracemalloc` 時啟動追蹤並記錄所有權，隨後遞增活躍計數。回傳保證與拋錯條件：回傳 `None`，不拋出例外。"""
-        with self.guard_lock:
-            if self.active_guards == 0 and not tracemalloc.is_tracing():
-                tracemalloc.start()
-                self.owned_by_guards = True
-            self.active_guards += 1
-
-    def release_guard(self) -> None:
-        """輸入前提：由已獲取計數之守衛離開時呼叫。核心轉換：於 `guard_lock` 下遞減活躍計數，僅當計數歸零且由守衛群持有啟動所有權時呼叫 `tracemalloc.stop()`。回傳保證與拋錯條件：回傳 `None`，不拋出例外。"""
-        with self.guard_lock:
-            if self.active_guards > 0:
-                self.active_guards -= 1
-            if self.active_guards == 0 and self.owned_by_guards:
-                self.owned_by_guards = False
-                if tracemalloc.is_tracing():
-                    tracemalloc.stop()
-
-
 class MemoryTrackingGuard:
-    """具跨執行緒參照計數與所有權冪等保證之 `tracemalloc` 上下文管理器。Post-init Invariants：僅當 `enabled=True` 且全進程首個進入守衛前尚未啟動 `tracemalloc` 時啟動，並待最後一個活躍守衛退出時停止，絕不干擾外部既有追蹤或在途並發任務。"""
+    """實例級冪等之 `tracemalloc` 上下文管理器。Post-init Invariants：僅當 `enabled=True` 且進入時尚未啟動 `tracemalloc` 才由本實例啟動，離開時僅關閉本實例啟動之追蹤，絕不誤關外部既有追蹤。"""
 
     def __init__(self, enabled: bool) -> None:
-        """輸入前提：`enabled` 必須為純 `bool`。核心轉換：校驗布林型別並初始化當前實例進入旗標 `_entered = False`。回傳保證與拋錯條件：回傳 `None`；非純 `bool` 拋出 `ValueError`。"""
+        """輸入前提：`enabled` 必須為純 `bool`。核心轉換：校驗布林型別並初始化自有啟動旗標 `_started_by_self = False`。回傳保證與拋錯條件：回傳 `None`；非純 `bool` 拋出 `ValueError`。"""
         require_pure_bool(enabled, "MemoryTrackingGuard.enabled")
         self._enabled = enabled
-        self._entered = False
+        self._started_by_self = False
 
     def __enter__(self) -> MemoryTrackingGuard:
-        """輸入前提：由 `with` 進入區塊時呼叫。核心轉換：若啟用且尚未進入則透過 `_TracemallocGuardState` 原子遞增活躍計數並按需啟動 `tracemalloc`。回傳保證與拋錯條件：回傳 `self`，不拋出例外。"""
-        if self._enabled and not self._entered:
-            _TracemallocGuardState.instance().acquire_guard()
-            self._entered = True
+        """輸入前提：由 `with` 進入區塊時呼叫。核心轉換：若啟用且尚未由本實例啟動、且外部尚未啟動 `tracemalloc` 時啟動追蹤並標記 `_started_by_self = True`。回傳保證與拋錯條件：回傳 `self`，不拋出例外。"""
+        if self._enabled and not self._started_by_self and not tracemalloc.is_tracing():
+            tracemalloc.start()
+            self._started_by_self = True
         return self
 
     def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
-        """輸入前提：由 `with` 離開區塊時呼叫。核心轉換：若本實例已登記進入則原子遞減活躍計數，並於歸零且持有所有權時關閉 `tracemalloc`。回傳保證與拋錯條件：回傳 `None`（不吞沒業務例外），不拋出例外。"""
+        """輸入前提：由 `with` 離開區塊時呼叫。核心轉換：僅於本實例啟動追蹤時呼叫 `tracemalloc.stop()` 並重設旗標。回傳保證與拋錯條件：回傳 `None`（不吞沒業務例外），不拋出例外。"""
         _ = (exc_type, exc_val, exc_tb)
-        if self._entered:
-            self._entered = False
-            _TracemallocGuardState.instance().release_guard()
+        if self._started_by_self:
+            self._started_by_self = False
+            if tracemalloc.is_tracing():
+                tracemalloc.stop()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1681,28 +1641,14 @@ def _extract_date_from_ts(ts_utc: str) -> str:
     return _utc_today_str()
 
 
-def _is_path_link_or_reparse(target: Path) -> bool:
-    """輸入前提：`target` 為待檢 `Path`。核心轉換與 I/O：執行 `os.lstat` 檢查是否為符號連結、危險 Windows 重解析點或因權限無法探測（`FileNotFoundError` 視為安全未建立回傳 `False`）。回傳保證與拋錯條件：可疑或為連結回傳 `True`，安全回傳 `False`；不拋出例外。"""
-    try:
-        st = os.lstat(target)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    return _obs_is_reparse_stat(st)
-
-
 def _resolve_contained_log_subpath(logs_root: HostPath, subdir: str, filename: str) -> HostPath:
-    """輸入前提：`logs_root` 為日誌根 `HostPath`，`subdir` 與 `filename` 為受控子目錄與檔名。核心轉換與 I/O：逐層檢查根目錄、子目錄與目標檔均非符號連結／重解析點，建構 `HostPath` 並確認其上兩層父目錄仍嚴格等於 `logs_root`。回傳保證與拋錯條件：回傳安全 `HostPath`；偵測到連結或逃逸時拋出 `YscbError(ErrorCode.ACCESS_DENIED, ...)`。"""
+    """輸入前提：`logs_root` 為日誌根 `HostPath`，`subdir` 與 `filename` 為受控子目錄與檔名。核心轉換與 I/O：檢查根目錄、子目錄與目標檔皆非符號連結，建構 `HostPath` 並確認其上兩層父目錄嚴格等於 `logs_root`。回傳保證與拋錯條件：回傳安全 `HostPath`；偵測到連結或逃逸時拋出 `YscbError(ErrorCode.ACCESS_DENIED, ...)`。"""
     root_p = logs_root.path
-    if _is_path_link_or_reparse(root_p):
-        raise YscbError(ErrorCode.ACCESS_DENIED, f"FlightLogRouter refuses symlinked logs_root: {root_p}")
     sub_p = root_p / subdir
-    if _is_path_link_or_reparse(sub_p):
-        raise YscbError(ErrorCode.ACCESS_DENIED, f"FlightLogRouter refuses symlinked log subdirectory: {sub_p}")
     leaf_p = sub_p / filename
-    if _is_path_link_or_reparse(leaf_p):
-        raise YscbError(ErrorCode.ACCESS_DENIED, f"FlightLogRouter refuses symlinked log file: {leaf_p}")
+    for cand in (root_p, sub_p, leaf_p):
+        if _is_symlink_path(cand):
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"FlightLogRouter refuses symlinked log path: {cand}")
     resolved = HostPath(leaf_p)
     if resolved.path.parent.parent != root_p:
         raise YscbError(ErrorCode.ACCESS_DENIED, f"FlightLogRouter path escaped logs_root: {leaf_p}")
@@ -1710,38 +1656,33 @@ def _resolve_contained_log_subpath(logs_root: HostPath, subdir: str, filename: s
 
 
 def _is_verified_child_log_dir(logs_root: HostPath, child_dir: Path) -> bool:
-    """輸入前提：`logs_root` 為日誌根 `HostPath`，`child_dir` 為待清理子目錄。核心轉換與 I/O：確認雙方皆非連結、子目錄真實存在且解析後父目錄嚴格為 `logs_root`。回傳保證與拋錯條件：驗證通過回傳 `True`，否則回傳 `False`；不拋出例外。"""
-    if _is_path_link_or_reparse(logs_root.path) or _is_path_link_or_reparse(child_dir):
-        return False
-    if not child_dir.is_dir():
+    """輸入前提：`logs_root` 為日誌根 `HostPath`，`child_dir` 為待清理子目錄。核心轉換與 I/O：確認雙方皆非連結、子目錄存在且解析後父目錄嚴格為 `logs_root`。回傳保證與拋錯條件：驗證通過回傳 `True`，否則回傳 `False`；不拋出例外。"""
+    if _is_symlink_path(logs_root.path) or _is_symlink_path(child_dir) or not child_dir.is_dir():
         return False
     try:
-        resolved_child = HostPath(child_dir)
+        return HostPath(child_dir).path.parent == logs_root.path
     except (OSError, ValueError):
         return False
-    return resolved_child.path.parent == logs_root.path
 
 
-def _unlink_log_and_sidecars(log_file: Path) -> None:
-    """輸入前提：`log_file` 為待淘汰之日誌主檔 `Path`。核心轉換與 I/O：在確認非符號連結前提下，一併刪除主檔、旁路 `.lock` 檔與所有數字後綴歷史輪替檔 `.1`..`.N`。回傳保證與拋錯條件：回傳 `None`，忽略刪除期間之 `OSError`。"""
+def _unlink_log_and_history(log_file: Path) -> None:
+    """輸入前提：`log_file` 為待淘汰之日誌主檔 `Path`。核心轉換與 I/O：在確認非符號連結前提下，刪除主檔與所有數字後綴歷史輪替檔 `.1`..`.N`。回傳保證與拋錯條件：回傳 `None`，忽略刪除期間之 `OSError`。"""
     parent_dir = log_file.parent
-    if _is_path_link_or_reparse(parent_dir):
+    if _is_symlink_path(parent_dir):
         return
-    base_name = log_file.name
-    for cand in (log_file, parent_dir / f".{base_name}.lock"):
-        try:
-            if os.path.lexists(cand) and not _is_path_link_or_reparse(cand):
-                os.unlink(cand)
-        except OSError:
-            pass
-    hist_prefix = f"{base_name}."
+    try:
+        if os.path.lexists(log_file) and not _is_symlink_path(log_file):
+            os.unlink(log_file)
+    except OSError:
+        pass
+    hist_prefix = f"{log_file.name}."
     try:
         with os.scandir(parent_dir) as it:
             for entry in it:
                 if entry.is_symlink() or not entry.name.startswith(hist_prefix):
                     continue
                 suffix = entry.name[len(hist_prefix) :]
-                if suffix.isdigit() and not _is_path_link_or_reparse(Path(entry.path)):
+                if suffix.isdigit() and not _is_symlink_path(Path(entry.path)):
                     try:
                         os.unlink(entry.path)
                     except OSError:
@@ -1751,7 +1692,7 @@ def _unlink_log_and_sidecars(log_file: Path) -> None:
 
 
 def _prune_daemon_dir(logs_root: HostPath, daemon_dir: Path, *, max_files: int, active_name: str) -> None:
-    """輸入前提：`logs_root` 與 `daemon_dir` 為常駐日誌目錄，`max_files` 為保留上限，`active_name` 為當前活躍檔名。核心轉換與 I/O：掃描合法 `daemon_*.jsonl` 檔案，超額時依檔名時間序由舊至新淘汰（豁免當前活躍檔）並連同旁路檔清理。回傳保證與拋錯條件：回傳 `None`，不拋出例外。"""
+    """輸入前提：`logs_root` 與 `daemon_dir` 為常駐日誌目錄，`max_files` 為保留上限，`active_name` 為當前活躍檔名。核心轉換與 I/O：掃描合法 `daemon_*.jsonl` 檔案，超額時依檔名時間序由舊至新淘汰（豁免當前活躍檔）並連同歷史輪替檔清理。回傳保證與拋錯條件：回傳 `None`，不拋出例外。"""
     if not _is_verified_child_log_dir(logs_root, daemon_dir):
         return
     matched: list[str] = []
@@ -1761,7 +1702,7 @@ def _prune_daemon_dir(logs_root: HostPath, daemon_dir: Path, *, max_files: int, 
                 if (
                     not entry.is_symlink()
                     and _DAEMON_LOG_NAME_RE.fullmatch(entry.name) is not None
-                    and not _is_path_link_or_reparse(Path(entry.path))
+                    and not _is_symlink_path(Path(entry.path))
                 ):
                     matched.append(entry.name)
     except OSError:
@@ -1776,12 +1717,12 @@ def _prune_daemon_dir(logs_root: HostPath, daemon_dir: Path, *, max_files: int, 
             break
         if name == active_name:
             continue
-        _unlink_log_and_sidecars(daemon_dir / name)
+        _unlink_log_and_history(daemon_dir / name)
         removed += 1
 
 
 def _prune_dated_dir(logs_root: HostPath, target_dir: Path, *, ref_date_str: str, retention_days: int) -> None:
-    """輸入前提：`logs_root` 與 `target_dir` 為按日分檔目錄，`ref_date_str` 為基準日，`retention_days` 為保留天數。核心轉換與 I/O：計算截止日期 `ref_day - retention_days`，刪除日期小於等於截止日之過期 `.jsonl` 及其旁路輪替檔。回傳保證與拋錯條件：回傳 `None`，不拋出例外。"""
+    """輸入前提：`logs_root` 與 `target_dir` 為按日分檔目錄，`ref_date_str` 為基準日，`retention_days` 為保留天數。核心轉換與 I/O：計算截止日期 `ref_day - retention_days`，刪除日期小於等於截止日之過期 `.jsonl` 及其歷史輪替檔。回傳保證與拋錯條件：回傳 `None`，不拋出例外。"""
     if not _is_verified_child_log_dir(logs_root, target_dir):
         return
     try:
@@ -1795,7 +1736,7 @@ def _prune_dated_dir(logs_root: HostPath, target_dir: Path, *, ref_date_str: str
                 if (
                     entry.is_symlink()
                     or not entry.name.endswith(".jsonl")
-                    or _is_path_link_or_reparse(Path(entry.path))
+                    or _is_symlink_path(Path(entry.path))
                 ):
                     continue
                 stem = entry.name[:-6]
@@ -1806,7 +1747,7 @@ def _prune_dated_dir(logs_root: HostPath, target_dir: Path, *, ref_date_str: str
                 except ValueError:
                     continue
                 if file_day <= cutoff:
-                    _unlink_log_and_sidecars(target_dir / entry.name)
+                    _unlink_log_and_history(target_dir / entry.name)
     except OSError:
         return
 

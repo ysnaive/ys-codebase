@@ -9,7 +9,7 @@
 
 ## 1. 核心職責與設計不變量
 
-1. **零符號連結／重解析點穿越與原子寫入（`atomic.py`）**：所有受管檔案寫入均透過同目錄 `.tmp_*` 暫存、`fsync` 與 `os.replace` 原子替換完成；`resolve_contained_subpath`、`resolve_contained_child_dir`、`is_contained_nonsymlink_path` 與 `walk_nonsymlink_dir_tree` 全鏈路拒絕符號連結、Windows Symlink／Mount Point 重解析點（經 `core.foundation.is_disallowed_reparse_tag` 精準放行 OneDrive／WOF）、NTFS `:` 資料流與保留裝置逃逸，並支援僅針對監聽根以下相對子目錄之選配 `ignored_dir_names` 剪枝。
+1. **零符號連結／重解析點穿越與原子寫入（`atomic.py`）**：所有受管檔案寫入均透過同目錄 `.tmp_*` 暫存、`fsync` 與 `os.replace` 原子替換完成；`resolve_contained_subpath`、`resolve_contained_child_dir`、`is_contained_nonsymlink_path` 與 `walk_nonsymlink_dir_tree` 全鏈路拒絕符號連結與 Windows 重解析點（含 Junction）、NTFS `:` 資料流與保留裝置逃逸，並支援僅針對監聽根以下相對子目錄之選配 `ignored_dir_names` 剪枝。
 2. **支援升降級防死鎖之單檔跨進程檔案鎖（`lock.py`）**：`FileLock` 追蹤共享／排他持鎖狀態（`is_shared`），以 `.upg` 升級預約鎖即時攔截雙共享持有者同時升級死鎖並保留 POSIX 既有共享鎖不被中斷摧毀，零耦合上層 `execution` 呼叫樹欄位。
 3. **純標準庫防抖與免回音目錄監聽器（`watcher.py`）**：`PollingDirectoryWatcher` 支援遞迴快照比對、防抖合併、`EchoSuppressionHook` 自寫抑制、`resync_paths` 即時同步，並預設透過 `DEFAULT_WATCHER_IGNORED_DIRS` 剪枝監聽根以下之大型衍生目錄（`.git`、`node_modules`、`.venv`、`.cache`、`build`、`dist`、`target`）。
 

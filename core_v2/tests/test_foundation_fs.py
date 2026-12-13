@@ -87,8 +87,6 @@ from core.foundation import (
     HostPath,
     INT64_MAX,
     INT64_MIN,
-    IO_REPARSE_TAG_MOUNT_POINT,
-    IO_REPARSE_TAG_SYMLINK,
     IS_WINDOWS,
     JsonObject,
     LocaleCatalog,
@@ -130,7 +128,6 @@ from core.foundation import (
     extract_toolchain_env,
     get_process_start_tag,
     infer_sequence_element_dataclass,
-    is_disallowed_reparse_tag,
     is_process_alive,
     is_sensitive_key,
     read_process_rss_kb,
@@ -1191,18 +1188,6 @@ def _verify_foundation_primitives_errors_proc(tmp_root: Path) -> None:
         assert_raises_val_error(lambda: ws_hp.join("CON"))
     rel_resolved = ws_hp.resolve_caller_relative("sub/item.txt")
     check(rel_resolved == ws_hp.join("sub", "item.txt"), "resolve_caller_relative mismatch")
-
-    check(IO_REPARSE_TAG_SYMLINK == 0xA000000C, "Unexpected IO_REPARSE_TAG_SYMLINK value")
-    check(IO_REPARSE_TAG_MOUNT_POINT == 0xA0000003, "Unexpected IO_REPARSE_TAG_MOUNT_POINT value")
-    check(is_disallowed_reparse_tag(IO_REPARSE_TAG_SYMLINK), "Symlink reparse tag must be disallowed")
-    check(is_disallowed_reparse_tag(IO_REPARSE_TAG_MOUNT_POINT), "Mount-point reparse tag must be disallowed")
-    for allowed_tag in (0, 0x9000001A, 0x80000017, 0x9000101A):
-        check(
-            not is_disallowed_reparse_tag(allowed_tag),
-            f"Benign Windows reparse tag 0x{allowed_tag:X} must be permitted",
-        )
-    for bad_tag in (True, -1, "0xA000000C"):
-        assert_raises_val_error(lambda raw_t=bad_tag: is_disallowed_reparse_tag(raw_t))
 
     mod_id = ModuleId("alpha_mod")
     tid = TaskId("alpha_mod.run")
@@ -2346,29 +2331,17 @@ def _verify_cli_slot_redaction_map_schema_and_nested_watch_roots(tmp_root: Path)
         got_callable_codec_err = cb_exc.detail.code == ErrorCode.CODEC_VALIDATION_FAILED
     check(got_callable_codec_err, "Expected YscbError(CODEC_VALIDATION_FAILED) for Callable[[int], str] dataclass field")
 
-    # Verify MemoryTrackingGuard thread-safe reference counting under concurrent guards
+    # Verify MemoryTrackingGuard per-instance ownership (nested guard does not stop outer guard's tracemalloc)
     tracemalloc_was_on = tracemalloc.is_tracing()
     if tracemalloc_was_on:
         tracemalloc.stop()
     try:
-        barrier_mem = threading.Barrier(2)
-        mem_still_tracing: list[bool] = []
-
-        def _worker_mem_guard() -> None:
-            with MemoryTrackingGuard(True):
-                barrier_mem.wait(timeout=5.0)
-                time.sleep(0.02)
-
-        t_mem = threading.Thread(target=_worker_mem_guard)
-        t_mem.start()
         with MemoryTrackingGuard(True):
-            barrier_mem.wait(timeout=5.0)
-        mem_still_tracing.append(tracemalloc.is_tracing())
-        t_mem.join(timeout=5.0)
-        check(
-            mem_still_tracing == [True] and not tracemalloc.is_tracing(),
-            f"Concurrent MemoryTrackingGuard must keep tracemalloc active until last guard exits: {mem_still_tracing}",
-        )
+            check(tracemalloc.is_tracing(), "Outer MemoryTrackingGuard must start tracemalloc")
+            with MemoryTrackingGuard(True):
+                check(tracemalloc.is_tracing(), "Inner MemoryTrackingGuard must keep tracemalloc active")
+            check(tracemalloc.is_tracing(), "Inner MemoryTrackingGuard must not stop outer guard's tracemalloc")
+        check(not tracemalloc.is_tracing(), "Outer MemoryTrackingGuard must stop tracemalloc on exit")
     finally:
         if tracemalloc_was_on and not tracemalloc.is_tracing():
             tracemalloc.start()

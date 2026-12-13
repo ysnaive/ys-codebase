@@ -47,8 +47,6 @@ JsonPrimitive: TypeAlias = None | bool | int | float | str
 JsonValue: TypeAlias = JsonPrimitive | Sequence["JsonValue"] | Mapping[str, "JsonValue"]
 JsonObject: TypeAlias = Mapping[str, JsonValue]
 IS_WINDOWS: Final[bool] = sys.platform == "win32"
-IO_REPARSE_TAG_MOUNT_POINT: Final[int] = 0xA0000003
-IO_REPARSE_TAG_SYMLINK: Final[int] = 0xA000000C
 PRIVATE_ENV_PREFIX: Final[str] = "_YSCB_"
 TREE_ID_ENV_KEY: Final[str] = "_YSCB_TREE_ID"
 TEST_SANDBOX_ENV_KEY: Final[str] = "_YSCB_TEST_SANDBOX"
@@ -195,12 +193,6 @@ def validate_relative_segment(segment: str, *, label: str = "path segment") -> s
     if not is_valid_relative_segment(segment):
         raise ValueError(f"Invalid {label}: {segment!r}")
     return segment
-
-
-def is_disallowed_reparse_tag(reparse_tag: int) -> bool:
-    """輸入前提：`reparse_tag` 必須為非負精確 `int`（通常取自 Windows `os.lstat(path).st_reparse_tag`，拒絕 `bool`）。核心轉換／檢查：經 `require_pure_int(..., min_val=0)` 校驗後，僅比對是否等於 `IO_REPARSE_TAG_SYMLINK` 或 `IO_REPARSE_TAG_MOUNT_POINT`，放行雲端佔位檔與透明壓縮等無目錄逃逸風險之系統重解析標籤。回傳保證與拋錯條件：當 `reparse_tag` 非精確非負 `int` 或超出 `INT64_MAX` 時拋出 `ValueError`；命中危險重解析點時回傳 `True`，否則回傳 `False`。"""
-    clean_tag = require_pure_int(reparse_tag, "reparse_tag", min_val=0)
-    return clean_tag in (IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_MOUNT_POINT)
 
 
 _MODULE_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9][a-z0-9_-]*$")

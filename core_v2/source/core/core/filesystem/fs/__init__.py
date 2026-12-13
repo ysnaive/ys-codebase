@@ -1,6 +1,6 @@
 """職責邊界：統一重匯出 core.filesystem.fs 底層實體檔案系統安全原語（原子寫入與無連結樹同步 atomic、跨行程建議鎖 lock、去抖動輪詢監看器 watcher）；不處理語意 URI 路由、VFS 唯讀遮罩或空間配額治理。
 信任等級：以 *_raw_path 命名之探針接受未驗證外部路徑字串並攔截 NUL/非法區段/Symlink；凡執行寫入、鎖定或目錄監看之 API 皆要求傳入已正規化之 HostPath 並於 I/O 前後複驗無連結不變量。
-並發與跨平台 I/O 不變量：模組匯入無狀態；鎖升降級嚴守 .upg -> .xchg -> 主鎖順序防死鎖，輪詢監看嚴守 _callback_lock -> _scan_lock -> _state_lock 鎖序，並統一封裝 POSIX O_NOFOLLOW/flock/目錄 fsync 與 Win32 Reparse Tag/SDDL DACL/LockFileEx 退避重試。
+並發與跨平台 I/O 不變量：模組匯入無狀態；單檔鎖升降級以 `.upg` 預約鎖防雙共享死鎖，輪詢監看嚴守 `_callback_lock -> _scan_lock -> _state_lock` 鎖序，並統一封裝 POSIX `O_NOFOLLOW`/`flock`/目錄 `fsync` 與 Win32 基本重解析點/`LockFileEx` 退避重試。
 """
 
 from core.filesystem.fs.atomic import (

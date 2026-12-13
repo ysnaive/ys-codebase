@@ -1,5 +1,5 @@
 """職責:YscbClient、探索與venv核驗
-信任:磁碟/env不可信,強制O_NOFOLLOW
+信任:磁碟/env不可信,基本symlink與限額常規檔讀取
 並發:守_disk_sync_lock->_lifecycle_cond
 """
 
@@ -78,7 +78,7 @@ from core.foundation import (
     VersionConstraint,
     YscbError,
     clone_strict_json_object,
-    is_disallowed_reparse_tag,
+    is_allowed_posix_root_symlink,
     is_public_env_truthy,
     read_flight_log_env,
     require_pure_bool,
@@ -108,7 +108,6 @@ TOut = TypeVar("TOut")
 
 _MAX_INDEX_FILE_BYTES: Final[int] = 8 * 1024 * 1024
 _MAX_ENV_META_BYTES: Final[int] = 65536
-_POSIX_ALLOWED_ROOT_LINKS: Final[frozenset[str]] = frozenset({"tmp", "var", "etc", "run"})
 _PEP503_SEP_RE: Final[re.Pattern[str]] = re.compile(r"[-_.]+")
 _PEP503_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 _PEP440_CLAUSE_OP_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"^(===|~=|==|!=|<=|>=|<|>)\s+")
@@ -116,101 +115,47 @@ _PEP440_CLAUSE_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?:===|~=|==|!=|<=|>=|<|>)[0-9A-Za-z][0-9A-Za-z.*+!_-]*$"
 )
 _ENV_GROUP_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")
-_NOFOLLOW_OPEN_FLAGS: Final[int] = (
-    os.O_RDONLY
-    | (os.O_BINARY if IS_WINDOWS else 0)
-    | (0 if IS_WINDOWS else os.O_NOFOLLOW | os.O_NONBLOCK)
-)
 
 
 def _is_symlink_or_reparse_path(path: Path) -> bool:
-    """入p->lstat驗symlink/reparse->回bool"""
+    """入p->驗基本symlink/reparse->回bool"""
     try:
-        st = os.lstat(path)
+        if os.path.islink(path):
+            return True
+        if IS_WINDOWS:
+            st = os.lstat(path)
+            return bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return False
     except OSError:
         return False
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    if IS_WINDOWS:
-        return bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT) and is_disallowed_reparse_tag(
-            st.st_reparse_tag
-        )
-    return False
-
-
-def _is_allowed_posix_root_link(cur: Path) -> bool:
-    """入p->驗POSIX根白名單->回bool"""
-    if IS_WINDOWS or cur.parent != Path("/") or cur.name not in _POSIX_ALLOWED_ROOT_LINKS:
-        return False
-    try:
-        lst = os.lstat(cur)
-        rst = os.stat(cur)
-    except OSError:
-        return False
-    return lst.st_uid == 0 and stat.S_ISDIR(rst.st_mode)
 
 
 def _has_forbidden_symlink_in_path(path: Path) -> bool:
-    """入p->掃祖先禁連結->回bool"""
+    """入p->掃祖先禁連結（豁免POSIX根別名）->回bool"""
     parts = path.parts
     if not parts:
         return True
     cur = Path(parts[0])
     for seg in parts[1:]:
         cur = cur / seg
-        if _is_symlink_or_reparse_path(cur) and not _is_allowed_posix_root_link(cur):
+        if _is_symlink_or_reparse_path(cur) and not is_allowed_posix_root_symlink(cur):
             return True
     return False
 
 
 def _read_nofollow_bounded_bytes(target_file: Path, max_bytes: int) -> Optional[bytes]:
-    """入p/max->O_NOFOLLOW驗inode讀->回bytes|None"""
+    """入p/max->驗無連結與常規檔後限額讀->回bytes|None"""
     if _has_forbidden_symlink_in_path(target_file) or _is_symlink_or_reparse_path(target_file):
         return None
     try:
-        lst = os.lstat(target_file)
+        st = os.lstat(target_file)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        with open(target_file, "rb") as fh:
+            data = fh.read(max_bytes + 1)
     except OSError:
         return None
-    if not stat.S_ISREG(lst.st_mode) or lst.st_size > max_bytes:
-        return None
-    try:
-        fd = os.open(str(target_file), _NOFOLLOW_OPEN_FLAGS)
-    except OSError:
-        return None
-    try:
-        os.set_inheritable(fd, False)
-        if IS_WINDOWS and (_has_forbidden_symlink_in_path(target_file) or _is_symlink_or_reparse_path(target_file)):
-            return None
-        # Why: 驗inode防TOCTOU調包
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode) or fst.st_size > max_bytes:
-            return None
-        if (lst.st_ino and fst.st_ino and lst.st_ino != fst.st_ino) or (
-            lst.st_dev and fst.st_dev and lst.st_dev != fst.st_dev
-        ):
-            return None
-        if not IS_WINDOWS:
-            os.set_blocking(fd, True)
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            buf = os.read(fd, 65536)
-            if not buf:
-                break
-            total += len(buf)
-            if total > max_bytes:
-                return None
-            chunks.append(buf)
-        if IS_WINDOWS and (_has_forbidden_symlink_in_path(target_file) or _is_symlink_or_reparse_path(target_file)):
-            return None
-        return b"".join(chunks)
-    except OSError:
-        return None
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+    return data if len(data) <= max_bytes else None
 
 
 def _parse_str_tuple_field(

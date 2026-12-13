@@ -9,10 +9,10 @@
 
 ## 1. 核心職責與設計不變量
 
-1. **不可變基礎值物件、跨功能域識別符與跨平台路徑區段安全（`primitives.py`）**：提供 `ModuleId`、`TaskId`、`EventId`、`HostPath`、`SemVer4`、`VersionConstraint`、`SemanticUri`、`SpaceId`、`SpacePath`、`SnapshotGen`、`EnvHash`、受控環境變數清冊（`PUBLIC_ENV_ALLOWLIST` / `PRIVATE_ENV_PREFIX` / `FORCE_FLIGHT_LOGS_ENV_KEY`）、嚴格 int64/UTF-8/有限浮點 JSON 解析與複製原語、Windows 重解析點標籤判定（`IO_REPARSE_TAG_SYMLINK` / `IO_REPARSE_TAG_MOUNT_POINT` / `is_disallowed_reparse_tag`，僅攔截 Symlink 與 Mount Point／Junction 並放行 OneDrive／WOF），以及跨平台相對路徑區段守衛（`is_valid_relative_segment` / `validate_relative_segment`，統一封鎖 `..`、路徑分隔符、NTFS `:` 替代資料流、尾隨點號／空白別名與 Windows 保留裝置名稱）。
+1. **不可變基礎值物件、跨功能域識別符與跨平台路徑區段安全（`primitives.py`）**：提供 `ModuleId`、`TaskId`、`EventId`、`HostPath`、`SemVer4`、`VersionConstraint`、`SemanticUri`、`SpaceId`、`SpacePath`、`SnapshotGen`、`EnvHash`、受控環境變數清冊（`PUBLIC_ENV_ALLOWLIST` / `PRIVATE_ENV_PREFIX` / `FORCE_FLIGHT_LOGS_ENV_KEY`）、嚴格 int64/UTF-8/有限浮點 JSON 解析與複製原語，以及跨平台相對路徑區段守衛（`is_valid_relative_segment` / `validate_relative_segment`，統一封鎖 `..`、路徑分隔符、NTFS `:` 替代資料流、尾隨點號／空白別名與 Windows 保留裝置名稱）。
 2. **結構化錯誤階層（`errors.py`）**：定義 `ErrorCode`、`ErrorDetail`、`YscbError`、`EventCycleError`、`CallCycleError` 與協作式 `TaskCancelledException`。
 3. **純標準庫強型別編解碼器與 JSON Schema 導出器（`codec.py`）**：提供支援遞迴型別、基礎泛型參數替換、宣告序聯合型別解碼、全值物件雙向映射、嚴格欄位校驗與弱引用自動回收之 `DataclassCodec`、`infer_sequence_element_dataclass`，以及標準 JSON Schema Draft 2020-12 導出器 `SchemaExporter`。
-4. **協作取消、截止時間守衛、結構化日誌輪替與多語系查表（`observability.py`）**：提供 `CancellationToken`、`DeadlineGuard`、`ProgressEvent`、`guard_standard_streams`、`LogLevel`、`LogRecord`（含關聯追蹤鍵）、具跨進程防呆鎖之 `LogRotator`、`StructuredLogger` 與 `LocaleCatalog`。
+4. **協作取消、截止時間守衛、結構化日誌輪替與多語系查表（`observability.py`）**：提供 `CancellationToken`、`DeadlineGuard`、`ProgressEvent`、`guard_standard_streams`、`LogLevel`、`LogRecord`（含關聯追蹤鍵）、原子滾動輪替 `LogRotator`、`StructuredLogger` 與 `LocaleCatalog`。
 5. **階層式效能剖析器、記憶體量測守衛、脫敏器與 3+1 JSONL 飛行日誌路由（`profiler.py`）**：提供無全域單例之 ImTK 風格 `Profiler` / `ProfilerSession` / `ProfilerNodeSnapshot` / `NullProfiler`、`MemoryTrackingGuard`、`read_process_rss_kb`、`render_profiler_tree`、`decode_profiler_snapshot`、`redact_sensitive_value` / `redact_cli_args`、`ProfilerRingBuffer` 與 `FlightLogRouter`（`FlightLogConfig`、`DaemonLogRecord`、`DailyEventRecord`、`ExecutionTraceRecord`）。
 6. **跨平台進程樹監管與主執行緒訊號協調（`proc.py`）**：提供 `ManagedProcessTree`（Windows Job Object 含 `BREAKAWAY_OK` / POSIX Session+PGID）、`spawn_detached`（經 `stdin` 安全傳遞負載）、防殭屍誤判之 `is_process_alive` / `get_process_start_tag`，以及基於單主執行緒 `signal.signal` 註冊與生命週期還原之 `SignalWakeupGuard`。
 
@@ -40,8 +40,6 @@ FORCE_FLIGHT_LOGS_ENV_KEY: Final[str] = '_YSCB_FORCE_FLIGHT_LOGS'
 HOST_DIR_ENV_KEY: Final[str] = '_YSCB_HOST_DIR'
 INT64_MAX: Final[int] = (1 << 63) - 1
 INT64_MIN: Final[int] = -(1 << 63)
-IO_REPARSE_TAG_MOUNT_POINT: Final[int] = 0xA0000003
-IO_REPARSE_TAG_SYMLINK: Final[int] = 0xA000000C
 IS_WINDOWS: Final[bool] = sys.platform == 'win32'
 MAX_LOCALE_INTERPOLATION_DEPTH: Final[int] = 5
 MAX_SAFE_WAIT_SEC: Final[float] = min(86400.0 * 7.0, float(threading.TIMEOUT_MAX) * 0.5)
@@ -146,9 +144,6 @@ def invoke_observer_safely(fn: Callable[[], object]) -> None:
     ...
 
 def is_allowed_posix_root_symlink(raw_path: str | os.PathLike[str]) -> bool:
-    ...
-
-def is_disallowed_reparse_tag(reparse_tag: int) -> bool:
     ...
 
 def is_fatal_error_code(code: ErrorCode) -> bool:
@@ -965,7 +960,7 @@ class YscbError(Exception):
    - `DataclassCodec` 原生支援 `SemVer4`、`VersionConstraint`、`SemanticUri`、`SpaceId`、`SpacePath`、`SnapshotGen`、`EnvHash` 雙向編解碼。
 3. **`SchemaExporter`、`LogRotator` 與 `LocaleCatalog`**：
    - `SchemaExporter` 輸出標準 JSON Schema Draft 2020-12（`$defs`、物件預設 `additionalProperties: False`、`Annotated` 描述萃取）。
-   - `LogRotator` 強制以 `\n` 切行（避免 `\u2028`/`\u2029` 破壞 JSONL）、設定 `os.set_inheritable(fd, False)`、於同層 `.lock` 檔施作純標準庫跨進程防呆鎖（POSIX `fcntl.flock` / Windows `LockFileEx` + `O_NOFOLLOW`）並以同目錄原子 `os.replace` 輪替。
+   - `LogRotator` 強制以 `\n` 切行（避免 `\u2028`/`\u2029` 破壞 JSONL）、設定 `os.set_inheritable(fd, False)`、以進程內 `RLock`、基本 Symlink 保護、`O_APPEND` 追加與同目錄 `.tmp -> os.replace` 重試完成原子輪替；`MemoryTrackingGuard` 以實例級 `_started_by_self` 守衛確保不誤關外部既有 `tracemalloc`。
    - `LocaleCatalog.translate` 嚴格依顯式語系鏈查找（零隱式父語系猜測），`{placeholder}` 遞迴解析深度上限為 `5`（防環不崩潰）並支援 `{{` / `}}` 轉義。
 4. **`ProfilerSession`、脫敏器與 `FlightLogRouter`（3+1 JSONL 飛行日誌）**：
    - `ProfilerSession` 採實例私有 `threading.local()` 堆疊與首觸快取 `inspect.currentframe()` 來源定位（無全域單例），離開 Scope 自動執行 Self/Total 拆帳並支援 `merge_subtree` 扣除子樹耗時防重複計數。

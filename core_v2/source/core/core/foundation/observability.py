@@ -1,14 +1,14 @@
-"""協作式取消、單調期限守衛、執行緒局部標準輸出攔截、跨進程原子日誌輪替與多語系查表基礎設施。
+"""協作式取消、單調期限守衛、執行緒局部標準輸出攔截、原子日誌輪替與多語系查表基礎設施。
 
 職責邊界：
-- 負責：提供協作式取消權杖 `CancellationToken`、進度事件 `ProgressEvent`、單調截止守衛 `DeadlineGuard`、秒數／毫秒夾限工具、執行緒局部標準輸出攔截 `guard_standard_streams`、結構化日誌載體與跨進程原子輪替器 `LogRotator`，以及純記憶體多語系查表引擎 `LocaleCatalog`。
+- 負責：提供協作式取消權杖 `CancellationToken`、進度事件 `ProgressEvent`、單調截止守衛 `DeadlineGuard`、秒數／毫秒夾限工具、執行緒局部標準輸出攔截 `guard_standard_streams`、結構化日誌載體與原子滾動輪替器 `LogRotator`，以及純記憶體多語系查表引擎 `LocaleCatalog`。
 - 不負責：階層式效能剖析與飛行日誌脫敏路由（歸屬 `profiler.py`）、子進程樹監管與訊號攔截（歸屬 `proc.py`），亦不執行磁碟語系檔 I/O。
 
 信任等級：
-- 外部與跨模組入口強制執行純型別校驗、`MAX_SAFE_WAIT_SEC` 截斷、回呼例外隔離、符號連結／重解析點攔截（`O_NOFOLLOW` + `fstat`）與 UTF-8 清洗；內部 `_*_locked` 與私有輔助函式假設呼叫端已持有對應鎖並完成正規化。
+- 外部與跨模組入口強制執行純型別校驗、`MAX_SAFE_WAIT_SEC` 截斷、回呼例外隔離、基本符號連結攔截與 UTF-8 清洗；內部 `_*_locked` 與私有輔助函式假設呼叫端已持有對應鎖並完成正規化。
 
 並發與鎖順序不變量：
-- `CancellationToken` 於 `_lock` 內完成狀態設位與回呼抽離，強制於鎖外執行回呼防 ABBA 死鎖；`LogRotator` 嚴守「先取進程內 `self._lock` (`RLock`)、再取旁路 `.lock` 跨進程 OS 鎖」單向鎖序，且開啟之 fd 一律設為不可繼承；`LocaleCatalog` 建構後全面凍結無鎖唯讀。
+- `CancellationToken` 於 `_lock` 內完成狀態設位與回呼抽離，強制於鎖外執行回呼防 ABBA 死鎖；`LogRotator` 以進程內 `self._lock` (`RLock`) 保護並以 `O_APPEND` 與 `.tmp -> os.replace` 重試完成原子輪替；`LocaleCatalog` 建構後全面凍結無鎖唯讀。
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-import errno
 import io
 import json
 import math
@@ -56,7 +55,6 @@ from core.foundation.primitives import (
     clamp_wait_sec,
     clone_strict_json_object,
     is_allowed_posix_root_symlink,
-    is_disallowed_reparse_tag,
     require_pure_bool,
     require_pure_int,
     require_pure_str,
@@ -65,45 +63,6 @@ from core.foundation.primitives import (
     strict_parse_json_object,
     _validate_min_sec,
 )
-
-if IS_WINDOWS:
-    import ctypes
-    from ctypes import wintypes
-    import msvcrt
-
-    _OBS_K32 = ctypes.WinDLL("kernel32", use_last_error=True)
-
-    class _ObsOverlapped(ctypes.Structure):
-        _fields_ = (
-            ("Internal", ctypes.c_void_p),
-            ("InternalHigh", ctypes.c_void_p),
-            ("Offset", wintypes.DWORD),
-            ("OffsetHigh", wintypes.DWORD),
-            ("hEvent", wintypes.HANDLE),
-        )
-
-    _OBS_LOCKFILE_EXCLUSIVE_LOCK: Final[int] = 0x00000002
-    _OBS_WIN_LOCK_EX = _OBS_K32.LockFileEx
-    _OBS_WIN_LOCK_EX.argtypes = (
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.POINTER(_ObsOverlapped),
-    )
-    _OBS_WIN_LOCK_EX.restype = wintypes.BOOL
-    _OBS_WIN_UNLOCK_EX = _OBS_K32.UnlockFileEx
-    _OBS_WIN_UNLOCK_EX.argtypes = (
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.POINTER(_ObsOverlapped),
-    )
-    _OBS_WIN_UNLOCK_EX.restype = wintypes.BOOL
-else:
-    import fcntl
 
 MAX_LOCALE_INTERPOLATION_DEPTH: Final[int] = 5
 _LOCALE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\{\{|\}\}|\{([a-zA-Z0-9_.:-]+)\}")
@@ -612,98 +571,62 @@ def _write_all_fd(fd: int, payload: bytes) -> None:
         written += n_bytes
 
 
-def _obs_is_reparse_stat(st: os.stat_result) -> bool:
-    """輸入前提：`st` 為 `os.lstat` 回傳之 `stat_result`。核心轉換：檢查是否為 POSIX symlink 或命中 Windows 危險重解析標籤（Symlink / Mount Point）。回傳保證與拋錯條件：屬危險連結或重解析點回傳 `True`，否則回傳 `False`。"""
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    if IS_WINDOWS:
-        return bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT) and is_disallowed_reparse_tag(
-            st.st_reparse_tag
-        )
-    return False
+def _is_symlink_path(target: Path) -> bool:
+    """輸入前提：`target` 為待檢 `Path`。核心轉換與 I/O：檢查是否為符號連結或 Windows 重解析點（含 Junction）。回傳保證與拋錯條件：命中回傳 `True`，不存在或安全回傳 `False`。"""
+    try:
+        if os.path.islink(target):
+            return True
+        if IS_WINDOWS:
+            st = os.lstat(target)
+            return bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return False
+    except OSError:
+        return False
 
 
-def _obs_verify_or_create_ancestors(parent_dir: Path, *, create_missing: bool) -> None:
-    """輸入前提：`parent_dir` 為目標父目錄 `Path`，`create_missing` 控制是否以 `0o700` 建立缺失目錄。核心轉換與 I/O：自根至葉逐層 `os.lstat` 檢查祖先節點，除合法 POSIX 根別名外嚴格拒絕任何符號連結、重解析點或非目錄節點。回傳保證與拋錯條件：通過回傳 `None`；偵測到連結或非目錄時拋出 `YscbError(ErrorCode.ACCESS_DENIED, ...)`。"""
+def _ensure_log_parent_dir(parent_dir: Path, *, create_missing: bool) -> None:
+    """輸入前提：`parent_dir` 為目標父目錄 `Path`，`create_missing` 控制是否以 `0o700` 建立缺失目錄。核心轉換與 I/O：檢查現存祖先目錄皆非符號連結（豁免合法 POSIX 根別名），再按需建立缺失目錄。回傳保證與拋錯條件：通過回傳 `None`；偵測到符號連結或非目錄節點時拋出 `YscbError(ErrorCode.ACCESS_DENIED, ...)`。"""
     chain = (*reversed(parent_dir.parents[:-1]), parent_dir) if parent_dir.parents else ()
     for anc in chain:
         try:
             a_st = os.lstat(anc)
         except FileNotFoundError:
-            if not create_missing:
-                continue
-            try:
-                os.mkdir(anc, 0o700)
-            except FileExistsError:
-                pass
-            a_st = os.lstat(anc)
-        if _obs_is_reparse_stat(a_st):
+            break
+        if _is_symlink_path(anc):
             if is_allowed_posix_root_symlink(anc):
                 continue
             raise YscbError(ErrorCode.ACCESS_DENIED, f"LogRotator refuses symlinked ancestor directory: {anc}")
         if not stat.S_ISDIR(a_st.st_mode):
             raise YscbError(ErrorCode.ACCESS_DENIED, f"LogRotator ancestor is not a directory: {anc}")
+    if create_missing:
+        os.makedirs(parent_dir, mode=0o700, exist_ok=True)
 
 
-def _obs_verify_regular_or_missing(target: Path, *, verify_ancestors: bool = True) -> Optional[os.stat_result]:
-    """輸入前提：`target` 為目標檔案 `Path`，`verify_ancestors` 控制是否掃描祖先目錄鏈。核心轉換與 I/O：按需驗證現存祖先目錄無符號連結後執行 `os.lstat(target)`；若檔案存在則必須為非重解析點之一般常規檔案（`S_ISREG`）。回傳保證與拋錯條件：檔案不存在回傳 `None`，存在且安全回傳 `stat_result`；若為連結、FIFO、裝置檔或目錄則拋出 `YscbError(ErrorCode.ACCESS_DENIED, ...)`。"""
-    if verify_ancestors:
-        _obs_verify_or_create_ancestors(target.parent, create_missing=False)
+def _verify_log_target(target: Path, *, verify_parent: bool = True) -> Optional[os.stat_result]:
+    """輸入前提：`target` 為目標檔案 `Path`，`verify_parent` 控制是否檢核現存祖先目錄。核心轉換與 I/O：確認目標若存在則非符號連結且為常規檔案（`S_ISREG`）。回傳保證與拋錯條件：檔案不存在回傳 `None`，存在且安全回傳 `stat_result`；若為連結或非一般檔案則拋出 `YscbError(ErrorCode.ACCESS_DENIED, ...)`。"""
+    if verify_parent:
+        _ensure_log_parent_dir(target.parent, create_missing=False)
     try:
         st = os.lstat(target)
     except FileNotFoundError:
         return None
-    if _obs_is_reparse_stat(st) or not stat.S_ISREG(st.st_mode):
+    if _is_symlink_path(target) or not stat.S_ISREG(st.st_mode):
         raise YscbError(ErrorCode.ACCESS_DENIED, f"LogRotator refuses symlink or non-regular file: {target}")
     return st
 
 
-def _open_non_inheritable_fd(target: Path, flags: int, mode: int = 0o600) -> int:
-    """輸入前提：`target` 為目標路徑，`flags` 為 `os.open` 旗標，`mode` 預設 `0o600`。核心轉換與 I/O：開啟檔案（POSIX 搭配 `O_NOFOLLOW | O_NONBLOCK` 防 symlink 與 FIFO 阻塞），開啟後立即 `os.fstat` 二次確認為常規檔案、恢復阻塞模式並設為不可由子進程繼承（`set_inheritable(fd, False)`），失敗時確保關閉 fd。回傳保證與拋錯條件：回傳安全 fd `int`；非一般檔案或連結拋出 `YscbError(ErrorCode.ACCESS_DENIED, ...)`。"""
-    try:
-        fd = os.open(str(target), flags, mode)
-    except OSError as exc:
-        if not IS_WINDOWS and exc.errno in (errno.ELOOP, errno.ENXIO, errno.EOPNOTSUPP, errno.EMLINK):
-            raise YscbError(ErrorCode.ACCESS_DENIED, f"LogRotator refuses symlink or special file: {target}") from exc
-        raise
-    try:
-        f_st = os.fstat(fd)
-        if not stat.S_ISREG(f_st.st_mode):
-            raise YscbError(ErrorCode.ACCESS_DENIED, f"LogRotator requires regular file descriptor: {target}")
-        if not IS_WINDOWS and (flags & os.O_NONBLOCK):
-            # Why: POSIX 以 O_NONBLOCK 開啟是為避免誤觸命名管道 FIFO 永久掛死，確認為一般檔案後須立即恢復阻塞寫入並關閉子進程句柄繼承
-            os.set_blocking(fd, True)
-        os.set_inheritable(fd, False)
-    except BaseException:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        raise
-    return fd
-
-
-def _read_lf_lines_strict(target: Path, *, verify_ancestors: bool = True) -> list[str]:
-    """輸入前提：`target` 為待讀日誌檔 `Path`，`verify_ancestors` 控制是否檢查祖先鏈。核心轉換與 I/O：驗證常規檔案並以不可繼承 fd 分塊讀取全檔，以 UTF-8 `replace` 解碼、切分換行並剝除行尾 `\\r` 與最末空元素。回傳保證與拋錯條件：回傳不含換行符之 `list[str]`（檔案不存在回傳 `[]`）；遇符號連結拋出 `YscbError(ErrorCode.ACCESS_DENIED, ...)`。"""
-    if _obs_verify_regular_or_missing(target, verify_ancestors=verify_ancestors) is None:
+def _read_lf_lines_strict(target: Path, *, verify_parent: bool = True) -> list[str]:
+    """輸入前提：`target` 為待讀日誌檔 `Path`，`verify_parent` 控制是否檢查祖先鏈。核心轉換與 I/O：驗證常規檔案後讀取全檔，以 UTF-8 `replace` 解碼、切分換行並剝除行尾 `\\r` 與最末空元素。回傳保證與拋錯條件：回傳不含換行符之 `list[str]`（檔案不存在回傳 `[]`）；遇符號連結拋出 `YscbError(ErrorCode.ACCESS_DENIED, ...)`。"""
+    if _verify_log_target(target, verify_parent=verify_parent) is None:
         return []
-    read_flags = os.O_RDONLY | (os.O_BINARY if IS_WINDOWS else (os.O_NOFOLLOW | os.O_NONBLOCK))
     try:
-        fd = _open_non_inheritable_fd(target, read_flags)
+        with open(target, "rb") as fh:
+            raw_bytes = fh.read()
     except FileNotFoundError:
         return []
-    chunks: list[bytes] = []
-    try:
-        while True:
-            buf = os.read(fd, 65536)
-            if not buf:
-                break
-            chunks.append(buf)
-    finally:
-        os.close(fd)
-    if not chunks:
+    if not raw_bytes:
         return []
-    raw_text = b"".join(chunks).decode("utf-8", errors="replace")
+    raw_text = raw_bytes.decode("utf-8", errors="replace")
     parts = raw_text.split("\n")
     if parts and parts[-1] == "":
         parts.pop()
@@ -711,8 +634,8 @@ def _read_lf_lines_strict(target: Path, *, verify_ancestors: bool = True) -> lis
 
 
 def _replace_with_retry(src_path: Path, dst_path: Path) -> None:
-    """輸入前提：`src_path` 為已寫妥暫存檔，`dst_path` 為目標路徑。核心轉換與 I/O：確認目標非連結後執行原子 `os.replace`，針對 Windows 短暫句柄共享衝突（`PermissionError`）執行最多 5 次線性退避重試。回傳保證與拋錯條件：替換成功回傳 `None`；重試耗盡仍失敗時拋出最後一次 `PermissionError`。"""
-    _obs_verify_regular_or_missing(dst_path)
+    """輸入前提：`src_path` 為已寫妥暫存檔或來源檔，`dst_path` 為目標路徑。核心轉換與 I/O：確認目標非連結後執行原子 `os.replace`，針對 Windows 短暫句柄共享衝突（`PermissionError`）執行最多 5 次線性退避重試。回傳保證與拋錯條件：替換成功回傳 `None`；重試耗盡仍失敗時拋出最後一次 `PermissionError`。"""
+    _verify_log_target(dst_path, verify_parent=False)
     last_exc: Optional[OSError] = None
     for attempt in range(5):
         try:
@@ -727,19 +650,18 @@ def _replace_with_retry(src_path: Path, dst_path: Path) -> None:
 
 
 def _atomic_rewrite_lines(target_path: Path, lines: Sequence[str], *, seq_num: int) -> None:
-    """輸入前提：`target_path` 為目標日誌檔，`lines` 為待寫入行序列，`seq_num` 為輪替序號。核心轉換與 I/O：於同目錄以 `O_CREAT | O_EXCL` 建立帶隨機碼之私密暫存檔，寫入完整內容並 `os.fsync` 刷盤後透過 `_replace_with_retry` 原子覆寫目標，且於 `finally` 清理殘留暫存檔。回傳保證與拋錯條件：回傳 `None`；路徑違規或 I/O 失敗拋出 `YscbError` 或 `OSError`。"""
+    """輸入前提：`target_path` 為目標日誌檔，`lines` 為待寫入行序列，`seq_num` 為輪替序號。核心轉換與 I/O：於同目錄以 `O_CREAT | O_EXCL` 建立私密暫存檔，寫入完整內容並 `os.fsync` 刷盤後透過 `_replace_with_retry` 原子覆寫目標，且於 `finally` 清理殘留暫存檔。回傳保證與拋錯條件：回傳 `None`；路徑違規或 I/O 失敗拋出 `YscbError` 或 `OSError`。"""
     parent_dir = target_path.parent
-    _obs_verify_or_create_ancestors(parent_dir, create_missing=True)
-    _obs_verify_regular_or_missing(target_path)
+    _ensure_log_parent_dir(parent_dir, create_missing=True)
+    _verify_log_target(target_path, verify_parent=False)
     rand_hex = secrets.token_hex(6)
     tmp_name = f".{target_path.name}{_ROT_TMP_INFIX}{os.getpid()}_{seq_num}_{rand_hex}"
     tmp_path = parent_dir / tmp_name
     encoded = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
-    tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | (
-        os.O_BINARY if IS_WINDOWS else (os.O_NOFOLLOW | os.O_NONBLOCK)
-    )
-    fd = _open_non_inheritable_fd(tmp_path, tmp_flags, 0o600)
+    tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | (os.O_BINARY if IS_WINDOWS else 0)
+    fd = os.open(str(tmp_path), tmp_flags, 0o600)
     try:
+        os.set_inheritable(fd, False)
         _write_all_fd(fd, encoded)
         os.fsync(fd)
     finally:
@@ -762,7 +684,7 @@ def _cleanup_stale_rotation_temps(log_file: Path) -> None:
     """輸入前提：`log_file` 為日誌主檔 `Path`。核心轉換與 I/O：掃描同目錄下匹配 `.rot_tmp_` 前綴之孤兒暫存檔，略過當前 PID 擁有或修改時間未滿 60 秒之活躍暫存檔並靜默刪除陳舊殘檔。回傳保證與拋錯條件：回傳 `None`，任何權限或 I/O 異常均靜默忽略。"""
     parent_dir = log_file.parent
     try:
-        _obs_verify_or_create_ancestors(parent_dir, create_missing=False)
+        _ensure_log_parent_dir(parent_dir, create_missing=False)
     except (YscbError, OSError):
         return
     if not parent_dir.is_dir() or parent_dir.is_symlink():
@@ -799,98 +721,24 @@ def _cleanup_stale_rotation_temps(log_file: Path) -> None:
         pass
 
 
-def _file_needs_newline_repair(log_file: Path, *, verify_ancestors: bool = True) -> tuple[int, bool]:
-    """輸入前提：`log_file` 為日誌主檔 `Path`，`verify_ancestors` 控制是否檢查祖先鏈。核心轉換與 I/O：以唯讀不可繼承 fd 定位檔案末尾，檢查非空檔案最後一個位元組是否缺失 `\\n`（前次進程崩潰半寫入殘行）。回傳保證與拋錯條件：回傳 `(file_size_bytes, needs_leading_lf)` 二元組；檔案不存在回傳 `(0, False)`。"""
-    if _obs_verify_regular_or_missing(log_file, verify_ancestors=verify_ancestors) is None:
-        return (0, False)
-    read_flags = os.O_RDONLY | (os.O_BINARY if IS_WINDOWS else (os.O_NOFOLLOW | os.O_NONBLOCK))
-    try:
-        fd = _open_non_inheritable_fd(log_file, read_flags)
-    except FileNotFoundError:
+def _file_needs_newline_repair(log_file: Path, *, verify_parent: bool = True) -> tuple[int, bool]:
+    """輸入前提：`log_file` 為日誌主檔 `Path`，`verify_parent` 控制是否檢查祖先鏈。核心轉換與 I/O：驗證常規檔案後定位末尾，檢查非空檔案最後一個位元組是否缺失 `\\n`（前次進程崩潰半寫入殘行）。回傳保證與拋錯條件：回傳 `(file_size_bytes, needs_leading_lf)` 二元組；檔案不存在回傳 `(0, False)`。"""
+    if _verify_log_target(log_file, verify_parent=verify_parent) is None:
         return (0, False)
     try:
-        end_pos = os.lseek(fd, 0, os.SEEK_END)
-        if end_pos <= 0:
-            return (0, False)
-        os.lseek(fd, end_pos - 1, os.SEEK_SET)
-        tail_byte = os.read(fd, 1)
-        return (end_pos, tail_byte != b"\n")
-    finally:
-        os.close(fd)
-
-
-def _acquire_os_advisory_lock(fd: int, *, exclusive: bool) -> None:
-    """輸入前提：`fd` 為旁路鎖檔描述符，`exclusive` 指定排他鎖或共享鎖。核心轉換與 I/O：於 Windows 呼叫 `LockFileEx` 鎖定首個位元組，於 POSIX 呼叫 `fcntl.flock`（自動重試 `InterruptedError`）阻塞等待跨進程鎖。回傳保證與拋錯條件：取鎖成功回傳 `None`；系統呼叫失敗拋出 `OSError`。"""
-    if IS_WINDOWS:
-        handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
-        flags = _OBS_LOCKFILE_EXCLUSIVE_LOCK if exclusive else 0
-        ov = _ObsOverlapped()
-        if not _OBS_WIN_LOCK_EX(handle, flags, 0, 1, 0, ctypes.byref(ov)):
-            err_code = ctypes.get_last_error()
-            raise ctypes.WinError(err_code, f"LockFileEx failed with winerror={err_code}")
-        return
-    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-    while True:
-        try:
-            fcntl.flock(fd, mode)
-            return
-        except InterruptedError:
-            continue
-
-
-def _release_os_advisory_lock(fd: int) -> None:
-    """輸入前提：`fd` 為已取鎖之描述符。核心轉換與 I/O：於 Windows 呼叫 `UnlockFileEx`，於 POSIX 呼叫 `fcntl.flock(LOCK_UN)` 釋放跨進程鎖。回傳保證與拋錯條件：回傳 `None`，忽略釋放期間之 `OSError`。"""
-    if IS_WINDOWS:
-        handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
-        ov = _ObsOverlapped()
-        _OBS_WIN_UNLOCK_EX(handle, 0, 1, 0, ctypes.byref(ov))
-        return
-    try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
-
-
-@contextmanager
-def _cross_process_log_lock(
-    lock_path: Path, *, create: bool, exclusive: bool, verify_ancestors: bool = True
-) -> Iterator[None]:
-    """輸入前提：`lock_path` 為旁路 `.lock` 路徑，`create` 控制鎖檔不存在時是否建立，`exclusive` 控制排他／共享模式，`verify_ancestors` 控制是否重驗祖先目錄。核心轉換與 I/O：開啟不可繼承鎖檔 fd 並獲取跨進程諮詢鎖，保證於 `finally` 依序解鎖並關閉 fd。回傳保證與拋錯條件：上下文管理器產出 `None`；鎖檔遭替換為連結時拋出 `YscbError(ErrorCode.ACCESS_DENIED, ...)`。"""
-    if not create and not os.path.lexists(lock_path):
-        yield
-        return
-    _obs_verify_regular_or_missing(lock_path, verify_ancestors=verify_ancestors)
-    if create:
-        open_flags = os.O_RDWR | os.O_CREAT | (
-            os.O_BINARY if IS_WINDOWS else (os.O_NOFOLLOW | os.O_NONBLOCK)
-        )
-    else:
-        open_flags = os.O_RDONLY | (
-            os.O_BINARY if IS_WINDOWS else (os.O_NOFOLLOW | os.O_NONBLOCK)
-        )
-    try:
-        fd = _open_non_inheritable_fd(lock_path, open_flags, 0o600)
+        with open(log_file, "rb") as fh:
+            end_pos = fh.seek(0, os.SEEK_END)
+            if end_pos <= 0:
+                return (0, False)
+            fh.seek(end_pos - 1, os.SEEK_SET)
+            tail_byte = fh.read(1)
+            return (end_pos, tail_byte != b"\n")
     except FileNotFoundError:
-        if not create:
-            yield
-            return
-        raise
-    locked = False
-    try:
-        _acquire_os_advisory_lock(fd, exclusive=exclusive)
-        locked = True
-        yield
-    finally:
-        if locked:
-            _release_os_advisory_lock(fd)
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        return (0, False)
 
 
 class LogRotator:
-    """純標準庫跨進程安全滾動日誌記錄器，支援位元組與行數雙重上限輪替、崩潰殘行換行修復與不可繼承檔案描述符。Post-init Invariants：進程內操作受 `self._lock` (`RLock`) 保護，磁碟寫入與歷史讀取嚴守「先 `self._lock` 後 `_cross_process_log_lock`」鎖序；呼叫 `close()` 後拒絕一切後續寫入。"""
+    """純標準庫滾動日誌記錄器，支援位元組與行數雙重上限輪替、崩潰殘行換行修復與不可繼承檔案描述符。Post-init Invariants：進程內操作受 `self._lock` (`RLock`) 保護，以 `O_APPEND` 追加與 `.tmp -> os.replace` 重試完成輪替；呼叫 `close()` 後拒絕一切後續寫入。"""
 
     def __init__(
         self,
@@ -927,15 +775,10 @@ class LogRotator:
         base = self._log_path.path
         return base.parent / f"{base.name}.{index}"
 
-    def _lock_file_path(self) -> Path:
-        """輸入前提：無參數。核心轉換：組裝同目錄下之隱藏旁路鎖檔 `.<name>.lock` `Path`。回傳保證與拋錯條件：回傳 `Path`，不拋出例外。"""
-        base = self._log_path.path
-        return base.parent / f".{base.name}.lock"
-
     def _rotate_history_files_locked(self) -> None:
-        """輸入前提：呼叫端已同時持有 `self._lock` 與排他 `_cross_process_log_lock`，且已完成父目錄鏈驗證。核心轉換與 I/O：刪除編號超出 `_max_history_files` 之舊檔；若不保留歷史檔則原子清空主檔，否則由高至低依序將 `.{i}` 推移為 `.{i+1}` 並將主檔移為 `.1`。回傳保證與拋錯條件：回傳 `None`；遇非法連結或 I/O 失敗拋出 `YscbError` 或 `OSError`。"""
+        """輸入前提：呼叫端已持有 `self._lock` 且已完成父目錄驗證。核心轉換與 I/O：刪除編號超出 `_max_history_files` 之舊檔；若不保留歷史檔則原子清空主檔，否則由高至低依序將 `.{i}` 推移為 `.{i+1}` 並將主檔移為 `.1`（多進程並發搶先搬移導致 `FileNotFoundError` 或短暫 `PermissionError` 耗盡時優雅略過）。回傳保證與拋錯條件：回傳 `None`；遇非法連結拋出 `YscbError`。"""
         base = self._log_path.path
-        if _obs_verify_regular_or_missing(base, verify_ancestors=False) is None:
+        if _verify_log_target(base, verify_parent=False) is None:
             return
         parent_dir = base.parent
         hist_prefix = f"{base.name}."
@@ -953,17 +796,26 @@ class LogRotator:
             pass
         if self._max_history_files <= 0:
             self._rot_seq += 1
-            _atomic_rewrite_lines(base, (), seq_num=self._rot_seq)
+            try:
+                _atomic_rewrite_lines(base, (), seq_num=self._rot_seq)
+            except PermissionError:
+                pass
             return
         for idx in range(self._max_history_files - 1, 0, -1):
             src_h = self._history_path(idx)
-            if _obs_verify_regular_or_missing(src_h, verify_ancestors=False) is not None:
-                _replace_with_retry(src_h, self._history_path(idx + 1))
-        _replace_with_retry(base, self._history_path(1))
+            if _verify_log_target(src_h, verify_parent=False) is not None:
+                try:
+                    _replace_with_retry(src_h, self._history_path(idx + 1))
+                except (FileNotFoundError, PermissionError):
+                    continue
+        try:
+            _replace_with_retry(base, self._history_path(1))
+        except (FileNotFoundError, PermissionError):
+            pass
 
     def _compact_tail_lines_locked(self, target_keep: int, *, jsonl_mode: bool) -> None:
-        """輸入前提：呼叫端已持有雙重排他鎖且已驗證父目錄鏈，`target_keep` 為目標保留行數，`jsonl_mode` 指定是否過濾損毀 JSON 行。核心轉換與 I/O：讀取現有行（JSONL 模式自動剔除無法通過 `strict_parse_json_object` 之殘行），截取末尾 `target_keep` 行並按 `_max_bytes` 進一步裁剪（保底至少 1 行）後原子重寫主檔。回傳保證與拋錯條件：回傳 `None`。"""
-        raw_lines = _read_lf_lines_strict(self._log_path.path, verify_ancestors=False)
+        """輸入前提：呼叫端已持有 `self._lock` 且已驗證父目錄，`target_keep` 為目標保留行數，`jsonl_mode` 指定是否過濾損毀 JSON 行。核心轉換與 I/O：讀取現有行（JSONL 模式自動剔除無法通過 `strict_parse_json_object` 之殘行），截取末尾 `target_keep` 行並按 `_max_bytes` 進一步裁剪（保底至少 1 行）後原子重寫主檔。回傳保證與拋錯條件：回傳 `None`。"""
+        raw_lines = _read_lf_lines_strict(self._log_path.path, verify_parent=False)
         if jsonl_mode:
             valid_lines: list[str] = []
             for ln in raw_lines:
@@ -995,49 +847,45 @@ class LogRotator:
         _atomic_rewrite_lines(self._log_path.path, kept, seq_num=self._rot_seq)
 
     def _append_internal(self, clean_line: str, *, jsonl_mode: bool) -> None:
-        """輸入前提：`clean_line` 為不含內嵌換行符之單行純 `str`，`jsonl_mode` 標示格式模式。核心轉換、鎖與 I/O：依序取得 `self._lock` 與排他跨進程鎖，確保祖先目錄安全、檢查前次崩潰缺換行修復、按位元組／行數上限觸發歷史輪替或事後就地尾端壓縮，並以 `O_APPEND` 不可繼承 fd 寫入完整行。回傳保證與拋錯條件：回傳 `None`；已關閉時拋出 `YscbError(ErrorCode.TEARDOWN_ERROR, ...)`，路徑違規拋出 `ACCESS_DENIED`。"""
+        """輸入前提：`clean_line` 為不含內嵌換行符之單行純 `str`，`jsonl_mode` 標示格式模式。核心轉換、鎖與 I/O：取得進程內 `self._lock`，確保父目錄非符號連結、檢查前次崩潰缺換行修復、按位元組／行數上限觸發歷史輪替或事後就地尾端壓縮，並以 `O_APPEND` 不可繼承 fd 寫入完整行。回傳保證與拋錯條件：回傳 `None`；已關閉時拋出 `YscbError(ErrorCode.TEARDOWN_ERROR, ...)`，路徑違規拋出 `ACCESS_DENIED`。"""
         encoded_line = f"{clean_line}\n".encode("utf-8")
         with self._lock:
             if self._closed:
                 raise YscbError(ErrorCode.TEARDOWN_ERROR, "LogRotator is already closed.")
             target = self._log_path.path
-            _obs_verify_or_create_ancestors(target.parent, create_missing=True)
-            with _cross_process_log_lock(
-                self._lock_file_path(), create=True, exclusive=True, verify_ancestors=False
-            ):
-                in_place_keep: Optional[int] = self._keep_lines
-                if in_place_keep is None and self._max_lines is not None and self._max_history_files == 0:
-                    in_place_keep = self._max_lines
+            _ensure_log_parent_dir(target.parent, create_missing=True)
+            in_place_keep: Optional[int] = self._keep_lines
+            if in_place_keep is None and self._max_lines is not None and self._max_history_files == 0:
+                in_place_keep = self._max_lines
 
-                cur_size, needs_nl = _file_needs_newline_repair(target, verify_ancestors=False)
-                if in_place_keep is None and cur_size > 0:
-                    exceeds_bytes = (cur_size + (1 if needs_nl else 0) + len(encoded_line)) > self._max_bytes
-                    exceeds_lines = (
-                        self._max_lines is not None
-                        and len(_read_lf_lines_strict(target, verify_ancestors=False)) >= self._max_lines
-                    )
-                    if exceeds_bytes or exceeds_lines:
-                        self._rotate_history_files_locked()
-                        cur_size, needs_nl = (0, False)
-
-                _obs_verify_regular_or_missing(target, verify_ancestors=False)
-                write_bytes = (b"\n" + encoded_line) if needs_nl else encoded_line
-                append_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | (
-                    os.O_BINARY if IS_WINDOWS else (os.O_NOFOLLOW | os.O_NONBLOCK)
+            cur_size, needs_nl = _file_needs_newline_repair(target, verify_parent=False)
+            if in_place_keep is None and cur_size > 0:
+                exceeds_bytes = (cur_size + (1 if needs_nl else 0) + len(encoded_line)) > self._max_bytes
+                exceeds_lines = (
+                    self._max_lines is not None
+                    and len(_read_lf_lines_strict(target, verify_parent=False)) >= self._max_lines
                 )
-                fd = _open_non_inheritable_fd(target, append_flags, 0o600)
-                try:
-                    _write_all_fd(fd, write_bytes)
-                    new_size = os.fstat(fd).st_size
-                finally:
-                    os.close(fd)
+                if exceeds_bytes or exceeds_lines:
+                    self._rotate_history_files_locked()
+                    cur_size, needs_nl = (0, False)
 
-                if in_place_keep is not None:
-                    need_compact = new_size > self._max_bytes
-                    if not need_compact and self._max_lines is not None:
-                        need_compact = len(_read_lf_lines_strict(target, verify_ancestors=False)) > self._max_lines
-                    if need_compact:
-                        self._compact_tail_lines_locked(in_place_keep, jsonl_mode=jsonl_mode)
+            _verify_log_target(target, verify_parent=False)
+            write_bytes = (b"\n" + encoded_line) if needs_nl else encoded_line
+            append_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | (os.O_BINARY if IS_WINDOWS else 0)
+            fd = os.open(str(target), append_flags, 0o600)
+            try:
+                os.set_inheritable(fd, False)
+                _write_all_fd(fd, write_bytes)
+                new_size = os.fstat(fd).st_size
+            finally:
+                os.close(fd)
+
+            if in_place_keep is not None:
+                need_compact = new_size > self._max_bytes
+                if not need_compact and self._max_lines is not None:
+                    need_compact = len(_read_lf_lines_strict(target, verify_parent=False)) > self._max_lines
+                if need_compact:
+                    self._compact_tail_lines_locked(in_place_keep, jsonl_mode=jsonl_mode)
 
     def append_line(self, line: str) -> None:
         """輸入前提：`line` 為單行純 `str`（允許尾隨單一 `\\r\\n` 或 `\\n`，但嚴禁字串中間內嵌 `\\r` 或 `\\n` 防日誌偽造注入）。核心轉換：剝除單一尾隨換行並驗證無內嵌換行後委派 `_append_internal`。回傳保證與拋錯條件：回傳 `None`；非純 `str` 或含內嵌換行時拋出 `ValueError`。"""
@@ -1056,16 +904,15 @@ class LogRotator:
         self._append_internal(serialized, jsonl_mode=True)
 
     def _collect_chronological_lines_locked(self) -> list[str]:
-        """輸入前提：呼叫端已持有進程內 `self._lock`。核心轉換與 I/O：取得共享跨進程鎖（鎖檔不存在時不建立），按時間由舊至新依序合併歷史檔 `.N`..`.1` 與當前主檔之所有行。回傳保證與拋錯條件：回傳按時間正序排列之 `list[str]`。"""
-        with _cross_process_log_lock(self._lock_file_path(), create=False, exclusive=False):
-            if self._keep_lines is None and self._max_history_files > 0:
-                merged: list[str] = []
-                for idx in range(self._max_history_files, 0, -1):
-                    hist_p = self._history_path(idx)
-                    merged.extend(_read_lf_lines_strict(hist_p))
-                merged.extend(_read_lf_lines_strict(self._log_path.path))
-                return merged
-            return _read_lf_lines_strict(self._log_path.path)
+        """輸入前提：呼叫端已持有進程內 `self._lock`。核心轉換與 I/O：按時間由舊至新依序合併歷史檔 `.N`..`.1` 與當前主檔之所有行。回傳保證與拋錯條件：回傳按時間正序排列之 `list[str]`。"""
+        if self._keep_lines is None and self._max_history_files > 0:
+            merged: list[str] = []
+            for idx in range(self._max_history_files, 0, -1):
+                hist_p = self._history_path(idx)
+                merged.extend(_read_lf_lines_strict(hist_p))
+            merged.extend(_read_lf_lines_strict(self._log_path.path))
+            return merged
+        return _read_lf_lines_strict(self._log_path.path)
 
     def read_tail_lines(self, limit: int = 100) -> tuple[str, ...]:
         """輸入前提：`limit` 為非負 int64 純 `int`（預設 `100`）。核心轉換：於鎖保護下合併讀取歷史與主檔行並截取最後 `limit` 筆。回傳保證與拋錯條件：回傳不可變 `tuple[str, ...]`；`limit` 非法時拋出 `ValueError`。"""

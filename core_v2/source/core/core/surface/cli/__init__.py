@@ -21,6 +21,7 @@ from core.surface.cli.caller_mode import (
 from core.surface.cli.entrypoint import (
     CLI_DEFAULT_PROVIDER_URL,
     CLI_DEFAULT_SELF_UPDATE_URL,
+    CliDispatcherPort,
     CliKernelFactoryFn,
     CliKernelSession,
     main,
@@ -55,6 +56,7 @@ __all__: tuple[str, ...] = (
     "CallerMode",
     "CliArgSpec",
     "CliCommandNode",
+    "CliDispatcherPort",
     "CliInputStream",
     "CliKernelFactoryFn",
     "CliKernelSession",
