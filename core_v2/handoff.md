@@ -3,7 +3,7 @@
 > **最後更新**：`2026-12-13`
 > **當前狀態**：**Wave 1.1 + Wave 1.2 全內核 6 大功能域 + 下游對接前置修復（`2026_12_12_1015`）+ 精簡骨架瘦身與 `Honest-but-Buggy` 威脅模型收斂重構（`2026_12_12_1032_core_v2_skeleton_slimming_umbrella` 全 4 刀完成）+ `core_v2/yscb.py` + 18 份正式活規格已全數落地，正式就緒推進 Wave 1.3 (`dev 2.0`) / Wave 2 / Wave 3**
 > **關聯總路線圖**：[ROADMAP.md](./ROADMAP.md)
-> **關聯計畫**：[2026_12_12_1032_core_v2_skeleton_slimming_umbrella](../plans/2026_12_12_1032_core_v2_skeleton_slimming_umbrella/umbrella_overview.md)（承接 [2026_12_12_1015](../plans/2026_12_12_1015_core_v2_downstream_readiness_fixes/P07_walkthrough.md) 等歷史計畫）
+> **關聯計畫**：[2026_12_12_1032_core_v2_skeleton_slimming_umbrella](../plans/archived/2026/12/2026_12_12_1032_core_v2_skeleton_slimming_umbrella/umbrella_overview.md)（承接 [2026_12_12_1015](../plans/archived/2026/12/2026_12_12_1015_core_v2_downstream_readiness_fixes/P07_walkthrough.md) 等歷史計畫）
 > **封存歷史基線 Tag**：`archive/core-v2-hardened`（`572ecb92`，瘦身前完整加固版）、`archive/core-v2-maximalist`（`9847b1a`）
 
 ---
