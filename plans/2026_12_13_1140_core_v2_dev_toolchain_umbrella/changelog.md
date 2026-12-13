@@ -16,6 +16,8 @@
 
 | 日期時間 | 類型 | 模型 | 摘要 |
 | :--- | :---: | :--- | :--- |
+| 2026-12-13 13:28 | `PHASE` | Unknown | 完成 sub_02_dev_check_v2 結案與里程碑 2（統一無特例 dev check 2.0、DevConfig 宣告式覆寫與 dev build 預檢連動） |
+| 2026-12-13 12:50 | `PHASE` | Unknown | 啟動 sub_02_dev_check_v2 並鎖定 P00 統一無特例通用靜態憲法規則引擎與 config://dev 宣告式覆寫設計 |
 | 2026-12-13 12:33 | `PHASE` | Unknown | 完成 sub_01 結案與里程碑 1（閉環 TODO-35） |
 | 2026-12-13 11:50 | `PHASE` | Unknown | 啟動 sub_01_core_bridge_and_dev_build_create 並鎖定 P00 統一無特例架構與 CoreConfig 可覆寫預設值 |
 | 2026-12-13 11:40 | `PHASE` | Unknown | 開立 Incremental Umbrella 主計畫目錄，建立 `umbrella_overview.md` 與本變更日誌（含漸進專門測試與後續移植策略） |

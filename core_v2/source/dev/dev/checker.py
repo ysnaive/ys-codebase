@@ -1,0 +1,635 @@
+"""Dev 2.0 統一無特例靜態憲法檢查引擎（純 ScopedVfs + 純 SDK 門面）。
+
+職責邊界：集中管理 KNOWN_RULE_IDS、config://dev 宣告式規則覆寫校驗、Manifest v2 結構驗證、
+A~D 類靜態掃描與 E 類 core.compile_contracts 契約驗證；引擎內零模組名硬編碼特判。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import PurePosixPath
+import re
+from typing import Final, Mapping, Optional
+
+from core.surface.sdk import ErrorCode, TaskContext, YscbError
+from core.surface.sdk.advanced import ModuleId, SemVer4, VersionConstraint
+
+from .ast_rules import CheckFinding, SourceAuditContext, audit_python_source, check_file_syntax
+from .discovery import discover_source_modules, is_excluded_rel_path, match_posix_glob, parse_ignore_patterns
+from .models import (
+    CORE_COMPILE_CONTRACTS_REF,
+    CheckConfig,
+    CheckIssue,
+    CheckModuleInput,
+    CheckModuleOutput,
+    CheckSeverity,
+    CompileContractsRequest,
+    DevConfig,
+    ModuleCheckReport,
+)
+
+KNOWN_RULE_IDS: Final[frozenset[str]] = frozenset(
+    {
+        "MANIFEST_INVALID",
+        "LEGACY_HOOK_FILE",
+        "STALE_CONTRACT_ARTIFACT",
+        "FORBIDDEN_CORE_IMPORT",
+        "INVALID_YSCB_SDK_IMPORT",
+        "CROSS_MODULE_SOURCE_IMPORT",
+        "UNDECLARED_THIRD_PARTY_IMPORT",
+        "FORBIDDEN_PICKLE_IMPORT",
+        "SYNTAX_ERROR",
+        "SYMTABLE_UNDEFINED",
+        "SYMTABLE_UNUSED_LOCAL",
+        "UNUSED_OR_DUPLICATE_IMPORT",
+        "DUPLICATE_DEF",
+        "MUTABLE_DEFAULT_ARG",
+        "FORBIDDEN_ANY",
+        "FORBIDDEN_TYPE_IGNORE",
+        "FORBIDDEN_ASSERT",
+        "FORBIDDEN_PRINT",
+        "FORBIDDEN_PROCESS_CACHE",
+        "FORBIDDEN_DYNAMIC_REFLECTION",
+        "FORBIDDEN_IMPLICIT_CWD",
+        "FORBIDDEN_SYS_PATH_MUTATION",
+        "FORBIDDEN_OS_ENVIRON",
+        "FORBIDDEN_RAW_OPEN",
+        "FORBIDDEN_OS_PATH",
+        "FORBIDDEN_HOST_PATHLIB",
+        "FORBIDDEN_SUBPROCESS",
+        "FORBIDDEN_THREADING_LOCK",
+        "CONTRACT_COMPILE_FAILED",
+    }
+)
+
+_RESERVED_NON_MODULE_IDS: Final[frozenset[str]] = frozenset({"locks", "wheels", "daemon", "logs", "project"})
+_MANIFEST_ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema_version",
+        "id",
+        "version",
+        "description",
+        "entry",
+        "dependencies",
+        "optional",
+        "pip_dependencies",
+        "venv_group",
+        "eager_warmup",
+        "onboarding",
+        "release",
+    }
+)
+_OPTIONAL_ALLOWED_KEYS: Final[frozenset[str]] = frozenset({"version", "hint"})
+_RELEASE_ALLOWED_KEYS: Final[frozenset[str]] = frozenset({"type", "release_type", "urgency", "summary"})
+_RELEASE_VALID_URGENCIES: Final[frozenset[str]] = frozenset({"optional", "recommended", "critical"})
+_VENV_GROUP_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")
+_PEP503_SEP_RE: Final[re.Pattern[str]] = re.compile(r"[-_.]+")
+_PEP503_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
+_PEP440_OP_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"^(===|~=|==|!=|<=|>=|<|>)\s+")
+_PEP440_CLAUSE_RE: Final[re.Pattern[str]] = re.compile(r"^(?:===|~=|==|!=|<=|>=|<|>)[0-9A-Za-z][0-9A-Za-z.*+!_-]*$")
+_ARCHIVE_SPEC_SUFFIXES: Final[tuple[str, ...]] = (".whl", ".zip", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")
+_STALE_CONTRACT_PATHS: Final[frozenset[str]] = frozenset(
+    {"tasks.index.json", "config.schema.json", "contributes/_schema.json"}
+)
+_VALID_SEVERITIES: Final[frozenset[str]] = frozenset(item.value for item in CheckSeverity)
+_BUILTIN_SCAN_EXCLUDES: Final[tuple[str, ...]] = (
+    "__pycache__",
+    "*.pyc",
+    "*.pyo",
+    ".git",
+    ".pytest_cache",
+    "*.egg-info",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _ValidatedCheckPolicy:
+    overrides: Mapping[str, Mapping[str, tuple[str, ...]]]
+    severities: Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedManifestInfo:
+    module_id: str
+    declared_dep_pkgs: frozenset[str]
+    is_tier0: bool
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
+def validate_check_config(cfg: CheckConfig) -> tuple[Mapping[str, Mapping[str, tuple[str, ...]]], Mapping[str, str]]:
+    """驗證 config://dev check 宣告式組態；非法模組 ID、未知規則、非法嚴重度或越界樣式拋 CONFIG_INVALID。"""
+    clean_overrides: dict[str, dict[str, tuple[str, ...]]] = {}
+    for raw_mod, rules_map in cfg.rule_overrides.items():
+        try:
+            mid = ModuleId(raw_mod)
+        except ValueError as exc:
+            raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid module ID in dev.check.rule_overrides: {raw_mod!r}") from exc
+        if mid.value in _RESERVED_NON_MODULE_IDS:
+            raise YscbError(ErrorCode.CONFIG_INVALID, f"Reserved identifier not allowed in dev.check.rule_overrides: {raw_mod!r}")
+        mod_rules: dict[str, tuple[str, ...]] = {}
+        for rule_id, patterns in rules_map.items():
+            if rule_id not in KNOWN_RULE_IDS:
+                raise YscbError(ErrorCode.CONFIG_INVALID, f"Unknown rule ID in dev.check.rule_overrides[{mid.value!r}]: {rule_id!r}")
+            clean_pats: list[str] = []
+            for pat in patterns:
+                stripped = pat.strip()
+                if not stripped or "\\" in stripped or ".." in PurePosixPath(stripped).parts or _has_control_chars(stripped):
+                    raise YscbError(
+                        ErrorCode.CONFIG_INVALID,
+                        f"Invalid glob pattern in dev.check.rule_overrides[{mid.value!r}][{rule_id!r}]: {pat!r}",
+                    )
+                clean_pats.append(stripped)
+            mod_rules[rule_id] = tuple(clean_pats)
+        clean_overrides[mid.value] = mod_rules
+
+    clean_severities: dict[str, str] = {}
+    for rule_id, raw_sev in cfg.rule_severities.items():
+        if rule_id not in KNOWN_RULE_IDS:
+            raise YscbError(ErrorCode.CONFIG_INVALID, f"Unknown rule ID in dev.check.rule_severities: {rule_id!r}")
+        norm_sev = raw_sev.strip().upper()
+        if norm_sev not in _VALID_SEVERITIES:
+            raise YscbError(
+                ErrorCode.CONFIG_INVALID,
+                f"Invalid severity for rule {rule_id!r}: {raw_sev!r} (expected FAIL, WARN, or OFF)",
+            )
+        clean_severities[rule_id] = norm_sev
+    return (clean_overrides, clean_severities)
+
+
+def _normalize_pep503_token(raw_token: str) -> Optional[str]:
+    if _has_control_chars(raw_token):
+        return None
+    cleaned = raw_token.strip()
+    if not cleaned:
+        return None
+    collapsed = _PEP503_SEP_RE.sub("-", cleaned).lower()
+    if _PEP503_NAME_RE.fullmatch(collapsed) is None:
+        return None
+    return collapsed
+
+
+def _normalize_pip_key(raw_key: object) -> Optional[str]:
+    if type(raw_key) is not str or _has_control_chars(raw_key):
+        return None
+    clean_pkg = raw_key.strip()
+    if not clean_pkg:
+        return None
+    if "[" not in clean_pkg and "]" not in clean_pkg:
+        return _normalize_pep503_token(clean_pkg)
+    if not clean_pkg.endswith("]") or clean_pkg.count("[") != 1 or clean_pkg.count("]") != 1:
+        return None
+    base_part, extras_part = clean_pkg[:-1].split("[", 1)
+    canon_base = _normalize_pep503_token(base_part)
+    if canon_base is None:
+        return None
+    raw_extras = [item.strip() for item in extras_part.split(",")]
+    if not raw_extras or any(not item for item in raw_extras):
+        return None
+    norm_extras: list[str] = []
+    seen_extras: set[str] = set()
+    for extra_item in raw_extras:
+        canon_extra = _normalize_pep503_token(extra_item)
+        if canon_extra is None or canon_extra in seen_extras:
+            return None
+        seen_extras.add(canon_extra)
+        norm_extras.append(canon_extra)
+    norm_extras.sort()
+    return f"{canon_base}[{','.join(norm_extras)}]"
+
+
+def _is_valid_pip_spec(raw_spec: object) -> bool:
+    if type(raw_spec) is not str or _has_control_chars(raw_spec):
+        return False
+    clean_spec = raw_spec.strip()
+    if clean_spec.startswith("-"):
+        return False
+    if not clean_spec or clean_spec == "*":
+        return True
+    parts = [seg.strip() for seg in clean_spec.split(",")]
+    if not parts or any(not seg for seg in parts):
+        return False
+    for seg in parts:
+        if seg.lower().endswith(_ARCHIVE_SPEC_SUFFIXES):
+            return False
+        compact = _PEP440_OP_SPACE_RE.sub(r"\1", seg)
+        if compact in ("*", "==*"):
+            continue
+        if _PEP440_CLAUSE_RE.fullmatch(compact) is None:
+            return False
+    return True
+
+
+def _validate_dep_id(raw_key: object, label: str, findings: list[CheckFinding]) -> Optional[str]:
+    if type(raw_key) is not str or not raw_key.strip():
+        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"{label} key must be a non-empty string.", 0))
+        return None
+    try:
+        mid = ModuleId(raw_key)
+    except ValueError as exc:
+        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"Invalid {label} module ID {raw_key!r}: {exc}", 0))
+        return None
+    if mid.value in _RESERVED_NON_MODULE_IDS:
+        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"{label} cannot use reserved ID {mid.value!r}.", 0))
+        return None
+    return mid.value
+
+
+def _validate_manifest_v2(ctx: TaskContext, mod_id: str, src_root: str) -> tuple[Optional[_ParsedManifestInfo], list[CheckFinding]]:
+    """以純 SDK 原語驗證 manifest.json v2 12 鍵閉集與所有欄位合法性。"""
+    findings: list[CheckFinding] = []
+    manifest_uri = f"{src_root}/manifest.json"
+    if not ctx.vfs.exists(manifest_uri) or ctx.vfs.stat(manifest_uri).is_dir:
+        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "Missing manifest.json file.", 0))
+        return (None, findings)
+    try:
+        raw_obj = json.loads(ctx.vfs.read_text(manifest_uri))
+    except (ValueError, YscbError) as exc:
+        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"Invalid manifest.json UTF-8 JSON: {exc}", 0))
+        return (None, findings)
+    if not isinstance(raw_obj, dict):
+        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "manifest.json root must be a JSON object.", 0))
+        return (None, findings)
+
+    unknown_keys = sorted(k for k in raw_obj if k not in _MANIFEST_ALLOWED_KEYS)
+    if unknown_keys:
+        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"Unknown manifest.json keys: {', '.join(unknown_keys)}.", 0))
+    raw_sv = raw_obj.get("schema_version", 2)
+    if type(raw_sv) is not int or raw_sv != 2:
+        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "manifest.json 'schema_version' must be integer 2.", 0))
+
+    raw_id = raw_obj.get("id")
+    if type(raw_id) is not str or not raw_id.strip():
+        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "manifest.json 'id' must be a non-empty string.", 0))
+    else:
+        try:
+            parsed_id = ModuleId(raw_id)
+            if parsed_id.value in _RESERVED_NON_MODULE_IDS:
+                findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"manifest.json 'id' uses reserved identifier {parsed_id.value!r}.", 0))
+            elif parsed_id.value != mod_id:
+                findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"manifest.json 'id' ({parsed_id.value!r}) must match directory name {mod_id!r}.", 0))
+        except ValueError as exc:
+            findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"Invalid manifest.json 'id': {exc}", 0))
+
+    raw_ver = raw_obj.get("version")
+    if type(raw_ver) is not str or not raw_ver.strip():
+        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "manifest.json 'version' must be a non-empty SemVer4 string.", 0))
+    else:
+        try:
+            SemVer4.parse(raw_ver)
+        except ValueError as exc:
+            findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"Invalid manifest.json 'version' {raw_ver!r}: {exc}", 0))
+
+    raw_desc = raw_obj.get("description")
+    if type(raw_desc) is not str or not raw_desc.strip() or _has_control_chars(raw_desc):
+        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "manifest.json 'description' must be a non-empty clean string.", 0))
+
+    raw_entry = raw_obj.get("entry", "module_entry.py")
+    if type(raw_entry) is not str or not raw_entry.strip() or "\\" in raw_entry or raw_entry.startswith("/") or raw_entry.endswith("/") or _has_control_chars(raw_entry):
+        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"manifest.json 'entry' must be a normalized POSIX relative path, got {raw_entry!r}.", 0))
+    else:
+        segs = raw_entry.split("/")
+        if any(not s or s in {".", ".."} for s in segs):
+            findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"manifest.json 'entry' contains illegal path segment: {raw_entry!r}.", 0))
+        else:
+            entry_uri = f"{src_root}/{raw_entry}"
+            try:
+                entry_exists = ctx.vfs.exists(entry_uri) and not ctx.vfs.stat(entry_uri).is_dir
+            except (ValueError, YscbError) as exc:
+                findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"manifest.json 'entry' path is invalid ({raw_entry!r}): {exc}", 0))
+                entry_exists = True
+            if not entry_exists:
+                findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"manifest.json 'entry' target does not exist: {raw_entry!r}.", 0))
+
+    declared_dep_pkgs: set[str] = set()
+    raw_deps = raw_obj.get("dependencies", {})
+    if not isinstance(raw_deps, dict):
+        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "manifest.json 'dependencies' must be an object.", 0))
+    else:
+        for dk, dv in raw_deps.items():
+            valid_k = _validate_dep_id(dk, "dependencies", findings)
+            if valid_k is not None:
+                declared_dep_pkgs.add(valid_k.replace("-", "_"))
+            if type(dv) is not str:
+                findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"dependencies[{dk!r}] constraint must be a string.", 0))
+            else:
+                try:
+                    VersionConstraint.parse(dv)
+                except ValueError as exc:
+                    findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"Invalid dependencies[{dk!r}] constraint {dv!r}: {exc}", 0))
+
+    raw_opt = raw_obj.get("optional", {})
+    if not isinstance(raw_opt, dict):
+        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "manifest.json 'optional' must be an object.", 0))
+    else:
+        for ok_key, ok_val in raw_opt.items():
+            valid_ok = _validate_dep_id(ok_key, "optional", findings)
+            if valid_ok is not None:
+                declared_dep_pkgs.add(valid_ok.replace("-", "_"))
+            if isinstance(ok_val, dict):
+                bad_ok_keys = sorted(k for k in ok_val if k not in _OPTIONAL_ALLOWED_KEYS)
+                if bad_ok_keys or type(ok_val.get("version")) is not str:
+                    findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"Invalid optional[{ok_key!r}] object structure.", 0))
+                else:
+                    try:
+                        VersionConstraint.parse(ok_val["version"])
+                    except ValueError as exc:
+                        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"Invalid optional[{ok_key!r}].version: {exc}", 0))
+                    if "hint" in ok_val and (type(ok_val["hint"]) is not str or _has_control_chars(ok_val["hint"])):
+                        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"Invalid optional[{ok_key!r}].hint.", 0))
+            else:
+                findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"optional[{ok_key!r}] must be an object with 'version' and optional 'hint'.", 0))
+
+    is_tier0 = True
+    raw_pip = raw_obj.get("pip_dependencies", {})
+    if not isinstance(raw_pip, dict):
+        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "manifest.json 'pip_dependencies' must be an object.", 0))
+    else:
+        is_tier0 = len(raw_pip) == 0
+        seen_pip_keys: set[str] = set()
+        for pk, pv in raw_pip.items():
+            canon_pk = _normalize_pip_key(pk)
+            if canon_pk is None:
+                findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"Invalid PEP 503/508 package key in pip_dependencies: {pk!r}.", 0))
+            elif canon_pk in seen_pip_keys:
+                findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"Duplicate normalized pip_dependencies key: {pk!r}.", 0))
+            else:
+                seen_pip_keys.add(canon_pk)
+            if not _is_valid_pip_spec(pv):
+                findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"Invalid PEP 440 specifier in pip_dependencies[{pk!r}]: {pv!r}.", 0))
+
+    raw_vg = raw_obj.get("venv_group")
+    if raw_vg is not None:
+        if (
+            type(raw_vg) is not str
+            or _has_control_chars(raw_vg)
+            or _VENV_GROUP_RE.fullmatch(raw_vg.strip()) is None
+            or raw_vg.strip().lower().startswith("mod_")
+        ):
+            findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"Invalid manifest.json 'venv_group': {raw_vg!r}.", 0))
+    if "eager_warmup" in raw_obj and type(raw_obj["eager_warmup"]) is not bool:
+        findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "manifest.json 'eager_warmup' must be a boolean.", 0))
+    if "onboarding" in raw_obj:
+        raw_ob = raw_obj["onboarding"]
+        if not isinstance(raw_ob, list) or any(type(item) is not str or not item.strip() or _has_control_chars(item) for item in raw_ob):
+            findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "manifest.json 'onboarding' must be a list of non-empty strings.", 0))
+    if "release" in raw_obj and raw_obj["release"] is not None:
+        raw_rel = raw_obj["release"]
+        if not isinstance(raw_rel, dict) or any(k not in _RELEASE_ALLOWED_KEYS for k in raw_rel):
+            findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "manifest.json 'release' must be an object with allowed fields.", 0))
+        else:
+            has_type = "type" in raw_rel
+            has_rel_type = "release_type" in raw_rel
+            if has_type and has_rel_type:
+                findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "manifest.json 'release' must not specify both 'type' and 'release_type'.", 0))
+            raw_t = raw_rel["type"] if has_type else raw_rel.get("release_type", "patch")
+            if type(raw_t) is not str or not raw_t.strip() or _has_control_chars(raw_t):
+                findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "Invalid manifest.json 'release' type.", 0))
+            raw_u = raw_rel.get("urgency", "recommended")
+            if type(raw_u) is not str or raw_u.strip().lower() not in _RELEASE_VALID_URGENCIES:
+                findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"Unsupported manifest.json 'release.urgency': {raw_u!r}.", 0))
+            raw_sum = raw_rel.get("summary", "")
+            if type(raw_sum) is not str or _has_control_chars(raw_sum):
+                findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "Invalid manifest.json 'release.summary'.", 0))
+
+    if findings:
+        return (None, findings)
+    return (_ParsedManifestInfo(module_id=mod_id, declared_dep_pkgs=frozenset(declared_dep_pkgs), is_tier0=is_tier0), findings)
+
+
+def _collect_own_top_names(ctx: TaskContext, src_root: str) -> frozenset[str]:
+    names: set[str] = set()
+    for entry_uri in ctx.vfs.iter_entries(src_root, recursive=False):
+        st = ctx.vfs.stat(entry_uri)
+        if not st.exists:
+            continue
+        item_name = entry_uri.name
+        if not item_name or item_name.startswith(".") or item_name == "__pycache__":
+            continue
+        if st.is_dir:
+            names.add(item_name)
+        elif item_name.endswith(".py"):
+            names.add(item_name[:-3])
+    return frozenset(names)
+
+
+def _is_overridden(policy: _ValidatedCheckPolicy, mod_id: str, rule_id: str, file_path: str) -> bool:
+    patterns = policy.overrides.get(mod_id, {}).get(rule_id, ())
+    if not patterns:
+        return False
+    if not file_path:
+        return any(pat in {"*", "**"} for pat in patterns)
+    return any(match_posix_glob(file_path, pat) for pat in patterns)
+
+
+def _emit_finding(
+    finding: CheckFinding,
+    *,
+    mod_id: str,
+    file_path: str,
+    policy: _ValidatedCheckPolicy,
+    issues: list[CheckIssue],
+) -> None:
+    sev = policy.severities.get(finding.rule_id, CheckSeverity.FAIL.value)
+    if sev == CheckSeverity.OFF.value:
+        return
+    if _is_overridden(policy, mod_id, finding.rule_id, file_path):
+        return
+    issues.append(
+        CheckIssue(
+            rule_id=finding.rule_id,
+            category=finding.category,
+            severity=sev,
+            message=finding.message,
+            file_path=file_path,
+            line=finding.line,
+        )
+    )
+
+
+def _load_validated_policy(ctx: TaskContext, check_config: Optional[CheckConfig]) -> _ValidatedCheckPolicy:
+    effective_cfg = check_config if check_config is not None else ctx.load_config(DevConfig).check
+    overrides, severities = validate_check_config(effective_cfg)
+    return _ValidatedCheckPolicy(overrides=overrides, severities=severities)
+
+
+def check_single_module(
+    ctx: TaskContext,
+    mod_id: str,
+    *,
+    static_only: bool = False,
+    strict: bool = False,
+    sibling_modules: frozenset[str] = frozenset(),
+    check_config: Optional[CheckConfig] = None,
+) -> ModuleCheckReport:
+    """針對單一源碼模組執行 A~E 五大維度合規檢查（零對象特判）。"""
+    policy = _load_validated_policy(ctx, check_config)
+    src_root = f"module.source://{mod_id}"
+    if not ctx.vfs.exists(src_root) or not ctx.vfs.stat(src_root).is_dir:
+        raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Module source directory not found: {src_root}")
+
+    issues: list[CheckIssue] = []
+    manifest_info, mf_findings = _validate_manifest_v2(ctx, mod_id, src_root)
+    for finding in mf_findings:
+        _emit_finding(finding, mod_id=mod_id, file_path="manifest.json", policy=policy, issues=issues)
+
+    ignore_patterns: list[str] = list(_BUILTIN_SCAN_EXCLUDES)
+    ignore_uri = f"{src_root}/.yscbignore"
+    if ctx.vfs.exists(ignore_uri) and not ctx.vfs.stat(ignore_uri).is_dir:
+        ignore_patterns.extend(parse_ignore_patterns(ctx.vfs.read_text(ignore_uri)))
+
+    own_top_names = _collect_own_top_names(ctx, src_root)
+    sibling_pkgs = frozenset(
+        m.replace("-", "_")
+        for m in sibling_modules
+        if m != mod_id and m != "core"
+    )
+    declared_dep_pkgs = manifest_info.declared_dep_pkgs if manifest_info is not None else frozenset()
+    is_tier0 = manifest_info.is_tier0 if manifest_info is not None else True
+
+    files_scanned = 0
+    prefix = f"{mod_id}/"
+    all_entries = sorted(ctx.vfs.iter_entries(src_root, recursive=True), key=lambda u: u.rel_path)
+    for entry_uri in all_entries:
+        st = ctx.vfs.stat(entry_uri)
+        if not st.exists or st.is_dir:
+            continue
+        rel_full = entry_uri.rel_path
+        if not rel_full.startswith(prefix):
+            continue
+        rel_posix = rel_full[len(prefix) :]
+        if not rel_posix or is_excluded_rel_path(rel_posix, ignore_patterns):
+            continue
+        parts = PurePosixPath(rel_posix).parts
+        if len(parts) == 2 and parts[0] == "scripts" and parts[1].startswith("hook.") and parts[1].endswith(".py"):
+            _emit_finding(
+                CheckFinding("LEGACY_HOOK_FILE", "STRUCTURE", f"Legacy 1.x hook script '{rel_posix}' is forbidden in Core 2.0.", 0),
+                mod_id=mod_id,
+                file_path=rel_posix,
+                policy=policy,
+                issues=issues,
+            )
+            continue
+        if rel_posix in _STALE_CONTRACT_PATHS:
+            _emit_finding(
+                CheckFinding("STALE_CONTRACT_ARTIFACT", "STRUCTURE", f"Compiled contract artifact '{rel_posix}' must not live in source/.", 0),
+                mod_id=mod_id,
+                file_path=rel_posix,
+                policy=policy,
+                issues=issues,
+            )
+            continue
+        if not rel_posix.endswith(".py"):
+            continue
+
+        files_scanned += 1
+        try:
+            raw_text = ctx.vfs.read_text(entry_uri)
+        except (UnicodeDecodeError, ValueError, YscbError) as exc:
+            _emit_finding(
+                CheckFinding("SYNTAX_ERROR", "QUALITY", f"Unreadable or non-UTF-8 Python source file: {exc}", 0),
+                mod_id=mod_id,
+                file_path=rel_posix,
+                policy=policy,
+                issues=issues,
+            )
+            continue
+        tree, syn_findings = check_file_syntax(raw_text, rel_posix)
+        for finding in syn_findings:
+            _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
+        if tree is None or (parts and parts[0] == "tests"):
+            continue
+        audit_ctx = SourceAuditContext(
+            module_id=mod_id,
+            rel_posix=rel_posix,
+            declared_dep_pkgs=declared_dep_pkgs,
+            is_tier0=is_tier0,
+            own_top_names=own_top_names,
+            sibling_pkg_names=sibling_pkgs,
+        )
+        for finding in audit_python_source(raw_text, tree, audit_ctx):
+            _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
+
+    contract_checked = False
+    if not static_only and manifest_info is not None:
+        contract_checked = True
+        outcome = ctx.call(
+            CORE_COMPILE_CONTRACTS_REF,
+            CompileContractsRequest(module_id=mod_id, source_uri=src_root),
+        )
+        if not outcome.ok or outcome.value is None:
+            err_msg = outcome.error.message if outcome.error is not None else "Contract compilation failed."
+            _emit_finding(
+                CheckFinding("CONTRACT_COMPILE_FAILED", "CONTRACT", err_msg, 0),
+                mod_id=mod_id,
+                file_path="manifest.json",
+                policy=policy,
+                issues=issues,
+            )
+
+    fail_count = sum(1 for item in issues if item.severity == CheckSeverity.FAIL.value)
+    warn_count = sum(1 for item in issues if item.severity == CheckSeverity.WARN.value)
+    is_ok = (fail_count == 0) and (not strict or warn_count == 0)
+    return ModuleCheckReport(
+        module_id=mod_id,
+        ok=is_ok,
+        files_scanned=files_scanned,
+        contract_checked=contract_checked,
+        fail_count=fail_count,
+        warn_count=warn_count,
+        issues=tuple(issues),
+    )
+
+
+def check_modules(ctx: TaskContext, req: CheckModuleInput) -> CheckModuleOutput:
+    """入 TaskContext 與 CheckModuleInput -> 單一或全量靜態/契約檢查 -> 回 CheckModuleOutput。"""
+    clean_name = req.name.strip() if isinstance(req.name, str) else ""
+    if bool(clean_name) == bool(req.all):
+        raise YscbError(
+            ErrorCode.CODEC_VALIDATION_FAILED,
+            "Specify either a module name or --all, but not both.",
+            remediation="Run 'yscb dev check <module>' or 'yscb dev check --all'.",
+        )
+    check_cfg = ctx.load_config(DevConfig).check
+    _ = validate_check_config(check_cfg)
+    discovered = discover_source_modules(ctx)
+    sibling_set = frozenset(discovered)
+
+    if req.all:
+        if not discovered:
+            raise YscbError(
+                ErrorCode.BUSINESS_FAILURE,
+                "No checkable modules (containing manifest.json) found under module.source://.",
+            )
+        reports = tuple(
+            check_single_module(
+                ctx,
+                mod_id,
+                static_only=req.static_only,
+                strict=req.strict,
+                sibling_modules=sibling_set,
+                check_config=check_cfg,
+            )
+            for mod_id in discovered
+        )
+        return CheckModuleOutput(reports=reports, strict=req.strict)
+
+    try:
+        mid = ModuleId(clean_name)
+    except ValueError as exc:
+        raise YscbError(
+            ErrorCode.CODEC_VALIDATION_FAILED,
+            f"Invalid module name '{clean_name}': {exc}",
+        ) from exc
+    rep = check_single_module(
+        ctx,
+        mid.value,
+        static_only=req.static_only,
+        strict=req.strict,
+        sibling_modules=sibling_set,
+        check_config=check_cfg,
+    )
+    return CheckModuleOutput(reports=(rep,), strict=req.strict)

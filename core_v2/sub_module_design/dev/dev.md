@@ -3,7 +3,7 @@
 > **所屬功能域**：`獨立開發工具鏈模組 (core_v2/source/dev/)`
 > **模組類型**：`Tier 0`（100% Python 3.11+ 標準庫，零第三方依賴）
 > **依賴上限（Allowed Imports）**：`core.surface.sdk`、`core.surface.sdk.advanced`（純下游統一邊界，零內部 `core.*` 豁免；僅依賴 Python 3.11+ 標準庫）
-> **狀態**：`Incremental Active Draft — Stage 1 Landed (dev create / dev build + Core Unified Capability Bridge)`
+> **狀態**：`Incremental Active Draft — Stage 2 Landed (dev create / dev check / dev build + DevConfig Declarative Rules)`
 
 ---
 
@@ -24,14 +24,13 @@
 
 ## 2. 四大核心支柱雛型 (Core Pillars)
 
-### 2.1 `dev check 2.0`（統一靜態 AST 架構憲法守門器）
-將現行 `core_v2/tests/test_gate0.py` 的 AST 靜態分析能力抽取收斂為雙模式規則引擎：
-1. **Core 內核模式**：檢查六大功能域嚴格單向匯入 DAG、0 `Any`、禁非法動態反射（僅白名單放行）、Active Living Spec 公開符號與簽名 1:1 對齊、禁止已退役符號殘留。
-2. **下游業務模組模式**：
-   - 公開匯入邊界僅允許 `core.surface.sdk` 與 `core.foundation.{primitives, errors}`。
-   - 靜態封殺裸 `open()`、`os.path`、`threading.Lock`、`pickle`、直接改動 `sys.path`、私開 `yscb.py` 子進程與 `scripts/hook.*.py` 殘留。
-   - 強制落實 [foundation.md](../foundation/foundation.md) 定義之 **`YSCB_*` vs `_YSCB_*` 環境變數命名與存取守門**（未登記禁止任意讀取 `os.environ`）。
-   - 驗證 `Module` / `TaskGroup` / `@task` / `@on_event` / `@periodic` 宣告合法性與 `manifest.json` 完整性。
+### 2.1 `dev check 2.0`（統一無特例通用靜態憲法與契約守門器）
+採與 `config://core` `vfs_access` 一致之「統一無特例」哲學，對所有模組一視同仁，引擎內嚴禁硬編碼任何模組名稱豁免；所有規則預設皆為 `FAIL`，並透過 `DevModule.config_type = DevConfig`（`config://dev`：`check.rule_overrides` 檔案級 POSIX glob 豁免、`check.rule_severities` 嚴重度覆寫 `FAIL`/`WARN`/`OFF`，模板預設為空 `{}`）集中宣告審計例外：
+1. **A. Manifest 與結構 (`MANIFEST` / `STRUCTURE`)**：驗證 `manifest.json` v2 12 鍵閉集、`id == 目錄名`、`SemVer4`、保留系統 ID、`entry` 合法存在與依賴/PEP440 語法；禁 1.x `scripts/hook.*.py` 與源碼內殘留手寫編譯產物（`tasks.index.json`、`config.schema.json`、`contributes/_schema.json`）。
+2. **B. 統一跨模組匯入邊界 (`IMPORT`)**：自身內部套件自由匯入，跨模組僅允許公開 SDK（`yscb.<dep>.sdk` 且 `<dep>` 宣告於 `dependencies`/`optional`；非 `core` 模組匯入 `core.*` 僅允許 `core.surface.sdk` 與 `core.surface.sdk.advanced`）；Tier 0 禁未宣告第三方套件；禁 `pickle`。
+3. **C. 語法、型別與反模式 (`QUALITY`)**：`ast.parse`（含 0 `SyntaxWarning`）、`symtable` 零未定義符號與未使用局部變數、禁重複/未使用頂層 import、重複函式定義、可變預設參數、禁 `Any`、`# type: ignore`、裸 `assert`、裸 `print()`、`@lru_cache`/`@cache` 與動態反射（`eval`/`exec`/`__import__`/`getattr`/`setattr`/`hasattr`/`delattr`/`vars`/`dir`/`__dict__`）。
+4. **D. 隱式狀態與宿主隔離 (`ISOLATION`)**：禁 `os.getcwd`/`chdir`/`.abspath()`/`Path.cwd()`、`sys.path` 寫入、`os.environ`/`getenv`/`putenv`/`unsetenv`、裸 `open()`、`os.path`、`pathlib.Path`（放行純路徑 `PurePath`/`PurePosixPath`/`PureWindowsPath`）、`subprocess` 與 `threading.Lock`/`RLock`。
+5. **E. 契約可編譯性 (`CONTRACT`)**：預設呼叫 `core.compile_contracts` 驗證最新源碼契約可編譯（`--static-only` 可略過子行程編譯）；`tests/**` 目錄僅執行語法檢核（豁免 B/C/D）；`dev build` 預設於打包前自動預跑 `dev check --static-only`（附 `--no-check` 略過）。
 
 ### 2.2 `dev test 2.0`（二層部署導向測試模型 + Core 專屬壓測）
 
@@ -78,6 +77,6 @@
 
 ## Frozen Pre-M05 Contract Notes
 
-- **Status Alignment**: Stage 1 (`sub_01_core_bridge_and_dev_build_create`) landed: `core_v2/source/dev/` (`2.0.0.0`, Tier 0, pure SDK facade) implements `dev create` and `dev build`; Core 2.0 exposes unified `config://core` `vfs_access` (`resolve_vfs_access_policy`) and `SDK_ONLY` `core.compile_contracts` so `dev` requires zero hardcoded Core special-cases. Remaining stages (`dev check`, `dev test`, `dev release`) roll out incrementally under `2026_12_13_1140_core_v2_dev_toolchain_umbrella`.
+- **Status Alignment**: Stage 1 (`sub_01`) & Stage 2 (`sub_02_dev_check_v2`) landed: `core_v2/source/dev/` (`2.0.0.0`, Tier 0, pure SDK facade) implements `dev create`, `dev check` (universal zero-special-case A~E static/contract governance + `DevConfig` declarative `rule_overrides`/`rule_severities`), and `dev build` (with default pre-build static check and `--no-check`). `core_v2/tests/` suites are transitional scaffolding to be progressively retired once `dev test 2.0` (`sub_03`) lands; remaining stages (`dev test`, `dev release`) roll out incrementally under `2026_12_13_1140_core_v2_dev_toolchain_umbrella`.
 - **`contributes/dev.json` Test/Check Extension Namespace**: `manifest.json` strictly enforces its closed 12-key top-level schema (`CONFIG_INVALID` on unknown keys); downstream test/check metadata for `core.dev` is contributed via `contributes/dev.json` (and project overrides in `config/dev/contribute.json`) once M05 activates `core.dev`.
 - **`TaskRef` Callback Boundary**: Cross-task callbacks in `core.dev` must pass serializable `TaskRef` (`ModuleId` + task name) identifiers rather than live Python callables so Tier-1 isolated worker boundaries remain strictly serializable.

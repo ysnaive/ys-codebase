@@ -29,7 +29,7 @@
 | 子計畫編號 | 子計畫目錄名稱 | 分流層級 | 當前狀態 | 核心範疇說明 |
 | :---: | :--- | :---: | :---: | :--- |
 | **sub_01** | `sub_01_core_bridge_and_dev_build_create` | Full Track | `Completed` | Core 編譯原語公開邊界（`SDK_ONLY` Task + `CoreConfig` 可覆寫 `AccessPolicy`）、`factory.py` `_schema.json` 格式修補（`TODO-35`）、`dev 2.0` 模組骨架、`dev build`（含 Tier 0/1 編譯與確定性 Zip `TODO-31`）與 `dev create` |
-| **sub_02** | `sub_02_dev_check_v2`（滾動預定） | Full Track | `Planned` | `dev check 2.0` 下游業務模組 AST 靜態憲法守門（含跨模組 import 檢查）與 `test_gate0.py` 共用/切分策略 |
+| **sub_02** | `sub_02_dev_check_v2` | Full Track | `Completed` | `dev check 2.0` 統一無特例通用靜態憲法檢查引擎（A~E 五大維度全 FAIL 基線、`config://dev` 宣告式 `rule_overrides` / `rule_severities` 覆寫、預設 `core.compile_contracts` 契約驗證與 `dev build` 前置預檢連動） |
 | **sub_03** | `sub_03_dev_test_v2_workbench`（滾動預定） | Full Track | `Planned` | `dev test 2.0` 層級 1 測試工作台（`TestBench` / 共用沙盒 / 淘汰 `mark_passed()` 與 `hook.*.py`），並開始移植前期專門測試案例 |
 | **sub_04** | `sub_04_dev_release_and_cleanroom_e2e`（滾動預定） | Full Track | `Planned` | `dev bump-*` / `release-check` / `release` / `release-git` / `index-patch` 發布治理，以及 `dev test 2.0` 層級 2 Clean-Room 部署 E2E 與 CI 宣告格式定案 |
 
@@ -38,6 +38,6 @@
 ## 3. 主計畫里程碑與推進狀態 (Milestones)
 
 - [x] **里程碑 1（最小自舉閉環）**：Core 編譯原語與 `_schema.json` Bug 修補完成，`dev 2.0` 可執行 `dev create` 與 `dev build`（含自我打包並驗證 `core.install dev@build`）。
-- [ ] **里程碑 2（靜態守門閉環）**：`dev check 2.0` 落地並能直接檢查 `dev` 自身與下游模組，完成跨模組 import 與 `Honest-but-Buggy` 合規守門。
+- [x] **里程碑 2（靜態守門閉環）**：`dev check 2.0` 落地並能直接檢查 `dev` 自身與下游模組，完成跨模組 import 與 `Honest-but-Buggy` 合規守門。
 - [ ] **里程碑 3（測試框架與案例移植）**：`dev test 2.0` 層級 1 落地，前期臨時專門測試案例遷移至 `core_v2/source/dev/tests/`，解鎖 Wave 2 模組移植。
 - [ ] **里程碑 4（發布治理與 E2E 閉環）**：完整發布流水線、`dev test 2.0` 層級 2 與 `core_v2/sub_module_design/dev/dev.md` 升格為正式 Active Living Spec。

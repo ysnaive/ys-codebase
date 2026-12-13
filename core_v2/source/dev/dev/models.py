@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum
 from typing import Annotated, Final, Mapping, Optional
 
 from core.surface.sdk import Arg, Option, TaskRef
@@ -74,6 +75,7 @@ class BuildModuleInput:
     name: Annotated[Optional[str], Arg(summary="Target module ID under module.source://")] = None
     all: Annotated[bool, Option(short="a", summary="Build all modules under module.source://")] = False
     no_clean: Annotated[bool, Option(summary="Keep previous files in module.build://<mod>/")] = False
+    no_check: Annotated[bool, Option(summary="Skip pre-build static compliance check")] = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,4 +121,101 @@ class BuildModuleOutput:
                 )
             else:
                 lines.append(f"[FAIL] {item.module_id}: {item.error}")
+        return "\n".join(lines)
+
+
+class CheckSeverity(Enum):
+    """dev check 規則嚴重度等級。"""
+
+    FAIL = "FAIL"
+    WARN = "WARN"
+    OFF = "OFF"
+
+
+@dataclass(frozen=True, slots=True)
+class CheckConfig:
+    """dev check 宣告式規則組態（支援任意模組檔案級豁免與規則嚴重度覆寫）。"""
+
+    rule_overrides: Mapping[str, Mapping[str, tuple[str, ...]]] = field(default_factory=dict)
+    rule_severities: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class DevConfig:
+    """dev 模組強型別組態（對應 config://dev 與 config.schema.json）。"""
+
+    check: CheckConfig = field(default_factory=CheckConfig)
+
+
+@dataclass(frozen=True, slots=True)
+class CheckModuleInput:
+    """dev check 指令輸入 DTO。"""
+
+    name: Annotated[Optional[str], Arg(summary="Target module ID under module.source://")] = None
+    all: Annotated[bool, Option(short="a", summary="Check all modules under module.source://")] = False
+    static_only: Annotated[bool, Option(summary="Skip core.compile_contracts subprocess check")] = False
+    strict: Annotated[bool, Option(summary="Treat WARN issues as FAIL (non-zero exit code)")] = False
+
+
+@dataclass(frozen=True, slots=True)
+class CheckIssue:
+    """單筆靜態或契約檢查違規明細 DTO。"""
+
+    rule_id: str
+    category: str
+    severity: str
+    message: str
+    file_path: str = ""
+    line: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ModuleCheckReport:
+    """單一模組之合規檢查報告 DTO。"""
+
+    module_id: str
+    ok: bool
+    files_scanned: int = 0
+    contract_checked: bool = False
+    fail_count: int = 0
+    warn_count: int = 0
+    issues: tuple[CheckIssue, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CheckModuleOutput:
+    """dev check 指令輸出 DTO（實作 HumanRenderable 與 ExitCodeProvider）。"""
+
+    reports: tuple[ModuleCheckReport, ...]
+    strict: bool = False
+
+    @property
+    def all_ok(self) -> bool:
+        """全部目標模組通過檢查時回傳 True。"""
+        return bool(self.reports) and all(rep.ok for rep in self.reports)
+
+    def exit_code(self) -> int:
+        """全部通過回傳 0，任一模組未通過回傳 1。"""
+        return 0 if self.all_ok else 1
+
+    def render_text(self) -> str:
+        """渲染人類可讀檢查摘要與明細。"""
+        lines: list[str] = []
+        for rep in self.reports:
+            status = "PASS" if rep.ok else "FAIL"
+            has_contract_err = any(item.rule_id == "CONTRACT_COMPILE_FAILED" for item in rep.issues)
+            contract_tag = (
+                "contract=fail"
+                if has_contract_err
+                else ("contract=ok" if rep.contract_checked else "contract=skipped")
+            )
+            lines.append(
+                f"[{status}] {rep.module_id} (files={rep.files_scanned}, {contract_tag}, "
+                f"fails={rep.fail_count}, warns={rep.warn_count})"
+            )
+            for issue in rep.issues:
+                loc = f" ({issue.file_path}:{issue.line})" if issue.file_path and issue.line > 0 else (
+                    f" ({issue.file_path})" if issue.file_path else ""
+                )
+                lines.append(f"  - [{issue.severity}] [{issue.category}/{issue.rule_id}]{loc} {issue.message}")
         return "\n".join(lines)

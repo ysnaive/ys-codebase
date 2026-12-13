@@ -1,5 +1,12 @@
 # 專案變更歷史 (Changelog)
 
+## 2026_12_13_1140_core_v2_dev_toolchain_umbrella / sub_02 (Completed)
+
+- **Dev 2.0 統一無特例靜態憲法檢查引擎 (`dev check 2.0`)、`DevConfig` 宣告式覆寫與 `dev build` 前置預檢落地 (`FR-01` ~ `FR-07`, `EC-01` ~ `EC-08`, `NFR-01` ~ `NFR-03`)**：
+  - **29 條通用無特例靜態與契約規則 (`core_v2/source/dev/dev/{discovery,ast_rules,checker}.py`)**：實作 A 類 Manifest v2（12 鍵閉集、PEP 503/508/440、預設 `schema_version`/`entry` 與 `manifest.py` 雙向對齊）與結構衛生、B 類跨模組公開 SDK 匯入邊界（`yscb.<dep>.sdk` / `core.surface.sdk(.advanced)` / Tier 0 第三方阻斷）、C 類語法型別反模式（含 0 `SyntaxWarning`、`symtable`、`Any`/`# type: ignore`/`assert`/`print`/`@lru_cache`/動態反射）、D 類隱式狀態與宿主隔離（裸 `open`/`os.path`/`pathlib.Path`/`subprocess`/`os.environ`/`sys.path`/`threading.Lock`）及 E 類 `core.compile_contracts` 契約驗證（附 `--static-only`）；`tests/**` 豁免 B/C/D 僅檢語法，非法 `entry` 與非 UTF-8 檔皆具完整錯誤隔離。
+  - **組態驅動規則覆寫與 `dev build` 預檢連動 (`core_v2/source/dev/{module_entry,dev/models,dev/builder,configurable/config.project.json.tmpl}`)**：於 `DevModule` 掛載 `CheckGroup`（`dev check [name] [--all] [--static-only] [--strict]`）與 `config_type = DevConfig`（`check.rule_overrides` 區段級 DP POSIX glob 防跨目錄外洩 + `check.rule_severities` `FAIL`/`WARN`/`OFF`，模板預設為空 `{}` 並嚴格校驗 `CONFIG_INVALID`）；`dev build` 預設於打包前預跑 `dev check --static-only`（附 `--no-check` 略過），失敗不破壞既有 `.build/<mod>/`。
+  - **自檢閉環與雙模驗證 (`core_v2/sub_module_design/dev/dev.md`, `core_v2/tests/{test_dev_check,test_dev_build_create,test_gate0}.py`)**：`dev check dev` 與 `dev create` 新骨架 100% 零豁免 PASS、`dev build dev` 自動封裝 `config.schema.json`；通過 `test_dev_check.py` / `test_dev_build_create.py` 雙模式（`-B` / `-O -B`）、`gate0`（`0 ResourceWarning`）與 Pre-Code / Pre-UX 盲審（`REVIEW_STATUS: PASSED`），`core_v2/source/core/` 與 1.x 主線零異動。
+
 ## 2026_12_13_1140_core_v2_dev_toolchain_umbrella / sub_01 (Completed)
 
 - **Core 2.0 統一無特例能力橋接與 Dev 2.0 Stage 1 (`dev create` / `dev build`) 落地 (`FR-01` ~ `FR-06`, `EC-01` ~ `EC-07`, `NFR-01` ~ `NFR-03`)**：

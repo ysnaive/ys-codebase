@@ -1,0 +1,622 @@
+"""Dev 2.0 通用無特例 Python AST / symtable / tokenize 靜態規則引擎（純記憶體、零 I/O）。
+
+職責邊界：針對單一 Python 原始檔執行 B 類跨模組匯入邊界、C 類語法與型別反模式、
+D 類隱式狀態與宿主隔離檢查，對所有模組一視同仁，不寫死任何模組名稱豁免。
+"""
+
+from __future__ import annotations
+
+import ast
+import builtins
+from dataclasses import dataclass
+import inspect
+import re
+import symtable
+import sys
+import tokenize
+from typing import Final, Optional, Sequence
+import warnings
+
+_TYPE_IGNORE_RE: Final[re.Pattern[str]] = re.compile(r"#\s*type\s*:\s*ignore\b")
+_FORBIDDEN_DYNAMIC_CALLS: Final[frozenset[str]] = frozenset(
+    {"eval", "exec", "__import__", "getattr", "setattr", "hasattr", "delattr", "vars", "dir"}
+)
+_FORBIDDEN_DYNAMIC_ATTRS: Final[frozenset[str]] = frozenset(
+    {"getattr", "setattr", "hasattr", "delattr", "__dict__"}
+)
+_FORBIDDEN_CWD_OS_FUNCS: Final[frozenset[str]] = frozenset({"getcwd", "getcwdb", "chdir", "fchdir"})
+_FORBIDDEN_ENVIRON_OS_NAMES: Final[frozenset[str]] = frozenset({"environ", "getenv", "putenv", "unsetenv"})
+_FORBIDDEN_HOST_PATH_CLASSES: Final[frozenset[str]] = frozenset({"Path", "PosixPath", "WindowsPath"})
+_FORBIDDEN_THREAD_LOCKS: Final[frozenset[str]] = frozenset({"Lock", "RLock"})
+_FORBIDDEN_CACHE_NAMES: Final[frozenset[str]] = frozenset({"lru_cache", "cache"})
+_SYS_PATH_MUTATORS: Final[frozenset[str]] = frozenset({"append", "insert", "extend", "pop", "remove", "clear", "sort", "reverse"})
+_COMP_SCOPE_NAMES: Final[frozenset[str]] = frozenset({"listcomp", "setcomp", "dictcomp", "genexpr"})
+_MUTABLE_DEFAULT_CTORS: Final[frozenset[str]] = frozenset({"list", "dict", "set", "bytearray"})
+_STDLIB_TOP_NAMES: Final[frozenset[str]] = frozenset(sys.stdlib_module_names) | frozenset({"__future__"})
+_BUILTIN_SYMBOL_NAMES: Final[frozenset[str]] = frozenset(
+    k for k, _ in inspect.getmembers_static(builtins)
+) | frozenset(
+    {
+        "__annotations__",
+        "__file__",
+        "__name__",
+        "__package__",
+        "__doc__",
+        "__spec__",
+        "__path__",
+        "__cached__",
+        "__builtins__",
+        "__class__",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CheckFinding:
+    """單檔 AST 規則掃描產出之原始違規紀錄。"""
+
+    rule_id: str
+    category: str
+    message: str
+    line: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class SourceAuditContext:
+    """單檔檢查所需之模組邊界上下文（無任何模組特判狀態）。"""
+
+    module_id: str
+    rel_posix: str
+    declared_dep_pkgs: frozenset[str]
+    is_tier0: bool
+    own_top_names: frozenset[str]
+    sibling_pkg_names: frozenset[str]
+
+
+def check_file_syntax(raw_text: str, rel_posix: str) -> tuple[Optional[ast.Module], list[CheckFinding]]:
+    """執行 ast.parse 與純記憶體 compile 檢查，攔截語法錯誤與 SyntaxWarning。"""
+    findings: list[CheckFinding] = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", SyntaxWarning)
+        try:
+            tree = ast.parse(raw_text, filename=rel_posix)
+            compile(tree, rel_posix, "exec")
+        except SyntaxError as exc:
+            findings.append(
+                CheckFinding(
+                    rule_id="SYNTAX_ERROR",
+                    category="QUALITY",
+                    message=f"SyntaxError: {exc.msg}",
+                    line=exc.lineno or 0,
+                )
+            )
+            return (None, findings)
+    seen_warns: set[tuple[int, str]] = set()
+    for rec in caught:
+        if issubclass(rec.category, SyntaxWarning):
+            msg_str = str(rec.message)
+            key = (rec.lineno, msg_str)
+            if key not in seen_warns:
+                seen_warns.add(key)
+                findings.append(
+                    CheckFinding(
+                        rule_id="SYNTAX_ERROR",
+                        category="QUALITY",
+                        message=f"SyntaxWarning: {msg_str}",
+                        line=rec.lineno,
+                    )
+                )
+    return (tree, findings)
+
+
+def _check_type_ignore_comments(raw_text: str, findings: list[CheckFinding]) -> None:
+    """透過 tokenize 僅掃描註解 token，攔截 # type: ignore 抑制註解。"""
+    lines = raw_text.encode("utf-8").splitlines(keepends=True)
+    it = iter(lines)
+    try:
+        for tok in tokenize.tokenize(lambda: next(it, b"")):
+            if tok.type == tokenize.COMMENT and _TYPE_IGNORE_RE.search(tok.string):
+                findings.append(
+                    CheckFinding(
+                        rule_id="FORBIDDEN_TYPE_IGNORE",
+                        category="QUALITY",
+                        message="Static type-ignore suppression comment is forbidden.",
+                        line=tok.start[0],
+                    )
+                )
+    except tokenize.TokenError:
+        return
+
+
+def _collect_descendant_free_names(table: symtable.SymbolTable) -> set[str]:
+    names: set[str] = set()
+    for ch in table.get_children():
+        for sym in ch.get_symbols():
+            if sym.is_free() or sym.is_referenced():
+                names.add(sym.get_name())
+        names.update(_collect_descendant_free_names(ch))
+    return names
+
+
+def _collect_comprehension_loads(tree: ast.Module) -> dict[int, set[str]]:
+    out: dict[int, set[str]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        loads: set[str] = set()
+        stack: list[ast.AST] = list(node.body)
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(cur, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                for sub in ast.walk(cur):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                        loads.add(sub.id)
+                continue
+            stack.extend(ast.iter_child_nodes(cur))
+        if loads:
+            out.setdefault(node.lineno, set()).update(loads)
+    return out
+
+
+def _check_symtable(raw_text: str, tree: ast.Module, rel_posix: str, findings: list[CheckFinding]) -> None:
+    """檢查未定義符號與函式內未使用局部變數（排除 _ 前綴與 comprehension 隱式 .0）。"""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            root_table = symtable.symtable(raw_text, rel_posix, "exec")
+    except SyntaxError:
+        return
+    comp_loads = _collect_comprehension_loads(tree)
+
+    def _walk(table: symtable.SymbolTable, enclosing: set[str]) -> None:
+        defined = {
+            sym.get_name()
+            for sym in table.get_symbols()
+            if sym.is_assigned() or sym.is_imported() or sym.is_parameter() or sym.is_namespace()
+        }
+        visible = enclosing | defined
+        child_enc = enclosing if table.get_type() == "class" else visible
+        is_fn = table.get_type() == "function"
+        desc_used = (_collect_descendant_free_names(table) | comp_loads.get(table.get_lineno(), set())) if is_fn else set()
+        for sym in table.get_symbols():
+            name = sym.get_name()
+            if sym.is_referenced() and not (
+                sym.is_assigned() or sym.is_imported() or sym.is_parameter() or sym.is_namespace()
+            ):
+                if name not in visible and name not in _BUILTIN_SYMBOL_NAMES:
+                    findings.append(
+                        CheckFinding(
+                            rule_id="SYMTABLE_UNDEFINED",
+                            category="QUALITY",
+                            message=f"Undefined symbol '{name}'.",
+                            line=table.get_lineno(),
+                        )
+                    )
+            if (
+                is_fn
+                and table.get_name() not in _COMP_SCOPE_NAMES
+                and sym.is_local()
+                and sym.is_assigned()
+                and not (sym.is_parameter() or sym.is_imported() or sym.is_namespace() or sym.is_referenced())
+                and not name.startswith("_")
+                and not name.startswith(".")
+                and name not in desc_used
+            ):
+                findings.append(
+                    CheckFinding(
+                        rule_id="SYMTABLE_UNUSED_LOCAL",
+                        category="QUALITY",
+                        message=f"Unused local variable '{name}' in '{table.get_name()}'.",
+                        line=table.get_lineno(),
+                    )
+                )
+        for child in table.get_children():
+            _walk(child, child_enc)
+
+    _walk(root_table, set())
+
+
+def _extract_names_from_type_expr(expr: Optional[ast.AST], used: set[str]) -> None:
+    if expr is None:
+        return
+    for sub in ast.walk(expr):
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            try:
+                parsed = ast.parse(sub.value, mode="eval")
+            except SyntaxError:
+                continue
+            for inner in ast.walk(parsed):
+                if isinstance(inner, ast.Name):
+                    used.add(inner.id)
+
+
+def _collect_used_names(tree: ast.Module) -> set[str]:
+    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AnnAssign):
+            _extract_names_from_type_expr(node.annotation, used)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _extract_names_from_type_expr(node.returns, used)
+            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                _extract_names_from_type_expr(arg.annotation, used)
+            if node.args.vararg is not None:
+                _extract_names_from_type_expr(node.args.vararg.annotation, used)
+            if node.args.kwarg is not None:
+                _extract_names_from_type_expr(node.args.kwarg.annotation, used)
+        elif isinstance(node, ast.Subscript):
+            _extract_names_from_type_expr(node.slice, used)
+    for stmt in tree.body:
+        val_expr: Optional[ast.expr] = None
+        if isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in stmt.targets):
+            val_expr = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "__all__":
+            val_expr = stmt.value
+        if isinstance(val_expr, (ast.Tuple, ast.List)):
+            for elt in val_expr.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    used.add(elt.value)
+    return used
+
+
+def _check_top_imports_and_defs(tree: ast.Module, rel_posix: str, findings: list[CheckFinding]) -> None:
+    """檢查重複或未使用之頂層匯入、同作用域重複函式定義與可變預設參數。"""
+    seen_bound: dict[str, int] = {}
+    seen_unaliased_imports: dict[str, set[str]] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            for al in stmt.names:
+                is_unaliased = al.asname is None
+                nm = al.asname or al.name.split(".", 1)[0]
+                if nm in seen_bound:
+                    prev_names = seen_unaliased_imports.get(nm)
+                    if is_unaliased and prev_names is not None and al.name not in prev_names:
+                        prev_names.add(al.name)
+                    else:
+                        findings.append(
+                            CheckFinding(
+                                rule_id="UNUSED_OR_DUPLICATE_IMPORT",
+                                category="QUALITY",
+                                message=f"Duplicate top-level import '{al.name if is_unaliased else nm}'.",
+                                line=stmt.lineno,
+                            )
+                        )
+                else:
+                    seen_bound[nm] = stmt.lineno
+                    if is_unaliased:
+                        seen_unaliased_imports[nm] = {al.name}
+        elif isinstance(stmt, ast.ImportFrom) and stmt.module != "__future__":
+            for al in stmt.names:
+                if al.name == "*":
+                    continue
+                nm = al.asname or al.name
+                if nm in seen_bound:
+                    findings.append(
+                        CheckFinding(
+                            rule_id="UNUSED_OR_DUPLICATE_IMPORT",
+                            category="QUALITY",
+                            message=f"Duplicate top-level import '{nm}'.",
+                            line=stmt.lineno,
+                        )
+                    )
+                else:
+                    seen_bound[nm] = stmt.lineno
+
+    if not rel_posix.endswith("__init__.py"):
+        used = _collect_used_names(tree)
+        for nm, lineno in seen_bound.items():
+            if nm not in used:
+                findings.append(
+                    CheckFinding(
+                        rule_id="UNUSED_OR_DUPLICATE_IMPORT",
+                        category="QUALITY",
+                        message=f"Unused top-level import '{nm}'.",
+                        line=lineno,
+                    )
+                )
+
+    for scope in ast.walk(tree):
+        if isinstance(scope, (ast.Module, ast.ClassDef)):
+            seen_fns: set[str] = set()
+            for ch in scope.body:
+                if not isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                is_exempt = any(
+                    (isinstance(d, ast.Name) and d.id == "overload")
+                    or (isinstance(d, ast.Attribute) and d.attr in {"overload", "setter", "deleter"})
+                    for d in ch.decorator_list
+                )
+                if is_exempt:
+                    continue
+                if ch.name in seen_fns:
+                    findings.append(
+                        CheckFinding(
+                            rule_id="DUPLICATE_DEF",
+                            category="QUALITY",
+                            message=f"Duplicate function or method definition '{ch.name}'.",
+                            line=ch.lineno,
+                        )
+                    )
+                seen_fns.add(ch.name)
+        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dflt in (*scope.args.defaults, *scope.args.kw_defaults):
+                if dflt is None:
+                    continue
+                is_mut_lit = isinstance(dflt, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp))
+                is_mut_call = (
+                    isinstance(dflt, ast.Call)
+                    and isinstance(dflt.func, ast.Name)
+                    and dflt.func.id in _MUTABLE_DEFAULT_CTORS
+                )
+                if is_mut_lit or is_mut_call:
+                    findings.append(
+                        CheckFinding(
+                            rule_id="MUTABLE_DEFAULT_ARG",
+                            category="QUALITY",
+                            message=f"Mutable default argument on '{scope.name}'.",
+                            line=scope.lineno,
+                        )
+                    )
+                    break
+
+
+def _check_single_import_target(
+    full_mod: str,
+    imported_names: Sequence[str],
+    lineno: int,
+    ctx: SourceAuditContext,
+    findings: list[CheckFinding],
+) -> None:
+    """檢驗單一絕對匯入目標之 B 類跨模組邊界規則（對所有模組一視同仁）。"""
+    top = full_mod.split(".", 1)[0]
+    if top in {"pickle", "_pickle"}:
+        findings.append(
+            CheckFinding(
+                rule_id="FORBIDDEN_PICKLE_IMPORT",
+                category="IMPORT",
+                message=f"Forbidden pickle import '{full_mod}'.",
+                line=lineno,
+            )
+        )
+        return
+    if top == "yscb":
+        parts = full_mod.split(".")
+        if len(parts) == 2 and imported_names and all(nm == "sdk" for nm in imported_names):
+            dep_pkg = parts[1]
+            if dep_pkg not in ctx.declared_dep_pkgs:
+                findings.append(
+                    CheckFinding(
+                        rule_id="INVALID_YSCB_SDK_IMPORT",
+                        category="IMPORT",
+                        message=f"Cross-module SDK import '{full_mod}.sdk' requires declaring '{dep_pkg}' in manifest dependencies/optional.",
+                        line=lineno,
+                    )
+                )
+            return
+        if len(parts) < 3 or parts[2] != "sdk":
+            findings.append(
+                CheckFinding(
+                    rule_id="INVALID_YSCB_SDK_IMPORT",
+                    category="IMPORT",
+                    message=f"Cross-module import '{full_mod}' must target 'yscb.<dep>.sdk'.",
+                    line=lineno,
+                )
+            )
+            return
+        dep_pkg = parts[1]
+        if dep_pkg not in ctx.declared_dep_pkgs:
+            findings.append(
+                CheckFinding(
+                    rule_id="INVALID_YSCB_SDK_IMPORT",
+                    category="IMPORT",
+                    message=f"Cross-module SDK import '{full_mod}' requires declaring '{dep_pkg}' in manifest dependencies/optional.",
+                    line=lineno,
+                )
+            )
+        return
+    if top == "core":
+        if ctx.module_id == "core":
+            return
+        is_sdk_facade = full_mod in {"core.surface.sdk", "core.surface.sdk.advanced"} or (
+            full_mod == "core.surface" and bool(imported_names) and all(nm == "sdk" for nm in imported_names)
+        )
+        if not is_sdk_facade:
+            findings.append(
+                CheckFinding(
+                    rule_id="FORBIDDEN_CORE_IMPORT",
+                    category="IMPORT",
+                    message=f"Internal core import '{full_mod}' is forbidden; use 'core.surface.sdk' or 'core.surface.sdk.advanced'.",
+                    line=lineno,
+                )
+            )
+        return
+    if top in ctx.own_top_names or top in _STDLIB_TOP_NAMES:
+        return
+    if top in ctx.sibling_pkg_names:
+        findings.append(
+            CheckFinding(
+                rule_id="CROSS_MODULE_SOURCE_IMPORT",
+                category="IMPORT",
+                message=f"Direct cross-module import '{full_mod}' is forbidden; use 'yscb.<dep>.sdk' or ctx.call().",
+                line=lineno,
+            )
+        )
+        return
+    if ctx.is_tier0:
+        findings.append(
+            CheckFinding(
+                rule_id="UNDECLARED_THIRD_PARTY_IMPORT",
+                category="IMPORT",
+                message=f"Tier 0 module cannot import undeclared third-party package '{full_mod}'.",
+                line=lineno,
+            )
+        )
+
+
+def _is_sys_path_expr(expr: ast.AST, sys_aliases: set[str], sys_path_aliases: set[str]) -> bool:
+    if isinstance(expr, ast.Name) and expr.id in sys_path_aliases:
+        return True
+    return (
+        isinstance(expr, ast.Attribute)
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id in sys_aliases
+        and expr.attr == "path"
+    )
+
+
+def _is_sys_path_target(tgt: ast.AST, sys_aliases: set[str], sys_path_aliases: set[str]) -> bool:
+    if _is_sys_path_expr(tgt, sys_aliases, sys_path_aliases):
+        return True
+    if isinstance(tgt, ast.Subscript) and _is_sys_path_expr(tgt.value, sys_aliases, sys_path_aliases):
+        return True
+    return False
+
+
+def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext) -> list[CheckFinding]:
+    """針對單一業務 Python 檔執行 B/C/D 類完整靜態規則檢查，回傳原始違規清單。"""
+    findings: list[CheckFinding] = []
+    _check_type_ignore_comments(raw_text, findings)
+    _check_symtable(raw_text, tree, ctx.rel_posix, findings)
+    _check_top_imports_and_defs(tree, ctx.rel_posix, findings)
+
+    os_aliases: set[str] = {"os"}
+    sys_aliases: set[str] = {"sys"}
+    sys_path_aliases: set[str] = set()
+    pathlib_aliases: set[str] = {"pathlib"}
+    threading_aliases: set[str] = {"threading"}
+    builtins_aliases: set[str] = {"builtins"}
+    io_aliases: set[str] = {"io"}
+    functools_aliases: set[str] = {"functools"}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for al in node.names:
+                bound = al.asname or al.name.split(".", 1)[0]
+                if al.name == "os":
+                    os_aliases.add(bound)
+                elif al.name == "sys":
+                    sys_aliases.add(bound)
+                elif al.name == "pathlib":
+                    pathlib_aliases.add(bound)
+                elif al.name == "threading":
+                    threading_aliases.add(bound)
+                elif al.name == "builtins":
+                    builtins_aliases.add(bound)
+                elif al.name == "io":
+                    io_aliases.add(bound)
+                elif al.name == "functools":
+                    functools_aliases.add(bound)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "sys":
+            for al in node.names:
+                if al.name == "path":
+                    sys_path_aliases.add(al.asname or "path")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for al in node.names:
+                _check_single_import_target(al.name, (), node.lineno, ctx, findings)
+                if al.name in {"os.path", "posixpath", "ntpath"}:
+                    findings.append(CheckFinding("FORBIDDEN_OS_PATH", "ISOLATION", f"Direct '{al.name}' import is forbidden; use ScopedVfs or PurePosixPath.", node.lineno))
+                elif al.name == "subprocess" or al.name.startswith("subprocess."):
+                    findings.append(CheckFinding("FORBIDDEN_SUBPROCESS", "ISOLATION", "Direct 'subprocess' import is forbidden; use ctx.run_process().", node.lineno))
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            imp_names = tuple(al.name for al in node.names)
+            _check_single_import_target(node.module, imp_names, node.lineno, ctx, findings)
+            if node.module in {"os.path", "posixpath", "ntpath"}:
+                findings.append(CheckFinding("FORBIDDEN_OS_PATH", "ISOLATION", f"Direct import from '{node.module}' is forbidden; use ScopedVfs or PurePosixPath.", node.lineno))
+                if "abspath" in imp_names:
+                    findings.append(CheckFinding("FORBIDDEN_IMPLICIT_CWD", "ISOLATION", "Importing 'abspath' relies on implicit process cwd.", node.lineno))
+            elif node.module == "subprocess" or node.module.startswith("subprocess."):
+                findings.append(CheckFinding("FORBIDDEN_SUBPROCESS", "ISOLATION", "Direct 'subprocess' import is forbidden; use ctx.run_process().", node.lineno))
+            elif node.module == "os":
+                for nm in imp_names:
+                    if nm == "path":
+                        findings.append(CheckFinding("FORBIDDEN_OS_PATH", "ISOLATION", "Importing 'os.path' is forbidden; use ScopedVfs or PurePosixPath.", node.lineno))
+                    elif nm in _FORBIDDEN_CWD_OS_FUNCS:
+                        findings.append(CheckFinding("FORBIDDEN_IMPLICIT_CWD", "ISOLATION", f"Importing 'os.{nm}' relies on or mutates process cwd.", node.lineno))
+                    elif nm in _FORBIDDEN_ENVIRON_OS_NAMES:
+                        findings.append(CheckFinding("FORBIDDEN_OS_ENVIRON", "ISOLATION", f"Direct 'os.{nm}' access is forbidden; use ctx.caller_env.", node.lineno))
+            elif node.module == "pathlib":
+                for nm in imp_names:
+                    if nm in _FORBIDDEN_HOST_PATH_CLASSES:
+                        findings.append(CheckFinding("FORBIDDEN_HOST_PATHLIB", "ISOLATION", f"Host filesystem class 'pathlib.{nm}' is forbidden; use ScopedVfs or PurePosixPath.", node.lineno))
+            elif node.module == "threading":
+                for nm in imp_names:
+                    if nm in _FORBIDDEN_THREAD_LOCKS:
+                        findings.append(CheckFinding("FORBIDDEN_THREADING_LOCK", "ISOLATION", f"Raw 'threading.{nm}' is forbidden in standard modules.", node.lineno))
+            elif node.module == "functools":
+                for nm in imp_names:
+                    if nm in _FORBIDDEN_CACHE_NAMES:
+                        findings.append(CheckFinding("FORBIDDEN_PROCESS_CACHE", "QUALITY", f"Process-global 'functools.{nm}' is forbidden.", node.lineno))
+            elif node.module in {"typing", "typing_extensions"}:
+                if "Any" in imp_names:
+                    findings.append(CheckFinding("FORBIDDEN_ANY", "QUALITY", "Importing 'Any' is forbidden.", node.lineno))
+            elif node.module in {"builtins", "io"}:
+                for nm in imp_names:
+                    if nm == "open":
+                        findings.append(CheckFinding("FORBIDDEN_RAW_OPEN", "ISOLATION", f"Importing '{node.module}.open' is forbidden; use ctx.vfs.", node.lineno))
+                    elif node.module == "builtins" and nm == "print":
+                        findings.append(CheckFinding("FORBIDDEN_PRINT", "QUALITY", "Importing 'builtins.print' is forbidden; use ctx.logger or render_text().", node.lineno))
+                    elif node.module == "builtins" and nm in _FORBIDDEN_DYNAMIC_CALLS:
+                        findings.append(CheckFinding("FORBIDDEN_DYNAMIC_REFLECTION", "QUALITY", f"Importing dynamic builtin '{nm}' is forbidden.", node.lineno))
+        elif isinstance(node, ast.Name) and node.id == "Any":
+            findings.append(CheckFinding("FORBIDDEN_ANY", "QUALITY", "Type erasure 'Any' is forbidden.", node.lineno))
+        elif isinstance(node, ast.Assert):
+            findings.append(CheckFinding("FORBIDDEN_ASSERT", "QUALITY", "Bare 'assert' is stripped under -O; raise YscbError or ValueError.", node.lineno))
+        elif isinstance(node, ast.Attribute):
+            if node.attr == "Any":
+                findings.append(CheckFinding("FORBIDDEN_ANY", "QUALITY", "Type erasure '.Any' is forbidden.", node.lineno))
+            elif node.attr in _FORBIDDEN_DYNAMIC_ATTRS:
+                findings.append(CheckFinding("FORBIDDEN_DYNAMIC_REFLECTION", "QUALITY", f"Dynamic reflection attribute '.{node.attr}' is forbidden.", node.lineno))
+            if isinstance(node.value, ast.Name):
+                owner = node.value.id
+                if owner in os_aliases and node.attr == "path":
+                    findings.append(CheckFinding("FORBIDDEN_OS_PATH", "ISOLATION", "Direct 'os.path' access is forbidden; use ScopedVfs or PurePosixPath.", node.lineno))
+                elif owner in os_aliases and node.attr in _FORBIDDEN_CWD_OS_FUNCS:
+                    findings.append(CheckFinding("FORBIDDEN_IMPLICIT_CWD", "ISOLATION", f"Direct 'os.{node.attr}' is forbidden.", node.lineno))
+                elif owner in os_aliases and node.attr in _FORBIDDEN_ENVIRON_OS_NAMES:
+                    findings.append(CheckFinding("FORBIDDEN_OS_ENVIRON", "ISOLATION", f"Direct 'os.{node.attr}' is forbidden; use ctx.caller_env.", node.lineno))
+                elif owner in pathlib_aliases and node.attr in _FORBIDDEN_HOST_PATH_CLASSES:
+                    findings.append(CheckFinding("FORBIDDEN_HOST_PATHLIB", "ISOLATION", f"Host class 'pathlib.{node.attr}' is forbidden; use ScopedVfs or PurePosixPath.", node.lineno))
+                elif owner in threading_aliases and node.attr in _FORBIDDEN_THREAD_LOCKS:
+                    findings.append(CheckFinding("FORBIDDEN_THREADING_LOCK", "ISOLATION", f"Raw 'threading.{node.attr}' is forbidden.", node.lineno))
+                elif owner in functools_aliases and node.attr in _FORBIDDEN_CACHE_NAMES:
+                    findings.append(CheckFinding("FORBIDDEN_PROCESS_CACHE", "QUALITY", f"Process-global 'functools.{node.attr}' is forbidden.", node.lineno))
+                elif owner in (builtins_aliases | io_aliases) and node.attr == "open":
+                    findings.append(CheckFinding("FORBIDDEN_RAW_OPEN", "ISOLATION", f"Direct '{owner}.open' is forbidden; use ctx.vfs.", node.lineno))
+                elif owner in builtins_aliases and node.attr == "print":
+                    findings.append(CheckFinding("FORBIDDEN_PRINT", "QUALITY", "Direct 'builtins.print' is forbidden; use ctx.logger or render_text().", node.lineno))
+                elif owner in builtins_aliases and node.attr in _FORBIDDEN_DYNAMIC_CALLS:
+                    findings.append(CheckFinding("FORBIDDEN_DYNAMIC_REFLECTION", "QUALITY", f"Dynamic builtin 'builtins.{node.attr}' is forbidden.", node.lineno))
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                fn_id = node.func.id
+                if fn_id == "open":
+                    findings.append(CheckFinding("FORBIDDEN_RAW_OPEN", "ISOLATION", "Bare 'open()' is forbidden; use ctx.vfs.", node.lineno))
+                elif fn_id == "print":
+                    findings.append(CheckFinding("FORBIDDEN_PRINT", "QUALITY", "Bare 'print()' is forbidden; use ctx.logger or render_text().", node.lineno))
+                elif fn_id in _FORBIDDEN_DYNAMIC_CALLS:
+                    findings.append(CheckFinding("FORBIDDEN_DYNAMIC_REFLECTION", "QUALITY", f"Dynamic call '{fn_id}()' is forbidden.", node.lineno))
+            elif isinstance(node.func, ast.Attribute):
+                if node.func.attr in {"abspath", "cwd"}:
+                    findings.append(CheckFinding("FORBIDDEN_IMPLICIT_CWD", "ISOLATION", f"Implicit cwd call '.{node.func.attr}()' is forbidden.", node.lineno))
+                if node.func.attr in _SYS_PATH_MUTATORS and _is_sys_path_expr(node.func.value, sys_aliases, sys_path_aliases):
+                    findings.append(CheckFinding("FORBIDDEN_SYS_PATH_MUTATION", "ISOLATION", f"Mutating sys.path via '.{node.func.attr}()' is forbidden.", node.lineno))
+        elif isinstance(node, ast.Assign):
+            if any(_is_sys_path_target(t, sys_aliases, sys_path_aliases) for t in node.targets):
+                findings.append(CheckFinding("FORBIDDEN_SYS_PATH_MUTATION", "ISOLATION", "Assigning to sys.path is forbidden.", node.lineno))
+        elif isinstance(node, ast.AugAssign):
+            if _is_sys_path_target(node.target, sys_aliases, sys_path_aliases):
+                findings.append(CheckFinding("FORBIDDEN_SYS_PATH_MUTATION", "ISOLATION", "Mutating sys.path is forbidden.", node.lineno))
+        elif isinstance(node, ast.Delete):
+            if any(_is_sys_path_target(t, sys_aliases, sys_path_aliases) for t in node.targets):
+                findings.append(CheckFinding("FORBIDDEN_SYS_PATH_MUTATION", "ISOLATION", "Deleting from sys.path is forbidden.", node.lineno))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                dec_target = dec.func if isinstance(dec, ast.Call) else dec
+                dec_name = dec_target.id if isinstance(dec_target, ast.Name) else (dec_target.attr if isinstance(dec_target, ast.Attribute) else "")
+                if dec_name in _FORBIDDEN_CACHE_NAMES:
+                    findings.append(CheckFinding("FORBIDDEN_PROCESS_CACHE", "QUALITY", f"Process-global decorator '@{dec_name}' is forbidden.", node.lineno))
+
+    return findings

@@ -211,8 +211,9 @@ def test_compile_contracts_core_schemas_and_tier1() -> None:
     with tempfile.TemporaryDirectory(prefix="yscb_dev_s1_cmp_") as td:
         host_hp, yscb_hp = _init_minimal_workspace(Path(td))
         src_root = yscb_hp.path / "source"
-        (src_root / "core").mkdir(parents=True, exist_ok=True)
+        (src_root / "core" / "core").mkdir(parents=True, exist_ok=True)
         shutil.copy2(CORE_SRC_ROOT / "manifest.json", src_root / "core" / "manifest.json")
+        (src_root / "core" / "core" / "__init__.py").write_text('"""Core package entry stub."""\n', encoding="utf-8")
 
         demo_dir = src_root / "contracts_demo"
         demo_dir.mkdir(parents=True, exist_ok=True)
@@ -315,8 +316,9 @@ def test_dev_create_build_and_install_dogfood() -> None:
         host_hp, yscb_hp = _init_minimal_workspace(tmp_root / "author")
         src_root = yscb_hp.path / "source"
         shutil.copytree(DEV_SRC_ROOT, src_root / "dev")
-        (src_root / "core").mkdir(parents=True, exist_ok=True)
+        (src_root / "core" / "core").mkdir(parents=True, exist_ok=True)
         shutil.copy2(CORE_SRC_ROOT / "manifest.json", src_root / "core" / "manifest.json")
+        (src_root / "core" / "core" / "__init__.py").write_text('"""Core package entry stub."""\n', encoding="utf-8")
 
         loader = ProtectedModuleLoader(yscb_hp, modules_root=HostPath(str(src_root)))
         dev_art = loader.load_module_artifact(
