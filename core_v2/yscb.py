@@ -20,6 +20,9 @@ import sys
 import time
 from typing import IO, Callable, Final, Iterator, Mapping, NoReturn, Optional, Sequence
 
+__version__: Final[str] = "2.0.0.0"
+BOOTSTRAP_PROTOCOL_VERSION: Final[int] = 2
+
 DEFAULT_PROVIDER_URL = "https://raw.githubusercontent.com/ysnaive/ys-codebase/releases"
 DEFAULT_SELF_UPDATE_URL = "https://raw.githubusercontent.com/ysnaive/ys-codebase/releases/yscb.py"
 DEFAULT_YSCB_ROOT_REL = ".yscb"

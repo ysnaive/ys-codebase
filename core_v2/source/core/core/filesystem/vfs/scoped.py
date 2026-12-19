@@ -89,7 +89,6 @@ _MODULE_ISOLATED_SCHEMES: Final[frozenset[str]] = frozenset(
     {
         "config.local",
         "cache",
-        "storage",
         "storage.local",
     }
 )
@@ -206,7 +205,7 @@ def _check_single_uri_scheme_policy(
     allow_bound_grant: bool,
     bound_scheme: str,
 ) -> Optional[ErrorCode]:
-    """接收 `_VfsScopeConfig`、URI 與授權集 → 查掛載表（含鎖，無 I/O）驗核心 scheme、補償授權與 `module_id` 隔離 → 過關回傳 `None`，越權回傳 `ACCESS_DENIED`。"""
+    """接收 `_VfsScopeConfig`、URI 與授權集 → 查掛載表（含鎖，無 I/O）驗核心 scheme、補償授權、`core` 保護與 `module_id` 隔離 → 過關回傳 `None`，越權回傳 `ACCESS_DENIED`。"""
     sch = candidate_uri.scheme
     if sch in _KERNEL_ONLY_SCHEMES:
         return ErrorCode.ACCESS_DENIED
@@ -217,13 +216,18 @@ def _check_single_uri_scheme_policy(
     bound_compensated = allow_bound_grant and (bound_scheme in granted_schemes) and is_kernel_authored_bound
     if sch in _EXTRA_GRANTABLE_SCHEMES and sch not in granted_schemes and not bound_compensated:
         return ErrorCode.ACCESS_DENIED
+    first_seg = candidate_uri.rel_path.split("/", 1)[0] if candidate_uri.rel_path else ""
     if sch in ("config.local", "storage.local", "cache"):
-        first_seg = candidate_uri.rel_path.split("/", 1)[0] if candidate_uri.rel_path else ""
         if first_seg != cfg.module_id.value:
             return ErrorCode.ACCESS_DENIED
-    elif sch == "storage" and not bound_compensated:
-        first_seg = candidate_uri.rel_path.split("/", 1)[0] if candidate_uri.rel_path else ""
-        if first_seg != cfg.module_id.value:
+    elif sch == "storage":
+        if cfg.module_id != _KERNEL_MODULE_ID and first_seg.lower() == _KERNEL_MODULE_ID.value:
+            return ErrorCode.ACCESS_DENIED
+        if "storage" not in granted_schemes and not bound_compensated:
+            if first_seg != cfg.module_id.value:
+                return ErrorCode.ACCESS_DENIED
+    elif sch == "config":
+        if cfg.module_id != _KERNEL_MODULE_ID and first_seg.lower() == _KERNEL_MODULE_ID.value:
             return ErrorCode.ACCESS_DENIED
     return None
 

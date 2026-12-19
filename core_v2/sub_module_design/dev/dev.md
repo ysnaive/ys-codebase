@@ -24,8 +24,9 @@
 - **`uri_schemes.module.release`**：宣告 `target_uri = "yscb://release"`（由 Core 物化為獨立可寫目錄掛載，`dev` 為原生 `provider_module`）。
 - **`spaces.readonly`**：宣告 `entries = ["module.release://", "module.source://"]`、`include = ["module.release://**", "module.source://*/manifest.json"]`，依 Core R1-b 唯讀授權機制（源自 `AccessPolicy.extra_writable_schemes`）保護所有模組 `manifest.json` 與已發布產物；`dev` 身為宣告端透過 `ScopedVfs.*_through_readonly()` 原生穿隧寫入並自動重鎖。
 
-### 2.2 `DevConfig`（`config://dev`）
-- `check: CheckConfig`：`rule_overrides: Mapping[str, Mapping[str, tuple[str, ...]]]`（區段級 POSIX glob 檔案豁免，含 `dev/testing/*.py` 預設例外；`core` 微內核豁免於母倉 `config://dev` 宣告）與 `rule_severities: Mapping[str, str]`（`FAIL` / `WARN` / `OFF`）。
+### 2.2 `DevConfig`（`config://dev`）與隔離測試宿主橋接層
+- `check: CheckConfig`：`rule_overrides: Mapping[str, Mapping[str, tuple[str, ...]]]`（區段級 POSIX glob 檔案豁免；`core` 微內核豁免於母倉 `config://dev` 宣告）與 `rule_severities: Mapping[str, str]`（`FAIL` / `WARN` / `OFF`）。
+- **隔離測試宿主橋接層（`dev/testing/`）**：`dev/testing/*.py` 專責於測試子行程中建置與回收宿主沙盒（`WorkspaceTestFixture` / `CleanRoomTestFixture`）、隔離子行程執行與橋接測試夾具，屬測試期宿主邊界橋接層；因此 `CheckConfig.rule_overrides` 預設對 `dev` 宣告 `dev/testing/*.py` 檔案級豁免（涵蓋 `FORBIDDEN_HOST_PATHLIB`、`FORBIDDEN_OS_ENVIRON`、`FORBIDDEN_SUBPROCESS`、`FORBIDDEN_DYNAMIC_REFLECTION` 與 `FORBIDDEN_SYS_PATH_MUTATION`）。專案若於 `config://dev` 客製覆寫 `check.rule_overrides["dev"]`，須保留 `dev/testing/*.py` 對應例外以確保 `dev check dev` 正常通過。
 - `test: TestConfig`：`max_kept_sandboxes = 3`、`default_timeout_sec = 300.0`、`default_jobs = 0`。
 - `release: ReleaseConfig`：`retention: ReleaseRetentionConfig(max_revisions_per_triplet = None, max_triplets = None)`（預設兩軸皆 `None`，全版本保留不刪檔；啟用時依二維度滑動視窗將超窗舊版轉 `pruned` 並刪除實體 `.zip`）。
 
@@ -72,7 +73,7 @@
    - `@build.zip`（`for_release=False`）：編譯三契約（`tasks.index.json`、`config.schema.json`、`contributes/_schema.json`）、`ZipInfo.create_system = 3`、保留 `tests/`、排除 `.changes/` 與 `.yscbignore`。
    - 正式 `<ver>.zip`（`for_release=True`）：同上確定性封裝，額外強制排除 `tests/` 並檢核封包 ≤ `20 MiB`（`MAX_RELEASE_PACKAGE_BYTES`）。
 3. **雙軌帳本（`module.release://<mod>/index.json`）與交易回滾**：
-   - 頂層欄位完全對齊 Core 2.0 `ins_parse_remote_index`：`module_id`、`description`、`versions`（所有 `status == "active"` 升冪清單）、`releases`（以規範 `SemVer4` 為鍵，含 `version / sha256 / status / dependencies / urgency / summary / yanked`）。
+   - 頂層欄位完全對齊 Core 2.0 `ins_parse_remote_index`：`module_id`、`description`、`versions`（所有 `status == "active"` 且 `yanked == false` 之升冪清單；`release.retention` 滑動視窗裁剪仍涵蓋 `yanked: true` 之 `active` 版本以確保已撤回 `.zip` 正常淘汰轉 `pruned`，裁剪完成後再由 `versions` 剔除 `yanked: true`，`dev index-patch` 亦同步維持該不變量）、`releases`（以規範 `SemVer4` 為鍵，含 `version / sha256 / status / dependencies / urgency / summary / yanked / released_at`，其中 `released_at` 為 UTC ISO-8601 格式 `YYYY-MM-DDTHH:MM:SSZ` 且不寫入已廢棄之 `type` 欄位）。
    - 失敗回滾不變量：`dev release` 若於穿隧升版、編譯打包或寫入 `index.json` 任一環節失敗，於 `finally` 刪除已寫入之半成品 `.zip` 並原子還原 `manifest.json` 原文，同時保留 `.changes/*.json` 零遺失。
 
 ---

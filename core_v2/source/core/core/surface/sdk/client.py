@@ -116,6 +116,7 @@ _PEP440_CLAUSE_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?:===|~=|==|!=|<=|>=|<|>)[0-9A-Za-z][0-9A-Za-z.*+!_-]*$"
 )
 _ENV_GROUP_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")
+_NON_READONLY_SPACE_GRANT_SCHEMES: Final[frozenset[str]] = frozenset({"storage", "config"})
 
 
 def _is_symlink_or_reparse_path(path: Path) -> bool:
@@ -1205,7 +1206,10 @@ class _LazySdkWorkspaceContext(ConfigViewPort):
         auth_ro: dict[str, frozenset[str]] = {}
         if self._config_store is not None:
             acc_pol = resolve_vfs_access_policy(self._config_store)
-            auth_ro = {mid.value: schs for mid, schs in acc_pol.extra_writable_schemes.items()}
+            for mid, schs in acc_pol.extra_writable_schemes.items():
+                filtered = schs - _NON_READONLY_SPACE_GRANT_SCHEMES
+                if filtered:
+                    auth_ro[mid.value] = filtered
         return ContributesAggregator(
             yscb_root=self._workspace_root,
             manifests=manifests,

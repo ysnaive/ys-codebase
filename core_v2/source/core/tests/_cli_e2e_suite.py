@@ -1242,6 +1242,332 @@ def _verify_caller_mode_and_security_matrix(tmp_root: Path) -> None:
         install_signal_guard=False,
     )
     check(rc_repl_human == 0 and "repl-session-ok" in repl_human_out.getvalue())
+    _verify_wave2_updates_list_status_and_drift(tmp_root)
+
+
+def _verify_wave2_updates_list_status_and_drift(tmp_root: Path) -> None:
+    log("[SURFACE-CLI] Verifying CRITICAL update summaries, list --remote preview, status snapshots/drift & drift notice...")
+    check(
+        getattr(launcher_mod, "__version__", None) == "2.0.0.0"
+        and getattr(launcher_mod, "BOOTSTRAP_PROTOCOL_VERSION", None) == 2,
+        f"Expected yscb.py __version__=='2.0.0.0' and BOOTSTRAP_PROTOCOL_VERSION==2",
+    )
+    ws_dir = tmp_root / "ws_wave2_polish"
+    host_hp, root_hp = _init_minimal_workspace(ws_dir)
+    prov_dir = ws_dir / "provider"
+    (prov_dir / "core").mkdir(parents=True, exist_ok=True)
+    (prov_dir / "plug").mkdir(parents=True, exist_ok=True)
+    (prov_dir / "core" / "index.json").write_text(
+        json.dumps(
+            {
+                "module_id": "core",
+                "versions": ["2.0.0.0", "2.0.1.0", "2.0.2.0", "2.1.0.0"],
+                "releases": {
+                    "2.0.0.0": {"sha256": "a" * 64, "status": "active", "urgency": "optional"},
+                    "2.0.1.0": {"sha256": "b" * 64, "status": "active", "urgency": "critical", "summary": "Fix auth bypass"},
+                    "2.0.2.0": {"sha256": "c" * 64, "status": "active", "urgency": "recommended", "summary": "Fix crash"},
+                    "2.1.0.0": {"sha256": "d" * 64, "status": "active", "urgency": "optional", "summary": "Minor polish"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (prov_dir / "plug" / "index.json").write_text(
+        json.dumps(
+            {
+                "module_id": "plug",
+                "versions": ["2.0.0.0", "2.0.5.0", "2.1.0.0", "2.2.0.build", "2.3.0.0", "3.0.0.0"],
+                "releases": {
+                    "2.0.0.0": {"sha256": "a" * 64, "status": "active", "urgency": "optional"},
+                    "2.0.5.0": {"sha256": "b" * 64, "status": "pruned", "urgency": "critical", "summary": "Plug sec fix"},
+                    "2.1.0.0": {"sha256": "c" * 64, "status": "active", "urgency": "recommended", "dependencies": {"core": ">=2.1.0.0"}},
+                    "2.3.0.0": {"sha256": "e" * 64, "status": "active", "yanked": True},
+                    "3.0.0.0": {"sha256": "f" * 64, "status": "active", "urgency": "optional"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    plug_dir = root_hp.path / ".modules" / "plug"
+    plug_dir.mkdir(parents=True, exist_ok=True)
+    (plug_dir / "manifest.json").write_text(
+        json.dumps({"id": "plug", "version": "2.0.0.0", "description": "Plug"}),
+        encoding="utf-8",
+    )
+    hcfg_p = host_hp.path / "yscb.config.json"
+    hcfg = json.loads(hcfg_p.read_text(encoding="utf-8"))
+    hcfg["installed_modules"]["plug"] = {
+        "version": "2.0.0.0",
+        "provider": str(prov_dir),
+        "installed_at": "2026-11-22T00:00:00Z",
+    }
+    hcfg_p.write_text(json.dumps(hcfg, indent=2), encoding="utf-8")
+
+    # 1. CRITICAL update notice with bounded per-module summaries (max 2 + '+1 more')
+    crit_err = _MockTtyOutput(is_tty=True)
+    _p_sb = os.environ.pop("YSCB_TEST_SANDBOX", None)
+    _p_sbp = os.environ.pop("_YSCB_TEST_SANDBOX", None)
+    _p_off = os.environ.pop("YSCB_OFFLINE", None)
+    try:
+        rc_crit_list = cli_main(
+            ["list", "--cold"],
+            host_dir=host_hp,
+            yscb_root=root_hp,
+            env={"YSCB_OFFLINE": "0", "YSCB_NO_UPDATE_CHECK": "0"},
+            stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+            stdout_stream=_MockTtyOutput(is_tty=True),
+            stderr_stream=crit_err,
+            install_signal_guard=False,
+        )
+    finally:
+        if _p_sb is not None:
+            os.environ["YSCB_TEST_SANDBOX"] = _p_sb
+        if _p_sbp is not None:
+            os.environ["_YSCB_TEST_SANDBOX"] = _p_sbp
+        if _p_off is not None:
+            os.environ["YSCB_OFFLINE"] = _p_off
+    crit_txt = crit_err.getvalue()
+    check(
+        rc_crit_list == 0
+        and "[CRITICAL UPDATE]" in crit_txt
+        and "[Update Available]" not in crit_txt
+        and "Fix auth bypass" in crit_txt
+        and "Fix crash" in crit_txt
+        and "(+1 more)" in crit_txt
+        and "Minor polish" not in crit_txt,
+        f"Expected [CRITICAL UPDATE] with max-2 summaries on stderr: {crit_txt!r}",
+    )
+
+    # 2. list --remote descending order, yanked/.build filtering, upgrade preview & major_available
+    out_rem_j = _MockTtyOutput(is_tty=True)
+    rc_rem_j = cli_main(
+        ["list", "--remote", "--json", "--cold"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env={"YSCB_TEST_SANDBOX": "1", "YSCB_OFFLINE": "0"},
+        stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+        stdout_stream=out_rem_j,
+        stderr_stream=_MockTtyOutput(is_tty=True),
+        install_signal_guard=False,
+    )
+    check(rc_rem_j == 0, f"list --remote --json failed: {out_rem_j.getvalue()}")
+    rem_rows = {m["module_id"]: m for m in json.loads(out_rem_j.getvalue())["value"]["data"]["modules"]}
+    plug_row = rem_rows["plug"]
+    check(
+        plug_row.get("remote_versions") == ["3.0.0.0", "2.1.0.0", "2.0.5.0", "2.0.0.0"]
+        and plug_row.get("update_candidate") == "2.1.0.0"
+        and plug_row.get("update_urgency") == "critical"
+        and plug_row.get("major_available") == "3.0.0.0",
+        f"Unexpected list --remote plug metadata: {plug_row}",
+    )
+    out_rem_h = _MockTtyOutput(is_tty=True)
+    rc_rem_h = cli_main(
+        ["list", "--remote", "--cold"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env={"YSCB_TEST_SANDBOX": "1", "YSCB_OFFLINE": "0"},
+        stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+        stdout_stream=out_rem_h,
+        stderr_stream=_MockTtyOutput(is_tty=True),
+        install_signal_guard=False,
+    )
+    rem_h_txt = out_rem_h.getvalue()
+    check(
+        rc_rem_h == 0
+        and "-> v2.1.0.0 [critical]" in rem_h_txt
+        and "(major: v3.0.0.0)" in rem_h_txt
+        and "{" not in rem_h_txt,
+        f"Unexpected list --remote human output: {rem_h_txt!r}",
+    )
+
+    # 3. status snapshots + module_drift & entrypoint single-line drift notice (--json / status suppressed)
+    from core.metadata.config import SnapshotVault
+
+    snap_meta = SnapshotVault(host_dir=host_hp, yscb_root=root_hp).create_snapshot("wave2_snap", force=True)
+    hcfg["installed_modules"]["ghost_missing"] = {
+        "version": "1.0.0.0",
+        "provider": str(prov_dir),
+        "installed_at": "2026-11-22T00:00:00Z",
+    }
+    hcfg_p.write_text(json.dumps(hcfg, indent=2), encoding="utf-8")
+    (plug_dir / "manifest.json").write_text(
+        json.dumps({"id": "plug", "version": "1.9.0.0", "description": "Plug"}),
+        encoding="utf-8",
+    )
+    extra_dir = root_hp.path / ".modules" / "extra_mod"
+    extra_dir.mkdir(parents=True, exist_ok=True)
+    (extra_dir / "manifest.json").write_text(
+        json.dumps({"id": "extra_mod", "version": "1.0.0.0", "description": "Extra"}),
+        encoding="utf-8",
+    )
+
+    st_j_out = _MockTtyOutput(is_tty=True)
+    st_j_err = _MockTtyOutput(is_tty=True)
+    rc_st_j = cli_main(
+        ["status", "--json", "--cold"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env={"YSCB_TEST_SANDBOX": "1"},
+        stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+        stdout_stream=st_j_out,
+        stderr_stream=st_j_err,
+        install_signal_guard=False,
+    )
+    st_data = json.loads(st_j_out.getvalue())["value"]["data"]
+    drift_by_mod = {d["module_id"]: d["kind"] for d in st_data.get("module_drift", [])}
+    check(
+        rc_st_j == 0
+        and any(s.get("snapshot_id") == snap_meta.snapshot_id and s.get("tag") == "wave2_snap" for s in st_data.get("snapshots", []))
+        and drift_by_mod == {"ghost_missing": "missing", "plug": "version_mismatch", "extra_mod": "untracked_on_disk"}
+        and "[Workspace Drift]" not in st_j_err.getvalue(),
+        f"Unexpected status --json snapshots/drift: data={st_data} err={st_j_err.getvalue()!r}",
+    )
+
+    st_h_out = _MockTtyOutput(is_tty=True)
+    st_h_err = _MockTtyOutput(is_tty=True)
+    rc_st_h = cli_main(
+        ["status", "--cold"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env={"YSCB_TEST_SANDBOX": "1"},
+        stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+        stdout_stream=st_h_out,
+        stderr_stream=st_h_err,
+        install_signal_guard=False,
+    )
+    check(
+        rc_st_h == 0
+        and "Snapshots:" in st_h_out.getvalue()
+        and "Drift" in st_h_out.getvalue()
+        and "{" not in st_h_out.getvalue()
+        and "[Workspace Drift]" not in st_h_err.getvalue(),
+        f"Unexpected status human output or unexpected stderr drift on status: out={st_h_out.getvalue()!r} err={st_h_err.getvalue()!r}",
+    )
+
+    drift_list_err = _MockTtyOutput(is_tty=True)
+    rc_dl_h = cli_main(
+        ["list", "--cold"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env={"YSCB_TEST_SANDBOX": "1"},
+        stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+        stdout_stream=_MockTtyOutput(is_tty=True),
+        stderr_stream=drift_list_err,
+        install_signal_guard=False,
+    )
+    check(
+        rc_dl_h == 0
+        and "[Workspace Drift]" in drift_list_err.getvalue()
+        and "yscb restore" in drift_list_err.getvalue(),
+        f"Expected [Workspace Drift] single-line stderr notice on list --cold: {drift_list_err.getvalue()!r}",
+    )
+
+    drift_json_err = _MockTtyOutput(is_tty=True)
+    rc_dl_j = cli_main(
+        ["list", "--json", "--cold"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env={"YSCB_TEST_SANDBOX": "1"},
+        stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+        stdout_stream=_MockTtyOutput(is_tty=True),
+        stderr_stream=drift_json_err,
+        install_signal_guard=False,
+    )
+    check(
+        rc_dl_j == 0 and "[Workspace Drift]" not in drift_json_err.getvalue(),
+        f"--json must silence [Workspace Drift] stderr notice: {drift_json_err.getvalue()!r}",
+    )
+
+    # 4. restore suppresses [Workspace Drift] on stderr even while drift exists
+    drift_restore_err = _MockTtyOutput(is_tty=True)
+    _ = cli_main(
+        ["restore", "--offline", "--cold"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env={"YSCB_TEST_SANDBOX": "1", "CI": "1", "YSCB_CI_APPROVE_GATED": "1"},
+        stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+        stdout_stream=_MockTtyOutput(is_tty=True),
+        stderr_stream=drift_restore_err,
+        install_signal_guard=False,
+    )
+    check(
+        "[Workspace Drift]" not in drift_restore_err.getvalue(),
+        f"restore must silence [Workspace Drift] stderr notice: {drift_restore_err.getvalue()!r}",
+    )
+
+    # 5. restore --force verifies quiesce lease_sec==300.0 and core_mutated=True (CONTROL_STOP) even with preserved installed_at
+    force_ws = tmp_root / "ws_wave2_restore_force"
+    f_host_hp, f_root_hp = _init_minimal_workspace(force_ws)
+    f_prov = force_ws / "provider"
+    core_sha = _package_core_release_zip(f_prov, "2.0.0.0")
+    (f_prov / "core" / "index.json").write_text(
+        json.dumps(
+            {
+                "module_id": "core",
+                "versions": ["2.0.0.0"],
+                "releases": {"2.0.0.0": {"sha256": core_sha, "status": "active"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    f_cfg_p = f_host_hp.path / "yscb.config.json"
+    f_cfg = json.loads(f_cfg_p.read_text(encoding="utf-8"))
+    f_cfg["default_provider"] = str(f_prov)
+    f_cfg["installed_modules"]["core"]["provider"] = str(f_prov)
+    pinned_core_ts = "2025-02-03T04:05:06Z"
+    f_cfg["installed_modules"]["core"]["installed_at"] = pinned_core_ts
+    f_cfg_p.write_text(json.dumps(f_cfg, indent=2), encoding="utf-8")
+
+    from unittest.mock import patch
+    from core.execution.rpc import FrameKind
+    import core.surface.bootstrap.system_module as _sys_mod
+
+    captured_ctrl: list[tuple[FrameKind, dict[str, object]]] = []
+
+    def _capture_ctrl(
+        _cache_dir: HostPath,
+        _yscb_root: HostPath,
+        kind: FrameKind,
+        payload: dict[str, object],
+        *,
+        timeout_ms: int = 5000,
+    ) -> dict[str, object]:
+        _ = timeout_ms
+        captured_ctrl.append((kind, dict(payload)))
+        return {"ok": True, "epoch": 1}
+
+    force_err = _MockTtyOutput(is_tty=True)
+    with (
+        patch.object(_sys_mod, "probe_daemon_endpoint", return_value=object()),
+        patch.object(_sys_mod, "query_daemon_control", side_effect=_capture_ctrl),
+    ):
+        rc_rf = cli_main(
+            ["restore", "--force", "--cold"],
+            host_dir=f_host_hp,
+            yscb_root=f_root_hp,
+            env={"YSCB_TEST_SANDBOX": "1", "CI": "1", "YSCB_CI_APPROVE_GATED": "1"},
+            stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+            stdout_stream=_MockTtyOutput(is_tty=True),
+            stderr_stream=force_err,
+            install_signal_guard=False,
+        )
+    check(rc_rf == 0, f"restore --force failed: err={force_err.getvalue()!r}")
+    quiesce_frames = [p for k, p in captured_ctrl if k == FrameKind.CONTROL_QUIESCE]
+    stop_frames = [p for k, p in captured_ctrl if k == FrameKind.CONTROL_STOP]
+    resume_frames = [p for k, p in captured_ctrl if k == FrameKind.CONTROL_RESUME]
+    check(
+        len(quiesce_frames) == 1 and quiesce_frames[0].get("lease_sec") == 300.0,
+        f"Expected CONTROL_QUIESCE with lease_sec=300.0, got: {captured_ctrl!r}",
+    )
+    check(
+        len(stop_frames) == 1 and not resume_frames,
+        f"Expected restore --force to emit CONTROL_STOP (core_mutated=True), got: {captured_ctrl!r}",
+    )
+    f_cfg_after = json.loads(f_cfg_p.read_text(encoding="utf-8"))
+    check(
+        f_cfg_after["installed_modules"]["core"]["installed_at"] == pinned_core_ts,
+        f"Expected restore --force on unchanged core version to preserve installed_at: {f_cfg_after}",
+    )
 
 
 def _package_core_release_zip(provider_root: Path, version: str, *, status: str = "active") -> str:
@@ -1664,8 +1990,26 @@ def _verify_local_provider_launcher_update_sync(host_dir: Path, yscb_root: Path,
         same_cache_doc = json.loads(update_cache.read_text(encoding="utf-8"))
         check(same_cache_doc.get("yscb_host_drift") is False, f"Expected yscb_host_drift=False for identical launcher: {same_cache_doc}")
 
-        # (b) Updated valid yscb.py + yscb.py.sha256 in local provider -> drift detected & URL-less self-update atomically syncs
-        updated_bytes = orig_bytes + f"\n{marker_comment}\n".encode("utf-8")
+        # (a2) Same __version__ with comment tweak -> ZERO [Launcher Update] false positive
+        same_ver_bytes = orig_bytes + b"\n# SAME_VERSION_COMMENT_ONLY\n"
+        prov_yscb.write_bytes(same_ver_bytes)
+        prov_sha.write_text(f"{hashlib.sha256(same_ver_bytes).hexdigest()}  yscb.py\n", encoding="utf-8")
+        if update_cache.exists():
+            update_cache.unlink()
+        cp_same_ver = _run_yscb_subproc(
+            host_dir,
+            ["status", "--cold"],
+            extra_env={"YSCB_NO_UPDATE_CHECK": "0", "YSCB_OFFLINE": "0"},
+        )
+        check(cp_same_ver.returncode == 0 and "[Launcher Update]" not in cp_same_ver.stderr, f"Same __version__ comment tweak must not emit [Launcher Update]: {cp_same_ver.stderr!r}")
+
+        # (b) Bumped __version__ yscb.py + yscb.py.sha256 in local provider -> drift detected & URL-less self-update atomically syncs
+        bumped_src = orig_bytes.replace(
+            b'__version__: Final[str] = "2.0.0.0"',
+            b'__version__: Final[str] = "2.0.0.1"',
+            1,
+        )
+        updated_bytes = bumped_src + f"\n{marker_comment}\n".encode("utf-8")
         updated_hex = hashlib.sha256(updated_bytes).hexdigest()
         prov_yscb.write_bytes(updated_bytes)
         prov_sha.write_text(f"{updated_hex}  yscb.py\n", encoding="utf-8")
@@ -9581,10 +9925,10 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
         HostPath(upd_prov_dir / "core" / "index.json"),
         {
             "module_id": "core",
-            "versions": ["2.0.0.0", "9.9.9.9"],
+            "versions": ["2.0.0.0", "2.9.9.9"],
             "releases": {
                 "2.0.0.0": {"sha256": "a" * 64, "published_at": "2026-12-05T00:00:00Z"},
-                "9.9.9.9": {"sha256": "b" * 64, "published_at": "2026-12-05T00:00:00Z"},
+                "2.9.9.9": {"sha256": "b" * 64, "published_at": "2026-12-05T00:00:00Z"},
             },
         },
     )

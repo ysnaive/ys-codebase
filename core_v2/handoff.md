@@ -1,9 +1,9 @@
 # Core 2.0 跨對話與遠端異步開發交接快照 (`core_v2/handoff.md`)
 
 > **最後更新**：`2026-12-19`
-> **當前狀態**：**Wave 1 全閉環完工——Wave 1.1/1.2 全內核 6 大功能域 + `Honest-but-Buggy` 骨架瘦身（`2026_12_12_1032`）+ Wave 1.3 `Dev 2.0` 自舉工具鏈與自託管測試框架（`2026_12_13_1140` 全 6 支子計畫）+ Core/Dev 2.0 UX 與本地路徑語意打磨（`2026_12_19_1612`）+ 19 份 Active Living Specs 已全數落地，正式就緒邁入 Wave 2**
+> **當前狀態**：**Wave 1 全閉環 + Wave 2 開工前置與零 CLI 膨脹外部版控收口（`2026_12_19_1530`）已全數落地通過，正式就緒直接開展 Wave 2 Tier 0 模組遷移**
 > **關聯總路線圖**：[ROADMAP.md](./ROADMAP.md)
-> **關聯計畫**：[2026_12_19_1612_core_dev_v2_ux_and_path_polish](../plans/archived/2026/12/2026_12_19_1612_core_dev_v2_ux_and_path_polish/P07_walkthrough.md)（承接 [2026_12_13_1140_core_v2_dev_toolchain_umbrella](../plans/archived/2026/12/2026_12_13_1140_core_v2_dev_toolchain_umbrella/umbrella_overview.md) 與 [2026_12_12_1032_core_v2_skeleton_slimming_umbrella](../plans/archived/2026/12/2026_12_12_1032_core_v2_skeleton_slimming_umbrella/umbrella_overview.md)）
+> **關聯計畫**：[2026_12_19_1530_wave2_preflight_and_versioning_polish](../plans/2026_12_19_1530_wave2_preflight_and_versioning_polish/P07_walkthrough.md)（承接 [2026_12_19_1612_core_dev_v2_ux_and_path_polish](../plans/archived/2026/12/2026_12_19_1612_core_dev_v2_ux_and_path_polish/P07_walkthrough.md)）
 > **封存歷史基線 Tag**：`archive/core-v2-hardened`（`572ecb92`，瘦身前完整加固版）、`archive/core-v2-maximalist`（`9847b1a`）
 
 ---
@@ -40,6 +40,5 @@
 
 ## 3. 下次對話建議入口（Pick Next）
 
-1. **Wave 2 開工前置微計畫（首選）**：落地 `R01 M-01`（擴充 `AccessPolicy` 支援受控貢獻協議／`project://` 最小特權前綴）與 `R01 M-02`（`dev check` `.cwd()`/`.abspath()` 接收者精準化、`dev.md` 測試橋接層契約明文化與移除 `test_runner.py:229` 靜默 `skipTest`）。
-2. **推進 Wave 2：Tier 0 輕模組移植（`vscode-support` / `agents-workflow` / `gdrive-support`）**：基於已鎖定的 **53+38 雙層 SDK 門面**、`yscb.<mod>.sdk` 模組公開契約引用與 `dev 2.0` 工具鏈，將三大 Tier 0 模組純 `Task` 化遷移至 `core_v2/source/`。
-3. **排程跟進技術債（選配）**：視需要推進 `TODO-32`（`yscb diag`）與 `TODO-33`（Daemon 活體現場檢視）。
+1. **推進 Wave 2：Tier 0 輕模組移植（`vscode-support` / `agents-workflow` / `gdrive-support` — 首選）**：Wave 2 前置 `M-01`（`storage` 授權 + `config://core/`/`storage://core/` 鎖定）、`M-02`（`dev check` CWD 精準化與 `dev/testing/` 契約）及零膨脹外部版控收口均已就位，可直接基於已鎖定之 **53+38 雙層 SDK 門面**、`yscb.<mod>.sdk` 與 `dev 2.0` 工具鏈啟動三大 Tier 0 模組純 `Task` 化遷移。
+2. **排程跟進技術債（選配）**：視需要推進 `TODO-32`（`yscb diag`）與 `TODO-33`（Daemon 活體現場檢視）。

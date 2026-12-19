@@ -474,6 +474,34 @@ def _is_sys_path_target(tgt: ast.AST, sys_aliases: set[str], sys_path_aliases: s
     return False
 
 
+def _is_os_path_expr(expr: ast.AST, os_aliases: set[str], os_path_aliases: set[str]) -> bool:
+    if isinstance(expr, ast.Name) and expr.id in os_path_aliases:
+        return True
+    return (
+        isinstance(expr, ast.Attribute)
+        and expr.attr == "path"
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id in os_aliases
+    )
+
+
+def _is_host_path_cls_expr(expr: ast.AST, pathlib_aliases: set[str], host_path_cls_aliases: set[str]) -> bool:
+    if isinstance(expr, ast.Name) and expr.id in host_path_cls_aliases:
+        return True
+    return (
+        isinstance(expr, ast.Attribute)
+        and expr.attr in _FORBIDDEN_HOST_PATH_CLASSES
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id in pathlib_aliases
+    )
+
+
+def _is_host_path_cwd_receiver(expr: ast.AST, pathlib_aliases: set[str], host_path_cls_aliases: set[str]) -> bool:
+    if _is_host_path_cls_expr(expr, pathlib_aliases, host_path_cls_aliases):
+        return True
+    return isinstance(expr, ast.Call) and _is_host_path_cls_expr(expr.func, pathlib_aliases, host_path_cls_aliases)
+
+
 def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext) -> list[CheckFinding]:
     """針對單一業務 Python 檔執行 B/C/D 類完整靜態規則檢查，回傳原始違規清單。"""
     findings: list[CheckFinding] = []
@@ -482,9 +510,11 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
     _check_top_imports_and_defs(tree, ctx.rel_posix, findings)
 
     os_aliases: set[str] = {"os"}
+    os_path_aliases: set[str] = {"posixpath", "ntpath"}
     sys_aliases: set[str] = {"sys"}
     sys_path_aliases: set[str] = set()
     pathlib_aliases: set[str] = {"pathlib"}
+    host_path_cls_aliases: set[str] = set()
     threading_aliases: set[str] = {"threading"}
     builtins_aliases: set[str] = {"builtins"}
     io_aliases: set[str] = {"io"}
@@ -496,6 +526,13 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
                 bound = al.asname or al.name.split(".", 1)[0]
                 if al.name == "os":
                     os_aliases.add(bound)
+                elif al.name == "os.path":
+                    if al.asname is not None:
+                        os_path_aliases.add(al.asname)
+                    else:
+                        os_aliases.add("os")
+                elif al.name in {"posixpath", "ntpath"}:
+                    os_path_aliases.add(al.asname or al.name)
                 elif al.name == "sys":
                     sys_aliases.add(bound)
                 elif al.name == "pathlib":
@@ -508,10 +545,21 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
                     io_aliases.add(bound)
                 elif al.name == "functools":
                     functools_aliases.add(bound)
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "sys":
-            for al in node.names:
-                if al.name == "path":
-                    sys_path_aliases.add(al.asname or "path")
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            if node.module == "sys":
+                for al in node.names:
+                    if al.name == "path":
+                        sys_path_aliases.add(al.asname or "path")
+            elif node.module == "os":
+                for al in node.names:
+                    if al.name == "path":
+                        os_path_aliases.add(al.asname or "path")
+            elif node.module == "pathlib":
+                for al in node.names:
+                    if al.name in _FORBIDDEN_HOST_PATH_CLASSES:
+                        host_path_cls_aliases.add(al.asname or al.name)
+                    elif al.name == "*":
+                        host_path_cls_aliases.update(_FORBIDDEN_HOST_PATH_CLASSES)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -600,8 +648,10 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
                 elif fn_id in _FORBIDDEN_DYNAMIC_CALLS:
                     findings.append(CheckFinding("FORBIDDEN_DYNAMIC_REFLECTION", "QUALITY", f"Dynamic call '{fn_id}()' is forbidden.", node.lineno))
             elif isinstance(node.func, ast.Attribute):
-                if node.func.attr in {"abspath", "cwd"}:
-                    findings.append(CheckFinding("FORBIDDEN_IMPLICIT_CWD", "ISOLATION", f"Implicit cwd call '.{node.func.attr}()' is forbidden.", node.lineno))
+                if node.func.attr == "abspath" and _is_os_path_expr(node.func.value, os_aliases, os_path_aliases):
+                    findings.append(CheckFinding("FORBIDDEN_IMPLICIT_CWD", "ISOLATION", "Implicit cwd call '.abspath()' is forbidden.", node.lineno))
+                elif node.func.attr == "cwd" and _is_host_path_cwd_receiver(node.func.value, pathlib_aliases, host_path_cls_aliases):
+                    findings.append(CheckFinding("FORBIDDEN_IMPLICIT_CWD", "ISOLATION", "Implicit cwd call '.cwd()' is forbidden.", node.lineno))
                 if node.func.attr in _SYS_PATH_MUTATORS and _is_sys_path_expr(node.func.value, sys_aliases, sys_path_aliases):
                     findings.append(CheckFinding("FORBIDDEN_SYS_PATH_MUTATION", "ISOLATION", f"Mutating sys.path via '.{node.func.attr}()' is forbidden.", node.lineno))
         elif isinstance(node, ast.Assign):

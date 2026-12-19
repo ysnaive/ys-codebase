@@ -385,3 +385,113 @@ class TestDevChecker(WorkspaceTestFixture):
                 self.assertIn(needle, smf_msgs)
             chk_all = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(all=True, static_only=True)))
             self.assertEqual(chk_all.exit_code(), 1)
+
+    def test_implicit_cwd_precision_aliases_and_domain_objects(self) -> None:
+        domain_ok = self.create_mock_source_module("cwd_domain_ok")
+        _write_lines(
+            domain_ok / "domain_calls.py",
+            (
+                "from __future__ import annotations",
+                "class Workspace:",
+                "    def cwd(self) -> str:",
+                "        return 'workspace://@'",
+                "class Uri:",
+                "    def abspath(self) -> str:",
+                "        return 'workspace://@/a.txt'",
+                "def run_domain(ws: Workspace, uri: Uri) -> tuple[str, str]:",
+                "    return (ws.cwd(), uri.abspath())",
+            ),
+        )
+
+        aliases_bad = self.create_mock_source_module("cwd_aliases_bad")
+        _write_lines(
+            aliases_bad / "case_os_path_alias.py",
+            (
+                "from __future__ import annotations",
+                "import os.path as op",
+                "def f() -> str:",
+                "    return op.abspath('.')",
+            ),
+        )
+        _write_lines(
+            aliases_bad / "case_from_os_path_alias.py",
+            (
+                "from __future__ import annotations",
+                "from os import path as p",
+                "def f() -> str:",
+                "    return p.abspath('.')",
+            ),
+        )
+        _write_lines(
+            aliases_bad / "case_posixpath.py",
+            (
+                "from __future__ import annotations",
+                "import posixpath",
+                "def f() -> str:",
+                "    return posixpath.abspath('.')",
+            ),
+        )
+        _write_lines(
+            aliases_bad / "case_ntpath_alias.py",
+            (
+                "from __future__ import annotations",
+                "import ntpath as np",
+                "def f() -> str:",
+                "    return np.abspath('.')",
+            ),
+        )
+        _write_lines(
+            aliases_bad / "case_os_alias.py",
+            (
+                "from __future__ import annotations",
+                "import os as operating_sys",
+                "def f() -> str:",
+                "    return operating_sys.path.abspath('.')",
+            ),
+        )
+        _write_lines(
+            aliases_bad / "case_pathlib_cls_and_inst.py",
+            (
+                "from __future__ import annotations",
+                "from pathlib import Path as P",
+                "def f() -> tuple[object, object]:",
+                "    return (P.cwd(), P('.').cwd())",
+            ),
+        )
+        _write_lines(
+            aliases_bad / "case_pathlib_mod_attr.py",
+            (
+                "from __future__ import annotations",
+                "import pathlib",
+                "import pathlib as pl",
+                "def f() -> tuple[object, object, object]:",
+                "    return (pathlib.PosixPath('.').cwd(), pl.Path.cwd(), pl.WindowsPath('.').cwd())",
+            ),
+        )
+
+        with self.client() as cli:
+            ok_rep = assert_outcome_ok(
+                self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="cwd_domain_ok", static_only=True))
+            ).reports[0]
+            self.assertTrue(ok_rep.ok, f"Domain .cwd()/.abspath() must not trigger false positives: {ok_rep}")
+            self.assertNotIn("FORBIDDEN_IMPLICIT_CWD", _rule_ids(ok_rep))
+
+            bad_rep = assert_outcome_ok(
+                self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="cwd_aliases_bad", static_only=True))
+            ).reports[0]
+            cwd_counts: dict[str, int] = {}
+            for item in bad_rep.issues:
+                if item.rule_id == "FORBIDDEN_IMPLICIT_CWD":
+                    cwd_counts[item.file_path] = cwd_counts.get(item.file_path, 0) + 1
+            self.assertEqual(
+                cwd_counts,
+                {
+                    "case_os_path_alias.py": 1,
+                    "case_from_os_path_alias.py": 1,
+                    "case_posixpath.py": 1,
+                    "case_ntpath_alias.py": 1,
+                    "case_os_alias.py": 1,
+                    "case_pathlib_cls_and_inst.py": 2,
+                    "case_pathlib_mod_attr.py": 3,
+                },
+            )

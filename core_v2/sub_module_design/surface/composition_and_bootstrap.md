@@ -63,7 +63,7 @@
 | | `daemon start [--console\|-d]` | `CONDITIONAL` | `COLD_ONLY` | `NONE` | 單實例鎖啟動 `WorkspaceDaemon`（`-d` 走 `SingleFlightDaemonSpawner`） |
 | | `daemon stop [--force]` | `CONDITIONAL` | `COLD_ONLY` | `NONE` | 發送 `CONTROL_STOP` 並回報 `teardown_diagnostics` |
 | | `daemon reload [modules...]` | `CONDITIONAL` | `COLD_ONLY` | `NONE` | 發送 `CONTROL_RELOAD` 觸發熱重載或 `core` 異動安全停機 |
-| **套件管理** | `list [--remote]` / `status` | `SAFE` | `HYBRID` | `NONE` | 檢視已安裝模組、版本、Tier 與 `.venv` 狀態 |
+| **套件管理** | `list [--remote]` / `status` | `SAFE` | `HYBRID` | `NONE` | `list --remote` 過濾 `yanked`/`.build` 降冪呈現最新 5 版並附同 Major 升級候選／緊急度與跨主版提示；`status` 檢視工作區健康並併入近期 `snapshots`（至多 3 筆）與 `module_drift` |
 | | `reload` | `CONDITIONAL` | `COLD_ONLY` | `MUTATES_MODULES` | 依 `QUIESCE -> reload_from_mirror -> RESUME` 重物化與同步 |
 | | `install <mod[@ver]...>` | `GATED` | `COLD_ONLY` | `MUTATES_MODULES` / `MUTATES_CORE` | 完整編排見 §2.1（支援 `--provider`/`--force`/`--offline`/`--ignore-sha256`） |
 | | `update [mods...]` | `GATED` | `COLD_ONLY` | `MUTATES_MODULES` / `MUTATES_CORE` | 同 Major 鎖定升級 + `core` 先行 + 相依交集自癒 |
@@ -89,7 +89,7 @@
 ### 2.1 套件異動標準編排時序（`install` / `update` / `restore` / `remove` / `purge` / `rollback`）
 所有改變 `.modules/` 或組態矩陣之內建系統 `Task` 統一執行以下防撕裂閉環：
 1. **前置守門與單向鎖階層**：確認為頂層前景冷呼叫（`COLD_ONLY` + `SelfMutationScope`），由 `RuntimeDispatcher` 自變異守門先取得最外層跨進程 `.cache/locks/installer.lock` 排他鎖，進入交易編排時再由 `WorkspaceKernel.installer_transaction_lock()` 取得中層 `.cache/locks/tx_orchestrator.lock` （底層 `OfflinePackageEngine` 內層則持有 `.cache/locks/package_engine.lock`，嚴格遵循 `installer.lock -> tx_orchestrator.lock -> package_engine.lock` 單向無環鎖序）。
-2. **通知線上 Daemon 全域靜默**：若探測到線上 Daemon，發送 `CONTROL_QUIESCE(lease_sec=...)` 排空非核心在途任務（`finally` 中必然發送 `CONTROL_RESUME`，若更新了 `core` 則觸發 Daemon 安全停機退出，由下次 CLI `auto_spawn` 拉起新版）。
+2. **通知線上 Daemon 全域靜默**：若探測到線上 Daemon，發送 `CONTROL_QUIESCE(lease_sec=300.0)` 排空非核心在途任務（`finally` 中必然發送 `CONTROL_RESUME`，若更新了 `core` 或執行 `restore --force` 則觸發 Daemon 安全停機退出，由下次 CLI `auto_spawn` 拉起新版）。
 3. **移除前置事件（僅 `remove` / `purge`）**：先向將卸載之模組發射 `MODULE_REMOVING_EVENT_ID`（`ORDERED`），並呼叫 `SpaceRegistry.clear_dynamic_spaces(mod)` 清除其動態空間。
 4. **純離線套件引擎執行**：委派 `packaging.installer.OfflinePackageEngine` 完成 `SnapshotVault` 保護快照 $\to$ 依賴求解 $\to$ 下載校驗 $\to$ Tier 1 `.venv` 建置 $\to$ Staging 物化與 `*.tmpl` 整目錄剝離 $\to$ 原子目錄替換。
 5. **跨版資料遷移 `Task` 派發**：依 `DeploymentReport.transitions` 中 `is_upgrade == True` 且目標模組宣告 `@on_migrate` 者，經 `RuntimeDispatcher` 派發內部遷移任務（帶 `MigrationRequest(old_version, new_version)`）；**任一遷移失敗立即觸發 `SnapshotVault.restore_snapshot()` 與鏡像重物化回滾**。

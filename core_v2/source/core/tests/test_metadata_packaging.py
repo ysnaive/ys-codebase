@@ -1585,7 +1585,7 @@ upd_first = checker.check_if_due(force=False, offline=False)
 alpha_cand = next((c for c in upd_first.candidates if c.module_id == ModuleId("alpha")), None)
 if not (
     alpha_cand is not None
-    and alpha_cand.latest_version == SemVer4.parse("3.0.0")
+    and alpha_cand.latest_version == SemVer4.parse("2.1.0")
     and alpha_cand.max_urgency == ReleaseUrgency.CRITICAL
     and any("2.0.5" in s for s in alpha_cand.summaries)
     and upd_first.yscb_host_drift is False
@@ -6428,6 +6428,220 @@ def _verify_snapshot_sole_prev_copy_and_tx_local_fallback(base_root: Path) -> No
         f"Tx guard rollback mismatch: restore_calls={restore_calls} mod_local={mod_local_f.read_text(encoding='utf-8')} host_local={host_local_f.read_text(encoding='utf-8')}",
     )
 
+def _verify_update_checker_versioning_and_restore_installed_at(base_root: Path) -> None:
+    ws = base_root / "ver_polish_ws"
+    host_dir = HostPath(ws / "host")
+    yscb_root = HostPath(ws / "host" / ".yscb")
+    repo_dir = ws / "repo"
+    for d in (host_dir.path, yscb_root.path, repo_dir / "core", repo_dir / "plug"):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # 1. evaluate_module_candidate: same-major lock, effective_core filtering, and core@build exemption
+    plug_idx = RemoteModuleIndex(
+        module_id=ModuleId("plug"),
+        versions=(
+            SemVer4.parse("2.0.0.0"),
+            SemVer4.parse("2.1.0.0"),
+            SemVer4.parse("3.0.0.0"),
+        ),
+        releases={
+            "2.0.0.0": IndexReleaseRecord(version=SemVer4.parse("2.0.0.0"), sha256="a" * 64, status="active"),
+            "2.1.0.0": IndexReleaseRecord(
+                version=SemVer4.parse("2.1.0.0"),
+                sha256="b" * 64,
+                status="active",
+                dependencies={ModuleId("core"): VersionConstraint.parse(">=2.2.0.0")},
+                urgency=ReleaseUrgency.CRITICAL,
+                summary="Needs core 2.2",
+            ),
+            "3.0.0.0": IndexReleaseRecord(
+                version=SemVer4.parse("3.0.0.0"),
+                sha256="c" * 64,
+                status="active",
+                dependencies={ModuleId("core"): VersionConstraint.parse(">=2.0.0.0")},
+            ),
+        },
+    )
+    check(
+        UpdateChecker.evaluate_module_candidate(
+            ModuleId("plug"),
+            SemVer4.parse("2.0.0.0"),
+            plug_idx,
+            effective_core_version=SemVer4.parse("2.0.0.0"),
+        )
+        is None,
+        "Cross-major 3.0.0.0 and core-incompatible 2.1.0.0 must both be excluded",
+    )
+    cand_batch = UpdateChecker.evaluate_module_candidate(
+        ModuleId("plug"),
+        SemVer4.parse("2.0.0.0"),
+        plug_idx,
+        effective_core_version=SemVer4.parse("2.2.0.0"),
+    )
+    check(
+        cand_batch is not None
+        and cand_batch.latest_version == SemVer4.parse("2.1.0.0")
+        and cand_batch.max_urgency == ReleaseUrgency.CRITICAL,
+        f"Expected effective_core=2.2.0.0 to unlock plug 2.1.0.0: {cand_batch}",
+    )
+    cand_build = UpdateChecker.evaluate_module_candidate(
+        ModuleId("plug"),
+        SemVer4.parse("2.0.0.0"),
+        plug_idx,
+        effective_core_version=SemVer4.parse("2.0.0.build"),
+    )
+    check(
+        cand_build is not None and cand_build.latest_version == SemVer4.parse("2.1.0.0"),
+        f"Expected core@build to bypass core constraint filter: {cand_build}",
+    )
+
+    # 2. Subprocess check_if_due: effective_core batch upgrade, core@build exemption, and yscb.py __version__ directional drift + fallback
+    (repo_dir / "core" / "index.json").write_text(
+        json.dumps(
+            {
+                "module_id": "core",
+                "versions": ["2.0.0.0", "2.2.0.0"],
+                "releases": {
+                    "2.0.0.0": {"sha256": "a" * 64, "status": "active"},
+                    "2.2.0.0": {"sha256": "d" * 64, "status": "active"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (repo_dir / "plug" / "index.json").write_text(
+        json.dumps(
+            {
+                "module_id": "plug",
+                "versions": ["2.0.0.0", "2.1.0.0", "3.0.0.0"],
+                "releases": {
+                    "2.0.0.0": {"sha256": "a" * 64, "status": "active"},
+                    "2.1.0.0": {"sha256": "b" * 64, "status": "active", "dependencies": {"core": ">=2.2.0.0"}},
+                    "3.0.0.0": {"sha256": "c" * 64, "status": "active", "dependencies": {"core": ">=2.0.0.0"}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    uc_script = r"""
+from pathlib import Path
+import sys
+from core.foundation import HostPath, ModuleId, SemVer4
+from core.metadata.config import ConfigStore, HostConfig, InstalledModuleRecord
+from core.packaging.installer import ProviderClient, UpdateChecker
+
+host_dir = HostPath(Path(sys.argv[1]))
+yscb_root = HostPath(Path(sys.argv[2]))
+repo_dir = Path(sys.argv[3])
+remote_yscb = repo_dir / "yscb.py"
+local_yscb = host_dir.path / "yscb.py"
+
+cfg = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
+cfg.save_host_config(HostConfig(yscb_root=".yscb", default_provider=str(repo_dir), installed_modules={
+    ModuleId("core"): InstalledModuleRecord(version=SemVer4.parse("2.0.0.0"), installed_at="2025-01-01T00:00:00Z", provider=str(repo_dir)),
+    ModuleId("plug"): InstalledModuleRecord(version=SemVer4.parse("2.0.0.0"), installed_at="2025-01-01T00:00:00Z", provider=str(repo_dir)),
+}))
+prov = ProviderClient(yscb_root=yscb_root, default_provider=str(repo_dir), offline=False)
+uc = UpdateChecker(host_dir=host_dir, yscb_root=yscb_root, config_store=cfg, provider=prov, self_update_url=str(remote_yscb))
+
+local_yscb.write_text('__version__ = "2.0.0.0"\n# local\n', encoding="utf-8")
+remote_yscb.write_text('__version__ = "1.9.0.0"\n# older remote\n', encoding="utf-8")
+r1 = uc.check_if_due(force=True, offline=False)
+plug_c1 = next((c for c in r1.candidates if c.module_id == ModuleId("plug")), None)
+if not (r1.yscb_host_drift is False and plug_c1 is not None and plug_c1.latest_version == SemVer4.parse("2.1.0.0")):
+    raise SystemExit(f"Case 1 failed: {r1!r}")
+
+remote_yscb.write_text('__version__: Final[str] = "2.0.0.0"\n# same ver diff body\n', encoding="utf-8")
+r2 = uc.check_if_due(force=True, offline=False)
+if r2.yscb_host_drift is not False:
+    raise SystemExit(f"Case 2 same version drift failed: {r2!r}")
+
+remote_yscb.write_text('__version__: Final[str] = "2.0.0.1"\n', encoding="utf-8")
+r3 = uc.check_if_due(force=True, offline=False)
+if r3.yscb_host_drift is not True:
+    raise SystemExit(f"Case 3 newer version drift failed: {r3!r}")
+
+remote_yscb.write_text('# legacy launcher without version\n', encoding="utf-8")
+r4 = uc.check_if_due(force=True, offline=False)
+if r4.yscb_host_drift is not True:
+    raise SystemExit(f"Case 4 missing version sha fallback failed: {r4!r}")
+
+cfg.save_host_config(HostConfig(yscb_root=".yscb", default_provider=str(repo_dir), installed_modules={
+    ModuleId("core"): InstalledModuleRecord(version=SemVer4.parse("2.0.0.build"), installed_at="2025-01-01T00:00:00Z", provider=str(repo_dir)),
+    ModuleId("plug"): InstalledModuleRecord(version=SemVer4.parse("2.0.0.0"), installed_at="2025-01-01T00:00:00Z", provider=str(repo_dir)),
+}))
+r5 = uc.check_if_due(force=True, offline=False)
+plug_c5 = next((c for c in r5.candidates if c.module_id == ModuleId("plug")), None)
+if not (plug_c5 is not None and plug_c5.latest_version == SemVer4.parse("2.1.0.0")):
+    raise SystemExit(f"Case 5 core@build exemption failed: {r5!r}")
+"""
+    proc_uc = subprocess.run(
+        [sys.executable, "-B", "-c", uc_script, str(host_dir.path), str(yscb_root.path), str(repo_dir)],
+        env=_build_sanitized_subprocess_env(),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30.0,
+        check=False,
+    )
+    check(proc_uc.returncode == 0, f"UpdateChecker versioning subprocess failed: {proc_uc.stderr or proc_uc.stdout}")
+
+    # 3. Unchanged restore() preserves installed_at & ConfigStore.detect_installed_module_drift()
+    core_b, core_sha = _build_module_zip_bytes("core", "2.0.0.0")
+    plug_b, plug_sha = _build_module_zip_bytes("plug", "2.0.0.0", dependencies={"core": ">=2.0.0.0"})
+    (repo_dir / "core" / "2.0.0.0.zip").write_bytes(core_b)
+    (repo_dir / "core" / "index.json").write_text(
+        json.dumps({"module_id": "core", "versions": ["2.0.0.0"], "releases": {"2.0.0.0": {"sha256": core_sha, "status": "active"}}}),
+        encoding="utf-8",
+    )
+    (repo_dir / "plug" / "2.0.0.0.zip").write_bytes(plug_b)
+    (repo_dir / "plug" / "index.json").write_text(
+        json.dumps({"module_id": "plug", "versions": ["2.0.0.0"], "releases": {"2.0.0.0": {"sha256": plug_sha, "status": "active"}}}),
+        encoding="utf-8",
+    )
+    store = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
+    store.save_host_config(HostConfig(yscb_root=".yscb", default_provider=str(repo_dir), installed_modules={}))
+    vault = SnapshotVault(host_dir=host_dir, yscb_root=yscb_root, policy=SnapshotRetentionPolicy(max_snapshots=3))
+    pool = ImmutableVenvPool(yscb_root=yscb_root, cache_dir=HostPath(yscb_root.path / ".cache"))
+    vfs = VfsHub(UriMountTable(build_standard_mount_rules(host_dir, yscb_root))).for_kernel()
+    eng = OfflinePackageEngine(host_dir=host_dir, yscb_root=yscb_root, config_store=store, snapshot_vault=vault, env_pool=pool, vfs=vfs)
+    _ = eng.install((PackageRequest(ModuleId("core"), version_spec="==2.0.0.0"), PackageRequest(ModuleId("plug"), version_spec="==2.0.0.0")))
+    pinned_ts = "2025-01-02T03:04:05Z"
+    cur_c = store.load_host_config()
+    store.save_host_config(
+        HostConfig(
+            yscb_root=cur_c.yscb_root,
+            default_provider=cur_c.default_provider,
+            installed_modules={
+                m: InstalledModuleRecord(version=r.version, installed_at=pinned_ts, provider=r.provider)
+                for m, r in cur_c.installed_modules.items()
+            },
+        )
+    )
+    _ = eng.restore(offline=True)
+    after_restore = store.load_host_config()
+    check(
+        after_restore.installed_modules[ModuleId("core")].installed_at == pinned_ts
+        and after_restore.installed_modules[ModuleId("plug")].installed_at == pinned_ts,
+        f"Unchanged restore() must preserve installed_at: {after_restore.installed_modules}",
+    )
+    check(store.detect_installed_module_drift() == (), f"Expected zero drift after clean restore: {store.detect_installed_module_drift()}")
+    extra_dir = yscb_root.path / ".modules" / "extra_untracked"
+    extra_dir.mkdir(parents=True, exist_ok=True)
+    (extra_dir / "manifest.json").write_text(json.dumps({"id": "extra_untracked", "version": "1.0.0.0", "description": "Extra"}), encoding="utf-8")
+    plug_mf_p = yscb_root.path / ".modules" / "plug" / "manifest.json"
+    plug_mf_doc = json.loads(plug_mf_p.read_text(encoding="utf-8"))
+    plug_mf_doc["version"] = "1.9.0.0"
+    plug_mf_p.write_text(json.dumps(plug_mf_doc), encoding="utf-8")
+    drifts = {str(d["module_id"]): d for d in store.detect_installed_module_drift()}
+    check(
+        drifts.get("plug", {}).get("kind") == "version_mismatch"
+        and drifts.get("extra_untracked", {}).get("kind") == "untracked_on_disk",
+        f"Expected version_mismatch and untracked_on_disk drift: {drifts}",
+    )
+
+
 from contextlib import contextmanager
 from typing import Iterator
 
@@ -6514,3 +6728,9 @@ class TestMetadataPackaging(LogicalTestFixture):
 
     def test_snapshot_sole_prev_copy_and_tx_local_fallback(self) -> None:
         _verify_snapshot_sole_prev_copy_and_tx_local_fallback(self.temp_dir)
+
+    @e2e_test
+    @test_timeout(60_000)
+    def test_update_checker_versioning_and_restore_installed_at(self) -> None:
+        with _without_yscb_offline_env():
+            _verify_update_checker_versioning_and_restore_installed_at(self.temp_dir)

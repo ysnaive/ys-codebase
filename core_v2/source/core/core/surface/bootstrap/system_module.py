@@ -83,6 +83,7 @@ from core.foundation import (
     JsonValue,
     ModuleId,
     MutableJsonObject,
+    SemVer4,
     SemanticUri,
     SnapshotGen,
     SpaceId,
@@ -110,6 +111,7 @@ from core.packaging.installer import (
     PackageRequest,
     ProviderClient,
     PurgeLevel,
+    UpdateChecker,
 )
 from core.surface.cli import CLI_DEFAULT_PROVIDER_URL
 from core.surface.sdk import (
@@ -516,6 +518,14 @@ def _render_modules_list(summary: str, rows: Sequence[JsonValue]) -> str:
                 parts.append(f"(remote: {shown}{suffix})")
             else:
                 parts.append("(remote: none)")
+        upd_cand = r.get("update_candidate")
+        if type(upd_cand) is str and upd_cand:
+            upd_urg = r.get("update_urgency")
+            urg_s = f" [{upd_urg}]" if type(upd_urg) is str and upd_urg else ""
+            parts.append(f"-> v{upd_cand}{urg_s}")
+        maj_avail = r.get("major_available")
+        if type(maj_avail) is str and maj_avail:
+            parts.append(f"(major: v{maj_avail})")
         lines.append("  ".join(parts))
     return "\n".join(lines)
 
@@ -536,6 +546,33 @@ def _render_workspace_status(summary: str, data: Mapping[str, JsonValue]) -> str
         lines.append(f"  Spaces   : {data.get('registered_space_count', 0)}")
     if "venv_count" in data:
         lines.append(f"  Venvs    : {data.get('venv_count', 0)}")
+    raw_snaps = data.get("snapshots")
+    if isinstance(raw_snaps, list) and raw_snaps:
+        snap_parts: list[str] = []
+        for s_item in raw_snaps[:3]:
+            if isinstance(s_item, Mapping):
+                sid = s_item.get("snapshot_id")
+                stag = s_item.get("tag")
+                if type(sid) is str and sid:
+                    snap_parts.append(f"{sid} ({stag})" if type(stag) is str and stag else sid)
+        if snap_parts:
+            lines.append(f"  Snapshots: {', '.join(snap_parts)}")
+    raw_drift = data.get("module_drift")
+    if isinstance(raw_drift, list) and raw_drift:
+        drift_parts: list[str] = []
+        for d_item in raw_drift:
+            if isinstance(d_item, Mapping):
+                mid = d_item.get("module_id")
+                dkind = d_item.get("kind")
+                if type(mid) is str and mid and type(dkind) is str and dkind:
+                    if dkind == "version_mismatch":
+                        dv = d_item.get("disk_version")
+                        ev = d_item.get("expected_version")
+                        drift_parts.append(f"{mid} ({dv} != {ev})")
+                    else:
+                        drift_parts.append(f"{mid} ({dkind})")
+        if drift_parts:
+            lines.append(f"  Drift    : {', '.join(drift_parts)}  [run 'yscb restore']")
     return "\n".join(lines)
 
 
@@ -1680,7 +1717,7 @@ def _quiesce_online_daemon(kernel: SystemKernelPort) -> tuple[bool, Optional[int
     ep = probe_daemon_endpoint(kernel.cache_dir, kernel.yscb_root)
     if ep is None:
         return (False, None)
-    payload = DataclassCodec.encode_object(DaemonQuiesceControl(lease_sec=150.0, drain_timeout_sec=5.0))
+    payload = DataclassCodec.encode_object(DaemonQuiesceControl(lease_sec=300.0, drain_timeout_sec=5.0))
     reply = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_QUIESCE, payload, timeout_ms=8000)
     if reply is not None and reply.get("ok") is True:
         raw_ep = reply.get("epoch")
@@ -1881,6 +1918,7 @@ def _execute_package_transaction(
     removing_modules: Sequence[ModuleId] = (),
     pre_removing_resolver: Optional[Callable[[], Sequence[ModuleId]]] = None,
     force_remove: bool = False,
+    force_core_mutated: bool = False,
 ) -> DeploymentReport:
     """入k,ctx,閉包->持交易鎖編排->回Report"""
     with kernel.installer_transaction_lock(ctx.cancel_token):
@@ -1891,6 +1929,7 @@ def _execute_package_transaction(
             removing_modules=removing_modules,
             pre_removing_resolver=pre_removing_resolver,
             force_remove=force_remove,
+            force_core_mutated=force_core_mutated,
         )
 
 
@@ -1902,6 +1941,7 @@ def _execute_package_transaction_locked(
     removing_modules: Sequence[ModuleId] = (),
     pre_removing_resolver: Optional[Callable[[], Sequence[ModuleId]]] = None,
     force_remove: bool = False,
+    force_core_mutated: bool = False,
 ) -> DeploymentReport:
     # Why: 持交易鎖先令線上 Daemon 靜默排空並於 finally 喚醒，防物化撕裂。
     """入持鎖k,閉包->靜默部署或回滾->回Report"""
@@ -1936,8 +1976,10 @@ def _execute_package_transaction_locked(
             cur_mig_label = "post-deploy sync"
             try:
                 after_core_fp = _capture_core_install_fingerprint(kernel)
-                core_mutated = (before_core_fp != after_core_fp) or any(
-                    t.module_id == CORE_MODULE_ID for t in report.transitions
+                core_mutated = (
+                    force_core_mutated
+                    or (before_core_fp != after_core_fp)
+                    or any(t.module_id == CORE_MODULE_ID for t in report.transitions)
                 )
 
                 kernel.ensure_installed_tasks_indices(tuple(report.installed.keys()))
@@ -2188,6 +2230,10 @@ class PackageTaskGroup(TaskGroup):
         rows: list[JsonValue] = []
         prov_url = host_cfg.default_provider.strip() or CLI_DEFAULT_PROVIDER_URL
         prov_client = ProviderClient(yscb_root=kernel.yscb_root, default_provider=prov_url, host_dir=kernel.host_dir) if req.remote else None
+        core_rec = host_cfg.installed_modules.get(CORE_MODULE_ID)
+        effective_core: Optional[SemVer4] = (
+            core_rec.version if (core_rec is not None and not core_rec.version.is_build) else None
+        )
 
         for mod_id in sorted(host_cfg.installed_modules.keys(), key=lambda m: (0 if m == CORE_MODULE_ID else 1, m.value)):
             rec = host_cfg.installed_modules[mod_id]
@@ -2210,7 +2256,53 @@ class PackageTaskGroup(TaskGroup):
             if prov_client is not None:
                 try:
                     r_idx = prov_client.fetch_index(mod_id, provider=rec.provider or None)
-                    entry_doc["remote_versions"] = [str(v) for v in r_idx.versions]
+                    seen_rem: set[SemVer4] = set()
+                    filtered_rem: list[SemVer4] = []
+                    for rv in r_idx.versions:
+                        if rv.is_build or rv in seen_rem:
+                            continue
+                        rel_r = r_idx.releases.get(str(rv))
+                        if rel_r is not None and rel_r.yanked:
+                            continue
+                        seen_rem.add(rv)
+                        filtered_rem.append(rv)
+                    filtered_rem.sort(reverse=True)
+                    entry_doc["remote_versions"] = [str(v) for v in filtered_rem]
+                    if not rec.version.is_build:
+                        cand = UpdateChecker.evaluate_module_candidate(
+                            mod_id,
+                            rec.version,
+                            r_idx,
+                            effective_core_version=(None if mod_id == CORE_MODULE_ID else effective_core),
+                        )
+                        if cand is not None:
+                            if mod_id == CORE_MODULE_ID and (
+                                effective_core is None or cand.latest_version > effective_core
+                            ):
+                                effective_core = cand.latest_version
+                            entry_doc["update_candidate"] = str(cand.latest_version)
+                            entry_doc["update_urgency"] = cand.max_urgency.value
+                        higher_majors: list[SemVer4] = []
+                        for rv in r_idx.versions:
+                            if rv.is_build or rv.major <= rec.version.major:
+                                continue
+                            rel_m = r_idx.releases.get(str(rv))
+                            if rel_m is not None and (rel_m.status != "active" or rel_m.yanked):
+                                continue
+                            if rv not in higher_majors:
+                                higher_majors.append(rv)
+                        for rel_m in r_idx.releases.values():
+                            rv = rel_m.version
+                            if (
+                                not rv.is_build
+                                and rv.major > rec.version.major
+                                and rel_m.status == "active"
+                                and not rel_m.yanked
+                                and rv not in higher_majors
+                            ):
+                                higher_majors.append(rv)
+                        if higher_majors:
+                            entry_doc["major_available"] = str(max(higher_majors))
                 except (OSError, ValueError, YscbError):
                     entry_doc["remote_versions"] = []
             rows.append(entry_doc)
@@ -2232,6 +2324,19 @@ class PackageTaskGroup(TaskGroup):
         spaces = kernel.space_registry.list_spaces()
         cross_ws = is_active_cross_workspace_call()
         expose_physical = not cross_ws
+        try:
+            recent_snaps = kernel.snapshot_vault.list_snapshots()[:3]
+        except (OSError, ValueError, YscbError):
+            recent_snaps = ()
+        snapshots_out: list[JsonValue] = [
+            {
+                "snapshot_id": s.snapshot_id,
+                "created_at_utc": s.created_at_utc,
+                "tag": s.tag,
+            }
+            for s in recent_snaps
+        ]
+        drift_out: list[JsonValue] = list(kernel.config_store.detect_installed_module_drift())
         return SystemResultView(
             "Workspace status:",
             {
@@ -2241,6 +2346,8 @@ class PackageTaskGroup(TaskGroup):
                 "installed_module_count": len(host_cfg.installed_modules),
                 "registered_space_count": len(spaces),
                 "venv_count": len(envs),
+                "snapshots": snapshots_out,
+                "module_drift": drift_out,
             },
         )
 
@@ -2352,6 +2459,7 @@ class PackageTaskGroup(TaskGroup):
                 cancel_token=ctx.cancel_token,
             ),
             pre_removing_resolver=_resolve_restore_pruned,
+            force_core_mutated=req.force,
         )
         return SystemResultView("Workspace modules restored.", DataclassCodec.encode_object(report))
 

@@ -213,6 +213,10 @@ class UpdateChecker:
     def __init__(self, *, host_dir: HostPath, yscb_root: HostPath, config_store: ConfigStore, provider: ProviderClient, self_update_url: str) -> None:
         ...
 
+    @staticmethod
+    def evaluate_module_candidate(module_id: ModuleId, current_version: SemVer4, index: RemoteModuleIndex, *, effective_core_version: Optional[SemVer4]=None) -> Optional[UpdateCandidate]:
+        ...
+
     def check_if_due(self, *, force: bool=False, offline: bool=False) -> UpdateCheckReport:
         ...
 
@@ -231,7 +235,7 @@ __all__: tuple[str, ...] = ('AtomicPackageDeployer', 'DependencySolver', 'Deploy
 
 1. **依賴覆寫與三態自癒（`DN-15`, `DN-16`）**：
    - `index.json["releases"][ver]["dependencies"]` 永遠優先覆寫 Zip 內部 `manifest.json["dependencies"]`，且於解壓 Staging 時同步回寫入 `staging/manifest.json`，確保離線 `reload`/`rollback` 100% 冪等保留事後依賴修補。
-   - `update` 預設鎖定同 Major（`^current_version`）並優先評估 `core` 候選版號；批次完成前執行 `reconcile_installed_dependencies`：全滿足即 $O(1)$ 短路、缺相依自動補裝、過舊自動交集升級、無交集即拋 `YscbError(ErrorCode.DEPENDENCY_CONFLICT)` 並由 `SnapshotVault.restore_snapshot()` 全量回滾。
+   - `update` 與 `UpdateChecker.evaluate_module_candidate` 預設鎖定同 Major（`^current_version`）並優先評估 `core` 候選版號以計算有效 `core` 版本（`core@build` 免過濾）驗證模組依賴相容性；批次完成前執行 `reconcile_installed_dependencies`：全滿足即 $O(1)$ 短路、缺相依自動補裝、過舊自動交集升級、無交集即拋 `YscbError(ErrorCode.DEPENDENCY_CONFLICT)` 並由 `SnapshotVault.restore_snapshot()` 全量回滾。
 2. **嚴格同版動態打包與 `pruned` 自動補位（`DN-14`）**：
    - 本地 `release/<mod>/` 缺失目標 `<ver>.zip` 時，僅於 `source/<mod>/manifest.json` 之 `version == target_version` 嚴格相等時方可即時打包寫入 `.mirror/`，嚴禁版本不符混裝或直接 `copytree` 源碼進 `.modules/`。
    - `restore` 遇到已被遠端滑動視窗淘汰之 `pruned` 版本且本機無鏡像時，自動補位同 `(major, minor, patch)` 三元組最高 `active` 版本並同步更新 `yscb.config.json`。
@@ -248,4 +252,4 @@ __all__: tuple[str, ...] = ('AtomicPackageDeployer', 'DependencySolver', 'Deploy
 1. **套件完整性與安全邊界**：Zip Slip 路徑穿越、損毀 CRC、SHA-256 不符、超過 20 MiB 下載與 `--offline` 網路阻斷均精準拋錯並零殘留檔案。
 2. **`*.tmpl` 剝離與 `DeepInfiller` 測試**：部署後 `.modules/<mod>/` 不含 `configurable/`、`.yscbignore` 或任何 `*.tmpl` 檔，保留 `manifest.json`/`tasks.index.json`/`config.schema.json`/`contributes/_schema.json`；既有使用者組態值 100% 原地保留。
 3. **依賴求解與衝突回滾（`DN-15`, `DN-16`）**：`index.json` 覆寫 Zip 依賴生效、同 Major 升級鎖定、跨版本無交集拋 `DEPENDENCY_CONFLICT` 並完整還原 `SnapshotVault`；`pruned` 同三元組自動補位並更新 `yscb.config.json`。
-4. **三級清理與 `UpdateChecker`**：`NONE`/`CLEAN`/`PURGE` 精準對應五大資料空間邊界；`UpdateChecker` 離線前置寫入 `last_checked_at` 零重複逾時、跨 `pruned` 聚合 `critical`、`yscb.py` LF 漂移偵測與沙盒靜音。
+4. **三級清理與 `UpdateChecker`**：`NONE`/`CLEAN`/`PURGE` 精準對應五大資料空間邊界；`UpdateChecker` 離線前置寫入 `last_checked_at` 零重複逾時、同 Major 鎖定與有效 `core` 版本相容過濾、跨 `pruned` 聚合 `critical`、`yscb.py` 靜態 AST `__version__` 方向性比對（缺版號回退 LF-SHA256）與沙盒靜音。

@@ -2730,12 +2730,16 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
             provider_module=ModuleId("donor"),
         )
     )
-    got_pol_err = False
-    try:
-        _ = AccessPolicy(extra_writable_schemes={ModuleId("rogue"): frozenset({"storage"})})
-    except ValueError:
-        got_pol_err = True
-    check(got_pol_err, "AccessPolicy must reject granting isolated scheme 'storage' in extra_writable_schemes")
+    for locked_scheme in ("config.local", "storage.local", "cache"):
+        got_pol_err = False
+        try:
+            _ = AccessPolicy(extra_writable_schemes={ModuleId("rogue"): frozenset({locked_scheme})})
+        except ValueError:
+            got_pol_err = True
+        check(
+            got_pol_err,
+            f"AccessPolicy must reject granting isolated scheme '{locked_scheme}' in extra_writable_schemes",
+        )
     pol = AccessPolicy(extra_writable_schemes={ModuleId("rogue"): frozenset({"project"})})
     hub = VfsHub(UriMountTable(rules), access_policy=pol)
     svfs = hub.for_module(ModuleId("rogue"))
@@ -3885,6 +3889,164 @@ def _verify_r1b_authorized_readonly_and_contributed_yscb_subpath(fx_root: Path) 
     )
     check(not rogue_only_matcher(HostPath(demo_mf)), "Unauthorized rogue/readonly must not lock module.source://")
 
+
+def _verify_storage_grant_core_protection_and_readonly_filter(fx_root: Path) -> None:
+    from functools import partial
+    import json
+    from core.execution.runtime import build_workspace_module_services_factory, resolve_vfs_access_policy
+    from core.metadata.config import ConfigStore
+    from core.metadata.contributes import ContributesAggregator
+    from core.surface.bootstrap.factory import WorkspaceKernel
+    from core.surface.sdk.client import _LazySdkWorkspaceContext
+
+    ws = fx_root / "storage_grant_ws"
+    host_p = ws / "host"
+    yscb_p = host_p / ".yscb"
+    proj_p = host_p / "project"
+    for d_rel in ("config/core", "config/victim", "storage/core", "storage/victim", "storage/worker"):
+        (yscb_p / d_rel).mkdir(parents=True, exist_ok=True)
+    proj_p.mkdir(parents=True, exist_ok=True)
+
+    rw_caps = (
+        VfsCapabilities.READABLE
+        | VfsCapabilities.WRITABLE
+        | VfsCapabilities.PERSISTENT
+        | VfsCapabilities.ENUMERABLE
+        | VfsCapabilities.PHYSICAL_PATH
+    )
+    extra_rules = (
+        MountRule(scheme="cfg.alias", target_uri=SemanticUri.parse("config://"), capabilities=rw_caps),
+        MountRule(scheme="sto.alias", target_uri=SemanticUri.parse("storage://"), capabilities=rw_caps),
+        MountRule(scheme="cfg.phys", target_path=HostPath(yscb_p / "config"), capabilities=rw_caps),
+        MountRule(scheme="sto.phys", target_path=HostPath(yscb_p / "storage"), capabilities=rw_caps),
+    )
+    pol = AccessPolicy(
+        extra_writable_schemes={
+            ModuleId("grantmod"): frozenset({"storage", "config"}),
+            ModuleId("combo"): frozenset({"storage", "config", "module.source"}),
+        }
+    )
+    rules = build_standard_mount_rules(HostPath(host_p), HostPath(yscb_p), project_root=HostPath(proj_p), extra_rules=extra_rules)
+    hub = VfsHub(UriMountTable(rules), access_policy=pol)
+
+    worker_vfs = hub.for_module(ModuleId("worker"))
+    worker_vfs.write_text("storage://@/self.txt", "mine")
+    check(worker_vfs.read_text("storage://worker/self.txt") == "mine", "Un-granted module must write own storage://@/")
+    for denied_uri in ("storage://victim/hijack.txt", "storage://core/hijack.txt", "config://victim/x.json", "config://core/x.json"):
+        expect_yscb_code(partial(worker_vfs.write_text, denied_uri, "bad"), ErrorCode.ACCESS_DENIED)
+
+    grant_vfs = hub.for_module(ModuleId("grantmod"))
+    grant_vfs.write_text("storage://victim/shared.txt", "shared")
+    grant_vfs.write_text("storage://@/own.txt", "own")
+    grant_vfs.write_text("config://victim/config.project.json", "{}")
+    check(grant_vfs.read_text("storage://victim/shared.txt") == "shared", "Granted module must write storage://victim/")
+    check(grant_vfs.read_text("config://victim/config.project.json") == "{}", "Granted module must write config://victim/")
+
+    for core_denied in (
+        "storage://core/hijack.txt",
+        "storage://CORE/hijack.txt",
+        "config://core/config.project.json",
+        "config://CORE/config.project.json",
+        "sto.alias://core/hijack.txt",
+        "cfg.alias://core/config.project.json",
+        "sto.phys://core/hijack.txt",
+        "cfg.phys://core/config.project.json",
+    ):
+        expect_yscb_code(partial(grant_vfs.write_text, core_denied, "bad"), ErrorCode.ACCESS_DENIED)
+    expect_yscb_code(lambda: grant_vfs.mkdir("storage://core"), ErrorCode.ACCESS_DENIED)
+    expect_yscb_code(lambda: grant_vfs.mkdir("config://core"), ErrorCode.ACCESS_DENIED)
+
+    kvfs = hub.for_kernel()
+    kvfs.write_text("storage://core/kernel_ok.txt", "ok")
+    kvfs.write_text("config://core/kernel_ok.json", "{}")
+
+    (host_p / "yscb.config.json").write_text(
+        json.dumps(
+            {
+                "yscb_root": ".yscb",
+                "default_provider": "file://local",
+                "installed_modules": {},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    core_cfg_path = yscb_p / "config" / "core" / "config.project.json"
+    core_cfg_path.write_text(
+        json.dumps(
+            {
+                "project_root": "project",
+                "vfs_access": {
+                    "extra_writable_schemes": {
+                        "grantmod": ["storage", "config"],
+                        "combo": ["storage", "config", "module.source"],
+                    }
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    cfg_store = ConfigStore(host_dir=HostPath(host_p), yscb_root=HostPath(yscb_p))
+    resolved_pol = resolve_vfs_access_policy(cfg_store)
+    check(
+        resolved_pol.extra_writable_schemes.get(ModuleId("grantmod")) == frozenset({"storage", "config"}),
+        "resolve_vfs_access_policy must allow granting 'storage' and 'config'",
+    )
+
+    fac = build_workspace_module_services_factory(HostPath(host_p), HostPath(yscb_p))
+    svc_grant = fac(ModuleId("grantmod"))
+    svc_grant.vfs.write_text("storage://victim/from_svc.txt", "ok")
+    expect_yscb_code(lambda: svc_grant.vfs.write_text("storage://core/from_svc.txt", "bad"), ErrorCode.ACCESS_DENIED)
+    expect_yscb_code(lambda: svc_grant.vfs.write_text("config://core/from_svc.json", "{}"), ErrorCode.ACCESS_DENIED)
+    svc_defaults = getattr(svc_grant.contributes_loader, "__defaults__", ()) or ()
+    svc_agg = next((obj for obj in svc_defaults if isinstance(obj, ContributesAggregator)), None)
+    check(svc_agg is not None, "Expected ContributesAggregator bound in services factory")
+    if svc_agg is not None:
+        check("grantmod" not in svc_agg._authorized_readonly_schemes, "services must exclude storage/config-only module")
+        check(
+            svc_agg._authorized_readonly_schemes.get("combo") == frozenset({"module.source"}),
+            f"services must filter storage/config from authorized_readonly_schemes: {svc_agg._authorized_readonly_schemes}",
+        )
+
+    kernel = WorkspaceKernel(
+        host_dir=HostPath(host_p),
+        yscb_root=HostPath(yscb_p),
+        is_daemon_host=False,
+        force_cold=True,
+        extra_modules=(),
+        yscb_script_path=None,
+        allow_auto_spawn=False,
+    )
+    try:
+        check("grantmod" not in kernel._authorized_readonly_schemes, "WorkspaceKernel must exclude storage/config-only module")
+        check(
+            kernel._authorized_readonly_schemes.get("combo") == frozenset({"module.source"}),
+            f"WorkspaceKernel must filter storage/config: {kernel._authorized_readonly_schemes}",
+        )
+        check(
+            "grantmod" not in kernel._contributes._authorized_readonly_schemes
+            and kernel._contributes._authorized_readonly_schemes.get("combo") == frozenset({"module.source"}),
+            "WorkspaceKernel contributes aggregator must filter storage/config",
+        )
+    finally:
+        kernel.close()
+
+    sdk_ctx = _LazySdkWorkspaceContext(HostPath(yscb_p))
+    check(sdk_ctx._contributes is not None, "Expected SDK context contributes aggregator")
+    if sdk_ctx._contributes is not None:
+        sdk_ro = sdk_ctx._contributes._authorized_readonly_schemes
+        check("grantmod" not in sdk_ro, "SDK client must exclude storage/config-only module")
+        check(sdk_ro.get("combo") == frozenset({"module.source"}), f"SDK client must filter storage/config: {sdk_ro}")
+
+    for bad_scheme in ("config.local", "storage.local", "cache"):
+        core_cfg_path.write_text(
+            json.dumps({"vfs_access": {"extra_writable_schemes": {"rogue": [bad_scheme]}}}, indent=2),
+            encoding="utf-8",
+        )
+        cfg_store.reload()
+        expect_yscb_code(lambda: resolve_vfs_access_policy(cfg_store), ErrorCode.CONFIG_INVALID)
+
 from dev.testing import LogicalTestFixture
 
 
@@ -3941,3 +4103,6 @@ class TestVfsStorageSpace(LogicalTestFixture):
 
     def test_r1b_authorized_readonly_and_contributed_yscb_subpath(self) -> None:
         _verify_r1b_authorized_readonly_and_contributed_yscb_subpath(self.temp_dir)
+
+    def test_storage_grant_core_protection_and_readonly_filter(self) -> None:
+        _verify_storage_grant_core_protection_and_readonly_filter(self.temp_dir)

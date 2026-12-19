@@ -38,6 +38,7 @@ from core.filesystem.fs import (
     is_symlink_or_reparse,
     read_nofollow_regular_bytes,
     resolve_contained_subpath,
+    try_resolve_contained_subpath,
     walk_nonsymlink_dir_tree,
 )
 from core.foundation.codec import (
@@ -70,7 +71,7 @@ from core.foundation.primitives import (
     validate_relative_segment,
 )
 from core.foundation.profiler import is_sensitive_key, redact_sensitive_value
-from core.metadata.config.manifest import cfg_assert_not_reserved_module_id
+from core.metadata.config.manifest import CFG_RESERVED_NON_MODULE_IDS, cfg_assert_not_reserved_module_id
 from core.metadata.config.infill import (
     DeepInfiller,
     cfg_clone_json_object,
@@ -2196,6 +2197,118 @@ class ConfigStore:
                 allow_nan=False,
             ).encode("utf-8")
             return hashlib.sha256(payload).hexdigest()
+
+    def detect_installed_module_drift(self) -> tuple[MutableJsonObject, ...]:
+        """無參唯讀偵測模組漂移 -> 持 _guard 比對 yscb.config.json 與 .modules/<mod>/manifest.json -> 回排序漂移項目元組。"""
+        with self._guard:
+            try:
+                host_cfg = self.load_host_config()
+            except (OSError, ValueError, YscbError):
+                return ()
+
+            disk_versions: dict[ModuleId, Optional[SemVer4]] = {}
+            disk_has_manifest: set[ModuleId] = set()
+            modules_dir = try_resolve_contained_subpath(self._yscb_root, _CFG_MODULES_DIRNAME)
+            if (
+                modules_dir is not None
+                and os.path.isdir(str(modules_dir))
+                and not is_symlink_or_reparse(str(modules_dir))
+            ):
+                try:
+                    with os.scandir(str(modules_dir)) as it:
+                        entries = list(it)
+                except OSError:
+                    entries = []
+                for ent in entries:
+                    if (
+                        ent.name.startswith(".")
+                        or ent.name.startswith(IGNORED_FS_PREFIXES)
+                        or is_atomic_staging_filename(ent.name)
+                        or ent.name in CFG_RESERVED_NON_MODULE_IDS
+                        or ent.is_symlink()
+                        or is_symlink_or_reparse(ent.path)
+                        or not ent.is_dir(follow_symlinks=False)
+                    ):
+                        continue
+                    try:
+                        mod_id = ModuleId(ent.name)
+                    except ValueError:
+                        continue
+                    mf_hp = try_resolve_contained_subpath(modules_dir, mod_id.value, "manifest.json")
+                    if mf_hp is None or not os.path.lexists(str(mf_hp)):
+                        continue
+                    disk_has_manifest.add(mod_id)
+                    try:
+                        mf_doc = _cfg_read_strict_json_file(
+                            modules_dir,
+                            mod_id.value,
+                            "manifest.json",
+                            required=False,
+                        )
+                    except YscbError:
+                        mf_doc = None
+                    parsed_ver: Optional[SemVer4] = None
+                    if mf_doc is not None and type(mf_doc.get("version")) is str:
+                        try:
+                            parsed_ver = SemVer4.parse(str(mf_doc["version"]))
+                        except ValueError:
+                            parsed_ver = None
+                    disk_versions[mod_id] = parsed_ver
+
+            drifts: list[tuple[tuple[int, str], MutableJsonObject]] = []
+            for mod_id, inst_rec in host_cfg.installed_modules.items():
+                sort_key = (0 if mod_id == _CFG_CORE_ID else 1, mod_id.value)
+                if mod_id not in disk_has_manifest or disk_versions.get(mod_id) is None:
+                    drifts.append(
+                        (
+                            sort_key,
+                            {
+                                "module_id": mod_id.value,
+                                "kind": "missing",
+                                "expected_version": str(inst_rec.version),
+                                "disk_version": None,
+                            },
+                        )
+                    )
+                    continue
+                disk_ver = disk_versions[mod_id]
+                if disk_ver is None:
+                    continue
+                version_matches = (
+                    (disk_ver.triple() == inst_rec.version.triple())
+                    if inst_rec.version.is_build
+                    else (disk_ver == inst_rec.version)
+                )
+                if not version_matches:
+                    drifts.append(
+                        (
+                            sort_key,
+                            {
+                                "module_id": mod_id.value,
+                                "kind": "version_mismatch",
+                                "expected_version": str(inst_rec.version),
+                                "disk_version": str(disk_ver),
+                            },
+                        )
+                    )
+
+            for mod_id in disk_has_manifest:
+                if mod_id not in host_cfg.installed_modules and mod_id != _CFG_CORE_ID:
+                    disk_ver = disk_versions.get(mod_id)
+                    drifts.append(
+                        (
+                            (1, mod_id.value),
+                            {
+                                "module_id": mod_id.value,
+                                "kind": "untracked_on_disk",
+                                "expected_version": None,
+                                "disk_version": str(disk_ver) if disk_ver is not None else None,
+                            },
+                        )
+                    )
+
+            drifts.sort(key=lambda pair: pair[0])
+            return tuple(item for _k, item in drifts)
 
     def reload(self) -> None:
         """無參重載快取 -> 持 _guard 清空 _module_cache 迫使後續讀取重驗 stat -> 回傳 None。"""

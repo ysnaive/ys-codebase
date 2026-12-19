@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 from http.client import HTTPException
 import io
@@ -49,7 +50,9 @@ from core.packaging.installer.provider import (
     ins_is_provider_offline,
     ins_resolve_file_uri_to_host_path,
 )
+from core.packaging.installer.solver import ins_version_satisfies_constraint
 
+_CORE_MODULE_ID: Final[ModuleId] = ModuleId("core")
 _URGENCY_RANK: Final[tuple[tuple[ReleaseUrgency, int], ...]] = (
     (ReleaseUrgency.OPTIONAL, 1),
     (ReleaseUrgency.RECOMMENDED, 2),
@@ -71,6 +74,38 @@ def _normalize_lf_sha256(raw_bytes: bytes) -> str:
     """入raw_bytes -> 正規化CRLF/CR為LF後計算SHA-256十六進位摘要（無I/O） -> 回64碼hex字串。"""
     lf_bytes = raw_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     return hashlib.sha256(lf_bytes).hexdigest()
+
+
+def _extract_launcher_version_static(raw_bytes: bytes) -> Optional[SemVer4]:
+    # Why: 透過純靜態 AST 解析頂層 __version__ 字串常數，嚴禁 import 宿主啟動器執行任意頂層代碼。
+    """入腳本位元組 -> 經ast.parse讀取頂層__version__字串常數並轉為SemVer4 -> 回SemVer4或None。"""
+    try:
+        tree = ast.parse(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, SyntaxError, ValueError, RecursionError):
+        return None
+    raw_ver: Optional[str] = None
+    for stmt in tree.body:
+        if isinstance(stmt, ast.AnnAssign):
+            if (
+                isinstance(stmt.target, ast.Name)
+                and stmt.target.id == "__version__"
+                and isinstance(stmt.value, ast.Constant)
+                and type(stmt.value.value) is str
+            ):
+                raw_ver = stmt.value.value
+        elif isinstance(stmt, ast.Assign):
+            if (
+                any(isinstance(t, ast.Name) and t.id == "__version__" for t in stmt.targets)
+                and isinstance(stmt.value, ast.Constant)
+                and type(stmt.value.value) is str
+            ):
+                raw_ver = stmt.value.value
+    if raw_ver is None:
+        return None
+    try:
+        return SemVer4.parse(raw_ver)
+    except ValueError:
+        return None
 
 
 def _decode_cached_candidates(raw_items: object) -> tuple[UpdateCandidate, ...]:
@@ -122,71 +157,6 @@ def _encode_candidates_json(candidates: tuple[UpdateCandidate, ...]) -> list[Jso
         }
         for cand in candidates
     ]
-
-
-def _evaluate_module_candidate(
-    module_id: ModuleId,
-    current_version: SemVer4,
-    index: RemoteModuleIndex,
-) -> Optional[UpdateCandidate]:
-    """入ModuleId、當前版號與遠端索引 -> 篩選高於現版之穩定版並彙整最高緊急度與變更摘要 -> 回UpdateCandidate或None。"""
-    active_newer: list[SemVer4] = []
-    for cand_v in index.versions:
-        if cand_v.is_build or cand_v <= current_version:
-            continue
-        rel_rec = index.releases.get(str(cand_v))
-        if rel_rec is not None and (rel_rec.status != "active" or rel_rec.yanked):
-            continue
-        active_newer.append(cand_v)
-    for rel_rec in index.releases.values():
-        cand_v = rel_rec.version
-        if (
-            not cand_v.is_build
-            and cand_v > current_version
-            and rel_rec.status == "active"
-            and not rel_rec.yanked
-            and cand_v not in active_newer
-        ):
-            active_newer.append(cand_v)
-
-    if not active_newer:
-        return None
-    latest_ver = max(active_newer)
-
-    intermediate_vers: set[SemVer4] = set()
-    for v in index.versions:
-        if not v.is_build and current_version < v <= latest_ver:
-            rec = index.releases.get(str(v))
-            if rec is None or not rec.yanked:
-                intermediate_vers.add(v)
-    for rec in index.releases.values():
-        if not rec.version.is_build and not rec.yanked and current_version < rec.version <= latest_ver:
-            intermediate_vers.add(rec.version)
-
-    max_urg = ReleaseUrgency.OPTIONAL
-    has_any_rec = False
-    collected_summaries: list[str] = []
-    for step_ver in sorted(intermediate_vers):
-        rec = index.releases.get(str(step_ver))
-        if rec is None:
-            continue
-        has_any_rec = True
-        if _rank_for_urgency(rec.urgency) > _rank_for_urgency(max_urg):
-            max_urg = rec.urgency
-        clean_sum = rec.summary.strip()
-        if clean_sum and clean_sum not in collected_summaries:
-            collected_summaries.append(clean_sum)
-
-    if not has_any_rec:
-        max_urg = ReleaseUrgency.RECOMMENDED
-
-    return UpdateCandidate(
-        module_id=module_id,
-        current_version=current_version,
-        latest_version=latest_ver,
-        max_urgency=max_urg,
-        summaries=tuple(collected_summaries),
-    )
 
 
 def _fetch_remote_or_local_yscb_bytes(
@@ -323,8 +293,97 @@ class UpdateChecker:
         except (OSError, ValueError, YscbError):
             pass
 
+    @staticmethod
+    def evaluate_module_candidate(
+        module_id: ModuleId,
+        current_version: SemVer4,
+        index: RemoteModuleIndex,
+        *,
+        effective_core_version: Optional[SemVer4] = None,
+    ) -> Optional[UpdateCandidate]:
+        """入ModuleId、現版、遠端索引與選配有效core版號 -> 同Major鎖定並驗證core相容後彙整緊急度與摘要 -> 回UpdateCandidate或None。"""
+        check_core = (
+            module_id != _CORE_MODULE_ID
+            and effective_core_version is not None
+            and not effective_core_version.is_build
+        )
+        active_newer: list[SemVer4] = []
+        for cand_v in index.versions:
+            if cand_v.is_build or cand_v <= current_version or cand_v.major != current_version.major:
+                continue
+            rel_rec = index.releases.get(str(cand_v))
+            if rel_rec is not None and (rel_rec.status != "active" or rel_rec.yanked):
+                continue
+            if check_core and effective_core_version is not None and rel_rec is not None:
+                core_constraint = rel_rec.dependencies.get(_CORE_MODULE_ID)
+                if core_constraint is not None and not ins_version_satisfies_constraint(
+                    effective_core_version,
+                    core_constraint,
+                ):
+                    continue
+            if cand_v not in active_newer:
+                active_newer.append(cand_v)
+        for rel_rec in index.releases.values():
+            cand_v = rel_rec.version
+            if (
+                cand_v.is_build
+                or cand_v <= current_version
+                or cand_v.major != current_version.major
+                or rel_rec.status != "active"
+                or rel_rec.yanked
+                or cand_v in active_newer
+            ):
+                continue
+            if check_core and effective_core_version is not None:
+                core_constraint = rel_rec.dependencies.get(_CORE_MODULE_ID)
+                if core_constraint is not None and not ins_version_satisfies_constraint(
+                    effective_core_version,
+                    core_constraint,
+                ):
+                    continue
+            active_newer.append(cand_v)
+
+        if not active_newer:
+            return None
+        latest_ver = max(active_newer)
+
+        intermediate_vers: set[SemVer4] = set()
+        for v in index.versions:
+            if not v.is_build and current_version < v <= latest_ver:
+                rec = index.releases.get(str(v))
+                if rec is None or not rec.yanked:
+                    intermediate_vers.add(v)
+        for rec in index.releases.values():
+            if not rec.version.is_build and not rec.yanked and current_version < rec.version <= latest_ver:
+                intermediate_vers.add(rec.version)
+
+        max_urg = ReleaseUrgency.OPTIONAL
+        has_any_rec = False
+        collected_summaries: list[str] = []
+        for step_ver in sorted(intermediate_vers):
+            rec = index.releases.get(str(step_ver))
+            if rec is None:
+                continue
+            has_any_rec = True
+            if _rank_for_urgency(rec.urgency) > _rank_for_urgency(max_urg):
+                max_urg = rec.urgency
+            clean_sum = rec.summary.strip()
+            if clean_sum and clean_sum not in collected_summaries:
+                collected_summaries.append(clean_sum)
+
+        if not has_any_rec:
+            max_urg = ReleaseUrgency.RECOMMENDED
+
+        return UpdateCandidate(
+            module_id=module_id,
+            current_version=current_version,
+            latest_version=latest_ver,
+            max_urgency=max_urg,
+            summaries=tuple(collected_summaries),
+        )
+
     def _detect_host_script_drift(self) -> bool:
-        """入self -> 比對本機yscb.py與遠端來源LF正規化後之SHA-256摘要 -> 不一致回True，離線或一致回False。"""
+        """入self -> 優先以靜態解析__version__方向比對本機與遠端yscb.py，任一方缺版號時回退LF-SHA256比對 -> 回bool。"""
         if not self._self_update_url or ins_is_provider_offline(self._provider):
             return False
         local_script_hp = try_resolve_contained_subpath(self._host_dir, "yscb.py")
@@ -343,6 +402,10 @@ class UpdateChecker:
         )
         if remote_bytes is None:
             return False
+        local_ver = _extract_launcher_version_static(local_bytes)
+        remote_ver = _extract_launcher_version_static(remote_bytes)
+        if local_ver is not None and remote_ver is not None:
+            return remote_ver > local_ver
         return _normalize_lf_sha256(local_bytes) != _normalize_lf_sha256(remote_bytes)
 
     def check_if_due(self, *, force: bool = False, offline: bool = False) -> UpdateCheckReport:
@@ -398,6 +461,10 @@ class UpdateChecker:
             return UpdateCheckReport(checked_at_utc=now_utc, throttled=False)
 
         found_candidates: list[UpdateCandidate] = []
+        core_inst = host_cfg.installed_modules.get(_CORE_MODULE_ID)
+        effective_core: Optional[SemVer4] = (
+            core_inst.version if (core_inst is not None and not core_inst.version.is_build) else None
+        )
         ordered_mods = sorted(
             host_cfg.installed_modules.keys(),
             key=lambda m: (0 if m.value == "core" else 1, m.value),
@@ -411,9 +478,21 @@ class UpdateChecker:
                 idx = self._provider.fetch_index(mod_id, provider=mod_prov if mod_prov else None, timeout_sec=self.DEFAULT_TIMEOUT_SEC)
             except (YscbError, OSError, ValueError):
                 continue
-            cand = _evaluate_module_candidate(mod_id, inst_rec.version, idx)
-            if cand is not None:
-                found_candidates.append(cand)
+            if mod_id == _CORE_MODULE_ID:
+                cand = self.evaluate_module_candidate(mod_id, inst_rec.version, idx)
+                if cand is not None:
+                    found_candidates.append(cand)
+                    if effective_core is None or cand.latest_version > effective_core:
+                        effective_core = cand.latest_version
+            else:
+                cand = self.evaluate_module_candidate(
+                    mod_id,
+                    inst_rec.version,
+                    idx,
+                    effective_core_version=effective_core,
+                )
+                if cand is not None:
+                    found_candidates.append(cand)
 
         host_drift = self._detect_host_script_drift()
         final_cands = tuple(found_candidates)

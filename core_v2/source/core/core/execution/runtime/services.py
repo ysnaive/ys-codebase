@@ -90,8 +90,9 @@ _DEFAULT_VFS_EXTRA_WRITABLE_SCHEMES: Final[tuple[tuple[str, tuple[str, ...]], ..
 )
 _DEFAULT_VFS_READONLY_TUNNEL_MODULES: Final[frozenset[str]] = frozenset({"dev"})
 _GRANTABLE_VFS_SCHEMES: Final[frozenset[str]] = frozenset(
-    {"module.source", "module.build", "config"}
+    {"module.source", "module.build", "config", "storage"}
 )
+_NON_READONLY_SPACE_GRANT_SCHEMES: Final[frozenset[str]] = frozenset({"storage", "config"})
 _VFS_ACCESS_CONFIG_KEYS: Final[frozenset[str]] = frozenset(
     {"extra_writable_schemes", "readonly_tunnel_modules"}
 )
@@ -212,7 +213,7 @@ def resolve_vfs_access_policy(config_view: ConfigViewPort) -> AccessPolicy:
         raise YscbError(
             ErrorCode.CONFIG_INVALID,
             f"Invalid config://core 'vfs_access' policy: {exc}",
-            remediation="Only grantable schemes ('module.source', 'module.build', 'config') may be configured in 'vfs_access.extra_writable_schemes'.",
+            remediation="Only grantable schemes ('module.source', 'module.build', 'config', 'storage') may be configured in 'vfs_access.extra_writable_schemes'.",
         ) from exc
 _RESERVED_NON_MODULE_IDS: Final[frozenset[str]] = frozenset({"locks", "wheels", "daemon", "project", "logs"})
 _MEM_RW_CAPS: Final[VfsCapabilities] = (
@@ -870,9 +871,11 @@ def _create_workspace_services_factory_impl(
             hub = cached_hub_agg[0].hub
         else:
             acc_policy = resolve_vfs_access_policy(eff_cfg)
-            auth_ro_schemes: dict[str, frozenset[str]] = {
-                mid.value: schs for mid, schs in acc_policy.extra_writable_schemes.items()
-            }
+            auth_ro_schemes: dict[str, frozenset[str]] = {}
+            for mid, schs in acc_policy.extra_writable_schemes.items():
+                filtered = schs - _NON_READONLY_SPACE_GRANT_SCHEMES
+                if filtered:
+                    auth_ro_schemes[mid.value] = filtered
             if contributes_aggregator is not None:
                 agg = contributes_aggregator
             else:

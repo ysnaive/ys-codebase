@@ -145,6 +145,9 @@ class ConfigStore:
     def fingerprint(self) -> str:
         ...
 
+    def detect_installed_module_drift(self) -> tuple[MutableJsonObject, ...]:
+        ...
+
     def reload(self) -> None:
         ...
 

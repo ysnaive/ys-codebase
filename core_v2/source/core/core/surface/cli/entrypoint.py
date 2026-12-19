@@ -61,7 +61,7 @@ from core.foundation import (
     require_pure_int,
     safe_exception_summary,
 )
-from core.metadata.config import ConfigStore, HostConfig, parse_locale_chain_tokens
+from core.metadata.config import ConfigStore, HostConfig, ReleaseUrgency, parse_locale_chain_tokens
 from core.surface.cli.approval import ApprovalTokenStore, evaluate_security_gate
 from core.surface.cli.caller_mode import (
     CallerEnvironment,
@@ -83,6 +83,9 @@ from core.surface.sdk import ExitCodeProvider
 CLI_DEFAULT_PROVIDER_URL: Final[str] = "https://raw.githubusercontent.com/ysnaive/ys-codebase/releases"
 CLI_DEFAULT_SELF_UPDATE_URL: Final[str] = "https://raw.githubusercontent.com/ysnaive/ys-codebase/releases/yscb.py"
 _TRUTHY_ENV_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+_DRIFT_NOTICE_SUPPRESSED_TASKS: Final[frozenset[str]] = frozenset(
+    {"core.restore", "core.reload", "core.rollback", "core.status"}
+)
 _CLI_CANCEL_SIGNALS: Final[tuple[int, ...]] = (
     (int(signal.SIGINT), int(signal.SIGTERM), int(signal.SIGBREAK))
     if IS_WINDOWS
@@ -784,15 +787,59 @@ def _maybe_emit_update_notice(
                 f"{c.module_id.value} ({c.current_version} -> {c.latest_version})"
                 for c in report.candidates
             )
-            _safe_write_cli_stream(
-                stderr_stream,
-                f"[Update Available] {mods_str}. Run 'yscb update' to upgrade.\n",
-            )
+            has_critical = any(c.max_urgency == ReleaseUrgency.CRITICAL for c in report.candidates)
+            if has_critical:
+                notice_lines: list[str] = [
+                    f"[CRITICAL UPDATE] {mods_str}. Run 'yscb update' to upgrade."
+                ]
+                for cand in report.candidates:
+                    if not cand.summaries:
+                        continue
+                    shown_sums = cand.summaries[:2]
+                    extra_s = f" (+{len(cand.summaries) - 2} more)" if len(cand.summaries) > 2 else ""
+                    notice_lines.append(f"  - {cand.module_id.value}: {'; '.join(shown_sums)}{extra_s}")
+                _safe_write_cli_stream(stderr_stream, "\n".join(notice_lines) + "\n")
+            else:
+                _safe_write_cli_stream(
+                    stderr_stream,
+                    f"[Update Available] {mods_str}. Run 'yscb update' to upgrade.\n",
+                )
         if report.yscb_host_drift:
             _safe_write_cli_stream(
                 stderr_stream,
                 "[Launcher Update] Newer yscb.py detected. Run 'yscb self-update' to sync.\n",
             )
+    except (OSError, ValueError, YscbError):
+        pass
+
+
+def _maybe_emit_module_drift_notice(
+    host_dir: HostPath,
+    yscb_root: HostPath,
+    stderr_stream: CliOutputStream,
+    *,
+    suppress: bool,
+) -> None:
+    """入雙根、stderr流與抑制旗標 -> 純本地唯讀檢查組態與磁碟模組漂移並輸出單行提示 -> 回None。"""
+    if suppress:
+        return
+    try:
+        drift = ConfigStore(host_dir=host_dir, yscb_root=yscb_root).detect_installed_module_drift()
+        if not drift:
+            return
+        items: list[str] = []
+        for item in drift[:4]:
+            mid = str(item.get("module_id", ""))
+            kind = str(item.get("kind", ""))
+            if kind == "version_mismatch":
+                items.append(f"{mid} ({item.get('disk_version')} != {item.get('expected_version')})")
+            else:
+                items.append(f"{mid} ({kind})")
+        extra = f" (+{len(drift) - 4} more)" if len(drift) > 4 else ""
+        _safe_write_cli_stream(
+            stderr_stream,
+            f"[Workspace Drift] {', '.join(items)}{extra}. Run 'yscb restore' to sync.\n",
+        )
     except (OSError, ValueError, YscbError):
         pass
 
@@ -1472,6 +1519,21 @@ def main(
                 or cancel_token.is_cancelled
                 or exit_code == 130
                 or emitted_ready
+            ),
+        )
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass
+    try:
+        _maybe_emit_module_drift_notice(
+            host_dir,
+            yscb_root,
+            eff_err,
+            suppress=(
+                flags.json_output
+                or cancel_token.is_cancelled
+                or exit_code == 130
+                or emitted_ready
+                or task_entry.task_id.value in _DRIFT_NOTICE_SUPPRESSED_TASKS
             ),
         )
     except (KeyboardInterrupt, BrokenPipeError):

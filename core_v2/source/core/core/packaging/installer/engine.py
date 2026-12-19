@@ -1586,6 +1586,7 @@ class OfflinePackageEngine:
         cancel_token: Optional[CancellationToken],
         baseline_versions: Optional[Mapping[ModuleId, SemVer4]] = None,
         prune_unlisted_modules: bool = False,
+        preserve_unchanged_installed_at: bool = False,
     ) -> DeploymentReport:
         """入items->建venv持租約->回DTO"""
         cur_versions: dict[ModuleId, SemVer4] = (
@@ -1630,6 +1631,7 @@ class OfflinePackageEngine:
                 env_specs=env_specs,
                 force_materialize=force_materialize,
                 prune_unlisted_modules=prune_unlisted_modules,
+                preserve_unchanged_installed_at=preserve_unchanged_installed_at,
                 cancel_token=cancel_token,
             )
 
@@ -1691,6 +1693,7 @@ class OfflinePackageEngine:
         force_materialize: bool,
         prune_unlisted_modules: bool,
         cancel_token: Optional[CancellationToken],
+        preserve_unchanged_installed_at: bool = False,
     ) -> DeploymentReport:
         """入items->物化存cfg->回DTO"""
         _check_cancel(cancel_token)
@@ -1738,9 +1741,18 @@ class OfflinePackageEngine:
                 )
             if mod_id not in explicit_requested_ids and (old_ver is None or old_ver != item.version):
                 reconciled_list.append(mod_id)
+            prev_rec = host_cfg.installed_modules.get(mod_id)
+            keep_installed_at = (
+                preserve_unchanged_installed_at
+                and prev_rec is not None
+                and prev_rec.version == item.version
+                and prev_rec.provider == item.provider
+                and not item.version.is_build
+            )
+            eff_installed_at = prev_rec.installed_at if (keep_installed_at and prev_rec is not None) else now_str
             updated_records[mod_id] = InstalledModuleRecord(
                 version=item.version,
-                installed_at=now_str,
+                installed_at=eff_installed_at,
                 provider=item.provider,
             )
 
@@ -2174,6 +2186,7 @@ class OfflinePackageEngine:
                     cancel_token=cancel_token,
                     baseline_versions=disk_versions,
                     prune_unlisted_modules=True,
+                    preserve_unchanged_installed_at=True,
                 )
             except BaseException:
                 self._rollback_write_failure_quietly(snap_id, tx_guard, mirror_journal)

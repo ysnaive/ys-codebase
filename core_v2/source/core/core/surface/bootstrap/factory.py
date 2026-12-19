@@ -207,6 +207,19 @@ from core.surface.sdk.advanced import InMemoryModule, format_output
 
 DEFAULT_PROVIDER_URL: Final[str] = CLI_DEFAULT_PROVIDER_URL
 DEFAULT_SELF_UPDATE_URL: Final[str] = CLI_DEFAULT_SELF_UPDATE_URL
+_NON_READONLY_SPACE_GRANT_SCHEMES: Final[frozenset[str]] = frozenset({"storage", "config"})
+
+
+def _filter_authorized_readonly_schemes(
+    extra_writable_schemes: Mapping[ModuleId, frozenset[str]],
+) -> dict[str, frozenset[str]]:
+    """入extra_writable_schemes->濾除storage與config並略過空集合->回dict"""
+    out: dict[str, frozenset[str]] = {}
+    for mid, schs in extra_writable_schemes.items():
+        filtered = schs - _NON_READONLY_SPACE_GRANT_SCHEMES
+        if filtered:
+            out[mid.value] = filtered
+    return out
 
 @dataclass(frozen=True, slots=True)
 class _SpaceNotifyRpcEnvelope:
@@ -1096,9 +1109,9 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
 
                 manifests_map = self._discover_allowed_manifests()
                 init_acc_policy = resolve_vfs_access_policy(self._config_store)
-                init_auth_ro = {
-                    mid.value: schs for mid, schs in init_acc_policy.extra_writable_schemes.items()
-                }
+                init_auth_ro = _filter_authorized_readonly_schemes(
+                    init_acc_policy.extra_writable_schemes
+                )
                 self._contributes = ContributesAggregator(
                     yscb_root=yscb_root,
                     manifests=tuple(manifests_map.values()),
@@ -1257,9 +1270,9 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         if len(self._retired_custom_mount_roots) > 64:
             del self._retired_custom_mount_roots[:-64]
         acc_policy = resolve_vfs_access_policy(self._config_store)
-        self._authorized_readonly_schemes: dict[str, frozenset[str]] = {
-            mid.value: schs for mid, schs in acc_policy.extra_writable_schemes.items()
-        }
+        self._authorized_readonly_schemes: dict[str, frozenset[str]] = (
+            _filter_authorized_readonly_schemes(acc_policy.extra_writable_schemes)
+        )
         self._vfs_hub = VfsHub(
             self._mount_table,
             readonly_policy=self._readonly_policy,
@@ -2428,9 +2441,9 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                     self._config_store.reload()
                     fresh_mfs = self._discover_allowed_manifests()
                     fresh_acc_policy = resolve_vfs_access_policy(self._config_store)
-                    fresh_auth_ro = {
-                        mid.value: schs for mid, schs in fresh_acc_policy.extra_writable_schemes.items()
-                    }
+                    fresh_auth_ro = _filter_authorized_readonly_schemes(
+                        fresh_acc_policy.extra_writable_schemes
+                    )
                     self._contributes = ContributesAggregator(
                         yscb_root=self._yscb_root,
                         manifests=tuple(fresh_mfs.values()),
@@ -2495,9 +2508,9 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         self._config_store.reload()
         manifests_map = self._discover_allowed_manifests()
         ref_acc_policy = resolve_vfs_access_policy(self._config_store)
-        ref_auth_ro = {
-            mid.value: schs for mid, schs in ref_acc_policy.extra_writable_schemes.items()
-        }
+        ref_auth_ro = _filter_authorized_readonly_schemes(
+            ref_acc_policy.extra_writable_schemes
+        )
         self._contributes.reload(
             manifests=tuple(manifests_map.values()),
             live_specs=self._live_specs,

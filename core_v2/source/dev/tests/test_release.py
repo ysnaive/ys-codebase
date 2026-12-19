@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
 import json
 import os
+import re
 import shutil
 import zipfile
 
@@ -320,7 +322,15 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
                 self.assertIn("tasks.index.json", names)
                 self.assertFalse(any(n.startswith("tests/") or n.startswith(".changes/") for n in names))
 
-            parsed_idx = ins_parse_remote_index(json.loads(idx_p.read_text(encoding="utf-8")), ModuleId("demo_rel"))
+            raw_idx = json.loads(idx_p.read_text(encoding="utf-8"))
+            rel_entry = raw_idx["releases"]["0.2.0.0"]
+            self.assertNotIn("type", rel_entry)
+            released_at = rel_entry.get("released_at")
+            self.assertIsInstance(released_at, str)
+            self.assertIsNotNone(re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", released_at))
+            _ = datetime.strptime(released_at, "%Y-%m-%dT%H:%M:%SZ")
+
+            parsed_idx = ins_parse_remote_index(raw_idx, ModuleId("demo_rel"))
             self.assertEqual([str(v) for v in parsed_idx.versions], ["0.2.0.0"])
             self.assertEqual(parsed_idx.releases["0.2.0.0"].sha256, rec.sha256)
             self.assertFalse(parsed_idx.releases["0.2.0.0"].yanked)
@@ -343,6 +353,9 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
             self.assertTrue(patched.yanked)
             self.assertEqual(patched.urgency, "optional")
             self.assertEqual(patched.summary, "Patched note")
+            patched_idx = json.loads(idx_p.read_text(encoding="utf-8"))
+            self.assertNotIn("0.2.0.0", patched_idx["versions"])
+            self.assertTrue(patched_idx["releases"]["0.2.0.0"]["yanked"])
 
             assert_outcome_ok(
                 self,
@@ -485,6 +498,102 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
         self.assertEqual(idx["releases"]["0.1.0.1"]["status"], "pruned")
         self.assertFalse((rel_dir / "0.1.0.1.zip").exists())
         self.assertTrue((rel_dir / "0.3.0.0.zip").is_file())
+
+    @test_timeout(60_000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_yanked_version_excluded_from_versions_and_pruned_by_retention(self) -> None:
+        self.set_module_config(
+            "dev",
+            {"release": {"retention": {"max_revisions_per_triplet": 1, "max_triplets": 2}}},
+        )
+        rel_dir = self.sandbox.yscb_root / "release" / "yank_ret_mod"
+        idx_path = rel_dir / "index.json"
+        with self.client() as cli:
+            assert_outcome_ok(self, cli.call(dev_sdk.DEV_CREATE_REF, dev_sdk.CreateModuleInput(name="yank_ret_mod")))
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="yank_ret_mod", revision=True, summary="r1"),
+                ),
+            )
+            r1 = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.ReleaseModuleInput(name="yank_ret_mod"),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+            )
+            self.assertTrue(r1.all_ok)
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_INDEX_PATCH_REF,
+                    dev_sdk.IndexPatchInput(name="yank_ret_mod", ver="0.1.0.1", yanked=True),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+            )
+            idx_after_yank = json.loads(idx_path.read_text(encoding="utf-8"))
+            self.assertEqual(idx_after_yank["versions"], [])
+            self.assertTrue(idx_after_yank["releases"]["0.1.0.1"]["yanked"])
+            self.assertEqual(idx_after_yank["releases"]["0.1.0.1"]["status"], "active")
+            self.assertTrue((rel_dir / "0.1.0.1.zip").is_file())
+
+            for lvl, note in (("minor", "m2"), ("minor", "m3")):
+                assert_outcome_ok(
+                    self,
+                    cli.call(
+                        dev_sdk.DEV_CHANGE_ADD_REF,
+                        dev_sdk.ChangeAddInput(name="yank_ret_mod", minor=(lvl == "minor"), summary=note),
+                    ),
+                )
+                rel_out = assert_outcome_ok(
+                    self,
+                    cli.call(
+                        dev_sdk.DEV_RELEASE_REF,
+                        dev_sdk.ReleaseModuleInput(name="yank_ret_mod"),
+                        approval_scope=_GATED_APPROVAL,
+                    ),
+                )
+                self.assertTrue(rel_out.all_ok)
+
+            idx_after_prune = json.loads(idx_path.read_text(encoding="utf-8"))
+            self.assertEqual(idx_after_prune["versions"], ["0.2.0.0", "0.3.0.0"])
+            self.assertEqual(idx_after_prune["releases"]["0.1.0.1"]["status"], "pruned")
+            self.assertTrue(idx_after_prune["releases"]["0.1.0.1"]["yanked"])
+            self.assertFalse((rel_dir / "0.1.0.1.zip").exists())
+
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_INDEX_PATCH_REF,
+                    dev_sdk.IndexPatchInput(name="yank_ret_mod", ver="0.2.0.0", yanked=True),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+            )
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="yank_ret_mod", revision=True, summary="r3_1"),
+                ),
+            )
+            r3_1 = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.ReleaseModuleInput(name="yank_ret_mod"),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+            )
+            self.assertTrue(r3_1.all_ok)
+            idx_final = json.loads(idx_path.read_text(encoding="utf-8"))
+            self.assertEqual(idx_final["versions"], ["0.3.0.1"])
+            self.assertEqual(idx_final["releases"]["0.2.0.0"]["status"], "active")
+            self.assertTrue(idx_final["releases"]["0.2.0.0"]["yanked"])
+            self.assertEqual(idx_final["releases"]["0.3.0.0"]["status"], "pruned")
+            self.assertFalse((rel_dir / "0.3.0.0.zip").exists())
 
     @test_timeout(60_000)
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)

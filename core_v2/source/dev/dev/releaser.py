@@ -857,6 +857,7 @@ def _update_release_index_tunneled(
         "urgency": urgency,
         "summary": summary,
         "yanked": False,
+        "released_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 
     active_candidates: list[SemVer4] = []
@@ -879,10 +880,15 @@ def _update_release_index_tunneled(
         key=lambda s: _parse_semver4(s, label=f"{mod_id}/index.json:releases"),
     )
     ordered_rels = {k: releases_map[k] for k in sorted_rel_keys}
+    visible_versions = [
+        str(v)
+        for v in kept_vers
+        if not bool(releases_map.get(str(v), {}).get("yanked", False))
+    ]
     index_doc: dict[str, object] = {
         "module_id": mod_id,
         "description": description or str(existing.get("description", "")) or f"YS-Codebase module {mod_id}",
-        "versions": [str(v) for v in kept_vers],
+        "versions": visible_versions,
         "releases": ordered_rels,
     }
     idx_uri = _release_index_uri(mod_id)
@@ -1114,7 +1120,11 @@ def patch_release_index(ctx: TaskContext, req: IndexPatchInput) -> IndexPatchOut
     releases_map[ver_key] = entry
 
     active_versions = sorted(
-        (k for k, v in releases_map.items() if v.get("status", "active") == "active"),
+        (
+            k
+            for k, v in releases_map.items()
+            if v.get("status", "active") == "active" and not bool(v.get("yanked", False))
+        ),
         key=lambda s: _parse_semver4(s, label=f"{mid.value}/index.json:releases"),
     )
     sorted_rel_keys = sorted(

@@ -225,7 +225,9 @@ class TestDevCleanRoomE2E(CleanRoomTestFixture):
     @e2e_test
     @requires(TestRequirement.CLEAN_ROOM | TestRequirement.SUBPROCESS)
     def test_clean_room_launcher_help_runs_isolated(self) -> None:
-        if self.clean_room.launcher_script is None:
-            self.skipTest("Launcher script path not provided in clean room context")
+        self.assertIsNotNone(
+            self.clean_room.launcher_script,
+            "Launcher script path must be provided in clean room context",
+        )
         res = self.run_yscb(["--help"])
         assert_cli_ok(self, res, stdout_contains="yscb")

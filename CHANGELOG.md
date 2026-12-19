@@ -1,5 +1,12 @@
 # 專案變更歷史 (Changelog)
 
+## 2026_12_19_1530_wave2_preflight_and_versioning_polish (Completed)
+
+- **Wave 2 開工前置（`M-01`、`M-02`）與零 CLI 膨脹外部版控收口 (`FR-01` ~ `FR-06`, `EC-01` ~ `EC-06`, `NFR-01` ~ `NFR-03`)**：
+  - **`M-01` `AccessPolicy` `storage` 授權與核心保護 (`filesystem/vfs/scoped.py`, `execution/runtime/services.py`, `surface/bootstrap/factory.py`, `surface/sdk/client.py`, `vfs.md`)**：將 Git 版控跨模組 `storage` 移出 `_MODULE_ISOLATED_SCHEMES` 並納入 `vfs_access.extra_writable_schemes` 可授權白名單（維持未授權模組可寫自身 `storage://@/`、`config.local`/`storage.local`/`cache` 嚴格不可授權），自 `authorized_readonly_schemes` 排除 `storage`/`config` 防分裂腦，並補鎖非 `core` 寫入 `config://core/` 與 `storage://core/` 防自提權。
+  - **`M-02` `dev 2.0` CWD 精準化、發布索引修正與測試契約 (`dev/dev/{ast_rules,releaser}.py`, `dev/tests/{test_checker,test_release,test_runner}.py`, `dev/dev.md`)**：`FORBIDDEN_IMPLICIT_CWD` 完整追蹤 `os.path`/`posixpath`/`ntpath`/`from os import path` 與 `pathlib.{Path,PosixPath,WindowsPath}` 類／實例別名消除領域方法誤殺；`dev/releaser.py` 於 `_apply_retention_window` 裁剪後自 `index.json["versions"]` 剔除 `yanked: true` 並於 `releases[ver]` 補寫 UTC `released_at`；明文化 `dev/testing/` 宿主橋接層契約並移除 `test_runner.py:229` 靜默 `skipTest`。
+  - **零 CLI 膨脹外部更新鏈收口與漂移偵測 (`core_v2/yscb.py`, `metadata/config/matrix.py`, `packaging/installer/{update_checker,engine}.py`, `surface/bootstrap/system_module.py`, `surface/cli/entrypoint.py`, `{config,installer,composition_and_bootstrap}.md`)**：新增 `yscb.py` `__version__`（`2.0.0.0`）與 `BOOTSTRAP_PROTOCOL_VERSION = 2`，`UpdateChecker` 改以靜態 AST 解析做版本方向比對（缺版號回退 LF-SHA256）並補回 DN-15 同 Major 與 `max(installed_core, candidate_core)` 相容過濾（`core@build` 免過濾）；`entrypoint.py` 對 `CRITICAL` 升格 `[CRITICAL UPDATE]` 與限量摘要；`list --remote` 改降冪最新 5 版並直接呈現升級候選／緊急度／跨主版提示；`ConfigStore.detect_installed_module_drift()` 併入 `status`（連同至多 3 筆 `snapshots`）與 CLI 單行漂移提示（`--json`/`restore` 靜音）；無版號變動 `restore` 保留 `installed_at`、`restore --force` 必標 `core_mutated=True`，Daemon `quiesce` 租約對齊 `300s`；全套 `dev check dev`（0 FAIL/0 WARN）、`dev test dev --all-scopes` **`55/55 PASSED`**、`dev test core --all-scopes --no-check` **`121/121 PASSED`**（`-B`）/`65/65`（`-O -B`）與 Pre-UX 盲審（`REVIEW_STATUS: PASSED`）100% 通過，1.x 主線與 `docs/` 零異動。
+
 ## 2026_12_19_1612_core_dev_v2_ux_and_path_polish (Completed)
 
 - **Core/Dev 2.0 本地路徑去 `.` 前綴、`[Launcher Update]`/`self-update` 同源推導、CLI `--help` 1.x 對標、雙端延遲匯入加速與 Wave 1 治理收官 (`FR-01` ~ `FR-07`, `EC-01` ~ `EC-05`, `NFR-01` ~ `NFR-02`)**：
