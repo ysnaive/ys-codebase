@@ -64,8 +64,3 @@
 - **建立日期**：2026-11-26
 - **目標範疇**：`core_v2/source/core + core_v2/source/dev`
 - **備忘與解法要點**：Core 2.0 內核載入側與 dev.md 前置契約已於 2026-12-01 凍結對齊；待 Wave 1.3 dev 2.0 build 產出 config.schema.json 與 contributes/_schema.json 編譯產物完成雙端閉環
-
-### [TODO-38] 修復 LogRotator 於 Windows 跨進程並發輪替之競態
-- **建立日期**：2026-12-19
-- **目標範疇**：`core_v2/source/core/core/foundation/observability.py`
-- **備忘與解法要點**：test_foundation_fs.py:1128/1134 _verify_flight_log_router_and_concurrent_rotator 於 Windows 偶發 JSONDecodeError 空行或 worker exit fail，係移除跨進程 .lock 側車鎖後之既有競態；須評估輕量跨進程保護或調整測試不變量

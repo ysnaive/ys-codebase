@@ -107,13 +107,13 @@ from core.foundation import (
     strict_parse_json_object,
 )
 from core.filesystem.vfs import MemoryVfsProvider, MountRule, UriMountTable, VfsHub, build_standard_mount_rules
-from tests._boot import (
+from _boot import (
     FileConfigView,
     ManifestModuleProvider,
     build_dispatcher_for_workspace,
     resolve_dedicated_venv_py,
 )
-from tests._harness import (
+from _harness import (
     AST_OUTLINE_META,
     ECHO_TIER0_META,
     EchoInDto,
@@ -123,12 +123,9 @@ from tests._harness import (
     SearchInDto,
     SimpleOutDto,
     assert_raises_val_error,
-    assert_zero_live_stage_orphans,
     check,
     expect_yscb_code,
-    force_reap_tmp_root_orphans,
     jint,
-    log,
     provision_live_workspace,
     stop_daemon_cleanly,
     wait_for_daemon_online,
@@ -2864,7 +2861,7 @@ def _write_reentry_and_bypass_probe_modules(ws_root: Path) -> None:
             "    Task, TaskContext, TaskMetadata, YscbModule, resolve_active_call_tree_id,\n"
             ")\n"
             "from core.foundation import EventId, HostPath, ModuleId, TaskId\n"
-            "import tests.test_runtime_daemon as _trd\n\n"
+            "import _runtime_daemon_suite as _trd\n\n"
             "@dataclass(frozen=True, slots=True)\nclass PingIn:\n    x: str = 'ok'\n\n"
             "@dataclass(frozen=True, slots=True)\nclass PingRes:\n    val: str\n\n"
             "LOOP_EV = EventMetadata(EventId('prober.loop_ev'), PingRes)\n\n"
@@ -2956,60 +2953,6 @@ def _verify_scoped_builtins_lifecycle_reentry_and_coalesce_lineage(tmp_root: Pat
         rig_h.dispatcher.shutdown(grace_ms=300)
 
 
-def run_runtime_daemon_suite(tmp_root: Path, venv_py: Path) -> None:
-    """Run domain and live integration checks for core.execution.runtime and core.execution.daemon."""
-    suite_root = tmp_root / "domain_runtime_daemon"
-    suite_root.mkdir(parents=True, exist_ok=True)
-    try:
-        log("[RUNTIME-DAEMON] Verifying SERIALIZE, PREEMPT, and reentrancy guard...")
-        _verify_coalesce_and_reentrancy(suite_root)
-        log("[RUNTIME-DAEMON] Verifying coordinator edge cases, reentrancy, and PREEMPT...")
-        _verify_coord_edge_cases(suite_root)
-        log("[RUNTIME-DAEMON] Verifying Step 5 QUIESCE draining exemption...")
-        _verify_step5_quiesce_draining_no_deadlock(suite_root)
-        log("[RUNTIME-DAEMON] Verifying Step 5 cycle error and same-process Tier 0->1 SERIALIZE...")
-        _verify_step5_cycle_and_cross_proc_reentrancy(suite_root, venv_py)
-        log("[RUNTIME-DAEMON] Verifying Global QUIESCE barrier, lease auto-heal, and reload deferral...")
-        _verify_global_quiesce_and_controls(suite_root, venv_py)
-        log("[RUNTIME-DAEMON] Verifying diagnostics isolation, in-memory core change detection, and clean shutdown...")
-        _verify_core_diff_handoff_and_diagnostics(suite_root, venv_py)
-        log("[RUNTIME-DAEMON] Verifying IdleTtlMonitor, PeriodicTriggerLoop, and Tier1WorkerPool stop...")
-        _verify_ttl_periodic_and_worker_pool_stop(suite_root, venv_py)
-        log("[RUNTIME-DAEMON] Verifying WorkspaceDaemon shell controls, status snapshot, and watcher resync...")
-        _verify_daemon_shell_and_controls(suite_root, venv_py)
-        log("[RUNTIME-DAEMON] Verifying watcher poll cadence and Tier 1 env lease DI callbacks...")
-        _verify_watcher_poll_interval_and_env_lease_di(suite_root, venv_py)
-        log("[RUNTIME-DAEMON] Verifying module log correlation, single-owner flight matrix, and slow/error diagnostics...")
-        _verify_observability_logs_and_single_owner(suite_root)
-        log("[RUNTIME-DAEMON] Verifying Tier 1 profiler subtree merge, profile_mem propagation, and fail-open wire...")
-        _verify_tier1_profiler_merge_mem_and_fail_open(suite_root, venv_py)
-        log("[RUNTIME-DAEMON] Verifying daemon Stream 1 lifecycle logs, profiler_summary, and core_sig_cache...")
-        _verify_daemon_flight_logs_ring_summary_and_core_sig_cache(suite_root, venv_py)
-        log("[RUNTIME-DAEMON] Verifying ProtectedModuleLoader auto-discovery and TaskContext.run_process...")
-        _verify_loader_autodiscovery(suite_root)
-        _verify_run_process_contracts(suite_root, venv_py)
-        _verify_skip_module_init_gate_and_cold_migration(suite_root, venv_py)
-        _verify_cross_ws_gated_and_surface_racy_clean(suite_root, venv_py)
-        _verify_reentry_private_import_quiesce_and_waiters(suite_root, venv_py)
-        _verify_scoped_builtins_lifecycle_reentry_and_coalesce_lineage(suite_root, venv_py)
-        _verify_proxy_credential_scrubbing_and_worker_thread_import_guard(suite_root)
-        _verify_env_allowlist_frozen_import_guard_and_quiesce_cfg_resume(suite_root)
-        _verify_quiesce_dynamic_routes_coalesce_cascade_and_late_modules_watch(suite_root)
-        _verify_boot_file_cleanup_and_tier0_slot_aba(suite_root, venv_py)
-        log("[RUNTIME-DAEMON] Verifying C-1 module public SDK DAG, Tier 0/1 isolation, and reverse-DAG reload...")
-        _verify_module_public_sdk_dag_and_reload(suite_root, venv_py)
-        log("[RUNTIME-DAEMON] Verifying C-2 ModuleDescriptor.venv_group case-insensitive guard...")
-        _verify_venv_group_case_insensitive_contract(suite_root)
-        log("[RUNTIME-DAEMON] Verifying C-3 periodic persistence, long-period TTL exemption, and recent bg errors...")
-        _verify_periodic_persistence_long_ttl_and_bg_errors(suite_root)
-        log("[RUNTIME-DAEMON] Verifying @on_event(background_only=True) deferral, cold diagnostics, coalescing, and cycle detection...")
-        _verify_background_only_event_subscriptions(suite_root)
-        log("[RUNTIME-DAEMON] All checks passed.")
-    finally:
-        force_reap_tmp_root_orphans(suite_root)
-        assert_zero_live_stage_orphans(suite_root)
-
-
 def _verify_proxy_credential_scrubbing_and_worker_thread_import_guard(tmp_root: Path) -> None:
     _ = tmp_root
     scrubbed = sanitize_caller_env(
@@ -3022,10 +2965,6 @@ def _verify_proxy_credential_scrubbing_and_worker_thread_import_guard(tmp_root: 
     check("topsecret" not in scrubbed.get("HTTPS_PROXY", ""), f"Proxy secret leaked: {scrubbed}")
     check("proxy.internal:8443" in scrubbed.get("HTTPS_PROXY", ""), f"Proxy host lost: {scrubbed}")
     check("ghp_secret" not in scrubbed.get("PIP_INDEX_URL", ""), f"Index secret leaked: {scrubbed}")
-
-
-__all__ = ("run_runtime_daemon_suite",)
-
 
 
 def _verify_env_allowlist_frozen_import_guard_and_quiesce_cfg_resume(tmp_root: Path) -> None:

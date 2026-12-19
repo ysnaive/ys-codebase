@@ -22,7 +22,7 @@
   - `core_v2/yscb.py`（**`2,235 LOC`**，由 `5,088 LOC` 精簡 **56%**）：100% 純標準庫超薄單檔自舉啟動器（單檔 `FileLock`、SHA-256 + ZipSlip 驗簽與本地 `.mirror/core/` 回退）。
 * **18 份正式活規格（Active Living Specs）與驗證體系**：
   - 全數 18 份活規格與實碼維持 1:1 雙向對齊，通過潔淨室自足 `test_gate0`（零依賴 `../ys_codebase/`、涵蓋全核心零 `SyntaxWarning` 守門）與 15 階段物理拔除測試（`test_unplug.py`）；僅 [dev/dev.md](./sub_module_design/dev/dev.md) 維持 `Draft — Prototype Design`。
-  - `core_v2/tests/`（共 12 檔、**`38,942 LOC`**）+ [verify_execution_live.py](./verify_execution_live.py)（`217 LOC`）：全 9 大驗證套件通過 `-B`／`-O -B` 雙模實機全綠驗證（全程 `0 ResourceWarning`、`0 SyntaxWarning`）。
+  - `core_v2/source/core/tests/`（已自舊 `core_v2/tests/` 全面拆細遷入 `dev.testing` 框架，含 113 支 `test_*` + 4 Auto-Contract = 117 支）+ [verify_repo_meta.py](./verify_repo_meta.py)（倉庫級 `yscb.py` stdlib 稽核與暫留活規格 1:1 對齊）：舊 `core_v2/tests/` 與 `verify_execution_live.py` 已於 `sub_05` 除役。
   - 待辦帳本誠實追蹤：已結案 `TODO-29`、`TODO-30`、`TODO-34`、`TODO-36`、`TODO-37`；`TODO-35` 與原 `module_slot.py` 跨模組匯入靜態檢查交由 Wave 1.3 `dev check 2.0` 承接。
   - 潔淨室隔離護欄：`ys_codebase/source/*`（1.x 主線）全程零異動；本地工作樹既有之未提交 `.vscode/settings.json` 差異未納入任何 Core 2.0 計畫改動。
 
@@ -34,10 +34,10 @@
    ```bash
    python yscb.py gdrive pull
    ```
-2. 執行全內核 9 大套件實機驗證（標準模式與 `-O` 模式）：
+2. 執行 Core 2.0 自託管測試套件與倉庫級元稽核（舊 `verify_execution_live.py` 已除役）：
    ```bash
-   python -B -W error::ResourceWarning core_v2/verify_execution_live.py --suite all
-   python -O -B -W error::ResourceWarning core_v2/verify_execution_live.py --suite all
+   python -B -W error::ResourceWarning core_v2/verify_repo_meta.py
+   python yscb.py dev test core --all-scopes --no-check
    ```
 
 ---

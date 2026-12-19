@@ -22,7 +22,6 @@ import time
 import unittest.mock
 from typing import Annotated, Mapping, Optional, Union
 from unittest import mock
-import warnings
 import weakref
 import zipfile
 
@@ -114,8 +113,8 @@ from core.packaging.installer import (
     PurgeLevel,
     UpdateChecker,
 )
-from tests import CORE_SRC_ROOT
-from tests._harness import assert_raises_val_error, check, expect_yscb_code, log, unlink_dir_symlink
+from _paths import CORE_SRC_ROOT, CORE_V2_ROOT
+from _harness import assert_raises_val_error, check, expect_yscb_code, unlink_dir_symlink
 
 
 @dataclass(frozen=True, slots=True)
@@ -1535,9 +1534,9 @@ def _verify_packaging_env_pool_probe_and_gc(suite_root: Path) -> None:
 
 
 def _build_sanitized_subprocess_env() -> dict[str, str]:
-    core_src_root = str(Path(__file__).resolve().parents[1] / "source" / "core")
-    core_v2_root = str(Path(__file__).resolve().parents[1])
-    blocked_exact = {"YSCB_OFFLINE", "YSCB_NO_UPDATE_CHECK", TEST_SANDBOX_ENV_KEY}
+    core_src_root = str(CORE_SRC_ROOT)
+    core_v2_root = str(CORE_V2_ROOT)
+    blocked_exact = {"YSCB_OFFLINE", "YSCB_NO_UPDATE_CHECK", "YSCB_TEST_SANDBOX", "_YSCB_TEST_SANDBOX", TEST_SANDBOX_ENV_KEY}
     clean_env = {
         k: v
         for k, v in os.environ.items()
@@ -2267,7 +2266,7 @@ def _verify_packaging_installer_engine_and_update_checker(suite_root: Path) -> N
             "if rep.candidates or rep.yscb_host_drift:\n"
             "    sys.exit(5)\n"
         )
-        core_src_dir = str(Path(__file__).resolve().parents[1] / "source" / "core")
+        core_src_dir = str(CORE_SRC_ROOT)
         sub_res = subprocess.run(
             [sys.executable, "-B", "-c", sub_code, str(bad_nodesc_dep.path / ".yscb"), str(bad_nodesc_dep.path), base_url],
             env={**os.environ, "YSCB_OFFLINE": "1", "PYTHONPATH": core_src_dir},
@@ -4179,51 +4178,6 @@ else:
         check(ws_mode == 0o755, f"Restoring .config.local must never tighten colocated yscb_root to 0o700, got {oct(ws_mode)}")
 
 
-def _execute_all_domain34_checks(base_root: Path) -> None:
-    try:
-        log("[METADATA-PACKAGING] Verifying manifest.json 2.0, 2x2 ConfigStore, DeepInfiller & SnapshotVault...")
-        _verify_metadata_config_and_snapshot_vault(base_root)
-        log("[METADATA-PACKAGING] Verifying Contributes 2.0 schema round-trip, 5 merge strategies, ProvenanceGraph & locales...")
-        _verify_metadata_contributes_engine(base_root)
-        log("[METADATA-PACKAGING] Verifying ImmutableVenvPool offline wheel builds, EnvHealthProbe & EnvGarbageCollector...")
-        _verify_packaging_env_pool_probe_and_gc(base_root)
-        log("[METADATA-PACKAGING] Verifying unified manifest parser, core packaging metadata, and env shared leases...")
-        _verify_manifest_parser_core_metadata_and_env_leases(base_root)
-        log("[METADATA-PACKAGING] Verifying OfflinePackageEngine, Zip security, pruned fallback, rollback & UpdateChecker...")
-        _verify_packaging_installer_engine_and_update_checker(base_root)
-        _verify_boundary_hardening_and_tx_recovery(base_root)
-        _verify_build_packages_and_error_passthrough(base_root)
-        _verify_locked_workspace_dirs_snapshot_and_tx_rollback(base_root)
-        _verify_migration_rollback_storage_local(base_root)
-        _verify_schema_fail_closed_aggregator_and_binding_guards(base_root)
-        _verify_deployer_backup_preservation_and_root_mode_safety(base_root)
-        _verify_remove_rollback_uri_override_and_vo_schema(base_root)
-        _verify_recursive_secret_redaction_bucket_override_and_mirror_override(base_root)
-        _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root)
-        _verify_remove_isolation_venv_group_case_and_dir_lease(base_root)
-        _verify_snapshot_sole_prev_copy_and_tx_local_fallback(base_root)
-        log("[METADATA-PACKAGING] All Domain 3 & Domain 4 checks passed.")
-    finally:
-        for sub_name in (
-            "cfg_suite",
-            "ctb_suite",
-            "env_suite",
-            "lease_manifest_suite",
-            "installer_suite",
-            "boundary_suite",
-            "ext_contract_suite",
-            "mig_storage_rb_suite",
-            "guard_reg_suite",
-            "deploy_rb_suite",
-            "remove_iso_lease_suite",
-            "snap_sole_tx_fb_suite",
-        ):
-            sub_p = base_root / sub_name
-            if sub_p.exists():
-                shutil.rmtree(sub_p, ignore_errors=True)
-
-
-
 @dataclass(frozen=True, slots=True)
 class _TierOneSchemaCfgDto:
     blob: bytes = b"ok"
@@ -4381,25 +4335,6 @@ def _verify_remove_rollback_uri_override_and_vo_schema(suite_root: Path) -> None
             st_loc_file.is_file() and st_loc_file.read_text(encoding="utf-8") == "precious_local_state",
             "Failed remove(CLEAN) transaction must restore .storage.local/ymod!",
         )
-
-
-
-def run_metadata_packaging_suite(tmp_root: Optional[Path] = None) -> None:
-    """Execute the full Wave 1.2b verification suite for metadata.{config,contributes} and packaging.{env,installer}."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", ResourceWarning)
-        if tmp_root is not None:
-            suite_dir = tmp_root / "domain_metadata_packaging"
-            suite_dir.mkdir(parents=True, exist_ok=True)
-            _execute_all_domain34_checks(suite_dir)
-            return
-        with tempfile.TemporaryDirectory(prefix="yscb_v2_d34_") as raw_tmp:
-            _execute_all_domain34_checks(Path(raw_tmp))
-
-
-__all__ = ("run_metadata_packaging_suite",)
-
-
 
 
 @dataclass(frozen=True, slots=True)
@@ -6493,6 +6428,89 @@ def _verify_snapshot_sole_prev_copy_and_tx_local_fallback(base_root: Path) -> No
         f"Tx guard rollback mismatch: restore_calls={restore_calls} mod_local={mod_local_f.read_text(encoding='utf-8')} host_local={host_local_f.read_text(encoding='utf-8')}",
     )
 
+from contextlib import contextmanager
+from typing import Iterator
 
-if __name__ == "__main__":
-    run_metadata_packaging_suite()
+from dev.testing import LogicalTestFixture, e2e_test, test_timeout
+
+
+@contextmanager
+def _without_yscb_offline_env() -> Iterator[None]:
+    """Allow local loopback 127.0.0.1 mock HTTP mirror tests under dev test's default offline worker."""
+    prev = os.environ.pop("YSCB_OFFLINE", None)
+    try:
+        yield
+    finally:
+        if prev is not None:
+            os.environ["YSCB_OFFLINE"] = prev
+
+
+class TestMetadataPackaging(LogicalTestFixture):
+    """Decomposed test_metadata_packaging.py checks."""
+
+    def test_metadata_config_and_snapshot_vault(self) -> None:
+        _verify_metadata_config_and_snapshot_vault(self.temp_dir)
+
+    def test_metadata_contributes_engine(self) -> None:
+        _verify_metadata_contributes_engine(self.temp_dir)
+
+    @e2e_test
+    @test_timeout(120_000)
+    def test_packaging_env_pool_probe_and_gc(self) -> None:
+        _verify_packaging_env_pool_probe_and_gc(self.temp_dir)
+
+    def test_manifest_parser_core_metadata_and_env_leases(self) -> None:
+        _verify_manifest_parser_core_metadata_and_env_leases(self.temp_dir)
+
+    @e2e_test
+    @test_timeout(120_000)
+    def test_packaging_installer_engine_and_update_checker(self) -> None:
+        with _without_yscb_offline_env():
+            _verify_packaging_installer_engine_and_update_checker(self.temp_dir)
+
+    @e2e_test
+    @test_timeout(60_000)
+    def test_boundary_hardening_and_tx_recovery(self) -> None:
+        with _without_yscb_offline_env():
+            _verify_boundary_hardening_and_tx_recovery(self.temp_dir)
+
+    @e2e_test
+    @test_timeout(60_000)
+    def test_build_packages_and_error_passthrough(self) -> None:
+        with _without_yscb_offline_env():
+            _verify_build_packages_and_error_passthrough(self.temp_dir)
+
+    @e2e_test
+    @test_timeout(60_000)
+    def test_locked_workspace_dirs_snapshot_and_tx_rollback(self) -> None:
+        _verify_locked_workspace_dirs_snapshot_and_tx_rollback(self.temp_dir)
+
+    def test_migration_rollback_storage_local(self) -> None:
+        _verify_migration_rollback_storage_local(self.temp_dir)
+
+    def test_schema_fail_closed_aggregator_and_binding_guards(self) -> None:
+        _verify_schema_fail_closed_aggregator_and_binding_guards(self.temp_dir)
+
+    def test_deployer_backup_preservation_and_root_mode_safety(self) -> None:
+        _verify_deployer_backup_preservation_and_root_mode_safety(self.temp_dir)
+
+    def test_remove_rollback_uri_override_and_vo_schema(self) -> None:
+        _verify_remove_rollback_uri_override_and_vo_schema(self.temp_dir)
+
+    def test_recursive_secret_redaction_bucket_override_and_mirror_override(self) -> None:
+        _verify_recursive_secret_redaction_bucket_override_and_mirror_override(self.temp_dir)
+
+    @e2e_test
+    @test_timeout(120_000)
+    def test_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(self) -> None:
+        with _without_yscb_offline_env():
+            _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(self.temp_dir)
+
+    @e2e_test
+    @test_timeout(120_000)
+    def test_remove_isolation_venv_group_case_and_dir_lease(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="y2_") as _td:
+            _verify_remove_isolation_venv_group_case_and_dir_lease(Path(_td))
+
+    def test_snapshot_sole_prev_copy_and_tx_local_fallback(self) -> None:
+        _verify_snapshot_sole_prev_copy_and_tx_local_fallback(self.temp_dir)

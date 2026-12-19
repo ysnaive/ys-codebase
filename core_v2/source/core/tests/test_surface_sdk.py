@@ -140,7 +140,8 @@ from core.surface.sdk.advanced import (
     format_output,
     render_profiler_tree,
 )
-from tests._harness import assert_raises_val_error, check, expect_yscb_code, log
+from _harness import assert_raises_val_error, check, expect_yscb_code
+from _paths import CORE_SRC_ROOT
 
 
 @dataclass(frozen=True, slots=True)
@@ -2521,29 +2522,6 @@ def _verify_secret_field_and_presentation_ssot() -> None:
     assert_raises_val_error(lambda: secret_field(metadata=cast(object, ["bad"])))
 
 
-def run_surface_sdk_suite(tmp_root: Path) -> None:
-    """Execute the full Surface SDK test suite covering DSL, lifecycle, and YscbClient."""
-    ws_base_p = tmp_root / "ws_sdk_base"
-    ws_base_p.mkdir(parents=True, exist_ok=True)
-    ws_base = HostPath(ws_base_p)
-
-    _verify_facade_and_zero_leak()
-    _verify_secret_field_and_presentation_ssot()
-    _verify_declarative_metadata_and_stacking(ws_base)
-    _verify_compile_time_validation(ws_base)
-    _verify_dual_track_rendering(ws_base)
-    _verify_lifecycle_and_lifo_isolation(tmp_root)
-    _verify_in_memory_and_client_e2e(tmp_root)
-    _verify_wave12_sdk_extensions(tmp_root)
-    _verify_taskgroup_parent_module_and_new_contracts(tmp_root)
-    _verify_sdk_profiler_contracts(tmp_root)
-    _verify_sdk_ergonomics_taskref_group_and_equivalence(tmp_root)
-    _verify_standalone_module_env_context_lifo(tmp_root)
-    _verify_bare_task_overload_and_concurrent_core_bind(tmp_root)
-    _verify_business_module_host_surface_reentry_guard(tmp_root)
-    log("[SURFACE-SDK] Surface SDK verification suite PASSED")
-
-
 def _verify_standalone_module_env_context_lifo(tmp_root: Path) -> None:
     ws_dir = tmp_root / "standalone_env_lifo_ws"
     ws_dir.mkdir(parents=True, exist_ok=True)
@@ -2585,10 +2563,6 @@ def _verify_standalone_module_env_context_lifo(tmp_root: Path) -> None:
         )
 
 
-__all__ = ("run_surface_sdk_suite",)
-
-
-
 def _verify_bare_task_overload_and_concurrent_core_bind(tmp_root: Path) -> None:
     class _BareDecMod(Module):
         id = "baredec"
@@ -2608,7 +2582,7 @@ def _verify_bare_task_overload_and_concurrent_core_bind(tmp_root: Path) -> None:
         b_res = cli_bare.call("baredec.ping")
         check(b_res.ok and b_res.value == "bare-ok", f"Bare @task execution failed: {b_res}")
 
-    src_root = str(Path(__file__).resolve().parents[1] / "source" / "core")
+    src_root = str(CORE_SRC_ROOT)
     sub_code = "\n".join(
         (
             "import sys, threading",
@@ -2979,3 +2953,51 @@ def _verify_business_module_host_surface_reentry_guard(tmp_root: Path) -> None:
         except ValueError:
             caught_batch = True
         check(caught_batch, f"DeferredBackgroundSubscriberBatch failed to reject {bad_op_label}")
+
+from dev.testing import LogicalTestFixture
+
+
+class TestSurfaceSdk(LogicalTestFixture):
+    """Decomposed test_surface_sdk.py checks."""
+
+    def test_facade_and_zero_leak(self) -> None:
+        _verify_facade_and_zero_leak()
+
+    def test_secret_field_and_presentation_ssot(self) -> None:
+        _verify_secret_field_and_presentation_ssot()
+
+    def test_declarative_metadata_and_stacking(self) -> None:
+        _verify_declarative_metadata_and_stacking(HostPath(self.temp_dir))
+
+    def test_compile_time_validation(self) -> None:
+        _verify_compile_time_validation(HostPath(self.temp_dir))
+
+    def test_dual_track_rendering(self) -> None:
+        _verify_dual_track_rendering(HostPath(self.temp_dir))
+
+    def test_lifecycle_and_lifo_isolation(self) -> None:
+        _verify_lifecycle_and_lifo_isolation(self.temp_dir)
+
+    def test_in_memory_and_client_e2e(self) -> None:
+        _verify_in_memory_and_client_e2e(self.temp_dir)
+
+    def test_wave12_sdk_extensions(self) -> None:
+        _verify_wave12_sdk_extensions(self.temp_dir)
+
+    def test_taskgroup_parent_module_and_new_contracts(self) -> None:
+        _verify_taskgroup_parent_module_and_new_contracts(self.temp_dir)
+
+    def test_sdk_profiler_contracts(self) -> None:
+        _verify_sdk_profiler_contracts(self.temp_dir)
+
+    def test_sdk_ergonomics_taskref_group_and_equivalence(self) -> None:
+        _verify_sdk_ergonomics_taskref_group_and_equivalence(self.temp_dir)
+
+    def test_standalone_module_env_context_lifo(self) -> None:
+        _verify_standalone_module_env_context_lifo(self.temp_dir)
+
+    def test_bare_task_overload_and_concurrent_core_bind(self) -> None:
+        _verify_bare_task_overload_and_concurrent_core_bind(self.temp_dir)
+
+    def test_business_module_host_surface_reentry_guard(self) -> None:
+        _verify_business_module_host_surface_reentry_guard(self.temp_dir)

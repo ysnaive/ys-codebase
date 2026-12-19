@@ -17,8 +17,8 @@ import warnings
 warnings.simplefilter("error", ResourceWarning)
 
 _THIS_DIR: Final[Path] = Path(__file__).resolve().parent
-_CORE_V2_ROOT: Final[Path] = _THIS_DIR.parent
-_CORE_SRC_ROOT: Final[Path] = _CORE_V2_ROOT / "source" / "core"
+_CORE_SRC_ROOT: Final[Path] = _THIS_DIR.parent
+_CORE_V2_ROOT: Final[Path] = _CORE_SRC_ROOT.parents[1]
 for _sys_entry in (str(_CORE_V2_ROOT), str(_CORE_SRC_ROOT)):
     if _sys_entry not in sys.path:
         sys.path.insert(0, _sys_entry)

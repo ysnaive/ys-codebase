@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import typing
-from typing import Callable, Final, Mapping, Optional, Sequence
+from typing import Mapping, Optional, Sequence
 
 if os.name != "nt":
     import pty
@@ -50,12 +50,12 @@ from core.foundation import (
     TaskId,
     is_process_alive,
 )
-from tests._boot import (
+from _boot import (
     build_dispatcher_for_workspace,
     live_host_boot_script_path,
     resolve_dedicated_venv_py,
 )
-from tests._harness import (
+from _harness import (
     AST_OUTLINE_META,
     ECHO_TIER0_META,
     EchoInDto,
@@ -67,10 +67,8 @@ from tests._harness import (
     SearchInDto,
     SearchOutDto,
     SimpleOutDto,
-    assert_zero_live_stage_orphans,
     check,
     expect_yscb_code,
-    force_reap_tmp_root_orphans,
     jfloat,
     jint,
     jlist,
@@ -1391,64 +1389,8 @@ def run_rc02_and_rc03_paired(tmp_root: Path, venv_py: Path) -> None:
             disp2.shutdown()
 
 
-def _run_rc02_standalone(tmp_root: Path, venv_py: Path) -> None:
-    rig: Optional[Rc02StageRig] = None
-    try:
-        rig = verify_rc02_warmup_events_and_preempt(tmp_root, venv_py)
-    finally:
-        stop_daemon_cleanly(rig.ws if rig is not None else HostPath(tmp_root / "ws_rc02"))
-        if rig is not None:
-            rig.dispatcher.shutdown()
-
-
-def _run_rc03_standalone(tmp_root: Path, venv_py: Path) -> None:
-    ws3_path = tmp_root / "ws_rc03"
-    provision_live_workspace(ws3_path, include_broken_opt=False)
-    ws3 = HostPath(ws3_path)
-    disp3 = build_dispatcher_for_workspace(ws3, HostPath(venv_py), ttl_sec=20.0).dispatcher
-    try:
-        check(disp3.invoke_typed(ECHO_TIER0_META, EchoInDto(tag="boot")).ok)
-        wait_for_daemon_online(ws3)
-        verify_rc03_coalesce_priority_and_nested_group(ws3, ws3_path, disp3)
-    finally:
-        stop_daemon_cleanly(ws3)
-        disp3.shutdown()
-
-
-RC_SUITE_MAP: Final[dict[str, Callable[[Path, Path], None]]] = {
-    "rc01": verify_rc01_cold_storm_and_sandbox,
-    "rc02": _run_rc02_standalone,
-    "rc03": _run_rc03_standalone,
-    "rc04": verify_rc04_multiplex_cancel_and_ttl,
-    "rc05": verify_rc05_tty_periodic_and_worker_crashes,
-    "rc06": verify_rc06_quiesce_hot_reload_and_core_mutation,
-    "rc07": verify_rc07_child_sandbox_and_lifo_teardown,
-    "rc08": verify_rc08_cross_proc_locks_and_guards,
-}
-
-
-def run_all_rc_e2e(tmp_root: Path, venv_py: Path) -> None:
-    """Run all end-to-end RC stages sequentially, enforcing zero stage orphans and final cleanup."""
-    try:
-        for stage_fn in (
-            verify_rc01_cold_storm_and_sandbox,
-            run_rc02_and_rc03_paired,
-            verify_rc04_multiplex_cancel_and_ttl,
-            verify_rc05_tty_periodic_and_worker_crashes,
-            verify_rc06_quiesce_hot_reload_and_core_mutation,
-            verify_rc07_child_sandbox_and_lifo_teardown,
-            verify_rc08_cross_proc_locks_and_guards,
-        ):
-            stage_fn(tmp_root, venv_py)
-            assert_zero_live_stage_orphans(tmp_root)
-    finally:
-        force_reap_tmp_root_orphans(tmp_root)
-
-
 __all__ = (
-    "RC_SUITE_MAP",
     "Rc02StageRig",
-    "run_all_rc_e2e",
     "run_rc02_and_rc03_paired",
     "verify_rc01_cold_storm_and_sandbox",
     "verify_rc02_warmup_events_and_preempt",

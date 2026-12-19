@@ -181,7 +181,7 @@ class DoubleBufferedEventQueue:
     def freeze_and_swap(self) -> tuple[EventBatchEnvelope, ...]: ...
 ```
 
-## 4. 必測驗收門檻 (Verification Gate — 對標 `verify_execution_live.py` `RC-02, RC-06, RC-08`)
+## 4. 必測驗收門檻 (Verification Gate — 對標 `core/tests/test_rc_e2e_{a,b}.py` `RC-02, RC-06, RC-08`)
 
 1. **同單步多發同型事件（`SIBLING_MULTI_EMIT`）與 `UNORDERED` 折疊測試**：驗證同一單步連發多顆同 `EventId` 事件不誤報假自環，且於下輪折疊為單一 `EventBatchEnvelope` 僅觸發訂閱者 1 次。
 2. **靜態前置過濾防誤搶占與逐筆因果隔離測試**：驗證未命中 `payload_filter` 之事件直接於主控端略過，不觸發 `PREEMPT` 亦不將過濾排除紀錄之因果鏈混入命中訂閱者。

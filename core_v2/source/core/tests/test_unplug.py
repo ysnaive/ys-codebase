@@ -10,8 +10,8 @@ import subprocess
 import sys
 from typing import Final, Sequence
 
-from tests import CORE_SRC_ROOT
-from tests._harness import check, log
+from _paths import CORE_SRC_ROOT
+from _harness import check, log
 
 _WALK_PACKAGES_PREAMBLE: Final[str] = """
 import gc, importlib, pkgutil, sys, warnings
@@ -870,3 +870,15 @@ def run_unplug_suite(tmp_root: Path) -> None:
 
 
 __all__ = ("run_unplug_suite",)
+
+from dev.testing import LogicalTestFixture, e2e_test, non_parallelizable, test_timeout
+
+
+class TestCorePhysicalUnplug(LogicalTestFixture):
+    """15-stage top-down physical unplug verification."""
+
+    @e2e_test
+    @non_parallelizable
+    @test_timeout(180_000)
+    def test_top_down_15_stage_physical_unplug(self) -> None:
+        run_unplug_suite(self.temp_dir)

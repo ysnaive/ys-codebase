@@ -198,6 +198,26 @@ class TestDevTestRunner(WorkspaceTestFixture):
             missing_outcome = cli.call(DEV_TEST_REF, TestModuleInput(name="no_such_target_mod", no_build=True))
             assert_outcome_error(self, missing_outcome, ErrorCode.BUSINESS_FAILURE)
 
+    def test_provision_dependency_skips_tests_dir(self) -> None:
+        core_tests = self.sandbox.yscb_root / ".modules" / "core" / "tests"
+        core_tests.mkdir(parents=True, exist_ok=True)
+        (core_tests / "test_huge_ignored.py").write_text("x = 1\n", encoding="utf-8")
+        mod_dir = self.create_mock_source_module("skip_dep_mod")
+        (mod_dir / "tests").mkdir(parents=True, exist_ok=True)
+        (mod_dir / "tests" / "test_check_dep.py").write_text(
+            "from dev.testing import WorkspaceTestFixture\n"
+            "class TestDepSkip(WorkspaceTestFixture):\n"
+            "    def test_dep_core_has_no_tests_dir(self) -> None:\n"
+            "        self.assertFalse((self.sandbox.yscb_root / '.modules' / 'core' / 'tests').exists())\n",
+            encoding="utf-8",
+        )
+        with self.client() as cli:
+            out = assert_outcome_ok(
+                self,
+                cli.call(DEV_TEST_REF, TestModuleInput(name="skip_dep_mod", no_contract=True)),
+            )
+            self.assertTrue(out.all_ok, f"Expected dep core/tests to be skipped: {out.render_text()}")
+
 
 class TestDevCleanRoomE2E(CleanRoomTestFixture):
     """Level-2 CleanRoom E2E verification ensuring isolated launcher execution."""

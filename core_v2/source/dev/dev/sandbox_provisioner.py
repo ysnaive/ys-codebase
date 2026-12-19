@@ -45,8 +45,14 @@ def _should_skip_copy_rel(rel_posix: str) -> bool:
     return rel_posix.endswith(_COPY_SKIP_SUFFIXES)
 
 
-def copy_vfs_tree(ctx: TaskContext, src_dir_uri: str, dst_dir_uri: str) -> int:
-    """透過純 `ScopedVfs` 遞迴複製目錄樹（略過 `__pycache__`/`.pyc`/`.git`），回傳複製檔數。"""
+def copy_vfs_tree(
+    ctx: TaskContext,
+    src_dir_uri: str,
+    dst_dir_uri: str,
+    *,
+    skip_top_dirs: frozenset[str] = frozenset(),
+) -> int:
+    """透過純 `ScopedVfs` 遞迴複製目錄樹（略過 `__pycache__`/`.pyc`/`.git` 與選填 `skip_top_dirs`），回傳複製檔數。"""
     src_bound = ctx.vfs.bind_uri(src_dir_uri)
     src_prefix = f"{src_bound.rel_path}/" if src_bound.rel_path else ""
     ctx.vfs.mkdir(dst_dir_uri, parents=True)
@@ -61,6 +67,8 @@ def copy_vfs_tree(ctx: TaskContext, src_dir_uri: str, dst_dir_uri: str) -> int:
         else:
             rel_sub = rel_full
         if not rel_sub or _should_skip_copy_rel(rel_sub):
+            continue
+        if skip_top_dirs and rel_sub.split("/", 1)[0] in skip_top_dirs:
             continue
         st = ctx.vfs.stat(entry_uri)
         if not st.exists:
@@ -239,7 +247,7 @@ def provision_module_template(
         ctx.vfs.mkdir(dir_u, parents=True)
 
     for dep_id in dep_ids:
-        copy_vfs_tree(ctx, f"module://{dep_id}", f"{mods_uri}/{dep_id}")
+        copy_vfs_tree(ctx, f"module://{dep_id}", f"{mods_uri}/{dep_id}", skip_top_dirs=frozenset({"tests"}))
 
     extract_zip_bytes_to_vfs(ctx, zip_bytes, f"{mods_uri}/{mod_id}")
 

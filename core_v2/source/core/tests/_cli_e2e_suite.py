@@ -120,9 +120,20 @@ from core.surface.sdk.advanced import (
     YscbClient,
     format_output,
 )
-from tests import CORE_SRC_ROOT, CORE_V2_ROOT
-import yscb as launcher_mod
-from tests._harness import check, expect_yscb_code, log, stop_daemon_cleanly, unlink_dir_symlink
+from _paths import CORE_SRC_ROOT, LAUNCHER_2_0_PATH
+import importlib.util as _imp_util
+import yscb as _orig_yscb_mod
+
+if getattr(_orig_yscb_mod, "__file__", None) is None and LAUNCHER_2_0_PATH.is_file():
+    _yscb_spec = _imp_util.spec_from_file_location("yscb", str(LAUNCHER_2_0_PATH), submodule_search_locations=[])
+    if _yscb_spec is None or _yscb_spec.loader is None:
+        raise ImportError(f"Cannot load Core 2.0 launcher from {LAUNCHER_2_0_PATH}")
+    launcher_mod = _imp_util.module_from_spec(_yscb_spec)
+    sys.modules["yscb"] = launcher_mod
+    _yscb_spec.loader.exec_module(launcher_mod)
+else:
+    launcher_mod = _orig_yscb_mod
+from _harness import check, expect_yscb_code, log, stop_daemon_cleanly, unlink_dir_symlink
 
 
 class _ZeroImportGuardFinder(MetaPathFinder):
@@ -800,18 +811,29 @@ def _verify_caller_mode_and_security_matrix(tmp_root: Path) -> None:
     )
 
     human_upd_err = _MockTtyOutput(is_tty=True)
-    _ = cli_main(
-        ["alpha", "plan", "--cold"],
-        host_dir=host_hp,
-        yscb_root=root_hp,
-        env={"YSCB_OFFLINE": "0", "YSCB_NO_UPDATE_CHECK": "0", "CLAUDECODE": "1"},
-        stdin_stream=pty_in,
-        stdout_stream=_MockTtyOutput(is_tty=True),
-        stderr_stream=human_upd_err,
-        kernel_factory=_mem_kernel_factory,
-        builtin_indices=builtins,
-        install_signal_guard=False,
-    )
+    _prev_sb_env = os.environ.pop("YSCB_TEST_SANDBOX", None)
+    _prev_sb_priv = os.environ.pop("_YSCB_TEST_SANDBOX", None)
+    _prev_off_env = os.environ.pop("YSCB_OFFLINE", None)
+    try:
+        _ = cli_main(
+            ["alpha", "plan", "--cold"],
+            host_dir=host_hp,
+            yscb_root=root_hp,
+            env={"YSCB_OFFLINE": "0", "YSCB_NO_UPDATE_CHECK": "0", "CLAUDECODE": "1"},
+            stdin_stream=pty_in,
+            stdout_stream=_MockTtyOutput(is_tty=True),
+            stderr_stream=human_upd_err,
+            kernel_factory=_mem_kernel_factory,
+            builtin_indices=builtins,
+            install_signal_guard=False,
+        )
+    finally:
+        if _prev_sb_env is not None:
+            os.environ["YSCB_TEST_SANDBOX"] = _prev_sb_env
+        if _prev_sb_priv is not None:
+            os.environ["_YSCB_TEST_SANDBOX"] = _prev_sb_priv
+        if _prev_off_env is not None:
+            os.environ["YSCB_OFFLINE"] = _prev_off_env
     check("[Update Available] core (2.0.0.0 -> 2.0.1.0)" in human_upd_err.getvalue(), f"Expected update notice on stderr: {human_upd_err.getvalue()}")
 
     rc_replay = cli_main(
@@ -1334,7 +1356,7 @@ def _run_yscb_subproc(
     stdin_text: str = "",
     script_override: Optional[Path] = None,
 ) -> subprocess.CompletedProcess[str]:
-    script_src = CORE_V2_ROOT / "yscb.py"
+    script_src = LAUNCHER_2_0_PATH
     if script_override is not None:
         exec_script = script_override
     else:
@@ -1453,12 +1475,12 @@ def _verify_yscb_e2e_lifecycle(tmp_root: Path) -> None:
 
     upd_src = e2e_root / "remote_launcher" / "yscb.py"
     upd_src.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(CORE_V2_ROOT / "yscb.py", upd_src)
+    shutil.copy2(LAUNCHER_2_0_PATH, upd_src)
     upd_sha = hashlib.sha256(upd_src.read_bytes()).hexdigest()
     (e2e_root / "remote_launcher" / "yscb.py.sha256").write_text(f"{upd_sha}  yscb.py\n", encoding="utf-8")
     local_launcher = host_dir / "yscb.py"
     if not local_launcher.is_file():
-        shutil.copy2(CORE_V2_ROOT / "yscb.py", local_launcher)
+        shutil.copy2(LAUNCHER_2_0_PATH, local_launcher)
     if os.name != "nt":
         os.chmod(local_launcher, 0o755)
     cp_self_upd = _run_yscb_subproc(host_dir, ["self-update", "--allow-bootstrap-mutation", f"--url={upd_src}"])
@@ -1495,7 +1517,7 @@ def _verify_yscb_e2e_lifecycle(tmp_root: Path) -> None:
 
     ext_launcher = e2e_root / "external_bin" / "yscb.py"
     ext_launcher.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(CORE_V2_ROOT / "yscb.py", ext_launcher)
+    shutil.copy2(LAUNCHER_2_0_PATH, ext_launcher)
 
     try:
         cp_dstart = _run_yscb_subproc(
@@ -2343,7 +2365,7 @@ def _verify_yscb_bootstrapper_security_and_mirror_fallback(tmp_root: Path) -> No
     conc_env = _build_sanitized_subproc_env(caller_mode="agent", extra_env={"YSCB_TEST_SANDBOX": "1"})
     conc_procs = [
         subprocess.Popen(
-            [sys.executable, "-X", "utf8", "-B", str(CORE_V2_ROOT / "yscb.py"), f"--host-dir={conc_host}", "status", "--json", "--cold"],
+            [sys.executable, "-X", "utf8", "-B", str(LAUNCHER_2_0_PATH), f"--host-dir={conc_host}", "status", "--json", "--cold"],
             cwd=str(conc_host),
             env=conc_env,
             stdout=subprocess.PIPE,
@@ -2452,7 +2474,7 @@ def _verify_yscb_bootstrapper_security_and_mirror_fallback(tmp_root: Path) -> No
 
     # Foreground daemon start --console --json ready callback + daemon stop clean exit 0
     fg_proc = subprocess.Popen(
-        [sys.executable, "-X", "utf8", "-B", str(CORE_V2_ROOT / "yscb.py"), f"--host-dir={rel_ws}", "daemon", "start", "--console", "--json"],
+        [sys.executable, "-X", "utf8", "-B", str(LAUNCHER_2_0_PATH), f"--host-dir={rel_ws}", "daemon", "start", "--console", "--json"],
         cwd=str(rel_ws),
         env=_build_sanitized_subproc_env(caller_mode="agent"),
         stdout=subprocess.PIPE,
@@ -2678,7 +2700,7 @@ def _verify_hot_sdk_sync_and_boundary_hardening(sec_root: Path) -> None:
     # 4. Online WorkspaceDaemon + long-lived YscbClient.connect(...) running core.install then immediate hot RPC call
     win_flags_hd = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     fg_daemon = subprocess.Popen(
-        [sys.executable, "-X", "utf8", "-B", str(CORE_V2_ROOT / "yscb.py"), f"--host-dir={hard_ws}", "daemon", "start", "--console", "--json"],
+        [sys.executable, "-X", "utf8", "-B", str(LAUNCHER_2_0_PATH), f"--host-dir={hard_ws}", "daemon", "start", "--console", "--json"],
         cwd=str(hard_ws),
         env=_build_sanitized_subproc_env(caller_mode="agent"),
         stdout=subprocess.PIPE,
@@ -3776,7 +3798,7 @@ def _verify_surface_convergence_regressions(sec_root: Path) -> None:
                 "-B",
                 "-W",
                 "error::ResourceWarning",
-                str(CORE_V2_ROOT / "yscb.py"),
+                str(LAUNCHER_2_0_PATH),
                 f"--host-dir={file_uri_ws}",
                 "init",
                 "--fix",
@@ -3802,21 +3824,9 @@ def _verify_surface_convergence_regressions(sec_root: Path) -> None:
         stop_daemon_cleanly(HostPath(file_uri_ws / ".yscb"))
 
 
-def run_surface_cli_e2e_suite(tmp_root: Path) -> None:
-    """Run all Wave 1.2c CLI, Composition Root, and yscb.py end-to-end checks."""
-    suite_dir = tmp_root / "surface_cli_e2e"
+def run_cli_bootstrap_and_obs_group(suite_dir: Path) -> None:
+    """Run inline CLI bootstrap, Tier 1 fd1 isolation, profiler, spaces, migrate, and dx E2E checks."""
     suite_dir.mkdir(parents=True, exist_ok=True)
-    _verify_zero_import_help_and_parser(suite_dir)
-    _verify_caller_mode_and_security_matrix(suite_dir)
-    _verify_yscb_e2e_lifecycle(suite_dir)
-    log("[SURFACE-CLI] Verifying yscb.py bootstrapper security and mirror fallback...")
-    _verify_yscb_bootstrapper_security_and_mirror_fallback(suite_dir)
-    log("[SURFACE-CLI] Verifying hot SDK sync and boundary hardening...")
-    _verify_hot_sdk_sync_and_boundary_hardening(suite_dir)
-    log("[SURFACE-CLI] Verifying URI scheme provenance and bootstrap edges...")
-    _verify_uri_scheme_provenance_and_bootstrap_edges(suite_dir)
-    log("[SURFACE-CLI] Verifying surface convergence regressions and Wave 1.2 hardening...")
-    _verify_surface_convergence_regressions(suite_dir)
     # Verify option arguments equal to reserved global flags (--json, -h) are preserved as literal values end-to-end
     @dataclass(frozen=True, slots=True)
     class _QueryFilterIn:
@@ -6192,18 +6202,35 @@ def run_surface_cli_e2e_suite(tmp_root: Path) -> None:
     )
 
     _verify_bootstrap_gate_ack_cursor_and_env_lease(wk_host_hp, wk_root_hp, t1_pool, t1_grp_specs[ModuleId("t1fd1")])
+
+
+def run_cli_obs_and_greenfield_group(suite_dir: Path) -> None:
+    """Run observability profiler, ctx.spaces, greenfield migrate/secret, Tier 1 presentation, spoof, and dx E2E checks."""
+    suite_dir.mkdir(parents=True, exist_ok=True)
+    boot_prov = suite_dir / "obs_releases"
+    _ = _package_core_release_zip(boot_prov, "2.0.0.0", status="active")
+    wheel_house_dir = suite_dir / "obs_wheels"
+    wheel_house_dir.mkdir(parents=True, exist_ok=True)
+    whl_path = wheel_house_dir / "dummy_dial_pkg-1.0.0-py3-none-any.whl"
+    with zipfile.ZipFile(whl_path, "w", compression=zipfile.ZIP_DEFLATED) as wf:
+        wf.writestr("dummy_dial_pkg/__init__.py", "MARKER = 1\n")
+        wf.writestr(
+            "dummy_dial_pkg-1.0.0.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: dummy-dial-pkg\nVersion: 1.0.0\n",
+        )
+        wf.writestr(
+            "dummy_dial_pkg-1.0.0.dist-info/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        wf.writestr("dummy_dial_pkg-1.0.0.dist-info/RECORD", "")
+    wheel_house_hp = HostPath(wheel_house_dir)
     _verify_observability_profiler_and_fast_daemon_boot(suite_dir, boot_prov, wheel_house_hp)
     _verify_ctx_spaces_tier0_and_tier1_e2e(suite_dir, boot_prov, wheel_house_hp)
     _verify_greenfield_migrate_and_secret_e2e(suite_dir, boot_prov)
     _verify_greenfield_warm_tier1_presentation_e2e(suite_dir, boot_prov, wheel_house_hp)
     _verify_agent_ci_spoof_fast_hot_and_uri_masking(suite_dir, boot_prov)
     _verify_dx_schema_env_cursor_and_lifecycle_events_e2e(suite_dir, wheel_house_hp)
-    _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir)
-    _verify_corrupt_host_config_restore_no_removing_event(suite_dir)
-    _verify_expired_quiesce_followup_control_reload(suite_dir)
-    _verify_sdk_cross_module_tasks_index_compilation(suite_dir)
-    _verify_daemon_status_recent_bg_errors_visibility_and_masking(suite_dir)
-    log("[SURFACE-CLI] All CLI, Bootstrap, and yscb.py E2E checks passed.")
+
 
 
 def _verify_bootstrap_gate_ack_cursor_and_env_lease(
@@ -6524,7 +6551,7 @@ def _verify_cli_profile_flags_and_pre_dispatch_redaction(obs_base: Path, prov_di
         cp_empty = _run_yscb_subproc(
             empty_ws,
             empty_argv,
-            script_override=CORE_V2_ROOT / "yscb.py",
+            script_override=LAUNCHER_2_0_PATH,
         )
         check(
             cp_empty.returncode == 0 and list(empty_ws.iterdir()) == [],
@@ -7897,7 +7924,7 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
     core_local_f.unlink()
     off_ws = suite_dir / "init_offline_mirror_ws"
     off_ws.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(CORE_V2_ROOT / "yscb.py", off_ws / "yscb.py")
+    shutil.copy2(LAUNCHER_2_0_PATH, off_ws / "yscb.py")
     shutil.copytree(syn_ws / ".yscb" / ".mirror", off_ws / ".yscb" / ".mirror")
     cp_off_init = _run_yscb_subproc(off_ws, ["init", "--offline", "--allow-bootstrap-mutation", "--json"])
     check(cp_off_init.returncode == 0, f"yscb init --offline with populated .mirror/core failed: {cp_off_init.stdout} {cp_off_init.stderr}")
@@ -8895,7 +8922,7 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
     # Verify yscb.py init --fix falls back to verified .mirror/core when original local directory provider is removed
     mir_ws = syn_ws.parent / "local_prov_mirror_fallback_ws"
     mir_ws.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(CORE_V2_ROOT / "yscb.py", mir_ws / "yscb.py")
+    shutil.copy2(LAUNCHER_2_0_PATH, mir_ws / "yscb.py")
     shutil.copytree(syn_ws / ".yscb" / ".mirror", mir_ws / ".yscb" / ".mirror", dirs_exist_ok=True)
     vanished_local_prov = syn_ws.parent / "vanished_local_prov_dir"
     mir_hcfg = json.loads((syn_ws / "yscb.config.json").read_text(encoding="utf-8"))

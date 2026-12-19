@@ -18,25 +18,21 @@ from core.execution.rpc import FrameKind, probe_daemon_endpoint, query_daemon_co
 from core.execution.runtime import (
     CliBindingSpec,
     ClientRoutingPolicy,
-    ModuleDescriptor,
-    RuntimeDispatcher,
     TaskMetadata,
 )
 from core.filesystem.fs import FileLock, atomic_write_json, read_json_dict
 from core.foundation import (
     ErrorCode,
-    ErrorDetail,
     HostPath,
     JsonObject,
     JsonValue,
-    ModuleId,
     MutableJsonObject,
     TaskId,
     YscbError,
     is_process_alive,
     safe_realpath,
 )
-from tests._boot import live_host_boot_script_path
+from _boot import live_host_boot_script_path
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,11 +102,6 @@ class GdriveOutDto:
 class SandboxOutDto:
     child_ok: bool
     spawned_pid: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class CoordProbeOut:
-    ok_tag: str
 
 
 ECHO_TIER0_META: Final[TaskMetadata[EchoInDto, SimpleOutDto]] = TaskMetadata(
@@ -218,22 +209,6 @@ def reap_popen_quietly(proc: subprocess.Popen[str] | subprocess.Popen[bytes]) ->
         pass
 
 
-class SingleProbeProvider:
-    """Minimal ModuleProviderPort yielding a single ModuleDescriptor for unit tests."""
-
-    def __init__(self, desc: ModuleDescriptor) -> None:
-        self._desc = desc
-
-    def list_modules(self) -> Sequence[ModuleDescriptor]:
-        return (self._desc,)
-
-    def get_module(self, module_id: ModuleId) -> Optional[ModuleDescriptor]:
-        return self._desc if module_id == self._desc.module_id else None
-
-    def reload(self) -> None:
-        return None
-
-
 def wait_file_marker(marker: Path, timeout_sec: float = 2.0) -> None:
     dl = time.monotonic() + timeout_sec
     while time.monotonic() < dl:
@@ -281,22 +256,6 @@ def wait_until(pred: Callable[[], bool], timeout_sec: float = 4.0, step_sec: flo
             return
         time.sleep(step_sec)
     check(pred(), "Timed out waiting for asynchronous condition to converge.")
-
-
-def drain_teardown_until(
-    disp: RuntimeDispatcher,
-    pred: Callable[[ErrorDetail], bool],
-    timeout_sec: float = 3.5,
-) -> tuple[ErrorDetail, ...]:
-    collected: list[ErrorDetail] = []
-    deadline = time.monotonic() + timeout_sec
-    while time.monotonic() < deadline:
-        collected.extend(disp.drain_teardown_diagnostics())
-        if any(pred(d) for d in collected):
-            return tuple(collected)
-        time.sleep(0.015)
-    collected.extend(disp.drain_teardown_diagnostics())
-    return tuple(collected)
 
 
 def _wait_daemon_lock_released(cache_dir: HostPath) -> None:
@@ -2361,7 +2320,6 @@ __all__ = (
     "AST_OUTLINE_META",
     "BROKEN_OPT_MODULE_SRC",
     "COORD_PROBE_MOD_SRC",
-    "CoordProbeOut",
     "DEV_MODULE_SRC",
     "ECHO_TIER0_META",
     "EMBEDDED_MODULE_TEMPLATES",
@@ -2379,14 +2337,12 @@ __all__ = (
     "SearchInDto",
     "SearchOutDto",
     "SimpleOutDto",
-    "SingleProbeProvider",
     "VSC_MODULE_SRC",
     "XGRP_INNER_SRC",
     "XGRP_OUTER_SRC",
     "assert_raises_val_error",
     "assert_zero_live_stage_orphans",
     "check",
-    "drain_teardown_until",
     "expect_yscb_code",
     "force_reap_tmp_root_orphans",
     "jfloat",

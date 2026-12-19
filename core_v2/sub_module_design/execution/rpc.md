@@ -288,7 +288,7 @@ class RpcServerListener:
     def close_all(self) -> None: ...
 ```
 
-## 5. 必測驗收門檻 (Verification Gate — 對標 `verify_execution_live.py` `RC-01, RC-04, RC-05, RC-08`)
+## 5. 必測驗收門檻 (Verification Gate — 對標 `core/tests/test_rc_e2e_{a,b}.py` `RC-01, RC-04, RC-05, RC-08`)
 
 1. **高並發多路亂序回傳、單流 `CANCEL`（含 `preempted=True` 語意保留）、`PING/PONG` 與三層重入無飢餓壓測**：驗證同連線快任務不被慢任務阻塞、取消單流不斷連線，且 16 路三層重入零死鎖。
 2. **`PersistentRpcSession` 跨 Daemon 停機/換埠透明重連及 `was_accepted` 契約測試**：驗證舊 Daemon 安全停機後由 `on_reconnect_wait` 或端點檔重現於 `was_accepted=False` 自動重連新 Daemon 成功，而收單後斷線恆回報 `was_accepted=True, transport_lost=True`。

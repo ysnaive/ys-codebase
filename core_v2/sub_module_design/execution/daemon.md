@@ -228,7 +228,7 @@ def query_daemon_control(
 - **`CONTROL_REQUEST`**：已退役之跨倉轉發控制訊框，收到時直接回傳 `{"ok": False, "error": "codec_validation_failed", "message": <str>}`。
 - **格式驗證失敗**：未知欄位、未知動作、空白識別碼、型別不符或非法 `ModuleId` 一律回傳 `{"ok": False, "error": "codec_validation_failed", "message": <str>}`。
 
-## 4. 必測驗收門檻 (Verification Gate — 對標 `verify_execution_live.py` `RC-01, RC-04, RC-05, RC-06`)
+## 4. 必測驗收門檻 (Verification Gate — 對標 `core/tests/test_rc_e2e_{a,b}.py` `RC-01, RC-04, RC-05, RC-06`)
 
 1. **10 進程並發 `auto_spawn` 風暴與唯讀狀態查詢測試**：驗證僅誕生 1 個 Daemon、`daemon.json` 不被誤刪，且 `CONTROL_STATUS` 不續命 TTL。
 2. **Idle TTL 邊界同毫秒連入與空閒長連線休眠壓測**：驗證空閒長連線不阻擋到期休眠，且 `_cond` 保證 0 次假收單斷線。

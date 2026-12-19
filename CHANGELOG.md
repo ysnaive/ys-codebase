@@ -1,5 +1,12 @@
 # 專案變更歷史 (Changelog)
 
+## 2026_12_13_1140_core_v2_dev_toolchain_umbrella / sub_05 (Completed)
+
+- **Core 2.0 測試套件全面拆細遷入 `core/tests/`、修復 `TODO-38` 與除役 `core_v2/tests/` (`FR-01` ~ `FR-04`, `EC-01` ~ `EC-06`, `NFR-01` ~ `NFR-02`)**：
+  - **`TODO-38` 根因修復與核銷 (`core_v2/source/core/core/foundation/observability.py`, `plans/roadmap/TODO.md`)**：以純標準庫 `_advisory_log_lock`（Win32 `msvcrt.LK_NBLCK` / POSIX `fcntl.flock`，`<log>.rot.lock` 永不 `unlink`、零 `ctypes`、單向鎖序與鎖內尾端換行重檢）消除 `LogRotator` Windows 跨進程並發輪替競態，通過 15/15 壓測並以 `todo promote` 上提核銷。
+  - **沙盒依賴略過 `tests/` 與 Windows `MAX_PATH` 優化 (`core_v2/source/dev/dev/{sandbox_provisioner,testing/fixtures}.py`, `core_v2/source/dev/tests/test_runner.py`)**：`copy_vfs_tree` 新增 `skip_top_dirs`（複製依賴模組略過頂層 `tests/`，受測模組保留）；`LogicalTestFixture.setUp` 縮短 `temp_dir` 前綴為 `t_<crc32_8>_` 消除 `WinError 267`。
+  - **117 支自託管測試遷入、日常/E2E 分軌與舊資產除役 (`core_v2/source/core/tests/*`, `core_v2/verify_repo_meta.py`, `core_v2/{ROADMAP,handoff}.md`, `core_v2/sub_module_design/**`)**：9 套舊測試無損拆細為 `dev.testing` `test_*` 方法（4 `Contract` + 58 `Logical` + 55 `E2E` = **117 支**；`test_metadata_packaging.py` 7 支重型 HTTP/子進程/`.venv`/boundary 測試標為 `@e2e_test` 移出日常回歸），抽出獨立 `verify_repo_meta.py`（1,411 行）並物理刪除 `core_v2/tests/` 與 `core_v2/verify_execution_live.py`，同步清理舊單體入口死碼、`_harness.py` 預存未用符號與文檔舊路徑參照；實測日常 **`62/62 PASSED`（`54.02s`）**、全量 **`117/117 PASSED`**、`dev test dev --all-scopes` **`44/44 PASSED`**、`verify_repo_meta.py` `PASS`（0 `ResourceWarning`），第六輪零錨定盲審獲 `REVIEW_STATUS: PASSED`，1.x 主線與 `docs/` 零異動。
+
 ## 2026_12_13_1140_core_v2_dev_toolchain_umbrella / sub_04 (Completed)
 
 - **Dev 2.0 公開 SDK Surface (`yscb.dev.sdk`)、`dev check` 檔案放置／測試基類規則補齊、自身測試自舉上行與 Core VFS 效能收斂 (`FR-01` ~ `FR-04`, `EC-01` ~ `EC-06`, `NFR-01` ~ `NFR-02`)**：

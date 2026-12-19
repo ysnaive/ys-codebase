@@ -248,7 +248,7 @@ class WorkerContainerLifecycle:
     ) -> tuple[ErrorDetail, ...]: ...
 ```
 
-## 5. 必測驗收門檻 (Verification Gate — 對標 `verify_execution_live.py` `RC-02, RC-03, RC-06, RC-07`)
+## 5. 必測驗收門檻 (Verification Gate — 對標 `core/tests/test_rc_e2e_{a,b}.py` `RC-02, RC-03, RC-06, RC-07`)
 
 1. **冷派發共享部署鎖、組態指紋校驗與 LIFO 異常隔離測試**：驗證外部安裝器持獨佔鎖期間冷啟動安全等待，且單一 `close()` 拋錯記錄 `TEARDOWN_ERROR` 不影響底層句柄釋放與 `0 ResourceWarning`。
 2. **`WARMING` 單模組預熱失敗隔離測試**：模擬單一擴充模組 `on_start` 拋錯，驗證容器正常進入 `READY` 且其餘模組正常服務。

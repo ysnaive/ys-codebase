@@ -22,6 +22,7 @@ import time
 from typing import Callable, ClassVar, Mapping, Optional, Sequence, TypeVar
 import unittest
 import zipfile
+import zlib
 
 from core.surface.sdk import ErrorCode, Module, TaskOutcome, YscbError
 from core.surface.sdk.advanced import ErrorDetail, InMemoryModule, JsonValue, YscbClient
@@ -167,8 +168,8 @@ class LogicalTestFixture(unittest.TestCase):
             self.fail(reason)
         if status == "SKIP":
             self.skipTest(reason)
-        case_slug = _sanitize_case_dir_name(f"{type(self).__name__}_{self._testMethodName}")
-        self.temp_dir = Path(tempfile.mkdtemp(prefix=f"tmp_{case_slug}_", dir=str(self._worker_ctx.temp_root)))
+        case_tag = f"{zlib.crc32(f'{type(self).__name__}_{self._testMethodName}'.encode('utf-8')) & 0xFFFFFFFF:08x}"
+        self.temp_dir = Path(tempfile.mkdtemp(prefix=f"t_{case_tag}_", dir=str(self._worker_ctx.temp_root)))
         self._ephemeral_dirs.append(self.temp_dir)
 
     def _callTestMethod(self, method: Callable[[], object]) -> None:

@@ -143,7 +143,8 @@ from core.foundation import (
     spawn_detached,
     strict_parse_json_object,
 )
-from tests._harness import assert_raises_val_error, check, expect_yscb_code, log, wait_until
+from _harness import assert_raises_val_error, check, expect_yscb_code, wait_until
+from _paths import CORE_SRC_ROOT
 
 
 @dataclass(frozen=True, slots=True)
@@ -1872,32 +1873,6 @@ def _verify_managed_process_tree_capture_output(suite_root: Path) -> None:
     check(SECRET_FIELD_METADATA_KEY == "yscb_secret" and callable(secret_field))
 
 
-def run_foundation_fs_suite(tmp_root: Path) -> None:
-    """Run all domain unit checks for foundation, filesystem.fs, and execution.{event,lifecycle,rpc}."""
-    suite_root = tmp_root / "domain_foundation_fs"
-    suite_root.mkdir(parents=True, exist_ok=True)
-    log("[FOUNDATION-FS] Verifying DataclassCodec contracts...")
-    _verify_codec_contracts()
-    log("[FOUNDATION-FS] Verifying Wave 1.2 value objects, SchemaExporter, LogRotator, and LocaleCatalog...")
-    _verify_wave12_value_objects_and_env()
-    _verify_schema_exporter()
-    _verify_observability_rotator_locale_telemetry(suite_root)
-    log("[FOUNDATION-FS] Verifying foundation primitives, errors, signals, and process trees...")
-    _verify_foundation_primitives_errors_proc(suite_root)
-    _verify_managed_process_tree_capture_output(suite_root)
-    log("[FOUNDATION-FS] Verifying filesystem atomic I/O, containment, locks, and watcher...")
-    _verify_filesystem_fs(suite_root)
-    log("[FOUNDATION-FS] Verifying execution event queue, lifecycle, and RPC channels...")
-    _verify_event_and_lifecycle(suite_root)
-    _verify_execution_rpc(suite_root)
-    _verify_prefreeze_remediation_regressions(suite_root)
-    _verify_cli_slot_redaction_map_schema_and_nested_watch_roots(suite_root)
-    log("[FOUNDATION-FS] All domain checks passed.")
-
-
-__all__ = ("run_foundation_fs_suite",)
-
-
 def _verify_prefreeze_remediation_regressions(tmp_root: Path) -> None:
     check(compile_posix_glob_matcher("[^]")("^") is True, "Single caret bracket class failed")
     check(compile_posix_glob_matcher("[^]n]ote1.txt")("note1.txt") is True, "Literal caret+bracket class failed")
@@ -2019,7 +1994,7 @@ def _verify_signal_wakeup_guard_nonmain_and_sigterm() -> None:
         "sys.exit(0)",
     ))
     if not IS_WINDOWS:
-        src_root = str(Path(__file__).resolve().parents[1] / "source" / "core")
+        src_root = str(CORE_SRC_ROOT)
         cp = subprocess.run(
             [sys.executable, "-B", "-W", "error::ResourceWarning", "-c", probe_code],
             env={**os.environ, "PYTHONPATH": src_root},
@@ -2546,3 +2521,42 @@ def _verify_cli_slot_redaction_map_schema_and_nested_watch_roots(tmp_root: Path)
                         )
                     finally:
                         cw_single.stop()
+
+from dev.testing import LogicalTestFixture
+
+
+class TestFoundationFs(LogicalTestFixture):
+    """Decomposed test_foundation_fs.py checks."""
+
+    def test_codec_contracts(self) -> None:
+        _verify_codec_contracts()
+
+    def test_wave12_value_objects_and_env(self) -> None:
+        _verify_wave12_value_objects_and_env()
+
+    def test_schema_exporter(self) -> None:
+        _verify_schema_exporter()
+
+    def test_observability_rotator_locale_telemetry(self) -> None:
+        _verify_observability_rotator_locale_telemetry(self.temp_dir)
+
+    def test_foundation_primitives_errors_proc(self) -> None:
+        _verify_foundation_primitives_errors_proc(self.temp_dir)
+
+    def test_managed_process_tree_capture_output(self) -> None:
+        _verify_managed_process_tree_capture_output(self.temp_dir)
+
+    def test_filesystem_fs(self) -> None:
+        _verify_filesystem_fs(self.temp_dir)
+
+    def test_event_and_lifecycle(self) -> None:
+        _verify_event_and_lifecycle(self.temp_dir)
+
+    def test_execution_rpc(self) -> None:
+        _verify_execution_rpc(self.temp_dir)
+
+    def test_prefreeze_remediation_regressions(self) -> None:
+        _verify_prefreeze_remediation_regressions(self.temp_dir)
+
+    def test_cli_slot_redaction_map_schema_and_nested_watch_roots(self) -> None:
+        _verify_cli_slot_redaction_map_schema_and_nested_watch_roots(self.temp_dir)

@@ -10,11 +10,9 @@ from pathlib import Path
 import shutil
 import sqlite3
 import sys
-import tempfile
 import threading
 import time
 from typing import Optional
-import warnings
 
 from core.filesystem.fs import atomic_write_bytes
 from core.filesystem.space import (
@@ -71,7 +69,7 @@ from core.foundation import (
     TaskCancelledException,
     YscbError,
 )
-from tests._harness import assert_raises_val_error, check, expect_yscb_code, log
+from _harness import assert_raises_val_error, check, expect_yscb_code
 
 
 @dataclass(frozen=True, slots=True)
@@ -2444,33 +2442,6 @@ def _verify_space_alias_isolation_gitignore_and_posix_reserved_delete(base_root:
             check("\n*\n" not in evil_block and "!/.yscb/" not in evil_block, f"Preset privilege escalation leaked into .gitignore: {evil_block}")
 
 
-def _execute_all_domain2_checks(base_root: Path) -> None:
-    log("[VFS-STORAGE-SPACE] Verifying VFS 15-scheme capability matrix, !undefined, and URI_CYCLE...")
-    _verify_vfs_scheme_matrix_and_mount_guards(base_root)
-    log("[VFS-STORAGE-SPACE] Verifying VFS containment, dual-layer ReadonlyPolicy, VfsEchoGuard, ScopedVfs & MemoryVfsProvider...")
-    _verify_vfs_containment_readonly_echo_and_memory(base_root)
-    log("[VFS-STORAGE-SPACE] Verifying Storage capability gatekeeping, WAL MVCC concurrency, rollback, migrations & BlobVault...")
-    _verify_storage_gatekeeping_wal_mvcc_migrations_and_vault(base_root)
-    log("[VFS-STORAGE-SPACE] Verifying Space compilation, symmetric pruning, compose difference, dynamic spaces & GitignoreMaterializer...")
-    _verify_space_algebra_pruning_and_dynamic_gitignore(base_root)
-    log("[VFS-STORAGE-SPACE] Verifying SpaceScanner hash policies, Racy-Clean, patch_paths & multi-consumer cursors...")
-    _verify_space_scanner_policies_racy_clean_and_cursors(base_root)
-    _verify_cross_mount_boundaries_and_space_algebra_invariants(base_root)
-    _verify_covering_mounts_open_read_and_local_isolation(base_root)
-    _verify_sqlite_error_classification_and_uri_globs(base_root)
-    log("[VFS-STORAGE-SPACE] Verifying ScopedVfs.glob and resolve_caller_uri security boundaries...")
-    _verify_scoped_vfs_glob_and_resolve_caller_uri(base_root)
-    log("[VFS-STORAGE-SPACE] Verifying optional Profiler hooks on ModuleDatabase and SpaceScanner...")
-    _verify_storage_and_space_profiler_hooks(base_root)
-    _verify_owner_readonly_tunnel_and_symlink_import(base_root)
-    _verify_concurrent_atomic_open_read_and_caret_rules(base_root)
-    _verify_space_alias_isolation_gitignore_and_posix_reserved_delete(base_root)
-    _verify_scoped_move_git_guards_and_ignored_watch_subroots(base_root)
-    _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root)
-    _verify_non_utf8_readonly_owner_tunnel_and_iter_pattern(base_root)
-    log("[VFS-STORAGE-SPACE] All Domain 2 checks passed.")
-
-
 def _verify_owner_readonly_tunnel_and_symlink_import(base_root: Path) -> None:
     fx_root = base_root / "owner_tunnel_and_import"
     fx = _provision_vfs_hub(
@@ -2664,22 +2635,6 @@ def _verify_concurrent_atomic_open_read_and_caret_rules(base_root: Path) -> None
         stop_ev.set()
         wt.join(timeout=5.0)
     check(not errors, f"Concurrent atomic write + read raised unexpected error: {errors}")
-
-
-def run_vfs_storage_space_suite(tmp_root: Optional[Path] = None) -> None:
-    """Execute the full Domain 2 verification suite for vfs, storage, and space."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", ResourceWarning)
-        if tmp_root is not None:
-            suite_dir = tmp_root / "domain_vfs_storage_space"
-            suite_dir.mkdir(parents=True, exist_ok=True)
-            _execute_all_domain2_checks(suite_dir)
-            return
-        with tempfile.TemporaryDirectory(prefix="yscb_v2_d2_") as raw_tmp:
-            _execute_all_domain2_checks(Path(raw_tmp))
-
-
-__all__ = ("run_vfs_storage_space_suite",)
 
 
 
@@ -3842,5 +3797,56 @@ def _verify_non_utf8_readonly_owner_tunnel_and_iter_pattern(base_root: Path) -> 
             f"iter_files(pattern='*.PY') must be case-sensitive and not match .py files: {upper_case_rels}",
         )
 
-if __name__ == "__main__":
-    run_vfs_storage_space_suite()
+from dev.testing import LogicalTestFixture
+
+
+class TestVfsStorageSpace(LogicalTestFixture):
+    """Decomposed test_vfs_storage_space.py checks."""
+
+    def test_vfs_scheme_matrix_and_mount_guards(self) -> None:
+        _verify_vfs_scheme_matrix_and_mount_guards(self.temp_dir)
+
+    def test_vfs_containment_readonly_echo_and_memory(self) -> None:
+        _verify_vfs_containment_readonly_echo_and_memory(self.temp_dir)
+
+    def test_storage_gatekeeping_wal_mvcc_migrations_and_vault(self) -> None:
+        _verify_storage_gatekeeping_wal_mvcc_migrations_and_vault(self.temp_dir)
+
+    def test_space_algebra_pruning_and_dynamic_gitignore(self) -> None:
+        _verify_space_algebra_pruning_and_dynamic_gitignore(self.temp_dir)
+
+    def test_space_scanner_policies_racy_clean_and_cursors(self) -> None:
+        _verify_space_scanner_policies_racy_clean_and_cursors(self.temp_dir)
+
+    def test_cross_mount_boundaries_and_space_algebra_invariants(self) -> None:
+        _verify_cross_mount_boundaries_and_space_algebra_invariants(self.temp_dir)
+
+    def test_covering_mounts_open_read_and_local_isolation(self) -> None:
+        _verify_covering_mounts_open_read_and_local_isolation(self.temp_dir)
+
+    def test_sqlite_error_classification_and_uri_globs(self) -> None:
+        _verify_sqlite_error_classification_and_uri_globs(self.temp_dir)
+
+    def test_scoped_vfs_glob_and_resolve_caller_uri(self) -> None:
+        _verify_scoped_vfs_glob_and_resolve_caller_uri(self.temp_dir)
+
+    def test_storage_and_space_profiler_hooks(self) -> None:
+        _verify_storage_and_space_profiler_hooks(self.temp_dir)
+
+    def test_owner_readonly_tunnel_and_symlink_import(self) -> None:
+        _verify_owner_readonly_tunnel_and_symlink_import(self.temp_dir)
+
+    def test_concurrent_atomic_open_read_and_caret_rules(self) -> None:
+        _verify_concurrent_atomic_open_read_and_caret_rules(self.temp_dir)
+
+    def test_space_alias_isolation_gitignore_and_posix_reserved_delete(self) -> None:
+        _verify_space_alias_isolation_gitignore_and_posix_reserved_delete(self.temp_dir)
+
+    def test_scoped_move_git_guards_and_ignored_watch_subroots(self) -> None:
+        _verify_scoped_move_git_guards_and_ignored_watch_subroots(self.temp_dir)
+
+    def test_scheme_isolation_subtree_move_and_gitignore_markers(self) -> None:
+        _verify_scheme_isolation_subtree_move_and_gitignore_markers(self.temp_dir)
+
+    def test_non_utf8_readonly_owner_tunnel_and_iter_pattern(self) -> None:
+        _verify_non_utf8_readonly_owner_tunnel_and_iter_pattern(self.temp_dir)

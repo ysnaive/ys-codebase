@@ -965,7 +965,7 @@ class YscbError(Exception):
    - `DataclassCodec` 原生支援 `SemVer4`、`VersionConstraint`、`SemanticUri`、`SpaceId`、`SpacePath`、`SnapshotGen`、`EnvHash` 雙向編解碼。
 3. **`SchemaExporter`、`LogRotator` 與 `LocaleCatalog`**：
    - `SchemaExporter` 輸出標準 JSON Schema Draft 2020-12（`$defs`、物件預設 `additionalProperties: False`、`Annotated` 描述萃取）。
-   - `LogRotator` 強制以 `\n` 切行（避免 `\u2028`/`\u2029` 破壞 JSONL）、設定 `os.set_inheritable(fd, False)`、以進程內 `RLock`、基本 Symlink 保護、`O_APPEND` 追加與同目錄 `.tmp -> os.replace` 重試完成原子輪替；`MemoryTrackingGuard` 以實例級 `_started_by_self` 守衛確保不誤關外部既有 `tracemalloc`。
+   - `LogRotator` 強制以 `\n` 切行（避免 `\u2028`/`\u2029` 破壞 JSONL）、設定 `os.set_inheritable(fd, False)`、以進程內 `RLock`、純標準庫跨進程輪替互斥鎖（Win32 `msvcrt.LK_NBLCK` / POSIX `fcntl.flock`）、基本 Symlink 保護、`O_APPEND` 追加與同目錄 `.tmp -> os.replace` 重試完成原子輪替；`MemoryTrackingGuard` 以實例級 `_started_by_self` 守衛確保不誤關外部既有 `tracemalloc`。
    - `LocaleCatalog.translate` 嚴格依顯式語系鏈查找（零隱式父語系猜測），`{placeholder}` 遞迴解析深度上限為 `5`（防環不崩潰）並支援 `{{` / `}}` 轉義。
 4. **`ProfilerSession`、脫敏器與 `FlightLogRouter`（3+1 JSONL 飛行日誌）**：
    - `ProfilerSession` 採實例私有 `threading.local()` 堆疊與首觸快取 `inspect.currentframe()` 來源定位（無全域單例），離開 Scope 自動執行 Self/Total 拆帳並支援 `merge_subtree` 扣除子樹耗時防重複計數。

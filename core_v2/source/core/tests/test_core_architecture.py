@@ -1,25 +1,19 @@
-"""Gate 0 strict allowlist DAG, symtable, type-hint, Living-Spec parity, and multi-file self-audit."""
+"""Core 2.0 strict allowlist DAG, symtable, type-hint, ctypes, and multi-file self-audit."""
 
 from __future__ import annotations
 
 import ast
 import builtins
-import dataclasses
 from dataclasses import dataclass, field
-from enum import Enum, Flag
 import inspect
-import io
 import json
-import os
 import shutil
 import tempfile
 from pathlib import Path
 import pkgutil
 import re
-import subprocess
 import symtable
 import sys
-import threading
 import tokenize
 import types
 import typing
@@ -45,18 +39,8 @@ import core.surface.bootstrap as bootstrap_pkg
 import core.surface.cli as cli_pkg
 import core.surface.sdk as sdk_pkg
 import core.surface.sdk.advanced as sdk_adv_pkg
-from tests import CORE_SRC_ROOT, CORE_V2_ROOT, TESTS_ROOT
-import yscb as launcher_mod
-import tests._harness as _test_harness_mod
-import tests.test_foundation_fs as _t_foundation_fs
-import tests.test_metadata_packaging as _t_metadata_packaging
-import tests.test_rc_e2e as _t_rc_e2e
-import tests.test_runtime_daemon as _t_runtime_daemon
-import tests.test_surface_cli_e2e as _t_surface_cli_e2e
-import tests.test_surface_sdk as _t_surface_sdk
-import tests.test_unplug as _t_unplug
-import tests.test_vfs_storage_space as _t_vfs_storage_space
-from tests._harness import EMBEDDED_MODULE_TEMPLATES, check
+from _paths import CORE_SRC_ROOT, LAUNCHER_2_0_PATH
+from _harness import check
 
 _IMMUTABLE_GLOBAL_CALLS: Final[frozenset[str]] = frozenset(
     {
@@ -1162,54 +1146,6 @@ def _assert_zero_round_symbol_names(tree: ast.AST, label: str) -> None:
                 raise AssertionError(f"Round/lineno-numbered variable '{node.id}' forbidden in {label}:{node.lineno}")
 
 
-def _audit_ast_tree_metrics(tree: ast.AST, label: str, *, allow_import_module: bool = False) -> None:
-    _assert_no_unused_top_imports(tree, label)
-    _assert_no_duplicate_defs(tree, label)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id == "Any":
-            raise AssertionError(f"Any forbidden in {label}:{node.lineno}")
-        if isinstance(node, ast.Attribute) and node.attr in {"Any", "getattr", "setattr", "hasattr", "delattr", "eval", "exec"}:
-            raise AssertionError(f"Forbidden attribute '{node.attr}' in {label}:{node.lineno}")
-        if isinstance(node, ast.Attribute):
-            check(node.attr != "__dict__", lambda: f"Direct .__dict__ reflection forbidden in {label}:{node.lineno}")
-            if not allow_import_module:
-                check(node.attr != "import_module", lambda: f"Runtime import_module forbidden in {label}:{node.lineno}")
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            check(node.func.id != "print", lambda: f"Bare print() forbidden in {label}:{node.lineno}")
-            check(node.func.id not in {"getattr", "setattr", "hasattr", "delattr", "__import__", "vars", "dir", "eval", "exec"}, lambda: f"Dynamic {node.func.id} forbidden in {label}")
-        if isinstance(node, ast.Assert):
-            raise AssertionError(f"Bare assert forbidden under -O in {label}:{node.lineno}")
-        if isinstance(node, ast.Lambda) and isinstance(node.body, ast.Tuple) and len(node.body.elts) >= 3:
-            raise AssertionError(f"Wide 3+ tuple lambda forbidden in {label}:{node.lineno}")
-        if isinstance(node, ast.Import):
-            for al in node.names:
-                check(al.name != "pickle", lambda: f"Forbidden pickle import in {label}:{node.lineno}")
-        if isinstance(node, ast.ImportFrom):
-            check(node.module != "pickle", lambda: f"Forbidden pickle import in {label}:{node.lineno}")
-            if node.module == "functools":
-                for imp_al in node.names:
-                    check(
-                        imp_al.name not in {"lru_cache", "cache"},
-                        lambda nm=imp_al.name, ln=node.lineno: f"Forbidden functools.{nm} cache import in {label}:{ln}",
-                    )
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for dec in node.decorator_list:
-                dec_target = dec.func if isinstance(dec, ast.Call) else dec
-                dec_name = (
-                    dec_target.id
-                    if isinstance(dec_target, ast.Name)
-                    else (dec_target.attr if isinstance(dec_target, ast.Attribute) else "")
-                )
-                check(
-                    dec_name not in {"lru_cache", "cache"},
-                    lambda dn=dec_name, ln=node.lineno: f"Process-global @{dn} cache forbidden in {label}:{ln}",
-                )
-            _assert_no_local_imports(node, label)
-            _assert_no_wide_tuple_params(node, label)
-            _assert_no_mutable_default_args(node, label)
-            _assert_no_unused_function_params(node, label)
-
-
 def _assert_zero_comment_noise_bytes(raw_bytes: bytes, label: str) -> None:
     comment_noise_re = re.compile(
         r"\b(?:FR-\d+|DR-\d+|EC-\d+|AUD-[A-Z0-9_-]+|P[0-3](?:-\d+)?|D[1-5]|S[1-6]|RC-\d+|N-\d+|"
@@ -1222,106 +1158,6 @@ def _assert_zero_comment_noise_bytes(raw_bytes: bytes, label: str) -> None:
         if tok.type == tokenize.COMMENT:
             m = comment_noise_re.search(tok.string)
             check(m is None, lambda: f"Forbidden comment noise '{m.group(0)}' in {label}:{tok.start[0]}")
-
-
-def _assert_zero_comment_noise(py_path: Path) -> None:
-    _assert_zero_comment_noise_bytes(py_path.read_bytes(), py_path.name)
-
-
-_ROUND_STR_NOISE_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:blind[-_ ]?review|\bround[-_ ]?\d+\b|(?:_|-)r[1-9]\d*(?:$|[/_-]))",
-    re.IGNORECASE,
-)
-
-
-def _assert_zero_round_string_literals(tree: ast.AST, label: str) -> None:
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            m = _ROUND_STR_NOISE_RE.search(node.value)
-            check(m is None, lambda: f"Forbidden round/review string noise {m.group(0)!r} in {label}:{node.lineno}")
-
-
-_PUBLIC_DOMAIN_ROOTS: Final[dict[str, object]] = {
-    "core": core,
-    "core.foundation": foundation_pkg,
-    "core.filesystem.fs": fs_pkg,
-    "core.filesystem.vfs": vfs_pkg,
-    "core.filesystem.storage": storage_pkg,
-    "core.filesystem.space": space_pkg,
-    "core.metadata.config": config_pkg,
-    "core.metadata.contributes": contributes_pkg,
-    "core.packaging.env": env_pkg,
-    "core.packaging.installer": installer_pkg,
-    "core.execution.event": event_pkg,
-    "core.execution.lifecycle": lifecycle_pkg,
-    "core.execution.rpc": rpc_pkg,
-    "core.execution.runtime": runtime_pkg,
-    "core.execution.daemon": daemon_pkg,
-    "core.surface.sdk": sdk_pkg,
-    "core.surface.sdk.advanced": sdk_adv_pkg,
-    "core.surface.cli": cli_pkg,
-    "core.surface.bootstrap": bootstrap_pkg,
-}
-
-
-def _assert_zero_whitebox_private_access_in_tests(tree: ast.AST, label: str) -> None:
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name.startswith("core") and alias.name not in _PUBLIC_DOMAIN_ROOTS:
-                    raise AssertionError(f"Internal submodule import '{alias.name}' forbidden in {label}:{node.lineno}")
-        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("core"):
-            dom_mod = _PUBLIC_DOMAIN_ROOTS.get(node.module)
-            if dom_mod is None:
-                raise AssertionError(f"Internal submodule import 'from {node.module}' forbidden in {label}:{node.lineno}")
-            pub_all = set(dict(inspect.getmembers_static(dom_mod)).get("__all__", ()))
-            for alias in node.names:
-                check(
-                    not alias.name.startswith("_") and (node.module == "core" or alias.name in pub_all),
-                    lambda nm=alias.name, md=node.module, ln=node.lineno: f"Unexported import '{md}.{nm}' forbidden in {label}:{ln}",
-                )
-        if isinstance(node, ast.Attribute) and node.attr.startswith("_") and not node.attr.startswith("__"):
-            if isinstance(node.value, ast.Name) and node.value.id in {"self", "cls"}:
-                continue
-            raise AssertionError(f"Whitebox private attribute access '.{node.attr}' forbidden in {label}:{node.lineno}")
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if (
-                isinstance(node.func.value, ast.Attribute)
-                and isinstance(node.func.value.value, ast.Name)
-                and node.func.value.value.id == "os"
-                and node.func.value.attr == "environ"
-                and node.func.attr in {"pop", "setdefault", "update", "clear"}
-            ):
-                raise AssertionError(f"Global os.environ.{node.func.attr}() mutation forbidden in {label}:{node.lineno}")
-            if isinstance(node.func.value, ast.Name) and node.func.value.id == "os" and node.func.attr in {"putenv", "unsetenv"}:
-                raise AssertionError(f"Global os.{node.func.attr}() mutation forbidden in {label}:{node.lineno}")
-        if isinstance(node, (ast.Assign, ast.Delete)):
-            for tgt in node.targets:
-                if (
-                    isinstance(tgt, ast.Subscript)
-                    and isinstance(tgt.value, ast.Attribute)
-                    and isinstance(tgt.value.value, ast.Name)
-                    and tgt.value.value.id == "os"
-                    and tgt.value.attr == "environ"
-                ):
-                    raise AssertionError(f"Global os.environ[...] mutation forbidden in {label}:{node.lineno}")
-    forbidden_toks = ("YSCB_" + "WORKER_AUTH_TOKEN", "_" + "yscb_v2_mod_", "_" + "ScopedModuleFinder")
-    gate0_exempt_fns = {"verify_gate0_ast_architecture", "_assert_zero_whitebox_private_access_in_tests"}
-    for top_stmt in tree.body if isinstance(tree, ast.Module) else ():
-        is_exempt_fn = isinstance(top_stmt, ast.FunctionDef) and top_stmt.name in gate0_exempt_fns
-        for fn_n in ast.walk(top_stmt):
-            if isinstance(fn_n, ast.Constant) and isinstance(fn_n.value, str):
-                for bad_tok in forbidden_toks:
-                    check(bad_tok not in fn_n.value, lambda bt=bad_tok, ln=fn_n.lineno: f"Whitebox internal literal {bt!r} forbidden in {label}:{ln}")
-                if not is_exempt_fn and fn_n.value == "core.execution.runtime.worker_entry":
-                    raise AssertionError(f"Direct internal module CLI string forbidden in {label}:{fn_n.lineno}")
-
-
-def _target_expr_writes_py(expr: ast.AST) -> bool:
-    for sub in ast.walk(expr):
-        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub.value.endswith(".py"):
-            return True
-    return False
 
 
 def _placeholder_for_joined_interp(prev_chunk: str) -> str:
@@ -1356,25 +1192,6 @@ def _extract_const_str_or_joined_lines(expr: Optional[ast.AST]) -> Optional[str]
     return None
 
 
-def _collect_inline_py_snippets(self_tree: ast.AST) -> list[tuple[int, str]]:
-    snippets: list[tuple[int, str]] = []
-    for node in ast.walk(self_tree):
-        val_expr = node.value if isinstance(node, (ast.Assign, ast.AnnAssign, ast.Return)) else None
-        cand_txt = _extract_const_str_or_joined_lines(val_expr)
-        if cand_txt is not None and "def create_module(" in cand_txt:
-            snippets.append((node.lineno, cand_txt))
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "write_text"
-            and bool(node.args)
-        ):
-            w_txt = _extract_const_str_or_joined_lines(node.args[0])
-            if w_txt is not None and ("def create_module(" in w_txt or _target_expr_writes_py(node.func.value)):
-                snippets.append((node.lineno, w_txt))
-    return snippets
-
-
 def _assert_ctypes_argtypes_sequences(tree: ast.AST, label: str) -> None:
     for node in ast.walk(tree):
         targets: list[ast.expr] = []
@@ -1395,139 +1212,6 @@ def _assert_ctypes_argtypes_sequences(tree: ast.AST, label: str) -> None:
                 is_seq_or_none,
                 lambda ln=node.lineno: f"ctypes .argtypes must be Tuple/List/None in {label}:{ln}",
             )
-
-
-def _audit_inline_module_entry_literals(self_tree: ast.AST) -> None:
-    for idx, (lineno, txt) in enumerate(_collect_inline_py_snippets(self_tree), 1):
-        lbl = f"inline_py_{idx}:L{lineno}"
-        parsed = ast.parse(txt, filename=lbl)
-        _assert_zero_comment_noise_bytes(txt.encode("utf-8"), lbl)
-        _verify_symtable_clean(txt, lbl)
-        _assert_zero_round_symbol_names(parsed, lbl)
-        _audit_ast_tree_metrics(parsed, lbl, allow_import_module=True)
-    snippet_sources = [*sorted((CORE_SRC_ROOT / "core").rglob("*.py")), CORE_V2_ROOT / "yscb.py"]
-    for src_p in snippet_sources:
-        src_tree = ast.parse(src_p.read_text(encoding="utf-8"), filename=src_p.name)
-        _assert_ctypes_argtypes_sequences(src_tree, src_p.name)
-        for stmt in src_tree.body:
-            t_name = ""
-            v_expr: Optional[ast.expr] = None
-            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-                t_name, v_expr = stmt.targets[0].id, stmt.value
-            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                t_name, v_expr = stmt.target.id, stmt.value
-            if t_name.endswith("_SNIPPET") and v_expr is not None:
-                sn_txt = _extract_const_str_or_joined_lines(v_expr)
-                check(sn_txt is not None, lambda n=t_name: f"Unparseable snippet constant {n}")
-                if sn_txt is not None:
-                    sn_lbl = f"{src_p.name}:{t_name}"
-                    sn_ast = ast.parse(sn_txt, filename=sn_lbl)
-                    _assert_zero_comment_noise_bytes(sn_txt.encode("utf-8"), sn_lbl)
-                    _verify_symtable_clean(sn_txt, sn_lbl)
-                    _assert_zero_round_symbol_names(sn_ast, sn_lbl)
-
-
-def _audit_launcher_stdlib_and_globals(launcher_path: Path) -> None:
-    check(launcher_mod.__file__ is not None and Path(launcher_mod.__file__).resolve() == launcher_path.resolve(), "Launcher module resolution mismatch")
-    src = launcher_path.read_text(encoding="utf-8")
-    tree = ast.parse(src, filename=launcher_path.name)
-    _assert_no_unused_private_module_symbols(tree, launcher_path.name)
-    _audit_scoped_globals_classes_and_imports(tree.body, launcher_path.name, scope_kind="top", cls_owner=None)
-    allowed_stdlib = set(sys.stdlib_module_names) | {"__future__"}
-    allowed_delegate_mods = {"core.foundation", "core.surface.cli", "core.surface.bootstrap"}
-
-    def _visit_imports(node: ast.AST, in_delegate_fn: bool) -> None:
-        now_in_delegate = in_delegate_fn or (
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _BOOT_DELEGATE_FNS
-        )
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                top_pkg = alias.name.split(".", 1)[0]
-                check(
-                    top_pkg in allowed_stdlib,
-                    lambda m=alias.name, ln=node.lineno: f"Non-stdlib import '{m}' forbidden in {launcher_path.name}:{ln}",
-                )
-        elif isinstance(node, ast.ImportFrom):
-            mod_str = node.module or ""
-            top_pkg = mod_str.split(".", 1)[0]
-            if now_in_delegate and mod_str in allowed_delegate_mods:
-                pass
-            else:
-                check(
-                    node.level == 0 and top_pkg in allowed_stdlib,
-                    lambda m=mod_str, ln=node.lineno: f"Non-stdlib from-import '{m}' forbidden in {launcher_path.name}:{ln}",
-                )
-        for ch in ast.iter_child_nodes(node):
-            _visit_imports(ch, now_in_delegate)
-
-    _visit_imports(tree, False)
-    _verify_module_runtime_type_hints("yscb")
-
-
-def audit_self_test_ast(include_runner: bool = True) -> None:
-    test_files = sorted(TESTS_ROOT.glob("*.py"))
-    check(test_files, "No test files found under core_v2/tests/")
-    runner_path = CORE_V2_ROOT / "verify_execution_live.py"
-    launcher_path = CORE_V2_ROOT / "yscb.py"
-    extra_paths: list[Path] = []
-    if include_runner:
-        check(runner_path.is_file(), f"Missing verification runner: {runner_path}")
-        check(launcher_path.is_file(), f"Missing standalone launcher: {launcher_path}")
-        extra_paths = [runner_path, launcher_path]
-        _audit_launcher_stdlib_and_globals(launcher_path)
-    py_paths = [*test_files, *extra_paths]
-    for py_path in py_paths:
-        src = py_path.read_text(encoding="utf-8")
-        check(("# type" + ": ignore") not in src, f"Test suite must not suppress static type checks: {py_path.name}")
-        _assert_zero_comment_noise(py_path)
-        _verify_symtable_clean(src, py_path.name)
-        tree = ast.parse(src, filename=py_path.name)
-        _assert_zero_round_symbol_names(tree, py_path.name)
-        _assert_zero_round_string_literals(tree, py_path.name)
-        _assert_zero_whitebox_private_access_in_tests(tree, py_path.name)
-        _audit_ast_tree_metrics(tree, py_path.name, allow_import_module=False)
-        _audit_inline_module_entry_literals(tree)
-    all_suite_mods = (
-        _test_harness_mod,
-        _t_foundation_fs,
-        _t_metadata_packaging,
-        _t_rc_e2e,
-        _t_runtime_daemon,
-        _t_surface_cli_e2e,
-        _t_surface_sdk,
-        _t_unplug,
-        _t_vfs_storage_space,
-        _verify_runner_mod,
-        launcher_mod,
-    )
-    check(len(all_suite_mods) == 11, "Expected all suite modules loaded for runtime hint audit")
-    for mod_p in py_paths:
-        resolved_p = mod_p.resolve()
-        if resolved_p == Path(__file__).resolve() and "tests.test_gate0" not in sys.modules:
-            target_mod_name = "__main__"
-        elif resolved_p.parent == TESTS_ROOT.resolve():
-            target_mod_name = "tests" if resolved_p.name == "__init__.py" else f"tests.{resolved_p.stem}"
-        elif resolved_p == runner_path.resolve():
-            target_mod_name = "verify_execution_live"
-        elif resolved_p == launcher_path.resolve():
-            target_mod_name = "yscb"
-        else:
-            continue
-        check(target_mod_name in sys.modules, lambda m=target_mod_name: f"Unloaded test module during Gate 0 audit: {m}")
-        _assert_valid_except_handlers(
-            ast.parse(resolved_p.read_text(encoding="utf-8"), filename=resolved_p.name),
-            target_mod_name,
-            resolved_p.name,
-        )
-        _verify_module_runtime_type_hints(target_mod_name)
-    for tpl_name, tpl_src in EMBEDDED_MODULE_TEMPLATES:
-        label = f"embedded:{tpl_name}"
-        _verify_symtable_clean(tpl_src, label)
-        tpl_tree = ast.parse(tpl_src, filename=label)
-        _assert_zero_round_symbol_names(tpl_tree, label)
-        _assert_zero_round_string_literals(tpl_tree, label)
-        _assert_zero_whitebox_private_access_in_tests(tpl_tree, label)
-        _audit_ast_tree_metrics(tpl_tree, label)
 
 
 def _walk_runtime_type_hints(container: object, mod_name: str, seen: set[int]) -> None:
@@ -1681,19 +1365,6 @@ def _is_overload_decorated(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> b
     )
 
 
-def _is_property_decorated(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    return any(isinstance(d, ast.Name) and d.id == "property" for d in fn_node.decorator_list)
-
-
-def _method_decorator_tags(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
-    tags: set[str] = set()
-    for dec in fn_node.decorator_list:
-        nm = dec.id if isinstance(dec, ast.Name) else (dec.attr if isinstance(dec, ast.Attribute) else "")
-        if nm in {"property", "staticmethod", "classmethod", "contextmanager", "abstractmethod"}:
-            tags.add(nm)
-    return tags
-
-
 def _strip_ann_quotes(expr: ast.expr) -> ast.expr:
     if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
         try:
@@ -1745,152 +1416,6 @@ def _norm_dflt_ast(node: Optional[ast.expr]) -> Optional[str]:
     if isinstance(node, ast.Constant) and node.value is Ellipsis:
         return "<has_default>"
     return ast.unparse(node)
-
-
-@dataclass(frozen=True, slots=True)
-class _AstParamSig:
-    name: str
-    kind: str
-    ann: str
-    default: Optional[str]
-
-
-def _ast_full_param_sig(
-    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
-    *,
-    drop_self: bool,
-    alias_map: Optional[Mapping[str, str]] = None,
-) -> list[_AstParamSig]:
-    posonly = [(a, "posonly") for a in fn_node.args.posonlyargs]
-    reg_pos = [(a, "pos") for a in fn_node.args.args]
-    combined = [*posonly, *reg_pos]
-    pad = len(combined) - len(fn_node.args.defaults)
-    pos_dflts: list[Optional[ast.expr]] = [None] * pad + list(fn_node.args.defaults)
-    out: list[_AstParamSig] = []
-    for idx, ((arg, kind), dflt) in enumerate(zip(combined, pos_dflts)):
-        if drop_self and idx == 0 and arg.arg in {"self", "cls"}:
-            continue
-        out.append(_AstParamSig(arg.arg, kind, _norm_ann_ast(arg.annotation, alias_map), _norm_dflt_ast(dflt)))
-    if fn_node.args.vararg is not None:
-        va = fn_node.args.vararg
-        out.append(_AstParamSig(va.arg, "vararg", _norm_ann_ast(va.annotation, alias_map), None))
-    for kw_arg, kw_dflt in zip(fn_node.args.kwonlyargs, fn_node.args.kw_defaults):
-        out.append(_AstParamSig(kw_arg.arg, "kw", _norm_ann_ast(kw_arg.annotation, alias_map), _norm_dflt_ast(kw_dflt)))
-    if fn_node.args.kwarg is not None:
-        ka = fn_node.args.kwarg
-        out.append(_AstParamSig(ka.arg, "kwarg", _norm_ann_ast(ka.annotation, alias_map), None))
-    return out
-
-
-def _resolve_ast_expr_value(node: ast.expr, ns: Mapping[str, object]) -> object:
-    if isinstance(node, ast.Constant):
-        return node.value
-    if isinstance(node, ast.Tuple):
-        return tuple(_resolve_ast_expr_value(e, ns) for e in node.elts)
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
-        val = node.operand.value
-        check(isinstance(val, (int, float)))
-        return -val
-    if isinstance(node, ast.Name):
-        if node.id == "frozenset":
-            return frozenset
-        check(node.id in ns, lambda: f"Unresolved default symbol {node.id!r}")
-        return ns[node.id]
-    if isinstance(node, ast.Attribute):
-        base = _resolve_ast_expr_value(node.value, ns)
-        return dict(inspect.getmembers_static(base))[node.attr]
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        left = _resolve_ast_expr_value(node.left, ns)
-        right = _resolve_ast_expr_value(node.right, ns)
-        check(isinstance(left, Flag) and isinstance(right, Flag))
-        return left | right
-    if isinstance(node, ast.Call) and not node.args and not node.keywords:
-        fn = _resolve_ast_expr_value(node.func, ns)
-        check(callable(fn))
-        return fn()
-    if (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "MappingProxyType"
-        and len(node.args) == 1
-        and isinstance(node.args[0], ast.Dict)
-        and not node.args[0].keys
-    ):
-        return types.MappingProxyType({})
-    raise AssertionError(f"Unsupported spec default AST expression: {ast.unparse(node)}")
-
-
-def _assert_default_matches_runtime(
-    label: str,
-    dflt_node: Optional[ast.expr],
-    rt_default: object,
-    ns: Mapping[str, object],
-) -> None:
-    if dflt_node is None:
-        check(rt_default is inspect.Parameter.empty, lambda: f"Unexpected runtime default on {label}: {rt_default!r}")
-        return
-    check(rt_default is not inspect.Parameter.empty, lambda: f"Missing runtime default on {label}")
-    if isinstance(dflt_node, ast.Constant) and dflt_node.value is Ellipsis:
-        return
-    exp_val = _resolve_ast_expr_value(dflt_node, ns)
-    check(type(exp_val) is type(rt_default) and exp_val == rt_default, lambda: f"Default value drift on {label}: spec={exp_val!r} vs runtime={rt_default!r}")
-
-
-def _assert_fn_ast_and_runtime_parity(
-    label: str,
-    spec_fn: ast.FunctionDef | ast.AsyncFunctionDef,
-    impl_fn: ast.FunctionDef | ast.AsyncFunctionDef,
-    rt_member: object,
-    ctx_maps: tuple[Mapping[str, object], Mapping[str, str]],
-    *,
-    is_method: bool,
-) -> None:
-    ns, alias_map = ctx_maps
-    if _is_property_decorated(spec_fn):
-        check(isinstance(rt_member, property) and _is_property_decorated(impl_fn), lambda: f"{label} @property drift")
-        check(_norm_ann_ast(spec_fn.returns, alias_map) == _norm_ann_ast(impl_fn.returns, alias_map), lambda: f"Property return type drift on {label}: {ast.unparse(spec_fn.returns or ast.Constant(None))} vs {ast.unparse(impl_fn.returns or ast.Constant(None))}")
-        return
-    is_static = isinstance(rt_member, staticmethod)
-    drop_s = is_method and not is_static
-    s_sig = _ast_full_param_sig(spec_fn, drop_self=drop_s, alias_map=alias_map)
-    i_sig = _ast_full_param_sig(impl_fn, drop_self=drop_s, alias_map=alias_map)
-    check(len(s_sig) == len(i_sig), lambda: f"Param count drift on {label}: {s_sig} vs {i_sig}")
-    for sp_p, im_p in zip(s_sig, i_sig):
-        check((sp_p.name, sp_p.kind) == (im_p.name, im_p.kind) and sp_p.ann == im_p.ann, lambda: f"Param type/kind drift on {label}: spec={sp_p} vs impl={im_p}")
-        if sp_p.default != "<has_default>":
-            check(sp_p.default == im_p.default, lambda: f"Param AST default drift on {label}.{sp_p.name}: spec={sp_p.default} vs impl={im_p.default}")
-    s_ret = _norm_ann_ast(spec_fn.returns, alias_map)
-    i_ret = _norm_ann_ast(impl_fn.returns, alias_map)
-    check(s_ret == i_ret, lambda: f"Return type drift on {label}: spec={s_ret} vs impl={i_ret}")
-    raw_fn = rt_member.__func__ if isinstance(rt_member, (staticmethod, classmethod)) else rt_member
-    check(callable(raw_fn))
-    rt_params = list(inspect.signature(raw_fn).parameters.values())
-    if drop_s and rt_params and rt_params[0].name in {"self", "cls"}:
-        rt_params = rt_params[1:]
-    spec_dflts = _collect_spec_param_dflt_nodes(spec_fn, drop_self=drop_s)
-    for (p_name, d_node), r_p in zip(spec_dflts, rt_params):
-        _assert_default_matches_runtime(f"{label}.{p_name}", d_node, r_p.default, ns)
-
-
-def _collect_spec_param_dflt_nodes(
-    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
-    *,
-    drop_self: bool,
-) -> list[tuple[str, Optional[ast.expr]]]:
-    comb = [*fn_node.args.posonlyargs, *fn_node.args.args]
-    pos_d: list[Optional[ast.expr]] = [None] * (len(comb) - len(fn_node.args.defaults)) + list(fn_node.args.defaults)
-    out: list[tuple[str, Optional[ast.expr]]] = []
-    for idx, (a, d) in enumerate(zip(comb, pos_d)):
-        if drop_self and idx == 0 and a.arg in {"self", "cls"}:
-            continue
-        out.append((a.arg, d))
-    if fn_node.args.vararg is not None:
-        out.append((fn_node.args.vararg.arg, None))
-    for ka, kd in zip(fn_node.args.kwonlyargs, fn_node.args.kw_defaults):
-        out.append((ka.arg, kd))
-    if fn_node.args.kwarg is not None:
-        out.append((fn_node.args.kwarg.arg, None))
-    return out
 
 
 @dataclass(slots=True)
@@ -2003,102 +1528,6 @@ def _index_ast_statements(
                 idx.value_exprs[stmt.target.id] = stmt.value
 
 
-def _build_kernel_ast_index() -> _ParsedModuleAstIndex:
-    idx = _ParsedModuleAstIndex()
-    py_all = sorted((CORE_SRC_ROOT / "core").rglob("*.py"))
-    for py_f in py_all:
-        if py_f.name != "__init__.py":
-            tree = ast.parse(py_f.read_text(encoding="utf-8"), filename=py_f.name)
-            _index_ast_statements(tree.body, idx, reject_collisions=True)
-    for py_f in py_all:
-        if py_f.name == "__init__.py":
-            tree = ast.parse(py_f.read_text(encoding="utf-8"), filename=py_f.name)
-            _index_ast_statements(tree.body, idx)
-    return idx
-
-
-_MD_OPEN_FENCE_RE: Final[re.Pattern[str]] = re.compile(r"^[ ]{0,3}(`{3,})(.*)$")
-_BARE_PY_DECL_RE: Final[re.Pattern[str]] = re.compile(r"^(?:async\s+def|def|class)\s+[A-Za-z_]")
-
-
-def _extract_spec_python_blocks(md_txt: str, fname: str) -> tuple[Optional[str], list[str]]:
-    fence_len: Optional[int] = None
-    in_py_block = False
-    cur_lines: list[str] = []
-    py_blocks: list[str] = []
-    for lineno, raw_line in enumerate(md_txt.splitlines(), 1):
-        if fence_len is None:
-            m_open = _MD_OPEN_FENCE_RE.match(raw_line)
-            if m_open is not None and "`" not in m_open.group(2):
-                info = m_open.group(2).strip()
-                if info.startswith("python") and info != "python":
-                    return (f"Malformed python fence info string in {fname}:{lineno}: {raw_line.strip()!r}", [])
-                fence_len = len(m_open.group(1))
-                in_py_block = info == "python"
-                cur_lines = []
-                continue
-            if _BARE_PY_DECL_RE.match(raw_line) is not None:
-                return (f"Unfenced top-level Python declaration in {fname}:{lineno}: {raw_line.strip()!r}", [])
-        else:
-            stripped = raw_line.lstrip(" ")
-            lead_spaces = len(raw_line) - len(stripped)
-            trimmed = stripped.rstrip()
-            if lead_spaces <= 3 and len(trimmed) >= fence_len and set(trimmed) == {"`"}:
-                if in_py_block:
-                    py_blocks.append("\n".join(cur_lines) + "\n")
-                fence_len = None
-                in_py_block = False
-                cur_lines = []
-            elif in_py_block:
-                cur_lines.append(raw_line)
-    if fence_len is not None:
-        return (f"Unclosed markdown code fence in {fname}", [])
-    return (None, py_blocks)
-
-
-def _find_spec_fence_violation(md_txt: str, fname: str) -> Optional[str]:
-    err, _ = _extract_spec_python_blocks(md_txt, fname)
-    return err
-
-
-
-def _build_spec_ast_index(md_path: Path, *, own_pkg_prefix: str = "") -> _ParsedModuleAstIndex:
-    md_txt = md_path.read_text(encoding="utf-8")
-    err, blocks = _extract_spec_python_blocks(md_txt, md_path.name)
-    check(err is None, lambda: str(err))
-    check(blocks, lambda: f"No python contract block found in {md_path.name}")
-    ignored = frozenset({"TIn", "TOut", "TOut_co", "TPayload", "TReq", "TReqContra"})
-    idx = _ParsedModuleAstIndex()
-    for blk in blocks:
-        _index_ast_statements(
-            ast.parse(blk, filename=md_path.name).body,
-            idx,
-            ignored=ignored,
-            own_pkg_prefix=own_pkg_prefix,
-        )
-    return idx
-
-
-def _lookup_mro_static_member(cls_obj: type[object], attr: str) -> object:
-    for base in cls_obj.__mro__:
-        for k, v in inspect.getmembers_static(base):
-            if k == attr:
-                return v
-    raise AssertionError(f"Missing {cls_obj.__name__}.{attr}")
-
-
-def _lookup_mro_method_ast(
-    cls_obj: type[object],
-    attr: str,
-    kernel_idx: _ParsedModuleAstIndex,
-) -> ast.FunctionDef | ast.AsyncFunctionDef:
-    for base in cls_obj.__mro__:
-        m_ast = kernel_idx.cls_methods.get(base.__name__, {}).get(attr)
-        if m_ast is not None:
-            return m_ast
-    raise AssertionError(f"Missing kernel AST for {cls_obj.__name__}.{attr}")
-
-
 def _dc_field_default_tag(val_node: Optional[ast.expr]) -> Optional[str]:
     if val_node is None:
         return None
@@ -2143,112 +1572,6 @@ def _assert_dc_fields_parity(
             check(sf.default_tag == imf.default_tag, lambda: f"Dataclass default drift on {label}.{sf.name}: spec={sf.default_tag} vs impl={imf.default_tag}")
         else:
             check((sf.default_tag is not None) == (imf.default_tag is not None), lambda: f"Dataclass default presence drift on {label}.{sf.name}")
-
-
-@dataclass(frozen=True, slots=True)
-class _DcDecoratorFlags:
-    frozen: bool = False
-    slots: bool = False
-    order: bool = False
-    kw_only: bool = False
-    weakref_slot: bool = False
-    eq: bool = True
-    unsafe_hash: bool = False
-    match_args: bool = True
-
-
-def _extract_spec_dc_flags(cls_ast: ast.ClassDef) -> _DcDecoratorFlags:
-    for dec in cls_ast.decorator_list:
-        is_dc_name = (isinstance(dec, ast.Name) and dec.id == "dataclass") or (
-            isinstance(dec, ast.Attribute) and dec.attr == "dataclass"
-        )
-        if is_dc_name:
-            return _DcDecoratorFlags()
-        if isinstance(dec, ast.Call) and (
-            (isinstance(dec.func, ast.Name) and dec.func.id == "dataclass")
-            or (isinstance(dec.func, ast.Attribute) and dec.func.attr == "dataclass")
-        ):
-            kw = {
-                k.arg: bool(ast.literal_eval(k.value))
-                for k in dec.keywords
-                if k.arg in {"frozen", "slots", "order", "kw_only", "weakref_slot", "eq", "unsafe_hash", "match_args"}
-            }
-            return _DcDecoratorFlags(
-                frozen=kw.get("frozen", False),
-                slots=kw.get("slots", False),
-                order=kw.get("order", False),
-                kw_only=kw.get("kw_only", False),
-                weakref_slot=kw.get("weakref_slot", False),
-                eq=kw.get("eq", True),
-                unsafe_hash=kw.get("unsafe_hash", False),
-                match_args=kw.get("match_args", True),
-            )
-    return _DcDecoratorFlags()
-
-
-def _assert_dc_decorator_flags_parity(
-    label: str,
-    cls_obj: type[object],
-    spec_cls: ast.ClassDef,
-    impl_cls: ast.ClassDef,
-) -> None:
-    exp_flags = _extract_spec_dc_flags(spec_cls)
-    impl_flags = _extract_spec_dc_flags(impl_cls)
-    dc_params = dict(inspect.getmembers_static(cls_obj)).get("__dataclass_params__")
-    rt_frozen = bool(dc_params is not None and dc_params.frozen is True)
-    rt_order = bool(dc_params is not None and dc_params.order is True)
-    init_flds = [f for f in dataclasses.fields(cls_obj) if f.init] if dataclasses.is_dataclass(cls_obj) else []
-    rt_kw_only_ok = (not exp_flags.kw_only) or all(f.kw_only for f in init_flds)
-    rt_slots = "__slots__" in dict(inspect.getmembers_static(cls_obj))
-    check(
-        exp_flags == impl_flags
-        and rt_kw_only_ok
-        and (rt_frozen, rt_slots, rt_order)
-        == (exp_flags.frozen, exp_flags.slots, exp_flags.order),
-        lambda: f"Dataclass flags drift on {label}: impl={impl_flags} vs spec={exp_flags}",
-    )
-
-
-def _assert_class_bases_and_abstract_parity(
-    label: str,
-    cls_obj: type[object],
-    spec_cls: ast.ClassDef,
-    impl_cls: ast.ClassDef,
-) -> None:
-    s_bases: list[str] = []
-    for b in spec_cls.bases:
-        nm = b.value.id if isinstance(b, ast.Subscript) and isinstance(b.value, ast.Name) else (b.id if isinstance(b, ast.Name) else "")
-        if nm and nm != "Generic":
-            s_bases.append(nm)
-    rt_bases = [b.__name__ for b in cls_obj.__bases__ if b.__name__ not in {"object", "Generic"}]
-    check(s_bases == rt_bases, lambda: f"Base class drift on {label}: spec={s_bases} vs impl={rt_bases}")
-    s_abs = {
-        ch.name
-        for ch in spec_cls.body
-        if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and any(
-            (isinstance(d, ast.Name) and d.id == "abstractmethod")
-            or (isinstance(d, ast.Attribute) and d.attr == "abstractmethod")
-            for d in ch.decorator_list
-        )
-    }
-    rt_abs = set(dict(inspect.getmembers_static(cls_obj)).get("__abstractmethods__", ()))
-    check(s_abs == rt_abs, lambda: f"Abstract methods drift on {label}: spec={sorted(s_abs)} vs impl={sorted(rt_abs)}")
-    if typing.Protocol in cls_obj.__bases__:
-        s_rt_proto = any(
-            (isinstance(d, ast.Name) and d.id == "runtime_checkable")
-            or (isinstance(d, ast.Attribute) and d.attr == "runtime_checkable")
-            for d in spec_cls.decorator_list
-        )
-        i_rt_proto = any(
-            (isinstance(d, ast.Name) and d.id == "runtime_checkable")
-            or (isinstance(d, ast.Attribute) and d.attr == "runtime_checkable")
-            for d in impl_cls.decorator_list
-        )
-        check(
-            s_rt_proto == i_rt_proto,
-            lambda: f"@runtime_checkable drift on {label}: spec={s_rt_proto} vs impl={i_rt_proto}",
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2303,19 +1626,6 @@ def _collect_pkg_typevars(mod: object) -> dict[str, list[ast.Call]]:
     return found
 
 
-def _collect_pkg_top_overloads(mod: object) -> dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]]:
-    mod_file = inspect.getfile(mod)
-    pkg_dir = Path(mod_file).parent
-    found: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
-    for py_f in _iter_direct_pkg_py_files(pkg_dir):
-        sub_idx = _ParsedModuleAstIndex()
-        tree = ast.parse(py_f.read_text(encoding="utf-8"), filename=py_f.name)
-        _index_ast_statements(tree.body, sub_idx)
-        for fn_sym, fn_ovs in sub_idx.overloads.items():
-            found[fn_sym] = list(fn_ovs)
-    return found
-
-
 def _assert_spec_constants_parity(
     fname: str,
     spec_idx: _ParsedModuleAstIndex,
@@ -2359,280 +1669,6 @@ def _assert_spec_constants_parity(
                 == (s_sig.name, s_sig.covariant, s_sig.contravariant),
                 lambda: f"Runtime TypeVar variance/name drift on {fname}:{tv_sym}",
             )
-
-
-def _assert_class_full_parity(
-    label: str,
-    cls_obj: type[object],
-    spec_cls: ast.ClassDef,
-    impl_cls: ast.ClassDef,
-    spec_indices: tuple[_ParsedModuleAstIndex, _ParsedModuleAstIndex],
-    kernel_idx: _ParsedModuleAstIndex,
-) -> None:
-    spec_idx, all_specs_idx = spec_indices
-    alias_map = {**kernel_idx.aliases, **all_specs_idx.aliases, **spec_idx.aliases}
-    if typing.Protocol not in cls_obj.__mro__ and not issubclass(cls_obj, Enum):
-        init_priv = [p for p in inspect.signature(cls_obj).parameters if p.startswith("_")]
-        check(not init_priv, lambda: f"Spec class {label} leaks private __init__ params: {init_priv}")
-        impl_has_init = "__init__" in kernel_idx.cls_methods.get(impl_cls.name, {})
-        spec_has_init = "__init__" in spec_idx.cls_methods.get(spec_cls.name, {})
-        check(impl_has_init == spec_has_init, lambda: f"__init__ parity drift on {label}: impl={impl_has_init} vs spec={spec_has_init}")
-    _assert_class_bases_and_abstract_parity(label, cls_obj, spec_cls, impl_cls)
-    if dataclasses.is_dataclass(cls_obj):
-        _assert_dc_decorator_flags_parity(label, cls_obj, spec_cls, impl_cls)
-    if not issubclass(cls_obj, Enum):
-        _assert_dc_fields_parity(label, spec_cls, impl_cls, alias_map, is_dc=dataclasses.is_dataclass(cls_obj))
-    if issubclass(cls_obj, Enum):
-        s_enum = {
-            ch.targets[0].id: ast.literal_eval(ch.value)
-            for ch in spec_cls.body
-            if isinstance(ch, ast.Assign) and len(ch.targets) == 1 and isinstance(ch.targets[0], ast.Name)
-        }
-        check(bool(s_enum) or not cls_obj.__members__, lambda: f"Empty Enum spec stub forbidden on {label}")
-        check({nm: m.value for nm, m in cls_obj.__members__.items()} == s_enum, lambda: f"Enum drift on {label}")
-    spec_own_m = set(spec_idx.cls_methods.get(spec_cls.name, {}).keys())
-    impl_own_m = set(kernel_idx.cls_methods.get(impl_cls.name, {}).keys())
-    check(impl_own_m == spec_own_m, lambda: f"Own method/dunder drift on {label}: impl={sorted(impl_own_m)} vs spec={sorted(spec_own_m)}")
-    mro_spec_idx = _ParsedModuleAstIndex(
-        cls_methods={**all_specs_idx.cls_methods, **spec_idx.cls_methods},
-    )
-    spec_pub_m = {
-        mn
-        for base_c in cls_obj.__mro__
-        for mn in mro_spec_idx.cls_methods.get(base_c.__name__, {}).keys()
-        if _is_public_or_spec_dunder(mn) and mn != "__init__"
-    }
-    impl_pub_m = {
-        mn
-        for base_c in cls_obj.__mro__
-        for mn in kernel_idx.cls_methods.get(base_c.__name__, {}).keys()
-        if _is_public_or_spec_dunder(mn) and mn != "__init__"
-    }
-    check(impl_pub_m == spec_pub_m, lambda: f"Public method surface drift on {label}: impl={sorted(impl_pub_m)} vs spec={sorted(spec_pub_m)}")
-    for pub_m in spec_pub_m:
-        s_m_ast = _lookup_mro_method_ast(cls_obj, pub_m, mro_spec_idx)
-        i_m_ast = _lookup_mro_method_ast(cls_obj, pub_m, kernel_idx)
-        check(
-            _method_decorator_tags(s_m_ast) == _method_decorator_tags(i_m_ast),
-            lambda: f"Method decorator drift on {label}.{pub_m}: spec={sorted(_method_decorator_tags(s_m_ast))} vs impl={sorted(_method_decorator_tags(i_m_ast))}",
-        )
-    s_cls_ov_map = {
-        k: v for k, v in spec_idx.cls_overloads.get(spec_cls.name, {}).items() if not k.startswith("_")
-    }
-    i_cls_ov_map = {
-        k: v for k, v in kernel_idx.cls_overloads.get(impl_cls.name, {}).items() if not k.startswith("_")
-    }
-    check(
-        set(s_cls_ov_map.keys()) == set(i_cls_ov_map.keys()),
-        lambda: f"Class overload method set drift on {label}: spec={sorted(s_cls_ov_map)} vs impl={sorted(i_cls_ov_map)}",
-    )
-    for m_name, s_ovs in s_cls_ov_map.items():
-        i_ovs = i_cls_ov_map.get(m_name, [])
-        check(len(s_ovs) == len(i_ovs), lambda: f"Overload count drift on {label}.{m_name}: {len(s_ovs)} vs {len(i_ovs)}")
-        for ov_i, (s_ov, i_ov) in enumerate(zip(s_ovs, i_ovs)):
-            s_ov_tags = _method_decorator_tags(s_ov)
-            i_ov_tags = _method_decorator_tags(i_ov)
-            check(s_ov_tags == i_ov_tags, lambda: f"Overload #{ov_i} decorator drift on {label}.{m_name}: {s_ov_tags} vs {i_ov_tags}")
-            ov_drop_self = "staticmethod" not in s_ov_tags
-            check(
-                _ast_full_param_sig(s_ov, drop_self=ov_drop_self, alias_map=alias_map)
-                == _ast_full_param_sig(i_ov, drop_self=ov_drop_self, alias_map=alias_map),
-                lambda: f"Overload #{ov_i} param drift on {label}.{m_name}",
-            )
-            check(_norm_ann_ast(s_ov.returns, alias_map) == _norm_ann_ast(i_ov.returns, alias_map), lambda: f"Overload #{ov_i} return drift on {label}.{m_name}")
-
-
-def _build_spec_eval_ns(kernel_mods: Sequence[object]) -> dict[str, object]:
-    merged: dict[str, object] = {
-        "os": os,
-        "sys": sys,
-        "io": io,
-        "threading": threading,
-        "subprocess": subprocess,
-        "Path": Path,
-    }
-    for mod in (
-        foundation_pkg,
-        fs_pkg,
-        vfs_pkg,
-        storage_pkg,
-        space_pkg,
-        config_pkg,
-        contributes_pkg,
-        env_pkg,
-        installer_pkg,
-        event_pkg,
-        lifecycle_pkg,
-        rpc_pkg,
-        runtime_pkg,
-        daemon_pkg,
-        sdk_pkg,
-        cli_pkg,
-        bootstrap_pkg,
-        *kernel_mods,
-    ):
-        merged.update(dict(inspect.getmembers_static(mod)))
-    return merged
-
-
-_DRAFT_SPECS: Final[frozenset[str]] = frozenset({
-    "dev/dev.md",
-})
-
-
-def _verify_spec_core_import_sources(
-    fname: str,
-    from_pairs: Sequence[tuple[str, str]],
-    facade_all_by_mod: Mapping[str, frozenset[str]],
-) -> None:
-    for src_mod_name, raw_sym in from_pairs:
-        src_mod = sys.modules.get(src_mod_name)
-        check(
-            src_mod is not None,
-            lambda m=src_mod_name: f"Living spec {fname} imports from unknown module '{m}'",
-        )
-        src_members = dict(inspect.getmembers_static(src_mod))
-        check(
-            raw_sym in src_members,
-            lambda s=raw_sym, m=src_mod_name: f"Living spec {fname} imports missing symbol '{s}' from '{m}'",
-        )
-        if src_mod_name in facade_all_by_mod:
-            check(
-                raw_sym in facade_all_by_mod[src_mod_name],
-                lambda s=raw_sym, m=src_mod_name: f"Living spec {fname} imports '{s}' from '{m}', which is not in {m}.__all__",
-            )
-
-
-def _verify_execution_living_specs_parity() -> None:
-    check(_find_spec_fence_violation("```python\nx = 1\n", "sample.md") is not None, "Fence guard must catch unclosed fence")
-    check(
-        _find_spec_fence_violation("```python\nx = 1\n```\nclass Orphan:\n    pass\n", "sample.md") is not None,
-        "Fence guard must catch unfenced top-level class declaration",
-    )
-    design_root = CORE_V2_ROOT / "sub_module_design"
-    root_orphans = sorted(p.name for p in design_root.glob("*.md"))
-    check(not root_orphans, lambda: f"Orphan root spec files forbidden in sub_module_design/: {root_orphans}")
-    kernel_idx = _build_kernel_ast_index()
-    pairs: tuple[tuple[str, object], ...] = (
-        ("foundation/foundation.md", foundation_pkg),
-        ("filesystem/fs.md", fs_pkg),
-        ("filesystem/vfs.md", vfs_pkg),
-        ("filesystem/storage.md", storage_pkg),
-        ("filesystem/space.md", space_pkg),
-        ("metadata/config.md", config_pkg),
-        ("metadata/contributes.md", contributes_pkg),
-        ("packaging/env.md", env_pkg),
-        ("packaging/installer.md", installer_pkg),
-        ("execution/event.md", event_pkg),
-        ("execution/lifecycle.md", lifecycle_pkg),
-        ("execution/rpc.md", rpc_pkg),
-        ("execution/runtime.md", runtime_pkg),
-        ("execution/daemon.md", daemon_pkg),
-        ("surface/sdk.md", sdk_pkg),
-        ("surface/sdk_advanced.md", sdk_adv_pkg),
-        ("surface/cli.md", cli_pkg),
-        ("surface/composition_and_bootstrap.md", bootstrap_pkg),
-    )
-    actual_all_specs = {p.relative_to(design_root).as_posix() for p in design_root.rglob("*.md")}
-    expected_all_specs = {rel_p for rel_p, _ in pairs}
-    check(
-        actual_all_specs == expected_all_specs | _DRAFT_SPECS,
-        lambda: f"Orphan or missing living spec files: diff={sorted(actual_all_specs ^ (expected_all_specs | _DRAFT_SPECS))}",
-    )
-    for draft_rel in _DRAFT_SPECS:
-        draft_txt = (design_root / draft_rel).read_text(encoding="utf-8")
-        check("Draft" in draft_txt, lambda: f"Draft spec {draft_rel} missing 'Draft' status marker")
-    facade_all_by_mod = {
-        str(dict(inspect.getmembers_static(m)).get("__name__", "")): frozenset(
-            dict(inspect.getmembers_static(m)).get("__all__", ())
-        )
-        for _, m in pairs
-    }
-    stale_import_caught = False
-    try:
-        _verify_spec_core_import_sources(
-            "synthetic_stale_spec.md",
-            (("core.surface.sdk", "format_output"),),
-            facade_all_by_mod,
-        )
-    except AssertionError:
-        stale_import_caught = True
-    check(stale_import_caught, "Spec import-source verifier must catch symbol outside facade __all__")
-    eval_ns = _build_spec_eval_ns([m for _, m in pairs])
-    spec_by_file = {fname: _build_spec_ast_index(design_root / fname, own_pkg_prefix=str(dict(inspect.getmembers_static(m)).get('__name__', ''))) for fname, m in pairs}
-    all_specs_idx = _ParsedModuleAstIndex()
-    for s_idx in spec_by_file.values():
-        all_specs_idx.aliases.update(s_idx.aliases)
-        for c_nm, c_ms in s_idx.cls_methods.items():
-            all_specs_idx.cls_methods.setdefault(c_nm, {}).update(c_ms)
-    for fname, mod in pairs:
-        active_txt = (design_root / fname).read_text(encoding="utf-8")
-        check("Active" in active_txt, lambda: f"Active living spec {fname} missing 'Active' status marker")
-        spec_idx = spec_by_file[fname]
-        _verify_spec_core_import_sources(fname, spec_idx.imported_core_from_pairs, facade_all_by_mod)
-        alias_map = {**kernel_idx.aliases, **all_specs_idx.aliases, **spec_idx.aliases}
-        ns_map = dict(inspect.getmembers_static(mod))
-        all_tuple = ns_map.get("__all__")
-        check(isinstance(all_tuple, tuple))
-        if spec_idx.explicit_all is not None:
-            check(spec_idx.explicit_all == all_tuple, lambda: f"Spec __all__ drift in {fname}: {spec_idx.explicit_all} vs {all_tuple}")
-            reexported = set(spec_idx.explicit_all) - spec_idx.exported_syms
-            check(
-                spec_idx.exported_syms <= set(spec_idx.explicit_all),
-                lambda: f"Extra definitions in {fname}: {sorted(spec_idx.exported_syms - set(spec_idx.explicit_all))}",
-            )
-            check(
-                reexported <= spec_idx.imported_core_syms,
-                lambda: f"Missing core import in {fname}: {sorted(reexported - spec_idx.imported_core_syms)}",
-            )
-            check(
-                all(sym in ns_map for sym in reexported),
-                lambda: f"Unresolved re-exports in {fname}: {sorted(s for s in reexported if s not in ns_map)}",
-            )
-        else:
-            check(spec_idx.exported_syms == set(all_tuple), lambda: f"Spec drift in {fname}: diff={sorted(spec_idx.exported_syms ^ set(all_tuple))}")
-        _assert_spec_constants_parity(fname, spec_idx, kernel_idx, ns_map, pkg_mod=mod, alias_map=alias_map)
-        pub_fn_names = set(spec_idx.functions.keys())
-        pkg_top_ovs = _collect_pkg_top_overloads(mod)
-        s_top_ov_map = {k: v for k, v in spec_idx.overloads.items() if k in pub_fn_names}
-        i_top_ov_map = {
-            k: pkg_top_ovs.get(k, kernel_idx.overloads.get(k, []))
-            for k in pub_fn_names
-            if k in pkg_top_ovs or k in kernel_idx.overloads
-        }
-        check(
-            set(s_top_ov_map.keys()) == set(i_top_ov_map.keys()),
-            lambda: f"Top-level overload set drift in {fname}: spec={sorted(s_top_ov_map)} vs impl={sorted(i_top_ov_map)}",
-        )
-        for ov_fn_name, s_fn_ovs in s_top_ov_map.items():
-            i_fn_ovs = i_top_ov_map.get(ov_fn_name, [])
-            check(len(s_fn_ovs) == len(i_fn_ovs), lambda: f"Top-level overload count drift on {fname}:{ov_fn_name}")
-            for ov_idx, (s_fov, i_fov) in enumerate(zip(s_fn_ovs, i_fn_ovs)):
-                check(
-                    _ast_full_param_sig(s_fov, drop_self=False, alias_map=alias_map)
-                    == _ast_full_param_sig(i_fov, drop_self=False, alias_map=alias_map),
-                    lambda: f"Top-level overload #{ov_idx} param drift on {fname}:{ov_fn_name}",
-                )
-                check(
-                    _norm_ann_ast(s_fov.returns, alias_map) == _norm_ann_ast(i_fov.returns, alias_map),
-                    lambda: f"Top-level overload #{ov_idx} return drift on {fname}:{ov_fn_name}",
-                )
-        for fn_name, s_fn in spec_idx.functions.items():
-            _assert_fn_ast_and_runtime_parity(
-                f"{fname}:{fn_name}", s_fn, kernel_idx.functions[fn_name], ns_map[fn_name], (eval_ns, alias_map), is_method=False
-            )
-        for cname, m_dict in spec_idx.cls_methods.items():
-            cls_obj = ns_map[cname]
-            if not isinstance(cls_obj, type):
-                continue
-            impl_cls = kernel_idx.classes[cls_obj.__name__]
-            _assert_class_full_parity(f"{fname}:{cname}", cls_obj, spec_idx.classes[cname], impl_cls, (spec_idx, all_specs_idx), kernel_idx)
-            for m_name, s_m in m_dict.items():
-                rt_m = _lookup_mro_static_member(cls_obj, m_name)
-                i_m = _lookup_mro_method_ast(cls_obj, m_name, kernel_idx)
-                _assert_fn_ast_and_runtime_parity(
-                    f"{fname}:{cname}.{m_name}", s_m, i_m, rt_m, (eval_ns, alias_map), is_method=True
-                )
 
 
 def _verify_dag_guard_rejects_violations(
@@ -2995,7 +2031,7 @@ def _verify_workspace_contribute_sync_guard() -> None:
 
 def _verify_zero_syntax_warnings(py_files: Sequence[Path]) -> None:
     targets: list[Path] = list(py_files)
-    launcher_path = CORE_V2_ROOT / "yscb.py"
+    launcher_path = LAUNCHER_2_0_PATH
     check(launcher_path.is_file(), f"Missing Core 2.0 launcher for SyntaxWarning audit: {launcher_path}")
     targets.append(launcher_path)
     violations: list[str] = []
@@ -3010,53 +2046,85 @@ def _verify_zero_syntax_warnings(py_files: Sequence[Path]) -> None:
     check(not violations, lambda: f"SyntaxWarning violations detected during compilation: {violations}")
 
 
-def verify_gate0_ast_architecture(include_runner: bool = True) -> None:
-    core_pkg = CORE_SRC_ROOT / "core"
-    forbidden_by_prefix: tuple[tuple[str, tuple[str, ...]], ...] = (
-        ("core.foundation", ("core.filesystem", "core.metadata", "core.packaging", "core.execution", "core.surface")),
-        ("core.filesystem", ("core.metadata", "core.packaging", "core.execution", "core.surface")),
-        ("core.filesystem.fs", ("core.filesystem.vfs", "core.filesystem.storage", "core.filesystem.space")),
-        ("core.filesystem.vfs", ("core.filesystem.storage", "core.filesystem.space")),
-        ("core.filesystem.storage", ("core.filesystem.space",)),
-        ("core.metadata", ("core.filesystem.vfs", "core.filesystem.storage", "core.filesystem.space", "core.packaging", "core.execution", "core.surface")),
-        ("core.metadata.config", ("core.metadata.contributes",)),
-        ("core.packaging", ("core.filesystem.storage", "core.filesystem.space", "core.execution", "core.surface")),
-        ("core.packaging.env", ("core.metadata.contributes", "core.packaging.installer")),
-        ("core.execution.event", ("core.filesystem", "core.foundation.observability", "core.foundation.proc", "core.execution.lifecycle", "core.execution.rpc", "core.execution.runtime", "core.execution.daemon", "core.surface")),
-        ("core.execution.rpc", ("core.foundation.codec", "core.execution.event", "core.execution.lifecycle", "core.execution.runtime", "core.execution.daemon", "core.surface")),
-        ("core.execution.lifecycle", ("core.execution.rpc", "core.execution.runtime", "core.execution.daemon", "core.surface")),
-        ("core.execution.runtime", ("core.execution.daemon", "core.packaging", "core.surface")),
-        ("core.execution.daemon", ("core.metadata", "core.packaging", "core.execution.event", "core.surface", "core.execution.runtime.contracts", "core.execution.runtime.coordinator", "core.execution.runtime.dispatcher", "core.execution.runtime.gates", "core.execution.runtime.module_slot", "core.execution.runtime.route_index", "core.execution.runtime.services", "core.execution.runtime.step_host", "core.execution.runtime.turn_session", "core.execution.runtime.wire", "core.execution.runtime.worker_entry", "core.execution.runtime.worker_pool")),
-        ("core.surface.sdk", ("core.execution.daemon", "core.packaging", "core.filesystem.fs", "core.surface.cli", "core.surface.bootstrap")),
-        ("core.surface.cli", ("core.execution.daemon", "core.surface.bootstrap")),
-    )
-    py_files = sorted(core_pkg.rglob("*.py"))
-    check(len(py_files) >= 27)
-    walked_mod_names = [mod_name for _, mod_name, _ in pkgutil.walk_packages(core.__path__, core.__name__ + ".")]
-    for py_f in py_files:
-        rel_posix = py_f.relative_to(CORE_SRC_ROOT).as_posix()
-        rel_mod = "core." + ".".join(py_f.relative_to(core_pkg).with_suffix("").parts)
-        _audit_single_kernel_ast(py_f, rel_posix, rel_mod, forbidden_by_prefix)
-
-    for mod_name in walked_mod_names:
-        _verify_module_runtime_type_hints(mod_name)
-    _verify_cross_package_public_exports(py_files)
-    _verify_dag_guard_rejects_violations(forbidden_by_prefix)
-    _verify_execution_living_specs_parity()
-    _verify_workspace_contribute_sync_guard()
-    _verify_zero_syntax_warnings(py_files)
-    _verify_ast_mutable_and_typevar_guards()
-    audit_self_test_ast(include_runner=include_runner)
-
-
-__all__ = (
-    "audit_self_test_ast",
-    "verify_gate0_ast_architecture",
+_CORE_FORBIDDEN_BY_PREFIX: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
+    ("core.foundation", ("core.filesystem", "core.metadata", "core.packaging", "core.execution", "core.surface")),
+    ("core.filesystem", ("core.metadata", "core.packaging", "core.execution", "core.surface")),
+    ("core.filesystem.fs", ("core.filesystem.vfs", "core.filesystem.storage", "core.filesystem.space")),
+    ("core.filesystem.vfs", ("core.filesystem.storage", "core.filesystem.space")),
+    ("core.filesystem.storage", ("core.filesystem.space",)),
+    ("core.metadata", ("core.filesystem.vfs", "core.filesystem.storage", "core.filesystem.space", "core.packaging", "core.execution", "core.surface")),
+    ("core.metadata.config", ("core.metadata.contributes",)),
+    ("core.packaging", ("core.filesystem.storage", "core.filesystem.space", "core.execution", "core.surface")),
+    ("core.packaging.env", ("core.metadata.contributes", "core.packaging.installer")),
+    ("core.execution.event", ("core.filesystem", "core.foundation.observability", "core.foundation.proc", "core.execution.lifecycle", "core.execution.rpc", "core.execution.runtime", "core.execution.daemon", "core.surface")),
+    ("core.execution.rpc", ("core.foundation.codec", "core.execution.event", "core.execution.lifecycle", "core.execution.runtime", "core.execution.daemon", "core.surface")),
+    ("core.execution.lifecycle", ("core.execution.rpc", "core.execution.runtime", "core.execution.daemon", "core.surface")),
+    ("core.execution.runtime", ("core.execution.daemon", "core.packaging", "core.surface")),
+    ("core.execution.daemon", ("core.metadata", "core.packaging", "core.execution.event", "core.surface", "core.execution.runtime.contracts", "core.execution.runtime.coordinator", "core.execution.runtime.dispatcher", "core.execution.runtime.gates", "core.execution.runtime.module_slot", "core.execution.runtime.route_index", "core.execution.runtime.services", "core.execution.runtime.step_host", "core.execution.runtime.turn_session", "core.execution.runtime.wire", "core.execution.runtime.worker_entry", "core.execution.runtime.worker_pool")),
+    ("core.surface.sdk", ("core.execution.daemon", "core.packaging", "core.filesystem.fs", "core.surface.cli", "core.surface.bootstrap")),
+    ("core.surface.cli", ("core.execution.daemon", "core.surface.bootstrap")),
 )
 
 
-import verify_execution_live as _verify_runner_mod
+def _core_py_files() -> list[Path]:
+    return sorted((CORE_SRC_ROOT / "core").rglob("*.py"))
 
 
-if __name__ == "__main__":
-    verify_gate0_ast_architecture(include_runner=True)
+from dev.testing import LogicalTestFixture, test_timeout
+
+
+class TestCoreArchitecture(LogicalTestFixture):
+    """Core 2.0 internal DAG, runtime type hints, SyntaxWarning, and contribute-sync guards."""
+
+    @test_timeout(120_000)
+    def test_core_kernel_ast_and_internal_dag(self) -> None:
+        core_pkg = CORE_SRC_ROOT / "core"
+        py_files = _core_py_files()
+        check(len(py_files) >= 27)
+        for py_f in py_files:
+            rel_posix = py_f.relative_to(CORE_SRC_ROOT).as_posix()
+            rel_mod = "core." + ".".join(py_f.relative_to(core_pkg).with_suffix("").parts)
+            _audit_single_kernel_ast(py_f, rel_posix, rel_mod, _CORE_FORBIDDEN_BY_PREFIX)
+
+    def test_core_runtime_type_hints_and_self_attrs(self) -> None:
+        for _, mod_name, _ in pkgutil.walk_packages(core.__path__, core.__name__ + "."):
+            _verify_module_runtime_type_hints(mod_name)
+
+    def test_core_cross_package_public_exports(self) -> None:
+        _verify_cross_package_public_exports(_core_py_files())
+
+    def test_core_dag_guard_rejects_violations(self) -> None:
+        _verify_dag_guard_rejects_violations(_CORE_FORBIDDEN_BY_PREFIX)
+
+    def test_core_contribute_sync_and_subpackages(self) -> None:
+        _verify_workspace_contribute_sync_guard()
+
+    def test_core_zero_syntax_warnings(self) -> None:
+        _verify_zero_syntax_warnings(_core_py_files())
+
+    def test_core_ast_mutable_and_typevar_guards(self) -> None:
+        _verify_ast_mutable_and_typevar_guards()
+
+    def test_core_ctypes_argtypes_and_snippets(self) -> None:
+        targets = [*_core_py_files()]
+        if LAUNCHER_2_0_PATH.is_file():
+            targets.append(LAUNCHER_2_0_PATH)
+        for src_p in targets:
+            src_tree = ast.parse(src_p.read_text(encoding="utf-8"), filename=src_p.name)
+            _assert_ctypes_argtypes_sequences(src_tree, src_p.name)
+            for stmt in src_tree.body:
+                t_name = ""
+                v_expr: Optional[ast.expr] = None
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    t_name, v_expr = stmt.targets[0].id, stmt.value
+                elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                    t_name, v_expr = stmt.target.id, stmt.value
+                if t_name.endswith("_SNIPPET") and v_expr is not None:
+                    sn_txt = _extract_const_str_or_joined_lines(v_expr)
+                    check(sn_txt is not None, lambda n=t_name: f"Unparseable snippet constant {n}")
+                    if sn_txt is not None:
+                        sn_lbl = f"{src_p.name}:{t_name}"
+                        sn_ast = ast.parse(sn_txt, filename=sn_lbl)
+                        _assert_zero_comment_noise_bytes(sn_txt.encode("utf-8"), sn_lbl)
+                        _verify_symtable_clean(sn_txt, sn_lbl)
+                        _assert_zero_round_symbol_names(sn_ast, sn_lbl)

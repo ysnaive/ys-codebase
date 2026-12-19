@@ -107,10 +107,9 @@ Domain 1: 基礎底座域 (foundation/)  [codec | observability | profiler | pro
 │   ├── surface/              # sdk.md, sdk_advanced.md, cli.md, composition_and_bootstrap.md (Active Living Specs)
 │   └── dev/                  # dev.md (Prototype Draft)
 ├── yscb.py                   # 2.0 超薄自舉啟動器（僅保留 init / self-update 自舉豁免，餘 100% 交棒 surface.cli）
-├── verify_execution_live.py  # 9 大實測套件總調度入口（gate0 ~ rc_e2e + unplug）
-├── tests/                    # 分域契約、CLI/自舉 E2E、15 階段物理拔除與 RC-01~RC-08 多進程壓測套件
+├── verify_repo_meta.py       # 倉庫級元稽核（活規格 1:1 對齊暫留至 2.0 文檔轉正 + yscb.py pure-stdlib 稽核）
 ├── source/                   # 2.0 模組唯一真理源碼區（100% OOP + Strict Typing）
-│   ├── core/                 # Wave 1.1 + 1.2（已封版＋骨架瘦身）：六大功能域微內核（94 檔 / 81,970 LOC） + 真實元資料
+│   ├── core/                 # Wave 1.1 + 1.2（已封版＋骨架瘦身）：六大功能域微內核 + 真實元資料 + 自託管測試套件 (`source/core/tests/`)
 │   ├── dev/                  # Wave 1.3（下一階段）：OOP/強型別/跨分類匯入紅線靜態守門器、打包索引編譯器與跨平台沙盒
 │   ├── vscode-support/       # Wave 2：Tier 0 IDE 路徑與 Contributes JSON Schema 投影模組
 │   ├── agents-workflow/      # Wave 2：Tier 0 多代理研發工作流、模板編譯與計畫管理模組
