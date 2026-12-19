@@ -129,7 +129,11 @@ def create_module_scaffold(ctx: TaskContext, req: CreateModuleInput) -> CreateMo
     ctx.vfs.mkdir(f"{source_root}/configurable", parents=True)
     ctx.vfs.mkdir(f"{source_root}/tests", parents=True)
     for rel_path, content in files_to_write:
-        ctx.vfs.write_text(f"{source_root}/{rel_path}", content)
+        target_uri = f"{source_root}/{rel_path}"
+        if rel_path == "manifest.json":
+            ctx.vfs.write_text_through_readonly(target_uri, content)
+        else:
+            ctx.vfs.write_text(target_uri, content)
 
     return CreateModuleOutput(
         module_id=mid.value,

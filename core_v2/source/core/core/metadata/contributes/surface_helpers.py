@@ -688,8 +688,11 @@ def _require_str_seq(raw_seq: object) -> Optional[tuple[str, ...]]:
 
 def extract_parsed_space_contributions(
     core_agg: AggregatedContributes,
+    *,
+    authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
 ) -> tuple[ParsedSpaceContribution, ...]:
-    """core_agg -> 走訪分桶 spaces，驗 SpaceId 並依溯源擋 project 改 core/readonly 或禁區 URI（無I/O） -> 回傳 tuple。"""
+    """core_agg -> 走訪分桶 spaces，驗 SpaceId 並依溯源與唯讀授權擋 project 改 core/readonly 或禁區 URI（無I/O） -> 回傳 tuple。"""
+    auth_map: Mapping[str, frozenset[str]] = authorized_readonly_schemes or {}
     raw_bucket = core_agg.raw_merged.get("spaces")
     if not isinstance(raw_bucket, Mapping):
         return ()
@@ -761,7 +764,13 @@ def extract_parsed_space_contributions(
                         or (not item_contribs and "project" in list_contribs)
                     )
                     eff_u_owner = "project" if u_from_proj else sid.owner
-                    if ctb_check_space_uri_boundary(u, eff_u_owner, is_readonly_space=is_ro_space) is not None:
+                    u_auth = auth_map.get(eff_u_owner, frozenset()) if is_ro_space else frozenset()
+                    if (
+                        ctb_check_space_uri_boundary(
+                            u, eff_u_owner, is_readonly_space=is_ro_space, authorized_schemes=u_auth
+                        )
+                        is not None
+                    ):
                         bad_space_uri = True
                         break
                 if not bad_space_uri:
@@ -781,7 +790,13 @@ def extract_parsed_space_contributions(
                                 or (not r_item_contribs and "project" in r_list_contribs)
                             )
                             eff_r_owner = "project" if r_from_proj else sid.owner
-                            if ctb_check_space_uri_boundary(emb_u, eff_r_owner, is_readonly_space=is_ro_space) is not None:
+                            r_auth = auth_map.get(eff_r_owner, frozenset()) if is_ro_space else frozenset()
+                            if (
+                                ctb_check_space_uri_boundary(
+                                    emb_u, eff_r_owner, is_readonly_space=is_ro_space, authorized_schemes=r_auth
+                                )
+                                is not None
+                            ):
                                 bad_space_uri = True
                                 break
                         if bad_space_uri:
@@ -815,7 +830,8 @@ def extract_parsed_space_contributions(
     invalid_ro_owners: set[str] = set()
     for cand_owner, owner_nodes in nodes_by_owner.items():
         if cand_owner != "core" and "readonly" in owner_nodes:
-            if ctb_audit_readonly_closure_nodes(cand_owner, owner_nodes) is not None:
+            cand_auth = auth_map.get(cand_owner, frozenset())
+            if ctb_audit_readonly_closure_nodes(cand_owner, owner_nodes, authorized_schemes=cand_auth) is not None:
                 invalid_ro_owners.add(cand_owner)
     if invalid_ro_owners:
         parsed = [

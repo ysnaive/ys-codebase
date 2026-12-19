@@ -6,7 +6,7 @@ I/O：純記憶體路徑代數，以 os.path.normcase 與 POSIX '/' 對齊跨平
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import os
 from pathlib import Path
@@ -850,15 +850,22 @@ _SPC_PRIVATE_MODULE_SCHEMES: frozenset[str] = frozenset(
 _SPC_HOST_ROOT_CONTROL_FILENAMES: frozenset[str] = frozenset(
     {"yscb.config.json", "yscb.config.local.json", "yscb.py", ".gitignore", ".yscbignore"}
 )
+_EMPTY_AUTH_SCHEMES: Final[Mapping[str, frozenset[str]]] = MappingProxyType({})
+
+
+def _empty_auth_schemes_map() -> Mapping[str, frozenset[str]]:
+    """回傳唯讀空授權 Scheme 映射（無可變預設）。"""
+    return _EMPTY_AUTH_SCHEMES
 
 
 @dataclass(frozen=True, slots=True)
 class SpcControlPlaneRoots:
-    """控制面物理根值物件。保存可選 yscb_root/host_dir/proj_root 供邊界檢查參照。"""
+    """控制面物理根值物件。保存可選 yscb_root/host_dir/proj_root 與唯讀授權表供邊界檢查參照。"""
 
     yscb_root: Optional[HostPath] = None
     host_dir: Optional[HostPath] = None
     proj_root: Optional[HostPath] = None
+    authorized_readonly_schemes: Mapping[str, frozenset[str]] = field(default_factory=_empty_auth_schemes_map)
 
 
 def spc_check_space_uri_owner_boundary(
@@ -866,14 +873,17 @@ def spc_check_space_uri_owner_boundary(
     owner: str,
     *,
     is_readonly_space: bool = False,
+    authorized_schemes: frozenset[str] = frozenset(),
 ) -> Optional[str]:
-    """'core' 放行，餘攔截核心 scheme、'@/' 誤用、他模組私有區與唯讀越權鎖定；合法回傳 None，違規回傳原因 str。"""
+    """'core' 放行，餘攔截核心 scheme、'@/' 誤用、他模組私有區與未授權唯讀鎖定；合法回傳 None，違規回傳原因 str。"""
     if owner == "core":
         return None
     scheme = uri.scheme
     if scheme in _SPC_KERNEL_ONLY_SCHEMES:
         return f"Non-core space owner '{owner or 'project'}' cannot reference kernel-reserved scheme '{scheme}://'."
-    if is_readonly_space and scheme in ("config", "yscb.host", "module.release"):
+    if is_readonly_space and owner not in ("", "project") and scheme in authorized_schemes:
+        return None
+    if is_readonly_space and scheme in ("config", "yscb.host"):
         return f"Non-core readonly space '{owner}/readonly' cannot lock '{scheme}://'."
     bound = uri
     if uri.uses_module_placeholder:
@@ -940,7 +950,6 @@ _SPC_YSCB_PROTECTED_SUBTREES: tuple[str, ...] = (
     ".cache/locks",
     ".cache/daemon",
     ".cache/wheels",
-    "release",
     "source/core",
     ".yscbignore",
     "yscb.config.json",
@@ -948,7 +957,13 @@ _SPC_YSCB_PROTECTED_SUBTREES: tuple[str, ...] = (
 )
 
 
-def _spc_is_foreign_yscb_subtree(rel_yscb: str, owner: str, *, is_readonly_space: bool) -> bool:
+def _spc_is_foreign_yscb_subtree(
+    rel_yscb: str,
+    owner: str,
+    *,
+    is_readonly_space: bool,
+    authorized_schemes: frozenset[str] = frozenset(),
+) -> bool:
     """判定非 'core' 於 rel_yscb 是否觸及他模組私有區或唯讀禁鎖子樹；越界回傳 True。"""
     if owner == "core":
         return False
@@ -974,7 +989,9 @@ def _spc_is_foreign_yscb_subtree(rel_yscb: str, owner: str, *, is_readonly_space
         if is_readonly_space and (owner in ("", "project") or not sub_owner or sub_owner != owner):
             return True
     elif area == "source":
-        if is_readonly_space and (owner in ("", "project") or not sub_owner or sub_owner != owner):
+        if is_readonly_space and ("module.source" not in authorized_schemes) and (
+            owner in ("", "project") or not sub_owner or sub_owner != owner
+        ):
             return True
     return False
 
@@ -989,6 +1006,11 @@ def spc_is_control_plane_reserved_path(
 ) -> bool:
     """檢查 cand_hp 是否落於受保護 yscb 子樹、暫存項、他模組區、控制檔、proj_root/.gitignore 或 .git；回傳 bool。"""
     cand_p = cand_hp.path
+    owner_auth: frozenset[str] = (
+        roots.authorized_readonly_schemes.get(owner, frozenset())
+        if (is_readonly_space and owner and owner not in ("core", "project"))
+        else frozenset()
+    )
     if roots.yscb_root is not None:
         rel_yscb = spc_compute_rel_str(cand_p, roots.yscb_root.path)
         if rel_yscb is not None:
@@ -1003,15 +1025,21 @@ def spc_is_control_plane_reserved_path(
                 return True
             norm_rel = rel_yscb.lower()
             norm_first = norm_rel.split("/", 1)[0]
+            allow_source_core = is_readonly_space and ("module.source" in owner_auth)
             if norm_first.startswith((".staging_", ".tmp_")) or any(
-                norm_rel == pfx or norm_rel.startswith(f"{pfx}/") for pfx in _SPC_YSCB_PROTECTED_SUBTREES
+                (not (allow_source_core and pfx == "source/core"))
+                and (norm_rel == pfx or norm_rel.startswith(f"{pfx}/"))
+                for pfx in _SPC_YSCB_PROTECTED_SUBTREES
             ):
                 return True
             if norm_rel == "":
                 if not is_flat_or_sub_proj:
                     return True
             elif owner is not None and _spc_is_foreign_yscb_subtree(
-                rel_yscb, owner, is_readonly_space=is_readonly_space
+                rel_yscb,
+                owner,
+                is_readonly_space=is_readonly_space,
+                authorized_schemes=owner_auth,
             ):
                 return True
     if roots.host_dir is not None and cand_p.parent == roots.host_dir.path:

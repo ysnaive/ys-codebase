@@ -1,82 +1,85 @@
-# 子模組架構設計規格：`dev 2.0`（模組開發工具鏈、靜態憲法守門與二層部署導向測試框架）
+# 子模組架構設計規格：`dev 2.0`（模組開發工具鏈、靜態憲法守門、二層隔離測試與純淨發布管線）
 
-> **所屬功能域**：`獨立開發工具鏈模組 (core_v2/source/dev/)`
-> **模組類型**：`Tier 0`（100% Python 3.11+ 標準庫，零第三方依賴）
-> **依賴上限（Allowed Imports）**：`core.surface.sdk`、`core.surface.sdk.advanced`（純下游統一邊界，零內部 `core.*` 豁免；僅依賴 Python 3.11+ 標準庫）
-> **狀態**：`Incremental Active Draft — Stage 4 Landed (yscb.dev.sdk Public Surface + dev check 34 Rules + Self-Hosted dev test dev)`
-
----
-
-## 1. 定位與從 `dev 1.x` 到 `dev 2.0` 的核心演化
-
-`dev 2.0` 承接 1.x 的腳手架、合規檢查、打包建置、測試執行與發布流水線職責，並針對 1.x 的歷史痛點進行根因重構：
-
-| 維度 | `dev 1.x` 作法 | `dev 2.0` 設計方向 |
-| :--- | :--- | :--- |
-| **測試環境本質** | `op-mksb` 將宿主 `.modules/`、`source/`、`config/` 硬拷貝並以 Junction 掛載 `.venv`（測的是開發機副本） | 分化為**「共用沙盒 `@build` 邏輯測試」**與**「乾淨目錄從零部署 E2E 測試」**兩層，達成真正的部署驗收 |
-| **測試前置自治** | 動態掃描 `scripts/hook.dev.py` | **徹底廢除 `hook.*.py`**，獨立部署測試改由下游／模組宣告真實建置與組態指令 |
-| **失敗保留判定** | 測試方法結尾強制手寫 `self.mark_passed()` | **正式淘汰 `mark_passed()`**；統一由標準庫 `unittest.TestResult` 掛鉤判定成功／失敗並決定是否保留現場 |
-| **測試底座依賴** | 標準庫 `unittest` | **維持 100% 純標準庫 `unittest`** 保住 `dev` 的 Tier 0 零依賴特性（輔以輕量參數化與 dataclass diff helper）；層級 2 允許下游透過測試指令自行呼叫外部測試工具（如 `pytest`） |
-| **靜態守門範圍** | 8 步模組結構與 CLI 契約檢查 | **吸收升級現有 `Gate 0`**：區分 `core` 內核憲法模式與下游業務模組模式，並納入 `YSCB_*` / `_YSCB_*` 環境變數守門 |
-| **版本與發布帳本** | 四段式 `Major.Minor.Patch.Revision` + `index.json` 雙軌帳本（`versions` 3-Revision 視窗 + `releases` 全歷史防回退） | **完整繼承**，並於 `dev build` 新增靜態編譯 `tasks.index.json` 供 `core.surface.cli` 毫秒啟動 |
+> **所屬功能域**：`獨立開發工具鏈模組 (core_v2/source/dev/)`  
+> **模組類型**：`Tier 0`（100% Python 3.11+ 標準庫，零第三方依賴，零 `git` 子行程耦合）  
+> **依賴上限（Allowed Imports）**：`core.surface.sdk`、`core.surface.sdk.advanced`（純下游統一邊界，零內部 `core.*` 豁免）  
+> **狀態**：`Active Living Spec — Implementation-Aligned SSOT`
 
 ---
 
-## 2. 四大核心支柱雛型 (Core Pillars)
+## 1. 模組定位與架構原則
 
-### 2.1 `dev check 2.0`（統一無特例通用靜態憲法與契約守門器）
-採與 `config://core` `vfs_access` 一致之「統一無特例」哲學，對所有模組一視同仁，引擎內嚴禁硬編碼任何模組名稱豁免；所有規則預設皆為 `FAIL`，並透過 `DevModule.config_type = DevConfig`（`config://dev`：`check.rule_overrides` 檔案級 POSIX glob 豁免、`check.rule_severities` 嚴重度覆寫 `FAIL`/`WARN`/`OFF`，模板預設為空 `{}`）集中宣告審計例外：
-1. **A. Manifest 與結構 (`MANIFEST` / `STRUCTURE`)**：驗證 `manifest.json` v2 12 鍵閉集、`id == 目錄名`、`SemVer4`、保留系統 ID、`entry` 合法存在與依賴/PEP440 語法；禁 1.x `scripts/hook.*.py` 與源碼內殘留手寫編譯產物（`tasks.index.json`、`config.schema.json`、`contributes/_schema.json`）；攔截根目錄散落設定檔（`SCATTERED_CONFIG_FILE`）、`configurable/` 非標準檔名或損毀 JSON（`INVALID_CONFIGURABLE_FILE`）、殘留暫存檔（`LEFTOVER_TEMP_FILE`）、`docs/**/*.md` 硬編碼 `project://source/`（`DOCS_PATH_POLLUTION`）與 `tests/**/test_*.py` 直接繼承 `unittest.TestCase`（`TEST_BASE_CLASS_VIOLATION`）。
-2. **B. 統一跨模組匯入邊界 (`IMPORT`)**：自身內部套件與自身公開 SDK（`yscb.<self>.sdk`）自由匯入，跨模組僅允許公開 SDK（`yscb.<dep>.sdk` 且 `<dep>` 宣告於 `dependencies`/`optional`；非 `core` 模組匯入 `core.*` 僅允許 `core.surface.sdk` 與 `core.surface.sdk.advanced`）；Tier 0 禁未宣告第三方套件；禁 `pickle`。
-3. **C. 語法、型別與反模式 (`QUALITY`)**：`ast.parse`（含 0 `SyntaxWarning`）、`symtable` 零未定義符號與未使用局部變數、禁重複/未使用頂層 import、重複函式定義、可變預設參數、禁 `Any`、`# type: ignore`、裸 `assert`、裸 `print()`、`@lru_cache`/`@cache` 與動態反射（`eval`/`exec`/`__import__`/`getattr`/`setattr`/`hasattr`/`delattr`/`vars`/`dir`/`__dict__`）。
-4. **D. 隱式狀態與宿主隔離 (`ISOLATION`)**：禁 `os.getcwd`/`chdir`/`.abspath()`/`Path.cwd()`、`sys.path` 寫入、`os.environ`/`getenv`/`putenv`/`unsetenv`、裸 `open()`、`os.path`、`pathlib.Path`（放行純路徑 `PurePath`/`PurePosixPath`/`PureWindowsPath`）、`subprocess` 與 `threading.Lock`/`RLock`。
-5. **E. 契約可編譯性 (`CONTRACT`)**：預設呼叫 `core.compile_contracts` 驗證最新源碼契約可編譯（`--static-only` 可略過子行程編譯）；`tests/**` 目錄僅執行語法檢核（豁免 B/C/D）；`dev build` 預設於打包前自動預跑 `dev check --static-only`（附 `--no-check` 略過）。
+`dev 2.0` 為運行於 `Core 2.0` 微內核之首個官方 Tier 0 工具鏈模組，負責模組全生命週期治理（腳手架、靜態憲法檢查、契約編譯建置、二層隔離沙盒測試、宣告式變更集、唯讀 `manifest.json` 穿隧編輯與純淨發布）。核心原則：
 
-### 2.2 `dev test 2.0`（對標 YsLib 三軸正交宣告 + 二層隔離沙盒 + 兩段平行／串行引擎）
-
-全層強制啟用 `-X utf8 -B -W error::ResourceWarning`、`sys.unraisablehook` 析構洩漏攔截、公開沙盒鍵 `YSCB_TEST_SANDBOX=1`（非 `--network` 另帶 `YSCB_OFFLINE=1`）與三層基類強制 `dev test` 派發守門（禁止裸跑繞過 Core 守門，徹底淘汰 `mark_passed()` 與 `scripts/hook.*.py`）：
-
-1. **三軸正交宣告系統（`from dev.testing import ...`）**：
-   - **軸 1（種類與 `Explicit` 軌道防火牆）**：日常預設軌道僅跑 `@logical_test` + `@contract_test`（含 Auto-Contract 2.0）；`@e2e_test`、`@stress_test`、`@perf_test`、`@manual_test` 均為 `Explicit=True` 預設排除（CLI 支援 `--e2e` / `--stress` / `--perf` / `--manual` / `--full` / `--all-scopes` / `--network`），且 `Stress` / `Performance` / `Manual` 自動鎖串行。
-   - **軸 2（環境能力聯集與門禁）**：`@requires(TestRequirement.*)` 沿 MRO 與覆寫鏈聯集；`TestRequirementGate` 對純 `Logical` 宣告重型需求（`CLEAN_ROOM`/`NETWORK`/`VENV`）判架構衝突 `FAIL`，對宿主缺能力判優雅 `SKIP`；獨佔能力（`CLEAN_ROOM`/`VENV`）或 `@non_parallelizable` 自動鎖串行且與裝飾器順序無關。
-   - **軸 3（分層超時與參數化）**：方法 `@test_timeout` > 方法 `@stress_test` > 類別 `@test_timeout` > 類別 `@stress_test` > `default_timeout_ms`（30,000ms），`@test_timeout(0)` 停用超時；`@parametrize` 於 `LogicalTestFixture.__init_subclass__` 延遲展開為 `test_<name>[<id>]` 並無損繼承外層元資料。
-2. **三層測試基類與 Auto-Contract 2.0**：
-   - `LogicalTestFixture`（無工作台沙盒、僅輕量 `temp_dir`、強型別斷言、`StressTestGuard`、`PerformanceAssert`）；
-   - `WorkspaceTestFixture`（層級 1 閉包模板 + `@build.zip` 工作台沙盒、`ISOLATED_SANDBOX` 單測複本、`client()`/`run_cli()`/`set_module_config()`/`create_mock_source_module()`/`create_mock_package()`）；
-   - `CleanRoomTestFixture`（層級 2 100% 空白目錄 E2E、`run_yscb()`）；
-   - `AutoContractTestCase`（installed `manifest.json` v2 + `tasks.index.json`/Schema JSON + `YscbClient.local` 0 `ResourceWarning` + `--help` 渲染）。
-3. **四階段兩段平行／串行引擎與輸出節流**：
-   - Stage 1 自動 `dev build` + `cache://dev/sandboxes/<run_id>/_template_<mod>/` 閉包模板 -> Stage 2 隔離 Discovery（`--list` 提早返回）-> Stage 3 Parallel Phase（僅含 `WorkspaceTestFixture`/Auto-Contract 之單元複製模板）+ Serial Phase -> Stage 4 完整日誌落檔至 `cache://dev/test-logs/<target>_latest.log`、滾動保留 3 份失敗沙盒（`--all` 全綠清空）、反零執行假綠守門與 `--perf` 0-skip 守門。
-
-### 2.3 `dev build 2.0` & `dev release 2.0`
-* `dev build`：靜態掃描並編譯 `tasks.index.json`，產出本機開發驗證包 `@build.zip`（供層級 1/2 測試與本機 Dogfooding）。
-* `dev release` / `dev bump-*`：延續四段版號、`index.json` 雙軌帳本（防版本倒退）與事後修補保護。
+1. **統一無特例哲學**：所有靜態規則預設 `FAIL`，嚴禁於引擎硬編碼任何模組名豁免；所有例外集中透過 `config://dev`（`DevConfig`）宣告。
+2. **開發期版號凍結與唯讀防誤觸**：透過 `contributes/core.json` 貢獻 `module.release://`（指向 `yscb://release`，支援專案覆寫）與 `dev/readonly` 空間（鎖定 `module.release://**` 與 `module.source://*/manifest.json`）；移除手動 `dev bump-*`，改由 `dev change add` 增量寫入獨立碎片檔，由 `dev release` 發布期確定性單次折疊；`manifest.json` 日常非版號修改走 `dev manifest` 穿隧，緊急手動解鎖復用 Core 內建 `yscb file-lock`。
+3. **零下游發布管線假設與事件解耦**：`dev release` 只專注將純淨發布包與雙軌 `index.json` 寫入 `module.release://` 並依依賴 DAG 順序發射 `DEV_MODULE_RELEASED_EVENT`；退役 `dev release-git`，`git_tree_sha` / Clean Worktree / 遠端上傳（GCS / Cloudflare R2 / Git 分支）全數留給下游事件訂閱者（如未來 `git-support`）。
+4. **純契約公開 SDK（`yscb.dev.sdk`）**：`core_v2/source/dev/sdk.py` 為全數公開 DTO、強型別組態、`TaskRef` 與 `DEV_MODULE_RELEASED_EVENT` 之唯一真理來源（SSOT），僅依賴標準庫與 `core.surface.sdk`，由 `dev/models.py` 反向重匯出。
 
 ---
 
-## 3. 分期推進策略 (Phased Delivery)
+## 2. 擴充貢獻與強型別組態契約
 
-* **Phase 1（僅依賴 Wave 1.1 內核）**：待以下未決細節討論完成後，可先抽離 `dev.checker` 雛型與輕量 `dev.testing` 雛型進行概念驗證。
-* **Phase 2（待 Wave 1.2 補齊 `metadata`、`packaging`、`surface.cli` 與 `core_v2/yscb.py` 後）**：正式接軌 `dev build`（`tasks.index.json`）、層級 1 `@build` 自動部署、層級 2 CI 獨立沙盒與 `dev create / release`。
+### 2.1 `contributes/core.json`
+- **`uri_schemes.module.release`**：宣告 `target_uri = "yscb://release"`（由 Core 物化為獨立可寫目錄掛載，`dev` 為原生 `provider_module`）。
+- **`spaces.readonly`**：宣告 `entries = ["module.release://", "module.source://"]`、`include = ["module.release://**", "module.source://*/manifest.json"]`，依 Core R1-b 唯讀授權機制（源自 `AccessPolicy.extra_writable_schemes`）保護所有模組 `manifest.json` 與已發布產物；`dev` 身為宣告端透過 `ScopedVfs.*_through_readonly()` 原生穿隧寫入並自動重鎖。
+
+### 2.2 `DevConfig`（`config://dev`）
+- `check: CheckConfig`：`rule_overrides: Mapping[str, Mapping[str, tuple[str, ...]]]`（區段級 POSIX glob 檔案豁免，含 `dev/testing/*.py` 預設例外；`core` 微內核豁免於母倉 `config://dev` 宣告）與 `rule_severities: Mapping[str, str]`（`FAIL` / `WARN` / `OFF`）。
+- `test: TestConfig`：`max_kept_sandboxes = 3`、`default_timeout_sec = 300.0`、`default_jobs = 0`。
+- `release: ReleaseConfig`：`retention: ReleaseRetentionConfig(max_revisions_per_triplet = None, max_triplets = None)`（預設兩軸皆 `None`，全版本保留不刪檔；啟用時依二維度滑動視窗將超窗舊版轉 `pruned` 並刪除實體 `.zip`）。
 
 ---
 
-## 4. 待深入討論與延後定案項目 (Open Design Questions)
+## 3. 五大核心能力與 CLI 指令矩陣
 
-以下項目刻意保持開放，**尚未凍結定案**，將於後續設計討論與 CI 格式規劃時逐一拍板：
+| 指令群組 | CLI 指令 | `TaskId` / `SDK Ref` | 安全分級 | 核心職責與不變量 |
+| :--- | :--- | :--- | :---: | :--- |
+| **腳手架** | `dev create <name> [--desc]` | `dev.create` (`DEV_CREATE_REF`) | `CONDITIONAL` | 於 `module.source://<name>/` 建立標準 2.0 骨架（`manifest.json` 經唯讀穿隧寫入） |
+| **靜態守門** | `dev check [name] [-a] [--static-only] [--strict]` | `dev.check` (`DEV_CHECK_REF`) | `SAFE` | 34 條 A~E 通用無特例規則（Manifest v2、跨模組 SDK 匯入、品質／0 `SyntaxWarning`、宿主隔離、契約編譯） |
+| **契約建置** | `dev build [name] [-a] [--no-clean] [--no-check]` | `dev.build` (`DEV_BUILD_REF`) | `CONDITIONAL` | 預跑靜態檢查 + 編譯三契約，輸出確定性 `<ver>.build.zip`（`create_system=3`、保留 `tests/`、排除 `.changes/` 與 `.yscbignore`） |
+| **沙盒測試** | `dev test [name] [-a] [--e2e\|--stress\|--perf\|--manual\|--full\|--all-scopes] [--network] [-k] [--list]` | `dev.test` (`DEV_TEST_REF`) | `SAFE` | YsLib 三軸正交宣告、三層測試基類（`LogicalTestFixture` / `WorkspaceTestFixture` / `CleanRoomTestFixture`）、Auto-Contract 2.0、兩段平行／串行引擎（依賴模組複製略過 `tests/`）、強制 `-W error::ResourceWarning` |
+| **變更集** | `dev change add <mod> --{major\|minor\|patch\|revision} -m "..." [--urgency]` | `dev.change.add` (`DEV_CHANGE_ADD_REF`) | `CONDITIONAL` | 寫入 `<mod>/.changes/<ts>_<rand6>.json`（四升版旗標互斥必選一，零合併衝突） |
+| **變更集** | `dev change list [mod]` | `dev.change.list` (`DEV_CHANGE_LIST_REF`) | `SAFE` | 檢視待消費變更碎片並預覽折疊後目標版號 |
+| **變更集** | `dev change clear <mod>` | `dev.change.clear` (`DEV_CHANGE_CLEAR_REF`) | `GATED` | 清空指定模組未發布之 `.changes/` 碎片 |
+| **清單管理** | `dev manifest show <mod>` | `dev.manifest.show` (`DEV_MANIFEST_SHOW_REF`) | `SAFE` | 唯讀檢視 `manifest.json` 欄位 |
+| **清單管理** | `dev manifest set <mod> [--description\|--entry\|--venv-group\|--clear-venv-group\|--eager-warmup]` | `dev.manifest.set` (`DEV_MANIFEST_SET_REF`) | `CONDITIONAL` | 穿隧更新非版號欄位並自動重鎖（設計上無 `version` 參數，禁止繞過變更集改版號） |
+| **清單管理** | `dev manifest dep <mod> <dep> [constraint] [--optional] [--hint "..."] [--remove]` | `dev.manifest.dep` (`DEV_MANIFEST_DEP_REF`) | `CONDITIONAL` | 穿隧增改刪 `dependencies` / `optional`（`optional` 依 Core v2 規範寫入 `{"version", "hint"}` 並嚴驗 `ModuleId` 與 `VersionConstraint`） |
+| **清單管理** | `dev manifest pip <mod> <pkg> [constraint] [--remove]` | `dev.manifest.pip` (`DEV_MANIFEST_PIP_REF`) | `CONDITIONAL` | 穿隧增改刪 `pip_dependencies`（嚴驗 PEP 503/440） |
+| **發布預檢** | `dev release-check [mod] [-a] [--with-tests] [--all-scopes]` | `dev.release_check` (`DEV_RELEASE_CHECK_REF`) | `SAFE` | 預設純靜態快檢（Gate 1 靜態合規、Gate 2 合法 `.changes/`、Gate 3 版號不可重複且嚴格單調大於全歷史含 `pruned`）；`--with-tests` 選配觸發測試 |
+| **純淨發布** | `dev release [mod] [-a] [--dry-run] [--with-tests] [--all-scopes] [--sync-launcher]` | `dev.release` (`DEV_RELEASE_REF`) | `GATED` | 依 DAG 拓撲序：預檢 → 單次折疊升版 → 穿隧寫 `manifest.json` → 編譯打包純淨 `<ver>.zip`（排除 `tests/` 與 `.changes/`、≤ 20 MiB）→ 穿隧寫 `index.json`（套用選配 `retention`）→ 清空 `.changes/` → 選配同步 `yscb.host://yscb.py -> module.release://yscb.py` → 發射 `DEV_MODULE_RELEASED_EVENT`；失敗原子回滾 |
+| **帳本修補** | `dev index-patch <mod> --ver <v> [--status] [--yanked\|--no-yanked] [--urgency] [--summary] [--dep mod=c]` | `dev.index_patch` (`DEV_INDEX_PATCH_REF`) | `GATED` | 穿隧修補 `module.release://<mod>/index.json` 並同步維護 `versions` 活躍清單 |
 
-1. **層級 1 `unittest` 開發體驗細部設計**：
-   - 共用沙盒之具體生命週期、唯讀防護邊界與 `@build` 增量更新策略。
-   - `dev.testing` 擬內建之標準庫 helper 集合（如參數化裝飾器、`dataclass` diff 斷言、`YscbClient.local` 測試基類 API 與 Auto-Contract 2.0 清單）。
-2. **層級 2 獨立部署測試與 CI 宣告格式（延後至設計 CI 格式時一併拍板）**：
-   - 下游建置指令與測試指令的宣告檔格式（檔名、Schema、變數佔位符與跨平台 `argv` 規範）。
-   - Tier 1 重型依賴模組（如 `ast` / `knowledge-db`）在乾淨沙盒內的本地 wheel/env 快取透傳與 `--cold-network` 切換策略。
-3. **既有 `core_v2/tests/` 整合時機**：
-   - `test_gate0.py` 規則抽入 `dev.checker` 的切分方式，以及既有分域測試套件（`foundation_fs` / `surface_sdk` / `runtime_daemon` / `rc_e2e`）與 `dev test core` 的接軌邊界。
+---
 
+## 4. 公開 SDK 門面 (`yscb.dev.sdk`) 與領域事件契約
 
-## Frozen Pre-M05 Contract Notes
+- **純契約單一真理**：`core_v2/source/dev/sdk.py` 僅允許匯入 Python 標準庫與 `core.surface.sdk`，嚴禁相對匯入與內部 `core.*`／`dev.*` 實作依賴。
+- **公開 `TaskRef`（14 支）**：`DEV_CREATE_REF`、`DEV_CHECK_REF`、`DEV_BUILD_REF`、`DEV_TEST_REF`、`DEV_CHANGE_ADD_REF`、`DEV_CHANGE_LIST_REF`、`DEV_CHANGE_CLEAR_REF`、`DEV_MANIFEST_SHOW_REF`、`DEV_MANIFEST_SET_REF`、`DEV_MANIFEST_DEP_REF`、`DEV_MANIFEST_PIP_REF`、`DEV_RELEASE_CHECK_REF`、`DEV_RELEASE_REF`、`DEV_INDEX_PATCH_REF`。
+- **公開強型別事件（1 支）**：
+  - `DEV_MODULE_RELEASED_EVENT = define_event("dev.module_released", ModuleReleasedEventPayload, ordered=True, ...)`
+  - `ModuleReleasedEventPayload` 欄位：`module_id`、`old_version`、`new_version`、`zip_uri`、`index_uri`、`sha256`、`urgency`、`summary`、`pruned_versions`。
+  - 下游模組（如未來 `git-support` 或雲端同步插件）於 `manifest.json` 宣告依賴 `dev` 後，透過 `@on_event(DEV_MODULE_RELEASED_EVENT)` 訂閱即可無耦合接手後續版控／上傳管線。
 
-- **Status Alignment**: Stage 1 (`sub_01`), Stage 2 (`sub_02_dev_check_v2`), Stage 3 (`sub_03_dev_test_v2_engine_and_fixtures`), & Stage 4 (`sub_04_dev_self_tests_onboarding`) landed: `core_v2/source/dev/` (`2.0.0.0`, Tier 0, pure SDK facade) exposes pure-contract `sdk.py` (`yscb.dev.sdk` with `DEV_{CREATE,CHECK,BUILD,TEST}_REF` and public DTOs), `dev create`, `dev check` (34 universal zero-special-case A~E rules including file placement and test base class governance), `dev build`, `dev test` + `dev.testing` (with read-only worker `sys.meta_path` SDK shim), and full self-hosted `core_v2/source/dev/tests/` (retiring transitional `core_v2/tests/test_dev_{build_create,check}.py`). Next: `sub_05` (`core` test migration & retiring `core_v2/tests/`) and `sub_06` (`dev release` & Active Living Spec promotion).
-- **`contributes/dev.json` Test/Check Extension Namespace**: `manifest.json` strictly enforces its closed 12-key top-level schema (`CONFIG_INVALID` on unknown keys); downstream test/check metadata for `core.dev` is contributed via `contributes/dev.json` (and project overrides in `config/dev/contribute.json`) once M05 activates `core.dev`.
-- **`TaskRef` Callback Boundary**: Cross-task callbacks in `core.dev` must pass serializable `TaskRef` (`ModuleId` + task name) identifiers rather than live Python callables so Tier-1 isolated worker boundaries remain strictly serializable.
+---
+
+## 5. 變更集、發布封裝與 `index.json` 契約
+
+1. **開發期變更碎片（`module.source://<mod>/.changes/<YYYYMMDDTHHMMSSZ>_<rand6>.json`）**：
+   - 必填欄位：`bump`（`major | minor | patch | revision`）、`urgency`（`critical | recommended | optional`）、`summary`（非空單行字串）、`created_at`（UTC ISO-8601）。
+   - 折疊規則：多筆碎片同次發布僅觸發**單次升版**——取最高 `bump`（`major > minor > patch > revision`）、最高 `urgency`（`critical > recommended > optional`），摘要依檔名序保序去重以 `"; "` 串接。
+2. **確定性封裝差異（`builder.package_module_zip_bytes`）**：
+   - `@build.zip`（`for_release=False`）：編譯三契約（`tasks.index.json`、`config.schema.json`、`contributes/_schema.json`）、`ZipInfo.create_system = 3`、保留 `tests/`、排除 `.changes/` 與 `.yscbignore`。
+   - 正式 `<ver>.zip`（`for_release=True`）：同上確定性封裝，額外強制排除 `tests/` 並檢核封包 ≤ `20 MiB`（`MAX_RELEASE_PACKAGE_BYTES`）。
+3. **雙軌帳本（`module.release://<mod>/index.json`）與交易回滾**：
+   - 頂層欄位完全對齊 Core 2.0 `ins_parse_remote_index`：`module_id`、`description`、`versions`（所有 `status == "active"` 升冪清單）、`releases`（以規範 `SemVer4` 為鍵，含 `version / sha256 / status / dependencies / urgency / summary / yanked`）。
+   - 失敗回滾不變量：`dev release` 若於穿隧升版、編譯打包或寫入 `index.json` 任一環節失敗，於 `finally` 刪除已寫入之半成品 `.zip` 並原子還原 `manifest.json` 原文，同時保留 `.changes/*.json` 零遺失。
+
+---
+
+## 6. 必測驗收門檻 (Verification Gate)
+
+1. **靜態與 SDK 契約**：`dev check dev` 0 `FAIL`；`yscb.dev.sdk` 零內部匯入且與 `dev.models` 類別身分 100% 同一。
+2. **唯讀防誤觸與穿隧**：`dev/contributes/core.json` 動態掛載 `module.release:// -> yscb://release` 與 `dev/readonly`；一般模組直寫 `manifest.json` 或 `module.release://` 拋 `READONLY_VIOLATION`，而 `dev create / manifest / release / index-patch` 均成功穿隧並重上 OS 唯讀位。
+3. **變更集、發布回滾、二維視窗與事件**：驗證多筆 `.changes/` 折疊、`--dry-run` 零副作用、超限／編譯失敗時 `manifest.json` 與 `.changes/` 完整回滾、選配 `release.retention` 二維修剪、DAG 批次發布順序與 `DEV_MODULE_RELEASED_EVENT` 下游訂閱觸發。
+4. **實機 `core_v2/yscb.py` CLI 與 3+1 日誌／效能樹 Dogfooding**：以 `dev release` 產出 `core` + `dev` 本地發布倉，於乾淨目錄透過真實 `python core_v2/yscb.py init / install / dev check / dev test --list / --profile` 驗證 `.cache/logs/{daemon,daily,perf,modules}/` 3+1 JSONL 落檔與效能樹輸出。

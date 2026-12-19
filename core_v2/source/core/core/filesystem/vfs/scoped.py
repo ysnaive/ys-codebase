@@ -82,7 +82,6 @@ _EXTRA_GRANTABLE_SCHEMES: Final[frozenset[str]] = frozenset(
     {
         "module.source",
         "module.build",
-        "module.release",
         "config",
     }
 )
@@ -259,7 +258,6 @@ _YSCB_ROOT_RESERVED_FIRST_SEGS: Final[frozenset[str]] = frozenset(
         "yscb.config.json",
         "yscb.config.local.json",
         ".yscbignore",
-        "release",
     }
 )
 

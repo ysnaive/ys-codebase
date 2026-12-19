@@ -14,17 +14,47 @@ from core.surface.sdk import (
 from yscb.dev.sdk import (
     BuildModuleInput,
     BuildModuleOutput,
+    ChangeAddInput,
+    ChangeAddOutput,
+    ChangeClearInput,
+    ChangeClearOutput,
+    ChangeListInput,
+    ChangeListOutput,
     CheckModuleInput,
     CheckModuleOutput,
     CreateModuleInput,
     CreateModuleOutput,
     DevConfig,
+    IndexPatchInput,
+    IndexPatchOutput,
+    ManifestDepInput,
+    ManifestPipInput,
+    ManifestSetInput,
+    ManifestShowInput,
+    ManifestShowOutput,
+    ManifestUpdateOutput,
+    ReleaseCheckInput,
+    ReleaseCheckOutput,
+    ReleaseModuleInput,
+    ReleaseModuleOutput,
     TestModuleInput,
     TestModuleOutput,
 )
 
 from .dev.builder import build_modules
 from .dev.checker import check_modules
+from .dev.releaser import (
+    add_change,
+    check_releases,
+    clear_changes,
+    list_changes,
+    patch_release_index,
+    release_modules,
+    set_manifest,
+    show_manifest,
+    update_manifest_dep,
+    update_manifest_pip,
+)
 from .dev.scaffold import create_module_scaffold
 from .dev.tester import run_tests
 
@@ -102,10 +132,144 @@ class TestGroup(TaskGroup["DevModule"]):
         return run_tests(ctx, req)
 
 
+class ChangeGroup(TaskGroup["DevModule"]):
+    """開發期宣告式變更集（.changes/*.json）管理指令群組。"""
+
+    @task(
+        cli=("change", "add"),
+        name="dev.change.add",
+        summary="Record a pending change fragment under module.source://<mod>/.changes/",
+        usage_pros=("以獨立無衝突碎片檔登記升版幅度（--major/--minor/--patch/--revision）、緊急度與摘要，取代手動改版號",),
+        usage_cons=("四個升版旗標互斥必選其一，--summary 不可為空",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.CONDITIONAL,
+    )
+    def change_add(self, req: ChangeAddInput, ctx: TaskContext) -> ChangeAddOutput:
+        """新增開發期變更集碎片。"""
+        return add_change(ctx, req)
+
+    @task(
+        cli=("change", "list"),
+        name="dev.change.list",
+        summary="List pending changes and preview folded target version(s)",
+        usage_pros=("預覽待消費變更集與 dev release 將折疊計算之目標版號",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+    )
+    def change_list(self, req: ChangeListInput, ctx: TaskContext) -> ChangeListOutput:
+        """列出待消費變更集。"""
+        return list_changes(ctx, req)
+
+    @task(
+        cli=("change", "clear"),
+        name="dev.change.clear",
+        summary="Clear all pending change fragments for a source module",
+        usage_cons=("會刪除指定模組 .changes/ 內所有未發布變更碎片",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.GATED,
+    )
+    def change_clear(self, req: ChangeClearInput, ctx: TaskContext) -> ChangeClearOutput:
+        """清空指定模組變更集。"""
+        return clear_changes(ctx, req)
+
+
+class ManifestGroup(TaskGroup["DevModule"]):
+    """受唯讀鎖保護之 manifest.json 結構化穿隧編輯群組。"""
+
+    @task(
+        cli=("manifest", "show"),
+        name="dev.manifest.show",
+        summary="Inspect module.source://<mod>/manifest.json fields",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+    )
+    def manifest_show(self, req: ManifestShowInput, ctx: TaskContext) -> ManifestShowOutput:
+        """檢視 manifest.json。"""
+        return show_manifest(ctx, req)
+
+    @task(
+        cli=("manifest", "set"),
+        name="dev.manifest.set",
+        summary="Update non-version manifest.json fields through readonly tunnel",
+        usage_cons=("嚴禁直接修改 version；版號晉升一律走 dev change add + dev release",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.CONDITIONAL,
+    )
+    def manifest_set(self, req: ManifestSetInput, ctx: TaskContext) -> ManifestUpdateOutput:
+        """穿隧修改 manifest.json 一般欄位。"""
+        return set_manifest(ctx, req)
+
+    @task(
+        cli=("manifest", "dep"),
+        name="dev.manifest.dep",
+        summary="Add, update, or remove a module dependency in manifest.json",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.CONDITIONAL,
+    )
+    def manifest_dep(self, req: ManifestDepInput, ctx: TaskContext) -> ManifestUpdateOutput:
+        """穿隧修改 manifest.json 模組依賴。"""
+        return update_manifest_dep(ctx, req)
+
+    @task(
+        cli=("manifest", "pip"),
+        name="dev.manifest.pip",
+        summary="Add, update, or remove a pip dependency in manifest.json",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.CONDITIONAL,
+    )
+    def manifest_pip(self, req: ManifestPipInput, ctx: TaskContext) -> ManifestUpdateOutput:
+        """穿隧修改 manifest.json pip 依賴。"""
+        return update_manifest_pip(ctx, req)
+
+
+class ReleaseGroup(TaskGroup["DevModule"]):
+    """純淨發布預檢、發布至 module.release:// 與事後帳本修補群組。"""
+
+    @task(
+        cli=("release-check",),
+        name="dev.release_check",
+        summary="Run static pre-flight checks, changeset validation, and version monotonicity gates",
+        usage_pros=("預設執行靜態快檢（dev check + .changes/ + 版號單調性），選配 --with-tests 觸發測試",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+    )
+    def release_check(self, req: ReleaseCheckInput, ctx: TaskContext) -> ReleaseCheckOutput:
+        """執行發布預檢。"""
+        return check_releases(ctx, req)
+
+    @task(
+        cli=("release",),
+        name="dev.release",
+        summary="Fold changesets, package clean zip(s) to module.release://, update index.json, and emit dev.module_released",
+        usage_pros=(
+            "依依賴 DAG 順序單次折疊升版、編譯三契約打包純淨發布包（排除 tests/ 與 .changes/）並發射 DEV_MODULE_RELEASED_EVENT",
+            "預設全版本保留不刪檔（可於 config://dev 設定 release.retention 二維視窗），支援 --dry-run 與 --sync-launcher",
+        ),
+        usage_cons=("屬 [GATED] 授權指令；任一階段失敗自動原子回滾 manifest.json 並保留 .changes/",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.GATED,
+    )
+    def release(self, req: ReleaseModuleInput, ctx: TaskContext) -> ReleaseModuleOutput:
+        """執行純淨模組發布。"""
+        return release_modules(ctx, req)
+
+    @task(
+        cli=("index-patch",),
+        name="dev.index_patch",
+        summary="Patch post-release metadata (status, yanked, urgency, summary, dependencies) in module.release://<mod>/index.json",
+        usage_cons=("屬 [GATED] 授權指令；透過唯讀穿隧直接更新發布帳本並同步 versions 清單",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.GATED,
+    )
+    def index_patch(self, req: IndexPatchInput, ctx: TaskContext) -> IndexPatchOutput:
+        """穿隧修補發布帳本。"""
+        return patch_release_index(ctx, req)
+
+
 class DevModule(Module):
     """YS-Codebase 2.0 官方開發者工具鏈模組（Tier 0，純標準庫與純 SDK 邊界）。"""
 
     id = "dev"
-    description = "YS-Codebase 2.0 developer toolchain module (scaffold, static governance, contract build, and isolated test runner)"
+    description = "YS-Codebase 2.0 developer toolchain module (scaffold, static governance, contract build, isolated test runner, and release pipeline)"
     config_type = DevConfig
-    groups = (ScaffoldGroup, CheckGroup, BuildGroup, TestGroup)
+    groups = (ScaffoldGroup, CheckGroup, BuildGroup, TestGroup, ChangeGroup, ManifestGroup, ReleaseGroup)

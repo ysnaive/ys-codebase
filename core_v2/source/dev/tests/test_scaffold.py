@@ -100,7 +100,7 @@ class TestDevScaffold(WorkspaceTestFixture):
         default_pol = resolve_vfs_access_policy(store)
         self.assertEqual(
             default_pol.extra_writable_schemes.get(ModuleId("dev")),
-            frozenset({"module.source", "module.build", "module.release"}),
+            frozenset({"module.source", "module.build"}),
         )
         self.assertIn(ModuleId("dev"), default_pol.readonly_tunnel_modules)
 

@@ -234,6 +234,15 @@ def _is_valid_pip_spec(raw_spec: object) -> bool:
     return True
 
 
+MANIFEST_ALLOWED_KEYS: Final[frozenset[str]] = _MANIFEST_ALLOWED_KEYS
+OPTIONAL_ALLOWED_KEYS: Final[frozenset[str]] = _OPTIONAL_ALLOWED_KEYS
+RESERVED_NON_MODULE_IDS: Final[frozenset[str]] = _RESERVED_NON_MODULE_IDS
+VENV_GROUP_RE: Final[re.Pattern[str]] = _VENV_GROUP_RE
+has_control_chars = _has_control_chars
+normalize_pip_key = _normalize_pip_key
+is_valid_pip_spec = _is_valid_pip_spec
+
+
 def _validate_dep_id(raw_key: object, label: str, findings: list[CheckFinding]) -> Optional[str]:
     if type(raw_key) is not str or not raw_key.strip():
         findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"{label} key must be a non-empty string.", 0))

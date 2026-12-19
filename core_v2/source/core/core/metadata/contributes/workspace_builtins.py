@@ -347,6 +347,7 @@ def is_control_plane_reserved_path(
     project_root_disabled: bool = False,
     owner: Optional[str] = None,
     allow_any_module_storage: bool = False,
+    authorized_schemes: frozenset[str] = frozenset(),
 ) -> bool:
     """HostPath、邊界與 owner -> 以 casefold 比對 .git、保護樹與跨模組區（無I/O） -> 觸禁區回傳 True。"""
     if owner == "core":
@@ -408,19 +409,30 @@ def is_control_plane_reserved_path(
                 if not any(norm_rel == pfx or norm_rel.startswith(f"{pfx}/") for pfx in allowed_prefixes):
                     return True
         else:
+            top_seg = norm_segs[0]
+            if top_seg in _HOST_CONTROL_FILENAMES_CF or top_seg.startswith((".staging_", ".tmp_")) or top_seg == ".yscbignore":
+                return True
             overlaps_project = (
                 eff_proj_p is not None
                 and (yscb_p == eff_proj_p or yscb_p in eff_proj_p.parents)
                 and (p == eff_proj_p or eff_proj_p in p.parents)
             )
-            if not overlaps_project:
+            if top_seg == "source":
+                is_own_source = (
+                    owner is not None
+                    and owner not in ("", "project")
+                    and len(norm_segs) >= 2
+                    and norm_segs[1] == owner.casefold()
+                )
                 if not (
-                    allow_any_module_storage
-                    and (
-                        yscb_p == host_p
-                        or norm_segs[0] in ("source", "release")
-                    )
+                    overlaps_project
+                    or allow_any_module_storage
+                    or ("module.source" in authorized_schemes)
+                    or is_own_source
                 ):
+                    return True
+            elif yscb_p == host_p or owner is None:
+                if not (overlaps_project or allow_any_module_storage):
                     return True
     elif host_p in p.parents and not allow_any_module_storage:
         if eff_proj_p is None or not (p == eff_proj_p or eff_proj_p in p.parents):

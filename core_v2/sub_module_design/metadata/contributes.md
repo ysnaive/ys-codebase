@@ -95,7 +95,7 @@ def core_builtin_extension_points() -> tuple[ExtensionPointSpec[object], ...]:
 def discover_installed_manifests_map(yscb_root: HostPath) -> dict[ModuleId, ModuleManifest]:
     ...
 
-def extract_parsed_space_contributions(core_agg: AggregatedContributes) -> tuple[ParsedSpaceContribution, ...]:
+def extract_parsed_space_contributions(core_agg: AggregatedContributes, *, authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]]=None) -> tuple[ParsedSpaceContribution, ...]:
     ...
 
 def extract_validated_uri_schemes(host_dir: HostPath, cfg_store: ConfigStore, core_agg: AggregatedContributes) -> tuple[ValidatedUriSchemeSpec, ...]:
@@ -110,7 +110,7 @@ def hash_workspace_surface_trees(update_fn: Callable[[bytes], None], yscb_root: 
 def is_active_cross_workspace_call() -> bool:
     ...
 
-def is_control_plane_reserved_path(hp: HostPath, *, yscb_root: HostPath, host_dir: HostPath, project_root: Optional[HostPath], project_root_disabled: bool=False, owner: Optional[str]=None, allow_any_module_storage: bool=False) -> bool:
+def is_control_plane_reserved_path(hp: HostPath, *, yscb_root: HostPath, host_dir: HostPath, project_root: Optional[HostPath], project_root_disabled: bool=False, owner: Optional[str]=None, allow_any_module_storage: bool=False, authorized_schemes: frozenset[str]=frozenset()) -> bool:
     ...
 
 def is_managed_child_dispatcher(dispatcher: object) -> bool:
@@ -227,14 +227,14 @@ class ContribField:
 
 class ContributesAggregator:
 
-    def __init__(self, *, yscb_root: HostPath, manifests: Sequence[ModuleManifest], live_specs: Mapping[ModuleId, Sequence[ExtensionPointSpec[object]]]=...) -> None:
+    def __init__(self, *, yscb_root: HostPath, manifests: Sequence[ModuleManifest], live_specs: Mapping[ModuleId, Sequence[ExtensionPointSpec[object]]]=..., authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]]=None) -> None:
         ...
 
     @property
     def revision(self) -> int:
         ...
 
-    def reload(self, manifests: Optional[Sequence[ModuleManifest]]=None, live_specs: Optional[Mapping[ModuleId, Sequence[ExtensionPointSpec[object]]]]=None) -> None:
+    def reload(self, manifests: Optional[Sequence[ModuleManifest]]=None, live_specs: Optional[Mapping[ModuleId, Sequence[ExtensionPointSpec[object]]]]=None, *, authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]]=None) -> None:
         ...
 
     def get_schema_bundle(self, target_module: ModuleId) -> Optional[ContributesSchemaBundle]:

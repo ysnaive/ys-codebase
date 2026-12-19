@@ -52,6 +52,7 @@ from core.execution.runtime import (
     build_default_module_services,
     build_workspace_module_services_factory,
     resolve_active_call_tree_id,
+    resolve_vfs_access_policy,
 )
 from core.foundation import (
     CancellationToken,
@@ -1201,10 +1202,15 @@ class _LazySdkWorkspaceContext(ConfigViewPort):
     def _build_contributes_aggregator_locked(self) -> ContributesAggregator:
         """入()/鎖->建聚合器->回聚合器"""
         manifests = self._discover_filtered_manifests_locked()
+        auth_ro: dict[str, frozenset[str]] = {}
+        if self._config_store is not None:
+            acc_pol = resolve_vfs_access_policy(self._config_store)
+            auth_ro = {mid.value: schs for mid, schs in acc_pol.extra_writable_schemes.items()}
         return ContributesAggregator(
             yscb_root=self._workspace_root,
             manifests=manifests,
             live_specs=self._live_specs,
+            authorized_readonly_schemes=auth_ro,
         )
 
     def _ensure_bound_locked(self) -> Optional[ConfigStore]:

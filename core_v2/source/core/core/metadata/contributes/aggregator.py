@@ -934,7 +934,6 @@ CTB_RESERVED_BUILTIN_URI_SCHEMES: Final[frozenset[str]] = frozenset(
         "module",
         "module.source",
         "module.build",
-        "module.release",
         "module.mirror",
         "config",
         "config.local",
@@ -950,18 +949,38 @@ CTB_RESERVED_BUILTIN_URI_SCHEMES: Final[frozenset[str]] = frozenset(
 )
 _FORBIDDEN_NONCORE_TARGET_URI_SCHEMES: Final[frozenset[str]] = frozenset(
     {
-        "yscb",
         "yscb.host",
         "module",
         "module.source",
         "module.build",
-        "module.release",
         "module.mirror",
         "snapshot",
         "yscb.venv",
         "yscb.mirror",
         "yscb.snapshots",
         "temp",
+    }
+)
+_RESERVED_YSCB_TARGET_FIRST_SEGS: Final[frozenset[str]] = frozenset(
+    {
+        ".modules",
+        ".build",
+        ".mirror",
+        ".snapshots",
+        ".temp",
+        ".venv",
+        ".git",
+        ".cache",
+        "config",
+        ".config.local",
+        "storage",
+        ".storage.local",
+        "source",
+        "yscb.config.json",
+        "yscb.config.local.json",
+        "yscb.py",
+        ".gitignore",
+        ".yscbignore",
     }
 )
 _ISOLATED_MODULE_TARGET_URI_SCHEMES: Final[frozenset[str]] = frozenset(
@@ -983,7 +1002,6 @@ _FORBIDDEN_PROJECT_SPACE_ENTRY_SCHEMES: Final[frozenset[str]] = frozenset(
         "snapshot",
         "module",
         "module.build",
-        "module.release",
         "module.mirror",
         "config",
         "config.local",
@@ -1048,20 +1066,30 @@ def ctb_check_contributed_target_uri(target_uri: SemanticUri, owner: str) -> Opt
     """輸入 uri_schemes 目標 SemanticUri 與擁有者 -> 攔截控制面禁區、專案級 '@/' 與跨模組私有區越權（無鎖無 I/O） -> 合法回 None，違規回錯誤訊息。"""
     if owner == "core":
         return None
-    if target_uri.scheme in _FORBIDDEN_NONCORE_TARGET_URI_SCHEMES:
-        return f"URI scheme owner '{owner}' cannot alias protected scheme '{target_uri.scheme}://'."
-    if owner == "project":
-        if target_uri.uses_module_placeholder:
-            return f"Project URI scheme cannot use '@/' module placeholder in '{target_uri}'."
-        if target_uri.scheme in _ISOLATED_MODULE_TARGET_URI_SCHEMES:
-            return f"Project URI scheme cannot alias module-scoped scheme '{target_uri.scheme}://'."
-        return None
+    if owner == "project" and target_uri.uses_module_placeholder:
+        return f"Project URI scheme cannot use '@/' module placeholder in '{target_uri}'."
     bound = target_uri
-    if target_uri.uses_module_placeholder:
+    if owner != "project" and target_uri.uses_module_placeholder:
         try:
             bound = target_uri.bind_module(ModuleId(owner))
         except ValueError as exc:
             return str(exc)
+    if bound.scheme == "yscb":
+        if not bound.rel_path:
+            return f"URI scheme owner '{owner}' cannot alias bare 'yscb://' workspace root."
+        segs = [s.casefold() for s in bound.rel_path.split("/") if s]
+        if not segs or any(s == ".git" for s in segs):
+            return f"URI scheme owner '{owner}' cannot alias protected yscb subtree '{target_uri}'."
+        first_seg = segs[0]
+        if first_seg in _RESERVED_YSCB_TARGET_FIRST_SEGS or first_seg.startswith((".staging_", ".tmp_")):
+            return f"URI scheme owner '{owner}' cannot alias protected yscb subtree '{target_uri}'."
+        return None
+    if bound.scheme in _FORBIDDEN_NONCORE_TARGET_URI_SCHEMES:
+        return f"URI scheme owner '{owner}' cannot alias protected scheme '{bound.scheme}://'."
+    if owner == "project":
+        if bound.scheme in _ISOLATED_MODULE_TARGET_URI_SCHEMES:
+            return f"Project URI scheme cannot alias module-scoped scheme '{bound.scheme}://'."
+        return None
     if bound.scheme in _ISOLATED_MODULE_TARGET_URI_SCHEMES:
         first_seg = bound.rel_path.split("/", 1)[0] if bound.rel_path else ""
         if first_seg != owner:
@@ -1074,8 +1102,9 @@ def ctb_check_space_uri_boundary(
     owner: str,
     *,
     is_readonly_space: bool = False,
+    authorized_schemes: frozenset[str] = frozenset(),
 ) -> Optional[str]:
-    """輸入 spaces 內 SemanticUri、擁有者與唯讀旗標 -> 對齊 SpaceRegistry 攔截核心保留區、'@/' 誤用、跨模組私有區與 readonly 鎖定 module.source（無 I/O） -> 合法回 None，違規回錯誤訊息。"""
+    """輸入 spaces 內 SemanticUri、擁有者、唯讀旗標與授權 Scheme 集合 -> 對齊 SpaceRegistry 攔截核心保留區、'@/' 誤用、跨模組私有區與未授權 readonly 鎖定（無 I/O） -> 合法回 None，違規回錯誤訊息。"""
     if owner == "core":
         return None
     scheme = uri.scheme
@@ -1087,7 +1116,9 @@ def ctb_check_space_uri_boundary(
         if scheme in _FORBIDDEN_PROJECT_SPACE_ENTRY_SCHEMES or (is_readonly_space and scheme == "module.source"):
             return f"Project space override cannot reference protected or module-scoped scheme '{scheme}://'."
         return None
-    if is_readonly_space and scheme in ("module", "config", "yscb.host", "module.release"):
+    if is_readonly_space and scheme in authorized_schemes:
+        return None
+    if is_readonly_space and scheme in ("module", "config", "yscb.host"):
         return f"Module readonly space '{owner}/readonly' cannot lock '{scheme}://'."
     bound = uri
     if uri.uses_module_placeholder:
@@ -1107,8 +1138,10 @@ def ctb_check_space_uri_boundary(
 def ctb_audit_readonly_closure_nodes(
     owner: str,
     owner_nodes: Mapping[str, CtbSpaceClosureNode],
+    *,
+    authorized_schemes: frozenset[str] = frozenset(),
 ) -> Optional[str]:
-    """輸入非 core 擁有者與其空間節點映射 -> 遞迴審計 readonly 之正向 compose 與 presets 閉包是否含環、越界擁有者或唯讀禁鎖 URI（無 I/O） -> 合法回 None，違規回原因字串。"""
+    """輸入非 core 擁有者、空間節點映射與授權 Scheme -> 遞迴審計 readonly 之正向 compose 與 presets 閉包是否含環、越界擁有者或唯讀禁鎖 URI（無 I/O） -> 合法回 None，違規回原因字串。"""
     if owner == "core" or "readonly" not in owner_nodes:
         return None
     visited: set[str] = set()
@@ -1122,7 +1155,9 @@ def ctb_audit_readonly_closure_nodes(
         if node is None:
             return f"Readonly space '{owner}/readonly' references undefined space '{owner}/{sp_short}'."
         for ent_u in node.entries:
-            err_u = ctb_check_space_uri_boundary(ent_u, owner, is_readonly_space=True)
+            err_u = ctb_check_space_uri_boundary(
+                ent_u, owner, is_readonly_space=True, authorized_schemes=authorized_schemes
+            )
             if err_u is not None:
                 return err_u
         for raw_rule in (*node.include, *node.exclude):
@@ -1131,7 +1166,9 @@ def ctb_audit_readonly_closure_nodes(
             except ValueError as exc:
                 return f"Invalid embedded URI in '{owner}/{sp_short}': {exc}"
             if emb_u is not None:
-                err_ru = ctb_check_space_uri_boundary(emb_u, owner, is_readonly_space=True)
+                err_ru = ctb_check_space_uri_boundary(
+                    emb_u, owner, is_readonly_space=True, authorized_schemes=authorized_schemes
+                )
                 if err_ru is not None:
                     return err_ru
         next_stack = (*path_stack, sp_short)
@@ -1222,6 +1259,7 @@ def _ctb_validate_owner_space_spec_entry(
     severity: ValidationSeverity,
     source_label: str,
     issues: list[ValidationIssue],
+    authorized_schemes: frozenset[str] = frozenset(),
 ) -> bool:
     """輸入單一 space 鍵值、指標、擁有者與 forbid_readonly -> 驗 SpaceId 歸屬、entries 與含萬用字元之 include/exclude 內嵌 URI 邊界（無 I/O） -> 合法回 True，違規記診斷回 False。"""
     if not isinstance(sp_val, Mapping):
@@ -1269,7 +1307,12 @@ def _ctb_validate_owner_space_spec_entry(
                 except ValueError as exc:
                     u_err: Optional[str] = f"Invalid SemanticUri {ent_item!r}: {exc}"
                 else:
-                    u_err = ctb_check_space_uri_boundary(parsed_u, owner, is_readonly_space=is_ro)
+                    u_err = ctb_check_space_uri_boundary(
+                        parsed_u,
+                        owner,
+                        is_readonly_space=is_ro,
+                        authorized_schemes=authorized_schemes if is_ro else frozenset(),
+                    )
                 if u_err is not None:
                     issues.append(
                         ValidationIssue(
@@ -1291,7 +1334,12 @@ def _ctb_validate_owner_space_spec_entry(
                         r_err: Optional[str] = f"Invalid embedded URI in rule {r_item!r}: {exc}"
                     else:
                         r_err = (
-                            ctb_check_space_uri_boundary(emb_u, owner, is_readonly_space=is_ro)
+                            ctb_check_space_uri_boundary(
+                                emb_u,
+                                owner,
+                                is_readonly_space=is_ro,
+                                authorized_schemes=authorized_schemes if is_ro else frozenset(),
+                            )
                             if emb_u is not None
                             else None
                         )
@@ -1321,6 +1369,7 @@ def _ctb_validate_core_builtin_extras(
     donor_bucket_overrides: Optional[Mapping[str, Mapping[str, MutableJsonObject]]] = None,
     is_project_override: bool = False,
     donor_root_override: Optional[HostPath] = None,
+    authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
 ) -> tuple[Mapping[str, JsonValue], Mapping[str, Mapping[str, MutableJsonObject]]]:
     """輸入目標與 donor、初驗擴充點與桶覆寫及根路徑 -> 對 core 校驗 uri_schemes、讀檔驗 locales 及攔截越權 spaces -> 回傳過濾後雙映射並記診斷。"""
     clean_bucket_ov: dict[str, dict[str, MutableJsonObject]] = (
@@ -1494,6 +1543,11 @@ def _ctb_validate_core_builtin_extras(
             mod_closure_nodes: dict[str, CtbSpaceClosureNode] = {}
             mod_ro_key: Optional[str] = None
             dropped_mod_sp = False
+            donor_auth_schemes = (
+                authorized_readonly_schemes.get(donor_module.value, frozenset())
+                if authorized_readonly_schemes is not None
+                else frozenset()
+            )
             for sp_k, sp_v in mod_spaces_raw.items():
                 if type(sp_k) is not str:
                     continue
@@ -1506,6 +1560,7 @@ def _ctb_validate_core_builtin_extras(
                     severity=severity,
                     source_label=source_label,
                     issues=issues,
+                    authorized_schemes=donor_auth_schemes,
                 ):
                     kept_mod_sp[sp_k] = sp_v
                     if isinstance(sp_v, Mapping):
@@ -1518,7 +1573,11 @@ def _ctb_validate_core_builtin_extras(
                 else:
                     dropped_mod_sp = True
             if mod_ro_key is not None:
-                ro_mod_err = ctb_audit_readonly_closure_nodes(donor_module.value, mod_closure_nodes)
+                ro_mod_err = ctb_audit_readonly_closure_nodes(
+                    donor_module.value,
+                    mod_closure_nodes,
+                    authorized_schemes=donor_auth_schemes,
+                )
                 if ro_mod_err is not None:
                     issues.append(
                         ValidationIssue(
@@ -2022,6 +2081,7 @@ class ContributesAggregator:
         yscb_root: HostPath,
         manifests: Sequence[ModuleManifest],
         live_specs: Mapping[ModuleId, Sequence[ExtensionPointSpec[object]]] = _EMPTY_LIVE_SPECS,
+        authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
     ) -> None:
         """輸入 yscb_root、manifests 與可選 live_specs -> 驗根路徑、建 RLock、拓撲排序並預編譯契約（零 I/O） -> 無回傳；型別錯、ID 重複或規格非法拋錯。"""
         if not isinstance(yscb_root, HostPath):
@@ -2030,6 +2090,11 @@ class ContributesAggregator:
         self._yscb_root: HostPath = yscb_root
         self._topo_manifests: tuple[ModuleManifest, ...] = _ctb_sort_manifests_topologically(manifests)
         self._live_bundles: dict[ModuleId, ContributesSchemaBundle] = _ctb_compile_live_specs_map(live_specs)
+        self._authorized_readonly_schemes: dict[str, frozenset[str]] = (
+            {str(k): frozenset(v) for k, v in authorized_readonly_schemes.items()}
+            if authorized_readonly_schemes is not None
+            else {}
+        )
         self._disk_bundles: dict[ModuleId, tuple[Optional[tuple[int, int, int]], Optional[ContributesSchemaBundle]]] = {}
         self._pipeline_cache: dict[
             tuple[ModuleId, bool],
@@ -2047,16 +2112,25 @@ class ContributesAggregator:
         self,
         manifests: Optional[Sequence[ModuleManifest]] = None,
         live_specs: Optional[Mapping[ModuleId, Sequence[ExtensionPointSpec[object]]]] = None,
+        *,
+        authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
     ) -> None:
         """輸入可選新 manifests 與 live_specs -> 鎖外完成排序與編譯後，持 self._lock 遞增世代、換設定並清快取（零 I/O） -> 無回傳；驗證失敗於改狀態前拋錯。"""
         new_topo = _ctb_sort_manifests_topologically(manifests) if manifests is not None else None
         new_live = _ctb_compile_live_specs_map(live_specs) if live_specs is not None else None
+        new_auth = (
+            {str(k): frozenset(v) for k, v in authorized_readonly_schemes.items()}
+            if authorized_readonly_schemes is not None
+            else None
+        )
         with self._lock:
             self._reload_gen += 1
             if new_topo is not None:
                 self._topo_manifests = new_topo
             if new_live is not None:
                 self._live_bundles = new_live
+            if new_auth is not None:
+                self._authorized_readonly_schemes = new_auth
             self._disk_bundles.clear()
             self._pipeline_cache.clear()
 
@@ -2174,6 +2248,7 @@ class ContributesAggregator:
         prov: CtbProvenanceTracker,
         unique_owners: dict[str, dict[str, str]],
         issues: list[ValidationIssue],
+        authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
     ) -> None:
         """輸入根路徑、目標模組與拓撲清單 -> 鎖外依序讀取、驗證與合併第一階模組貢獻（含唯讀 I/O） -> 原地更新 raw_merged、prov 與 issues。"""
         for donor_manifest in topo_donors:
@@ -2214,6 +2289,7 @@ class ContributesAggregator:
                 sanitized_points=val_res.sanitized_points,
                 strict=strict,
                 issues=issues,
+                authorized_readonly_schemes=authorized_readonly_schemes,
             )
             _ctb_apply_validated_donor_points(
                 raw_merged=raw_merged,
@@ -2316,6 +2392,7 @@ class ContributesAggregator:
             topo_donors = self._topo_manifests
             yscb_root = self._yscb_root
             observed_gen = self._reload_gen
+            auth_ro_schemes = dict(self._authorized_readonly_schemes)
             cache_entry = self._pipeline_cache.get((target_module, strict))
 
         pre_sig = self._compute_target_stat_sig(yscb_root, target_module, topo_donors)
@@ -2327,6 +2404,7 @@ class ContributesAggregator:
                 observed_gen = self._reload_gen
                 topo_donors = self._topo_manifests
                 yscb_root = self._yscb_root
+                auth_ro_schemes = dict(self._authorized_readonly_schemes)
                 pre_sig = None
             if target_module not in self._live_bundles:
                 self._disk_bundles.pop(target_module, None)
@@ -2377,6 +2455,7 @@ class ContributesAggregator:
             prov=prov,
             unique_owners=unique_owners,
             issues=issues,
+            authorized_readonly_schemes=auth_ro_schemes,
         )
 
         proj_label = f"project:config/{target_module.value}/contribute.json"
@@ -2519,6 +2598,7 @@ class ContributesAggregator:
         with self._lock:
             topo_donors = self._topo_manifests
             yscb_root = self._yscb_root
+            val_auth_ro = dict(self._authorized_readonly_schemes)
         proj_base_merged: Optional[JsonObject] = None
         if is_proj:
             tier1_merged: MutableJsonObject = {}
@@ -2533,6 +2613,7 @@ class ContributesAggregator:
                 prov=CtbProvenanceTracker(),
                 unique_owners={},
                 issues=[],
+                authorized_readonly_schemes=val_auth_ro,
             )
             proj_base_merged = tier1_merged
             installed_ids_for_proj = frozenset(m.id.value for m in topo_donors)
@@ -2597,5 +2678,6 @@ class ContributesAggregator:
             donor_bucket_overrides=res.donor_bucket_overrides,
             is_project_override=is_proj,
             donor_root_override=donor_root_ov,
+            authorized_readonly_schemes=val_auth_ro,
         )
         return ValidationReport(target_module=target_module, issues=tuple(all_issues))

@@ -1223,7 +1223,8 @@ def _build_spec_eval_ns(kernel_mods: Sequence[object]) -> dict[str, object]:
     return merged
 
 
-_DRAFT_SPECS: Final[frozenset[str]] = frozenset({
+_DRAFT_SPECS: Final[frozenset[str]] = frozenset()
+_NON_CORE_ACTIVE_SPECS: Final[frozenset[str]] = frozenset({
     "dev/dev.md",
 })
 
@@ -1284,12 +1285,17 @@ def _verify_execution_living_specs_parity() -> None:
     actual_all_specs = {p.relative_to(design_root).as_posix() for p in design_root.rglob("*.md")}
     expected_all_specs = {rel_p for rel_p, _ in pairs}
     check(
-        actual_all_specs == expected_all_specs | _DRAFT_SPECS,
-        lambda: f"Orphan or missing living spec files: diff={sorted(actual_all_specs ^ (expected_all_specs | _DRAFT_SPECS))}",
+        actual_all_specs == expected_all_specs | _DRAFT_SPECS | _NON_CORE_ACTIVE_SPECS,
+        lambda: f"Orphan or missing living spec files: diff={sorted(actual_all_specs ^ (expected_all_specs | _DRAFT_SPECS | _NON_CORE_ACTIVE_SPECS))}",
     )
     for draft_rel in _DRAFT_SPECS:
         draft_txt = (design_root / draft_rel).read_text(encoding="utf-8")
         check("Draft" in draft_txt, lambda: f"Draft spec {draft_rel} missing 'Draft' status marker")
+    for active_rel in _NON_CORE_ACTIVE_SPECS:
+        active_txt = (design_root / active_rel).read_text(encoding="utf-8")
+        check("Active Living Spec" in active_txt, lambda: f"Active spec {active_rel} missing 'Active Living Spec' marker")
+        fence_err = _find_spec_fence_violation(active_txt, active_rel)
+        check(fence_err is None, lambda err=fence_err: str(err))
     facade_all_by_mod = {
         str(dict(inspect.getmembers_static(m)).get("__name__", "")): frozenset(
             dict(inspect.getmembers_static(m)).get("__all__", ())

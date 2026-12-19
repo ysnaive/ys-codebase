@@ -128,7 +128,6 @@ def _verify_vfs_scheme_matrix_and_mount_guards(suite_root: Path) -> None:
         "module",
         "module.source",
         "module.build",
-        "module.release",
         "module.mirror",
         "config",
         "config.local",
@@ -169,7 +168,6 @@ def _verify_vfs_scheme_matrix_and_mount_guards(suite_root: Path) -> None:
         "module": ro_untracked,
         "module.source": rw_tracked,
         "module.build": rw_ephemeral,
-        "module.release": rw_tracked,
         "module.mirror": ro_untracked,
         "config": rw_tracked,
         "config.local": rw_local_persist,
@@ -196,7 +194,7 @@ def _verify_vfs_scheme_matrix_and_mount_guards(suite_root: Path) -> None:
     check(caught_undef, "Expected project:// resolution to raise URI_UNDEFINED when unconfigured")
 
     health_entries = mt_undef.check_health()
-    check(len(health_entries) == 15 and all(isinstance(h, MountHealthEntry) for h in health_entries))
+    check(len(health_entries) == 14 and all(isinstance(h, MountHealthEntry) for h in health_entries))
     proj_health = next(h for h in health_entries if h.scheme == "project")
     check(not proj_health.healthy, "Undefined project:// must report unhealthy in check_health()")
 
@@ -244,7 +242,7 @@ def _verify_vfs_containment_readonly_echo_and_memory(suite_root: Path) -> None:
     )
     access_pol = AccessPolicy(
         extra_writable_schemes={
-            ModuleId("dev"): frozenset({"module.source", "module.build", "module.release"}),
+            ModuleId("dev"): frozenset({"module.source", "module.build"}),
             ModuleId("agents-workflow"): frozenset({"workflow.plans"}),
         },
         readonly_tunnel_modules=frozenset({ModuleId("agents-workflow")}),
@@ -2447,7 +2445,7 @@ def _verify_owner_readonly_tunnel_and_symlink_import(base_root: Path) -> None:
     fx = _provision_vfs_hub(
         fx_root,
         access_policy=AccessPolicy(
-            extra_writable_schemes={ModuleId("dev"): frozenset({"module.source", "module.build", "module.release"})},
+            extra_writable_schemes={ModuleId("dev"): frozenset({"module.source", "module.build"})},
             readonly_tunnel_modules=frozenset({ModuleId("dev")}),
         ),
     )
@@ -3797,6 +3795,113 @@ def _verify_non_utf8_readonly_owner_tunnel_and_iter_pattern(base_root: Path) -> 
             f"iter_files(pattern='*.PY') must be case-sensitive and not match .py files: {upper_case_rels}",
         )
 
+
+def _verify_r1b_authorized_readonly_and_contributed_yscb_subpath(fx_root: Path) -> None:
+    from core.metadata.contributes.aggregator import ctb_check_contributed_target_uri
+
+    check(
+        ctb_check_contributed_target_uri(SemanticUri.parse("yscb://release"), "dev") is None,
+        "yscb://release must be permitted",
+    )
+    check(
+        ctb_check_contributed_target_uri(SemanticUri.parse("yscb://custom_bucket/nested"), "dev") is None,
+        "non-reserved yscb://<subdir> must be permitted",
+    )
+    for forbidden_uri in (
+        "yscb://",
+        "yscb://.modules",
+        "yscb://.config.local",
+        "yscb://.storage.local",
+        "yscb://.venv",
+        "yscb://.cache",
+        "yscb://.snapshots",
+        "yscb://.mirror",
+        "yscb://.build",
+        "yscb://config",
+        "yscb://storage",
+        "yscb://source",
+        "yscb://yscb.config.json",
+        "yscb://.yscbignore",
+        "yscb://custom/.git",
+        "yscb://custom/sub/.git/config",
+    ):
+        check(
+            ctb_check_contributed_target_uri(SemanticUri.parse(forbidden_uri), "dev") is not None,
+            f"Reserved or root URI must remain forbidden: {forbidden_uri}",
+        )
+    check(
+        ctb_check_contributed_target_uri(SemanticUri.parse("yscb://@/foo"), "project") is not None,
+        "Project URI scheme must not allow yscb://@/ placeholder",
+    )
+    check(
+        ctb_check_contributed_target_uri(SemanticUri.parse("yscb://@/sub"), "source") is not None,
+        "Module whose ID matches a reserved yscb top segment must be blocked after binding @/",
+    )
+
+    ws_dir = fx_root / "r1b_ws"
+    rel_dir = ws_dir / "host" / ".yscb" / "release"
+    rel_dir.mkdir(parents=True, exist_ok=True)
+    rel_rule = MountRule(
+        scheme="module.release",
+        target_path=HostPath(rel_dir),
+        capabilities=(
+            VfsCapabilities.READABLE
+            | VfsCapabilities.WRITABLE
+            | VfsCapabilities.PERSISTENT
+            | VfsCapabilities.ENUMERABLE
+            | VfsCapabilities.PHYSICAL_PATH
+        ),
+        provider_module=ModuleId("dev"),
+    )
+    fx = _provision_vfs_hub(
+        ws_dir,
+        extra_rules=(rel_rule,),
+        access_policy=AccessPolicy(
+            extra_writable_schemes={ModuleId("dev"): frozenset({"module.source", "module.build"})}
+        ),
+    )
+    kvfs = fx.hub.for_kernel()
+    demo_mf = fx.yscb_root.path / "source" / "demo" / "manifest.json"
+    core_mf = fx.yscb_root.path / "source" / "core" / "manifest.json"
+    rel_idx = rel_dir / "demo" / "index.json"
+    for p in (demo_mf, core_mf, rel_idx):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("{}\n", encoding="utf-8")
+
+    dev_ro_spec = SpaceSpec(
+        space_id=SpaceId("dev", "readonly"),
+        entries=(SemanticUri.parse("module.source://"), SemanticUri.parse("module.release://")),
+        include=("module.source://*/manifest.json", "module.release://**"),
+    )
+    rogue_ro_spec = SpaceSpec(
+        space_id=SpaceId("rogue", "readonly"),
+        entries=(SemanticUri.parse("module.source://"),),
+        include=("module.source://*/manifest.json",),
+    )
+    auth_map = {"dev": frozenset({"module.source", "module.build"})}
+    matcher = SpaceRegistry.build_stateless_readonly_matcher(
+        kvfs,
+        static_specs=(dev_ro_spec, rogue_ro_spec),
+        authorized_readonly_schemes=auth_map,
+    )
+    owner_matcher = SpaceRegistry.build_stateless_readonly_owner_matcher(
+        kvfs,
+        static_specs=(dev_ro_spec, rogue_ro_spec),
+        authorized_readonly_schemes=auth_map,
+    )
+    check(matcher(HostPath(demo_mf)), "Authorized dev/readonly must protect module.source://demo/manifest.json")
+    check(matcher(HostPath(core_mf)), "Authorized dev/readonly must protect module.source://core/manifest.json")
+    check(matcher(HostPath(rel_idx)), "Authorized dev/readonly must protect module.release://demo/index.json")
+    check(owner_matcher(HostPath(demo_mf), "dev"), "Authorized dev must own tunnel over demo/manifest.json")
+    check(not owner_matcher(HostPath(demo_mf), "rogue"), "Unauthorized rogue must not own tunnel over demo/manifest.json")
+
+    rogue_only_matcher = SpaceRegistry.build_stateless_readonly_matcher(
+        kvfs,
+        static_specs=(rogue_ro_spec,),
+        authorized_readonly_schemes={},
+    )
+    check(not rogue_only_matcher(HostPath(demo_mf)), "Unauthorized rogue/readonly must not lock module.source://")
+
 from dev.testing import LogicalTestFixture
 
 
@@ -3850,3 +3955,6 @@ class TestVfsStorageSpace(LogicalTestFixture):
 
     def test_non_utf8_readonly_owner_tunnel_and_iter_pattern(self) -> None:
         _verify_non_utf8_readonly_owner_tunnel_and_iter_pattern(self.temp_dir)
+
+    def test_r1b_authorized_readonly_and_contributed_yscb_subpath(self) -> None:
+        _verify_r1b_authorized_readonly_and_contributed_yscb_subpath(self.temp_dir)

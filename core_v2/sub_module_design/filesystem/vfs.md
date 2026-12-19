@@ -8,7 +8,7 @@
 > **狀態**：`Active Living Spec — Implementation-Aligned SSOT`
 
 > [!NOTE]
-> **實作彈性邊界**：`VfsCapabilities`、`VfsStat`、`ScopedVfs` 公開操作語意、Scheme B 15 組標準協議與 `VfsEchoGuardPort` 結構相容性屬強制統一契約；內部檔案切分與 Provider 輔助實作細節可由實作端按需微調。
+> **實作彈性邊界**：`VfsCapabilities`、`VfsStat`、`ScopedVfs` 公開操作語意、Scheme B 14 組標準協議與 `VfsEchoGuardPort` 結構相容性屬強制統一契約；內部檔案切分與 Provider 輔助實作細節可由實作端按需微調。
 
 ---
 
@@ -20,16 +20,16 @@
 3. **跨協議同實體路徑收斂**：當多組協議映射至同一實體檔（例如 `workflow.plans://a.md` 與 `project://plans/a.md`），`ReadonlyPolicy` 與 `VfsEchoGuard` 一律以正規化 `HostPath` 為鍵，確保唯讀防護與免回音抑制跨協議 100% 一致。
 
 ### 1.x $\to$ 2.0 明確減法（嚴禁帶回 2.0）
-- **廢除**舊歷史別名（`*.root://`、`temp://`、`module.install://`），鎖定 Scheme B 15 組標準協議 + 模組宣告協議。
+- **廢除**舊歷史別名（`*.root://`、`temp://`、`module.install://`），鎖定 Scheme B 14 組標準協議 + 模組宣告協議。
 - **廢除** `uri.resolve()` 內的互動式 `!undefined` TTY 選單；未配置協議一律確定性拋出 `YscbError(ErrorCode.URI_UNDEFINED, ..., remediation="...")`，且嚴禁回退 `os.getcwd()`（`DN-01`）。
 - **廢除**全域 `set_host_dir` / `set_yscb_root` / `uri_tls` 單例，全數改為建構子顯式 DI 注入 `VfsHub` / `ScopedVfs`。
 - **不引入**圖形資產管線概念（無 `.meta` 伴隨檔、`AssetImporter`、LRU 資產池或無 scheme 隱式推導）。
 
 ---
 
-## 2. Scheme B 15 組標準語意協議與預設能力矩陣
+## 2. Scheme B 14 組標準語意協議與預設能力矩陣
 
-`UriMountTable` 由頂層組裝根依 `yscb_root`、`host_dir`、`project_root`（未設定時為 `None`）及模組貢獻之自訂協議（如 `workflow.plans://`）組裝。
+`UriMountTable` 由頂層組裝根依 `yscb_root`、`host_dir`、`project_root`（未設定時為 `None`）及模組貢獻之自訂協議（如 `module.release://`、`workflow.plans://`）組裝。
 
 | 協議 Token | 預設物理路徑 | `READABLE` | `WRITABLE` | `PERSISTENT` | `GIT_TRACKED` | `ENUMERABLE` | `PHYSICAL_PATH` | 一般業務模組寫入權 (`ScopedVfs`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -39,7 +39,6 @@
 | `module://` | `yscb://.modules/` | Y | N | Y | N | Y | Y | 唯讀（僅 `KernelVfs` 可寫） |
 | `module.source://` | `yscb://source/` | Y | Y | Y | Y | Y | Y | 預設唯讀（`dev` 等顯式授權可寫） |
 | `module.build://` | `yscb://.build/` | Y | Y | N | N | Y | Y | 預設唯讀（`dev` 等顯式授權可寫） |
-| `module.release://` | `yscb://release/` | Y | Y | Y | Y | Y | Y | 預設唯讀（`dev` 等顯式授權可寫） |
 | `module.mirror://` | `yscb://.mirror/` | Y | N | Y | N | Y | Y | 唯讀（僅 `KernelVfs` 可寫） |
 | `config://` | `yscb://config/` | Y | Y | Y | Y | Y | Y | 唯讀（經 `metadata.config` / `KernelVfs` 寫入） |
 | `config.local://` | `yscb://.config.local/` | Y | Y | Y | N | Y | Y | 僅自身 `@/` 可寫 |
@@ -49,7 +48,7 @@
 | `snapshot://` | `yscb://.snapshots/` | Y | N | Y | N | Y | Y | 唯讀（僅 `KernelVfs` 可寫） |
 | `yscb.venv://` | `yscb://.venv/` | Y | N | Y | N | Y | Y | 唯讀（僅 `KernelVfs` 可寫） |
 
-> **模組自訂協議（如 `workflow.plans://`）**：由 `MountRule` 宣告（支援指向 `project://...` 等既有協議之子路徑，支援循環依賴偵測 `URI_CYCLE`），其預設能力繼承底層目標掛載點並可進一步收緊（只能收緊、不可越權放大）。
+> **模組自訂協議（如 `module.release://`、`workflow.plans://`）**：由 `MountRule` 宣告（支援指向 `project://...` 或非保留 `yscb://<subdir>`［物化為獨立可寫目錄掛載］，支援循環依賴偵測 `URI_CYCLE`），一般別名之預設能力繼承底層目標掛載點並可進一步收緊（只能收緊、不可越權放大）。
 
 ---
 
@@ -499,7 +498,7 @@ __all__: tuple[str, ...] = (
 
 ## 5. 必測驗收門檻 (Verification Gate)
 
-1. **能力遮罩與 15 協議契約**：驗證 15 組標準協議之 `VfsCapabilities` 矩陣（特別是 `storage.local://` vs `cache://` vs `storage://` 區分），以及 `MountRule` 循環引用拋 `URI_CYCLE`、`!undefined` 拋 `URI_UNDEFINED` 且零 `os.getcwd()` 依賴。
+1. **能力遮罩與 14 協議契約**：驗證 14 組標準協議之 `VfsCapabilities` 矩陣（特別是 `storage.local://` vs `cache://` vs `storage://` 區分），以及 `MountRule` 循環引用拋 `URI_CYCLE`、`!undefined` 拋 `URI_UNDEFINED` 且零 `os.getcwd()` 依賴。
 2. **路徑防穿越與雙層唯讀測試**：同前綴兄弟目錄逃逸攔截、符號連結拒絕、未授權寫入 `/readonly` 拋 `READONLY_VIOLATION`、授權穿隧寫入後 OS 唯讀位元保持鎖定、Windows 唯讀檔 `robust_rmtree` 清理。
 3. **跨協議同實體路徑一致與免回音抑制**：透過 `workflow.plans://a.md` 寫入後，以 `project://plans/a.md` 對應實體 `HostPath` 查詢 `VfsEchoGuard.is_suppressed(...)` 命中 `True`，且 `ReadonlyPolicy` 雙向皆生效。
 4. **`ScopedVfs` 隔離與 `MemoryVfsProvider` 等價測試**：模組 A 寫入 `storage.local://b/x` 拋 `ACCESS_DENIED`；寫入 `storage.local://@/x` 成功映射至 `storage.local://a/x`；`MemoryVfsProvider` 完整通過同套基礎讀寫列舉契約測試。

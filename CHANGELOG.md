@@ -1,5 +1,12 @@
 # 專案變更歷史 (Changelog)
 
+## 2026_12_13_1140_core_v2_dev_toolchain_umbrella / sub_06 & Umbrella Completed
+
+- **Dev 2.0 宣告式變更集、唯讀版控與純淨發布管線、Core R1-b / `yscb://` 邊界修正與 `dev.md` 升格 Active Living Spec (`FR-01` ~ `FR-05`, `EC-01` ~ `EC-07`, `NFR-01` ~ `NFR-02`)**：
+  - **Core 2.0 14 協議對齊、`yscb://<subdir>` 物化與 R1-b 唯讀授權 (`core_v2/source/core/core/{filesystem/vfs,filesystem/space,metadata/contributes,execution/runtime/services,surface/bootstrap/factory,surface/sdk/client}.py`, `core/configurable/config.project.json.tmpl`, `core_v2/sub_module_design/{filesystem/vfs,filesystem/space,metadata/contributes}.md`)**：移除 Core 內建 `module.release://`（15 → 14 協議）並放行非保留 `yscb://<subdir>`（維持攔截裸 `yscb://`、專案 `@/`、模組綁定 `@/` 碰撞保留段、嵌套 `.git`、扁平/跨工作區禁區與全控制面樹）；於 `ContributesAggregator`、`SpaceRegistry`、`factory.py`、`services.py` 與 `client.py` 貫通 `authorized_readonly_schemes`（源自 `AccessPolicy.extra_writable_schemes`）。
+  - **Dev 2.0 變更集、唯讀 `manifest.json` 穿隧與純淨發布管線 (`core_v2/source/dev/{contributes/core.json,sdk.py,module_entry.py,configurable/config.project.json.tmpl,dev/{models,builder,checker,scaffold,releaser}.py}`)**：由 `dev/contributes/core.json` 宣告 `module.release:// -> yscb://release` 與 `dev/readonly`（鎖定 `module.release://**` 與 `module.source://*/manifest.json`）；實作 `dev change {add,list,clear}`、`dev manifest {show,set,dep,pip}`（共用 `checker.py` 12 鍵閉集、Core v2 `optional` 物件與 PEP 503/440 正規化、禁改 `version`）、`dev release-check`、`dev release`（DAG 拓撲序、單次折疊、排除 `tests/` 與 `.changes/`、≤ 20 MiB、選配 2D `release.retention`、`--sync-launcher`、耐用提交／失敗原子回滾、發射 `DEV_MODULE_RELEASED_EVENT`）與 `dev index-patch`，公開 10 支新 `TaskRef` 與強型別事件於 `yscb.dev.sdk`；永久退役 `dev bump-*` 與 `dev release-git`。
+  - **`dev.md` 升格、全量回歸與 9 步空白目錄實機自舉驗收 (`core_v2/sub_module_design/dev/dev.md`, `core_v2/verify_repo_meta.py`, `core_v2/source/{dev/tests/test_release,core/tests/test_vfs_storage_space}.py`)**：`dev.md` 升格正式 Active Living Spec；通過 `dev check dev`（0 FAIL / 0 WARN）、`dev test dev --all-scopes` **`53/53 PASSED`**、`dev test core --no-check` **`63/63 PASSED`**、`test_metadata_packaging` **`16/16 PASSED`**、`test_surface_cli_e2e_bootstrap` `PASS`、`verify_repo_meta.py` `PASS`、第 4 輪零錨定盲審 **`REVIEW_STATUS: PASSED`** 及 9 步空白目錄實機 `core_v2/yscb.py` 自舉試用（含常駐熱路徑 `0.26 ms` 與 `.cache/logs/{daemon,daily,perf}` 實檔驗證），正式完成 `2026_12_13_1140_core_v2_dev_toolchain_umbrella` 全部 6 支子計畫與 5 大里程碑；1.x 主線與 `docs/` 零異動。
+
 ## 2026_12_13_1140_core_v2_dev_toolchain_umbrella / sub_05 (Completed)
 
 - **Core 2.0 測試套件全面拆細遷入 `core/tests/`、修復 `TODO-38` 與除役 `core_v2/tests/` (`FR-01` ~ `FR-04`, `EC-01` ~ `EC-06`, `NFR-01` ~ `NFR-02`)**：

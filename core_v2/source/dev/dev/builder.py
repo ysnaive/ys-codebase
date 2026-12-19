@@ -23,6 +23,7 @@ from .models import (
     BuildModuleOutput,
     BuiltModuleRecord,
     CheckConfig,
+    CompileContractsReply,
     CompileContractsRequest,
     DevConfig,
 )
@@ -37,7 +38,10 @@ _BUILTIN_BUILD_EXCLUDES: Final[tuple[str, ...]] = (
     ".pytest_cache",
     "*.egg-info",
     ".yscbignore",
+    ".changes",
 )
+_RELEASE_EXTRA_EXCLUDES: Final[tuple[str, ...]] = ("tests/",)
+MAX_RELEASE_PACKAGE_BYTES: Final[int] = 20 * 1024 * 1024
 _GENERATED_CONTRACT_PATHS: Final[frozenset[str]] = frozenset(
     {
         "tasks.index.json",
@@ -61,16 +65,16 @@ def _encode_deterministic_json(obj: Mapping[str, JsonValue]) -> bytes:
     return (json.dumps(_thaw_json(obj), indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def _build_single_module(
+def package_module_zip_bytes(
     ctx: TaskContext,
     mod_id: str,
     *,
-    clean: bool,
+    for_release: bool,
     run_check: bool,
     sibling_modules: frozenset[str],
     check_config: Optional[CheckConfig],
-) -> BuiltModuleRecord:
-    """建置單一源碼模組為 module.build://<mod>/<ver>.build.zip（預檢或編譯失敗時不清除既有產物）。"""
+) -> tuple[bytes, CompileContractsReply, str, tuple[str, ...], int]:
+    """編譯模組三契約並於記憶體組裝確定性 Zip（for_release=True 時排除 tests/ 並強制 ≤ 20 MiB）。"""
     src_root = f"module.source://{mod_id}"
     if not ctx.vfs.exists(src_root) or not ctx.vfs.stat(src_root).is_dir:
         raise YscbError(
@@ -105,6 +109,8 @@ def _build_single_module(
     compiled = outcome.value
 
     ignore_patterns: list[str] = list(_BUILTIN_BUILD_EXCLUDES)
+    if for_release:
+        ignore_patterns.extend(_RELEASE_EXTRA_EXCLUDES)
     ignore_uri = f"{src_root}/.yscbignore"
     if ctx.vfs.exists(ignore_uri) and not ctx.vfs.stat(ignore_uri).is_dir:
         ignore_patterns.extend(parse_ignore_patterns(ctx.vfs.read_text(ignore_uri)))
@@ -143,7 +149,33 @@ def _build_single_module(
             zinfo.external_attr = 0o644 << 16
             zf.writestr(zinfo, archive_files[arcname])
     zip_bytes = buf.getvalue()
+    if for_release and len(zip_bytes) > MAX_RELEASE_PACKAGE_BYTES:
+        raise YscbError(
+            ErrorCode.BUSINESS_FAILURE,
+            f"Release package for '{mod_id}' exceeds {MAX_RELEASE_PACKAGE_BYTES} bytes limit ({len(zip_bytes)} bytes).",
+        )
     digest = hashlib.sha256(zip_bytes).hexdigest()
+    return (zip_bytes, compiled, digest, tuple(emitted_contracts), len(archive_files))
+
+
+def _build_single_module(
+    ctx: TaskContext,
+    mod_id: str,
+    *,
+    clean: bool,
+    run_check: bool,
+    sibling_modules: frozenset[str],
+    check_config: Optional[CheckConfig],
+) -> BuiltModuleRecord:
+    """建置單一源碼模組為 module.build://<mod>/<ver>.build.zip（預檢或編譯失敗時不清除既有產物）。"""
+    zip_bytes, compiled, digest, emitted_contracts, file_count = package_module_zip_bytes(
+        ctx,
+        mod_id,
+        for_release=False,
+        run_check=run_check,
+        sibling_modules=sibling_modules,
+        check_config=check_config,
+    )
 
     build_dir_uri = f"module.build://{mod_id}"
     archive_uri = f"{build_dir_uri}/{compiled.version}.build.zip"
@@ -161,9 +193,9 @@ def _build_single_module(
         tier=compiled.tier,
         archive_uri=archive_uri,
         sha256=digest,
-        file_count=len(archive_files),
+        file_count=file_count,
         compiled_with=compiled.compiled_with,
-        contracts=tuple(emitted_contracts),
+        contracts=emitted_contracts,
     )
 
 

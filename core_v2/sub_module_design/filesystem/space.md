@@ -148,7 +148,7 @@ class SpaceMatchExplain:
 
 class SpaceRegistry:
 
-    def __init__(self, vfs: KernelVfs, db: ModuleDatabase, *, static_specs: Sequence[SpaceSpec]=()) -> None:
+    def __init__(self, vfs: KernelVfs, db: ModuleDatabase, *, static_specs: Sequence[SpaceSpec]=(), authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]]=None) -> None:
         ...
 
     def reload(self, static_specs: Optional[Sequence[SpaceSpec]]=None) -> None:
@@ -188,11 +188,11 @@ class SpaceRegistry:
         ...
 
     @staticmethod
-    def build_stateless_readonly_matcher(vfs: KernelVfs, *, static_specs: Sequence[SpaceSpec]=(), dynamic_db_path: Optional[HostPath]=None, reserved_filter: Optional[Callable[[HostPath, str], bool]]=None) -> Callable[[HostPath], bool]:
+    def build_stateless_readonly_matcher(vfs: KernelVfs, *, static_specs: Sequence[SpaceSpec]=(), dynamic_db_path: Optional[HostPath]=None, reserved_filter: Optional[Callable[[HostPath, str], bool]]=None, authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]]=None) -> Callable[[HostPath], bool]:
         ...
 
     @staticmethod
-    def build_stateless_readonly_owner_matcher(vfs: KernelVfs, *, static_specs: Sequence[SpaceSpec]=(), dynamic_db_path: Optional[HostPath]=None, reserved_filter: Optional[Callable[[HostPath, str], bool]]=None) -> Callable[[HostPath, str], bool]:
+    def build_stateless_readonly_owner_matcher(vfs: KernelVfs, *, static_specs: Sequence[SpaceSpec]=(), dynamic_db_path: Optional[HostPath]=None, reserved_filter: Optional[Callable[[HostPath, str], bool]]=None, authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]]=None) -> Callable[[HostPath, str], bool]:
         ...
 
 class SpaceScanner:

@@ -86,11 +86,11 @@ from core.metadata.contributes import (
 
 HOST_DIALECT_ENV_KEY: Final[str] = "_YSCB_HOST_DIALECT"
 _DEFAULT_VFS_EXTRA_WRITABLE_SCHEMES: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
-    ("dev", ("module.source", "module.build", "module.release")),
+    ("dev", ("module.source", "module.build")),
 )
 _DEFAULT_VFS_READONLY_TUNNEL_MODULES: Final[frozenset[str]] = frozenset({"dev"})
 _GRANTABLE_VFS_SCHEMES: Final[frozenset[str]] = frozenset(
-    {"module.source", "module.build", "module.release", "config"}
+    {"module.source", "module.build", "config"}
 )
 _VFS_ACCESS_CONFIG_KEYS: Final[frozenset[str]] = frozenset(
     {"extra_writable_schemes", "readonly_tunnel_modules"}
@@ -212,7 +212,7 @@ def resolve_vfs_access_policy(config_view: ConfigViewPort) -> AccessPolicy:
         raise YscbError(
             ErrorCode.CONFIG_INVALID,
             f"Invalid config://core 'vfs_access' policy: {exc}",
-            remediation="Only grantable schemes ('module.source', 'module.build', 'module.release', 'config') may be configured in 'vfs_access.extra_writable_schemes'.",
+            remediation="Only grantable schemes ('module.source', 'module.build', 'config') may be configured in 'vfs_access.extra_writable_schemes'.",
         ) from exc
 _RESERVED_NON_MODULE_IDS: Final[frozenset[str]] = frozenset({"locks", "wheels", "daemon", "project", "logs"})
 _MEM_RW_CAPS: Final[VfsCapabilities] = (
@@ -642,11 +642,21 @@ def _extract_contributed_mount_rules(
         | VfsCapabilities.GIT_TRACKED
     )
     for item in extract_validated_uri_schemes(host_dir, cfg_store, core_agg):
+        eff_target_path = item.target_path
+        eff_target_uri = item.target_uri
+        if eff_target_path is None and eff_target_uri is not None and eff_target_uri.scheme == "yscb":
+            if not eff_target_uri.rel_path:
+                continue
+            mat_hp = try_resolve_contained_subpath(yscb_root, *eff_target_uri.rel_path.split("/"))
+            if mat_hp is None:
+                continue
+            eff_target_path = mat_hp
+            eff_target_uri = None
         try:
             cand_rule = MountRule(
                 scheme=item.scheme,
-                target_path=item.target_path,
-                target_uri=item.target_uri,
+                target_path=eff_target_path,
+                target_uri=eff_target_uri,
                 capabilities=caps,
                 provider_module=item.provider_module,
                 config_binding=item.config_binding,
@@ -681,7 +691,11 @@ def _extract_contributed_mount_rules(
     return tuple(rules)
 
 
-def _extract_contributed_space_specs(core_agg: AggregatedContributes) -> tuple[SpaceSpec, ...]:
+def _extract_contributed_space_specs(
+    core_agg: AggregatedContributes,
+    *,
+    authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
+) -> tuple[SpaceSpec, ...]:
     """入core聚合結果 -> 將經驗證之spaces擴充貢獻轉換為SpaceSpec元組（無I/O） -> 回SpaceSpec元組。"""
     return tuple(
         SpaceSpec(
@@ -695,7 +709,10 @@ def _extract_contributed_space_specs(core_agg: AggregatedContributes) -> tuple[S
             hash_policy=HashPolicy(item.hash_policy_name),
             description=item.description,
         )
-        for item in extract_parsed_space_contributions(core_agg)
+        for item in extract_parsed_space_contributions(
+            core_agg,
+            authorized_readonly_schemes=authorized_readonly_schemes,
+        )
     )
 
 
@@ -852,6 +869,10 @@ def _create_workspace_services_factory_impl(
             agg = cached_hub_agg[0].agg
             hub = cached_hub_agg[0].hub
         else:
+            acc_policy = resolve_vfs_access_policy(eff_cfg)
+            auth_ro_schemes: dict[str, frozenset[str]] = {
+                mid.value: schs for mid, schs in acc_policy.extra_writable_schemes.items()
+            }
             if contributes_aggregator is not None:
                 agg = contributes_aggregator
             else:
@@ -860,6 +881,7 @@ def _create_workspace_services_factory_impl(
                     yscb_root=yscb_root,
                     manifests=tuple(manifests_map.values()),
                     live_specs={CORE_MODULE_ID: core_builtin_extension_points()},
+                    authorized_readonly_schemes=auth_ro_schemes,
                 )
             if vfs_hub is not None:
                 hub = vfs_hub
@@ -880,12 +902,14 @@ def _create_workspace_services_factory_impl(
                     project_root=proj_info.project_root,
                     extra_rules=extra_rules,
                 )
-                acc_policy = resolve_vfs_access_policy(eff_cfg)
                 ro_policy = ReadonlyPolicy()
                 mount_tbl = UriMountTable(std_rules)
                 probe_hub = VfsHub(mount_tbl, readonly_policy=ro_policy, access_policy=acc_policy)
                 dyn_db_hp = try_resolve_contained_subpath(yscb_root, ".storage.local", "core", "space", "state.db")
-                static_sp = _extract_contributed_space_specs(core_agg)
+                static_sp = _extract_contributed_space_specs(
+                    core_agg,
+                    authorized_readonly_schemes=auth_ro_schemes,
+                )
 
                 def _reserved_for_owner(cand_hp: HostPath, owner_s: str) -> bool:
                     return is_control_plane_reserved_path(
@@ -895,6 +919,7 @@ def _create_workspace_services_factory_impl(
                         project_root=proj_info.project_root,
                         project_root_disabled=proj_info.disabled,
                         owner=owner_s,
+                        authorized_schemes=auth_ro_schemes.get(owner_s, frozenset()),
                     )
 
                 ro_policy.update_matcher(
@@ -903,12 +928,14 @@ def _create_workspace_services_factory_impl(
                         static_specs=static_sp,
                         dynamic_db_path=dyn_db_hp,
                         reserved_filter=_reserved_for_owner,
+                        authorized_readonly_schemes=auth_ro_schemes,
                     ),
                     owner_matcher=SpaceRegistry.build_stateless_readonly_owner_matcher(
                         probe_hub.for_kernel(),
                         static_specs=static_sp,
                         dynamic_db_path=dyn_db_hp,
                         reserved_filter=_reserved_for_owner,
+                        authorized_readonly_schemes=auth_ro_schemes,
                     ),
                 )
                 hub = probe_hub

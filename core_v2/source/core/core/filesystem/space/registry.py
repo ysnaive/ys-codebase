@@ -17,6 +17,7 @@ from pathlib import Path
 import stat
 import threading
 import time
+from types import MappingProxyType
 from typing import Callable, ClassVar, Final, Iterator, Mapping, Optional, Sequence
 from weakref import WeakKeyDictionary
 
@@ -302,8 +303,17 @@ def _merge_two_specs_pass1(base: SpaceSpec, incoming: SpaceSpec) -> SpaceSpec:
 
 
 _COVERING_ISOLATION_SCHEMES: Final[frozenset[str]] = frozenset(
-    {"config.local", "storage.local", "cache", "config", "storage", "module", "module.build", "module.source", "module.release"}
+    {"config.local", "storage.local", "cache", "config", "storage", "module", "module.build", "module.source"}
 )
+
+
+def _freeze_auth_readonly_schemes(
+    raw: Optional[Mapping[str, frozenset[str]]],
+) -> Mapping[str, frozenset[str]]:
+    """將可選唯讀授權表正規化為唯讀 MappingProxyType。"""
+    if not raw:
+        return MappingProxyType({})
+    return MappingProxyType({str(k): frozenset(v) for k, v in raw.items()})
 
 
 def _bind_space_uri_for_owner(uri: SemanticUri, owner: str) -> tuple[Optional[SemanticUri], Optional[str]]:
@@ -324,9 +334,12 @@ def _audit_and_bind_space_uri(
     *,
     is_readonly_space: bool,
     vfs: Optional[KernelVfs] = None,
+    authorized_schemes: frozenset[str] = frozenset(),
 ) -> tuple[Optional[str], Optional[SemanticUri]]:
     """接收 SemanticUri、owner 與可選 KernelVfs -> 單次完成靜態邊界檢查、'@/' 綁定與終端／覆蓋掛載隔離區審計 -> 回傳 (err_msg, bound_uri)。"""
-    direct = spc_check_space_uri_owner_boundary(uri, owner, is_readonly_space=is_readonly_space)
+    direct = spc_check_space_uri_owner_boundary(
+        uri, owner, is_readonly_space=is_readonly_space, authorized_schemes=authorized_schemes
+    )
     if direct is not None:
         return (direct, None)
     bound, bind_err = _bind_space_uri_for_owner(uri, owner)
@@ -339,7 +352,9 @@ def _audit_and_bind_space_uri(
         term_uri = vfs.resolve_terminal_uri(bound)
     except YscbError:
         return (None, bound)
-    term_err = spc_check_space_uri_owner_boundary(term_uri, owner, is_readonly_space=is_readonly_space)
+    term_err = spc_check_space_uri_owner_boundary(
+        term_uri, owner, is_readonly_space=is_readonly_space, authorized_schemes=authorized_schemes
+    )
     if term_err is not None:
         return (term_err, None)
     try:
@@ -349,7 +364,9 @@ def _audit_and_bind_space_uri(
     if hp is not None:
         for cov_scheme, cov_uri in mt.iter_covering_mounts(hp):
             if cov_scheme in _COVERING_ISOLATION_SCHEMES:
-                cov_err = spc_check_space_uri_owner_boundary(cov_uri, owner, is_readonly_space=is_readonly_space)
+                cov_err = spc_check_space_uri_owner_boundary(
+                    cov_uri, owner, is_readonly_space=is_readonly_space, authorized_schemes=authorized_schemes
+                )
                 if cov_err is not None:
                     return (cov_err, None)
     return (None, bound)
@@ -361,9 +378,12 @@ def _check_space_uri_owner_boundary(
     *,
     is_readonly_space: bool,
     vfs: Optional[KernelVfs] = None,
+    authorized_schemes: frozenset[str] = frozenset(),
 ) -> Optional[str]:
     """接收 SemanticUri、owner 與可選 KernelVfs -> 委派 _audit_and_bind_space_uri 執行跨模組邊界與覆蓋掛載審計 -> 合法回傳 None，越界回傳錯誤字串。"""
-    err, _bound = _audit_and_bind_space_uri(uri, owner, is_readonly_space=is_readonly_space, vfs=vfs)
+    err, _bound = _audit_and_bind_space_uri(
+        uri, owner, is_readonly_space=is_readonly_space, vfs=vfs, authorized_schemes=authorized_schemes
+    )
     return err
 
 
@@ -373,9 +393,12 @@ def _resolve_uri_safe(
     owner: str,
     *,
     is_readonly_space: bool = False,
+    authorized_schemes: frozenset[str] = frozenset(),
 ) -> Optional[HostPath]:
     """接收 KernelVfs、SemanticUri 與 owner -> 經 _audit_and_bind_space_uri 單次綁定與審計後查 mount_table.resolve_physical -> 回傳 HostPath 或 None。"""
-    err, bound = _audit_and_bind_space_uri(uri, owner, is_readonly_space=is_readonly_space, vfs=vfs)
+    err, bound = _audit_and_bind_space_uri(
+        uri, owner, is_readonly_space=is_readonly_space, vfs=vfs, authorized_schemes=authorized_schemes
+    )
     if err is not None or bound is None:
         return None
     try:
@@ -595,8 +618,11 @@ def _compile_all_spaces(
     static_specs: Sequence[SpaceSpec],
     dynamic_specs: Sequence[SpaceSpec],
     overlay_specs: Sequence[SpaceSpec],
+    *,
+    authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
 ) -> _SpcRegistrySnapshot:
     """接收 KernelVfs 與三層規格 -> 執行 Pass1 合併與無主合成、Pass2 DAG 無環編譯、readonly 越界審計與雜湊 -> 回傳快照，非法或成環拋 ValueError/YscbError。"""
+    frozen_auth = _freeze_auth_readonly_schemes(authorized_readonly_schemes)
     merged_by_id: dict[SpaceId, SpaceSpec] = {}
     # Why: Pass 1 先依四層優先序同名疊加並合成無主空間（workspace/readonly），確保 Pass 2 展開跨層 presets/compose 前向引用時目標已就緒。
     for layer_spec in (*_build_builtin_specs(), *static_specs, *dynamic_specs, *overlay_specs):
@@ -653,6 +679,7 @@ def _compile_all_spaces(
         yscb_root=_resolve_uri_safe(vfs, SemanticUri("yscb", ""), "core"),
         host_dir=_resolve_uri_safe(vfs, SemanticUri("yscb.host", ""), "core"),
         proj_root=proj_root,
+        authorized_readonly_schemes=frozen_auth,
     )
 
     compiled_map: dict[SpaceId, _SpcCompiledSpace] = {}
@@ -763,15 +790,20 @@ def _compile_all_spaces(
                 bucket.append(comp_id)
 
         is_ro_space = sid.name == "readonly"
+        sp_auth = frozen_auth.get(sid.owner, frozenset()) if is_ro_space else frozenset()
         resolved_ents = tuple(
             _SpcResolvedEntry(
                 uri=ent_u,
-                host_path=_resolve_uri_safe(vfs, ent_u, sid.owner, is_readonly_space=is_ro_space),
+                host_path=_resolve_uri_safe(
+                    vfs, ent_u, sid.owner, is_readonly_space=is_ro_space, authorized_schemes=sp_auth
+                ),
             )
             for ent_u in spec.entries
         )
         space_uri_resolver: Callable[[SemanticUri, str], Optional[HostPath]] = (
-            lambda u, o, _ro=is_ro_space: _resolve_uri_safe(vfs, u, o, is_readonly_space=_ro)
+            lambda u, o, _ro=is_ro_space, _a=sp_auth: _resolve_uri_safe(
+                vfs, u, o, is_readonly_space=_ro, authorized_schemes=_a
+            )
         )
         comp_inc_set = SpcCompiledRuleSet(eff_inc, owner=sid.owner, uri_resolver=space_uri_resolver)
         comp_exc_set = SpcCompiledRuleSet(eff_exc, owner=sid.owner, uri_resolver=space_uri_resolver)
@@ -824,6 +856,7 @@ def _compile_all_spaces(
     # Why: 非 core 模組 readonly 空間驅動 VFS 寫入攔截，須於編譯期遞迴審計 pos_compose 閉包與規則內嵌 URI，防組合他方空間越權鎖檔。
     def _audit_readonly_compose_closure(ro_sid: SpaceId) -> None:
         ro_owner = ro_sid.owner
+        ro_auth = frozen_auth.get(ro_owner, frozenset())
         visited_ro: set[SpaceId] = set()
         stack_ro: list[SpaceId] = [ro_sid]
         while stack_ro:
@@ -838,7 +871,9 @@ def _compile_all_spaces(
                 )
             cur_comp = compiled_map[cur_id]
             for ent_u in cur_comp.spec.entries:
-                v_msg = _check_space_uri_owner_boundary(ent_u, ro_owner, is_readonly_space=True, vfs=vfs)
+                v_msg = _check_space_uri_owner_boundary(
+                    ent_u, ro_owner, is_readonly_space=True, vfs=vfs, authorized_schemes=ro_auth
+                )
                 if v_msg is not None:
                     raise YscbError(ErrorCode.ACCESS_DENIED, v_msg)
             for r_it in (*cur_comp.effective_include, *cur_comp.effective_exclude):
@@ -847,7 +882,9 @@ def _compile_all_spaces(
                 except ValueError as exc:
                     raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid embedded URI in '{cur_id}': {exc}") from exc
                 if emb_u is not None:
-                    rv_msg = _check_space_uri_owner_boundary(emb_u, ro_owner, is_readonly_space=True, vfs=vfs)
+                    rv_msg = _check_space_uri_owner_boundary(
+                        emb_u, ro_owner, is_readonly_space=True, vfs=vfs, authorized_schemes=ro_auth
+                    )
                     if rv_msg is not None:
                         raise YscbError(ErrorCode.ACCESS_DENIED, rv_msg)
             for child_c in cur_comp.pos_compose:
@@ -859,7 +896,9 @@ def _compile_all_spaces(
 
     cfg_hashes: dict[SpaceId, str] = {}
     for sid in ordered_ids:
-        cfg_hashes[sid] = _compute_single_config_hash(sid, compiled_map, vfs)
+        cfg_hashes[sid] = _compute_single_config_hash(
+            sid, compiled_map, vfs, authorized_readonly_schemes=frozen_auth
+        )
 
     return _SpcRegistrySnapshot(
         ordered_specs=tuple(compiled_map[sid].spec for sid in ordered_ids),
@@ -877,6 +916,7 @@ def _resolve_rule_uri_hash_token(
     owner: str,
     *,
     is_readonly_space: bool,
+    authorized_schemes: frozenset[str] = frozenset(),
 ) -> Optional[str]:
     """接收可選 KernelVfs、規則字串與 owner -> 抽內嵌 URI 經 _resolve_uri_safe 轉 comparison_key 或 unresolved，無寫入 -> 回傳字串或 None。"""
     if vfs is None:
@@ -887,7 +927,9 @@ def _resolve_rule_uri_hash_token(
         return None
     if emb_u is None:
         return None
-    resolved_hp = _resolve_uri_safe(vfs, emb_u, owner, is_readonly_space=is_readonly_space)
+    resolved_hp = _resolve_uri_safe(
+        vfs, emb_u, owner, is_readonly_space=is_readonly_space, authorized_schemes=authorized_schemes
+    )
     return resolved_hp.comparison_key if resolved_hp is not None else f"unresolved:{emb_u}"
 
 
@@ -895,8 +937,11 @@ def _compute_single_config_hash(
     root_id: SpaceId,
     compiled_by_id: Mapping[SpaceId, _SpcCompiledSpace],
     vfs: Optional[KernelVfs] = None,
+    *,
+    authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
 ) -> str:
     """接收 root_id、編譯映射與可選 KernelVfs -> DFS 收集 compose/negated_presets 閉包並排序計算 Blake2b，無磁碟 I/O -> 回傳 hex，缺鍵拋 KeyError。"""
+    auth_map = authorized_readonly_schemes or {}
     visited: set[SpaceId] = set()
     stack: list[SpaceId] = [root_id]
     while stack:
@@ -913,6 +958,8 @@ def _compute_single_config_hash(
     hasher = hashlib.blake2b(digest_size=SPC_BLAKE2B_DIGEST_SIZE)
     for dep_id in sorted(visited, key=str):
         comp = compiled_by_id[dep_id]
+        dep_is_ro = dep_id.name == "readonly"
+        dep_auth = auth_map.get(dep_id.owner, frozenset()) if dep_is_ro else frozenset()
         payload = {
             "space_id": str(dep_id),
             "entries": [
@@ -927,7 +974,8 @@ def _compute_single_config_hash(
                         vfs,
                         r.raw_pattern,
                         dep_id.owner,
-                        is_readonly_space=(dep_id.name == "readonly"),
+                        is_readonly_space=dep_is_ro,
+                        authorized_schemes=dep_auth,
                     ),
                 ]
                 for r in comp.effective_include
@@ -940,7 +988,8 @@ def _compute_single_config_hash(
                         vfs,
                         r.raw_pattern,
                         dep_id.owner,
-                        is_readonly_space=(dep_id.name == "readonly"),
+                        is_readonly_space=dep_is_ro,
+                        authorized_schemes=dep_auth,
                     ),
                 ]
                 for r in comp.effective_exclude
@@ -1496,11 +1545,19 @@ def _build_stateless_ro_bundles(
     vfs: KernelVfs,
     static_specs: Sequence[SpaceSpec],
     dynamic_db_path: Optional[HostPath],
+    *,
+    authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
 ) -> tuple[tuple[_SpcCompiledSpace, _SpcRegistrySnapshot], ...]:
     """接收 KernelVfs、靜態規格與可選庫路徑 -> 載入動態規格優先全量編譯取 readonly 空間，失敗則逐一抽閉包降級重編譯 -> 回傳編譯空間與快照 tuple。"""
     dyn_specs = _load_stateless_dynamic_specs(dynamic_db_path)
     try:
-        full_snap = _compile_all_spaces(vfs, static_specs, dyn_specs, ())
+        full_snap = _compile_all_spaces(
+            vfs,
+            static_specs,
+            dyn_specs,
+            (),
+            authorized_readonly_schemes=authorized_readonly_schemes,
+        )
         return tuple(
             (full_snap.compiled_by_id[sp.space_id], full_snap)
             for sp in full_snap.ordered_specs
@@ -1519,7 +1576,13 @@ def _build_stateless_ro_bundles(
         if closure is None:
             continue
         try:
-            sub_snap = _compile_all_spaces(vfs, closure[0], closure[1], ())
+            sub_snap = _compile_all_spaces(
+                vfs,
+                closure[0],
+                closure[1],
+                (),
+                authorized_readonly_schemes=authorized_readonly_schemes,
+            )
         except YscbError:
             continue
         comp = sub_snap.compiled_by_id.get(ro_id)
@@ -1537,6 +1600,7 @@ class SpaceRegistry:
         db: ModuleDatabase,
         *,
         static_specs: Sequence[SpaceSpec] = (),
+        authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
     ) -> None:
         """接收 KernelVfs、ModuleDatabase 與 static_specs -> 驗型別、冪等建表並載入動態規格完成首次編譯與弱引用註冊 -> 型別或規格錯拋 ValueError/YscbError。"""
         if not isinstance(vfs, KernelVfs):
@@ -1546,12 +1610,16 @@ class SpaceRegistry:
         self._db: ModuleDatabase = db
         self._static_specs: tuple[SpaceSpec, ...] = tuple(static_specs)
         self._overlay_specs: tuple[SpaceSpec, ...] = ()
+        self._authorized_readonly_schemes: Mapping[str, frozenset[str]] = _freeze_auth_readonly_schemes(
+            authorized_readonly_schemes
+        )
         self._lock = threading.RLock()
         self._snap: _SpcRegistrySnapshot = _compile_all_spaces(
             self._vfs,
             self._static_specs,
             _load_dynamic_specs_from_db(self._db),
             self._overlay_specs,
+            authorized_readonly_schemes=self._authorized_readonly_schemes,
         )
         _SpcRegistryInternals.update(self, self._lock, self._snap)
 
@@ -1562,14 +1630,22 @@ class SpaceRegistry:
         static_specs: tuple[SpaceSpec, ...],
         dynamic_specs: tuple[SpaceSpec, ...],
         overlay_specs: tuple[SpaceSpec, ...],
+        authorized_readonly_schemes: Mapping[str, frozenset[str]],
     ) -> None:
         """接收 VFS、DB 與三層規格 tuple -> 供 with_overlay 配獨立 RLock 並免查庫編譯覆疊快照與更新弱引用表 -> 無回傳，失敗拋 YscbError。"""
         self._vfs = vfs
         self._db = db
         self._static_specs = static_specs
         self._overlay_specs = overlay_specs
+        self._authorized_readonly_schemes = authorized_readonly_schemes
         self._lock = threading.RLock()
-        self._snap = _compile_all_spaces(vfs, static_specs, dynamic_specs, overlay_specs)
+        self._snap = _compile_all_spaces(
+            vfs,
+            static_specs,
+            dynamic_specs,
+            overlay_specs,
+            authorized_readonly_schemes=authorized_readonly_schemes,
+        )
         _SpcRegistryInternals.update(self, self._lock, self._snap)
 
     def _lookup_compiled(self, space_id: SpaceId | str) -> tuple[_SpcRegistrySnapshot, _SpcCompiledSpace]:
@@ -1590,7 +1666,13 @@ class SpaceRegistry:
         with self._lock:
             eff_static = tuple(static_specs) if static_specs is not None else self._static_specs
             dyn_specs = _load_dynamic_specs_from_db(self._db)
-            compiled_snap = _compile_all_spaces(self._vfs, eff_static, dyn_specs, self._overlay_specs)
+            compiled_snap = _compile_all_spaces(
+                self._vfs,
+                eff_static,
+                dyn_specs,
+                self._overlay_specs,
+                authorized_readonly_schemes=self._authorized_readonly_schemes,
+            )
             self._static_specs = eff_static
             self._snap = compiled_snap
             _SpcRegistryInternals.update(self, self._lock, compiled_snap)
@@ -1602,8 +1684,9 @@ class SpaceRegistry:
             base_static = self._static_specs
             base_dyn = self._snap.dynamic_specs
             combined_overlay = (*self._overlay_specs, *extra_tuple)
+            auth_ro = self._authorized_readonly_schemes
         clone = SpaceRegistry.__new__(SpaceRegistry)
-        clone._init_overlay_instance(self._vfs, self._db, base_static, base_dyn, combined_overlay)
+        clone._init_overlay_instance(self._vfs, self._db, base_static, base_dyn, combined_overlay, auth_ro)
         return clone
 
     # Why: 依 self._lock -> write_transaction 鎖序先完成全量預編譯驗證，通過始落盤並切換 _snap，確保壞規格零殘留。
@@ -1623,10 +1706,13 @@ class SpaceRegistry:
                 f"spec.space_id must match '{expected_id}', got {spec!r}",
             )
         is_ro = clean_name == "readonly"
+        owner_auth = self._authorized_readonly_schemes.get(owner.value, frozenset()) if is_ro else frozenset()
         for entry_uri in spec.entries:
             if owner.value not in ("core", "project") and entry_uri.scheme == "yscb.host":
                 raise YscbError(ErrorCode.ACCESS_DENIED, f"Module '{owner}' cannot reference 'yscb.host://' in dynamic space.")
-            violation = _check_space_uri_owner_boundary(entry_uri, owner.value, is_readonly_space=is_ro, vfs=self._vfs)
+            violation = _check_space_uri_owner_boundary(
+                entry_uri, owner.value, is_readonly_space=is_ro, vfs=self._vfs, authorized_schemes=owner_auth
+            )
             if violation is not None:
                 raise YscbError(ErrorCode.ACCESS_DENIED, violation)
         for raw_rule in (*spec.include, *spec.exclude):
@@ -1635,7 +1721,9 @@ class SpaceRegistry:
             except ValueError as exc:
                 raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid embedded URI in space rule {raw_rule!r}: {exc}") from exc
             if rule_uri is not None:
-                rule_violation = _check_space_uri_owner_boundary(rule_uri, owner.value, is_readonly_space=is_ro, vfs=self._vfs)
+                rule_violation = _check_space_uri_owner_boundary(
+                    rule_uri, owner.value, is_readonly_space=is_ro, vfs=self._vfs, authorized_schemes=owner_auth
+                )
                 if rule_violation is not None:
                     raise YscbError(ErrorCode.ACCESS_DENIED, rule_violation)
 
@@ -1661,6 +1749,7 @@ class SpaceRegistry:
                     self._static_specs,
                     tuple(cur_dyn_sorted),
                     self._overlay_specs,
+                    authorized_readonly_schemes=self._authorized_readonly_schemes,
                 )
 
                 now_ns = time.time_ns()
@@ -1702,6 +1791,7 @@ class SpaceRegistry:
                     self._static_specs,
                     remaining_dyn,
                     self._overlay_specs,
+                    authorized_readonly_schemes=self._authorized_readonly_schemes,
                 )
                 removed = tx.execute(
                     "DELETE FROM dynamic_spaces WHERE owner = ? AND name = ?",
@@ -1740,6 +1830,7 @@ class SpaceRegistry:
                     self._static_specs,
                     remaining_dyn,
                     self._overlay_specs,
+                    authorized_readonly_schemes=self._authorized_readonly_schemes,
                 )
                 deleted = tx.execute("DELETE FROM dynamic_spaces WHERE owner = ?", (owner.value,))
                 if deleted > 0:
@@ -1918,10 +2009,16 @@ class SpaceRegistry:
         static_specs: Sequence[SpaceSpec] = (),
         dynamic_db_path: Optional[HostPath] = None,
         reserved_filter: Optional[Callable[[HostPath, str], bool]] = None,
+        authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
     ) -> Callable[[HostPath], bool]:
         """接收 KernelVfs、靜態規格、可選庫路徑與過濾器 -> 驗純型別後編譯 readonly 空間包，回傳共用 _matches_ro_bundle_entry 之無鎖閉包；型別不符拋 ValueError。"""
         _validate_stateless_ro_args(vfs, dynamic_db_path, reserved_filter, "build_stateless_readonly_matcher")
-        bundles = _build_stateless_ro_bundles(vfs, static_specs, dynamic_db_path)
+        bundles = _build_stateless_ro_bundles(
+            vfs,
+            static_specs,
+            dynamic_db_path,
+            authorized_readonly_schemes=authorized_readonly_schemes,
+        )
         if not bundles:
             return lambda _hp: False
 
@@ -1937,10 +2034,16 @@ class SpaceRegistry:
         static_specs: Sequence[SpaceSpec] = (),
         dynamic_db_path: Optional[HostPath] = None,
         reserved_filter: Optional[Callable[[HostPath, str], bool]] = None,
+        authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
     ) -> Callable[[HostPath, str], bool]:
         """接收 KernelVfs、靜態規格、可選庫路徑與過濾器 -> 驗純型別後編譯判定路徑「唯一隸屬呼叫端模組 readonly 空間且無共享」之無鎖閉包；型別不符拋 ValueError。"""
         _validate_stateless_ro_args(vfs, dynamic_db_path, reserved_filter, "build_stateless_readonly_owner_matcher")
-        bundles = _build_stateless_ro_bundles(vfs, static_specs, dynamic_db_path)
+        bundles = _build_stateless_ro_bundles(
+            vfs,
+            static_specs,
+            dynamic_db_path,
+            authorized_readonly_schemes=authorized_readonly_schemes,
+        )
         if not bundles:
             return lambda _hp, _owner: False
 

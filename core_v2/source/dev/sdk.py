@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Annotated, Final, Mapping, Optional
 
-from core.surface.sdk import Arg, Option, TaskRef
+from core.surface.sdk import Arg, EventMetadata, Option, TaskRef, define_event
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,11 +141,27 @@ class TestConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class ReleaseRetentionConfig:
+    """dev release 二維有界滑動視窗選配組態（預設 None 表示全版本保留不刪檔）。"""
+
+    max_revisions_per_triplet: Optional[int] = None
+    max_triplets: Optional[int] = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseConfig:
+    """dev release 行為組態（對應 config://dev 之 release 區段）。"""
+
+    retention: ReleaseRetentionConfig = field(default_factory=ReleaseRetentionConfig)
+
+
+@dataclass(frozen=True, slots=True)
 class DevConfig:
     """dev 模組強型別組態（對應 config://dev 與 config.schema.json）。"""
 
     check: CheckConfig = field(default_factory=CheckConfig)
     test: TestConfig = field(default_factory=TestConfig)
+    release: ReleaseConfig = field(default_factory=ReleaseConfig)
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,6 +361,372 @@ class TestModuleOutput:
         return "\n".join(lines)
 
 
+@dataclass(frozen=True, slots=True)
+class ChangeRecord:
+    """單筆開發期變更集碎片紀錄 DTO（對應 <mod>/.changes/*.json）。"""
+
+    filename: str
+    bump: str
+    urgency: str
+    summary: str
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class ChangeAddInput:
+    """dev change add 指令輸入 DTO（四升版等級互斥必選其一）。"""
+
+    name: Annotated[str, Arg(summary="Target module ID under module.source://")]
+    summary: Annotated[str, Option(short="m", summary="Single-line change summary")] = ""
+    major: Annotated[bool, Option(summary="Bump major version", group="bump_level")] = False
+    minor: Annotated[bool, Option(summary="Bump minor version", group="bump_level")] = False
+    patch: Annotated[bool, Option(summary="Bump patch version", group="bump_level")] = False
+    revision: Annotated[bool, Option(summary="Bump revision version", group="bump_level")] = False
+    urgency: Annotated[str, Option(summary="Release urgency: critical | recommended | optional")] = "recommended"
+
+
+@dataclass(frozen=True, slots=True)
+class ChangeAddOutput:
+    """dev change add 指令輸出 DTO。"""
+
+    module_id: str
+    filename: str
+    change_uri: str
+    bump: str
+    urgency: str
+    summary: str
+    created_at: str
+
+    def render_text(self) -> str:
+        """渲染人類可讀變更集新增摘要。"""
+        return f"[OK] Added {self.bump}/{self.urgency} change for '{self.module_id}' -> {self.change_uri}: {self.summary}"
+
+
+@dataclass(frozen=True, slots=True)
+class ChangeListInput:
+    """dev change list 指令輸入 DTO。"""
+
+    name: Annotated[Optional[str], Arg(summary="Optional module ID (defaults to all modules with pending changes)")] = None
+
+
+@dataclass(frozen=True, slots=True)
+class ModuleChangesSummary:
+    """單一模組待消費變更集與折疊版號預覽 DTO。"""
+
+    module_id: str
+    current_version: str
+    target_version: str = ""
+    bump: str = ""
+    urgency: str = ""
+    changes: tuple[ChangeRecord, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ChangeListOutput:
+    """dev change list 指令輸出 DTO。"""
+
+    modules: tuple[ModuleChangesSummary, ...]
+
+    def render_text(self) -> str:
+        """渲染待消費變更集與目標版號預覽。"""
+        if not self.modules:
+            return "[OK] No pending changes found."
+        lines: list[str] = []
+        for mod in self.modules:
+            if not mod.changes:
+                lines.append(f"[{mod.module_id}] {mod.current_version} (0 pending changes)")
+                continue
+            lines.append(
+                f"[{mod.module_id}] {mod.current_version} -> {mod.target_version} "
+                f"(bump={mod.bump}, urgency={mod.urgency}, count={len(mod.changes)})"
+            )
+            for item in mod.changes:
+                lines.append(f"  - {item.filename} [{item.bump}/{item.urgency}] {item.summary}")
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True, slots=True)
+class ChangeClearInput:
+    """dev change clear 指令輸入 DTO。"""
+
+    name: Annotated[str, Arg(summary="Target module ID under module.source://")]
+
+
+@dataclass(frozen=True, slots=True)
+class ChangeClearOutput:
+    """dev change clear 指令輸出 DTO。"""
+
+    module_id: str
+    cleared_count: int
+    cleared_files: tuple[str, ...] = ()
+
+    def render_text(self) -> str:
+        """渲染清空變更集結果。"""
+        return f"[OK] Cleared {self.cleared_count} pending change file(s) for '{self.module_id}'."
+
+
+@dataclass(frozen=True, slots=True)
+class ManifestShowInput:
+    """dev manifest show 指令輸入 DTO。"""
+
+    name: Annotated[str, Arg(summary="Target module ID under module.source://")]
+
+
+@dataclass(frozen=True, slots=True)
+class ManifestShowOutput:
+    """dev manifest show 指令輸出 DTO。"""
+
+    module_id: str
+    version: str
+    description: str
+    entry: str
+    venv_group: Optional[str] = None
+    eager_warmup: bool = False
+    dependencies: Mapping[str, str] = field(default_factory=dict)
+    optional: Mapping[str, str] = field(default_factory=dict)
+    pip_dependencies: Mapping[str, str] = field(default_factory=dict)
+    onboarding: tuple[str, ...] = ()
+
+    def render_text(self) -> str:
+        """渲染人類可讀 manifest.json 摘要。"""
+        lines = [
+            f"[{self.module_id}@{self.version}] {self.description}",
+            f"  entry={self.entry} eager_warmup={self.eager_warmup} venv_group={self.venv_group or '(default)'}",
+            f"  dependencies={dict(self.dependencies)}",
+            f"  optional={dict(self.optional)}",
+            f"  pip_dependencies={dict(self.pip_dependencies)}",
+        ]
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True, slots=True)
+class ManifestSetInput:
+    """dev manifest set 指令輸入 DTO（禁止直接改 version；經唯讀穿隧校驗並重鎖）。"""
+
+    name: Annotated[str, Arg(summary="Target module ID under module.source://")]
+    description: Annotated[Optional[str], Option(summary="Update manifest description")] = None
+    entry: Annotated[Optional[str], Option(summary="Update manifest entry file path")] = None
+    venv_group: Annotated[Optional[str], Option(summary="Set optional shared venv_group")] = None
+    clear_venv_group: Annotated[bool, Option(summary="Remove venv_group from manifest.json")] = False
+    eager_warmup: Annotated[Optional[bool], Option(summary="Set eager_warmup (--eager-warmup / --no-eager-warmup)")] = None
+
+
+@dataclass(frozen=True, slots=True)
+class ManifestDepInput:
+    """dev manifest dep 指令輸入 DTO（新增／更新／移除模組依賴）。"""
+
+    name: Annotated[str, Arg(summary="Target module ID under module.source://")]
+    dep_module: Annotated[str, Arg(summary="Dependency module ID")]
+    constraint: Annotated[Optional[str], Arg(summary="SemVer4 constraint (required unless --remove)")] = None
+    optional: Annotated[bool, Option(summary="Edit 'optional' dependencies instead of 'dependencies'")] = False
+    hint: Annotated[Optional[str], Option(summary="Optional hint when adding/updating an --optional dependency")] = None
+    remove: Annotated[bool, Option(summary="Remove the dependency entry")] = False
+
+
+@dataclass(frozen=True, slots=True)
+class ManifestPipInput:
+    """dev manifest pip 指令輸入 DTO（新增／更新／移除 pip 第三方依賴）。"""
+
+    name: Annotated[str, Arg(summary="Target module ID under module.source://")]
+    package: Annotated[str, Arg(summary="PEP 503 package name")]
+    constraint: Annotated[Optional[str], Arg(summary="PEP 440 specifier (empty string allowed unless --remove)")] = None
+    remove: Annotated[bool, Option(summary="Remove the pip dependency entry")] = False
+
+
+@dataclass(frozen=True, slots=True)
+class ManifestUpdateOutput:
+    """dev manifest 寫入類指令輸出 DTO。"""
+
+    module_id: str
+    manifest_uri: str
+    changed: bool
+    updated_fields: tuple[str, ...] = ()
+
+    def render_text(self) -> str:
+        """渲染 manifest 穿隧更新結果。"""
+        if not self.changed:
+            return f"[OK] No manifest changes applied for '{self.module_id}' ({self.manifest_uri})."
+        return f"[OK] Updated manifest for '{self.module_id}' ({', '.join(self.updated_fields)}) -> {self.manifest_uri}"
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseCheckInput:
+    """dev release-check 指令輸入 DTO（預設純靜態快檢，選配 --with-tests 觸發測試）。"""
+
+    name: Annotated[Optional[str], Arg(summary="Target module ID under module.source://")] = None
+    all: Annotated[bool, Option(short="a", summary="Check all modules with pending changes")] = False
+    with_tests: Annotated[bool, Option(summary="Also run dev test (daily track) during release-check")] = False
+    all_scopes: Annotated[bool, Option(summary="When --with-tests is set, run all test scopes")] = False
+
+
+@dataclass(frozen=True, slots=True)
+class ModuleReleaseCheckReport:
+    """單一模組發布預檢報告 DTO。"""
+
+    module_id: str
+    ok: bool
+    current_version: str = ""
+    target_version: str = ""
+    bump: str = ""
+    urgency: str = ""
+    change_count: int = 0
+    errors: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseCheckOutput:
+    """dev release-check 指令輸出 DTO。"""
+
+    reports: tuple[ModuleReleaseCheckReport, ...]
+
+    @property
+    def all_ok(self) -> bool:
+        """全部目標模組預檢通過時回傳 True。"""
+        return bool(self.reports) and all(rep.ok for rep in self.reports)
+
+    def exit_code(self) -> int:
+        """全部通過回傳 0，否則回傳 1。"""
+        return 0 if self.all_ok else 1
+
+    def render_text(self) -> str:
+        """渲染發布預檢摘要。"""
+        lines: list[str] = []
+        for rep in self.reports:
+            if rep.ok:
+                lines.append(
+                    f"[PASS] {rep.module_id}: {rep.current_version} -> {rep.target_version} "
+                    f"(bump={rep.bump}, urgency={rep.urgency}, changes={rep.change_count})"
+                )
+            else:
+                lines.append(f"[FAIL] {rep.module_id}")
+                for err in rep.errors:
+                    lines.append(f"  - {err}")
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseModuleInput:
+    """dev release 指令輸入 DTO（純淨打 module.release:// 並發射 DEV_MODULE_RELEASED_EVENT）。"""
+
+    name: Annotated[Optional[str], Arg(summary="Target module ID under module.source://")] = None
+    all: Annotated[bool, Option(short="a", summary="Release all modules with pending changes in DAG order")] = False
+    dry_run: Annotated[bool, Option(summary="Compute folded versions and run checks without mutating disk")] = False
+    with_tests: Annotated[bool, Option(summary="Run dev test before releasing")] = False
+    all_scopes: Annotated[bool, Option(summary="When --with-tests is set, run all test scopes")] = False
+    sync_launcher: Annotated[bool, Option(summary="Copy yscb.host://yscb.py to module.release://yscb.py")] = False
+
+
+@dataclass(frozen=True, slots=True)
+class ReleasedModuleRecord:
+    """單一模組發布成果紀錄 DTO。"""
+
+    module_id: str
+    ok: bool
+    old_version: str = ""
+    new_version: str = ""
+    zip_uri: str = ""
+    index_uri: str = ""
+    sha256: str = ""
+    file_count: int = 0
+    urgency: str = ""
+    summary: str = ""
+    pruned_versions: tuple[str, ...] = ()
+    dry_run: bool = False
+    error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseModuleOutput:
+    """dev release 指令輸出 DTO。"""
+
+    results: tuple[ReleasedModuleRecord, ...]
+    launcher_synced: bool = False
+    launcher_uri: str = ""
+
+    @property
+    def all_ok(self) -> bool:
+        """全部目標模組發布成功時回傳 True。"""
+        return bool(self.results) and all(item.ok for item in self.results)
+
+    def exit_code(self) -> int:
+        """全部成功回傳 0，否則回傳 1。"""
+        return 0 if self.all_ok else 1
+
+    def render_text(self) -> str:
+        """渲染發布結果摘要。"""
+        lines: list[str] = []
+        for item in self.results:
+            if item.ok:
+                tag = "[DRY-RUN]" if item.dry_run else "[RELEASED]"
+                pruned = f", pruned={len(item.pruned_versions)}" if item.pruned_versions else ""
+                sha_p = f", sha256={item.sha256[:12]}..." if item.sha256 else ""
+                lines.append(
+                    f"{tag} {item.module_id}: {item.old_version} -> {item.new_version} "
+                    f"({item.urgency}{sha_p}{pruned}) -> {item.zip_uri}"
+                )
+            else:
+                lines.append(f"[FAIL] {item.module_id}: {item.error}")
+        if self.launcher_synced and self.launcher_uri:
+            lines.append(f"[OK] Synced launcher -> {self.launcher_uri}")
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True, slots=True)
+class IndexPatchInput:
+    """dev index-patch 指令輸入 DTO（事後穿隧修補 module.release://<mod>/index.json）。"""
+
+    name: Annotated[str, Arg(summary="Target module ID")]
+    ver: Annotated[str, Option(summary="Target released SemVer4 version to patch")]
+    status: Annotated[Optional[str], Option(summary="Patch release status: active | pruned")] = None
+    yanked: Annotated[Optional[bool], Option(summary="Mark version yanked (--yanked / --no-yanked)")] = None
+    urgency: Annotated[Optional[str], Option(summary="Patch urgency: critical | recommended | optional")] = None
+    summary: Annotated[Optional[str], Option(summary="Patch release summary")] = None
+    dep: Annotated[tuple[str, ...], Option(summary="Repeatable dependency override 'mod=constraint' (or 'mod=' to remove)")] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class IndexPatchOutput:
+    """dev index-patch 指令輸出 DTO。"""
+
+    module_id: str
+    version: str
+    index_uri: str
+    status: str
+    yanked: bool
+    urgency: str
+    summary: str
+    dependencies: Mapping[str, str] = field(default_factory=dict)
+
+    def render_text(self) -> str:
+        """渲染 index-patch 結果摘要。"""
+        return (
+            f"[OK] Patched {self.module_id}@{self.version} "
+            f"(status={self.status}, yanked={self.yanked}, urgency={self.urgency}) -> {self.index_uri}"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ModuleReleasedEventPayload:
+    """dev.module_released 強型別領域事件載荷（供下游發布／版控訂閱者消費）。"""
+
+    module_id: str
+    old_version: str
+    new_version: str
+    zip_uri: str
+    index_uri: str
+    sha256: str
+    urgency: str
+    summary: str
+    pruned_versions: tuple[str, ...] = ()
+
+
+DEV_MODULE_RELEASED_EVENT: Final[EventMetadata[ModuleReleasedEventPayload]] = define_event(
+    "dev.module_released",
+    ModuleReleasedEventPayload,
+    ordered=True,
+    description="Emitted in topological order after dev release publishes a module archive and index.json.",
+)
+
 DEV_CREATE_REF: Final[TaskRef[CreateModuleInput, CreateModuleOutput]] = TaskRef(
     task_id="dev.create",
     input_type=CreateModuleInput,
@@ -365,11 +747,68 @@ DEV_TEST_REF: Final[TaskRef[TestModuleInput, TestModuleOutput]] = TaskRef(
     input_type=TestModuleInput,
     output_type=TestModuleOutput,
 )
+DEV_CHANGE_ADD_REF: Final[TaskRef[ChangeAddInput, ChangeAddOutput]] = TaskRef(
+    task_id="dev.change.add",
+    input_type=ChangeAddInput,
+    output_type=ChangeAddOutput,
+)
+DEV_CHANGE_LIST_REF: Final[TaskRef[ChangeListInput, ChangeListOutput]] = TaskRef(
+    task_id="dev.change.list",
+    input_type=ChangeListInput,
+    output_type=ChangeListOutput,
+)
+DEV_CHANGE_CLEAR_REF: Final[TaskRef[ChangeClearInput, ChangeClearOutput]] = TaskRef(
+    task_id="dev.change.clear",
+    input_type=ChangeClearInput,
+    output_type=ChangeClearOutput,
+)
+DEV_MANIFEST_SHOW_REF: Final[TaskRef[ManifestShowInput, ManifestShowOutput]] = TaskRef(
+    task_id="dev.manifest.show",
+    input_type=ManifestShowInput,
+    output_type=ManifestShowOutput,
+)
+DEV_MANIFEST_SET_REF: Final[TaskRef[ManifestSetInput, ManifestUpdateOutput]] = TaskRef(
+    task_id="dev.manifest.set",
+    input_type=ManifestSetInput,
+    output_type=ManifestUpdateOutput,
+)
+DEV_MANIFEST_DEP_REF: Final[TaskRef[ManifestDepInput, ManifestUpdateOutput]] = TaskRef(
+    task_id="dev.manifest.dep",
+    input_type=ManifestDepInput,
+    output_type=ManifestUpdateOutput,
+)
+DEV_MANIFEST_PIP_REF: Final[TaskRef[ManifestPipInput, ManifestUpdateOutput]] = TaskRef(
+    task_id="dev.manifest.pip",
+    input_type=ManifestPipInput,
+    output_type=ManifestUpdateOutput,
+)
+DEV_RELEASE_CHECK_REF: Final[TaskRef[ReleaseCheckInput, ReleaseCheckOutput]] = TaskRef(
+    task_id="dev.release_check",
+    input_type=ReleaseCheckInput,
+    output_type=ReleaseCheckOutput,
+)
+DEV_RELEASE_REF: Final[TaskRef[ReleaseModuleInput, ReleaseModuleOutput]] = TaskRef(
+    task_id="dev.release",
+    input_type=ReleaseModuleInput,
+    output_type=ReleaseModuleOutput,
+)
+DEV_INDEX_PATCH_REF: Final[TaskRef[IndexPatchInput, IndexPatchOutput]] = TaskRef(
+    task_id="dev.index_patch",
+    input_type=IndexPatchInput,
+    output_type=IndexPatchOutput,
+)
 
 __all__: tuple[str, ...] = (
     "BuildModuleInput",
     "BuildModuleOutput",
     "BuiltModuleRecord",
+    "ChangeAddInput",
+    "ChangeAddOutput",
+    "ChangeClearInput",
+    "ChangeClearOutput",
+    "ChangeListInput",
+    "ChangeListOutput",
+    "ChangeRecord",
     "CheckConfig",
     "CheckIssue",
     "CheckModuleInput",
@@ -378,12 +817,41 @@ __all__: tuple[str, ...] = (
     "CreateModuleInput",
     "CreateModuleOutput",
     "DEV_BUILD_REF",
+    "DEV_CHANGE_ADD_REF",
+    "DEV_CHANGE_CLEAR_REF",
+    "DEV_CHANGE_LIST_REF",
     "DEV_CHECK_REF",
     "DEV_CREATE_REF",
+    "DEV_INDEX_PATCH_REF",
+    "DEV_MANIFEST_DEP_REF",
+    "DEV_MANIFEST_PIP_REF",
+    "DEV_MANIFEST_SET_REF",
+    "DEV_MANIFEST_SHOW_REF",
+    "DEV_MODULE_RELEASED_EVENT",
+    "DEV_RELEASE_CHECK_REF",
+    "DEV_RELEASE_REF",
     "DEV_TEST_REF",
     "DevConfig",
+    "IndexPatchInput",
+    "IndexPatchOutput",
+    "ManifestDepInput",
+    "ManifestPipInput",
+    "ManifestSetInput",
+    "ManifestShowInput",
+    "ManifestShowOutput",
+    "ManifestUpdateOutput",
+    "ModuleChangesSummary",
     "ModuleCheckReport",
+    "ModuleReleaseCheckReport",
+    "ModuleReleasedEventPayload",
     "ModuleTestReport",
+    "ReleaseCheckInput",
+    "ReleaseCheckOutput",
+    "ReleaseConfig",
+    "ReleaseModuleInput",
+    "ReleaseModuleOutput",
+    "ReleaseRetentionConfig",
+    "ReleasedModuleRecord",
     "TestCaseRecord",
     "TestConfig",
     "TestModuleInput",

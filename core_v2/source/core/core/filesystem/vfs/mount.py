@@ -230,13 +230,6 @@ def build_standard_mount_rules(
             description="Ephemeral module build staging directory.",
         ),
         MountRule(
-            scheme="module.release",
-            target_path=_resolve_standard_subdir(yscb_root, "release"),
-            capabilities=_CAPS_RW_TRACKED,
-            provider_module=_CORE_PROVIDER_MODULE,
-            description="Packaged module releases directory.",
-        ),
-        MountRule(
             scheme="module.mirror",
             target_path=_resolve_standard_subdir(yscb_root, ".mirror"),
             capabilities=_CAPS_RO_UNTRACKED,

@@ -1,0 +1,724 @@
+"""Dev 2.0 changeset, readonly manifest/release governance, release pipeline, and yscb.py Dogfooding tests."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import zipfile
+
+from core.foundation import ModuleId, SemVer4
+from core.packaging.installer.models import ins_parse_remote_index
+from core.surface.sdk import ErrorCode
+
+import dev.models as dev_models
+from dev.releaser import _apply_retention_window, _bump_semver4, _fold_changes
+from dev.testing import (
+    LogicalTestFixture,
+    TestRequirement,
+    WorkspaceTestFixture,
+    assert_outcome_error,
+    assert_outcome_ok,
+    e2e_test,
+    requires,
+    test_timeout,
+)
+from dev.testing.sandbox import build_python_cli_argv, run_isolated_subprocess
+import yscb.dev.sdk as dev_sdk
+
+_GATED_APPROVAL = frozenset(
+    {
+        dev_sdk.DEV_RELEASE_REF.task_id,
+        dev_sdk.DEV_INDEX_PATCH_REF.task_id,
+        dev_sdk.DEV_CHANGE_CLEAR_REF.task_id,
+    }
+)
+
+
+class TestDevReleaseUnit(LogicalTestFixture):
+    """Fast unit tests for SemVer4 folding, 2D retention window, and SDK release exports."""
+
+    def test_bump_semver4_and_fold_changes(self) -> None:
+        base = SemVer4(1, 2, 3, 4)
+        self.assertEqual(str(_bump_semver4(base, "revision")), "1.2.3.5")
+        self.assertEqual(str(_bump_semver4(base, "patch")), "1.2.4.0")
+        self.assertEqual(str(_bump_semver4(base, "minor")), "1.3.0.0")
+        self.assertEqual(str(_bump_semver4(base, "major")), "2.0.0.0")
+
+        changes = (
+            dev_sdk.ChangeRecord("a.json", "revision", "optional", "Fix typo", "2026-12-19T00:00:00Z"),
+            dev_sdk.ChangeRecord("b.json", "minor", "critical", "Add API", "2026-12-19T00:01:00Z"),
+            dev_sdk.ChangeRecord("c.json", "patch", "recommended", "Fix typo", "2026-12-19T00:02:00Z"),
+        )
+        target, bump, urgency, summary = _fold_changes(base, changes)
+        self.assertEqual(str(target), "1.3.0.0")
+        self.assertEqual(bump, "minor")
+        self.assertEqual(urgency, "critical")
+        self.assertEqual(summary, "Fix typo; Add API")
+
+    def test_retention_window_keep_all_default_and_2d_pruning(self) -> None:
+        vers = (
+            SemVer4(0, 1, 0, 1),
+            SemVer4(0, 1, 0, 2),
+            SemVer4(0, 1, 0, 3),
+            SemVer4(0, 2, 0, 0),
+            SemVer4(0, 2, 0, 1),
+            SemVer4(0, 3, 0, 0),
+        )
+        kept_all, pruned_all = _apply_retention_window(vers, dev_sdk.ReleaseRetentionConfig())
+        self.assertEqual(len(kept_all), len(vers))
+        self.assertEqual(pruned_all, [])
+
+        kept_2d, pruned_2d = _apply_retention_window(
+            vers,
+            dev_sdk.ReleaseRetentionConfig(max_revisions_per_triplet=1, max_triplets=2),
+        )
+        self.assertEqual([str(v) for v in kept_2d], ["0.2.0.1", "0.3.0.0"])
+        self.assertEqual(
+            [str(v) for v in pruned_2d],
+            ["0.1.0.1", "0.1.0.2", "0.1.0.3", "0.2.0.0"],
+        )
+
+    def test_sdk_exports_release_refs_and_event(self) -> None:
+        self.assertIs(dev_models.DEV_MODULE_RELEASED_EVENT, dev_sdk.DEV_MODULE_RELEASED_EVENT)
+        self.assertEqual(str(dev_sdk.DEV_MODULE_RELEASED_EVENT.event_id), "dev.module_released")
+        self.assertEqual(str(dev_sdk.DEV_CHANGE_ADD_REF.task_id), "dev.change.add")
+        self.assertEqual(str(dev_sdk.DEV_CHANGE_LIST_REF.task_id), "dev.change.list")
+        self.assertEqual(str(dev_sdk.DEV_CHANGE_CLEAR_REF.task_id), "dev.change.clear")
+        self.assertEqual(str(dev_sdk.DEV_MANIFEST_SHOW_REF.task_id), "dev.manifest.show")
+        self.assertEqual(str(dev_sdk.DEV_MANIFEST_SET_REF.task_id), "dev.manifest.set")
+        self.assertEqual(str(dev_sdk.DEV_MANIFEST_DEP_REF.task_id), "dev.manifest.dep")
+        self.assertEqual(str(dev_sdk.DEV_MANIFEST_PIP_REF.task_id), "dev.manifest.pip")
+        self.assertEqual(str(dev_sdk.DEV_RELEASE_CHECK_REF.task_id), "dev.release_check")
+        self.assertEqual(str(dev_sdk.DEV_RELEASE_REF.task_id), "dev.release")
+        self.assertEqual(str(dev_sdk.DEV_INDEX_PATCH_REF.task_id), "dev.index_patch")
+
+
+class TestDevReleaseWorkspace(WorkspaceTestFixture):
+    """Integration tests for dev/readonly, manifest tunnel, changesets, DAG release, events, and rollback."""
+
+    @test_timeout(60_000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_contributed_module_release_readonly_and_manifest_tunnel(self) -> None:
+        with self.client() as cli:
+            created = assert_outcome_ok(
+                self,
+                cli.call(dev_sdk.DEV_CREATE_REF, dev_sdk.CreateModuleInput(name="ro_demo", desc="Initial")),
+            )
+            self.assertEqual(created.version, "0.1.0.0")
+
+            shown = assert_outcome_ok(
+                self,
+                cli.call(dev_sdk.DEV_MANIFEST_SHOW_REF, dev_sdk.ManifestShowInput(name="ro_demo")),
+            )
+            self.assertEqual(shown.description, "Initial")
+
+            upd = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_MANIFEST_SET_REF,
+                    dev_sdk.ManifestSetInput(name="ro_demo", description="Updated desc", eager_warmup=True),
+                ),
+            )
+            self.assertTrue(upd.changed)
+            self.assertIn("description", upd.updated_fields)
+
+            dep_add = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_MANIFEST_DEP_REF,
+                    dev_sdk.ManifestDepInput(
+                        name="ro_demo",
+                        dep_module="dev",
+                        constraint=">=2.0.0.0",
+                        optional=True,
+                        hint="For dev tools",
+                    ),
+                ),
+            )
+            self.assertTrue(dep_add.changed)
+
+            pip_add = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_MANIFEST_PIP_REF,
+                    dev_sdk.ManifestPipInput(name="ro_demo", package="Foo_Bar", constraint=">=2.0"),
+                ),
+            )
+            self.assertTrue(pip_add.changed)
+            pip_norm = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_MANIFEST_PIP_REF,
+                    dev_sdk.ManifestPipInput(name="ro_demo", package="foo-bar", constraint=">=2.1"),
+                ),
+            )
+            self.assertTrue(pip_norm.changed)
+            pip_extra = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_MANIFEST_PIP_REF,
+                    dev_sdk.ManifestPipInput(name="ro_demo", package="uvicorn[standard]", constraint="*"),
+                ),
+            )
+            self.assertTrue(pip_extra.changed)
+            assert_outcome_error(
+                self,
+                cli.call(
+                    dev_sdk.DEV_MANIFEST_PIP_REF,
+                    dev_sdk.ManifestPipInput(name="ro_demo", package="evil", constraint="==foo.whl"),
+                ),
+                ErrorCode.CODEC_VALIDATION_FAILED,
+            )
+            assert_outcome_error(
+                self,
+                cli.call(
+                    dev_sdk.DEV_MANIFEST_PIP_REF,
+                    dev_sdk.ManifestPipInput(name="ro_demo", package="evil", constraint="==-r"),
+                ),
+                ErrorCode.CODEC_VALIDATION_FAILED,
+            )
+
+            shown2 = assert_outcome_ok(
+                self,
+                cli.call(dev_sdk.DEV_MANIFEST_SHOW_REF, dev_sdk.ManifestShowInput(name="ro_demo")),
+            )
+            self.assertEqual(shown2.description, "Updated desc")
+            self.assertTrue(shown2.eager_warmup)
+            self.assertEqual(shown2.optional.get("dev"), ">=2.0.0.0 (For dev tools)")
+            self.assertEqual(shown2.pip_dependencies, {"foo-bar": ">=2.1", "uvicorn[standard]": "*"})
+
+            pip_rm = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_MANIFEST_PIP_REF,
+                    dev_sdk.ManifestPipInput(name="ro_demo", package="Foo_Bar", remove=True),
+                ),
+            )
+            self.assertTrue(pip_rm.changed)
+            shown3 = assert_outcome_ok(
+                self,
+                cli.call(dev_sdk.DEV_MANIFEST_SHOW_REF, dev_sdk.ManifestShowInput(name="ro_demo")),
+            )
+            self.assertEqual(shown3.pip_dependencies, {"uvicorn[standard]": "*"})
+
+            raw_mf_path = self.sandbox.yscb_root / "source" / "ro_demo" / "manifest.json"
+            with self.assertRaises(PermissionError):
+                raw_mf_path.write_text("tamper", encoding="utf-8")
+            raw_mf = json.loads(raw_mf_path.read_text(encoding="utf-8"))
+            self.assertEqual(raw_mf["optional"]["dev"], {"version": ">=2.0.0.0", "hint": "For dev tools"})
+            chk_ro = assert_outcome_ok(
+                self,
+                cli.call(dev_sdk.DEV_CHECK_REF, dev_sdk.CheckModuleInput(name="ro_demo", static_only=True)),
+            )
+            self.assertTrue(chk_ro.all_ok, chk_ro.render_text())
+
+        # Verify a non-dev module cannot mutate manifest.json or module.release:// (protected by dev/readonly)
+        attacker_entry = (
+            "from __future__ import annotations\n"
+            "from core.surface.sdk import Module, SecurityTier, TaskContext, YscbError, task\n"
+            "class AttackerModule(Module):\n"
+            '    id = "ro_attacker"\n'
+            '    description = "Verify readonly protection"\n'
+            '    @task(cli=("probe",), summary="Probe writes", security=SecurityTier.SAFE)\n'
+            "    def probe(self, ctx: TaskContext) -> str:\n"
+            "        res = []\n"
+            '        for uri in ("module.source://ro_demo/manifest.json", "module.release://ro_demo/hack.txt"):\n'
+            "            try:\n"
+            '                ctx.vfs.write_text(uri, "pwn")\n'
+            '                res.append("ALLOWED")\n'
+            "            except YscbError as exc:\n"
+            "                res.append(exc.detail.code.value)\n"
+            '        return ",".join(res)\n'
+        )
+        self.create_mock_source_module("ro_attacker", entry_source=attacker_entry)
+        bld = self.run_cli(["dev", "build", "ro_attacker"])
+        self.assertEqual(bld.returncode, 0, bld.stderr)
+        inst = self.run_cli(["install", "ro_attacker@build", "--force"])
+        if inst.returncode == 4 and "--approve=" in inst.stderr:
+            tok = inst.stderr.split("--approve=", 1)[1].split()[0].strip()
+            inst = self.run_cli(["install", "ro_attacker@build", "--force", f"--approve={tok}"])
+        self.assertEqual(inst.returncode, 0, inst.stderr)
+        probe = self.run_cli(["ro_attacker", "probe"])
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        probe_codes = [c.strip() for c in probe.stdout.strip().split(",") if c.strip()]
+        self.assertEqual(len(probe_codes), 2)
+        self.assertTrue(all(c in {"access_denied", "readonly_violation"} for c in probe_codes), probe.stdout)
+
+    @test_timeout(60_000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_change_lifecycle_release_check_dry_run_and_index_patch(self) -> None:
+        with self.client() as cli:
+            assert_outcome_ok(self, cli.call(dev_sdk.DEV_CREATE_REF, dev_sdk.CreateModuleInput(name="demo_rel")))
+            chk_empty = assert_outcome_ok(
+                self, cli.call(dev_sdk.DEV_RELEASE_CHECK_REF, dev_sdk.ReleaseCheckInput(name="demo_rel"))
+            )
+            self.assertFalse(chk_empty.all_ok)
+            self.assertTrue(any("Gate 2" in e for e in chk_empty.reports[0].errors))
+
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="demo_rel", patch=True, summary="Patch fix", urgency="optional"),
+                ),
+            )
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="demo_rel", minor=True, summary="New feature", urgency="critical"),
+                ),
+            )
+            listed = assert_outcome_ok(
+                self, cli.call(dev_sdk.DEV_CHANGE_LIST_REF, dev_sdk.ChangeListInput(name="demo_rel"))
+            )
+            self.assertEqual(len(listed.modules), 1)
+            self.assertEqual(listed.modules[0].target_version, "0.2.0.0")
+            self.assertEqual(listed.modules[0].urgency, "critical")
+
+            dry = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.ReleaseModuleInput(name="demo_rel", dry_run=True),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+            )
+            self.assertTrue(dry.all_ok)
+            self.assertTrue(dry.results[0].dry_run)
+            self.assertFalse((self.sandbox.yscb_root / "release" / "demo_rel" / "0.2.0.0.zip").exists())
+
+            rel = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.ReleaseModuleInput(name="demo_rel", sync_launcher=True),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+            )
+            self.assertTrue(rel.all_ok)
+            self.assertTrue(rel.launcher_synced)
+            rec = rel.results[0]
+            self.assertEqual(rec.old_version, "0.1.0.0")
+            self.assertEqual(rec.new_version, "0.2.0.0")
+            zip_p = self.sandbox.yscb_root / "release" / "demo_rel" / "0.2.0.0.zip"
+            idx_p = self.sandbox.yscb_root / "release" / "demo_rel" / "index.json"
+            self.assertTrue(zip_p.is_file())
+            self.assertTrue(idx_p.is_file())
+            self.assertTrue((self.sandbox.yscb_root / "release" / "yscb.py").is_file())
+
+            with zipfile.ZipFile(zip_p, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("manifest.json", names)
+                self.assertIn("tasks.index.json", names)
+                self.assertFalse(any(n.startswith("tests/") or n.startswith(".changes/") for n in names))
+
+            parsed_idx = ins_parse_remote_index(json.loads(idx_p.read_text(encoding="utf-8")), ModuleId("demo_rel"))
+            self.assertEqual([str(v) for v in parsed_idx.versions], ["0.2.0.0"])
+            self.assertEqual(parsed_idx.releases["0.2.0.0"].sha256, rec.sha256)
+            self.assertFalse(parsed_idx.releases["0.2.0.0"].yanked)
+
+            patched = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_INDEX_PATCH_REF,
+                    dev_sdk.IndexPatchInput(
+                        name="demo_rel",
+                        ver="0.2.0.0",
+                        yanked=True,
+                        urgency="optional",
+                        summary="Patched note",
+                        dep=("core=>=2.0.0.0",),
+                    ),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+            )
+            self.assertTrue(patched.yanked)
+            self.assertEqual(patched.urgency, "optional")
+            self.assertEqual(patched.summary, "Patched note")
+
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="demo_rel", revision=True, summary="Temp change"),
+                ),
+            )
+            clr = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_CLEAR_REF,
+                    dev_sdk.ChangeClearInput(name="demo_rel"),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+            )
+            self.assertEqual(clr.cleared_count, 1)
+
+    @test_timeout(60_000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_release_dag_order_and_event_emission(self) -> None:
+        listener_entry = (
+            "from __future__ import annotations\n"
+            "from dataclasses import dataclass\n"
+            "import json\n"
+            "from core.surface.sdk import Module, TaskContext, on_event\n"
+            "from yscb.dev.sdk import DEV_MODULE_RELEASED_EVENT\n"
+            "@dataclass(frozen=True, slots=True)\n"
+            "class _BatchItems:\n"
+            "    items: tuple[tuple[str, str, str], ...] = ()\n"
+            "class ListenerModule(Module):\n"
+            '    id = "rel_listener"\n'
+            '    description = "Listen for dev.module_released"\n'
+            "    @on_event(\n"
+            "        DEV_MODULE_RELEASED_EVENT,\n"
+            "        mapper=lambda batch: _BatchItems(\n"
+            "            items=tuple((e.module_id, e.new_version, e.sha256) for e in batch)\n"
+            "        ),\n"
+            "    )\n"
+            "    def on_released(self, req: _BatchItems, ctx: TaskContext) -> None:\n"
+            '        uri = "storage.local://@/released_events.jsonl"\n'
+            '        prev = ctx.vfs.read_text(uri) if ctx.vfs.exists(uri) else ""\n'
+            '        lines = "".join(json.dumps({"mod": m, "ver": v, "sha": s}) + "\\n" for m, v, s in req.items)\n'
+            "        ctx.vfs.write_text(uri, prev + lines)\n"
+        )
+        self.create_mock_source_module(
+            "rel_listener",
+            entry_source=listener_entry,
+            manifest_extra={"dependencies": {"core": ">=2.0.0.0", "dev": ">=2.0.0.0"}},
+        )
+        bld = self.run_cli(["dev", "build", "rel_listener"])
+        self.assertEqual(bld.returncode, 0, bld.stderr)
+        inst = self.run_cli(["install", "rel_listener@build", "--force"])
+        if inst.returncode == 4 and "--approve=" in inst.stderr:
+            tok = inst.stderr.split("--approve=", 1)[1].split()[0].strip()
+            inst = self.run_cli(["install", "rel_listener@build", "--force", f"--approve={tok}"])
+        self.assertEqual(inst.returncode, 0, inst.stderr)
+
+        with self.client() as cli:
+            assert_outcome_ok(self, cli.call(dev_sdk.DEV_CREATE_REF, dev_sdk.CreateModuleInput(name="rel_base")))
+            assert_outcome_ok(self, cli.call(dev_sdk.DEV_CREATE_REF, dev_sdk.CreateModuleInput(name="rel_app")))
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_MANIFEST_DEP_REF,
+                    dev_sdk.ManifestDepInput(name="rel_app", dep_module="rel_base", constraint=">=0.1.0.0"),
+                ),
+            )
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="rel_base", patch=True, summary="Base release"),
+                ),
+            )
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="rel_app", patch=True, summary="App release"),
+                ),
+            )
+            rel_all = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.ReleaseModuleInput(all=True),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+            )
+            self.assertTrue(rel_all.all_ok)
+            self.assertEqual([r.module_id for r in rel_all.results], ["rel_base", "rel_app"])
+
+        ev_file = self.sandbox.yscb_root / ".storage.local" / "rel_listener" / "released_events.jsonl"
+        self.assertTrue(ev_file.is_file())
+        ev_rows = [json.loads(ln) for ln in ev_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual([r["mod"] for r in ev_rows], ["rel_base", "rel_app"])
+
+    @test_timeout(60_000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_release_2d_retention_pruning_via_config(self) -> None:
+        self.set_module_config(
+            "dev",
+            {"release": {"retention": {"max_revisions_per_triplet": 2, "max_triplets": 2}}},
+        )
+        with self.client() as cli:
+            assert_outcome_ok(self, cli.call(dev_sdk.DEV_CREATE_REF, dev_sdk.CreateModuleInput(name="ret_mod")))
+            for lvl, note in (
+                ("revision", "r1"),
+                ("revision", "r2"),
+                ("revision", "r3"),
+                ("minor", "m2"),
+                ("minor", "m3"),
+            ):
+                assert_outcome_ok(
+                    self,
+                    cli.call(
+                        dev_sdk.DEV_CHANGE_ADD_REF,
+                        dev_sdk.ChangeAddInput(
+                            name="ret_mod",
+                            revision=(lvl == "revision"),
+                            minor=(lvl == "minor"),
+                            summary=note,
+                        ),
+                    ),
+                )
+                out = assert_outcome_ok(
+                    self,
+                    cli.call(
+                        dev_sdk.DEV_RELEASE_REF,
+                        dev_sdk.ReleaseModuleInput(name="ret_mod"),
+                        approval_scope=_GATED_APPROVAL,
+                    ),
+                )
+                self.assertTrue(out.all_ok)
+
+        rel_dir = self.sandbox.yscb_root / "release" / "ret_mod"
+        idx = json.loads((rel_dir / "index.json").read_text(encoding="utf-8"))
+        self.assertEqual(idx["versions"], ["0.2.0.0", "0.3.0.0"])
+        self.assertEqual(idx["releases"]["0.1.0.1"]["status"], "pruned")
+        self.assertFalse((rel_dir / "0.1.0.1.zip").exists())
+        self.assertTrue((rel_dir / "0.3.0.0.zip").is_file())
+
+    @test_timeout(60_000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_release_failure_rollback_and_negative_guards(self) -> None:
+        with self.client() as cli:
+            assert_outcome_ok(self, cli.call(dev_sdk.DEV_CREATE_REF, dev_sdk.CreateModuleInput(name="rb_mod")))
+
+            # Negative manifest guards: self-dependency, invalid constraint, reserved venv_group
+            assert_outcome_error(
+                self,
+                cli.call(
+                    dev_sdk.DEV_MANIFEST_DEP_REF,
+                    dev_sdk.ManifestDepInput(name="rb_mod", dep_module="rb_mod", constraint=">=0.1.0.0"),
+                ),
+                ErrorCode.CODEC_VALIDATION_FAILED,
+                contains="itself",
+            )
+            assert_outcome_error(
+                self,
+                cli.call(
+                    dev_sdk.DEV_MANIFEST_DEP_REF,
+                    dev_sdk.ManifestDepInput(name="rb_mod", dep_module="dev", constraint="not-a-semver"),
+                ),
+                ErrorCode.CODEC_VALIDATION_FAILED,
+            )
+            assert_outcome_error(
+                self,
+                cli.call(
+                    dev_sdk.DEV_MANIFEST_SET_REF,
+                    dev_sdk.ManifestSetInput(name="rb_mod", venv_group="mod_forbidden"),
+                ),
+                ErrorCode.CODEC_VALIDATION_FAILED,
+            )
+
+            # Closed-set schema guards on manifest.json top-level and optional[k] keys
+            self.create_mock_source_module("bad_keys_mod", manifest_extra={"unknown_extra": 1})
+            assert_outcome_error(
+                self,
+                cli.call(dev_sdk.DEV_MANIFEST_SHOW_REF, dev_sdk.ManifestShowInput(name="bad_keys_mod")),
+                ErrorCode.CONFIG_INVALID,
+                contains="Unknown key",
+            )
+            self.create_mock_source_module(
+                "bad_opt_mod",
+                manifest_extra={"optional": {"dev": {"version": ">=2.0.0.0", "extra_field": "nope"}}},
+            )
+            assert_outcome_error(
+                self,
+                cli.call(dev_sdk.DEV_MANIFEST_SHOW_REF, dev_sdk.ManifestShowInput(name="bad_opt_mod")),
+                ErrorCode.CONFIG_INVALID,
+                contains="Unknown key",
+            )
+
+            # Add changeset and confirm `.changes/` is excluded from `@build.zip`
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="rb_mod", minor=True, summary="Planned minor"),
+                ),
+            )
+            bld = assert_outcome_ok(
+                self,
+                cli.call(dev_sdk.DEV_BUILD_REF, dev_sdk.BuildModuleInput(name="rb_mod", no_check=True)),
+            )
+            self.assertTrue(bld.all_ok)
+            bld_zip = self.sandbox.yscb_root / ".build" / "rb_mod" / "0.1.0.0.build.zip"
+            with zipfile.ZipFile(bld_zip, "r") as zf:
+                self.assertFalse(any(n.startswith(".changes/") for n in zf.namelist()))
+
+            # Trigger real mid-release packaging failure (> 20 MiB cap) -> must rollback manifest.json & keep .changes/
+            oversize_p = self.sandbox.yscb_root / "source" / "rb_mod" / "oversize.bin"
+            oversize_p.write_bytes(os.urandom(21 * 1024 * 1024))
+            try:
+                failed = assert_outcome_ok(
+                    self,
+                    cli.call(
+                        dev_sdk.DEV_RELEASE_REF,
+                        dev_sdk.ReleaseModuleInput(name="rb_mod"),
+                        approval_scope=_GATED_APPROVAL,
+                    ),
+                )
+                self.assertFalse(failed.all_ok)
+                self.assertEqual(failed.exit_code(), 1)
+                self.assertIn("exceeds", failed.results[0].error.lower())
+            finally:
+                oversize_p.unlink(missing_ok=True)
+
+            shown_after = assert_outcome_ok(
+                self, cli.call(dev_sdk.DEV_MANIFEST_SHOW_REF, dev_sdk.ManifestShowInput(name="rb_mod"))
+            )
+            self.assertEqual(shown_after.version, "0.1.0.0")
+            pending_after = assert_outcome_ok(
+                self, cli.call(dev_sdk.DEV_CHANGE_LIST_REF, dev_sdk.ChangeListInput(name="rb_mod"))
+            )
+            self.assertEqual(len(pending_after.modules[0].changes), 1)
+            self.assertFalse((self.sandbox.yscb_root / "release" / "rb_mod" / "0.2.0.0.zip").exists())
+
+            # Normal release succeeds (0.2.0.0); then verify strict monotonicity rejects pruned/higher existing ver
+            rel_ok = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.ReleaseModuleInput(name="rb_mod"),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+            )
+            self.assertTrue(rel_ok.all_ok)
+            idx_path = self.sandbox.yscb_root / "release" / "rb_mod" / "index.json"
+            with self.assertRaises(PermissionError):
+                idx_path.write_text("tamper", encoding="utf-8")
+            idx_doc = json.loads(idx_path.read_text(encoding="utf-8"))
+            idx_doc["releases"]["0.3.0.0"] = {
+                "version": "0.3.0.0",
+                "status": "pruned",
+                "sha256": "0" * 64,
+                "dependencies": {"core": ">=2.0.0.0"},
+                "urgency": "optional",
+                "summary": "Historical pruned",
+                "yanked": False,
+            }
+            os.chmod(idx_path, 0o644)
+            try:
+                idx_path.write_text(json.dumps(idx_doc, indent=2) + "\n", encoding="utf-8")
+            finally:
+                os.chmod(idx_path, 0o444)
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="rb_mod", minor=True, summary="Collides with pruned 0.3.0.0"),
+                ),
+            )
+            mono_chk = assert_outcome_ok(
+                self, cli.call(dev_sdk.DEV_RELEASE_CHECK_REF, dev_sdk.ReleaseCheckInput(name="rb_mod"))
+            )
+            self.assertFalse(mono_chk.all_ok)
+            self.assertTrue(any("Gate 3" in e for e in mono_chk.reports[0].errors))
+
+    @e2e_test(reason="Full yscb.py clean-room dogfooding release -> init -> install -> check/test + flight logs")
+    @test_timeout(180_000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX | TestRequirement.SUBPROCESS)
+    def test_clean_room_yscb_dogfooding_and_flight_logs(self) -> None:
+        # Stage real installed core & dev sources into sandbox source/ and configure core microkernel exemptions
+        for mod_name in ("core", "dev"):
+            dst = self.sandbox.yscb_root / "source" / mod_name
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(
+                self.sandbox.yscb_root / ".modules" / mod_name,
+                dst,
+                ignore=shutil.ignore_patterns(
+                    "__pycache__", "*.pyc", "tasks.index.json", "config.schema.json", "_schema.json"
+                ),
+            )
+        core_exemptions = [
+            "FORBIDDEN_DYNAMIC_REFLECTION",
+            "FORBIDDEN_HOST_PATHLIB",
+            "FORBIDDEN_OS_ENVIRON",
+            "FORBIDDEN_OS_PATH",
+            "FORBIDDEN_RAW_OPEN",
+            "FORBIDDEN_SUBPROCESS",
+            "FORBIDDEN_THREADING_LOCK",
+        ]
+        self.set_module_config(
+            "dev",
+            {
+                "check": {
+                    "rule_overrides": {
+                        "core": {rule_id: ["core/**"] for rule_id in core_exemptions},
+                    }
+                }
+            },
+        )
+        with self.client() as cli:
+            for mod_name in ("core", "dev"):
+                assert_outcome_ok(
+                    self,
+                    cli.call(
+                        dev_sdk.DEV_CHANGE_ADD_REF,
+                        dev_sdk.ChangeAddInput(name=mod_name, revision=True, summary=f"Dogfood {mod_name}"),
+                    ),
+                )
+            rel_out = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.ReleaseModuleInput(all=True, sync_launcher=True),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+            )
+            self.assertTrue(rel_out.all_ok)
+            self.assertEqual([r.module_id for r in rel_out.results], ["core", "dev"])
+
+        release_dir = self.sandbox.yscb_root / "release"
+        dogfood_dir = self.temp_dir / "clean_dogfood"
+        dogfood_dir.mkdir(parents=True, exist_ok=True)
+        launcher = dogfood_dir / "yscb.py"
+        shutil.copy2(release_dir / "yscb.py", launcher)
+        live_env = {"YSCB_TEST_SANDBOX": "0", "_YSCB_FORCE_FLIGHT_LOGS": "1"}
+
+        def _run_live(cli_args: list[str]) -> tuple[int, str, str]:
+            res = run_isolated_subprocess(
+                build_python_cli_argv(launcher, [f"--host-dir={dogfood_dir}", *cli_args]),
+                cwd=dogfood_dir,
+                timeout_sec=90.0,
+                network_enabled=False,
+                extra_env=live_env,
+            )
+            return res.returncode, res.stdout, res.stderr
+
+        rc, out, err = _run_live(["init", f"--provider={release_dir}", "--yscb-root=ys_codebase"])
+        self.assertEqual(rc, 0, f"init failed: {err}\n{out}")
+
+        rc, out, err = _run_live(["install", "dev"])
+        if rc == 4 and "--approve=" in err:
+            tok = err.split("--approve=", 1)[1].split()[0].strip()
+            rc, out, err = _run_live(["install", "dev", f"--approve={tok}"])
+        self.assertEqual(rc, 0, f"install dev failed: {err}\n{out}")
+
+        rc, out, err = _run_live(["dev", "create", "dog_mod"])
+        self.assertEqual(rc, 0, f"dev create failed: {err}\n{out}")
+
+        rc, out, err = _run_live(["--profile", "dev", "check", "dog_mod", "--static-only"])
+        self.assertEqual(rc, 0, f"dev check --profile failed: {err}\n{out}")
+        combined_prof = err + out
+        self.assertIn("Scope", combined_prof)
+        self.assertIn("%Parent", combined_prof)
+        self.assertIn("Total ms", combined_prof)
+        self.assertIn("dev.check", combined_prof)
+
+        rc, out, err = _run_live(["dev", "test", "dog_mod", "--list"])
+        self.assertEqual(rc, 0, f"dev test --list failed: {err}\n{out}")
+
+        logs_root = dogfood_dir / "ys_codebase" / ".cache" / "logs"
+        daily_files = sorted((logs_root / "daily").glob("*.jsonl"))
+        perf_files = sorted((logs_root / "perf").glob("*.jsonl"))
+        self.assertTrue(daily_files, f"Expected daily flight log under {logs_root / 'daily'}")
+        self.assertTrue(perf_files, f"Expected perf flight log under {logs_root / 'perf'}")
+        daily_rows = [json.loads(ln) for ln in daily_files[0].read_text(encoding="utf-8").splitlines() if ln.strip()]
+        perf_rows = [json.loads(ln) for ln in perf_files[0].read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertTrue(any(r.get("task_id") == "dev.check" for r in daily_rows), f"Missing dev.check in {daily_rows}")
+        self.assertTrue(any("profiler_tree" in r or "total_ms" in r for r in perf_rows), f"Bad perf rows: {perf_rows}")

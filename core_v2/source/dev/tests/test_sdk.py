@@ -18,6 +18,7 @@ from dev.testing import (
     assert_outcome_error,
     assert_outcome_ok,
     requires,
+    test_timeout,
 )
 import yscb.dev.sdk as dev_sdk
 
@@ -74,6 +75,7 @@ class TestDevSdkPureContract(LogicalTestFixture):
 class TestDevSdkCrossModuleCall(WorkspaceTestFixture):
     """Verify downstream module imports `yscb.dev.sdk` and invokes `dev` tasks via `ctx.call`."""
 
+    @test_timeout(60_000)
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
     def test_downstream_module_calls_dev_via_public_sdk(self) -> None:
         consumer_entry = (

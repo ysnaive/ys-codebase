@@ -375,11 +375,21 @@ def _build_extra_mount_rules(
         | VfsCapabilities.GIT_TRACKED
     )
     for item in extract_validated_uri_schemes(host_dir, cfg_store, core_agg):
+        eff_target_path = item.target_path
+        eff_target_uri = item.target_uri
+        if eff_target_path is None and eff_target_uri is not None and eff_target_uri.scheme == "yscb":
+            if not eff_target_uri.rel_path:
+                continue
+            mat_hp = try_resolve_contained_subpath(yscb_root, *eff_target_uri.rel_path.split("/"))
+            if mat_hp is None:
+                continue
+            eff_target_path = mat_hp
+            eff_target_uri = None
         try:
             cand_rule = MountRule(
                 scheme=item.scheme,
-                target_path=item.target_path,
-                target_uri=item.target_uri,
+                target_path=eff_target_path,
+                target_uri=eff_target_uri,
                 capabilities=caps,
                 provider_module=item.provider_module,
                 config_binding=item.config_binding,
@@ -414,7 +424,11 @@ def _build_extra_mount_rules(
     return tuple(rules)
 
 
-def _extract_contributed_spaces(core_agg: AggregatedContributes) -> tuple[SpaceSpec, ...]:
+def _extract_contributed_spaces(
+    core_agg: AggregatedContributes,
+    *,
+    authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
+) -> tuple[SpaceSpec, ...]:
     """入貢獻->轉SpaceSpec->回tuple"""
     return tuple(
         SpaceSpec(
@@ -428,7 +442,10 @@ def _extract_contributed_spaces(core_agg: AggregatedContributes) -> tuple[SpaceS
             hash_policy=HashPolicy(item.hash_policy_name),
             description=item.description,
         )
-        for item in extract_parsed_space_contributions(core_agg)
+        for item in extract_parsed_space_contributions(
+            core_agg,
+            authorized_readonly_schemes=authorized_readonly_schemes,
+        )
     )
 
 
@@ -1078,10 +1095,15 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 self._env_gc = EnvGarbageCollector(self._env_pool)
 
                 manifests_map = self._discover_allowed_manifests()
+                init_acc_policy = resolve_vfs_access_policy(self._config_store)
+                init_auth_ro = {
+                    mid.value: schs for mid, schs in init_acc_policy.extra_writable_schemes.items()
+                }
                 self._contributes = ContributesAggregator(
                     yscb_root=yscb_root,
                     manifests=tuple(manifests_map.values()),
                     live_specs=self._live_specs,
+                    authorized_readonly_schemes=init_auth_ro,
                 )
                 core_agg = _safe_aggregate_core(self._contributes)
                 self._rebuild_vfs_from_core_agg(core_agg)
@@ -1235,6 +1257,9 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         if len(self._retired_custom_mount_roots) > 64:
             del self._retired_custom_mount_roots[:-64]
         acc_policy = resolve_vfs_access_policy(self._config_store)
+        self._authorized_readonly_schemes: dict[str, frozenset[str]] = {
+            mid.value: schs for mid, schs in acc_policy.extra_writable_schemes.items()
+        }
         self._vfs_hub = VfsHub(
             self._mount_table,
             readonly_policy=self._readonly_policy,
@@ -1245,11 +1270,15 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
 
     def _rebuild_space_and_services_locked(self, core_agg: AggregatedContributes) -> None:
         """入貢獻->持鎖建空間與工廠->回None"""
-        static_spaces = _extract_contributed_spaces(core_agg)
+        static_spaces = _extract_contributed_spaces(
+            core_agg,
+            authorized_readonly_schemes=self._authorized_readonly_schemes,
+        )
         self._space_registry = SpaceRegistry(
             self._kernel_vfs,
             self._space_db,
             static_specs=static_spaces,
+            authorized_readonly_schemes=self._authorized_readonly_schemes,
         )
         self._gitignore = GitignoreMaterializer(self._space_registry, self._kernel_vfs)
         self._package_engine = OfflinePackageEngine(
@@ -1575,6 +1604,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         allow_any_module_storage: bool = False,
     ) -> bool:
         """入hp->判控制面路徑->回bool"""
+        owner_auth = self._authorized_readonly_schemes.get(owner, frozenset()) if owner else frozenset()
         return is_control_plane_reserved_path(
             hp,
             yscb_root=self._yscb_root,
@@ -1583,6 +1613,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             project_root_disabled=self._project_root_disabled,
             owner=owner,
             allow_any_module_storage=allow_any_module_storage,
+            authorized_schemes=owner_auth,
         )
 
     def _rebind_readonly_matcher(self) -> None:
@@ -2385,10 +2416,15 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 if not self._closed and not self._closing:
                     self._config_store.reload()
                     fresh_mfs = self._discover_allowed_manifests()
+                    fresh_acc_policy = resolve_vfs_access_policy(self._config_store)
+                    fresh_auth_ro = {
+                        mid.value: schs for mid, schs in fresh_acc_policy.extra_writable_schemes.items()
+                    }
                     self._contributes = ContributesAggregator(
                         yscb_root=self._yscb_root,
                         manifests=tuple(fresh_mfs.values()),
                         live_specs=self._live_specs,
+                        authorized_readonly_schemes=fresh_auth_ro,
                     )
                     core_agg = _safe_aggregate_core(self._contributes)
                     self._rebuild_vfs_from_core_agg(core_agg)
@@ -2447,9 +2483,14 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             self._module_provider_opt.invalidate_cache()
         self._config_store.reload()
         manifests_map = self._discover_allowed_manifests()
+        ref_acc_policy = resolve_vfs_access_policy(self._config_store)
+        ref_auth_ro = {
+            mid.value: schs for mid, schs in ref_acc_policy.extra_writable_schemes.items()
+        }
         self._contributes.reload(
             manifests=tuple(manifests_map.values()),
             live_specs=self._live_specs,
+            authorized_readonly_schemes=ref_auth_ro,
         )
         core_agg = _safe_aggregate_core(self._contributes)
         self._rebuild_vfs_from_core_agg(core_agg)
@@ -2579,11 +2620,15 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                     str(s.space_id): s for s in self._space_registry.list_spaces() if s.space_id.owner != ""
                 }
                 core_agg = _safe_aggregate_core(self._contributes)
-                static_spaces = _extract_contributed_spaces(core_agg)
+                static_spaces = _extract_contributed_spaces(
+                    core_agg,
+                    authorized_readonly_schemes=self._authorized_readonly_schemes,
+                )
                 self._space_registry = SpaceRegistry(
                     self._kernel_vfs,
                     self._space_db,
                     static_specs=static_spaces,
+                    authorized_readonly_schemes=self._authorized_readonly_schemes,
                 )
                 self._space_scanner = SpaceScanner(
                     self._space_registry,

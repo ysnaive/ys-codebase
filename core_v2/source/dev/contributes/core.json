@@ -1,0 +1,21 @@
+{
+  "uri_schemes": {
+    "module.release": {
+      "target_uri": "yscb://release",
+      "description": "Packaged module releases directory owned by dev."
+    }
+  },
+  "spaces": {
+    "readonly": {
+      "entries": [
+        "module.release://",
+        "module.source://"
+      ],
+      "include": [
+        "module.release://**",
+        "module.source://*/manifest.json"
+      ],
+      "description": "Dev-governed readonly protection for released packages/ledgers and module manifests."
+    }
+  }
+}
