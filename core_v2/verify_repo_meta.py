@@ -1223,7 +1223,9 @@ def _build_spec_eval_ns(kernel_mods: Sequence[object]) -> dict[str, object]:
     return merged
 
 
-_DRAFT_SPECS: Final[frozenset[str]] = frozenset()
+_DRAFT_SPECS: Final[frozenset[str]] = frozenset({
+    "ast/ast.md",
+})
 _NON_CORE_ACTIVE_SPECS: Final[frozenset[str]] = frozenset({
     "dev/dev.md",
 })
