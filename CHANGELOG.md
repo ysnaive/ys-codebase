@@ -1,5 +1,12 @@
 # 專案變更歷史 (Changelog)
 
+## 2026_12_13_1140_core_v2_dev_toolchain_umbrella / sub_04 (Completed)
+
+- **Dev 2.0 公開 SDK Surface (`yscb.dev.sdk`)、`dev check` 檔案放置／測試基類規則補齊、自身測試自舉上行與 Core VFS 效能收斂 (`FR-01` ~ `FR-04`, `EC-01` ~ `EC-06`, `NFR-01` ~ `NFR-02`)**：
+  - **純契約公開門面與 Worker SDK Shim (`core_v2/source/dev/{sdk.py,module_entry.py,dev/models.py,dev/testing/worker.py,dev/testing/fixtures.py}`)**：建立 `sdk.py`（`yscb.dev.sdk` 21 個公開符號與 4 支 `DEV_*_REF`，零私有／`advanced` 依賴）；於 `worker.py` 尾部冪等掛載 `_SandboxSdkMetaFinder`（含 `_MOD_PKG_RE`、`seg.isidentifier()`、Windows reparse/Junction 與 `.resolve().is_relative_to(...)` 收納防護），並將 `core.surface.bootstrap` 改由 `WorkspaceTestFixture.client()` 按需延遲載入。
+  - **34 條通用 `dev check` 規則與自舉測試遷移 (`core_v2/source/dev/dev/{ast_rules,checker}.py`, `core_v2/source/dev/tests/*`, `core_v2/tests/test_gate0.py`)**：放行 `yscb.<self>.sdk` 雙分支並新增 5 條預設 `FAIL` 規則（`SCATTERED_CONFIG_FILE`、`INVALID_CONFIGURABLE_FILE`、`LEFTOVER_TEMP_FILE`、`TEST_BASE_CLASS_VIOLATION`、`DOCS_PATH_POLLUTION`）；1:1 歸戶建立 6 支測試套件並完整無損移植（含 `vfs_access` 7 組負例、`core_builtin`/fallback-probe `_schema.json` round-trip、`corrupt_mf` 與逐欄訊息斷言），正式除役 `core_v2/tests/test_dev_{build_create,check}.py`（`test_gate0.py` `13 -> 11`）。
+  - **方案 B Core VFS 效能收斂與驗證 (`core_v2/source/core/core/{foundation/primitives,filesystem/fs/atomic,filesystem/vfs/provider}.py`, `core_v2/source/dev/dev/sandbox_provisioner.py`)**：維持 100% 純 `ScopedVfs` 零豁免下收斂重複 `safe_realpath` / `lstat` / 全路徑行走並加速 `is_valid_relative_segment`、去重 `copy_vfs_tree`/`extract_zip_bytes_to_vfs` 目錄建立；實測 `dev test dev` DAILY **`328.75s -> 112.27s`**（`39/39` PASS）、`--all-scopes` **`356.66s -> 131.08s`**（`43/43` PASS）、`gate0` **`107.78s -> 47.12~48.67s`**、`vfs_storage_space`/`metadata_packaging` 雙模全綠（0 `ResourceWarning`），Pre-UX 第 3 輪零錨定盲審獲 `REVIEW_STATUS: PASSED`；`foundation_fs` 既有無關 `LogRotator` Windows 並發競態已登記 `TODO-38`，1.x 主線與 `docs/` 零異動。
+
 ## 2026_12_13_1140_core_v2_dev_toolchain_umbrella / sub_02 (Completed)
 
 - **Dev 2.0 統一無特例靜態憲法檢查引擎 (`dev check 2.0`)、`DevConfig` 宣告式覆寫與 `dev build` 前置預檢落地 (`FR-01` ~ `FR-07`, `EC-01` ~ `EC-08`, `NFR-01` ~ `NFR-03`)**：

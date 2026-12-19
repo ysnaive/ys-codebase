@@ -50,11 +50,9 @@ def copy_vfs_tree(ctx: TaskContext, src_dir_uri: str, dst_dir_uri: str) -> int:
     src_bound = ctx.vfs.bind_uri(src_dir_uri)
     src_prefix = f"{src_bound.rel_path}/" if src_bound.rel_path else ""
     ctx.vfs.mkdir(dst_dir_uri, parents=True)
+    created_dirs: set[str] = {dst_dir_uri}
     copied = 0
     for entry_uri in ctx.vfs.iter_entries(src_bound, recursive=True):
-        st = ctx.vfs.stat(entry_uri)
-        if not st.exists:
-            continue
         rel_full = entry_uri.rel_path
         if src_prefix:
             if not rel_full.startswith(src_prefix):
@@ -64,13 +62,21 @@ def copy_vfs_tree(ctx: TaskContext, src_dir_uri: str, dst_dir_uri: str) -> int:
             rel_sub = rel_full
         if not rel_sub or _should_skip_copy_rel(rel_sub):
             continue
-        if st.is_dir:
-            ctx.vfs.mkdir(f"{dst_dir_uri}/{rel_sub}", parents=True)
+        st = ctx.vfs.stat(entry_uri)
+        if not st.exists:
             continue
         target_uri = f"{dst_dir_uri}/{rel_sub}"
+        if st.is_dir:
+            if target_uri not in created_dirs:
+                ctx.vfs.mkdir(target_uri, parents=True)
+                created_dirs.add(target_uri)
+            continue
         parent_rel = str(PurePosixPath(rel_sub).parent)
         if parent_rel and parent_rel != ".":
-            ctx.vfs.mkdir(f"{dst_dir_uri}/{parent_rel}", parents=True)
+            parent_uri = f"{dst_dir_uri}/{parent_rel}"
+            if parent_uri not in created_dirs:
+                ctx.vfs.mkdir(parent_uri, parents=True)
+                created_dirs.add(parent_uri)
         ctx.vfs.write_bytes(target_uri, ctx.vfs.read_bytes(entry_uri))
         copied += 1
     return copied
@@ -92,6 +98,7 @@ def _validate_zip_rel_path(raw_name: str) -> Optional[str]:
 def extract_zip_bytes_to_vfs(ctx: TaskContext, zip_bytes: bytes, dst_dir_uri: str) -> int:
     """安全解包記憶體 Zip 位元組至 `ScopedVfs` 目標目錄（含 Zip Slip 守門），回傳檔案數。"""
     ctx.vfs.mkdir(dst_dir_uri, parents=True)
+    created_dirs: set[str] = {dst_dir_uri}
     extracted = 0
     with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
         for info in zf.infolist():
@@ -100,7 +107,10 @@ def extract_zip_bytes_to_vfs(ctx: TaskContext, zip_bytes: bytes, dst_dir_uri: st
                 continue
             parent_rel = str(PurePosixPath(rel_posix).parent)
             if parent_rel and parent_rel != ".":
-                ctx.vfs.mkdir(f"{dst_dir_uri}/{parent_rel}", parents=True)
+                parent_uri = f"{dst_dir_uri}/{parent_rel}"
+                if parent_uri not in created_dirs:
+                    ctx.vfs.mkdir(parent_uri, parents=True)
+                    created_dirs.add(parent_uri)
             ctx.vfs.write_bytes(f"{dst_dir_uri}/{rel_posix}", zf.read(info))
             extracted += 1
     return extracted

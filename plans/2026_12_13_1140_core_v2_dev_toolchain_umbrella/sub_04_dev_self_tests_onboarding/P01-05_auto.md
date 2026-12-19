@@ -3,7 +3,7 @@
 > 功能名稱：Dev 2.0 公開 SDK Surface、檔案放置檢查補齊與自身測試自舉上行 (`sub_04_dev_self_tests_onboarding`)  
 > 建立日期：2026-12-13  
 > 所屬主計畫：`2026_12_13_1140_core_v2_dev_toolchain_umbrella`  
-> 狀態：In Progress  
+> 狀態：Completed  
 > 模型：Unknown  
 
 > 依據 P00：[P00_discuss.md](./P00_discuss.md)  
@@ -162,14 +162,15 @@ class _SandboxSdkMetaFinder(importlib.abc.MetaPathFinder):
 
 ### 5.1 實作任務清單 (Task Breakdown)
 
-- [ ] **TASK-01**：建立 `core_v2/source/dev/sdk.py`，改寫 `module_entry.py` 與 `dev/models.py`（含顯式 `__all__`）走 `from yscb.dev.sdk import ...`，並於 `dev/testing/worker.py` 補齊只讀 `_SandboxSdkMetaFinder`
-- [ ] **TASK-02**：於 `dev/ast_rules.py` 與 `dev/checker.py` 放行 `yscb.<self>.sdk` 並補齊 5 條預設 FAIL 檔案放置與測試基類規則，實機驗證 `dev check dev` / `dev check core` / `dev build dev`
-- [ ] **TASK-03**：依子系統 1:1 歸戶建立 `core_v2/source/dev/tests/{__init__,test_scaffold,test_builder,test_checker,test_sdk,test_testing_kit,test_runner}.py`，完整移植 `test_dev_{build_create,check}.py` 並補齊 `dev.testing` / `dev test 2.0` / `yscb.dev.sdk` / 新規則全覆蓋測試
-- [ ] **TASK-04**：實機驗證 `dev test dev`（預設、`--full`、`--all-scopes`）、`dev check dev`、`dev check core`、`dev build dev` 與 `gate0` 全綠，同步更新 `core_v2/tests/test_gate0.py` 並正式刪除 `core_v2/tests/test_dev_{build_create,check}.py`
-- [ ] **TASK-DOC**：同步更新 `core_v2/sub_module_design/dev/dev.md` Stage 4 註記與相關源碼 Docstrings
+- [x] **TASK-01**：建立 `core_v2/source/dev/sdk.py`，改寫 `module_entry.py` 與 `dev/models.py`（含顯式 `__all__`）走 `from yscb.dev.sdk import ...`，並於 `dev/testing/worker.py` 補齊只讀 `_SandboxSdkMetaFinder`
+- [x] **TASK-02**：於 `dev/ast_rules.py` 與 `dev/checker.py` 放行 `yscb.<self>.sdk` 並補齊 5 條預設 FAIL 檔案放置與測試基類規則，實機驗證 `dev check dev` / `dev check core` / `dev build dev`
+- [x] **TASK-03**：依子系統 1:1 歸戶建立 `core_v2/source/dev/tests/{__init__,test_scaffold,test_builder,test_checker,test_sdk,test_testing_kit,test_runner}.py`，完整移植 `test_dev_{build_create,check}.py` 並補齊 `dev.testing` / `dev test 2.0` / `yscb.dev.sdk` / 新規則全覆蓋測試
+- [x] **TASK-04**：實機驗證 `dev test dev`（預設、`--full`、`--all-scopes`）、`dev check dev`、`dev check core`、`dev build dev` 與 `gate0` 全綠，同步更新 `core_v2/tests/test_gate0.py` 並正式刪除 `core_v2/tests/test_dev_{build_create,check}.py`
+- [x] **TASK-DOC**：同步更新 `core_v2/sub_module_design/dev/dev.md` Stage 4 註記與相關源碼 Docstrings
 
 ### 5.2 實作偏差紀錄表 (Implementation Deviations)
 
 | 任務編號 | 偏差等級 | 偏離描述與決策理由 | 處置方式 / 記錄 |
 | :--- | :---: | :--- | :--- |
-| - | - | 無偏差 | - |
+| TASK-01 | Minor | 實測發現 `worker.py` 急切 `import core.surface.bootstrap` 導致 `--discover` 與無 `YscbClient.local` 之 Worker 每次多耗 ~1.4s，經開發者核准移至 `WorkspaceTestFixture.client()` 按需延遲載入。 | 已改寫並通過全量 `dev test dev` 驗證（`Stage 2 discovery` `4.8s -> 1.7s`）。 |
+| TASK-04 | Major (已授權) | 實測定位 `dev test` 佔比 57%~81% 耗時來自 Core VFS 重複 `safe_realpath` / `lstat` / 全路徑行走放大（`201,295` `_getfinalpathname` / 262 檔）；經開發者拍板採方案 B 授權擴充修改 `core_v2/source/core/core/{foundation/primitives,filesystem/fs/atomic,filesystem/vfs/provider}.py` 並去重 `sandbox_provisioner.py` 目錄建立／前置過濾，維持 100% 純 `ScopedVfs`。 | `dev test dev` DAILY `328.8s -> 118.6s`、`--all-scopes` `356.7s -> 110.1s`、`gate0` 雙模 `107.8s -> 47.1~48.7s` 全綠；`foundation_fs` 內 `LogRotator` 跨進程並發測試於 Windows 屬既有競態（未引用本次修改符號），依範疇紀律另報處置。 |

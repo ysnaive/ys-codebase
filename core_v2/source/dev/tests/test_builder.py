@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import shutil
 import zipfile
 
-from core.surface.sdk import ErrorCode
+from core.metadata.contributes import ContributesSchemaBundle
+from core.surface.bootstrap import WorkspaceKernelFactory
+from core.surface.sdk import ErrorCode, HostPath
+from core.surface.sdk.advanced import ModuleId
 
 from dev.testing import (
     TestRequirement,
@@ -202,3 +206,53 @@ class TestDevBuilder(WorkspaceTestFixture):
         st_res = self.run_cli(["dog_mod", "status"])
         self.assertEqual(st_res.returncode, 0, f"dog_mod status failed: {st_res.stderr}")
         self.assertIn("[dog_mod] ok=True", st_res.stdout)
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_core_builtin_compile_and_fallback_probe_schema_round_trip(self) -> None:
+        core_src = self.sandbox.yscb_root / "source" / "core"
+        (core_src / "core").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.sandbox.yscb_root / ".modules" / "core" / "manifest.json", core_src / "manifest.json")
+        (core_src / "core" / "__init__.py").write_text('"""Core package entry stub."""\n', encoding="utf-8")
+
+        demo_src = self.create_mock_source_module(
+            "probe_demo",
+            version="1.2.3.4",
+            entry_source=_CONTRACTS_DEMO_ENTRY.replace('id = "contracts_demo"', 'id = "probe_demo"'),
+        )
+        installed_demo = self.sandbox.yscb_root / ".modules" / "probe_demo"
+        shutil.copytree(demo_src, installed_demo)
+        host_cfg_path = self.sandbox.host_dir / "yscb.config.json"
+        host_cfg = json.loads(host_cfg_path.read_text(encoding="utf-8"))
+        host_cfg["installed_modules"]["probe_demo"] = {
+            "version": "1.2.3.4",
+            "installed_at": "2026-12-19T00:00:00Z",
+            "provider": str(self.sandbox.provider_dir),
+        }
+        host_cfg_path.write_text(json.dumps(host_cfg, indent=2) + "\n", encoding="utf-8")
+
+        with self.client() as cli:
+            core_bld = assert_outcome_ok(self, cli.call(DEV_BUILD_REF, BuildModuleInput(name="core")))
+            self.assertTrue(core_bld.all_ok)
+            self.assertEqual(core_bld.results[0].compiled_with, "core_builtin")
+            core_zip = self.sandbox.yscb_root / ".build" / "core" / "2.0.0.0.build.zip"
+            with zipfile.ZipFile(core_zip, "r") as zf:
+                self.assertIn("tasks.index.json", zf.namelist())
+                self.assertIn("contributes/_schema.json", zf.namelist())
+                core_bundle = ContributesSchemaBundle.from_json(
+                    json.loads(zf.read("contributes/_schema.json").decode("utf-8"))
+                )
+                self.assertEqual(core_bundle.target_module, ModuleId("core"))
+
+        kernel = WorkspaceKernelFactory.create(
+            host_dir=HostPath(str(self.sandbox.host_dir)),
+            yscb_root=HostPath(str(self.sandbox.yscb_root)),
+            force_cold=True,
+        )
+        try:
+            kernel.ensure_installed_tasks_indices((ModuleId("probe_demo"),))
+            probed_schema = installed_demo / "contributes" / "_schema.json"
+            self.assertTrue(probed_schema.is_file(), "Fallback probe must materialize contributes/_schema.json")
+            probed_bundle = ContributesSchemaBundle.from_json(json.loads(probed_schema.read_text(encoding="utf-8")))
+            self.assertEqual(probed_bundle.target_module, ModuleId("probe_demo"))
+        finally:
+            kernel.close()

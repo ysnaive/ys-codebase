@@ -352,6 +352,8 @@ class TestDevChecker(WorkspaceTestFixture):
                 "    return (builtins.__import__('json'), builtins.vars(obj), builtins.dir(obj))",
             ),
         )
+        corrupt_mf = self.create_mock_source_module("corrupt_mf")
+        (corrupt_mf / "manifest.json").write_text("{not-json", encoding="utf-8")
         strict_mf = self.create_mock_source_module("strict_mf")
         (strict_mf / "manifest.json").write_text(
             json.dumps(
@@ -370,6 +372,11 @@ class TestDevChecker(WorkspaceTestFixture):
             self.assertTrue(assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="omitted_defaults", static_only=True))).all_ok)
             be_rep = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="bad_entry_mod", static_only=True))).reports[0]
             self.assertTrue({"MANIFEST_INVALID", "SYNTAX_ERROR"}.issubset(_rule_ids(be_rep)))
+            be_msgs = " | ".join(it.message for it in be_rep.issues)
+            for needle in ("entry", "pip_dependencies", "venv_group", "UTF-8"):
+                self.assertIn(needle, be_msgs)
+            corrupt_rep = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="corrupt_mf", static_only=True))).reports[0]
+            self.assertIn("MANIFEST_INVALID", _rule_ids(corrupt_rep))
             dyn_rep = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="dyn_bad", static_only=True))).reports[0]
             self.assertEqual(len([it for it in dyn_rep.issues if it.rule_id == "FORBIDDEN_DYNAMIC_REFLECTION"]), 3)
             smf_rep = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="strict_mf", static_only=True))).reports[0]

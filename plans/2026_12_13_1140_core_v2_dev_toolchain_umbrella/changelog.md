@@ -16,6 +16,7 @@
 
 | 日期時間 | 類型 | 模型 | 摘要 |
 | :--- | :---: | :--- | :--- |
+| 2026-12-19 11:02 | `PHASE` | Gemini Helium (XHigh) | sub_04_dev_self_tests_onboarding 已完成 P07 結案並更新里程碑 3 |
 | 2026-12-13 15:41 | `PHASE` | Unknown | 啟動 sub_04_dev_self_tests_onboarding (含 sdk.py 公開 Surface、dev check 檔案放置與測試基類規則補齊、dev 自身測試自舉上行) |
 | 2026-12-13 15:33 | `PHASE` | Unknown | 完成 sub_03_dev_test_v2_engine_and_fixtures 結案（dev test 2.0 引擎、dev.testing 工具集與 Core YSCB_TEST_SANDBOX 橋接） |
 | 2026-12-13 14:02 | `PHASE` | Unknown | 立項啟動 sub_03_dev_test_v2_engine_and_fixtures 並滾動規劃 sub_04/sub_05/sub_06 里程碑 |

@@ -46,17 +46,25 @@ def is_atomic_staging_filename(name: str) -> bool:
     return _ATOMIC_STAGING_RE.search(name) is not None
 
 
+def _lstat_nofollow_or_none(raw_path: str) -> Optional[os.stat_result]:
+    """單次 os.lstat 查詢路徑屬性（不跟隨符號連結）；缺失或異常回傳 None。"""
+    try:
+        return os.lstat(raw_path)
+    except (OSError, ValueError):
+        return None
+
+
+def _is_stat_symlink_or_reparse(st: os.stat_result) -> bool:
+    """依既有 lstat 結果判定是否為符號連結或 Windows 重解析點（零額外系統呼叫）。"""
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    return IS_WINDOWS and bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def is_symlink_or_reparse(raw_path: str) -> bool:
     """接收原始路徑字串 raw_path，檢查是否為符號連結或 Windows 重解析點（含 Junction）；命中回傳 True，否則回傳 False。"""
-    try:
-        if os.path.islink(raw_path):
-            return True
-        if IS_WINDOWS:
-            st = os.lstat(raw_path)
-            return bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-        return False
-    except (OSError, ValueError):
-        return False
+    st = _lstat_nofollow_or_none(raw_path)
+    return st is not None and _is_stat_symlink_or_reparse(st)
 
 
 def resolve_contained_subpath(root: HostPath, *parts: str) -> HostPath:
@@ -71,25 +79,33 @@ def resolve_contained_subpath(root: HostPath, *parts: str) -> HostPath:
         return root
     cleaned = [validate_relative_segment(p, label="contained subpath segment") for p in parts]
     cur = real_root_raw
+    deepest_existing = real_root_raw
+    ancestor_exists = True
     last_idx = len(cleaned) - 1
     for idx, seg in enumerate(cleaned):
         nxt = os.path.join(cur, seg)
-        if is_symlink_or_reparse(nxt):
-            raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink or reparse point inside '{root}': {nxt}")
-        if os.path.lexists(nxt):
-            if idx < last_idx and not os.path.isdir(nxt):
-                raise YscbError(ErrorCode.SECURITY_GATED, f"Non-directory intermediate path inside '{root}': {nxt}")
-            if os.path.normcase(safe_realpath(nxt)) != os.path.normcase(os.path.normpath(nxt)):
-                raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing redirected path inside '{root}': {nxt}")
+        if ancestor_exists:
+            st = _lstat_nofollow_or_none(nxt)
+            if st is None:
+                ancestor_exists = False
+            else:
+                if _is_stat_symlink_or_reparse(st):
+                    raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink or reparse point inside '{root}': {nxt}")
+                if idx < last_idx and not stat.S_ISDIR(st.st_mode):
+                    raise YscbError(ErrorCode.SECURITY_GATED, f"Non-directory intermediate path inside '{root}': {nxt}")
+                deepest_existing = nxt
         cur = nxt
     real_root = os.path.normcase(real_root_raw)
-    real_cur = os.path.normcase(safe_realpath(cur))
-    try:
-        contained = real_cur != real_root and os.path.commonpath([real_root, real_cur]) == real_root
-    except ValueError:
-        contained = False
-    if not contained:
-        raise YscbError(ErrorCode.SECURITY_GATED, f"Path escaped contained root '{root}': {cur}")
+    if deepest_existing != real_root_raw:
+        real_deepest = os.path.normcase(safe_realpath(deepest_existing))
+        if real_deepest != os.path.normcase(os.path.normpath(deepest_existing)):
+            raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing redirected path inside '{root}': {deepest_existing}")
+        try:
+            contained_deep = real_deepest != real_root and os.path.commonpath([real_root, real_deepest]) == real_root
+        except ValueError:
+            contained_deep = False
+        if not contained_deep:
+            raise YscbError(ErrorCode.SECURITY_GATED, f"Path escaped contained root '{root}': {cur}")
     return HostPath(cur)
 
 
@@ -106,40 +122,54 @@ def _walk_nonsymlink_path(raw_path: str) -> Optional[str]:
     if not raw_path or "\x00" in raw_path:
         return None
     walk_path = normalize_posix_root_alias(raw_path)
-    if is_symlink_or_reparse(walk_path):
+    walk_st = _lstat_nofollow_or_none(walk_path)
+    if walk_st is not None and _is_stat_symlink_or_reparse(walk_st):
         return None
     cand = Path(walk_path)
     if (cand.drive or cand.anchor) and not cand.is_absolute():
         return None
-    abs_p = Path(walk_path) if cand.is_absolute() else (Path(safe_realpath(".")) / walk_path)
+    abs_p = cand if cand.is_absolute() else (Path(safe_realpath(".")) / walk_path)
     anchor = abs_p.anchor
-    if not anchor or is_symlink_or_reparse(anchor):
+    if not anchor:
+        return None
+    anchor_st = _lstat_nofollow_or_none(anchor)
+    if anchor_st is not None and _is_stat_symlink_or_reparse(anchor_st):
         return None
     cur = safe_realpath(anchor)
-    sep_pat = r"[\\/]+" if IS_WINDOWS else r"/+"
-    for seg in (s for s in re.split(sep_pat, str(abs_p)[len(anchor):]) if s):
+    cur_st = anchor_st
+    tail = str(abs_p)[len(anchor) :]
+    segs = tail.replace("\\", "/").split("/") if IS_WINDOWS else tail.split("/")
+    for seg in segs:
+        if not seg:
+            continue
         if seg == ".":
-            if os.path.lexists(cur) and not os.path.isdir(cur):
+            if cur_st is not None and not stat.S_ISDIR(cur_st.st_mode):
                 return None
             continue
         if seg == "..":
-            if not os.path.isdir(cur) or is_symlink_or_reparse(cur):
+            if cur_st is None or _is_stat_symlink_or_reparse(cur_st) or not stat.S_ISDIR(cur_st.st_mode):
                 return None
             cur = os.path.dirname(cur)
-            if is_symlink_or_reparse(cur):
+            cur_st = _lstat_nofollow_or_none(cur)
+            if cur_st is not None and _is_stat_symlink_or_reparse(cur_st):
                 return None
             continue
         if not is_valid_relative_segment(seg):
             return None
-        if os.path.lexists(cur) and not os.path.isdir(cur):
+        if cur_st is not None and not stat.S_ISDIR(cur_st.st_mode):
             return None
+        parent_exists = cur_st is not None
         cur = os.path.join(cur, seg)
-        if is_symlink_or_reparse(cur):
-            return None
+        if parent_exists:
+            cur_st = _lstat_nofollow_or_none(cur)
+            if cur_st is not None and _is_stat_symlink_or_reparse(cur_st):
+                return None
+        else:
+            cur_st = None
     seps = ("/", "\\") if IS_WINDOWS else ("/",)
-    if walk_path.endswith(seps) and os.path.lexists(cur) and not os.path.isdir(cur):
+    if walk_path.endswith(seps) and cur_st is not None and not stat.S_ISDIR(cur_st.st_mode):
         return None
-    if os.path.lexists(walk_path) and os.path.normcase(safe_realpath(walk_path)) != os.path.normcase(cur):
+    if walk_st is not None and os.path.normcase(safe_realpath(walk_path)) != os.path.normcase(cur):
         return None
     return cur
 
@@ -346,8 +376,10 @@ def atomic_write_bytes(
     _validate_file_mode(file_mode)
     dst_str = str(dest)
     assert_no_symlink_raw_path(dst_str)
-    os.makedirs(dest.path.parent, exist_ok=True)
-    assert_no_symlink_raw_path(dst_str)
+    parent_dir = dest.path.parent
+    if not os.path.isdir(parent_dir):
+        os.makedirs(parent_dir, exist_ok=True)
+        assert_no_symlink_raw_path(dst_str)
     eff_mode = file_mode if file_mode is not None else _existing_posix_file_mode(dst_str)
     tmp_path = f"{dst_str}.tmp_{os.getpid()}_{uuid.uuid4().hex[:12]}"
     try:
@@ -355,9 +387,10 @@ def atomic_write_bytes(
         if before_replace is not None:
             st = os.stat(tmp_path, follow_symlinks=False)
             before_replace(st.st_mtime_ns, st.st_size, st.st_ino)
-        assert_no_symlink_raw_path(dst_str)
+        if is_symlink_or_reparse(dst_str):
+            raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing filesystem operation across symlink path: {dst_str}")
         _replace_with_nt_retry(tmp_path, dst_str)
-        _fsync_parent_dir_posix(dest.path.parent)
+        _fsync_parent_dir_posix(parent_dir)
     finally:
         if os.path.lexists(tmp_path):
             try:

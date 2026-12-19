@@ -76,20 +76,6 @@ def _validate_provider_uri(uri: SemanticUri, expected_scheme: str) -> tuple[str,
     return tuple(uri.rel_path.split("/")) if uri.rel_path else ()
 
 
-def _ensure_realpath_contained(root_dir: HostPath, target: HostPath) -> None:
-    """輸入 root_dir 與非根 target: HostPath -> 以 safe_realpath 與 normcase 驗嚴格收納於根目錄內 -> 回傳 None，等於根或越界拋 ACCESS_DENIED。"""
-    real_root = os.path.normcase(safe_realpath(str(root_dir)))
-    real_target = os.path.normcase(safe_realpath(str(target)))
-    seps = ("/", "\\") if IS_WINDOWS else ("/",)
-    strip_chars = "/\\" if IS_WINDOWS else "/"
-    trimmed_root = real_root.rstrip(strip_chars) or real_root
-    if real_target == real_root or real_target == trimmed_root:
-        raise YscbError(ErrorCode.ACCESS_DENIED, f"Operation requires a non-root path inside '{root_dir}'.")
-    prefix = trimmed_root if trimmed_root.endswith(seps) else f"{trimmed_root}{os.sep}"
-    if not real_target.startswith(prefix):
-        raise YscbError(ErrorCode.ACCESS_DENIED, f"Path escaped VFS root '{root_dir}': {target}")
-
-
 def _is_lstat_readonly(st: os.stat_result) -> bool:
     """輸入 st: os.stat_result -> Windows 驗 FILE_ATTRIBUTE_READONLY/S_IWRITE、POSIX 驗 0o222（無 I/O）-> 回傳 bool 表 OS 唯讀。"""
     if IS_WINDOWS:
@@ -283,22 +269,21 @@ def _resolve_physical_dir_target(
     """輸入 scheme、root_dir: HostPath、uri 與 allow_root -> 驗 URI、root 無 symlink 與 realpath 邊界 -> 回傳 HostPath，越界拋 ACCESS_DENIED。"""
     parts = _validate_provider_uri(uri, scheme)
     raw_root = str(root_dir)
-    if has_symlink_raw_path(raw_root):
-        raise YscbError(ErrorCode.ACCESS_DENIED, f"VFS root directory became a symlink or reparse point: {raw_root}")
     if not parts:
+        if has_symlink_raw_path(raw_root):
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"VFS root directory became a symlink or reparse point: {raw_root}")
         if not allow_root:
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Operation requires a non-root file path for '{uri}'.")
         return root_dir
     try:
-        resolved = resolve_contained_subpath(root_dir, *parts)
+        # Why: resolve_contained_subpath 已核驗 root_dir 無連結/未重定向、逐段無連結且最終 strict commonpath 收納。
+        return resolve_contained_subpath(root_dir, *parts)
     except YscbError as exc:
         if exc.detail.code == ErrorCode.SECURITY_GATED:
             raise YscbError(ErrorCode.ACCESS_DENIED, exc.detail.message, remediation=exc.detail.remediation) from exc
         raise
     except ValueError as exc:
         raise YscbError(ErrorCode.ACCESS_DENIED, f"Invalid contained subpath for '{uri}': {exc}") from exc
-    _ensure_realpath_contained(root_dir, resolved)
-    return resolved
 
 
 def _tighten_private_moved_file(file_hp: HostPath) -> None:
@@ -706,17 +691,15 @@ class PhysicalDirectoryProvider:
         return os.path.lexists(raw_t)
 
     def stat(self, uri: SemanticUri) -> VfsStat:
-        """輸入 uri: SemanticUri -> 解析目標拒 symlink 後以 os.lstat 組 VfsStat（目錄 size_bytes=0）-> 缺失回傳 exists=False，遇 symlink 拋 ACCESS_DENIED。"""
+        """輸入 uri: SemanticUri -> 解析目標拒 symlink 後以單次 os.lstat 組 VfsStat（目錄 size_bytes=0）-> 缺失回傳 exists=False，遇 symlink 拋 ACCESS_DENIED。"""
         target = self._resolve_target(uri, allow_root=True)
         raw_t = str(target)
-        if is_symlink_or_reparse(raw_t):
-            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink or reparse target: {raw_t if VfsCapabilities.PHYSICAL_PATH in self._base_capabilities else str(uri)}")
         try:
             st = os.lstat(raw_t)
         except FileNotFoundError:
             return VfsStat(exists=False, is_dir=False, is_readonly=False, size_bytes=0, mtime_ns=0, ino=0)
-        if stat.S_ISLNK(st.st_mode):
-            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink target: {raw_t if VfsCapabilities.PHYSICAL_PATH in self._base_capabilities else str(uri)}")
+        if stat.S_ISLNK(st.st_mode) or (IS_WINDOWS and bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink or reparse target: {self._err_label(uri, raw_t)}")
         is_dir = stat.S_ISDIR(st.st_mode)
         return VfsStat(
             exists=True,

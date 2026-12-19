@@ -16,5 +16,7 @@
 
 | 日期時間 | 類型 | 模型 | 摘要 |
 | :--- | :---: | :--- | :--- |
+| 2026-12-19 11:02 | `PHASE` | Gemini Helium (XHigh) | 完成 P07 結案與 SOP 審查（UX-01 免測，LogRotator 登記 TODO-38） |
+| 2026-12-19 10:44 | `PHASE` | Gemini Helium (XHigh) | 透過 /auto 完成 P01-05_auto.md 與 P06 規格、實作與測試驗證（含方案 B Core VFS 效能收斂與 bootstrap 延遲載入） |
 | 2026-12-13 15:44 | `DECISION` | Unknown | 收斂 [P00:DR-01]/[P00:DR-02]：dev 內部改走 from yscb.dev.sdk import 消除雙載入身分分裂，並於 worker.py 補齊只讀 sys.meta_path SDK shim 與 ast_rules 雙分支放行 yscb.<self>.sdk |
 | 2026-12-13 15:42 | `PHASE` | Unknown | 開立 sub_04 子計畫目錄，伴隨建立 P00_discuss.md (Confirmed) 與本變更日誌 |

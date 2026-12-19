@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from core.execution.runtime import resolve_vfs_access_policy
+from core.metadata.config import ConfigStore
+from core.surface.bootstrap import WorkspaceKernelFactory
 from core.surface.sdk import ErrorCode
+from core.surface.sdk.advanced import ModuleId
 
 from dev.testing import (
     TestRequirement,
@@ -89,3 +93,62 @@ class TestDevScaffold(WorkspaceTestFixture):
             blocked = cli.call(DEV_CREATE_REF, CreateModuleInput(name="blocked_mod"))
             assert_outcome_error(self, blocked, ErrorCode.ACCESS_DENIED)
             self.assertFalse((self.sandbox.yscb_root / "source" / "blocked_mod").exists())
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_vfs_access_policy_config_driven(self) -> None:
+        store = ConfigStore(host_dir=self.sandbox.host_path, yscb_root=self.sandbox.yscb_root_host_path)
+        default_pol = resolve_vfs_access_policy(store)
+        self.assertEqual(
+            default_pol.extra_writable_schemes.get(ModuleId("dev")),
+            frozenset({"module.source", "module.build", "module.release"}),
+        )
+        self.assertIn(ModuleId("dev"), default_pol.readonly_tunnel_modules)
+
+        self.set_module_config(
+            "core",
+            {
+                "project_root": "./",
+                "vfs_access": {
+                    "extra_writable_schemes": {"custom_tool": ["module.source", "module.build"]},
+                    "readonly_tunnel_modules": ["custom_tool"],
+                },
+            },
+        )
+        store.reload()
+        custom_pol = resolve_vfs_access_policy(store)
+        self.assertNotIn(ModuleId("dev"), custom_pol.extra_writable_schemes)
+        self.assertEqual(
+            custom_pol.extra_writable_schemes.get(ModuleId("custom_tool")),
+            frozenset({"module.source", "module.build"}),
+        )
+        self.assertEqual(custom_pol.readonly_tunnel_modules, frozenset({ModuleId("custom_tool")}))
+
+        kernel = WorkspaceKernelFactory.create(
+            host_dir=self.sandbox.host_path,
+            yscb_root=self.sandbox.yscb_root_host_path,
+            force_cold=True,
+        )
+        try:
+            dev_vfs = kernel.scoped_vfs_for_module(ModuleId("dev"))
+            custom_vfs = kernel.scoped_vfs_for_module(ModuleId("custom_tool"))
+            self.assert_yscb_error(
+                lambda: dev_vfs.write_text("module.source://blocked/test.txt", "no"),
+                ErrorCode.ACCESS_DENIED,
+            )
+            custom_vfs.write_text("module.source://allowed/ok.txt", "yes")
+            self.assertEqual(custom_vfs.read_text("module.source://allowed/ok.txt"), "yes")
+        finally:
+            kernel.close()
+
+        for bad_vfs_cfg in (
+            {"extra_writable_schemes": {"custom_tool": ["module"]}},
+            {"extra_writable_schemes": {"custom_tool": ["yscb.venv"]}},
+            {"extra_writable_schemes": {"custom_tool": ["module.sorce"]}},
+            {"extra_writable_schemes": {"custom_tool": ["project"]}},
+            {"extra_writable_schemes": {"core": ["module.source"]}},
+            {"readonly_tunnel_modules": ["core"]},
+            {"unknown_key": True},
+        ):
+            self.set_module_config("core", {"project_root": "./", "vfs_access": bad_vfs_cfg})
+            store.reload()
+            self.assert_yscb_error(lambda: resolve_vfs_access_policy(store), ErrorCode.CONFIG_INVALID)

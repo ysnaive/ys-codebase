@@ -169,7 +169,7 @@ _WIN_RESERVED_DEVICE_STEMS: Final[frozenset[str]] = frozenset(
 )
 
 
-_WIN_ILLEGAL_SEGMENT_CHARS: Final[frozenset[str]] = frozenset("<>:\"/\\|?*")
+_INVALID_SEGMENT_CHAR_RE: Final[re.Pattern[str]] = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]')
 _WIN_DEVICE_NS_RE: Final[re.Pattern[str]] = re.compile(r"^[\\/]{2,}[.?](?:[\\/]|$)")
 
 
@@ -177,14 +177,15 @@ def is_valid_relative_segment(segment: str) -> bool:
     """輸入前提：`segment` 為待檢驗之任意執行期物件（函式內部以 `type(segment) is str` 嚴格把關）。核心轉換／檢查：驗證 `segment` 為非空純 `str`、不為 `.` 或 `..`、不含控制字元與 Windows 非法字元（涵蓋 `< > : " / | ? *` 與反斜線）、不以 `.` 或空白結尾、可通過嚴格 UTF-8 編碼，且主檔名不命中 Windows 保留裝置名稱。回傳保證與拋錯條件：永不拋出例外；僅當區段在 POSIX 與 Windows 雙平台皆為安全單層相對名稱時回傳 `True`，否則回傳 `False`。"""
     if type(segment) is not str or not segment or segment in (".", ".."):
         return False
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _WIN_ILLEGAL_SEGMENT_CHARS for ch in segment):
+    if _INVALID_SEGMENT_CHAR_RE.search(segment) is not None:
         return False
     if segment.endswith((".", " ")):
         return False
-    try:
-        segment.encode("utf-8", errors="strict")
-    except UnicodeEncodeError:
-        return False
+    if not segment.isascii():
+        try:
+            segment.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            return False
     stem = segment.split(".", 1)[0].rstrip(". ").lower()
     return stem not in _WIN_RESERVED_DEVICE_STEMS
 

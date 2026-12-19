@@ -31,7 +31,7 @@
 | **sub_01** | `sub_01_core_bridge_and_dev_build_create` | Full Track | `Completed` | Core 編譯原語公開邊界（`SDK_ONLY` Task + `CoreConfig` 可覆寫 `AccessPolicy`）、`factory.py` `_schema.json` 格式修補（`TODO-35`）、`dev 2.0` 模組骨架、`dev build`（含 Tier 0/1 編譯與確定性 Zip `TODO-31`）與 `dev create` |
 | **sub_02** | `sub_02_dev_check_v2` | Full Track | `Completed` | `dev check 2.0` 統一無特例通用靜態憲法檢查引擎（A~E 五大維度全 FAIL 基線、`config://dev` 宣告式 `rule_overrides` / `rule_severities` 覆寫、預設 `core.compile_contracts` 契約驗證與 `dev build` 前置預檢連動） |
 | **sub_03** | `sub_03_dev_test_v2_engine_and_fixtures` | Full Track | `Completed` | `dev test 2.0` 核心引擎與 `dev.testing` TestFixture 工具集（YsLib 三軸正交宣告、三層基類、二層沙盒、Auto-Contract 2.0、兩段平行/串行 Worker、Core 公開 `YSCB_TEST_SANDBOX` 最小橋接；排除既有測試移植，以 `dev check/build` 驗證） |
-| **sub_04** | `sub_04_dev_self_tests_onboarding` | Full Track | `In Progress` | `dev` 公開 SDK Surface (`sdk.py` / `yscb.dev.sdk`)、`dev check` 檔案放置／測試基類規則補齊（預設統一 FAIL）與 `dev` 自身測試全面上行至 `core_v2/source/dev/tests/`（移植並除役 `test_dev_build_create` / `test_dev_check`，補齊 `dev test` / `dev.testing` / `yscb.dev.sdk` 實測，達成 `yscb dev test dev` 自舉全綠） |
+| **sub_04** | `sub_04_dev_self_tests_onboarding` | Full Track | `Completed` | `dev` 公開 SDK Surface (`sdk.py` / `yscb.dev.sdk`)、`dev check` 檔案放置／測試基類規則補齊（預設統一 FAIL）、`dev` 自身測試全面上行至 `core_v2/source/dev/tests/`（移植並除役 `test_dev_build_create` / `test_dev_check`）與方案 B Core VFS 效能收斂（`dev test dev` DAILY `39/39`、`--all-scopes` `43/43` 全綠） |
 | **sub_05** | `sub_05_core_tests_migration_and_retire`（滾動預定） | Full Track | `Planned` | `core` 既有測試套件移植至 `core_v2/source/core/tests/`（含 `Stress` 壓測軌道對接），並正式除役過渡性 `core_v2/tests/` 與 `core_v2/verify_execution_live.py` |
 | **sub_06** | `sub_06_dev_release_and_active_spec`（滾動預定） | Full Track | `Planned` | `dev bump-*` / `release-check` / `release` / `release-git` / `index-patch` 發布治理，以及 `core_v2/sub_module_design/dev/dev.md` 升格為正式 Active Living Spec |
 
@@ -41,6 +41,6 @@
 
 - [x] **里程碑 1（最小自舉閉環）**：Core 編譯原語與 `_schema.json` Bug 修補完成，`dev 2.0` 可執行 `dev create` 與 `dev build`（含自我打包並驗證 `core.install dev@build`）。
 - [x] **里程碑 2（靜態守門閉環）**：`dev check 2.0` 落地並能直接檢查 `dev` 自身與下游模組，完成跨模組 import 與 `Honest-but-Buggy` 合規守門。
-- [ ] **里程碑 3（測試工具集與自舉上行）**：`dev test 2.0` 與 `dev.testing` 落地（`sub_03`），`dev` 自身測試全面上行自舉全綠（`sub_04`）。
+- [x] **里程碑 3（測試工具集與自舉上行）**：`dev test 2.0` 與 `dev.testing` 落地（`sub_03`），`dev` 自身測試全面上行自舉全綠（`sub_04`）。
 - [ ] **里程碑 4（Core 測試移植與過渡除役）**：`core` 測試移植至 `core_v2/source/core/tests/` 並正式除役 `core_v2/tests/` 與 `verify_execution_live.py`（`sub_05`）。
 - [ ] **里程碑 5（發布治理與 Active Spec）**：完整發布流水線落地，`core_v2/sub_module_design/dev/dev.md` 升格為正式 Active Living Spec（`sub_06`）。

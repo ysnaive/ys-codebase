@@ -63,6 +63,12 @@ class TestDevSdkPureContract(LogicalTestFixture):
             importlib.import_module(missing_mod)
         self.assertNotIn("yscb.nonexistent_mod_xyz_404", sys.modules)
         self.assertNotIn(missing_mod, sys.modules)
+        for bad_pkg in ("../escape", "a/b", "C:evil", "a\\b"):
+            with self.assertRaises(ModuleNotFoundError):
+                importlib.import_module(f"yscb.{bad_pkg}.sdk")
+        for bad_sub in ("1bad", "a\\b", "bad\x00sub"):
+            with self.assertRaises(ModuleNotFoundError):
+                importlib.import_module(f"yscb.dev.sdk.{bad_sub}")
 
 
 class TestDevSdkCrossModuleCall(WorkspaceTestFixture):

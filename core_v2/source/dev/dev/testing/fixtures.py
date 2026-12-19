@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import functools
 import gc
+import importlib
 import itertools
 import json
 from pathlib import Path
 import re
 import shutil
+import sys
 import tempfile
 import time
 from typing import Callable, ClassVar, Mapping, Optional, Sequence, TypeVar
@@ -272,7 +274,9 @@ class WorkspaceTestFixture(LogicalTestFixture):
             self.sandbox = build_sandbox_env(self._worker_ctx.worker_sandbox_dir)
 
     def client(self, *extra_modules: Module | InMemoryModule) -> YscbClient:
-        """開啟綁定當前沙盒之 `YscbClient.local` 並自動註冊 `addCleanup(close)` 防資源洩漏。"""
+        """開啟綁定當前沙盒之 `YscbClient.local`（按需延遲載入 `core.surface.bootstrap`）並自動註冊 `addCleanup(close)` 防資源洩漏。"""
+        if "core.surface.bootstrap" not in sys.modules:
+            importlib.import_module("core.surface.bootstrap")
         cli = YscbClient.local(self.sandbox.yscb_root_host_path, *extra_modules)
         self.addCleanup(cli.close)
         return cli
