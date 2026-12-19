@@ -1389,6 +1389,44 @@ def _verify_execution_living_specs_parity() -> None:
                 )
 
 
+def _extract_ast_node_slice(raw_lines: Sequence[bytes], node: ast.AST) -> str:
+    lineno = getattr(node, "lineno", None)
+    end_lineno = getattr(node, "end_lineno", None)
+    col = getattr(node, "col_offset", None)
+    end_col = getattr(node, "end_col_offset", None)
+    if lineno is None or end_lineno is None or col is None or end_col is None:
+        return ""
+    if lineno == end_lineno:
+        return raw_lines[lineno - 1][col:end_col].decode("utf-8", errors="replace")
+    parts = [raw_lines[lineno - 1][col:]]
+    parts.extend(raw_lines[lineno : end_lineno - 1])
+    parts.append(raw_lines[end_lineno - 1][:end_col])
+    return b"".join(parts).decode("utf-8", errors="replace")
+
+
+def _audit_py311_fstring_compat() -> None:
+    targets: list[Path] = [CORE_V2_ROOT / "yscb.py"]
+    for sub in ("core", "dev"):
+        sub_root = CORE_V2_ROOT / "source" / sub
+        if sub_root.is_dir():
+            targets.extend(sorted(sub_root.rglob("*.py")))
+    for py_path in targets:
+        raw_bytes = py_path.read_bytes()
+        src = raw_bytes.decode("utf-8")
+        raw_lines = raw_bytes.splitlines(keepends=True)
+        tree = ast.parse(src, filename=str(py_path))
+        rel = py_path.relative_to(CORE_V2_ROOT).as_posix()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FormattedValue):
+                seg = _extract_ast_node_slice(raw_lines, node.value)
+                check(
+                    "\\" not in seg,
+                    lambda r=rel, ln=node.lineno, s=seg: (
+                        f"Python 3.11 incompatibility: backslash inside f-string expression at {r}:{ln}: {s!r}"
+                    ),
+                )
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Run repo-level meta audits decoupled from core_v2/tests/.
 
@@ -1406,7 +1444,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_launcher = bool(ns.launcher) or (not ns.living_specs and not ns.launcher)
     if run_launcher:
         _audit_launcher_stdlib_and_globals(CORE_V2_ROOT / "yscb.py")
-        print("[PASS] launcher pure-stdlib & globals audit")
+        _audit_py311_fstring_compat()
+        print("[PASS] launcher pure-stdlib, globals & Python 3.11 f-string compatibility audit")
     if run_specs:
         _verify_execution_living_specs_parity()
         print("[PASS] living-spec 1:1 parity audit (temporary until 2.0 docs promotion)")

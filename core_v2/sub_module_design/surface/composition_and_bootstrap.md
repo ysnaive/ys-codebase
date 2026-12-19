@@ -30,7 +30,7 @@
    ├── 9. execution.runtime.RuntimeDispatcher (載入 CoreSystemModule + 已安裝模組)
    └── 10. (Daemon 模式) execution.daemon.WorkspaceDaemon
             (注入 echo_guard, space_watch_roots=SpaceRegistry.collect_watch_roots(),
-             config_watch_roots=(config/, .config.local/, yscb.config.json),
+             config_watch_roots=(config/, config.local/, yscb.config.json),
              on_space_changed_task=TaskId("core.watcher"),
              on_config_changed_task=TaskId("core.config.on_changed"))
 ```
@@ -75,7 +75,7 @@
 | | `config set\|unset\|reload` | `CONDITIONAL` | `HYBRID` | `NONE` | 寫前 Schema 驗證、單檔原子寫入並發射 `core.config_changed` |
 | | `contributes list\|check\|inspect` | `SAFE` | `HYBRID` | `NONE` | 零匯入自省、`Strict Egress` 校驗與 `--provenance` 溯源檢視 |
 | **契約編譯** | `core.compile_contracts` (`SDK_ONLY`) | `SAFE` | `HYBRID` | `NONE` | 公開唯讀源碼契約編譯任務：驗證 `manifest.json` 並隔離編譯回傳 `tasks.index.json`、`config.schema.json` 與 `contributes/_schema.json`（Tier 1 支援 Core Python $\to$ 既有 `.venv` 兩段式回退，絕不隱式 `pip install`） |
-| **URI／唯讀** | `uri list\|resolve\|to-uri\|check` | `SAFE` | `HYBRID` | `NONE` | 檢視 Scheme B 15 協議與模組自訂協議健康狀態 |
+| **URI／唯讀** | `uri list\|resolve\|to-uri\|check` | `SAFE` | `HYBRID` | `NONE` | 檢視 Scheme B 14 協議與模組自訂協議健康狀態 |
 | | `file-lock status` | `SAFE` | `HYBRID` | `NONE` | 診斷 `/readonly` 空間與單檔 OS 唯讀鎖狀態 |
 | | `file-lock sync\|lock` | `CONDITIONAL` | `HYBRID` | `NONE` | 同步施加 OS 唯讀屬性 |
 | | `file-lock unlock` | `GATED` | `HYBRID` | `NONE` | 緊急維護解除受管唯讀鎖 |
@@ -227,13 +227,13 @@ class ConfigSetInput:
     module: Annotated[str, Arg(name='module', summary='Target module ID')]
     key: Annotated[str, Arg(name='key', summary='Dotted configuration key')]
     value: Annotated[str, Arg(name='value', summary='JSON value or string literal')]
-    local: Annotated[bool, Option(summary='Write to machine-local .config.local/ layer')] = False
+    local: Annotated[bool, Option(summary='Write to machine-local config.local/ layer')] = False
 
 @dataclass(frozen=True, slots=True)
 class ConfigUnsetInput:
     module: Annotated[str, Arg(name='module', summary='Target module ID')]
     key: Annotated[str, Arg(name='key', summary='Dotted configuration key')]
-    local: Annotated[bool, Option(summary='Remove from machine-local .config.local/ layer')] = False
+    local: Annotated[bool, Option(summary='Remove from machine-local config.local/ layer')] = False
 
 @dataclass(frozen=True, slots=True)
 class ContributesCheckInput:

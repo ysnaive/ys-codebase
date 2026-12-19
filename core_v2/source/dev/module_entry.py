@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
+
 from core.surface.sdk import (
     DispatchMode,
     Module,
@@ -273,3 +275,9 @@ class DevModule(Module):
     description = "YS-Codebase 2.0 developer toolchain module (scaffold, static governance, contract build, isolated test runner, and release pipeline)"
     config_type = DevConfig
     groups = (ScaffoldGroup, CheckGroup, BuildGroup, TestGroup, ChangeGroup, ManifestGroup, ReleaseGroup)
+    group_summaries = MappingProxyType(
+        {
+            "change": "Declarative module changeset management (add, list, clear)",
+            "manifest": "Inspect and update module manifest fields and dependencies (show, set, dep, pip)",
+        }
+    )

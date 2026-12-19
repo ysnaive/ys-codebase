@@ -48,19 +48,14 @@
 ### [TODO-28] 統一鎖定 Deterministic Zip 之 ZipInfo.create_system=3 消除跨平台發布雜湊差異
 - **建立日期**：2026-11-14
 - **目標範疇**：`ys_codebase/source/dev/dev/builder.py, ys_codebase/source/core/core/engine.py, yscb.py, .github/workflows/`
-- **備忘與解法要點**：於 5 處 ZipInfo 建構點顯式設定 create_system = 3，避免 Windows 預設 0 與 Linux 預設 3 造成 dev release 之 index.json sha256 被 ci-sha256-gate 攔截
+- **備忘與解法要點**：於 5 處 ZipInfo 建構點顯式設定 create_system = 3，避免 Windows 預設 0 與 Linux 預設 3 造成 1.x dev release 之 index.json sha256 被 ci-sha256-gate 攔截（註：Core/Dev 2.0 `core_v2/source/dev/dev/builder.py` 已全面鎖定 `create_system = 3`）
 
 ### [TODO-32] Core 2.0 內建 yscb diag 診斷與報表 CLI UX (perf/logs/inspect/bundle)
 - **建立日期**：2026-11-25
 - **目標範疇**：`core_v2/source/core/core/surface/bootstrap/system_module.py`
 - **備忘與解法要點**：在 3+1 JSONL 日誌與 ImTK 風格 Profiler 引擎落地後，視需要補齊 yscb diag perf/logs/inspect/bundle（含跨流 trace_id 串查、Chrome Trace 匯出、即時鎖與 Worker 現場檢視、一鍵脫敏問題回報包）
 
-### [TODO-33] Core 2.0 Daemon 活體執行現場檢視 (in-flight tasks/locks/waiters/bg_errors)
+### [TODO-33] Core 2.0 Daemon 活體執行現場檢視 (in-flight tasks/locks/waiters)
 - **建立日期**：2026-11-25
 - **目標範疇**：`core_v2/execution/daemon, core_v2/execution/runtime`
-- **備忘與解法要點**：擴充 DaemonStatusSnapshot 與控制查詢，讓線上卡住或慢跑時可即時看到進行中 trace_id/task_id/耗時、resource_key 持有者與 SERIALIZE/COALESCE/QUIESCE 佇列等候明細及近期背景錯誤內容
-
-### [TODO-35] Core 2.0 與 dev 2.0 協同打通磁碟模組 config.schema.json 與 contributes/_schema.json 編譯載入閉環
-- **建立日期**：2026-11-26
-- **目標範疇**：`core_v2/source/core + core_v2/source/dev`
-- **備忘與解法要點**：Core 2.0 內核載入側與 dev.md 前置契約已於 2026-12-01 凍結對齊；待 Wave 1.3 dev 2.0 build 產出 config.schema.json 與 contributes/_schema.json 編譯產物完成雙端閉環
+- **備忘與解法要點**：擴充 DaemonStatusSnapshot 與控制查詢，讓線上卡住或慢跑時可即時看到進行中 trace_id/task_id/耗時、resource_key 持有者與 SERIALIZE/PREEMPT/QUIESCE 佇列等候明細（註：COALESCE 已於 2026_12_12_1032 退役；近期背景錯誤明細已於 2026_12_11_1048 落地）

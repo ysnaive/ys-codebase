@@ -3,8 +3,8 @@
 > 主題：`module:git-support` 獨立模組與 Git 操作解耦及變更守門架構 (`git_support_module_and_guardrails`)  
 > 歸檔日期：2026-11-05  
 > 狀態：Backlog  
-> 目標範疇：`core`（CLI 派發否決權契約 `pre_cli_dispatch` Veto）、新模組 `module:git-support`（Git 操作封裝、受保護路徑指紋簽認守門）、`agents-workflow`、`dev`  
-> 前置解鎖條件：[Tier 4 - 排序 #7 (Backlog)] 受保護檔案防誤改已由 #1 (core.file_lock) 物理覆蓋、Git 快照與溯源已由 #2b/#3 覆蓋；本項收斂為選配 CLI pre-flight Veto (與 [TODO-21] 協同) 及跨模組 Git 輔助擴充，待多團隊簽認需求出現時啟動  
+> 目標範疇：新模組 `module:git-support`（純下游選配 Git 操作封裝、訂閱 `DEV_MODULE_RELEASED_EVENT` 與受保護路徑指紋簽認守門）、`agents-workflow`、`dev`（嚴守零反改 `core` 微內核）  
+> 前置解鎖條件：[Tier 4 - 排序 #7 (Backlog)] 受保護檔案防誤改已由 `core.file_lock` 與 `dev/readonly` 空間覆蓋、變更集與發布溯源已於 `2026_12_13_1140` (`sub_06`) 落地；本項收斂為純下游選配 `module:git-support`（訂閱 `DEV_MODULE_RELEASED_EVENT` 及提供獨立 Git 輔助任務與 `pre-commit` 指紋護欄），待多團隊簽認或 `git_tree_sha` 溯源需求出現時啟動  
 > 模型：Gemini 4 Argon (Low)  
 > 模板版本：v1.1  
 
@@ -28,9 +28,8 @@
 
 - **核心設計不變量 (Core Invariants)**：
   - **零環境探針（Zero Environment Probes）**：僅依賴標準庫與基礎 `git` CLI，不讀取任何特定 IDE 之私有環境變數或對話紀錄檔。
-  - **結構化否決契約（Structured Veto Contract）**：`core` 擴充 `pre_cli_dispatch` 事件時，派發上下文置於 `ExecutionContext.metadata`，且**僅在 Hook 顯式回傳結構化否決字典（`{"veto": True, "reason": ..., "exit_code": ...}`）時阻斷執行**，嚴禁將布林 `False` 視為否決（確保與既有回傳 `bool` 之 Hook 完全相容）。
-  - **依指令權限分級攔截（Tier-Aware Guardrails）**：對 `[SAFE]` 唯讀診斷與檢索指令僅輸出提示而不阻斷，確保調查動線順暢；僅對 `[GATED]` / 寫入型指令與 `pre-commit` 執行剛性攔截。
-  - **事件反轉與非 Git 環境無損降級**：其他模組不硬依賴 `git-support`；透過事件廣播委派版本控制操作，未安裝或非 Git 工作區時自動靜默降級。
+  - **Core 2.0 單點派發與單向事件不變量（Zero Kernel Veto Hook）**：嚴格遵守 Core 2.0「`execution.runtime` 單點派發、零可變字典上下文、事件單向脫鉤」架構憲法——**嚴禁於 `core` 微內核新增阻塞式 `pre_cli_dispatch` Veto 鉤子或可變 `ExecutionContext.metadata`**；`git-support` 僅作為純下游選配模組，透過公開 `Task`、`yscb.git_support.sdk` 與訂閱 `DEV_MODULE_RELEASED_EVENT`（單向非阻塞）提供版本控制協同與 `pre-commit` 指紋護欄。
+  - **事件反轉與非 Git 環境無損降級**：其他模組不硬依賴 `git-support`；透過強型別事件廣播或選配依賴委派版本控制操作，未安裝或非 Git 工作區時自動靜默降級。
 - **概念機制與互動協議 (Conceptual Mechanism)**：
   - **Git 子程序操作收斂**：將工作區異動查詢及發布提交標籤操作收斂至 `git-support`，由各模組透過事件提供資料。
   - **內容指紋綁定簽認（Content-Hash Authorization）**：針對 `protected_paths` 內與 `HEAD` 存在差異之檔案，比對當前內容 SHA-256 是否已登錄於授權表；檔案內容再次變動時雜湊自然失效，須重新簽認並記錄於受追蹤之審計日誌。
@@ -43,6 +42,6 @@
 - **前置解鎖條件與觸發時機**：
   - 待跨模組 Git 協同需求增加或需啟用受保護路徑變更護欄時按階段推進。
 - **階段演進構想 (High-Level Stages)**：
-  1. **Phase A（`core` 結構化 Veto 契約與 Git 子程序操作抽離）**：於 `core` 實作向後相容之 `pre_cli_dispatch` 結構化否決契約與 `ExecutionContext.metadata` 傳遞；建立 `module:git-support` 收斂 Git 輔助操作。
-  2. **Phase B（依權限分級之內容指紋變更護欄）**：實作 `protected_paths` 內容 SHA-256 指紋核對、`authorize` 審計留痕與非破壞性 `pre-commit` 串接。
+  1. **Phase A（純下游 `module:git-support` 與發布事件訂閱）**：建立獨立 `module:git-support` 模組，收斂 Git 狀態／提交／標籤輔助 `Task` 並單向訂閱 `DEV_MODULE_RELEASED_EVENT`（零修改 `core` 微內核）。
+  2. **Phase B（內容指紋變更護欄與可選 `git_tree_sha` 溯源重建）**：實作 `protected_paths` 內容 SHA-256 指紋核對、`authorize` 審計留痕、非破壞性 `pre-commit` 串接，並承接選配歷史發布包 `git_tree_sha` 溯源重建能力。
 

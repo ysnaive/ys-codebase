@@ -32,6 +32,9 @@
   "module_id": "core",
   "module_aliases": [],
   "description": "YS-Codebase Core Microkernel",
+  "group_summaries": {
+    "config": "Manage workspace and module configuration"
+  },
   "tasks": [
     {
       "task_id": "core.remove",
@@ -157,10 +160,8 @@ from core.execution.rpc import read_daemon_endpoint_file
 from core.execution.runtime import BoundTask, CORE_MODULE_ID, CallPropagationContext, CallerSurface, CliBindingSpec, ClientRoutingPolicy, ConcurrencyMode, DEFAULT_CACHE_DIRNAME, DispatchMode, InvokeRequest, LOCKS_SUBDIR, MODULES_DIRNAME, PeriodicScheduleSpec, SecurityTier, SelfMutationScope, SubscriptionRouteSpec, TaskExposure, TaskMetadata, TaskOutcome, TaskRouteSpec, YscbModule, sanitize_caller_env
 from core.filesystem.fs import FileLock, MAX_JSON_FILE_BYTES, atomic_write_json, has_symlink_raw_path, is_symlink_or_reparse, read_json_dict, read_nofollow_regular_bytes, resolve_contained_subpath, try_resolve_contained_subpath
 from core.foundation import CancellationToken, DailyEventRecord, DataclassCodec, EnvHash, ErrorCode, ErrorDetail, EventId, ExecutionTraceRecord, FlightLogConfig, FlightLogRouter, HostPath, INT64_MAX, INT64_MIN, JsonObject, JsonPrimitive, JsonValue, LogLevel, MemoryTrackingGuard, ModuleId, MutableJsonObject, ProfilerNodeSnapshot, ProfilerSession, SemVer4, SemanticUri, SignalWakeupGuard, SnapshotGen, SpaceId, SpacePath, TEST_SANDBOX_ENV_KEY, TaskId, VersionConstraint, YscbError, clamp_positive_sec, clone_strict_json_object, guard_standard_streams, read_process_rss_kb, redact_cli_args, redact_sensitive_value, render_profiler_tree, require_pure_bool, require_pure_int, require_pure_str, require_typed_frozenset, require_typed_tuple, resolve_dataclass_init_hints, safe_exception_summary, safe_real_to_float, strict_parse_json_object
-from core.metadata.config import ConfigStore, lookup_compiled_module_root_default_tasks, lookup_compiled_module_surface_meta, parse_locale_chain_tokens
-from core.packaging.installer import ProviderClient, UpdateCheckReport, UpdateChecker
+from core.metadata.config import ConfigStore, HostConfig, lookup_compiled_module_group_summaries, lookup_compiled_module_root_default_tasks, lookup_compiled_module_surface_meta, parse_locale_chain_tokens
 from core.surface.sdk import Arg, Empty, ExitCodeProvider, HumanRenderable, Module, Option
-from core.surface.sdk.advanced import format_output
 _TCliDispOut = TypeVar("_TCliDispOut")
 
 CLI_DEFAULT_PROVIDER_URL: Final[str] = 'https://raw.githubusercontent.com/ysnaive/ys-codebase/releases'
@@ -436,6 +437,7 @@ class ModuleTasksIndex:
     description: str = ''
     tasks: tuple[IndexedTaskEntry, ...] = ()
     schema_version: int = TASKS_INDEX_SCHEMA_VERSION
+    group_summaries: Mapping[str, str] = field(default_factory=dict)
 
     def to_route_specs(self) -> tuple[TaskRouteSpec, ...]:
         ...

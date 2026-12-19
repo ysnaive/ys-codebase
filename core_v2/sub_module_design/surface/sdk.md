@@ -18,6 +18,7 @@
 
 ```python
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Callable, ClassVar, Generic, Mapping, Optional, Protocol, Sequence, TypeVar, runtime_checkable
 from core.execution.event import EventMetadata
 from core.execution.runtime import (
@@ -134,6 +135,8 @@ def define_event(
 
 
 class TaskGroup(Generic[TModule_co]):
+    summary: ClassVar[str] = ""
+    group_summaries: ClassVar[Mapping[str, str]] = MappingProxyType({})
     @property
     def parent_module(self) -> Optional[TModule_co]: ...
     @property
@@ -148,6 +151,7 @@ class Module:
     aliases: ClassVar[tuple[str, ...]] = ()
     description: ClassVar[str] = ""
     groups: ClassVar[tuple[type[TaskGroup[Module]], ...]] = ()
+    group_summaries: ClassVar[Mapping[str, str]] = MappingProxyType({})
     config_type: ClassVar[Optional[type[object]]] = None
     extension_points: ClassVar[tuple[ExtensionPointSpec[object], ...]] = ()
 

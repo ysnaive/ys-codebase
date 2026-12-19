@@ -1,6 +1,6 @@
 """職責：負責宿主與模組 2x2 組態離線讀寫、Schema 驗證、機密遮罩、.tmpl 部署與指紋；不管 manifest、SnapshotVault 或 project://。
 信任邊界：磁碟 JSON、config.schema.json、.tmpl 與環境變數屬不可信輸入，經 filesystem.fs 防 symlink、4MiB 與 $ref 預算驗證；HostPath、ModuleId 與 DataclassCodec 屬已驗邊界。
-並發與 I/O：讀持 RLock(_guard) 搭雙重 stat 防髒快取；寫依序持 _guard 與 FileLock(config_store.lock)，原子落盤且 .config.local 採 0o700/0o600，零依賴 ScopedVfs。
+並發與 I/O：讀持 RLock(_guard) 搭雙重 stat 防髒快取；寫依序持 _guard 與 FileLock(config_store.lock)，原子落盤且 config.local 採 0o700/0o600，零依賴 ScopedVfs。
 """
 
 from __future__ import annotations
@@ -83,7 +83,7 @@ TConfig = TypeVar("TConfig")
 _CFG_HOST_FILENAME: Final[str] = "yscb.config.json"
 _CFG_HOST_LOCAL_FILENAME: Final[str] = "yscb.config.local.json"
 _CFG_PROJECT_DIRNAME: Final[str] = "config"
-_CFG_LOCAL_DIRNAME: Final[str] = ".config.local"
+_CFG_LOCAL_DIRNAME: Final[str] = "config.local"
 _CFG_MODULES_DIRNAME: Final[str] = ".modules"
 _CFG_MOD_PROJECT_FILENAME: Final[str] = "config.project.json"
 _CFG_MOD_LOCAL_FILENAME: Final[str] = "config.local.json"
@@ -797,7 +797,7 @@ def _cfg_validate_against_loaded_schema(
 
 
 def _cfg_ensure_private_local_dirs(yscb_root: HostPath, mod_id: ModuleId) -> None:
-    """入 yscb_root, mod_id -> 以 ensure_private_dir 建 .config.local/<mod>(0o700) -> 違規拋 YscbError。"""
+    """入 yscb_root, mod_id -> 以 ensure_private_dir 建 config.local/<mod>(0o700) -> 違規拋 YscbError。"""
     local_root = resolve_contained_subpath(yscb_root, _CFG_LOCAL_DIRNAME)
     mod_local_dir = resolve_contained_subpath(local_root, mod_id.value)
     ensure_private_dir(local_root)

@@ -827,13 +827,17 @@ def _verify_rc06_empty_quiesce_fast_core_handoff(
     stop_daemon_cleanly(ws6)
     disp6.invoke_typed(ECHO_TIER0_META, EchoInDto(tag="re_boot_same_size"))
     st_reboot = wait_for_daemon_online(ws6)
+    reboot_pid = jint(st_reboot, "pid", 0)
     q_ack = query_daemon_control(ws6.join(".cache"), ws6, FrameKind.CONTROL_QUIESCE, {})
     check(q_ack is not None and q_ack.get("ok") is True)
     time.sleep(0.03)
     atomic_write_bytes(HostPath(core_mod_dir / "fast_patch.py"), b"PATCH_REV = 200\n")
     r_ack = query_daemon_control(ws6.join(".cache"), ws6, FrameKind.CONTROL_RESUME, {})
     check(r_ack is not None and r_ack.get("restart_required") is True)
-    wait_until(lambda: probe_daemon_endpoint(ws6.join(".cache"), ws6) is None, timeout_sec=10.0)
+    wait_until(
+        lambda: probe_daemon_endpoint(ws6.join(".cache"), ws6) is None and (reboot_pid <= 0 or not is_process_alive(reboot_pid)),
+        timeout_sec=10.0,
+    )
     re_call = disp6.invoke_typed(ECHO_TIER0_META, EchoInDto(tag="post_quiesce_restart"))
     check(re_call.ok)
     st_post = wait_for_daemon_online(ws6)

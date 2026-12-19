@@ -225,7 +225,7 @@ class _SpaceNotifyRpcEnvelope:
 
 
 _TIER1_COMPILE_INDEX_SNIPPET: Final[str] = (
-    "import json, os, sys\n"
+    "import dataclasses, json, os, sys\n"
     "_proto_fd = os.dup(1)\n"
     "os.set_inheritable(_proto_fd, False)\n"
     "os.dup2(2, 1)\n"
@@ -234,7 +234,7 @@ _TIER1_COMPILE_INDEX_SNIPPET: Final[str] = (
     "    from core.execution.runtime import ModuleDescriptor, ModuleSdkCatalogEntry, ProtectedModuleLoader\n"
     "    from core.foundation import DataclassCodec, HostPath, SchemaExporter, guard_standard_streams\n"
     "    from core.metadata.contributes import compile_extension_points, lookup_compiled_module_contracts\n"
-    "    from core.surface.cli import ModuleTasksIndex, compile_tasks_index\n"
+    "    from core.surface.cli import compile_tasks_index\n"
     "    ws = HostPath(sys.argv[1])\n"
     "    desc = DataclassCodec.decode(ModuleDescriptor, json.loads(sys.argv[2]))\n"
     "    mf_desc = sys.argv[3]\n"
@@ -248,7 +248,7 @@ _TIER1_COMPILE_INDEX_SNIPPET: Final[str] = (
     "            try:\n"
     "                idx = compile_tasks_index(art.instance)\n"
     "                if not idx.description and mf_desc:\n"
-    "                    idx = ModuleTasksIndex(module_id=idx.module_id, module_aliases=idx.module_aliases, description=mf_desc, tasks=idx.tasks)\n"
+    "                    idx = dataclasses.replace(idx, description=mf_desc)\n"
     "                m_cfg, m_eps = lookup_compiled_module_contracts(art.instance)\n"
     "                cfg_sc = SchemaExporter.export(m_cfg, title=f'{desc.module_id.value}Config') if m_cfg is not None else None\n"
     "                ext_sc = compile_extension_points(desc.module_id, m_eps).to_json() if m_eps else None\n"
@@ -1113,7 +1113,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 raise
 
         try:
-            os.makedirs(str(resolve_contained_subpath(yscb_root, ".storage.local", "core", "space")), exist_ok=True)
+            os.makedirs(str(resolve_contained_subpath(yscb_root, "storage.local", "core", "space")), exist_ok=True)
             with self._kernel_profiler.scope_relative("Kernel/SpaceDb"):
                 self._space_db = ModuleDatabase(
                     self._kernel_vfs,
@@ -2163,12 +2163,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         if module_id == CORE_MODULE_ID:
             raw_idx = compile_tasks_index(CoreSystemModule)
             if not raw_idx.description and mf.description:
-                raw_idx = ModuleTasksIndex(
-                    module_id=raw_idx.module_id,
-                    module_aliases=raw_idx.module_aliases,
-                    description=mf.description,
-                    tasks=raw_idx.tasks,
-                )
+                raw_idx = replace(raw_idx, description=mf.description)
             ext_sc = compile_extension_points(CORE_MODULE_ID, core_builtin_extension_points()).to_json()
             return CompileContractsOutput(
                 module_id=mf.id.value,
@@ -2277,6 +2272,28 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             if module_ids is not None
             else tuple(sorted(manifests.keys(), key=lambda m: m.value))
         )
+        probes_hp = try_resolve_contained_subpath(
+            self._yscb_root, DEFAULT_CACHE_DIRNAME, "core", "schema_probes.json"
+        )
+        probed_versions: dict[str, str] = {}
+        if (
+            probes_hp is not None
+            and os.path.isfile(str(probes_hp))
+            and not is_symlink_or_reparse(str(probes_hp))
+        ):
+            try:
+                raw_probes_b = read_nofollow_regular_bytes(str(probes_hp), max_bytes=MAX_JSON_FILE_BYTES)
+                if raw_probes_b is not None:
+                    probes_doc = strict_parse_json_object(raw_probes_b.decode("utf-8"))
+                    raw_sv = probes_doc.get("schema_version")
+                    raw_mods = probes_doc.get("modules")
+                    if type(raw_sv) is int and raw_sv == 1 and isinstance(raw_mods, Mapping):
+                        for k_mod, v_ver in raw_mods.items():
+                            if type(k_mod) is str and type(v_ver) is str and k_mod and v_ver:
+                                probed_versions[k_mod] = v_ver
+            except (OSError, UnicodeDecodeError, ValueError, YscbError):
+                probed_versions = {}
+        probes_dirty = False
         synthesized_any_schema = False
         for mod_id in targets:
             with self._reload_lock:
@@ -2296,18 +2313,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             has_cfg_sc = cfg_sc_hp is not None and os.path.isfile(str(cfg_sc_hp)) and not is_symlink_or_reparse(str(cfg_sc_hp))
             ext_sc_hp = try_resolve_contained_subpath(mod_dir, "contributes", "_schema.json")
             has_ext_sc = ext_sc_hp is not None and os.path.isfile(str(ext_sc_hp)) and not is_symlink_or_reparse(str(ext_sc_hp))
-            probe_marker_hp = try_resolve_contained_subpath(mod_dir, ".yscb_schemas_probed")
-            marker_ver_ok = False
-            if (
-                probe_marker_hp is not None
-                and os.path.isfile(str(probe_marker_hp))
-                and not is_symlink_or_reparse(str(probe_marker_hp))
-            ):
-                try:
-                    raw_mk_b = read_nofollow_regular_bytes(str(probe_marker_hp), max_bytes=256)
-                    marker_ver_ok = raw_mk_b is not None and raw_mk_b.decode("utf-8").strip() == str(mf.version)
-                except (OSError, UnicodeDecodeError, ValueError, YscbError):
-                    marker_ver_ok = False
+            marker_ver_ok = probed_versions.get(mod_id.value) == str(mf.version)
             if idx_ok and ((has_cfg_sc and has_ext_sc) or marker_ver_ok):
                 continue
 
@@ -2343,12 +2349,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                                 else None
                             )
                         if not raw_idx.description and mf.description:
-                            raw_idx = ModuleTasksIndex(
-                                module_id=raw_idx.module_id,
-                                module_aliases=raw_idx.module_aliases,
-                                description=mf.description,
-                                tasks=raw_idx.tasks,
-                            )
+                            raw_idx = replace(raw_idx, description=mf.description)
                         probed = _ProbedModuleArtifacts(
                             tasks_index=raw_idx,
                             config_schema=cfg_sc_doc,
@@ -2405,11 +2406,21 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                         synthesized_any_schema = True
                     except (OSError, ValueError, YscbError):
                         pass
-                try:
-                    dest_marker = resolve_contained_subpath(mod_dir, ".yscb_schemas_probed")
-                    Path(str(dest_marker)).write_text(f"{mf.version}\n", encoding="utf-8")
-                except (OSError, ValueError, YscbError):
-                    pass
+                if probed_versions.get(mod_id.value) != str(mf.version):
+                    probed_versions[mod_id.value] = str(mf.version)
+                    probes_dirty = True
+
+        if probes_dirty and probes_hp is not None and not is_symlink_or_reparse(str(probes_hp)):
+            try:
+                cache_core_hp = try_resolve_contained_subpath(self._yscb_root, DEFAULT_CACHE_DIRNAME, "core")
+                if cache_core_hp is not None and not is_symlink_or_reparse(str(cache_core_hp)):
+                    os.makedirs(str(cache_core_hp), exist_ok=True)
+                    atomic_write_json(
+                        probes_hp,
+                        {"schema_version": 1, "modules": dict(sorted(probed_versions.items()))},
+                    )
+            except (OSError, ValueError, YscbError):
+                pass
 
         if synthesized_any_schema:
             with self._reload_lock:
@@ -2961,7 +2972,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
 
             ro_state_hp = resolve_contained_subpath(
                 self._yscb_root,
-                ".storage.local",
+                "storage.local",
                 "core",
                 "space",
                 "readonly_managed.json",
@@ -3186,10 +3197,10 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             hp = try_resolve_contained_subpath(self._host_dir, host_cfg_name)
             if hp is not None and not is_symlink_or_reparse(str(hp)):
                 cfg_roots.append(hp)
-        for sub_cfg in ("config", ".config.local"):
+        for sub_cfg in ("config", "config.local"):
             sub_hp = try_resolve_contained_subpath(self._yscb_root, sub_cfg)
             if sub_hp is not None and not is_symlink_or_reparse(str(sub_hp)):
-                if sub_cfg == ".config.local":
+                if sub_cfg == "config.local":
                     os.makedirs(str(sub_hp), mode=0o700, exist_ok=True)
                     if not IS_WINDOWS:
                         try:
@@ -4171,7 +4182,7 @@ class _LazyCliKernelSession:
             fl_env = read_flight_log_env()
             has_core_cfg = (
                 (ws_root.path / "config" / "core" / "config.project.json").is_file()
-                or (ws_root.path / ".config.local" / "core" / "config.local.json").is_file()
+                or (ws_root.path / "config.local" / "core" / "config.local.json").is_file()
             )
             cfg_st = self.config_store if has_core_cfg else None
             fl_cfg = _load_flight_log_config(cfg_st) if cfg_st is not None else FlightLogConfig()

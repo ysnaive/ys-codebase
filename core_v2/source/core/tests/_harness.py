@@ -1587,7 +1587,7 @@ class IndexTask(Task[IndexIn, IndexOut]):
             ctx.report_progress(ProgressEvent("indexing", i + 1, steps, "chunk"))
             time.sleep(0.02)
         if req.fail_primary:
-            raise RuntimeError("Simulated primary COALESCE leader crash")
+            raise RuntimeError("Simulated primary SERIALIZE leader crash")
         st_f = ctx.workspace_root.join(".cache", "kdb_state.json")
         cur = read_json_dict(st_f) or {}
         prev_gen = int(cur["kdb_gen"]) if isinstance(cur.get("kdb_gen"), int) else 0
@@ -2303,7 +2303,7 @@ def provision_tier1_modules(ws: Path, *, include_broken_opt: bool = False) -> No
 
 def provision_live_workspace(ws: Path, *, include_broken_opt: bool = False) -> None:
     (ws / "config").mkdir(parents=True, exist_ok=True)
-    (ws / ".config.local").mkdir(parents=True, exist_ok=True)
+    (ws / "config.local").mkdir(parents=True, exist_ok=True)
     (ws / "spaces" / "source").mkdir(parents=True, exist_ok=True)
     (ws / "spaces" / "docs").mkdir(parents=True, exist_ok=True)
     (ws / "spaces" / "ignored_logs").mkdir(parents=True, exist_ok=True)

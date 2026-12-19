@@ -2,8 +2,8 @@
 
 > 主題：宣告式開發期變更集、自動版號折疊與有界可溯源發布管線治理 (`declarative_dev_changeset_and_auto_bump`)  
 > 歸檔日期：2026-11-07  
-> 狀態：Ready  
-> 目標範疇：`dev` / `core` / `agents-workflow` 模組版本生命週期治理、開發期 `.changes/*.json` 變更登記、發布期自動版號折疊、`git_tree_sha` 二維度有界滑動視窗與 `constraints.txt` 依賴鎖定  
+> 狀態：Deferred  
+> 目標範疇：`dev` 發布管線後續選配擴充（**2026-12-19 備註**：核心主體——`.changes/*.json` 變更集、`dev change`、`dev release` 自動版號折疊、有界滑動視窗與本機快取修剪——已於 `2026_12_13_1140_core_v2_dev_toolchain_umbrella / sub_06` 正式落地；本檔僅降級保留選配之 `git_tree_sha` 時光機重建參考，`constraints.txt` 依賴鎖定續由 `[TODO-01]` 追蹤）  
 > 前置解鎖條件：[Tier 1 - 排序 #3] 緊隨 Tier 1 - #1 (`jupyter_style_runtime_isolation_and_static_guardrails`) 與 Tier 1 - #2 (`declarative_readonly_file_lock_sdk`) 後啟動  
 > 模型：Gemini 3.1 Pro  
 > 模板版本：v1.1  

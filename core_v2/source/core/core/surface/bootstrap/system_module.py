@@ -479,6 +479,589 @@ def lookup_active_system_kernel(yscb_root: HostPath) -> Optional[SystemKernelPor
     return _lookup_active_system_kernel_internal(yscb_root)
 
 
+def _is_raw_inspect_payload(data: Mapping[str, JsonValue]) -> bool:
+    """入JSON映射->判斷是否屬原始檢視結構->回bool"""
+    if "effective" in data and "schema" in data:
+        return True
+    if "config_schema" in data or "contributes_schema" in data:
+        return True
+    if "modules" in data and isinstance(data.get("modules"), Mapping):
+        return True
+    return "merged" in data
+
+
+def _render_modules_list(summary: str, rows: Sequence[JsonValue]) -> str:
+    """入摘要與模組列->對齊輸出已安裝模組->回str"""
+    dict_rows = [r for r in rows if isinstance(r, Mapping)]
+    if not dict_rows:
+        return f"{summary}\n  (none)"
+    mod_w = max(len(str(r.get("module_id", ""))) for r in dict_rows)
+    ver_w = max(len(f"v{r.get('version', '')}") for r in dict_rows)
+    lines: list[str] = [summary]
+    for r in dict_rows:
+        mid = str(r.get("module_id", ""))
+        ver = f"v{r.get('version', '')}"
+        tier = r.get("tier", 0)
+        parts = [f"  {mid:<{mod_w}}  {ver:<{ver_w}}  Tier {tier}"]
+        venv_ready = r.get("venv_ready")
+        if venv_ready is True:
+            parts.append("[venv]")
+        elif venv_ready is False:
+            parts.append("[venv: broken]")
+        raw_remote = r.get("remote_versions")
+        if isinstance(raw_remote, list):
+            if raw_remote:
+                shown = ", ".join(str(v) for v in raw_remote[:5])
+                suffix = ", ..." if len(raw_remote) > 5 else ""
+                parts.append(f"(remote: {shown}{suffix})")
+            else:
+                parts.append("(remote: none)")
+        lines.append("  ".join(parts))
+    return "\n".join(lines)
+
+
+def _render_workspace_status(summary: str, data: Mapping[str, JsonValue]) -> str:
+    """入摘要與狀態映射->輸出工作區精簡鍵值表->回str"""
+    lines: list[str] = [summary]
+    host_dir = data.get("host_dir")
+    if type(host_dir) is str and host_dir:
+        lines.append(f"  Host Dir : {host_dir}")
+    yscb_root = data.get("yscb_root")
+    if type(yscb_root) is str and yscb_root:
+        lines.append(f"  YSCB Root: {yscb_root}")
+    online = data.get("daemon_online") is True
+    lines.append(f"  Daemon   : {'online' if online else 'offline'}")
+    lines.append(f"  Modules  : {data.get('installed_module_count', 0)}")
+    if "registered_space_count" in data:
+        lines.append(f"  Spaces   : {data.get('registered_space_count', 0)}")
+    if "venv_count" in data:
+        lines.append(f"  Venvs    : {data.get('venv_count', 0)}")
+    return "\n".join(lines)
+
+
+def _render_deployment_report(summary: str, data: Mapping[str, JsonValue]) -> str:
+    """入摘要與部署報告->輸出安裝更新移除摘要與導引->回str"""
+    lines: list[str] = [summary]
+    new_installs: list[str] = []
+    updated: list[str] = []
+    raw_trans = data.get("transitions")
+    if isinstance(raw_trans, list):
+        for tr in raw_trans:
+            if not isinstance(tr, Mapping):
+                continue
+            mid = str(tr.get("module_id", ""))
+            old_v = tr.get("old_version")
+            new_v = tr.get("new_version")
+            if old_v is None:
+                new_installs.append(f"{mid} v{new_v}")
+            else:
+                updated.append(f"{mid} v{old_v} -> v{new_v}")
+    raw_inst = data.get("installed")
+    if new_installs:
+        lines.append(f"  Installed : {', '.join(new_installs)}")
+    if updated:
+        lines.append(f"  Updated   : {', '.join(updated)}")
+    if not new_installs and not updated and isinstance(raw_inst, Mapping) and raw_inst:
+        inst_items = [f"{k} v{v}" for k, v in raw_inst.items()]
+        lines.append(f"  Installed : {', '.join(inst_items)}")
+    raw_rem = data.get("removed")
+    if isinstance(raw_rem, list) and raw_rem:
+        lines.append(f"  Removed   : {', '.join(str(m) for m in raw_rem)}")
+    raw_rec = data.get("reconciled_dependencies")
+    if isinstance(raw_rec, list) and raw_rec:
+        lines.append(f"  Reconciled: {', '.join(str(m) for m in raw_rec)}")
+    snap_id = data.get("snapshot_id")
+    if type(snap_id) is str and snap_id:
+        lines.append(f"  Snapshot  : {snap_id}")
+    raw_hints = data.get("onboarding_hints")
+    if isinstance(raw_hints, Mapping) and raw_hints:
+        lines.append("  Onboarding:")
+        for h_mod, h_list in raw_hints.items():
+            if isinstance(h_list, list):
+                for h_txt in h_list:
+                    lines.append(f"    [{h_mod}] {h_txt}")
+    return "\n".join(lines)
+
+
+def _render_daemon_status(summary: str, data: Mapping[str, JsonValue]) -> str:
+    """入摘要與Daemon狀態->離線僅摘要在線輸出重點欄位->回str"""
+    if data.get("online") is not True:
+        return summary
+    raw_st = data.get("status")
+    if not isinstance(raw_st, Mapping):
+        return summary
+    inner_st = raw_st.get("status")
+    st: Mapping[str, JsonValue] = inner_st if isinstance(inner_st, Mapping) else raw_st
+    lines: list[str] = [summary]
+    pid_v = st.get("pid")
+    if type(pid_v) is int:
+        lines.append(f"  PID               : {pid_v}")
+    state_v = st.get("state")
+    if type(state_v) is str and state_v:
+        lines.append(f"  State             : {state_v}")
+    boot_v = st.get("boot_id")
+    if type(boot_v) is str and boot_v:
+        lines.append(f"  Boot ID           : {boot_v}")
+    for ep_key in ("endpoint", "pipe_name", "socket_path"):
+        ep_v = st.get(ep_key)
+        if type(ep_v) is str and ep_v:
+            lines.append(f"  Endpoint          : {ep_v}")
+            break
+    port_v = st.get("port")
+    if type(port_v) is int and port_v > 0:
+        lines.append(f"  Port              : {port_v}")
+    workers = st.get("active_tier1_workers")
+    if isinstance(workers, list):
+        w_labels: list[str] = []
+        for w in workers:
+            if isinstance(w, Mapping) and type(w.get("group")) is str:
+                w_pid = w.get("pid")
+                w_labels.append(f"{w['group']}(pid={w_pid})" if type(w_pid) is int else str(w["group"]))
+        w_desc = f"{len(workers)} ({', '.join(w_labels)})" if w_labels else str(len(workers))
+        lines.append(f"  Tier 1 Workers    : {w_desc}")
+    fg_v = st.get("active_foreground_calls")
+    if type(fg_v) is int:
+        handled_v = st.get("tasks_handled")
+        fg_desc = f"{fg_v} (handled={handled_v})" if type(handled_v) is int else str(fg_v)
+        lines.append(f"  Active Turns      : {fg_desc}")
+    if "idle_ttl_remaining_sec" in st:
+        ttl_v = st.get("idle_ttl_remaining_sec")
+        if isinstance(ttl_v, (int, float)) and type(ttl_v) is not bool:
+            lines.append(f"  Idle TTL          : {ttl_v:.1f}s")
+        elif ttl_v is None:
+            lines.append("  Idle TTL          : disabled")
+    deg_mods = st.get("degraded_modules")
+    if isinstance(deg_mods, list) and deg_mods:
+        lines.append(f"  Degraded Modules  : {', '.join(str(m) for m in deg_mods)}")
+    bg_cnt = st.get("background_error_count")
+    if type(bg_cnt) is int:
+        lines.append(f"  Background Errors : {bg_cnt}")
+    raw_errs = st.get("recent_background_errors")
+    if isinstance(raw_errs, list) and raw_errs:
+        for err_item in raw_errs[:10]:
+            if isinstance(err_item, Mapping):
+                e_msg = err_item.get("message")
+                e_code = err_item.get("code")
+                e_src = err_item.get("source_task")
+                prefix_parts = [str(p) for p in (e_code, e_src) if type(p) is str and p]
+                prefix = f"[{' / '.join(prefix_parts)}] " if prefix_parts else ""
+                body = str(e_msg) if type(e_msg) is str and e_msg else json.dumps(err_item, ensure_ascii=False)
+                lines.append(f"    - {prefix}{body}")
+            else:
+                lines.append(f"    - {err_item}")
+    return "\n".join(lines)
+
+
+def _render_daemon_action(summary: str, data: Mapping[str, JsonValue]) -> Optional[str]:
+    """入摘要與Daemon動作結果->輸出精簡啟停重載行->回str或None"""
+    if "mode" in data and any(k in data for k in ("online", "started", "exit_code", "already_running")):
+        mode = str(data.get("mode", ""))
+        tags: list[str] = []
+        if data.get("already_running") is True:
+            tags.append("already running")
+        if data.get("spawned") is True:
+            tags.append("spawned")
+        if data.get("online") is True:
+            tags.append("online")
+        elif data.get("online") is False:
+            tags.append("offline")
+        if data.get("sandbox_restricted") is True:
+            tags.append("sandbox restricted")
+        ec = data.get("exit_code")
+        if type(ec) is int:
+            tags.append(f"exit_code={ec}")
+        if not tags:
+            return f"{summary}\n  Mode: {mode}"
+        return f"{summary}\n  Mode: {mode} ({', '.join(tags)})"
+    if "stopped" in data:
+        if data.get("stopped") is not True:
+            return summary
+        raw_rep = data.get("reply")
+        diags = raw_rep.get("teardown_diagnostics") if isinstance(raw_rep, Mapping) else None
+        if isinstance(diags, list) and diags:
+            lines = [summary]
+            for d_item in diags:
+                if isinstance(d_item, Mapping) and type(d_item.get("message")) is str:
+                    lines.append(f"  Teardown: {d_item['message']}")
+                else:
+                    lines.append(f"  Teardown: {d_item}")
+            return "\n".join(lines)
+        return summary
+    if "reloaded" in data and "deferred" in data and "restart_required" in data:
+        return summary
+    return None
+
+
+def _render_uri_payload(summary: str, data: Mapping[str, JsonValue]) -> Optional[str]:
+    """入摘要與URI負載->輸出協定表或健康檢查列->回str或None"""
+    raw_schemes = data.get("schemes")
+    if isinstance(raw_schemes, list):
+        dict_rows = [r for r in raw_schemes if isinstance(r, Mapping)]
+        if not dict_rows:
+            return f"{summary}\n  (none)"
+        sch_w = max(len(f"{r.get('scheme', '')}://") for r in dict_rows)
+        lines = [summary]
+        for r in dict_rows:
+            sch_s = f"{r.get('scheme', '')}://"
+            tgt_p = r.get("target_path")
+            tgt_u = r.get("target_uri")
+            tgt = str(tgt_p) if type(tgt_p) is str and tgt_p else (str(tgt_u) if type(tgt_u) is str and tgt_u else "(virtual)")
+            desc = r.get("description")
+            desc_s = f"  ({desc})" if type(desc) is str and desc else ""
+            lines.append(f"  {sch_s:<{sch_w}}  ->  {tgt}{desc_s}")
+        return "\n".join(lines)
+    if len(data) == 2 and "uri" in data and "path" in data:
+        return summary
+    raw_entries = data.get("entries")
+    if "healthy" in data and isinstance(raw_entries, list):
+        dict_ents = [e for e in raw_entries if isinstance(e, Mapping)]
+        if not dict_ents:
+            return summary
+        sch_w = max(len(f"{e.get('scheme', '')}://") for e in dict_ents)
+        lines = [summary]
+        for e in dict_ents:
+            tag = "[OK]  " if e.get("healthy") is True else "[FAIL]"
+            sch_s = f"{e.get('scheme', '')}://"
+            det = str(e.get("detail", ""))
+            lines.append(f"  {tag} {sch_s:<{sch_w}}  {det}" if det else f"  {tag} {sch_s}")
+        return "\n".join(lines)
+    return None
+
+
+def _render_file_lock_or_ls_files(summary: str, data: Mapping[str, JsonValue]) -> Optional[str]:
+    """入摘要與檔案鎖或空間檔表->輸出對齊列->回str或None"""
+    if "readonly_locked" in data and "gitignore_modified" in data:
+        locked = data.get("readonly_locked", 0)
+        already = data.get("readonly_already_locked", 0)
+        unlocked = data.get("readonly_unlocked", 0)
+        gi_mod = data.get("gitignore_modified", False)
+        return (
+            f"{summary}\n"
+            f"  locked={locked}, already_locked={already}, unlocked={unlocked}, gitignore_modified={gi_mod}"
+        )
+    if "path" in data and "protected" in data and "os_readonly" in data:
+        return summary
+    if len(data) == 2 and "path" in data and ("locked" in data or "unlocked" in data):
+        return summary
+    raw_files = data.get("files")
+    if isinstance(raw_files, list):
+        dict_files = [f for f in raw_files if isinstance(f, Mapping)]
+        if not dict_files:
+            return f"{summary}\n  (none)"
+        first = dict_files[0]
+        if "os_readonly" in first:
+            sp_w = max(len(str(f.get("space", ""))) for f in dict_files)
+            lines = [summary]
+            for f in dict_files:
+                tag = "[LOCKED]  " if f.get("os_readonly") is True else "[UNLOCKED]"
+                sp_s = str(f.get("space", ""))
+                p_s = str(f.get("path", ""))
+                lines.append(f"  {tag} {sp_s:<{sp_w}}  {p_s}")
+            return "\n".join(lines)
+        if "rel_path" in first:
+            lines = [summary]
+            for f in dict_files:
+                rp = str(f.get("rel_path", ""))
+                sz = f.get("size_bytes")
+                ch = f.get("content_hash")
+                sz_s = f"  ({sz} B)" if type(sz) is int else ""
+                ch_s = f"  {ch[:12]}" if type(ch) is str and ch else ""
+                lines.append(f"  {rp}{sz_s}{ch_s}")
+            return "\n".join(lines)
+    return None
+
+
+def _render_env_payload(summary: str, data: Mapping[str, JsonValue]) -> Optional[str]:
+    """入摘要與虛擬環境負載->輸出環境清冊修復或GC結果->回str或None"""
+    raw_envs = data.get("environments")
+    if isinstance(raw_envs, list):
+        dict_envs = [e for e in raw_envs if isinstance(e, Mapping)]
+        if not dict_envs:
+            return f"{summary}\n  (none)"
+        lines = [summary]
+        for e in dict_envs:
+            tag = "[ACTIVE]  " if e.get("active") is True else "[INACTIVE]"
+            meta = e.get("metadata")
+            label = ""
+            if isinstance(meta, Mapping):
+                grp = meta.get("group")
+                eh = meta.get("env_hash")
+                if type(grp) is str and grp:
+                    label = f"{grp} ({eh[:12]})" if type(eh) is str and eh else grp
+            env_dir = e.get("env_dir")
+            if not label and type(env_dir) is str and env_dir:
+                label = Path(env_dir).name
+            mods = e.get("bound_modules")
+            mod_s = f"  modules=[{', '.join(str(m) for m in mods)}]" if isinstance(mods, list) and mods else ""
+            dir_s = f"  {env_dir}" if type(env_dir) is str and env_dir else ""
+            lines.append(f"  {tag} {label}{mod_s}{dir_s}")
+        return "\n".join(lines)
+    if "reused" in data and "duration_ms" in data and "env_dir" in data:
+        lines = [summary]
+        lines.append(f"  Env Dir : {data.get('env_dir')}")
+        py_exe = data.get("python_exe")
+        if type(py_exe) is str and py_exe:
+            lines.append(f"  Python  : {py_exe}")
+        lines.append(f"  Reused  : {data.get('reused')} ({data.get('duration_ms')} ms)")
+        return "\n".join(lines)
+    if "removed_dirs" in data and "skipped_locked_dirs" in data:
+        rem = data.get("removed_dirs")
+        skip = data.get("skipped_locked_dirs")
+        ret = data.get("retained_rollback_dirs")
+        stg = data.get("cleaned_staging_dirs")
+        rem_n = len(rem) if isinstance(rem, list) else 0
+        skip_n = len(skip) if isinstance(skip, list) else 0
+        ret_n = len(ret) if isinstance(ret, list) else 0
+        stg_n = len(stg) if isinstance(stg, list) else 0
+        lines = [
+            summary,
+            f"  removed={rem_n}, skipped_locked={skip_n}, retained_rollback={ret_n}, cleaned_staging={stg_n}",
+        ]
+        if isinstance(rem, list) and rem:
+            for d_p in rem[:20]:
+                lines.append(f"  - {d_p}")
+        return "\n".join(lines)
+    return None
+
+
+def _render_validation_reports(summary: str, data: Mapping[str, JsonValue]) -> Optional[str]:
+    """入摘要與報告清單->輸出環境或擴充校驗報告->回str或None"""
+    raw_reps = data.get("reports")
+    if "ok" not in data or not isinstance(raw_reps, list):
+        return None
+    dict_reps = [r for r in raw_reps if isinstance(r, Mapping)]
+    if not dict_reps:
+        return summary
+    first = dict_reps[0]
+    inner_rep = first.get("report")
+    if isinstance(inner_rep, Mapping) and "quick_ok" in inner_rep:
+        lines = [summary]
+        for item in dict_reps:
+            mod_s = str(item.get("module", ""))
+            rep = item.get("report")
+            if not isinstance(rep, Mapping):
+                continue
+            q_ok = rep.get("quick_ok") is True
+            d_ok = rep.get("deep_import_ok")
+            ok = q_ok and (d_ok is not False)
+            tag = "[OK]  " if ok else "[FAIL]"
+            parts = [f"quick={'ok' if q_ok else 'fail'}"]
+            if d_ok is not None:
+                parts.append(f"deep={'ok' if d_ok is True else 'fail'}")
+            lines.append(f"  {tag} {mod_s}  ({', '.join(parts)})")
+            issues = rep.get("issues")
+            if isinstance(issues, list):
+                for iss in issues:
+                    lines.append(f"    - {iss}")
+        return "\n".join(lines)
+    if "target_module" in first and "issues" in first:
+        lines = [summary]
+        for item in dict_reps:
+            tgt = str(item.get("target_module", ""))
+            issues = item.get("issues")
+            iss_list = issues if isinstance(issues, list) else []
+            has_err = any(
+                isinstance(i, Mapping) and str(i.get("severity", "")).lower() == "error"
+                for i in iss_list
+            )
+            tag = "[FAIL]" if has_err else "[OK]  "
+            lines.append(f"  {tag} {tgt} ({len(iss_list)} issues)")
+            for iss in iss_list:
+                if isinstance(iss, Mapping):
+                    sev = str(iss.get("severity", "issue")).upper()
+                    msg = str(iss.get("message", iss))
+                    lines.append(f"    - [{sev}] {msg}")
+                else:
+                    lines.append(f"    - {iss}")
+        return "\n".join(lines)
+    return None
+
+
+def _render_space_and_gitignore(summary: str, data: Mapping[str, JsonValue]) -> Optional[str]:
+    """入摘要與空間或gitignore負載->輸出人類可讀行->回str或None"""
+    if set(data.keys()) == {"groups"} and isinstance(data.get("groups"), Mapping):
+        return summary
+    if "changed" in data and "target_uri" in data and "groups" in data:
+        lines = [summary, f"  Target: {data.get('target_uri')}"]
+        raw_grps = data.get("groups")
+        if isinstance(raw_grps, Mapping) and raw_grps:
+            grp_parts = [f"{k}({len(v) if isinstance(v, list) else 0})" for k, v in raw_grps.items()]
+            lines.append(f"  Groups: {', '.join(grp_parts)}")
+        return "\n".join(lines)
+    if set(data.keys()) == {"removed_rows"}:
+        return summary
+    if {"space", "consumer", "from_gen", "to_gen", "acked"} <= set(data.keys()):
+        return summary
+    raw_spaces = data.get("spaces")
+    if isinstance(raw_spaces, list):
+        dict_sp = [s for s in raw_spaces if isinstance(s, Mapping)]
+        if not dict_sp:
+            return f"{summary}\n  (none)"
+        first = dict_sp[0]
+        if "generation" in first and "file_count" in first:
+            id_w = max(len(str(s.get("space_id", ""))) for s in dict_sp)
+            lines = [summary]
+            for s in dict_sp:
+                sid = str(s.get("space_id", ""))
+                gen = s.get("generation", 0)
+                fc = s.get("file_count", 0)
+                cur = s.get("cursors")
+                cur_n = len(cur) if isinstance(cur, list) else 0
+                lines.append(f"  {sid:<{id_w}}  gen={gen}  files={fc}  cursors={cur_n}")
+            return "\n".join(lines)
+        if "space_id" in first and "entries" in first:
+            id_w = max(len(str(s.get("space_id", ""))) for s in dict_sp)
+            lines = [summary]
+            for s in dict_sp:
+                sid = str(s.get("space_id", ""))
+                watch_s = "on" if s.get("watch") is True else "off"
+                ents = s.get("entries")
+                ent_n = len(ents) if isinstance(ents, list) else 0
+                desc = s.get("description")
+                desc_s = f"  {desc}" if type(desc) is str and desc else ""
+                lines.append(f"  {sid:<{id_w}}  watch={watch_s:<3}  entries={ent_n}{desc_s}")
+            return "\n".join(lines)
+    if "space_id" in data and "generation" in data and "file_count" in data:
+        lines = [summary, f"  Files      : {data.get('file_count', 0)}"]
+        mk = data.get("merkle_root")
+        if type(mk) is str and mk:
+            lines.append(f"  Merkle Root: {mk[:16]}")
+        ch = data.get("config_hash")
+        if type(ch) is str and ch:
+            lines.append(f"  Config Hash: {ch[:16]}")
+        cur = data.get("cursors")
+        if isinstance(cur, list) and cur:
+            cur_parts = [
+                f"{c.get('consumer_id')}@{c.get('acked_gen')}"
+                for c in cur
+                if isinstance(c, Mapping)
+            ]
+            if cur_parts:
+                lines.append(f"  Cursors    : {', '.join(cur_parts)}")
+        return "\n".join(lines)
+    if "space_id" in data and "from_gen" in data and "to_gen" in data and "added" in data:
+        added = data.get("added") if isinstance(data.get("added"), list) else []
+        mod = data.get("modified") if isinstance(data.get("modified"), list) else []
+        deleted = data.get("deleted") if isinstance(data.get("deleted"), list) else []
+        lines = [summary, f"  added={len(added)}, modified={len(mod)}, deleted={len(deleted)}"]
+        shown_cnt = 0
+        for sign, bucket in (("+", added), ("~", mod), ("-", deleted)):
+            for p_item in bucket:
+                if shown_cnt < 50:
+                    lines.append(f"  {sign} {p_item}")
+                shown_cnt += 1
+        if shown_cnt > 50:
+            lines.append(f"  ... ({shown_cnt - 50} more)")
+        return "\n".join(lines)
+    raw_batches = data.get("batches")
+    if isinstance(raw_batches, list):
+        dict_b = [b for b in raw_batches if isinstance(b, Mapping)]
+        if not dict_b:
+            return summary
+        id_w = max(len(str(b.get("space_id", ""))) for b in dict_b)
+        lines = [summary]
+        for b in dict_b:
+            sid = str(b.get("space_id", ""))
+            fg = b.get("from_gen", 0)
+            tg = b.get("to_gen", 0)
+            a_n = len(b["added"]) if isinstance(b.get("added"), list) else 0
+            m_n = len(b["modified"]) if isinstance(b.get("modified"), list) else 0
+            d_n = len(b["deleted"]) if isinstance(b.get("deleted"), list) else 0
+            lines.append(f"  {sid:<{id_w}}  gen {fg} -> {tg}  +{a_n} ~{m_n} -{d_n}")
+        return "\n".join(lines)
+    if "space_id" in data and "matched" in data and "reason" in data:
+        lines = [summary]
+        for label, key in (("Entry  ", "matched_entry"), ("Include", "matched_include"), ("Exclude", "matched_exclude"), ("Source ", "source_space")):
+            val = data.get(key)
+            if val is not None and val != "":
+                lines.append(f"  {label}: {val}")
+        return "\n".join(lines)
+    if "rel_path" in data and "content_hash" in data and "size_bytes" in data:
+        lines = [summary, f"  Size: {data.get('size_bytes')} B"]
+        abs_p = data.get("abs_path")
+        if type(abs_p) is str and abs_p:
+            lines.append(f"  Path: {abs_p}")
+        return "\n".join(lines)
+    return None
+
+
+def _flatten_config_entries(prefix: str, mapping: Mapping[str, JsonValue], out: list[str]) -> None:
+    """入前綴、巢狀映射與輸出表->展開點號鍵值行->回None"""
+    for k in sorted(mapping.keys()):
+        v = mapping[k]
+        full_k = f"{prefix}.{k}"
+        if isinstance(v, Mapping) and v:
+            _flatten_config_entries(full_k, v, out)
+        else:
+            out.append(f"  {full_k} = {json.dumps(v, ensure_ascii=False)}")
+
+
+def _render_config_and_contributes(summary: str, data: Mapping[str, JsonValue]) -> Optional[str]:
+    """入摘要與組態或擴充清單->輸出精簡行->回str或None"""
+    if set(data.keys()) == {"value"}:
+        return summary
+    if {"module", "key", "value", "local"} <= set(data.keys()):
+        layer = "local" if data.get("local") is True else "project"
+        val_s = json.dumps(data.get("value"), ensure_ascii=False)
+        return f"{summary}\n  {data.get('module')}.{data.get('key')} = {val_s} (layer={layer})"
+    if {"module", "key", "removed"} <= set(data.keys()):
+        return summary
+    if summary == "Extension points:" and all(isinstance(v, list) for v in data.values()):
+        lines = [summary]
+        for mid_k in sorted(data.keys()):
+            pts = data[mid_k]
+            if isinstance(pts, list) and pts:
+                lines.append(f"  - {mid_k}: {', '.join(str(p) for p in pts)}")
+            else:
+                lines.append(f"  - {mid_k}: (none)")
+        return "\n".join(lines)
+    if summary.startswith(("Config for '", "Workspace module configurations:")) and all(
+        isinstance(v, Mapping) for v in data.values()
+    ):
+        lines = [summary]
+        for mid_k in sorted(data.keys()):
+            mod_cfg = data[mid_k]
+            if isinstance(mod_cfg, Mapping) and mod_cfg:
+                _flatten_config_entries(mid_k, mod_cfg, lines)
+            else:
+                lines.append(f"  {mid_k} (empty)")
+        return "\n".join(lines)
+    return None
+
+
+def _format_system_result_text(summary: str, data: JsonObject) -> str:
+    """入摘要與資料映射->依結構分派人類可讀格式或回退JSON->回str"""
+    if not data:
+        return summary
+    encoded = DataclassCodec.encode(data)
+    if not isinstance(encoded, Mapping):
+        return f"{summary}\n{json.dumps(encoded, indent=2, ensure_ascii=False)}"
+    if _is_raw_inspect_payload(encoded):
+        return f"{summary}\n{json.dumps(encoded, indent=2, ensure_ascii=False)}"
+    raw_mods = encoded.get("modules")
+    if isinstance(raw_mods, list):
+        return _render_modules_list(summary, raw_mods)
+    if "daemon_online" in encoded and "installed_module_count" in encoded:
+        return _render_workspace_status(summary, encoded)
+    if "installed" in encoded and "removed" in encoded and "transitions" in encoded:
+        return _render_deployment_report(summary, encoded)
+    if "online" in encoded and ("status" in encoded or set(encoded.keys()) == {"online"}):
+        return _render_daemon_status(summary, encoded)
+    for renderer in (
+        _render_daemon_action,
+        _render_uri_payload,
+        _render_file_lock_or_ls_files,
+        _render_env_payload,
+        _render_validation_reports,
+        _render_space_and_gitignore,
+        _render_config_and_contributes,
+    ):
+        rendered = renderer(summary, encoded)
+        if rendered is not None:
+            return rendered
+    return f"{summary}\n{json.dumps(encoded, indent=2, ensure_ascii=False)}"
+
+
 @dataclass(frozen=True, slots=True)
 class SystemResultView(HumanRenderable, ExitCodeProvider):
     """任務結果與退出碼唯讀DTO"""
@@ -493,10 +1076,8 @@ class SystemResultView(HumanRenderable, ExitCodeProvider):
         require_pure_int(self.code, "SystemResultView.code", min_val=INT64_MIN, max_val=INT64_MAX)
 
     def render_text(self) -> str:
-        """入self->拼摘要與JSON->回str"""
-        if not self.data:
-            return self.summary
-        return f"{self.summary}\n{json.dumps(DataclassCodec.encode(self.data), indent=2, ensure_ascii=False)}"
+        """入self->依指令資料結構渲染人類可讀文字->回str"""
+        return _format_system_result_text(self.summary, self.data)
 
     def exit_code(self) -> int:
         """入self->讀退出碼->回int"""
@@ -747,7 +1328,7 @@ class ConfigSetInput:
     module: Annotated[str, Arg(name="module", summary="Target module ID")]
     key: Annotated[str, Arg(name="key", summary="Dotted configuration key")]
     value: Annotated[str, Arg(name="value", summary="JSON value or string literal")]
-    local: Annotated[bool, Option(summary="Write to machine-local .config.local/ layer")] = False
+    local: Annotated[bool, Option(summary="Write to machine-local config.local/ layer")] = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -755,7 +1336,7 @@ class ConfigUnsetInput:
     """config unset 唯讀DTO"""
     module: Annotated[str, Arg(name="module", summary="Target module ID")]
     key: Annotated[str, Arg(name="key", summary="Dotted configuration key")]
-    local: Annotated[bool, Option(summary="Remove from machine-local .config.local/ layer")] = False
+    local: Annotated[bool, Option(summary="Remove from machine-local config.local/ layer")] = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1227,7 +1808,7 @@ def _reject_cross_workspace_mutation(action: str) -> None:
 
 def _is_path_inside_module_owned_storage(kernel: SystemKernelPort, hp: HostPath, mod_id: ModuleId) -> bool:
     """入k,路徑,模組->判自有空間->回bool"""
-    for sub in ("storage", ".storage.local", ".cache"):
+    for sub in ("storage", "storage.local", ".cache"):
         own_root = try_resolve_contained_subpath(kernel.yscb_root, sub, mod_id.value)
         if own_root is not None and own_root.path in hp.path.parents:
             return True
@@ -3603,6 +4184,19 @@ class CoreSystemModule(Module):
 
     id = "core"
     description = "YS-Codebase Core Microkernel"
+    group_summaries = MappingProxyType(
+        {
+            "config": "Manage workspace and machine-local module configurations",
+            "contributes": "Inspect and validate Contributes 2.0 extension points and payloads",
+            "daemon": "Manage the background workspace warm daemon",
+            "env": "Inspect, repair, and garbage-collect Tier 1 virtual environments",
+            "file-lock": "Manage VFS readonly protection and OS readonly file locks",
+            "fs": "Inspect and scan compiled logical file spaces and SQLite WAL cursors",
+            "gitignore": "Preview and synchronize managed project://.gitignore rule blocks",
+            "schema": "Inspect public module configuration and extension-point JSON Schemas",
+            "uri": "Inspect, resolve, and verify Scheme B semantic URI mounts",
+        }
+    )
     groups = (
         DaemonTaskGroup,
         PackageTaskGroup,
@@ -3995,5 +4589,6 @@ class CoreSystemModule(Module):
             wrapped,
             aliases=tuple(type(self).aliases),
             description=type(self).description,
+            group_summaries=type(self).group_summaries,
         )
         return wrapped

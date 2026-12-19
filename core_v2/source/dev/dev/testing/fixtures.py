@@ -313,7 +313,7 @@ class WorkspaceTestFixture(LogicalTestFixture):
     ) -> Path:
         """於沙盒寫入指定模組之專案或本機 JSON 組態檔。"""
         cfg_dir = (
-            self.sandbox.yscb_root / ".config.local" / module_id
+            self.sandbox.yscb_root / "config.local" / module_id
             if local
             else self.sandbox.yscb_root / "config" / module_id
         )

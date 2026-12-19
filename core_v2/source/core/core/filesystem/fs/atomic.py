@@ -826,7 +826,10 @@ def _try_admit_walk_dir(
         st = os.lstat(raw_dir)
         if not stat.S_ISDIR(st.st_mode):
             return None
-        real_dir = safe_realpath(raw_dir)
+        try:
+            real_dir = safe_realpath(raw_dir)
+        except UnicodeEncodeError:
+            real_dir = os.path.realpath(raw_dir)
     except OSError:
         return None
     norm_real = os.path.normcase(real_dir)

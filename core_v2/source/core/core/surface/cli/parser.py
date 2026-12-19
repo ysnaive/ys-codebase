@@ -329,11 +329,14 @@ def build_cli_command_tree(indices: Sequence[ModuleTasksIndex]) -> CliCommandNod
             for seg_idx, seg in enumerate(task_entry.command_path):
                 full_prefix.append(seg)
                 is_leaf = seg_idx == len(task_entry.command_path) - 1
+                rel_group_path = " ".join(task_entry.command_path[: seg_idx + 1])
+                group_sum = mod_idx.group_summaries.get(rel_group_path)
+                default_group_sum = f"Command group '{seg}'"
                 child = cur.children.get(seg)
                 if child is None:
                     child = CliCommandNode(
                         canonical_path=tuple(full_prefix),
-                        summary=task_entry.summary if is_leaf else f"Command group '{seg}'",
+                        summary=(task_entry.summary if is_leaf else (group_sum or default_group_sum)),
                         aliases=task_entry.aliases if is_leaf else (),
                         owner_module=mod_idx.module_id,
                     )
@@ -342,6 +345,8 @@ def build_cli_command_tree(indices: Sequence[ModuleTasksIndex]) -> CliCommandNod
                 elif is_leaf:
                     child.summary = task_entry.summary or child.summary
                     child.aliases = task_entry.aliases
+                elif group_sum and child.summary == default_group_sum:
+                    child.summary = group_sum
                 if is_leaf:
                     child.default_task = task_entry
                     for al in task_entry.aliases:

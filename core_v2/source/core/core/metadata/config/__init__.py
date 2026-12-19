@@ -1,4 +1,4 @@
-"""職責：metadata.config 門面，1:1 匯出 config.md 18 項符號，隱藏 cfg_*。
+"""職責：metadata.config 門面，1:1 匯出 config.md 19 項符號，隱藏 cfg_*。
 信任：純重匯出層，驗證由各子模組入口把關。
 並發與 I/O：靜態綁定，無鎖、零 I/O。
 """
@@ -9,6 +9,7 @@ from core.metadata.config.manifest import (
     OptionalDependencySpec,
     ReleaseMeta,
     ReleaseUrgency,
+    lookup_compiled_module_group_summaries,
     lookup_compiled_module_root_default_tasks,
     lookup_compiled_module_surface_meta,
     parse_manifest_dict,
@@ -36,6 +37,7 @@ __all__ = (
     "SnapshotRetentionPolicy",
     "SnapshotVault",
     "extract_json_schema_defaults",
+    "lookup_compiled_module_group_summaries",
     "lookup_compiled_module_root_default_tasks",
     "lookup_compiled_module_surface_meta",
     "parse_locale_chain_tokens",

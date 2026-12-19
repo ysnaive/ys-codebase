@@ -27,7 +27,9 @@ from core.foundation.primitives import (
     validate_relative_segment,
 )
 
-CFG_RESERVED_NON_MODULE_IDS: Final[frozenset[str]] = frozenset({"locks", "wheels", "daemon", "logs", "project"})
+CFG_RESERVED_NON_MODULE_IDS: Final[frozenset[str]] = frozenset(
+    {"locks", "wheels", "daemon", "logs", "project", "config.local", "storage.local"}
+)
 _CFG_MANIFEST_ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
     {
         "schema_version",
@@ -542,11 +544,34 @@ def _cfg_parse_raw_release_meta(raw_rel: object, *, label: str) -> Optional[Rele
     return ReleaseMeta(release_type=raw_t.strip(), urgency=urgency, summary=raw_sum)
 
 
+_EMPTY_GROUP_SUMMARIES: Final[Mapping[str, str]] = MappingProxyType({})
+
+
+def _cfg_freeze_group_summaries(raw: object) -> Mapping[str, str]:
+    """入 raw -> 驗 Mapping[非空str, str] 並正規化凍結(無I/O) -> 回 MappingProxyType 或拋錯。"""
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"module group_summaries must be a Mapping, got {type(raw).__name__}")
+    clean_gs: dict[str, str] = {}
+    for k, v in raw.items():
+        raw_k = require_pure_str(k, "module group_summaries key", non_empty=True)
+        if _cfg_has_control_chars(raw_k):
+            raise ValueError(f"module group_summaries key must not contain control characters: {raw_k!r}")
+        segs = tuple(raw_k.split())
+        if not segs:
+            raise ValueError("module group_summaries key cannot be blank whitespace")
+        clean_k = " ".join(segs)
+        clean_v = _cfg_validate_pure_str(v, f"module group_summaries[{clean_k!r}]")
+        clean_gs[clean_k] = clean_v
+    return MappingProxyType(clean_gs)
+
+
 # Why: Lock+WeakKeyDictionary 旁路掛載元資料，守住禁跨類別存取 _private 且不阻 GC。
 class _CompiledModuleSurfaceRegistry:
     """YscbModule 表面元資料旁路表；類別 _LOCK 護 WeakKeyDictionary，隨 GC 釋放。"""
     _LOCK: ClassVar[threading.Lock] = threading.Lock()
-    _META: ClassVar[WeakKeyDictionary[object, tuple[tuple[str, ...], str, frozenset[TaskId]]]] = WeakKeyDictionary()
+    _META: ClassVar[
+        WeakKeyDictionary[object, tuple[tuple[str, ...], str, frozenset[TaskId], Mapping[str, str]]]
+    ] = WeakKeyDictionary()
 
     @classmethod
     def register(
@@ -555,13 +580,15 @@ class _CompiledModuleSurfaceRegistry:
         aliases: tuple[str, ...],
         description: str,
         root_default_tasks: frozenset[TaskId] = frozenset(),
+        group_summaries: Mapping[str, str] = MappingProxyType({}),
     ) -> None:
-        """入 yscb_module, aliases, desc, roots -> 驗型別持 _LOCK 寫 WeakKeyDictionary(無I/O) -> 非法拋錯。"""
+        """入 yscb_module, aliases, desc, roots, group_summaries -> 驗型別持 _LOCK 寫 WeakKeyDictionary(無I/O) -> 非法拋錯。"""
         clean_aliases = require_typed_tuple(aliases, str, "module aliases")
         clean_desc = _cfg_validate_pure_str(description, "module description")
         clean_roots = frozenset(t for t in root_default_tasks if isinstance(t, TaskId))
+        frozen_gs = _cfg_freeze_group_summaries(group_summaries)
         with cls._LOCK:
-            cls._META[yscb_module] = (clean_aliases, clean_desc, clean_roots)
+            cls._META[yscb_module] = (clean_aliases, clean_desc, clean_roots, frozen_gs)
 
     @classmethod
     def lookup(cls, yscb_module: object) -> tuple[tuple[str, ...], str]:
@@ -577,6 +604,13 @@ class _CompiledModuleSurfaceRegistry:
             found = cls._META.get(yscb_module)
         return found[2] if found is not None else frozenset()
 
+    @classmethod
+    def lookup_group_summaries(cls, yscb_module: object) -> Mapping[str, str]:
+        """入 yscb_module -> 持 _LOCK 查群組摘要映射(無I/O) -> 回唯讀 Mapping[str, str]。"""
+        with cls._LOCK:
+            found = cls._META.get(yscb_module)
+        return found[3] if found is not None else _EMPTY_GROUP_SUMMARIES
+
 
 def register_compiled_module_surface_meta(
     yscb_module: object,
@@ -584,9 +618,16 @@ def register_compiled_module_surface_meta(
     aliases: tuple[str, ...] = (),
     description: str = "",
     root_default_tasks: frozenset[TaskId] = frozenset(),
+    group_summaries: Mapping[str, str] = MappingProxyType({}),
 ) -> None:
     """入 yscb_module 與表面參數 -> 委派 register 加鎖弱引用綁定(無I/O) -> 回 None，非法拋錯。"""
-    _CompiledModuleSurfaceRegistry.register(yscb_module, aliases, description, root_default_tasks)
+    _CompiledModuleSurfaceRegistry.register(
+        yscb_module,
+        aliases,
+        description,
+        root_default_tasks,
+        group_summaries,
+    )
 
 
 def lookup_compiled_module_surface_meta(yscb_module: object) -> tuple[tuple[str, ...], str]:
@@ -597,6 +638,11 @@ def lookup_compiled_module_surface_meta(yscb_module: object) -> tuple[tuple[str,
 def lookup_compiled_module_root_default_tasks(yscb_module: object) -> frozenset[TaskId]:
     """入 yscb_module -> 委派 lookup_root_defaults 加鎖讀 cli=() 任務(無I/O) -> 回 frozenset[TaskId]。"""
     return _CompiledModuleSurfaceRegistry.lookup_root_defaults(yscb_module)
+
+
+def lookup_compiled_module_group_summaries(yscb_module: object) -> Mapping[str, str]:
+    """入 yscb_module -> 委派 lookup_group_summaries 加鎖讀群組摘要(無I/O) -> 回唯讀 Mapping[str, str]。"""
+    return _CompiledModuleSurfaceRegistry.lookup_group_summaries(yscb_module)
 
 
 def parse_manifest_dict(

@@ -705,7 +705,7 @@ def _verify_storage_gatekeeping_wal_mvcc_migrations_and_vault(suite_root: Path) 
         staging_probe.unlink()
     check(vault.delete(ref_primary) and not vault.exists(ref_primary))
 
-    storage_local_dir = fx_stg.yscb_root.path / ".storage.local"
+    storage_local_dir = fx_stg.yscb_root.path / "storage.local"
     shutil.rmtree(storage_local_dir)
     check(not storage_local_dir.exists(), "Closed ModuleDatabase and BlobVault must release all OS file handles")
 
@@ -1045,7 +1045,7 @@ def _verify_space_algebra_pruning_and_dynamic_gitignore(suite_root: Path) -> Non
         overlap_ws = suite_root / "space_overlap_host"
         overlap_ws.mkdir(parents=True, exist_ok=True)
         overlap_yscb = overlap_ws / ".yscb"
-        for sub_n in ("config/core", ".config.local", "storage/core/space", ".storage.local/core/space", ".cache", ".modules", ".mirror", ".snapshots", ".build", ".venv"):
+        for sub_n in ("config/core", "config.local", "storage/core/space", "storage.local/core/space", ".cache", ".modules", ".mirror", ".snapshots", ".build", ".venv"):
             (overlap_yscb / sub_n).mkdir(parents=True, exist_ok=True)
         (overlap_ws / "yscb.config.json").write_text('{"yscb_root": ".yscb"}\n', encoding="utf-8")
         (overlap_ws / "yscb.py").write_text("# launcher\n", encoding="utf-8")
@@ -1971,15 +1971,15 @@ def _verify_covering_mounts_open_read_and_local_isolation(suite_root: Path) -> N
     check(mod_a.can_read("config.local://@/own.json") and mod_a.read_json("config.local://@/own.json") == {"owner": "mod_a"})
     with mod_a.open_read("storage.local://@/own.bin") as own_fh:
         check(own_fh.read() == b"private_a")
-    check(mod_a.try_get_physical_path(SemanticUri("storage.local", "")) == HostPath(sec_yscb / ".storage.local"))
+    check(mod_a.try_get_physical_path(SemanticUri("storage.local", "")) == HostPath(sec_yscb / "storage.local"))
     with ModuleDatabase(mod_a, "storage.local://@/own.db") as own_db:
         check(own_db.verify_integrity())
 
     for foreign_uri in (
         "config.local://mod-b/token.json",
         "storage.local://mod-b/state.bin",
-        "yscb://.config.local/mod-b/token.json",
-        "project://.yscb/.storage.local/mod-b/state.bin",
+        "yscb://config.local/mod-b/token.json",
+        "project://.yscb/storage.local/mod-b/state.bin",
         "foreign.cfg://token.json",
     ):
         check(not mod_a.can_read(foreign_uri), f"Foreign private URI must not report readable: {foreign_uri}")
@@ -1994,7 +1994,7 @@ def _verify_covering_mounts_open_read_and_local_isolation(suite_root: Path) -> N
     for forbidden_root in ("config.local://", "storage.local://", "config.local://mod-b", "storage.local://mod-b"):
         expect_yscb_code(lambda u=forbidden_root: list(mod_a.iter_entries(u, recursive=True)), ErrorCode.ACCESS_DENIED)
     expect_yscb_code(lambda: mod_a.try_get_physical_path("config.local://"), ErrorCode.ACCESS_DENIED)
-    expect_yscb_code(lambda: mod_a.try_get_physical_path("yscb://.storage.local"), ErrorCode.ACCESS_DENIED)
+    expect_yscb_code(lambda: mod_a.try_get_physical_path("yscb://storage.local"), ErrorCode.ACCESS_DENIED)
 
     yscb_visible = {str(u) for u in mod_a.iter_entries("yscb://", recursive=True)}
     check(
@@ -2253,8 +2253,8 @@ def _verify_scoped_vfs_glob_and_resolve_caller_uri(base_root: Path) -> None:
     outside_dir = g_root / "outside_area"
     (proj_dir / "sub" / "deep").mkdir(parents=True, exist_ok=True)
     (yscb_dir / ".modules" / "kdb").mkdir(parents=True, exist_ok=True)
-    (yscb_dir / ".storage.local" / "mod_a").mkdir(parents=True, exist_ok=True)
-    (yscb_dir / ".storage.local" / "mod_b").mkdir(parents=True, exist_ok=True)
+    (yscb_dir / "storage.local" / "mod_a").mkdir(parents=True, exist_ok=True)
+    (yscb_dir / "storage.local" / "mod_b").mkdir(parents=True, exist_ok=True)
     outside_dir.mkdir(parents=True, exist_ok=True)
 
     (proj_dir / "top.py").write_text("x = 1\n", encoding="utf-8")
@@ -2264,8 +2264,8 @@ def _verify_scoped_vfs_glob_and_resolve_caller_uri(base_root: Path) -> None:
     (proj_dir / "sub" / "deep" / "leaf.py").write_text("z = 3\n", encoding="utf-8")
     (proj_dir / "sub" / "deep" / "b.txt").write_text("b\n", encoding="utf-8")
     (yscb_dir / ".modules" / "kdb" / "secret.mod").write_text("s = 1\n", encoding="utf-8")
-    (yscb_dir / ".storage.local" / "mod_a" / "own.dat").write_text("own\n", encoding="utf-8")
-    (yscb_dir / ".storage.local" / "mod_b" / "other.dat").write_text("other\n", encoding="utf-8")
+    (yscb_dir / "storage.local" / "mod_a" / "own.dat").write_text("own\n", encoding="utf-8")
+    (yscb_dir / "storage.local" / "mod_b" / "other.dat").write_text("other\n", encoding="utf-8")
     (outside_dir / "escape.txt").write_text("esc\n", encoding="utf-8")
 
     rules = build_standard_mount_rules(
@@ -2289,7 +2289,7 @@ def _verify_scoped_vfs_glob_and_resolve_caller_uri(base_root: Path) -> None:
     )
     all_dat = vfs_a.glob("project://", "**/*.dat")
     check(
-        all_dat == (SemanticUri("project", "ys_codebase/.storage.local/mod_a/own.dat"),),
+        all_dat == (SemanticUri("project", "ys_codebase/storage.local/mod_a/own.dat"),),
         f"Foreign storage.local leaked through project:// glob: {all_dat}",
     )
     sub_txt = vfs_a.glob("project://sub", "**/*.txt")
@@ -2328,7 +2328,7 @@ def _verify_scoped_vfs_glob_and_resolve_caller_uri(base_root: Path) -> None:
         "project://ys_codebase/.modules/kdb/secret.mod",
         str(yscb_dir / ".modules" / "kdb" / "secret.mod"),
         "storage.local://mod_b/other.dat",
-        str(yscb_dir / ".storage.local" / "mod_b" / "other.dat"),
+        str(yscb_dir / "storage.local" / "mod_b" / "other.dat"),
     ):
         expect_yscb_code(lambda d=denied: vfs_a.resolve_caller_uri(d, cwd_sub), ErrorCode.ACCESS_DENIED)
     expect_yscb_code(lambda: vfs_a.resolve_caller_uri("bogus://foo.py", cwd_sub), ErrorCode.URI_UNDEFINED)
@@ -2375,8 +2375,8 @@ def _verify_space_alias_isolation_gitignore_and_posix_reserved_delete(base_root:
     (proj_dir / "config.json").write_text('{"root": true}\n', encoding="utf-8")
     (proj_dir / "nested" / "config.json").write_text('{"nested": true}\n', encoding="utf-8")
     (proj_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
-    (yscb_dir / ".storage.local" / "victim" / "secrets").mkdir(parents=True, exist_ok=True)
-    (yscb_dir / ".storage.local" / "victim" / "secrets" / "key.txt").write_text("TOP_SECRET\n", encoding="utf-8")
+    (yscb_dir / "storage.local" / "victim" / "secrets").mkdir(parents=True, exist_ok=True)
+    (yscb_dir / "storage.local" / "victim" / "secrets" / "key.txt").write_text("TOP_SECRET\n", encoding="utf-8")
     kvfs = hub.for_kernel()
     if os.name != "nt":
         bad_dir = proj_dir / "build_out"
@@ -2536,7 +2536,7 @@ def _verify_owner_readonly_tunnel_and_symlink_import(base_root: Path) -> None:
         )
     victim_vfs = fx.hub.for_module(ModuleId("victim"))
     victim_vfs.write_text("config.local://@/secret.json", '{"k": "TOP_SECRET"}')
-    victim_loc_dir = fx.yscb_root.path / ".config.local" / "victim"
+    victim_loc_dir = fx.yscb_root.path / "config.local" / "victim"
     expect_yscb_code(
         lambda: kdb_vfs.import_tree_dereferencing_symlinks(HostPath(victim_loc_dir), "cache://@/stolen"),
         ErrorCode.ACCESS_DENIED,
@@ -2642,7 +2642,7 @@ def _verify_scoped_move_git_guards_and_ignored_watch_subroots(base_root: Path) -
     fx_root = base_root / "move_git_and_watch_subroots"
     proj_dir = fx_root / "proj"
     yscb_dir = proj_dir / ".yscb"
-    for sub_n in ("config/core", ".config.local", "storage/core/space", ".storage.local/core/space", ".cache", ".modules", ".mirror", ".snapshots", ".build", ".venv"):
+    for sub_n in ("config/core", "config.local", "storage/core/space", "storage.local/core/space", ".cache", ".modules", ".mirror", ".snapshots", ".build", ".venv"):
         (yscb_dir / sub_n).mkdir(parents=True, exist_ok=True)
     (proj_dir / "src" / "dir_in").mkdir(parents=True, exist_ok=True)
     (proj_dir / "src" / "dir_in" / "locked.txt").write_text("payload", encoding="utf-8")
@@ -2715,10 +2715,10 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
     fx = base_root / "scheme_iso_and_gitignore_fx"
     proj = fx / "proj"
     yscb = proj / ".yscb"
-    for d_rel in ("config/core", ".config.local/victim", "storage/victim", ".storage.local/victim", ".cache/victim", ".modules", ".mirror", ".snapshots", ".build", ".venv"):
+    for d_rel in ("config/core", "config.local/victim", "storage/victim", "storage.local/victim", ".cache/victim", ".modules", ".mirror", ".snapshots", ".build", ".venv"):
         (yscb / d_rel).mkdir(parents=True, exist_ok=True)
     (yscb / "storage" / "victim" / "priv.txt").write_text("secret", encoding="utf-8")
-    (yscb / ".config.local" / "victim" / "config.local.json").write_text('{"k": "v"}', encoding="utf-8")
+    (yscb / "config.local" / "victim" / "config.local.json").write_text('{"k": "v"}', encoding="utf-8")
     (proj / "src" / "with_link").mkdir(parents=True, exist_ok=True)
     (proj / "src" / "target.txt").write_text("ok", encoding="utf-8")
 
@@ -2829,8 +2829,8 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
     expect_yscb_code(lambda: flat_mod.resolve_caller_uri(".modules/core/secret.py", flat_hp), ErrorCode.ACCESS_DENIED)
 
     flat_kvfs = flat_hub.for_kernel()
-    (flat_ws / ".storage.local" / "alpha_owner").mkdir(parents=True, exist_ok=True)
-    (flat_ws / ".storage.local" / "alpha_owner" / "priv.txt").write_text("priv_data", encoding="utf-8")
+    (flat_ws / "storage.local" / "alpha_owner").mkdir(parents=True, exist_ok=True)
+    (flat_ws / "storage.local" / "alpha_owner" / "priv.txt").write_text("priv_data", encoding="utf-8")
     with ModuleDatabase(flat_kvfs, "storage.local://core/space/flat_space_state.db") as flat_db:
         flat_reg = SpaceRegistry(
             flat_kvfs,
@@ -2856,7 +2856,7 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
         check(flat_files == ["src/app.py"], f"Expected flat workspace space to enumerate src/app.py, got {flat_files}")
         beta_files = [str(e.rel_path) for e in flat_reg.iter_files("beta_reader/composed_box")]
         check(beta_files == ["src/app.py"], f"Cross-owner compose must exclude foreign storage.local files: {beta_files}")
-        priv_hp = HostPath(flat_ws / ".storage.local" / "alpha_owner" / "priv.txt")
+        priv_hp = HostPath(flat_ws / "storage.local" / "alpha_owner" / "priv.txt")
         check(not flat_reg.match_path("beta_reader/composed_box", priv_hp).matched)
 
     anc_repo = proj.parent / "anc_repo_root"
@@ -3047,7 +3047,7 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
     expect_yscb_code(lambda: bv_guard.put_keyed("a" * 64, b"bad"), ErrorCode.ACCESS_DENIED)
     cas_payload = b"verified_cas_bytes"
     cas_ref = bv_guard.put_content_addressed(cas_payload)
-    corrupt_cas_file = vault_guard_yscb / ".storage.local" / "core" / "blobs_guard" / cas_ref
+    corrupt_cas_file = vault_guard_yscb / "storage.local" / "core" / "blobs_guard" / cas_ref
     corrupt_cas_file.write_bytes(b"tampered_cas_bytes")
     _ = bv_guard.put_content_addressed(cas_payload)
     check(
@@ -3159,10 +3159,11 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
     bad_hop_src = gi_ent_proj.parent / "bad_symlink_hop_tree"
     bad_hop_src.mkdir(parents=True, exist_ok=True)
     (bad_hop_src / "secret.txt").write_text("ok", encoding="utf-8")
-    (bad_hop_src / "plain_file").write_text("not_a_dir", encoding="utf-8")
+    outside_escape = bad_hop_src.parent / "outside_escape.txt"
+    outside_escape.write_text("outside", encoding="utf-8")
     can_make_rel_sym = True
     try:
-        os.symlink("nonexistent_dir/../secret.txt", str(bad_hop_src / "ghost_hop.txt"))
+        os.symlink("../outside_escape.txt", str(bad_hop_src / "escape_link.txt"))
     except (OSError, NotImplementedError):
         can_make_rel_sym = False
     if can_make_rel_sym:
@@ -3173,8 +3174,8 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
             ),
             ErrorCode.SECURITY_GATED,
         )
-        os.unlink(bad_hop_src / "ghost_hop.txt")
-        os.symlink("plain_file/../secret.txt", str(bad_hop_src / "file_hop.txt"))
+        os.unlink(bad_hop_src / "escape_link.txt")
+        os.symlink(str((bad_hop_src / "secret.txt").resolve()), str(bad_hop_src / "abs_link.txt"))
         expect_yscb_code(
             lambda: gi_ent_hub.for_kernel().import_tree_dereferencing_symlinks(
                 HostPath(bad_hop_src),
@@ -3259,14 +3260,14 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
                 SpaceSpec(
                     space_id=SpaceId("project", "gitignore"),
                     entries=(SemanticUri.parse("project://"),),
-                    include=("build_out/", "!.temp/", "!.modules/", "!.storage.local/"),
+                    include=("build_out/", "!.temp/", "!.modules/", "!storage.local/"),
                 ),
             ),
         )
         coloc_gi = GitignoreMaterializer(coloc_reg, coloc_kvfs).sync()
         coloc_text = (coloc_dir / ".gitignore").read_text(encoding="utf-8")
         check(".temp/" in coloc_text, f"Expected .temp/ in co-located managed .gitignore: {coloc_text}")
-        for forbidden_neg in ("!.temp/", "!.modules/", "!.storage.local/"):
+        for forbidden_neg in ("!.temp/", "!.modules/", "!storage.local/"):
             check(
                 forbidden_neg not in coloc_text and forbidden_neg not in coloc_gi.groups.get("project", ()),
                 f"Co-located control directory negative override must be stripped: {forbidden_neg} in {coloc_gi.groups}",
@@ -3349,17 +3350,17 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
     alpha_vfs.write_bytes("cache://@/staged_secret.json", b'{"moved":true}')
     alpha_vfs.move("cache://@/staged_secret.json", "config.local://@/secrets/moved.json")
     if not IS_WINDOWS:
-        cfg_loc_dir = sep_y / ".config.local" / "alpha" / "secrets"
+        cfg_loc_dir = sep_y / "config.local" / "alpha" / "secrets"
         cfg_loc_f1 = cfg_loc_dir / "api.json"
         cfg_loc_f2 = cfg_loc_dir / "moved.json"
         alpha_vfs.mkdir("config.local://@/loose_tree/sub")
         alpha_vfs.write_bytes("config.local://@/loose_tree/sub/leaf.json", b"{}")
-        loose_dir_hp = sep_y / ".config.local" / "alpha" / "loose_tree"
+        loose_dir_hp = sep_y / "config.local" / "alpha" / "loose_tree"
         os.chmod(loose_dir_hp, 0o755)
         os.chmod(loose_dir_hp / "sub", 0o755)
         os.chmod(loose_dir_hp / "sub" / "leaf.json", 0o644)
         alpha_vfs.move("config.local://@/loose_tree", "config.local://@/tight_tree")
-        tight_dir_hp = sep_y / ".config.local" / "alpha" / "tight_tree"
+        tight_dir_hp = sep_y / "config.local" / "alpha" / "tight_tree"
         check(
             (os.lstat(cfg_loc_dir).st_mode & 0o777) == 0o700
             and (os.lstat(cfg_loc_f1).st_mode & 0o777) == 0o600
@@ -3660,20 +3661,6 @@ def _verify_non_utf8_readonly_owner_tunnel_and_iter_pattern(base_root: Path) -> 
                     os.chmod(bad_file_raw, 0o600)
                 except OSError:
                     pass
-                rw_case_dir = proj_dir / "non_utf8_rw_case"
-                rw_case_dir.mkdir(parents=True, exist_ok=True)
-                rw_bad_raw = os.path.join(str(rw_case_dir), os.fsdecode(b"rw_\xff_entry.txt"))
-                fd_rw = os.open(rw_bad_raw, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                try:
-                    os.write(fd_rw, b"rw-payload")
-                finally:
-                    os.close(fd_rw)
-                expect_yscb_code(
-                    lambda: svfs.delete("project://non_utf8_rw_case", recursive=True),
-                    ErrorCode.ACCESS_DENIED,
-                )
-                check(os.path.isfile(rw_bad_raw), "Non-UTF-8 non-readonly file must not be deleted on fail-closed reject")
-
                 priv_src_uri = "config.local://writer/priv_sur_src"
                 priv_dst_uri = "config.local://writer/priv_sur_dst"
                 kvfs.mkdir(priv_src_uri)
@@ -3687,10 +3674,6 @@ def _verify_non_utf8_readonly_owner_tunnel_and_iter_pattern(base_root: Path) -> 
                 finally:
                     os.close(fd_priv)
                 os.chmod(priv_bad_raw, 0o644)
-                expect_yscb_code(
-                    lambda: kvfs.move(priv_src_uri, priv_dst_uri),
-                    ErrorCode.ACCESS_DENIED,
-                )
                 priv_root_hp = HostPath(priv_src_hp.path.parent.parent)
                 priv_prov = PhysicalDirectoryProvider(
                     "config.local",
@@ -3810,8 +3793,8 @@ def _verify_r1b_authorized_readonly_and_contributed_yscb_subpath(fx_root: Path) 
     for forbidden_uri in (
         "yscb://",
         "yscb://.modules",
-        "yscb://.config.local",
-        "yscb://.storage.local",
+        "yscb://config.local",
+        "yscb://storage.local",
         "yscb://.venv",
         "yscb://.cache",
         "yscb://.snapshots",

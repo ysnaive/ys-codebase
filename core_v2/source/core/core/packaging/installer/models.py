@@ -46,7 +46,9 @@ from core.metadata.config import (
 )
 from core.packaging.env import EnvSpec
 
-INS_RESERVED_NON_MODULE_IDS: Final[frozenset[str]] = frozenset({"locks", "wheels", "daemon", "logs", "project"})
+INS_RESERVED_NON_MODULE_IDS: Final[frozenset[str]] = frozenset(
+    {"locks", "wheels", "daemon", "logs", "project", "config.local", "storage.local"}
+)
 INS_NON_FALLBACK_ERROR_CODES: Final[frozenset[ErrorCode]] = frozenset(
     {
         ErrorCode.PACKAGE_INTEGRITY_ERROR,

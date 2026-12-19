@@ -1,4 +1,4 @@
-"""職責：宿主檔、config/、storage/ 去重折疊快照、淘汰與原子回滾；排除 .config.local/ 等本機層。
+"""職責：宿主檔、config/、storage/ 去重折疊快照、淘汰與原子回滾；排除 config.local/ 等本機層。
 信任：入參須無 symlink HostPath；.snapshots 載入還原前重驗路徑與 SHA-256 指紋。
 並發與 I/O：嚴守 _guard RLock -> .vault.lock FileLock 順序，全程 nofollow。
 """
@@ -58,7 +58,7 @@ _CFG_SNAP_META_FILENAME: Final[str] = "snapshot.meta.json"
 _CFG_HOST_CONFIG_FILENAME: Final[str] = "yscb.config.json"
 _CFG_SNAP_ID_RE: Final[re.Pattern[str]] = re.compile(r"^snap_\d{8}T\d{12}Z_(\d+)$")
 _CFG_SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
-# Why: 僅備份 config/ 與 storage/，排除 0o600 .config.local/ 與快取。
+# Why: 僅備份 config/ 與 storage/，排除 0o600 config.local/ 與快取。
 _CFG_BACKUP_AREAS: Final[tuple[tuple[str, str], ...]] = (
     ("config", "config"),
     ("storage", "storage"),

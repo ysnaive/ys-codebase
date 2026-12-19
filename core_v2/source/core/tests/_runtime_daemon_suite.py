@@ -994,13 +994,17 @@ def _verify_core_diff_handoff_and_diagnostics(tmp_root: Path, venv_py: Path) -> 
         check(w_out.ok, f"Core handoff test boot failed: {w_out}")
         ep_first = wait_for_daemon_online(ws_core, timeout_sec=10.0)
         first_boot_id = str(ep_first.get("boot_id", ""))
+        first_pid = jint(ep_first, "pid", 0)
         check(bool(first_boot_id), f"Missing initial daemon boot_id: {ep_first}")
 
         time.sleep(0.03)
         core_extra.write_text("CORE_PROBE_VER = 200\n", encoding="utf-8")
         rep_restart = query_daemon_control(cdir_c, ws_core, FrameKind.CONTROL_RELOAD, {})
         check(rep_restart is not None and rep_restart.get("restart_required") is True, f"Core content change missed restart_required: {rep_restart}")
-        wait_until(lambda: probe_daemon_endpoint(cdir_c, ws_core) is None, timeout_sec=10.0)
+        wait_until(
+            lambda: probe_daemon_endpoint(cdir_c, ws_core) is None and (first_pid <= 0 or not is_process_alive(first_pid)),
+            timeout_sec=10.0,
+        )
         w_after = rig_c.dispatcher.invoke_typed(ECHO_TIER0_META, EchoInDto(tag="reboot_core"))
         check(w_after.ok, f"Post-restart auto_spawn call failed: {w_after}")
         ep_second = wait_for_daemon_online(ws_core, timeout_sec=10.0)
@@ -2581,7 +2585,7 @@ def _verify_cross_ws_gated_and_surface_racy_clean(tmp_root: Path, venv_py: Path)
         outside_cfg.mkdir(parents=True, exist_ok=True)
         shutil.rmtree(yscb_a.path / "config")
         (yscb_a.path / "config").symlink_to(outside_cfg)
-        expect_yscb_code(lambda: svc_factory(ModuleId("demo")), ErrorCode.ACCESS_DENIED)
+        expect_yscb_code(lambda: svc_factory(ModuleId("demo")), ErrorCode.SECURITY_GATED)
 
 def _verify_reentry_private_import_quiesce_and_waiters(tmp_root: Path, venv_py: Path) -> None:
     ws_r = HostPath(tmp_root / "ws_reentry_priv_waiters")
@@ -2945,9 +2949,9 @@ def _verify_scoped_builtins_lifecycle_reentry_and_coalesce_lineage(tmp_root: Pat
         res_cyc = rig_h.dispatcher.invoke(
             InvokeRequest(TaskId("prober.coal_emit"), {"x": "cyc"}, ws_hp, ws_hp, propagation=CallPropagationContext(lineage=cyc_lin))
         )
-        check(not res_cyc.ok and res_cyc.error is not None and res_cyc.error.code == ErrorCode.EVENT_CYCLE_DETECTED, f"COALESCE lineage failed: {res_cyc}")
+        check(not res_cyc.ok and res_cyc.error is not None and res_cyc.error.code == ErrorCode.EVENT_CYCLE_DETECTED, f"SERIALIZE lineage failed: {res_cyc}")
         res_clean = rig_h.dispatcher.invoke(InvokeRequest(TaskId("prober.coal_emit"), {"x": "cyc"}, ws_hp, ws_hp))
-        check(res_clean.ok and res_clean.value == {"val": "cyc"}, f"Clean COALESCE failed: {res_clean}")
+        check(res_clean.ok and res_clean.value == {"val": "cyc"}, f"Clean SERIALIZE failed: {res_clean}")
     finally:
         _ACTIVE_REENTRY_DISPATCHERS.pop(str(ws_hp), None)
         rig_h.dispatcher.shutdown(grace_ms=300)
@@ -3140,7 +3144,7 @@ def _verify_quiesce_dynamic_routes_coalesce_cascade_and_late_modules_watch(tmp_r
         casc_out = disp_c.invoke(InvokeRequest(task_id=TaskId("casc.primary"), raw_input={}, workspace_root=ws_c, caller_cwd=ws_c))
         check(
             casc_out.ok and not casc_out.event_diagnostics,
-            f"COALESCE cascade subscribers must not be killed by primary timeout_ms: {casc_out}",
+            f"SERIALIZE cascade subscribers must not be killed by primary timeout_ms: {casc_out}",
         )
     finally:
         disp_c.shutdown(grace_ms=200)

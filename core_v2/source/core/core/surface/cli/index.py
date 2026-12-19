@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import collections.abc as cabc
 import dataclasses
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import math
 import os
 from pathlib import Path
 import stat
 import types
+from types import MappingProxyType
 from typing import (
     Annotated,
     Final,
@@ -46,6 +47,7 @@ from core.execution.runtime import (
     YscbModule,
 )
 from core.metadata.config import (
+    lookup_compiled_module_group_summaries,
     lookup_compiled_module_root_default_tasks,
     lookup_compiled_module_surface_meta,
 )
@@ -745,6 +747,7 @@ class ModuleTasksIndex:
     description: str = ""
     tasks: tuple[IndexedTaskEntry, ...] = ()
     schema_version: int = TASKS_INDEX_SCHEMA_VERSION
+    group_summaries: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """入self -> 驗ModuleId、schema版號、模組別名不與保留字衝突及內部任務ID/命令路徑唯一性 -> 回None或拋錯。"""
@@ -756,6 +759,20 @@ class ModuleTasksIndex:
         ver = require_pure_int(self.schema_version, "schema_version", min_val=1)
         if ver != TASKS_INDEX_SCHEMA_VERSION:
             raise ValueError(f"Unsupported tasks.index.json schema_version {ver}; expected {TASKS_INDEX_SCHEMA_VERSION}")
+        if not isinstance(self.group_summaries, Mapping):
+            raise ValueError(f"ModuleTasksIndex.group_summaries must be a Mapping, got {type(self.group_summaries).__name__}")
+        clean_gs: dict[str, str] = {}
+        for raw_k, raw_v in self.group_summaries.items():
+            key_str = require_pure_str(raw_k, "group_summaries key", non_empty=True)
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in key_str):
+                raise ValueError(f"group_summaries key cannot contain control characters: {key_str!r}")
+            segs = tuple(key_str.split())
+            if not segs:
+                raise ValueError("group_summaries key cannot be blank whitespace")
+            clean_k = " ".join(segs)
+            clean_v = require_pure_str(raw_v, f"group_summaries[{clean_k!r}]")
+            clean_gs[clean_k] = clean_v
+        object.__setattr__(self, "group_summaries", MappingProxyType(clean_gs))
         seen_tids: set[TaskId] = set()
         seen_cmd_paths: set[tuple[str, ...]] = set()
         root_default_count = 0
@@ -793,13 +810,16 @@ class ModuleTasksIndex:
 
     def to_json_dict(self) -> JsonObject:
         """入self -> 序列化整份模組任務索引為可落盤之純JSON字典（無I/O） -> 回JsonObject。"""
-        return {
+        out: MutableJsonObject = {
             "schema_version": self.schema_version,
             "module_id": self.module_id.value,
             "module_aliases": list(self.module_aliases),
             "description": self.description,
             "tasks": [t.to_json_dict() for t in self.tasks],
         }
+        if self.group_summaries:
+            out["group_summaries"] = dict(self.group_summaries)
+        return out
 
     @classmethod
     def from_json_dict(cls, doc: Mapping[str, object]) -> ModuleTasksIndex:
@@ -811,6 +831,17 @@ class ModuleTasksIndex:
             raw_tasks = doc.get("tasks", [])
             if not isinstance(raw_aliases, list) or not isinstance(raw_tasks, list):
                 raise ValueError("module_aliases and tasks must be JSON arrays")
+            raw_gs = doc.get("group_summaries")
+            if raw_gs is None:
+                parsed_gs: dict[str, str] = {}
+            elif not isinstance(raw_gs, Mapping):
+                raise ValueError("group_summaries must be a JSON object")
+            else:
+                parsed_gs = {}
+                for gk, gv in raw_gs.items():
+                    key_s = require_pure_str(gk, "group_summaries key", non_empty=True)
+                    val_s = require_pure_str(gv, f"group_summaries[{key_s!r}]")
+                    parsed_gs[key_s] = val_s
             tasks: list[IndexedTaskEntry] = []
             for item in raw_tasks:
                 if not isinstance(item, Mapping):
@@ -822,6 +853,7 @@ class ModuleTasksIndex:
                 description=require_pure_str(doc.get("description", ""), "description"),
                 tasks=tuple(tasks),
                 schema_version=ver,
+                group_summaries=parsed_gs,
             )
         except (TypeError, ValueError) as exc:
             raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid tasks.index.json: {exc}") from exc
@@ -1037,6 +1069,7 @@ def compile_tasks_index(module_source: type[Module] | Module | YscbModule) -> Mo
         raise TypeError(f"compile_tasks_index expects Module class/instance or YscbModule, got {module_source!r}")
 
     root_defaults = lookup_compiled_module_root_default_tasks(ymod)
+    group_summaries = lookup_compiled_module_group_summaries(ymod)
     try:
         entries = tuple(
             _compile_bound_task_entry(bt, is_root_default=(bt.task_id in root_defaults))
@@ -1047,6 +1080,7 @@ def compile_tasks_index(module_source: type[Module] | Module | YscbModule) -> Mo
             module_aliases=aliases,
             description=desc,
             tasks=entries,
+            group_summaries=group_summaries,
         )
     except ValueError as exc:
         raise YscbError(

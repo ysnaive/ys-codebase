@@ -41,10 +41,10 @@
 | `module.build://` | `yscb://.build/` | Y | Y | N | N | Y | Y | 預設唯讀（`dev` 等顯式授權可寫） |
 | `module.mirror://` | `yscb://.mirror/` | Y | N | Y | N | Y | Y | 唯讀（僅 `KernelVfs` 可寫） |
 | `config://` | `yscb://config/` | Y | Y | Y | Y | Y | Y | 唯讀（經 `metadata.config` / `KernelVfs` 寫入） |
-| `config.local://` | `yscb://.config.local/` | Y | Y | Y | N | Y | Y | 僅自身 `@/` 可寫 |
+| `config.local://` | `yscb://config.local/` | Y | Y | Y | N | Y | Y | 僅自身 `@/` 可寫 |
 | `cache://` | `yscb://.cache/` | Y | Y | **N** | N | Y | Y | 僅自身 `@/` 可寫 |
 | `storage://` | `yscb://storage/` | Y | Y | Y | **Y** | Y | Y | 僅自身 `@/` 可寫 |
-| `storage.local://` | `yscb://.storage.local/` | Y | Y | **Y** | **N** | Y | Y | 僅自身 `@/` 可寫（`storage` DB 唯一合法空間） |
+| `storage.local://` | `yscb://storage.local/` | Y | Y | **Y** | **N** | Y | Y | 僅自身 `@/` 可寫（`storage` DB 唯一合法空間） |
 | `snapshot://` | `yscb://.snapshots/` | Y | N | Y | N | Y | Y | 唯讀（僅 `KernelVfs` 可寫） |
 | `yscb.venv://` | `yscb://.venv/` | Y | N | Y | N | Y | Y | 唯讀（僅 `KernelVfs` 可寫） |
 

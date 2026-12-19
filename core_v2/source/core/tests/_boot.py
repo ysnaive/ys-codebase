@@ -391,7 +391,7 @@ def daemon_process_main(ws_str: str, venv_py_str: str, ttl_str: str) -> int:
     watch_cfg = DaemonWatcherConfig(
         echo_guard=echo_ledger,
         space_watch_roots=(ws.join("spaces"),),
-        config_watch_roots=(ws.join("config"), ws.join("yscb.config.json"), ws.join(".config.local")),
+        config_watch_roots=(ws.join("config"), ws.join("yscb.config.json"), ws.join("config.local")),
         on_space_changed_task=TaskId("space.scan"),
         on_config_changed_task=None,
         watcher_debounce_sec=0.08,

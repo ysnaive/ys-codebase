@@ -51,7 +51,7 @@
 | 維度 | 團隊版控（Git Tracked） | 本機個人（Git Ignored） |
 | :--- | :--- | :--- |
 | **全域層級** | `{host_dir}/yscb.config.json`（`yscb_root`、`default_provider`、`installed_modules`） | `{host_dir}/yscb.config.local.json`（本機覆寫如 `default_provider`、Daemon TTL） |
-| **模組層級** | `{yscb_root}/config/<mod>/config.project.json` | `{yscb_root}/.config.local/<mod>/config.local.json`（本機覆寫與私密憑證） |
+| **模組層級** | `{yscb_root}/config/<mod>/config.project.json` | `{yscb_root}/config.local/<mod>/config.local.json`（本機覆寫與私密憑證） |
 
 - **有效值解析順序**：`模組 @dataclass 預設值` $\longrightarrow$ `config.project.json` $\longrightarrow$ `config.local.json`（遞迴物件合併；純量與清單直接覆寫）。
 - **寫入與 `configurable/` 部署規則（`DN-06` 進化）**：
@@ -78,6 +78,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+from types import MappingProxyType
 from typing import Annotated, BinaryIO, Callable, ClassVar, Final, Generic, Literal, Optional, Protocol, TextIO, TypeAlias, TypeVar, overload, runtime_checkable
 
 from core.filesystem.fs import FileLock, IGNORED_FS_PREFIXES, MAX_JSON_FILE_BYTES, assert_no_symlink_raw_path, atomic_write_bytes, atomic_write_json, has_symlink_raw_path, hash_nofollow_regular_sha256, is_atomic_staging_filename, is_symlink_or_reparse, read_json_dict, read_nofollow_regular_bytes, resolve_contained_subpath, silent_unlink, walk_nonsymlink_dir_tree
@@ -86,6 +87,9 @@ from core.foundation import DataclassCodec, ErrorCode, HostPath, IS_WINDOWS, Jso
 TConfig = TypeVar('TConfig')
 
 def extract_json_schema_defaults(schema: JsonObject, defs: JsonObject) -> MutableJsonObject:
+    ...
+
+def lookup_compiled_module_group_summaries(yscb_module: object) -> Mapping[str, str]:
     ...
 
 def lookup_compiled_module_root_default_tasks(yscb_module: object) -> frozenset[TaskId]:
@@ -100,7 +104,7 @@ def parse_locale_chain_tokens(raw_env_locale: Optional[str], cfg_store: ConfigSt
 def parse_manifest_dict(raw: Mapping[str, object], *, expected_id: Optional[ModuleId]=None) -> ModuleManifest:
     ...
 
-def register_compiled_module_surface_meta(yscb_module: object, *, aliases: tuple[str, ...]=(), description: str='', root_default_tasks: frozenset[TaskId]=frozenset()) -> None:
+def register_compiled_module_surface_meta(yscb_module: object, *, aliases: tuple[str, ...]=(), description: str='', root_default_tasks: frozenset[TaskId]=frozenset(), group_summaries: Mapping[str, str]=MappingProxyType({})) -> None:
     ...
 
 class ConfigStore:
@@ -242,6 +246,7 @@ __all__: tuple[str, ...] = (
     "SnapshotRetentionPolicy",
     "SnapshotVault",
     "extract_json_schema_defaults",
+    "lookup_compiled_module_group_summaries",
     "lookup_compiled_module_root_default_tasks",
     "lookup_compiled_module_surface_meta",
     "parse_locale_chain_tokens",
@@ -256,13 +261,13 @@ __all__: tuple[str, ...] = (
 
 1. **觸發時機與備份範圍（`DN-19`）**：
    - 預設僅於**套件生命週期變更**（`install` / `update` / `remove` / `rollback`）前自動觸發；單鍵 `config set` / `unset` 僅走單檔 `fs.atomic_write_json`（寫前若模組具組態 Schema 則先驗證型別，非法即拋 `YscbError(ErrorCode.CONFIG_INVALID)`）。
-   - 備份內容精準涵蓋：`{host_dir}/yscb.config.json`、`{yscb_root}/config/`、`{yscb_root}/storage/`；**嚴禁包含 `.config.local/`、`.storage.local/` 與 `.cache/`**（`.config.local/` 屬本機私密層且採 `0o600` 檔案權限，避免於 `.snapshots/` 留下長期明文副本）。
+   - 備份內容精準涵蓋：`{host_dir}/yscb.config.json`、`{yscb_root}/config/`、`{yscb_root}/storage/`；**嚴禁包含 `config.local/`、`storage.local/` 與 `.cache/`**（`config.local/` 屬本機私密層且採 `0o600` 檔案權限，避免於 `.snapshots/` 留下長期明文副本）。
 2. **三階段智能防重複與自動清理**：
    - **① 內容指紋去重（Zero-Diff Short-Circuit）**：計算目標 3 區與宿主組態之確定性 `state_fingerprint`（SHA-256）；若最新一份快照之指紋完全一致且 `force=False`，直接復用並回傳 `SnapshotMeta(..., reused=True)`，0 磁碟寫入。
    - **② 短時窗連點折疊（Burst Coalesce Window）**：若最新快照建立距今 `< coalesce_window_sec`（預設 `60s`）且 `force=False`，**保留該連續操作窗口起點的原始乾淨快照**並回傳 `reused=True`，避免短時間連續跑多條 `install`/`update` 塞滿 3 份槽位、擠掉真正早期的安全回滾點。
    - **③ 雙維度自動淘汰（Age + Count Pruning）**：每次建立快照或呼叫 `prune()` 時，自動移除「超過 `max_age_days`（預設 `7` 天）」以及「按建立時間排序超出最新 `max_snapshots`（預設 `3` 份）」之舊快照目錄（永不刪除當次剛建立／復用之快照），所有快照均先寫入 `.snapshots/.tmp_<id>` 再原子更名為 `.snapshots/snap_<ts>_<seq>`。
 3. **原子回滾閉環**：
-   - `restore_snapshot(snapshot_id)` 預設還原最新一份有效快照：先以臨時 staging 目錄覆蓋還原 `yscb.config.json`、`config/` 與 `storage/`（不觸及本機私密 `.config.local/`），完成後交由上層 `packaging.installer` 依還原後的 `yscb.config.json` 從不可變鏡像重新物化 `.modules/`。
+   - `restore_snapshot(snapshot_id)` 預設還原最新一份有效快照：先以臨時 staging 目錄覆蓋還原 `yscb.config.json`、`config/` 與 `storage/`（不觸及本機私密 `config.local/`），完成後交由上層 `packaging.installer` 依還原後的 `yscb.config.json` 從不可變鏡像重新物化 `.modules/`。
 
 ---
 
@@ -274,4 +279,4 @@ __all__: tuple[str, ...] = (
    - 狀態無變動重複呼叫 `create_snapshot` 回傳 `reused=True` 且目錄數不變；
    - 60 秒內連續變更觸發不擠掉早期槽位，`force=True` 可強制另存；
    - 超過 `max_snapshots=3` 自動淘汰最舊者；超過 `7` 天自動清除；
-   - 嚴格驗證 `.storage.local/` 與 `.cache/` 絕不被備份或回滾覆寫。
+   - 嚴格驗證 `storage.local/` 與 `.cache/` 絕不被備份或回滾覆寫。

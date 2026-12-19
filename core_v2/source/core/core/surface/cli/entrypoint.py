@@ -61,8 +61,7 @@ from core.foundation import (
     require_pure_int,
     safe_exception_summary,
 )
-from core.metadata.config import ConfigStore, parse_locale_chain_tokens
-from core.packaging.installer import ProviderClient, UpdateCheckReport, UpdateChecker
+from core.metadata.config import ConfigStore, HostConfig, parse_locale_chain_tokens
 from core.surface.cli.approval import ApprovalTokenStore, evaluate_security_gate
 from core.surface.cli.caller_mode import (
     CallerEnvironment,
@@ -80,7 +79,6 @@ from core.surface.cli.parser import (
     resolve_cli_invocation_with_tree,
 )
 from core.surface.sdk import ExitCodeProvider
-from core.surface.sdk.advanced import format_output
 
 CLI_DEFAULT_PROVIDER_URL: Final[str] = "https://raw.githubusercontent.com/ysnaive/ys-codebase/releases"
 CLI_DEFAULT_SELF_UPDATE_URL: Final[str] = "https://raw.githubusercontent.com/ysnaive/ys-codebase/releases/yscb.py"
@@ -315,7 +313,7 @@ def _load_cli_security_policy(
     """入ConfigStore、環境映射與雙根路徑 -> 合併多層組態與環境覆寫解析安全策略，遇損毀時採Fail-Closed收緊權限 -> 回_CliSecurityPolicySnapshot。"""
     env_ci_approve = _lookup_env_case_insensitive(env_map, "YSCB_CI_APPROVE_GATED").lower() in _TRUTHY_ENV_VALUES
     proj_err, proj_doc = _read_optional_core_layer_doc(yscb_root, "config", "core", "config.project.json")
-    loc_err, loc_doc = _read_optional_core_layer_doc(yscb_root, ".config.local", "core", "config.local.json")
+    loc_err, loc_doc = _read_optional_core_layer_doc(yscb_root, "config.local", "core", "config.local.json")
     proj_bad, proj_pfxs = _extract_layer_security_prefixes(proj_doc)
     loc_bad, loc_pfxs = _extract_layer_security_prefixes(loc_doc)
     fallback_pfxs: tuple[str, ...] = (
@@ -453,6 +451,8 @@ def _fallback_decode_output(
                     else 0
                 )
                 return (None, code_only)
+            from core.surface.sdk.advanced import format_output
+
             txt, code = format_output(typed_val)
             return (txt, code if isinstance(typed_val, ExitCodeProvider) else 0)
         except (TypeError, ValueError, YscbError):
@@ -486,6 +486,8 @@ def _render_human_outcome(
 
     if outcome.exit_code is not None:
         if not (task_entry.void_output and outcome.value == {}):
+            from core.surface.sdk.advanced import format_output
+
             txt, _unused_rc = format_output(outcome.value)
             if txt:
                 stdout_stream.write(txt if txt.endswith("\n") else f"{txt}\n")
@@ -513,6 +515,8 @@ def _render_human_outcome(
 
     if task_entry.void_output and outcome.value == {}:
         return 0
+
+    from core.surface.sdk.advanced import format_output
 
     txt, exit_code = format_output(outcome.value)
     if txt:
@@ -725,6 +729,26 @@ def _record_pre_dispatch_failure(
         router.close()
 
 
+def _derive_self_update_url(host_dir: HostPath, host_cfg: HostConfig) -> str:
+    """入host_dir與HostConfig -> 依local.default_provider > installed.core.provider > base.default_provider推導伴隨yscb.py更新來源 -> 回URL或路徑字串。"""
+    local_prov = ""
+    local_cfg_hp = try_resolve_contained_subpath(host_dir, "yscb.config.local.json")
+    if local_cfg_hp is not None and not is_symlink_or_reparse(str(local_cfg_hp)):
+        local_doc = read_json_dict(local_cfg_hp)
+        if local_doc is not None and type(local_doc.get("default_provider")) is str:
+            local_prov = str(local_doc["default_provider"]).strip()
+    core_rec = host_cfg.installed_modules.get(CORE_MODULE_ID)
+    core_prov = core_rec.provider.strip() if core_rec is not None else ""
+    base_prov = host_cfg.default_provider.strip()
+    prov = local_prov or core_prov or base_prov
+    if not prov:
+        return CLI_DEFAULT_SELF_UPDATE_URL
+    if prov.lower().startswith(("http://", "https://", "file://")):
+        trimmed = prov.rstrip("/\\")
+        return f"{trimmed}/yscb.py"
+    return os.path.join(prov, "yscb.py")
+
+
 def _maybe_emit_update_notice(
     host_dir: HostPath,
     yscb_root: HostPath,
@@ -741,6 +765,8 @@ def _maybe_emit_update_notice(
     if _lookup_env_case_insensitive(env_map, "YSCB_NO_UPDATE_CHECK").lower() in _TRUTHY_ENV_VALUES:
         return
     try:
+        from core.packaging.installer import ProviderClient, UpdateChecker
+
         cfg_store = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
         host_cfg = cfg_store.load_host_config()
         prov_url = host_cfg.default_provider.strip() or CLI_DEFAULT_PROVIDER_URL
@@ -750,9 +776,9 @@ def _maybe_emit_update_notice(
             yscb_root=yscb_root,
             config_store=cfg_store,
             provider=provider,
-            self_update_url=CLI_DEFAULT_SELF_UPDATE_URL,
+            self_update_url=_derive_self_update_url(host_dir, host_cfg),
         )
-        report: UpdateCheckReport = checker.check_if_due(force=False, offline=False)
+        report = checker.check_if_due(force=False, offline=False)
         if report.candidates:
             mods_str = ", ".join(
                 f"{c.module_id.value} ({c.current_version} -> {c.latest_version})"
@@ -1171,6 +1197,8 @@ def main(
                     pre_human_txt = ""
                     exit_code = 0
                 else:
+                    from core.surface.sdk.advanced import format_output
+
                     pre_human_txt, exit_code = format_output(outcome.value)
 
             session.close()

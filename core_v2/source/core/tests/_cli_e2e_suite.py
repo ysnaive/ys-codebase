@@ -54,7 +54,7 @@ from core.metadata.contributes import (
     lookup_cold_workspace_dialect_state,
 )
 from core.packaging.env import EnvGarbageCollector, EnvSpec, ImmutableVenvPool
-from core.packaging.installer import PackageRequest, ProviderClient
+from core.packaging.installer import DeploymentReport, PackageRequest, ProviderClient, UpgradeTransition
 from core.foundation import (
     SemVer4,
     DataclassCodec,
@@ -120,7 +120,7 @@ from core.surface.sdk.advanced import (
     YscbClient,
     format_output,
 )
-from _paths import CORE_SRC_ROOT, LAUNCHER_2_0_PATH
+from _paths import CORE_SRC_ROOT, CORE_V2_ROOT, LAUNCHER_2_0_PATH
 import importlib.util as _imp_util
 import yscb as _orig_yscb_mod
 
@@ -373,8 +373,49 @@ def _verify_zero_import_help_and_parser(tmp_root: Path) -> None:
             install_signal_guard=False,
         )
         check(rc_root_help == 0, f"Expected 0 on root --help, got {rc_root_help}")
-        check("alpha (al)" in out_tty.getvalue(), "Root help missing installed module + alias")
+        root_tty_txt = out_tty.getvalue()
+        check("alpha (al)" in root_tty_txt, "Root help missing installed module + alias")
+        check("Command group '" not in root_tty_txt, f"Root HUMAN_TTY help must not show placeholder group summaries: {root_tty_txt}")
+        check(
+            "CORE COMMANDS:" in root_tty_txt
+            and "MODULE COMMANDS:" in root_tty_txt
+            and root_tty_txt.index("CORE COMMANDS:") < root_tty_txt.index("MODULE COMMANDS:"),
+            f"Root HUMAN_TTY help must separate CORE COMMANDS and MODULE COMMANDS: {root_tty_txt}",
+        )
+        check("YS-Codebase - Ultra-Thin Modular Microkernel CLI" in root_tty_txt, "Root HUMAN_TTY help missing header banner")
         check((root_hp.path / ".cache" / "tasks.index.json").is_file(), "Expected .cache/tasks.index.json cache")
+
+        out_root_agent = _MockTtyOutput(is_tty=True)
+        rc_root_agent = cli_main(
+            ["--help"],
+            host_dir=host_hp,
+            yscb_root=root_hp,
+            env={"YSCB_TEST_SANDBOX": "1", "ANTIGRAVITY_SESSION": "1"},
+            stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+            stdout_stream=out_root_agent,
+            stderr_stream=err_tty,
+            install_signal_guard=False,
+        )
+        root_agent_txt = out_root_agent.getvalue()
+        check(rc_root_agent == 0, f"Expected 0 on AGENT root --help, got {rc_root_agent}")
+        check("Command group '" not in root_agent_txt, f"Root AGENT help must not show placeholder group summaries: {root_agent_txt}")
+        check(" : " in root_agent_txt and ("=" * 80) not in root_agent_txt, f"Root AGENT help must preserve compact ':' format without banner: {root_agent_txt}")
+        for grp_cmd in ("config", "daemon", "file-lock"):
+            out_grp_h = _MockTtyOutput(is_tty=True)
+            rc_grp_h = cli_main(
+                [grp_cmd, "--help"],
+                host_dir=host_hp,
+                yscb_root=root_hp,
+                env={"YSCB_TEST_SANDBOX": "1"},
+                stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+                stdout_stream=out_grp_h,
+                stderr_stream=err_tty,
+                install_signal_guard=False,
+            )
+            check(
+                rc_grp_h == 0 and "Command group '" not in out_grp_h.getvalue(),
+                f"Core group '{grp_cmd} --help' must succeed without placeholder text: {out_grp_h.getvalue()}",
+            )
 
         out_mod_help = _MockTtyOutput(is_tty=True)
         rc_mod_help = cli_main(
@@ -497,6 +538,186 @@ def _verify_zero_import_help_and_parser(tmp_root: Path) -> None:
     cache = WorkspaceTasksIndexCache(root_hp)
     tree = build_cli_command_tree(cache.load_all())
     check("alpha" in tree.children and HelpRenderer(CallerMode.NON_TTY).compact_mode)
+    _verify_system_result_view_human_and_json_rendering(host_hp, root_hp)
+    _verify_cold_lazy_import_budgets()
+
+
+def _verify_system_result_view_human_and_json_rendering(host_hp: HostPath, root_hp: HostPath) -> None:
+    log("[SURFACE-CLI] Verifying SystemResultView human formatting vs --json schema & config inspect JSON retention...")
+    clean_human_cmds: tuple[tuple[str, ...], ...] = (
+        ("list",),
+        ("status",),
+        ("daemon", "status"),
+        ("file-lock", "status"),
+        ("config", "get", "core", "project_root"),
+    )
+    for cmd_args in clean_human_cmds:
+        out_h = _MockTtyOutput(is_tty=True)
+        err_h = _MockTtyOutput(is_tty=True)
+        rc_h = cli_main(
+            [*cmd_args, "--cold"],
+            host_dir=host_hp,
+            yscb_root=root_hp,
+            env={"YSCB_TEST_SANDBOX": "1"},
+            stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+            stdout_stream=out_h,
+            stderr_stream=err_h,
+            install_signal_guard=False,
+        )
+        human_txt = out_h.getvalue()
+        check(rc_h == 0 and human_txt.strip() != "", f"Expected non-empty human output for {cmd_args}: rc={rc_h} err={err_h.getvalue()!r}")
+        check("{" not in human_txt, f"Expected clean human text without raw JSON dump for {cmd_args}: {human_txt!r}")
+
+        out_j = _MockTtyOutput(is_tty=True)
+        err_j = _MockTtyOutput(is_tty=True)
+        rc_j = cli_main(
+            [*cmd_args, "--cold", "--json"],
+            host_dir=host_hp,
+            yscb_root=root_hp,
+            env={"YSCB_TEST_SANDBOX": "1"},
+            stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+            stdout_stream=out_j,
+            stderr_stream=err_j,
+            install_signal_guard=False,
+        )
+        check(rc_j == 0, f"Expected exit 0 in --json mode for {cmd_args}: rc={rc_j} err={err_j.getvalue()!r}")
+        j_doc = json.loads(out_j.getvalue())
+        val_obj = j_doc.get("value")
+        check(
+            j_doc.get("ok") is True
+            and isinstance(val_obj, Mapping)
+            and set(val_obj.keys()) == {"summary", "data", "code"},
+            f"Expected SystemResultView JSON contract {{summary, data, code}} for {cmd_args}: {j_doc}",
+        )
+
+    # Verify online daemon status & DeploymentReport human rendering via SystemResultView.render_text()
+    online_daemon_view = SystemResultView(
+        summary="Daemon is online.",
+        data={
+            "online": True,
+            "status": {
+                "pid": 4242,
+                "state": "READY",
+                "boot_id": "boot-abc",
+                "active_tier1_workers": [{"group": "g1", "pid": 4343}],
+                "active_foreground_calls": 0,
+                "tasks_handled": 12,
+                "background_error_count": 0,
+            },
+        },
+        code=0,
+    )
+    online_daemon_txt = online_daemon_view.render_text()
+    check(
+        "PID" in online_daemon_txt and "4242" in online_daemon_txt and "{" not in online_daemon_txt,
+        f"Online daemon status render_text() must format cleanly without JSON: {online_daemon_txt!r}",
+    )
+
+    dep_rep = DeploymentReport(
+        installed={ModuleId("demo"): SemVer4.parse("1.2.0.0")},
+        removed=(ModuleId("oldmod"),),
+        transitions=(UpgradeTransition(ModuleId("demo"), SemVer4.parse("1.0.0.0"), SemVer4.parse("1.2.0.0"), True),),
+        env_specs={},
+        snapshot_id="snap-20261219",
+        reconciled_dependencies=(ModuleId("depmod"),),
+        onboarding_hints={ModuleId("demo"): ("Run 'yscb demo --help'",)},
+    )
+    dep_encoded = DataclassCodec.encode(dep_rep)
+    check(isinstance(dep_encoded, Mapping))
+    dep_view = SystemResultView(summary="Deployment completed.", data=dict(dep_encoded), code=0)
+    dep_txt = dep_view.render_text()
+    check(
+        "demo v1.0.0.0 -> v1.2.0.0" in dep_txt
+        and "oldmod" in dep_txt
+        and "snap-20261219" in dep_txt
+        and "{" not in dep_txt,
+        f"DeploymentReport render_text() must format cleanly without JSON: {dep_txt!r}",
+    )
+
+    # config inspect must retain structured JSON in human mode and valid TaskOutcome in --json mode
+    out_insp_h = _MockTtyOutput(is_tty=True)
+    rc_insp_h = cli_main(
+        ["config", "inspect", "core", "--cold"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env={"YSCB_TEST_SANDBOX": "1"},
+        stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+        stdout_stream=out_insp_h,
+        stderr_stream=_MockTtyOutput(is_tty=True),
+        install_signal_guard=False,
+    )
+    insp_txt = out_insp_h.getvalue()
+    check(rc_insp_h == 0 and "{" in insp_txt, f"config inspect must retain JSON in human mode: {insp_txt!r}")
+    insp_json_body = insp_txt[insp_txt.index("{") :]
+    check(isinstance(json.loads(insp_json_body), dict), f"config inspect JSON block must parse cleanly: {insp_txt!r}")
+
+    out_insp_j = _MockTtyOutput(is_tty=True)
+    rc_insp_j = cli_main(
+        ["config", "inspect", "core", "--cold", "--json"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env={"YSCB_TEST_SANDBOX": "1"},
+        stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+        stdout_stream=out_insp_j,
+        stderr_stream=_MockTtyOutput(is_tty=True),
+        install_signal_guard=False,
+    )
+    insp_j_doc = json.loads(out_insp_j.getvalue())
+    check(
+        rc_insp_j == 0
+        and insp_j_doc.get("ok") is True
+        and isinstance(insp_j_doc.get("value"), Mapping)
+        and set(insp_j_doc["value"].keys()) == {"summary", "data", "code"},
+        f"config inspect --json contract mismatch: {insp_j_doc}",
+    )
+
+
+def _verify_cold_lazy_import_budgets() -> None:
+    log("[SURFACE-CLI] Verifying cold lazy-import budgets for yscb and core.surface.cli in isolated -B -I subprocesses...")
+    win_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    yscb_forbidden = ("urllib.request", "http.client", "zipfile", "zlib", "shutil", "subprocess", "uuid", "hashlib")
+    yscb_probe = (
+        "import json, sys; "
+        "sys.path.insert(0, sys.argv[1]); "
+        "import yscb; "
+        "forb = json.loads(sys.argv[2]); "
+        "sys.stdout.write(json.dumps([m for m in forb if m in sys.modules]))"
+    )
+    cp_yscb = subprocess.run(
+        [sys.executable, "-B", "-I", "-c", yscb_probe, str(CORE_V2_ROOT), json.dumps(list(yscb_forbidden))],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30.0,
+        check=False,
+        creationflags=win_flags,
+    )
+    check(cp_yscb.returncode == 0, f"Cold import yscb probe failed: rc={cp_yscb.returncode} err={cp_yscb.stderr!r}")
+    leaked_yscb = json.loads(cp_yscb.stdout)
+    check(leaked_yscb == [], f"Cold 'import yscb' eagerly loaded forbidden cold-path stdlib modules: {leaked_yscb}")
+
+    cli_forbidden = ("core.packaging.installer", "core.surface.sdk.advanced")
+    cli_probe = (
+        "import json, sys; "
+        "sys.path.insert(0, sys.argv[1]); "
+        "import core.surface.cli; "
+        "forb = json.loads(sys.argv[2]); "
+        "sys.stdout.write(json.dumps([m for m in forb if m in sys.modules]))"
+    )
+    cp_cli = subprocess.run(
+        [sys.executable, "-B", "-I", "-c", cli_probe, str(CORE_SRC_ROOT), json.dumps(list(cli_forbidden))],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30.0,
+        check=False,
+        creationflags=win_flags,
+    )
+    check(cp_cli.returncode == 0, f"Cold import core.surface.cli probe failed: rc={cp_cli.returncode} err={cp_cli.stderr!r}")
+    leaked_cli = json.loads(cp_cli.stdout)
+    check(leaked_cli == [], f"Cold 'import core.surface.cli' eagerly loaded forbidden modules: {leaked_cli}")
 
 
 def _verify_caller_mode_and_security_matrix(tmp_root: Path) -> None:
@@ -1417,6 +1638,85 @@ def _run_gated_cli_two_step_expect_fail(
     return out_doc
 
 
+def _verify_local_provider_launcher_update_sync(host_dir: Path, yscb_root: Path, prov_dir: Path) -> None:
+    log("[SURFACE-CLI] Verifying local-provider launcher drift zero-false-positive & URL-less self-update...")
+    local_launcher = host_dir / "yscb.py"
+    orig_bytes = local_launcher.read_bytes()
+    prov_yscb = prov_dir / "yscb.py"
+    prov_sha = prov_dir / "yscb.py.sha256"
+    update_cache = yscb_root / ".cache" / "core" / "update_check.json"
+    marker_comment = "# LOCAL_PROVIDER_SELF_UPDATE_V2_MARKER"
+    try:
+        # (a) Identical yscb.py + yscb.py.sha256 in local default_provider -> ZERO [Launcher Update] false positive
+        prov_yscb.write_bytes(orig_bytes)
+        orig_hex = hashlib.sha256(orig_bytes).hexdigest()
+        prov_sha.write_text(f"{orig_hex}  yscb.py\n", encoding="utf-8")
+        if update_cache.exists():
+            update_cache.unlink()
+        cp_same = _run_yscb_subproc(
+            host_dir,
+            ["status", "--cold"],
+            extra_env={"YSCB_NO_UPDATE_CHECK": "0", "YSCB_OFFLINE": "0"},
+        )
+        check(cp_same.returncode == 0, f"status --cold with update check failed: {cp_same.stderr}")
+        check("[Launcher Update]" not in cp_same.stderr, f"False-positive [Launcher Update] emitted for identical local provider launcher: {cp_same.stderr!r}")
+        check(update_cache.is_file(), "Expected UpdateChecker to persist .cache/core/update_check.json")
+        same_cache_doc = json.loads(update_cache.read_text(encoding="utf-8"))
+        check(same_cache_doc.get("yscb_host_drift") is False, f"Expected yscb_host_drift=False for identical launcher: {same_cache_doc}")
+
+        # (b) Updated valid yscb.py + yscb.py.sha256 in local provider -> drift detected & URL-less self-update atomically syncs
+        updated_bytes = orig_bytes + f"\n{marker_comment}\n".encode("utf-8")
+        updated_hex = hashlib.sha256(updated_bytes).hexdigest()
+        prov_yscb.write_bytes(updated_bytes)
+        prov_sha.write_text(f"{updated_hex}  yscb.py\n", encoding="utf-8")
+        if update_cache.exists():
+            update_cache.unlink()
+        cp_drift = _run_yscb_subproc(
+            host_dir,
+            ["status", "--cold"],
+            extra_env={"YSCB_NO_UPDATE_CHECK": "0", "YSCB_OFFLINE": "0"},
+        )
+        check(cp_drift.returncode == 0, f"status --cold with drifted launcher failed: {cp_drift.stderr}")
+        check("[Launcher Update]" in cp_drift.stderr, f"Expected [Launcher Update] notice when local provider launcher differs: {cp_drift.stderr!r}")
+        drift_cache_doc = json.loads(update_cache.read_text(encoding="utf-8"))
+        check(drift_cache_doc.get("yscb_host_drift") is True, f"Expected yscb_host_drift=True for drifted launcher: {drift_cache_doc}")
+
+        # Negative SHA-256 mismatch check without --url
+        prov_sha.write_text(f"{'0' * 64}  yscb.py\n", encoding="utf-8")
+        cp_bad_sha = _run_yscb_subproc(host_dir, ["self-update", "--allow-bootstrap-mutation", "--json"])
+        check(
+            cp_bad_sha.returncode == 1 and json.loads(cp_bad_sha.stdout)["error"]["code"] == "package_integrity_error",
+            f"URL-less self-update must reject mismatched local provider .sha256: rc={cp_bad_sha.returncode} out={cp_bad_sha.stdout}",
+        )
+        check(marker_comment not in local_launcher.read_text(encoding="utf-8"), "Failed SHA-256 self-update must not mutate yscb.py")
+
+        # Positive URL-less self-update deriving from default_provider
+        prov_sha.write_text(f"{updated_hex}  yscb.py\n", encoding="utf-8")
+        cp_url_less = _run_yscb_subproc(host_dir, ["self-update", "--allow-bootstrap-mutation", "--json"])
+        check(cp_url_less.returncode == 0, f"URL-less self-update from default_provider failed: out={cp_url_less.stdout} err={cp_url_less.stderr}")
+        su_doc = json.loads(cp_url_less.stdout)
+        check(su_doc.get("ok") is True and isinstance(su_doc.get("value"), Mapping) and su_doc["value"].get("updated") is True, f"Unexpected self-update JSON: {su_doc}")
+        check(marker_comment in local_launcher.read_text(encoding="utf-8"), "URL-less self-update did not atomically update local yscb.py")
+        if os.name != "nt":
+            check((stat.S_IMODE(os.lstat(local_launcher).st_mode) & stat.S_IXUSR) != 0, "URL-less self-update must preserve POSIX +x bit")
+
+        if update_cache.exists():
+            update_cache.unlink()
+        cp_synced = _run_yscb_subproc(
+            host_dir,
+            ["status", "--cold"],
+            extra_env={"YSCB_NO_UPDATE_CHECK": "0", "YSCB_OFFLINE": "0"},
+        )
+        check(cp_synced.returncode == 0 and "[Launcher Update]" not in cp_synced.stderr, f"Synced launcher must clear [Launcher Update] notice: {cp_synced.stderr!r}")
+    finally:
+        local_launcher.write_bytes(orig_bytes)
+        if os.name != "nt":
+            os.chmod(local_launcher, 0o755)
+        for cleanup_p in (prov_yscb, prov_sha, update_cache):
+            if cleanup_p.exists():
+                cleanup_p.unlink()
+
+
 def _verify_yscb_e2e_lifecycle(tmp_root: Path) -> None:
     log("[SURFACE-CLI] Verifying yscb.py init -> pruned core restore -> install -> daemon -> @on_migrate -> rollback E2E...")
     e2e_root = tmp_root / "e2e_full"
@@ -1487,6 +1787,7 @@ def _verify_yscb_e2e_lifecycle(tmp_root: Path) -> None:
     check(cp_self_upd.returncode == 0, f"self-update failed: {cp_self_upd.stderr}")
     if os.name != "nt":
         check((stat.S_IMODE(os.lstat(local_launcher).st_mode) & stat.S_IXUSR) != 0, "self-update must preserve POSIX +x bit")
+    _verify_local_provider_launcher_update_sync(host_dir, yscb_root, prov_dir)
 
     _ = _run_gated_cli_two_step(host_dir, ["install", "demo@1.0.0.0", "--cold"])
     cp_demo_v1 = _run_yscb_subproc(host_dir, ["dm", "info", "--json", "--cold"])
@@ -3048,7 +3349,11 @@ def _verify_uri_scheme_provenance_and_bootstrap_edges(sec_root: Path) -> None:
     cp_with_fix = _run_yscb_subproc(fix_ws, ["init", "--fix", "--allow-bootstrap-mutation", "--provider=./releases", "--json"])
     check(cp_with_fix.returncode == 0, f"init --fix must repair corrupt yscb.config.json: {cp_with_fix.stdout} {cp_with_fix.stderr}")
 
-    cp_off_su = _run_yscb_subproc(fix_ws, ["self-update", "--allow-bootstrap-mutation", "--json"], extra_env={"YSCB_OFFLINE": "1"})
+    cp_off_su = _run_yscb_subproc(
+        fix_ws,
+        ["self-update", "--allow-bootstrap-mutation", "--url=https://example.com/releases/yscb.py", "--json"],
+        extra_env={"YSCB_OFFLINE": "1"},
+    )
     check(
         cp_off_su.returncode == 1 and json.loads(cp_off_su.stdout)["error"]["code"] == "transport_lost",
         f"self-update must respect YSCB_OFFLINE=1 for remote URLs: {cp_off_su.stdout}",
@@ -4186,7 +4491,7 @@ def run_cli_bootstrap_and_obs_group(suite_dir: Path) -> None:
         f"Foreground daemon exiting before READY must return exit 1 + DAEMON_UNAVAILABLE, got rc={cp_fg_preready.returncode}, out={cp_fg_preready.stdout!r}, err={cp_fg_preready.stderr!r}",
     )
 
-    # Cross-workspace managed child hits online peer daemon for DAEMON_ONLY tasks and detects .config.local mutations
+    # Cross-workspace managed child hits online peer daemon for DAEMON_ONLY tasks and detects config.local mutations
     hot_peer_host, hot_peer_root = _init_minimal_workspace(suite_dir / "hot_peer_ws")
     hot_peer_cfg = json.loads((hot_peer_host.path / "yscb.config.json").read_text(encoding="utf-8"))
     hot_peer_cfg["installed_modules"]["hotonly"] = {"version": "1.0.0.0", "provider": "local", "installed_at": "2026-11-22T00:00:00Z"}
@@ -5191,7 +5496,7 @@ def run_cli_bootstrap_and_obs_group(suite_dir: Path) -> None:
     wmod_svc = wk_svc_fac(ModuleId("wmod"))
     wmod_svc.vfs.write_text(SemanticUri.parse("wdata://note.txt"), "ok-placeholder")
     check(
-        (wk_root_hp.path / ".storage.local" / "wmod" / "sub" / "note.txt").read_text(encoding="utf-8") == "ok-placeholder",
+        (wk_root_hp.path / "storage.local" / "wmod" / "sub" / "note.txt").read_text(encoding="utf-8") == "ok-placeholder",
         "Expected Tier 1 worker service factory to bind '@' placeholder in contributed uri_schemes",
     )
     try:
@@ -5309,7 +5614,7 @@ def run_cli_bootstrap_and_obs_group(suite_dir: Path) -> None:
         fl_iso_kernel.close()
 
     # Verify nested non-core caller cannot hijack core.project_root, read/write foreign module config, or wipe foreign fs.clean
-    sec_cfg_dir = wk_root_hp.path / ".config.local" / "victim"
+    sec_cfg_dir = wk_root_hp.path / "config.local" / "victim"
     sec_cfg_dir.mkdir(parents=True, exist_ok=True)
     (sec_cfg_dir / "config.local.json").write_text(json.dumps({"api_token": "secret-token-xyz"}), encoding="utf-8")
 
@@ -5341,7 +5646,7 @@ def run_cli_bootstrap_and_obs_group(suite_dir: Path) -> None:
             )
             check(
                 not r_foreign_get.ok and r_foreign_get.error is not None and r_foreign_get.error.code == ErrorCode.ACCESS_DENIED,
-                f"Expected ACCESS_DENIED when non-core module reads sibling .config.local secret: {r_foreign_get}",
+                f"Expected ACCESS_DENIED when non-core module reads sibling config.local secret: {r_foreign_get}",
             )
             r_list_all = ctx.call(TaskId("core.config.list"), {})
             check(
@@ -7380,7 +7685,7 @@ def _verify_greenfield_migrate_and_secret_e2e(suite_dir: Path, _unused_prov: Pat
     cp_after_rb = _run_yscb_subproc(gf_ws, ["dbmig", "read", "--json", "--cold"])
     check(
         cp_after_rb.returncode == 0 and json.loads(cp_after_rb.stdout)["value"] == {"seed": "v1_row"},
-        f"Rollback must restore .storage.local/dbmig/ cleanly without SCHEMA_MIGRATION_ERROR: {cp_after_rb.stdout} {cp_after_rb.stderr}",
+        f"Rollback must restore storage.local/dbmig/ cleanly without SCHEMA_MIGRATION_ERROR: {cp_after_rb.stdout} {cp_after_rb.stderr}",
     )
 
     _ = _run_gated_cli_two_step(gf_ws, ["install", "dbmig@1.2.0.0", "--cold"])
@@ -7395,7 +7700,7 @@ def _verify_greenfield_migrate_and_secret_e2e(suite_dir: Path, _unused_prov: Pat
     cp_set_ep = _run_yscb_subproc(gf_ws, ["config", "set", "secmod", "endpoint", '"https://local.override"', "--local", "--json", "--cold"])
     check(cp_set_ep.returncode == 0 and "local.override" not in cp_set_ep.stdout and "[REDACTED]" in cp_set_ep.stdout)
     if os.name != "nt":
-        loc_f = gf_ws / ".yscb" / ".config.local" / "secmod" / "config.local.json"
+        loc_f = gf_ws / ".yscb" / "config.local" / "secmod" / "config.local.json"
         check(stat.S_IMODE(loc_f.stat().st_mode) == 0o600, f"Expected 0o600 on config.local.json: {oct(loc_f.stat().st_mode)}")
 
     for cfg_cmd in (
@@ -7680,9 +7985,9 @@ def _verify_agent_ci_spoof_fast_hot_and_uri_masking(suite_dir: Path, prov_dir: P
             and isinstance(fast_val, Mapping)
             and fast_val.get("marker") == "init"
             and isinstance(fast_val.get("sl_path"), str)
-            and fast_val["sl_path"].endswith(".storage.local")
+            and Path(fast_val["sl_path"]).name == "storage.local"
             and isinstance(fast_val.get("sc_detail"), str)
-            and fast_val["sc_detail"].endswith(".storage.local")
+            and fast_val["sc_detail"].endswith((f"{os.sep}storage.local", "/storage.local"))
             and "DaemonRPC" in cp_fast.stderr,
             f"Fast hot invoke in .yscb layout with --profile failed: rc={cp_fast.returncode} out={cp_fast.stdout!r} err={cp_fast.stderr!r}",
         )
@@ -7907,7 +8212,7 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
     check(_run_yscb_subproc(syn_ws, ["init", "--fix", "--allow-bootstrap-mutation", "--json"]).returncode == 0)
     fixed_proj = json.loads(core_proj_f.read_text(encoding="utf-8"))
     check(fixed_proj.get("project_root") == "./" and fixed_proj.get("locale") == "zh-TW", f"init --fix wiped keys: {fixed_proj}")
-    core_local_f = syn_ws / ".yscb" / ".config.local" / "core" / "config.local.json"
+    core_local_f = syn_ws / ".yscb" / "config.local" / "core" / "config.local.json"
     core_local_f.parent.mkdir(parents=True, exist_ok=True)
     core_local_f.write_text(json.dumps({"security.ci_approve_gated": False}), encoding="utf-8")
     cp_veto = _run_yscb_subproc(syn_ws, ["restore", "--offline", "--approve=core.package.restore", "--json", "--cold"], extra_env={"CI": "1", "YSCB_CALLER_MODE": "ci", "YSCB_CI_APPROVE_GATED": "1"})
@@ -8295,8 +8600,8 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
     # Verify space visibility & cursor owner isolation across fs_ls / fs_diff / space.status / match_spaces
     vis_ws = syn_ws.parent / "space_vis_isolation_ws"
     (vis_ws / ".yscb" / ".modules" / "privowner" / "contributes").mkdir(parents=True, exist_ok=True)
-    (vis_ws / ".yscb" / ".storage.local" / "privowner" / "priv_data").mkdir(parents=True, exist_ok=True)
-    (vis_ws / ".yscb" / ".storage.local" / "privowner" / "priv_data" / "secret.txt").write_text("classified", encoding="utf-8")
+    (vis_ws / ".yscb" / "storage.local" / "privowner" / "priv_data").mkdir(parents=True, exist_ok=True)
+    (vis_ws / ".yscb" / "storage.local" / "privowner" / "priv_data" / "secret.txt").write_text("classified", encoding="utf-8")
     (vis_ws / ".yscb" / "config" / "core").mkdir(parents=True, exist_ok=True)
     (vis_ws / ".yscb" / "config" / "core" / "config.project.json").write_text('{"project_root": "./proj"}', encoding="utf-8")
     (vis_ws / "proj" / "pub_data").mkdir(parents=True, exist_ok=True)
@@ -8445,8 +8750,8 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
     )
     (comp_vis_ws / "pub_docs").mkdir(parents=True, exist_ok=True)
     (comp_vis_ws / "pub_docs" / "note.txt").write_text("public\n", encoding="utf-8")
-    (comp_vis_ws / ".yscb" / ".storage.local" / "vaultmod" / "sec").mkdir(parents=True, exist_ok=True)
-    (comp_vis_ws / ".yscb" / ".storage.local" / "vaultmod" / "sec" / "key.txt").write_text("secret\n", encoding="utf-8")
+    (comp_vis_ws / ".yscb" / "storage.local" / "vaultmod" / "sec").mkdir(parents=True, exist_ok=True)
+    (comp_vis_ws / ".yscb" / "storage.local" / "vaultmod" / "sec" / "key.txt").write_text("secret\n", encoding="utf-8")
     (comp_vis_ws / ".yscb" / ".modules" / "vaultmod" / "contributes").mkdir(parents=True, exist_ok=True)
     (comp_vis_ws / ".yscb" / ".modules" / "vaultmod" / "manifest.json").write_text(
         json.dumps({"schema_version": 2, "id": "vaultmod", "version": "1.0.0.0", "description": "vault"}),
@@ -9665,6 +9970,86 @@ def _verify_sdk_cross_module_tasks_index_compilation(suite_dir: Path) -> None:
             sys.modules.get("yscb") is launcher_mod,
             "ensure_installed_tasks_indices cross-module yscb.<dep>.sdk import must never pollute host sys.modules['yscb']",
         )
+    finally:
+        kern.close()
+    _verify_schema_probes_cache_and_failopen(suite_dir)
+
+
+def _verify_schema_probes_cache_and_failopen(suite_dir: Path) -> None:
+    log("[SURFACE-CLI] Verifying ensure_installed_tasks_indices writes .cache/core/schema_probes.json and recovers fail-open...")
+    host_hp, root_hp = _init_minimal_workspace(suite_dir / "schema_probes_cache_ws")
+    sp_mod_dir = root_hp.path / ".modules" / "spmod"
+    sp_mod_dir.mkdir(parents=True, exist_ok=True)
+    (sp_mod_dir / "manifest.json").write_text(
+        json.dumps({"schema_version": 2, "id": "spmod", "version": "1.0.0.0", "description": "Schema probe test module"}),
+        encoding="utf-8",
+    )
+    (sp_mod_dir / "module_entry.py").write_text(
+        "from core.surface.sdk import Module, TaskContext, task\n"
+        "class SpMod(Module):\n"
+        "    id = 'spmod'\n"
+        "    @task(cli='ping', name='ping', summary='Probe ping')\n"
+        "    def ping(self, ctx: TaskContext) -> str:\n"
+        "        _ = (self, ctx)\n"
+        "        return 'pong'\n",
+        encoding="utf-8",
+    )
+    hcfg_p = host_hp.path / "yscb.config.json"
+    hcfg = json.loads(hcfg_p.read_text(encoding="utf-8"))
+    hcfg["installed_modules"]["spmod"] = {
+        "version": "1.0.0.0",
+        "provider": "local",
+        "installed_at": "2026-12-19T00:00:00Z",
+    }
+    hcfg_p.write_text(json.dumps(hcfg, indent=2), encoding="utf-8")
+
+    probes_f = root_hp.path / ".cache" / "core" / "schema_probes.json"
+    legacy_marker = sp_mod_dir / ".yscb_schemas_probed"
+    idx_f = sp_mod_dir / "tasks.index.json"
+    kern = WorkspaceKernelFactory.create(host_hp, root_hp, force_cold=True)
+    try:
+        kern.ensure_installed_tasks_indices((ModuleId("spmod"),))
+        check(idx_f.is_file(), "Expected tasks.index.json generated for spmod")
+        check(probes_f.is_file(), "Expected .cache/core/schema_probes.json to be written")
+        check(not legacy_marker.exists(), "ensure_installed_tasks_indices must NOT create .modules/<mod>/.yscb_schemas_probed")
+        probes_doc = json.loads(probes_f.read_text(encoding="utf-8"))
+        check(
+            probes_doc == {"schema_version": 1, "modules": {"spmod": "1.0.0.0"}},
+            f"Unexpected schema_probes.json payload: {probes_doc}",
+        )
+
+        # Corrupt JSON fail-open recovery
+        idx_f.unlink()
+        probes_f.write_text("{corrupt_schema_probes_json", encoding="utf-8")
+        kern.ensure_installed_tasks_indices((ModuleId("spmod"),))
+        check(idx_f.is_file(), "Corrupt schema_probes.json must recover fail-open and rebuild tasks.index.json")
+        recovered_doc = json.loads(probes_f.read_text(encoding="utf-8"))
+        check(
+            recovered_doc == {"schema_version": 1, "modules": {"spmod": "1.0.0.0"}},
+            f"Corrupt schema_probes.json must be atomically repaired: {recovered_doc}",
+        )
+        check(not legacy_marker.exists(), "Legacy .yscb_schemas_probed marker must remain absent after corrupt recovery")
+
+        # Symlink fail-open protection
+        decoy_f = host_hp.path / "probe_symlink_decoy.txt"
+        decoy_f.write_text("DECOY_UNTOUCHED", encoding="utf-8")
+        probes_f.unlink()
+        symlink_created = False
+        try:
+            os.symlink(str(decoy_f), str(probes_f))
+            symlink_created = True
+        except OSError:
+            symlink_created = False
+        if symlink_created:
+            idx_f.unlink()
+            kern.ensure_installed_tasks_indices((ModuleId("spmod"),))
+            check(idx_f.is_file(), "Symlinked schema_probes.json must recover fail-open and rebuild tasks.index.json")
+            check(probes_f.is_symlink(), "Symlinked schema_probes.json must not be replaced by unsafe follow")
+            check(
+                decoy_f.read_text(encoding="utf-8") == "DECOY_UNTOUCHED",
+                "Symlink target must remain untouched when schema_probes.json is a symlink",
+            )
+            check(not legacy_marker.exists(), "Legacy .yscb_schemas_probed marker must remain absent after symlink recovery")
     finally:
         kern.close()
 

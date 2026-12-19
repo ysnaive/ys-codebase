@@ -245,7 +245,7 @@ def build_standard_mount_rules(
         ),
         MountRule(
             scheme="config.local",
-            target_path=_resolve_standard_subdir(yscb_root, ".config.local"),
+            target_path=_resolve_standard_subdir(yscb_root, "config.local"),
             capabilities=_CAPS_RW_LOCAL_PERSIST,
             provider_module=_CORE_PROVIDER_MODULE,
             description="Untracked machine-local configuration overrides directory.",
@@ -266,7 +266,7 @@ def build_standard_mount_rules(
         ),
         MountRule(
             scheme="storage.local",
-            target_path=_resolve_standard_subdir(yscb_root, ".storage.local"),
+            target_path=_resolve_standard_subdir(yscb_root, "storage.local"),
             capabilities=_CAPS_RW_LOCAL_PERSIST,
             provider_module=_CORE_PROVIDER_MODULE,
             description="Untracked persistent local module database and blob directory.",

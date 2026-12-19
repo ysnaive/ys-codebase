@@ -63,13 +63,13 @@ from core.packaging.installer.models import (
 
 _CLEAN_SCHEME_PAIRS: Final[tuple[tuple[str, str], ...]] = (
     ("cache", ".cache"),
-    ("storage.local", ".storage.local"),
+    ("storage.local", "storage.local"),
 )
 _PURGE_SCHEME_PAIRS: Final[tuple[tuple[str, str], ...]] = (
     ("config", "config"),
-    ("config.local", ".config.local"),
+    ("config.local", "config.local"),
     ("storage", "storage"),
-    ("storage.local", ".storage.local"),
+    ("storage.local", "storage.local"),
     ("cache", ".cache"),
 )
 _NOFOLLOW_EXCL_WRITE_FLAGS: Final[int] = (

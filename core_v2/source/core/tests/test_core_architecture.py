@@ -917,6 +917,16 @@ def _audit_scoped_globals_classes_and_imports(
                 _audit_scoped_globals_classes_and_imports(sub_block, label, scope_kind=next_kind, cls_owner=cls_owner)
 
 
+_CLI_LAZY_IMPORT_ALLOWLIST: Final[frozenset[tuple[str, str, str]]] = frozenset(
+    {
+        ("core/surface/cli/entrypoint.py", "_maybe_emit_update_notice", "core.packaging.installer"),
+        ("core/surface/cli/entrypoint.py", "_fallback_decode_output", "core.surface.sdk.advanced"),
+        ("core/surface/cli/entrypoint.py", "_render_human_outcome", "core.surface.sdk.advanced"),
+        ("core/surface/cli/entrypoint.py", "main", "core.surface.sdk.advanced"),
+    }
+)
+
+
 def _assert_no_local_imports(fn_node: ast.FunctionDef | ast.AsyncFunctionDef, label: str) -> None:
     for sub in ast.walk(fn_node):
         if isinstance(sub, (ast.Import, ast.ImportFrom)):
@@ -926,6 +936,12 @@ def _assert_no_local_imports(fn_node: ast.FunctionDef | ast.AsyncFunctionDef, la
                 and isinstance(sub, ast.ImportFrom)
                 and sub.module is not None
                 and sub.module.startswith("core.")
+            ):
+                continue
+            if (
+                isinstance(sub, ast.ImportFrom)
+                and sub.module is not None
+                and (label, fn_node.name, sub.module) in _CLI_LAZY_IMPORT_ALLOWLIST
             ):
                 continue
             raise AssertionError(f"Function-local import forbidden in {label}:{fn_node.name}:{sub.lineno}")
@@ -1890,11 +1906,11 @@ def _verify_workspace_contribute_sync_guard() -> None:
                     "ys_codebase/release",
                     "ys_codebase/.build",
                     "ys_codebase/.cache",
-                    "ys_codebase/.config.local",
+                    "ys_codebase/config.local",
                     "ys_codebase/.mirror",
                     "ys_codebase/.modules",
                     "ys_codebase/.snapshots",
-                    "ys_codebase/.storage.local",
+                    "ys_codebase/storage.local",
                     "ys_codebase/.temp",
                     "ys_codebase/.venv",
                 ],

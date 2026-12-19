@@ -3,7 +3,7 @@
 > 主題：AST 無損區段編譯管線、知識庫文檔治理與工作流骨幹正交化架構 (`ast_compile_pipeline_and_kdb_doc_governance`)  
 > 歸檔日期：2026-11-05  
 > 狀態：Proposed  
-> 目標範疇：`ast`、`knowledge-db`、`agents-workflow`、`server`、`file-space`（跨模組語法樹編譯管線、文檔與術語治理、語言伺服器及工作流骨幹解耦）  
+> 目標範疇：`ast`、`knowledge-db`、`agents-workflow`（依托 Core 2.0 內建 `execution.daemon` 與 `filesystem.space`，原 1.x `server` / `file-space` 已退役內化；建議拆分為獨立小計畫依優先序推進，避免單批捆綁膨脹）  
 > 前置解鎖條件：[Tier 3 - 排序 #5] 完成 Tier 1 (#1 唯讀檔案鎖、#2 發布管線) 與 Tier 2 (#4 跨層宣告式呼叫圖) 後，以 Umbrella 主從計畫分階段啟動（已整併吸收 doc_and_plan_archive_governance 與 skill_release_prefix_isolation）  
 > 模型：Gemini 4 Argon (Medium)  
 > 模板版本：v1.1  
@@ -18,7 +18,7 @@
   - **檢索廣度展開後缺乏精準術語字典閉環**：Agent 與開發者透過 `knowledge-db search` 展開廣度檢索時，頻繁遭遇專案領域專有名詞、核心縮寫或架構決策代號，卻缺乏如 `kdb means "<專有名詞>"` 之秒級精準定義與關聯查閱能力，被迫反覆發起廣域搜尋並消耗大量上下文。
   - **開發視角切換摩擦**：開發者在 IDE 中須頻繁於原始碼、`plans/` 計畫文件與 `docs/` 文檔間來回切換，缺乏統一的記憶體內即時編譯視圖與語言伺服器（Language Server）為未來 GUI Kit 提供結構化狀態與關聯投射。
 - **長期願景與目標定位**：
-  - 將無傾向（Unopinionated）之 **無損區段語法樹（`LosslessCST`）與五相位可插拔編譯管線（`5-Phase Compile Pipeline`）直接整併入 `module:ast`**：未安裝任何規則貢獻模組時管線為零開銷空轉（No-op）；當外部模組透過 `contributes/ast.json` 注入規則時，即成為跨代碼與文檔之統一 AST/CST 編譯與靜態檢核中心；若環境同時具備 `server` 與 `file-space`，則自動湧現為常駐增量 **Language Server**。
+  - 將無傾向（Unopinionated）之 **無損區段語法樹（`LosslessCST`）與五相位可插拔編譯管線（`5-Phase Compile Pipeline`）** 以純標準庫輕量核心落地（注意：Core 2.0 下 `ast` 屬 Tier 1 模組，短生命週期模板編譯應評估以獨立 Tier 0 輕量契約或 `agents-workflow` 內建純標準庫引擎承載，避免迫使日常技能物化強綁重型 Tier 1 `ast` `.venv`）；當環境啟用 Core 2.0 內建常駐 `execution.daemon` 與 `filesystem.space` 時，再按需擴充為增量 **Language Server**。
   - 將 **`docs/` 文檔規範與知識庫治理全權回歸 `module:knowledge-db`**：由 `knowledge-db` 向 `ast` 貢獻文檔編譯與程式碼符號綁定規則（動態連結原始碼區段與 Docstring），並內建結構化術語字庫與 `yscb kdb means "<專有名詞>"` 精準語意解析指令。
   - 將 **`module:agents-workflow` 純化為乾淨的工作流骨幹框架與 CLI 工具**：移除內部私有編譯器，改為向 `ast` 貢獻工作流語意規則並調用 `ast` 物化 SDK；同時將領域專屬之 `plan` 軌道與技能資產改由外部 `contributes` 注入（如純軟工程下沉至 `agents-workflow-coding`，未來可平行擴充 `agents-workflow-unity`、`agents-workflow-pixel-art` 等領域包）。
 - **範疇與邊界約束**：
@@ -56,11 +56,12 @@
 
 ## 3. 解鎖條件與演進構想 (Unlock Criteria & Evolution Stages)
 
+- **拆解優先建議（防範疇膨脹守門，2026-12-19 校正）**：本藍圖橫跨四項正交議題，日後推進時**強制分拆獨立微計畫**——優先可獨立低成本落地 ① `kdb means` 術語字典（`knowledge-db`）與 ② `skill_prefix` 動態前綴防撞（`agents-workflow`），無須等待重型 CST 編譯器或 Stage 4 LSP/GUI Kit。
 - **前置解鎖條件與觸發時機**：
-  - 需先完成當前底層基礎問題（含代碼庫深層審計修繕、知識庫引擎與檢索底座優化、以及宣告式唯讀檔案鎖 `core.file_lock` 等前置基礎建設）後再行啟動。
+  - 須待 Wave 2（`agents-workflow`）與 Wave 3（`ast` / `knowledge-db`）完成 Core 2.0 基礎遷移後，再按上述拆解順序分階段啟動。
 - **階段演進構想 (High-Level Stages)**：
-  1. **Stage 1（`module:ast` `LosslessCST` 與五相位可插拔編譯管線基座）**：於 `ast` 實作 100% 標準庫之 `LosslessCST`、`ArtifactGraph`、五大 `contributes` 擴充槽位與自我注入之核心通用指令集，並提供記憶體編譯與磁碟物化 SDK。
-  2. **Stage 2（`module:knowledge-db` 接管 `docs/` 規範、AST 符號動態連結與 `kdb means`）**：將 `documentation` 技能與文檔治理移交 `knowledge-db`，實作 `DESIGN_NOTES.md` 原始碼區段/Docstring 動態綁定校驗器與 `yscb kdb means "<專有名詞>"` 術語字典引擎。
-  3. **Stage 3（`module:agents-workflow` 編譯委派、`skill_prefix` 投影與 `#6` 領域解耦對接）**：將 `agents-workflow` 內部編譯器切換至 `ast` 編譯管線 SDK（內建 `skill_prefix` 命名空間防撞投影），並無縫銜接 `#6 (declarative_track_schema_and_domain_packs)` 將軟體工程專屬計畫資產下沉至 `agents-workflow-coding`。
-  4. **Stage 4（選配遠期擴充：`server` + `file-space` 常駐 Language Server 與 GUI Kit 投射）**：在前三階段靜態編譯與知識庫閉環穩定後，按需打通增量 Language Server 與 GUI Kit 雙向關聯投射（與前三階段解耦，不阻塞核心編譯管線交付）。
+  1. **Stage 1（高投報比獨立微功能：`kdb means` 與 `skill_prefix`）**：分別於 `knowledge-db` 與 `agents-workflow` 獨立落地術語查詢與前綴防撞，零外部依賴膨脹。
+  2. **Stage 2（`LosslessCST` 五相位編譯底座與文檔符號動態綁定）**：確認純標準庫 Tier 0 載體邊界後，實作無損切片編譯與 `DESIGN_NOTES.md` 原始碼符號綁定校驗。
+  3. **Stage 3（`agents-workflow` 與 `#6` 領域包對接）**：無縫銜接 `#6 (declarative_track_schema_and_domain_packs)` 將軟體工程專屬計畫資產下沉至 `agents-workflow-coding`。
+  4. **Stage 4（選配遠期擴充：Core 2.0 `execution.daemon` + `filesystem.space` 增量 Language Server 與 GUI Kit 投射）**：在前三階段穩定後按需獨立推進，不阻塞核心功能。
 

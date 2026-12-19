@@ -12,7 +12,8 @@ import shutil
 import subprocess
 import sys
 import threading
-from typing import Literal, Annotated, ClassVar, Optional, Sequence, TypeVar, cast, get_args, get_type_hints
+from types import MappingProxyType
+from typing import Literal, Annotated, ClassVar, Mapping, Optional, Sequence, TypeVar, cast, get_args, get_type_hints
 
 import core.execution.runtime as rt_mod
 import core.surface.sdk as sdk
@@ -36,8 +37,19 @@ from core.execution.runtime import (
     build_workspace_module_services_factory,
 )
 from core.foundation import SECRET_FIELD_METADATA_KEY, SchemaExporter
+from core.metadata.config import lookup_compiled_module_group_summaries
 from core.metadata.contributes import compile_extension_points
-from core.surface.cli import CliSubscriptionSpec, compile_tasks_index, extract_global_flags, resolve_cli_invocation
+from core.surface.cli import (
+    CallerMode,
+    CliSubscriptionSpec,
+    HelpRenderer,
+    ModuleTasksIndex,
+    TASKS_INDEX_SCHEMA_VERSION,
+    build_cli_command_tree,
+    compile_tasks_index,
+    extract_global_flags,
+    resolve_cli_invocation,
+)
 from core.surface.bootstrap import (
     WorkspaceKernelFactory,
     ClearDynamicSpaceInput,
@@ -2954,6 +2966,169 @@ def _verify_business_module_host_surface_reentry_guard(tmp_root: Path) -> None:
             caught_batch = True
         check(caught_batch, f"DeferredBackgroundSubscriberBatch failed to reject {bad_op_label}")
 
+
+def _verify_group_summaries_and_help_rendering() -> None:
+    check(isinstance(Module.group_summaries, MappingProxyType) and len(Module.group_summaries) == 0)
+    check(isinstance(TaskGroup.group_summaries, MappingProxyType) and len(TaskGroup.group_summaries) == 0)
+    check(TaskGroup.summary == "")
+
+    class _AutoPrefixGroup(TaskGroup[Module]):
+        summary: ClassVar[str] = "Auto single-prefix summary"
+
+        @task("alpha run", summary="Run alpha")
+        def alpha_run(self, ctx: TaskContext) -> None:
+            _ = (self, ctx)
+
+        @task("alpha stop", summary="Stop alpha")
+        def alpha_stop(self, ctx: TaskContext) -> None:
+            _ = (self, ctx)
+
+    class _ExplicitOverrideGroup(TaskGroup[Module]):
+        summary: ClassVar[str] = "Overridden by group_summaries"
+        group_summaries: ClassVar[Mapping[str, str]] = MappingProxyType(
+            {
+                "beta": "Group explicit beta",
+                "beta sub": "Group nested beta sub",
+                "gamma": "Group explicit gamma",
+            }
+        )
+
+        @task("beta run", summary="Run beta")
+        def beta_run(self, ctx: TaskContext) -> None:
+            _ = (self, ctx)
+
+        @task("beta sub check", summary="Check beta sub")
+        def beta_sub_check(self, ctx: TaskContext) -> None:
+            _ = (self, ctx)
+
+        @task("gamma go", summary="Go gamma")
+        def gamma_go(self, ctx: TaskContext) -> None:
+            _ = (self, ctx)
+
+    class _MultiPrefixSummaryGroup(TaskGroup[Module]):
+        summary: ClassVar[str] = "Ambiguous multi-prefix summary"
+
+        @task("delta one", summary="Delta one")
+        def delta_one(self, ctx: TaskContext) -> None:
+            _ = (self, ctx)
+
+        @task("epsilon two", summary="Epsilon two")
+        def epsilon_two(self, ctx: TaskContext) -> None:
+            _ = (self, ctx)
+
+    class _GroupSummaryDemoMod(Module):
+        id: ClassVar[str] = "gsdemo"
+        description: ClassVar[str] = "Group summary demo module"
+        groups: ClassVar[tuple[type[TaskGroup[Module]], ...]] = (
+            _AutoPrefixGroup,
+            _ExplicitOverrideGroup,
+            _MultiPrefixSummaryGroup,
+        )
+        group_summaries: ClassVar[Mapping[str, str]] = MappingProxyType(
+            {
+                "gamma": "Module override gamma",
+                "delta": "Module explicit delta",
+            }
+        )
+
+    expected_gs = {
+        "alpha": "Auto single-prefix summary",
+        "beta": "Group explicit beta",
+        "beta sub": "Group nested beta sub",
+        "gamma": "Module override gamma",
+        "delta": "Module explicit delta",
+    }
+    ymod = _GroupSummaryDemoMod().to_yscb_module()
+    compiled_gs = lookup_compiled_module_group_summaries(ymod)
+    check(isinstance(compiled_gs, MappingProxyType) and dict(compiled_gs) == expected_gs, f"Compiled group_summaries mismatch: {compiled_gs}")
+
+    idx = compile_tasks_index(_GroupSummaryDemoMod)
+    check(isinstance(idx.group_summaries, MappingProxyType) and dict(idx.group_summaries) == expected_gs, f"Index group_summaries mismatch: {idx.group_summaries}")
+    check("epsilon" not in idx.group_summaries, "Multi-prefix TaskGroup.summary must not auto-bind to ambiguous prefixes")
+
+    # Compile-time negative validation on invalid group_summaries and TaskGroup.summary
+    def _define_bad_group_summary() -> None:
+        class _BadGrpSum(TaskGroup[Module]):
+            summary = cast(str, 123)
+
+        _ = _BadGrpSum
+
+    def _define_bad_group_map() -> None:
+        class _BadGrpMap(TaskGroup[Module]):
+            group_summaries = cast(Mapping[str, str], ["alpha"])
+
+        _ = _BadGrpMap
+
+    def _define_bad_mod_map_val() -> None:
+        class _BadModMap(Module):
+            id = "badgsmod"
+            group_summaries = cast(Mapping[str, str], {"alpha": 42})
+
+        _ = _BadModMap
+
+    def _define_bad_mod_blank_key() -> None:
+        class _BadModBlank(Module):
+            id = "badgsblank"
+            group_summaries = MappingProxyType({"   ": "blank"})
+
+        _ = _BadModBlank
+
+    for bad_def in (_define_bad_group_summary, _define_bad_group_map, _define_bad_mod_map_val, _define_bad_mod_blank_key):
+        assert_raises_val_error(bad_def)
+
+    # ModuleTasksIndex JSON v2 round-trip, backward compatibility without key, and CONFIG_INVALID rejection
+    idx_doc = idx.to_json_dict()
+    check(idx_doc["schema_version"] == TASKS_INDEX_SCHEMA_VERSION == 2)
+    check(idx_doc.get("group_summaries") == expected_gs, f"Serialized group_summaries mismatch: {idx_doc.get('group_summaries')}")
+    rt_idx = ModuleTasksIndex.from_json_dict(idx_doc)
+    check(isinstance(rt_idx.group_summaries, MappingProxyType) and dict(rt_idx.group_summaries) == expected_gs)
+
+    legacy_doc = dict(idx_doc)
+    legacy_doc.pop("group_summaries", None)
+    legacy_idx = ModuleTasksIndex.from_json_dict(legacy_doc)
+    check(isinstance(legacy_idx.group_summaries, MappingProxyType) and len(legacy_idx.group_summaries) == 0)
+    check("group_summaries" not in legacy_idx.to_json_dict(), "Empty group_summaries should be omitted from serialized JSON")
+
+    none_gs_doc = dict(idx_doc)
+    none_gs_doc["group_summaries"] = None
+    none_gs_idx = ModuleTasksIndex.from_json_dict(none_gs_doc)
+    check(len(none_gs_idx.group_summaries) == 0)
+
+    for bad_gs_payload in (
+        ["not", "a", "dict"],
+        "not_a_dict",
+        123,
+        {"alpha": 99},
+        {"": "empty_key"},
+        {"   ": "blank_key"},
+        {"bad\x00key": "ctrl_key"},
+    ):
+        bad_doc = dict(idx_doc)
+        bad_doc["group_summaries"] = bad_gs_payload
+        expect_yscb_code(lambda d=bad_doc: ModuleTasksIndex.from_json_dict(d), ErrorCode.CONFIG_INVALID)
+
+    # build_cli_command_tree + HelpRenderer render real group summaries instead of placeholder text
+    tree = build_cli_command_tree((*WorkspaceKernelFactory.builtin_cli_indices(), rt_idx))
+    root_human = HelpRenderer(CallerMode.HUMAN_TTY).render_node(tree)
+    root_agent = HelpRenderer(CallerMode.AGENT).render_node(tree)
+    check("Command group '" not in root_human and "Command group '" not in root_agent, "Root help must not emit Command group placeholders")
+    check("CORE COMMANDS:" in root_human and "MODULE COMMANDS:" in root_human, f"Root human help missing CORE/MODULE sections: {root_human}")
+    check(" : " in root_agent and ("=" * 80) not in root_agent, f"Root agent help must remain compact without banner: {root_agent}")
+
+    mod_node = tree.children["gsdemo"]
+    mod_human = HelpRenderer(CallerMode.HUMAN_TTY).render_node(mod_node)
+    mod_agent = HelpRenderer(CallerMode.AGENT).render_node(mod_node)
+    for rendered_mod in (mod_human, mod_agent):
+        for expected_txt in ("Auto single-prefix summary", "Group explicit beta", "Module override gamma", "Module explicit delta"):
+            check(expected_txt in rendered_mod, f"Missing group summary {expected_txt!r} in rendered module help: {rendered_mod}")
+        for seg in ("alpha", "beta", "gamma", "delta"):
+            check(f"Command group '{seg}'" not in rendered_mod, f"Placeholder leaked for summarized group {seg!r}: {rendered_mod}")
+        check("Command group 'epsilon'" in rendered_mod, "Unsummarized group should still fall back cleanly")
+
+    beta_human = HelpRenderer(CallerMode.HUMAN_TTY).render_node(mod_node.children["beta"])
+    check("Group nested beta sub" in beta_human and "Command group 'sub'" not in beta_human, f"Nested group summary missing: {beta_human}")
+
+
 from dev.testing import LogicalTestFixture
 
 
@@ -3001,3 +3176,6 @@ class TestSurfaceSdk(LogicalTestFixture):
 
     def test_business_module_host_surface_reentry_guard(self) -> None:
         _verify_business_module_host_surface_reentry_guard(self.temp_dir)
+
+    def test_group_summaries_and_help_rendering(self) -> None:
+        _verify_group_summaries_and_help_rendering()

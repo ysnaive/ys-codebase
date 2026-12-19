@@ -1139,8 +1139,8 @@ def _compute_sdk_disk_tokens(
             _feed_stat_token(mods_h.update, f"vm:{ve.name}", vp / ".yscb_env_meta.json")
             _feed_stat_token(mods_h.update, f"vc:{ve.name}", vp / "pyvenv.cfg")
     _feed_json_tree_token(cfg_h.update, "cfg", ws_p / "config")
-    _feed_json_tree_token(cfg_h.update, "lcfg", ws_p / ".config.local")
-    sp_base = ws_p / ".storage.local" / "core" / "space"
+    _feed_json_tree_token(cfg_h.update, "lcfg", ws_p / "config.local")
+    sp_base = ws_p / "storage.local" / "core" / "space"
     if not _is_symlink_or_reparse_path(sp_base):
         for db_name in ("state.db", "state.db-wal", "state.db-shm"):
             _feed_stat_token(cfg_h.update, f"sp:{db_name}", sp_base / db_name)

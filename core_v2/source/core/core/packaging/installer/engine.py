@@ -86,7 +86,7 @@ _MAX_RECONCILE_ROUNDS: Final[int] = 32
 _ENGINE_LOCK_TIMEOUT_SEC: Final[float] = 120.0
 _TX_GUARD_AREAS: Final[tuple[tuple[str, str], ...]] = (
     ("config", "config"),
-    ("config_local", ".config.local"),
+    ("config_local", "config.local"),
     ("storage", "storage"),
 )
 
@@ -468,7 +468,7 @@ def _capture_tx_workspace_guard(
     ensure_private_dir(guard_dir)
 
     active_areas: tuple[tuple[str, str], ...] = (
-        (("config_local", ".config.local"),) if local_only else _TX_GUARD_AREAS
+        (("config_local", "config.local"),) if local_only else _TX_GUARD_AREAS
     )
     try:
         host_cfg_hp = resolve_contained_subpath(host_dir, "yscb.config.json")
@@ -741,7 +741,7 @@ def _restore_tx_workspace_guard(
 
     for st_mod_id, st_existed in guard.storage_local_backups.items():
         try:
-            live_mod_hp = resolve_contained_subpath(yscb_root, ".storage.local", st_mod_id.value)
+            live_mod_hp = resolve_contained_subpath(yscb_root, "storage.local", st_mod_id.value)
             bak_mod_hp = (
                 resolve_contained_subpath(guard.guard_dir, "storage_local", st_mod_id.value)
                 if st_existed
@@ -791,12 +791,12 @@ def _capture_module_storage_local_backup(
     module_id: ModuleId,
 ) -> bool:
     """入id->0o600備份儲存->回bool"""
-    live_mod_hp = resolve_contained_subpath(yscb_root, ".storage.local", module_id.value)
+    live_mod_hp = resolve_contained_subpath(yscb_root, "storage.local", module_id.value)
     raw_live = str(live_mod_hp)
     if not os.path.lexists(raw_live):
         return False
     if is_symlink_or_reparse(raw_live) or has_symlink_raw_path(raw_live):
-        raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlinked .storage.local directory: '{live_mod_hp}'")
+        raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlinked storage.local directory: '{live_mod_hp}'")
     if not os.path.isdir(raw_live):
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Expected directory at '{live_mod_hp}'")
     bak_mod_hp = resolve_contained_subpath(guard_dir, "storage_local", module_id.value)
@@ -1006,7 +1006,7 @@ class OfflinePackageEngine:
                             first_err = base_exc
                     for mod_id, existed in storage_snaps.items():
                         try:
-                            live_mod_hp = resolve_contained_subpath(self._yscb_root, ".storage.local", mod_id.value)
+                            live_mod_hp = resolve_contained_subpath(self._yscb_root, "storage.local", mod_id.value)
                             bak_mod_hp = (
                                 resolve_contained_subpath(guard.guard_dir, "storage_local", mod_id.value)
                                 if existed

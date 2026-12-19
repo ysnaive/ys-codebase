@@ -503,16 +503,16 @@ def _verify_metadata_config_and_snapshot_vault(suite_root: Path) -> None:
     )
     check(store.load_typed(mod_kdb, _SampleModuleConfigDto).workers == 4, "Failed schema check must not mutate disk")
     if not IS_WINDOWS:
-        local_cfg_file = yscb_root.path / ".config.local" / "kdb" / "config.local.json"
+        local_cfg_file = yscb_root.path / "config.local" / "kdb" / "config.local.json"
         check(
             stat.S_IMODE(local_cfg_file.stat().st_mode) == 0o600
             and stat.S_IMODE(local_cfg_file.parent.stat().st_mode) == 0o700
-            and stat.S_IMODE((yscb_root.path / ".config.local").stat().st_mode) == 0o700,
-            "config.local.json and .config.local/ directories must enforce 0o600/0o700 permissions",
+            and stat.S_IMODE((yscb_root.path / "config.local").stat().st_mode) == 0o700,
+            "config.local.json and config.local/ directories must enforce 0o600/0o700 permissions",
         )
     check(store.unset_value(mod_kdb, "cache.evict_policy", local=True) is True)
     if not IS_WINDOWS:
-        local_cfg_file = yscb_root.path / ".config.local" / "kdb" / "config.local.json"
+        local_cfg_file = yscb_root.path / "config.local" / "kdb" / "config.local.json"
         check(
             stat.S_IMODE(local_cfg_file.stat().st_mode) == 0o600,
             "unset_value(..., local=True) must preserve 0o600 permissions",
@@ -647,8 +647,8 @@ def _verify_metadata_config_and_snapshot_vault(suite_root: Path) -> None:
     (bad_staging_cfg.path / "raw_without_tmpl.json").write_text("{}\n", encoding="utf-8")
     expect_yscb_code(lambda: store.deploy_configurable(mod_kdb, bad_staging_cfg), ErrorCode.CONFIG_INVALID)
 
-    local_db_sentinel = yscb_root.path / ".storage.local" / "kdb" / "index.db"
-    local_cfg_sentinel = yscb_root.path / ".config.local" / "kdb" / "config.local.json"
+    local_db_sentinel = yscb_root.path / "storage.local" / "kdb" / "index.db"
+    local_cfg_sentinel = yscb_root.path / "config.local" / "kdb" / "config.local.json"
     cache_sentinel = yscb_root.path / ".cache" / "kdb" / "ephemeral.bin"
     tracked_storage_file = yscb_root.path / "storage" / "kdb" / "glossary.json"
     local_db_sentinel.parent.mkdir(parents=True, exist_ok=True)
@@ -668,7 +668,7 @@ def _verify_metadata_config_and_snapshot_vault(suite_root: Path) -> None:
     check(isinstance(snap_one, SnapshotMeta) and not snap_one.reused)
     check(
         not (yscb_root.path / ".snapshots" / snap_one.snapshot_id / "config_local").exists(),
-        "SnapshotVault must NEVER back up .config.local/ secrets into .snapshots/",
+        "SnapshotVault must NEVER back up config.local/ secrets into .snapshots/",
     )
     snap_zero_diff = vault.create_snapshot("repeat_noop")
     check(snap_zero_diff.reused and snap_zero_diff.snapshot_id == snap_one.snapshot_id, "Zero-diff must short-circuit")
@@ -743,12 +743,12 @@ def _verify_metadata_config_and_snapshot_vault(suite_root: Path) -> None:
         and cache_sentinel.read_bytes() == b"cache_v2_must_survive_restore"
         and json.loads(local_cfg_sentinel.read_text(encoding="utf-8")).get("cache", {}).get("evict_policy")
         == "local_v2_must_survive",
-        "SnapshotVault MUST NEVER back up or overwrite .config.local/, .storage.local/, or .cache/",
+        "SnapshotVault MUST NEVER back up or overwrite config.local/, storage.local/, or .cache/",
     )
 
     mod_sym_test = ModuleId("symcfg")
     check(store.get_module_dict(mod_sym_test) == {}, "Initial absent config must return empty dict")
-    sym_local_dir = yscb_root.path / ".config.local" / "symcfg"
+    sym_local_dir = yscb_root.path / "config.local" / "symcfg"
     sym_local_dir.mkdir(parents=True, exist_ok=True)
     secret_outside = cfg_ws / "outside_secret.json"
     secret_outside.write_text('{"leaked": true}\n', encoding="utf-8")
@@ -1808,7 +1808,7 @@ ws_dir = Path(sys.argv[1])
 host_dir = HostPath(ws_dir)
 yscb_root = HostPath(ws_dir / ".yscb")
 real_replace = os.replace
-locked_names = {"config", ".config.local", "storage"}
+locked_names = {"config", "config.local", "storage"}
 
 
 def locked_dir_replace(src, dst, *args, **kwargs):
@@ -2565,7 +2565,7 @@ def _verify_packaging_installer_engine_and_update_checker(suite_root: Path) -> N
             f"Pruned restore failed to substitute highest active same-triplet version 2.0.0.2: {restore_rep}",
         )
 
-        for space_sub in ("config", ".config.local", "storage", ".storage.local", ".cache"):
+        for space_sub in ("config", "config.local", "storage", "storage.local", ".cache"):
             p_sp = yscb_root.path / space_sub / "gamma"
             p_sp.mkdir(parents=True, exist_ok=True)
             (p_sp / "data.txt").write_text("x", encoding="utf-8")
@@ -2574,10 +2574,10 @@ def _verify_packaging_installer_engine_and_update_checker(suite_root: Path) -> N
         check(
             not (yscb_root.path / ".modules" / "gamma").exists()
             and not (yscb_root.path / ".cache" / "gamma").exists()
-            and not (yscb_root.path / ".storage.local" / "gamma").exists()
+            and not (yscb_root.path / "storage.local" / "gamma").exists()
             and (yscb_root.path / "config" / "gamma").is_dir()
             and (yscb_root.path / "storage" / "gamma").is_dir(),
-            "PurgeLevel.CLEAN must remove .cache and .storage.local while keeping config and storage",
+            "PurgeLevel.CLEAN must remove .cache and storage.local while keeping config and storage",
         )
 
         _ = engine.install((PackageRequest(module_id=ModuleId("gamma"), version_spec="==2.0.0.2"),), offline=True)
@@ -2585,7 +2585,7 @@ def _verify_packaging_installer_engine_and_update_checker(suite_root: Path) -> N
         check(
             all(
                 not (yscb_root.path / sub / "gamma").exists()
-                for sub in (".modules", "config", ".config.local", "storage", ".storage.local", ".cache")
+                for sub in (".modules", "config", "config.local", "storage", "storage.local", ".cache")
             ),
             "PurgeLevel.PURGE must clean all five module data spaces plus .modules",
         )
@@ -2752,7 +2752,7 @@ def _verify_boundary_hardening_and_tx_recovery(suite_root: Path) -> None:
     outside_dir = guard_ws / "outside_dir"
     outside_dir.mkdir(parents=True, exist_ok=True)
     (outside_dir / "contribute.local.json").write_text("{}", encoding="utf-8")
-    sym_local_cfg = ctb_root.path / ".config.local"
+    sym_local_cfg = ctb_root.path / "config.local"
     sym_created = True
     try:
         os.symlink(outside_dir, sym_local_cfg, target_is_directory=True)
@@ -2764,7 +2764,7 @@ def _verify_boundary_hardening_and_tx_recovery(suite_root: Path) -> None:
             all_iss = [iss for rep in reports for iss in rep.issues]
             check(
                 all("contribute.local.json" not in iss.source_label for iss in all_iss),
-                f"Symlink .config.local must not be traversed to external contribute.local.json: {all_iss}",
+                f"Symlink config.local must not be traversed to external contribute.local.json: {all_iss}",
             )
         finally:
             unlink_dir_symlink(sym_local_cfg)
@@ -3867,13 +3867,13 @@ def _verify_migration_rollback_storage_local(base_root: Path) -> None:
         vfs=vfs,
     )
 
-    exist_dir = yscb_root.path / ".storage.local" / "mod_exist"
+    exist_dir = yscb_root.path / "storage.local" / "mod_exist"
     (exist_dir / "nested").mkdir(parents=True, exist_ok=True)
     (exist_dir / "state.db").write_bytes(b"DB_V1_BYTES")
     (exist_dir / "state.db-wal").write_bytes(b"WAL_V1_BYTES")
     (exist_dir / "state.db-shm").write_bytes(b"SHM_V1_BYTES")
     (exist_dir / "nested" / "keep.bin").write_bytes(b"NESTED_V1")
-    fresh_dir = yscb_root.path / ".storage.local" / "mod_fresh"
+    fresh_dir = yscb_root.path / "storage.local" / "mod_fresh"
     check(not fresh_dir.exists())
 
     with eng.migration_rollback_scope() as rb_handle:
@@ -3893,10 +3893,10 @@ def _verify_migration_rollback_storage_local(base_root: Path) -> None:
     check((exist_dir / "state.db-shm").read_bytes() == b"SHM_V1_BYTES")
     check((exist_dir / "nested" / "keep.bin").read_bytes() == b"NESTED_V1")
     check(not (exist_dir / "extra_v2.db").exists())
-    check(not fresh_dir.exists(), "Newly created .storage.local/<mod>/ must be removed on migration rollback")
+    check(not fresh_dir.exists(), "Newly created storage.local/<mod>/ must be removed on migration rollback")
     if not IS_WINDOWS:
-        loc_f = yscb_root.path / ".config.local" / "mod_exist" / "config.local.json"
-        check(stat.S_IMODE(loc_f.stat().st_mode) == 0o600, "Restored .config.local must retain 0o600 mode")
+        loc_f = yscb_root.path / "config.local" / "mod_exist" / "config.local.json"
+        check(stat.S_IMODE(loc_f.stat().st_mode) == 0o600, "Restored config.local must retain 0o600 mode")
     temp_dir = yscb_root.path / ".temp"
     check(not temp_dir.exists() or not list(temp_dir.iterdir()), "migration_rollback_scope must clean .temp/ guard on exit")
 
@@ -4154,7 +4154,7 @@ else:
         )
         (live_mod / "sub" / "dangling_link").unlink()
 
-    loc_cfg_f = ws_p / ".config.local" / "keepme" / "config.local.json"
+    loc_cfg_f = ws_p / "config.local" / "keepme" / "config.local.json"
     loc_cfg_f.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(HostPath(loc_cfg_f), {"token": "BEFORE_TX"})
     if not IS_WINDOWS:
@@ -4175,7 +4175,7 @@ else:
     check(json.loads(loc_cfg_f.read_text(encoding="utf-8")).get("token") == "BEFORE_TX")
     if not IS_WINDOWS:
         ws_mode = stat.S_IMODE(ws_p.stat().st_mode)
-        check(ws_mode == 0o755, f"Restoring .config.local must never tighten colocated yscb_root to 0o700, got {oct(ws_mode)}")
+        check(ws_mode == 0o755, f"Restoring config.local must never tighten colocated yscb_root to 0o700, got {oct(ws_mode)}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -4199,13 +4199,13 @@ def _verify_remove_rollback_uri_override_and_vo_schema(suite_root: Path) -> None
 
     # 1. Mixed flat/nested local > project precedence (both directions)
     (yscb_p / "config" / "core").mkdir(parents=True, exist_ok=True)
-    (yscb_p / ".config.local" / "core").mkdir(parents=True, exist_ok=True)
+    (yscb_p / "config.local" / "core").mkdir(parents=True, exist_ok=True)
     atomic_write_json(
         HostPath(yscb_p / "config" / "core" / "config.project.json"),
         {"security": {"ci_approve_gated": True, "agent_env_prefixes": ["PROJ_"]}},
     )
     atomic_write_json(
-        HostPath(yscb_p / ".config.local" / "core" / "config.local.json"),
+        HostPath(yscb_p / "config.local" / "core" / "config.local.json"),
         {"security.ci_approve_gated": False, "security.agent_env_prefixes": ["LOCAL_"]},
         file_mode=0o600,
     )
@@ -4275,7 +4275,7 @@ def _verify_remove_rollback_uri_override_and_vo_schema(suite_root: Path) -> None
         and schemes["s_desc"].description == "custom_desc",
         f"Broken s_desc partial override: {schemes}",
     )
-    # 4. DependencySolver 3-part SemVer4 skips yanked=True + remove(CLEAN) rollback restores .storage.local + ignore_sha256 reload
+    # 4. DependencySolver 3-part SemVer4 skips yanked=True + remove(CLEAN) rollback restores storage.local + ignore_sha256 reload
     prov_dir = ws_base / "local_prov"
     for mid_s, ver_s, is_yanked in (("core", "2.0.0.0", False), ("ymod", "1.2.3.1", False), ("ymod", "1.2.3.2", True)):
         mdir = prov_dir / mid_s
@@ -4318,8 +4318,8 @@ def _verify_remove_rollback_uri_override_and_vo_schema(suite_root: Path) -> None
     _ = eng.install((PackageRequest(ModuleId("ymod"), "==1.2.3.2"),), force=True, ignore_sha256=True)
     _ = eng.reload_from_mirror(offline=True)
 
-    # Verify remove(CLEAN) rollback restores .storage.local/ymod when host config write fails
-    st_loc_file = eng_yscb / ".storage.local" / "ymod" / "state.txt"
+    # Verify remove(CLEAN) rollback restores storage.local/ymod when host config write fails
+    st_loc_file = eng_yscb / "storage.local" / "ymod" / "state.txt"
     st_loc_file.parent.mkdir(parents=True, exist_ok=True)
     st_loc_file.write_text("precious_local_state", encoding="utf-8")
     if not IS_WINDOWS and os.geteuid() != 0:
@@ -4333,7 +4333,7 @@ def _verify_remove_rollback_uri_override_and_vo_schema(suite_root: Path) -> None
             os.chmod(eng_host, 0o755)
         check(
             st_loc_file.is_file() and st_loc_file.read_text(encoding="utf-8") == "precious_local_state",
-            "Failed remove(CLEAN) transaction must restore .storage.local/ymod!",
+            "Failed remove(CLEAN) transaction must restore storage.local/ymod!",
         )
 
 
@@ -4776,8 +4776,8 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
     (dot_host.path / "config" / "core").mkdir(parents=True, exist_ok=True)
     (dot_host.path / "config" / "core" / "config.project.json").write_text('{"project_root": "./proj_sub"}', encoding="utf-8")
     (dot_host.path / "proj_sub").mkdir(parents=True, exist_ok=True)
-    (dot_host.path / ".config.local" / "alpha").mkdir(parents=True, exist_ok=True)
-    (dot_host.path / ".config.local" / "alpha" / "config.local.json").write_text(
+    (dot_host.path / "config.local" / "alpha").mkdir(parents=True, exist_ok=True)
+    (dot_host.path / "config.local" / "alpha" / "config.local.json").write_text(
         json.dumps({"paths.assets": str(dot_ext)}),
         encoding="utf-8",
     )
@@ -4948,7 +4948,7 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
     )
     check(not rep_ext_blocked.ok, "External donor_label outside workspace must not resolve arbitrary host paths")
 
-    # Verify standalone config.project.json schema enforcement even when .config.local supplies required keys
+    # Verify standalone config.project.json schema enforcement even when config.local supplies required keys
     req_ws = off_ws.path.parent / "standalone_proj_cfg_ws"
     (req_ws / ".yscb" / ".modules" / "reqmod").mkdir(parents=True, exist_ok=True)
     (req_ws / "yscb.config.json").write_text(json.dumps({"yscb_root": ".yscb", "installed_modules": {}}), encoding="utf-8")
@@ -6379,7 +6379,7 @@ def _verify_snapshot_sole_prev_copy_and_tx_local_fallback(base_root: Path) -> No
     orig_mod_local: dict[str, object] = {"api_token": "orig_mod_local"}
     host_cfg_f = tx_host / "yscb.config.json"
     host_local_f = tx_host / "yscb.config.local.json"
-    mod_local_f = tx_yscb / ".config.local" / "txmod" / "config.local.json"
+    mod_local_f = tx_yscb / "config.local" / "txmod" / "config.local.json"
     atomic_write_json(HostPath(host_cfg_f), orig_host_cfg)
     atomic_write_json(HostPath(host_local_f), orig_host_local)
     atomic_write_json(HostPath(mod_local_f), orig_mod_local)

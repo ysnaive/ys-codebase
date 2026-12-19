@@ -13,6 +13,7 @@ from enum import Enum
 import inspect
 import threading
 import types
+from types import MappingProxyType
 from typing import (
     Annotated,
     Callable,
@@ -1056,9 +1057,28 @@ def _assert_frozen_slots_dataclass_tree(tp: object, label: str, visited: set[obj
             _assert_frozen_slots_dataclass_tree(fld_tp, f"{label}.{fld.name}", visited)
 
 
+def _validate_group_summaries(raw: object, label: str) -> dict[str, str]:
+    """入raw/lbl->驗Mapping[非空str,str]->回dict|拋錯"""
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{label} must be a Mapping[str, str], got {type(raw).__name__}")
+    out: dict[str, str] = {}
+    for raw_k, raw_v in raw.items():
+        clean_raw_k = require_pure_str(raw_k, f"{label} key", non_empty=True)
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean_raw_k):
+            raise ValueError(f"{label} key cannot contain control characters: {clean_raw_k!r}")
+        segs = tuple(clean_raw_k.split())
+        if not segs:
+            raise ValueError(f"{label} key cannot be blank whitespace")
+        clean_k = " ".join(segs)
+        clean_v = require_pure_str(raw_v, f"{label}[{clean_k!r}]")
+        out[clean_k] = clean_v
+    return out
+
+
 def _validate_module_config_and_ext_points(mod_cls: type[Module], mod_id: Optional[ModuleId]) -> None:
     """入cls/id->驗別名/組態/擴充點->無|拋錯"""
     require_pure_str(mod_cls.description, f"{mod_cls.__name__}.description")
+    _ = _validate_group_summaries(mod_cls.group_summaries, f"{mod_cls.__name__}.group_summaries")
     if not isinstance(raw_aliases := mod_cls.aliases, tuple):
         raise ValueError(f"{mod_cls.__name__}.aliases must be tuple[str, ...]")
     seen_al: set[str] = set()
@@ -1097,6 +1117,9 @@ def _compile_declarative_class(
 ) -> None:
     """入cls/kind/項->驗唯一性註冊->無|拋錯"""
     if kind == "task_group":
+        grp_cls = cast(type[TaskGroup[Module]], cls_obj)
+        require_pure_str(grp_cls.summary, f"{grp_cls.__name__}.summary")
+        _ = _validate_group_summaries(grp_cls.group_summaries, f"{grp_cls.__name__}.group_summaries")
         if any(e.decorated.is_migrate for e in entries):
             raise ValueError(f"@on_migrate must be declared directly on Module, not TaskGroup {cls_obj.__name__}")
         if not is_abstract:
@@ -1165,6 +1188,9 @@ class _DeclarativeMeta(ABCMeta):
 class TaskGroup(Generic[TModule_co], metaclass=_DeclarativeMeta):
     """任務群組基類;弱參照綁父Module"""
 
+    summary: ClassVar[str] = ""
+    group_summaries: ClassVar[Mapping[str, str]] = MappingProxyType({})
+
     @property
     def parent_module(self) -> Optional[TModule_co]:
         """入()->回父模組|None"""
@@ -1199,6 +1225,7 @@ class Module(metaclass=_DeclarativeMeta):
     aliases: ClassVar[tuple[str, ...]] = ()
     description: ClassVar[str] = ""
     groups: ClassVar[tuple[type[TaskGroup[Module]], ...]] = ()
+    group_summaries: ClassVar[Mapping[str, str]] = MappingProxyType({})
     config_type: ClassVar[Optional[type[object]]] = None
     extension_points: ClassVar[tuple[ExtensionPointSpec[object], ...]] = ()
 
@@ -1233,12 +1260,35 @@ class Module(metaclass=_DeclarativeMeta):
                     root_default_ids.add(t_meta.task_id)
                 bound_list.append(_SdkBoundTask(t_meta, types.MethodType(e.decorated.fn, owner), e.parsed_sig))
         bound = tuple(bound_list)
+        auto_gs: dict[str, str] = {}
+        explicit_grp_gs: dict[str, str] = {}
+        for grp_cls in meta.groups:
+            grp_entries = registry.require_entries(grp_cls)
+            explicit_grp_gs.update(
+                _validate_group_summaries(grp_cls.group_summaries, f"{grp_cls.__name__}.group_summaries")
+            )
+            grp_sum = require_pure_str(grp_cls.summary, f"{grp_cls.__name__}.summary").strip()
+            if grp_sum:
+                cli_paths = [
+                    e.decorated.task_spec.cli
+                    for e in grp_entries
+                    if e.decorated.task_spec is not None and e.decorated.task_spec.cli is not None
+                ]
+                if cli_paths and all(len(cp) > 0 for cp in cli_paths):
+                    first_segs = {cp[0] for cp in cli_paths}
+                    if len(first_segs) == 1:
+                        prefix = cli_paths[0][0]
+                        if prefix not in explicit_grp_gs and prefix not in auto_gs:
+                            auto_gs[prefix] = grp_sum
+        mod_gs = _validate_group_summaries(cls_obj.group_summaries, f"{cls_obj.__name__}.group_summaries")
+        merged_gs: dict[str, str] = {**auto_gs, **explicit_grp_gs, **mod_gs}
         ymod = _SdkYscbModule(meta.module_id, bound, module_obj=self, group_objs=group_objs)
         register_compiled_module_surface_meta(
             ymod,
             aliases=tuple(cls_obj.aliases),
             description=require_pure_str(cls_obj.description, f"{cls_obj.__name__}.description"),
             root_default_tasks=frozenset(root_default_ids),
+            group_summaries=MappingProxyType(merged_gs),
         )
         register_compiled_module_contracts(
             ymod,

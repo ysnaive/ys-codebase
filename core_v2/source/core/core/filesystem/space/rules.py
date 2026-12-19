@@ -943,9 +943,9 @@ _SPC_YSCB_PROTECTED_SUBTREES: tuple[str, ...] = (
     ".temp",
     ".venv",
     "config/core",
-    ".config.local/core",
+    "config.local/core",
     "storage/core",
-    ".storage.local/core",
+    "storage.local/core",
     ".cache/core",
     ".cache/locks",
     ".cache/daemon",
@@ -972,7 +972,7 @@ def _spc_is_foreign_yscb_subtree(
         return True
     area = parts[0].lower()
     sub_owner = parts[1] if len(parts) >= 2 else ""
-    if area in (".config.local", ".storage.local"):
+    if area in ("config.local", "storage.local"):
         if owner in ("", "project") or not sub_owner or sub_owner != owner:
             return True
     elif area == ".cache":

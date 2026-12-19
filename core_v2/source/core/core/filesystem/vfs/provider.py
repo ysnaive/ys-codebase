@@ -313,7 +313,12 @@ def _tighten_private_moved_target(dst_hp: HostPath) -> None:
                 is_file = False if is_dir else ent.is_file(follow_symlinks=False)
                 if not is_dir and not is_file:
                     continue
-                child_hp = HostPath(ent.path)
+                try:
+                    child_hp = HostPath(ent.path)
+                except ValueError:
+                    if not IS_WINDOWS:
+                        os.chmod(ent.path, 0o700 if is_dir else 0o600)
+                    continue
                 if is_dir:
                     ensure_private_dir(child_hp)
                 else:

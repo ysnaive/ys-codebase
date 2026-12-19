@@ -6,37 +6,19 @@
 
 from __future__ import annotations
 
-import ast
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
-import hashlib
-from http.client import HTTPException
 import io
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
-import subprocess
 import sys
 import time
 from typing import IO, Callable, Final, Iterator, Mapping, NoReturn, Optional, Sequence
-from urllib.error import HTTPError, URLError
-from urllib.parse import unquote, urljoin, urlparse
-import urllib.request
-import uuid
-import zipfile
-import zlib
-
-if os.name == "nt":
-    import ctypes
-    from ctypes import wintypes
-    import msvcrt
-else:
-    import fcntl
 
 DEFAULT_PROVIDER_URL = "https://raw.githubusercontent.com/ysnaive/ys-codebase/releases"
 DEFAULT_SELF_UPDATE_URL = "https://raw.githubusercontent.com/ysnaive/ys-codebase/releases/yscb.py"
@@ -80,7 +62,7 @@ _WIN_RESERVED_STEMS = frozenset({
 _GLOBAL_LAUNCHER_FLAGS = frozenset({"-h", "--help", "--json", "--cold", "--profile", "--profile-mem"})
 _BOOT_INT64_MAX = (1 << 63) - 1
 _BOOT_MODULE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,62}$")
-_BOOT_RESERVED_NON_MODULE_IDS = frozenset({"locks", "wheels", "daemon", "project", "logs"})
+_BOOT_RESERVED_NON_MODULE_IDS = frozenset({"locks", "wheels", "daemon", "project", "logs", "config.local", "storage.local"})
 _BOOT_SEMVER4_RE = re.compile(
     r"^(?:v|V)?(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
     r"(?:\.(?P<rev>0|[1-9]\d*|build))?"
@@ -94,6 +76,18 @@ class _BootstrapPayloadFormatError(ValueError):
 
 class _BootstrapNonFallbackError(RuntimeError):
     """不可回退異常基底；雜湊不符或撤回禁降級鏡像。"""
+
+
+class _BootstrapBadArchiveError(_BootstrapNonFallbackError):
+    """封裝歸檔損毀異常；取代頂層zipfile.BadZipFile供延遲匯入捕捉。"""
+
+
+class _BootstrapTransportError(OSError):
+    """網路傳輸異常；取代頂層urllib/http.client例外並攜帶HTTP狀態碼。"""
+
+    def __init__(self, message: str, *, http_status: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.http_status = http_status
 
 
 class _BootstrapSecurityError(_BootstrapNonFallbackError):
@@ -456,7 +450,7 @@ def _read_boot_security_state(
     loc_pfxs: Optional[tuple[str, ...]] = None
     for is_local, rel_parts in (
         (False, ("config", "core", "config.project.json")),
-        (True, (".config.local", "core", "config.local.json")),
+        (True, ("config.local", "core", "config.local.json")),
     ):
         p_cfg = eff_root.joinpath(*rel_parts)
         try:
@@ -564,9 +558,13 @@ def _bootstrap_exclusive_lock(yscb_root: Path, timeout_sec: float = 30.0) -> Ite
             while True:
                 try:
                     if os.name == "nt":
+                        import msvcrt
+
                         os.lseek(fd, 0, os.SEEK_SET)
                         msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     else:
+                        import fcntl
+
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     acquired[-1] = (fd, True)
                     break
@@ -581,9 +579,13 @@ def _bootstrap_exclusive_lock(yscb_root: Path, timeout_sec: float = 30.0) -> Ite
                 if is_locked:
                     try:
                         if os.name == "nt":
+                            import msvcrt
+
                             os.lseek(fd, 0, os.SEEK_SET)
                             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
                         else:
+                            import fcntl
+
                             fcntl.flock(fd, fcntl.LOCK_UN)
                     except OSError:
                         pass
@@ -652,6 +654,8 @@ def _rmtree_safe(target: Path, *, ignore_errors: bool = False) -> None:
         if not ignore_errors:
             raise PermissionError(f"Unable to remove locked or protected path: {fpath}")
 
+    import shutil
+
     shutil.rmtree(target, onerror=_on_rm_error)
 
 
@@ -663,6 +667,8 @@ def _atomic_write_bytes(
     explicit_mode: Optional[int] = None,
 ) -> None:
     """入dest,data->寫暫存fsync並原子替換->回None或拋錯"""
+    import uuid
+
     _assert_safe_local_path(dest, allow_missing_leaf=True)
     dest.parent.mkdir(parents=True, exist_ok=True)
     orig_mode: Optional[int] = None
@@ -716,6 +722,8 @@ def _read_json_file(path: Path) -> Optional[dict[str, object]]:
 
 def _validate_http_url(url: str) -> None:
     """入URL->驗http/https協定、合法主機與無控制字元->回None或拋錯"""
+    from urllib.parse import urlparse
+
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
         raise _BootstrapSecurityError(f"Control characters forbidden in URL: {url!r}")
     parsed = urlparse(url)
@@ -727,35 +735,41 @@ def _validate_http_url(url: str) -> None:
         raise _BootstrapSecurityError(f"Plaintext HTTP is only allowed for loopback hosts (use HTTPS): {url!r}")
 
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """限制重導向次數與http/https協定之標準重導向處理器。"""
+def _build_safe_http_opener() -> object:
+    """入無->按需建立限制重導向次數與協定之HTTP Opener->回OpenerDirector"""
+    from urllib.parse import urljoin
+    import urllib.request
 
-    def __init__(self) -> None:
-        """入self->初始化重導向計數器->回None"""
-        super().__init__()
-        self._redirect_count = 0
+    class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def __init__(self) -> None:
+            super().__init__()
+            self._redirect_count = 0
 
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: IO[bytes],
-        code: int,
-        msg: str,
-        headers: Mapping[str, str],
-        newurl: str,
-    ) -> Optional[urllib.request.Request]:
-        """入重導向請求->驗次數上限與協定白名單->回Request或拋錯"""
-        self._redirect_count += 1
-        if self._redirect_count > _MAX_HTTP_REDIRECTS:
-            raise _BootstrapSecurityError(f"Exceeded max HTTP redirects ({_MAX_HTTP_REDIRECTS}).")
-        resolved_url = urljoin(req.full_url, newurl)
-        _validate_http_url(resolved_url)
-        return super().redirect_request(req, fp, code, msg, headers, resolved_url)
+        def redirect_request(
+            self,
+            req: urllib.request.Request,
+            fp: object,
+            code: int,
+            msg: str,
+            headers: Mapping[str, str],
+            newurl: str,
+        ) -> Optional[urllib.request.Request]:
+            self._redirect_count += 1
+            if self._redirect_count > _MAX_HTTP_REDIRECTS:
+                raise _BootstrapSecurityError(f"Exceeded max HTTP redirects ({_MAX_HTTP_REDIRECTS}).")
+            resolved_url = urljoin(req.full_url, newurl)
+            _validate_http_url(resolved_url)
+            return super().redirect_request(req, fp, code, msg, headers, resolved_url)
+
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _SafeRedirectHandler())
 
 
 def _resolve_local_source_path(clean_source: str, host_dir: Path) -> Path:
     """入file://或本機來源與host_dir->解析為安全本機Path->回Path或拋錯"""
     if clean_source.lower().startswith("file://"):
+        from urllib.parse import unquote, urlparse
+        import urllib.request
+
         parsed_u = urlparse(clean_source)
         if (parsed_u.netloc or "").lower() not in ("", "localhost", "127.0.0.1", "[::1]"):
             raise _BootstrapSecurityError(f"Refusing non-local file:// authority '{parsed_u.netloc}': {clean_source}")
@@ -780,8 +794,12 @@ def _fetch_bytes_from_source(source: str, host_dir: Path, max_bytes: int) -> byt
     """入HTTP/file來源或本機路徑、host_dir與上限->限時下載或本機讀取->回bytes或拋錯"""
     clean = source.strip()
     if clean.lower().startswith(("http://", "https://")):
+        from http.client import HTTPException
+        from urllib.error import HTTPError, URLError
+        import urllib.request
+
         _validate_http_url(clean)
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _SafeRedirectHandler())
+        opener = _build_safe_http_opener()
         req = urllib.request.Request(clean, headers={"User-Agent": "yscb-bootstrap/2.0"})
         try:
             with opener.open(req, timeout=15.0) as resp:
@@ -799,8 +817,10 @@ def _fetch_bytes_from_source(source: str, host_dir: Path, max_bytes: int) -> byt
                         raise RuntimeError(f"Remote payload exceeded {max_bytes} bytes: {clean}")
                     chunks.append(chunk)
                 return b"".join(chunks)
-        except HTTPException as exc:
-            raise URLError(f"HTTP protocol error fetching '{clean}': {exc}") from exc
+        except HTTPError as exc:
+            raise _BootstrapTransportError(str(exc), http_status=int(exc.code)) from exc
+        except (URLError, HTTPException) as exc:
+            raise _BootstrapTransportError(f"HTTP transport error fetching '{clean}': {exc}") from exc
     local_p = _resolve_local_source_path(clean, host_dir)
     _assert_safe_local_path(local_p)
     return _read_nofollow_regular_bytes(local_p.resolve(), max_bytes)
@@ -833,7 +853,9 @@ def _join_provider_subpath(provider: str, *parts: str) -> str:
             raise _BootstrapNonFallbackError(f"Unsafe provider subpath segment: {part!r}")
         safe_parts.append(seg)
     if raw_clean.lower().startswith(("http://", "https://", "file://")):
-        return f"{raw_clean.rstrip('/\\')}/{'/'.join(safe_parts)}"
+        base_url = raw_clean.rstrip("/\\")
+        joined_parts = "/".join(safe_parts)
+        return f"{base_url}/{joined_parts}"
     return str(Path(raw_clean).joinpath(*safe_parts))
 
 
@@ -944,6 +966,9 @@ def _validate_zip_member_segments(raw_filename: str) -> list[str]:
 
 def _validate_and_extract_zip(zip_bytes: bytes, staging_dir: Path) -> None:
     """入Zip位元組與staging目錄->防Zip Slip、symlink、大小寫衝突與解壓超限後安全解壓->回None"""
+    import zipfile
+    import zlib
+
     _assert_safe_local_path(staging_dir, allow_missing_leaf=True)
     staging_dir.mkdir(parents=True, exist_ok=True)
     resolved_root = staging_dir.resolve()
@@ -990,8 +1015,8 @@ def _validate_and_extract_zip(zip_bytes: bytes, staging_dir: Path) -> None:
                         os.chmod(target_p, 0o755)
                     except OSError:
                         pass
-    except (zlib.error, EOFError, NotImplementedError) as exc:
-        raise _BootstrapNonFallbackError(f"Corrupted archive stream: {exc}") from exc
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError) as exc:
+        raise _BootstrapBadArchiveError(f"Corrupted archive stream: {exc}") from exc
 
 
 def _deploy_configurable_templates(staging_dir: Path, yscb_root: Path) -> None:
@@ -1135,14 +1160,17 @@ def _deploy_core_from_provider(
             zip_bytes = _fetch_bytes_from_source(cand_loc, host_dir, _MAX_ZIP_BYTES)
             archive_name, zip_loc = cand_arc, cand_loc
             break
-        except (FileNotFoundError, HTTPError) as exc:
-            if isinstance(exc, HTTPError) and exc.code != 404:
+        except (FileNotFoundError, _BootstrapTransportError) as exc:
+            if isinstance(exc, _BootstrapTransportError) and exc.http_status != 404:
                 raise
             last_fetch_exc = exc
     if zip_bytes is None:
         if last_fetch_exc is not None:
             raise last_fetch_exc
         raise RuntimeError(f"Core archive not found for version {selected_ver}.")
+
+    import hashlib
+    import uuid
 
     actual_sha = hashlib.sha256(zip_bytes).hexdigest().lower()
     if not ignore_sha256:
@@ -1367,6 +1395,9 @@ def _is_pid_alive_bootstrap(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.OpenProcess.argtypes, k32.OpenProcess.restype = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD), wintypes.HANDLE
         k32.WaitForSingleObject.argtypes, k32.WaitForSingleObject.restype = (wintypes.HANDLE, wintypes.DWORD), wintypes.DWORD
@@ -1416,6 +1447,8 @@ def _try_stop_online_daemon_after_core_fix(yscb_root: Path, verified_core_dir: O
         "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONNOUSERSITE": "1", "PYTHONSAFEPATH": "1",
     })
+    import subprocess
+
     safe_flags = ("-P",) if sys.version_info >= (3, 11) else ()
     win_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
@@ -1522,13 +1555,13 @@ def _deploy_with_mirror_fallback(
     can_fb = allow_mirror_fallback and _has_safe_mirror_core_index(mirror_root) and provider != str(mirror_root)
     try:
         return _deploy_core_from_provider(host_dir, yscb_root, provider, pinned_version=pinned_version, ignore_sha256=ignore_sha256)
-    except (_BootstrapNonFallbackError, zipfile.BadZipFile):
+    except (_BootstrapNonFallbackError, _BootstrapBadArchiveError):
         raise
     except _BootstrapPayloadFormatError:
         if can_fb and provider.strip().lower().startswith(("http://", "https://")):
             return _deploy_core_from_provider(host_dir, yscb_root, str(mirror_root), pinned_version=pinned_version, ignore_sha256=ignore_sha256)
         raise
-    except (OSError, RuntimeError, HTTPError, URLError, HTTPException):
+    except (OSError, RuntimeError, _BootstrapTransportError):
         if can_fb:
             return _deploy_core_from_provider(host_dir, yscb_root, str(mirror_root), pinned_version=pinned_version, ignore_sha256=ignore_sha256)
         raise
@@ -1708,9 +1741,9 @@ def _handle_init(argv: Sequence[str], host_dir: Path, caller_cwd: Path, *, json_
         return _boot_err(json_mode, f"Security violation initializing workspace: {exc}", "security_gated", exit_code=4)
     except _BootstrapConfigTypeError as exc:
         return _boot_err(json_mode, f"Invalid host configuration: {exc}", "config_invalid")
-    except (HTTPError, URLError, HTTPException, TimeoutError, ConnectionError) as exc:
+    except (_BootstrapTransportError, TimeoutError, ConnectionError) as exc:
         return _boot_err(json_mode, f"Network transport error initializing workspace: {exc}", "transport_lost")
-    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
+    except (OSError, ValueError, RuntimeError, _BootstrapBadArchiveError) as exc:
         return _boot_err(json_mode, f"Error initializing workspace: {exc}", "package_integrity_error")
 
     return _emit_bootstrap_result(
@@ -1791,6 +1824,32 @@ def _sync_init_workspace_configs(
         _atomic_write_json(local_cfg_path, sanitized_local, explicit_mode=0o600)
 
 
+def _resolve_configured_self_update_url(host_dir: Path, script_host_dir: Path) -> str:
+    """入雙目錄->自工作區組態推導伴隨yscb.py來源，未配置時回預設URL->回來源字串"""
+    for cand_hd in (host_dir.resolve(), *(() if script_host_dir == host_dir.resolve() else (script_host_dir,))):
+        try:
+            b_cfg, l_cfg = _load_host_configs(cand_hd, tolerate_corrupt=True)
+            if not isinstance(b_cfg, Mapping):
+                continue
+            local_prov = _extract_config_str_field(l_cfg, "default_provider", label="local.default_provider")
+            core_rec = _extract_core_install_record(b_cfg)
+            core_prov = _extract_config_str_field(core_rec, "provider", label="installed_modules.core.provider")
+            base_prov = _extract_config_str_field(b_cfg, "default_provider", label="default_provider")
+            eff_prov = (local_prov or core_prov or base_prov).strip()
+            if not eff_prov:
+                continue
+            derived = _join_provider_subpath(eff_prov, "yscb.py")
+            if derived.lower().startswith(("http://", "https://", "file://")):
+                return derived
+            cand_p = Path(derived)
+            return str(cand_p if cand_p.is_absolute() else (cand_hd / cand_p))
+        except _BootstrapSecurityError:
+            raise
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return DEFAULT_SELF_UPDATE_URL
+
+
 def _handle_self_update(
     argv: Sequence[str],
     host_dir: Path,
@@ -1800,7 +1859,7 @@ def _handle_self_update(
     json_mode: bool = False,
 ) -> int:
     """入self-update參數->驗審批拉取驗雜湊與AST後原子替換yscb.py->回退出碼"""
-    target_url = DEFAULT_SELF_UPDATE_URL
+    target_url: Optional[str] = None
     expected_sha: Optional[str] = None
     ignore_sha = allow_mutation = cli_offline = False
 
@@ -1855,17 +1914,26 @@ def _handle_self_update(
 
     offline_active = cli_offline or _is_boot_offline_env()
     try:
-        eff_url = _normalize_bootstrap_local_source(target_url, host_dir, caller_cwd)
+        resolved_target = (
+            _normalize_bootstrap_local_source(target_url, host_dir, caller_cwd)
+            if target_url is not None
+            else _resolve_configured_self_update_url(host_dir, script_host_dir)
+        )
+        eff_url = resolved_target
         if offline_active and eff_url.lower().startswith(("http://", "https://")):
             return _boot_err(json_mode, f"Offline mode is active; refusing remote self-update URL '{eff_url}'.", "transport_lost")
         script_bytes = _fetch_bytes_from_source(eff_url, host_dir, 4 * 1024 * 1024)
         if not ignore_sha:
+            import hashlib
+
             if expected_sha is None:
                 sha_raw = _fetch_bytes_from_source(f"{eff_url}.sha256", host_dir, 4096).decode("utf-8").strip()
                 expected_sha = sha_raw.split()[0].lower() if sha_raw else ""
             actual_sha = hashlib.sha256(script_bytes).hexdigest().lower()
             if not expected_sha or actual_sha != expected_sha:
                 raise RuntimeError(f"SHA-256 verification failed for yscb.py: expected {expected_sha!r}, got {actual_sha!r}")
+        import ast
+
         parsed_ast = ast.parse(script_bytes.decode("utf-8"), filename="yscb.py")
         if not any(isinstance(n, ast.FunctionDef) and n.name == "main" for n in parsed_ast.body):
             raise RuntimeError("Downloaded yscb.py failed structural AST validation (missing main()).")
@@ -1887,7 +1955,7 @@ def _handle_self_update(
             _atomic_write_bytes(script_path, script_bytes)
     except _BootstrapSecurityError as exc:
         return _boot_err(json_mode, f"Self-update blocked by security policy: {exc}", "security_gated", exit_code=4)
-    except (HTTPError, URLError, HTTPException, TimeoutError, ConnectionError) as exc:
+    except (_BootstrapTransportError, TimeoutError, ConnectionError) as exc:
         return _boot_err(json_mode, f"Self-update network error: {exc}", "transport_lost")
     except (OSError, ValueError, SyntaxError, RuntimeError) as exc:
         return _boot_err(json_mode, f"Self-update failed: {exc}", "package_integrity_error")
@@ -1965,9 +2033,9 @@ def _ensure_deterministic_core_present(
         return (None, _boot_err(json_mode, f"Security violation restoring '.modules/core': {exc}", "security_gated", exit_code=4, remediation="Inspect workspace symlinks and provider URL security."))
     except _BootstrapConfigTypeError as exc:
         return (None, _boot_err(json_mode, f"Invalid host configuration: {exc}", "config_invalid", remediation="Run 'python yscb.py init --fix'."))
-    except (HTTPError, URLError, HTTPException, TimeoutError, ConnectionError) as exc:
+    except (_BootstrapTransportError, TimeoutError, ConnectionError) as exc:
         return (None, _boot_err(json_mode, f"Network error restoring missing '.modules/core' ({pinned_ver}) from configured provider '{eff_provider}': {exc}\nRemediation: Check network/mirror availability or run 'python yscb.py init --fix'.", "transport_lost", remediation="Check network/mirror availability or run 'python yscb.py init --fix'."))
-    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
+    except (OSError, ValueError, RuntimeError, _BootstrapBadArchiveError) as exc:
         return (None, _boot_err(json_mode, f"Error restoring missing '.modules/core' ({pinned_ver}) from configured provider '{eff_provider}': {exc}\nRemediation: Check network/mirror availability or run 'python yscb.py init --fix'.", "package_integrity_error", remediation="Check network/mirror availability or run 'python yscb.py init --fix'."))
 
 

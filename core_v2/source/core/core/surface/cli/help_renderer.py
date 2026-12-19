@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import json
-from typing import Optional, Sequence
+from typing import Final, Optional, Sequence
 
 from core.execution.runtime import CORE_MODULE_ID
 from core.surface.cli.caller_mode import CallerMode
 from core.surface.cli.index import CliArgSpec, CliOptionSpec, IndexedTaskEntry, classify_cli_bool_choices
 from core.surface.cli.parser import CliCommandNode
+
+_BANNER_LINE: Final[str] = "=" * 80
 
 
 def _format_arg_token(arg: CliArgSpec) -> str:
@@ -64,7 +66,24 @@ class HelpRenderer:
         """入CliCommandNode -> 組裝Usage、安全與派發徽章、優劣指引、位置參數、分組選項、子命令與全域旗標 -> 回完整說明字串。"""
         cmd_prefix = " ".join(("yscb", *node.canonical_path))
         task_entry = node.default_task
+        is_root = not node.canonical_path
         lines: list[str] = []
+
+        if not self.compact_mode:
+            if is_root:
+                header_title = "YS-Codebase - Ultra-Thin Modular Microkernel CLI"
+            elif (
+                len(node.canonical_path) == 1
+                and node.owner_module is not None
+                and node.owner_module != CORE_MODULE_ID
+            ):
+                header_title = f"YS-Codebase Module: {node.canonical_path[0]}"
+            else:
+                header_title = f"Command: {cmd_prefix}"
+            lines.append(_BANNER_LINE)
+            lines.append(header_title)
+            lines.append(_BANNER_LINE)
+            lines.append("")
 
         usage_tail: list[str] = []
         if node.children:
@@ -75,7 +94,7 @@ class HelpRenderer:
         lines.append(f"Usage: {cmd_prefix} {' '.join(usage_tail)}")
 
         summary_txt = task_entry.summary if (task_entry is not None and task_entry.summary) else node.summary
-        if summary_txt:
+        if summary_txt and (self.compact_mode or not is_root):
             lines.append("")
             lines.append(summary_txt)
 
@@ -92,9 +111,25 @@ class HelpRenderer:
                 lines.append(f"Default  : Runs '{task_entry.task_id}' when invoked without a subcommand")
 
         if node.children:
-            lines.append("")
-            lines.append("SUBCOMMANDS:")
-            lines.extend(self._render_subcommands(node))
+            if is_root:
+                core_names = [
+                    name for name in sorted(node.children) if node.children[name].owner_module == CORE_MODULE_ID
+                ]
+                mod_names = [
+                    name for name in sorted(node.children) if node.children[name].owner_module != CORE_MODULE_ID
+                ]
+                if core_names:
+                    lines.append("")
+                    lines.append("CORE COMMANDS:")
+                    lines.extend(self._render_subcommand_rows(node, core_names))
+                if mod_names:
+                    lines.append("")
+                    lines.append("MODULE COMMANDS:")
+                    lines.extend(self._render_subcommand_rows(node, mod_names))
+            else:
+                lines.append("")
+                lines.append("SUBCOMMANDS:" if self.compact_mode else "AVAILABLE SUBCOMMANDS:")
+                lines.extend(self._render_subcommands(node))
 
         if task_entry is not None:
             if task_entry.args:
@@ -122,17 +157,31 @@ class HelpRenderer:
         lines.append("")
         lines.append("GLOBAL OPTIONS:")
         lines.extend(self._render_global_options())
+
+        if not self.compact_mode:
+            if is_root:
+                lines.append("")
+                lines.append("Run 'yscb <command> --help' for command details.")
+            elif node.children:
+                lines.append("")
+                lines.append(f"Run '{cmd_prefix} <subcommand> --help' for command details.")
+            lines.append(_BANNER_LINE)
+
         return "\n".join(lines) + "\n"
 
-    def _render_subcommands(self, node: CliCommandNode) -> list[str]:
-        """入CliCommandNode -> 按字典序排列子節點名稱、別名與摘要並雙欄格式化（無I/O） -> 回區段行串列。"""
+    def _render_subcommand_rows(self, node: CliCommandNode, child_names: Sequence[str]) -> list[str]:
+        """入CliCommandNode與子鍵序列 -> 組合子節點名稱、別名、安全徽章與摘要並雙欄格式化（無I/O） -> 回區段行串列。"""
         rows: list[tuple[str, str]] = []
-        for child_name in sorted(node.children):
+        for child_name in child_names:
             child = node.children[child_name]
             alias_part = f" ({', '.join(child.aliases)})" if child.aliases else ""
             badge = f"[{child.default_task.security_tier.value.upper()}] " if child.default_task is not None else ""
             rows.append((f"{child_name}{alias_part}", f"{badge}{child.summary}".strip()))
         return self._format_two_col(rows)
+
+    def _render_subcommands(self, node: CliCommandNode) -> list[str]:
+        """入CliCommandNode -> 按字典序排列子節點名稱、別名與摘要並雙欄格式化（無I/O） -> 回區段行串列。"""
+        return self._render_subcommand_rows(node, sorted(node.children))
 
     def _render_arguments(self, args: Sequence[CliArgSpec]) -> list[str]:
         """入CliArgSpec序列 -> 組合位置參數語法標記與必填選填摘要並雙欄格式化（無I/O） -> 回區段行串列。"""

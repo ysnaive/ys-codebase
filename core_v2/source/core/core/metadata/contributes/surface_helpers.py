@@ -412,8 +412,8 @@ def hash_workspace_surface_trees(
     include_space_db: bool = False,
     include_tasks_index: bool = False,
 ) -> None:
-    """update_fn、yscb_root 與旗標 -> 雜湊 config/.config.local/state.db/.modules JSON（唯讀I/O） -> 異常略過。"""
-    for cfg_tree_name in ("config", ".config.local"):
+    """update_fn、yscb_root 與旗標 -> 雜湊 config/config.local/state.db/.modules JSON（唯讀I/O） -> 異常略過。"""
+    for cfg_tree_name in ("config", "config.local"):
         cfg_root = try_resolve_contained_subpath(yscb_root, cfg_tree_name)
         if cfg_root is None or is_symlink_or_reparse(str(cfg_root)) or not os.path.isdir(str(cfg_root)):
             continue
@@ -428,7 +428,7 @@ def hash_workspace_surface_trees(
         except OSError:
             pass
     if include_space_db:
-        sp_db_dir = try_resolve_contained_subpath(yscb_root, ".storage.local", "core", "space")
+        sp_db_dir = try_resolve_contained_subpath(yscb_root, "storage.local", "core", "space")
         if sp_db_dir is not None and not is_symlink_or_reparse(str(sp_db_dir)) and os.path.isdir(str(sp_db_dir)):
             for db_fname in ("state.db", "state.db-wal"):
                 db_fp_p = os.path.join(str(sp_db_dir), db_fname)
@@ -508,7 +508,7 @@ def extract_validated_uri_schemes(
     cfg_store: ConfigStore,
     core_agg: AggregatedContributes,
 ) -> tuple[ValidatedUriSchemeSpec, ...]:
-    """host_dir、cfg_store 與 core_agg -> 驗溯源、綁 @ 並強制外部 config_binding 自 .config.local（唯讀I/O） -> 回傳 tuple。"""
+    """host_dir、cfg_store 與 core_agg -> 驗溯源、綁 @ 並強制外部 config_binding 自 config.local（唯讀I/O） -> 回傳 tuple。"""
     raw_schemes = core_agg.raw_merged.get("uri_schemes")
     if not isinstance(raw_schemes, Mapping):
         return ()

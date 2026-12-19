@@ -972,9 +972,9 @@ _RESERVED_YSCB_TARGET_FIRST_SEGS: Final[frozenset[str]] = frozenset(
         ".git",
         ".cache",
         "config",
-        ".config.local",
+        "config.local",
         "storage",
-        ".storage.local",
+        "storage.local",
         "source",
         "yscb.config.json",
         "yscb.config.local.json",
@@ -2028,10 +2028,10 @@ def _ctb_collect_forbidden_local_override_issues(
     """輸入 yscb_root、target_module、strict 與 issues -> 防連結探測並攔截忽略禁用之 contribute.local.json（無鎖不讀內容） -> 記診斷不拋錯。"""
     if has_symlink_raw_path(str(yscb_root)) or is_symlink_or_reparse(str(yscb_root)):
         return
-    for local_dir in ("config", ".config.local"):
+    for local_dir in ("config", "config.local"):
         dir_l1 = os.path.join(str(yscb_root), local_dir)
         if is_symlink_or_reparse(dir_l1):
-            if local_dir == ".config.local":
+            if local_dir == "config.local":
                 issues.append(
                     ValidationIssue(
                         severity=ValidationSeverity.ERROR if strict else ValidationSeverity.WARNING,
@@ -2043,7 +2043,7 @@ def _ctb_collect_forbidden_local_override_issues(
             continue
         dir_l2 = os.path.join(dir_l1, target_module.value)
         if os.path.lexists(dir_l1) and is_symlink_or_reparse(dir_l2):
-            if local_dir == ".config.local":
+            if local_dir == "config.local":
                 issues.append(
                     ValidationIssue(
                         severity=ValidationSeverity.ERROR if strict else ValidationSeverity.WARNING,
@@ -2318,7 +2318,7 @@ class ContributesAggregator:
             ("schema", os.path.join(root_raw, ".modules", target_module.value, "contributes", "_schema.json")),
             ("proj", os.path.join(root_raw, "config", target_module.value, "contribute.json")),
             ("forbid_cfg", os.path.join(root_raw, "config", target_module.value, "contribute.local.json")),
-            ("forbid_loc", os.path.join(root_raw, ".config.local", target_module.value, "contribute.local.json")),
+            ("forbid_loc", os.path.join(root_raw, "config.local", target_module.value, "contribute.local.json")),
         ]
         pre_stat_items: list[tuple[str, int, int]] = []
         mods_dir_checked = False

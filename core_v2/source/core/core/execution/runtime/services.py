@@ -564,7 +564,7 @@ def _build_default_scoped_vfs(workspace_root: HostPath, module_id: ModuleId) -> 
         "temp": MemoryVfsProvider("temp", base_capabilities=_MEM_RW_CAPS),
     }
     if _can_mount_physical_storage_local(workspace_root):
-        storage_local_hp = try_resolve_contained_subpath(workspace_root, ".storage.local")
+        storage_local_hp = try_resolve_contained_subpath(workspace_root, "storage.local")
         if storage_local_hp is not None:
             providers["storage.local"] = PhysicalDirectoryProvider(
                 "storage.local",
@@ -753,7 +753,7 @@ def _create_workspace_services_factory_impl(
         now_ns = time.time_ns()
         racy_floor_ns = now_ns - 20_000_000
         sig_h = hashlib.blake2b(digest_size=16)
-        for sub_rel in (".modules", "config", ".config.local"):
+        for sub_rel in (".modules", "config", "config.local"):
             raw_top = os.path.join(str(yscb_root), sub_rel)
             if is_symlink_or_reparse(raw_top):
                 return None
@@ -796,7 +796,7 @@ def _create_workspace_services_factory_impl(
                     sig_h.update(f"{ch_rel}:{cst.st_mtime_ns}:{cst.st_size}:{cst.st_ino}:{cst.st_mode}\n".encode("utf-8"))
                     if is_ch_dir:
                         stack.append((ch_rel, ch.path))
-        sp_dir = try_resolve_contained_subpath(yscb_root, ".storage.local", "core", "space")
+        sp_dir = try_resolve_contained_subpath(yscb_root, "storage.local", "core", "space")
         if sp_dir is not None and not is_symlink_or_reparse(str(sp_dir)):
             try:
                 sp_st = os.lstat(str(sp_dir))
@@ -905,7 +905,7 @@ def _create_workspace_services_factory_impl(
                 ro_policy = ReadonlyPolicy()
                 mount_tbl = UriMountTable(std_rules)
                 probe_hub = VfsHub(mount_tbl, readonly_policy=ro_policy, access_policy=acc_policy)
-                dyn_db_hp = try_resolve_contained_subpath(yscb_root, ".storage.local", "core", "space", "state.db")
+                dyn_db_hp = try_resolve_contained_subpath(yscb_root, "storage.local", "core", "space", "state.db")
                 static_sp = _extract_contributed_space_specs(
                     core_agg,
                     authorized_readonly_schemes=auth_ro_schemes,

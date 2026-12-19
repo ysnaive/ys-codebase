@@ -299,11 +299,11 @@ _PROTECTED_YSCB_SUBTREES: Final[tuple[str, ...]] = (
     ".temp",
     ".venv",
     "config/core",
-    ".config.local/core",
+    "config.local/core",
     "storage/core",
     "storage/project",
-    ".storage.local/core",
-    ".storage.local/project",
+    "storage.local/core",
+    "storage.local/project",
     ".cache/core",
     ".cache/project",
     ".cache/locks",
@@ -317,9 +317,9 @@ _RESERVED_STORAGE_SECOND_SEGS: Final[frozenset[str]] = frozenset(
 )
 _ISOLATED_YSCB_SUBTREES: Final[tuple[str, ...]] = (
     "config",
-    ".config.local",
+    "config.local",
     "storage",
-    ".storage.local",
+    "storage.local",
     ".cache",
 )
 _HOST_CONTROL_FILENAMES: Final[frozenset[str]] = frozenset(
@@ -382,12 +382,12 @@ def is_control_plane_reserved_path(
         )
         if iso_hit:
             top = norm_segs[0]
-            if top in ("config", ".config.local"):
+            if top in ("config", "config.local"):
                 return True
             if allow_any_module_storage:
                 if not (
                     len(norm_segs) >= 3
-                    and top in ("storage", ".storage.local", ".cache")
+                    and top in ("storage", "storage.local", ".cache")
                 ):
                     return True
                 seg_mod = rel_parts[1] if len(rel_parts) >= 2 else ""
@@ -403,7 +403,7 @@ def is_control_plane_reserved_path(
                 owner_nc = owner.casefold()
                 allowed_prefixes = (
                     f"storage/{owner_nc}",
-                    f".storage.local/{owner_nc}",
+                    f"storage.local/{owner_nc}",
                     f".cache/{owner_nc}",
                 )
                 if not any(norm_rel == pfx or norm_rel.startswith(f"{pfx}/") for pfx in allowed_prefixes):

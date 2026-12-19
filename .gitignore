@@ -113,6 +113,8 @@ core_v2/.snapshots/
 core_v2/.storage.local/
 core_v2/.temp/
 core_v2/.venv/
+core_v2/config.local/
+core_v2/storage.local/
 core_v2/yscb.config.local.json
 ys_codebase/.build/
 ys_codebase/.cache/
@@ -123,8 +125,10 @@ ys_codebase/.snapshots/
 ys_codebase/.storage.local/
 ys_codebase/.temp/
 ys_codebase/.venv/
+ys_codebase/config.local/
 ys_codebase/release/**/*.zip
 ys_codebase/release/yscb.py
 ys_codebase/release/yscb.py.sha256
+ys_codebase/storage.local/
 yscb.config.local.json
 # === YSCB MANAGED GITIGNORE END ===

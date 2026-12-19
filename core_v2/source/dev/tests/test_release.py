@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -306,7 +307,12 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
             idx_p = self.sandbox.yscb_root / "release" / "demo_rel" / "index.json"
             self.assertTrue(zip_p.is_file())
             self.assertTrue(idx_p.is_file())
-            self.assertTrue((self.sandbox.yscb_root / "release" / "yscb.py").is_file())
+            launcher_p = self.sandbox.yscb_root / "release" / "yscb.py"
+            launcher_sha_p = self.sandbox.yscb_root / "release" / "yscb.py.sha256"
+            self.assertTrue(launcher_p.is_file())
+            self.assertTrue(launcher_sha_p.is_file())
+            expected_launcher_sha = hashlib.sha256(launcher_p.read_bytes()).hexdigest().lower()
+            self.assertEqual(launcher_sha_p.read_text(encoding="utf-8"), f"{expected_launcher_sha}  yscb.py\n")
 
             with zipfile.ZipFile(zip_p, "r") as zf:
                 names = set(zf.namelist())
@@ -430,7 +436,7 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
             self.assertTrue(rel_all.all_ok)
             self.assertEqual([r.module_id for r in rel_all.results], ["rel_base", "rel_app"])
 
-        ev_file = self.sandbox.yscb_root / ".storage.local" / "rel_listener" / "released_events.jsonl"
+        ev_file = self.sandbox.yscb_root / "storage.local" / "rel_listener" / "released_events.jsonl"
         self.assertTrue(ev_file.is_file())
         ev_rows = [json.loads(ln) for ln in ev_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
         self.assertEqual([r["mod"] for r in ev_rows], ["rel_base", "rel_app"])
@@ -674,6 +680,12 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
             self.assertEqual([r.module_id for r in rel_out.results], ["core", "dev"])
 
         release_dir = self.sandbox.yscb_root / "release"
+        launcher_sha_p = release_dir / "yscb.py.sha256"
+        self.assertTrue(launcher_sha_p.is_file())
+        self.assertEqual(
+            launcher_sha_p.read_text(encoding="utf-8"),
+            f"{hashlib.sha256((release_dir / 'yscb.py').read_bytes()).hexdigest().lower()}  yscb.py\n",
+        )
         dogfood_dir = self.temp_dir / "clean_dogfood"
         dogfood_dir.mkdir(parents=True, exist_ok=True)
         launcher = dogfood_dir / "yscb.py"

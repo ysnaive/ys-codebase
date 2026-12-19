@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import secrets
 from typing import Final, Mapping, Optional, Sequence
@@ -490,7 +491,7 @@ def update_manifest_dep(ctx: TaskContext, req: ManifestDepInput) -> ManifestUpda
         new_entry: dict[str, str] = {"version": raw_c}
         if req.hint is not None:
             clean_hint = req.hint.strip()
-            if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_hint):
+            if has_control_chars(clean_hint):
                 raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, "Optional dependency --hint cannot contain control characters.")
             if clean_hint:
                 new_entry["hint"] = clean_hint
@@ -1043,7 +1044,10 @@ def release_modules(ctx: TaskContext, req: ReleaseModuleInput) -> ReleaseModuleO
         if not ctx.vfs.exists(src_launcher) or ctx.vfs.stat(src_launcher).is_dir:
             raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Host launcher not found at {src_launcher}.")
         launcher_uri = "module.release://yscb.py"
-        ctx.vfs.write_bytes_through_readonly(launcher_uri, ctx.vfs.read_bytes(src_launcher))
+        launcher_bytes = ctx.vfs.read_bytes(src_launcher)
+        ctx.vfs.write_bytes_through_readonly(launcher_uri, launcher_bytes)
+        launcher_sha = hashlib.sha256(launcher_bytes).hexdigest().lower()
+        ctx.vfs.write_text_through_readonly("module.release://yscb.py.sha256", f"{launcher_sha}  yscb.py\n")
         launcher_synced = True
 
     return ReleaseModuleOutput(
