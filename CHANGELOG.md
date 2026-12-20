@@ -1,5 +1,11 @@
 # 專案變更歷史 (Changelog)
 
+## 2026_12_20_1701_core_v2_cabin_bootstrap (Completed)
+
+- **Core 2.0 艙內自舉整備（真實母倉鏡像 `core_v2/yscb/` + `core_v2/_meta/`）、`virtiofs` WAL `SIGBUS` 根治、`yscb.py` `@build` 健康檢查對齊與 `[TODO-39]` 死碼清算**：
+  - **真實母倉鏡像與冪等自舉 (`core_v2/yscb/`, `core_v2/_meta/{bootstrap_cabin.py,README.md,verify_repo_meta.py,ROADMAP.md}`, `core_v2/{yscb.config.json,.gitignore}`, `core_v2/yscb/config/core/{config.project.json,contribute.json}`, `ys_codebase/config/core/contribute.json`, `.gitignore`)**：集中歸納 2.0 過渡期規格與工具至 `core_v2/_meta/`，將 `core_v2/source/` 遷至 `core_v2/yscb/source/` 對齊下游習慣命名 `"yscb_root": "./yscb"`；提供純標準庫跨平台冪等自舉腳本 `bootstrap_cabin.py`（停 Daemon → 冷種子 → 暖索引 → 真實 `dev build` → Zip-Slip 防護原子解包至 `.modules/`，版本未變零 `yscb.config.json` 時間戳漂移）；修正 `core/tests/{_paths.py,_boot.py}` 向上定位 `yscb.py` 並同步 1.x 排除規則與 `core_v2/.gitignore`。
+  - **三項實機 Dogfooding 授權內核修復與 Windows 驗證 (`core/filesystem/storage/database.py`, `core_v2/yscb.py`, `core/{execution/runtime/contracts.py,surface/sdk/{declarative,client}.py,surface/bootstrap/system_module.py}`, `{sdk,runtime}.md`, `plans/roadmap/TODO.md`)**：將 `database.py` 唯讀池連線改為 `?mode=rw` + `PRAGMA query_only = ON`（OS 禁寫時回退 `?mode=ro`）根治 `virtiofs` SQLite WAL `SIGBUS`；對齊 `yscb.py:1507` `_is_installed_core_healthy()` 與 `matrix.py:2278` 之 `@build` triple 比對；清算 `[TODO-39]` 移除殘留 `equivalence_fn`/`compute_normalized_equivalence` 死碼與活規格簽名並銷帳 `TODO.md`；修復 `test_vfs_storage_space.py:2907-2913` Windows CRLF 斷言。Linux（`verify_repo_meta`、`dev check dev`、`contributes check`、`core` 70/70、`core` E2E 1/1、`dev` 55/55）與 Windows 原生實機驗證（`bootstrap_cabin.py`、`core` 70/70、`verify_repo_meta.py`）100% 通過，1.x 主線與 `docs/` 零異動。
+
 ## 2026_12_20_1432_core_v2_wave2_foundation_upgrade (Completed)
 
 - **Core 2.0 Wave-2 微內核基座升級（`REV-01`～`REV-03` 與跨下游 P0/P1 契約收口，`sub_01` ~ `sub_04`）**：

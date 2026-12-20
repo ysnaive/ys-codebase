@@ -1,0 +1,16 @@
+{
+  "yscb_root": "./yscb",
+  "default_provider": "./yscb/release",
+  "installed_modules": {
+    "core": {
+      "version": "2.0.0.0",
+      "installed_at": "2026-12-20T17:10:00Z",
+      "provider": "./yscb/release"
+    },
+    "dev": {
+      "version": "2.0.0.0",
+      "installed_at": "2026-12-20T17:10:00Z",
+      "provider": "./yscb/release"
+    }
+  }
+}

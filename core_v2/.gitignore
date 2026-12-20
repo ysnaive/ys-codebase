@@ -1,0 +1,21 @@
+# === YSCB MANAGED GITIGNORE BEGIN ===
+# Auto-managed by YSCB core.filesystem.space. Do not edit this block manually.
+# [core]
+/yscb/.modules/
+/yscb/.build/
+/yscb/.mirror/
+/yscb/.snapshots/
+/yscb/.temp/
+/yscb/.cache/
+/yscb/config.local/
+/yscb/storage.local/
+/yscb/.venv/
+*.local.json
+__pycache__/
+*.pyc
+*.bak
+# [project]
+yscb/release/**/*.zip
+yscb/release/yscb.py
+yscb/release/yscb.py.sha256
+# === YSCB MANAGED GITIGNORE END ===

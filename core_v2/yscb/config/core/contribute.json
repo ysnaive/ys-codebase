@@ -1,0 +1,27 @@
+{
+  "spaces": {
+    "workspace": {
+      "description": "Core 2.0 cabin workspace exclusions (IDE, agent projections, releases, and meta caches)",
+      "exclude": [
+        ".agents",
+        ".vscode",
+        ".idea",
+        "yscb/release",
+        "_meta/__pycache__"
+      ],
+      "watch": true
+    },
+    "gitignore": {
+      "description": "Core 2.0 cabin project-level gitignore rules",
+      "entries": [
+        "project://"
+      ],
+      "include": [
+        "yscb/release/**/*.zip",
+        "yscb/release/yscb.py",
+        "yscb/release/yscb.py.sha256"
+      ],
+      "watch": false
+    }
+  }
+}

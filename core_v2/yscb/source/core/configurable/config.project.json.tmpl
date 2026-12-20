@@ -1,0 +1,27 @@
+{
+  "project_root": "./",
+  "locale": [
+    "zh",
+    "en"
+  ],
+  "idle_timeout_sec": 300.0,
+  "observability": {
+    "enabled": true,
+    "max_bytes_per_file": 5242880,
+    "max_history_files": 3,
+    "retention_days": 7,
+    "max_daemon_files": 10,
+    "slow_threshold_ms": 1000.0
+  },
+  "vfs_access": {
+    "extra_writable_schemes": {
+      "dev": [
+        "module.source",
+        "module.build"
+      ]
+    },
+    "readonly_tunnel_modules": [
+      "dev"
+    ]
+  }
+}

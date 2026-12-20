@@ -1504,7 +1504,7 @@ def _is_installed_core_healthy(core_dir: Path, expected_ver: str) -> bool:
         exp_sv, dsk_sv = _parse_semver4(expected_ver), _parse_semver4(raw_ver.strip())
     except ValueError:
         return False
-    return exp_sv == dsk_sv or (exp_sv.is_build and dsk_sv.is_build and exp_sv.triple == dsk_sv.triple)
+    return (exp_sv.triple == dsk_sv.triple) if exp_sv.is_build else (exp_sv == dsk_sv)
 
 
 def _has_safe_mirror_core_index(mirror_root: Path) -> bool:
