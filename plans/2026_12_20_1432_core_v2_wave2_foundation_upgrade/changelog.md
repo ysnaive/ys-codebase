@@ -16,5 +16,7 @@
 
 | 日期時間 | 類型 | 模型 | 摘要 |
 | :--- | :---: | :--- | :--- |
+| 2026-12-20 15:56 | `PHASE` | Unknown | 完成 sub_02 (VFS storage.local 與下游邊界契約) 結案並勾選里程碑 2 |
+| 2026-12-20 15:16 | `PHASE` | Unknown | 啟動 sub_02 (VFS storage.local 與下游邊界) 並完成 P00_discuss.md 定稿 |
 | 2026-12-20 15:06 | `PHASE` | Unknown | sub_01 完成 P07 結案，更新 umbrella_overview.md 與里程碑 1 |
 | 2026-12-20 14:32 | `PHASE` | Unknown | 開立 Umbrella 主計畫目錄，完成四軸線第一手源碼與下游規格調研，產出 `umbrella_overview.md`、`R01_core_v2_wave2_upgrade_assessment.md` 與本變更日誌 |

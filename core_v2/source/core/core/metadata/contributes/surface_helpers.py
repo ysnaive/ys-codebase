@@ -508,7 +508,7 @@ def extract_validated_uri_schemes(
     cfg_store: ConfigStore,
     core_agg: AggregatedContributes,
 ) -> tuple[ValidatedUriSchemeSpec, ...]:
-    """host_dir、cfg_store 與 core_agg -> 驗溯源、綁 @ 並強制外部 config_binding 自 config.local（唯讀I/O） -> 回傳 tuple。"""
+    """host_dir、cfg_store 與 core_agg -> 驗溯源、綁 @，config_binding 支援 SemanticUri 與受限實體路徑（唯讀I/O） -> 回傳 tuple。"""
     raw_schemes = core_agg.raw_merged.get("uri_schemes")
     if not isinstance(raw_schemes, Mapping):
         return ()
@@ -600,32 +600,46 @@ def extract_validated_uri_schemes(
                 and bound_val.strip()
                 and bound_val.strip().lower() != "!undefined"
             ):
-                in_local_cfg = False
-                if owner != "core":
+                if "://" in bound_val:
                     try:
-                        local_only_doc = cfg_store.get_module_local_dict(bound_mod_id)
-                    except YscbError:
-                        local_only_doc = {}
-                    in_local_cfg = _lookup_dotted_in_raw_doc(local_only_doc, key_part) == bound_val
-                    if not in_local_cfg:
+                        cand_uri = SemanticUri.parse(bound_val.strip())
+                    except ValueError:
+                        continue
+                    if owner != "core":
+                        if ctb_check_contributed_target_uri(cand_uri, owner) is not None:
+                            continue
+                        if owner != "project" and cand_uri.uses_module_placeholder:
+                            cand_uri = cand_uri.bind_module(ModuleId(owner))
+                    elif cand_uri.uses_module_placeholder:
+                        cand_uri = cand_uri.bind_module(bound_mod_id)
+                    target_uri = cand_uri
+                else:
+                    in_local_cfg = False
+                    if owner != "core":
+                        try:
+                            local_only_doc = cfg_store.get_module_local_dict(bound_mod_id)
+                        except YscbError:
+                            local_only_doc = {}
+                        in_local_cfg = _lookup_dotted_in_raw_doc(local_only_doc, key_part) == bound_val
+                        if not in_local_cfg:
+                            if proj_info is None:
+                                proj_info = resolve_workspace_project_root(host_dir, cfg_store)
+                            if proj_info.project_root is None or proj_info.disabled:
+                                continue
+                    cand_hp = _try_resolve_nonsymlink_host_path(host_dir.path, bound_val)
+                    if cand_hp is None:
+                        continue
+                    if owner != "core" and not in_local_cfg:
                         if proj_info is None:
                             proj_info = resolve_workspace_project_root(host_dir, cfg_store)
-                        if proj_info.project_root is None or proj_info.disabled:
+                        in_explicit_proj = (
+                            proj_info.project_root is not None
+                            and not proj_info.disabled
+                            and (cand_hp == proj_info.project_root or proj_info.project_root.path in cand_hp.path.parents)
+                        )
+                        if not in_explicit_proj:
                             continue
-                cand_hp = _try_resolve_nonsymlink_host_path(host_dir.path, bound_val)
-                if cand_hp is None:
-                    continue
-                if owner != "core" and not in_local_cfg:
-                    if proj_info is None:
-                        proj_info = resolve_workspace_project_root(host_dir, cfg_store)
-                    in_explicit_proj = (
-                        proj_info.project_root is not None
-                        and not proj_info.disabled
-                        and (cand_hp == proj_info.project_root or proj_info.project_root.path in cand_hp.path.parents)
-                    )
-                    if not in_explicit_proj:
-                        continue
-                target_path = cand_hp
+                    target_path = cand_hp
 
         validated.append(
             ValidatedUriSchemeSpec(

@@ -178,11 +178,11 @@ class ReadonlyPolicy:
         if not stat.S_ISREG(st.st_mode):
             return False
         if readonly:
-            target_mode = stat.S_IREAD if IS_WINDOWS else 0o444
+            target_mode = stat.S_IREAD if IS_WINDOWS else ((st.st_mode & 0o777) & ~0o222)
             _chmod_with_nt_retry(raw_p, target_mode)
             self._managed_locked.add(path)
         else:
-            target_mode = (stat.S_IREAD | stat.S_IWRITE) if IS_WINDOWS else 0o644
+            target_mode = (stat.S_IREAD | stat.S_IWRITE) if IS_WINDOWS else ((st.st_mode & 0o777) | 0o200)
             _chmod_with_nt_retry(raw_p, target_mode)
             self._managed_locked.discard(path)
         return True
@@ -201,7 +201,7 @@ class ReadonlyPolicy:
         return _is_stat_os_readonly(st)
 
     def lock_file(self, path: HostPath) -> bool:
-        """HostPath -> 驗無連結後持 _lock lstat 並 chmod 唯讀(S_IREAD/0o444)入集 -> 缺檔或目錄回 False，連結拋 ACCESS_DENIED。"""
+        """HostPath -> 驗無連結後持 _lock lstat 並 chmod 剝除寫入位元(保留既有可執行位元)入集 -> 缺檔或目錄回 False，連結拋 ACCESS_DENIED。"""
         if not isinstance(path, HostPath):
             raise ValueError(f"ReadonlyPolicy.lock_file requires HostPath, got {path!r}")
         raw_p = str(path)
@@ -211,7 +211,7 @@ class ReadonlyPolicy:
             return self._set_file_readonly_verified_locked(path, raw_p, readonly=True)
 
     def unlock_file(self, path: HostPath) -> bool:
-        """HostPath -> 驗無連結後持 _lock lstat 並 chmod 可寫(0o644)移出受管集 -> 缺檔或目錄回 False，連結拋 ACCESS_DENIED。"""
+        """HostPath -> 驗無連結後持 _lock lstat 並 chmod 恢復擁有者寫入位元(保留既有可執行位元)移出受管集 -> 缺檔或目錄回 False，連結拋 ACCESS_DENIED。"""
         if not isinstance(path, HostPath):
             raise ValueError(f"ReadonlyPolicy.unlock_file requires HostPath, got {path!r}")
         raw_p = str(path)

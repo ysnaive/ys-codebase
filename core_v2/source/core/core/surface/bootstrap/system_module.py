@@ -1218,6 +1218,13 @@ class CompileContractsOutput:
 
 
 @dataclass(frozen=True, slots=True)
+class TasksListInput:
+    """SDK查詢工作區已註冊任務元資料唯讀輸入DTO"""
+
+    module_id: Optional[str] = None
+
+
+@dataclass(frozen=True, slots=True)
 class SpaceListInput:
     """SDK列空間唯讀DTO"""
 
@@ -2585,20 +2592,13 @@ def _sanitize_isolated_path_error(exc: YscbError, target_label: str, *, hide_phy
 
 
 def _verify_config_read_access(target_module: Optional[ModuleId]) -> None:
-    """入ModuleId->驗跨倉模組讀權->回None/拋錯"""
+    """入ModuleId->驗跨倉組態讀權（同倉放行已脫敏跨模組唯讀）->回None/拋錯"""
     caller_mod = resolve_active_caller_module()
     if is_active_cross_workspace_call():
         if caller_mod != CORE_MODULE_ID and target_module != CORE_MODULE_ID:
             raise YscbError(
                 ErrorCode.ACCESS_DENIED,
                 "Cross-workspace caller is only permitted to read 'core' public configuration.",
-            )
-        return
-    if caller_mod is not None and caller_mod != CORE_MODULE_ID:
-        if target_module is None or target_module not in (caller_mod, CORE_MODULE_ID):
-            raise YscbError(
-                ErrorCode.ACCESS_DENIED,
-                f"Module '{caller_mod}' is not permitted to read configuration for '{target_module or '*'}'.",
             )
 
 
@@ -2631,10 +2631,96 @@ _PRIVATE_INTERNAL_URI_SCHEMES: Final[frozenset[str]] = frozenset(
         "snapshot",
     }
 )
+_SAME_WS_DENIED_URI_SCHEMES: Final[frozenset[str]] = frozenset(
+    {
+        "config.local",
+        "yscb",
+        "yscb.venv",
+        "yscb.mirror",
+        "yscb.snapshots",
+        "module.mirror",
+        "snapshot",
+    }
+)
+_HOST_SECRET_FILENAMES_CF: Final[frozenset[str]] = frozenset({"yscb.config.local.json"})
+_SAME_WS_DENIED_YSCB_TOP_DIRS_CF: Final[frozenset[str]] = frozenset(
+    {
+        "config.local",
+        ".temp",
+        ".venv",
+        ".snapshots",
+        ".mirror",
+    }
+)
+_RESERVED_STORAGE_SEGS_CF: Final[frozenset[str]] = frozenset(
+    {"", "core", "locks", "wheels", "daemon", "logs", "project"}
+)
+
+
+def _is_host_secret_uri(uri: SemanticUri) -> bool:
+    """入URI->判是否命中宿主本機機密組態->回bool"""
+    if uri.scheme != "yscb.host" or not uri.rel_path:
+        return False
+    return uri.rel_path.split("/", 1)[0].casefold() in _HOST_SECRET_FILENAMES_CF
+
+
+def _has_deeper_allowed_mount_under_yscb(kernel: SystemKernelPort, hp: HostPath, yr: Path) -> bool:
+    """入k,路徑,yscb根->查是否具深於yscb根之非黑名單涵蓋掛載->回bool"""
+    for m_sch, _m_uri in kernel.mount_table.iter_covering_mounts(hp):
+        if m_sch in _SAME_WS_DENIED_URI_SCHEMES:
+            continue
+        try:
+            m_root = kernel.mount_table.resolve_physical(SemanticUri(m_sch, "")).path
+        except YscbError:
+            continue
+        if yr in m_root.parents:
+            return True
+    return False
+
+
+def _is_same_ws_uri_read_denied_path(kernel: SystemKernelPort, hp: HostPath) -> bool:
+    """入k,路徑->判同倉URI檢視是否命中機密、純yscb根區或四純內核目錄->回bool"""
+    p = hp.path
+    yr = kernel.yscb_root.path
+    hd = kernel.host_dir.path
+    if p.parent == hd and p.name.casefold() in _HOST_SECRET_FILENAMES_CF:
+        return True
+    proj_p: Optional[Path] = None
+    try:
+        proj_p = kernel.mount_table.resolve_physical(SemanticUri("project", "")).path
+    except YscbError:
+        proj_p = None
+    is_colocated = (yr == hd) or (proj_p is not None and yr == proj_p)
+    if p == yr:
+        return not is_colocated
+    if yr in p.parents:
+        rel_parts = p.relative_to(yr).parts
+        norm_segs = [seg.casefold() for seg in rel_parts if seg and seg != "."]
+        if not norm_segs or any(seg == ".git" for seg in norm_segs):
+            return True
+        top = norm_segs[0]
+        if (
+            top in _SAME_WS_DENIED_YSCB_TOP_DIRS_CF
+            or top in _HOST_SECRET_FILENAMES_CF
+            or top.startswith((".staging_", ".tmp_"))
+        ):
+            return True
+        if not is_colocated and not _has_deeper_allowed_mount_under_yscb(kernel, hp, yr):
+            return True
+    for base_dir in (hd, proj_p):
+        if base_dir is None:
+            continue
+        try:
+            rel_out = p.relative_to(base_dir).parts
+        except ValueError:
+            continue
+        if any(seg.casefold() == ".git" for seg in rel_out):
+            return True
+    return False
 
 
 def _verify_uri_inspection_access(kernel: SystemKernelPort, uri: Optional[SemanticUri], hp: Optional[HostPath], *, action: str) -> None:
-    """入k,URI,路徑->攔越權查控制面->回None/拋錯"""
+    """入k,URI,路徑->攔越權查機密與內核目錄->回None/拋錯"""
     caller_mod = resolve_active_caller_module()
     if caller_mod == CORE_MODULE_ID:
         return
@@ -2646,13 +2732,14 @@ def _verify_uri_inspection_access(kernel: SystemKernelPort, uri: Optional[Semant
         return
     if caller_mod is not None:
         if uri is not None:
-            if uri.scheme in _PRIVATE_INTERNAL_URI_SCHEMES:
+            if uri.scheme in _SAME_WS_DENIED_URI_SCHEMES:
                 raise YscbError(ErrorCode.ACCESS_DENIED, f"Module '{caller_mod}' cannot {action} scheme '{uri.scheme}://'.")
-            if uri.scheme in {"storage.local", "cache"}:
-                first_seg = uri.rel_path.split("/", 1)[0] if uri.rel_path else ""
-                if first_seg not in (caller_mod.value, "@"):
-                    raise YscbError(ErrorCode.ACCESS_DENIED, f"Module '{caller_mod}' cannot {action} foreign '{uri.scheme}://{uri.rel_path}'.")
-        if hp is not None and kernel.is_reserved_control_plane_path(hp, owner=caller_mod.value):
+            if _is_host_secret_uri(uri):
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    f"Module '{caller_mod}' cannot {action} secret host configuration '{uri}'.",
+                )
+        if hp is not None and _is_same_ws_uri_read_denied_path(kernel, hp):
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Module '{caller_mod}' cannot {action} reserved control-plane path.")
 
 
@@ -2668,7 +2755,11 @@ def _is_space_file_visible_to_caller(
     if cross_ws:
         return not kernel.is_reserved_control_plane_path(abs_hp, owner=None, allow_any_module_storage=False)
     if caller_mod is not None:
-        return not kernel.is_reserved_control_plane_path(abs_hp, owner=caller_mod.value)
+        return not kernel.is_reserved_control_plane_path(
+            abs_hp,
+            owner=caller_mod.value,
+            allow_any_module_storage=True,
+        )
     return True
 
 
@@ -2751,15 +2842,21 @@ def _filter_caller_diff_batch(
                     except ValueError:
                         pass
                 if cur_foreign:
-                    if cross_ws and ent_uri.scheme in (_PRIVATE_INTERNAL_URI_SCHEMES | {"storage", "storage.local", "cache", "config"}):
-                        raise YscbError(
-                            ErrorCode.ACCESS_DENIED,
-                            f"Caller is not permitted to enumerate reserved paths inside foreign space '{sid}'.",
-                        )
-                    if caller_mod is not None:
-                        first_seg = ent_uri.rel_path.split("/", 1)[0] if ent_uri.rel_path else ""
-                        if ent_uri.scheme in (_PRIVATE_INTERNAL_URI_SCHEMES | {"config"}) or (
-                            ent_uri.scheme in {"storage.local", "cache"} and first_seg != caller_mod.value
+                    if cross_ws:
+                        if ent_uri.scheme in (_PRIVATE_INTERNAL_URI_SCHEMES | {"storage", "storage.local", "cache", "config"}):
+                            raise YscbError(
+                                ErrorCode.ACCESS_DENIED,
+                                f"Caller is not permitted to enumerate reserved paths inside foreign space '{sid}'.",
+                            )
+                    elif caller_mod is not None:
+                        first_seg = ent_uri.rel_path.split("/", 1)[0].casefold() if ent_uri.rel_path else ""
+                        if (
+                            ent_uri.scheme in (_SAME_WS_DENIED_URI_SCHEMES | {"config"})
+                            or _is_host_secret_uri(ent_uri)
+                            or (
+                                ent_uri.scheme in {"storage", "storage.local", "cache"}
+                                and first_seg in _RESERVED_STORAGE_SEGS_CF
+                            )
                         ):
                             raise YscbError(
                                 ErrorCode.ACCESS_DENIED,
@@ -2845,9 +2942,11 @@ def _spec_has_private_foreign_entries(
     kernel: Optional[SystemKernelPort] = None,
 ) -> bool:
     """入SpaceSpec,身分->查越權入口->回bool"""
-    hidden_schemes = _PRIVATE_INTERNAL_URI_SCHEMES | {"config", "config.local"}
-    if cross_ws:
-        hidden_schemes = hidden_schemes | {"storage", "storage.local", "cache"}
+    hidden_schemes = (
+        (_PRIVATE_INTERNAL_URI_SCHEMES | {"config", "config.local", "storage", "storage.local", "cache"})
+        if cross_ws
+        else (_SAME_WS_DENIED_URI_SCHEMES | {"config", "config.local"})
+    )
     spec_owner = spec.space_id.owner
     for ent in spec.entries:
         eff_ent = ent
@@ -2865,11 +2964,11 @@ def _spec_has_private_foreign_entries(
             if term_u != eff_ent:
                 check_uris.append(term_u)
         for cand_u in check_uris:
-            if cand_u.scheme in hidden_schemes:
+            if cand_u.scheme in hidden_schemes or _is_host_secret_uri(cand_u):
                 return True
-            if caller_mod is not None and not cross_ws and cand_u.scheme in ("storage.local", "cache"):
-                first_seg = cand_u.rel_path.split("/", 1)[0] if cand_u.rel_path else ""
-                if first_seg != caller_mod.value:
+            if not cross_ws and cand_u.scheme in ("storage", "storage.local", "cache"):
+                first_seg = cand_u.rel_path.split("/", 1)[0].casefold() if cand_u.rel_path else ""
+                if first_seg in _RESERVED_STORAGE_SEGS_CF:
                     return True
         if kernel is not None:
             try:
@@ -2980,9 +3079,11 @@ def _scrub_space_spec_for_caller(spec: SpaceSpec) -> SpaceSpec:
     cross_ws = is_active_cross_workspace_call()
     if (caller_mod is None or caller_mod == CORE_MODULE_ID) and not cross_ws:
         return spec
-    hidden_schemes = _PRIVATE_INTERNAL_URI_SCHEMES | {"config", "config.local"}
-    if cross_ws:
-        hidden_schemes = hidden_schemes | {"storage", "storage.local", "cache"}
+    hidden_schemes = (
+        (_PRIVATE_INTERNAL_URI_SCHEMES | {"config", "config.local", "storage", "storage.local", "cache"})
+        if cross_ws
+        else (_SAME_WS_DENIED_URI_SCHEMES | {"config", "config.local"})
+    )
     spec_owner = spec.space_id.owner
     kept_entries: list[SemanticUri] = []
     for ent in spec.entries:
@@ -2992,11 +3093,11 @@ def _scrub_space_spec_for_caller(spec: SpaceSpec) -> SpaceSpec:
                 eff_ent = ent.bind_module(ModuleId(spec_owner))
             except ValueError:
                 eff_ent = ent
-        if eff_ent.scheme in hidden_schemes:
+        if eff_ent.scheme in hidden_schemes or _is_host_secret_uri(eff_ent):
             continue
-        if caller_mod is not None and not cross_ws and eff_ent.scheme in ("storage.local", "cache"):
-            first_seg = eff_ent.rel_path.split("/", 1)[0] if eff_ent.rel_path else ""
-            if first_seg != caller_mod.value:
+        if not cross_ws and eff_ent.scheme in ("storage", "storage.local", "cache"):
+            first_seg = eff_ent.rel_path.split("/", 1)[0].casefold() if eff_ent.rel_path else ""
+            if first_seg in _RESERVED_STORAGE_SEGS_CF:
                 continue
         kept_entries.append(ent)
     if len(kept_entries) == len(spec.entries):
@@ -3408,9 +3509,11 @@ class VfsReadonlyTaskGroup(TaskGroup):
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         caller_mod = resolve_active_caller_module()
         cross_ws = is_active_cross_workspace_call()
-        private_schemes = set(_PRIVATE_INTERNAL_URI_SCHEMES)
-        if cross_ws:
-            private_schemes = private_schemes | {"storage.local", "cache"}
+        private_schemes = (
+            (_PRIVATE_INTERNAL_URI_SCHEMES | {"storage.local", "cache"})
+            if cross_ws
+            else _SAME_WS_DENIED_URI_SCHEMES
+        )
         enforce_filter = cross_ws or caller_mod != CORE_MODULE_ID
         rules: list[JsonValue] = []
         for r in kernel.mount_table.list_rules():
@@ -3511,9 +3614,11 @@ class VfsReadonlyTaskGroup(TaskGroup):
         kernel = _resolve_bound_kernel(self, ctx.workspace_root)
         caller_mod = resolve_active_caller_module()
         cross_ws = is_active_cross_workspace_call()
-        private_schemes = set(_PRIVATE_INTERNAL_URI_SCHEMES)
-        if cross_ws:
-            private_schemes = private_schemes | {"storage.local", "cache"}
+        private_schemes = (
+            (_PRIVATE_INTERNAL_URI_SCHEMES | {"storage.local", "cache"})
+            if cross_ws
+            else _SAME_WS_DENIED_URI_SCHEMES
+        )
         enforce_filter = cross_ws or caller_mod != CORE_MODULE_ID
         raw_entries = kernel.mount_table.check_health()
         all_ok = all(e.healthy for e in raw_entries if not (enforce_filter and e.scheme in private_schemes))
@@ -4426,6 +4531,46 @@ class CoreSystemModule(Module):
                 f"Source URI '{parsed_uri}' does not resolve to an accessible physical directory.",
             )
         return kernel.compile_module_source_contracts(mid, src_hp)
+
+    @task(
+        name="core.tasks.list",
+        summary="List registered workspace tasks metadata",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+    )
+    def tasks_list(self, req: TasksListInput, ctx: TaskContext) -> JsonObject:
+        """入req,ctx->依可選模組過濾並排序列出已註冊任務元資料->回JsonObject"""
+        filter_mod: Optional[ModuleId] = None
+        if req.module_id is not None:
+            try:
+                raw_mid = require_pure_str(req.module_id, "TasksListInput.module_id", non_empty=True).strip()
+                filter_mod = ModuleId(raw_mid)
+            except ValueError as exc:
+                raise YscbError(
+                    ErrorCode.CODEC_VALIDATION_FAILED,
+                    f"Invalid module_id '{req.module_id}': {exc}",
+                ) from exc
+        kernel = _resolve_bound_kernel(self, ctx.workspace_root)
+        items: list[JsonValue] = []
+        for spec in sorted(kernel.list_route_specs(), key=lambda s: s.task_id.value):
+            if filter_mod is not None and spec.task_id.module_id != filter_mod:
+                continue
+            cli_path_val: list[JsonValue] = list(spec.cli.command_path) if spec.cli is not None else []
+            items.append(
+                {
+                    "task_id": spec.task_id.value,
+                    "module_id": spec.task_id.module_id.value,
+                    "cli_path": cli_path_val,
+                    "exposure": spec.exposure.value,
+                    "security": spec.security_tier.value,
+                    "summary": spec.cli.summary if spec.cli is not None else "",
+                }
+            )
+        return {
+            "module_id": filter_mod.value if filter_mod is not None else None,
+            "count": len(items),
+            "tasks": items,
+        }
 
     @task(
         name="core.space.list",

@@ -95,7 +95,26 @@ _MODULE_ISOLATED_SCHEMES: Final[frozenset[str]] = frozenset(
 _MODULE_READ_ISOLATED_SCHEMES: Final[frozenset[str]] = frozenset(
     {
         "config.local",
-        "storage.local",
+    }
+)
+_KERNEL_READ_DENIED_SCHEMES: Final[frozenset[str]] = frozenset(
+    {
+        "yscb",
+        "yscb.venv",
+        "snapshot",
+        "module.mirror",
+    }
+)
+_KERNEL_SUBTREE_READ_DENIED_SCHEMES: Final[frozenset[str]] = frozenset(
+    {
+        "yscb.venv",
+        "snapshot",
+        "module.mirror",
+    }
+)
+_HOST_SECRET_FILENAMES: Final[frozenset[str]] = frozenset(
+    {
+        "yscb.config.local.json",
     }
 )
 _HOST_CONTROL_FILENAMES: Final[frozenset[str]] = frozenset(
@@ -324,18 +343,20 @@ def _compute_effective_covering_schemes(
 def _is_foreign_read_isolated_uri(
     cfg: _VfsScopeConfig,
     candidate_uri: SemanticUri,
-    *,
-    allow_storage_local_root: bool,
 ) -> bool:
-    """接收 `_VfsScopeConfig`、URI 與根放行旗標 → 檢查是否命中 `yscb` 暫存區或他模組 `config.local`/`storage.local`（無 I/O）→ 隔離回傳 `True` 否則 `False`。"""
+    """接收 `_VfsScopeConfig` 與 URI → 檢查是否命中 `yscb` 暫存區、`yscb.host` 機密檔或他模組/根 `config.local`（無 I/O）→ 隔離回傳 `True` 否則 `False`。"""
     if candidate_uri.scheme == "yscb" and candidate_uri.rel_path:
-        y_first = candidate_uri.rel_path.split("/", 1)[0].lower()
+        y_first = candidate_uri.rel_path.split("/", 1)[0].casefold()
         if y_first == ".temp" or y_first.startswith((".staging_", ".tmp_")):
+            return True
+    if candidate_uri.scheme == "yscb.host" and candidate_uri.rel_path:
+        h_first = candidate_uri.rel_path.split("/", 1)[0].casefold()
+        if h_first in _HOST_SECRET_FILENAMES:
             return True
     if candidate_uri.scheme not in _MODULE_READ_ISOLATED_SCHEMES:
         return False
     if not candidate_uri.rel_path:
-        return not (allow_storage_local_root and candidate_uri.scheme == "storage.local")
+        return True
     first_seg = candidate_uri.rel_path.split("/", 1)[0]
     return first_seg != cfg.module_id.value
 
@@ -344,23 +365,30 @@ def _check_scheme_read_error(
     cfg: _VfsScopeConfig,
     bound: SemanticUri,
     route: VfsMountRouteInfo,
-    *,
-    allow_storage_local_root: bool = False,
 ) -> Optional[ErrorCode]:
-    """接收 `_VfsScopeConfig`、URI 與路由 → 核心放行，模組查涵蓋掛載（含鎖，無 I/O）驗讀取隔離 → 允許回傳 `None`，越權回傳 `ACCESS_DENIED`。"""
+    """接收 `_VfsScopeConfig`、URI 與路由 → 核心放行，模組以兩層判定檢查直接入口與涵蓋掛載之讀黑名單（含鎖，無 I/O）→ 允許回傳 `None`，越權回傳 `ACCESS_DENIED`。"""
     if cfg.is_kernel:
         return None
-    allow_root = (
-        allow_storage_local_root
-        and bound == SemanticUri("storage.local", "")
-        and route.terminal_uri == SemanticUri("storage.local", "")
-    )
     for candidate_uri in (bound, route.terminal_uri):
-        if _is_foreign_read_isolated_uri(cfg, candidate_uri, allow_storage_local_root=allow_root):
+        if candidate_uri.scheme in _KERNEL_READ_DENIED_SCHEMES or _is_foreign_read_isolated_uri(cfg, candidate_uri):
             return ErrorCode.ACCESS_DENIED
     if route.unmasked_host_path is not None:
-        for _m_scheme, m_uri in cfg.mount_table.iter_covering_mounts(route.unmasked_host_path):
-            if _is_foreign_read_isolated_uri(cfg, m_uri, allow_storage_local_root=allow_root):
+        covering = cfg.mount_table.iter_covering_mounts(route.unmasked_host_path)
+        if covering:
+            for _m_scheme, m_uri in covering:
+                if _is_foreign_read_isolated_uri(cfg, m_uri):
+                    return ErrorCode.ACCESS_DENIED
+            root_len_by_scheme = {
+                m_sch: len(m_root.comparison_key.rstrip("/\\"))
+                for m_sch, m_root in vfs_list_physical_mount_roots(cfg.mount_table)
+            }
+            deepest_schs, _exempt_host, _exempt_yscb = _compute_effective_covering_schemes(
+                covering,
+                root_len_by_scheme,
+            )
+            if (deepest_schs & _KERNEL_SUBTREE_READ_DENIED_SCHEMES) or (
+                deepest_schs == frozenset({"yscb"})
+            ):
                 return ErrorCode.ACCESS_DENIED
     return None
 
@@ -369,16 +397,9 @@ def _assert_scheme_read_allowed(
     cfg: _VfsScopeConfig,
     bound: SemanticUri,
     route: VfsMountRouteInfo,
-    *,
-    allow_storage_local_root: bool = False,
 ) -> None:
     """接收 `_VfsScopeConfig`、URI 與路由 → 呼叫 `_check_scheme_read_error` 驗讀取隔離（無 I/O）→ 通過回傳 `None`，遭拒拋 `YscbError(ACCESS_DENIED)`。"""
-    err_code = _check_scheme_read_error(
-        cfg,
-        bound,
-        route,
-        allow_storage_local_root=allow_storage_local_root,
-    )
+    err_code = _check_scheme_read_error(cfg, bound, route)
     if err_code is not None:
         raise YscbError(
             err_code,
@@ -725,7 +746,7 @@ def _select_deepest_allowed_mounts(
     target_hp: HostPath,
     raw_label: str,
 ) -> tuple[tuple[str, SemanticUri], ...]:
-    """接收 `_VfsScopeConfig`、`HostPath` 與標籤 → 查涵蓋掛載（含鎖），核心排共址 `yscb.host`、模組擋控制面與核心掛載 → 回傳最深 `(scheme, SemanticUri)`，越權拋 `YscbError`。"""
+    """接收 `_VfsScopeConfig`、`HostPath` 與標籤 → 查涵蓋掛載（含鎖），核心排共址 `yscb.host`、模組擋讀取隔離與四純內核掛載 → 回傳最深 `(scheme, SemanticUri)`，越權拋 `YscbError`。"""
     covering = cfg.mount_table.iter_covering_mounts(target_hp)
     if not covering:
         raise YscbError(
@@ -743,31 +764,28 @@ def _select_deepest_allowed_mounts(
         has_coloc_k = ("project" in deepest_k_schs) and ("yscb.host" in deepest_k_schs)
         return tuple((m_sch, m_uri) for m_sch, m_uri in deepest_k if not (m_sch == "yscb.host" and has_coloc_k))
 
-    cov_map = dict(covering)
-    if "project" in cov_map and _is_project_control_uri(cov_map["project"]):
-        raise YscbError(
-            ErrorCode.ACCESS_DENIED,
-            f"Module '{cfg.module_id}' cannot resolve control-plane path '{raw_label}'.",
-        )
-    if "yscb.host" in cov_map and _is_host_control_uri(cov_map["yscb.host"]):
-        raise YscbError(
-            ErrorCode.ACCESS_DENIED,
-            f"Module '{cfg.module_id}' cannot resolve control-plane path '{raw_label}'.",
-        )
-    deepest_schemes, exempt_host, exempt_yscb = _compute_effective_covering_schemes(covering, root_len_by_scheme)
-    for m_sch in deepest_schemes:
-        if m_sch in _KERNEL_ONLY_SCHEMES:
+    for _m_sch, m_uri in covering:
+        if _is_foreign_read_isolated_uri(cfg, m_uri):
             raise YscbError(
                 ErrorCode.ACCESS_DENIED,
-                f"Module '{cfg.module_id}' cannot resolve path '{raw_label}' inside protected mount '{m_sch}://'.",
+                f"Module '{cfg.module_id}' cannot resolve protected path '{raw_label}'.",
             )
+    deepest_schemes, exempt_host, exempt_yscb = _compute_effective_covering_schemes(covering, root_len_by_scheme)
+    if (deepest_schemes & _KERNEL_SUBTREE_READ_DENIED_SCHEMES) or (
+        deepest_schemes == frozenset({"yscb"})
+    ):
+        blocked_sch = sorted(deepest_schemes & _KERNEL_READ_DENIED_SCHEMES)[0]
+        raise YscbError(
+            ErrorCode.ACCESS_DENIED,
+            f"Module '{cfg.module_id}' cannot resolve path '{raw_label}' inside protected mount '{blocked_sch}://'.",
+        )
     eff_candidates = tuple(
         (m_sch, m_uri)
         for m_sch, m_uri in covering
         if not (m_sch == "yscb.host" and exempt_host)
         and not (m_sch == "yscb" and exempt_yscb)
         and m_sch in deepest_schemes
-        and m_sch not in _KERNEL_ONLY_SCHEMES
+        and m_sch not in _KERNEL_READ_DENIED_SCHEMES
     )
     return eff_candidates
 
@@ -1514,11 +1532,11 @@ class ScopedVfs:
         return _filter_readable_entries(cfg, raw_entries)
 
     def try_get_physical_path(self, uri: SemanticUri | str) -> Optional[HostPath]:
-        """接收 `SemanticUri | str` → 驗讀取隔離（允探 `storage.local://` 根）後查實體路徑（無寫入）→ 實體回傳 `HostPath`、虛擬 `None`，越權拋 `YscbError`。"""
+        """接收 `SemanticUri | str` → 驗讀取隔離後查實體路徑（無寫入）→ 實體回傳 `HostPath`、虛擬 `None`，越權拋 `YscbError`。"""
         cfg = self._cfg()
         bound = self.bind_uri(uri)
         route = vfs_inspect_mount_route(cfg.mount_table, bound)
-        _assert_scheme_read_allowed(cfg, bound, route, allow_storage_local_root=True)
+        _assert_scheme_read_allowed(cfg, bound, route)
         return route.provider.try_get_physical_path(bound)
 
     def glob(self, uri_dir: SemanticUri | str, pattern: str) -> tuple[SemanticUri, ...]:
@@ -1559,7 +1577,7 @@ class ScopedVfs:
         cfg = self._cfg()
         if "://" in clean:
             bound = self.bind_uri(clean)
-            if not cfg.is_kernel and bound.scheme in _KERNEL_ONLY_SCHEMES:
+            if not cfg.is_kernel and bound.scheme in _KERNEL_READ_DENIED_SCHEMES:
                 raise YscbError(
                     ErrorCode.ACCESS_DENIED,
                     f"Module '{cfg.module_id}' is not permitted to resolve protected URI '{bound}'.",
@@ -1578,7 +1596,7 @@ class ScopedVfs:
                     visited_schemes: set[str] = set()
                     while cur_scheme not in visited_schemes:
                         visited_schemes.add(cur_scheme)
-                        if not cfg.is_kernel and cur_scheme in _KERNEL_ONLY_SCHEMES:
+                        if not cfg.is_kernel and cur_scheme in _KERNEL_READ_DENIED_SCHEMES:
                             raise YscbError(
                                 ErrorCode.ACCESS_DENIED,
                                 f"Module '{cfg.module_id}' is not permitted to resolve protected URI '{bound}'.",
@@ -1590,7 +1608,8 @@ class ScopedVfs:
                     raise
                 raise YscbError(ErrorCode.ACCESS_DENIED, f"Mount scheme is unavailable for '{bound}': {exc.detail.message}") from exc
             if not cfg.is_kernel and (
-                bound.scheme in _KERNEL_ONLY_SCHEMES or route.terminal_uri.scheme in _KERNEL_ONLY_SCHEMES
+                bound.scheme in _KERNEL_READ_DENIED_SCHEMES
+                or route.terminal_uri.scheme in _KERNEL_READ_DENIED_SCHEMES
             ):
                 raise YscbError(
                     ErrorCode.ACCESS_DENIED,
@@ -1634,7 +1653,8 @@ class ScopedVfs:
         chosen_uri = next((m_uri for m_sch, m_uri in candidates if m_sch == "project"), candidates[0][1])
         chosen_route = vfs_inspect_mount_route(cfg.mount_table, chosen_uri)
         if not cfg.is_kernel and (
-            chosen_uri.scheme in _KERNEL_ONLY_SCHEMES or chosen_route.terminal_uri.scheme in _KERNEL_ONLY_SCHEMES
+            chosen_uri.scheme in _KERNEL_READ_DENIED_SCHEMES
+            or chosen_route.terminal_uri.scheme in _KERNEL_READ_DENIED_SCHEMES
         ):
             raise YscbError(
                 ErrorCode.ACCESS_DENIED,
@@ -1668,7 +1688,7 @@ class ScopedVfs:
         if not cfg.is_kernel:
             covering = cfg.mount_table.iter_covering_mounts(src_hp)
             for _m_sch, m_uri in covering:
-                if _is_foreign_read_isolated_uri(cfg, m_uri, allow_storage_local_root=False):
+                if _is_foreign_read_isolated_uri(cfg, m_uri):
                     raise YscbError(ErrorCode.ACCESS_DENIED, f"Module '{cfg.module_id}' cannot import foreign private path '{src_dir}'.")
             if covering:
                 phys_roots = {

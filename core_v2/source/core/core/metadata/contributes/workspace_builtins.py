@@ -386,7 +386,7 @@ def is_control_plane_reserved_path(
                 return True
             if allow_any_module_storage:
                 if not (
-                    len(norm_segs) >= 3
+                    len(norm_segs) >= 2
                     and top in ("storage", "storage.local", ".cache")
                 ):
                     return True

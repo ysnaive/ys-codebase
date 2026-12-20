@@ -6738,6 +6738,171 @@ class TestMetadataPackaging(LogicalTestFixture):
     def test_dag_convergence_aggregator_and_solver(self) -> None:
         _verify_dag_convergence_aggregator_and_solver(self.temp_dir)
 
+    def test_uri_scheme_config_binding_semantic_uri_and_storage_root_boundary(self) -> None:
+        _verify_uri_scheme_config_binding_semantic_uri_and_storage_root_boundary(self.temp_dir)
+
+
+def _verify_uri_scheme_config_binding_semantic_uri_and_storage_root_boundary(base_root: Path) -> None:
+    from core.metadata.contributes.workspace_builtins import is_control_plane_reserved_path
+
+    ws = base_root / "uri_cfg_bind_semantic"
+    host_p = ws / "host"
+    yscb_p = host_p / ".yscb"
+    proj_p = host_p / "project"
+    for d in (
+        host_p,
+        proj_p,
+        yscb_p / ".modules" / "docmod" / "contributes",
+        yscb_p / ".modules" / "core" / "contributes",
+        yscb_p / "config" / "core",
+        yscb_p / "config" / "docmod",
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+    host_hp = HostPath(host_p)
+    yscb_hp = HostPath(yscb_p)
+    proj_hp = HostPath(proj_p)
+
+    (host_p / "yscb.config.json").write_text(
+        json.dumps({"yscb_root": ".yscb", "default_provider": "file://local", "installed_modules": {}}),
+        encoding="utf-8",
+    )
+    (yscb_p / "config" / "core" / "config.project.json").write_text(
+        json.dumps({"project_root": "project"}),
+        encoding="utf-8",
+    )
+    (yscb_p / "config" / "docmod" / "config.project.json").write_text(
+        json.dumps(
+            {
+                "std_dir": "storage.local://@/published/standards",
+                "proj_dir": "project://docs/specs",
+                "undef_dir": "!undefined",
+                "empty_dir": "   ",
+                "bad_uri": "project://../escape",
+                "foreign_stg": "storage.local://other/secret",
+                "cfg_local": "config.local://other/secret",
+                "kernel_dir": "yscb://.modules",
+                "core_ref": "storage.local://@/core_bound",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (yscb_p / ".modules" / "docmod" / "contributes" / "core.json").write_text(
+        json.dumps(
+            {
+                "uri_schemes": {
+                    "docmod.std": {"config_binding": "docmod.std_dir"},
+                    "docmod.proj": {"config_binding": "docmod.proj_dir"},
+                    "docmod.undef": {"config_binding": "docmod.undef_dir"},
+                    "docmod.empty": {"config_binding": "docmod.empty_dir"},
+                    "docmod.bad": {"config_binding": "docmod.bad_uri"},
+                    "docmod.foreign": {"config_binding": "docmod.foreign_stg"},
+                    "docmod.cfgloc": {"config_binding": "docmod.cfg_local"},
+                    "docmod.kdir": {"config_binding": "docmod.kernel_dir"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (yscb_p / ".modules" / "core" / "contributes" / "core.json").write_text(
+        json.dumps(
+            {
+                "uri_schemes": {
+                    "core.mod_data": {"config_binding": "docmod.core_ref"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    manifests = (
+        ModuleManifest(id=ModuleId("core"), version=SemVer4.parse("2.0.0.0"), description="core"),
+        ModuleManifest(id=ModuleId("docmod"), version=SemVer4.parse("2.0.0.0"), description="docmod"),
+    )
+    agg = ContributesAggregator(
+        yscb_root=yscb_hp,
+        manifests=manifests,
+        live_specs={ModuleId("core"): core_builtin_extension_points()},
+    )
+    core_agg = agg.aggregate(ModuleId("core"), strict=False)
+    cfg_store = ConfigStore(host_dir=host_hp, yscb_root=yscb_hp)
+    specs = {s.scheme: s for s in extract_validated_uri_schemes(host_hp, cfg_store, core_agg)}
+
+    check(
+        "docmod.std" in specs
+        and specs["docmod.std"].target_uri == SemanticUri("storage.local", "docmod/published/standards")
+        and specs["docmod.std"].target_path is None,
+        f"Expected docmod.std to resolve @/ SemanticUri in config_binding: {specs.get('docmod.std')}",
+    )
+    check(
+        "docmod.proj" in specs
+        and specs["docmod.proj"].target_uri == SemanticUri("project", "docs/specs")
+        and specs["docmod.proj"].target_path is None,
+        f"Expected docmod.proj to resolve project:// SemanticUri: {specs.get('docmod.proj')}",
+    )
+    check(
+        "core.mod_data" in specs
+        and specs["core.mod_data"].target_uri == SemanticUri("storage.local", "docmod/core_bound")
+        and specs["core.mod_data"].target_path is None,
+        f"Expected core-owned config_binding to bind @/ via bound_mod_id: {specs.get('core.mod_data')}",
+    )
+    for unbound_name in ("docmod.undef", "docmod.empty"):
+        check(
+            unbound_name in specs
+            and specs[unbound_name].target_uri is None
+            and specs[unbound_name].target_path is None,
+            f"Expected {unbound_name} to remain unbound: {specs.get(unbound_name)}",
+        )
+    for dropped_name in ("docmod.bad", "docmod.foreign", "docmod.cfgloc", "docmod.kdir"):
+        check(
+            dropped_name not in specs,
+            f"Invalid or unauthorized SemanticUri config_binding '{dropped_name}' must be discarded: {specs.get(dropped_name)}",
+        )
+
+    for allowed_rel in (
+        ("storage", "mod_a"),
+        ("storage.local", "mod_a"),
+        (".cache", "mod_a"),
+        ("storage.local", "mod_a", "data.db"),
+    ):
+        check(
+            is_control_plane_reserved_path(
+                HostPath(yscb_p.joinpath(*allowed_rel)),
+                yscb_root=yscb_hp,
+                host_dir=host_hp,
+                project_root=proj_hp,
+                allow_any_module_storage=True,
+            )
+            is False,
+            f"2-segment or deeper valid module storage path must be allowed: {allowed_rel}",
+        )
+    for reserved_rel in (
+        ("storage",),
+        ("storage.local",),
+        (".cache",),
+        ("storage", "core"),
+        ("storage", "project"),
+        ("storage.local", "core"),
+        ("storage.local", "project"),
+        (".cache", "wheels"),
+        (".cache", "locks"),
+        (".cache", "daemon"),
+        (".cache", "logs"),
+        ("storage.local", "BAD_UPPER"),
+        ("config", "mod_a"),
+        ("config.local", "mod_a"),
+    ):
+        check(
+            is_control_plane_reserved_path(
+                HostPath(yscb_p.joinpath(*reserved_rel)),
+                yscb_root=yscb_hp,
+                host_dir=host_hp,
+                project_root=proj_hp,
+                allow_any_module_storage=True,
+            )
+            is True,
+            f"Bare root or reserved second segment must remain blocked: {reserved_rel}",
+        )
+
 
 def _verify_dag_convergence_aggregator_and_solver(base_root: Path) -> None:
     ws_dir = base_root / "dag_conv_agg"

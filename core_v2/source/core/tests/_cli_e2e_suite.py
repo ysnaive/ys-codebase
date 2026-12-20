@@ -80,6 +80,7 @@ from core.surface.bootstrap import (
     SpaceAckCursorInput,
     SpaceScanInput,
     SystemResultView,
+    TasksListInput,
     WorkspaceKernel,
     WorkspaceKernelFactory,
 )
@@ -5989,13 +5990,18 @@ def run_cli_bootstrap_and_obs_group(suite_dir: Path) -> None:
                 {"module": "victim", "key": "api_token"},
             )
             check(
-                not r_foreign_get.ok and r_foreign_get.error is not None and r_foreign_get.error.code == ErrorCode.ACCESS_DENIED,
-                f"Expected ACCESS_DENIED when non-core module reads sibling config.local secret: {r_foreign_get}",
+                r_foreign_get.ok
+                and isinstance(r_foreign_get.value, Mapping)
+                and r_foreign_get.value.get("data", {}).get("value") == "[REDACTED]"
+                and "secret-token-xyz" not in json.dumps(r_foreign_get.value),
+                f"Expected redacted same-workspace read when non-core module reads sibling config.local secret: {r_foreign_get}",
             )
             r_list_all = ctx.call(TaskId("core.config.list"), {})
             check(
-                not r_list_all.ok and r_list_all.error is not None and r_list_all.error.code == ErrorCode.ACCESS_DENIED,
-                f"Expected ACCESS_DENIED when non-core module dumps all module configs: {r_list_all}",
+                r_list_all.ok
+                and isinstance(r_list_all.value, Mapping)
+                and "secret-token-xyz" not in json.dumps(r_list_all.value),
+                f"Expected redacted same-workspace core.config.list to succeed without leaking secrets: {r_list_all}",
             )
             r_clean_all = ctx.call(TaskId("core.fs.clean"), {})
             check(
@@ -8256,8 +8262,9 @@ def _verify_agent_ci_spoof_fast_hot_and_uri_masking(suite_dir: Path, prov_dir: P
     ulist_items = json.loads(cp_ulist.stdout)["value"]["data"]["schemes"]
     listed_names = {item["scheme"] for item in ulist_items}
     check(
-        not ({"config.local", "yscb", "yscb.host", "module", "snapshot"} & listed_names),
-        f"Private kernel schemes leaked in uri list: {listed_names}",
+        not ({"config.local", "yscb", "yscb.venv", "snapshot", "module.mirror"} & listed_names)
+        and {"yscb.host", "module"} <= listed_names,
+        f"Expected same-ws uri list to hide kernel-only/secret schemes and expose yscb.host/module: {listed_names}",
     )
     cfg_entry = next(item for item in ulist_items if item["scheme"] == "config")
     check(isinstance(cfg_entry.get("target_path"), str), f"CLI uri list expected config target_path: {cfg_entry}")
@@ -8667,18 +8674,30 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
     def _probe_masked_paths(ctx: TaskContext) -> dict[str, object]:
         r_env = ctx.call("core.env.list", {}, routing_policy=ClientRoutingPolicy.FORCE_COLD)
         r_fl_bare = ctx.call("core.file_lock.status", {"path": str(syn_ws / "yscb.config.json")}, target_workspace=HostPath(syn_ws / ".yscb"), routing_policy=ClientRoutingPolicy.FORCE_COLD)
-        uri_exists_ok = False
+        venv_vfs_denied = False
         if r_env.ok and isinstance(r_env.value, Mapping) and isinstance(r_env.value.get("data"), Mapping):
             envs_val = r_env.value["data"].get("environments", [])
             if isinstance(envs_val, list):
                 for row in envs_val:
                     if isinstance(row, Mapping):
                         uris = row.get("site_packages_uris", [])
-                        if isinstance(uris, list) and uris and all(isinstance(u, str) and ctx.vfs.exists(u) for u in uris):
-                            uri_exists_ok = True
+                        if isinstance(uris, list) and uris:
+                            all_denied = True
+                            for u in uris:
+                                if not isinstance(u, str):
+                                    all_denied = False
+                                    break
+                                try:
+                                    _ = ctx.vfs.exists(u)
+                                    all_denied = False
+                                except YscbError as exc_v:
+                                    if exc_v.detail.code != ErrorCode.ACCESS_DENIED:
+                                        all_denied = False
+                            if all_denied:
+                                venv_vfs_denied = True
         return {
             "env_val": r_env.value,
-            "uri_exists_ok": uri_exists_ok,
+            "venv_vfs_denied": venv_vfs_denied,
             "bare_ok": r_fl_bare.ok,
             "bare_code": r_fl_bare.error.code.value if r_fl_bare.error else "",
         }
@@ -8697,7 +8716,10 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
         check(mk_res.ok and isinstance(mk_res.value, Mapping), f"mask_probe failed: {mk_res}")
         if isinstance(mk_res.value, Mapping):
             check(mk_res.value.get("bare_ok") is False and mk_res.value.get("bare_code") == "access_denied")
-            check(mk_res.value.get("uri_exists_ok") is True, f"Same-workspace module must receive valid readable site_packages_uris: {mk_res.value}")
+            check(
+                mk_res.value.get("venv_vfs_denied") is True,
+                f"Non-core ScopedVfs must deny direct yscb.venv:// reads while env.list still exposes metadata: {mk_res.value}",
+            )
             env_doc = mk_res.value.get("env_val")
             if isinstance(env_doc, Mapping) and isinstance(env_doc.get("data"), Mapping):
                 envs_list = env_doc["data"].get("environments", [])
@@ -8796,12 +8818,14 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
             st_data = st_out.value.get("data")
             if isinstance(st_data, Mapping):
                 st_visible = isinstance(st_data.get("host_dir"), str) and isinstance(st_data.get("yscb_root"), str)
-        ms_foreign = ctx.call("core.space.match_spaces", {"target": "cache://automod/x.txt"})
+        ms_cache = ctx.call("core.space.match_spaces", {"target": "cache://automod/x.txt"})
+        ms_secret = ctx.call("core.space.match_spaces", {"target": "config.local://automod/config.local.json"})
         sc_foreign = ctx.call("core.space.scan", {"space_id": "automod/docs", "force": True})
         return {
             "providers_visible": any(isinstance(p, str) and bool(p) for p in prov_vals),
             "status_paths_visible": st_visible,
-            "foreign_match_denied": (not ms_foreign.ok and ms_foreign.error is not None and ms_foreign.error.code == ErrorCode.ACCESS_DENIED),
+            "foreign_cache_match_ok": ms_cache.ok,
+            "foreign_secret_match_denied": (not ms_secret.ok and ms_secret.error is not None and ms_secret.error.code == ErrorCode.ACCESS_DENIED),
             "foreign_scan_denied": (not sc_foreign.ok and sc_foreign.error is not None and sc_foreign.error.code == ErrorCode.ACCESS_DENIED),
         }
 
@@ -8816,9 +8840,10 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
             and isinstance(iso_res.value, Mapping)
             and iso_res.value.get("providers_visible") is True
             and iso_res.value.get("status_paths_visible") is True
-            and iso_res.value.get("foreign_match_denied") is True
+            and iso_res.value.get("foreign_cache_match_ok") is True
+            and iso_res.value.get("foreign_secret_match_denied") is True
             and iso_res.value.get("foreign_scan_denied") is True,
-            f"Expected same-workspace status paths visible and foreign space access isolated from non-core module: {iso_res}",
+            f"Expected same-workspace cache match allowed while config.local and foreign scan stay isolated: {iso_res}",
         )
     finally:
         iso_k.close()
@@ -8945,7 +8970,9 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
     vis_ws = syn_ws.parent / "space_vis_isolation_ws"
     (vis_ws / ".yscb" / ".modules" / "privowner" / "contributes").mkdir(parents=True, exist_ok=True)
     (vis_ws / ".yscb" / "storage.local" / "privowner" / "priv_data").mkdir(parents=True, exist_ok=True)
-    (vis_ws / ".yscb" / "storage.local" / "privowner" / "priv_data" / "secret.txt").write_text("classified", encoding="utf-8")
+    (vis_ws / ".yscb" / "storage.local" / "privowner" / "priv_data" / "shared.txt").write_text("shared-local", encoding="utf-8")
+    (vis_ws / ".yscb" / "config.local" / "privowner" / "priv_cfg").mkdir(parents=True, exist_ok=True)
+    (vis_ws / ".yscb" / "config.local" / "privowner" / "priv_cfg" / "secret.txt").write_text("classified", encoding="utf-8")
     (vis_ws / ".yscb" / "config" / "core").mkdir(parents=True, exist_ok=True)
     (vis_ws / ".yscb" / "config" / "core" / "config.project.json").write_text('{"project_root": "./proj"}', encoding="utf-8")
     (vis_ws / "proj" / "pub_data").mkdir(parents=True, exist_ok=True)
@@ -8970,8 +8997,9 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
         json.dumps(
             {
                 "spaces": {
-                    "vault": {"entries": ["storage.local://privowner/priv_data"], "include": ["**"]},
-                    "mixed": {"entries": ["project://pub_data", "storage.local://privowner/priv_data"], "include": ["**"]},
+                    "vault": {"entries": ["config.local://privowner/priv_cfg"], "include": ["**"]},
+                    "local_pub": {"entries": ["storage.local://privowner/priv_data"], "include": ["**"]},
+                    "mixed": {"entries": ["project://pub_data", "config.local://privowner/priv_cfg"], "include": ["**"]},
                     "open": {"entries": ["project://pub_data"], "include": ["**"]},
                 }
             }
@@ -8987,6 +9015,7 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
             _ = self
             ls_priv = ctx.call("core.fs.ls", {"space_id": "privowner/vault"}, routing_policy=ClientRoutingPolicy.FORCE_COLD)
             hash_priv = ctx.call("core.fs.hash", {"space_id": "privowner/vault", "rel_path": "secret.txt"}, routing_policy=ClientRoutingPolicy.FORCE_COLD)
+            ls_local_pub = ctx.call("core.fs.ls", {"space_id": "privowner/local_pub"}, routing_policy=ClientRoutingPolicy.FORCE_COLD)
             diff_foreign = ctx.call(
                 "core.fs.diff",
                 {"space_id": "privowner/open", "consumer": "privowner:worker"},
@@ -8999,6 +9028,7 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
             return {
                 "ls_priv": ls_priv.error.code.value if ls_priv.error else "ok",
                 "hash_priv": hash_priv.error.code.value if hash_priv.error else "ok",
+                "ls_local_pub": "ok" if ls_local_pub.ok else (ls_local_pub.error.code.value if ls_local_pub.error else "err"),
                 "diff_foreign": diff_foreign.error.code.value if diff_foreign.error else "ok",
                 "matched_ids": matched_ids,
                 "own_slash_cursor": any(c.consumer_id == "snooper/sub" for c in st_snap.cursors),
@@ -9033,6 +9063,7 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
             == {
                 "ls_priv": "access_denied",
                 "hash_priv": "access_denied",
+                "ls_local_pub": "ok",
                 "diff_foreign": "access_denied",
                 "matched_ids": ["core/workspace", "privowner/open"],
                 "own_slash_cursor": True,
@@ -9094,8 +9125,10 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
     )
     (comp_vis_ws / "pub_docs").mkdir(parents=True, exist_ok=True)
     (comp_vis_ws / "pub_docs" / "note.txt").write_text("public\n", encoding="utf-8")
-    (comp_vis_ws / ".yscb" / "storage.local" / "vaultmod" / "sec").mkdir(parents=True, exist_ok=True)
-    (comp_vis_ws / ".yscb" / "storage.local" / "vaultmod" / "sec" / "key.txt").write_text("secret\n", encoding="utf-8")
+    (comp_vis_ws / ".yscb" / "config.local" / "vaultmod" / "sec").mkdir(parents=True, exist_ok=True)
+    (comp_vis_ws / ".yscb" / "config.local" / "vaultmod" / "sec" / "key.txt").write_text("secret\n", encoding="utf-8")
+    (comp_vis_ws / ".yscb" / "storage.local" / "vaultmod" / "pub_local").mkdir(parents=True, exist_ok=True)
+    (comp_vis_ws / ".yscb" / "storage.local" / "vaultmod" / "pub_local" / "doc.txt").write_text("readable\n", encoding="utf-8")
     (comp_vis_ws / ".yscb" / ".modules" / "vaultmod" / "contributes").mkdir(parents=True, exist_ok=True)
     (comp_vis_ws / ".yscb" / ".modules" / "vaultmod" / "manifest.json").write_text(
         json.dumps({"schema_version": 2, "id": "vaultmod", "version": "1.0.0.0", "description": "vault"}),
@@ -9106,7 +9139,8 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
         json.dumps(
             {
                 "spaces": {
-                    "raw_priv": {"entries": ["storage.local://vaultmod/sec"], "include": ["**"]},
+                    "raw_priv": {"entries": ["config.local://vaultmod/sec"], "include": ["**"]},
+                    "shared_local": {"entries": ["storage.local://vaultmod/pub_local"], "include": ["**"]},
                     "comp_priv": {"compose": ["vaultmod/raw_priv"]},
                     "neg_priv": {"entries": ["project://pub_docs"], "include": ["**"], "compose": ["!vaultmod/raw_priv"]},
                 }
@@ -9151,6 +9185,7 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
             )
             return {
                 "has_comp_priv": "vaultmod/comp_priv" in visible_names or "vaultmod/neg_priv" in visible_names,
+                "has_shared_local": "vaultmod/shared_local" in visible_names,
                 "matched_has_neg": "vaultmod/neg_priv" in matched_pub,
                 "st_comp": st_comp.error.code.value if st_comp.error else "ok",
                 "ack_priv": ack_priv.error.code.value if ack_priv.error else "ok",
@@ -9178,6 +9213,7 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
             and comp_out.value
             == {
                 "has_comp_priv": False,
+                "has_shared_local": True,
                 "matched_has_neg": False,
                 "st_comp": "access_denied",
                 "ack_priv": "access_denied",
@@ -10317,6 +10353,7 @@ def _verify_sdk_cross_module_tasks_index_compilation(suite_dir: Path) -> None:
     finally:
         kern.close()
     _verify_schema_probes_cache_and_failopen(suite_dir)
+    _verify_same_ws_boundaries_and_tasks_list(suite_dir)
 
 
 def _verify_schema_probes_cache_and_failopen(suite_dir: Path) -> None:
@@ -10570,6 +10607,370 @@ def _verify_daemon_status_recent_bg_errors_visibility_and_masking(suite_dir: Pat
         daemon.request_shutdown(force=True)
         th_daemon.join(timeout=5.0)
         daemon_k.close()
+
+
+def _setup_same_ws_boundary_workspace(suite_dir: Path) -> tuple[HostPath, HostPath, HostPath, HostPath]:
+    """Create main and peer workspaces with target module config, secret_field, URI alias, and spaces."""
+    ws_main = suite_dir / "same_ws_boundaries_main"
+    ws_peer = suite_dir / "same_ws_boundaries_peer"
+    main_host_hp, main_root_hp = _init_minimal_workspace(ws_main)
+    peer_host_hp, peer_root_hp = _init_minimal_workspace(ws_peer)
+
+    (main_host_hp.path / "yscb.py").write_text("# stub launcher\n", encoding="utf-8")
+    (main_host_hp.path / "yscb.config.local.json").write_text(json.dumps({"yscb_root": ".yscb"}), encoding="utf-8")
+    (main_root_hp.path / "config" / "core" / "config.project.json").write_text(
+        json.dumps({"project_root": "./"}),
+        encoding="utf-8",
+    )
+
+    tgt_dir = main_root_hp.path / ".modules" / "targetmod"
+    (tgt_dir / "contributes").mkdir(parents=True, exist_ok=True)
+    (tgt_dir / "manifest.json").write_text(
+        json.dumps({"schema_version": 2, "id": "targetmod", "version": "1.0.0.0", "description": "Target module"}),
+        encoding="utf-8",
+    )
+    (tgt_dir / "module_entry.py").write_text(
+        "from dataclasses import dataclass\n"
+        "from core.surface.sdk import Module, TaskContext, secret_field, task\n\n"
+        "@dataclass(frozen=True, slots=True)\n"
+        "class TargetCfg:\n"
+        "    public_opt: str = 'default-pub'\n"
+        "    api_key: str = secret_field(default='default-sec')\n\n"
+        "class TargetMod(Module):\n"
+        "    id = 'targetmod'\n"
+        "    config = TargetCfg\n"
+        "    @task(cli='ping', name='ping', summary='Ping target module')\n"
+        "    def ping(self, ctx: TaskContext) -> str:\n"
+        "        _ = (self, ctx)\n"
+        "        return 'pong'\n",
+        encoding="utf-8",
+    )
+    (tgt_dir / "contributes" / "core.json").write_text(
+        json.dumps(
+            {
+                "uri_schemes": {
+                    "standard": {
+                        "target_uri": "storage.local://targetmod/std",
+                        "description": "Shared target standards",
+                    }
+                },
+                "spaces": {
+                    "sub_local": {"entries": ["storage.local://targetmod/std"], "include": ["**"]},
+                    "root_local": {"entries": ["storage.local://targetmod"], "include": ["**"]},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    (main_root_hp.path / "config" / "targetmod").mkdir(parents=True, exist_ok=True)
+    (main_root_hp.path / "config" / "targetmod" / "config.project.json").write_text(
+        json.dumps({"public_opt": "hello-pub", "api_key": "raw-secret-val-999"}),
+        encoding="utf-8",
+    )
+    (main_root_hp.path / "config.local" / "targetmod").mkdir(parents=True, exist_ok=True)
+    (main_root_hp.path / "config.local" / "targetmod" / "config.local.json").write_text(
+        json.dumps({"local_secret": "local-secret-888"}),
+        encoding="utf-8",
+    )
+    (main_root_hp.path / "storage.local" / "targetmod" / "std").mkdir(parents=True, exist_ok=True)
+    (main_root_hp.path / "storage.local" / "targetmod" / "item.txt").write_text("root-item\n", encoding="utf-8")
+    (main_root_hp.path / "storage.local" / "targetmod" / "std" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+    (main_root_hp.path / ".yscbignore").write_text("# internal ignore\n", encoding="utf-8")
+    (main_host_hp.path / "yscb.config.local.json").write_text("{}", encoding="utf-8")
+
+    hcfg_p = main_host_hp.path / "yscb.config.json"
+    hcfg = json.loads(hcfg_p.read_text(encoding="utf-8"))
+    hcfg.setdefault("installed_modules", {})["targetmod"] = {
+        "version": "1.0.0.0",
+        "provider": "local",
+        "installed_at": "2026-12-20T00:00:00Z",
+    }
+    hcfg_p.write_text(json.dumps(hcfg, indent=2), encoding="utf-8")
+    return (main_host_hp, main_root_hp, peer_host_hp, peer_root_hp)
+
+
+def _run_same_ws_reader_checks(ctx: TaskContext) -> dict[str, object]:
+    """Execute same-workspace non-core boundary checks for config, URI, space, and core.tasks.list."""
+    cfg_get_pub = ctx.call("core.config.get", {"module": "targetmod", "key": "public_opt"})
+    cfg_get_sec = ctx.call("core.config.get", {"module": "targetmod", "key": "api_key"})
+    cfg_list_mod = ctx.call("core.config.list", {"module": "targetmod"})
+    cfg_list_all = ctx.call("core.config.list", {})
+    cfg_inspect = ctx.call("core.config.inspect", {"module": "targetmod"})
+    cfg_set_deny = ctx.call("core.config.set", {"module": "targetmod", "key": "public_opt", "value": '"evil"', "local": False})
+    cfg_unset_deny = ctx.call("core.config.unset", {"module": "targetmod", "key": "public_opt", "local": False})
+
+    uri_list = ctx.call("core.uri.list", {})
+    uri_check = ctx.call("core.uri.check", {})
+    uri_res_sl = ctx.call("core.uri.resolve", {"uri": "storage.local://targetmod/item.txt"})
+    uri_res_std = ctx.call("core.uri.resolve", {"uri": "standard://guide.md"})
+    uri_res_host = ctx.call("core.uri.resolve", {"uri": "yscb.host://yscb.py"})
+    uri_res_mod = ctx.call("core.uri.resolve", {"uri": "module://targetmod/manifest.json"})
+    uri_res_bld = ctx.call("core.uri.resolve", {"uri": "module.build://"})
+    uri_to_sl = ctx.call("core.uri.to_uri", {"path": "storage.local://targetmod/item.txt"})
+    uri_to_host = ctx.call("core.uri.to_uri", {"path": "yscb.host://yscb.py"})
+    uri_to_mod = ctx.call("core.uri.to_uri", {"path": "module://targetmod/manifest.json"})
+    uri_to_bld = ctx.call("core.uri.to_uri", {"path": "module.build://"})
+
+    denied_uris = (
+        "config.local://targetmod/config.local.json",
+        "yscb.host://yscb.config.local.json",
+        "yscb://.temp/x",
+        "yscb.venv://env1",
+        "project://.yscb/.yscbignore",
+    )
+    denied_resolve_codes = [
+        r.error.code.value if (not r.ok and r.error is not None) else "ok"
+        for r in (ctx.call("core.uri.resolve", {"uri": u}) for u in denied_uris)
+    ]
+    denied_to_uri_codes = [
+        r.error.code.value if (not r.ok and r.error is not None) else "ok"
+        for r in (ctx.call("core.uri.to_uri", {"path": u}) for u in denied_uris)
+    ]
+
+    sp_list = ctx.call("core.space.list", {})
+    sp_files_sub = ctx.call("core.space.files", {"space_id": "targetmod/sub_local"})
+    sp_files_root = ctx.call("core.space.files", {"space_id": "targetmod/root_local"})
+    sp_st_sub = ctx.call("core.space.status", {"space_id": "targetmod/sub_local"})
+    sp_st_root = ctx.call("core.space.status", {"space_id": "targetmod/root_local"})
+    sp_diff_sub = ctx.call("core.space.diff", {"space_id": "targetmod/sub_local", "consumer": "reader:idx"})
+    sp_diff_root = ctx.call("core.space.diff", {"space_id": "targetmod/root_local", "consumer": "reader:idx"})
+
+    t_all = ctx.call("core.tasks.list", {})
+    t_filtered = ctx.call("core.tasks.list", DataclassCodec.encode_object(TasksListInput(module_id="reader")))
+    t_bad = ctx.call("core.tasks.list", {"module_id": "INVALID MODULE!"})
+    t_empty = ctx.call("core.tasks.list", {"module_id": ""})
+
+    return {
+        "cfg_get_pub": cfg_get_pub.value.get("data", {}).get("value") if (cfg_get_pub.ok and isinstance(cfg_get_pub.value, Mapping)) else None,
+        "cfg_get_sec": cfg_get_sec.value.get("data", {}).get("value") if (cfg_get_sec.ok and isinstance(cfg_get_sec.value, Mapping)) else None,
+        "cfg_list_mod_ok": cfg_list_mod.ok and "raw-secret-val-999" not in json.dumps(cfg_list_mod.value) and "local-secret-888" not in json.dumps(cfg_list_mod.value),
+        "cfg_list_all_ok": cfg_list_all.ok and "raw-secret-val-999" not in json.dumps(cfg_list_all.value) and "local-secret-888" not in json.dumps(cfg_list_all.value),
+        "cfg_inspect_eff": cfg_inspect.value.get("data", {}).get("effective") if (cfg_inspect.ok and isinstance(cfg_inspect.value, Mapping)) else None,
+        "cfg_set_code": cfg_set_deny.error.code.value if (not cfg_set_deny.ok and cfg_set_deny.error is not None) else "ok",
+        "cfg_unset_code": cfg_unset_deny.error.code.value if (not cfg_unset_deny.ok and cfg_unset_deny.error is not None) else "ok",
+        "uri_list_schemes": sorted(item["scheme"] for item in uri_list.value["data"]["schemes"]) if (uri_list.ok and isinstance(uri_list.value, Mapping)) else [],
+        "uri_check_schemes": sorted(item["scheme"] for item in uri_check.value["data"]["entries"]) if (uri_check.ok and isinstance(uri_check.value, Mapping)) else [],
+        "uri_allow_ok": all(r.ok for r in (uri_res_sl, uri_res_std, uri_res_host, uri_res_mod, uri_res_bld, uri_to_sl, uri_to_host, uri_to_mod, uri_to_bld)),
+        "uri_denied_resolve": denied_resolve_codes,
+        "uri_denied_to_uri": denied_to_uri_codes,
+        "sp_list_ids": [str(s["space_id"]) if isinstance(s, Mapping) else str(s) for s in (sp_list.value if sp_list.ok and isinstance(sp_list.value, list) else [])],
+        "sp_files_sub_ok": sp_files_sub.ok and isinstance(sp_files_sub.value, list) and len(sp_files_sub.value) == 1,
+        "sp_files_root_ok": sp_files_root.ok and isinstance(sp_files_root.value, list) and len(sp_files_root.value) >= 2,
+        "sp_st_ok": sp_st_sub.ok and sp_st_root.ok,
+        "sp_diff_ok": sp_diff_sub.ok and sp_diff_root.ok,
+        "tasks_all": t_all.value if t_all.ok else None,
+        "tasks_filtered": t_filtered.value if t_filtered.ok else None,
+        "tasks_bad_code": t_bad.error.code.value if (not t_bad.ok and t_bad.error is not None) else "ok",
+        "tasks_empty_code": t_empty.error.code.value if (not t_empty.ok and t_empty.error is not None) else "ok",
+    }
+
+
+def _verify_same_ws_boundaries_and_tasks_list(suite_dir: Path) -> None:
+    """Verify same-ws redacted config, URI read deny-list, space storage.local visibility, cross-ws guards, and core.tasks.list."""
+    log("[SURFACE-CLI] Verifying same-ws config/URI/space boundaries, cross-ws guards, and core.tasks.list...")
+    main_host_hp, main_root_hp, peer_host_hp, peer_root_hp = _setup_same_ws_boundary_workspace(suite_dir)
+
+    reader_mod = InMemoryModule("reader")
+    reader_mod.add_task("run_checks", _run_same_ws_reader_checks)
+
+    peer_mod = InMemoryModule("peer_reader")
+
+    def _run_peer_checks(ctx: TaskContext) -> dict[str, object]:
+        x_cfg_get = ctx.call("core.config.get", {"module": "targetmod", "key": "public_opt"}, target_workspace=main_root_hp, routing_policy=None)
+        x_cfg_list = ctx.call("core.config.list", {}, target_workspace=main_root_hp, routing_policy=None)
+        x_cfg_insp = ctx.call("core.config.inspect", {"module": "targetmod"}, target_workspace=main_root_hp, routing_policy=None)
+        x_cfg_core = ctx.call("core.config.get", {"module": "core", "key": "project_root"}, target_workspace=main_root_hp, routing_policy=None)
+        x_uri_list = ctx.call("core.uri.list", {}, target_workspace=main_root_hp, routing_policy=None)
+        x_uri_chk = ctx.call("core.uri.check", {}, target_workspace=main_root_hp, routing_policy=None)
+        x_uri_res = [
+            r.error.code.value if (not r.ok and r.error is not None) else "ok"
+            for r in (
+                ctx.call("core.uri.resolve", {"uri": u}, target_workspace=main_root_hp, routing_policy=None)
+                for u in ("storage.local://targetmod/item.txt", "yscb.host://yscb.py", "module://targetmod/manifest.json")
+            )
+        ]
+        x_uri_to = ctx.call("core.uri.to_uri", {"path": "storage.local://targetmod/item.txt"}, target_workspace=main_root_hp, routing_policy=None)
+        x_sp_list = ctx.call("core.space.list", {}, target_workspace=main_root_hp, routing_policy=None)
+        x_sp_files = ctx.call("core.space.files", {"space_id": "targetmod/sub_local"}, target_workspace=main_root_hp, routing_policy=None)
+        x_sp_st = ctx.call("core.space.status", {"space_id": "targetmod/sub_local"}, target_workspace=main_root_hp, routing_policy=None)
+        x_sp_diff = ctx.call("core.space.diff", {"space_id": "targetmod/sub_local", "consumer": "peer_reader:idx"}, target_workspace=main_root_hp, routing_policy=None)
+        return {
+            "x_cfg_denied": [r.error.code.value if (not r.ok and r.error is not None) else "ok" for r in (x_cfg_get, x_cfg_list, x_cfg_insp)],
+            "x_cfg_core_ok": x_cfg_core.ok,
+            "x_uri_list_schemes": sorted(item["scheme"] for item in x_uri_list.value["data"]["schemes"]) if (x_uri_list.ok and isinstance(x_uri_list.value, Mapping)) else [],
+            "x_uri_chk_schemes": sorted(item["scheme"] for item in x_uri_chk.value["data"]["entries"]) if (x_uri_chk.ok and isinstance(x_uri_chk.value, Mapping)) else [],
+            "x_uri_res": x_uri_res,
+            "x_uri_to": x_uri_to.error.code.value if (not x_uri_to.ok and x_uri_to.error is not None) else "ok",
+            "x_sp_list_ids": [str(s["space_id"]) if isinstance(s, Mapping) else str(s) for s in (x_sp_list.value if x_sp_list.ok and isinstance(x_sp_list.value, list) else [])],
+            "x_sp_denied": [r.error.code.value if (not r.ok and r.error is not None) else "ok" for r in (x_sp_files, x_sp_st, x_sp_diff)],
+        }
+
+    peer_mod.add_task("run_peer", _run_peer_checks)
+    main_k = WorkspaceKernelFactory.create(main_host_hp, main_root_hp, force_cold=True, extra_modules=(reader_mod,))
+    peer_k = WorkspaceKernelFactory.create(peer_host_hp, peer_root_hp, force_cold=True, extra_modules=(peer_mod,))
+    try:
+        main_k.ensure_installed_tasks_indices((ModuleId("targetmod"),))
+        main_k.rebuild_tasks_index_cache()
+        main_k.space_registry.set_dynamic_space(
+            ModuleId("core"),
+            "host_secret_probe",
+            SpaceSpec(
+                space_id=SpaceId.parse("core/host_secret_probe"),
+                entries=(SemanticUri.parse("yscb.host://yscb.config.local.json"),),
+                include=("**",),
+            ),
+        )
+        for sid in ("targetmod/sub_local", "targetmod/root_local"):
+            _ = main_k.dispatcher.invoke(
+                InvokeRequest(TaskId("core.space.scan"), {"space_id": sid}, main_root_hp, main_host_hp)
+            )
+
+        res = main_k.dispatcher.invoke(InvokeRequest(TaskId("reader.run_checks"), {}, main_root_hp, main_host_hp))
+        check(res.ok and isinstance(res.value, Mapping), f"reader.run_checks failed: {res}")
+        rv = res.value if isinstance(res.value, Mapping) else {}
+        check(
+            rv.get("cfg_get_pub") == "hello-pub"
+            and rv.get("cfg_get_sec") == "[REDACTED]"
+            and rv.get("cfg_list_mod_ok") is True
+            and rv.get("cfg_list_all_ok") is True
+            and isinstance(rv.get("cfg_inspect_eff"), Mapping)
+            and rv["cfg_inspect_eff"].get("public_opt") == "hello-pub"
+            and rv["cfg_inspect_eff"].get("api_key") == "[REDACTED]"
+            and rv.get("cfg_set_code") == "access_denied"
+            and rv.get("cfg_unset_code") == "access_denied",
+            f"Same-ws redacted config read / write-lock checks failed: {rv}",
+        )
+        u_list_set = set(rv.get("uri_list_schemes", []))
+        u_chk_set = set(rv.get("uri_check_schemes", []))
+        denied_schemes = {"config.local", "yscb", "yscb.venv", "snapshot", "module.mirror"}
+        check(
+            {"yscb.host", "module", "storage.local", "standard"} <= u_list_set
+            and not (denied_schemes & u_list_set)
+            and {"yscb.host", "module", "storage.local", "standard"} <= u_chk_set
+            and not (denied_schemes & u_chk_set)
+            and rv.get("uri_allow_ok") is True
+            and rv.get("uri_denied_resolve") == ["access_denied"] * 5
+            and rv.get("uri_denied_to_uri") == ["access_denied"] * 5,
+            f"Same-ws URI inspection deny-list checks failed: {rv}",
+        )
+        sp_ids = set(rv.get("sp_list_ids", []))
+        check(
+            {"targetmod/sub_local", "targetmod/root_local"} <= sp_ids
+            and "core/host_secret_probe" not in sp_ids
+            and rv.get("sp_files_sub_ok") is True
+            and rv.get("sp_files_root_ok") is True
+            and rv.get("sp_st_ok") is True
+            and rv.get("sp_diff_ok") is True,
+            f"Same-ws space storage.local (incl. 2-seg root) visibility checks failed: {rv}",
+        )
+        t_all = rv.get("tasks_all")
+        t_flt = rv.get("tasks_filtered")
+        check(
+            isinstance(t_all, Mapping)
+            and t_all.get("module_id") is None
+            and isinstance(t_all.get("tasks"), list)
+            and t_all.get("count") == len(t_all["tasks"]),
+            f"core.tasks.list payload structure invalid: {t_all}",
+        )
+        all_items = t_all["tasks"] if isinstance(t_all, Mapping) and isinstance(t_all.get("tasks"), list) else []
+        all_tids = [item["task_id"] for item in all_items if isinstance(item, Mapping)]
+        check(all_tids == sorted(all_tids), f"core.tasks.list must be sorted by task_id: {all_tids}")
+        by_tid = {item["task_id"]: item for item in all_items if isinstance(item, Mapping)}
+        check(
+            "core.list" in by_tid
+            and by_tid["core.list"].get("cli_path") == ["list"]
+            and by_tid["core.list"].get("exposure") == "cli_and_sdk"
+            and by_tid["core.list"].get("security") == "safe"
+            and bool(by_tid["core.list"].get("summary"))
+            and "core.tasks.list" in by_tid
+            and by_tid["core.tasks.list"].get("cli_path") == []
+            and by_tid["core.tasks.list"].get("exposure") == "sdk_only"
+            and by_tid["core.tasks.list"].get("security") == "safe"
+            and by_tid["core.tasks.list"].get("summary") == ""
+            and "core.watcher" in by_tid
+            and by_tid["core.watcher"].get("exposure") == "internal_trigger"
+            and "targetmod.ping" in by_tid
+            and "reader.run_checks" in by_tid,
+            f"core.tasks.list missing expected tasks or fields: {by_tid.keys()}",
+        )
+        check(
+            isinstance(t_flt, Mapping)
+            and t_flt.get("module_id") == "reader"
+            and isinstance(t_flt.get("tasks"), list)
+            and t_flt.get("count") == len(t_flt["tasks"])
+            and t_flt["count"] >= 1
+            and all(item.get("module_id") == "reader" for item in t_flt["tasks"] if isinstance(item, Mapping))
+            and rv.get("tasks_bad_code") == "codec_validation_failed"
+            and rv.get("tasks_empty_code") == "codec_validation_failed",
+            f"core.tasks.list filtering or validation failed: flt={t_flt} bad={rv.get('tasks_bad_code')} empty={rv.get('tasks_empty_code')}",
+        )
+
+        peer_res = peer_k.dispatcher.invoke(InvokeRequest(TaskId("peer_reader.run_peer"), {}, peer_root_hp, peer_host_hp))
+        check(peer_res.ok and isinstance(peer_res.value, Mapping), f"peer_reader.run_peer failed: {peer_res}")
+        pv = peer_res.value if isinstance(peer_res.value, Mapping) else {}
+        x_hidden = {"storage.local", "cache", "yscb.host", "module", "config.local", "yscb"}
+        check(
+            pv.get("x_cfg_denied") == ["access_denied"] * 3
+            and pv.get("x_cfg_core_ok") is True
+            and not (x_hidden & set(pv.get("x_uri_list_schemes", [])))
+            and not (x_hidden & set(pv.get("x_uri_chk_schemes", [])))
+            and pv.get("x_uri_res") == ["access_denied"] * 3
+            and pv.get("x_uri_to") == "access_denied"
+            and not ({"targetmod/sub_local", "targetmod/root_local"} & set(pv.get("x_sp_list_ids", [])))
+            and pv.get("x_sp_denied") == ["access_denied"] * 3,
+            f"Cross-workspace guards failed: {pv}",
+        )
+    finally:
+        peer_k.close()
+        main_k.close()
+
+    coloc_dir = suite_dir / "same_ws_coloc_ws"
+    coloc_dir.mkdir(parents=True, exist_ok=True)
+    coloc_hp = HostPath(coloc_dir)
+    (coloc_dir / "yscb.py").write_text("# coloc launcher\n", encoding="utf-8")
+    (coloc_dir / "yscb.config.json").write_text(
+        json.dumps({"yscb_root": ".", "installed_modules": {}}),
+        encoding="utf-8",
+    )
+    (coloc_dir / "config" / "core").mkdir(parents=True, exist_ok=True)
+    (coloc_dir / "config" / "core" / "config.project.json").write_text(
+        json.dumps({"project_root": "."}),
+        encoding="utf-8",
+    )
+    (coloc_dir / "yscb.config.local.json").write_text("{}", encoding="utf-8")
+    coloc_mod = InMemoryModule("coloc_reader")
+
+    def _run_coloc_checks(ctx: TaskContext) -> dict[str, object]:
+        r_proj = ctx.call("core.uri.resolve", {"uri": "project://"})
+        r_host = ctx.call("core.uri.resolve", {"uri": "yscb.host://"})
+        r_sec = ctx.call("core.uri.resolve", {"uri": "yscb.host://yscb.config.local.json"})
+        return {
+            "proj_ok": r_proj.ok,
+            "host_ok": r_host.ok,
+            "sec_code": r_sec.error.code.value if (not r_sec.ok and r_sec.error is not None) else "ok",
+        }
+
+    coloc_mod.add_task("check_coloc", _run_coloc_checks)
+    coloc_k = WorkspaceKernelFactory.create(coloc_hp, coloc_hp, force_cold=True, extra_modules=(coloc_mod,))
+    try:
+        c_res = coloc_k.dispatcher.invoke(InvokeRequest(TaskId("coloc_reader.check_coloc"), {}, coloc_hp, coloc_hp))
+        check(
+            c_res.ok
+            and isinstance(c_res.value, Mapping)
+            and c_res.value.get("proj_ok") is True
+            and c_res.value.get("host_ok") is True
+            and c_res.value.get("sec_code") == "access_denied",
+            f"Colocated workspace root URI resolution checks failed: {c_res}",
+        )
+    finally:
+        coloc_k.close()
+
+    for cli_argv in (["tasks", "list", "--json", "--cold"], ["core", "tasks", "list", "--json", "--cold"]):
+        out_buf = _MockTtyOutput(is_tty=False)
+        err_buf = _MockTtyOutput(is_tty=False)
+        rc = cli_main(cli_argv, host_dir=main_host_hp, yscb_root=main_root_hp, stdout_stream=out_buf, stderr_stream=err_buf)
+        check(rc != 0, f"core.tasks.list must not be exposed on CLI ({cli_argv}): rc={rc} out={out_buf.getvalue()!r}")
 
 
 __all__ = ("run_surface_cli_e2e_suite",)

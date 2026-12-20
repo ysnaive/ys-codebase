@@ -75,6 +75,7 @@
 | | `config set\|unset\|reload` | `CONDITIONAL` | `HYBRID` | `NONE` | 寫前 Schema 驗證、單檔原子寫入並發射 `core.config_changed` |
 | | `contributes list\|check\|inspect` | `SAFE` | `HYBRID` | `NONE` | 零匯入自省、`Strict Egress` 校驗與 `--provenance` 溯源檢視 |
 | **契約編譯** | `core.compile_contracts` (`SDK_ONLY`) | `SAFE` | `HYBRID` | `NONE` | 公開唯讀源碼契約編譯任務：驗證 `manifest.json` 並隔離編譯回傳 `tasks.index.json`、`config.schema.json` 與 `contributes/_schema.json`（Tier 1 支援 Core Python $\to$ 既有 `.venv` 兩段式回退，絕不隱式 `pip install`） |
+| **任務自省** | `core.tasks.list` (`SDK_ONLY`) | `SAFE` | `HYBRID` | `NONE` | 唯讀查詢當前工作區已註冊任務元資料（涵蓋 `core`、已安裝模組、`InMemoryModule` 與 `internal_trigger`），支援可選 `module_id` 過濾並按 `task_id` 排序，零 CLI 暴露 |
 | **URI／唯讀** | `uri list\|resolve\|to-uri\|check` | `SAFE` | `HYBRID` | `NONE` | 檢視 Scheme B 14 協議與模組自訂協議健康狀態 |
 | | `file-lock status` | `SAFE` | `HYBRID` | `NONE` | 診斷 `/readonly` 空間與單檔 OS 唯讀鎖狀態 |
 | | `file-lock sync\|lock` | `CONDITIONAL` | `HYBRID` | `NONE` | 同步施加 OS 唯讀屬性 |
@@ -260,6 +261,9 @@ class CoreSystemModule(Module):
         ...
 
     def compile_contracts(self, req: CompileContractsInput, ctx: TaskContext) -> CompileContractsOutput:
+        ...
+
+    def tasks_list(self, req: TasksListInput, ctx: TaskContext) -> JsonObject:
         ...
 
     def list_spaces(self, req: SpaceListInput, ctx: TaskContext) -> tuple[SpaceSpec, ...]:
@@ -568,6 +572,10 @@ class CompileContractsOutput:
     config_schema: Optional[JsonObject] = None
     contributes_schema: Optional[JsonObject] = None
     compiled_with: str = 'core_subprocess'
+
+@dataclass(frozen=True, slots=True)
+class TasksListInput:
+    module_id: Optional[str] = None
 
 @dataclass(frozen=True, slots=True)
 class SpaceListInput:
@@ -1085,6 +1093,7 @@ __all__: tuple[str, ...] = (
     "SpaceUpdatedEventPayload",
     "SystemKernelPort",
     "SystemResultView",
+    "TasksListInput",
     "UriFromPathInput",
     "UriResolveInput",
     "VfsReadonlyTaskGroup",

@@ -1883,6 +1883,11 @@ def _verify_covering_mounts_open_read_and_local_isolation(suite_root: Path) -> N
         target_uri=SemanticUri.parse("config.local://mod-b"),
         capabilities=VfsCapabilities.READABLE | VfsCapabilities.WRITABLE | VfsCapabilities.ENUMERABLE | VfsCapabilities.PHYSICAL_PATH,
     )
+    foreign_stg_alias = MountRule(
+        scheme="foreign.stg",
+        target_uri=SemanticUri.parse("storage.local://mod-b"),
+        capabilities=VfsCapabilities.READABLE | VfsCapabilities.WRITABLE | VfsCapabilities.ENUMERABLE | VfsCapabilities.PHYSICAL_PATH,
+    )
     mem_rule = MountRule(
         scheme="mem",
         capabilities=VfsCapabilities.READABLE | VfsCapabilities.WRITABLE | VfsCapabilities.ENUMERABLE,
@@ -1892,7 +1897,7 @@ def _verify_covering_mounts_open_read_and_local_isolation(suite_root: Path) -> N
             HostPath(sec_host),
             HostPath(sec_yscb),
             project_root=HostPath(sec_host),
-            extra_rules=(ro_plans_rule, ro_masked_rule, foreign_cfg_alias, mem_rule),
+            extra_rules=(ro_plans_rule, ro_masked_rule, foreign_cfg_alias, foreign_stg_alias, mem_rule),
         ),
         providers={"mem": MemoryVfsProvider("mem")},
     )
@@ -1965,8 +1970,14 @@ def _verify_covering_mounts_open_read_and_local_isolation(suite_root: Path) -> N
 
     mod_b.write_json("config.local://@/token.json", {"secret": "mod_b_only"})
     mod_b.write_bytes("storage.local://@/state.bin", b"private_b")
+    mod_b.write_bytes("cache://@/entry.bin", b"cache_b")
     mod_a.write_json("config.local://@/own.json", {"owner": "mod_a"})
     mod_a.write_bytes("storage.local://@/own.bin", b"private_a")
+    kern.write_text("module://mod-b/manifest.json", '{"id":"mod-b"}\n')
+    kern.write_bytes("yscb.venv://bin/py", b"venv_bin")
+    kern.write_bytes("snapshot://s1/meta.json", b"{}")
+    kern.write_bytes("module.mirror://mod-b/pkg.zip", b"PK")
+    kern.write_bytes("yscb://.temp/staging.tmp", b"tmp")
 
     check(mod_a.can_read("config.local://@/own.json") and mod_a.read_json("config.local://@/own.json") == {"owner": "mod_a"})
     with mod_a.open_read("storage.local://@/own.bin") as own_fh:
@@ -1975,31 +1986,67 @@ def _verify_covering_mounts_open_read_and_local_isolation(suite_root: Path) -> N
     with ModuleDatabase(mod_a, "storage.local://@/own.db") as own_db:
         check(own_db.verify_integrity())
 
-    for foreign_uri in (
-        "config.local://mod-b/token.json",
-        "storage.local://mod-b/state.bin",
-        "yscb://config.local/mod-b/token.json",
-        "project://.yscb/storage.local/mod-b/state.bin",
-        "foreign.cfg://token.json",
+    for readable_uri, expected_bytes in (
+        ("storage.local://mod-b/state.bin", b"private_b"),
+        ("project://.yscb/storage.local/mod-b/state.bin", b"private_b"),
+        ("foreign.stg://state.bin", b"private_b"),
+        ("cache://mod-b/entry.bin", b"cache_b"),
+        ("module://mod-b/manifest.json", b'{"id":"mod-b"}\n'),
+        ("yscb.host://yscb.py", b"kernel_yscb.py\n"),
+        ("yscb.host://yscb.config.json", b"kernel_yscb.config.json\n"),
+        ("project://yscb.config.json", b"kernel_yscb.config.json\n"),
     ):
-        check(not mod_a.can_read(foreign_uri), f"Foreign private URI must not report readable: {foreign_uri}")
-        expect_yscb_code(lambda u=foreign_uri: mod_a.read_bytes(u), ErrorCode.ACCESS_DENIED)
-        expect_yscb_code(lambda u=foreign_uri: mod_a.read_text(u), ErrorCode.ACCESS_DENIED)
-        expect_yscb_code(lambda u=foreign_uri: mod_a.read_json(u), ErrorCode.ACCESS_DENIED)
-        expect_yscb_code(lambda u=foreign_uri: mod_a.open_read(u), ErrorCode.ACCESS_DENIED)
-        expect_yscb_code(lambda u=foreign_uri: mod_a.exists(u), ErrorCode.ACCESS_DENIED)
-        expect_yscb_code(lambda u=foreign_uri: mod_a.stat(u), ErrorCode.ACCESS_DENIED)
-        expect_yscb_code(lambda u=foreign_uri: mod_a.try_get_physical_path(u), ErrorCode.ACCESS_DENIED)
+        check(mod_a.can_read(readable_uri), f"Same-workspace read-only URI must be readable: {readable_uri}")
+        check(mod_a.read_bytes(readable_uri) == expected_bytes, f"Read mismatch for {readable_uri}")
+        check(mod_a.exists(readable_uri) and mod_a.stat(readable_uri).exists, f"Stat/exists failed for {readable_uri}")
+    check(any(str(u) == "storage.local://mod-b/state.bin" for u in mod_a.iter_entries("storage.local://", recursive=True)))
+    for write_denied_uri in (
+        "storage.local://mod-b/tamper.bin",
+        "foreign.stg://tamper.bin",
+        "yscb.host://yscb.py",
+        "module://mod-b/manifest.json",
+    ):
+        check(not mod_a.can_write(write_denied_uri), f"Foreign/kernel URI must remain non-writable: {write_denied_uri}")
+        expect_yscb_code(lambda u=write_denied_uri: mod_a.write_bytes(u, b"tamper"), ErrorCode.ACCESS_DENIED)
 
-    for forbidden_root in ("config.local://", "storage.local://", "config.local://mod-b", "storage.local://mod-b"):
+    for denied_uri in (
+        "config.local://mod-b/token.json",
+        "project://.yscb/config.local/mod-b/token.json",
+        "foreign.cfg://token.json",
+        "yscb.host://yscb.config.local.json",
+        "project://yscb.config.local.json",
+        "yscb://config.local/mod-b/token.json",
+        "yscb://storage.local/mod-b/state.bin",
+        "yscb.venv://bin/py",
+        "project://.yscb/.venv/bin/py",
+        "snapshot://s1/meta.json",
+        "project://.yscb/.snapshots/s1/meta.json",
+        "module.mirror://mod-b/pkg.zip",
+        "project://.yscb/.mirror/mod-b/pkg.zip",
+        "project://.yscb/.temp/staging.tmp",
+    ):
+        check(not mod_a.can_read(denied_uri), f"Protected secret/kernel URI must not report readable: {denied_uri}")
+        expect_yscb_code(lambda u=denied_uri: mod_a.read_bytes(u), ErrorCode.ACCESS_DENIED)
+        expect_yscb_code(lambda u=denied_uri: mod_a.read_text(u), ErrorCode.ACCESS_DENIED)
+        expect_yscb_code(lambda u=denied_uri: mod_a.read_json(u), ErrorCode.ACCESS_DENIED)
+        expect_yscb_code(lambda u=denied_uri: mod_a.open_read(u), ErrorCode.ACCESS_DENIED)
+        expect_yscb_code(lambda u=denied_uri: mod_a.exists(u), ErrorCode.ACCESS_DENIED)
+        expect_yscb_code(lambda u=denied_uri: mod_a.stat(u), ErrorCode.ACCESS_DENIED)
+        expect_yscb_code(lambda u=denied_uri: mod_a.try_get_physical_path(u), ErrorCode.ACCESS_DENIED)
+
+    for forbidden_root in ("config.local://", "config.local://mod-b", "yscb://", "yscb.venv://", "snapshot://", "module.mirror://"):
         expect_yscb_code(lambda u=forbidden_root: list(mod_a.iter_entries(u, recursive=True)), ErrorCode.ACCESS_DENIED)
     expect_yscb_code(lambda: mod_a.try_get_physical_path("config.local://"), ErrorCode.ACCESS_DENIED)
     expect_yscb_code(lambda: mod_a.try_get_physical_path("yscb://storage.local"), ErrorCode.ACCESS_DENIED)
 
-    yscb_visible = {str(u) for u in mod_a.iter_entries("yscb://", recursive=True)}
+    host_visible = {str(u) for u in mod_a.iter_entries("yscb.host://", recursive=True)}
     check(
-        not any("mod-b" in item for item in yscb_visible),
-        f"Recursive yscb:// listing leaked foreign local private paths: {yscb_visible}",
+        not any(
+            s in item
+            for item in host_visible
+            for s in ("yscb.config.local.json", "config.local/mod-b", ".venv/", ".snapshots/", ".mirror/", ".temp/")
+        ),
+        f"Recursive yscb.host:// listing leaked denied secrets or kernel dirs: {host_visible}",
     )
     check(kern.read_json("config.local://mod-b/token.json") == {"secret": "mod_b_only"})
     check(kern.read_bytes("storage.local://mod-b/state.bin") == b"private_b")
@@ -2253,17 +2300,30 @@ def _verify_scoped_vfs_glob_and_resolve_caller_uri(base_root: Path) -> None:
     outside_dir = g_root / "outside_area"
     (proj_dir / "sub" / "deep").mkdir(parents=True, exist_ok=True)
     (yscb_dir / ".modules" / "kdb").mkdir(parents=True, exist_ok=True)
+    (yscb_dir / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+    (yscb_dir / ".snapshots" / "snap1").mkdir(parents=True, exist_ok=True)
+    (yscb_dir / ".mirror" / "pkg").mkdir(parents=True, exist_ok=True)
+    (yscb_dir / "config.local" / "mod_a").mkdir(parents=True, exist_ok=True)
+    (yscb_dir / "config.local" / "mod_b").mkdir(parents=True, exist_ok=True)
     (yscb_dir / "storage.local" / "mod_a").mkdir(parents=True, exist_ok=True)
     (yscb_dir / "storage.local" / "mod_b").mkdir(parents=True, exist_ok=True)
     outside_dir.mkdir(parents=True, exist_ok=True)
 
     (proj_dir / "top.py").write_text("x = 1\n", encoding="utf-8")
     (proj_dir / "note1.txt").write_text("n1\n", encoding="utf-8")
+    (proj_dir / "yscb.py").write_text("# launcher\n", encoding="utf-8")
+    (proj_dir / "yscb.config.json").write_text("{}\n", encoding="utf-8")
+    (proj_dir / "yscb.config.local.json").write_text('{"secret":1}\n', encoding="utf-8")
     (proj_dir / "sub" / "mid.py").write_text("y = 2\n", encoding="utf-8")
     (proj_dir / "sub" / "a.txt").write_text("a\n", encoding="utf-8")
     (proj_dir / "sub" / "deep" / "leaf.py").write_text("z = 3\n", encoding="utf-8")
     (proj_dir / "sub" / "deep" / "b.txt").write_text("b\n", encoding="utf-8")
     (yscb_dir / ".modules" / "kdb" / "secret.mod").write_text("s = 1\n", encoding="utf-8")
+    (yscb_dir / ".venv" / "bin" / "py").write_text("py\n", encoding="utf-8")
+    (yscb_dir / ".snapshots" / "snap1" / "meta.snap").write_text("s\n", encoding="utf-8")
+    (yscb_dir / ".mirror" / "pkg" / "item.whl").write_text("w\n", encoding="utf-8")
+    (yscb_dir / "config.local" / "mod_a" / "own.cfg").write_text("own\n", encoding="utf-8")
+    (yscb_dir / "config.local" / "mod_b" / "secret.cfg").write_text("secret\n", encoding="utf-8")
     (yscb_dir / "storage.local" / "mod_a" / "own.dat").write_text("own\n", encoding="utf-8")
     (yscb_dir / "storage.local" / "mod_b" / "other.dat").write_text("other\n", encoding="utf-8")
     (outside_dir / "escape.txt").write_text("esc\n", encoding="utf-8")
@@ -2277,20 +2337,32 @@ def _verify_scoped_vfs_glob_and_resolve_caller_uri(base_root: Path) -> None:
     vfs_a = hub.for_module(ModuleId("mod_a"))
 
     top_py = vfs_a.glob("project://", "*.py")
-    check(top_py == (SemanticUri("project", "top.py"),), f"Single-star glob crossed dir: {top_py}")
+    check(
+        top_py == (SemanticUri("project", "top.py"), SemanticUri("project", "yscb.py")),
+        f"Single-star glob mismatch: {top_py}",
+    )
     all_py = vfs_a.glob("project://", "**/*.py")
     check(
         all_py == (
             SemanticUri("project", "sub/deep/leaf.py"),
             SemanticUri("project", "sub/mid.py"),
             SemanticUri("project", "top.py"),
+            SemanticUri("project", "yscb.py"),
         ),
         f"Recursive glob mismatch: {all_py}",
     )
     all_dat = vfs_a.glob("project://", "**/*.dat")
     check(
-        all_dat == (SemanticUri("project", "ys_codebase/storage.local/mod_a/own.dat"),),
-        f"Foreign storage.local leaked through project:// glob: {all_dat}",
+        all_dat == (
+            SemanticUri("project", "ys_codebase/storage.local/mod_a/own.dat"),
+            SemanticUri("project", "ys_codebase/storage.local/mod_b/other.dat"),
+        ),
+        f"Same-workspace storage.local read visibility mismatch through project:// glob: {all_dat}",
+    )
+    all_cfg = vfs_a.glob("project://", "**/*.cfg")
+    check(
+        all_cfg == (SemanticUri("project", "ys_codebase/config.local/mod_a/own.cfg"),),
+        f"Foreign config.local leaked through project:// glob: {all_cfg}",
     )
     sub_txt = vfs_a.glob("project://sub", "**/*.txt")
     check(
@@ -2307,7 +2379,10 @@ def _verify_scoped_vfs_glob_and_resolve_caller_uri(base_root: Path) -> None:
     check(vfs_a.glob("project://top.py", "*.py") == (), "File URI glob must return ()")
     own_st = vfs_a.glob("storage.local://@", "**")
     check(own_st == (SemanticUri("storage.local", "mod_a/own.dat"),), f"Own storage glob failed: {own_st}")
-    expect_yscb_code(lambda: vfs_a.glob("storage.local://mod_b", "**"), ErrorCode.ACCESS_DENIED)
+    other_st = vfs_a.glob("storage.local://mod_b", "**")
+    check(other_st == (SemanticUri("storage.local", "mod_b/other.dat"),), f"Foreign storage.local glob failed: {other_st}")
+    for glob_denied in ("config.local://mod_b", "config.local://", "yscb://", "yscb.venv://", "snapshot://", "module.mirror://"):
+        expect_yscb_code(lambda gd=glob_denied: vfs_a.glob(gd, "**"), ErrorCode.ACCESS_DENIED)
     for bad_pat in ("", "/abs/*.py", "../up/*.py", "a\\b.py", "a//b.py", "a/./b.py", "a\x00b", "[z-a].py", "[a--].py", "[!a--].py", "[a--b].py", "[a--z].py"):
         assert_raises_val_error(lambda p=bad_pat: vfs_a.glob("project://", p))
 
@@ -2317,6 +2392,12 @@ def _verify_scoped_vfs_glob_and_resolve_caller_uri(base_root: Path) -> None:
     check(vfs_a.resolve_caller_uri(str(proj_dir / "sub" / "deep" / "leaf.py"), cwd_sub) == SemanticUri("project", "sub/deep/leaf.py"))
     check(vfs_a.resolve_caller_uri("project://sub/mid.py", cwd_sub) == SemanticUri("project", "sub/mid.py"))
     check(vfs_a.resolve_caller_uri("storage.local://@/own.dat", cwd_sub) == SemanticUri("storage.local", "mod_a/own.dat"))
+    check(vfs_a.resolve_caller_uri("storage.local://mod_b/other.dat", cwd_sub) == SemanticUri("storage.local", "mod_b/other.dat"))
+    check(vfs_a.resolve_caller_uri(str(yscb_dir / "storage.local" / "mod_b" / "other.dat"), cwd_sub) == SemanticUri("storage.local", "mod_b/other.dat"))
+    check(vfs_a.resolve_caller_uri("module://kdb/secret.mod", cwd_sub) == SemanticUri("module", "kdb/secret.mod"))
+    check(vfs_a.resolve_caller_uri(str(yscb_dir / ".modules" / "kdb" / "secret.mod"), cwd_sub) == SemanticUri("module", "kdb/secret.mod"))
+    check(vfs_a.resolve_caller_uri("yscb.host://yscb.py", cwd_sub) == SemanticUri("yscb.host", "yscb.py"))
+    check(vfs_a.resolve_caller_uri("yscb.host://yscb.config.json", cwd_sub) == SemanticUri("yscb.host", "yscb.config.json"))
 
     for bad_path in ("", "   ", "a\x00b", "a\nb", "C:rel_path", "sub/foo:stream"):
         assert_raises_val_error(lambda bp=bad_path: vfs_a.resolve_caller_uri(bp, cwd_sub))
@@ -2324,11 +2405,14 @@ def _verify_scoped_vfs_glob_and_resolve_caller_uri(base_root: Path) -> None:
         "../../outside_area/escape.txt",
         str(outside_dir / "escape.txt"),
         "yscb://.modules/kdb/secret.mod",
-        "module://kdb/secret.mod",
-        "project://ys_codebase/.modules/kdb/secret.mod",
-        str(yscb_dir / ".modules" / "kdb" / "secret.mod"),
-        "storage.local://mod_b/other.dat",
-        str(yscb_dir / "storage.local" / "mod_b" / "other.dat"),
+        "yscb.venv://bin/py",
+        str(yscb_dir / ".venv" / "bin" / "py"),
+        "snapshot://snap1/meta.snap",
+        "module.mirror://pkg/item.whl",
+        "config.local://mod_b/secret.cfg",
+        str(yscb_dir / "config.local" / "mod_b" / "secret.cfg"),
+        "yscb.host://yscb.config.local.json",
+        str(proj_dir / "yscb.config.local.json"),
     ):
         expect_yscb_code(lambda d=denied: vfs_a.resolve_caller_uri(d, cwd_sub), ErrorCode.ACCESS_DENIED)
     expect_yscb_code(lambda: vfs_a.resolve_caller_uri("bogus://foo.py", cwd_sub), ErrorCode.URI_UNDEFINED)
@@ -2819,8 +2903,16 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
     (flat_ws / "drop_in").mkdir(parents=True, exist_ok=True)
     (flat_ws / "drop_in" / "asset.txt").write_text("flat_asset", encoding="utf-8")
     (flat_ws / "yscb.config.json").write_text('{"yscb_root": "."}', encoding="utf-8")
+    (flat_ws / "yscb.config.local.json").write_text('{"token": "secret"}', encoding="utf-8")
+    (flat_ws / "yscb.py").write_text("# launcher\n", encoding="utf-8")
     (flat_ws / ".modules" / "core").mkdir(parents=True, exist_ok=True)
     (flat_ws / ".modules" / "core" / "secret.py").write_text("x = 1\n", encoding="utf-8")
+    (flat_ws / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+    (flat_ws / ".venv" / "bin" / "py").write_text("py\n", encoding="utf-8")
+    (flat_ws / ".snapshots" / "s1").mkdir(parents=True, exist_ok=True)
+    (flat_ws / ".snapshots" / "s1" / "meta.json").write_text("{}\n", encoding="utf-8")
+    (flat_ws / ".mirror" / "m1").mkdir(parents=True, exist_ok=True)
+    (flat_ws / ".mirror" / "m1" / "a.zip").write_bytes(b"PK")
     flat_hp = HostPath(flat_ws)
     flat_hub = VfsHub(UriMountTable(build_standard_mount_rules(flat_hp, flat_hp, project_root=flat_hp)))
     flat_mod = flat_hub.for_module(ModuleId("writer_mod"))
@@ -2829,8 +2921,25 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
     check(flat_mod.resolve_caller_uri("src/app.py", flat_hp) == SemanticUri.parse("project://src/app.py"))
     flat_mod.import_tree_dereferencing_symlinks(HostPath(flat_ws / "drop_in"), SemanticUri.parse("storage.local://@/imported"))
     check(flat_mod.read_text("storage.local://@/imported/asset.txt") == "flat_asset")
+    check(flat_mod.read_text("yscb.host://yscb.py") == "# launcher\n")
+    check(flat_mod.read_text("yscb.host://yscb.config.json") == '{"yscb_root": "."}')
+    check(flat_mod.read_text("project://yscb.config.json") == '{"yscb_root": "."}')
+    check(flat_mod.read_text("module://core/secret.py") == "x = 1\n")
+    check(flat_mod.resolve_caller_uri(".modules/core/secret.py", flat_hp) == SemanticUri.parse("module://core/secret.py"))
     expect_yscb_code(lambda: flat_mod.write_text("project://yscb.config.json", "{}"), ErrorCode.ACCESS_DENIED)
-    expect_yscb_code(lambda: flat_mod.resolve_caller_uri(".modules/core/secret.py", flat_hp), ErrorCode.ACCESS_DENIED)
+    expect_yscb_code(lambda: flat_mod.write_text("yscb.host://yscb.py", "bad"), ErrorCode.ACCESS_DENIED)
+    expect_yscb_code(lambda: flat_mod.write_text("module://core/secret.py", "bad"), ErrorCode.ACCESS_DENIED)
+    for flat_denied in (
+        "yscb.host://yscb.config.local.json",
+        "project://yscb.config.local.json",
+        "yscb://yscb.config.json",
+        "yscb.venv://bin/py",
+        "snapshot://s1/meta.json",
+        "module.mirror://m1/a.zip",
+    ):
+        expect_yscb_code(lambda fd=flat_denied: flat_mod.read_bytes(fd), ErrorCode.ACCESS_DENIED)
+    expect_yscb_code(lambda: flat_mod.resolve_caller_uri("yscb.config.local.json", flat_hp), ErrorCode.ACCESS_DENIED)
+    expect_yscb_code(lambda: flat_mod.resolve_caller_uri(".venv/bin/py", flat_hp), ErrorCode.ACCESS_DENIED)
 
     flat_kvfs = flat_hub.for_kernel()
     (flat_ws / "storage.local" / "alpha_owner").mkdir(parents=True, exist_ok=True)
@@ -3218,10 +3327,11 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
     ):
         expect_yscb_code(lambda u=blocked_uri: mod_alpha_vfs.read_text(u), ErrorCode.ACCESS_DENIED)
         expect_yscb_code(lambda u=blocked_uri: mod_alpha_vfs.write_text(u, "x"), ErrorCode.ACCESS_DENIED)
-    alpha_root_glob = tuple(str(u) for u in mod_alpha_vfs.glob("yscb://", "*"))
+    expect_yscb_code(lambda: mod_alpha_vfs.glob("yscb://", "*"), ErrorCode.ACCESS_DENIED)
+    alpha_host_glob = tuple(str(u) for u in mod_alpha_vfs.glob("yscb.host://", "**"))
     check(
-        not any(".temp" in u or ".staging_" in u or ".tmp_" in u for u in alpha_root_glob),
-        f"Expected .temp/.staging_*/.tmp_* hidden from module glob: {alpha_root_glob}",
+        not any(".temp" in u or ".staging_" in u or ".tmp_" in u for u in alpha_host_glob),
+        f"Expected .temp/.staging_*/.tmp_* hidden from module glob: {alpha_host_glob}",
     )
     with ModuleDatabase(guard_kvfs, "storage.local://core/space/temp_guard_state.db") as tg_db:
         tg_reg = SpaceRegistry(
@@ -4109,6 +4219,59 @@ class TestVfsStorageSpace(LogicalTestFixture):
 
     def test_space_registry_dag_parallel_edges_and_errors(self) -> None:
         _verify_space_registry_dag_parallel_edges_and_errors(self.temp_dir)
+
+    def test_readonly_policy_preserves_posix_exec_bits(self) -> None:
+        _verify_readonly_policy_preserves_posix_exec_bits(self.temp_dir)
+
+
+def _verify_readonly_policy_preserves_posix_exec_bits(base_root: Path) -> None:
+    ro_dir = base_root / "ro_exec_bits"
+    ro_dir.mkdir(parents=True, exist_ok=True)
+    script_p = ro_dir / "tool.sh"
+    plain_p = ro_dir / "notes.txt"
+    missing_hp = HostPath(ro_dir / "does_not_exist.txt")
+    script_p.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    plain_p.write_text("plain\n", encoding="utf-8")
+    script_hp = HostPath(script_p)
+    plain_hp = HostPath(plain_p)
+    pol = ReadonlyPolicy()
+
+    check(pol.lock_file(missing_hp) is False and pol.unlock_file(missing_hp) is False)
+    if not IS_WINDOWS:
+        os.chmod(script_p, 0o755)
+        os.chmod(plain_p, 0o644)
+
+        check(pol.lock_file(script_hp) is True and pol.is_os_readonly(script_hp))
+        check((os.lstat(script_p).st_mode & 0o777) == 0o555, "lock_file must preserve +x (0o755 -> 0o555)")
+        check(pol.lock_file(script_hp) is True and (os.lstat(script_p).st_mode & 0o777) == 0o555)
+
+        check(pol.unlock_file(script_hp) is True and not pol.is_os_readonly(script_hp))
+        check((os.lstat(script_p).st_mode & 0o777) == 0o755, "unlock_file must preserve +x (0o555 -> 0o755)")
+        check(pol.unlock_file(script_hp) is True and (os.lstat(script_p).st_mode & 0o777) == 0o755)
+
+        check(pol.lock_file(plain_hp) is True and (os.lstat(plain_p).st_mode & 0o777) == 0o444)
+        check(pol.lock_file(plain_hp) is True and (os.lstat(plain_p).st_mode & 0o777) == 0o444)
+        check(pol.unlock_file(plain_hp) is True and (os.lstat(plain_p).st_mode & 0o777) == 0o644)
+        check(pol.unlock_file(plain_hp) is True and (os.lstat(plain_p).st_mode & 0o777) == 0o644)
+
+        check(pol.lock_file(script_hp) is True and (os.lstat(script_p).st_mode & 0o777) == 0o555)
+        with pol.authorized_write_tunnel(script_hp):
+            check((os.lstat(script_p).st_mode & 0o777) == 0o755, "authorized_write_tunnel must keep +x while unlocked")
+        check((os.lstat(script_p).st_mode & 0o777) == 0o555, "authorized_write_tunnel must keep +x after relock")
+
+        sym_p = ro_dir / "sym_tool.sh"
+        sym_p.write_text("placeholder", encoding="utf-8")
+        sym_hp = HostPath(sym_p)
+        sym_p.unlink()
+        os.symlink(script_p, sym_p)
+        try:
+            expect_yscb_code(lambda: pol.lock_file(sym_hp), ErrorCode.ACCESS_DENIED)
+            expect_yscb_code(lambda: pol.unlock_file(sym_hp), ErrorCode.ACCESS_DENIED)
+        finally:
+            sym_p.unlink(missing_ok=True)
+    else:
+        check(pol.lock_file(script_hp) is True and pol.is_os_readonly(script_hp))
+        check(pol.unlock_file(script_hp) is True and not pol.is_os_readonly(script_hp))
 
 
 def _verify_space_registry_dag_parallel_edges_and_errors(base_root: Path) -> None:
