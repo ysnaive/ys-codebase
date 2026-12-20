@@ -1,5 +1,13 @@
 # 專案變更歷史 (Changelog)
 
+## 2026_12_20_1432_core_v2_wave2_foundation_upgrade (Completed)
+
+- **Core 2.0 Wave-2 微內核基座升級（`REV-01`～`REV-03` 與跨下游 P0/P1 契約收口，`sub_01` ~ `sub_04`）**：
+  - **`sub_01` 確定性偏序 DAG 原語與 SDK 53→57 擴容 (`core/foundation/dag.py`, `core/surface/sdk/__init__.py`, `metadata/contributes/aggregator.py`, `packaging/installer/solver.py`, `filesystem/space/registry.py`, `dev/dev/releaser.py`, `{foundation,sdk,sdk_advanced}.md`)**：新增零 I/O 純標準庫 `core.foundation.dag`（`DagNodeSpec`、`CompiledDag`、`DagCycleError`、`compile_dag`，支援雙向 `after`/`before` 夾層插入、`sealed` 終端保護、平行邊去重、Kahn Min-Heap 決定性排序、平行波次 `waves`、三色 DFS 最小閉環還原與傳遞閉包查詢），於 `core.surface.sdk` 擴容 4 符號至 57（與 `sdk.advanced` 38 符號維持零交集），並將 Core 內核 3 處與 `dev/releaser.py` 拓樸邏輯統一收斂至 `compile_dag`。
+  - **`sub_02` `storage.local://` 跨模組唯讀、同倉唯讀方案 I 與下游契約補齊 (`core/filesystem/vfs/{scoped,readonly}.py`, `metadata/contributes/{surface_helpers,workspace_builtins}.py`, `surface/bootstrap/{system_module,__init__}.py`, `{vfs,composition_and_bootstrap}.md`)**：收斂 `_MODULE_READ_ISOLATED_SCHEMES = frozenset({"config.local"})` 並移除 `allow_storage_local_root` 特判，於同工作區落實兩層黑名單方案 I（保護 `config.local`、`yscb.config.local.json` 與 4 個純內核實作協議，同時放行 `storage.local`/`cache`/`yscb.host`/`module`/`module.build` 與未來模組協議唯讀與共址解析，跨工作區維持原收緊邊界）；開放同工作區跨模組唯讀脫敏 2x2 組態、擴充 `uri_schemes.config_binding` 支援 `SemanticUri`、`ReadonlyPolicy` POSIX 保留 `+x` 權限位元、放寬 2 段模組儲存根 Space 可見度，並新增 `core.tasks.list`（`TaskExposure.SDK_ONLY`）。
+  - **`sub_03` 共用模組別名 Prefix-Trie 虛擬聚合路由與惰性碰撞攔截 (`core/surface/cli/{parser,help_renderer}.py`, `surface/cli.md`)**：擴充 `CliCommandNode` 公開選配欄位 `shared_modules`/`ambiguous_owners` 與內部 `_SharedCliCommandNode` 阻塞下鑽標記；實作 `core`/正式 `ModuleId` 防劫持優先、單模組別名輕量直連、多模組對稱 Prefix-Trie 聚合與兩階段子命令別名掛載、空 tail 前置惰性碰撞攔截（`ErrorCode.CODEC_VALIDATION_FAILED` + 動態全名提示）與 `HelpRenderer` 雙模（`HUMAN_TTY` / `AGENT`）聚合渲染，維持 `tasks.index.json` `schema_version = 2` 與正式 `TaskId` 綁定。
+  - **`sub_04` 治理元檢核登記、下游規格校準與全套回歸 (`core_v2/verify_repo_meta.py`, `core_v2_wave2_addendum.md`, `sub_module_design/{ast/ast.md,agents-workflow/aw_*.md}`)**：於 `verify_repo_meta.py` `_DRAFT_SPECS` 正式登記 6 份新增下游前置規格並相容中文 `定案版` 標記，校準 `addendum`/`ast.md`/`aw_packaging_mechanism.md`/`aw_plan_mechanism.md` 契約落差；無補丁全量 `verify_repo_meta.py`（`--launcher` + 18 份 Core 活規格 1:1 AST）、`dev test core --no-check` **`70/70 PASSED`**、`dev test core --no-check --e2e -k test_surface_cli` **`14/14 PASSED`**、`dev check dev`（0 FAIL/0 WARN）與 `dev test dev --all-scopes` **`55/55 PASSED`** 全數綠燈（`-O -B -W error::ResourceWarning`），1.x 主線與 `docs/` 零異動。
+
 ## 2026_12_19_1530_wave2_preflight_and_versioning_polish (Completed)
 
 - **Wave 2 開工前置（`M-01`、`M-02`）與零 CLI 膨脹外部版控收口 (`FR-01` ~ `FR-06`, `EC-01` ~ `EC-06`, `NFR-01` ~ `NFR-03`)**：

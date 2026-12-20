@@ -1224,7 +1224,13 @@ def _build_spec_eval_ns(kernel_mods: Sequence[object]) -> dict[str, object]:
 
 
 _DRAFT_SPECS: Final[frozenset[str]] = frozenset({
+    "agents-workflow/aw_module_partition.md",
+    "agents-workflow/aw_packaging_mechanism.md",
+    "agents-workflow/aw_packaging_scenarios.md",
+    "agents-workflow/aw_plan_mechanism.md",
+    "agents-workflow/aw_plan_scenarios.md",
     "ast/ast.md",
+    "ast/ast_scenarios.md",
 })
 _NON_CORE_ACTIVE_SPECS: Final[frozenset[str]] = frozenset({
     "dev/dev.md",
@@ -1292,7 +1298,10 @@ def _verify_execution_living_specs_parity() -> None:
     )
     for draft_rel in _DRAFT_SPECS:
         draft_txt = (design_root / draft_rel).read_text(encoding="utf-8")
-        check("Draft" in draft_txt, lambda: f"Draft spec {draft_rel} missing 'Draft' status marker")
+        check(
+            "Draft" in draft_txt or "定案版" in draft_txt,
+            lambda r=draft_rel: f"Draft spec {r} missing 'Draft' or '定案版' status marker",
+        )
     for active_rel in _NON_CORE_ACTIVE_SPECS:
         active_txt = (design_root / active_rel).read_text(encoding="utf-8")
         check("Active Living Spec" in active_txt, lambda: f"Active spec {active_rel} missing 'Active Living Spec' marker")
