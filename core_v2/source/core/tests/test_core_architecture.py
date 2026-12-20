@@ -429,7 +429,7 @@ def _assert_allowed_kernel_reflection(tree: ast.AST, rel_posix: str, attr_node: 
 
 
 _ALLOWED_FROZEN_INIT_FNS: Final[frozenset[str]] = frozenset(
-    {"__post_init__", "__init__", "_frame_from_trusted_wire", "to_outcome", "_mint_scoped_vfs", "_mint_kernel_vfs"}
+    {"__post_init__", "__init__", "_frame_from_trusted_wire", "to_outcome", "_mint_scoped_vfs", "_mint_kernel_vfs", "_mint_compiled_dag"}
 )
 
 
@@ -568,6 +568,7 @@ _ALLOWED_CORE_IMPORTS_BY_PREFIX: Final[tuple[tuple[str, tuple[str, ...]], ...]] 
     ("core.surface.__init__", ()),
     ("core.foundation.__init__", ("core.foundation",)),
     ("core.foundation.primitives", ("core.foundation.primitives",)),
+    ("core.foundation.dag", ("core.foundation.dag", "core.foundation.primitives")),
     ("core.foundation.errors", ("core.foundation.errors", "core.foundation.primitives")),
     ("core.foundation.codec", ("core.foundation.codec", "core.foundation.primitives", "core.foundation.errors")),
     ("core.foundation.observability", ("core.foundation.observability", "core.foundation.primitives", "core.foundation.errors")),
@@ -621,6 +622,7 @@ _ALLOWED_CORE_IMPORTS_BY_PREFIX: Final[tuple[tuple[str, tuple[str, ...]], ...]] 
             "core.filesystem.vfs",
             "core.filesystem.fs",
             "core.foundation.primitives",
+            "core.foundation.dag",
             "core.foundation.errors",
             "core.foundation.codec",
             "core.foundation.observability",

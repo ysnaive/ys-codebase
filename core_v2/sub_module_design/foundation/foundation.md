@@ -2,8 +2,8 @@
 
 > **所屬功能域**：`Domain 1 — 基礎底座域 (foundation/)`
 > **模組路徑**：`core_v2/source/core/core/foundation/`
-> **內部模組職責切分**：`primitives.py`、`errors.py`、`codec.py`、`observability.py`、`profiler.py`、`proc.py`
-> **依賴上限（Allowed Imports）**：`100% Python 3.11+ 標準庫`（同域依賴方向：`codec | observability | proc -> primitives | errors`；`profiler -> observability | primitives | errors`）
+> **內部模組職責切分**：`primitives.py`、`dag.py`、`errors.py`、`codec.py`、`observability.py`、`profiler.py`、`proc.py`
+> **依賴上限（Allowed Imports）**：`100% Python 3.11+ 標準庫`（同域依賴方向：`dag -> primitives`；`codec | observability | proc -> primitives | errors`；`profiler -> observability | primitives | errors`）
 > **禁止反向依賴（Forbidden Imports）**：`filesystem/*`、`metadata/*`、`packaging/*`、`execution/*`、`surface/*`
 > **狀態**：`Active Living Spec — Implementation-Aligned SSOT`
 
@@ -15,13 +15,14 @@
 4. **協作取消、截止時間守衛、結構化日誌輪替與多語系查表（`observability.py`）**：提供 `CancellationToken`、`DeadlineGuard`、`ProgressEvent`、`guard_standard_streams`、`LogLevel`、`LogRecord`（含關聯追蹤鍵）、原子滾動輪替 `LogRotator`、`StructuredLogger` 與 `LocaleCatalog`。
 5. **階層式效能剖析器、記憶體量測守衛、脫敏器與 3+1 JSONL 飛行日誌路由（`profiler.py`）**：提供無全域單例之 ImTK 風格 `Profiler` / `ProfilerSession` / `ProfilerNodeSnapshot` / `NullProfiler`、`MemoryTrackingGuard`、`read_process_rss_kb`、`render_profiler_tree`、`decode_profiler_snapshot`、`redact_sensitive_value` / `redact_cli_args`、`ProfilerRingBuffer` 與 `FlightLogRouter`（`FlightLogConfig`、`DaemonLogRecord`、`DailyEventRecord`、`ExecutionTraceRecord`）。
 6. **跨平台進程樹監管與主執行緒訊號協調（`proc.py`）**：提供 `ManagedProcessTree`（Windows Job Object 含 `BREAKAWAY_OK` / POSIX Session+PGID）、`spawn_detached`（經 `stdin` 安全傳遞負載）、防殭屍誤判之 `is_process_alive` / `get_process_start_tag`，以及基於單主執行緒 `signal.signal` 註冊與生命週期還原之 `SignalWakeupGuard`。
+7. **確定性偏序有向無環圖原語（`dag.py`）**：提供零 I/O、零鎖、純標準庫之 `DagNodeSpec`、`CompiledDag`、`DagCycleError` 與 `compile_dag`，統一承載雙向 `after`/`before` 夾層插入、`sealed` 終端守門、Kahn 最小堆積決定性排序、平行波次 `waves`、三色 DFS 確定性最小閉環還原與傳遞閉包查詢。
 
 ## 2. 公開契約規格 (`core.foundation.__all__` 完整快照)
 
 ```python
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -35,6 +36,7 @@ from typing import BinaryIO, Callable, ClassVar, Final, ForwardRef, Generic, Lit
 
 _T = TypeVar("_T")
 T = TypeVar("T")
+TDagKey = TypeVar("TDagKey", bound=Hashable)
 
 FORCE_FLIGHT_LOGS_ENV_KEY: Final[str] = '_YSCB_FORCE_FLIGHT_LOGS'
 HOST_DIR_ENV_KEY: Final[str] = '_YSCB_HOST_DIR'
@@ -92,6 +94,12 @@ TOOLCHAIN_ENV_ALLOWLIST: Final[frozenset[str]] = frozenset({
 })
 TREE_ID_ENV_KEY: Final[str] = '_YSCB_TREE_ID'
 
+DagCyclePolicy: TypeAlias = Literal['error', 'append_remaining']
+
+DagMissingTargetPolicy: TypeAlias = Literal['error', 'ignore']
+
+DagSortKey: TypeAlias = int | str | tuple['DagSortKey', ...]
+
 JsonObject: TypeAlias = Mapping[str, JsonValue]
 
 JsonPrimitive: TypeAlias = None | bool | int | float | str
@@ -118,6 +126,9 @@ def clamp_wait_sec(timeout_sec: Optional[float], *, min_sec: float=0.0, allow_in
     ...
 
 def clone_strict_json_object(payload: object, *, max_depth: int=MAX_USER_JSON_DEPTH, label: str='payload') -> MutableJsonObject:
+    ...
+
+def compile_dag(nodes: Iterable[DagNodeSpec[TDagKey]], *, key_fn: Optional[Callable[[TDagKey], DagSortKey]]=None, missing_target: DagMissingTargetPolicy='error', on_cycle: DagCyclePolicy='error') -> CompiledDag[TDagKey]:
     ...
 
 def compile_posix_glob_matcher(pattern: str, *, allow_dir_prefix: bool=False, preserve_leading_slash: bool=False, require_trailing_descendant: bool=False) -> Callable[[str], bool]:
@@ -290,6 +301,32 @@ class CancellationToken:
         ...
 
 @dataclass(frozen=True, slots=True)
+class CompiledDag(Generic[TDagKey]):
+    order: tuple[TDagKey, ...]
+    waves: tuple[tuple[TDagKey, ...], ...]
+    has_cycle: bool = False
+    cycle: tuple[TDagKey, ...] = ()
+
+    @property
+    def reverse_order(self) -> tuple[TDagKey, ...]:
+        ...
+
+    def rank(self, node_id: TDagKey) -> int:
+        ...
+
+    def direct_dependencies(self, node_id: TDagKey) -> frozenset[TDagKey]:
+        ...
+
+    def direct_dependents(self, node_id: TDagKey) -> frozenset[TDagKey]:
+        ...
+
+    def ancestors(self, node_id: TDagKey) -> frozenset[TDagKey]:
+        ...
+
+    def descendants(self, node_id: TDagKey) -> frozenset[TDagKey]:
+        ...
+
+@dataclass(frozen=True, slots=True)
 class DaemonLogRecord:
     ts_utc: str
     epoch_ms: int
@@ -300,6 +337,19 @@ class DaemonLogRecord:
     trace_id: str = ''
     task_id: str = ''
     detail: JsonObject = field(default_factory=dict)
+
+class DagCycleError(ValueError, Generic[TDagKey]):
+    cycle: tuple[TDagKey, ...]
+
+    def __init__(self, cycle: Sequence[TDagKey], message: Optional[str]=None) -> None:
+        ...
+
+@dataclass(frozen=True, slots=True)
+class DagNodeSpec(Generic[TDagKey]):
+    id: TDagKey
+    after: tuple[TDagKey, ...] = ()
+    before: tuple[TDagKey, ...] = ()
+    sealed: bool = False
 
 @dataclass(frozen=True, slots=True)
 class DailyEventRecord:

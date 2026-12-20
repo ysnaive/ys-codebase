@@ -13,7 +13,7 @@ import json
 import secrets
 from typing import Final, Mapping, Optional, Sequence
 
-from core.surface.sdk import ErrorCode, TaskContext, YscbError
+from core.surface.sdk import DagCycleError, DagNodeSpec, ErrorCode, TaskContext, YscbError, compile_dag
 from core.surface.sdk.advanced import ModuleId, SemVer4, VersionConstraint
 
 from .builder import package_module_zip_bytes
@@ -624,9 +624,9 @@ def _collect_known_versions(ctx: TaskContext, mod_id: str) -> set[SemVer4]:
 
 
 def _topological_sort_modules(ctx: TaskContext, target_mods: Sequence[str]) -> tuple[str, ...]:
-    """依 manifest.json dependencies/optional 將目標模組依依賴 DAG 正序排序（遇環拋 BUSINESS_FAILURE）。"""
+    """依 manifest.json dependencies/optional 委派 compile_dag 將目標模組正序排序（遇環拋 BUSINESS_FAILURE）。"""
     target_set = set(target_mods)
-    dep_map: dict[str, list[str]] = {}
+    dag_nodes: list[DagNodeSpec[str]] = []
     for mod_id in sorted(target_set):
         mf = _load_manifest_dict(ctx, mod_id)
         deps: list[str] = []
@@ -636,28 +636,12 @@ def _topological_sort_modules(ctx: TaskContext, target_mods: Sequence[str]) -> t
                 for dk in raw_d.keys():
                     if isinstance(dk, str) and dk in target_set and dk != mod_id and dk not in deps:
                         deps.append(dk)
-        dep_map[mod_id] = sorted(deps)
-
-    visited: set[str] = set()
-    visiting: list[str] = []
-    ordered: list[str] = []
-
-    def _dfs(cur: str) -> None:
-        if cur in visited:
-            return
-        if cur in visiting:
-            cycle = " -> ".join([*visiting[visiting.index(cur) :], cur])
-            raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Cyclic module dependency detected: {cycle}")
-        visiting.append(cur)
-        for dep in dep_map.get(cur, ()):
-            _dfs(dep)
-        visiting.pop()
-        visited.add(cur)
-        ordered.append(cur)
-
-    for mod_id in sorted(target_set):
-        _dfs(mod_id)
-    return tuple(ordered)
+        dag_nodes.append(DagNodeSpec(id=mod_id, after=tuple(sorted(deps))))
+    try:
+        return compile_dag(dag_nodes, missing_target="error", on_cycle="error").order
+    except DagCycleError as exc:
+        cycle = " -> ".join(exc.cycle)
+        raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Cyclic module dependency detected: {cycle}") from exc
 
 
 def _evaluate_single_release_check(

@@ -4,11 +4,11 @@
 > **模組路徑**：`core_v2/source/core/core/surface/sdk/`（`declarative.py`、`client.py`、`__init__.py`）
 > **依賴上限（Allowed Imports）**：`foundation/*`、`filesystem.{vfs, space, storage}`、`metadata.{config, contributes}`、`execution.{event, lifecycle, rpc, runtime}`
 > **禁止反向依賴（Forbidden Imports）**：`execution.daemon`、`packaging/*`、`surface.{cli, bootstrap}`（所有下層域亦嚴禁反向匯入 `surface/*`）
-> **狀態**：`Active Living Spec — Two-Tier Primary 53-Symbol Zero-Reflection SDK Facade`
+> **狀態**：`Active Living Spec — Two-Tier Primary 57-Symbol Zero-Reflection SDK Facade`
 
 ## 1. 模組定位與架構邊界 (Positioning & Layering Overview)
 
-`core.surface.sdk` 為下游業務模組（如 `knowledge-db`、`agents-workflow`、`ast`、`vscode-support`、`gdrive-support`）提供**精簡高信噪比之主公開入口（精準鎖定 53 個高頻核心符號，含 `secret_field` 憑證標記）**；外部客戶端（`YscbClient`）、記憶體治具（`InMemoryModule`）、CLI 呈現輔助（`format_output`）、底層剖析與儲存轉接契約則分流至二層子套件 [`core.surface.sdk.advanced`](./sdk_advanced.md)（38 個符號，兩層交集為空）：
+`core.surface.sdk` 為下游業務模組（如 `knowledge-db`、`agents-workflow`、`ast`、`vscode-support`、`gdrive-support`）提供**精簡高信噪比之主公開入口（精準鎖定 57 個高頻核心符號，含 `secret_field` 憑證標記與偏序 DAG 編譯原語）**；外部客戶端（`YscbClient`）、記憶體治具（`InMemoryModule`）、CLI 呈現輔助（`format_output`）、底層剖析與儲存轉接契約則分流至二層子套件 [`core.surface.sdk.advanced`](./sdk_advanced.md)（38 個符號，兩層交集為空）：
 
 - **宣告式 DSL (`declarative.py`)**：透過內部零反射 Metaclass（`_DeclarativeMeta(ABCMeta)`）於類別定義期掃描 `Module`（含 `aliases`、`description`、`config_type`、`extension_points`）與協變泛型 `TaskGroup[TModule_co]`（公開 `parent_module -> Optional[TModule_co]` 與非空 `module -> TModule_co`）內之 `@task`（含 `equivalence_fn`）、`@on_event`、`@periodic`、`@on_migrate` 方法並編譯為強型別 `TaskMetadata` 與 `YscbModule` 轉接器；`ProtectedModuleLoader` 於未宣告 `create_module()` 時亦支援自動偵測 `module_entry.py` 內唯一具象 `Module` 子類。
 - **零反射疊加描述符與一等業務能力**：裝飾器疊加封裝於不可變描述符（`_DecoratedMethod`）；結合 Domain 5 匯出之 `SpaceClient`（`ctx.spaces`）、`TaskRef[TIn, TOut]`（`ctx.call(ref, req)`）、`ProcessResult`（`ctx.run_process(...)`）與 6 組強型別系統事件常數，免除下游模組重複造輪。
@@ -49,6 +49,9 @@ from core.filesystem.storage import BlobVault, ModuleDatabase, SchemaMigration, 
 from core.filesystem.vfs import ScopedVfs
 from core.foundation import (
     CancellationToken,
+    CompiledDag,
+    DagCycleError,
+    DagNodeSpec,
     ErrorCode,
     EventId,
     HostPath,
@@ -64,6 +67,7 @@ from core.foundation import (
     StructuredLogger,
     TaskCancelledException,
     YscbError,
+    compile_dag,
     secret_field,
 )
 from core.metadata.contributes import AggregatedContributes, ContribField, ExtensionPointSpec, MergeStrategy
@@ -227,9 +231,12 @@ __all__: tuple[str, ...] = (
     "BlobVault",
     "CONFIG_CHANGED_EVENT",
     "CancellationToken",
+    "CompiledDag",
     "ConcurrencyMode",
     "ConfigChangedEventPayload",
     "ContribField",
+    "DagCycleError",
+    "DagNodeSpec",
     "DispatchMode",
     "Empty",
     "ErrorCode",
@@ -270,6 +277,7 @@ __all__: tuple[str, ...] = (
     "TaskRef",
     "WORKSPACE_RELOADED_EVENT",
     "YscbError",
+    "compile_dag",
     "define_event",
     "on_event",
     "on_migrate",
@@ -290,12 +298,12 @@ __all__: tuple[str, ...] = (
    - `ModuleEnv.open_database(name)` 強制落點於 `storage.local://@/<name>.db` 並自動 `register_closer(db.close)`；卸載時嚴格逆序（LIFO）執行 `env.register_closer(...)`、`group.on_close()` 與 `module.on_close()`。
 
 
-## 4. 主入口 53 符號分組總表（進階 38 符號見 `sdk_advanced.md`）
+## 4. 主入口 57 符號分組總表（進階 38 符號見 `sdk_advanced.md`）
 
-| 分組 | 匯出符號（共 53 個） |
+| 分組 | 匯出符號（共 57 個） |
 | :--- | :--- |
 | **宣告式 DSL 與 CLI（14 個）** | `Arg`, `Empty`, `ExitCodeProvider`, `HumanRenderable`, `MigrationRequest`, `Module`, `ModuleEnv`, `Option`, `TaskGroup`, `define_event`, `on_event`, `on_migrate`, `periodic`, `task` |
 | **執行、跨模組與受管子行程（10 個）** | `CancellationToken`, `ConcurrencyMode`, `DispatchMode`, `EventMetadata`, `ProcessResult`, `SecurityTier`, `SpaceClient`, `TaskContext`, `TaskOutcome`, `TaskRef` |
 | **強型別系統事件與 Payload（9 個）** | `CONFIG_CHANGED_EVENT`, `MODULE_INSTALLED_EVENT`, `MODULE_REMOVING_EVENT`, `SPACE_REGISTRY_CHANGED_EVENT`, `SPACE_UPDATED_EVENT`, `WORKSPACE_RELOADED_EVENT`, `ConfigChangedEventPayload`, `ModuleLifecycleEventPayload`, `SpaceUpdatedEventPayload` |
 | **VFS、儲存與邏輯空間模型（10 個）** | `BlobVault`, `ModuleDatabase`, `SchemaMigration`, `ScopedVfs`, `SpaceDiffBatch`, `SpaceFileEntry`, `SpaceId`, `SpacePath`, `SpaceSpec`, `SpaceStatusSnapshot` |
-| **錯誤、進度、擴充與路徑（10 個）** | `ContribField`, `ErrorCode`, `ExtensionPointSpec`, `HostPath`, `MergeStrategy`, `ProgressEvent`, `SemanticUri`, `TaskCancelledException`, `YscbError`, `secret_field` |
+| **錯誤、進度、擴充、路徑與 DAG（14 個）** | `CompiledDag`, `ContribField`, `DagCycleError`, `DagNodeSpec`, `ErrorCode`, `ExtensionPointSpec`, `HostPath`, `MergeStrategy`, `ProgressEvent`, `SemanticUri`, `TaskCancelledException`, `YscbError`, `compile_dag`, `secret_field` |

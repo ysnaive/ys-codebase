@@ -20,6 +20,16 @@ from core.foundation.codec import (
     resolve_dataclass_init_hints,
     secret_field,
 )
+# 匯入確定性偏序有向無環圖（DAG）編譯原語
+from core.foundation.dag import (
+    CompiledDag,
+    DagCycleError,
+    DagCyclePolicy,
+    DagMissingTargetPolicy,
+    DagNodeSpec,
+    DagSortKey,
+    compile_dag,
+)
 # 匯入結構化錯誤碼、診斷負載值物件、例外階層與 UTF-8 消毒工具
 from core.foundation.errors import (
     CallCycleError,
@@ -143,7 +153,13 @@ from core.foundation.profiler import (
 __all__ = (
     "CallCycleError",
     "CancellationToken",
+    "CompiledDag",
     "DaemonLogRecord",
+    "DagCycleError",
+    "DagCyclePolicy",
+    "DagMissingTargetPolicy",
+    "DagNodeSpec",
+    "DagSortKey",
     "DailyEventRecord",
     "DataclassCodec",
     "DeadlineGuard",
@@ -209,6 +225,7 @@ __all__ = (
     "clamp_positive_sec",
     "clamp_wait_sec",
     "clone_strict_json_object",
+    "compile_dag",
     "compile_posix_glob_matcher",
     "decode_profiler_snapshot",
     "decrement_ref_count",

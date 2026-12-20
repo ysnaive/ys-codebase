@@ -4106,3 +4106,77 @@ class TestVfsStorageSpace(LogicalTestFixture):
 
     def test_storage_grant_core_protection_and_readonly_filter(self) -> None:
         _verify_storage_grant_core_protection_and_readonly_filter(self.temp_dir)
+
+    def test_space_registry_dag_parallel_edges_and_errors(self) -> None:
+        _verify_space_registry_dag_parallel_edges_and_errors(self.temp_dir)
+
+
+def _verify_space_registry_dag_parallel_edges_and_errors(base_root: Path) -> None:
+    fx_root = base_root / "space_dag_conv"
+    fx = _provision_vfs_hub(fx_root)
+    proj_hp = fx.project_root
+    if proj_hp is None:
+        raise RuntimeError("Expected project_root")
+    (proj_hp.path / "keep.py").write_text("ok = 1\n", encoding="utf-8")
+
+    with ModuleDatabase(fx.hub.for_kernel(), "storage.local://core/space/dag_conv.db") as sp_db:
+        reg_ok = SpaceRegistry(
+            fx.hub.for_kernel(),
+            sp_db,
+            static_specs=(
+                SpaceSpec(
+                    space_id=SpaceId("core", "base"),
+                    entries=(SemanticUri.parse("project://"),),
+                    include=("*.py",),
+                ),
+                SpaceSpec(
+                    space_id=SpaceId("core", "dup_pre"),
+                    entries=(SemanticUri.parse("project://"),),
+                    presets=("core/base", "core/base"),
+                ),
+                SpaceSpec(
+                    space_id=SpaceId("core", "cancel_comp"),
+                    compose=("core/base", "!core/base"),
+                ),
+            ),
+        )
+        check(
+            [str(e.rel_path) for e in reg_ok.iter_files(SpaceId("core", "dup_pre"))] == ["keep.py"]
+            and list(reg_ok.iter_files(SpaceId("core", "cancel_comp"))) == [],
+            "Duplicate preset and pos/neg parallel compose edges must compile without false cycle",
+        )
+        expect_yscb_code(
+            lambda: SpaceRegistry(
+                fx.hub.for_kernel(),
+                sp_db,
+                static_specs=(SpaceSpec(space_id=SpaceId("core", "bad_pre"), presets=("core/no_such",)),),
+            ),
+            ErrorCode.SPACE_NOT_FOUND,
+        )
+        expect_yscb_code(
+            lambda: SpaceRegistry(
+                fx.hub.for_kernel(),
+                sp_db,
+                static_specs=(SpaceSpec(space_id=SpaceId("core", "bad_cmp"), compose=("core/no_such",)),),
+            ),
+            ErrorCode.SPACE_NOT_FOUND,
+        )
+        expect_yscb_code(
+            lambda: SpaceRegistry(
+                fx.hub.for_kernel(),
+                sp_db,
+                static_specs=(SpaceSpec(space_id=SpaceId("core", "self_pre"), presets=("core/self_pre",)),),
+            ),
+            ErrorCode.SPACE_CYCLE,
+        )
+        expect_yscb_code(
+            lambda: SpaceRegistry(
+                fx.hub.for_kernel(),
+                sp_db,
+                static_specs=(
+                    SpaceSpec(space_id=SpaceId("core", "c1"), compose=("core/c2",)),
+                    SpaceSpec(space_id=SpaceId("core", "c2"), compose=("core/c1",)),
+                ),
+            ),
+            ErrorCode.SPACE_CYCLE,
+        )

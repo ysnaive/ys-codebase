@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import heapq
 import os
 import stat
 import threading
@@ -22,6 +21,7 @@ from core.filesystem.fs import (
     try_resolve_contained_subpath,
 )
 from core.foundation.codec import DataclassCodec
+from core.foundation.dag import DagNodeSpec, compile_dag
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
 from core.foundation.primitives import (
     HostPath,
@@ -187,55 +187,28 @@ def _ctb_topo_rank_key(mod_id: ModuleId) -> tuple[int, str]:
 
 
 def _ctb_sort_manifests_topologically(manifests: Sequence[ModuleManifest]) -> tuple[ModuleManifest, ...]:
-    """輸入 ModuleManifest 序列 -> 驗唯一 ID 後以最小堆積執行 Kahn 拓撲排序並決定性附加循環項（無 I/O） -> 回傳拓撲元組；重複或型別錯拋錯。"""
+    """輸入 ModuleManifest 序列 -> 驗唯一 ID 後委派 compile_dag 執行 Kahn 拓撲排序並決定性附加循環項（無 I/O） -> 回傳拓撲元組；重複或型別錯拋錯。"""
     manifest_tuple = require_typed_tuple(manifests, ModuleManifest, "manifests")
     by_id: dict[ModuleId, ModuleManifest] = {}
-    by_val: dict[str, ModuleManifest] = {}
     for manifest in manifest_tuple:
         if manifest.id in by_id:
             raise ValueError(f"Duplicate ModuleManifest id in ContributesAggregator: {manifest.id.value!r}")
         by_id[manifest.id] = manifest
-        by_val[manifest.id.value] = manifest
 
-    in_degree: dict[ModuleId, int] = {}
-    dependents: dict[ModuleId, list[ModuleId]] = {mid: [] for mid in by_id}
-    for mid, manifest in by_id.items():
-        active_deps = {
-            dep_id
-            for dep_id in manifest.dependencies.keys()
-            if dep_id in by_id and dep_id != mid
-        }
-        in_degree[mid] = len(active_deps)
-        for dep_id in active_deps:
-            dependents[dep_id].append(mid)
-
-    ready_heap: list[tuple[int, str]] = [
-        _ctb_topo_rank_key(mid) for mid, deg in in_degree.items() if deg == 0
-    ]
-    heapq.heapify(ready_heap)
-
-    ordered: list[ModuleManifest] = []
-    visited: set[ModuleId] = set()
-    while ready_heap:
-        _, cur_val = heapq.heappop(ready_heap)
-        cur_manifest = by_val[cur_val]
-        cur_id = cur_manifest.id
-        visited.add(cur_id)
-        ordered.append(cur_manifest)
-        for nxt_id in dependents[cur_id]:
-            in_degree[nxt_id] -= 1
-            if in_degree[nxt_id] == 0:
-                heapq.heappush(ready_heap, _ctb_topo_rank_key(nxt_id))
-
-    if len(ordered) < len(by_id):
-        remaining = sorted(
-            (mid for mid in by_id if mid not in visited),
-            key=_ctb_topo_rank_key,
+    dag_nodes = tuple(
+        DagNodeSpec(
+            id=mid,
+            after=tuple(dep_id for dep_id in manifest.dependencies.keys() if dep_id != mid),
         )
-        for rem_id in remaining:
-            ordered.append(by_id[rem_id])
-
-    return tuple(ordered)
+        for mid, manifest in by_id.items()
+    )
+    compiled = compile_dag(
+        dag_nodes,
+        key_fn=_ctb_topo_rank_key,
+        missing_target="ignore",
+        on_cycle="append_remaining",
+    )
+    return tuple(by_id[mid] for mid in compiled.order)
 
 
 def _ctb_compile_live_specs_map(

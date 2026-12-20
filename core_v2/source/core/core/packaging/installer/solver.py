@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import Final, Mapping, Optional, Sequence
 
 from core.filesystem.fs import is_symlink_or_reparse, try_resolve_contained_subpath
+from core.foundation.dag import DagNodeSpec, compile_dag
 from core.foundation.errors import ErrorCode, YscbError
 from core.foundation.primitives import (
     HostPath,
@@ -574,31 +575,23 @@ def _search_satisfying_plan(
 def _topological_order_plan(
     solved: Mapping[ModuleId, _InsCandidateOption],
 ) -> Mapping[ModuleId, tuple[SemVer4, Optional[IndexReleaseRecord]]]:
-    """入求解完成映射 -> 依依賴邊與core優先序執行決定性DFS拓撲排序並凍結 -> 回唯讀部署序映射。"""
-    ordered: list[ModuleId] = []
-    visited: set[ModuleId] = set()
-    temp_mark: set[ModuleId] = set()
-
-    def _visit(mod_id: ModuleId) -> None:
-        if mod_id in visited or mod_id not in solved:
-            return
-        if mod_id in temp_mark:
-            return
-        temp_mark.add(mod_id)
-        deps = solved[mod_id].dependencies
-        for dep_id in sorted(deps.keys(), key=_module_priority_key):
-            if dep_id in solved and dep_id != mod_id:
-                _visit(dep_id)
-        temp_mark.remove(mod_id)
-        visited.add(mod_id)
-        ordered.append(mod_id)
-
-    for root_id in sorted(solved.keys(), key=_module_priority_key):
-        _visit(root_id)
-
-    order_rank = {m: idx for idx, m in enumerate(ordered)}
+    """入求解完成映射 -> 委派 compile_dag 依依賴邊與 core 優先序執行決定性拓撲排序並凍結 -> 回唯讀部署序映射。"""
+    dag_nodes = tuple(
+        DagNodeSpec(
+            id=mod_id,
+            after=tuple(dep_id for dep_id in opt.dependencies.keys() if dep_id != mod_id),
+        )
+        for mod_id, opt in solved.items()
+    )
+    compiled = compile_dag(
+        dag_nodes,
+        key_fn=_module_priority_key,
+        missing_target="ignore",
+        on_cycle="append_remaining",
+    )
+    order_rank = {m: idx for idx, m in enumerate(compiled.order)}
     core_first = sorted(
-        ordered,
+        compiled.order,
         key=lambda m: (0 if m == _CORE_MODULE_ID else 1, order_rank[m]),
     )
     out: dict[ModuleId, tuple[SemVer4, Optional[IndexReleaseRecord]]] = {

@@ -43,6 +43,7 @@ from core.filesystem.space.rules import (
 from core.filesystem.storage import ModuleDatabase, WriteTransaction
 from core.filesystem.vfs import KernelVfs
 from core.foundation.codec import DataclassCodec
+from core.foundation.dag import DagCycleError, DagNodeSpec, compile_dag
 from core.foundation.errors import ErrorCode, YscbError
 from core.foundation.observability import CancellationToken
 from core.foundation.primitives import (
@@ -704,19 +705,45 @@ def _compile_all_spaces(
             raise YscbError(ErrorCode.SPACE_NOT_FOUND, f"Referenced preset space '{ref_body}' does not exist.")
         return (parsed,)
 
-    # Why: presets 屬規則層繼承（含 !preset 豁免），須先於集合層 compose 獨立 DFS 展開規則環，隨後再對 compose 做第二道無環驗證。
-    def _compile_space_dfs(sid: SpaceId, visiting: tuple[SpaceId, ...]) -> _SpcCompiledSpace:
-        cached = compiled_map.get(sid)
-        if cached is not None:
-            return cached
-        if sid in visiting:
-            chain = " -> ".join(str(x) for x in (*visiting, sid))
-            raise YscbError(
-                ErrorCode.SPACE_CYCLE,
-                f"Circular preset reference detected in logical spaces: {chain}",
-                remediation="Break the cyclic 'presets' reference chain across SpaceSpec definitions.",
-            )
-        next_visiting = (*visiting, sid)
+    ordered_ids: list[SpaceId] = []
+    for owner in present_owners:
+        for name in sorted(s.name for s in merged_by_id if s.owner == owner):
+            ordered_ids.append(SpaceId(owner, name))
+    for synth_name in sorted(s.name for s in merged_by_id if s.owner == ""):
+        ordered_ids.append(SpaceId("", synth_name))
+
+    # Why: presets 屬規則層繼承（含 !preset 豁免），先解析目標確認 SPACE_NOT_FOUND，再委派 compile_dag 檢環並依無環拓撲序展開規則。
+    resolved_presets_by_id: dict[SpaceId, tuple[tuple[bool, tuple[SpaceId, ...]], ...]] = {}
+    preset_dag_nodes: list[DagNodeSpec[SpaceId]] = []
+    for sid in ordered_ids:
+        spec = merged_by_id[sid]
+        parsed_entries: list[tuple[bool, tuple[SpaceId, ...]]] = []
+        after_targets: list[SpaceId] = []
+        for raw_pre in spec.presets:
+            is_neg = raw_pre.startswith("!")
+            ref_body = raw_pre[1:].strip() if is_neg else raw_pre
+            targets = _resolve_preset_targets(ref_body)
+            parsed_entries.append((is_neg, targets))
+            after_targets.extend(targets)
+        resolved_presets_by_id[sid] = tuple(parsed_entries)
+        preset_dag_nodes.append(DagNodeSpec(id=sid, after=tuple(after_targets)))
+
+    try:
+        preset_dag = compile_dag(
+            preset_dag_nodes,
+            key_fn=str,
+            missing_target="error",
+            on_cycle="error",
+        )
+    except DagCycleError as exc:
+        chain = " -> ".join(str(x) for x in exc.cycle)
+        raise YscbError(
+            ErrorCode.SPACE_CYCLE,
+            f"Circular preset reference detected in logical spaces: {chain}",
+            remediation="Break the cyclic 'presets' reference chain across SpaceSpec definitions.",
+        ) from exc
+
+    def _compile_space_ordered(sid: SpaceId) -> _SpcCompiledSpace:
         spec = merged_by_id[sid]
 
         preset_non_wild_inc: list[SpcRuleItem] = []
@@ -724,12 +751,9 @@ def _compile_all_spaces(
         eff_exc: list[SpcRuleItem] = []
         neg_presets: list[_SpcCompiledSpace] = []
 
-        for raw_pre in spec.presets:
-            is_neg = raw_pre.startswith("!")
-            ref_body = raw_pre[1:].strip() if is_neg else raw_pre
-            targets = _resolve_preset_targets(ref_body)
+        for is_neg, targets in resolved_presets_by_id[sid]:
             for t_id in targets:
-                t_comp = _compile_space_dfs(t_id, next_visiting)
+                t_comp = compiled_map[t_id]
                 if is_neg:
                     if all(existing.spec.space_id != t_comp.spec.space_id for existing in neg_presets):
                         neg_presets.append(t_comp)
@@ -822,36 +846,30 @@ def _compile_all_spaces(
         compiled_map[sid] = built
         return built
 
-    ordered_ids: list[SpaceId] = []
-    for owner in present_owners:
-        for name in sorted(s.name for s in merged_by_id if s.owner == owner):
-            ordered_ids.append(SpaceId(owner, name))
-    for synth_name in sorted(s.name for s in merged_by_id if s.owner == ""):
-        ordered_ids.append(SpaceId("", synth_name))
+    for sid in preset_dag.order:
+        _compile_space_ordered(sid)
 
-    for sid in ordered_ids:
-        _compile_space_dfs(sid, ())
-
-    compose_verified: set[SpaceId] = set()
-
-    def _verify_compose_acyclic(sid: SpaceId, stack: tuple[SpaceId, ...]) -> None:
-        if sid in stack:
-            chain = " -> ".join(str(x) for x in (*stack, sid))
-            raise YscbError(
-                ErrorCode.SPACE_CYCLE,
-                f"Circular compose reference detected in logical spaces: {chain}",
-                remediation="Break the cyclic 'compose' reference chain across SpaceSpec definitions.",
-            )
-        if sid in compose_verified:
-            return
-        comp_sp = compiled_map[sid]
-        next_stack = (*stack, sid)
-        for child_id in (*comp_sp.pos_compose, *comp_sp.neg_compose):
-            _verify_compose_acyclic(child_id, next_stack)
-        compose_verified.add(sid)
-
-    for sid in ordered_ids:
-        _verify_compose_acyclic(sid, ())
+    compose_dag_nodes = tuple(
+        DagNodeSpec(
+            id=sid,
+            after=(*compiled_map[sid].pos_compose, *compiled_map[sid].neg_compose),
+        )
+        for sid in ordered_ids
+    )
+    try:
+        compile_dag(
+            compose_dag_nodes,
+            key_fn=str,
+            missing_target="error",
+            on_cycle="error",
+        )
+    except DagCycleError as exc:
+        chain = " -> ".join(str(x) for x in exc.cycle)
+        raise YscbError(
+            ErrorCode.SPACE_CYCLE,
+            f"Circular compose reference detected in logical spaces: {chain}",
+            remediation="Break the cyclic 'compose' reference chain across SpaceSpec definitions.",
+        ) from exc
 
     # Why: 非 core 模組 readonly 空間驅動 VFS 寫入攔截，須於編譯期遞迴審計 pos_compose 閉包與規則內嵌 URI，防組合他方空間越權鎖檔。
     def _audit_readonly_compose_closure(ro_sid: SpaceId) -> None:

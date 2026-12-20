@@ -2525,6 +2525,167 @@ def _verify_cli_slot_redaction_map_schema_and_nested_watch_roots(tmp_root: Path)
 from dev.testing import LogicalTestFixture
 
 
+def _verify_foundation_dag_primitive() -> None:
+    import core.foundation as foundation_mod
+    import core.surface.sdk as sdk_mod
+    from core.foundation import CompiledDag, DagCycleError, DagNodeSpec, compile_dag
+
+    check(
+        sdk_mod.CompiledDag is CompiledDag
+        and sdk_mod.DagCycleError is DagCycleError
+        and sdk_mod.DagNodeSpec is DagNodeSpec
+        and sdk_mod.compile_dag is compile_dag
+        and foundation_mod.compile_dag is compile_dag,
+        "core.foundation and core.surface.sdk must export identical DAG symbols",
+    )
+
+    empty_dag = compile_dag(())
+    check(
+        empty_dag.order == ()
+        and empty_dag.waves == ()
+        and empty_dag.reverse_order == ()
+        and empty_dag.has_cycle is False
+        and empty_dag.cycle == (),
+        f"Empty DAG contract mismatch: {empty_dag}",
+    )
+    for fn in (
+        empty_dag.rank,
+        empty_dag.direct_dependencies,
+        empty_dag.direct_dependents,
+        empty_dag.ancestors,
+        empty_dag.descendants,
+    ):
+        try:
+            fn("missing")
+        except KeyError:
+            pass
+        else:
+            raise AssertionError("Unknown node query on CompiledDag must raise KeyError")
+
+    specs_base = (
+        DagNodeSpec(id="A"),
+        DagNodeSpec(id="B", after=("A",), sealed=True),
+        DagNodeSpec(id="C", after=("A",), before=("B",)),
+    )
+    permutations = (
+        specs_base,
+        (specs_base[2], specs_base[1], specs_base[0]),
+        (specs_base[1], specs_base[0], specs_base[2]),
+    )
+    for perm in permutations:
+        dag = compile_dag(perm)
+        check(
+            dag.order == ("A", "C", "B")
+            and dag.waves == (("A",), ("C",), ("B",))
+            and dag.reverse_order == ("B", "C", "A")
+            and dag.has_cycle is False
+            and dag.cycle == ()
+            and dag.rank("A") == 0
+            and dag.rank("C") == 1
+            and dag.rank("B") == 2
+            and dag.direct_dependencies("B") == frozenset({"A", "C"})
+            and dag.direct_dependents("A") == frozenset({"B", "C"})
+            and dag.ancestors("B") == frozenset({"A", "C"})
+            and dag.descendants("A") == frozenset({"B", "C"}),
+            f"Interposed DAG mismatch for permutation {perm}: {dag}",
+        )
+
+    diamond = compile_dag(
+        (
+            DagNodeSpec(id="merge", after=("left", "right", "left")),
+            DagNodeSpec(id="right", after=("root",), before=("merge",)),
+            DagNodeSpec(id="left", after=("root",)),
+            DagNodeSpec(id="root", before=("left", "right")),
+        )
+    )
+    check(
+        diamond.order == ("root", "left", "right", "merge")
+        and diamond.waves == (("root",), ("left", "right"), ("merge",))
+        and diamond.direct_dependencies("merge") == frozenset({"left", "right"}),
+        f"Diamond/parallel-edge DAG mismatch: {diamond}",
+    )
+
+    hetero_key_dag = compile_dag(
+        (DagNodeSpec(id="b"), DagNodeSpec(id="a"), DagNodeSpec(id="c")),
+        key_fn=lambda k: 0 if k == "c" else ("z" if k == "a" else (1, k)),
+    )
+    check(hetero_key_dag.order == ("c", "a", "b"), f"Heterogeneous sort key order mismatch: {hetero_key_dag.order}")
+
+    cyc_nodes = (
+        DagNodeSpec(id="A", after=("B",)),
+        DagNodeSpec(id="D", after=("A",)),
+        DagNodeSpec(id="B", after=("D",)),
+    )
+    for perm in (cyc_nodes, tuple(reversed(cyc_nodes))):
+        try:
+            compile_dag(perm)
+        except DagCycleError as exc:
+            check(exc.cycle == ("A", "D", "B", "A"), f"Unexpected deterministic cycle: {exc.cycle}")
+        else:
+            raise AssertionError("Cyclic DAG with on_cycle='error' must raise DagCycleError")
+
+    for self_node in (DagNodeSpec(id="S", after=("S",)), DagNodeSpec(id="S", before=("S",))):
+        try:
+            compile_dag((self_node,))
+        except DagCycleError as exc:
+            check(exc.cycle == ("S", "S"), f"Self-cycle mismatch: {exc.cycle}")
+        else:
+            raise AssertionError("Self-dependency must raise DagCycleError")
+
+    degraded = compile_dag(
+        (
+            DagNodeSpec(id="ok"),
+            DagNodeSpec(id="x", after=("y", "ok")),
+            DagNodeSpec(id="y", after=("x",)),
+        ),
+        on_cycle="append_remaining",
+    )
+    check(
+        degraded.has_cycle is True
+        and degraded.cycle == ("x", "y", "x")
+        and degraded.order == ("ok", "x", "y")
+        and degraded.waves == (("ok",), ("x", "y"))
+        and degraded.ancestors("x") == frozenset({"ok", "y"})
+        and "x" not in degraded.ancestors("x")
+        and "x" not in degraded.descendants("x"),
+        f"Degraded cycle DAG mismatch: {degraded}",
+    )
+
+    for bad_specs in (
+        (DagNodeSpec(id="S", sealed=True, before=("X",)), DagNodeSpec(id="X")),
+        (DagNodeSpec(id="S", sealed=True), DagNodeSpec(id="X", after=("S",))),
+        (DagNodeSpec(id="X", after=("missing",)),),
+        (DagNodeSpec(id="X"), DagNodeSpec(id="X")),
+    ):
+        try:
+            compile_dag(bad_specs)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for invalid DAG specs: {bad_specs}")
+
+    ignored = compile_dag(
+        (DagNodeSpec(id="S", sealed=True, before=("ghost",)), DagNodeSpec(id="A", after=("ghost",))),
+        missing_target="ignore",
+    )
+    check(ignored.order == ("A", "S"), f"missing_target='ignore' mismatch: {ignored}")
+
+    for bad_call in (
+        lambda: compile_dag((DagNodeSpec(id="a"),), key_fn=lambda _k: True),  # type: ignore[arg-type,return-value]
+        lambda: compile_dag((DagNodeSpec(id="a"),), missing_target="bad"),  # type: ignore[arg-type]
+        lambda: compile_dag((DagNodeSpec(id="a"),), on_cycle="bad"),  # type: ignore[arg-type]
+        lambda: DagNodeSpec(id=[]),  # type: ignore[arg-type]
+        lambda: DagCycleError(("A",)),
+        lambda: DagCycleError(("A", "B")),
+    ):
+        try:
+            bad_call()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid DAG input/policy must raise ValueError")
+
+
 class TestFoundationFs(LogicalTestFixture):
     """Decomposed test_foundation_fs.py checks."""
 
@@ -2560,3 +2721,6 @@ class TestFoundationFs(LogicalTestFixture):
 
     def test_cli_slot_redaction_map_schema_and_nested_watch_roots(self) -> None:
         _verify_cli_slot_redaction_map_schema_and_nested_watch_roots(self.temp_dir)
+
+    def test_foundation_dag_primitive(self) -> None:
+        _verify_foundation_dag_primitive()

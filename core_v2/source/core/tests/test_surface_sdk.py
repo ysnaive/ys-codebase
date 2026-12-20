@@ -627,9 +627,12 @@ def _verify_facade_and_zero_leak() -> None:
             "BlobVault",
             "CONFIG_CHANGED_EVENT",
             "CancellationToken",
+            "CompiledDag",
             "ConcurrencyMode",
             "ConfigChangedEventPayload",
             "ContribField",
+            "DagCycleError",
+            "DagNodeSpec",
             "DispatchMode",
             "Empty",
             "ErrorCode",
@@ -670,6 +673,7 @@ def _verify_facade_and_zero_leak() -> None:
             "TaskRef",
             "WORKSPACE_RELOADED_EVENT",
             "YscbError",
+            "compile_dag",
             "define_event",
             "on_event",
             "on_migrate",
@@ -720,7 +724,7 @@ def _verify_facade_and_zero_leak() -> None:
             "render_profiler_tree",
         }
     )
-    check(len(sdk.__all__) == 53 and len(set(sdk.__all__)) == 53)
+    check(len(sdk.__all__) == 57 and len(set(sdk.__all__)) == 57)
     check(frozenset(sdk.__all__) == expected_primary)
     check(len(sdk_adv.__all__) == 38 and len(set(sdk_adv.__all__)) == 38)
     check(frozenset(sdk_adv.__all__) == expected_advanced)

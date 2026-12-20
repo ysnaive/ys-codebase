@@ -6734,3 +6734,111 @@ class TestMetadataPackaging(LogicalTestFixture):
     def test_update_checker_versioning_and_restore_installed_at(self) -> None:
         with _without_yscb_offline_env():
             _verify_update_checker_versioning_and_restore_installed_at(self.temp_dir)
+
+    def test_dag_convergence_aggregator_and_solver(self) -> None:
+        _verify_dag_convergence_aggregator_and_solver(self.temp_dir)
+
+
+def _verify_dag_convergence_aggregator_and_solver(base_root: Path) -> None:
+    ws_dir = base_root / "dag_conv_agg"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    yscb_root = HostPath(ws_dir / ".yscb")
+    target_mod = ModuleId("host-dag")
+    manifest_specs: list[ModuleManifest] = []
+    for mod_nm, dep_names in (
+        ("cyc-b", ("cyc-a",)),
+        ("cyc-a", ("cyc-b",)),
+        ("top", ("mid-a", "mid-b", "ghost")),
+        ("mid-b", ("core", "mid-b")),
+        ("mid-a", ("core",)),
+        ("core", ()),
+    ):
+        ctb_dir = yscb_root.path / ".modules" / mod_nm / "contributes"
+        ctb_dir.mkdir(parents=True, exist_ok=True)
+        (ctb_dir / "host-dag.json").write_text(json.dumps({"items": [mod_nm]}), encoding="utf-8")
+        manifest_specs.append(
+            ModuleManifest(
+                id=ModuleId(mod_nm),
+                version=SemVer4.parse("2.0.0.0"),
+                description=mod_nm,
+                dependencies={ModuleId(d): VersionConstraint.parse(">=2.0.0.0") for d in dep_names},
+            )
+        )
+
+    agg = ContributesAggregator(
+        yscb_root=yscb_root,
+        manifests=tuple(manifest_specs),
+        live_specs={
+            target_mod: (
+                ExtensionPointSpec(
+                    name="items",
+                    payload_type=tuple[str, ...],
+                    merge_strategy=MergeStrategy.EXTEND,
+                ),
+            )
+        },
+    )
+    merged = agg.aggregate(target_mod)
+    items = list(merged.raw_merged.get("items", ()))
+    check(
+        items == ["core", "mid-a", "mid-b", "top", "cyc-a", "cyc-b"],
+        f"ContributesAggregator compile_dag convergence order mismatch: {items}",
+    )
+
+    rel_dir = base_root / "dag_conv_solver_rel"
+    for mod_nm, deps in (
+        ("core", {}),
+        ("left", {"core": ">=2.0.0.0"}),
+        ("right", {"core": ">=2.0.0.0", "right": ">=2.0.0.0"}),
+        ("top", {"right": ">=2.0.0.0", "left": ">=2.0.0.0"}),
+    ):
+        m_rel = rel_dir / mod_nm
+        m_rel.mkdir(parents=True, exist_ok=True)
+        z_name = f"{mod_nm}-2.0.0.0.zip"
+        z_path = m_rel / z_name
+        with zipfile.ZipFile(z_path, "w") as zf:
+            zf.writestr(
+                "manifest.json",
+                json.dumps({"schema_version": 2, "id": mod_nm, "version": "2.0.0.0", "dependencies": deps}),
+            )
+        sha_hex = hashlib.sha256(z_path.read_bytes()).hexdigest()
+        (m_rel / "index.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "module_id": mod_nm,
+                    "versions": ["2.0.0.0"],
+                    "releases": {
+                        "2.0.0.0": {
+                            "version": "2.0.0.0",
+                            "filename": z_name,
+                            "sha256": sha_hex,
+                            "dependencies": deps,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+    solver_ws = base_root / "dag_conv_solver_ws"
+    solver_root = HostPath(solver_ws / ".yscb")
+    solver_root.path.mkdir(parents=True, exist_ok=True)
+    solver_prov = ProviderClient(
+        yscb_root=solver_root,
+        default_provider=str(rel_dir),
+        offline=False,
+        timeout_sec=5.0,
+        host_dir=HostPath(solver_ws),
+    )
+    solver_mirror = MirrorStore(yscb_root=solver_root)
+    solved_plan = DependencySolver().resolve_install_plan(
+        (PackageRequest(module_id=ModuleId("top"), version_spec="==2.0.0.0"),),
+        {},
+        solver_prov,
+        solver_mirror,
+    )
+    plan_order = [m.value for m in solved_plan.keys()]
+    check(
+        plan_order == ["core", "left", "right", "top"],
+        f"DependencySolver compile_dag topological order mismatch: {plan_order}",
+    )

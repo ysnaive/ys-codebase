@@ -1,4 +1,4 @@
-"""職責:主SDK 53符號門面
+"""職責:主SDK 57符號門面
 信任:foundation/declarative守門
 並發:唯讀零I/O
 """
@@ -31,6 +31,9 @@ from core.filesystem.storage import BlobVault, ModuleDatabase, SchemaMigration
 from core.filesystem.vfs import ScopedVfs
 from core.foundation import (
     CancellationToken,
+    CompiledDag,
+    DagCycleError,
+    DagNodeSpec,
     ErrorCode,
     HostPath,
     ProgressEvent,
@@ -39,6 +42,7 @@ from core.foundation import (
     SpacePath,
     TaskCancelledException,
     YscbError,
+    compile_dag,
     secret_field,
 )
 from core.metadata.contributes import ContribField, ExtensionPointSpec, MergeStrategy
@@ -61,9 +65,12 @@ __all__: tuple[str, ...] = (
     "BlobVault",
     "CONFIG_CHANGED_EVENT",
     "CancellationToken",
+    "CompiledDag",
     "ConcurrencyMode",
     "ConfigChangedEventPayload",
     "ContribField",
+    "DagCycleError",
+    "DagNodeSpec",
     "DispatchMode",
     "Empty",
     "ErrorCode",
@@ -104,6 +111,7 @@ __all__: tuple[str, ...] = (
     "TaskRef",
     "WORKSPACE_RELOADED_EVENT",
     "YscbError",
+    "compile_dag",
     "define_event",
     "on_event",
     "on_migrate",
