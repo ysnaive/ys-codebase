@@ -2,14 +2,14 @@
 
 > **涵蓋模組**：`agents-workflow`（通用微內核）、`agents-workflow-coding`（軟體研發能力包）、`agents-workflow-session-audit`（摩擦審計與迭代評測包）
 > **配套規格**：`aw_plan_mechanism.md`、`aw_plan_scenarios.md`、`aw_packaging_mechanism.md`、`aw_packaging_scenarios.md`
-> **狀態**：`v1.1 定案版 — 純職責與資產歸屬切分總表`
+> **狀態**：`v1.2 定案版 — 純職責與資產歸屬切分總表`
 
 ## 1. 執行期引擎、CLI 指令面與組態／底座貢獻切分表
 
 | 維度項目 | `agents-workflow`（通用微內核） | `agents-workflow-coding`（軟體研發能力包） | `agents-workflow-session-audit`（摩擦審計與迭代評測包） |
 | :--- | :--- | :--- | :--- |
 | **Python 核心引擎** | Plan DAG 狀態機與 `changelog.md` 帳本引擎、雙階段 `aw-markdown` 巨集編譯器（含 8 顆基礎巨集 `@task`）、三層物化發布器、通用鷹架與檢核輔助（`scaffold_outputs` / `check_outputs` / `gates_lib`）及內部私有原位位元組替換器（`_byte_patch`） | 軟體工程 `P01~P07`（相容分檔與 `PXX-05_auto` 合併檔）及 `FP01~FP03` 門禁檢核 `@task` 實作 | `Core 2.0 FlightLog`（`cache://logs/`）與對話軌跡摩擦訊號提取引擎、技能迭代 A/B 評測統計引擎 |
-| **CLI 指令面** | `plan`、`todo`、`roadmap`、`queue`、`workflow`、`compile`、`release`、`target`、`list` | 無獨立頂層 CLI（全數掛載為 Plan 節點與門禁 `@task`） | `session-trace`（及迭代評測統計子命令） |
+| **CLI 指令面** | `plan`、`todo`、`roadmap`、`queue`、`workflow`、`compile`、`release`、`target`、`list`（原 1.x `init` 由 `target` + `release` 取代） | 無獨立頂層 CLI（全數掛載為 Plan 節點與門禁 `@task`） | `session-trace`（及迭代評測統計子命令） |
 | **`Config` Schema** | `AwConfig`（`release_targets`、`language`、`skill_prefix`、`skill_postfix`、`enable_entry_projection`、`paths`） | `AwCodingConfig`（`subagents: off \| manual \| auto` 等研發流程參數） | `AwSessionAuditConfig`（摩擦門檻、宿主軌跡來源等審計評測參數） |
 | **`Contributes` 契約** | 定義公開擴充點（`actions`、`composites`、`skills`、`standards`、`templates`、`tokens`、`inserts`、`macros`、`targets`）；向 `core` 貢獻 `workflow.*` / `standard` / `template` URI 與 `locales`；向 `ast` 貢獻 `aw-markdown` | 向 `agents-workflow` 貢獻研發節點、複合流程、規範、模板、技能與 `development-sop` 附屬檔案 | 向 `agents-workflow` 貢獻 `session-audit` 技能、路由列，以及掛載至 `skill-optimizer` / `skill-creator` 之進階迭代評測附屬檔案 |
 

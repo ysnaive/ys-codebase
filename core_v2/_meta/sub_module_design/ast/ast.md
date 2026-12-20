@@ -1,6 +1,6 @@
 # 子模組架構設計規格：`ast 2.0`（零特例多語言語法樹、L0 雙原語提取、SQLite WAL 五表確定性符號圖譜與讀碼門面）
 
-> **所屬功能域**：`獨立唯讀靜態語法與符號圖譜引擎模組 (core_v2/source/ast/)`
+> **所屬功能域**：`獨立唯讀靜態語法與符號圖譜引擎模組 (core_v2/yscb/source/ast/)`
 >
 > **模組類型**：`Tier 1`（依賴預編譯 `tree-sitter` 與各語言 Grammar binary wheels，由 `packaging.env` 建置不可變 `.venv`；正式移除 `networkx`、`pickle` 與執行期 `pip`）
 >
@@ -14,7 +14,7 @@
 
 1. **`[DN-AST-01]` 標準庫防遮蔽與嚴格單向套件拓撲**：
 
-   * `core_v2/source/ast/` **根目錄嚴禁放置 `__init__.py`，且嚴禁建立名為 `ast/` 的子目錄**，防止 Tier 1 Worker 或測試沙盒將模組根目錄加入 `sys.path` 時遮蔽 Python 標準庫 `import ast`。
+   * `core_v2/yscb/source/ast/` **根目錄嚴禁放置 `__init__.py`，且嚴禁建立名為 `ast/` 的子目錄**，防止 Tier 1 Worker 或測試沙盒將模組根目錄加入 `sys.path` 時遮蔽 Python 標準庫 `import ast`。
 
    * 根目錄僅放置純契約單一真理門面 `sdk.py`（由微內核掛載為 `yscb.ast.sdk`）與宣告式薄路由入口 `module_entry.py`；全數內部實作封裝於 `ast_engine/` 子套件，由 `ast_engine/models.py` 反向重匯出 `yscb.ast.sdk` 以確保跨層型別身分 100% 同一。
 
@@ -67,7 +67,7 @@ graph TD
     L1 --> REG
 ```
 
-標準目錄佈局（`core_v2/source/ast/`）：
+標準目錄佈局（`core_v2/yscb/source/ast/`）：
 
 * `manifest.json`：`schema_version: 2`，`entry: "module_entry.py"`，`venv_group: "ast"`，宣告 `dependencies: {"core": ">=2.0.0.0"}` 與 `pip_dependencies`（`tree-sitter` 及 7 套官方 `tree-sitter-*` binary wheels，零 `networkx`）。
 
@@ -107,11 +107,11 @@ class InlineGrammarSpec:
     grammar: str
     query_files: Annotated[
         tuple[SemanticUri, ...],
-        ContribField(merge=MergeStrategy.UNIQUE, description="Inline-layer symbol/edge .scm query URIs"),
+        ContribField(merge=MergeStrategy.EXTEND, description="Inline-layer symbol/edge .scm query URIs"),
     ] = ()
     region_query_files: Annotated[
         tuple[SemanticUri, ...],
-        ContribField(merge=MergeStrategy.UNIQUE, description="Inline-layer SyntaxRegion .regions.scm query URIs"),
+        ContribField(merge=MergeStrategy.EXTEND, description="Inline-layer SyntaxRegion .regions.scm query URIs"),
     ] = ()
 
 
@@ -140,7 +140,7 @@ class ScopeRulesSpec:
     out_of_line_qualified_defs: bool = False
     eof_container_nodes: Annotated[
         tuple[str, ...],
-        ContribField(merge=MergeStrategy.UNIQUE, description="CST node types whose scope extends to EOF"),
+        ContribField(merge=MergeStrategy.EXTEND, description="CST node types whose scope extends to EOF"),
     ] = ()
 
 
@@ -150,11 +150,11 @@ class ReceiverAliasesSpec:
 
     self_aliases: Annotated[
         tuple[str, ...],
-        ContribField(merge=MergeStrategy.UNIQUE, description="Aliases referring to current enclosing type"),
+        ContribField(merge=MergeStrategy.EXTEND, description="Aliases referring to current enclosing type"),
     ] = ()
     super_aliases: Annotated[
         tuple[str, ...],
-        ContribField(merge=MergeStrategy.UNIQUE, description="Aliases referring strictly to base type ancestors"),
+        ContribField(merge=MergeStrategy.EXTEND, description="Aliases referring strictly to base type ancestors"),
     ] = ()
 
 
@@ -165,11 +165,11 @@ class SymbolFoldingSpec:
     partial_modifier: str = ""
     header_extensions: Annotated[
         tuple[str, ...],
-        ContribField(merge=MergeStrategy.UNIQUE, description="Declaration/header file extensions"),
+        ContribField(merge=MergeStrategy.EXTEND, description="Declaration/header file extensions"),
     ] = ()
     impl_extensions: Annotated[
         tuple[str, ...],
-        ContribField(merge=MergeStrategy.UNIQUE, description="Implementation file extensions"),
+        ContribField(merge=MergeStrategy.EXTEND, description="Implementation file extensions"),
     ] = ()
 
 
@@ -180,12 +180,12 @@ class LanguageSpec:
     name: str = ""
     extensions: Annotated[
         tuple[str, ...],
-        ContribField(merge=MergeStrategy.UNIQUE, description="Lowercase extensions with leading dot; empty for inline-only dialects"),
+        ContribField(merge=MergeStrategy.EXTEND, description="Lowercase extensions with leading dot; empty for inline-only dialects"),
     ] = ()
     is_code_domain: bool = True
     spaces: Annotated[
         tuple[str, ...],
-        ContribField(merge=MergeStrategy.UNIQUE, description="Optional core.space filter; empty applies workspace-wide"),
+        ContribField(merge=MergeStrategy.EXTEND, description="Optional core.space filter; empty applies workspace-wide"),
     ] = ()
     grammar: str = ""
     grammar_by_extension: Annotated[
@@ -194,52 +194,55 @@ class LanguageSpec:
     ] = field(default_factory=dict)
     query_files: Annotated[
         tuple[SemanticUri, ...],
-        ContribField(merge=MergeStrategy.UNIQUE, description="Primary symbol/import/edge .scm query URIs"),
+        ContribField(merge=MergeStrategy.EXTEND, description="Primary symbol/import/edge .scm query URIs"),
     ] = ()
     region_query_files: Annotated[
         tuple[SemanticUri, ...],
-        ContribField(merge=MergeStrategy.UNIQUE, description="Primary SyntaxRegion .regions.scm query URIs"),
+        ContribField(merge=MergeStrategy.EXTEND, description="Primary SyntaxRegion .regions.scm query URIs"),
     ] = ()
     inline: Optional[InlineGrammarSpec] = None
     visibility_rules: VisibilityRulesSpec = field(default_factory=VisibilityRulesSpec)
     scope_rules: ScopeRulesSpec = field(default_factory=ScopeRulesSpec)
     barrel_filenames: Annotated[
         tuple[str, ...],
-        ContribField(merge=MergeStrategy.UNIQUE, description="Package barrel filenames such as __init__.py or index.ts"),
+        ContribField(merge=MergeStrategy.EXTEND, description="Package barrel filenames such as __init__.py or index.ts"),
     ] = ()
     receiver_aliases: ReceiverAliasesSpec = field(default_factory=ReceiverAliasesSpec)
     symbol_folding: SymbolFoldingSpec = field(default_factory=SymbolFoldingSpec)
     parser_task: Optional[TaskId] = None
     post_parse_tasks: Annotated[
         tuple[TaskId, ...],
-        ContribField(merge=MergeStrategy.UNIQUE, description="Additive batch post-parse FileSymbolGraph refinement TaskIds"),
+        ContribField(merge=MergeStrategy.EXTEND, description="Additive batch post-parse FileSymbolGraph refinement TaskIds"),
     ] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class AstContributesSpec:
-    """module:ast 對外開放之 Contributes 2.0 擴充點根結構。"""
+    """module:ast 聚合後之強型別擴充點快照（由雙扁平擴充點 spaces + languages 組裝）。"""
 
-    spaces: Annotated[
-        tuple[str, ...],
-        ContribField(merge=MergeStrategy.UNIQUE, description="Workspace core.space IDs indexed by L1 symbol graph"),
-    ] = ("source",)
-    languages: Annotated[
-        Mapping[str, LanguageSpec],
-        ContribField(merge=MergeStrategy.MERGE, description="Registered language grammars, .scm queries, and linking rules"),
-    ] = field(default_factory=dict)
+    spaces: tuple[str, ...] = ("/source",)
+    languages: Mapping[str, LanguageSpec] = field(default_factory=dict)
 
 
-AST_EXTENSION_POINT: Final[ExtensionPointSpec[AstContributesSpec]] = ExtensionPointSpec(
-    name="ast",
-    payload_type=AstContributesSpec,
-    description="Zero-privilege polyglot grammar, SyntaxRegion .scm, post-parse hooks, and deterministic linking rules.",
+AST_EXTENSION_POINTS: Final[tuple[ExtensionPointSpec[object], ...]] = (
+    ExtensionPointSpec(
+        name="spaces",
+        payload_type=tuple[str, ...],
+        merge_strategy=MergeStrategy.EXTEND,
+        description="Workspace core.space IDs indexed by L1 symbol graph (normalized with leading '/' if bare).",
+    ),
+    ExtensionPointSpec(
+        name="languages",
+        payload_type=dict[str, LanguageSpec],
+        merge_strategy=MergeStrategy.MERGE,
+        description="Registered polyglot grammars, SyntaxRegion .scm queries, post-parse hooks, and linking rules.",
+    ),
 )
 ```
 
 * **雙軌對稱擴充與內建 10 格式自我注入**：
-  1. **Tree-sitter 宣告軌**：`grammar` 採用 `"<python_pkg>[:<entry_fn>]"` 語法（省略 `:<entry_fn>` 時預設呼叫 `.language()`）。內建 `python`、`csharp`、`cpp`（含 `.h` 相容超集）、`c`（保留 `.h` $\leftrightarrow$ `.c` 折疊配對）、`typescript`（`grammar_by_extension={".tsx": "tree_sitter_typescript:language_tsx"}`）、`javascript` 與 `markdown`（掛載 `inline=InlineGrammarSpec(grammar="tree_sitter_markdown:inline_language", ...)` 與 `post_parse_tasks=(TaskId("ast.refine_markdown"),)`）全數經 `ast/contributes/ast.json` 註冊。外部模組新增任意 Tree-sitter 語言時，僅需於 `manifest.json` 設定 `venv_group: "ast"` 並宣告對應 `tree-sitter-*` wheel 與 `.scm` 查詢檔。
-  2. **非 Tree-sitter 主解析軌（`parser_task`）**：內建 `html`、`css`、`spice` 不設引擎特判，統一於 `ast/contributes/ast.json` 綁定 `ast.parse_html`、`ast.parse_css`、`ast.parse_spice` 三支 `SDK_ONLY` 批次 `@task`；外部自訂 DSL 模組使用完全相同之 `parser_task` 契約注入。
+  1. **Tree-sitter 宣告軌**：`grammar` 採用 `"<python_pkg>[:<entry_fn>]"` 語法（省略 `:<entry_fn>` 時預設呼叫 `.language()`，透過 `inspect.getattr_static` 靜態解析入口函式並統一經 `tree_sitter.QueryCursor` 執行查詢）。內建 `python`、`csharp`、`cpp`（含 `.h` 相容超集）、`c`（保留 `.h` $\leftrightarrow$ `.c` 折疊配對）、`typescript`（`grammar="tree_sitter_typescript:language_typescript"` 且 `grammar_by_extension={".tsx": "tree_sitter_typescript:language_tsx"}`）、`javascript` 與 `markdown`（掛載 `inline=InlineGrammarSpec(grammar="tree_sitter_markdown:inline_language", ...)` 與 `post_parse_tasks=(TaskId("ast.refine_markdown"),)`）全數經 `ast/contributes/ast.json` 註冊。外部模組新增任意 Tree-sitter 語言時，僅需於 `manifest.json` 設定 `venv_group: "ast"` 並宣告對應 `tree-sitter-*` wheel 與 `.scm` 查詢檔。
+  2. **非 Tree-sitter 主解析軌（`parser_task`）**：內建 `html`、`css`、`spice` 不設引擎特判，統一於 `ast/contributes/ast.json` 綁定 `ast.parse_html`、`ast.parse_css`、`ast.parse_spice` 三支 `cli=None`（僅供 SDK 呼叫）之批次 `@task`；外部自訂 DSL 模組使用完全相同之 `parser_task` 契約注入。
   3. **多模組非侵入語意疊加軌（`post_parse_tasks` 三道護欄）**：支援多個模組在既有語言上附加單檔語意精煉（如篩選結構化文件引用邊、識別框架裝飾器標記 `exported` 或補邊），並嚴守三道護欄：① `ast.query_regions` 快路徑完全跳過 `post_parse_tasks`；② 僅於建構 `FileSymbolGraph` 時按模組依賴拓撲序單次批次調用；③ 所有 `post_parse_tasks` 完成後才由 `AstService` 封裝計算 `decl_sig_hash`。
 * **`.regions.scm` 通用擷取約定**：
   * `@region.<kind>`：提取匹配 CST 節點生成 `SyntaxRegion(kind="<kind>", span=...)`。
@@ -256,14 +259,14 @@ from dataclasses import dataclass
 class AstConfig:
     """config://ast 強型別組態契約。"""
 
-    default_spaces: tuple[str, ...] = ("source",)
+    default_spaces: tuple[str, ...] = ("/source",)
     auto_sync_max_dirty_files: int = 5
     max_batch_size: int = 256
     max_traverse_depth: int = 16
     max_traverse_nodes: int = 2000
 ```
 
-## 3. 公開純唯讀契約門面 `yscb.ast.sdk`（`core_v2/source/ast/sdk.py`）
+## 3. 公開純唯讀契約門面 `yscb.ast.sdk`（`core_v2/yscb/source/ast/sdk.py`）
 
 `sdk.py` 僅匯入 Python 3.11+ 標準庫與 `core.surface.sdk`（零檔案修改原語、零 `Any`），匯出唯讀座標 `Span`、L0 雙原語模型（角色化 `SymbolDetail` + `SyntaxRegion`）、0-I/O 統一選擇器解析器 `parse_selector`、自訂解析批次鉤子 DTO、10 支正交 `TaskRef` 與 `AST_INDEX_UPDATED_EVENT`：
 
@@ -478,6 +481,7 @@ class SectionDetail:
     level: int = 1
 
 
+# DataclassCodec.encode 恆序列化輸出 detail_kind 鑑別欄位，確保多 dataclass Union 往返精確匹配
 SymbolDetail: TypeAlias = CallableDetail | TypeDetail | ValueDetail | SectionDetail
 
 
@@ -726,10 +730,10 @@ class OutlineInput:
         bool,
         Option(short="m", summary="Fold cross-file partial declarations via L1 snapshot"),
     ] = False
-    no_doc: Annotated[
+    doc: Annotated[
         bool,
-        Option(summary="Omit 1-line doc_summary"),
-    ] = False
+        Option(summary="Include 1-line doc_summary (pass --no-doc to omit)"),
+    ] = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -1269,11 +1273,11 @@ CREATE INDEX idx_edges_status ON edges(resolution_status, edge_kind);
 ### 5.4 零鎖重入併發協調、三態追平與零空轉事件守衛
 
 * **資源鎖嚴格單層化（根除 `ILLEGAL_LOCK_REENTRANCY`）**：
-  * **L0 全原語與 L1 全查詢任務（`status` / `resolve` / `query_nodes` / `traverse_edges`）一律 `lock=None`**：直接依賴 SQLite WAL `db.snapshot()`（`query_only=ON`）零鎖 MVCC 快照讀。
+  * **L0 全原語與 L1 全查詢任務（`status` / `resolve` / `query_nodes` / `traverse_edges`）一律 `lock=None`**：直接依賴 SQLite WAL `with db.read_snapshot() as reader:`（`query_only=ON`）零鎖 MVCC 快照讀。
   * **前景寫入 `ast.sync`**：`lock="ast:db", concurrency=ConcurrencyMode.PREEMPT`（透過 `CancellationToken` 禮貌搶占背景寫入事務）。
-  * **背景增量同步 `_bg_sync`**：`dispatch_mode=DispatchMode.DAEMON_ONLY, lock="ast:db", concurrency=ConcurrencyMode.SERIALIZE`，搭配 `@on_event(SPACE_UPDATED_EVENT, mapper=...)` 自動折疊連續存檔事件批次。
-  * **清庫 `ast.clean`**：`dispatch_mode=DispatchMode.COLD_ONLY, security=SecurityTier.GATED, lock="ast:db", concurrency=ConcurrencyMode.PREEMPT`。
-* **L1 查詢前置三態追平**：因查詢端本身 `lock=None`，開啟 `db.snapshot()` 前可無重入衝突地呼叫 `ctx.call(AST_SYNC_REF)`：① `index.db` 不存在或 `sync=True` 時同步建庫／追平；② `1 <= pending_dirty_files <= auto_sync_max_dirty_files`（預設 `5`）時自動微秒追平；③ `pending_dirty_files > 5` 且 `sync=False` 時零等待讀取上一版已提交快照並標示 `is_stale=True`。
+  * **背景增量同步 `_bg_sync`**：`dispatch_mode=DispatchMode.DAEMON_ONLY, lock="ast:db", concurrency=ConcurrencyMode.PREEMPT`（確保前景 `PREEMPT` 可正常搶占，同時受 `ResourceCoordinator` 保護背景 `PREEMPT` 不反向搶占前景），搭配 `@on_event(SPACE_UPDATED_EVENT, mapper=..., background_only=True)` 自動折疊連續存檔事件批次且不阻塞前景 `core.space.scan`。
+  * **清庫 `ast.clean`**：`dispatch_mode=DispatchMode.COLD_ONLY, security=SecurityTier.GATED, lock="ast:db", concurrency=ConcurrencyMode.PREEMPT`；執行時須先顯式關閉 `ModuleDatabase` 句柄（避免 Windows 檔鎖），再刪除 `storage.local://ast/index.db*` 並呼叫 `ctx.spaces.reset_cursor(...)` 重設各空間游標。
+* **L1 查詢前置三態追平與冷庫游標自癒**：因查詢端本身 `lock=None`，開啟 `db.read_snapshot()` 前先將輸入空間 ID 正規化（裸名補前導 `'/'`）並透過 `SpaceClient.diff(space_id, consumer="ast")` 計算經註冊副檔名過濾之未確認差異檔數 `pending_dirty_files`，再可無重入衝突地呼叫 `ctx.call(AST_SYNC_REF)`：① `index.db` 不存在、空庫（`ast_generation == 0` / 無水位時自動重設游標或走 `list_files` + `ack_cursor` 防外部刪庫後游標漂移）或 `sync=True` 時同步建庫／追平；② `1 <= pending_dirty_files <= auto_sync_max_dirty_files`（預設 `5`）時自動微秒追平；③ `pending_dirty_files > 5` 且 `sync=False` 時零等待讀取上一版已提交快照並標示 `is_stale=True`。
 * **事件零空轉守衛**：僅當 `WriteTransaction` 提交且 `ast_generation` 實質推進（或執行 `clean`）時才發射 `AST_INDEX_UPDATED_EVENT`；`relink_mode == "noop"` 時靜默返回。
 
 ## 6. 防退化紅線與必測驗收門檻（Verification Gate）

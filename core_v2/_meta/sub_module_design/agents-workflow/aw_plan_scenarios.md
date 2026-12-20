@@ -1,6 +1,6 @@
 # `agents-workflow` (`aw 2.0`) — 實際案例在新版 Plan 機制的使用過程與帳本呈現規格書 (`S01`～`S08`)
 
-> **配套基礎架構規格**：`aw_plan_mechanism.md`（v3.0 定案版：第零公理 + 三鉤子 `prepare / gates / on_resume` 全 `@task` 委派 + `{id}@{param}` 連續實例識別符 + 本機顯式焦點快取）
+> **配套基礎架構規格**：`aw_plan_mechanism.md`（v3.2 定案版：第零公理 + 三鉤子 `prepare / gates / on_resume` 全 `@task` 委派 + `{id}@{param}` 連續實例識別符 + 本機顯式焦點快取）
 > **實證基準**：100% 對齊 `YS-Codebase` 363 個歷史執行單元（134 頂層計畫 + 229 `sub_XX` 子計畫）之真實研發型態與邊界情境
 > **呈現慣例**：每個案例依時間軸逐幀列出 **① Agent 與開發者動作（含磁碟檔案變化）**、**② 調用 CLI 指令與終端輸出**、**③ 當下 `changelog.md` 真實樣貌**
 

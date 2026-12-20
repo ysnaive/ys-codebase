@@ -1,6 +1,6 @@
 # 子模組實證場景與 CLI 渲染手冊：`ast 2.0`（多語言解析、L0 區段與骨架切片、兩段式重連癒合與拓撲審計 `S01`～`S08`）
 
-> **對應核心機制規格**：`core_v2/sub_module_design/ast/ast.md`（`v2.0` 定案版）
+> **對應核心機制規格**：`core_v2/_meta/sub_module_design/ast/ast.md`（`v2.0` 定案版）
 >
 > **定位**：純上游靜態語法與符號圖譜引擎端到端實證演練手冊（涵蓋 L0 免建庫讀碼漏斗、雙層 `.regions.scm` 區段擷取、零特例平權語言注入、選擇器消歧、兩段式增量重連斷鏈癒合、零鎖重入三態追平與靜態死碼／懸空呼叫審計）
 >
@@ -16,7 +16,7 @@
 | **`S04`** | **零特例自我注入與外部語言平權擴充** | `contributes/ast.json` 新增 Tree-sitter 語言（`venv_group: "ast"`）、非 Tree-sitter `parser_task` 與三護欄 `post_parse_tasks` |
 | **`S05`** | **統一選擇器消歧、C++ `::` 防撞與多型展開** | `parse_selector` 區分 `file::fqn` 與 `Outer::Inner`、多載實參消歧、`AMBIGUOUS` 候選卡（`exit_code=1`）與 `callees` 具象實作展開 |
 | **`S06`** | **兩段式增量重連與斷鏈／歧義自動癒合** | `< 5 ms` `body_only` 快路徑 vs. `contract_relink` 免重解析全圖重連、`UNRESOLVED -> RESOLVED` 癒合與 SQLite 差量寫回 |
-| **`S07`** | **零鎖重入併發協調與三態智慧追平** | 查詢端 `lock=None` 呼叫 `ast.sync`（`PREEMPT`）追平 `1..5` 髒檔 vs. 大改檔背景 `SERIALIZE` 期間 `is_stale=True` 秒回 |
+| **`S07`** | **零鎖重入併發協調與三態智慧追平** | 查詢端 `lock=None` 呼叫 `ast.sync`（`PREEMPT`）追平 `1..5` 髒檔 vs. 大改檔背景 `PREEMPT`（`background_only=True`）期間 `is_stale=True` 秒回 |
 | **`S08`** | **靜態架構體檢、懸空呼叫與刪碼全引用防線** | `find --min-lines`、`find --orphans-only`、`traverse --status-filter unresolved` 與 `refs` 跨空間全引用核對 |
 
 ## 1. 場景 `S01`：冷啟動零索引漸進讀碼漏斗（`outline` $\to$ `slice -p skeleton` $\to$ `slice -p body`）
@@ -147,20 +147,23 @@ def inspect_markdown_regions(ctx: TaskContext) -> None:
         "- [x] Verify `ScopedVfs.read_bytes` in [spec](./vfs.md)\n"
         "```python\ndef ping() -> int:\n    return 1\n```\n"
     )
-    out = ctx.call(
+    outcome = ctx.call(
         AST_QUERY_REGIONS_REF,
         QueryRegionsInput(
             items=(FileParseItem(target="inline_doc.md", inline_content=sample, language="markdown"),),
         ),
     )
-    # out.results[0].regions 依 (start_byte, -end_byte) 外層優先排序：
+    if not outcome.ok or outcome.value is None:
+        return
+    regions = outcome.value.results[0].regions
+    # regions 依 (start_byte, -end_byte) 外層優先排序：
     # [0] kind="frontmatter",       span=L1-L3, parent_index=None
     # [1] kind="list_item",         span=L4-L4, parent_index=None
     # [2] kind="task_checkbox",     span=L4-L4 ("[x]"), attributes={"state": "x"}, parent_index=1
     # [3] kind="code_span",         span=L4-L4 ("`ScopedVfs.read_bytes`"), parent_index=1
     # [4] kind="link_destination",  span=L4-L4 ("./vfs.md"), parent_index=1
     # [5] kind="fenced_code_block", span=L5-L8, attributes={"info_string": "python", "content_start_byte": ..., "content_end_byte": ...}, parent_index=None
-    _ = out
+    _ = regions
 ```
 
 ### ② 抽出圍欄代碼塊轉餵 `AST_PARSE_FILES_REF` 免落檔核對語意指紋
@@ -252,10 +255,10 @@ Seed: billing/service.py::OrderService.checkout(Cart) [L42-L79] (gen=14)
 
 1. **小批改碼後立即驗收（髒檔數 `2 <= 5`，零陳舊幻覺、零鎖重入衝突）**：
    * Agent 剛改完 2 個 `.py` 檔，下一秒立即執行 `yscb ast callers ScopedVfs.read_bytes`。
-   * `ast.callers` 本身宣告 `lock=None`（未持有 `ast:db` 鎖），檢查 `SpaceClient` 發現 `pending_dirty_files == 2 <= auto_sync_max_dirty_files (5)`，遂安全呼叫 `ctx.call(AST_SYNC_REF)`（取得 `lock="ast:db", concurrency=PREEMPT`），幾毫秒內完成追平並釋放寫鎖，接著開啟 `db.snapshot()` 回傳最新 `gen=4, is_stale=False` 結果，全程零 `ILLEGAL_LOCK_REENTRANCY`。
+   * `ast.callers` 本身宣告 `lock=None`（未持有 `ast:db` 鎖），透過 `SpaceClient.diff(space_id, consumer="ast")` 計算未確認差異檔數發現 `pending_dirty_files == 2 <= auto_sync_max_dirty_files (5)`，遂安全呼叫 `ctx.call(AST_SYNC_REF)`（取得 `lock="ast:db", concurrency=PREEMPT`），幾毫秒內完成追平並釋放寫鎖，接著開啟 `db.read_snapshot()` 回傳最新 `gen=4, is_stale=False` 結果，全程零 `ILLEGAL_LOCK_REENTRANCY`。
 2. **大規模切分支背景建圖期間之前景查詢（髒檔數 `180 > 5`）**：
-   * 開發者執行 `git switch feature/big-refactor` 異動 180 個檔案；常駐 Daemon 收到 `SPACE_UPDATED_EVENT`，於背景啟動 `_bg_sync`（`DAEMON_ONLY`, `lock="ast:db"`, `SERIALIZE`）。
-   * 背景建圖進行至一半時，使用者於終端執行 `yscb ast find MountEntry`（未加 `--sync`）：因查詢端 `lock=None` 且 `180 > 5`，**完全不等待背景寫鎖**，直接透過 SQLite WAL `db.snapshot()` 秒回 `gen=4` 快照，並於首行醒目提示：
+   * 開發者執行 `git switch feature/big-refactor` 異動 180 個檔案；常駐 Daemon 收到 `SPACE_UPDATED_EVENT`（`background_only=True`），於背景啟動 `_bg_sync`（`DAEMON_ONLY`, `lock="ast:db"`, `PREEMPT`）。
+   * 背景建圖進行至一半時，使用者於終端執行 `yscb ast find MountEntry`（未加 `--sync`）：因查詢端 `lock=None` 且 `180 > 5`，**完全不等待背景寫鎖**，直接透過 SQLite WAL `db.read_snapshot()` 秒回 `gen=4` 快照，並於首行醒目提示：
 
 ```text
 [STALE SNAPSHOT: gen=4, 180 dirty files pending; pass --sync to catch up]
@@ -264,7 +267,7 @@ Matched 1 symbol (gen=4):
     L14-L48: class MountEntry (public) — Immutable scheme mount descriptor in UriMountTable.
 ```
 
-   * 若使用者改下 `yscb ast find MountEntry --sync`，則內部呼叫 `ast.sync`（`FOREGROUND` + `PREEMPT`），透過 `CancellationToken` 立即中止並回滾背景未提交之 `SERIALIZE` 批次，由前景獨佔完成追平後回傳最新 `gen=5`。
+   * 若使用者改下 `yscb ast find MountEntry --sync`，則內部呼叫 `ast.sync`（`FOREGROUND` + `PREEMPT`），透過 `CancellationToken` 立即中止並回滾背景未提交之背景 `PREEMPT` 批次，由前景獨佔完成追平後回傳最新 `gen=5`。
 
 ## 8. 場景 `S08`：靜態架構體檢、懸空錯誤呼叫攔截與刪碼全引用防線
 

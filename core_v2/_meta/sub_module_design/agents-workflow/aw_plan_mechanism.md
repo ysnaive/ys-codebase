@@ -1,9 +1,9 @@
 # `agents-workflow` (`aw 2.0`) — 新版 Plan 機制架構、使用者端視角與註冊者端視角規格書
 
-> **所屬模組**：`module:agents-workflow` (`aw 2.0`, Tier 0 純標準庫微內核模組，短別名 `aw`)
+> **所屬模組**：`module:agents-workflow` (`aw 2.0`, Tier 0 純標準庫代碼微內核模組［無自身 `pip_dependencies`，安裝期硬依賴 `ast >= 2.0.0.0` L0 唯讀解析］，短別名 `aw`)
 > **核心依賴**：`core >= 2.0.0.0`、`ast >= 2.0.0.0`（調用 L0 唯讀 `ast.parse_files` / `ast.query_regions` 執行 Markdown CST 無損結構定位；原位位元組替換由 `agents-workflow` 內部私有工具 `_byte_patch.apply_byte_edits` 執行）
-> **關聯領域能力包**：`aw-ability-coding`（軟體研發節點與驗證門禁包）、`knowledge-db`（文檔與知識庫橫切門禁包）及專案級 `config://agents-workflow/contribute.json`
-> **狀態**：`v3.1 定案版 — 第零公理 + 三鉤子 (prepare/gates/on_resume) 全 @task 委派 + 連續 {id}@{param} + 本機焦點快取`
+> **關聯領域能力包**：`agents-workflow-coding`（軟體研發節點與驗證門禁包）、`knowledge-db`（文檔與知識庫橫切門禁包）及專案級 `config://agents-workflow/contribute.json`
+> **狀態**：`v3.2 定案版 — 第零公理 + 三鉤子 (prepare/gates/on_resume) 全 @task 委派 + 連續 {id}@{param} + 本機焦點快取`
 
 ## 1. 新版 Plan 核心機制與內核架構 (Core Mechanism & Kernel Architecture)
 
@@ -300,7 +300,7 @@ AW_WORKFLOW_EXTENSION_POINTS: tuple[ExtensionPointSpec[object], ...] = (
 1. **內建通用雙鉤子 `@task`（`agents-workflow.scaffold_outputs` + `agents-workflow.check_outputs`）**：專供「單檔 + 單 `*.tmpl.md` 模板 + 全檔待辦閉合」的標準節點（含下游專案 0 行 Python 的 `config/agents-workflow/contribute.json`）直接選配掛載：
    - `scaffold_outputs`（掛於 `prepare`）：若 `outputs[*].path` 含 `{param}` 且 `raw_param is None` 則回傳缺參 `Fix Hint`；否則將 `{param}` 代入檔名，於檔案尚不存在時由 `template` 渲染初始鷹架並回傳初始 `files`。
    - `check_outputs`（掛於 `gates`）：檢查目標檔案是否存在（`NOT_STARTED`）、標題與佔位符是否合規（`FAIL`）、待辦 `- [ ]` 是否全數閉合（`IN_PROGRESS` vs. `PASS`），通過時回傳 `files`。
-2. **可匯入之 `markdown_cst` 檢核、鷹架輔助庫（`agents_workflow.gates_lib`）與內部原位位元組替換器（`agents_workflow._byte_patch`）**：提供 `verify_markdown_structure()`、`render_plan_template()` 等純函式（底層調用 `ast` L0 唯讀座標，並透過 `agents-workflow` 內部私有 0-I/O `ByteEdit` / `apply_byte_edits` 執行非重疊逆序替換，嚴拒區間重疊與同偏移點多筆零寬度插入，維持 `ast` 100% 純唯讀解耦），讓 `aw` 自身動態節點與 `aw-ability-coding` 等領域模組以十餘行標準 Python 自由實作流水號生成、既有檔案章節追加、多形態 `/auto` 產物匹配與跨步對帳。
+2. **可匯入之 `markdown_cst` 檢核、鷹架輔助庫（`agents_workflow.gates_lib`）與內部原位位元組替換器（`agents_workflow._byte_patch`）**：提供 `verify_markdown_structure()`、`render_plan_template()` 等純函式（底層調用 `ast` L0 唯讀座標，並透過 `agents-workflow` 內部私有 0-I/O `ByteEdit` / `apply_byte_edits` 執行非重疊逆序替換，嚴拒區間重疊與同偏移點多筆零寬度插入，維持 `ast` 100% 純唯讀解耦），讓 `aw` 自身動態節點與 `agents-workflow-coding` 等領域模組以十餘行標準 Python 自由實作流水號生成、既有檔案章節追加、多形態 `/auto` 產物匹配與跨步對帳。
 
 ### 3.3 四種註冊角色實戰範例
 
@@ -408,7 +408,7 @@ AW_WORKFLOW_EXTENSION_POINTS: tuple[ExtensionPointSpec[object], ...] = (
 }
 ```
 
-#### 角色 D：領域能力包以純靜態宣告配對自由產出帳本敘述與檔名之 Python `@task`（如 `aw-ability-coding`）
+#### 角色 D：領域能力包以純靜態宣告配對自由產出帳本敘述與檔名之 Python `@task`（如 `agents-workflow-coding`）
 
 1. **`contributes/agents-workflow.json`**：
 
@@ -419,7 +419,7 @@ AW_WORKFLOW_EXTENSION_POINTS: tuple[ExtensionPointSpec[object], ...] = (
       "title": "需求規格轉譯",
       "refs": { "docs": ["skill://development-sop/references/phase_01_requirements.md"] },
       "outputs": [{ "path": "P01_requirements_spec.md", "template": "template://P01_requirements_spec.tmpl.md", "description": "獨立規格書，或合併寫入 P01-05_auto.md §1" }],
-      "gates": ["aw-ability-coding.gate_p01"]
+      "gates": ["agents-workflow-coding.gate_p01"]
     },
     "code.P02": {
       "title": "架構設計與測試草案預排",
@@ -428,13 +428,13 @@ AW_WORKFLOW_EXTENSION_POINTS: tuple[ExtensionPointSpec[object], ...] = (
         { "path": "P02_architecture_plan.md", "template": "template://P02_architecture_plan.tmpl.md", "description": "獨立架構書，或合併寫入 P0*-05_auto.md §2" },
         { "path": "P06_test_plan.md", "template": "template://P06_test_plan.tmpl.md", "description": "預排測試案例草案骨架" }
       ],
-      "gates": ["aw-ability-coding.gate_p02"]
+      "gates": ["agents-workflow-coding.gate_p02"]
     },
     "code.P06": {
       "title": "自動化測試與實機 UX 驗收",
       "refs": { "skills": ["testing-sop", "blind-subagent"], "docs": ["skill://development-sop/references/phase_06_test.md"] },
       "outputs": [{ "path": "P06_test_plan.md", "template": "template://P06_test_plan.tmpl.md" }],
-      "gates": ["aw-ability-coding.gate_p06"],
+      "gates": ["agents-workflow-coding.gate_p06"],
       "human_checkpoint": true
     },
     "code.FP01": {
@@ -442,19 +442,19 @@ AW_WORKFLOW_EXTENSION_POINTS: tuple[ExtensionPointSpec[object], ...] = (
       "refs": { "docs": ["skill://development-sop/references/fast_track_plan.md"] },
       "outputs": [{ "path": "fast_track_plan.md", "template": "template://fast_track_plan.tmpl.md" }],
       "prepare": "agents-workflow.scaffold_outputs",
-      "gates": ["aw-ability-coding.gate_fp01"]
+      "gates": ["agents-workflow-coding.gate_fp01"]
     },
     "code.FP02": {
       "title": "敏捷實作與回歸測試驗證",
       "refs": { "skills": ["testing-sop"], "docs": ["skill://development-sop/references/fast_track_plan.md"] },
       "outputs": [{ "path": "fast_track_plan.md", "description": "勾選 §1.3 任務測試並填妥 §2 實機測試日誌" }],
-      "gates": ["aw-ability-coding.gate_fp02"]
+      "gates": ["agents-workflow-coding.gate_fp02"]
     },
     "code.FP03": {
       "title": "SOP 品質審查與結案交付",
       "refs": { "docs": ["skill://development-sop/references/fast_track_plan.md"] },
       "outputs": [{ "path": "fast_track_plan.md", "description": "完成 §3 SOP 品質矩陣與發布日誌勾選" }],
-      "gates": ["aw-ability-coding.gate_fp03"]
+      "gates": ["agents-workflow-coding.gate_fp03"]
     }
   },
   "composites": {
@@ -476,8 +476,8 @@ AW_WORKFLOW_EXTENSION_POINTS: tuple[ExtensionPointSpec[object], ...] = (
 from core.surface.sdk import Module, TaskContext, task
 
 
-class AwAbilityCodingModule(Module):
-    id = "aw-ability-coding"
+class AgentsWorkflowCodingModule(Module):
+    id = "agents-workflow-coding"
     description = "Software engineering nodes and @task hooks for agents-workflow 2.0."
 
     @task(name="gate_p06", summary="Verify P06 test execution log and 1:1 traceability against P01 bound file.")

@@ -1,9 +1,9 @@
 # `agents-workflow` (`aw 2.0`) — 文件打包、統一巨集編譯與多宿主投影架構規格書
 
-> **所屬模組**：`module:agents-workflow` (`aw 2.0`, Tier 0 純標準庫微內核模組，短別名 `aw`)
+> **所屬模組**：`module:agents-workflow` (`aw 2.0`, Tier 0 純標準庫代碼微內核模組［無自身 `pip_dependencies`，安裝期硬依賴 `ast >= 2.0.0.0` L0 唯讀解析］，短別名 `aw`)
 > **核心依賴**：`core >= 2.0.0.0`（復用 `LocaleCatalog`、`ConfigStore` 2x2 組態矩陣、`ContributesAggregator`、`uri_schemes` 與跨模組唯讀之 `storage.local://`）、`ast >= 2.0.0.0`（貢獻特化方言 `aw-markdown` 並調用 L0 唯讀無狀態 `ast.query_regions`；原位位元組替換由 `aw` 內部私有 `_byte_patch.apply_byte_edits` 執行）
-> **關聯領域與下游**：`aw-ability-coding`（軟體研發規範、模板、附屬 `references/scripts` 與 `subagents` 組態擁有者）、`knowledge-db`（語意檢索技能與動態空間表巨集貢獻者）、`dev`、`gdrive-support` 及專案層 `config://agents-workflow/`
-> **狀態**：`v2.2 定案版 — 單一 @{fn}(...) 與 *.begin / *.<clause> / *.end 原語 + 零特例 MacroSpec 全 @task 委派 + 強制 <module>:<key> 組態條件與空檔自動移除 + 原生 standard:// 與 template:// 唯讀單例`
+> **關聯領域與下游**：`agents-workflow-coding`（軟體研發規範、模板、附屬 `references/scripts` 與 `subagents` 組態擁有者）、`knowledge-db`（語意檢索技能與動態空間表巨集貢獻者）、`dev`、`gdrive-support` 及專案層 `config://agents-workflow/`
+> **狀態**：`v2.3 定案版 — 單一 @{fn}(...) 與 *.begin / *.<clause> / *.end 原語 + 零特例 MacroSpec 全 @task 委派 + 強制 <module>:<key> 組態條件與空檔自動移除 + 原生 standard:// 與 template:// 唯讀單例`
 
 ## 1. 核心機制、統一巨集編譯與三層物化架構 (Core Mechanism, Macro Compilation & 3-Tier Projection)
 
@@ -11,8 +11,8 @@
 
 在多模型、多 IDE 宿主與團隊配額異質並存的現代研發環境中（例如同一工作區左側開啟 Gemini / Antigravity 進行架構設計與調研、右側開啟 Claude Code 或 OpenCode / Codex 執行實作與除錯；或同團隊成員分別持有高額度與基礎額度方案），AI 協作文件（`Skills`、`Standards`、`Templates` 與根目錄入口憲法檔）的核心設計建立在四條微內核解耦公理之上：
 
-1. **辭庫與組態零重造輪子（100% 委派 `Core 2.0` `LocaleCatalog` 與 `2x2 ConfigStore`）**：`aw` 不維護私有字典引擎或專屬旗標系統。宿主工具名詞與技能觸發符全權透過 `Core 2.0` `locales` 擴充點（`locales/definition.json`、`locales/zh.json`、`locales/nouns-{target}.json`，含 `agent_tool.*` 與 `agent_syntax.skill_trigger`）交由 `ctx.locale.translate()` 解算；條件編譯則直接查詢已安裝模組定義了 `Config` Schema 之 `2x2` 生效組態（`config.project.json` 團隊基準 + `.config.local/<module>/config.local.json` 個人本機覆寫），並直接復用 `yscb config set <module> <key> <val> [--local]` 與 `CONFIG_CHANGED_EVENT` 觸發重物化。
-2. **VFS 跨模組唯讀直通與原生 `standard://`、`template://` 掛載**：配合 `Core 2.0` `ScopedVfs` 方案 1 對齊（`_MODULE_READ_ISOLATED_SCHEMES` 僅保留 `{"config.local"}` 保護 `0o600` 機密；`storage.local://` 與 `storage://`、`cache://` 一致採「自家讀寫、跨模組唯讀」），`agents-workflow` 直接於 `contributes/core.json` 貢獻兩條原生 `uri_schemes`（`standard://` $\to$ `storage.local://@/published/standards`、`template://` $\to$ `storage.local://@/published/templates`）。下游模組 Python `@task` 直接以 `ctx.vfs.read_text("template://...")` 唯讀直通，CLI `yscb uri resolve` 與編譯器 `@{path}` 100% 共用同一套 `UriMountTable`，零代理讀檔 `@task`、零私有虛擬 URI 特例。
+1. **辭庫與組態零重造輪子（100% 委派 `Core 2.0` `LocaleCatalog` 與 `2x2 ConfigStore`）**：`aw` 不維護私有字典引擎或專屬旗標系統。宿主工具名詞與技能觸發符全權透過 `Core 2.0` `locales` 擴充點（`locales/definition.json`、`locales/zh.json`、`locales/nouns-{target}.json`，含 `agent_tool.*` 與 `agent_syntax.skill_trigger`）交由 `ctx.locale.translate()` 解算；條件編譯則直接查詢已安裝模組定義了 `Config` Schema 之 `2x2` 生效組態（`config.project.json` 團隊基準 + `config.local/<module>/config.local.json` 個人本機覆寫），並直接復用 `yscb config set <module> <key> <val> [--local]` 與 `CONFIG_CHANGED_EVENT` 觸發重物化。
+2. **VFS 跨模組唯讀直通與原生 `standard://`、`template://` 掛載**：配合 `Core 2.0` `ScopedVfs` 方案 1 對齊（`_MODULE_READ_ISOLATED_SCHEMES` 僅保留 `{"config.local"}` 保護 `0o600` 機密；`storage.local://` 與 `storage://`、`cache://` 一致採「自家讀寫、跨模組唯讀」），`agents-workflow` 直接於 `contributes/core.json` 貢獻五條原生 `uri_schemes`（`standard://` $\to$ `storage.local://@/published/standards`、`template://` $\to$ `storage.local://@/published/templates`，以及綁定 `AwConfig.paths` 之 `workflow.{plans,archived,roadmap}://`）。下游模組 Python `@task` 直接以 `ctx.vfs.read_text("template://...")` 唯讀直通，CLI `yscb uri resolve` 與編譯器 `@{path}` 100% 共用同一套 `UriMountTable`，零代理讀檔 `@task`、零私有虛擬 URI 特例。
 3. **AST 唯讀區段感知與內部無損原位替換（貢獻特化方言 `aw-markdown` + `aw` 內部 `_byte_patch`）**：`aw` 向 `ast 2.0` 貢獻 `extensions=()` 的獨立結構方言 `aw-markdown`（復用 `tree_sitter_markdown` 區塊＋行內雙層 Grammar 與 `aw_markdown.regions.scm` / `aw_markdown.inline.regions.scm`，完全不干擾工作區全域 `.md` 的 L1 索引）。編譯期批次呼叫 L0 唯讀無狀態 `ast.query_regions(language="aw-markdown")` 取得每個巨集呼叫點所在的精確語法區段（`frontmatter`、`table_row`、`link_destination`、`fenced_code_block`、`code_span`、`html_comment`、`prose`），求值後經由 `agents-workflow` 內部私有 0-I/O 替換器（`agents_workflow._byte_patch.ByteEdit` / `apply_byte_edits`，嚴格拒絕區間重疊與同偏移點多筆零寬度插入，不跨模組污染 `ast` 唯讀門面）無損組裝落盤。
 4. **內核零內建巨集特例與靜態／動態正交職責切分**：全系統收斂為單一語法原語 `@{fn}(args...)` 與 `@{fn.begin}(args...) ... [@{fn.<clause>}(args...)] ... @{fn.end}()`（內核僅強制配對 `.begin` 與 `.end`，中間子句結構合法性 100% 下發下游 `@task` 自主檢驗，零內核子句 DSL）。多模組靜態文本匯聚一律走 `slot`（`tokens` + 純靜態 `inserts`），執行期動態計算產出文本一律註冊為 `MacroSpec`（綁定 `@task`）；連官方 8 顆基礎巨集亦 100% 經由 `agents-workflow/contributes/agents-workflow.json` 自我註冊，且條件控制全數留於 Markdown 內（搭配「編譯後為空自動移除物化檔」通用規則，JSON 註冊層零條件守門語法）。
 
@@ -46,7 +46,7 @@ flowchart LR
 
 1. **Stage 1 — 跨模組靜態結構組裝階段（與宿主無關，閉包展開上限 8 輪防環路）**：處理維護者備註抹除（`ignore`）、純靜態多方插槽匯聚（`slot`）與模組化靜態片段內聯（`include`）。
 2. **Stage 2 — 宿主方言、`<module>:<key>` 強型別組態條件與路徑解算階段**：
-   - **零特例完整組態尋址（強制 `<module>:<dotted.key>`）**：`@{if.begin}(config=..., value=..., expect=...)` 中的 `config` 參數**一律強制書寫完整模組前綴 `"<module>:<dotted.key>"`，任何模組（含 `agents-workflow` 自身與 `aw-ability-coding`）皆無省略特例**（缺少 `:` 於編譯期直接報錯）。
+   - **零特例完整組態尋址（強制 `<module>:<dotted.key>`）**：`@{if.begin}(config=..., value=..., expect=...)` 中的 `config` 參數**一律強制書寫完整模組前綴 `"<module>:<dotted.key>"`，任何模組（含 `agents-workflow` 自身與 `agents-workflow-coding`）皆無省略特例**（缺少 `:` 於編譯期直接報錯）。
    - **嚴格對齊已安裝模組 `Config` Schema（無 Schema 即無設定）**：系統不存在無型別萬用組態字典；當 `<module>` 已安裝時，編譯期直接對照其 `config.schema.json` 靜態攔截未知點號鍵、不在 `Literal` 範圍內之列舉值以及 `secret_field` 機密欄位引用，執行期讀取 `2x2` 合併生效值並做嚴格型別＋值相等比對（`type(actual) is type(value) and actual == value`，`value` 預設為 `True`）；若 `<module>` 未安裝則條件安全判定為 `False`。
    - **多宿主共用檔並聯與寬鬆聯集規則**：當 `len(active_targets) >= 2` 共用同一輸出檔（如 `AGENTS.md`）時：
      - 單點行內巨集（如 `locale`、`skill`）解算出相異非空值時，按 `active_targets` 保序去重：一般區段以 **` | `** 並聯，GFM `table_row` 區段自動轉義為 **` \| `** 防破表，`link_destination` 區段取首位主 Target 之單一合法路徑防死連。
@@ -80,18 +80,18 @@ flowchart LR
 | **Tier 2：各宿主原生技能樹**<br>(`TargetSpec.skills_dir`) | `project://.agents/skills/{eff_name}/`<br>`project://.claude/skills/{eff_name}/`<br>`project://.opencode/skills/{eff_name}/` | 依活躍 Target 獨立編譯物化 | 各宿主自動掃描自家 `skills/` 目錄註冊 `/`、`@`、`$` 選單；分宿主獨立編譯讓 `@{if.begin}(target="claude")` 可在 `.claude/skills/` 合法注入 `context: fork` / `allowed-tools` 等專屬 Frontmatter 而不污染其他宿主目錄。 |
 | **Tier 3：工作區唯一單例庫**<br>(`standard://` & `template://`) | `storage.local://agents-workflow/published/standards/*.md`<br>`storage.local://agents-workflow/published/templates/*.tmpl.md` | **全工作區唯一單例**（跨模組 VFS 唯讀直通） | 免 Git 追蹤、清快取持久不遺失、避開 `.yscb` 保留名，連同 Tier 2 納入 `agents-workflow/readonly` 上鎖 `0o444`（並於 `AgentsStandards` 明定 `published/` 為受管唯讀規範與模板庫，豁免於私有運行黑盒禁讀令之外）；下游模組透過原生 `standard://` 與 `template://` 唯讀直通。 |
 
-- **單一帳本與事件驅動生命週期**：廢除全域 CLI 前置 `ensure_jit_release()` 與 `cache://.../resolved_contents/` 死快取；全工作區僅維護單一 `storage.local://agents-workflow/release_manifest.json`，於模組安裝／移除、`CONFIG_CHANGED_EVENT`、`WORKSPACE_RELOADED_EVENT` 或顯式執行 `yscb aw release` 時執行差量物化、空檔／孤兒清除與 `0o444` 重新上鎖（`Module.on_init(self, env: ModuleEnv)` 僅執行輕量狀態初始化、不發起跨模組 `ctx.call()`）。
+- **單一帳本與事件驅動生命週期**：廢除全域 CLI 前置 `ensure_jit_release()` 與 `cache://.../resolved_contents/` 死快取；全工作區僅維護單一 `storage.local://agents-workflow/release_manifest.json`，於模組安裝／移除、`CONFIG_CHANGED_EVENT`、`WORKSPACE_RELOADED_EVENT` 或顯式執行 `yscb aw release` 時透過 `ScopedVfs` 擁有者穿隧原語（`write_text_through_readonly`、`write_bytes_through_readonly`、`delete_through_readonly`，POSIX 鎖定自動保留 `scripts/*` 既有 `+x` 位元）執行 Tier 2 / Tier 3 差量物化、空檔／孤兒清除與唯讀保護更新（`Module.on_init(self, env: ModuleEnv)` 僅執行輕量狀態初始化、不發起跨模組 `ctx.call()`）。
 
 ## 2. 多端協作與使用者／作者視角 (Multi-Role Perspectives: Multi-IDE User, Skill Author & Customizer)
 
 ### 2.1 多環境雙開與團隊配額分流開發者視角
 
 1. **同一 VS Code 左開 Gemini（設計調研）+ 右開 Claude（實作除錯）**：
-   - 個人開發者執行 `yscb aw target add claude`（預設寫入免追蹤之 `.config.local/agents-workflow/config.local.json` 並差量物化），不影響團隊版控的 `config.project.json`。
+   - 個人開發者執行 `yscb aw target add claude`（預設寫入免追蹤之 `config.local/agents-workflow/config.local.json` 並差量物化），不影響團隊版控的 `config.project.json`。
    - 左側讀取 `AGENTS.md` + `.agents/skills/`，右側讀取 `CLAUDE.md` + `.claude/skills/`；兩端外部引用皆指向同一份 `published/{standards,templates}/` 唯讀單例，專案共通規範透過 `config://` 插槽一次編譯雙邊同步。
-2. **同團隊高低配額或轉換期本機切換（由領域包 `aw-ability-coding` 提供組態，零 Git 髒 Diff）**：
-   - 軟體研發能力包 `aw-ability-coding` 於自身 `Config` Schema 宣告 `subagents: Literal["off", "manual", "auto"] = "auto"`。
-   - 團隊轉換初期可於 `config/aw-ability-coding/config.project.json` 設為 `"manual"`；高額度成員執行 `yscb config set aw-ability-coding subagents auto --local` 開啟自動盲審門禁，低額度成員執行 `yscb config set aw-ability-coding subagents off --local` 即可自動切回純單視窗模式並因全文編譯為空而自動卸除 `blind-subagent` 技能目錄。
+2. **同團隊高低配額或轉換期本機切換（由領域包 `agents-workflow-coding` 提供組態，零 Git 髒 Diff）**：
+   - 軟體研發能力包 `agents-workflow-coding` 於自身 `Config` Schema 宣告 `subagents: Literal["off", "manual", "auto"] = "auto"`。
+   - 團隊轉換初期可於 `config/agents-workflow-coding/config.project.json` 設為 `"manual"`；高額度成員執行 `yscb config set agents-workflow-coding subagents auto --local` 開啟自動盲審門禁，低額度成員執行 `yscb config set agents-workflow-coding subagents off --local` 即可自動切回純單視窗模式並因全文編譯為空而自動卸除 `blind-subagent` 技能目錄。
 
 ### 2.2 技能與規範作者視角（Layer 1 Source Authoring 範例）
 
@@ -122,9 +122,9 @@ disable-model-invocation: true
 python @{path}("skill://code-audit/scripts/scan_metrics.py") --format json
 ```
 
-@{if.begin}(config="aw-ability-coding:subagents", value="auto")
+@{if.begin}(config="agents-workflow-coding:subagents", value="auto")
 3. **跨模組無偏見盲審**：請遵循 `@{path}("standard://BlindSubagentStandards.md")` 派發唯讀 Reviewer Subagent 執行獨立交叉審查。
-@{if.elif}(config="aw-ability-coding:subagents", value="manual")
+@{if.elif}(config="agents-workflow-coding:subagents", value="manual")
 3. **主視窗單機自檢與按需盲審**：請於當前視窗依診斷矩陣完成靜態自檢；高危處方可由開發者手動呼叫 `@{skill}("blind-subagent")`。
 @{if.else}()
 3. **主視窗單機靜態自檢**：請於當前視窗依診斷矩陣逐項完成契約與邊界自檢（當前組態全面停用子代理）。
@@ -143,9 +143,9 @@ python @{path}("skill://code-audit/scripts/scan_metrics.py") --format json
 | :--- | :---: | :--- |
 | `yscb aw compile [--target {id}] [--json]` | `SAFE` | **純記憶體乾跑檢驗**（零磁碟寫入）：執行 `Contributes` 聚合、`<module>:<key>` 組態 Schema 校驗、前後綴碰撞守門、雙階段巨集求值與孤兒 `reference` 檢查（整合進 `yscb dev check`）。 |
 | `yscb aw release [--force] [--dry-run]` | `SAFE` | 解鎖既有唯讀產物、計算三層編譯結果（剔除編譯後為空之檔案與技能）與 `release_manifest.json` SHA-256 差集、增量寫入變更檔、軟剝離停用入口檔並清除孤兒目錄，重新上鎖 `0o444`。 |
-| `yscb aw target [list\|add\|remove\|set] [--project]` | `SAFE` | 管理活躍宿主清單並立即執行差量 `release`；預設寫入本機免追蹤之 `config.local.json`，加 `--project` 才寫入團隊共享 `config.project.json`。 |
+| `yscb aw target [list\|add\|remove\|set] [--project]` | `SAFE` | 管理活躍宿主清單並立即執行差量 `release`（正式取代原 1.x `aw init`）；預設寫入本機免追蹤之 `config.local.json`，加 `--project` 才寫入團隊共享 `config.project.json`。 |
 | `yscb aw list [skills\|standards\|templates\|slots\|macros\|targets]` | `SAFE` | 可視化檢視聚合後之生效名稱（含前後綴映射與空檔剔除狀態）、`SKILL.md` Frontmatter 描述、四要素掛載明細、插槽匯聚順序與 `ProvenanceGraph` 來源。 |
-| `yscb config set <module> <key> <val> [--local]` | `CONDITIONAL` | 直接復用 `Core 2.0` 原生組態指令修改團隊或個人本機組態（如 `aw-ability-coding subagents off --local`），自動觸發 `CONFIG_CHANGED_EVENT` 重物化。 |
+| `yscb config set <module> <key> <val> [--local]` | `CONDITIONAL` | 直接復用 `Core 2.0` 原生組態指令修改團隊或個人本機組態（如 `agents-workflow-coding subagents off --local`），自動觸發 `CONFIG_CHANGED_EVENT` 重物化。 |
 
 ## 3. 註冊者與擴充開發者視角 (Registrar & Macro Extender Perspective — `Contributes 2.0` Schema & Batch `@task` SDK)
 
@@ -275,7 +275,7 @@ class EntryProjectionSpec:
     """宿主根目錄入口憲法檔投影規則（inject 託管區塊單向更新 + 停用軟剝離，或 copy 整檔輸出）。"""
 
     target: SemanticUri
-    source: str = "standard://AgentsStandards"
+    source: str = "standard://AgentsStandards.md"
     mode: Literal["inject", "copy"] = "inject"
     marker: str = "YSCB_AGENTS"
 
@@ -397,7 +397,13 @@ AW_PACKAGING_EXTENSION_POINTS: tuple[ExtensionPointSpec[object], ...] = (
 ### 3.2 與 `Core 2.0`（`uri_schemes`、`locales`、`ScopedVfs`）及 `ast 2.0` 的跨模組協同契約
 
 1. **對 `core` 貢獻原生單例 URI 與方言辭庫（`agents-workflow/contributes/core.json`）**：
-   - `uri_schemes` 註冊 `"standard"`（`target_uri: "storage.local://@/published/standards"`）與 `"template"`（`target_uri: "storage.local://@/published/templates"`）；在 `Core 2.0` `ScopedVfs` 方案 1（僅 `config.local://` 跨模組讀取隔離、`storage.local://` 允許跨模組唯讀）下，外部模組可直接透過 `ctx.vfs` 唯讀存取已編譯之規範與模板。
+   - `uri_schemes` 同時註冊兩組單例 `target_uri` 與三組動態組態綁定 `config_binding`（遵循 `ContributesAggregator` `<donor_module>.` 前綴與 `target_uri` / `config_binding` 互斥鐵律，並支援 `SemanticUri` 組態值）：
+     - `"standard"`：`{"target_uri": "storage.local://@/published/standards", "description": "Compiled read-only workflow standards singleton."}`
+     - `"template"`：`{"target_uri": "storage.local://@/published/templates", "description": "Compiled read-only workflow templates singleton."}`
+     - `"workflow.plans"`：`{"config_binding": "agents-workflow.paths.plans", "description": "Active workflow plans directory."}`
+     - `"workflow.archived"`：`{"config_binding": "agents-workflow.paths.archived", "description": "Archived workflow plans directory."}`
+     - `"workflow.roadmap"`：`{"config_binding": "agents-workflow.paths.roadmap", "description": "Workflow roadmap and TODO backlog directory."}`
+     在 `Core 2.0` `ScopedVfs` 同倉唯讀放寬策略（僅 `config.local://` 跨模組讀取隔離、`storage.local://` 允許同倉跨模組唯讀）下，外部模組可直接透過 `ctx.vfs` 唯讀存取 `standard://` 與 `template://`。
    - `locales` 註冊 `definition.json`、`zh.json` 與各宿主 `nouns-*.json`（含 `agent_tool.*` 與 `agent_syntax.skill_trigger`）。
 2. **對 `ast` 貢獻無干擾特化方言（`agents-workflow/contributes/ast.json`）**：
    - 於 `languages["aw-markdown"]` 以 `extensions: []`（不綁定副檔名、不進入 L1 全倉掃描）、`is_code_domain: false` 註冊，掛載區塊層 `grammar: "tree_sitter_markdown"` + `region_query_files: ["module://agents-workflow/assets/queries/aw_markdown.regions.scm"]`，以及行內層 `inline: {"grammar": "tree_sitter_markdown:inline_language", "region_query_files": ["module://agents-workflow/assets/queries/aw_markdown.inline.regions.scm"]}`（獨立擷取行內 `code_span` 與 `link_destination`）。
@@ -530,70 +536,70 @@ AW_PACKAGING_EXTENSION_POINTS: tuple[ExtensionPointSpec[object], ...] = (
   },
   "targets": {
     "antigravity": {
-      "description": "Google Antigravity IDE / agy CLI 投影目標",
+      "description": "Google Antigravity IDE / Gemini CLI 投影目標（共用 .agents/skills 與 AGENTS.md；下游亦可自訂擴充獨立 gemini TargetSpec）",
       "dialect": "nouns-antigravity",
       "skills_dir": "project://.agents/skills",
-      "entries": [{ "target": "project://AGENTS.md", "source": "standard://AgentsStandards", "mode": "inject" }]
+      "entries": [{ "target": "project://AGENTS.md", "source": "standard://AgentsStandards.md", "mode": "inject" }]
     },
     "claude": {
       "description": "Anthropic Claude Code 投影目標",
       "dialect": "nouns-claude",
       "skills_dir": "project://.claude/skills",
-      "entries": [{ "target": "project://CLAUDE.md", "source": "standard://AgentsStandards", "mode": "inject" }]
+      "entries": [{ "target": "project://CLAUDE.md", "source": "standard://AgentsStandards.md", "mode": "inject" }]
     },
     "opencode": {
       "description": "OpenCode CLI / TUI 投影目標（使用 @skill 觸發）",
       "dialect": "nouns-opencode",
       "skills_dir": "project://.opencode/skills",
-      "entries": [{ "target": "project://AGENTS.md", "source": "standard://AgentsStandards", "mode": "inject" }]
+      "entries": [{ "target": "project://AGENTS.md", "source": "standard://AgentsStandards.md", "mode": "inject" }]
     },
     "codex": {
       "description": "OpenAI Codex CLI / IDE 投影目標（使用 $skill 觸發）",
       "dialect": "nouns-codex",
       "skills_dir": "project://.agents/skills",
-      "entries": [{ "target": "project://AGENTS.md", "source": "standard://AgentsStandards", "mode": "inject" }]
+      "entries": [{ "target": "project://AGENTS.md", "source": "standard://AgentsStandards.md", "mode": "inject" }]
     }
   }
 }
 ```
 
-#### 角色 B：領域能力包跨模組向既有技能掛載四要素與路由插槽（`aw-ability-coding/contributes/agents-workflow.json`）
+#### 角色 B：領域能力包跨模組向既有技能掛載四要素與路由插槽（`agents-workflow-coding/contributes/agents-workflow.json`）
 
-`aw-ability-coding` 自身定義 `AwCodingConfig(subagents: Literal["off", "manual", "auto"] = "auto")`，並向 `development-sop` 掛載 `references/` 與 `scripts/`、同時於 `WORKFLOW_SOP_STANDARDS` 插槽注入 `./references/...` 相對路徑指引：
+`agents-workflow-coding` 自身定義 `AwCodingConfig(subagents: Literal["off", "manual", "auto"] = "auto")`，並向 `development-sop` 掛載 `references/` 與 `scripts/`、同時於 `WORKFLOW_SOP_STANDARDS` 插槽注入 `./references/...` 相對路徑指引：
 
 ```json
 {
   "standards": {
     "CodeQualityStandards": {
-      "source": "module://aw-ability-coding/assets/standards/CodeQualityStandards.md",
+      "source": "module://agents-workflow-coding/assets/standards/CodeQualityStandards.md",
       "description": "業務程式碼品質、五維度診斷指標與無損重構規範"
     }
   },
   "skills": {
     "development-sop": {
       "references": {
-        "phase_01_requirements.md": "module://aw-ability-coding/assets/refs/phase_01_requirements.md",
-        "phase_06_test.md": "module://aw-ability-coding/assets/refs/phase_06_test.md",
-        "fast_track_plan.md": "module://aw-ability-coding/assets/refs/fast_track_plan.md"
+        "phase_01_requirements.md": "module://agents-workflow-coding/assets/refs/phase_01_requirements.md",
+        "phase_06_test.md": "module://agents-workflow-coding/assets/refs/phase_06_test.md",
+        "fast_track_plan.md": "module://agents-workflow-coding/assets/refs/fast_track_plan.md"
       },
       "scripts": {
-        "verify_req_traceability.py": "module://aw-ability-coding/assets/scripts/verify_req_traceability.py"
+        "verify_req_traceability.py": "module://agents-workflow-coding/assets/scripts/verify_req_traceability.py"
       }
     },
     "auto": {
-      "source": "module://aw-ability-coding/assets/skills/auto"
+      "source": "module://agents-workflow-coding/assets/skills/auto"
     },
     "blind-subagent": {
-      "source": "module://aw-ability-coding/assets/skills/blind-subagent"
+      "source": "module://agents-workflow-coding/assets/skills/blind-subagent"
     }
   },
   "templates": {
     "P01_requirements_spec": {
-      "source": "module://aw-ability-coding/assets/templates/P01_requirements_spec.tmpl.md",
+      "source": "module://agents-workflow-coding/assets/templates/P01_requirements_spec.tmpl.md",
       "description": "Phase 1 需求規格書模板"
     },
     "fast_track_plan": {
-      "source": "module://aw-ability-coding/assets/templates/fast_track_plan.tmpl.md",
+      "source": "module://agents-workflow-coding/assets/templates/fast_track_plan.tmpl.md",
       "description": "敏捷三步工作流單檔計畫模板"
     }
   },
@@ -601,7 +607,7 @@ AW_PACKAGING_EXTENSION_POINTS: tuple[ExtensionPointSpec[object], ...] = (
     {
       "token": "WORKFLOW_SOP_STANDARDS",
       "mode": "below",
-      "uri": "module://aw-ability-coding/assets/snippets/coding_sop_routes.md"
+      "uri": "module://agents-workflow-coding/assets/snippets/coding_sop_routes.md"
     }
   ]
 }
