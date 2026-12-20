@@ -120,6 +120,7 @@
 - **`OPTIONS` 區塊**：按 `Option.group` 分組渲染，標註同組互斥規則、短/長旗標別名（`-f, --force`）、型別、預設值與 `choices`。
 - **`RECOMMENDED USAGE (Pros)` & `RESTRICTIONS & GATES (Cons)`**：直接渲染 `@task(usage_pros=..., usage_cons=...)`。
 - **子命令與別名**：頂層與群組 `-h` 列出子命令摘要表與 `aliases`；`CallerMode.AGENT` / `NON_TTY` 採純 ASCII 精簡排版節約 Token，`HUMAN_TTY` 採對齊視覺排版。
+- **共用模組別名 Prefix-Trie 虛擬聚合路由**：當 2 個以上含 `CLI_AND_SDK` 任務之外掛模組宣告相同頂層 `module_aliases`（且非 `core` 保留字或任何已安裝正式 `ModuleId`）時，於 `root.children[alias]` 建立虛擬聚合節點，對稱合併跨模組共享群組與子命令（正式子命令優先於他模組子別名；無衝突指令直通目標模組正式 `TaskId`）。頂層 `yscb --help` 隱藏虛擬聚合節點並保留成員模組 `(alias)` 標記；查詢 `yscb <alias> --help` 雙模渲染 `Modules  :`、子命令來源 `(owner_module)` 與 `[AMBIGUOUS]` 警語；實際呼叫命中跨模組碰撞節點（含純葉碰撞 `--help` 或帶參數葉與群組碰撞下之阻塞下鑽）時惰性拋出 `ErrorCode.CODEC_VALIDATION_FAILED` 並提示改用正式模組全名。
 
 ### 4.3 執行與出口管線
 - **語境感知雙階段旗標萃取與尾端保護**：傳入非空 `indices` 呼叫 `extract_global_flags(argv, indices)`（及 `cli.main` 內部管線）時，直接對齊靜態命令樹區分中間位置字串選項值（如 `--pattern --json <space>`、`-q -h <target>`、`--pattern=--json` 或雙重 `--pattern --json --json`）與尾端純全域保留旗標後綴（當命令列尾端僅剩單一 `--json` / `-h` / `--help` 等全域旗標時優先保留全域 JSON 錯誤封套與說明攔截語意，避免自動化代理漏填選項值時失去結構化錯誤回報）；若以無索引兩階段呼叫 `fl = extract_global_flags(argv)` 後交由 `resolve_cli_invocation(fl, indices)`，第一階段僅執行純詞法預掃描並保持 `GlobalCliFlags` 凍結雜湊不變，第二階段依靜態索引（含 `dataclasses.replace` 衍生旗標）重新綁定語境選項值與路由。
@@ -256,6 +257,8 @@ class CliCommandNode:
     default_task: Optional[IndexedTaskEntry] = None
     children: dict[str, CliCommandNode] = field(default_factory=dict)
     alias_to_child: dict[str, str] = field(default_factory=dict)
+    shared_modules: tuple[ModuleId, ...] = ()
+    ambiguous_owners: tuple[ModuleId, ...] = ()
 
 class CliDispatcherPort(Protocol):
 

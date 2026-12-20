@@ -154,7 +154,7 @@ class GlobalCliFlags:
 
 @dataclass(slots=True)
 class CliCommandNode:
-    """靜態CLI命令樹節點；維護標準路徑、摘要、別名映射、所屬模組、群組預設任務與子節點字典。"""
+    """靜態CLI命令樹節點；維護標準路徑、摘要、別名映射、所屬模組、群組預設任務、共享別名成員與歧義擁有者。"""
 
     canonical_path: tuple[str, ...]
     summary: str = ""
@@ -163,6 +163,31 @@ class CliCommandNode:
     default_task: Optional[IndexedTaskEntry] = None
     children: dict[str, CliCommandNode] = field(default_factory=dict)
     alias_to_child: dict[str, str] = field(default_factory=dict)
+    shared_modules: tuple[ModuleId, ...] = ()
+    ambiguous_owners: tuple[ModuleId, ...] = ()
+
+
+@dataclass(slots=True)
+class _SharedCliCommandNode(CliCommandNode):
+    """共用模組別名虛擬聚合子樹內部節點；額外標記是否因跨模組碰撞而禁止繼續向下匹配子命令。"""
+
+    blocks_subcommand_descent: bool = False
+
+
+@dataclass(slots=True)
+class _VirtualNodeBuildState:
+    """虛擬聚合節點建構期狀態；記錄葉任務、帶參數葉任務與群組擁有者集合以保證跨模組合併順序對稱。"""
+
+    leaf_owners: set[ModuleId] = field(default_factory=set)
+    arg_bearing_leaf_owners: set[ModuleId] = field(default_factory=set)
+    group_owners: set[ModuleId] = field(default_factory=set)
+    leaf_tasks: list[IndexedTaskEntry] = field(default_factory=list)
+    custom_group_summary: str = ""
+
+
+def _node_blocks_subcommand_descent(node: CliCommandNode) -> bool:
+    """入CliCommandNode -> 判定節點是否因跨模組碰撞而禁止繼續向下匹配子命令（無I/O） -> 回bool。"""
+    return isinstance(node, _SharedCliCommandNode) and node.blocks_subcommand_descent
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,12 +278,185 @@ def extract_global_flags(
 
 
 def _prune_inactive_node_aliases(node: CliCommandNode) -> None:
-    """入CliCommandNode -> 遞迴剔除已被同名正式子命令或高優先模組覆蓋之失效別名（無I/O） -> 回None。"""
+    """入CliCommandNode -> 遞迴剔除已被同名正式子命令或高優先模組覆蓋之失效別名並保留根層有效共享別名（無I/O） -> 回None。"""
+    is_root = not node.canonical_path
     for seg_name, child in node.children.items():
-        child.aliases = tuple(
-            al for al in child.aliases if al not in node.children and node.alias_to_child.get(al) == seg_name
-        )
+        kept: list[str] = []
+        for al in dict.fromkeys(child.aliases):
+            is_direct = al not in node.children and node.alias_to_child.get(al) == seg_name
+            is_shared_root = (
+                is_root
+                and child.owner_module is not None
+                and al in node.children
+                and node.children[al].owner_module is None
+                and child.owner_module in node.children[al].shared_modules
+            )
+            if is_direct or is_shared_root:
+                kept.append(al)
+        child.aliases = tuple(kept)
         _prune_inactive_node_aliases(child)
+
+
+def _finalize_virtual_shared_nodes(
+    virtual_root: _SharedCliCommandNode,
+    shared_mod_ids: tuple[ModuleId, ...],
+    nodes_by_id: Mapping[int, _SharedCliCommandNode],
+    states: Mapping[int, _VirtualNodeBuildState],
+) -> None:
+    """入虛擬根、成員清單、節點索引與建構狀態 -> 依順序無關公式結算共享歸屬、歧義擁有者、阻塞下鑽與群組摘要（無I/O） -> 回None。"""
+    for nid, node in nodes_by_id.items():
+        st = states[nid]
+        is_virtual_root = node is virtual_root
+        all_owners = (
+            shared_mod_ids
+            if is_virtual_root
+            else tuple(sorted(st.leaf_owners | st.group_owners, key=lambda m: m.value))
+        )
+        if is_virtual_root or len(all_owners) >= 2:
+            node.owner_module = None
+            node.shared_modules = all_owners
+        elif len(all_owners) == 1:
+            node.owner_module = all_owners[0]
+            node.shared_modules = ()
+        has_leaf_collision = len(st.leaf_owners) >= 2
+        has_arg_group_collision = (
+            bool(st.arg_bearing_leaf_owners)
+            and bool(st.group_owners)
+            and not (len(st.arg_bearing_leaf_owners) == 1 and st.arg_bearing_leaf_owners == st.group_owners)
+        )
+        if has_arg_group_collision:
+            node.default_task = None
+            node.ambiguous_owners = tuple(sorted(st.leaf_owners | st.group_owners, key=lambda m: m.value))
+            node.blocks_subcommand_descent = True
+        elif has_leaf_collision:
+            node.default_task = None
+            node.ambiguous_owners = tuple(sorted(st.leaf_owners, key=lambda m: m.value))
+            node.blocks_subcommand_descent = False
+        elif st.leaf_tasks:
+            node.default_task = st.leaf_tasks[-1]
+            node.ambiguous_owners = ()
+            node.blocks_subcommand_descent = False
+            if not is_virtual_root and node.default_task.summary:
+                node.summary = node.default_task.summary
+        else:
+            node.default_task = None
+            node.ambiguous_owners = ()
+            node.blocks_subcommand_descent = False
+        if not is_virtual_root and node.default_task is None:
+            seg_name = node.canonical_path[-1]
+            default_group_sum = f"Command group '{seg_name}'"
+            if node.ambiguous_owners:
+                if node.children:
+                    node.summary = st.custom_group_summary or (
+                        f"Shared subcommand group '{seg_name}' across modules: {', '.join(m.value for m in all_owners)}"
+                    )
+                else:
+                    ambig_csv = ", ".join(m.value for m in node.ambiguous_owners)
+                    node.summary = f"Ambiguous command '{seg_name}' ({ambig_csv})"
+            elif st.custom_group_summary:
+                node.summary = st.custom_group_summary
+            elif len(all_owners) >= 2 and (not node.summary or node.summary == default_group_sum):
+                node.summary = (
+                    f"Shared subcommand group '{seg_name}' across modules: {', '.join(m.value for m in all_owners)}"
+                )
+
+
+def _mount_virtual_subcommand_aliases(
+    nodes_by_id: Mapping[int, _SharedCliCommandNode],
+    sub_alias_claims: Mapping[tuple[int, str], Sequence[tuple[ModuleId, str]]],
+) -> None:
+    """入虛擬節點索引與子別名主張表 -> 以正式子命令優先原則掛載單模組子別名或為跨模組碰撞建立哨兵節點（無I/O） -> 回None。"""
+    for (parent_id, alias_tok), claims in sub_alias_claims.items():
+        parent = nodes_by_id[parent_id]
+        if alias_tok in parent.children:
+            continue
+        distinct_mods = tuple(sorted({m for m, _ in claims}, key=lambda m: m.value))
+        if len(distinct_mods) == 1:
+            if alias_tok not in parent.alias_to_child:
+                parent.alias_to_child[alias_tok] = claims[0][1]
+        else:
+            owners_csv = ", ".join(m.value for m in distinct_mods)
+            parent.children[alias_tok] = _SharedCliCommandNode(
+                canonical_path=(*parent.canonical_path, alias_tok),
+                summary=f"Ambiguous subcommand alias '{alias_tok}' ({owners_csv})",
+                owner_module=None,
+                default_task=None,
+                shared_modules=distinct_mods,
+                ambiguous_owners=distinct_mods,
+                blocks_subcommand_descent=True,
+            )
+            parent.alias_to_child.pop(alias_tok, None)
+
+
+def _mount_shared_alias_subtree(
+    alias_name: str,
+    holders: Sequence[tuple[ModuleTasksIndex, list[IndexedTaskEntry]]],
+) -> _SharedCliCommandNode:
+    """入共用頂層別名與持有模組清單 -> 以對稱Prefix-Trie與兩階段子別名掛載建構虛擬聚合子樹（無I/O） -> 回虛擬根節點。"""
+    shared_mod_ids = tuple(mod_idx.module_id for mod_idx, _ in holders)
+    virtual_root = _SharedCliCommandNode(
+        canonical_path=(alias_name,),
+        summary=f"Shared alias '{alias_name}' across modules: {', '.join(m.value for m in shared_mod_ids)}",
+        owner_module=None,
+        shared_modules=shared_mod_ids,
+    )
+    states: dict[int, _VirtualNodeBuildState] = {id(virtual_root): _VirtualNodeBuildState()}
+    nodes_by_id: dict[int, _SharedCliCommandNode] = {id(virtual_root): virtual_root}
+    sub_alias_claims: dict[tuple[int, str], list[tuple[ModuleId, str]]] = {}
+
+    for mod_idx, cli_tasks in holders:
+        mod_id = mod_idx.module_id
+        for task_entry in cli_tasks:
+            if not task_entry.command_path:
+                root_st = states[id(virtual_root)]
+                root_st.leaf_owners.add(mod_id)
+                root_st.leaf_tasks.append(task_entry)
+                if task_entry.args:
+                    root_st.arg_bearing_leaf_owners.add(mod_id)
+                continue
+            states[id(virtual_root)].group_owners.add(mod_id)
+            cur = virtual_root
+            full_prefix = [alias_name]
+            for seg_idx, seg in enumerate(task_entry.command_path):
+                full_prefix.append(seg)
+                is_leaf = seg_idx == len(task_entry.command_path) - 1
+                rel_group_path = " ".join(task_entry.command_path[: seg_idx + 1])
+                group_sum = mod_idx.group_summaries.get(rel_group_path, "")
+                default_group_sum = f"Command group '{seg}'"
+                existing_child = cur.children.get(seg)
+                if existing_child is None:
+                    child = _SharedCliCommandNode(
+                        canonical_path=tuple(full_prefix),
+                        summary=(task_entry.summary if is_leaf else (group_sum or default_group_sum)),
+                        aliases=(),
+                        owner_module=mod_id,
+                    )
+                    cur.children[seg] = child
+                    states[id(child)] = _VirtualNodeBuildState()
+                    nodes_by_id[id(child)] = child
+                else:
+                    child = nodes_by_id[id(existing_child)]
+                child_st = states[id(child)]
+                if group_sum and group_sum != default_group_sum and not child_st.custom_group_summary:
+                    child_st.custom_group_summary = group_sum
+                if is_leaf:
+                    child_st.leaf_owners.add(mod_id)
+                    child_st.leaf_tasks.append(task_entry)
+                    if task_entry.args:
+                        child_st.arg_bearing_leaf_owners.add(mod_id)
+                    if task_entry.aliases:
+                        child.aliases = tuple(dict.fromkeys((*child.aliases, *task_entry.aliases)))
+                        for al in dict.fromkeys(task_entry.aliases):
+                            claims = sub_alias_claims.setdefault((id(cur), al), [])
+                            if (mod_id, seg) not in claims:
+                                claims.append((mod_id, seg))
+                else:
+                    child_st.group_owners.add(mod_id)
+                cur = child
+
+    _finalize_virtual_shared_nodes(virtual_root, shared_mod_ids, nodes_by_id, states)
+    _mount_virtual_subcommand_aliases(nodes_by_id, sub_alias_claims)
+    return virtual_root
 
 
 def build_cli_command_tree(indices: Sequence[ModuleTasksIndex]) -> CliCommandNode:
@@ -266,6 +464,8 @@ def build_cli_command_tree(indices: Sequence[ModuleTasksIndex]) -> CliCommandNod
     root = CliCommandNode(canonical_path=(), summary="YS-Codebase 2.0 Microkernel CLI")
     ordered_indices = sorted(indices, key=lambda idx_item: (0 if idx_item.module_id.value == "core" else 1, idx_item.module_id.value))
     reserved_root_tokens: set[str] = {"init", "self-update"}
+    external_alias_holders: dict[str, list[tuple[ModuleTasksIndex, list[IndexedTaskEntry]]]] = {}
+    seen_alias_holder_mods: dict[str, set[ModuleId]] = {}
 
     for mod_idx in ordered_indices:
         is_core = mod_idx.module_id.value == "core"
@@ -284,22 +484,28 @@ def build_cli_command_tree(indices: Sequence[ModuleTasksIndex]) -> CliCommandNod
             mod_node = root.children.get(mod_name)
             if mod_node is not None and mod_node.owner_module != mod_idx.module_id:
                 continue
+            dedup_mod_aliases = tuple(dict.fromkeys(mod_idx.module_aliases))
             if mod_node is None:
                 mod_node = CliCommandNode(
                     canonical_path=(mod_name,),
                     summary=mod_idx.description or f"Module '{mod_name}' commands",
-                    aliases=mod_idx.module_aliases,
+                    aliases=dedup_mod_aliases,
                     owner_module=mod_idx.module_id,
                 )
                 root.children[mod_name] = mod_node
                 root.alias_to_child.pop(mod_name, None)
-                for mod_alias in mod_idx.module_aliases:
-                    if (
-                        mod_alias not in reserved_root_tokens
-                        and mod_alias not in root.children
-                        and mod_alias not in root.alias_to_child
-                    ):
-                        root.alias_to_child[mod_alias] = mod_name
+            elif dedup_mod_aliases:
+                mod_node.aliases = tuple(dict.fromkeys((*mod_node.aliases, *dedup_mod_aliases)))
+            for mod_alias in dedup_mod_aliases:
+                seen_mods = seen_alias_holder_mods.setdefault(mod_alias, set())
+                if mod_idx.module_id not in seen_mods:
+                    seen_mods.add(mod_idx.module_id)
+                    external_alias_holders.setdefault(mod_alias, []).append((mod_idx, list(cli_tasks)))
+                else:
+                    for existing_idx, existing_tasks in external_alias_holders[mod_alias]:
+                        if existing_idx.module_id == mod_idx.module_id:
+                            existing_tasks.extend(cli_tasks)
+                            break
             mount_root = mod_node
 
         for task_entry in cli_tasks:
@@ -359,8 +565,38 @@ def build_cli_command_tree(indices: Sequence[ModuleTasksIndex]) -> CliCommandNod
             reserved_root_tokens.update(root.children.keys())
             reserved_root_tokens.update(root.alias_to_child.keys())
 
+    for mod_alias in sorted(external_alias_holders):
+        if mod_alias in reserved_root_tokens or mod_alias in root.children:
+            continue
+        holders = external_alias_holders[mod_alias]
+        if len(holders) == 1:
+            if mod_alias not in root.alias_to_child:
+                root.alias_to_child[mod_alias] = holders[0][0].module_id.value
+        elif len(holders) >= 2:
+            root.children[mod_alias] = _mount_shared_alias_subtree(mod_alias, holders)
+
     _prune_inactive_node_aliases(root)
     return root
+
+
+def _raise_ambiguous_command_error(node: CliCommandNode) -> NoReturn:
+    """入碰撞節點 -> 組裝含共用別名與全部衝突模組全名呼叫範例之結構化歧義錯誤 -> 必定拋YscbError。"""
+    alias_tok = node.canonical_path[0] if node.canonical_path else ""
+    subpath = node.canonical_path[1:]
+    cmd_display = " ".join(("yscb", *node.canonical_path))
+    owners_csv = ", ".join(m.value for m in node.ambiguous_owners)
+    examples = [f"'{' '.join(('yscb', m.value, *subpath))}'" for m in node.ambiguous_owners]
+    if len(examples) == 2:
+        joined_examples = f"{examples[0]} or {examples[1]}"
+    elif len(examples) > 2:
+        joined_examples = f"{', '.join(examples[:-1])}, or {examples[-1]}"
+    else:
+        joined_examples = examples[0] if examples else f"'{cmd_display}'"
+    raise YscbError(
+        ErrorCode.CODEC_VALIDATION_FAILED,
+        f"Ambiguous command '{cmd_display}': matched multiple modules sharing alias '{alias_tok}' ({owners_csv}).",
+        remediation=f"Invoke with an explicit module name instead: {joined_examples}.",
+    )
 
 
 def _raise_unknown_command_error(unknown: str, node: CliCommandNode) -> NoReturn:
@@ -943,6 +1179,8 @@ def extract_contextual_global_flags(
                 cur = cur.children[canon_child]
                 rem.append(tok)
                 idx += 1
+                if _node_blocks_subcommand_descent(cur):
+                    in_cmd_prefix = False
                 continue
             in_cmd_prefix = False
             continue
@@ -1013,6 +1251,8 @@ def resolve_cli_invocation_with_tree(
     idx = 0
 
     while idx < len(tokens):
+        if _node_blocks_subcommand_descent(cur):
+            break
         tok = tokens[idx]
         if tok == "--" or tok.startswith("-"):
             break
@@ -1025,6 +1265,10 @@ def resolve_cli_invocation_with_tree(
 
     tail_tokens = tokens[idx:]
     if eff_flags.help_requested:
+        if cur.ambiguous_owners and (
+            not cur.children or (_node_blocks_subcommand_descent(cur) and bool(tail_tokens))
+        ):
+            _raise_ambiguous_command_error(cur)
         if (
             tail_tokens
             and not tail_tokens[0].startswith("-")
@@ -1037,6 +1281,9 @@ def resolve_cli_invocation_with_tree(
 
     if not tokens:
         return CliRouteResolution(kind=CliRouteKind.HELP, node=root)
+
+    if cur.ambiguous_owners:
+        _raise_ambiguous_command_error(cur)
 
     if cur.children:
         if cur.default_task is None:

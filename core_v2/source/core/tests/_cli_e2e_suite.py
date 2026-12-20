@@ -539,6 +539,7 @@ def _verify_zero_import_help_and_parser(tmp_root: Path) -> None:
     cache = WorkspaceTasksIndexCache(root_hp)
     tree = build_cli_command_tree(cache.load_all())
     check("alpha" in tree.children and HelpRenderer(CallerMode.NON_TTY).compact_mode)
+    _verify_shared_alias_cli_routing(tmp_root)
     _verify_system_result_view_human_and_json_rendering(host_hp, root_hp)
     _verify_cold_lazy_import_budgets()
 
@@ -10971,6 +10972,511 @@ def _verify_same_ws_boundaries_and_tasks_list(suite_dir: Path) -> None:
         err_buf = _MockTtyOutput(is_tty=False)
         rc = cli_main(cli_argv, host_dir=main_host_hp, yscb_root=main_root_hp, stdout_stream=out_buf, stderr_stream=err_buf)
         check(rc != 0, f"core.tasks.list must not be exposed on CLI ({cli_argv}): rc={rc} out={out_buf.getvalue()!r}")
+
+
+def _verify_shared_alias_family_and_help(suite_dir: Path) -> None:
+    """Verify 3-module shared alias routing, subcommand alias collisions, HelpRenderer dual modes, and CLI JSON/approval."""
+    @dataclass(frozen=True)
+    class _ItemIn:
+        item: Annotated[str, Arg(name="item")]
+
+    class _AwCoreMod(Module):
+        id = "agents-workflow"
+        aliases = ("aw",)
+        description = "Workflow core commands"
+        group_summaries = {"plan": "Manage workflow plans"}
+
+        @task(cli="plan list", aliases=("ls",), name="plan_list", summary="List workflow plans")
+        def plan_list(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "listed"
+
+        @task(cli="plan archive", name="plan_archive", summary="Archive a plan", security=SecurityTier.GATED)
+        def plan_archive(self, req: _ItemIn, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return req.item
+
+        @task(cli="doctor", name="doctor", summary="Core workflow diagnostics")
+        def doctor(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "core_doc"
+
+        @task(cli="verify", name="verify", summary="Canonical verify command")
+        def verify(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "verified"
+
+        @task(cli="only-a", aliases=("sh",), name="only_a", summary="Core shared short alias")
+        def only_a(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "a"
+
+        @task(cli="nosum sub-a", name="nosum_a", summary="Group without custom summary A")
+        def nosum_a(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "na"
+
+    class _AwCodingMod(Module):
+        id = "agents-workflow-coding"
+        aliases = ("aw",)
+        description = "Workflow coding commands"
+
+        @task(cli="plan verify-gate", name="plan_verify_gate", summary="Verify coding gate")
+        def plan_verify_gate(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "gated"
+
+        @task(cli="doctor", name="doctor", summary="Coding diagnostics")
+        def doctor(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "coding_doc"
+
+        @task(cli="show", aliases=("sh",), name="show", summary="Show coding state")
+        def show(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "shown"
+
+        @task(cli="check-sub", aliases=("verify",), name="check_sub", summary="Check coding subcommand")
+        def check_sub(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "checked"
+
+        @task(cli="nosum sub-b", name="nosum_b", summary="Group without custom summary B")
+        def nosum_b(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "nb"
+
+    class _AwAuditMod(Module):
+        id = "agents-workflow-session-audit"
+        aliases = ("aw",)
+        description = "Workflow session audit commands"
+
+        @task(cli="session-trace", name="session_trace", summary="Analyze FlightLog and session transcripts")
+        def session_trace(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "traced"
+
+        @task(cli="doctor", name="doctor", summary="Audit diagnostics")
+        def doctor(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "audit_doc"
+
+        @task(cli="summary-only", aliases=("sh",), name="summary_only", summary="Audit summary")
+        def summary_only(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "sum"
+
+    class _AwSdkOnlyMod(Module):
+        id = "aw_sdk_only"
+        aliases = ("aw",)
+        description = "SDK only companion"
+
+        @task(name="internal_only", summary="Hidden SDK task")
+        def internal_only(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "sdk"
+
+    core_idx = WorkspaceKernelFactory.builtin_cli_indices()[0]
+    indices = (
+        core_idx,
+        compile_tasks_index(_AwCoreMod),
+        replace(compile_tasks_index(_AwCodingMod), module_aliases=("aw", "aw")),
+        compile_tasks_index(_AwAuditMod),
+        compile_tasks_index(_AwSdkOnlyMod),
+    )
+    tree = build_cli_command_tree(indices)
+    aw_node = tree.children["aw"]
+    expected_three = (
+        ModuleId("agents-workflow"),
+        ModuleId("agents-workflow-coding"),
+        ModuleId("agents-workflow-session-audit"),
+    )
+    check(aw_node.owner_module is None and aw_node.shared_modules == expected_three, f"Unexpected aw_node: {aw_node}")
+    check("sh" not in aw_node.children["only-a"].aliases and "sh" not in aw_node.children["show"].aliases)
+    check("verify" not in aw_node.children["check-sub"].aliases)
+
+    for argv_tokens, expected_tid in (
+        (["aw", "plan", "list"], "agents-workflow.plan_list"),
+        (["aw", "plan", "ls"], "agents-workflow.plan_list"),
+        (["aw", "plan", "verify-gate"], "agents-workflow-coding.plan_verify_gate"),
+        (["aw", "session-trace"], "agents-workflow-session-audit.session_trace"),
+        (["aw", "verify"], "agents-workflow.verify"),
+    ):
+        res = resolve_cli_invocation(extract_global_flags(argv_tokens, indices), indices)
+        check(
+            res.kind == CliRouteKind.TASK and res.task_entry is not None and res.task_entry.task_id.value == expected_tid,
+            f"Shared alias route mismatch for {argv_tokens}: {res}",
+        )
+
+    bare_aw = resolve_cli_invocation(extract_global_flags(["aw"], indices), indices)
+    check(bare_aw.kind == CliRouteKind.HELP and bare_aw.node.canonical_path == ("aw",), f"Bare aw expected HELP: {bare_aw}")
+
+    for ambig_argv, expected_sub in (
+        (["aw", "doctor"], "doctor"),
+        (["aw", "doctor", "--help"], "doctor"),
+        (["aw", "sh"], "sh"),
+        (["aw", "sh", "--help"], "sh"),
+    ):
+        got_ambig = False
+        try:
+            _ = resolve_cli_invocation(extract_global_flags(ambig_argv, indices), indices)
+        except YscbError as exc_a:
+            got_ambig = (
+                exc_a.detail.code == ErrorCode.CODEC_VALIDATION_FAILED
+                and f"yscb aw {expected_sub}" in exc_a.detail.message
+                and f"'yscb agents-workflow {expected_sub}', 'yscb agents-workflow-coding {expected_sub}', or 'yscb agents-workflow-session-audit {expected_sub}'"
+                in (exc_a.detail.remediation or "")
+            )
+        check(got_ambig, f"Expected 3-way ambiguity error for {ambig_argv}")
+
+    root_help_tty = HelpRenderer(CallerMode.HUMAN_TTY).render_node(tree)
+    check("  aw " not in root_help_tty and "agents-workflow (aw)" in root_help_tty)
+    check("agents-workflow-coding (aw)" in root_help_tty and "(aw, aw)" not in root_help_tty)
+    check("agents-workflow-session-audit (aw)" in root_help_tty)
+
+    aw_help_tty = HelpRenderer(CallerMode.HUMAN_TTY).render_node(aw_node)
+    aw_help_agent = HelpRenderer(CallerMode.AGENT).render_node(aw_node)
+    for h_txt in (aw_help_tty, aw_help_agent):
+        check("Modules  : agents-workflow, agents-workflow-coding, agents-workflow-session-audit" in h_txt)
+        check("aw_sdk_only" not in h_txt)
+        check("[SAFE] (agents-workflow-session-audit) Analyze FlightLog and session transcripts" in h_txt)
+        check(
+            "[AMBIGUOUS] Provided by multiple modules (agents-workflow, agents-workflow-coding, agents-workflow-session-audit); use full module name"
+            in h_txt
+        )
+        check("Manage workflow plans" in h_txt and "Command group '" not in h_txt)
+    check("YS-Codebase Shared Alias: aw" in aw_help_tty)
+
+    plan_help = HelpRenderer(CallerMode.AGENT).render_node(aw_node.children["plan"])
+    check("Modules  : agents-workflow, agents-workflow-coding" in plan_help)
+    check("(agents-workflow)" in plan_help and "(agents-workflow-coding)" in plan_help)
+
+    ws_dir = suite_dir / "shared_alias_cli_ws"
+    host_hp, root_hp = _init_minimal_workspace(ws_dir)
+    out_json = _MockTtyOutput(is_tty=False)
+    err_json = _MockTtyOutput(is_tty=False)
+    rc_ambig = cli_main(
+        ["aw", "doctor", "--json"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env={"YSCB_TEST_SANDBOX": "1", "ANTIGRAVITY_SESSION": "1"},
+        stdout_stream=out_json,
+        stderr_stream=err_json,
+        builtin_indices=indices,
+        install_signal_guard=False,
+    )
+    ambig_doc = json.loads(out_json.getvalue())
+    check(
+        rc_ambig == 2
+        and ambig_doc.get("ok") is False
+        and ambig_doc.get("error", {}).get("code") == "codec_validation_failed"
+        and "agents-workflow" in str(ambig_doc.get("error", {}).get("remediation", "")),
+        f"Expected JSON exit 2 on shared-alias ambiguity: rc={rc_ambig} out={out_json.getvalue()!r}",
+    )
+
+    out_gate = _MockTtyOutput(is_tty=False)
+    rc_gate = cli_main(
+        ["aw", "plan", "archive", "demo_plan", "--json"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env={"YSCB_TEST_SANDBOX": "1", "ANTIGRAVITY_SESSION": "1"},
+        stdout_stream=out_gate,
+        stderr_stream=_MockTtyOutput(is_tty=False),
+        builtin_indices=indices,
+        install_signal_guard=False,
+    )
+    gate_doc = json.loads(out_gate.getvalue())
+    check(
+        rc_gate == 4
+        and gate_doc.get("error", {}).get("code") == "security_gated"
+        and "agents-workflow.plan_archive" in str(gate_doc.get("error", {}).get("message", "")),
+        f"Expected GATED approval via shared alias to bind canonical TaskId: rc={rc_gate} out={out_gate.getvalue()!r}",
+    )
+
+
+def _verify_shared_alias_anti_hijack_and_symmetric_collisions() -> None:
+    """Verify anti-hijack precedence, duplicate single-module aliases, symmetric leaf/group collisions, and single-module defaults."""
+    @dataclass(frozen=True)
+    class _TargetIn:
+        target: Annotated[str, Arg(name="target")]
+        msg: Annotated[str, Option(long_name="msg")] = ""
+
+    class _OfficialBeta(Module):
+        id = "beta"
+        description = "Official beta module"
+
+        @task(cli="run", name="run", summary="Run official beta")
+        def run(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "beta"
+
+    class _HijackOne(Module):
+        id = "hijack-a"
+        aliases = ("beta", "status", "init", "solo")
+
+        @task(cli="run", name="run", summary="Hijack attempt A")
+        def run(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "ha"
+
+    class _HijackTwo(Module):
+        id = "hijack-b"
+        aliases = ("beta", "status", "init")
+
+        @task(cli="run", name="run", summary="Hijack attempt B")
+        def run(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "hb"
+
+    core_idx = WorkspaceKernelFactory.builtin_cli_indices()[0]
+    ah_indices = (
+        core_idx,
+        compile_tasks_index(_OfficialBeta),
+        replace(compile_tasks_index(_HijackOne), module_aliases=("beta", "status", "init", "solo", "solo")),
+        compile_tasks_index(_HijackTwo),
+    )
+    ah_tree = build_cli_command_tree(ah_indices)
+    check(
+        ah_tree.children["beta"].owner_module == ModuleId("beta")
+        and ah_tree.children["beta"].shared_modules == ()
+        and ah_tree.children["beta"].ambiguous_owners == ()
+        and ah_tree.children["hijack-a"].aliases == ("solo",)
+        and ah_tree.children["hijack-b"].aliases == ()
+        and ah_tree.alias_to_child.get("solo") == "hijack-a"
+        and "solo" not in ah_tree.children,
+        f"Anti-hijack or single-module alias dedup failed: {ah_tree.children['beta']}",
+    )
+
+    @dataclass(frozen=True)
+    class _RunMsgIn:
+        msg: Annotated[str, Option(long_name="msg")] = ""
+        extra: Annotated[str, Arg(name="extra")] = ""
+
+    for leaf_mod_id, grp_mod_id in (("mod-a", "mod-z"), ("mod-z", "mod-a")):
+        class _ArgLeafMod(Module):
+            id = leaf_mod_id
+            aliases = ("sh",)
+
+            @task(cli="work", name="work", summary="Work on positional target")
+            def work(self, req: _TargetIn, ctx: TaskContext) -> str:
+                _ = (self, ctx)
+                return f"{req.target}:{req.msg}"
+
+            @task(cli="selfgrp", name="selfgrp_def", summary="Single-module group default with arg")
+            def selfgrp_def(self, req: _TargetIn, ctx: TaskContext) -> str:
+                _ = (self, ctx)
+                return req.target
+
+            @task(cli="selfgrp sub", name="selfgrp_sub", summary="Single-module group subcommand")
+            def selfgrp_sub(self, ctx: TaskContext) -> str:
+                _ = (self, ctx)
+                return "sub"
+
+        class _SubGrpMod(Module):
+            id = grp_mod_id
+            aliases = ("sh",)
+            group_summaries = {"work": "Manage work tasks"}
+
+            @task(cli="work run", name="work_run", summary="Run work task")
+            def work_run(self, req: _RunMsgIn, ctx: TaskContext) -> str:
+                _ = (self, ctx)
+                return f"{req.msg}:{req.extra}"
+
+            @task(cli="ping", name="ping", summary="Ping sibling module")
+            def ping(self, ctx: TaskContext) -> str:
+                _ = (self, ctx)
+                return "pong"
+
+        sym_indices = (core_idx, compile_tasks_index(_ArgLeafMod), compile_tasks_index(_SubGrpMod))
+        sym_tree = build_cli_command_tree(sym_indices)
+        work_node = sym_tree.children["sh"].children["work"]
+        check(
+            work_node.default_task is None
+            and work_node.ambiguous_owners == (ModuleId("mod-a"), ModuleId("mod-z")),
+            f"Symmetric leaf-vs-group collision failed for ({leaf_mod_id}, {grp_mod_id}): {work_node}",
+        )
+        for blocked_argv in (["sh", "work"], ["sh", "work", "run"], ["sh", "work", "run", "--help"]):
+            got_blk = False
+            try:
+                _ = resolve_cli_invocation(extract_global_flags(blocked_argv, sym_indices), sym_indices)
+            except YscbError as exc_b:
+                got_blk = exc_b.detail.code == ErrorCode.CODEC_VALIDATION_FAILED and "yscb sh work" in exc_b.detail.message
+            check(got_blk, f"Expected blocked-descent ambiguity on {blocked_argv} for ({leaf_mod_id}, {grp_mod_id})")
+        ctx_fl = extract_global_flags(["sh", "work", "run", "--msg", "--json", "extra"], sym_indices)
+        check(ctx_fl.json_output is True, f"Blocked node must stop command prefix so non-trailing --json is preserved: {ctx_fl}")
+        two_stage_fl = extract_global_flags(["sh", "work", "run", "--msg", "--json", "extra"])
+        got_two_stage = False
+        try:
+            _ = resolve_cli_invocation(two_stage_fl, sym_indices)
+        except YscbError as exc_ts:
+            got_two_stage = exc_ts.detail.code == ErrorCode.CODEC_VALIDATION_FAILED and "yscb sh work" in exc_ts.detail.message
+        check(got_two_stage and two_stage_fl.json_output is True, "Two-stage extract_global_flags on blocked node failed")
+        # Also verify duplicate ModuleTasksIndex entries for the same ModuleId retain their leaf command under shared alias
+        dup_mod_idx = compile_tasks_index(_SubGrpMod)
+        dup_tree = build_cli_command_tree((*sym_indices, dup_mod_idx))
+        dup_ping = dup_tree.children["sh"].children["ping"]
+        check(
+            dup_ping.default_task is not None and dup_ping.default_task.task_id == TaskId(f"{grp_mod_id}.ping"),
+            f"Duplicate ModuleTasksIndex for same module_id dropped leaf under shared alias: {dup_ping}",
+        )
+        work_help_res = resolve_cli_invocation(extract_global_flags(["sh", "work", "--help"], sym_indices), sym_indices)
+        check(work_help_res.kind == CliRouteKind.HELP)
+        work_help_txt = HelpRenderer(CallerMode.AGENT).render_node(work_help_res.node)
+        check("Warning  : [AMBIGUOUS]" in work_help_txt and "run" in work_help_txt)
+
+        r_self_def = resolve_cli_invocation(extract_global_flags(["sh", "selfgrp", "alpha"], sym_indices), sym_indices)
+        r_self_sub = resolve_cli_invocation(extract_global_flags(["sh", "selfgrp", "sub"], sym_indices), sym_indices)
+        check(
+            r_self_def.kind == CliRouteKind.TASK
+            and r_self_def.task_entry is not None
+            and r_self_def.task_entry.task_id == TaskId(f"{leaf_mod_id}.selfgrp_def")
+            and r_self_def.normalized_input.get("target") == "alpha"
+            and r_self_sub.kind == CliRouteKind.TASK
+            and r_self_sub.task_entry is not None
+            and r_self_sub.task_entry.task_id == TaskId(f"{leaf_mod_id}.selfgrp_sub"),
+            f"Single-module group default with arg regressed under shared alias: {r_self_def}, {r_self_sub}",
+        )
+
+
+def _verify_shared_alias_root_defaults() -> None:
+    """Verify root default task behavior under shared aliases: single zero-arg, multi zero-arg + sibling, and arg-bearing vs sibling."""
+    @dataclass(frozen=True)
+    class _ArgIn:
+        name: Annotated[str, Arg(name="name")]
+
+    class _SingleRootA(Module):
+        id = "sroot-a"
+        aliases = ("one",)
+
+        @task(cli=(), name="root_run", summary="Unique zero-arg root default")
+        def root_run(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "root"
+
+    class _SingleRootB(Module):
+        id = "sroot-b"
+        aliases = ("one",)
+
+        @task(cli="sub", name="sub", summary="Sibling subcommand")
+        def sub(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "sub"
+
+    class _ZeroRootA(Module):
+        id = "zroot-a"
+        aliases = ("rz",)
+
+        @task(cli=(), name="root_a", summary="Zero-arg root A")
+        def root_a(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "a"
+
+    class _ZeroRootB(Module):
+        id = "zroot-b"
+        aliases = ("rz",)
+
+        @task(cli=(), name="root_b", summary="Zero-arg root B")
+        def root_b(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "b"
+
+    class _ZeroRootC(Module):
+        id = "zroot-c"
+        aliases = ("rz",)
+
+        @task(cli="check", name="check", summary="Unambiguous check subcommand")
+        def check_cmd(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "c"
+
+    class _ArgRootA(Module):
+        id = "aroot-a"
+        aliases = ("ra",)
+
+        @task(cli=(), name="arg_root", summary="Arg-bearing root A")
+        def arg_root(self, req: _ArgIn, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return req.name
+
+    class _ArgRootB(Module):
+        id = "aroot-b"
+        aliases = ("ra",)
+
+        @task(cli="ping", name="ping", summary="Ping sibling B")
+        def ping(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "pong"
+
+    core_idx = WorkspaceKernelFactory.builtin_cli_indices()[0]
+    indices = (
+        core_idx,
+        compile_tasks_index(_SingleRootA),
+        compile_tasks_index(_SingleRootB),
+        compile_tasks_index(_ZeroRootA),
+        compile_tasks_index(_ZeroRootB),
+        compile_tasks_index(_ZeroRootC),
+        compile_tasks_index(_ArgRootA),
+        compile_tasks_index(_ArgRootB),
+    )
+    tree = build_cli_command_tree(indices)
+
+    r_one_root = resolve_cli_invocation(extract_global_flags(["one"], indices), indices)
+    r_one_sub = resolve_cli_invocation(extract_global_flags(["one", "sub"], indices), indices)
+    check(
+        r_one_root.kind == CliRouteKind.TASK
+        and r_one_root.task_entry is not None
+        and r_one_root.task_entry.task_id == TaskId("sroot-a.root_run")
+        and r_one_sub.kind == CliRouteKind.TASK
+        and r_one_sub.task_entry is not None
+        and r_one_sub.task_entry.task_id == TaskId("sroot-b.sub"),
+        f"Single zero-arg root default + sibling failed: {r_one_root}, {r_one_sub}",
+    )
+
+    rz_node = tree.children["rz"]
+    check(
+        rz_node.ambiguous_owners == (ModuleId("zroot-a"), ModuleId("zroot-b"))
+        and rz_node.shared_modules == (ModuleId("zroot-a"), ModuleId("zroot-b"), ModuleId("zroot-c")),
+        f"Unexpected rz root metadata: {rz_node}",
+    )
+    for rz_bad in (["rz"], ["rz", "bogus"]):
+        got_rz = False
+        try:
+            _ = resolve_cli_invocation(extract_global_flags(rz_bad, indices), indices)
+        except YscbError as exc_rz:
+            remed = exc_rz.detail.remediation or ""
+            got_rz = (
+                exc_rz.detail.code == ErrorCode.CODEC_VALIDATION_FAILED
+                and "'yscb rz'" in exc_rz.detail.message
+                and "'yscb rz '" not in exc_rz.detail.message
+                and "'yscb zroot-a' or 'yscb zroot-b'" in remed
+                and "zroot-c" not in remed
+            )
+        check(got_rz, f"Expected root zero-arg ambiguity without trailing space for {rz_bad}")
+    rz_help = resolve_cli_invocation(extract_global_flags(["rz", "--help"], indices), indices)
+    check(rz_help.kind == CliRouteKind.HELP and "Warning  : [AMBIGUOUS]" in HelpRenderer(CallerMode.AGENT).render_node(rz_help.node))
+    r_rz_sub = resolve_cli_invocation(extract_global_flags(["rz", "check"], indices), indices)
+    check(
+        r_rz_sub.kind == CliRouteKind.TASK and r_rz_sub.task_entry is not None and r_rz_sub.task_entry.task_id == TaskId("zroot-c.check"),
+        f"Unambiguous subcommand under zero-arg root collision must pass through: {r_rz_sub}",
+    )
+
+    for ra_bad in (["ra"], ["ra", "ping"], ["ra", "ping", "--help"]):
+        got_ra = False
+        try:
+            _ = resolve_cli_invocation(extract_global_flags(ra_bad, indices), indices)
+        except YscbError as exc_ra:
+            got_ra = exc_ra.detail.code == ErrorCode.CODEC_VALIDATION_FAILED and "'yscb ra'" in exc_ra.detail.message
+        check(got_ra, f"Expected blocked arg-bearing root collision for {ra_bad}")
+    ra_help = resolve_cli_invocation(extract_global_flags(["ra", "--help"], indices), indices)
+    check(ra_help.kind == CliRouteKind.HELP and "Warning  : [AMBIGUOUS]" in HelpRenderer(CallerMode.HUMAN_TTY).render_node(ra_help.node))
+
+
+def _verify_shared_alias_cli_routing(suite_dir: Path) -> None:
+    """Verify shared module alias Prefix-Trie routing, collision guards, anti-hijack, and HelpRenderer rendering."""
+    log("[SURFACE-CLI] Verifying shared module alias Prefix-Trie routing, collision guards, and HelpRenderer...")
+    _verify_shared_alias_family_and_help(suite_dir)
+    _verify_shared_alias_anti_hijack_and_symmetric_collisions()
+    _verify_shared_alias_root_defaults()
 
 
 __all__ = ("run_surface_cli_e2e_suite",)

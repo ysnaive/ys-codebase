@@ -72,6 +72,8 @@ class HelpRenderer:
         if not self.compact_mode:
             if is_root:
                 header_title = "YS-Codebase - Ultra-Thin Modular Microkernel CLI"
+            elif len(node.canonical_path) == 1 and node.owner_module is None and bool(node.shared_modules):
+                header_title = f"YS-Codebase Shared Alias: {node.canonical_path[0]}"
             elif (
                 len(node.canonical_path) == 1
                 and node.owner_module is not None
@@ -98,6 +100,15 @@ class HelpRenderer:
             lines.append("")
             lines.append(summary_txt)
 
+        if node.shared_modules:
+            lines.append(f"Modules  : {', '.join(m.value for m in node.shared_modules)}")
+
+        if node.ambiguous_owners:
+            ambig_csv = ", ".join(m.value for m in node.ambiguous_owners)
+            lines.append(
+                f"Warning  : [AMBIGUOUS] Direct invocation conflicts across modules ({ambig_csv}); use full module name."
+            )
+
         if node.aliases:
             lines.append(f"Aliases  : {', '.join(node.aliases)}")
 
@@ -116,7 +127,13 @@ class HelpRenderer:
                     name for name in sorted(node.children) if node.children[name].owner_module == CORE_MODULE_ID
                 ]
                 mod_names = [
-                    name for name in sorted(node.children) if node.children[name].owner_module != CORE_MODULE_ID
+                    name
+                    for name in sorted(node.children)
+                    if node.children[name].owner_module != CORE_MODULE_ID
+                    and not (
+                        node.children[name].owner_module is None
+                        and bool(node.children[name].shared_modules)
+                    )
                 ]
                 if core_names:
                     lines.append("")
@@ -170,13 +187,24 @@ class HelpRenderer:
         return "\n".join(lines) + "\n"
 
     def _render_subcommand_rows(self, node: CliCommandNode, child_names: Sequence[str]) -> list[str]:
-        """入CliCommandNode與子鍵序列 -> 組合子節點名稱、別名、安全徽章與摘要並雙欄格式化（無I/O） -> 回區段行串列。"""
+        """入CliCommandNode與子鍵序列 -> 組合子節點名稱、別名、安全徽章、共享來源模組與歧義摘要並雙欄格式化（無I/O） -> 回區段行串列。"""
+        is_shared_parent = bool(node.shared_modules)
         rows: list[tuple[str, str]] = []
         for child_name in child_names:
             child = node.children[child_name]
             alias_part = f" ({', '.join(child.aliases)})" if child.aliases else ""
-            badge = f"[{child.default_task.security_tier.value.upper()}] " if child.default_task is not None else ""
-            rows.append((f"{child_name}{alias_part}", f"{badge}{child.summary}".strip()))
+            if child.ambiguous_owners:
+                ambig_csv = ", ".join(m.value for m in child.ambiguous_owners)
+                right_text = f"[AMBIGUOUS] Provided by multiple modules ({ambig_csv}); use full module name"
+            else:
+                badge = f"[{child.default_task.security_tier.value.upper()}] " if child.default_task is not None else ""
+                owner_tag = (
+                    f"({child.owner_module.value}) "
+                    if is_shared_parent and child.owner_module is not None
+                    else ""
+                )
+                right_text = f"{badge}{owner_tag}{child.summary}".strip()
+            rows.append((f"{child_name}{alias_part}", right_text))
         return self._format_two_col(rows)
 
     def _render_subcommands(self, node: CliCommandNode) -> list[str]:

@@ -16,6 +16,8 @@
 
 | 日期時間 | 類型 | 模型 | 摘要 |
 | :--- | :---: | :--- | :--- |
+| 2026-12-20 16:34 | `PHASE` | Unknown | 完成 sub_03_shared_alias_cli_routing 結案並勾選里程碑 3 |
+| 2026-12-20 16:03 | `PHASE` | Unknown | 啟動 sub_03_shared_alias_cli_routing 並產出 P00 討論規格 |
 | 2026-12-20 15:56 | `PHASE` | Unknown | 完成 sub_02 (VFS storage.local 與下游邊界契約) 結案並勾選里程碑 2 |
 | 2026-12-20 15:16 | `PHASE` | Unknown | 啟動 sub_02 (VFS storage.local 與下游邊界) 並完成 P00_discuss.md 定稿 |
 | 2026-12-20 15:06 | `PHASE` | Unknown | sub_01 完成 P07 結案，更新 umbrella_overview.md 與里程碑 1 |
