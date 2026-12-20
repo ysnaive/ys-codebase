@@ -1,0 +1,216 @@
+"""L0 Tree-sitter dual-layer driver, 7-language extraction, and SyntaxRegion tests."""
+
+from __future__ import annotations
+
+from core.surface.sdk import ErrorCode
+from dev.testing import WorkspaceTestFixture, assert_outcome_error, assert_outcome_ok
+
+import yscb.ast.sdk as ast_sdk
+
+
+class TestL0TreeSitterAndRegions(WorkspaceTestFixture):
+    """Verify 7-language L0 parsing, dual-layer Markdown regions (S03), and orthogonal hashes."""
+
+    def test_python_receiver_deduction_visibility_and_three_hashes(self) -> None:
+        v1 = (
+            '"""Module doc."""\n'
+            "from .helpers import calc\n"
+            "class Service:\n"
+            '    """Service doc."""\n'
+            "    def __init__(self, name: str) -> None:\n"
+            "        self._name: str = name\n"
+            "    def run(self, x: int) -> int:\n"
+            "        return calc(x)\n"
+            "    def _helper(self) -> None:\n"
+            "        pass\n"
+            "    def __secret(self) -> None:\n"
+            "        pass\n"
+        )
+        v2_comment_only = v1 + "# trailing comment only\n\n"
+        v3_body_change = v1.replace("return calc(x)", "return calc(x + 1)")
+        v4_sig_change = v1.replace("def run(self, x: int) -> int:", "def run(self, x: int, y: int) -> int:")
+
+        with self.client() as cli:
+            out = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_PARSE_FILES_REF,
+                    ast_sdk.ParseFilesInput(
+                        items=(
+                            ast_sdk.FileParseItem("pkg/svc.py", inline_content=v1),
+                            ast_sdk.FileParseItem("pkg/svc.py", inline_content=v2_comment_only),
+                            ast_sdk.FileParseItem("pkg/svc.py", inline_content=v3_body_change),
+                            ast_sdk.FileParseItem("pkg/svc.py", inline_content=v4_sig_change),
+                        ),
+                        include_parts=True,
+                    ),
+                ),
+            )
+            self.assertEqual(len(out.graphs), 4)
+            g1, g2, g3, g4 = out.graphs
+            self.assertEqual(g1.module_doc_summary, "Module doc.")
+            self.assertEqual(len(g1.imports), 1)
+            self.assertEqual(g1.imports[0].relative_level, 1)
+
+            svc = g1.root_nodes[0]
+            self.assertEqual(svc.fqn, "Service")
+            methods = {c.name: c for c in svc.children}
+            self.assertIn("run", methods)
+            run_d = methods["run"].detail
+            self.assertIsInstance(run_d, ast_sdk.CallableDetail)
+            if isinstance(run_d, ast_sdk.CallableDetail):
+                self.assertEqual(run_d.arg_count, 1)
+                self.assertEqual(run_d.visibility, "public")
+            self.assertIsInstance(methods["__init__"].detail, ast_sdk.CallableDetail)
+            if isinstance(methods["__init__"].detail, ast_sdk.CallableDetail):
+                self.assertEqual(methods["__init__"].detail.visibility, "public")
+            if isinstance(methods["_helper"].detail, ast_sdk.CallableDetail):
+                self.assertEqual(methods["_helper"].detail.visibility, "protected")
+            if isinstance(methods["__secret"].detail, ast_sdk.CallableDetail):
+                self.assertEqual(methods["__secret"].detail.visibility, "private")
+            self.assertIn("body", methods["run"].parts)
+            self.assertIn("signature", methods["run"].parts)
+
+            # Orthogonal hash invariants
+            self.assertNotEqual(g1.content_hash, g2.content_hash)
+            self.assertEqual(g1.semantic_hash, g2.semantic_hash)
+            self.assertEqual(g1.decl_sig_hash, g2.decl_sig_hash)
+            self.assertNotEqual(g1.semantic_hash, g3.semantic_hash)
+            self.assertEqual(g1.decl_sig_hash, g3.decl_sig_hash)
+            self.assertNotEqual(g1.decl_sig_hash, g4.decl_sig_hash)
+
+    def test_csharp_eof_namespace_overloads_and_cpp_out_of_line_visibility(self) -> None:
+        cs_src = (
+            "namespace UITK;\n"
+            "public partial class Window {\n"
+            "    private int _x;\n"
+            "    public void Open() {}\n"
+            "    public void Open(string title, int w) {}\n"
+            "}\n"
+        )
+        cpp_hpp = (
+            "namespace core {\n"
+            "class Engine {\n"
+            "public:\n"
+            "    void Step(float dt);\n"
+            "private:\n"
+            "    int tick_;\n"
+            "};\n"
+            "}\n"
+        )
+        cpp_impl = "void core::Engine::Step(float dt) { return; }\n"
+        tsx_src = "export const View = () => { return <div />; };\n"
+
+        with self.client() as cli:
+            out = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_PARSE_FILES_REF,
+                    ast_sdk.ParseFilesInput(
+                        items=(
+                            ast_sdk.FileParseItem("Window.cs", inline_content=cs_src),
+                            ast_sdk.FileParseItem("engine.hpp", inline_content=cpp_hpp),
+                            ast_sdk.FileParseItem("engine.cpp", inline_content=cpp_impl),
+                            ast_sdk.FileParseItem("view.tsx", inline_content=tsx_src),
+                        )
+                    ),
+                ),
+            )
+            g_cs, g_hpp, g_cpp, g_tsx = out.graphs
+            ns = g_cs.root_nodes[0]
+            self.assertEqual(ns.fqn, "UITK")
+            win = ns.children[0]
+            self.assertEqual(win.fqn, "UITK.Window")
+            self.assertIsInstance(win.detail, ast_sdk.TypeDetail)
+            if isinstance(win.detail, ast_sdk.TypeDetail):
+                self.assertIn("partial", win.detail.modifiers)
+            open_ids = [c.id for c in win.children if c.name == "Open"]
+            self.assertEqual(len(open_ids), 2)
+            self.assertIn("Window.cs::UITK.Window.Open()", open_ids)
+            self.assertIn("Window.cs::UITK.Window.Open(string, int)", open_ids)
+
+            eng_cls = g_hpp.root_nodes[0].children[0]
+            eng_members = {c.name: c for c in eng_cls.children}
+            if isinstance(eng_members["Step"].detail, ast_sdk.CallableDetail):
+                self.assertEqual(eng_members["Step"].detail.visibility, "public")
+            if isinstance(eng_members["tick_"].detail, ast_sdk.ValueDetail):
+                self.assertEqual(eng_members["tick_"].detail.visibility, "private")
+
+            step_impl = g_cpp.root_nodes[0]
+            self.assertEqual(step_impl.scope_path, ("core", "Engine"))
+            self.assertEqual(step_impl.name, "Step")
+            self.assertEqual(step_impl.fqn, "core::Engine::Step")
+            self.assertEqual(step_impl.kind, "method")
+
+            self.assertEqual(g_tsx.language, "typescript")
+            self.assertEqual(g_tsx.root_nodes[0].name, "View")
+
+    def test_markdown_dual_layer_regions_and_fence_inline_reparse(self) -> None:
+        sample = (
+            "---\ntitle: Demo\n---\n"
+            "- [x] Verify `ScopedVfs.read_bytes` in [spec](./vfs.md)\n"
+            "```python\ndef ping() -> int:\n    return 1\n```\n"
+        )
+        with self.client() as cli:
+            q_out = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_QUERY_REGIONS_REF,
+                    ast_sdk.QueryRegionsInput(
+                        items=(ast_sdk.FileParseItem("inline_doc.md", inline_content=sample, language="markdown"),),
+                    ),
+                ),
+            )
+            self.assertEqual(len(q_out.results), 1)
+            regs = q_out.results[0].regions
+            kinds = [r.kind for r in regs]
+            self.assertIn("frontmatter", kinds)
+            self.assertIn("list_item", kinds)
+            self.assertIn("task_checkbox", kinds)
+            self.assertIn("code_span", kinds)
+            self.assertIn("link_destination", kinds)
+            self.assertIn("fenced_code_block", kinds)
+
+            list_idx = kinds.index("list_item")
+            chk = regs[kinds.index("task_checkbox")]
+            self.assertEqual(chk.attributes.get("state"), "x")
+            self.assertEqual(chk.parent_index, list_idx)
+            cs = regs[kinds.index("code_span")]
+            self.assertEqual(cs.parent_index, list_idx)
+            ld = regs[kinds.index("link_destination")]
+            self.assertEqual(ld.parent_index, list_idx)
+
+            fence = regs[kinds.index("fenced_code_block")]
+            self.assertEqual(fence.attributes.get("info_string"), "python")
+            c_start = fence.attributes.get("content_start_byte")
+            c_end = fence.attributes.get("content_end_byte")
+            self.assertIsInstance(c_start, int)
+            self.assertIsInstance(c_end, int)
+            if isinstance(c_start, int) and isinstance(c_end, int):
+                py_code = sample.encode("utf-8")[c_start:c_end].decode("utf-8")
+                p_out = assert_outcome_ok(
+                    self,
+                    cli.call(
+                        ast_sdk.AST_PARSE_FILES_REF,
+                        ast_sdk.ParseFilesInput(
+                            items=(ast_sdk.FileParseItem("inline_doc.md#fence", inline_content=py_code, language="python"),),
+                        ),
+                    ),
+                )
+                self.assertEqual(p_out.graphs[0].root_nodes[0].name, "ping")
+
+            # Batch size guard & unknown language error capture
+            err_out = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_QUERY_REGIONS_REF,
+                    ast_sdk.QueryRegionsInput(items=(ast_sdk.FileParseItem("x.unknown", inline_content="hi"),)),
+                ),
+            )
+            self.assertIn("x.unknown", err_out.errors)
+            huge_items = tuple(ast_sdk.FileParseItem(f"f{i}.py", inline_content="x=1") for i in range(257))
+            assert_outcome_error(
+                self,
+                cli.call(ast_sdk.AST_PARSE_FILES_REF, ast_sdk.ParseFilesInput(items=huge_items)),
+                expected_code=ErrorCode.CODEC_VALIDATION_FAILED,
+            )

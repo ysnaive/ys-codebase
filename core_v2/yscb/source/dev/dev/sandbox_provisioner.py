@@ -396,7 +396,8 @@ def materialize_shadow_venvs(
                 f"{(proc.stderr.strip() or proc.stdout.strip())[:300]}",
             )
         ctx.vfs.write_json(f"{dst_env_uri}/.yscb_env_meta.json", dict(spec.metadata))
-        ctx.vfs.write_text(f"{dst_env_uri}/{site_rel}/_yscb_host_venv.pth", f"{spec.host_site_packages_phys}\n")
+        pth_line = f"import site; site.addsitedir({str(spec.host_site_packages_phys)!r})\n"
+        ctx.vfs.write_text(f"{dst_env_uri}/{site_rel}/_yscb_host_venv.pth", pth_line)
 
 
 def find_latest_build_archive(ctx: TaskContext, mod_id: str) -> str:

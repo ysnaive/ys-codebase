@@ -2,5 +2,138 @@
   "spaces": [
     "/source"
   ],
-  "languages": {}
+  "languages": {
+    "python": {
+      "name": "Python",
+      "extensions": [".py", ".pyi"],
+      "is_code_domain": true,
+      "grammar": "tree_sitter_python",
+      "query_files": ["module://ast/assets/queries/python.scm"],
+      "region_query_files": ["module://ast/assets/queries/python.regions.scm"],
+      "visibility_rules": {
+        "default_top_level": "public",
+        "prefix_rules": {
+          "__": "private",
+          "_": "protected"
+        },
+        "preserve_dunder_public": true
+      },
+      "scope_rules": {
+        "separator": "."
+      },
+      "barrel_filenames": ["__init__.py"],
+      "receiver_aliases": {
+        "self_aliases": ["self", "cls"],
+        "super_aliases": ["super"]
+      }
+    },
+    "csharp": {
+      "name": "C#",
+      "extensions": [".cs"],
+      "is_code_domain": true,
+      "grammar": "tree_sitter_c_sharp",
+      "query_files": ["module://ast/assets/queries/csharp.scm"],
+      "region_query_files": ["module://ast/assets/queries/csharp.regions.scm"],
+      "visibility_rules": {
+        "default_top_level": "internal",
+        "default_by_parent_kind": {
+          "class": "private",
+          "struct": "private",
+          "interface": "public",
+          "enum": "public"
+        }
+      },
+      "scope_rules": {
+        "separator": ".",
+        "eof_container_nodes": ["file_scoped_namespace_declaration"]
+      },
+      "receiver_aliases": {
+        "self_aliases": ["this"],
+        "super_aliases": ["base"]
+      },
+      "symbol_folding": {
+        "partial_modifier": "partial"
+      }
+    },
+    "cpp": {
+      "name": "C++",
+      "extensions": [".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h"],
+      "is_code_domain": true,
+      "grammar": "tree_sitter_cpp",
+      "query_files": ["module://ast/assets/queries/cpp.scm"],
+      "region_query_files": ["module://ast/assets/queries/cpp.regions.scm"],
+      "visibility_rules": {
+        "default_top_level": "public",
+        "default_by_parent_kind": {
+          "class": "private",
+          "struct": "public"
+        },
+        "sibling_access_node": "access_specifier"
+      },
+      "scope_rules": {
+        "separator": "::",
+        "out_of_line_qualified_defs": true
+      },
+      "receiver_aliases": {
+        "self_aliases": ["this"]
+      },
+      "symbol_folding": {
+        "header_extensions": [".h", ".hpp", ".hh", ".hxx"],
+        "impl_extensions": [".cpp", ".cc", ".cxx"]
+      }
+    },
+    "c": {
+      "name": "C",
+      "extensions": [".c"],
+      "is_code_domain": true,
+      "grammar": "tree_sitter_c",
+      "query_files": ["module://ast/assets/queries/c.scm"],
+      "region_query_files": ["module://ast/assets/queries/c.regions.scm"],
+      "symbol_folding": {
+        "header_extensions": [".h"],
+        "impl_extensions": [".c"]
+      }
+    },
+    "typescript": {
+      "name": "TypeScript",
+      "extensions": [".ts", ".tsx"],
+      "is_code_domain": true,
+      "grammar": "tree_sitter_typescript:language_typescript",
+      "grammar_by_extension": {
+        ".tsx": "tree_sitter_typescript:language_tsx"
+      },
+      "query_files": ["module://ast/assets/queries/typescript.scm"],
+      "region_query_files": ["module://ast/assets/queries/typescript.regions.scm"],
+      "barrel_filenames": ["index.ts", "index.tsx"],
+      "receiver_aliases": {
+        "self_aliases": ["this"],
+        "super_aliases": ["super"]
+      }
+    },
+    "javascript": {
+      "name": "JavaScript",
+      "extensions": [".js", ".jsx", ".mjs", ".cjs"],
+      "is_code_domain": true,
+      "grammar": "tree_sitter_javascript",
+      "query_files": ["module://ast/assets/queries/javascript.scm"],
+      "region_query_files": ["module://ast/assets/queries/javascript.regions.scm"],
+      "barrel_filenames": ["index.js", "index.mjs"],
+      "receiver_aliases": {
+        "self_aliases": ["this"],
+        "super_aliases": ["super"]
+      }
+    },
+    "markdown": {
+      "name": "Markdown",
+      "extensions": [".md", ".markdown"],
+      "is_code_domain": false,
+      "grammar": "tree_sitter_markdown",
+      "query_files": ["module://ast/assets/queries/markdown.scm"],
+      "region_query_files": ["module://ast/assets/queries/markdown.regions.scm"],
+      "inline": {
+        "grammar": "tree_sitter_markdown:inline_language",
+        "region_query_files": ["module://ast/assets/queries/markdown.inline.regions.scm"]
+      }
+    }
+  }
 }
