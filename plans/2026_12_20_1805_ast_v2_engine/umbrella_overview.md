@@ -28,8 +28,8 @@
 | :---: | :--- | :---: | :---: | :--- |
 | **sub_01** | `sub_01_tier1_toolchain_and_ast_scaffold` | Full Track | `Completed` | 打通 `dev test` Tier 1 `.venv` 測試沙盒基建 + 建立 `ast` 骨架、`manifest.json` v2、`sdk.py`（`yscb.ast.sdk` 契約、`parse_selector`、`Contributes 2.0` 雙扁平擴充點）與 `GrammarRegistry` |
 | **sub_02** | `sub_02_l0_treesitter_and_regions` | Full Track | `Completed` | 零特例雙層 Tree-sitter 驅動（`QueryCursor`）、`.regions.scm` 通用區段引擎、三雜湊指紋、7 內建語言查詢檔自我注入、`ast.parse_files` 與 `ast.query_regions` |
-| **sub_03** | `sub_03_l0_custom_parsers_outline_slicer` | Full Track | `In Progress` | 移植 `html`/`css`/`spice` 為自注入 `parser_task`、`post_parse_tasks` 三護欄管線與 `ast.refine_markdown`、無損部位切片 `slicer.py`（含 `skeleton` 真實行號跳接）與 `ast.outline` / `ast.slice_parts` |
-| **sub_04** | `sub_04_l1_sqlite_store_and_4pass_linker` | Full Track | `Pending` | `storage.local://ast/index.db` SQLite WAL 五表持久化與冷庫游標自癒、4-Pass 確定性連結器（`compile_dag` Type DAG）與 100% 等價兩段式增量重連（`body_only` / `contract_relink`） |
+| **sub_03** | `sub_03_l0_custom_parsers_outline_slicer` | Full Track | `Completed` | 移植 `html`/`css`/`spice` 為自注入 `parser_task`、`post_parse_tasks` 三護欄管線與 `ast.refine_markdown`、無損部位切片 `slicer.py`（含 `skeleton` 真實行號跳接）與 `ast.outline` / `ast.slice_parts` |
+| **sub_04** | `sub_04_l1_sqlite_store_and_4pass_linker` | Full Track | `In Progress` | `storage.local://ast/index.db` SQLite WAL 五表持久化與冷庫游標自癒、4-Pass 確定性連結器（`compile_dag` Type DAG）與 100% 等價兩段式增量重連（`body_only` / `contract_relink`） |
 | **sub_05** | `sub_05_l1_query_traverse_and_cli_surface` | Full Track | `Pending` | L1 選擇器解析、`WITH RECURSIVE` 多跳拓撲查詢、三態智慧追平、零鎖重入併發協調（`PREEMPT` 搶占與 `background_only=True` 事件折疊）、`ast.clean` 與 12 支 CLI 門面高信噪比渲染 |
 | **sub_06** | `sub_06_integration_perf_and_docs` | Full Track | `Pending` | 全場景 `S01`～`S08` 端到端與 Daemon 併發回歸、外部語言／`aw-markdown` 平權擴充驗證、`< 5 ms` `body_only` 效能驗證、`contributes/agents-workflow.json`、`README.md` 與活規格收口 |
 
@@ -39,6 +39,6 @@
 
 - [x] **里程碑 1（調研與契約校準拍板）**：完成 `R01` 規格差距稽核與 6 項架構校準決策確認（已合入 `5780430`）。
 - [x] **里程碑 2（Tier 1 測試基建與 `yscb.ast.sdk` 鎖定 — `sub_01`）**：`dev test` 原生支援 Tier 1 `.venv`，`ast` 通過 `dev check` / `dev build` 合約編譯與 `sdk.py` 單測（12/12 PASSED）。
-- [ ] **里程碑 3（L0 全原語就緒，解鎖 `aw 2.0` 上游依賴 — `sub_02` + `sub_03`）**：10 大內建語言、`aw-markdown` 方言、`parse_files`、`query_regions`、`outline` 與 `slice -p skeleton` 100% 通過驗證（`S01`～`S04`）。
+- [x] **里程碑 3（L0 全原語就緒，解鎖 `aw 2.0` 上游依賴 — `sub_02` + `sub_03`）**：10 大內建語言、`aw-markdown` 方言、`parse_files`、`query_regions`、`outline` 與 `slice -p skeleton` 100% 通過驗證（`S01`～`S04`）。
 - [ ] **里程碑 4（L1 確定性圖譜與 12 支 CLI 閉環 — `sub_04` + `sub_05`）**：SQLite WAL 五表、4-Pass 連結、兩段式等價重連、三態智慧追平與全套 CLI 渲染 100% 通過（`S05`～`S08`）。
 - [ ] **里程碑 5（全場景驗收與活規格收口 — `sub_06`）**：Linux `/tmp` 與 Windows 原生 NTFS 全綠（`0 ResourceWarning`），`ast` 正式納入 `core_v2` 艙內自舉工作流。

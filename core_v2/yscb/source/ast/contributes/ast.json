@@ -133,7 +133,26 @@
       "inline": {
         "grammar": "tree_sitter_markdown:inline_language",
         "region_query_files": ["module://ast/assets/queries/markdown.inline.regions.scm"]
-      }
+      },
+      "post_parse_tasks": ["ast.refine_markdown"]
+    },
+    "html": {
+      "name": "HTML",
+      "extensions": [".html", ".htm"],
+      "is_code_domain": false,
+      "parser_task": "ast.parse_html"
+    },
+    "css": {
+      "name": "CSS",
+      "extensions": [".css", ".scss", ".sass", ".less"],
+      "is_code_domain": false,
+      "parser_task": "ast.parse_css"
+    },
+    "spice": {
+      "name": "SPICE",
+      "extensions": [".cir", ".sp", ".spice", ".net", ".cdl", ".netlist"],
+      "is_code_domain": true,
+      "parser_task": "ast.parse_spice"
     }
   }
 }

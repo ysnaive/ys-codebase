@@ -18,16 +18,28 @@ from core.surface.sdk import (
 from yscb.ast.sdk import (
     AST_EXTENSION_POINTS,
     AstConfig,
+    CustomParseInput,
+    OutlineInput,
+    OutlineOutput,
     ParseFilesInput,
     ParseFilesOutput,
+    PostParseRefineInput,
     QueryRegionsInput,
     QueryRegionsOutput,
+    SlicePartsInput,
+    SlicePartsOutput,
     StatusInput,
     StatusOutput,
 )
 
 from .ast_engine.grammar_registry import GrammarRegistry, normalize_space_ids
 from .ast_engine.l0_service import L0Service
+from .ast_engine.parsers.custom_parsers import (
+    parse_css_items,
+    parse_html_items,
+    parse_spice_items,
+    refine_markdown_items,
+)
 
 
 class AstModule(Module):
@@ -68,31 +80,65 @@ class AstModule(Module):
         self._l0 = svc
         return svc
 
-    @task(
-        cli=None,
-        name="ast.parse_files",
-        summary="Batch-parse VFS files or inline_content items into immutable FileSymbolGraphs",
-        dispatch_mode=DispatchMode.HYBRID,
-        security=SecurityTier.SAFE,
-        lock=None,
-    )
+    @task(cli=None, name="ast.parse_html", summary="Built-in HTML batch parser_task", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=None)
+    def parse_html(self, req: CustomParseInput, ctx: TaskContext) -> ParseFilesOutput:
+        """Self-injected batch HTML parser."""
+        return parse_html_items(req)
+
+    @task(cli=None, name="ast.parse_css", summary="Built-in CSS/SCSS/LESS batch parser_task", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=None)
+    def parse_css(self, req: CustomParseInput, ctx: TaskContext) -> ParseFilesOutput:
+        """Self-injected batch CSS parser."""
+        return parse_css_items(req)
+
+    @task(cli=None, name="ast.parse_spice", summary="Built-in SPICE netlist batch parser_task", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=None)
+    def parse_spice(self, req: CustomParseInput, ctx: TaskContext) -> ParseFilesOutput:
+        """Self-injected batch SPICE netlist parser."""
+        return parse_spice_items(req)
+
+    @task(cli=None, name="ast.refine_markdown", summary="Built-in Markdown REFERENCES post_parse_task", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=None)
+    def refine_markdown(self, req: PostParseRefineInput, ctx: TaskContext) -> ParseFilesOutput:
+        """Self-injected Markdown reference-edge refiner."""
+        return refine_markdown_items(req)
+
+    @task(cli=None, name="ast.parse_files", summary="Batch-parse VFS files or inline_content items into immutable FileSymbolGraphs", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=None)
     def parse_files(self, req: ParseFilesInput, ctx: TaskContext) -> ParseFilesOutput:
         """Stateless L0 single-file/batch semantic parser."""
         cfg = ctx.load_config(AstConfig)
         return self._get_l0(ctx).parse_files(ctx, req, cfg)
 
-    @task(
-        cli=None,
-        name="ast.query_regions",
-        summary="Fast L0 SyntaxRegion extraction skipping symbol trees and post_parse_tasks",
-        dispatch_mode=DispatchMode.HYBRID,
-        security=SecurityTier.SAFE,
-        lock=None,
-    )
+    @task(cli=None, name="ast.query_regions", summary="Fast L0 SyntaxRegion extraction skipping symbol trees and post_parse_tasks", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=None)
     def query_regions(self, req: QueryRegionsInput, ctx: TaskContext) -> QueryRegionsOutput:
         """Stateless L0 unnamed CST structural region extractor."""
         cfg = ctx.load_config(AstConfig)
         return self._get_l0(ctx).query_regions(ctx, req, cfg)
+
+    @task(
+        cli=("outline",),
+        name="ast.outline",
+        summary="Show zero-lock hierarchical symbol outline for one or more files",
+        usage_pros=("免等待索引鎖即時輸出符號簽名與首行摘要，支援 -v/-b/-k 三維正交過濾與 --no-doc",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        lock=None,
+    )
+    def outline(self, req: OutlineInput, ctx: TaskContext) -> OutlineOutput:
+        """Stateless L0 file outline with orthogonal filtering."""
+        cfg = ctx.load_config(AstConfig)
+        return self._get_l0(ctx).outline(ctx, req, cfg)
+
+    @task(
+        cli=("slice",),
+        name="ast.slice_parts",
+        summary="Losslessly slice symbol parts (outer, signature, doc, body, skeleton, etc.)",
+        usage_pros=("傳入 '<path>::<fqn>' 100% 走純 L0 即時切片；-p skeleton 折疊實作體並維持原檔真實行號",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        lock=None,
+    )
+    def slice_parts(self, req: SlicePartsInput, ctx: TaskContext) -> SlicePartsOutput:
+        """Lossless read-only symbol part slicer."""
+        cfg = ctx.load_config(AstConfig)
+        return self._get_l0(ctx).slice_parts(ctx, req, cfg)
 
     @task(
         cli=("status",),
