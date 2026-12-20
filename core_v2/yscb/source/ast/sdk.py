@@ -1,0 +1,1130 @@
+"""YS-Codebase 2.0 AST public read-only contract facade (`yscb.ast.sdk`).
+
+Provides immutable coordinate and symbol graph DTOs, zero-I/O selector parsing,
+Contributes 2.0 flat extension point definitions, configuration schema, 10
+orthogonal TaskRef descriptors, and the `AST_INDEX_UPDATED_EVENT` contract.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from enum import Enum
+import re
+from typing import Annotated, Final, Literal, Optional, TypeAlias
+
+from core.surface.sdk import (
+    Arg,
+    ContribField,
+    EventMetadata,
+    ExitCodeProvider,
+    ExtensionPointSpec,
+    HumanRenderable,
+    MergeStrategy,
+    Option,
+    SemanticUri,
+    TaskRef,
+    define_event,
+)
+from core.surface.sdk.advanced import TaskId
+
+JsonScalar: TypeAlias = str | int | float | bool | None
+VisibilityFilter: TypeAlias = Literal["public", "non-private", "protected", "internal", "private"]
+BindingFilter: TypeAlias = Literal["static", "non-static"]
+MemberCategoryFilter: TypeAlias = Literal["methods", "fields", "types"]
+
+_KIND_ALIASES: Final[Mapping[str, str]] = {
+    "cls": "class",
+    "class": "class",
+    "struct": "struct",
+    "iface": "interface",
+    "interface": "interface",
+    "enum": "enum",
+    "type": "type_alias",
+    "type_alias": "type_alias",
+    "fn": "callable",
+    "func": "callable",
+    "def": "callable",
+    "function": "function",
+    "meth": "method",
+    "method": "method",
+    "ctor": "constructor",
+    "constructor": "constructor",
+    "prop": "property",
+    "property": "property",
+    "field": "field",
+    "const": "constant",
+    "constant": "constant",
+    "var": "variable",
+    "variable": "variable",
+    "event": "event",
+    "macro": "macro",
+    "sec": "section",
+    "section": "section",
+    "subckt": "subcircuit",
+    "subcircuit": "subcircuit",
+    "model": "model",
+}
+_ORDINAL_TAIL_RE: Final[re.Pattern[str]] = re.compile(r"^(.*)#([1-9][0-9]*)$")
+
+
+@dataclass(frozen=True, slots=True)
+class InlineGrammarSpec:
+    """Dual-layer inline grammar specification for languages such as Markdown."""
+
+    grammar: str
+    query_files: Annotated[
+        tuple[SemanticUri, ...],
+        ContribField(merge=MergeStrategy.EXTEND, description="Inline-layer symbol/edge .scm query URIs"),
+    ] = ()
+    region_query_files: Annotated[
+        tuple[SemanticUri, ...],
+        ContribField(merge=MergeStrategy.EXTEND, description="Inline-layer SyntaxRegion .regions.scm query URIs"),
+    ] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class VisibilityRulesSpec:
+    """Declarative visibility inference rules eliminating hardcoded language branches."""
+
+    default_top_level: str = "public"
+    default_by_parent_kind: Annotated[
+        Mapping[str, str],
+        ContribField(merge=MergeStrategy.MERGE, description="Default member visibility keyed by enclosing symbol kind"),
+    ] = field(default_factory=dict)
+    sibling_access_node: str = ""
+    prefix_rules: Annotated[
+        Mapping[str, str],
+        ContribField(merge=MergeStrategy.MERGE, description="Leading name prefix -> visibility mapping"),
+    ] = field(default_factory=dict)
+    preserve_dunder_public: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ScopeRulesSpec:
+    """Declarative scope separator, out-of-line qualified definitions, and EOF containers."""
+
+    separator: str = "."
+    out_of_line_qualified_defs: bool = False
+    eof_container_nodes: Annotated[
+        tuple[str, ...],
+        ContribField(merge=MergeStrategy.EXTEND, description="CST node types whose scope extends to EOF"),
+    ] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ReceiverAliasesSpec:
+    """Receiver semantic aliases for L0 arg-count deduction and L1 member dispatch."""
+
+    self_aliases: Annotated[
+        tuple[str, ...],
+        ContribField(merge=MergeStrategy.EXTEND, description="Aliases referring to current enclosing type"),
+    ] = ()
+    super_aliases: Annotated[
+        tuple[str, ...],
+        ContribField(merge=MergeStrategy.EXTEND, description="Aliases referring strictly to base type ancestors"),
+    ] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolFoldingSpec:
+    """Cross-file partial declaration folding and header/implementation pairing rules."""
+
+    partial_modifier: str = ""
+    header_extensions: Annotated[
+        tuple[str, ...],
+        ContribField(merge=MergeStrategy.EXTEND, description="Declaration/header file extensions"),
+    ] = ()
+    impl_extensions: Annotated[
+        tuple[str, ...],
+        ContribField(merge=MergeStrategy.EXTEND, description="Implementation file extensions"),
+    ] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class LanguageSpec:
+    """Zero-privilege declarative specification for a language or structural dialect."""
+
+    name: str = ""
+    extensions: Annotated[
+        tuple[str, ...],
+        ContribField(merge=MergeStrategy.EXTEND, description="Lowercase extensions with leading dot; empty for inline-only dialects"),
+    ] = ()
+    is_code_domain: bool = True
+    spaces: Annotated[
+        tuple[str, ...],
+        ContribField(merge=MergeStrategy.EXTEND, description="Optional core.space filter; empty applies workspace-wide"),
+    ] = ()
+    grammar: str = ""
+    grammar_by_extension: Annotated[
+        Mapping[str, str],
+        ContribField(merge=MergeStrategy.MERGE, description="Per-extension '<pkg>[:<entry_fn>]' override such as .tsx"),
+    ] = field(default_factory=dict)
+    query_files: Annotated[
+        tuple[SemanticUri, ...],
+        ContribField(merge=MergeStrategy.EXTEND, description="Primary symbol/import/edge .scm query URIs"),
+    ] = ()
+    region_query_files: Annotated[
+        tuple[SemanticUri, ...],
+        ContribField(merge=MergeStrategy.EXTEND, description="Primary SyntaxRegion .regions.scm query URIs"),
+    ] = ()
+    inline: Optional[InlineGrammarSpec] = None
+    visibility_rules: VisibilityRulesSpec = field(default_factory=VisibilityRulesSpec)
+    scope_rules: ScopeRulesSpec = field(default_factory=ScopeRulesSpec)
+    barrel_filenames: Annotated[
+        tuple[str, ...],
+        ContribField(merge=MergeStrategy.EXTEND, description="Package barrel filenames such as __init__.py or index.ts"),
+    ] = ()
+    receiver_aliases: ReceiverAliasesSpec = field(default_factory=ReceiverAliasesSpec)
+    symbol_folding: SymbolFoldingSpec = field(default_factory=SymbolFoldingSpec)
+    parser_task: Optional[TaskId] = None
+    post_parse_tasks: Annotated[
+        tuple[TaskId, ...],
+        ContribField(merge=MergeStrategy.EXTEND, description="Additive batch post-parse FileSymbolGraph refinement TaskIds"),
+    ] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class AstContributesSpec:
+    """Aggregated Contributes 2.0 snapshot composed from flat spaces and languages extension points."""
+
+    spaces: tuple[str, ...] = ("/source",)
+    languages: Mapping[str, LanguageSpec] = field(default_factory=dict)
+
+
+AST_EXTENSION_POINTS: Final[tuple[ExtensionPointSpec[object], ...]] = (
+    ExtensionPointSpec(
+        name="spaces",
+        payload_type=tuple[str, ...],
+        merge_strategy=MergeStrategy.EXTEND,
+        description="Workspace core.space IDs indexed by L1 symbol graph.",
+    ),
+    ExtensionPointSpec(
+        name="languages",
+        payload_type=dict[str, LanguageSpec],
+        merge_strategy=MergeStrategy.MERGE,
+        description="Registered polyglot grammars, SyntaxRegion .scm queries, post-parse hooks, and linking rules.",
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AstConfig:
+    """Strongly typed configuration contract for config://ast."""
+
+    default_spaces: tuple[str, ...] = ("/source",)
+    auto_sync_max_dirty_files: int = 5
+    max_batch_size: int = 256
+    max_traverse_depth: int = 16
+    max_traverse_nodes: int = 2000
+
+
+class SlicePartKind(Enum):
+    """Lossless read-only source part slice slot enumeration."""
+
+    OUTER = "outer"
+    NAME = "name"
+    SIGNATURE = "signature"
+    PARAMETERS = "parameters"
+    RETURN_TYPE = "return_type"
+    DOC = "doc"
+    BODY = "body"
+    SKELETON = "skeleton"
+
+
+class EdgeKind(Enum):
+    """Unified directed semantic relation edge kind."""
+
+    CALLS = "calls"
+    IMPORTS = "imports"
+    INHERITS = "inherits"
+    IMPLEMENTS = "implements"
+    REFERENCES = "references"
+    DECLARES = "declares"
+    MERGES_WITH = "merges_with"
+
+
+class ResolutionStatus(Enum):
+    """Deterministic symbol and edge disambiguation status."""
+
+    RESOLVED = "resolved"
+    OVERLOAD_GROUP = "overload_group"
+    AMBIGUOUS = "ambiguous"
+    EXTERNAL = "external"
+    UNRESOLVED = "unresolved"
+    NOT_FOUND = "not_found"
+
+
+class TraverseDirection(Enum):
+    """Directed graph traversal direction."""
+
+    IN = "in"
+    OUT = "out"
+    BOTH = "both"
+
+
+@dataclass(frozen=True, slots=True)
+class Span:
+    """UTF-8 byte [start_byte, end_byte) half-open range and 1-based [start_line, end_line] closed range."""
+
+    start_byte: int
+    end_byte: int
+    start_line: int
+    start_col: int
+    end_line: int
+    end_col: int
+
+    @property
+    def line_count(self) -> int:
+        return max(1, self.end_line - self.start_line + 1)
+
+    def contains(self, other: Span) -> bool:
+        return self.start_byte <= other.start_byte and other.end_byte <= self.end_byte
+
+    def union(self, other: Span) -> Span:
+        if self.start_byte < other.start_byte:
+            sb, sl, sc = self.start_byte, self.start_line, self.start_col
+        elif other.start_byte < self.start_byte:
+            sb, sl, sc = other.start_byte, other.start_line, other.start_col
+        else:
+            sb, sl = self.start_byte, min(self.start_line, other.start_line)
+            sc = min(self.start_col, other.start_col) if self.start_line == other.start_line else (
+                self.start_col if self.start_line < other.start_line else other.start_col
+            )
+        if self.end_byte > other.end_byte:
+            eb, el, ec = self.end_byte, self.end_line, self.end_col
+        elif other.end_byte > self.end_byte:
+            eb, el, ec = other.end_byte, other.end_line, other.end_col
+        else:
+            eb, el = self.end_byte, max(self.end_line, other.end_line)
+            ec = max(self.end_col, other.end_col) if self.end_line == other.end_line else (
+                self.end_col if self.end_line > other.end_line else other.end_col
+            )
+        return Span(sb, eb, sl, sc, el, ec)
+
+    def slice_bytes(self, source: bytes) -> bytes:
+        sb = max(0, min(self.start_byte, len(source)))
+        eb = max(sb, min(self.end_byte, len(source)))
+        return source[sb:eb]
+
+    def slice_text(self, source: bytes, encoding: str = "utf-8") -> str:
+        return self.slice_bytes(source).decode(encoding, errors="replace")
+
+
+@dataclass(frozen=True, slots=True)
+class SyntaxRegion:
+    """L0 unnamed CST structural region ordered outer-first without entering L1 symbol tables."""
+
+    kind: str
+    span: Span
+    attributes: Mapping[str, JsonScalar] = field(default_factory=dict)
+    parent_index: Optional[int] = None
+
+
+@dataclass(frozen=True, slots=True)
+class CallableDetail:
+    """Role-specific detail payload for callable symbols (function, method, constructor)."""
+
+    detail_kind: Literal["callable"] = "callable"
+    signature: str = ""
+    return_type: str = ""
+    arg_count: int = 0
+    visibility: str = "public"
+    modifiers: tuple[str, ...] = ()
+    decorators: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TypeDetail:
+    """Role-specific detail payload for type containers (class, struct, interface, enum, type_alias)."""
+
+    detail_kind: Literal["type"] = "type"
+    signature: str = ""
+    bases: tuple[str, ...] = ()
+    visibility: str = "public"
+    modifiers: tuple[str, ...] = ()
+    decorators: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ValueDetail:
+    """Role-specific detail payload for value and field declarations."""
+
+    detail_kind: Literal["value"] = "value"
+    type_expr: str = ""
+    visibility: str = "public"
+    modifiers: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SectionDetail:
+    """Role-specific detail payload for structured document headings and sections."""
+
+    detail_kind: Literal["section"] = "section"
+    level: int = 1
+
+
+SymbolDetail: TypeAlias = CallableDetail | TypeDetail | ValueDetail | SectionDetail
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolNode:
+    """Named semantic symbol node with line-shift-immune canonical ID and role-typed detail."""
+
+    id: str
+    name: str
+    scope_path: tuple[str, ...]
+    fqn: str
+    kind: str
+    language: str
+    span: Span
+    doc_summary: str = ""
+    semantic_hash: str = ""
+    detail: Optional[SymbolDetail] = None
+    parts: Mapping[str, Span] = field(default_factory=dict)
+    children: tuple[SymbolNode, ...] = ()
+
+    @property
+    def file_path(self) -> str:
+        return self.id.split("::", 1)[0] if "::" in self.id else ""
+
+
+@dataclass(frozen=True, slots=True)
+class ImportSpec:
+    """L0 single-file import fact."""
+
+    local_alias: str
+    target_expr: str
+    span: Span
+    relative_level: int = 0
+    flags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class RelationEdge:
+    """Directed semantic relation edge between symbols or file anchors."""
+
+    source_id: str
+    target_expr: str
+    kind: EdgeKind
+    span: Span
+    arg_count: Optional[int] = None
+    snippet: str = ""
+    status: ResolutionStatus = ResolutionStatus.UNRESOLVED
+    resolved_target_ids: tuple[str, ...] = ()
+
+    @property
+    def source_file(self) -> str:
+        return self.source_id.split("::", 1)[0] if "::" in self.source_id else ""
+
+
+@dataclass(frozen=True, slots=True)
+class FileSymbolGraph:
+    """Immutable single-file semantic subgraph carrying three orthogonal hash fingerprints."""
+
+    file_path: str
+    language: str
+    content_hash: str
+    decl_sig_hash: str
+    semantic_hash: str
+    module_doc_summary: str = ""
+    is_barrel: bool = False
+    exported_names: tuple[str, ...] = ()
+    root_nodes: tuple[SymbolNode, ...] = ()
+    imports: tuple[ImportSpec, ...] = ()
+    outgoing_edges: tuple[RelationEdge, ...] = ()
+    regions: tuple[SyntaxRegion, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedSelector:
+    """Parsed structured symbol selector: '[kind ] [file_or_uri::]qualified_name[(param_types)][#ordinal]'."""
+
+    raw: str
+    qualified_name: str
+    file_prefix: Optional[str] = None
+    kind_filter: Optional[str] = None
+    param_types: Optional[tuple[str, ...]] = None
+    ordinal: Optional[int] = None
+
+
+def parse_selector(expr: str) -> ParsedSelector:
+    """Deterministically parse a symbol selector, distinguishing file prefix '::' from C++ scope '::'."""
+    raw = expr.strip()
+    if not raw:
+        raise ValueError("Symbol selector cannot be empty")
+    rest = raw
+    kind_filter: Optional[str] = None
+    if " " in rest:
+        head, tail = rest.split(None, 1)
+        mapped = _KIND_ALIASES.get(head.lower())
+        if mapped is not None and tail.strip():
+            kind_filter = mapped
+            rest = tail.strip()
+    ordinal: Optional[int] = None
+    m_ord = _ORDINAL_TAIL_RE.match(rest)
+    if m_ord is not None:
+        rest = m_ord.group(1).strip()
+        ordinal = int(m_ord.group(2))
+    param_types: Optional[tuple[str, ...]] = None
+    if rest.endswith(")") and "(" in rest:
+        lpar = rest.rfind("(")
+        inner = rest[lpar + 1 : -1].strip()
+        rest = rest[:lpar].strip()
+        param_types = () if not inner else tuple(p.strip() for p in inner.split(",") if p.strip())
+    file_prefix: Optional[str] = None
+    if "::" in rest:
+        left, right = rest.split("::", 1)
+        if "/" in left or "\\" in left or "://" in left or "." in left:
+            file_prefix = left.replace("\\", "/").strip()
+            rest = right.strip()
+    if not rest:
+        raise ValueError(f"Invalid symbol selector missing qualified name: {expr!r}")
+    return ParsedSelector(
+        raw=raw,
+        qualified_name=rest,
+        file_prefix=file_prefix,
+        kind_filter=kind_filter,
+        param_types=param_types,
+        ordinal=ordinal,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CustomParseItem:
+    """Single file payload passed to LanguageSpec.parser_task."""
+
+    file_path: str
+    language: str
+    content: str
+    content_hash: str
+    include_parts: bool = False
+    include_regions: bool = False
+    region_kinds: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CustomParseInput:
+    """Batch input DTO for LanguageSpec.parser_task (returns ParseFilesOutput)."""
+
+    items: tuple[CustomParseItem, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PostParseRefineItem:
+    """Single file payload passed to LanguageSpec.post_parse_tasks."""
+
+    file_path: str
+    content: str
+    graph: FileSymbolGraph
+
+
+@dataclass(frozen=True, slots=True)
+class PostParseRefineInput:
+    """Batch input DTO for LanguageSpec.post_parse_tasks (returns ParseFilesOutput)."""
+
+    items: tuple[PostParseRefineItem, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class FileParseItem:
+    """Target file or in-memory inline_content item for L0 parsing."""
+
+    target: str
+    inline_content: Optional[str] = None
+    language: Optional[str] = None
+
+
+@dataclass(frozen=True, slots=True)
+class ParseFilesInput:
+    """Batch input DTO for ast.parse_files."""
+
+    items: tuple[FileParseItem, ...]
+    include_parts: bool = False
+    include_regions: bool = False
+    region_kinds: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ParseFilesOutput:
+    """Batch output DTO for ast.parse_files and parser/post-parse hooks."""
+
+    graphs: tuple[FileSymbolGraph, ...]
+    errors: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class QueryRegionsInput:
+    """Batch input DTO for ast.query_regions (skips symbol tree and post_parse_tasks)."""
+
+    items: tuple[FileParseItem, ...]
+    kinds: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class FileRegionsResult:
+    """Single-file SyntaxRegion extraction result."""
+
+    target: str
+    language: str
+    content_hash: str
+    regions: tuple[SyntaxRegion, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class QueryRegionsOutput:
+    """Batch output DTO for ast.query_regions."""
+
+    results: tuple[FileRegionsResult, ...]
+    errors: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class OutlineInput:
+    """Input DTO for ast.outline (pure L0 zero-lock default when merged=False)."""
+
+    files: Annotated[tuple[str, ...], Arg(summary="Target file path(s) or semantic URI(s)")]
+    visibility: Annotated[
+        Optional[VisibilityFilter],
+        Option(short="v", summary="Filter by visibility"),
+    ] = None
+    binding: Annotated[
+        Optional[BindingFilter],
+        Option(short="b", summary="Filter static vs non-static"),
+    ] = None
+    kind: Annotated[
+        Optional[MemberCategoryFilter],
+        Option(short="k", summary="Filter category: methods | fields | types"),
+    ] = None
+    merged: Annotated[
+        bool,
+        Option(short="m", summary="Fold cross-file partial declarations via L1 snapshot"),
+    ] = False
+    doc: Annotated[
+        bool,
+        Option(summary="Include 1-line doc_summary (pass --no-doc to omit)"),
+    ] = True
+
+
+@dataclass(frozen=True, slots=True)
+class PartialSiblingHint:
+    """Cross-file partial sibling coordinate hint."""
+
+    file_path: str
+    start_line: int
+    end_line: int
+    member_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class OutlineNode:
+    """Structured outline tree node."""
+
+    name: str
+    fqn: str
+    kind: str
+    span: Span
+    signature: str = ""
+    doc_summary: str = ""
+    visibility: str = "public"
+    modifiers: tuple[str, ...] = ()
+    children: tuple[OutlineNode, ...] = ()
+    partial_siblings: tuple[PartialSiblingHint, ...] = ()
+    source_file: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class FileOutline:
+    """Single-file outline view."""
+
+    file_path: str
+    language: str
+    module_doc_summary: str = ""
+    merged: bool = False
+    nodes: tuple[OutlineNode, ...] = ()
+    error: str = ""
+
+
+def _render_outline_nodes(nodes: tuple[OutlineNode, ...], indent: int, merged: bool, out: list[str]) -> None:
+    pad = "  " * indent
+    for node in nodes:
+        mods = [node.visibility] + [m for m in node.modifiers if m != node.visibility]
+        mod_str = f" ({', '.join(m for m in mods if m)})" if any(mods) else ""
+        label = node.signature if node.signature else node.name
+        if merged and node.source_file:
+            loc = f"[{node.source_file} L{node.span.start_line}-L{node.span.end_line}]"
+        elif merged and node.partial_siblings:
+            loc = f"[merged: {len(node.partial_siblings) + 1} files]"
+        else:
+            loc = f"[L{node.span.start_line}-L{node.span.end_line}]"
+        out.append(f"{pad}{node.kind} {label} {loc}{mod_str}")
+        if node.doc_summary:
+            out.append(f"{pad}  doc: {node.doc_summary}")
+        if not merged and node.partial_siblings:
+            sibs = ", ".join(
+                f"{s.file_path} L{s.start_line}-L{s.end_line} ({s.member_count} members)"
+                for s in node.partial_siblings
+            )
+            out.append(f"{pad}  [Partial Siblings: {sibs}]")
+        if node.children:
+            _render_outline_nodes(node.children, indent + 1, merged, out)
+
+
+@dataclass(frozen=True, slots=True)
+class OutlineOutput(HumanRenderable, ExitCodeProvider):
+    """Batch output DTO for ast.outline."""
+
+    files: tuple[FileOutline, ...]
+
+    def exit_code(self) -> int:
+        return 1 if any(f.error for f in self.files) else 0
+
+    def render_text(self) -> str:
+        lines: list[str] = []
+        for f in self.files:
+            tag = f"{f.language}, merged" if f.merged else f.language
+            lines.append(f"=== {f.file_path} [{tag}] ===")
+            if f.error:
+                lines.append(f"  [ERROR] {f.error}")
+                continue
+            if f.module_doc_summary:
+                lines.append(f"  doc: {f.module_doc_summary}")
+            _render_outline_nodes(f.nodes, 1, f.merged, lines)
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True, slots=True)
+class SlicePartsInput:
+    """Input DTO for ast.slice_parts."""
+
+    targets: Annotated[
+        tuple[str, ...],
+        Arg(summary="One or more '<path>::<fqn>' (pure L0) or '<selector>' targets"),
+    ]
+    part: Annotated[
+        SlicePartKind,
+        Option(short="p", summary="Slot: outer | signature | doc | body | skeleton | name | parameters | return_type"),
+    ] = SlicePartKind.OUTER
+    raw: Annotated[
+        bool,
+        Option(summary="Output raw source without header or line-number ruler"),
+    ] = False
+
+
+@dataclass(frozen=True, slots=True)
+class SlicedPartItem:
+    """Single part slice result item."""
+
+    target: str
+    symbol_id: str
+    file_path: str
+    part: SlicePartKind
+    span: Span
+    content: str
+    error: str = ""
+    line_numbers: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SlicePartsOutput(HumanRenderable, ExitCodeProvider):
+    """Output DTO for ast.slice_parts (preserves true 1-based line jumps in skeleton mode)."""
+
+    items: tuple[SlicedPartItem, ...]
+    raw: bool = False
+
+    def exit_code(self) -> int:
+        return 1 if any(i.error for i in self.items) else 0
+
+    def render_text(self) -> str:
+        blocks: list[str] = []
+        for item in self.items:
+            if item.error:
+                blocks.append(f"=== {item.target} [ERROR] ===\n  {item.error}")
+                continue
+            if self.raw:
+                blocks.append(item.content)
+                continue
+            sym_label = item.symbol_id.split("::", 1)[1] if "::" in item.symbol_id else item.target
+            header = f"=== {item.file_path} :: {sym_label} [{item.part.value}] L{item.span.start_line}-L{item.span.end_line} ==="
+            src_lines = item.content.splitlines()
+            if item.line_numbers and len(item.line_numbers) == len(src_lines):
+                nums = item.line_numbers
+            else:
+                nums = tuple(range(item.span.start_line, item.span.start_line + len(src_lines)))
+            width = max(3, len(str(nums[-1]))) if nums else 3
+            body_lines = [f"{ln:>{width}} | {txt}" for ln, txt in zip(nums, src_lines)]
+            blocks.append("\n".join([header, *body_lines]))
+        return "\n\n".join(blocks)
+
+
+@dataclass(frozen=True, slots=True)
+class SpaceIndexStats:
+    """AST index watermark and counts for a single logical space."""
+
+    space_id: str
+    space_generation: int
+    indexed_space_generation: int
+    pending_dirty_files: int
+    file_count: int
+    symbol_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class StatusInput:
+    """Input DTO for ast.status."""
+
+    spaces: Annotated[tuple[str, ...], Option(short="s", summary="Filter specific space IDs")] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class StatusOutput(HumanRenderable):
+    """O(1) lock-free status snapshot output DTO for ast.status."""
+
+    ast_generation: int
+    config_hash: str
+    db_exists: bool
+    is_stale: bool
+    total_files: int
+    total_symbols: int
+    total_edges: int
+    spaces: tuple[SpaceIndexStats, ...]
+    available_grammars: tuple[str, ...]
+    missing_grammars: tuple[str, ...] = ()
+
+    def render_text(self) -> str:
+        lines: list[str] = [
+            f"AST Status: gen={self.ast_generation} db={'ready' if self.db_exists else 'missing'} "
+            f"stale={self.is_stale} files={self.total_files} symbols={self.total_symbols} edges={self.total_edges}",
+        ]
+        for sp in self.spaces:
+            lines.append(
+                f"  space {sp.space_id}: space_gen={sp.space_generation} indexed={sp.indexed_space_generation} "
+                f"dirty={sp.pending_dirty_files} files={sp.file_count} symbols={sp.symbol_count}"
+            )
+        lines.append(f"  grammars available ({len(self.available_grammars)}): {', '.join(self.available_grammars)}")
+        if self.missing_grammars:
+            lines.append(f"  grammars missing ({len(self.missing_grammars)}): {', '.join(self.missing_grammars)}")
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True, slots=True)
+class SyncInput:
+    """Input DTO for ast.sync."""
+
+    spaces: Annotated[tuple[str, ...], Option(short="s", summary="Specific space IDs to sync")] = ()
+    rebuild: Annotated[bool, Option(summary="Force clean full rebuild of all indexed tables")] = False
+
+
+@dataclass(frozen=True, slots=True)
+class SyncOutput(HumanRenderable):
+    """Output DTO for ast.sync."""
+
+    ast_generation: int
+    relink_mode: Literal["noop", "body_only", "contract_relink", "rebuild"]
+    parsed_files: int
+    deleted_files: int
+    rewritten_edge_files: int
+    total_symbols: int
+    total_edges: int
+    elapsed_ms: float
+
+    def render_text(self) -> str:
+        return (
+            f"AST Sync [{self.relink_mode}]: gen={self.ast_generation} parsed={self.parsed_files} "
+            f"deleted={self.deleted_files} edge_files={self.rewritten_edge_files} "
+            f"symbols={self.total_symbols} edges={self.total_edges} ({self.elapsed_ms:.1f}ms)"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CleanInput:
+    """Input DTO for ast.clean (GATED + COLD_ONLY)."""
+
+    spaces: Annotated[
+        tuple[str, ...],
+        Option(short="s", summary="Specific spaces to purge; empty purges entire AST DB"),
+    ] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CleanOutput(HumanRenderable):
+    """Output DTO for ast.clean."""
+
+    purged_spaces: tuple[str, ...]
+    db_removed: bool
+
+    def render_text(self) -> str:
+        sp = ", ".join(self.purged_spaces) if self.purged_spaces else "(all)"
+        return f"AST Clean: db_removed={self.db_removed} purged_spaces={sp}"
+
+
+@dataclass(frozen=True, slots=True)
+class ResolveInput:
+    """Batch deterministic symbol selector resolution input DTO."""
+
+    selectors: tuple[str, ...]
+    spaces: tuple[str, ...] = ()
+    sync: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedSelectorItem:
+    """Single selector disambiguation result."""
+
+    selector: str
+    status: ResolutionStatus
+    targets: tuple[SymbolNode, ...] = ()
+    ambiguous_candidates: tuple[SymbolNode, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ResolveOutput:
+    """Batch output DTO for ast.resolve."""
+
+    ast_generation: int
+    is_stale: bool
+    pending_dirty_files: int
+    results: tuple[ResolvedSelectorItem, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class QueryNodesInput:
+    """Input DTO for ast.query_nodes / CLI 'ast find'."""
+
+    query: Annotated[str, Arg(summary="Symbol name, FQN prefix, or substring pattern (empty matches all)")] = ""
+    files: Annotated[tuple[str, ...], Option(short="f", summary="Filter by exact relative file path(s)")] = ()
+    spaces: Annotated[tuple[str, ...], Option(short="s", summary="Filter by space IDs")] = ()
+    languages: Annotated[tuple[str, ...], Option(short="l", summary="Filter by language IDs")] = ()
+    kinds: Annotated[tuple[str, ...], Option(short="k", summary="Filter by symbol kinds")] = ()
+    visibility: Annotated[Optional[VisibilityFilter], Option(short="v", summary="Filter by visibility")] = None
+    orphans_only: Annotated[
+        bool,
+        Option(summary="Return only 0-external-incoming-edge code symbols"),
+    ] = False
+    include_exported_orphans: Annotated[
+        bool,
+        Option(summary="When --orphans-only is set, also include exported symbols"),
+    ] = False
+    min_lines: Annotated[
+        int,
+        Option(summary="Filter symbols whose physical line count >= N"),
+    ] = 0
+    include_markup: Annotated[
+        bool,
+        Option(summary="Include non-code markup domain symbols (is_code_domain=False)"),
+    ] = False
+    sync: Annotated[bool, Option(summary="Force full catch-up sync before querying")] = False
+    limit: Annotated[int, Option(summary="Maximum returned symbols (0 returns all matches)")] = 100
+    offset: Annotated[int, Option(summary="Pagination offset")] = 0
+
+
+def _symbol_visibility(node: SymbolNode) -> str:
+    if isinstance(node.detail, (CallableDetail, TypeDetail, ValueDetail)):
+        return node.detail.visibility
+    return "public"
+
+
+def _symbol_signature_or_fqn(node: SymbolNode) -> str:
+    if isinstance(node.detail, (CallableDetail, TypeDetail)) and node.detail.signature:
+        return node.detail.signature
+    return node.fqn
+
+
+@dataclass(frozen=True, slots=True)
+class QueryNodesOutput(HumanRenderable):
+    """Output DTO for ast.query_nodes / CLI 'ast find'."""
+
+    ast_generation: int
+    is_stale: bool
+    pending_dirty_files: int
+    total_matched: int
+    nodes: tuple[SymbolNode, ...]
+
+    def render_text(self) -> str:
+        lines: list[str] = []
+        if self.is_stale:
+            lines.append(
+                f"[STALE SNAPSHOT: gen={self.ast_generation}, {self.pending_dirty_files} dirty files pending; pass --sync to catch up]"
+            )
+        plural = "symbol" if self.total_matched == 1 else "symbols"
+        lines.append(f"Matched {self.total_matched} {plural} (gen={self.ast_generation}):")
+        grouped: dict[str, list[SymbolNode]] = {}
+        for node in self.nodes:
+            grouped.setdefault(node.file_path, []).append(node)
+        for fpath in sorted(grouped.keys()):
+            lines.append(f"  {fpath}")
+            for node in sorted(grouped[fpath], key=lambda n: (n.span.start_line, n.span.start_byte)):
+                vis = _symbol_visibility(node)
+                label = _symbol_signature_or_fqn(node)
+                lc = f" ({node.span.line_count} lines)" if node.span.line_count > 1 else ""
+                doc_part = f" — {node.doc_summary}" if node.doc_summary else ""
+                lines.append(
+                    f"    L{node.span.start_line}-L{node.span.end_line}{lc}: {node.kind} {label} ({vis}){doc_part}"
+                )
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True, slots=True)
+class TraverseEdgesInput:
+    """Input DTO for ast.traverse_edges unified directed graph traversal primitive."""
+
+    seeds: Annotated[tuple[str, ...], Arg(summary="One or more seed symbol selectors")]
+    direction: Annotated[
+        TraverseDirection,
+        Option(short="d", summary="Traversal direction: in | out | both"),
+    ] = TraverseDirection.IN
+    edge_kinds: Annotated[
+        tuple[EdgeKind, ...],
+        Option(short="k", summary="Edge kinds to traverse"),
+    ] = (EdgeKind.CALLS, EdgeKind.INHERITS, EdgeKind.IMPLEMENTS)
+    depth: Annotated[int, Option(summary="Maximum BFS hop depth")] = 1
+    spaces: Annotated[tuple[str, ...], Option(short="s", summary="Restrict reached symbols to spaces")] = ()
+    expand_overrides: Annotated[
+        bool,
+        Option(summary="Expand abstract/interface methods to concrete implementations"),
+    ] = True
+    status_filter: Annotated[
+        Optional[ResolutionStatus],
+        Option(summary="Optional edge status filter (e.g. 'unresolved' to audit broken calls)"),
+    ] = None
+    sync: Annotated[bool, Option(summary="Force full catch-up sync before traversal")] = False
+    limit: Annotated[int, Option(summary="Maximum reached nodes")] = 200
+
+
+@dataclass(frozen=True, slots=True)
+class ReachedNodeLayer:
+    """Single BFS hop depth layer of reached symbols."""
+
+    depth: int
+    nodes: tuple[SymbolNode, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TraverseEdgesOutput(HumanRenderable, ExitCodeProvider):
+    """Shared output DTO for ast.traverse_edges and the 5 semantic CLI topology subcommands."""
+
+    ast_generation: int
+    is_stale: bool
+    pending_dirty_files: int
+    resolution_status: ResolutionStatus
+    seed_nodes: tuple[SymbolNode, ...]
+    ambiguous_candidates: tuple[SymbolNode, ...] = ()
+    layers: tuple[ReachedNodeLayer, ...] = ()
+    edges: tuple[RelationEdge, ...] = ()
+    polymorphic_implementations: Mapping[str, tuple[SymbolNode, ...]] = field(default_factory=dict)
+    truncated: bool = False
+
+    def exit_code(self) -> int:
+        if self.resolution_status in (ResolutionStatus.NOT_FOUND, ResolutionStatus.AMBIGUOUS):
+            return 1
+        return 0
+
+    def render_text(self) -> str:
+        lines: list[str] = []
+        if self.is_stale:
+            lines.append(
+                f"[STALE SNAPSHOT: gen={self.ast_generation}, {self.pending_dirty_files} dirty files pending; pass --sync to catch up]"
+            )
+        if self.resolution_status == ResolutionStatus.AMBIGUOUS:
+            lines.append(
+                f"[AMBIGUOUS] Matched {len(self.ambiguous_candidates)} unrelated symbols across types/files (exit_code=1):"
+            )
+            for cand in self.ambiguous_candidates:
+                vis = _symbol_visibility(cand)
+                lines.append(
+                    f"  - {cand.id} [L{cand.span.start_line}-L{cand.span.end_line}] ({cand.kind}, {vis})"
+                )
+            lines.append("Hint: Re-run with an explicit scope or file prefix, e.g. '<file>::<fqn>'.")
+            return "\n".join(lines)
+        if self.resolution_status == ResolutionStatus.NOT_FOUND:
+            lines.append(f"[NOT_FOUND] No matching symbol found (gen={self.ast_generation}, exit_code=1).")
+            return "\n".join(lines)
+        if not self.layers and self.edges and all(e.status == ResolutionStatus.UNRESOLVED for e in self.edges):
+            lines.append(f"Unresolved incoming/outgoing edges check (gen={self.ast_generation}):")
+            for edge in self.edges:
+                snip = f" `{edge.snippet}`" if edge.snippet else ""
+                lines.append(f"  [{edge.status.value}] {edge.source_id} [L{edge.span.start_line}]")
+                lines.append(f"    {edge.kind.value}{snip} -> target_expr={edge.target_expr!r} (status={edge.status.value})")
+            return "\n".join(lines)
+        for seed in self.seed_nodes:
+            lines.append(f"Seed: {seed.id} [L{seed.span.start_line}-L{seed.span.end_line}] (gen={self.ast_generation})")
+        edges_by_node: dict[str, list[RelationEdge]] = {}
+        for edge in self.edges:
+            edges_by_node.setdefault(edge.source_id, []).append(edge)
+            for tid in edge.resolved_target_ids:
+                edges_by_node.setdefault(tid, []).append(edge)
+        for layer in self.layers:
+            grouped: dict[str, list[SymbolNode]] = {}
+            for node in layer.nodes:
+                grouped.setdefault(node.file_path, []).append(node)
+            for fpath in sorted(grouped.keys()):
+                lines.append(f"  [depth={layer.depth}] {fpath}")
+                for node in sorted(grouped[fpath], key=lambda n: (n.span.start_line, n.span.start_byte)):
+                    label = _symbol_signature_or_fqn(node)
+                    rel_list = edges_by_node.get(node.id, ())
+                    edge_note = ""
+                    if rel_list:
+                        first_e = rel_list[0]
+                        src_name = first_e.source_file.rsplit("/", 1)[-1]
+                        snip = f" `{first_e.snippet}`" if first_e.snippet else ""
+                        edge_note = f" [{first_e.kind.value} @ {src_name}:L{first_e.span.start_line}{snip}]"
+                    lines.append(f"    L{node.span.start_line}: {label}{edge_note}")
+                    impls = self.polymorphic_implementations.get(node.id, ())
+                    if impls:
+                        lines.append(f"      [Implementations: {len(impls)}]")
+                        for impl in impls:
+                            lines.append(f"        - {impl.id} [L{impl.span.start_line}-L{impl.span.end_line}]")
+        if self.truncated:
+            lines.append("  [TRUNCATED: traversal limit reached]")
+        return "\n".join(lines)
+
+
+AST_PARSE_FILES_REF: Final[TaskRef[ParseFilesInput, ParseFilesOutput]] = TaskRef(
+    "ast.parse_files", ParseFilesInput, ParseFilesOutput
+)
+AST_QUERY_REGIONS_REF: Final[TaskRef[QueryRegionsInput, QueryRegionsOutput]] = TaskRef(
+    "ast.query_regions", QueryRegionsInput, QueryRegionsOutput
+)
+AST_OUTLINE_REF: Final[TaskRef[OutlineInput, OutlineOutput]] = TaskRef(
+    "ast.outline", OutlineInput, OutlineOutput
+)
+AST_SLICE_PARTS_REF: Final[TaskRef[SlicePartsInput, SlicePartsOutput]] = TaskRef(
+    "ast.slice_parts", SlicePartsInput, SlicePartsOutput
+)
+AST_STATUS_REF: Final[TaskRef[StatusInput, StatusOutput]] = TaskRef(
+    "ast.status", StatusInput, StatusOutput
+)
+AST_SYNC_REF: Final[TaskRef[SyncInput, SyncOutput]] = TaskRef(
+    "ast.sync", SyncInput, SyncOutput
+)
+AST_CLEAN_REF: Final[TaskRef[CleanInput, CleanOutput]] = TaskRef(
+    "ast.clean", CleanInput, CleanOutput
+)
+AST_RESOLVE_REF: Final[TaskRef[ResolveInput, ResolveOutput]] = TaskRef(
+    "ast.resolve", ResolveInput, ResolveOutput
+)
+AST_QUERY_NODES_REF: Final[TaskRef[QueryNodesInput, QueryNodesOutput]] = TaskRef(
+    "ast.query_nodes", QueryNodesInput, QueryNodesOutput
+)
+AST_TRAVERSE_EDGES_REF: Final[TaskRef[TraverseEdgesInput, TraverseEdgesOutput]] = TaskRef(
+    "ast.traverse_edges", TraverseEdgesInput, TraverseEdgesOutput
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AstIndexUpdatedPayload:
+    """AST generation advancement payload emitted only when ast_generation advances or after clean."""
+
+    action: Literal["synced", "rebuilt", "cleaned"]
+    ast_generation: int
+    space_generations: Mapping[str, int]
+    updated_files: tuple[str, ...] = ()
+    deleted_files: tuple[str, ...] = ()
+
+
+AST_INDEX_UPDATED_EVENT: Final[EventMetadata[AstIndexUpdatedPayload]] = define_event(
+    "ast.index_updated",
+    AstIndexUpdatedPayload,
+    ordered=False,
+    description="Emitted after L1 SQLite WAL symbol and relation graph commits a new ast_generation.",
+)

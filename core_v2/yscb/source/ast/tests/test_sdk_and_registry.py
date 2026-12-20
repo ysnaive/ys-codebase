@@ -1,0 +1,177 @@
+"""Logical unit tests for `yscb.ast.sdk`, Span convergence, parse_selector, and GrammarRegistry."""
+
+from __future__ import annotations
+
+import ast as stdlib_ast
+
+from core.surface.sdk import SemanticUri
+from dev.testing import LogicalTestFixture, WorkspaceTestFixture, assert_outcome_ok
+
+from ast_engine.grammar_registry import GrammarRegistry, normalize_space_id, parse_tree_bytes, run_query_matches
+from ast_engine.models import (
+    AstContributesSpec,
+    CallableDetail,
+    FileSymbolGraph,
+    InlineGrammarSpec,
+    LanguageSpec,
+    SectionDetail,
+    Span,
+    SymbolNode,
+    TypeDetail,
+    ValueDetail,
+    make_span_from_points,
+    parse_selector,
+)
+import yscb.ast.sdk as ast_sdk
+
+
+class TestSdkIdentityAndSpan(LogicalTestFixture):
+    """Verify stdlib ast non-shadowing, SDK type identity parity, Span convergence, and DataclassCodec."""
+
+    def test_stdlib_ast_not_shadowed_and_sdk_identity_matches(self) -> None:
+        tree = stdlib_ast.parse("x = 1 + 2\n")
+        self.assertIsInstance(tree, stdlib_ast.Module)
+        self.assertIs(SymbolNode, ast_sdk.SymbolNode)
+        self.assertIs(Span, ast_sdk.Span)
+        self.assertIs(LanguageSpec, ast_sdk.LanguageSpec)
+
+    def test_span_trailing_newline_convergence_and_ops(self) -> None:
+        src = b"def foo():\n    return 1\n"
+        sp = make_span_from_points(src, 0, len(src), (0, 0), (2, 0))
+        self.assertEqual(sp.start_line, 1)
+        self.assertEqual(sp.end_line, 2)
+        self.assertEqual(sp.line_count, 2)
+        self.assertEqual(sp.slice_text(src), "def foo():\n    return 1\n")
+        inner = make_span_from_points(src, 4, 7, (0, 4), (0, 7))
+        self.assertTrue(sp.contains(inner))
+        self.assertEqual(sp.union(inner), sp)
+
+    def test_symbol_detail_union_discriminators_and_immutability(self) -> None:
+        sp = Span(0, 10, 1, 0, 1, 10)
+        nodes = (
+            SymbolNode("a.py::f", "f", (), "f", "function", "python", sp, detail=CallableDetail(arg_count=2)),
+            SymbolNode("a.py::C", "C", (), "C", "class", "python", sp, detail=TypeDetail(bases=("Base",))),
+            SymbolNode("a.py::v", "v", (), "v", "field", "python", sp, detail=ValueDetail(type_expr="int")),
+            SymbolNode("a.md::H", "H", (), "H", "section", "markdown", sp, detail=SectionDetail(level=2)),
+        )
+        graph = FileSymbolGraph("a.py", "python", "h1", "h2", "h3", root_nodes=nodes)
+        self.assertEqual(len(graph.root_nodes), 4)
+        self.assertIsInstance(graph.root_nodes[0].detail, CallableDetail)
+        self.assertEqual(graph.root_nodes[0].detail.detail_kind, "callable")
+        self.assertIsInstance(graph.root_nodes[1].detail, TypeDetail)
+        self.assertEqual(graph.root_nodes[1].detail.detail_kind, "type")
+        self.assertIsInstance(graph.root_nodes[2].detail, ValueDetail)
+        self.assertEqual(graph.root_nodes[2].detail.detail_kind, "value")
+        self.assertIsInstance(graph.root_nodes[3].detail, SectionDetail)
+        self.assertEqual(graph.root_nodes[3].detail.detail_kind, "section")
+        self.assertEqual(graph.root_nodes[0].file_path, "a.py")
+
+
+class TestParseSelector(LogicalTestFixture):
+    """Verify deterministic selector splitting across C++ '::', file prefixes, params, and ordinals."""
+
+    def test_selector_matrix_cases(self) -> None:
+        s1 = parse_selector("Outer::Inner::Step")
+        self.assertIsNone(s1.file_prefix)
+        self.assertEqual(s1.qualified_name, "Outer::Inner::Step")
+
+        s2 = parse_selector("src/engine.cpp::Outer::Inner::Step")
+        self.assertEqual(s2.file_prefix, "src/engine.cpp")
+        self.assertEqual(s2.qualified_name, "Outer::Inner::Step")
+
+        s3 = parse_selector("method Window.cs::UITK.Window.Open()")
+        self.assertEqual(s3.kind_filter, "method")
+        self.assertEqual(s3.file_prefix, "Window.cs")
+        self.assertEqual(s3.qualified_name, "UITK.Window.Open")
+        self.assertEqual(s3.param_types, ())
+
+        s4 = parse_selector("UITK.Window.Open(string, int)")
+        self.assertEqual(s4.param_types, ("string", "int"))
+
+        s5 = parse_selector("docs/spec.md::Case.Input#2")
+        self.assertEqual(s5.file_prefix, "docs/spec.md")
+        self.assertEqual(s5.qualified_name, "Case.Input")
+        self.assertEqual(s5.ordinal, 2)
+
+    def test_selector_rejects_empty_or_missing_name(self) -> None:
+        with self.assertRaises(ValueError):
+            parse_selector("   ")
+        with self.assertRaises(ValueError):
+            parse_selector("src/a.py::")
+
+
+class TestGrammarRegistry(LogicalTestFixture):
+    """Verify lang_id vs extension indexing, inline-only dialects, SpaceId normalization, and QueryCursor."""
+
+    def test_extension_vs_inline_only_dialect_and_space_norm(self) -> None:
+        self.assertEqual(normalize_space_id("source"), "/source")
+        self.assertEqual(normalize_space_id("/source"), "/source")
+        self.assertEqual(normalize_space_id("mod/docs"), "mod/docs")
+        with self.assertRaises(ValueError):
+            normalize_space_id("   ")
+
+        spec = AstContributesSpec(
+            spaces=("/source",),
+            languages={
+                "python": LanguageSpec(
+                    name="Python",
+                    extensions=(".py",),
+                    grammar="tree_sitter_python",
+                    barrel_filenames=("__init__.py",),
+                ),
+                "typescript": LanguageSpec(
+                    name="TypeScript",
+                    extensions=(".ts", ".tsx"),
+                    grammar="tree_sitter_typescript:language_typescript",
+                    grammar_by_extension={".tsx": "tree_sitter_typescript:language_tsx"},
+                ),
+                "aw-markdown": LanguageSpec(
+                    name="AW Markdown",
+                    extensions=(),
+                    is_code_domain=False,
+                    grammar="tree_sitter_markdown",
+                    inline=InlineGrammarSpec(
+                        grammar="tree_sitter_markdown:inline_language",
+                        region_query_files=(SemanticUri.parse("module://ast/assets/queries/m.scm"),),
+                    ),
+                ),
+            },
+        )
+        reg = GrammarRegistry.from_contributes(spec)
+        self.assertEqual(reg.indexed_extensions(), frozenset({".py", ".ts", ".tsx"}))
+        self.assertIsNotNone(reg.get_language_by_id("aw-markdown"))
+        self.assertIsNone(reg.match_extension("doc.md"))
+        ts_reg = reg.match_extension("app/view.tsx")
+        self.assertIsNotNone(ts_reg)
+        if ts_reg is not None:
+            self.assertEqual(ts_reg.grammar_ref_for_extension(".ts"), "tree_sitter_typescript:language_typescript")
+            self.assertEqual(ts_reg.grammar_ref_for_extension(".tsx"), "tree_sitter_typescript:language_tsx")
+
+    def test_lazy_grammar_load_and_query_cursor_execution(self) -> None:
+        spec = AstContributesSpec(
+            languages={
+                "python": LanguageSpec(name="Python", extensions=(".py",), grammar="tree_sitter_python"),
+                "missing_demo": LanguageSpec(name="Missing", extensions=(".zzz",), grammar="nonexistent_ts_pkg_xyz"),
+            }
+        )
+        reg = GrammarRegistry.from_contributes(spec)
+        avail, missing = reg.probe_grammars()
+        self.assertIn("python", avail)
+        self.assertIn("missing_demo", missing)
+        py_lang = reg.load_ts_language("tree_sitter_python")
+        tree = parse_tree_bytes(py_lang, b"def hello():\n    return 42\n")
+        _q, matches = run_query_matches(py_lang, "(function_definition name: (identifier) @name)", tree.root_node)
+        self.assertEqual(len(matches), 1)
+        self.assertIn("name", matches[0][1])
+
+
+class TestAstStatusWorkspace(WorkspaceTestFixture):
+    """Verify Tier 1 shadow .venv execution of ast.status inside an isolated WorkspaceTestFixture."""
+
+    def test_ast_status_runs_in_tier1_sandbox(self) -> None:
+        with self.client() as cli:
+            out = assert_outcome_ok(self, cli.call(ast_sdk.AST_STATUS_REF, ast_sdk.StatusInput()))
+            self.assertEqual(out.ast_generation, 0)
+            self.assertFalse(out.db_exists)
+            self.assertTrue(out.is_stale)
+            self.assertEqual(len(out.config_hash), 16)

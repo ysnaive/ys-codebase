@@ -7,20 +7,53 @@ Worker 複製複本，以及依測試結果執行通過即刪、失敗滾動保�
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 from pathlib import PurePosixPath
+import platform
+import re
+import sys
 from typing import Final, Mapping, Optional, Sequence
 import zipfile
 
-from core.surface.sdk import ErrorCode, HostPath, TaskContext, YscbError
+from core.surface.sdk import Empty, ErrorCode, HostPath, TaskContext, TaskRef, YscbError
 from core.surface.sdk.advanced import JsonValue
 
 SANDBOX_BASE_URI: Final[str] = "cache://dev/sandboxes"
 _COPY_SKIP_SEGMENTS: Final[frozenset[str]] = frozenset({"__pycache__", ".git", ".pytest_cache"})
 _COPY_SKIP_SUFFIXES: Final[tuple[str, ...]] = (".pyc", ".pyo")
+_PEP503_SEP_RE: Final[re.Pattern[str]] = re.compile(r"[-_.]+")
+_PEP440_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"^(===|~=|==|!=|<=|>=|<|>)\s+")
+_ENV_GROUP_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")
+_IS_WIN: Final[bool] = sys.platform == "win32"
+
+
+@dataclass(frozen=True, slots=True)
+class _CoreEnvListReply:
+    """`core.env.list` 回傳之精簡契約投影。"""
+
+    summary: str = ""
+    data: Mapping[str, JsonValue] = field(default_factory=dict)
+    code: int = 0
+
+
+_CORE_ENV_LIST_REF: Final[TaskRef[Empty, _CoreEnvListReply]] = TaskRef(
+    "core.env.list", Empty, _CoreEnvListReply
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Tier1VenvMirrorSpec:
+    """宿主已就緒 Tier 1 虛擬環境之唯讀映射規格（供測試沙盒建立輕量影子 venv）。"""
+
+    env_dirname: str
+    metadata: Mapping[str, JsonValue]
+    host_site_packages_phys: HostPath
+    host_python_phys: HostPath
+    is_target_group: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +69,8 @@ class TemplateProvisionResult:
     archive_uri: str
     archive_host_path: HostPath
     launcher_host_path: Optional[HostPath]
+    tier1_python_host_path: Optional[HostPath] = None
+    tier1_venv_specs: tuple[Tier1VenvMirrorSpec, ...] = ()
 
 
 def _should_skip_copy_rel(rel_posix: str) -> bool:
@@ -51,8 +86,9 @@ def copy_vfs_tree(
     dst_dir_uri: str,
     *,
     skip_top_dirs: frozenset[str] = frozenset(),
+    skip_rel_prefixes: tuple[str, ...] = (),
 ) -> int:
-    """透過純 `ScopedVfs` 遞迴複製目錄樹（略過 `__pycache__`/`.pyc`/`.git` 與選填 `skip_top_dirs`），回傳複製檔數。"""
+    """透過純 `ScopedVfs` 遞迴複製目錄樹（略過 `__pycache__`/`.pyc`/`.git` 與選填過濾條件），回傳複製檔數。"""
     src_bound = ctx.vfs.bind_uri(src_dir_uri)
     src_prefix = f"{src_bound.rel_path}/" if src_bound.rel_path else ""
     ctx.vfs.mkdir(dst_dir_uri, parents=True)
@@ -69,6 +105,8 @@ def copy_vfs_tree(
         if not rel_sub or _should_skip_copy_rel(rel_sub):
             continue
         if skip_top_dirs and rel_sub.split("/", 1)[0] in skip_top_dirs:
+            continue
+        if skip_rel_prefixes and any(rel_sub == p or rel_sub.startswith(f"{p}/") for p in skip_rel_prefixes):
             continue
         st = ctx.vfs.stat(entry_uri)
         if not st.exists:
@@ -143,10 +181,11 @@ def _collect_dependency_closure(
     ctx: TaskContext,
     target_mod: str,
     target_manifest: Mapping[str, object],
-) -> tuple[dict[str, str], list[str]]:
+) -> tuple[dict[str, str], list[str], list[Mapping[str, object]]]:
     """自宿主 `module://` 計算受測模組之最小依賴閉包（`core` + 遞迴 `dependencies` + 已裝 `optional`）。"""
     versions: dict[str, str] = {}
     to_copy: list[str] = []
+    dep_manifests: list[Mapping[str, object]] = []
     visited: set[str] = {target_mod}
     queue: list[tuple[str, bool]] = []
 
@@ -183,12 +222,181 @@ def _collect_dependency_closure(
         versions[dep_id] = dep_ver
         to_copy.append(dep_id)
         if isinstance(dep_mf, dict):
+            dep_manifests.append(dep_mf)
             sub_deps = dep_mf.get("dependencies")
             if isinstance(sub_deps, Mapping):
                 for sub_k in sorted(str(k) for k in sub_deps.keys()):
                     if sub_k not in visited:
                         queue.append((sub_k, True))
-    return (versions, to_copy)
+    return (versions, to_copy, dep_manifests)
+
+
+def _norm_pep503(raw: str) -> str:
+    return _PEP503_SEP_RE.sub("-", raw.strip()).lower()
+
+
+def _parse_pip_key(raw_key: str) -> tuple[str, frozenset[str]]:
+    cleaned = raw_key.strip()
+    if "[" not in cleaned and "]" not in cleaned:
+        return (_norm_pep503(cleaned), frozenset())
+    base_part, extras_part = cleaned[:-1].split("[", 1)
+    extras = frozenset(_norm_pep503(e) for e in extras_part.split(",") if e.strip())
+    return (_norm_pep503(base_part), extras)
+
+
+def _parse_pip_clauses(raw_ver: str) -> tuple[str, ...]:
+    trimmed = raw_ver.strip()
+    if not trimmed or trimmed == "*":
+        return ()
+    out: set[str] = set()
+    for seg in trimmed.split(","):
+        compact = _PEP440_SPACE_RE.sub(r"\1", seg.strip())
+        if compact and compact not in ("*", "==*"):
+            out.add(compact)
+    return tuple(sorted(out))
+
+
+def compute_tier1_env_identities(
+    manifests: Sequence[Mapping[str, object]],
+) -> dict[str, tuple[str, str, list[str], tuple[str, ...]]]:
+    """依模組清單集合計算各 Tier 1 群組之 `(env_dirname, digest16, canonical_specs, member_ids)`。"""
+    py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
+    machine_lower = platform.machine().lower()
+    members_by_group: dict[str, list[str]] = {}
+    clauses_by_group: dict[str, dict[str, set[str]]] = {}
+    extras_by_group: dict[str, dict[str, set[str]]] = {}
+    for mf in manifests:
+        raw_pip = mf.get("pip_dependencies")
+        if not isinstance(raw_pip, Mapping) or not raw_pip:
+            continue
+        mod_id = str(mf.get("id", "")).strip()
+        if not mod_id:
+            continue
+        raw_grp = mf.get("venv_group")
+        grp = raw_grp.strip() if isinstance(raw_grp, str) and raw_grp.strip() else f"mod_{mod_id}"
+        if _ENV_GROUP_RE.fullmatch(grp) is None:
+            continue
+        members_by_group.setdefault(grp, []).append(mod_id)
+        g_cls = clauses_by_group.setdefault(grp, {})
+        g_ext = extras_by_group.setdefault(grp, {})
+        for raw_pkg, raw_ver in raw_pip.items():
+            if not isinstance(raw_pkg, str) or not isinstance(raw_ver, str):
+                continue
+            base_pkg, pkg_extras = _parse_pip_key(raw_pkg)
+            g_cls.setdefault(base_pkg, set()).update(_parse_pip_clauses(raw_ver))
+            g_ext.setdefault(base_pkg, set()).update(pkg_extras)
+    result: dict[str, tuple[str, str, list[str], tuple[str, ...]]] = {}
+    for grp, mids in sorted(members_by_group.items()):
+        g_cls = clauses_by_group[grp]
+        g_ext = extras_by_group[grp]
+        specs = [
+            f"{b}{('[' + ','.join(sorted(g_ext[b])) + ']') if g_ext.get(b) else ''}{','.join(sorted(g_cls[b]))}"
+            for b in sorted(g_cls)
+        ]
+        payload = {"canonical_pip_specs": specs, "machine": machine_lower, "platform": sys.platform, "py_tag": py_tag}
+        raw_json = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        digest16 = hashlib.sha256(raw_json.encode("utf-8")).hexdigest()[:16]
+        result[grp] = (f"{grp}_{py_tag}_{digest16}", digest16, specs, tuple(sorted(mids)))
+    return result
+
+
+def discover_tier1_venv_specs(
+    ctx: TaskContext,
+    target_mod: str,
+    closure_manifests: Sequence[Mapping[str, object]],
+) -> tuple[Tier1VenvMirrorSpec, ...]:
+    """透過授權內核任務 `core.env.list` 查找與閉包相符且已就緒之 Tier 1 虛擬環境規格。"""
+    identities = compute_tier1_env_identities(closure_manifests)
+    if not identities:
+        return ()
+    outcome = ctx.call(_CORE_ENV_LIST_REF, Empty())
+    if not outcome.ok or outcome.value is None:
+        return ()
+    raw_envs = outcome.value.data.get("environments")
+    if not isinstance(raw_envs, (list, tuple)):
+        return ()
+    by_dirname: dict[str, Mapping[str, JsonValue]] = {}
+    for item in raw_envs:
+        if not isinstance(item, Mapping):
+            continue
+        env_dir_raw = item.get("env_dir")
+        if not isinstance(env_dir_raw, str) or not env_dir_raw:
+            continue
+        dirname_key = PurePosixPath(env_dir_raw.replace("\\", "/")).name
+        by_dirname[dirname_key] = item
+
+    py_exe_rel = "Scripts/python.exe" if _IS_WIN else "bin/python"
+    found: list[Tier1VenvMirrorSpec] = []
+    for _grp, (dirname, digest16, _specs, mids) in identities.items():
+        env_rec = by_dirname.get(dirname)
+        if env_rec is None:
+            continue
+        meta_raw = env_rec.get("metadata")
+        if not isinstance(meta_raw, Mapping):
+            continue
+        if meta_raw.get("complete") is not True or meta_raw.get("env_hash") != digest16:
+            continue
+        env_dir_str = env_rec.get("env_dir")
+        sp_dirs_raw = env_rec.get("site_packages_dirs")
+        if not isinstance(env_dir_str, str) or not isinstance(sp_dirs_raw, (list, tuple)) or not sp_dirs_raw:
+            continue
+        first_sp = sp_dirs_raw[0]
+        if not isinstance(first_sp, str) or not first_sp:
+            continue
+        try:
+            py_hp = HostPath(f"{env_dir_str}/{py_exe_rel}")
+            sp_hp = HostPath(first_sp)
+        except ValueError:
+            continue
+        found.append(
+            Tier1VenvMirrorSpec(
+                env_dirname=dirname,
+                metadata=meta_raw,
+                host_site_packages_phys=sp_hp,
+                host_python_phys=py_hp,
+                is_target_group=(target_mod in mids),
+            )
+        )
+    return tuple(found)
+
+
+def materialize_shadow_venvs(
+    ctx: TaskContext,
+    yscb_dir_uri: str,
+    specs: Sequence[Tier1VenvMirrorSpec],
+) -> None:
+    """於沙盒 `.venv/` 建立無符號連結輕量影子 venv（`venv --without-pip --copies` + `.pth` 指向宿主 `site-packages`）。"""
+    if not specs:
+        return
+    venv_root_uri = f"{yscb_dir_uri}/.venv"
+    ctx.vfs.mkdir(venv_root_uri, parents=True)
+    venv_root_hp = ctx.vfs.try_get_physical_path(venv_root_uri)
+    if venv_root_hp is None:
+        return
+    site_rel = "Lib/site-packages" if _IS_WIN else f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+    for spec in specs:
+        dst_env_uri = f"{venv_root_uri}/{spec.env_dirname}"
+        dst_env_arg = f"{venv_root_hp}/{spec.env_dirname}"
+        create_script = (
+            "import os, sys, venv; "
+            "dst = sys.argv[1]; "
+            "venv.create(dst, symlinks=False, with_pip=False); "
+            "l64 = os.path.join(dst, 'lib64'); "
+            "os.unlink(l64) if os.path.islink(l64) else None"
+        )
+        proc = ctx.run_process(
+            (sys.executable, "-c", create_script, dst_env_arg),
+            cwd=yscb_dir_uri,
+            timeout_sec=60.0,
+        )
+        if proc.timed_out or proc.returncode != 0:
+            raise YscbError(
+                ErrorCode.BUSINESS_FAILURE,
+                f"Failed to materialize shadow Tier 1 venv '{spec.env_dirname}' (rc={proc.returncode}): "
+                f"{(proc.stderr.strip() or proc.stdout.strip())[:300]}",
+            )
+        ctx.vfs.write_json(f"{dst_env_uri}/.yscb_env_meta.json", dict(spec.metadata))
+        ctx.vfs.write_text(f"{dst_env_uri}/{site_rel}/_yscb_host_venv.pth", f"{spec.host_site_packages_phys}\n")
 
 
 def find_latest_build_archive(ctx: TaskContext, mod_id: str) -> str:
@@ -227,7 +435,14 @@ def provision_module_template(
     zip_bytes = ctx.vfs.read_bytes(archive_uri)
     target_manifest = _read_manifest_dict_from_zip(zip_bytes)
     target_version = str(target_manifest.get("version", "0.0.0.0"))
-    dep_versions, dep_ids = _collect_dependency_closure(ctx, mod_id, target_manifest)
+    dep_versions, dep_ids, dep_manifests = _collect_dependency_closure(ctx, mod_id, target_manifest)
+    closure_manifests: list[Mapping[str, object]] = [target_manifest, *dep_manifests]
+    tier1_specs = discover_tier1_venv_specs(ctx, mod_id, closure_manifests)
+    tier1_py: Optional[HostPath] = None
+    for sp in tier1_specs:
+        if sp.is_target_group:
+            tier1_py = sp.host_python_phys
+            break
 
     run_root_uri = f"{SANDBOX_BASE_URI}/{run_id}"
     tpl_uri = f"{run_root_uri}/_template_{mod_id}"
@@ -276,6 +491,8 @@ def provision_module_template(
     }
     ctx.vfs.write_json(f"{host_uri}/yscb.config.json", host_cfg)
     ctx.vfs.write_json(f"{yscb_uri}/config/core/config.project.json", {"project_root": "../project"})
+    if tier1_specs:
+        materialize_shadow_venvs(ctx, yscb_uri, tier1_specs)
 
     tpl_hp = ctx.vfs.try_get_physical_path(tpl_uri)
     mods_hp = ctx.vfs.try_get_physical_path(mods_uri)
@@ -295,12 +512,23 @@ def provision_module_template(
         archive_uri=archive_uri,
         archive_host_path=arch_hp,
         launcher_host_path=launcher_hp,
+        tier1_python_host_path=tier1_py,
+        tier1_venv_specs=tier1_specs,
     )
 
 
-def clone_template_for_worker(ctx: TaskContext, template_uri: str, worker_uri: str) -> HostPath:
+def clone_template_for_worker(
+    ctx: TaskContext,
+    template_uri: str,
+    worker_uri: str,
+    *,
+    tier1_venv_specs: Sequence[Tier1VenvMirrorSpec] = (),
+) -> HostPath:
     """從單模組模板複製獨立 Worker 工作台沙盒，回傳實體 `HostPath`。"""
-    copy_vfs_tree(ctx, template_uri, worker_uri)
+    skip_prefixes = ("host/.yscb/.venv",) if tier1_venv_specs else ()
+    copy_vfs_tree(ctx, template_uri, worker_uri, skip_rel_prefixes=skip_prefixes)
+    if tier1_venv_specs:
+        materialize_shadow_venvs(ctx, f"{worker_uri}/host/.yscb", tier1_venv_specs)
     worker_hp = ctx.vfs.try_get_physical_path(worker_uri)
     if worker_hp is None:
         raise YscbError(ErrorCode.ACCESS_DENIED, f"Cannot resolve physical path for worker sandbox '{worker_uri}'.")

@@ -1,0 +1,33 @@
+{
+  "schema_version": 2,
+  "id": "ast",
+  "version": "2.0.0.0",
+  "description": "YS-Codebase 2.0 zero-privilege polyglot syntax tree, L0 region extraction, and deterministic SQLite WAL symbol graph engine",
+  "entry": "module_entry.py",
+  "venv_group": "ast",
+  "dependencies": {
+    "core": ">=2.0.0.0"
+  },
+  "optional": {},
+  "pip_dependencies": {
+    "tree-sitter": ">=0.23.0",
+    "tree-sitter-python": ">=0.23.0",
+    "tree-sitter-c-sharp": ">=0.23.0",
+    "tree-sitter-cpp": ">=0.23.0",
+    "tree-sitter-c": ">=0.23.0",
+    "tree-sitter-javascript": ">=0.23.0",
+    "tree-sitter-typescript": ">=0.23.0",
+    "tree-sitter-markdown": ">=0.3.0"
+  },
+  "eager_warmup": false,
+  "onboarding": [
+    "yscb ast outline <file>",
+    "yscb ast slice <file>::<symbol> -p skeleton",
+    "yscb ast status"
+  ],
+  "release": {
+    "type": "major",
+    "urgency": "recommended",
+    "summary": "Initial Core 2.0 ast engine with L0 dual primitives and SQLite WAL symbol graph"
+  }
+}

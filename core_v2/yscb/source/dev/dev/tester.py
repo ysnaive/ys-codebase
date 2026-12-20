@@ -161,9 +161,17 @@ def _build_worker_env(ctx_file_hp: Optional[HostPath], *, network_enabled: bool)
     return env
 
 
-def _build_worker_argv(worker_hp: HostPath, mode_flag: str, cfg_hp: HostPath, out_hp: HostPath) -> tuple[str, ...]:
+def _build_worker_argv(
+    worker_hp: HostPath,
+    mode_flag: str,
+    cfg_hp: HostPath,
+    out_hp: HostPath,
+    *,
+    python_exe: Optional[HostPath] = None,
+) -> tuple[str, ...]:
+    exe_str = str(python_exe) if python_exe is not None else sys.executable
     return (
-        sys.executable,
+        exe_str,
         "-X",
         "utf8",
         "-B",
@@ -223,8 +231,9 @@ def _execute_prepared_unit(
     *,
     timeout_sec: float,
     network_enabled: bool,
+    python_exe: Optional[HostPath] = None,
 ) -> _UnitExecOutcome:
-    argv = _build_worker_argv(worker_hp, "--run-unit", unit.unit_cfg_hp, unit.unit_out_hp)
+    argv = _build_worker_argv(worker_hp, "--run-unit", unit.unit_cfg_hp, unit.unit_out_hp, python_exe=python_exe)
     env = _build_worker_env(unit.worker_ctx_hp, network_enabled=network_enabled)
     proc = ctx.run_process(argv, cwd=unit.cwd_uri, env=env, timeout_sec=timeout_sec)
 
@@ -377,7 +386,12 @@ def _prepare_execution_units(
         cwd_uri = temp_root_uri
         if needs_ws:
             worker_sb_uri = f"{tpl.run_root_uri}/w{idx}_{tpl.module_id}"
-            ws_hp = clone_template_for_worker(ctx, tpl.template_uri, worker_sb_uri)
+            ws_hp = clone_template_for_worker(
+                ctx,
+                tpl.template_uri,
+                worker_sb_uri,
+                tier1_venv_specs=tpl.tier1_venv_specs,
+            )
             worker_sb_hp_str = str(ws_hp)
             mods_dir_str = str(_require_phys(ctx, f"{worker_sb_uri}/host/.yscb/.modules"))
             cwd_uri = f"{worker_sb_uri}/project"
@@ -512,7 +526,13 @@ def _run_discovery_stage(
     }
     ctx.vfs.write_json(disc_cfg_uri, disc_cfg)
     disc_proc = ctx.run_process(
-        _build_worker_argv(worker_hp, "--discover", _require_phys(ctx, disc_cfg_uri), _require_phys(ctx, disc_out_uri)),
+        _build_worker_argv(
+            worker_hp,
+            "--discover",
+            _require_phys(ctx, disc_cfg_uri),
+            _require_phys(ctx, disc_out_uri),
+            python_exe=tpl.tier1_python_host_path,
+        ),
         cwd=f"{tpl.template_uri}/project",
         env=_build_worker_env(None, network_enabled=req.network),
         timeout_sec=_DISCOVERY_TIMEOUT_SEC,
@@ -541,6 +561,7 @@ def _run_execution_phases(
     eff_jobs: int,
     eff_timeout_sec: float,
     network_enabled: bool,
+    python_exe: Optional[HostPath] = None,
 ) -> list[_UnitExecOutcome]:
     """依序執行 Parallel Phase 與 Serial Phase 測試單元並收集全部結構化結果。"""
     outcomes: list[_UnitExecOutcome] = []
@@ -548,7 +569,14 @@ def _run_execution_phases(
         if eff_jobs <= 1 or len(par_units) <= 1:
             for pu in par_units:
                 outcomes.append(
-                    _execute_prepared_unit(ctx, worker_hp, pu, timeout_sec=eff_timeout_sec, network_enabled=network_enabled)
+                    _execute_prepared_unit(
+                        ctx,
+                        worker_hp,
+                        pu,
+                        timeout_sec=eff_timeout_sec,
+                        network_enabled=network_enabled,
+                        python_exe=python_exe,
+                    )
                 )
         else:
             with ThreadPoolExecutor(max_workers=min(eff_jobs, len(par_units))) as pool:
@@ -560,6 +588,7 @@ def _run_execution_phases(
                         pu,
                         timeout_sec=eff_timeout_sec,
                         network_enabled=network_enabled,
+                        python_exe=python_exe,
                     )
                     for pu in par_units
                 ]
@@ -567,7 +596,14 @@ def _run_execution_phases(
                     outcomes.append(fut.result())
     for su in ser_units:
         outcomes.append(
-            _execute_prepared_unit(ctx, worker_hp, su, timeout_sec=eff_timeout_sec, network_enabled=network_enabled)
+            _execute_prepared_unit(
+                ctx,
+                worker_hp,
+                su,
+                timeout_sec=eff_timeout_sec,
+                network_enabled=network_enabled,
+                python_exe=python_exe,
+            )
         )
     return outcomes
 
@@ -722,6 +758,7 @@ def _execute_module_stages(
         eff_jobs=eff_jobs,
         eff_timeout_sec=eff_timeout_sec,
         network_enabled=req.network,
+        python_exe=tpl.tier1_python_host_path,
     )
     return _finalize_module_report(
         ctx,

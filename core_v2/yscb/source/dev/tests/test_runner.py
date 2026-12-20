@@ -8,6 +8,7 @@ from core.surface.sdk import ErrorCode
 
 from dev.testing import (
     CleanRoomTestFixture,
+    LogicalTestFixture,
     TestRequirement,
     WorkspaceTestFixture,
     assert_cli_ok,
@@ -231,3 +232,29 @@ class TestDevCleanRoomE2E(CleanRoomTestFixture):
         )
         res = self.run_yscb(["--help"])
         assert_cli_ok(self, res, stdout_contains="yscb")
+
+
+class TestTier1VenvIdentity(LogicalTestFixture):
+    """Verify deterministic Tier 1 env identity hash calculation in sandbox_provisioner."""
+
+    def test_tier1_env_identity_canonical_hash_and_grouping(self) -> None:
+        from dev.sandbox_provisioner import compute_tier1_env_identities
+
+        mf_ast = {
+            "id": "ast",
+            "venv_group": "ast",
+            "pip_dependencies": {
+                "tree_sitter": ">= 0.23.0",
+                "Tree-Sitter-Python": ">=0.23.0",
+            },
+        }
+        mf_tier0 = {"id": "core", "pip_dependencies": {}}
+        identities = compute_tier1_env_identities([mf_ast, mf_tier0])
+        self.assertEqual(list(identities.keys()), ["ast"])
+        dirname, digest16, specs, mids = identities["ast"]
+        self.assertEqual(mids, ("ast",))
+        self.assertEqual(specs, ["tree-sitter>=0.23.0", "tree-sitter-python>=0.23.0"])
+        self.assertEqual(len(digest16), 16)
+        self.assertTrue(dirname.startswith("ast_py"))
+        self.assertTrue(dirname.endswith(f"_{digest16}"))
+
