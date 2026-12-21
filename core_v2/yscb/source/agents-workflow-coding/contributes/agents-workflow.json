@@ -1,0 +1,217 @@
+{
+  "standards": {
+    "CodeQualityStandards": {
+      "source": "module://agents-workflow-coding/assets/standards/CodeQualityStandards.md",
+      "description": "Software code quality red lines, D1-D5 diagnostics, and S1-S6 lossless refactoring rules"
+    }
+  },
+  "templates": {
+    "P01_requirements_spec": {
+      "source": "module://agents-workflow-coding/assets/templates/P01_requirements_spec.tmpl.md",
+      "description": "Phase 01 requirements specification template"
+    },
+    "P02_architecture_plan": {
+      "source": "module://agents-workflow-coding/assets/templates/P02_architecture_plan.tmpl.md",
+      "description": "Phase 02 architecture design plan template"
+    },
+    "P03_api_spec": {
+      "source": "module://agents-workflow-coding/assets/templates/P03_api_spec.tmpl.md",
+      "description": "Phase 03 interface and exception contract template"
+    },
+    "P04_implementation_plan": {
+      "source": "module://agents-workflow-coding/assets/templates/P04_implementation_plan.tmpl.md",
+      "description": "Phase 04 implementation plan and 2-tier doc impact template"
+    },
+    "P05_task": {
+      "source": "module://agents-workflow-coding/assets/templates/P05_task.tmpl.md",
+      "description": "Phase 05 task breakdown and deviation log template"
+    },
+    "P06_test_plan": {
+      "source": "module://agents-workflow-coding/assets/templates/P06_test_plan.tmpl.md",
+      "description": "Phase 06 automated test matrix and binary developer sign-off template"
+    },
+    "P07_walkthrough": {
+      "source": "module://agents-workflow-coding/assets/templates/P07_walkthrough.tmpl.md",
+      "description": "Phase 07 walkthrough and 2-tier documentation alignment template"
+    },
+    "PXX-YY_auto": {
+      "source": "module://agents-workflow-coding/assets/templates/PXX-YY_auto.tmpl.md",
+      "description": "Generalized P{XX}-{YY}_auto.md consolidated phase template"
+    }
+  },
+  "skills": {
+    "testing-sop": { "source": "module://agents-workflow-coding/assets/skills/testing-sop" },
+    "code-optimizer": { "source": "module://agents-workflow-coding/assets/skills/code-optimizer" },
+    "test-optimizer": { "source": "module://agents-workflow-coding/assets/skills/test-optimizer" },
+    "workflow-sop": {
+      "references": {
+        "code_p01_requirements.md": "module://agents-workflow-coding/assets/references/workflow-sop/code_p01_requirements.md",
+        "code_p02_architecture.md": "module://agents-workflow-coding/assets/references/workflow-sop/code_p02_architecture.md",
+        "code_p03_api_spec.md": "module://agents-workflow-coding/assets/references/workflow-sop/code_p03_api_spec.md",
+        "code_p04_plan.md": "module://agents-workflow-coding/assets/references/workflow-sop/code_p04_plan.md",
+        "code_p05_task.md": "module://agents-workflow-coding/assets/references/workflow-sop/code_p05_task.md",
+        "code_p06_test.md": "module://agents-workflow-coding/assets/references/workflow-sop/code_p06_test.md",
+        "code_p07_walkthrough.md": "module://agents-workflow-coding/assets/references/workflow-sop/code_p07_walkthrough.md",
+        "exploration-and-delegation.md": "module://agents-workflow-coding/assets/references/workflow-sop/exploration-and-delegation.md"
+      }
+    },
+    "research": {
+      "references": {
+        "code_research_guides.md": "module://agents-workflow-coding/assets/references/research/code_research_guides.md"
+      }
+    }
+  },
+  "tokens": {
+    "CODE_P01_GUIDES": { "description": "Host project custom guides for code.P01" },
+    "CODE_P02_GUIDES": { "description": "Host project custom guides for code.P02" },
+    "CODE_P03_GUIDES": { "description": "Host project custom guides for code.P03" },
+    "CODE_P04_GUIDES": { "description": "Host project custom guides for code.P04" },
+    "CODE_P05_GUIDES": { "description": "Host project custom guides for code.P05" },
+    "CODE_P06_GUIDES": { "description": "Host project custom guides for code.P06" },
+    "CODE_P07_GUIDES": { "description": "Host project custom guides for code.P07" },
+    "TESTING_SOP_STANDARDS": { "description": "Host project test commands and standards for testing-sop" },
+    "CODE_OPTIMIZER_STANDARDS": { "description": "Host project standards for code-optimizer" },
+    "TEST_OPTIMIZER_STANDARDS": { "description": "Host project standards for test-optimizer" }
+  },
+  "inserts": [
+    {
+      "token": "WORKFLOW_PLAN_TYPES",
+      "mode": "below",
+      "const": "| `code.full` | 正式軟體研發（階段契約：[P01](./references/code_p01_requirements.md)、[P02](./references/code_p02_architecture.md)、[P03](./references/code_p03_api_spec.md)、[P04](./references/code_p04_plan.md)、[P05](./references/code_p05_task.md)、[P06](./references/code_p06_test.md)、[P07](./references/code_p07_walkthrough.md)@{if.begin}(config=\"agents-workflow-coding:subagents\", value=\"off\", expect=false)、[委派指引](./references/exploration-and-delegation.md)@{if.end}()） |"
+    },
+    {
+      "token": "WORKFLOW_DISCUSS_GUIDES",
+      "mode": "below",
+      "const": "### 軟體工程五軸紅隊探針（涉及源碼或架構變更時生效）\n- 先查既有符號可復用性防重造輪子，核對預設值跨期狀態污染、生命週期與 Teardown 冪等性、全局座標/ID 不變量與明確排除邊界。"
+    },
+    {
+      "token": "WORKFLOW_REVISION_GUIDES",
+      "mode": "below",
+      "const": "### 軟體快速迭代四門禁（涉及源碼變更時生效）\n- 限單步可控且原則 `<= 100 LOC`、Public API 0 新增/0 破壞、0 跨模組新依賴、100% 子系統回歸測試留證；一旦越界強制執行 `yscb aw plan add code.full` 升級。"
+    },
+    {
+      "token": "NEW_PLAN_PREFLIGHT_CHECKS",
+      "mode": "below",
+      "const": "- 若涉及生產源碼變更，立項前須先盤點既有符號與公開 API／跨模組依賴影響面。"
+    },
+    {
+      "token": "NEW_PLAN_ROUTING_RULES",
+      "mode": "below",
+      "const": "- 單步百行內無公開契約變更走 `aw.revision`；涉及公開 API、跨模組依賴或多類別設計走 `aw.discuss` → `code.full`。"
+    },
+    {
+      "token": "AUTO_DOMAIN_RULES",
+      "mode": "below",
+      "const": "- 連續跨越 `code.P01~P05` 相鄰區間時合併寫入單一 `P{XX}-{YY}_auto.md`（例如 `P01-05_auto.md` 或 `P01-04_auto.md`），遵循 `CodeQualityStandards.md` 與雙層文檔對齊；母傘批次預授權免測時可於 `P06` §3 勾選 `[跳過/免測]` 直通 `P07`。"
+    },
+    {
+      "token": "RESEARCH_TYPES",
+      "mode": "below",
+      "const": "| `code.research` | 軟體技術選型、API 實證與呼叫端衝擊評估（詳見 [code_research_guides.md](./references/code_research_guides.md)；存量重構請改用 @{skill}(\"code-optimizer\") / @{skill}(\"test-optimizer\")） | `yscb aw plan new <slug> -s code.research@<topic>` |"
+    },
+    {
+      "token": "DOCUMENTATION_DOMAIN_GUIDES",
+      "mode": "below",
+      "const": "- 維護公開 API Docstrings 與 Why-Driven 動機註解；嚴禁於 `docs/` 複製大段實作碼，專注記錄架構契約、狀態機、錯誤邊界與踩坑教訓。"
+    },
+    {
+      "token": "AGENTS_SKILL_ROUTING",
+      "mode": "below",
+      "const": "| **規劃或修改 `tests/` 自動化測試 / 執行 `code.P06` 回歸守門** | `@{skill}(\"testing-sop\")` |"
+    },
+    {
+      "token": "HOW_TO_YSCB_MODULES",
+      "mode": "below",
+      "const": "- **軟體研發組合拳 (`agents-workflow-coding`)**：百行小修 `aw.revision`、正式研發 `code.full` + @{skill}(\"auto\")、技術實證 `code.research@<topic>`、存量代碼與測試純化 @{skill}(\"code-optimizer\") / @{skill}(\"test-optimizer\")。"
+    },
+    {
+      "token": "HOW_TO_CONFIG_MODULES",
+      "mode": "below",
+      "const": "- **`config://agents-workflow-coding`**：核對 `subagents`（`off` / `manual` / `auto`，個人配額可覆寫於 `config.local.json`）與專案層 `TESTING_SOP_STANDARDS` 插槽。"
+    }
+  ],
+  "actions": {
+    "code.P01": {
+      "title": "需求規格轉譯",
+      "refs": { "docs": ["skill://workflow-sop/references/code_p01_requirements.md"] },
+      "outputs": [{ "path": "P01_requirements_spec.md", "template": "template://P01_requirements_spec.tmpl.md" }],
+      "gates": ["agents-workflow-coding.gate_p01"]
+    },
+    "code.P02": {
+      "title": "架構設計與影響面盤點",
+      "refs": { "docs": ["skill://workflow-sop/references/code_p02_architecture.md"] },
+      "outputs": [{ "path": "P02_architecture_plan.md", "template": "template://P02_architecture_plan.tmpl.md" }],
+      "gates": ["agents-workflow-coding.gate_p02"]
+    },
+    "code.P03": {
+      "title": "介面與例外契約規格",
+      "refs": { "docs": ["skill://workflow-sop/references/code_p03_api_spec.md"] },
+      "outputs": [{ "path": "P03_api_spec.md", "template": "template://P03_api_spec.tmpl.md" }],
+      "gates": ["agents-workflow-coding.gate_p03"]
+    },
+    "code.P04": {
+      "title": "實作步驟與文檔衝擊定稿",
+      "refs": {
+        "skills": ["testing-sop"],
+        "docs": ["skill://workflow-sop/references/code_p04_plan.md", "standard://CodeQualityStandards.md"]
+      },
+      "outputs": [{ "path": "P04_implementation_plan.md", "template": "template://P04_implementation_plan.tmpl.md" }],
+      "gates": ["agents-workflow-coding.gate_p04"]
+    },
+    "code.P05": {
+      "title": "任務實作與偏差紀錄",
+      "refs": {
+        "skills": ["testing-sop"],
+        "docs": ["skill://workflow-sop/references/code_p05_task.md", "standard://CodeQualityStandards.md"]
+      },
+      "outputs": [{ "path": "P05_task.md", "template": "template://P05_task.tmpl.md" }],
+      "gates": ["agents-workflow-coding.gate_p05"]
+    },
+    "code.P06": {
+      "title": "自動化測試與實機驗收守門",
+      "refs": {
+        "skills": ["testing-sop"],
+        "docs": ["skill://workflow-sop/references/code_p06_test.md", "standard://CodeQualityStandards.md"]
+      },
+      "outputs": [{ "path": "P06_test_plan.md", "template": "template://P06_test_plan.tmpl.md" }],
+      "gates": ["agents-workflow-coding.gate_p06"]
+    },
+    "code.P07": {
+      "title": "完工總結與雙層文檔結案",
+      "refs": {
+        "skills": ["documentation"],
+        "docs": ["skill://workflow-sop/references/code_p07_walkthrough.md"]
+      },
+      "outputs": [{ "path": "P07_walkthrough.md", "template": "template://P07_walkthrough.tmpl.md" }],
+      "gates": ["agents-workflow-coding.gate_p07"]
+    },
+    "code.r_verify_api": {
+      "title": "內外部實際 API 與既有源碼基線核實",
+      "refs": { "docs": ["skill://research/references/code_research_guides.md"] },
+      "outputs": [{ "path": "R{NN}_{param}.md" }],
+      "gates": ["agents-workflow-coding.gate_r_verify_api"]
+    },
+    "code.r_impact": {
+      "title": "架構相容性與呼叫端衝擊預檢",
+      "refs": { "docs": ["skill://research/references/code_research_guides.md"] },
+      "outputs": [{ "path": "R{NN}_{param}.md" }],
+      "gates": ["agents-workflow-coding.gate_r_impact"]
+    }
+  },
+  "composites": {
+    "code.full": {
+      "title": "標準軟體研發工作流",
+      "summary": "適用於涉及 Public API 變更、跨模組依賴或中大型正式軟體研發",
+      "chain": ["code.P01", "code.P02", "code.P03", "code.P04", "code.P05", "code.P06", "code.P07"]
+    },
+    "code.research": {
+      "title": "軟體技術與架構實證調研工作流",
+      "summary": "繼承 aw.research 5 步骨架並差量織入 API 核實與呼叫端衝擊預檢",
+      "chain": ["aw.research"],
+      "wires": {
+        "code.r_verify_api": { "after": ["aw.r02_evidence"], "before": ["aw.r03_analyze"] },
+        "code.r_impact": { "after": ["aw.r04_challenge"], "before": ["aw.r05_conclude"] }
+      }
+    }
+  }
+}

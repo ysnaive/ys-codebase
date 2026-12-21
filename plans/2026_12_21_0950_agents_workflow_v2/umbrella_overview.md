@@ -30,7 +30,7 @@
 | **sub_02** | `sub_02_aw_compiler_publisher_and_validator` | Full Track | `Completed` | 雙階段批次巨集編譯器、8 顆自貢獻巨集 `@task`、9 大靜態門禁、三層發布器（`output_uri` 分組、`release_manifest.json`、動態 `readonly` + 受管子目錄 `gitignore`、事件去重）、`compile/release/target/list` CLI 與 `dev` `check_validators` 驗證器 |
 | **sub_03** | `sub_03_aw_plan_engine_and_backlog` | Full Track | `Completed` | Plan DAG 攤平器（`compile_dag` + `Composite@{param}` 廣播鎖定 + 唯一鍵）、`changelog.md` CST 讀寫器與防偽重驗、本機 `active_plan.json` 焦點、內建雙鉤子與 `aw.{discuss,revision,handoff,todo,r01..r05}`、`plan` 全指令（`override --skip\|--truncate`）＋ `roadmap`/`todo`/`queue` 與 3 支事件 |
 | **sub_04** | `sub_04_aw_base_assets_and_e2e` | Full Track | `Completed` | 遷移並徹底去領域化基座資產（5 規範、7 `*.tmpl.md` 模板、18 通用技能、17 插槽、4 宿主 `locales`、`contributes/{core,dev,agents-workflow}.json`）與 `P01..P08` / 基座 Plan E2E 驗證 |
-| **sub_05** | `sub_05_aw_coding_module_and_e2e` | Full Track | `In Progress` | 建立 `agents-workflow-coding`（`AwCodingConfig`、9 支純 SDK 門禁 `@task`、1 規範、8 模板、3 技能、8 跨模組參考檔、10 研發插槽與 11 基座注入，採雙層文檔對齊）、`S01..S08` / `P03`/`P05` 全鏈路 E2E 與 Windows 原生統一總驗收 |
+| **sub_05** | `sub_05_aw_coding_module_and_e2e` | Full Track | `Passed (待 Windows 實機驗收)` | 建立 `agents-workflow-coding`（`AwCodingConfig`、9 支純 SDK 門禁 `@task`、1 規範、8 模板、3 技能、9 跨模組參考檔、10 研發插槽與 11 基座注入，採雙層文檔對齊）、`S01..S08` / `P03`/`P05` 全鏈路 E2E 與 Windows 原生統一總驗收 |
 
 ---
 

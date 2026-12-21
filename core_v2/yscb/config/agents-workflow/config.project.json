@@ -1,0 +1,15 @@
+{
+  "enable_entry_projection": true,
+  "language": "zh",
+  "paths": {
+    "archived": "project://plans/archived",
+    "docs": "project://docs",
+    "plans": "project://plans",
+    "roadmap": "project://plans/roadmap"
+  },
+  "release_targets": [
+    "antigravity"
+  ],
+  "skill_postfix": "",
+  "skill_prefix": ""
+}

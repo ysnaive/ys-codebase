@@ -14,4 +14,26 @@
 __pycache__/
 *.pyc
 *.bak
+# [agents-workflow]
+/.agents/skills/auto/
+/.agents/skills/blind-subagent/
+/.agents/skills/code-optimizer/
+/.agents/skills/context-init/
+/.agents/skills/continue/
+/.agents/skills/discuss/
+/.agents/skills/documentation/
+/.agents/skills/how-to-config-yscb/
+/.agents/skills/how-to-yscb/
+/.agents/skills/new-plan/
+/.agents/skills/pause/
+/.agents/skills/queue/
+/.agents/skills/research/
+/.agents/skills/roadmap/
+/.agents/skills/skill-creator/
+/.agents/skills/skill-optimizer/
+/.agents/skills/test-optimizer/
+/.agents/skills/testing-sop/
+/.agents/skills/todo/
+/.agents/skills/workflow-sop/
+/.agents/skills/yscb-cli-guide/
 # === YSCB MANAGED GITIGNORE END ===

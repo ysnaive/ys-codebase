@@ -1,0 +1,272 @@
+"""End-to-end tests for agents-workflow-coding 2.0 (S01-S08 gates, code.research wiring, and P03 subagents prune)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+from core.surface.sdk import TaskRef
+from core.surface.sdk.advanced import TaskId
+from dev.testing import (
+    TestRequirement,
+    WorkspaceTestFixture,
+    assert_outcome_ok,
+    e2e_test,
+    requires,
+    test_timeout,
+)
+from yscb.agents_workflow.sdk import PlanGateIssue
+
+
+@dataclass(frozen=True, slots=True)
+class _ReleaseIn:
+    force: bool = False
+    dry_run: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _ReleaseOut:
+    ok: bool
+    dry_run: bool
+    active_targets: tuple[str, ...]
+    written: tuple[str, ...]
+    unchanged: tuple[str, ...]
+    removed: tuple[str, ...]
+    soft_unmerged: tuple[str, ...]
+    warnings: tuple[str, ...]
+    errors: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _TargetSetIn:
+    targets: tuple[str, ...]
+    project: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _PlanNewIn:
+    slug: str
+    steps: tuple[str, ...] = ()
+    parent: Optional[str] = None
+    no_active: bool = False
+    model: Optional[str] = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PlanMutOut:
+    plan_rel: str
+    active_step: Optional[str]
+    added_or_changed: tuple[str, ...]
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PlanSelIn:
+    plan: Optional[str] = None
+    model: Optional[str] = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PlanCheckOut:
+    plan_rel: str
+    verdict: str
+    paused: bool
+    completed: bool
+    passed_steps: tuple[str, ...]
+    frontier_step: Optional[str]
+    issues: tuple[PlanGateIssue, ...]
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class _WfShowIn:
+    node_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class _WfShowOut:
+    title: str
+    lines: tuple[str, ...]
+
+
+_REL_REF = TaskRef(TaskId("agents-workflow.release_cmd"), _ReleaseIn, _ReleaseOut)
+_TSET_REF = TaskRef(TaskId("agents-workflow.target_set"), _TargetSetIn, _ReleaseOut)
+_NEW_REF = TaskRef(TaskId("agents-workflow.plan_new"), _PlanNewIn, _PlanMutOut)
+_CHK_REF = TaskRef(TaskId("agents-workflow.plan_check"), _PlanSelIn, _PlanCheckOut)
+_WFS_REF = TaskRef(TaskId("agents-workflow.workflow_show"), _WfShowIn, _WfShowOut)
+
+
+class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
+    """Full-chain E2E verification for agents-workflow-coding 2.0 packaging and 9 pure-SDK gates."""
+
+    @e2e_test
+    @test_timeout(120000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_p03_subagents_off_prunes_delegation_keeps_blind_subagent_and_4_hosts_zero_warnings(self) -> None:
+        with self.client() as cli:
+            r_auto = assert_outcome_ok(
+                self,
+                cli.call(_TSET_REF, _TargetSetIn(targets=("antigravity", "claude", "opencode", "codex"))),
+            )
+            self.assertTrue(r_auto.ok, f"Release errors: {r_auto.errors}")
+            self.assertEqual(r_auto.warnings, (), f"Unexpected warnings: {r_auto.warnings}")
+
+            del_ref = self.sandbox.project_dir / ".agents" / "skills" / "workflow-sop" / "references" / "exploration-and-delegation.md"
+            self.assertTrue(del_ref.is_file())
+            self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "testing-sop" / "SKILL.md").is_file())
+            self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "code-optimizer" / "SKILL.md").is_file())
+            self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "test-optimizer" / "SKILL.md").is_file())
+            self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "blind-subagent" / "SKILL.md").is_file())
+
+            # Switch agents-workflow-coding:subagents = "off" -> exploration-and-delegation.md auto-pruned, blind-subagent stays live!
+            self.set_module_config("agents-workflow-coding", {"subagents": "off"}, local=False)
+            r_off = assert_outcome_ok(self, cli.call(_REL_REF, _ReleaseIn()))
+            self.assertTrue(r_off.ok, f"Off-mode release errors: {r_off.errors}")
+            self.assertEqual(r_off.warnings, (), f"Off-mode warnings: {r_off.warnings}")
+            self.assertFalse(del_ref.exists())
+            self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "blind-subagent" / "SKILL.md").is_file())
+            p04_ref = (self.sandbox.project_dir / ".agents" / "skills" / "workflow-sop" / "references" / "code_p04_plan.md").read_text(encoding="utf-8")
+            self.assertIn("純內聯自檢", p04_ref)
+            self.assertNotIn("盲審委派", p04_ref)
+
+    @e2e_test
+    @test_timeout(120000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_s01_to_s08_code_full_merged_split_conflict_backprop_p06_and_code_research(self) -> None:
+        with self.client() as cli:
+            r0 = assert_outcome_ok(self, cli.call(_REL_REF, _ReleaseIn()))
+            self.assertTrue(r0.ok, f"Init release errors: {r0.errors}")
+
+            # 1) code.research@ipc 7-step topological wiring order
+            wf_r = assert_outcome_ok(self, cli.call(_WFS_REF, _WfShowIn(node_ref="code.research@ipc")))
+            self.assertEqual(
+                [ln.split(" ")[1] for ln in wf_r.lines],
+                [
+                    "aw.r01_frame@ipc",
+                    "aw.r02_evidence@ipc",
+                    "code.r_verify_api@ipc",
+                    "aw.r03_analyze@ipc",
+                    "aw.r04_challenge@ipc",
+                    "code.r_impact@ipc",
+                    "aw.r05_conclude@ipc",
+                ],
+            )
+            res_plan = assert_outcome_ok(self, cli.call(_NEW_REF, _PlanNewIn(slug="ipc_res", steps=("code.research@ipc",))))
+            r_dir = self.sandbox.project_dir / "plans" / res_plan.plan_rel
+            (r_dir / "R01_ipc.md").write_text(
+                "# 深度技術與方案調研報告 (Research Report)\n\n"
+                "> **建立日期**：2026-12-21  \n> **狀態帳本**：[changelog.md](./changelog.md)  \n\n"
+                "## 1. 命題拆解與評估判準 (Problem Framing & Criteria)\n\nBound IPC framing latency.\n\n"
+                "## 2. 現況基線與事實取證 (Baseline Evidence)\n\nBaseline 2.1ms.\n\n"
+                "### 2.2 內外部實際 API 與源碼基線核實\n\nVerified socketpair API signature.\n\n"
+                "## 3. 核心剖析與候選方案權衡 (Options Analysis & Trade-offs)\n\nOption A wins.\n\n"
+                "## 4. 反方壓力測試與風險邊界 (Adversarial Challenge & Risks)\n\nBurst threshold 5MB.\n\n"
+                "### 4.2 架構相容性與呼叫端衝擊預檢\n\nZero breaking callers across modules.\n\n"
+                "## 5. 結論收斂與出口裁決 (Conclusion & Exit Decision)\n\nSelect Option A.\n\n"
+                "- [x] 確認開發者對最終調研結論與流轉出口之拍板裁決\n",
+                encoding="utf-8",
+            )
+            c_res = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertTrue(c_res.completed, f"Expected code.research completed, got {c_res}")
+            self.assertEqual(len(c_res.passed_steps), 7)
+
+            # 2) code.full hybrid merged P01-04_auto.md + split P05_task.md + conflict & BACKPROP + P06/P07
+            full_plan = assert_outcome_ok(self, cli.call(_NEW_REF, _PlanNewIn(slug="feat_x", steps=("code.full",))))
+            pdir = self.sandbox.project_dir / "plans" / full_plan.plan_rel
+            auto_14 = (
+                "# 連續推進綜合規格與實作紀錄 (Auto-Merged Plan)\n\n"
+                "> **建立日期**：2026-12-21  \n> **狀態帳本**：[changelog.md](./changelog.md)  \n\n"
+                "## 1. 需求規格與邊界契約 (P01)\n\n"
+                "| 需求編號 | 需求名稱 | 詳細規格與驗收條件 | 優先級 |\n| :--- | :--- | :--- | :---: |\n"
+                "| **FR-01** | Core feature | Works end to end | P0 |\n"
+                "| **EC-01** | Empty guard | Rejects empty input | P0 |\n\n"
+                "## 2. 架構設計與異動檔案清單 (P02)\n\n"
+                "| 檔案路徑 | 變更類型 | 職責與變更說明 |\n| :--- | :---: | :--- |\n"
+                "| `src/x.py` | New | Implementation |\n\n"
+                "## 3. 介面與例外契約規格 (P03)\n\n`def run(x: str) -> bool: ...`\n\n"
+                "## 4. 實作步驟與雙層文檔衝擊規劃 (P04)\n\n"
+                "- [x] 確認需求與排除邊界對齊，雙層文檔衝擊已盤點完成\n"
+            )
+            (pdir / "P01-04_auto.md").write_text(auto_14, encoding="utf-8")
+
+            # Greedy advance passes P01..P04 and pauses NOT_STARTED at code.P05
+            c_14 = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_14.passed_steps, ("code.P01", "code.P02", "code.P03", "code.P04"))
+            self.assertEqual(c_14.verdict, "NOT_STARTED")
+            self.assertEqual(c_14.frontier_step, "code.P05")
+
+            # Split-brain conflict guard: adding overlapping P02_arch.md causes FAIL [CONFLICT] on anti-tamper
+            (pdir / "P02_arch.md").write_text("# Duplicate\n", encoding="utf-8")
+            c_conf = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_conf.verdict, "FAIL")
+            self.assertTrue(any(i.category == "CONFLICT" for i in c_conf.issues))
+            (pdir / "P02_arch.md").unlink()
+            assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+
+            # P05: unchecked -> IN_PROGRESS; Major without 已回寫 -> FAIL [BACKPROP]; with 已回寫 -> PASS
+            p05 = pdir / "P05_task.md"
+            p05.write_text(
+                "# 實作任務清單與偏差紀錄 (Implementation Tasks & Deviations)\n\n"
+                "> **建立日期**：2026-12-21  \n> **狀態帳本**：[changelog.md](./changelog.md)  \n\n"
+                "## 1. 實作任務清單 (Task Breakdown)\n\n- [ ] **TASK-01**：Implement feature\n\n"
+                "## 2. 實作偏差紀錄表 (Implementation Deviations)\n\n"
+                "| 任務編號 | 偏差等級 | 偏離描述與決策理由 | 處置方式與同步狀態 |\n| :--- | :---: | :--- | :--- |\n"
+                "| TASK-01 | Major | Adjusted signature | 待補 |\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn())).verdict, "IN_PROGRESS")
+            p05.write_text(p05.read_text(encoding="utf-8").replace("- [ ]", "- [x]"), encoding="utf-8")
+            c_bp_fail = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_bp_fail.verdict, "FAIL")
+            self.assertTrue(any(i.category == "BACKPROP" for i in c_bp_fail.issues))
+            p05.write_text(p05.read_text(encoding="utf-8").replace("待補", "已回寫 §3"), encoding="utf-8")
+            c_p5_ok = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_p5_ok.passed_steps, ("code.P05",))
+
+            # P06: missing EC-01 -> FAIL [TRACEABILITY]; mapped + §3 unchecked -> IN_PROGRESS; §3 [測試通過] -> PASS
+            p06 = pdir / "P06_test_plan.md"
+            p06_base = (
+                "# 測試驗證計畫與實機驗收報告 (Test Plan & Verification)\n\n"
+                "> **建立日期**：2026-12-21  \n> **狀態帳本**：[changelog.md](./changelog.md)  \n\n"
+                "## 1. 自動化測試案例與需求追溯表 (Automated Test Cases)\n\n"
+                "| 測試編號 | 測試類型 | 驗證目標與斷言 | 對應需求 | 執行指令 / 測試方法 |\n| :--- | :--- | :--- | :--- | :--- |\n"
+                "| **FT-01** | 單元測試 | Verify core | FR-01{extra_id} | pytest |\n\n"
+                "## 2. 自動化測試實測紀錄 (Test Execution Log)\n\n"
+                "| 測試編號 | 執行狀態 | 實機測試日誌摘要 / 根因紀錄 | 驗證時間 |\n| :--- | :---: | :--- | :---: |\n"
+                "| **FT-01** | Passed | 1/1 passed | 2026-12-21 12:00 |\n\n"
+                "## 3. 人工 / UX 驗證簽核 (Developer Acceptance Sign-Off)\n\n"
+                "{ux_line}\n"
+            )
+            p06.write_text(p06_base.format(extra_id="", ux_line="- [ ] **UX-01**：待驗收"), encoding="utf-8")
+            c_tr = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_tr.verdict, "FAIL")
+            self.assertTrue(any(i.category == "TRACEABILITY" for i in c_tr.issues))
+
+            p06.write_text(p06_base.format(extra_id=", EC-01", ux_line="- [ ] **UX-01**：待驗收"), encoding="utf-8")
+            self.assertEqual(assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn())).verdict, "IN_PROGRESS")
+
+            p06.write_text(p06_base.format(extra_id=", EC-01", ux_line="- [x] **UX-01**：已看過"), encoding="utf-8")
+            c_ux = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_ux.verdict, "FAIL")
+            self.assertTrue(any(i.category == "UX_VERDICT" for i in c_ux.issues))
+
+            p06.write_text(p06_base.format(extra_id=", EC-01", ux_line="- [x] **UX-01**：[測試通過] 實機確認無誤"), encoding="utf-8")
+            c_p6_ok = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_p6_ok.passed_steps, ("code.P06",))
+
+            # P07: 2-tier docs pass cleanly with zero CHANGELOG.md requirement
+            (pdir / "P07_walkthrough.md").write_text(
+                "# 完工總結與雙層文檔對齊結案報告 (Walkthrough)\n\n"
+                "> **建立日期**：2026-12-21  \n> **狀態帳本**：[changelog.md](./changelog.md)  \n\n"
+                "## 1. 變更概述 (Executive Summary)\n\n- **核心交付**：Completed feat_x.\n\n"
+                "## 2. 變更檔案清單 (Changed Files Inventory)\n\n"
+                "| 檔案路徑 | 變更類型 | 變更說明 |\n| :--- | :---: | :--- |\n| `src/x.py` | New | Feature |\n\n"
+                "## 3. 雙層文檔對齊與品質審查 (Two-Tier Doc Alignment & Quality Audit)\n\n"
+                "- [x] **代碼清理**：零死代碼與工單編號註解。\n"
+                "- [x] **雙層文檔完成**：`docs/` 與 Docstrings 已對齊。\n\n"
+                "## 4. 推薦 Commit 訊息 (Conventional Commit Format)\n\n```text\nfeat(x): add feature x\n```\n",
+                encoding="utf-8",
+            )
+            c_final = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertTrue(c_final.completed, f"Expected full plan completion, got {c_final}")
+            self.assertEqual(c_final.passed_steps, ("code.P07",))

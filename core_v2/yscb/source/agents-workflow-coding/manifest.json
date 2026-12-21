@@ -1,0 +1,13 @@
+{
+  "schema_version": 2,
+  "id": "agents-workflow-coding",
+  "version": "2.0.0.0",
+  "description": "Software engineering workflow capability pack (code.full, code.research, 9 pure-SDK gates, and orthogonal quality skills).",
+  "entry": "module_entry.py",
+  "dependencies": {
+    "core": ">=2.0.0.0",
+    "agents-workflow": ">=2.0.0.0"
+  },
+  "optional": {},
+  "pip_dependencies": {}
+}
