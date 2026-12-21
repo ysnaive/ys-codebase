@@ -566,11 +566,28 @@ class TreeSitterDriver:
                             doc_summary, doc_span = _extract_leading_comment_doc(def_node, source_bytes)
                         mods, decs = extract_modifiers_and_decorators(def_node, source_bytes)
                         p_types, arg_cnt = extract_param_types_and_arg_count(params_nd, source_bytes, self_aliases)
-                        sig = (
-                            _build_signature_line(header_nd, None, source_bytes, name_txt)
-                            if isinstance(header_nd, ts.Node)
-                            else _build_signature_line(def_node, body_nd, source_bytes, name_txt)
-                        )
+                        eof_sig_end: Optional[int] = None
+                        if (
+                            def_node.type in eof_types
+                            and body_nd is None
+                            and header_nd is None
+                            and isinstance(name_nd, ts.Node)
+                        ):
+                            eof_sig_end = name_nd.end_byte
+                            tail = source_bytes[eof_sig_end : min(def_node.end_byte, eof_sig_end + 8)]
+                            semi_idx = tail.find(b";")
+                            if semi_idx >= 0 and b"\n" not in tail[:semi_idx]:
+                                eof_sig_end += semi_idx + 1
+                        if eof_sig_end is not None:
+                            sig = " ".join(
+                                source_bytes[def_node.start_byte : eof_sig_end].decode("utf-8", errors="replace").split()
+                            )[:240] or name_txt
+                        else:
+                            sig = (
+                                _build_signature_line(header_nd, None, source_bytes, name_txt)
+                                if isinstance(header_nd, ts.Node)
+                                else _build_signature_line(def_node, body_nd, source_bytes, name_txt)
+                            )
                         ret_txt = _node_text(ret_nd, source_bytes).lstrip(":").strip() if ret_nd is not None else ""
                         parts: dict[str, Span] = {"outer": span}
                         if name_nd is not None:
@@ -595,6 +612,10 @@ class TreeSitterDriver:
                                 parts["body"] = make_span_from_points(
                                     source_bytes, header_nd.end_byte, def_node.end_byte, header_nd.end_point, def_node.end_point
                                 )
+                        elif eof_sig_end is not None:
+                            parts["signature"] = _trim_trailing_ws_span(
+                                source_bytes, def_node.start_byte, eof_sig_end, def_node.start_point
+                            )
                         else:
                             parts["signature"] = _trim_trailing_ws_span(
                                 source_bytes, def_node.start_byte, def_node.end_byte, def_node.start_point

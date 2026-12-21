@@ -378,8 +378,8 @@ class TestTier1VenvIdentity(LogicalTestFixture):
         self.assertIn("_NoSymlinkEnvBuilder", ok_ctx.last_argv[2])
         pth_entries = [v for k, v in ok_ctx.vfs.written_texts.items() if k.endswith("_yscb_host_venv.pth")]
         self.assertEqual(len(pth_entries), 1)
-        self.assertIn(str(HostPath(sp1)), pth_entries[0])
-        self.assertIn(str(HostPath(sp2)), pth_entries[0])
+        self.assertIn(repr(str(HostPath(sp1))), pth_entries[0])
+        self.assertIn(repr(str(HostPath(sp2))), pth_entries[0])
 
         missing_ctx = _StubCtx([], base_hp)
         err = self.assert_yscb_error(

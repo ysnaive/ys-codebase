@@ -145,7 +145,7 @@ class TestDevBuilder(WorkspaceTestFixture):
         self.create_mock_source_module(
             "tier1_eager",
             entry_source=_TIER1_EAGER_ENTRY,
-            manifest_extra={"pip_dependencies": {"nonexistent-pkg-xyz": ">=1.0.0"}},
+            manifest_extra={"pip_dependencies": {"nonexistent-pkg-xyz-999": ">=1.0.0"}},
         )
         with self.client() as cli:
             lazy_out = assert_outcome_ok(self, cli.call(DEV_BUILD_REF, BuildModuleInput(name="tier1_lazy")))
@@ -211,7 +211,9 @@ class TestDevBuilder(WorkspaceTestFixture):
     def test_core_builtin_compile_and_fallback_probe_schema_round_trip(self) -> None:
         core_src = self.sandbox.yscb_root / "source" / "core"
         (core_src / "core").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(self.sandbox.yscb_root / ".modules" / "core" / "manifest.json", core_src / "manifest.json")
+        core_mf_obj = json.loads((self.sandbox.yscb_root / ".modules" / "core" / "manifest.json").read_text(encoding="utf-8"))
+        core_mf_obj["version"] = "2.0.0.0"
+        (core_src / "manifest.json").write_text(json.dumps(core_mf_obj, indent=2) + "\n", encoding="utf-8")
         (core_src / "core" / "__init__.py").write_text('"""Core package entry stub."""\n', encoding="utf-8")
 
         demo_src = self.create_mock_source_module(

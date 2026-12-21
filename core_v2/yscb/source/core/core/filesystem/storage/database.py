@@ -640,6 +640,12 @@ _STG_SAFE_USER_READ_PRAGMAS: Final[frozenset[str]] = frozenset(
         "compile_options",
         "database_list",
         "data_version",
+        "page_size",
+        "page_count",
+        "freelist_count",
+        "user_version",
+        "schema_version",
+        "secure_delete",
     }
 )
 _STG_SAFE_ARG_READ_PRAGMAS: Final[frozenset[str]] = frozenset(
@@ -1364,6 +1370,16 @@ class ModuleDatabase:
                     _stg_exec_sql(conn, "PRAGMA query_only = ON", (), self._uri_text)
                     _stg_exec_sql(conn, "BEGIN DEFERRED", (), self._uri_text)
                     snap_gen = _stg_read_committed_gen(conn, self._uri_text)
+                    vt_rows = _stg_query_all_sql(
+                        conn,
+                        "SELECT name FROM sqlite_master WHERE type = 'table' AND upper(sql) LIKE 'CREATE VIRTUAL TABLE%'",
+                        (),
+                        self._uri_text,
+                    )
+                    for vt_row in vt_rows:
+                        if vt_row and type(vt_row[0]) is str and vt_row[0]:
+                            q_vt = vt_row[0].replace('"', '""')
+                            _stg_query_all_sql(conn, f'SELECT 1 FROM "{q_vt}" WHERE 0', (), self._uri_text)
                 lease = _StgSnapshotLease(
                     conn=conn,
                     uri_text=self._uri_text,
