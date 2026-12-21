@@ -1,0 +1,52 @@
+{
+  "uri_schemes": {
+    "standard": {
+      "target_uri": "storage.local://@/published/standards",
+      "description": "Compiled read-only workflow standards singleton."
+    },
+    "template": {
+      "target_uri": "storage.local://@/published/templates",
+      "description": "Compiled read-only workflow templates singleton."
+    },
+    "workflow.plans": {
+      "config_binding": "agents-workflow.paths.plans",
+      "description": "Active workflow plans directory."
+    },
+    "workflow.archived": {
+      "config_binding": "agents-workflow.paths.archived",
+      "description": "Archived workflow plans directory."
+    },
+    "workflow.roadmap": {
+      "config_binding": "agents-workflow.paths.roadmap",
+      "description": "Workflow roadmap and TODO backlog directory."
+    },
+    "workflow.docs": {
+      "config_binding": "agents-workflow.paths.docs",
+      "description": "Project SSOT documentation directory."
+    }
+  },
+  "spaces": {
+    "docs": {
+      "description": "Project SSOT documentation space",
+      "entries": ["workflow.docs://"],
+      "include": ["*.md", "*.txt", "*.json", "*.yaml", "*.yml"],
+      "exclude": [".git"],
+      "watch": true
+    },
+    "plans": {
+      "description": "Active workflow plans space",
+      "entries": ["workflow.plans://"],
+      "include": ["*.md"],
+      "exclude": [".git", "workflow.archived://"],
+      "watch": true
+    }
+  },
+  "locales": {
+    "definition": "locales/definition.json",
+    "zh": "locales/zh.json",
+    "nouns-antigravity": "locales/nouns-antigravity.json",
+    "nouns-claude": "locales/nouns-claude.json",
+    "nouns-opencode": "locales/nouns-opencode.json",
+    "nouns-codex": "locales/nouns-codex.json"
+  }
+}

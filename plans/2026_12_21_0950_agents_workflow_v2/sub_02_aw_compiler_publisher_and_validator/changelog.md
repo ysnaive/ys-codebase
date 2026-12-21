@@ -16,4 +16,5 @@
 
 | 日期時間 | 類型 | 模型 | 摘要 |
 | :--- | :---: | :--- | :--- |
+| 2026-12-21 11:07 | `PHASE` | Unknown | Complete sub_02 compiler releaser validator and core WAL/readonly fixes with 14/14 tests passing |
 | 2026-12-21 10:12 | `PHASE` | Unknown | 開立 sub_02 計畫目錄與 P00 規格 |

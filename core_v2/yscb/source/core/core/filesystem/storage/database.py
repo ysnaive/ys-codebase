@@ -1180,6 +1180,12 @@ def _stg_bootstrap_and_migrate(
             lease.active = False
         _stg_exec_sql(write_conn, "COMMIT", (), uri_text)
         committed = True
+        # Why: 新建或遷移 WAL 庫後立刻執行一次 checkpoint，將初始 schema 頁刷入主檔並截斷 -wal，
+        # 避免 virtiofs/FUSE 上緊接開啟之唯讀連線映射剛初始化之 -shm 觸發 SIGBUS。
+        try:
+            _stg_query_one_sql(write_conn, "PRAGMA wal_checkpoint(TRUNCATE)", (), uri_text)
+        except YscbError:
+            pass
         return target_ver
     finally:
         if not committed:

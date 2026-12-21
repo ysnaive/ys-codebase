@@ -1,0 +1,969 @@
+"""Pure-memory two-stage batch macro compiler and 9 static gates for agents-workflow 2.0."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+import json
+from typing import Final, Literal, Optional
+
+from core.surface.sdk import SemanticUri, TaskContext, TaskRef, YscbError
+from core.surface.sdk.advanced import JsonValue
+from yscb.agents_workflow.sdk import (
+    AssetSpec,
+    AwConfig,
+    EnclosingRegion,
+    EntryProjectionSpec,
+    InsertSpec,
+    MacroCallItem,
+    MacroDiagnostic,
+    MacroEvalRequest,
+    MacroEvalResult,
+    MacroSpec,
+    SkillSpec,
+    TargetSpec,
+    TokenSpec,
+)
+from yscb.ast.sdk import SyntaxRegion
+
+from ._byte_patch import ByteEdit, apply_byte_edits
+from .affix import resolve_effective_skill_names
+from .ast_adapter import (
+    MarkdownRegionItem,
+    extract_html_comment_byte_spans,
+    query_markdown_regions_chunked,
+)
+from .builtins_macros import (
+    BuiltinMacroContext,
+    eval_macro_if,
+    eval_macro_ignore,
+    eval_macro_include,
+    eval_macro_literal,
+    eval_macro_locale,
+    eval_macro_path,
+    eval_macro_skill,
+    eval_macro_slot,
+)
+from .frontmatter import has_frontmatter_delimiters, parse_frontmatter, rewrite_frontmatter_name
+from .macro_parser import ParsedMacroInvocation, parse_macro_invocations
+
+_MAX_STAGE_PASSES: Final[int] = 8
+_MAX_LIVENESS_PASSES: Final[int] = 4
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledFileArtifact:
+    """Single compiled output file ready for Tier 1 / Tier 2 / Tier 3 materialization."""
+
+    output_uri: SemanticUri
+    tier: Literal[1, 2, 3]
+    kind: Literal["entry_inject", "entry_copy", "skill_md", "skill_ref", "skill_script", "skill_asset", "standard", "template"]
+    content_bytes: bytes
+    executable: bool = False
+    marker: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class DonorCompileOverlay:
+    """In-memory overlay used by dev check to dry-run an uninstalled module's contributes."""
+
+    module_id: str
+    source_root_uri: str
+    raw_contributes: Mapping[str, JsonValue]
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledWorkspaceBundle:
+    """Complete pure-memory output of compile_workspace_bundle."""
+
+    artifacts: tuple[CompiledFileArtifact, ...]
+    active_targets: tuple[str, ...]
+    live_skills: frozenset[str]
+    eff_skill_names: Mapping[str, str]
+    managed_skill_dir_rels: tuple[str, ...]
+    diagnostics: tuple[MacroDiagnostic, ...]
+    skill_descriptions: Mapping[str, str] = field(default_factory=dict)
+
+    @property
+    def has_errors(self) -> bool:
+        return any(d.severity == "ERROR" for d in self.diagnostics)
+
+
+def _classify_enclosing_region(byte_offset: int, regions: Sequence[SyntaxRegion]) -> EnclosingRegion:
+    """Classify enclosing syntax region with GFM table-row precedence over inline code_span."""
+    matched: set[str] = set()
+    for reg in regions:
+        if reg.span.start_byte <= byte_offset < reg.span.end_byte:
+            matched.add(reg.kind)
+    if "frontmatter" in matched:
+        return "frontmatter"
+    if "link_destination" in matched:
+        return "link_destination"
+    if "fenced_code_block" in matched:
+        return "fenced_code_block"
+    # Why: GFM 表格儲存格分隔符 `|` 優先於行內反引號 `code_span`，故表格內反引號中的多目標串接亦須轉義 `\|`。
+    if "table_row" in matched:
+        return "table_row"
+    if "code_span" in matched:
+        return "code_span"
+    return "prose"
+
+
+def _merge_target_values(
+    active_targets: tuple[str, ...],
+    per_target: Mapping[str, str],
+    enclosing_region: EnclosingRegion,
+) -> str:
+    ordered_vals: list[str] = []
+    seen: set[str] = set()
+    for tid in active_targets:
+        val = per_target.get(tid)
+        if val is None or val == "":
+            continue
+        if val not in seen:
+            seen.add(val)
+            ordered_vals.append(val)
+    if not ordered_vals:
+        return ""
+    if len(ordered_vals) == 1 or enclosing_region == "link_destination":
+        return ordered_vals[0]
+    sep = " \\| " if enclosing_region == "table_row" else " | "
+    return sep.join(ordered_vals)
+
+
+def _load_locale_key_sets(
+    ctx: TaskContext,
+    targets: Mapping[str, TargetSpec],
+    active_targets: tuple[str, ...],
+) -> tuple[frozenset[str], dict[str, frozenset[str]], list[MacroDiagnostic]]:
+    diags: list[MacroDiagnostic] = []
+    def_keys: set[str] = set()
+    dialect_keys: dict[str, frozenset[str]] = {}
+    def_uri = SemanticUri("module", "agents-workflow/locales/definition.json")
+    if ctx.vfs.exists(def_uri):
+        try:
+            raw_def = json.loads(ctx.vfs.read_text(def_uri))
+            if isinstance(raw_def, Mapping):
+                def_keys = {str(k) for k in raw_def.keys()}
+        except (ValueError, YscbError) as exc:
+            diags.append(MacroDiagnostic(call_id="locale:def", message=f"Invalid locales/definition.json: {exc}"))
+    for tid in active_targets:
+        tspec = targets.get(tid)
+        if tspec is None or not tspec.dialect:
+            continue
+        if tspec.dialect in dialect_keys:
+            continue
+        d_uri = SemanticUri("module", f"agents-workflow/locales/{tspec.dialect}.json")
+        if not ctx.vfs.exists(d_uri):
+            if def_keys:
+                diags.append(
+                    MacroDiagnostic(
+                        call_id=f"locale:{tspec.dialect}",
+                        message=f"Missing dialect locale bundle '{d_uri}' for active target '{tid}'.",
+                    )
+                )
+            continue
+        try:
+            raw_d = json.loads(ctx.vfs.read_text(d_uri))
+            d_set = frozenset(str(k) for k in raw_d.keys()) if isinstance(raw_d, Mapping) else frozenset()
+            dialect_keys[tspec.dialect] = d_set
+            missing = sorted(def_keys - d_set)
+            if missing:
+                diags.append(
+                    MacroDiagnostic(
+                        call_id=f"locale:{tspec.dialect}",
+                        message=f"Dialect bundle '{tspec.dialect}.json' is missing required keys: {', '.join(missing)}.",
+                        fix_hint="Add all keys declared in locales/definition.json to this dialect bundle.",
+                    )
+                )
+        except (ValueError, YscbError) as exc:
+            diags.append(MacroDiagnostic(call_id=f"locale:{tspec.dialect}", message=f"Invalid dialect bundle '{d_uri}': {exc}"))
+    return (frozenset(def_keys), dialect_keys, diags)
+
+
+@dataclass(frozen=True, slots=True)
+class _DocCompileInput:
+    doc_id: str
+    text: str
+    source_uri: SemanticUri
+    output_uri: Optional[SemanticUri]
+    active_targets: tuple[str, ...]
+
+
+def _dispatch_macro_batch(
+    mctx: BuiltinMacroContext,
+    macro_name: str,
+    spec: MacroSpec,
+    req: MacroEvalRequest,
+    *,
+    known_standards: frozenset[str],
+    known_templates: frozenset[str],
+) -> MacroEvalResult:
+    tid_str = spec.task.value
+    if tid_str == "agents-workflow.macro_ignore":
+        return eval_macro_ignore(req)
+    if tid_str == "agents-workflow.macro_slot":
+        return eval_macro_slot(mctx, req)
+    if tid_str == "agents-workflow.macro_include":
+        return eval_macro_include(mctx, req)
+    if tid_str == "agents-workflow.macro_literal":
+        return eval_macro_literal(req)
+    if tid_str == "agents-workflow.macro_if":
+        return eval_macro_if(mctx, req)
+    if tid_str == "agents-workflow.macro_path":
+        return eval_macro_path(mctx, req, known_standards=known_standards, known_templates=known_templates)
+    if tid_str == "agents-workflow.macro_locale":
+        return eval_macro_locale(mctx, req)
+    if tid_str == "agents-workflow.macro_skill":
+        return eval_macro_skill(mctx, req)
+    ref = TaskRef(task_id=spec.task, input_type=MacroEvalRequest, output_type=MacroEvalResult)
+    outcome = mctx.ctx.call(ref, req)
+    if not outcome.ok or outcome.value is None:
+        err_msg = outcome.error.message if outcome.error is not None else f"Macro task '{tid_str}' failed."
+        return MacroEvalResult(
+            diagnostics=tuple(
+                MacroDiagnostic(call_id=it.call_id, line=it.line, message=f"Macro '@{{{macro_name}}}' task failed: {err_msg}")
+                for it in req.items
+            )
+        )
+    return outcome.value
+
+
+def _run_stage_batch(
+    mctx: BuiltinMacroContext,
+    docs: Sequence[_DocCompileInput],
+    macro_specs: Mapping[str, MacroSpec],
+    *,
+    stage: Literal["stage1", "stage2"],
+    known_standards: frozenset[str] = frozenset(),
+    known_templates: frozenset[str] = frozenset(),
+) -> tuple[dict[str, str], list[MacroDiagnostic]]:
+    cur_texts: dict[str, str] = {d.doc_id: d.text for d in docs}
+    doc_meta: dict[str, _DocCompileInput] = {d.doc_id: d for d in docs}
+    diags: list[MacroDiagnostic] = []
+    dirty_ids: list[str] = [d.doc_id for d in docs]
+
+    for pass_idx in range(_MAX_STAGE_PASSES):
+        candidates = [did for did in dirty_ids if "@{" in cur_texts[did]]
+        if not candidates:
+            break
+        region_items = tuple(MarkdownRegionItem(path=did, content=cur_texts[did]) for did in candidates)
+        regions_by_id = query_markdown_regions_chunked(mctx.ctx, region_items)
+
+        parsed_by_doc: dict[str, tuple[ParsedMacroInvocation, ...]] = {}
+        grouped_items: dict[str, list[tuple[str, ParsedMacroInvocation, MacroCallItem]]] = {}
+
+        for did in candidates:
+            text = cur_texts[did]
+            raw_bytes = text.encode("utf-8")
+            regs = regions_by_id[did].regions if did in regions_by_id else ()
+            html_spans = extract_html_comment_byte_spans(raw_bytes, regs)
+            invs, p_diags = parse_macro_invocations(text, macro_specs, stage=stage, html_comment_spans=html_spans)
+            for pd in p_diags:
+                diags.append(
+                    MacroDiagnostic(
+                        call_id=f"{did}:{pd.call_id}",
+                        line=pd.line,
+                        message=f"[{did}] {pd.message}",
+                        fix_hint=pd.fix_hint,
+                        severity=pd.severity,
+                    )
+                )
+            if not invs:
+                continue
+            parsed_by_doc[did] = invs
+            meta = doc_meta[did]
+            for inv_i, inv in enumerate(invs):
+                call_id = f"{did}#{pass_idx}:{inv_i}"
+                b_off = len(text[: inv.start_char].encode("utf-8"))
+                enclosing = _classify_enclosing_region(b_off, regs)
+                item = MacroCallItem(
+                    call_id=call_id,
+                    source_uri=meta.source_uri,
+                    output_uri=meta.output_uri,
+                    line=inv.line,
+                    enclosing_region=enclosing,
+                    active_targets=meta.active_targets,
+                    args=inv.args,
+                    kwargs=inv.kwargs,
+                    branches=inv.branches,
+                )
+                grouped_items.setdefault(inv.macro_name, []).append((did, inv, item))
+
+        if not grouped_items:
+            break
+
+        resolved_by_doc: dict[str, list[tuple[ParsedMacroInvocation, str]]] = {}
+        for mname in sorted(grouped_items.keys()):
+            entries = grouped_items[mname]
+            spec = macro_specs[mname]
+            req = MacroEvalRequest(macro_name=mname, stage=stage, items=tuple(e[2] for e in entries))
+            res = _dispatch_macro_batch(
+                mctx, mname, spec, req, known_standards=known_standards, known_templates=known_templates
+            )
+            for rd in res.diagnostics:
+                diags.append(rd)
+            for did, inv, item in entries:
+                if item.call_id in res.per_target_values:
+                    rep_str = _merge_target_values(item.active_targets, res.per_target_values[item.call_id], item.enclosing_region)
+                    resolved_by_doc.setdefault(did, []).append((inv, rep_str))
+                elif item.call_id in res.values:
+                    resolved_by_doc.setdefault(did, []).append((inv, res.values[item.call_id]))
+
+        next_dirty: list[str] = []
+        for did, pairs in resolved_by_doc.items():
+            text = cur_texts[did]
+            raw_bytes = text.encode("utf-8")
+            edits: list[ByteEdit] = []
+            for inv, rep_str in pairs:
+                if inv.kind == "call" and rep_str == "" and inv.is_standalone:
+                    s_c, e_c = inv.standalone_start, inv.standalone_end
+                else:
+                    s_c, e_c = inv.start_char, inv.end_char
+                s_b = len(text[:s_c].encode("utf-8"))
+                e_b = len(text[:e_c].encode("utf-8"))
+                edits.append(ByteEdit(start_byte=s_b, end_byte=e_b, replacement=rep_str.encode("utf-8")))
+            new_text = apply_byte_edits(raw_bytes, edits).decode("utf-8")
+            if new_text != text:
+                cur_texts[did] = new_text
+                next_dirty.append(did)
+        dirty_ids = next_dirty
+        if not dirty_ids:
+            break
+    else:
+        for did in dirty_ids:
+            if "@{" in cur_texts[did]:
+                diags.append(
+                    MacroDiagnostic(
+                        call_id=f"cycle:{did}",
+                        message=f"[{did}] Exceeded max {stage} macro expansion passes ({_MAX_STAGE_PASSES}); possible include/slot cycle.",
+                    )
+                )
+
+    return (cur_texts, diags)
+
+
+@dataclass(frozen=True, slots=True)
+class _LoadedPackagingState:
+    skills: dict[str, SkillSpec]
+    standards: dict[str, AssetSpec]
+    templates: dict[str, AssetSpec]
+    tokens: dict[str, TokenSpec]
+    inserts: tuple[InsertSpec, ...]
+    insert_owners: tuple[str, ...]
+    macros: dict[str, MacroSpec]
+    targets: dict[str, TargetSpec]
+
+
+def _decode_uri(raw: JsonValue) -> SemanticUri:
+    if type(raw) is not str:
+        raise ValueError(f"Expected URI string, got {type(raw).__name__}")
+    return SemanticUri.parse(raw)
+
+
+def _merge_donor_overlay(state: _LoadedPackagingState, overlay: DonorCompileOverlay) -> _LoadedPackagingState:
+    raw = overlay.raw_contributes
+    skills = dict(state.skills)
+    standards = dict(state.standards)
+    templates = dict(state.templates)
+    tokens = dict(state.tokens)
+    inserts = list(state.inserts)
+    owners = list(state.insert_owners)
+    macros = dict(state.macros)
+    targets = dict(state.targets)
+
+    raw_skills = raw.get("skills")
+    if isinstance(raw_skills, Mapping):
+        for sid, sval in raw_skills.items():
+            if not isinstance(sval, Mapping):
+                continue
+            prev = skills.get(str(sid))
+            src = _decode_uri(sval["source"]) if sval.get("source") is not None else (prev.source if prev else None)
+            aff = bool(sval["apply_affix"]) if "apply_affix" in sval else (prev.apply_affix if prev else True)
+            refs = dict(prev.references) if prev else {}
+            scripts = dict(prev.scripts) if prev else {}
+            assets = dict(prev.assets) if prev else {}
+            for bucket, key_name in ((refs, "references"), (scripts, "scripts"), (assets, "assets")):
+                rmap = sval.get(key_name)
+                if isinstance(rmap, Mapping):
+                    for rk, rv in rmap.items():
+                        bucket[str(rk)] = _decode_uri(rv)
+            skills[str(sid)] = SkillSpec(source=src, apply_affix=aff, references=refs, scripts=scripts, assets=assets)
+
+    for key_name, target_dict in (("standards", standards), ("templates", templates)):
+        rmap = raw.get(key_name)
+        if isinstance(rmap, Mapping):
+            for ak, av in rmap.items():
+                if isinstance(av, Mapping) and av.get("source") is not None:
+                    target_dict[str(ak)] = AssetSpec(source=_decode_uri(av["source"]), description=str(av.get("description", "")))
+
+    raw_tokens = raw.get("tokens")
+    if isinstance(raw_tokens, Mapping):
+        for tk, tv in raw_tokens.items():
+            if isinstance(tv, Mapping):
+                tokens[str(tk)] = TokenSpec(description=str(tv.get("description", "")))
+
+    raw_inserts = raw.get("inserts")
+    if isinstance(raw_inserts, (list, tuple)):
+        for iv in raw_inserts:
+            if not isinstance(iv, Mapping):
+                continue
+            mode_s = str(iv.get("mode", "below"))
+            mode_lit: Literal["above", "replace", "below"] = (
+                "above" if mode_s == "above" else ("replace" if mode_s == "replace" else "below")
+            )
+            inserts.append(
+                InsertSpec(
+                    token=str(iv.get("token", "")),
+                    mode=mode_lit,
+                    uri=_decode_uri(iv["uri"]) if iv.get("uri") is not None else None,
+                    const=str(iv["const"]) if iv.get("const") is not None else None,
+                )
+            )
+            owners.append(overlay.module_id)
+
+    return _LoadedPackagingState(
+        skills=skills,
+        standards=standards,
+        templates=templates,
+        tokens=tokens,
+        inserts=tuple(inserts),
+        insert_owners=tuple(owners),
+        macros=macros,
+        targets=targets,
+    )
+
+
+def _load_packaging_state(
+    ctx: TaskContext,
+    donor_overlay: Optional[DonorCompileOverlay] = None,
+) -> _LoadedPackagingState:
+    agg = ctx.load_contributes()
+    skills = dict(agg.decode_point("skills", dict[str, SkillSpec])) if agg.has_point("skills") else {}
+    standards = dict(agg.decode_point("standards", dict[str, AssetSpec])) if agg.has_point("standards") else {}
+    templates = dict(agg.decode_point("templates", dict[str, AssetSpec])) if agg.has_point("templates") else {}
+    tokens = dict(agg.decode_point("tokens", dict[str, TokenSpec])) if agg.has_point("tokens") else {}
+    inserts = agg.decode_point("inserts", tuple[InsertSpec, ...]) if agg.has_point("inserts") else ()
+    macros = dict(agg.decode_point("macros", dict[str, MacroSpec])) if agg.has_point("macros") else {}
+    targets = dict(agg.decode_point("targets", dict[str, TargetSpec])) if agg.has_point("targets") else {}
+
+    insert_owners: list[str] = []
+    for idx in range(len(inserts)):
+        entry = agg.provenance.origin_for(f"/inserts/{idx}")
+        insert_owners.append(entry.final_owner if entry is not None else "module")
+
+    state = _LoadedPackagingState(
+        skills=skills,
+        standards=standards,
+        templates=templates,
+        tokens=tokens,
+        inserts=inserts,
+        insert_owners=tuple(insert_owners),
+        macros=macros,
+        targets=targets,
+    )
+    if donor_overlay is not None:
+        state = _merge_donor_overlay(state, donor_overlay)
+    return state
+
+
+def _validate_macro_registry(macros: Mapping[str, MacroSpec]) -> list[MacroDiagnostic]:
+    diags: list[MacroDiagnostic] = []
+    span_names = {k for k, v in macros.items() if v.kind == "span"}
+    for mname, spec in sorted(macros.items()):
+        if mname.endswith(".begin") or mname.endswith(".end"):
+            diags.append(
+                MacroDiagnostic(
+                    call_id=f"macro:{mname}",
+                    message=f"Macro name '{mname}' uses reserved suffix '.begin' or '.end'.",
+                )
+            )
+        if spec.kind == "call":
+            for sp in span_names:
+                if mname.startswith(f"{sp}."):
+                    diags.append(
+                        MacroDiagnostic(
+                            call_id=f"macro:{mname}",
+                            message=f"Call macro '{mname}' collides with span macro namespace '{sp}.*'.",
+                        )
+                    )
+    return diags
+
+
+def _collect_dir_children(ctx: TaskContext, dir_uri: SemanticUri, *, recursive: bool) -> dict[str, SemanticUri]:
+    out: dict[str, SemanticUri] = {}
+    if not ctx.vfs.exists(dir_uri):
+        return out
+    base_rel = dir_uri.rel_path.rstrip("/")
+    for ent in ctx.vfs.iter_entries(dir_uri, recursive=recursive):
+        st = ctx.vfs.stat(ent)
+        if not st.exists or st.is_dir:
+            continue
+        ent_rel = ent.rel_path
+        rel = ent_rel[len(base_rel) + 1 :] if base_rel and ent_rel.startswith(f"{base_rel}/") else ent.name
+        if rel:
+            out[rel] = ent
+    return out
+
+
+def _group_skills_dirs(
+    targets: Mapping[str, TargetSpec],
+    active_targets: tuple[str, ...],
+) -> list[tuple[SemanticUri, tuple[str, ...]]]:
+    grouped: dict[str, tuple[SemanticUri, list[str]]] = {}
+    for tid in active_targets:
+        tspec = targets.get(tid)
+        if tspec is None or tspec.skills_dir is None:
+            continue
+        key = str(tspec.skills_dir)
+        if key not in grouped:
+            grouped[key] = (tspec.skills_dir, [])
+        grouped[key][1].append(tid)
+    return [(uri, tuple(tids)) for uri, tids in grouped.values()]
+
+
+def _group_entry_projections(
+    targets: Mapping[str, TargetSpec],
+    active_targets: tuple[str, ...],
+) -> tuple[list[tuple[EntryProjectionSpec, tuple[str, ...]]], list[MacroDiagnostic]]:
+    grouped: dict[str, tuple[EntryProjectionSpec, list[str]]] = {}
+    diags: list[MacroDiagnostic] = []
+    for tid in active_targets:
+        tspec = targets.get(tid)
+        if tspec is None:
+            continue
+        for ep in tspec.entries:
+            key = str(ep.target)
+            prev = grouped.get(key)
+            if prev is None:
+                grouped[key] = (ep, [tid])
+            else:
+                prev_ep, tids = prev
+                if (prev_ep.source, prev_ep.mode, prev_ep.marker) != (ep.source, ep.mode, ep.marker):
+                    diags.append(
+                        MacroDiagnostic(
+                            call_id=f"entry:{key}",
+                            message=(
+                                f"Conflicting EntryProjectionSpec on '{key}' between targets "
+                                f"{tids[0]!r} and {tid!r} (source/mode/marker mismatch)."
+                            ),
+                        )
+                    )
+                    continue
+                tids.append(tid)
+    return ([(ep, tuple(tids)) for ep, tids in grouped.values()], diags)
+
+
+def _standard_output_name(asset_id: str, spec: AssetSpec) -> str:
+    if asset_id.endswith(".md"):
+        return asset_id
+    src_name = spec.source.name
+    return src_name if src_name.endswith(".md") else f"{asset_id}.md"
+
+
+def _template_output_name(asset_id: str, spec: AssetSpec) -> str:
+    if asset_id.endswith(".tmpl.md"):
+        return asset_id
+    src_name = spec.source.name
+    if src_name.endswith(".tmpl.md"):
+        return src_name
+    stem = asset_id[:-3] if asset_id.endswith(".md") else asset_id
+    return f"{stem}.tmpl.md"
+
+
+def compile_workspace_bundle(
+    ctx: TaskContext,
+    *,
+    target_filter: Optional[str] = None,
+    donor_overlay: Optional[DonorCompileOverlay] = None,
+) -> CompiledWorkspaceBundle:
+    """Compile all Tier 1, Tier 2, and Tier 3 workflow assets purely in memory with 9 static gates."""
+    aw_cfg = ctx.load_config(AwConfig)
+    state = _load_packaging_state(ctx, donor_overlay=donor_overlay)
+    diags: list[MacroDiagnostic] = []
+    diags.extend(_validate_macro_registry(state.macros))
+
+    raw_targets = (target_filter,) if target_filter else aw_cfg.release_targets
+    active_targets_list: list[str] = []
+    for tid in raw_targets:
+        if tid not in state.targets:
+            diags.append(
+                MacroDiagnostic(
+                    call_id=f"target:{tid}",
+                    message=f"Unknown release target '{tid}'.",
+                    fix_hint=f"Registered targets: {', '.join(sorted(state.targets.keys()))}.",
+                )
+            )
+            continue
+        if tid not in active_targets_list:
+            active_targets_list.append(tid)
+    active_targets = tuple(active_targets_list)
+
+    def_keys, dialect_keys, loc_diags = _load_locale_key_sets(ctx, state.targets, active_targets)
+    diags.extend(loc_diags)
+
+    entry_groups, ep_diags = _group_entry_projections(state.targets, active_targets)
+    diags.extend(ep_diags)
+    skill_dir_groups = _group_skills_dirs(state.targets, active_targets)
+
+    valid_skill_flags: dict[str, bool] = {}
+    for sid, sspec in sorted(state.skills.items()):
+        if sspec.source is None:
+            diags.append(MacroDiagnostic(call_id=f"skill:{sid}", message=f"Skill '{sid}' is missing required 'source' URI."))
+            continue
+        skill_md_uri = sspec.source.join("SKILL.md")
+        if not ctx.vfs.exists(skill_md_uri):
+            diags.append(MacroDiagnostic(call_id=f"skill:{sid}", message=f"Skill '{sid}' missing SKILL.md at '{skill_md_uri}'."))
+            continue
+        for rk in sorted(sspec.references.keys()):
+            if "/" in rk or "\\" in rk or not rk.endswith(".md"):
+                diags.append(
+                    MacroDiagnostic(
+                        call_id=f"skill:{sid}:ref:{rk}",
+                        message=f"Skill '{sid}' reference key '{rk}' must be a 1-level-deep '*.md' filename.",
+                    )
+                )
+        valid_skill_flags[sid] = sspec.apply_affix
+
+    try:
+        eff_names = resolve_effective_skill_names(valid_skill_flags, aw_cfg.skill_prefix, aw_cfg.skill_postfix)
+    except ValueError as exc:
+        diags.append(MacroDiagnostic(call_id="affix", message=str(exc)))
+        eff_names = {sid: sid for sid in valid_skill_flags}
+
+    std_names = {aid: _standard_output_name(aid, sp) for aid, sp in state.standards.items()}
+    tmpl_names = {aid: _template_output_name(aid, sp) for aid, sp in state.templates.items()}
+    known_stds = frozenset(std_names.values())
+    known_tmpls = frozenset(tmpl_names.values())
+
+    managed_skill_dir_rels: list[str] = []
+    for sdir_uri, _tids in skill_dir_groups:
+        if sdir_uri.scheme == "project":
+            base_r = sdir_uri.rel_path.strip("/")
+            for sid in sorted(eff_names.keys()):
+                managed_skill_dir_rels.append(f"{base_r}/{eff_names[sid]}")
+
+    return _compile_all_tiers(
+        ctx=ctx,
+        aw_cfg=aw_cfg,
+        state=state,
+        active_targets=active_targets,
+        skill_dir_groups=skill_dir_groups,
+        entry_groups=entry_groups,
+        eff_names=eff_names,
+        std_names=std_names,
+        tmpl_names=tmpl_names,
+        known_stds=known_stds,
+        known_tmpls=known_tmpls,
+        def_keys=def_keys,
+        dialect_keys=dialect_keys,
+        managed_skill_dir_rels=tuple(sorted(set(managed_skill_dir_rels))),
+        initial_diags=diags,
+    )
+
+
+def _compile_all_tiers(
+    *,
+    ctx: TaskContext,
+    aw_cfg: AwConfig,
+    state: _LoadedPackagingState,
+    active_targets: tuple[str, ...],
+    skill_dir_groups: Sequence[tuple[SemanticUri, tuple[str, ...]]],
+    entry_groups: Sequence[tuple[EntryProjectionSpec, tuple[str, ...]]],
+    eff_names: Mapping[str, str],
+    std_names: Mapping[str, str],
+    tmpl_names: Mapping[str, str],
+    known_stds: frozenset[str],
+    known_tmpls: frozenset[str],
+    def_keys: frozenset[str],
+    dialect_keys: Mapping[str, frozenset[str]],
+    managed_skill_dir_rels: tuple[str, ...],
+    initial_diags: list[MacroDiagnostic],
+) -> CompiledWorkspaceBundle:
+    diags = list(initial_diags)
+    artifacts: list[CompiledFileArtifact] = []
+    skill_descriptions: dict[str, str] = {}
+
+    s1_mctx = BuiltinMacroContext(
+        ctx=ctx,
+        aw_config=aw_cfg,
+        tokens=state.tokens,
+        inserts=state.inserts,
+        insert_owners=state.insert_owners,
+        targets=state.targets,
+        skills=state.skills,
+        live_skills=frozenset(eff_names.keys()),
+        eff_skill_names=eff_names,
+        locale_def_keys=def_keys,
+        locale_dialect_keys=dialect_keys,
+    )
+
+    skill_s1_docs: list[_DocCompileInput] = []
+    skill_doc_info: dict[str, tuple[str, SemanticUri, tuple[str, ...]]] = {}
+    for sid in sorted(eff_names.keys()):
+        sspec = state.skills[sid]
+        if sspec.source is None:
+            continue
+        src_u = sspec.source.join("SKILL.md")
+        raw_txt = ctx.vfs.read_text(src_u)
+        if not has_frontmatter_delimiters(raw_txt):
+            diags.append(
+                MacroDiagnostic(call_id=f"fm:{sid}", message=f"Skill '{sid}' SKILL.md is missing '---' frontmatter delimiters.")
+            )
+            continue
+        groups_to_run = skill_dir_groups if skill_dir_groups else ((SemanticUri("project", ".agents/skills"), active_targets),)
+        for g_idx, (sdir_u, g_tids) in enumerate(groups_to_run):
+            did = f"skill:{sid}@{g_idx}"
+            out_u = sdir_u.join(eff_names[sid]).join("SKILL.md")
+            skill_s1_docs.append(_DocCompileInput(did, raw_txt, src_u, out_u, g_tids))
+            skill_doc_info[did] = (sid, out_u, g_tids)
+
+    skill_after_s1, d_s1 = _run_stage_batch(s1_mctx, skill_s1_docs, state.macros, stage="stage1")
+    diags.extend(d_s1)
+
+    live_skills: frozenset[str] = frozenset(eff_names.keys())
+    skill_after_s2: dict[str, str] = {}
+    last_s2_diags: list[MacroDiagnostic] = []
+    for _pass in range(_MAX_LIVENESS_PASSES):
+        s2_mctx = BuiltinMacroContext(
+            ctx=ctx,
+            aw_config=aw_cfg,
+            tokens=state.tokens,
+            inserts=state.inserts,
+            insert_owners=state.insert_owners,
+            targets=state.targets,
+            skills=state.skills,
+            live_skills=live_skills,
+            eff_skill_names=eff_names,
+            locale_def_keys=def_keys,
+            locale_dialect_keys=dialect_keys,
+            installed_cache=s1_mctx.installed_cache,
+            config_cache=s1_mctx.config_cache,
+            phys_cache=s1_mctx.phys_cache,
+        )
+        s2_inputs = [
+            _DocCompileInput(d.doc_id, skill_after_s1[d.doc_id], d.source_uri, d.output_uri, d.active_targets)
+            for d in skill_s1_docs
+        ]
+        skill_after_s2, last_s2_diags = _run_stage_batch(
+            s2_mctx, s2_inputs, state.macros, stage="stage2", known_standards=known_stds, known_templates=known_tmpls
+        )
+        next_live = frozenset(
+            skill_doc_info[did][0]
+            for did, out_txt in skill_after_s2.items()
+            if out_txt.strip() != ""
+        )
+        if next_live == live_skills:
+            break
+        live_skills = next_live
+    diags.extend(last_s2_diags)
+
+    final_mctx = BuiltinMacroContext(
+        ctx=ctx,
+        aw_config=aw_cfg,
+        tokens=state.tokens,
+        inserts=state.inserts,
+        insert_owners=state.insert_owners,
+        targets=state.targets,
+        skills=state.skills,
+        live_skills=live_skills,
+        eff_skill_names=eff_names,
+        locale_def_keys=def_keys,
+        locale_dialect_keys=dialect_keys,
+        installed_cache=s1_mctx.installed_cache,
+        config_cache=s1_mctx.config_cache,
+        phys_cache=s1_mctx.phys_cache,
+    )
+
+    compiled_skill_md_by_key: dict[tuple[str, str], str] = {}
+    for did, out_txt in skill_after_s2.items():
+        if not out_txt.strip():
+            continue
+        sid, out_u, _g_tids = skill_doc_info[did]
+        try:
+            pfm = parse_frontmatter(out_txt)
+            fm_name = pfm.fields.get("name")
+            fm_desc = pfm.fields.get("description")
+            if fm_name != sid:
+                diags.append(
+                    MacroDiagnostic(
+                        call_id=f"fm:{sid}",
+                        message=f"Skill '{sid}' SKILL.md frontmatter name {fm_name!r} does not match skill id '{sid}'.",
+                    )
+                )
+                continue
+            if type(fm_desc) is not str or not fm_desc.strip():
+                diags.append(
+                    MacroDiagnostic(
+                        call_id=f"fm:{sid}",
+                        message=f"Skill '{sid}' SKILL.md frontmatter must declare a non-empty 'description'.",
+                    )
+                )
+                continue
+            skill_descriptions[sid] = fm_desc.strip()
+            rewritten = rewrite_frontmatter_name(out_txt, eff_names[sid])
+        except ValueError as exc:
+            diags.append(MacroDiagnostic(call_id=f"fm:{sid}", message=f"Skill '{sid}' invalid Post-Stage-2 YAML frontmatter: {exc}"))
+            continue
+        compiled_skill_md_by_key[(sid, str(out_u.parent))] = rewritten
+        if skill_dir_groups:
+            artifacts.append(CompiledFileArtifact(out_u, 2, "skill_md", rewritten.encode("utf-8")))
+
+    _compile_skill_companions_and_other_tiers(
+        ctx=ctx,
+        aw_cfg=aw_cfg,
+        state=state,
+        final_mctx=final_mctx,
+        active_targets=active_targets,
+        skill_dir_groups=skill_dir_groups,
+        entry_groups=entry_groups,
+        eff_names=eff_names,
+        live_skills=live_skills,
+        std_names=std_names,
+        tmpl_names=tmpl_names,
+        known_stds=known_stds,
+        known_tmpls=known_tmpls,
+        compiled_skill_md_by_key=compiled_skill_md_by_key,
+        artifacts=artifacts,
+        diags=diags,
+    )
+
+    return CompiledWorkspaceBundle(
+        artifacts=tuple(sorted(artifacts, key=lambda a: (a.tier, str(a.output_uri)))),
+        active_targets=active_targets,
+        live_skills=live_skills,
+        eff_skill_names=eff_names,
+        managed_skill_dir_rels=managed_skill_dir_rels,
+        diagnostics=tuple(diags),
+        skill_descriptions=skill_descriptions,
+    )
+
+
+def _compile_skill_companions_and_other_tiers(
+    *,
+    ctx: TaskContext,
+    aw_cfg: AwConfig,
+    state: _LoadedPackagingState,
+    final_mctx: BuiltinMacroContext,
+    active_targets: tuple[str, ...],
+    skill_dir_groups: Sequence[tuple[SemanticUri, tuple[str, ...]]],
+    entry_groups: Sequence[tuple[EntryProjectionSpec, tuple[str, ...]]],
+    eff_names: Mapping[str, str],
+    live_skills: frozenset[str],
+    std_names: Mapping[str, str],
+    tmpl_names: Mapping[str, str],
+    known_stds: frozenset[str],
+    known_tmpls: frozenset[str],
+    compiled_skill_md_by_key: Mapping[tuple[str, str], str],
+    artifacts: list[CompiledFileArtifact],
+    diags: list[MacroDiagnostic],
+) -> None:
+    text_docs: list[_DocCompileInput] = []
+    text_meta: dict[str, tuple[Literal[1, 2, 3], Literal["entry_inject", "entry_copy", "skill_ref", "standard", "template"], SemanticUri, str, Optional[tuple[str, str, str]]]] = {}
+
+    for sid in sorted(live_skills):
+        sspec = state.skills[sid]
+        if sspec.source is None:
+            continue
+        merged_refs = _collect_dir_children(ctx, sspec.source.join("references"), recursive=False)
+        for rk, ru in sspec.references.items():
+            if "/" not in rk and "\\" not in rk:
+                merged_refs[rk] = ru
+        merged_scripts = _collect_dir_children(ctx, sspec.source.join("scripts"), recursive=True)
+        for sk, su in sspec.scripts.items():
+            merged_scripts[sk] = su
+        merged_assets = _collect_dir_children(ctx, sspec.source.join("assets"), recursive=True)
+        for ak, au in sspec.assets.items():
+            merged_assets[ak] = au
+
+        for g_idx, (sdir_u, g_tids) in enumerate(skill_dir_groups):
+            skill_root = sdir_u.join(eff_names[sid])
+            if (sid, str(skill_root)) not in compiled_skill_md_by_key:
+                continue
+            for rk, ru in sorted(merged_refs.items()):
+                if not ctx.vfs.exists(ru):
+                    diags.append(MacroDiagnostic(call_id=f"ref:{sid}:{rk}", message=f"Skill '{sid}' reference URI not found: '{ru}'."))
+                    continue
+                did = f"ref:{sid}:{rk}@{g_idx}"
+                out_u = skill_root.join("references").join(rk)
+                text_docs.append(_DocCompileInput(did, ctx.vfs.read_text(ru), ru, out_u, g_tids))
+                text_meta[did] = (2, "skill_ref", out_u, "", (sid, str(skill_root), rk))
+            for sk, su in sorted(merged_scripts.items()):
+                if not ctx.vfs.exists(su):
+                    diags.append(MacroDiagnostic(call_id=f"script:{sid}:{sk}", message=f"Skill '{sid}' script URI not found: '{su}'."))
+                    continue
+                artifacts.append(CompiledFileArtifact(skill_root.join("scripts").join(sk), 2, "skill_script", ctx.vfs.read_bytes(su), executable=True))
+            for ak, au in sorted(merged_assets.items()):
+                if not ctx.vfs.exists(au):
+                    diags.append(MacroDiagnostic(call_id=f"asset:{sid}:{ak}", message=f"Skill '{sid}' asset URI not found: '{au}'."))
+                    continue
+                artifacts.append(CompiledFileArtifact(skill_root.join("assets").join(ak), 2, "skill_asset", ctx.vfs.read_bytes(au), executable=False))
+
+    std_src_by_name: dict[str, SemanticUri] = {}
+    for aid, aspec in sorted(state.standards.items()):
+        if not ctx.vfs.exists(aspec.source):
+            diags.append(MacroDiagnostic(call_id=f"std:{aid}", message=f"Standard '{aid}' source not found: '{aspec.source}'."))
+            continue
+        fname = std_names[aid]
+        std_src_by_name[fname] = aspec.source
+        out_u = SemanticUri("storage.local", f"agents-workflow/published/standards/{fname}")
+        did = f"std:{fname}"
+        text_docs.append(_DocCompileInput(did, ctx.vfs.read_text(aspec.source), aspec.source, out_u, active_targets))
+        text_meta[did] = (3, "standard", out_u, "", None)
+
+    for aid, aspec in sorted(state.templates.items()):
+        if not ctx.vfs.exists(aspec.source):
+            diags.append(MacroDiagnostic(call_id=f"tmpl:{aid}", message=f"Template '{aid}' source not found: '{aspec.source}'."))
+            continue
+        fname = tmpl_names[aid]
+        out_u = SemanticUri("storage.local", f"agents-workflow/published/templates/{fname}")
+        did = f"tmpl:{fname}"
+        text_docs.append(_DocCompileInput(did, ctx.vfs.read_text(aspec.source), aspec.source, out_u, active_targets))
+        text_meta[did] = (3, "template", out_u, "", None)
+
+    if aw_cfg.enable_entry_projection:
+        for e_idx, (ep, e_tids) in enumerate(entry_groups):
+            src_raw = ep.source
+            src_u: Optional[SemanticUri] = None
+            if src_raw.startswith("standard://"):
+                src_u = std_src_by_name.get(src_raw[len("standard://") :].strip("/"))
+            else:
+                try:
+                    cand_u = SemanticUri.parse(src_raw)
+                    if ctx.vfs.exists(cand_u):
+                        src_u = cand_u
+                except ValueError:
+                    src_u = None
+            if src_u is None:
+                diags.append(MacroDiagnostic(call_id=f"entry:{e_idx}", message=f"Entry projection source '{src_raw}' not found."))
+                continue
+            did = f"entry:{e_idx}:{ep.target}"
+            kind_val: Literal["entry_inject", "entry_copy"] = "entry_inject" if ep.mode == "inject" else "entry_copy"
+            text_docs.append(_DocCompileInput(did, ctx.vfs.read_text(src_u), src_u, ep.target, e_tids))
+            text_meta[did] = (1, kind_val, ep.target, ep.marker, None)
+
+    after_s1, d1 = _run_stage_batch(final_mctx, text_docs, state.macros, stage="stage1")
+    diags.extend(d1)
+    s2_docs = [_DocCompileInput(d.doc_id, after_s1[d.doc_id], d.source_uri, d.output_uri, d.active_targets) for d in text_docs]
+    after_s2, d2 = _run_stage_batch(
+        final_mctx, s2_docs, state.macros, stage="stage2", known_standards=known_stds, known_templates=known_tmpls
+    )
+    diags.extend(d2)
+
+    for did, out_txt in after_s2.items():
+        if not out_txt.strip():
+            continue
+        tier, kind, out_u, marker, ref_info = text_meta[did]
+        if ref_info is not None:
+            sid, skill_root_s, ref_name = ref_info
+            skill_md_txt = compiled_skill_md_by_key.get((sid, skill_root_s), "")
+            if f"references/{ref_name}" not in skill_md_txt and ref_name not in skill_md_txt:
+                diags.append(
+                    MacroDiagnostic(
+                        call_id=f"orphan_ref:{sid}:{ref_name}",
+                        message=f"Skill '{sid}' reference 'references/{ref_name}' is not referenced in SKILL.md.",
+                        fix_hint=f"Link './references/{ref_name}' from '{sid}/SKILL.md' or a slot insert.",
+                        severity="WARN",
+                    )
+                )
+        artifacts.append(CompiledFileArtifact(out_u, tier, kind, out_txt.encode("utf-8"), marker=marker))

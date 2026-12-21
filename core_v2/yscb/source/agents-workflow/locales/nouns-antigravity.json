@@ -1,0 +1,9 @@
+{
+  "agent_tool.view_file": "read_file",
+  "agent_tool.file_read_range": "read_file (StartLine/EndLine)",
+  "agent_tool.file_edit": "edit_file / write_file",
+  "agent_tool.grep_search": "grep_search",
+  "agent_tool.run_command": "run_command",
+  "agent_tool.shell_bg_daemon": "run_command (IsDaemon: true)",
+  "agent_syntax.skill_trigger": "/{name}"
+}

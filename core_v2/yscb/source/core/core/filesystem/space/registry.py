@@ -18,7 +18,8 @@ import stat
 import threading
 import time
 from types import MappingProxyType
-from typing import Callable, Final, Iterator, Mapping, Optional, Sequence
+from typing import Callable, ClassVar, Final, Iterator, Mapping, Optional, Sequence
+import weakref
 
 from core.filesystem.fs import DEFAULT_WATCHER_IGNORED_DIRS, IGNORED_FS_PREFIXES, has_symlink_raw_path, is_atomic_staging_filename, is_symlink_or_reparse
 from core.filesystem.space.hasher import SPC_BLAKE2B_DIGEST_SIZE, spc_compute_file_hash
@@ -215,20 +216,25 @@ class _SpcRegistrySnapshot:
 
 
 def spc_ensure_space_tables(db: ModuleDatabase) -> None:
-    """接收 ModuleDatabase -> 讀快照檢查五張空間表，缺漏始開寫入交易冪等執行 DDL -> 無回傳；db 型別錯拋 ValueError，SQL 異常上拋。"""
+    """接收 ModuleDatabase -> 寫交易內冪等檢查並補建五張空間表，建表後於無閒置讀者前即刻 checkpoint -> 無回傳；db 型別錯拋 ValueError，SQL 異常上拋。"""
     if not isinstance(db, ModuleDatabase):
         raise ValueError(f"Expected ModuleDatabase, got {db!r}")
-    with db.read_snapshot() as snap:
-        rows = snap.query_all(
+    created = False
+    with db.write_transaction() as tx:
+        rows = tx.query_all(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN "
             "('dynamic_spaces', 'space_snapshots', 'space_files', 'space_change_log', 'consumer_cursors')"
         )
         existing = {require_pure_str(r[0], "table_name") for r in rows}
-    if _SPACE_REQUIRED_TABLES <= existing:
-        return
-    with db.write_transaction() as tx:
-        for ddl in _SPACE_DDL_STATEMENTS:
-            tx.execute(ddl)
+        if not (_SPACE_REQUIRED_TABLES <= existing):
+            for ddl in _SPACE_DDL_STATEMENTS:
+                tx.execute(ddl)
+            created = True
+    if created:
+        try:
+            db.checkpoint(truncate=True)
+        except YscbError:
+            pass
 
 
 def _build_builtin_specs() -> tuple[SpaceSpec, ...]:
@@ -1469,9 +1475,12 @@ def _explain_space_match_recursive(
 
 
 def _load_stateless_dynamic_specs(dynamic_db_path: Optional[HostPath]) -> tuple[SpaceSpec, ...]:
-    """接收可選 dynamic_db_path -> 驗非連結實體檔後以獨立 SQLite 唯讀載入 dynamic_spaces 並容錯解碼排序 -> 遇錯略過，回傳有效 SpaceSpec tuple。"""
+    """接收可選 dynamic_db_path -> 優先讀取同行程活躍 SpaceRegistry 快照（避開 POSIX fcntl 同行程關檔釋鎖與 WAL -shm 破壞），跨行程始以獨立 SQLite 唯讀載入 dynamic_spaces -> 回傳有效 SpaceSpec tuple。"""
     if dynamic_db_path is None:
         return ()
+    in_proc = SpaceRegistry._peek_in_process_dynamic_specs(dynamic_db_path)
+    if in_proc is not None:
+        return in_proc
     raw_db = str(dynamic_db_path)
     if not os.path.isfile(raw_db) or is_symlink_or_reparse(raw_db) or has_symlink_raw_path(raw_db):
         return ()
@@ -1611,6 +1620,21 @@ def _build_stateless_ro_bundles(
 class SpaceRegistry:
     """邏輯檔案空間註冊表，整合四層 SpaceSpec 提供查詢、剪枝列舉與無狀態唯讀匹配。Post-init Invariants：_lock 保護不可變 _snap 切換，無常駐控制代碼。"""
 
+    _ACTIVE_LOCK: ClassVar[threading.Lock] = threading.Lock()
+    _ACTIVE_REGISTRIES: ClassVar[weakref.WeakSet[SpaceRegistry]] = weakref.WeakSet()
+
+    @classmethod
+    def _peek_in_process_dynamic_specs(cls, db_hp: HostPath) -> Optional[tuple[SpaceSpec, ...]]:
+        """查詢同行程內對應 db_hp 且未關閉之 SpaceRegistry 記憶體動態空間快照，避免同行程重複開關 WAL SQLite 破壞 POSIX fcntl 鎖。"""
+        target_key = db_hp.comparison_key
+        with cls._ACTIVE_LOCK:
+            candidates = tuple(cls._ACTIVE_REGISTRIES)
+        for reg in candidates:
+            if not reg._db.is_closed and reg._db.physical_path.comparison_key == target_key:
+                with reg._lock:
+                    return reg._snap.dynamic_specs
+        return None
+
     def __init__(
         self,
         vfs: KernelVfs,
@@ -1638,6 +1662,8 @@ class SpaceRegistry:
             self._overlay_specs,
             authorized_readonly_schemes=self._authorized_readonly_schemes,
         )
+        with SpaceRegistry._ACTIVE_LOCK:
+            SpaceRegistry._ACTIVE_REGISTRIES.add(self)
 
     def _init_overlay_instance(
         self,
@@ -2022,19 +2048,19 @@ class SpaceRegistry:
         reserved_filter: Optional[Callable[[HostPath, str], bool]] = None,
         authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
     ) -> Callable[[HostPath], bool]:
-        """接收 KernelVfs、靜態規格、可選庫路徑與過濾器 -> 驗純型別後編譯 readonly 空間包，回傳共用 _matches_ro_bundle_entry 之無鎖閉包；型別不符拋 ValueError。"""
+        """接收 KernelVfs、靜態規格、可選庫路徑與過濾器 -> 驗純型別後編譯 readonly 空間包，回傳隨動態庫變更自動刷新之閉包；型別不符拋 ValueError。"""
         _validate_stateless_ro_args(vfs, dynamic_db_path, reserved_filter, "build_stateless_readonly_matcher")
-        bundles = _build_stateless_ro_bundles(
+        get_bundles = _make_refreshable_ro_bundle_getter(
             vfs,
             static_specs,
             dynamic_db_path,
             authorized_readonly_schemes=authorized_readonly_schemes,
         )
-        if not bundles:
+        if dynamic_db_path is None and not get_bundles():
             return lambda _hp: False
 
         def _matches_ro(hp: HostPath) -> bool:
-            return any(_matches_ro_bundle_entry(comp, b_snap, hp, reserved_filter) for comp, b_snap in bundles)
+            return any(_matches_ro_bundle_entry(comp, b_snap, hp, reserved_filter) for comp, b_snap in get_bundles())
 
         return _matches_ro
 
@@ -2047,15 +2073,15 @@ class SpaceRegistry:
         reserved_filter: Optional[Callable[[HostPath, str], bool]] = None,
         authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
     ) -> Callable[[HostPath, str], bool]:
-        """接收 KernelVfs、靜態規格、可選庫路徑與過濾器 -> 驗純型別後編譯判定路徑「唯一隸屬呼叫端模組 readonly 空間且無共享」之無鎖閉包；型別不符拋 ValueError。"""
+        """接收 KernelVfs、靜態規格、可選庫路徑與過濾器 -> 驗純型別後編譯判定路徑「唯一隸屬呼叫端模組 readonly 空間且無共享」之閉包（隨動態庫刷新）；型別不符拋 ValueError。"""
         _validate_stateless_ro_args(vfs, dynamic_db_path, reserved_filter, "build_stateless_readonly_owner_matcher")
-        bundles = _build_stateless_ro_bundles(
+        get_bundles = _make_refreshable_ro_bundle_getter(
             vfs,
             static_specs,
             dynamic_db_path,
             authorized_readonly_schemes=authorized_readonly_schemes,
         )
-        if not bundles:
+        if dynamic_db_path is None and not get_bundles():
             return lambda _hp, _owner: False
 
         def _matches_exclusive_owner(hp: HostPath, caller_owner: str) -> bool:
@@ -2065,7 +2091,7 @@ class SpaceRegistry:
                 return False
             matched_caller = False
             try:
-                for comp, b_snap in bundles:
+                for comp, b_snap in get_bundles():
                     if _matches_ro_bundle_entry(
                         comp, b_snap, hp, reserved_filter, propagate_errors=True
                     ):
@@ -2079,6 +2105,73 @@ class SpaceRegistry:
             return matched_caller
 
         return _matches_exclusive_owner
+
+
+def _stat_dynamic_db_token(
+    dynamic_db_path: HostPath,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """讀取動態空間 SQLite 主檔與 WAL 檔之 (mtime_ns, size, ino) 指紋供無狀態匹配器偵測變更。"""
+    raw_db = str(dynamic_db_path)
+    out: list[tuple[int, int, int]] = []
+    for p in (raw_db, f"{raw_db}-wal"):
+        try:
+            st = os.lstat(p)
+            out.append((int(st.st_mtime_ns), int(st.st_size), int(st.st_ino)))
+        except OSError:
+            out.append((-1, -1, -1))
+    return (out[0], out[1])
+
+
+def _compute_ro_refresh_token(dynamic_db_path: HostPath) -> tuple[str, object]:
+    """優先以同行程活躍 SpaceRegistry 記憶體動態規格為快取指紋，跨行程則回退 SQLite 檔案 stat 指紋。"""
+    in_proc = SpaceRegistry._peek_in_process_dynamic_specs(dynamic_db_path)
+    if in_proc is not None:
+        return ("mem", in_proc)
+    return ("disk", _stat_dynamic_db_token(dynamic_db_path))
+
+
+def _make_refreshable_ro_bundle_getter(
+    vfs: KernelVfs,
+    static_specs: Sequence[SpaceSpec],
+    dynamic_db_path: Optional[HostPath],
+    *,
+    authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
+) -> Callable[[], tuple[tuple[_SpcCompiledSpace, _SpcRegistrySnapshot], ...]]:
+    """建構可快取並隨同行程 SpaceRegistry 或 dynamic_db_path 變更自動重編之 readonly 空間包取得器。"""
+    static_tuple = tuple(static_specs)
+    initial_token = _compute_ro_refresh_token(dynamic_db_path) if dynamic_db_path is not None else None
+    initial_bundles = _build_stateless_ro_bundles(
+        vfs,
+        static_tuple,
+        dynamic_db_path,
+        authorized_readonly_schemes=authorized_readonly_schemes,
+    )
+    if dynamic_db_path is None:
+        return lambda: initial_bundles
+
+    state_lock = threading.Lock()
+    cached_token: list[tuple[str, object]] = [
+        initial_token if initial_token is not None else ("disk", ((-1, -1, -1), (-1, -1, -1)))
+    ]
+    cached_bundles: list[tuple[tuple[_SpcCompiledSpace, _SpcRegistrySnapshot], ...]] = [initial_bundles]
+    db_hp = dynamic_db_path
+
+    def _get() -> tuple[tuple[_SpcCompiledSpace, _SpcRegistrySnapshot], ...]:
+        cur_token = _compute_ro_refresh_token(db_hp)
+        with state_lock:
+            if cur_token == cached_token[0]:
+                return cached_bundles[0]
+            rebuilt = _build_stateless_ro_bundles(
+                vfs,
+                static_tuple,
+                db_hp,
+                authorized_readonly_schemes=authorized_readonly_schemes,
+            )
+            cached_token[0] = cur_token
+            cached_bundles[0] = rebuilt
+            return rebuilt
+
+    return _get
 
 
 def _validate_stateless_ro_args(

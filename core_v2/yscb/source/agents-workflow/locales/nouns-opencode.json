@@ -1,0 +1,9 @@
+{
+  "agent_tool.view_file": "read",
+  "agent_tool.file_read_range": "read (offset/limit)",
+  "agent_tool.file_edit": "edit / write",
+  "agent_tool.grep_search": "grep",
+  "agent_tool.run_command": "bash",
+  "agent_tool.shell_bg_daemon": "bash (background)",
+  "agent_syntax.skill_trigger": "@{name}"
+}

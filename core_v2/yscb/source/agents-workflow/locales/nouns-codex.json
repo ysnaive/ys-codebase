@@ -1,0 +1,9 @@
+{
+  "agent_tool.view_file": "read_file",
+  "agent_tool.file_read_range": "read_file",
+  "agent_tool.file_edit": "apply_patch",
+  "agent_tool.grep_search": "rg",
+  "agent_tool.run_command": "exec_command",
+  "agent_tool.shell_bg_daemon": "exec_command (background)",
+  "agent_syntax.skill_trigger": "${name}"
+}
