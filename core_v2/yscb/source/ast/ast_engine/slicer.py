@@ -125,6 +125,70 @@ def _iter_all_symbols(nodes: tuple[SymbolNode, ...]) -> list[SymbolNode]:
     return out
 
 
+def _extract_sig_param_types(signature: str, arg_count: int) -> Optional[tuple[str, ...]]:
+    lpar = signature.find("(")
+    rpar = signature.rfind(")")
+    if lpar < 0 or rpar <= lpar:
+        return () if arg_count == 0 else None
+    inner = signature[lpar + 1 : rpar].strip()
+    if not inner:
+        return ()
+    parts: list[str] = []
+    depth = 0
+    buf: list[str] = []
+    for ch in inner:
+        if ch in "([{<":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]}>":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            seg = "".join(buf).strip()
+            if seg and seg not in ("/", "*"):
+                parts.append(seg)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail and tail not in ("/", "*"):
+        parts.append(tail)
+    if len(parts) == arg_count + 1 and parts[0].split(":", 1)[0].strip() in ("self", "cls", "this"):
+        parts = parts[1:]
+    out: list[str] = []
+    for raw_p in parts:
+        if ":" in raw_p:
+            t_part = raw_p.split(":", 1)[1].split("=", 1)[0].strip()
+            out.append(" ".join(t_part.split()))
+        else:
+            toks = raw_p.split("=", 1)[0].strip().split()
+            if len(toks) >= 2:
+                out.append(" ".join(toks[:-1]))
+            elif toks:
+                out.append(toks[0])
+    return tuple(out)
+
+
+def _callable_matches_param_types(node: SymbolNode, want_types: tuple[str, ...]) -> bool:
+    if node.kind not in _METHOD_KINDS or not isinstance(node.detail, CallableDetail):
+        return False
+    norm_want = tuple(" ".join(p.split()) for p in want_types)
+    if node.detail.arg_count != len(norm_want):
+        return False
+    if not norm_want:
+        return True
+    id_body = node.id.split("#", 1)[0]
+    if id_body.endswith(")") and "(" in id_body:
+        lpar = id_body.rfind("(")
+        inner = id_body[lpar + 1 : -1].strip()
+        id_types = () if not inner else tuple(" ".join(p.split()) for p in inner.split(",") if p.strip())
+        return id_types == norm_want
+    sig_types = _extract_sig_param_types(node.detail.signature, node.detail.arg_count)
+    if sig_types is None:
+        return False
+    return sig_types == norm_want
+
+
 def find_symbols_in_graph(graph: FileSymbolGraph, sel: ParsedSelector) -> list[SymbolNode]:
     """Deterministically match a ParsedSelector inside a single FileSymbolGraph."""
     all_nodes = _iter_all_symbols(graph.root_nodes)
@@ -138,11 +202,8 @@ def find_symbols_in_graph(graph: FileSymbolGraph, sel: ParsedSelector) -> list[S
                     continue
             elif node.kind != sel.kind_filter:
                 continue
-        if sel.param_types is not None:
-            expected_sig = f"({', '.join(sel.param_types)})"
-            if expected_sig not in node.id and isinstance(node.detail, CallableDetail):
-                if node.detail.arg_count != len(sel.param_types):
-                    continue
+        if sel.param_types is not None and not _callable_matches_param_types(node, sel.param_types):
+            continue
         if node.fqn == qname:
             exact.append(node)
         elif node.name == qname or node.fqn.endswith(f".{qname}") or node.fqn.endswith(f"::{qname}"):
@@ -173,7 +234,19 @@ def _build_skeleton(source_bytes: bytes, node: SymbolNode) -> tuple[str, Span, t
         if c_start < start_ln or c_end > end_ln or c_start in fold_map:
             continue
         doc_sp = child.parts.get("doc")
-        header_end = body_sp.start_line if body_sp.start_line > c_start else c_start
+        sig_sp = child.parts.get("signature")
+        if sig_sp is not None and sig_sp.start_line >= c_start and sig_sp.end_line <= c_end:
+            header_end = sig_sp.end_line
+            if body_sp.start_line == header_end + 1 and body_sp.start_line <= c_end:
+                if all_lines[body_sp.start_line - 1].strip().startswith("{"):
+                    header_end = body_sp.start_line
+        elif body_sp.start_line > c_start:
+            if all_lines[body_sp.start_line - 1].strip().startswith("{"):
+                header_end = body_sp.start_line
+            else:
+                header_end = max(c_start, body_sp.start_line - 1)
+        else:
+            header_end = c_start
         if doc_sp is not None and doc_sp.start_line >= c_start and doc_sp.end_line <= c_end:
             fold_map[c_start] = (c_end, "with_doc", doc_sp.end_line)
         else:
@@ -195,14 +268,18 @@ def _build_skeleton(source_bytes: bytes, node: SymbolNode) -> tuple[str, Span, t
                 out_lines.append(f"{indent}...")
                 out_nums.append(ellipsis_ln)
             else:
-                header = all_lines[ln - 1].rstrip()
+                end_hdr = min(anchor_ln if anchor_ln is not None else ln, c_end)
+                for k in range(ln, end_hdr):
+                    out_lines.append(all_lines[k - 1])
+                    out_nums.append(k)
+                header = all_lines[end_hdr - 1].rstrip()
                 if header.endswith(":"):
                     out_lines.append(f"{header} ...")
                 elif header.endswith("{"):
                     out_lines.append(f"{header} ... }}")
                 else:
                     out_lines.append(f"{header} ...")
-                out_nums.append(ln)
+                out_nums.append(end_hdr)
             ln = c_end + 1
             continue
         out_lines.append(all_lines[ln - 1])

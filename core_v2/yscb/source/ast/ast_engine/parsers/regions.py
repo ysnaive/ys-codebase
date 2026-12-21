@@ -32,6 +32,8 @@ def _byte_to_point(line_starts: list[int], byte_offset: int) -> tuple[int, int]:
 
 
 def _extract_regions_single_layer(
+    registry: GrammarRegistry,
+    grammar_ref: str,
     ts_lang: object,
     query_sources: tuple[str, ...],
     root_node: object,
@@ -49,7 +51,14 @@ def _extract_regions_single_layer(
     for q_src in query_sources:
         if not q_src.strip():
             continue
-        query_obj, matches = run_query_matches(ts_lang, q_src, root_node)
+        compiled_q = registry.get_compiled_query(grammar_ref, q_src) if grammar_ref else None
+        query_obj, matches = run_query_matches(
+            ts_lang,
+            q_src,
+            root_node,
+            compiled_query=compiled_q,
+            grammar_ref=grammar_ref,
+        )
         if not isinstance(query_obj, ts.Query):
             continue
         for pat_idx, cap_map in matches:
@@ -60,8 +69,9 @@ def _extract_regions_single_layer(
                     attr_name = s_key[5:]
                     static_attrs[attr_name] = s_val if s_val is not None else True
 
-            dyn_attrs: dict[str, JsonScalar] = dict(static_attrs)
             region_nodes: list[tuple[str, ts.Node]] = []
+            attr_nodes: list[tuple[str, ts.Node]] = []
+            span_nodes: list[tuple[str, ts.Node]] = []
             for cap_name, node_list in cap_map.items():
                 if cap_name.startswith("region."):
                     r_kind = cap_name[7:]
@@ -72,19 +82,54 @@ def _extract_regions_single_layer(
                     a_key = cap_name[5:]
                     for nd in node_list:
                         if isinstance(nd, ts.Node):
-                            sb = byte_offset + nd.start_byte
-                            eb = byte_offset + nd.end_byte
-                            dyn_attrs[a_key] = full_source_bytes[sb:eb].decode("utf-8", errors="replace").strip()
-                            break
+                            attr_nodes.append((a_key, nd))
                 elif cap_name.startswith("span."):
                     s_prefix = cap_name[5:]
                     for nd in node_list:
                         if isinstance(nd, ts.Node):
-                            dyn_attrs[f"{s_prefix}_start_byte"] = byte_offset + nd.start_byte
-                            dyn_attrs[f"{s_prefix}_end_byte"] = byte_offset + nd.end_byte
-                            break
+                            span_nodes.append((s_prefix, nd))
 
-            for r_kind, nd in region_nodes:
+            if not region_nodes:
+                continue
+
+            per_region_attrs: list[dict[str, JsonScalar]] = [{} for _ in region_nodes]
+            if static_attrs:
+                if len(region_nodes) == 1:
+                    per_region_attrs[0].update(static_attrs)
+                else:
+                    target_idx = min(
+                        range(len(region_nodes)),
+                        key=lambda i: (region_nodes[i][1].end_byte - region_nodes[i][1].start_byte, -i),
+                    )
+                    per_region_attrs[target_idx].update(static_attrs)
+
+            def _owner_region_idx(child_nd: ts.Node) -> Optional[int]:
+                best_i: Optional[int] = None
+                best_len = -1
+                for i, (_rk, r_nd) in enumerate(region_nodes):
+                    if r_nd.start_byte <= child_nd.start_byte and child_nd.end_byte <= r_nd.end_byte:
+                        r_len = r_nd.end_byte - r_nd.start_byte
+                        if best_i is None or r_len < best_len:
+                            best_i = i
+                            best_len = r_len
+                if best_i is None and len(region_nodes) == 1:
+                    return 0
+                return best_i
+
+            for a_key, a_nd in attr_nodes:
+                owner = _owner_region_idx(a_nd)
+                if owner is not None and a_key not in per_region_attrs[owner]:
+                    sb = byte_offset + a_nd.start_byte
+                    eb = byte_offset + a_nd.end_byte
+                    per_region_attrs[owner][a_key] = full_source_bytes[sb:eb].decode("utf-8", errors="replace").strip()
+
+            for s_prefix, s_nd in span_nodes:
+                owner = _owner_region_idx(s_nd)
+                if owner is not None and f"{s_prefix}_start_byte" not in per_region_attrs[owner]:
+                    per_region_attrs[owner][f"{s_prefix}_start_byte"] = byte_offset + s_nd.start_byte
+                    per_region_attrs[owner][f"{s_prefix}_end_byte"] = byte_offset + s_nd.end_byte
+
+            for idx_r, (r_kind, nd) in enumerate(region_nodes):
                 if kinds_filter and r_kind not in kinds_filter:
                     continue
                 abs_sb = byte_offset + nd.start_byte
@@ -96,7 +141,7 @@ def _extract_regions_single_layer(
                 sp_start = _byte_to_point(line_starts, abs_sb)
                 sp_end = _byte_to_point(line_starts, abs_eb)
                 span = make_span_from_points(full_source_bytes, abs_sb, abs_eb, sp_start, sp_end)
-                regions.append(SyntaxRegion(kind=r_kind, span=span, attributes=dict(dyn_attrs)))
+                regions.append(SyntaxRegion(kind=r_kind, span=span, attributes=per_region_attrs[idx_r]))
     return regions
 
 
@@ -130,6 +175,7 @@ def extract_regions_from_tree(
     source_bytes: bytes,
     *,
     kinds: tuple[str, ...] = (),
+    primary_grammar_ref: str = "",
 ) -> tuple[SyntaxRegion, ...]:
     """Extract primary and optional dual-layer inline SyntaxRegions ordered outer-first with parent_index."""
     import tree_sitter as ts
@@ -137,11 +183,14 @@ def extract_regions_from_tree(
     kinds_filter = frozenset(k.strip() for k in kinds if k.strip())
     line_starts = _build_line_starts(source_bytes)
     collected: list[SyntaxRegion] = []
+    eff_primary_ref = primary_grammar_ref or lang.spec.grammar
 
     primary_queries = tuple(query_loader(str(u)) for u in lang.spec.region_query_files)
     if primary_queries:
         collected.extend(
             _extract_regions_single_layer(
+                registry,
+                eff_primary_ref,
                 primary_ts_lang,
                 primary_queries,
                 primary_root,
@@ -155,6 +204,7 @@ def extract_regions_from_tree(
     inline_spec = lang.spec.inline
     if inline_spec is not None and inline_spec.grammar and inline_spec.region_query_files and isinstance(primary_root, ts.Node):
         inline_ts_lang = registry.load_ts_language(inline_spec.grammar)
+        inline_parser = registry.get_parser(inline_spec.grammar)
         inline_queries = tuple(query_loader(str(u)) for u in inline_spec.region_query_files)
         stack: list[ts.Node] = [primary_root]
         while stack:
@@ -162,10 +212,12 @@ def extract_regions_from_tree(
             if nd.type in _INLINE_HOST_NODE_TYPES:
                 slice_bytes = source_bytes[nd.start_byte : nd.end_byte]
                 if slice_bytes:
-                    inline_tree = parse_tree_bytes(inline_ts_lang, slice_bytes)
+                    inline_tree = parse_tree_bytes(inline_ts_lang, slice_bytes, parser=inline_parser)
                     if isinstance(inline_tree, ts.Tree):
                         collected.extend(
                             _extract_regions_single_layer(
+                                registry,
+                                inline_spec.grammar,
                                 inline_ts_lang,
                                 inline_queries,
                                 inline_tree.root_node,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from core.surface.sdk.advanced import TaskId
-from dev.testing import WorkspaceTestFixture
+from dev.testing import TestRequirement, WorkspaceTestFixture, requires
 
 from yscb.ast.sdk import (
     AST_CLEAN_REF,
@@ -310,3 +310,131 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             re_s = cli.call(AST_SYNC_REF, SyncInput())
             self.assertTrue(re_s.ok and re_s.value is not None)
             self.assertEqual(re_s.value.relink_mode, "rebuild")
+
+    @requires(TestRequirement.ISOLATED_SANDBOX)
+    def test_track8b_file_traversal_internal_vis_fn_alias_overload_slice_and_direction_filter(self) -> None:
+        from yscb.ast.sdk import parse_selector
+
+        # Bracket-aware parse_selector
+        sel_gen = parse_selector("UITK.Window.Open(Dictionary<string, int>, bool)")
+        self.assertEqual(sel_gen.param_types, ("Dictionary<string, int>", "bool"))
+
+        p = self.sandbox.project_dir
+        (p / "t8b").mkdir(parents=True, exist_ok=True)
+        (p / "t8b" / "provider.py").write_text(
+            "def helper_top() -> int:\n    return 1\n\n"
+            "def self_rec(n: int) -> int:\n    return self_rec(n - 1) if n > 0 else 0\n\n"
+            "def ping(n: int) -> int:\n    return pong(n - 1) if n > 0 else 0\n\n"
+            "def pong(n: int) -> int:\n    return ping(n - 1) if n > 0 else 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (p / "t8b" / "consumer.py").write_text(
+            "from t8b.provider import helper_top\n\n"
+            "RESULT = helper_top()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        # Headingless Markdown referencing helper_top
+        (p / "t8b" / "headless.md").write_text(
+            "This doc has no heading and mentions `helper_top` directly.\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        # C# internal class + partial class where primary has ONLY private method and sibling has public method + overloads
+        (p / "t8b" / "PartA.cs").write_text(
+            "namespace T8B;\n"
+            "internal class InternalBox {\n"
+            "    internal void HiddenWork() {}\n"
+            "}\n"
+            "public partial class Panel {\n"
+            "    private void InitPriv() {}\n"
+            "    public void Open() { int x = 1; }\n"
+            "    public void Open(string title, int flags) { int y = flags; }\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (p / "t8b" / "PartB.cs").write_text(
+            "namespace T8B;\n"
+            "public partial class Panel {\n"
+            "    public void ShowPublic() {}\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        with self.client() as cli:
+            s0 = cli.call(AST_SYNC_REF, SyncInput(rebuild=True))
+            self.assertTrue(s0.ok and s0.value is not None)
+
+            # __file__ excluded from default find, included when kind='file'
+            q_def = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(files=("t8b/consumer.py",)))
+            self.assertTrue(q_def.ok and q_def.value is not None)
+            self.assertFalse(any(n.kind == "file" for n in q_def.value.nodes))
+            q_file = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(files=("t8b/consumer.py",), kinds=("file",)))
+            self.assertTrue(q_file.ok and q_file.value is not None)
+            self.assertEqual([n.id for n in q_file.value.nodes], ["t8b/consumer.py::__file__"])
+
+            # __file__ IMPORTS traversal from bare file path
+            tr_imp = cli.call(
+                AST_TRAVERSE_EDGES_REF,
+                TraverseEdgesInput(
+                    seeds=("t8b/consumer.py",),
+                    direction=TraverseDirection.OUT,
+                    edge_kinds=(EdgeKind.IMPORTS,),
+                ),
+            )
+            self.assertTrue(tr_imp.ok and tr_imp.value is not None)
+            self.assertEqual(tr_imp.value.resolution_status, ResolutionStatus.RESOLVED)
+            imp_targets = {n.id for layer in tr_imp.value.layers for n in layer.nodes}
+            self.assertIn("t8b/provider.py::__file__", imp_targets)
+
+            # Top-level CALLS (__file__) and headingless Markdown REFERENCES both resolve cleanly
+            refs_top = cli.call("ast.refs", {"seeds": ("helper_top",)}, output_type=TraverseEdgesOutput)
+            self.assertTrue(refs_top.ok and refs_top.value is not None)
+            ref_ids = {n.id for layer in refs_top.value.layers for n in layer.nodes}
+            ref_files = {n.file_path for layer in refs_top.value.layers for n in layer.nodes}
+            self.assertIn("t8b/consumer.py::__file__", ref_ids)
+            self.assertIn("t8b/headless.md", ref_files)
+
+            # -v internal filter
+            q_int = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(files=("t8b/PartA.cs",), visibility="internal"))
+            self.assertTrue(q_int.ok and q_int.value is not None)
+            int_names = {n.name for n in q_int.value.nodes}
+            self.assertIn("InternalBox", int_names)
+            self.assertIn("HiddenWork", int_names)
+            self.assertNotIn("Panel", int_names)
+
+            # fn / def selector kind alias
+            res_fn = cli.call(AST_RESOLVE_REF, ResolveInput(selectors=("fn helper_top", "def helper_top")))
+            self.assertTrue(res_fn.ok and res_fn.value is not None)
+            self.assertEqual(res_fn.value.results[0].status, ResolutionStatus.RESOLVED)
+            self.assertEqual(res_fn.value.results[1].status, ResolutionStatus.RESOLVED)
+
+            # Bare-selector overload slicing slices both overloads distinctly
+            sl_ov = cli.call(AST_SLICE_PARTS_REF, SlicePartsInput(targets=("T8B.Panel.Open",), part=SlicePartKind.OUTER))
+            self.assertTrue(sl_ov.ok and sl_ov.value is not None)
+            self.assertEqual(len(sl_ov.value.items), 2)
+            self.assertNotEqual(sl_ov.value.items[0].symbol_id, sl_ov.value.items[1].symbol_id)
+            self.assertNotEqual(sl_ov.value.items[0].content, sl_ov.value.items[1].content)
+
+            # Self-call appears in layers at depth=1
+            sc_out = cli.call("ast.callers", {"seeds": ("self_rec",)}, output_type=TraverseEdgesOutput)
+            self.assertTrue(sc_out.ok and sc_out.value is not None)
+            self.assertTrue(any(l.depth == 1 and any(n.name == "self_rec" for n in l.nodes) for l in sc_out.value.layers))
+
+            # Direction filter: callers(pong) must NOT leak reverse pong -> ping edge
+            cal_in = cli.call("ast.callers", {"seeds": ("pong",)}, output_type=TraverseEdgesOutput)
+            self.assertTrue(cal_in.ok and cal_in.value is not None)
+            for edge in cal_in.value.edges:
+                self.assertEqual(edge.resolved_target_ids, ("t8b/provider.py::pong",))
+
+            # outline -m with filters keeps partial sibling ShowPublic even when PartA only has private InitPriv
+            out_m = cli.call(
+                AST_OUTLINE_REF,
+                OutlineInput(files=("t8b/PartA.cs",), visibility="public", kind="methods", merged=True),
+            )
+            self.assertTrue(out_m.ok and out_m.value is not None)
+            self.assertIn("ShowPublic", out_m.value.render_text())
+            self.assertNotIn("InitPriv", out_m.value.render_text())

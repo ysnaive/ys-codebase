@@ -4,15 +4,32 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import hashlib
 import importlib
 import inspect
 from pathlib import PurePosixPath
+import threading
 from typing import Optional
 
 from core.surface.sdk import ErrorCode, YscbError
 from core.surface.sdk.advanced import AggregatedContributes
 
 from .models import AstContributesSpec, LanguageSpec
+
+
+class _ThreadParserStore(threading.local):
+    """Per-thread reusable Tree-sitter Parser store."""
+
+    def __init__(self) -> None:
+        self.parsers: dict[str, object] = {}
+
+
+_THREAD_PARSERS = _ThreadParserStore()
+_GLOBAL_QUERY_CACHE: dict[tuple[str, str], object] = {}
+
+
+def _hash_query_source(query_src: str) -> str:
+    return hashlib.blake2b(query_src.encode("utf-8"), digest_size=16).hexdigest()
 
 
 def normalize_space_id(raw: str) -> str:
@@ -84,6 +101,7 @@ class GrammarRegistry:
         self._by_id: dict[str, RegisteredLanguage] = {}
         self._by_ext: dict[str, list[RegisteredLanguage]] = {}
         self._ts_lang_cache: dict[str, object] = {}
+        self._ts_query_cache: dict[tuple[str, str], object] = {}
 
         for lang_id in sorted(spec.languages.keys()):
             lang_spec = spec.languages[lang_id]
@@ -125,7 +143,20 @@ class GrammarRegistry:
         """Look up a registered language or inline-only dialect directly by lang_id."""
         return self._by_id.get(lang_id.strip())
 
-    def match_extension(self, file_path: str, space_id: Optional[str] = None) -> Optional[RegisteredLanguage]:
+    def has_space_scoped_language(self, file_path: str) -> bool:
+        """Return True when any registered language for file_path's suffix declares explicit spaces."""
+        ext = PurePosixPath(file_path.replace("\\", "/")).suffix.lower()
+        if not ext:
+            return False
+        return any(bool(cand.spec.spaces) for cand in self._by_ext.get(ext, ()))
+
+    def match_extension(
+        self,
+        file_path: str,
+        space_id: Optional[str] = None,
+        *,
+        space_ids: Sequence[str] = (),
+    ) -> Optional[RegisteredLanguage]:
         """Match a file path to a registered language by lowercase suffix, excluding extensions=() dialects."""
         ext = PurePosixPath(file_path.replace("\\", "/")).suffix.lower()
         if not ext:
@@ -133,12 +164,17 @@ class GrammarRegistry:
         candidates = self._by_ext.get(ext)
         if not candidates:
             return None
-        norm_space = normalize_space_id(space_id) if space_id else None
-        if norm_space is not None:
+        norm_spaces: set[str] = set()
+        if space_id:
+            norm_spaces.add(normalize_space_id(space_id))
+        for sp in space_ids:
+            if sp and sp.strip():
+                norm_spaces.add(normalize_space_id(sp))
+        if norm_spaces:
             for cand in candidates:
                 if cand.spec.spaces:
                     allowed = {normalize_space_id(s) for s in cand.spec.spaces}
-                    if norm_space in allowed:
+                    if allowed & norm_spaces:
                         return cand
         for cand in candidates:
             if not cand.spec.spaces:
@@ -201,8 +237,42 @@ class GrammarRegistry:
                 f"Grammar entrypoint '{pkg_name}:{fn_name}' is not callable.",
             )
         lang_obj = ts.Language(entry_fn())
-        self._ts_lang_cache[ref] = lang_obj
-        return lang_obj
+        return self._ts_lang_cache.setdefault(ref, lang_obj)
+
+    def get_compiled_query(self, grammar_ref: str, query_src: str) -> object:
+        """Compile and atomically cache a tree_sitter.Query keyed by (grammar_ref, query_text_hash)."""
+        import tree_sitter as ts
+
+        ref = grammar_ref.strip()
+        key = (ref, _hash_query_source(query_src))
+        cached = self._ts_query_cache.get(key)
+        if cached is not None:
+            return cached
+        ts_lang = self.load_ts_language(ref)
+        if not isinstance(ts_lang, ts.Language):
+            raise YscbError(ErrorCode.BUSINESS_FAILURE, "Expected a tree_sitter.Language instance.")
+        compiled = ts.Query(ts_lang, query_src)
+        return self._ts_query_cache.setdefault(key, compiled)
+
+    def query_cache_size(self) -> int:
+        """Return the number of compiled Tree-sitter queries currently cached in this registry."""
+        return len(self._ts_query_cache)
+
+    def get_parser(self, grammar_ref: str) -> object:
+        """Return a thread-local reusable tree_sitter.Parser bound to grammar_ref."""
+        import tree_sitter as ts
+
+        ref = grammar_ref.strip()
+        p_key = f"reg:{id(self)}:{ref}"
+        cached = _THREAD_PARSERS.parsers.get(p_key)
+        if isinstance(cached, ts.Parser):
+            return cached
+        ts_lang = self.load_ts_language(ref)
+        if not isinstance(ts_lang, ts.Language):
+            raise YscbError(ErrorCode.BUSINESS_FAILURE, "Expected a tree_sitter.Language instance.")
+        parser = ts.Parser(ts_lang)
+        _THREAD_PARSERS.parsers[p_key] = parser
+        return parser
 
     def probe_grammars(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Probe all registered languages, returning (available_lang_ids, missing_lang_ids)."""
@@ -236,29 +306,48 @@ class GrammarRegistry:
         return (tuple(available), tuple(missing))
 
 
-def parse_tree_bytes(ts_language: object, source_bytes: bytes) -> object:
-    """Parse UTF-8 source bytes with a loaded tree_sitter.Language and return the CST Tree."""
+def parse_tree_bytes(ts_language: object, source_bytes: bytes, *, parser: Optional[object] = None) -> object:
+    """Parse UTF-8 source bytes with a loaded tree_sitter.Language (reusing thread-local Parser) and return CST Tree."""
     import tree_sitter as ts
 
+    if isinstance(parser, ts.Parser):
+        return parser.parse(source_bytes)
     if not isinstance(ts_language, ts.Language):
         raise YscbError(ErrorCode.BUSINESS_FAILURE, "Expected a tree_sitter.Language instance.")
-    parser = ts.Parser(ts_language)
-    return parser.parse(source_bytes)
+    p_key = f"lang:{id(ts_language)}"
+    cached = _THREAD_PARSERS.parsers.get(p_key)
+    if not isinstance(cached, ts.Parser):
+        cached = ts.Parser(ts_language)
+        _THREAD_PARSERS.parsers[p_key] = cached
+    return cached.parse(source_bytes)
 
 
 def run_query_matches(
     ts_language: object,
     query_src: str,
     root_node: object,
+    *,
+    compiled_query: Optional[object] = None,
+    grammar_ref: str = "",
 ) -> tuple[object, list[tuple[int, dict[str, list[object]]]]]:
-    """Compile and execute a Tree-sitter query via QueryCursor, returning (Query, matches)."""
+    """Execute a cached Tree-sitter query via QueryCursor, returning (Query, matches)."""
     import tree_sitter as ts
 
-    if not isinstance(ts_language, ts.Language):
-        raise YscbError(ErrorCode.BUSINESS_FAILURE, "Expected a tree_sitter.Language instance.")
     if not isinstance(root_node, ts.Node):
         raise YscbError(ErrorCode.BUSINESS_FAILURE, "Expected a tree_sitter.Node instance.")
-    query = ts.Query(ts_language, query_src)
+    if isinstance(compiled_query, ts.Query):
+        query = compiled_query
+    else:
+        if not isinstance(ts_language, ts.Language):
+            raise YscbError(ErrorCode.BUSINESS_FAILURE, "Expected a tree_sitter.Language instance.")
+        q_key = (grammar_ref.strip() or f"lang:{id(ts_language)}", _hash_query_source(query_src))
+        cached_q = _GLOBAL_QUERY_CACHE.get(q_key)
+        if isinstance(cached_q, ts.Query):
+            query = cached_q
+        else:
+            compiled = ts.Query(ts_language, query_src)
+            stored = _GLOBAL_QUERY_CACHE.setdefault(q_key, compiled)
+            query = stored if isinstance(stored, ts.Query) else compiled
     cursor = ts.QueryCursor(query)
     raw_matches = cursor.matches(root_node)
     out: list[tuple[int, dict[str, list[object]]]] = []

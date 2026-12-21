@@ -2,15 +2,24 @@
 (class_declaration
   name: (type_identifier) @symbol.name
   (class_heritage
-    (extends_clause value: (_) @symbol.base)?
-    (implements_clause (_) @symbol.base)?
+    (extends_clause value: (_) @reference.inherits)?
+    (implements_clause (_) @reference.implements)?
+  )?
+  body: (class_body)? @symbol.body
+) @definition.class
+
+(abstract_class_declaration
+  name: (type_identifier) @symbol.name
+  (class_heritage
+    (extends_clause value: (_) @reference.inherits)?
+    (implements_clause (_) @reference.implements)?
   )?
   body: (class_body)? @symbol.body
 ) @definition.class
 
 (interface_declaration
   name: (type_identifier) @symbol.name
-  (extends_type_clause type: (_) @symbol.base)?
+  (extends_type_clause type: (_) @reference.inherits)?
   body: (interface_body)? @symbol.body
 ) @definition.interface
 
@@ -31,14 +40,14 @@
 ) @definition.function
 
 (method_definition
-  name: [(property_identifier) (identifier)] @symbol.name
+  name: [(property_identifier) (private_property_identifier) (identifier)] @symbol.name
   parameters: (formal_parameters) @symbol.parameters
   return_type: (type_annotation)? @symbol.return_type
   body: (statement_block)? @symbol.body
 ) @definition.method
 
 (public_field_definition
-  name: [(property_identifier) (identifier)] @symbol.name
+  name: [(property_identifier) (private_property_identifier) (identifier)] @symbol.name
   type: (type_annotation)? @symbol.type_expr
 ) @definition.field
 
@@ -46,9 +55,25 @@
   name: (identifier) @symbol.name
   value: (arrow_function
     parameters: (formal_parameters) @symbol.parameters
+    return_type: (type_annotation)? @symbol.return_type
     body: (_)? @symbol.body
   )
 ) @definition.function
+
+(variable_declarator
+  name: (identifier) @symbol.name
+  value: (function_expression
+    parameters: (formal_parameters) @symbol.parameters
+    return_type: (type_annotation)? @symbol.return_type
+    body: (_)? @symbol.body
+  )
+) @definition.function
+
+(variable_declarator
+  value: (call_expression
+    function: (identifier) @_req (#eq? @_req "require")
+  )
+) @import.stmt
 
 (call_expression
   function: (_) @call.target

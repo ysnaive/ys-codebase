@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import hashlib
+import json
 from pathlib import PurePosixPath
 import time
 from typing import Literal
@@ -24,9 +26,39 @@ from .models import (
     SyncInput,
     SyncOutput,
 )
-from .store import AstStore, graph_to_link_record
+from .store import AstStore, build_space_key_match, graph_to_link_record
 
 _CONSUMER_ID: str = "ast"
+_META_CONFIG_HASH_KEY: str = "ast_config_hash"
+
+
+def compute_ast_config_hash(
+    registry: GrammarRegistry,
+    configured_spaces: Sequence[str],
+) -> str:
+    """Compute deterministic config hash over spaces, languages, grammars, and post_parse_tasks."""
+    lang_entries = [
+        {
+            "id": r.lang_id,
+            "extensions": list(r.spec.extensions),
+            "is_code_domain": r.spec.is_code_domain,
+            "grammar": r.spec.grammar,
+            "grammar_by_extension": dict(sorted(r.spec.grammar_by_extension.items())),
+            "parser_task": r.spec.parser_task.value if r.spec.parser_task is not None else "",
+            "post_parse_tasks": [t.value for t in r.spec.post_parse_tasks],
+            "barrel_filenames": list(r.spec.barrel_filenames),
+            "partial_modifier": r.spec.symbol_folding.partial_modifier,
+            "header_extensions": list(r.spec.symbol_folding.header_extensions),
+            "impl_extensions": list(r.spec.symbol_folding.impl_extensions),
+        }
+        for r in registry.all_languages()
+    ]
+    payload = json.dumps(
+        {"spaces": sorted(normalize_space_ids(configured_spaces, fallback=())), "languages": lang_entries},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 def _is_indexed_path(rel_path: str, allowed_exts: frozenset[str]) -> bool:
@@ -94,22 +126,34 @@ def collect_status_stats(
     with db.read_snapshot() as reader:
         ast_gen = int(reader.committed_gen().value)
         watermarks = reader.list_watermarks()
+        stored_cfg_hash = store.get_meta(reader, _META_CONFIG_HASH_KEY)
         f_row = reader.query_one("SELECT COUNT(*) FROM files")
-        s_row = reader.query_one("SELECT COUNT(*) FROM symbols")
+        s_row = reader.query_one("SELECT COUNT(*) FROM symbols WHERE kind != 'file'")
         e_row = reader.query_one("SELECT COUNT(*) FROM edges")
         total_files = int(f_row[0]) if f_row is not None else 0
         total_symbols = int(s_row[0]) if s_row is not None else 0
         total_edges = int(e_row[0]) if e_row is not None else 0
 
-        f_by_sp = {str(r[0]): int(r[1]) for r in reader.query_all("SELECT space_key, COUNT(*) FROM files GROUP BY space_key")}
-        s_by_sp = {
-            str(r[0]): int(r[1])
-            for r in reader.query_all(
-                "SELECT f.space_key, COUNT(s.symbol_id) FROM files f LEFT JOIN symbols s ON s.file_path = f.file_path GROUP BY f.space_key"
+        f_by_sp: dict[str, int] = {}
+        s_by_sp: dict[str, int] = {}
+        for sp_id in target_spaces:
+            cond, sp_params = build_space_key_match((sp_id,), "fs.space_key")
+            fr = reader.query_one(
+                f"SELECT COUNT(DISTINCT fs.file_path) FROM file_spaces fs WHERE {cond}",
+                sp_params,
             )
-        }
+            sr = reader.query_one(
+                "SELECT COUNT(DISTINCT s.symbol_id) FROM file_spaces fs "
+                "JOIN symbols s ON s.file_path = fs.file_path AND s.kind != 'file' "
+                f"WHERE {cond}",
+                sp_params,
+            )
+            f_by_sp[sp_id] = int(fr[0]) if fr is not None else 0
+            s_by_sp[sp_id] = int(sr[0]) if sr is not None else 0
+
+    cur_cfg_hash = compute_ast_config_hash(registry, registry.spaces or target_spaces)
     stats_list: list[SpaceIndexStats] = []
-    any_stale = ast_gen == 0
+    any_stale = (ast_gen == 0) or (stored_cfg_hash is not None and stored_cfg_hash != cur_cfg_hash)
     for sp_id in target_spaces:
         idx_gen = int(watermarks.get(_space_watermark_key(sp_id), "0"))
         sp_gen = space_gens.get(sp_id, 0)
@@ -134,28 +178,47 @@ def _parse_dirty_files(
     l0: L0Service,
     cfg: AstConfig,
     dirty_targets: list[tuple[str, str, str]],
-) -> dict[str, tuple[str, FileSymbolGraph]]:
-    """Parse dirty files in max_batch_size chunks via L0Service, returning path -> (space_id, graph)."""
-    parsed_map: dict[str, tuple[str, FileSymbolGraph]] = {}
+) -> tuple[dict[str, tuple[tuple[str, ...], FileSymbolGraph]], dict[str, set[str]]]:
+    """Parse deduplicated dirty files via L0Service, reporting vanished unreadable files as deleted."""
+    spaces_by_path: dict[str, list[str]] = {}
+    uri_by_path: dict[str, str] = {}
+    ordered_paths: list[str] = []
+    for sp_id, rel_path, uri_str in dirty_targets:
+        sp_list = spaces_by_path.setdefault(rel_path, [])
+        if sp_id not in sp_list:
+            sp_list.append(sp_id)
+        if rel_path not in uri_by_path:
+            uri_by_path[rel_path] = uri_str
+            ordered_paths.append(rel_path)
+
+    parsed_map: dict[str, tuple[tuple[str, ...], FileSymbolGraph]] = {}
+    vanished_by_space: dict[str, set[str]] = {}
     batch_sz = max(1, cfg.max_batch_size)
-    for start in range(0, len(dirty_targets), batch_sz):
-        chunk = dirty_targets[start : start + batch_sz]
+    for start in range(0, len(ordered_paths), batch_sz):
+        chunk_paths = ordered_paths[start : start + batch_sz]
         items: list[FileParseItem] = []
-        space_by_path: dict[str, str] = {}
-        for sp_id, rel_path, uri_str in chunk:
-            space_by_path[rel_path] = sp_id
+        for rel_path in chunk_paths:
+            uri_str = uri_by_path[rel_path]
             try:
                 raw_text = ctx.vfs.read_bytes(uri_str).decode("utf-8", errors="replace")
             except YscbError:
+                try:
+                    still_exists = ctx.vfs.exists(uri_str)
+                except YscbError:
+                    still_exists = False
+                if not still_exists:
+                    for sp_id in spaces_by_path[rel_path]:
+                        vanished_by_space.setdefault(sp_id, set()).add(rel_path)
                 continue
             items.append(FileParseItem(target=rel_path, inline_content=raw_text))
         if not items:
             continue
         out = l0.parse_files(ctx, ParseFilesInput(items=tuple(items), include_parts=False), cfg)
         for g in out.graphs:
-            sp = space_by_path.get(g.file_path, chunk[0][0])
-            parsed_map[g.file_path] = (sp, g)
-    return parsed_map
+            sp_keys = tuple(spaces_by_path.get(g.file_path, ()))
+            if sp_keys:
+                parsed_map[g.file_path] = (sp_keys, g)
+    return (parsed_map, vanished_by_space)
 
 
 def sync_index(
@@ -168,15 +231,25 @@ def sync_index(
 ) -> SyncOutput:
     """Execute mathematically equivalent two-phase incremental sync or full rebuild under ast:db lock."""
     t0 = time.monotonic()
-    target_spaces = normalize_space_ids(req.spaces, fallback=registry.spaces or cfg.default_spaces)
+    configured_spaces = normalize_space_ids((), fallback=registry.spaces or cfg.default_spaces)
+    target_spaces = normalize_space_ids(req.spaces, fallback=configured_spaces)
     allowed_exts = registry.indexed_extensions()
+    cur_cfg_hash = compute_ast_config_hash(registry, configured_spaces)
     db = store.get_or_open()
 
+    existing_by_space: dict[str, set[str]] = {}
     with db.read_snapshot() as r_init:
         cur_gen = int(r_init.committed_gen().value)
         cur_wms = r_init.list_watermarks()
+        prev_cfg_hash = store.get_meta(r_init, _META_CONFIG_HASH_KEY)
+        for sp_id in target_spaces:
+            rows_sp = r_init.query_all("SELECT file_path FROM file_spaces WHERE space_key = ?", (sp_id,))
+            existing_by_space[sp_id] = {str(r[0]) for r in rows_sp}
     is_cold_db = cur_gen == 0 or not cur_wms
-    full_rebuild = req.rebuild or is_cold_db
+    config_changed = prev_cfg_hash is not None and prev_cfg_hash != cur_cfg_hash
+    full_rebuild = req.rebuild or is_cold_db or config_changed
+    if config_changed and not req.spaces:
+        target_spaces = configured_spaces
 
     # Ensure SpaceScanner has fresh state for target spaces (skip scan on foreign read-only spaces)
     for sp_id in target_spaces:
@@ -190,7 +263,7 @@ def sync_index(
     ack_batches: list[SpaceDiffBatch] = []
     added_set: set[str] = set()
     modified_set: set[str] = set()
-    deleted_set: set[str] = set()
+    deleted_by_space: dict[str, set[str]] = {}
     dirty_targets: list[tuple[str, str, str]] = []
     space_to_gen: dict[str, int] = {}
 
@@ -208,8 +281,7 @@ def sync_index(
                 rel = str(entry.rel_path).replace("\\", "/")
                 if _is_indexed_path(rel, allowed_exts):
                     added_set.add(rel)
-                    uri = str(ctx.spaces.resolve_uri(sp_id, entry.rel_path))
-                    dirty_targets.append((sp_id, rel, uri))
+                    dirty_targets.append((sp_id, rel, str(ctx.spaces.resolve_uri(sp_id, entry.rel_path))))
     else:
         for sp_id in target_spaces:
             try:
@@ -220,6 +292,15 @@ def sync_index(
                 raise
             ack_batches.append(batch)
             space_to_gen[sp_id] = int(batch.to_gen.value)
+            if int(batch.from_gen.value) == 0:
+                present_in_space: set[str] = set()
+                for entry in ctx.spaces.list_files(sp_id):
+                    rel = str(entry.rel_path).replace("\\", "/")
+                    if _is_indexed_path(rel, allowed_exts):
+                        present_in_space.add(rel)
+                ghosts = existing_by_space.get(sp_id, set()) - present_in_space
+                if ghosts:
+                    deleted_by_space.setdefault(sp_id, set()).update(ghosts)
             for p in batch.added:
                 rel = str(p).replace("\\", "/")
                 if _is_indexed_path(rel, allowed_exts):
@@ -227,85 +308,107 @@ def sync_index(
                     dirty_targets.append((sp_id, rel, str(ctx.spaces.resolve_uri(sp_id, p))))
             for p in batch.modified:
                 rel = str(p).replace("\\", "/")
-                if _is_indexed_path(rel, allowed_exts) and rel not in added_set:
+                if _is_indexed_path(rel, allowed_exts):
                     modified_set.add(rel)
                     dirty_targets.append((sp_id, rel, str(ctx.spaces.resolve_uri(sp_id, p))))
             for p in batch.deleted:
                 rel = str(p).replace("\\", "/")
                 if _is_indexed_path(rel, allowed_exts):
-                    deleted_set.add(rel)
+                    deleted_by_space.setdefault(sp_id, set()).add(rel)
 
-    if not full_rebuild and not added_set and not modified_set and not deleted_set:
+    if not full_rebuild and not added_set and not modified_set and not deleted_by_space:
         for b in ack_batches:
             ctx.spaces.ack_cursor(b, consumer=_CONSUMER_ID)
         with db.read_snapshot() as r_noop:
             gen_now = int(r_noop.committed_gen().value)
-            s_row = r_noop.query_one("SELECT COUNT(*) FROM symbols")
+            s_row = r_noop.query_one("SELECT COUNT(*) FROM symbols WHERE kind != 'file'")
             e_row = r_noop.query_one("SELECT COUNT(*) FROM edges")
         return SyncOutput(
-            ast_generation=gen_now,
-            relink_mode="noop",
-            parsed_files=0,
-            deleted_files=0,
+            ast_generation=gen_now, relink_mode="noop", parsed_files=0, deleted_files=0,
             rewritten_edge_files=0,
             total_symbols=int(s_row[0]) if s_row is not None else 0,
             total_edges=int(e_row[0]) if e_row is not None else 0,
             elapsed_ms=round((time.monotonic() - t0) * 1000.0, 3),
         )
 
-    parsed_map = _parse_dirty_files(ctx, l0, cfg, dirty_targets)
+    parsed_map, vanished_by_space = _parse_dirty_files(ctx, l0, cfg, dirty_targets)
+    for sp_id, vanished_paths in vanished_by_space.items():
+        deleted_by_space.setdefault(sp_id, set()).update(vanished_paths)
+
     relink_mode: Literal["noop", "body_only", "contract_relink", "rebuild"] = "rebuild" if full_rebuild else "contract_relink"
     rewritten_edge_files = 0
+    actually_deleted: set[str] = set()
 
     with db.write_transaction(cancel_token=ctx.cancel_token) as tx:
-        old_hashes = store.load_file_hashes(tx)
-        if full_rebuild:
-            if req.spaces:
-                store.purge_spaces(tx, target_spaces)
-            else:
-                tx.execute("DELETE FROM files")
-            prev_fps: dict[str, str] = {}
-            all_records: dict[str, LinkFileRecord] = {}
-        else:
-            all_records, prev_fps = store.load_link_projections(tx)
-            if deleted_set:
-                store.delete_files(tx, sorted(deleted_set))
-                for dp in deleted_set:
-                    all_records.pop(dp, None)
-
-        # Determine body_only vs contract_relink
-        if not full_rebuild and not added_set and not deleted_set and parsed_map:
-            decl_unchanged = all(
-                (fp in old_hashes and old_hashes[fp][2] == g.decl_sig_hash)
-                for fp, (_sp, g) in parsed_map.items()
-            )
-            if decl_unchanged:
+        next_gen_preview = int(tx.current_gen.value) + 1
+        if not full_rebuild and not added_set and not deleted_by_space and parsed_map:
+            old_decl_hashes = store.load_file_decl_hashes(tx, sorted(parsed_map.keys()))
+            if all(old_decl_hashes.get(fp) == g.decl_sig_hash for fp, (_sps, g) in parsed_map.items()):
                 relink_mode = "body_only"
 
-        next_gen_preview = int(tx.current_gen.value) + 1
-        for fp in sorted(parsed_map.keys()):
-            sp_key, graph = parsed_map[fp]
-            reg_lang = registry.get_language_by_id(graph.language)
-            is_code = reg_lang.spec.is_code_domain if reg_lang is not None else True
-            part_mod = reg_lang.spec.symbol_folding.partial_modifier if reg_lang is not None else ""
-            store.upsert_file_and_symbols(tx, sp_key, graph, is_code, part_mod, next_gen_preview)
-            all_records[fp] = graph_to_link_record(graph, sp_key, is_code, part_mod)
-
         if relink_mode == "body_only":
-            existing_bindings = store.load_import_bindings_map(tx)
-            dirty_edges = run_body_only_link(frozenset(parsed_map.keys()), all_records, existing_bindings, registry)
-            rewritten_edge_files = store.write_edges_diff(tx, dirty_edges, prev_fps, force_files=frozenset(parsed_map.keys()))
+            dirty_records: dict[str, LinkFileRecord] = {}
+            for fp in sorted(parsed_map.keys()):
+                sp_keys, graph = parsed_map[fp]
+                reg_lang = registry.get_language_by_id(graph.language)
+                is_code = reg_lang.spec.is_code_domain if reg_lang is not None else True
+                part_mod = reg_lang.spec.symbol_folding.partial_modifier if reg_lang is not None else ""
+                store.upsert_file_and_symbols(
+                    tx, sp_keys[0], graph, is_code, part_mod, next_gen_preview,
+                    space_keys=sp_keys, preserve_folded=True,
+                )
+                dirty_records[fp] = graph_to_link_record(graph, sp_keys[0], is_code, part_mod)
+            ctx_files, ctx_bindings, partial_peers, pair_decls = store.load_body_only_context(tx, dirty_records)
+            dirty_edges = run_body_only_link(
+                frozenset(dirty_records.keys()),
+                ctx_files,
+                ctx_bindings,
+                registry,
+                preloaded_partial_peers=partial_peers,
+                preloaded_pair_decls=pair_decls,
+            )
+            rewritten_edge_files = store.write_edges_diff(
+                tx, dirty_edges, {}, force_files=frozenset(dirty_records.keys())
+            )
         else:
+            if full_rebuild:
+                if req.spaces:
+                    actually_deleted.update(store.clean_space(tx, target_spaces))
+                    all_records, prev_fps = store.load_link_projections(tx)
+                else:
+                    tx.execute("DELETE FROM files")
+                    all_records, prev_fps = {}, {}
+            else:
+                for sp_id, del_paths in sorted(deleted_by_space.items()):
+                    actually_deleted.update(store.delete_files_for_space(tx, sp_id, sorted(del_paths)))
+                all_records, prev_fps = store.load_link_projections(tx)
+
+            for fp in sorted(parsed_map.keys()):
+                sp_keys, graph = parsed_map[fp]
+                actually_deleted.discard(fp)
+                reg_lang = registry.get_language_by_id(graph.language)
+                is_code = reg_lang.spec.is_code_domain if reg_lang is not None else True
+                part_mod = reg_lang.spec.symbol_folding.partial_modifier if reg_lang is not None else ""
+                store.upsert_file_and_symbols(
+                    tx, sp_keys[0], graph, is_code, part_mod, next_gen_preview,
+                    space_keys=sp_keys, preserve_folded=False,
+                )
+                all_records[fp] = graph_to_link_record(graph, sp_keys[0], is_code, part_mod)
+
             outcome = run_full_4pass_link(all_records, registry)
             store.write_folded_and_bindings(tx, outcome.folded_groups, outcome.import_bindings)
             rewritten_edge_files = store.write_edges_diff(
-                tx, outcome.edges_by_file, prev_fps, force_files=frozenset(parsed_map.keys()) if full_rebuild else frozenset()
+                tx,
+                outcome.edges_by_file,
+                prev_fps,
+                force_files=frozenset(parsed_map.keys()) if full_rebuild else frozenset(),
             )
 
         for sp_id, g_val in space_to_gen.items():
             tx.set_watermark(_space_watermark_key(sp_id), str(g_val))
+        store.set_meta(tx, _META_CONFIG_HASH_KEY, cur_cfg_hash)
         new_gen = int(tx.mark_generation_bumped().value)
-        s_row = tx.query_one("SELECT COUNT(*) FROM symbols")
+        s_row = tx.query_one("SELECT COUNT(*) FROM symbols WHERE kind != 'file'")
         e_row = tx.query_one("SELECT COUNT(*) FROM edges")
         total_syms = int(s_row[0]) if s_row is not None else 0
         total_edges = int(e_row[0]) if e_row is not None else 0
@@ -313,6 +416,7 @@ def sync_index(
     for b in ack_batches:
         ctx.spaces.ack_cursor(b, consumer=_CONSUMER_ID)
 
+    deleted_tuple = tuple(sorted(actually_deleted))
     ctx.emit(
         AST_INDEX_UPDATED_EVENT,
         AstIndexUpdatedPayload(
@@ -320,14 +424,14 @@ def sync_index(
             ast_generation=new_gen,
             space_generations=space_to_gen,
             updated_files=tuple(sorted(parsed_map.keys())),
-            deleted_files=tuple(sorted(deleted_set)),
+            deleted_files=deleted_tuple,
         ),
     )
     return SyncOutput(
         ast_generation=new_gen,
         relink_mode=relink_mode,
         parsed_files=len(parsed_map),
-        deleted_files=len(deleted_set),
+        deleted_files=len(deleted_tuple),
         rewritten_edge_files=rewritten_edge_files,
         total_symbols=total_syms,
         total_edges=total_edges,

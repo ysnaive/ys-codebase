@@ -104,6 +104,12 @@
       },
       "query_files": ["module://ast/assets/queries/typescript.scm"],
       "region_query_files": ["module://ast/assets/queries/typescript.regions.scm"],
+      "visibility_rules": {
+        "default_top_level": "public",
+        "prefix_rules": {
+          "#": "private"
+        }
+      },
       "barrel_filenames": ["index.ts", "index.tsx"],
       "receiver_aliases": {
         "self_aliases": ["this"],
@@ -117,6 +123,12 @@
       "grammar": "tree_sitter_javascript",
       "query_files": ["module://ast/assets/queries/javascript.scm"],
       "region_query_files": ["module://ast/assets/queries/javascript.regions.scm"],
+      "visibility_rules": {
+        "default_top_level": "public",
+        "prefix_rules": {
+          "#": "private"
+        }
+      },
       "barrel_filenames": ["index.js", "index.mjs"],
       "receiver_aliases": {
         "self_aliases": ["this"],

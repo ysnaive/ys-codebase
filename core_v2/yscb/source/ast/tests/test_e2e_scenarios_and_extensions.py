@@ -84,6 +84,18 @@ class TestAstConstitutionalAudit(LogicalTestFixture):
         for forbidden in ("typing.Any", "import pickle", "print(", "getattr("):
             self.assertNotIn(forbidden, sdk_text)
 
+        # Default spaces aligned to ('/source',), since_gen & spaces_cleaned contracts present
+        from yscb.ast.sdk import AstConfig, AstContributesSpec, AstIndexUpdatedPayload, QueryNodesInput, parse_selector
+
+        self.assertEqual(AstConfig().default_spaces, ("/source",))
+        self.assertEqual(AstContributesSpec().spaces, ("/source",))
+        self.assertIsNone(QueryNodesInput().since_gen)
+        self.assertEqual(AstIndexUpdatedPayload(action="cleaned", ast_generation=0, space_generations={}).spaces_cleaned, ())
+        self.assertEqual(
+            parse_selector("Open(Dictionary<string, int>, bool)").param_types,
+            ("Dictionary<string, int>", "bool"),
+        )
+
         # Docs & agents-workflow contributes present and valid
         self.assertTrue((ast_mod_root / "README.md").is_file())
         self.assertTrue((ast_mod_root / "assets" / "usage_guide.md").is_file())

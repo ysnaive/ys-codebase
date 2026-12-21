@@ -7,7 +7,7 @@ Pure read-only polyglot syntax tree, L0 structural region extractor, and determi
 - **Zero-shadowing layout (`[DN-AST-01]`)**: No root `__init__.py` and no `ast/` subdirectory so Python stdlib `import ast` is never shadowed. Internal engine code lives under `ast_engine/`, public SDK contract lives at `sdk.py` (`yscb.ast.sdk`), and entry point lives at `module_entry.py`.
 - **Two-Layer Design**:
   - **L0 Stateless Primitives (`lock=None`, zero DB required)**: `ast.parse_files`, `ast.query_regions` (dual-layer block + inline Tree-sitter `.regions.scm` skipping symbol trees and `post_parse_tasks`), `ast.outline`, and `ast.slice_parts` (8 lossless slots with true 1-based line-number jumps in `skeleton` mode).
-  - **L1 Deterministic Graph (`storage.local://ast/index.db`, SQLite WAL 5 tables)**: 4-Pass deterministic linker (Pass 1 partial/header-impl folding, Pass 2 import & 8-round barrel expansion, Pass 3 `core.surface.sdk.compile_dag` type DAG & field types, Pass 4 4-tier scope waterfall & `arg_count` overload disambiguation) and two-phase mathematically equivalent incremental sync (`body_only` fast path vs. `contract_relink` diff-only writeback).
+  - **L1 Deterministic Graph (`storage.local://ast/index.db`, SQLite WAL with M:N `file_spaces` & `ast_meta`, default space `("/source",)`)**: 4-Pass deterministic linker (Pass 1 partial/header-impl folding, Pass 2 import & 8-round barrel expansion, Pass 3 `core.surface.sdk.compile_dag` type DAG & field types, Pass 4 4-tier scope waterfall & `arg_count` overload disambiguation) and two-phase mathematically equivalent incremental sync (zero-full-DB-read `body_only` fast path vs. `contract_relink` diff-only writeback).
 - **Zero Language Special-Casing**: All 10 built-in languages (`python`, `javascript`, `typescript`, `csharp`, `c`, `cpp`, `markdown`, `html`, `css`, `spice`) are self-injected via `contributes/ast.json` using the exact same Contributes 2.0 contract open to external modules.
 
 ## 10 Public SDK TaskRefs (`yscb.ast.sdk`)
@@ -22,7 +22,7 @@ Pure read-only polyglot syntax tree, L0 structural region extractor, and determi
 | L1 | `AST_SYNC_REF` | `ast.sync` | Two-phase incremental relink or `--rebuild` under `ast:db` (`PREEMPT`) |
 | L1 | `AST_CLEAN_REF` | `ast.clean` | `COLD_ONLY` + `GATED` purge of `index.db` and space cursors |
 | L1 | `AST_RESOLVE_REF` | `ast.resolve` | Deterministic selector disambiguation (`RESOLVED`/`OVERLOAD_GROUP`/`AMBIGUOUS`/`NOT_FOUND`) |
-| L1 | `AST_QUERY_NODES_REF` | `ast.query_nodes` | Orthogonal symbol query (`--min-lines`, `--orphans-only`, `--include-markup`) |
+| L1 | `AST_QUERY_NODES_REF` | `ast.query_nodes` | Orthogonal symbol query (`--min-lines`, `--orphans-only`, `--include-markup`, `--since-gen`) |
 | L1 | `AST_TRAVERSE_EDGES_REF` | `ast.traverse_edges` | Cycle-safe SQLite `WITH RECURSIVE` traversal + polymorphic override expansion |
 
 Domain event: `AST_INDEX_UPDATED_EVENT` (`ast.index_updated`, emitted only when `ast_generation` advances or after `clean`; silent on `noop`).

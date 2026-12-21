@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import PurePosixPath
 import re
 from typing import Optional
 
@@ -235,17 +236,38 @@ def _find_enclosing_section_id(nodes: tuple[SymbolNode, ...], line_no: int, fall
 
 
 def refine_markdown_items(req: PostParseRefineInput) -> ParseFilesOutput:
-    """Built-in post_parse_tasks hook extracting backtick symbol and link/anchor REFERENCES edges."""
+    """Built-in post_parse_tasks hook extracting backtick/link REFERENCES edges and headingless doc_section fallback."""
     out_graphs: list[FileSymbolGraph] = []
     for item in req.items:
         g = item.graph
         raw_bytes = item.content.encode("utf-8")
         offsets = _line_byte_offsets(raw_bytes)
+        lines = item.content.splitlines()
+        eff_roots = g.root_nodes
+        if not eff_roots and item.content.strip():
+            non_empty = [ln.strip() for ln in lines if ln.strip()]
+            sec_name = non_empty[0][:60] if non_empty else PurePosixPath(g.file_path).name
+            doc_sp = _span_for_lines(raw_bytes, offsets, 1, max(1, len(lines)))
+            first_sp = _span_for_lines(raw_bytes, offsets, 1, 1)
+            fallback_sym = SymbolNode(
+                id=f"{g.file_path}::{sec_name}",
+                name=sec_name,
+                scope_path=(),
+                fqn=sec_name,
+                kind="doc_section",
+                language=g.language,
+                span=doc_sp,
+                doc_summary=non_empty[0][:240] if non_empty else "",
+                semantic_hash=compute_text_semantic_hash(item.content),
+                detail=SectionDetail(level=1),
+                parts={"outer": doc_sp, "signature": first_sp},
+            )
+            eff_roots = (fallback_sym,)
         file_scope_id = f"{g.file_path}::__file__"
         new_edges: list[RelationEdge] = list(g.outgoing_edges)
         seen_keys: set[tuple[str, str, int]] = {(e.source_id, e.target_expr, e.span.start_line) for e in new_edges}
         active_fence: Optional[str] = None
-        for idx, line in enumerate(item.content.splitlines(), start=1):
+        for idx, line in enumerate(lines, start=1):
             stripped = line.strip()
             fm = _MD_FENCE_RE.match(stripped)
             if fm is not None:
@@ -258,7 +280,7 @@ def refine_markdown_items(req: PostParseRefineInput) -> ParseFilesOutput:
             if active_fence is not None:
                 continue
             sp = _span_for_lines(raw_bytes, offsets, idx, idx)
-            src_id = _find_enclosing_section_id(g.root_nodes, idx, file_scope_id)
+            src_id = _find_enclosing_section_id(eff_roots, idx, file_scope_id)
             for m_link in _MD_LINK_RE.finditer(line):
                 tgt = m_link.group(2).strip()
                 if tgt.startswith(("http://", "https://", "mailto:")):
@@ -280,7 +302,7 @@ def refine_markdown_items(req: PostParseRefineInput) -> ParseFilesOutput:
                     new_edges.append(
                         RelationEdge(src_id, sym_expr, EdgeKind.REFERENCES, sp, snippet=m_bt.group(0)[:120], status=ResolutionStatus.UNRESOLVED)
                     )
-        out_graphs.append(replace(g, outgoing_edges=tuple(new_edges)))
+        out_graphs.append(replace(g, root_nodes=eff_roots, outgoing_edges=tuple(new_edges)))
     return ParseFilesOutput(graphs=tuple(out_graphs))
 
 

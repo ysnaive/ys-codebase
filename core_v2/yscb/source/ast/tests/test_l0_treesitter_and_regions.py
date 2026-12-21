@@ -172,6 +172,7 @@ class TestL0TreeSitterAndRegions(WorkspaceTestFixture):
             self.assertIn("fenced_code_block", kinds)
 
             list_idx = kinds.index("list_item")
+            self.assertNotIn("state", regs[list_idx].attributes)
             chk = regs[kinds.index("task_checkbox")]
             self.assertEqual(chk.attributes.get("state"), "x")
             self.assertEqual(chk.parent_index, list_idx)
@@ -179,6 +180,18 @@ class TestL0TreeSitterAndRegions(WorkspaceTestFixture):
             self.assertEqual(cs.parent_index, list_idx)
             ld = regs[kinds.index("link_destination")]
             self.assertEqual(ld.parent_index, list_idx)
+
+            # query_regions on parser_task language returns empty regions cleanly without error
+            html_reg_out = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_QUERY_REGIONS_REF,
+                    ast_sdk.QueryRegionsInput(items=(ast_sdk.FileParseItem("page.html", inline_content="<h1>Hi</h1>"),)),
+                ),
+            )
+            self.assertEqual(html_reg_out.errors, {})
+            self.assertEqual(len(html_reg_out.results), 1)
+            self.assertEqual(html_reg_out.results[0].regions, ())
 
             fence = regs[kinds.index("fenced_code_block")]
             self.assertEqual(fence.attributes.get("info_string"), "python")
@@ -214,3 +227,112 @@ class TestL0TreeSitterAndRegions(WorkspaceTestFixture):
                 cli.call(ast_sdk.AST_PARSE_FILES_REF, ast_sdk.ParseFilesInput(items=huge_items)),
                 expected_code=ErrorCode.CODEC_VALIDATION_FAILED,
             )
+
+    def test_cpp_prototypes_ts_js_parity_python_hoist_and_implements_edges(self) -> None:
+        cpp_hdr = (
+            "namespace ns {\n"
+            "int proto(int a);\n"
+            "int* ptr_proto(int a);\n"
+            "int& ref_proto(int a);\n"
+            "class Child : public ns::Base, public Vec<int>, Base2 {\n"
+            "public:\n"
+            "    int* method_proto();\n"
+            "    using Alias = ns::Other<int>;\n"
+            "};\n"
+            "using GlobalAlias = int;\n"
+            "}\n"
+        )
+        ts_src = (
+            "export class Foo extends Bar implements Baz, Qux {\n"
+            "    private x: number;\n"
+            "    protected y: string;\n"
+            "    #secret: number = 1;\n"
+            "    private #hiddenMethod() {}\n"
+            "}\n"
+            "interface SubIface extends BaseIface {}\n"
+            "export const arrowFn = (a: number): number => a + 1;\n"
+            "export const funcExpr = function(a: number): number { return a; };\n"
+            "const localHelper = () => 42;\n"
+            'const cjs = require("./mod");\n'
+            'const { a, b: c } = require("./other");\n'
+            'export * from "./a";\n'
+            'export * from "./b";\n'
+        )
+        py_src = (
+            '__all__ = ["Svc"]\n'
+            "import pkg.a\n"
+            "import pkg.b\n"
+            "from mod1 import *\n"
+            "from mod2 import *\n"
+            "class Svc:\n"
+            "    @staticmethod\n"
+            "    def sm(x: int) -> int:\n"
+            "        return x\n"
+            "    @classmethod\n"
+            "    def cm(cls, y: str) -> None:\n"
+            "        pass\n"
+            "    def __init__(self) -> None:\n"
+            "        self._gw: Gateway = Gateway()\n"
+            "    def bare_str(self) -> int:\n"
+            "        x = 1\n"
+            '        "not a docstring"\n'
+            "        return x\n"
+        )
+        with self.client() as cli:
+            out = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_PARSE_FILES_REF,
+                    ast_sdk.ParseFilesInput(
+                        items=(
+                            ast_sdk.FileParseItem("inc/api.hpp", inline_content=cpp_hdr),
+                            ast_sdk.FileParseItem("src/app.ts", inline_content=ts_src),
+                            ast_sdk.FileParseItem("pkg/svc.py", inline_content=py_src),
+                        ),
+                        include_parts=True,
+                    ),
+                ),
+            )
+            self.assertEqual(out.errors, {})
+            g_cpp, g_ts, g_py = out.graphs
+
+            # C++ prototypes, qualified/template bases, aliases
+            ns_ch = {c.name: c for c in g_cpp.root_nodes[0].children}
+            for sym_name in ("proto", "ptr_proto", "ref_proto", "Child", "GlobalAlias"):
+                self.assertIn(sym_name, ns_ch)
+            self.assertEqual(ns_ch["GlobalAlias"].kind, "type_alias")
+            child_det = ns_ch["Child"].detail
+            self.assertIsInstance(child_det, ast_sdk.TypeDetail)
+            if isinstance(child_det, ast_sdk.TypeDetail):
+                self.assertEqual(child_det.bases, ("ns::Base", "Vec<int>", "Base2"))
+
+            # TS visibility, #private, IMPLEMENTS vs INHERITS, exports, CJS & wildcard imports
+            ts_roots = {n.name: n for n in g_ts.root_nodes}
+            foo_m = {c.name: c for c in ts_roots["Foo"].children}
+            self.assertEqual(foo_m["x"].detail.visibility, "private")
+            self.assertEqual(foo_m["y"].detail.visibility, "protected")
+            self.assertEqual(foo_m["#secret"].detail.visibility, "private")
+            self.assertEqual(foo_m["#hiddenMethod"].detail.visibility, "private")
+            self.assertIn("arrowFn", g_ts.exported_names)
+            self.assertIn("funcExpr", g_ts.exported_names)
+            self.assertNotIn("localHelper", g_ts.exported_names)
+            edge_kinds = {(e.source_id.split("::")[-1], e.target_expr): e.kind for e in g_ts.outgoing_edges}
+            self.assertEqual(edge_kinds[("Foo", "Bar")], ast_sdk.EdgeKind.INHERITS)
+            self.assertEqual(edge_kinds[("Foo", "Baz")], ast_sdk.EdgeKind.IMPLEMENTS)
+            self.assertEqual(edge_kinds[("Foo", "Qux")], ast_sdk.EdgeKind.IMPLEMENTS)
+            self.assertEqual(edge_kinds[("SubIface", "BaseIface")], ast_sdk.EdgeKind.INHERITS)
+            ts_aliases = {i.local_alias for i in g_ts.imports}
+            self.assertTrue({"cjs", "a", "c", "*:./a", "*:./b"}.issubset(ts_aliases))
+
+            # Python @staticmethod/@classmethod, self._gw hoisted to class, anchored docstring, dotted/wildcard imports
+            self.assertEqual(g_py.exported_names, ("Svc",))
+            py_aliases = {i.local_alias for i in g_py.imports}
+            self.assertTrue({"pkg.a", "pkg.b", "*:mod1", "*:mod2"}.issubset(py_aliases))
+            svc_ch = {c.name: c for c in g_py.root_nodes[0].children}
+            self.assertIn("static", svc_ch["sm"].detail.modifiers)
+            self.assertIn("static", svc_ch["cm"].detail.modifiers)
+            self.assertIn("_gw", svc_ch)
+            self.assertEqual(svc_ch["_gw"].kind, "field")
+            self.assertEqual(svc_ch["bare_str"].doc_summary, "")
+            sm_sig = svc_ch["sm"].parts["signature"]
+            self.assertEqual(sm_sig.start_line, sm_sig.end_line)

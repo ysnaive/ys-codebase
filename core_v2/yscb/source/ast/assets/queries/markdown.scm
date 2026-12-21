@@ -1,6 +1,9 @@
-;; Markdown 2.0 block-layer heading symbol query
-(atx_heading
-  (inline) @symbol.name
+;; Markdown 2.0 block-layer heading section query
+(section
+  .
+  (atx_heading
+    (inline) @symbol.name
+  ) @symbol.header
 ) @definition.section
 
 (setext_heading

@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Optional
 
-from core.surface.sdk import ErrorCode, TaskContext, TaskRef, YscbError
+from core.surface.sdk import ErrorCode, SemanticUri, TaskContext, TaskRef, YscbError
 
 from .grammar_registry import GrammarRegistry, RegisteredLanguage
 from .hashing import compute_content_hash, compute_decl_sig_hash
@@ -37,18 +37,55 @@ from .parsers.treesitter_driver import TreeSitterDriver
 from .slicer import build_file_outline, find_symbols_in_graph, slice_symbol_part
 
 
+def _strip_dot_slash(path_str: str) -> str:
+    """Safely remove leading './' segments without corrupting dotfiles such as '.agents/...'."""
+    norm = path_str.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _normalize_utf8_bytes(data: bytes) -> bytes:
+    """Ensure bytes are valid UTF-8 once before parsing/slicing so byte spans always align."""
+    try:
+        data.decode("utf-8")
+        return data
+    except UnicodeDecodeError:
+        return data.decode("utf-8", errors="replace").encode("utf-8")
+
+
+def _is_abs_host_path(raw: str) -> bool:
+    """Detect POSIX or Windows absolute path strings without importing os.path."""
+    if raw.startswith("/") or raw.startswith("\\"):
+        return True
+    return len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()
+
+
+def _resolve_target_uri(ctx: TaskContext, raw: str) -> SemanticUri:
+    """Resolve explicit semantic URI, absolute path, caller_cwd-relative path, or project:// relative path."""
+    if "://" in raw:
+        return ctx.vfs.bind_uri(raw)
+    if _is_abs_host_path(raw):
+        return ctx.resolve_uri(raw)
+    try:
+        cand = ctx.resolve_uri(raw)
+        if ctx.vfs.exists(cand):
+            return cand
+    except (YscbError, ValueError, OSError):
+        pass
+    return ctx.vfs.bind_uri(f"project://{_strip_dot_slash(raw)}")
+
+
 def resolve_vfs_source_bytes(ctx: TaskContext, target: str) -> tuple[str, bytes]:
     """Read target path or semantic URI via ScopedVfs and return (normalized_path, utf8_bytes)."""
     raw = target.strip()
     try:
-        if "://" in raw:
-            data = ctx.vfs.read_bytes(raw)
-            bound = ctx.vfs.bind_uri(raw)
-            norm = bound.rel_path if bound.rel_path else raw
-            return (norm.replace("\\", "/"), data)
-        norm_rel = raw.replace("\\", "/").lstrip("./")
-        data = ctx.vfs.read_bytes(f"project://{norm_rel}")
-        return (norm_rel, data)
+        uri_obj = _resolve_target_uri(ctx, raw)
+        data = ctx.vfs.read_bytes(uri_obj)
+        norm = uri_obj.rel_path if uri_obj.rel_path else str(uri_obj)
+        return (_strip_dot_slash(norm), _normalize_utf8_bytes(data))
+    except ValueError as exc:
+        raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Invalid target '{raw}': {exc}") from exc
     except OSError as exc:
         raise YscbError(
             ErrorCode.BUSINESS_FAILURE,
@@ -76,17 +113,40 @@ class L0Service:
 
         return _load
 
-    def _resolve_language(self, item: FileParseItem, norm_path: str) -> Optional[RegisteredLanguage]:
+    def _resolve_language(
+        self,
+        ctx: TaskContext,
+        item: FileParseItem,
+        norm_path: str,
+        space_id: Optional[str] = None,
+    ) -> Optional[RegisteredLanguage]:
         if item.language is not None and item.language.strip():
             return self._registry.get_language_by_id(item.language.strip())
+        if space_id is not None:
+            return self._registry.match_extension(norm_path, space_id=space_id)
+        if self._registry.has_space_scoped_language(norm_path):
+            probe_target = item.target if "://" in item.target else f"project://{norm_path}"
+            try:
+                matched_spaces = tuple(str(sp) for sp in ctx.spaces.match_spaces(probe_target))
+            except (YscbError, ValueError):
+                matched_spaces = ()
+            if matched_spaces:
+                return self._registry.match_extension(norm_path, space_ids=matched_spaces)
         return self._registry.match_extension(norm_path)
 
     def _load_item_bytes(self, ctx: TaskContext, item: FileParseItem) -> tuple[str, bytes]:
         if item.inline_content is not None:
-            return (item.target.replace("\\", "/"), item.inline_content.encode("utf-8"))
+            return (_strip_dot_slash(item.target), item.inline_content.encode("utf-8"))
         return resolve_vfs_source_bytes(ctx, item.target)
 
-    def parse_files(self, ctx: TaskContext, req: ParseFilesInput, cfg: AstConfig) -> ParseFilesOutput:
+    def parse_files(
+        self,
+        ctx: TaskContext,
+        req: ParseFilesInput,
+        cfg: AstConfig,
+        *,
+        space_by_target: Optional[Mapping[str, str]] = None,
+    ) -> ParseFilesOutput:
         """Batch-parse VFS files or inline_content via Tree-sitter or parser_task, then apply post_parse_tasks."""
         if len(req.items) > cfg.max_batch_size:
             raise YscbError(
@@ -96,19 +156,26 @@ class L0Service:
         driver = TreeSitterDriver(self._registry, self._make_query_loader(ctx))
         errors: dict[str, str] = {}
         ordered_results: dict[int, tuple[FileSymbolGraph, RegisteredLanguage, str]] = {}
+        orig_target_by_idx: dict[int, str] = {}
         custom_buckets: dict[str, list[tuple[int, str, RegisteredLanguage, CustomParseItem]]] = {}
 
         for idx, item in enumerate(req.items):
+            orig_target_by_idx[idx] = item.target
             try:
                 norm_path, source_bytes = self._load_item_bytes(ctx, item)
             except YscbError as exc:
                 errors[item.target] = exc.detail.message
                 continue
-            lang = self._resolve_language(item, norm_path)
+            sp_hint = (
+                space_by_target.get(item.target) or space_by_target.get(norm_path)
+                if space_by_target is not None
+                else None
+            )
+            lang = self._resolve_language(ctx, item, norm_path, space_id=sp_hint)
             if lang is None:
                 errors[item.target] = f"Unsupported or unregistered language for target '{item.target}'."
                 continue
-            content_text = source_bytes.decode("utf-8", errors="replace")
+            content_text = source_bytes.decode("utf-8")
             if lang.spec.parser_task is not None:
                 c_item = CustomParseItem(
                     file_path=norm_path,
@@ -153,7 +220,7 @@ class L0Service:
                 else:
                     errors[orig_t] = f"parser_task '{tid_str}' omitted graph for '{orig_t}'."
 
-        self._apply_post_parse_tasks(ctx, ordered_results)
+        self._apply_post_parse_tasks(ctx, ordered_results, orig_target_by_idx, errors)
         final_graphs = tuple(ordered_results[i][0] for i in sorted(ordered_results.keys()))
         return ParseFilesOutput(graphs=final_graphs, errors=errors)
 
@@ -161,8 +228,10 @@ class L0Service:
         self,
         ctx: TaskContext,
         ordered_results: dict[int, tuple[FileSymbolGraph, RegisteredLanguage, str]],
+        orig_target_by_idx: Mapping[int, str],
+        errors: dict[str, str],
     ) -> None:
-        """Apply post_parse_tasks in topological donor order and seal decl_sig_hash afterward."""
+        """Apply post_parse_tasks in topological donor order, propagating failures and sealing decl_sig_hash."""
         task_order: list[str] = []
         seen_tasks: set[str] = set()
         for idx in sorted(ordered_results.keys()):
@@ -185,14 +254,24 @@ class L0Service:
                 continue
             ref = TaskRef(tid_str, PostParseRefineInput, ParseFilesOutput)
             outcome = ctx.call(ref, PostParseRefineInput(items=tuple(batch_items)))
-            if outcome.ok and outcome.value is not None:
-                by_path: dict[str, FileSymbolGraph] = {g.file_path: g for g in outcome.value.graphs}
+            if not outcome.ok or outcome.value is None:
+                err_msg = outcome.error.message if outcome.error is not None else f"post_parse_task '{tid_str}' failed."
                 for idx in batch_indices:
-                    old_g, lang, content = ordered_results[idx]
-                    new_g = by_path.get(old_g.file_path)
-                    if new_g is not None:
-                        ordered_results[idx] = (new_g, lang, content)
-                        touched_indices.add(idx)
+                    errors[orig_target_by_idx.get(idx, ordered_results[idx][0].file_path)] = err_msg
+                continue
+            out_val = outcome.value
+            by_path: dict[str, FileSymbolGraph] = {g.file_path: g for g in out_val.graphs}
+            for idx in batch_indices:
+                old_g, lang, content = ordered_results[idx]
+                orig_t = orig_target_by_idx.get(idx, old_g.file_path)
+                if old_g.file_path in out_val.errors:
+                    errors[orig_t] = out_val.errors[old_g.file_path]
+                elif orig_t in out_val.errors:
+                    errors[orig_t] = out_val.errors[orig_t]
+                new_g = by_path.get(old_g.file_path)
+                if new_g is not None:
+                    ordered_results[idx] = (new_g, lang, content)
+                    touched_indices.add(idx)
 
         for idx in touched_indices:
             g, lang, content = ordered_results[idx]
@@ -200,7 +279,14 @@ class L0Service:
             if sealed_hash != g.decl_sig_hash:
                 ordered_results[idx] = (replace(g, decl_sig_hash=sealed_hash), lang, content)
 
-    def query_regions(self, ctx: TaskContext, req: QueryRegionsInput, cfg: AstConfig) -> QueryRegionsOutput:
+    def query_regions(
+        self,
+        ctx: TaskContext,
+        req: QueryRegionsInput,
+        cfg: AstConfig,
+        *,
+        space_by_target: Optional[Mapping[str, str]] = None,
+    ) -> QueryRegionsOutput:
         """Fast L0 SyntaxRegion extraction strictly skipping symbol tree building and post_parse_tasks."""
         if len(req.items) > cfg.max_batch_size:
             raise YscbError(
@@ -216,9 +302,24 @@ class L0Service:
             except YscbError as exc:
                 errors[item.target] = exc.detail.message
                 continue
-            lang = self._resolve_language(item, norm_path)
+            sp_hint = (
+                space_by_target.get(item.target) or space_by_target.get(norm_path)
+                if space_by_target is not None
+                else None
+            )
+            lang = self._resolve_language(ctx, item, norm_path, space_id=sp_hint)
             if lang is None:
                 errors[item.target] = f"Unsupported or unregistered language for target '{item.target}'."
+                continue
+            if lang.spec.parser_task is not None and not lang.spec.grammar:
+                results.append(
+                    FileRegionsResult(
+                        target=item.target,
+                        language=lang.lang_id,
+                        content_hash=compute_content_hash(source_bytes),
+                        regions=(),
+                    )
+                )
                 continue
             try:
                 regions = driver.extract_regions(lang, norm_path, source_bytes, kinds=req.kinds)
@@ -255,13 +356,11 @@ class L0Service:
             if raw_f in parse_out.errors:
                 out_files.append(FileOutline(file_path=raw_f, language="", error=parse_out.errors[raw_f]))
                 continue
-            if "://" in raw_f:
-                try:
-                    norm = ctx.vfs.bind_uri(raw_f).rel_path.replace("\\", "/")
-                except YscbError:
-                    norm = raw_f.replace("\\", "/")
-            else:
-                norm = raw_f.replace("\\", "/").lstrip("./")
+            try:
+                bound = _resolve_target_uri(ctx, raw_f)
+                norm = _strip_dot_slash(bound.rel_path if bound.rel_path else str(bound))
+            except (YscbError, ValueError):
+                norm = _strip_dot_slash(raw_f)
             g = by_path.get(norm)
             if g is None:
                 for cand in parse_out.graphs:

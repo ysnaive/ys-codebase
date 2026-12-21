@@ -164,6 +164,31 @@ class TestGrammarRegistry(LogicalTestFixture):
         self.assertEqual(len(matches), 1)
         self.assertIn("name", matches[0][1])
 
+        # Compiled ts.Query and thread-local ts.Parser caching
+        q_src = "(function_definition name: (identifier) @name)"
+        self.assertEqual(reg.query_cache_size(), 0)
+        q1 = reg.get_compiled_query("tree_sitter_python", q_src)
+        q2 = reg.get_compiled_query("tree_sitter_python", q_src)
+        self.assertIs(q1, q2)
+        self.assertEqual(reg.query_cache_size(), 1)
+        p1 = reg.get_parser("tree_sitter_python")
+        p2 = reg.get_parser("tree_sitter_python")
+        self.assertIs(p1, p2)
+
+        # Space-scoped extension resolution via space_id / space_ids
+        scoped_reg = GrammarRegistry.from_contributes(
+            AstContributesSpec(
+                languages={
+                    "docs_md": LanguageSpec(name="Docs MD", extensions=(".md",), spaces=("docs",), grammar="tree_sitter_markdown"),
+                    "markdown": LanguageSpec(name="Markdown", extensions=(".md",), grammar="tree_sitter_markdown"),
+                }
+            )
+        )
+        self.assertTrue(scoped_reg.has_space_scoped_language("guide.md"))
+        self.assertEqual(scoped_reg.match_extension("guide.md", space_id="docs").lang_id, "docs_md")
+        self.assertEqual(scoped_reg.match_extension("guide.md", space_ids=("ast/source", "/docs")).lang_id, "docs_md")
+        self.assertEqual(scoped_reg.match_extension("guide.md", space_id="ast/source").lang_id, "markdown")
+
 
 class TestAstStatusWorkspace(WorkspaceTestFixture):
     """Verify Tier 1 shadow .venv execution of ast.status inside an isolated WorkspaceTestFixture."""

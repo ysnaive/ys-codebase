@@ -188,7 +188,7 @@ class LanguageSpec:
 class AstContributesSpec:
     """Aggregated Contributes 2.0 snapshot composed from flat spaces and languages extension points."""
 
-    spaces: tuple[str, ...] = ("ast/source",)
+    spaces: tuple[str, ...] = ("/source",)
     languages: Mapping[str, LanguageSpec] = field(default_factory=dict)
 
 
@@ -212,7 +212,7 @@ AST_EXTENSION_POINTS: Final[tuple[ExtensionPointSpec[object], ...]] = (
 class AstConfig:
     """Strongly typed configuration contract for config://ast."""
 
-    default_spaces: tuple[str, ...] = ("ast/source",)
+    default_spaces: tuple[str, ...] = ("/source",)
     auto_sync_max_dirty_files: int = 5
     max_batch_size: int = 256
     max_traverse_depth: int = 16
@@ -448,6 +448,33 @@ class ParsedSelector:
     ordinal: Optional[int] = None
 
 
+def _split_selector_params(inner: str) -> tuple[str, ...]:
+    """Split top-level comma-separated parameter types while respecting <...>, (...), [...], {...}."""
+    if not inner:
+        return ()
+    parts: list[str] = []
+    depth = 0
+    buf: list[str] = []
+    for ch in inner:
+        if ch in "<([{":
+            depth += 1
+            buf.append(ch)
+        elif ch in ">)]}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            seg = "".join(buf).strip()
+            if seg:
+                parts.append(seg)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return tuple(parts)
+
+
 def parse_selector(expr: str) -> ParsedSelector:
     """Deterministically parse a symbol selector, distinguishing file prefix '::' from C++ scope '::'."""
     raw = expr.strip()
@@ -468,10 +495,21 @@ def parse_selector(expr: str) -> ParsedSelector:
         ordinal = int(m_ord.group(2))
     param_types: Optional[tuple[str, ...]] = None
     if rest.endswith(")") and "(" in rest:
-        lpar = rest.rfind("(")
-        inner = rest[lpar + 1 : -1].strip()
-        rest = rest[:lpar].strip()
-        param_types = () if not inner else tuple(p.strip() for p in inner.split(",") if p.strip())
+        depth = 0
+        lpar = -1
+        for i in range(len(rest) - 1, -1, -1):
+            ch = rest[i]
+            if ch == ")":
+                depth += 1
+            elif ch == "(":
+                depth -= 1
+                if depth == 0:
+                    lpar = i
+                    break
+        if lpar >= 0:
+            inner = rest[lpar + 1 : -1].strip()
+            rest = rest[:lpar].strip()
+            param_types = _split_selector_params(inner)
     file_prefix: Optional[str] = None
     if "::" in rest:
         left, right = rest.split("::", 1)
@@ -914,6 +952,10 @@ class QueryNodesInput:
         bool,
         Option(summary="Include non-code markup domain symbols (is_code_domain=False)"),
     ] = False
+    since_gen: Annotated[
+        Optional[int],
+        Option(summary="Return only symbols in files updated after this ast_generation"),
+    ] = None
     sync: Annotated[bool, Option(summary="Force full catch-up sync before querying")] = False
     limit: Annotated[int, Option(summary="Maximum returned symbols (0 returns all matches)")] = 100
     offset: Annotated[int, Option(summary="Pagination offset")] = 0
@@ -1122,6 +1164,7 @@ class AstIndexUpdatedPayload:
     space_generations: Mapping[str, int]
     updated_files: tuple[str, ...] = ()
     deleted_files: tuple[str, ...] = ()
+    spaces_cleaned: tuple[str, ...] = ()
 
 
 AST_INDEX_UPDATED_EVENT: Final[EventMetadata[AstIndexUpdatedPayload]] = define_event(

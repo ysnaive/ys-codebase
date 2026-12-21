@@ -18,7 +18,7 @@ from .models import (
     SymbolNode,
     parse_selector,
 )
-from .store import decode_detail_json
+from .store import build_space_filter_clause, decode_detail_json
 
 SYMBOL_SELECT_COLS: Final[str] = (
     "s.symbol_id, s.name, s.scope_json, s.fqn, s.kind, s.language, "
@@ -111,9 +111,17 @@ def _matches_param_types(node: SymbolNode, requested: tuple[str, ...]) -> tuple[
     return (True, True)
 
 
+def strip_dot_slash(raw: str) -> str:
+    """Strip leading './' segments without corrupting hidden dot-paths like '.agents/foo.md'."""
+    s = raw.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+
 def _file_matches_prefix(file_path: str, prefix: str) -> bool:
-    norm_fp = file_path.replace("\\", "/")
-    norm_pre = prefix.replace("\\", "/").lstrip("./")
+    norm_fp = strip_dot_slash(file_path)
+    norm_pre = strip_dot_slash(prefix)
     if not norm_pre:
         return True
     if "://" in norm_pre:
@@ -140,24 +148,28 @@ def _fetch_candidate_rows(
     parsed: ParsedSelector,
     spaces: tuple[str, ...],
 ) -> list[tuple[SymbolNode, str, Optional[str]]]:
-    """Fetch SQLite symbol rows matching raw ID, exact FQN, FQN suffix, or bare name."""
+    """Fetch SQLite symbol rows matching raw ID, exact FQN, FQN suffix, bare name, or bare file path."""
     params: list[object] = []
     space_clause = ""
     if spaces:
-        ph = ",".join("?" for _ in spaces)
-        space_clause = f" AND f.space_key IN ({ph})"
-        params.extend(spaces)
+        sp_sql, sp_params = build_space_filter_clause(spaces, "s.file_path")
+        space_clause = f" AND {sp_sql}"
+        params.extend(sp_params)
     kind_clause = ""
     if parsed.kind_filter is not None:
-        kind_clause = " AND s.kind = ?"
-        params.append(parsed.kind_filter)
+        if parsed.kind_filter == "callable":
+            kind_clause = " AND s.kind IN ('function', 'method', 'constructor')"
+        else:
+            kind_clause = " AND s.kind = ?"
+            params.append(parsed.kind_filter)
+    non_file_clause = "" if parsed.kind_filter == "file" else " AND s.kind != 'file'"
 
     qname = parsed.qualified_name
     base_sql = (
         f"SELECT {SYMBOL_SELECT_COLS} FROM symbols s "
         "JOIN files f ON f.file_path = s.file_path WHERE "
     )
-    # Tier 0: exact canonical symbol_id match
+    # Tier 0: exact canonical symbol_id match (allows explicit '<file>::__file__')
     exact_id_rows = reader.query_all(
         base_sql + "s.symbol_id = ?" + space_clause + kind_clause + " ORDER BY s.file_path, s.start_line, s.symbol_id",
         (parsed.raw, *params),
@@ -167,19 +179,19 @@ def _fetch_candidate_rows(
 
     # Tier 1: exact fqn match
     fqn_rows = reader.query_all(
-        base_sql + "s.fqn = ?" + space_clause + kind_clause + " ORDER BY s.file_path, s.start_line, s.symbol_id",
+        base_sql + "s.fqn = ?" + non_file_clause + space_clause + kind_clause + " ORDER BY s.file_path, s.start_line, s.symbol_id",
         (qname, *params),
     )
     if not fqn_rows and "::" in qname:
         alt_dot = qname.replace("::", ".")
         fqn_rows = reader.query_all(
-            base_sql + "s.fqn = ?" + space_clause + kind_clause + " ORDER BY s.file_path, s.start_line, s.symbol_id",
+            base_sql + "s.fqn = ?" + non_file_clause + space_clause + kind_clause + " ORDER BY s.file_path, s.start_line, s.symbol_id",
             (alt_dot, *params),
         )
     if not fqn_rows and "." in qname:
         alt_col = qname.replace(".", "::")
         fqn_rows = reader.query_all(
-            base_sql + "s.fqn = ?" + space_clause + kind_clause + " ORDER BY s.file_path, s.start_line, s.symbol_id",
+            base_sql + "s.fqn = ?" + non_file_clause + space_clause + kind_clause + " ORDER BY s.file_path, s.start_line, s.symbol_id",
             (alt_col, *params),
         )
     rows = [
@@ -191,7 +203,7 @@ def _fetch_candidate_rows(
     if not rows:
         leaf = qname.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
         name_rows = reader.query_all(
-            base_sql + "s.name = ?" + space_clause + kind_clause + " ORDER BY s.file_path, s.start_line, s.symbol_id",
+            base_sql + "s.name = ?" + non_file_clause + space_clause + kind_clause + " ORDER BY s.file_path, s.start_line, s.symbol_id",
             (leaf, *params),
         )
         for r in name_rows:
@@ -205,6 +217,26 @@ def _fetch_candidate_rows(
                 or (leaf == qname and str(r[1]) == qname)
             ):
                 rows.append(r)
+
+    # Tier 3: bare file-path fallback resolving to '{file_path}::__file__'
+    if not rows and parsed.file_prefix is None and parsed.param_types is None and parsed.kind_filter in (None, "file"):
+        norm_fp = strip_dot_slash(qname)
+        if "://" in norm_fp:
+            norm_fp = norm_fp.split("://", 1)[1].lstrip("/")
+        if norm_fp:
+            sp_only_params = tuple(params[: len(params) - (1 if parsed.kind_filter == "file" else 0)])
+            file_exact = reader.query_all(
+                base_sql + "s.kind = 'file' AND s.file_path = ?" + space_clause + " ORDER BY s.file_path",
+                (norm_fp, *sp_only_params),
+            )
+            if file_exact:
+                rows = list(file_exact)
+            else:
+                file_suffix = reader.query_all(
+                    base_sql + "s.kind = 'file' AND s.file_path GLOB ?" + space_clause + " ORDER BY s.file_path",
+                    (f"*/{norm_fp}", *sp_only_params),
+                )
+                rows = list(file_suffix)
 
     return [
         (row_to_symbol_node(r), str(r[15]), str(r[16]) if r[16] is not None else None)

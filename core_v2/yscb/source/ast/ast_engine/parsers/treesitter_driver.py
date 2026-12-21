@@ -25,11 +25,13 @@ from ..models import (
     ValueDetail,
     make_span_from_points,
 )
-from .regions import extract_regions_from_tree
+from .regions import _INLINE_HOST_NODE_TYPES, _build_line_starts, _byte_to_point, extract_regions_from_tree
 from .ts_helpers import (
     clean_doc_summary,
     extract_call_arg_count,
+    extract_dunder_all_names,
     extract_imports_from_node,
+    extract_local_export_names,
     extract_modifiers_and_decorators,
     extract_param_types_and_arg_count,
     resolve_out_of_line_name,
@@ -57,6 +59,7 @@ class _RawSymbol:
     param_types: tuple[str, ...] = ()
     arg_count: int = 0
     bases: list[str] = field(default_factory=list)
+    base_relations: list[tuple[int, str, EdgeKind]] = field(default_factory=list)
     modifiers: tuple[str, ...] = ()
     decorators: tuple[str, ...] = ()
     level: int = 1
@@ -85,7 +88,13 @@ def _heading_level_from_node(node: object, source_bytes: bytes) -> int:
 
     if not isinstance(node, ts.Node):
         return 1
-    for ch in node.children:
+    heading_node = node
+    if node.type == "section":
+        for ch in node.named_children:
+            if ch.type in ("atx_heading", "setext_heading"):
+                heading_node = ch
+                break
+    for ch in heading_node.children:
         ct = ch.type
         if ct.startswith("atx_h") and ct.endswith("_marker") and len(ct) >= 13 and ct[5].isdigit():
             return int(ct[5])
@@ -93,9 +102,29 @@ def _heading_level_from_node(node: object, source_bytes: bytes) -> int:
             return 1
         if ct == "setext_h2_underline":
             return 2
-    txt = _node_text(node, source_bytes)
+    txt = _node_text(heading_node, source_bytes)
     hashes = len(txt) - len(txt.lstrip("#"))
     return max(1, min(6, hashes)) if hashes > 0 else 1
+
+
+def _trim_trailing_ws_span(
+    source_bytes: bytes,
+    start_byte: int,
+    end_byte: int,
+    start_point: tuple[int, int],
+) -> Span:
+    sb = max(0, min(start_byte, len(source_bytes)))
+    eb = max(sb, min(end_byte, len(source_bytes)))
+    while eb > sb and source_bytes[eb - 1 : eb] in (b" ", b"\t", b"\r", b"\n"):
+        eb -= 1
+    seg = source_bytes[sb:eb]
+    nl_count = seg.count(b"\n")
+    if nl_count == 0:
+        end_point = (start_point[0], start_point[1] + (eb - sb))
+    else:
+        last_nl = seg.rfind(b"\n")
+        end_point = (start_point[0] + nl_count, len(seg) - last_nl - 1)
+    return make_span_from_points(source_bytes, sb, eb, start_point, end_point)
 
 
 def _build_signature_line(def_node: object, body_node: object, source_bytes: bytes, fallback_name: str) -> str:
@@ -119,7 +148,14 @@ def _extract_leading_comment_doc(def_node: object, source_bytes: bytes) -> tuple
 
     if not isinstance(def_node, ts.Node):
         return ("", None)
-    anchor = def_node.parent if (def_node.parent is not None and def_node.parent.type in ("decorated_definition", "export_statement")) else def_node
+    anchor = def_node
+    while anchor.parent is not None and anchor.parent.type in (
+        "decorated_definition",
+        "lexical_declaration",
+        "variable_declaration",
+        "export_statement",
+    ):
+        anchor = anchor.parent
     prev = anchor.prev_named_sibling
     if prev is None or "comment" not in prev.type:
         return ("", None)
@@ -161,6 +197,22 @@ def _nest_raw_symbols(raw_items: list[_RawSymbol]) -> list[_RawSymbol]:
             continue
         while stack and not stack[-1].span.contains(item.span):
             stack.pop()
+        if item.kind == "field" and stack and stack[-1].kind in _CALLABLE_KINDS:
+            target_type: Optional[_RawSymbol] = None
+            for anc in reversed(stack):
+                if anc.kind in _TYPE_KINDS:
+                    target_type = anc
+                    break
+            if target_type is not None:
+                existing_idx = next(
+                    (i for i, ch in enumerate(target_type.children) if ch.kind == "field" and ch.name == item.name),
+                    None,
+                )
+                if existing_idx is None:
+                    target_type.children.append(item)
+                elif not target_type.children[existing_idx].type_expr and item.type_expr:
+                    target_type.children[existing_idx] = item
+                continue
         if stack and stack[-1].kind not in _VALUE_KINDS:
             stack[-1].children.append(item)
         else:
@@ -255,6 +307,13 @@ def _freeze_symbol_list(
             seen_ids,
             base_edges,
         )
+        ordered_base_rels = sorted(raw.base_relations, key=lambda r: (r[0], r[1]))
+        if ordered_base_rels:
+            dedup_bases: list[str] = []
+            for _sb, b_txt, _ek in ordered_base_rels:
+                if b_txt not in dedup_bases:
+                    dedup_bases.append(b_txt)
+            raw.bases = dedup_bases
         raw.kind = kind
         detail = _make_symbol_detail(raw, vis)
         sym_sem_hash = compute_cst_semantic_hash(raw.node, source_bytes)
@@ -275,9 +334,13 @@ def _freeze_symbol_list(
                 children=frozen_children,
             )
         )
-        if raw.bases:
-            for base_expr in raw.bases:
-                edge_k = EdgeKind.IMPLEMENTS if kind == "interface" else EdgeKind.INHERITS
+        if ordered_base_rels:
+            seen_base_edges: set[tuple[str, EdgeKind]] = set()
+            for _sb, base_expr, edge_k in ordered_base_rels:
+                bkey = (base_expr, edge_k)
+                if bkey in seen_base_edges:
+                    continue
+                seen_base_edges.add(bkey)
                 base_edges.append(
                     RelationEdge(
                         source_id=sym_id,
@@ -318,10 +381,13 @@ class TreeSitterDriver:
         self._registry = registry
         self._query_loader = query_loader
 
-    def _load_primary_ts_lang(self, lang: RegisteredLanguage, file_path: str) -> object:
+    def _primary_grammar_ref(self, lang: RegisteredLanguage, file_path: str) -> str:
         ext = PurePosixPath(file_path.replace("\\", "/")).suffix.lower()
-        ref = lang.grammar_ref_for_extension(ext) if ext else lang.spec.grammar
-        return self._registry.load_ts_language(ref)
+        return lang.grammar_ref_for_extension(ext) if ext else lang.spec.grammar
+
+    def _load_primary_ts_lang(self, lang: RegisteredLanguage, file_path: str) -> tuple[str, object]:
+        ref = self._primary_grammar_ref(lang, file_path)
+        return (ref, self._registry.load_ts_language(ref))
 
     def extract_regions(
         self,
@@ -334,8 +400,9 @@ class TreeSitterDriver:
         """Fast L0 region-only path skipping symbol tree construction and post_parse_tasks."""
         import tree_sitter as ts
 
-        ts_lang = self._load_primary_ts_lang(lang, file_path)
-        tree = parse_tree_bytes(ts_lang, source_bytes)
+        grammar_ref, ts_lang = self._load_primary_ts_lang(lang, file_path)
+        parser = self._registry.get_parser(grammar_ref)
+        tree = parse_tree_bytes(ts_lang, source_bytes, parser=parser)
         if not isinstance(tree, ts.Tree):
             return ()
         return extract_regions_from_tree(
@@ -346,7 +413,82 @@ class TreeSitterDriver:
             tree.root_node,
             source_bytes,
             kinds=kinds,
+            primary_grammar_ref=grammar_ref,
         )
+
+    def _collect_inline_query_edges(
+        self,
+        lang: RegisteredLanguage,
+        root_node: object,
+        source_bytes: bytes,
+        raw_calls: list[tuple[object, str, Span, Optional[int], str]],
+        seen_calls: set[tuple[int, int, str]],
+        raw_refs: list[tuple[str, Span, str]],
+        seen_refs: set[tuple[int, int, str]],
+    ) -> None:
+        """Execute optional InlineGrammarSpec.query_files over inline host nodes with absolute file spans."""
+        import tree_sitter as ts
+
+        inline_spec = lang.spec.inline
+        if inline_spec is None or not inline_spec.grammar or not inline_spec.query_files or not isinstance(root_node, ts.Node):
+            return
+        inline_ts_lang = self._registry.load_ts_language(inline_spec.grammar)
+        inline_parser = self._registry.get_parser(inline_spec.grammar)
+        inline_queries = [
+            (q_src, self._registry.get_compiled_query(inline_spec.grammar, q_src))
+            for u in inline_spec.query_files
+            for q_src in (self._query_loader(str(u)),)
+            if q_src.strip()
+        ]
+        if not inline_queries:
+            return
+        line_starts = _build_line_starts(source_bytes)
+        stack: list[ts.Node] = [root_node]
+        while stack:
+            nd = stack.pop()
+            if nd.type in _INLINE_HOST_NODE_TYPES:
+                slice_bytes = source_bytes[nd.start_byte : nd.end_byte]
+                if slice_bytes:
+                    inline_tree = parse_tree_bytes(inline_ts_lang, slice_bytes, parser=inline_parser)
+                    if isinstance(inline_tree, ts.Tree):
+                        base_off = nd.start_byte
+                        for q_src, compiled_q in inline_queries:
+                            _q, matches = run_query_matches(
+                                inline_ts_lang,
+                                q_src,
+                                inline_tree.root_node,
+                                compiled_query=compiled_q,
+                                grammar_ref=inline_spec.grammar,
+                            )
+                            for _pat_idx, cap_map in matches:
+                                call_site = cap_map.get("call.site", [None])[0]
+                                if isinstance(call_site, ts.Node):
+                                    fn_nd = cap_map.get("call.target", cap_map.get("call.name", [None]))[0]
+                                    if isinstance(fn_nd, ts.Node):
+                                        t_expr = source_bytes[base_off + fn_nd.start_byte : base_off + fn_nd.end_byte].decode("utf-8", errors="replace").strip()
+                                        if t_expr:
+                                            abs_sb = base_off + call_site.start_byte
+                                            abs_eb = base_off + call_site.end_byte
+                                            ck = (abs_sb, abs_eb, t_expr)
+                                            if ck not in seen_calls:
+                                                seen_calls.add(ck)
+                                                sp = make_span_from_points(source_bytes, abs_sb, abs_eb, _byte_to_point(line_starts, abs_sb), _byte_to_point(line_starts, abs_eb))
+                                                snip = source_bytes[abs_sb:abs_eb].decode("utf-8", errors="replace").strip().splitlines()[0][:140]
+                                                raw_calls.append((call_site, t_expr, sp, extract_call_arg_count(call_site), snip))
+                                ref_nd = cap_map.get("reference.target", cap_map.get("reference.site", [None]))[0]
+                                if isinstance(ref_nd, ts.Node):
+                                    abs_sb = base_off + ref_nd.start_byte
+                                    abs_eb = base_off + ref_nd.end_byte
+                                    t_expr = source_bytes[abs_sb:abs_eb].decode("utf-8", errors="replace").strip()
+                                    if t_expr:
+                                        rk = (abs_sb, abs_eb, t_expr)
+                                        if rk not in seen_refs:
+                                            seen_refs.add(rk)
+                                            sp = make_span_from_points(source_bytes, abs_sb, abs_eb, _byte_to_point(line_starts, abs_sb), _byte_to_point(line_starts, abs_eb))
+                                            raw_refs.append((t_expr, sp, t_expr[:140]))
+                continue
+            for ch in reversed(nd.named_children):
+                stack.append(ch)
 
     def parse_file(
         self,
@@ -362,8 +504,9 @@ class TreeSitterDriver:
         import tree_sitter as ts
 
         norm_path = file_path.replace("\\", "/")
-        ts_lang = self._load_primary_ts_lang(lang, norm_path)
-        tree = parse_tree_bytes(ts_lang, source_bytes)
+        grammar_ref, ts_lang = self._load_primary_ts_lang(lang, norm_path)
+        parser = self._registry.get_parser(grammar_ref)
+        tree = parse_tree_bytes(ts_lang, source_bytes, parser=parser)
         if not isinstance(tree, ts.Tree):
             c_hash = compute_content_hash(source_bytes)
             return FileSymbolGraph(norm_path, lang.lang_id, c_hash, c_hash, c_hash)
@@ -376,13 +519,19 @@ class TreeSitterDriver:
         seen_imports: set[tuple[str, str, int]] = set()
         raw_calls: list[tuple[object, str, Span, Optional[int], str]] = []
         seen_calls: set[tuple[int, int, str]] = set()
+        raw_refs: list[tuple[str, Span, str]] = []
+        seen_refs: set[tuple[int, int, str]] = set()
         exported_names: list[str] = []
+        has_export_syntax = False
 
         for q_uri in lang.spec.query_files:
             q_src = self._query_loader(str(q_uri))
             if not q_src.strip():
                 continue
-            _q, matches = run_query_matches(ts_lang, q_src, root_node)
+            if "@export.stmt" in q_src:
+                has_export_syntax = True
+            compiled_q = self._registry.get_compiled_query(grammar_ref, q_src)
+            _q, matches = run_query_matches(ts_lang, q_src, root_node, compiled_query=compiled_q, grammar_ref=grammar_ref)
             for _pat_idx, cap_map in matches:
                 def_kind: Optional[str] = None
                 def_node: Optional[ts.Node] = None
@@ -406,6 +555,7 @@ class TreeSitterDriver:
                         body_nd = cap_map.get("symbol.body", [None])[0]
                         if body_nd is None:
                             body_nd = def_node.child_by_field_name("body")
+                        header_nd = cap_map.get("symbol.header", [None])[0]
                         params_nd = cap_map.get("symbol.parameters", cap_map.get("symbol.signature", [None]))[0]
                         ret_nd = cap_map.get("symbol.return_type", [None])[0]
                         doc_nd = cap_map.get("symbol.doc", cap_map.get("symbol.docstring", [None]))[0]
@@ -416,7 +566,11 @@ class TreeSitterDriver:
                             doc_summary, doc_span = _extract_leading_comment_doc(def_node, source_bytes)
                         mods, decs = extract_modifiers_and_decorators(def_node, source_bytes)
                         p_types, arg_cnt = extract_param_types_and_arg_count(params_nd, source_bytes, self_aliases)
-                        sig = _build_signature_line(def_node, body_nd, source_bytes, name_txt)
+                        sig = (
+                            _build_signature_line(header_nd, None, source_bytes, name_txt)
+                            if isinstance(header_nd, ts.Node)
+                            else _build_signature_line(def_node, body_nd, source_bytes, name_txt)
+                        )
                         ret_txt = _node_text(ret_nd, source_bytes).lstrip(":").strip() if ret_nd is not None else ""
                         parts: dict[str, Span] = {"outer": span}
                         if name_nd is not None:
@@ -430,11 +584,21 @@ class TreeSitterDriver:
                         if isinstance(body_nd, ts.Node):
                             parts["body"] = _node_span(body_nd, source_bytes)
                             sig_end = max(def_node.start_byte, body_nd.start_byte)
-                            parts["signature"] = make_span_from_points(
-                                source_bytes, def_node.start_byte, sig_end, def_node.start_point, body_nd.start_point
+                            parts["signature"] = _trim_trailing_ws_span(
+                                source_bytes, def_node.start_byte, sig_end, def_node.start_point
                             )
+                        elif isinstance(header_nd, ts.Node):
+                            parts["signature"] = _trim_trailing_ws_span(
+                                source_bytes, header_nd.start_byte, header_nd.end_byte, header_nd.start_point
+                            )
+                            if header_nd.end_byte < def_node.end_byte:
+                                parts["body"] = make_span_from_points(
+                                    source_bytes, header_nd.end_byte, def_node.end_byte, header_nd.end_point, def_node.end_point
+                                )
                         else:
-                            parts["signature"] = span
+                            parts["signature"] = _trim_trailing_ws_span(
+                                source_bytes, def_node.start_byte, def_node.end_byte, def_node.start_point
+                            )
                         raw_by_key[key] = _RawSymbol(
                             kind="section" if def_kind == "heading" else def_kind,
                             name=name_txt,
@@ -452,10 +616,21 @@ class TreeSitterDriver:
                             parts=parts,
                         )
                     entry = raw_by_key[key]
-                    for base_nd in cap_map.get("symbol.base", ()):
-                        b_txt = _node_text(base_nd, source_bytes)
-                        if b_txt and b_txt not in entry.bases:
-                            entry.bases.append(b_txt)
+                    for cap_k, edge_k in (
+                        ("symbol.base", EdgeKind.INHERITS),
+                        ("reference.inherits", EdgeKind.INHERITS),
+                        ("symbol.implements", EdgeKind.IMPLEMENTS),
+                        ("reference.implements", EdgeKind.IMPLEMENTS),
+                    ):
+                        for base_nd in cap_map.get(cap_k, ()):
+                            if isinstance(base_nd, ts.Node):
+                                b_txt = _node_text(base_nd, source_bytes)
+                                if b_txt:
+                                    rel_item = (base_nd.start_byte, b_txt, edge_k)
+                                    if rel_item not in entry.base_relations:
+                                        entry.base_relations.append(rel_item)
+                                    if b_txt not in entry.bases:
+                                        entry.bases.append(b_txt)
 
                 for imp_nd in cap_map.get("import.stmt", ()):
                     for spec in extract_imports_from_node(imp_nd, source_bytes):
@@ -471,6 +646,9 @@ class TreeSitterDriver:
                             imports.append(spec)
                             if spec.local_alias and spec.local_alias not in exported_names:
                                 exported_names.append(spec.local_alias)
+                    for local_exp in extract_local_export_names(exp_nd, source_bytes):
+                        if local_exp not in exported_names:
+                            exported_names.append(local_exp)
 
                 call_site = cap_map.get("call.site", [None])[0]
                 if isinstance(call_site, ts.Node):
@@ -484,6 +662,7 @@ class TreeSitterDriver:
                             snip = _node_text(call_site, source_bytes).splitlines()[0][:140]
                             raw_calls.append((call_site, target_expr, c_span, extract_call_arg_count(call_site), snip))
 
+        self._collect_inline_query_edges(lang, root_node, source_bytes, raw_calls, seen_calls, raw_refs, seen_refs)
         nested_raw = _nest_raw_symbols(list(raw_by_key.values()))
         base_edges: list[RelationEdge] = []
         seen_ids: dict[str, int] = {}
@@ -503,17 +682,43 @@ class TreeSitterDriver:
             )
             for _nd, t_expr, c_span, arg_cnt, snip in raw_calls
         ]
-        if not exported_names:
-            for rn in root_nodes:
-                if isinstance(rn.detail, (CallableDetail, TypeDetail, ValueDetail)):
-                    if "exported" in rn.detail.modifiers or rn.detail.visibility == "public":
-                        exported_names.append(rn.name)
+        ref_edges = [
+            RelationEdge(
+                source_id=_find_enclosing_symbol_id(root_nodes, r_span.start_byte, file_scope_id),
+                target_expr=t_expr,
+                kind=EdgeKind.REFERENCES,
+                span=r_span,
+                snippet=snip,
+                status=ResolutionStatus.UNRESOLVED,
+            )
+            for t_expr, r_span, snip in raw_refs
+        ]
+        for rn in root_nodes:
+            if isinstance(rn.detail, (CallableDetail, TypeDetail, ValueDetail)):
+                if "exported" in rn.detail.modifiers and rn.name not in exported_names:
+                    exported_names.append(rn.name)
+        if not has_export_syntax:
+            dunder_all = extract_dunder_all_names(root_node, source_bytes)
+            if dunder_all is not None:
+                exported_names = list(dunder_all)
+            else:
+                for rn in root_nodes:
+                    if isinstance(rn.detail, (CallableDetail, TypeDetail, ValueDetail)):
+                        if rn.detail.visibility == "public" and rn.name not in exported_names:
+                            exported_names.append(rn.name)
 
         fname = PurePosixPath(norm_path).name
         is_barrel = fname in lang.spec.barrel_filenames
         regions = (
             extract_regions_from_tree(
-                self._registry, self._query_loader, lang, ts_lang, root_node, source_bytes, kinds=region_kinds
+                self._registry,
+                self._query_loader,
+                lang,
+                ts_lang,
+                root_node,
+                source_bytes,
+                kinds=region_kinds,
+                primary_grammar_ref=grammar_ref,
             )
             if include_regions
             else ()
@@ -532,6 +737,6 @@ class TreeSitterDriver:
             exported_names=tuple(exported_names),
             root_nodes=root_nodes,
             imports=tuple(imports),
-            outgoing_edges=(*base_edges, *call_edges),
+            outgoing_edges=(*base_edges, *call_edges, *ref_edges),
             regions=regions,
         )

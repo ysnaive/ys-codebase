@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-import hashlib
-import json
 from typing import Annotated, Optional
 
 from core.surface.sdk import (
@@ -62,7 +60,7 @@ from .ast_engine.parsers.custom_parsers import (
     refine_markdown_items,
 )
 from .ast_engine.store import AST_SCHEMA_MIGRATIONS, DB_FILENAME, AstStore
-from .ast_engine.sync_engine import collect_status_stats, sync_index
+from .ast_engine.sync_engine import collect_status_stats, compute_ast_config_hash, sync_index
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,12 +272,7 @@ class AstModule(Module):
         gen, db_ok, is_stale, n_files, n_syms, n_edges, sp_stats = collect_status_stats(
             ctx, store, reg, target_spaces
         )
-        cfg_payload = json.dumps(
-            {"spaces": list(target_spaces), "languages": [r.lang_id for r in reg.all_languages()]},
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        cfg_hash = hashlib.sha256(cfg_payload.encode("utf-8")).hexdigest()[:16]
+        cfg_hash = compute_ast_config_hash(reg, reg.spaces or cfg.default_spaces)
         return StatusOutput(
             ast_generation=gen,
             config_hash=cfg_hash,
@@ -505,8 +498,18 @@ class AstModule(Module):
         """Background daemon-only incremental sync preemptible by foreground ast.sync."""
         cfg = ctx.load_config(AstConfig)
         reg = self._get_registry(ctx)
-        tracked = set(normalize_space_ids((), fallback=reg.spaces or cfg.default_spaces))
-        relevant = tuple(sp for sp in normalize_space_ids(req.spaces, fallback=()) if sp in tracked)
+        tracked = normalize_space_ids((), fallback=reg.spaces or cfg.default_spaces)
+        tracked_set = set(tracked)
+        relevant_list: list[str] = []
+        for sp in normalize_space_ids(req.spaces, fallback=()):
+            if sp in tracked_set:
+                if sp not in relevant_list:
+                    relevant_list.append(sp)
+            elif "/" in sp and not sp.startswith("/"):
+                union_sp = f"/{sp.split('/', 1)[1]}"
+                if union_sp in tracked_set and union_sp not in relevant_list:
+                    relevant_list.append(union_sp)
+        relevant = tuple(relevant_list)
         if req.spaces and not relevant:
             return SyncOutput(
                 ast_generation=0,

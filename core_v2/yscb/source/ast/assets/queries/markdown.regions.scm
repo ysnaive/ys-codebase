@@ -9,12 +9,12 @@
 (list_item
   (task_list_marker_unchecked) @region.task_checkbox
   (#set! attr.state " ")
-) @region.list_item
+)
 
 (list_item
   (task_list_marker_checked) @region.task_checkbox
   (#set! attr.state "x")
-) @region.list_item
+)
 
 (list_item) @region.list_item
 

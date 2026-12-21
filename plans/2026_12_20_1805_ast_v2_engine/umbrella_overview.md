@@ -33,8 +33,8 @@
 | **sub_05** | `sub_05_l1_query_traverse_and_cli_surface` | Full Track | `Completed` | L1 選擇器解析、`WITH RECURSIVE` 多跳拓撲查詢、三態智慧追平、零鎖重入併發協調（`PREEMPT` 搶占與 `background_only=True` 事件折疊）、`ast.clean` 與 12 支 CLI 門面高信噪比渲染 |
 | **sub_06** | `sub_06_integration_perf_and_docs` | Full Track | `Completed` | 全場景 `S01`～`S08` 端到端與 Daemon 併發回歸、外部語言／`aw-markdown` 平權擴充驗證、`< 5 ms` `body_only` 效能驗證、`contributes/agents-workflow.json`、`README.md` 與活規格收口 |
 | **sub_07** | `sub_07_core_hardening_and_refactor` | Full Track | `Completed` | Wave H1 基座加固與結構清理：Gate 0 同檔友元規則與 9 處 `WeakKeyDict` 移除、Domain 3 後門遷出、`system_module.py`/`factory.py` 拆分、FTS5/Config/Space/Watcher/DaemonProbe P0+P1 修復與 `WorkerMemoryHealthMonitor` 移植 |
-| **sub_08** | `sub_08_ast_v2_parity_and_perf` | Full Track | `In Progress` | Wave H2 AST 2.0 完備與效能加固：6 項 P0（點路徑、`section` 全段 span、`file_spaces` M:N + `since_gen`、`body_only` 保 `folded_groups`、`__file__` 遍歷、C/C++ `.h/.hpp` 原型）、v1 查詢與多語言解析補齊、真零讀他檔 `body_only` 與 `ts.Query`/`ts.Parser` 快取 |
-| **sub_09** | `sub_09_dev_guardrails_and_cabin` | Full Track | `Pending` | Wave H3 Dev 2.0 守門補齊與開發艙瘦身：`config/dev` `core` 豁免、`contributes/*.json` 驗證、Tier 1 測試沙盒修復、Daemon 安全 AST 規則補齊、`check_validators` 擴充點與 `bootstrap_cabin.py` 純 Day-0 瘦身 |
+| **sub_08** | `sub_08_ast_v2_parity_and_perf` | Full Track | `Completed` | Wave H2 AST 2.0 完備與效能加固：6 項 P0（點路徑、`section` 全段 span、`file_spaces` M:N + `since_gen`、`body_only` 保 `folded_groups`、`__file__` 遍歷、C/C++ `.h/.hpp` 原型）、v1 查詢與多語言解析補齊、真零讀他檔 `body_only` 與 `ts.Query`/`ts.Parser` 快取 |
+| **sub_09** | `sub_09_dev_guardrails_and_cabin` | Full Track | `In Progress` | Wave H3 Dev 2.0 守門補齊與開發艙瘦身：`config/dev` `core` 豁免、`contributes/*.json` 驗證、Tier 1 測試沙盒修復、Daemon 安全 AST 規則補齊、`check_validators` 擴充點與 `bootstrap_cabin.py` 純 Day-0 瘦身 |
 
 ---
 
@@ -46,5 +46,5 @@
 - [x] **里程碑 4（L1 確定性圖譜與 12 支 CLI 閉環 — `sub_04` + `sub_05`）**：SQLite WAL 五表、4-Pass 連結、兩段式等價重連、三態智慧追平與全套 CLI 渲染 100% 通過（`S05`～`S08`）。
 - [x] **里程碑 5（全場景驗收與活規格收口 — `sub_06`）**：Linux `/tmp` 與 Windows 原生 NTFS 全綠（`0 ResourceWarning`），`ast` 正式納入 `core_v2` 艙內自舉工作流。
 - [x] **里程碑 6（Core 2.0 基座解鎖與結構純化 — `sub_07`）**：下游 P0 阻斷清零、Domain 3 後門與 9 處 `WeakKeyDict` 清除、上帝檔拆分、`WorkerMemoryHealthMonitor` 上線，全量 dogfooding 測試與 `verify_repo_meta.py` 全綠。
-- [ ] **里程碑 7（AST 2.0 完備與 v1 平權加固 — `sub_08`）**：6 項 P0 與多語言／效能 P1 清零，直接於 `core_v2` dogfooding 通過全量測試與實機驗證。
+- [x] **里程碑 7（AST 2.0 完備與 v1 平權加固 — `sub_08`）**：6 項 P0 與多語言／效能 P1 清零，直接於 `core_v2` dogfooding 通過全量測試與實機驗證。
 - [ ] **里程碑 8（Dev 2.0 守門補齊與開發艙純淨閉環 — `sub_09`）**：`dev check --all`、`dev test core/dev/ast` 與 `dev release-check core/dev/ast` 全綠，`bootstrap_cabin.py` 瘦身為純 Day-0。

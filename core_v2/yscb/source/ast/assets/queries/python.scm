@@ -5,6 +5,7 @@
     [(identifier) (attribute)] @symbol.base
   )?
   body: (block
+    .
     (expression_statement
       (string) @symbol.doc)?
   )? @symbol.body
@@ -26,6 +27,7 @@
   parameters: (parameters) @symbol.parameters
   return_type: (type)? @symbol.return_type
   body: (block
+    .
     (expression_statement
       (string) @symbol.doc)?
   )? @symbol.body

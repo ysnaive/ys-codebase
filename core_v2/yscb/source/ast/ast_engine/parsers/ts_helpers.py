@@ -20,6 +20,11 @@ _USING_ALIAS_RE = re.compile(r"using\s+([A-Za-z0-9_]+)\s*=\s*([A-Za-z0-9_.:]+)")
 _USING_NS_RE = re.compile(r"using\s+(?:namespace\s+|static\s+)?([A-Za-z0-9_.:]+)")
 _JS_FROM_RE = re.compile(r"""from\s+['"]([^'"]+)['"]""")
 _JS_SPEC_RE = re.compile(r"([A-Za-z0-9_$*]+)(?:\s+as\s+([A-Za-z0-9_$]+))?")
+_CJS_REQ_RE = re.compile(r"""require\s*\(\s*['"]([^'"]+)['"]\s*\)""")
+_WRAPPER_ANCESTORS: frozenset[str] = frozenset(
+    {"decorated_definition", "lexical_declaration", "variable_declaration", "export_statement"}
+)
+_STATIC_DECORATORS: frozenset[str] = frozenset({"staticmethod", "classmethod"})
 
 
 def strip_template_args(text: str) -> str:
@@ -68,18 +73,31 @@ def extract_modifiers_and_decorators(node: object, source_bytes: bytes) -> tuple
         return ((), ())
     mods: list[str] = []
     decs: list[str] = []
-    parent = node.parent
-    if parent is not None and parent.type in ("decorated_definition", "export_statement"):
-        if parent.type == "export_statement":
+    cur = node.parent
+    while cur is not None and cur.type in _WRAPPER_ANCESTORS:
+        if cur.type == "export_statement" and "exported" not in mods:
             mods.append("exported")
-        for ch in parent.children:
-            if ch.type == "decorator":
-                txt = source_bytes[ch.start_byte : ch.end_byte].decode("utf-8", errors="replace").strip().lstrip("@")
-                if txt:
-                    decs.append(txt.split("(", 1)[0].strip())
+        elif cur.type == "decorated_definition":
+            for ch in cur.children:
+                if ch.type == "decorator":
+                    txt = source_bytes[ch.start_byte : ch.end_byte].decode("utf-8", errors="replace").strip().lstrip("@")
+                    if txt:
+                        decs.append(txt.split("(", 1)[0].strip())
+        cur = cur.parent
     for ch in node.children:
         ct = ch.type
-        if ct in ("modifier", "storage_class_specifier", "type_qualifier", "virtual", "async", "static", "readonly"):
+        if ct in (
+            "modifier",
+            "accessibility_modifier",
+            "override_modifier",
+            "storage_class_specifier",
+            "type_qualifier",
+            "virtual",
+            "async",
+            "static",
+            "readonly",
+            "abstract",
+        ):
             tok = source_bytes[ch.start_byte : ch.end_byte].decode("utf-8", errors="replace").strip().lower()
             for part in tok.split():
                 if part in _MOD_KEYWORDS and part not in mods:
@@ -93,6 +111,9 @@ def extract_modifiers_and_decorators(node: object, source_bytes: bytes) -> tuple
             for part in tok.split():
                 if part in _MOD_KEYWORDS and part not in mods:
                     mods.append(part)
+    for dec in decs:
+        if dec.rsplit(".", 1)[-1] in _STATIC_DECORATORS and "static" not in mods:
+            mods.append("static")
     head_txt = source_bytes[node.start_byte : min(node.end_byte, node.start_byte + 80)].decode("utf-8", errors="replace")
     first_tok = head_txt.lstrip().split(None, 1)[0].lower() if head_txt.strip() else ""
     if first_tok == "async" and "async" not in mods:
@@ -254,7 +275,8 @@ def extract_imports_from_node(import_node: object, source_bytes: bytes) -> list[
                 if not item:
                     continue
                 if item == "*":
-                    out.append(ImportSpec("*", f"{base_expr}{sep}*", span, relative_level=rel_level, flags=("wildcard",)))
+                    wild_alias = f"*:{base_expr}" if base_expr else "*"
+                    out.append(ImportSpec(wild_alias, f"{base_expr}{sep}*", span, relative_level=rel_level, flags=("wildcard",)))
                 elif " as " in item:
                     orig, alias = item.split(" as ", 1)
                     out.append(ImportSpec(alias.strip(), f"{base_expr}{sep}{orig.strip()}", span, relative_level=rel_level))
@@ -272,7 +294,32 @@ def extract_imports_from_node(import_node: object, source_bytes: bytes) -> list[
                 orig, alias = item.split(" as ", 1)
                 out.append(ImportSpec(alias.strip(), orig.strip(), span))
             else:
-                out.append(ImportSpec(item.split(".")[0], item, span))
+                out.append(ImportSpec(item, item, span))
+        return out
+
+    if ntype == "variable_declarator":
+        m_req = _CJS_REQ_RE.search(text)
+        if m_req is not None:
+            mod_spec = m_req.group(1).strip()
+            rel_lvl = 1 if mod_spec.startswith("./") else (2 if mod_spec.startswith("../") else 0)
+            name_nd = import_node.child_by_field_name("name")
+            if name_nd is not None and name_nd.type == "object_pattern":
+                for prop in name_nd.named_children:
+                    if prop.type == "shorthand_property_identifier_pattern":
+                        sym_nm = source_bytes[prop.start_byte : prop.end_byte].decode("utf-8", errors="replace").strip()
+                        if sym_nm:
+                            out.append(ImportSpec(sym_nm, f"{mod_spec}:{sym_nm}", span, relative_level=rel_lvl))
+                    elif prop.type == "pair_pattern":
+                        k_nd = prop.child_by_field_name("key")
+                        v_nd = prop.child_by_field_name("value")
+                        orig = source_bytes[k_nd.start_byte : k_nd.end_byte].decode("utf-8", errors="replace").strip() if k_nd is not None else ""
+                        alias = source_bytes[v_nd.start_byte : v_nd.end_byte].decode("utf-8", errors="replace").strip() if v_nd is not None else orig
+                        if orig and alias:
+                            out.append(ImportSpec(alias, f"{mod_spec}:{orig}", span, relative_level=rel_lvl))
+            elif name_nd is not None:
+                alias = source_bytes[name_nd.start_byte : name_nd.end_byte].decode("utf-8", errors="replace").strip()
+                if alias:
+                    out.append(ImportSpec(alias, f"{mod_spec}:default", span, relative_level=rel_lvl))
         return out
 
     if ntype == "preproc_include":
@@ -310,10 +357,65 @@ def extract_imports_from_node(import_node: object, source_bytes: bytes) -> list[
                     out.append(ImportSpec(alias, f"{mod_spec}:{orig}", span, relative_level=rel_lvl, flags=base_flags))
         elif "*" in text:
             m_star = re.search(r"\*\s+as\s+([A-Za-z0-9_$]+)", text)
-            alias = m_star.group(1) if m_star is not None else "*"
+            alias = m_star.group(1) if m_star is not None else f"*:{mod_spec}"
             out.append(ImportSpec(alias, f"{mod_spec}:*", span, relative_level=rel_lvl, flags=(*base_flags, "wildcard")))
         else:
             m_def = re.match(r"^(?:import|export)\s+(?:type\s+)?([A-Za-z0-9_$]+)\s+from", text)
             if m_def is not None:
                 out.append(ImportSpec(m_def.group(1), f"{mod_spec}:default", span, relative_level=rel_lvl, flags=base_flags))
     return out
+
+
+def extract_local_export_names(export_node: object, source_bytes: bytes) -> list[str]:
+    """Extract exported symbol names from local export clauses such as `export { a, b as c }` without `from`."""
+    import tree_sitter as ts
+
+    if not isinstance(export_node, ts.Node):
+        return []
+    text = source_bytes[export_node.start_byte : export_node.end_byte].decode("utf-8", errors="replace").strip()
+    if _JS_FROM_RE.search(text) is not None:
+        return []
+    out: list[str] = []
+    for ch in export_node.named_children:
+        if ch.type == "export_clause":
+            inner = source_bytes[ch.start_byte : ch.end_byte].decode("utf-8", errors="replace").strip().strip("{}")
+            for part in inner.split(","):
+                m_sp = _JS_SPEC_RE.search(part.strip())
+                if m_sp is not None:
+                    alias = m_sp.group(2) or m_sp.group(1)
+                    if alias and alias not in out:
+                        out.append(alias)
+    return out
+
+
+def extract_dunder_all_names(root_node: object, source_bytes: bytes) -> Optional[list[str]]:
+    """Extract explicit module-level `__all__ = [...]` / `(...)` names if declared, else return None."""
+    import tree_sitter as ts
+
+    if not isinstance(root_node, ts.Node):
+        return None
+    for ch in root_node.named_children:
+        stmt = ch.named_children[0] if (ch.type == "expression_statement" and ch.named_children) else ch
+        if stmt.type != "assignment":
+            continue
+        left = stmt.child_by_field_name("left")
+        right = stmt.child_by_field_name("right")
+        if left is None or right is None:
+            continue
+        left_txt = source_bytes[left.start_byte : left.end_byte].decode("utf-8", errors="replace").strip()
+        if left_txt != "__all__":
+            continue
+        if right.type not in ("list", "tuple"):
+            continue
+        names: list[str] = []
+        for elem in right.named_children:
+            if elem.type == "string":
+                raw = source_bytes[elem.start_byte : elem.end_byte].decode("utf-8", errors="replace").strip()
+                for q in ('"""', "'''", '"', "'"):
+                    if raw.startswith(q) and raw.endswith(q) and len(raw) >= 2 * len(q):
+                        val = raw[len(q) : -len(q)].strip()
+                        if val and val not in names:
+                            names.append(val)
+                        break
+        return names
+    return None

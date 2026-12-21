@@ -159,3 +159,115 @@ class TestL0CustomParsersOutlineAndSlicer(WorkspaceTestFixture):
                 ),
             )
             self.assertEqual(out_missing.exit_code(), 1)
+
+    def test_dotfile_markdown_section_headingless_multiline_skeleton_and_overloads(self) -> None:
+        # 1. Dotfile path (.agents/...) + Markdown full section span + headingless fallback
+        dot_md = self.sandbox.project_dir / ".agents" / "skills" / "auto" / "SKILL.md"
+        dot_md.parent.mkdir(parents=True, exist_ok=True)
+        dot_md.write_text("# Auto Skill\nLine two\n## Details\nBody line\n", encoding="utf-8", newline="\n")
+
+        plain_md = self.sandbox.project_dir / "docs" / "headingless.md"
+        plain_md.parent.mkdir(parents=True, exist_ok=True)
+        plain_md.write_text("Plain doc referencing `ScopedVfs.read_bytes`.\nSecond line.\n", encoding="utf-8", newline="\n")
+
+        # 2. Multi-line signature without docstring + @staticmethod/@classmethod + non-UTF-8 bytes
+        multi_py = self.sandbox.project_dir / "core" / "multi.py"
+        multi_py.parent.mkdir(parents=True, exist_ok=True)
+        multi_py.write_bytes(
+            b"# raw non-utf8 \xff\xfe comment\n"
+            b"class Worker:\n"
+            b"    @staticmethod\n"
+            b"    def static_op(x: int) -> int:\n"
+            b"        return x\n\n"
+            b"    def long_sig(\n"
+            b"        self,\n"
+            b"        a: int,\n"
+            b"        b: str,\n"
+            b"    ) -> int:\n"
+            b"        return a\n"
+        )
+
+        # 3. C# overloads + non-callable same-name field for strict overload matching
+        ov_cs = self.sandbox.project_dir / "core" / "Overloads.cs"
+        ov_cs.write_text(
+            "class Box {\n"
+            "    public int Open;\n"
+            "    public void Open(string s) {}\n"
+            "    public void Open(int x) {}\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        with self.client() as cli:
+            # Dotfile path preserved (both bare and './' prefixed)
+            ol_dot = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_OUTLINE_REF,
+                    ast_sdk.OutlineInput(files=(".agents/skills/auto/SKILL.md", "./.agents/skills/auto/SKILL.md")),
+                ),
+            )
+            self.assertEqual(ol_dot.exit_code(), 0)
+            self.assertEqual(ol_dot.files[0].file_path, ".agents/skills/auto/SKILL.md")
+            self.assertEqual(ol_dot.files[1].file_path, ".agents/skills/auto/SKILL.md")
+            top_sec = ol_dot.files[0].nodes[0]
+            self.assertEqual(top_sec.span.start_line, 1)
+            self.assertEqual(top_sec.span.end_line, 4)
+
+            # Headingless Markdown emits fallback doc_section covering full document
+            hl_parse = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_PARSE_FILES_REF,
+                    ast_sdk.ParseFilesInput(items=(ast_sdk.FileParseItem("docs/headingless.md"),)),
+                ),
+            )
+            self.assertEqual(len(hl_parse.graphs[0].root_nodes), 1)
+            fb = hl_parse.graphs[0].root_nodes[0]
+            self.assertEqual(fb.kind, "doc_section")
+            self.assertEqual(fb.span.start_line, 1)
+            self.assertEqual(fb.span.end_line, 2)
+
+            # outline -b static finds @staticmethod; multi-line SKELETON preserves full signature + trimmed signature slice
+            ol_static = assert_outcome_ok(
+                self,
+                cli.call(ast_sdk.AST_OUTLINE_REF, ast_sdk.OutlineInput(files=("core/multi.py",), binding="static")),
+            )
+            self.assertIn("static_op", ol_static.render_text())
+            self.assertNotIn("long_sig", ol_static.render_text())
+
+            sl_skel = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_SLICE_PARTS_REF,
+                    ast_sdk.SlicePartsInput(targets=("core/multi.py::Worker",), part=ast_sdk.SlicePartKind.SKELETON),
+                ),
+            )
+            skel_out = sl_skel.render_text()
+            self.assertIn("def long_sig(", skel_out)
+            self.assertIn("b: str,", skel_out)
+            self.assertIn(") -> int: ...", skel_out)
+
+            sl_sig = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_SLICE_PARTS_REF,
+                    ast_sdk.SlicePartsInput(targets=("core/multi.py::Worker.static_op",), part=ast_sdk.SlicePartKind.SIGNATURE, raw=True),
+                ),
+            )
+            self.assertEqual(sl_sig.items[0].content, "def static_op(x: int) -> int:")
+            self.assertEqual(sl_sig.items[0].span.start_line, sl_sig.items[0].span.end_line)
+
+            # Strict overload matching rejects wrong param type on arg_count tie
+            sl_ok = assert_outcome_ok(
+                self,
+                cli.call(ast_sdk.AST_SLICE_PARTS_REF, ast_sdk.SlicePartsInput(targets=("core/Overloads.cs::Box.Open(int)",))),
+            )
+            self.assertEqual(sl_ok.exit_code(), 0)
+            self.assertIn("Open(int x)", sl_ok.items[0].content)
+            sl_bad = assert_outcome_ok(
+                self,
+                cli.call(ast_sdk.AST_SLICE_PARTS_REF, ast_sdk.SlicePartsInput(targets=("core/Overloads.cs::Box.Open(float)",))),
+            )
+            self.assertEqual(sl_bad.exit_code(), 1)

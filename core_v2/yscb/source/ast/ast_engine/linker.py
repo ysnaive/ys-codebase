@@ -24,6 +24,53 @@ from .models import EdgeKind, ResolutionStatus, Span
 _MAX_BARREL_ROUNDS: int = 8
 _TYPE_KINDS: frozenset[str] = frozenset({"class", "struct", "interface", "enum", "type_alias", "union"})
 _CALLABLE_KINDS: frozenset[str] = frozenset({"function", "method", "constructor"})
+_HDR_DIR_NAMES: frozenset[str] = frozenset({"include", "inc", "headers", "header", "public"})
+_IMPL_DIR_NAMES: frozenset[str] = frozenset({"src", "source", "sources", "lib", "impl", "private"})
+
+
+def _strip_generic_type_args(expr: str) -> str:
+    """Strip balanced <...> generic type arguments while preserving outer qualifiers and names."""
+    if "<" not in expr:
+        return expr
+    out: list[str] = []
+    depth = 0
+    for ch in expr:
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            if depth > 0:
+                depth -= 1
+            else:
+                out.append(ch)
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def _dir_pair_rank(h_dir: PurePosixPath, im_dir: PurePosixPath) -> Optional[int]:
+    """Return directory proximity rank (0=same dir, 1+=valid include/src mirror, None=unrelated dirs)."""
+    if h_dir == im_dir:
+        return 0
+    h_parts = () if h_dir.parts == (".",) else h_dir.parts
+    i_parts = () if im_dir.parts == (".",) else im_dir.parts
+    cp = 0
+    while cp < len(h_parts) and cp < len(i_parts) and h_parts[cp] == i_parts[cp]:
+        cp += 1
+    h_rem = h_parts[cp:]
+    i_rem = i_parts[cp:]
+    if not h_rem and i_rem and i_rem[0].lower() in _IMPL_DIR_NAMES:
+        return len(i_rem)
+    if not i_rem and h_rem and h_rem[0].lower() in _HDR_DIR_NAMES:
+        return len(h_rem)
+    if (
+        h_rem
+        and i_rem
+        and h_rem[0].lower() in _HDR_DIR_NAMES
+        and i_rem[0].lower() in _IMPL_DIR_NAMES
+        and h_rem[1:] == i_rem[1:]
+    ):
+        return 1
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,14 +196,31 @@ def _pass1_folding(
             if not i_list:
                 continue
             stem, fqn = key
-            g_key = f"pair:{stem}::{fqn}"
+            seen_group_syms: set[tuple[str, str]] = set()
             for h in h_list:
-                folded_rows.append(FoldedGroupRow(g_key, h.symbol_id, h.file_path, False))
-            for im in i_list:
-                folded_rows.append(FoldedGroupRow(g_key, im.symbol_id, im.file_path, True))
-            for h in h_list:
-                f_edges = syn_edges.setdefault(h.file_path, [])
+                h_dir = PurePosixPath(h.file_path).parent
+                ranked: list[tuple[int, LinkSymbolHeader]] = []
                 for im in i_list:
+                    if h.arg_count is not None and im.arg_count is not None and h.arg_count != im.arg_count:
+                        continue
+                    rk = _dir_pair_rank(h_dir, PurePosixPath(im.file_path).parent)
+                    if rk is not None:
+                        ranked.append((rk, im))
+                if not ranked:
+                    continue
+                best_rk = min(rk for rk, _ in ranked)
+                matched_impls = [im for rk, im in ranked if rk == best_rk]
+                dir_tag = "" if h_dir.parts == (".",) else h_dir.as_posix()
+                arg_tag = f"#{h.arg_count}" if h.arg_count is not None and len(h_list) > 1 else ""
+                g_key = f"pair:{dir_tag}/{stem}::{fqn}{arg_tag}" if dir_tag else f"pair:{stem}::{fqn}{arg_tag}"
+                if (g_key, h.symbol_id) not in seen_group_syms:
+                    seen_group_syms.add((g_key, h.symbol_id))
+                    folded_rows.append(FoldedGroupRow(g_key, h.symbol_id, h.file_path, False))
+                f_edges = syn_edges.setdefault(h.file_path, [])
+                for im in matched_impls:
+                    if (g_key, im.symbol_id) not in seen_group_syms:
+                        seen_group_syms.add((g_key, im.symbol_id))
+                        folded_rows.append(FoldedGroupRow(g_key, im.symbol_id, im.file_path, True))
                     f_edges.append(
                         ResolvedEdgeRow(
                             source_file=h.file_path,
@@ -169,7 +233,7 @@ def _pass1_folding(
                             edge_kind=EdgeKind.DECLARES,
                             is_code_edge=True,
                             target_expr=im.fqn,
-                            arg_count=None,
+                            arg_count=h.arg_count,
                             resolution_status=ResolutionStatus.RESOLVED,
                             span=h.span,
                         )
@@ -188,9 +252,9 @@ def _resolve_module_file(
     """Resolve a module/header import expression against workspace files."""
     src_dir = PurePosixPath(source_file).parent
     raw = mod_expr.strip()
-    if not raw:
+    if not raw and relative_level <= 0:
         return None
-    if raw in idx.file_set:
+    if raw and raw in idx.file_set:
         return raw
 
     # Relative path (JS/TS ./ ../ or C/C++ header relative)
@@ -212,8 +276,9 @@ def _resolve_module_file(
             if f"{norm}{ext}" in idx.file_set:
                 return f"{norm}{ext}"
         for bf in barrels:
-            if f"{norm}/{bf}" in idx.file_set:
-                return f"{norm}/{bf}"
+            cand_bf = f"{norm}/{bf}" if norm else bf
+            if cand_bf in idx.file_set:
+                return cand_bf
         for fp in idx.file_set:
             if fp.endswith(f"/{raw}") or fp == raw:
                 return fp
@@ -226,13 +291,16 @@ def _resolve_module_file(
         base_dir = src_dir
         for _ in range(relative_level - 1):
             base_dir = base_dir.parent
-        rel_path = "/".join((*base_dir.parts, *parts)) if base_dir.parts != (".",) else "/".join(parts)
-        for ext in exts:
-            if f"{rel_path}{ext}" in idx.file_set:
-                return f"{rel_path}{ext}"
+        base_parts = () if base_dir.parts == (".",) else base_dir.parts
+        rel_path = "/".join((*base_parts, *parts))
+        if rel_path:
+            for ext in exts:
+                if f"{rel_path}{ext}" in idx.file_set:
+                    return f"{rel_path}{ext}"
         for bf in barrels:
-            if f"{rel_path}/{bf}" in idx.file_set:
-                return f"{rel_path}/{bf}"
+            cand_bf = f"{rel_path}/{bf}" if rel_path else bf
+            if cand_bf in idx.file_set:
+                return cand_bf
         return None
 
     mod_slash = "/".join(parts)
@@ -276,10 +344,13 @@ def _pass2_imports(
             mod_part = t_expr
             if ":" in t_expr and not t_expr.startswith(":"):
                 mod_part, sym_part = t_expr.split(":", 1)
+            elif is_wild and mod_part.endswith(".*"):
+                mod_part = mod_part[:-1]
+                sym_part = "*"
             target_file = _resolve_module_file(fp, mod_part, imp.relative_level, idx, exts, barrels)
             if target_file is None and "." in mod_part and not mod_part.endswith(exts):
                 parent_mod, maybe_sym = mod_part.rsplit(".", 1)
-                if parent_mod.strip("."):
+                if parent_mod.strip(".") or imp.relative_level > 0:
                     cand_file = _resolve_module_file(fp, parent_mod, imp.relative_level, idx, exts, barrels)
                     if cand_file is not None:
                         target_file = cand_file
@@ -310,33 +381,60 @@ def _pass2_imports(
             else:
                 status = ResolutionStatus.UNRESOLVED if imp.relative_level > 0 else ResolutionStatus.EXTERNAL
 
-            alias_key = imp.local_alias or t_expr
+            if is_wild and (not imp.local_alias or imp.local_alias == "*"):
+                alias_key = f"*:{mod_part or t_expr}"
+            else:
+                alias_key = imp.local_alias or t_expr
             f_map[alias_key] = ImportBindingRow(
                 source_file=fp, local_alias=alias_key, target_expr=t_expr,
                 is_wildcard=is_wild, is_reexport=is_reexp,
                 target_file=target_file, target_ids=tuple(target_ids), resolution_status=status,
             )
 
-    # Multi-hop barrel fixed-point expansion (max 8 rounds, cycle-safe)
+    # Multi-hop barrel fixed-point expansion (max 8 rounds, cycle-safe, supports N-hop export *)
     for _round in range(_MAX_BARREL_ROUNDS):
         changed = False
         for fp, f_map in bindings_by_file.items():
             for alias_key, b in list(f_map.items()):
-                if b.target_file is None or b.resolution_status == ResolutionStatus.RESOLVED and b.target_ids:
+                if b.target_file is None:
                     continue
                 tgt_rec = idx.files.get(b.target_file)
-                if tgt_rec is None or not tgt_rec.is_barrel:
+                tgt_binds = bindings_by_file.get(b.target_file, {})
+                is_reexport_hub = (tgt_rec is not None and tgt_rec.is_barrel) or any(
+                    tb.is_reexport for tb in tgt_binds.values()
+                )
+                if not is_reexport_hub:
+                    continue
+                if b.is_wildcard:
+                    expanded: list[str] = list(b.target_ids)
+                    for tb in tgt_binds.values():
+                        if tb.is_reexport or (tgt_rec is not None and tgt_rec.is_barrel):
+                            expanded.extend(tb.target_ids)
+                    dedup = tuple(dict.fromkeys(expanded))
+                    if len(dedup) > len(b.target_ids):
+                        f_map[alias_key] = ImportBindingRow(
+                            b.source_file, b.local_alias, b.target_expr, b.is_wildcard, b.is_reexport,
+                            b.target_file, dedup, ResolutionStatus.RESOLVED,
+                        )
+                        changed = True
+                    continue
+                if b.resolution_status == ResolutionStatus.RESOLVED and b.target_ids:
                     continue
                 sym_want = b.target_expr.rsplit(":", 1)[-1] if ":" in b.target_expr else b.target_expr.rsplit(".", 1)[-1]
-                tgt_binds = bindings_by_file.get(b.target_file, {})
                 found_ids: list[str] = []
                 if sym_want in tgt_binds and tgt_binds[sym_want].target_ids:
                     found_ids.extend(tgt_binds[sym_want].target_ids)
                 else:
                     for tb in tgt_binds.values():
-                        if tb.is_wildcard and tb.target_file is not None:
+                        if not tb.is_wildcard:
+                            continue
+                        if tb.target_file is not None:
                             for s in idx.syms_by_file_name.get((tb.target_file, sym_want), ()):
                                 found_ids.append(s.symbol_id)
+                        for tid in tb.target_ids:
+                            tsym = idx.sym_by_id.get(tid)
+                            if tsym is not None and tsym.name == sym_want:
+                                found_ids.append(tid)
                 if found_ids:
                     f_map[alias_key] = ImportBindingRow(
                         b.source_file, b.local_alias, b.target_expr, b.is_wildcard, b.is_reexport,
@@ -357,7 +455,7 @@ def _resolve_type_name(
     bindings: Mapping[str, ImportBindingRow],
 ) -> Optional[str]:
     """Deterministically resolve a type name or base expression to a type symbol_id."""
-    cleaned = raw_name.strip().split("[", 1)[0].split("<", 1)[0].strip()
+    cleaned = _strip_generic_type_args(raw_name.strip()).split("[", 1)[0].strip()
     if not cleaned:
         return None
     short = cleaned.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
@@ -370,10 +468,15 @@ def _resolve_type_name(
             if t_sym is not None and t_sym.kind in _TYPE_KINDS:
                 return tid
     for b in bindings.values():
-        if b.is_wildcard and b.target_file is not None:
-            for s in idx.syms_by_file_name.get((b.target_file, short), ()):
-                if s.kind in _TYPE_KINDS:
-                    return s.symbol_id
+        if b.is_wildcard:
+            if b.target_file is not None:
+                for s in idx.syms_by_file_name.get((b.target_file, short), ()):
+                    if s.kind in _TYPE_KINDS:
+                        return s.symbol_id
+            for tid in b.target_ids:
+                t_sym = idx.sym_by_id.get(tid)
+                if t_sym is not None and t_sym.kind in _TYPE_KINDS and t_sym.name == short:
+                    return tid
     global_types = [s for s in idx.syms_by_name.get(short, ()) if s.kind in _TYPE_KINDS]
     if len(global_types) == 1:
         return global_types[0].symbol_id
@@ -506,7 +609,8 @@ def _resolve_single_edge(
     super_aliases: frozenset[str],
 ) -> tuple[ResolutionStatus, tuple[str, ...]]:
     """Pass 4: 4-tier lexical / type+MRO+field / import / global-or-anchor waterfall."""
-    expr = edge.target_expr.strip().replace("?.", ".").replace("->", ".")
+    raw_expr = edge.target_expr.strip().replace("?.", ".").replace("->", ".")
+    expr = _strip_generic_type_args(raw_expr)
     if not expr:
         return (ResolutionStatus.UNRESOLVED, ())
 
@@ -593,10 +697,21 @@ def _resolve_single_edge(
 
     # Wildcard imports
     for b in bindings.values():
-        if b.is_wildcard and b.target_file is not None:
+        if not b.is_wildcard:
+            continue
+        if b.target_file is not None:
             hits = idx.syms_by_file_fqn.get((b.target_file, norm_expr)) or idx.syms_by_file_name.get((b.target_file, parts[-1]))
             if hits:
                 return _disambiguate_candidates(hits, edge.arg_count)
+        if b.target_ids:
+            wb_hits = [
+                idx.sym_by_id[tid]
+                for tid in b.target_ids
+                if tid in idx.sym_by_id
+                and (idx.sym_by_id[tid].fqn == norm_expr or idx.sym_by_id[tid].name == parts[-1])
+            ]
+            if wb_hits:
+                return _disambiguate_candidates(wb_hits, edge.arg_count)
 
     # Tier 4 (global FQN or unique symbol match; 2+ unrelated -> AMBIGUOUS)
     fqn_hits = idx.syms_by_fqn.get(expr) or idx.syms_by_fqn.get(norm_expr)
@@ -671,15 +786,62 @@ def run_full_4pass_link(
     return LinkOutcome(tuple(folded_rows), tuple(binding_rows), edges_by_file)
 
 
+def _binding_alias_for_import(t_expr: str, local_alias: str, is_wild: bool) -> str:
+    mod_part = t_expr.split(":", 1)[0] if (":" in t_expr and not t_expr.startswith(":")) else t_expr
+    if is_wild and mod_part.endswith(".*"):
+        mod_part = mod_part[:-1]
+    if is_wild and (not local_alias or local_alias == "*"):
+        return f"*:{mod_part or t_expr}"
+    return local_alias or t_expr
+
+
 def run_body_only_link(
     dirty_paths: frozenset[str],
     files: Mapping[str, LinkFileRecord],
     existing_bindings: Mapping[str, Mapping[str, ImportBindingRow]],
     registry: GrammarRegistry,
+    *,
+    preloaded_partial_peers: Optional[Mapping[str, list[str]]] = None,
+    preloaded_pair_decls: Optional[Mapping[str, list[tuple[str, str, str]]]] = None,
 ) -> dict[str, tuple[ResolvedEdgeRow, ...]]:
-    """Fast-path Pass 4 relinking restricted strictly to body-only modified files."""
+    """Fast-path Pass 4 relinking restricted strictly to body-only modified files (preserves real IMPORTS spans)."""
     idx = _build_workspace_index(files)
-    _folded, syn_edges, partial_peers = _pass1_folding(idx, registry)
+    if preloaded_partial_peers is not None:
+        partial_peers: Mapping[str, list[str]] = preloaded_partial_peers
+        syn_edges: dict[str, list[ResolvedEdgeRow]] = {}
+        for fp in sorted(dirty_paths):
+            rec = files.get(fp)
+            if rec is None:
+                continue
+            f_edges = syn_edges.setdefault(fp, [])
+            for sym in rec.symbols:
+                for peer_id in partial_peers.get(sym.symbol_id, ()):
+                    peer_sym = idx.sym_by_id.get(peer_id)
+                    if peer_sym is None:
+                        continue
+                    f_edges.append(
+                        ResolvedEdgeRow(
+                            source_file=fp, is_synthetic=True, edge_ord=len(f_edges), target_ord=0,
+                            source_id=sym.symbol_id, target_id=peer_sym.symbol_id, target_file=peer_sym.file_path,
+                            edge_kind=EdgeKind.MERGES_WITH, is_code_edge=True,
+                            target_expr=peer_sym.fqn, arg_count=None,
+                            resolution_status=ResolutionStatus.RESOLVED, span=sym.span,
+                        )
+                    )
+                if preloaded_pair_decls is not None:
+                    for impl_id, impl_fp, impl_fqn in preloaded_pair_decls.get(sym.symbol_id, ()):
+                        f_edges.append(
+                            ResolvedEdgeRow(
+                                source_file=fp, is_synthetic=True, edge_ord=len(f_edges), target_ord=0,
+                                source_id=sym.symbol_id, target_id=impl_id, target_file=impl_fp,
+                                edge_kind=EdgeKind.DECLARES, is_code_edge=True,
+                                target_expr=impl_fqn, arg_count=sym.arg_count,
+                                resolution_status=ResolutionStatus.RESOLVED, span=sym.span,
+                            )
+                        )
+    else:
+        _folded, syn_edges, partial_peers = _pass1_folding(idx, registry)
+
     hierarchy = _pass3_type_dag_and_fields(idx, existing_bindings, partial_peers)
     out: dict[str, tuple[ResolvedEdgeRow, ...]] = {}
     for fp in sorted(dirty_paths):
@@ -687,17 +849,35 @@ def run_body_only_link(
         if rec is None:
             continue
         syn_for_file = [e for e in syn_edges.get(fp, ())]
-        for b in existing_bindings.get(fp, {}).values():
-            if b.target_file is not None:
-                syn_for_file.append(
-                    ResolvedEdgeRow(
-                        fp, True, len(syn_for_file), 0, f"{fp}::__file__",
-                        f"{b.target_file}::__file__", b.target_file, EdgeKind.IMPORTS,
-                        rec.is_code_domain, b.target_expr, None, b.resolution_status,
-                        Span(0, 0, 1, 0, 1, 0),
-                    )
+        f_binds = existing_bindings.get(fp, {})
+        emitted_aliases: set[str] = set()
+        for imp in rec.imports:
+            t_expr = imp.target_expr.strip()
+            alias_key = _binding_alias_for_import(t_expr, imp.local_alias, "wildcard" in imp.flags)
+            b = f_binds.get(alias_key)
+            if b is None or b.target_file is None:
+                continue
+            emitted_aliases.add(alias_key)
+            syn_for_file.append(
+                ResolvedEdgeRow(
+                    fp, True, len(syn_for_file), 0, f"{fp}::__file__",
+                    f"{b.target_file}::__file__", b.target_file, EdgeKind.IMPORTS,
+                    rec.is_code_domain, b.target_expr, None, b.resolution_status,
+                    imp.span,
                 )
+            )
+        for alias_key, b in f_binds.items():
+            if alias_key in emitted_aliases or b.target_file is None:
+                continue
+            syn_for_file.append(
+                ResolvedEdgeRow(
+                    fp, True, len(syn_for_file), 0, f"{fp}::__file__",
+                    f"{b.target_file}::__file__", b.target_file, EdgeKind.IMPORTS,
+                    rec.is_code_domain, b.target_expr, None, b.resolution_status,
+                    Span(0, 0, 1, 0, 1, 0),
+                )
+            )
         out[fp] = _expand_resolved_edges(
-            rec, idx, existing_bindings.get(fp, {}), hierarchy, partial_peers, registry, syn_for_file
+            rec, idx, f_binds, hierarchy, partial_peers, registry, syn_for_file
         )
     return out

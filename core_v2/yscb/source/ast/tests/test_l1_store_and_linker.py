@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import sqlite3
 
-from dev.testing import LogicalTestFixture, WorkspaceTestFixture, assert_outcome_ok
+from core.surface.sdk.advanced import TaskId
+from dev.testing import LogicalTestFixture, TestRequirement, WorkspaceTestFixture, assert_outcome_ok, requires
 
 from ast_engine.grammar_registry import GrammarRegistry
 from ast_engine.link_types import LinkFileRecord, LinkRawEdge, LinkSymbolHeader
@@ -90,6 +91,126 @@ class TestLinker4PassLogical(LogicalTestFixture):
         merges_a = [e for e in out.edges_by_file["WinA.cs"] if e.edge_kind == EdgeKind.MERGES_WITH]
         self.assertEqual(len(merges_a), 1)
         self.assertEqual(merges_a[0].target_id, "WinB.cs::Win")
+
+    def test_generics_rel_init_2hop_wildcard_barrel_and_cpp_dir_pair(self) -> None:
+        sp = Span(0, 10, 1, 0, 1, 10)
+        reg = GrammarRegistry.from_contributes(
+            AstContributesSpec(
+                languages={
+                    "python": LanguageSpec(extensions=(".py",), barrel_filenames=("__init__.py",)),
+                    "typescript": LanguageSpec(extensions=(".ts",), barrel_filenames=("index.ts",)),
+                    "cpp": LanguageSpec(
+                        extensions=(".h", ".cpp"),
+                        symbol_folding=SymbolFoldingSpec(header_extensions=(".h",), impl_extensions=(".cpp",)),
+                    ),
+                }
+            )
+        )
+        files = {
+            # Python from . import Helper & from .. import TopSym against __init__.py
+            "pkg/__init__.py": LinkFileRecord(
+                "pkg/__init__.py", "/source", "python", True, True, "p0", ("TopSym",), (),
+                (LinkSymbolHeader("pkg/__init__.py::TopSym", "pkg/__init__.py", None, "TopSym", "TopSym", (), "function", "python", True, "public", True, False, sp, arg_count=0),),
+                (),
+            ),
+            "pkg/sub/__init__.py": LinkFileRecord(
+                "pkg/sub/__init__.py", "/source", "python", True, True, "p1", ("Helper",), (),
+                (LinkSymbolHeader("pkg/sub/__init__.py::Helper", "pkg/sub/__init__.py", None, "Helper", "Helper", (), "function", "python", True, "public", True, False, sp, arg_count=0),),
+                (),
+            ),
+            "pkg/sub/worker.py": LinkFileRecord(
+                "pkg/sub/worker.py", "/source", "python", True, False, "p2", (),
+                (
+                    ImportSpec("Helper", ".Helper", sp, relative_level=1),
+                    ImportSpec("TopSym", "..TopSym", sp, relative_level=2),
+                ),
+                (LinkSymbolHeader("pkg/sub/worker.py::run", "pkg/sub/worker.py", None, "run", "run", (), "function", "python", True, "public", False, False, sp, arg_count=0),),
+                (
+                    LinkRawEdge(0, "pkg/sub/worker.py::run", "Helper", EdgeKind.CALLS, True, sp, arg_count=0),
+                    LinkRawEdge(1, "pkg/sub/worker.py::run", "TopSym", EdgeKind.CALLS, True, sp, arg_count=0),
+                ),
+            ),
+            # 2-hop TS export * wildcard barrels + multiple export * disambiguation
+            "ts/a.ts": LinkFileRecord(
+                "ts/a.ts", "/source", "typescript", True, False, "t1", ("alpha",), (),
+                (LinkSymbolHeader("ts/a.ts::alpha", "ts/a.ts", None, "alpha", "alpha", (), "function", "typescript", True, "public", True, False, sp, arg_count=0),),
+                (),
+            ),
+            "ts/b.ts": LinkFileRecord(
+                "ts/b.ts", "/source", "typescript", True, False, "t2", ("beta",), (),
+                (LinkSymbolHeader("ts/b.ts::beta", "ts/b.ts", None, "beta", "beta", (), "function", "typescript", True, "public", True, False, sp, arg_count=0),),
+                (),
+            ),
+            "ts/mid/index.ts": LinkFileRecord(
+                "ts/mid/index.ts", "/source", "typescript", True, True, "t3", (),
+                (
+                    ImportSpec("*", "../a:*", sp, relative_level=2, flags=("reexport", "wildcard")),
+                    ImportSpec("*", "../b:*", sp, relative_level=2, flags=("reexport", "wildcard")),
+                ),
+                (), (),
+            ),
+            "ts/top/index.ts": LinkFileRecord(
+                "ts/top/index.ts", "/source", "typescript", True, True, "t4", (),
+                (ImportSpec("*", "../mid:*", sp, relative_level=2, flags=("reexport", "wildcard")),),
+                (), (),
+            ),
+            "ts/app.ts": LinkFileRecord(
+                "ts/app.ts", "/source", "typescript", True, False, "t5", (),
+                (
+                    ImportSpec("alpha", "./top:alpha", sp, relative_level=1),
+                    ImportSpec("beta", "./top:beta", sp, relative_level=1),
+                ),
+                (LinkSymbolHeader("ts/app.ts::main", "ts/app.ts", None, "main", "main", (), "function", "typescript", True, "public", True, False, sp, arg_count=0),),
+                (
+                    LinkRawEdge(0, "ts/app.ts::main", "alpha<User>", EdgeKind.CALLS, True, sp, arg_count=0),
+                    LinkRawEdge(1, "ts/app.ts::main", "beta<int>", EdgeKind.CALLS, True, sp, arg_count=0),
+                ),
+            ),
+            # C++ header-impl pairing: same-dir + arg_count matching, NO cross-directory false pairing
+            "mod_a/util.h": LinkFileRecord(
+                "mod_a/util.h", "/source", "cpp", True, False, "c1", (), (),
+                (
+                    LinkSymbolHeader("mod_a/util.h::go(int)", "mod_a/util.h", None, "go", "go", (), "function", "cpp", True, "public", True, False, sp, arg_count=1),
+                    LinkSymbolHeader("mod_a/util.h::go(int, int)", "mod_a/util.h", None, "go", "go", (), "function", "cpp", True, "public", True, False, sp, arg_count=2),
+                ),
+                (),
+            ),
+            "mod_a/util.cpp": LinkFileRecord(
+                "mod_a/util.cpp", "/source", "cpp", True, False, "c2", (), (),
+                (
+                    LinkSymbolHeader("mod_a/util.cpp::go(int)", "mod_a/util.cpp", None, "go", "go", (), "function", "cpp", True, "public", True, False, sp, arg_count=1),
+                    LinkSymbolHeader("mod_a/util.cpp::go(int, int)", "mod_a/util.cpp", None, "go", "go", (), "function", "cpp", True, "public", True, False, sp, arg_count=2),
+                ),
+                (),
+            ),
+            "mod_b/util.cpp": LinkFileRecord(
+                "mod_b/util.cpp", "/source", "cpp", True, False, "c3", (), (),
+                (LinkSymbolHeader("mod_b/util.cpp::go(int)", "mod_b/util.cpp", None, "go", "go", (), "function", "cpp", True, "public", True, False, sp, arg_count=1),),
+                (),
+            ),
+        }
+        out = run_full_4pass_link(files, reg)
+        # Python relative __init__.py imports resolved
+        py_calls = {e.target_expr: e.target_id for e in out.edges_by_file["pkg/sub/worker.py"] if e.edge_kind == EdgeKind.CALLS}
+        self.assertEqual(py_calls["Helper"], "pkg/sub/__init__.py::Helper")
+        self.assertEqual(py_calls["TopSym"], "pkg/__init__.py::TopSym")
+        # Disambiguated wildcard aliases preserved both ../a and ../b in mid/index.ts
+        mid_aliases = {b.local_alias for b in out.import_bindings if b.source_file == "ts/mid/index.ts"}
+        self.assertIn("*:../a", mid_aliases)
+        self.assertIn("*:../b", mid_aliases)
+        # 2-hop export * + generic <T> stripping resolved both alpha<User> and beta<int>
+        ts_calls = {e.target_expr: e.target_id for e in out.edges_by_file["ts/app.ts"] if e.edge_kind == EdgeKind.CALLS}
+        self.assertEqual(ts_calls["alpha<User>"], "ts/a.ts::alpha")
+        self.assertEqual(ts_calls["beta<int>"], "ts/b.ts::beta")
+        # C++ DECLARES matched same-dir & arg_count only (zero pairing with mod_b/util.cpp)
+        decl_pairs = {(e.source_id, e.target_id) for e in out.edges_by_file["mod_a/util.h"] if e.edge_kind == EdgeKind.DECLARES}
+        self.assertEqual(
+            decl_pairs,
+            {
+                ("mod_a/util.h::go(int)", "mod_a/util.cpp::go(int)"),
+                ("mod_a/util.h::go(int, int)", "mod_a/util.cpp::go(int, int)"),
+            },
+        )
 
 
 class TestL1SyncAndS06Healing(WorkspaceTestFixture):
@@ -177,3 +298,121 @@ class TestL1SyncAndS06Healing(WorkspaceTestFixture):
             s3 = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput(rebuild=True)))
             self.assertEqual(s3.relink_mode, "rebuild")
             self.assertEqual(self._read_db_edges(), edges_t2)
+
+
+class TestTrack8BStoreAndSync(WorkspaceTestFixture):
+    """Regression tests for body_only folded_groups preservation, M:N file_spaces, since_gen, and config hash."""
+
+    @requires(TestRequirement.ISOLATED_SANDBOX)
+    def test_body_only_preserves_folded_groups_file_spaces_since_gen_and_config_hash(self) -> None:
+        p = self.sandbox.project_dir
+        (p / "cs").mkdir(parents=True, exist_ok=True)
+        (p / "py").mkdir(parents=True, exist_ok=True)
+        (p / "cs" / "Win.A.cs").write_text(
+            "namespace UI;\npublic partial class Win {\n    public int Calc() { return 1; }\n}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (p / "cs" / "Win.B.cs").write_text(
+            "namespace UI;\npublic partial class Win {\n    public int Ping() { return 2; }\n}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (p / "py" / "lib.py").write_text("def helper() -> int:\n    return 1\n", encoding="utf-8", newline="\n")
+        (p / "py" / "exp.py").write_text(
+            "__all__ = ['run']\n\nfrom py.lib import helper\n\n"
+            "def run() -> int:\n    return helper()\n\n"
+            "class Worker:\n    def run(self) -> int:\n        return 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        with self.client() as cli:
+            s0 = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput(rebuild=True)))
+            self.assertEqual(s0.relink_mode, "rebuild")
+            gen0 = s0.ast_generation
+            db_p = self.sandbox.yscb_root / "storage.local" / "ast" / "index.db"
+
+            # Verify is_exported=1 ONLY on top-level run, NOT on Worker.run
+            conn = sqlite3.connect(str(db_p))
+            try:
+                exp_rows = dict(
+                    conn.execute("SELECT fqn, is_exported FROM symbols WHERE file_path = 'py/exp.py' AND name = 'run'").fetchall()
+                )
+                self.assertEqual(exp_rows.get("run"), 1)
+                self.assertEqual(exp_rows.get("Worker.run"), 0)
+                folded_before = conn.execute("SELECT group_key, symbol_id FROM folded_groups ORDER BY group_key, symbol_id").fetchall()
+                self.assertEqual(len(folded_before), 2)
+                imp_span_before = conn.execute(
+                    "SELECT start_line, end_byte FROM edges WHERE source_file = 'py/exp.py' AND edge_kind = 'imports'"
+                ).fetchall()
+                self.assertTrue(imp_span_before and imp_span_before[0][0] == 3 and imp_span_before[0][1] > 0)
+            finally:
+                conn.close()
+
+            # Body-only edit to Win.A.cs and py/exp.py -> folded_groups & real IMPORTS span preserved!
+            (p / "cs" / "Win.A.cs").write_text(
+                "namespace UI;\npublic partial class Win {\n    public int Calc() { return 42; }\n}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (p / "py" / "exp.py").write_text(
+                "__all__ = ['run']\n\nfrom py.lib import helper\n\n"
+                "def run() -> int:\n    # body edit\n    return helper() + 1\n\n"
+                "class Worker:\n    def run(self) -> int:\n        return 1\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            s1 = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput()))
+            self.assertEqual(s1.relink_mode, "body_only")
+            gen1 = s1.ast_generation
+
+            conn = sqlite3.connect(str(db_p))
+            try:
+                folded_after = conn.execute("SELECT group_key, symbol_id FROM folded_groups ORDER BY group_key, symbol_id").fetchall()
+                self.assertEqual(folded_after, folded_before, "body_only MUST preserve folded_groups!")
+                imp_span_after = conn.execute(
+                    "SELECT start_line, end_byte FROM edges WHERE source_file = 'py/exp.py' AND edge_kind = 'imports'"
+                ).fetchall()
+                self.assertEqual(imp_span_after, imp_span_before, "body_only MUST preserve real IMPORTS spans!")
+            finally:
+                conn.close()
+
+            # since_gen filters strictly to files modified after gen0
+            q_since = assert_outcome_ok(self, cli.call(ast_sdk.AST_QUERY_NODES_REF, ast_sdk.QueryNodesInput(since_gen=gen0)))
+            since_files = {n.file_path for n in q_since.nodes}
+            self.assertEqual(since_files, {"cs/Win.A.cs", "py/exp.py"})
+            q_since_latest = assert_outcome_ok(self, cli.call(ast_sdk.AST_QUERY_NODES_REF, ast_sdk.QueryNodesInput(since_gen=gen1)))
+            self.assertEqual(q_since_latest.nodes, ())
+
+            # M:N file_spaces: add extra membership 'extra/sp' for py/exp.py and orphan 'extra/sp' file check via clean -s
+            conn = sqlite3.connect(str(db_p))
+            try:
+                conn.execute("INSERT OR IGNORE INTO file_spaces (file_path, space_key) VALUES ('py/exp.py', 'extra/sp')")
+                conn.commit()
+            finally:
+                conn.close()
+
+            cl_sub = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_CLEAN_REF,
+                    ast_sdk.CleanInput(spaces=("extra/sp",)),
+                    force_cold=True,
+                    approval_scope=frozenset({TaskId("ast.clean")}),
+                ),
+            )
+            self.assertEqual(cl_sub.purged_spaces, ("extra/sp",))
+            # py/exp.py still belongs to default space so it MUST survive clean -s extra/sp
+            q_survive = assert_outcome_ok(self, cli.call(ast_sdk.AST_QUERY_NODES_REF, ast_sdk.QueryNodesInput(files=("py/exp.py",))))
+            self.assertGreaterEqual(len(q_survive.nodes), 2)
+
+            # ast_config_hash invalidation triggers rebuild instead of noop
+            conn = sqlite3.connect(str(db_p))
+            try:
+                conn.execute("UPDATE ast_meta SET value = 'stale_cfg_hash_00' WHERE key = 'ast_config_hash'")
+                conn.commit()
+            finally:
+                conn.close()
+            s_inv = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput()))
+            self.assertEqual(s_inv.relink_mode, "rebuild")

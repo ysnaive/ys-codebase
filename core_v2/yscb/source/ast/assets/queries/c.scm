@@ -22,10 +22,29 @@
   body: (compound_statement)? @symbol.body
 ) @definition.function
 
+(function_definition
+  declarator: (pointer_declarator
+    declarator: (function_declarator
+      declarator: (identifier) @symbol.name
+      parameters: (parameter_list) @symbol.parameters
+    )
+  )
+  body: (compound_statement)? @symbol.body
+) @definition.function
+
 (declaration
   declarator: (function_declarator
     declarator: (identifier) @symbol.name
     parameters: (parameter_list) @symbol.parameters
+  )
+) @definition.function
+
+(declaration
+  declarator: (pointer_declarator
+    declarator: (function_declarator
+      declarator: (identifier) @symbol.name
+      parameters: (parameter_list) @symbol.parameters
+    )
   )
 ) @definition.function
 
