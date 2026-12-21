@@ -13,6 +13,7 @@ from core.surface.sdk import (
     ExitCodeProvider,
     HumanRenderable,
     Option,
+    SemanticUri,
     TaskContext,
     TaskRef,
     YscbError,
@@ -26,6 +27,7 @@ from .compiler import (
     _load_packaging_state,
     compile_workspace_bundle,
 )
+from .markdown_verifier import _display_uri_rel_to_project
 from .releaser import ReleaseReport, materialize_workspace_bundle
 
 RELEASE_LOCK: Final[str] = "agents-workflow:release"
@@ -164,8 +166,8 @@ def build_standalone_macro_context(ctx: TaskContext) -> BuiltinMacroContext:
 def run_compile_cli(ctx: TaskContext, req: CompileCliInput) -> CompileCliOutput:
     """Execute dry-run compilation without modifying disk."""
     bundle = compile_workspace_bundle(ctx, target_filter=req.target)
-    errors = tuple(d.message for d in bundle.diagnostics if d.severity == "ERROR")
-    warnings = tuple(d.message for d in bundle.diagnostics if d.severity == "WARN")
+    errors = tuple(dict.fromkeys(d.message for d in bundle.diagnostics if d.severity == "ERROR"))
+    warnings = tuple(dict.fromkeys(d.message for d in bundle.diagnostics if d.severity == "WARN"))
     return CompileCliOutput(
         ok=not errors,
         active_targets=bundle.active_targets,
@@ -266,10 +268,16 @@ def run_aw_list(ctx: TaskContext, req: AwListInput) -> AwListOutput:
             },
         )
     if cat == "standards":
-        items = tuple(f"{k} ({v.source})" for k, v in sorted(state.standards.items()))
+        items = tuple(
+            f"{k} -> {_display_uri_rel_to_project(ctx, SemanticUri('standard', f'{k}.md'))} (src: {v.source})"
+            for k, v in sorted(state.standards.items())
+        )
         return AwListOutput("standards", items, {"standards": sorted(state.standards.keys())})
     if cat == "templates":
-        items = tuple(f"{k} ({v.source})" for k, v in sorted(state.templates.items()))
+        items = tuple(
+            f"{k} -> {_display_uri_rel_to_project(ctx, SemanticUri('template', f'{k}.tmpl.md'))} (src: {v.source})"
+            for k, v in sorted(state.templates.items())
+        )
         return AwListOutput("templates", items, {"templates": sorted(state.templates.keys())})
     if cat == "slots":
         items = tuple(f"{k} — {v.description}" for k, v in sorted(state.tokens.items()))

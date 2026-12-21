@@ -59,6 +59,8 @@ from .builtins_plan_hooks import (
     run_resume_handoff,
     run_scaffold_outputs,
 )
+from .compiler import _load_packaging_state
+from .markdown_verifier import _display_uri_rel_to_project
 from .plan_ledger import (
     AuditLogEntry,
     ParsedChangelog,
@@ -210,19 +212,31 @@ class PlanCheckOutput(HumanRenderable, ExitCodeProvider):
     frontier_step: Optional[str]
     issues: tuple[PlanGateIssue, ...]
     message: str
+    frontier_outputs: tuple[str, ...] = ()
+    frontier_guides: tuple[str, ...] = ()
+    frontier_skills: tuple[str, ...] = ()
 
     def exit_code(self) -> int:
-        if self.verdict in ("FAIL", "NOT_STARTED"):
+        if self.verdict == "FAIL":
             return 1
+        if self.verdict == "NOT_STARTED":
+            return 0 if self.passed_steps else 1
         return 0
 
     def render_text(self) -> str:
-        lines = [f"[{self.verdict}] {self.plan_rel}: {self.message}"]
+        badge = "ADVANCE" if (self.verdict == "NOT_STARTED" and self.passed_steps) else self.verdict
+        lines = [f"[{badge}] {self.plan_rel}: {self.message}"]
         if self.passed_steps:
             lines.append("  Passed: " + ", ".join(self.passed_steps))
         if self.frontier_step:
             tag = " (Paused - run 'yscb aw plan resume')" if self.paused else ""
             lines.append(f"  Frontier: {self.frontier_step}{tag}")
+        for out_item in self.frontier_outputs:
+            lines.append(f"  Output: {out_item}")
+        if self.frontier_guides:
+            lines.append("  Guide: " + ", ".join(self.frontier_guides))
+        if self.frontier_skills:
+            lines.append("  Skills: " + ", ".join(self.frontier_skills))
         for iss in self.issues:
             loc = f"{iss.file}:{iss.line}" if iss.line else iss.file
             lines.append(f"  - [{iss.severity}] ({loc}) [{iss.category}] {iss.message}")
@@ -778,6 +792,12 @@ def run_plan_check(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
             )
             continue
 
+        out_hints, guide_hints, skill_hints = _resolve_frontier_guidance(ctx, aw_cfg, spec)
+        msg = (
+            f"Advanced {len(passed_now)} step(s); next frontier '{st.instance_id}' is ready to start."
+            if verdict == "NOT_STARTED" and passed_now
+            else f"Frontier stopped at '{st.instance_id}' with verdict {verdict}."
+        )
         return PlanCheckOutput(
             plan_rel=rel,
             verdict=verdict,
@@ -786,7 +806,10 @@ def run_plan_check(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
             passed_steps=tuple(passed_now),
             frontier_step=st.instance_id,
             issues=issues,
-            message=f"Frontier stopped at '{st.instance_id}' with verdict {verdict}.",
+            message=msg,
+            frontier_outputs=out_hints,
+            frontier_guides=guide_hints,
+            frontier_skills=skill_hints,
         )
 
 
@@ -938,6 +961,60 @@ def run_plan_resume(ctx: TaskContext, req: PlanSelectorInput) -> PlanResumeOutpu
     )
 
 
+def _resolve_doc_ref_display(ctx: TaskContext, aw_cfg: AwConfig, raw_ref: str) -> str:
+    """Resolve `skill://`, `standard://`, `template://`, or VFS URI to a workspace-readable path."""
+    if raw_ref.startswith("skill://"):
+        tail = raw_ref[len("skill://") :].lstrip("/")
+        try:
+            state = _load_packaging_state(ctx)
+            first_tid = aw_cfg.release_targets[0] if aw_cfg.release_targets else ""
+            target_spec = state.targets.get(first_tid) if first_tid else None
+            if target_spec is not None and target_spec.skills_dir is not None:
+                return _display_uri_rel_to_project(ctx, target_spec.skills_dir.join(tail))
+        except (ValueError, YscbError):
+            pass
+        return raw_ref
+    try:
+        return _display_uri_rel_to_project(ctx, SemanticUri.parse(raw_ref))
+    except (ValueError, YscbError):
+        return raw_ref
+
+
+def _resolve_frontier_guidance(
+    ctx: TaskContext,
+    aw_cfg: AwConfig,
+    spec: ActionNodeSpec,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Build actionable Output / Guide / Skills hints for the current frontier step."""
+    out_hints: list[str] = []
+    for o in spec.outputs:
+        if o.template:
+            tpl_disp = _resolve_doc_ref_display(ctx, aw_cfg, o.template)
+            out_hints.append(f"{o.path} (template: {tpl_disp})")
+        else:
+            out_hints.append(o.path)
+    guide_hints = tuple(_resolve_doc_ref_display(ctx, aw_cfg, d) for d in spec.refs.docs)
+    skill_hints = tuple(spec.refs.skills)
+    return (tuple(out_hints), guide_hints, skill_hints)
+
+
+def _archive_copy_through_readonly(
+    ctx: TaskContext,
+    src_dir: SemanticUri,
+    dst_dir: SemanticUri,
+) -> None:
+    """Copy a completed plan subtree into readonly-protected `workflow.archived://` atomically."""
+    for ent in sorted(ctx.vfs.iter_entries(src_dir, recursive=False), key=lambda u: u.name):
+        st = ctx.vfs.stat(ent)
+        if not st.exists:
+            continue
+        dst_ent = dst_dir.join(ent.name)
+        if st.is_dir:
+            _archive_copy_through_readonly(ctx, ent, dst_ent)
+        else:
+            ctx.vfs.write_bytes_through_readonly(dst_ent, ctx.vfs.read_bytes(ent))
+
+
 def _verify_plan_ready_for_archive(
     ctx: TaskContext,
     plan_u: SemanticUri,
@@ -986,7 +1063,13 @@ def run_plan_archive(ctx: TaskContext, req: PlanArchiveInput) -> PlanArchiveOutp
     dst_u = arch_root.join(top_rel)
     if ctx.vfs.exists(dst_u):
         raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Archive destination '{dst_u}' already exists.")
-    ctx.vfs.move(top_u, dst_u)
+    try:
+        _archive_copy_through_readonly(ctx, top_u, dst_u)
+    except Exception:
+        if ctx.vfs.exists(dst_u):
+            ctx.vfs.delete_through_readonly(dst_u, recursive=True)
+        raise
+    ctx.vfs.delete(top_u, recursive=True)
 
     cur_active = read_active_plan_rel(ctx)
     cleared = False
@@ -1009,6 +1092,16 @@ def run_plan_search(ctx: TaskContext, req: PlanSearchInput) -> PlanSearchOutput:
     aw_cfg = ctx.load_config(AwConfig)
     matches: list[str] = []
 
+    def _dir_matches_query(plan_dir: SemanticUri, label_name: str) -> bool:
+        if q in label_name.lower():
+            return True
+        for f_ent in sorted(ctx.vfs.iter_entries(plan_dir, recursive=False), key=lambda u: u.name):
+            f_st = ctx.vfs.stat(f_ent)
+            if f_st.exists and not f_st.is_dir and f_ent.name.endswith(".md"):
+                if q in ctx.vfs.read_text(f_ent).lower():
+                    return True
+        return False
+
     def _scan_dir(label_prefix: str, root_u: SemanticUri) -> None:
         if not ctx.vfs.exists(root_u):
             return
@@ -1016,16 +1109,12 @@ def run_plan_search(ctx: TaskContext, req: PlanSearchInput) -> PlanSearchOutput:
             st = ctx.vfs.stat(ent)
             if not st.exists or not st.is_dir or ent.name in ("archived", "roadmap"):
                 continue
-            cl_u = ent.join("changelog.md")
-            if ctx.vfs.exists(cl_u):
-                txt = ctx.vfs.read_text(cl_u)
-                if q in ent.name.lower() or q in txt.lower():
-                    matches.append(f"[{label_prefix}] {ent.name}")
+            if ctx.vfs.exists(ent.join("changelog.md")) and _dir_matches_query(ent, ent.name):
+                matches.append(f"[{label_prefix}] {ent.name}")
             for sub in sorted(ctx.vfs.iter_entries(ent, recursive=False), key=lambda u: u.name):
                 sub_st = ctx.vfs.stat(sub)
                 if sub_st.exists and sub_st.is_dir and ctx.vfs.exists(sub.join("changelog.md")):
-                    s_txt = ctx.vfs.read_text(sub.join("changelog.md"))
-                    if q in sub.name.lower() or q in s_txt.lower():
+                    if _dir_matches_query(sub, sub.name):
                         matches.append(f"[{label_prefix}] {ent.name}/{sub.name}")
 
     _scan_dir("active", aw_cfg.paths.plans)
@@ -1040,7 +1129,14 @@ def run_workflow_list(ctx: TaskContext) -> WorkflowInspectOutput:
     lines: list[str] = ["[Composites]"]
     for cid in sorted(composites.keys()):
         c = composites[cid]
-        lines.append(f"  {cid} — {c.title or c.summary} ({len(c.chain)} chain item(s))")
+        try:
+            flat_cnt = len(flatten_workflow_node(cid, actions, composites))
+            meta = f"{flat_cnt} step(s)"
+        except YscbError:
+            meta = f"{len(c.chain)} chain item(s)"
+        if c.wires:
+            meta = f"{meta}, +{len(c.wires)} wire(s)"
+        lines.append(f"  {cid} — {c.title or c.summary} ({meta})")
     lines.append("[Actions]")
     for aid in sorted(actions.keys()):
         a = actions[aid]

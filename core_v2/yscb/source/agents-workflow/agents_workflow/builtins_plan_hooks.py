@@ -18,7 +18,7 @@ from yscb.agents_workflow.sdk import (
     VerifyMarkdownInput,
 )
 
-from .markdown_verifier import verify_markdown_document
+from .markdown_verifier import _PLACEHOLDER_RE, verify_markdown_document
 from .plan_ledger import utc_now_label
 
 _REV_NUM_RE: Final[re.Pattern[str]] = re.compile(r"^REV-(\d+)$")
@@ -294,12 +294,28 @@ def run_check_handoff(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
         return PlanGateResult(status="PASS", summary=cur_step.summary or "中斷現場凍結交接（已消費清除）", files=())
     if not ctx.vfs.exists(h_uri):
         return PlanGateResult(status="NOT_STARTED", files=("handoff.md",))
-    if not ctx.vfs.read_text(h_uri).strip():
+    text = ctx.vfs.read_text(h_uri)
+    if not text.strip():
         return PlanGateResult(
             status="FAIL",
             files=("handoff.md",),
             issues=(PlanGateIssue("handoff.md", "EMPTY", "handoff.md cannot be empty.", "Write handoff context before pausing."),),
         )
+    ph_issues: list[PlanGateIssue] = []
+    for ln_no, line in enumerate(text.splitlines(), start=1):
+        m_ph = _PLACEHOLDER_RE.search(line)
+        if m_ph is not None:
+            ph_issues.append(
+                PlanGateIssue(
+                    file="handoff.md",
+                    category="PLACEHOLDER",
+                    message=f"Unreplaced template placeholder '{m_ph.group(0)}' on line {ln_no}.",
+                    fix_hint="Replace all template placeholders in handoff.md before pausing.",
+                    line=ln_no,
+                )
+            )
+    if ph_issues:
+        return PlanGateResult(status="FAIL", files=("handoff.md",), issues=tuple(ph_issues))
     return PlanGateResult(status="PASS", summary="中斷現場凍結交接", files=("handoff.md",))
 
 

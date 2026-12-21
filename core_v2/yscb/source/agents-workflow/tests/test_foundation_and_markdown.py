@@ -187,3 +187,27 @@ class TestAwVerifyMarkdownService(WorkspaceTestFixture):
             self.assertIn("PLACEHOLDER", cats)
             self.assertIn("SECTION_STRUCTURE", cats)
             self.assertTrue(any("FULL_REWRITE" in iss.message for iss in out_bad.issues))
+
+            # Regression: inline code_span on task line must not hide `- [ ]` or `[待填寫：...]`
+            bt_md = (
+                "# 測試計畫\n\n"
+                "## 1. 自動化測試\n- [ ] 更新 `docs/README.md` 並完成 `[待填寫：行內範例]` 檢查\n\n"
+                "## 2. 實測紀錄\n[待填寫：帶冒號提示佔位符]\n\n"
+                "## 3. 實機驗收\n- [x] UX-01 [測試通過]\n"
+            )
+            (self.sandbox.project_dir / "plans/p1/bt.md").write_text(bt_md, encoding="utf-8")
+            out_bt = assert_outcome_ok(
+                self,
+                cli.call(
+                    aw_sdk.AW_VERIFY_MARKDOWN_REF,
+                    aw_sdk.VerifyMarkdownInput(
+                        file_uri=SemanticUri.parse("project://plans/p1/bt.md"),
+                        template_uri=SemanticUri.parse("project://tmpl/P06.tmpl.md"),
+                    ),
+                ),
+            )
+            self.assertEqual(out_bt.unchecked_count, 1)
+            self.assertEqual(out_bt.unchecked_by_section.get("1"), 1)
+            ph_issues = [iss for iss in out_bt.issues if iss.category == "PLACEHOLDER"]
+            self.assertEqual(len(ph_issues), 1)
+            self.assertIn("待填寫：帶冒號提示佔位符", ph_issues[0].message)

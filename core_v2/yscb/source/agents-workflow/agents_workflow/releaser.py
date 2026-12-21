@@ -10,6 +10,7 @@ import re
 from typing import Final, Optional
 
 from core.surface.sdk import (
+    ExitCodeProvider,
     HumanRenderable,
     SemanticUri,
     SpaceId,
@@ -27,7 +28,7 @@ _MANIFEST_SCHEMA_VERSION: Final[int] = 1
 
 
 @dataclass(frozen=True, slots=True)
-class ReleaseReport(HumanRenderable):
+class ReleaseReport(HumanRenderable, ExitCodeProvider):
     """Structured report of a 3-tier materialization pass."""
 
     ok: bool
@@ -39,6 +40,9 @@ class ReleaseReport(HumanRenderable):
     soft_unmerged: tuple[str, ...]
     warnings: tuple[str, ...]
     errors: tuple[str, ...]
+
+    def exit_code(self) -> int:
+        return 0 if self.ok else 1
 
     def render_text(self) -> str:
         prefix = "[Dry-Run] " if self.dry_run else ""
@@ -178,8 +182,8 @@ def materialize_workspace_bundle(
     """Compile and incrementally materialize Tier 1, Tier 2, and Tier 3 workflow artifacts."""
     aw_cfg = ctx.load_config(AwConfig)
     bundle = compile_workspace_bundle(ctx)
-    errors = tuple(d.message for d in bundle.diagnostics if d.severity == "ERROR")
-    warnings = tuple(d.message for d in bundle.diagnostics if d.severity == "WARN")
+    errors = tuple(dict.fromkeys(d.message for d in bundle.diagnostics if d.severity == "ERROR"))
+    warnings = tuple(dict.fromkeys(d.message for d in bundle.diagnostics if d.severity == "WARN"))
     if errors:
         return ReleaseReport(
             ok=False,

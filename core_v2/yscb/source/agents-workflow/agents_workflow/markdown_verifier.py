@@ -14,10 +14,11 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 import re
 from typing import Final, Optional
 
-from core.surface.sdk import TaskContext
+from core.surface.sdk import SemanticUri, TaskContext, YscbError
 from yscb.agents_workflow.sdk import (
     PlanGateIssue,
     VerifyMarkdownInput,
@@ -36,7 +37,17 @@ _H3_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^###\s+(.+?)\s*$")
 _SECTION_NUM_RE: Final[re.Pattern[str]] = re.compile(r"^(\d+)(?:\.|\s|$)")
 _UNCHECKED_BOX_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[ \]\s+")
 _PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(
-    r"\[(?:待填寫|填寫[^\]]*|YYYY-MM-DD[^\]]*|功能名稱|計畫名稱|所屬主計畫|平台宣告[^\]]*|TBD|TODO_PLACEHOLDER)\]"
+    r"\[(?:"
+    r"待填寫[^\]]*|"
+    r"填寫[^\]]*|"
+    r"YYYY-MM-DD[^\]]*|"
+    r"功能名稱|計畫名稱|計畫目錄名稱|所屬主計畫|主題名稱|需求名稱|路徑|"
+    r"文檔路徑或免更|源碼檔案|已更新(?:\s*/\s*免更)?|修訂簡述|待辦描述|Model|"
+    r"平台宣告[^\]]*|"
+    r"Pending(?:\s*[—-][^\]]*)?|"
+    r"type\(scope\):[^\]]*|"
+    r"TBD|TODO_PLACEHOLDER"
+    r")\](?!\()"
 )
 _PORTABILITY_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:file:///|[A-Za-z]:\\(?:Users|Windows|Program Files|agents_workspace)|/(?:Users|home)/[A-Za-z0-9._-]+/)"
@@ -82,6 +93,36 @@ def _overlaps_any(start: int, end: int, spans: Sequence[tuple[int, int]]) -> boo
             break
         return True
     return False
+
+
+def _match_overlaps_code(
+    line: str,
+    line_start_byte: int,
+    match: re.Match[str],
+    code_spans: Sequence[tuple[int, int]],
+) -> bool:
+    m_start = line_start_byte + len(line[: match.start()].encode("utf-8"))
+    m_end = line_start_byte + len(line[: match.end()].encode("utf-8"))
+    return _overlaps_any(m_start, max(m_start + 1, m_end), code_spans)
+
+
+def _display_uri_rel_to_project(ctx: TaskContext, uri: SemanticUri) -> str:
+    try:
+        t_hp = ctx.vfs.try_get_physical_path(uri)
+        p_hp = ctx.vfs.try_get_physical_path(SemanticUri.parse("project://"))
+    except (ValueError, YscbError):
+        return str(uri)
+    if t_hp is None or p_hp is None:
+        return str(uri)
+    t_parts = [p for p in PurePosixPath(str(t_hp).replace("\\", "/")).parts if p not in ("", ".")]
+    b_parts = [p for p in PurePosixPath(str(p_hp).replace("\\", "/")).parts if p not in ("", ".")]
+    common = 0
+    limit = min(len(t_parts), len(b_parts))
+    while common < limit and t_parts[common] == b_parts[common]:
+        common += 1
+    up = [".."] * (len(b_parts) - common)
+    down = t_parts[common:]
+    return "/".join((*up, *down)) or "."
 
 
 def _extract_h2_sections(
@@ -178,6 +219,7 @@ def verify_markdown_document(
 ) -> VerifyMarkdownOutput:
     """Verify a Markdown artifact against its template using AST 2.0 built-in markdown regions."""
     file_label = req.file_uri.name or str(req.file_uri)
+    tpl_display = _display_uri_rel_to_project(ctx, req.template_uri)
     if not ctx.vfs.exists(req.file_uri):
         return VerifyMarkdownOutput(
             issues=(
@@ -185,7 +227,7 @@ def verify_markdown_document(
                     file=file_label,
                     category="MISSING_FILE",
                     message=f"Target Markdown file not found: '{req.file_uri}'.",
-                    fix_hint=f"Create '{file_label}' from template '{req.template_uri}'.",
+                    fix_hint=f"Create '{file_label}' from template '{tpl_display}'.",
                 ),
             )
         )
@@ -250,11 +292,9 @@ def verify_markdown_document(
 
     for idx, line in enumerate(doc_lines):
         lb = doc_line_starts[idx] if idx < len(doc_line_starts) else len(doc_bytes)
-        le = lb + len(line.encode("utf-8"))
-        if _overlaps_any(lb, max(lb + 1, le), doc_code_spans):
-            continue
-        m_ph = _PLACEHOLDER_RE.search(line)
-        if m_ph is not None:
+        for m_ph in _PLACEHOLDER_RE.finditer(line):
+            if _match_overlaps_code(line, lb, m_ph, doc_code_spans):
+                continue
             issues.append(
                 PlanGateIssue(
                     file=file_label,
@@ -265,8 +305,9 @@ def verify_markdown_document(
                 )
             )
         if req.check_portability:
-            m_port = _PORTABILITY_RE.search(line)
-            if m_port is not None:
+            for m_port in _PORTABILITY_RE.finditer(line):
+                if _match_overlaps_code(line, lb, m_port, doc_code_spans):
+                    continue
                 warnings.append(
                     PlanGateIssue(
                         file=file_label,
@@ -302,7 +343,7 @@ def verify_markdown_document(
                 category="SECTION_STRUCTURE",
                 message=f"[TRIAGE: {triage}] Missing required template section(s): {joined_miss}.",
                 fix_hint=(
-                    f"Re-read '{req.template_uri}' and restore missing section(s): {joined_miss}."
+                    f"Re-read '{tpl_display}' and restore missing section(s): {joined_miss}."
                     if triage == "FULL_REWRITE"
                     else f"Patch missing section(s) in '{file_label}': {joined_miss}."
                 ),
@@ -319,10 +360,8 @@ def verify_markdown_document(
         for rel_i, line in enumerate(sec.body_lines):
             abs_idx = sec.start_line + rel_i
             lb = doc_line_starts[abs_idx] if abs_idx < len(doc_line_starts) else len(doc_bytes)
-            le = lb + len(line.encode("utf-8"))
-            if _overlaps_any(lb, max(lb + 1, le), doc_code_spans):
-                continue
-            if _UNCHECKED_BOX_RE.match(line) is not None:
+            m_box = _UNCHECKED_BOX_RE.match(line)
+            if m_box is not None and not _match_overlaps_code(line, lb, m_box, doc_code_spans):
                 cnt += 1
         unchecked_by_section[sec.section_key] = cnt
         total_unchecked += cnt

@@ -28,6 +28,8 @@ from agents_workflow.backlog import (
     TodoPromoteInput,
     TodoPromoteOutput,
 )
+from agents_workflow.packaging_cli import ReleaseCliInput
+from agents_workflow.releaser import ReleaseReport
 from agents_workflow.plan_engine import (
     PlanArchiveInput,
     PlanArchiveOutput,
@@ -209,12 +211,22 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             assert_outcome_ok(
                 self, cli.call(ovr_ref, PlanOverrideInput(message="skip sub discuss", skip=True, plan=sub.plan_rel), approval_scope=gated_scope)
             )
+            # Regression: aw release enables dynamic readonly on workflow.archived://**; archive must succeed via readonly tunnel
+            rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
+            rel_out = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
+            self.assertTrue(rel_out.ok)
+            self.assertEqual(rel_out.exit_code(), 0)
+            self.assertEqual(
+                ReleaseReport(False, False, (), (), (), (), (), (), ("err",)).exit_code(),
+                1,
+            )
+
             arc = assert_outcome_ok(self, cli.call(arc_ref, PlanArchiveInput(selector="alpha"), approval_scope=gated_scope))
             self.assertTrue(arc.cleared_active)
             self.assertEqual(assert_outcome_ok(self, cli.call(cur_ref, Empty())).active_plan, "none")
             self.assertTrue((self.sandbox.project_dir / "plans" / "archived" / plan_rel / "changelog.md").is_file())
 
-            sch = assert_outcome_ok(self, cli.call(sch_ref, PlanSearchInput(query="alpha")))
+            sch = assert_outcome_ok(self, cli.call(sch_ref, PlanSearchInput(query="Restored context")))
             self.assertTrue(any("[archived]" in m and "alpha" in m for m in sch.matches))
             assert_outcome_ok(self, cli.call(act_ref, PlanSetActiveInput(selector="none")))
 
