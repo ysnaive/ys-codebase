@@ -96,7 +96,7 @@ class L0Service:
             try:
                 norm_path, source_bytes = self._load_item_bytes(ctx, item)
             except YscbError as exc:
-                errors[item.target] = exc.message
+                errors[item.target] = exc.detail.message
                 continue
             lang = self._resolve_language(item, norm_path)
             if lang is None:
@@ -125,7 +125,7 @@ class L0Service:
                     region_kinds=req.region_kinds,
                 )
             except YscbError as exc:
-                errors[item.target] = exc.message
+                errors[item.target] = exc.detail.message
                 continue
             ordered_results[idx] = (graph, lang, content_text)
 
@@ -208,7 +208,7 @@ class L0Service:
             try:
                 norm_path, source_bytes = self._load_item_bytes(ctx, item)
             except YscbError as exc:
-                errors[item.target] = exc.message
+                errors[item.target] = exc.detail.message
                 continue
             lang = self._resolve_language(item, norm_path)
             if lang is None:
@@ -217,7 +217,7 @@ class L0Service:
             try:
                 regions = driver.extract_regions(lang, norm_path, source_bytes, kinds=req.kinds)
             except YscbError as exc:
-                errors[item.target] = exc.message
+                errors[item.target] = exc.detail.message
                 continue
             results.append(
                 FileRegionsResult(
@@ -301,7 +301,7 @@ class L0Service:
             try:
                 norm_path, source_bytes = resolve_vfs_source_bytes(ctx, file_target)
             except YscbError as exc:
-                items_out.append(SlicedPartItem(raw_target, "", file_target, req.part, empty_span, "", error=exc.message))
+                items_out.append(SlicedPartItem(raw_target, "", file_target, req.part, empty_span, "", error=exc.detail.message))
                 continue
             parsed = self.parse_files(
                 ctx,

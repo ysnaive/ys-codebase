@@ -1,0 +1,35 @@
+{
+  "spaces": {
+    "source": {
+      "entries": [
+        "project://"
+      ],
+      "include": [
+        "*"
+      ],
+      "exclude": [
+        ".git",
+        ".svn",
+        ".hg",
+        ".DS_Store",
+        "Thumbs.db",
+        "__pycache__",
+        "*.pyc",
+        "*.pyo",
+        "*.pyd",
+        ".venv",
+        "venv",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "node_modules",
+        ".agents",
+        ".vscode",
+        ".idea"
+      ],
+      "compose": [],
+      "watch": true,
+      "description": "Default AST-owned logical space indexing project source files."
+    }
+  }
+}

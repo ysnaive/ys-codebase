@@ -3096,6 +3096,56 @@ def _verify_group_summaries_and_help_rendering() -> None:
     check("Group nested beta sub" in beta_human and "Command group 'sub'" not in beta_human, f"Nested group summary missing: {beta_human}")
 
 
+def _verify_space_scan_and_diff_deleted_space_path(tmp_root: Path) -> None:
+    ws_host = tmp_root / "del_space_ws"
+    ws_yscb = ws_host / "yscb"
+    ws_yscb.mkdir(parents=True, exist_ok=True)
+    (ws_yscb / "config").mkdir(parents=True, exist_ok=True)
+    storage_dir = ws_yscb / "storage" / "delprobe"
+    storage_dir.mkdir(parents=True, exist_ok=True)
+    (storage_dir / "keep.py").write_text("x = 1\n", encoding="utf-8")
+    (storage_dir / "gone.py").write_text("y = 2\n", encoding="utf-8")
+
+    class _DelProbeMod(Module):
+        id: ClassVar[str] = "delprobe"
+
+        @task(name="setup")
+        def setup(self, ctx: TaskContext) -> tuple[str, ...]:
+            spec = SpaceSpec(
+                space_id=SpaceId.parse("delprobe/src"),
+                entries=(SemanticUri.parse("storage://delprobe"),),
+                include=("*",),
+                exclude=(),
+                compose=(),
+                watch=False,
+            )
+            ctx.spaces.set_dynamic("src", spec)
+            batches = ctx.spaces.scan("delprobe/src", force=True)
+            check(len(batches) == 1)
+            diff = ctx.spaces.diff("delprobe/src", consumer="delprobe")
+            ctx.spaces.ack_cursor(diff, consumer="delprobe")
+            return tuple(sorted(p.rel_path for p in diff.added))
+
+        @task(name="after_delete")
+        def after_delete(self, ctx: TaskContext) -> tuple[tuple[str, ...], tuple[str, ...]]:
+            batches = ctx.spaces.scan("delprobe/src", force=True)
+            check(len(batches) == 1)
+            diff = ctx.spaces.diff("delprobe/src", consumer="delprobe")
+            ctx.spaces.ack_cursor(diff, consumer="delprobe")
+            return (
+                tuple(sorted(p.rel_path for p in batches[0].deleted)),
+                tuple(sorted(p.rel_path for p in diff.deleted)),
+            )
+
+    with sdk_adv.YscbClient.local(HostPath(ws_yscb), _DelProbeMod()) as cli:
+        r0 = cli.call("delprobe.setup", {}, output_type=tuple[str, ...], force_cold=True)
+        check(r0.ok and len(r0.value or ()) == 2, f"Unexpected initial setup: {r0}")
+        gone_rel = next(p for p in (r0.value or ()) if p.endswith("gone.py"))
+        (storage_dir / "gone.py").unlink()
+        r1 = cli.call("delprobe.after_delete", {}, output_type=tuple[tuple[str, ...], tuple[str, ...]], force_cold=True)
+        check(r1.ok and r1.value == ((gone_rel,), (gone_rel,)), f"Expected deleted SpacePath in scan & diff: {r1}")
+
+
 from dev.testing import LogicalTestFixture
 
 
@@ -3146,3 +3196,6 @@ class TestSurfaceSdk(LogicalTestFixture):
 
     def test_group_summaries_and_help_rendering(self) -> None:
         _verify_group_summaries_and_help_rendering()
+
+    def test_space_scan_and_diff_deleted_space_path(self) -> None:
+        _verify_space_scan_and_diff_deleted_space_path(self.temp_dir)

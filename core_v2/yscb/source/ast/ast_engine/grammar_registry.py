@@ -23,7 +23,7 @@ def normalize_space_id(raw: str) -> str:
     return cleaned if "/" in cleaned else f"/{cleaned}"
 
 
-def normalize_space_ids(raw_spaces: Sequence[str], fallback: Sequence[str] = ("/source",)) -> tuple[str, ...]:
+def normalize_space_ids(raw_spaces: Sequence[str], fallback: Sequence[str] = ("ast/source",)) -> tuple[str, ...]:
     """Normalize and deduplicate an ordered sequence of space IDs."""
     source = raw_spaces if raw_spaces else fallback
     seen: set[str] = set()
@@ -55,7 +55,7 @@ class RegisteredLanguage:
 def extract_contributes_spec(
     aggregated: AggregatedContributes,
     *,
-    fallback_spaces: tuple[str, ...] = ("/source",),
+    fallback_spaces: tuple[str, ...] = ("ast/source",),
 ) -> AstContributesSpec:
     """Build typed AstContributesSpec from Core 2.0 AggregatedContributes flat extension points."""
     spaces_list: list[str] = []
@@ -107,7 +107,7 @@ class GrammarRegistry:
         cls,
         aggregated: AggregatedContributes,
         *,
-        fallback_spaces: tuple[str, ...] = ("/source",),
+        fallback_spaces: tuple[str, ...] = ("ast/source",),
     ) -> GrammarRegistry:
         """Construct registry from Core 2.0 AggregatedContributes."""
         return cls(extract_contributes_spec(aggregated, fallback_spaces=fallback_spaces))

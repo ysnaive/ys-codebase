@@ -7,6 +7,7 @@ import json
 from typing import Optional
 
 from core.surface.sdk import (
+    ConcurrencyMode,
     DispatchMode,
     Module,
     ModuleEnv,
@@ -23,6 +24,7 @@ from yscb.ast.sdk import (
     OutlineOutput,
     ParseFilesInput,
     ParseFilesOutput,
+    PartialSiblingHint,
     PostParseRefineInput,
     QueryRegionsInput,
     QueryRegionsOutput,
@@ -30,6 +32,8 @@ from yscb.ast.sdk import (
     SlicePartsOutput,
     StatusInput,
     StatusOutput,
+    SyncInput,
+    SyncOutput,
 )
 
 from .ast_engine.grammar_registry import GrammarRegistry, normalize_space_ids
@@ -40,6 +44,8 @@ from .ast_engine.parsers.custom_parsers import (
     parse_spice_items,
     refine_markdown_items,
 )
+from .ast_engine.store import AST_SCHEMA_MIGRATIONS, DB_FILENAME, AstStore
+from .ast_engine.sync_engine import collect_status_stats, sync_index
 
 
 class AstModule(Module):
@@ -51,16 +57,25 @@ class AstModule(Module):
     extension_points = AST_EXTENSION_POINTS
 
     def __init__(self) -> None:
+        self._env: Optional[ModuleEnv] = None
         self._registry: Optional[GrammarRegistry] = None
         self._l0: Optional[L0Service] = None
+        self._store: Optional[AstStore] = None
 
     def on_init(self, env: ModuleEnv) -> None:
-        """Initialize lightweight Contributes registry without eager Tree-sitter loading or RPC calls."""
+        """Initialize Contributes registry and lazy AstStore without creating index.db eagerly."""
+        self._env = env
         cfg = env.load_config(AstConfig)
         agg = env.load_contributes()
         reg = GrammarRegistry.from_aggregated(agg, fallback_spaces=cfg.default_spaces)
         self._registry = reg
         self._l0 = L0Service(reg)
+        self._store = AstStore(lambda: env.open_database(DB_FILENAME, migrations=AST_SCHEMA_MIGRATIONS))
+
+    def on_close(self) -> None:
+        """Release cached ModuleDatabase handle cleanly on teardown."""
+        if self._store is not None:
+            self._store.close()
 
     def _get_registry(self, ctx: TaskContext) -> GrammarRegistry:
         if self._registry is not None:
@@ -79,6 +94,11 @@ class AstModule(Module):
         svc = L0Service(reg)
         self._l0 = svc
         return svc
+
+    def _require_store(self) -> AstStore:
+        if self._store is None:
+            raise RuntimeError("AstModule.on_init must run before L1 database operations.")
+        return self._store
 
     @task(cli=None, name="ast.parse_html", summary="Built-in HTML batch parser_task", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=None)
     def parse_html(self, req: CustomParseInput, ctx: TaskContext) -> ParseFilesOutput:
@@ -116,15 +136,24 @@ class AstModule(Module):
         cli=("outline",),
         name="ast.outline",
         summary="Show zero-lock hierarchical symbol outline for one or more files",
-        usage_pros=("免等待索引鎖即時輸出符號簽名與首行摘要，支援 -v/-b/-k 三維正交過濾與 --no-doc",),
+        usage_pros=("免等待索引鎖即時輸出符號簽名與首行摘要，index.db 存在時零鎖附註 [Partial Siblings]",),
         dispatch_mode=DispatchMode.HYBRID,
         security=SecurityTier.SAFE,
         lock=None,
     )
     def outline(self, req: OutlineInput, ctx: TaskContext) -> OutlineOutput:
-        """Stateless L0 file outline with orthogonal filtering."""
+        """Stateless L0 file outline with optional lock-free L1 partial sibling annotations."""
         cfg = ctx.load_config(AstConfig)
-        return self._get_l0(ctx).outline(ctx, req, cfg)
+        store = self._store
+
+        def _sib_provider(fp: str) -> dict[str, tuple[PartialSiblingHint, ...]]:
+            if store is None or not store.db_exists(ctx.vfs):
+                return {}
+            db = store.get_or_open()
+            with db.read_snapshot() as reader:
+                return store.read_partial_siblings(reader, fp)
+
+        return self._get_l0(ctx).outline(ctx, req, cfg, partial_siblings_provider=_sib_provider)
 
     @task(
         cli=("slice",),
@@ -153,26 +182,42 @@ class AstModule(Module):
         """Return O(1) lock-free status snapshot for registered spaces and grammars."""
         cfg = ctx.load_config(AstConfig)
         reg = self._get_registry(ctx)
+        store = self._require_store()
         target_spaces = normalize_space_ids(req.spaces, fallback=reg.spaces or cfg.default_spaces)
         avail, missing = reg.probe_grammars()
+        gen, db_ok, is_stale, n_files, n_syms, n_edges, sp_stats = collect_status_stats(
+            ctx, store, reg, target_spaces
+        )
         cfg_payload = json.dumps(
-            {
-                "spaces": list(target_spaces),
-                "languages": [r.lang_id for r in reg.all_languages()],
-            },
+            {"spaces": list(target_spaces), "languages": [r.lang_id for r in reg.all_languages()]},
             sort_keys=True,
             separators=(",", ":"),
         )
         cfg_hash = hashlib.sha256(cfg_payload.encode("utf-8")).hexdigest()[:16]
         return StatusOutput(
-            ast_generation=0,
+            ast_generation=gen,
             config_hash=cfg_hash,
-            db_exists=False,
-            is_stale=True,
-            total_files=0,
-            total_symbols=0,
-            total_edges=0,
-            spaces=(),
+            db_exists=db_ok,
+            is_stale=is_stale,
+            total_files=n_files,
+            total_symbols=n_syms,
+            total_edges=n_edges,
+            spaces=sp_stats,
             available_grammars=avail,
             missing_grammars=missing,
         )
+
+    @task(
+        cli=("sync",),
+        name="ast.sync",
+        summary="Synchronize L1 SQLite WAL symbol graph via two-phase incremental relinking or full rebuild",
+        usage_pros=("依變更類型自動分流 body_only 快路徑與數學等價 contract_relink，--rebuild 執行全量重建",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.CONDITIONAL,
+        lock="ast:db",
+        concurrency=ConcurrencyMode.PREEMPT,
+    )
+    def sync(self, req: SyncInput, ctx: TaskContext) -> SyncOutput:
+        """Foreground incremental or rebuild L1 synchronization under ast:db PREEMPT lock."""
+        cfg = ctx.load_config(AstConfig)
+        return sync_index(ctx, self._require_store(), self._get_registry(ctx), self._get_l0(ctx), cfg, req)

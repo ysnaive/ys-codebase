@@ -188,7 +188,7 @@ class LanguageSpec:
 class AstContributesSpec:
     """Aggregated Contributes 2.0 snapshot composed from flat spaces and languages extension points."""
 
-    spaces: tuple[str, ...] = ("/source",)
+    spaces: tuple[str, ...] = ("ast/source",)
     languages: Mapping[str, LanguageSpec] = field(default_factory=dict)
 
 
@@ -212,7 +212,7 @@ AST_EXTENSION_POINTS: Final[tuple[ExtensionPointSpec[object], ...]] = (
 class AstConfig:
     """Strongly typed configuration contract for config://ast."""
 
-    default_spaces: tuple[str, ...] = ("/source",)
+    default_spaces: tuple[str, ...] = ("ast/source",)
     auto_sync_max_dirty_files: int = 5
     max_batch_size: int = 256
     max_traverse_depth: int = 16

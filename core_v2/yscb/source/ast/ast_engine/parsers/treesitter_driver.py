@@ -104,11 +104,14 @@ def _build_signature_line(def_node: object, body_node: object, source_bytes: byt
     if not isinstance(def_node, ts.Node):
         return fallback_name
     end_b = body_node.start_byte if isinstance(body_node, ts.Node) and body_node.start_byte > def_node.start_byte else def_node.end_byte
-    raw = source_bytes[def_node.start_byte : end_b].decode("utf-8", errors="replace").strip()
-    raw = raw.rstrip(":{").strip()
-    if "\n" in raw:
-        raw = " ".join(part.strip() for part in raw.splitlines())
-    return raw[:260] if raw else fallback_name
+    raw = source_bytes[def_node.start_byte : end_b].decode("utf-8", errors="replace")
+    header_lines = [
+        part.strip()
+        for part in raw.splitlines()
+        if part.strip() and not part.strip().startswith(("#", "//", "/*", "*"))
+    ]
+    joined = " ".join(header_lines).rstrip(":{").strip()
+    return joined[:260] if joined else fallback_name
 
 
 def _extract_leading_comment_doc(def_node: object, source_bytes: bytes) -> tuple[str, Optional[Span]]:

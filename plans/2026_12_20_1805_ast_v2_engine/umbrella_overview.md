@@ -29,7 +29,7 @@
 | **sub_01** | `sub_01_tier1_toolchain_and_ast_scaffold` | Full Track | `Completed` | 打通 `dev test` Tier 1 `.venv` 測試沙盒基建 + 建立 `ast` 骨架、`manifest.json` v2、`sdk.py`（`yscb.ast.sdk` 契約、`parse_selector`、`Contributes 2.0` 雙扁平擴充點）與 `GrammarRegistry` |
 | **sub_02** | `sub_02_l0_treesitter_and_regions` | Full Track | `Completed` | 零特例雙層 Tree-sitter 驅動（`QueryCursor`）、`.regions.scm` 通用區段引擎、三雜湊指紋、7 內建語言查詢檔自我注入、`ast.parse_files` 與 `ast.query_regions` |
 | **sub_03** | `sub_03_l0_custom_parsers_outline_slicer` | Full Track | `Completed` | 移植 `html`/`css`/`spice` 為自注入 `parser_task`、`post_parse_tasks` 三護欄管線與 `ast.refine_markdown`、無損部位切片 `slicer.py`（含 `skeleton` 真實行號跳接）與 `ast.outline` / `ast.slice_parts` |
-| **sub_04** | `sub_04_l1_sqlite_store_and_4pass_linker` | Full Track | `In Progress` | `storage.local://ast/index.db` SQLite WAL 五表持久化與冷庫游標自癒、4-Pass 確定性連結器（`compile_dag` Type DAG）與 100% 等價兩段式增量重連（`body_only` / `contract_relink`） |
+| **sub_04** | `sub_04_l1_sqlite_store_and_4pass_linker` | Full Track | `Completed` | `storage.local://ast/index.db` SQLite WAL 五表持久化與冷庫游標自癒、4-Pass 確定性連結器（`compile_dag` Type DAG）與 100% 等價兩段式增量重連（`body_only` / `contract_relink`） |
 | **sub_05** | `sub_05_l1_query_traverse_and_cli_surface` | Full Track | `Pending` | L1 選擇器解析、`WITH RECURSIVE` 多跳拓撲查詢、三態智慧追平、零鎖重入併發協調（`PREEMPT` 搶占與 `background_only=True` 事件折疊）、`ast.clean` 與 12 支 CLI 門面高信噪比渲染 |
 | **sub_06** | `sub_06_integration_perf_and_docs` | Full Track | `Pending` | 全場景 `S01`～`S08` 端到端與 Daemon 併發回歸、外部語言／`aw-markdown` 平權擴充驗證、`< 5 ms` `body_only` 效能驗證、`contributes/agents-workflow.json`、`README.md` 與活規格收口 |
 

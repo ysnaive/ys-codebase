@@ -2886,7 +2886,7 @@ def _filter_caller_diff_batch(
         live_hp = live_abs_by_rel.get(rel_sp)
         if live_hp is not None:
             return _is_space_file_visible_to_caller(kernel, live_hp, caller_mod, cross_ws)
-        parts = tuple(p for p in rel_sp.value.split("/") if p)
+        parts = tuple(p for p in rel_sp.rel_path.split("/") if p)
         cand_roots = (*entry_roots, kernel.host_dir, kernel.yscb_root)
         for base_hp in cand_roots:
             cand_hp = try_resolve_contained_subpath(base_hp, *parts) if parts else base_hp

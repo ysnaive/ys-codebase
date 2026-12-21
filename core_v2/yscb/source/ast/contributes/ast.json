@@ -1,6 +1,6 @@
 {
   "spaces": [
-    "/source"
+    "ast/source"
   ],
   "languages": {
     "python": {
