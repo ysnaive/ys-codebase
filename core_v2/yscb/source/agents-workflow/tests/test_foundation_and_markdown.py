@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from core.surface.sdk import SemanticUri
+import json
+from types import SimpleNamespace
+
+from core.surface.sdk import SemanticUri, TaskRef
+from core.surface.sdk.advanced import TaskId
 from dev.testing import (
     LogicalTestFixture,
     TestRequirement,
@@ -15,11 +19,20 @@ import yscb.agents_workflow.sdk as aw_sdk
 
 from agents_workflow._byte_patch import ByteEdit, apply_byte_edits
 from agents_workflow.affix import normalize_affix_token, resolve_effective_skill_names
+from agents_workflow.builtins_macros import (
+    BuiltinMacroContext,
+    eval_macro_locale,
+    eval_macro_skill,
+    eval_macro_slot,
+)
 from agents_workflow.frontmatter import (
     has_frontmatter_delimiters,
     parse_frontmatter,
     rewrite_frontmatter_name,
 )
+from agents_workflow.macro_parser import parse_macro_invocations
+from agents_workflow.markdown_verifier import _heading_matches
+from agents_workflow.packaging_cli import CompileCliInput, CompileCliOutput
 
 
 class TestAwFoundationPrimitives(LogicalTestFixture):
@@ -105,6 +118,105 @@ class TestAwFoundationPrimitives(LogicalTestFixture):
             aw_sdk.extract_active_requirement_ids(md),
             frozenset({"FR-01", "EC-02", "NFR-03"}),
         )
+
+    def test_heading_semantic_match_cjk_negation_nested_literal_and_slot_join(self) -> None:
+        # Semantic heading match & CJK negation parity
+        self.assertTrue(_heading_matches("1. 自動化測試案例與需求追溯表 (Automated Test Cases)", "1. 自動化測試"))
+        self.assertFalse(_heading_matches("2. 邊界與異常情況", "2. 完全無關"))
+        self.assertFalse(_heading_matches("2. 邊界與異常情況", "2. 隨意標題"))
+        self.assertFalse(_heading_matches("3. 非功能需求 (Non-Functional Requirements)", "3. 功能需求"))
+        self.assertTrue(_heading_matches("3. 非功能需求 (Non-Functional Requirements)", "3. 非功能需求"))
+
+        # Nested @{literal} shield containing @{if.end}() and @{if.else}() inside @{if}
+        specs = {
+            "literal": aw_sdk.MacroSpec(
+                task=TaskId("agents-workflow.macro_literal"), kind="span", stage="stage2", parse_inner=False
+            ),
+            "if": aw_sdk.MacroSpec(
+                task=TaskId("agents-workflow.macro_if"),
+                kind="span",
+                stage="stage2",
+                parse_inner=True,
+                params=(aw_sdk.MacroParamSpec("target", "str", False, ""),),
+            ),
+        }
+        nested_src = (
+            "@{if.begin}(target=\"claude\")\n"
+            "before\n"
+            "@{literal.begin}()\n"
+            "example @{if.else}() and @{if.end}() verbatim\n"
+            "@{literal.end}()\n"
+            "after\n"
+            "@{if.end}()\n"
+        )
+        invs, diags = parse_macro_invocations(nested_src, specs, stage="stage2")
+        self.assertEqual(diags, ())
+        self.assertEqual(len(invs), 1)
+        self.assertEqual(invs[0].macro_name, "if")
+        self.assertEqual([b.clause for b in invs[0].branches], ["begin"])
+        self.assertIn("example @{if.else}() and @{if.end}() verbatim", invs[0].branches[0].raw_body)
+        self.assertIn("after\n", invs[0].branches[0].raw_body)
+
+        # eval_macro_slot: table-row single-newline join vs prose double-newline join
+        dummy_locale = SimpleNamespace(
+            translate=lambda key, chain=(), params=None: (
+                f"/{params['name']}" if key == "agent_syntax.skill_trigger" and params else f"{key}:{','.join(chain)}"
+            )
+        )
+        dummy_ctx = SimpleNamespace(locale=dummy_locale)
+        mctx = BuiltinMacroContext(
+            ctx=dummy_ctx,  # type: ignore[arg-type]
+            aw_config=aw_sdk.AwConfig(release_targets=(), language="zh"),
+            tokens={"TBL": aw_sdk.TokenSpec(), "PROSE": aw_sdk.TokenSpec()},
+            inserts=(
+                aw_sdk.InsertSpec(token="TBL", mode="below", const="| A | 1 |"),
+                aw_sdk.InsertSpec(token="TBL", mode="below", const="| B | 2 |"),
+                aw_sdk.InsertSpec(token="PROSE", mode="below", const="## Part A\nAlpha."),
+                aw_sdk.InsertSpec(token="PROSE", mode="below", const="## Part B\nBeta."),
+            ),
+            insert_owners=("mod1", "mod2", "mod1", "mod2"),
+            targets={},
+            skills={},
+            live_skills=frozenset({"workflow-sop"}),
+            eff_skill_names={"workflow-sop": "yscb-workflow-sop"},
+            locale_def_keys=frozenset({"agent_tool.view_file"}),
+            locale_dialect_keys={},
+        )
+        src_u = SemanticUri.parse("project://doc.md")
+        slot_res = eval_macro_slot(
+            mctx,
+            aw_sdk.MacroEvalRequest(
+                macro_name="slot",
+                stage="stage1",
+                items=(
+                    aw_sdk.MacroCallItem("c_tbl", src_u, src_u, 1, "prose", (), args=("TBL",)),
+                    aw_sdk.MacroCallItem("c_prose", src_u, src_u, 2, "prose", (), args=("PROSE",)),
+                ),
+            ),
+        )
+        self.assertEqual(slot_res.diagnostics, ())
+        self.assertEqual(slot_res.values["c_tbl"], "| A | 1 |\n| B | 2 |")
+        self.assertEqual(slot_res.values["c_prose"], "## Part A\nAlpha.\n\n## Part B\nBeta.")
+
+        # Empty active_targets fallback for locale and skill macros
+        loc_res = eval_macro_locale(
+            mctx,
+            aw_sdk.MacroEvalRequest(
+                macro_name="locale",
+                stage="stage2",
+                items=(aw_sdk.MacroCallItem("c_loc", src_u, src_u, 1, "prose", (), args=("agent_tool.view_file",)),),
+            ),
+        )
+        self.assertEqual(loc_res.values["c_loc"], "agent_tool.view_file:zh")
+        sk_res = eval_macro_skill(
+            mctx,
+            aw_sdk.MacroEvalRequest(
+                macro_name="skill",
+                stage="stage2",
+                items=(aw_sdk.MacroCallItem("c_sk", src_u, src_u, 1, "prose", (), args=("workflow-sop",)),),
+            ),
+        )
+        self.assertEqual(sk_res.values["c_sk"], "/yscb-workflow-sop")
 
 
 class TestAwVerifyMarkdownService(WorkspaceTestFixture):
@@ -211,3 +323,137 @@ class TestAwVerifyMarkdownService(WorkspaceTestFixture):
             ph_issues = [iss for iss in out_bt.issues if iss.category == "PLACEHOLDER"]
             self.assertEqual(len(ph_issues), 1)
             self.assertIn("待填寫：帶冒號提示佔位符", ph_issues[0].message)
+
+    @requires(TestRequirement.WORKSPACE)
+    def test_verify_markdown_section_scoping_dynamic_placeholders_h3_negation_and_portability(self) -> None:
+        tmpl = (
+            "# 需求規格書 (Requirements Specification)\n\n"
+            "> **建立日期**：[YYYY-MM-DD]\n\n"
+            "## 1. 功能需求清單 (Functional Requirements)\n\n"
+            "| **FR-01** | [需求名稱] | [待填寫] | P0 |\n\n"
+            "## 2. 邊界與異常情況 (Edge Cases & Failure Modes)\n\n"
+            "### 2.1 錯誤處理邊界\n\n"
+            "| **EC-01** | [異常或邊界情境] | [待填寫] |\n\n"
+            "## 3. 非功能需求 (Non-Functional Requirements)\n\n"
+            "| **NFR-01** | [效能/安全/隔離] | [待填寫] |\n"
+        )
+        scoped_doc = (
+            "# 需求規格書\n\n"
+            "> **建立日期**：2026-12-21\n\n"
+            "## 1. 功能需求清單\n\n"
+            "| **FR-01** | 核心能力 | 完成驗證 | P0 |\n\n"
+            "## 2. 邊界與異常情況\n\n"
+            "<!-- later section comment must be ignored when slicing 1. -->\n"
+            "| **EC-01** | [異常或邊界情境] | D:\\work\\ignored.py |\n\n"
+            "## 3. 非功能需求\n\n"
+            "| **NFR-01** | [效能/安全/隔離] | [待填寫] |\n"
+        )
+        hardened_bad_doc = (
+            "# 需求規格書\n\n"
+            "> **建立日期**：2026-12-21\n"
+            "- [ ] Pre-H2 unchecked item\n\n"
+            "## 1. 功能需求清單\n\n"
+            "Paths: C:/Users/alice/app and D:\\work\\repo\\x.py and project://plans/p1\n\n"
+            "## 2. 邊界與異常情況\n\n"
+            "| **EC-01** | [異常或邊界情境] | 明確處理 |\n\n"
+            "## 3. 功能需求\n\n"
+            "| **NFR-01** | 延遲 | <50ms |\n"
+        )
+        mismatch_doc = (
+            "# 需求規格書\n\n"
+            "> **建立日期**：2026-12-21\n\n"
+            "## 1. 功能需求清單\n\nDone.\n\n"
+            "## 2. 完全無關\n\n### 2.1 錯誤處理邊界\n\nDone.\n\n"
+            "## 3. 非功能需求\n\nDone.\n"
+        )
+        for rel_p, body in (
+            ("tmpl/P01.tmpl.md", tmpl),
+            ("plans/p2/scoped.md", scoped_doc),
+            ("plans/p2/hardened_bad.md", hardened_bad_doc),
+            ("plans/p2/mismatch.md", mismatch_doc),
+        ):
+            dest = self.sandbox.project_dir / rel_p
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(body, encoding="utf-8")
+
+        with self.client() as cli:
+            out_scoped = assert_outcome_ok(
+                self,
+                cli.call(
+                    aw_sdk.AW_VERIFY_MARKDOWN_REF,
+                    aw_sdk.VerifyMarkdownInput(
+                        file_uri=SemanticUri.parse("project://plans/p2/scoped.md"),
+                        template_uri=SemanticUri.parse("project://tmpl/P01.tmpl.md"),
+                        section_heading_prefix="1.",
+                    ),
+                ),
+            )
+            self.assertEqual(out_scoped.issues, ())
+            self.assertEqual(out_scoped.warnings, ())
+
+            out_bad = assert_outcome_ok(
+                self,
+                cli.call(
+                    aw_sdk.AW_VERIFY_MARKDOWN_REF,
+                    aw_sdk.VerifyMarkdownInput(
+                        file_uri=SemanticUri.parse("project://plans/p2/hardened_bad.md"),
+                        template_uri=SemanticUri.parse("project://tmpl/P01.tmpl.md"),
+                    ),
+                ),
+            )
+            self.assertTrue(
+                any(i.category == "PLACEHOLDER" and "[異常或邊界情境]" in i.message for i in out_bad.issues),
+                f"Expected dynamic placeholder issue, got {out_bad.issues}",
+            )
+            self.assertTrue(
+                any(i.category == "SECTION_STRUCTURE" and "2.1 錯誤處理邊界" in i.message for i in out_bad.issues),
+                f"Expected missing H3 issue, got {out_bad.issues}",
+            )
+            self.assertTrue(
+                any(i.category == "SECTION_STRUCTURE" and "非功能需求" in i.message for i in out_bad.issues),
+                f"Expected CJK negation mismatch issue, got {out_bad.issues}",
+            )
+            port_msgs = [w.message for w in out_bad.warnings if w.category == "PORTABILITY"]
+            self.assertTrue(any("C:/Users" in m for m in port_msgs), f"Expected C:/Users warning, got {port_msgs}")
+            self.assertTrue(any("D:\\work\\repo\\x.py" in m for m in port_msgs), f"Expected D:\\work warning, got {port_msgs}")
+            self.assertFalse(any("project://" in m for m in port_msgs), f"Unexpected URI false positive: {port_msgs}")
+            self.assertEqual(out_bad.unchecked_count, 1)
+            self.assertEqual(out_bad.unchecked_by_section.get("_preamble"), 1)
+
+            out_mis = assert_outcome_ok(
+                self,
+                cli.call(
+                    aw_sdk.AW_VERIFY_MARKDOWN_REF,
+                    aw_sdk.VerifyMarkdownInput(
+                        file_uri=SemanticUri.parse("project://plans/p2/mismatch.md"),
+                        template_uri=SemanticUri.parse("project://tmpl/P01.tmpl.md"),
+                    ),
+                ),
+            )
+            self.assertTrue(
+                any(i.category == "SECTION_STRUCTURE" and "邊界與異常情況" in i.message for i in out_mis.issues),
+                f"Expected semantic heading mismatch issue, got {out_mis.issues}",
+            )
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_compile_rejects_dead_skill_subpath(self) -> None:
+        cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"
+        sk_dir = cfg_aw / "skills" / "dead-ref-skill"
+        sk_dir.mkdir(parents=True, exist_ok=True)
+        (sk_dir / "SKILL.md").write_text(
+            "---\nname: dead-ref-skill\ndescription: Dead sub-path test.\n---\n"
+            "Read `@{path}(\"skill://dead-ref-skill/references/missing.md\")`.\n",
+            encoding="utf-8",
+        )
+        (cfg_aw / "contribute.json").write_text(
+            json.dumps({"skills": {"dead-ref-skill": {"source": "config://agents-workflow/skills/dead-ref-skill"}}}),
+            encoding="utf-8",
+        )
+        compile_ref = TaskRef(TaskId("agents-workflow.compile_cmd"), CompileCliInput, CompileCliOutput)
+        with self.client() as cli:
+            c_out = assert_outcome_ok(self, cli.call(compile_ref, CompileCliInput()))
+            self.assertFalse(c_out.ok)
+            self.assertTrue(
+                any("Dead skill sub-path" in e and "references/missing.md" in e for e in c_out.errors),
+                f"Expected dead skill sub-path error, got {c_out.errors}",
+            )

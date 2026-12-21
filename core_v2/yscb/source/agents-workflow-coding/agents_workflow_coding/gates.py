@@ -18,8 +18,12 @@ from yscb.agents_workflow.sdk import (
 )
 
 _AUTO_CARRIER_RE: Final[re.Pattern[str]] = re.compile(r"^P(\d{2})-(\d{2})_auto\.md$")
+_R_FILE_RE: Final[re.Pattern[str]] = re.compile(r"^R\d{2,}_.+\.md$")
 _TEST_CASE_ID_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:FT|ET|RT)-\d{2,}\b")
-_SEC2_FAILED_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:Failed|FAIL)\b")
+_UNESCAPED_PIPE_RE: Final[re.Pattern[str]] = re.compile(r"(?<!\\)\|")
+_TABLE_SEP_CELL_RE: Final[re.Pattern[str]] = re.compile(r"^:?-{2,}:?$")
+_SEC2_BAD_STATUS_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:pending|failed|fail|error)\b", re.IGNORECASE)
+_SEC2_PASS_STATUS_RE: Final[re.Pattern[str]] = re.compile(r"(?:\b(?:passed|pass|ok)\b|通過)", re.IGNORECASE)
 _CHECKED_UX_VERDICT_RE: Final[re.Pattern[str]] = re.compile(
     r"^\s*[-*]\s+\[[xX]\].*\[(?:測試通過|跳過/免測)\]",
     re.MULTILINE,
@@ -282,6 +286,13 @@ def run_gate_p04(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
                         ),
                     ),
                 )
+    if md_out.unchecked_count > 0:
+        return PlanGateResult(
+            status="IN_PROGRESS",
+            summary="待完成 P04 前置檢核清單",
+            files=(car.filename,),
+            issues=md_out.warnings,
+        )
     return PlanGateResult(status="PASS", summary="實作規劃與文檔衝擊定稿", files=(car.filename,), issues=md_out.warnings)
 
 
@@ -301,6 +312,56 @@ def run_gate_p05(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     if bp_issues:
         return PlanGateResult(status="FAIL", files=(car.filename,), issues=bp_issues)
     return PlanGateResult(status="PASS", summary="任務實作與偏差紀錄", files=(car.filename,), issues=md_out.warnings)
+
+
+def _verify_p06_sec2_execution_log(sec2_text: str) -> Optional[str]:
+    """Validate P06 §2 execution log table status column (2nd cell) or non-table pass evidence."""
+    stripped_all = sec2_text.strip()
+    if not stripped_all:
+        return "§2 automated test execution log is empty."
+
+    table_data_rows = 0
+    pass_rows = 0
+    bad_rows: list[str] = []
+    prose_lines: list[str] = []
+    in_fence = False
+
+    for raw_ln in stripped_all.splitlines():
+        stripped = raw_ln.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if stripped.startswith("|") and stripped.endswith("|") and len(stripped) > 2:
+            cells = [c.strip() for c in _UNESCAPED_PIPE_RE.split(stripped[1:-1])]
+            if len(cells) >= 2:
+                if all(_TABLE_SEP_CELL_RE.match(c) is not None for c in cells if c):
+                    continue
+                first_low = cells[0].lower()
+                second_low = cells[1].lower()
+                if "測試編號" in cells[0] or "執行狀態" in cells[1] or first_low in ("id", "test id") or second_low == "status":
+                    continue
+                table_data_rows += 1
+                status_val = cells[1].strip().strip("`*_[] ").strip()
+                if _SEC2_BAD_STATUS_RE.search(status_val) is not None:
+                    bad_rows.append(f"{cells[0]}={status_val}")
+                elif _SEC2_PASS_STATUS_RE.search(status_val) is not None:
+                    pass_rows += 1
+                continue
+        prose_lines.append(stripped)
+
+    if table_data_rows > 0:
+        if bad_rows:
+            return f"§2 automated test execution log contains unresolved status row(s): {', '.join(bad_rows)}."
+        if pass_rows == 0:
+            return "§2 automated test execution log requires at least one Passed/PASS status row."
+        return None
+
+    prose_body = "\n".join(prose_lines).strip()
+    if not prose_body or _SEC2_PASS_STATUS_RE.search(prose_body) is None:
+        return "§2 automated test execution log lacks Passed/PASS execution evidence."
+    return None
 
 
 def run_gate_p06(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
@@ -335,7 +396,8 @@ def run_gate_p06(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
         )
 
     sec2_text = md_out.section_bodies.get("2", "").strip()
-    if not sec2_text or _SEC2_FAILED_RE.search(sec2_text) is not None:
+    sec2_err = _verify_p06_sec2_execution_log(sec2_text)
+    if sec2_err is not None:
         return PlanGateResult(
             status="FAIL",
             files=("P06_test_plan.md",),
@@ -343,8 +405,8 @@ def run_gate_p06(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
                 PlanGateIssue(
                     file="P06_test_plan.md",
                     category="TEST_EXECUTION",
-                    message="§2 automated test execution log is empty or contains unresolved Failed/FAIL results.",
-                    fix_hint="Record passing automated test results in P06_test_plan.md §2.",
+                    message=sec2_err,
+                    fix_hint="Record passing automated test results (Passed/PASS) with zero Pending/Failed/Error rows in P06_test_plan.md §2.",
                 ),
             ),
         )
@@ -432,15 +494,38 @@ def run_gate_p07(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
 
 
 def _find_research_file(ctx: TaskContext, req: PlanGateRequest) -> Optional[str]:
-    for st in req.ledger_steps:
-        if st.action_id == "aw.r01_frame" and st.param == req.param and st.files:
-            return st.files[0]
-    topic = (req.param or "").strip()
-    if topic and ctx.vfs.exists(req.plan_dir):
-        clean_t = re.sub(r"[^a-zA-Z0-9_-]+", "_", topic).strip("_")
-        for ent in sorted(ctx.vfs.iter_entries(req.plan_dir, recursive=False), key=lambda u: u.name):
-            if ent.name.startswith("R") and ent.name.endswith(f"_{clean_t}.md"):
-                return ent.name
+    if req.param is not None:
+        for st in reversed(req.ledger_steps):
+            if st.action_id == "aw.r01_frame" and st.param == req.param and st.files:
+                return st.files[0]
+        topic = req.param.strip()
+        if topic and ctx.vfs.exists(req.plan_dir):
+            clean_t = re.sub(r"[^a-zA-Z0-9_-]+", "_", topic).strip("_")
+            for ent in sorted(ctx.vfs.iter_entries(req.plan_dir, recursive=False), key=lambda u: u.name):
+                if ent.name.startswith("R") and ent.name.endswith(f"_{clean_t}.md"):
+                    return ent.name
+        return None
+
+    # Parameterless fallback (e.g. `code.research` invoked without `@topic`)
+    cur_idx = next((i for i, st in enumerate(req.ledger_steps) if st.instance_id == req.instance_id), len(req.ledger_steps))
+    for st in reversed(req.ledger_steps[:cur_idx]):
+        if st.action_id == "aw.r01_frame" and st.files:
+            for fn in st.files:
+                if fn.startswith("R") and fn.endswith(".md"):
+                    return fn
+    for st in reversed(req.ledger_steps):
+        if st.action_id == "aw.r01_frame" and st.files:
+            for fn in st.files:
+                if fn.startswith("R") and fn.endswith(".md"):
+                    return fn
+    if ctx.vfs.exists(req.plan_dir):
+        disk_r = [
+            ent.name
+            for ent in sorted(ctx.vfs.iter_entries(req.plan_dir, recursive=False), key=lambda u: u.name)
+            if _R_FILE_RE.match(ent.name) is not None
+        ]
+        if len(disk_r) == 1:
+            return disk_r[0]
     return None
 
 

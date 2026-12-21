@@ -168,6 +168,25 @@ def eval_macro_literal(req: MacroEvalRequest) -> MacroEvalResult:
     return MacroEvalResult(values=vals)
 
 
+def _is_table_row_block(text: str) -> bool:
+    lines = [ln.lstrip() for ln in text.splitlines() if ln.strip()]
+    return bool(lines) and all(ln.startswith("|") for ln in lines)
+
+
+def _join_slot_parts(parts: list[str]) -> str:
+    non_empty = [p for p in parts if p != ""]
+    if len(non_empty) <= 1:
+        return non_empty[0] if non_empty else ""
+    out: list[str] = [non_empty[0]]
+    prev_table = _is_table_row_block(non_empty[0])
+    for part in non_empty[1:]:
+        cur_table = _is_table_row_block(part)
+        out.append("\n" if (prev_table and cur_table) else "\n\n")
+        out.append(part)
+        prev_table = cur_table
+    return "".join(out)
+
+
 def eval_macro_slot(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroEvalResult:
     """Stage 1 slot macro: assemble static inserts in above -> replace -> below topological order."""
     vals: dict[str, str] = {}
@@ -250,7 +269,7 @@ def eval_macro_slot(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroEv
                     break
                 parts.append(mctx.ctx.vfs.read_text(ins.uri).rstrip("\n"))
         if ok_all:
-            vals[it.call_id] = "\n".join(p for p in parts if p != "")
+            vals[it.call_id] = _join_slot_parts(parts)
     return MacroEvalResult(values=vals, diagnostics=tuple(diags))
 
 
@@ -498,6 +517,37 @@ def _compute_rel_posix(target_phys: str, base_phys: str) -> str:
     return joined if joined else "."
 
 
+def _skill_subpath_exists(mctx: BuiltinMacroContext, skill_id: str, sub_rel: str) -> bool:
+    sspec = mctx.skills.get(skill_id)
+    if sspec is None:
+        return False
+    clean_rel = sub_rel.strip("/")
+    if not clean_rel:
+        return True
+    if clean_rel == "SKILL.md":
+        return sspec.source is not None and mctx.ctx.vfs.exists(sspec.source.join("SKILL.md"))
+    for prefix, mounted in (
+        ("references", sspec.references),
+        ("scripts", sspec.scripts),
+        ("assets", sspec.assets),
+    ):
+        if clean_rel == prefix:
+            if mounted:
+                return True
+            return sspec.source is not None and mctx.ctx.vfs.exists(sspec.source.join(prefix))
+        if clean_rel.startswith(f"{prefix}/"):
+            key = clean_rel[len(prefix) + 1 :]
+            if key in mounted and mctx.ctx.vfs.exists(mounted[key]):
+                return True
+    if sspec.source is not None:
+        try:
+            if mctx.ctx.vfs.exists(sspec.source.join(clean_rel)):
+                return True
+        except (ValueError, YscbError):
+            return False
+    return False
+
+
 def eval_macro_path(
     mctx: BuiltinMacroContext,
     req: MacroEvalRequest,
@@ -530,6 +580,16 @@ def eval_macro_path(
                         line=it.line,
                         message=f"@{{path}} references unknown or empty-pruned skill '{skill_id}'.",
                         fix_hint="Guard optional skill paths with @{if.begin}(has_skill=...).",
+                    )
+                )
+                continue
+            if sub_rel and not _skill_subpath_exists(mctx, skill_id, sub_rel):
+                diags.append(
+                    MacroDiagnostic(
+                        call_id=it.call_id,
+                        line=it.line,
+                        message=f"Dead skill sub-path '{raw_uri}' (not found in skill '{skill_id}').",
+                        fix_hint=f"Verify '{sub_rel}' exists in skill '{skill_id}' source or mounted references/scripts/assets.",
                     )
                 )
                 continue
@@ -598,6 +658,7 @@ def eval_macro_path(
 
 def eval_macro_locale(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroEvalResult:
     """Stage 2 locale macro: validate key existence and translate per target dialect chain."""
+    vals: dict[str, str] = {}
     per_target: dict[str, dict[str, str]] = {}
     diags: list[MacroDiagnostic] = []
     for it in req.items:
@@ -613,6 +674,10 @@ def eval_macro_locale(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> Macro
             )
             continue
         params: dict[str, object] = {k: v for k, v in it.kwargs.items() if k != "key"}
+        if not it.active_targets:
+            chain = (mctx.aw_config.language,) if mctx.aw_config.language else ()
+            vals[it.call_id] = mctx.ctx.locale.translate(key, chain=chain, params=params or None)
+            continue
         t_map: dict[str, str] = {}
         for tid in it.active_targets:
             tspec = mctx.targets.get(tid)
@@ -621,7 +686,7 @@ def eval_macro_locale(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> Macro
             translated = mctx.ctx.locale.translate(key, chain=chain, params=params or None)
             t_map[tid] = translated
         per_target[it.call_id] = t_map
-    return MacroEvalResult(per_target_values=per_target, diagnostics=tuple(diags))
+    return MacroEvalResult(values=vals, per_target_values=per_target, diagnostics=tuple(diags))
 
 
 def eval_macro_skill(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroEvalResult:
@@ -645,6 +710,13 @@ def eval_macro_skill(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroE
         eff_name = mctx.eff_skill_names.get(skill_id, skill_id)
         if raw_flag:
             vals[it.call_id] = eff_name
+            continue
+        if not it.active_targets:
+            chain = (mctx.aw_config.language,) if mctx.aw_config.language else ()
+            rendered = mctx.ctx.locale.translate("agent_syntax.skill_trigger", chain=chain, params={"name": eff_name})
+            if rendered == "agent_syntax.skill_trigger":
+                rendered = f"/{eff_name}"
+            vals[it.call_id] = rendered
             continue
         t_map: dict[str, str] = {}
         for tid in it.active_targets:

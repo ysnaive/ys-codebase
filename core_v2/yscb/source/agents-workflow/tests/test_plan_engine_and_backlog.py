@@ -44,6 +44,7 @@ from agents_workflow.plan_engine import (
     PlanSearchOutput,
     PlanSelectorInput,
     PlanSetActiveInput,
+    PlanStatusOutput,
     WorkflowInspectOutput,
     WorkflowShowInput,
 )
@@ -123,13 +124,26 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
             created_at="2026-12-21 10:00",
             parent_plan=None,
             steps=norm,
-            audit_log=(AuditLogEntry("2026-12-21 10:00", "PLAN_NEW", "Human", "init"),),
+            audit_log=(
+                AuditLogEntry("2026-12-21 10:00", "PLAN_NEW", "Unknown", "init | pipe\nmultiline"),
+            ),
         )
         rendered = render_changelog_ledger(ledger)
+        self.assertIn(r"init \| pipe multiline", rendered)
         reparsed = parse_changelog_ledger(rendered)
         self.assertEqual(reparsed.plan_name, "2026_12_21_demo")
         self.assertEqual(reparsed.steps, norm)
         self.assertEqual(reparsed.audit_log[0].action, "PLAN_NEW")
+        self.assertEqual(reparsed.audit_log[0].summary, "init | pipe multiline")
+
+        # Consumed aw.handoff (passed + files=()) is preserved across earlier rollback
+        rb_steps = (
+            LedgerStepSnapshot("aw.discuss@init", "aw.discuss", "init", "pending", "退回"),
+            LedgerStepSnapshot("aw.handoff@01", "aw.handoff", "01", "passed", "已消費", ()),
+            LedgerStepSnapshot("aw.r01_frame@x", "aw.r01_frame", "x", "passed", "舊通過", ("R01_x.md",)),
+        )
+        rb_norm = normalize_single_frontier(rb_steps)
+        self.assertEqual([s.state for s in rb_norm], ["active", "passed", "pending"])
 
 
 class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
@@ -184,7 +198,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
 
             # Restore discuss_init.md, insert aw.handoff ahead, fill handoff.md -> check pauses, resume burns file!
             (plan_dir / "discuss_init.md").write_text(
-                "# 討論紀錄\n\n## 1. 背景\nRestored context.\n\n## 2. 結論\n- [x] Done.\n",
+                "# 討論紀錄\n\n## 1. 背景與問題定義\nRestored context.\n\n## 2. 決策紀錄與確認清單\n- [x] Done.\n",
                 encoding="utf-8",
             )
             assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
@@ -201,10 +215,37 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             self.assertIn("Finish cache research", r_burn.output_text)
             self.assertFalse((plan_dir / "handoff.md").exists())
 
-            # Recovery capsule when no handoff is active
+            # Second aw.handoff@02 MUST NOT roll back already-consumed aw.handoff@01 even while new handoff.md exists!
+            assert_outcome_ok(self, cli.call(ins_ref, PlanMutateStepsInput(nodes=("aw.handoff",))))
+            (plan_dir / "handoff.md").write_text(
+                "# 交接快照 2\n\n## 1. 進度\nCode example `[YYYY-MM-DD]` ok.\n\n## 2. 下一步\nContinue.\n",
+                encoding="utf-8",
+            )
+            c_pause2 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
+            self.assertTrue(c_pause2.paused)
+            self.assertEqual(c_pause2.frontier_step, "aw.handoff@02")
+            r_burn2 = assert_outcome_ok(self, cli.call(res_ref, PlanSelectorInput()))
+            self.assertEqual(r_burn2.consumed_step, "aw.handoff@02")
+
+            # Anti-tamper rollback across consumed aw.handoff@01/@02 must NOT strand the plan!
+            (plan_dir / "discuss_init.md").write_text("# 討論紀錄\n\n## 1. 背景\n[待填寫]\n", encoding="utf-8")
+            c_rb = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
+            self.assertEqual(c_rb.frontier_step, "aw.discuss@init")
+            (plan_dir / "discuss_init.md").write_text(
+                "# 討論紀錄\n\n## 1. 背景與問題定義\nRestored context.\n\n## 2. 決策紀錄與確認清單\n- **DR-01**：Keep DAG pure.\n- [x] Done.\n",
+                encoding="utf-8",
+            )
+            c_re = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
+            self.assertEqual(c_re.passed_steps, ("aw.discuss@init",))
+            self.assertEqual(c_re.frontier_step, "aw.r01_frame@cache")
+
+            # Recovery capsule when no handoff is active includes DR-01, impacted files, and resolved doc path
             r_cap = assert_outcome_ok(self, cli.call(res_ref, PlanSelectorInput()))
             self.assertIsNone(r_cap.consumed_step)
             self.assertIn("aw.r01_frame@cache", r_cap.output_text)
+            self.assertIn("DR-01", r_cap.output_text)
+            self.assertIn("Impacted files:", r_cap.output_text)
+            self.assertNotIn("skill://", r_cap.output_text)
 
             # Override --skip and --truncate (with mandatory -m)
             assert_outcome_ok(
@@ -239,13 +280,27 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
                 1,
             )
 
-            arc = assert_outcome_ok(self, cli.call(arc_ref, PlanArchiveInput(selector="alpha"), approval_scope=gated_scope))
+            # Dangling handoff.md is cleaned and ARCHIVE audit row is recorded on archive
+            (plan_dir / "handoff.md").write_text("# stale handoff\n", encoding="utf-8")
+            arc = assert_outcome_ok(self, cli.call(arc_ref, PlanArchiveInput(selector="alpha", model="TestModel"), approval_scope=gated_scope))
             self.assertTrue(arc.cleared_active)
             self.assertEqual(assert_outcome_ok(self, cli.call(cur_ref, Empty())).active_plan, "none")
-            self.assertTrue((self.sandbox.project_dir / "plans" / "archived" / plan_rel / "changelog.md").is_file())
+            arch_dir = self.sandbox.project_dir / "plans" / "archived" / plan_rel
+            self.assertTrue((arch_dir / "changelog.md").is_file())
+            self.assertFalse((arch_dir / "handoff.md").exists())
+            self.assertIn("ARCHIVE", (arch_dir / "changelog.md").read_text(encoding="utf-8"))
 
+            # Legacy archived/YYYY/MM/<plan> layout + --dr + --limit search
+            leg_dir = self.sandbox.project_dir / "plans" / "archived" / "2025" / "11" / "2025_11_01_legacy"
+            leg_dir.mkdir(parents=True, exist_ok=True)
+            (leg_dir / "changelog.md").write_text("# Changelog\n", encoding="utf-8")
+            (leg_dir / "discuss_init.md").write_text("# Discuss\n- DR-99: Restored context legacy\n", encoding="utf-8")
             sch = assert_outcome_ok(self, cli.call(sch_ref, PlanSearchInput(query="Restored context")))
-            self.assertTrue(any("[archived]" in m and "alpha" in m for m in sch.matches))
+            self.assertTrue(any("[archived]" in m and "alpha" in m and ":" in m for m in sch.matches))
+            self.assertTrue(any("2025/11/2025_11_01_legacy" in m for m in sch.matches))
+            sch_dr = assert_outcome_ok(self, cli.call(sch_ref, PlanSearchInput(query="Restored context", dr_only=True, limit=1)))
+            self.assertEqual(len(sch_dr.matches), 1)
+            self.assertIn("DR-99", sch_dr.matches[0])
             assert_outcome_ok(self, cli.call(act_ref, PlanSetActiveInput(selector="none")))
 
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
@@ -267,7 +322,12 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
         (rm_dir / "multi_cloud.md").write_text("# Multi Cloud Proposal\n", encoding="utf-8")
 
         with self.client() as cli:
-            self.assertEqual(assert_outcome_ok(self, cli.call(rm_list, Empty())).items, ("multi_cloud.md",))
+            self.assertEqual(
+                assert_outcome_ok(self, cli.call(rm_list, Empty())).items,
+                ("multi_cloud.md — Multi Cloud Proposal",),
+            )
+            assert_outcome_error(self, cli.call(rm_prom, RoadmapPromoteInput(topic="TODO")), ErrorCode.BUSINESS_FAILURE)
+            assert_outcome_error(self, cli.call(rm_prom, RoadmapPromoteInput(topic="QUEUE.md")), ErrorCode.BUSINESS_FAILURE)
             rp = assert_outcome_ok(self, cli.call(rm_prom, RoadmapPromoteInput(topic="multi_cloud")))
             self.assertTrue((self.sandbox.project_dir / "plans" / rp.plan_rel / "roadmap.md").is_file())
             self.assertFalse((rm_dir / "multi_cloud.md").exists())
@@ -276,21 +336,32 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             t2 = assert_outcome_ok(self, cli.call(td_add, TodoAddInput(text="Tune cache")))
             self.assertEqual((t1.todo_id, t2.todo_id), ("TODO-01", "TODO-02"))
             self.assertEqual(len(assert_outcome_ok(self, cli.call(td_list, TodoListInput())).items), 2)
+            self.assertEqual(len(assert_outcome_ok(self, cli.call(td_list, TodoListInput(tag="docs"))).items), 1)
 
-            tp_new = assert_outcome_ok(self, cli.call(td_prom, TodoPromoteInput(todo_ids=("TODO-01",), slug="fix_typo")))
+            # Normalize "1" / "[TODO-01]" -> "TODO-01" and deduplicate repeated IDs
+            tp_new = assert_outcome_ok(
+                self, cli.call(td_prom, TodoPromoteInput(todo_ids=("1", "[TODO-01]"), slug="fix_typo"))
+            )
             self.assertTrue(tp_new.created_new)
-            self.assertIn("aw.todo@TODO-01", tp_new.added_steps)
-            tp_app = assert_outcome_ok(self, cli.call(td_prom, TodoPromoteInput(todo_ids=("TODO-02",))))
+            self.assertEqual(tp_new.added_steps.count("aw.todo@TODO-01"), 1)
+            tp_app = assert_outcome_ok(self, cli.call(td_prom, TodoPromoteInput(todo_ids=("TODO-2",))))
             self.assertFalse(tp_app.created_new)
 
             # Complete discuss_init.md, then aw.todo@TODO-01 should report IN_PROGRESS until checked [x]
             pdir = self.sandbox.project_dir / "plans" / tp_new.plan_rel
-            (pdir / "discuss_init.md").write_text("# Discuss\n\n## 1. 背景\nFix.\n\n## 2. 結論\n- [x] Go.\n", encoding="utf-8")
+            (pdir / "discuss_init.md").write_text(
+                "# Discuss\n\n## 1. 背景與問題定義\nFix.\n\n## 2. 決策紀錄與確認清單\n- [x] Go.\n",
+                encoding="utf-8",
+            )
             c_inprog = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
             self.assertEqual(c_inprog.verdict, "IN_PROGRESS")
             self.assertEqual(c_inprog.frontier_step, "aw.todo@TODO-01")
             todo_md = rm_dir / "TODO.md"
             todo_md.write_text(todo_md.read_text(encoding="utf-8").replace("- [ ] **TODO-01**", "- [x] **TODO-01**"), encoding="utf-8")
+            # Completed [x] TODO item cannot be promoted again
+            assert_outcome_error(
+                self, cli.call(td_prom, TodoPromoteInput(todo_ids=("1",), slug="dup_done")), ErrorCode.BUSINESS_FAILURE
+            )
             c_pass1 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
             self.assertEqual(c_pass1.passed_steps, ("aw.todo@TODO-01",))
             self.assertEqual(c_pass1.frontier_step, "aw.todo@TODO-02")
@@ -307,3 +378,63 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             p2 = assert_outcome_ok(self, cli.call(q_rem, QueueRemoveInput(index=1)))
             self.assertEqual(p2.popped, "task-B")
             self.assertFalse(q_file.exists())
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_parameterless_research_revision_gate_and_status_diagnostics(self) -> None:
+        new_ref = TaskRef(TaskId("agents-workflow.plan_new"), PlanNewInput, PlanMutationOutput)
+        chk_ref = TaskRef(TaskId("agents-workflow.plan_check"), PlanSelectorInput, PlanCheckOutput)
+        st_ref = TaskRef(TaskId("agents-workflow.plan_status"), Empty, PlanStatusOutput)
+        rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
+
+        with self.client() as cli:
+            assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
+
+            # 1) Parameterless aw.research: r01..r04 pass, r05 stops IN_PROGRESS when §5 unchecked, then PASS
+            res_p = assert_outcome_ok(self, cli.call(new_ref, PlanNewInput(slug="bare_aw_res", steps=("aw.research",))))
+            rdir = self.sandbox.project_dir / "plans" / res_p.plan_rel
+            r_body = (
+                "# 深度技術與方案調研報告 (Research Report)\n\n"
+                "> **建立日期**：2026-12-21  \n> **狀態帳本**：[changelog.md](./changelog.md)  \n\n"
+                "## 1. 命題拆解與評估判準\n\nProblem framing.\n\n"
+                "## 2. 現況基線與事實取證\n\nBaseline data.\n\n"
+                "## 3. 核心剖析與候選方案權衡\n\nOption comparison.\n\n"
+                "## 4. 反方壓力測試與風險邊界\n\nRisk bounds.\n\n"
+                "## 5. 結論收斂與出口裁決\n\nExit 1.\n\n"
+                "- [ ] 確認開發者對最終調研結論與流轉出口之拍板裁決\n"
+            )
+            (rdir / "R01_topic.md").write_text(r_body, encoding="utf-8")
+            c_wait = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
+            self.assertEqual(len(c_wait.passed_steps), 4)
+            self.assertEqual(c_wait.verdict, "IN_PROGRESS")
+            self.assertEqual(c_wait.frontier_step, "aw.r05_conclude")
+
+            (rdir / "R01_topic.md").write_text(r_body.replace("- [ ]", "- [x]"), encoding="utf-8")
+            c_all = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
+            self.assertTrue(c_all.completed)
+            self.assertEqual(c_all.passed_steps, ("aw.r05_conclude",))
+
+            st_done = assert_outcome_ok(self, cli.call(st_ref, Empty()))
+            self.assertTrue(any("[COMPLETED | 5/5] [HINT: ready to archive]" in r for r in st_done.rows))
+
+            # 2) aw.revision rejects blank fields / placeholders, IN_PROGRESS when unchecked, PASS when filled
+            rev_p = assert_outcome_ok(self, cli.call(new_ref, PlanNewInput(slug="rev_hard", steps=("aw.revision",))))
+            rev_dir = self.sandbox.project_dir / "plans" / rev_p.plan_rel
+            c_blank = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
+            self.assertEqual(c_blank.verdict, "FAIL")
+            self.assertTrue(any(i.category == "EMPTY_FIELD" for i in c_blank.issues))
+
+            (rev_dir / "revision_log.md").write_text(
+                "# 快速迭代紀錄書\n\n> **建立日期**：2026-12-21\n\n"
+                "### [REV-01] 修補邊界\n"
+                "- **異動檔案**：`foo.py`\n"
+                "- **變更摘要**：Fixed edge case.\n"
+                "- **驗證結果**：Passed 3/3.\n"
+                "- [ ] 完成變更與回歸驗證\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput())).verdict, "IN_PROGRESS")
+            (rev_dir / "revision_log.md").write_text(
+                (rev_dir / "revision_log.md").read_text(encoding="utf-8").replace("- [ ]", "- [x]"),
+                encoding="utf-8",
+            )
+            self.assertTrue(assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput())).completed)

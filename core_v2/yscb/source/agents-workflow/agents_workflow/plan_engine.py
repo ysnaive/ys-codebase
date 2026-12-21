@@ -60,6 +60,7 @@ from .builtins_plan_hooks import (
     run_resume_handoff,
     run_scaffold_outputs,
 )
+from .affix import resolve_effective_skill_names
 from .compiler import _load_packaging_state
 from .markdown_verifier import _display_uri_rel_to_project
 from .plan_ledger import (
@@ -85,6 +86,9 @@ _VERDICT_SEVERITY: Final[dict[GateVerdict, int]] = {
 }
 _SUB_DIR_RE: Final[re.Pattern[str]] = re.compile(r"^sub_(\d{2})_")
 _SLUG_CLEAN_RE: Final[re.Pattern[str]] = re.compile(r"[^a-zA-Z0-9_-]+")
+_DR_ID_RE: Final[re.Pattern[str]] = re.compile(r"\bDR-\d+\b")
+_DR_SEARCH_RE: Final[re.Pattern[str]] = re.compile(r"(?:\bDR-\d+\b|決策)", re.IGNORECASE)
+_CHECKBOX_ITEM_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s+(.+?)\s*$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +152,11 @@ class PlanSearchInput:
 
     query: Annotated[str, Arg(name="query", summary="Case-insensitive keyword to search plans and archives")]
     include_archived: Annotated[bool, Option(summary="Include archived plans in search results")] = True
+    dr_only: Annotated[
+        bool,
+        Option(long_name="dr", summary="Filter matches to DR-XX / 決策 decision lines only"),
+    ] = False
+    limit: Annotated[int, Option(summary="Maximum number of match results to return")] = 50
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,9 +172,12 @@ class PlanStatusOutput(HumanRenderable):
 
     active_plan: Optional[str]
     rows: tuple[str, ...]
+    warning: Optional[str] = None
 
     def render_text(self) -> str:
         lines = [f"Active plan: {self.active_plan or 'none'}"]
+        if self.warning:
+            lines.append(f"  [WARN] {self.warning}")
         if not self.rows:
             lines.append("  (no active plans)")
         else:
@@ -307,7 +319,11 @@ def _resolve_model_label(ctx: TaskContext, explicit: Optional[str]) -> str:
     env_model = ctx.caller_env.get("YSCB_MODEL", "").strip()
     if env_model:
         return env_model
-    return "Human"
+    return "Unknown"
+
+
+def _on_resume_action_ids(actions: Mapping[str, ActionNodeSpec]) -> frozenset[str]:
+    return frozenset(aid for aid, sp in actions.items() if sp.on_resume is not None)
 
 
 def _load_workflow_registries(
@@ -513,24 +529,53 @@ def _write_plan_ledger(ctx: TaskContext, plan_dir: SemanticUri, ledger: ParsedCh
     ctx.vfs.write_text(plan_dir.join("changelog.md"), render_changelog_ledger(ledger))
 
 
+def _format_plan_status_bracket(
+    steps: Sequence[LedgerStepSnapshot],
+    actions: Mapping[str, ActionNodeSpec],
+    on_resume_acts: frozenset[str],
+    *,
+    is_top_level: bool,
+) -> str:
+    norm = normalize_single_frontier(steps, on_resume_actions=on_resume_acts)
+    total = len(norm)
+    done = sum(1 for s in norm if s.state in ("passed", "skipped"))
+    f_idx = _active_frontier_index(norm)
+    if f_idx is None:
+        hint = " [HINT: ready to archive]" if is_top_level else ""
+        return f"[COMPLETED | {done}/{total}]{hint}"
+    f_step = norm[f_idx]
+    f_spec = actions.get(f_step.action_id)
+    paused_tag = " (Paused)" if (f_spec is not None and f_spec.on_resume is not None) else ""
+    return f"[{f_step.instance_id} | {done}/{total}]{paused_tag}"
+
+
 def run_plan_status(ctx: TaskContext) -> PlanStatusOutput:
-    """List all active top-level plans and sub_XX child plans with current frontier."""
+    """List all active top-level plans and sub_XX child plans with progress, paused state, and archive hints."""
     aw_cfg = ctx.load_config(AwConfig)
+    actions, _composites, _wires = _load_workflow_registries(ctx)
+    on_resume_acts = _on_resume_action_ids(actions)
     active_rel = read_active_plan_rel(ctx)
     rows: list[str] = []
+    known_rels: set[str] = set()
     for top_rel, top_u, subs in list_active_plan_dirs(ctx, aw_cfg):
+        known_rels.add(top_rel)
         mark = "*" if active_rel == top_rel else " "
         ld = _read_plan_ledger(ctx, top_u, top_rel)
-        f_idx = _active_frontier_index(normalize_single_frontier(ld.steps))
-        f_label = ld.steps[f_idx].instance_id if f_idx is not None else "COMPLETED"
-        rows.append(f"{mark} {top_rel} [{f_label}]")
+        bracket = _format_plan_status_bracket(ld.steps, actions, on_resume_acts, is_top_level=True)
+        rows.append(f"{mark} {top_rel} {bracket}")
         for sub_rel, sub_u in subs:
+            known_rels.add(sub_rel)
             s_mark = "*" if active_rel == sub_rel else " "
             s_ld = _read_plan_ledger(ctx, sub_u, sub_rel)
-            sf_idx = _active_frontier_index(normalize_single_frontier(s_ld.steps))
-            sf_label = s_ld.steps[sf_idx].instance_id if sf_idx is not None else "COMPLETED"
-            rows.append(f"  {s_mark} {sub_rel} [{sf_label}]")
-    return PlanStatusOutput(active_plan=active_rel, rows=tuple(rows))
+            s_bracket = _format_plan_status_bracket(s_ld.steps, actions, on_resume_acts, is_top_level=False)
+            rows.append(f"  {s_mark} {sub_rel} {s_bracket}")
+    warning: Optional[str] = None
+    if active_rel is not None and active_rel not in known_rels:
+        warning = (
+            f"Active plan '{active_rel}' not found on disk (may have been deleted or archived). "
+            "Run 'yscb aw plan set-active none' to clear."
+        )
+    return PlanStatusOutput(active_plan=active_rel, rows=tuple(rows), warning=warning)
 
 
 def run_plan_current(ctx: TaskContext) -> PlanCurrentOutput:
@@ -624,7 +669,7 @@ def run_plan_add(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutationOut
     rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
     ld = _read_plan_ledger(ctx, plan_u, rel)
     prepared = _prepare_steps_for_plan(ctx, plan_u, req.nodes, ld.steps, actions, composites, wires)
-    norm_steps = normalize_single_frontier((*ld.steps, *prepared))
+    norm_steps = normalize_single_frontier((*ld.steps, *prepared), on_resume_actions=_on_resume_action_ids(actions))
     model_lbl = _resolve_model_label(ctx, req.model)
     updated = _prepend_audit(
         ParsedChangelog(ld.plan_name, ld.created_at, ld.parent_plan, norm_steps, ld.audit_log),
@@ -650,14 +695,15 @@ def run_plan_insert(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutation
     actions, composites, wires = _load_workflow_registries(ctx)
     rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
     ld = _read_plan_ledger(ctx, plan_u, rel)
-    base_steps = normalize_single_frontier(ld.steps)
+    on_resume_acts = _on_resume_action_ids(actions)
+    base_steps = normalize_single_frontier(ld.steps, on_resume_actions=on_resume_acts)
     prepared = _prepare_steps_for_plan(ctx, plan_u, req.nodes, base_steps, actions, composites, wires)
     f_idx = _active_frontier_index(base_steps)
     if f_idx is None:
         merged = (*base_steps, *prepared)
     else:
         merged = (*base_steps[:f_idx], *prepared, *base_steps[f_idx:])
-    norm_steps = normalize_single_frontier(merged)
+    norm_steps = normalize_single_frontier(merged, on_resume_actions=on_resume_acts)
     model_lbl = _resolve_model_label(ctx, req.model)
     updated = _prepend_audit(
         ParsedChangelog(ld.plan_name, ld.created_at, ld.parent_plan, norm_steps, ld.audit_log),
@@ -679,11 +725,12 @@ def run_plan_check(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
     """Verify prior passed steps (anti-tamper) and greedily advance frontier with incremental persistence."""
     aw_cfg = ctx.load_config(AwConfig)
     actions, _composites, _wires = _load_workflow_registries(ctx)
+    on_resume_acts = _on_resume_action_ids(actions)
     rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
     ld = _read_plan_ledger(ctx, plan_u, rel)
     model_lbl = _resolve_model_label(ctx, req.model)
 
-    cur_steps = list(normalize_single_frontier(ld.steps))
+    cur_steps = list(normalize_single_frontier(ld.steps, on_resume_actions=on_resume_acts))
     cur_ledger = ParsedChangelog(ld.plan_name, ld.created_at, ld.parent_plan, tuple(cur_steps), ld.audit_log)
     if tuple(cur_steps) != ld.steps:
         _write_plan_ledger(ctx, plan_u, cur_ledger)
@@ -701,7 +748,7 @@ def run_plan_check(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
         verdict, _sum, _files, issues = _evaluate_step_gates(ctx, plan_u, st, spec, tuple(cur_steps))
         if verdict != "PASS":
             cur_steps[idx] = LedgerStepSnapshot(st.instance_id, st.action_id, st.param, "pending", st.summary, st.files)
-            reverted = normalize_single_frontier(cur_steps)
+            reverted = normalize_single_frontier(cur_steps, on_resume_actions=on_resume_acts)
             rev_ledger = _prepend_audit(
                 ParsedChangelog(cur_ledger.plan_name, cur_ledger.created_at, cur_ledger.parent_plan, reverted, cur_ledger.audit_log),
                 "ANTI_TAMPER",
@@ -724,10 +771,11 @@ def run_plan_check(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
     while True:
         f_idx = _active_frontier_index(cur_steps)
         if f_idx is None:
-            ctx.emit(
-                AW_PLAN_COMPLETED_EVENT,
-                AwPlanCompletedPayload(plan_dir=str(plan_u), total_steps=len(cur_steps)),
-            )
+            if passed_now:
+                ctx.emit(
+                    AW_PLAN_COMPLETED_EVENT,
+                    AwPlanCompletedPayload(plan_dir=str(plan_u), total_steps=len(cur_steps)),
+                )
             return PlanCheckOutput(
                 plan_rel=rel,
                 verdict="PASS",
@@ -775,7 +823,7 @@ def run_plan_check(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
                 )
 
             cur_steps[f_idx] = LedgerStepSnapshot(st.instance_id, st.action_id, st.param, "passed", eff_sum, eff_files)
-            cur_steps = list(normalize_single_frontier(cur_steps))
+            cur_steps = list(normalize_single_frontier(cur_steps, on_resume_actions=on_resume_acts))
             cur_ledger = _prepend_audit(
                 ParsedChangelog(
                     cur_ledger.plan_name, cur_ledger.created_at, cur_ledger.parent_plan, tuple(cur_steps), cur_ledger.audit_log
@@ -830,9 +878,11 @@ def run_plan_override(ctx: TaskContext, req: PlanOverrideInput) -> PlanMutationO
             remediation="Use --skip to mark a step [-] or --truncate to drop remaining steps.",
         )
     aw_cfg = ctx.load_config(AwConfig)
+    actions, _composites, _wires = _load_workflow_registries(ctx)
+    on_resume_acts = _on_resume_action_ids(actions)
     rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
     ld = _read_plan_ledger(ctx, plan_u, rel)
-    steps = list(normalize_single_frontier(ld.steps))
+    steps = list(normalize_single_frontier(ld.steps, on_resume_actions=on_resume_acts))
     model_lbl = _resolve_model_label(ctx, req.model)
 
     if req.skip:
@@ -850,7 +900,7 @@ def run_plan_override(ctx: TaskContext, req: PlanOverrideInput) -> PlanMutationO
                 raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Plan '{rel}' has no active frontier step to skip.")
         st = steps[target_idx]
         steps[target_idx] = LedgerStepSnapshot(st.instance_id, st.action_id, st.param, "skipped", st.summary, st.files)
-        norm = normalize_single_frontier(steps)
+        norm = normalize_single_frontier(steps, on_resume_actions=on_resume_acts)
         updated = _prepend_audit(
             ParsedChangelog(ld.plan_name, ld.created_at, ld.parent_plan, norm, ld.audit_log),
             f"OVERRIDE_SKIP {st.instance_id}",
@@ -886,14 +936,92 @@ def run_plan_override(ctx: TaskContext, req: PlanOverrideInput) -> PlanMutationO
     )
 
 
+def _build_recovery_capsule(
+    ctx: TaskContext,
+    aw_cfg: AwConfig,
+    rel: str,
+    plan_u: SemanticUri,
+    ld: ParsedChangelog,
+    steps: Sequence[LedgerStepSnapshot],
+    f_idx: Optional[int],
+    actions: Mapping[str, ActionNodeSpec],
+) -> str:
+    """Build a deterministic recovery capsule with frontier checklist, DR decisions, impacted files, and recent audit."""
+    capsule_lines = [f"Plan: {rel}"]
+    if f_idx is not None:
+        st = steps[f_idx]
+        spec = actions.get(st.action_id)
+        capsule_lines.append(f"Current frontier: {st.instance_id} — {st.summary}")
+        if st.files:
+            capsule_lines.append("Files: " + ", ".join(st.files))
+            done_cnt = 0
+            unchecked_items: list[str] = []
+            for fn in st.files:
+                f_u = plan_u.join(fn)
+                if not fn.endswith(".md") or not ctx.vfs.exists(f_u):
+                    continue
+                for raw_ln in ctx.vfs.read_text(f_u).splitlines():
+                    m_cb = _CHECKBOX_ITEM_RE.match(raw_ln)
+                    if m_cb is None:
+                        continue
+                    if m_cb.group(1).lower() == "x":
+                        done_cnt += 1
+                    else:
+                        unchecked_items.append(m_cb.group(2).strip())
+            total_cb = done_cnt + len(unchecked_items)
+            if total_cb > 0:
+                capsule_lines.append(f"Checklist progress: {done_cnt}/{total_cb} completed")
+                for item in unchecked_items[:3]:
+                    capsule_lines.append(f"  - [ ] {item}")
+        if spec is not None and spec.refs.skills:
+            capsule_lines.append("Recommended skills: " + ", ".join(spec.refs.skills))
+        if spec is not None and spec.refs.docs:
+            resolved_docs = tuple(_resolve_doc_ref_display(ctx, aw_cfg, d) for d in spec.refs.docs)
+            capsule_lines.append("Reference docs: " + ", ".join(resolved_docs))
+    else:
+        capsule_lines.append("Status: All steps completed (ready to archive).")
+
+    plan_files: list[str] = []
+    decisions: list[str] = []
+    seen_dr: set[str] = set()
+    if ctx.vfs.exists(plan_u):
+        for ent in sorted(ctx.vfs.iter_entries(plan_u, recursive=False), key=lambda u: u.name):
+            est = ctx.vfs.stat(ent)
+            if not est.exists or est.is_dir:
+                continue
+            plan_files.append(ent.name)
+            if ent.name.endswith(".md") and (ent.name.startswith("discuss") or ent.name.startswith("P01")):
+                for raw_ln in ctx.vfs.read_text(ent).splitlines():
+                    stripped = raw_ln.strip()
+                    if _DR_ID_RE.search(stripped) is not None and stripped not in seen_dr:
+                        seen_dr.add(stripped)
+                        decisions.append(stripped)
+                        if len(decisions) >= 5:
+                            break
+    if decisions:
+        capsule_lines.append("Key decisions:")
+        for d in decisions:
+            capsule_lines.append(f"  - {d}")
+    if plan_files:
+        shown = ", ".join(plan_files[:5])
+        more = f" (+{len(plan_files) - 5} more)" if len(plan_files) > 5 else ""
+        capsule_lines.append(f"Impacted files: {shown}{more}")
+    if ld.audit_log:
+        capsule_lines.append("Recent audit events:")
+        for row in ld.audit_log[:3]:
+            capsule_lines.append(f"  - [{row.timestamp}] {row.action} ({row.model}): {row.summary}")
+    return "\n".join(capsule_lines)
+
+
 def run_plan_resume(ctx: TaskContext, req: PlanSelectorInput) -> PlanResumeOutput:
     """Consume paused on_resume frontier (e.g. aw.handoff burn-after-reading) or emit deterministic CST recovery capsule."""
     aw_cfg = ctx.load_config(AwConfig)
     actions, _composites, _wires = _load_workflow_registries(ctx)
+    on_resume_acts = _on_resume_action_ids(actions)
     rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
     ld = _read_plan_ledger(ctx, plan_u, rel)
     model_lbl = _resolve_model_label(ctx, req.model)
-    steps = list(normalize_single_frontier(ld.steps))
+    steps = list(normalize_single_frontier(ld.steps, on_resume_actions=on_resume_acts))
     f_idx = _active_frontier_index(steps)
 
     if f_idx is not None:
@@ -921,7 +1049,7 @@ def run_plan_resume(ctx: TaskContext, req: PlanSelectorInput) -> PlanResumeOutpu
             )
             eff_sum = res.summary if res.summary is not None else st.summary
             steps[f_idx] = LedgerStepSnapshot(st.instance_id, st.action_id, st.param, "passed", eff_sum, res.files)
-            norm = normalize_single_frontier(steps)
+            norm = normalize_single_frontier(steps, on_resume_actions=on_resume_acts)
             updated = _prepend_audit(
                 ParsedChangelog(ld.plan_name, ld.created_at, ld.parent_plan, norm, ld.audit_log),
                 f"RESUME {st.instance_id}",
@@ -941,33 +1069,16 @@ def run_plan_resume(ctx: TaskContext, req: PlanSelectorInput) -> PlanResumeOutpu
                 output_text=res.output_text,
             )
 
-    capsule_lines = [f"Plan: {rel}"]
-    if f_idx is not None:
-        st = steps[f_idx]
-        spec = actions.get(st.action_id)
-        capsule_lines.append(f"Current frontier: {st.instance_id} — {st.summary}")
-        if st.files:
-            capsule_lines.append("Files: " + ", ".join(st.files))
-        if spec is not None and spec.refs.skills:
-            capsule_lines.append("Recommended skills: " + ", ".join(spec.refs.skills))
-        if spec is not None and spec.refs.docs:
-            capsule_lines.append("Reference docs: " + ", ".join(spec.refs.docs))
-    else:
-        capsule_lines.append("Status: All steps completed (ready to archive).")
-    if ld.audit_log:
-        capsule_lines.append("Recent audit events:")
-        for row in ld.audit_log[:3]:
-            capsule_lines.append(f"  - [{row.timestamp}] {row.action} ({row.model}): {row.summary}")
     return PlanResumeOutput(
         plan_rel=rel,
         consumed_step=None,
         frontier_step=steps[f_idx].instance_id if f_idx is not None else None,
-        output_text="\n".join(capsule_lines),
+        output_text=_build_recovery_capsule(ctx, aw_cfg, rel, plan_u, ld, steps, f_idx, actions),
     )
 
 
 def _resolve_doc_ref_display(ctx: TaskContext, aw_cfg: AwConfig, raw_ref: str) -> str:
-    """Resolve `skill://`, `standard://`, `template://`, or VFS URI to a workspace-readable path."""
+    """Resolve `skill://`, `standard://`, `template://`, or VFS URI to an affix-aware workspace-readable path."""
     if raw_ref.startswith("skill://"):
         tail = raw_ref[len("skill://") :].lstrip("/")
         try:
@@ -975,7 +1086,20 @@ def _resolve_doc_ref_display(ctx: TaskContext, aw_cfg: AwConfig, raw_ref: str) -
             first_tid = aw_cfg.release_targets[0] if aw_cfg.release_targets else ""
             target_spec = state.targets.get(first_tid) if first_tid else None
             if target_spec is not None and target_spec.skills_dir is not None:
-                return _display_uri_rel_to_project(ctx, target_spec.skills_dir.join(tail))
+                parts = tail.split("/", 1)
+                skill_id = parts[0]
+                rest = parts[1] if len(parts) > 1 else ""
+                skill_flags = {sid: sp.apply_affix for sid, sp in state.skills.items()}
+                if skill_id and skill_id not in skill_flags:
+                    skill_flags[skill_id] = True
+                eff_names = resolve_effective_skill_names(
+                    skill_flags,
+                    aw_cfg.skill_prefix,
+                    aw_cfg.skill_postfix,
+                )
+                eff_dir = eff_names.get(skill_id, skill_id)
+                eff_tail = f"{eff_dir}/{rest}" if rest else eff_dir
+                return _display_uri_rel_to_project(ctx, target_spec.skills_dir.join(eff_tail))
         except (ValueError, YscbError):
             pass
         return raw_ref
@@ -1027,7 +1151,7 @@ def _verify_plan_ready_for_archive(
     actions: Mapping[str, ActionNodeSpec],
 ) -> None:
     ld = _read_plan_ledger(ctx, plan_u, plan_rel)
-    norm = normalize_single_frontier(ld.steps)
+    norm = normalize_single_frontier(ld.steps, on_resume_actions=_on_resume_action_ids(actions))
     f_idx = _active_frontier_index(norm)
     if f_idx is not None:
         raise YscbError(
@@ -1051,16 +1175,18 @@ def _verify_plan_ready_for_archive(
 
 
 def run_plan_archive(ctx: TaskContext, req: PlanArchiveInput) -> PlanArchiveOutput:
-    """Verify top-level plan & all sub_XX children, move to workflow.archived://, clear focus, emit event."""
+    """Verify top-level plan & all sub_XX children, clean dangling handoff.md, record ARCHIVE audit, and move to archived://."""
     aw_cfg = ctx.load_config(AwConfig)
     actions, _composites, _wires = _load_workflow_registries(ctx)
     top_rel, top_u = resolve_plan_selector(ctx, aw_cfg, req.selector, top_level_only=True)
     _verify_plan_ready_for_archive(ctx, top_u, top_rel, actions)
 
+    sub_dirs: list[SemanticUri] = []
     for ent in sorted(ctx.vfs.iter_entries(top_u, recursive=False), key=lambda u: u.name):
         st = ctx.vfs.stat(ent)
         if st.exists and st.is_dir and ctx.vfs.exists(ent.join("changelog.md")):
             _verify_plan_ready_for_archive(ctx, ent, f"{top_rel}/{ent.name}", actions)
+            sub_dirs.append(ent)
 
     arch_root = aw_cfg.paths.archived
     if not ctx.vfs.exists(arch_root):
@@ -1068,6 +1194,17 @@ def run_plan_archive(ctx: TaskContext, req: PlanArchiveInput) -> PlanArchiveOutp
     dst_u = arch_root.join(top_rel)
     if ctx.vfs.exists(dst_u):
         raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Archive destination '{dst_u}' already exists.")
+
+    for d_u in (top_u, *sub_dirs):
+        h_u = d_u.join("handoff.md")
+        if ctx.vfs.exists(h_u):
+            ctx.vfs.delete(h_u, recursive=False)
+
+    model_lbl = _resolve_model_label(ctx, req.model)
+    top_ld = _read_plan_ledger(ctx, top_u, top_rel)
+    archived_ld = _prepend_audit(top_ld, "ARCHIVE", model_lbl, f"結案封存至 {dst_u}")
+    _write_plan_ledger(ctx, top_u, archived_ld)
+
     try:
         _archive_copy_through_readonly(ctx, top_u, dst_u)
     except Exception:
@@ -1090,41 +1227,79 @@ def run_plan_archive(ctx: TaskContext, req: PlanArchiveInput) -> PlanArchiveOutp
 
 
 def run_plan_search(ctx: TaskContext, req: PlanSearchInput) -> PlanSearchOutput:
-    """Search active and optionally archived plan changelogs by case-insensitive keyword."""
+    """Search active and archived plans (flat & legacy YYYY/MM) with optional --dr filter, --limit, and line snippets."""
     q = req.query.strip().lower()
     if not q:
         raise YscbError(ErrorCode.CONFIG_INVALID, "Search query cannot be empty.")
+    if req.limit < 1:
+        raise YscbError(ErrorCode.CONFIG_INVALID, "Search --limit must be >= 1.")
     aw_cfg = ctx.load_config(AwConfig)
     matches: list[str] = []
 
-    def _dir_matches_query(plan_dir: SemanticUri, label_name: str) -> bool:
-        if q in label_name.lower():
-            return True
+    def _search_plan_dir(label_prefix: str, plan_rel: str, plan_dir: SemanticUri) -> None:
+        if len(matches) >= req.limit:
+            return
+        found_line = False
         for f_ent in sorted(ctx.vfs.iter_entries(plan_dir, recursive=False), key=lambda u: u.name):
+            if len(matches) >= req.limit:
+                return
             f_st = ctx.vfs.stat(f_ent)
-            if f_st.exists and not f_st.is_dir and f_ent.name.endswith(".md"):
-                if q in ctx.vfs.read_text(f_ent).lower():
-                    return True
-        return False
+            if not (f_st.exists and not f_st.is_dir and f_ent.name.endswith(".md")):
+                continue
+            for ln_no, raw_ln in enumerate(ctx.vfs.read_text(f_ent).splitlines(), start=1):
+                if len(matches) >= req.limit:
+                    return
+                if req.dr_only and _DR_SEARCH_RE.search(raw_ln) is None:
+                    continue
+                if q in raw_ln.lower():
+                    snippet = raw_ln.strip()[:120]
+                    matches.append(f"[{label_prefix}] {plan_rel}/{f_ent.name}:{ln_no}: {snippet}")
+                    found_line = True
+        if not found_line and not req.dr_only and q in plan_rel.lower() and len(matches) < req.limit:
+            matches.append(f"[{label_prefix}] {plan_rel} (plan name match)")
 
-    def _scan_dir(label_prefix: str, root_u: SemanticUri) -> None:
-        if not ctx.vfs.exists(root_u):
+    def _scan_active(root_u: SemanticUri) -> None:
+        if not ctx.vfs.exists(root_u) or len(matches) >= req.limit:
             return
         for ent in sorted(ctx.vfs.iter_entries(root_u, recursive=False), key=lambda u: u.name):
+            if len(matches) >= req.limit:
+                return
             st = ctx.vfs.stat(ent)
             if not st.exists or not st.is_dir or ent.name in ("archived", "roadmap"):
                 continue
-            if ctx.vfs.exists(ent.join("changelog.md")) and _dir_matches_query(ent, ent.name):
-                matches.append(f"[{label_prefix}] {ent.name}")
+            if ctx.vfs.exists(ent.join("changelog.md")):
+                _search_plan_dir("active", ent.name, ent)
             for sub in sorted(ctx.vfs.iter_entries(ent, recursive=False), key=lambda u: u.name):
+                if len(matches) >= req.limit:
+                    return
                 sub_st = ctx.vfs.stat(sub)
                 if sub_st.exists and sub_st.is_dir and ctx.vfs.exists(sub.join("changelog.md")):
-                    if _dir_matches_query(sub, sub.name):
-                        matches.append(f"[{label_prefix}] {ent.name}/{sub.name}")
+                    _search_plan_dir("active", f"{ent.name}/{sub.name}", sub)
 
-    _scan_dir("active", aw_cfg.paths.plans)
+    def _scan_archived(root_u: SemanticUri, rel_prefix: str = "", depth: int = 0) -> None:
+        if not ctx.vfs.exists(root_u) or len(matches) >= req.limit or depth > 4:
+            return
+        for ent in sorted(ctx.vfs.iter_entries(root_u, recursive=False), key=lambda u: u.name):
+            if len(matches) >= req.limit:
+                return
+            st = ctx.vfs.stat(ent)
+            if not st.exists or not st.is_dir:
+                continue
+            cur_rel = f"{rel_prefix}/{ent.name}" if rel_prefix else ent.name
+            if ctx.vfs.exists(ent.join("changelog.md")):
+                _search_plan_dir("archived", cur_rel, ent)
+                for sub in sorted(ctx.vfs.iter_entries(ent, recursive=False), key=lambda u: u.name):
+                    if len(matches) >= req.limit:
+                        return
+                    sub_st = ctx.vfs.stat(sub)
+                    if sub_st.exists and sub_st.is_dir and ctx.vfs.exists(sub.join("changelog.md")):
+                        _search_plan_dir("archived", f"{cur_rel}/{sub.name}", sub)
+            else:
+                _scan_archived(ent, cur_rel, depth + 1)
+
+    _scan_active(aw_cfg.paths.plans)
     if req.include_archived:
-        _scan_dir("archived", aw_cfg.paths.archived)
+        _scan_archived(aw_cfg.paths.archived)
     return PlanSearchOutput(query=req.query, matches=tuple(matches))
 
 

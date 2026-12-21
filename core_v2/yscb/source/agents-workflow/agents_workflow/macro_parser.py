@@ -282,6 +282,8 @@ def parse_macro_invocations(
 
     # Active outer span frame: (base_name, spec, is_shield_only, depth, branch_markers)
     active_span: Optional[tuple[str, MacroSpec, bool, int, list[_RawMarker]]] = None
+    # Nested opaque span shield active inside a parse_inner=True outer span: (opaque_name, depth, open_line)
+    inner_opaque: Optional[tuple[str, int, int]] = None
     pos = 0
     n = len(text)
     call_seq = 0
@@ -342,6 +344,45 @@ def parse_macro_invocations(
                         )
                     )
                 active_span = None
+                continue
+
+            if inner_opaque is not None:
+                op_name, op_depth, op_line = inner_opaque
+                if base_name == op_name and clause in ("begin", "end") and m.end() < n and text[m.end()] == "(":
+                    try:
+                        _op_args, _op_kwargs, end_c = _parse_arg_list(text, m.end())
+                    except ValueError as exc:
+                        diags.append(MacroDiagnostic(call_id=f"parse:{line_no}", line=line_no, message=str(exc)))
+                        pos = m.end()
+                        continue
+                    pos = end_c
+                    if clause == "begin":
+                        inner_opaque = (op_name, op_depth + 1, op_line)
+                    elif op_depth > 1:
+                        inner_opaque = (op_name, op_depth - 1, op_line)
+                    else:
+                        inner_opaque = None
+                    continue
+                pos = m.end()
+                continue
+
+            if (
+                spec is not None
+                and base_name is not None
+                and spec.kind == "span"
+                and not spec.parse_inner
+                and clause == "begin"
+                and m.end() < n
+                and text[m.end()] == "("
+            ):
+                try:
+                    _op_args, _op_kwargs, end_c = _parse_arg_list(text, m.end())
+                except ValueError as exc:
+                    diags.append(MacroDiagnostic(call_id=f"parse:{line_no}", line=line_no, message=str(exc)))
+                    pos = m.end()
+                    continue
+                pos = end_c
+                inner_opaque = (base_name, 1, line_no)
                 continue
 
             if base_name == sp_name and clause is not None and m.end() < n and text[m.end()] == "(":
@@ -487,6 +528,17 @@ def parse_macro_invocations(
                 line=line_no,
                 args=m_args,
                 kwargs=m_kwargs,
+            )
+        )
+
+    if inner_opaque is not None:
+        op_name, _op_depth, op_line = inner_opaque
+        diags.append(
+            MacroDiagnostic(
+                call_id=f"unclosed:{op_line}",
+                line=op_line,
+                message=f"Unclosed span macro '@{{{op_name}.begin}}' opened at line {op_line}.",
+                fix_hint=f"Add matching '@{{{op_name}.end}}()'.",
             )
         )
 

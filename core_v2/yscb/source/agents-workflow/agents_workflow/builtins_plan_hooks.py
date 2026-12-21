@@ -18,14 +18,71 @@ from yscb.agents_workflow.sdk import (
     VerifyMarkdownInput,
 )
 
-from .markdown_verifier import _PLACEHOLDER_RE, verify_markdown_document
+from .ast_adapter import (
+    MarkdownRegionItem,
+    extract_html_comment_byte_spans,
+    query_markdown_regions_chunked,
+)
+from .markdown_verifier import (
+    _PLACEHOLDER_RE,
+    _collect_excluded_code_spans,
+    _line_byte_starts,
+    _match_overlaps_code,
+    _overlaps_any,
+    verify_markdown_document,
+)
 from .plan_ledger import utc_now_label
 
 _REV_NUM_RE: Final[re.Pattern[str]] = re.compile(r"^REV-(\d+)$")
 _SEQ_NUM_RE: Final[re.Pattern[str]] = re.compile(r"^(\d+)$")
 _R_FILE_RE: Final[re.Pattern[str]] = re.compile(r"^R(\d{2,})_(.+)\.md$")
 _UNCHECKED_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[ \]\s+", re.MULTILINE)
-_CHECKED_TODO_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[xX]\].*$", re.MULTILINE)
+_EMPTY_FIELD_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\*\*([^*]+)\*\*[：:]\s*$")
+
+
+def _scan_placeholders_and_comments(
+    ctx: TaskContext,
+    filename: str,
+    text: str,
+) -> tuple[PlanGateIssue, ...]:
+    """Scan Markdown text for residual HTML comments and placeholders while excluding code spans/blocks."""
+    key = f"__scan_{filename}__"
+    regions_map = query_markdown_regions_chunked(ctx, (MarkdownRegionItem(path=key, content=text),))
+    doc_regions = regions_map[key].regions
+    doc_bytes = text.encode("utf-8")
+    code_spans = _collect_excluded_code_spans(doc_regions)
+    line_starts = _line_byte_starts(doc_bytes)
+    issues: list[PlanGateIssue] = []
+
+    for c_start, c_end in extract_html_comment_byte_spans(doc_bytes, doc_regions):
+        if _overlaps_any(c_start, c_end, code_spans):
+            continue
+        line_no = doc_bytes[:c_start].count(b"\n") + 1
+        issues.append(
+            PlanGateIssue(
+                file=filename,
+                category="HTML_COMMENT",
+                message="Residual HTML comment ('<!-- ... -->') found outside code blocks.",
+                fix_hint=f"Remove template instructional HTML comments in {filename}.",
+                line=line_no,
+            )
+        )
+
+    for idx, line in enumerate(text.splitlines()):
+        lb = line_starts[idx] if idx < len(line_starts) else len(doc_bytes)
+        for m_ph in _PLACEHOLDER_RE.finditer(line):
+            if _match_overlaps_code(line, lb, m_ph, code_spans):
+                continue
+            issues.append(
+                PlanGateIssue(
+                    file=filename,
+                    category="PLACEHOLDER",
+                    message=f"Unreplaced template placeholder '{m_ph.group(0)}' on line {idx + 1}.",
+                    fix_hint=f"Replace all template placeholders in {filename}.",
+                    line=idx + 1,
+                )
+            )
+    return tuple(issues)
 
 
 def _read_template_or_fallback(ctx: TaskContext, template_uri_str: Optional[str], fallback_body: str) -> str:
@@ -41,19 +98,6 @@ def _read_template_or_fallback(ctx: TaskContext, template_uri_str: Optional[str]
 
 def _substitute_param(pattern: str, param: Optional[str]) -> str:
     return pattern.replace("{param}", param) if param is not None else pattern
-
-
-def _resolve_research_file(ctx: TaskContext, req: PlanGateRequest) -> Optional[str]:
-    target_inst = f"aw.r01_frame@{req.param}" if req.param else "aw.r01_frame"
-    for st in req.ledger_steps:
-        if st.instance_id == target_inst and st.files:
-            return st.files[0]
-    if req.param and ctx.vfs.exists(req.plan_dir):
-        suffix = f"_{req.param}.md"
-        for ent in sorted(ctx.vfs.iter_entries(req.plan_dir, recursive=False), key=lambda u: u.name):
-            if ent.name.startswith("R") and ent.name.endswith(suffix):
-                return ent.name
-    return None
 
 
 def run_scaffold_outputs(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepareResult:
@@ -89,6 +133,7 @@ def run_check_outputs(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     """Generic gate hook: verify every declared output file exists, matches template, and closes checkboxes."""
     bound_files: list[str] = []
     all_issues: list[PlanGateIssue] = []
+    all_warnings: list[PlanGateIssue] = []
     total_unchecked = 0
     for out in req.outputs:
         fname = _substitute_param(out.path, req.param)
@@ -104,16 +149,22 @@ def run_check_outputs(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
                     VerifyMarkdownInput(file_uri=file_uri, template_uri=t_uri),
                 )
                 all_issues.extend(md_out.issues)
+                all_warnings.extend(md_out.warnings)
                 total_unchecked += md_out.unchecked_count
                 continue
         raw_txt = ctx.vfs.read_text(file_uri)
         total_unchecked += len(_UNCHECKED_RE.findall(raw_txt))
 
     if all_issues:
-        return PlanGateResult(status="FAIL", files=tuple(bound_files), issues=tuple(all_issues))
+        return PlanGateResult(status="FAIL", files=tuple(bound_files), issues=(*all_issues, *all_warnings))
     if total_unchecked > 0:
-        return PlanGateResult(status="IN_PROGRESS", files=tuple(bound_files))
-    return PlanGateResult(status="PASS", files=tuple(bound_files))
+        return PlanGateResult(
+            status="IN_PROGRESS",
+            summary=f"尚餘 {total_unchecked} 項待辦未勾選",
+            files=tuple(bound_files),
+            issues=tuple(all_warnings),
+        )
+    return PlanGateResult(status="PASS", files=tuple(bound_files), issues=tuple(all_warnings))
 
 
 def run_prepare_discuss(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepareResult:
@@ -225,12 +276,76 @@ def run_prepare_revision(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepa
     return PlanPrepareResult(resolved_param=resolved, summary="快速迭代推進", files=("revision_log.md",))
 
 
+def _check_revision_section_fields(sec_body: str, tag: str, start_line: int) -> list[PlanGateIssue]:
+    """Ensure the target revision section has body content and no blank '- **Field**：' lines."""
+    issues: list[PlanGateIssue] = []
+    sec_lines = sec_body.splitlines()
+    has_content = any(ln.strip() for ln in sec_lines[1:])
+    if not has_content:
+        issues.append(
+            PlanGateIssue(
+                file="revision_log.md",
+                category="EMPTY",
+                message=f"Revision section '{tag}' has no content.",
+                fix_hint=f"Fill in change summary, modified files, and verification results under '{tag}'.",
+                line=start_line,
+            )
+        )
+        return issues
+
+    in_fence = False
+    for rel_idx, ln in enumerate(sec_lines[1:], start=1):
+        stripped = ln.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m_empty = _EMPTY_FIELD_LINE_RE.match(ln)
+        if m_empty is None:
+            continue
+        has_sub_content = False
+        for nxt_ln in sec_lines[rel_idx + 1 :]:
+            if not nxt_ln.strip():
+                continue
+            if nxt_ln.startswith(("  ", "\t")) and not nxt_ln.lstrip().startswith("###"):
+                has_sub_content = True
+            break
+        if not has_sub_content:
+            field_name = m_empty.group(1).strip()
+            issues.append(
+                PlanGateIssue(
+                    file="revision_log.md",
+                    category="EMPTY_FIELD",
+                    message=f"Revision section '{tag}' has empty field '{field_name}'.",
+                    fix_hint=f"Fill in a concrete value for '{field_name}' under '{tag}'.",
+                    line=start_line + rel_idx,
+                )
+            )
+    return issues
+
+
 def run_check_revision(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate aw.revision: verify ### [REV-0N] section exists and closes its checklist."""
+    """Gate aw.revision: verify template compliance, target ### [REV-0N] non-empty fields, and checklist."""
     rev_uri = req.plan_dir.join("revision_log.md")
     if not ctx.vfs.exists(rev_uri):
         return PlanGateResult(status="NOT_STARTED", files=("revision_log.md",))
     text = ctx.vfs.read_text(rev_uri)
+    warnings: tuple[PlanGateIssue, ...] = ()
+    tpl_u = SemanticUri("template", "revision_log.tmpl.md")
+    if ctx.vfs.exists(tpl_u):
+        md_res = verify_markdown_document(
+            ctx,
+            VerifyMarkdownInput(file_uri=rev_uri, template_uri=tpl_u, check_portability=True),
+        )
+        warnings = md_res.warnings
+        if md_res.issues:
+            return PlanGateResult(status="FAIL", files=("revision_log.md",), issues=(*md_res.issues, *warnings))
+    else:
+        scan_issues = _scan_placeholders_and_comments(ctx, "revision_log.md", text)
+        if scan_issues:
+            return PlanGateResult(status="FAIL", files=("revision_log.md",), issues=scan_issues)
+
     tag = f"### [{req.param}]" if req.param else "### ["
     pos = text.find(tag)
     if pos < 0:
@@ -244,16 +359,21 @@ def run_check_revision(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult
                     message=f"Missing revision section '{tag}' in revision_log.md.",
                     fix_hint=f"Add '{tag}' entry with summary and verification checklist.",
                 ),
+                *warnings,
             ),
         )
     nxt = text.find("\n### [", pos + len(tag))
     sec_body = text[pos:nxt] if nxt >= 0 else text[pos:]
+    start_line = text[:pos].count("\n") + 1
+    field_issues = _check_revision_section_fields(sec_body, tag, start_line)
+    if field_issues:
+        return PlanGateResult(status="FAIL", files=("revision_log.md",), issues=(*field_issues, *warnings))
     if _UNCHECKED_RE.search(sec_body) is not None:
-        return PlanGateResult(status="IN_PROGRESS", summary="快速迭代推進中", files=("revision_log.md",))
+        return PlanGateResult(status="IN_PROGRESS", summary="快速迭代推進中", files=("revision_log.md",), issues=warnings)
     first_line = sec_body.splitlines()[0]
     title_part = first_line.replace(tag, "").strip()
     summary = f"快速迭代推進：{title_part}" if title_part and title_part != "快速迭代推進" else "快速迭代推進"
-    return PlanGateResult(status="PASS", summary=summary, files=("revision_log.md",))
+    return PlanGateResult(status="PASS", summary=summary, files=("revision_log.md",), issues=warnings)
 
 
 def run_prepare_handoff(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepareResult:
@@ -287,10 +407,10 @@ def run_prepare_handoff(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepar
 
 
 def run_check_handoff(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate aw.handoff: already-consumed passed handoff passes anti-tamper; active handoff requires handoff.md."""
+    """Gate aw.handoff: consumed passed handoff is permanently immune; active handoff validates handoff.md via AST."""
     h_uri = req.plan_dir.join("handoff.md")
     cur_step = next((s for s in req.ledger_steps if s.instance_id == req.instance_id), None)
-    if cur_step is not None and cur_step.state == "passed" and not ctx.vfs.exists(h_uri):
+    if cur_step is not None and cur_step.state == "passed" and (not cur_step.files or not ctx.vfs.exists(h_uri)):
         return PlanGateResult(status="PASS", summary=cur_step.summary or "中斷現場凍結交接（已消費清除）", files=())
     if not ctx.vfs.exists(h_uri):
         return PlanGateResult(status="NOT_STARTED", files=("handoff.md",))
@@ -301,21 +421,23 @@ def run_check_handoff(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
             files=("handoff.md",),
             issues=(PlanGateIssue("handoff.md", "EMPTY", "handoff.md cannot be empty.", "Write handoff context before pausing."),),
         )
-    ph_issues: list[PlanGateIssue] = []
-    for ln_no, line in enumerate(text.splitlines(), start=1):
-        m_ph = _PLACEHOLDER_RE.search(line)
-        if m_ph is not None:
-            ph_issues.append(
-                PlanGateIssue(
-                    file="handoff.md",
-                    category="PLACEHOLDER",
-                    message=f"Unreplaced template placeholder '{m_ph.group(0)}' on line {ln_no}.",
-                    fix_hint="Replace all template placeholders in handoff.md before pausing.",
-                    line=ln_no,
-                )
-            )
-    if ph_issues:
-        return PlanGateResult(status="FAIL", files=("handoff.md",), issues=tuple(ph_issues))
+    tpl_u = SemanticUri("template", "handoff.tmpl.md")
+    if ctx.vfs.exists(tpl_u):
+        res = verify_markdown_document(
+            ctx,
+            VerifyMarkdownInput(file_uri=h_uri, template_uri=tpl_u, check_portability=True),
+        )
+        filtered_issues = tuple(
+            iss for iss in res.issues
+            if not (iss.category == "SECTION_STRUCTURE" and len(res.section_bodies) >= 2)
+        )
+        if filtered_issues:
+            return PlanGateResult(status="FAIL", files=("handoff.md",), issues=(*filtered_issues, *res.warnings))
+        return PlanGateResult(status="PASS", summary="中斷現場凍結交接", files=("handoff.md",), issues=res.warnings)
+
+    scan_issues = _scan_placeholders_and_comments(ctx, "handoff.md", text)
+    if scan_issues:
+        return PlanGateResult(status="FAIL", files=("handoff.md",), issues=scan_issues)
     return PlanGateResult(status="PASS", summary="中斷現場凍結交接", files=("handoff.md",))
 
 
@@ -404,15 +526,40 @@ def _find_research_report_file(ctx: TaskContext, req: PlanGateRequest) -> Option
             for fn in st.files:
                 if fn.endswith(".md") and fn.startswith("R"):
                     return fn
+    if req.param is not None:
+        for st in reversed(req.ledger_steps):
+            if st.action_id.startswith("aw.r0") and st.param == req.param and st.files:
+                for fn in st.files:
+                    if fn.endswith(".md") and fn.startswith("R"):
+                        return fn
+        topic = req.param.strip()
+        if topic and ctx.vfs.exists(req.plan_dir):
+            clean_topic = re.sub(r"[^a-zA-Z0-9_-]+", "_", topic).strip("_")
+            for ent in sorted(ctx.vfs.iter_entries(req.plan_dir, recursive=False), key=lambda u: u.name):
+                if ent.name.startswith("R") and ent.name.endswith(f"_{clean_topic}.md"):
+                    return ent.name
+        return None
+
+    # Parameterless fallback (e.g. `aw.research` invoked without `@topic`)
+    cur_idx = next((i for i, st in enumerate(req.ledger_steps) if st.instance_id == req.instance_id), len(req.ledger_steps))
+    for st in reversed(req.ledger_steps[:cur_idx]):
+        if st.action_id == "aw.r01_frame" and st.files:
+            for fn in st.files:
+                if fn.endswith(".md") and fn.startswith("R"):
+                    return fn
     for st in reversed(req.ledger_steps):
-        if st.action_id.startswith("aw.r0") and st.param == req.param and st.files:
-            return st.files[0]
-    topic = (req.param or "").strip()
-    if topic and ctx.vfs.exists(req.plan_dir):
-        clean_topic = re.sub(r"[^a-zA-Z0-9_-]+", "_", topic).strip("_")
-        for ent in sorted(ctx.vfs.iter_entries(req.plan_dir, recursive=False), key=lambda u: u.name):
-            if ent.name.startswith("R") and ent.name.endswith(f"_{clean_topic}.md"):
-                return ent.name
+        if st.action_id == "aw.r01_frame" and st.files:
+            for fn in st.files:
+                if fn.endswith(".md") and fn.startswith("R"):
+                    return fn
+    if ctx.vfs.exists(req.plan_dir):
+        disk_r = [
+            ent.name
+            for ent in sorted(ctx.vfs.iter_entries(req.plan_dir, recursive=False), key=lambda u: u.name)
+            if _R_FILE_RE.match(ent.name) is not None
+        ]
+        if len(disk_r) == 1:
+            return disk_r[0]
     return None
 
 
@@ -474,6 +621,7 @@ def _check_research_section(
             ),
         )
     tpl_u = SemanticUri("template", "RXX_research_report.tmpl.md")
+    is_sec5 = section_hint.rstrip(".") == "5"
     if ctx.vfs.exists(tpl_u):
         res = verify_markdown_document(
             ctx,
@@ -486,6 +634,22 @@ def _check_research_section(
         )
         if res.issues:
             return PlanGateResult(status="FAIL", files=(fname,), issues=(*res.issues, *res.warnings))
+        if is_sec5 and res.unchecked_count > 0:
+            return PlanGateResult(
+                status="IN_PROGRESS",
+                summary=f"調研定論待開發者簽核（尚餘 {res.unchecked_count} 項未勾選）",
+                files=(fname,),
+                issues=(
+                    PlanGateIssue(
+                        fname,
+                        "CHECKLIST",
+                        f"Section §5 still has {res.unchecked_count} unchecked developer sign-off item(s).",
+                        "Confirm developer sign-off and check off '- [x]' in §5.",
+                        severity="WARN",
+                    ),
+                    *res.warnings,
+                ),
+            )
         return PlanGateResult(
             status="PASS",
             summary=f"{pass_label}（{req.param or fname}）",
@@ -509,6 +673,21 @@ def _check_research_section(
             status="FAIL",
             files=(fname,),
             issues=(PlanGateIssue(fname, "PLACEHOLDER", f"Section '## {section_hint}' is empty or has placeholder.", f"Fill section '## {section_hint}'."),),
+        )
+    if is_sec5 and _UNCHECKED_RE.search(sec_body) is not None:
+        return PlanGateResult(
+            status="IN_PROGRESS",
+            summary="調研定論待開發者簽核",
+            files=(fname,),
+            issues=(
+                PlanGateIssue(
+                    fname,
+                    "CHECKLIST",
+                    "Section §5 still has unchecked developer sign-off item(s).",
+                    "Confirm developer sign-off and check off '- [x]' in §5.",
+                    severity="WARN",
+                ),
+            ),
         )
     return PlanGateResult(status="PASS", summary=f"{pass_label}（{req.param or fname}）", files=(fname,))
 

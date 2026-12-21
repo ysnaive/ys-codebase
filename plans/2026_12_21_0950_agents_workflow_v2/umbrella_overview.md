@@ -2,7 +2,7 @@
 
 > 計畫名稱：agents_workflow_v2  
 > 建立日期：2026-12-21  
-> 計畫狀態：Completed  
+> 計畫狀態：In Progress  
 > Umbrella 模式：Pre-planned (預先規劃型)  
 > 模型：Unknown  
 > 模板版本：v1.2  
@@ -31,6 +31,8 @@
 | **sub_03** | `sub_03_aw_plan_engine_and_backlog` | Full Track | `Completed` | Plan DAG 攤平器（`compile_dag` + `Composite@{param}` 廣播鎖定 + 唯一鍵）、`changelog.md` CST 讀寫器與防偽重驗、本機 `active_plan.json` 焦點、內建雙鉤子與 `aw.{discuss,revision,handoff,todo,r01..r05}`、`plan` 全指令（`override --skip\|--truncate`）＋ `roadmap`/`todo`/`queue` 與 3 支事件 |
 | **sub_04** | `sub_04_aw_base_assets_and_e2e` | Full Track | `Completed` | 遷移並徹底去領域化基座資產（5 規範、7 `*.tmpl.md` 模板、18 通用技能、17 插槽、4 宿主 `locales`、`contributes/{core,dev,agents-workflow}.json`）與 `P01..P08` / 基座 Plan E2E 驗證 |
 | **sub_05** | `sub_05_aw_coding_module_and_e2e` | Full Track | `Completed` | 建立 `agents-workflow-coding`（`AwCodingConfig`、9 支純 SDK 門禁 `@task`、1 規範、8 模板、3 技能、9 跨模組參考檔、10 研發插槽與 11 基座注入，採雙層文檔對齊）、`S01..S08` / `P03`/`P05` 全鏈路 E2E 與 Windows 原生統一總驗收 |
+| **sub_06** | `sub_06_aw_engine_gates_hardening` | Full Track | `Completed` | 依 v1 vs v2 軸 A 審計結果全面加固引擎、編譯器、發布器、門禁與 Plan/Backlog CLI（3 P0 + 7 P1 + 全量 P2 DX 補齊與回歸測試） |
+| **sub_07** | `sub_07_aw_assets_content_hydration` | Full Track | `In Progress` | 依軸 B/C 審計結果完整回填 6 份規範、16 份模板（含 `umbrella_overview.tmpl.md`）與 21 顆技能／參考手冊之實戰血肉，並於 Windows 完成最終總驗收 |
 
 ---
 
@@ -41,3 +43,5 @@
 - [x] **里程碑 3 (`sub_03`)**：Plan DAG 狀態機、`changelog.md` 防偽重驗、`on_resume` 閱後即焚與 `roadmap`/`todo`/`queue` 整合全綠
 - [x] **里程碑 4 (`sub_04`)**：`agents-workflow` 18 通用技能 / 5 規範 / 7 模板 / 4 宿主詞庫完整落地，`P01..P08` 與 `dev build` / `install @build` 全綠
 - [x] **里程碑 5 (`sub_05`)**：`agents-workflow-coding` 獨立模組與 `S01..S08` 全鏈路 E2E 完成，且 `core_v2/` 艙內 `core`/`dev`/`ast`/`agents-workflow`/`agents-workflow-coding` 五模組 `dev check --all --strict` 與 Windows 原生統一總驗收全綠
+- [x] **里程碑 6 (`sub_06`)**：軸 A 全數 3 P0 + 7 P1 + P2 引擎／門禁／CLI 加固落地並通過全量回歸測試
+- [ ] **里程碑 7 (`sub_07`)**：軸 B/C 6 規範 + 16 模板 + 21 技能與參考手冊血肉回填完成，五模組 `dev check --all --strict` 與 Windows 原生總驗收全綠

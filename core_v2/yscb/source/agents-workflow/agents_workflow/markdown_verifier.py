@@ -50,9 +50,35 @@ _PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(
     r")\](?!\()"
 )
 _PORTABILITY_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:file:///|[A-Za-z]:\\(?:Users|Windows|Program Files|agents_workspace)|/(?:Users|home)/[A-Za-z0-9._-]+/)"
+    r"(?:"
+    r"file:///|"
+    r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s'\"`)]+|"
+    r"(?<![A-Za-z0-9_])[A-Za-z]:/(?i:Users|Windows|Program Files|agents_workspace)|"
+    r"/(?:Users|home)/[A-Za-z0-9._-]+/"
+    r")"
 )
-_NEGATION_HEADING_RE: Final[re.Pattern[str]] = re.compile(r"(?:^|\s)(?:非|不|無|免|NOT|NO)\b", re.IGNORECASE)
+_NEGATION_HEADING_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:非|不|無|免|(?:^|\b)(?:NOT|NO|NON)\b)",
+    re.IGNORECASE,
+)
+_BRACKET_PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(r"\[[^\[\]\n]{2,80}\](?![\(\[:])")
+_REV_TAG_RE: Final[re.Pattern[str]] = re.compile(r"^\[REV-\d+\]$")
+_KNOWN_VERDICT_TOKENS: Final[frozenset[str]] = frozenset(
+    {
+        "[測試通過]",
+        "[跳過/免測]",
+        "[PASS]",
+        "[FAIL]",
+        "[WARN]",
+    }
+)
+_CJK_RUN_RE: Final[re.Pattern[str]] = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]+")
+_CJK_CONNECTOR_RE: Final[re.Pattern[str]] = re.compile(r"[與及和的之]")
+_ASCII_WORD_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]{3,}")
+_ASCII_STOPWORDS: Final[frozenset[str]] = frozenset(
+    {"the", "and", "for", "with", "from", "that", "this", "into", "over", "under", "non", "not"}
+)
+_PHASE_PAREN_RE: Final[re.Pattern[str]] = re.compile(r"^p\d+(?:-\d+)?$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,10 +207,51 @@ def _extract_h2_sections(
     return sections
 
 
-def _normalize_heading_title(raw: str) -> str:
+def _extract_template_placeholders(
+    tmpl_text: str,
+    tmpl_code_spans: Sequence[tuple[int, int]],
+) -> frozenset[str]:
+    tmpl_bytes = tmpl_text.encode("utf-8")
+    starts = _line_byte_starts(tmpl_bytes)
+    found: set[str] = set()
+    for idx, line in enumerate(tmpl_text.splitlines()):
+        lb = starts[idx] if idx < len(starts) else len(tmpl_bytes)
+        for m in _BRACKET_PLACEHOLDER_RE.finditer(line):
+            if _match_overlaps_code(line, lb, m, tmpl_code_spans):
+                continue
+            tok = m.group(0)
+            inner = tok[1:-1].strip()
+            if not inner or inner in ("x", "X", "/", "-"):
+                continue
+            if tok in _KNOWN_VERDICT_TOKENS or _REV_TAG_RE.match(tok) is not None:
+                continue
+            found.add(tok)
+    return frozenset(found)
+
+
+def _heading_title_variants(raw: str) -> tuple[str, ...]:
     no_num = re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", raw.strip())
-    no_paren = re.sub(r"\([^)]*\)", "", no_num)
-    return re.sub(r"\s+", " ", no_paren).strip().lower()
+    main = re.sub(r"\s+", " ", re.sub(r"\([^)]*\)", "", no_num)).strip().lower()
+    variants: list[str] = []
+    if main:
+        variants.append(main)
+    for paren in re.findall(r"\(([^)]+)\)", no_num):
+        p_norm = re.sub(r"\s+", " ", paren).strip().lower()
+        if p_norm and _PHASE_PAREN_RE.match(p_norm) is None and p_norm not in variants:
+            variants.append(p_norm)
+    return tuple(variants)
+
+
+def _heading_semantic_tokens(title: str) -> frozenset[str]:
+    tokens: set[str] = set()
+    for run in _CJK_RUN_RE.findall(_CJK_CONNECTOR_RE.sub(" ", title)):
+        if len(run) >= 2:
+            for i in range(len(run) - 1):
+                tokens.add(run[i : i + 2])
+    for word in _ASCII_WORD_RE.findall(title):
+        if word not in _ASCII_STOPWORDS:
+            tokens.add(word)
+    return frozenset(tokens)
 
 
 def _heading_matches(expected_raw: str, actual_raw: str) -> bool:
@@ -192,15 +259,21 @@ def _heading_matches(expected_raw: str, actual_raw: str) -> bool:
     act_neg = _NEGATION_HEADING_RE.search(actual_raw) is not None
     if exp_neg != act_neg:
         return False
-    exp_num_m = _SECTION_NUM_RE.match(expected_raw.strip())
-    act_num_m = _SECTION_NUM_RE.match(actual_raw.strip())
-    if exp_num_m is not None and act_num_m is not None and exp_num_m.group(1) == act_num_m.group(1):
-        return True
-    exp_norm = _normalize_heading_title(expected_raw)
-    act_norm = _normalize_heading_title(actual_raw)
-    if not exp_norm or not act_norm:
+    exp_variants = _heading_title_variants(expected_raw)
+    act_variants = _heading_title_variants(actual_raw)
+    if not exp_variants or not act_variants:
         return False
-    return exp_norm == act_norm or exp_norm in act_norm or act_norm in exp_norm
+    for ev in exp_variants:
+        for av in act_variants:
+            if ev == av or (len(av) >= 2 and av in ev) or (len(ev) >= 2 and ev in av):
+                return True
+    exp_tokens: set[str] = set()
+    for ev in exp_variants:
+        exp_tokens.update(_heading_semantic_tokens(ev))
+    act_tokens: set[str] = set()
+    for av in act_variants:
+        act_tokens.update(_heading_semantic_tokens(av))
+    return bool(exp_tokens & act_tokens)
 
 
 def _match_prefix(section: _ParsedH2Section, prefix: str) -> bool:
@@ -275,9 +348,44 @@ def verify_markdown_document(
             )
         )
 
+    doc_sections = _extract_h2_sections(doc_text, doc_code_spans)
+    tmpl_sections = _extract_h2_sections(tmpl_text, tmpl_code_spans)
+    preamble_end_line = doc_sections[0].start_line - 1 if doc_sections else len(doc_lines)
+    if req.section_heading_prefix:
+        expected_sections = [s for s in tmpl_sections if _match_prefix(s, req.section_heading_prefix)]
+        scoped_doc_sections = [s for s in doc_sections if _match_prefix(s, req.section_heading_prefix)]
+        active_line_ranges: list[tuple[int, int]] = [(0, preamble_end_line)]
+        for sec in scoped_doc_sections:
+            active_line_ranges.append((sec.start_line - 1, sec.start_line + len(sec.body_lines)))
+    else:
+        expected_sections = tmpl_sections
+        scoped_doc_sections = doc_sections
+        active_line_ranges = [(0, len(doc_lines))]
+
+    active_byte_spans: list[tuple[int, int]] = []
+    active_line_indices: set[int] = set()
+    for l_start, l_end in active_line_ranges:
+        if l_end <= l_start:
+            continue
+        b_start = doc_line_starts[l_start] if l_start < len(doc_line_starts) else len(doc_bytes)
+        b_end = doc_line_starts[l_end] if l_end < len(doc_lines) else len(doc_bytes)
+        if b_end > b_start:
+            active_byte_spans.append((b_start, b_end))
+        active_line_indices.update(range(l_start, l_end))
+    active_byte_spans.sort()
+
+    dyn_tokens = _extract_template_placeholders(tmpl_text, tmpl_code_spans)
+    dyn_placeholder_re: Optional[re.Pattern[str]] = (
+        re.compile("(?:" + "|".join(re.escape(tok) for tok in sorted(dyn_tokens, key=len, reverse=True)) + r")(?![\(\[])")
+        if dyn_tokens
+        else None
+    )
+
     comment_spans = extract_html_comment_byte_spans(doc_bytes, doc_regions)
     for c_start, c_end in comment_spans:
         if _overlaps_any(c_start, c_end, doc_code_spans):
+            continue
+        if not _overlaps_any(c_start, c_end, active_byte_spans):
             continue
         line_no = doc_bytes[:c_start].count(b"\n") + 1
         issues.append(
@@ -290,11 +398,14 @@ def verify_markdown_document(
             )
         )
 
-    for idx, line in enumerate(doc_lines):
+    for idx in sorted(active_line_indices):
+        line = doc_lines[idx]
         lb = doc_line_starts[idx] if idx < len(doc_line_starts) else len(doc_bytes)
+        reported_ph_spans: list[tuple[int, int]] = []
         for m_ph in _PLACEHOLDER_RE.finditer(line):
             if _match_overlaps_code(line, lb, m_ph, doc_code_spans):
                 continue
+            reported_ph_spans.append((m_ph.start(), m_ph.end()))
             issues.append(
                 PlanGateIssue(
                     file=file_label,
@@ -304,6 +415,23 @@ def verify_markdown_document(
                     line=idx + 1,
                 )
             )
+        if dyn_placeholder_re is not None:
+            for m_dyn in dyn_placeholder_re.finditer(line):
+                if _match_overlaps_code(line, lb, m_dyn, doc_code_spans):
+                    continue
+                ms, me = m_dyn.start(), m_dyn.end()
+                if any(not (re_ <= ms or rs >= me) for rs, re_ in reported_ph_spans):
+                    continue
+                reported_ph_spans.append((ms, me))
+                issues.append(
+                    PlanGateIssue(
+                        file=file_label,
+                        category="PLACEHOLDER",
+                        message=f"Unreplaced template placeholder '{m_dyn.group(0)}' on line {idx + 1}.",
+                        fix_hint="Replace all template placeholders with concrete content.",
+                        line=idx + 1,
+                    )
+                )
         if req.check_portability:
             for m_port in _PORTABILITY_RE.finditer(line):
                 if _match_overlaps_code(line, lb, m_port, doc_code_spans):
@@ -319,19 +447,19 @@ def verify_markdown_document(
                     )
                 )
 
-    doc_sections = _extract_h2_sections(doc_text, doc_code_spans)
-    tmpl_sections = _extract_h2_sections(tmpl_text, tmpl_code_spans)
-    if req.section_heading_prefix:
-        expected_sections = [s for s in tmpl_sections if _match_prefix(s, req.section_heading_prefix)]
-        scoped_doc_sections = [s for s in doc_sections if _match_prefix(s, req.section_heading_prefix)]
-    else:
-        expected_sections = tmpl_sections
-        scoped_doc_sections = doc_sections
-
     missing_headings: list[str] = []
+    missing_h3: list[str] = []
     for exp in expected_sections:
-        if not any(_heading_matches(exp.raw_heading, act.raw_heading) for act in scoped_doc_sections):
+        matched_act = next(
+            (act for act in scoped_doc_sections if _heading_matches(exp.raw_heading, act.raw_heading)),
+            None,
+        )
+        if matched_act is None:
             missing_headings.append(exp.raw_heading)
+            continue
+        for exp_h3 in exp.h3_headings:
+            if not any(_heading_matches(exp_h3, act_h3) for act_h3 in matched_act.h3_headings):
+                missing_h3.append(f"{exp.raw_heading} -> ### {exp_h3}")
 
     if expected_sections and missing_headings:
         ratio = len(missing_headings) / len(expected_sections)
@@ -349,10 +477,31 @@ def verify_markdown_document(
                 ),
             )
         )
+    if missing_h3:
+        joined_h3 = ", ".join(missing_h3)
+        issues.append(
+            PlanGateIssue(
+                file=file_label,
+                category="SECTION_STRUCTURE",
+                message=f"Missing required template H3 sub-section(s): {joined_h3}.",
+                fix_hint=f"Restore missing H3 sub-section(s) from '{tpl_display}': {joined_h3}.",
+            )
+        )
 
     unchecked_by_section: dict[str, int] = {}
     section_bodies: dict[str, str] = {}
     total_unchecked = 0
+    if not req.section_heading_prefix:
+        preamble_unchecked = 0
+        for idx in range(preamble_end_line):
+            line = doc_lines[idx]
+            lb = doc_line_starts[idx] if idx < len(doc_line_starts) else len(doc_bytes)
+            m_box = _UNCHECKED_BOX_RE.match(line)
+            if m_box is not None and not _match_overlaps_code(line, lb, m_box, doc_code_spans):
+                preamble_unchecked += 1
+        if preamble_unchecked > 0:
+            unchecked_by_section["_preamble"] = preamble_unchecked
+            total_unchecked += preamble_unchecked
     for sec in scoped_doc_sections:
         body_text = "\n".join(sec.body_lines)
         section_bodies[sec.section_key] = body_text

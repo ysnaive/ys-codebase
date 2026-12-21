@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from core.surface.sdk import TaskRef
+from core.surface.sdk import Empty, TaskRef
 from core.surface.sdk.advanced import TaskId
 from dev.testing import (
     LogicalTestFixture,
@@ -23,6 +23,7 @@ from agents_workflow.packaging_cli import (
     CompileCliInput,
     CompileCliOutput,
     ReleaseCliInput,
+    TargetListOutput,
     TargetMutateInput,
 )
 from agents_workflow.releaser import ReleaseReport
@@ -186,11 +187,15 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
 
             assert_outcome_ok(self, cli.call(rem_ref, TargetMutateInput(targets=("claude",))))
             self.assertFalse(cl_skill.exists())
+            self.assertFalse((self.sandbox.project_dir / ".claude").exists())
             rem_cl = cl_entry.read_text(encoding="utf-8")
             self.assertNotIn("YSCB_AGENTS BEGIN", rem_cl)
             self.assertIn("## Local Hand Notes", rem_cl)
 
-            assert_outcome_ok(self, cli.call(set_ref, TargetMutateInput(targets=("antigravity", "opencode", "codex"))))
+            r_multi = assert_outcome_ok(
+                self, cli.call(set_ref, TargetMutateInput(targets=("antigravity", "opencode", "codex")))
+            )
+            self.assertEqual(r_multi.warnings, ())
             agents_md = (self.sandbox.project_dir / "AGENTS.md").read_text(encoding="utf-8")
             self.assertIn(r"/yscb-demo-skill \| @yscb-demo-skill \| $yscb-demo-skill", agents_md)
             shared_skill = (self.sandbox.project_dir / ".agents" / "skills" / "yscb-demo-skill" / "SKILL.md").read_text(encoding="utf-8")
@@ -267,4 +272,173 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
             self.assertTrue(
                 any(f.rule_id == "AW_UNKNOWN_TASK" and f.severity == "FAIL" for f in v_out.findings),
                 f"Expected FAIL AW_UNKNOWN_TASK, got {v_out.findings}",
+            )
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_entry_inject_self_heal_and_pruned_skill_exclusion(self) -> None:
+        cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"
+        live_dir = cfg_aw / "skills" / "live-only"
+        pruned_dir = cfg_aw / "skills" / "pruned-only"
+        live_dir.mkdir(parents=True, exist_ok=True)
+        pruned_dir.mkdir(parents=True, exist_ok=True)
+        (live_dir / "SKILL.md").write_text(
+            "---\nname: live-only\ndescription: Active skill.\n---\n# Live\n",
+            encoding="utf-8",
+        )
+        (pruned_dir / "SKILL.md").write_text(
+            "@{if.begin}(target=\"claude\")\n"
+            "---\nname: pruned-only\ndescription: Claude only.\n---\n# Pruned\n"
+            "@{if.end}()\n",
+            encoding="utf-8",
+        )
+        (cfg_aw / "contribute.json").write_text(
+            json.dumps(
+                {
+                    "skills": {
+                        "live-only": {"source": "config://agents-workflow/skills/live-only"},
+                        "pruned-only": {"source": "config://agents-workflow/skills/pruned-only"},
+                    }
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        self.set_module_config("agents-workflow", {"release_targets": ["antigravity"]}, local=False)
+        release_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
+
+        with self.client() as cli:
+            r1 = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput()))
+            self.assertTrue(r1.ok, f"Release errors: {r1.errors}")
+            self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "live-only" / "SKILL.md").is_file())
+            self.assertFalse((self.sandbox.project_dir / ".agents" / "skills" / "pruned-only").exists())
+            gi_txt = (self.sandbox.project_dir / ".gitignore").read_text(encoding="utf-8")
+            self.assertIn("/.agents/skills/live-only/", gi_txt)
+            self.assertNotIn("pruned-only", gi_txt)
+
+            r2 = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=False)))
+            self.assertIn("project://AGENTS.md", r2.unchanged)
+
+            agents_path = self.sandbox.project_dir / "AGENTS.md"
+            orig_txt = agents_path.read_text(encoding="utf-8")
+            tampered = orig_txt.replace("<!-- === YSCB_AGENTS BEGIN === -->\n", "<!-- === YSCB_AGENTS BEGIN === -->\nTAMPERED\n", 1)
+            agents_path.write_text(tampered + "\n## Hand Note\nKeep me.\n", encoding="utf-8")
+
+            r3 = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=False)))
+            self.assertIn("project://AGENTS.md", r3.written)
+            self.assertNotIn("project://AGENTS.md", r3.unchanged)
+            healed = agents_path.read_text(encoding="utf-8")
+            self.assertNotIn("TAMPERED", healed)
+            self.assertIn("## Hand Note\nKeep me.", healed)
+
+            agents_path.write_text("## Hand Note\nKeep me.\n", encoding="utf-8")
+            r4 = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=False)))
+            self.assertIn("project://AGENTS.md", r4.written)
+            restored = agents_path.read_text(encoding="utf-8")
+            self.assertIn("<!-- === YSCB_AGENTS BEGIN === -->", restored)
+            self.assertIn("<!-- === YSCB_AGENTS END === -->", restored)
+            self.assertIn("## Hand Note\nKeep me.", restored)
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_target_project_isolation_and_target_list_orphans(self) -> None:
+        self.set_module_config("agents-workflow", {"release_targets": ["antigravity"]}, local=False)
+        self.set_module_config("agents-workflow", {"release_targets": ["antigravity", "claude"]}, local=True)
+        add_ref = TaskRef(TaskId("agents-workflow.target_add"), TargetMutateInput, ReleaseReport)
+        list_ref = TaskRef(TaskId("agents-workflow.target_list"), Empty, TargetListOutput)
+
+        with self.client() as cli:
+            r_add = assert_outcome_ok(self, cli.call(add_ref, TargetMutateInput(targets=("opencode",), project=True)))
+            self.assertTrue(r_add.ok, f"Release errors: {r_add.errors}")
+            proj_cfg_path = self.sandbox.yscb_root / "config" / "agents-workflow" / "config.project.json"
+            proj_cfg = json.loads(proj_cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(proj_cfg.get("release_targets"), ["antigravity", "opencode"])
+
+        self.set_module_config("agents-workflow", {"release_targets": ["antigravity", "ghost_host"]}, local=True)
+        with self.client() as cli:
+            tl = assert_outcome_ok(self, cli.call(list_ref, Empty()))
+            self.assertIn("ghost_host", tl.orphan_targets)
+            self.assertTrue(bool(tl.target_descriptions.get("antigravity")))
+            rendered = tl.render_text()
+            self.assertIn("[ORPHAN]", rendered)
+            self.assertIn("ghost_host", rendered)
+            self.assertIn(tl.target_descriptions["antigravity"], rendered)
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_dev_validator_catches_invalid_macro_task_and_workflow_cycles(self) -> None:
+        mod_dir = self.create_mock_source_module("bad_wf_mod")
+        sk_dir = mod_dir / "assets" / "skills" / "donor-inc"
+        (sk_dir / "references").mkdir(parents=True, exist_ok=True)
+        (mod_dir / "assets" / "frag.md").write_text("Included fragment text.\n", encoding="utf-8")
+        (sk_dir / "SKILL.md").write_text(
+            "---\nname: donor-inc\ndescription: Donor include test.\n---\nSee [ref](./references/ref.md).\n",
+            encoding="utf-8",
+        )
+        (sk_dir / "references" / "ref.md").write_text(
+            "# Ref\n@{include}(\"module://bad_wf_mod/assets/frag.md\")\n",
+            encoding="utf-8",
+        )
+        (mod_dir / "contributes").mkdir(parents=True, exist_ok=True)
+        (mod_dir / "contributes" / "agents-workflow.json").write_text(
+            json.dumps(
+                {
+                    "skills": {"donor-inc": {"source": "module.source://bad_wf_mod/assets/skills/donor-inc"}},
+                    "macros": {
+                        "bad_macro": {
+                            "task": "bad_wf_mod.missing_macro_task",
+                            "kind": "call",
+                            "stage": "stage2",
+                        }
+                    },
+                    "actions": {
+                        "bad_wf.a": {"title": "A"},
+                        "bad_wf.b": {"title": "B"},
+                    },
+                    "composites": {
+                        "bad_wf.loop_a": {"title": "Loop A", "chain": ["bad_wf.loop_b"]},
+                        "bad_wf.loop_b": {"title": "Loop B", "chain": ["bad_wf.loop_a"]},
+                        "bad_wf.wired_cycle": {"title": "Wired", "chain": ["bad_wf.a", "bad_wf.b"]},
+                    },
+                    "wires": [
+                        {"node": "bad_wf.a", "after": ["bad_wf.b"], "scope": ["bad_wf.wired_cycle"]},
+                    ],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        val_ref = TaskRef(
+            TaskId("agents-workflow.validate_module_contributes"),
+            DevCheckValidatorInput,
+            DevCheckValidatorOutput,
+        )
+        with self.client() as cli:
+            v_out = assert_outcome_ok(
+                self,
+                cli.call(
+                    val_ref,
+                    DevCheckValidatorInput(
+                        module_id="bad_wf_mod",
+                        source_root_uri="module.source://bad_wf_mod",
+                        contributes_targets=("agents-workflow",),
+                    ),
+                ),
+            )
+            self.assertTrue(
+                any(
+                    f.rule_id == "AW_UNKNOWN_TASK" and f.severity == "FAIL" and "bad_macro" in f.message
+                    for f in v_out.findings
+                ),
+                f"Expected AW_UNKNOWN_TASK for bad_macro, got {v_out.findings}",
+            )
+            wf_fails = [f for f in v_out.findings if f.rule_id == "AW_WORKFLOW_INVALID" and f.severity == "FAIL"]
+            self.assertTrue(
+                any("bad_wf.loop_a" in f.message and "cycle" in f.message.lower() for f in wf_fails),
+                f"Expected composite nesting cycle finding, got {wf_fails}",
+            )
+            self.assertTrue(
+                any("bad_wf.wired_cycle" in f.message and "cycle" in f.message.lower() for f in wf_fails),
+                f"Expected wire DAG cycle finding, got {wf_fails}",
+            )
+            self.assertFalse(
+                any("frag.md" in f.message for f in v_out.findings),
+                f"Expected donor @{{include}} inside references/ to remap cleanly, got {v_out.findings}",
             )

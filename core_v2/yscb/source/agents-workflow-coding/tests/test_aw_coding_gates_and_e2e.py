@@ -76,6 +76,9 @@ class _PlanCheckOut:
     frontier_step: Optional[str]
     issues: tuple[PlanGateIssue, ...]
     message: str
+    frontier_outputs: tuple[str, ...] = ()
+    frontier_guides: tuple[str, ...] = ()
+    frontier_skills: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +173,26 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertTrue(c_res.completed, f"Expected code.research completed, got {c_res}")
             self.assertEqual(len(c_res.passed_steps), 7)
 
+            # 1b) Parameterless code.research (without @topic) advances cleanly through all 7 steps
+            res_noparam = assert_outcome_ok(self, cli.call(_NEW_REF, _PlanNewIn(slug="bare_res", steps=("code.research",))))
+            rn_dir = self.sandbox.project_dir / "plans" / res_noparam.plan_rel
+            (rn_dir / "R01_topic.md").write_text(
+                "# 深度技術與方案調研報告 (Research Report)\n\n"
+                "> **建立日期**：2026-12-21  \n> **狀態帳本**：[changelog.md](./changelog.md)  \n\n"
+                "## 1. 命題拆解與評估判準 (Problem Framing & Criteria)\n\nEvaluate bare research.\n\n"
+                "## 2. 現況基線與事實取證 (Baseline Evidence)\n\nBaseline ok.\n\n"
+                "### 2.2 內外部實際 API 與源碼基線核實\n\nAPI baseline verified.\n\n"
+                "## 3. 核心剖析與候選方案權衡 (Options Analysis & Trade-offs)\n\nOption A.\n\n"
+                "## 4. 反方壓力測試與風險邊界 (Adversarial Challenge & Risks)\n\nLow risk.\n\n"
+                "### 4.2 架構相容性與呼叫端衝擊預檢\n\nNo caller impact.\n\n"
+                "## 5. 結論收斂與出口裁決 (Conclusion & Exit Decision)\n\nShip Option A.\n\n"
+                "- [x] 確認開發者對最終調研結論與流轉出口之拍板裁決\n",
+                encoding="utf-8",
+            )
+            c_noparam = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertTrue(c_noparam.completed, f"Expected bare code.research completed, got {c_noparam}")
+            self.assertEqual(len(c_noparam.passed_steps), 7)
+
             # 2) code.full hybrid merged P01-04_auto.md + split P05_task.md + conflict & BACKPROP + P06/P07
             full_plan = assert_outcome_ok(self, cli.call(_NEW_REF, _PlanNewIn(slug="feat_x", steps=("code.full",))))
             pdir = self.sandbox.project_dir / "plans" / full_plan.plan_rel
@@ -185,13 +208,19 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
                 "| `src/x.py` | New | Implementation |\n\n"
                 "## 3. 介面與例外契約規格 (P03)\n\n`def run(x: str) -> bool: ...`\n\n"
                 "## 4. 實作步驟與雙層文檔衝擊規劃 (P04)\n\n"
-                "- [x] 確認需求與排除邊界對齊，雙層文檔衝擊已盤點完成\n"
+                "- [ ] 確認需求與排除邊界對齊，雙層文檔衝擊已盤點完成\n"
             )
             (pdir / "P01-04_auto.md").write_text(auto_14, encoding="utf-8")
 
-            # Greedy advance passes P01..P04 and pauses NOT_STARTED at code.P05
+            # P04 stops at IN_PROGRESS when checklist is unchecked, then advances to P05 once checked
+            c_p4_wait = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_p4_wait.passed_steps, ("code.P01", "code.P02", "code.P03"))
+            self.assertEqual(c_p4_wait.verdict, "IN_PROGRESS")
+            self.assertEqual(c_p4_wait.frontier_step, "code.P04")
+            (pdir / "P01-04_auto.md").write_text(auto_14.replace("- [ ]", "- [x]"), encoding="utf-8")
+
             c_14 = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
-            self.assertEqual(c_14.passed_steps, ("code.P01", "code.P02", "code.P03", "code.P04"))
+            self.assertEqual(c_14.passed_steps, ("code.P04",))
             self.assertEqual(c_14.verdict, "NOT_STARTED")
             self.assertEqual(c_14.frontier_step, "code.P05")
 
@@ -250,7 +279,19 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertEqual(c_ux.verdict, "FAIL")
             self.assertTrue(any(i.category == "UX_VERDICT" for i in c_ux.issues))
 
-            p06.write_text(p06_base.format(extra_id=", EC-01", ux_line="- [x] **UX-01**：[測試通過] 實機確認無誤"), encoding="utf-8")
+            # P06: §2 Pending row -> FAIL; Passed row mentioning "Verified FAIL exit code 1" -> NOT false-FAIL!
+            p06_pending = p06_base.replace("| Passed | 1/1 passed |", "| Pending | Waiting |").format(
+                extra_id=", EC-01", ux_line="- [x] **UX-01**：[測試通過] ok"
+            )
+            p06.write_text(p06_pending, encoding="utf-8")
+            c_p6_pend = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_p6_pend.verdict, "FAIL")
+            self.assertTrue(any(i.category == "TEST_EXECUTION" for i in c_p6_pend.issues))
+
+            p06_pass_failword = p06_base.replace(
+                "| Passed | 1/1 passed |", "| Passed | Verified FAIL exit code 1 |"
+            ).format(extra_id=", EC-01", ux_line="- [x] **UX-01**：[測試通過] 實機確認無誤")
+            p06.write_text(p06_pass_failword, encoding="utf-8")
             c_p6_ok = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
             self.assertEqual(c_p6_ok.passed_steps, ("code.P06",))
 

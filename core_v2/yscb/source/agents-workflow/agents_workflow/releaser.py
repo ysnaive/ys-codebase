@@ -86,6 +86,20 @@ def _inject_managed_block(existing: Optional[str], block_body: str, marker: str)
     return f"{managed}\n\n{base}\n" if base else f"{managed}\n"
 
 
+def _is_managed_block_intact(existing: str, expected_body: str, marker: str) -> bool:
+    """Verify both begin/end markers exist in order and the managed body matches expected_body."""
+    b_tag = _marker_begin(marker)
+    e_tag = _marker_end(marker)
+    b_idx = existing.find(b_tag)
+    if b_idx < 0:
+        return False
+    e_idx = existing.find(e_tag, b_idx + len(b_tag))
+    if e_idx < 0:
+        return False
+    expected_managed = f"{b_tag}\n{expected_body.strip(chr(10))}\n{e_tag}"
+    return existing[b_idx : e_idx + len(e_tag)] == expected_managed
+
+
 def _soft_unmerge_managed_block(existing: str, marker: str) -> Optional[str]:
     """Strip managed block; return remaining trimmed text or None if nothing handwritten remains."""
     b_tag = _marker_begin(marker)
@@ -135,6 +149,16 @@ def _sync_dynamic_spaces(
         ro_entries.append(f"project://{clean_rel}")
         ro_includes.append(f"project://{clean_rel}/**")
         gi_includes.append(f"/{clean_rel}/")
+    for art in bundle.artifacts:
+        if art.kind != "entry_copy":
+            continue
+        uri_str = str(art.output_uri)
+        ro_entries.append(uri_str)
+        ro_includes.append(uri_str)
+        if art.output_uri.scheme == "project":
+            clean_rel = art.output_uri.rel_path.strip("/")
+            if clean_rel:
+                gi_includes.append(f"/{clean_rel}")
 
     ro_spec = SpaceSpec(
         space_id=SpaceId("agents-workflow", "readonly"),
@@ -158,8 +182,13 @@ def _sync_dynamic_spaces(
 
 def _prune_empty_parent_dirs(ctx: TaskContext, removed_uri: SemanticUri) -> None:
     cur = removed_uri.parent
-    for _ in range(4):
-        if not cur.rel_path or cur.rel_path in (".agents", ".claude", ".opencode", "published"):
+    for _ in range(8):
+        clean_rel = cur.rel_path.strip("/")
+        if (
+            not clean_rel
+            or cur.name == "published"
+            or clean_rel in ("published", "agents-workflow", "agents-workflow/published")
+        ):
             break
         if not ctx.vfs.exists(cur):
             break
@@ -238,7 +267,16 @@ def materialize_workspace_bundle(
         prev_sha = str(prev_entry.get("sha256", "")) if prev_entry is not None else ""
         exists_now = ctx.vfs.exists(art.output_uri)
 
-        if not force and exists_now and prev_sha == digest:
+        is_unchanged = (not force) and exists_now and (prev_sha == digest)
+        if is_unchanged and art.kind == "entry_inject":
+            eff_marker = art.marker or "YSCB_AGENTS"
+            is_unchanged = _is_managed_block_intact(
+                ctx.vfs.read_text(art.output_uri),
+                art.content_bytes.decode("utf-8"),
+                eff_marker,
+            )
+
+        if is_unchanged:
             unchanged.append(uri_str)
         else:
             if not dry_run:
@@ -246,8 +284,6 @@ def materialize_workspace_bundle(
                     cur_txt = ctx.vfs.read_text(art.output_uri) if exists_now else None
                     merged = _inject_managed_block(cur_txt, art.content_bytes.decode("utf-8"), art.marker or "YSCB_AGENTS")
                     ctx.vfs.write_text(art.output_uri, merged)
-                elif art.kind == "entry_copy":
-                    ctx.vfs.write_text(art.output_uri, art.content_bytes.decode("utf-8"))
                 elif art.kind in ("skill_script", "skill_asset"):
                     ctx.vfs.write_bytes_through_readonly(
                         art.output_uri, art.content_bytes, executable=(True if art.executable else None)

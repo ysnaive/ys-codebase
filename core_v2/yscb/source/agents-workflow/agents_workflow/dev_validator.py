@@ -13,8 +13,10 @@ from typing import Final, Optional
 
 from core.surface.sdk import SemanticUri, TaskContext, TaskRef, YscbError
 from core.surface.sdk.advanced import JsonValue, TaskId
+from yscb.agents_workflow.sdk import ActionNodeSpec, CompositeNodeSpec, WireSpec
 
 from .compiler import DonorCompileOverlay, compile_workspace_bundle
+from .workflow_dag import flatten_workflow_node, split_node_ref, validate_workflow_registries
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +100,125 @@ def _collect_known_task_ids(ctx: TaskContext, target_mod: str, source_root_uri: 
     return known
 
 
+def _validate_donor_workflow_contributes(
+    ctx: TaskContext,
+    module_id: str,
+    raw_obj: Mapping[str, JsonValue],
+    findings: list[DevCheckFinding],
+) -> None:
+    raw_actions = raw_obj.get("actions")
+    raw_composites = raw_obj.get("composites")
+    raw_wires = raw_obj.get("wires")
+    if not any(isinstance(x, (Mapping, list, tuple)) and x for x in (raw_actions, raw_composites, raw_wires)):
+        return
+
+    agg = ctx.load_contributes()
+    actions: dict[str, ActionNodeSpec] = (
+        dict(agg.decode_point("actions", dict[str, ActionNodeSpec])) if agg.has_point("actions") else {}
+    )
+    composites: dict[str, CompositeNodeSpec] = (
+        dict(agg.decode_point("composites", dict[str, CompositeNodeSpec])) if agg.has_point("composites") else {}
+    )
+    ws_wires: tuple[WireSpec, ...] = (
+        tuple(agg.decode_point("wires", tuple[WireSpec, ...])) if agg.has_point("wires") else ()
+    )
+    merged_wires: list[WireSpec] = []
+    for idx, w in enumerate(ws_wires):
+        origin = agg.provenance.origin_for(f"/wires/{idx}")
+        if origin is None or origin.final_owner != module_id:
+            merged_wires.append(w)
+
+    donor_comp_ids: list[str] = []
+    donor_wires: list[WireSpec] = []
+    if isinstance(raw_actions, Mapping):
+        for act_id, act_val in raw_actions.items():
+            if not isinstance(act_val, Mapping):
+                continue
+            actions[str(act_id)] = ActionNodeSpec(title=str(act_val.get("title", "")))
+
+    if isinstance(raw_composites, Mapping):
+        for comp_id, comp_val in raw_composites.items():
+            if not isinstance(comp_val, Mapping):
+                continue
+            cid = str(comp_id)
+            donor_comp_ids.append(cid)
+            raw_chain = comp_val.get("chain")
+            chain = tuple(str(x) for x in raw_chain) if isinstance(raw_chain, (list, tuple)) else ()
+            prev_comp = composites.get(cid)
+            origin = agg.provenance.origin_for(f"/composites/{cid}")
+            if prev_comp is not None and (origin is None or origin.final_owner != module_id):
+                eff_chain = (*prev_comp.chain, *chain)
+            else:
+                eff_chain = chain
+            composites[cid] = CompositeNodeSpec(
+                title=str(comp_val.get("title", prev_comp.title if prev_comp else "")),
+                summary=str(comp_val.get("summary", prev_comp.summary if prev_comp else "")),
+                chain=eff_chain,
+            )
+
+    if isinstance(raw_wires, (list, tuple)):
+        for wv in raw_wires:
+            if not isinstance(wv, Mapping):
+                continue
+            raw_after = wv.get("after")
+            raw_before = wv.get("before")
+            raw_scope = wv.get("scope")
+            after_t = tuple(str(x) for x in raw_after) if isinstance(raw_after, (list, tuple)) else ()
+            before_t = tuple(str(x) for x in raw_before) if isinstance(raw_before, (list, tuple)) else ()
+            scope_t = (
+                tuple(str(x) for x in raw_scope)
+                if ("scope" in wv and isinstance(raw_scope, (list, tuple)))
+                else ("*",)
+            )
+            spec = WireSpec(node=str(wv.get("node", "")), after=after_t, before=before_t, scope=scope_t)
+            donor_wires.append(spec)
+            merged_wires.append(spec)
+
+    reg_errs = validate_workflow_registries(actions, composites, merged_wires)
+    if reg_errs:
+        for err in reg_errs:
+            findings.append(
+                DevCheckFinding("AW_WORKFLOW_INVALID", "CONTRACT", err, 0, "contributes/agents-workflow.json", "FAIL")
+            )
+        return
+
+    targets_to_flatten: list[str] = list(dict.fromkeys(donor_comp_ids))
+    has_global_wire = any("*" in w.scope for w in donor_wires)
+    if has_global_wire:
+        for cid in sorted(composites.keys()):
+            if cid not in targets_to_flatten:
+                targets_to_flatten.append(cid)
+    for w in donor_wires:
+        for sc in w.scope:
+            if sc != "*" and sc in composites and sc not in targets_to_flatten:
+                targets_to_flatten.append(sc)
+        for anchor in (*w.after, *w.before):
+            try:
+                a_id, _ = split_node_ref(anchor)
+            except YscbError as exc:
+                findings.append(
+                    DevCheckFinding("AW_WORKFLOW_INVALID", "CONTRACT", exc.detail.message, 0, "contributes/agents-workflow.json", "FAIL")
+                )
+                continue
+            if a_id in actions and a_id not in targets_to_flatten:
+                targets_to_flatten.append(a_id)
+
+    for target_node in targets_to_flatten:
+        try:
+            flatten_workflow_node(target_node, actions, composites, merged_wires)
+        except YscbError as exc:
+            findings.append(
+                DevCheckFinding(
+                    "AW_WORKFLOW_INVALID",
+                    "CONTRACT",
+                    f"Workflow node '{target_node}' failed validation: {exc.detail.message}",
+                    0,
+                    "contributes/agents-workflow.json",
+                    "FAIL",
+                )
+            )
+
+
 def validate_module_aw_contributes(
     ctx: TaskContext,
     req: DevCheckValidatorInput,
@@ -147,6 +268,19 @@ def validate_module_aw_contributes(
                         findings.append(
                             DevCheckFinding("AW_UNKNOWN_TASK", "CONTRACT", f"Action '{act_id}' gate task '{tid}' is not registered.", 0, "contributes/agents-workflow.json", "FAIL")
                         )
+
+    raw_macros = raw_obj.get("macros")
+    if isinstance(raw_macros, Mapping):
+        for m_name, m_val in raw_macros.items():
+            if not isinstance(m_val, Mapping):
+                continue
+            tid = m_val.get("task")
+            if type(tid) is str and tid and known_tasks and tid not in known_tasks:
+                findings.append(
+                    DevCheckFinding("AW_UNKNOWN_TASK", "CONTRACT", f"Macro '{m_name}' task '{tid}' is not registered.", 0, "contributes/agents-workflow.json", "FAIL")
+                )
+
+    _validate_donor_workflow_contributes(ctx, req.module_id, raw_obj, findings)
 
     overlay = DonorCompileOverlay(module_id=req.module_id, source_root_uri=req.source_root_uri, raw_contributes=raw_obj)
     bundle = compile_workspace_bundle(ctx, donor_overlay=overlay)

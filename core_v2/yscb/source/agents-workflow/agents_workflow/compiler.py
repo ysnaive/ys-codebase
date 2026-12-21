@@ -8,7 +8,7 @@ import json
 from typing import Final, Literal, Optional
 
 from core.surface.sdk import SemanticUri, TaskContext, TaskRef, YscbError
-from core.surface.sdk.advanced import JsonValue
+from core.surface.sdk.advanced import JsonValue, TaskId
 from yscb.agents_workflow.sdk import (
     AssetSpec,
     AwConfig,
@@ -19,6 +19,8 @@ from yscb.agents_workflow.sdk import (
     MacroDiagnostic,
     MacroEvalRequest,
     MacroEvalResult,
+    MacroLiteral,
+    MacroParamSpec,
     MacroSpec,
     SkillSpec,
     TargetSpec,
@@ -188,6 +190,7 @@ class _DocCompileInput:
     source_uri: SemanticUri
     output_uri: Optional[SemanticUri]
     active_targets: tuple[str, ...]
+    shared_target_output: bool = False
 
 
 def _dispatch_macro_batch(
@@ -237,6 +240,7 @@ def _run_stage_batch(
     stage: Literal["stage1", "stage2"],
     known_standards: frozenset[str] = frozenset(),
     known_templates: frozenset[str] = frozenset(),
+    diverged_outputs: Optional[dict[str, tuple[str, ...]]] = None,
 ) -> tuple[dict[str, str], list[MacroDiagnostic]]:
     cur_texts: dict[str, str] = {d.doc_id: d.text for d in docs}
     doc_meta: dict[str, _DocCompileInput] = {d.doc_id: d for d in docs}
@@ -307,10 +311,30 @@ def _run_stage_batch(
                 diags.append(rd)
             is_opaque_span = spec.kind == "span" and not spec.parse_inner
             for did, inv, item in entries:
+                meta = doc_meta[did]
                 if item.call_id in res.per_target_values:
-                    rep_str = _merge_target_values(item.active_targets, res.per_target_values[item.call_id], item.enclosing_region)
+                    pt_vals = res.per_target_values[item.call_id]
+                    if (
+                        diverged_outputs is not None
+                        and meta.shared_target_output
+                        and meta.output_uri is not None
+                        and len(item.active_targets) > 1
+                    ):
+                        distinct_vals = {pt_vals.get(tid, "") for tid in item.active_targets}
+                        if len(distinct_vals) > 1:
+                            diverged_outputs[str(meta.output_uri)] = item.active_targets
+                    rep_str = _merge_target_values(item.active_targets, pt_vals, item.enclosing_region)
                     resolved_by_doc.setdefault(did, []).append((inv, rep_str))
                 elif item.call_id in res.values:
+                    if (
+                        diverged_outputs is not None
+                        and mname == "if"
+                        and meta.shared_target_output
+                        and meta.output_uri is not None
+                        and len(item.active_targets) > 1
+                        and any(type(br.kwargs.get("target")) is str and br.kwargs["target"] for br in item.branches)
+                    ):
+                        diverged_outputs[str(meta.output_uri)] = item.active_targets
                     rep_val = res.values[item.call_id]
                     if is_opaque_span and "@{" in rep_val:
                         sentinel = f"\x00AW_LITERAL_{literal_seq}\x00"
@@ -455,6 +479,86 @@ def _merge_donor_overlay(state: _LoadedPackagingState, overlay: DonorCompileOver
                 )
             )
             owners.append(overlay.module_id)
+
+    raw_macros = raw.get("macros")
+    if isinstance(raw_macros, Mapping):
+        for mk, mv in raw_macros.items():
+            if not isinstance(mv, Mapping) or type(mv.get("task")) is not str or not str(mv["task"]).strip():
+                continue
+            try:
+                task_id = TaskId(str(mv["task"]))
+            except ValueError:
+                continue
+            kind_lit: Literal["call", "span"] = "span" if str(mv.get("kind", "call")) == "span" else "call"
+            stage_lit: Literal["stage1", "stage2"] = "stage1" if str(mv.get("stage", "stage2")) == "stage1" else "stage2"
+            params_list: list[MacroParamSpec] = []
+            raw_params = mv.get("params")
+            if isinstance(raw_params, (list, tuple)):
+                for pv in raw_params:
+                    if not isinstance(pv, Mapping) or type(pv.get("name")) is not str:
+                        continue
+                    pt_s = str(pv.get("type", "str"))
+                    pt_lit: Literal["str", "int", "bool", "scalar"] = (
+                        "int" if pt_s == "int" else ("bool" if pt_s == "bool" else ("scalar" if pt_s == "scalar" else "str"))
+                    )
+                    raw_def = pv.get("default")
+                    def_val: Optional[MacroLiteral] = raw_def if isinstance(raw_def, (str, int, bool)) else None
+                    params_list.append(
+                        MacroParamSpec(
+                            name=str(pv["name"]),
+                            type=pt_lit,
+                            required=bool(pv.get("required", True)),
+                            default=def_val,
+                        )
+                    )
+            macros[str(mk)] = MacroSpec(
+                task=task_id,
+                kind=kind_lit,
+                stage=stage_lit,
+                parse_inner=bool(mv.get("parse_inner", True)),
+                params=tuple(params_list),
+                allow_kwargs=bool(mv.get("allow_kwargs", False)),
+                description=str(mv.get("description", "")),
+            )
+
+    raw_targets = raw.get("targets")
+    if isinstance(raw_targets, Mapping):
+        for tk, tv in raw_targets.items():
+            if not isinstance(tv, Mapping):
+                continue
+            prev_t = targets.get(str(tk))
+            desc = str(tv["description"]) if "description" in tv else (prev_t.description if prev_t else "")
+            dialect = str(tv["dialect"]) if "dialect" in tv else (prev_t.dialect if prev_t else "")
+            if "skills_dir" in tv:
+                sdir = _remap_uri(tv["skills_dir"]) if tv["skills_dir"] is not None else None
+            else:
+                sdir = prev_t.skills_dir if prev_t else None
+            if "entries" in tv and isinstance(tv["entries"], (list, tuple)):
+                ep_list: list[EntryProjectionSpec] = []
+                for ev in tv["entries"]:
+                    if not isinstance(ev, Mapping) or ev.get("target") is None:
+                        continue
+                    ep_mode: Literal["inject", "copy"] = "copy" if str(ev.get("mode", "inject")) == "copy" else "inject"
+                    ep_src_raw = str(ev.get("source", "standard://AgentsStandards.md"))
+                    if ep_src_raw.startswith("module://"):
+                        ep_src_raw = str(_remap_uri(ep_src_raw))
+                    ep_list.append(
+                        EntryProjectionSpec(
+                            target=_remap_uri(ev["target"]),
+                            source=ep_src_raw,
+                            mode=ep_mode,
+                            marker=str(ev.get("marker", "YSCB_AGENTS")),
+                        )
+                    )
+                entries_t = tuple(ep_list)
+            else:
+                entries_t = prev_t.entries if prev_t else ()
+            targets[str(tk)] = TargetSpec(
+                description=desc,
+                dialect=dialect,
+                skills_dir=sdir,
+                entries=entries_t,
+            )
 
     return _LoadedPackagingState(
         skills=skills,
@@ -670,13 +774,6 @@ def compile_workspace_bundle(
     known_stds = frozenset(std_names.values())
     known_tmpls = frozenset(tmpl_names.values())
 
-    managed_skill_dir_rels: list[str] = []
-    for sdir_uri, _tids in skill_dir_groups:
-        if sdir_uri.scheme == "project":
-            base_r = sdir_uri.rel_path.strip("/")
-            for sid in sorted(eff_names.keys()):
-                managed_skill_dir_rels.append(f"{base_r}/{eff_names[sid]}")
-
     return _compile_all_tiers(
         ctx=ctx,
         aw_cfg=aw_cfg,
@@ -691,7 +788,6 @@ def compile_workspace_bundle(
         known_tmpls=known_tmpls,
         def_keys=def_keys,
         dialect_keys=dialect_keys,
-        managed_skill_dir_rels=tuple(sorted(set(managed_skill_dir_rels))),
         initial_diags=diags,
         donor_uri_remap=(
             (donor_overlay.module_id, SemanticUri.parse(donor_overlay.source_root_uri))
@@ -716,7 +812,6 @@ def _compile_all_tiers(
     known_tmpls: frozenset[str],
     def_keys: frozenset[str],
     dialect_keys: Mapping[str, frozenset[str]],
-    managed_skill_dir_rels: tuple[str, ...],
     initial_diags: list[MacroDiagnostic],
     donor_uri_remap: Optional[tuple[str, SemanticUri]] = None,
 ) -> CompiledWorkspaceBundle:
@@ -747,7 +842,7 @@ def _compile_all_tiers(
             continue
         src_u = sspec.source.join("SKILL.md")
         raw_txt = ctx.vfs.read_text(src_u)
-        if not has_frontmatter_delimiters(raw_txt):
+        if not raw_txt.lstrip().startswith("@{") and not has_frontmatter_delimiters(raw_txt):
             diags.append(
                 MacroDiagnostic(call_id=f"fm:{sid}", message=f"Skill '{sid}' SKILL.md is missing '---' frontmatter delimiters.")
             )
@@ -756,7 +851,9 @@ def _compile_all_tiers(
         for g_idx, (sdir_u, g_tids) in enumerate(groups_to_run):
             did = f"skill:{sid}@{g_idx}"
             out_u = sdir_u.join(eff_names[sid]).join("SKILL.md")
-            skill_s1_docs.append(_DocCompileInput(did, raw_txt, src_u, out_u, g_tids))
+            skill_s1_docs.append(
+                _DocCompileInput(did, raw_txt, src_u, out_u, g_tids, shared_target_output=(len(g_tids) > 1))
+            )
             skill_doc_info[did] = (sid, out_u, g_tids)
 
     skill_after_s1, d_s1 = _run_stage_batch(s1_mctx, skill_s1_docs, state.macros, stage="stage1")
@@ -765,7 +862,9 @@ def _compile_all_tiers(
     live_skills: frozenset[str] = frozenset(eff_names.keys())
     skill_after_s2: dict[str, str] = {}
     last_s2_diags: list[MacroDiagnostic] = []
+    skill_divergences: dict[str, tuple[str, ...]] = {}
     for _pass in range(_MAX_LIVENESS_PASSES):
+        skill_divergences = {}
         s2_mctx = BuiltinMacroContext(
             ctx=ctx,
             aw_config=aw_cfg,
@@ -784,11 +883,24 @@ def _compile_all_tiers(
             donor_uri_remap=donor_uri_remap,
         )
         s2_inputs = [
-            _DocCompileInput(d.doc_id, skill_after_s1[d.doc_id], d.source_uri, d.output_uri, d.active_targets)
+            _DocCompileInput(
+                d.doc_id,
+                skill_after_s1[d.doc_id],
+                d.source_uri,
+                d.output_uri,
+                d.active_targets,
+                shared_target_output=d.shared_target_output,
+            )
             for d in skill_s1_docs
         ]
         skill_after_s2, last_s2_diags = _run_stage_batch(
-            s2_mctx, s2_inputs, state.macros, stage="stage2", known_standards=known_stds, known_templates=known_tmpls
+            s2_mctx,
+            s2_inputs,
+            state.macros,
+            stage="stage2",
+            known_standards=known_stds,
+            known_templates=known_tmpls,
+            diverged_outputs=skill_divergences,
         )
         next_live = frozenset(
             skill_doc_info[did][0]
@@ -815,6 +927,7 @@ def _compile_all_tiers(
         installed_cache=s1_mctx.installed_cache,
         config_cache=s1_mctx.config_cache,
         phys_cache=s1_mctx.phys_cache,
+        donor_uri_remap=donor_uri_remap,
     )
 
     compiled_skill_md_by_key: dict[tuple[str, str], str] = {}
@@ -851,6 +964,7 @@ def _compile_all_tiers(
         if skill_dir_groups:
             artifacts.append(CompiledFileArtifact(out_u, 2, "skill_md", rewritten.encode("utf-8")))
 
+    other_divergences: dict[str, tuple[str, ...]] = {}
     _compile_skill_companions_and_other_tiers(
         ctx=ctx,
         aw_cfg=aw_cfg,
@@ -868,14 +982,44 @@ def _compile_all_tiers(
         compiled_skill_md_by_key=compiled_skill_md_by_key,
         artifacts=artifacts,
         diags=diags,
+        diverged_outputs=other_divergences,
     )
+
+    _ = (skill_divergences, other_divergences)
+
+    seen_art_bytes: dict[str, bytes] = {}
+    for art in artifacts:
+        u_str = str(art.output_uri)
+        prev_b = seen_art_bytes.get(u_str)
+        if prev_b is not None and prev_b != art.content_bytes:
+            diags.append(
+                MacroDiagnostic(
+                    call_id=f"shared_path_collision:{u_str}",
+                    message=f"Multiple compiled artifacts collided on '{u_str}' with non-identical content.",
+                    severity="WARN",
+                )
+            )
+        else:
+            seen_art_bytes[u_str] = art.content_bytes
+
+    managed_skill_dir_rels: list[str] = []
+    for sdir_uri, _tids in skill_dir_groups:
+        if sdir_uri.scheme == "project":
+            base_r = sdir_uri.rel_path.strip("/")
+            for sid in sorted(live_skills):
+                if sid not in eff_names:
+                    continue
+                skill_root = sdir_uri.join(eff_names[sid])
+                if (sid, str(skill_root)) not in compiled_skill_md_by_key:
+                    continue
+                managed_skill_dir_rels.append(f"{base_r}/{eff_names[sid]}")
 
     return CompiledWorkspaceBundle(
         artifacts=tuple(sorted(artifacts, key=lambda a: (a.tier, str(a.output_uri)))),
         active_targets=active_targets,
         live_skills=live_skills,
         eff_skill_names=eff_names,
-        managed_skill_dir_rels=managed_skill_dir_rels,
+        managed_skill_dir_rels=tuple(sorted(set(managed_skill_dir_rels))),
         diagnostics=tuple(diags),
         skill_descriptions=skill_descriptions,
     )
@@ -899,6 +1043,7 @@ def _compile_skill_companions_and_other_tiers(
     compiled_skill_md_by_key: Mapping[tuple[str, str], str],
     artifacts: list[CompiledFileArtifact],
     diags: list[MacroDiagnostic],
+    diverged_outputs: Optional[dict[str, tuple[str, ...]]] = None,
 ) -> None:
     text_docs: list[_DocCompileInput] = []
     text_meta: dict[str, tuple[Literal[1, 2, 3], Literal["entry_inject", "entry_copy", "skill_ref", "standard", "template"], SemanticUri, str, Optional[tuple[str, str, str]]]] = {}
@@ -928,7 +1073,9 @@ def _compile_skill_companions_and_other_tiers(
                     continue
                 did = f"ref:{sid}:{rk}@{g_idx}"
                 out_u = skill_root.join("references").join(rk)
-                text_docs.append(_DocCompileInput(did, ctx.vfs.read_text(ru), ru, out_u, g_tids))
+                text_docs.append(
+                    _DocCompileInput(did, ctx.vfs.read_text(ru), ru, out_u, g_tids, shared_target_output=(len(g_tids) > 1))
+                )
                 text_meta[did] = (2, "skill_ref", out_u, "", (sid, str(skill_root), rk))
             for sk, su in sorted(merged_scripts.items()):
                 if not ctx.vfs.exists(su):
@@ -981,14 +1128,32 @@ def _compile_skill_companions_and_other_tiers(
                 continue
             did = f"entry:{e_idx}:{ep.target}"
             kind_val: Literal["entry_inject", "entry_copy"] = "entry_inject" if ep.mode == "inject" else "entry_copy"
-            text_docs.append(_DocCompileInput(did, ctx.vfs.read_text(src_u), src_u, ep.target, e_tids))
+            text_docs.append(
+                _DocCompileInput(did, ctx.vfs.read_text(src_u), src_u, ep.target, e_tids, shared_target_output=(len(e_tids) > 1))
+            )
             text_meta[did] = (1, kind_val, ep.target, ep.marker, None)
 
     after_s1, d1 = _run_stage_batch(final_mctx, text_docs, state.macros, stage="stage1")
     diags.extend(d1)
-    s2_docs = [_DocCompileInput(d.doc_id, after_s1[d.doc_id], d.source_uri, d.output_uri, d.active_targets) for d in text_docs]
+    s2_docs = [
+        _DocCompileInput(
+            d.doc_id,
+            after_s1[d.doc_id],
+            d.source_uri,
+            d.output_uri,
+            d.active_targets,
+            shared_target_output=d.shared_target_output,
+        )
+        for d in text_docs
+    ]
     after_s2, d2 = _run_stage_batch(
-        final_mctx, s2_docs, state.macros, stage="stage2", known_standards=known_stds, known_templates=known_tmpls
+        final_mctx,
+        s2_docs,
+        state.macros,
+        stage="stage2",
+        known_standards=known_stds,
+        known_templates=known_tmpls,
+        diverged_outputs=diverged_outputs,
     )
     diags.extend(d2)
 

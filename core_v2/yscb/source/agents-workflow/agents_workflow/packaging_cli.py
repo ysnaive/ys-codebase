@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from typing import Annotated, Final, Optional
 
@@ -19,7 +19,7 @@ from core.surface.sdk import (
     YscbError,
 )
 from core.surface.sdk.advanced import JsonValue, TaskId
-from yscb.agents_workflow.sdk import AwConfig
+from yscb.agents_workflow.sdk import AwConfig, TargetSpec
 
 from .builtins_macros import BuiltinMacroContext, _CoreSystemViewWire
 from .compiler import (
@@ -31,6 +31,7 @@ from .markdown_verifier import _display_uri_rel_to_project
 from .releaser import ReleaseReport, materialize_workspace_bundle
 
 RELEASE_LOCK: Final[str] = "agents-workflow:release"
+_PROJECT_CONFIG_URI: Final[SemanticUri] = SemanticUri("config", "agents-workflow/config.project.json")
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,13 +107,19 @@ class TargetListOutput(HumanRenderable):
 
     active_targets: tuple[str, ...]
     registered_targets: tuple[str, ...]
+    orphan_targets: tuple[str, ...] = ()
+    target_descriptions: Mapping[str, str] = field(default_factory=dict)
 
     def render_text(self) -> str:
         lines = ["Active targets: " + (", ".join(self.active_targets) or "(none)"), "Registered targets:"]
         active_set = set(self.active_targets)
         for tid in self.registered_targets:
             mark = "*" if tid in active_set else " "
-            lines.append(f"  {mark} {tid}")
+            desc = self.target_descriptions.get(tid, "")
+            suffix = f" — {desc}" if desc else ""
+            lines.append(f"  {mark} {tid}{suffix}")
+        for tid in self.orphan_targets:
+            lines.append(f"  * {tid} [ORPHAN]")
         return "\n".join(lines)
 
 
@@ -183,13 +190,47 @@ def run_release_cli(ctx: TaskContext, req: ReleaseCliInput) -> ReleaseReport:
     return materialize_workspace_bundle(ctx, force=req.force, dry_run=req.dry_run)
 
 
+def _summarize_target(spec: TargetSpec) -> str:
+    if spec.description.strip():
+        return spec.description.strip()
+    parts: list[str] = []
+    if spec.dialect:
+        parts.append(f"dialect={spec.dialect}")
+    if spec.entries:
+        parts.append("entries=" + ", ".join(str(e.target) for e in spec.entries))
+    return "; ".join(parts)
+
+
+def _load_project_release_targets(ctx: TaskContext) -> list[str]:
+    """Read release_targets strictly from shared config.project.json without local overrides."""
+    default_targets = list(AwConfig().release_targets)
+    if not ctx.vfs.exists(_PROJECT_CONFIG_URI):
+        return default_targets
+    try:
+        raw = json.loads(ctx.vfs.read_text(_PROJECT_CONFIG_URI))
+    except (ValueError, YscbError):
+        return default_targets
+    if not isinstance(raw, Mapping) or "release_targets" not in raw:
+        return default_targets
+    raw_targets = raw.get("release_targets")
+    if isinstance(raw_targets, (list, tuple)):
+        return [str(t) for t in raw_targets if type(t) is str]
+    return default_targets
+
+
 def run_target_list(ctx: TaskContext) -> TargetListOutput:
-    """List active and registered projection targets."""
+    """List active and registered projection targets with descriptions and orphan warnings."""
     aw_cfg = ctx.load_config(AwConfig)
     state = _load_packaging_state(ctx)
+    registered = tuple(sorted(state.targets.keys()))
+    registered_set = set(registered)
+    orphans = tuple(dict.fromkeys(tid for tid in aw_cfg.release_targets if tid not in registered_set))
+    descriptions = {tid: _summarize_target(state.targets[tid]) for tid in registered}
     return TargetListOutput(
         active_targets=aw_cfg.release_targets,
-        registered_targets=tuple(sorted(state.targets.keys())),
+        registered_targets=registered,
+        orphan_targets=orphans,
+        target_descriptions=descriptions,
     )
 
 
@@ -209,7 +250,7 @@ def run_target_mutate(
                     ErrorCode.CONFIG_INVALID,
                     f"Unknown release target '{tid}'. Registered: {', '.join(sorted(state.targets.keys()))}.",
                 )
-    cur = list(aw_cfg.release_targets)
+    cur = _load_project_release_targets(ctx) if req.project else list(aw_cfg.release_targets)
     if action == "add":
         for tid in req.targets:
             if tid not in cur:

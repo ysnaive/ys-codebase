@@ -19,7 +19,35 @@ _STEP_LINE_RE: Final[re.Pattern[str]] = re.compile(
 )
 _FILES_TAIL_RE: Final[re.Pattern[str]] = re.compile(r"\s*\(((?:`[^`]+`(?:\s*,\s*`[^`]+`)*))\)\s*$")
 _META_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^>\s*\*\*([^*]+)\*\*[：:]\s*(.+?)\s*$")
-_AUDIT_ROW_RE: Final[re.Pattern[str]] = re.compile(r"^\|\s*(.+?)\s*\|\s*(.+?)\s*\|\s*(.+?)\s*\|\s*(.+?)\s*\|$")
+_UNESCAPED_PIPE_RE: Final[re.Pattern[str]] = re.compile(r"(?<!\\)\|")
+
+
+def _sanitize_single_line(text: str) -> str:
+    """Collapse CR/LF into single spaces so rendered ledger lines never corrupt Markdown structure."""
+    return re.sub(r"[\r\n]+", " ", text).strip()
+
+
+def _escape_table_cell(text: str) -> str:
+    """Sanitize line breaks and escape Markdown pipe delimiters inside changelog audit table cells."""
+    return _sanitize_single_line(text).replace("|", r"\|")
+
+
+def _unescape_table_cell(text: str) -> str:
+    """Unescape escaped pipe delimiters when parsing changelog audit table cells."""
+    return text.replace(r"\|", "|").strip()
+
+
+def _parse_audit_row(stripped: str) -> Optional[tuple[str, str, str, str]]:
+    """Parse a 4-column Markdown audit table row supporting escaped '\\|' inside cell values."""
+    if not (stripped.startswith("|") and stripped.endswith("|")):
+        return None
+    parts = _UNESCAPED_PIPE_RE.split(stripped[1:-1])
+    if len(parts) != 4:
+        return None
+    c1, c2, c3, c4 = (_unescape_table_cell(p) for p in parts)
+    if not c1 or c1.startswith(":---") or c1.startswith("---") or c1 == "日期時間":
+        return None
+    return (c1, c2, c3, c4)
 
 _STATE_TO_CHAR: Final[dict[Literal["pending", "active", "passed", "skipped"], str]] = {
     "pending": " ",
@@ -128,13 +156,10 @@ def parse_changelog_ledger(text: str, *, fallback_name: str = "") -> ParsedChang
                 )
             )
         elif section == 2:
-            ma = _AUDIT_ROW_RE.match(stripped)
-            if ma is None:
+            parsed_row = _parse_audit_row(stripped)
+            if parsed_row is None:
                 continue
-            c1, c2, c3, c4 = (ma.group(1).strip(), ma.group(2).strip(), ma.group(3).strip(), ma.group(4).strip())
-            if c1.startswith(":---") or c1 == "日期時間":
-                continue
-            audit.append(AuditLogEntry(c1, c2, c3, c4))
+            audit.append(AuditLogEntry(*parsed_row))
 
     return ParsedChangelog(
         plan_name=plan_name,
@@ -145,8 +170,24 @@ def parse_changelog_ledger(text: str, *, fallback_name: str = "") -> ParsedChang
     )
 
 
-def normalize_single_frontier(steps: Sequence[LedgerStepSnapshot]) -> tuple[LedgerStepSnapshot, ...]:
-    """Enforce single active frontier invariant: first non-passed/non-skipped step is active, all subsequent reset to pending."""
+def is_consumed_on_resume_step(
+    step: LedgerStepSnapshot,
+    on_resume_actions: Optional[frozenset[str]] = None,
+) -> bool:
+    """Return True if a passed step was already consumed by on_resume (burned after reading, files=())."""
+    if step.state != "passed" or step.files:
+        return False
+    if step.action_id == "aw.handoff":
+        return True
+    return on_resume_actions is not None and step.action_id in on_resume_actions
+
+
+def normalize_single_frontier(
+    steps: Sequence[LedgerStepSnapshot],
+    *,
+    on_resume_actions: Optional[frozenset[str]] = None,
+) -> tuple[LedgerStepSnapshot, ...]:
+    """Enforce single active frontier invariant while preserving skipped and already-consumed on_resume steps."""
     out: list[LedgerStepSnapshot] = []
     frontier_set = False
     for st in steps:
@@ -159,7 +200,13 @@ def normalize_single_frontier(steps: Sequence[LedgerStepSnapshot]) -> tuple[Ledg
                     LedgerStepSnapshot(st.instance_id, st.action_id, st.param, "active", st.summary, st.files)
                 )
         else:
-            next_state: Literal["pending", "skipped"] = "skipped" if st.state == "skipped" else "pending"
+            next_state: Literal["pending", "passed", "skipped"]
+            if st.state == "skipped":
+                next_state = "skipped"
+            elif is_consumed_on_resume_step(st, on_resume_actions):
+                next_state = "passed"
+            else:
+                next_state = "pending"
             out.append(
                 LedgerStepSnapshot(st.instance_id, st.action_id, st.param, next_state, st.summary, st.files)
             )
@@ -171,15 +218,16 @@ def render_changelog_ledger(ledger: ParsedChangelog) -> str:
     lines = [
         "# 計畫狀態與變更帳本 (Plan Changelog)",
         "",
-        f"> **計畫名稱**：`{ledger.plan_name}`",
-        f"> **建立日期**：{ledger.created_at}",
+        f"> **計畫名稱**：`{_sanitize_single_line(ledger.plan_name)}`",
+        f"> **建立日期**：{_sanitize_single_line(ledger.created_at)}",
     ]
     if ledger.parent_plan:
-        lines.append(f"> **所屬主計畫**：`{ledger.parent_plan}`")
+        lines.append(f"> **所屬主計畫**：`{_sanitize_single_line(ledger.parent_plan)}`")
     lines.extend(["", "## 1. 工作流步階清單 (Workflow Steps)", ""])
     for st in ledger.steps:
         ch = _STATE_TO_CHAR[st.state]
-        tail = f" — {st.summary}" if st.summary else ""
+        clean_sum = _sanitize_single_line(st.summary)
+        tail = f" — {clean_sum}" if clean_sum else ""
         files_part = ""
         if st.files:
             joined_f = ", ".join(f"`{fn}`" for fn in st.files)
@@ -195,7 +243,10 @@ def render_changelog_ledger(ledger: ParsedChangelog) -> str:
         ]
     )
     for row in ledger.audit_log:
-        lines.append(f"| {row.timestamp} | {row.action} | {row.model} | {row.summary} |")
+        lines.append(
+            f"| {_escape_table_cell(row.timestamp)} | {_escape_table_cell(row.action)} "
+            f"| {_escape_table_cell(row.model)} | {_escape_table_cell(row.summary)} |"
+        )
     return "\n".join(lines) + "\n"
 
 

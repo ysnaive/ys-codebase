@@ -23,10 +23,15 @@ from .plan_engine import (
     run_plan_add,
     run_plan_new,
 )
+from .plan_ledger import resolve_plan_selector
 
 _TODO_ID_RE: Final[re.Pattern[str]] = re.compile(r"\*\*TODO-(\d{2,})\*\*")
+_TODO_ID_INPUT_RE: Final[re.Pattern[str]] = re.compile(r"^(?:TODO-)?(\d+)$", re.IGNORECASE)
 _TODO_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*-\s+\[([ xX])\]\s+\*\*(TODO-\d{2,})\*\*(.*)$")
 _QUEUE_ITEM_RE: Final[re.Pattern[str]] = re.compile(r"^\s*(\d+)\.\s+(.*)$")
+_RESERVED_ROADMAP_NAMES: Final[frozenset[str]] = frozenset({"todo", "todo.md", "queue", "queue.md"})
+_ROADMAP_H1_RE: Final[re.Pattern[str]] = re.compile(r"^#\s+(.+?)\s*$")
+_ROADMAP_META_RE: Final[re.Pattern[str]] = re.compile(r"^>\s*(?:\*\*)?([^:*：]+?)(?:\*\*)?[：:]\s*(.+?)\s*$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,10 +48,14 @@ class RoadmapListOutput(HumanRenderable):
 
 @dataclass(frozen=True, slots=True)
 class RoadmapPromoteInput:
-    """Input for `yscb aw roadmap promote <topic> [--slug <slug>]`."""
+    """Input for `yscb aw roadmap promote <topic> [--slug <slug>] [--plan <selector>]`."""
 
-    topic: Annotated[str, Arg(name="topic", summary="Roadmap topic filename or stem")]
+    topic: Annotated[str, Arg(name="topic", summary="Roadmap topic filename, stem, or unique substring")]
     slug: Annotated[Optional[str], Option(summary="Optional override slug for the promoted plan")] = None
+    plan: Annotated[
+        Optional[str],
+        Option(short="p", summary="Attach roadmap proposal into an existing plan instead of creating a new one"),
+    ] = None
     steps: Annotated[tuple[str, ...], Option(short="s", summary="Optional initial workflow steps (default aw.discuss)")] = ()
     model: Annotated[Optional[str], Option(summary="Model name for audit log")] = None
 
@@ -87,6 +96,7 @@ class TodoListInput:
     """Input for `yscb aw todo list`."""
 
     all_items: Annotated[bool, Option(short="a", summary="Include already completed [x] TODO items")] = False
+    tag: Annotated[Optional[str], Option(summary="Filter TODO items by [tag] (case-insensitive)")] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,33 +177,139 @@ def _clean_slug(raw: str) -> str:
     return cleaned
 
 
-def run_roadmap_list(ctx: TaskContext) -> RoadmapListOutput:
-    """List roadmap proposal markdown files under workflow.roadmap:// (excluding TODO.md and QUEUE.md)."""
+def _parse_roadmap_summary(text: str) -> tuple[str, str, str]:
+    """Extract (title, status, created_date) metadata from a roadmap proposal Markdown file."""
+    title = ""
+    topic_meta = ""
+    doc_status = ""
+    created_date = ""
+    for raw_ln in text.splitlines()[:40]:
+        stripped = raw_ln.strip()
+        if not title:
+            mh = _ROADMAP_H1_RE.match(stripped)
+            if mh is not None:
+                title = mh.group(1).strip()
+                continue
+        mm = _ROADMAP_META_RE.match(stripped)
+        if mm is None:
+            continue
+        k = mm.group(1).strip()
+        v = mm.group(2).strip()
+        if "提案主題" in k and v and not v.startswith("["):
+            topic_meta = v
+        elif "狀態" in k:
+            doc_status = v
+        elif "建立日期" in k:
+            created_date = v
+    effective_title = topic_meta or title
+    return (effective_title, doc_status, created_date)
+
+
+def _normalize_todo_id(raw_id: str) -> str:
+    """Normalize '1' / 'TODO-1' / '[TODO-01]' into canonical 'TODO-01'."""
+    cleaned = raw_id.strip().strip("[]").strip().upper()
+    m = _TODO_ID_INPUT_RE.match(cleaned)
+    if m is not None:
+        return f"TODO-{int(m.group(1)):02d}"
+    if not cleaned.startswith("TODO-"):
+        return f"TODO-{cleaned}"
+    return cleaned
+
+
+def run_roadmap_list(ctx: TaskContext, *, status: Optional[str] = None) -> RoadmapListOutput:
+    """List roadmap proposals under workflow.roadmap:// with parsed title/status/date summary."""
     aw_cfg = ctx.load_config(AwConfig)
     rm_dir = aw_cfg.paths.roadmap
     if not ctx.vfs.exists(rm_dir):
         return RoadmapListOutput(items=())
+    status_filter = status.strip().lower() if status and status.strip() else None
     items: list[str] = []
     for ent in sorted(ctx.vfs.iter_entries(rm_dir, recursive=False), key=lambda u: u.name):
         st = ctx.vfs.stat(ent)
-        if st.exists and not st.is_dir and ent.name.endswith(".md") and ent.name not in ("TODO.md", "QUEUE.md"):
-            items.append(ent.name)
+        if not (st.exists and not st.is_dir and ent.name.endswith(".md")):
+            continue
+        if ent.name.lower() in ("todo.md", "queue.md"):
+            continue
+        title, doc_status, created_date = _parse_roadmap_summary(ctx.vfs.read_text(ent))
+        if status_filter is not None:
+            if not doc_status or status_filter not in doc_status.lower():
+                continue
+        meta_parts = [p for p in (doc_status, created_date) if p]
+        meta_tail = f" [{' | '.join(meta_parts)}]" if meta_parts else ""
+        title_part = f" — {title}" if title else ""
+        items.append(f"{ent.name}{title_part}{meta_tail}")
     return RoadmapListOutput(items=tuple(items))
 
 
-def run_roadmap_promote(ctx: TaskContext, req: RoadmapPromoteInput) -> RoadmapPromoteOutput:
-    """Promote a roadmap topic file into a new plan (moving topic.md -> plan/roadmap.md) seeded with aw.discuss."""
-    aw_cfg = ctx.load_config(AwConfig)
-    rm_dir = aw_cfg.paths.roadmap
-    raw_t = req.topic.strip()
-    fname = raw_t if raw_t.endswith(".md") else f"{raw_t}.md"
-    src_u = rm_dir.join(fname)
-    if not ctx.vfs.exists(src_u):
+def _resolve_roadmap_proposal(ctx: TaskContext, rm_dir: SemanticUri, raw_topic: str) -> SemanticUri:
+    """Resolve roadmap proposal by exact filename/stem or unique case-insensitive substring."""
+    if not ctx.vfs.exists(rm_dir):
         raise YscbError(
             ErrorCode.BUSINESS_FAILURE,
-            f"Roadmap proposal '{fname}' not found under '{rm_dir}'.",
-            remediation="Run 'yscb aw roadmap list' to view available proposals.",
+            f"Roadmap directory '{rm_dir}' does not exist.",
+            remediation="Create a proposal under plans/roadmap/ first.",
         )
+    candidates: list[SemanticUri] = []
+    for ent in sorted(ctx.vfs.iter_entries(rm_dir, recursive=False), key=lambda u: u.name):
+        st = ctx.vfs.stat(ent)
+        if st.exists and not st.is_dir and ent.name.endswith(".md") and ent.name.lower() not in ("todo.md", "queue.md"):
+            candidates.append(ent)
+
+    exact_fname = raw_topic if raw_topic.endswith(".md") else f"{raw_topic}.md"
+    for cand in candidates:
+        if cand.name == exact_fname:
+            return cand
+    low_exact = exact_fname.lower()
+    for cand in candidates:
+        if cand.name.lower() == low_exact:
+            return cand
+
+    q_low = raw_topic.lower()
+    fuzzy = [cand for cand in candidates if q_low in cand.name.lower()]
+    if len(fuzzy) == 1:
+        return fuzzy[0]
+    if len(fuzzy) > 1:
+        matched = ", ".join(c.name for c in fuzzy)
+        raise YscbError(
+            ErrorCode.BUSINESS_FAILURE,
+            f"Ambiguous roadmap topic '{raw_topic}'; matches: {matched}.",
+            remediation="Provide a more specific proposal filename or stem.",
+        )
+    raise YscbError(
+        ErrorCode.BUSINESS_FAILURE,
+        f"Roadmap proposal '{raw_topic}' not found under '{rm_dir}'.",
+        remediation="Run 'yscb aw roadmap list' to view available proposals.",
+    )
+
+
+def run_roadmap_promote(ctx: TaskContext, req: RoadmapPromoteInput) -> RoadmapPromoteOutput:
+    """Promote a roadmap proposal into a new plan or attach to an existing plan via --plan."""
+    raw_t = req.topic.strip()
+    if not raw_t:
+        raise YscbError(ErrorCode.CONFIG_INVALID, "Roadmap topic cannot be empty.")
+    if raw_t.lower() in _RESERVED_ROADMAP_NAMES:
+        raise YscbError(
+            ErrorCode.BUSINESS_FAILURE,
+            f"'{raw_t}' is a reserved backlog file and cannot be promoted as a roadmap proposal.",
+            remediation="Use 'yscb aw todo promote <TODO-XX>' for TODO items or select a proposal from 'yscb aw roadmap list'.",
+        )
+    aw_cfg = ctx.load_config(AwConfig)
+    rm_dir = aw_cfg.paths.roadmap
+    src_u = _resolve_roadmap_proposal(ctx, rm_dir, raw_t)
+    fname = src_u.name
+
+    if req.plan and req.plan.strip():
+        plan_rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan.strip())
+        dst_u = plan_u.join("roadmap.md")
+        if ctx.vfs.exists(dst_u):
+            raise YscbError(
+                ErrorCode.BUSINESS_FAILURE,
+                f"Plan '{plan_rel}' already contains a 'roadmap.md'.",
+                remediation="Remove or merge the existing roadmap.md before attaching another proposal.",
+            )
+        ctx.vfs.move(src_u, dst_u)
+        return RoadmapPromoteOutput(source_file=fname, plan_rel=plan_rel, moved_to=str(dst_u))
+
     slug = _clean_slug(req.slug or fname[:-3])
     init_steps = req.steps if req.steps else ("aw.discuss",)
     created = run_plan_new(
@@ -228,11 +344,12 @@ def run_todo_add(ctx: TaskContext, req: TodoAddInput) -> TodoAddOutput:
 
 
 def run_todo_list(ctx: TaskContext, req: TodoListInput) -> TodoListOutput:
-    """List open (or all) TODO-XX items from workflow.roadmap://TODO.md."""
+    """List open (or all) TODO-XX items from workflow.roadmap://TODO.md with optional --tag filter."""
     aw_cfg = ctx.load_config(AwConfig)
     todo_u = aw_cfg.paths.roadmap.join("TODO.md")
     if not ctx.vfs.exists(todo_u):
         return TodoListOutput(items=())
+    tag_filter = f"[{req.tag.strip().strip('[]').lower()}]" if req.tag and req.tag.strip() else None
     items: list[str] = []
     for raw_ln in ctx.vfs.read_text(todo_u).splitlines():
         m = _TODO_LINE_RE.match(raw_ln)
@@ -241,13 +358,16 @@ def run_todo_list(ctx: TaskContext, req: TodoListInput) -> TodoListOutput:
         is_done = m.group(1).lower() == "x"
         if is_done and not req.all_items:
             continue
+        rest = m.group(3)
+        if tag_filter is not None and tag_filter not in rest.lower():
+            continue
         mark = "[x]" if is_done else "[ ]"
-        items.append(f"{mark} {m.group(2)}{m.group(3)}")
+        items.append(f"{mark} {m.group(2)}{rest}")
     return TodoListOutput(items=tuple(items))
 
 
 def run_todo_promote(ctx: TaskContext, req: TodoPromoteInput) -> TodoPromoteOutput:
-    """Promote TODO-XX item(s): with --slug create new plan (aw.discuss + aw.todo@ID), else append to active plan."""
+    """Promote TODO-XX item(s): normalize IDs, deduplicate, reject [x] items, create new or append to active plan."""
     if not req.todo_ids:
         raise YscbError(ErrorCode.CONFIG_INVALID, "At least one TODO-XX identifier is required.")
     aw_cfg = ctx.load_config(AwConfig)
@@ -255,13 +375,27 @@ def run_todo_promote(ctx: TaskContext, req: TodoPromoteInput) -> TodoPromoteOutp
     if not ctx.vfs.exists(todo_u):
         raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Cannot promote TODO: '{todo_u}' does not exist.")
     content = ctx.vfs.read_text(todo_u)
+    todo_states: dict[str, bool] = {}
+    for raw_ln in content.splitlines():
+        m = _TODO_LINE_RE.match(raw_ln)
+        if m is not None:
+            todo_states[m.group(2).upper()] = m.group(1).lower() == "x"
+
     norm_ids: list[str] = []
+    seen: set[str] = set()
     for raw_id in req.todo_ids:
-        tid = raw_id.strip().upper()
-        if not tid.startswith("TODO-"):
-            tid = f"TODO-{tid}"
-        if f"**{tid}**" not in content:
+        tid = _normalize_todo_id(raw_id)
+        if tid in seen:
+            continue
+        if tid not in todo_states:
             raise YscbError(ErrorCode.BUSINESS_FAILURE, f"TODO item '{tid}' not found in '{todo_u}'.")
+        if todo_states[tid]:
+            raise YscbError(
+                ErrorCode.BUSINESS_FAILURE,
+                f"TODO item '{tid}' is already completed [x] in '{todo_u}' and cannot be promoted.",
+                remediation="Select open '[ ]' TODO items from 'yscb aw todo list'.",
+            )
+        seen.add(tid)
         norm_ids.append(tid)
 
     todo_steps = tuple(f"aw.todo@{tid}" for tid in norm_ids)
