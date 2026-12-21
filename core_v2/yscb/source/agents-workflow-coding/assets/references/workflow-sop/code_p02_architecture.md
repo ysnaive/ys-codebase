@@ -1,6 +1,42 @@
 # Phase 02：架構設計與影響面盤點契約 (`code.P02`)
 
-- **載體**：逐項推進寫 `P02_architecture_plan.md` 並同步預排 `P06_test_plan.md` 草案；連續推進寫 `P{XX}-{YY}_auto.md` `§2`（免預建空白 `P06`）。
-- **工程契約**：維持單向依賴 DAG；凡涉及破壞性公開簽名變更，必須先盤點全空間呼叫端影響面；Mermaid 節點含括號時須加雙引號防語法錯誤。
+本手冊定義 `code.P02` 階段之模組拓撲設計、破壞性簽名呼叫端盤點、圖表排版優先序與分檔模式 `P06` 草案同步初始化契約。
+
+```markdown
+code.P02 執行檢核表：
+- [ ] 1. 對照 P01 所有 FR/EC/NFR，確認每項皆有明確架構組件與單向依賴邊界承接
+- [ ] 2. 若涉公開簽名修改或移除，先盤點全空間呼叫端影響面再撰寫 P02_architecture_plan.md
+- [ ] 3. (逐項分檔模式) 同步依 P06_test_plan.tmpl.md 建立 P06_test_plan.md 草案預排 FT/ET/RT
+- [ ] 4. 執行 yscb aw plan check 過站，呈遞極簡狀態卡並立即 End Turn
+```
+
+## 1. 產物載體與分檔伴隨契約
+
+- **載體**：
+  - **逐項分檔模式**：撰寫 `P02_architecture_plan.md`（範本 `@{path}("template://P02_architecture_plan.tmpl.md")`），並**強制同步初始化伴隨草案 `P06_test_plan.md`**（範本 `@{path}("template://P06_test_plan.tmpl.md")`），預先將 `FR-XX` → `FT-XX`、`EC-XX` → `ET-XX` 與回歸測試 `RT-01` 填入 `§1`（缺檔將被 `gate_p02` 以 `COMPANION` 退件）。
+  - **連續推進模式 (@{skill}("auto"))**：撰寫 `P{XX}-{YY}_auto.md` `§2`，免預建空白 `P06_test_plan.md`（待實作與測試完成後於 `code.P06` 一次落檔）。
+
+## 2. 架構設計與強制影響面盤點
+
+- **單向依賴拓撲 (Acyclic DAG)**：清楚劃分組件職責與分層邊界，嚴禁引入循環依賴或底層模組反向耦合上層選配模組。
+- **破壞性簽名變更強制呼叫端盤點**：凡涉及移除、重命名或變更既有公開類別、建構子、函式、屬性或事件簽名，填寫受影響檔案清單前**必須先透過程式碼符號呼叫索引與全文檢索盤點全空間呼叫端**（涵蓋生產碼、測試與範例空間），嚴禁憑記憶列舉導致實作期編譯返工。
+- **關鍵決策標註 (`[P02:DR-XX]`)**：記錄架構選型、狀態機邊界與快取／一致性取捨。
+
+## 3. 圖表排版優先級與 Mermaid 防呆
+
+- **排版優先序**：
+  $$\text{Markdown 表格} \succ \text{垂直 Mermaid (TD / TB)} \succ \text{橫向 Mermaid (LR)} \succ \text{純文字 ASCII 表格}$$
+- **Mermaid 語法防呆**：節點標籤若含括號、方括號或特殊符號，強制以雙引號包覆（例：`id["Label (Extra Info)"]`），並避免 HTML 標籤。
 
 @{slot}("CODE_P02_GUIDES")
+
+## 4. Phase 02 結束 Checkpoint
+
+實機跑過 `yscb aw plan check` 後，對話僅呈遞極簡狀態卡並**立即 End Turn**：
+
+```markdown
+### 🏗️ code.P02 架構設計已落檔
+- **產出文件**：`plans/{plan_name}/P02_architecture_plan.md`、`P06_test_plan.md`（草案）
+- **架構摘要**：組件邊界與依賴方向摘要 / 關鍵決策 `[P02:DR-XX]` / 預排測試 `[N]` 項
+- **待確認事項**：請確認架構拓撲與影響檔案清單，是否推進至 `code.P03`（API 契約規格）？
+```

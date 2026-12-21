@@ -1,5 +1,5 @@
 # 待辦與微觀技術債清單 (TODO Backlog)
 
-本帳本由 `yscb aw todo add|list|promote` 管理；每筆項目採單調遞增 `TODO-XX` 編號，已處理完成請勾選 `[x]`。
+> **帳本操作守則**：本帳本由 `yscb aw todo add|list|promote` 管理；每筆項目採單調遞增 `TODO-XX` 編號並可附加 `[tag]` 分類。已入帳推進並完成驗收之項目須勾選 `- [x]`（`aw.todo@TODO-XX` 門禁據此判定通過，已勾選項目不可重複晉升）。
 
 - [ ] **TODO-01** `[general]` [待辦描述]

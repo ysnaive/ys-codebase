@@ -49,6 +49,10 @@
     "todo": {
       "source": "module://agents-workflow/assets/templates/todo.tmpl.md",
       "description": "Monotonic TODO-XX backlog template"
+    },
+    "umbrella_overview": {
+      "source": "module://agents-workflow/assets/templates/umbrella_overview.tmpl.md",
+      "description": "Umbrella master plan overview and sub-plan tracking template"
     }
   },
   "skills": {
@@ -66,10 +70,25 @@
     "documentation": { "source": "module://agents-workflow/assets/skills/documentation" },
     "context-init": { "source": "module://agents-workflow/assets/skills/context-init" },
     "yscb-cli-guide": { "source": "module://agents-workflow/assets/skills/yscb-cli-guide" },
-    "how-to-yscb": { "source": "module://agents-workflow/assets/skills/how-to-yscb" },
-    "how-to-config-yscb": { "source": "module://agents-workflow/assets/skills/how-to-config-yscb" },
+    "how-to-yscb": {
+      "source": "module://agents-workflow/assets/skills/how-to-yscb",
+      "references": {
+        "workflow-recipes.md": "module://agents-workflow/assets/skills/how-to-yscb/references/workflow-recipes.md"
+      }
+    },
+    "how-to-config-yscb": {
+      "source": "module://agents-workflow/assets/skills/how-to-config-yscb",
+      "references": {
+        "config-draft-templates.md": "module://agents-workflow/assets/skills/how-to-config-yscb/references/config-draft-templates.md"
+      }
+    },
     "skill-creator": { "source": "module://agents-workflow/assets/skills/skill-creator" },
-    "skill-optimizer": { "source": "module://agents-workflow/assets/skills/skill-optimizer" }
+    "skill-optimizer": {
+      "source": "module://agents-workflow/assets/skills/skill-optimizer",
+      "references": {
+        "ab-eval-guide.md": "module://agents-workflow/assets/skills/skill-optimizer/references/ab-eval-guide.md"
+      }
+    }
   },
   "tokens": {
     "PROJECT_ROLE_AND_BOUNDARIES": { "description": "Project role and workspace scope boundaries" },

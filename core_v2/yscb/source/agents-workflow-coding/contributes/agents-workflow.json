@@ -41,8 +41,20 @@
   },
   "skills": {
     "testing-sop": { "source": "module://agents-workflow-coding/assets/skills/testing-sop" },
-    "code-optimizer": { "source": "module://agents-workflow-coding/assets/skills/code-optimizer" },
-    "test-optimizer": { "source": "module://agents-workflow-coding/assets/skills/test-optimizer" },
+    "code-optimizer": {
+      "source": "module://agents-workflow-coding/assets/skills/code-optimizer",
+      "references": {
+        "diagnostic-matrix.md": "module://agents-workflow-coding/assets/skills/code-optimizer/references/diagnostic-matrix.md",
+        "refactoring-playbook.md": "module://agents-workflow-coding/assets/skills/code-optimizer/references/refactoring-playbook.md",
+        "exploration-and-delegation.md": "module://agents-workflow-coding/assets/skills/code-optimizer/references/exploration-and-delegation.md"
+      }
+    },
+    "test-optimizer": {
+      "source": "module://agents-workflow-coding/assets/skills/test-optimizer",
+      "references": {
+        "test-smells-rubric.md": "module://agents-workflow-coding/assets/skills/test-optimizer/references/test-smells-rubric.md"
+      }
+    },
     "workflow-sop": {
       "references": {
         "code_p01_requirements.md": "module://agents-workflow-coding/assets/references/workflow-sop/code_p01_requirements.md",
@@ -59,6 +71,11 @@
       "references": {
         "code_research_guides.md": "module://agents-workflow-coding/assets/references/research/code_research_guides.md"
       }
+    },
+    "auto": {
+      "references": {
+        "code_auto_fastpath.md": "module://agents-workflow-coding/assets/references/auto/code_auto_fastpath.md"
+      }
     }
   },
   "tokens": {
@@ -69,6 +86,7 @@
     "CODE_P05_GUIDES": { "description": "Host project custom guides for code.P05" },
     "CODE_P06_GUIDES": { "description": "Host project custom guides for code.P06" },
     "CODE_P07_GUIDES": { "description": "Host project custom guides for code.P07" },
+    "CODE_RESEARCH_GUIDES": { "description": "Host project custom guides for code.research" },
     "TESTING_SOP_STANDARDS": { "description": "Host project test commands and standards for testing-sop" },
     "CODE_OPTIMIZER_STANDARDS": { "description": "Host project standards for code-optimizer" },
     "TEST_OPTIMIZER_STANDARDS": { "description": "Host project standards for test-optimizer" }
@@ -82,27 +100,27 @@
     {
       "token": "WORKFLOW_DISCUSS_GUIDES",
       "mode": "below",
-      "const": "### 軟體工程五軸紅隊探針（涉及源碼或架構變更時生效）\n- 先查既有符號可復用性防重造輪子，核對預設值跨期狀態污染、生命週期與 Teardown 冪等性、全局座標/ID 不變量與明確排除邊界。"
+      "const": "### 軟體工程五軸紅隊反詰探針（涉及源碼或架構變更時生效）\n定案 `DR-XX` 前須依序掃描五軸（僅將具真實風險或歧義之維度壓縮為附預設建議解之選擇題反詰）：\n1. **軸一・既有組件查重復用 (`Reuse Discovery`)**：新增類別、序列化器或底層服務前先檢索現有符號，未附正交差異證明嚴禁平行重造輪子。\n2. **軸二・預設值與隱性副作用**：核查新旗標、自動補值或全域註冊納入預設行為時，是否對無頭測試、沙盒隔離或輕量呼叫端造成跨期狀態污染。\n3. **軸三・生命週期與 Teardown 冪等性**：核查掛載、熱重載、取消、逾時與銷毀時，資源釋放順序與失敗回退是否具冪等性與異常安全。\n4. **軸四・跨切面全局不變量**：核查變更是否觸及全域座標／時鐘／ID／序列化契約，防局部修補撕裂全域不變量。\n5. **軸五・顯式排除邊界鎖定 (`Explicitly Excluded`)**：將易引發範疇蔓延之相鄰需求明列排除清單，杜絕實作期偷渡擴充。"
     },
     {
       "token": "WORKFLOW_REVISION_GUIDES",
       "mode": "below",
-      "const": "### 軟體快速迭代四門禁（涉及源碼變更時生效）\n- 限單步可控且原則 `<= 100 LOC`、Public API 0 新增/0 破壞、0 跨模組新依賴、100% 子系統回歸測試留證；一旦越界強制執行 `yscb aw plan add code.full` 升級。"
+      "const": "### 軟體快速迭代四門禁與升級熔斷界線（涉及源碼變更時生效）\n- **四門禁硬指標**：① 單步可控且原則 `<= 100 LOC`、② Public API 0 新增／0 破壞、③ 0 跨模組新依賴、④ 100% 子系統回歸測試實機留證（遵循 @{skill}(\"testing-sop\")）。\n- **表層微調 vs. 核心邏輯／Bug Fix 分界**：純 UI/UX/DX 文案排版、靜態常數或文檔勘誤適用 `aw.revision`；若變更觸及核心狀態機、多類別控制流重寫或跨模組 Bug 修復，不得強塞 `aw.revision`。\n- **越界強制熔斷**：任一門禁超標立即停手請示——獨立修訂計畫原地執行 `yscb aw plan add code.full` 升級；若為附掛於已結案主計畫之修訂，須先將已完成表層微調結算（或回滾）後另開新計畫或 `sub_XX`。"
     },
     {
       "token": "NEW_PLAN_PREFLIGHT_CHECKS",
       "mode": "below",
-      "const": "- 若涉及生產源碼變更，立項前須先盤點既有符號與公開 API／跨模組依賴影響面。"
+      "const": "- **既有符號復用與影響面預檢**：涉及生產源碼變更時，立項前須先盤點倉庫可復用組件、公開 API 簽名契約與跨模組／測試呼叫端爆炸半徑。\n- **本體空間邊界確認**：確認所有異動嚴格收斂於第一方源碼空間（`source/`），不直接修改已安裝黑盒或物化產物。"
     },
     {
       "token": "NEW_PLAN_ROUTING_RULES",
       "mode": "below",
-      "const": "- 單步百行內無公開契約變更走 `aw.revision`；涉及公開 API、跨模組依賴或多類別設計走 `aw.discuss` → `code.full`。"
+      "const": "- **單步可控微調（`<= 100 LOC`、0 公開 API 異動、0 跨模組新依賴）**：`yscb aw plan new <slug> -s aw.revision`。\n- **正式功能開發、公開 API 變更、跨模組依賴或中大型重構**：`yscb aw plan new <slug> -s aw.discuss` → 定案後執行 `yscb aw plan add code.full`（多模組巨型計畫拆母傘 `sub_XX`）。\n- **技術選型、內外部 API 實證與架構衝擊評估**：`yscb aw plan new <slug> -s code.research@<topic>`。\n- **存量業務代碼結構重構／存量 `tests/` 歸戶純化**：僅由開發者顯式呼叫 @{skill}(\"code-optimizer\") 或 @{skill}(\"test-optimizer\") 啟動。"
     },
     {
       "token": "AUTO_DOMAIN_RULES",
       "mode": "below",
-      "const": "- 連續跨越 `code.P01~P05` 相鄰區間時合併寫入單一 `P{XX}-{YY}_auto.md`（例如 `P01-05_auto.md` 或 `P01-04_auto.md`），遵循 `CodeQualityStandards.md` 與雙層文檔對齊；母傘批次預授權免測時可於 `P06` §3 勾選 `[跳過/免測]` 直通 `P07`。"
+      "const": "- **軟體研發精實連續推進手冊**：詳閱 [code_auto_fastpath.md](./references/code_auto_fastpath.md)（兩階段 JIT 讀模板、同 Session 模板快取復用、DRY Signature-Only 與動刀前憲法守門）。\n- **動態合併載體與品質守門**：連續跨越 `code.P01~P05` 相鄰區間時合併寫入單一 `P{XX}-{YY}_auto.md`（嚴禁與同階段分檔並存防 `[CONFLICT]`），遵循 `@{path}(\"standard://CodeQualityStandards.md\")`、@{skill}(\"testing-sop\") 與雙層文檔對齊；抵達 `code.P06` 預設停靠等人工簽核，僅母傘批次預授權免測時可於 `P06` §3 勾選 `[跳過/免測]` 直通 `code.P07`。"
     },
     {
       "token": "RESEARCH_TYPES",

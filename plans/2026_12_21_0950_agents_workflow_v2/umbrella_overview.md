@@ -32,7 +32,7 @@
 | **sub_04** | `sub_04_aw_base_assets_and_e2e` | Full Track | `Completed` | 遷移並徹底去領域化基座資產（5 規範、7 `*.tmpl.md` 模板、18 通用技能、17 插槽、4 宿主 `locales`、`contributes/{core,dev,agents-workflow}.json`）與 `P01..P08` / 基座 Plan E2E 驗證 |
 | **sub_05** | `sub_05_aw_coding_module_and_e2e` | Full Track | `Completed` | 建立 `agents-workflow-coding`（`AwCodingConfig`、9 支純 SDK 門禁 `@task`、1 規範、8 模板、3 技能、9 跨模組參考檔、10 研發插槽與 11 基座注入，採雙層文檔對齊）、`S01..S08` / `P03`/`P05` 全鏈路 E2E 與 Windows 原生統一總驗收 |
 | **sub_06** | `sub_06_aw_engine_gates_hardening` | Full Track | `Completed` | 依 v1 vs v2 軸 A 審計結果全面加固引擎、編譯器、發布器、門禁與 Plan/Backlog CLI（3 P0 + 7 P1 + 全量 P2 DX 補齊與回歸測試） |
-| **sub_07** | `sub_07_aw_assets_content_hydration` | Full Track | `In Progress` | 依軸 B/C 審計結果完整回填 6 份規範、16 份模板（含 `umbrella_overview.tmpl.md`）與 21 顆技能／參考手冊之實戰血肉，並於 Windows 完成最終總驗收 |
+| **sub_07** | `sub_07_aw_assets_content_hydration` | Full Track | `Passed (待 Windows 實機驗收)` | 依軸 B/C 審計結果完整回填 6 份規範、16 份模板（含 `umbrella_overview.tmpl.md`）與 21 顆技能／參考手冊之實戰血肉，並於 Windows 完成最終總驗收 |
 
 ---
 

@@ -1,19 +1,48 @@
 ---
 name: test-optimizer
-description: 針對存量 tests/ 目錄執行六大病灶體檢（T-01~T-06）與子系統 1:1 歸戶純化。僅於顯式觸發時執行，嚴禁主動觸發。
+description: 針對存量 tests/ 目錄執行六大病灶體檢（T-01~T-06）、子系統 1:1 歸戶與方法級內聚純化。僅於顯式觸發時執行，嚴禁主動觸發。
 ---
 
-# 測試集六維度體檢與歸戶純化器 (Test Optimizer)
+# 存量測試集六維度體檢與歸戶純化器 (Test Optimizer)
 
-本技能對照 @{skill}("testing-sop") 六大鐵律對既有測試集執行專項純化：
+本技能對照 @{skill}("testing-sop") 六大鐵律，針對既有 `tests/` 目錄執行系統性體檢、碎片檔 1:1 歸戶與方法級內聚純化。
 
-## 1. 範圍與軌道定錨
+## 1. 觸發邊界與前置定錨
 
-與開發者確認目標測試目錄@{if.begin}(config="agents-workflow-coding:subagents", value="off", expect=false)及審查軌道（主代理內聯或派發唯讀盲審子代理掃描）@{if.end}()。
+- **純手動觸發（B-Strict）**：僅於開發者顯式呼叫 @{skill}("test-optimizer") 時執行，**嚴禁於一般功能開發或 `code.P06` 過程主動觸發**。
+- **正交邊界**：生產業務源碼重構請改用 @{skill}("code-optimizer")；日常增量測試與 `code.P06` 驗收請用 @{skill}("testing-sop")。
+- **前置定錨**：未指定範圍時先與開發者確認目標測試目錄@{if.begin}(config="agents-workflow-coding:subagents", value="off", expect=false)及審查軌道（主代理內聯掃描，或依 `@{path}("standard://BlindSubagentStandards.md")` 派發唯讀盲審子代理掃描）@{if.end}()。
 
-## 2. 立項掃描與 1:1 歸戶重構
+## 2. 三步純化收斂流程
 
-1. 啟動 `code.research@test_suite_purification_audit` 產出 `R01_test_suite_purification_audit.md`，盤點六大病灶（`T-01` 空殼斷言、`T-02` 計畫名碎片檔、`T-03` 歷史墓碑、`T-04` 跨層反向耦合、`T-05` 狀態污染、`T-06` 負向漏測）並提出「既有測試檔 → `test_<subsystem>.*`」映射表。
-2. 停駐於 `aw.r05_conclude` 待開發者核定歸戶與刪除清單後，原地升級執行歸併重構與零殘留全綠回歸。
+**強制前置閱讀**：執行盤點前必須先讀取 [references/test-smells-rubric.md](./references/test-smells-rubric.md)。
+
+```markdown
+test-optimizer 三步檢核表：
+- [ ] 步驟 1：啟動 code.research@test_suite_purification_audit，對照 T-01~T-06 掃描目標 tests/ 落檔 R01_test_suite_purification_audit.md 並跑 yscb aw plan check
+- [ ] 步驟 2：於 aw.r05_conclude 呈遞「測試集體檢與子系統 1:1 歸戶映射表」與刪除清單，立即 End Turn 等待開發者核定
+- [ ] 步驟 3：(獲出口 ① 核定) 原地升級計畫，執行檔案級 1:1 歸戶、方法級內聚整併、git rm 碎片檔與全量零殘留回歸
+```
+
+### 步驟 1：立項掃描與六大病灶盤點 (`code.research`)
+
+1. 執行 `yscb aw plan new <slug> -s code.research@test_suite_purification_audit` 建立調研計畫。
+2. 逐檔比對 `test-smells-rubric.md` 之 **`T-01` ~ `T-06`** 六大病灶，落檔 `R01_test_suite_purification_audit.md`（對齊五節結構：`§2` 含 **`API`** 被測子系統與公開契約對應表、`§4` 含 **`衝擊`** 測試覆蓋率與移除風險預檢、`§5` 含三出口與待確認勾選），執行 `yscb aw plan check`。
+
+### 步驟 2：歸戶映射表確認守門（強制 End Turn）
+
+對話僅呈遞精簡映射表摘要卡片（列明「現有測試檔 → 目標 `test_<subsystem>.*` → 涉及 `T-01~T-06` 病灶 → 整併／刪除動作」與三出口選項），**立即 End Turn 等待開發者拍板**，未核定前嚴禁刪除或改寫任何測試檔。
+
+### 步驟 3：無損歸戶、方法級內聚整併與零殘留回歸
+
+獲開發者確認出口 ① 後，按規模執行 `yscb aw plan add aw.revision` 或 `yscb aw plan add code.full`：
+1. 以 `@{locale}("agent_tool.file_edit")` 將有效案例遷移至對應 `test_<subsystem>.*`，同步執行**檔案級 1:1 歸戶**與**方法級內聚整併**（合併同 API 零碎微型單斷言測試為完整情境測試、去重 Fixture／Mock、補齊 `T-06` 負向斷言）。
+2. 徹底移除被整併碎片檔與 `T-03` 墓碑檔，透過 `@{locale}("agent_tool.run_command")` 執行全系統回歸確認 100% Passed 且 `git status` 零殘留污染。
 
 @{slot}("TEST_OPTIMIZER_STANDARDS")
+
+## 常見踩坑指南 (Gotchas)
+
+- **切勿在步驟 2 確認映射表前逕行刪除測試檔**：碎片檔移除與案例整併須經開發者審閱拍板，避免誤刪具隱性覆蓋價值的邊界案例。
+- **切勿只搬檔案不做方法級整併與斷言純化**：整併 `T-02` 碎片檔時須一併清理 `T-01` 空殼斷言與重複 Setup，而非單純複製貼上拼成巨無霸檔案。
+- **切勿因刪除 `T-03` 過時測試而順手抹除有效負向案例**：刪前須確認目標 API 的正向與負向覆蓋率（`T-06`）不降反升。

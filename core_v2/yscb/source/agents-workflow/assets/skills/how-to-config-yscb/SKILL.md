@@ -1,17 +1,72 @@
 ---
 name: how-to-config-yscb
-description: 盤點與診斷專案內 YSCB 各模組組態、空間映射及多宿主物化設定，並於確認後協助修正。僅於顯式要求檢查與設定工具包組態時觸發。
+description: 盤點與診斷專案內 YSCB 2.0 各模組組態、語意空間映射、多宿主目標與專案角色邊界，並於確認後代寫修復與編譯發布。僅於顯式輸入指令或明確要求檢查與設定工具包組態時觸發。
 ---
 
-# YSCB 2.0 組態盤點與健檢指南 (How To Config YSCB)
+# YSCB 2.0 組態盤點、自適應配置與跨模組健檢 (How To Config YSCB)
 
-## 1. 基座組態檢核項目 (`config://agents-workflow`)
+本技能提供一站式「唯讀探勘診斷 → 提案卡確認 → 代寫與編譯發布守門 → 新視窗交接」閉環，協助專案快速對齊 YSCB 2.0 設定與第一方開發邊界。
 
-- `release_targets`：核對活躍宿主清單（內建 `antigravity`、`claude`、`opencode`、`codex`），個人偏好寫入 `config.local.json`。
-- `skill_prefix` / `skill_postfix`：確認受管技能前後綴命名是否符合團隊慣例且無碰撞。
-- `paths.{plans,archived,roadmap,docs}`：確認四大工作流目錄之語意 URI 指向正確專案位置。
-- 執行 `yscb aw compile` 確認 9 大靜態門禁 0 錯 0 警告。
+---
 
-## 2. 擴充模組組態健檢項目
+## 五大核心原則
+
+1. **唯讀探勘先行，確認後寫入 (Audit First)**：Step 1–2 僅限唯讀檢視與 `[SAFE]` CLI；未獲開發者確認診斷與草案卡前，**嚴禁修改任何設定檔**。
+2. **全綠免改短路 (All-Green Short-Circuit)**：若所有基礎檢查、宿主目標、專案角色邊界與模組體檢皆為 `🟢 [OK]`，直接輸出精簡全綠報告卡並詢問是否微調，立即 End Turn。
+3. **本體空間一次對齊 (First-Party Trinity Alignment)**：單次掃描專案根目錄即同步對齊「專案角色邊界 (`project_role.md`) + 領域規範片段（如測試/代碼檢核）+ 語意檢索空間（若已安裝檢索模組）」，杜絕重複掃描或邊界脫節。
+4. **雙層組態分流與 Git 防護 (Config Tier Guardrail)**：團隊共享規範、路徑映射（`paths.*`）與 `contribute.json` 寫入專案層（`config.project.json` / `config://`）；個人宿主偏好（`release_targets`）與本機覆寫一律寫入 `config.local.json`，並核查 `.gitignore` 已涵蓋 `.config.local/`、`.storage.local/` 與 `*.local.json`。
+5. **零啟動污染 (Zero Startup Pollution)**：完整跨模組健檢矩陣僅於呼叫本技能時載入，絕不塞入日常 @{skill}("context-init")。
+
+---
+
+## 執行步驟（四步互動閉環）
+
+```markdown
+how-to-config-yscb 四步配置與健檢閉環：
+- [ ] Step 1：執行基礎 [SAFE] CLI 探勘、根目錄拓撲與 .gitignore 檢查及模組健檢
+- [ ] Step 2：依結果分流（全綠短路 vs. 診斷與代寫提案卡）並強制 End Turn 等待確認
+- [ ] Step 3：獲確認後代寫組態與第一層片段，執行 yscb aw compile -> yscb aw release 守門
+- [ ] Step 4：輸出完成卡並提醒開啟全新實戰 Session
+```
+
+### Step 1：全專案設定與空間拓撲自動探勘
+
+1. **執行基礎 `[SAFE]` 探勘指令**（透過 `@{locale}("agent_tool.run_command")`）：
+   - `yscb status`（確認工作區與已安裝模組）
+   - `yscb config list`（檢視生效組態與來源層級）
+   - `yscb uri check`（確認語意 URI 綁定路徑有效性）
+   - `yscb aw target list`（檢視已註冊與活躍之多宿主投影目標及其二層物化路徑）
+   - `yscb aw list slots` 與 `yscb aw list skills`（確認可用插槽與存活技能）
+2. **探勘專案根目錄與 `.gitignore`**：辨識第一方源碼、測試與文檔目錄，以及外部運行黑盒目錄；檢查 `.gitignore` 是否涵蓋 `.config.local/`、`.storage.local/` 與 `*.local.json`。
+3. **檢查第一方畫像與 `agents-workflow` 組態**：確認 `paths.{plans,archived,roadmap,docs}`、`skill_prefix` / `skill_postfix` 與 `release_targets`；僅於 `config://agents-workflow/contribute.json` 真實存在時才透過 `@{locale}("agent_tool.view_file")` 讀取檢查 `PROJECT_ROLE_AND_BOUNDARIES` 注入狀態（檔案尚未建立屬正常 `🟡 [未配置]`，切勿盲讀報錯）。
+4. **執行已安裝模組組態健檢**：
 
 @{slot}("HOW_TO_CONFIG_MODULES")
+
+### Step 2：呈遞診斷報告與代寫提案卡（強制 End Turn）
+
+- **情境 A（全綠短路）**：全部為 `🟢 [OK]` 時，輸出精簡全綠報告卡並詢問是否有特定參數欲微調，立即 End Turn。
+- **情境 B（存在 `🟡 [未配置]` / `🔴 [異常]`）**：按需讀取 [config-draft-templates.md](./references/config-draft-templates.md) 套用標準範本，輸出「設定健康度診斷表（標註寫入層級：`config.project.json` / `contribute.json` / `config.local.json`）+ 本體空間對齊草案」，向開發者請示確認後**立即 End Turn**。
+
+### Step 3：確認後代寫修復與二步編譯發布守門
+
+獲開發者明確同意後，透過 `@{locale}("agent_tool.file_edit")` 寫入確認之組態與第一層片段，隨後依序執行：
+1. **靜態編譯守門**：`yscb aw compile` — 嚴格確認 **9 大靜態門禁 0 Error / 0 Warning**（若報錯立即修正，嚴禁跳過直接發布）。
+2. **正式物化發布**：`yscb aw release` — 將第一層片段與設定同步投射至活躍 `release_targets`（必要時先以 `yscb aw target set|add` 調整目標）。
+
+### Step 4：新開實戰 Session 隔離提醒 (Clean-Session Handoff)
+
+```markdown
+### 專案組態對齊與發布已完成
+- **已更新檔案**：[實際寫入之組態與片段路徑]
+- **守門驗證**：`yscb aw compile` [PASS] / `yscb aw release` [PASS]
+- **下一步建議**：本次對話已載入跨模組體檢上下文，建議**開啟全新對話視窗**，輸入 @{skill}("context-init") 載入最新專案角色邊界，或直接透過 @{skill}("new-plan") 開始實戰。
+```
+
+---
+
+## 常見踩坑指南 (Gotchas)
+
+- **嚴禁在未確認提案卡前直接改寫組態**：Step 1–2 必須維持純唯讀探勘，唯有獲開發者明確拍板後方可進入 Step 3 寫檔。
+- **嚴禁在 `project_role.md` 中硬編碼 `.agents/` 或 `.claude/`**：必須依據 `yscb aw target list` 動態解析實際活躍宿主之入口檔與二層技能目錄。
+- **修改 `contribute.json` 或片段後切勿遺漏編譯發布，也無須人工重讀物化全目錄**：依序通過 `yscb aw compile` 與 `yscb aw release` 即完成驗證與生效，無須再逐檔翻讀二層物化輸出。
