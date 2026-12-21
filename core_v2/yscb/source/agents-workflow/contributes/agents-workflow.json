@@ -111,5 +111,71 @@
       "skills_dir": "project://.agents/skills",
       "entries": [{ "target": "project://AGENTS.md", "source": "standard://AgentsStandards.md", "mode": "inject" }]
     }
+  },
+  "actions": {
+    "aw.discuss": {
+      "title": "需求釐清與決策對齊",
+      "refs": { "skills": ["discuss"], "docs": [] },
+      "prepare": "agents-workflow.prepare_discuss",
+      "gates": ["agents-workflow.check_discuss"]
+    },
+    "aw.revision": {
+      "title": "變更修訂紀錄",
+      "refs": { "skills": ["workflow-sop"], "docs": [] },
+      "prepare": "agents-workflow.prepare_revision",
+      "gates": ["agents-workflow.check_revision"]
+    },
+    "aw.handoff": {
+      "title": "中斷現場凍結交接",
+      "refs": { "skills": ["pause", "continue"], "docs": [] },
+      "prepare": "agents-workflow.prepare_handoff",
+      "gates": ["agents-workflow.check_handoff"],
+      "on_resume": "agents-workflow.resume_handoff"
+    },
+    "aw.todo": {
+      "title": "處理待辦項目",
+      "refs": { "skills": ["todo"], "docs": [] },
+      "prepare": "agents-workflow.prepare_todo",
+      "gates": ["agents-workflow.check_todo"]
+    },
+    "aw.r01_frame": {
+      "title": "調研命題定界",
+      "refs": { "skills": ["research"], "docs": [] },
+      "prepare": "agents-workflow.prepare_research",
+      "gates": ["agents-workflow.check_r01"]
+    },
+    "aw.r02_gather": {
+      "title": "調研事實蒐證",
+      "refs": { "skills": ["research"], "docs": [] },
+      "gates": ["agents-workflow.check_r02"]
+    },
+    "aw.r03_compare": {
+      "title": "候選方案對比",
+      "refs": { "skills": ["research"], "docs": [] },
+      "gates": ["agents-workflow.check_r03"]
+    },
+    "aw.r04_verify": {
+      "title": "可行性與風險驗證",
+      "refs": { "skills": ["research"], "docs": [] },
+      "gates": ["agents-workflow.check_r04"]
+    },
+    "aw.r05_conclude": {
+      "title": "調研定論與出口建議",
+      "refs": { "skills": ["research"], "docs": [] },
+      "gates": ["agents-workflow.check_r05"]
+    }
+  },
+  "composites": {
+    "aw.research": {
+      "title": "通用五步深度調研流",
+      "summary": "以 R{NN}_{topic}.md 貫穿命題、蒐證、對比、驗證與定論之領域無關調研流",
+      "chain": [
+        "aw.r01_frame",
+        "aw.r02_gather",
+        "aw.r03_compare",
+        "aw.r04_verify",
+        "aw.r05_conclude"
+      ]
+    }
   }
 }

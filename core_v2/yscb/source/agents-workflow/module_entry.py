@@ -22,6 +22,12 @@ from yscb.agents_workflow.sdk import (
     AwConfig,
     MacroEvalRequest,
     MacroEvalResult,
+    PlanGateRequest,
+    PlanGateResult,
+    PlanPrepareRequest,
+    PlanPrepareResult,
+    PlanResumeRequest,
+    PlanResumeResult,
     VerifyMarkdownInput,
     VerifyMarkdownOutput,
 )
@@ -35,6 +41,25 @@ from agents_workflow.builtins_macros import (
     eval_macro_path,
     eval_macro_skill,
     eval_macro_slot,
+)
+from agents_workflow.builtins_plan_hooks import (
+    run_check_discuss,
+    run_check_handoff,
+    run_check_outputs,
+    run_check_r01,
+    run_check_r02,
+    run_check_r03,
+    run_check_r04,
+    run_check_r05,
+    run_check_revision,
+    run_check_todo,
+    run_prepare_discuss,
+    run_prepare_handoff,
+    run_prepare_research,
+    run_prepare_revision,
+    run_prepare_todo,
+    run_resume_handoff,
+    run_scaffold_outputs,
 )
 from agents_workflow.dev_validator import (
     DevCheckValidatorInput,
@@ -57,6 +82,13 @@ from agents_workflow.packaging_cli import (
     run_release_cli,
     run_target_list,
     run_target_mutate,
+)
+from agents_workflow.plan_groups import (
+    PlanTaskGroup,
+    QueueTaskGroup,
+    RoadmapTaskGroup,
+    TodoTaskGroup,
+    WorkflowTaskGroup,
 )
 from agents_workflow.releaser import (
     ReleaseReport,
@@ -93,8 +125,22 @@ class AgentsWorkflowModule(Module):
     description = "Domain-agnostic AI Agent workflow microkernel (compiler, publisher, and Plan DAG engine)."
     config_type = AwConfig
     extension_points = AW_ALL_EXTENSION_POINTS
-    groups = (TargetTaskGroup,)
-    group_summaries = {"target": "Manage multi-IDE/CLI projection targets"}
+    groups = (
+        TargetTaskGroup,
+        PlanTaskGroup,
+        RoadmapTaskGroup,
+        TodoTaskGroup,
+        QueueTaskGroup,
+        WorkflowTaskGroup,
+    )
+    group_summaries = {
+        "target": "Manage multi-IDE/CLI projection targets",
+        "plan": "Manage Axiom-0 plans, DAG ledgers, gates, and archival",
+        "roadmap": "Manage long-term roadmap proposals",
+        "todo": "Manage lightweight TODO-XX backlog items",
+        "queue": "Manage optional zero-footprint task queue",
+        "workflow": "Inspect registered workflow actions and composites",
+    }
 
     def on_init(self, env: ModuleEnv) -> None:
         """Perform lightweight zero-IPC module initialization."""
@@ -153,6 +199,74 @@ class AgentsWorkflowModule(Module):
     @task(name="macro_skill", summary="Stage 2 skill trigger & affix macro", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def macro_skill(self, req: MacroEvalRequest, ctx: TaskContext) -> MacroEvalResult:
         return eval_macro_skill(build_standalone_macro_context(ctx), req)
+
+    @task(name="scaffold_outputs", summary="Generic prepare hook scaffolding static outputs", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def scaffold_outputs(self, req: PlanPrepareRequest, ctx: TaskContext) -> PlanPrepareResult:
+        return run_scaffold_outputs(ctx, req)
+
+    @task(name="check_outputs", summary="Generic gate hook verifying static outputs", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_outputs(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_outputs(ctx, req)
+
+    @task(name="prepare_discuss", summary="Prepare hook for aw.discuss", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def prepare_discuss(self, req: PlanPrepareRequest, ctx: TaskContext) -> PlanPrepareResult:
+        return run_prepare_discuss(ctx, req)
+
+    @task(name="check_discuss", summary="Gate hook for aw.discuss", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_discuss(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_discuss(ctx, req)
+
+    @task(name="prepare_revision", summary="Prepare hook for aw.revision", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def prepare_revision(self, req: PlanPrepareRequest, ctx: TaskContext) -> PlanPrepareResult:
+        return run_prepare_revision(ctx, req)
+
+    @task(name="check_revision", summary="Gate hook for aw.revision", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_revision(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_revision(ctx, req)
+
+    @task(name="prepare_handoff", summary="Prepare hook for aw.handoff", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def prepare_handoff(self, req: PlanPrepareRequest, ctx: TaskContext) -> PlanPrepareResult:
+        return run_prepare_handoff(ctx, req)
+
+    @task(name="check_handoff", summary="Gate hook for aw.handoff", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_handoff(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_handoff(ctx, req)
+
+    @task(name="resume_handoff", summary="on_resume burn-after-reading hook for aw.handoff", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def resume_handoff(self, req: PlanResumeRequest, ctx: TaskContext) -> PlanResumeResult:
+        return run_resume_handoff(ctx, req)
+
+    @task(name="prepare_todo", summary="Prepare hook for aw.todo", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def prepare_todo(self, req: PlanPrepareRequest, ctx: TaskContext) -> PlanPrepareResult:
+        return run_prepare_todo(ctx, req)
+
+    @task(name="check_todo", summary="Gate hook for aw.todo", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_todo(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_todo(ctx, req)
+
+    @task(name="prepare_research", summary="Prepare hook for aw.r01_frame", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def prepare_research(self, req: PlanPrepareRequest, ctx: TaskContext) -> PlanPrepareResult:
+        return run_prepare_research(ctx, req)
+
+    @task(name="check_r01", summary="Gate hook for aw.r01_frame", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_r01(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_r01(ctx, req)
+
+    @task(name="check_r02", summary="Gate hook for aw.r02_gather", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_r02(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_r02(ctx, req)
+
+    @task(name="check_r03", summary="Gate hook for aw.r03_compare", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_r03(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_r03(ctx, req)
+
+    @task(name="check_r04", summary="Gate hook for aw.r04_verify", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_r04(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_r04(ctx, req)
+
+    @task(name="check_r05", summary="Gate hook for aw.r05_conclude", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_r05(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_r05(ctx, req)
 
     @on_event(CONFIG_CHANGED_EVENT)
     @task(name="on_config_changed", summary="Re-materialize workflow assets after config change", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=RELEASE_LOCK, concurrency=ConcurrencyMode.SERIALIZE)

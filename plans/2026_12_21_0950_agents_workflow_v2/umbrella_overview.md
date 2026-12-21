@@ -28,8 +28,8 @@
 | :---: | :--- | :---: | :---: | :--- |
 | **sub_01** | `sub_01_aw_sdk_markdown_and_prep` | Full Track | `Completed` | 前置 2 處底座微補丁（`dev` `CheckFinding.severity`、`core` `OPENCODE` 宿主方言）＋ `agents-workflow` 模組骨架、`sdk.py` 完整 DTO/Event 契約、`_byte_patch`、stdlib `frontmatter`/`affix`、AST 內建 `markdown` 適配與 `AW_VERIFY_MARKDOWN_REF` |
 | **sub_02** | `sub_02_aw_compiler_publisher_and_validator` | Full Track | `Completed` | 雙階段批次巨集編譯器、8 顆自貢獻巨集 `@task`、9 大靜態門禁、三層發布器（`output_uri` 分組、`release_manifest.json`、動態 `readonly` + 受管子目錄 `gitignore`、事件去重）、`compile/release/target/list` CLI 與 `dev` `check_validators` 驗證器 |
-| **sub_03** | `sub_03_aw_plan_engine_and_backlog` | Full Track | `In Progress` | Plan DAG 攤平器（`compile_dag` + `Composite@{param}` 廣播鎖定 + 唯一鍵）、`changelog.md` CST 讀寫器與防偽重驗、本機 `active_plan.json` 焦點、內建雙鉤子與 `aw.{discuss,revision,handoff,todo,r01..r05}`、`plan` 全指令（`override --skip\|--truncate`）＋ `roadmap`/`todo`/`queue` 與 3 支事件 |
-| **sub_04** | `sub_04_aw_base_assets_and_e2e` | Full Track | `Pending` | 遷移並徹底去領域化基座資產（5 規範、7 `*.tmpl.md` 模板、18 通用技能、17 插槽、4 宿主 `locales`、`contributes/{core,dev,agents-workflow}.json`）與 `P01..P08` / 基座 Plan E2E 驗證 |
+| **sub_03** | `sub_03_aw_plan_engine_and_backlog` | Full Track | `Completed` | Plan DAG 攤平器（`compile_dag` + `Composite@{param}` 廣播鎖定 + 唯一鍵）、`changelog.md` CST 讀寫器與防偽重驗、本機 `active_plan.json` 焦點、內建雙鉤子與 `aw.{discuss,revision,handoff,todo,r01..r05}`、`plan` 全指令（`override --skip\|--truncate`）＋ `roadmap`/`todo`/`queue` 與 3 支事件 |
+| **sub_04** | `sub_04_aw_base_assets_and_e2e` | Full Track | `In Progress` | 遷移並徹底去領域化基座資產（5 規範、7 `*.tmpl.md` 模板、18 通用技能、17 插槽、4 宿主 `locales`、`contributes/{core,dev,agents-workflow}.json`）與 `P01..P08` / 基座 Plan E2E 驗證 |
 | **sub_05** | `sub_05_aw_coding_module_and_e2e` | Full Track | `Pending` | 建立 `agents-workflow-coding`（`AwCodingConfig`、9 支純 SDK 門禁 `@task`、1 規範、8 模板、3 技能、8 跨模組參考檔、10 研發插槽與 11 基座注入，採雙層文檔對齊）、`S01..S08` / `P03`/`P05` 全鏈路 E2E 與 Windows 原生統一總驗收 |
 
 ---
@@ -38,6 +38,6 @@
 
 - [x] **里程碑 1 (`sub_01`)**：底座微補丁通過 `dev test` 且 `agents-workflow` SDK、`_byte_patch`、`frontmatter`/`affix` 與 `AW_VERIFY_MARKDOWN_REF` 單元自測全綠
 - [x] **里程碑 2 (`sub_02`)**：雙階段巨集編譯器、8 顆內建巨集、9 大靜態門禁、三層發布器與 `dev check` 外部驗證器整合全綠
-- [ ] **里程碑 3 (`sub_03`)**：Plan DAG 狀態機、`changelog.md` 防偽重驗、`on_resume` 閱後即焚與 `roadmap`/`todo`/`queue` 整合全綠
+- [x] **里程碑 3 (`sub_03`)**：Plan DAG 狀態機、`changelog.md` 防偽重驗、`on_resume` 閱後即焚與 `roadmap`/`todo`/`queue` 整合全綠
 - [ ] **里程碑 4 (`sub_04`)**：`agents-workflow` 18 通用技能 / 5 規範 / 7 模板 / 4 宿主詞庫完整落地，`P01..P08` 與 `dev build` / `install @build` 全綠
 - [ ] **里程碑 5 (`sub_05`)**：`agents-workflow-coding` 獨立模組與 `S01..S08` 全鏈路 E2E 完成，且 `core_v2/` 艙內 `core`/`dev`/`ast`/`agents-workflow`/`agents-workflow-coding` 五模組 `dev check --all --strict` 與 Windows 原生統一總驗收全綠
