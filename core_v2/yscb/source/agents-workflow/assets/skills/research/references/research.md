@@ -4,7 +4,7 @@
 
 ## 1. 五步調研執行檢核與節點契約
 
-每完成一個章節可即時執行 `yscb aw plan check` 驗證合規並貪婪推進帳本；全五步皆共用同一份 `R{NN}_{topic}.md`（由 `aw.r01_frame` 自動初始化）：
+每完成一個章節可即時執行 `@{task}("agents-workflow.plan_check")` 驗證合規並貪婪推進帳本；全五步皆共用同一份 `R{NN}_{topic}.md`（由 `aw.r01_frame` 自動初始化）：
 
 1. **`aw.r01_frame`（`§1` 命題拆解與評估判準）**：
    - 鎖定核心問題、硬性限制條件、明確非目標範圍（Out-of-Scope）與客觀評估指標（效能、複雜度、維護成本、風險等）。
@@ -27,12 +27,12 @@
 - **調研命題**：[1 行核心問題]
 - **核心結論**：[1~2 行首選建議、關鍵證據與主要翻盤風險]
 - **三出口建議**：
-  1. **出口 ① 升級實施**：於同計畫 `yscb aw plan add <工作流>` 原地銜接，或轉交 @{skill}("new-plan")
+  1. **出口 ① 升級實施**：於同計畫 `@{task}("agents-workflow.plan_add") <工作流>` 原地銜接，或轉交 @{skill}("new-plan")
   2. **出口 ② 長期儲備**：轉入 @{skill}("roadmap") 儲備藍圖，或以 @{skill}("todo") 登記微觀待辦
-  3. **出口 ③ 放棄歸檔**：記錄放棄理由，簽核後執行 `yscb aw plan archive` 歸檔
+  3. **出口 ③ 放棄歸檔**：記錄放棄理由，簽核後執行 `@{task}("agents-workflow.plan_archive")` 歸檔
 - **待確認事項**：請問是否採納上述結論並裁定採取哪一出口？
 ```
 
 ## 3. 拍板簽核與過站閉環
 
-開發者選定出口後，將結論與選定出口補記於 `R{NN}_{topic}.md` `§5`，勾選確認項 `- [x]`，並執行 `yscb aw plan check` 完成 `aw.r05_conclude` 過關，再依所選出口執行流轉。
+開發者選定出口後，將結論與選定出口補記於 `R{NN}_{topic}.md` `§5`，勾選確認項 `- [x]`，並執行 `@{task}("agents-workflow.plan_check")` 完成 `aw.r05_conclude` 過關，再依所選出口執行流轉。

@@ -21,8 +21,8 @@ YSCB 工作流嚴格區分「第一層宣告式源碼空間（Layer 1 SSOT）」
    - **生態系模組內建資產空間（僅模組開發時寫入）**：
      - 位於模組源碼 `assets/{skills,standards,templates,references}/` 與 `contributes/agents-workflow.json`。
 2. **第二層（編譯器自動投影之唯讀物化空間，嚴禁手動修改）**：
-   - 依活躍 `targets`（如 `antigravity`、`claude`、`opencode`、`codex`），由 `yscb aw release` 自動編譯並投影至目標宿主目錄（如 `.agents/skills/`、`.claude/skills/`、`.opencode/skills/`、根目錄 `AGENTS.md`/`CLAUDE.md` 受託管區塊及 `storage.local/agents-workflow/published/`）。
-   - **唯讀紅線**：任何對第二層物化檔案的直接手改，皆會在下次 `yscb aw release` 時被覆蓋抹除。
+   - 依活躍 `targets`（如 `antigravity`、`claude`、`opencode`、`codex`），由 `@{task}("agents-workflow.release_cmd")` 自動編譯並投影至目標宿主目錄（如 `.agents/skills/`、`.claude/skills/`、`.opencode/skills/`、根目錄 `AGENTS.md`/`CLAUDE.md` 受託管區塊及 `storage.local/agents-workflow/published/`）。
+   - **唯讀紅線**：任何對第二層物化檔案的直接手改，皆會在下次 `@{task}("agents-workflow.release_cmd")` 時被覆蓋抹除。
 
 ---
 
@@ -49,6 +49,7 @@ YSCB 工作流嚴格區分「第一層宣告式源碼空間（Layer 1 SSOT）」
   - `@{literal.begin}()@{path}("standard://AgentsStandards.md")@{literal.end}()`：解析任意 VFS URI 或 `skill://<id>/...` 為跨平台 POSIX 相對路徑（同步驗證 `skill://` 子路徑真實存在）。
   - `@{literal.begin}()@{locale}("agent_tool.view_file")@{literal.end}()`：依活躍宿主方言（`antigravity`/`claude`/`opencode`/`codex`）展開對應工具名詞。
   - `@{literal.begin}()@{skill}("discuss")@{literal.end}()`：依活躍宿主與前後綴設定輸出觸發語法（如 `/discuss`、`@discuss`、`$discuss`；傳 `raw=true` 輸出純有效名稱）。
+  - `@{literal.begin}()@{task}("agents-workflow.plan_check", detail="usage")@{literal.end}()`：直接讀取並單次編譯快取各已安裝模組之 `tasks.index.json` 與 `AwConfig.cli_prefix`（預設 `"auto"`，依 `yscb.host://` 相對 `project://` 自動推算 `python yscb.py` / `python <rel>/yscb.py`），支援 `detail="cmd|usage|brief|full"` 四檔純文字輸出（不自動包反引號）與編譯期靜態防斷鏈（無效 Task / `sdk_only` / 未安裝模組未包條件編譯守門一律報 Error；`SKILL.md` 主檔克制使用 `cmd`/`usage`/`brief`，`full` 限按需參考檔）。
 
 ### 2.3 已註冊 `locales/definition.json` 方言目錄與常見反模式
 
@@ -82,6 +83,6 @@ YSCB 工作流嚴格區分「第一層宣告式源碼空間（Layer 1 SSOT）」
    - 向 Markdown 表格插槽（如 `AGENTS_SKILL_ROUTING`、`WORKFLOW_PLAN_TYPES`、`RESEARCH_TYPES`）宣告 `inserts` 時，注入內容**必須為合法的單行兩欄（或對應欄數）Markdown 表格列**（例如 ``| **觸發條件** | `@{literal.begin}()@{skill}("...")@{literal.end}()` |``），嚴禁注入標題或獨立段落破壞表格渲染。
 2. **強制三步靜態驗收守門 (3-Step Verification Gate — 0 Errors / 0 Warnings)**：
    凡新增或修改第一層技能、標準、模板或 `contribute.json` 後，依序執行以下驗證且必須達 **0 Errors / 0 Warnings**：
-   - **步驟 ①（乾編譯與 9 大靜態門禁）**：`yscb aw compile` — 攔截未定義巨集、Schema 違規、未註冊 Locale 鍵、YAML Frontmatter 錯誤、無效 `skill://` 子路徑與孤兒 `references/*.md`。**若出現任何 Error 或 Warning，嚴禁放行至下一步，必須原地修復第一層源檔並重驗！**
-   - **步驟 ②（正式多宿主物化發布）**：`yscb aw release` — 將通過驗證之資產冪等寫入所有活躍宿主目標與 `published/` 空間。
-   - **步驟 ③（模組開發者嚴格合約檢查）**：`yscb dev check <module> --strict` — 模組源碼開發時必跑，同步驗證 `contributes/agents-workflow.json` 之 `actions`/`composites`/`wires` 拓撲無環性、Hook Task 存在性與乾編譯零警告。
+   - **步驟 ①（乾編譯與靜態門禁）**：`@{task}("agents-workflow.compile_cmd")` — 攔截未定義巨集、Schema 違規、未註冊 Locale 鍵、YAML Frontmatter 錯誤、無效 `skill://` 子路徑、失效 `@{literal.begin}()@{task}@{literal.end}()` 引用與孤兒 `references/*.md`。**若出現任何 Error 或 Warning，嚴禁放行至下一步，必須原地修復第一層源檔並重驗！**
+   - **步驟 ②（正式多宿主物化發布）**：`@{task}("agents-workflow.release_cmd")` — 將通過驗證之資產冪等寫入所有活躍宿主目標與 `published/` 空間。
+   - **步驟 ③（模組開發者嚴格合約檢查）**：`@{if.begin}(module="dev")@{task}("dev.check") <module> --strict@{if.else}()python yscb.py dev check <module> --strict@{if.end}()` — 模組源碼開發時必跑，同步驗證 `contributes/agents-workflow.json` 之 `actions`/`composites`/`wires` 拓撲無環性、Hook Task 存在性與乾編譯零警告。

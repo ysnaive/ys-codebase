@@ -4,8 +4,8 @@
 
 ## 1. 載體與凍結機制
 
-- **載體**：計畫目錄下之 `handoff.md`（範本 `@{path}("template://handoff.tmpl.md")`），由 `yscb aw plan insert aw.handoff` 於當前活躍前沿之前插隊並自動配發 `@01`/`@02` 序號。
-- **停駐 `Paused` 狀態**：寫妥 `handoff.md` 後執行 `yscb aw plan check`，引擎會以 AST 驗證檔案非空、無殘留佔位符與模板註解；驗證通過後因 `aw.handoff` 綁定 `on_resume` 鉤子，步階會安全停駐於 `Paused` 狀態（不會提前標記 `[x]`），等待新對話消費。
+- **載體**：計畫目錄下之 `handoff.md`（範本 `@{path}("template://handoff.tmpl.md")`），由 `@{task}("agents-workflow.plan_insert") aw.handoff` 於當前活躍前沿之前插隊並自動配發 `@01`/`@02` 序號。
+- **停駐 `Paused` 狀態**：寫妥 `handoff.md` 後執行 `@{task}("agents-workflow.plan_check")`，引擎會以 AST 驗證檔案非空、無殘留佔位符與模板註解；驗證通過後因 `aw.handoff` 綁定 `on_resume` 鉤子，步階會安全停駐於 `Paused` 狀態（不會提前標記 `[x]`），等待新對話消費。
 
 ## 2. `handoff.md` 五段式高密度交接契約
 
@@ -17,10 +17,10 @@
 4. **高密度上下文交接 (`Compressed Task Context`)**：將本輪對話已與開發者確認、但**尚未寫入正式規格檔**的具體拆解清單、歸戶映射、口頭共識與已查明之檔案行號座標高密度壓縮內嵌於此；**嚴禁僅寫「已完成 N 項分析」等空泛摘要**。
 5. **下一次接手第 1 步 (`Immediate Next Actions`)**：明確寫出新對話消費本檔後第一個要讀取的檔案或執行的具體指令，嚴禁寫「繼續開發」等模糊字眼。
 
-## 3. 閱後即焚與無快照恢復膠囊 (`yscb aw plan resume`)
+## 3. 閱後即焚與無快照恢復膠囊 (`@{task}("agents-workflow.plan_resume")`)
 
-- **有 `handoff.md`（暫停消費路徑）**：新對話呼叫 `yscb aw plan resume [-p <plan>]` 時，系統先重驗 `handoff.md` 門禁，隨後於終端輸出完整交接全文、**物理刪除 `handoff.md`**、將 `aw.handoff` 標記為 `[x]`（並清空檔案綁定，使後續 `plan check` 防篡改重驗永久免疫），前沿自動恢復至原中斷步階。
-- **無 `handoff.md`（確定性恢復膠囊路徑）**：若當前前沿並非暫停中之 `aw.handoff`，`yscb aw plan resume` 會直接由 `changelog.md`、現有討論／規格檔之 `DR-XX` 決策、未勾選核取方塊與最近 3 筆審計事件萃取確定性恢復膠囊，協助零盲讀重建上下文。
+- **有 `handoff.md`（暫停消費路徑）**：新對話呼叫 `@{task}("agents-workflow.plan_resume") [-p <plan>]` 時，系統先重驗 `handoff.md` 門禁，隨後於終端輸出完整交接全文、**物理刪除 `handoff.md`**、將 `aw.handoff` 標記為 `[x]`（並清空檔案綁定，使後續 `plan check` 防篡改重驗永久免疫），前沿自動恢復至原中斷步階。
+- **無 `handoff.md`（確定性恢復膠囊路徑）**：若當前前沿並非暫停中之 `aw.handoff`，`@{task}("agents-workflow.plan_resume")` 會直接由 `changelog.md`、現有討論／規格檔之 `DR-XX` 決策、未勾選核取方塊與最近 3 筆審計事件萃取確定性恢復膠囊，協助零盲讀重建上下文。
 
 ## 4. 紀律紅線
 

@@ -11,17 +11,17 @@ description: 管理第零公理計畫生命週期、帳本推進與標準交付�
 
 - **工作目錄空間**：進行中計畫位於 `@{path}("workflow.plans://")`；歷史封存位於 `@{path}("workflow.archived://")`（結案後唯讀）；路線圖與待辦位於 `@{path}("workflow.roadmap://")`。
 - **唯一真理帳本 (`changelog.md`)**：步階以 `[ ]` 待執行、`[/]` 當前前沿、`[x]` 驗過、`[-]` 授權跳過標記，並維護倒序審計紀錄表（`> 模型：` 僅填當輪平台明確宣告之名稱，無宣告填 `Unknown`）。
-- **核心 CLI 閉環**（工作區內一律以 `python yscb.py` 或 Linux/macOS `python3 yscb.py` 呼叫，下簡寫為 `yscb`）：
-  - 查狀態與鎖定焦點：`yscb aw plan status`、`yscb aw plan current`、`yscb aw plan set-active <plan|none>`。
-  - 立項與動態調度：`yscb aw plan new <slug> -s <node...>`、`plan add <node...>`（隊尾追加）、`plan insert <node...>`（前沿插隊）、`workflow list|show <node>`。
-  - 過站守門與檢索：`yscb aw plan check [plan]`（重驗已過步階防篡改並貪婪推進前沿）、`plan resume [plan]`、`plan search <query> [--dr]`。
-  - 授權覆寫與歸檔（`[GATED]`）：`yscb aw plan override --skip|--truncate -m "<理由>"`、`yscb aw plan archive [plan]`。
-- **母傘主從計畫（最多兩層約束）**：大型多子任務主計畫於頂層建立 `umbrella_overview.md`（範本 `@{path}("template://umbrella_overview.tmpl.md")`），透過 `yscb aw plan new <sub_slug> --parent <plan>` 建立 `sub_XX` 子計畫；支援預先規劃型與增量演進型，子計畫啟用/結案須同步回填主計畫矩陣與里程碑。**絕對禁止三層以上嵌套**。
+- **核心 CLI 閉環**（已依專案結構自動展開啟動入口，Linux/macOS 可將開頭 `python` 替換為 `python3`；涉及寫入或過站之指令一律帶入 `--model "<當輪宣告模型>"`）：
+  - 查狀態與鎖定焦點：`@{task}("agents-workflow.plan_status")`、`@{task}("agents-workflow.plan_current")`、`@{task}("agents-workflow.plan_set_active", detail="usage")`
+  - 立項與動態調度：`@{task}("agents-workflow.plan_new", detail="usage")`、`@{task}("agents-workflow.plan_add", detail="usage")`、`@{task}("agents-workflow.plan_insert", detail="usage")`、`@{task}("agents-workflow.workflow_list")`、`@{task}("agents-workflow.workflow_show", detail="usage")`
+  - 過站守門與檢索：`@{task}("agents-workflow.plan_check", detail="usage")`（重驗已過步階防篡改、貪婪推進並**自動腳手架下一前沿模板**，無須手動 `ls` 模板目錄）、`@{task}("agents-workflow.plan_resume", detail="usage")`、`@{task}("agents-workflow.plan_search", detail="usage")`
+  - 授權覆寫與歸檔（`[GATED]`）：`@{task}("agents-workflow.plan_override", detail="usage")`、`@{task}("agents-workflow.plan_archive", detail="usage")`
+- **母傘主從計畫（最多兩層約束）**：大型多子任務主計畫於頂層建立 `umbrella_overview.md`（範本 `@{path}("template://umbrella_overview.tmpl.md")`），透過 `@{task}("agents-workflow.plan_new") <sub_slug> --parent <plan>` 建立 `sub_XX` 子計畫；支援預先規劃型與增量演進型，子計畫啟用/結案須同步回填主計畫矩陣與里程碑。**絕對禁止三層以上嵌套**。
 
 ## 2. 極精簡 Session 回覆節流與 End Turn 鐵律
 
 1. **實體檔案為唯一真理 (SSOT)**：所有規格、決策、分析與驗證細節一律落檔，對話區嚴禁全文重複、大段內容傾倒或冗長轉述。
-2. **強制極簡卡片與 End Turn**：完成節點產物並執行 `yscb aw plan check` 後，對話僅呈遞 5~10 行極簡狀態卡（產出路徑、核心摘要、關鍵決策/待確認項、下一步詢問），並**立即 End Turn 等待確認**（僅經顯式授權之 @{skill}("auto") 連續區間例外）。
+2. **強制極簡卡片與 End Turn**：完成節點產物並執行 `@{task}("agents-workflow.plan_check")` 後，對話僅呈遞 5~10 行極簡狀態卡（產出路徑、核心摘要、關鍵決策/待確認項、下一步詢問），並**立即 End Turn 等待確認**（僅經顯式授權之 @{skill}("auto") 連續區間例外）。
 
 ## 3. 生命週期工作流中樞分流 (Lifecycle Hub Routing)
 
@@ -34,7 +34,7 @@ description: 管理第零公理計畫生命週期、帳本推進與標準交付�
 ## 4. 前置手冊強制閱讀與通用節點契約
 
 > [!IMPORTANT]
-> 推進任何前沿步階前，**強制先精讀** `yscb aw plan check` / `plan resume` 回報之 `Guide:` 對應參考手冊或下方契約，嚴禁憑記憶盲目推進。
+> 推進任何前沿步階前，**強制先精讀** `@{task}("agents-workflow.plan_check")` / `@{task}("agents-workflow.plan_resume")` 回報之 `Guide:` 對應參考手冊或下方契約，嚴禁憑記憶盲目推進。
 
 - 需求釐清與決策對齊 (`aw.discuss`)：[discuss.md](./references/discuss.md)
 - 單步快速迭代修訂 (`aw.revision`)：[revision.md](./references/revision.md)
@@ -57,6 +57,6 @@ description: 管理第零公理計畫生命週期、帳本推進與標準交付�
 
 ## 常見踩坑指南 (Gotchas)
 
-- **切勿手動竄改 `changelog.md` 勾選狀態繞過門禁**：`yscb aw plan check` 具備前置步階防篡改重驗（`ANTI_TAMPER`），擅自改寫 `[x]` 或事後刪改已過站產物將觸發前沿自動退回。
-- **切勿未經授權自行跳過或截斷步階**：`yscb aw plan override` 與 `plan archive` 皆屬 `[GATED]` 守門操作，必先呈報開發者獲明確許可並附具真實理由 `-m`。
+- **切勿手動竄改 `changelog.md` 勾選狀態繞過門禁**：`@{task}("agents-workflow.plan_check")` 具備前置步階防篡改重驗（`ANTI_TAMPER`），擅自改寫 `[x]` 或事後刪改已過站產物將觸發前沿自動退回。
+- **切勿未經授權自行跳過或截斷步階**：`@{task}("agents-workflow.plan_override")` 與 `@{task}("agents-workflow.plan_archive")` 皆屬 `[GATED]` 守門操作，必先呈報開發者獲明確許可並附具真實理由 `-m`。
 - **切勿對 `sub_XX` 子計畫開啟第三層嵌套**：若任務粒度過大，應拆分為同一主計畫下之平行 `sub_XX` 子計畫而非深層嵌套。

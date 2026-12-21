@@ -7,7 +7,7 @@ code.P03 執行檢核表：
 - [ ] 1. 對照 P01 (FR/EC) 與 P02 組件邊界，定義所有新增／異動公開與跨模組介面簽名
 - [ ] 2. 寫明每個介面之前置條件 (Pre-conditions)、後置保證 (Post-conditions) 與顯式例外契約
 - [ ] 3. 排定 Bottom-Up 無環依賴實作順序 (DAG)，作為 P04/P05 任務拆解骨幹
-- [ ] 4. 寫入產物並執行 yscb aw plan check 過站，呈遞極簡狀態卡後立即 End Turn
+- [ ] 4. 寫入產物並執行 @{task}("agents-workflow.plan_check") 過站，呈遞極簡狀態卡後立即 End Turn
 ```
 
 ## 1. 產物載體與核心紅線
@@ -29,7 +29,7 @@ code.P03 執行檢核表：
 
 ## 3. Phase 03 結束 Checkpoint
 
-實機跑過 `yscb aw plan check` 後，對話僅呈遞極簡狀態卡並**立即 End Turn**：
+實機跑過 `@{task}("agents-workflow.plan_check")` 後，對話僅呈遞極簡狀態卡並**立即 End Turn**：
 
 ```markdown
 ### 🔌 code.P03 介面與例外契約已落檔

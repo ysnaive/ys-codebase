@@ -33,6 +33,8 @@
 | **sub_05** | `sub_05_aw_coding_module_and_e2e` | Full Track | `Completed` | 建立 `agents-workflow-coding`（`AwCodingConfig`、9 支純 SDK 門禁 `@task`、1 規範、8 模板、3 技能、9 跨模組參考檔、10 研發插槽與 11 基座注入，採雙層文檔對齊）、`S01..S08` / `P03`/`P05` 全鏈路 E2E 與 Windows 原生統一總驗收 |
 | **sub_06** | `sub_06_aw_engine_gates_hardening` | Full Track | `Completed` | 依 v1 vs v2 軸 A 審計結果全面加固引擎、編譯器、發布器、門禁與 Plan/Backlog CLI（3 P0 + 7 P1 + 全量 P2 DX 補齊與回歸測試） |
 | **sub_07** | `sub_07_aw_assets_content_hydration` | Full Track | `Completed` | 依軸 B/C 審計結果完整回填 6 份規範、16 份模板（含 `umbrella_overview.tmpl.md`）與 21 顆技能／參考手冊之實戰血肉，並完成編譯器 `region_cache` 效能加固與 Windows 原生總驗收 |
+| **sub_08** | `sub_08_ab_benchmark_research` | Research | `Completed` | 以真實專案 `yslib.net` 建立雙盲對等沙盒執行 Round 1（5 場）與 Round 2 三大跨領域進階 A/B 實測（8 場），完成 4 項實戰修補驗證（CLI 100% 命中、Input -24.3%、Cache -26.4%）並收斂出口 ① 轉立 `sub_09` |
+| **sub_09** | `sub_09_aw_task_macro_and_ux_polish` | Full Track | `Completed` | 導入編譯期 `@{task}("<module.task_id>", detail="cmd\|usage\|brief\|full")` 巨集、`cli_prefix: "auto"` 自動入口推算、`tasks.index.json` 靜態防斷鏈與全數 68 份資產＋`contributes` 零漏遷遷移 |
 
 ---
 
@@ -45,3 +47,5 @@
 - [x] **里程碑 5 (`sub_05`)**：`agents-workflow-coding` 獨立模組與 `S01..S08` 全鏈路 E2E 完成，且 `core_v2/` 艙內 `core`/`dev`/`ast`/`agents-workflow`/`agents-workflow-coding` 五模組 `dev check --all --strict` 與 Windows 原生統一總驗收全綠
 - [x] **里程碑 6 (`sub_06`)**：軸 A 全數 3 P0 + 7 P1 + P2 引擎／門禁／CLI 加固落地並通過全量回歸測試
 - [x] **里程碑 7 (`sub_07`)**：軸 B/C 6 規範 + 16 模板 + 21 技能與參考手冊血肉回填完成，五模組 `dev check --all --strict` 與 Windows 原生總驗收全綠
+- [x] **里程碑 8 (`sub_08`)**：完成 AW 1.x vs 2.0 雙盲對等 A/B 實測（Round 1 + Round 2 共 13 場）量化歸因與 R01 調研定稿
+- [x] **里程碑 9 (`sub_09`)**：`@{task}` 編譯巨集、`cli_prefix: "auto"` 入口推算與全數資產零漏遷遷移落地，通過 5 模組 `dev check --all --strict`、`aw compile`/`release` 與盲眼審計清零

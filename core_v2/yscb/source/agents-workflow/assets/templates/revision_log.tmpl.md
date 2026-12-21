@@ -3,7 +3,7 @@
 > **建立日期**：[YYYY-MM-DD]  
 > **狀態帳本**：[changelog.md](./changelog.md)  
 
-> **快速迭代守門**：每次 `aw.revision` 對應一筆遞增 `### [REV-XX]` 區段；所有欄位皆須填寫具體事實不得留空，完成變更、相關 `docs/` 同步與回歸驗證後勾選 `- [x]`，並執行 `yscb aw plan check` 通關。若修改超出單步可控範圍或涉及公開契約變更，請改以 `yscb aw plan add` 升級標準流程。
+> **快速迭代守門**：每次 `aw.revision` 對應一筆遞增 `### [REV-XX]` 區段；所有欄位皆須填寫具體事實不得留空，完成變更、相關 `docs/` 同步與回歸驗證後勾選 `- [x]`，並執行 `@{task}("agents-workflow.plan_check")` 通關。若修改超出單步可控範圍或涉及公開契約變更，請改以 `@{task}("agents-workflow.plan_add")` 升級標準流程。
 
 ---
 

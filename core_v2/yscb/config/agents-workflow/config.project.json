@@ -11,5 +11,6 @@
     "antigravity"
   ],
   "skill_postfix": "",
-  "skill_prefix": ""
+  "skill_prefix": "",
+  "cli_prefix": "auto"
 }

@@ -16,6 +16,7 @@
 
 | 日期時間 | 類型 | 模型 | 摘要 |
 | :--- | :---: | :--- | :--- |
+| 2026-12-21 16:39 | `PHASE` | Unknown | sub_08 調研與 sub_09 @{task} 巨集及全量資產遷移結案，主計畫 9/9 子計畫全數 Completed |
 | 2026-12-21 14:38 | `PHASE` | Unknown | All 7 sub-plans (sub_01..sub_07) completed and verified on Windows native NTFS |
 | 2026-12-21 12:12 | `PHASE` | Unknown | All 5 sub-plans completed and Windows NTFS accepted; umbrella agents_workflow_v2 closed |
 | 2026-12-21 10:12 | `PHASE` | Unknown | sub_01 結案完成，啟動 sub_02 編譯器與發布器 |

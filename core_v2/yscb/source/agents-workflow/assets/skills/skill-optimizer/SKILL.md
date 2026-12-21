@@ -61,7 +61,7 @@ skill-optimizer 四階段進度檢核表：
 
 ### 階段三：無損重構與編譯驗證
 
-獲確認後讀取 [refactoring-patterns.md](./references/refactoring-patterns.md)（若屬 YSCB 託管技能，一併載入 `@{path}("standard://YscbSkillDesignToolStandards.md")`）執行重構：重寫雙軌 `description`、下沉長表至單層 `references/`、替換硬編碼工具名與路徑巨集、保護所有 `@{literal.begin}()@{slot}(...)@{literal.end}()`；完成後透過 `@{locale}("agent_tool.run_command")` 執行 `yscb aw compile` 與 `yscb aw release --dry-run` 確認 0 Error / 0 Warning。
+獲確認後讀取 [refactoring-patterns.md](./references/refactoring-patterns.md)（若屬 YSCB 託管技能，一併載入 `@{path}("standard://YscbSkillDesignToolStandards.md")`）執行重構：重寫雙軌 `description`、下沉長表至單層 `references/`、替換硬編碼工具名與路徑巨集、保護所有 `@{literal.begin}()@{slot}(...)@{literal.end}()`；完成後透過 `@{locale}("agent_tool.run_command")` 執行 `@{task}("agents-workflow.compile_cmd")` 與 `@{task}("agents-workflow.release_cmd") --dry-run` 確認 0 Error / 0 Warning。
 
 ### 階段四：分流收尾
 

@@ -53,6 +53,7 @@ class AwConfig:
     skill_prefix: str = ""
     skill_postfix: str = ""
     enable_entry_projection: bool = True
+    cli_prefix: str = "auto"
     paths: AwPathsConfig = field(default_factory=AwPathsConfig)
 
 

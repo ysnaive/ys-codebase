@@ -32,9 +32,9 @@ description: 執行需求邊界釐清、由近及遠排查、5-Whys 根因分析
 
 ```markdown
 discuss 歸因與討論檢核表：
-- [ ] 步驟 1：立即停手停止試錯；若為途中遇阻插隊，執行 `yscb aw plan insert aw.discuss@<topic>`，收集現場與 5-Whys 根因
+- [ ] 步驟 1：立即停手停止試錯；若為途中遇阻插隊，執行 `@{task}("agents-workflow.plan_insert") aw.discuss@<topic> --model "<Model>"`，收集現場與 5-Whys 根因
 - [ ] 步驟 2：擬定 2~3 種候選方案（含影響範疇、Trade-offs 與三大範疇出口），輸出極簡討論卡並立即 End Turn
-- [ ] 步驟 3：獲拍板後將 DR-XX 寫入 `discuss_<topic>.md`、回填受影響前置產物並執行 `yscb aw plan check` 再恢復執行
+- [ ] 步驟 3：獲拍板後將 DR-XX 寫入 `discuss_<topic>.md`、回填受影響前置產物並執行 `@{task}("agents-workflow.plan_check", detail="usage")` 再恢復執行
 ```
 
 ### 步驟 1：現場取證、5-Whys 根因與支柱一盲眼探索
@@ -57,7 +57,7 @@ discuss 歸因與討論檢核表：
 ```
 
 ### 步驟 3：決策固化與前置產物回填
-- 獲開發者明確拍板後，於 `discuss_<topic>.md` 登載標準 `DR-XX` 並勾選確認項 `[x]`；同步回填所有受該決策影響之前置計畫產物以維持追溯一致，再執行 `yscb aw plan check` 過關後恢復後續步階。
+- 獲開發者明確拍板後，於 `discuss_<topic>.md` 登載標準 `DR-XX` 並勾選確認項 `[x]`；同步回填所有受該決策影響之前置計畫產物以維持追溯一致，再執行 `@{task}("agents-workflow.plan_check", detail="usage")` 過關後恢復後續步階。
 
 ## 常見踩坑指南 (Gotchas)
 

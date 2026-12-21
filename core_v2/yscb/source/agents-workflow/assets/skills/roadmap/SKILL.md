@@ -14,22 +14,22 @@ description: 管理長期路線圖技術儲備提案（workflow.roadmap://），
 
 1. **時序與顆粒度分流**：凡近期可執行、綁定具體檔案或短期修繕之工作歸入 @{skill}("todo")；`@{path}("workflow.roadmap://")` **專責存放中長期跨模組演進與高階架構藍圖**。
 2. **高階抽象敘述、去現況耦合與反陪跑**：撰寫 `{topic}.md` 必須聚焦願景、語意目標、架構不變量與前置解鎖條件（維持討論定調層級抽象）；**嚴禁混入易腐敗之暫態實作現況（如具體行號、暫時旗標或私有實作細節）**，亦**嚴禁硬湊無意義陪跑方案**。
-3. **CLI 優先掃描 (`CLI-First`)**：優先執行 `yscb aw roadmap list` 取得全部提案之主題、狀態與日期摘要，嚴禁盲目逐檔全文翻讀。
-4. **立項即物理遷入 (`Consume-on-Promote`)**：晉升立項一律透過 `yscb aw roadmap promote` 將 `{topic}.md` **物理搬移**為目標計畫內之 `roadmap.md`，使儲備庫永遠維持 100% 純淨未立項狀態。
+3. **CLI 優先掃描 (`CLI-First`)**：優先執行 `@{task}("agents-workflow.roadmap_list")` 取得全部提案之主題、狀態與日期摘要，嚴禁盲目逐檔全文翻讀。
+4. **立項即物理遷入 (`Consume-on-Promote`)**：晉升立項一律透過 `@{task}("agents-workflow.roadmap_promote")` 將 `{topic}.md` **物理搬移**為目標計畫內之 `roadmap.md`，使儲備庫永遠維持 100% 純淨未立項狀態。
 5. **只推薦、開發者定奪**：Agent 僅客觀篩選並呈報依據，**嚴禁未經明確授權自行執行 `roadmap promote`**。
 
 ## 2. 執行檢核表
 
 ```markdown
 roadmap 執行檢核表：
-- [ ] 步驟 1：執行 `yscb aw roadmap list` 取得儲備庫清單（若為提案入庫，則依範本撰寫抽象提案檔）
-- [ ] 步驟 2：執行 `yscb aw plan status` 比對現有進度與前置解鎖條件，篩選 1~2 項最佳成熟候選
+- [ ] 步驟 1：執行 `@{task}("agents-workflow.roadmap_list")` 取得儲備庫清單（若為提案入庫，則依範本撰寫抽象提案檔）
+- [ ] 步驟 2：執行 `@{task}("agents-workflow.plan_status")` 比對現有進度與前置解鎖條件，篩選 1~2 項最佳成熟候選
 - [ ] 步驟 3：呈遞極簡路線圖推薦卡並立即 End Turn 等待開發者授權
-- [ ] 步驟 4：獲授權後執行 `yscb aw roadmap promote`，並於晉升後之計畫目錄原地推進後續步階
+- [ ] 步驟 4：獲授權後執行 `@{task}("agents-workflow.roadmap_promote", detail="usage")`，並於晉升後之計畫目錄原地推進後續步階
 ```
 
 ### 步驟 1 & 2：盤點比對或新增提案
-- **掃描與成熟度比對**：執行 `yscb aw roadmap list` 與 `yscb aw plan status`，檢視各提案前置依賴與啟動成熟度，篩選出 1~2 項客觀契合當前時機之候選。
+- **掃描與成熟度比對**：執行 `@{task}("agents-workflow.roadmap_list")` 與 `@{task}("agents-workflow.plan_status")`，檢視各提案前置依賴與啟動成熟度，篩選出 1~2 項客觀契合當前時機之候選。
 - **新增儲備提案**：讀取範本 `@{path}("template://roadmap.tmpl.md")`，依核心原則 2 撰寫抽象願景、前置成熟度條件與風險輪廓，落檔於 `@{path}("workflow.roadmap://")/{topic}.md`。
 
 ### 步驟 3：極簡路線圖推薦卡（強制 End Turn）
@@ -39,14 +39,12 @@ roadmap 執行檢核表：
 - **儲備庫現況**：共掃描 `[N]` 項待啟動提案
 - **推薦啟動項**：`{topic}.md`（狀態 / 成熟度依據）
 - **核心價值與時機**：[1~2 行客觀效益與前置條件已成熟之依據]
-- **待確認事項**：請問是否授權執行 `yscb aw roadmap promote {topic}` 立項，或附掛至既有計畫？
+- **待確認事項**：請問是否授權執行 `@{task}("agents-workflow.roadmap_promote") {topic}` 立項，或附掛至既有計畫？
 ```
 
 ### 步驟 4：物理晉升立項 (`Consume-on-Promote`)
-- **建立全新計畫**（預設起手 `aw.discuss`，可用 `-s` 指定步階）：
-  `yscb aw roadmap promote <topic> [--slug <slug>] [-s <step>...] [--model "<Model>"]`
-- **附掛至既有計畫／子計畫**：
-  `yscb aw roadmap promote <topic> --plan <existing_plan_selector> [--model "<Model>"]`
+- **建立全新計畫或附掛至既有計畫／子計畫**：
+  `@{task}("agents-workflow.roadmap_promote", detail="usage")`
 - **原地復用鐵律**：晉升為新計畫後，直接於該已建立之計畫目錄依 @{skill}("new-plan") / @{skill}("workflow-sop") 原地擴充步階，**嚴禁另建第二個重複目錄**。
 
 ## 常見踩坑指南 (Gotchas)

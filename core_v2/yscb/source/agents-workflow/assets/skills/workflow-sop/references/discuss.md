@@ -4,14 +4,14 @@
 
 ## 1. 載體與執行檢核表
 
-- **載體**：計畫目錄下之 `discuss_{param}.md`（預設 `discuss_init.md`，由 `yscb aw plan new/add/insert aw.discuss[@<topic>]` 依範本 `@{path}("template://discuss.tmpl.md")` 自動初始化）。
+- **載體**：計畫目錄下之 `discuss_{param}.md`（預設 `discuss_init.md`，由 `@{task}("agents-workflow.plan_new")` / `@{task}("agents-workflow.plan_add")` / `@{task}("agents-workflow.plan_insert")`（帶 `aw.discuss[@<topic>]`） 依範本 `@{path}("template://discuss.tmpl.md")` 自動初始化）。
 
 ```markdown
 aw.discuss 執行檢核表：
 - [ ] 1. 掃描核心背景、既有資產復用性、預設副作用、生命週期回退、跨切面不變量與顯式排除邊界
 - [ ] 2. 將存在真實歧義或風險之維度收斂為高密度選擇題（附推薦預設解）向開發者確認
 - [ ] 3. 寫入 discuss_{param}.md（含背景目標、排除邊界與編號化 DR-01..NN），清零所有佔位符與 HTML 註解
-- [ ] 4. 獲開發者確認後勾選確認項 `[x]`，執行 `yscb aw plan check` 過關並輸出極簡討論卡 End Turn
+- [ ] 4. 獲開發者確認後勾選確認項 `[x]`，執行 `@{task}("agents-workflow.plan_check")` 過關並輸出極簡討論卡 End Turn
 ```
 
 ## 2. 挑刺審計員角色與防放水原則
@@ -27,7 +27,7 @@ aw.discuss 執行檢核表：
 ## 3. 決策固化與過站門禁
 
 - 所有經開發者拍板之核心結論須編號紀錄為 `DR-01`、`DR-02`...，作為後續步階之唯一決策溯源基準。
-- `yscb aw plan check` 會驗證 `discuss_{param}.md` 無殘留佔位符、無模板 HTML 註解且所有待確認核取方塊皆已勾選 `[x]`；仍有未勾選項時會回報 `IN_PROGRESS` 並停留在前沿。
+- `@{task}("agents-workflow.plan_check")` 會驗證 `discuss_{param}.md` 無殘留佔位符、無模板 HTML 註解且所有待確認核取方塊皆已勾選 `[x]`；仍有未勾選項時會回報 `IN_PROGRESS` 並停留在前沿。
 - 開發者尚未明確拍板前，**嚴禁搶先勾選確認項 `[x]`**。
 
 ## 4. 極簡討論確認卡（強制 End Turn）

@@ -24,6 +24,7 @@ from agents_workflow.builtins_macros import (
     eval_macro_locale,
     eval_macro_skill,
     eval_macro_slot,
+    eval_macro_task,
 )
 from agents_workflow.frontmatter import (
     has_frontmatter_delimiters,
@@ -217,6 +218,155 @@ class TestAwFoundationPrimitives(LogicalTestFixture):
             ),
         )
         self.assertEqual(sk_res.values["c_sk"], "/yscb-workflow-sop")
+
+    def test_macro_task_four_details_cli_prefix_and_static_guards(self) -> None:
+        aw_idx = {
+            "module_id": "agents-workflow",
+            "module_aliases": ["aw"],
+            "tasks": [
+                {
+                    "task_id": "agents-workflow.plan_check",
+                    "command_path": ["plan", "check"],
+                    "exposure": "cli_and_sdk",
+                    "security_tier": "safe",
+                    "summary": "Re-verify passed steps",
+                    "args": [{"name": "plan", "type": "str", "required": False, "summary": "Plan selector"}],
+                    "options": [
+                        {"short": "p", "long_name": "plan", "type": "str", "required": False, "summary": "Override"},
+                        {"short": None, "long_name": "model", "type": "str", "required": False, "summary": "Model name"},
+                    ],
+                },
+                {
+                    "task_id": "agents-workflow.verify_markdown",
+                    "command_path": [],
+                    "exposure": "sdk_only",
+                    "security_tier": "safe",
+                    "summary": "Internal SDK verifier",
+                },
+            ],
+        }
+        core_idx = {
+            "module_id": "core",
+            "module_aliases": [],
+            "tasks": [
+                {
+                    "task_id": "core.status",
+                    "command_path": ["status"],
+                    "exposure": "cli_and_sdk",
+                    "security_tier": "safe",
+                    "summary": "Show workspace status",
+                    "args": [],
+                    "options": [],
+                },
+                {
+                    "task_id": "core.watcher",
+                    "command_path": [],
+                    "exposure": "cli_and_sdk",
+                    "security_tier": "safe",
+                    "summary": "Daemon watcher",
+                },
+            ],
+        }
+
+        def _make_mctx(host_dir: str, proj_dir: str, cli_prefix: str = "auto", donor: tuple[str, dict] | None = None) -> BuiltinMacroContext:
+            vfs_files = {
+                "module://agents-workflow/tasks.index.json": json.dumps(aw_idx),
+                "module://core/tasks.index.json": json.dumps(core_idx),
+            }
+            phys_map = {"yscb.host://": host_dir, "project://": proj_dir}
+            fake_vfs = SimpleNamespace(
+                exists=lambda u: str(u) in vfs_files,
+                read_text=lambda u: vfs_files[str(u)],
+                try_get_physical_path=lambda u: phys_map.get(str(u)),
+            )
+            return BuiltinMacroContext(
+                ctx=SimpleNamespace(vfs=fake_vfs),  # type: ignore[arg-type]
+                aw_config=aw_sdk.AwConfig(release_targets=(), language="zh", cli_prefix=cli_prefix),
+                tokens={},
+                inserts=(),
+                insert_owners=(),
+                targets={},
+                skills={},
+                live_skills=frozenset(),
+                eff_skill_names={},
+                locale_def_keys=frozenset(),
+                locale_dialect_keys={},
+                donor_tasks_index=donor,
+            )
+
+        src_u = SemanticUri.parse("project://doc.md")
+        # 1. Nested cabin host_dir (project/core_v2) + all 4 details + alias=False + core.* no group prefix
+        m_nest = _make_mctx("/repo/core_v2", "/repo")
+        res = eval_macro_task(
+            m_nest,
+            aw_sdk.MacroEvalRequest(
+                macro_name="task",
+                stage="stage2",
+                items=(
+                    aw_sdk.MacroCallItem("c_cmd", src_u, src_u, 1, "prose", (), args=("agents-workflow.plan_check",)),
+                    aw_sdk.MacroCallItem("c_noalias", src_u, src_u, 2, "prose", (), args=("agents-workflow.plan_check", "cmd", False)),
+                    aw_sdk.MacroCallItem("c_usage", src_u, src_u, 3, "prose", (), args=("agents-workflow.plan_check", "usage")),
+                    aw_sdk.MacroCallItem("c_brief", src_u, src_u, 4, "prose", (), args=("agents-workflow.plan_check", "brief")),
+                    aw_sdk.MacroCallItem("c_full", src_u, src_u, 5, "prose", (), args=("agents-workflow.plan_check", "full")),
+                    aw_sdk.MacroCallItem("c_core", src_u, src_u, 6, "prose", (), args=("core.status",)),
+                ),
+            ),
+        )
+        self.assertEqual(res.diagnostics, ())
+        self.assertEqual(res.values["c_cmd"], "python core_v2/yscb.py aw plan check")
+        self.assertEqual(res.values["c_noalias"], "python core_v2/yscb.py agents-workflow plan check")
+        self.assertEqual(res.values["c_usage"], "python core_v2/yscb.py aw plan check [plan] [--plan <STR>] [--model <STR>]")
+        self.assertEqual(res.values["c_brief"], "python core_v2/yscb.py aw plan check [plan] [--plan <STR>] [--model <STR>] [SAFE] — Re-verify passed steps")
+        self.assertIn("- **Command**: `python core_v2/yscb.py aw plan check [plan] [--plan <STR>] [--model <STR>]`", res.values["c_full"])
+        self.assertIn("- **Security**: `[SAFE]`", res.values["c_full"])
+        self.assertIn("`-p, --plan <STR>`", res.values["c_full"])
+        self.assertEqual(res.values["c_core"], "python core_v2/yscb.py status")
+
+        # 2. Flat project, parent-external host, Windows cross-drive fallback, and explicit cli_prefix override
+        for h_dir, p_dir, ovr, expected in (
+            ("/repo", "/repo", "auto", "python yscb.py status"),
+            ("/outer", "/outer/app", "auto", "python ../yscb.py status"),
+            ("C:/tools", "H:/repo", "auto", "python yscb.py status"),
+            ("/repo/core_v2", "/repo", "yscb", "yscb status"),
+        ):
+            r_pfx = eval_macro_task(
+                _make_mctx(h_dir, p_dir, cli_prefix=ovr),
+                aw_sdk.MacroEvalRequest(
+                    macro_name="task",
+                    stage="stage2",
+                    items=(aw_sdk.MacroCallItem("c0", src_u, src_u, 1, "prose", (), args=("core.status",)),),
+                ),
+            )
+            self.assertEqual(r_pfx.values["c0"], expected)
+
+        # 3. Static broken-link guards: sdk_only, empty command_path, unknown task, missing module, invalid detail, donor pass
+        r_err = eval_macro_task(
+            _make_mctx("/repo", "/repo"),
+            aw_sdk.MacroEvalRequest(
+                macro_name="task",
+                stage="stage2",
+                items=(
+                    aw_sdk.MacroCallItem("e_sdk", src_u, src_u, 1, "prose", (), args=("agents-workflow.verify_markdown",)),
+                    aw_sdk.MacroCallItem("e_empty", src_u, src_u, 2, "prose", (), args=("core.watcher",)),
+                    aw_sdk.MacroCallItem("e_unk", src_u, src_u, 3, "prose", (), args=("core.nope",)),
+                    aw_sdk.MacroCallItem("e_mod", src_u, src_u, 4, "prose", (), args=("missing_mod.run",)),
+                    aw_sdk.MacroCallItem("e_det", src_u, src_u, 5, "prose", (), args=("core.status", "verbose")),
+                ),
+            ),
+        )
+        self.assertEqual(len(r_err.diagnostics), 5)
+
+        donor_idx = {"module_id": "newmod", "module_aliases": ["nm"], "tasks": [{"task_id": "newmod.go", "command_path": ["go"], "exposure": "cli_and_sdk", "security_tier": "safe", "summary": "Go", "args": [], "options": []}]}
+        r_donor = eval_macro_task(
+            _make_mctx("/repo", "/repo", donor=("newmod", donor_idx)),
+            aw_sdk.MacroEvalRequest(
+                macro_name="task",
+                stage="stage2",
+                items=(aw_sdk.MacroCallItem("c_d", src_u, src_u, 1, "prose", (), args=("newmod.go",)),),
+            ),
+        )
+        self.assertEqual(r_donor.diagnostics, ())
+        self.assertEqual(r_donor.values["c_d"], "python yscb.py nm go")
 
 
 class TestAwVerifyMarkdownService(WorkspaceTestFixture):

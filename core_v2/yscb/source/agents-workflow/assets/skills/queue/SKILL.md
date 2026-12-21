@@ -17,11 +17,11 @@ description: 管理零足跡選配任務排程佇列（QUEUE.md），支援 list
 
 | 操作目的 | 指令語法（全部採 **1-based 索引**） |
 | :--- | :--- |
-| 檢視目前佇列 | `yscb aw queue list`（空佇列絕不建立 `QUEUE.md`） |
-| 尾端追加項目 | `yscb aw queue add "<任務描述或計畫代號>"` |
-| 插入至指定順位 | `yscb aw queue insert "<任務描述>" [--index N]`（省略 `--index` 預設插至第 `1` 位） |
-| 彈出隊首項目 | `yscb aw queue pop`（回傳並移除第 `1` 位；清空時自動刪除 `QUEUE.md`） |
-| 移除指定順位 | `yscb aw queue remove <index>`（移除第 `index` 位；清空時自動刪除 `QUEUE.md`） |
+| 檢視目前佇列 | `@{task}("agents-workflow.queue_list")`（空佇列絕不建立 `QUEUE.md`） |
+| 尾端追加項目 | `@{task}("agents-workflow.queue_add", detail="usage")` |
+| 插入至指定順位 | `@{task}("agents-workflow.queue_insert", detail="usage")`（省略 `--index` 預設插至第 `1` 位） |
+| 彈出隊首項目 | `@{task}("agents-workflow.queue_pop")`（回傳並移除第 `1` 位；清空時自動刪除 `QUEUE.md`） |
+| 移除指定順位 | `@{task}("agents-workflow.queue_remove", detail="usage")`（移除第 `index` 位；清空時自動刪除 `QUEUE.md`） |
 
 ## 3. 操作紀律與引號防呆
 
@@ -33,4 +33,4 @@ description: 管理零足跡選配任務排程佇列（QUEUE.md），支援 list
 
 - **切勿以 0-based 索引傳入 `insert --index` 或 `remove`**：佇列位置一律自 `1` 起算（第 1 位為隊首），傳入 `0` 將觸發越界錯誤。
 - **切勿將需要長期追蹤編號的技術債塞入 `queue`**：凡需留存追蹤編號與驗收閉環的待辦應改用 @{skill}("todo")，免得 `pop` 後遺失追蹤憑證。
-- **切勿手動建立空白 `QUEUE.md`**：直接交由 `yscb aw queue add|insert` 按需生成，並由 `pop|remove` 自動清理。
+- **切勿手動建立空白 `QUEUE.md`**：直接交由 `@{task}("agents-workflow.queue_add")` / `@{task}("agents-workflow.queue_insert")` 按需生成，並由 `pop|remove` 自動清理。

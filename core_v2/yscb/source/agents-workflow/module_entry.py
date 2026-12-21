@@ -41,6 +41,7 @@ from agents_workflow.builtins_macros import (
     eval_macro_path,
     eval_macro_skill,
     eval_macro_slot,
+    eval_macro_task,
 )
 from agents_workflow.builtins_plan_hooks import (
     run_check_discuss,
@@ -199,6 +200,10 @@ class AgentsWorkflowModule(Module):
     @task(name="macro_skill", summary="Stage 2 skill trigger & affix macro", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def macro_skill(self, req: MacroEvalRequest, ctx: TaskContext) -> MacroEvalResult:
         return eval_macro_skill(build_standalone_macro_context(ctx), req)
+
+    @task(name="macro_task", summary="Stage 2 CLI task syntax & static link verification macro", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def macro_task(self, req: MacroEvalRequest, ctx: TaskContext) -> MacroEvalResult:
+        return eval_macro_task(build_standalone_macro_context(ctx), req)
 
     @task(name="scaffold_outputs", summary="Generic prepare hook scaffolding static outputs", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def scaffold_outputs(self, req: PlanPrepareRequest, ctx: TaskContext) -> PlanPrepareResult:

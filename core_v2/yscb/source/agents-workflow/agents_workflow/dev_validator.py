@@ -81,8 +81,13 @@ _TASKS_LIST_REF: Final[TaskRef[_TasksListReq, Mapping[str, JsonValue]]] = TaskRe
 )
 
 
-def _collect_known_task_ids(ctx: TaskContext, target_mod: str, source_root_uri: str) -> set[str]:
+def _collect_known_task_ids(
+    ctx: TaskContext,
+    target_mod: str,
+    source_root_uri: str,
+) -> tuple[set[str], Optional[Mapping[str, JsonValue]]]:
     known: set[str] = set()
+    donor_tasks_index: Optional[Mapping[str, JsonValue]] = None
     tl_out = ctx.call(_TASKS_LIST_REF, _TasksListReq())
     if tl_out.ok and isinstance(tl_out.value, Mapping):
         raw_tasks = tl_out.value.get("tasks")
@@ -92,12 +97,13 @@ def _collect_known_task_ids(ctx: TaskContext, target_mod: str, source_root_uri: 
                     known.add(str(item["task_id"]))
     cc_out = ctx.call(_COMPILE_CONTRACTS_REF, _CompileContractsReq(module_id=target_mod, source_uri=source_root_uri))
     if cc_out.ok and cc_out.value is not None:
+        donor_tasks_index = cc_out.value.tasks_index
         raw_idx_tasks = cc_out.value.tasks_index.get("tasks")
         if isinstance(raw_idx_tasks, (list, tuple)):
             for item in raw_idx_tasks:
                 if isinstance(item, Mapping) and type(item.get("task_id")) is str:
                     known.add(str(item["task_id"]))
-    return known
+    return (known, donor_tasks_index)
 
 
 def _validate_donor_workflow_contributes(
@@ -245,7 +251,7 @@ def validate_module_aw_contributes(
     if not isinstance(raw_obj, dict):
         return DevCheckValidatorOutput()
 
-    known_tasks = _collect_known_task_ids(ctx, req.module_id, req.source_root_uri)
+    known_tasks, donor_tasks_index = _collect_known_task_ids(ctx, req.module_id, req.source_root_uri)
     raw_actions = raw_obj.get("actions")
     if isinstance(raw_actions, Mapping):
         for act_id, act_val in raw_actions.items():
@@ -282,7 +288,12 @@ def validate_module_aw_contributes(
 
     _validate_donor_workflow_contributes(ctx, req.module_id, raw_obj, findings)
 
-    overlay = DonorCompileOverlay(module_id=req.module_id, source_root_uri=req.source_root_uri, raw_contributes=raw_obj)
+    overlay = DonorCompileOverlay(
+        module_id=req.module_id,
+        source_root_uri=req.source_root_uri,
+        raw_contributes=raw_obj,
+        donor_tasks_index=donor_tasks_index,
+    )
     bundle = compile_workspace_bundle(ctx, donor_overlay=overlay)
     for diag in bundle.diagnostics:
         sev = "WARN" if diag.severity == "WARN" else "FAIL"

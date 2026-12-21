@@ -3,7 +3,7 @@
 > **建立日期**：[YYYY-MM-DD]  
 > **狀態帳本**：[changelog.md](./changelog.md)  
 
-> **門禁說明**：`yscb aw plan check` 將嚴格核驗 ① 至少一筆 `FT-XX`/`ET-XX`/`RT-XX` 案例 ② `P01` 所有活躍 `FR/EC/NFR` 100% 追溯覆蓋 ③ §2 狀態欄具 `Passed`/`PASS` 實證且零 `Pending`/`Failed`/`Error` ④ §3 獲開發者確認後勾選 `- [x]` 並帶二元裁決標記。
+> **門禁說明**：`@{task}("agents-workflow.plan_check")` 將嚴格核驗 ① 至少一筆 `FT-XX`/`ET-XX`/`RT-XX` 案例 ② `P01` 所有活躍 `FR/EC/NFR` 100% 追溯覆蓋 ③ §2 狀態欄具 `Passed`/`PASS` 實證且零 `Pending`/`Failed`/`Error` ④ §3 獲開發者確認後勾選 `- [x]` 並帶二元裁決標記。
 
 ---
 

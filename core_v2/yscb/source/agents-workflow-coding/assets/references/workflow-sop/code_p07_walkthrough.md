@@ -6,7 +6,7 @@
 code.P07 三步結案檢核表：
 - [ ] 步驟 1（雙層文檔對齊）：觸發 documentation 技能，依 P04 盤點同步中觀 docs/ 與微觀 Public API Docstrings
 - [ ] 步驟 2（撰寫結案報告）：落檔 P07_walkthrough.md，檢核 P05 偏差全數閉環、勾選全部檢核項 [x] 並提供推薦 Commit
-- [ ] 步驟 3（最終合規守門）：確認零死代碼／零工單註解殘留，執行 yscb aw plan check 全綠，呈遞結案卡並立即 End Turn
+- [ ] 步驟 3（最終合規守門）：確認零死代碼／零工單註解殘留，執行 @{task}("agents-workflow.plan_check") 全綠，呈遞結案卡並立即 End Turn
 ```
 
 ## 1. 雙層文檔對齊規範 (Two-Tier Doc Alignment)
@@ -27,11 +27,11 @@ code.P07 三步結案檢核表：
 
 ## 3. 結案報告、合規守門與發布／歸檔邊界
 
-- **產物與守門 (`gate_p07`)**：依範本 `@{path}("template://P07_walkthrough.tmpl.md")` 產出 `P07_walkthrough.md`，確認 `P05` 偏差表全數閉環、雙層文檔與代碼清理檢核方框皆勾選 `- [x]`（未勾選停駐 `IN_PROGRESS`）、附上 Conventional Commits 格式推薦訊息，並實機執行 `yscb aw plan check` 全綠通過。
+- **產物與守門 (`gate_p07`)**：依範本 `@{path}("template://P07_walkthrough.tmpl.md")` 產出 `P07_walkthrough.md`，確認 `P05` 偏差表全數閉環、雙層文檔與代碼清理檢核方框皆勾選 `- [x]`（未勾選停駐 `IN_PROGRESS`）、附上 Conventional Commits 格式推薦訊息，並實機執行 `@{task}("agents-workflow.plan_check")` 全綠通過。
 - **嚴禁越權動作**：
   - **嚴禁自主升版或對外發布**：未獲開發者明確指令，絕不擅自變更版本號或執行正式打包發布。
   - **嚴禁擅自歸檔計畫**：計畫目錄預設留存原位，未獲指示絕不執行 `plan archive`。
-- **後續自然銜接**：結案後若有表層文案／參數微調，可執行 `yscb aw plan add aw.revision` 接續；若發現存量結構累積跨檔耦合，可於結案卡建議開發者擇期顯式呼叫 @{skill}("code-optimizer") 或以 @{skill}("todo") 記帳。
+- **後續自然銜接**：結案後若有表層文案／參數微調，可執行 `@{task}("agents-workflow.plan_add") aw.revision` 接續；若發現存量結構累積跨檔耦合，可於結案卡建議開發者擇期顯式呼叫 @{skill}("code-optimizer") 或以 @{skill}("todo") 記帳。
 
 @{slot}("CODE_P07_GUIDES")
 
@@ -40,7 +40,7 @@ code.P07 三步結案檢核表：
 ```markdown
 ### 🎉 code.P07 開發成果已結案
 - **產出文件**：`plans/{plan_name}/P07_walkthrough.md`、`changelog.md`
-- **結案摘要**：核心交付摘要 / 雙層文檔對齊與 `yscb aw plan check` 100% 通過
+- **結案摘要**：核心交付摘要 / 雙層文檔對齊與 `@{task}("agents-workflow.plan_check")` 100% 通過
 - **推薦 Commit**：`[type(scope): concise summary]`
 - **後續動作**：計畫已結案，可依指示執行 commit、歸檔或追加 `aw.revision` 微調。
 ```

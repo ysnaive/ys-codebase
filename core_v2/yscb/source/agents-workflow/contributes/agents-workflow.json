@@ -180,6 +180,17 @@
         { "name": "raw", "type": "bool", "required": false, "default": false }
       ],
       "description": "Stage 2 affixed skill name and host trigger resolver"
+    },
+    "task": {
+      "task": "agents-workflow.macro_task",
+      "kind": "call",
+      "stage": "stage2",
+      "params": [
+        { "name": "id", "type": "str", "required": true },
+        { "name": "detail", "type": "str", "required": false, "default": "cmd" },
+        { "name": "alias", "type": "bool", "required": false, "default": true }
+      ],
+      "description": "Stage 2 CLI task syntax & static link verification macro"
     }
   },
   "targets": {

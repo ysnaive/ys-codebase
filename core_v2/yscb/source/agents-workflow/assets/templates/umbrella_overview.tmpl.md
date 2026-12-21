@@ -20,7 +20,7 @@
 
 ## 2. 子計畫拆分與執行矩陣 (Sub-Plan Breakdown)
 
-> **填寫指引**：透過 `yscb aw plan new <slug> --parent <umbrella>` 建立二層子計畫（嚴禁三層巢狀）；「工作流節點」填寫 YSCB 2.0 宣告式節點（如 `aw.discuss`、`aw.research@<topic>`、`aw.revision`、`code.full`），進度以各子計畫 `changelog.md` 為準。
+> **填寫指引**：透過 `@{task}("agents-workflow.plan_new") <slug> --parent <umbrella>` 建立二層子計畫（嚴禁三層巢狀）；「工作流節點」填寫 YSCB 2.0 宣告式節點（如 `aw.discuss`、`aw.research@<topic>`、`aw.revision`、`code.full`），進度以各子計畫 `changelog.md` 為準。
 
 | 子計畫編號 | 子計畫目錄名稱 | 工作流節點 | 前置依賴 | 當前狀態 | 核心範疇與交付摘要 |
 | :---: | :--- | :--- | :---: | :---: | :--- |
@@ -30,6 +30,6 @@
 
 ## 3. 主計畫里程碑與推進狀態 (Milestones)
 
-> **填寫指引**：以可客觀驗證之整合節點劃分里程碑，對應完成之子計畫全數通過 `yscb aw plan check` 後勾選 `[x]`。
+> **填寫指引**：以可客觀驗證之整合節點劃分里程碑，對應完成之子計畫全數通過 `@{task}("agents-workflow.plan_check")` 後勾選 `[x]`。
 
 - [ ] **里程碑 1**：[待填寫：階段整合驗收標準與涵蓋之子計畫編號]

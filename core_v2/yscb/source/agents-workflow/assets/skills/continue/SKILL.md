@@ -18,14 +18,14 @@ description: 消費既有計畫之 handoff.md 交接快照或萃取確定性恢�
 
 ```markdown
 continue 狀態恢復檢核表：
-- [ ] 步驟 1：執行 `yscb aw plan status` 確認活躍焦點，再執行 `yscb aw plan resume [-p <plan>]` 消費交接快照或取得恢復膠囊
+- [ ] 步驟 1：執行 `@{task}("agents-workflow.plan_status")` 確認活躍焦點，再執行 `@{task}("agents-workflow.plan_resume", detail="usage")` 消費交接快照或取得恢復膠囊
 - [ ] 步驟 2：若處於無法執行終端指令之唯讀沙盒，啟動 Fallback 手動定位 `handoff.md`、`umbrella_overview.md` 與 `changelog.md` 前沿
 - [ ] 步驟 3：強制精讀恢復回報指定之前沿參考手冊，輸出極簡接續狀態卡並銜接下一步動作
 ```
 
 ### 步驟 1：CLI 優先確定性恢復 (`CLI-First Resume`)
-1. 執行 `yscb aw plan status` 確認當前焦點與進行中計畫清單；若同時存在多個進行中計畫且未鎖定焦點，**嚴禁盲猜**，先向開發者詢問確認目標後執行 `yscb aw plan set-active <plan>`。
-2. 執行 `yscb aw plan resume [-p <plan>]`：
+1. 執行 `@{task}("agents-workflow.plan_status")` 確認當前焦點與進行中計畫清單；若同時存在多個進行中計畫且未鎖定焦點，**嚴禁盲猜**，先向開發者詢問確認目標後執行 `@{task}("agents-workflow.plan_set_active", detail="usage")`。
+2. 執行 `@{task}("agents-workflow.plan_resume", detail="usage")`（帶入 `--model`）：
    - **暫停交接消費路徑（閱後即焚）**：若前沿為暫停中之 `aw.handoff`，指令會完整輸出 `handoff.md` 全文、**自動物理刪除 `handoff.md`**、將 `aw.handoff` 標記為 `[x]` 並恢復原中斷前沿步階。
    - **確定性恢復膠囊路徑（無 `handoff.md`）**：若無暫停交接檔，指令自動從 `changelog.md`、現有討論／規格檔提取當前前沿、核取方塊進度、關鍵 `DR-XX` 決策、相關檔案與最近審計事件，免除逐檔盲讀。
 
@@ -48,6 +48,6 @@ continue 狀態恢復檢核表：
 
 ## 常見踩坑指南 (Gotchas)
 
-- **切勿略過 `yscb aw plan resume` 直接全文掃描專案檔案**：交接快照與恢復膠囊已濃縮關鍵斷點、陷阱與未勾選清單，跳過將導致重複踩坑並浪費大量 Token。
-- **切勿在恢復後跳過前沿參考手冊直接開改**：確認斷點後必先補讀該前沿步階之 `Guide:` 契約，確保產物結構一次通過 `yscb aw plan check`。
+- **切勿略過 `@{task}("agents-workflow.plan_resume")` 直接全文掃描專案檔案**：交接快照與恢復膠囊已濃縮關鍵斷點、陷阱與未勾選清單，跳過將導致重複踩坑並浪費大量 Token。
+- **切勿在恢復後跳過前沿參考手冊直接開改**：確認斷點後必先補讀該前沿步階之 `Guide:` 契約，確保產物結構一次通過 `@{task}("agents-workflow.plan_check")`。
 - **切勿未經確認就在多計畫環境自行切換焦點**：有多個進行中計畫時必須由開發者指定目標，遵守零臆測公理。

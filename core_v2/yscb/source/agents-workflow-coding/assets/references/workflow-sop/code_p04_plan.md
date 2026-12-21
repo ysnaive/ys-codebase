@@ -7,7 +7,7 @@ code.P04 執行檢核表：
 - [ ] 1. 依 P03 之 Bottom-Up DAG 撰寫 P04_implementation_plan.md 檔案異動與分步計畫
 - [ ] 2. 完成雙層文檔衝擊盤點（中觀 docs/ + 微觀 Public API Docstrings）
 - [ ] 3. (逐項分檔模式) 依 testing-sop 補齊 P06_test_plan.md §1 案例並驗證 100% 覆蓋 P01 所有 FR/EC/NFR
-- [ ] 4. 完成動刀前合規守門並勾選 §3 檢核項 [x]，執行 yscb aw plan check 後呈遞狀態卡並 End Turn
+- [ ] 4. 完成動刀前合規守門並勾選 §3 檢核項 [x]，執行 @{task}("agents-workflow.plan_check") 後呈遞狀態卡並 End Turn
 ```
 
 ## 1. 產物載體與雙層文檔衝擊盤點
@@ -22,7 +22,7 @@ code.P04 執行檢核表：
 - **觸發 @{skill}("testing-sop")**：分檔模式定稿 `P06_test_plan.md` §1 前，確認測試檔符合「子系統 1:1 歸戶（`test_<subsystem>.*`）」並涵蓋正向副作用與負向異常攔截。
 - **守門硬條件 (`gate_p04`)**：
   1. 分檔模式強制檢核 `P06_test_plan.md` 已存在（否則 `COMPANION` 退件），且涵蓋 `P01` 100% 活躍 `FR/EC/NFR` ID（遺漏任何 ID 即以 `TRACEABILITY` 退件）。
-  2. `P04`（或合併檔 `§4`）內所有檢核方框皆須勾選 `- [x]`；未勾選時 `yscb aw plan check` 停駐 `IN_PROGRESS`，嚴禁偷跑進 `code.P05` 改源碼。
+  2. `P04`（或合併檔 `§4`）內所有檢核方框皆須勾選 `- [x]`；未勾選時 `@{task}("agents-workflow.plan_check")` 停駐 `IN_PROGRESS`，嚴禁偷跑進 `code.P05` 改源碼。
 
 ## 3. 動刀前合規守門 (`Pre-Code Constitutional Analyze Gate`)
 
@@ -43,7 +43,7 @@ code.P04 執行檢核表：
 
 ## 4. Phase 04 結束 Checkpoint
 
-實機跑過 `yscb aw plan check` 後，對話僅呈遞極簡狀態卡並**立即 End Turn**：
+實機跑過 `@{task}("agents-workflow.plan_check")` 後，對話僅呈遞極簡狀態卡並**立即 End Turn**：
 
 ```markdown
 ### 📐 code.P04 實作計畫與文檔衝擊已定稿

@@ -3,7 +3,7 @@
 > **建立日期**：[YYYY-MM-DD]  
 > **狀態帳本**：[changelog.md](./changelog.md)  
 
-> **左移追溯守門**：於獨立拆分模式執行 `code.P04` 時，`yscb aw plan check` 將強制核驗 `P01_requirements_spec.md` 之活躍 `FR/EC/NFR` 皆已映射至 `P06_test_plan.md`；請於動刀前完成測試追溯左移與雙層文檔衝擊盤點。
+> **左移追溯守門**：於獨立拆分模式執行 `code.P04` 時，`@{task}("agents-workflow.plan_check")` 將強制核驗 `P01_requirements_spec.md` 之活躍 `FR/EC/NFR` 皆已映射至 `P06_test_plan.md`；請於動刀前完成測試追溯左移與雙層文檔衝擊盤點。
 
 ---
 

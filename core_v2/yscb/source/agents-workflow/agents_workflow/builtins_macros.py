@@ -1,9 +1,10 @@
-"""Implementations of the 8 self-contributed agents-workflow 2.0 compiler macros."""
+"""Implementations of the 9 self-contributed agents-workflow 2.0 compiler macros."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import json
 from pathlib import PurePosixPath
 from typing import Final, Optional
 
@@ -65,7 +66,10 @@ class BuiltinMacroContext:
         default_factory=dict
     )
     phys_cache: dict[str, Optional[str]] = field(default_factory=dict)
+    tasks_index_cache: dict[str, Optional[Mapping[str, JsonValue]]] = field(default_factory=dict)
+    cli_prefix_cache: Optional[str] = None
     donor_uri_remap: Optional[tuple[str, SemanticUri]] = None
+    donor_tasks_index: Optional[tuple[str, Mapping[str, JsonValue]]] = None
 
 
 def _is_module_installed(mctx: BuiltinMacroContext, mod_id: str) -> bool:
@@ -729,3 +733,235 @@ def eval_macro_skill(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroE
             t_map[tid] = rendered
         per_target[it.call_id] = t_map
     return MacroEvalResult(values=vals, per_target_values=per_target, diagnostics=tuple(diags))
+
+
+_VALID_TASK_DETAILS: Final[frozenset[str]] = frozenset({"cmd", "usage", "brief", "full"})
+_USAGE_MAX_OPTIONAL_OPTS: Final[int] = 6
+
+
+def _has_windows_drive(path_str: str) -> Optional[str]:
+    norm = path_str.replace("\\", "/")
+    if len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha():
+        return norm[0].upper()
+    return None
+
+
+def _resolve_cli_prefix(mctx: BuiltinMacroContext) -> str:
+    """Resolve portable CLI launcher prefix via yscb.host:// relpath to project:// (or config override)."""
+    if mctx.cli_prefix_cache is not None:
+        return mctx.cli_prefix_cache
+    raw_override = (mctx.aw_config.cli_prefix or "auto").strip()
+    if raw_override and raw_override.lower() != "auto":
+        mctx.cli_prefix_cache = raw_override
+        return raw_override
+    host_phys = _uri_to_posix_phys(mctx, SemanticUri("yscb.host", ""))
+    proj_phys = _uri_to_posix_phys(mctx, SemanticUri("project", ""))
+    prefix = "python yscb.py"
+    if host_phys is not None and proj_phys is not None:
+        if _has_windows_drive(host_phys) == _has_windows_drive(proj_phys):
+            rel = _compute_rel_posix(host_phys, proj_phys)
+            prefix = "python yscb.py" if rel in ("", ".") else f"python {rel}/yscb.py"
+    mctx.cli_prefix_cache = prefix
+    return prefix
+
+
+def _load_module_tasks_index(
+    mctx: BuiltinMacroContext,
+    mod_id: str,
+) -> Optional[Mapping[str, JsonValue]]:
+    if mod_id in mctx.tasks_index_cache:
+        return mctx.tasks_index_cache[mod_id]
+    if mctx.donor_tasks_index is not None and mctx.donor_tasks_index[0] == mod_id:
+        mctx.tasks_index_cache[mod_id] = mctx.donor_tasks_index[1]
+        return mctx.donor_tasks_index[1]
+    idx_u = SemanticUri("module", f"{mod_id}/tasks.index.json")
+    try:
+        if not mctx.ctx.vfs.exists(idx_u):
+            mctx.tasks_index_cache[mod_id] = None
+            return None
+        raw = json.loads(mctx.ctx.vfs.read_text(idx_u))
+    except (ValueError, YscbError):
+        mctx.tasks_index_cache[mod_id] = None
+        return None
+    parsed: Optional[Mapping[str, JsonValue]] = raw if isinstance(raw, Mapping) else None
+    mctx.tasks_index_cache[mod_id] = parsed
+    return parsed
+
+
+def _type_placeholder(raw_type: str) -> str:
+    low = raw_type.lower()
+    if low.startswith("list["):
+        return "STR..."
+    if low == "int":
+        return "INT"
+    if low == "float":
+        return "FLOAT"
+    return "STR"
+
+
+def _format_task_arg(arg_meta: Mapping[str, JsonValue]) -> str:
+    name = str(arg_meta.get("name") or arg_meta.get("field") or "arg")
+    req = bool(arg_meta.get("required", True))
+    suffix = "..." if str(arg_meta.get("type") or "str").lower().startswith("list[") else ""
+    return f"<{name}{suffix}>" if req else f"[{name}{suffix}]"
+
+
+def _format_task_opt(opt_meta: Mapping[str, JsonValue]) -> str:
+    long_name = str(opt_meta.get("long_name") or opt_meta.get("field") or "").strip()
+    typ = str(opt_meta.get("type") or "str").lower()
+    req = bool(opt_meta.get("required", False))
+    body = f"--{long_name}" if typ == "bool" else f"--{long_name} <{_type_placeholder(typ)}>"
+    return body if req else f"[{body}]"
+
+
+def _render_task_full(
+    usage_str: str,
+    sec_tier: str,
+    summary: str,
+    args_list: list[Mapping[str, JsonValue]],
+    opts_list: list[Mapping[str, JsonValue]],
+) -> str:
+    lines: list[str] = [f"- **Command**: `{usage_str}`", f"- **Security**: `[{sec_tier}]`"]
+    if summary:
+        lines.append(f"- **Summary**: {summary}")
+    if args_list:
+        lines.append("- **Arguments**:")
+        for a in args_list:
+            a_sum = str(a.get("summary") or "").strip()
+            a_tok = _format_task_arg(a)
+            lines.append(f"  - `{a_tok}`: {a_sum}" if a_sum else f"  - `{a_tok}`")
+    if opts_list:
+        lines.append("- **Options**:")
+        for o in opts_list:
+            short = o.get("short")
+            long_name = str(o.get("long_name") or o.get("field") or "").strip()
+            flag = f"-{short}, --{long_name}" if type(short) is str and short else f"--{long_name}"
+            typ = str(o.get("type") or "str").lower()
+            if typ != "bool":
+                flag = f"{flag} <{_type_placeholder(typ)}>"
+            o_sum = str(o.get("summary") or "").strip()
+            lines.append(f"  - `{flag}`: {o_sum}" if o_sum else f"  - `{flag}`")
+    return "\n".join(lines)
+
+
+def eval_macro_task(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroEvalResult:
+    """Stage 2 task macro: resolve CLI syntax from module tasks.index.json with static link verification."""
+    vals: dict[str, str] = {}
+    diags: list[MacroDiagnostic] = []
+    cli_prefix = _resolve_cli_prefix(mctx)
+
+    for it in req.items:
+        raw_tid = str(it.args[0] if it.args else it.kwargs.get("id", "")).strip()
+        detail = str(it.args[1] if len(it.args) >= 2 else it.kwargs.get("detail", "cmd")).strip().lower()
+        use_alias = bool(it.args[2] if len(it.args) >= 3 else it.kwargs.get("alias", True))
+
+        if not raw_tid or "." not in raw_tid:
+            diags.append(
+                MacroDiagnostic(
+                    call_id=it.call_id,
+                    line=it.line,
+                    message=f"Invalid task ID '{raw_tid}' in @{{task}} (expected '<module>.<task>').",
+                    fix_hint="Pass a fully-qualified task ID such as 'agents-workflow.plan_check' or 'core.status'.",
+                )
+            )
+            continue
+        if detail not in _VALID_TASK_DETAILS:
+            diags.append(
+                MacroDiagnostic(
+                    call_id=it.call_id,
+                    line=it.line,
+                    message=f"Invalid @{{task}} detail '{detail}' (expected one of: cmd, usage, brief, full).",
+                )
+            )
+            continue
+
+        mod_id = raw_tid.split(".", 1)[0]
+        raw_idx = _load_module_tasks_index(mctx, mod_id)
+        if raw_idx is None:
+            diags.append(
+                MacroDiagnostic(
+                    call_id=it.call_id,
+                    line=it.line,
+                    message=f"@{{task}} references module '{mod_id}' which is not installed or missing tasks.index.json.",
+                    fix_hint=f"Install '{mod_id}' or guard optional module references with @{{if.begin}}(module=\"{mod_id}\").",
+                )
+            )
+            continue
+
+        raw_tasks = raw_idx.get("tasks")
+        task_meta: Optional[Mapping[str, JsonValue]] = None
+        if isinstance(raw_tasks, (list, tuple)):
+            for entry in raw_tasks:
+                if isinstance(entry, Mapping) and entry.get("task_id") == raw_tid:
+                    task_meta = entry
+                    break
+        if task_meta is None:
+            diags.append(
+                MacroDiagnostic(
+                    call_id=it.call_id,
+                    line=it.line,
+                    message=f"@{{task}} references unknown task '{raw_tid}' in module '{mod_id}'.",
+                    fix_hint=f"Check module://{mod_id}/tasks.index.json for valid CLI task IDs.",
+                )
+            )
+            continue
+
+        exposure = str(task_meta.get("exposure") or "cli_and_sdk").lower()
+        raw_path = task_meta.get("command_path")
+        cmd_path = [str(seg) for seg in raw_path if type(seg) is str and seg] if isinstance(raw_path, (list, tuple)) else []
+        if exposure == "sdk_only" or not cmd_path:
+            diags.append(
+                MacroDiagnostic(
+                    call_id=it.call_id,
+                    line=it.line,
+                    message=f"@{{task}} task '{raw_tid}' is not CLI-invocable (exposure='{exposure}', command_path={cmd_path}).",
+                    fix_hint="Reference only CLI-exposed tasks with a non-empty command_path.",
+                )
+            )
+            continue
+
+        cmd_parts: list[str] = [cli_prefix]
+        if mod_id != "core":
+            raw_aliases = raw_idx.get("module_aliases")
+            mod_tok = (
+                str(raw_aliases[0])
+                if (use_alias and isinstance(raw_aliases, (list, tuple)) and raw_aliases and type(raw_aliases[0]) is str and raw_aliases[0])
+                else mod_id
+            )
+            cmd_parts.append(mod_tok)
+        cmd_parts.extend(cmd_path)
+        cmd_str = " ".join(cmd_parts)
+        if detail == "cmd":
+            vals[it.call_id] = cmd_str
+            continue
+
+        raw_args = task_meta.get("args")
+        args_list = [a for a in raw_args if isinstance(a, Mapping)] if isinstance(raw_args, (list, tuple)) else []
+        raw_opts = task_meta.get("options")
+        opts_list = [o for o in raw_opts if isinstance(o, Mapping)] if isinstance(raw_opts, (list, tuple)) else []
+
+        usage_parts: list[str] = [cmd_str]
+        for a in args_list:
+            usage_parts.append(_format_task_arg(a))
+        req_opts = [o for o in opts_list if bool(o.get("required", False))]
+        opt_opts = [o for o in opts_list if not bool(o.get("required", False))]
+        for o in req_opts:
+            usage_parts.append(_format_task_opt(o))
+        for o in opt_opts[:_USAGE_MAX_OPTIONAL_OPTS]:
+            usage_parts.append(_format_task_opt(o))
+        if len(opt_opts) > _USAGE_MAX_OPTIONAL_OPTS:
+            usage_parts.append("[...]")
+        usage_str = " ".join(usage_parts)
+        if detail == "usage":
+            vals[it.call_id] = usage_str
+            continue
+
+        sec_tier = str(task_meta.get("security_tier") or "safe").upper()
+        summary = str(task_meta.get("summary") or "").strip()
+        if detail == "brief":
+            vals[it.call_id] = f"{usage_str} [{sec_tier}] — {summary}" if summary else f"{usage_str} [{sec_tier}]"
+            continue
+
+        vals[it.call_id] = _render_task_full(usage_str, sec_tier, summary, args_list, opts_list)
+
+    return MacroEvalResult(values=vals, diagnostics=tuple(diags))

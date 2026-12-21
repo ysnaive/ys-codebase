@@ -7,7 +7,7 @@ code.P02 執行檢核表：
 - [ ] 1. 對照 P01 所有 FR/EC/NFR，確認每項皆有明確架構組件與單向依賴邊界承接
 - [ ] 2. 若涉公開簽名修改或移除，先盤點全空間呼叫端影響面再撰寫 P02_architecture_plan.md
 - [ ] 3. (逐項分檔模式) 同步依 P06_test_plan.tmpl.md 建立 P06_test_plan.md 草案預排 FT/ET/RT
-- [ ] 4. 執行 yscb aw plan check 過站，呈遞極簡狀態卡並立即 End Turn
+- [ ] 4. 執行 @{task}("agents-workflow.plan_check") 過站，呈遞極簡狀態卡並立即 End Turn
 ```
 
 ## 1. 產物載體與分檔伴隨契約
@@ -32,7 +32,7 @@ code.P02 執行檢核表：
 
 ## 4. Phase 02 結束 Checkpoint
 
-實機跑過 `yscb aw plan check` 後，對話僅呈遞極簡狀態卡並**立即 End Turn**：
+實機跑過 `@{task}("agents-workflow.plan_check")` 後，對話僅呈遞極簡狀態卡並**立即 End Turn**：
 
 ```markdown
 ### 🏗️ code.P02 架構設計已落檔

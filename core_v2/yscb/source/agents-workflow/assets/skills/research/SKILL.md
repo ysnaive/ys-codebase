@@ -25,19 +25,19 @@ description: 針對高複雜度命題與多候選方案執行結構化五步深�
 
 | 調研工作流 | 適用命題 | 啟動指令 |
 | :--- | :--- | :--- |
-| `aw.research` | 跨領域通用方案評估與風險比較 | `yscb aw plan new <slug> -s aw.research@<topic>` |
+| `aw.research` | 跨領域通用方案評估與風險比較 | `@{task}("agents-workflow.plan_new") <slug> -s aw.research@<topic> --model "<Model>"` |
 @{slot}("RESEARCH_TYPES")
 
-- 若於既有進行中計畫內追加調研，改用 `yscb aw plan add <調研工作流>@<topic>` 或 `plan insert`；可用 `yscb aw workflow show <節點>` 預覽實際展開之步階鏈。
+- 若於既有進行中計畫內追加調研，改用 `@{task}("agents-workflow.plan_add") <調研工作流>@<topic> --model "<Model>"` 或 `@{task}("agents-workflow.plan_insert")`；可用 `@{task}("agents-workflow.workflow_show", detail="usage")` 預覽實際展開之步階鏈。
 
 ## 4. 三出口流轉裁決與結案閉環
 
 調研推進至 `aw.r05_conclude` 時，必須先依 [research.md](./references/research.md) 呈遞極簡三出口裁決卡並 **End Turn 等待開發者拍板**：
-1. **出口 ① 升級實施**：於同計畫以 `yscb aw plan add <實作工作流>` 原地銜接，或轉交 @{skill}("new-plan") 立項。
+1. **出口 ① 升級實施**：於同計畫以 `@{task}("agents-workflow.plan_add") <實作工作流>` 原地銜接，或轉交 @{skill}("new-plan") 立項。
 2. **出口 ② 路線圖／待辦儲備**：遠期方案寫入 @{skill}("roadmap")，局部衍生動作登錄 @{skill}("todo")。
 3. **出口 ③ 放棄歸檔**：方案不可行或成本過高，記錄原因後結案歸檔。
 
-獲開發者明確拍板後，於 `R{NN}_{topic}.md` `§5` 勾選簽核項 `- [x]` 並執行 `yscb aw plan check` 完成最終過站。
+獲開發者明確拍板後，於 `R{NN}_{topic}.md` `§5` 勾選簽核項 `- [x]` 並執行 `@{task}("agents-workflow.plan_check", detail="usage")` 完成最終過站。
 
 ## 常見踩坑指南 (Gotchas)
 

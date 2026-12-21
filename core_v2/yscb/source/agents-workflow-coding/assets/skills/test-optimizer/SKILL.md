@@ -19,15 +19,15 @@ description: 針對存量 tests/ 目錄執行六大病灶體檢（T-01~T-06）�
 
 ```markdown
 test-optimizer 三步檢核表：
-- [ ] 步驟 1：啟動 code.research@test_suite_purification_audit，對照 T-01~T-06 掃描目標 tests/ 落檔 R01_test_suite_purification_audit.md 並跑 yscb aw plan check
+- [ ] 步驟 1：啟動 code.research@test_suite_purification_audit，對照 T-01~T-06 掃描目標 tests/ 落檔 R01_test_suite_purification_audit.md 並跑 @{task}("agents-workflow.plan_check")
 - [ ] 步驟 2：於 aw.r05_conclude 呈遞「測試集體檢與子系統 1:1 歸戶映射表」與刪除清單，立即 End Turn 等待開發者核定
 - [ ] 步驟 3：(獲出口 ① 核定) 原地升級計畫，執行檔案級 1:1 歸戶、方法級內聚整併、git rm 碎片檔與全量零殘留回歸
 ```
 
 ### 步驟 1：立項掃描與六大病灶盤點 (`code.research`)
 
-1. 執行 `yscb aw plan new <slug> -s code.research@test_suite_purification_audit` 建立調研計畫。
-2. 逐檔比對 `test-smells-rubric.md` 之 **`T-01` ~ `T-06`** 六大病灶，落檔 `R01_test_suite_purification_audit.md`（對齊五節結構：`§2` 含 **`API`** 被測子系統與公開契約對應表、`§4` 含 **`衝擊`** 測試覆蓋率與移除風險預檢、`§5` 含三出口與待確認勾選），執行 `yscb aw plan check`。
+1. 執行 `@{task}("agents-workflow.plan_new") <slug> -s code.research@test_suite_purification_audit` 建立調研計畫。
+2. 逐檔比對 `test-smells-rubric.md` 之 **`T-01` ~ `T-06`** 六大病灶，落檔 `R01_test_suite_purification_audit.md`（對齊五節結構：`§2` 含 **`API`** 被測子系統與公開契約對應表、`§4` 含 **`衝擊`** 測試覆蓋率與移除風險預檢、`§5` 含三出口與待確認勾選），執行 `@{task}("agents-workflow.plan_check")`。
 
 ### 步驟 2：歸戶映射表確認守門（強制 End Turn）
 
@@ -35,7 +35,7 @@ test-optimizer 三步檢核表：
 
 ### 步驟 3：無損歸戶、方法級內聚整併與零殘留回歸
 
-獲開發者確認出口 ① 後，按規模執行 `yscb aw plan add aw.revision` 或 `yscb aw plan add code.full`：
+獲開發者確認出口 ① 後，按規模執行 `@{task}("agents-workflow.plan_add") aw.revision` 或 `@{task}("agents-workflow.plan_add") code.full`：
 1. 以 `@{locale}("agent_tool.file_edit")` 將有效案例遷移至對應 `test_<subsystem>.*`，同步執行**檔案級 1:1 歸戶**與**方法級內聚整併**（合併同 API 零碎微型單斷言測試為完整情境測試、去重 Fixture／Mock、補齊 `T-06` 負向斷言）。
 2. 徹底移除被整併碎片檔與 `T-03` 墓碑檔，透過 `@{locale}("agent_tool.run_command")` 執行全系統回歸確認 100% Passed 且 `git status` 零殘留污染。
 

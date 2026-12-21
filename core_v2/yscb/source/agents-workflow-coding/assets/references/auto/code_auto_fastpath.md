@@ -13,7 +13,7 @@
 ## 2. 動態合併載體 (`P{XX}-{YY}_auto.md`) 與防腦裂鐵律
 
 - **動態合併區間**：凡連續自動產出 `code.P01`~`code.P05` 相鄰階段，合併寫入單一 **`P{XX}-{YY}_auto.md`**（須滿足 `01 <= XX < YY <= 05`，例：`P01-05_auto.md`、`P01-04_auto.md`、`P03-05_auto.md`）；已由人工單獨定案之前序分檔保留原名。
-- **防腦裂守門 (`CONFLICT`)**：同一階段嚴禁同時存在分檔 `P0N_*.md` 與覆蓋該階段之 `P{XX}-{YY}_auto.md`，否則 `yscb aw plan check` 直接以 `[CONFLICT]` 退件。
+- **防腦裂守門 (`CONFLICT`)**：同一階段嚴禁同時存在分檔 `P0N_*.md` 與覆蓋該階段之 `P{XX}-{YY}_auto.md`，否則 `@{task}("agents-workflow.plan_check")` 直接以 `[CONFLICT]` 退件。
 - **`P06_test_plan.md` 獨立落檔**：不論前序是否合併，`P06` 始終為獨立檔案 `P06_test_plan.md`。
 
 ## 3. 兩階段 JIT 讀模板與精實推進行動
@@ -22,7 +22,7 @@
 code.full /auto 精實檢核表：
 - [ ] 批次 A：讀 PXX-YY_auto.tmpl.md → 立即落檔 P{XX}-{YY}_auto.md（§1~§4 規格 + §5 待辦 [ ]），動刀前過 Pre-Code 合規守門
 - [ ] 實作期：依 CodeQualityStandards.md 與 testing-sop 完成源碼、Docstrings 與測試
-- [ ] 批次 B：讀 P06_test_plan.tmpl.md → 更新合併檔勾選 [x]（含偏差已回寫）→ 一次寫出 P06_test_plan.md → 跑單次 yscb aw plan check 與 Pre-UX 審查 → 呈遞卡片並 End Turn
+- [ ] 批次 B：讀 P06_test_plan.tmpl.md → 更新合併檔勾選 [x]（含偏差已回寫）→ 一次寫出 P06_test_plan.md → 跑單次 `@{task}("agents-workflow.plan_check", detail="usage")` 與 Pre-UX 審查 → 呈遞卡片並 End Turn
 ```
 
 1. **批次 A（寫規格前與動刀前 `Pre-Code Constitutional Analyze Gate`）**：
@@ -34,14 +34,14 @@ code.full /auto 精實檢核表：
    - **同對話跨子計畫模板免重讀豁免 (`Same-Session Template Cache Reuse`)**：同 Session 連續推進多個母傘 `sub_XX` 且未發生 Context Compaction 時，後續子計畫可沿用已載入之 `PXX-YY_auto.tmpl.md` 與 `P06_test_plan.tmpl.md` 結構，免重複讀檔。
 3. **批次 B（收尾與單次檢核）**：
    - 即時讀取 `@{path}("template://P06_test_plan.tmpl.md")`，將合併檔 `§4`/`§5` 全部勾選 `[x]`（若有 `Major`/`Critical` 偏差須回寫前置章節並明標 **`已回寫`**），並一次寫出 `P06_test_plan.md`（`§1` 100% 映射 `P01` ID、`§2` 填實測 `Passed`、`§3` 單案留 `- [ ] Pending`；僅母傘批次預授權免測時勾選 `[跳過/免測]` 直通 `code.P07`）。
-   - 執行單次 `yscb aw plan check` 並完成支柱三 Pre-UX 靜態審查（零敷衍修補、零碎片測試、零工單註解）。
+   - 執行單次 `@{task}("agents-workflow.plan_check", detail="usage")`（帶入 `--model`）並完成支柱三 Pre-UX 靜態審查（零敷衍修補、零碎片測試、零工單註解）。
 
 ## 4. 抵達 P06 驗收停靠卡（強制 End Turn）
 
 ```markdown
 ### 🚦 軟體研發自動連續推進已抵達 P06 驗證 Checkpoint
 - **產出文件**：`plans/{plan_name}/P{XX}-{YY}_auto.md`、`P06_test_plan.md`（§3 待簽核）
-- **推進摘要**：`code.P{XX}~P05` 合併落檔完成；子系統回歸 100% Passed、`yscb aw plan check` 與 Pre-UX 審查通過
+- **推進摘要**：`code.P{XX}~P05` 合併落檔完成；子系統回歸 100% Passed、`@{task}("agents-workflow.plan_check")` 與 Pre-UX 審查通過
 - **手動／UX 驗收項目**：[條列操作步驟與預期；無則填「無」]
 - **待確認事項**：請確認驗收結果為 `[測試通過]` 或 `[跳過/免測]`，確認後將推進至 `code.P07` 結案。
 ```

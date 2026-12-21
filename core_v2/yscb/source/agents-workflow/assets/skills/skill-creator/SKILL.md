@@ -40,7 +40,7 @@ skill-creator 四步建置與擴充檢核表：
 ### 步驟 2：探勘可用擴充點與「擴充藍圖確認卡」守門
 
 1. **執行 `[SAFE]` 探勘指令**（透過 `@{locale}("agent_tool.run_command")`）：
-   - `yscb aw list slots`、`yscb aw list macros`、`yscb aw list targets`、`yscb aw workflow list`
+   - `@{task}("agents-workflow.list_cmd") slots`、`@{task}("agents-workflow.list_cmd") macros`、`@{task}("agents-workflow.list_cmd") targets`、`@{task}("agents-workflow.workflow_list")`
 2. **[!] 強制按需載入**：讀取 [extension-guide.md](./references/extension-guide.md)，核對 17 個基礎插槽地圖（特別留意 3 個表格列插槽）、8 大巨集正反寫法與 JSON 增量範本。
 3. **呈遞藍圖確認卡並立即 End Turn**（待開發者確認後方可寫檔與發布）：
 
@@ -50,7 +50,7 @@ skill-creator 四步建置與擴充檢核表：
 - **預計產出檔案**：[第一層扁平路徑清單]
 - **預計掛載插槽 / 工作流**：[目標 Slot 名稱與結構類型（段落 vs. 表格列）/ 無]
 - **組態註冊變更**：將於 `contribute.json` 最小增量更新 `[skills / inserts / actions / composites]`
-- **待確認**：是否同意依此藍圖生成資產，並於驗證通過後執行 `yscb aw release` 同步？
+- **待確認**：是否同意依此藍圖生成資產，並於驗證通過後執行 `@{task}("agents-workflow.release_cmd")` 同步？
 ```
 
 ### 步驟 3：生成合規第一層資產
@@ -62,8 +62,8 @@ skill-creator 四步建置與擴充檢核表：
 ### 步驟 4：增量註冊與驗證發布守門
 
 1. 依 [extension-guide.md](./references/extension-guide.md) §4 以最小增量更新 `config://agents-workflow/contribute.json`（或模組 `contributes/agents-workflow.json`）。
-2. 執行靜態驗證：`yscb aw compile`（模組開發加跑 `yscb dev check <mod> --strict`），確認 **0 Error / 0 Warning（含 0 孤兒參考檔）**；任一失敗立即回修，嚴禁強行發布。
-3. 驗證全綠後執行 `yscb aw release` 物化同步，呈遞極簡完成卡。
+2. 執行靜態驗證：`@{task}("agents-workflow.compile_cmd")`@{if.begin}(module="dev")（模組開發加跑 `@{task}("dev.check") <mod> --strict`）@{if.end}()，確認 **0 Error / 0 Warning（含 0 孤兒參考檔）**；任一失敗立即回修，嚴禁強行發布。
+3. 驗證全綠後執行 `@{task}("agents-workflow.release_cmd")` 物化同步，呈遞極簡完成卡。
 
 @{slot}("SKILL_CREATOR_STANDARDS")
 
@@ -71,6 +71,6 @@ skill-creator 四步建置與擴充檢核表：
 
 ## 常見踩坑指南 (Gotchas)
 
-- **嚴禁直接手動修改二層物化目錄**：各宿主投影之入口檔受託管區塊與技能目錄於下次 `yscb aw release` 會被覆寫，所有客製化一律寫入第一層並經編譯發布。
+- **嚴禁直接手動修改二層物化目錄**：各宿主投影之入口檔受託管區塊與技能目錄於下次 `@{task}("agents-workflow.release_cmd")` 會被覆寫，所有客製化一律寫入第一層並經編譯發布。
 - **嚴禁將段落區塊注入 3 大表格列插槽**：`AGENTS_SKILL_ROUTING`、`WORKFLOW_PLAN_TYPES` 與 `RESEARCH_TYPES` 位於 Markdown 表格內部，注入片段必須嚴格符合對應欄數之 `| ... |` 表格列格式。
 - **嚴禁在教學範例中裸寫未保護的巨集語法**：任何示範用 `@{literal.begin}()@{...}(...)@{literal.end}()` 若未包覆於 `@{literal.begin}()@{literal.begin}()...@{literal.end}()@{literal.end}()`，編譯器會將其當作真實巨集展開並報錯。

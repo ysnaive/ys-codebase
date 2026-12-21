@@ -105,7 +105,7 @@
     {
       "token": "WORKFLOW_REVISION_GUIDES",
       "mode": "below",
-      "const": "### 軟體快速迭代四門禁與升級熔斷界線（涉及源碼變更時生效）\n- **四門禁硬指標**：① 單步可控且原則 `<= 100 LOC`、② Public API 0 新增／0 破壞、③ 0 跨模組新依賴、④ 100% 子系統回歸測試實機留證（遵循 @{skill}(\"testing-sop\")）。\n- **表層微調 vs. 核心邏輯／Bug Fix 分界**：純 UI/UX/DX 文案排版、靜態常數或文檔勘誤適用 `aw.revision`；若變更觸及核心狀態機、多類別控制流重寫或跨模組 Bug 修復，不得強塞 `aw.revision`。\n- **越界強制熔斷**：任一門禁超標立即停手請示——獨立修訂計畫原地執行 `yscb aw plan add code.full` 升級；若為附掛於已結案主計畫之修訂，須先將已完成表層微調結算（或回滾）後另開新計畫或 `sub_XX`。"
+      "const": "### 軟體快速迭代四門禁與升級熔斷界線（涉及源碼變更時生效）\n- **四門禁硬指標**：① 單步可控且原則 `<= 100 LOC`、② Public API 0 新增／0 破壞、③ 0 跨模組新依賴、④ 100% 子系統回歸測試實機留證（遵循 @{skill}(\"testing-sop\")）。\n- **表層微調 vs. 核心邏輯／Bug Fix 分界**：純 UI/UX/DX 文案排版、靜態常數或文檔勘誤適用 `aw.revision`；若變更觸及核心狀態機、多類別控制流重寫或跨模組 Bug 修復，不得強塞 `aw.revision`。\n- **越界強制熔斷**：任一門禁超標立即停手請示——獨立修訂計畫原地執行 `@{task}(\"agents-workflow.plan_add\") code.full` 升級；若為附掛於已結案主計畫之修訂，須先將已完成表層微調結算（或回滾）後另開新計畫或 `sub_XX`。"
     },
     {
       "token": "NEW_PLAN_PREFLIGHT_CHECKS",
@@ -115,7 +115,7 @@
     {
       "token": "NEW_PLAN_ROUTING_RULES",
       "mode": "below",
-      "const": "- **單步可控微調（`<= 100 LOC`、0 公開 API 異動、0 跨模組新依賴）**：`yscb aw plan new <slug> -s aw.revision`。\n- **正式功能開發、公開 API 變更、跨模組依賴或中大型重構**：`yscb aw plan new <slug> -s aw.discuss` → 定案後執行 `yscb aw plan add code.full`（多模組巨型計畫拆母傘 `sub_XX`）。\n- **技術選型、內外部 API 實證與架構衝擊評估**：`yscb aw plan new <slug> -s code.research@<topic>`。\n- **存量業務代碼結構重構／存量 `tests/` 歸戶純化**：僅由開發者顯式呼叫 @{skill}(\"code-optimizer\") 或 @{skill}(\"test-optimizer\") 啟動。"
+      "const": "- **單步可控微調（`<= 100 LOC`、0 公開 API 異動、0 跨模組新依賴）**：`@{task}(\"agents-workflow.plan_new\") <slug> -s aw.revision`。\n- **正式功能開發、公開 API 變更、跨模組依賴或中大型重構**：`@{task}(\"agents-workflow.plan_new\") <slug> -s aw.discuss` → 定案後執行 `@{task}(\"agents-workflow.plan_add\") code.full`（多模組巨型計畫拆母傘 `sub_XX`）。\n- **技術選型、內外部 API 實證與架構衝擊評估**：`@{task}(\"agents-workflow.plan_new\") <slug> -s code.research@<topic>`。\n- **存量業務代碼結構重構／存量 `tests/` 歸戶純化**：僅由開發者顯式呼叫 @{skill}(\"code-optimizer\") 或 @{skill}(\"test-optimizer\") 啟動。"
     },
     {
       "token": "AUTO_DOMAIN_RULES",
@@ -125,7 +125,7 @@
     {
       "token": "RESEARCH_TYPES",
       "mode": "below",
-      "const": "| `code.research` | 軟體技術選型、API 實證與呼叫端衝擊評估（詳見 [code_research_guides.md](./references/code_research_guides.md)；存量重構請改用 @{skill}(\"code-optimizer\") / @{skill}(\"test-optimizer\")） | `yscb aw plan new <slug> -s code.research@<topic>` |"
+      "const": "| `code.research` | 軟體技術選型、API 實證與呼叫端衝擊評估（詳見 [code_research_guides.md](./references/code_research_guides.md)；存量重構請改用 @{skill}(\"code-optimizer\") / @{skill}(\"test-optimizer\")） | `@{task}(\"agents-workflow.plan_new\") <slug> -s code.research@<topic>` |"
     },
     {
       "token": "DOCUMENTATION_DOMAIN_GUIDES",

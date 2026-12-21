@@ -17,7 +17,7 @@
 
 ## 2. 實作偏差紀錄表 (Implementation Deviations)
 
-> **BACKPROP 回寫鐵律**：若實作中出現 `Major` 或 `Critical` 等級之架構／介面偏離，**必須同步回寫上游 `P02`/`P03`（或 `PXX-YY_auto.md` §2/§3）**，並於下表「處置方式與同步狀態」欄明確註記 **`已回寫`**，否則 `yscb aw plan check` 將攔截阻斷。
+> **BACKPROP 回寫鐵律**：若實作中出現 `Major` 或 `Critical` 等級之架構／介面偏離，**必須同步回寫上游 `P02`/`P03`（或 `PXX-YY_auto.md` §2/§3）**，並於下表「處置方式與同步狀態」欄明確註記 **`已回寫`**，否則 `@{task}("agents-workflow.plan_check")` 將攔截阻斷。
 
 | 任務編號 | 偏差等級 | 偏離描述與決策理由 | 處置方式與同步狀態 |
 | :--- | :---: | :--- | :--- |

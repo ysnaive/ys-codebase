@@ -45,6 +45,7 @@ from .builtins_macros import (
     eval_macro_path,
     eval_macro_skill,
     eval_macro_slot,
+    eval_macro_task,
 )
 from .frontmatter import has_frontmatter_delimiters, parse_frontmatter, rewrite_frontmatter_name
 from .macro_parser import ParsedMacroInvocation, parse_macro_invocations
@@ -72,6 +73,7 @@ class DonorCompileOverlay:
     module_id: str
     source_root_uri: str
     raw_contributes: Mapping[str, JsonValue]
+    donor_tasks_index: Optional[Mapping[str, JsonValue]] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,6 +221,8 @@ def _dispatch_macro_batch(
         return eval_macro_locale(mctx, req)
     if tid_str == "agents-workflow.macro_skill":
         return eval_macro_skill(mctx, req)
+    if tid_str == "agents-workflow.macro_task":
+        return eval_macro_task(mctx, req)
     ref = TaskRef(task_id=spec.task, input_type=MacroEvalRequest, output_type=MacroEvalResult)
     outcome = mctx.ctx.call(ref, req)
     if not outcome.ok or outcome.value is None:
@@ -806,6 +810,11 @@ def compile_workspace_bundle(
             if donor_overlay is not None
             else None
         ),
+        donor_tasks_index=(
+            (donor_overlay.module_id, donor_overlay.donor_tasks_index)
+            if (donor_overlay is not None and donor_overlay.donor_tasks_index is not None)
+            else None
+        ),
     )
 
 
@@ -826,6 +835,7 @@ def _compile_all_tiers(
     dialect_keys: Mapping[str, frozenset[str]],
     initial_diags: list[MacroDiagnostic],
     donor_uri_remap: Optional[tuple[str, SemanticUri]] = None,
+    donor_tasks_index: Optional[tuple[str, Mapping[str, JsonValue]]] = None,
 ) -> CompiledWorkspaceBundle:
     diags = list(initial_diags)
     artifacts: list[CompiledFileArtifact] = []
@@ -844,6 +854,7 @@ def _compile_all_tiers(
         locale_def_keys=def_keys,
         locale_dialect_keys=dialect_keys,
         donor_uri_remap=donor_uri_remap,
+        donor_tasks_index=donor_tasks_index,
     )
 
     skill_s1_docs: list[_DocCompileInput] = []
@@ -895,7 +906,10 @@ def _compile_all_tiers(
             installed_cache=s1_mctx.installed_cache,
             config_cache=s1_mctx.config_cache,
             phys_cache=s1_mctx.phys_cache,
+            tasks_index_cache=s1_mctx.tasks_index_cache,
+            cli_prefix_cache=s1_mctx.cli_prefix_cache,
             donor_uri_remap=donor_uri_remap,
+            donor_tasks_index=donor_tasks_index,
         )
         s2_inputs = [
             _DocCompileInput(

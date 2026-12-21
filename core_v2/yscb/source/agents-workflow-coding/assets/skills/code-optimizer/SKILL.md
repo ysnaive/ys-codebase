@@ -22,7 +22,7 @@ description: 針對存量業務源碼執行五維度診斷（D1~D5）、業務�
 ```markdown
 code-optimizer 四步檢核表：
 - [ ] 步驟 1：前置定錨（確認包含式範圍、Mode A/B 生命週期與執行軌道，嚴禁臆測）並啟動 code.research@code_optimization_audit
-- [ ] 步驟 2：先讀 exploration-and-delegation.md 與 diagnostic-matrix.md，執行 D1~D5 診斷與死代碼雙重查證，落檔 R01_code_optimization_audit.md 並跑 yscb aw plan check
+- [ ] 步驟 2：先讀 exploration-and-delegation.md 與 diagnostic-matrix.md，執行 D1~D5 診斷與死代碼雙重查證，落檔 R01_code_optimization_audit.md 並跑 @{task}("agents-workflow.plan_check")
 - [ ] 步驟 3：於 aw.r05_conclude 呈遞診斷與三出口裁決卡，立即 End Turn 等待拍板
 - [ ] 步驟 4：(出口 ①) 原地升級計畫，讀 refactoring-playbook.md 執行 S1~S6 無損重構、回歸測試與量化對照
 ```
@@ -38,13 +38,13 @@ code-optimizer 四步檢核表：
 3. **代理執行軌道**：單檔固定 `[軌道 1 主代理內聯]`；單模組於 `[軌道 2A 內聯]` / `[軌道 2B 盲眼子代理]` 二選一；全專案於 `[軌道 3A 序列滾動]` / `[軌道 3B N 路平行盲審]` 二選一。
 @{if.end}()
 
-鎖定後執行 `yscb aw plan new <slug> -s code.research@code_optimization_audit` 建立調研計畫。
+鎖定後執行 `@{task}("agents-workflow.plan_new") <slug> -s code.research@code_optimization_audit` 建立調研計畫。
 
 ### 步驟 2：探索、雙重查證與五維度診斷落檔
 
 **強制前置閱讀**：[references/exploration-and-delegation.md](./references/exploration-and-delegation.md) 與 [references/diagnostic-matrix.md](./references/diagnostic-matrix.md)。
 1. 依選定範圍與 `Mode A/B` 盤點契約邊界；任何疑似 `D2` 死代碼在列入刪除清單前，必須通過**調用圖譜 + 跨生產與測試全文檢索雙重查證**（攔截 POCO 欄位、泛型 `<T>`、多型虛擬分派、`[InternalsVisibleTo]` 與反射/Source Generator）。
-2. 依 `D1~D5` 診斷並對照 `S1~S6` 開立處方，嚴格按照 `diagnostic-matrix.md` §3 之五節 H2/H3 結構落檔 `R01_code_optimization_audit.md`（確保 `§2` 含 `API` 契約查驗節、`§4` 含 `衝擊` 預檢節），再執行 `yscb aw plan check`。
+2. 依 `D1~D5` 診斷並對照 `S1~S6` 開立處方，嚴格按照 `diagnostic-matrix.md` §3 之五節 H2/H3 結構落檔 `R01_code_optimization_audit.md`（確保 `§2` 含 `API` 契約查驗節、`§4` 含 `衝擊` 預檢節），再執行 `@{task}("agents-workflow.plan_check")`。
 
 ### 步驟 3：呈遞診斷與三出口裁決卡（強制 End Turn）
 
@@ -62,7 +62,7 @@ code-optimizer 四步檢核表：
 ### 步驟 4：原地升級、S1~S6 無損手術與量化驗收
 
 獲開發者拍板 **出口 ①** 並勾選 `§5` 確認項後：
-1. **按影響尺度原地升級**：單步 `<= 100 LOC`、0 公開 API 變更且 0 跨模組新依賴執行 `yscb aw plan add aw.revision`；單模組深度重構、涉及 `S6` 拆檔或 `> 100 LOC` 執行 `yscb aw plan add code.full`；跨多模組重構拆母傘 `sub_XX`。
+1. **按影響尺度原地升級**：單步 `<= 100 LOC`、0 公開 API 變更且 0 跨模組新依賴執行 `@{task}("agents-workflow.plan_add") aw.revision`；單模組深度重構、涉及 `S6` 拆檔或 `> 100 LOC` 執行 `@{task}("agents-workflow.plan_add") code.full`；跨多模組重構拆母傘 `sub_XX`。
 2. **讀取 [references/refactoring-playbook.md](./references/refactoring-playbook.md)**，以 `@{locale}("agent_tool.file_edit")` 執行 `S1~S6` 無損重構，同步更新測試替身（`Dummy*`/`Mock*`）與調用端。
 3. **防截斷驗收與全量回歸**：以 `git status --short` 與 `git diff --stat` 取代未分頁巨型 diff；遵循 @{skill}("testing-sop") 透過 `@{locale}("agent_tool.run_command")` 跑通全量回歸（100% Passed），並於結案報告附上 **Before / After 結構量化對照表**。
 

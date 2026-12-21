@@ -19,12 +19,12 @@
 - **守門硬條件 (`gate_r_impact`)**：必須於 `## 4.` 內建立標題包含 **`衝擊`** 關鍵字之子節（建議命名：`### 4.2 架構相容性與呼叫端衝擊預檢`）。
 - **核心查證動作**：
   1. **依賴拓撲與爆炸半徑**：盤點受影響模組之依賴 DAG、所有公開介面之跨模組與測試呼叫端清單、以及是否會破壞相容性或引入循環依賴。
-  2. **工作流升級尺度定錨**：依衝擊尺度於 `§4`/`§5` 明確建議出口 ① 應採之實施軌道——單步 `<= 100 LOC` 且 0 API／0 跨模組新依賴走 `yscb aw plan add aw.revision`；涉公開契約或中大型研發走 `yscb aw plan add code.full`；跨多模組重構或巨型專案拆母傘 `sub_XX`。
+  2. **工作流升級尺度定錨**：依衝擊尺度於 `§4`/`§5` 明確建議出口 ① 應採之實施軌道——單步 `<= 100 LOC` 且 0 API／0 跨模組新依賴走 `@{task}("agents-workflow.plan_add") aw.revision`；涉公開契約或中大型研發走 `@{task}("agents-workflow.plan_add") code.full`；跨多模組重構或巨型專案拆母傘 `sub_XX`。
 
 ## 2. 收斂與三出口流轉
 
-- 完成 `§5` 並由開發者拍板勾選 `- [x]` 後執行 `yscb aw plan check` 全綠過關：
-  - **出口 ① 立即實施**：於同計畫執行 `yscb aw plan add aw.revision` 或 `yscb aw plan add code.full`。
+- 完成 `§5` 並由開發者拍板勾選 `- [x]` 後執行 `@{task}("agents-workflow.plan_check")` 全綠過關：
+  - **出口 ① 立即實施**：於同計畫執行 `@{task}("agents-workflow.plan_add") aw.revision` 或 `@{task}("agents-workflow.plan_add") code.full`。
   - **出口 ② 轉入儲備**：登錄至 @{skill}("roadmap") 或 @{skill}("todo")。
   - **出口 ③ 維持現狀結案**：保留 `R{NN}` 實證結論歸檔備查。
 - **存量重構專項分流**：若命題屬既有生產代碼結構重構或存量 `tests/` 歸戶純化，請改由 @{skill}("code-optimizer") 或 @{skill}("test-optimizer") 驅動。

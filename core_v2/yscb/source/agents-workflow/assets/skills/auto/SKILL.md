@@ -20,15 +20,15 @@ description: 針對需求與決策已確認之計畫自動連續推進多個工�
 
 1. **零臆測熔斷**：遇規格歧義、未定義邊界或遺漏決策時，嚴禁自行腦補，即刻暫停提問。
 2. **雙擊與越界熔斷（Two-Strike → `discuss`）**：同一檢查、實作或驗證連續 2 次失敗，或發現變更超出授權範疇與外部契約時，立即停手轉入 @{skill}("discuss") 執行 5-Whys 歸因。
-3. **人工驗收守門絕對阻斷**：抵達須由開發者實機驗收或最終拍板之核取方塊／守門節點時，強制停步等待確認；**嚴禁自行勾選開發者簽核項或擅自執行 `yscb aw plan archive`**。
+3. **人工驗收守門絕對阻斷**：抵達須由開發者實機驗收或最終拍板之核取方塊／守門節點時，強制停步等待確認；**嚴禁自行勾選開發者簽核項或擅自執行 `@{task}("agents-workflow.plan_archive")`**。
 
 ## 3. 批次推進與門禁驗證迴圈
 
 ```markdown
 auto 連續推進檢核表：
-- [ ] 步驟 1：執行 `yscb aw plan status` 與 `yscb aw plan check` 確認當前活躍計畫與可連續推進之步階序列
+- [ ] 步驟 1：執行 `@{task}("agents-workflow.plan_status")` 與 `@{task}("agents-workflow.plan_check", detail="usage")` 確認當前活躍計畫與可連續推進之步階序列
 - [ ] 步驟 2：每進入一個前沿步階，依 `Guide:` / `Output:` 即時讀取對應參考手冊與範本，精實落檔並避免重複傾倒
-- [ ] 步驟 3：於每個關鍵里程碑執行 `yscb aw plan check` 驗證合規並推進帳本；遇 `FAIL` 或 `ANTI_TAMPER` 立即依 Fix Hint 修復
+- [ ] 步驟 3：於每個關鍵里程碑執行 `@{task}("agents-workflow.plan_check", detail="usage")`（帶入 `--model`）驗證合規並推進帳本；遇 `FAIL` 或 `ANTI_TAMPER` 立即依 Fix Hint 修復
 - [ ] 步驟 4：抵達人工驗收守門點（或步階全數通過）後輸出極簡抵達卡並立即 End Turn
 ```
 
@@ -49,5 +49,5 @@ auto 連續推進檢核表：
 ## 常見踩坑指南 (Gotchas)
 
 - **切勿在未經顯式要求下主動連推多步**：一般狀態下每完成一項關鍵產物須依 @{skill}("workflow-sop") End Turn，唯有明確呼叫 @{skill}("auto") 才允許跨步連續推進。
-- **切勿略過 `yscb aw plan check` 到最後才一次檢查**：增量驗證能及早攔截範本缺漏、殘留佔位符與前置修改漂移，避免滾雪球式返工。
+- **切勿略過 `@{task}("agents-workflow.plan_check")` 到最後才一次檢查**：增量驗證能及早攔截範本缺漏、殘留佔位符與前置修改漂移，避免滾雪球式返工。
 - **切勿為求連續綠燈而採用敷衍修補**：遇連續失敗必走 @{skill}("discuss") 根因歸因，嚴禁吞錯、偽造通過或放寬既有驗證條件。

@@ -43,5 +43,5 @@
 | **規劃或修改 `tests/` 自動化測試 / 執行 `code.P06` 回歸守門** | `/testing-sop` |
 
 > [!NOTE]
-> **專案特化技能擴充導引**：若當前專案需擴充特化條件技能路由，請於專案組態 `config://agents-workflow/contribute.json` 宣告 `inserts` 至 `AGENTS_SKILL_ROUTING` 插槽（由 `yscb aw release` 自動編譯注入，杜絕手動修改物化檔衝突）。
+> **專案特化技能擴充導引**：若當前專案需擴充特化條件技能路由，請於專案組態 `config://agents-workflow/contribute.json` 宣告 `inserts` 至 `AGENTS_SKILL_ROUTING` 插槽（由 `python yscb.py aw release` 自動編譯注入，杜絕手動修改物化檔衝突）。
 <!-- === YSCB_AGENTS END === -->

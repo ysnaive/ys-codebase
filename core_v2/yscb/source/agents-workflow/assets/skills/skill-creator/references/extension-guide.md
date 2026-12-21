@@ -17,13 +17,13 @@
 - **Layer 1（唯一可寫入之宣告式 SSOT）**：
   - **專案客製層**（`config://agents-workflow/`）：扁平存放 `skills/<id>/SKILL.md`（單層 `references/<file>.md`）、`snippets/<name>.md` 與宣告檔 `contribute.json`。**嚴禁在 `config://agents-workflow/` 下額外套一層 `assets/` 目錄**。
   - **生態系模組層**（`module://<mod>/`）：資產置於 `assets/{skills,standards,templates,snippets}/`，由 `contributes/agents-workflow.json` 宣告。
-- **Layer 2（編譯器物化之三層唯讀投影，嚴禁手改）**：執行 `yscb aw release` 後依活躍 `release_targets` 動態輸出至宿主根目錄入口檔受託管區塊（Tier 1）、宿主技能目錄（Tier 2）與 `storage.local://agents-workflow/published/{standards,templates}/`（Tier 3）；實際路徑以 `yscb aw target list` 為準。
+- **Layer 2（編譯器物化之三層唯讀投影，嚴禁手改）**：執行 `@{task}("agents-workflow.release_cmd")` 後依活躍 `release_targets` 動態輸出至宿主根目錄入口檔受託管區塊（Tier 1）、宿主技能目錄（Tier 2）與 `storage.local://agents-workflow/published/{standards,templates}/`（Tier 3）；實際路徑以 `@{task}("agents-workflow.target_list")` 為準。
 
 ---
 
 ## 2. 核心 17 個基礎 Stage 1 插槽地圖 (17-Base-Slot Map)
 
-執行 `yscb aw list slots` 可查得含領域模組擴充在內之完整插槽清單。`agents-workflow` 基座提供以下 **17 個標準插槽**（標註 **`[表格列]`** 者共 3 個，注入片段**必須**為單行或多行 Markdown 表格列）：
+執行 `@{task}("agents-workflow.list_cmd") slots` 可查得含領域模組擴充在內之完整插槽清單。`agents-workflow` 基座提供以下 **17 個標準插槽**（標註 **`[表格列]`** 者共 3 個，注入片段**必須**為單行或多行 Markdown 表格列）：
 
 | 分類 | Token 名稱 | 宿主位置 | 結構屬性 | 注入用途 |
 | :--- | :--- | :--- | :---: | :--- |
@@ -152,4 +152,4 @@
 - [ ] **雙軌觸發邊界**：軌跡 A 寫明用途與前置攔截時機（不點名其他技能）；軌跡 B 明確標註 `B-Strict` 或 `B-Assist`。
 - [ ] **精簡預算與零孤兒參考檔**：`SKILL.md` 控制在 115 行內；每份 `./references/*.md` 皆於主檔顯式連結且單層深度（> 100 行加 `## 目錄 (Contents)`）。
 - [ ] **護欄與收尾完整**：3 步以上附可勾選檢核表，末尾含 `## 常見踩坑指南 (Gotchas)`。
-- [ ] **靜態門禁零錯誤**：通過 `yscb aw compile`（模組開發加跑 `yscb dev check <mod> --strict`）確認 0 Error / 0 Warning。
+- [ ] **靜態門禁零錯誤**：通過 `@{task}("agents-workflow.compile_cmd")`@{if.begin}(module="dev")（模組開發加跑 `@{task}("dev.check") <mod> --strict`）@{if.end}()確認 0 Error / 0 Warning。

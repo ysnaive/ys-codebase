@@ -7,7 +7,7 @@ code.P01 執行檢核表：
 - [ ] 1. 讀取已定案之 discuss_*.md 與範本 P01_requirements_spec.tmpl.md
 - [ ] 2. 1:1 轉譯已確認之 DR-XX 決策，編列具客觀驗收條件之 FR-XX / EC-XX / NFR-XX
 - [ ] 3. 核對有無未定義邊界或歧義（若有立即停手提問，嚴禁臆測或私自夾帶功能）
-- [ ] 4. 寫入產物並執行 yscb aw plan check 過站，呈遞極簡狀態卡後立即 End Turn
+- [ ] 4. 寫入產物並執行 @{task}("agents-workflow.plan_check") 過站，呈遞極簡狀態卡後立即 End Turn
 ```
 
 ## 1. 產物載體與守門契約
@@ -32,7 +32,7 @@ code.P01 執行檢核表：
 
 ## 3. Phase 01 結束 Checkpoint
 
-實機跑過 `yscb aw plan check` 後，對話嚴禁全文轉述，僅呈遞極簡狀態卡並**立即 End Turn**：
+實機跑過 `@{task}("agents-workflow.plan_check")` 後，對話嚴禁全文轉述，僅呈遞極簡狀態卡並**立即 End Turn**：
 
 ```markdown
 ### 📋 code.P01 需求規格已落檔
