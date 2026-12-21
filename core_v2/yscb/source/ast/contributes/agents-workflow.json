@@ -1,0 +1,9 @@
+{
+  "inserts": [
+    {
+      "token": "HOW_TO_YSCB_MODULES",
+      "mode": "below",
+      "uri": "module://ast/assets/usage_guide.md"
+    }
+  ]
+}

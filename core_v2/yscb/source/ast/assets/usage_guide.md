@@ -1,0 +1,9 @@
+### `ast` — 靜態語法樹與確定性符號圖譜引擎
+
+- **零索引讀碼漏斗（L0，免建庫即時回應）**：
+  - `yscb ast outline <files...> [-v non-private] [-k methods|fields|types] [-m]` — 檢視檔案結構大綱與首行契約摘要（`-m` 合併跨檔 `partial` 成員）。
+  - `yscb ast slice <file>::<fqn> [-p outer|signature|doc|body|skeleton] [--raw]` — 無損切取指定符號部位（`-p skeleton` 折疊方法體並保留原檔真實 `1-based` 行號）。
+- **全倉靜態圖譜與影響面分析（L1 SQLite WAL）**：
+  - `yscb ast find [query] [-f] [-s] [-l] [-k] [-v] [--min-lines N] [--orphans-only]` — 全倉符號檢索、巨型函式體檢與零外部入邊死碼篩選。
+  - `yscb ast callers|callees|impact|hierarchy|refs|traverse <seeds...> [--depth N] [--sync]` — 反向呼叫、正向被呼叫（自動展開抽象／介面具象實作）、多跳影響面、繼承階層與刪碼前跨空間全引用防線。
+  - `yscb ast status` / `yscb ast sync [--rebuild]` / `yscb ast clean` — 檢視索引水位、執行兩段式增量同步或冷啟動安全清庫。

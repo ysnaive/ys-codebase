@@ -271,7 +271,8 @@ def refine_markdown_items(req: PostParseRefineInput) -> ParseFilesOutput:
                     )
             for m_bt in _MD_BACKTICK_RE.finditer(line):
                 sym_expr = m_bt.group(1).strip()
-                if "." not in sym_expr and "_" not in sym_expr:
+                is_camel = any(c.isupper() for c in sym_expr[1:]) and any(c.islower() for c in sym_expr)
+                if "." not in sym_expr and "_" not in sym_expr and not is_camel:
                     continue
                 ek = (src_id, sym_expr, idx)
                 if ek not in seen_keys:
