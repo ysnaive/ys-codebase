@@ -1,9 +1,9 @@
 # 專案輕量級待辦與技術債帳本 (TODO Ledger)
 
 > 主題：專案輕量級待辦與技術債帳本  
-> 更新日期：2026-12-20  
+> 更新日期：2026-12-21  
 > 狀態：Active  
-> 最後分配編號：39  
+> 最後分配編號：40  
 > 模型：Unknown  
 
 ---
@@ -59,3 +59,8 @@
 - **建立日期**：2026-11-25
 - **目標範疇**：`core_v2/execution/daemon, core_v2/execution/runtime`
 - **備忘與解法要點**：擴充 DaemonStatusSnapshot 與控制查詢，讓線上卡住或慢跑時可即時看到進行中 trace_id/task_id/耗時、resource_key 持有者與 SERIALIZE/PREEMPT/QUIESCE 佇列等候明細（註：COALESCE 已於 2026_12_12_1032 退役；近期背景錯誤明細已於 2026_12_11_1048 落地）
+
+### [TODO-40] 全倉 2.0 版本 Skill 語料精修（於 knowledge-db 2.0 落地後統一處理）
+- **建立日期**：2026-12-21
+- **目標範疇**：`core_v2/yscb/source/{agents-workflow,agents-workflow-coding,ast,knowledge-db}/assets`
+- **備忘與解法要點**：待 knowledge-db 2.0 落地並疊加進 code-exploration 與相關技能後，全倉 2.0 Skill 語料統一精修（消歧、去冗、提升觸發率與 Token 密度）

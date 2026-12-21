@@ -43,7 +43,7 @@ code-optimizer 四步檢核表：
 ### 步驟 2：探索、雙重查證與五維度診斷落檔
 
 **強制前置閱讀**：[references/exploration-and-delegation.md](./references/exploration-and-delegation.md) 與 [references/diagnostic-matrix.md](./references/diagnostic-matrix.md)。
-1. 依選定範圍與 `Mode A/B` 盤點契約邊界；任何疑似 `D2` 死代碼在列入刪除清單前，必須通過**調用圖譜 + 跨生產與測試全文檢索雙重查證**（攔截 POCO 欄位、泛型 `<T>`、多型虛擬分派、`[InternalsVisibleTo]` 與反射/Source Generator）。
+1. 依選定範圍與 `Mode A/B` 盤點契約邊界（遵循 @{skill}("code-exploration") 以 `@{task}("ast.outline")` / `@{task}("ast.query_nodes")` 定位巨型函式與候選孤兒）；任何疑似 `D2` 死代碼在列入刪除清單前，必須通過 **`@{task}("ast.refs")` / `@{task}("ast.callers")` 調用圖譜 + 跨生產與測試全文檢索雙重查證**（攔截 POCO 欄位、泛型 `<T>`、多型虛擬分派、`[InternalsVisibleTo]` 與反射/Source Generator）。
 2. 依 `D1~D5` 診斷並對照 `S1~S6` 開立處方，嚴格按照 `diagnostic-matrix.md` §3 之五節 H2/H3 結構落檔 `R01_code_optimization_audit.md`（確保 `§2` 含 `API` 契約查驗節、`§4` 含 `衝擊` 預檢節），再執行 `@{task}("agents-workflow.plan_check")`。
 
 ### 步驟 3：呈遞診斷與三出口裁決卡（強制 End Turn）

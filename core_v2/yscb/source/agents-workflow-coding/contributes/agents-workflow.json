@@ -40,6 +40,7 @@
     }
   },
   "skills": {
+    "code-exploration": { "source": "module://agents-workflow-coding/assets/skills/code-exploration" },
     "testing-sop": { "source": "module://agents-workflow-coding/assets/skills/testing-sop" },
     "code-optimizer": {
       "source": "module://agents-workflow-coding/assets/skills/code-optimizer",
@@ -87,6 +88,8 @@
     "CODE_P06_GUIDES": { "description": "Host project custom guides for code.P06" },
     "CODE_P07_GUIDES": { "description": "Host project custom guides for code.P07" },
     "CODE_RESEARCH_GUIDES": { "description": "Host project custom guides for code.research" },
+    "CODE_EXPLORATION_TOOLS": { "description": "Optional search engines stacked onto code-exploration (e.g. knowledge-db)" },
+    "CODE_EXPLORATION_GUIDES": { "description": "Host project custom exploration and space-filtering guides for code-exploration" },
     "TESTING_SOP_STANDARDS": { "description": "Host project test commands and standards for testing-sop" },
     "CODE_OPTIMIZER_STANDARDS": { "description": "Host project standards for code-optimizer" },
     "TEST_OPTIMIZER_STANDARDS": { "description": "Host project standards for test-optimizer" }
@@ -100,7 +103,7 @@
     {
       "token": "WORKFLOW_DISCUSS_GUIDES",
       "mode": "below",
-      "const": "### 軟體工程五軸紅隊反詰探針（涉及源碼或架構變更時生效）\n定案 `DR-XX` 前須依序掃描五軸（僅將具真實風險或歧義之維度壓縮為附預設建議解之選擇題反詰）：\n1. **軸一・既有組件查重復用 (`Reuse Discovery`)**：新增類別、序列化器或底層服務前先檢索現有符號，未附正交差異證明嚴禁平行重造輪子。\n2. **軸二・預設值與隱性副作用**：核查新旗標、自動補值或全域註冊納入預設行為時，是否對無頭測試、沙盒隔離或輕量呼叫端造成跨期狀態污染。\n3. **軸三・生命週期與 Teardown 冪等性**：核查掛載、熱重載、取消、逾時與銷毀時，資源釋放順序與失敗回退是否具冪等性與異常安全。\n4. **軸四・跨切面全局不變量**：核查變更是否觸及全域座標／時鐘／ID／序列化契約，防局部修補撕裂全域不變量。\n5. **軸五・顯式排除邊界鎖定 (`Explicitly Excluded`)**：將易引發範疇蔓延之相鄰需求明列排除清單，杜絕實作期偷渡擴充。"
+      "const": "### 軟體工程五軸紅隊反詰探針（涉及源碼或架構變更時生效）\n定案 `DR-XX` 前須依序掃描五軸（僅將具真實風險或歧義之維度壓縮為附預設建議解之選擇題反詰）：\n1. **軸一・既有組件查重復用 (`Reuse Discovery`)**：新增類別、序列化器或底層服務前先遵循 @{skill}(\"code-exploration\") 檢索現有符號（如 `@{task}(\"ast.query_nodes\")`），未附正交差異證明嚴禁平行重造輪子。\n2. **軸二・預設值與隱性副作用**：核查新旗標、自動補值或全域註冊納入預設行為時，是否對無頭測試、沙盒隔離或輕量呼叫端造成跨期狀態污染。\n3. **軸三・生命週期與 Teardown 冪等性**：核查掛載、熱重載、取消、逾時與銷毀時，資源釋放順序與失敗回退是否具冪等性與異常安全。\n4. **軸四・跨切面全局不變量**：核查變更是否觸及全域座標／時鐘／ID／序列化契約，防局部修補撕裂全域不變量。\n5. **軸五・顯式排除邊界鎖定 (`Explicitly Excluded`)**：將易引發範疇蔓延之相鄰需求明列排除清單，杜絕實作期偷渡擴充。"
     },
     {
       "token": "WORKFLOW_REVISION_GUIDES",
@@ -110,7 +113,7 @@
     {
       "token": "NEW_PLAN_PREFLIGHT_CHECKS",
       "mode": "below",
-      "const": "- **既有符號復用與影響面預檢**：涉及生產源碼變更時，立項前須先盤點倉庫可復用組件、公開 API 簽名契約與跨模組／測試呼叫端爆炸半徑。\n- **本體空間邊界確認**：確認所有異動嚴格收斂於第一方源碼空間（`source/`），不直接修改已安裝黑盒或物化產物。"
+      "const": "- **既有符號復用與影響面預檢**：涉及生產源碼變更時，立項前須先遵循 @{skill}(\"code-exploration\") 透過 `@{task}(\"ast.query_nodes\")` / `@{task}(\"ast.outline\")` / `@{task}(\"ast.impact\")` 盤點倉庫可復用組件、公開 API 簽名契約與跨模組／測試呼叫端爆炸半徑。\n- **本體空間邊界確認**：確認所有異動嚴格收斂於第一方源碼空間（`source/`），不直接修改已安裝黑盒或物化產物。"
     },
     {
       "token": "NEW_PLAN_ROUTING_RULES",
@@ -135,12 +138,12 @@
     {
       "token": "AGENTS_SKILL_ROUTING",
       "mode": "below",
-      "const": "| **規劃或修改 `tests/` 自動化測試 / 執行 `code.P06` 回歸守門** | `@{skill}(\"testing-sop\")` |"
+      "const": "| **探索源碼結構、查閱大檔類別簽名與行號、切取符號部位、追蹤呼叫／繼承／影響面或刪碼前引用審計** *(調用 `@{locale}(\"agent_tool.view_file\")` / `@{locale}(\"agent_tool.grep_search\")` 探索源碼前)* | `@{skill}(\"code-exploration\")` |\n| **規劃或修改 `tests/` 自動化測試 / 執行 `code.P06` 回歸守門** | `@{skill}(\"testing-sop\")` |"
     },
     {
       "token": "HOW_TO_YSCB_MODULES",
       "mode": "below",
-      "const": "- **軟體研發組合拳 (`agents-workflow-coding`)**：百行小修 `aw.revision`、正式研發 `code.full` + @{skill}(\"auto\")、技術實證 `code.research@<topic>`、存量代碼與測試純化 @{skill}(\"code-optimizer\") / @{skill}(\"test-optimizer\")。"
+      "const": "- **軟體研發組合拳 (`agents-workflow-coding`)**：百行小修 `aw.revision`、正式研發 `code.full` + @{skill}(\"auto\")、技術實證 `code.research@<topic>`、結構探索 @{skill}(\"code-exploration\")、存量代碼與測試純化 @{skill}(\"code-optimizer\") / @{skill}(\"test-optimizer\")。"
     },
     {
       "token": "HOW_TO_CONFIG_MODULES",
@@ -157,7 +160,10 @@
     },
     "code.P02": {
       "title": "架構設計與影響面盤點",
-      "refs": { "docs": ["skill://workflow-sop/references/code_p02_architecture.md"] },
+      "refs": {
+        "skills": ["code-exploration"],
+        "docs": ["skill://workflow-sop/references/code_p02_architecture.md"]
+      },
       "outputs": [{ "path": "P02_architecture_plan.md", "template": "template://P02_architecture_plan.tmpl.md" }],
       "gates": ["agents-workflow-coding.gate_p02"]
     },
@@ -205,13 +211,19 @@
     },
     "code.r_verify_api": {
       "title": "內外部實際 API 與既有源碼基線核實",
-      "refs": { "docs": ["skill://research/references/code_research_guides.md"] },
+      "refs": {
+        "skills": ["code-exploration"],
+        "docs": ["skill://research/references/code_research_guides.md"]
+      },
       "outputs": [{ "path": "R{NN}_{param}.md" }],
       "gates": ["agents-workflow-coding.gate_r_verify_api"]
     },
     "code.r_impact": {
       "title": "架構相容性與呼叫端衝擊預檢",
-      "refs": { "docs": ["skill://research/references/code_research_guides.md"] },
+      "refs": {
+        "skills": ["code-exploration"],
+        "docs": ["skill://research/references/code_research_guides.md"]
+      },
       "outputs": [{ "path": "R{NN}_{param}.md" }],
       "gates": ["agents-workflow-coding.gate_r_impact"]
     }

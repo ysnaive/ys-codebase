@@ -16,6 +16,8 @@
 
 | 日期時間 | 類型 | 模型 | 摘要 |
 | :--- | :---: | :--- | :--- |
+| 2026-12-21 17:07 | `PHASE` | Unknown | sub_10 code-exploration 技能與 ast usage_guide 遷移結案，主計畫 10/10 子計畫全數 Completed |
+| 2026-12-21 16:43 | `PHASE` | Unknown | 依 /btw 檢討決議開立 sub_10_aw_coding_ast_exploration_skill 並更新主計畫為 In Progress |
 | 2026-12-21 16:39 | `PHASE` | Unknown | sub_08 調研與 sub_09 @{task} 巨集及全量資產遷移結案，主計畫 9/9 子計畫全數 Completed |
 | 2026-12-21 14:38 | `PHASE` | Unknown | All 7 sub-plans (sub_01..sub_07) completed and verified on Windows native NTFS |
 | 2026-12-21 12:12 | `PHASE` | Unknown | All 5 sub-plans completed and Windows NTFS accepted; umbrella agents_workflow_v2 closed |

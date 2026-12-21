@@ -116,17 +116,34 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
 
             del_ref = self.sandbox.project_dir / ".agents" / "skills" / "workflow-sop" / "references" / "exploration-and-delegation.md"
             self.assertTrue(del_ref.is_file())
+            self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "code-exploration" / "SKILL.md").is_file())
             self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "testing-sop" / "SKILL.md").is_file())
             self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "code-optimizer" / "SKILL.md").is_file())
             self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "test-optimizer" / "SKILL.md").is_file())
             self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "blind-subagent" / "SKILL.md").is_file())
 
-            # Switch agents-workflow-coding:subagents = "off" -> exploration-and-delegation.md auto-pruned, blind-subagent stays live!
+            # Verify code-exploration skill, AGENTS.md routing, and ast usage_guide @{task} expansion
+            ce_text = (self.sandbox.project_dir / ".agents" / "skills" / "code-exploration" / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("ast outline", ce_text)
+            self.assertIn("ast slice", ce_text)
+            self.assertIn("ast impact", ce_text)
+            self.assertIn("ast refs", ce_text)
+            self.assertNotIn("@{task}", ce_text)
+            self.assertNotIn("@{slot}", ce_text)
+            agents_md = (self.sandbox.project_dir / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("code-exploration", agents_md)
+            how_to = (self.sandbox.project_dir / ".agents" / "skills" / "how-to-yscb" / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("ast outline", how_to)
+            self.assertNotIn("`yscb ast ", how_to)
+            self.assertNotIn("@{task}", how_to)
+
+            # Switch agents-workflow-coding:subagents = "off" -> exploration-and-delegation.md auto-pruned, blind-subagent & code-exploration stay live!
             self.set_module_config("agents-workflow-coding", {"subagents": "off"}, local=False)
             r_off = assert_outcome_ok(self, cli.call(_REL_REF, _ReleaseIn()))
             self.assertTrue(r_off.ok, f"Off-mode release errors: {r_off.errors}")
             self.assertEqual(r_off.warnings, (), f"Off-mode warnings: {r_off.warnings}")
             self.assertFalse(del_ref.exists())
+            self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "code-exploration" / "SKILL.md").is_file())
             self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "blind-subagent" / "SKILL.md").is_file())
             p04_ref = (self.sandbox.project_dir / ".agents" / "skills" / "workflow-sop" / "references" / "code_p04_plan.md").read_text(encoding="utf-8")
             self.assertIn("純內聯自檢", p04_ref)
@@ -193,8 +210,30 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertTrue(c_noparam.completed, f"Expected bare code.research completed, got {c_noparam}")
             self.assertEqual(len(c_noparam.passed_steps), 7)
 
-            # 2) code.full hybrid merged P01-04_auto.md + split P05_task.md + conflict & BACKPROP + P06/P07
+            # 2) code.full P01 -> P02 frontier_skills check (code-exploration wired) + hybrid merged P01-04_auto.md
             full_plan = assert_outcome_ok(self, cli.call(_NEW_REF, _PlanNewIn(slug="feat_x", steps=("code.full",))))
+            pdir = self.sandbox.project_dir / "plans" / full_plan.plan_rel
+            p01_probe = pdir / "P01_requirements_spec.md"
+            p01_probe.write_text(
+                "# 需求規格書 (Requirements Specification)\n\n"
+                "> **建立日期**：2026-12-21  \n> **上游討論**：無  \n> **狀態帳本**：[changelog.md](./changelog.md)  \n\n"
+                "## 1. 功能需求清單 (Functional Requirements)\n\n"
+                "| 需求編號 | 需求名稱 | 詳細規格與驗收條件 | 優先級 | 對應決策 |\n| :--- | :--- | :--- | :---: | :--- |\n"
+                "| **FR-01** | Core feature | Works end to end | P0 | 無 |\n\n"
+                "## 2. 邊界與異常情況 (Edge Cases & Failure Modes)\n\n"
+                "| 邊界編號 | 情境說明 | 預期防禦與處理行為 |\n| :--- | :--- | :--- |\n"
+                "| **EC-01** | Empty input | Reject cleanly |\n\n"
+                "## 3. 非功能需求 (Non-Functional Requirements)\n\n"
+                "| 需求編號 | 類別 | 指標與量化約束 |\n| :--- | :--- | :--- |\n"
+                "| **NFR-01** | 依賴 | Zero extra deps |\n",
+                encoding="utf-8",
+            )
+            c_p1_probe = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_p1_probe.frontier_step, "code.P02", f"Unexpected P01 probe: {c_p1_probe}")
+            self.assertIn("code-exploration", c_p1_probe.frontier_skills)
+            p01_probe.unlink()
+
+            full_plan = assert_outcome_ok(self, cli.call(_NEW_REF, _PlanNewIn(slug="feat_x2", steps=("code.full",))))
             pdir = self.sandbox.project_dir / "plans" / full_plan.plan_rel
             auto_14 = (
                 "# 連續推進綜合規格與實作紀錄 (Auto-Merged Plan)\n\n"
