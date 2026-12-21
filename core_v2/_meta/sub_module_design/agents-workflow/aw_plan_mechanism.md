@@ -36,8 +36,9 @@ flowchart LR
    - 全系統真正執行工作與驗收的原子單元（如 `aw.discuss`、`aw.revision`、`aw.handoff`、`aw.todo`、`aw.r01_frame`～`aw.r05_conclude`、`code.P01`～`code.P07`、`code.r_verify_api`、`code.r_impact`、`kdb.docs`）。
    - 僅包含四組純靜態資訊：① 預設標題（`title`）、② 前置輸入知識（`refs: skills + docs`）、③ 預期交付產物與模板靜態提示（`outputs`，純供指引展示與下游 Task 讀取，零驗證語法）、④ 三階段生命週期鉤子（`prepare / gates / on_resume`；人工簽核與批次預授權一律透過產物顯式確認項驅動 `gates` 回傳 `IN_PROGRESS` 或 `PASS`，內核零死常數布林鎖）。**自身不攜帶任何 `after / before` 順序邊，亦不預設插入位置**。
    - 單點定義、全系統零複製共用；且**單一功能節點本身即可直接作為 1 節點微型工作流獨立運行**。
-2. **複合節點（`CompositeNodeSpec` — 零業務細節的純拓撲接線板）**：
-   - 自身不定義模板或門禁，專責透過 `chain`（主幹順序串聯）與 `wires`（分支或外部插隊之 `after / before` 接線）將選入的**功能節點（含 `{id}@{param}` 參數化實例）或其他子複合節點**組裝成有向無環圖（DAG），於載入期自動攔截環路並 **100% 攤平為純功能節點拓撲序列**寫入 `changelog.md` §1。
+2. **複合節點（`CompositeNodeSpec` — 純具名聚合容器）與頂層正交接線（`wires: tuple[WireSpec, ...]`）**：
+   - `composites` 僅宣告 `title`、`summary` 與 `chain`（順序串聯之功能節點或子複合節點），不夾帶 `after / before` 接線。
+   - 頂層獨立擴充點 **`wires`** 專責宣告正交的拓撲依附規則 `{ node, after, before, scope }`：`scope: ["*"]`（預設）為**全域必跑依附**（凡任何複合流或單步 `plan add/insert` 觸發錨點節點皆自動連帶展平，如 `kdb.docs_sync` 自動前置於 `code.P07`）；`scope: ["code.research", ...]` 則為**受限複合流範圍**（僅於指定複合流展開時生效，目標複合流或錨點未安裝時自動靜默略過、絕不生出孤兒空殼）。單步節點與複合流程共用同一套 `compile_dag` 攤平內核。
 3. **步階參數化實例協議（全系統統一連續 `{action_id}@{param}` — 內核切分、Task 產出與驗收）**：
    - **全介面 1:1 同構、跨 Shell 免引號安全與 `Composite@{param}` 參數向下廣播**：無論在 `contribute.json`、`changelog.md` §1 或 CLI 指令中，步階實例一律寫為單一連續識別符 `{node_id}` 或 `{node_id}@{param}`（以**第一個 `@`** 切分；註冊於 `actions` 與 `composites` 之基礎鍵名禁止含 `@`；`param` 為不含空白、換行與反引號之單行非空字串）。當對複合節點傳入 `{composite_id}@{outer_param}`（如 `code.research@ipc_overhead`）時，攤平器自動將 `@{outer_param}` 向下廣播予展開鏈中**尚未綁定硬編碼 `@inner_param` 之葉功能節點**（已自帶如 `ops.send_wave@tw` 者維持其自有參數），原生支援同一計畫內多主題複合流程重複實例化。詞中 `@` 在 Bash、Zsh（含 `EXTENDED_GLOB`）、PowerShell 與 `cmd.exe` 皆 100% 原生免引號直通，亦與 Markdown `#` 標題零語法衝突。
    - **參數補全、流水號配號與複合廣播鎖定**：內核不內建任何 `init` 或 `{seq}` 規則；當節點於 `new / add / insert` 誕生時，內核將使用者輸入的 `raw_param`（未帶 `@` 為 `None`）與帳本快照交給該節點的 `prepare` `@task`，由其決定最終 `resolved_param`（如補 `"init"`、掃描帳本遞增 `"01"` 或 `"REV-02"`、或對缺參當場回傳 `issues` 攔截）。但**當外層以 `Composite@{param}` 廣播非空參數時，各葉節點 `prepare` 僅能檢核合法性、禁止靜默改寫已廣播之 `param`**，確保同複合實例之兄弟節點以一致鍵值查閱 `ledger_steps`。
@@ -480,7 +481,7 @@ AW_WORKFLOW_EXTENSION_POINTS: tuple[ExtensionPointSpec[object], ...] = (
 }
 ```
 
-#### 角色 C：橫切工具模組單次定義無檔案門禁節點、透過 `wires` 後置掛載（如 `knowledge-db`）
+#### 角色 C：橫切工具模組單次定義無檔案門禁節點、透過頂層 `wires` 正交掛載（如 `knowledge-db`）
 
 ```json
 {
@@ -494,11 +495,13 @@ AW_WORKFLOW_EXTENSION_POINTS: tuple[ExtensionPointSpec[object], ...] = (
       "gates": ["knowledge-db.verify_plan_docs"]
     }
   },
-  "composites": {
-    "code.full": {
-      "wires": { "kdb.docs": { "after": ["code.P07"] } }
+  "wires": [
+    {
+      "node": "kdb.docs",
+      "before": ["code.P07"],
+      "scope": ["*"]
     }
-  }
+  ]
 }
 ```
 
@@ -549,13 +552,23 @@ AW_WORKFLOW_EXTENSION_POINTS: tuple[ExtensionPointSpec[object], ...] = (
     },
     "code.research": {
       "title": "軟體技術與架構實證調研工作流",
-      "chain": ["aw.research"],
-      "wires": {
-        "code.r_verify_api": { "after": ["aw.r02_evidence"], "before": ["aw.r03_analyze"] },
-        "code.r_impact": { "after": ["aw.r04_challenge"], "before": ["aw.r05_conclude"] }
-      }
+      "chain": ["aw.research"]
     }
-  }
+  },
+  "wires": [
+    {
+      "node": "code.r_verify_api",
+      "after": ["aw.r02_evidence"],
+      "before": ["aw.r03_analyze"],
+      "scope": ["code.research"]
+    },
+    {
+      "node": "code.r_impact",
+      "after": ["aw.r04_challenge"],
+      "before": ["aw.r05_conclude"],
+      "scope": ["code.research"]
+    }
+  ]
 }
 ```
 

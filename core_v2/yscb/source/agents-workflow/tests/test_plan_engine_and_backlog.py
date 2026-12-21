@@ -65,30 +65,48 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
             "a.one": ActionNodeSpec(title="One"),
             "a.two": ActionNodeSpec(title="Two"),
             "a.mid": ActionNodeSpec(title="Mid"),
+            "kdb.docs": ActionNodeSpec(title="Docs Sync"),
+            "kdb.pre": ActionNodeSpec(title="Pre Docs"),
         }
         composites = {
             "c.base": CompositeNodeSpec(chain=("a.one", "a.two")),
-            "c.ext": CompositeNodeSpec(
-                chain=("c.base",),
-                wires={"a.mid": WireSpec(after=("a.one",), before=("a.two",))},
-            ),
-            "c.cyc": CompositeNodeSpec(
-                chain=("a.one", "a.two"),
-                wires={"a.one": WireSpec(after=("a.two",))},
-            ),
+            "c.ext": CompositeNodeSpec(chain=("c.base",)),
+            "c.cyc": CompositeNodeSpec(chain=("a.one", "a.two")),
             "c.dup": CompositeNodeSpec(chain=("a.one", "a.one")),
         }
-        flat = flatten_workflow_node("c.ext@topic", actions, composites)
-        self.assertEqual([(s.action_id, s.raw_param, s.param_locked) for s in flat], [
-            ("a.one", "topic", True),
-            ("a.mid", "topic", True),
-            ("a.two", "topic", True),
-        ])
+        wires = (
+            WireSpec(node="a.mid", after=("a.one",), before=("a.two",), scope=("c.ext",)),
+            WireSpec(node="kdb.docs", before=("a.two",), scope=("*",)),
+            WireSpec(node="kdb.pre", before=("kdb.docs",), scope=("*",)),
+            WireSpec(node="a.one", after=("a.two",), scope=("c.cyc",)),
+            WireSpec(node="kdb.docs", after=("missing.anchor",), scope=("nonexistent.flow",)),
+        )
+        # Scoped wire activates on c.ext (NOT c.base), global wires attach transitively before a.two
+        flat_ext = flatten_workflow_node("c.ext@topic", actions, composites, wires)
+        self.assertEqual(
+            [(s.action_id, s.raw_param, s.param_locked) for s in flat_ext],
+            [
+                ("a.one", "topic", True),
+                ("a.mid", "topic", True),
+                ("kdb.pre", "topic", True),
+                ("kdb.docs", "topic", True),
+                ("a.two", "topic", True),
+            ],
+        )
+        # Pure c.base excludes c.ext-scoped a.mid, while honoring global kdb.pre -> kdb.docs before a.two
+        flat_base = flatten_workflow_node("c.base", actions, composites, wires)
+        self.assertEqual([s.action_id for s in flat_base], ["a.one", "kdb.pre", "kdb.docs", "a.two"])
+        # Single-action invocation automatically flattens global wires (kdb.pre -> kdb.docs -> a.two)
+        flat_single = flatten_workflow_node("a.two", actions, composites, wires)
+        self.assertEqual([s.action_id for s in flat_single], ["kdb.pre", "kdb.docs", "a.two"])
+        # Single-action without matching anchor stays untouched
+        flat_one = flatten_workflow_node("a.one", actions, composites, wires)
+        self.assertEqual([s.action_id for s in flat_one], ["a.one"])
         with self.assertRaises(YscbError) as ctx_cyc:
-            flatten_workflow_node("c.cyc", actions, composites)
+            flatten_workflow_node("c.cyc", actions, composites, wires)
         self.assertEqual(ctx_cyc.exception.detail.code, ErrorCode.CONFIG_INVALID)
         with self.assertRaises(YscbError) as ctx_dup:
-            flatten_workflow_node("c.dup", actions, composites)
+            flatten_workflow_node("c.dup", actions, composites, wires)
         self.assertIn("Duplicate", ctx_dup.exception.detail.message)
 
     def test_changelog_round_trip_and_single_frontier_normalization(self) -> None:

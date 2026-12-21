@@ -211,20 +211,24 @@ class AwCodingConfig:
     },
     "code.research": {
       "title": "軟體技術與架構實證調研工作流",
-      "summary": "繼承 aw.research 5 步通用認知骨架，差量織入內外部真實 API 核實與架構呼叫端衝擊預檢",
-      "chain": ["aw.research"],
-      "wires": {
-        "code.r_verify_api": {
-          "after": ["aw.r02_evidence"],
-          "before": ["aw.r03_analyze"]
-        },
-        "code.r_impact": {
-          "after": ["aw.r04_challenge"],
-          "before": ["aw.r05_conclude"]
-        }
-      }
+      "summary": "繼承 aw.research 5 步通用認知骨架，並由頂層 wires 差量織入內外部真實 API 核實與架構呼叫端衝擊預檢",
+      "chain": ["aw.research"]
     }
-  }
+  },
+  "wires": [
+    {
+      "node": "code.r_verify_api",
+      "after": ["aw.r02_evidence"],
+      "before": ["aw.r03_analyze"],
+      "scope": ["code.research"]
+    },
+    {
+      "node": "code.r_impact",
+      "after": ["aw.r04_challenge"],
+      "before": ["aw.r05_conclude"],
+      "scope": ["code.research"]
+    }
+  ]
 }
 ```
 

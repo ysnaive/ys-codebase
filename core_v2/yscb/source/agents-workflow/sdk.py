@@ -236,22 +236,21 @@ class ActionNodeSpec:
 
 @dataclass(frozen=True, slots=True)
 class WireSpec:
-    """Local DAG wiring constraints inside a composite node."""
+    """Top-level topological wiring rule attaching `node` relative to anchors within `scope`."""
 
-    after: Annotated[tuple[str, ...], ContribField(merge=MergeStrategy.EXTEND)] = ()
-    before: Annotated[tuple[str, ...], ContribField(merge=MergeStrategy.EXTEND)] = ()
+    node: str
+    after: tuple[str, ...] = ()
+    before: tuple[str, ...] = ()
+    scope: tuple[str, ...] = ("*",)
 
 
 @dataclass(frozen=True, slots=True)
 class CompositeNodeSpec:
-    """Pure topological DAG wiring board composing actions and sub-composites."""
+    """Pure named aggregation container composing ordered actions and sub-composites."""
 
     title: str = ""
     summary: str = ""
     chain: Annotated[tuple[str, ...], ContribField(merge=MergeStrategy.EXTEND)] = ()
-    wires: Annotated[Mapping[str, WireSpec], ContribField(merge=MergeStrategy.MERGE)] = field(
-        default_factory=dict
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -463,8 +462,14 @@ AW_WORKFLOW_EXTENSION_POINTS: Final[tuple[ExtensionPointSpec[object], ...]] = (
     ExtensionPointSpec(
         name="composites",
         payload_type=dict[str, CompositeNodeSpec],
-        description="Composable workflow DAG wiring boards.",
+        description="Pure named aggregation containers composing actions and sub-composites.",
         merge_strategy=MergeStrategy.MERGE,
+    ),
+    ExtensionPointSpec(
+        name="wires",
+        payload_type=tuple[WireSpec, ...],
+        description="Orthogonal topological after/before wiring rules with global ('*') or composite-scoped activation.",
+        merge_strategy=MergeStrategy.EXTEND,
     ),
 )
 

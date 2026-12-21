@@ -38,6 +38,7 @@ from yscb.agents_workflow.sdk import (
     PlanPrepareResult,
     PlanResumeRequest,
     PlanResumeResult,
+    WireSpec,
 )
 
 from .builtins_plan_hooks import (
@@ -309,11 +310,14 @@ def _resolve_model_label(ctx: TaskContext, explicit: Optional[str]) -> str:
     return "Human"
 
 
-def _load_workflow_registries(ctx: TaskContext) -> tuple[dict[str, ActionNodeSpec], dict[str, CompositeNodeSpec]]:
+def _load_workflow_registries(
+    ctx: TaskContext,
+) -> tuple[dict[str, ActionNodeSpec], dict[str, CompositeNodeSpec], tuple[WireSpec, ...]]:
     agg = ctx.load_contributes()
     actions = dict(agg.decode_point("actions", dict[str, ActionNodeSpec])) if agg.has_point("actions") else {}
     composites = dict(agg.decode_point("composites", dict[str, CompositeNodeSpec])) if agg.has_point("composites") else {}
-    return (actions, composites)
+    wires = tuple(agg.decode_point("wires", tuple[WireSpec, ...])) if agg.has_point("wires") else ()
+    return (actions, composites, wires)
 
 
 def _invoke_prepare(ctx: TaskContext, task_id: TaskId, req: PlanPrepareRequest) -> PlanPrepareResult:
@@ -424,10 +428,11 @@ def _prepare_steps_for_plan(
     existing_steps: Sequence[LedgerStepSnapshot],
     actions: Mapping[str, ActionNodeSpec],
     composites: Mapping[str, CompositeNodeSpec],
+    wires: Sequence[WireSpec] = (),
 ) -> list[LedgerStepSnapshot]:
     flattened: list[FlattenedStepRef] = []
     for raw_ref in node_refs:
-        flattened.extend(flatten_workflow_node(raw_ref, actions, composites))
+        flattened.extend(flatten_workflow_node(raw_ref, actions, composites, wires))
 
     seen_ids = {s.instance_id for s in existing_steps}
     running_ledger = list(existing_steps)
@@ -556,7 +561,7 @@ def run_plan_set_active(ctx: TaskContext, req: PlanSetActiveInput) -> PlanMutati
 def run_plan_new(ctx: TaskContext, req: PlanNewInput) -> PlanMutationOutput:
     """Create a new top-level plan or sub_XX child plan (max 2 levels) and initialize changelog.md."""
     aw_cfg = ctx.load_config(AwConfig)
-    actions, composites = _load_workflow_registries(ctx)
+    actions, composites, wires = _load_workflow_registries(ctx)
     clean_slug = _SLUG_CLEAN_RE.sub("_", req.slug.strip()).strip("_")
     if not clean_slug:
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid plan slug {req.slug!r}.")
@@ -588,7 +593,7 @@ def run_plan_new(ctx: TaskContext, req: PlanNewInput) -> PlanMutationOutput:
 
     ctx.vfs.mkdir(plan_uri, parents=True)
     init_refs = req.steps if req.steps else ("aw.discuss",)
-    prepared = _prepare_steps_for_plan(ctx, plan_uri, init_refs, (), actions, composites)
+    prepared = _prepare_steps_for_plan(ctx, plan_uri, init_refs, (), actions, composites, wires)
     norm_steps = normalize_single_frontier(prepared)
     model_lbl = _resolve_model_label(ctx, req.model)
     ledger = ParsedChangelog(
@@ -615,10 +620,10 @@ def run_plan_add(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutationOut
     if not req.nodes:
         raise YscbError(ErrorCode.CONFIG_INVALID, "At least one workflow node reference is required.")
     aw_cfg = ctx.load_config(AwConfig)
-    actions, composites = _load_workflow_registries(ctx)
+    actions, composites, wires = _load_workflow_registries(ctx)
     rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
     ld = _read_plan_ledger(ctx, plan_u, rel)
-    prepared = _prepare_steps_for_plan(ctx, plan_u, req.nodes, ld.steps, actions, composites)
+    prepared = _prepare_steps_for_plan(ctx, plan_u, req.nodes, ld.steps, actions, composites, wires)
     norm_steps = normalize_single_frontier((*ld.steps, *prepared))
     model_lbl = _resolve_model_label(ctx, req.model)
     updated = _prepend_audit(
@@ -642,11 +647,11 @@ def run_plan_insert(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutation
     if not req.nodes:
         raise YscbError(ErrorCode.CONFIG_INVALID, "At least one workflow node reference is required.")
     aw_cfg = ctx.load_config(AwConfig)
-    actions, composites = _load_workflow_registries(ctx)
+    actions, composites, wires = _load_workflow_registries(ctx)
     rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
     ld = _read_plan_ledger(ctx, plan_u, rel)
     base_steps = normalize_single_frontier(ld.steps)
-    prepared = _prepare_steps_for_plan(ctx, plan_u, req.nodes, base_steps, actions, composites)
+    prepared = _prepare_steps_for_plan(ctx, plan_u, req.nodes, base_steps, actions, composites, wires)
     f_idx = _active_frontier_index(base_steps)
     if f_idx is None:
         merged = (*base_steps, *prepared)
@@ -673,7 +678,7 @@ def run_plan_insert(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutation
 def run_plan_check(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
     """Verify prior passed steps (anti-tamper) and greedily advance frontier with incremental persistence."""
     aw_cfg = ctx.load_config(AwConfig)
-    actions, _composites = _load_workflow_registries(ctx)
+    actions, _composites, _wires = _load_workflow_registries(ctx)
     rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
     ld = _read_plan_ledger(ctx, plan_u, rel)
     model_lbl = _resolve_model_label(ctx, req.model)
@@ -884,7 +889,7 @@ def run_plan_override(ctx: TaskContext, req: PlanOverrideInput) -> PlanMutationO
 def run_plan_resume(ctx: TaskContext, req: PlanSelectorInput) -> PlanResumeOutput:
     """Consume paused on_resume frontier (e.g. aw.handoff burn-after-reading) or emit deterministic CST recovery capsule."""
     aw_cfg = ctx.load_config(AwConfig)
-    actions, _composites = _load_workflow_registries(ctx)
+    actions, _composites, _wires = _load_workflow_registries(ctx)
     rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
     ld = _read_plan_ledger(ctx, plan_u, rel)
     model_lbl = _resolve_model_label(ctx, req.model)
@@ -1048,7 +1053,7 @@ def _verify_plan_ready_for_archive(
 def run_plan_archive(ctx: TaskContext, req: PlanArchiveInput) -> PlanArchiveOutput:
     """Verify top-level plan & all sub_XX children, move to workflow.archived://, clear focus, emit event."""
     aw_cfg = ctx.load_config(AwConfig)
-    actions, _composites = _load_workflow_registries(ctx)
+    actions, _composites, _wires = _load_workflow_registries(ctx)
     top_rel, top_u = resolve_plan_selector(ctx, aw_cfg, req.selector, top_level_only=True)
     _verify_plan_ready_for_archive(ctx, top_u, top_rel, actions)
 
@@ -1124,33 +1129,44 @@ def run_plan_search(ctx: TaskContext, req: PlanSearchInput) -> PlanSearchOutput:
 
 
 def run_workflow_list(ctx: TaskContext) -> WorkflowInspectOutput:
-    """List all registered workflow actions and composites."""
-    actions, composites = _load_workflow_registries(ctx)
+    """List all registered workflow actions, composites, and orthogonal wiring rules."""
+    actions, composites, wires = _load_workflow_registries(ctx)
     lines: list[str] = ["[Composites]"]
     for cid in sorted(composites.keys()):
         c = composites[cid]
         try:
-            flat_cnt = len(flatten_workflow_node(cid, actions, composites))
+            flat_cnt = len(flatten_workflow_node(cid, actions, composites, wires))
             meta = f"{flat_cnt} step(s)"
         except YscbError:
             meta = f"{len(c.chain)} chain item(s)"
-        if c.wires:
-            meta = f"{meta}, +{len(c.wires)} wire(s)"
+        scoped_cnt = sum(1 for w in wires if cid in w.scope)
+        if scoped_cnt:
+            meta = f"{meta}, +{scoped_cnt} scoped wire(s)"
         lines.append(f"  {cid} — {c.title or c.summary} ({meta})")
     lines.append("[Actions]")
     for aid in sorted(actions.keys()):
         a = actions[aid]
         lines.append(f"  {aid} — {a.title}")
+    if wires:
+        lines.append("[Wires]")
+        for w in wires:
+            parts: list[str] = []
+            if w.after:
+                parts.append(f"after=[{', '.join(w.after)}]")
+            if w.before:
+                parts.append(f"before=[{', '.join(w.before)}]")
+            scope_txt = ", ".join(w.scope)
+            lines.append(f"  {w.node} ({'; '.join(parts)}; scope=[{scope_txt}])")
     return WorkflowInspectOutput(
-        title=f"Registered workflows ({len(composites)} composite(s), {len(actions)} action(s)):",
+        title=f"Registered workflows ({len(composites)} composite(s), {len(actions)} action(s), {len(wires)} wire(s)):",
         lines=tuple(lines),
     )
 
 
 def run_workflow_show(ctx: TaskContext, req: WorkflowShowInput) -> WorkflowInspectOutput:
     """Flatten and display the topological execution sequence of an action or composite reference."""
-    actions, composites = _load_workflow_registries(ctx)
-    steps = flatten_workflow_node(req.node_ref, actions, composites)
+    actions, composites, wires = _load_workflow_registries(ctx)
+    steps = flatten_workflow_node(req.node_ref, actions, composites, wires)
     lines = tuple(
         f"{idx}. {s.action_id}{'@' + s.raw_param if s.raw_param else ''}"
         + (f" — {s.spec.title}" if s.spec.title else "")
