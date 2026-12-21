@@ -16,5 +16,7 @@
 
 | 日期時間 | 類型 | 模型 | 摘要 |
 | :--- | :---: | :--- | :--- |
+| 2026-12-21 05:11 | `PHASE` | Unknown | sub_06 P06-P07 closed after Windows NTFS 25/25 + 10-scenario live Daemon verification and 3 ast polish fixes |
+| 2026-12-21 04:20 | `PHASE` | Unknown | Fixed Core 2.0 Windows PROCESSOR_ARCHITECTURE allowlist, DX-1 bootstrap_cabin Tier 1 auto env repair, and DX-2 unready Tier 1 actionable error |
 | 2026-12-21 03:44 | `PHASE` | Unknown | sub_06 P06 automated gates passed (ast 25/25, dev 56/56, verify_repo_meta PASS); pending Windows UX |
 | 2026-12-21 03:36 | `PHASE` | Unknown | 開立 sub_06 計畫目錄，建立 P00_discuss.md、P01-05_auto.md 與本變更日誌 |

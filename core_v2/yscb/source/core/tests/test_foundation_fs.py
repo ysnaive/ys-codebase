@@ -1848,6 +1848,8 @@ def _verify_managed_process_tree_capture_output(suite_root: Path) -> None:
         {
             "CARGO_HOME": "/tmp/tc_cargo",
             "SSH_AUTH_SOCK": "/tmp/tc_sock",
+            "PROCESSOR_ARCHITECTURE": "AMD64",
+            "PROCESSOR_ARCHITEW6432": "AMD64",
             "AWS_SECRET_ACCESS_KEY": "drop_me",
             "PYTHONPATH": "/tmp/drop_py",
             "_YSCB_SECRET_FLAG": "1",
@@ -1857,6 +1859,11 @@ def _verify_managed_process_tree_capture_output(suite_root: Path) -> None:
         iso_default = build_isolated_python_env()
         iso_tc = build_isolated_python_env(include_toolchain_env=True)
         check("CARGO_HOME" not in iso_default and "SSH_AUTH_SOCK" not in iso_default)
+        check(
+            iso_default.get("PROCESSOR_ARCHITECTURE") == "AMD64"
+            and iso_default.get("PROCESSOR_ARCHITEW6432") == "AMD64",
+            f"Windows architecture env vars must survive build_isolated_python_env: {iso_default}",
+        )
         check(iso_tc.get("CARGO_HOME") == "/tmp/tc_cargo" and iso_tc.get("SSH_AUTH_SOCK") == "/tmp/tc_sock")
         for env_map in (iso_default, iso_tc):
             check(

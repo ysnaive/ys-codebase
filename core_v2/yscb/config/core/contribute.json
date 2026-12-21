@@ -1,27 +1,25 @@
 {
   "spaces": {
-    "workspace": {
-      "description": "Core 2.0 cabin workspace exclusions (IDE, agent projections, releases, and meta caches)",
-      "exclude": [
-        ".agents",
-        ".vscode",
-        ".idea",
-        "yscb/release",
-        "_meta/__pycache__"
-      ],
-      "watch": true
-    },
-    "gitignore": {
-      "description": "Core 2.0 cabin project-level gitignore rules",
+    "module_source": {
       "entries": [
-        "project://"
+        "module.source://"
       ],
       "include": [
-        "yscb/release/**/*.zip",
-        "yscb/release/yscb.py",
-        "yscb/release/yscb.py.sha256"
+        "*"
       ],
-      "watch": false
+      "exclude": [
+        "__pycache__",
+        "*.pyc",
+        "*.pyo",
+        "*.pyd",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".changes"
+      ],
+      "compose": [],
+      "watch": true,
+      "description": "Mother-repo module source code under module.source:// for AST and dev dogfooding."
     }
   }
 }

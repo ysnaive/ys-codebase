@@ -286,9 +286,12 @@ class TestCli12SubcommandsAndPerfE2E(WorkspaceTestFixture):
         for cmd in _EXPECTED_CLI_SUBCOMMANDS:
             self.assertIn(cmd, h_res.stdout, f"Subcommand {cmd!r} missing from ast --help")
 
-        # 2. Cold L0 outline & slice -p skeleton BEFORE index.db exists
+        # 2. Cold L0 outline (relative path + semantic URI) & slice -p skeleton BEFORE index.db exists
         ol_res = assert_cli_ok(self, self.run_cli(("--cold", "ast", "outline", "src/base.py")))
         self.assertIn("class Store", ol_res.stdout)
+        self.assertNotIn("class class Store", ol_res.stdout)
+        ol_uri_res = assert_cli_ok(self, self.run_cli(("--cold", "ast", "outline", "project://src/base.py")))
+        self.assertIn("class Store", ol_uri_res.stdout)
         sl_res = assert_cli_ok(self, self.run_cli(("--cold", "ast", "slice", "src/base.py::Store", "-p", "skeleton")))
         self.assertIn("class Store", sl_res.stdout)
         self.assertIn("def close", sl_res.stdout)
@@ -320,11 +323,15 @@ class TestCli12SubcommandsAndPerfE2E(WorkspaceTestFixture):
         ce_res = assert_cli_ok(self, self.run_cli(("--cold", "ast", "callees", "run_job")))
         self.assertIn("run_job", ce_res.stdout)
 
-        # 6. Ambiguous bare selector 'close' -> exit code 1 with candidate card
+        # 6. Ambiguous bare selector 'close' -> exit code 1 with candidate card; partial batch missing file -> rc=1 + [ERROR]
         amb_res = assert_cli_fail(self, self.run_cli(("--cold", "ast", "callers", "close")))
         self.assertEqual(amb_res.returncode, 1)
         combined = amb_res.stdout + amb_res.stderr
         self.assertIn("[AMBIGUOUS]", combined)
+        batch_err = assert_cli_fail(self, self.run_cli(("--cold", "ast", "outline", "src/base.py", "src/missing.py")))
+        self.assertEqual(batch_err.returncode, 1)
+        self.assertIn("class Store", batch_err.stdout)
+        self.assertIn("[ERROR]", batch_err.stdout)
 
     @e2e_test
     @test_timeout(120_000)

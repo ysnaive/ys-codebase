@@ -59,7 +59,7 @@ def resolve_cabin_paths(script_path: Path) -> CabinPaths:
     )
 
 
-def _read_manifest_version(source_root: Path, mod_id: str) -> str:
+def _read_manifest_info(source_root: Path, mod_id: str) -> tuple[str, Optional[str]]:
     manifest_path = source_root / mod_id / "manifest.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Missing module manifest: {manifest_path}")
@@ -67,7 +67,32 @@ def _read_manifest_version(source_root: Path, mod_id: str) -> str:
     version = data.get("version") if isinstance(data, dict) else None
     if not isinstance(version, str) or not version.strip():
         raise ValueError(f"Invalid version in {manifest_path}")
-    return version.strip()
+    pip_deps = data.get("pip_dependencies") if isinstance(data, dict) else None
+    tier1_group: Optional[str] = None
+    if isinstance(pip_deps, dict) and pip_deps:
+        raw_grp = data.get("venv_group")
+        tier1_group = raw_grp.strip() if isinstance(raw_grp, str) and raw_grp.strip() else f"mod_{mod_id}"
+    return (version.strip(), tier1_group)
+
+
+def _has_complete_tier1_venv(yscb_root: Path, group: str) -> bool:
+    venv_root = yscb_root / ".venv"
+    if not venv_root.is_dir():
+        return False
+    py_prefix = f"{group}_py{sys.version_info.major}{sys.version_info.minor}_"
+    for cand in sorted(venv_root.iterdir(), key=lambda p: p.name):
+        if not cand.is_dir() or not cand.name.startswith(py_prefix):
+            continue
+        meta_path = cand / ".yscb_env_meta.json"
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(meta, dict) and meta.get("complete") is True and meta.get("group") == group:
+            return True
+    return False
 
 
 def _atomic_write_json(path: Path, payload: dict[str, object]) -> None:
@@ -234,11 +259,13 @@ def bootstrap_cabin(
     modules: tuple[str, ...] = ("core", "dev"),
     rewrite_config: bool = False,
     skip_build: bool = False,
+    skip_env: bool = False,
 ) -> int:
     """Seed and build Core 2.0 cabin modules into `core_v2/yscb/.modules/`."""
     if not paths.launcher_path.is_file():
         raise FileNotFoundError(f"Missing Core 2.0 launcher: {paths.launcher_path}")
-    versions = {mod_id: _read_manifest_version(paths.source_root, mod_id) for mod_id in modules}
+    manifest_info = {mod_id: _read_manifest_info(paths.source_root, mod_id) for mod_id in modules}
+    versions = {mod_id: info[0] for mod_id, info in manifest_info.items()}
 
     _stop_online_daemon(paths)
     _ensure_core_project_config(paths)
@@ -260,6 +287,18 @@ def bootstrap_cabin(
             zip_path = paths.yscb_root / ".build" / mod_id / f"{versions[mod_id]}.build.zip"
             _extract_build_zip_atomically(zip_path, paths.modules_root / mod_id)
 
+    if not skip_env:
+        repaired_groups: set[str] = set()
+        for mod_id in modules:
+            tier1_group = manifest_info[mod_id][1]
+            if tier1_group is None or tier1_group in repaired_groups:
+                continue
+            if not _has_complete_tier1_venv(paths.yscb_root, tier1_group):
+                rc = _run_cabin_cli(paths, ("--cold", "env", "repair", mod_id))
+                if rc != 0:
+                    return rc
+            repaired_groups.add(tier1_group)
+
     return _run_cabin_cli(paths, ("--cold", "status"))
 
 
@@ -269,6 +308,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--modules", nargs="+", default=["core", "dev"], help="Modules to stage/build (default: core dev)")
     parser.add_argument("--rewrite-config", action="store_true", help="Force rewriting core_v2/yscb.config.json timestamps")
     parser.add_argument("--skip-build", action="store_true", help="Only cold-seed from source without running dev build")
+    parser.add_argument("--skip-env", action="store_true", help="Skip automatic Tier 1 virtual environment provisioning")
     ns = parser.parse_args(list(argv) if argv is not None else None)
     paths = resolve_cabin_paths(Path(__file__))
     return bootstrap_cabin(
@@ -276,6 +316,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         modules=tuple(ns.modules),
         rewrite_config=bool(ns.rewrite_config),
         skip_build=bool(ns.skip_build),
+        skip_env=bool(ns.skip_env),
     )
 
 

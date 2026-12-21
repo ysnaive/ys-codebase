@@ -1555,6 +1555,8 @@ _ISOLATED_SYS_ENV_ALLOW_UPPER: Final[frozenset[str]] = frozenset(
         "COMSPEC",
         "PATHEXT",
         "PATH",
+        "PROCESSOR_ARCHITECTURE",
+        "PROCESSOR_ARCHITEW6432",
         "TEMP",
         "TMP",
         "TMPDIR",

@@ -3,7 +3,7 @@
 > 功能名稱：全場景端到端驗收、外部平權擴充、效能基準與模組文檔收口 (`sub_06_integration_perf_and_docs`)  
 > 建立日期：2026-12-21  
 > 所屬主計畫：2026_12_20_1805_ast_v2_engine  
-> 狀態：Passed  
+> 狀態：Completed  
 > 模型：Unknown  
 
 > 模板版本：v1.4  
@@ -30,7 +30,7 @@
 | **FT-02** | `Passed` | `TestExternalExtensionParityAndContracts` 通過，`query_regions` 零觸發 `post_parse_tasks` | 2026-12-21 |
 | **FT-03** | `Passed` | 12 支 CLI 子命令、`--json` 純度與 `AMBIGUOUS` 退出碼 `1` 全數通過 | 2026-12-21 |
 | **FT-04** | `Passed` | 40 檔工作區 `body_only` 單檔重連通過（`parsed_files=1`, `rewritten_edge_files<=1`） | 2026-12-21 |
-| **RT-01** | `Passed` | `ast` 25/25 (`50.5s`)、`dev` 56/56 (`75.1s`)、`core` Gate 0 8/8 + 刪檔回歸 1/1、`verify_repo_meta.py` PASS，`0 ResourceWarning` | 2026-12-21 |
+| **RT-01** | `Passed` | Windows NTFS `dev test ast --all-scopes` 25/25、`dev test dev --all-scopes` 56/56、`core` Gate 0 (8/8) + `foundation_fs` (12/12) + `surface_sdk` (16/16) + `vfs_storage_space` (20/20)、10 組常駐 Daemon 熱派發實機母倉測試與 `verify_repo_meta.py` 全綠，`0 ResourceWarning` | 2026-12-21 |
 
 ---
 
@@ -40,6 +40,6 @@
 
 | 驗證編號 | 驗證操作與預期效果 | 驗證結果標記 | 開發者確認紀錄 / 備註 |
 | :--- | :--- | :---: | :--- |
-| **UX-01** | Windows NTFS 艙內自舉與全量測試：`python core_v2/_meta/bootstrap_cabin.py --modules core dev ast` 後執行 `python -O -B -W error::ResourceWarning core_v2/yscb.py --cold dev test ast --all-scopes` 與 `dev test dev --all-scopes` 全綠、`0 ResourceWarning` | `Pending` | 待開發者於 Windows 實機驗收 |
-| **UX-02** | Windows 實機 CLI 讀碼體感：`python -O -B core_v2/yscb.py --cold ast --help`、`ast status`、`ast outline core_v2/yscb/source/ast/module_entry.py`、`ast slice core_v2/yscb/source/ast/module_entry.py::AstModule -p skeleton` 排版緊湊且行號精準 | `Pending` | 待開發者於 Windows 實機驗收 |
-| **UX-03** | Windows 實機 L1 同步與查詢：`python -O -B core_v2/yscb.py --cold ast sync`、`ast find AstService`、`ast callers sync_index`、`ast status` 與 `verify_repo_meta.py` 正常無 Windows 檔鎖異常 | `Pending` | 待開發者於 Windows 實機驗收 |
+| **UX-01** | Windows NTFS 艙內更新與全量測試：`dev build core --no-check` -> `install core@build --force` -> `dev test ast --all-scopes` (25/25) 與 `dev test dev --all-scopes` (56/56) 全綠、`0 ResourceWarning` | `[測試通過]` | 開發者 Windows 原生 NTFS 實機驗證 25/25 + 56/56 全綠（同步授權修復 Core 2.0 `PROCESSOR_ARCHITECTURE` 白名單 + `[DX-1]` + `[DX-2]`） |
+| **UX-02** | 實機 CLI 讀碼體感（含語意 URI `outline`/`slice -p skeleton`、去重複 `class` 前綴與批次缺檔容錯） | `[測試通過]` | Windows 實機確認功能正常，並補跑 10 組常駐 Daemon 熱派發母倉實測與 3 項細部打磨全綠 |
+| **UX-03** | 實機 L1 同步與查詢（`ast sync`/`status`/`find`/`callers`/`callees`/`impact`/`hierarchy`/`refs`/`clean` 與專案層 `project/module_source` Contributes 2.0） | `[測試通過]` | Windows 實機 + 10 場景常駐 Daemon 熱派發 87 檔（`rebuild`/`noop`/`body_only`/`contract_relink`/`GATED clean`）全數通過 |

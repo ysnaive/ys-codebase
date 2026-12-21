@@ -1846,8 +1846,9 @@ def _verify_wave12_sdk_extensions(tmp_root: Path) -> None:
             not blocked_t1.ok
             and blocked_t1.error is not None
             and blocked_t1.error.code == ErrorCode.WORKER_CRASHED
-            and ".yscb_unready_tier1_mod_badt1" in blocked_t1.error.message,
-            f"Unverified Tier 1 module must fail closed via unready Tier 1 sentinel: {blocked_t1}",
+            and ".yscb_unready_tier1_mod_badt1" in blocked_t1.error.message
+            and "env repair badt1" in blocked_t1.error.message,
+            f"Unverified Tier 1 module must fail closed with actionable env repair guidance: {blocked_t1}",
         )
 
     def _bad_cli_scalar_vo_in() -> None:

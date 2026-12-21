@@ -804,6 +804,15 @@ def _spawn_connected_worker(
                     pipe_stdin=False,
                 )
             except OSError as exc:
+                venv_str = str(venv_python)
+                if ".yscb_unready_tier1_" in venv_str:
+                    first_mod = descriptors[0].module_id.value if descriptors else group_key
+                    raise YscbError(
+                        ErrorCode.WORKER_CRASHED,
+                        f"Tier 1 virtual environment for '{group_key}' is not ready ({venv_python}). "
+                        f"Run 'yscb env repair {first_mod}' to build or repair it.",
+                        remediation=f"Run 'yscb env repair {first_mod}' to build or repair the Tier 1 virtual environment.",
+                    ) from exc
                 raise YscbError(
                     ErrorCode.WORKER_CRASHED,
                     f"Failed to spawn Tier 1 worker '{group_key}' ({venv_python}): {safe_exception_summary(exc)}",

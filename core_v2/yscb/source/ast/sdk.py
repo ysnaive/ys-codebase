@@ -651,13 +651,14 @@ def _render_outline_nodes(nodes: tuple[OutlineNode, ...], indent: int, merged: b
         mods = [node.visibility] + [m for m in node.modifiers if m != node.visibility]
         mod_str = f" ({', '.join(m for m in mods if m)})" if any(mods) else ""
         label = node.signature if node.signature else node.name
+        display_label = label if label.startswith(f"{node.kind} ") else f"{node.kind} {label}"
         if merged and node.source_file:
             loc = f"[{node.source_file} L{node.span.start_line}-L{node.span.end_line}]"
         elif merged and node.partial_siblings:
             loc = f"[merged: {len(node.partial_siblings) + 1} files]"
         else:
             loc = f"[L{node.span.start_line}-L{node.span.end_line}]"
-        out.append(f"{pad}{node.kind} {label} {loc}{mod_str}")
+        out.append(f"{pad}{display_label} {loc}{mod_str}")
         if node.doc_summary:
             out.append(f"{pad}  doc: {node.doc_summary}")
         if not merged and node.partial_siblings:
@@ -956,10 +957,11 @@ class QueryNodesOutput(HumanRenderable):
             for node in sorted(grouped[fpath], key=lambda n: (n.span.start_line, n.span.start_byte)):
                 vis = _symbol_visibility(node)
                 label = _symbol_signature_or_fqn(node)
+                display_label = label if label.startswith(f"{node.kind} ") else f"{node.kind} {label}"
                 lc = f" ({node.span.line_count} lines)" if node.span.line_count > 1 else ""
                 doc_part = f" — {node.doc_summary}" if node.doc_summary else ""
                 lines.append(
-                    f"    L{node.span.start_line}-L{node.span.end_line}{lc}: {node.kind} {label} ({vis}){doc_part}"
+                    f"    L{node.span.start_line}-L{node.span.end_line}{lc}: {display_label} ({vis}){doc_part}"
                 )
         return "\n".join(lines)
 

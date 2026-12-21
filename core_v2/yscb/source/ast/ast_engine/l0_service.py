@@ -40,14 +40,20 @@ from .slicer import build_file_outline, find_symbols_in_graph, slice_symbol_part
 def resolve_vfs_source_bytes(ctx: TaskContext, target: str) -> tuple[str, bytes]:
     """Read target path or semantic URI via ScopedVfs and return (normalized_path, utf8_bytes)."""
     raw = target.strip()
-    if "://" in raw:
-        data = ctx.vfs.read_bytes(raw)
-        bound = ctx.vfs.bind_uri(raw)
-        norm = bound.rel_path if bound.rel_path else raw
-        return (norm.replace("\\", "/"), data)
-    norm_rel = raw.replace("\\", "/").lstrip("./")
-    data = ctx.vfs.read_bytes(f"project://{norm_rel}")
-    return (norm_rel, data)
+    try:
+        if "://" in raw:
+            data = ctx.vfs.read_bytes(raw)
+            bound = ctx.vfs.bind_uri(raw)
+            norm = bound.rel_path if bound.rel_path else raw
+            return (norm.replace("\\", "/"), data)
+        norm_rel = raw.replace("\\", "/").lstrip("./")
+        data = ctx.vfs.read_bytes(f"project://{norm_rel}")
+        return (norm_rel, data)
+    except OSError as exc:
+        raise YscbError(
+            ErrorCode.BUSINESS_FAILURE,
+            f"Cannot read target '{raw}': {exc.strerror or type(exc).__name__}",
+        ) from exc
 
 
 class L0Service:
@@ -249,7 +255,13 @@ class L0Service:
             if raw_f in parse_out.errors:
                 out_files.append(FileOutline(file_path=raw_f, language="", error=parse_out.errors[raw_f]))
                 continue
-            norm = raw_f.replace("\\", "/").lstrip("./")
+            if "://" in raw_f:
+                try:
+                    norm = ctx.vfs.bind_uri(raw_f).rel_path.replace("\\", "/")
+                except YscbError:
+                    norm = raw_f.replace("\\", "/")
+            else:
+                norm = raw_f.replace("\\", "/").lstrip("./")
             g = by_path.get(norm)
             if g is None:
                 for cand in parse_out.graphs:
