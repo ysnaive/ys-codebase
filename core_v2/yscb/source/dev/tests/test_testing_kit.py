@@ -149,6 +149,80 @@ class TestTestingKitDeclarationsAndAssertions(LogicalTestFixture):
         ok_status, _ = TestRequirementGate.evaluate(net_meta, network_enabled=True)
         self.assertEqual(ok_status, "OK")
 
+    def test_requirement_gate_venv_active_pass_vs_missing_skip(self) -> None:
+        @logical_test
+        @requires(TestRequirement.VENV)
+        class _BadLogicalVenv(LogicalTestFixture):
+            def test_bad(self) -> None:
+                pass
+
+        bad_meta = resolve_test_metadata(_BadLogicalVenv, "test_bad")
+        bad_status, bad_reason = TestRequirementGate.evaluate(bad_meta, venv_ready=True)
+        self.assertEqual(bad_status, "FAIL")
+        self.assertIn("VENV", bad_reason)
+
+        @e2e_test
+        @requires(TestRequirement.VENV)
+        class _VenvE2E(LogicalTestFixture):
+            def test_venv(self) -> None:
+                pass
+
+        venv_meta = resolve_test_metadata(_VenvE2E, "test_venv")
+        ok_status, ok_reason = TestRequirementGate.evaluate(venv_meta, venv_ready=True)
+        self.assertEqual(ok_status, "OK")
+        self.assertEqual(ok_reason, "")
+
+        skip_status, skip_reason = TestRequirementGate.evaluate(venv_meta, venv_ready=False)
+        self.assertEqual(skip_status, "SKIP")
+        self.assertIn("No Tier 1 venv provisioned", skip_reason)
+
+    def test_worker_context_host_python_passed_to_build_python_cli_argv(self) -> None:
+        import json
+        from pathlib import Path
+
+        from dev.testing.sandbox import (
+            WORKER_CONTEXT_ENV_KEY,
+            build_python_cli_argv,
+            require_worker_context,
+        )
+
+        ctx_file = self.temp_dir / "worker_ctx.json"
+        ctx_file.write_text(
+            json.dumps(
+                {
+                    "token": "tok123",
+                    "target_module": "ast",
+                    "run_id": "run1",
+                    "temp_root": str(self.temp_dir),
+                    "clean_room_root": str(self.temp_dir),
+                    "dev_root": str(self.temp_dir),
+                    "host_python": "/opt/bare/python3",
+                    "tier1_env_ready": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        prev_val = os.environ.get(WORKER_CONTEXT_ENV_KEY)
+        os.environ[WORKER_CONTEXT_ENV_KEY] = str(ctx_file)
+        try:
+            loaded = require_worker_context()
+        finally:
+            if prev_val is None:
+                os.environ.pop(WORKER_CONTEXT_ENV_KEY, None)
+            else:
+                os.environ[WORKER_CONTEXT_ENV_KEY] = prev_val
+
+        self.assertEqual(loaded.host_python, "/opt/bare/python3")
+        self.assertTrue(loaded.tier1_env_ready)
+
+        script = Path("yscb.py")
+        custom_argv = build_python_cli_argv(script, ("--cold", "status"), python_exe=loaded.host_python)
+        self.assertEqual(custom_argv[0], "/opt/bare/python3")
+        self.assertEqual(custom_argv[-2:], ("--cold", "status"))
+
+        fallback_argv = build_python_cli_argv(script, ("status",), python_exe="")
+        self.assertEqual(fallback_argv[0], sys.executable)
+
     def test_assertions_and_guards(self) -> None:
         self.assertIsNone(assert_outcome_ok(self, TaskOutcome(ok=True, value=None)))
         self.assertEqual(assert_outcome_ok(self, TaskOutcome(ok=True, value=42)), 42)

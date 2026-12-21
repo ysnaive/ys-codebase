@@ -1,6 +1,6 @@
 # 子模組架構設計規格：`dev 2.0`（模組開發工具鏈、靜態憲法守門、二層隔離測試與純淨發布管線）
 
-> **所屬功能域**：`獨立開發工具鏈模組 (core_v2/source/dev/)`  
+> **所屬功能域**：`獨立開發工具鏈模組 (core_v2/yscb/source/dev/)`  
 > **模組類型**：`Tier 0`（100% Python 3.11+ 標準庫，零第三方依賴，零 `git` 子行程耦合）  
 > **依賴上限（Allowed Imports）**：`core.surface.sdk`、`core.surface.sdk.advanced`（純下游統一邊界，零內部 `core.*` 豁免）  
 > **狀態**：`Active Living Spec — Implementation-Aligned SSOT`
@@ -14,7 +14,7 @@
 1. **統一無特例哲學**：所有靜態規則預設 `FAIL`，嚴禁於引擎硬編碼任何模組名豁免；所有例外集中透過 `config://dev`（`DevConfig`）宣告。
 2. **開發期版號凍結與唯讀防誤觸**：透過 `contributes/core.json` 貢獻 `module.release://`（指向 `yscb://release`，支援專案覆寫）與 `dev/readonly` 空間（鎖定 `module.release://**` 與 `module.source://*/manifest.json`）；移除手動 `dev bump-*`，改由 `dev change add` 增量寫入獨立碎片檔，由 `dev release` 發布期確定性單次折疊；`manifest.json` 日常非版號修改走 `dev manifest` 穿隧，緊急手動解鎖復用 Core 內建 `yscb file-lock`。
 3. **零下游發布管線假設與事件解耦**：`dev release` 只專注將純淨發布包與雙軌 `index.json` 寫入 `module.release://` 並依依賴 DAG 順序發射 `DEV_MODULE_RELEASED_EVENT`；退役 `dev release-git`，`git_tree_sha` / Clean Worktree / 遠端上傳（GCS / Cloudflare R2 / Git 分支）全數留給下游事件訂閱者（如未來 `git-support`）。
-4. **純契約公開 SDK（`yscb.dev.sdk`）**：`core_v2/source/dev/sdk.py` 為全數公開 DTO、強型別組態、`TaskRef` 與 `DEV_MODULE_RELEASED_EVENT` 之唯一真理來源（SSOT），僅依賴標準庫與 `core.surface.sdk`，由 `dev/models.py` 反向重匯出。
+4. **純契約公開 SDK（`yscb.dev.sdk`）**：`core_v2/yscb/source/dev/sdk.py` 為全數公開 DTO、強型別組態、`TaskRef` 與 `DEV_MODULE_RELEASED_EVENT` 之唯一真理來源（SSOT），僅依賴標準庫與 `core.surface.sdk`，由 `dev/models.py` 反向重匯出。
 
 ---
 
@@ -23,6 +23,7 @@
 ### 2.1 `contributes/core.json`
 - **`uri_schemes.module.release`**：宣告 `target_uri = "yscb://release"`（由 Core 物化為獨立可寫目錄掛載，`dev` 為原生 `provider_module`）。
 - **`spaces.readonly`**：宣告 `entries = ["module.release://", "module.source://"]`、`include = ["module.release://**", "module.source://*/manifest.json"]`，依 Core R1-b 唯讀授權機制（源自 `AccessPolicy.extra_writable_schemes`）保護所有模組 `manifest.json` 與已發布產物；`dev` 身為宣告端透過 `ScopedVfs.*_through_readonly()` 原生穿隧寫入並自動重鎖。
+- **`check_validators` 擴充點（Contributes Slot）**：下游模組可透過 `contributes/dev.json` 註冊 `check_validators` 自訂靜態驗證任務，於 `dev check` 階段按宣告掛載並回報結構化檢核結果。
 
 ### 2.2 `DevConfig`（`config://dev`）與隔離測試宿主橋接層
 - `check: CheckConfig`：`rule_overrides: Mapping[str, Mapping[str, tuple[str, ...]]]`（區段級 POSIX glob 檔案豁免；`core` 微內核豁免於母倉 `config://dev` 宣告）與 `rule_severities: Mapping[str, str]`（`FAIL` / `WARN` / `OFF`）。
@@ -48,14 +49,14 @@
 | **清單管理** | `dev manifest dep <mod> <dep> [constraint] [--optional] [--hint "..."] [--remove]` | `dev.manifest.dep` (`DEV_MANIFEST_DEP_REF`) | `CONDITIONAL` | 穿隧增改刪 `dependencies` / `optional`（`optional` 依 Core v2 規範寫入 `{"version", "hint"}` 並嚴驗 `ModuleId` 與 `VersionConstraint`） |
 | **清單管理** | `dev manifest pip <mod> <pkg> [constraint] [--remove]` | `dev.manifest.pip` (`DEV_MANIFEST_PIP_REF`) | `CONDITIONAL` | 穿隧增改刪 `pip_dependencies`（嚴驗 PEP 503/440） |
 | **發布預檢** | `dev release-check [mod] [-a] [--with-tests] [--all-scopes]` | `dev.release_check` (`DEV_RELEASE_CHECK_REF`) | `SAFE` | 預設純靜態快檢（Gate 1 靜態合規、Gate 2 合法 `.changes/`、Gate 3 版號不可重複且嚴格單調大於全歷史含 `pruned`）；`--with-tests` 選配觸發測試 |
-| **純淨發布** | `dev release [mod] [-a] [--dry-run] [--with-tests] [--all-scopes] [--sync-launcher]` | `dev.release` (`DEV_RELEASE_REF`) | `GATED` | 依 DAG 拓撲序：預檢 → 單次折疊升版 → 穿隧寫 `manifest.json` → 編譯打包純淨 `<ver>.zip`（排除 `tests/` 與 `.changes/`、≤ 20 MiB）→ 穿隧寫 `index.json`（套用選配 `retention`）→ 清空 `.changes/` → 選配同步 `yscb.host://yscb.py -> module.release://yscb.py` → 發射 `DEV_MODULE_RELEASED_EVENT`；失敗原子回滾 |
+| **純淨發布** | `dev release [mod] [-a] [--dry-run] [--with-tests] [--all-scopes] [--sync-launcher]` | `dev.release` (`DEV_RELEASE_REF`) | `GATED` | 依 DAG 拓撲序：預檢 → 單次折疊升版 → 穿隧寫 `manifest.json` → 編譯打包純淨 `<ver>.zip`（排除 `tests/` 與 `.changes/`、≤ 20 MiB）→ 穿隧寫 `index.json`（套用選配 `retention`）→ 清空 `.changes/` → 選配同步 `yscb.host://yscb.py -> module.release://yscb.py` 並同步產出 `module.release://yscb.py.sha256` 校驗檔 → 發射 `DEV_MODULE_RELEASED_EVENT`；失敗原子回滾 |
 | **帳本修補** | `dev index-patch <mod> --ver <v> [--status] [--yanked\|--no-yanked] [--urgency] [--summary] [--dep mod=c]` | `dev.index_patch` (`DEV_INDEX_PATCH_REF`) | `GATED` | 穿隧修補 `module.release://<mod>/index.json` 並同步維護 `versions` 活躍清單 |
 
 ---
 
 ## 4. 公開 SDK 門面 (`yscb.dev.sdk`) 與領域事件契約
 
-- **純契約單一真理**：`core_v2/source/dev/sdk.py` 僅允許匯入 Python 標準庫與 `core.surface.sdk`，嚴禁相對匯入與內部 `core.*`／`dev.*` 實作依賴。
+- **純契約單一真理**：`core_v2/yscb/source/dev/sdk.py` 僅允許匯入 Python 標準庫與 `core.surface.sdk`，嚴禁相對匯入與內部 `core.*`／`dev.*` 實作依賴。
 - **公開 `TaskRef`（14 支）**：`DEV_CREATE_REF`、`DEV_CHECK_REF`、`DEV_BUILD_REF`、`DEV_TEST_REF`、`DEV_CHANGE_ADD_REF`、`DEV_CHANGE_LIST_REF`、`DEV_CHANGE_CLEAR_REF`、`DEV_MANIFEST_SHOW_REF`、`DEV_MANIFEST_SET_REF`、`DEV_MANIFEST_DEP_REF`、`DEV_MANIFEST_PIP_REF`、`DEV_RELEASE_CHECK_REF`、`DEV_RELEASE_REF`、`DEV_INDEX_PATCH_REF`。
 - **公開強型別事件（1 支）**：
   - `DEV_MODULE_RELEASED_EVENT = define_event("dev.module_released", ModuleReleasedEventPayload, ordered=True, ...)`

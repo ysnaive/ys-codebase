@@ -1421,10 +1421,13 @@ def _audit_py311_fstring_compat() -> None:
     cabin_boot = META_ROOT / "bootstrap_cabin.py"
     if cabin_boot.is_file():
         targets.append(cabin_boot)
-    for sub in ("core", "dev"):
-        sub_root = CORE_V2_ROOT / "yscb" / "source" / sub
-        if sub_root.is_dir():
-            targets.extend(sorted(sub_root.rglob("*.py")))
+    source_root = CORE_V2_ROOT / "yscb" / "source"
+    if source_root.is_dir():
+        for mod_dir in sorted(
+            p for p in source_root.iterdir()
+            if p.is_dir() and not p.name.startswith(".") and p.name != "__pycache__"
+        ):
+            targets.extend(sorted(mod_dir.rglob("*.py")))
     for py_path in targets:
         raw_bytes = py_path.read_bytes()
         src = raw_bytes.decode("utf-8")

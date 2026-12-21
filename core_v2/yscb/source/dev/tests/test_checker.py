@@ -495,3 +495,205 @@ class TestDevChecker(WorkspaceTestFixture):
                     "case_pathlib_mod_attr.py": 3,
                 },
             )
+
+    def test_contributes_locales_and_extended_docs_pollution(self) -> None:
+        host_schema_p = self.sandbox.yscb_root / ".modules" / "mock_host" / "contributes" / "_schema.json"
+        host_schema_p.parent.mkdir(parents=True, exist_ok=True)
+        host_schema_p.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "target_module": "mock_host",
+                    "points_schema": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "items": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "required": ["name", "count"],
+                                    "properties": {
+                                        "name": {"type": "string"},
+                                        "count": {"type": "integer"},
+                                        "enabled": {"type": "boolean"},
+                                    },
+                                },
+                            }
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        bad = self.create_mock_source_module("ctb_bad")
+        (bad / "contributes").mkdir(parents=True, exist_ok=True)
+        (bad / "contributes" / "broken.json").write_text("{not-json", encoding="utf-8")
+        (bad / "contributes" / "list_root.json").write_text("[]\n", encoding="utf-8")
+        (bad / "contributes" / "mock_host.json").write_text(
+            json.dumps(
+                {
+                    "undeclared_pt": 1,
+                    "items": [{"name": 123, "enabled": "yes", "extra": True}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (bad / "locales").mkdir(parents=True, exist_ok=True)
+        (bad / "locales" / "en.json").write_text("[]\n", encoding="utf-8")
+        (bad / "README.md").write_text("See yscb://source/ctb_bad/README.md\n", encoding="utf-8")
+        (bad / "assets").mkdir(parents=True, exist_ok=True)
+        (bad / "assets" / "guide.md").write_text("Path core_v2/yscb/source/ctb_bad\n", encoding="utf-8")
+
+        good = self.create_mock_source_module("ctb_ok")
+        (good / "contributes").mkdir(parents=True, exist_ok=True)
+        (good / "contributes" / "mock_host.json").write_text(
+            json.dumps({"items": [{"name": "ok", "count": 2, "enabled": True}]}),
+            encoding="utf-8",
+        )
+        (good / "contributes" / "uninstalled_host.json").write_text(json.dumps({"anything": 1}), encoding="utf-8")
+        (good / "locales").mkdir(parents=True, exist_ok=True)
+        (good / "locales" / "en.json").write_text(json.dumps({"hello": "world"}), encoding="utf-8")
+        (good / "README.md").write_text("Use module://ctb_ok/README.md\n", encoding="utf-8")
+        (good / "assets").mkdir(parents=True, exist_ok=True)
+        (good / "assets" / "guide.md").write_text("Use module://ctb_ok/assets/guide.md\n", encoding="utf-8")
+
+        with self.client() as cli:
+            bad_rep = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="ctb_bad", static_only=True))).reports[0]
+            self.assertFalse(bad_rep.ok)
+            self.assertTrue(
+                {
+                    "CONTRIBUTES_JSON_INVALID",
+                    "CONTRIBUTES_SCHEMA_VIOLATION",
+                    "LOCALE_JSON_INVALID",
+                    "DOCS_PATH_POLLUTION",
+                }.issubset(_rule_ids(bad_rep))
+            )
+            doc_files = {it.file_path for it in bad_rep.issues if it.rule_id == "DOCS_PATH_POLLUTION"}
+            self.assertEqual(doc_files, {"README.md", "assets/guide.md"})
+            ok_rep = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="ctb_ok", static_only=True))).reports[0]
+            self.assertTrue(ok_rep.ok, f"Clean contributes/locales/docs must pass: {ok_rep}")
+
+    def test_daemon_safety_sdk_purity_tier1_and_custom_sibling_pkg(self) -> None:
+        ast_sib = self.create_mock_source_module("mod_ast_sib")
+        _write_lines(ast_sib / "ast_engine" / "__init__.py", ("TOKEN = 1",))
+
+        bad_mod = self.create_mock_source_module(
+            "daemon_bad",
+            manifest_extra={"pip_dependencies": {"tree-sitter-c-sharp": ">=0.23.0"}},
+        )
+        _write_lines(bad_mod / "own_internal" / "__init__.py", ("X = 1",))
+        _write_lines(
+            bad_mod / "sdk.py",
+            (
+                "from __future__ import annotations",
+                "from .own_internal import X",
+                "import own_internal",
+                "VAL = (X, own_internal)",
+            ),
+        )
+        _write_lines(
+            bad_mod / "bad_daemon.py",
+            (
+                "from __future__ import annotations",
+                "import concurrent.futures",
+                "import importlib",
+                "import multiprocessing",
+                "import os",
+                "import signal",
+                "import sys",
+                "import threading",
+                "import ast_engine",
+                "import tree_sitter_c_sharp",
+                "import undeclared_third_party_abc",
+                "STATE = 0",
+                "def bad_fn() -> object:",
+                "    global STATE",
+                "    STATE = 1",
+                "    _ = (threading.Thread, threading.Timer, multiprocessing, concurrent.futures)",
+                "    _ = (sys.exit, os._exit, sys.stdin, signal.signal, os.system, os.popen, os.rename, importlib.reload)",
+                "    _ = (ast_engine, tree_sitter_c_sharp, undeclared_third_party_abc)",
+                "    sys.stdout.write('x')",
+                "    _ = input('prompt')",
+                "    try:",
+                "        return STATE",
+                "    except:",
+                "        return 0",
+            ),
+        )
+
+        with self.client() as cli:
+            rep = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="daemon_bad", static_only=True))).reports[0]
+            self.assertFalse(rep.ok)
+            rules = _rule_ids(rep)
+            self.assertTrue(
+                {
+                    "FORBIDDEN_UNMANAGED_THREAD",
+                    "FORBIDDEN_DAEMON_KILLER",
+                    "FORBIDDEN_GLOBAL_STMT",
+                    "SDK_PURITY_VIOLATION",
+                    "CROSS_MODULE_SOURCE_IMPORT",
+                    "UNDECLARED_THIRD_PARTY_IMPORT",
+                }.issubset(rules),
+                f"Missing expected rules in {rules}",
+            )
+            undeclared_msgs = [it.message for it in rep.issues if it.rule_id == "UNDECLARED_THIRD_PARTY_IMPORT"]
+            self.assertTrue(any("undeclared_third_party_abc" in m for m in undeclared_msgs))
+            self.assertFalse(any("tree_sitter_c_sharp" in m for m in undeclared_msgs))
+            cross_msgs = [it.message for it in rep.issues if it.rule_id == "CROSS_MODULE_SOURCE_IMPORT"]
+            self.assertTrue(any("ast_engine" in m for m in cross_msgs))
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_check_validators_contributes_extension_point(self) -> None:
+        val_entry = (
+            "from __future__ import annotations\n"
+            "from core.surface.sdk import Module, SecurityTier, TaskContext, task\n"
+            "from yscb.dev.sdk import CheckFinding, CheckValidatorInput, CheckValidatorOutput\n"
+            "class ExtValModule(Module):\n"
+            '    id = "ext_val"\n'
+            '    description = "Custom dev check validator"\n'
+            '    @task(cli=("validate",), name="ext_val.validate", summary="Validate", security=SecurityTier.SAFE)\n'
+            "    def validate(self, req: CheckValidatorInput, ctx: TaskContext) -> CheckValidatorOutput:\n"
+            "        _ = ctx\n"
+            '        if req.module_id == "val_fail_mod":\n'
+            '            return CheckValidatorOutput(findings=(CheckFinding("CUSTOM_EXT_RULE", "CONTRACT", "Custom violation", 1, "contributes/custom_target.json"),))\n'
+            "        return CheckValidatorOutput()\n"
+        )
+        val_mod = self.create_mock_source_module(
+            "ext_val",
+            entry_source=val_entry,
+            manifest_extra={"dependencies": {"core": ">=2.0.0.0", "dev": ">=2.0.0.0"}},
+        )
+        (val_mod / "contributes").mkdir(parents=True, exist_ok=True)
+        (val_mod / "contributes" / "dev.json").write_text(
+            json.dumps(
+                {
+                    "check_validators": [
+                        {"task_id": "ext_val.validate", "trigger_contributes_targets": ["custom_target"]}
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        bld = self.run_cli(["dev", "build", "ext_val"])
+        self.assertEqual(bld.returncode, 0, bld.stderr)
+        inst = self.run_cli(["install", "ext_val@build", "--force"])
+        if inst.returncode == 4 and "--approve=" in inst.stderr:
+            tok = inst.stderr.split("--approve=", 1)[1].split()[0].strip()
+            inst = self.run_cli(["install", "ext_val@build", "--force", f"--approve={tok}"])
+        self.assertEqual(inst.returncode, 0, inst.stderr)
+
+        fail_mod = self.create_mock_source_module("val_fail_mod")
+        (fail_mod / "contributes").mkdir(parents=True, exist_ok=True)
+        (fail_mod / "contributes" / "custom_target.json").write_text("{}\n", encoding="utf-8")
+        skip_mod = self.create_mock_source_module("val_skip_mod")
+        _ = skip_mod
+
+        with self.client() as cli:
+            rep_fail = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="val_fail_mod"))).reports[0]
+            self.assertFalse(rep_fail.ok)
+            self.assertIn("CUSTOM_EXT_RULE", _rule_ids(rep_fail))
+            rep_skip = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="val_skip_mod"))).reports[0]
+            self.assertTrue(rep_skip.ok)

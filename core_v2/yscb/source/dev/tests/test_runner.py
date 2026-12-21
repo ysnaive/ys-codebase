@@ -219,6 +219,33 @@ class TestDevTestRunner(WorkspaceTestFixture):
             )
             self.assertTrue(out.all_ok, f"Expected dep core/tests to be skipped: {out.render_text()}")
 
+    def test_provision_deploys_configurable_tmpl_and_strips_configurable_dir(self) -> None:
+        mod_dir = self.create_mock_source_module("cfg_tmpl_mod")
+        cfg_src = mod_dir / "configurable"
+        cfg_src.mkdir(parents=True, exist_ok=True)
+        (cfg_src / "config.project.json.tmpl").write_text('{"mode": "sandbox"}\n', encoding="utf-8")
+        (cfg_src / "config.extra.json.tmpl").write_text('{"strict": true}\n', encoding="utf-8")
+        (mod_dir / "tests").mkdir(parents=True, exist_ok=True)
+        (mod_dir / "tests" / "test_cfg_deploy.py").write_text(
+            "import json\n"
+            "from dev.testing import WorkspaceTestFixture\n"
+            "class TestCfgDeploy(WorkspaceTestFixture):\n"
+            "    def test_tmpl_deployed_and_stripped(self) -> None:\n"
+            "        cfg_root = self.sandbox.yscb_root / 'config' / 'cfg_tmpl_mod'\n"
+            "        self.assertEqual(json.loads((cfg_root / 'config.project.json').read_text(encoding='utf-8')), {'mode': 'sandbox'})\n"
+            "        self.assertEqual(json.loads((cfg_root / 'config.extra.json').read_text(encoding='utf-8')), {'strict': True})\n"
+            "        self.assertFalse((self.sandbox.yscb_root / '.modules' / 'cfg_tmpl_mod' / 'configurable').exists())\n"
+            "        self.assertTrue(bool(self._worker_ctx.host_python))\n"
+            "        self.assertFalse(self._worker_ctx.tier1_env_ready)\n",
+            encoding="utf-8",
+        )
+        with self.client() as cli:
+            out = assert_outcome_ok(
+                self,
+                cli.call(DEV_TEST_REF, TestModuleInput(name="cfg_tmpl_mod", no_contract=True)),
+            )
+            self.assertTrue(out.all_ok, f"Expected configurable/*.tmpl deployment to pass: {out.render_text()}")
+
 
 class TestDevCleanRoomE2E(CleanRoomTestFixture):
     """Level-2 CleanRoom E2E verification ensuring isolated launcher execution."""
@@ -257,4 +284,108 @@ class TestTier1VenvIdentity(LogicalTestFixture):
         self.assertEqual(len(digest16), 16)
         self.assertTrue(dirname.startswith("ast_py"))
         self.assertTrue(dirname.endswith(f"_{digest16}"))
+
+    def test_discover_tier1_venv_shared_group_multi_site_and_missing_error(self) -> None:
+        import platform
+        import sys
+
+        from core.surface.sdk import HostPath, TaskOutcome
+        from dev.sandbox_provisioner import (
+            _CoreEnvListReply,
+            compute_tier1_env_identities,
+            discover_tier1_venv_specs,
+            materialize_shadow_venvs,
+        )
+
+        mf_target = {
+            "id": "target_ai",
+            "venv_group": "shared_ai",
+            "pip_dependencies": {"numpy": ">=1.26.0"},
+        }
+        identities = compute_tier1_env_identities([mf_target])
+        exp_dirname, exp_digest16, exp_specs, _ = identities["shared_ai"]
+        py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
+        platform_tag = f"{sys.platform}_{platform.machine().lower()}"
+        sp1 = str((self.temp_dir / "host_venv" / "lib" / "site-packages").resolve())
+        sp2 = str((self.temp_dir / "host_venv" / "lib64" / "site-packages").resolve())
+        env_dir = str((self.temp_dir / "host_venv").resolve())
+
+        class _StubVfs:
+            def __init__(self, base_hp: HostPath) -> None:
+                self._base_hp = base_hp
+                self.written_texts: dict[str, str] = {}
+                self.written_jsons: dict[str, object] = {}
+
+            def mkdir(self, _uri: str, *, parents: bool = False) -> None:
+                _ = parents
+
+            def try_get_physical_path(self, _uri: str) -> HostPath:
+                return self._base_hp
+
+            def write_json(self, uri: str, payload: object) -> None:
+                self.written_jsons[uri] = payload
+
+            def write_text(self, uri: str, text: str) -> None:
+                self.written_texts[uri] = text
+
+        class _StubProc:
+            timed_out = False
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        class _StubCtx:
+            def __init__(self, envs: list[dict[str, object]], base_hp: HostPath) -> None:
+                self._envs = envs
+                self.vfs = _StubVfs(base_hp)
+                self.last_argv: tuple[str, ...] = ()
+
+            def call(self, _ref: object, _req: object) -> TaskOutcome[_CoreEnvListReply]:
+                return TaskOutcome(ok=True, value=_CoreEnvListReply(data={"environments": self._envs}))
+
+            def run_process(self, argv: tuple[str, ...], *, cwd: str, timeout_sec: float) -> _StubProc:
+                _ = (cwd, timeout_sec)
+                self.last_argv = argv
+                return _StubProc()
+
+        shared_env_rec: dict[str, object] = {
+            "env_dir": env_dir,
+            "bound_modules": ["other_mod", "target_ai"],
+            "site_packages_dirs": [sp1, sp2],
+            "metadata": {
+                "group": "shared_ai",
+                "env_hash": "deadbeef12345678",
+                "py_tag": py_tag,
+                "platform_tag": platform_tag,
+                "pip_specs": ["numpy>=1.26.0", "scipy>=1.12.0"],
+                "created_at_utc": "2026-12-21T00:00:00Z",
+                "last_used_epoch_sec": 1.0,
+                "complete": True,
+            },
+        }
+        base_hp = HostPath(str((self.temp_dir / "sandbox_venv").resolve()))
+        ok_ctx = _StubCtx([shared_env_rec], base_hp)
+        specs = discover_tier1_venv_specs(ok_ctx, "target_ai", [mf_target])
+        self.assertEqual(len(specs), 1)
+        spec = specs[0]
+        self.assertTrue(spec.is_target_group)
+        self.assertEqual(spec.env_dirname, exp_dirname)
+        self.assertEqual(spec.metadata["env_hash"], exp_digest16)
+        self.assertEqual(spec.metadata["pip_specs"], exp_specs)
+        self.assertEqual(tuple(str(p) for p in spec.host_site_packages_dirs), (str(HostPath(sp1)), str(HostPath(sp2))))
+
+        materialize_shadow_venvs(ok_ctx, "cache://dev/sandboxes/r1/host/.yscb", specs)
+        self.assertIn("_NoSymlinkEnvBuilder", ok_ctx.last_argv[2])
+        pth_entries = [v for k, v in ok_ctx.vfs.written_texts.items() if k.endswith("_yscb_host_venv.pth")]
+        self.assertEqual(len(pth_entries), 1)
+        self.assertIn(str(HostPath(sp1)), pth_entries[0])
+        self.assertIn(str(HostPath(sp2)), pth_entries[0])
+
+        missing_ctx = _StubCtx([], base_hp)
+        err = self.assert_yscb_error(
+            lambda: discover_tier1_venv_specs(missing_ctx, "target_ai", [mf_target]),
+            ErrorCode.ENV_BUILD_FAILED,
+            contains="yscb env repair target_ai",
+        )
+        self.assertIn("shared_ai", err.detail.message)
 

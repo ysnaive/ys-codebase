@@ -463,6 +463,7 @@ class TestRequirementGate:
         *,
         network_enabled: bool = False,
         probe_dir: Optional[Path] = None,
+        venv_ready: Optional[bool] = None,
     ) -> tuple[str, str]:
         """評估單測三軸元資料，回傳 ('OK', '')、('FAIL', reason) 或 ('SKIP', reason)。"""
         reqs = meta.requirements
@@ -483,7 +484,9 @@ class TestRequirementGate:
         if TestRequirement.NETWORK in reqs and not network_enabled:
             return ("SKIP", "Requires network access; re-run with --network")
         if TestRequirement.VENV in reqs:
-            return ("SKIP", "Tier 1 shared venv test probe is reserved for Wave 2 (TestRequirement.VENV)")
+            is_venv_active = venv_ready if venv_ready is not None else (sys.prefix != sys.base_prefix)
+            if not is_venv_active:
+                return ("SKIP", "No Tier 1 venv provisioned for this test run (TestRequirement.VENV)")
         if TestRequirement.SYMLINK in reqs and not _probe_symlink_capability(probe_dir):
             return ("SKIP", "Host lacks filesystem symlink creation privilege (TestRequirement.SYMLINK)")
         return ("OK", "")

@@ -410,6 +410,8 @@ def _prepare_execution_units(
             "keep_sandbox": keep_sandbox,
             "network_enabled": network_enabled,
             "dev_root": str(dev_root_hp),
+            "host_python": sys.executable,
+            "tier1_env_ready": bool(tpl.tier1_python_host_path is not None or tpl.tier1_venv_specs),
         }
         ctx.vfs.write_json(ctx_uri, ctx_payload)
         ctx_hp = _require_phys(ctx, ctx_uri)

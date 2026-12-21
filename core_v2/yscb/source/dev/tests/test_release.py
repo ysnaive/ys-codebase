@@ -750,6 +750,7 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
                 ),
             )
         core_exemptions = [
+            "FORBIDDEN_DAEMON_KILLER",
             "FORBIDDEN_DYNAMIC_REFLECTION",
             "FORBIDDEN_HOST_PATHLIB",
             "FORBIDDEN_OS_ENVIRON",
@@ -757,6 +758,7 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
             "FORBIDDEN_RAW_OPEN",
             "FORBIDDEN_SUBPROCESS",
             "FORBIDDEN_THREADING_LOCK",
+            "FORBIDDEN_UNMANAGED_THREAD",
         ]
         self.set_module_config(
             "dev",
@@ -843,3 +845,112 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
         perf_rows = [json.loads(ln) for ln in perf_files[0].read_text(encoding="utf-8").splitlines() if ln.strip()]
         self.assertTrue(any(r.get("task_id") == "dev.check" for r in daily_rows), f"Missing dev.check in {daily_rows}")
         self.assertTrue(any("profiler_tree" in r or "total_ms" in r for r in perf_rows), f"Bad perf rows: {perf_rows}")
+
+    @test_timeout(60_000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_release_upstream_skip_contract_check_standalone_sync_and_missing_zip(self) -> None:
+        with self.client() as cli:
+            # 1. Standalone --sync-launcher with 0 pending changes (both bare and --all)
+            sync1 = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.ReleaseModuleInput(sync_launcher=True),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+            )
+            self.assertTrue(sync1.all_ok)
+            self.assertEqual(sync1.exit_code(), 0)
+            self.assertTrue(sync1.launcher_synced)
+            self.assertEqual(sync1.results, ())
+            self.assertTrue((self.sandbox.yscb_root / "release" / "yscb.py").is_file())
+
+            sync2 = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.ReleaseModuleInput(all=True, sync_launcher=True),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+            )
+            self.assertTrue(sync2.all_ok)
+            self.assertTrue(sync2.launcher_synced)
+
+            # 2. release-check runs E-class contract compilation (static_only=False)
+            self.create_mock_source_module(
+                "broken_contract_mod",
+                entry_source="from __future__ import annotations\nVALUE: int = 1\n",
+            )
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="broken_contract_mod", patch=True, summary="Bad contract"),
+                ),
+            )
+            rc_bad = assert_outcome_ok(
+                self,
+                cli.call(dev_sdk.DEV_RELEASE_CHECK_REF, dev_sdk.ReleaseCheckInput(name="broken_contract_mod")),
+            )
+            self.assertFalse(rc_bad.all_ok)
+            self.assertTrue(any("Gate 1" in e for e in rc_bad.reports[0].errors))
+
+            # 3. release --all skips downstream when upstream fails, while independent module succeeds
+            assert_outcome_ok(self, cli.call(dev_sdk.DEV_CREATE_REF, dev_sdk.CreateModuleInput(name="down_dep")))
+            assert_outcome_ok(self, cli.call(dev_sdk.DEV_CREATE_REF, dev_sdk.CreateModuleInput(name="indep_ok")))
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_MANIFEST_DEP_REF,
+                    dev_sdk.ManifestDepInput(
+                        name="down_dep",
+                        dep_module="broken_contract_mod",
+                        constraint=">=0.1.0.0",
+                    ),
+                ),
+            )
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="down_dep", patch=True, summary="Downstream change"),
+                ),
+            )
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="indep_ok", patch=True, summary="Independent change"),
+                ),
+            )
+            rel_all = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.ReleaseModuleInput(all=True),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+            )
+            self.assertFalse(rel_all.all_ok)
+            by_mod = {r.module_id: r for r in rel_all.results}
+            self.assertFalse(by_mod["broken_contract_mod"].ok)
+            self.assertFalse(by_mod["down_dep"].ok)
+            self.assertIn("broken_contract_mod", by_mod["down_dep"].error)
+            self.assertIn("Skipped", by_mod["down_dep"].error)
+            self.assertTrue(by_mod["indep_ok"].ok)
+
+            # 4. index-patch --status active fails cleanly when archive zip is missing/pruned
+            zip_indep = self.sandbox.yscb_root / "release" / "indep_ok" / "0.1.1.0.zip"
+            self.assertTrue(zip_indep.is_file())
+            os.chmod(zip_indep, 0o644)
+            zip_indep.unlink()
+            assert_outcome_error(
+                self,
+                cli.call(
+                    dev_sdk.DEV_INDEX_PATCH_REF,
+                    dev_sdk.IndexPatchInput(name="indep_ok", ver="0.1.1.0", status="active"),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+                ErrorCode.BUSINESS_FAILURE,
+                contains="missing",
+            )

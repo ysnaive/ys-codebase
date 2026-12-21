@@ -46,6 +46,8 @@ class WorkerContext:
     keep_sandbox: bool
     network_enabled: bool
     dev_root: Path
+    host_python: str = ""
+    tier1_env_ready: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +156,8 @@ def require_worker_context() -> WorkerContext:
         for k, v in raw_archives.items():
             if isinstance(k, str) and isinstance(v, str) and v.strip():
                 archives[k] = Path(v)
+    raw_host_py = raw_obj.get("host_python")
+    host_py_str = raw_host_py.strip() if isinstance(raw_host_py, str) else ""
     return WorkerContext(
         token=str(token),
         target_module=str(target_mod),
@@ -167,6 +171,8 @@ def require_worker_context() -> WorkerContext:
         keep_sandbox=bool(raw_obj.get("keep_sandbox", False)),
         network_enabled=bool(raw_obj.get("network_enabled", False)),
         dev_root=Path(str(dev_root_s)),
+        host_python=host_py_str,
+        tier1_env_ready=bool(raw_obj.get("tier1_env_ready", False)),
     )
 
 
@@ -244,10 +250,16 @@ def run_isolated_subprocess(
         )
 
 
-def build_python_cli_argv(script_path: Path, args: Sequence[str]) -> tuple[str, ...]:
-    """組裝標準 UTF-8 無位元碼快取之 `yscb.py` 子行程命令列參數。"""
+def build_python_cli_argv(
+    script_path: Path,
+    args: Sequence[str],
+    *,
+    python_exe: Optional[str] = None,
+) -> tuple[str, ...]:
+    """組裝標準 UTF-8 無位元碼快取之 `yscb.py` 子行程命令列參數（可指定宿主純 stdlib Python）。"""
+    exe = python_exe.strip() if isinstance(python_exe, str) and python_exe.strip() else sys.executable
     return (
-        sys.executable,
+        exe,
         "-X",
         "utf8",
         "-B",

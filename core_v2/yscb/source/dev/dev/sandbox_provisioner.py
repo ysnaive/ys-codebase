@@ -51,7 +51,7 @@ class Tier1VenvMirrorSpec:
 
     env_dirname: str
     metadata: Mapping[str, JsonValue]
-    host_site_packages_phys: HostPath
+    host_site_packages_dirs: tuple[HostPath, ...]
     host_python_phys: HostPath
     is_target_group: bool = False
 
@@ -141,15 +141,40 @@ def _validate_zip_rel_path(raw_name: str) -> Optional[str]:
     return pure.as_posix()
 
 
-def extract_zip_bytes_to_vfs(ctx: TaskContext, zip_bytes: bytes, dst_dir_uri: str) -> int:
-    """安全解包記憶體 Zip 位元組至 `ScopedVfs` 目標目錄（含 Zip Slip 守門），回傳檔案數。"""
+def extract_zip_bytes_to_vfs(
+    ctx: TaskContext,
+    zip_bytes: bytes,
+    dst_dir_uri: str,
+    *,
+    config_dst_uri: Optional[str] = None,
+) -> int:
+    """安全解包記憶體 Zip 位元組至 `ScopedVfs` 目標目錄（含 Zip Slip 守門與選配 `configurable/*.tmpl` 部署剝除），回傳檔案數。"""
     ctx.vfs.mkdir(dst_dir_uri, parents=True)
     created_dirs: set[str] = {dst_dir_uri}
+    created_cfg_dirs: set[str] = set()
     extracted = 0
     with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
         for info in zf.infolist():
             rel_posix = _validate_zip_rel_path(info.filename)
             if rel_posix is None:
+                continue
+            if config_dst_uri is not None and (rel_posix == "configurable" or rel_posix.startswith("configurable/")):
+                sub_rel = rel_posix[len("configurable/") :] if rel_posix.startswith("configurable/") else ""
+                if sub_rel.endswith(".tmpl") and len(sub_rel) > len(".tmpl"):
+                    target_rel = sub_rel[: -len(".tmpl")]
+                    if target_rel and not target_rel.endswith("/"):
+                        target_uri = f"{config_dst_uri}/{target_rel}"
+                        if not ctx.vfs.exists(target_uri):
+                            cfg_parent_rel = str(PurePosixPath(target_rel).parent)
+                            cfg_parent_uri = (
+                                f"{config_dst_uri}/{cfg_parent_rel}"
+                                if cfg_parent_rel and cfg_parent_rel != "."
+                                else config_dst_uri
+                            )
+                            if cfg_parent_uri not in created_cfg_dirs:
+                                ctx.vfs.mkdir(cfg_parent_uri, parents=True)
+                                created_cfg_dirs.add(cfg_parent_uri)
+                            ctx.vfs.write_bytes(target_uri, zf.read(info))
                 continue
             parent_rel = str(PurePosixPath(rel_posix).parent)
             if parent_rel and parent_rel != ".":
@@ -300,59 +325,124 @@ def compute_tier1_env_identities(
     return result
 
 
+_SHADOW_VENV_CREATE_SCRIPT: Final[str] = (
+    "import os, sys, venv\n"
+    "class _NoSymlinkEnvBuilder(venv.EnvBuilder):\n"
+    "    def ensure_directories(self, env_dir):\n"
+    "        if not self.symlinks and sys.platform != 'win32':\n"
+    "            os.makedirs(os.path.join(os.fspath(env_dir), 'lib64'), exist_ok=True)\n"
+    "        return super().ensure_directories(env_dir)\n"
+    "dst = sys.argv[1]\n"
+    "_NoSymlinkEnvBuilder(system_site_packages=False, clear=False, symlinks=False, upgrade=False, with_pip=False).create(dst)\n"
+)
+
+
+def _parse_valid_site_packages(sp_dirs_raw: object) -> tuple[HostPath, ...]:
+    if not isinstance(sp_dirs_raw, (list, tuple)):
+        return ()
+    parsed: list[HostPath] = []
+    seen: set[str] = set()
+    for raw_sp in sp_dirs_raw:
+        if not isinstance(raw_sp, str) or not raw_sp.strip():
+            continue
+        try:
+            sp_hp = HostPath(raw_sp)
+        except ValueError:
+            continue
+        sp_key = str(sp_hp)
+        if sp_key not in seen:
+            seen.add(sp_key)
+            parsed.append(sp_hp)
+    return tuple(parsed)
+
+
 def discover_tier1_venv_specs(
     ctx: TaskContext,
     target_mod: str,
     closure_manifests: Sequence[Mapping[str, object]],
 ) -> tuple[Tier1VenvMirrorSpec, ...]:
-    """透過授權內核任務 `core.env.list` 查找與閉包相符且已就緒之 Tier 1 虛擬環境規格。"""
+    """透過授權內核任務 `core.env.list` 查找與閉包相符且已就緒之 Tier 1 虛擬環境規格；缺漏即拋明確錯誤。"""
     identities = compute_tier1_env_identities(closure_manifests)
     if not identities:
         return ()
     outcome = ctx.call(_CORE_ENV_LIST_REF, Empty())
-    if not outcome.ok or outcome.value is None:
-        return ()
-    raw_envs = outcome.value.data.get("environments")
-    if not isinstance(raw_envs, (list, tuple)):
-        return ()
-    by_dirname: dict[str, Mapping[str, JsonValue]] = {}
-    for item in raw_envs:
-        if not isinstance(item, Mapping):
-            continue
-        env_dir_raw = item.get("env_dir")
-        if not isinstance(env_dir_raw, str) or not env_dir_raw:
-            continue
-        dirname_key = PurePosixPath(env_dir_raw.replace("\\", "/")).name
-        by_dirname[dirname_key] = item
+    raw_envs = outcome.value.data.get("environments") if (outcome.ok and outcome.value is not None) else None
+    env_items: list[Mapping[str, JsonValue]] = (
+        [item for item in raw_envs if isinstance(item, Mapping)]
+        if isinstance(raw_envs, (list, tuple))
+        else []
+    )
 
+    current_py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
+    current_platform_tag = f"{sys.platform}_{platform.machine().lower()}"
     py_exe_rel = "Scripts/python.exe" if _IS_WIN else "bin/python"
     found: list[Tier1VenvMirrorSpec] = []
-    for _grp, (dirname, digest16, _specs, mids) in identities.items():
-        env_rec = by_dirname.get(dirname)
-        if env_rec is None:
-            continue
-        meta_raw = env_rec.get("metadata")
-        if not isinstance(meta_raw, Mapping):
-            continue
-        if meta_raw.get("complete") is not True or meta_raw.get("env_hash") != digest16:
-            continue
-        env_dir_str = env_rec.get("env_dir")
-        sp_dirs_raw = env_rec.get("site_packages_dirs")
-        if not isinstance(env_dir_str, str) or not isinstance(sp_dirs_raw, (list, tuple)) or not sp_dirs_raw:
-            continue
-        first_sp = sp_dirs_raw[0]
-        if not isinstance(first_sp, str) or not first_sp:
+    for grp, (dirname, digest16, specs, mids) in identities.items():
+        matched_rec: Optional[Mapping[str, JsonValue]] = None
+        matched_priority = -1
+        for item in env_items:
+            meta_raw = item.get("metadata")
+            if not isinstance(meta_raw, Mapping):
+                continue
+            if (
+                meta_raw.get("complete") is not True
+                or meta_raw.get("group") != grp
+                or meta_raw.get("py_tag") != current_py_tag
+                or meta_raw.get("platform_tag") != current_platform_tag
+            ):
+                continue
+            env_dir_raw = item.get("env_dir")
+            if not isinstance(env_dir_raw, str) or not env_dir_raw:
+                continue
+            if not _parse_valid_site_packages(item.get("site_packages_dirs")):
+                continue
+            bound_raw = item.get("bound_modules")
+            bound_mods = (
+                {str(m) for m in bound_raw if isinstance(m, str)}
+                if isinstance(bound_raw, (list, tuple))
+                else set()
+            )
+            exact_hash = meta_raw.get("env_hash") == digest16
+            member_bound = (target_mod in bound_mods and target_mod in mids) or any(m in bound_mods for m in mids)
+            if not exact_hash and not member_bound:
+                continue
+            priority = 2 if exact_hash else (1 if (target_mod in bound_mods and target_mod in mids) else 0)
+            if priority > matched_priority:
+                matched_priority = priority
+                matched_rec = item
+
+        if matched_rec is None:
+            rep_mod = target_mod if target_mod in mids else mids[0]
+            raise YscbError(
+                ErrorCode.ENV_BUILD_FAILED,
+                f"Tier 1 environment for module '{rep_mod}' (group '{grp}') is not ready. "
+                f"Run 'yscb env repair {rep_mod}' to build it.",
+                remediation=f"Run 'yscb env repair {rep_mod}' to build it.",
+            )
+
+        env_dir_str = str(matched_rec["env_dir"])
+        sp_hps = _parse_valid_site_packages(matched_rec.get("site_packages_dirs"))
+        meta_raw_m = matched_rec["metadata"]
+        if not isinstance(meta_raw_m, Mapping):
             continue
         try:
             py_hp = HostPath(f"{env_dir_str}/{py_exe_rel}")
-            sp_hp = HostPath(first_sp)
-        except ValueError:
-            continue
+        except ValueError as exc:
+            rep_mod = target_mod if target_mod in mids else mids[0]
+            raise YscbError(
+                ErrorCode.ENV_BUILD_FAILED,
+                f"Tier 1 environment for module '{rep_mod}' (group '{grp}') has invalid interpreter path: {exc}",
+                remediation=f"Run 'yscb env repair {rep_mod}' to rebuild it.",
+            ) from exc
+
+        shadow_meta: dict[str, JsonValue] = dict(meta_raw_m)
+        shadow_meta["env_hash"] = digest16
+        shadow_meta["pip_specs"] = list(specs)
         found.append(
             Tier1VenvMirrorSpec(
                 env_dirname=dirname,
-                metadata=meta_raw,
-                host_site_packages_phys=sp_hp,
+                metadata=shadow_meta,
+                host_site_packages_dirs=sp_hps,
                 host_python_phys=py_hp,
                 is_target_group=(target_mod in mids),
             )
@@ -365,7 +455,7 @@ def materialize_shadow_venvs(
     yscb_dir_uri: str,
     specs: Sequence[Tier1VenvMirrorSpec],
 ) -> None:
-    """於沙盒 `.venv/` 建立無符號連結輕量影子 venv（`venv --without-pip --copies` + `.pth` 指向宿主 `site-packages`）。"""
+    """於沙盒 `.venv/` 建立無符號連結輕量影子 venv（`_NoSymlinkEnvBuilder` + `.pth` 映射全部宿主 `site-packages`）。"""
     if not specs:
         return
     venv_root_uri = f"{yscb_dir_uri}/.venv"
@@ -377,15 +467,8 @@ def materialize_shadow_venvs(
     for spec in specs:
         dst_env_uri = f"{venv_root_uri}/{spec.env_dirname}"
         dst_env_arg = f"{venv_root_hp}/{spec.env_dirname}"
-        create_script = (
-            "import os, sys, venv; "
-            "dst = sys.argv[1]; "
-            "venv.create(dst, symlinks=False, with_pip=False); "
-            "l64 = os.path.join(dst, 'lib64'); "
-            "os.unlink(l64) if os.path.islink(l64) else None"
-        )
         proc = ctx.run_process(
-            (sys.executable, "-c", create_script, dst_env_arg),
+            (sys.executable, "-c", _SHADOW_VENV_CREATE_SCRIPT, dst_env_arg),
             cwd=yscb_dir_uri,
             timeout_sec=60.0,
         )
@@ -396,8 +479,11 @@ def materialize_shadow_venvs(
                 f"{(proc.stderr.strip() or proc.stdout.strip())[:300]}",
             )
         ctx.vfs.write_json(f"{dst_env_uri}/.yscb_env_meta.json", dict(spec.metadata))
-        pth_line = f"import site; site.addsitedir({str(spec.host_site_packages_phys)!r})\n"
-        ctx.vfs.write_text(f"{dst_env_uri}/{site_rel}/_yscb_host_venv.pth", pth_line)
+        pth_lines = "".join(
+            f"import site; site.addsitedir({str(sp)!r})\n"
+            for sp in spec.host_site_packages_dirs
+        )
+        ctx.vfs.write_text(f"{dst_env_uri}/{site_rel}/_yscb_host_venv.pth", pth_lines)
 
 
 def find_latest_build_archive(ctx: TaskContext, mod_id: str) -> str:
@@ -465,7 +551,7 @@ def provision_module_template(
     for dep_id in dep_ids:
         copy_vfs_tree(ctx, f"module://{dep_id}", f"{mods_uri}/{dep_id}", skip_top_dirs=frozenset({"tests"}))
 
-    extract_zip_bytes_to_vfs(ctx, zip_bytes, f"{mods_uri}/{mod_id}")
+    extract_zip_bytes_to_vfs(ctx, zip_bytes, f"{mods_uri}/{mod_id}", config_dst_uri=f"{yscb_uri}/config/{mod_id}")
 
     archive_name = ctx.vfs.bind_uri(archive_uri).name
     ctx.vfs.write_bytes(f"{yscb_uri}/.build/{mod_id}/{archive_name}", zip_bytes)

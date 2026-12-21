@@ -10,7 +10,15 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Annotated, Final, Mapping, Optional
 
-from core.surface.sdk import Arg, EventMetadata, Option, TaskRef, define_event
+from core.surface.sdk import (
+    Arg,
+    EventMetadata,
+    ExtensionPointSpec,
+    MergeStrategy,
+    Option,
+    TaskRef,
+    define_event,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +127,10 @@ def _default_check_rule_overrides() -> dict[str, dict[str, tuple[str, ...]]]:
             "FORBIDDEN_SUBPROCESS": ("dev/testing/sandbox.py",),
             "FORBIDDEN_DYNAMIC_REFLECTION": ("dev/testing/fixtures.py",),
             "FORBIDDEN_SYS_PATH_MUTATION": ("dev/testing/worker.py",),
+            "FORBIDDEN_UNMANAGED_THREAD": (
+                "dev/tester.py",
+                "dev/testing/requirements.py",
+            ),
         }
     }
 
@@ -172,6 +184,51 @@ class CheckModuleInput:
     all: Annotated[bool, Option(short="a", summary="Check all modules under module.source://")] = False
     static_only: Annotated[bool, Option(summary="Skip core.compile_contracts subprocess check")] = False
     strict: Annotated[bool, Option(summary="Treat WARN issues as FAIL (non-zero exit code)")] = False
+
+
+@dataclass(frozen=True, slots=True)
+class CheckFinding:
+    """單檔靜態掃描或外部驗證器產出之原始違規紀錄 DTO。"""
+
+    rule_id: str
+    category: str
+    message: str
+    line: int = 0
+    file_path: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class CheckValidatorContribution:
+    """外部模組透過 contributes/dev.json 註冊自訂 dev check 驗證器之契約 DTO。"""
+
+    task_id: str
+    trigger_contributes_targets: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CheckValidatorInput:
+    """dev check 呼叫外部驗證器任務之強型別輸入 DTO。"""
+
+    module_id: str
+    source_root_uri: str
+    contributes_targets: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CheckValidatorOutput:
+    """外部驗證器任務回傳予 dev check 之強型別輸出 DTO。"""
+
+    findings: tuple[CheckFinding, ...] = ()
+
+
+DEV_EXTENSION_POINTS: Final[tuple[ExtensionPointSpec[object], ...]] = (
+    ExtensionPointSpec(
+        name="check_validators",
+        payload_type=tuple[CheckValidatorContribution, ...],
+        merge_strategy=MergeStrategy.EXTEND,
+        description="External task validators invoked during dev check when not running --static-only.",
+    ),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -645,8 +702,10 @@ class ReleaseModuleOutput:
 
     @property
     def all_ok(self) -> bool:
-        """全部目標模組發布成功時回傳 True。"""
-        return bool(self.results) and all(item.ok for item in self.results)
+        """全部目標模組發布成功（或單獨同步啟動器成功）時回傳 True。"""
+        if self.results:
+            return all(item.ok for item in self.results)
+        return self.launcher_synced
 
     def exit_code(self) -> int:
         """全部成功回傳 0，否則回傳 1。"""
@@ -810,10 +869,14 @@ __all__: tuple[str, ...] = (
     "ChangeListOutput",
     "ChangeRecord",
     "CheckConfig",
+    "CheckFinding",
     "CheckIssue",
     "CheckModuleInput",
     "CheckModuleOutput",
     "CheckSeverity",
+    "CheckValidatorContribution",
+    "CheckValidatorInput",
+    "CheckValidatorOutput",
     "CreateModuleInput",
     "CreateModuleOutput",
     "DEV_BUILD_REF",
@@ -822,6 +885,7 @@ __all__: tuple[str, ...] = (
     "DEV_CHANGE_LIST_REF",
     "DEV_CHECK_REF",
     "DEV_CREATE_REF",
+    "DEV_EXTENSION_POINTS",
     "DEV_INDEX_PATCH_REF",
     "DEV_MANIFEST_DEP_REF",
     "DEV_MANIFEST_PIP_REF",

@@ -17,6 +17,8 @@ import tokenize
 from typing import Final, Optional, Sequence
 import warnings
 
+from .models import CheckFinding
+
 _TYPE_IGNORE_RE: Final[re.Pattern[str]] = re.compile(r"#\s*type\s*:\s*ignore\b")
 _FORBIDDEN_DYNAMIC_CALLS: Final[frozenset[str]] = frozenset(
     {"eval", "exec", "__import__", "getattr", "setattr", "hasattr", "delattr", "vars", "dir"}
@@ -26,8 +28,10 @@ _FORBIDDEN_DYNAMIC_ATTRS: Final[frozenset[str]] = frozenset(
 )
 _FORBIDDEN_CWD_OS_FUNCS: Final[frozenset[str]] = frozenset({"getcwd", "getcwdb", "chdir", "fchdir"})
 _FORBIDDEN_ENVIRON_OS_NAMES: Final[frozenset[str]] = frozenset({"environ", "getenv", "putenv", "unsetenv"})
+_FORBIDDEN_OS_DAEMON_FUNCS: Final[frozenset[str]] = frozenset({"_exit", "system", "popen", "rename"})
 _FORBIDDEN_HOST_PATH_CLASSES: Final[frozenset[str]] = frozenset({"Path", "PosixPath", "WindowsPath"})
 _FORBIDDEN_THREAD_LOCKS: Final[frozenset[str]] = frozenset({"Lock", "RLock"})
+_FORBIDDEN_THREAD_SPAWNERS: Final[frozenset[str]] = frozenset({"Thread", "Timer"})
 _FORBIDDEN_CACHE_NAMES: Final[frozenset[str]] = frozenset({"lru_cache", "cache"})
 _SYS_PATH_MUTATORS: Final[frozenset[str]] = frozenset({"append", "insert", "extend", "pop", "remove", "clear", "sort", "reverse"})
 _COMP_SCOPE_NAMES: Final[frozenset[str]] = frozenset({"listcomp", "setcomp", "dictcomp", "genexpr"})
@@ -52,16 +56,6 @@ _BUILTIN_SYMBOL_NAMES: Final[frozenset[str]] = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
-class CheckFinding:
-    """單檔 AST 規則掃描產出之原始違規紀錄。"""
-
-    rule_id: str
-    category: str
-    message: str
-    line: int = 0
-
-
-@dataclass(frozen=True, slots=True)
 class SourceAuditContext:
     """單檔檢查所需之模組邊界上下文（無任何模組特判狀態）。"""
 
@@ -71,6 +65,7 @@ class SourceAuditContext:
     is_tier0: bool
     own_top_names: frozenset[str]
     sibling_pkg_names: frozenset[str]
+    declared_pip_pkgs: frozenset[str] = frozenset()
 
 
 def check_file_syntax(raw_text: str, rel_posix: str) -> tuple[Optional[ast.Module], list[CheckFinding]]:
@@ -361,6 +356,71 @@ def _check_top_imports_and_defs(tree: ast.Module, rel_posix: str, findings: list
                     break
 
 
+def _is_sdk_file(rel_posix: str) -> bool:
+    return rel_posix == "sdk.py" or rel_posix.startswith("sdk/")
+
+
+def _check_sdk_import_purity(
+    full_mod: str,
+    imported_names: Sequence[str],
+    lineno: int,
+    ctx: SourceAuditContext,
+    findings: list[CheckFinding],
+) -> None:
+    """驗證 sdk.py / sdk/*.py 僅允許匯入 stdlib、core.surface.sdk(.advanced) 與兄弟 yscb.<dep>.sdk。"""
+    top = full_mod.split(".", 1)[0]
+    if top in ctx.own_top_names:
+        findings.append(
+            CheckFinding(
+                rule_id="SDK_PURITY_VIOLATION",
+                category="IMPORT",
+                message=f"SDK file cannot import own-package internal module '{full_mod}'.",
+                line=lineno,
+            )
+        )
+        return
+    if top in _STDLIB_TOP_NAMES:
+        return
+    if top == "core":
+        is_sdk_facade = full_mod in {"core.surface.sdk", "core.surface.sdk.advanced"} or (
+            full_mod == "core.surface" and bool(imported_names) and all(nm == "sdk" for nm in imported_names)
+        )
+        if not is_sdk_facade:
+            findings.append(
+                CheckFinding(
+                    rule_id="SDK_PURITY_VIOLATION",
+                    category="IMPORT",
+                    message=f"SDK file cannot import non-SDK core module '{full_mod}'.",
+                    line=lineno,
+                )
+            )
+        return
+    if top == "yscb":
+        own_mod_pkg = ctx.module_id.replace("-", "_")
+        parts = full_mod.split(".")
+        is_sibling_sdk = (
+            len(parts) == 2 and bool(imported_names) and all(nm == "sdk" for nm in imported_names) and parts[1] != own_mod_pkg
+        ) or (len(parts) >= 3 and parts[2] == "sdk" and parts[1] != own_mod_pkg)
+        if not is_sibling_sdk:
+            findings.append(
+                CheckFinding(
+                    rule_id="SDK_PURITY_VIOLATION",
+                    category="IMPORT",
+                    message=f"SDK file can only import sibling 'yscb.<dep>.sdk', got '{full_mod}'.",
+                    line=lineno,
+                )
+            )
+        return
+    findings.append(
+        CheckFinding(
+            rule_id="SDK_PURITY_VIOLATION",
+            category="IMPORT",
+            message=f"SDK file cannot import '{full_mod}'; allow only stdlib, core.surface.sdk, or sibling yscb.<dep>.sdk.",
+            line=lineno,
+        )
+    )
+
+
 def _check_single_import_target(
     full_mod: str,
     imported_names: Sequence[str],
@@ -416,9 +476,9 @@ def _check_single_import_target(
                 )
             )
         return
+    if top in ctx.own_top_names:
+        return
     if top == "core":
-        if ctx.module_id == "core":
-            return
         is_sdk_facade = full_mod in {"core.surface.sdk", "core.surface.sdk.advanced"} or (
             full_mod == "core.surface" and bool(imported_names) and all(nm == "sdk" for nm in imported_names)
         )
@@ -432,7 +492,7 @@ def _check_single_import_target(
                 )
             )
         return
-    if top in ctx.own_top_names or top in _STDLIB_TOP_NAMES:
+    if top in _STDLIB_TOP_NAMES:
         return
     if top in ctx.sibling_pkg_names:
         findings.append(
@@ -450,6 +510,15 @@ def _check_single_import_target(
                 rule_id="UNDECLARED_THIRD_PARTY_IMPORT",
                 category="IMPORT",
                 message=f"Tier 0 module cannot import undeclared third-party package '{full_mod}'.",
+                line=lineno,
+            )
+        )
+    elif top not in ctx.declared_pip_pkgs and top.lower() not in ctx.declared_pip_pkgs:
+        findings.append(
+            CheckFinding(
+                rule_id="UNDECLARED_THIRD_PARTY_IMPORT",
+                category="IMPORT",
+                message=f"Tier 1 module cannot import undeclared third-party package '{full_mod}'; declare it in manifest.json pip_dependencies.",
                 line=lineno,
             )
         )
@@ -513,12 +582,17 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
     os_path_aliases: set[str] = {"posixpath", "ntpath"}
     sys_aliases: set[str] = {"sys"}
     sys_path_aliases: set[str] = set()
+    sys_stdout_aliases: set[str] = set()
     pathlib_aliases: set[str] = {"pathlib"}
     host_path_cls_aliases: set[str] = set()
     threading_aliases: set[str] = {"threading"}
+    concurrent_aliases: set[str] = {"concurrent"}
+    signal_aliases: set[str] = {"signal"}
+    importlib_aliases: set[str] = {"importlib"}
     builtins_aliases: set[str] = {"builtins"}
     io_aliases: set[str] = {"io"}
     functools_aliases: set[str] = {"functools"}
+    is_sdk = _is_sdk_file(ctx.rel_posix)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -539,6 +613,12 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
                     pathlib_aliases.add(bound)
                 elif al.name == "threading":
                     threading_aliases.add(bound)
+                elif al.name == "concurrent":
+                    concurrent_aliases.add(bound)
+                elif al.name == "signal":
+                    signal_aliases.add(bound)
+                elif al.name == "importlib":
+                    importlib_aliases.add(bound)
                 elif al.name == "builtins":
                     builtins_aliases.add(bound)
                 elif al.name == "io":
@@ -550,6 +630,8 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
                 for al in node.names:
                     if al.name == "path":
                         sys_path_aliases.add(al.asname or "path")
+                    elif al.name == "stdout":
+                        sys_stdout_aliases.add(al.asname or "stdout")
             elif node.module == "os":
                 for al in node.names:
                     if al.name == "path":
@@ -564,13 +646,24 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for al in node.names:
+                if is_sdk:
+                    _check_sdk_import_purity(al.name, (), node.lineno, ctx, findings)
                 _check_single_import_target(al.name, (), node.lineno, ctx, findings)
                 if al.name in {"os.path", "posixpath", "ntpath"}:
                     findings.append(CheckFinding("FORBIDDEN_OS_PATH", "ISOLATION", f"Direct '{al.name}' import is forbidden; use ScopedVfs or PurePosixPath.", node.lineno))
                 elif al.name == "subprocess" or al.name.startswith("subprocess."):
                     findings.append(CheckFinding("FORBIDDEN_SUBPROCESS", "ISOLATION", "Direct 'subprocess' import is forbidden; use ctx.run_process().", node.lineno))
+                elif al.name == "multiprocessing" or al.name.startswith("multiprocessing."):
+                    findings.append(CheckFinding("FORBIDDEN_UNMANAGED_THREAD", "ISOLATION", f"Direct '{al.name}' import is forbidden in business modules.", node.lineno))
+                elif al.name == "concurrent.futures" or al.name.startswith("concurrent.futures."):
+                    findings.append(CheckFinding("FORBIDDEN_UNMANAGED_THREAD", "ISOLATION", f"Direct '{al.name}' import is forbidden in business modules.", node.lineno))
+        elif isinstance(node, ast.ImportFrom) and node.level > 0:
+            if is_sdk:
+                findings.append(CheckFinding("SDK_PURITY_VIOLATION", "IMPORT", "Relative import is forbidden in pure SDK facade.", node.lineno))
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             imp_names = tuple(al.name for al in node.names)
+            if is_sdk:
+                _check_sdk_import_purity(node.module, imp_names, node.lineno, ctx, findings)
             _check_single_import_target(node.module, imp_names, node.lineno, ctx, findings)
             if node.module in {"os.path", "posixpath", "ntpath"}:
                 findings.append(CheckFinding("FORBIDDEN_OS_PATH", "ISOLATION", f"Direct import from '{node.module}' is forbidden; use ScopedVfs or PurePosixPath.", node.lineno))
@@ -578,6 +671,12 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
                     findings.append(CheckFinding("FORBIDDEN_IMPLICIT_CWD", "ISOLATION", "Importing 'abspath' relies on implicit process cwd.", node.lineno))
             elif node.module == "subprocess" or node.module.startswith("subprocess."):
                 findings.append(CheckFinding("FORBIDDEN_SUBPROCESS", "ISOLATION", "Direct 'subprocess' import is forbidden; use ctx.run_process().", node.lineno))
+            elif node.module == "multiprocessing" or node.module.startswith("multiprocessing."):
+                findings.append(CheckFinding("FORBIDDEN_UNMANAGED_THREAD", "ISOLATION", f"Importing from '{node.module}' is forbidden in business modules.", node.lineno))
+            elif node.module == "concurrent.futures" or node.module.startswith("concurrent.futures."):
+                findings.append(CheckFinding("FORBIDDEN_UNMANAGED_THREAD", "ISOLATION", f"Importing from '{node.module}' is forbidden in business modules.", node.lineno))
+            elif node.module == "concurrent" and "futures" in imp_names:
+                findings.append(CheckFinding("FORBIDDEN_UNMANAGED_THREAD", "ISOLATION", "Importing 'concurrent.futures' is forbidden in business modules.", node.lineno))
             elif node.module == "os":
                 for nm in imp_names:
                     if nm == "path":
@@ -586,6 +685,18 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
                         findings.append(CheckFinding("FORBIDDEN_IMPLICIT_CWD", "ISOLATION", f"Importing 'os.{nm}' relies on or mutates process cwd.", node.lineno))
                     elif nm in _FORBIDDEN_ENVIRON_OS_NAMES:
                         findings.append(CheckFinding("FORBIDDEN_OS_ENVIRON", "ISOLATION", f"Direct 'os.{nm}' access is forbidden; use ctx.caller_env.", node.lineno))
+                    elif nm in _FORBIDDEN_OS_DAEMON_FUNCS:
+                        findings.append(CheckFinding("FORBIDDEN_DAEMON_KILLER", "ISOLATION", f"Importing 'os.{nm}' is forbidden in daemon-safe modules.", node.lineno))
+            elif node.module == "sys":
+                for nm in imp_names:
+                    if nm in {"exit", "stdin"}:
+                        findings.append(CheckFinding("FORBIDDEN_DAEMON_KILLER", "ISOLATION", f"Importing 'sys.{nm}' is forbidden in daemon-safe modules.", node.lineno))
+            elif node.module == "signal":
+                if "signal" in imp_names:
+                    findings.append(CheckFinding("FORBIDDEN_DAEMON_KILLER", "ISOLATION", "Importing 'signal.signal' is forbidden in daemon-safe modules.", node.lineno))
+            elif node.module == "importlib":
+                if "reload" in imp_names:
+                    findings.append(CheckFinding("FORBIDDEN_DAEMON_KILLER", "ISOLATION", "Importing 'importlib.reload' is forbidden in daemon-safe modules.", node.lineno))
             elif node.module == "pathlib":
                 for nm in imp_names:
                     if nm in _FORBIDDEN_HOST_PATH_CLASSES:
@@ -594,6 +705,8 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
                 for nm in imp_names:
                     if nm in _FORBIDDEN_THREAD_LOCKS:
                         findings.append(CheckFinding("FORBIDDEN_THREADING_LOCK", "ISOLATION", f"Raw 'threading.{nm}' is forbidden in standard modules.", node.lineno))
+                    elif nm in _FORBIDDEN_THREAD_SPAWNERS:
+                        findings.append(CheckFinding("FORBIDDEN_UNMANAGED_THREAD", "ISOLATION", f"Unmanaged 'threading.{nm}' is forbidden in business modules.", node.lineno))
             elif node.module == "functools":
                 for nm in imp_names:
                     if nm in _FORBIDDEN_CACHE_NAMES:
@@ -607,6 +720,8 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
                         findings.append(CheckFinding("FORBIDDEN_RAW_OPEN", "ISOLATION", f"Importing '{node.module}.open' is forbidden; use ctx.vfs.", node.lineno))
                     elif node.module == "builtins" and nm == "print":
                         findings.append(CheckFinding("FORBIDDEN_PRINT", "QUALITY", "Importing 'builtins.print' is forbidden; use ctx.logger or render_text().", node.lineno))
+                    elif node.module == "builtins" and nm == "input":
+                        findings.append(CheckFinding("FORBIDDEN_DAEMON_KILLER", "ISOLATION", "Importing 'builtins.input' is forbidden in daemon-safe modules.", node.lineno))
                     elif node.module == "builtins" and nm in _FORBIDDEN_DYNAMIC_CALLS:
                         findings.append(CheckFinding("FORBIDDEN_DYNAMIC_REFLECTION", "QUALITY", f"Importing dynamic builtin '{nm}' is forbidden.", node.lineno))
         elif isinstance(node, ast.Name) and node.id == "Any":
@@ -626,18 +741,42 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
                     findings.append(CheckFinding("FORBIDDEN_IMPLICIT_CWD", "ISOLATION", f"Direct 'os.{node.attr}' is forbidden.", node.lineno))
                 elif owner in os_aliases and node.attr in _FORBIDDEN_ENVIRON_OS_NAMES:
                     findings.append(CheckFinding("FORBIDDEN_OS_ENVIRON", "ISOLATION", f"Direct 'os.{node.attr}' is forbidden; use ctx.caller_env.", node.lineno))
+                elif owner in os_aliases and node.attr in _FORBIDDEN_OS_DAEMON_FUNCS:
+                    findings.append(CheckFinding("FORBIDDEN_DAEMON_KILLER", "ISOLATION", f"Direct 'os.{node.attr}' is forbidden in daemon-safe modules.", node.lineno))
+                elif owner in sys_aliases and node.attr in {"exit", "stdin"}:
+                    findings.append(CheckFinding("FORBIDDEN_DAEMON_KILLER", "ISOLATION", f"Direct 'sys.{node.attr}' is forbidden in daemon-safe modules.", node.lineno))
+                elif owner in sys_stdout_aliases and node.attr == "write":
+                    findings.append(CheckFinding("FORBIDDEN_DAEMON_KILLER", "ISOLATION", "Direct 'sys.stdout.write' is forbidden in daemon-safe modules.", node.lineno))
+                elif owner in signal_aliases and node.attr == "signal":
+                    findings.append(CheckFinding("FORBIDDEN_DAEMON_KILLER", "ISOLATION", "Direct 'signal.signal' is forbidden in daemon-safe modules.", node.lineno))
+                elif owner in importlib_aliases and node.attr == "reload":
+                    findings.append(CheckFinding("FORBIDDEN_DAEMON_KILLER", "ISOLATION", "Direct 'importlib.reload' is forbidden in daemon-safe modules.", node.lineno))
                 elif owner in pathlib_aliases and node.attr in _FORBIDDEN_HOST_PATH_CLASSES:
                     findings.append(CheckFinding("FORBIDDEN_HOST_PATHLIB", "ISOLATION", f"Host class 'pathlib.{node.attr}' is forbidden; use ScopedVfs or PurePosixPath.", node.lineno))
                 elif owner in threading_aliases and node.attr in _FORBIDDEN_THREAD_LOCKS:
                     findings.append(CheckFinding("FORBIDDEN_THREADING_LOCK", "ISOLATION", f"Raw 'threading.{node.attr}' is forbidden.", node.lineno))
+                elif owner in threading_aliases and node.attr in _FORBIDDEN_THREAD_SPAWNERS:
+                    findings.append(CheckFinding("FORBIDDEN_UNMANAGED_THREAD", "ISOLATION", f"Unmanaged 'threading.{node.attr}' is forbidden in business modules.", node.lineno))
+                elif owner in concurrent_aliases and node.attr == "futures":
+                    findings.append(CheckFinding("FORBIDDEN_UNMANAGED_THREAD", "ISOLATION", "Direct 'concurrent.futures' access is forbidden in business modules.", node.lineno))
                 elif owner in functools_aliases and node.attr in _FORBIDDEN_CACHE_NAMES:
                     findings.append(CheckFinding("FORBIDDEN_PROCESS_CACHE", "QUALITY", f"Process-global 'functools.{node.attr}' is forbidden.", node.lineno))
                 elif owner in (builtins_aliases | io_aliases) and node.attr == "open":
                     findings.append(CheckFinding("FORBIDDEN_RAW_OPEN", "ISOLATION", f"Direct '{owner}.open' is forbidden; use ctx.vfs.", node.lineno))
                 elif owner in builtins_aliases and node.attr == "print":
                     findings.append(CheckFinding("FORBIDDEN_PRINT", "QUALITY", "Direct 'builtins.print' is forbidden; use ctx.logger or render_text().", node.lineno))
+                elif owner in builtins_aliases and node.attr == "input":
+                    findings.append(CheckFinding("FORBIDDEN_DAEMON_KILLER", "ISOLATION", "Direct 'builtins.input' is forbidden in daemon-safe modules.", node.lineno))
                 elif owner in builtins_aliases and node.attr in _FORBIDDEN_DYNAMIC_CALLS:
                     findings.append(CheckFinding("FORBIDDEN_DYNAMIC_REFLECTION", "QUALITY", f"Dynamic builtin 'builtins.{node.attr}' is forbidden.", node.lineno))
+            elif (
+                isinstance(node.value, ast.Attribute)
+                and node.attr == "write"
+                and node.value.attr == "stdout"
+                and isinstance(node.value.value, ast.Name)
+                and node.value.value.id in sys_aliases
+            ):
+                findings.append(CheckFinding("FORBIDDEN_DAEMON_KILLER", "ISOLATION", "Direct 'sys.stdout.write' is forbidden in daemon-safe modules.", node.lineno))
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 fn_id = node.func.id
@@ -645,6 +784,8 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
                     findings.append(CheckFinding("FORBIDDEN_RAW_OPEN", "ISOLATION", "Bare 'open()' is forbidden; use ctx.vfs.", node.lineno))
                 elif fn_id == "print":
                     findings.append(CheckFinding("FORBIDDEN_PRINT", "QUALITY", "Bare 'print()' is forbidden; use ctx.logger or render_text().", node.lineno))
+                elif fn_id == "input":
+                    findings.append(CheckFinding("FORBIDDEN_DAEMON_KILLER", "ISOLATION", "Bare 'input()' is forbidden in daemon-safe modules.", node.lineno))
                 elif fn_id in _FORBIDDEN_DYNAMIC_CALLS:
                     findings.append(CheckFinding("FORBIDDEN_DYNAMIC_REFLECTION", "QUALITY", f"Dynamic call '{fn_id}()' is forbidden.", node.lineno))
             elif isinstance(node.func, ast.Attribute):
@@ -663,6 +804,25 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
         elif isinstance(node, ast.Delete):
             if any(_is_sys_path_target(t, sys_aliases, sys_path_aliases) for t in node.targets):
                 findings.append(CheckFinding("FORBIDDEN_SYS_PATH_MUTATION", "ISOLATION", "Deleting from sys.path is forbidden.", node.lineno))
+        elif isinstance(node, ast.ExceptHandler):
+            if node.type is None:
+                findings.append(
+                    CheckFinding(
+                        "FORBIDDEN_DAEMON_KILLER",
+                        "ISOLATION",
+                        "Bare 'except:' catches BaseException/SystemExit and is forbidden; catch Exception or a specific subclass.",
+                        node.lineno,
+                    )
+                )
+        elif isinstance(node, ast.Global):
+            findings.append(
+                CheckFinding(
+                    "FORBIDDEN_GLOBAL_STMT",
+                    "ISOLATION",
+                    "Module-global 'global' statement is forbidden in business modules.",
+                    node.lineno,
+                )
+            )
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for dec in node.decorator_list:
                 dec_target = dec.func if isinstance(dec, ast.Call) else dec

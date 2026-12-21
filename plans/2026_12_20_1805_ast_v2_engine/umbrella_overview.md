@@ -34,7 +34,7 @@
 | **sub_06** | `sub_06_integration_perf_and_docs` | Full Track | `Completed` | 全場景 `S01`～`S08` 端到端與 Daemon 併發回歸、外部語言／`aw-markdown` 平權擴充驗證、`< 5 ms` `body_only` 效能驗證、`contributes/agents-workflow.json`、`README.md` 與活規格收口 |
 | **sub_07** | `sub_07_core_hardening_and_refactor` | Full Track | `Completed` | Wave H1 基座加固與結構清理：Gate 0 同檔友元規則與 9 處 `WeakKeyDict` 移除、Domain 3 後門遷出、`system_module.py`/`factory.py` 拆分、FTS5/Config/Space/Watcher/DaemonProbe P0+P1 修復與 `WorkerMemoryHealthMonitor` 移植 |
 | **sub_08** | `sub_08_ast_v2_parity_and_perf` | Full Track | `Completed` | Wave H2 AST 2.0 完備與效能加固：6 項 P0（點路徑、`section` 全段 span、`file_spaces` M:N + `since_gen`、`body_only` 保 `folded_groups`、`__file__` 遍歷、C/C++ `.h/.hpp` 原型）、v1 查詢與多語言解析補齊、真零讀他檔 `body_only` 與 `ts.Query`/`ts.Parser` 快取 |
-| **sub_09** | `sub_09_dev_guardrails_and_cabin` | Full Track | `In Progress` | Wave H3 Dev 2.0 守門補齊與開發艙瘦身：`config/dev` `core` 豁免、`contributes/*.json` 驗證、Tier 1 測試沙盒修復、Daemon 安全 AST 規則補齊、`check_validators` 擴充點與 `bootstrap_cabin.py` 純 Day-0 瘦身 |
+| **sub_09** | `sub_09_dev_guardrails_and_cabin` | Full Track | `Passed` | Wave H3 Dev 2.0 守門補齊與開發艙瘦身：`config/dev` `core` 豁免、`contributes/*.json` 驗證、Tier 1 測試沙盒修復、Daemon 安全 AST 規則補齊、`check_validators` 擴充點與 `bootstrap_cabin.py` 純 Day-0 瘦身（抵達 P06 Windows 總驗收 Checkpoint） |
 
 ---
 

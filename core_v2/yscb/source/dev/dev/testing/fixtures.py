@@ -163,6 +163,7 @@ class LogicalTestFixture(unittest.TestCase):
             self._resolved_meta,
             network_enabled=self._worker_ctx.network_enabled,
             probe_dir=self._worker_ctx.temp_root,
+            venv_ready=self._worker_ctx.tier1_env_ready,
         )
         if status == "FAIL":
             self.fail(reason)
@@ -297,7 +298,11 @@ class WorkspaceTestFixture(LogicalTestFixture):
         eff_cwd = cwd if cwd is not None else self.sandbox.project_dir
         full_args = (f"--host-dir={self.sandbox.host_dir}", *(str(a) for a in args))
         return run_isolated_subprocess(
-            build_python_cli_argv(yscb_script, full_args),
+            build_python_cli_argv(
+                yscb_script,
+                full_args,
+                python_exe=self._worker_ctx.host_python or sys.executable,
+            ),
             cwd=eff_cwd,
             timeout_sec=timeout_sec,
             network_enabled=self._worker_ctx.network_enabled,
@@ -441,7 +446,11 @@ class CleanRoomTestFixture(LogicalTestFixture):
         has_host_dir = any(a == "--host-dir" or a.startswith("--host-dir=") for a in raw_args)
         full_args = raw_args if has_host_dir else (f"--host-dir={self.clean_room.root_dir}", *raw_args)
         return run_isolated_subprocess(
-            build_python_cli_argv(self.clean_room.launcher_script, full_args),
+            build_python_cli_argv(
+                self.clean_room.launcher_script,
+                full_args,
+                python_exe=self._worker_ctx.host_python or sys.executable,
+            ),
             cwd=eff_cwd,
             timeout_sec=timeout_sec,
             network_enabled=self._worker_ctx.network_enabled,

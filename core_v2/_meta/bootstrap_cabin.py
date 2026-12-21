@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Idempotent Core 2.0 development cabin bootstrapper (100% Python 3.11+ stdlib).
+"""Day-0 cold-seeding bootstrapper for the Core 2.0 development cabin (100% Python 3.11+ stdlib).
 
-Stages local `yscb/source/{core,dev}` into `yscb/.modules/`, compiles real
-`.build.zip` artifacts via `core_v2/yscb.py --cold dev build`, and atomically
-extracts them into `yscb/.modules/` without mutating `yscb.config.json`
-timestamps when module versions are unchanged.
+Seeds ONLY the minimal bootstrap pair (`core` + `dev`) into `core_v2/yscb/.modules/`
+when starting from a fresh checkout (or when `--force-reseed` is explicitly passed).
+Once seeded, daily updates use `yscb.py dev build <mod>` + `yscb.py install <mod>@build --force`.
 """
 
 from __future__ import annotations
@@ -22,6 +21,7 @@ import sys
 from typing import Final, Optional, Sequence
 import zipfile
 
+_BOOTSTRAP_MODULES: Final[tuple[str, ...]] = ("core", "dev")
 _SKIP_TOP_DIRS: Final[frozenset[str]] = frozenset({"tests", "configurable", ".changes"})
 _SKIP_FILES: Final[frozenset[str]] = frozenset({".yscbignore"})
 _DEFAULT_YSCB_ROOT_REL: Final[str] = "./yscb"
@@ -59,7 +59,7 @@ def resolve_cabin_paths(script_path: Path) -> CabinPaths:
     )
 
 
-def _read_manifest_info(source_root: Path, mod_id: str) -> tuple[str, Optional[str]]:
+def _read_manifest_version(source_root: Path, mod_id: str) -> str:
     manifest_path = source_root / mod_id / "manifest.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Missing module manifest: {manifest_path}")
@@ -67,32 +67,16 @@ def _read_manifest_info(source_root: Path, mod_id: str) -> tuple[str, Optional[s
     version = data.get("version") if isinstance(data, dict) else None
     if not isinstance(version, str) or not version.strip():
         raise ValueError(f"Invalid version in {manifest_path}")
-    pip_deps = data.get("pip_dependencies") if isinstance(data, dict) else None
-    tier1_group: Optional[str] = None
-    if isinstance(pip_deps, dict) and pip_deps:
-        raw_grp = data.get("venv_group")
-        tier1_group = raw_grp.strip() if isinstance(raw_grp, str) and raw_grp.strip() else f"mod_{mod_id}"
-    return (version.strip(), tier1_group)
+    return version.strip()
 
 
-def _has_complete_tier1_venv(yscb_root: Path, group: str) -> bool:
-    venv_root = yscb_root / ".venv"
-    if not venv_root.is_dir():
-        return False
-    py_prefix = f"{group}_py{sys.version_info.major}{sys.version_info.minor}_"
-    for cand in sorted(venv_root.iterdir(), key=lambda p: p.name):
-        if not cand.is_dir() or not cand.name.startswith(py_prefix):
-            continue
-        meta_path = cand / ".yscb_env_meta.json"
-        if not meta_path.is_file():
-            continue
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(meta, dict) and meta.get("complete") is True and meta.get("group") == group:
-            return True
-    return False
+def _to_build_version(manifest_version: str) -> str:
+    """Convert a 4-part SemVer string (e.g. '2.0.0.0') into its '@build' tag ('2.0.0.build')."""
+    base = manifest_version.split("-", 1)[0].split("+", 1)[0]
+    parts = base.split(".")
+    if len(parts) >= 3 and all(p.isdigit() for p in parts[:3]):
+        return f"{parts[0]}.{parts[1]}.{parts[2]}.build"
+    return manifest_version if manifest_version.endswith(".build") else f"{manifest_version}.build"
 
 
 def _atomic_write_json(path: Path, payload: dict[str, object]) -> None:
@@ -107,15 +91,18 @@ def _atomic_write_json(path: Path, payload: dict[str, object]) -> None:
             tmp_path.unlink(missing_ok=True)
 
 
-def _ensure_core_project_config(paths: CabinPaths) -> None:
-    dst = paths.config_root / "core" / "config.project.json"
-    if dst.is_file():
-        return
-    tmpl = paths.source_root / "core" / "configurable" / "config.project.json.tmpl"
-    if not tmpl.is_file():
-        raise FileNotFoundError(f"Missing core config template: {tmpl}")
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(tmpl, dst)
+def _ensure_bootstrap_project_configs(paths: CabinPaths) -> None:
+    for mod_id in _BOOTSTRAP_MODULES:
+        dst = paths.config_root / mod_id / "config.project.json"
+        if dst.is_file():
+            continue
+        tmpl = paths.source_root / mod_id / "configurable" / "config.project.json.tmpl"
+        if not tmpl.is_file():
+            if mod_id == "core":
+                raise FileNotFoundError(f"Missing core config template: {tmpl}")
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(tmpl, dst)
 
 
 def _ensure_host_config(
@@ -253,70 +240,73 @@ def _stop_online_daemon(paths: CabinPaths) -> None:
         _run_cabin_cli(paths, ("--cold", "daemon", "stop"))
 
 
+def _is_cabin_already_seeded(paths: CabinPaths) -> bool:
+    return all((paths.modules_root / mod_id).is_dir() for mod_id in _BOOTSTRAP_MODULES)
+
+
 def bootstrap_cabin(
     paths: CabinPaths,
     *,
-    modules: tuple[str, ...] = ("core", "dev"),
+    force_reseed: bool = False,
     rewrite_config: bool = False,
     skip_build: bool = False,
-    skip_env: bool = False,
+    no_check: bool = False,
 ) -> int:
-    """Seed and build Core 2.0 cabin modules into `core_v2/yscb/.modules/`."""
+    """Day-0 cold-seed `core` + `dev` into `core_v2/yscb/.modules/`."""
     if not paths.launcher_path.is_file():
         raise FileNotFoundError(f"Missing Core 2.0 launcher: {paths.launcher_path}")
-    manifest_info = {mod_id: _read_manifest_info(paths.source_root, mod_id) for mod_id in modules}
-    versions = {mod_id: info[0] for mod_id, info in manifest_info.items()}
+
+    if _is_cabin_already_seeded(paths) and not force_reseed:
+        print(
+            "Core 2.0 cabin is already seeded (core + dev exist under core_v2/yscb/.modules/).\n"
+            "For daily module updates, use:\n"
+            "  python core_v2/yscb.py dev build <mod>\n"
+            "  python core_v2/yscb.py install <mod>@build --force\n"
+            "Pass --force-reseed only if you intentionally want to re-seed Day-0 core + dev."
+        )
+        return 0
+
+    manifest_versions = {mod_id: _read_manifest_version(paths.source_root, mod_id) for mod_id in _BOOTSTRAP_MODULES}
+    build_versions = {mod_id: _to_build_version(ver) for mod_id, ver in manifest_versions.items()}
 
     _stop_online_daemon(paths)
-    _ensure_core_project_config(paths)
-    _ensure_host_config(paths, versions, rewrite_config=rewrite_config)
+    _ensure_bootstrap_project_configs(paths)
+    _ensure_host_config(paths, build_versions, rewrite_config=rewrite_config)
 
-    for mod_id in modules:
+    for mod_id in _BOOTSTRAP_MODULES:
         _seed_module_from_source(paths.source_root / mod_id, paths.modules_root / mod_id)
 
     if not skip_build:
         warm_rc = _run_cabin_cli(paths, ("--cold", "status"))
         if warm_rc != 0:
             return warm_rc
-        for mod_id in modules:
-            build_args = ("--cold", "dev", "build", mod_id, "--no-check") if mod_id == "core" else ("--cold", "dev", "build", mod_id)
+        for mod_id in _BOOTSTRAP_MODULES:
+            build_args = ("--cold", "dev", "build", mod_id, "--no-check") if no_check else ("--cold", "dev", "build", mod_id)
             rc = _run_cabin_cli(paths, build_args)
             if rc != 0:
                 return rc
-        for mod_id in modules:
-            zip_path = paths.yscb_root / ".build" / mod_id / f"{versions[mod_id]}.build.zip"
+        for mod_id in _BOOTSTRAP_MODULES:
+            zip_path = paths.yscb_root / ".build" / mod_id / f"{manifest_versions[mod_id]}.build.zip"
             _extract_build_zip_atomically(zip_path, paths.modules_root / mod_id)
-
-    if not skip_env:
-        repaired_groups: set[str] = set()
-        for mod_id in modules:
-            tier1_group = manifest_info[mod_id][1]
-            if tier1_group is None or tier1_group in repaired_groups:
-                continue
-            if not _has_complete_tier1_venv(paths.yscb_root, tier1_group):
-                rc = _run_cabin_cli(paths, ("--cold", "env", "repair", mod_id))
-                if rc != 0:
-                    return rc
-            repaired_groups.add(tier1_group)
 
     return _run_cabin_cli(paths, ("--cold", "status"))
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Parse CLI options and bootstrap the Core 2.0 development cabin."""
-    parser = argparse.ArgumentParser(description="Bootstrap Core 2.0 local development cabin.")
-    parser.add_argument("--modules", nargs="+", default=["core", "dev"], help="Modules to stage/build (default: core dev)")
+    """Parse CLI options and run Day-0 Core 2.0 development cabin seeding."""
+    parser = argparse.ArgumentParser(description="Day-0 cold-seeding bootstrapper for Core 2.0 cabin (core + dev).")
+    parser.add_argument("--force-reseed", action="store_true", help="Force Day-0 re-seeding even if core and dev are already present")
     parser.add_argument("--rewrite-config", action="store_true", help="Force rewriting core_v2/yscb.config.json timestamps")
     parser.add_argument("--skip-build", action="store_true", help="Only cold-seed from source without running dev build")
-    parser.add_argument("--skip-env", action="store_true", help="Skip automatic Tier 1 virtual environment provisioning")
+    parser.add_argument("--no-check", action="store_true", help="Pass --no-check to dev build during Day-0 seeding")
     ns = parser.parse_args(list(argv) if argv is not None else None)
     paths = resolve_cabin_paths(Path(__file__))
     return bootstrap_cabin(
         paths,
-        modules=tuple(ns.modules),
+        force_reseed=bool(ns.force_reseed),
         rewrite_config=bool(ns.rewrite_config),
         skip_build=bool(ns.skip_build),
-        skip_env=bool(ns.skip_env),
+        no_check=bool(ns.no_check),
     )
 
 

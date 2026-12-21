@@ -7,16 +7,16 @@ A~D 類靜態掃描與 E 類 core.compile_contracts 契約驗證；引擎內零�
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib.metadata
 import json
 from pathlib import PurePosixPath
 import re
 from typing import Final, Mapping, Optional
 
-from core.surface.sdk import ErrorCode, TaskContext, YscbError
+from core.surface.sdk import ErrorCode, TaskContext, TaskRef, YscbError
 from core.surface.sdk.advanced import ModuleId, SemVer4, VersionConstraint
 
 from .ast_rules import (
-    CheckFinding,
     SourceAuditContext,
     audit_python_source,
     audit_test_base_classes,
@@ -26,10 +26,14 @@ from .discovery import discover_source_modules, is_excluded_rel_path, match_posi
 from .models import (
     CORE_COMPILE_CONTRACTS_REF,
     CheckConfig,
+    CheckFinding,
     CheckIssue,
     CheckModuleInput,
     CheckModuleOutput,
     CheckSeverity,
+    CheckValidatorContribution,
+    CheckValidatorInput,
+    CheckValidatorOutput,
     CompileContractsRequest,
     DevConfig,
     ModuleCheckReport,
@@ -45,11 +49,15 @@ KNOWN_RULE_IDS: Final[frozenset[str]] = frozenset(
         "LEFTOVER_TEMP_FILE",
         "TEST_BASE_CLASS_VIOLATION",
         "DOCS_PATH_POLLUTION",
+        "CONTRIBUTES_JSON_INVALID",
+        "CONTRIBUTES_SCHEMA_VIOLATION",
+        "LOCALE_JSON_INVALID",
         "FORBIDDEN_CORE_IMPORT",
         "INVALID_YSCB_SDK_IMPORT",
         "CROSS_MODULE_SOURCE_IMPORT",
         "UNDECLARED_THIRD_PARTY_IMPORT",
         "FORBIDDEN_PICKLE_IMPORT",
+        "SDK_PURITY_VIOLATION",
         "SYNTAX_ERROR",
         "SYMTABLE_UNDEFINED",
         "SYMTABLE_UNUSED_LOCAL",
@@ -70,7 +78,11 @@ KNOWN_RULE_IDS: Final[frozenset[str]] = frozenset(
         "FORBIDDEN_HOST_PATHLIB",
         "FORBIDDEN_SUBPROCESS",
         "FORBIDDEN_THREADING_LOCK",
+        "FORBIDDEN_UNMANAGED_THREAD",
+        "FORBIDDEN_DAEMON_KILLER",
+        "FORBIDDEN_GLOBAL_STMT",
         "CONTRACT_COMPILE_FAILED",
+        "EXTERNAL_VALIDATOR_ERROR",
     }
 )
 
@@ -125,6 +137,7 @@ class _ParsedManifestInfo:
     module_id: str
     declared_dep_pkgs: frozenset[str]
     is_tier0: bool
+    declared_pip_pkgs: frozenset[str] = frozenset()
 
 
 def _has_control_chars(text: str) -> bool:
@@ -241,6 +254,31 @@ VENV_GROUP_RE: Final[re.Pattern[str]] = _VENV_GROUP_RE
 has_control_chars = _has_control_chars
 normalize_pip_key = _normalize_pip_key
 is_valid_pip_spec = _is_valid_pip_spec
+
+
+def _resolve_declared_pip_pkgs(canon_pip_keys: set[str]) -> frozenset[str]:
+    """將 manifest.pip_dependencies 正規化鍵展開為允許匯入之頂層 Python 套件名集合。"""
+    if not canon_pip_keys:
+        return frozenset()
+    base_dists: set[str] = set()
+    allowed: set[str] = set()
+    for canon_pk in canon_pip_keys:
+        base_dist = canon_pk.split("[", 1)[0]
+        if not base_dist:
+            continue
+        base_dists.add(base_dist)
+        allowed.add(base_dist.replace("-", "_"))
+    try:
+        pkg_to_dists = importlib.metadata.packages_distributions()
+    except (OSError, ValueError):
+        pkg_to_dists = {}
+    for imp_pkg, dist_names in pkg_to_dists.items():
+        for dist_name in dist_names:
+            norm_dn = _normalize_pep503_token(dist_name)
+            if norm_dn is not None and norm_dn in base_dists:
+                allowed.add(imp_pkg)
+                allowed.add(imp_pkg.lower())
+    return frozenset(allowed)
 
 
 def _validate_dep_id(raw_key: object, label: str, findings: list[CheckFinding]) -> Optional[str]:
@@ -364,12 +402,12 @@ def _validate_manifest_v2(ctx: TaskContext, mod_id: str, src_root: str) -> tuple
                 findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"optional[{ok_key!r}] must be an object with 'version' and optional 'hint'.", 0))
 
     is_tier0 = True
+    seen_pip_keys: set[str] = set()
     raw_pip = raw_obj.get("pip_dependencies", {})
     if not isinstance(raw_pip, dict):
         findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "manifest.json 'pip_dependencies' must be an object.", 0))
     else:
         is_tier0 = len(raw_pip) == 0
-        seen_pip_keys: set[str] = set()
         for pk, pv in raw_pip.items():
             canon_pk = _normalize_pip_key(pk)
             if canon_pk is None:
@@ -417,7 +455,15 @@ def _validate_manifest_v2(ctx: TaskContext, mod_id: str, src_root: str) -> tuple
 
     if findings:
         return (None, findings)
-    return (_ParsedManifestInfo(module_id=mod_id, declared_dep_pkgs=frozenset(declared_dep_pkgs), is_tier0=is_tier0), findings)
+    return (
+        _ParsedManifestInfo(
+            module_id=mod_id,
+            declared_dep_pkgs=frozenset(declared_dep_pkgs),
+            is_tier0=is_tier0,
+            declared_pip_pkgs=_resolve_declared_pip_pkgs(seen_pip_keys),
+        ),
+        findings,
+    )
 
 
 def _collect_own_top_names(ctx: TaskContext, src_root: str) -> frozenset[str]:
@@ -472,7 +518,14 @@ def _emit_finding(
 
 _LEFTOVER_TEMP_SUFFIXES: Final[tuple[str, ...]] = (".tmp", ".bak", ".orig", "~")
 _CONFIGURABLE_ALLOWED_SUFFIXES: Final[tuple[str, ...]] = (".json", ".json.tmpl")
-_DOCS_POLLUTION_NEEDLE: Final[str] = "project://source/"
+_DOCS_POLLUTION_NEEDLES: Final[tuple[str, ...]] = (
+    "project://source/",
+    "yscb://source/",
+    "core_v2/yscb/source/",
+)
+_NON_CODE_TOP_DIRS: Final[frozenset[str]] = frozenset(
+    {"assets", "configurable", "contributes", "docs", "locales", "scripts", "tests"}
+)
 
 
 def _is_scattered_config_file(parts: tuple[str, ...]) -> bool:
@@ -525,16 +578,319 @@ def _check_docs_pollution(ctx: TaskContext, entry_uri: str, rel_posix: str) -> l
         ]
     findings: list[CheckFinding] = []
     for lineno, line in enumerate(raw_text.splitlines(), start=1):
-        if _DOCS_POLLUTION_NEEDLE in line:
-            findings.append(
-                CheckFinding(
-                    "DOCS_PATH_POLLUTION",
-                    "STRUCTURE",
-                    f"Hardcoded '{_DOCS_POLLUTION_NEEDLE}' path is forbidden in module docs; use 'module://<mod>/' URI instead.",
-                    lineno,
+        for needle in _DOCS_POLLUTION_NEEDLES:
+            if needle in line:
+                findings.append(
+                    CheckFinding(
+                        "DOCS_PATH_POLLUTION",
+                        "STRUCTURE",
+                        f"Hardcoded '{needle}' path is forbidden in module docs; use 'module://<mod>/' URI instead.",
+                        lineno,
+                    )
                 )
-            )
     return findings
+
+
+def _unwrap_points_schema(raw_obj: object) -> Optional[Mapping[str, object]]:
+    if not isinstance(raw_obj, Mapping):
+        return None
+    inner = raw_obj.get("points_schema")
+    if isinstance(inner, Mapping):
+        return inner
+    return raw_obj
+
+
+def _resolve_host_contributes_schema(
+    ctx: TaskContext,
+    target: str,
+    *,
+    static_only: bool,
+    sibling_modules: frozenset[str],
+    schema_cache: dict[str, Optional[Mapping[str, object]]],
+) -> Optional[Mapping[str, object]]:
+    if target in schema_cache:
+        return schema_cache[target]
+    schema_uri = f"module://{target}/contributes/_schema.json"
+    resolved: Optional[Mapping[str, object]] = None
+    try:
+        if ctx.vfs.exists(schema_uri) and not ctx.vfs.stat(schema_uri).is_dir:
+            raw_doc = json.loads(ctx.vfs.read_text(schema_uri))
+            resolved = _unwrap_points_schema(raw_doc)
+    except (UnicodeDecodeError, ValueError, YscbError):
+        resolved = None
+    if resolved is None and not static_only and target in sibling_modules:
+        sib_root = f"module.source://{target}"
+        try:
+            outcome = ctx.call(
+                CORE_COMPILE_CONTRACTS_REF,
+                CompileContractsRequest(module_id=target, source_uri=sib_root),
+            )
+            if outcome.ok and outcome.value is not None and outcome.value.contributes_schema is not None:
+                resolved = _unwrap_points_schema(outcome.value.contributes_schema)
+        except (ValueError, YscbError):
+            resolved = None
+    schema_cache[target] = resolved
+    return resolved
+
+
+def _json_type_matches(value: object, expected_type: str) -> bool:
+    if expected_type == "object":
+        return isinstance(value, dict)
+    if expected_type == "array":
+        return isinstance(value, list)
+    if expected_type == "string":
+        return type(value) is str
+    if expected_type == "integer":
+        return type(value) is int
+    if expected_type == "number":
+        return type(value) in (int, float)
+    if expected_type == "boolean":
+        return type(value) is bool
+    if expected_type == "null":
+        return value is None
+    return True
+
+
+def _validate_json_schema_value(
+    value: object,
+    schema: Mapping[str, object],
+    defs: Mapping[str, object],
+    path: str,
+    errors: list[str],
+    seen_refs: frozenset[str] = frozenset(),
+) -> None:
+    raw_ref = schema.get("$ref")
+    if isinstance(raw_ref, str) and raw_ref.startswith("#/$defs/"):
+        def_name = raw_ref[len("#/$defs/") :]
+        if def_name in seen_refs:
+            return
+        target_def = defs.get(def_name)
+        if isinstance(target_def, Mapping):
+            _validate_json_schema_value(value, target_def, defs, path, errors, seen_refs | {def_name})
+        return
+    raw_any_of = schema.get("anyOf")
+    if isinstance(raw_any_of, list) and raw_any_of:
+        for branch in raw_any_of:
+            if not isinstance(branch, Mapping):
+                continue
+            branch_errs: list[str] = []
+            _validate_json_schema_value(value, branch, defs, path, branch_errs, seen_refs)
+            if not branch_errs:
+                return
+        errors.append(f"{path}: value does not match any allowed schema variant.")
+        return
+    raw_type = schema.get("type")
+    if isinstance(raw_type, str):
+        if not _json_type_matches(value, raw_type):
+            errors.append(f"{path}: expected JSON type '{raw_type}', got '{type(value).__name__}'.")
+            return
+    elif isinstance(raw_type, list):
+        str_types = [t for t in raw_type if isinstance(t, str)]
+        if str_types and not any(_json_type_matches(value, t) for t in str_types):
+            errors.append(f"{path}: expected one of {str_types}, got '{type(value).__name__}'.")
+            return
+    raw_enum = schema.get("enum")
+    if isinstance(raw_enum, list):
+        if not any(type(value) is type(cand) and value == cand for cand in raw_enum):
+            errors.append(f"{path}: value {value!r} is not in allowed enum {raw_enum!r}.")
+            return
+    if isinstance(value, dict):
+        raw_req = schema.get("required")
+        if isinstance(raw_req, list):
+            for req_key in raw_req:
+                if isinstance(req_key, str) and req_key not in value:
+                    errors.append(f"{path}: missing required field '{req_key}'.")
+        raw_props = schema.get("properties")
+        props_map: Mapping[str, object] = raw_props if isinstance(raw_props, Mapping) else {}
+        add_props = schema.get("additionalProperties", True)
+        for key, item_val in value.items():
+            if path == "$" and key == "$schema":
+                if type(item_val) is not str:
+                    errors.append("$.$schema: expected JSON type 'string'.")
+                continue
+            child_path = f"{path}.{key}"
+            if key in props_map:
+                prop_schema = props_map[key]
+                if isinstance(prop_schema, Mapping):
+                    _validate_json_schema_value(item_val, prop_schema, defs, child_path, errors, seen_refs)
+            elif add_props is False:
+                errors.append(f"{path}: unexpected additional property '{key}'.")
+            elif isinstance(add_props, Mapping):
+                _validate_json_schema_value(item_val, add_props, defs, child_path, errors, seen_refs)
+    elif isinstance(value, list):
+        raw_items = schema.get("items")
+        if isinstance(raw_items, Mapping):
+            for idx, elt in enumerate(value):
+                _validate_json_schema_value(elt, raw_items, defs, f"{path}[{idx}]", errors, seen_refs)
+
+
+def _check_contributes_file(
+    ctx: TaskContext,
+    entry_uri: str,
+    rel_posix: str,
+    target: str,
+    *,
+    static_only: bool,
+    sibling_modules: frozenset[str],
+    schema_cache: dict[str, Optional[Mapping[str, object]]],
+) -> list[CheckFinding]:
+    try:
+        raw_obj = json.loads(ctx.vfs.read_text(entry_uri))
+    except (UnicodeDecodeError, ValueError, YscbError) as exc:
+        return [
+            CheckFinding(
+                "CONTRIBUTES_JSON_INVALID",
+                "CONTRACT",
+                f"Invalid UTF-8 JSON in '{rel_posix}': {exc}",
+                0,
+            )
+        ]
+    if not isinstance(raw_obj, dict):
+        return [
+            CheckFinding(
+                "CONTRIBUTES_JSON_INVALID",
+                "CONTRACT",
+                f"Contributes file '{rel_posix}' root must be a JSON object.",
+                0,
+            )
+        ]
+    schema = _resolve_host_contributes_schema(
+        ctx,
+        target,
+        static_only=static_only,
+        sibling_modules=sibling_modules,
+        schema_cache=schema_cache,
+    )
+    if schema is None:
+        return []
+    raw_props = schema.get("properties")
+    if not isinstance(raw_props, Mapping):
+        return []
+    defs_raw = schema.get("$defs")
+    defs_map: Mapping[str, object] = defs_raw if isinstance(defs_raw, Mapping) else {}
+    errors: list[str] = []
+    for top_key in raw_obj:
+        if top_key == "$schema":
+            continue
+        if top_key not in raw_props:
+            errors.append(f"$.{top_key}: undeclared extension point for target module '{target}'.")
+    eff_schema: dict[str, object] = dict(schema)
+    if "additionalProperties" not in eff_schema:
+        eff_schema["additionalProperties"] = False
+    schema_errs: list[str] = []
+    _validate_json_schema_value(raw_obj, eff_schema, defs_map, "$", schema_errs)
+    for err in schema_errs:
+        if err.startswith("$: unexpected additional property "):
+            continue
+        errors.append(err)
+    return [
+        CheckFinding("CONTRIBUTES_SCHEMA_VIOLATION", "CONTRACT", f"'{rel_posix}' {msg}", 0)
+        for msg in errors
+    ]
+
+
+def _check_locale_file(ctx: TaskContext, entry_uri: str, rel_posix: str) -> list[CheckFinding]:
+    try:
+        raw_obj = json.loads(ctx.vfs.read_text(entry_uri))
+    except (UnicodeDecodeError, ValueError, YscbError) as exc:
+        return [
+            CheckFinding(
+                "LOCALE_JSON_INVALID",
+                "STRUCTURE",
+                f"Invalid UTF-8 JSON in '{rel_posix}': {exc}",
+                0,
+            )
+        ]
+    if not isinstance(raw_obj, dict):
+        return [
+            CheckFinding(
+                "LOCALE_JSON_INVALID",
+                "STRUCTURE",
+                f"Locale file '{rel_posix}' root must be a JSON object.",
+                0,
+            )
+        ]
+    return []
+
+
+def _run_external_check_validators(
+    ctx: TaskContext,
+    mod_id: str,
+    src_root: str,
+    contributes_targets: frozenset[str],
+    policy: _ValidatedCheckPolicy,
+    issues: list[CheckIssue],
+) -> None:
+    try:
+        agg = ctx.load_contributes()
+        validators: tuple[CheckValidatorContribution, ...] = (
+            agg.decode_point("check_validators", tuple[CheckValidatorContribution, ...])
+            if agg.has_point("check_validators")
+            else ()
+        )
+    except YscbError as exc:
+        _emit_finding(
+            CheckFinding(
+                "EXTERNAL_VALIDATOR_ERROR",
+                "CONTRACT",
+                f"Failed to load check_validators contributes: {exc.detail.message}",
+                0,
+            ),
+            mod_id=mod_id,
+            file_path="",
+            policy=policy,
+            issues=issues,
+        )
+        return
+    sorted_targets = tuple(sorted(contributes_targets))
+    for validator in validators:
+        triggers = frozenset(t.strip() for t in validator.trigger_contributes_targets if t.strip())
+        if triggers and not (triggers & contributes_targets):
+            continue
+        try:
+            val_ref = TaskRef(validator.task_id, CheckValidatorInput, CheckValidatorOutput)
+            val_req = CheckValidatorInput(
+                module_id=mod_id,
+                source_root_uri=src_root,
+                contributes_targets=sorted_targets,
+            )
+            val_outcome = ctx.call(val_ref, val_req)
+        except (ValueError, YscbError) as exc:
+            _emit_finding(
+                CheckFinding(
+                    "EXTERNAL_VALIDATOR_ERROR",
+                    "CONTRACT",
+                    f"External validator '{validator.task_id}' invocation failed: {exc}",
+                    0,
+                ),
+                mod_id=mod_id,
+                file_path="",
+                policy=policy,
+                issues=issues,
+            )
+            continue
+        if not val_outcome.ok or val_outcome.value is None:
+            err_msg = (
+                val_outcome.error.message
+                if val_outcome.error is not None
+                else f"External validator '{validator.task_id}' returned failure."
+            )
+            _emit_finding(
+                CheckFinding("EXTERNAL_VALIDATOR_ERROR", "CONTRACT", err_msg, 0),
+                mod_id=mod_id,
+                file_path="",
+                policy=policy,
+                issues=issues,
+            )
+            continue
+        for ext_finding in val_outcome.value.findings:
+            _emit_finding(
+                ext_finding,
+                mod_id=mod_id,
+                file_path=ext_finding.file_path,
+                policy=policy,
+                issues=issues,
+            )
 
 
 def _load_validated_policy(ctx: TaskContext, check_config: Optional[CheckConfig]) -> _ValidatedCheckPolicy:
@@ -569,15 +925,24 @@ def check_single_module(
         ignore_patterns.extend(parse_ignore_patterns(ctx.vfs.read_text(ignore_uri)))
 
     own_top_names = _collect_own_top_names(ctx, src_root)
-    sibling_pkgs = frozenset(
-        m.replace("-", "_")
-        for m in sibling_modules
-        if m != mod_id and m != "core"
-    )
+    sibling_pkg_set: set[str] = set()
+    for m in sibling_modules:
+        if m == mod_id or m == "core":
+            continue
+        sibling_pkg_set.add(m.replace("-", "_"))
+        sib_root = f"module.source://{m}"
+        if ctx.vfs.exists(sib_root) and ctx.vfs.stat(sib_root).is_dir:
+            for top_nm in _collect_own_top_names(ctx, sib_root):
+                if top_nm not in _NON_CODE_TOP_DIRS:
+                    sibling_pkg_set.add(top_nm)
+    sibling_pkgs = frozenset(sibling_pkg_set)
     declared_dep_pkgs = manifest_info.declared_dep_pkgs if manifest_info is not None else frozenset()
+    declared_pip_pkgs = manifest_info.declared_pip_pkgs if manifest_info is not None else frozenset()
     is_tier0 = manifest_info.is_tier0 if manifest_info is not None else True
 
     files_scanned = 0
+    contributes_targets: set[str] = set()
+    schema_cache: dict[str, Optional[Mapping[str, object]]] = {}
     prefix = f"{mod_id}/"
     all_entries = sorted(ctx.vfs.iter_entries(src_root, recursive=True), key=lambda u: u.rel_path)
     for entry_uri in all_entries:
@@ -618,7 +983,7 @@ def check_single_module(
             for finding in _check_configurable_file(ctx, str(entry_uri), parts, rel_posix):
                 _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
             continue
-        if parts and parts[0] == "docs" and rel_posix.endswith(".md"):
+        if rel_posix == "README.md" or (bool(parts) and parts[0] in {"docs", "assets"} and rel_posix.endswith(".md")):
             for finding in _check_docs_pollution(ctx, str(entry_uri), rel_posix):
                 _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
             continue
@@ -639,6 +1004,24 @@ def check_single_module(
                 policy=policy,
                 issues=issues,
             )
+            continue
+        if len(parts) == 2 and parts[0] == "contributes" and parts[1].endswith(".json"):
+            target_stem = parts[1][:-5]
+            contributes_targets.add(target_stem)
+            for finding in _check_contributes_file(
+                ctx,
+                str(entry_uri),
+                rel_posix,
+                target_stem,
+                static_only=static_only,
+                sibling_modules=sibling_modules,
+                schema_cache=schema_cache,
+            ):
+                _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
+            continue
+        if len(parts) == 2 and parts[0] == "locales" and parts[1].endswith(".json"):
+            for finding in _check_locale_file(ctx, str(entry_uri), rel_posix):
+                _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
             continue
         if not rel_posix.endswith(".py"):
             continue
@@ -672,6 +1055,7 @@ def check_single_module(
             is_tier0=is_tier0,
             own_top_names=own_top_names,
             sibling_pkg_names=sibling_pkgs,
+            declared_pip_pkgs=declared_pip_pkgs,
         )
         for finding in audit_python_source(raw_text, tree, audit_ctx):
             _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
@@ -692,6 +1076,15 @@ def check_single_module(
                 policy=policy,
                 issues=issues,
             )
+    if not static_only:
+        _run_external_check_validators(
+            ctx,
+            mod_id,
+            src_root,
+            frozenset(contributes_targets),
+            policy,
+            issues,
+        )
 
     fail_count = sum(1 for item in issues if item.severity == CheckSeverity.FAIL.value)
     warn_count = sum(1 for item in issues if item.severity == CheckSeverity.WARN.value)

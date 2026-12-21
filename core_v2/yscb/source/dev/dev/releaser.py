@@ -671,7 +671,7 @@ def _evaluate_single_release_check(
     chk = check_single_module(
         ctx,
         mod_id,
-        static_only=True,
+        static_only=False,
         strict=False,
         sibling_modules=sibling_modules,
         check_config=check_config,
@@ -736,6 +736,7 @@ def _resolve_release_targets(
     all_flag: bool,
     *,
     cmd_hint: str,
+    allow_empty: bool = False,
 ) -> tuple[tuple[str, ...], frozenset[str]]:
     """解析單一模組或 --all（篩選具待消費 .changes/ 之模組並依 DAG 排序）。"""
     clean_name = raw_name.strip() if isinstance(raw_name, str) else ""
@@ -750,6 +751,8 @@ def _resolve_release_targets(
     if all_flag:
         pending = [mod_id for mod_id in discovered if _load_changes(ctx, mod_id)]
         if not pending:
+            if allow_empty:
+                return ((), sibling_set)
             raise YscbError(
                 ErrorCode.BUSINESS_FAILURE,
                 "No modules with pending changes found under module.source://<mod>/.changes/.",
@@ -1004,15 +1007,51 @@ def _release_single_module(
                 ctx.vfs.write_text_through_readonly(mf_uri, orig_manifest_text)
 
 
+def _declared_dep_ids(ctx: TaskContext, mod_id: str) -> tuple[str, ...]:
+    """讀取模組 manifest.json 之必要依賴（dependencies）模組 ID 清單。"""
+    try:
+        mf = _load_manifest_dict(ctx, mod_id)
+    except YscbError:
+        return ()
+    raw_deps = mf.get("dependencies")
+    if not isinstance(raw_deps, Mapping):
+        return ()
+    return tuple(sorted(k for k in raw_deps.keys() if isinstance(k, str) and k != mod_id))
+
+
 def release_modules(ctx: TaskContext, req: ReleaseModuleInput) -> ReleaseModuleOutput:
     """依依賴 DAG 順序發布單一或全量待發布模組至 module.release://，選配同步 yscb.py。"""
     dev_cfg = ctx.load_config(DevConfig)
     _ = validate_check_config(dev_cfg.check)
     _validate_retention_config(dev_cfg.release.retention)
-    targets, sibling_set = _resolve_release_targets(ctx, req.name, req.all, cmd_hint="release")
+    clean_name = req.name.strip() if isinstance(req.name, str) else ""
+    if not clean_name and not req.all and req.sync_launcher:
+        targets: tuple[str, ...] = ()
+        sibling_set = frozenset(discover_source_modules(ctx))
+    else:
+        targets, sibling_set = _resolve_release_targets(
+            ctx,
+            req.name,
+            req.all,
+            cmd_hint="release",
+            allow_empty=req.sync_launcher,
+        )
 
+    failed_modules: set[str] = set()
     results: list[ReleasedModuleRecord] = []
     for mod_id in targets:
+        if failed_modules:
+            failed_deps = [d for d in _declared_dep_ids(ctx, mod_id) if d in failed_modules]
+            if failed_deps:
+                failed_modules.add(mod_id)
+                results.append(
+                    ReleasedModuleRecord(
+                        module_id=mod_id,
+                        ok=False,
+                        error=f"Skipped '{mod_id}' because upstream dependency failed: {', '.join(failed_deps)}.",
+                    )
+                )
+                continue
         try:
             rec = _release_single_module(
                 ctx,
@@ -1025,11 +1064,13 @@ def release_modules(ctx: TaskContext, req: ReleaseModuleInput) -> ReleaseModuleO
             )
         except YscbError as exc:
             rec = ReleasedModuleRecord(module_id=mod_id, ok=False, error=exc.detail.message)
+        if not rec.ok:
+            failed_modules.add(mod_id)
         results.append(rec)
 
     launcher_synced = False
     launcher_uri = ""
-    if req.sync_launcher and not req.dry_run and results and all(r.ok for r in results):
+    if req.sync_launcher and not req.dry_run and all(r.ok for r in results):
         src_launcher = "yscb.host://yscb.py"
         if not ctx.vfs.exists(src_launcher) or ctx.vfs.stat(src_launcher).is_dir:
             raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Host launcher not found at {src_launcher}.")
@@ -1071,6 +1112,13 @@ def patch_release_index(ctx: TaskContext, req: IndexPatchInput) -> IndexPatchOut
         st_clean = req.status.strip().lower()
         if st_clean not in _VALID_STATUSES:
             raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Invalid status '{req.status}': must be active or pruned.")
+        if st_clean == "active":
+            zip_uri = f"{_release_dir_uri(mid.value)}/{ver_key}.zip"
+            if not ctx.vfs.exists(zip_uri) or ctx.vfs.stat(zip_uri).is_dir:
+                raise YscbError(
+                    ErrorCode.BUSINESS_FAILURE,
+                    f"Cannot re-activate '{mid.value}@{ver_key}': release archive is missing ({zip_uri}).",
+                )
         entry["status"] = st_clean
     if req.yanked is not None:
         entry["yanked"] = req.yanked

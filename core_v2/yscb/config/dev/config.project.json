@@ -1,6 +1,56 @@
 {
   "check": {
     "rule_overrides": {
+      "core": {
+        "FORBIDDEN_DAEMON_KILLER": [
+          "core/execution/runtime/worker_entry.py",
+          "core/foundation/proc.py",
+          "core/surface/cli/approval.py",
+          "core/surface/cli/caller_mode.py",
+          "core/surface/cli/entrypoint.py"
+        ],
+        "FORBIDDEN_DYNAMIC_REFLECTION": [
+          "core/execution/runtime/module_slot.py",
+          "core/foundation/codec.py"
+        ],
+        "FORBIDDEN_HOST_PATHLIB": [
+          "core/**"
+        ],
+        "FORBIDDEN_OS_ENVIRON": [
+          "core/execution/runtime/worker_entry.py",
+          "core/execution/runtime/worker_pool.py",
+          "core/foundation/proc.py",
+          "core/surface/cli/caller_mode.py",
+          "core/surface/cli/entrypoint.py"
+        ],
+        "FORBIDDEN_OS_PATH": [
+          "core/**"
+        ],
+        "FORBIDDEN_RAW_OPEN": [
+          "core/foundation/observability.py",
+          "core/packaging/installer/deployer.py",
+          "core/surface/sdk/client.py"
+        ],
+        "FORBIDDEN_SUBPROCESS": [
+          "core/foundation/proc.py",
+          "core/surface/bootstrap/contract_compiler.py",
+          "core/surface/bootstrap/system_pkg_ops.py"
+        ],
+        "FORBIDDEN_THREADING_LOCK": [
+          "core/**"
+        ],
+        "FORBIDDEN_UNMANAGED_THREAD": [
+          "core/execution/daemon/service.py",
+          "core/execution/rpc/channel.py",
+          "core/execution/runtime/contracts.py",
+          "core/execution/runtime/coordinator.py",
+          "core/execution/runtime/dispatcher.py",
+          "core/execution/runtime/step_host.py",
+          "core/execution/runtime/worker_pool.py",
+          "core/filesystem/fs/watcher.py",
+          "core/foundation/proc.py"
+        ]
+      },
       "dev": {
         "FORBIDDEN_HOST_PATHLIB": [
           "dev/testing/requirements.py",
@@ -20,6 +70,10 @@
         ],
         "FORBIDDEN_SYS_PATH_MUTATION": [
           "dev/testing/worker.py"
+        ],
+        "FORBIDDEN_UNMANAGED_THREAD": [
+          "dev/tester.py",
+          "dev/testing/requirements.py"
         ]
       }
     },

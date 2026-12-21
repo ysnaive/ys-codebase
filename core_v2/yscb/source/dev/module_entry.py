@@ -14,6 +14,7 @@ from core.surface.sdk import (
 )
 
 from yscb.dev.sdk import (
+    DEV_EXTENSION_POINTS,
     BuildModuleInput,
     BuildModuleOutput,
     ChangeAddInput,
@@ -274,6 +275,7 @@ class DevModule(Module):
     id = "dev"
     description = "YS-Codebase 2.0 developer toolchain module (scaffold, static governance, contract build, isolated test runner, and release pipeline)"
     config_type = DevConfig
+    extension_points = DEV_EXTENSION_POINTS
     groups = (ScaffoldGroup, CheckGroup, BuildGroup, TestGroup, ChangeGroup, ManifestGroup, ReleaseGroup)
     group_summaries = MappingProxyType(
         {
