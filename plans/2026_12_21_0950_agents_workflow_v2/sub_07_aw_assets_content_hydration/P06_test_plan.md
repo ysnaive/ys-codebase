@@ -25,8 +25,8 @@
 | 測試編號 | 執行狀態 | 實機測試日誌摘要 / 失敗根因 | 驗證時間 |
 | :--- | :---: | :--- | :---: |
 | **FT-01** | `Passed` | `dev check --all --strict` 5/5 PASS (0 fails, 0 warns); `aw compile` PASS (`artifacts=69, skills=21, warnings=0`) | 2026-12-21 13:48 |
-| **FT-02** | `Passed` | `test_base_assets_e2e` PASS (`0 ResourceWarning`) | 2026-12-21 13:51 |
-| **FT-03** | `Passed` | `agents-workflow-coding` 6/6 PASS (`0 ResourceWarning`) | 2026-12-21 13:51 |
+| **FT-02** | `Passed` | `agents-workflow` 26/26 PASS on Windows native NTFS (`230,454ms`, `0 ResourceWarning`) after adding per-compile content-keyed `region_cache` in `compiler.py` and `@e2e_test`/`@test_timeout(90000)` on 4 multi-call E2E tests | 2026-12-21 14:37 |
+| **FT-03** | `Passed` | `agents-workflow-coding` 6/6 PASS on Windows native NTFS (`242,188ms`, `0 ResourceWarning`) | 2026-12-21 14:26 |
 
 ---
 
@@ -36,4 +36,4 @@
 
 | 驗證編號 | 驗證操作與預期效果 | 驗證結果標記 | 開發者確認紀錄 / 備註 |
 | :--- | :--- | :---: | :--- |
-| **UX-01** | 開發者於 Windows 原生 NTFS 環境執行 `sub_06` + `sub_07` 統一總驗收（`dev check --all --strict`、`dev test agents-workflow --all-scopes`、`dev test agents-workflow-coding --all-scopes`、`aw compile` 與物化內容抽檢） | `Pending` | 待開發者於 Windows 原生環境總驗收後更新為 `[測試通過]` 並結案 |
+| **UX-01** | 開發者於 Windows 原生 NTFS 環境執行 `sub_06` + `sub_07` 統一總驗收（`dev check --all --strict`、`dev test agents-workflow --all-scopes`、`dev test agents-workflow-coding --all-scopes`、`aw compile` 與物化內容抽檢） | `[測試通過]` | 開發者於 Windows 原生實機全綠驗收通過：`dev check --all --strict` 5/5 PASS、`agents-workflow` 26/26 PASS (`230.5s`)、`agents-workflow-coding` 6/6 PASS (`242.2s`)、`aw compile` PASS (69 artifacts / 21 skills / 0 warnings)、`aw workflow list` 正常 |

@@ -10,7 +10,9 @@ from dev.testing import (
     WorkspaceTestFixture,
     assert_outcome_error,
     assert_outcome_ok,
+    e2e_test,
     requires,
+    test_timeout,
 )
 from yscb.agents_workflow.sdk import ActionNodeSpec, CompositeNodeSpec, LedgerStepSnapshot, WireSpec
 
@@ -149,6 +151,8 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
 class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
     """End-to-end sandbox tests for Plan DAG state machine, anti-tamper, handoff, override, archive, and backlog."""
 
+    @e2e_test
+    @test_timeout(90000)
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
     def test_plan_lifecycle_anti_tamper_override_handoff_and_archive(self) -> None:
         cur_ref = TaskRef(TaskId("agents-workflow.plan_current"), Empty, PlanCurrentOutput)
@@ -379,6 +383,8 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             self.assertEqual(p2.popped, "task-B")
             self.assertFalse(q_file.exists())
 
+    @e2e_test
+    @test_timeout(90000)
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
     def test_parameterless_research_revision_gate_and_status_diagnostics(self) -> None:
         new_ref = TaskRef(TaskId("agents-workflow.plan_new"), PlanNewInput, PlanMutationOutput)

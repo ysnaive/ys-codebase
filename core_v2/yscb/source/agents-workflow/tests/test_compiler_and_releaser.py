@@ -274,6 +274,8 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
                 f"Expected FAIL AW_UNKNOWN_TASK, got {v_out.findings}",
             )
 
+    @e2e_test
+    @test_timeout(90000)
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
     def test_entry_inject_self_heal_and_pruned_skill_exclusion(self) -> None:
         cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"
@@ -338,6 +340,8 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
             self.assertIn("<!-- === YSCB_AGENTS END === -->", restored)
             self.assertIn("## Hand Note\nKeep me.", restored)
 
+    @e2e_test
+    @test_timeout(90000)
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
     def test_target_project_isolation_and_target_list_orphans(self) -> None:
         self.set_module_config("agents-workflow", {"release_targets": ["antigravity"]}, local=False)

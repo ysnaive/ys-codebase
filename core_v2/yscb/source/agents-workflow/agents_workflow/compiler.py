@@ -241,6 +241,7 @@ def _run_stage_batch(
     known_standards: frozenset[str] = frozenset(),
     known_templates: frozenset[str] = frozenset(),
     diverged_outputs: Optional[dict[str, tuple[str, ...]]] = None,
+    region_cache: Optional[dict[str, tuple[SyntaxRegion, ...]]] = None,
 ) -> tuple[dict[str, str], list[MacroDiagnostic]]:
     cur_texts: dict[str, str] = {d.doc_id: d.text for d in docs}
     doc_meta: dict[str, _DocCompileInput] = {d.doc_id: d for d in docs}
@@ -248,13 +249,24 @@ def _run_stage_batch(
     dirty_ids: list[str] = [d.doc_id for d in docs]
     literal_stash: dict[str, str] = {}
     literal_seq = 0
+    cache: dict[str, tuple[SyntaxRegion, ...]] = region_cache if region_cache is not None else {}
 
     for pass_idx in range(_MAX_STAGE_PASSES):
         candidates = [did for did in dirty_ids if "@{" in cur_texts[did]]
         if not candidates:
             break
-        region_items = tuple(MarkdownRegionItem(path=did, content=cur_texts[did]) for did in candidates)
-        regions_by_id = query_markdown_regions_chunked(mctx.ctx, region_items)
+        uncached_by_text: dict[str, str] = {}
+        for did in candidates:
+            txt = cur_texts[did]
+            if txt not in cache and txt not in uncached_by_text:
+                uncached_by_text[txt] = did
+        if uncached_by_text:
+            region_items = tuple(
+                MarkdownRegionItem(path=did, content=txt) for txt, did in uncached_by_text.items()
+            )
+            fetched = query_markdown_regions_chunked(mctx.ctx, region_items)
+            for txt, did in uncached_by_text.items():
+                cache[txt] = fetched[did].regions if did in fetched else ()
 
         parsed_by_doc: dict[str, tuple[ParsedMacroInvocation, ...]] = {}
         grouped_items: dict[str, list[tuple[str, ParsedMacroInvocation, MacroCallItem]]] = {}
@@ -262,7 +274,7 @@ def _run_stage_batch(
         for did in candidates:
             text = cur_texts[did]
             raw_bytes = text.encode("utf-8")
-            regs = regions_by_id[did].regions if did in regions_by_id else ()
+            regs = cache.get(text, ())
             html_spans = extract_html_comment_byte_spans(raw_bytes, regs)
             invs, p_diags = parse_macro_invocations(text, macro_specs, stage=stage, html_comment_spans=html_spans)
             for pd in p_diags:
@@ -856,7 +868,10 @@ def _compile_all_tiers(
             )
             skill_doc_info[did] = (sid, out_u, g_tids)
 
-    skill_after_s1, d_s1 = _run_stage_batch(s1_mctx, skill_s1_docs, state.macros, stage="stage1")
+    region_cache: dict[str, tuple[SyntaxRegion, ...]] = {}
+    skill_after_s1, d_s1 = _run_stage_batch(
+        s1_mctx, skill_s1_docs, state.macros, stage="stage1", region_cache=region_cache
+    )
     diags.extend(d_s1)
 
     live_skills: frozenset[str] = frozenset(eff_names.keys())
@@ -901,6 +916,7 @@ def _compile_all_tiers(
             known_standards=known_stds,
             known_templates=known_tmpls,
             diverged_outputs=skill_divergences,
+            region_cache=region_cache,
         )
         next_live = frozenset(
             skill_doc_info[did][0]
@@ -983,6 +999,7 @@ def _compile_all_tiers(
         artifacts=artifacts,
         diags=diags,
         diverged_outputs=other_divergences,
+        region_cache=region_cache,
     )
 
     _ = (skill_divergences, other_divergences)
@@ -1044,6 +1061,7 @@ def _compile_skill_companions_and_other_tiers(
     artifacts: list[CompiledFileArtifact],
     diags: list[MacroDiagnostic],
     diverged_outputs: Optional[dict[str, tuple[str, ...]]] = None,
+    region_cache: Optional[dict[str, tuple[SyntaxRegion, ...]]] = None,
 ) -> None:
     text_docs: list[_DocCompileInput] = []
     text_meta: dict[str, tuple[Literal[1, 2, 3], Literal["entry_inject", "entry_copy", "skill_ref", "standard", "template"], SemanticUri, str, Optional[tuple[str, str, str]]]] = {}
@@ -1133,7 +1151,9 @@ def _compile_skill_companions_and_other_tiers(
             )
             text_meta[did] = (1, kind_val, ep.target, ep.marker, None)
 
-    after_s1, d1 = _run_stage_batch(final_mctx, text_docs, state.macros, stage="stage1")
+    after_s1, d1 = _run_stage_batch(
+        final_mctx, text_docs, state.macros, stage="stage1", region_cache=region_cache
+    )
     diags.extend(d1)
     s2_docs = [
         _DocCompileInput(
@@ -1154,6 +1174,7 @@ def _compile_skill_companions_and_other_tiers(
         known_standards=known_stds,
         known_templates=known_tmpls,
         diverged_outputs=diverged_outputs,
+        region_cache=region_cache,
     )
     diags.extend(d2)
 
