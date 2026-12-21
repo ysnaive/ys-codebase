@@ -38,4 +38,4 @@
 
 | 驗證編號 | 驗證操作與預期效果 | 驗證結果標記 | 開發者確認紀錄 / 備註 |
 | :--- | :--- | :---: | :--- |
-| **UX-01** | 開發者於 Windows 原生 NTFS 環境執行 `core_v2/` 五模組 `dev check --all --strict`、`dev build` + `install @build`、`dev test agents-workflow --all-scopes`、`dev test agents-workflow-coding --all-scopes`、`verify_repo_meta.py` 及實機 CLI 驗收 | `Pending` | 待開發者於 Windows 原生環境實機總驗收後更新為 `[測試通過]` 並執行 `P07` 結案 |
+| **UX-01** | 開發者於 Windows 原生 NTFS 環境執行 `core_v2/` 五模組 `dev check --all --strict`、`dev build` + `install @build`、`dev test agents-workflow --all-scopes`、`dev test agents-workflow-coding --all-scopes`、`verify_repo_meta.py` 及實機 CLI 驗收 | `[測試通過]` | 開發者於 Windows 實機驗收全綠：`agents-workflow` 19/19 PASS、`agents-workflow-coding` 6/6 PASS（修復 `dev/testing/fixtures.py` Windows `MAX_PATH` 260 溢位後重打包重測全綠）、`verify_repo_meta.py` PASS、`aw compile` / `aw workflow show code.research@demo` / `aw list skills` 全數通過 |

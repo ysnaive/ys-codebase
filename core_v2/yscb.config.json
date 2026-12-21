@@ -4,12 +4,12 @@
   "installed_modules": {
     "core": {
       "version": "2.0.0.build",
-      "installed_at": "2026-12-21T11:38:18Z",
+      "installed_at": "2026-12-21T11:54:28Z",
       "provider": "./yscb/release"
     },
     "dev": {
       "version": "2.0.0.build",
-      "installed_at": "2026-12-21T10:01:22Z",
+      "installed_at": "2026-12-21T12:07:12Z",
       "provider": "./yscb/release"
     },
     "ast": {
@@ -19,12 +19,12 @@
     },
     "agents-workflow": {
       "version": "2.0.0.build",
-      "installed_at": "2026-12-21T11:26:17Z",
+      "installed_at": "2026-12-21T11:54:28Z",
       "provider": "./yscb/release"
     },
     "agents-workflow-coding": {
       "version": "2.0.0.build",
-      "installed_at": "2026-12-21T11:46:39Z",
+      "installed_at": "2026-12-21T11:54:28Z",
       "provider": "./yscb/release"
     }
   }

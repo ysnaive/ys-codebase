@@ -14,7 +14,6 @@ import importlib
 import itertools
 import json
 from pathlib import Path
-import re
 import shutil
 import sys
 import tempfile
@@ -61,12 +60,11 @@ from .sandbox import (
 )
 
 _T = TypeVar("_T")
-_SAFE_DIR_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
-def _sanitize_case_dir_name(raw_name: str) -> str:
-    cleaned = _SAFE_DIR_RE.sub("_", raw_name).strip("_")
-    return (cleaned or "case")[:64]
+def _case_dir_tag(cls_name: str, method_name: str) -> str:
+    """以精簡 8 碼 CRC32 雜湊生成沙盒暫存目錄標籤，避免 Windows MAX_PATH (260) 溢位。"""
+    return f"{zlib.crc32(f'{cls_name}_{method_name}'.encode('utf-8')) & 0xFFFFFFFF:08x}"
 
 
 def _make_parametrized_wrapper(
@@ -169,7 +167,7 @@ class LogicalTestFixture(unittest.TestCase):
             self.fail(reason)
         if status == "SKIP":
             self.skipTest(reason)
-        case_tag = f"{zlib.crc32(f'{type(self).__name__}_{self._testMethodName}'.encode('utf-8')) & 0xFFFFFFFF:08x}"
+        case_tag = _case_dir_tag(type(self).__name__, self._testMethodName)
         self.temp_dir = Path(tempfile.mkdtemp(prefix=f"t_{case_tag}_", dir=str(self._worker_ctx.temp_root)))
         self._ephemeral_dirs.append(self.temp_dir)
 
@@ -266,8 +264,8 @@ class WorkspaceTestFixture(LogicalTestFixture):
         if TestRequirement.ISOLATED_SANDBOX in self._resolved_meta.requirements:
             if self._worker_ctx.template_dir is None or not self._worker_ctx.template_dir.is_dir():
                 raise SandboxSecurityError("ISOLATED_SANDBOX requires a valid template sandbox directory.")
-            case_slug = _sanitize_case_dir_name(f"{type(self).__name__}_{self._testMethodName}")
-            iso_root = Path(tempfile.mkdtemp(prefix=f"iso_{case_slug}_", dir=str(self._worker_ctx.temp_root)))
+            case_tag = _case_dir_tag(type(self).__name__, self._testMethodName)
+            iso_root = Path(tempfile.mkdtemp(prefix=f"i_{case_tag}_", dir=str(self._worker_ctx.temp_root)))
             self.sandbox = clone_sandbox_dir(self._worker_ctx.template_dir, iso_root)
             self._ephemeral_dirs.append(iso_root)
         else:
@@ -421,8 +419,8 @@ class CleanRoomTestFixture(LogicalTestFixture):
         """建立全新空白目錄並注入唯讀啟動器與建置封包索引。"""
         super().setUp()
         self._worker_ctx.clean_room_root.mkdir(parents=True, exist_ok=True)
-        case_slug = _sanitize_case_dir_name(f"{type(self).__name__}_{self._testMethodName}")
-        cr_dir = Path(tempfile.mkdtemp(prefix=f"cr_{case_slug}_", dir=str(self._worker_ctx.clean_room_root)))
+        case_tag = _case_dir_tag(type(self).__name__, self._testMethodName)
+        cr_dir = Path(tempfile.mkdtemp(prefix=f"c_{case_tag}_", dir=str(self._worker_ctx.clean_room_root)))
         self._ephemeral_dirs.append(cr_dir)
         self.clean_room = CleanRoomEnv(
             root_dir=cr_dir,
