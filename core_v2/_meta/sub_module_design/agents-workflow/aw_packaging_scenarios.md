@@ -1,6 +1,6 @@
 # `agents-workflow` (`aw 2.0`) — 文件打包、巨集編譯與多宿主投影下游情境模擬規格書 (`P01`～`P08`)
 
-> **配套基礎架構規格**：`aw_packaging_mechanism.md`（v2.3 定案版：單一 `@{fn}(...)` 與 `*.begin / *.<clause> / *.end` 原語 + 零特例 `MacroSpec` 自貢獻 + 強制 `<module>:<dotted.key>` 組態條件與空檔自動移除 + 四要素跨模組掛載 + `Core 2.0` `ScopedVfs` 方案 1 原生 `standard://` 與 `template://` 唯讀單例）
+> **配套基礎架構規格**：`aw_packaging_mechanism.md`（v2.4 定案版：單一 `@{fn}(...)` 與 `*.begin / *.<clause> / *.end` 原語 + 零特例 `MacroSpec` 自貢獻 + 強制 `<module>:<dotted.key>` 組態條件與空檔自動移除 + 四要素跨模組掛載 + `Core 2.0` `ScopedVfs` 方案 1 原生 `standard://` 與 `template://` 唯讀單例）
 > **實證基準**：100% 對齊 `YS-Codebase` v1 全倉跨模組資產組裝模式，以及 2026 主流開源 Agent Skills 生態典範（`agentskills.io` 四要素規範、`obra/superpowers`、`mattpocock/skills`、`anthropics/skills` 黑箱腳本與多宿主專屬 Frontmatter）
 > **呈現慣例**：每個情境依序展示 **① Layer 1 原始碼與組態／註冊輸入**、**② 調用 CLI 指令與終端回饋**、**③ 物化後之真實磁碟拓撲與編譯展開產物對比**
 
@@ -10,9 +10,9 @@
 | :--- | :--- | :--- |
 | **`P01`：同 VS Code 左開 Gemini + 右開 Claude 雙開協作與軟剝離** | 開發者社群最主流雙開組合（左端架構調研、右端實作除錯）+ 本機 `config.local.json` | `target add claude` 本機啟用免污 Git、`AGENTS.md`（`view_file`）與 `CLAUDE.md`（`Read`）方言分流、`config://` 插槽雙檔零漂移同步、共用 `standard://` 根相對路徑單例、`target remove` 軟剝離保留手寫文字 |
 | **`P02`：共用 `AGENTS.md` 多宿主並聯（`/`、`@`、`$`）、表格防破表與寬鬆聯集** | v1 `AGENTS_SKILL_ROUTING` 多模組表格插槽 + Antigravity / OpenCode / Codex CLI 混用 | 共用入口檔行內巨集去重並聯（`/auto \| @auto \| $auto`）、`table_row` 區段自動轉義 `\|` 防 GFM 破表、`if(target=...)` 共用檔寬鬆聯集、`link_destination` 維持首位合法路徑 |
-| **`P03`：四要素技能跨模組掛載、雙軌路徑與 VFS `template://` 唯讀直通** | v1 `development-sop` 拆離 `agents-workflow-coding` + `anthropics/skills` 確定性腳本不進 Context 模式 | `SkillSpec.{references,scripts,assets}` 跨模組 `MERGE` 與專案單檔覆寫、同技能 `./references/...` 相對路徑＋孤兒檢查 vs. 外部 `base="project://"`、`scripts/*` 原樣拷貝保住 `@dataclass`、跨模組 `ctx.vfs.read_text("template://...")` 唯讀直通 |
+| **`P03`：四要素技能跨模組掛載、雙軌路徑與 VFS `template://` 唯讀直通** | `workflow-sop` 基座解耦 `agents-workflow-coding` + `anthropics/skills` 確定性腳本不進 Context 模式 | `SkillSpec.{references,scripts,assets}` 跨模組 `MERGE` 與專案單檔覆寫、同技能 `./references/...` 相對路徑＋孤兒檢查 vs. 外部 `base="project://"`、`scripts/*` 原樣拷貝保住 `@dataclass`、跨模組 `ctx.vfs.read_text("template://...")` 唯讀直通 |
 | **`P04`：熱門社群技能移植 — 宿主專屬 Frontmatter 與選配技能短路** | `obra/superpowers` / `mattpocock/skills` 多宿主移植：Claude `context: fork`、OpenCode `disable-model-invocation` | 單一 `SKILL.md` 頂部寫合法純 YAML `name:`，以獨佔整行 `@{if.begin}(target=...)` 於各宿主目錄產出專屬 Frontmatter 且零空行殘留；`@{if.begin}(has_skill=...)` 由外而內短路未安裝選配技能 |
-| **`P05`：同團隊高低配額／轉換期 `agents-workflow-coding:subagents` 與空檔自動移除** | v1 18 份子代理嵌入資產 + 團隊 Max/Pro 配額差異與轉換期本機覆寫 | 子代理組態歸位領域包 `agents-workflow-coding:subagents`（強制完整前綴）、`yscb config set ... --local` 免污 Git、`blind-subagent/SKILL.md` 編譯後為空自動移除整個技能目錄並連動 `has_skill` 短路 |
+| **`P05`：同團隊高低配額／轉換期 `agents-workflow-coding:subagents` 與空檔自動移除** | 研發 SOP 子代理啟用控制與基座通用 `/blind-subagent` 正交分層 + 轉換期本機覆寫 | `agents-workflow-coding:subagents` 專管研發 SOP 子代理啟用（基座 `/blind-subagent` 常駐不卸除）、`yscb config set ... --local` 免污 Git、條件包覆之子代理委派專冊／選配技能編譯為空時自動移除 |
 | **`P06`：跨 7 模組靜態匯聚手冊與 `MacroSpec` 取代舊版 `computed` 插槽** | v1 `how-to-yscb` 七模組匯聚 + `knowledge-db` 動態空間表（淘汰 `code.func://` 假插槽） | Stage 1 純靜態 `inserts`（`EXTEND` 按模組拓撲序串接）與 Stage 2 自訂無參巨集 `@{kdb.spaces_table}()`（綁定批次 `@task`）正交分工閉包 |
 | **`P07`：下游專案命名空間隔離（`skill_prefix` / `postfix` 五步正規化與改名清理）** | 下游專案避免撞名開發者個人全域技能庫（如全域 `/research`、`/todo`、`/grill-me`） | 五步正規化（補 `-`、`yscb-cli-guide` 防疊字冪等、`apply_affix: false` 豁免）、純 YAML `name: research` 自動改寫為 `name: yscb-research`、二對一碰撞守門、`release_manifest.json` 舊目錄自動清除 |
 | **`P08`：單次載入片段內聯與元手冊語法教學保護（`include` + `ignore` + 巢狀 `literal`）** | v1 `BlindSubagentStandards`、`YscbSkillDesignToolStandards` + 單檔零跳轉護欄技能 | `@{include}` 一行取代舊版專用插槽達成單檔完整載入、獨佔整行 `@{ignore}` 無痕吞行抹除備註、單層與雙層巢狀 `@{literal}` 精準輸出未展開巨集教學原碼 |
@@ -44,7 +44,7 @@ yscb aw target add claude
 # stdout ->
 # [Local Config] release_targets = ["antigravity", "claude"] (overrides project: ["antigravity"])
 # [Release] Tier 1: updated AGENTS.md, created CLAUDE.md (mode=inject, marker=YSCB_AGENTS)
-# [Release] Tier 2: materialized 17 skills -> .agents/skills/, 17 skills -> .claude/skills/
+# [Release] Tier 2: materialized 18 skills -> .agents/skills/, 18 skills -> .claude/skills/ (synced per-skill-dir gitignore)
 # [Release] Tier 3: singleton up-to-date at standard:// & template:// (locked 0o444)
 ```
 
@@ -124,11 +124,11 @@ yscb aw target set antigravity opencode codex
 | **代碼檢索與呼叫圖譜影響面評估** | `/knowledge-db-search \| @knowledge-db-search \| $knowledge-db-search` |
 ```
 
-- **關鍵防呆驗證**：① 行內 `locale` 自動保序去重為 `view_file | read`；② `if(target="opencode")` 因 `"opencode" in ("antigravity", "opencode", "codex")` 依**寬鬆聯集**完整保留段落，絕不誤拼前導 ` | `；③ GFM `table_row` 區段自動輸出 ` \| ` 確保兩欄表格結構毫髮無傷。
+- **關鍵防呆驗證**：① 行內 `locale` 自動保序去重為 `view_file | read`；② `if(target="opencode")` 因 `"opencode" in ("antigravity", "opencode", "codex")` 依**寬鬆聯集**完整保留段落，絕不誤拼前導 ` | `；③ GFM `table_row` 區段自動輸出 ` \| ` 確保兩欄表格結構毫髮無傷；④ `antigravity` 與 `codex` 共用 `project://.agents/skills/` 時，依統一 `(output_uri -> active_targets)` 分組規則套用相同並聯策略，零相互覆蓋碰撞。
 
 ## 3. 情境 `P03`：四要素技能跨模組掛載、雙軌路徑與 VFS `template://` 唯讀直通
 
-**模擬背景**：`aw` 僅定義基礎 `development-sop` 技能；安裝 `agents-workflow-coding` 後，無侵入向 `development-sop` 掛載 `references/phase_06_test.md`（走巨集編譯）、`scripts/verify_req_traceability.py`（含 Python `@dataclass` 裝飾器，走原樣拷貝）與 `assets/trace_report.schema.json`，同時注入 `./references/phase_06_test.md` 單層相對路由指針，並在 Python 門禁／鷹架 `@task` 直接以 `ctx.vfs.read_text("template://...")` 唯讀讀取編譯後模板。
+**模擬背景**：`aw` 基座僅定義零領域偏見之 `workflow-sop` 技能（含通用 `references/discuss.md`）；安裝 `agents-workflow-coding` 後，無侵入向 `workflow-sop` 掛載 `references/code_p06_test.md`（走巨集編譯）、`scripts/verify_req_traceability.py`（含 Python `@dataclass` 裝飾器，走原樣拷貝）與 `assets/trace_report.schema.json`，同時於 `WORKFLOW_PLAN_TYPES` 插槽注入 `./references/code_p06_test.md` 單層相對路由指針，並在 Python 門禁 `@task` 直接以 `ctx.vfs.read_text("template://...")` 唯讀讀取編譯後模板。
 
 ### ① Layer 1 跨模組註冊與附屬檔案輸入
 
@@ -136,9 +136,9 @@ yscb aw target set antigravity opencode codex
    ```json
    {
      "skills": {
-       "development-sop": {
+       "workflow-sop": {
          "references": {
-           "phase_06_test.md": "module://agents-workflow-coding/assets/refs/phase_06_test.md"
+           "code_p06_test.md": "module://agents-workflow-coding/assets/refs/code_p06_test.md"
          },
          "scripts": {
            "verify_req_traceability.py": "module://agents-workflow-coding/assets/scripts/verify_req_traceability.py"
@@ -150,31 +150,31 @@ yscb aw target set antigravity opencode codex
      },
      "inserts": [
        {
-         "token": "WORKFLOW_SOP_STANDARDS",
+         "token": "WORKFLOW_PLAN_TYPES",
          "mode": "below",
-         "uri": "module://agents-workflow-coding/assets/snippets/coding_sop_routes.md"
+         "uri": "module://agents-workflow-coding/assets/snippets/coding_plan_types.md"
        }
      ]
    }
    ```
-2. **雙軌路徑寫法對照（`coding_sop_routes.md` 同技能單層相對路徑 vs. `phase_06_test.md` 外部根相對路徑）**：
+2. **雙軌路徑寫法對照（`coding_plan_types.md` 同技能單層相對路徑 vs. `code_p06_test.md` 外部根相對路徑）**：
    ```markdown
-   - **進入測試與 UX 驗收階段**：請按需載入 [Phase 06 測試與驗收手冊](./references/phase_06_test.md)。
+   | **`code.full`** | 複合研發流 | 涉及公開 API 新增／修改、跨模新依賴或多類別結構設計（測試守門詳見 [P06 測試與驗收契約](./references/code_p06_test.md)） | `agents-workflow-coding` |
    ```
    ```markdown
-   # Phase 06 測試與驗收手冊
+   # Phase 06 測試與驗收契約
    1. 讀取權威模板 `@{path}("template://P06_test_plan.tmpl.md")` 並遵循 `@{skill}("testing-sop")`。
-   2. 直接執行隨包腳本 `python @{path}("skill://development-sop/scripts/verify_req_traceability.py")`（勿將腳本源碼讀入 Context）。
+   2. 直接執行隨包腳本 `python @{path}("skill://workflow-sop/scripts/verify_req_traceability.py")`（勿將腳本源碼讀入 Context）。
    ```
 
 ### ② 物化後之四要素目錄與跨模組 VFS 唯讀直通驗證
 
 ```text
-.claude/skills/development-sop/
-├── SKILL.md                              # 含 [Phase 06 測試與驗收手冊](./references/phase_06_test.md) 路由（0 孤兒警告）
+.claude/skills/workflow-sop/
+├── SKILL.md                              # 含 [P06 測試與驗收契約](./references/code_p06_test.md) 路由（0 孤兒警告）
 ├── references/
-│   ├── umbrella_plan.md                  # 來自 aw 本身，經雙階段巨集編譯
-│   └── phase_06_test.md                  # 來自 agents-workflow-coding 掛載（下游 config:// 可同名單檔覆寫）
+│   ├── discuss.md                        # 來自 aw 基座本身，經雙階段巨集編譯
+│   └── code_p06_test.md                  # 來自 agents-workflow-coding 掛載（下游 config:// 可同名單檔覆寫）
 ├── scripts/
 │   └── verify_req_traceability.py        # 原始位元組 1:1 拷貝（@dataclass 零誤觸，保留 0o555 執行權限）
 └── assets/
@@ -182,8 +182,8 @@ yscb aw target set antigravity opencode codex
 ```
 
 - **Agent 與 Python `@task` 雙端直通**：
-  - `phase_06_test.md` 內的外部模板路徑展開為 `` `ys_codebase/storage.local/agents-workflow/published/templates/P06_test_plan.tmpl.md` ``，Agent 丟給 `Read` 工具零 `../` 層級心算錯誤。
-  - `agents-workflow-coding` 的 Python 鷹架 `@task` 直接呼叫 `ctx.vfs.read_text("template://P06_test_plan.tmpl.md")` 即可透過 `Core 2.0` `ScopedVfs` 方案 1 唯讀取得已編譯模板（若嘗試 `write_text` 則遭 `ScopedVfs` `ACCESS_DENIED` 與 `0o444` 雙重攔截）。
+  - `code_p06_test.md` 內的外部模板路徑展開為 `` `ys_codebase/storage.local/agents-workflow/published/templates/P06_test_plan.tmpl.md` ``，Agent 丟給 `Read` 工具零 `../` 層級心算錯誤。
+  - `agents-workflow-coding` 的 Python 門禁 `@task` 直接呼叫 `ctx.vfs.read_text("template://P06_test_plan.tmpl.md")` 即可透過 `Core 2.0` `ScopedVfs` 方案 1 唯讀取得已編譯模板（若嘗試 `write_text` 則遭 `ScopedVfs` `ACCESS_DENIED` 與 `0o444` 雙重攔截）。
 
 ## 4. 情境 `P04`：熱門社群技能移植 — 宿主專屬 YAML Frontmatter 與選配技能短路
 
@@ -251,35 +251,31 @@ disable-model-invocation: true
    3. 產出高風險盲點清單並停步等待架構師回應。
    ```
 
-## 5. 情境 `P05`：同團隊高低配額／轉換期 `agents-workflow-coding:subagents` 與空檔自動移除
+## 5. 情境 `P05`：同團隊高低配額／轉換期 `agents-workflow-coding:subagents` 正交分層與空檔自動移除
 
-**模擬背景**：研發團隊處於導入轉換期，`agents-workflow-coding` 模組之團隊組態 `config/agents-workflow-coding/config.project.json` 設定 `"subagents": "manual"`。同一個 Git Repo 內有三位不同配額成員：
-- **預設成員（Pro 中等額度）**：沿用團隊 `manual`（日常 `/auto` 不偷開子代理，保留手動呼叫 `/blind-subagent`）。
-- **成員 Max（高額度架構師）**：本機覆寫 `agents-workflow-coding:subagents = auto`。
-- **成員 Lite（額度見底實習生）**：本機覆寫 `agents-workflow-coding:subagents = off`（僅靠 Markdown `@{if.begin}` 與「物化後為空自動移除」規則，零 JSON `when` 語法即完成整顆 `blind-subagent` 目錄自動卸除！）。
+**模擬背景**：基座 `agents-workflow` 無條件常駐提供通用手動工具技能 `/blind-subagent`；研發團隊處於導入轉換期，`agents-workflow-coding` 模組之團隊組態 `config/agents-workflow-coding/config.project.json` 設定 `"subagents": "manual"` 控制研發 SOP 內的子代理派發行為。同一個 Git Repo 內有三位不同配額成員：
+- **預設成員（Pro 中等額度）**：沿用團隊 `manual`（日常研發 SOP 預設主視窗自檢，提示高風險點可手動呼叫 `/blind-subagent`）。
+- **成員 Max（高額度架構師）**：本機覆寫 `agents-workflow-coding:subagents = auto`（SOP 自動要求跨模組盲審與實作委派）。
+- **成員 Lite（額度見底實習生）**：本機覆寫 `agents-workflow-coding:subagents = off`（研發 SOP 100% 編譯為單視窗自檢，且專供子代理平行調度的附屬專冊 `code-optimizer/references/exploration-and-delegation.md` 因全文編譯為空自動移除落盤，同時基座通用 `/blind-subagent` 仍保持常駐不誤刪！）。
 
-### ① Layer 1 `blind-subagent/SKILL.md` 與 `auto/SKILL.md` 條件寫法（強制完整 `<module>:<key>` 前綴）
+### ① Layer 1 條件參考檔與 `AUTO_DOMAIN_RULES` 注入片段寫法（強制完整 `<module>:<key>` 前綴）
 
-1. **`blind-subagent/SKILL.md`（全文以 `if` 包覆，`subagents == "off"` 時編譯結果為空字串）**：
+1. **`code-optimizer/references/exploration-and-delegation.md`（全文以 `if` 包覆，`subagents == "off"` 時編譯結果為空字串自動剔除）**：
    ```markdown
    @{if.begin}(config="agents-workflow-coding:subagents", value="off", expect=false)
-   ---
-   name: blind-subagent
-   description: 透過盲眼子代理執行無預設假設探索、冷眼靜態審查與反向查驗。僅於顯式呼叫時觸發。
-   ---
-   # 盲眼子代理調度手冊 (`@{skill}("blind-subagent")`)
+   # 多模組盲眼子代理平行探索與委派專冊
 
-   請嚴格遵循 `@{path}("standard://BlindSubagentStandards.md")` 執行去錨定提示詞轉譯與唯讀派發。
+   請嚴格遵循 `@{path}("standard://BlindSubagentStandards.md")` 按模組分批（每輪上限 3~4 個）派發唯讀探索子代理。
    @{if.end}()
    ```
-2. **`auto/SKILL.md` 內之 `Pre-UX` 審查步驟**：
+2. **注入 `auto/SKILL.md` `AUTO_DOMAIN_RULES` 插槽之 `Pre-UX` 審查步驟**：
    ```markdown
    @{if.begin}(config="agents-workflow-coding:subagents", value="auto")
-   - **Pre-UX 審查**：遵循 `@{path}("standard://BlindSubagentStandards.md")` 派發唯讀 Reviewer Subagent 執行冷眼盲審。
+   - **Pre-UX 審查**：全新功能或跨模組正交變更時，遵循 `@{path}("standard://BlindSubagentStandards.md")` 派發唯讀 Reviewer Subagent 執行冷眼盲審。
    @{if.elif}(config="agents-workflow-coding:subagents", value="manual")
-   - **Pre-UX 審查**：於當前主視窗依 `@{path}("standard://CodeQualityStandards.md")` 執行單機靜態自檢；若單點高危邏輯存疑，可由開發者顯式輸入 `@{skill}("blind-subagent")` 啟動反方查驗。
+   - **Pre-UX 審查**：於當前主視窗依 `@{path}("standard://CodeQualityStandards.md")` 執行單機靜態自檢；高危邏輯存疑時可由開發者顯式輸入 `@{skill}("blind-subagent")` 啟動反方查驗。
    @{if.else}()
-   - **Pre-UX 審查**：於當前主視窗依 `@{path}("standard://CodeQualityStandards.md")` 逐項執行單機靜態契約自檢（全面停用子代理）。
+   - **Pre-UX 審查**：於當前主視窗依 `@{path}("standard://CodeQualityStandards.md")` 逐項執行單機靜態契約自檢（SOP 停用自動子代理委派）。
    @{if.end}()
    ```
 
@@ -289,14 +285,15 @@ disable-model-invocation: true
 yscb config set agents-workflow-coding subagents off --local
 # stdout ->
 # Updated agents-workflow-coding.subagents.
-# [Auto-Release] Pruned empty-compiled skill: blind-subagent (removed .claude/skills/blind-subagent/)
-# [Auto-Release] Recompiled .claude/skills/auto/SKILL.md (git status: clean)
+# [Auto-Release] Pruned empty-compiled file: .claude/skills/code-optimizer/references/exploration-and-delegation.md
+# [Auto-Release] Recompiled .claude/skills/{auto,code-optimizer,test-optimizer,workflow-sop}/ (per-skill-dir gitignore unchanged; git status: clean)
 ```
 
 | 檢驗項目 | 成員 Max（本機 `auto`） | 預設成員（團隊 `manual`） | 成員 Lite（本機 `off`） |
 | :--- | :--- | :--- | :--- |
-| **`.claude/skills/blind-subagent/`** | 正常物化 | 正常物化 | **編譯結果為空自動移除目錄**（System Prompt 零預載） |
-| **`auto/SKILL.md` Pre-UX 步驟** | 編譯為**自動派發唯讀 Reviewer Subagent** | 編譯為**主視窗單機靜態自檢** + 保留手動 `/blind-subagent` 提示 | 命中 `@{if.else}()` 分支（`elif` 內之 `@{skill}("blind-subagent")` 自動短路跳過不報錯），編譯為**純主視窗單機靜態自檢** |
+| **基座 `.claude/skills/blind-subagent/`** | 常駐物化（通用工具） | 常駐物化（通用工具） | **常駐物化**（手動召喚工具不受 Coding SOP 開關影響） |
+| **`code-optimizer/references/exploration-and-delegation.md`** | 正常物化 | 正常物化 | **編譯結果為空自動移除檔案**（且 `code-optimizer/SKILL.md` 內對應引用同步短路無死連） |
+| **`auto/SKILL.md` Pre-UX 步驟** | 編譯為**自動派發唯讀 Reviewer Subagent** | 編譯為**主視窗單機靜態自檢** + 保留手動 `/blind-subagent` 提示 | 命中 `@{if.else}()` 分支，編譯為**純主視窗單機靜態自檢** |
 | **共享 Git `plans/` 帳本相容性** | `changelog.md` 100% 相同 | `changelog.md` 100% 相同 | `changelog.md` 100% 相同（三人可隨時互相 `git pull` 接手同一計畫） |
 
 ## 6. 情境 `P06`：跨 7 模組靜態匯聚手冊與 `MacroSpec` 取代舊版 `computed` 插槽

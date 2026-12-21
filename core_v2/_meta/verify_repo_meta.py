@@ -1225,6 +1225,7 @@ def _build_spec_eval_ns(kernel_mods: Sequence[object]) -> dict[str, object]:
 
 
 _DRAFT_SPECS: Final[frozenset[str]] = frozenset({
+    "agents-workflow/aw_coding.md",
     "agents-workflow/aw_module_partition.md",
     "agents-workflow/aw_packaging_mechanism.md",
     "agents-workflow/aw_packaging_scenarios.md",
