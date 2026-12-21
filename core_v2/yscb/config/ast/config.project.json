@@ -1,0 +1,9 @@
+{
+  "default_spaces": [
+    "/source"
+  ],
+  "auto_sync_max_dirty_files": 5,
+  "max_batch_size": 256,
+  "max_traverse_depth": 16,
+  "max_traverse_nodes": 2000
+}

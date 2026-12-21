@@ -14,8 +14,4 @@
 __pycache__/
 *.pyc
 *.bak
-# [project]
-yscb/release/**/*.zip
-yscb/release/yscb.py
-yscb/release/yscb.py.sha256
 # === YSCB MANAGED GITIGNORE END ===
