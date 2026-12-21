@@ -392,6 +392,7 @@ def _verify_wave12_value_objects_and_env() -> None:
             "YSCB_CI_APPROVE_GATED",
             "YSCB_PROFILE_MEM",
             "YSCB_TEST_SANDBOX",
+            "YSCB_AGENT_MODEL",
         }
     )
     check(PUBLIC_ENV_ALLOWLIST == expected_allowlist, f"PUBLIC_ENV_ALLOWLIST mismatch: {PUBLIC_ENV_ALLOWLIST}")
@@ -1419,15 +1420,33 @@ def _verify_filesystem_fs(tmp_root: Path) -> None:
         check(normal_file in seen_paths, f"Normal file missing in watcher batches: {seen_paths}")
         check(normal_file in watcher.tracked_paths, "Normal file missing from tracked_paths")
 
+        expected_default_ignored = frozenset(
+            {
+                ".git",
+                "node_modules",
+                ".venv",
+                ".cache",
+                "build",
+                "dist",
+                "target",
+                ".yscb",
+                ".modules",
+                ".storage.local",
+                ".config.local",
+                ".snapshots",
+                ".mirror",
+                ".pytest_cache",
+                "__pycache__",
+            }
+        )
         check(
-            DEFAULT_WATCHER_IGNORED_DIRS
-            == frozenset({".git", "node_modules", ".venv", ".cache", "build", "dist", "target"}),
+            DEFAULT_WATCHER_IGNORED_DIRS == expected_default_ignored,
             f"Unexpected DEFAULT_WATCHER_IGNORED_DIRS: {DEFAULT_WATCHER_IGNORED_DIRS}",
         )
         batches.clear()
         batch_evt.clear()
         pruned_targets: list[HostPath] = []
-        for pruned_name in (".git", "node_modules", ".venv", ".cache", "build", "dist", "target"):
+        for pruned_name in sorted(expected_default_ignored):
             pruned_dir = watch_dir.path / pruned_name / "nested"
             pruned_dir.mkdir(parents=True, exist_ok=True)
             pruned_file = HostPath(pruned_dir / "ignored_artifact.txt")
@@ -2731,3 +2750,97 @@ class TestFoundationFs(LogicalTestFixture):
 
     def test_foundation_dag_primitive(self) -> None:
         _verify_foundation_dag_primitive()
+
+    def test_task04_proc_memory_agent_model_and_vfs_executable(self) -> None:
+        _verify_task04_proc_memory_agent_model_and_vfs_executable(self.temp_dir)
+
+
+def _verify_task04_proc_memory_agent_model_and_vfs_executable(base_root: Path) -> None:
+    from core.execution.runtime.contracts import _ALLOWED_ENV_EXACT, sanitize_caller_env
+    from core.filesystem.fs import DEFAULT_WATCHER_IGNORED_DIRS, atomic_write_bytes
+    from core.filesystem.vfs import ReadonlyPolicy, UriMountTable, VfsHub, build_standard_mount_rules
+    from core.foundation import (
+        HostMemorySnapshot,
+        PUBLIC_ENV_ALLOWLIST,
+        read_host_memory_info,
+        read_pid_rss_kb,
+        read_public_env_value,
+    )
+
+    # 1. Host memory & PID RSS primitives
+    my_rss = read_pid_rss_kb(os.getpid())
+    if sys.platform.startswith("linux") or IS_WINDOWS or sys.platform == "darwin":
+        check(my_rss > 0, f"Expected positive RSS for current PID, got {my_rss}")
+    for bad_pid in (0, -1, True, "123", 999_999_999):
+        check(read_pid_rss_kb(bad_pid) == 0, f"Invalid/missing PID {bad_pid!r} must fail-open to 0")  # type: ignore[arg-type]
+
+    host_mem = read_host_memory_info()
+    if sys.platform.startswith("linux") or IS_WINDOWS:
+        check(
+            isinstance(host_mem, HostMemorySnapshot)
+            and host_mem.total_kb > 0
+            and 0 <= host_mem.available_kb <= host_mem.total_kb
+            and 0.0 <= host_mem.available_ratio <= 1.0,
+            f"Unexpected HostMemorySnapshot: {host_mem!r}",
+        )
+
+    # 2. YSCB_AGENT_MODEL allowlist & watcher ignored dirs
+    check("YSCB_AGENT_MODEL" in PUBLIC_ENV_ALLOWLIST, "YSCB_AGENT_MODEL missing from PUBLIC_ENV_ALLOWLIST")
+    check("YSCB_AGENT_MODEL" in _ALLOWED_ENV_EXACT, "YSCB_AGENT_MODEL missing from _ALLOWED_ENV_EXACT")
+    san = sanitize_caller_env({"YSCB_AGENT_MODEL": "gemini-2.5-pro"})
+    check(san.get("YSCB_AGENT_MODEL") == "gemini-2.5-pro", f"YSCB_AGENT_MODEL stripped: {san}")
+    with unittest.mock.patch.dict(os.environ, {"YSCB_AGENT_MODEL": "claude-4"}, clear=False):
+        check(read_public_env_value("YSCB_AGENT_MODEL") == "claude-4")
+    expected_ignored = {
+        ".yscb",
+        ".modules",
+        ".storage.local",
+        ".config.local",
+        ".snapshots",
+        ".mirror",
+        ".pytest_cache",
+        "__pycache__",
+    }
+    check(
+        expected_ignored <= DEFAULT_WATCHER_IGNORED_DIRS,
+        f"Missing expected DEFAULT_WATCHER_IGNORED_DIRS entries: {expected_ignored - DEFAULT_WATCHER_IGNORED_DIRS}",
+    )
+
+    # 3. atomic_write_bytes & ScopedVfs/KernelVfs executable flag
+    ws = base_root / "vfs_exec_flag"
+    host_p = ws / "repo"
+    yscb_p = host_p / ".yscb"
+    host_p.mkdir(parents=True, exist_ok=True)
+    yscb_p.mkdir(parents=True, exist_ok=True)
+    ro_target_p = host_p / "locked_run.sh"
+    ro_policy = ReadonlyPolicy(
+        matcher=lambda hp: hp.path.name == "locked_run.sh",
+        owner_matcher=lambda hp, owner: owner == "mod_exec" and hp.path.name == "locked_run.sh",
+    )
+    rules = build_standard_mount_rules(HostPath(host_p), HostPath(yscb_p), project_root=HostPath(host_p))
+    hub = VfsHub(UriMountTable(rules), readonly_policy=ro_policy)
+    mod_vfs = hub.for_module(ModuleId("mod_exec"))
+    kern_vfs = hub.for_kernel()
+
+    raw_script = HostPath(host_p / "raw_exec.sh")
+    atomic_write_bytes(raw_script, b"#!/bin/sh\necho hi\n", executable=True)
+    mod_vfs.write_text("project://scoped_run.sh", "#!/bin/sh\necho scoped\n", executable=True)
+    mod_vfs.write_text_through_readonly("project://locked_run.sh", "#!/bin/sh\necho locked\n", executable=True)
+    kern_vfs.write_bytes_through_readonly("project://locked_run.sh", b"#!/bin/sh\necho kern\n", executable=True)
+
+    if not IS_WINDOWS:
+        check((os.lstat(str(raw_script)).st_mode & 0o777) == 0o755, "atomic_write_bytes(executable=True) must yield 0o755")
+        scoped_p = host_p / "scoped_run.sh"
+        check((os.lstat(scoped_p).st_mode & 0o777) == 0o755, "ScopedVfs.write_text(executable=True) must yield 0o755")
+        # executable=None preserves existing +x
+        mod_vfs.write_bytes("project://scoped_run.sh", b"#!/bin/sh\necho kept\n")
+        check((os.lstat(scoped_p).st_mode & 0o777) == 0o755, "executable=None must preserve existing +x")
+        # executable=False clears +x
+        mod_vfs.write_bytes("project://scoped_run.sh", b"#!/bin/sh\necho noexec\n", executable=False)
+        check((os.lstat(scoped_p).st_mode & 0o111) == 0, "executable=False must clear execute bits")
+        # write_text_through_readonly with executable=True under readonly lock yields 0o555
+        check(
+            (os.lstat(ro_target_p).st_mode & 0o777) == 0o555,
+            f"write_bytes/text_through_readonly(executable=True) under readonly lock must yield 0o555, got {oct(os.lstat(ro_target_p).st_mode & 0o777)}",
+        )
+    assert_raises_val_error(lambda: mod_vfs.write_bytes("project://bad.sh", b"x", executable=1))  # type: ignore[arg-type]

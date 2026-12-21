@@ -34,12 +34,14 @@ from core.filesystem.vfs.mount import (
     vfs_list_physical_mount_roots,
 )
 from core.filesystem.vfs.provider import (
+    PhysicalDirectoryProvider,
     vfs_kernel_delete,
     vfs_kernel_mkdir,
     vfs_kernel_move,
     vfs_kernel_write_bytes_atomic,
     vfs_prepare_move_collision,
     vfs_replace_entry_with_retry,
+    vfs_scoped_write_physical_bytes_atomic,
 )
 from core.filesystem.vfs.readonly import ReadonlyPolicy, vfs_relocate_readonly_entry
 from core.foundation.errors import ErrorCode, YscbError
@@ -956,10 +958,13 @@ class ScopedVfs:
         *,
         force_tunnel: bool,
         owner_tunnel: bool = False,
+        executable: Optional[bool] = None,
     ) -> None:
-        """接收非根 URI、`bytes` 與穿透旗標 → 驗權後按需進 `authorized_write_tunnel` 解鎖、原子替換並記 `VfsEchoGuard` → 回傳 `None`，違規拋 `ValueError`/`YscbError`。"""
+        """接收非根 URI、`bytes`、穿透旗標與可選 `executable` → 驗權後按需進 `authorized_write_tunnel` 解鎖、原子替換並記 `VfsEchoGuard` → 回傳 `None`，違規拋 `ValueError`/`YscbError`。"""
         if not isinstance(data, bytes):
             raise ValueError(f"write_bytes requires plain bytes, got {type(data).__name__}")
+        if executable is not None:
+            require_pure_bool(executable, "executable")
         cfg = self._cfg()
         bound = self.bind_uri(uri)
         route, needs_tunnel = self._prepare_mutation(
@@ -983,6 +988,15 @@ class ScopedVfs:
                     route.terminal_uri,
                     data,
                     before_replace=_on_before_replace,
+                    executable=executable,
+                )
+            elif executable is not None and isinstance(route.terminal_provider, PhysicalDirectoryProvider):
+                vfs_scoped_write_physical_bytes_atomic(
+                    route.terminal_provider,
+                    route.terminal_uri,
+                    data,
+                    before_replace=_on_before_replace,
+                    executable=executable,
                 )
             else:
                 provider.write_bytes_atomic(bound, data, before_replace=_on_before_replace)
@@ -1003,9 +1017,15 @@ class ScopedVfs:
         else:
             _perform_write()
 
-    def write_bytes(self, uri: SemanticUri | str, data: bytes) -> None:
-        """接收非根 URI 與 `data: bytes` → 委派 `_write_bytes_impl(force_tunnel=False)` 原子寫入並記回音指紋 → 回傳 `None`，違規拋 `ValueError`/`YscbError`。"""
-        self._write_bytes_impl(uri, data, force_tunnel=False)
+    def write_bytes(
+        self,
+        uri: SemanticUri | str,
+        data: bytes,
+        *,
+        executable: Optional[bool] = None,
+    ) -> None:
+        """接收非根 URI、`data: bytes` 與可選 `executable` → 委派 `_write_bytes_impl(force_tunnel=False)` 原子寫入並記回音指紋 → 回傳 `None`，違規拋 `ValueError`/`YscbError`。"""
+        self._write_bytes_impl(uri, data, force_tunnel=False, executable=executable)
 
     def write_text(
         self,
@@ -1014,17 +1034,28 @@ class ScopedVfs:
         *,
         encoding: str = "utf-8",
         normalize_lf: bool = True,
+        executable: Optional[bool] = None,
     ) -> None:
-        """接收 URI、`text: str`、`encoding` 與 `normalize_lf` → 經 `_encode_vfs_text` 驗純型別與 LF 編碼後委派 `write_bytes` 原子寫入 → 違規拋 `ValueError`/`YscbError`。"""
-        self.write_bytes(uri, _encode_vfs_text(text, encoding=encoding, normalize_lf=normalize_lf))
+        """接收 URI、`text: str`、`encoding`、`normalize_lf` 與可選 `executable` → 經 `_encode_vfs_text` 驗純型別與 LF 編碼後委派 `write_bytes` 原子寫入 → 違規拋 `ValueError`/`YscbError`。"""
+        self.write_bytes(
+            uri,
+            _encode_vfs_text(text, encoding=encoding, normalize_lf=normalize_lf),
+            executable=executable,
+        )
 
     def write_json(self, uri: SemanticUri | str, payload: JsonObject, *, indent: int = 2) -> None:
         """接收 URI、`JsonObject` 與 `indent`（`0..16`）→ 經 `_encode_vfs_json` 驗嚴格 JSON 與 UTF-8+LF 編碼後委派 `write_bytes` 寫入 → 違規拋 `ValueError`/`YscbError`。"""
         self.write_bytes(uri, _encode_vfs_json(payload, indent=indent, label="write_json"))
 
-    def write_bytes_through_readonly(self, uri: SemanticUri | str, data: bytes) -> None:
-        """接收非根 URI 與 `data: bytes` → 以 `owner_tunnel=True` 經 `_write_bytes_impl` 解鎖、原子覆寫並重鎖 → 回傳 `None`，無權拋 `ValueError`/`YscbError`。"""
-        self._write_bytes_impl(uri, data, force_tunnel=False, owner_tunnel=True)
+    def write_bytes_through_readonly(
+        self,
+        uri: SemanticUri | str,
+        data: bytes,
+        *,
+        executable: Optional[bool] = None,
+    ) -> None:
+        """接收非根 URI、`data: bytes` 與可選 `executable` → 以 `owner_tunnel=True` 經 `_write_bytes_impl` 解鎖、原子覆寫並重鎖 → 回傳 `None`，無權拋 `ValueError`/`YscbError`。"""
+        self._write_bytes_impl(uri, data, force_tunnel=False, owner_tunnel=True, executable=executable)
 
     def write_text_through_readonly(
         self,
@@ -1033,9 +1064,14 @@ class ScopedVfs:
         *,
         encoding: str = "utf-8",
         normalize_lf: bool = True,
+        executable: Optional[bool] = None,
     ) -> None:
-        """接收 URI、`text: str`、`encoding` 與 `normalize_lf` → 經 `_encode_vfs_text` 編碼後動態分派 `self.write_bytes_through_readonly` 寫入 → 違規拋 `ValueError`/`YscbError`。"""
-        self.write_bytes_through_readonly(uri, _encode_vfs_text(text, encoding=encoding, normalize_lf=normalize_lf))
+        """接收 URI、`text: str`、`encoding`、`normalize_lf` 與可選 `executable` → 經 `_encode_vfs_text` 編碼後動態分派 `self.write_bytes_through_readonly` 寫入 → 違規拋 `ValueError`/`YscbError`。"""
+        self.write_bytes_through_readonly(
+            uri,
+            _encode_vfs_text(text, encoding=encoding, normalize_lf=normalize_lf),
+            executable=executable,
+        )
 
     def write_json_through_readonly(self, uri: SemanticUri | str, payload: JsonObject, *, indent: int = 2) -> None:
         """接收 URI、`JsonObject` 與 `indent` → 經 `_encode_vfs_json` 編碼後動態分派 `self.write_bytes_through_readonly` 穿透寫入 → 違規拋 `ValueError`/`YscbError`。"""
@@ -1830,9 +1866,15 @@ class KernelVfs(ScopedVfs):
         cfg = self._cfg()
         return vfs_inspect_mount_route(cfg.mount_table, self.bind_uri(uri)).terminal_uri
 
-    def write_bytes_through_readonly(self, uri: SemanticUri | str, data: bytes) -> None:
-        """接收非根 URI 與 `data: bytes` → 以 `force_tunnel=True` 經 `_write_bytes_impl` 強制解鎖、覆寫並重鎖唯讀檔 → 回傳 `None`，違規拋 `ValueError`/`YscbError`。"""
-        self._write_bytes_impl(uri, data, force_tunnel=True)
+    def write_bytes_through_readonly(
+        self,
+        uri: SemanticUri | str,
+        data: bytes,
+        *,
+        executable: Optional[bool] = None,
+    ) -> None:
+        """接收非根 URI、`data: bytes` 與可選 `executable` → 以 `force_tunnel=True` 經 `_write_bytes_impl` 強制解鎖、覆寫並重鎖唯讀檔 → 回傳 `None`，違規拋 `ValueError`/`YscbError`。"""
+        self._write_bytes_impl(uri, data, force_tunnel=True, executable=executable)
 
     def write_text_through_readonly(
         self,
@@ -1841,9 +1883,16 @@ class KernelVfs(ScopedVfs):
         *,
         encoding: str = "utf-8",
         normalize_lf: bool = True,
+        executable: Optional[bool] = None,
     ) -> None:
-        """接收 URI、`text: str`、`encoding` 與 `normalize_lf` → 委派父類 `write_text_through_readonly` 並經 `KernelVfs.write_bytes_through_readonly` 強制寫入 → 違規拋對應例外。"""
-        super().write_text_through_readonly(uri, text, encoding=encoding, normalize_lf=normalize_lf)
+        """接收 URI、`text: str`、`encoding`、`normalize_lf` 與可選 `executable` → 委派父類 `write_text_through_readonly` 並經 `KernelVfs.write_bytes_through_readonly` 強制寫入 → 違規拋對應例外。"""
+        super().write_text_through_readonly(
+            uri,
+            text,
+            encoding=encoding,
+            normalize_lf=normalize_lf,
+            executable=executable,
+        )
 
 
 def _encode_vfs_text(text: str, *, encoding: str, normalize_lf: bool) -> bytes:

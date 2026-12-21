@@ -16,6 +16,14 @@ from core.execution.daemon.service import (
     SingleFlightDaemonSpawner,
     WorkspaceDaemon,
 )
+from core.execution.daemon.spawn_probe import (
+    REAP_THRESHOLD,
+    bind_daemon_pid,
+    env_fingerprint,
+    is_reaping_env,
+    mark_clean_exit,
+    record_spawn,
+)
 from core.execution.rpc import query_daemon_control
 
 __all__ = (
@@ -28,7 +36,13 @@ __all__ = (
     "DaemonWatcherConfig",
     "IdleTtlMonitor",
     "PeriodicTriggerLoop",
+    "REAP_THRESHOLD",
     "SingleFlightDaemonSpawner",
     "WorkspaceDaemon",
+    "bind_daemon_pid",
+    "env_fingerprint",
+    "is_reaping_env",
+    "mark_clean_exit",
     "query_daemon_control",
+    "record_spawn",
 )

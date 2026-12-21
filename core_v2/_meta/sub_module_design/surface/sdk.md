@@ -8,7 +8,7 @@
 
 ## 1. 模組定位與架構邊界 (Positioning & Layering Overview)
 
-`core.surface.sdk` 為下游業務模組（如 `knowledge-db`、`agents-workflow`、`ast`、`vscode-support`、`gdrive-support`）提供**精簡高信噪比之主公開入口（精準鎖定 57 個高頻核心符號，含 `secret_field` 憑證標記與偏序 DAG 編譯原語）**；外部客戶端（`YscbClient`）、記憶體治具（`InMemoryModule`）、CLI 呈現輔助（`format_output`）、底層剖析與儲存轉接契約則分流至二層子套件 [`core.surface.sdk.advanced`](./sdk_advanced.md)（38 個符號，兩層交集為空）：
+`core.surface.sdk` 為下游業務模組（如 `knowledge-db`、`agents-workflow`、`ast`、`vscode-support`、`gdrive-support`）提供**精簡高信噪比之主公開入口（精準鎖定 57 個高頻核心符號，含 `secret_field` 憑證標記與偏序 DAG 編譯原語）**；外部客戶端（`YscbClient`）、記憶體治具（`InMemoryModule`）、CLI 呈現輔助（`format_output`）、宿主組裝 IoC 註冊句柄、底層剖析與儲存轉接契約則分流至二層子套件 [`core.surface.sdk.advanced`](./sdk_advanced.md)（44 個符號，兩層交集為空）：
 
 - **宣告式 DSL (`declarative.py`)**：透過內部零反射 Metaclass（`_DeclarativeMeta(ABCMeta)`）於類別定義期掃描 `Module`（含 `aliases`、`description`、`config_type`、`extension_points`）與協變泛型 `TaskGroup[TModule_co]`（公開 `parent_module -> Optional[TModule_co]` 與非空 `module -> TModule_co`）內之 `@task`、`@on_event`、`@periodic`、`@on_migrate` 方法並編譯為強型別 `TaskMetadata` 與 `YscbModule` 轉接器；`ProtectedModuleLoader` 於未宣告 `create_module()` 時亦支援自動偵測 `module_entry.py` 內唯一具象 `Module` 子類。
 - **零反射疊加描述符與一等業務能力**：裝飾器疊加封裝於不可變描述符（`_DecoratedMethod`）；結合 Domain 5 匯出之 `SpaceClient`（`ctx.spaces`）、`TaskRef[TIn, TOut]`（`ctx.call(ref, req)`）、`ProcessResult`（`ctx.run_process(...)`）與 6 組強型別系統事件常數，免除下游模組重複造輪。
@@ -296,7 +296,7 @@ __all__: tuple[str, ...] = (
    - `ModuleEnv.open_database(name)` 強制落點於 `storage.local://@/<name>.db` 並自動 `register_closer(db.close)`；卸載時嚴格逆序（LIFO）執行 `env.register_closer(...)`、`group.on_close()` 與 `module.on_close()`。
 
 
-## 4. 主入口 57 符號分組總表（進階 38 符號見 `sdk_advanced.md`）
+## 4. 主入口 57 符號分組總表（進階 44 符號見 `sdk_advanced.md`）
 
 | 分組 | 匯出符號（共 57 個） |
 | :--- | :--- |

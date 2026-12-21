@@ -117,6 +117,7 @@ from core.foundation.primitives import (
 )
 # 匯入跨平台進程樹監管、分離式守護進程啟動與主執行緒訊號喚醒原語
 from core.foundation.proc import (
+    HostMemorySnapshot,
     ManagedProcessTree,
     SignalWakeupGuard,
     build_isolated_python_env,
@@ -125,6 +126,9 @@ from core.foundation.proc import (
     is_public_env_truthy,
     is_test_sandbox_active,
     read_flight_log_env,
+    read_host_locale_env,
+    read_host_memory_info,
+    read_pid_rss_kb,
     read_public_env_value,
     spawn_detached,
 )
@@ -173,6 +177,7 @@ __all__ = (
     "FlightLogConfig",
     "FlightLogRouter",
     "HOST_DIR_ENV_KEY",
+    "HostMemorySnapshot",
     "HostPath",
     "INT64_MAX",
     "INT64_MIN",
@@ -245,6 +250,9 @@ __all__ = (
     "ms_to_safe_sec",
     "normalize_posix_root_alias",
     "read_flight_log_env",
+    "read_host_locale_env",
+    "read_host_memory_info",
+    "read_pid_rss_kb",
     "read_process_rss_kb",
     "read_public_env_value",
     "redact_cli_args",

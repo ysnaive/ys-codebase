@@ -15,8 +15,9 @@ import re
 import stat
 import sys
 import threading
-from typing import Callable, ClassVar, Final, Mapping, Optional, Sequence, TypeVar, cast, overload
+from typing import Callable, ClassVar, Final, Mapping, Optional, Sequence, TypeAlias, TypeVar, cast, overload
 import uuid
+import weakref
 
 from core.execution.event import normalize_payload_filter
 from core.execution.rpc import DaemonConnectionConfig, PersistentRpcSession
@@ -95,17 +96,78 @@ from core.metadata.contributes import (
     ExtensionPointSpec,
     core_builtin_extension_points,
     discover_installed_manifests_map,
-    lookup_compiled_module_contracts,
-    register_managed_child_dispatcher,
-    resolve_sdk_child_dispatcher_factory,
-    resolve_sdk_core_modules_binder,
-    resolve_sdk_core_post_call_hook,
-    resolve_sdk_core_session_factory,
 )
-from core.surface.sdk.declarative import InMemoryModule, Module
+from core.surface.sdk.declarative import InMemoryModule, Module, lookup_compiled_module_contracts
 
 TIn = TypeVar("TIn")
 TOut = TypeVar("TOut")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class SdkCoreSessionHandle:
+    """SDK內核會話句柄;slots攜帶core_module與DI回呼"""
+
+    core_module: YscbModule
+    close: Callable[[], None]
+    bind_modules: Optional[Callable[[Sequence[YscbModule]], None]] = None
+    bind_dispatcher: Optional[Callable[[Callable[[object], None]], None]] = None
+    flush_post_call: Optional[Callable[[], None]] = None
+
+
+SdkCoreSessionFactory: TypeAlias = Callable[
+    [HostPath, HostPath],
+    Optional[SdkCoreSessionHandle],
+]
+SdkChildDispatcherFactory: TypeAlias = Callable[
+    [Optional[HostPath], HostPath],
+    Optional[tuple[Callable[[HostPath], object], Callable[[], None]]],
+]
+
+
+class _SdkBootstrapRegistry:
+    """SDK啟動器控制反轉註冊表;ClassVar鎖護雙工廠"""
+
+    _LOCK: ClassVar[threading.Lock] = threading.Lock()
+    _CORE_SESSION_FACTORY: ClassVar[Optional[SdkCoreSessionFactory]] = None
+    _CHILD_DISPATCHER_FACTORY: ClassVar[Optional[SdkChildDispatcherFactory]] = None
+
+    @classmethod
+    def register_core_session_factory(cls, factory: Optional[SdkCoreSessionFactory]) -> None:
+        """入factory->驗可呼叫加鎖寫入->無|拋錯"""
+        if factory is not None and not callable(factory):
+            raise TypeError("SdkCoreSessionFactory must be callable or None")
+        with cls._LOCK:
+            cls._CORE_SESSION_FACTORY = factory
+
+    @classmethod
+    def resolve_core_session_factory(cls) -> Optional[SdkCoreSessionFactory]:
+        """入()->加鎖讀會話工廠->回工廠|None"""
+        with cls._LOCK:
+            return cls._CORE_SESSION_FACTORY
+
+    @classmethod
+    def register_child_dispatcher_factory(cls, factory: Optional[SdkChildDispatcherFactory]) -> None:
+        """入factory->驗可呼叫加鎖寫入->無|拋錯"""
+        if factory is not None and not callable(factory):
+            raise TypeError("SdkChildDispatcherFactory must be callable or None")
+        with cls._LOCK:
+            cls._CHILD_DISPATCHER_FACTORY = factory
+
+    @classmethod
+    def resolve_child_dispatcher_factory(cls) -> Optional[SdkChildDispatcherFactory]:
+        """入()->加鎖讀子派發器工廠->回工廠|None"""
+        with cls._LOCK:
+            return cls._CHILD_DISPATCHER_FACTORY
+
+
+def register_sdk_core_session_factory(factory: Optional[SdkCoreSessionFactory]) -> None:
+    """入factory->註冊SDK內核會話工廠->無|拋錯"""
+    _SdkBootstrapRegistry.register_core_session_factory(factory)
+
+
+def register_sdk_child_dispatcher_factory(factory: Optional[SdkChildDispatcherFactory]) -> None:
+    """入factory->註冊SDK子派發器工廠->無|拋錯"""
+    _SdkBootstrapRegistry.register_child_dispatcher_factory(factory)
 
 _MAX_INDEX_FILE_BYTES: Final[int] = 8 * 1024 * 1024
 _MAX_ENV_META_BYTES: Final[int] = 65536
@@ -811,6 +873,7 @@ class _CachedPeerChildEntry:
     closers: list[Callable[[], None]]
     mods_token: str
     cfg_token: str
+    core_bound: bool = False
 
 
 class _FallbackSdkChildDispatcherPool:
@@ -839,7 +902,9 @@ class _FallbackSdkChildDispatcherPool:
                 raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, "SDK child workspace dispatcher pool is closed.")
             existing = self._children.get(key)
             if existing is not None:
-                if existing.mods_token == cur_mods_tok:
+                if existing.mods_token == cur_mods_tok and (
+                    existing.core_bound or _SdkBootstrapRegistry.resolve_core_session_factory() is None
+                ):
                     if existing.cfg_token != cur_cfg_tok:
                         existing.peer_ctx.reload()
                         existing.dispatcher.reload_config_and_contributes(emit_event=False)
@@ -853,21 +918,19 @@ class _FallbackSdkChildDispatcherPool:
             peer_cache = peer_ws.join(DEFAULT_CACHE_DIRNAME)
             closers: list[Callable[[], None]] = []
             in_mem: list[YscbModule] = []
-            core_sess_factory = resolve_sdk_core_session_factory()
+            core_sess_factory = _SdkBootstrapRegistry.resolve_core_session_factory()
             core_bound = False
+            core_handle: Optional[SdkCoreSessionHandle] = None
             if core_sess_factory is not None:
                 built_core = core_sess_factory(peer_host, peer_ws)
                 if built_core is not None:
-                    core_obj, core_closer = built_core
-                    if isinstance(core_obj, YscbModule):
-                        in_mem.append(core_obj)
-                        closers.append(core_closer)
+                    if isinstance(built_core, SdkCoreSessionHandle) and isinstance(built_core.core_module, YscbModule):
+                        core_handle = built_core
+                        in_mem.append(built_core.core_module)
+                        closers.append(built_core.close)
                         core_bound = True
                     else:
-                        try:
-                            core_closer()
-                        except (OSError, YscbError, RuntimeError):
-                            pass
+                        raise TypeError("SdkCoreSessionFactory must return an SdkCoreSessionHandle or None")
             if not core_bound:
                 stub_routes = _load_disk_core_route_specs(peer_ws)
                 if stub_routes:
@@ -884,8 +947,10 @@ class _FallbackSdkChildDispatcherPool:
                 child_dispatcher_factory=self.resolve_child,
                 peer_cache_dir_resolver=lambda p: p.join(DEFAULT_CACHE_DIRNAME),
                 owns_child_dispatchers=False,
+                is_managed_child=True,
                 module_services_factory=peer_ctx.resolve_module_services,
                 worker_host_dir=peer_host,
+                on_post_call_sync=(core_handle.flush_post_call if core_handle is not None else None),
             )
             try:
                 disp = RuntimeDispatcher(
@@ -901,13 +966,22 @@ class _FallbackSdkChildDispatcherPool:
                     except (OSError, YscbError, RuntimeError):
                         pass
                 raise
-            register_managed_child_dispatcher(disp)
+            if core_handle is not None and core_handle.bind_dispatcher is not None:
+                disp_ref = weakref.ref(disp)
+
+                def _bind_peer_child(peer_disp: object) -> None:
+                    owner_disp = disp_ref()
+                    if owner_disp is not None:
+                        owner_disp.bind_peer_dispatcher(peer_disp)
+
+                core_handle.bind_dispatcher(_bind_peer_child)
             entry = _CachedPeerChildEntry(
                 dispatcher=disp,
                 peer_ctx=peer_ctx,
                 closers=closers,
                 mods_token=cur_mods_tok,
                 cfg_token=cur_cfg_tok,
+                core_bound=core_bound,
             )
             self._children[key] = entry
             return disp
@@ -1319,6 +1393,7 @@ class _DispatcherBundle:
     closers: list[Callable[[], None]]
     post_syncs: list[Callable[[], None]]
     core_bound: bool
+    child_factory_bound: bool
     stub_routes: tuple[TaskRouteSpec, ...]
 
 
@@ -1362,6 +1437,7 @@ class YscbClient:
         self._owned_closers = bundle.closers
         self._post_call_syncs = bundle.post_syncs
         self._core_session_bound = bundle.core_bound
+        self._child_factory_bound = bundle.child_factory_bound
         self._bound_core_stub_routes = bundle.stub_routes
         self._late_core_bundle: Optional[_DispatcherBundle] = None
         self._retired_bundles: list[_DispatcherBundle] = []
@@ -1386,28 +1462,26 @@ class YscbClient:
         post_syncs: list[Callable[[], None]] = []
         all_in_mem: list[YscbModule] = list(self._user_modules)
         core_bound = False
+        child_factory_bound = False
         stub_routes: tuple[TaskRouteSpec, ...] = ()
+        core_handle: Optional[SdkCoreSessionHandle] = None
         try:
             if not any(m.module_id == CORE_MODULE_ID for m in all_in_mem):
-                core_sess_factory = resolve_sdk_core_session_factory()
+                core_sess_factory = _SdkBootstrapRegistry.resolve_core_session_factory()
                 if core_sess_factory is not None:
                     built_core = core_sess_factory(disc_host or self._workspace_root, self._workspace_root)
                     if built_core is not None:
-                        core_obj, core_closer = built_core
-                        if not isinstance(core_obj, YscbModule):
-                            try:
-                                core_closer()
-                            except (OSError, YscbError, RuntimeError):
-                                pass
-                            raise TypeError("SdkCoreSessionFactory must return a YscbModule instance")
-                        all_in_mem.insert(0, core_obj)
-                        closers.append(core_closer)
-                        post_hook = resolve_sdk_core_post_call_hook(core_obj)
-                        if post_hook is not None:
-                            post_syncs.append(post_hook)
-                        mods_binder = resolve_sdk_core_modules_binder(core_obj)
-                        if mods_binder is not None and self._user_modules:
-                            mods_binder(self._user_modules)
+                        if not isinstance(built_core, SdkCoreSessionHandle) or not isinstance(
+                            built_core.core_module, YscbModule
+                        ):
+                            raise TypeError("SdkCoreSessionFactory must return an SdkCoreSessionHandle or None")
+                        core_handle = built_core
+                        all_in_mem.insert(0, built_core.core_module)
+                        closers.append(built_core.close)
+                        if built_core.flush_post_call is not None:
+                            post_syncs.append(built_core.flush_post_call)
+                        if built_core.bind_modules is not None and self._user_modules:
+                            built_core.bind_modules(self._user_modules)
                         core_bound = True
                 if not core_bound:
                     stub_routes = _load_disk_core_route_specs(self._workspace_root)
@@ -1428,13 +1502,14 @@ class YscbClient:
                 )
                 closers.append(flight_router.close)
             child_disp_fn: Optional[Callable[[HostPath], RuntimeDispatcher]] = None
-            child_pool_factory = resolve_sdk_child_dispatcher_factory()
+            child_pool_factory = _SdkBootstrapRegistry.resolve_child_dispatcher_factory()
             if child_pool_factory is not None:
                 built_child_pool = child_pool_factory(disc_host, self._workspace_root)
                 if built_child_pool is not None:
                     raw_child_fn, child_closer = built_child_pool
                     closers.append(child_closer)
                     child_disp_fn = cast(Callable[[HostPath], RuntimeDispatcher], raw_child_fn)
+                    child_factory_bound = True
             if child_disp_fn is None:
                 fb_pool = _FallbackSdkChildDispatcherPool(self._workspace_root, self._use_rpc)
                 closers.append(fb_pool.close)
@@ -1457,6 +1532,7 @@ class YscbClient:
                 module_services_factory=self._lazy_ws_ctx.resolve_module_services,
                 worker_host_dir=disc_host,
                 flight_log_router=flight_router,
+                on_post_call_sync=(core_handle.flush_post_call if core_handle is not None else None),
             )
             in_mem_ids = frozenset(m.module_id for m in yscb_modules)
             disp = RuntimeDispatcher(
@@ -1465,7 +1541,16 @@ class YscbClient:
                 module_provider=_SdkWorkspaceModuleProvider(self._workspace_root, in_mem_ids, host_dir=disc_host),
                 options=options,
             )
-            return _DispatcherBundle(disp, closers, post_syncs, core_bound, stub_routes)
+            if core_handle is not None and core_handle.bind_dispatcher is not None:
+                disp_ref = weakref.ref(disp)
+
+                def _bind_peer_disp(peer_disp: object) -> None:
+                    owner_disp = disp_ref()
+                    if owner_disp is not None:
+                        owner_disp.bind_peer_dispatcher(peer_disp)
+
+                core_handle.bind_dispatcher(_bind_peer_disp)
+            return _DispatcherBundle(disp, closers, post_syncs, core_bound, child_factory_bound, stub_routes)
         except BaseException:
             for closer in reversed(closers):
                 try:
@@ -1488,6 +1573,7 @@ class YscbClient:
         self._owned_closers = bundle.closers
         self._post_call_syncs = bundle.post_syncs
         self._core_session_bound = bundle.core_bound
+        self._child_factory_bound = bundle.child_factory_bound
         self._bound_core_stub_routes = bundle.stub_routes
         self._bound_host_dir = new_host
         try:
@@ -1744,13 +1830,22 @@ class YscbClient:
         self._sync_local_state_from_disk(allow_module_unload=(self._current_in_flight_count() <= 1))
         active_disp = self._dispatcher
         active_syncs = self._post_call_syncs
-        if (
+        late_core_ready = (
             not self._core_session_bound
             and not self._has_user_core_module
-            and resolve_sdk_core_session_factory() is not None
-        ):
+            and _SdkBootstrapRegistry.resolve_core_session_factory() is not None
+        )
+        late_child_ready = (
+            not self._child_factory_bound
+            and _SdkBootstrapRegistry.resolve_child_dispatcher_factory() is not None
+        )
+        if late_core_ready or late_child_ready:
             with self._disk_sync_lock:
-                if not self._core_session_bound:
+                still_needs_late = (
+                    (not self._core_session_bound and not self._has_user_core_module)
+                    or not self._child_factory_bound
+                )
+                if still_needs_late:
                     if self._late_core_bundle is None:
                         self._late_core_bundle = self._create_dispatcher_bundle(self._lazy_ws_ctx.host_dir)
                     active_disp = self._late_core_bundle.dispatcher
@@ -1811,9 +1906,15 @@ class YscbClient:
             host_changed = cur_host != self._bound_host_dir
             can_unload = allow_module_unload and (self._current_in_flight_count() <= 1)
             late_factory_ready = (
-                not self._has_user_core_module
-                and not self._core_session_bound
-                and resolve_sdk_core_session_factory() is not None
+                (
+                    not self._has_user_core_module
+                    and not self._core_session_bound
+                    and _SdkBootstrapRegistry.resolve_core_session_factory() is not None
+                )
+                or (
+                    not self._child_factory_bound
+                    and _SdkBootstrapRegistry.resolve_child_dispatcher_factory() is not None
+                )
             )
             mods_dirty = host_changed or late_factory_ready or (cur_mods != self._last_mods_token)
             cfg_dirty = host_changed or (cur_cfg != self._last_cfg_token)
@@ -1832,13 +1933,10 @@ class YscbClient:
             if mods_dirty and can_unload:
                 self._lazy_ws_ctx.reload()
                 latest_host = self._lazy_ws_ctx.host_dir
-                core_stub_stale = (
+                core_stub_stale = late_factory_ready or (
                     not self._has_user_core_module
                     and not self._core_session_bound
-                    and (
-                        late_factory_ready
-                        or _load_disk_core_route_specs(self._workspace_root) != self._bound_core_stub_routes
-                    )
+                    and _load_disk_core_route_specs(self._workspace_root) != self._bound_core_stub_routes
                 )
                 if latest_host != self._bound_host_dir or core_stub_stale:
                     self._rebind_dispatcher_host_locked(latest_host)

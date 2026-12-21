@@ -73,18 +73,6 @@ from core.filesystem.fs import MAX_JSON_FILE_BYTES, has_symlink_raw_path, is_sym
 from core.foundation import DataclassCodec, EnvHash, ErrorCode, EventId, HostPath, INT64_MAX, INT64_MIN, JsonObject, JsonValue, LocaleCatalog, MAX_USER_JSON_DEPTH, ModuleId, MutableJsonObject, SchemaExporter, SemVer4, SemanticUri, SnapshotGen, SpaceId, SpacePath, TaskId, VersionConstraint, YscbError, clone_strict_json_object, is_valid_relative_segment, is_valid_type_annotation, require_pure_bool, require_pure_int, require_pure_str, require_typed_tuple, resolve_dataclass_init_hints, safe_exception_summary, sanitize_utf8_text, strict_parse_json_object
 from core.metadata.config import ConfigStore, ModuleManifest, parse_locale_chain_tokens
 TPoint = TypeVar('TPoint')
-SdkChildDispatcherFactory: TypeAlias = Callable[[Optional[HostPath], HostPath], Optional[tuple[Callable[[HostPath], object], Callable[[], None]]]]
-SdkCoreSessionFactory: TypeAlias = Callable[[HostPath, HostPath], Optional[tuple[object, Callable[[], None]]]]
-
-@contextmanager
-def active_cross_workspace_call_scope(is_cross_workspace: bool) -> Iterator[None]:
-    ...
-
-def bind_locale_getter_dialect(getter: object, yscb_root: HostPath, dialect: Optional[str], *, is_daemon_host: bool=False, register_cold_root: bool=True, inherit_host_env_locale: bool=True, raw_env_locale_override: Optional[str]=None) -> None:
-    ...
-
-def bind_locale_getter_owner(owner: object, getter: object) -> None:
-    ...
 
 def compile_extension_points(target_module: ModuleId, specs: Sequence[ExtensionPointSpec[object]]) -> ContributesSchemaBundle:
     ...
@@ -107,13 +95,7 @@ def hash_json_dir_shallow(update_fn: Callable[[bytes], None], tag: str, dir_path
 def hash_workspace_surface_trees(update_fn: Callable[[bytes], None], yscb_root: HostPath, *, include_space_db: bool=False, include_tasks_index: bool=False) -> None:
     ...
 
-def is_active_cross_workspace_call() -> bool:
-    ...
-
 def is_control_plane_reserved_path(hp: HostPath, *, yscb_root: HostPath, host_dir: HostPath, project_root: Optional[HostPath], project_root_disabled: bool=False, owner: Optional[str]=None, allow_any_module_storage: bool=False, authorized_schemes: frozenset[str]=frozenset()) -> bool:
-    ...
-
-def is_managed_child_dispatcher(dispatcher: object) -> bool:
     ...
 
 def is_permitted_contributed_mount_root(resolved_hp: Optional[HostPath], *, owner: str, host_dir: HostPath, yscb_root: HostPath, proj_info: ResolvedProjectRoot) -> bool:
@@ -122,70 +104,13 @@ def is_permitted_contributed_mount_root(resolved_hp: Optional[HostPath], *, owne
 def load_workspace_locale_catalog(yscb_root: HostPath, cfg_store: ConfigStore, *, contributes_aggregator: Optional[ContributesAggregator]=None, dialect: Optional[str]=None, raw_env_locale: Optional[str]=None) -> LocaleCatalog:
     ...
 
-def lookup_cold_workspace_dialect(yscb_root: HostPath) -> Optional[str]:
-    ...
-
-def lookup_cold_workspace_dialect_state(yscb_root: HostPath) -> ColdWorkspaceDialectState:
-    ...
-
-def lookup_locale_getter_dialect(getter: object) -> Optional[BoundLocaleDialect]:
-    ...
-
-def lookup_owner_locale_dialect(owner: object) -> Optional[BoundLocaleDialect]:
-    ...
-
 def probe_workspace_host_dir(target_ws: HostPath) -> Optional[HostPath]:
-    ...
-
-def lookup_compiled_module_contracts(yscb_module: object) -> tuple[Optional[type[object]], tuple[ExtensionPointSpec[object], ...]]:
-    ...
-
-def register_compiled_module_contracts(yscb_module: object, *, config_type: Optional[type[object]]=None, extension_points: Sequence[ExtensionPointSpec[object]]=()) -> None:
-    ...
-
-def register_managed_child_dispatcher(dispatcher: object) -> None:
-    ...
-
-def register_sdk_child_dispatcher_factory(factory: Optional[SdkChildDispatcherFactory]) -> None:
-    ...
-
-def register_sdk_core_dispatcher_binder(core_module: object, binder: Callable[[object], None]) -> None:
-    ...
-
-def register_sdk_core_modules_binder(core_module: object, binder: Callable[[Sequence[object]], None]) -> None:
-    ...
-
-def register_sdk_core_post_call_hook(core_module: object, hook: Callable[[], None]) -> None:
-    ...
-
-def register_sdk_core_session_factory(factory: Optional[SdkCoreSessionFactory]) -> None:
-    ...
-
-def resolve_sdk_child_dispatcher_factory() -> Optional[SdkChildDispatcherFactory]:
-    ...
-
-def resolve_sdk_core_dispatcher_binder(core_module: object) -> Optional[Callable[[object], None]]:
-    ...
-
-def resolve_sdk_core_modules_binder(core_module: object) -> Optional[Callable[[Sequence[object]], None]]:
-    ...
-
-def resolve_sdk_core_post_call_hook(core_module: object) -> Optional[Callable[[], None]]:
-    ...
-
-def resolve_sdk_core_session_factory() -> Optional[SdkCoreSessionFactory]:
     ...
 
 def resolve_workspace_project_root(host_dir: HostPath, cfg_store: ConfigStore) -> ResolvedProjectRoot:
     ...
 
 def scan_workspace_locale_dictionaries(yscb_root: HostPath, *, contributes_aggregator: Optional[ContributesAggregator]=None) -> dict[ModuleId, dict[str, dict[str, str]]]:
-    ...
-
-def unbind_locale_getter_dialect(getter: object) -> None:
-    ...
-
-def unbind_locale_getter_owner(owner: object) -> None:
     ...
 
 def validate_locale_bundle(donor_module: ModuleId, module_root: HostPath, locale_pointers: Mapping[str, str]) -> tuple[ValidationIssue, ...]:
@@ -206,18 +131,6 @@ class AggregatedContributes:
 
     def decode_donor_bucket(self, point_name: str, item_cls: type[TPoint]) -> Mapping[str, TPoint]:
         ...
-
-@dataclass(frozen=True, slots=True)
-class BoundLocaleDialect:
-    dialect: Optional[str]
-    is_daemon_host: bool = False
-    inherit_host_env_locale: bool = True
-    raw_env_locale_override: Optional[str] = None
-
-@dataclass(frozen=True, slots=True)
-class ColdWorkspaceDialectState:
-    has_active_kernel: bool
-    dialect: Optional[str] = None
 
 @dataclass(frozen=True, slots=True)
 class ContribField:
@@ -377,7 +290,7 @@ class ValidationReport:
 class ValidationSeverity(Enum):
     WARNING = 'warning'
     ERROR = 'error'
-__all__: tuple[str, ...] = ('AggregatedContributes', 'BoundLocaleDialect', 'ColdWorkspaceDialectState', 'ContribField', 'ContributesAggregator', 'ContributesSchemaBundle', 'CoreSpaceContribution', 'CoreUriSchemeContribution', 'ExtensionPointSpec', 'MergeStrategy', 'ParsedSpaceContribution', 'ProvenanceEntry', 'ProvenanceGraph', 'ResolvedProjectRoot', 'SdkChildDispatcherFactory', 'SdkCoreSessionFactory', 'ValidatedUriSchemeSpec', 'ValidationIssue', 'ValidationReport', 'ValidationSeverity', 'active_cross_workspace_call_scope', 'bind_locale_getter_dialect', 'bind_locale_getter_owner', 'compile_extension_points', 'core_builtin_extension_points', 'discover_installed_manifests_map', 'extract_parsed_space_contributions', 'extract_validated_uri_schemes', 'hash_json_dir_shallow', 'hash_workspace_surface_trees', 'is_active_cross_workspace_call', 'is_control_plane_reserved_path', 'is_managed_child_dispatcher', 'is_permitted_contributed_mount_root', 'load_workspace_locale_catalog', 'lookup_cold_workspace_dialect', 'lookup_cold_workspace_dialect_state', 'lookup_compiled_module_contracts', 'lookup_locale_getter_dialect', 'lookup_owner_locale_dialect', 'parse_locale_chain_tokens', 'probe_workspace_host_dir', 'register_compiled_module_contracts', 'register_managed_child_dispatcher', 'register_sdk_child_dispatcher_factory', 'register_sdk_core_dispatcher_binder', 'register_sdk_core_modules_binder', 'register_sdk_core_post_call_hook', 'register_sdk_core_session_factory', 'resolve_sdk_child_dispatcher_factory', 'resolve_sdk_core_dispatcher_binder', 'resolve_sdk_core_modules_binder', 'resolve_sdk_core_post_call_hook', 'resolve_sdk_core_session_factory', 'resolve_workspace_project_root', 'scan_workspace_locale_dictionaries', 'unbind_locale_getter_dialect', 'unbind_locale_getter_owner', 'validate_locale_bundle')
+__all__: tuple[str, ...] = ('AggregatedContributes', 'ContribField', 'ContributesAggregator', 'ContributesSchemaBundle', 'CoreSpaceContribution', 'CoreUriSchemeContribution', 'ExtensionPointSpec', 'MergeStrategy', 'ParsedSpaceContribution', 'ProvenanceEntry', 'ProvenanceGraph', 'ResolvedProjectRoot', 'ValidatedUriSchemeSpec', 'ValidationIssue', 'ValidationReport', 'ValidationSeverity', 'compile_extension_points', 'core_builtin_extension_points', 'discover_installed_manifests_map', 'extract_parsed_space_contributions', 'extract_validated_uri_schemes', 'hash_json_dir_shallow', 'hash_workspace_surface_trees', 'is_control_plane_reserved_path', 'is_permitted_contributed_mount_root', 'load_workspace_locale_catalog', 'parse_locale_chain_tokens', 'probe_workspace_host_dir', 'resolve_workspace_project_root', 'scan_workspace_locale_dictionaries', 'validate_locale_bundle')
 ```
 
 ---

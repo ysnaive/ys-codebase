@@ -42,6 +42,7 @@ from core.execution.runtime.module_slot import (
 from core.execution.runtime.services import (
     HOST_DIALECT_ENV_KEY,
     InvocationCorrelationContext,
+    active_cross_workspace_call_scope,
     active_invocation_correlation_scope,
     active_step_invocation_scope,
     build_default_module_services,
@@ -88,7 +89,7 @@ from core.foundation.profiler import (
     MemoryTrackingGuard,
     ProfilerSession,
 )
-from core.metadata.contributes import active_cross_workspace_call_scope, probe_workspace_host_dir
+from core.metadata.contributes import probe_workspace_host_dir
 
 
 def _build_worker_flight_log_router(

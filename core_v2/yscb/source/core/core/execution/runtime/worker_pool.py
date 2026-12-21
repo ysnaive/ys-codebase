@@ -31,10 +31,13 @@ from core.execution.runtime.contracts import (
     ExecutionPriority,
     ModuleDescriptor,
     WorkerProcessSnapshot,
+    WorkerRecycleRecord,
 )
 from core.execution.runtime.services import (
+    BoundLocaleDialect,
     HOST_DIALECT_ENV_KEY,
     active_step_invocation_scope,
+    lookup_cold_workspace_dialect_state,
     resolve_active_call_tree_id,
     resolve_active_profiler,
     resolve_explicit_workspace_host_dialect,
@@ -57,9 +60,15 @@ from core.foundation.codec import DataclassCodec
 from core.foundation.errors import ErrorCode, ErrorDetail, TaskCancelledException, YscbError, safe_exception_summary
 from core.foundation.observability import MAX_SAFE_WAIT_SEC, MAX_TIMEOUT_MS, CancellationToken, DeadlineGuard, ms_to_safe_sec
 from core.foundation.primitives import PYTHON_LAUNCHER_HIJACK_ENV_KEYS, decrement_ref_count, HostPath, JsonObject, ModuleId, invoke_observer_safely, require_non_none
-from core.foundation.proc import ManagedProcessTree, build_isolated_python_env, read_flight_log_env
+from core.foundation.proc import (
+    HostMemorySnapshot,
+    ManagedProcessTree,
+    build_isolated_python_env,
+    read_flight_log_env,
+    read_host_memory_info,
+    read_pid_rss_kb,
+)
 from core.foundation.profiler import decode_profiler_snapshot
-from core.metadata.contributes import BoundLocaleDialect, lookup_cold_workspace_dialect_state
 
 
 class RetiringGroupBusyError(Exception):
@@ -200,6 +209,23 @@ class _ActiveWorkerHandle(InboundCallHandler):
                 return False
         ch = self._channel
         return ch is not None and not self._stopped_event.is_set() and not ch.is_closed and self.proc_tree.peek_alive()
+
+    def is_idle_healthy(self) -> bool:
+        """入()->驗HEALTHY、零在途且通道進程存活->回bool"""
+        ch = self._channel
+        if ch is None or self._stopped_event.is_set() or ch.is_closed or not self.proc_tree.peek_alive():
+            return False
+        with self._cond:
+            return self._phase == _HandlePhase.HEALTHY and self._healthy_in_flight == 0
+
+    def try_detach_if_idle(self) -> bool:
+        """入()->lock原子驗HEALTHY且零在途轉CLOSING防競態掉單->回bool"""
+        with self._cond:
+            if self._stopped_event.is_set() or self._phase != _HandlePhase.HEALTHY or self._healthy_in_flight != 0:
+                return False
+            self._phase = _HandlePhase.CLOSING
+            self._cond.notify_all()
+            return True
 
     def can_accept_reentrant_turn(self, turn_id: str, call_tree_id: str, *, allow_drain_bypass: bool = False) -> bool:
         """入t,tr->驗未關可重入->回bool"""
@@ -1037,6 +1063,171 @@ def _notify_handle_env_touched(touch_fn: Optional[EnvTouchUsedFn], handle: _Acti
 def tier1_group_key_for(desc: ModuleDescriptor) -> str:
     """入ModuleDescriptor -> 有共享venv_group回群組名，否則回'mod_<id>'獨立鍵（無I/O） -> 回群組鍵str。"""
     return desc.venv_group if desc.venv_group is not None else f"mod_{desc.module_id}"
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkerMemoryTelemetry:
+    """群組Worker記憶體健康遙測快照。"""
+
+    rss_mb: float
+    baseline_rss_mb: float
+    peak_rss_mb: float
+    recycle_count: int
+    last_recycle_reason: Optional[str]
+
+
+class _GroupMemoryHealthMonitor:
+    """單一Tier1群組之常駐Worker三維度記憶體健康評估器；採中位數基線校準與60s冷卻防震盪。"""
+
+    MIN_BASELINE_FLOOR_MB: Final[float] = 256.0
+    CALIBRATION_SAMPLES: Final[int] = 3
+    RATCHET_STEP_MB: Final[float] = 64.0
+    RATCHET_WINDOWS_REQUIRED: Final[int] = 5
+    RECYCLE_COOLDOWN_SEC: Final[float] = 60.0
+
+    def __init__(self) -> None:
+        """無參->初始化群組記憶體遙測與校準鎖->回None"""
+        self._lock = threading.Lock()
+        self._baseline_rss_mb: float = 0.0
+        self._current_rss_mb: float = 0.0
+        self._peak_rss_mb: float = 0.0
+        self._consecutive_growth_windows: int = 0
+        self._recycle_count: int = 0
+        self._last_recycle_reason: Optional[str] = None
+        self._last_recycle_time: Optional[float] = None
+        self._calibration_samples: list[float] = []
+        self._last_idle_sample_mb: float = 0.0
+
+    @property
+    def effective_baseline_mb(self) -> float:
+        """無參->取含256MB下限之有效基線MB->回float"""
+        with self._lock:
+            return max(self._baseline_rss_mb, self.MIN_BASELINE_FLOOR_MB)
+
+    def reset_for_new_worker(self, initial_rss_mb: float = 0.0) -> None:
+        """入新Worker初始RSS(MB)->重置基線與棘輪計數並保留累積回收遙測->回None"""
+        with self._lock:
+            self._calibration_samples.clear()
+            self._consecutive_growth_windows = 0
+            self._last_idle_sample_mb = 0.0
+            val = max(0.0, float(initial_rss_mb))
+            self._current_rss_mb = val
+            self._peak_rss_mb = val
+            if val > 0.0:
+                self._calibration_samples.append(val)
+                self._baseline_rss_mb = max(val, self.MIN_BASELINE_FLOOR_MB)
+                self._last_idle_sample_mb = val
+            else:
+                self._baseline_rss_mb = 0.0
+
+    def record_sample(self, rss_mb: float, *, is_idle: bool = False) -> None:
+        """入RSS(MB)與空閒旗標->更新即時/峰值RSS並於校準期計算中位數基線->回None"""
+        if rss_mb <= 0.0:
+            return
+        val = float(rss_mb)
+        with self._lock:
+            self._current_rss_mb = val
+            if val > self._peak_rss_mb:
+                self._peak_rss_mb = val
+            if is_idle and len(self._calibration_samples) < self.CALIBRATION_SAMPLES:
+                if not self._calibration_samples or val <= self._baseline_rss_mb:
+                    self._calibration_samples.append(val)
+                    sorted_s = sorted(self._calibration_samples)
+                    med = sorted_s[len(sorted_s) // 2]
+                    self._baseline_rss_mb = max(med, self.MIN_BASELINE_FLOOR_MB)
+                if self._last_idle_sample_mb <= 0.0:
+                    self._last_idle_sample_mb = val
+
+    def evaluate(
+        self,
+        current_rss_mb: float,
+        host_mem: Optional[HostMemorySnapshot] = None,
+        *,
+        is_idle: bool = True,
+        now_sec: Optional[float] = None,
+        commit_recycle: bool = False,
+    ) -> tuple[bool, str]:
+        """入空閒RSS與宿主記憶體快照->依三維度準則判定是否回收(可選即時提交遙測)->回(bool, reason)"""
+        if current_rss_mb <= 0.0:
+            return (False, "")
+        val = float(current_rss_mb)
+        self.record_sample(val, is_idle=is_idle)
+        if not is_idle:
+            return (False, "")
+        now = time.monotonic() if now_sec is None else float(now_sec)
+        with self._lock:
+            if self._last_recycle_time is not None and (now - self._last_recycle_time) < self.RECYCLE_COOLDOWN_SEC:
+                return (False, "")
+            if self._baseline_rss_mb <= 0.0:
+                self._baseline_rss_mb = max(val, self.MIN_BASELINE_FLOOR_MB)
+            base = max(self._baseline_rss_mb, self.MIN_BASELINE_FLOOR_MB)
+            if self._last_idle_sample_mb > 0.0:
+                if (val - self._last_idle_sample_mb) >= self.RATCHET_STEP_MB:
+                    self._consecutive_growth_windows += 1
+                    self._last_idle_sample_mb = val
+                elif val < self._last_idle_sample_mb:
+                    self._consecutive_growth_windows = 0
+                    self._last_idle_sample_mb = val
+            else:
+                self._last_idle_sample_mb = val
+            expansion = val / base if base > 0.0 else 1.0
+            delta_mb = val - base
+            avail_ratio = (
+                host_mem.available_ratio
+                if (host_mem is not None and host_mem.total_kb > 0)
+                else 1.0
+            )
+            reason = ""
+            if expansion >= 3.5 and delta_mb >= 512.0:
+                reason = (
+                    f"Severe working-set bloat: RSS={val:.1f}MB "
+                    f"(baseline={base:.1f}MB, expansion={expansion:.2f}x, delta=+{delta_mb:.1f}MB)"
+                )
+            elif avail_ratio < 0.15 and expansion >= 2.2 and delta_mb >= 256.0:
+                reason = (
+                    f"Host memory pressure ({avail_ratio * 100.0:.1f}% free) with worker bloat: "
+                    f"RSS={val:.1f}MB (baseline={base:.1f}MB, expansion={expansion:.2f}x)"
+                )
+            elif (
+                self._consecutive_growth_windows >= self.RATCHET_WINDOWS_REQUIRED
+                and expansion >= 2.5
+                and delta_mb >= 384.0
+            ):
+                reason = (
+                    f"Sustained monotonic RSS ratcheting ({self._consecutive_growth_windows} windows): "
+                    f"RSS={val:.1f}MB (baseline={base:.1f}MB, expansion={expansion:.2f}x)"
+                )
+            if reason and commit_recycle:
+                self._recycle_count += 1
+                self._last_recycle_reason = reason
+                self._last_recycle_time = now
+                self._consecutive_growth_windows = 0
+            return (bool(reason), reason)
+
+    def record_recycle(self, reason: str, *, now_sec: Optional[float] = None) -> None:
+        """入回收原因->確認空閒摘除後遞增計數、記冷卻時戳並歸零棘輪視窗->回None"""
+        now = time.monotonic() if now_sec is None else float(now_sec)
+        with self._lock:
+            self._recycle_count += 1
+            self._last_recycle_reason = reason
+            self._last_recycle_time = now
+            self._consecutive_growth_windows = 0
+
+    def snapshot_telemetry(self, *, live_rss_mb: float = 0.0) -> _WorkerMemoryTelemetry:
+        """入選配即時RSS->更新樣本並回傳記憶體健康遙測快照->回_WorkerMemoryTelemetry"""
+        if live_rss_mb > 0.0:
+            self.record_sample(live_rss_mb, is_idle=False)
+        with self._lock:
+            eff_base = max(self._baseline_rss_mb, self.MIN_BASELINE_FLOOR_MB) if self._baseline_rss_mb > 0.0 else 0.0
+            return _WorkerMemoryTelemetry(
+                rss_mb=round(self._current_rss_mb, 1),
+                baseline_rss_mb=round(eff_base, 1),
+                peak_rss_mb=round(self._peak_rss_mb, 1),
+                recycle_count=self._recycle_count,
+                last_recycle_reason=self._last_recycle_reason,
+            )
+
+
 class HotWorkerPool:
     """常駐Tier1子進程群組池；以_state_cond與每群組鎖統籌單飛啟動、指紋輪替、崩潰隔離重試與優雅退役。"""
 
@@ -1065,6 +1256,7 @@ class HotWorkerPool:
         self._workers: dict[str, _ActiveWorkerHandle] = {}
         self._retiring_workers: dict[str, list[_ActiveWorkerHandle]] = {}
         self._deferred_retire_warmups: dict[str, tuple[tuple[ModuleDescriptor, ...], Optional[frozenset[ModuleId]]]] = {}
+        self._mem_monitors: dict[str, _GroupMemoryHealthMonitor] = {}
 
     def _current_sdk_catalog(self) -> tuple[ModuleSdkCatalogEntry, ...]:
         """入self -> 透過宿主回呼取得全工作區公開SDK目錄快照 -> 回ModuleSdkCatalogEntry元組。"""
@@ -1247,13 +1439,98 @@ class HotWorkerPool:
         return handle.shutdown(grace_sec=grace_s)
 
     def active_worker_snapshots(self) -> tuple[WorkerProcessSnapshot, ...]:
-        """入self -> 持_state_cond擷取各活躍群組PID與存活狀態快照 -> 回WorkerProcessSnapshot元組。"""
+        """入self -> 持_state_cond擷取各活躍群組PID、存活與記憶體健康遙測快照 -> 回WorkerProcessSnapshot元組。"""
         with self._state_cond:
-            entries = tuple(self._workers.items())
-        return tuple(
-            WorkerProcessSnapshot(group=k, pid=h.proc_tree.pid, alive=(h.proc_tree.poll() is None and h.is_alive))
-            for k, h in entries
-        )
+            entries = tuple((k, h, self._mem_monitors.get(k)) for k, h in self._workers.items())
+        snaps: list[WorkerProcessSnapshot] = []
+        for k, h, mon in entries:
+            alive = h.proc_tree.poll() is None and h.is_alive
+            live_rss_mb = (read_pid_rss_kb(h.proc_tree.pid) / 1024.0) if alive else 0.0
+            if mon is not None:
+                telem = mon.snapshot_telemetry(live_rss_mb=live_rss_mb)
+                rss_mb = telem.rss_mb
+                base_mb = telem.baseline_rss_mb
+                peak_mb = telem.peak_rss_mb
+                rec_cnt = telem.recycle_count
+                last_reason = telem.last_recycle_reason
+            else:
+                rss_mb = round(live_rss_mb, 1)
+                base_mb = 0.0
+                peak_mb = rss_mb
+                rec_cnt = 0
+                last_reason = None
+            snaps.append(
+                WorkerProcessSnapshot(
+                    group=k,
+                    pid=h.proc_tree.pid,
+                    alive=alive,
+                    rss_mb=rss_mb,
+                    baseline_rss_mb=base_mb,
+                    peak_rss_mb=peak_mb,
+                    recycle_count=rec_cnt,
+                    last_recycle_reason=last_reason,
+                )
+            )
+        return tuple(snaps)
+
+    def sweep_idle_worker_memory(
+        self,
+        host_mem: Optional[HostMemorySnapshot] = None,
+    ) -> tuple[WorkerRecycleRecord, ...]:
+        """入選配宿主記憶體快照 -> 鎖外採樣各活躍群組RSS並原子摘除膨脹之空閒Worker -> 回WorkerRecycleRecord元組。"""
+        with self._state_cond:
+            if self._closed or not self._workers:
+                return ()
+            entries = tuple(
+                (k, h, self._mem_monitors.setdefault(k, _GroupMemoryHealthMonitor()))
+                for k, h in self._workers.items()
+            )
+        eff_host_mem = host_mem
+        host_mem_loaded = host_mem is not None
+        detached: list[tuple[str, _ActiveWorkerHandle, _GroupMemoryHealthMonitor, int, float, str]] = []
+        for gkey, handle, mon in entries:
+            pid = handle.proc_tree.pid
+            rss_kb = read_pid_rss_kb(pid)
+            if rss_kb <= 0:
+                continue
+            rss_mb = rss_kb / 1024.0
+            if not handle.is_idle_healthy():
+                mon.record_sample(rss_mb, is_idle=False)
+                continue
+            if not host_mem_loaded:
+                eff_host_mem = read_host_memory_info()
+                host_mem_loaded = True
+            should_recycle, reason = mon.evaluate(rss_mb, eff_host_mem, is_idle=True, commit_recycle=False)
+            if not should_recycle:
+                continue
+            with self._state_cond:
+                if self._closed or self._workers.get(gkey) is not handle:
+                    continue
+                if not handle.try_detach_if_idle():
+                    continue
+                self._workers.pop(gkey, None)
+                self._group_epochs[gkey] = self._group_epochs.get(gkey, 0) + 1
+                if self._lifo_stack is not None:
+                    self._lifo_stack.pop_tagged_by_prefixes(frozenset({f"tier1_pool.{gkey}"}))
+                self._state_cond.notify_all()
+            detached.append((gkey, handle, mon, pid, rss_mb, reason))
+        recycled: list[WorkerRecycleRecord] = []
+        for gkey, handle, mon, pid, rss_mb, reason in detached:
+            eff_base = mon.effective_baseline_mb
+            mon.record_recycle(reason)
+            diags = handle.shutdown(grace_sec=1.0)
+            if diags and self._on_teardown_diags is not None:
+                self._on_teardown_diags(diags)
+            recycled.append(
+                WorkerRecycleRecord(
+                    group=gkey,
+                    pid=pid,
+                    rss_mb=round(rss_mb, 1),
+                    baseline_rss_mb=round(eff_base, 1),
+                    reason=reason,
+                )
+            )
+        return tuple(recycled)
 
     def _find_reentrant_booting_worker(self, group_key: str, call_tree_id: str) -> Optional[_ActiveWorkerHandle]:
         """入群組鍵與call_tree_id -> 查找同呼叫樹正在預熱鉤子中發起反向重入之啟動中Worker句柄 -> 回句柄或None。"""
@@ -1294,6 +1571,7 @@ class HotWorkerPool:
     ) -> Optional[_ActiveWorkerHandle]:
         """入群組鍵、描述子、新句柄與起始世代 -> 核對未關閉、未靜默且世代未變後提交入池並註冊LIFO，否則強殺廢棄 -> 回句柄或None。"""
         quiesced_now = self._any_quiesced(descriptors)
+        init_rss_mb = read_pid_rss_kb(spawned.proc_tree.pid) / 1024.0
         with self._state_cond:
             closed_or_q = self._closed or quiesced_now
             if (
@@ -1305,6 +1583,7 @@ class HotWorkerPool:
             ):
                 self._workers[group_key] = spawned
                 self._register_spawned_worker_lifo(group_key, spawned)
+                self._mem_monitors.setdefault(group_key, _GroupMemoryHealthMonitor()).reset_for_new_worker(init_rss_mb)
                 return spawned
         spawned.kill_immediately()
         if closed_or_q:

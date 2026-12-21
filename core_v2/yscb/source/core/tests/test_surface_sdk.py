@@ -40,6 +40,7 @@ from core.foundation import SECRET_FIELD_METADATA_KEY, SchemaExporter
 from core.metadata.config import lookup_compiled_module_group_summaries
 from core.metadata.contributes import compile_extension_points
 from core.surface.cli import (
+    CORE_BOOTSTRAP_PROTOCOL_VERSION,
     CallerMode,
     CliSubscriptionSpec,
     HelpRenderer,
@@ -51,12 +52,15 @@ from core.surface.cli import (
     resolve_cli_invocation,
 )
 from core.surface.bootstrap import (
+    CoreSystemModule,
+    DaemonStartInput,
     WorkspaceKernelFactory,
     ClearDynamicSpaceInput,
     SetDynamicSpaceInput,
     SpaceAckCursorInput,
     SpaceScanInput,
 )
+from core.surface.bootstrap.system_pkg_ops import _invoke_core_self_migration_subprocess
 from core.surface.sdk import (
     CONFIG_CHANGED_EVENT,
     MODULE_INSTALLED_EVENT,
@@ -153,7 +157,7 @@ from core.surface.sdk.advanced import (
     render_profiler_tree,
 )
 from _harness import assert_raises_val_error, check, expect_yscb_code
-from _paths import CORE_SRC_ROOT
+from _paths import CORE_SRC_ROOT, LAUNCHER_2_0_PATH
 
 
 @dataclass(frozen=True, slots=True)
@@ -706,6 +710,9 @@ def _verify_facade_and_zero_leak() -> None:
             "ProvenanceGraph",
             "SPACE_REGISTRY_CHANGED_EVENT_ID",
             "SPACE_UPDATED_EVENT_ID",
+            "SdkChildDispatcherFactory",
+            "SdkCoreSessionFactory",
+            "SdkCoreSessionHandle",
             "SemVer4",
             "SnapshotGen",
             "SnapshotReader",
@@ -721,12 +728,15 @@ def _verify_facade_and_zero_leak() -> None:
             "YscbClient",
             "YscbModule",
             "format_output",
+            "lookup_compiled_module_contracts",
+            "register_sdk_child_dispatcher_factory",
+            "register_sdk_core_session_factory",
             "render_profiler_tree",
         }
     )
     check(len(sdk.__all__) == 57 and len(set(sdk.__all__)) == 57)
     check(frozenset(sdk.__all__) == expected_primary)
-    check(len(sdk_adv.__all__) == 38 and len(set(sdk_adv.__all__)) == 38)
+    check(len(sdk_adv.__all__) == 44 and len(set(sdk_adv.__all__)) == 44)
     check(frozenset(sdk_adv.__all__) == expected_advanced)
     check(expected_primary.isdisjoint(expected_advanced))
     check(secret_field is not None)
@@ -3147,6 +3157,438 @@ def _verify_space_scan_and_diff_deleted_space_path(tmp_root: Path) -> None:
         check(r1.ok and r1.value == ((gone_rel,), (gone_rel,)), f"Expected deleted SpacePath in scan & diff: {r1}")
 
 
+def _verify_a3_a4_union_config_visibility_and_scan(tmp_root: Path) -> None:
+    ws_host = tmp_root / "a3_a4_ws"
+    ws_yscb = ws_host / ".yscb"
+    peer_host = tmp_root / "a3_a4_peer"
+    peer_yscb = peer_host / ".yscb"
+    for p in (
+        ws_host / "src",
+        ws_yscb / "config" / "core",
+        ws_yscb / "config" / "mod_a",
+        ws_yscb / "config" / "mod_b",
+        ws_yscb / "config.local" / "mod_a",
+        ws_yscb / "config.local" / "mod_c",
+        ws_yscb / ".modules" / "mod_a" / "contributes",
+        ws_yscb / ".modules" / "mod_b" / "contributes",
+        ws_yscb / ".modules" / "mod_c" / "contributes",
+        peer_yscb / "config" / "core",
+    ):
+        p.mkdir(parents=True, exist_ok=True)
+    (ws_host / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (ws_yscb / "config" / "core" / "config.project.json").write_text('{"project_root": "./"}', encoding="utf-8")
+    (ws_yscb / "config" / "mod_a" / "rules.json").write_text('{"ok": true}\n', encoding="utf-8")
+    (ws_yscb / "config" / "mod_b" / "rules_b.json").write_text('{"ok": true}\n', encoding="utf-8")
+    (ws_yscb / "config.local" / "mod_a" / "secret.json").write_text('{"secret": "shh"}\n', encoding="utf-8")
+    (ws_yscb / "config.local" / "mod_c" / "secret_c.json").write_text('{"secret": "shh"}\n', encoding="utf-8")
+    (peer_yscb / "config" / "core" / "config.project.json").write_text('{"project_root": "./"}', encoding="utf-8")
+    (ws_host / "yscb.config.json").write_text(
+        json.dumps(
+            {
+                "yscb_root": ".yscb",
+                "installed_modules": {
+                    m: {"version": "1.0.0.0", "provider": "local", "installed_at": "2026-12-21T00:00:00Z"}
+                    for m in ("mod_a", "mod_b", "mod_c")
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (peer_host / "yscb.config.json").write_text(
+        json.dumps({"yscb_root": ".yscb", "installed_modules": {}}),
+        encoding="utf-8",
+    )
+    for m_name, spaces_doc in (
+        (
+            "mod_a",
+            {
+                "source": {"entries": ["project://src"], "include": ["*.py"]},
+                "cfg_pub": {"entries": ["config://mod_a"], "include": ["*.json"]},
+                "cfg_priv": {"entries": ["config.local://mod_a"], "include": ["*.json"]},
+            },
+        ),
+        ("mod_b", {"source": {"entries": ["config://mod_b"], "include": ["*.json"]}}),
+        ("mod_c", {"secret_mix": {"entries": ["config.local://mod_c"], "include": ["*.json"]}}),
+    ):
+        m_dir = ws_yscb / ".modules" / m_name
+        (m_dir / "manifest.json").write_text(
+            json.dumps({"schema_version": 2, "id": m_name, "version": "1.0.0.0", "description": m_name}),
+            encoding="utf-8",
+        )
+        (m_dir / "module_entry.py").write_text("pass\n", encoding="utf-8")
+        (m_dir / "contributes" / "core.json").write_text(json.dumps({"spaces": spaces_doc}), encoding="utf-8")
+
+    inspector = InMemoryModule("inspector")
+
+    def _inspect_same_ws(ctx: TaskContext) -> dict[str, object]:
+        sp_list = ctx.call("core.space.list", {})
+        list_ids = [
+            str(s["space_id"]) if isinstance(s, Mapping) else str(s)
+            for s in (sp_list.value if sp_list.ok and isinstance(sp_list.value, list) else [])
+        ]
+        f_union = ctx.call("core.space.files", {"space_id": "/source"})
+        f_cfg_pub = ctx.call("core.space.files", {"space_id": "mod_a/cfg_pub"})
+        denied_files = [
+            r.error.code.value if (not r.ok and r.error is not None) else "ok"
+            for r in (
+                ctx.call("core.space.files", {"space_id": sid})
+                for sid in ("mod_a/cfg_priv", "/cfg_priv", "/secret_mix", "/readonly", "/gitignore")
+            )
+        ]
+        sc_foreign = ctx.call("core.space.scan", {"space_id": "mod_a/source", "force": True})
+        sc_cfg_pub = ctx.call("core.space.scan", {"space_id": "mod_a/cfg_pub", "force": True})
+        sc_union = ctx.call("core.space.scan", {"space_id": "/source", "force": True})
+        sc_all = ctx.call("core.space.scan", {"force": False})
+        sc_all_ids = [
+            str(b["space_id"]) if isinstance(b, Mapping) else str(b)
+            for b in (sc_all.value if sc_all.ok and isinstance(sc_all.value, list) else [])
+        ]
+        denied_scans = [
+            r.error.code.value if (not r.ok and r.error is not None) else "ok"
+            for r in (
+                ctx.call("core.space.scan", {"space_id": sid, "force": True})
+                for sid in ("core/readonly", "/readonly", "core/gitignore", "/gitignore", "mod_a/cfg_priv", "/secret_mix")
+            )
+        ]
+        return {
+            "list_ids": list_ids,
+            "f_union_ok": f_union.ok and isinstance(f_union.value, list) and len(f_union.value) == 2,
+            "f_cfg_pub_ok": f_cfg_pub.ok and isinstance(f_cfg_pub.value, list) and len(f_cfg_pub.value) == 1,
+            "denied_files": denied_files,
+            "sc_foreign_ok": sc_foreign.ok,
+            "sc_cfg_pub_ok": sc_cfg_pub.ok,
+            "sc_union_ok": sc_union.ok,
+            "sc_all_ids": sc_all_ids,
+            "denied_scans": denied_scans,
+        }
+
+    inspector.add_task("check_a3_a4", _inspect_same_ws)
+
+    peer_mod = InMemoryModule("peer_probe")
+
+    def _inspect_cross_ws(ctx: TaskContext) -> dict[str, object]:
+        x_list = ctx.call("core.space.list", {}, target_workspace=HostPath(ws_yscb), routing_policy=None)
+        x_ids = [
+            str(s["space_id"]) if isinstance(s, Mapping) else str(s)
+            for s in (x_list.value if x_list.ok and isinstance(x_list.value, list) else [])
+        ]
+        x_scan = ctx.call("core.space.scan", {"space_id": "/source"}, target_workspace=HostPath(ws_yscb), routing_policy=None)
+        x_cfg = ctx.call("core.space.files", {"space_id": "mod_a/cfg_pub"}, target_workspace=HostPath(ws_yscb), routing_policy=None)
+        return {
+            "x_ids": x_ids,
+            "x_scan_code": x_scan.error.code.value if (not x_scan.ok and x_scan.error is not None) else "ok",
+            "x_cfg_code": x_cfg.error.code.value if (not x_cfg.ok and x_cfg.error is not None) else "ok",
+        }
+
+    peer_mod.add_task("check_xws", _inspect_cross_ws)
+
+    k_main = WorkspaceKernelFactory.create(HostPath(ws_host), HostPath(ws_yscb), force_cold=True, extra_modules=(inspector,))
+    k_peer = WorkspaceKernelFactory.create(HostPath(peer_host), HostPath(peer_yscb), force_cold=True, extra_modules=(peer_mod,))
+    try:
+        res = k_main.dispatcher.invoke(InvokeRequest(TaskId("inspector.check_a3_a4"), {}, HostPath(ws_yscb), HostPath(ws_host)))
+        check(res.ok and isinstance(res.value, Mapping), f"inspector.check_a3_a4 failed: {res}")
+        rv = res.value if isinstance(res.value, Mapping) else {}
+        l_ids = set(rv.get("list_ids", []))
+        sc_ids = set(rv.get("sc_all_ids", []))
+        check(
+            {"/source", "mod_a/source", "mod_b/source", "mod_a/cfg_pub"} <= l_ids
+            and not ({"mod_a/cfg_priv", "/cfg_priv", "/secret_mix", "/readonly", "/gitignore"} & l_ids),
+            f"A3 union/config:// space list visibility mismatch: {sorted(l_ids)}",
+        )
+        check(
+            rv.get("f_union_ok") is True
+            and rv.get("f_cfg_pub_ok") is True
+            and rv.get("denied_files") == ["access_denied"] * 5,
+            f"A3 space files visibility mismatch: {rv}",
+        )
+        check(
+            rv.get("sc_foreign_ok") is True
+            and rv.get("sc_cfg_pub_ok") is True
+            and rv.get("sc_union_ok") is True
+            and {"/source", "mod_a/source", "mod_a/cfg_pub"} <= sc_ids
+            and not ({"mod_a/cfg_priv", "/secret_mix", "/readonly", "/gitignore"} & sc_ids)
+            and rv.get("denied_scans") == ["access_denied"] * 6,
+            f"A4 space.scan visibility mismatch: {rv}",
+        )
+        xres = k_peer.dispatcher.invoke(InvokeRequest(TaskId("peer_probe.check_xws"), {}, HostPath(peer_yscb), HostPath(peer_host)))
+        check(xres.ok and isinstance(xres.value, Mapping), f"peer_probe.check_xws failed: {xres}")
+        xv = xres.value if isinstance(xres.value, Mapping) else {}
+        x_ids_set = set(xv.get("x_ids", []))
+        check(
+            not ({"/source", "mod_a/cfg_pub", "mod_a/source"} & x_ids_set)
+            and xv.get("x_scan_code") == "access_denied"
+            and xv.get("x_cfg_code") == "access_denied",
+            f"Cross-workspace A3/A4 isolation broken: {xv}",
+        )
+    finally:
+        k_peer.close()
+        k_main.close()
+
+
+def _verify_c1_core_compile_contracts_from_disk_source(tmp_root: Path) -> None:
+    ws_host = tmp_root / "c1_core_ws"
+    ws_yscb = ws_host / ".yscb"
+    (ws_yscb / "config" / "core").mkdir(parents=True, exist_ok=True)
+    (ws_host / "yscb.config.json").write_text(
+        json.dumps({"yscb_root": ".yscb", "installed_modules": {}}),
+        encoding="utf-8",
+    )
+    (ws_yscb / "config" / "core" / "config.project.json").write_text('{"project_root": "./"}', encoding="utf-8")
+
+    # 1. Disk source/core/ with custom CoreSystemModule compiled via isolated subprocess
+    disk_core = ws_yscb / "source" / "core"
+    for rel in (
+        "core/execution/runtime",
+        "core/foundation",
+        "core/metadata/contributes",
+        "core/surface/bootstrap",
+        "core/surface/cli",
+        "core/surface/sdk/advanced",
+    ):
+        (disk_core / rel).mkdir(parents=True, exist_ok=True)
+    (disk_core / "manifest.json").write_text(
+        json.dumps({"schema_version": 2, "id": "core", "version": "2.9.0.0", "description": "Disk Core"}),
+        encoding="utf-8",
+    )
+    (disk_core / "core" / "__init__.py").write_text("", encoding="utf-8")
+    (disk_core / "core" / "execution" / "__init__.py").write_text("", encoding="utf-8")
+    (disk_core / "core" / "execution" / "runtime" / "__init__.py").write_text(
+        'CORE_MODULE_ID = "core"\n', encoding="utf-8"
+    )
+    (disk_core / "core" / "foundation" / "__init__.py").write_text(
+        "from contextlib import nullcontext\n"
+        "class SchemaExporter:\n    @staticmethod\n    def export(cls, title=''): return {'title': title}\n"
+        "def guard_standard_streams(): return nullcontext()\n",
+        encoding="utf-8",
+    )
+    (disk_core / "core" / "metadata" / "__init__.py").write_text("", encoding="utf-8")
+    (disk_core / "core" / "metadata" / "contributes" / "__init__.py").write_text(
+        "class _Bundle:\n"
+        "    def to_json(self): return {'schema_version': 2, 'target_module': 'core', 'points_schema': {'type': 'object', 'properties': {'disk_only_ep': {'type': 'string'}}}}\n"
+        "def core_builtin_extension_points(): return ('disk_only_ep',)\n"
+        "def compile_extension_points(mid, eps): return _Bundle()\n",
+        encoding="utf-8",
+    )
+    (disk_core / "core" / "surface" / "__init__.py").write_text("", encoding="utf-8")
+    (disk_core / "core" / "surface" / "bootstrap" / "__init__.py").write_text(
+        "class CoreSystemModule: pass\n", encoding="utf-8"
+    )
+    (disk_core / "core" / "surface" / "sdk" / "__init__.py").write_text("", encoding="utf-8")
+    (disk_core / "core" / "surface" / "sdk" / "advanced" / "__init__.py").write_text(
+        "def lookup_compiled_module_contracts(mod): return (None, ())\n", encoding="utf-8"
+    )
+    (disk_core / "core" / "surface" / "cli" / "__init__.py").write_text(
+        "from dataclasses import dataclass\n"
+        "@dataclass(frozen=True)\nclass _Idx:\n    description: str = 'Disk Core'\n"
+        "    def to_json_dict(self): return {'schema_version': 2, 'module_id': 'core', 'module_aliases': [], 'description': self.description, 'group_summaries': {}, 'tasks': [{'task_id': 'core.disk_only_probe', 'command_path': ['disk-probe'], 'aliases': [], 'summary': 'from disk', 'usage_pros': [], 'usage_cons': [], 'exposure': 'cli_and_sdk', 'security_tier': 'safe', 'dispatch_mode': 'hybrid', 'interactive_tty': False, 'args': [], 'options': [], 'subscriptions': [], 'periodic': None}]}\n"
+        "def compile_tasks_index(mod): return _Idx()\n",
+        encoding="utf-8",
+    )
+
+    # 2. Stub source/core_stub/ lacking core/surface/bootstrap/ falls back to core_builtin
+    stub_core = ws_yscb / "source" / "core_stub"
+    (stub_core / "core").mkdir(parents=True, exist_ok=True)
+    (stub_core / "manifest.json").write_text(
+        json.dumps({"schema_version": 2, "id": "core", "version": "2.0.0.0", "description": "Stub Core"}),
+        encoding="utf-8",
+    )
+    (stub_core / "core" / "__init__.py").write_text("", encoding="utf-8")
+
+    kern = WorkspaceKernelFactory.create(HostPath(ws_host), HostPath(ws_yscb), force_cold=True)
+    try:
+        out_disk = kern.compile_module_source_contracts(ModuleId("core"), HostPath(disk_core))
+        check(
+            out_disk.compiled_with == "core_subprocess"
+            and out_disk.version == "2.9.0.0"
+            and any(
+                isinstance(t, Mapping) and t.get("task_id") == "core.disk_only_probe"
+                for t in out_disk.tasks_index.get("tasks", [])
+            )
+            and isinstance(out_disk.contributes_schema, Mapping)
+            and "disk_only_ep" in out_disk.contributes_schema.get("points_schema", {}).get("properties", {}),
+            f"C1-Core must compile source/core/ from disk via subprocess: {out_disk}",
+        )
+        out_stub = kern.compile_module_source_contracts(ModuleId("core"), HostPath(stub_core))
+        check(out_stub.compiled_with == "core_builtin", f"Expected stub fallback core_builtin: {out_stub}")
+        out_real = kern.compile_module_source_contracts(ModuleId("core"), HostPath(CORE_SRC_ROOT))
+        daemon_start_tasks = [
+            t
+            for t in out_real.tasks_index.get("tasks", [])
+            if isinstance(t, Mapping) and t.get("task_id") == "core.daemon.start"
+        ]
+        check(
+            out_real.compiled_with == "core_subprocess"
+            and len(daemon_start_tasks) == 1
+            and any(
+                isinstance(o, Mapping) and o.get("long_name") == "ttl" and o.get("short") == "t"
+                for o in daemon_start_tasks[0].get("options", [])
+            ),
+            f"Real CORE_SRC_ROOT compile_contracts missing core_subprocess or daemon --ttl: {out_real.compiled_with}",
+        )
+    finally:
+        kern.close()
+
+
+def _verify_p1_daemon_ttl_protocol_check_and_core_self_migrate(tmp_root: Path) -> None:
+    # 1. DaemonStartInput --ttl / -t option parsing, validation, and [Internal] --supervisor help
+    check(CORE_BOOTSTRAP_PROTOCOL_VERSION == 2, f"Expected CORE_BOOTSTRAP_PROTOCOL_VERSION==2, got {CORE_BOOTSTRAP_PROTOCOL_VERSION}")
+    core_idx = compile_tasks_index(CoreSystemModule)
+    res_long = resolve_cli_invocation(extract_global_flags(("daemon", "start", "--console", "--ttl", "42.5")), (core_idx,))
+    check(
+        res_long.task_entry is not None
+        and res_long.task_entry.task_id == TaskId("core.daemon.start")
+        and res_long.normalized_input.get("ttl_sec") == 42.5
+        and res_long.normalized_input.get("console") is True,
+        f"Unexpected daemon start --ttl parse: {res_long}",
+    )
+    res_short = resolve_cli_invocation(extract_global_flags(("daemon", "start", "-d", "-t", "15")), (core_idx,))
+    check(
+        res_short.normalized_input.get("ttl_sec") == 15.0 and res_short.normalized_input.get("detach") is True,
+        f"Unexpected daemon start -t parse: {res_short}",
+    )
+    assert_raises_val_error(lambda: DaemonStartInput(ttl_sec=float("nan")))
+    check(DaemonStartInput(ttl_sec=0.0).ttl_sec == 0.0, "DaemonStartInput must accept 0.0 (disable TTL)")
+    cmd_tree = build_cli_command_tree((core_idx,))
+    help_txt = HelpRenderer(CallerMode.HUMAN_TTY).render_node(cmd_tree.children["daemon"].children["start"])
+    check(
+        "-t, --ttl" in help_txt and "[Internal]" in help_txt,
+        f"Expected -t/--ttl and [Internal] supervisor marker in daemon start help:\n{help_txt}",
+    )
+
+    # 2. BOOTSTRAP_PROTOCOL_VERSION mismatch detection in core_v2/yscb.py (stderr + --json -> exit 2)
+    proto_ws = tmp_root / "proto_mismatch_ws"
+    proto_core = proto_ws / ".yscb" / ".modules" / "core"
+    for rel in ("core/foundation", "core/surface/cli", "core/surface/bootstrap"):
+        (proto_core / rel).mkdir(parents=True, exist_ok=True)
+    (proto_ws / "yscb.config.json").write_text(
+        json.dumps(
+            {
+                "yscb_root": ".yscb",
+                "default_provider": str(tmp_root),
+                "installed_modules": {
+                    "core": {"version": "2.0.0.0", "provider": str(tmp_root), "installed_at": "2026-12-21T00:00:00Z"}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (proto_core / "manifest.json").write_text(
+        json.dumps({"schema_version": 2, "id": "core", "version": "2.0.0.0", "description": "mismatch core"}),
+        encoding="utf-8",
+    )
+    (proto_core / "core" / "__init__.py").write_text("", encoding="utf-8")
+    (proto_core / "core" / "foundation" / "__init__.py").write_text(
+        "class HostPath:\n    def __init__(self, p): self.p = str(p)\n", encoding="utf-8"
+    )
+    (proto_core / "core" / "surface" / "__init__.py").write_text("", encoding="utf-8")
+    (proto_core / "core" / "surface" / "bootstrap" / "__init__.py").write_text("", encoding="utf-8")
+    (proto_core / "core" / "surface" / "cli" / "__init__.py").write_text(
+        "CORE_BOOTSTRAP_PROTOCOL_VERSION = 999\n"
+        "def register_cli_kernel_factory(*a, **kw): pass\n"
+        "def main(*a, **kw): return 0\n",
+        encoding="utf-8",
+    )
+    sub_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "_YSCB_HOST_DIR")}
+    sub_env["YSCB_OFFLINE"] = "1"
+    cp_human = subprocess.run(
+        [sys.executable, "-X", "utf8", "-B", str(LAUNCHER_2_0_PATH), f"--host-dir={proto_ws}", "status"],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15.0,
+        check=False,
+    )
+    check(
+        cp_human.returncode == 2
+        and "Bootstrap protocol version mismatch" in cp_human.stderr
+        and "999" in cp_human.stderr
+        and "Remediation:" in cp_human.stderr,
+        f"Expected exit 2 + clear stderr mismatch message: rc={cp_human.returncode} out={cp_human.stdout!r} err={cp_human.stderr!r}",
+    )
+    cp_json = subprocess.run(
+        [sys.executable, "-X", "utf8", "-B", str(LAUNCHER_2_0_PATH), f"--host-dir={proto_ws}", "status", "--json"],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15.0,
+        check=False,
+    )
+    jdoc = json.loads(cp_json.stdout) if cp_json.stdout.strip() else {}
+    check(
+        cp_json.returncode == 2
+        and jdoc.get("ok") is False
+        and isinstance(jdoc.get("error"), Mapping)
+        and jdoc["error"].get("code") == "config_invalid"
+        and "mismatch" in str(jdoc["error"].get("message", "")).lower()
+        and bool(jdoc["error"].get("remediation")),
+        f"Expected exit 2 + JSON error envelope: rc={cp_json.returncode} out={cp_json.stdout!r} err={cp_json.stderr!r}",
+    )
+
+    # 3. Core self-migration runs in a fresh isolated child Python subprocess with newly deployed .modules/core
+    mig_ws = tmp_root / "core_self_mig_ws"
+    mig_yscb = mig_ws / ".yscb"
+    mig_core = mig_yscb / ".modules" / "core"
+    marker_file = mig_ws / "core_mig_marker.txt"
+    for rel in ("core/execution/runtime", "core/foundation", "core/surface/bootstrap", "core/surface/sdk"):
+        (mig_core / rel).mkdir(parents=True, exist_ok=True)
+    (mig_yscb / "config" / "core").mkdir(parents=True, exist_ok=True)
+    (mig_yscb / "config" / "core" / "config.project.json").write_text('{"project_root": "./"}', encoding="utf-8")
+    (mig_ws / "yscb.config.json").write_text(json.dumps({"yscb_root": ".yscb", "installed_modules": {}}), encoding="utf-8")
+    (mig_core / "core" / "__init__.py").write_text("", encoding="utf-8")
+    (mig_core / "core" / "execution" / "__init__.py").write_text("", encoding="utf-8")
+    (mig_core / "core" / "execution" / "runtime" / "__init__.py").write_text('CORE_MODULE_ID = "core"\n', encoding="utf-8")
+    (mig_core / "core" / "foundation" / "__init__.py").write_text(
+        "from contextlib import nullcontext\n"
+        "class HostPath:\n    def __init__(self, p): self.p = str(p)\n"
+        "class SemVer4:\n"
+        "    def __init__(self, s): self.s = s\n"
+        "    @classmethod\n    def parse(cls, s): return cls(s)\n"
+        "    def __str__(self): return self.s\n"
+        "class YscbError(Exception): pass\n"
+        "def guard_standard_streams(): return nullcontext()\n",
+        encoding="utf-8",
+    )
+    (mig_core / "core" / "surface" / "__init__.py").write_text("", encoding="utf-8")
+    (mig_core / "core" / "surface" / "sdk" / "__init__.py").write_text(
+        "class MigrationRequest:\n"
+        "    def __init__(self, *, old_version, new_version): self.old_version, self.new_version = old_version, new_version\n",
+        encoding="utf-8",
+    )
+    (mig_core / "core" / "surface" / "bootstrap" / "__init__.py").write_text(
+        "import os\nfrom pathlib import Path\n"
+        f"_MARKER = Path({str(marker_file)!r})\n"
+        "class _StubK:\n"
+        "    def invoke_internal_migration(self, mid, req, ctree):\n"
+        "        _MARKER.write_text(f'{mid}:{req.old_version}->{req.new_version}:{os.getpid()}:{ctree}', encoding='utf-8')\n"
+        "    def rebuild_tasks_index_cache(self): pass\n"
+        "    def close(self): pass\n"
+        "class WorkspaceKernelFactory:\n"
+        "    @staticmethod\n    def create(h, r, *, force_cold=True): return _StubK()\n",
+        encoding="utf-8",
+    )
+    k_mig = WorkspaceKernelFactory.create(HostPath(mig_ws), HostPath(mig_yscb), force_cold=True)
+    try:
+        _invoke_core_self_migration_subprocess(
+            k_mig,
+            MigrationRequest(old_version=SemVer4.parse("2.0.0.0"), new_version=SemVer4.parse("2.1.0.0")),
+            "ctree-mig-1",
+        )
+    finally:
+        k_mig.close()
+    check(marker_file.is_file(), "Expected fresh core self-migration subprocess to write marker file")
+    m_parts = marker_file.read_text(encoding="utf-8").split(":")
+    check(
+        len(m_parts) == 4
+        and m_parts[0] == "core"
+        and m_parts[1] == "2.0.0.0->2.1.0.0"
+        and int(m_parts[2]) != os.getpid()
+        and m_parts[3] == "ctree-mig-1",
+        f"Unexpected core self-migration subprocess marker: {m_parts}",
+    )
+
+
 from dev.testing import LogicalTestFixture
 
 
@@ -3200,3 +3642,12 @@ class TestSurfaceSdk(LogicalTestFixture):
 
     def test_space_scan_and_diff_deleted_space_path(self) -> None:
         _verify_space_scan_and_diff_deleted_space_path(self.temp_dir)
+
+    def test_a3_a4_union_config_visibility_and_scan(self) -> None:
+        _verify_a3_a4_union_config_visibility_and_scan(self.temp_dir)
+
+    def test_c1_core_compile_contracts_from_disk_source(self) -> None:
+        _verify_c1_core_compile_contracts_from_disk_source(self.temp_dir)
+
+    def test_p1_daemon_ttl_protocol_check_and_core_self_migrate(self) -> None:
+        _verify_p1_daemon_ttl_protocol_check_and_core_self_migrate(self.temp_dir)

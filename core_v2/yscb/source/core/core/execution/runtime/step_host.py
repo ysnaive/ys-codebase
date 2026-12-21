@@ -24,11 +24,11 @@ from core.execution.runtime.module_slot import LocalStepExecutionSpec, StepConte
 from core.execution.runtime.route_index import RouteIndexRegistry
 from core.execution.runtime.services import (
     InvocationCorrelationContext,
+    active_cross_workspace_call_scope,
     active_invocation_correlation_scope,
     active_step_invocation_scope,
     resolve_active_correlation,
 )
-from core.metadata.contributes import active_cross_workspace_call_scope
 from core.execution.runtime.turn_session import ActiveStepBinding, TurnSessionRegistry, merge_deadlines
 from core.execution.runtime.wire import (
     DaemonRpcInvokeReply, WorkerCallbackContext, WorkerCallbackEnvelope, WorkerCallbackReply,

@@ -66,6 +66,7 @@ PUBLIC_ENV_ALLOWLIST: Final[frozenset[str]] = frozenset(
         "YSCB_CI_APPROVE_GATED",
         "YSCB_PROFILE_MEM",
         "YSCB_TEST_SANDBOX",
+        "YSCB_AGENT_MODEL",
     }
 )
 TOOLCHAIN_ENV_ALLOWLIST: Final[frozenset[str]] = frozenset(

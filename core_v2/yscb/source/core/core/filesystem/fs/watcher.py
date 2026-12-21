@@ -33,6 +33,14 @@ DEFAULT_WATCHER_IGNORED_DIRS: Final[frozenset[str]] = frozenset(
         "build",
         "dist",
         "target",
+        ".yscb",
+        ".modules",
+        ".storage.local",
+        ".config.local",
+        ".snapshots",
+        ".mirror",
+        ".pytest_cache",
+        "__pycache__",
     }
 )
 

@@ -30,13 +30,12 @@ from core.execution.runtime.contracts import (
 )
 from core.execution.runtime.coordinator import PriorityHandle
 from core.execution.runtime.module_slot import LocalModuleSlotRegistry, ProtectedModuleLoader
-from core.execution.runtime.services import InvocationCorrelationContext
+from core.execution.runtime.services import BoundLocaleDialect, InvocationCorrelationContext
 from core.execution.runtime.wire import ModuleSdkCatalogEntry
 from core.execution.runtime.worker_pool import OneShotVenvHost
 from core.foundation.errors import ErrorCode, ErrorDetail, YscbError
 from core.foundation.observability import CancellationToken
 from core.foundation.primitives import HostPath, JsonObject, ModuleId, TaskId
-from core.metadata.contributes import BoundLocaleDialect
 
 
 def merge_deadlines(d1: Optional[float], d2: Optional[float]) -> Optional[float]:

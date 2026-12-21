@@ -1235,8 +1235,8 @@ def _verify_space_scanner_policies_racy_clean_and_cursors(suite_root: Path) -> N
         patched_batches = scanner.patch_paths(frozenset({HostPath(extra_py), HostPath(small_py)}))
         patched_ids = {b.space_id for b in patched_batches}
         check(
-            SpaceId("project", "code_full") in patched_ids,
-            f"Unscanned watch=True space missed by patch_paths: {patched_ids}",
+            SpaceId("project", "code_full") not in patched_ids,
+            f"Unscanned watch=True space must be skipped by patch_paths until explicitly scanned: {patched_ids}",
         )
         check(
             SpaceId("project", "code_unwatched") not in patched_ids,
@@ -4227,6 +4227,9 @@ class TestVfsStorageSpace(LogicalTestFixture):
     def test_readonly_policy_preserves_posix_exec_bits(self) -> None:
         _verify_readonly_policy_preserves_posix_exec_bits(self.temp_dir)
 
+    def test_task04_fts5_and_incremental_patch_paths(self) -> None:
+        _verify_task04_fts5_and_incremental_patch_paths(self.temp_dir)
+
 
 def _verify_readonly_policy_preserves_posix_exec_bits(base_root: Path) -> None:
     ro_dir = base_root / "ro_exec_bits"
@@ -4347,3 +4350,180 @@ def _verify_space_registry_dag_parallel_edges_and_errors(base_root: Path) -> Non
             ),
             ErrorCode.SPACE_CYCLE,
         )
+
+
+def _verify_task04_fts5_and_incremental_patch_paths(base_root: Path) -> None:
+    # 1. A1: SQLite FTS5 virtual table + optimize + bm25 MATCH query via SnapshotReader
+    ws = base_root / "task04_fts5_and_patch"
+    fx = _provision_vfs_hub(ws)
+    proj_hp = fx.project_root
+    if proj_hp is None:
+        raise RuntimeError("Expected project_root")
+    kern = fx.hub.for_kernel()
+
+    with ModuleDatabase(
+        kern,
+        "storage.local://core/fts5_test.db",
+        migrations=(
+            SchemaMigration(
+                version=1,
+                description="Create FTS5 virtual table",
+                sql_statements=("CREATE VIRTUAL TABLE docs USING fts5(title, body)",),
+            ),
+        ),
+    ) as fts_db:
+        with fts_db.write_transaction() as tx:
+            tx.execute(
+                "INSERT INTO docs(title, body) VALUES (?, ?)",
+                ("Alpha Architecture", "microkernel space scanner incremental patch"),
+            )
+            tx.execute(
+                "INSERT INTO docs(title, body) VALUES (?, ?)",
+                ("Beta Notes", "sqlite fts5 full text search ranking bm25"),
+            )
+            tx.execute("INSERT INTO docs(docs) VALUES('optimize')")
+            ver_row = tx.query_one("PRAGMA data_version")
+            check(ver_row is not None and isinstance(ver_row[0], int), f"PRAGMA data_version failed: {ver_row}")
+            expect_yscb_code(
+                lambda: tx.execute("PRAGMA data_version = 1"),
+                ErrorCode.ACCESS_DENIED,
+            )
+
+        with fts_db.read_snapshot() as snap:
+            rows = snap.query_all(
+                "SELECT title, bm25(docs) FROM docs WHERE docs MATCH ? ORDER BY bm25(docs)",
+                ("fts5",),
+            )
+            check(
+                len(rows) == 1 and rows[0][0] == "Beta Notes" and isinstance(rows[0][1], float),
+                f"FTS5 MATCH + bm25 query via SnapshotReader failed: {rows!r}",
+            )
+
+    # 2. C4: True O(k) incremental patch_paths for new files, multi-entry, composed/union, and skipping unscanned spaces
+    dir_a = proj_hp.path / "dir_a"
+    dir_b = proj_hp.path / "dir_b"
+    dir_c = proj_hp.path / "dir_c"
+    for d in (dir_a, dir_b, dir_c):
+        d.mkdir(parents=True, exist_ok=True)
+    (dir_a / "a1.py").write_text("a = 1\n", encoding="utf-8")
+    (dir_b / "b1.py").write_text("b = 1\n", encoding="utf-8")
+    (dir_c / "c1.py").write_text("c = 1\n", encoding="utf-8")
+
+    unscanned_spec = SpaceSpec(
+        space_id=SpaceId("project", "unscanned_sp"),
+        entries=(SemanticUri.parse("project://dir_a"),),
+        include=("*.py",),
+        watch=True,
+    )
+    single_spec = SpaceSpec(
+        space_id=SpaceId("project", "single_sp"),
+        entries=(SemanticUri.parse("project://dir_c"),),
+        include=("*.py",),
+        watch=True,
+    )
+    multi_spec = SpaceSpec(
+        space_id=SpaceId("project", "multi_sp"),
+        entries=(SemanticUri.parse("project://dir_a"), SemanticUri.parse("project://dir_b")),
+        include=("*.py",),
+        watch=True,
+    )
+    excl_spec = SpaceSpec(
+        space_id=SpaceId("project", "excl_sp"),
+        entries=(SemanticUri.parse("project://dir_b"),),
+        include=("skip_*.py",),
+        watch=False,
+    )
+    composed_spec = SpaceSpec(
+        space_id=SpaceId("project", "composed_sp"),
+        compose=("project/single_sp", "project/multi_sp", "!project/excl_sp"),
+        watch=True,
+    )
+
+    with ModuleDatabase(kern, "storage.local://core/space/c4_inc.db") as c4_db:
+        c4_reg = SpaceRegistry(
+            kern,
+            c4_db,
+            static_specs=(unscanned_spec, single_spec, multi_spec, excl_spec, composed_spec),
+        )
+        c4_scanner = SpaceScanner(c4_reg, c4_db)
+        _ = c4_scanner.scan("project/single_sp")
+        _ = c4_scanner.scan("project/multi_sp")
+        _ = c4_scanner.scan("project/composed_sp")
+        _ = c4_scanner.scan("single_sp")
+        # Leave project/unscanned_sp unscanned!
+        with c4_scanner.consume_diff("project/composed_sp", "c4_cons") as init_b:
+            check(len(init_b.added) == 3 and init_b.to_gen == SnapshotGen(1))
+
+        new_a2 = dir_a / "a2.py"
+        new_b2 = dir_b / "b2.py"
+        new_skip = dir_b / "skip_me.py"
+        new_c2 = dir_c / "c2.py"
+        new_a2.write_text("a = 2\n", encoding="utf-8")
+        new_b2.write_text("b = 2\n", encoding="utf-8")
+        new_skip.write_text("skip = 1\n", encoding="utf-8")
+        new_c2.write_text("c = 2\n", encoding="utf-8")
+
+        scandir_calls = [0]
+        orig_scandir = os.scandir
+
+        def _counting_scandir(p: object):
+            scandir_calls[0] += 1
+            return orig_scandir(str(p))
+
+        with mock.patch("core.filesystem.space.registry.os.scandir", side_effect=_counting_scandir):
+            b_add = c4_scanner.patch_paths(
+                frozenset({HostPath(new_a2), HostPath(new_b2), HostPath(new_skip), HostPath(new_c2)})
+            )
+        check(
+            scandir_calls[0] == 0,
+            f"patch_paths fell back to full scandir ({scandir_calls[0]} calls) on new files / multi-entry / composed spaces!",
+        )
+        by_sid = {b.space_id: b for b in b_add}
+        check(
+            SpaceId("project", "unscanned_sp") not in by_sid
+            and c4_scanner.status("project/unscanned_sp").generation == SnapshotGen(0),
+            f"Unscanned space must be skipped by patch_paths: {by_sid}",
+        )
+        check(
+            by_sid[SpaceId("project", "multi_sp")].added
+            == (SpacePath("dir_a/a2.py"), SpacePath("dir_b/b2.py"), SpacePath("dir_b/skip_me.py")),
+            f"Multi-entry incremental patch added mismatch: {by_sid.get(SpaceId('project', 'multi_sp'))}",
+        )
+        check(
+            by_sid[SpaceId("project", "composed_sp")].added
+            == (SpacePath("dir_a/a2.py"), SpacePath("dir_b/b2.py"), SpacePath("dir_c/c2.py")),
+            f"Composed incremental patch added mismatch (neg_compose exclusion failed?): {by_sid.get(SpaceId('project', 'composed_sp'))}",
+        )
+        check(
+            by_sid[SpaceId("", "single_sp")].added == (SpacePath("dir_c/c2.py"),),
+            f"Synthesized union space incremental patch failed: {by_sid.get(SpaceId('', 'single_sp'))}",
+        )
+
+        # Modify + delete incrementally with zero scandir calls
+        new_a2.write_text("a = 222\n", encoding="utf-8")
+        (dir_b / "b1.py").unlink()
+        with mock.patch("core.filesystem.space.registry.os.scandir", side_effect=_counting_scandir):
+            b_mod_del = c4_scanner.patch_paths(frozenset({HostPath(new_a2), HostPath(dir_b / "b1.py")}))
+        check(scandir_calls[0] == 0, f"Modify/delete patch_paths unexpectedly triggered scandir: {scandir_calls[0]}")
+        comp_md = next(b for b in b_mod_del if b.space_id == SpaceId("project", "composed_sp"))
+        check(
+            comp_md.modified == (SpacePath("dir_a/a2.py"),)
+            and comp_md.deleted == (SpacePath("dir_b/b1.py"),)
+            and comp_md.to_gen == SnapshotGen(3),
+            f"Composed modify/delete patch mismatch: {comp_md}",
+        )
+        cons_diff = c4_scanner.diff("project/composed_sp", "c4_cons")
+        check(
+            cons_diff.from_gen == SnapshotGen(1)
+            and cons_diff.to_gen == SnapshotGen(3)
+            and cons_diff.added == (SpacePath("dir_a/a2.py"), SpacePath("dir_b/b2.py"), SpacePath("dir_c/c2.py"))
+            and cons_diff.deleted == (SpacePath("dir_b/b1.py"),),
+            f"Consumer diff after incremental patches mismatch: {cons_diff}",
+        )
+
+        # .gitignore change triggers fallback scan as expected
+        gi_file = proj_hp.path / ".gitignore"
+        gi_file.write_text("*.tmp\n", encoding="utf-8")
+        with mock.patch("core.filesystem.space.registry.os.scandir", side_effect=_counting_scandir):
+            _ = c4_scanner.patch_paths(frozenset({HostPath(gi_file)}))
+        check(scandir_calls[0] > 0, "Expected .gitignore mutation to trigger fallback scan")

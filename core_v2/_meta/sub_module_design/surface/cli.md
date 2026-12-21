@@ -167,6 +167,7 @@ _TCliDispOut = TypeVar("_TCliDispOut")
 
 CLI_DEFAULT_PROVIDER_URL: Final[str] = 'https://raw.githubusercontent.com/ysnaive/ys-codebase/releases'
 CLI_DEFAULT_SELF_UPDATE_URL: Final[str] = 'https://raw.githubusercontent.com/ysnaive/ys-codebase/releases/yscb.py'
+CORE_BOOTSTRAP_PROTOCOL_VERSION: Final[int] = 2
 CliKernelFactoryFn = Callable[[HostPath, HostPath, bool], CliKernelSession]
 TASKS_INDEX_SCHEMA_VERSION: Final[int] = 2
 
@@ -478,7 +479,7 @@ class WorkspaceTasksIndexCache:
 
     def load_all(self, *, force_rebuild: bool=False) -> tuple[ModuleTasksIndex, ...]:
         ...
-__all__: tuple[str, ...] = ('ApprovalTokenStore', 'CLI_DEFAULT_PROVIDER_URL', 'CLI_DEFAULT_SELF_UPDATE_URL', 'CallerEnvironment', 'CallerMode', 'CliArgSpec', 'CliCommandNode', 'CliDispatcherPort', 'CliInputStream', 'CliKernelFactoryFn', 'CliKernelSession', 'CliOptionSpec', 'CliOutputStream', 'CliRouteKind', 'CliRouteResolution', 'CliSubscriptionSpec', 'GlobalCliFlags', 'HelpRenderer', 'IndexedTaskEntry', 'ModuleTasksIndex', 'PendingApprovalRecord', 'SecurityGateResult', 'TASKS_INDEX_SCHEMA_VERSION', 'WorkspaceTasksIndexCache', 'build_cli_command_tree', 'compile_tasks_index', 'compute_approval_args_hash', 'detect_caller_environment', 'detect_caller_mode', 'evaluate_security_gate', 'extract_global_flags', 'main', 'register_cli_kernel_factory', 'render_task_help', 'resolve_cli_invocation')
+__all__: tuple[str, ...] = ('ApprovalTokenStore', 'CLI_DEFAULT_PROVIDER_URL', 'CLI_DEFAULT_SELF_UPDATE_URL', 'CORE_BOOTSTRAP_PROTOCOL_VERSION', 'CallerEnvironment', 'CallerMode', 'CliArgSpec', 'CliCommandNode', 'CliDispatcherPort', 'CliInputStream', 'CliKernelFactoryFn', 'CliKernelSession', 'CliOptionSpec', 'CliOutputStream', 'CliRouteKind', 'CliRouteResolution', 'CliSubscriptionSpec', 'GlobalCliFlags', 'HelpRenderer', 'IndexedTaskEntry', 'ModuleTasksIndex', 'PendingApprovalRecord', 'SecurityGateResult', 'TASKS_INDEX_SCHEMA_VERSION', 'WorkspaceTasksIndexCache', 'build_cli_command_tree', 'compile_tasks_index', 'compute_approval_args_hash', 'detect_caller_environment', 'detect_caller_mode', 'evaluate_security_gate', 'extract_global_flags', 'main', 'register_cli_kernel_factory', 'render_task_help', 'resolve_cli_invocation')
 ```
 
 ---

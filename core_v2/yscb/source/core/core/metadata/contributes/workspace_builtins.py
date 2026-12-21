@@ -1,17 +1,14 @@
-"""職責：定義內建擴充點、SDK 弱引用表、跨工作區 TLS 棧、保留路徑守門與清單／語系載入；不做拓撲聚合。
+"""職責：定義內建擴充點、保留路徑守門與清單／語系載入；不做拓撲聚合與執行期服務註冊。
 信任：HostPath/ConfigStore 已驗型別；manifest/語系 JSON 與候選路徑不可信，強制 O_NOFOLLOW 與限額檢查。
-並發與 I/O：各註冊表以獨立 Lock 護弱引用且鎖內無 I/O；TLS 棧執行緒隔離；掃描皆唯讀。
+並發與 I/O：全無可變全域狀態且掃描皆唯讀。
 """
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from dataclasses import dataclass
 import os
 from pathlib import Path
-import threading
-from typing import Callable, ClassVar, Final, Iterator, Mapping, Optional, Sequence, TypeAlias
-import weakref
+from typing import Final, Mapping, Optional
 
 from core.filesystem.fs import (
     MAX_JSON_FILE_BYTES,
@@ -33,262 +30,6 @@ from core.metadata.contributes.spec import ExtensionPointSpec, MergeStrategy
 
 _CORE_ID: Final[ModuleId] = ModuleId("core")
 _MODULES_DIR: Final[str] = ".modules"
-
-SdkCoreSessionFactory: TypeAlias = Callable[
-    [HostPath, HostPath],
-    Optional[tuple[object, Callable[[], None]]],
-]
-SdkChildDispatcherFactory: TypeAlias = Callable[
-    [Optional[HostPath], HostPath],
-    Optional[tuple[Callable[[HostPath], object], Callable[[], None]]],
-]
-
-
-# Why: 以 WeakKeyDictionary 解耦跨層回呼，避免反向匯入與碰 obj._private 且防洩漏。
-class _SdkCoreSessionRegistry:
-    """SDK 控制反轉註冊表。Post-init Invariants：受 _LOCK 保護且僅持弱引用。"""
-
-    _LOCK: ClassVar[threading.Lock] = threading.Lock()
-    _FACTORY: ClassVar[Optional[SdkCoreSessionFactory]] = None
-    _CHILD_DISP_FACTORY: ClassVar[Optional[SdkChildDispatcherFactory]] = None
-    _POST_CALL_HOOKS: ClassVar[weakref.WeakKeyDictionary[object, Callable[[], None]]] = weakref.WeakKeyDictionary()
-    _DISPATCHER_BINDERS: ClassVar[weakref.WeakKeyDictionary[object, Callable[[object], None]]] = (
-        weakref.WeakKeyDictionary()
-    )
-    _MODULES_BINDERS: ClassVar[weakref.WeakKeyDictionary[object, Callable[[Sequence[object]], None]]] = (
-        weakref.WeakKeyDictionary()
-    )
-    _MODULE_CONTRACTS: ClassVar[
-        weakref.WeakKeyDictionary[object, tuple[Optional[type[object]], tuple[ExtensionPointSpec[object], ...]]]
-    ] = weakref.WeakKeyDictionary()
-
-    @classmethod
-    def register(cls, factory: Optional[SdkCoreSessionFactory]) -> None:
-        """可選 SdkCoreSessionFactory -> 驗 callable 持 _LOCK 寫 _FACTORY（無I/O） -> 非可呼叫拋 TypeError。"""
-        if factory is not None and not callable(factory):
-            raise TypeError("SdkCoreSessionFactory must be callable or None")
-        with cls._LOCK:
-            cls._FACTORY = factory
-
-    @classmethod
-    def resolve(cls) -> Optional[SdkCoreSessionFactory]:
-        """無參數 -> 持 _LOCK 讀 _FACTORY（無I/O） -> 回傳 SdkCoreSessionFactory 或 None 不拋錯。"""
-        with cls._LOCK:
-            return cls._FACTORY
-
-    @classmethod
-    def register_child_factory(cls, factory: Optional[SdkChildDispatcherFactory]) -> None:
-        """可選 SdkChildDispatcherFactory -> 驗 callable 持 _LOCK 寫 _CHILD_DISP_FACTORY（無I/O） -> 違規拋 TypeError。"""
-        if factory is not None and not callable(factory):
-            raise TypeError("SdkChildDispatcherFactory must be callable or None")
-        with cls._LOCK:
-            cls._CHILD_DISP_FACTORY = factory
-
-    @classmethod
-    def resolve_child_factory(cls) -> Optional[SdkChildDispatcherFactory]:
-        """無參數 -> 持 _LOCK 讀 _CHILD_DISP_FACTORY（無I/O） -> 回傳 SdkChildDispatcherFactory 或 None。"""
-        with cls._LOCK:
-            return cls._CHILD_DISP_FACTORY
-
-    @classmethod
-    def register_post_call_hook(cls, core_module: object, hook: Callable[[], None]) -> None:
-        """core_module 與 hook -> 驗 callable 持 _LOCK 寫 _POST_CALL_HOOKS（無I/O） -> 違規拋 TypeError。"""
-        if not callable(hook):
-            raise TypeError("SDK core post-call hook must be callable")
-        with cls._LOCK:
-            cls._POST_CALL_HOOKS[core_module] = hook
-
-    @classmethod
-    def resolve_post_call_hook(cls, core_module: object) -> Optional[Callable[[], None]]:
-        """core_module -> 持 _LOCK 查 _POST_CALL_HOOKS（無I/O） -> 回傳掛鉤或 None，不可弱引用拋 TypeError。"""
-        with cls._LOCK:
-            return cls._POST_CALL_HOOKS.get(core_module)
-
-    @classmethod
-    def register_dispatcher_binder(cls, core_module: object, binder: Callable[[object], None]) -> None:
-        """core_module 與 binder -> 驗 callable 持 _LOCK 寫 _DISPATCHER_BINDERS（無I/O） -> 違規拋 TypeError。"""
-        if not callable(binder):
-            raise TypeError("SDK core dispatcher binder must be callable")
-        with cls._LOCK:
-            cls._DISPATCHER_BINDERS[core_module] = binder
-
-    @classmethod
-    def resolve_dispatcher_binder(cls, core_module: object) -> Optional[Callable[[object], None]]:
-        """core_module -> 持 _LOCK 查 _DISPATCHER_BINDERS（無I/O） -> 回傳 binder 或 None，不可弱引用拋 TypeError。"""
-        with cls._LOCK:
-            return cls._DISPATCHER_BINDERS.get(core_module)
-
-    @classmethod
-    def register_modules_binder(cls, core_module: object, binder: Callable[[Sequence[object]], None]) -> None:
-        """core_module 與 binder -> 驗 callable 持 _LOCK 寫 _MODULES_BINDERS（無I/O） -> 違規拋 TypeError。"""
-        if not callable(binder):
-            raise TypeError("SDK core modules binder must be callable")
-        with cls._LOCK:
-            cls._MODULES_BINDERS[core_module] = binder
-
-    @classmethod
-    def resolve_modules_binder(cls, core_module: object) -> Optional[Callable[[Sequence[object]], None]]:
-        """core_module -> 持 _LOCK 查 _MODULES_BINDERS（無I/O） -> 回傳 binder 或 None，不可弱引用拋 TypeError。"""
-        with cls._LOCK:
-            return cls._MODULES_BINDERS.get(core_module)
-
-    @classmethod
-    def register_contracts(
-        cls,
-        yscb_module: object,
-        config_type: Optional[type[object]],
-        extension_points: Sequence[ExtensionPointSpec[object]],
-    ) -> None:
-        """yscb_module、config_type 與擴充點 -> 轉 tuple 持 _LOCK 寫 _MODULE_CONTRACTS（無I/O） -> 違規拋 TypeError。"""
-        with cls._LOCK:
-            cls._MODULE_CONTRACTS[yscb_module] = (config_type, tuple(extension_points))
-
-    @classmethod
-    def lookup_contracts(
-        cls, yscb_module: object,
-    ) -> tuple[Optional[type[object]], tuple[ExtensionPointSpec[object], ...]]:
-        """yscb_module -> 持 _LOCK 查 _MODULE_CONTRACTS（無I/O） -> 回傳契約二元組，未命中回傳 (None, ())。"""
-        with cls._LOCK:
-            found = cls._MODULE_CONTRACTS.get(yscb_module)
-        return found if found is not None else (None, ())
-
-
-def register_sdk_core_session_factory(factory: Optional[SdkCoreSessionFactory]) -> None:
-    """SdkCoreSessionFactory 或 None -> 委派 Registry.register 加鎖寫入（無I/O） -> 非可呼叫拋 TypeError。"""
-    _SdkCoreSessionRegistry.register(factory)
-
-
-def resolve_sdk_core_session_factory() -> Optional[SdkCoreSessionFactory]:
-    """無參數 -> 委派 Registry.resolve 加鎖讀會話工廠（無I/O） -> 回傳已註冊工廠或 None 不拋錯。"""
-    return _SdkCoreSessionRegistry.resolve()
-
-
-def register_sdk_child_dispatcher_factory(factory: Optional[SdkChildDispatcherFactory]) -> None:
-    """SdkChildDispatcherFactory 或 None -> 委派 register_child_factory 加鎖設定（無I/O） -> 違規拋 TypeError。"""
-    _SdkCoreSessionRegistry.register_child_factory(factory)
-
-
-def resolve_sdk_child_dispatcher_factory() -> Optional[SdkChildDispatcherFactory]:
-    """無參數 -> 委派 resolve_child_factory 加鎖讀子派發器工廠（無I/O） -> 回傳工廠或 None 不拋錯。"""
-    return _SdkCoreSessionRegistry.resolve_child_factory()
-
-
-def register_sdk_core_post_call_hook(core_module: object, hook: Callable[[], None]) -> None:
-    """CoreSystemModule 與 hook -> 委派 register_post_call_hook 加鎖綁定（無I/O） -> 違規拋 TypeError。"""
-    _SdkCoreSessionRegistry.register_post_call_hook(core_module, hook)
-
-
-def resolve_sdk_core_post_call_hook(core_module: object) -> Optional[Callable[[], None]]:
-    """CoreSystemModule -> 委派 resolve_post_call_hook 加鎖查表（無I/O） -> 回傳同步掛鉤或 None。"""
-    return _SdkCoreSessionRegistry.resolve_post_call_hook(core_module)
-
-
-def register_sdk_core_dispatcher_binder(core_module: object, binder: Callable[[object], None]) -> None:
-    """CoreSystemModule 與 binder -> 委派 register_dispatcher_binder 加鎖綁定（無I/O） -> 違規拋 TypeError。"""
-    _SdkCoreSessionRegistry.register_dispatcher_binder(core_module, binder)
-
-
-def resolve_sdk_core_dispatcher_binder(core_module: object) -> Optional[Callable[[object], None]]:
-    """CoreSystemModule -> 委派 resolve_dispatcher_binder 加鎖查表（無I/O） -> 回傳派發器 binder 或 None。"""
-    return _SdkCoreSessionRegistry.resolve_dispatcher_binder(core_module)
-
-
-def register_sdk_core_modules_binder(core_module: object, binder: Callable[[Sequence[object]], None]) -> None:
-    """CoreSystemModule 與 binder -> 委派 register_modules_binder 加鎖綁定（無I/O） -> 違規拋 TypeError。"""
-    _SdkCoreSessionRegistry.register_modules_binder(core_module, binder)
-
-
-def resolve_sdk_core_modules_binder(core_module: object) -> Optional[Callable[[Sequence[object]], None]]:
-    """CoreSystemModule -> 委派 resolve_modules_binder 加鎖查表（無I/O） -> 回傳模組 binder 或 None。"""
-    return _SdkCoreSessionRegistry.resolve_modules_binder(core_module)
-
-
-def register_compiled_module_contracts(
-    yscb_module: object,
-    *,
-    config_type: Optional[type[object]] = None,
-    extension_points: Sequence[ExtensionPointSpec[object]] = (),
-) -> None:
-    """YscbModule、config_type 與擴充點 -> 委派 register_contracts 加鎖綁定（無I/O） -> 違規拋 TypeError。"""
-    _SdkCoreSessionRegistry.register_contracts(yscb_module, config_type, extension_points)
-
-
-def lookup_compiled_module_contracts(
-    yscb_module: object,
-) -> tuple[Optional[type[object]], tuple[ExtensionPointSpec[object], ...]]:
-    """YscbModule -> 委派 lookup_contracts 加鎖查組態與擴充點（無I/O） -> 未註冊回傳 (None, ())。"""
-    return _SdkCoreSessionRegistry.lookup_contracts(yscb_module)
-
-
-class _ManagedChildDispatcherRegistry:
-    """納管子派發器註冊表。Post-init Invariants：受 _LOCK 保護且僅持 WeakSet。"""
-
-    _LOCK: ClassVar[threading.Lock] = threading.Lock()
-    _INSTANCES: ClassVar[weakref.WeakSet[object]] = weakref.WeakSet()
-
-    @classmethod
-    def register(cls, dispatcher: object) -> None:
-        """可弱引用子 dispatcher -> 持 _LOCK 加入 _INSTANCES 弱集合（無I/O） -> 不可弱引用拋 TypeError。"""
-        with cls._LOCK:
-            cls._INSTANCES.add(dispatcher)
-
-    @classmethod
-    def contains(cls, dispatcher: object) -> bool:
-        """dispatcher -> 持 _LOCK 查是否於 _INSTANCES 弱集合（無I/O） -> 回傳 bool，不可弱引用拋 TypeError。"""
-        with cls._LOCK:
-            return dispatcher in cls._INSTANCES
-
-
-def register_managed_child_dispatcher(dispatcher: object) -> None:
-    """子 RuntimeDispatcher -> 委派 Registry.register 加鎖標記納管（無I/O） -> 不可弱引用拋 TypeError。"""
-    _ManagedChildDispatcherRegistry.register(dispatcher)
-
-
-def is_managed_child_dispatcher(dispatcher: object) -> bool:
-    """dispatcher -> 委派 Registry.contains 加鎖查詢弱集合（無I/O） -> 回傳是否屬父內核納管 bool。"""
-    return _ManagedChildDispatcherRegistry.contains(dispatcher)
-
-
-class _CrossWorkspaceCallTls(threading.local):
-    """跨工作區 TLS 容器。Post-init Invariants：各執行緒獨立 list[bool]，零共享。"""
-    def __init__(self) -> None:
-        """執行緒首次存取觸發 -> 初始化父類並建空 flags: list[bool]（無鎖無I/O） -> 保證空棧不拋錯。"""
-        super().__init__()
-        self.flags: list[bool] = []
-
-
-# Why: 靜態守門禁止模組頂層直接呼叫自訂可變容器建構子，須以 Holder + _LOCK 惰性建立 TLS 實例。
-class _CrossWorkspaceCallHolder:
-    """_CrossWorkspaceCallTls 持有器。Post-init Invariants：_TLS 建立後恆非空。"""
-
-    _TLS: ClassVar[Optional[_CrossWorkspaceCallTls]] = None
-    _LOCK: ClassVar[threading.Lock] = threading.Lock()
-
-    @classmethod
-    def flags(cls) -> list[bool]:
-        """無參數 -> 以 _LOCK 雙重檢查建立 _TLS 並取當前執行緒 flags（無I/O） -> 回傳 list[bool] 不拋錯。"""
-        if cls._TLS is None:
-            with cls._LOCK:
-                if cls._TLS is None:
-                    cls._TLS = _CrossWorkspaceCallTls()
-        return cls._TLS.flags
-
-
-@contextmanager
-def active_cross_workspace_call_scope(is_cross_workspace: bool) -> Iterator[None]:
-    """is_cross_workspace 旗標 -> 壓入當前執行緒 TLS 棧並於 finally 彈出（無I/O） -> 保證巢狀例外安全。"""
-    stack = _CrossWorkspaceCallHolder.flags()
-    stack.append(bool(is_cross_workspace))
-    try:
-        yield
-    finally:
-        stack.pop()
-
-
-def is_active_cross_workspace_call() -> bool:
-    """無參數 -> 讀當前執行緒 TLS 棧頂（無I/O） -> 棧頂為真回傳 True，空棧或為假回傳 False。"""
-    stack = _CrossWorkspaceCallHolder.flags()
-    return bool(stack[-1]) if stack else False
 
 
 _PROTECTED_YSCB_SUBTREES: Final[tuple[str, ...]] = (
@@ -670,28 +411,10 @@ def load_workspace_locale_catalog(
 __all__ = (
     "CoreSpaceContribution",
     "CoreUriSchemeContribution",
-    "SdkChildDispatcherFactory",
-    "SdkCoreSessionFactory",
-    "active_cross_workspace_call_scope",
     "core_builtin_extension_points",
     "discover_installed_manifests_map",
-    "is_active_cross_workspace_call",
     "is_control_plane_reserved_path",
-    "is_managed_child_dispatcher",
     "load_workspace_locale_catalog",
-    "lookup_compiled_module_contracts",
     "parse_locale_chain_tokens",
-    "register_compiled_module_contracts",
-    "register_managed_child_dispatcher",
-    "register_sdk_child_dispatcher_factory",
-    "register_sdk_core_dispatcher_binder",
-    "register_sdk_core_modules_binder",
-    "register_sdk_core_post_call_hook",
-    "register_sdk_core_session_factory",
-    "resolve_sdk_child_dispatcher_factory",
-    "resolve_sdk_core_dispatcher_binder",
-    "resolve_sdk_core_modules_binder",
-    "resolve_sdk_core_post_call_hook",
-    "resolve_sdk_core_session_factory",
     "scan_workspace_locale_dictionaries",
 )

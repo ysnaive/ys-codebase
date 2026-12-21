@@ -14,8 +14,7 @@ import re
 import stat
 import threading
 import time
-from typing import BinaryIO, ClassVar, Final, Iterator, Optional, Protocol
-from weakref import WeakKeyDictionary
+from typing import BinaryIO, Final, Iterator, Optional, Protocol
 
 from core.filesystem.fs import (
     BeforeReplaceHook,
@@ -374,8 +373,9 @@ def _physical_write_bytes_atomic(
     *,
     before_replace: Optional[BeforeReplaceHook] = None,
     expose_path: bool = True,
+    executable: Optional[bool] = None,
 ) -> None:
-    """輸入 scheme、root_dir、uri、data: bytes、before_replace 與 expose_path -> 解析非根目標（config.local 強制 0o700 父鏈與 0o600 檔案權限／Win32 DACL）並呼叫 atomic_write_bytes -> 回傳 None，目錄拋 IsADirectoryError。"""
+    """輸入 scheme、root_dir、uri、data: bytes、before_replace、expose_path 與 executable -> 解析非根目標（config.local 強制 0o700 父鏈與 0o600 檔案權限／Win32 DACL）並呼叫 atomic_write_bytes -> 回傳 None，目錄拋 IsADirectoryError。"""
     if not isinstance(data, bytes):
         raise ValueError(f"write_bytes_atomic requires plain bytes, got {type(data).__name__}")
     target = _resolve_physical_dir_target(scheme, root_dir, uri, allow_root=False)
@@ -392,6 +392,7 @@ def _physical_write_bytes_atomic(
             data,
             before_replace=before_replace,
             file_mode=0o600 if is_private_scheme else None,
+            executable=executable,
         )
     except YscbError as exc:
         if exc.detail.code == ErrorCode.SECURITY_GATED:
@@ -536,74 +537,17 @@ def _physical_mkdir(
         raise YscbError(ErrorCode.ACCESS_DENIED, f"Directory path traverses symlink after mkdir: {err_target}")
 
 
-class _VfsProviderInternals:
-    """保存 PhysicalDirectoryProvider 根目錄之內部表。以 WeakKeyDictionary 免阻礙 GC，供 KernelVfs 旁路公開能力遮罩。"""
-    physical_roots: ClassVar[WeakKeyDictionary[PhysicalDirectoryProvider, tuple[str, HostPath]]] = WeakKeyDictionary()
-
-    @classmethod
-    def register_physical(cls, inst: PhysicalDirectoryProvider, scheme: str, root_dir: HostPath) -> None:
-        """輸入已驗證 PhysicalDirectoryProvider、scheme 與 root_dir: HostPath -> 存入 WeakKeyDictionary（無 I/O）-> 回傳 None 供特權反查。"""
-        cls.physical_roots[inst] = (scheme, root_dir)
-
-    @classmethod
-    def resolve_unmasked(cls, prov: VfsProvider, uri: SemanticUri) -> Optional[HostPath]:
-        """輸入 prov: VfsProvider 與 uri: SemanticUri -> 實體後端旁路 PHYSICAL_PATH 解析 HostPath，餘呼 try_get_physical_path -> 回傳 Optional[HostPath]。"""
-        if isinstance(prov, PhysicalDirectoryProvider):
-            meta = cls.physical_roots.get(prov)
-            if meta is not None:
-                return _resolve_physical_dir_target(meta[0], meta[1], uri, allow_root=True)
-        return prov.try_get_physical_path(uri)
-
-    @classmethod
-    def kernel_write_bytes_atomic(
-        cls,
-        prov: VfsProvider,
-        uri: SemanticUri,
-        data: bytes,
-        *,
-        before_replace: Optional[BeforeReplaceHook] = None,
-    ) -> None:
-        """輸入 prov: VfsProvider、uri、data: bytes 與 before_replace -> 實體後端直呼 _physical_write_bytes_atomic 旁路唯讀 -> 回傳 None，餘呼公開方法。"""
-        if isinstance(prov, PhysicalDirectoryProvider):
-            meta = cls.physical_roots.get(prov)
-            if meta is not None:
-                _physical_write_bytes_atomic(meta[0], meta[1], uri, data, before_replace=before_replace)
-                return
-        prov.write_bytes_atomic(uri, data, before_replace=before_replace)
-
-    @classmethod
-    def kernel_delete(cls, prov: VfsProvider, uri: SemanticUri, *, recursive: bool = False) -> bool:
-        """輸入 prov: VfsProvider、非根 uri 與 recursive: bool -> 實體後端直呼 _physical_delete 旁路 WRITABLE -> 回傳 bool，餘委派公開 delete。"""
-        if isinstance(prov, PhysicalDirectoryProvider):
-            meta = cls.physical_roots.get(prov)
-            if meta is not None:
-                return _physical_delete(meta[0], meta[1], uri, recursive=recursive)
-        return prov.delete(uri, recursive=recursive)
-
-    @classmethod
-    def kernel_move(cls, prov: VfsProvider, src: SemanticUri, dst: SemanticUri) -> None:
-        """輸入 prov: VfsProvider 與非根 src, dst: SemanticUri -> 實體後端直呼 _physical_move 旁路 WRITABLE -> 回傳 None，餘委派公開 move。"""
-        if isinstance(prov, PhysicalDirectoryProvider):
-            meta = cls.physical_roots.get(prov)
-            if meta is not None:
-                _physical_move(meta[0], meta[1], src, dst)
-                return
-        prov.move(src, dst)
-
-    @classmethod
-    def kernel_mkdir(cls, prov: VfsProvider, uri: SemanticUri, *, parents: bool = True) -> None:
-        """輸入 prov: VfsProvider、uri 與 parents: bool -> 實體後端直呼 _physical_mkdir 旁路 WRITABLE -> 回傳 None，餘委派公開 mkdir，衝突拋 FileExistsError。"""
-        if isinstance(prov, PhysicalDirectoryProvider):
-            meta = cls.physical_roots.get(prov)
-            if meta is not None:
-                _physical_mkdir(meta[0], meta[1], uri, parents=parents)
-                return
-        prov.mkdir(uri, parents=parents)
+def _physical_provider_coords(prov: PhysicalDirectoryProvider) -> tuple[str, HostPath]:
+    """輸入 PhysicalDirectoryProvider -> 讀取內部 (scheme, root_dir) 供本模組特權旁路函式使用（無鎖無 I/O）-> 回傳 (str, HostPath)。"""
+    return (prov._scheme, prov._root_dir)
 
 
 def vfs_try_resolve_unmasked_host_path(prov: VfsProvider, uri: SemanticUri) -> Optional[HostPath]:
-    """輸入 prov: VfsProvider 與 uri: SemanticUri（KernelVfs 專用）-> 委派 resolve_unmasked 旁路遮罩解析 -> 回傳 Optional[HostPath]，越界拋 ACCESS_DENIED。"""
-    return _VfsProviderInternals.resolve_unmasked(prov, uri)
+    """輸入 prov: VfsProvider 與 uri: SemanticUri（KernelVfs 專用）-> 實體後端旁路 PHYSICAL_PATH 遮罩解析 -> 回傳 Optional[HostPath]，越界拋 ACCESS_DENIED。"""
+    if isinstance(prov, PhysicalDirectoryProvider):
+        scheme, root_dir = _physical_provider_coords(prov)
+        return _resolve_physical_dir_target(scheme, root_dir, uri, allow_root=True)
+    return prov.try_get_physical_path(uri)
 
 
 def vfs_kernel_write_bytes_atomic(
@@ -612,24 +556,69 @@ def vfs_kernel_write_bytes_atomic(
     data: bytes,
     *,
     before_replace: Optional[BeforeReplaceHook] = None,
+    executable: Optional[bool] = None,
 ) -> None:
-    """輸入 prov: VfsProvider, uri, data: bytes, before_replace -> 委派 kernel_write_bytes_atomic 旁路實體唯讀 -> 回傳 None，虛擬唯讀拋 READONLY_VIOLATION。"""
-    _VfsProviderInternals.kernel_write_bytes_atomic(prov, uri, data, before_replace=before_replace)
+    """輸入 prov: VfsProvider, uri, data: bytes, before_replace, executable -> 實體後端直呼 _physical_write_bytes_atomic 旁路唯讀 -> 回傳 None，虛擬唯讀拋 READONLY_VIOLATION。"""
+    if isinstance(prov, PhysicalDirectoryProvider):
+        scheme, root_dir = _physical_provider_coords(prov)
+        _physical_write_bytes_atomic(
+            scheme,
+            root_dir,
+            uri,
+            data,
+            before_replace=before_replace,
+            executable=executable,
+        )
+        return
+    prov.write_bytes_atomic(uri, data, before_replace=before_replace)
+
+
+def vfs_scoped_write_physical_bytes_atomic(
+    prov: PhysicalDirectoryProvider,
+    uri: SemanticUri,
+    data: bytes,
+    *,
+    before_replace: Optional[BeforeReplaceHook] = None,
+    executable: Optional[bool] = None,
+) -> None:
+    """輸入 PhysicalDirectoryProvider、uri、data 與可選 executable -> 驗 WRITABLE 後委派 _physical_write_bytes_atomic 並依能力遮罩路徑 -> 回傳 None。"""
+    prov._require_writable()
+    scheme, root_dir = _physical_provider_coords(prov)
+    _physical_write_bytes_atomic(
+        scheme,
+        root_dir,
+        uri,
+        data,
+        before_replace=before_replace,
+        expose_path=(VfsCapabilities.PHYSICAL_PATH in prov.base_capabilities),
+        executable=executable,
+    )
 
 
 def vfs_kernel_delete(prov: VfsProvider, uri: SemanticUri, *, recursive: bool = False) -> bool:
-    """輸入 prov: VfsProvider、非根 uri 與 recursive: bool -> 委派 kernel_delete 旁路實體公開唯讀遮罩刪除 -> 回傳 bool，遇 symlink 拋 ACCESS_DENIED。"""
-    return _VfsProviderInternals.kernel_delete(prov, uri, recursive=recursive)
+    """輸入 prov: VfsProvider、非根 uri 與 recursive: bool -> 實體後端直呼 _physical_delete 旁路公開唯讀遮罩刪除 -> 回傳 bool，遇 symlink 拋 ACCESS_DENIED。"""
+    if isinstance(prov, PhysicalDirectoryProvider):
+        scheme, root_dir = _physical_provider_coords(prov)
+        return _physical_delete(scheme, root_dir, uri, recursive=recursive)
+    return prov.delete(uri, recursive=recursive)
 
 
 def vfs_kernel_move(prov: VfsProvider, src: SemanticUri, dst: SemanticUri) -> None:
-    """輸入 prov: VfsProvider, src, dst: SemanticUri -> 委派 kernel_move 旁路唯讀遮罩搬移 -> 回傳 None，缺拋 FileNotFoundError，symlink 拋 SECURITY_GATED。"""
-    _VfsProviderInternals.kernel_move(prov, src, dst)
+    """輸入 prov: VfsProvider, src, dst: SemanticUri -> 實體後端直呼 _physical_move 旁路唯讀遮罩搬移 -> 回傳 None，缺拋 FileNotFoundError，symlink 拋 SECURITY_GATED。"""
+    if isinstance(prov, PhysicalDirectoryProvider):
+        scheme, root_dir = _physical_provider_coords(prov)
+        _physical_move(scheme, root_dir, src, dst)
+        return
+    prov.move(src, dst)
 
 
 def vfs_kernel_mkdir(prov: VfsProvider, uri: SemanticUri, *, parents: bool = True) -> None:
-    """輸入 prov: VfsProvider, uri, parents: bool -> 委派 kernel_mkdir 旁路唯讀遮罩建目錄 -> 回傳 None，衝突拋 FileExistsError，越界拋 ACCESS_DENIED。"""
-    _VfsProviderInternals.kernel_mkdir(prov, uri, parents=parents)
+    """輸入 prov: VfsProvider, uri, parents: bool -> 實體後端直呼 _physical_mkdir 旁路唯讀遮罩建目錄 -> 回傳 None，衝突拋 FileExistsError，越界拋 ACCESS_DENIED。"""
+    if isinstance(prov, PhysicalDirectoryProvider):
+        scheme, root_dir = _physical_provider_coords(prov)
+        _physical_mkdir(scheme, root_dir, uri, parents=parents)
+        return
+    prov.mkdir(uri, parents=parents)
 
 
 class PhysicalDirectoryProvider:
@@ -656,7 +645,6 @@ class PhysicalDirectoryProvider:
         self._root_dir = root_dir
         self._base_capabilities = base_capabilities
         self._description = description
-        _VfsProviderInternals.register_physical(self, clean_scheme, root_dir)
 
     @property
     def scheme(self) -> str:

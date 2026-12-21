@@ -41,17 +41,17 @@ from core.execution.runtime import (
     TaskContext,
     TaskExposure,
     TaskOutcome,
+    bind_locale_getter_dialect,
     build_workspace_module_services_factory,
+    lookup_cold_workspace_dialect,
+    lookup_cold_workspace_dialect_state,
 )
 from core.filesystem.fs import FileLock, atomic_write_json
 from core.filesystem.space import SpaceDiffBatch, SpaceSpec
 from core.metadata.config import ConfigStore
 from core.metadata.contributes import (
-    bind_locale_getter_dialect,
     discover_installed_manifests_map,
     is_control_plane_reserved_path,
-    lookup_cold_workspace_dialect,
-    lookup_cold_workspace_dialect_state,
 )
 from core.packaging.env import EnvGarbageCollector, EnvSpec, ImmutableVenvPool
 from core.packaging.installer import DeploymentReport, PackageRequest, ProviderClient, UpgradeTransition
@@ -1522,7 +1522,7 @@ def _verify_wave2_updates_list_status_and_drift(tmp_root: Path) -> None:
 
     from unittest.mock import patch
     from core.execution.rpc import FrameKind
-    import core.surface.bootstrap.system_module as _sys_mod
+    import core.surface.bootstrap.system_pkg_ops as _sys_pkg_ops
 
     captured_ctrl: list[tuple[FrameKind, dict[str, object]]] = []
 
@@ -1540,8 +1540,8 @@ def _verify_wave2_updates_list_status_and_drift(tmp_root: Path) -> None:
 
     force_err = _MockTtyOutput(is_tty=True)
     with (
-        patch.object(_sys_mod, "probe_daemon_endpoint", return_value=object()),
-        patch.object(_sys_mod, "query_daemon_control", side_effect=_capture_ctrl),
+        patch.object(_sys_pkg_ops, "probe_daemon_endpoint", return_value=object()),
+        patch.object(_sys_pkg_ops, "query_daemon_control", side_effect=_capture_ctrl),
     ):
         rc_rf = cli_main(
             ["restore", "--force", "--cold"],
@@ -8838,13 +8838,15 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
                 st_visible = isinstance(st_data.get("host_dir"), str) and isinstance(st_data.get("yscb_root"), str)
         ms_cache = ctx.call("core.space.match_spaces", {"target": "cache://automod/x.txt"})
         ms_secret = ctx.call("core.space.match_spaces", {"target": "config.local://automod/config.local.json"})
-        sc_foreign = ctx.call("core.space.scan", {"space_id": "automod/docs", "force": True})
+        sc_reserved = ctx.call("core.space.scan", {"space_id": "core/readonly", "force": True})
+        sc_visible = ctx.call("core.space.scan", {"space_id": "core/workspace", "force": True})
         return {
             "providers_visible": any(isinstance(p, str) and bool(p) for p in prov_vals),
             "status_paths_visible": st_visible,
             "foreign_cache_match_ok": ms_cache.ok,
             "foreign_secret_match_denied": (not ms_secret.ok and ms_secret.error is not None and ms_secret.error.code == ErrorCode.ACCESS_DENIED),
-            "foreign_scan_denied": (not sc_foreign.ok and sc_foreign.error is not None and sc_foreign.error.code == ErrorCode.ACCESS_DENIED),
+            "reserved_scan_denied": (not sc_reserved.ok and sc_reserved.error is not None and sc_reserved.error.code == ErrorCode.ACCESS_DENIED),
+            "visible_scan_ok": sc_visible.ok,
         }
 
     iso_mod.add_task("verify_iso", _run_iso_checks)
@@ -8860,8 +8862,9 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
             and iso_res.value.get("status_paths_visible") is True
             and iso_res.value.get("foreign_cache_match_ok") is True
             and iso_res.value.get("foreign_secret_match_denied") is True
-            and iso_res.value.get("foreign_scan_denied") is True,
-            f"Expected same-workspace cache match allowed while config.local and foreign scan stay isolated: {iso_res}",
+            and iso_res.value.get("reserved_scan_denied") is True
+            and iso_res.value.get("visible_scan_ok") is True,
+            f"Expected same-workspace cache match & visible scan allowed while config.local and reserved scan stay isolated: {iso_res}",
         )
     finally:
         iso_k.close()
@@ -10179,8 +10182,8 @@ def _verify_expired_quiesce_followup_control_reload(suite_dir: Path) -> None:
             return rep
 
         with (
-            unittest.mock.patch("core.surface.bootstrap.system_module.query_daemon_control", side_effect=_spy_daemon_ctrl),
-            unittest.mock.patch("core.surface.bootstrap.factory.query_daemon_control", side_effect=_spy_daemon_ctrl),
+            unittest.mock.patch("core.surface.bootstrap.system_pkg_ops.query_daemon_control", side_effect=_spy_daemon_ctrl),
+            unittest.mock.patch("core.surface.bootstrap.space_sync.query_daemon_control", side_effect=_spy_daemon_ctrl),
         ):
             mut_k = WorkspaceKernelFactory.create(host_hp, yscb_hp, force_cold=True)
             try:

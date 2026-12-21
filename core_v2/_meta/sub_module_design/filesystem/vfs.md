@@ -91,10 +91,10 @@ class KernelVfs(ScopedVfs):
     def resolve_terminal_uri(self, uri: SemanticUri | str) -> SemanticUri:
         ...
 
-    def write_bytes_through_readonly(self, uri: SemanticUri | str, data: bytes) -> None:
+    def write_bytes_through_readonly(self, uri: SemanticUri | str, data: bytes, *, executable: Optional[bool]=None) -> None:
         ...
 
-    def write_text_through_readonly(self, uri: SemanticUri | str, text: str, *, encoding: str='utf-8', normalize_lf: bool=True) -> None:
+    def write_text_through_readonly(self, uri: SemanticUri | str, text: str, *, encoding: str='utf-8', normalize_lf: bool=True, executable: Optional[bool]=None) -> None:
         ...
 
 class MemoryVfsProvider:
@@ -286,19 +286,19 @@ class ScopedVfs:
     def open_read(self, uri: SemanticUri | str) -> BinaryIO:
         ...
 
-    def write_bytes(self, uri: SemanticUri | str, data: bytes) -> None:
+    def write_bytes(self, uri: SemanticUri | str, data: bytes, *, executable: Optional[bool]=None) -> None:
         ...
 
-    def write_text(self, uri: SemanticUri | str, text: str, *, encoding: str='utf-8', normalize_lf: bool=True) -> None:
+    def write_text(self, uri: SemanticUri | str, text: str, *, encoding: str='utf-8', normalize_lf: bool=True, executable: Optional[bool]=None) -> None:
         ...
 
     def write_json(self, uri: SemanticUri | str, payload: JsonObject, *, indent: int=2) -> None:
         ...
 
-    def write_bytes_through_readonly(self, uri: SemanticUri | str, data: bytes) -> None:
+    def write_bytes_through_readonly(self, uri: SemanticUri | str, data: bytes, *, executable: Optional[bool]=None) -> None:
         ...
 
-    def write_text_through_readonly(self, uri: SemanticUri | str, text: str, *, encoding: str='utf-8', normalize_lf: bool=True) -> None:
+    def write_text_through_readonly(self, uri: SemanticUri | str, text: str, *, encoding: str='utf-8', normalize_lf: bool=True, executable: Optional[bool]=None) -> None:
         ...
 
     def write_json_through_readonly(self, uri: SemanticUri | str, payload: JsonObject, *, indent: int=2) -> None:

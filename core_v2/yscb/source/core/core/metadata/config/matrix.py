@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import decimal
 import hashlib
 import json
+import locale
 import math
 import os
 import re
@@ -41,6 +42,7 @@ from core.filesystem.fs import (
     try_resolve_contained_subpath,
     walk_nonsymlink_dir_tree,
 )
+from core.foundation.proc import read_host_locale_env
 from core.foundation.codec import (
     SECRET_FIELD_METADATA_KEY,
     DataclassCodec,
@@ -1134,18 +1136,16 @@ def _cfg_is_dotted_key_secret_by_schema_or_path(
     return False
 
 
-# Why: 縱深遮罩——凡 config.local 覆寫、機密標記、點號私密鍵或敏感詞一律遮罩防憑證外洩。
+# Why: 僅對 Schema 機密標記、點號私密鍵、敏感鍵名與內嵌機密字串遮罩，放行 config.local 非機密覆寫明文可見。
 def _cfg_redact_merged_node(
     val: JsonValue,
-    has_local: bool,
-    local_val: JsonValue,
     secret_paths: frozenset[_CfgSecretPath],
     path: tuple[Optional[str | int], ...],
     depth: int = 0,
     active_schemas: tuple[tuple[Mapping[str, JsonValue], JsonObject], ...] = (),
     literal_schema_props: frozenset[str] = frozenset(),
 ) -> JsonValue:
-    """入 val, has_local 與機密集 -> 遞迴遮罩深>64、local 覆寫與敏感項 -> 回脫敏 JsonValue。"""
+    """入 val 與機密集 -> 遞迴遮罩深>64、Schema 機密標記與敏感項（放行非機密 local 覆寫）-> 回脫敏 JsonValue。"""
     if depth > 64:
         return _CFG_REDACTED_LITERAL
     is_sc_secret = bool(path) and any(
@@ -1159,14 +1159,9 @@ def _cfg_redact_merged_node(
     ):
         return _cfg_mask_secret_leaf(val)
     if isinstance(val, Mapping):
-        if has_local and not isinstance(local_val, Mapping):
-            return _CFG_REDACTED_LITERAL
-        local_map = local_val if (has_local and isinstance(local_val, Mapping)) else None
         out_map: MutableJsonObject = {}
         for k, v in val.items():
             k_str = k if type(k) is str else str(k)
-            child_has = local_map is not None and k_str in local_map
-            child_local: JsonValue = local_map[k_str] if (local_map is not None and child_has) else None
             if (
                 "." in k_str
                 and not (depth == 0 and k_str in literal_schema_props)
@@ -1177,8 +1172,6 @@ def _cfg_redact_merged_node(
             child_schemas = _cfg_advance_schema_for_prop(active_schemas, k_str) if active_schemas else ()
             out_map[k_str] = _cfg_redact_merged_node(
                 v,
-                child_has,
-                child_local,
                 secret_paths,
                 (*path, k_str),
                 depth + 1,
@@ -1187,13 +1180,9 @@ def _cfg_redact_merged_node(
             )
         return out_map
     if isinstance(val, list):
-        if has_local:
-            return _cfg_mask_secret_leaf(val)
         return [
             _cfg_redact_merged_node(
                 item,
-                False,
-                None,
                 secret_paths,
                 (*path, idx_item),
                 depth + 1,
@@ -1202,8 +1191,6 @@ def _cfg_redact_merged_node(
             )
             for idx_item, item in enumerate(val)
         ]
-    if has_local:
-        return _cfg_mask_secret_leaf(val)
     return redact_sensitive_value(val)
 
 
@@ -1300,15 +1287,21 @@ def _cfg_extract_literal_schema_props_from_doc(sc: Optional[JsonObject]) -> froz
     return frozenset(found)
 
 
-def _cfg_read_literal_schema_props(yscb_root: HostPath, mod_id: ModuleId) -> frozenset[str]:
-    """入 yscb_root, mod_id -> 讀可選 Schema 取含 '.' 根鍵，異常回空集 -> 回 frozenset[str]。"""
+def _cfg_extract_schema_defaults_and_literals(
+    disk_schema: Optional[JsonObject],
+) -> tuple[MutableJsonObject, frozenset[str]]:
+    """入可選 disk_schema -> 提取 default 基底層與含 '.' 字面屬性集 -> 回 (defaults, lit_props)。"""
+    if not isinstance(disk_schema, Mapping):
+        return ({}, frozenset())
     try:
-        sc = _cfg_read_strict_json_file(
-            yscb_root, _CFG_MODULES_DIRNAME, mod_id.value, _CFG_MOD_SCHEMA_FILENAME, required=False
-        )
+        lit_props = _cfg_extract_literal_schema_props_from_doc(disk_schema)
     except YscbError:
-        return frozenset()
-    return _cfg_extract_literal_schema_props_from_doc(sc)
+        lit_props = frozenset()
+    raw_defs = disk_schema.get("$defs")
+    if not isinstance(raw_defs, Mapping):
+        raw_defs = disk_schema.get("definitions")
+    defs_map: JsonObject = raw_defs if isinstance(raw_defs, Mapping) else {}
+    return (extract_json_schema_defaults(disk_schema, defs_map), lit_props)
 
 
 def _cfg_expand_dotted_layer_keys(
@@ -1700,10 +1693,22 @@ class ConfigStore:
             _CFG_MOD_LOCAL_FILENAME,
             required=False,
         )
-        lit_props = _cfg_read_literal_schema_props(self._yscb_root, mod_id)
+        try:
+            disk_schema = _cfg_read_strict_json_file(
+                self._yscb_root,
+                _CFG_MODULES_DIRNAME,
+                mod_id.value,
+                _CFG_MOD_SCHEMA_FILENAME,
+                required=False,
+            )
+        except YscbError:
+            disk_schema = None
+        schema_defaults, lit_props = _cfg_extract_schema_defaults_and_literals(disk_schema)
+        proj_norm = _cfg_expand_dotted_layer_keys(proj_doc, literal_schema_props=lit_props)
+        local_norm = _cfg_expand_dotted_layer_keys(local_doc, literal_schema_props=lit_props)
         merged = cfg_deep_merge_json_objects(
-            _cfg_expand_dotted_layer_keys(proj_doc, literal_schema_props=lit_props),
-            _cfg_expand_dotted_layer_keys(local_doc, literal_schema_props=lit_props),
+            cfg_deep_merge_json_objects(schema_defaults, proj_norm),
+            local_norm,
         )
         post_proj_sig = _cfg_stat_signature(proj_path)
         post_local_sig = _cfg_stat_signature(local_path)
@@ -2063,10 +2068,13 @@ class ConfigStore:
                 _CFG_MOD_SCHEMA_FILENAME,
                 required=False,
             )
-            lit_props = _cfg_extract_literal_schema_props_from_doc(disk_schema)
+            schema_defaults, lit_props = _cfg_extract_schema_defaults_and_literals(disk_schema)
             proj_norm = _cfg_expand_dotted_layer_keys(proj_doc, literal_schema_props=lit_props)
             local_norm = _cfg_expand_dotted_layer_keys(local_doc, literal_schema_props=lit_props)
-            merged = cfg_deep_merge_json_objects(proj_norm, local_norm)
+            merged = cfg_deep_merge_json_objects(
+                cfg_deep_merge_json_objects(schema_defaults, proj_norm),
+                local_norm,
+            )
             secret_paths: set[_CfgSecretPath] = set()
             root_schemas: list[tuple[Mapping[str, JsonValue], JsonObject]] = []
             if schema_cls is not None:
@@ -2087,7 +2095,7 @@ class ConfigStore:
                 root_schemas.append((disk_schema, defs_map))
             expanded_roots = _cfg_expand_active_schema_nodes(root_schemas)
             redacted = _cfg_redact_merged_node(
-                merged, bool(local_norm), local_norm, frozenset(secret_paths), (), 0, expanded_roots, lit_props
+                merged, frozenset(secret_paths), (), 0, expanded_roots, lit_props
             )
             return dict(redacted) if isinstance(redacted, Mapping) else {}
 
@@ -2331,25 +2339,66 @@ def _cfg_dedupe_locale_chain(items: Sequence[str]) -> tuple[str, ...]:
     return tuple(out) if out else ("zh", "en")
 
 
+def _cfg_decompose_bcp47_tag(raw_tag: str) -> tuple[str, ...]:
+    """入 raw_tag: str -> 剝離編碼與修飾子並依 BCP-47 展開父鏈（排除 C/POSIX）-> 回 tuple[str, ...]。"""
+    base = raw_tag.strip().split("@", 1)[0].split(".", 1)[0].strip()
+    if not base or base.lower() in ("c", "posix"):
+        return ()
+    raw_parts = [p for p in base.replace("_", "-").split("-") if p]
+    if not raw_parts or any(not p.isalnum() for p in raw_parts):
+        return ()
+    norm_parts: list[str] = []
+    for idx, seg in enumerate(raw_parts):
+        if idx == 0:
+            norm_parts.append(seg.lower())
+        elif len(seg) == 2 and seg.isalpha():
+            norm_parts.append(seg.upper())
+        elif len(seg) == 4 and seg.isalpha():
+            norm_parts.append(seg.title())
+        else:
+            norm_parts.append(seg)
+    return tuple("-".join(norm_parts[:end_idx]) for end_idx in range(len(norm_parts), 0, -1))
+
+
+def _cfg_detect_os_locale_tokens() -> Optional[tuple[str, ...]]:
+    """無參偵測宿主 OS 語系（LC_ALL -> LC_MESSAGES -> LANG -> locale.getlocale）-> 回 BCP-47 展開鏈或 None。"""
+    raw_os: Optional[str] = read_host_locale_env()
+    if raw_os is None:
+        try:
+            loc_code, _enc = locale.getlocale()
+        except (ValueError, OSError, locale.Error):
+            loc_code = None
+        if isinstance(loc_code, str) and loc_code.strip():
+            raw_os = loc_code.strip()
+    if raw_os is None:
+        return None
+    decomposed = _cfg_decompose_bcp47_tag(raw_os)
+    return decomposed if decomposed else None
+
+
 def parse_locale_chain_tokens(
     raw_env_locale: Optional[str],
     cfg_store: ConfigStore,
     *,
     dialect: Optional[str] = None,
 ) -> tuple[str, ...]:
-    """入 raw_env_locale, cfg_store, dialect -> 解析環境或 core.locale 補 en 去重 -> 回 tuple[str, ...]。"""
+    """入 raw_env_locale, cfg_store, dialect -> 依環境、core.locale 或宿主 OS 語系展開補 en 去重 -> 回 tuple[str, ...]。"""
     raw_tokens: Optional[list[str]] = None
     if isinstance(raw_env_locale, str) and raw_env_locale.strip():
         raw_tokens = [seg.strip() for seg in raw_env_locale.split(",") if seg.strip()]
     else:
         try:
-            raw_loc = cfg_store.get_module_value(_CFG_CORE_ID, "locale", default=["zh", "en"])
+            raw_loc = cfg_store.get_module_value(_CFG_CORE_ID, "locale", default=None)
         except YscbError:
-            raw_loc = ["zh", "en"]
+            raw_loc = None
         if type(raw_loc) is str and raw_loc.strip():
             raw_tokens = [s.strip() for s in raw_loc.split(",") if s.strip()]
         elif isinstance(raw_loc, list) and raw_loc and all(type(x) is str and bool(x.strip()) for x in raw_loc):
             raw_tokens = [str(x).strip() for x in raw_loc]
+        else:
+            os_tokens = _cfg_detect_os_locale_tokens()
+            if os_tokens is not None:
+                raw_tokens = list(os_tokens)
     base_chain = _cfg_dedupe_locale_chain((*raw_tokens, "en")) if raw_tokens is not None else ("zh", "en")
     if isinstance(dialect, str) and dialect.strip():
         return _cfg_dedupe_locale_chain((dialect.strip(), *base_chain))

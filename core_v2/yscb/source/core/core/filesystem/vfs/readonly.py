@@ -12,8 +12,7 @@ import os
 import stat
 import threading
 import time
-from typing import Callable, ClassVar, Iterator, Optional, Sequence
-from weakref import WeakKeyDictionary
+from typing import Callable, Iterator, Optional, Sequence
 
 from core.filesystem.fs import has_symlink_raw_path
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
@@ -76,29 +75,6 @@ class ReadonlySyncResult:
         object.__setattr__(self, "failed_paths", _validate_failed_path_pairs(self.failed_paths))
 
 
-class _ReadonlyPolicyInternals:
-    """以 WeakKeyDictionary 綁定 ReadonlyPolicy 與 (RLock, _managed_locked) 之橋接器; 隨 GC 釋放。"""
-    _STATE: ClassVar[WeakKeyDictionary[ReadonlyPolicy, tuple[threading.RLock, set[HostPath]]]] = WeakKeyDictionary()
-
-    @classmethod
-    def bind(cls, policy: ReadonlyPolicy, lock: threading.RLock, managed_locked: set[HostPath]) -> None:
-        """policy/RLock/_managed_locked -> 寫入 WeakKeyDictionary -> 無回傳。"""
-        cls._STATE[policy] = (lock, managed_locked)
-
-    @classmethod
-    def discard_and_was_managed(cls, policy: ReadonlyPolicy, old_path: HostPath) -> bool:
-        """policy 與 old_path -> 查弱引用表並持 RLock 移除受管紀錄 -> 原受管回 True 否則 False。"""
-        entry = cls._STATE.get(policy)
-        if entry is None:
-            return False
-        lock, managed = entry
-        with lock:
-            if old_path in managed:
-                managed.discard(old_path)
-                return True
-            return False
-
-
 class ReadonlyPolicy:
     """結合路徑匹配器與 OS 唯讀執行之雙層防護器; Post-init: 匹配器與 _managed_locked 受可重入 _lock 保護。"""
 
@@ -118,7 +94,6 @@ class ReadonlyPolicy:
         self._owner_matcher: Optional[Callable[[HostPath, str], bool]] = owner_matcher
         self._synced_protected: frozenset[HostPath] = frozenset()
         self._managed_locked: set[HostPath] = set()
-        _ReadonlyPolicyInternals.bind(self, self._lock, self._managed_locked)
 
     def update_matcher(
         self,
@@ -319,7 +294,10 @@ def vfs_relocate_readonly_entry(
     was_src_os_ro: bool,
 ) -> None:
     """policy、新舊 HostPath 與旗標 -> 清舊紀錄並依 dst_protected 或原唯讀加解鎖新路徑(含 chmod) -> 連結拋 ACCESS_DENIED。"""
-    was_managed = _ReadonlyPolicyInternals.discard_and_was_managed(policy, old_path)
+    with policy._lock:
+        was_managed = old_path in policy._managed_locked
+        if was_managed:
+            policy._managed_locked.discard(old_path)
     if dst_protected:
         policy.lock_file(new_path)
     elif was_src_os_ro and (was_managed or src_protected):

@@ -83,7 +83,7 @@ from core.foundation import (
     validate_relative_segment,
 )
 from core.metadata.config import register_compiled_module_surface_meta
-from core.metadata.contributes import AggregatedContributes, ExtensionPointSpec, compile_extension_points, register_compiled_module_contracts
+from core.metadata.contributes import AggregatedContributes, ExtensionPointSpec, compile_extension_points
 
 TIn = TypeVar("TIn")
 TPayload = TypeVar("TPayload")
@@ -830,11 +830,32 @@ class _SdkBoundTask(Task[object, object]):
 
 
 class _SdkYscbModule(YscbModule):
-    """模組轉接器;封裝任務與LIFO鉤子"""
+    """模組轉接器;封裝任務、契約與LIFO鉤子"""
 
-    def __init__(self, module_id: ModuleId, bound_tasks: tuple[BoundTask, ...], module_obj: Optional[Module] = None, group_objs: tuple[TaskGroup[Module], ...] = ()) -> None:
-        """入id/任務/mod/grps->存欄位->無"""
+    def __init__(
+        self,
+        module_id: ModuleId,
+        bound_tasks: tuple[BoundTask, ...],
+        module_obj: Optional[Module] = None,
+        group_objs: tuple[TaskGroup[Module], ...] = (),
+        *,
+        config_type: Optional[type[object]] = None,
+        extension_points: tuple[ExtensionPointSpec[object], ...] = (),
+    ) -> None:
+        """入id/任務/mod/grps/契約->存欄位->無"""
         self._module_id, self._bound_tasks, self._module_obj, self._group_objs = module_id, bound_tasks, module_obj, group_objs
+        self._config_type = config_type
+        self._extension_points = extension_points
+
+    @property
+    def compiled_config_type(self) -> Optional[type[object]]:
+        """入()->回編譯期組態型別|None"""
+        return self._config_type
+
+    @property
+    def compiled_extension_points(self) -> tuple[ExtensionPointSpec[object], ...]:
+        """入()->回編譯期擴充點tuple"""
+        return self._extension_points
 
     @property
     def module_id(self) -> ModuleId:
@@ -878,6 +899,15 @@ class _SdkYscbModule(YscbModule):
     def on_start(self, workspace_root: HostPath) -> Optional[Callable[[], None]]:
         """入root->跑on_warmup->回fn|None"""
         return self._run_hook_phase(workspace_root, is_init=False)
+
+
+def lookup_compiled_module_contracts(
+    yscb_module: object,
+) -> tuple[Optional[type[object]], tuple[ExtensionPointSpec[object], ...]]:
+    """入YscbModule->讀實例編譯契約->回(config_type, extension_points)"""
+    if isinstance(yscb_module, _SdkYscbModule):
+        return (yscb_module.compiled_config_type, yscb_module.compiled_extension_points)
+    return (None, ())
 
 
 @dataclass(frozen=True, slots=True)
@@ -1281,18 +1311,20 @@ class Module(metaclass=_DeclarativeMeta):
                             auto_gs[prefix] = grp_sum
         mod_gs = _validate_group_summaries(cls_obj.group_summaries, f"{cls_obj.__name__}.group_summaries")
         merged_gs: dict[str, str] = {**auto_gs, **explicit_grp_gs, **mod_gs}
-        ymod = _SdkYscbModule(meta.module_id, bound, module_obj=self, group_objs=group_objs)
+        ymod = _SdkYscbModule(
+            meta.module_id,
+            bound,
+            module_obj=self,
+            group_objs=group_objs,
+            config_type=cls_obj.config_type,
+            extension_points=tuple(cls_obj.extension_points),
+        )
         register_compiled_module_surface_meta(
             ymod,
             aliases=tuple(cls_obj.aliases),
             description=require_pure_str(cls_obj.description, f"{cls_obj.__name__}.description"),
             root_default_tasks=frozenset(root_default_ids),
             group_summaries=MappingProxyType(merged_gs),
-        )
-        register_compiled_module_contracts(
-            ymod,
-            config_type=cls_obj.config_type,
-            extension_points=tuple(cls_obj.extension_points),
         )
         return ymod
 

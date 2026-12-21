@@ -49,9 +49,11 @@ from core.execution.runtime.module_slot import (
 )
 from core.execution.runtime.route_index import RouteIndexRegistry
 from core.execution.runtime.services import (
+    BoundLocaleDialect,
     InvocationCorrelationContext,
     active_invocation_correlation_scope,
     active_step_invocation_scope,
+    lookup_owner_locale_dialect,
     resolve_active_call_tree_id,
     resolve_active_correlation,
     resolve_active_profiler,
@@ -87,13 +89,6 @@ from core.foundation.profiler import (
     ProfilerSession,
     read_process_rss_kb,
     redact_sensitive_value,
-)
-from core.metadata.contributes import (
-    BoundLocaleDialect,
-    is_managed_child_dispatcher,
-    lookup_owner_locale_dialect,
-    register_sdk_core_dispatcher_binder,
-    resolve_sdk_core_post_call_hook,
 )
 
 TIn = TypeVar("TIn")
@@ -226,6 +221,7 @@ class DispatcherHostOptions:
     child_dispatcher_factory: Optional[Callable[[HostPath], RuntimeDispatcher]] = None
     peer_cache_dir_resolver: Optional[Callable[[HostPath], HostPath]] = None
     owns_child_dispatchers: bool = True
+    is_managed_child: bool = False
     in_memory_modules: tuple[YscbModule, ...] = ()
     module_services_factory: Optional[Callable[[ModuleId], ModuleRuntimeServices]] = None
     worker_host_dir: Optional[HostPath] = None
@@ -234,6 +230,7 @@ class DispatcherHostOptions:
     flight_log_router: Optional[FlightLogRouter] = None
     daemon_boot_id: str = ""
     profiler_ring_buffer: Optional[ProfilerRingBuffer] = None
+    on_post_call_sync: Optional[Callable[[], None]] = None
 
     def __post_init__(self) -> None:
         """無參->驗埠位、旗標與模組唯一->過或拋錯"""
@@ -253,7 +250,11 @@ class DispatcherHostOptions:
                 raise ValueError(f"Invalid DaemonSpawner methods on {self.daemon_spawner!r}")
         if not isinstance(self.connection_config, DaemonConnectionConfig):
             raise ValueError("DispatcherHostOptions.connection_config must be DaemonConnectionConfig.")
-        if not isinstance(self.is_daemon_host, bool) or not isinstance(self.owns_child_dispatchers, bool):
+        if (
+            not isinstance(self.is_daemon_host, bool)
+            or not isinstance(self.owns_child_dispatchers, bool)
+            or not isinstance(self.is_managed_child, bool)
+        ):
             raise ValueError("DispatcherHostOptions boolean flags must be bool.")
         if self.persistent_rpc_session is not None and not isinstance(self.persistent_rpc_session, PersistentRpcSession):
             raise ValueError("DispatcherHostOptions.persistent_rpc_session must be PersistentRpcSession or None.")
@@ -274,6 +275,8 @@ class DispatcherHostOptions:
         require_pure_str(self.daemon_boot_id, "DispatcherHostOptions.daemon_boot_id")
         if self.profiler_ring_buffer is not None and not isinstance(self.profiler_ring_buffer, ProfilerRingBuffer):
             raise ValueError("DispatcherHostOptions.profiler_ring_buffer must be ProfilerRingBuffer or None.")
+        if self.on_post_call_sync is not None and not callable(self.on_post_call_sync):
+            raise ValueError("DispatcherHostOptions.on_post_call_sync must be callable or None.")
         object.__setattr__(self, "in_memory_modules", _validate_in_memory_modules(self.in_memory_modules))
 @dataclass(slots=True)
 class _CoordinatedStepBundle:
@@ -406,17 +409,6 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         self._turn_engine: TurnEngine[InvokeRequest] = TurnEngine(self)
         self._cold_locks = ColdInstallerLockManager(workspace_root, cache_dir, self._turn_engine, self._cold_bootstrap_hook)
         self._bind_shared_coordinators(self._shared_ws)
-        if not options.is_daemon_host:
-            core_ym = self._in_mem_map.get(CORE_MODULE_ID)
-            if core_ym is not None:
-                self_ref = weakref.ref(self)
-
-                def _bind_sdk_inner_dispatcher(peer_disp: object) -> None:
-                    owner_disp = self_ref()
-                    if owner_disp is not None:
-                        owner_disp._bind_peer_dispatcher_shared_state(peer_disp)
-
-                register_sdk_core_dispatcher_binder(core_ym, _bind_sdk_inner_dispatcher)
         self._force_drain = threading.Event()
         self._bg_event_scheduler: Optional[DeferredBackgroundEventScheduler] = None
         self._local_bg_cond = threading.Condition()
@@ -430,6 +422,11 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
     def is_daemon_host(self) -> bool:
         """無參->取常駐旗標->回bool"""
         return self._opts.is_daemon_host
+
+    @property
+    def is_managed_child(self) -> bool:
+        """無參->取納管子派發器旗標->回bool"""
+        return self._opts.is_managed_child
 
     def _bind_shared_coordinators(self, shared_ws: SharedWorkspaceState) -> None:
         """入共用態->位址序雙鎖無活躍時綁協調器->回None"""
@@ -460,7 +457,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 self._shared_ws = shared_ws
                 self._coordinator = self._cold_locks.bind_shared(shared_ws, self._coordinator)
 
-    def _bind_peer_dispatcher_shared_state(self, peer_dispatcher: object) -> None:
+    def bind_peer_dispatcher(self, peer_dispatcher: object) -> None:
         """入同儕->確異實例後轉綁共用態->回None"""
         if isinstance(peer_dispatcher, RuntimeDispatcher) and peer_dispatcher is not self:
             peer_dispatcher._bind_shared_coordinators(self._shared_ws)
@@ -1038,8 +1035,9 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             return RawInvokeResult(TaskOutcome(ok=False, error=exc.detail.with_fallback_task(str(request.task_id))))
         raw_res: Optional[RawInvokeResult] = None
         child_td: tuple[ErrorDetail, ...] = ()
+        is_managed = isinstance(child_disp, RuntimeDispatcher) and child_disp.is_managed_child
         is_owned_or_managed = (
-            (self._opts.owns_child_dispatchers or is_managed_child_dispatcher(child_disp))
+            (self._opts.owns_child_dispatchers or is_managed)
             and child_disp is not self
             and not child_disp.is_daemon_host
         )
@@ -1097,11 +1095,9 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         try:
             return self._run_full_turn_locally(request, spec, is_hot=False, cancel_token=token, on_progress=on_progress, turn_guard=turn_guard)
         finally:
-            core_ym = self._in_mem_map.get(CORE_MODULE_ID)
-            post_hook = resolve_sdk_core_post_call_hook(core_ym) if core_ym is not None else None
-            if post_hook is not None:
+            if self._opts.on_post_call_sync is not None:
                 try:
-                    post_hook()
+                    self._opts.on_post_call_sync()
                 except (OSError, ValueError, YscbError):
                     pass
             if auto_spawned and self._opts.daemon_spawner is not None:

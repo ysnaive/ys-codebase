@@ -639,6 +639,7 @@ _STG_SAFE_USER_READ_PRAGMAS: Final[frozenset[str]] = frozenset(
         "quick_check",
         "compile_options",
         "database_list",
+        "data_version",
     }
 )
 _STG_SAFE_ARG_READ_PRAGMAS: Final[frozenset[str]] = frozenset(

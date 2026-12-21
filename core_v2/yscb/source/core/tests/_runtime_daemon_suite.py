@@ -25,8 +25,15 @@ from core.execution.daemon import (
     DaemonWatcherConfig,
     IdleTtlMonitor,
     PeriodicTriggerLoop,
+    REAP_THRESHOLD,
+    SingleFlightDaemonSpawner,
     WorkspaceDaemon,
+    bind_daemon_pid,
+    env_fingerprint,
+    is_reaping_env,
+    mark_clean_exit,
     query_daemon_control,
+    record_spawn,
 )
 from core.execution.event import CausalLineage, EventMetadata, EventSubscriptionSpec
 from core.execution.lifecycle import ContainerState, LifoResourceStack, WorkerContainerLifecycle
@@ -70,6 +77,8 @@ from core.execution.runtime import (
     TaskOutcome,
     TaskRouteSpec,
     WORKSPACE_RELOADED_EVENT_ID,
+    WorkerProcessSnapshot,
+    WorkerRecycleRecord,
     WorkerStepReply,
     YscbModule,
     build_workspace_module_services_factory,
@@ -94,6 +103,7 @@ from core.foundation import (
     EventId,
     FlightLogConfig,
     FlightLogRouter,
+    HostMemorySnapshot,
     HostPath,
     JsonObject,
     LogLevel,
@@ -1506,23 +1516,28 @@ def _verify_step5_quiesce_draining_no_deadlock(tmp_root: Path) -> None:
 def _verify_watcher_poll_interval_and_env_lease_di(tmp_root: Path, venv_py: Path) -> None:
     default_cfg = DaemonWatcherConfig()
     check(
-        default_cfg.poll_interval_sec is None and default_cfg.effective_poll_interval_sec() > 0.1,
-        f"Default DaemonWatcherConfig poll interval still capped at 100ms: {default_cfg.effective_poll_interval_sec()}",
+        default_cfg.poll_interval_sec is None and abs(default_cfg.effective_poll_interval_sec() - 1.0) < 1e-6,
+        f"Default DaemonWatcherConfig poll interval must be 1.0s: {default_cfg.effective_poll_interval_sec()}",
     )
-    slow_cfg = DaemonWatcherConfig(watcher_debounce_sec=1.0)
+    mid_cfg = DaemonWatcherConfig(watcher_debounce_sec=1.5)
     check(
-        abs(slow_cfg.effective_poll_interval_sec() - 0.5) < 1e-6,
-        f"Expected 0.5s poll interval for 1.0s debounce, got {slow_cfg.effective_poll_interval_sec()}",
+        abs(mid_cfg.effective_poll_interval_sec() - 1.5) < 1e-6,
+        f"Expected 1.5s poll interval for 1.5s debounce, got {mid_cfg.effective_poll_interval_sec()}",
+    )
+    cap_cfg = DaemonWatcherConfig(watcher_debounce_sec=5.0)
+    check(
+        abs(cap_cfg.effective_poll_interval_sec() - 2.0) < 1e-6,
+        f"Expected 2.0s capped poll interval for 5.0s debounce, got {cap_cfg.effective_poll_interval_sec()}",
     )
     explicit_cfg = DaemonWatcherConfig(watcher_debounce_sec=0.5, poll_interval_sec=0.75)
     check(
         abs(explicit_cfg.effective_poll_interval_sec() - 0.75) < 1e-6,
         f"Explicit poll_interval_sec not honored: {explicit_cfg.effective_poll_interval_sec()}",
     )
-    fast_cfg = DaemonWatcherConfig(watcher_debounce_sec=0.05)
+    fast_explicit_cfg = DaemonWatcherConfig(watcher_debounce_sec=0.05, poll_interval_sec=0.04)
     check(
-        0.02 <= fast_cfg.effective_poll_interval_sec() <= 0.05,
-        f"Fast test debounce lost responsiveness: {fast_cfg.effective_poll_interval_sec()}",
+        abs(fast_explicit_cfg.effective_poll_interval_sec() - 0.04) < 1e-6,
+        f"Fast explicit poll_interval_sec not preserved: {fast_explicit_cfg.effective_poll_interval_sec()}",
     )
     for bad_poll in (0.0, -0.5, float("nan"), float("inf")):
         assert_raises_val_error(lambda bp=bad_poll: DaemonWatcherConfig(poll_interval_sec=bp))
@@ -4830,3 +4845,357 @@ def _verify_background_only_event_subscriptions(tmp_root: Path) -> None:
     finally:
         solo_td = disp_solo.shutdown(grace_ms=500)
         check(not solo_td, f"Standalone shutdown had teardown diagnostics: {solo_td}")
+
+
+def _verify_c5_spawn_probe(tmp_root: Path) -> None:
+    """驗證 spawn_probe.json 連續回收門檻 (REAP_THRESHOLD=2)、正常退出歸零與 YSCB_FORCE_DAEMON 覆寫。"""
+    check(REAP_THRESHOLD == 2, f"Expected REAP_THRESHOLD=2, got {REAP_THRESHOLD}")
+    ws_probe = HostPath(tmp_root / "ws_spawn_probe")
+    cache_dir = ws_probe.join(".cache")
+    cache_dir.path.mkdir(parents=True, exist_ok=True)
+    check(not is_reaping_env(cache_dir), "Fresh cache_dir must not be flagged as reaping")
+    spawner = SingleFlightDaemonSpawner(
+        cache_dir,
+        lambda _ws: (sys.executable, "-c", "pass"),
+        sandbox_restricted=False,
+    )
+    with mock.patch.dict(os.environ, {"YSCB_FORCE_DAEMON": ""}, clear=False):
+        check(spawner.can_spawn_in_environment(), "Fresh environment should allow spawn")
+        # Live PID must never be counted as reaped
+        record_spawn(cache_dir, os.getpid())
+        bind_daemon_pid(cache_dir, os.getpid())
+        check(not is_reaping_env(cache_dir, daemon_active=False), "Live PID must not count as reaped")
+
+        # Simulated reap #1 (dead PID, no clean exit) -> reaped_count=1 (< 2)
+        dead_pid = 999_999_123
+        with mock.patch("core.execution.daemon.spawn_probe.is_process_alive", return_value=False):
+            record_spawn(cache_dir, dead_pid)
+            check(not is_reaping_env(cache_dir, daemon_active=False), "Single reap must stay below threshold")
+            # Second call with pid already consumed must not double-increment
+            check(not is_reaping_env(cache_dir, daemon_active=False), "Consumed reap must not double-count")
+            check(spawner.can_spawn_in_environment(), "Single reap must still allow second attempt")
+
+            # Simulated reap #2 -> reaped_count=2 (>= REAP_THRESHOLD) -> blocks auto-spawn
+            record_spawn(cache_dir, dead_pid + 1)
+            check(is_reaping_env(cache_dir, daemon_active=False), "Second consecutive reap must reach threshold")
+            check(not spawner.can_spawn_in_environment(), "Reaping environment must block auto-spawn")
+            check(not spawner.try_spawn_background(ws_probe), "try_spawn_background must reject reaping env")
+
+        # Verify persisted JSON is keyed by env_fingerprint()
+        probe_doc = read_json_dict(cache_dir.join("daemon", "spawn_probe.json"))
+        check(
+            probe_doc is not None and env_fingerprint() in probe_doc,
+            f"Expected spawn_probe.json keyed by env_fingerprint: {probe_doc}",
+        )
+
+    # YSCB_FORCE_DAEMON=1 overrides reaping block
+    with mock.patch.dict(os.environ, {"YSCB_FORCE_DAEMON": "1"}, clear=False):
+        check(spawner.can_spawn_in_environment(), "YSCB_FORCE_DAEMON=1 must override reaping block")
+
+    # Clean exit resets reaped_count back to 0
+    mark_clean_exit(cache_dir)
+    with mock.patch.dict(os.environ, {"YSCB_FORCE_DAEMON": ""}, clear=False):
+        check(not is_reaping_env(cache_dir, daemon_active=False), "mark_clean_exit must reset reaping state")
+        check(spawner.can_spawn_in_environment(), "Clean exit must re-enable auto-spawn")
+
+
+def _verify_s4_memory_monitor_unit() -> None:
+    """驗證 _GroupMemoryHealthMonitor 三維度回收門檻、中位數校準、冷卻期與狀態渲染相容性。"""
+    from core.execution.runtime.worker_pool import _GroupMemoryHealthMonitor
+    from core.surface.bootstrap.system_render import format_system_result_text
+
+    # 1. Severe working-set bloat (>= 3.5x AND >= 512MB delta)
+    m_bloat = _GroupMemoryHealthMonitor()
+    m_bloat.reset_for_new_worker(120.0)
+    m_bloat.record_sample(140.0, is_idle=True)
+    m_bloat.record_sample(130.0, is_idle=True)
+    check(m_bloat.effective_baseline_mb == 256.0, f"Baseline floor must be 256MB: {m_bloat.effective_baseline_mb}")
+    # Busy worker (is_idle=False) must never recycle even with huge RSS
+    ok_busy, _ = m_bloat.evaluate(1200.0, is_idle=False, now_sec=100.0, commit_recycle=True)
+    check(not ok_busy, "Busy worker must never be recycled")
+    # Below 3.5x (256 * 3.5 = 896) must not trigger bloat
+    ok_below, _ = m_bloat.evaluate(800.0, is_idle=True, now_sec=100.0, commit_recycle=True)
+    check(not ok_below, "800MB (<3.5x of 256MB) should not trigger severe bloat")
+    # >= 3.5x and delta >= 512MB -> triggers severe bloat
+    ok_hit, rsn_bloat = m_bloat.evaluate(950.0, is_idle=True, now_sec=100.0, commit_recycle=True)
+    check(ok_hit and "Severe working-set bloat" in rsn_bloat, f"Expected severe bloat trigger: {(ok_hit, rsn_bloat)}")
+    # 60s cooldown suppresses immediate re-trigger
+    ok_cool, _ = m_bloat.evaluate(1200.0, is_idle=True, now_sec=130.0, commit_recycle=True)
+    check(not ok_cool, "60s cooldown must suppress re-trigger at +30s")
+    ok_after, _ = m_bloat.evaluate(1200.0, is_idle=True, now_sec=165.0, commit_recycle=True)
+    check(ok_after, "Trigger must resume after 60s cooldown")
+
+    # 2. Host memory pressure (<15% free AND >=2.2x AND >=256MB delta)
+    m_press = _GroupMemoryHealthMonitor()
+    m_press.reset_for_new_worker(260.0)
+    healthy_host = HostMemorySnapshot(total_kb=16_000_000, available_kb=8_000_000, available_ratio=0.50)
+    tight_host = HostMemorySnapshot(total_kb=16_000_000, available_kb=1_600_000, available_ratio=0.10)
+    ok_okhost, _ = m_press.evaluate(600.0, healthy_host, is_idle=True, now_sec=200.0, commit_recycle=True)
+    check(not ok_okhost, "600MB on healthy host must not trigger pressure recycle")
+    ok_tight, rsn_tight = m_press.evaluate(600.0, tight_host, is_idle=True, now_sec=201.0, commit_recycle=True)
+    check(ok_tight and "Host memory pressure" in rsn_tight, f"Expected host pressure trigger: {(ok_tight, rsn_tight)}")
+
+    # 3. Sustained monotonic ratcheting (>=5 windows of >=64MB growth, >=2.5x, >=384MB delta)
+    m_ratch = _GroupMemoryHealthMonitor()
+    m_ratch.reset_for_new_worker(256.0)
+    for step_idx, rss_val in enumerate((325.0, 395.0, 465.0, 535.0), start=1):
+        trig, _ = m_ratch.evaluate(rss_val, healthy_host, is_idle=True, now_sec=300.0 + step_idx, commit_recycle=True)
+        check(not trig, f"Ratchet step {step_idx} ({rss_val}MB) should not trigger before 5 windows")
+    # 5th growth window: 650MB -> 650/256 = 2.54x >= 2.5x, delta = 394MB >= 384MB
+    ok_ratch, rsn_ratch = m_ratch.evaluate(650.0, healthy_host, is_idle=True, now_sec=310.0, commit_recycle=True)
+    check(ok_ratch and "Sustained monotonic RSS ratcheting" in rsn_ratch, f"Expected ratchet trigger: {(ok_ratch, rsn_ratch)}")
+
+    # 4. _render_daemon_status backward compatibility & RSS/recycle rendering
+    txt_plain = format_system_result_text(
+        "Daemon online",
+        {"online": True, "status": {"pid": 100, "state": "ready", "active_tier1_workers": [{"group": "g1", "pid": 4343}]}},
+    )
+    check("g1(pid=4343)" in txt_plain and "rss=" not in txt_plain, f"Plain render regressed: {txt_plain}")
+    txt_mem = format_system_result_text(
+        "Daemon online",
+        {
+            "online": True,
+            "status": {
+                "pid": 100,
+                "state": "ready",
+                "active_tier1_workers": [{"group": "g1", "pid": 4343, "rss_mb": 312.5, "recycle_count": 2}],
+            },
+        },
+    )
+    check("g1(pid=4343, rss=312.5MB, recycled=2)" in txt_mem, f"Memory render mismatch: {txt_mem}")
+
+
+def _verify_watcher_yield_spawn_probe_and_worker_memory_monitor(tmp_root: Path, venv_py: Path) -> None:
+    """驗證 C4 監視忽略/前景讓步、C5 spawn_probe 回收偵測、與 S4 WorkerMemoryHealthMonitor 端到端回收及 Idle TTL 不續命。"""
+    _verify_c5_spawn_probe(tmp_root)
+    _verify_s4_memory_monitor_unit()
+
+    # C4: space_ignored_dir_names + foreground-activity yield on watcher ticks
+    ws_c4_host = HostPath(tmp_root / "ws_c4_yield")
+    ws_c4_yscb = ws_c4_host.join("yscb")
+    ws_c4_src = ws_c4_host.join("src")
+    ws_c4_yscb.path.mkdir(parents=True, exist_ok=True)
+    ws_c4_src.path.mkdir(parents=True, exist_ok=True)
+
+    fg_entered = threading.Event()
+    fg_release = threading.Event()
+    watcher_hits: list[list[str]] = []
+    watcher_done = threading.Event()
+
+    class _C4YieldMod(SdkModule):
+        id = "c4mod"
+
+        @sdk_task(name="hold_fg")
+        def hold_fg(self, ctx: TaskContext) -> str:
+            _ = ctx
+            fg_entered.set()
+            fg_release.wait(timeout=5.0)
+            return "released"
+
+        @sdk_task(name="on_space")
+        def on_space(self, ctx: TaskContext) -> str:
+            _ = ctx
+            return "ok"
+
+    @dataclass(frozen=True, slots=True)
+    class _C4WatchReq:
+        changed_paths: tuple[str, ...] = ()
+        startup_catchup: bool = False
+
+    class _C4RawWatcherTask(Task[_C4WatchReq, str]):
+        @property
+        def metadata(self) -> TaskMetadata[_C4WatchReq, str]:
+            return TaskMetadata(
+                task_id=TaskId("c4watch.on_space"),
+                input_type=_C4WatchReq,
+                output_type=str,
+                exposure=TaskExposure.INTERNAL_TRIGGER,
+            )
+
+        def run(self, req: _C4WatchReq, ctx: TaskContext) -> str:
+            _ = ctx
+            if not req.startup_catchup and req.changed_paths:
+                watcher_hits.append(list(req.changed_paths))
+                watcher_done.set()
+            return "ok"
+
+    class _C4WatchMod(YscbModule):
+        @property
+        def module_id(self) -> ModuleId:
+            return ModuleId("c4watch")
+
+        def tasks(self) -> Sequence[BoundTask]:
+            return (_C4RawWatcherTask(),)
+
+    disp_c4 = RuntimeDispatcher(
+        workspace_root=ws_c4_yscb,
+        cache_dir=ws_c4_yscb.join(".cache"),
+        module_provider=_EmptyModuleProvider(),
+        options=DispatcherHostOptions(
+            is_daemon_host=True,
+            in_memory_modules=(_C4YieldMod().to_yscb_module(), _C4WatchMod()),
+        ),
+    )
+    daemon_c4 = WorkspaceDaemon(
+        workspace_root=ws_c4_yscb,
+        cache_dir=ws_c4_yscb.join(".cache"),
+        dispatcher=disp_c4,
+        watch_config=DaemonWatcherConfig(
+            space_watch_roots=(ws_c4_host,),
+            on_space_changed_task=TaskId("c4watch.on_space"),
+            watcher_debounce_sec=0.04,
+            poll_interval_sec=0.03,
+            space_ignored_dir_names=frozenset({ws_c4_yscb.path.name}),
+        ),
+    )
+    ready_c4 = threading.Event()
+    th_c4 = threading.Thread(
+        target=lambda: daemon_c4.run_forever(ttl_override_sec=10.0, ready_callback=ready_c4.set),
+        daemon=True,
+    )
+    th_c4.start()
+    try:
+        check(ready_c4.wait(timeout=5.0), "C4 daemon did not reach READY")
+        # 1. File written inside ignored yscb/ directory must NEVER trigger space watcher
+        (ws_c4_yscb.path / "ignored_internal.txt").write_text("internal", encoding="utf-8")
+        time.sleep(0.25)
+        check(not watcher_hits, f"yscb_root should be ignored by _space_watcher, got: {watcher_hits}")
+
+        # 2. Start blocking foreground RPC call -> dirty file write must yield until foreground finishes
+        fg_reply_box: list[object] = []
+
+        def _call_fg() -> None:
+            out_fg = daemon_c4.on_call(
+                1,
+                {
+                    "task_id": "c4mod.hold_fg",
+                    "raw_input": {},
+                    "workspace_root": str(ws_c4_yscb),
+                    "caller_cwd": str(ws_c4_yscb),
+                    "priority": ExecutionPriority.FOREGROUND.value,
+                },
+                lambda: True,
+                lambda _p: None,
+                CancellationToken(),
+            )
+            fg_reply_box.append(out_fg)
+
+        th_fg = threading.Thread(target=_call_fg, daemon=True)
+        th_fg.start()
+        check(fg_entered.wait(timeout=5.0), "Foreground RPC call did not enter")
+        (ws_c4_src.path / "trigger.py").write_text("x = 1\n", encoding="utf-8")
+        time.sleep(0.3)
+        check(not watcher_done.is_set(), "Watcher task must defer while foreground RPC call is active")
+        fg_release.set()
+        th_fg.join(timeout=5.0)
+        check(bool(fg_reply_box) and watcher_done.wait(timeout=5.0), f"Watcher task did not run after foreground drained: {watcher_hits}")
+    finally:
+        fg_release.set()
+        daemon_c4.request_shutdown(force=False)
+        th_c4.join(timeout=5.0)
+        disp_c4.shutdown(grace_ms=300)
+
+    # S4 E2E: HotWorkerPool.sweep_idle_worker_memory atomic idle recycle vs in-flight skip + Idle TTL non-reset
+    ws_mem = HostPath(tmp_root / "ws_s4_mem_pool")
+    provision_live_workspace(ws_mem.path)
+    venv_hp = HostPath(venv_py)
+    provider_mem = ManifestModuleProvider(ws_mem, venv_hp, dedicated_venv_python=resolve_dedicated_venv_py(venv_hp))
+    disp_mem = RuntimeDispatcher(
+        workspace_root=ws_mem,
+        cache_dir=ws_mem.join(".cache"),
+        module_provider=provider_mem,
+        options=DispatcherHostOptions(
+            is_daemon_host=True,
+            connection_config=DaemonConnectionConfig(enabled=False, auto_spawn=False),
+        ),
+    )
+    daemon_mem = WorkspaceDaemon(
+        workspace_root=ws_mem,
+        cache_dir=ws_mem.join(".cache"),
+        dispatcher=disp_mem,
+    )
+    try:
+        disp_mem.container_lifecycle.transition_boot_phase(ContainerState.READY)
+        out_first = disp_mem.invoke_typed(KDB_SEARCH_META, SearchInDto(query="s4_first"))
+        check(out_first.ok and out_first.value is not None, f"Initial Tier 1 call failed: {out_first}")
+        first_pid = out_first.value.worker_pid
+        snaps_before = disp_mem.tier1_pool.active_worker_snapshots()
+        check(
+            len(snaps_before) == 1
+            and snaps_before[0].pid == first_pid
+            and snaps_before[0].recycle_count == 0
+            and snaps_before[0].rss_mb >= 0.0,
+            f"Unexpected initial WorkerProcessSnapshot: {snaps_before}",
+        )
+
+        # In-flight call active -> sweep must skip recycle
+        with mock.patch("core.execution.runtime.worker_pool.read_pid_rss_kb", return_value=1200 * 1024):
+            with mock.patch("core.execution.runtime.worker_pool._ActiveWorkerHandle.is_idle_healthy", return_value=False):
+                rec_busy = disp_mem.tier1_pool.sweep_idle_worker_memory()
+                check(rec_busy == (), f"In-flight worker must not be recycled: {rec_busy}")
+            check(
+                len(disp_mem.tier1_pool.active_worker_snapshots()) == 1,
+                "In-flight worker must remain active after skipped sweep",
+            )
+
+            # Idle bloated worker -> daemon memory sweep atomically recycles worker WITHOUT resetting Idle TTL
+            captured_records: list[WorkerRecycleRecord] = []
+            orig_sweep = disp_mem.tier1_pool.sweep_idle_worker_memory
+
+            def _spy_sweep(host_mem: Optional[HostMemorySnapshot] = None) -> tuple[WorkerRecycleRecord, ...]:
+                res = orig_sweep(host_mem=host_mem)
+                captured_records.extend(res)
+                return res
+
+            daemon_mem._idle_monitor = IdleTtlMonitor(30.0)
+            time.sleep(0.08)
+            ttl_before = daemon_mem._idle_monitor.remaining_sec()
+            check(ttl_before is not None, "Expected finite Idle TTL")
+            with mock.patch.object(disp_mem.tier1_pool, "sweep_idle_worker_memory", side_effect=_spy_sweep):
+                daemon_mem._sweep_idle_worker_memory_once()
+            ttl_after = daemon_mem._idle_monitor.remaining_sec()
+            check(
+                len(captured_records) == 1
+                and isinstance(captured_records[0], WorkerRecycleRecord)
+                and captured_records[0].pid == first_pid
+                and "Severe working-set bloat" in captured_records[0].reason,
+                f"Expected WorkerRecycleRecord from daemon sweep, got: {captured_records}",
+            )
+            check(
+                ttl_after is not None and ttl_before is not None and ttl_after <= ttl_before + 1e-6,
+                f"Worker memory sweep must NOT reset Idle TTL: before={ttl_before} after={ttl_after}",
+            )
+            check(
+                disp_mem.tier1_pool.active_worker_snapshots() == (),
+                "Recycled worker should be detached until lazy respawn",
+            )
+            # Also verify direct sweep_idle_worker_memory returns empty when no active workers
+            check(
+                disp_mem.tier1_pool.sweep_idle_worker_memory() == (),
+                "Empty pool sweep must return empty tuple",
+            )
+
+        # Next call lazily respawns fresh worker while preserving recycle_count=1 & last_recycle_reason
+        out_respawn = disp_mem.invoke_typed(KDB_SEARCH_META, SearchInDto(query="s4_after_recycle"))
+        check(out_respawn.ok and out_respawn.value is not None, f"Respawned Tier 1 call failed: {out_respawn}")
+        check(
+            out_respawn.value.worker_pid != first_pid,
+            f"Expected new worker PID after recycle, still got {first_pid}",
+        )
+        snaps_after = disp_mem.tier1_pool.active_worker_snapshots()
+        check(
+            len(snaps_after) == 1
+            and snaps_after[0].pid == out_respawn.value.worker_pid
+            and snaps_after[0].recycle_count == 1
+            and snaps_after[0].last_recycle_reason is not None
+            and "Severe working-set bloat" in snaps_after[0].last_recycle_reason,
+            f"Respawned snapshot lost recycle telemetry: {snaps_after}",
+        )
+        # Immediate second sweep within 60s cooldown must NOT thrash-recycle the respawned worker
+        with mock.patch("core.execution.runtime.worker_pool.read_pid_rss_kb", return_value=1200 * 1024):
+            check(
+                disp_mem.tier1_pool.sweep_idle_worker_memory() == (),
+                "60s cooldown must suppress immediate re-recycle after respawn",
+            )
+    finally:
+        disp_mem.shutdown(grace_ms=500)

@@ -4,7 +4,7 @@
 > **模組路徑**：`core_v2/source/core/core/surface/sdk/advanced/__init__.py`（實作位於 `core/surface/sdk/{client,declarative}.py` 與下層域）
 > **依賴上限（Allowed Imports）**：`foundation/*`、`filesystem.{vfs, space, storage}`、`metadata.{config, contributes}`、`execution.{event, lifecycle, rpc, runtime}`、`surface.sdk.{client, declarative}`
 > **禁止反向依賴（Forbidden Imports）**：`execution.daemon`、`packaging/*`、`surface.{cli, bootstrap}`
-> **狀態**：`Active Living Spec — 38-Symbol Advanced SDK Subpackage`
+> **狀態**：`Active Living Spec — 44-Symbol Advanced SDK Subpackage`
 
 ## 1. 模組定位與分層邊界
 
@@ -13,7 +13,8 @@
 ## 2. 公開契約與門面簽名（1:1 Parity）
 
 ```python
-from typing import Callable, Mapping, Optional, Sequence, TypeVar, overload
+from dataclasses import dataclass
+from typing import Callable, Mapping, Optional, Sequence, TypeAlias, TypeVar, overload
 from core.execution.runtime import (
     CONFIG_CHANGED_EVENT_ID,
     MODULE_INSTALLED_EVENT_ID,
@@ -56,11 +57,41 @@ from core.foundation import (
     VersionConstraint,
     render_profiler_tree,
 )
-from core.metadata.contributes import AggregatedContributes, ProvenanceGraph
+from core.metadata.contributes import AggregatedContributes, ExtensionPointSpec, ProvenanceGraph
 from core.surface.sdk import Module
 
 TIn = TypeVar("TIn")
 TOut = TypeVar("TOut")
+
+
+@dataclass(frozen=True, slots=True)
+class SdkCoreSessionHandle:
+    core_module: YscbModule
+    close: Callable[[], None]
+    bind_modules: Optional[Callable[[Sequence[YscbModule]], None]] = None
+    bind_dispatcher: Optional[Callable[[Callable[[object], None]], None]] = None
+    flush_post_call: Optional[Callable[[], None]] = None
+
+
+SdkCoreSessionFactory: TypeAlias = Callable[
+    [HostPath, HostPath],
+    Optional[SdkCoreSessionHandle],
+]
+SdkChildDispatcherFactory: TypeAlias = Callable[
+    [Optional[HostPath], HostPath],
+    Optional[tuple[Callable[[HostPath], object], Callable[[], None]]],
+]
+
+
+def register_sdk_core_session_factory(factory: Optional[SdkCoreSessionFactory]) -> None: ...
+
+
+def register_sdk_child_dispatcher_factory(factory: Optional[SdkChildDispatcherFactory]) -> None: ...
+
+
+def lookup_compiled_module_contracts(
+    yscb_module: object,
+) -> tuple[Optional[type[object]], tuple[ExtensionPointSpec[object], ...]]: ...
 
 
 class InMemoryModule:
@@ -196,6 +227,9 @@ __all__: tuple[str, ...] = (
     "ProvenanceGraph",
     "SPACE_REGISTRY_CHANGED_EVENT_ID",
     "SPACE_UPDATED_EVENT_ID",
+    "SdkChildDispatcherFactory",
+    "SdkCoreSessionFactory",
+    "SdkCoreSessionHandle",
     "SemVer4",
     "SnapshotGen",
     "SnapshotReader",
@@ -211,6 +245,9 @@ __all__: tuple[str, ...] = (
     "YscbClient",
     "YscbModule",
     "format_output",
+    "lookup_compiled_module_contracts",
+    "register_sdk_child_dispatcher_factory",
+    "register_sdk_core_session_factory",
     "render_profiler_tree",
 )
 ```

@@ -61,6 +61,7 @@ PUBLIC_ENV_ALLOWLIST: Final[frozenset[str]] = frozenset({
     'YSCB_CI_APPROVE_GATED',
     'YSCB_PROFILE_MEM',
     'YSCB_TEST_SANDBOX',
+    'YSCB_AGENT_MODEL',
 })
 PUBLIC_TEST_SANDBOX_ENV_KEY: Final[str] = 'YSCB_TEST_SANDBOX'
 PYTHON_LAUNCHER_HIJACK_ENV_KEYS: Final[tuple[str, ...]] = ('__PYVENV_LAUNCHER__', 'PYTHONSTARTUP', 'PYTHONINSPECT')
@@ -187,6 +188,15 @@ def normalize_posix_root_alias(raw_path: str) -> str:
     ...
 
 def read_flight_log_env() -> dict[str, str]:
+    ...
+
+def read_host_locale_env() -> Optional[str]:
+    ...
+
+def read_host_memory_info() -> Optional[HostMemorySnapshot]:
+    ...
+
+def read_pid_rss_kb(pid: int) -> int:
     ...
 
 def read_process_rss_kb() -> int:
@@ -576,6 +586,12 @@ class FlightLogRouter:
 
     def close(self) -> None:
         ...
+
+@dataclass(frozen=True, slots=True)
+class HostMemorySnapshot:
+    total_kb: int
+    available_kb: int
+    available_ratio: float
 
 @dataclass(frozen=True, slots=True)
 class HostPath:

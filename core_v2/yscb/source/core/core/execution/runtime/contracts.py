@@ -45,7 +45,7 @@ from core.filesystem.vfs import ScopedVfs
 from core.foundation.codec import DataclassCodec
 from core.foundation.errors import ErrorCode, ErrorDetail, TaskCancelledException, YscbError, safe_exception_summary
 from core.foundation.observability import CancellationToken, LocaleCatalog, ProgressEvent, StructuredLogger
-from core.foundation.proc import ManagedProcessTree, build_isolated_python_env
+from core.foundation.proc import HostMemorySnapshot, ManagedProcessTree, build_isolated_python_env
 from core.foundation.profiler import NullProfiler, Profiler
 from core.foundation.primitives import (
     INT64_MAX,
@@ -112,6 +112,7 @@ _ALLOWED_ENV_EXACT: frozenset[str] = frozenset(
         "NO_COLOR",
         "HF_ENDPOINT",
         "HF_HUB_OFFLINE",
+        "YSCB_AGENT_MODEL",
     }
 )
 _URL_CRED_ENV_UPPER: frozenset[str] = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "HF_ENDPOINT", "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "UV_INDEX_URL", "NPM_CONFIG_REGISTRY"})
@@ -1834,22 +1835,67 @@ class DaemonSpawner(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class WorkerRecycleRecord:
+    """記錄空閒Tier1 Worker記憶體健康回收事件frozen快照"""
+
+    group: str
+    pid: int
+    rss_mb: float
+    baseline_rss_mb: float
+    reason: str
+
+    def __post_init__(self) -> None:
+        """入欄位->驗非空字串、正int與非負有限float->過或拋錯"""
+        require_pure_str(self.group, "WorkerRecycleRecord.group", non_empty=True)
+        require_pure_int(self.pid, "WorkerRecycleRecord.pid", min_val=1)
+        rss_f = safe_real_to_float(self.rss_mb, label="WorkerRecycleRecord.rss_mb")
+        base_f = safe_real_to_float(self.baseline_rss_mb, label="WorkerRecycleRecord.baseline_rss_mb")
+        if not math.isfinite(rss_f) or rss_f < 0.0:
+            raise ValueError(f"WorkerRecycleRecord.rss_mb must be finite and >= 0, got {self.rss_mb!r}")
+        if not math.isfinite(base_f) or base_f < 0.0:
+            raise ValueError(f"WorkerRecycleRecord.baseline_rss_mb must be finite and >= 0, got {self.baseline_rss_mb!r}")
+        if type(self.rss_mb) is not float:
+            object.__setattr__(self, "rss_mb", rss_f)
+        if type(self.baseline_rss_mb) is not float:
+            object.__setattr__(self, "baseline_rss_mb", base_f)
+        require_pure_str(self.reason, "WorkerRecycleRecord.reason", non_empty=True)
+
+
+@dataclass(frozen=True, slots=True)
 class WorkerProcessSnapshot:
-    """記錄Tier1群組PID與存活frozen快照"""
+    """記錄Tier1群組PID、存活與記憶體健康遙測frozen快照"""
 
     group: str
     pid: int
     alive: bool
+    rss_mb: float = 0.0
+    baseline_rss_mb: float = 0.0
+    peak_rss_mb: float = 0.0
+    recycle_count: int = 0
+    last_recycle_reason: Optional[str] = None
 
     def __post_init__(self) -> None:
-        """入group、pid與alive->驗正int->過或拋錯"""
+        """入group、pid、alive與記憶體遙測->驗型別與非負邊界->過或拋錯"""
         require_pure_str(self.group, "WorkerProcessSnapshot.group", non_empty=True)
         require_pure_int(self.pid, "WorkerProcessSnapshot.pid", min_val=1)
         require_pure_bool(self.alive, "WorkerProcessSnapshot.alive")
+        for raw_val, attr_name in (
+            (self.rss_mb, "rss_mb"),
+            (self.baseline_rss_mb, "baseline_rss_mb"),
+            (self.peak_rss_mb, "peak_rss_mb"),
+        ):
+            f_val = safe_real_to_float(raw_val, label=f"WorkerProcessSnapshot.{attr_name}")
+            if not math.isfinite(f_val) or f_val < 0.0:
+                raise ValueError(f"WorkerProcessSnapshot.{attr_name} must be finite and >= 0, got {raw_val!r}")
+            if type(raw_val) is not float:
+                object.__setattr__(self, attr_name, f_val)
+        require_pure_int(self.recycle_count, "WorkerProcessSnapshot.recycle_count", min_val=0)
+        if self.last_recycle_reason is not None:
+            require_pure_str(self.last_recycle_reason, "WorkerProcessSnapshot.last_recycle_reason", non_empty=True)
 
 
 class Tier1WorkerPool(Protocol):
-    """管理Tier1子行程預熱停止Protocol"""
+    """管理Tier1子行程預熱停止與記憶體巡檢Protocol"""
 
     def active_worker_snapshots(self) -> tuple[WorkerProcessSnapshot, ...]:
         """入self->取Worker快照->回快照tuple"""
@@ -1870,6 +1916,12 @@ class Tier1WorkerPool(Protocol):
         drain_in_flight: bool = False,
     ) -> tuple[ErrorDetail, ...]:
         """入模組集與描述子->停群組->回診斷tuple"""
+        ...
+    def sweep_idle_worker_memory(
+        self,
+        host_mem: Optional[HostMemorySnapshot] = None,
+    ) -> tuple[WorkerRecycleRecord, ...]:
+        """入選配宿主記憶體快照->巡檢並原子回收膨脹之空閒Worker->回回收紀錄tuple"""
         ...
 
 

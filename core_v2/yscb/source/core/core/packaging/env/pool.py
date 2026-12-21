@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import datetime, timezone
 import importlib.util
 import os
@@ -13,10 +12,10 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Callable, ClassVar, Final, Mapping, Optional, Sequence
+import types
+from typing import Final, Mapping, Optional, Sequence
 import uuid
 import venv
-import weakref
 
 from core.filesystem.fs import (
     atomic_write_bytes,
@@ -29,6 +28,7 @@ from core.filesystem.fs import (
 from core.foundation.errors import ErrorCode, TaskCancelledException, YscbError, safe_exception_summary
 from core.foundation.observability import CancellationToken, clamp_wait_sec
 from core.foundation.primitives import (
+    IS_WINDOWS,
     EnvHash,
     HostPath,
     ModuleId,
@@ -111,10 +111,20 @@ def _probe_can_symlink(venv_root: HostPath) -> bool:
                 pass
 
 
+class _NoSymlinkEnvBuilder(venv.EnvBuilder):
+    """在禁止 symlink 之 Linux 掛載（virtiofs/9p）下預建 lib64 目錄以避開 stdlib venv 無條件建立 lib64->lib 符號連結。"""
+
+    def ensure_directories(self, env_dir: str | os.PathLike[str]) -> types.SimpleNamespace:
+        if not self.symlinks and not IS_WINDOWS:
+            os.makedirs(os.path.join(os.fspath(env_dir), "lib64"), exist_ok=True)
+        return super().ensure_directories(env_dir)
+
+
 def _create_stdlib_staging_venv(staging_dir: HostPath, *, can_symlink: bool) -> None:
     """入目錄與旗標->建無pip環境或降級複製->回None或拋錯"""
+    builder_cls = venv.EnvBuilder if can_symlink else _NoSymlinkEnvBuilder
     try:
-        builder = venv.EnvBuilder(
+        builder = builder_cls(
             system_site_packages=False,
             clear=False,
             symlinks=can_symlink,
@@ -131,7 +141,7 @@ def _create_stdlib_staging_venv(staging_dir: HostPath, *, can_symlink: bool) -> 
             ) from first_exc
     try:
         _rmtree_staging_with_retry(staging_dir.path)
-        fallback_builder = venv.EnvBuilder(
+        fallback_builder = _NoSymlinkEnvBuilder(
             system_site_packages=False,
             clear=False,
             symlinks=False,
@@ -359,50 +369,11 @@ def _elapsed_duration_ms(started_ns: int) -> int:
     return max(0, (time.monotonic_ns() - started_ns) // 1_000_000)
 
 
-@dataclass(frozen=True, slots=True)
-class _EnvPoolCoords:
-    """池座標快照；凍結根、快取與序號回呼。"""
-    yscb_root: HostPath
-    cache_dir: HostPath
-    next_seq: Callable[[ImmutableVenvPool], int]
-
-
-class _EnvPoolRegistry:
-    """池弱引用表；ClassVar鎖護WeakKeyDictionary。"""
-
-    guard: ClassVar[threading.Lock] = threading.Lock()
-    entries: ClassVar[weakref.WeakKeyDictionary[ImmutableVenvPool, _EnvPoolCoords]] = (
-        weakref.WeakKeyDictionary()
-    )
-
-    @classmethod
-    def register(
-        cls,
-        pool: ImmutableVenvPool,
-        yscb_root: HostPath,
-        cache_dir: HostPath,
-        seq_fn: Callable[[ImmutableVenvPool], int],
-    ) -> None:
-        """入pool與座標->持鎖登錄弱引用->回None"""
-        with cls.guard:
-            cls.entries[pool] = _EnvPoolCoords(
-                yscb_root=yscb_root,
-                cache_dir=cache_dir,
-                next_seq=seq_fn,
-            )
-
-    @classmethod
-    def lookup(cls, pool: ImmutableVenvPool) -> _EnvPoolCoords:
-        """入pool->持鎖查座標->回_EnvPoolCoords或拋錯"""
-        with cls.guard:
-            return cls.entries[pool]
-
-
 class ImmutableVenvPool:
-    """不可變環境池；驗路徑登錄弱引用，_seq_lock護序號。"""
+    """不可變環境池；驗路徑後以 _seq_lock 護暫存目錄遞增序號。"""
 
     def __init__(self, *, yscb_root: HostPath, cache_dir: HostPath) -> None:
-        """入根與快取->驗邊界登錄座標->回None或拋錯"""
+        """入根與快取->驗邊界保存座標->回None或拋錯"""
         if not isinstance(yscb_root, HostPath):
             raise ValueError(f"yscb_root must be HostPath, got {yscb_root!r}")
         if not isinstance(cache_dir, HostPath):
@@ -413,7 +384,6 @@ class ImmutableVenvPool:
         self._cache_dir = cache_dir
         self._seq_lock = threading.Lock()
         self._staging_seq = 0
-        _EnvPoolRegistry.register(self, yscb_root, cache_dir, ImmutableVenvPool._next_staging_seq)
 
     def _next_staging_seq(self) -> int:
         """入self->持鎖遞增序號->回int"""
@@ -772,8 +742,7 @@ def env_try_acquire_gc_locks_nonblocking(
     env_hash: Optional[EnvHash],
 ) -> Optional[tuple[FileLock, ...]]:
     """入pool,名與雜湊->非阻塞取三鎖->回元組或None"""
-    coords = _EnvPoolRegistry.lookup(pool)
-    cache_dir = coords.cache_dir
+    cache_dir = pool._cache_dir
     lock_names: list[str] = [
         f"env_dir_{dirname}.lock",
         f"env_build_{dirname}.lock",
@@ -814,10 +783,9 @@ def acquire_env_shared_lease(
         raise ValueError(f"env_hash must be EnvHash, got {env_hash!r}")
     require_pure_bool(blocking, "blocking")
     safe_timeout = clamp_wait_sec(timeout_sec, allow_inf=False, allow_none=False, label="timeout_sec")
-    coords = _EnvPoolRegistry.lookup(pool)
     try:
         lock_path = resolve_contained_subpath(
-            coords.cache_dir,
+            pool._cache_dir,
             _LOCKS_SUBDIR,
             f"env_{env_hash.short(16)}.lock",
         )
@@ -837,8 +805,7 @@ def acquire_env_lease_for_python(pool: ImmutableVenvPool, venv_python: HostPath)
         raise ValueError(f"pool must be ImmutableVenvPool, got {pool!r}")
     if not isinstance(venv_python, HostPath):
         raise ValueError(f"venv_python must be HostPath, got {venv_python!r}")
-    coords = _EnvPoolRegistry.lookup(pool)
-    venv_root = try_resolve_contained_subpath(coords.yscb_root, _VENV_DIRNAME)
+    venv_root = try_resolve_contained_subpath(pool._yscb_root, _VENV_DIRNAME)
     if venv_root is None or not os.path.isdir(str(venv_root)) or is_symlink_or_reparse(str(venv_root)):
         return None
     venv_root_key = venv_root.comparison_key
@@ -866,7 +833,7 @@ def acquire_env_lease_for_python(pool: ImmutableVenvPool, venv_python: HostPath)
         return None
     try:
         dir_lock_path = resolve_contained_subpath(
-            coords.cache_dir,
+            pool._cache_dir,
             _LOCKS_SUBDIR,
             f"env_dir_{env_dir.path.name}.lock",
         )
@@ -896,10 +863,8 @@ def env_repair_under_lock(
     cancel_token: Optional[CancellationToken] = None,
 ) -> EnvBuildResult:
     """入pool,spec->持三鎖建暫存再替換或回滾->回EnvBuildResult或拋錯"""
-    coords = _EnvPoolRegistry.lookup(pool)
-    yscb_root = coords.yscb_root
-    cache_dir = coords.cache_dir
-    next_seq = coords.next_seq
+    yscb_root = pool._yscb_root
+    cache_dir = pool._cache_dir
     eff_offline = offline or is_public_env_truthy("YSCB_OFFLINE")
     safe_timeout = clamp_wait_sec(timeout_sec, allow_inf=False, allow_none=False, label="timeout_sec")
     started_ns = time.monotonic_ns()
@@ -974,7 +939,7 @@ def env_repair_under_lock(
             ) from exc
         venv_root = resolve_contained_subpath(yscb_root, _VENV_DIRNAME)
         env_dir = pool.get_env_dir(spec)
-        staging_name = f".staging_{spec.dirname}_{os.getpid()}_{next_seq(pool)}"
+        staging_name = f".staging_{spec.dirname}_{os.getpid()}_{pool._next_staging_seq()}"
         staging_dir = resolve_contained_subpath(venv_root, staging_name)
         evict_dir: Optional[HostPath] = None
         try:
@@ -990,7 +955,7 @@ def env_repair_under_lock(
             raw_env = str(env_dir)
             if os.path.lexists(raw_env):
                 was_healthy = len(env_quick_probe_issues(env_dir, spec)) == 0
-                evict_name = f".staging_repair_{spec.dirname}_{os.getpid()}_{next_seq(pool)}"
+                evict_name = f".staging_repair_{spec.dirname}_{os.getpid()}_{pool._next_staging_seq()}"
                 evict_dir = resolve_contained_subpath(venv_root, evict_name)
                 try:
                     os.replace(raw_env, str(evict_dir))
@@ -1044,7 +1009,7 @@ def env_repair_under_lock(
                     except OSError:
                         orphan_rep = resolve_contained_subpath(
                             venv_root,
-                            f".staging_gc_orphan_{next_seq(pool)}_{uuid.uuid4().hex[:8]}_{spec.dirname}",
+                            f".staging_gc_orphan_{pool._next_staging_seq()}_{uuid.uuid4().hex[:8]}_{spec.dirname}",
                         )
                         try:
                             os.replace(str(leftover_hp), str(orphan_rep))

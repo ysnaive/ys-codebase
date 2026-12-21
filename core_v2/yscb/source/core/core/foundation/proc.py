@@ -43,9 +43,11 @@ from core.foundation.primitives import (
     clamp_wait_sec,
     extract_toolchain_env,
     invoke_observer_safely,
-    require_pure_str,
     require_pure_bool,
+    require_pure_int,
+    require_pure_str,
     require_typed_tuple,
+    safe_real_to_float,
 )
 
 if IS_WINDOWS:
@@ -140,6 +142,45 @@ if IS_WINDOWS:
     _WIN_RESUME_PROC = _WIN_NTDLL.NtResumeProcess
     _WIN_RESUME_PROC.argtypes = (wintypes.HANDLE,)
     _WIN_RESUME_PROC.restype = wintypes.LONG
+
+    class _WinProcessMemoryCounters(ctypes.Structure):
+        _fields_ = (
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        )
+
+    class _WinMemoryStatusEx(ctypes.Structure):
+        _fields_ = (
+            ("dwLength", wintypes.DWORD),
+            ("dwMemoryLoad", wintypes.DWORD),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        )
+
+    _WIN_K32_MEM_INFO = _WIN_K32.K32GetProcessMemoryInfo
+    _WIN_K32_MEM_INFO.argtypes = (
+        wintypes.HANDLE,
+        ctypes.POINTER(_WinProcessMemoryCounters),
+        wintypes.DWORD,
+    )
+    _WIN_K32_MEM_INFO.restype = wintypes.BOOL
+
+    _WIN_GLOBAL_MEM_STATUS_EX = _WIN_K32.GlobalMemoryStatusEx
+    _WIN_GLOBAL_MEM_STATUS_EX.argtypes = (ctypes.POINTER(_WinMemoryStatusEx),)
+    _WIN_GLOBAL_MEM_STATUS_EX.restype = wintypes.BOOL
 elif sys.platform == "darwin":
     import ctypes
 
@@ -177,6 +218,138 @@ elif sys.platform == "darwin":
     _DARWIN_PROC_LISTPIDS = _DARWIN_LIBSYS.proc_listpids
     _DARWIN_PROC_LISTPIDS.argtypes = (ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int)
     _DARWIN_PROC_LISTPIDS.restype = ctypes.c_int
+
+    class _DarwinProcTaskInfo(ctypes.Structure):
+        _fields_ = (
+            ("pti_virtual_size", ctypes.c_uint64),
+            ("pti_resident_size", ctypes.c_uint64),
+            ("pti_total_user", ctypes.c_uint64),
+            ("pti_total_system", ctypes.c_uint64),
+            ("pti_threads_user", ctypes.c_uint64),
+            ("pti_threads_system", ctypes.c_uint64),
+            ("pti_policy", ctypes.c_int32),
+            ("pti_faults", ctypes.c_int32),
+            ("pti_pageins", ctypes.c_int32),
+            ("pti_cow_faults", ctypes.c_int32),
+            ("pti_messages_sent", ctypes.c_int32),
+            ("pti_messages_received", ctypes.c_int32),
+            ("pti_syscalls_mach", ctypes.c_int32),
+            ("pti_syscalls_unix", ctypes.c_int32),
+            ("pti_csw", ctypes.c_int32),
+            ("pti_threadnum", ctypes.c_int32),
+            ("pti_numrunning", ctypes.c_int32),
+            ("pti_priority", ctypes.c_int32),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class HostMemorySnapshot:
+    """宿主實體記憶體可用容量唯讀快照（單位 KiB）。Post-init Invariants：凍結可雜湊，total_kb >= 0、available_kb >= 0、available_ratio 介於 [0.0, 1.0]。"""
+
+    total_kb: int
+    available_kb: int
+    available_ratio: float
+
+    def __post_init__(self) -> None:
+        """輸入前提：由 `@dataclass` 建構後觸發。核心轉換：驗證非負純整數 KiB 與 [0.0, 1.0] 有限浮點比例。回傳保證與拋錯條件：通過回傳 `None`，違規拋 `ValueError`。"""
+        require_pure_int(self.total_kb, "HostMemorySnapshot.total_kb", min_val=0)
+        require_pure_int(self.available_kb, "HostMemorySnapshot.available_kb", min_val=0)
+        ratio = safe_real_to_float(self.available_ratio, label="HostMemorySnapshot.available_ratio")
+        if ratio < 0.0 or ratio > 1.0:
+            raise ValueError(f"HostMemorySnapshot.available_ratio must be in [0.0, 1.0], got {self.available_ratio!r}")
+        if type(self.available_ratio) is not float:
+            object.__setattr__(self, "available_ratio", ratio)
+
+
+def read_pid_rss_kb(pid: int) -> int:
+    """輸入前提：`pid` 為待查進程整數 PID（非法型別、bool、非正或越界一律 fail-open 回 0）。OS 互動：Linux 讀 `/proc/<pid>/status` `VmRSS:`，Windows 經 `OpenProcess` + `K32GetProcessMemoryInfo` 讀 `WorkingSetSize // 1024`，macOS 經 `proc_pidinfo(PROC_PIDTASKINFO)` 讀 `pti_resident_size // 1024`。回傳保證與拋錯條件：回傳非負純 `int`（KiB），失敗或不可讀時恆回傳 `0` 且不拋出例外。"""
+    max_pid = 0xFFFFFFFF if IS_WINDOWS else 0x7FFFFFFF
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > max_pid:
+        return 0
+    if IS_WINDOWS:
+        handle = _WIN_OPEN_PROC(0x1000 | 0x0010, False, pid)
+        if not handle:
+            handle = _WIN_OPEN_PROC(0x1000, False, pid)
+        if not handle:
+            return 0
+        try:
+            counters = _WinProcessMemoryCounters()
+            counters.cb = ctypes.sizeof(counters)
+            if _WIN_K32_MEM_INFO(handle, ctypes.byref(counters), counters.cb):
+                return max(0, int(counters.WorkingSetSize) // 1024)
+        except OSError:
+            pass
+        finally:
+            _WIN_CLOSE_HANDLE(handle)
+        return 0
+    if sys.platform == "darwin":
+        tinfo = _DarwinProcTaskInfo()
+        sz = ctypes.sizeof(tinfo)
+        ret = int(_DARWIN_PROC_PIDINFO(pid, 4, 0, ctypes.byref(tinfo), sz))
+        if ret == sz:
+            return max(0, int(tinfo.pti_resident_size) // 1024)
+        return 0
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/status").read_text(encoding="ascii", errors="ignore")
+        except OSError:
+            return 0
+        for line in raw.splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return max(0, int(parts[1]))
+                return 0
+    return 0
+
+
+def read_host_memory_info() -> Optional[HostMemorySnapshot]:
+    """輸入前提：無參數。OS 互動：Linux 解析 `/proc/meminfo` 之 `MemTotal` 與 `MemAvailable`，Windows 呼叫 `GlobalMemoryStatusEx` 讀取實體總量與可用量，其餘平台或讀取失敗 fail-open 回傳 `None`。回傳保證與拋錯條件：成功回傳 `HostMemorySnapshot`，失敗或不支援回傳 `None`，絕不拋出例外。"""
+    if IS_WINDOWS:
+        try:
+            status = _WinMemoryStatusEx()
+            status.dwLength = ctypes.sizeof(status)
+            if _WIN_GLOBAL_MEM_STATUS_EX(ctypes.byref(status)):
+                total_kb = max(0, int(status.ullTotalPhys) // 1024)
+                avail_kb = max(0, int(status.ullAvailPhys) // 1024)
+                if total_kb <= 0:
+                    return None
+                clamped_avail = min(avail_kb, total_kb)
+                return HostMemorySnapshot(
+                    total_kb=total_kb,
+                    available_kb=clamped_avail,
+                    available_ratio=clamped_avail / float(total_kb),
+                )
+        except OSError:
+            return None
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path("/proc/meminfo").read_text(encoding="ascii", errors="ignore")
+        except OSError:
+            return None
+        total_kb_opt: Optional[int] = None
+        avail_kb_opt: Optional[int] = None
+        for line in raw.splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    total_kb_opt = int(parts[1])
+            elif line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    avail_kb_opt = int(parts[1])
+            if total_kb_opt is not None and avail_kb_opt is not None:
+                break
+        if total_kb_opt is None or avail_kb_opt is None or total_kb_opt <= 0:
+            return None
+        clamped_avail = min(max(0, avail_kb_opt), total_kb_opt)
+        return HostMemorySnapshot(
+            total_kb=total_kb_opt,
+            available_kb=clamped_avail,
+            available_ratio=clamped_avail / float(total_kb_opt),
+        )
+    return None
 
 
 # 跨平台進程存活探測、殭屍態過濾、啟動時間指紋與 Win32 Job Object 綁定原語
@@ -1582,6 +1755,15 @@ _ISOLATED_SYS_ENV_ALLOW_UPPER: Final[frozenset[str]] = frozenset(
         "NO_PROXY",
     }
 )
+
+
+def read_host_locale_env() -> Optional[str]:
+    """無參數。OS 互動：依序讀取 `LC_ALL`、`LC_MESSAGES`、`LANG` 環境變數並去除首尾空白。回傳非空純 `str` 或 `None`，不拋出例外。"""
+    for env_k in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        cand = os.environ.get(env_k, "").strip()
+        if cand:
+            return cand
+    return None
 
 
 def read_public_env_value(key: str) -> Optional[str]:

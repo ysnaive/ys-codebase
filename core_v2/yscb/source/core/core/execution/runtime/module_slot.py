@@ -25,7 +25,6 @@ import time
 import types
 from typing import Callable, ClassVar, Mapping, Optional, Protocol, Sequence, TypeVar, cast, overload
 import uuid
-from weakref import WeakKeyDictionary
 
 from core.execution.event import CausalLineage, EventMetadata, TaskLocalOutbox
 from core.execution.lifecycle import ContainerState, LifoResourceStack, WorkerContainerLifecycle
@@ -1521,25 +1520,9 @@ def _wrap_guarded_closer(
     return _guarded
 
 
-class _SlotRegistryInternals:
-    """橋接器;Post-init:弱引用防漏"""
-    _PROBES: ClassVar[WeakKeyDictionary[LocalModuleSlotRegistry, Callable[[], frozenset[ModuleId]]]] = WeakKeyDictionary()
-
-    @classmethod
-    def bind(cls, reg: LocalModuleSlotRegistry, fn: Callable[[], frozenset[ModuleId]]) -> None:
-        """入r,fn->綁探針->回None"""
-        cls._PROBES[reg] = fn
-
-    @classmethod
-    def query(cls, reg: LocalModuleSlotRegistry) -> frozenset[ModuleId]:
-        """入r->查活躍mod->回frozenset"""
-        fn = cls._PROBES.get(reg)
-        return fn() if fn is not None else frozenset()
-
-
 def rt_active_slot_modules(reg: LocalModuleSlotRegistry) -> frozenset[ModuleId]:
     """入r->查活躍mod->回frozenset"""
-    return _SlotRegistryInternals.query(reg)
+    return reg._active_slot_modules()
 
 
 class LocalModuleSlotRegistry:
@@ -1573,7 +1556,6 @@ class LocalModuleSlotRegistry:
         self._drain_cond = threading.Condition(self._lock)
         self._slots: dict[ModuleId, _ModuleSlot] = {}
         self._pending_teardown_diags: deque[ErrorDetail] = deque(maxlen=256)
-        _SlotRegistryInternals.bind(self, self._active_slot_modules)
 
     def _resolve_module_services(self, module_id: ModuleId) -> ModuleRuntimeServices:
         """入id->取或cache服務->回Svc"""

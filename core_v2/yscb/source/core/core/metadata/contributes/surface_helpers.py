@@ -1,6 +1,6 @@
-"""職責：管方言弱綁定、探測 host_dir、雜湊 JSON 樹與預驗 uri_schemes/spaces；不建 ScopedVfs/SpaceRegistry。
+"""職責：探測 host_dir、雜湊 JSON 樹與預驗 uri_schemes/spaces；不建 ScopedVfs/SpaceRegistry 或執行期方言表。
 信任：HostPath 已正規化；磁碟樹、ConfigStore 值與 raw_merged 不可信，須驗 symlink 與 ProvenanceGraph。
-並發與 I/O：方言註冊表以 RLock 護弱引用支援 GC 重入且鎖內無 I/O；探測雜湊皆唯讀。
+並發與 I/O：全無可變全域狀態且探測雜湊皆唯讀。
 """
 
 from __future__ import annotations
@@ -8,9 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
-import threading
-from typing import Callable, ClassVar, Final, Mapping, Optional
-import weakref
+from typing import Callable, Final, Mapping, Optional
 
 from core.filesystem.fs import (
     has_symlink_raw_path,
@@ -40,257 +38,6 @@ from core.metadata.contributes.workspace_builtins import is_control_plane_reserv
 _CORE_ID: Final[ModuleId] = ModuleId("core")
 _MODULES_DIR: Final[str] = ".modules"
 _VALID_SPACE_HASH_POLICIES: Final[frozenset[str]] = frozenset({"stat_only", "adaptive", "full_hash"})
-
-
-@dataclass(frozen=True, slots=True)
-class BoundLocaleDialect:
-    """locale_getter 方言值物件。Post-init Invariants：frozen/slots 不可變且無鎖。"""
-
-    dialect: Optional[str]
-    is_daemon_host: bool = False
-    inherit_host_env_locale: bool = True
-    raw_env_locale_override: Optional[str] = None
-
-
-@dataclass(frozen=True, slots=True)
-class ColdWorkspaceDialectState:
-    """冷態方言快照。Post-init Invariants：frozen 不可變，無內核時 dialect 為 None。"""
-
-    has_active_kernel: bool
-    dialect: Optional[str] = None
-
-
-@dataclass(frozen=True, slots=True)
-class _ColdRootDialectEntry:
-    """冷態棧節點項。Post-init Invariants：frozen 不可變，受 _LOCK 保護。"""
-    token: int
-    getter_ref: weakref.ReferenceType[object]
-    dialect: Optional[str]
-
-
-# Why: GC 可能在持鎖更新弱引用時同執行緒回呼 _purge_dead_token，須用 RLock 防死結。
-class _LocaleGetterDialectRegistry:
-    """方言與冷態棧弱引用表。Post-init Invariants：RLock 保護支援 GC 重入。"""
-
-    _LOCK: ClassVar[threading.RLock] = threading.RLock()
-    _NEXT_TOKEN: ClassVar[int] = 0
-    _BY_GETTER: ClassVar[weakref.WeakKeyDictionary[object, BoundLocaleDialect]] = weakref.WeakKeyDictionary()
-    _GETTER_ROOT_KEY: ClassVar[weakref.WeakKeyDictionary[object, tuple[str, int]]] = weakref.WeakKeyDictionary()
-    _COLD_STACK_INSTANCE: ClassVar[Optional[dict[str, list[_ColdRootDialectEntry]]]] = None
-    _OWNER_TO_GETTER: ClassVar[weakref.WeakKeyDictionary[object, weakref.ReferenceType[object]]] = (
-        weakref.WeakKeyDictionary()
-    )
-
-    # Why: 靜態守門禁止類別層級直接賦值可變 dict 字面量，須以 None 搭配持鎖惰性初始化。
-    @classmethod
-    def _cold_stacks_locked(cls) -> dict[str, list[_ColdRootDialectEntry]]:
-        """已持 _LOCK -> 惰性建立並取冷態棧 dict（無I/O） -> 回傳非空 dict 不拋錯。"""
-        if cls._COLD_STACK_INSTANCE is None:
-            cls._COLD_STACK_INSTANCE = {}
-        return cls._COLD_STACK_INSTANCE
-
-    @classmethod
-    def _purge_token_locked(cls, rk: str, token: int) -> None:
-        """已持 _LOCK、rk 與 token -> 刪目標與死引用，空棧刪鍵（無 I/O） -> 不拋錯。"""
-        stack = cls._cold_stacks_locked().get(rk)
-        if stack is None:
-            return
-        next_stack = [item for item in stack if item.token != token and item.getter_ref() is not None]
-        if next_stack:
-            cls._cold_stacks_locked()[rk] = next_stack
-        else:
-            cls._cold_stacks_locked().pop(rk, None)
-
-    @classmethod
-    def _purge_dead_token(cls, rk: str, token: int) -> None:
-        """GC 回呼傳 rk 與 token -> 取可重入 _LOCK 清死節點（無I/O） -> 重入安全不拋錯。"""
-        with cls._LOCK:
-            cls._purge_token_locked(rk, token)
-
-    @classmethod
-    def _remove_cold_locked(cls, getter: object) -> None:
-        """已持 _LOCK 與 getter -> 彈 _GETTER_ROOT_KEY 並清冷態項（無I/O） -> 無副作用返回。"""
-        prev = cls._GETTER_ROOT_KEY.pop(getter, None)
-        if prev is None:
-            return
-        rk, tok = prev
-        cls._purge_token_locked(rk, tok)
-
-    @classmethod
-    def bind(
-        cls,
-        getter: object,
-        yscb_root: HostPath,
-        dialect: Optional[str],
-        *,
-        is_daemon_host: bool = False,
-        register_cold_root: bool = True,
-        inherit_host_env_locale: bool = True,
-        raw_env_locale_override: Optional[str] = None,
-    ) -> None:
-        """getter、yscb_root 與方言 -> 持 _LOCK 寫表並視條件壓冷態棧（無I/O） -> 不可弱引用拋 TypeError。"""
-        clean_dial = dialect.strip() if isinstance(dialect, str) and dialect.strip() else None
-        eff_dial = None if is_daemon_host else clean_dial
-        clean_ovr = raw_env_locale_override.strip() if isinstance(raw_env_locale_override, str) else None
-        with cls._LOCK:
-            cls._remove_cold_locked(getter)
-            cls._BY_GETTER[getter] = BoundLocaleDialect(
-                dialect=eff_dial,
-                is_daemon_host=bool(is_daemon_host),
-                inherit_host_env_locale=(False if is_daemon_host else bool(inherit_host_env_locale)),
-                raw_env_locale_override=clean_ovr,
-            )
-            if not is_daemon_host and register_cold_root:
-                rk = yscb_root.comparison_key
-                cls._NEXT_TOKEN += 1
-                tok = cls._NEXT_TOKEN
-                ref = weakref.ref(
-                    getter,
-                    lambda _dead, _rk=rk, _tok=tok: cls._purge_dead_token(_rk, _tok),
-                )
-                cls._GETTER_ROOT_KEY[getter] = (rk, tok)
-                live_prev = [item for item in cls._cold_stacks_locked().get(rk, ()) if item.getter_ref() is not None]
-                live_prev.append(_ColdRootDialectEntry(token=tok, getter_ref=ref, dialect=eff_dial))
-                cls._cold_stacks_locked()[rk] = live_prev
-
-    @classmethod
-    def unbind(cls, getter: object) -> None:
-        """getter -> 持 _LOCK 刪冷態項與 _BY_GETTER（無I/O） -> 攔 TypeError 保證冪等。"""
-        try:
-            with cls._LOCK:
-                cls._remove_cold_locked(getter)
-                cls._BY_GETTER.pop(getter, None)
-        except TypeError:
-            pass
-
-    @classmethod
-    def lookup(cls, getter: object) -> Optional[BoundLocaleDialect]:
-        """getter -> 持 _LOCK 查 _BY_GETTER（無I/O） -> 回傳 BoundLocaleDialect 或 None（攔 TypeError）。"""
-        try:
-            with cls._LOCK:
-                return cls._BY_GETTER.get(getter)
-        except TypeError:
-            return None
-
-    @classmethod
-    def bind_owner(cls, owner: object, getter: object) -> None:
-        """owner 與 getter -> 持 _LOCK 寫 _OWNER_TO_GETTER 弱引用（無I/O） -> 攔 TypeError 略過。"""
-        try:
-            with cls._LOCK:
-                cls._OWNER_TO_GETTER[owner] = weakref.ref(getter)
-        except TypeError:
-            pass
-
-    @classmethod
-    def unbind_owner(cls, owner: object) -> None:
-        """owner -> 持 _LOCK 刪 _OWNER_TO_GETTER 關聯（無I/O） -> 攔 TypeError 保證冪等不拋錯。"""
-        try:
-            with cls._LOCK:
-                cls._OWNER_TO_GETTER.pop(owner, None)
-        except TypeError:
-            pass
-
-    @classmethod
-    def lookup_owner(cls, owner: object) -> Optional[BoundLocaleDialect]:
-        """owner -> 持 _LOCK 解參考 getter（死鍵順清）查表（無I/O） -> 回傳 BoundLocaleDialect 或 None。"""
-        try:
-            with cls._LOCK:
-                g_ref = cls._OWNER_TO_GETTER.get(owner)
-                if g_ref is None:
-                    return None
-                getter = g_ref()
-                if getter is None:
-                    cls._OWNER_TO_GETTER.pop(owner, None)
-                    return None
-                bound = cls._BY_GETTER.get(getter)
-                if bound is not None:
-                    return bound
-                return BoundLocaleDialect(
-                    dialect=None,
-                    is_daemon_host=False,
-                    inherit_host_env_locale=False,
-                    raw_env_locale_override=None,
-                )
-        except TypeError:
-            return None
-
-    @classmethod
-    def lookup_cold_root_state(cls, yscb_root: HostPath) -> ColdWorkspaceDialectState:
-        """yscb_root -> 持 _LOCK 讀冷態棧並清死引用（無I/O） -> 回傳頂端 ColdWorkspaceDialectState。"""
-        rk = yscb_root.comparison_key
-        with cls._LOCK:
-            stack = cls._cold_stacks_locked().get(rk)
-            if not stack:
-                return ColdWorkspaceDialectState(has_active_kernel=False, dialect=None)
-            live = [item for item in stack if item.getter_ref() is not None]
-            if not live:
-                cls._cold_stacks_locked().pop(rk, None)
-                return ColdWorkspaceDialectState(has_active_kernel=False, dialect=None)
-            if len(live) != len(stack):
-                cls._cold_stacks_locked()[rk] = live
-            return ColdWorkspaceDialectState(has_active_kernel=True, dialect=live[-1].dialect)
-
-    @classmethod
-    def lookup_cold_root(cls, yscb_root: HostPath) -> Optional[str]:
-        """yscb_root -> 委派 lookup_cold_root_state 持 _LOCK 查頂端（無I/O） -> 回傳方言 str 或 None。"""
-        return cls.lookup_cold_root_state(yscb_root).dialect
-
-
-def bind_locale_getter_dialect(
-    getter: object,
-    yscb_root: HostPath,
-    dialect: Optional[str],
-    *,
-    is_daemon_host: bool = False,
-    register_cold_root: bool = True,
-    inherit_host_env_locale: bool = True,
-    raw_env_locale_override: Optional[str] = None,
-) -> None:
-    """locale_getter、yscb_root 與方言 -> 委派 Registry.bind 加鎖綁定（無I/O） -> 不可弱引用拋 TypeError。"""
-    _LocaleGetterDialectRegistry.bind(
-        getter,
-        yscb_root,
-        dialect,
-        is_daemon_host=is_daemon_host,
-        register_cold_root=register_cold_root,
-        inherit_host_env_locale=inherit_host_env_locale,
-        raw_env_locale_override=raw_env_locale_override,
-    )
-
-
-def unbind_locale_getter_dialect(getter: object) -> None:
-    """locale_getter -> 委派 Registry.unbind 加鎖清方言與冷態棧（無I/O） -> 保證冪等不拋錯。"""
-    _LocaleGetterDialectRegistry.unbind(getter)
-
-
-def lookup_locale_getter_dialect(getter: object) -> Optional[BoundLocaleDialect]:
-    """locale_getter -> 委派 Registry.lookup 加鎖查表（無I/O） -> 回傳 BoundLocaleDialect 或 None。"""
-    return _LocaleGetterDialectRegistry.lookup(getter)
-
-
-def bind_locale_getter_owner(owner: object, getter: object) -> None:
-    """owner 與 locale_getter -> 委派 Registry.bind_owner 加鎖建弱引用（無I/O） -> 攔 TypeError 略過。"""
-    _LocaleGetterDialectRegistry.bind_owner(owner, getter)
-
-
-def unbind_locale_getter_owner(owner: object) -> None:
-    """owner -> 委派 Registry.unbind_owner 加鎖刪弱引用（無I/O） -> 保證冪等靜默不拋錯。"""
-    _LocaleGetterDialectRegistry.unbind_owner(owner)
-
-
-def lookup_owner_locale_dialect(owner: object) -> Optional[BoundLocaleDialect]:
-    """owner -> 委派 Registry.lookup_owner 加鎖查方言清死鍵（無I/O） -> 回傳 BoundLocaleDialect 或 None。"""
-    return _LocaleGetterDialectRegistry.lookup_owner(owner)
-
-
-def lookup_cold_workspace_dialect_state(yscb_root: HostPath) -> ColdWorkspaceDialectState:
-    """yscb_root -> 委派 lookup_cold_root_state 加鎖取頂端（無I/O） -> 回傳 ColdWorkspaceDialectState。"""
-    return _LocaleGetterDialectRegistry.lookup_cold_root_state(yscb_root)
-
-
-def lookup_cold_workspace_dialect(yscb_root: HostPath) -> Optional[str]:
-    """yscb_root -> 委派 lookup_cold_root 加鎖查冷態棧頂（無I/O） -> 回傳活躍方言 str 或 None。"""
-    return _LocaleGetterDialectRegistry.lookup_cold_root(yscb_root)
 
 
 def _try_resolve_nonsymlink_host_path(base_dir: Path, raw_text: str) -> Optional[HostPath]:
@@ -857,24 +604,14 @@ def extract_parsed_space_contributions(
 
 
 __all__ = (
-    "BoundLocaleDialect",
-    "ColdWorkspaceDialectState",
     "ParsedSpaceContribution",
     "ResolvedProjectRoot",
     "ValidatedUriSchemeSpec",
-    "bind_locale_getter_dialect",
-    "bind_locale_getter_owner",
     "extract_parsed_space_contributions",
     "extract_validated_uri_schemes",
     "hash_json_dir_shallow",
     "hash_workspace_surface_trees",
     "is_permitted_contributed_mount_root",
-    "lookup_cold_workspace_dialect",
-    "lookup_cold_workspace_dialect_state",
-    "lookup_locale_getter_dialect",
-    "lookup_owner_locale_dialect",
     "probe_workspace_host_dir",
     "resolve_workspace_project_root",
-    "unbind_locale_getter_dialect",
-    "unbind_locale_getter_owner",
 )

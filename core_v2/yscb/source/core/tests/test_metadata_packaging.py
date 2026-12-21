@@ -541,7 +541,7 @@ def _verify_metadata_config_and_snapshot_vault(suite_root: Path) -> None:
         and redacted_sec["api_token"] == "[REDACTED]"
         and isinstance(redacted_sec["nested"], dict)
         and redacted_sec["nested"]["max_mb"] == 128
-        and redacted_sec["nested"]["evict_policy"] == "[REDACTED]",
+        and redacted_sec["nested"]["evict_policy"] == "secret_local_policy",
         f"Unexpected get_module_redacted_dict: {redacted_sec}",
     )
     unredacted_sec = store.load_typed(mod_sec, _SecretModCfgDto)
@@ -2523,11 +2523,15 @@ def _verify_packaging_installer_engine_and_update_checker(suite_root: Path) -> N
         )
 
         rb_rep = engine.rollback(upd_rep.snapshot_id)
+        alpha_proj_after_rb = json.loads(
+            (yscb_root.path / "config" / "alpha" / "config.project.json").read_text(encoding="utf-8")
+        )
         check(
             cfg_store.load_host_config().installed_modules[ModuleId("alpha")].version == SemVer4.parse("2.0.0")
             and rb_rep.installed[ModuleId("alpha")] == SemVer4.parse("2.0.0")
-            and cfg_store.get_module_value(ModuleId("alpha"), "mode") is None,
-            f"OfflinePackageEngine.rollback must restore pre-update 2.0.0 state without re-infilling unset config keys: {rb_rep}",
+            and "mode" not in alpha_proj_after_rb
+            and cfg_store.get_module_value(ModuleId("alpha"), "mode") == "std",
+            f"OfflinePackageEngine.rollback must restore pre-update 2.0.0 state without re-infilling unset config keys: {rb_rep}, {alpha_proj_after_rb}",
         )
 
         omitted_rep = engine.install(
@@ -6741,6 +6745,9 @@ class TestMetadataPackaging(LogicalTestFixture):
     def test_uri_scheme_config_binding_semantic_uri_and_storage_root_boundary(self) -> None:
         _verify_uri_scheme_config_binding_semantic_uri_and_storage_root_boundary(self.temp_dir)
 
+    def test_task04_secret_only_redaction_schema_defaults_and_os_locale(self) -> None:
+        _verify_task04_secret_only_redaction_schema_defaults_and_os_locale(self.temp_dir)
+
 
 def _verify_uri_scheme_config_binding_semantic_uri_and_storage_root_boundary(base_root: Path) -> None:
     from core.metadata.contributes.workspace_builtins import is_control_plane_reserved_path
@@ -7007,3 +7014,138 @@ def _verify_dag_convergence_aggregator_and_solver(base_root: Path) -> None:
         plan_order == ["core", "left", "right", "top"],
         f"DependencySolver compile_dag topological order mismatch: {plan_order}",
     )
+
+
+def _verify_task04_secret_only_redaction_schema_defaults_and_os_locale(base_root: Path) -> None:
+    import locale as _locale_mod
+    from core.metadata.config import parse_locale_chain_tokens
+
+    ws = base_root / "task04_cfg_matrix"
+    host_p = ws / "repo"
+    yscb_p = host_p / ".yscb"
+    host_p.mkdir(parents=True, exist_ok=True)
+    yscb_p.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(
+        HostPath(host_p / "yscb.config.json"),
+        {"yscb_root": ".yscb", "default_provider": "file://local", "installed_modules": {}},
+    )
+    store = ConfigStore(host_dir=HostPath(host_p), yscb_root=HostPath(yscb_p))
+
+    # 1. Schema defaults layer beneath config.project.json and config.local.json
+    mod_def = ModuleId("defmod")
+    schema_dir = yscb_p / ".modules" / "defmod"
+    schema_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(
+        HostPath(schema_dir / "config.schema.json"),
+        {
+            "type": "object",
+            "properties": {
+                "subagents": {"type": "string", "default": "auto"},
+                "retries": {"type": "integer", "default": 3},
+                "modes": {"type": "array", "items": {"type": "string"}, "default": ["fast"]},
+                "nested": {
+                    "type": "object",
+                    "properties": {
+                        "timeout_ms": {"type": "integer", "default": 5000},
+                        "label": {"type": "string", "default": "base"},
+                    },
+                },
+                "api_secret": {"type": "string", "writeOnly": True, "default": ""},
+                "x_secret": {"type": "string", "x-yscb-secret": True, "default": ""},
+            },
+        },
+    )
+    # Without config.project.json or config.local.json, defaults are visible
+    check(
+        store.get_module_value(mod_def, "subagents") == "auto"
+        and store.get_module_value(mod_def, "retries") == 3
+        and store.get_module_value(mod_def, "nested.timeout_ms") == 5000,
+        f"Schema defaults layer not merged into get_module_value: {store.get_module_dict(mod_def)}",
+    )
+    red_init = store.get_module_redacted_dict(mod_def)
+    check(
+        red_init.get("subagents") == "auto"
+        and red_init.get("retries") == 3
+        and isinstance(red_init.get("nested"), dict)
+        and red_init["nested"].get("label") == "base",
+        f"Schema defaults layer not merged into get_module_redacted_dict: {red_init}",
+    )
+
+    # 2. Secret-only config.local.json redaction + precedence (local > project > defaults)
+    store.set_value(mod_def, "retries", 5, local=False)
+    store.set_value(mod_def, "subagents", "off", local=True)
+    store.set_value(mod_def, "modes", ["safe", "strict"], local=True)
+    store.set_value(mod_def, "nested.label", "local_label", local=True)
+    store.set_value(mod_def, "api_secret", "super-secret-value", local=True)
+    store.set_value(mod_def, "x_secret", "x-hidden-value", local=True)
+
+    red_after = store.get_module_redacted_dict(mod_def)
+    check(
+        red_after.get("subagents") == "off"
+        and red_after.get("retries") == 5
+        and red_after.get("modes") == ["safe", "strict"]
+        and isinstance(red_after.get("nested"), dict)
+        and red_after["nested"].get("timeout_ms") == 5000
+        and red_after["nested"].get("label") == "local_label"
+        and red_after.get("api_secret") == "[REDACTED]"
+        and red_after.get("x_secret") == "[REDACTED]",
+        f"Secret-only config.local.json redaction mismatch: {red_after}",
+    )
+    # Sensitive key name / inline secret in local is still masked even without schema
+    mod_noschema = ModuleId("noschema")
+    store.set_value(mod_noschema, "plain_flag", "enabled", local=True)
+    store.set_value(mod_noschema, "auth_token", "tok-999", local=True)
+    store.set_value(mod_noschema, "proxy_url", "https://alice:pw99@proxy.example", local=True)
+    red_no = store.get_module_redacted_dict(mod_noschema)
+    check(
+        red_no.get("plain_flag") == "enabled"
+        and red_no.get("auth_token") == "[REDACTED]"
+        and "pw99" not in str(red_no.get("proxy_url"))
+        and "[REDACTED]" in str(red_no.get("proxy_url")),
+        f"No-schema local redaction mismatch: {red_no}",
+    )
+
+    # 3. OS locale auto-detection in parse_locale_chain_tokens
+    clean_loc_env = {"LC_ALL": "", "LC_MESSAGES": "", "LANG": ""}
+    with mock.patch.dict(os.environ, {**clean_loc_env, "LC_ALL": "zh_TW.UTF-8"}, clear=False):
+        check(
+            parse_locale_chain_tokens(None, store) == ("zh-TW", "zh", "en"),
+            f"LC_ALL=zh_TW.UTF-8 failed: {parse_locale_chain_tokens(None, store)}",
+        )
+    with mock.patch.dict(os.environ, {**clean_loc_env, "LC_MESSAGES": "ja_JP.UTF-8", "LANG": "fr_FR.UTF-8"}, clear=False):
+        check(
+            parse_locale_chain_tokens(None, store) == ("ja-JP", "ja", "en"),
+            f"LC_MESSAGES precedence failed: {parse_locale_chain_tokens(None, store)}",
+        )
+    with mock.patch.dict(os.environ, {**clean_loc_env, "LANG": "en_US.UTF-8"}, clear=False):
+        check(
+            parse_locale_chain_tokens(None, store) == ("en-US", "en"),
+            f"LANG=en_US.UTF-8 failed: {parse_locale_chain_tokens(None, store)}",
+        )
+    for c_loc in ("C", "POSIX", "C.UTF-8"):
+        with mock.patch.dict(os.environ, {**clean_loc_env, "LC_ALL": c_loc}, clear=False):
+            check(
+                parse_locale_chain_tokens(None, store) == ("zh", "en"),
+                f"Expected fallback ('zh', 'en') for {c_loc!r}, got {parse_locale_chain_tokens(None, store)}",
+            )
+    with (
+        mock.patch.dict(os.environ, clean_loc_env, clear=False),
+        mock.patch.object(_locale_mod, "getlocale", return_value=("zh_TW", "UTF-8")),
+    ):
+        check(
+            parse_locale_chain_tokens(None, store) == ("zh-TW", "zh", "en"),
+            "locale.getlocale() fallback failed",
+        )
+    with (
+        mock.patch.dict(os.environ, clean_loc_env, clear=False),
+        mock.patch.object(_locale_mod, "getlocale", return_value=(None, None)),
+    ):
+        check(
+            parse_locale_chain_tokens(None, store) == ("zh", "en"),
+            "Empty OS locale must fall back to ('zh', 'en')",
+        )
+    # Explicit core.locale overrides OS locale; explicit raw_env_locale overrides both
+    store.set_value(ModuleId("core"), "locale", ["ko", "en"], local=False)
+    with mock.patch.dict(os.environ, {**clean_loc_env, "LC_ALL": "zh_TW.UTF-8"}, clear=False):
+        check(parse_locale_chain_tokens(None, store) == ("ko", "en"))
+        check(parse_locale_chain_tokens("de", store) == ("de", "en"))

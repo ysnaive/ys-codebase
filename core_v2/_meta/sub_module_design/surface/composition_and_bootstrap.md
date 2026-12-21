@@ -143,19 +143,19 @@ from typing import Annotated, BinaryIO, Callable, ClassVar, Final, Generic, Lite
 from core.execution.daemon import DaemonQuiesceControl, DaemonReloadControl, DaemonResumeControl, DaemonRunState, DaemonStopControl, DaemonWatcherConfig, SingleFlightDaemonSpawner, WorkspaceDaemon, query_daemon_control
 from core.execution.lifecycle import ContainerState
 from core.execution.rpc import DAEMON_SUBDIR, DaemonConnectionConfig, FrameKind, call_ephemeral_daemon_rpc, probe_daemon_endpoint, read_daemon_endpoint_file
-from core.execution.runtime import BoundTask, CONFIG_CHANGED_EVENT, CORE_MODULE_ID, CallPropagationContext, CallerSurface, ClientRoutingPolicy, ConfigChangedEventPayload, ConfigViewPort, DEFAULT_CACHE_DIRNAME, DaemonRpcInvokeReply, DispatchMode, DispatcherHostOptions, Empty, ExecutionPriority, InvokeRequest, LOCKS_SUBDIR, MODULES_DIRNAME, MODULE_INSTALLED_EVENT, MODULE_REMOVING_EVENT, ModuleDescriptor, ModuleLifecycleEventPayload, ModuleProviderPort, ModuleRuntimeServices, ProtectedModuleLoader, RuntimeDispatcher, SPACE_REGISTRY_CHANGED_EVENT, SPACE_UPDATED_EVENT, SecurityTier, SelfMutationScope, SpaceUpdatedEventPayload, TaskContext, TaskExposure, TaskMetadata, TaskOutcome, TaskRouteSpec, WORKSPACE_RELOADED_EVENT, YscbModule, build_workspace_module_services_factory, resolve_active_call_tree_id, resolve_active_caller_module
+from core.execution.runtime import BoundTask, CONFIG_CHANGED_EVENT, CORE_MODULE_ID, CallPropagationContext, CallerSurface, ClientRoutingPolicy, ConfigChangedEventPayload, ConfigViewPort, DEFAULT_CACHE_DIRNAME, DaemonRpcInvokeReply, DispatchMode, DispatcherHostOptions, Empty, ExecutionPriority, InvokeRequest, LOCKS_SUBDIR, MODULES_DIRNAME, MODULE_INSTALLED_EVENT, MODULE_REMOVING_EVENT, ModuleDescriptor, ModuleLifecycleEventPayload, ModuleProviderPort, ModuleRuntimeServices, ProtectedModuleLoader, RuntimeDispatcher, SPACE_REGISTRY_CHANGED_EVENT, SPACE_UPDATED_EVENT, SecurityTier, SelfMutationScope, SpaceUpdatedEventPayload, TaskContext, TaskExposure, TaskMetadata, TaskOutcome, TaskRouteSpec, WORKSPACE_RELOADED_EVENT, YscbModule, bind_locale_getter_dialect, bind_locale_getter_owner, build_workspace_module_services_factory, is_active_cross_workspace_call, resolve_active_call_tree_id, resolve_active_caller_module, unbind_locale_getter_dialect, unbind_locale_getter_owner
 from core.filesystem.fs import FileLock, MAX_JSON_FILE_BYTES, assert_no_symlink_raw_path, atomic_write_json, has_symlink_raw_path, is_symlink_or_reparse, read_json_dict, read_nofollow_regular_bytes, resolve_contained_subpath, try_resolve_contained_subpath
 from core.filesystem.space import GitignoreMaterializer, HashPolicy, SpaceDiffBatch, SpaceFileEntry, SpaceMatchExplain, SpaceRegistry, SpaceScanner, SpaceSpec, SpaceStatusSnapshot
 from core.filesystem.storage import ModuleDatabase
 from core.filesystem.vfs import KernelVfs, MountRule, ReadonlyPolicy, ScopedVfs, UriMountTable, VfsCapabilities, VfsEchoGuard, VfsHub, build_standard_mount_rules
 from core.foundation import CancellationToken, DataclassCodec, ErrorCode, ErrorDetail, FlightLogConfig, FlightLogRouter, HostPath, INT64_MAX, INT64_MIN, IS_WINDOWS, JsonObject, JsonValue, LocaleCatalog, ModuleId, MutableJsonObject, NullProfiler, Profiler, ProfilerNodeSnapshot, ProfilerRingBuffer, SemanticUri, SnapshotGen, SpaceId, SpacePath, TEST_SANDBOX_ENV_KEY, TaskId, YscbError, build_isolated_python_env, guard_standard_streams, is_process_alive, is_public_env_truthy, read_public_env_value, require_non_none, require_pure_bool, require_pure_int, require_pure_str, safe_real_to_float, strict_parse_json_object
 from core.metadata.config import ConfigStore, ModuleManifest, SnapshotVault, parse_manifest_dict, register_compiled_module_surface_meta
-from core.metadata.contributes import AggregatedContributes, ContributesAggregator, CoreSpaceContribution, CoreUriSchemeContribution, ExtensionPointSpec, ProvenanceGraph, ResolvedProjectRoot, bind_locale_getter_dialect, bind_locale_getter_owner, core_builtin_extension_points, discover_installed_manifests_map, extract_parsed_space_contributions, extract_validated_uri_schemes, hash_workspace_surface_trees, is_active_cross_workspace_call, is_control_plane_reserved_path, is_permitted_contributed_mount_root, load_workspace_locale_catalog, probe_workspace_host_dir, register_managed_child_dispatcher, register_sdk_core_post_call_hook, register_sdk_core_session_factory, resolve_sdk_core_dispatcher_binder, resolve_workspace_project_root, unbind_locale_getter_dialect, unbind_locale_getter_owner
+from core.metadata.contributes import AggregatedContributes, ContributesAggregator, CoreSpaceContribution, CoreUriSchemeContribution, ExtensionPointSpec, ProvenanceGraph, ResolvedProjectRoot, core_builtin_extension_points, discover_installed_manifests_map, extract_parsed_space_contributions, extract_validated_uri_schemes, hash_workspace_surface_trees, is_control_plane_reserved_path, is_permitted_contributed_mount_root, load_workspace_locale_catalog, probe_workspace_host_dir, resolve_workspace_project_root
 from core.packaging.env import EnvGarbageCollector, EnvHealthProbe, EnvSpec, ImmutableVenvPool, acquire_env_lease_for_python, touch_env_last_used
 from core.packaging.installer import DeploymentReport, OfflinePackageEngine, PackageRequest, ProviderClient, PurgeLevel
 from core.surface.cli import CLI_DEFAULT_PROVIDER_URL, CLI_DEFAULT_SELF_UPDATE_URL, CliDispatcherPort, CliKernelSession, IndexedTaskEntry, ModuleTasksIndex, WorkspaceTasksIndexCache, compile_tasks_index, register_cli_kernel_factory
 from core.surface.sdk import Arg, ExitCodeProvider, HumanRenderable, MigrationRequest, Module, Option, TaskGroup, task
-from core.surface.sdk.advanced import InMemoryModule, format_output
+from core.surface.sdk.advanced import InMemoryModule, SdkCoreSessionHandle, format_output, lookup_compiled_module_contracts, register_sdk_child_dispatcher_factory, register_sdk_core_session_factory
 
 DEFAULT_PROVIDER_URL: Final[str] = CLI_DEFAULT_PROVIDER_URL
 DEFAULT_SELF_UPDATE_URL: Final[str] = CLI_DEFAULT_SELF_UPDATE_URL
@@ -310,7 +310,8 @@ class DaemonReloadInput:
 class DaemonStartInput:
     console: Annotated[bool, Option(summary='Run daemon supervisor in foreground console mode', group='mode')] = False
     detach: Annotated[bool, Option(short='d', summary='Spawn detached background daemon', group='mode')] = False
-    supervisor: Annotated[bool, Option(long_name='supervisor', summary='Internal detached background daemon supervisor entry', group='mode')] = False
+    supervisor: Annotated[bool, Option(long_name='supervisor', summary='[Internal] Detached background daemon supervisor entry', group='mode')] = False
+    ttl_sec: Annotated[Optional[float], Option(short='t', long_name='ttl', summary='Override daemon idle timeout in seconds')] = None
 
 @dataclass(frozen=True, slots=True)
 class DaemonStopInput:
@@ -751,7 +752,7 @@ class SystemKernelPort(Protocol):
     def discover_installed_manifests(self) -> Mapping[ModuleId, ModuleManifest]:
         ...
 
-    def spawn_or_run_daemon(self, *, console: bool, detach: bool, supervisor: bool=False) -> JsonObject:
+    def spawn_or_run_daemon(self, *, console: bool, detach: bool, supervisor: bool=False, ttl_override_sec: Optional[float]=None) -> JsonObject:
         ...
 
 @dataclass(frozen=True, slots=True)
@@ -1008,7 +1009,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
     def run_deferred_daemon(self, *, on_ready: Optional[Callable[[], None]]=None) -> tuple[bool, int]:
         ...
 
-    def spawn_or_run_daemon(self, *, console: bool, detach: bool, supervisor: bool=False) -> JsonObject:
+    def spawn_or_run_daemon(self, *, console: bool, detach: bool, supervisor: bool=False, ttl_override_sec: Optional[float]=None) -> JsonObject:
         ...
 
     def close(self) -> None:
@@ -1025,7 +1026,7 @@ class WorkspaceKernelFactory:
         ...
 
     @staticmethod
-    def open_sdk_core_session(host_dir: HostPath, yscb_root: HostPath) -> tuple[object, Callable[[], None]]:
+    def open_sdk_core_session(host_dir: HostPath, yscb_root: HostPath) -> SdkCoreSessionHandle:
         ...
 
     @staticmethod

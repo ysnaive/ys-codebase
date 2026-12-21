@@ -2087,6 +2087,23 @@ def _delegate_to_microkernel(
         from core.foundation import HostPath
         from core.surface.cli import main as microkernel_cli_main, register_cli_kernel_factory
 
+        cli_mod = sys.modules.get("core.surface.cli")
+        core_proto = (
+            vars(cli_mod).get("CORE_BOOTSTRAP_PROTOCOL_VERSION", BOOTSTRAP_PROTOCOL_VERSION)
+            if cli_mod is not None
+            else None
+        )
+        if type(core_proto) is not int or core_proto != BOOTSTRAP_PROTOCOL_VERSION:
+            remed = "Run 'python yscb.py self-update' or 'python yscb.py init --fix' to align launcher and core versions."
+            return _boot_err(
+                json_mode,
+                f"Bootstrap protocol version mismatch: launcher yscb.py expects protocol v{BOOTSTRAP_PROTOCOL_VERSION}, "
+                f"but installed core at '{core_dir}' declares {core_proto!r}.\nRemediation: {remed}",
+                "config_invalid",
+                exit_code=2,
+                remediation=remed,
+            )
+
         script_hp, host_hp, root_hp, cwd_hp = HostPath(script_path), HostPath(host_dir), HostPath(yscb_root), HostPath(caller_cwd)
     except _BootstrapSecurityError as exc:
         return _boot_err(json_mode, f"Unsafe microkernel path in '{core_dir}': {exc}", "security_gated", exit_code=4, remediation="Run 'python yscb.py init --fix' to repair.")

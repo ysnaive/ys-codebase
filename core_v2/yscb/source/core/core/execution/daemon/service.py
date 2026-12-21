@@ -20,6 +20,12 @@ from types import MappingProxyType
 from typing import Callable, Final, Mapping, Optional, Sequence
 import uuid
 
+from core.execution.daemon.spawn_probe import (
+    bind_daemon_pid,
+    is_reaping_env,
+    mark_clean_exit,
+    record_spawn,
+)
 from core.execution.lifecycle import ContainerState
 from core.execution.rpc import (
     DAEMON_ENDPOINT_FILENAME, DAEMON_SUBDIR, FrameKind, InboundCallHandler,
@@ -31,7 +37,7 @@ from core.execution.runtime import (
     InvokeRequest, RuntimeDispatcher, TaskRouteSpec, VfsEchoGuardPort, WorkerProcessSnapshot,
 )
 from core.filesystem.fs import (
-    IGNORED_FS_PREFIXES, FileLock, PollingDirectoryWatcher, atomic_write_json, has_symlink_raw_path,
+    DEFAULT_WATCHER_IGNORED_DIRS, IGNORED_FS_PREFIXES, FileLock, PollingDirectoryWatcher, atomic_write_json, has_symlink_raw_path,
     is_atomic_staging_filename, is_symlink_or_reparse, read_json_dict, read_nofollow_regular_bytes,
     resolve_contained_subpath, silent_unlink_contained, try_acquire_contained_lock,
     try_resolve_contained_subpath, walk_nonsymlink_dir_tree,
@@ -42,9 +48,9 @@ from core.foundation.observability import CancellationToken, LogLevel, clamp_pos
 from core.foundation.primitives import (
     IS_WINDOWS, MAX_SAFE_WAIT_SEC, HostPath, JsonObject, ModuleId, MutableJsonObject, TaskId,
     clone_strict_json_object, require_non_none, require_pure_bool, require_pure_int, require_pure_str,
-    require_typed_tuple, safe_real_to_float, strict_parse_json_object,
+    require_typed_frozenset, require_typed_tuple, safe_real_to_float, strict_parse_json_object,
 )
-from core.foundation.proc import SignalWakeupGuard, is_process_alive, read_flight_log_env, spawn_detached
+from core.foundation.proc import SignalWakeupGuard, is_process_alive, is_public_env_truthy, read_flight_log_env, spawn_detached
 from core.foundation.profiler import (
     DaemonLogRecord,
     ExecutionTraceRecord,
@@ -62,6 +68,8 @@ _SPAWN_LOCK_FILENAME: str = "spawn.lock"
 _SPAWN_LEASE_FILENAME: str = "spawn_lease.json"
 _PERIODIC_STATE_FILENAME: Final[str] = "periodic_state.json"
 _RECENT_BG_ERRORS_MAXLEN: Final[int] = 16
+_WATCHER_FG_YIELD_MAX_SEC: Final[float] = 5.0
+_WORKER_MEM_SWEEP_INTERVAL_SEC: Final[float] = 30.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,7 +162,7 @@ class DaemonStopControl:
 
 @dataclass(frozen=True, slots=True)
 class DaemonWatcherConfig:
-    """監視根/防抖輪詢秒/echo_guard/任務之凍結組態"""
+    """監視根/防抖輪詢秒/echo_guard/任務/忽略目錄之凍結組態"""
 
     echo_guard: Optional[VfsEchoGuardPort] = None
     space_watch_roots: tuple[HostPath, ...] = ()
@@ -163,9 +171,10 @@ class DaemonWatcherConfig:
     on_config_changed_task: Optional[TaskId] = None
     watcher_debounce_sec: float = 0.5
     poll_interval_sec: Optional[float] = None
+    space_ignored_dir_names: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
-        """入self->驗HostPath元組/TaskId/正float->回None/拋錯"""
+        """入self->驗HostPath元組/TaskId/正float/忽略目錄集->回None/拋錯"""
         object.__setattr__(self, "space_watch_roots", require_typed_tuple(self.space_watch_roots, HostPath, "space_watch_roots"))
         object.__setattr__(self, "config_watch_roots", require_typed_tuple(self.config_watch_roots, HostPath, "config_watch_roots"))
         for tv, lb in ((self.on_space_changed_task, "on_space_changed_task"), (self.on_config_changed_task, "on_config_changed_task")):
@@ -174,12 +183,17 @@ class DaemonWatcherConfig:
         object.__setattr__(self, "watcher_debounce_sec", clamp_positive_sec(self.watcher_debounce_sec, allow_inf=False, label="watcher_debounce_sec"))
         if self.poll_interval_sec is not None:
             object.__setattr__(self, "poll_interval_sec", clamp_positive_sec(self.poll_interval_sec, allow_inf=False, label="poll_interval_sec"))
+        object.__setattr__(
+            self,
+            "space_ignored_dir_names",
+            require_typed_frozenset(self.space_ignored_dir_names, str, "space_ignored_dir_names"),
+        )
 
     def effective_poll_interval_sec(self) -> float:
-        """入self->取覆寫或防抖減半夾限0.02->回float"""
+        """入self->取覆寫或預設防抖夾限[1.0,2.0]->回float"""
         if self.poll_interval_sec is not None:
             return max(0.02, self.poll_interval_sec)
-        return max(0.02, min(2.0, self.watcher_debounce_sec * 0.5))
+        return max(1.0, min(2.0, self.watcher_debounce_sec))
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,12 +314,24 @@ class SingleFlightDaemonSpawner(DaemonSpawner):
         self._sandbox_restricted = sandbox_restricted
 
     def can_spawn_in_environment(self) -> bool:
-        """入self->依沙盒旗標判可否拉起->回bool"""
-        return not self._sandbox_restricted
+        """入self->依沙盒旗標與實證背景回收探測判可否拉起->回bool"""
+        if self._sandbox_restricted:
+            return False
+        if is_public_env_truthy("YSCB_FORCE_DAEMON"):
+            return True
+        return not is_reaping_env(self._cache_dir)
 
     def try_spawn_background(self, workspace_root: HostPath) -> bool:
-        """入root->探端點持spawn鎖拉起->回bool"""
-        if not self.can_spawn_in_environment() or probe_daemon_endpoint(self._cache_dir, workspace_root) is not None:
+        """入root->探端點驗回收探針持spawn鎖拉起並紀錄PID->回bool"""
+        if probe_daemon_endpoint(self._cache_dir, workspace_root) is not None:
+            return False
+        if self._sandbox_restricted:
+            return False
+        if not is_public_env_truthy("YSCB_FORCE_DAEMON") and is_reaping_env(
+            self._cache_dir,
+            workspace_root=workspace_root,
+            daemon_active=False,
+        ):
             return False
         try:
             lock = FileLock(resolve_contained_subpath(self._cache_dir, DAEMON_SUBDIR, _SPAWN_LOCK_FILENAME), allow_transitions=False)
@@ -322,6 +348,7 @@ class SingleFlightDaemonSpawner(DaemonSpawner):
                 return False
             spawned_pid = spawn_detached(list(self._argv_builder(workspace_root)), cwd=workspace_root)
             atomic_write_json(lease_path, {"spawned_epoch": now_epoch, "pid": spawned_pid})
+            record_spawn(self._cache_dir, spawned_pid)
             return True
         except (OSError, ValueError, YscbError):
             return False
@@ -815,6 +842,7 @@ class WorkspaceDaemon(InboundCallHandler):
         self._deferred_ev_queue: deque[DeferredBackgroundSubscriberBatch] = deque()
         self._deferred_ev_worker_running = False
         self._started_at, self._dirty = time.monotonic(), _DirtyPathsAccumulator()
+        self._fg_yield_since: Optional[float] = None
         self._inst_wait_cancels: set[CancellationToken] = set()
         self._pending_ready_callback: Optional[Callable[[], None]] = None
         self._daemon_lock = FileLock(resolve_contained_subpath(cache_dir, DAEMON_SUBDIR, _DAEMON_LOCK_FILENAME), allow_transitions=False)
@@ -1022,6 +1050,7 @@ class WorkspaceDaemon(InboundCallHandler):
         norm_ttl = _normalize_idle_ttl_sec(eff_ttl)
         if not self._daemon_lock.acquire(blocking=False):
             return 0
+        bind_daemon_pid(self._cache_dir, os.getpid())
         self._dispatcher.bind_daemon_observability(
             daemon_boot_id=self._boot_id,
             flight_log_router=self._flight_log_router,
@@ -1031,6 +1060,7 @@ class WorkspaceDaemon(InboundCallHandler):
         if self._dispatcher.container_lifecycle.base_state == ContainerState.UNINITIALIZED:
             self._dispatcher.container_lifecycle.transition_boot_phase(ContainerState.BOOTING)
         sig_guard: Optional[SignalWakeupGuard] = None
+        clean_exit = False
         try:
             sigs = (int(signal.SIGINT), int(signal.SIGTERM), int(signal.SIGBREAK)) if IS_WINDOWS else (int(signal.SIGINT), int(signal.SIGTERM))
             sig_guard = SignalWakeupGuard(sigs, self.request_shutdown, on_second_signal=lambda: self.request_shutdown(force=True))
@@ -1043,6 +1073,7 @@ class WorkspaceDaemon(InboundCallHandler):
                 force_drain = self._force_shutdown
             self._execute_full_shutdown(force=force_drain)
             self._listener.flush_inbound_controls(timeout_sec=2.0)
+            clean_exit = True
         except BaseException as exc:
             self._log_daemon_event("crash", level=LogLevel.ERROR, detail={"error": safe_exception_summary(exc)})
             raise
@@ -1060,17 +1091,49 @@ class WorkspaceDaemon(InboundCallHandler):
                     self._stopping = self._stopped = True
                     self._cond.notify_all()
             finally:
+                if clean_exit:
+                    mark_clean_exit(self._cache_dir)
                 silent_unlink_contained(self._cache_dir, DAEMON_SUBDIR, DAEMON_ENDPOINT_FILENAME)
                 self._daemon_lock.release()
         return 0
 
+    def _sweep_idle_worker_memory_once(self) -> None:
+        """入self->鎖外巡檢空閒Tier1 Worker記憶體並紀錄回收事件(絕不續命Idle TTL)->回None"""
+        if self._dispatcher.reload_gate.is_globally_gated():
+            return
+        if not self._dispatcher.tier1_pool.active_worker_snapshots():
+            return
+        try:
+            recycled = self._dispatcher.tier1_pool.sweep_idle_worker_memory()
+        except (Exception, SystemExit, GeneratorExit) as exc:
+            self._record_bg_diags(
+                error=ErrorDetail(
+                    ErrorCode.BUSINESS_FAILURE,
+                    f"Tier 1 worker memory sweep failed: {safe_exception_summary(exc)}",
+                )
+            )
+            return
+        for rec in recycled:
+            self._log_daemon_event(
+                "worker_memory_recycle",
+                level=LogLevel.WARNING,
+                detail={
+                    "group": rec.group,
+                    "pid": rec.pid,
+                    "rss_mb": rec.rss_mb,
+                    "baseline_rss_mb": rec.baseline_rss_mb,
+                    "reason": rec.reason,
+                },
+            )
+
     def _run_supervisor_loop(self) -> None:
-        """入self->_cond統籌TTL停機/租約恢復/預熱/髒批次->回None"""
+        """入self->_cond統籌TTL停機/租約恢復/預熱/前景讓步髒批次/空閒記憶體巡檢->回None"""
         gate = self._dispatcher.reload_gate
+        next_mem_sweep_at = time.monotonic() + _WORKER_MEM_SWEEP_INTERVAL_SEC
         while True:
             due_epoch: Optional[int] = None
             dirty_batch: Optional[_DirtyBatch] = None
-            probe_deferred_boot = stop_due_to_ttl = False
+            probe_deferred_boot = stop_due_to_ttl = do_mem_sweep = False
             self._sync_long_period_ttl_exemption()
             with self._cond:
                 base = self._base_phase_locked()
@@ -1082,6 +1145,8 @@ class WorkspaceDaemon(InboundCallHandler):
                     base == ContainerState.READY and not gate.has_any_quiesced() and self._active_fg_calls == 0
                     and self._active_bg_turns == 0 and not ttl_exempt and self._idle_monitor.is_expired() and not self._dirty.has_pending
                 )
+                fg_yield_rem: Optional[float] = None
+                mem_sweep_rem: Optional[float] = None
                 if due_epoch is None and ttl_expired:
                     self._stopping = stop_due_to_ttl = True
                     self._cond.notify_all()
@@ -1092,16 +1157,41 @@ class WorkspaceDaemon(InboundCallHandler):
                     and self._quiesce_waiters == 0 and self._lifecycle_ops_in_flight == 0
                     and not gate.is_globally_gated() and self._dirty.has_pending
                 ):
-                    cand = self._dirty.drain()
-                    if cand.has_any:
-                        dirty_batch = cand
-                        self._active_bg_turns += 1
-                        self._lifecycle_ops_in_flight += 1
-                if due_epoch is None and not stop_due_to_ttl and not probe_deferred_boot and dirty_batch is None:
+                    fg_yielding = False
+                    if self._active_fg_calls > 0:
+                        now_fg = time.monotonic()
+                        if self._fg_yield_since is None:
+                            self._fg_yield_since = now_fg
+                        elapsed_fg = now_fg - self._fg_yield_since
+                        if elapsed_fg < _WATCHER_FG_YIELD_MAX_SEC:
+                            fg_yielding = True
+                            fg_yield_rem = max(0.01, _WATCHER_FG_YIELD_MAX_SEC - elapsed_fg)
+                    if not fg_yielding:
+                        self._fg_yield_since = None
+                        cand = self._dirty.drain()
+                        if cand.has_any:
+                            dirty_batch = cand
+                            self._active_bg_turns += 1
+                            self._lifecycle_ops_in_flight += 1
+                elif not self._dirty.has_pending:
+                    self._fg_yield_since = None
+                if (
+                    due_epoch is None and not stop_due_to_ttl and not probe_deferred_boot
+                    and dirty_batch is None and base == ContainerState.READY
+                    and not self._deferred_boot_warmup and not gate.is_globally_gated()
+                ):
+                    now_mem = time.monotonic()
+                    if now_mem >= next_mem_sweep_at:
+                        do_mem_sweep = True
+                        next_mem_sweep_at = now_mem + _WORKER_MEM_SWEEP_INTERVAL_SEC
+                    else:
+                        mem_sweep_rem = max(0.01, next_mem_sweep_at - now_mem)
+                if due_epoch is None and not stop_due_to_ttl and not probe_deferred_boot and dirty_batch is None and not do_mem_sweep:
                     wake_q = gate.next_quiesce_wakeup()
                     rem_ttl = None if ttl_exempt else (self._idle_monitor.remaining_sec() if base == ContainerState.READY else None)
                     ttl_s = min(MAX_SAFE_WAIT_SEC, max(0.01, rem_ttl)) if rem_ttl is not None else None
-                    raw_sleep = min(wake_q, ttl_s) if (wake_q is not None and ttl_s is not None) else (wake_q if wake_q is not None else ttl_s)
+                    sleep_cands = [s for s in (wake_q, ttl_s, fg_yield_rem, mem_sweep_rem) if s is not None]
+                    raw_sleep = min(sleep_cands) if sleep_cands else None
                     self._cond.wait(timeout=min(MAX_SAFE_WAIT_SEC, max(0.001, raw_sleep)) if raw_sleep is not None else None)
             if stop_due_to_ttl:
                 self._log_daemon_event("idle_ttl_stop", detail={"ttl_sec": self._idle_monitor.ttl_sec})
@@ -1118,6 +1208,9 @@ class WorkspaceDaemon(InboundCallHandler):
                         self._cond.notify_all()
                 if pending_cfg:
                     self._run_async_config_notifications(pending_cfg)
+                continue
+            if do_mem_sweep:
+                self._sweep_idle_worker_memory_once()
                 continue
             if not probe_deferred_boot and due_epoch is None:
                 if not gate.is_globally_gated():
@@ -2025,6 +2118,17 @@ class WorkspaceDaemon(InboundCallHandler):
                 return tuple(resolved)
         return self._watch_cfg.space_watch_roots
 
+    def _space_watcher_ignored_dirs(self, space_roots: Sequence[HostPath]) -> frozenset[str]:
+        """入空間監視根序列->合併預設與組態忽略目錄(含嵌套yscb_root目錄名)->回frozenset"""
+        extra: set[str] = set(self._watch_cfg.space_ignored_dir_names)
+        ws_name = self._workspace_root.path.name
+        if ws_name and any(
+            self._workspace_root != r and r.path in self._workspace_root.path.parents
+            for r in space_roots
+        ):
+            extra.add(ws_name)
+        return DEFAULT_WATCHER_IGNORED_DIRS | frozenset(extra) if extra else DEFAULT_WATCHER_IGNORED_DIRS
+
     def _sync_space_watcher(self, *, resync_existing: bool) -> None:
         """入resync_existing旗標 -> 持_space_watcher_lock比對目標監視根，變更時替換重啟監視器 -> 回None。"""
         with self._space_watcher_lock:
@@ -2048,6 +2152,7 @@ class WorkspaceDaemon(InboundCallHandler):
                     debounce_sec=deb,
                     poll_interval_sec=poll,
                     is_suppressed=supp,
+                    ignored_dir_names=self._space_watcher_ignored_dirs(desired),
                 )
                 new_watcher.start()
             stop_new = False
@@ -2083,7 +2188,14 @@ class WorkspaceDaemon(InboundCallHandler):
             self._watchers.append(self._config_watcher)
         eff_space_roots = self._resolve_effective_space_watch_roots()
         if eff_space_roots:
-            self._space_watcher = PollingDirectoryWatcher(eff_space_roots, lambda ps: self._record_watched_dirty("space", ps), debounce_sec=deb, poll_interval_sec=poll, is_suppressed=supp)
+            self._space_watcher = PollingDirectoryWatcher(
+                eff_space_roots,
+                lambda ps: self._record_watched_dirty("space", ps),
+                debounce_sec=deb,
+                poll_interval_sec=poll,
+                is_suppressed=supp,
+                ignored_dir_names=self._space_watcher_ignored_dirs(eff_space_roots),
+            )
             self._active_space_watch_roots = eff_space_roots
             self._watchers.append(self._space_watcher)
         started: list[PollingDirectoryWatcher] = []

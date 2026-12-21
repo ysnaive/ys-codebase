@@ -29,15 +29,17 @@
 
 ```python
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Callable, Generic, Mapping, Optional, Protocol, Sequence, TypeVar, overload, runtime_checkable
+from typing import Callable, Generic, Iterator, Mapping, Optional, Protocol, Sequence, TypeVar, overload, runtime_checkable
 from core.execution.event import BoundEventSubscription, CausalLineage, EventMetadata, EventOrdering
 from core.filesystem.space import SpaceDiffBatch, SpaceFileEntry, SpaceSpec, SpaceStatusSnapshot
 from core.filesystem.vfs import AccessPolicy, ScopedVfs, VfsHub
 from core.foundation.errors import ErrorDetail
 from core.foundation.observability import CancellationToken, LocaleCatalog, ProgressEvent, StructuredLogger
 from core.foundation.primitives import EventId, HostPath, JsonObject, JsonPrimitive, JsonValue, ModuleId, SemanticUri, SpaceId, SpacePath, TaskId
+from core.foundation.proc import HostMemorySnapshot
 from core.foundation.profiler import NullProfiler, Profiler
 from core.metadata.config import ConfigStore
 from core.metadata.contributes import AggregatedContributes, ContributesAggregator
@@ -396,6 +398,60 @@ def resolve_active_call_tree_id() -> Optional[str]: ...
 def resolve_vfs_access_policy(config_view: ConfigViewPort) -> AccessPolicy: ...
 
 
+@dataclass(frozen=True, slots=True)
+class BoundLocaleDialect:
+    dialect: Optional[str]
+    is_daemon_host: bool = False
+    inherit_host_env_locale: bool = True
+    raw_env_locale_override: Optional[str] = None
+
+
+@dataclass(frozen=True, slots=True)
+class ColdWorkspaceDialectState:
+    has_active_kernel: bool
+    dialect: Optional[str] = None
+
+
+def bind_locale_getter_dialect(
+    getter: object,
+    yscb_root: HostPath,
+    dialect: Optional[str],
+    *,
+    is_daemon_host: bool = False,
+    register_cold_root: bool = True,
+    inherit_host_env_locale: bool = True,
+    raw_env_locale_override: Optional[str] = None,
+) -> None: ...
+
+
+def unbind_locale_getter_dialect(getter: object) -> None: ...
+
+
+def lookup_locale_getter_dialect(getter: object) -> Optional[BoundLocaleDialect]: ...
+
+
+def bind_locale_getter_owner(owner: object, getter: object) -> None: ...
+
+
+def unbind_locale_getter_owner(owner: object) -> None: ...
+
+
+def lookup_owner_locale_dialect(owner: object) -> Optional[BoundLocaleDialect]: ...
+
+
+def lookup_cold_workspace_dialect_state(yscb_root: HostPath) -> ColdWorkspaceDialectState: ...
+
+
+def lookup_cold_workspace_dialect(yscb_root: HostPath) -> Optional[str]: ...
+
+
+@contextmanager
+def active_cross_workspace_call_scope(is_cross_workspace: bool) -> Iterator[None]: ...
+
+
+def is_active_cross_workspace_call() -> bool: ...
+
+
 class TaskContext(ABC):
     @property
     @abstractmethod
@@ -560,10 +616,24 @@ class DaemonSpawner(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class WorkerRecycleRecord:
+    group: str
+    pid: int
+    rss_mb: float
+    baseline_rss_mb: float
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class WorkerProcessSnapshot:
     group: str
     pid: int
     alive: bool
+    rss_mb: float = 0.0
+    baseline_rss_mb: float = 0.0
+    peak_rss_mb: float = 0.0
+    recycle_count: int = 0
+    last_recycle_reason: Optional[str] = None
 
 
 def decode_outcome_as(
@@ -629,6 +699,10 @@ class Tier1WorkerPool(Protocol):
         self, modules: frozenset[ModuleId], all_descriptors: Sequence[ModuleDescriptor],
         *, grace_ms: int = 1000, drain_in_flight: bool = False,
     ) -> tuple[ErrorDetail, ...]: ...
+    def sweep_idle_worker_memory(
+        self,
+        host_mem: Optional[HostMemorySnapshot] = None,
+    ) -> tuple[WorkerRecycleRecord, ...]: ...
 
 
 class LifecycleReloadGate:
@@ -695,6 +769,7 @@ class DispatcherHostOptions:
     child_dispatcher_factory: Optional[Callable[[HostPath], RuntimeDispatcher]] = None
     peer_cache_dir_resolver: Optional[Callable[[HostPath], HostPath]] = None
     owns_child_dispatchers: bool = True
+    is_managed_child: bool = False
     in_memory_modules: tuple[YscbModule, ...] = ()
     module_services_factory: Optional[Callable[[ModuleId], ModuleRuntimeServices]] = None
     worker_host_dir: Optional[HostPath] = None
@@ -703,6 +778,7 @@ class DispatcherHostOptions:
     flight_log_router: Optional[FlightLogRouter] = None
     daemon_boot_id: str = ""
     profiler_ring_buffer: Optional[ProfilerRingBuffer] = None
+    on_post_call_sync: Optional[Callable[[], None]] = None
 
 
 class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
@@ -712,6 +788,9 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
     ) -> None: ...
     @property
     def is_daemon_host(self) -> bool: ...
+    @property
+    def is_managed_child(self) -> bool: ...
+    def bind_peer_dispatcher(self, peer_dispatcher: object) -> None: ...
     @property
     def cache_dir(self) -> HostPath: ...
     @property

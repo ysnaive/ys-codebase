@@ -1037,8 +1037,62 @@ def _assert_no_stateless_private_methods(tree: ast.AST, label: str) -> None:
             check(expected_rcvr in used, lambda: f"Stateless private method '{cls_node.name}.{ch.name}' in {label}:{ch.lineno}")
 
 
+def _extract_slot_names(val: ast.expr) -> set[str]:
+    if isinstance(val, ast.Constant) and isinstance(val.value, str):
+        return {val.value}
+    if isinstance(val, (ast.Tuple, ast.List, ast.Set)):
+        return {el.value for el in val.elts if isinstance(el, ast.Constant) and isinstance(el.value, str)}
+    return set()
+
+
+def _extract_same_file_cls_name(ann: Optional[ast.expr], local_classes: Mapping[str, set[str]]) -> Optional[str]:
+    if ann is None:
+        return None
+    if isinstance(ann, ast.Name):
+        return ann.id if ann.id in local_classes else None
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        try:
+            parsed = ast.parse(ann.value, mode="eval").body
+        except SyntaxError:
+            return None
+        return _extract_same_file_cls_name(parsed, local_classes)
+    if isinstance(ann, ast.Subscript):
+        base = ann.value
+        base_name = base.id if isinstance(base, ast.Name) else (base.attr if isinstance(base, ast.Attribute) else "")
+        if base_name == "Optional":
+            return _extract_same_file_cls_name(ann.slice, local_classes)
+        if base_name == "Union" and isinstance(ann.slice, ast.Tuple):
+            non_none = [
+                el
+                for el in ann.slice.elts
+                if not (
+                    (isinstance(el, ast.Constant) and el.value is None)
+                    or (isinstance(el, ast.Name) and el.id == "None")
+                )
+            ]
+            if len(non_none) == 1:
+                return _extract_same_file_cls_name(non_none[0], local_classes)
+            return None
+        if isinstance(base, ast.Name) and base.id in local_classes:
+            return base.id
+        return None
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        left_is_none = (isinstance(ann.left, ast.Constant) and ann.left.value is None) or (
+            isinstance(ann.left, ast.Name) and ann.left.id == "None"
+        )
+        right_is_none = (isinstance(ann.right, ast.Constant) and ann.right.value is None) or (
+            isinstance(ann.right, ast.Name) and ann.right.id == "None"
+        )
+        if left_is_none and not right_is_none:
+            return _extract_same_file_cls_name(ann.right, local_classes)
+        if right_is_none and not left_is_none:
+            return _extract_same_file_cls_name(ann.left, local_classes)
+    return None
+
+
 def _assert_no_cross_collaborator_private_calls(tree: ast.AST, label: str) -> None:
-    cls_privs: dict[str, set[str]] = {}
+    cls_own: dict[str, set[str]] = {}
+    cls_bases: dict[str, list[str]] = {}
     for cnode in ast.walk(tree):
         if not isinstance(cnode, ast.ClassDef):
             continue
@@ -1050,21 +1104,91 @@ def _assert_no_cross_collaborator_private_calls(tree: ast.AST, label: str) -> No
                 for tgt in ch.targets:
                     if isinstance(tgt, ast.Name):
                         own.add(tgt.id)
+                        if tgt.id == "__slots__":
+                            own.update(_extract_slot_names(ch.value))
             elif isinstance(ch, ast.AnnAssign) and isinstance(ch.target, ast.Name):
                 own.add(ch.target.id)
+                if ch.target.id == "__slots__" and ch.value is not None:
+                    own.update(_extract_slot_names(ch.value))
         for sub in ast.walk(cnode):
             if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id in {"self", "cls"}:
                 own.add(sub.attr)
-        cls_privs[cnode.name] = own
+        cls_own[cnode.name] = own
+        bases: list[str] = []
+        for base in cnode.bases:
+            if isinstance(base, ast.Name):
+                bases.append(base.id)
+            elif isinstance(base, ast.Subscript) and isinstance(base.value, ast.Name):
+                bases.append(base.value.id)
+        cls_bases[cnode.name] = bases
+
+    cls_privs: dict[str, set[str]] = {}
+    for cname in cls_own:
+        resolved: set[str] = set()
+        stack = [cname]
+        seen_b: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen_b:
+                continue
+            seen_b.add(cur)
+            resolved.update(cls_own.get(cur, ()))
+            for bname in cls_bases.get(cur, ()):
+                if bname in cls_own and bname not in seen_b:
+                    stack.append(bname)
+        cls_privs[cname] = resolved
 
     cls_stack: list[str] = []
+    friend_scope_stack: list[dict[str, Optional[str]]] = []
+
+    def _lookup_friend_cls(param_name: str) -> Optional[str]:
+        for scope in reversed(friend_scope_stack):
+            if param_name in scope:
+                return scope[param_name]
+        return None
 
     def _visit(node: ast.AST) -> None:
         if isinstance(node, ast.ClassDef):
+            for base in node.bases:
+                _visit(base)
+            for kw in node.keywords:
+                _visit(kw)
+            for dec in node.decorator_list:
+                _visit(dec)
             cls_stack.append(node.name)
             for ch in node.body:
                 _visit(ch)
             cls_stack.pop()
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not cls_stack:
+            for dec in node.decorator_list:
+                _visit(dec)
+            for dflt in node.args.defaults:
+                _visit(dflt)
+            for kdflt in node.args.kw_defaults:
+                if kdflt is not None:
+                    _visit(kdflt)
+            all_args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+            if node.args.vararg is not None:
+                all_args.append(node.args.vararg)
+            if node.args.kwarg is not None:
+                all_args.append(node.args.kwarg)
+            for arg in all_args:
+                if arg.annotation is not None:
+                    _visit(arg.annotation)
+            if node.returns is not None:
+                _visit(node.returns)
+            if not friend_scope_stack:
+                scope: dict[str, Optional[str]] = {
+                    arg.arg: _extract_same_file_cls_name(arg.annotation, cls_privs)
+                    for arg in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+                }
+            else:
+                scope = {arg.arg: None for arg in all_args}
+            friend_scope_stack.append(scope)
+            for stmt in node.body:
+                _visit(stmt)
+            friend_scope_stack.pop()
             return
         if isinstance(node, ast.Attribute) and node.attr.startswith("_") and not node.attr.startswith("__"):
             val = node.value
@@ -1075,6 +1199,10 @@ def _assert_no_cross_collaborator_private_calls(tree: ast.AST, label: str) -> No
                 allowed = True
             elif label.endswith("foundation/codec.py") and isinstance(val, ast.Name) and val.id == "typing" and node.attr == "_cleanups":
                 allowed = True
+            elif not cls_stack and isinstance(val, ast.Name):
+                friend_cls = _lookup_friend_cls(val.id)
+                if friend_cls is not None and node.attr in cls_privs.get(friend_cls, set()):
+                    allowed = True
             if not allowed:
                 raise AssertionError(
                     f"Cross-collaborator private access '{ast.unparse(val)}.{node.attr}' forbidden in {label}:{node.lineno}"
@@ -2113,6 +2241,44 @@ class TestCoreArchitecture(LogicalTestFixture):
 
     def test_core_dag_guard_rejects_violations(self) -> None:
         _verify_dag_guard_rejects_violations(_CORE_FORBIDDEN_BY_PREFIX)
+
+    def test_core_friend_private_access_guard(self) -> None:
+        allowed_src = "\n".join(
+            (
+                "from dataclasses import dataclass",
+                "from typing import Optional",
+                "class Base:",
+                "    __slots__ = ('_slot_val',)",
+                "    _cls_val = 1",
+                "    def _base_fn(self) -> int: return 1",
+                "@dataclass",
+                "class Child(Base):",
+                "    _dc_field: int = 0",
+                "    def __post_init__(self) -> None:",
+                "        self._inst_val = 2",
+                "def f_direct(c: Child) -> int:",
+                "    return c._inst_val + c._dc_field + c._slot_val + c._cls_val + c._base_fn()",
+                "def f_str(c: 'Child') -> int: return c._inst_val",
+                "def f_opt(c: Optional[Child]) -> int: return c._inst_val if c else 0",
+                "def f_pipe(c: Child | None) -> int: return c._inst_val if c else 0",
+            )
+        )
+        _assert_no_cross_collaborator_private_calls(ast.parse(allowed_src), "friend_ok.py")
+
+        rejected_cases = (
+            "class Local:\n    def _x(self) -> None: pass\ndef f(other: External) -> None: other._x()\n",
+            "class Local:\n    def _x(self) -> None: pass\ndef f(obj) -> None: obj._x()\n",
+            "class Local:\n    def _x(self) -> None: pass\ndef f(obj: Local) -> None: obj._missing()\n",
+            "class A:\n    def m(self, b: 'B') -> None: b._secret()\nclass B:\n    def _secret(self) -> None: pass\n",
+            "class Local:\n    def _x(self) -> None: pass\ninst = Local()\ninst._x()\n",
+        )
+        for idx, bad_src in enumerate(rejected_cases):
+            caught = False
+            try:
+                _assert_no_cross_collaborator_private_calls(ast.parse(bad_src), f"friend_bad_{idx}.py")
+            except AssertionError:
+                caught = True
+            check(caught, lambda i=idx: f"Private access guard failed to reject case {i}")
 
     def test_core_contribute_sync_and_subpackages(self) -> None:
         _verify_workspace_contribute_sync_guard()

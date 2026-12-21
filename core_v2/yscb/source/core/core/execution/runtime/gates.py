@@ -12,8 +12,7 @@ import math
 import threading
 import types
 import time
-from typing import Callable, ClassVar, Iterator, Optional, Sequence
-from weakref import WeakKeyDictionary
+from typing import Callable, Iterator, Optional, Sequence
 import weakref
 
 from core.execution.lifecycle import ColdTurnRunner, StepExecutionResult, TurnEngine, TurnExecutionReport, TurnScope
@@ -224,26 +223,9 @@ class _GlobalQuiesceState:
     pre_quiesce_ids: set[str] = field(default_factory=set)
 
 
-class _GateShutdownInternals:
-    """以WeakKeyDictionary橋接關閉之內部類"""
-    _ABORT_HOOKS: ClassVar[WeakKeyDictionary[LifecycleReloadGate, Callable[[], None]]] = WeakKeyDictionary()
-
-    @classmethod
-    def bind(cls, gate: LifecycleReloadGate, abort_fn: Callable[[], None]) -> None:
-        """入gate與abort_fn->綁弱鍵回呼->無回傳"""
-        cls._ABORT_HOOKS[gate] = abort_fn
-
-    @classmethod
-    def abort(cls, gate: LifecycleReloadGate) -> None:
-        """入gate->觸發關閉中止回呼->無回傳"""
-        hook = cls._ABORT_HOOKS.get(gate)
-        if hook is not None:
-            hook()
-
-
 def rt_abort_gate_for_shutdown(gate: LifecycleReloadGate) -> None:
-    """入gate->經橋接中止並喚醒->無回傳"""
-    _GateShutdownInternals.abort(gate)
+    """入gate->中止並喚醒所有等待者->無回傳"""
+    gate._abort_for_shutdown()
 
 
 class LifecycleReloadGate:
@@ -269,7 +251,6 @@ class LifecycleReloadGate:
         self._reloading_all_count: int = 0
         self._transition_seq: int = 0
         self._shutdown_aborted: bool = False
-        _GateShutdownInternals.bind(self, self._abort_for_shutdown)
 
     def _abort_for_shutdown(self) -> None:
         """入self->於_cond標中止清租約喚醒->無回傳"""

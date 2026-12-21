@@ -11,8 +11,7 @@ from pathlib import Path
 import shutil
 import stat
 import threading
-from typing import Callable, ClassVar, Final, Mapping, Optional
-import weakref
+from typing import Final, Mapping, Optional
 import zipfile
 import zlib
 
@@ -80,33 +79,6 @@ _NOFOLLOW_EXCL_WRITE_FLAGS: Final[int] = (
     | (0 if IS_WINDOWS else os.O_NOFOLLOW)
 )
 
-_MaterializeHook = Callable[
-    ["AtomicPackageDeployer", ModuleId, HostPath, Optional[IndexReleaseRecord], bool],
-    ModuleManifest,
-]
-
-
-class _InsDeployerRegistry:
-    """弱引用表;guard鎖護hook"""
-
-    guard: ClassVar[threading.Lock] = threading.Lock()
-    hooks: ClassVar[weakref.WeakKeyDictionary[AtomicPackageDeployer, _MaterializeHook]] = (
-        weakref.WeakKeyDictionary()
-    )
-
-    @classmethod
-    def register(cls, deployer: AtomicPackageDeployer, hook: _MaterializeHook) -> None:
-        """入實例/hook->持鎖寫表->回None"""
-        with cls.guard:
-            cls.hooks[deployer] = hook
-
-    @classmethod
-    def lookup(cls, deployer: AtomicPackageDeployer) -> _MaterializeHook:
-        """入實例->持鎖查->回hook"""
-        with cls.guard:
-            return cls.hooks[deployer]
-
-
 def ins_materialize_module(
     deployer: AtomicPackageDeployer,
     module_id: ModuleId,
@@ -116,8 +88,7 @@ def ins_materialize_module(
     deploy_configurable: bool = True,
 ) -> ModuleManifest:
     """入deployer/flag->委派->回mf"""
-    hook = _InsDeployerRegistry.lookup(deployer)
-    return hook(deployer, module_id, zip_path, release_override, deploy_configurable)
+    return deployer._materialize_internal(module_id, zip_path, release_override, deploy_configurable)
 
 
 def _read_config_schema_defaults(staging_hp: HostPath) -> MutableJsonObject:
@@ -833,9 +804,7 @@ class AtomicPackageDeployer:
         self._config_store = config_store
         self._vfs = vfs
         self._seq_lock = threading.Lock()
-        # Why: 護序號並以弱引用隔離內部hook
         self._seq = 0
-        _InsDeployerRegistry.register(self, AtomicPackageDeployer._materialize_internal)
 
     def _next_seq(self) -> int:
         """入self->持鎖遞增->回int"""

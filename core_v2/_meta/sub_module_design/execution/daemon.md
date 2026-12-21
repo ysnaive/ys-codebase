@@ -1,7 +1,7 @@
 # 子模組架構設計規格：`core.execution.daemon`（每專案常駐守護外殼、單一條件監督迴圈與四大背景觸發器）
 
 > **所屬功能域**：`Domain 5 — 執行與常駐調度域 (execution/)`
-> **模組路徑**：`core_v2/source/core/core/execution/daemon/`（`service.py`、`__init__.py`）
+> **模組路徑**：`core_v2/source/core/core/execution/daemon/`（`service.py`、`spawn_probe.py`、`__init__.py`）
 > **依賴上限（Allowed Imports）**：`foundation/*`、`filesystem.fs`、`execution.{runtime, lifecycle, rpc}`
 > **禁止反向依賴（Forbidden Imports）**：`execution.event`、`metadata/*`、`packaging/*`、`surface/*`
 > **狀態**：`Active Living Spec — Clean-Sheet Simplified & Orthogonal Benchmark Aligned`
@@ -18,7 +18,7 @@
 
 1. **雙鎖職責分離（根除啟動風暴與搶鎖早退）**：
    - **`.cache/daemon/daemon.lock`（Daemon 存活獨佔鎖）**：僅由常駐 Daemon 進程自身於啟動首步非阻塞獨佔持有防殭屍排隊（外部客戶端**嚴禁以獨佔模式試探此鎖**）。
-   - **`.cache/daemon/spawn.lock`（背景拉起單飛鎖）**：外部多個 CLI / SDK 進程同時觸發 `auto_spawn` 時，`SingleFlightDaemonSpawner` 以非阻塞競爭 `spawn.lock` 並核驗 `spawn_lease.json`——僅搶到鎖的唯一 1 個進程負責呼叫 `spawn_detached` 拉起 Daemon，徹底消滅多進程同時拉起風暴。
+   - **`.cache/daemon/spawn.lock`（背景拉起單飛鎖）與 `.cache/daemon/spawn_probe.json`（實證背景回收探針）**：外部多個 CLI / SDK 進程同時觸發 `auto_spawn` 時，`SingleFlightDaemonSpawner` 以非阻塞競爭 `spawn.lock`、核驗 `spawn_lease.json` 並經 `spawn_probe.json`（以 `hostname|platform` 分鍵、`REAP_THRESHOLD=2`）偵測遭沙盒靜默回收之環境——連續異常消失達門檻即阻斷自動拉起（`YSCB_FORCE_DAEMON=1` 可覆寫；任一次正常退出重置為 `0`），徹底消滅多進程拉起風暴與無效反覆拉起。
 2. **`daemon.json` 寫入與刪除獨佔鐵律**：
    - **唯有已成功持有 `daemon.lock` 的 Daemon 進程自身**有權原子寫入（權限 `0o600`）或於停機釋放 `daemon.lock` 前刪除 `.cache/daemon/daemon.json`；顯式 `CONTROL_STOP` 或系統終止信號會執行排空停機並回報容器 `teardown_diagnostics`。
 
@@ -32,8 +32,8 @@
 
 ### 2.3 四大背景觸發源、單趟批次去重與 `core` 異動安全停機時序
 
-1. **空間變更監視（`space_watch_roots`）**：於 `WARMING` 前先行啟動 `PollingDirectoryWatcher` 建立快照基線，並在首次進入 `READY` 時確保觸發唯一一次 `startup_catchup=True`（即便啟動期間曾經歷 `installer.lock` 讓位延遲預熱亦自動刷新定時排程 `refresh_schedules()` 並補發啟動追趕）。
-2. **組態與模組單趟去重重載（`_process_dirty_batch`）**：合併 `reload_modules` 與 `module_paths`，在共享 `installer.lock` 保護下先重同步監視器基線再單趟完成模組與組態重載，釋放生命週期重載計數後再非阻塞派發 `core.config_changed` 事件與 `on_config_changed_task`。
+1. **空間變更監視（`space_watch_roots`）與前景讓步**：於 `WARMING` 前先行啟動 `PollingDirectoryWatcher` 建立快照基線（預設輪詢間隔為 `1.0s`，並透過 `space_ignored_dir_names` 與嵌套 `yscb_root` 排除避免掃描內部工作目錄；當有活躍前景呼叫 `_active_fg_calls > 0` 時，監督迴圈讓步推遲重型髒批次處理並附 `5.0s` 防飢餓上限），並在首次進入 `READY` 時確保觸發唯一一次 `startup_catchup=True`。
+2. **組態與模組單趟去重重載（`_process_dirty_batch`）與 30s 空閒 Worker 記憶體健康巡檢**：合併 `reload_modules` 與 `module_paths`，在共享 `installer.lock` 保護下先重同步監視器基線再單趟完成模組與組態重載；此外監督迴圈於 `READY` 且未靜默時每 `30s` 於 `_cond` 鎖外呼叫 `tier1_pool.sweep_idle_worker_memory()` 原子回收膨脹空閒 Worker 並寫入 `worker_memory_recycle` 飛行日誌（絕不呼叫 `record_external_activity()` 續命 Idle TTL）。
 3. **`PeriodicTriggerLoop`（組態閘控 + `fixed-delay` + UTC 持久化基準定時觸發器）**：
    - 依 `TaskRouteSpec.periodic`（`PeriodicScheduleSpec`）運作：若綁定之 `enabled_config_key` 為 `False`，完全靜默待機零觸發；組態開啟或週期變更時動態啟停，並提供 `has_long_period_task(idle_ttl_sec)` 供 Daemon 判定長週期 Idle TTL 豁免。
    - 嚴格採用**「上一輪執行完畢後再起算間隔（`fixed-delay`）」**，杜絕慢任務造成背景排程重疊堆積；任務完成後於 `_cond` 鎖外持獨立 `_persist_lock` 透過無連結 `atomic_write_json` 將各 `TaskId` 完成 UTC epoch 原子落盤至 `.cache/daemon/periodic_state.json`（fail-open 忽略損毀／Symlink／I/O 異常；重啟未到期續等剩餘秒數、逾期即補跑一次、時鐘大幅回撥則捨棄該筆立即排程）。
@@ -52,7 +52,7 @@
 
 ```python
 from dataclasses import dataclass, field
-from typing import Callable, Optional, Sequence
+from typing import Callable, Final, Optional, Sequence
 from core.execution.lifecycle import ContainerState
 from core.execution.rpc import FrameKind, InboundCallHandler
 from core.execution.runtime import ConfigViewPort, DaemonSpawner, RuntimeDispatcher, VfsEchoGuardPort, WorkerProcessSnapshot
@@ -111,8 +111,24 @@ class DaemonWatcherConfig:
     on_config_changed_task: Optional[TaskId] = None
     watcher_debounce_sec: float = 0.5
     poll_interval_sec: Optional[float] = None
+    space_ignored_dir_names: frozenset[str] = frozenset()
 
     def effective_poll_interval_sec(self) -> float: ...
+
+
+REAP_THRESHOLD: Final[int] = 2
+
+
+def env_fingerprint() -> str: ...
+def record_spawn(cache_dir: HostPath, pid: int) -> None: ...
+def bind_daemon_pid(cache_dir: HostPath, pid: int) -> None: ...
+def mark_clean_exit(cache_dir: HostPath) -> None: ...
+def is_reaping_env(
+    cache_dir: HostPath,
+    *,
+    workspace_root: Optional[HostPath] = None,
+    daemon_active: Optional[bool] = None,
+) -> bool: ...
 
 
 class SingleFlightDaemonSpawner(DaemonSpawner):

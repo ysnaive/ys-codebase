@@ -18,8 +18,7 @@ import stat
 import threading
 import time
 from types import MappingProxyType
-from typing import Callable, ClassVar, Final, Iterator, Mapping, Optional, Sequence
-from weakref import WeakKeyDictionary
+from typing import Callable, Final, Iterator, Mapping, Optional, Sequence
 
 from core.filesystem.fs import DEFAULT_WATCHER_IGNORED_DIRS, IGNORED_FS_PREFIXES, has_symlink_raw_path, is_atomic_staging_filename, is_symlink_or_reparse
 from core.filesystem.space.hasher import SPC_BLAKE2B_DIGEST_SIZE, spc_compute_file_hash
@@ -1639,7 +1638,6 @@ class SpaceRegistry:
             self._overlay_specs,
             authorized_readonly_schemes=self._authorized_readonly_schemes,
         )
-        _SpcRegistryInternals.update(self, self._lock, self._snap)
 
     def _init_overlay_instance(
         self,
@@ -1664,7 +1662,6 @@ class SpaceRegistry:
             overlay_specs,
             authorized_readonly_schemes=authorized_readonly_schemes,
         )
-        _SpcRegistryInternals.update(self, self._lock, self._snap)
 
     def _lookup_compiled(self, space_id: SpaceId | str) -> tuple[_SpcRegistrySnapshot, _SpcCompiledSpace]:
         """接收 SpaceId 或 str -> 正規化後於 self._lock 下 O(1) 取 _SpcRegistrySnapshot 並查編譯空間，無 I/O -> 回傳配對，未註冊拋 SPACE_NOT_FOUND。"""
@@ -1693,7 +1690,6 @@ class SpaceRegistry:
             )
             self._static_specs = eff_static
             self._snap = compiled_snap
-            _SpcRegistryInternals.update(self, self._lock, compiled_snap)
 
     def with_overlay(self, extra_specs: Sequence[SpaceSpec]) -> SpaceRegistry:
         """接收 extra_specs -> 於 self._lock 下取規格參照，鎖外以 __new__ 建立並編譯隔離衍生 SpaceRegistry，不寫 DB -> 回傳新實例，非法或成環拋錯。"""
@@ -1782,7 +1778,6 @@ class SpaceRegistry:
                     (owner.value, clean_name, spec_json, now_ns),
                 )
             self._snap = preview_snap
-            _SpcRegistryInternals.update(self, self._lock, preview_snap)
             return True
 
     def remove_dynamic_space(self, owner: ModuleId, name: str) -> bool:
@@ -1825,7 +1820,6 @@ class SpaceRegistry:
                         _purge_evicted_space_scan_state_tx(tx, evicted)
             if removed > 0:
                 self._snap = preview_snap
-                _SpcRegistryInternals.update(self, self._lock, preview_snap)
                 return True
             return False
 
@@ -1861,7 +1855,6 @@ class SpaceRegistry:
                         _purge_evicted_space_scan_state_tx(tx, evicted_all)
             if deleted > 0:
                 self._snap = preview_snap
-                _SpcRegistryInternals.update(self, self._lock, preview_snap)
             return deleted
 
     def list_spaces(self, *, owner: Optional[str] = None) -> tuple[SpaceSpec, ...]:
@@ -2321,6 +2314,15 @@ class SpcCapturedRegistryView:
             stack.extend(reversed(cur_comp.pos_compose))
         return tuple(visited)
 
+    def project_root(self) -> Optional[HostPath]:
+        """回傳綁定快照的專案根路徑（無鎖無 I/O）。"""
+        return self._snap.proj_root
+
+    def resolved_entry_pairs(self, space_id: SpaceId) -> tuple[tuple[SemanticUri, HostPath], ...]:
+        """回傳綁定快照內指定空間已解析實體入口 (SemanticUri, HostPath) 元組（無鎖無 I/O）。"""
+        comp = self._snap.compiled_by_id[space_id]
+        return tuple((re_ent.uri, re_ent.host_path) for re_ent in comp.resolved_entries if re_ent.host_path is not None)
+
     def iter_raw_files(
         self,
         space_id: SpaceId,
@@ -2360,29 +2362,8 @@ class SpcCapturedRegistryView:
         return out
 
 
-class _SpcRegistryInternals:
-    """模組私有橋接表，以 WeakKeyDictionary 維護 SpaceRegistry 至 (RLock, _SpcRegistrySnapshot) 弱引用。Post-init Invariants：不阻 GC，擷取時加鎖保一致。"""
-    entries: ClassVar[WeakKeyDictionary[SpaceRegistry, tuple[threading.RLock, _SpcRegistrySnapshot]]] = (
-        WeakKeyDictionary()
-    )
-
-    @classmethod
-    def update(cls, reg: SpaceRegistry, lock: threading.RLock, snap: _SpcRegistrySnapshot) -> None:
-        """接收 SpaceRegistry、RLock 與最新 _SpcRegistrySnapshot -> 呼叫端同步更新類別級 WeakKeyDictionary 弱引用配對，純記憶體無 I/O -> 無回傳且不拋錯。"""
-        cls.entries[reg] = (lock, snap)
-
-    @classmethod
-    def capture(cls, reg: SpaceRegistry) -> SpcCapturedRegistryView:
-        """接收 SpaceRegistry -> 自 WeakKeyDictionary 取對應 RLock 後 O(1) 加鎖讀最新快照並封裝，無磁碟 I/O -> 回傳 SpcCapturedRegistryView，未註冊拋 RuntimeError。"""
-        pair = cls.entries.get(reg)
-        if pair is None:
-            raise RuntimeError("SpaceRegistry internal snapshot is not initialized.")
-        lock, _ = pair
-        with lock:
-            _, latest = cls.entries[reg]
-        return SpcCapturedRegistryView(latest)
-
-
 def spc_capture_registry_view(registry: SpaceRegistry) -> SpcCapturedRegistryView:
-    """接收已初始化 SpaceRegistry -> 委派 _SpcRegistryInternals.capture 於實例鎖保護下取唯讀檢視以隱藏內部型別，無 I/O -> 回傳檢視，未初始化拋 RuntimeError。"""
-    return _SpcRegistryInternals.capture(registry)
+    """接收已初始化 SpaceRegistry -> 於實例鎖保護下取最新不可變快照並封裝唯讀檢視，無 I/O -> 回傳 SpcCapturedRegistryView。"""
+    with registry._lock:
+        snap = registry._snap
+    return SpcCapturedRegistryView(snap)

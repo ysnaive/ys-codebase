@@ -34,6 +34,14 @@ DEFAULT_WATCHER_IGNORED_DIRS: Final[frozenset[str]] = frozenset({
     "build",
     "dist",
     "target",
+    ".yscb",
+    ".modules",
+    ".storage.local",
+    ".config.local",
+    ".snapshots",
+    ".mirror",
+    ".pytest_cache",
+    "__pycache__",
 })
 IGNORED_FS_PREFIXES: Final[tuple[str, ...]] = (".tmp_", ".staging_", "__pycache__")
 MAX_JSON_FILE_BYTES: Final[int] = 4 * 1024 * 1024
@@ -45,7 +53,7 @@ EchoSuppressionHook = Callable[[HostPath, int, int, int], bool]
 def assert_no_symlink_raw_path(raw_path: str) -> None:
     ...
 
-def atomic_write_bytes(dest: HostPath, data: bytes, *, before_replace: Optional[BeforeReplaceHook]=None, file_mode: Optional[int]=None) -> None:
+def atomic_write_bytes(dest: HostPath, data: bytes, *, before_replace: Optional[BeforeReplaceHook]=None, file_mode: Optional[int]=None, executable: Optional[bool]=None) -> None:
     ...
 
 def atomic_write_json(dest: HostPath, payload: JsonObject, *, before_replace: Optional[BeforeReplaceHook]=None, file_mode: Optional[int]=None) -> None:

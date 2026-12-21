@@ -29,6 +29,7 @@ from core.foundation.primitives import (
     clone_strict_json_object,
     is_valid_relative_segment,
     normalize_posix_root_alias,
+    require_pure_bool,
     require_pure_int,
     safe_realpath,
     strict_parse_json_object,
@@ -365,22 +366,43 @@ def _replace_with_nt_retry(tmp_path: str, dst_path: str) -> None:
             time.sleep(0.01 * (attempt + 1))
 
 
+def _resolve_effective_posix_mode(
+    base_mode: Optional[int],
+    executable: Optional[bool],
+) -> Optional[int]:
+    """依基底 POSIX 權限與可選 executable 旗標計算目標權限位元（Win32 回 None）；無 I/O。"""
+    if IS_WINDOWS or executable is None:
+        return base_mode
+    if executable:
+        if base_mode is None:
+            return 0o755
+        exec_bits = ((base_mode & 0o444) >> 2) | 0o100
+        return base_mode | exec_bits
+    if base_mode is None:
+        return None
+    return base_mode & ~0o111
+
+
 def atomic_write_bytes(
     dest: HostPath,
     data: bytes,
     *,
     before_replace: Optional[BeforeReplaceHook] = None,
     file_mode: Optional[int] = None,
+    executable: Optional[bool] = None,
 ) -> None:
-    """接收目標 HostPath dest、bytes 資料與選填替換前鉤子／權限模式，驗證目標與父目錄無連結後建立同目錄 .tmp_<pid>_<hex12> 完整寫入並 fsync、執行鉤子與原子 replace 並同步父目錄（finally 清理殘留暫存檔）；違規或 I/O 失敗拋錯。"""
+    """接收目標 HostPath dest、bytes 資料與選填替換前鉤子／權限模式／可執行旗標，驗證目標與父目錄無連結後建立同目錄 .tmp_<pid>_<hex12> 完整寫入並 fsync、執行鉤子與原子 replace 並同步父目錄（finally 清理殘留暫存檔）；違規或 I/O 失敗拋錯。"""
     _validate_file_mode(file_mode)
+    if executable is not None:
+        require_pure_bool(executable, "executable")
     dst_str = str(dest)
     assert_no_symlink_raw_path(dst_str)
     parent_dir = dest.path.parent
     if not os.path.isdir(parent_dir):
         os.makedirs(parent_dir, exist_ok=True)
         assert_no_symlink_raw_path(dst_str)
-    eff_mode = file_mode if file_mode is not None else _existing_posix_file_mode(dst_str)
+    base_mode = file_mode if file_mode is not None else _existing_posix_file_mode(dst_str)
+    eff_mode = _resolve_effective_posix_mode(base_mode, executable)
     tmp_path = f"{dst_str}.tmp_{os.getpid()}_{uuid.uuid4().hex[:12]}"
     try:
         _write_and_fsync_temp(tmp_path, data, eff_mode)

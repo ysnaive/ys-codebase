@@ -10,8 +10,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
-from typing import BinaryIO, ClassVar, Final, Iterator, Mapping, NoReturn, Optional, Sequence
-from weakref import WeakKeyDictionary
+from typing import BinaryIO, Final, Iterator, Mapping, NoReturn, Optional, Sequence
 
 from core.filesystem.fs import (
     BeforeReplaceHook,
@@ -764,15 +763,7 @@ class UriMountTable:
         self._alias_targets = alias_targets
         self._undefined_reasons = undefined_reasons
         self._reverse_entries = tuple(reverse_entries)
-        _VfsMountInternals.register(
-            self,
-            _VfsMountState(
-                providers=built_providers,
-                alias_targets=alias_targets,
-                undefined_reasons=undefined_reasons,
-                physical_roots=phys_roots,
-            ),
-        )
+        self._physical_roots = phys_roots
 
     def list_rules(self) -> tuple[MountRule, ...]:
         """無參數 -> 凍結 MountRule 元組[無鎖] -> 順序一致。"""
@@ -955,66 +946,32 @@ class VfsMountRouteInfo:
     unmasked_host_path: Optional[HostPath]
 
 
-@dataclass(frozen=True, slots=True)
-class _VfsMountState:
-    """保存提供者表、別名目標、未定義原因與實體根清單之內部狀態。"""
-    providers: Mapping[str, VfsProvider]
-    alias_targets: Mapping[str, _VfsResolvedAliasTarget]
-    undefined_reasons: Mapping[str, str]
-    physical_roots: tuple[tuple[str, HostPath], ...]
-
-
-class _VfsMountInternals:
-    """以 WeakKeyDictionary 關聯 UriMountTable 與 _VfsMountState 之私有內省橋接器。"""
-    states: ClassVar[WeakKeyDictionary[UriMountTable, _VfsMountState]] = WeakKeyDictionary()
-
-    @classmethod
-    def register(cls, table: UriMountTable, state: _VfsMountState) -> None:
-        """table 與 state -> 寫入 WeakKeyDictionary -> 無回傳。"""
-        cls.states[table] = state
-
-    @classmethod
-    def list_physical_roots(cls, table: UriMountTable) -> tuple[tuple[str, HostPath], ...]:
-        """table -> 讀預排序實體根清單 -> (scheme, HostPath) 元組。"""
-        state = cls.states.get(table)
-        return state.physical_roots if state is not None else ()
-
-    @classmethod
-    def inspect_route(cls, table: UriMountTable, uri: SemanticUri) -> VfsMountRouteInfo:
-        """table 與 URI -> 解析頂層與終端提供者並取未遮罩 HostPath -> VfsMountRouteInfo，違規拋 YscbError。"""
-        prov = table.get_provider(uri.scheme)
-        state = cls.states.get(table)
-        if state is None:
-            hp = vfs_try_resolve_unmasked_host_path(prov, uri)
-            return VfsMountRouteInfo(provider=prov, terminal_uri=uri, terminal_provider=prov, unmasked_host_path=hp)
-        if uri.scheme in state.undefined_reasons:
-            _ = prov.try_get_physical_path(uri)
-            return VfsMountRouteInfo(provider=prov, terminal_uri=uri, terminal_provider=prov, unmasked_host_path=None)
-        alias_info = state.alias_targets.get(uri.scheme)
-        if alias_info is not None:
-            term_prov = table.get_provider(alias_info.terminal_scheme)
-            term_uri = SemanticUri(alias_info.terminal_scheme, alias_info.prefix_rel)
-            if uri.rel_path:
-                term_uri = term_uri.join(uri.rel_path)
-            hp = vfs_try_resolve_unmasked_host_path(term_prov, term_uri)
-            return VfsMountRouteInfo(
-                provider=prov,
-                terminal_uri=term_uri,
-                terminal_provider=term_prov,
-                unmasked_host_path=hp,
-            )
-        hp = vfs_try_resolve_unmasked_host_path(prov, uri)
-        return VfsMountRouteInfo(provider=prov, terminal_uri=uri, terminal_provider=prov, unmasked_host_path=hp)
-
-
 def vfs_inspect_mount_route(table: UriMountTable, uri: SemanticUri) -> VfsMountRouteInfo:
-    """table 與 URI -> 委派 _VfsMountInternals.inspect_route 解析路由與未遮罩 HostPath -> VfsMountRouteInfo。"""
-    return _VfsMountInternals.inspect_route(table, uri)
+    """table 與 URI -> 解析頂層與終端提供者並取未遮罩 HostPath -> VfsMountRouteInfo，違規拋 YscbError。"""
+    prov = table.get_provider(uri.scheme)
+    if uri.scheme in table._undefined_reasons:
+        _ = prov.try_get_physical_path(uri)
+        return VfsMountRouteInfo(provider=prov, terminal_uri=uri, terminal_provider=prov, unmasked_host_path=None)
+    alias_info = table._alias_targets.get(uri.scheme)
+    if alias_info is not None:
+        term_prov = table.get_provider(alias_info.terminal_scheme)
+        term_uri = SemanticUri(alias_info.terminal_scheme, alias_info.prefix_rel)
+        if uri.rel_path:
+            term_uri = term_uri.join(uri.rel_path)
+        hp = vfs_try_resolve_unmasked_host_path(term_prov, term_uri)
+        return VfsMountRouteInfo(
+            provider=prov,
+            terminal_uri=term_uri,
+            terminal_provider=term_prov,
+            unmasked_host_path=hp,
+        )
+    hp = vfs_try_resolve_unmasked_host_path(prov, uri)
+    return VfsMountRouteInfo(provider=prov, terminal_uri=uri, terminal_provider=prov, unmasked_host_path=hp)
 
 
 def vfs_list_physical_mount_roots(table: UriMountTable) -> tuple[tuple[str, HostPath], ...]:
-    """table -> 委派 _VfsMountInternals.list_physical_roots 取排序實體根 -> (scheme, HostPath) 元組。"""
-    return _VfsMountInternals.list_physical_roots(table)
+    """table -> 讀預排序實體根清單 -> (scheme, HostPath) 元組。"""
+    return table._physical_roots
 
 
 def _try_extract_root_host_path(

@@ -16,12 +16,11 @@ import re
 import stat
 import threading
 import time
-from typing import IO, ClassVar, Final, Mapping, NoReturn, Optional, Sequence
+from typing import IO, Final, Mapping, NoReturn, Optional, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urljoin, urlparse
 import urllib.request
 import uuid
-import weakref
 import zipfile
 
 from core.filesystem.fs import (
@@ -1031,57 +1030,14 @@ def _enrich_local_index_missing_deps(
     )
 
 
-class _InsOfflineProviderRegistry:
-    """Provider弱引用表;guard鎖護態"""
-
-    guard: ClassVar[threading.Lock] = threading.Lock()
-    offline_clients: ClassVar[weakref.WeakSet[ProviderClient]] = weakref.WeakSet()
-    default_providers: ClassVar[weakref.WeakKeyDictionary[ProviderClient, str]] = weakref.WeakKeyDictionary()
-    host_dirs: ClassVar[weakref.WeakKeyDictionary[ProviderClient, Optional[HostPath]]] = weakref.WeakKeyDictionary()
-
-    @classmethod
-    def register_client(
-        cls,
-        client: ProviderClient,
-        *,
-        default_provider: str,
-        offline: bool,
-        host_dir: Optional[HostPath] = None,
-    ) -> None:
-        """入client->持鎖寫表->回None"""
-        with cls.guard:
-            cls.default_providers[client] = default_provider
-            cls.host_dirs[client] = host_dir
-            if offline:
-                cls.offline_clients.add(client)
-
-    @classmethod
-    def is_offline(cls, client: ProviderClient) -> bool:
-        """入client->查離線集->回bool"""
-        with cls.guard:
-            return client in cls.offline_clients
-
-    @classmethod
-    def get_default_provider(cls, client: ProviderClient) -> str:
-        """入client->查來源->回str"""
-        with cls.guard:
-            return cls.default_providers.get(client, "")
-
-    @classmethod
-    def get_host_dir(cls, client: ProviderClient) -> Optional[HostPath]:
-        """入client->查host_dir->回hp|None"""
-        with cls.guard:
-            return cls.host_dirs.get(client)
-
-
 def ins_is_provider_offline(provider: ProviderClient) -> bool:
     """入client->查離線狀態->回bool"""
-    return _InsOfflineProviderRegistry.is_offline(provider) or is_public_env_truthy("YSCB_OFFLINE")
+    return provider._offline or is_public_env_truthy("YSCB_OFFLINE")
 
 
 def ins_get_default_provider(provider: ProviderClient) -> str:
     """入client->查預設來源->回str"""
-    return _InsOfflineProviderRegistry.get_default_provider(provider)
+    return provider._default_provider
 
 
 def ins_collect_build_candidate_roots(
@@ -1092,14 +1048,14 @@ def ins_collect_build_candidate_roots(
     provider_override: Optional[str] = None,
 ) -> tuple[HostPath, ...]:
     """入root/client->集搜尋根->回tuple"""
-    host_dir = _InsOfflineProviderRegistry.get_host_dir(provider)
+    host_dir = provider._host_dir
     roots: list[HostPath] = [yscb_root]
     if host_dir is not None and host_dir not in roots:
         roots.append(host_dir)
     raw_prov = (
         provider_override.strip()
         if isinstance(provider_override, str) and provider_override.strip()
-        else _InsOfflineProviderRegistry.get_default_provider(provider)
+        else provider._default_provider
     )
     if raw_prov and not ins_is_http_provider(raw_prov):
         base_local = host_dir if host_dir is not None else yscb_root
@@ -1219,12 +1175,6 @@ class ProviderClient:
         self._host_dir = host_dir
         self._default_provider = default_provider.strip()
         self._offline = offline or is_public_env_truthy("YSCB_OFFLINE")
-        _InsOfflineProviderRegistry.register_client(
-            self,
-            default_provider=self._default_provider,
-            offline=self._offline,
-            host_dir=self._host_dir,
-        )
         self._timeout_sec = safe_timeout
         self._tmp_lock = threading.Lock()
         self._tmp_seq = 0

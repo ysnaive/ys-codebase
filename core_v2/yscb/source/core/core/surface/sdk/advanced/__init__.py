@@ -1,4 +1,4 @@
-"""職責:進階SDK 38符號門面
+"""職責:進階SDK 44符號門面
 信任:特權入口驗沙盒權限
 並發:唯讀零I/O
 """
@@ -38,8 +38,15 @@ from core.foundation import (
     render_profiler_tree,
 )
 from core.metadata.contributes import AggregatedContributes, ProvenanceGraph
-from core.surface.sdk.client import YscbClient
-from core.surface.sdk.declarative import InMemoryModule
+from core.surface.sdk.client import (
+    SdkChildDispatcherFactory,
+    SdkCoreSessionFactory,
+    SdkCoreSessionHandle,
+    YscbClient,
+    register_sdk_child_dispatcher_factory,
+    register_sdk_core_session_factory,
+)
+from core.surface.sdk.declarative import InMemoryModule, lookup_compiled_module_contracts
 
 __all__: tuple[str, ...] = (
     "AggregatedContributes",
@@ -64,6 +71,9 @@ __all__: tuple[str, ...] = (
     "ProvenanceGraph",
     "SPACE_REGISTRY_CHANGED_EVENT_ID",
     "SPACE_UPDATED_EVENT_ID",
+    "SdkChildDispatcherFactory",
+    "SdkCoreSessionFactory",
+    "SdkCoreSessionHandle",
     "SemVer4",
     "SnapshotGen",
     "SnapshotReader",
@@ -79,5 +89,8 @@ __all__: tuple[str, ...] = (
     "YscbClient",
     "YscbModule",
     "format_output",
+    "lookup_compiled_module_contracts",
+    "register_sdk_child_dispatcher_factory",
+    "register_sdk_core_session_factory",
     "render_profiler_tree",
 )

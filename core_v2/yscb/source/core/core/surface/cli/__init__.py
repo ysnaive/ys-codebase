@@ -21,6 +21,7 @@ from core.surface.cli.caller_mode import (
 from core.surface.cli.entrypoint import (
     CLI_DEFAULT_PROVIDER_URL,
     CLI_DEFAULT_SELF_UPDATE_URL,
+    CORE_BOOTSTRAP_PROTOCOL_VERSION,
     CliDispatcherPort,
     CliKernelFactoryFn,
     CliKernelSession,
@@ -52,6 +53,7 @@ __all__: tuple[str, ...] = (
     "ApprovalTokenStore",
     "CLI_DEFAULT_PROVIDER_URL",
     "CLI_DEFAULT_SELF_UPDATE_URL",
+    "CORE_BOOTSTRAP_PROTOCOL_VERSION",
     "CallerEnvironment",
     "CallerMode",
     "CliArgSpec",

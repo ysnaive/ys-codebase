@@ -26,6 +26,7 @@ from core.filesystem.space.rules import (
     ConsumerCursor,
     SpaceDiffBatch,
     SpaceStatusSnapshot,
+    spc_compute_rel_str,
     spc_normalize_space_id,
 )
 from core.filesystem.storage import ModuleDatabase, SnapshotReader, WriteTransaction
@@ -37,6 +38,7 @@ from core.foundation.primitives import (
     SnapshotGen,
     SpaceId,
     SpacePath,
+    is_valid_relative_segment,
     require_pure_bool,
     require_pure_int,
     require_pure_str,
@@ -245,6 +247,66 @@ def _is_racy_clean_candidate(
 
 
 
+
+
+def _is_path_under_space_closure(
+    view: SpcCapturedRegistryView,
+    sid: SpaceId,
+    target_hp: HostPath,
+) -> bool:
+    """純記憶體檢查 target_hp 是否位於空間正向閉包任一已解析入口之內或為其祖先（零 I/O）-> 回傳 bool。"""
+    for member_sid in view.collect_positive_closure(sid):
+        for _ent_uri, ent_hp in view.resolved_entry_pairs(member_sid):
+            if (
+                spc_compute_rel_str(target_hp.path, ent_hp.path) is not None
+                or spc_compute_rel_str(ent_hp.path, target_hp.path) is not None
+            ):
+                return True
+    return False
+
+
+def _resolve_patch_rel_path(
+    view: SpcCapturedRegistryView,
+    sid: SpaceId,
+    file_hp: HostPath,
+) -> Optional[SpacePath]:
+    """純記憶體依空間正向閉包最深入口計算檔案之 SpacePath（零 scandir I/O）；無法計算回傳 None。"""
+    proj_root = view.project_root()
+    if proj_root is not None:
+        rel_proj = spc_compute_rel_str(file_hp.path, proj_root.path)
+        if rel_proj:
+            try:
+                return SpacePath.parse(rel_proj)
+            except ValueError:
+                pass
+    for member_sid in view.collect_positive_closure(sid):
+        valid_pairs = [
+            (ent_uri, ent_hp)
+            for ent_uri, ent_hp in view.resolved_entry_pairs(member_sid)
+            if spc_compute_rel_str(file_hp.path, ent_hp.path) is not None
+        ]
+        if not valid_pairs:
+            continue
+        if member_sid != sid and not view.match_path(member_sid, file_hp).matched:
+            continue
+        valid_pairs.sort(key=lambda pair: len(pair[1].path.parts), reverse=True)
+        best_uri, best_hp = valid_pairs[0]
+        rel_ent = spc_compute_rel_str(file_hp.path, best_hp.path)
+        if rel_ent == "":
+            try:
+                return SpacePath.parse(file_hp.path.name)
+            except ValueError:
+                continue
+        if rel_ent:
+            prefix = best_hp.path.name
+            if not is_valid_relative_segment(prefix):
+                prefix = best_uri.scheme.replace(".", "_")
+            cand_rel = f"{prefix}/{rel_ent}" if is_valid_relative_segment(prefix) else rel_ent
+            try:
+                return SpacePath.parse(cand_rel)
+            except ValueError:
+                continue
+    return None
 
 
 class SpaceScanner:
@@ -671,7 +733,7 @@ class SpaceScanner:
         *,
         cancel_token: Optional[CancellationToken],
     ) -> tuple[SpaceDiffBatch, ...]:
-        """須持 _scan_lock；watch 空間遇無快照／組態變／目錄／多入口／compose／新檔回退全掃，單入口既有常規檔局部 lstat 算雜湊提交；回傳變更 tuple。"""
+        """須持 _scan_lock；跳過無快照空間，僅對組態變／目錄／.gitignore 規則變更回退全掃，其餘含新檔、多入口與 compose 空間一律 O(k) 局部修補提交；回傳變更 tuple。"""
         view = spc_capture_registry_view(self._registry)
         patch_start_ns = time.time_ns()
         with self._db.read_snapshot() as snap:
@@ -683,7 +745,7 @@ class SpaceScanner:
             for s in view.list_spaces()
             if s.watch
             and s.space_id.name not in ("gitignore", "readonly")
-            and (s.space_id.owner != "" or str(s.space_id) in tracked_set)
+            and str(s.space_id) in tracked_set
         ]
 
         batches: list[SpaceDiffBatch] = []
@@ -698,7 +760,9 @@ class SpaceScanner:
                 prev_snap = _read_snapshot_meta(snap, target_key)
                 prev_files = _read_stored_files(snap, target_key)
 
-            if not prev_snap.exists or prev_snap.config_hash != cur_cfg_hash:
+            if not prev_snap.exists:
+                continue
+            if prev_snap.config_hash != cur_cfg_hash:
                 full_batch = self._scan_locked(sid, force=False, cancel_token=cancel_token, view=view)
                 if full_batch.has_changes:
                     batches.append(full_batch)
@@ -707,21 +771,27 @@ class SpaceScanner:
             prev_by_abs: dict[str, _SpcStoredFile] = {
                 os.path.normcase(f.abs_path).rstrip("/\\"): f for f in prev_files.values()
             }
-            has_dir_or_prefix_dirty = False
+            has_dir_or_rule_dirty = False
             relevant = False
 
             for d_hp in dirty_paths:
                 raw_d = str(d_hp)
                 norm_d = d_hp.comparison_key.rstrip("/\\")
                 d_sep = f"{norm_d}{os.sep}"
-                if norm_d in prev_by_abs:
+                in_prev = norm_d in prev_by_abs
+                if in_prev:
                     relevant = True
                 elif any(abs_k.startswith(d_sep) for abs_k in prev_by_abs):
                     relevant = True
-                    has_dir_or_prefix_dirty = True
+                    has_dir_or_rule_dirty = True
+                if d_hp.path.name.lower() == ".gitignore":
+                    gi_parent = HostPath(d_hp.path.parent)
+                    if in_prev or _is_path_under_space_closure(view, sid, gi_parent):
+                        relevant = True
+                        has_dir_or_rule_dirty = True
+                        continue
                 try:
                     if os.path.isdir(raw_d) and not is_symlink_or_reparse(raw_d):
-                        has_dir_or_prefix_dirty = True
                         for member_sid in view.collect_positive_closure(sid):
                             dir_exp = view.match_path(member_sid, d_hp)
                             if dir_exp.matched or dir_exp.reason in (
@@ -731,7 +801,9 @@ class SpaceScanner:
                                 "ancestor_of_entry",
                             ):
                                 relevant = True
+                                has_dir_or_rule_dirty = True
                                 break
+                        continue
                 except OSError:
                     pass
                 if not relevant and view.match_path(sid, d_hp).matched:
@@ -739,7 +811,7 @@ class SpaceScanner:
 
             if not relevant:
                 continue
-            if has_dir_or_prefix_dirty or bool(spec.compose) or len(spec.entries) > 1:
+            if has_dir_or_rule_dirty:
                 dir_batch = self._scan_locked(sid, force=False, cancel_token=cancel_token, view=view)
                 if dir_batch.has_changes:
                     batches.append(dir_batch)
@@ -747,7 +819,9 @@ class SpaceScanner:
 
             next_files = dict(prev_files)
             stat_refreshed: list[str] = []
+            removed_ext_rels: list[str] = []
             need_fallback_scan = False
+            proj_root = view.project_root()
 
             for d_hp in dirty_paths:
                 raw_d = str(d_hp)
@@ -760,6 +834,8 @@ class SpaceScanner:
                 ):
                     if old_rec is not None:
                         next_files.pop(old_rec.rel_path, None)
+                        if proj_root is None or spc_compute_rel_str(d_hp.path, proj_root.path) is None:
+                            removed_ext_rels.append(old_rec.rel_path)
                     continue
 
                 try:
@@ -772,13 +848,27 @@ class SpaceScanner:
                 if not exists_reg or f_st is None or not view.match_path(sid, d_hp).matched:
                     if old_rec is not None:
                         next_files.pop(old_rec.rel_path, None)
+                        if proj_root is None or spc_compute_rel_str(d_hp.path, proj_root.path) is None:
+                            removed_ext_rels.append(old_rec.rel_path)
                     continue
 
                 actual_abs = safe_realpath(raw_d) if IS_WINDOWS else raw_d
-                if old_rec is None or old_rec.abs_path != actual_abs:
-                    need_fallback_scan = True
-                    break
-                rel_s = old_rec.rel_path
+                if old_rec is not None and old_rec.abs_path == actual_abs:
+                    rel_s = old_rec.rel_path
+                else:
+                    canon_hp = HostPath(actual_abs) if actual_abs != raw_d else d_hp
+                    rel_sp = _resolve_patch_rel_path(view, sid, canon_hp)
+                    if rel_sp is None:
+                        need_fallback_scan = True
+                        break
+                    rel_s = str(rel_sp)
+                    if old_rec is not None and old_rec.rel_path != rel_s:
+                        next_files.pop(old_rec.rel_path, None)
+                    existing_at_rel = next_files.get(rel_s)
+                    if existing_at_rel is not None and os.path.normcase(existing_at_rel.abs_path) != os.path.normcase(actual_abs):
+                        need_fallback_scan = True
+                        break
+
                 cur_sz = max(0, int(f_st.st_size))
                 cur_mt = max(0, int(f_st.st_mtime_ns))
                 try:
@@ -789,15 +879,13 @@ class SpaceScanner:
                         policy=spec.hash_policy,
                     )
                 except OSError:
-                    if old_rec is not None:
-                        next_files.pop(old_rec.rel_path, None)
+                    next_files.pop(rel_s, None)
                     continue
                 if c_hash is None:
-                    if old_rec is not None:
-                        next_files.pop(old_rec.rel_path, None)
+                    next_files.pop(rel_s, None)
                     continue
 
-                if old_rec is not None and old_rec.content_hash == c_hash:
+                if old_rec is not None and old_rec.rel_path == rel_s and old_rec.content_hash == c_hash:
                     if old_rec.size_bytes != cur_sz or old_rec.mtime_ns != cur_mt:
                         stat_refreshed.append(rel_s)
                 next_files[rel_s] = _SpcStoredFile(
@@ -806,8 +894,35 @@ class SpaceScanner:
                     size_bytes=cur_sz,
                     mtime_ns=cur_mt,
                     content_hash=c_hash,
-                    updated_gen=old_rec.updated_gen if old_rec is not None else prev_snap.generation + 1,
+                    updated_gen=old_rec.updated_gen if (old_rec is not None and old_rec.rel_path == rel_s) else prev_snap.generation + 1,
                 )
+
+            if not need_fallback_scan and removed_ext_rels and (len(spec.entries) > 1 or bool(spec.compose)):
+                for rem_rel in removed_ext_rels:
+                    if rem_rel in next_files:
+                        continue
+                    try:
+                        repl_hp = self._registry.resolve_file_path(sid, rem_rel)
+                    except YscbError:
+                        continue
+                    try:
+                        r_st = os.lstat(str(repl_hp))
+                        if not stat.S_ISREG(r_st.st_mode):
+                            continue
+                        r_sz = max(0, int(r_st.st_size))
+                        r_mt = max(0, int(r_st.st_mtime_ns))
+                        r_hash = spc_compute_file_hash(repl_hp, size_bytes=r_sz, mtime_ns=r_mt, policy=spec.hash_policy)
+                    except OSError:
+                        continue
+                    if r_hash is not None:
+                        next_files[rem_rel] = _SpcStoredFile(
+                            rel_path=rem_rel,
+                            abs_path=safe_realpath(str(repl_hp)) if IS_WINDOWS else str(repl_hp),
+                            size_bytes=r_sz,
+                            mtime_ns=r_mt,
+                            content_hash=r_hash,
+                            updated_gen=prev_snap.generation + 1,
+                        )
 
             if need_fallback_scan:
                 fb_batch = self._scan_locked(sid, force=False, cancel_token=cancel_token, view=view)
