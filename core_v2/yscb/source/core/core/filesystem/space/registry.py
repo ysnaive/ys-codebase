@@ -2137,29 +2137,26 @@ def _make_refreshable_ro_bundle_getter(
     *,
     authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
 ) -> Callable[[], tuple[tuple[_SpcCompiledSpace, _SpcRegistrySnapshot], ...]]:
-    """建構可快取並隨同行程 SpaceRegistry 或 dynamic_db_path 變更自動重編之 readonly 空間包取得器。"""
+    """建構惰性快取並隨同行程 SpaceRegistry 或 dynamic_db_path 變更自動重編之 readonly 空間包取得器。"""
     static_tuple = tuple(static_specs)
-    initial_token = _compute_ro_refresh_token(dynamic_db_path) if dynamic_db_path is not None else None
-    initial_bundles = _build_stateless_ro_bundles(
-        vfs,
-        static_tuple,
-        dynamic_db_path,
-        authorized_readonly_schemes=authorized_readonly_schemes,
-    )
     if dynamic_db_path is None:
+        initial_bundles = _build_stateless_ro_bundles(
+            vfs,
+            static_tuple,
+            None,
+            authorized_readonly_schemes=authorized_readonly_schemes,
+        )
         return lambda: initial_bundles
 
     state_lock = threading.Lock()
-    cached_token: list[tuple[str, object]] = [
-        initial_token if initial_token is not None else ("disk", ((-1, -1, -1), (-1, -1, -1)))
-    ]
-    cached_bundles: list[tuple[tuple[_SpcCompiledSpace, _SpcRegistrySnapshot], ...]] = [initial_bundles]
+    cached_token: list[Optional[tuple[str, object]]] = [None]
+    cached_bundles: list[tuple[tuple[_SpcCompiledSpace, _SpcRegistrySnapshot], ...]] = [()]
     db_hp = dynamic_db_path
 
     def _get() -> tuple[tuple[_SpcCompiledSpace, _SpcRegistrySnapshot], ...]:
         cur_token = _compute_ro_refresh_token(db_hp)
         with state_lock:
-            if cur_token == cached_token[0]:
+            if cached_token[0] is not None and cur_token == cached_token[0]:
                 return cached_bundles[0]
             rebuilt = _build_stateless_ro_bundles(
                 vfs,

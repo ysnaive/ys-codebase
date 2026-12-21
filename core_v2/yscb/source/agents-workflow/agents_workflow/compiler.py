@@ -242,6 +242,8 @@ def _run_stage_batch(
     doc_meta: dict[str, _DocCompileInput] = {d.doc_id: d for d in docs}
     diags: list[MacroDiagnostic] = []
     dirty_ids: list[str] = [d.doc_id for d in docs]
+    literal_stash: dict[str, str] = {}
+    literal_seq = 0
 
     for pass_idx in range(_MAX_STAGE_PASSES):
         candidates = [did for did in dirty_ids if "@{" in cur_texts[did]]
@@ -303,12 +305,19 @@ def _run_stage_batch(
             )
             for rd in res.diagnostics:
                 diags.append(rd)
+            is_opaque_span = spec.kind == "span" and not spec.parse_inner
             for did, inv, item in entries:
                 if item.call_id in res.per_target_values:
                     rep_str = _merge_target_values(item.active_targets, res.per_target_values[item.call_id], item.enclosing_region)
                     resolved_by_doc.setdefault(did, []).append((inv, rep_str))
                 elif item.call_id in res.values:
-                    resolved_by_doc.setdefault(did, []).append((inv, res.values[item.call_id]))
+                    rep_val = res.values[item.call_id]
+                    if is_opaque_span and "@{" in rep_val:
+                        sentinel = f"\x00AW_LITERAL_{literal_seq}\x00"
+                        literal_seq += 1
+                        literal_stash[sentinel] = rep_val
+                        rep_val = sentinel
+                    resolved_by_doc.setdefault(did, []).append((inv, rep_val))
 
         next_dirty: list[str] = []
         for did, pairs in resolved_by_doc.items():
@@ -340,6 +349,13 @@ def _run_stage_batch(
                     )
                 )
 
+    if literal_stash:
+        for did, txt in list(cur_texts.items()):
+            if "\x00AW_LITERAL_" in txt:
+                for sent, orig_body in literal_stash.items():
+                    if sent in txt:
+                        txt = txt.replace(sent, orig_body)
+                cur_texts[did] = txt
     return (cur_texts, diags)
 
 
@@ -363,12 +379,30 @@ def _decode_uri(raw: JsonValue) -> SemanticUri:
 
 def _merge_donor_overlay(state: _LoadedPackagingState, overlay: DonorCompileOverlay) -> _LoadedPackagingState:
     raw = overlay.raw_contributes
+    src_root = SemanticUri.parse(overlay.source_root_uri)
+    d_mod = overlay.module_id
+
+    def _remap_uri(raw_val: JsonValue) -> SemanticUri:
+        u = _decode_uri(raw_val)
+        if u.scheme == "module":
+            if u.rel_path == d_mod:
+                return src_root
+            if u.rel_path.startswith(f"{d_mod}/"):
+                return src_root.join(u.rel_path[len(d_mod) + 1 :])
+            if u.rel_path.startswith("@/"):
+                return src_root.join(u.rel_path[2:])
+        return u
+
     skills = dict(state.skills)
     standards = dict(state.standards)
     templates = dict(state.templates)
     tokens = dict(state.tokens)
-    inserts = list(state.inserts)
-    owners = list(state.insert_owners)
+    inserts: list[InsertSpec] = []
+    owners: list[str] = []
+    for ins_item, ins_owner in zip(state.inserts, state.insert_owners):
+        if ins_owner != d_mod:
+            inserts.append(ins_item)
+            owners.append(ins_owner)
     macros = dict(state.macros)
     targets = dict(state.targets)
 
@@ -378,7 +412,7 @@ def _merge_donor_overlay(state: _LoadedPackagingState, overlay: DonorCompileOver
             if not isinstance(sval, Mapping):
                 continue
             prev = skills.get(str(sid))
-            src = _decode_uri(sval["source"]) if sval.get("source") is not None else (prev.source if prev else None)
+            src = _remap_uri(sval["source"]) if sval.get("source") is not None else (prev.source if prev else None)
             aff = bool(sval["apply_affix"]) if "apply_affix" in sval else (prev.apply_affix if prev else True)
             refs = dict(prev.references) if prev else {}
             scripts = dict(prev.scripts) if prev else {}
@@ -387,7 +421,7 @@ def _merge_donor_overlay(state: _LoadedPackagingState, overlay: DonorCompileOver
                 rmap = sval.get(key_name)
                 if isinstance(rmap, Mapping):
                     for rk, rv in rmap.items():
-                        bucket[str(rk)] = _decode_uri(rv)
+                        bucket[str(rk)] = _remap_uri(rv)
             skills[str(sid)] = SkillSpec(source=src, apply_affix=aff, references=refs, scripts=scripts, assets=assets)
 
     for key_name, target_dict in (("standards", standards), ("templates", templates)):
@@ -395,7 +429,7 @@ def _merge_donor_overlay(state: _LoadedPackagingState, overlay: DonorCompileOver
         if isinstance(rmap, Mapping):
             for ak, av in rmap.items():
                 if isinstance(av, Mapping) and av.get("source") is not None:
-                    target_dict[str(ak)] = AssetSpec(source=_decode_uri(av["source"]), description=str(av.get("description", "")))
+                    target_dict[str(ak)] = AssetSpec(source=_remap_uri(av["source"]), description=str(av.get("description", "")))
 
     raw_tokens = raw.get("tokens")
     if isinstance(raw_tokens, Mapping):
@@ -416,7 +450,7 @@ def _merge_donor_overlay(state: _LoadedPackagingState, overlay: DonorCompileOver
                 InsertSpec(
                     token=str(iv.get("token", "")),
                     mode=mode_lit,
-                    uri=_decode_uri(iv["uri"]) if iv.get("uri") is not None else None,
+                    uri=_remap_uri(iv["uri"]) if iv.get("uri") is not None else None,
                     const=str(iv["const"]) if iv.get("const") is not None else None,
                 )
             )
@@ -659,6 +693,11 @@ def compile_workspace_bundle(
         dialect_keys=dialect_keys,
         managed_skill_dir_rels=tuple(sorted(set(managed_skill_dir_rels))),
         initial_diags=diags,
+        donor_uri_remap=(
+            (donor_overlay.module_id, SemanticUri.parse(donor_overlay.source_root_uri))
+            if donor_overlay is not None
+            else None
+        ),
     )
 
 
@@ -679,6 +718,7 @@ def _compile_all_tiers(
     dialect_keys: Mapping[str, frozenset[str]],
     managed_skill_dir_rels: tuple[str, ...],
     initial_diags: list[MacroDiagnostic],
+    donor_uri_remap: Optional[tuple[str, SemanticUri]] = None,
 ) -> CompiledWorkspaceBundle:
     diags = list(initial_diags)
     artifacts: list[CompiledFileArtifact] = []
@@ -696,6 +736,7 @@ def _compile_all_tiers(
         eff_skill_names=eff_names,
         locale_def_keys=def_keys,
         locale_dialect_keys=dialect_keys,
+        donor_uri_remap=donor_uri_remap,
     )
 
     skill_s1_docs: list[_DocCompileInput] = []
@@ -740,6 +781,7 @@ def _compile_all_tiers(
             installed_cache=s1_mctx.installed_cache,
             config_cache=s1_mctx.config_cache,
             phys_cache=s1_mctx.phys_cache,
+            donor_uri_remap=donor_uri_remap,
         )
         s2_inputs = [
             _DocCompileInput(d.doc_id, skill_after_s1[d.doc_id], d.source_uri, d.output_uri, d.active_targets)

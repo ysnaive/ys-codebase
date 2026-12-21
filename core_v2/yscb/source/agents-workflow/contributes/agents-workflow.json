@@ -2,16 +2,93 @@
   "standards": {
     "AgentsStandards": {
       "source": "module://agents-workflow/assets/standards/AgentsStandards.md",
-      "description": "Core Agent engineering standards and skill routing matrix"
+      "description": "Core Agent engineering standards and conditional skill routing matrix"
+    },
+    "SubagentStandards": {
+      "source": "module://agents-workflow/assets/standards/SubagentStandards.md",
+      "description": "General subagent delegation and verification standards"
+    },
+    "BlindSubagentStandards": {
+      "source": "module://agents-workflow/assets/standards/BlindSubagentStandards.md",
+      "description": "Zero-bias blind subagent auditing and adversarial review standards"
+    },
+    "SkillDesignStandards": {
+      "source": "module://agents-workflow/assets/standards/SkillDesignStandards.md",
+      "description": "Agent Skill progressive disclosure and trigger boundary design standards"
+    },
+    "YscbSkillDesignToolStandards": {
+      "source": "module://agents-workflow/assets/standards/YscbSkillDesignToolStandards.md",
+      "description": "YSCB 2.0 2-stage macro compiler and extension authoring reference"
     }
   },
-  "tokens": {
-    "PROJECT_ROLE_AND_BOUNDARIES": {
-      "description": "Project role and scope boundaries anchor"
+  "templates": {
+    "changelog": {
+      "source": "module://agents-workflow/assets/templates/changelog.tmpl.md",
+      "description": "Axiom-0 plan changelog ledger template"
     },
-    "AGENTS_SKILL_ROUTING": {
-      "description": "Conditional skill routing table rows anchor"
+    "discuss": {
+      "source": "module://agents-workflow/assets/templates/discuss.tmpl.md",
+      "description": "Discussion and decision records template"
+    },
+    "RXX_research_report": {
+      "source": "module://agents-workflow/assets/templates/RXX_research_report.tmpl.md",
+      "description": "5-section domain-agnostic research report template"
+    },
+    "handoff": {
+      "source": "module://agents-workflow/assets/templates/handoff.tmpl.md",
+      "description": "Burn-after-reading handoff snapshot template"
+    },
+    "revision_log": {
+      "source": "module://agents-workflow/assets/templates/revision_log.tmpl.md",
+      "description": "Single-step fast revision log template"
+    },
+    "roadmap": {
+      "source": "module://agents-workflow/assets/templates/roadmap.tmpl.md",
+      "description": "Long-term roadmap proposal template"
+    },
+    "todo": {
+      "source": "module://agents-workflow/assets/templates/todo.tmpl.md",
+      "description": "Monotonic TODO-XX backlog template"
     }
+  },
+  "skills": {
+    "workflow-sop": { "source": "module://agents-workflow/assets/skills/workflow-sop" },
+    "new-plan": { "source": "module://agents-workflow/assets/skills/new-plan" },
+    "auto": { "source": "module://agents-workflow/assets/skills/auto" },
+    "discuss": { "source": "module://agents-workflow/assets/skills/discuss" },
+    "research": { "source": "module://agents-workflow/assets/skills/research" },
+    "pause": { "source": "module://agents-workflow/assets/skills/pause" },
+    "continue": { "source": "module://agents-workflow/assets/skills/continue" },
+    "roadmap": { "source": "module://agents-workflow/assets/skills/roadmap" },
+    "todo": { "source": "module://agents-workflow/assets/skills/todo" },
+    "queue": { "source": "module://agents-workflow/assets/skills/queue" },
+    "blind-subagent": { "source": "module://agents-workflow/assets/skills/blind-subagent" },
+    "documentation": { "source": "module://agents-workflow/assets/skills/documentation" },
+    "context-init": { "source": "module://agents-workflow/assets/skills/context-init" },
+    "yscb-cli-guide": { "source": "module://agents-workflow/assets/skills/yscb-cli-guide" },
+    "how-to-yscb": { "source": "module://agents-workflow/assets/skills/how-to-yscb" },
+    "how-to-config-yscb": { "source": "module://agents-workflow/assets/skills/how-to-config-yscb" },
+    "skill-creator": { "source": "module://agents-workflow/assets/skills/skill-creator" },
+    "skill-optimizer": { "source": "module://agents-workflow/assets/skills/skill-optimizer" }
+  },
+  "tokens": {
+    "PROJECT_ROLE_AND_BOUNDARIES": { "description": "Project role and workspace scope boundaries" },
+    "AGENTS_SKILL_ROUTING": { "description": "Conditional skill routing table rows" },
+    "AGENTS_STANDARDS": { "description": "Additional project-level engineering standards" },
+    "WORKFLOW_CONTEXTINIT": { "description": "Project-specific context-init steps" },
+    "AGENTS_CLI_GUIDE": { "description": "Extra CLI guidelines for installed modules" },
+    "HOW_TO_YSCB_MODULES": { "description": "Installed module quick-reference cards" },
+    "HOW_TO_CONFIG_MODULES": { "description": "Installed module config diagnostic checks" },
+    "WORKFLOW_PLAN_TYPES": { "description": "Domain workflow composites and stage links" },
+    "WORKFLOW_DISCUSS_GUIDES": { "description": "Domain probes for aw.discuss" },
+    "WORKFLOW_REVISION_GUIDES": { "description": "Domain guardrails for aw.revision" },
+    "NEW_PLAN_PREFLIGHT_CHECKS": { "description": "Domain pre-flight checks before plan new" },
+    "NEW_PLAN_ROUTING_RULES": { "description": "Domain workflow selection rules" },
+    "AUTO_DOMAIN_RULES": { "description": "Domain continuous execution rules" },
+    "RESEARCH_TYPES": { "description": "Secondary research workflow routing rows" },
+    "DOCUMENTATION_DOMAIN_GUIDES": { "description": "Domain documentation guidelines" },
+    "SKILL_CREATOR_STANDARDS": { "description": "Extra standards for skill-creator" },
+    "SKILL_OPTIMIZER_STANDARDS": { "description": "Extra standards for skill-optimizer" }
   },
   "macros": {
     "ignore": {
@@ -115,19 +192,19 @@
   "actions": {
     "aw.discuss": {
       "title": "需求釐清與決策對齊",
-      "refs": { "skills": ["discuss"], "docs": [] },
+      "refs": { "skills": ["discuss"], "docs": ["skill://workflow-sop/references/discuss.md"] },
       "prepare": "agents-workflow.prepare_discuss",
       "gates": ["agents-workflow.check_discuss"]
     },
     "aw.revision": {
       "title": "變更修訂紀錄",
-      "refs": { "skills": ["workflow-sop"], "docs": [] },
+      "refs": { "skills": ["workflow-sop"], "docs": ["skill://workflow-sop/references/revision.md"] },
       "prepare": "agents-workflow.prepare_revision",
       "gates": ["agents-workflow.check_revision"]
     },
     "aw.handoff": {
       "title": "中斷現場凍結交接",
-      "refs": { "skills": ["pause", "continue"], "docs": [] },
+      "refs": { "skills": ["pause", "continue"], "docs": ["skill://workflow-sop/references/handoff.md"] },
       "prepare": "agents-workflow.prepare_handoff",
       "gates": ["agents-workflow.check_handoff"],
       "on_resume": "agents-workflow.resume_handoff"
@@ -140,40 +217,40 @@
     },
     "aw.r01_frame": {
       "title": "調研命題定界",
-      "refs": { "skills": ["research"], "docs": [] },
+      "refs": { "skills": ["research"], "docs": ["skill://research/references/research.md"] },
       "prepare": "agents-workflow.prepare_research",
       "gates": ["agents-workflow.check_r01"]
     },
-    "aw.r02_gather": {
-      "title": "調研事實蒐證",
-      "refs": { "skills": ["research"], "docs": [] },
+    "aw.r02_evidence": {
+      "title": "調研事實取證",
+      "refs": { "skills": ["research"], "docs": ["skill://research/references/research.md"] },
       "gates": ["agents-workflow.check_r02"]
     },
-    "aw.r03_compare": {
-      "title": "候選方案對比",
-      "refs": { "skills": ["research"], "docs": [] },
+    "aw.r03_analyze": {
+      "title": "候選方案剖析權衡",
+      "refs": { "skills": ["research"], "docs": ["skill://research/references/research.md"] },
       "gates": ["agents-workflow.check_r03"]
     },
-    "aw.r04_verify": {
-      "title": "可行性與風險驗證",
-      "refs": { "skills": ["research"], "docs": [] },
+    "aw.r04_challenge": {
+      "title": "反方壓力測試與風險邊界",
+      "refs": { "skills": ["research"], "docs": ["skill://research/references/research.md"] },
       "gates": ["agents-workflow.check_r04"]
     },
     "aw.r05_conclude": {
-      "title": "調研定論與出口建議",
-      "refs": { "skills": ["research"], "docs": [] },
+      "title": "調研定論與出口裁決",
+      "refs": { "skills": ["research"], "docs": ["skill://research/references/research.md"] },
       "gates": ["agents-workflow.check_r05"]
     }
   },
   "composites": {
     "aw.research": {
       "title": "通用五步深度調研流",
-      "summary": "以 R{NN}_{topic}.md 貫穿命題、蒐證、對比、驗證與定論之領域無關調研流",
+      "summary": "以 R{NN}_{topic}.md 貫穿命題、取證、剖析、拷問與定論之領域無關調研流",
       "chain": [
         "aw.r01_frame",
-        "aw.r02_gather",
-        "aw.r03_compare",
-        "aw.r04_verify",
+        "aw.r02_evidence",
+        "aw.r03_analyze",
+        "aw.r04_challenge",
         "aw.r05_conclude"
       ]
     }

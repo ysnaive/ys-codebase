@@ -93,8 +93,8 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
         steps = (
             LedgerStepSnapshot("aw.discuss@init", "aw.discuss", "init", "passed", "討論完成", ("discuss.md",)),
             LedgerStepSnapshot("aw.r01_frame@x", "aw.r01_frame", "x", "pending", "手改退回", ("R01_x.md",)),
-            LedgerStepSnapshot("aw.r02_gather@x", "aw.r02_gather", "x", "skipped", "略過"),
-            LedgerStepSnapshot("aw.r03_compare@x", "aw.r03_compare", "x", "passed", "舊通過"),
+            LedgerStepSnapshot("aw.r02_evidence@x", "aw.r02_evidence", "x", "skipped", "略過"),
+            LedgerStepSnapshot("aw.r03_analyze@x", "aw.r03_analyze", "x", "passed", "舊通過"),
         )
         norm = normalize_single_frontier(steps)
         self.assertEqual([s.state for s in norm], ["passed", "active", "skipped", "pending"])

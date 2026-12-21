@@ -65,6 +65,7 @@ class BuiltinMacroContext:
         default_factory=dict
     )
     phys_cache: dict[str, Optional[str]] = field(default_factory=dict)
+    donor_uri_remap: Optional[tuple[str, SemanticUri]] = None
 
 
 def _is_module_installed(mctx: BuiltinMacroContext, mod_id: str) -> bool:
@@ -264,6 +265,14 @@ def eval_macro_include(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> Macr
         except ValueError as exc:
             diags.append(MacroDiagnostic(call_id=it.call_id, line=it.line, message=f"Invalid include URI {raw_uri!r}: {exc}"))
             continue
+        if mctx.donor_uri_remap is not None and parsed.scheme == "module":
+            d_mod, d_root = mctx.donor_uri_remap
+            if parsed.rel_path == d_mod:
+                parsed = d_root
+            elif parsed.rel_path.startswith(f"{d_mod}/"):
+                parsed = d_root.join(parsed.rel_path[len(d_mod) + 1 :])
+            elif parsed.rel_path.startswith("@/"):
+                parsed = d_root.join(parsed.rel_path[2:])
         if not mctx.ctx.vfs.exists(parsed):
             diags.append(
                 MacroDiagnostic(

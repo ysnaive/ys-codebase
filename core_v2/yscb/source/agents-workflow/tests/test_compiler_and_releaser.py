@@ -11,7 +11,9 @@ from dev.testing import (
     TestRequirement,
     WorkspaceTestFixture,
     assert_outcome_ok,
+    e2e_test,
     requires,
+    test_timeout,
 )
 from yscb.agents_workflow.sdk import MacroParamSpec, MacroSpec
 
@@ -98,6 +100,8 @@ class TestMacroParserLogic(LogicalTestFixture):
 class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
     """End-to-end sandbox tests for 2-stage compilation, multi-host release, soft-unmerge, and gates."""
 
+    @e2e_test
+    @test_timeout(120000)
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
     def test_multi_target_release_affix_soft_unmerge_and_gitignore(self) -> None:
         cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"
