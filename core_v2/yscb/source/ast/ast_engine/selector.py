@@ -1,0 +1,294 @@
+"""Deterministic L1 symbol selector resolution over SQLite WAL snapshots."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+import json
+import re
+from typing import Final, Optional
+
+from core.surface.sdk.advanced import SnapshotReader
+
+from .models import (
+    CallableDetail,
+    ParsedSelector,
+    ResolutionStatus,
+    ResolvedSelectorItem,
+    Span,
+    SymbolNode,
+    parse_selector,
+)
+from .store import decode_detail_json
+
+SYMBOL_SELECT_COLS: Final[str] = (
+    "s.symbol_id, s.name, s.scope_json, s.fqn, s.kind, s.language, "
+    "s.start_byte, s.end_byte, s.start_line, s.start_col, s.end_line, s.end_col, "
+    "s.doc_summary, s.semantic_hash, s.detail_json, s.file_path, s.parent_id"
+)
+
+_ORD_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(r"#(\d+)$")
+
+
+def row_to_symbol_node(row: Sequence[object]) -> SymbolNode:
+    """Reconstruct an immutable SymbolNode from a standard SYMBOL_SELECT_COLS SQL row."""
+    raw_scope = str(row[2]) if row[2] else "[]"
+    scope_list = json.loads(raw_scope)
+    scope_tuple = tuple(str(x) for x in scope_list) if isinstance(scope_list, list) else ()
+    span = Span(
+        start_byte=int(str(row[6])),
+        end_byte=int(str(row[7])),
+        start_line=int(str(row[8])),
+        start_col=int(str(row[9])),
+        end_line=int(str(row[10])),
+        end_col=int(str(row[11])),
+    )
+    detail_raw = str(row[14]) if row[14] is not None else None
+    return SymbolNode(
+        id=str(row[0]),
+        name=str(row[1]),
+        scope_path=scope_tuple,
+        fqn=str(row[3]),
+        kind=str(row[4]),
+        language=str(row[5]),
+        span=span,
+        doc_summary=str(row[12]) if row[12] is not None else "",
+        semantic_hash=str(row[13]) if row[13] is not None else "",
+        detail=decode_detail_json(detail_raw),
+    )
+
+
+def _split_top_level_params(inner: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    buf: list[str] = []
+    for ch in inner:
+        if ch in "([{<":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]}>":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            seg = "".join(buf).strip()
+            if seg:
+                parts.append(seg)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _extract_param_segments(signature: str) -> list[str]:
+    lpar = signature.find("(")
+    rpar = signature.rfind(")")
+    if lpar < 0 or rpar <= lpar:
+        return []
+    segs = _split_top_level_params(signature[lpar + 1 : rpar])
+    if segs and segs[0].split(":", 1)[0].strip() in ("self", "cls", "this"):
+        segs = segs[1:]
+    return segs
+
+
+def _matches_param_types(node: SymbolNode, requested: tuple[str, ...]) -> tuple[bool, bool]:
+    """Return (arg_count_match, strict_type_match) for a callable candidate."""
+    if not isinstance(node.detail, CallableDetail):
+        return (False, False)
+    if node.detail.arg_count != len(requested):
+        return (False, False)
+    if not requested:
+        return (True, True)
+    segs = _extract_param_segments(node.detail.signature)
+    if len(segs) != len(requested):
+        return (True, False)
+    for req_t, seg in zip(requested, segs):
+        norm_req = re.sub(r"\s+", "", req_t).lower()
+        norm_seg = re.sub(r"\s+", "", seg).lower()
+        if norm_req not in norm_seg:
+            return (True, False)
+    return (True, True)
+
+
+def _file_matches_prefix(file_path: str, prefix: str) -> bool:
+    norm_fp = file_path.replace("\\", "/")
+    norm_pre = prefix.replace("\\", "/").lstrip("./")
+    if not norm_pre:
+        return True
+    if "://" in norm_pre:
+        norm_pre = norm_pre.split("://", 1)[1].lstrip("/")
+    return norm_fp == norm_pre or norm_fp.endswith("/" + norm_pre)
+
+
+def _load_symbol_group_keys(reader: SnapshotReader, symbol_ids: Sequence[str]) -> dict[str, tuple[str, int]]:
+    if not symbol_ids:
+        return {}
+    placeholders = ",".join("?" for _ in symbol_ids)
+    rows = reader.query_all(
+        f"SELECT symbol_id, group_key, is_primary FROM folded_groups WHERE symbol_id IN ({placeholders})",
+        tuple(symbol_ids),
+    )
+    out: dict[str, tuple[str, int]] = {}
+    for row in rows:
+        out[str(row[0])] = (str(row[1]), int(str(row[2])))
+    return out
+
+
+def _fetch_candidate_rows(
+    reader: SnapshotReader,
+    parsed: ParsedSelector,
+    spaces: tuple[str, ...],
+) -> list[tuple[SymbolNode, str, Optional[str]]]:
+    """Fetch SQLite symbol rows matching raw ID, exact FQN, FQN suffix, or bare name."""
+    params: list[object] = []
+    space_clause = ""
+    if spaces:
+        ph = ",".join("?" for _ in spaces)
+        space_clause = f" AND f.space_key IN ({ph})"
+        params.extend(spaces)
+    kind_clause = ""
+    if parsed.kind_filter is not None:
+        kind_clause = " AND s.kind = ?"
+        params.append(parsed.kind_filter)
+
+    qname = parsed.qualified_name
+    base_sql = (
+        f"SELECT {SYMBOL_SELECT_COLS} FROM symbols s "
+        "JOIN files f ON f.file_path = s.file_path WHERE "
+    )
+    # Tier 0: exact canonical symbol_id match
+    exact_id_rows = reader.query_all(
+        base_sql + "s.symbol_id = ?" + space_clause + kind_clause + " ORDER BY s.file_path, s.start_line, s.symbol_id",
+        (parsed.raw, *params),
+    )
+    if exact_id_rows:
+        return [(row_to_symbol_node(r), str(r[15]), str(r[16]) if r[16] is not None else None) for r in exact_id_rows]
+
+    # Tier 1: exact fqn match
+    fqn_rows = reader.query_all(
+        base_sql + "s.fqn = ?" + space_clause + kind_clause + " ORDER BY s.file_path, s.start_line, s.symbol_id",
+        (qname, *params),
+    )
+    if not fqn_rows and "::" in qname:
+        alt_dot = qname.replace("::", ".")
+        fqn_rows = reader.query_all(
+            base_sql + "s.fqn = ?" + space_clause + kind_clause + " ORDER BY s.file_path, s.start_line, s.symbol_id",
+            (alt_dot, *params),
+        )
+    if not fqn_rows and "." in qname:
+        alt_col = qname.replace(".", "::")
+        fqn_rows = reader.query_all(
+            base_sql + "s.fqn = ?" + space_clause + kind_clause + " ORDER BY s.file_path, s.start_line, s.symbol_id",
+            (alt_col, *params),
+        )
+    rows = [
+        r for r in fqn_rows
+        if parsed.file_prefix is None or _file_matches_prefix(str(r[15]), parsed.file_prefix)
+    ]
+
+    # Tier 2: suffix match (.qname or ::qname) or bare short name match
+    if not rows:
+        leaf = qname.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+        name_rows = reader.query_all(
+            base_sql + "s.name = ?" + space_clause + kind_clause + " ORDER BY s.file_path, s.start_line, s.symbol_id",
+            (leaf, *params),
+        )
+        for r in name_rows:
+            if parsed.file_prefix is not None and not _file_matches_prefix(str(r[15]), parsed.file_prefix):
+                continue
+            fqn_val = str(r[3])
+            if (
+                fqn_val == qname
+                or fqn_val.endswith("." + qname)
+                or fqn_val.endswith("::" + qname)
+                or (leaf == qname and str(r[1]) == qname)
+            ):
+                rows.append(r)
+
+    return [
+        (row_to_symbol_node(r), str(r[15]), str(r[16]) if r[16] is not None else None)
+        for r in rows
+    ]
+
+
+def _apply_ordinal_and_params(
+    cands: list[tuple[SymbolNode, str, Optional[str]]],
+    parsed: ParsedSelector,
+) -> list[tuple[SymbolNode, str, Optional[str]]]:
+    items = list(cands)
+    if parsed.ordinal is not None and items:
+        explicit = [c for c in items if c[0].id.endswith(f"#{parsed.ordinal}")]
+        if explicit:
+            items = explicit
+        elif 1 <= parsed.ordinal <= len(items):
+            items = [items[parsed.ordinal - 1]]
+        else:
+            items = []
+    if parsed.param_types is not None and items:
+        strict: list[tuple[SymbolNode, str, Optional[str]]] = []
+        loose: list[tuple[SymbolNode, str, Optional[str]]] = []
+        for c in items:
+            arg_ok, type_ok = _matches_param_types(c[0], parsed.param_types)
+            if type_ok:
+                strict.append(c)
+            elif arg_ok:
+                loose.append(c)
+        items = strict if strict else loose
+    return items
+
+
+def resolve_one_selector(
+    reader: SnapshotReader,
+    raw_selector: str,
+    *,
+    spaces: tuple[str, ...] = (),
+) -> ResolvedSelectorItem:
+    """Deterministically resolve a single selector against an L1 SQLite snapshot."""
+    try:
+        parsed = parse_selector(raw_selector)
+    except ValueError:
+        return ResolvedSelectorItem(selector=raw_selector, status=ResolutionStatus.NOT_FOUND)
+    cands = _apply_ordinal_and_params(_fetch_candidate_rows(reader, parsed, spaces), parsed)
+    if not cands:
+        return ResolvedSelectorItem(selector=parsed.raw, status=ResolutionStatus.NOT_FOUND)
+    if len(cands) == 1:
+        return ResolvedSelectorItem(
+            selector=parsed.raw,
+            status=ResolutionStatus.RESOLVED,
+            targets=(cands[0][0],),
+        )
+    # Check overload group (same file, parent, fqn)
+    containers = {(fp, pid, node.fqn) for node, fp, pid in cands}
+    if len(containers) == 1:
+        return ResolvedSelectorItem(
+            selector=parsed.raw,
+            status=ResolutionStatus.OVERLOAD_GROUP,
+            targets=tuple(c[0] for c in cands),
+        )
+    # Check folded partial/header-impl group
+    groups = _load_symbol_group_keys(reader, [c[0].id for c in cands])
+    group_keys = {groups[c[0].id][0] for c in cands if c[0].id in groups}
+    if len(group_keys) == 1 and len(groups) == len(cands):
+        ordered = sorted(cands, key=lambda c: (-groups[c[0].id][1], c[1], c[0].span.start_line))
+        return ResolvedSelectorItem(
+            selector=parsed.raw,
+            status=ResolutionStatus.RESOLVED,
+            targets=tuple(c[0] for c in ordered),
+        )
+    ordered_amb = tuple(sorted((c[0] for c in cands), key=lambda n: (n.file_path, n.span.start_line, n.id)))
+    return ResolvedSelectorItem(
+        selector=parsed.raw,
+        status=ResolutionStatus.AMBIGUOUS,
+        ambiguous_candidates=ordered_amb,
+    )
+
+
+def resolve_selectors(
+    reader: SnapshotReader,
+    selectors: Sequence[str],
+    *,
+    spaces: tuple[str, ...] = (),
+) -> tuple[ResolvedSelectorItem, ...]:
+    """Batch-resolve symbol selectors deterministically over a lock-free snapshot."""
+    return tuple(resolve_one_selector(reader, s, spaces=spaces) for s in selectors)

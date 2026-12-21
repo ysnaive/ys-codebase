@@ -1,0 +1,806 @@
+"""L1 query, recursive graph traversal, polymorphic override expansion, and lifecycle service."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import replace
+from typing import Optional
+
+from core.surface.sdk import (
+    DagNodeSpec,
+    ErrorCode,
+    TaskContext,
+    YscbError,
+    compile_dag,
+)
+from core.surface.sdk.advanced import SnapshotReader
+
+from .grammar_registry import GrammarRegistry, normalize_space_ids
+from .l0_service import L0Service
+from .models import (
+    AST_INDEX_UPDATED_EVENT,
+    AST_SYNC_REF,
+    AstConfig,
+    AstIndexUpdatedPayload,
+    CallableDetail,
+    CleanInput,
+    CleanOutput,
+    EdgeKind,
+    FileOutline,
+    OutlineInput,
+    OutlineNode,
+    OutlineOutput,
+    PartialSiblingHint,
+    QueryNodesInput,
+    QueryNodesOutput,
+    ReachedNodeLayer,
+    RelationEdge,
+    ResolutionStatus,
+    ResolveInput,
+    ResolveOutput,
+    SlicePartsInput,
+    SlicePartsOutput,
+    SlicedPartItem,
+    Span,
+    SymbolNode,
+    SyncInput,
+    TraverseDirection,
+    TraverseEdgesInput,
+    TraverseEdgesOutput,
+    TypeDetail,
+    ValueDetail,
+    VisibilityFilter,
+    parse_selector,
+)
+from .selector import SYMBOL_SELECT_COLS, resolve_selectors, row_to_symbol_node
+from .store import DB_URI, AstStore, decode_detail_json
+from .sync_engine import _read_space_dirty_counts
+
+_CONSUMER_ID: str = "ast"
+
+
+def _ensure_snapshot_ready(
+    ctx: TaskContext,
+    store: AstStore,
+    registry: GrammarRegistry,
+    cfg: AstConfig,
+    req_spaces: Sequence[str],
+    *,
+    force_sync: bool,
+) -> tuple[tuple[str, ...], bool, int]:
+    """Tri-state lock-free catch-up before opening a WAL read snapshot."""
+    target_spaces = normalize_space_ids(req_spaces, fallback=registry.spaces or cfg.default_spaces)
+    _sg, dirty_counts, _sf = _read_space_dirty_counts(ctx, registry, target_spaces)
+    pending_dirty = sum(dirty_counts.values())
+    db_on_disk = store.db_exists(ctx.vfs)
+    ast_gen = 0
+    if db_on_disk:
+        db = store.get_or_open()
+        with db.read_snapshot() as reader:
+            ast_gen = int(reader.committed_gen().value)
+
+    need_sync = (
+        not db_on_disk
+        or ast_gen == 0
+        or force_sync
+        or (1 <= pending_dirty <= cfg.auto_sync_max_dirty_files)
+    )
+    if need_sync:
+        out = ctx.call(AST_SYNC_REF, SyncInput(spaces=target_spaces, rebuild=False))
+        if not out.ok:
+            msg = out.error.message if out.error is not None else "AST catch-up sync failed"
+            code = out.error.code if out.error is not None else ErrorCode.BUSINESS_FAILURE
+            raise YscbError(code, msg)
+        return (target_spaces, False, 0)
+    if pending_dirty > cfg.auto_sync_max_dirty_files:
+        return (target_spaces, True, pending_dirty)
+    return (target_spaces, False, 0)
+
+
+def _visibility_sql(vis: Optional[VisibilityFilter]) -> tuple[str, tuple[object, ...]]:
+    if vis is None or vis == "all":
+        return ("", ())
+    if vis == "public":
+        return (" AND s.visibility = ?", ("public",))
+    if vis == "non-private":
+        return (" AND s.visibility != ?", ("private",))
+    if vis == "protected":
+        return (" AND s.visibility = ?", ("protected",))
+    if vis == "private":
+        return (" AND s.visibility = ?", ("private",))
+    return ("", ())
+
+
+def _query_nodes_from_snapshot(
+    reader: SnapshotReader,
+    req: QueryNodesInput,
+    spaces: tuple[str, ...],
+) -> tuple[int, tuple[SymbolNode, ...]]:
+    where_parts: list[str] = ["1 = 1"]
+    params: list[object] = []
+    if not req.include_markup:
+        where_parts.append("s.is_code_domain = 1")
+    if req.spaces:
+        ph = ",".join("?" for _ in spaces)
+        where_parts.append(f"f.space_key IN ({ph})")
+        params.extend(spaces)
+    if req.files:
+        norm_files = tuple(f.replace("\\", "/").lstrip("./") for f in req.files if f.strip())
+        if norm_files:
+            ph = ",".join("?" for _ in norm_files)
+            where_parts.append(f"s.file_path IN ({ph})")
+            params.extend(norm_files)
+    if req.languages:
+        ph = ",".join("?" for _ in req.languages)
+        where_parts.append(f"s.language IN ({ph})")
+        params.extend(req.languages)
+    if req.kinds:
+        ph = ",".join("?" for _ in req.kinds)
+        where_parts.append(f"s.kind IN ({ph})")
+        params.extend(req.kinds)
+    vis_clause, vis_params = _visibility_sql(req.visibility)
+    if vis_clause:
+        where_parts.append(vis_clause.removeprefix(" AND "))
+        params.extend(vis_params)
+    if req.min_lines > 0:
+        where_parts.append("s.line_count >= ?")
+        params.append(req.min_lines)
+    q_txt = req.query.strip().lower()
+    if q_txt:
+        pat = f"%{q_txt}%"
+        where_parts.append("(LOWER(s.name) LIKE ? OR LOWER(s.fqn) LIKE ?)")
+        params.extend((pat, pat))
+    if req.orphans_only:
+        where_parts.append("s.is_code_domain = 1")
+        if not req.include_exported_orphans:
+            where_parts.append("s.is_exported = 0")
+        where_parts.append(
+            "NOT EXISTS (SELECT 1 FROM edges e WHERE e.target_id = s.symbol_id "
+            "AND e.source_id != s.symbol_id AND e.is_code_edge = 1)"
+        )
+    where_sql = " AND ".join(where_parts)
+    cnt_row = reader.query_one(
+        f"SELECT COUNT(*) FROM symbols s JOIN files f ON f.file_path = s.file_path WHERE {where_sql}",
+        tuple(params),
+    )
+    total = int(str(cnt_row[0])) if cnt_row is not None else 0
+    order_sql = " ORDER BY s.file_path, s.start_line, s.start_byte, s.symbol_id"
+    fetch_params = list(params)
+    if req.limit > 0:
+        order_sql += " LIMIT ? OFFSET ?"
+        fetch_params.extend((req.limit, max(0, req.offset)))
+    elif req.offset > 0:
+        order_sql += " LIMIT -1 OFFSET ?"
+        fetch_params.append(req.offset)
+    rows = reader.query_all(
+        f"SELECT {SYMBOL_SELECT_COLS} FROM symbols s JOIN files f ON f.file_path = s.file_path WHERE {where_sql}{order_sql}",
+        tuple(fetch_params),
+    )
+    return (total, tuple(row_to_symbol_node(r) for r in rows))
+
+
+def _edge_rows_to_relations(rows: Sequence[Sequence[object]]) -> tuple[RelationEdge, ...]:
+    """Group raw SQLite edge rows (potentially multi-target overload rows) into RelationEdge tuples."""
+    grouped: dict[tuple[str, int, int, str, str, int, int], list[Sequence[object]]] = {}
+    order: list[tuple[str, int, int, str, str, int, int]] = []
+    for r in rows:
+        key = (
+            str(r[0]),  # source_id
+            int(str(r[6])),  # start_byte
+            int(str(r[7])),  # end_byte
+            str(r[2]),  # edge_kind
+            str(r[3]),  # target_expr
+            int(str(r[8])),  # start_line
+            int(str(r[10])),  # end_line
+        )
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(r)
+    out: list[RelationEdge] = []
+    for key in order:
+        items = grouped[key]
+        first = items[0]
+        targets = tuple(dict.fromkeys(str(it[1]) for it in items if it[1] is not None))
+        arg_raw = first[4]
+        arg_cnt = int(str(arg_raw)) if arg_raw is not None else None
+        out.append(
+            RelationEdge(
+                source_id=str(first[0]),
+                target_expr=str(first[3]),
+                kind=EdgeKind(str(first[2])),
+                span=Span(
+                    start_byte=int(str(first[6])),
+                    end_byte=int(str(first[7])),
+                    start_line=int(str(first[8])),
+                    start_col=int(str(first[9])),
+                    end_line=int(str(first[10])),
+                    end_col=int(str(first[11])),
+                ),
+                arg_count=arg_cnt,
+                snippet=str(first[12]) if first[12] is not None else "",
+                status=ResolutionStatus(str(first[5])),
+                resolved_target_ids=targets,
+            )
+        )
+    return tuple(out)
+
+
+def _query_unresolved_edges_for_seeds(
+    reader: SnapshotReader,
+    seed_nodes: Sequence[SymbolNode],
+    direction: TraverseDirection,
+    edge_kinds: tuple[EdgeKind, ...],
+    spaces: tuple[str, ...],
+) -> tuple[RelationEdge, ...]:
+    """Audit unresolved edges associated with seed symbols (e.g. broken calls after rename)."""
+    kind_vals = tuple(k.value for k in edge_kinds)
+    kind_ph = ",".join("?" for _ in kind_vals)
+    params: list[object] = list(kind_vals)
+    space_join = ""
+    space_where = ""
+    if spaces:
+        space_join = " JOIN files f ON f.file_path = e.source_file"
+        sp_ph = ",".join("?" for _ in spaces)
+        space_where = f" AND f.space_key IN ({sp_ph})"
+        params.extend(spaces)
+    rows = reader.query_all(
+        "SELECT e.source_id, e.target_id, e.edge_kind, e.target_expr, e.arg_count, "
+        "e.resolution_status, e.start_byte, e.end_byte, e.start_line, e.start_col, "
+        "e.end_line, e.end_col, e.snippet, e.source_file "
+        f"FROM edges e{space_join} "
+        f"WHERE e.resolution_status = 'unresolved' AND e.edge_kind IN ({kind_ph}){space_where} "
+        "ORDER BY e.source_file, e.start_line, e.edge_ord",
+        tuple(params),
+    )
+    if not rows:
+        return ()
+    seed_ids = {s.id for s in seed_nodes}
+    seed_names = {s.name for s in seed_nodes}
+    seed_fqns = {s.fqn for s in seed_nodes}
+    # Find enclosing types/files whose fields/imports reference any seed type name
+    ref_files: set[str] = set()
+    ref_field_names: set[str] = set()
+    if direction in (TraverseDirection.IN, TraverseDirection.BOTH):
+        sym_rows = reader.query_all("SELECT file_path, name, detail_json FROM symbols WHERE detail_json IS NOT NULL")
+        for sr in sym_rows:
+            det = decode_detail_json(str(sr[2]) if sr[2] is not None else None)
+            if isinstance(det, ValueDetail) and det.type_expr:
+                if any(sn in det.type_expr for sn in seed_names):
+                    ref_files.add(str(sr[0]))
+                    ref_field_names.add(str(sr[1]))
+        imp_rows = reader.query_all("SELECT source_file, target_expr, target_file FROM import_bindings")
+        seed_files = {s.file_path for s in seed_nodes}
+        for ir in imp_rows:
+            tgt_f = str(ir[2]) if ir[2] is not None else ""
+            tgt_e = str(ir[1]) if ir[1] is not None else ""
+            if tgt_f in seed_files or any(sn in tgt_e for sn in seed_names):
+                ref_files.add(str(ir[0]))
+
+    matched: list[Sequence[object]] = []
+    for r in rows:
+        src_id = str(r[0])
+        tgt_expr = str(r[3])
+        src_file = str(r[13])
+        hit_out = direction in (TraverseDirection.OUT, TraverseDirection.BOTH) and src_id in seed_ids
+        hit_in = False
+        if direction in (TraverseDirection.IN, TraverseDirection.BOTH):
+            leaf = tgt_expr.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+            if (
+                tgt_expr in seed_names
+                or tgt_expr in seed_fqns
+                or leaf in seed_names
+                or any(sn in tgt_expr for sn in seed_names)
+            ):
+                hit_in = True
+            elif src_file in ref_files and (
+                not ref_field_names or any(fn in tgt_expr for fn in ref_field_names)
+            ):
+                hit_in = True
+        if hit_out or hit_in:
+            matched.append(r)
+    return _edge_rows_to_relations(matched)
+
+
+def _expand_polymorphic_overrides(
+    reader: SnapshotReader,
+    candidate_nodes: Sequence[SymbolNode],
+) -> dict[str, tuple[SymbolNode, ...]]:
+    """Expand abstract or interface methods to concrete subtype overrides via Core compile_dag."""
+    method_nodes = [n for n in candidate_nodes if n.kind == "method"]
+    if not method_nodes:
+        return {}
+    m_ids = tuple(n.id for n in method_nodes)
+    ph = ",".join("?" for _ in m_ids)
+    parent_rows = reader.query_all(
+        f"SELECT symbol_id, parent_id FROM symbols WHERE symbol_id IN ({ph}) AND parent_id IS NOT NULL",
+        m_ids,
+    )
+    parent_by_method: dict[str, str] = {str(r[0]): str(r[1]) for r in parent_rows}
+    if not parent_by_method:
+        return {}
+    p_ids = tuple(set(parent_by_method.values()))
+    p_ph = ",".join("?" for _ in p_ids)
+    p_meta_rows = reader.query_all(
+        f"SELECT symbol_id, kind, detail_json FROM symbols WHERE symbol_id IN ({p_ph})",
+        p_ids,
+    )
+    abstract_types: set[str] = set()
+    for r in p_meta_rows:
+        pid = str(r[0])
+        pkind = str(r[1])
+        pdet = decode_detail_json(str(r[2]) if r[2] is not None else None)
+        if pkind == "interface" or (isinstance(pdet, TypeDetail) and "abstract" in pdet.modifiers):
+            abstract_types.add(pid)
+    target_methods: list[tuple[SymbolNode, str]] = []
+    for n in method_nodes:
+        pid = parent_by_method.get(n.id)
+        if pid is None:
+            continue
+        is_abs_m = isinstance(n.detail, CallableDetail) and (
+            "abstract" in n.detail.modifiers
+            or any("abstract" in d.lower() for d in n.detail.decorators)
+        )
+        if is_abs_m or pid in abstract_types:
+            target_methods.append((n, pid))
+    if not target_methods:
+        return {}
+
+    inh_rows = reader.query_all(
+        "SELECT source_id, target_id FROM edges "
+        "WHERE edge_kind IN ('inherits', 'implements') AND target_id IS NOT NULL"
+    )
+    if not inh_rows:
+        return {}
+    bases_by_type: dict[str, list[str]] = {}
+    all_type_ids: set[str] = set()
+    for r in inh_rows:
+        sub_id, sup_id = str(r[0]), str(r[1])
+        bases_by_type.setdefault(sub_id, []).append(sup_id)
+        all_type_ids.add(sub_id)
+        all_type_ids.add(sup_id)
+    dag_specs = tuple(
+        DagNodeSpec(id=tid, after=tuple(dict.fromkeys(bases_by_type.get(tid, ()))))
+        for tid in sorted(all_type_ids)
+    )
+    dag = compile_dag(dag_specs, missing_target="ignore", on_cycle="append_remaining")
+    out: dict[str, tuple[SymbolNode, ...]] = {}
+    for method, parent_tid in target_methods:
+        if parent_tid not in all_type_ids:
+            continue
+        desc = tuple(sorted(dag.descendants(parent_tid)))
+        if not desc:
+            continue
+        d_ph = ",".join("?" for _ in desc)
+        impl_rows = reader.query_all(
+            f"SELECT {SYMBOL_SELECT_COLS} FROM symbols s "
+            f"WHERE s.parent_id IN ({d_ph}) AND s.name = ? AND s.kind = 'method' "
+            "ORDER BY s.file_path, s.start_line, s.symbol_id",
+            (*desc, method.name),
+        )
+        impls: list[SymbolNode] = []
+        for ir in impl_rows:
+            cand = row_to_symbol_node(ir)
+            if isinstance(cand.detail, CallableDetail) and (
+                "abstract" in cand.detail.modifiers
+                or any("abstract" in d.lower() for d in cand.detail.decorators)
+            ):
+                continue
+            impls.append(cand)
+        if impls:
+            out[method.id] = tuple(impls)
+    return out
+
+
+def _traverse_edges_from_snapshot(
+    reader: SnapshotReader,
+    req: TraverseEdgesInput,
+    cfg: AstConfig,
+    spaces: tuple[str, ...],
+    *,
+    is_stale: bool,
+    pending_dirty: int,
+) -> TraverseEdgesOutput:
+    ast_gen = int(reader.committed_gen().value)
+    resolved_items = resolve_selectors(reader, req.seeds, spaces=spaces if req.spaces else ())
+    ambiguous: list[SymbolNode] = []
+    seed_nodes: list[SymbolNode] = []
+    seen_seed_ids: set[str] = set()
+    any_overload = False
+    for item in resolved_items:
+        if item.status == ResolutionStatus.AMBIGUOUS:
+            for cand in item.ambiguous_candidates:
+                if cand.id not in seen_seed_ids:
+                    ambiguous.append(cand)
+                    seen_seed_ids.add(cand.id)
+        elif item.status in (ResolutionStatus.RESOLVED, ResolutionStatus.OVERLOAD_GROUP):
+            if item.status == ResolutionStatus.OVERLOAD_GROUP:
+                any_overload = True
+            for tgt in item.targets:
+                if tgt.id not in seen_seed_ids:
+                    seed_nodes.append(tgt)
+                    seen_seed_ids.add(tgt.id)
+    if ambiguous:
+        return TraverseEdgesOutput(
+            ast_generation=ast_gen,
+            is_stale=is_stale,
+            pending_dirty_files=pending_dirty,
+            resolution_status=ResolutionStatus.AMBIGUOUS,
+            seed_nodes=(),
+            ambiguous_candidates=tuple(ambiguous),
+        )
+    if not seed_nodes:
+        return TraverseEdgesOutput(
+            ast_generation=ast_gen,
+            is_stale=is_stale,
+            pending_dirty_files=pending_dirty,
+            resolution_status=ResolutionStatus.NOT_FOUND,
+            seed_nodes=(),
+        )
+
+    eff_kinds = req.edge_kinds or (EdgeKind.CALLS, EdgeKind.INHERITS, EdgeKind.IMPLEMENTS)
+    res_status = ResolutionStatus.OVERLOAD_GROUP if any_overload else ResolutionStatus.RESOLVED
+    if req.status_filter == ResolutionStatus.UNRESOLVED:
+        unres_edges = _query_unresolved_edges_for_seeds(
+            reader, seed_nodes, req.direction, eff_kinds, spaces if req.spaces else ()
+        )
+        return TraverseEdgesOutput(
+            ast_generation=ast_gen,
+            is_stale=is_stale,
+            pending_dirty_files=pending_dirty,
+            resolution_status=res_status,
+            seed_nodes=tuple(seed_nodes),
+            edges=unres_edges,
+        )
+
+    eff_depth = max(1, min(req.depth, cfg.max_traverse_depth))
+    eff_limit = max(1, min(req.limit, cfg.max_traverse_nodes))
+    kind_vals = tuple(k.value for k in eff_kinds)
+    kind_ph = ",".join("?" for _ in kind_vals)
+    code_filter = "(e.is_code_edge = 1 OR e.edge_kind = 'references')" if EdgeKind.REFERENCES in eff_kinds else "e.is_code_edge = 1"
+    status_clause = " AND e.resolution_status = ?" if req.status_filter is not None else ""
+    status_arg: tuple[object, ...] = (req.status_filter.value,) if req.status_filter is not None else ()
+
+    seed_id_list = tuple(s.id for s in seed_nodes)
+    seed_union_sql = " UNION ALL ".join("SELECT ?, 0" for _ in seed_id_list)
+    step_clauses: list[str] = []
+    step_params: list[object] = []
+    if req.direction in (TraverseDirection.IN, TraverseDirection.BOTH):
+        step_clauses.append(
+            "SELECT e.source_id, w.depth + 1 FROM walk w "
+            "JOIN edges e ON e.target_id = w.sym_id "
+            f"WHERE w.depth < ? AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause}"
+        )
+        step_params.extend((eff_depth, *kind_vals, *status_arg))
+    if req.direction in (TraverseDirection.OUT, TraverseDirection.BOTH):
+        step_clauses.append(
+            "SELECT e.target_id, w.depth + 1 FROM walk w "
+            "JOIN edges e ON e.source_id = w.sym_id "
+            f"WHERE w.depth < ? AND e.target_id IS NOT NULL AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause}"
+        )
+        step_params.extend((eff_depth, *kind_vals, *status_arg))
+
+    cte_sql = (
+        f"WITH RECURSIVE walk(sym_id, depth) AS ({seed_union_sql} UNION "
+        + " UNION ".join(step_clauses)
+        + ") SELECT sym_id, MIN(depth) AS min_depth FROM walk WHERE depth > 0 "
+        "GROUP BY sym_id ORDER BY min_depth, sym_id"
+    )
+    walk_rows = reader.query_all(cte_sql, (*seed_id_list, *step_params))
+    depth_by_id: dict[str, int] = {}
+    for wr in walk_rows:
+        sid = str(wr[0])
+        if sid not in seen_seed_ids:
+            depth_by_id[sid] = int(str(wr[1]))
+
+    # Check direct recursive self-call edges (source_id == target_id == seed_id)
+    seed_ph = ",".join("?" for _ in seed_id_list)
+    self_rows = reader.query_all(
+        "SELECT e.source_id, e.target_id, e.edge_kind, e.target_expr, e.arg_count, "
+        "e.resolution_status, e.start_byte, e.end_byte, e.start_line, e.start_col, "
+        "e.end_line, e.end_col, e.snippet "
+        f"FROM edges e WHERE e.source_id IN ({seed_ph}) AND e.target_id = e.source_id "
+        f"AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause}",
+        (*seed_id_list, *kind_vals, *status_arg),
+    )
+
+    reached_ids = list(depth_by_id.keys())
+    sym_by_id: dict[str, SymbolNode] = {s.id: s for s in seed_nodes}
+    filtered_reached: list[tuple[int, SymbolNode]] = []
+    if reached_ids:
+        r_ph = ",".join("?" for _ in reached_ids)
+        sp_params: list[object] = list(reached_ids)
+        sp_clause = ""
+        if req.spaces:
+            s_ph = ",".join("?" for _ in spaces)
+            sp_clause = f" AND f.space_key IN ({s_ph})"
+            sp_params.extend(spaces)
+        sym_rows = reader.query_all(
+            f"SELECT {SYMBOL_SELECT_COLS} FROM symbols s JOIN files f ON f.file_path = s.file_path "
+            f"WHERE s.symbol_id IN ({r_ph}){sp_clause}",
+            tuple(sp_params),
+        )
+        for sr in sym_rows:
+            node = row_to_symbol_node(sr)
+            sym_by_id[node.id] = node
+            filtered_reached.append((depth_by_id[node.id], node))
+    filtered_reached.sort(key=lambda pair: (pair[0], pair[1].file_path, pair[1].span.start_line, pair[1].id))
+    truncated = len(filtered_reached) > eff_limit
+    kept_reached = filtered_reached[:eff_limit]
+    layers_map: dict[int, list[SymbolNode]] = {}
+    for d, node in kept_reached:
+        layers_map.setdefault(d, []).append(node)
+    layers = tuple(ReachedNodeLayer(depth=d, nodes=tuple(layers_map[d])) for d in sorted(layers_map.keys()))
+
+    active_ids = tuple(dict.fromkeys((*seed_id_list, *(n.id for _, n in kept_reached))))
+    act_ph = ",".join("?" for _ in active_ids)
+    edge_rows: list[Sequence[object]] = list(self_rows)
+    if len(active_ids) > 1 or kept_reached:
+        dir_where = f"e.source_id IN ({act_ph}) AND e.target_id IN ({act_ph})"
+        e_rows = reader.query_all(
+            "SELECT e.source_id, e.target_id, e.edge_kind, e.target_expr, e.arg_count, "
+            "e.resolution_status, e.start_byte, e.end_byte, e.start_line, e.start_col, "
+            "e.end_line, e.end_col, e.snippet "
+            f"FROM edges e WHERE {dir_where} AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause} "
+            "ORDER BY e.source_file, e.start_line, e.edge_ord, e.target_ord",
+            (*active_ids, *active_ids, *kind_vals, *status_arg),
+        )
+        edge_rows.extend(e_rows)
+    relations = _edge_rows_to_relations(edge_rows)
+
+    poly_impls: dict[str, tuple[SymbolNode, ...]] = {}
+    if req.expand_overrides and EdgeKind.CALLS in eff_kinds and req.direction in (TraverseDirection.OUT, TraverseDirection.BOTH):
+        cand_by_id: dict[str, SymbolNode] = {}
+        for nd in (*seed_nodes, *(n for _, n in kept_reached)):
+            cand_by_id.setdefault(nd.id, nd)
+        poly_impls = _expand_polymorphic_overrides(reader, tuple(cand_by_id.values()))
+
+    return TraverseEdgesOutput(
+        ast_generation=ast_gen,
+        is_stale=is_stale,
+        pending_dirty_files=pending_dirty,
+        resolution_status=res_status,
+        seed_nodes=tuple(seed_nodes),
+        layers=layers,
+        edges=relations,
+        polymorphic_implementations=poly_impls,
+        truncated=truncated,
+    )
+
+
+def _tag_outline_source(nodes: tuple[OutlineNode, ...], src_file: str) -> tuple[OutlineNode, ...]:
+    return tuple(
+        replace(
+            n,
+            source_file=n.source_file or src_file,
+            children=_tag_outline_source(n.children, src_file),
+        )
+        for n in nodes
+    )
+
+
+def _find_outline_by_fqn(nodes: tuple[OutlineNode, ...], target_fqn: str) -> Optional[OutlineNode]:
+    for n in nodes:
+        if n.fqn == target_fqn:
+            return n
+        sub = _find_outline_by_fqn(n.children, target_fqn)
+        if sub is not None:
+            return sub
+    return None
+
+
+def _merge_outline_nodes(
+    nodes: tuple[OutlineNode, ...],
+    cur_file: str,
+    sibling_outlines: dict[str, FileOutline],
+) -> tuple[OutlineNode, ...]:
+    merged: list[OutlineNode] = []
+    for n in nodes:
+        kids = _merge_outline_nodes(n.children, cur_file, sibling_outlines)
+        if n.partial_siblings:
+            combined_kids: list[OutlineNode] = list(_tag_outline_source(kids, cur_file))
+            for sib in sorted(n.partial_siblings, key=lambda s: (s.file_path, s.start_line)):
+                sib_out = sibling_outlines.get(sib.file_path)
+                if sib_out is None or sib_out.error:
+                    continue
+                match = _find_outline_by_fqn(sib_out.nodes, n.fqn)
+                if match is not None:
+                    combined_kids.extend(_tag_outline_source(match.children, sib.file_path))
+            merged.append(replace(n, children=tuple(combined_kids)))
+        else:
+            merged.append(replace(n, children=kids))
+    return tuple(merged)
+
+
+class AstService:
+    """Coordinated L0/L1 AST service implementing queries, traversal, merged outline, slice, and clean."""
+
+    def __init__(self, store: AstStore, registry: GrammarRegistry, l0: L0Service) -> None:
+        self._store = store
+        self._registry = registry
+        self._l0 = l0
+
+    def resolve(self, ctx: TaskContext, req: ResolveInput, cfg: AstConfig) -> ResolveOutput:
+        target_spaces, is_stale, pending = _ensure_snapshot_ready(
+            ctx, self._store, self._registry, cfg, req.spaces, force_sync=req.sync
+        )
+        db = self._store.get_or_open()
+        with db.read_snapshot() as reader:
+            ast_gen = int(reader.committed_gen().value)
+            results = resolve_selectors(reader, req.selectors, spaces=target_spaces if req.spaces else ())
+        return ResolveOutput(
+            ast_generation=ast_gen,
+            is_stale=is_stale,
+            pending_dirty_files=pending,
+            results=results,
+        )
+
+    def query_nodes(self, ctx: TaskContext, req: QueryNodesInput, cfg: AstConfig) -> QueryNodesOutput:
+        target_spaces, is_stale, pending = _ensure_snapshot_ready(
+            ctx, self._store, self._registry, cfg, req.spaces, force_sync=req.sync
+        )
+        db = self._store.get_or_open()
+        with db.read_snapshot() as reader:
+            ast_gen = int(reader.committed_gen().value)
+            total, nodes = _query_nodes_from_snapshot(reader, req, target_spaces)
+        return QueryNodesOutput(
+            ast_generation=ast_gen,
+            is_stale=is_stale,
+            pending_dirty_files=pending,
+            total_matched=total,
+            nodes=nodes,
+        )
+
+    def traverse_edges(self, ctx: TaskContext, req: TraverseEdgesInput, cfg: AstConfig) -> TraverseEdgesOutput:
+        target_spaces, is_stale, pending = _ensure_snapshot_ready(
+            ctx, self._store, self._registry, cfg, req.spaces, force_sync=req.sync
+        )
+        db = self._store.get_or_open()
+        with db.read_snapshot() as reader:
+            return _traverse_edges_from_snapshot(
+                reader, req, cfg, target_spaces, is_stale=is_stale, pending_dirty=pending
+            )
+
+    def outline(self, ctx: TaskContext, req: OutlineInput, cfg: AstConfig) -> OutlineOutput:
+        if req.merged:
+            _ensure_snapshot_ready(ctx, self._store, self._registry, cfg, (), force_sync=False)
+
+        def _sib_provider(fp: str) -> dict[str, tuple[PartialSiblingHint, ...]]:
+            if not self._store.db_exists(ctx.vfs):
+                return {}
+            db = self._store.get_or_open()
+            with db.read_snapshot() as reader:
+                return self._store.read_partial_siblings(reader, fp)
+
+        base_out = self._l0.outline(ctx, req, cfg, partial_siblings_provider=_sib_provider)
+        if not req.merged:
+            return base_out
+
+        # Collect all sibling file paths referenced by any partial node across requested files
+        sib_paths: list[str] = []
+        seen_sib: set[str] = set()
+
+        def _collect_sibs(nodes: tuple[OutlineNode, ...]) -> None:
+            for n in nodes:
+                for sh in n.partial_siblings:
+                    if sh.file_path not in seen_sib:
+                        seen_sib.add(sh.file_path)
+                        sib_paths.append(sh.file_path)
+                _collect_sibs(n.children)
+
+        for fo in base_out.files:
+            _collect_sibs(fo.nodes)
+        if not sib_paths:
+            return OutlineOutput(files=tuple(replace(f, merged=True) for f in base_out.files))
+
+        sib_req = OutlineInput(
+            files=tuple(sib_paths),
+            visibility=req.visibility,
+            binding=req.binding,
+            kind=req.kind,
+            merged=False,
+            doc=req.doc,
+        )
+        sib_res = self._l0.outline(ctx, sib_req, cfg)
+        sib_map = {fo.file_path: fo for fo in sib_res.files}
+        merged_files = tuple(
+            replace(fo, merged=True, nodes=_merge_outline_nodes(fo.nodes, fo.file_path, sib_map))
+            for fo in base_out.files
+        )
+        return OutlineOutput(files=merged_files)
+
+    def slice_parts(self, ctx: TaskContext, req: SlicePartsInput, cfg: AstConfig) -> SlicePartsOutput:
+        bare_indices: list[int] = []
+        for idx, raw_t in enumerate(req.targets):
+            try:
+                parsed = parse_selector(raw_t)
+                if parsed.file_prefix is None:
+                    bare_indices.append(idx)
+            except ValueError:
+                pass
+        if not bare_indices:
+            return self._l0.slice_parts(ctx, req, cfg)
+
+        # Resolve bare selectors via L1 snapshot, then delegate to L0 slicer
+        bare_selectors = tuple(req.targets[i] for i in bare_indices)
+        res = self.resolve(ctx, ResolveInput(selectors=bare_selectors, sync=False), cfg)
+        res_by_idx = {idx: res.results[pos] for pos, idx in enumerate(bare_indices)}
+        items_out: list[SlicedPartItem] = []
+        for idx, raw_t in enumerate(req.targets):
+            if idx not in res_by_idx:
+                sub = self._l0.slice_parts(ctx, SlicePartsInput(targets=(raw_t,), part=req.part, raw=req.raw), cfg)
+                items_out.extend(sub.items)
+                continue
+            r_item = res_by_idx[idx]
+            if r_item.status == ResolutionStatus.NOT_FOUND:
+                items_out.append(
+                    SlicedPartItem(
+                        target=raw_t, symbol_id="", file_path="", part=req.part,
+                        span=Span(0, 0, 1, 0, 1, 0), content="", error=f"Symbol not found: {raw_t!r}",
+                    )
+                )
+                continue
+            if r_item.status == ResolutionStatus.AMBIGUOUS:
+                cands = ", ".join(c.id for c in r_item.ambiguous_candidates)
+                items_out.append(
+                    SlicedPartItem(
+                        target=raw_t, symbol_id="", file_path="", part=req.part,
+                        span=Span(0, 0, 1, 0, 1, 0), content="", error=f"Ambiguous selector {raw_t!r}: {cands}",
+                    )
+                )
+                continue
+            for tgt in r_item.targets:
+                rewritten = f"{tgt.file_path}::{tgt.fqn}"
+                parsed_orig = parse_selector(raw_t)
+                if parsed_orig.param_types is not None:
+                    rewritten += f"({', '.join(parsed_orig.param_types)})"
+                if parsed_orig.ordinal is not None:
+                    rewritten += f"#{parsed_orig.ordinal}"
+                sub = self._l0.slice_parts(ctx, SlicePartsInput(targets=(rewritten,), part=req.part, raw=req.raw), cfg)
+                items_out.extend(sub.items)
+        return SlicePartsOutput(items=tuple(items_out), raw=req.raw)
+
+    def clean(self, ctx: TaskContext, req: CleanInput, cfg: AstConfig) -> CleanOutput:
+        all_spaces = normalize_space_ids((), fallback=self._registry.spaces or cfg.default_spaces)
+        if not req.spaces:
+            self._store.close()
+            db_removed = False
+            for suffix in ("", "-wal", "-shm"):
+                uri = DB_URI + suffix
+                if ctx.vfs.exists(uri):
+                    ctx.vfs.delete(uri)
+                    if suffix == "":
+                        db_removed = True
+            for sp_id in all_spaces:
+                try:
+                    ctx.spaces.reset_cursor(sp_id, consumer=_CONSUMER_ID)
+                except YscbError:
+                    pass
+            ctx.emit(
+                AST_INDEX_UPDATED_EVENT,
+                AstIndexUpdatedPayload(action="cleaned", ast_generation=0, space_generations={}),
+            )
+            return CleanOutput(purged_spaces=all_spaces, db_removed=db_removed)
+
+        target_spaces = normalize_space_ids(req.spaces, fallback=all_spaces)
+        ast_gen = 0
+        if self._store.db_exists(ctx.vfs):
+            db = self._store.get_or_open()
+            with db.write_transaction(cancel_token=ctx.cancel_token) as tx:
+                ph = ",".join("?" for _ in target_spaces)
+                tx.execute(f"DELETE FROM files WHERE space_key IN ({ph})", target_spaces)
+                for sp_id in target_spaces:
+                    tx.set_watermark(f"space_gen:{sp_id}", "0")
+                tx.mark_generation_bumped()
+            with db.read_snapshot() as reader:
+                ast_gen = int(reader.committed_gen().value)
+        for sp_id in target_spaces:
+            try:
+                ctx.spaces.reset_cursor(sp_id, consumer=_CONSUMER_ID)
+            except YscbError:
+                pass
+        ctx.emit(
+            AST_INDEX_UPDATED_EVENT,
+            AstIndexUpdatedPayload(action="cleaned", ast_generation=ast_gen, space_generations={}),
+        )
+        return CleanOutput(purged_spaces=target_spaces, db_removed=False)

@@ -2,40 +2,57 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 import hashlib
 import json
-from typing import Optional
+from typing import Annotated, Optional
 
 from core.surface.sdk import (
+    SPACE_UPDATED_EVENT,
+    Arg,
     ConcurrencyMode,
     DispatchMode,
     Module,
     ModuleEnv,
+    Option,
     SecurityTier,
+    SpaceUpdatedEventPayload,
     TaskContext,
+    on_event,
     task,
 )
 
 from yscb.ast.sdk import (
     AST_EXTENSION_POINTS,
     AstConfig,
+    CleanInput,
+    CleanOutput,
     CustomParseInput,
+    EdgeKind,
     OutlineInput,
     OutlineOutput,
     ParseFilesInput,
     ParseFilesOutput,
-    PartialSiblingHint,
     PostParseRefineInput,
+    QueryNodesInput,
+    QueryNodesOutput,
     QueryRegionsInput,
     QueryRegionsOutput,
+    ResolveInput,
+    ResolveOutput,
     SlicePartsInput,
     SlicePartsOutput,
     StatusInput,
     StatusOutput,
     SyncInput,
     SyncOutput,
+    TraverseDirection,
+    TraverseEdgesInput,
+    TraverseEdgesOutput,
 )
 
+from .ast_engine.engine import AstService
 from .ast_engine.grammar_registry import GrammarRegistry, normalize_space_ids
 from .ast_engine.l0_service import L0Service
 from .ast_engine.parsers.custom_parsers import (
@@ -46,6 +63,71 @@ from .ast_engine.parsers.custom_parsers import (
 )
 from .ast_engine.store import AST_SCHEMA_MIGRATIONS, DB_FILENAME, AstStore
 from .ast_engine.sync_engine import collect_status_stats, sync_index
+
+
+@dataclass(frozen=True, slots=True)
+class CallersCliInput:
+    """Thin CLI input DTO for `yscb ast callers`."""
+
+    seeds: Annotated[tuple[str, ...], Arg(summary="One or more seed symbol selectors")]
+    depth: Annotated[int, Option(summary="Maximum BFS hop depth")] = 1
+    include_refs: Annotated[bool, Option(summary="Include non-code REFERENCES edges")] = False
+    spaces: Annotated[tuple[str, ...], Option(short="s", summary="Restrict reached symbols to spaces")] = ()
+    sync: Annotated[bool, Option(summary="Force full catch-up sync before traversal")] = False
+
+
+@dataclass(frozen=True, slots=True)
+class CalleesCliInput:
+    """Thin CLI input DTO for `yscb ast callees`."""
+
+    seeds: Annotated[tuple[str, ...], Arg(summary="One or more seed symbol selectors")]
+    depth: Annotated[int, Option(summary="Maximum BFS hop depth")] = 1
+    expand_overrides: Annotated[bool, Option(summary="Expand abstract/interface methods to implementations")] = True
+    spaces: Annotated[tuple[str, ...], Option(short="s", summary="Restrict reached symbols to spaces")] = ()
+    sync: Annotated[bool, Option(summary="Force full catch-up sync before traversal")] = False
+
+
+@dataclass(frozen=True, slots=True)
+class ImpactCliInput:
+    """Thin CLI input DTO for `yscb ast impact`."""
+
+    seeds: Annotated[tuple[str, ...], Arg(summary="One or more seed symbol selectors")]
+    depth: Annotated[int, Option(summary="Maximum upstream impact hop depth")] = 3
+    include_refs: Annotated[bool, Option(summary="Include non-code REFERENCES edges")] = False
+    spaces: Annotated[tuple[str, ...], Option(short="s", summary="Restrict reached symbols to spaces")] = ()
+    sync: Annotated[bool, Option(summary="Force full catch-up sync before traversal")] = False
+
+
+@dataclass(frozen=True, slots=True)
+class HierarchyCliInput:
+    """Thin CLI input DTO for `yscb ast hierarchy`."""
+
+    seeds: Annotated[tuple[str, ...], Arg(summary="One or more type or symbol selectors")]
+    direction: Annotated[TraverseDirection, Option(short="d", summary="Direction: both | in | out")] = TraverseDirection.BOTH
+    depth: Annotated[int, Option(summary="Maximum hierarchy traversal depth")] = 4
+    spaces: Annotated[tuple[str, ...], Option(short="s", summary="Restrict reached symbols to spaces")] = ()
+    sync: Annotated[bool, Option(summary="Force full catch-up sync before traversal")] = False
+
+
+@dataclass(frozen=True, slots=True)
+class RefsCliInput:
+    """Thin CLI input DTO for `yscb ast refs`."""
+
+    seeds: Annotated[tuple[str, ...], Arg(summary="One or more symbol selectors to audit before deletion")]
+    spaces: Annotated[tuple[str, ...], Option(short="s", summary="Restrict reached symbols to spaces")] = ()
+    sync: Annotated[bool, Option(summary="Force full catch-up sync before traversal")] = False
+
+
+def _fold_space_updates(batch: Sequence[SpaceUpdatedEventPayload]) -> Optional[SyncInput]:
+    """Fold bursty core.space_updated events into a single deduplicated background SyncInput."""
+    seen: list[str] = []
+    for ev in batch:
+        for sp in ev.spaces:
+            if sp and sp not in seen:
+                seen.append(sp)
+    if not seen:
+        return None
+    return SyncInput(spaces=tuple(seen), rebuild=False)
 
 
 class AstModule(Module):
@@ -61,6 +143,7 @@ class AstModule(Module):
         self._registry: Optional[GrammarRegistry] = None
         self._l0: Optional[L0Service] = None
         self._store: Optional[AstStore] = None
+        self._service: Optional[AstService] = None
 
     def on_init(self, env: ModuleEnv) -> None:
         """Initialize Contributes registry and lazy AstStore without creating index.db eagerly."""
@@ -69,8 +152,11 @@ class AstModule(Module):
         agg = env.load_contributes()
         reg = GrammarRegistry.from_aggregated(agg, fallback_spaces=cfg.default_spaces)
         self._registry = reg
-        self._l0 = L0Service(reg)
-        self._store = AstStore(lambda: env.open_database(DB_FILENAME, migrations=AST_SCHEMA_MIGRATIONS))
+        l0 = L0Service(reg)
+        store = AstStore(lambda: env.open_database(DB_FILENAME, migrations=AST_SCHEMA_MIGRATIONS))
+        self._l0 = l0
+        self._store = store
+        self._service = AstService(store, reg, l0)
 
     def on_close(self) -> None:
         """Release cached ModuleDatabase handle cleanly on teardown."""
@@ -99,6 +185,15 @@ class AstModule(Module):
         if self._store is None:
             raise RuntimeError("AstModule.on_init must run before L1 database operations.")
         return self._store
+
+    def _get_service(self, ctx: TaskContext) -> AstService:
+        if self._service is not None:
+            return self._service
+        reg = self._get_registry(ctx)
+        l0 = self._get_l0(ctx)
+        svc = AstService(self._require_store(), reg, l0)
+        self._service = svc
+        return svc
 
     @task(cli=None, name="ast.parse_html", summary="Built-in HTML batch parser_task", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=None)
     def parse_html(self, req: CustomParseInput, ctx: TaskContext) -> ParseFilesOutput:
@@ -142,18 +237,9 @@ class AstModule(Module):
         lock=None,
     )
     def outline(self, req: OutlineInput, ctx: TaskContext) -> OutlineOutput:
-        """Stateless L0 file outline with optional lock-free L1 partial sibling annotations."""
+        """Stateless L0 file outline with lock-free L1 partial siblings and optional -m cross-file merge."""
         cfg = ctx.load_config(AstConfig)
-        store = self._store
-
-        def _sib_provider(fp: str) -> dict[str, tuple[PartialSiblingHint, ...]]:
-            if store is None or not store.db_exists(ctx.vfs):
-                return {}
-            db = store.get_or_open()
-            with db.read_snapshot() as reader:
-                return store.read_partial_siblings(reader, fp)
-
-        return self._get_l0(ctx).outline(ctx, req, cfg, partial_siblings_provider=_sib_provider)
+        return self._get_service(ctx).outline(ctx, req, cfg)
 
     @task(
         cli=("slice",),
@@ -165,9 +251,9 @@ class AstModule(Module):
         lock=None,
     )
     def slice_parts(self, req: SlicePartsInput, ctx: TaskContext) -> SlicePartsOutput:
-        """Lossless read-only symbol part slicer."""
+        """Lossless read-only symbol part slicer (pure L0 with file prefix; L1 fallback for bare selectors)."""
         cfg = ctx.load_config(AstConfig)
-        return self._get_l0(ctx).slice_parts(ctx, req, cfg)
+        return self._get_service(ctx).slice_parts(ctx, req, cfg)
 
     @task(
         cli=("status",),
@@ -221,3 +307,231 @@ class AstModule(Module):
         """Foreground incremental or rebuild L1 synchronization under ast:db PREEMPT lock."""
         cfg = ctx.load_config(AstConfig)
         return sync_index(ctx, self._require_store(), self._get_registry(ctx), self._get_l0(ctx), cfg, req)
+
+    @task(
+        cli=None,
+        name="ast.resolve",
+        summary="Batch deterministic symbol selector disambiguation over L1 snapshot",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        lock=None,
+    )
+    def resolve(self, req: ResolveInput, ctx: TaskContext) -> ResolveOutput:
+        """Deterministically resolve symbol selectors with tri-state catch-up."""
+        cfg = ctx.load_config(AstConfig)
+        return self._get_service(ctx).resolve(ctx, req, cfg)
+
+    @task(
+        cli=("find",),
+        name="ast.query_nodes",
+        summary="Search symbols across spaces with orthogonal filters, --min-lines, and --orphans-only",
+        usage_pros=("全倉結構化符號檢索、零外部入邊死碼審計與巨型方法體量篩選",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        lock=None,
+    )
+    def query_nodes(self, req: QueryNodesInput, ctx: TaskContext) -> QueryNodesOutput:
+        """Lock-free orthogonal L1 symbol table query."""
+        cfg = ctx.load_config(AstConfig)
+        return self._get_service(ctx).query_nodes(ctx, req, cfg)
+
+    @task(
+        cli=("traverse",),
+        name="ast.traverse_edges",
+        summary="Traverse directed symbol graph with custom direction, edge kinds, depth, and status filter",
+        usage_pros=("通用有向圖多邊種組合遍歷，支援 --status-filter unresolved 靜態攔截懸空呼叫",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        lock=None,
+    )
+    def traverse_edges(self, req: TraverseEdgesInput, ctx: TaskContext) -> TraverseEdgesOutput:
+        """Lock-free SQLite WITH RECURSIVE multi-hop directed graph traversal."""
+        cfg = ctx.load_config(AstConfig)
+        return self._get_service(ctx).traverse_edges(ctx, req, cfg)
+
+    @task(
+        cli=("callers",),
+        name="ast.callers",
+        summary="Find upstream callers of one or more symbols (preserves recursive self-calls)",
+        usage_pros=("反向查上游程式碼呼叫者，預設僅含 CALLS 並保留遞迴自呼叫邊",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        lock=None,
+    )
+    def callers(self, req: CallersCliInput, ctx: TaskContext) -> TraverseEdgesOutput:
+        """Convenience CLI facade delegating to traverse_edges(direction=IN, CALLS)."""
+        cfg = ctx.load_config(AstConfig)
+        kinds = (EdgeKind.CALLS, EdgeKind.REFERENCES) if req.include_refs else (EdgeKind.CALLS,)
+        return self._get_service(ctx).traverse_edges(
+            ctx,
+            TraverseEdgesInput(
+                seeds=req.seeds,
+                direction=TraverseDirection.IN,
+                edge_kinds=kinds,
+                depth=req.depth,
+                spaces=req.spaces,
+                expand_overrides=False,
+                sync=req.sync,
+            ),
+            cfg,
+        )
+
+    @task(
+        cli=("callees",),
+        name="ast.callees",
+        summary="Find downstream callees of one or more symbols (expands abstract/interface implementations)",
+        usage_pros=("正向查下游被呼叫目標，預設自動展開抽象／介面具象覆寫實作",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        lock=None,
+    )
+    def callees(self, req: CalleesCliInput, ctx: TaskContext) -> TraverseEdgesOutput:
+        """Convenience CLI facade delegating to traverse_edges(direction=OUT, CALLS)."""
+        cfg = ctx.load_config(AstConfig)
+        return self._get_service(ctx).traverse_edges(
+            ctx,
+            TraverseEdgesInput(
+                seeds=req.seeds,
+                direction=TraverseDirection.OUT,
+                edge_kinds=(EdgeKind.CALLS,),
+                depth=req.depth,
+                spaces=req.spaces,
+                expand_overrides=req.expand_overrides,
+                sync=req.sync,
+            ),
+            cfg,
+        )
+
+    @task(
+        cli=("impact",),
+        name="ast.impact",
+        summary="Compute multi-hop upstream blast radius (CALLS, INHERITS, IMPLEMENTS)",
+        usage_pros=("多跳 BFS 上游修改爆炸半徑評估，預設 depth=3",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        lock=None,
+    )
+    def impact(self, req: ImpactCliInput, ctx: TaskContext) -> TraverseEdgesOutput:
+        """Convenience CLI facade delegating to traverse_edges(direction=IN, depth=3)."""
+        cfg = ctx.load_config(AstConfig)
+        kinds = (
+            (EdgeKind.CALLS, EdgeKind.INHERITS, EdgeKind.IMPLEMENTS, EdgeKind.REFERENCES)
+            if req.include_refs
+            else (EdgeKind.CALLS, EdgeKind.INHERITS, EdgeKind.IMPLEMENTS)
+        )
+        return self._get_service(ctx).traverse_edges(
+            ctx,
+            TraverseEdgesInput(
+                seeds=req.seeds,
+                direction=TraverseDirection.IN,
+                edge_kinds=kinds,
+                depth=req.depth,
+                spaces=req.spaces,
+                expand_overrides=False,
+                sync=req.sync,
+            ),
+            cfg,
+        )
+
+    @task(
+        cli=("hierarchy",),
+        name="ast.hierarchy",
+        summary="Inspect type inheritance, interface implementations, and partial/header-impl folding",
+        usage_pros=("展開繼承鏈、介面實作與跨檔 partial / header-impl 同體關係",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        lock=None,
+    )
+    def hierarchy(self, req: HierarchyCliInput, ctx: TaskContext) -> TraverseEdgesOutput:
+        """Convenience CLI facade delegating to traverse_edges(INHERITS/IMPLEMENTS/MERGES_WITH/DECLARES)."""
+        cfg = ctx.load_config(AstConfig)
+        return self._get_service(ctx).traverse_edges(
+            ctx,
+            TraverseEdgesInput(
+                seeds=req.seeds,
+                direction=req.direction,
+                edge_kinds=(EdgeKind.INHERITS, EdgeKind.IMPLEMENTS, EdgeKind.MERGES_WITH, EdgeKind.DECLARES),
+                depth=req.depth,
+                spaces=req.spaces,
+                expand_overrides=False,
+                sync=req.sync,
+            ),
+            cfg,
+        )
+
+    @task(
+        cli=("refs",),
+        name="ast.refs",
+        summary="Audit all incoming code and documentation references across spaces before deletion",
+        usage_pros=("刪碼前全空間防線：一次展開 CALLS/INHERITS/IMPLEMENTS/IMPORTS/REFERENCES 全引用邊",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        lock=None,
+    )
+    def refs(self, req: RefsCliInput, ctx: TaskContext) -> TraverseEdgesOutput:
+        """Convenience CLI facade delegating to traverse_edges(direction=IN, all reference kinds)."""
+        cfg = ctx.load_config(AstConfig)
+        return self._get_service(ctx).traverse_edges(
+            ctx,
+            TraverseEdgesInput(
+                seeds=req.seeds,
+                direction=TraverseDirection.IN,
+                edge_kinds=(
+                    EdgeKind.CALLS,
+                    EdgeKind.INHERITS,
+                    EdgeKind.IMPLEMENTS,
+                    EdgeKind.IMPORTS,
+                    EdgeKind.REFERENCES,
+                ),
+                depth=1,
+                spaces=req.spaces,
+                expand_overrides=False,
+                sync=req.sync,
+            ),
+            cfg,
+        )
+
+    @on_event(SPACE_UPDATED_EVENT, mapper=_fold_space_updates, background_only=True)
+    @task(
+        cli=None,
+        name="ast.bg_sync",
+        summary="Daemon background incremental sync triggered by folded core.space_updated events",
+        dispatch_mode=DispatchMode.DAEMON_ONLY,
+        security=SecurityTier.SAFE,
+        lock="ast:db",
+        concurrency=ConcurrencyMode.PREEMPT,
+    )
+    def _bg_sync(self, req: SyncInput, ctx: TaskContext) -> SyncOutput:
+        """Background daemon-only incremental sync preemptible by foreground ast.sync."""
+        cfg = ctx.load_config(AstConfig)
+        reg = self._get_registry(ctx)
+        tracked = set(normalize_space_ids((), fallback=reg.spaces or cfg.default_spaces))
+        relevant = tuple(sp for sp in normalize_space_ids(req.spaces, fallback=()) if sp in tracked)
+        if req.spaces and not relevant:
+            return SyncOutput(
+                ast_generation=0,
+                relink_mode="noop",
+                parsed_files=0,
+                deleted_files=0,
+                rewritten_edge_files=0,
+                total_symbols=0,
+                total_edges=0,
+                elapsed_ms=0.0,
+            )
+        eff_req = SyncInput(spaces=relevant, rebuild=False)
+        return sync_index(ctx, self._require_store(), reg, self._get_l0(ctx), cfg, eff_req)
+
+    @task(
+        cli=("clean",),
+        name="ast.clean",
+        summary="Safely purge storage.local://ast/index.db and reset AST space cursors (COLD_ONLY)",
+        usage_pros=("冷啟動安全清除索引資料庫與空間游標，釋放句柄防 Windows 檔鎖",),
+        dispatch_mode=DispatchMode.COLD_ONLY,
+        security=SecurityTier.GATED,
+        lock="ast:db",
+        concurrency=ConcurrencyMode.PREEMPT,
+    )
+    def clean(self, req: CleanInput, ctx: TaskContext) -> CleanOutput:
+        """Cold-only gated purge of AST index database or selected spaces."""
+        cfg = ctx.load_config(AstConfig)
+        return self._get_service(ctx).clean(ctx, req, cfg)
