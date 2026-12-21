@@ -12,7 +12,7 @@
 
 ## 1. 變更概述 (Executive Summary)
 
-- **核心功能落地**：完整落地 `Core 2.0` 生態系首個 Tier 1 業務模組 `ast 2.0`（`sub_01`～`sub_06` 全數結案），涵蓋 `Dev 2.0` Tier 1 測試沙盒基建、`yscb.ast.sdk` 10 支正交 `TaskRef` 與雙扁平 Contributes 擴充點、零語言特例雙層 Tree-sitter 與 `.regions.scm` 引擎、10 大內建語言自我注入、無損 8-slot `skeleton` 切片、SQLite WAL 五表確定性符號圖譜與兩段式等價重連、三態無鎖重入追平、12 支 CLI 門面、母倉專案層 `project/module_source` Dogfooding 設定與 2 項經授權之 Core 2.0 跨平台缺陷修復。
+- **核心功能落地**：完整落地 `Core 2.0` 生態系首個 Tier 1 業務模組 `ast 2.0`（`sub_01`～`sub_06`）並接續完成全基座三波冷眼審計與加固（`sub_07` Core 2.0 結構純化/上帝檔拆分/FTS5/Config/聯集空間/Watcher/`spawn_probe`/`WorkerMemoryHealthMonitor`、`sub_08` AST 2.0 6 項 P0 與多語言 v1 平權及 76.6× 查詢快取、`sub_09` Dev 2.0 `core` 豁免/`contributes` 驗證/Daemon 安全規則/`check_validators`/Tier 1 沙盒修復與 `bootstrap_cabin.py` 純 Day-0 瘦身），全部 9 支子計畫與 8 大里程碑 100% 結案。
 
 ---
 
@@ -30,8 +30,8 @@
 
 ## 3. 測試與品質驗證結果 (Verification & Quality Audit)
 
-- **自動化測試通過率**：Windows 原生 NTFS `dev test ast --all-scopes` **25/25**、`dev test dev --all-scopes` **56/56**；`core` Gate 0 (8/8) + `foundation_fs` (12/12) + `surface_sdk` (16/16) + `vfs_storage_space` (20/20) 與 `verify_repo_meta.py` 全綠（`0 ResourceWarning`）。
-- **實機 UX / 人工驗證**：Windows 原生 NTFS 實機完成 `dev build` $\to$ `install @build` $\to$ `dev test` 與 CLI 抽驗，並完成 10 組常駐 Daemon 熱派發 + 母倉 87 檔實機 Dogfooding 驗證（`sub_06` `UX-01`～`UX-03` 全數 `[測試通過]`）。
+- **自動化測試通過率**：Windows 原生 NTFS 總驗收 100% 全綠（`dev check --all --strict` 3/3 0 FAIL / 0 WARN、`dev build core/dev/ast` 3/3 無 `--no-check`、`dev test core` **78/78**、`dev test dev --all-scopes` **64/64**、`dev test ast --all-scopes` **30/30**、`verify_repo_meta.py` PASS，`0 ResourceWarning`）。
+- **實機 UX / 人工驗證**：Windows 原生 NTFS 實機完成 `dev build` $\to$ `install @build --force` $\to$ 全套 `dev test` 與 CLI 抽驗（`sub_06` `UX-01`～`UX-03` 與 `sub_09` `UX-01` 全數 `[測試通過]`）。
 
 ---
 
@@ -48,19 +48,19 @@
 
 ### 4.2 品質與清理檢核
 - [x] **代碼清理**：無死代碼、無除錯 print/log、無敷衍之 quick-and-dirty hack。
-- [x] **測試完整覆蓋**：6 個子計畫全數通過自動化與實機驗證，無跳過或被破壞之斷言。
+- [x] **測試完整覆蓋**：9 個子計畫全數通過自動化與實機驗證，無跳過或被破壞之斷言。
 
 ---
 
 ## 5. 推薦 Commit 訊息 (Conventional Commit Format)
 
 ```text
-fix(core-v2,ast): harden Windows Tier 1 env isolation, DX guidance, L0 URI outline and close ast 2.0 umbrella
+docs(plan): close sub_09 and ast_v2_engine umbrella after 100% Windows NTFS foundation acceptance
 ```
 
 ---
 
 ## 6. 計畫結構合規檢核 (Plan Compliance Verification)
 
-- [x] **完成狀態確認**：所有子計畫 (`sub_01`～`sub_06`) 與 5 大里程碑均已落實完成，頂部標頭 `> 狀態：` 已設為 `Completed`。
+- [x] **完成狀態確認**：所有子計畫 (`sub_01`～`sub_09`) 與 8 大里程碑均已落實完成，頂部標頭 `> 狀態：` 已設為 `Completed`。
 - [x] **結構與註解檢核（最終守門）**：最後實機執行 `python yscb.py agents-workflow plan verify --dir 2026_12_20_1805_ast_v2_engine` 驗證 100% Passed。

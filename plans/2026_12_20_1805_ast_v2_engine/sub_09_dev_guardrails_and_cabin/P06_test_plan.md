@@ -3,7 +3,7 @@
 > 功能名稱：Dev 2.0 守門補齊、Tier 1 測試沙盒加固與開發艙純 Day-0 瘦身 (`sub_09_dev_guardrails_and_cabin`)  
 > 建立日期：2026-12-21  
 > 所屬主計畫：`2026_12_20_1805_ast_v2_engine`  
-> 狀態：Passed  
+> 狀態：Completed  
 > 模型：Unknown  
 
 > 模板版本：v1.4  
@@ -40,4 +40,4 @@
 
 | 驗證編號 | 驗證操作與預期效果 | 驗證結果標記 | 開發者確認紀錄 / 備註 |
 | :--- | :--- | :---: | :--- |
-| **UX-01** | Windows 原生 NTFS 環境執行三大模組 `dev build` → `install @build --force` → `dev check --all --strict` → `dev test core` / `dev test dev --all-scopes` / `dev test ast --all-scopes` → `verify_repo_meta.py` 皆 100% 全綠（0 ResourceWarning） | `Pending` | 待開發者於 Windows 端實機總驗收 |
+| **UX-01** | Windows 原生 NTFS 環境執行三大模組 `dev build` → `install @build --force` → `dev check --all --strict` → `dev test core` / `dev test dev --all-scopes` / `dev test ast --all-scopes` → `verify_repo_meta.py` 皆 100% 全綠（0 ResourceWarning） | `[測試通過]` | Windows 實機 100% 全綠（`dev check --all --strict` 3/3、`core` 78/78、`dev` 64/64、`ast` 30/30、`verify_repo_meta.py` PASS，0 ResourceWarning） |
