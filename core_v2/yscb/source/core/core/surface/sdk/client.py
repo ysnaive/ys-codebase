@@ -763,6 +763,16 @@ class _SdkWorkspaceModuleProvider(ModuleProviderPort):
                 continue
             mod_dir = HostPath(mod_dir_cand)
             declared = _parse_indexed_route_specs(mod_dir.path / "tasks.index.json", mod_id)
+            direct_deps = tuple(
+                sorted(
+                    (
+                        dep
+                        for dep in (*mf.dependencies.keys(), *mf.optional.keys())
+                        if dep != CORE_MODULE_ID and dep != mod_id and dep in manifests
+                    ),
+                    key=lambda m: m.value,
+                )
+            )
             out.append(
                 ModuleDescriptor(
                     module_id=mod_id,
@@ -772,6 +782,7 @@ class _SdkWorkspaceModuleProvider(ModuleProviderPort):
                     venv_python=tier1_pythons.get(mod_id),
                     eager_warmup=mf.eager_warmup,
                     declared_tasks=declared,
+                    direct_dependencies=direct_deps,
                 )
             )
         return tuple(out)

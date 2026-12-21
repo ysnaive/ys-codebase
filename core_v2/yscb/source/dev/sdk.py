@@ -195,6 +195,7 @@ class CheckFinding:
     message: str
     line: int = 0
     file_path: str = ""
+    severity: str = "FAIL"
 
 
 @dataclass(frozen=True, slots=True)

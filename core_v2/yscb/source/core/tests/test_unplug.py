@@ -626,8 +626,9 @@ _verify_unplugged_walk(
 )
 gf = extract_global_flags(["--json", "echo", "ping"])
 env_info = detect_caller_environment(env={"CI": "true"})
-if not gf.json_output or gf.remaining_args != ("echo", "ping") or env_info.mode != CallerMode.CI_PIPELINE:
-    raise SystemExit(f"CLI without bootstrap behavioral probe failed: {(gf, env_info)}")
+oc_info = detect_caller_environment(env={"OPENCODE": "1"})
+if not gf.json_output or gf.remaining_args != ("echo", "ping") or env_info.mode != CallerMode.CI_PIPELINE or oc_info.dialect != "nouns-opencode":
+    raise SystemExit(f"CLI without bootstrap behavioral probe failed: {(gf, env_info, oc_info)}")
 sys.stdout.write(json.dumps({"stage": "without_bootstrap", "ok": True}))
 """
 

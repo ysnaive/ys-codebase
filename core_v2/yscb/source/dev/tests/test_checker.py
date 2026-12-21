@@ -659,6 +659,8 @@ class TestDevChecker(WorkspaceTestFixture):
             "        _ = ctx\n"
             '        if req.module_id == "val_fail_mod":\n'
             '            return CheckValidatorOutput(findings=(CheckFinding("CUSTOM_EXT_RULE", "CONTRACT", "Custom violation", 1, "contributes/custom_target.json"),))\n'
+            '        if req.module_id == "val_warn_mod":\n'
+            '            return CheckValidatorOutput(findings=(CheckFinding("CUSTOM_EXT_WARN", "CONTRACT", "Custom warning", 1, "contributes/custom_target.json", severity="WARN"),))\n'
             "        return CheckValidatorOutput()\n"
         )
         val_mod = self.create_mock_source_module(
@@ -688,6 +690,9 @@ class TestDevChecker(WorkspaceTestFixture):
         fail_mod = self.create_mock_source_module("val_fail_mod")
         (fail_mod / "contributes").mkdir(parents=True, exist_ok=True)
         (fail_mod / "contributes" / "custom_target.json").write_text("{}\n", encoding="utf-8")
+        warn_mod = self.create_mock_source_module("val_warn_mod")
+        (warn_mod / "contributes").mkdir(parents=True, exist_ok=True)
+        (warn_mod / "contributes" / "custom_target.json").write_text("{}\n", encoding="utf-8")
         skip_mod = self.create_mock_source_module("val_skip_mod")
         _ = skip_mod
 
@@ -695,5 +700,13 @@ class TestDevChecker(WorkspaceTestFixture):
             rep_fail = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="val_fail_mod"))).reports[0]
             self.assertFalse(rep_fail.ok)
             self.assertIn("CUSTOM_EXT_RULE", _rule_ids(rep_fail))
+            rep_warn = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="val_warn_mod"))).reports[0]
+            self.assertTrue(rep_warn.ok)
+            self.assertEqual(rep_warn.warn_count, 1)
+            self.assertEqual(rep_warn.fail_count, 0)
+            rep_warn_strict = assert_outcome_ok(
+                self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="val_warn_mod", strict=True))
+            ).reports[0]
+            self.assertFalse(rep_warn_strict.ok)
             rep_skip = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="val_skip_mod"))).reports[0]
             self.assertTrue(rep_skip.ok)

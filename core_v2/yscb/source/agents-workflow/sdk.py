@@ -1,0 +1,489 @@
+"""Public zero-I/O SDK facade for agents-workflow 2.0 (yscb.agents_workflow.sdk).
+
+Exports typed configuration, packaging & workflow Contributes 2.0 contracts, macro & plan
+hook DTOs, VerifyMarkdown TaskRef, lifecycle events, and pure requirement-ID extraction.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+import re
+from typing import Annotated, Final, Literal, Optional, Union
+
+from core.surface.sdk import (
+    ContribField,
+    EventMetadata,
+    ExtensionPointSpec,
+    MergeStrategy,
+    SemanticUri,
+    TaskRef,
+    define_event,
+)
+from core.surface.sdk.advanced import TaskId
+
+MacroLiteral = Union[str, int, bool]
+EnclosingRegion = Literal[
+    "prose",
+    "frontmatter",
+    "table_row",
+    "link_destination",
+    "fenced_code_block",
+    "code_span",
+]
+GateVerdict = Literal["PASS", "IN_PROGRESS", "NOT_STARTED", "FAIL"]
+
+
+@dataclass(frozen=True, slots=True)
+class AwPathsConfig:
+    """Workspace plan and documentation path mapping configuration."""
+
+    plans: SemanticUri = SemanticUri.parse("project://plans")
+    archived: SemanticUri = SemanticUri.parse("project://plans/archived")
+    roadmap: SemanticUri = SemanticUri.parse("project://plans/roadmap")
+    docs: SemanticUri = SemanticUri.parse("project://docs")
+
+
+@dataclass(frozen=True, slots=True)
+class AwConfig:
+    """agents-workflow 2.0 microkernel configuration (supports config.local.json override)."""
+
+    release_targets: tuple[str, ...] = ("antigravity",)
+    language: str = "zh"
+    skill_prefix: str = ""
+    skill_postfix: str = ""
+    enable_entry_projection: bool = True
+    paths: AwPathsConfig = field(default_factory=AwPathsConfig)
+
+
+@dataclass(frozen=True, slots=True)
+class AssetSpec:
+    """Workspace singleton engineering standard (standard://) or template (template://) spec."""
+
+    source: SemanticUri
+    description: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SkillSpec:
+    """Four-element Agent Skill spec supporting cross-module mounts and single-file override."""
+
+    source: Optional[SemanticUri] = None
+    apply_affix: bool = True
+    references: Annotated[
+        Mapping[str, SemanticUri],
+        ContribField(merge=MergeStrategy.MERGE),
+    ] = field(default_factory=dict)
+    scripts: Annotated[
+        Mapping[str, SemanticUri],
+        ContribField(merge=MergeStrategy.MERGE),
+    ] = field(default_factory=dict)
+    assets: Annotated[
+        Mapping[str, SemanticUri],
+        ContribField(merge=MergeStrategy.MERGE),
+    ] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class TokenSpec:
+    """Stage 1 named static slot anchor."""
+
+    description: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class InsertSpec:
+    """Stage 1 static slot injection (mutually exclusive uri or const)."""
+
+    token: str
+    mode: Literal["above", "replace", "below"] = "below"
+    uri: Optional[SemanticUri] = None
+    const: Optional[str] = None
+
+
+@dataclass(frozen=True, slots=True)
+class MacroParamSpec:
+    """Static literal parameter contract for a compiler macro."""
+
+    name: str
+    type: Literal["str", "int", "bool", "scalar"] = "str"
+    required: bool = True
+    default: Optional[MacroLiteral] = None
+
+
+@dataclass(frozen=True, slots=True)
+class MacroSpec:
+    """Unified compiler macro extension spec (used identically by built-ins and downstream)."""
+
+    task: TaskId
+    kind: Literal["call", "span"] = "call"
+    stage: Literal["stage1", "stage2"] = "stage2"
+    parse_inner: bool = True
+    params: Annotated[
+        tuple[MacroParamSpec, ...],
+        ContribField(merge=MergeStrategy.REPLACE),
+    ] = ()
+    allow_kwargs: bool = False
+    description: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class EntryProjectionSpec:
+    """Host root entry constitution projection rule (inject managed block or copy whole file)."""
+
+    target: SemanticUri
+    source: str = "standard://AgentsStandards.md"
+    mode: Literal["inject", "copy"] = "inject"
+    marker: str = "YSCB_AGENTS"
+
+
+@dataclass(frozen=True, slots=True)
+class TargetSpec:
+    """Multi-IDE/CLI host projection target definition."""
+
+    description: str = ""
+    dialect: str = ""
+    skills_dir: Optional[SemanticUri] = None
+    entries: Annotated[
+        tuple[EntryProjectionSpec, ...],
+        ContribField(merge=MergeStrategy.REPLACE),
+    ] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class MacroSpanBranch:
+    """Single clause branch of a span macro (begin + optional intermediate clauses)."""
+
+    clause: str
+    line: int
+    args: tuple[MacroLiteral, ...] = ()
+    kwargs: Mapping[str, MacroLiteral] = field(default_factory=dict)
+    raw_body: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class MacroCallItem:
+    """Single macro invocation context handed to batch macro evaluator @task."""
+
+    call_id: str
+    source_uri: SemanticUri
+    output_uri: Optional[SemanticUri]
+    line: int
+    enclosing_region: EnclosingRegion
+    active_targets: tuple[str, ...]
+    args: tuple[MacroLiteral, ...] = ()
+    kwargs: Mapping[str, MacroLiteral] = field(default_factory=dict)
+    branches: tuple[MacroSpanBranch, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class MacroDiagnostic:
+    """Structured diagnostic emitted during macro parsing or evaluation."""
+
+    call_id: str
+    message: str
+    line: Optional[int] = None
+    fix_hint: str = ""
+    severity: Literal["ERROR", "WARN"] = "ERROR"
+
+
+@dataclass(frozen=True, slots=True)
+class MacroEvalRequest:
+    """Batch macro evaluation request grouped by (stage, pass_index, macro_name)."""
+
+    macro_name: str
+    stage: Literal["stage1", "stage2"]
+    items: tuple[MacroCallItem, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class MacroEvalResult:
+    """Batch macro evaluation result supporting shared values and per-target divergence."""
+
+    values: Mapping[str, str] = field(default_factory=dict)
+    per_target_values: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    diagnostics: tuple[MacroDiagnostic, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class StepRefsSpec:
+    """Pre-step knowledge references separating logical skill IDs and reference doc URIs."""
+
+    skills: Annotated[tuple[str, ...], ContribField(merge=MergeStrategy.EXTEND)] = ()
+    docs: Annotated[tuple[str, ...], ContribField(merge=MergeStrategy.EXTEND)] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class StepOutputSpec:
+    """Static deliverable & template hint for a workflow action node."""
+
+    path: str
+    template: Optional[str] = None
+    description: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ActionNodeSpec:
+    """Six-field pure declarative workflow action node delegating hooks to @tasks."""
+
+    title: str = ""
+    refs: StepRefsSpec = field(default_factory=StepRefsSpec)
+    outputs: Annotated[tuple[StepOutputSpec, ...], ContribField(merge=MergeStrategy.REPLACE)] = ()
+    prepare: Optional[TaskId] = None
+    gates: Annotated[tuple[TaskId, ...], ContribField(merge=MergeStrategy.EXTEND)] = ()
+    on_resume: Optional[TaskId] = None
+
+
+@dataclass(frozen=True, slots=True)
+class WireSpec:
+    """Local DAG wiring constraints inside a composite node."""
+
+    after: Annotated[tuple[str, ...], ContribField(merge=MergeStrategy.EXTEND)] = ()
+    before: Annotated[tuple[str, ...], ContribField(merge=MergeStrategy.EXTEND)] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CompositeNodeSpec:
+    """Pure topological DAG wiring board composing actions and sub-composites."""
+
+    title: str = ""
+    summary: str = ""
+    chain: Annotated[tuple[str, ...], ContribField(merge=MergeStrategy.EXTEND)] = ()
+    wires: Annotated[Mapping[str, WireSpec], ContribField(merge=MergeStrategy.MERGE)] = field(
+        default_factory=dict
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerStepSnapshot:
+    """Parsed snapshot of a changelog.md section-1 step line."""
+
+    instance_id: str
+    action_id: str
+    param: Optional[str]
+    state: Literal["pending", "active", "passed", "skipped"]
+    summary: str = ""
+    files: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PlanGateIssue:
+    """Structured plan verification issue with actionable Fix Hint."""
+
+    file: str
+    category: str
+    message: str
+    fix_hint: str
+    severity: Literal["FAIL", "WARN"] = "FAIL"
+    line: Optional[int] = None
+
+
+@dataclass(frozen=True, slots=True)
+class PlanPrepareRequest:
+    """Context passed to a node's prepare @task during plan new/add/insert."""
+
+    plan_dir: SemanticUri
+    action_id: str
+    raw_param: Optional[str]
+    outputs: tuple[StepOutputSpec, ...]
+    ledger_steps: tuple[LedgerStepSnapshot, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PlanPrepareResult:
+    """Output of prepare @task (resolved_param, initial summary/files, or blocking issues)."""
+
+    resolved_param: Optional[str] = None
+    summary: Optional[str] = None
+    files: tuple[str, ...] = ()
+    issues: tuple[PlanGateIssue, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PlanGateRequest:
+    """Read-only context passed to a node's gates @task during plan check/archive."""
+
+    plan_dir: SemanticUri
+    instance_id: str
+    action_id: str
+    param: Optional[str]
+    outputs: tuple[StepOutputSpec, ...]
+    ledger_steps: tuple[LedgerStepSnapshot, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PlanGateResult:
+    """Four-state gate verdict plus updated summary, files, and Fix Hint issues."""
+
+    status: GateVerdict
+    summary: Optional[str] = None
+    files: tuple[str, ...] = ()
+    issues: tuple[PlanGateIssue, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PlanResumeRequest:
+    """Context passed to an on_resume @task when plan resume hits a paused frontier."""
+
+    plan_dir: SemanticUri
+    instance_id: str
+    action_id: str
+    param: Optional[str]
+    outputs: tuple[StepOutputSpec, ...]
+    ledger_steps: tuple[LedgerStepSnapshot, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PlanResumeResult:
+    """Output of on_resume @task (e.g. handoff burn-after-reading output and cleared files)."""
+
+    output_text: str = ""
+    summary: Optional[str] = None
+    files: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyMarkdownInput:
+    """Request DTO for AW_VERIFY_MARKDOWN_REF (full file or single H2 prefix slice)."""
+
+    file_uri: SemanticUri
+    template_uri: SemanticUri
+    is_sub_plan: bool = False
+    section_heading_prefix: Optional[str] = None
+    check_portability: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyMarkdownOutput:
+    """Output DTO for AW_VERIFY_MARKDOWN_REF with per-section unchecked counts and bodies."""
+
+    issues: tuple[PlanGateIssue, ...] = ()
+    warnings: tuple[PlanGateIssue, ...] = ()
+    unchecked_count: int = 0
+    unchecked_by_section: Mapping[str, int] = field(default_factory=dict)
+    section_bodies: Mapping[str, str] = field(default_factory=dict)
+
+
+AW_VERIFY_MARKDOWN_REF: Final[TaskRef[VerifyMarkdownInput, VerifyMarkdownOutput]] = TaskRef(
+    task_id=TaskId("agents-workflow.verify_markdown"),
+    input_type=VerifyMarkdownInput,
+    output_type=VerifyMarkdownOutput,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AwStepPassedPayload:
+    """One-way event payload emitted when a workflow step transitions to passed."""
+
+    plan_dir: str
+    instance_id: str
+    action_id: str
+    files: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class AwPlanCompletedPayload:
+    """One-way event payload emitted when all steps of a plan reach terminal completion."""
+
+    plan_dir: str
+    total_steps: int
+
+
+@dataclass(frozen=True, slots=True)
+class AwPlanArchivedPayload:
+    """One-way event payload emitted when a top-level plan is archived."""
+
+    plan_dir: str
+    archived_dir: str
+
+
+AW_STEP_PASSED_EVENT: Final[EventMetadata[AwStepPassedPayload]] = define_event(
+    "aw.step_passed", AwStepPassedPayload
+)
+AW_PLAN_COMPLETED_EVENT: Final[EventMetadata[AwPlanCompletedPayload]] = define_event(
+    "aw.plan_completed", AwPlanCompletedPayload
+)
+AW_PLAN_ARCHIVED_EVENT: Final[EventMetadata[AwPlanArchivedPayload]] = define_event(
+    "aw.plan_archived", AwPlanArchivedPayload
+)
+
+
+AW_PACKAGING_EXTENSION_POINTS: Final[tuple[ExtensionPointSpec[object], ...]] = (
+    ExtensionPointSpec(
+        name="skills",
+        payload_type=dict[str, SkillSpec],
+        description="4-element Agent Skills and cross-module mounted references/scripts/assets.",
+        merge_strategy=MergeStrategy.MERGE,
+    ),
+    ExtensionPointSpec(
+        name="standards",
+        payload_type=dict[str, AssetSpec],
+        description="Workspace singleton engineering standards materialized to standard://.",
+        merge_strategy=MergeStrategy.MERGE,
+    ),
+    ExtensionPointSpec(
+        name="templates",
+        payload_type=dict[str, AssetSpec],
+        description="Workspace singleton *.tmpl.md workflow templates materialized to template://.",
+        merge_strategy=MergeStrategy.MERGE,
+    ),
+    ExtensionPointSpec(
+        name="tokens",
+        payload_type=dict[str, TokenSpec],
+        description="Named Stage-1 static slot anchors.",
+        merge_strategy=MergeStrategy.MERGE,
+    ),
+    ExtensionPointSpec(
+        name="inserts",
+        payload_type=tuple[InsertSpec, ...],
+        description="Static Stage-1 slot injections (uri or const) ordered by module dependency topology.",
+        merge_strategy=MergeStrategy.EXTEND,
+    ),
+    ExtensionPointSpec(
+        name="macros",
+        payload_type=dict[str, MacroSpec],
+        description="Self-contributed and domain-extended @{fn}(...) compiler macros.",
+        merge_strategy=MergeStrategy.MERGE,
+    ),
+    ExtensionPointSpec(
+        name="targets",
+        payload_type=dict[str, TargetSpec],
+        description="Multi-IDE/CLI host entry and skill projection targets.",
+        merge_strategy=MergeStrategy.MERGE,
+    ),
+)
+
+AW_WORKFLOW_EXTENSION_POINTS: Final[tuple[ExtensionPointSpec[object], ...]] = (
+    ExtensionPointSpec(
+        name="actions",
+        payload_type=dict[str, ActionNodeSpec],
+        description="Reusable context-free functional step nodes.",
+        merge_strategy=MergeStrategy.MERGE,
+    ),
+    ExtensionPointSpec(
+        name="composites",
+        payload_type=dict[str, CompositeNodeSpec],
+        description="Composable workflow DAG wiring boards.",
+        merge_strategy=MergeStrategy.MERGE,
+    ),
+)
+
+AW_ALL_EXTENSION_POINTS: Final[tuple[ExtensionPointSpec[object], ...]] = (
+    *AW_PACKAGING_EXTENSION_POINTS,
+    *AW_WORKFLOW_EXTENSION_POINTS,
+)
+
+_FENCE_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"(?m)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$", re.DOTALL)
+_HTML_COMMENT_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"<!--.*?-->", re.DOTALL)
+_STRIKE_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"~~.*?~~", re.DOTALL)
+_INLINE_CODE_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"`[^`\n]+`")
+_REQ_ID_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:FR|EC|NFR)-\d{2,}\b")
+
+
+def extract_active_requirement_ids(text: str) -> frozenset[str]:
+    """Extract active FR-XX / EC-XX / NFR-XX IDs after stripping code fences, comments, strikethrough, and inline code."""
+    cleaned = _FENCE_STRIP_RE.sub("", text)
+    cleaned = _HTML_COMMENT_STRIP_RE.sub("", cleaned)
+    cleaned = _STRIKE_STRIP_RE.sub("", cleaned)
+    cleaned = _INLINE_CODE_STRIP_RE.sub("", cleaned)
+    return frozenset(_REQ_ID_RE.findall(cleaned))

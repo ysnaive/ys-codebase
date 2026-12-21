@@ -499,7 +499,12 @@ def _emit_finding(
     policy: _ValidatedCheckPolicy,
     issues: list[CheckIssue],
 ) -> None:
-    sev = policy.severities.get(finding.rule_id, CheckSeverity.FAIL.value)
+    default_sev = (
+        finding.severity
+        if finding.severity in (CheckSeverity.FAIL.value, CheckSeverity.WARN.value, CheckSeverity.OFF.value)
+        else CheckSeverity.FAIL.value
+    )
+    sev = policy.severities.get(finding.rule_id, default_sev)
     if sev == CheckSeverity.OFF.value:
         return
     if _is_overridden(policy, mod_id, finding.rule_id, file_path):

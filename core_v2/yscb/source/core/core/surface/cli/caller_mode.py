@@ -48,10 +48,10 @@ _CODEX_ENV_KEYS: Final[tuple[str, ...]] = (
 )
 _GEMINI_ENV_KEYS: Final[tuple[str, ...]] = ("GEMINI_CLI",)
 _CURSOR_ENV_KEYS: Final[tuple[str, ...]] = ("CURSOR_AGENT",)
+_OPENCODE_ENV_KEYS: Final[tuple[str, ...]] = ("OPENCODE",)
 _OTHER_AGENT_ENV_KEYS: Final[tuple[str, ...]] = (
     "AIDER_SESSION",
     "WINDSURF_AGENT",
-    "OPENCODE",
 )
 _AGENT_EXACT_ENV_KEYS: Final[tuple[str, ...]] = (
     *_ANTIGRAVITY_ENV_KEYS,
@@ -59,6 +59,7 @@ _AGENT_EXACT_ENV_KEYS: Final[tuple[str, ...]] = (
     *_CODEX_ENV_KEYS,
     *_GEMINI_ENV_KEYS,
     *_CURSOR_ENV_KEYS,
+    *_OPENCODE_ENV_KEYS,
     *_OTHER_AGENT_ENV_KEYS,
 )
 _FALSY_TOKENS: Final[frozenset[str]] = frozenset({"", "0", "false", "no", "off"})
@@ -217,7 +218,7 @@ def _safe_isatty(stream: Optional[CliInputStream | CliOutputStream]) -> bool:
 
 
 def _detect_host_dialect(upper_env: Mapping[str, str]) -> Optional[str]:
-    """入大寫環境映射 -> 依優先序比對Antigravity、Claude、Codex、Cursor與Gemini宿主環境變數（無I/O） -> 回方言識別字串或None。"""
+    """入大寫環境映射 -> 依優先序比對Antigravity、Claude、Codex、Gemini、Cursor與OpenCode宿主環境變數（無I/O） -> 回方言識別字串或None。"""
     if any(_is_env_truthy(upper_env.get(key)) for key in _ANTIGRAVITY_ENV_KEYS):
         return "nouns-antigravity"
     if any(_is_env_truthy(upper_env.get(key)) for key in _CLAUDE_ENV_KEYS):
@@ -228,6 +229,8 @@ def _detect_host_dialect(upper_env: Mapping[str, str]) -> Optional[str]:
         return "nouns-gemini"
     if any(_is_env_truthy(upper_env.get(key)) for key in _CURSOR_ENV_KEYS):
         return "nouns-cursor"
+    if any(_is_env_truthy(upper_env.get(key)) for key in _OPENCODE_ENV_KEYS):
+        return "nouns-opencode"
     return None
 
 
