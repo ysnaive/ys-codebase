@@ -408,11 +408,29 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
                 "## 5. 結論收斂與出口裁決\n\nExit 1.\n\n"
                 "- [ ] 確認開發者對最終調研結論與流轉出口之拍板裁決\n"
             )
+            # Custom '[待於 ...]' placeholder variants must be rejected by research gates (no false PASS)
+            r_unfilled = r_body.replace(
+                "- 目標：驗證無參數實例 ID。\n",
+                "- 目標：[待於 aw.r01_frame 展開量化判準]\n",
+            )
+            (rdir / "R01_topic.md").write_text(r_unfilled, encoding="utf-8")
+            c_ph = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=res_p.plan_rel)))
+            self.assertEqual(c_ph.verdict, "FAIL")
+            self.assertEqual(c_ph.frontier_step, "aw.r01_frame")
+            self.assertTrue(any(i.category == "PLACEHOLDER" for i in c_ph.issues))
+
             (rdir / "R01_topic.md").write_text(r_body, encoding="utf-8")
-            c_wait = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
+            c_wait = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=res_p.plan_rel)))
             self.assertEqual(len(c_wait.passed_steps), 4)
             self.assertEqual(c_wait.verdict, "IN_PROGRESS")
             self.assertEqual(c_wait.frontier_step, "aw.r05_conclude")
+
+            # Conflicting positional selector vs --plan option must fail cleanly
+            assert_outcome_error(
+                self,
+                cli.call(chk_ref, PlanSelectorInput(selector="a", plan="b")),
+                ErrorCode.BUSINESS_FAILURE,
+            )
 
             (rdir / "R01_topic.md").write_text(r_body.replace("- [ ]", "- [x]"), encoding="utf-8")
             c_all = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))

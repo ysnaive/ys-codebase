@@ -38,7 +38,7 @@
 | 任務情境、業務意圖與原生工具調用攔截 | 強制觸發之技能 |
 | :--- | :--- |
 | **開立或推進計畫 / 維護 `plans/` 帳本與產物** | `@{skill}("workflow-sop")` |
-| **透過 `@{locale}("agent_tool.run_command")` 執行任何 `yscb` CLI 指令** | `@{skill}("yscb-cli-guide")` |
+| **透過 `@{locale}("agent_tool.run_command")` 執行任何 `yscb`（工作區一律以 `python yscb.py` / `python3 yscb.py` 呼叫）CLI 指令** | `@{skill}("yscb-cli-guide")` |
 | **維護專案知識庫 `docs/` 或結案文檔對齊審查** | `@{skill}("documentation")` |
 @{slot}("AGENTS_SKILL_ROUTING")
 

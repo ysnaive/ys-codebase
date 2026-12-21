@@ -30,7 +30,7 @@ code.full /auto 精實檢核表：
    - **DRY 與 `§3` Signature-Only 鐵律**：異動檔案清單單點定義於 `§2`；`§3` 僅寫類別／函式簽名與例外契約（**嚴禁預貼實作碼本體**）；任務清單與勾選合一於 `§5`。
    - 動刀前核對 `DR-XX` 與排除邊界零漏接、既有組件零重造輪子與 `@{path}("standard://CodeQualityStandards.md")` 紅線@{if.begin}(config="agents-workflow-coding:subagents", value="auto")（全新功能／新建模組或跨模組正交變更優先依 `@{path}("standard://BlindSubagentStandards.md")` 與 `@{path}("skill://workflow-sop/references/exploration-and-delegation.md")` 派發唯讀盲審子代理；局部單軸修復由主代理內聯自檢）@{if.else}()（於當前視窗完成結構化內聯自檢）@{if.end}()。
 2. **實作期與同對話模板快取復用**：
-   - 遵循 `@{path}("standard://CodeQualityStandards.md")` 與 @{skill}("testing-sop") 完成實作與全量回歸@{if.begin}(config="agents-workflow-coding:subagents", value="auto")（全新功能或跨模組／跨類別正交實作可依 `@{path}("standard://SubagentStandards.md")` 拆派知情實作子代理）@{if.end}()。
+   - 遵循 `@{path}("standard://CodeQualityStandards.md")` 與 @{skill}("testing-sop") 完成實作與測試驗證；**進入 P06 測試階段前必須先讀取 @{skill}("testing-sop")**（含專案特化測試指引與回歸指令），確實執行**新增單元／邊界測試 + 對應子系統全量回歸 + 專案架構邊界測試**（嚴禁僅跑單一窄濾鏡單測即宣告回歸通過）@{if.begin}(config="agents-workflow-coding:subagents", value="auto")（全新功能或跨模組／跨類別正交實作可依 `@{path}("standard://SubagentStandards.md")` 拆派知情實作子代理）@{if.end}()。
    - **同對話跨子計畫模板免重讀豁免 (`Same-Session Template Cache Reuse`)**：同 Session 連續推進多個母傘 `sub_XX` 且未發生 Context Compaction 時，後續子計畫可沿用已載入之 `PXX-YY_auto.tmpl.md` 與 `P06_test_plan.tmpl.md` 結構，免重複讀檔。
 3. **批次 B（收尾與單次檢核）**：
    - 即時讀取 `@{path}("template://P06_test_plan.tmpl.md")`，將合併檔 `§4`/`§5` 全部勾選 `[x]`（若有 `Major`/`Critical` 偏差須回寫前置章節並明標 **`已回寫`**），並一次寫出 `P06_test_plan.md`（`§1` 100% 映射 `P01` ID、`§2` 填實測 `Passed`、`§3` 單案留 `- [ ] Pending`；僅母傘批次預授權免測時勾選 `[跳過/免測]` 直通 `code.P07`）。

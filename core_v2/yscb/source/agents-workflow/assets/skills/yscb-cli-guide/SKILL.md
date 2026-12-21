@@ -16,11 +16,12 @@ yscb-cli-guide 執行前檢核表：
 
 ---
 
-## 1. 終端指令防呆與 Core 2.0 常駐 Daemon 處置
+## 1. CLI 啟動入口、終端防呆與 Core 2.0 常駐 Daemon 處置
 
-1. **指令單行化 (Single-Line Discipline)**：調用 `@{locale}("agent_tool.run_command")` **嚴禁夾帶換行（`\n`）或多行互動輸入**；多命令以 `&&`（Bash）或 `;`（PowerShell）串接，複雜腳本先落檔再執行，防止 PTY 次級提示字元卡死。
-2. **引號與反引號防呆 (Quote & Backtick Safeguard)**：在雙引號包裹之文字參數（如 `--summary "..."`、`--note "..."`、`todo add "..."`）內，**嚴禁夾帶雙引號 `"` 或反引號 `` ` ``**，避免 Shell 命令替換或語法斷裂；需強調符號或檔名時一律改用單引號 `'...'` 或方括號 `[...]`。
-3. **Core 2.0 常駐 Daemon 處置 (`yscb daemon`)**：需啟動或重載背景常駐服務時，透過 `@{locale}("agent_tool.shell_bg_daemon")` 執行 `yscb daemon start`（支援子命令為 `start` / `stop` / `status` / `reload`）。若 CLI 提示需背景常駐而無法自動拉起，優先以背景常駐模式啟動後重試；失敗時回報開發者，**嚴禁自行竄改環境變數或安全組態繞過**。
+1. **CLI 啟動入口 (`python yscb.py` / `python3 yscb.py`)**：各技能中簡寫為 `yscb <args...>` 的所有指令，於專案工作區內皆以根目錄啟動腳本執行——Windows 使用 **`python yscb.py <args...>`**，Linux/macOS 使用 **`python3 yscb.py <args...>`**（若宿主已將 `yscb` 註冊至 PATH 亦可直呼）。**嚴禁因裸指令 `yscb` 不在 PATH 就誤判為「CLI 未就緒」而降級手寫計畫檔案**。
+2. **指令單行化 (Single-Line Discipline)**：調用 `@{locale}("agent_tool.run_command")` **嚴禁夾帶換行（`\n`）或多行互動輸入**；多命令以 `&&`（Bash）或 `;`（PowerShell）串接，複雜腳本先落檔再執行，防止 PTY 次級提示字元卡死。
+3. **引號與反引號防呆 (Quote & Backtick Safeguard)**：在雙引號包裹之文字參數（如 `--summary "..."`、`--note "..."`、`todo add "..."`）內，**嚴禁夾帶雙引號 `"` 或反引號 `` ` ``**，避免 Shell 命令替換或語法斷裂；需強調符號或檔名時一律改用單引號 `'...'` 或方括號 `[...]`。
+4. **Core 2.0 常駐 Daemon 處置 (`python yscb.py daemon`)**：需啟動或重載背景常駐服務時，透過 `@{locale}("agent_tool.shell_bg_daemon")` 執行 `python yscb.py daemon start`（支援子命令為 `start` / `stop` / `status` / `reload`）。若 CLI 提示需背景常駐而無法自動拉起，優先以背景常駐模式啟動後重試；失敗時回報開發者，**嚴禁自行竄改環境變數或安全組態繞過**。
 
 ---
 
@@ -46,6 +47,7 @@ yscb-cli-guide 執行前檢核表：
 
 ## 常見踩坑指南 (Gotchas)
 
+- **切勿因裸指令 `yscb` 不在 PATH 就誤判 CLI 未就緒**：專案工作區一律以 `python yscb.py <args...>`（Linux/macOS：`python3 yscb.py <args...>`）呼叫；未先嘗試 `yscb.py` 腳本前嚴禁降級手寫計畫檔案。
 - **歷史授權不可跨任務沿用**：開發者在前一個任務或先前回合授權過的 `[GATED]` 操作，絕不可沿用至當前任務；每次觸及 `[GATED]` 指令均須重新取得當輪明確確認與新的 `--approve=<token>`。
 - **切勿忽略 `yscb aw plan check` 之非零退出碼與 Fix Hint**：`check` 回傳非零代表產物仍有缺漏或佔位符未清零，須逐項依 Fix Hint 修正後重驗，嚴禁繞過。
 - **切勿在未自省 `-h` 時憑 1.x 記憶猜測舊子命令**：2.0 已統一模組群組語法（如 `yscb daemon`、`yscb aw plan check`），不確定語法一律先跑 `-h`。

@@ -38,7 +38,7 @@
 | 任務情境、業務意圖與原生工具調用攔截 | 強制觸發之技能 |
 | :--- | :--- |
 | **開立或推進計畫 / 維護 `plans/` 帳本與產物** | `/workflow-sop` |
-| **透過 `run_command` 執行任何 `yscb` CLI 指令** | `/yscb-cli-guide` |
+| **透過 `run_command` 執行任何 `yscb`（工作區一律以 `python yscb.py` / `python3 yscb.py` 呼叫）CLI 指令** | `/yscb-cli-guide` |
 | **維護專案知識庫 `docs/` 或結案文檔對齊審查** | `/documentation` |
 | **規劃或修改 `tests/` 自動化測試 / 執行 `code.P06` 回歸守門** | `/testing-sop` |
 

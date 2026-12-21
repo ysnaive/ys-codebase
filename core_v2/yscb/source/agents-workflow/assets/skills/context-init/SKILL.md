@@ -23,7 +23,7 @@ description: 載入專案核心規範、CLI 權限守門與進行中計畫大綱
 context-init 四步熱啟動檢核表：
 - [ ] 步驟 1：讀取專案行為準則，提取角色邊界、三大核心原則與技能分流規則
 - [ ] 步驟 2：讀取 CLI 權限守門指南與選配之專案工程規範
-- [ ] 步驟 3：透過 yscb status 與 yscb aw plan status 取得模組與計畫大綱（禁止深讀計畫內檔）
+- [ ] 步驟 3：透過 python yscb.py status（Linux/macOS 用 python3 yscb.py）與 python yscb.py aw plan status 取得模組與計畫大綱（禁止深讀計畫內檔）
 - [ ] 步驟 4：輸出極簡熱啟動狀態卡並立即 End Turn
 ```
 
@@ -39,10 +39,10 @@ context-init 四步熱啟動檢核表：
 
 ### 步驟 3：檢視已安裝模組與進行中計畫大綱（僅看大綱）
 
-- **預設方式（CLI）**：透過 `@{locale}("agent_tool.run_command")` 執行：
-  - `yscb status`（確認已安裝模組與工作區狀態）
-  - `yscb aw plan status`（取得活躍計畫清單與前沿狀態大綱）
-- **唯讀降級備援 (Read-Only Fallback)**：若處於純唯讀沙盒或 CLI 尚未就緒，改以宿主唯讀檢視工具列出 `@{path}("workflow.plans://")` 下之子目錄名稱掌握大綱。
+- **預設方式（CLI）**：透過 `@{locale}("agent_tool.run_command")` 呼叫工作區啟動腳本 `yscb.py`（Windows 用 `python yscb.py`，Linux/macOS 用 `python3 yscb.py`；若 `yscb` 已在 PATH 亦可直呼）：
+  - `python yscb.py status`（確認已安裝模組與工作區狀態）
+  - `python yscb.py aw plan status`（取得活躍計畫清單與前沿狀態大綱）
+- **唯讀降級備援 (Read-Only Fallback)**：僅當專案根目錄不存在 `yscb.py` 或環境無終端執行權限時，才改以宿主唯讀檢視工具列出 `@{path}("workflow.plans://")` 下之子目錄名稱掌握大綱。**嚴禁因裸指令 `yscb` 不在 PATH 而未試 `python yscb.py` / `python3 yscb.py` 即宣告 CLI 未就緒。**
 - **[!] 防膨脹紅線**：**嚴禁於本步驟讀取 `changelog.md` 全文、各步階規格檔或 `handoff.md`**；待開發者後續明確指定接續計畫時，交由 @{skill}("continue") 精準載入。
 
 @{slot}("WORKFLOW_CONTEXTINIT")

@@ -12,8 +12,10 @@ description: 針對新任務執行立項前檢、JIT 延遲建檔與工作流選
 
 ## 1. 核心原則：JIT 延遲建檔與原地復用
 
-- **JIT 延遲建檔（先討論、後建檔）**：需求目標、排除邊界與工作流模式尚未收斂確認前，**嚴禁提前執行 `yscb aw plan new` 或建立空殼計畫目錄**；遇抽象寬泛目標時先反問釐清。
-- **晉升計畫原地復用鐵律 (`In-Place Promoted Plan Reuse`)**：若目標計畫已由 `yscb aw roadmap promote` 或 `yscb aw todo promote` 建立（目錄內已含 `roadmap.md` 或 `changelog.md` 已掛載 `aw.todo@TODO-XX`），**嚴禁另開第二個時間戳新目錄**！必須直接鎖定該既有計畫（`yscb aw plan set-active <plan>`），並以 `yscb aw plan add` / `insert` 原地補足後續工作流步階。
+- **JIT 延遲建檔（先討論落檔、後展規格）**：
+  - 當開發者已提出具體評估／討論議題（含前置調研、邊界衝突檢查或要求產出立項討論文件）時，應直接以 `python yscb.py aw plan new <slug> -s aw.discuss` 於 `@{path}("workflow.plans://")` 建立計畫並將討論稿落於 `discuss_init.md`（**嚴禁**將計畫討論稿寫入 IDE 私有目錄如 `.gemini/brain/` 或繞過 `plans/`）。
+  - 僅當需求極度抽象寬泛（例如只說「幫我優化一下」）時，才先於對話反問收斂再建計畫；且在 `aw.discuss` 決議拍板前，**嚴禁提前預產後續規格／實作步階檔**（如 `P01~P07`、`R01`）。
+- **晉升計畫原地復用鐵律 (`In-Place Promoted Plan Reuse`)**：若目標計畫已由 `python yscb.py aw roadmap promote` 或 `python yscb.py aw todo promote` 建立（目錄內已含 `roadmap.md` 或 `changelog.md` 已掛載 `aw.todo@TODO-XX`），**嚴禁另開第二個時間戳新目錄**！必須直接鎖定該既有計畫（`python yscb.py aw plan set-active <plan>`），並以 `python yscb.py aw plan add` / `insert` 原地補足後續工作流步階。
 
 ## 2. 立項前檢核表 (Pre-Flight Checklist)
 
@@ -41,6 +43,6 @@ new-plan 立項前檢核表：
 
 ## 常見踩坑指南 (Gotchas)
 
-- **切勿未經討論即搶先 `plan new`**：目標模糊時先於對話收斂，否則會在 `@{path}("workflow.plans://")` 留下廢棄空目錄。
+- **切勿將立項討論文件寫入 IDE 私有暫存目錄**：只要有具體討論議題需落檔，一律透過 `python yscb.py aw plan new <slug> -s aw.discuss` 落於 `@{path}("workflow.plans://")/<plan>/discuss_init.md`；JIT 延遲是指討論定案前不得預建 `P01~P07` 或 `R01`。
 - **切勿在 `roadmap promote` / `todo promote` 後重複開立新計畫**：晉升指令已建立合法計畫目錄與 `changelog.md`，一律原地擴充步階即可。
 - **切勿忽略 `yscb aw workflow list` 自省**：不確定專案已註冊哪些領域複合流時，先查詢再立項，嚴禁臆測節點名稱。

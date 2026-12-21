@@ -225,7 +225,7 @@ def run_check_discuss(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
             )
         return PlanGateResult(status="PASS", summary=f"完成討論對齊（{param}）", files=(fname,), issues=res.warnings)
     text = ctx.vfs.read_text(file_uri)
-    if not text.strip() or "[待填寫]" in text or "待補充" in text or "[TODO" in text:
+    if not text.strip() or _PLACEHOLDER_RE.search(text) is not None or "待補充" in text:
         return PlanGateResult(
             status="FAIL",
             files=(fname,),
@@ -668,7 +668,7 @@ def _check_research_section(
     after = raw_txt[m.end() :]
     next_h2 = re.search(r"^##\s+", after, re.MULTILINE)
     sec_body = after[: next_h2.start()] if next_h2 is not None else after
-    if not sec_body.strip() or "[待填寫]" in sec_body or "[TODO" in sec_body:
+    if not sec_body.strip() or _PLACEHOLDER_RE.search(sec_body) is not None:
         return PlanGateResult(
             status="FAIL",
             files=(fname,),

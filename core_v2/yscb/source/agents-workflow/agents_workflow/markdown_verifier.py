@@ -38,7 +38,7 @@ _SECTION_NUM_RE: Final[re.Pattern[str]] = re.compile(r"^(\d+)(?:\.|\s|$)")
 _UNCHECKED_BOX_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[ \]\s+")
 _PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(
     r"\[(?:"
-    r"待填寫[^\]]*|"
+    r"待(?:填寫|補充|確認|展開|撰寫|補齊|收斂|於|定|補)[^\]]*|"
     r"填寫[^\]]*|"
     r"YYYY-MM-DD[^\]]*|"
     r"功能名稱|計畫名稱|計畫目錄名稱|所屬主計畫|主題名稱|需求名稱|路徑|"
@@ -46,7 +46,7 @@ _PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(
     r"平台宣告[^\]]*|"
     r"Pending(?:\s*[—-][^\]]*)?|"
     r"type\(scope\):[^\]]*|"
-    r"TBD|TODO_PLACEHOLDER"
+    r"TBD(?:\b[^\]]*)?|TODO(?:_PLACEHOLDER|[:\s][^\]]*)"
     r")\](?!\()"
 )
 _PORTABILITY_RE: Final[re.Pattern[str]] = re.compile(

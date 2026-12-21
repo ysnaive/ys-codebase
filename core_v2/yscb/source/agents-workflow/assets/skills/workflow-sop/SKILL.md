@@ -11,10 +11,10 @@ description: 管理第零公理計畫生命週期、帳本推進與標準交付�
 
 - **工作目錄空間**：進行中計畫位於 `@{path}("workflow.plans://")`；歷史封存位於 `@{path}("workflow.archived://")`（結案後唯讀）；路線圖與待辦位於 `@{path}("workflow.roadmap://")`。
 - **唯一真理帳本 (`changelog.md`)**：步階以 `[ ]` 待執行、`[/]` 當前前沿、`[x]` 驗過、`[-]` 授權跳過標記，並維護倒序審計紀錄表（`> 模型：` 僅填當輪平台明確宣告之名稱，無宣告填 `Unknown`）。
-- **核心 CLI 閉環**：
+- **核心 CLI 閉環**（工作區內一律以 `python yscb.py` 或 Linux/macOS `python3 yscb.py` 呼叫，下簡寫為 `yscb`）：
   - 查狀態與鎖定焦點：`yscb aw plan status`、`yscb aw plan current`、`yscb aw plan set-active <plan|none>`。
   - 立項與動態調度：`yscb aw plan new <slug> -s <node...>`、`plan add <node...>`（隊尾追加）、`plan insert <node...>`（前沿插隊）、`workflow list|show <node>`。
-  - 過站守門與檢索：`yscb aw plan check`（重驗已過步階防篡改並貪婪推進前沿）、`plan resume`、`plan search <query> [--dr]`。
+  - 過站守門與檢索：`yscb aw plan check [plan]`（重驗已過步階防篡改並貪婪推進前沿）、`plan resume [plan]`、`plan search <query> [--dr]`。
   - 授權覆寫與歸檔（`[GATED]`）：`yscb aw plan override --skip|--truncate -m "<理由>"`、`yscb aw plan archive [plan]`。
 - **母傘主從計畫（最多兩層約束）**：大型多子任務主計畫於頂層建立 `umbrella_overview.md`（範本 `@{path}("template://umbrella_overview.tmpl.md")`），透過 `yscb aw plan new <sub_slug> --parent <plan>` 建立 `sub_XX` 子計畫；支援預先規劃型與增量演進型，子計畫啟用/結案須同步回填主計畫矩陣與里程碑。**絕對禁止三層以上嵌套**。
 

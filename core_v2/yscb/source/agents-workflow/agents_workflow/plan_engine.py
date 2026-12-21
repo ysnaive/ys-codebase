@@ -104,10 +104,22 @@ class PlanNewInput:
 
 @dataclass(frozen=True, slots=True)
 class PlanSelectorInput:
-    """CLI input targeting a single plan via optional -p override."""
+    """CLI input targeting a single plan via optional positional selector or -p override."""
 
-    plan: Annotated[Optional[str], Option(short="p", summary="Plan selector (defaults to local active_plan)")] = None
+    selector: Annotated[Optional[str], Arg(name="plan", summary="Optional plan selector (defaults to local active_plan)")] = None
+    plan: Annotated[Optional[str], Option(short="p", summary="Plan selector override (alias for positional plan)")] = None
     model: Annotated[Optional[str], Option(summary="Model name recorded in changelog audit log")] = None
+
+    def effective_selector(self) -> Optional[str]:
+        """Resolve positional selector and -p/--plan override consistently."""
+        pos = (self.selector or "").strip() or None
+        opt = (self.plan or "").strip() or None
+        if pos is not None and opt is not None and pos != opt:
+            raise YscbError(
+                ErrorCode.BUSINESS_FAILURE,
+                f"Conflicting plan selectors: positional '{pos}' vs --plan '{opt}'.",
+            )
+        return opt or pos
 
 
 @dataclass(frozen=True, slots=True)
@@ -726,7 +738,7 @@ def run_plan_check(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
     aw_cfg = ctx.load_config(AwConfig)
     actions, _composites, _wires = _load_workflow_registries(ctx)
     on_resume_acts = _on_resume_action_ids(actions)
-    rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
+    rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.effective_selector())
     ld = _read_plan_ledger(ctx, plan_u, rel)
     model_lbl = _resolve_model_label(ctx, req.model)
 
@@ -880,7 +892,7 @@ def run_plan_override(ctx: TaskContext, req: PlanOverrideInput) -> PlanMutationO
     aw_cfg = ctx.load_config(AwConfig)
     actions, _composites, _wires = _load_workflow_registries(ctx)
     on_resume_acts = _on_resume_action_ids(actions)
-    rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
+    rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.effective_selector())
     ld = _read_plan_ledger(ctx, plan_u, rel)
     steps = list(normalize_single_frontier(ld.steps, on_resume_actions=on_resume_acts))
     model_lbl = _resolve_model_label(ctx, req.model)
@@ -1018,7 +1030,7 @@ def run_plan_resume(ctx: TaskContext, req: PlanSelectorInput) -> PlanResumeOutpu
     aw_cfg = ctx.load_config(AwConfig)
     actions, _composites, _wires = _load_workflow_registries(ctx)
     on_resume_acts = _on_resume_action_ids(actions)
-    rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
+    rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.effective_selector())
     ld = _read_plan_ledger(ctx, plan_u, rel)
     model_lbl = _resolve_model_label(ctx, req.model)
     steps = list(normalize_single_frontier(ld.steps, on_resume_actions=on_resume_acts))
