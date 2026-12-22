@@ -16,6 +16,8 @@
 
 | 日期時間 | 類型 | 模型 | 摘要 |
 | :--- | :---: | :--- | :--- |
+| 2026-12-22 05:30 | `PHASE` | Unknown | sub_14 完成二測評估與原地升級修復並結案 [Milestone 14 已勾選] |
+| 2026-12-22 04:18 | `PHASE` | Unknown | 開立 sub_14 延續 sub_11 進行 v2 同題目二測 |
 | 2026-12-22 04:10 | `PHASE` | Unknown | sub_12 與 sub_13 完成 Windows 原生總驗收並結案 [Milestones 12-13 已勾選] |
 | 2026-12-21 18:05 | `PHASE` | Unknown | sub_11 調研結案；開立 sub_12 (core+ast 空間與運行時加固) 與 sub_13 (aw+aw-coding UX 與門禁語意打磨) |
 | 2026-12-21 17:11 | `PHASE` | Unknown | 依 /btw 交接開立 sub_11_hr_ab_benchmark_research 並落檔 R01 Round 3 歷史重演題本與評分尺 |

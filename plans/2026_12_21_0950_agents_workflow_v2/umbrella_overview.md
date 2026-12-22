@@ -39,6 +39,7 @@
 | **sub_11** | `sub_11_hr_ab_benchmark_research` | Research | `Completed` | Round 3 單一基線（`yslib.net @ ac8feec7f3`）真實歷史提交重演 A/B Test（`HR-1` / `HR-2` / `HR-3`），以 100 分 Ground-Truth 品質尺 × Token/AST 效率雙軸驗證 `sub_09`/`sub_10` 並定位 2 項 P0 運行時真蟲與 2 項 UX 改進點（拍板出口 ① 流轉 `sub_12` 與 `sub_13`） |
 | **sub_12** | `sub_12_core_ast_space_and_runtime_hardening` | Full Track | `Completed` | `ast` 移除預設 `ast/source`（零預設空間由下游按需貢獻）、`core/workspace` 改 `watch=False`、修復 `ast.bg_sync` 觸發 `core.space_updated` 因果閉環、空庫大倉不卡前景（`stale=True` + 背景同步）與解析迴圈合作取消防 `transport_lost` |
 | **sub_13** | `sub_13_aw_ux_and_gate_semantics_polish` | Full Track | `Completed` | 調研 5 步階去 `r0X` 化（`aw.research_{frame,evidence,analyze,challenge,conclude}`）、`PlanGateResult.status_label` 自由語意標籤 + `severity="INFO"`、`NOT_STARTED` 前置進度摘要與 `auto/SKILL.md` 頂層 `P06` 硬出口守門 |
+| **sub_14** | `sub_14_hr_v2_retest_research` | Full Track (Upgraded) | `Completed` | 延續 `sub_11` 完成 v2 同題目二測（226/300、0 系統錯誤），並依 `R02` 出口 ① 原地升級修復 `ast.bg_sync` 跨空間無效搶占與自相搶占活鎖，及強化 `/auto` 測試前強制觸發 `testing-sop` 守門 |
 
 ---
 
@@ -57,3 +58,4 @@
 - [x] **里程碑 11 (`sub_11`)**：完成 Round 3 單一基線歷史重演 6 場 A/B 實測（`HR-1`~`HR-3`），產出 `R01` 題本基準與 `R02` 品質 × 效率雙軸定論並收斂結案
 - [x] **里程碑 12 (`sub_12`)**：`core` 與 `ast` 完成零預設空間收斂、因果閉環根治、大倉空庫非阻塞與合作取消保護，並通過 `dev check --strict` 與全量回歸測試
 - [x] **里程碑 13 (`sub_13`)**：`agents-workflow` 與 `agents-workflow-coding` 完成調研步階重命名、`PlanGateResult.status_label` 自由語意與 `/auto` 頂層硬守門，並通過全量回歸、盲審與 P06 驗收停靠
+- [x] **里程碑 14 (`sub_14`)**：完成 v2 二測三向評估（`R01`/`R02` `Concluded`）並原地升級完成 `ast.bg_sync` 無鎖過濾／序列化抗活鎖修復與 `/auto` `testing-sop` 硬前置守門，通過全量回歸測試與結案

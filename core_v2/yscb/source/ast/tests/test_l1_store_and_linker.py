@@ -523,3 +523,83 @@ class TestTrack8BStoreAndSync(WorkspaceTestFixture):
         )
         self.assertEqual(out.relink_mode, "noop")
         self.assertEqual(scan_calls, [])
+
+    def test_bg_sync_ignores_untracked_spaces_and_delegates_serialized_exec(self) -> None:
+        import importlib.util
+        import sys
+        import types
+        from core.surface.sdk import ErrorCode, TaskOutcome, YscbError
+        from core.surface.sdk.advanced import ErrorDetail
+
+        ast_root = Path(__file__).resolve().parent.parent
+        pkg_name = "_ast_mod_test_pkg"
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(ast_root)]
+        sys.modules[pkg_name] = pkg
+        try:
+            spec = importlib.util.spec_from_file_location(f"{pkg_name}.module_entry", ast_root / "module_entry.py")
+            assert spec is not None and spec.loader is not None
+            me = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = me
+            spec.loader.exec_module(me)
+            AstModule = me.AstModule
+            bg_sync_exec_ref = me._AST_BG_SYNC_EXEC_REF
+        finally:
+            for k in list(sys.modules):
+                if k == pkg_name or k.startswith(f"{pkg_name}."):
+                    sys.modules.pop(k, None)
+
+        mod = AstModule()
+        mod._registry = GrammarRegistry.from_contributes(AstContributesSpec(spaces=("project/source",)))
+        self.assertEqual(str(bg_sync_exec_ref.task_id), "ast.bg_sync_exec")
+
+        exec_calls: list[tuple[object, tuple[str, ...]]] = []
+        fail_code: ErrorCode | None = None
+
+        class _FakeCtx:
+            def load_config(self, _cls: object) -> ast_sdk.AstConfig:
+                return ast_sdk.AstConfig()
+
+            def call(self, ref: object, req: ast_sdk.SyncInput) -> TaskOutcome[ast_sdk.SyncOutput]:
+                exec_calls.append((ref, tuple(req.spaces)))
+                if fail_code is not None:
+                    return TaskOutcome(
+                        ok=False,
+                        error=ErrorDetail(fail_code, f"simulated {fail_code.value}"),
+                    )
+                return TaskOutcome(
+                    ok=True,
+                    value=ast_sdk.SyncOutput(
+                        ast_generation=len(exec_calls),
+                        relink_mode="rebuild",
+                        parsed_files=1,
+                        deleted_files=0,
+                        rewritten_edge_files=1,
+                        total_symbols=2,
+                        total_edges=1,
+                        elapsed_ms=1.0,
+                    ),
+                )
+
+        ctx = _FakeCtx()
+
+        # 1. Irrelevant space (e.g., agents-workflow/plans) returns noop WITHOUT calling ast.bg_sync_exec
+        out_irr = mod._bg_sync(ast_sdk.SyncInput(spaces=("agents-workflow/plans",)), ctx)  # type: ignore[arg-type]
+        self.assertEqual(out_irr.relink_mode, "noop")
+        self.assertEqual(exec_calls, [])
+
+        # 2. Mixed batch filters out untracked spaces and delegates ONLY tracked space to exact bg_sync_exec_ref
+        out_mix = mod._bg_sync(ast_sdk.SyncInput(spaces=("agents-workflow/plans", "project/source")), ctx)  # type: ignore[arg-type]
+        self.assertEqual(out_mix.relink_mode, "rebuild")
+        self.assertEqual(exec_calls, [(bg_sync_exec_ref, ("project/source",))])
+
+        # 3. Daemon shutdown cancellation returns noop cleanly without raising noise
+        fail_code = ErrorCode.TASK_CANCELLED
+        out_cancel = mod._bg_sync(ast_sdk.SyncInput(spaces=("project/source",)), ctx)  # type: ignore[arg-type]
+        self.assertEqual(out_cancel.relink_mode, "noop")
+
+        # 4. Non-cancellation errors (e.g., DAEMON_UNAVAILABLE) propagate as YscbError
+        fail_code = ErrorCode.DAEMON_UNAVAILABLE
+        with self.assertRaises(YscbError) as cm_err:
+            mod._bg_sync(ast_sdk.SyncInput(spaces=("project/source",)), ctx)  # type: ignore[arg-type]
+        self.assertEqual(cm_err.exception.detail.code, ErrorCode.DAEMON_UNAVAILABLE)

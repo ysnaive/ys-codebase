@@ -116,6 +116,7 @@ class TestExternalExtensionParityAndContracts(WorkspaceTestFixture):
         tasks_list = idx_data.get("tasks", [])
         cli_names: set[str] = set()
         bg_found = False
+        bg_exec_found = False
         for t in tasks_list:
             cmd_path = t.get("command_path") or ()
             if isinstance(cmd_path, list) and cmd_path:
@@ -123,9 +124,16 @@ class TestExternalExtensionParityAndContracts(WorkspaceTestFixture):
             if t.get("task_id") == "ast.bg_sync":
                 subs = t.get("subscriptions", [])
                 bg_found = any(s.get("background_only") is True for s in subs)
+                self.assertIsNone(t.get("resource_key"))
+                self.assertEqual(t.get("concurrency_mode"), "parallel")
+            if t.get("task_id") == "ast.bg_sync_exec":
+                bg_exec_found = True
+                self.assertEqual(t.get("resource_key"), "ast:db")
+                self.assertEqual(t.get("concurrency_mode"), "serialize")
         for cmd in _EXPECTED_CLI_SUBCOMMANDS:
             self.assertIn(cmd, cli_names, f"Missing CLI subcommand {cmd!r} in {cli_names}")
         self.assertTrue(bg_found, "ast.bg_sync must declare background_only=True subscription")
+        self.assertTrue(bg_exec_found, "ast.bg_sync_exec must be compiled with serialized ast:db lock")
 
         # 2. External donor module contributing custom parser_task (.toy), python post_parse_tasks, & aw-markdown dialect
         post_calls: list[str] = []

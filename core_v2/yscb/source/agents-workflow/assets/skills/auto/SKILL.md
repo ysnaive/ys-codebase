@@ -28,7 +28,7 @@ description: 針對需求與決策已確認之計畫自動連續推進多個工�
 auto 連續推進檢核表：
 - [ ] 步驟 1：執行 `@{task}("agents-workflow.plan_status")` 與 `@{task}("agents-workflow.plan_check", detail="usage")` 確認當前活躍計畫與可連續推進之步階序列
 - [ ] 步驟 2：每進入一個前沿步階，依 `Guide:` / `Output:` 即時讀取對應參考手冊與範本，精實落檔並避免重複傾倒
-- [ ] 步驟 3：完成所有程式碼、受影響測試遷移與自動化驗證回歸（0 Error / 0 Warning），於收尾前**強制執行 `@{task}("agents-workflow.plan_check", detail="usage")`（帶入 `--model`）**確認前置步階全數 `[x]` 且前沿確實停於 `[WAITING_APPROVAL]`（遇 `FAIL`、`IN_PROGRESS` 未完工或 `ANTI_TAMPER` 必須立即修復，嚴禁跳檢交卷）
+- [ ] 步驟 3：修改測試或執行自動化驗證回歸前，若專案配置有測試規範技能須先讀取其執行指令與宿主規則（嚴禁猜測測試指令或以空跑 0 測試代替真實回歸）；完成所有程式碼、受影響測試遷移與全量回歸（0 Error / 0 Warning）後，於收尾前**強制執行 `@{task}("agents-workflow.plan_check", detail="usage")`（帶入 `--model`）**確認前置步階全數 `[x]` 且前沿確實停於 `[WAITING_APPROVAL]`（遇 `FAIL`、`IN_PROGRESS` 未完工或 `ANTI_TAMPER` 必須立即修復，嚴禁跳檢交卷）
 - [ ] 步驟 4：僅於步驟 3 通過後輸出極簡抵達卡並立即 End Turn
 ```
 

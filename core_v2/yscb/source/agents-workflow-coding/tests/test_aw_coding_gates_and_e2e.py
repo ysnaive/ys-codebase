@@ -137,6 +137,14 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertIn("ast outline", how_to)
             self.assertNotIn("`yscb ast ", how_to)
             self.assertNotIn("@{task}", how_to)
+            auto_fp = (self.sandbox.project_dir / ".agents" / "skills" / "auto" / "references" / "code_auto_fastpath.md").read_text(encoding="utf-8")
+            self.assertIn("測試期（強制先讀）", auto_fp)
+            self.assertIn("testing-sop", auto_fp)
+            self.assertIn("空跑 0 測試", auto_fp)
+            auto_skill = (self.sandbox.project_dir / ".agents" / "skills" / "auto" / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("測試規範技能", auto_skill)
+            self.assertIn("空跑 0 測試", auto_skill)
+            self.assertNotIn("testing-sop", auto_skill.split("## 4.", 1)[0])
 
             # Switch agents-workflow-coding:subagents = "off" -> exploration-and-delegation.md auto-pruned, blind-subagent & code-exploration stay live!
             self.set_module_config("agents-workflow-coding", {"subagents": "off"}, local=False)

@@ -4,22 +4,26 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Annotated, Optional
+from typing import Annotated, Final, Optional
 
 from core.surface.sdk import (
     SPACE_UPDATED_EVENT,
     Arg,
     ConcurrencyMode,
     DispatchMode,
+    ErrorCode,
     Module,
     ModuleEnv,
     Option,
     SecurityTier,
     SpaceUpdatedEventPayload,
     TaskContext,
+    TaskRef,
+    YscbError,
     on_event,
     task,
 )
+from core.surface.sdk.advanced import TaskId
 
 from yscb.ast.sdk import (
     AST_EXTENSION_POINTS,
@@ -114,6 +118,25 @@ class RefsCliInput:
     seeds: Annotated[tuple[str, ...], Arg(summary="One or more symbol selectors to audit before deletion")]
     spaces: Annotated[tuple[str, ...], Option(short="s", summary="Restrict reached symbols to spaces")] = ()
     sync: Annotated[bool, Option(summary="Force full catch-up sync before traversal")] = False
+
+
+_AST_BG_SYNC_EXEC_REF: Final[TaskRef[SyncInput, SyncOutput]] = TaskRef(
+    TaskId("ast.bg_sync_exec"), SyncInput, SyncOutput
+)
+
+
+def _noop_sync_output() -> SyncOutput:
+    """Return a zero-work SyncOutput for skipped or coalesced background sync events."""
+    return SyncOutput(
+        ast_generation=0,
+        relink_mode="noop",
+        parsed_files=0,
+        deleted_files=0,
+        rewritten_edge_files=0,
+        total_symbols=0,
+        total_edges=0,
+        elapsed_ms=0.0,
+    )
 
 
 def _fold_space_updates(batch: Sequence[SpaceUpdatedEventPayload]) -> Optional[SyncInput]:
@@ -488,28 +511,19 @@ class AstModule(Module):
     @task(
         cli=None,
         name="ast.bg_sync",
-        summary="Daemon background incremental sync triggered by folded core.space_updated events",
+        summary="Lock-free event gate that filters untracked spaces before delegating to ast.bg_sync_exec",
         dispatch_mode=DispatchMode.DAEMON_ONLY,
         security=SecurityTier.SAFE,
-        lock="ast:db",
-        concurrency=ConcurrencyMode.PREEMPT,
+        lock=None,
+        concurrency=ConcurrencyMode.PARALLEL,
     )
     def _bg_sync(self, req: SyncInput, ctx: TaskContext) -> SyncOutput:
-        """Background daemon-only incremental sync preemptible by foreground ast.sync."""
+        """Filter irrelevant space updates lock-free before delegating tracked spaces to serialized ast.bg_sync_exec."""
         cfg = ctx.load_config(AstConfig)
         reg = self._get_registry(ctx)
         tracked = normalize_space_ids((), fallback=reg.spaces or cfg.default_spaces)
         if not tracked:
-            return SyncOutput(
-                ast_generation=0,
-                relink_mode="noop",
-                parsed_files=0,
-                deleted_files=0,
-                rewritten_edge_files=0,
-                total_symbols=0,
-                total_edges=0,
-                elapsed_ms=0.0,
-            )
+            return _noop_sync_output()
         tracked_set = set(tracked)
         relevant_list: list[str] = []
         for sp in normalize_space_ids(req.spaces, fallback=()):
@@ -520,20 +534,34 @@ class AstModule(Module):
                 union_sp = f"/{sp.split('/', 1)[1]}"
                 if union_sp in tracked_set and union_sp not in relevant_list:
                     relevant_list.append(union_sp)
-        relevant = tuple(relevant_list)
-        if req.spaces and not relevant:
-            return SyncOutput(
-                ast_generation=0,
-                relink_mode="noop",
-                parsed_files=0,
-                deleted_files=0,
-                rewritten_edge_files=0,
-                total_symbols=0,
-                total_edges=0,
-                elapsed_ms=0.0,
+        if req.spaces and not relevant_list:
+            return _noop_sync_output()
+        target_spaces = tuple(relevant_list) if relevant_list else tracked
+        outcome = ctx.call(_AST_BG_SYNC_EXEC_REF, SyncInput(spaces=target_spaces, rebuild=False))
+        if not outcome.ok:
+            err = outcome.error
+            if err is not None and err.code in (ErrorCode.TASK_PREEMPTED, ErrorCode.TASK_CANCELLED):
+                return _noop_sync_output()
+            raise YscbError(
+                err.code if err is not None else ErrorCode.BUSINESS_FAILURE,
+                err.message if err is not None else "AST background sync execution failed.",
             )
-        eff_req = SyncInput(spaces=relevant, rebuild=False)
-        return sync_index(ctx, self._require_store(), reg, self._get_l0(ctx), cfg, eff_req, skip_scan=True)
+        return outcome.value if outcome.value is not None else _noop_sync_output()
+
+    @task(
+        cli=None,
+        name="ast.bg_sync_exec",
+        summary="Serialized background incremental sync worker protected against self-preemption livelock",
+        dispatch_mode=DispatchMode.DAEMON_ONLY,
+        security=SecurityTier.SAFE,
+        lock="ast:db",
+        concurrency=ConcurrencyMode.SERIALIZE,
+    )
+    def _bg_sync_exec(self, req: SyncInput, ctx: TaskContext) -> SyncOutput:
+        """Execute incremental background sync under serialized ast:db lock with skip_scan=True and cooperative cancel."""
+        cfg = ctx.load_config(AstConfig)
+        reg = self._get_registry(ctx)
+        return sync_index(ctx, self._require_store(), reg, self._get_l0(ctx), cfg, req, skip_scan=True)
 
     @task(
         cli=("clean",),
