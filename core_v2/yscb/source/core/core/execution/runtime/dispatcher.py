@@ -758,6 +758,10 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             caller_cwd=caller_cwd or self._workspace_root, routing_policy=routing_policy, approval_scope=approval_scope,
         )
         return self.invoke(envelope, output_type=task_meta.output_type, cancel_token=cancel_token)
+    def snapshot_execution_state(self) -> tuple[tuple[JsonObject, ...], JsonObject]:
+        """無參->委派協調器與靜默閘門複製活躍鎖與靜默狀態快照->回二元組"""
+        return (self._coordinator.snapshot_active_locks(), self._gates.snapshot_quiesce_state())
+
     def _build_runtime_snapshot(self) -> MutableJsonObject:
         """無參->擷容器與回合進程快照->回dict"""
         fg_cnt, bg_cnt = self._sessions.active_turn_breakdown()

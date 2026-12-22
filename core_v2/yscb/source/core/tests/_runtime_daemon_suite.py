@@ -5199,3 +5199,367 @@ def _verify_watcher_yield_spawn_probe_and_worker_memory_monitor(tmp_root: Path, 
             )
     finally:
         disp_mem.shutdown(grace_ms=500)
+
+
+def _verify_daemon_live_execution_inspection(tmp_root: Path) -> None:
+    """驗證 Daemon 即時執行現場快照 (in_flight_tasks / active_locks / quiesce_state) 與渲染相容性。"""
+    from core.surface.bootstrap.system_render import format_system_result_text
+
+    # 1. Backward-compatible DaemonStatusSnapshot construction & immutability
+    compat_snap = DaemonStatusSnapshot(
+        state=ContainerState.READY,
+        pid=1234,
+        boot_id="boot-compat",
+        port=9000,
+        uptime_sec=1.5,
+        idle_ttl_remaining_sec=30.0,
+        active_foreground_calls=0,
+        tasks_handled=3,
+        active_tier1_workers=(),
+    )
+    check(
+        compat_snap.in_flight_tasks == ()
+        and compat_snap.active_locks == ()
+        and dict(compat_snap.quiesce_state) == {},
+        f"Backward-compatible snapshot defaults mismatch: {compat_snap}",
+    )
+
+    # 2. _render_daemon_status idle parity vs active rendering
+    base_status: JsonObject = {
+        "pid": 100,
+        "state": "ready",
+        "active_tier1_workers": [],
+        "active_foreground_calls": 0,
+        "tasks_handled": 5,
+        "background_error_count": 0,
+    }
+    idle_status: JsonObject = {
+        **base_status,
+        "in_flight_tasks": [],
+        "active_locks": [],
+        "quiesce_state": {
+            "epoch": 0,
+            "draining": False,
+            "quiesced": False,
+            "leased": False,
+            "resuming": False,
+            "reloading_all": False,
+            "reloading_modules": [],
+            "in_flight_turns": 0,
+            "admitted_rpc_turns": 0,
+            "quiesce_waiters": 0,
+        },
+    }
+    txt_base = format_system_result_text("Daemon is online.", {"online": True, "status": base_status})
+    txt_idle = format_system_result_text("Daemon is online.", {"online": True, "status": idle_status})
+    check(txt_base == txt_idle, f"Idle status emitted extra lines:\nbase={txt_base!r}\nidle={txt_idle!r}")
+    check(
+        "In-Flight Tasks" not in txt_idle and "Active Locks" not in txt_idle and "Quiesce / Reload" not in txt_idle,
+        f"Idle status leaked active sections: {txt_idle}",
+    )
+    active_status: JsonObject = {
+        **base_status,
+        "in_flight_tasks": [
+            {
+                "call_id": "c-1",
+                "trace_id": "tr-1",
+                "task_id": "demo.slow",
+                "priority": "foreground",
+                "stage": "running",
+                "elapsed_ms": 42,
+            }
+        ],
+        "active_locks": [
+            {
+                "resource_key": "db.write",
+                "mode": "serialize",
+                "holder_turn_id": "c-1",
+                "holder_trace_id": "tr-1",
+                "holder_task_id": "demo.slow",
+                "holder_priority": "foreground",
+                "held_ms": 35,
+                "reentry_depth": 1,
+                "foreground_waiters": 1,
+                "background_waiters": 0,
+                "waiters": [],
+            }
+        ],
+        "quiesce_state": {
+            "epoch": 2,
+            "draining": False,
+            "quiesced": True,
+            "leased": True,
+            "resuming": False,
+            "reloading_all": False,
+            "reloading_modules": [],
+            "in_flight_turns": 1,
+            "admitted_rpc_turns": 1,
+            "quiesce_waiters": 1,
+        },
+    }
+    txt_active = format_system_result_text("Daemon is online.", {"online": True, "status": active_status})
+    check(
+        "In-Flight Tasks   : 1" in txt_active
+        and "[foreground/running] demo.slow (trace=tr-1, 42ms)" in txt_active
+        and "Active Locks      : 1" in txt_active
+        and "db.write [serialize] holder=demo.slow (35ms, fg_waiters=1, bg_waiters=0)" in txt_active
+        and "Quiesce / Reload  :" in txt_active
+        and "quiesced" in txt_active
+        and "epoch=2" in txt_active
+        and "waiters=1" in txt_active,
+        f"Active status render mismatch:\n{txt_active}",
+    )
+
+    # 3. Live WorkspaceDaemon inspection: in_flight_tasks, active_locks, and quiesce_state
+    ws_insp = HostPath(tmp_root / "ws_live_exec_inspect")
+    ws_insp.path.mkdir(parents=True, exist_ok=True)
+    holder_entered = threading.Event()
+    holder_release = threading.Event()
+
+    @dataclass(frozen=True, slots=True)
+    class _InspReq:
+        pass
+
+    class _HoldLockTask(Task[_InspReq, str]):
+        def __init__(self) -> None:
+            self._meta = TaskMetadata(
+                task_id=TaskId("inspmod.hold_lock"),
+                input_type=_InspReq,
+                output_type=str,
+                dispatch_mode=DispatchMode.HYBRID,
+                resource_key="inspect.lock",
+                concurrency_mode=ConcurrencyMode.SERIALIZE,
+            )
+
+        @property
+        def metadata(self) -> TaskMetadata[_InspReq, str]:
+            return self._meta
+
+        def run(self, _req: _InspReq, _ctx: TaskContext) -> str:
+            if not holder_entered.is_set():
+                holder_entered.set()
+                holder_release.wait(timeout=5.0)
+            return "locked_ok"
+
+    class _FastTask(Task[_InspReq, str]):
+        def __init__(self) -> None:
+            self._meta = TaskMetadata(
+                task_id=TaskId("inspmod.fast"),
+                input_type=_InspReq,
+                output_type=str,
+                dispatch_mode=DispatchMode.HYBRID,
+            )
+
+        @property
+        def metadata(self) -> TaskMetadata[_InspReq, str]:
+            return self._meta
+
+        def run(self, _req: _InspReq, _ctx: TaskContext) -> str:
+            return "fast_ok"
+
+    class _InspectMod(YscbModule):
+        def __init__(self) -> None:
+            self._tasks = (_HoldLockTask(), _FastTask())
+
+        @property
+        def module_id(self) -> ModuleId:
+            return ModuleId("inspmod")
+
+        def tasks(self) -> Sequence[BoundTask]:
+            return self._tasks
+
+    disp_insp = RuntimeDispatcher(
+        workspace_root=ws_insp,
+        cache_dir=ws_insp.join(".cache"),
+        module_provider=_EmptyModuleProvider(),
+        options=DispatcherHostOptions(is_daemon_host=True, in_memory_modules=(_InspectMod(),)),
+    )
+    daemon_insp = WorkspaceDaemon(workspace_root=ws_insp, cache_dir=ws_insp.join(".cache"), dispatcher=disp_insp)
+    ready_ev = threading.Event()
+    th_d = threading.Thread(
+        target=lambda: daemon_insp.run_forever(ttl_override_sec=15.0, ready_callback=ready_ev.set),
+        daemon=True,
+    )
+    th_d.start()
+    try:
+        check(ready_ev.wait(timeout=5.0), "Inspection daemon did not reach READY")
+        cdir_insp = ws_insp.join(".cache")
+        _run_live_execution_inspection_probes(ws_insp, cdir_insp, daemon_insp, holder_entered, holder_release)
+    finally:
+        holder_release.set()
+        daemon_insp.request_shutdown(force=False)
+        th_d.join(timeout=5.0)
+        disp_insp.shutdown(grace_ms=300)
+
+
+
+def _run_live_execution_inspection_probes(
+    ws_insp: HostPath,
+    cdir_insp: HostPath,
+    daemon_insp: WorkspaceDaemon,
+    holder_entered: threading.Event,
+    holder_release: threading.Event,
+) -> None:
+    """在運行中之 WorkspaceDaemon 上實測 in_flight_tasks、active_locks 與 quiesce_state 快照與防洩漏清理。"""
+
+    def _call_rpc(
+        stream_id: int,
+        task_name: str,
+        priority: ExecutionPriority,
+        sink: list[tuple[bool, JsonObject]],
+        cancel_tok: Optional[CancellationToken] = None,
+        timeout_ms: Optional[int] = None,
+    ) -> None:
+        payload: dict[str, object] = {
+            "task_id": task_name,
+            "raw_input": {},
+            "workspace_root": str(ws_insp),
+            "caller_cwd": str(ws_insp),
+            "priority": priority.value,
+        }
+        if timeout_ms is not None:
+            payload["timeout_ms"] = timeout_ms
+        try:
+            res = daemon_insp.on_call(
+                stream_id,
+                payload,
+                lambda: True,
+                lambda _p: None,
+                cancel_tok or CancellationToken(),
+            )
+            sink.append(res)
+        except YscbError as exc:
+            sink.append((False, {"ok": False, "error": exc.detail.code.value}))
+
+    out_a: list[tuple[bool, JsonObject]] = []
+    out_b: list[tuple[bool, JsonObject]] = []
+    out_c: list[tuple[bool, JsonObject]] = []
+    th_a = threading.Thread(target=_call_rpc, args=(1, "inspmod.hold_lock", ExecutionPriority.FOREGROUND, out_a), daemon=True)
+    th_a.start()
+    check(holder_entered.wait(timeout=5.0), "Lock holder task did not enter barrier")
+
+    th_b = threading.Thread(target=_call_rpc, args=(2, "inspmod.hold_lock", ExecutionPriority.FOREGROUND, out_b), daemon=True)
+    th_c = threading.Thread(target=_call_rpc, args=(3, "inspmod.hold_lock", ExecutionPriority.BACKGROUND, out_c), daemon=True)
+    th_b.start()
+    th_c.start()
+
+    wait_until(
+        lambda: (
+            len(daemon_insp.snapshot_status().in_flight_tasks) == 3
+            and len(daemon_insp.snapshot_status().active_locks) == 1
+            and daemon_insp.snapshot_status().active_locks[0].get("foreground_waiters") == 1
+            and daemon_insp.snapshot_status().active_locks[0].get("background_waiters") == 1
+        ),
+        timeout_sec=5.0,
+    )
+    snap_busy = daemon_insp.snapshot_status()
+    check(
+        all(
+            t.get("task_id") == "inspmod.hold_lock"
+            and t.get("stage") == "running"
+            and bool(t.get("trace_id"))
+            and isinstance(t.get("elapsed_ms"), int)
+            and int(t.get("elapsed_ms", -1)) >= 0
+            for t in snap_busy.in_flight_tasks
+        ),
+        f"Unexpected in_flight_tasks while busy: {snap_busy.in_flight_tasks}",
+    )
+    lk_busy = snap_busy.active_locks[0]
+    raw_waiters = lk_busy.get("waiters")
+    check(
+        lk_busy.get("resource_key") == "inspect.lock"
+        and lk_busy.get("mode") == "serialize"
+        and lk_busy.get("holder_task_id") == "inspmod.hold_lock"
+        and isinstance(lk_busy.get("held_ms"), int)
+        and int(lk_busy.get("held_ms", -1)) >= 0
+        and isinstance(lk_busy.get("reentry_depth"), int)
+        and int(lk_busy.get("reentry_depth", 0)) >= 1
+        and isinstance(raw_waiters, list)
+        and len(raw_waiters) == 2
+        and all(
+            isinstance(w, dict) and w.get("task_id") == "inspmod.hold_lock" and isinstance(w.get("waited_ms"), int) and int(w.get("waited_ms", -1)) >= 0
+            for w in raw_waiters
+        ),
+        f"Unexpected active_locks while busy: {lk_busy}",
+    )
+    ctrl_reply = query_daemon_control(cdir_insp, ws_insp, FrameKind.CONTROL_STATUS, {}, timeout_ms=2000)
+    ctrl_st = ctrl_reply.get("status") if isinstance(ctrl_reply, dict) else None
+    check(
+        isinstance(ctrl_reply, dict)
+        and ctrl_reply.get("ok") is True
+        and isinstance(ctrl_st, dict)
+        and len(ctrl_st.get("in_flight_tasks", [])) == 3
+        and len(ctrl_st.get("active_locks", [])) == 1,
+        f"CONTROL_STATUS did not expose live execution site: {ctrl_reply}",
+    )
+
+    holder_release.set()
+    for th in (th_a, th_b, th_c):
+        th.join(timeout=5.0)
+    check(bool(out_a) and bool(out_b) and bool(out_c), f"Lock tasks did not complete: {out_a}, {out_b}, {out_c}")
+    snap_clear = daemon_insp.snapshot_status()
+    check(
+        snap_clear.in_flight_tasks == () and snap_clear.active_locks == (),
+        f"Snapshot did not clear after lock tasks finished: {snap_clear}",
+    )
+
+    # Quiesce state + admitting waiter + cancelled waiter cleanup
+    check(daemon_insp.quiesce(lease_sec=10.0, drain_timeout_sec=3.0), "Failed to quiesce inspection daemon")
+    q_epoch = daemon_insp.quiesce_epoch
+    snap_q = daemon_insp.snapshot_status()
+    check(
+        snap_q.quiesce_state.get("quiesced") is True
+        and snap_q.quiesce_state.get("leased") is True
+        and isinstance(snap_q.quiesce_state.get("epoch"), int)
+        and int(snap_q.quiesce_state.get("epoch", 0)) >= 1
+        and snap_q.quiesce_state.get("quiesce_waiters") == 0,
+        f"Unexpected quiesce_state before waiters: {snap_q.quiesce_state}",
+    )
+
+    out_wait: list[tuple[bool, JsonObject]] = []
+    th_wait = threading.Thread(target=_call_rpc, args=(4, "inspmod.fast", ExecutionPriority.FOREGROUND, out_wait), daemon=True)
+    th_wait.start()
+    wait_until(
+        lambda: (
+            daemon_insp.snapshot_status().quiesce_state.get("quiesce_waiters") == 1
+            and len(daemon_insp.snapshot_status().in_flight_tasks) == 1
+        ),
+        timeout_sec=5.0,
+    )
+    snap_q_wait = daemon_insp.snapshot_status()
+    check(
+        snap_q_wait.in_flight_tasks[0].get("task_id") == "inspmod.fast"
+        and snap_q_wait.in_flight_tasks[0].get("stage") == "admitting",
+        f"Expected admitting waiter in in_flight_tasks: {snap_q_wait.in_flight_tasks}",
+    )
+
+    # Cancelled waiter must clean up without leaking in_flight_tasks or quiesce_waiters
+    cancel_tok = CancellationToken()
+    out_cancel: list[tuple[bool, JsonObject]] = []
+    th_cancel = threading.Thread(
+        target=_call_rpc,
+        args=(5, "inspmod.fast", ExecutionPriority.FOREGROUND, out_cancel, cancel_tok),
+        daemon=True,
+    )
+    th_cancel.start()
+    wait_until(lambda: daemon_insp.snapshot_status().quiesce_state.get("quiesce_waiters") == 2, timeout_sec=5.0)
+    cancel_tok.cancel(reason="cancel_admitting_probe")
+    th_cancel.join(timeout=5.0)
+    wait_until(
+        lambda: (
+            daemon_insp.snapshot_status().quiesce_state.get("quiesce_waiters") == 1
+            and len(daemon_insp.snapshot_status().in_flight_tasks) == 1
+        ),
+        timeout_sec=5.0,
+    )
+
+    daemon_insp.resume_from_quiesce(expected_epoch=q_epoch)
+    th_wait.join(timeout=5.0)
+    check(bool(out_wait) and out_wait[0][0] is True, f"Quiesced caller did not complete after resume: {out_wait}")
+    snap_done = daemon_insp.snapshot_status()
+    check(
+        snap_done.quiesce_state.get("quiesced") is False
+        and snap_done.quiesce_state.get("quiesce_waiters") == 0
+        and snap_done.in_flight_tasks == (),
+        f"Quiesce state did not return to idle after resume: {snap_done}",
+    )

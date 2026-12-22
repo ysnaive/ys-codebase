@@ -311,7 +311,10 @@ class TestModuleInput:
     full: Annotated[bool, Option(summary="Run Logical+Contract+E2E+Stress tracks")] = False
     all_scopes: Annotated[bool, Option(summary="Run Logical+Contract+E2E+Stress+Performance tracks")] = False
     network: Annotated[bool, Option(summary="Allow network-requiring tests (omit YSCB_OFFLINE=1)")] = False
-    filter: Annotated[Optional[str], Option(short="k", summary="Substring filter on <file>::<Class>.<method>")] = None
+    filter: Annotated[
+        Optional[str],
+        Option(short="k", summary="Filter on <file>::<Class>.<method> (supports pytest-style or/and/not/())"),
+    ] = None
     list_only: Annotated[bool, Option(long_name="list", summary="List matched tests and metadata without executing")] = False
     no_contract: Annotated[bool, Option(summary="Skip Auto-Contract 2.0 tests")] = False
     no_build: Annotated[bool, Option(summary="Reuse latest module.build://<mod>/*.build.zip without rebuilding")] = False

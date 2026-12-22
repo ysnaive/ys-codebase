@@ -230,6 +230,71 @@ def _render_daemon_status(summary: str, data: Mapping[str, JsonValue]) -> str:
                 lines.append(f"    - {prefix}{body}")
             else:
                 lines.append(f"    - {err_item}")
+    raw_in_flight = st.get("in_flight_tasks")
+    if isinstance(raw_in_flight, list) and raw_in_flight:
+        task_items = [t for t in raw_in_flight if isinstance(t, Mapping)]
+        if task_items:
+            lines.append(f"  In-Flight Tasks   : {len(task_items)}")
+            for t_item in task_items[:10]:
+                t_prio = str(t_item.get("priority", ""))
+                t_stage = str(t_item.get("stage", ""))
+                t_id = str(t_item.get("task_id", "")) or "<unknown>"
+                t_trace = str(t_item.get("trace_id", ""))
+                t_ms = t_item.get("elapsed_ms", 0)
+                ms_s = f"{t_ms}ms" if type(t_ms) is int else "0ms"
+                lines.append(f"    - [{t_prio}/{t_stage}] {t_id} (trace={t_trace}, {ms_s})")
+    raw_locks = st.get("active_locks")
+    if isinstance(raw_locks, list) and raw_locks:
+        lock_items = [lk for lk in raw_locks if isinstance(lk, Mapping)]
+        if lock_items:
+            lines.append(f"  Active Locks      : {len(lock_items)}")
+            for lk in lock_items[:10]:
+                rkey = str(lk.get("resource_key", ""))
+                mode = str(lk.get("mode", ""))
+                h_task = lk.get("holder_task_id")
+                h_turn = lk.get("holder_turn_id")
+                holder = (
+                    str(h_task)
+                    if type(h_task) is str and h_task
+                    else (str(h_turn) if type(h_turn) is str and h_turn else "<none>")
+                )
+                held_ms = lk.get("held_ms", 0)
+                held_s = f"{held_ms}ms" if type(held_ms) is int else "0ms"
+                fg_w = lk.get("foreground_waiters", 0)
+                bg_w = lk.get("background_waiters", 0)
+                fg_n = fg_w if type(fg_w) is int else 0
+                bg_n = bg_w if type(bg_w) is int else 0
+                lines.append(f"    - {rkey} [{mode}] holder={holder} ({held_s}, fg_waiters={fg_n}, bg_waiters={bg_n})")
+    raw_q = st.get("quiesce_state")
+    if isinstance(raw_q, Mapping):
+        q_draining = raw_q.get("draining") is True
+        q_quiesced = raw_q.get("quiesced") is True
+        q_resuming = raw_q.get("resuming") is True
+        q_rel_all = raw_q.get("reloading_all") is True
+        raw_rel_mods = raw_q.get("reloading_modules")
+        q_rel_mods = [str(m) for m in raw_rel_mods] if isinstance(raw_rel_mods, list) and raw_rel_mods else []
+        raw_q_waiters = raw_q.get("quiesce_waiters", 0)
+        q_waiters = raw_q_waiters if type(raw_q_waiters) is int else 0
+        if q_draining or q_quiesced or q_resuming or q_rel_all or q_rel_mods or q_waiters > 0:
+            q_parts: list[str] = []
+            if q_quiesced:
+                q_parts.append("quiesced")
+            if q_draining:
+                q_parts.append("draining")
+            if q_resuming:
+                q_parts.append("resuming")
+            if q_rel_all:
+                q_parts.append("reloading_all")
+            if q_rel_mods:
+                q_parts.append(f"reloading=[{', '.join(q_rel_mods)}]")
+            q_ep = raw_q.get("epoch")
+            if type(q_ep) is int:
+                q_parts.append(f"epoch={q_ep}")
+            if raw_q.get("leased") is True:
+                q_parts.append("leased")
+            if q_waiters > 0:
+                q_parts.append(f"waiters={q_waiters}")
+            lines.append(f"  Quiesce / Reload  : {', '.join(q_parts)}")
     return "\n".join(lines)
 
 

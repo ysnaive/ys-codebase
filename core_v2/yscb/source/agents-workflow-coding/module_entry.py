@@ -15,16 +15,19 @@ from agents_workflow_coding.gates import (
     run_gate_p05,
     run_gate_p06,
     run_gate_p07,
+    run_gate_perf_preflight,
+    run_gate_perf_review,
+    run_gate_perf_run,
     run_gate_r_impact,
     run_gate_r_verify_api,
 )
 
 
 class AgentsWorkflowCodingModule(Module):
-    """Software engineering workflow capability pack (no top-level CLI; provides 10 pure-SDK gates)."""
+    """Software engineering workflow capability pack (no top-level CLI; provides 13 pure-SDK gates)."""
 
     id = "agents-workflow-coding"
-    description = "Software engineering workflow capability pack (code.full, code.research, code.iterate, and 10 pure-SDK gates)."
+    description = "Software engineering workflow capability pack (code.full, code.research, code.iterate, code.perf-loop, and 13 pure-SDK gates)."
     config_type = AwCodingConfig
 
     def on_init(self, env: ModuleEnv) -> None:
@@ -70,3 +73,15 @@ class AgentsWorkflowCodingModule(Module):
     @task(name="gate_iterate_dev", summary="Verify code.iterate-dev revision_log.md short-cycle iterations and §2 handoff gate", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def gate_iterate_dev(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
         return run_gate_iterate_dev(ctx, req)
+
+    @task(name="gate_perf_preflight", summary="Verify code.perf-preflight perf_charter.md 3 readiness checks, stop conditions, and §4 launch sign-off", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def gate_perf_preflight(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_gate_perf_preflight(ctx, req)
+
+    @task(name="gate_perf_run", summary="Verify code.perf-run dual carriers (experiment_log.md & deferred_audit.md) and §3 stop declaration", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def gate_perf_run(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_gate_perf_run(ctx, req)
+
+    @task(name="gate_perf_review", summary="Verify code.perf-review perf_summary.md final regression evidence, gains summary, and §4 acceptance sign-off", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def gate_perf_review(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_gate_perf_review(ctx, req)

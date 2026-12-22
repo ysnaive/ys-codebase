@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Optional
 
-from core.surface.sdk import ErrorCode, SemanticUri, TaskContext, TaskRef, YscbError
+from core.surface.sdk import ErrorCode, ProgressEvent, SemanticUri, TaskContext, TaskRef, YscbError
 
 from .grammar_registry import GrammarRegistry, RegisteredLanguage
 from .hashing import compute_content_hash, compute_decl_sig_hash
@@ -93,6 +93,9 @@ def resolve_vfs_source_bytes(ctx: TaskContext, target: str) -> tuple[str, bytes]
         ) from exc
 
 
+_PARSE_PROGRESS_STEP: int = 64
+
+
 class L0Service:
     """Stateless L0 coordinator supporting Tree-sitter, custom parser_task, post_parse_tasks, outline, and slice."""
 
@@ -146,6 +149,7 @@ class L0Service:
         cfg: AstConfig,
         *,
         space_by_target: Optional[Mapping[str, str]] = None,
+        report_progress: Optional[Callable[[ProgressEvent], None]] = None,
     ) -> ParseFilesOutput:
         """Batch-parse VFS files or inline_content via Tree-sitter or parser_task, then apply post_parse_tasks."""
         if len(req.items) > cfg.max_batch_size:
@@ -158,9 +162,31 @@ class L0Service:
         ordered_results: dict[int, tuple[FileSymbolGraph, RegisteredLanguage, str]] = {}
         orig_target_by_idx: dict[int, str] = {}
         custom_buckets: dict[str, list[tuple[int, str, RegisteredLanguage, CustomParseItem]]] = {}
+        total_items = len(req.items)
+        progress_cb = report_progress if total_items > 1 else None
+        last_reported = 0
+        if progress_cb is not None:
+            progress_cb(
+                ProgressEvent(
+                    phase="parse",
+                    completed=0,
+                    total=total_items,
+                    message=f"Parsing files (0/{total_items})",
+                )
+            )
 
         for idx, item in enumerate(req.items):
             ctx.cancel_token.raise_if_cancelled()
+            if progress_cb is not None and idx > 0 and (idx - last_reported) >= _PARSE_PROGRESS_STEP:
+                progress_cb(
+                    ProgressEvent(
+                        phase="parse",
+                        completed=idx,
+                        total=total_items,
+                        message=f"Parsing files ({idx}/{total_items})",
+                    )
+                )
+                last_reported = idx
             orig_target_by_idx[idx] = item.target
             try:
                 norm_path, source_bytes = self._load_item_bytes(ctx, item)
@@ -223,6 +249,15 @@ class L0Service:
                     errors[orig_t] = f"parser_task '{tid_str}' omitted graph for '{orig_t}'."
 
         self._apply_post_parse_tasks(ctx, ordered_results, orig_target_by_idx, errors)
+        if progress_cb is not None:
+            progress_cb(
+                ProgressEvent(
+                    phase="parse",
+                    completed=total_items,
+                    total=total_items,
+                    message=f"Parsing files ({total_items}/{total_items})",
+                )
+            )
         final_graphs = tuple(ordered_results[i][0] for i in sorted(ordered_results.keys()))
         return ParseFilesOutput(graphs=final_graphs, errors=errors)
 

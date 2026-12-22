@@ -136,6 +136,71 @@ class TestDevTestRunner(WorkspaceTestFixture):
             )
             self.assertTrue(empty_ok.all_ok)
 
+    @test_timeout(180_000)
+    def test_boolean_filter_expression_selection_and_fast_fail(self) -> None:
+        flt_dir = self.create_mock_source_module("flt_mod")
+        (flt_dir / "tests").mkdir(parents=True, exist_ok=True)
+        (flt_dir / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (flt_dir / "tests" / "test_flt.py").write_text(
+            "from dev.testing import LogicalTestFixture\n"
+            "class FilterCases(LogicalTestFixture):\n"
+            "    def test_case_a(self) -> None: self.assertTrue(True)\n"
+            "    def test_case_b(self) -> None: self.assertTrue(True)\n"
+            "    def test_case_c(self) -> None: self.assertTrue(True)\n"
+            "    def test_order_item(self) -> None: self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+
+        with self.client() as cli:
+            bad_out = cli.call(
+                DEV_TEST_REF,
+                TestModuleInput(name="flt_mod", no_build=True, filter="(foo and"),
+            )
+            assert_outcome_error(
+                self,
+                bad_out,
+                ErrorCode.CODEC_VALIDATION_FAILED,
+                contains="Invalid -k filter expression",
+            )
+
+            or_listed = assert_outcome_ok(
+                self,
+                cli.call(
+                    DEV_TEST_REF,
+                    TestModuleInput(name="flt_mod", list_only=True, no_contract=True, filter="case_a or case_b"),
+                ),
+            )
+            self.assertTrue(or_listed.all_ok)
+            self.assertEqual(
+                {c.node_id for c in or_listed.reports[0].cases},
+                {
+                    "test_flt.py::FilterCases.test_case_a",
+                    "test_flt.py::FilterCases.test_case_b",
+                },
+            )
+
+            compound_run = assert_outcome_ok(
+                self,
+                cli.call(
+                    DEV_TEST_REF,
+                    TestModuleInput(
+                        name="flt_mod",
+                        no_build=True,
+                        no_contract=True,
+                        filter="(case_a or case_b or order) and not case_b",
+                    ),
+                ),
+            )
+            self.assertTrue(compound_run.all_ok, f"Compound -k run failed: {compound_run.render_text()}")
+            self.assertEqual(compound_run.reports[0].passed, 2)
+            self.assertEqual(
+                {c.node_id for c in compound_run.reports[0].cases},
+                {
+                    "test_flt.py::FilterCases.test_case_a",
+                    "test_flt.py::FilterCases.test_order_item",
+                },
+            )
+
     @e2e_test
     @test_timeout(180_000)
     def test_nested_explicit_tracks_all_scopes_and_manual_e2e(self) -> None:

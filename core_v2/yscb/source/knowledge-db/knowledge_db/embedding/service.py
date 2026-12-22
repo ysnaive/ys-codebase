@@ -273,6 +273,11 @@ class EmbeddingService:
     def model_name(self) -> str:
         return self._model_name
 
+    @property
+    def is_model_loaded(self) -> bool:
+        """Return whether the ONNX model instance is already initialized in memory."""
+        return self._model is not None
+
     def _find_local_onnx(self) -> tuple[str, int, int]:
         if not self._vfs.exists(self._cache_uri):
             return ("", 0, 0)

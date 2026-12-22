@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import hashlib
 import json
 from pathlib import PurePosixPath
 import time
 from typing import Literal, Optional
 
-from core.surface.sdk import ErrorCode, SpaceDiffBatch, TaskContext, YscbError
+from core.surface.sdk import ErrorCode, ProgressEvent, SpaceDiffBatch, TaskContext, YscbError
 
 from .grammar_registry import GrammarRegistry, normalize_space_ids
 from .l0_service import L0Service
@@ -30,6 +30,7 @@ from .store import AstStore, build_space_key_match, graph_to_link_record
 
 _CONSUMER_ID: str = "ast"
 _META_CONFIG_HASH_KEY: str = "ast_config_hash"
+_PARSE_PROGRESS_STEP: int = 64
 
 
 def compute_ast_config_hash(
@@ -195,6 +196,8 @@ def _parse_dirty_files(
     l0: L0Service,
     cfg: AstConfig,
     dirty_targets: list[tuple[str, str, str]],
+    *,
+    report_progress: Optional[Callable[[ProgressEvent], None]] = None,
 ) -> tuple[dict[str, tuple[tuple[str, ...], FileSymbolGraph]], dict[str, set[str]]]:
     """Parse deduplicated dirty files via L0Service, reporting vanished unreadable files as deleted."""
     spaces_by_path: dict[str, list[str]] = {}
@@ -210,8 +213,21 @@ def _parse_dirty_files(
 
     parsed_map: dict[str, tuple[tuple[str, ...], FileSymbolGraph]] = {}
     vanished_by_space: dict[str, set[str]] = {}
+    total_files = len(ordered_paths)
+    if total_files == 0:
+        return (parsed_map, vanished_by_space)
+    if report_progress is not None:
+        report_progress(
+            ProgressEvent(
+                phase="parse",
+                completed=0,
+                total=total_files,
+                message=f"Parsing files (0/{total_files})",
+            )
+        )
     batch_sz = max(1, cfg.max_batch_size)
-    for start in range(0, len(ordered_paths), batch_sz):
+    last_reported = 0
+    for start in range(0, total_files, batch_sz):
         ctx.cancel_token.raise_if_cancelled()
         chunk_paths = ordered_paths[start : start + batch_sz]
         items: list[FileParseItem] = []
@@ -230,13 +246,48 @@ def _parse_dirty_files(
                         vanished_by_space.setdefault(sp_id, set()).add(rel_path)
                 continue
             items.append(FileParseItem(target=rel_path, inline_content=raw_text))
-        if not items:
-            continue
-        out = l0.parse_files(ctx, ParseFilesInput(items=tuple(items), include_parts=False), cfg)
-        for g in out.graphs:
-            sp_keys = tuple(spaces_by_path.get(g.file_path, ()))
-            if sp_keys:
-                parsed_map[g.file_path] = (sp_keys, g)
+        done_after_chunk = min(start + len(chunk_paths), total_files)
+        if items:
+            chunk_cb: Optional[Callable[[ProgressEvent], None]] = None
+            if report_progress is not None and len(items) > _PARSE_PROGRESS_STEP:
+                emit_fn = report_progress
+
+                def _forward_chunk_progress(ev: ProgressEvent, base: int = start) -> None:
+                    if ev.completed <= 0 or ev.completed >= ev.total:
+                        return
+                    done_now = min(base + ev.completed, total_files)
+                    emit_fn(
+                        ProgressEvent(
+                            phase="parse",
+                            completed=done_now,
+                            total=total_files,
+                            message=f"Parsing files ({done_now}/{total_files})",
+                        )
+                    )
+
+                chunk_cb = _forward_chunk_progress
+            out = l0.parse_files(
+                ctx,
+                ParseFilesInput(items=tuple(items), include_parts=False),
+                cfg,
+                report_progress=chunk_cb,
+            )
+            for g in out.graphs:
+                sp_keys = tuple(spaces_by_path.get(g.file_path, ()))
+                if sp_keys:
+                    parsed_map[g.file_path] = (sp_keys, g)
+        if report_progress is not None and (
+            done_after_chunk == total_files or (done_after_chunk - last_reported) >= _PARSE_PROGRESS_STEP
+        ):
+            report_progress(
+                ProgressEvent(
+                    phase="parse",
+                    completed=done_after_chunk,
+                    total=total_files,
+                    message=f"Parsing files ({done_after_chunk}/{total_files})",
+                )
+            )
+            last_reported = done_after_chunk
     return (parsed_map, vanished_by_space)
 
 
@@ -249,6 +300,7 @@ def sync_index(
     req: SyncInput,
     *,
     skip_scan: bool = False,
+    report_progress: Optional[Callable[[ProgressEvent], None]] = None,
 ) -> SyncOutput:
     """Execute mathematically equivalent two-phase incremental sync or full rebuild under ast:db lock."""
     t0 = time.monotonic()
@@ -295,6 +347,10 @@ def sync_index(
         target_spaces = configured_spaces
 
     # Ensure SpaceScanner has fresh state for foreground sync; skip in event-driven bg_sync to prevent causal cycles.
+    if report_progress is not None:
+        report_progress(
+            ProgressEvent(phase="scan", completed=0, total=0, message="Scanning workspace spaces...")
+        )
     if not skip_scan:
         for sp_id in target_spaces:
             ctx.cancel_token.raise_if_cancelled()
@@ -376,7 +432,13 @@ def sync_index(
             elapsed_ms=round((time.monotonic() - t0) * 1000.0, 3),
         )
 
-    parsed_map, vanished_by_space = _parse_dirty_files(ctx, l0, cfg, dirty_targets)
+    parsed_map, vanished_by_space = _parse_dirty_files(
+        ctx,
+        l0,
+        cfg,
+        dirty_targets,
+        report_progress=report_progress,
+    )
     for sp_id, vanished_paths in vanished_by_space.items():
         deleted_by_space.setdefault(sp_id, set()).update(vanished_paths)
 
@@ -404,6 +466,15 @@ def sync_index(
                 )
                 dirty_records[fp] = graph_to_link_record(graph, sp_keys[0], is_code, part_mod)
             ctx_files, ctx_bindings, partial_peers, pair_decls = store.load_body_only_context(tx, dirty_records)
+            if report_progress is not None:
+                report_progress(
+                    ProgressEvent(
+                        phase="link",
+                        completed=0,
+                        total=0,
+                        message=f"Linking cross-file symbols ({len(dirty_records)} files)...",
+                    )
+                )
             dirty_edges = run_body_only_link(
                 frozenset(dirty_records.keys()),
                 ctx_files,
@@ -413,6 +484,16 @@ def sync_index(
                 preloaded_pair_decls=pair_decls,
                 cancel_token=ctx.cancel_token,
             )
+            if report_progress is not None:
+                parsed_count = len(parsed_map)
+                report_progress(
+                    ProgressEvent(
+                        phase="commit",
+                        completed=parsed_count,
+                        total=parsed_count,
+                        message="Persisting AST graph...",
+                    )
+                )
             rewritten_edge_files = store.write_edges_diff(
                 tx, dirty_edges, {}, force_files=frozenset(dirty_records.keys())
             )
@@ -441,7 +522,26 @@ def sync_index(
                 )
                 all_records[fp] = graph_to_link_record(graph, sp_keys[0], is_code, part_mod)
 
+            if report_progress is not None:
+                report_progress(
+                    ProgressEvent(
+                        phase="link",
+                        completed=0,
+                        total=0,
+                        message=f"Linking cross-file symbols ({len(all_records)} files)...",
+                    )
+                )
             outcome = run_full_4pass_link(all_records, registry, cancel_token=ctx.cancel_token)
+            if report_progress is not None:
+                parsed_count = len(parsed_map)
+                report_progress(
+                    ProgressEvent(
+                        phase="commit",
+                        completed=parsed_count,
+                        total=parsed_count,
+                        message="Persisting AST graph...",
+                    )
+                )
             store.write_folded_and_bindings(tx, outcome.folded_groups, outcome.import_bindings)
             rewritten_edge_files = store.write_edges_diff(
                 tx,

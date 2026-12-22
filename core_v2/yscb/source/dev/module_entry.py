@@ -124,7 +124,7 @@ class TestGroup(TaskGroup["DevModule"]):
         summary="Run isolated two-tier sandbox tests and Auto-Contract 2.0 on module(s)",
         usage_pros=(
             "預設自動打包 @build 並於閉包模板沙盒執行日常 Logical + Contract 平行測試（強制 -W error::ResourceWarning）",
-            "支援 --e2e / --stress / --perf / --manual / --full / --all-scopes 軌道防火牆、-k 篩選、--list 與反零假綠守門",
+            "支援 --e2e / --stress / --perf / --manual / --full / --all-scopes 軌道防火牆、-k 布林表達式篩選（or/and/not/()）、--list 與反零假綠守門",
         ),
         usage_cons=("預設執行前置 dev build 與靜態預檢（可改用 --no-build 或 --no-check）；失敗沙盒將滾動保留至 cache://dev/sandboxes/",),
         dispatch_mode=DispatchMode.HYBRID,

@@ -43,6 +43,7 @@ from core.foundation import (
     JsonValue,
     ModuleId,
     MutableJsonObject,
+    ProgressEvent,
     SemanticUri,
     SnapshotGen,
     SpaceId,
@@ -138,25 +139,52 @@ def run_space_scan_batches(
                     f"Module '{caller_mod}' is not permitted to scan reserved space '{parsed_sid}'.",
                 )
             _ = require_visible_space_spec(kernel, parsed_sid)
+        ctx.report_progress(
+            ProgressEvent(phase="scan", completed=0, total=1, message=f"Scanning space {space_id}...")
+        )
         raw_batch = kernel.space_scanner.scan(space_id, force=force, cancel_token=ctx.cancel_token)
         batch = filter_caller_diff_batch(kernel, raw_batch)
         batches.append(batch)
         if batch.has_changes:
             changed_spaces.append(str(batch.space_id))
+        ctx.report_progress(
+            ProgressEvent(phase="scan", completed=1, total=1, message=f"Scanned space {batch.space_id}")
+        )
     else:
         all_specs = kernel.space_registry.list_spaces()
-        for s_spec in all_specs:
-            if s_spec.space_id.name in ("gitignore", "readonly"):
-                continue
-            if restricted_caller and not is_space_spec_visible_to_caller(
-                s_spec, all_specs=all_specs, kernel=kernel
-            ):
-                continue
+        target_specs = [
+            s_spec
+            for s_spec in all_specs
+            if s_spec.space_id.name not in ("gitignore", "readonly")
+            and (
+                not restricted_caller
+                or is_space_spec_visible_to_caller(s_spec, all_specs=all_specs, kernel=kernel)
+            )
+        ]
+        total_spaces = len(target_specs)
+        if total_spaces > 0:
+            ctx.report_progress(
+                ProgressEvent(
+                    phase="scan",
+                    completed=0,
+                    total=total_spaces,
+                    message=f"Scanning {total_spaces} spaces...",
+                )
+            )
+        for idx, s_spec in enumerate(target_specs, 1):
             raw_b = kernel.space_scanner.scan(s_spec.space_id, force=force, cancel_token=ctx.cancel_token)
             b = filter_caller_diff_batch(kernel, raw_b)
             batches.append(b)
             if b.has_changes:
                 changed_spaces.append(str(b.space_id))
+            ctx.report_progress(
+                ProgressEvent(
+                    phase="scan",
+                    completed=idx,
+                    total=total_spaces,
+                    message=f"Scanned space {s_spec.space_id}",
+                )
+            )
     if changed_spaces:
         ctx.emit(SPACE_UPDATED_EVENT, SpaceUpdatedEventPayload(spaces=tuple(changed_spaces)))
     return tuple(batches)

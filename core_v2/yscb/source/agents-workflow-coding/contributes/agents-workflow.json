@@ -41,6 +41,22 @@
     "iterate_revision_log": {
       "source": "module://agents-workflow-coding/assets/templates/iterate_revision_log.tmpl.md",
       "description": "Explicitly authorized high-frequency short-cycle iteration log template"
+    },
+    "perf_charter": {
+      "source": "module://agents-workflow-coding/assets/templates/perf_charter.tmpl.md",
+      "description": "Pre-flight readiness audit, invariant boundaries, stop conditions, and developer sign-off charter for code.perf-loop"
+    },
+    "perf_experiment_log": {
+      "source": "module://agents-workflow-coding/assets/templates/perf_experiment_log.tmpl.md",
+      "description": "Step 0 baseline, per-round hypothesis/metric/KEEP-REVERT experiment log, and stop declaration for code.perf-loop"
+    },
+    "perf_deferred_audit": {
+      "source": "module://agents-workflow-coding/assets/templates/perf_deferred_audit.tmpl.md",
+      "description": "Exit B deferred audit ledger for optimization candidates touching invariant behavior, API, or tests"
+    },
+    "perf_summary": {
+      "source": "module://agents-workflow-coding/assets/templates/perf_summary.tmpl.md",
+      "description": "Final regression verification, cumulative performance gains, Exit B disposition, and developer acceptance sign-off"
     }
   },
   "skills": {
@@ -82,6 +98,9 @@
         "code_p06_test.md": "module://agents-workflow-coding/assets/references/plan/code_p06_test.md",
         "code_p07_walkthrough.md": "module://agents-workflow-coding/assets/references/plan/code_p07_walkthrough.md",
         "code_iterate_dev.md": "module://agents-workflow-coding/assets/references/plan/code_iterate_dev.md",
+        "code_perf_preflight.md": "module://agents-workflow-coding/assets/references/plan/code_perf_preflight.md",
+        "code_perf_run.md": "module://agents-workflow-coding/assets/references/plan/code_perf_run.md",
+        "code_perf_review.md": "module://agents-workflow-coding/assets/references/plan/code_perf_review.md",
         "code_research_guides.md": "module://agents-workflow-coding/assets/references/plan/code_research_guides.md",
         "exploration-and-delegation.md": "module://agents-workflow-coding/assets/references/plan/exploration-and-delegation.md"
       }
@@ -106,6 +125,7 @@
     "CODE_P06_GUIDES": { "description": "Host project custom guides for code.p06" },
     "CODE_P07_GUIDES": { "description": "Host project custom guides for code.p07" },
     "CODE_ITERATE_GUIDES": { "description": "Host project custom guides for code.iterate-dev" },
+    "CODE_PERF_LOOP_GUIDES": { "description": "Host project custom benchmark, profiling, and release measurement guides for code.perf-loop" },
     "CODE_RESEARCH_GUIDES": { "description": "Host project custom guides for code.research" },
     "MANUAL_AST_TOOLS": { "description": "Optional search engines stacked onto manual-ast (e.g. knowledge-db)" },
     "MANUAL_AST_GUIDES": { "description": "Host project custom exploration and space-filtering guides for manual-ast" },
@@ -127,7 +147,7 @@
     {
       "token": "PLAN_SELECTION_HINTS",
       "mode": "below",
-      "const": "- **單步可控微調（`aw.revision`）**：嚴守 `<= 100 LOC`、0 Public API 新增／破壞、0 跨模組新依賴。\n- **特別授權高頻短循環（`code.iterate`）**：僅於開發者顯式授權時啟用，豁免 `code.p01`~`p05` 與百行上限並收斂至 `code.p06`/`p07`（詳見 [code_iterate_dev.md](./references/code_iterate_dev.md)）。\n- **正式軟體研發（`code.full`）**：涉及 Public API 變更、跨模組依賴或中大型重構；階段手冊見 [P01](./references/code_p01_requirements.md)、[P02](./references/code_p02_architecture.md)、[P03](./references/code_p03_api_spec.md)、[P04](./references/code_p04_plan.md)、[P05](./references/code_p05_task.md)、[P06](./references/code_p06_test.md)、[P07](./references/code_p07_walkthrough.md)@{if.begin}(config=\"agents-workflow-coding:subagents\", value=\"off\", expect=false)、[委派指引](./references/exploration-and-delegation.md)@{if.end}()；巨型多模組改拆 `aw.sub-plan`（`sub_XX`）。\n- **技術選型與實證調研（`code.research@<topic>`）**：內外部 API 核實與呼叫端衝擊預檢（詳見 [code_research_guides.md](./references/code_research_guides.md)）。\n- **存量代碼／測試集專項純化**：僅由開發者顯式呼叫 @{skill}(\"code-optimizer\") 或 @{skill}(\"test-optimizer\") 啟動。"
+      "const": "- **單步可控微調（`aw.revision`）**：嚴守 `<= 100 LOC`、0 Public API 新增／破壞、0 跨模組新依賴。\n- **特別授權高頻短循環（`code.iterate`）**：僅於開發者顯式授權時啟用，豁免 `code.p01`~`p05` 與百行上限並收斂至 `code.p06`/`p07`（詳見 [code_iterate_dev.md](./references/code_iterate_dev.md)）。\n- **不變性效能優化閉環（`code.perf-loop`）**：外部業務行為、Public API 與既有測試三不變前提下之證據驅動多輪效能實驗（須先通過 3 項專案前置自檢與啟動簽核）；階段手冊見 [前置自檢](./references/code_perf_preflight.md)、[閉環實驗](./references/code_perf_run.md)、[總驗收](./references/code_perf_review.md)。\n- **正式軟體研發（`code.full`）**：涉及 Public API 變更、跨模組依賴或中大型重構；階段手冊見 [P01](./references/code_p01_requirements.md)、[P02](./references/code_p02_architecture.md)、[P03](./references/code_p03_api_spec.md)、[P04](./references/code_p04_plan.md)、[P05](./references/code_p05_task.md)、[P06](./references/code_p06_test.md)、[P07](./references/code_p07_walkthrough.md)@{if.begin}(config=\"agents-workflow-coding:subagents\", value=\"off\", expect=false)、[委派指引](./references/exploration-and-delegation.md)@{if.end}()；巨型多模組改拆 `aw.sub-plan`（`sub_XX`）。\n- **技術選型與實證調研（`code.research@<topic>`）**：內外部 API 核實與呼叫端衝擊預檢（詳見 [code_research_guides.md](./references/code_research_guides.md)）。\n- **存量代碼／測試集專項純化**：僅由開發者顯式呼叫 @{skill}(\"code-optimizer\") 或 @{skill}(\"test-optimizer\") 啟動。"
     },
     {
       "token": "WORKFLOW_DISCUSS_GUIDES",
@@ -152,7 +172,7 @@
     {
       "token": "HOW_TO_YSCB_MODULES",
       "mode": "below",
-      "const": "- **軟體研發組合拳 (`agents-workflow-coding`)**：百行小修 `aw.revision`、顯式授權高頻短循環 `code.iterate`、正式研發 `code.full` + @{skill}(\"auto\")、技術實證 `code.research@<topic>`、結構探索 @{skill}(\"manual-ast\")、測試守門 @{skill}(\"standards-testing\")、存量代碼與測試純化 @{skill}(\"code-optimizer\") / @{skill}(\"test-optimizer\")。"
+      "const": "- **軟體研發組合拳 (`agents-workflow-coding`)**：百行小修 `aw.revision`、顯式授權高頻短循環 `code.iterate`、不變性效能閉環 `code.perf-loop`（須過 3 項專案前置自檢）、正式研發 `code.full` + @{skill}(\"auto\")、技術實證 `code.research@<topic>`、結構探索 @{skill}(\"manual-ast\")、測試守門 @{skill}(\"standards-testing\")、存量代碼與測試純化 @{skill}(\"code-optimizer\") / @{skill}(\"test-optimizer\")。"
     },
     {
       "token": "HOW_TO_CONFIG_MODULES",
@@ -264,6 +284,42 @@
       },
       "outputs": [{ "path": "revision_log.md", "template": "template://iterate_revision_log.tmpl.md" }],
       "gates": ["agents-workflow-coding.gate_iterate_dev"]
+    },
+    "code.perf-preflight": {
+      "title": "效能閉環前置自檢與契約",
+      "summary": "執行三項專案前置自檢、鎖定雙出口不變性紅線與停止條件並取得開發者啟動簽核",
+      "standalone": false,
+      "refs": {
+        "skills": ["manual-ast", "standards-testing"],
+        "docs": ["skill://plan/references/code_perf_preflight.md"]
+      },
+      "outputs": [{ "path": "perf_charter.md", "template": "template://perf_charter.tmpl.md" }],
+      "gates": ["agents-workflow-coding.gate_perf_preflight"]
+    },
+    "code.perf-run": {
+      "title": "不變性效能閉環自治實驗",
+      "summary": "於獨立分支執行 Step 0 基線盤點與多輪證據驅動效能實驗（KEEP/REVERT 與 Exit B deferred_audit 分流）",
+      "standalone": false,
+      "refs": {
+        "skills": ["manual-ast", "standards-testing"],
+        "docs": ["skill://plan/references/code_perf_run.md", "standard://CodeQualityStandards.md"]
+      },
+      "outputs": [
+        { "path": "experiment_log.md", "template": "template://perf_experiment_log.tmpl.md" },
+        { "path": "deferred_audit.md", "template": "template://perf_deferred_audit.tmpl.md" }
+      ],
+      "gates": ["agents-workflow-coding.gate_perf_run"]
+    },
+    "code.perf-review": {
+      "title": "效能閉環回歸總驗收與審計處置",
+      "summary": "執行最終全量回歸驗收、彙整累計量化成果與 Exit B 審計處置清單並取得開發者驗收簽核",
+      "standalone": false,
+      "refs": {
+        "skills": ["standards-testing"],
+        "docs": ["skill://plan/references/code_perf_review.md"]
+      },
+      "outputs": [{ "path": "perf_summary.md", "template": "template://perf_summary.tmpl.md" }],
+      "gates": ["agents-workflow-coding.gate_perf_review"]
     }
   },
   "workflows": {
@@ -283,6 +339,11 @@
       "title": "特別授權高頻迭代工作流",
       "summary": "經開發者顯式授權之高頻短循環源碼開發：豁免 P01~P05 重型前置規格與百行修訂上限，收尾直通 code.p06 與 code.p07 驗收結案",
       "chain": ["code.iterate-dev", "code.p06", "code.p07"]
+    },
+    "code.perf-loop": {
+      "title": "不變性效能優化閉環工作流",
+      "summary": "於外部業務行為、Public API 與既有測試三不變前提下，經三項專案前置自檢與契約簽核後執行證據驅動多輪效能實驗（KEEP/REVERT 與 Exit B deferred_audit 分流）並收斂至最終總驗收",
+      "chain": ["code.perf-preflight", "code.perf-run", "code.perf-review"]
     }
   },
   "wires": [

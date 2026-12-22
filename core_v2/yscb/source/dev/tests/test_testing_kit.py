@@ -32,10 +32,12 @@ from dev.testing import (
     assert_outcome_ok,
     assert_raises_yscb_error,
     assert_yscb_error,
+    compile_filter_expr,
     contract_test,
     e2e_test,
     logical_test,
     manual_test,
+    match_filter_expr,
     non_parallelizable,
     parametrize,
     perf_test,
@@ -390,3 +392,104 @@ class TestWorkspaceIsolatedSandbox(WorkspaceTestFixture):
         self.assertTrue(host_venv.is_dir())
         self.assertTrue(sentinel.is_file())
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "SENTINEL = 'untouched'\n")
+
+
+class TestFilterExpr(LogicalTestFixture):
+    """Verify pytest-style `-k` boolean filter expression parser, precedence, boundaries, and errors."""
+
+    def test_empty_single_term_and_worker_delegate(self) -> None:
+        from dev.testing.worker import _case_matches_filter
+
+        for empty_expr in (None, "", "   \t\n "):
+            self.assertIsNone(compile_filter_expr(empty_expr))
+            self.assertTrue(match_filter_expr("test_a.py::Foo.test_bar", empty_expr))
+            self.assertTrue(_case_matches_filter("test_a.py::Foo.test_bar", empty_expr))
+
+        node = "test_a.py::FooSuite.test_bar_baz"
+        self.assertTrue(match_filter_expr(node, "bar"))
+        self.assertTrue(match_filter_expr(node, "FOOSUITE"))
+        self.assertTrue(match_filter_expr(node, "test_a.py::FooSuite.test_bar"))
+        self.assertFalse(match_filter_expr(node, "qux"))
+        self.assertTrue(_case_matches_filter(node, "foo and not qux"))
+
+    def test_boolean_operators_precedence_and_tight_parens(self) -> None:
+        # Precedence: `a or b and c` == `a or (b and c)`
+        expr_prec = compile_filter_expr("alpha or beta and gamma")
+        self.assertIsNotNone(expr_prec)
+        if expr_prec is not None:
+            self.assertTrue(expr_prec.matches("test_alpha"))
+            self.assertFalse(expr_prec.matches("test_beta"))
+            self.assertTrue(expr_prec.matches("test_beta_gamma"))
+            self.assertFalse(expr_prec.matches("test_delta"))
+
+        # Precedence: `not a and b` == `(not a) and b`
+        self.assertFalse(match_filter_expr("test_alpha_beta", "not alpha and beta"))
+        self.assertTrue(match_filter_expr("test_beta", "not alpha and beta"))
+        self.assertFalse(match_filter_expr("test_gamma", "not alpha and beta"))
+
+        # Case-insensitive operators, double negation, and parentheses override
+        self.assertTrue(match_filter_expr("test_alpha", "(ALPHA OR BETA) AND NOT GAMMA"))
+        self.assertFalse(match_filter_expr("test_alpha_gamma", "(ALPHA OR BETA) AND NOT GAMMA"))
+        self.assertTrue(match_filter_expr("test_foo", "not not foo"))
+        self.assertFalse(match_filter_expr("test_bar", "not not foo"))
+
+        # Tight parentheses without surrounding spaces
+        tight = compile_filter_expr("(alpha or beta)and not(gamma)")
+        self.assertIsNotNone(tight)
+        if tight is not None:
+            self.assertTrue(tight.matches("test_alpha"))
+            self.assertTrue(tight.matches("test_beta"))
+            self.assertFalse(tight.matches("test_beta_gamma"))
+        self.assertFalse(match_filter_expr("test_foo", "not(foo)"))
+        self.assertTrue(match_filter_expr("test_bar", "not(foo)"))
+
+        # Quoted terms preserve spaces and operator words as literal substrings
+        self.assertTrue(match_filter_expr("test_or_case", '"or"'))
+        self.assertFalse(match_filter_expr("test_alpha", '"or"'))
+        self.assertTrue(match_filter_expr("case with space", "'with space' and case"))
+
+    def test_keyword_boundary_protection_ec04(self) -> None:
+        cases = (
+            ("order", "test_order.py::OrderTests.test_create_order", "test_other.py::Other.test_x"),
+            ("android", "test_mobile.py::TestAndroid.test_boot", "test_mobile.py::TestIOS.test_boot"),
+            ("annotate", "test_meta.py::TestMeta.test_annotate", "test_meta.py::TestMeta.test_plain"),
+            ("test_not_found", "test_err.py::ErrTests.test_not_found", "test_err.py::ErrTests.test_found"),
+            (
+                "test_format_and_parse",
+                "test_fmt.py::FmtTests.test_format_and_parse",
+                "test_fmt.py::FmtTests.test_format_only",
+            ),
+        )
+        for term, hit, miss in cases:
+            with self.subTest(term=term):
+                compiled = compile_filter_expr(term)
+                self.assertIsNotNone(compiled)
+                if compiled is not None:
+                    self.assertTrue(compiled.matches(hit))
+                    self.assertFalse(compiled.matches(miss))
+
+        self.assertTrue(match_filter_expr("test_order_android", "order and android and not annotate"))
+        self.assertFalse(match_filter_expr("test_order_annotate", "order and android and not annotate"))
+
+    def test_syntax_errors_ec05(self) -> None:
+        invalid_exprs = (
+            "()",
+            "(a or b",
+            "a or b)",
+            "or a",
+            "a and",
+            "not",
+            "a b",
+            "a (b)",
+            "(a) b",
+            "(a b)",
+            "a not b",
+            "a or and b",
+            "(a or )",
+            '"unterminated',
+            '""',
+        )
+        for bad in invalid_exprs:
+            with self.subTest(expr=bad):
+                with self.assertRaises(ValueError):
+                    compile_filter_expr(bad)

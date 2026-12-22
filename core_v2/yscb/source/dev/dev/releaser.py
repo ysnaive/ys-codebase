@@ -13,7 +13,7 @@ import json
 import secrets
 from typing import Final, Mapping, Optional, Sequence
 
-from core.surface.sdk import DagCycleError, DagNodeSpec, ErrorCode, TaskContext, YscbError, compile_dag
+from core.surface.sdk import DagCycleError, DagNodeSpec, ErrorCode, ProgressEvent, TaskContext, YscbError, compile_dag
 from core.surface.sdk.advanced import ModuleId, SemVer4, VersionConstraint
 
 from .builder import package_module_zip_bytes
@@ -768,8 +768,17 @@ def check_releases(ctx: TaskContext, req: ReleaseCheckInput) -> ReleaseCheckOutp
     _ = validate_check_config(dev_cfg.check)
     _validate_retention_config(dev_cfg.release.retention)
     targets, sibling_set = _resolve_release_targets(ctx, req.name, req.all, cmd_hint="release-check")
+    total_mods = len(targets)
     reports: list[ModuleReleaseCheckReport] = []
-    for mod_id in targets:
+    for idx, mod_id in enumerate(targets):
+        ctx.report_progress(
+            ProgressEvent(
+                phase="validate",
+                completed=idx,
+                total=total_mods,
+                message=f"{mod_id}: validating release gates",
+            )
+        )
         rep, _, _, _, _, _ = _evaluate_single_release_check(
             ctx,
             mod_id,
@@ -779,6 +788,14 @@ def check_releases(ctx: TaskContext, req: ReleaseCheckInput) -> ReleaseCheckOutp
             all_scopes=req.all_scopes,
         )
         reports.append(rep)
+    ctx.report_progress(
+        ProgressEvent(
+            phase="finalize",
+            completed=total_mods,
+            total=total_mods,
+            message=f"validated {total_mods} module(s)",
+        )
+    )
     return ReleaseCheckOutput(reports=tuple(reports))
 
 
@@ -892,8 +909,18 @@ def _release_single_module(
     dry_run: bool,
     with_tests: bool,
     all_scopes: bool,
+    mod_idx: int = 0,
+    total_mods: int = 1,
 ) -> ReleasedModuleRecord:
     """單一模組純淨發布交易：預檢 -> 穿隧升版 -> 編譯打包 -> 寫 index.json -> 清 .changes -> 發射事件；失敗原子回滾。"""
+    ctx.report_progress(
+        ProgressEvent(
+            phase="validate",
+            completed=mod_idx,
+            total=total_mods,
+            message=f"{mod_id}: validating release gates",
+        )
+    )
     rep, target_ver, _bump, urgency, summary, changes = _evaluate_single_release_check(
         ctx,
         mod_id,
@@ -934,6 +961,14 @@ def _release_single_module(
         _write_manifest_tunneled(ctx, mod_id, mf_doc)
         manifest_mutated = True
 
+        ctx.report_progress(
+            ProgressEvent(
+                phase="build",
+                completed=mod_idx,
+                total=total_mods,
+                message=f"{mod_id}: building release archive {target_ver}",
+            )
+        )
         zip_bytes, _compiled, sha256, _contracts, file_count = package_module_zip_bytes(
             ctx,
             mod_id,
@@ -946,6 +981,14 @@ def _release_single_module(
         ctx.vfs.write_bytes_through_readonly(zip_uri, zip_bytes)
         zip_written = True
 
+        ctx.report_progress(
+            ProgressEvent(
+                phase="write_index",
+                completed=mod_idx,
+                total=total_mods,
+                message=f"{mod_id}: updating release index ({target_ver})",
+            )
+        )
         idx_uri, pruned_versions = _update_release_index_tunneled(
             ctx,
             mod_id,
@@ -1037,9 +1080,10 @@ def release_modules(ctx: TaskContext, req: ReleaseModuleInput) -> ReleaseModuleO
             allow_empty=req.sync_launcher,
         )
 
+    total_mods = len(targets)
     failed_modules: set[str] = set()
     results: list[ReleasedModuleRecord] = []
-    for mod_id in targets:
+    for mod_idx, mod_id in enumerate(targets):
         if failed_modules:
             failed_deps = [d for d in _declared_dep_ids(ctx, mod_id) if d in failed_modules]
             if failed_deps:
@@ -1061,6 +1105,8 @@ def release_modules(ctx: TaskContext, req: ReleaseModuleInput) -> ReleaseModuleO
                 dry_run=req.dry_run,
                 with_tests=req.with_tests,
                 all_scopes=req.all_scopes,
+                mod_idx=mod_idx,
+                total_mods=total_mods,
             )
         except YscbError as exc:
             rec = ReleasedModuleRecord(module_id=mod_id, ok=False, error=exc.detail.message)
@@ -1081,6 +1127,14 @@ def release_modules(ctx: TaskContext, req: ReleaseModuleInput) -> ReleaseModuleO
         ctx.vfs.write_text_through_readonly("module.release://yscb.py.sha256", f"{launcher_sha}  yscb.py\n")
         launcher_synced = True
 
+    ctx.report_progress(
+        ProgressEvent(
+            phase="finalize",
+            completed=total_mods,
+            total=total_mods,
+            message=f"released {sum(1 for r in results if r.ok)}/{total_mods} module(s)",
+        )
+    )
     return ReleaseModuleOutput(
         results=tuple(results),
         launcher_synced=launcher_synced,

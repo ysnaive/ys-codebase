@@ -1381,6 +1381,7 @@ class _LazySdkWorkspaceContext(ConfigViewPort):
 
 
 _TRUTHY_SDK_ENV_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+_PROGRESS_EVENT_KEYS: Final[frozenset[str]] = frozenset({"phase", "completed", "total", "message"})
 
 
 def _build_sdk_flight_log_config(config_view: ConfigViewPort) -> FlightLogConfig:
@@ -1812,7 +1813,10 @@ class YscbClient:
                 raise TypeError("on_progress must be callable or None")
 
             def _forward_progress(payload: JsonObject) -> None:
-                decoded = DataclassCodec.decode(ProgressEvent, payload)
+                filtered: dict[str, JsonValue] = {
+                    k: v for k, v in payload.items() if k in _PROGRESS_EVENT_KEYS
+                }
+                decoded = DataclassCodec.decode(ProgressEvent, filtered)
                 if isinstance(decoded, ProgressEvent):
                     on_progress(decoded)
 

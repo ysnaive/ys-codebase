@@ -1,4 +1,4 @@
-"""End-to-end tests for agents-workflow-coding 2.0 (10 pure-SDK gates, code.research wiring, code.iterate, and subagents prune)."""
+"""End-to-end tests for agents-workflow-coding 2.0 (13 pure-SDK gates, code.research wiring, code.iterate, code.perf-loop, and subagents prune)."""
 
 from __future__ import annotations
 
@@ -129,8 +129,21 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
 
             coding_docs_ref = self.sandbox.project_dir / ".agents" / "skills" / "standards-docs" / "references" / "coding-docs.md"
             iterate_ref = self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_iterate_dev.md"
+            perf_pre_ref = self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_perf_preflight.md"
+            perf_run_ref = self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_perf_run.md"
+            perf_rev_ref = self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_perf_review.md"
             self.assertTrue(coding_docs_ref.is_file())
             self.assertTrue(iterate_ref.is_file())
+            self.assertTrue(perf_pre_ref.is_file())
+            self.assertTrue(perf_run_ref.is_file())
+            self.assertTrue(perf_rev_ref.is_file())
+            for pref in (perf_pre_ref, perf_run_ref, perf_rev_ref):
+                ptext = pref.read_text(encoding="utf-8")
+                self.assertNotIn("@{slot}", ptext)
+                self.assertNotIn("@{task}", ptext)
+                self.assertNotIn("@{skill}", ptext)
+            plan_skill_md = (self.sandbox.project_dir / ".agents" / "skills" / "plan" / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("code.perf-loop", plan_skill_md)
             coding_docs_text = coding_docs_ref.read_text(encoding="utf-8")
             self.assertIn("領域概念模型", coding_docs_text)
             self.assertIn("DESIGN_NOTES.md", coding_docs_text)
@@ -153,6 +166,7 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertNotIn("testing-sop", agents_md)
             how_to = (self.sandbox.project_dir / ".agents" / "skills" / "how-to-yscb" / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn("ast outline", how_to)
+            self.assertIn("code.perf-loop", how_to)
             self.assertNotIn("`yscb ast ", how_to)
             self.assertNotIn("@{task}", how_to)
             auto_fp = (self.sandbox.project_dir / ".agents" / "skills" / "auto" / "references" / "code_auto_fastpath.md").read_text(encoding="utf-8")
@@ -485,3 +499,221 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertEqual(c_p7.verdict, "PASS")
             self.assertEqual(c_p7.passed_steps, ("code.p07",))
             self.assertIsNone(c_p7.frontier_step)
+
+    @e2e_test
+    @test_timeout(120000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_code_perf_loop_workflow_and_gates_e2e(self) -> None:
+        with self.client() as cli:
+            r0 = assert_outcome_ok(self, cli.call(_REL_REF, _ReleaseIn()))
+            self.assertTrue(r0.ok, f"Init release errors: {r0.errors}")
+            self.assertEqual(r0.warnings, (), f"Unexpected warnings: {r0.warnings}")
+
+            # 1) code.perf-loop expands cleanly to 3 steps (zero kdb.sync-docs wire)
+            wf_perf = assert_outcome_ok(self, cli.call(_WFS_REF, _WfShowIn(node_ref="code.perf-loop")))
+            self.assertEqual(
+                [ln.split(" ")[1] for ln in wf_perf.lines],
+                ["code.perf-preflight", "code.perf-run", "code.perf-review"],
+            )
+
+            perf_plan = assert_outcome_ok(self, cli.call(_NEW_REF, _PlanNewIn(slug="hotpath_opt", steps=("code.perf-loop",))))
+            pdir = self.sandbox.project_dir / "plans" / perf_plan.plan_rel
+            c_init = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_init.verdict, "NOT_STARTED")
+            self.assertEqual(c_init.frontier_step, "code.perf-preflight")
+
+            # 2) gate_perf_preflight: EC-01 (<3 checks + launch -> FAIL), missing stop -> FAIL,
+            #    valid awaiting -> WAITING_APPROVAL, abort -> FAIL, both -> FAIL, launch -> PASS
+            charter = pdir / "perf_charter.md"
+            charter_tpl = (
+                "# 不變性效能優化閉環契約書 (Performance Loop Charter)\n\n"
+                "> **建立日期**：2026-12-22  \n> **計畫帳本**：[plan.md](./plan.md)  \n\n"
+                "## 1. 專案前置自檢 (Pre-Flight Readiness Audit)\n\n"
+                "- [x] **測試防護網完備**：full suite 48/48 passed\n"
+                "- [x] **可重現效能分析與量測能力**：bench runner 5-run median P50=24.2ms\n"
+                "- [{chk3}] **Git 隔離與乾淨工作樹**：clean main -> branch perf/hotpath\n\n"
+                "## 2. 優化範圍與雙出口不變性紅線 (Scope & Invariant Boundaries)\n\n"
+                "- **In-Scope**：`src/engine.py` parser hot loop\n"
+                "- **Out-of-Scope**：`tests/` read-only, Public API frozen\n\n"
+                "## 3. 停止條件與 KEEP/REVERT 保留門檻 (Stop Conditions & Keep Thresholds)\n\n"
+                "- [{stop1}] **時間上限**：60 分鐘\n"
+                "- [ ] **輪次上限**：不啟用\n"
+                "- [ ] **連續收斂停機**：不啟用\n"
+                "- [ ] **目標達標停機**：不啟用\n"
+                "- **KEEP / REVERT 保留門檻**：中位數加速 >= 5% 且回歸 100% 通過\n\n"
+                "## 4. 開發者啟動簽核 (Developer Launch Sign-Off)\n\n"
+                "- [{launch}] `[授權啟動]`：授權啟動 `code.perf-run`\n"
+                "- [{abort}] `[自檢未過／中止]`：中止閉環\n"
+            )
+            # EC-01: checked launch with only 2/3 preflight items -> FAIL
+            charter.write_text(charter_tpl.format(chk3=" ", stop1="x", launch="x", abort=" "), encoding="utf-8")
+            c_ec01 = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_ec01.verdict, "FAIL")
+            self.assertTrue(any(i.category == "PREFLIGHT_READINESS" for i in c_ec01.issues))
+
+            # Missing stop condition -> FAIL
+            charter.write_text(charter_tpl.format(chk3="x", stop1=" ", launch="x", abort=" "), encoding="utf-8")
+            c_nostop = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_nostop.verdict, "FAIL")
+            self.assertTrue(any(i.category == "STOP_CONDITION" for i in c_nostop.issues))
+
+            # Valid charter awaiting sign-off -> WAITING_APPROVAL
+            charter.write_text(charter_tpl.format(chk3="x", stop1="x", launch=" ", abort=" "), encoding="utf-8")
+            c_wait_pre = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_wait_pre.verdict, "IN_PROGRESS")
+            self.assertEqual(c_wait_pre.status_label, "WAITING_APPROVAL")
+
+            # Abort checked -> FAIL
+            charter.write_text(charter_tpl.format(chk3="x", stop1="x", launch=" ", abort="x"), encoding="utf-8")
+            c_abort = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_abort.verdict, "FAIL")
+            self.assertTrue(any(i.category == "PREFLIGHT_ABORTED" for i in c_abort.issues))
+
+            # Both launch and abort checked -> FAIL
+            charter.write_text(charter_tpl.format(chk3="x", stop1="x", launch="x", abort="x"), encoding="utf-8")
+            c_both_pre = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_both_pre.verdict, "FAIL")
+            self.assertTrue(any(i.category == "SIGN_OFF" for i in c_both_pre.issues))
+
+            # Valid + launch checked -> PASS -> advances to code.perf-run
+            charter.write_text(charter_tpl.format(chk3="x", stop1="x", launch="x", abort=" "), encoding="utf-8")
+            c_pre_ok = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_pre_ok.passed_steps, ("code.perf-preflight",))
+            self.assertEqual(c_pre_ok.frontier_step, "code.perf-run")
+
+            # 3) gate_perf_run: missing deferred_audit -> FAIL, EC-02 active -> IN_PROGRESS, complete -> PASS
+            exp_log = pdir / "experiment_log.md"
+            def_audit = pdir / "deferred_audit.md"
+            exp_tpl = (
+                "# 效能優化閉環實驗日誌 (Performance Experiment Log)\n\n"
+                "> **建立日期**：2026-12-22  \n> **計畫帳本**：[plan.md](./plan.md)  \n\n"
+                "## 0. Step 0 基線盤點與熱點表 (Baseline & Hotspot Inventory)\n\n"
+                "- **實驗隔離分支**：`perf/hotpath` @ `a1b2c3d`\n"
+                "- **基線數據**：P50 = 24.2ms；Top1 熱點 `parse_frame` (62%)\n\n"
+                "## 1. 迭代紀錄總表 (Iteration Summary Table)\n\n"
+                "| 輪次 | UTC 時間 | 類型 | 目標模組 / 符號 | 假設摘要 | 關鍵指標 (Before -> After) | 回歸守門 | 裁決 | Commit |\n"
+                "| :--- | :---: | :---: | :--- | :--- | :--- | :---: | :---: | :---: |\n"
+                "| R01 | 10:15 | Exit A | `src/engine.py::parse_frame` | 預編譯狀態查表 | 24.2ms -> 18.9ms (-21.9%) | Passed (48/48) | KEEP | `d4e5f6a` |\n"
+                "| R02 | 10:28 | Exit A | `src/engine.py::emit` | 批次緩衝寫入 | 18.9ms -> 18.7ms (-1.0%) | Passed (48/48) | REVERT | — |\n\n"
+                "## 2. 逐輪詳細紀錄 (Per-Round Detailed Notes)\n\n"
+                "R01 預編譯查表顯著減少熱迴圈分支並保留；R02 增益低於 5% 門檻已還原代碼。\n\n"
+                "## 3. 停機原因與收官宣告 (Stop Reason & Loop Closure)\n\n"
+                "{sec3}\n"
+            )
+            exp_log.write_text(exp_tpl.format(sec3=""), encoding="utf-8")
+            c_no_audit = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_no_audit.verdict, "FAIL")
+            self.assertTrue(any(i.category == "COMPANION" for i in c_no_audit.issues))
+
+            def_audit.write_text(
+                "# 延後審計清單 (Deferred Audit — Exit B)\n\n"
+                "> **建立日期**：2026-12-22  \n> **計畫帳本**：[plan.md](./plan.md)  \n\n"
+                "## 1. 待審計總覽表 (Deferred Audit Summary)\n\n"
+                "| 編號 | 類別 | 目標模組 / 符號 | 實測熱點摘要 | 觸及不變性原因 | 預估效益 |\n"
+                "| :--- | :--- | :--- | :--- | :--- | :--- |\n"
+                "| 無待審計項目 | — | — | — | — | — |\n\n"
+                "## 2. 詳細條目 (Detailed Entries)\n\n無待審計項目。\n",
+                encoding="utf-8",
+            )
+            # EC-02: blank §3 or Pending/placeholder §3 -> IN_PROGRESS
+            c_ec02_blank = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_ec02_blank.verdict, "IN_PROGRESS")
+            self.assertEqual(c_ec02_blank.frontier_step, "code.perf-run")
+
+            exp_log.write_text(exp_tpl.format(sec3="[待填寫：實驗收官時填寫]"), encoding="utf-8")
+            c_ec02_ph = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_ec02_ph.verdict, "IN_PROGRESS")
+
+            # Unfinished row with prose 'keep' in hypothesis must NOT pass as KEEP verdict
+            exp_bad_row = exp_tpl.replace(
+                "| R01 | 10:15 | Exit A | `src/engine.py::parse_frame` | 預編譯狀態查表 | 24.2ms -> 18.9ms (-21.9%) | Passed (48/48) | KEEP | `d4e5f6a` |\n"
+                "| R02 | 10:28 | Exit A | `src/engine.py::emit` | 批次緩衝寫入 | 18.9ms -> 18.7ms (-1.0%) | Passed (48/48) | REVERT | — |",
+                "| R01 | 10:15 | Exit A | `src/engine.py::parse_frame` | keep buffer warm | 24.2ms -> TBD | Pending | Pending | — |",
+            )
+            exp_log.write_text(
+                exp_bad_row.format(sec3="觸發「時間上限 (60 分鐘)」停止條件，正式收官。"),
+                encoding="utf-8",
+            )
+            c_bad_verdict = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_bad_verdict.verdict, "FAIL")
+            self.assertTrue(any(i.category == "EXPERIMENT_LOG" for i in c_bad_verdict.issues))
+
+            # Concrete stop reason -> PASS -> advances to code.perf-review
+            exp_log.write_text(
+                exp_tpl.format(sec3="觸發「時間上限 (60 分鐘)」停止條件，累計 2 輪（1 KEEP / 1 REVERT），正式收官移交 code.perf-review。"),
+                encoding="utf-8",
+            )
+            c_run_ok = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_run_ok.passed_steps, ("code.perf-run",))
+            self.assertEqual(c_run_ok.frontier_step, "code.perf-review")
+
+            # 4) gate_perf_review: unresolved Failed -> FAIL, awaiting -> WAITING_APPROVAL,
+            #    reject -> FAIL, both -> FAIL, approved -> PASS
+            summary = pdir / "perf_summary.md"
+            summary_tpl = (
+                "# 效能優化閉環總驗收報告 (Performance Loop Summary)\n\n"
+                "> **建立日期**：2026-12-22  \n> **計畫帳本**：[plan.md](./plan.md)  \n\n"
+                "## 1. 最終全量回歸驗收證據 (Final Regression Verification)\n\n"
+                "- **全量回歸結果**：{reg_status}\n"
+                "- **`tests/` 唯讀不變確認**：`git diff --name-only a1b2c3d..HEAD` 確認 `tests/` 0 異動\n"
+                "- **分支與差異**：`perf/hotpath` (`1 file changed, 18 insertions(+), 12 deletions(-)`)\n\n"
+                "## 2. 累計量化成果總覽 (Cumulative Quantitative Results)\n\n"
+                "- **迭代統計**：共 2 輪（1 KEEP / 1 REVERT / 0 Exit B）\n"
+                "- **核心指標**：P50 24.2ms -> 18.9ms (-21.9%)\n"
+                "- **KEEP Commit**：`d4e5f6a` 預編譯狀態查表\n\n"
+                "## 3. Deferred Audit (Exit B) 審計處置清單 (Exit B Disposition)\n\n"
+                "- 無待審計項目。\n\n"
+                "## 4. 開發者驗收簽核 (Developer Acceptance Sign-Off)\n\n"
+                "- [{approve}] `[驗收通過]`：確認全量回歸全綠與量化成果達標\n"
+                "- [{reject}] `[退回重修]`：退回重修\n"
+            )
+            # Unresolved Failed status in §1 (exact & prose count) -> FAIL
+            summary.write_text(summary_tpl.format(reg_status="Failed", approve=" ", reject=" "), encoding="utf-8")
+            c_reg_fail = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_reg_fail.verdict, "FAIL")
+            self.assertTrue(any(i.category == "REGRESSION_EVIDENCE" for i in c_reg_fail.issues))
+
+            summary.write_text(
+                summary_tpl.format(reg_status="`pytest` -> 120 passed, 3 failed", approve=" ", reject=" "),
+                encoding="utf-8",
+            )
+            c_reg_fail_cnt = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_reg_fail_cnt.verdict, "FAIL")
+            self.assertTrue(any(i.category == "REGRESSION_EVIDENCE" for i in c_reg_fail_cnt.issues))
+
+            # Awaiting sign-off -> WAITING_APPROVAL
+            summary.write_text(
+                summary_tpl.format(reg_status="48/48 passed, 0 failed", approve=" ", reject=" "),
+                encoding="utf-8",
+            )
+            c_rev_wait = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_rev_wait.verdict, "IN_PROGRESS")
+            self.assertEqual(c_rev_wait.status_label, "WAITING_APPROVAL")
+
+            # Rejected -> FAIL
+            summary.write_text(
+                summary_tpl.format(reg_status="48/48 passed, 0 failed", approve=" ", reject="x"),
+                encoding="utf-8",
+            )
+            c_rev_rej = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_rev_rej.verdict, "FAIL")
+            self.assertTrue(any(i.category == "REVIEW_REJECTED" for i in c_rev_rej.issues))
+
+            # Both checked -> FAIL
+            summary.write_text(
+                summary_tpl.format(reg_status="48/48 passed, 0 failed", approve="x", reject="x"),
+                encoding="utf-8",
+            )
+            c_rev_both = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_rev_both.verdict, "FAIL")
+            self.assertTrue(any(i.category == "SIGN_OFF" for i in c_rev_both.issues))
+
+            # Approved -> PASS
+            summary.write_text(
+                summary_tpl.format(reg_status="48/48 passed, 0 failed", approve="x", reject=" "),
+                encoding="utf-8",
+            )
+            c_rev_ok = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_rev_ok.verdict, "PASS")
+            self.assertEqual(c_rev_ok.passed_steps, ("code.perf-review",))
+            self.assertIsNone(c_rev_ok.frontier_step)

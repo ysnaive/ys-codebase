@@ -10,16 +10,17 @@ from dataclasses import dataclass, field
 import hashlib
 import threading
 import time
-from typing import Callable, Generic, Iterator, Optional, Sequence, TypeVar
+from typing import Callable, Final, Generic, Iterator, Optional, Sequence, TypeVar
 
 from core.execution.runtime.contracts import DEFAULT_CACHE_DIRNAME, LOCKS_SUBDIR, ConcurrencyMode, ExecutionPriority
 from core.execution.runtime.services import resolve_active_profiler
 from core.filesystem.fs import FileLock, resolve_contained_subpath
 from core.foundation.errors import ErrorCode, YscbError
 from core.foundation.observability import CancellationToken, ms_to_safe_sec
-from core.foundation.primitives import HostPath, TaskId, invoke_observer_safely, require_non_none
+from core.foundation.primitives import HostPath, JsonObject, JsonValue, TaskId, invoke_observer_safely, require_non_none
 
 TResult = TypeVar("TResult")
+_MAX_LOCK_WAITERS_SNAPSHOT: Final[int] = 32
 
 
 class PriorityHandle:
@@ -210,6 +211,7 @@ class _ActiveHolder:
     call_tree_id: str = ""
     deadline: Optional[float] = None
     os_lock_live: bool = False
+    acquired_at: float = field(default_factory=time.monotonic)
     self_exit_guard: Optional[threading.Event] = None
     lingering_guards: list[threading.Event] = field(default_factory=list)
 
@@ -229,6 +231,7 @@ class _QueuedWaiter:
     seq: int
     holder: _ActiveHolder
     wake_event: threading.Event = field(default_factory=threading.Event)
+    enqueued_at: float = field(default_factory=time.monotonic)
     aborted_preempt: bool = False
     promoted: bool = False
 
@@ -472,6 +475,7 @@ def _release_and_promote_next_locked(bucket: _ResourceBucket, holder: _ActiveHol
             while bucket.waiters:
                 nxt = bucket.waiters.pop(0)
                 if not nxt.aborted_preempt:
+                    nxt.holder.acquired_at = time.monotonic()
                     bucket.active, nxt.promoted = nxt.holder, True
                     nxt.wake_event.set()
                     break
@@ -625,6 +629,58 @@ class ResourceCoordinator:
                 bucket = _ResourceBucket()
                 self._buckets[bkey] = bucket
             return bucket
+
+    def snapshot_active_locks(self) -> tuple[JsonObject, ...]:
+        """無參->依_map_lock->桶鎖序複製活躍鎖與等待者純值快照->回排序元組"""
+        with self._map_lock:
+            bucket_items = sorted(self._buckets.items(), key=lambda kv: (kv[0][1], kv[0][0]))
+        now = time.monotonic()
+        snapshots: list[JsonObject] = []
+        for (_ws_key, rkey), bucket in bucket_items:
+            with bucket.cond:
+                active = bucket.active
+                if active is None and not bucket.waiters:
+                    continue
+                fg_count = 0
+                bg_count = 0
+                waiters_out: list[JsonValue] = []
+                for w in bucket.waiters:
+                    if w.aborted_preempt:
+                        continue
+                    w_prio = w.holder.priority_handle.current
+                    if w_prio == ExecutionPriority.FOREGROUND:
+                        fg_count += 1
+                    else:
+                        bg_count += 1
+                    if len(waiters_out) < _MAX_LOCK_WAITERS_SNAPSHOT:
+                        waiters_out.append(
+                            {
+                                "turn_id": w.holder.turn_id,
+                                "trace_id": w.holder.call_tree_id or w.holder.turn_id,
+                                "task_id": str(w.holder.call_stack[-1][1]) if w.holder.call_stack else "",
+                                "priority": w_prio.value,
+                                "mode": w.holder.mode.value,
+                                "waited_ms": max(0, int((now - w.enqueued_at) * 1000.0)),
+                            }
+                        )
+                if active is None and fg_count == 0 and bg_count == 0:
+                    continue
+                snapshots.append(
+                    {
+                        "resource_key": rkey,
+                        "mode": active.mode.value if active is not None else "",
+                        "holder_turn_id": active.turn_id if active is not None else "",
+                        "holder_trace_id": (active.call_tree_id or active.turn_id) if active is not None else "",
+                        "holder_task_id": str(active.call_stack[-1][1]) if (active is not None and active.call_stack) else "",
+                        "holder_priority": active.priority_handle.current.value if active is not None else "",
+                        "held_ms": max(0, int((now - active.acquired_at) * 1000.0)) if active is not None else 0,
+                        "reentry_depth": len(bucket.serial_stack_chain),
+                        "foreground_waiters": fg_count,
+                        "background_waiters": bg_count,
+                        "waiters": waiters_out,
+                    }
+                )
+        return tuple(snapshots)
 
     def execute(
         self, spec: ResourceAcquireSpec,

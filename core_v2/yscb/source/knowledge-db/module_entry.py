@@ -15,6 +15,7 @@ from core.surface.sdk import (
     Module,
     ModuleDatabase,
     ModuleEnv,
+    ProgressEvent,
     SecurityTier,
     TaskContext,
     TaskRef,
@@ -426,7 +427,23 @@ class KnowledgeDbModule(Module):
     def model_download(self, req: ModelDownloadInput, ctx: TaskContext) -> ModelDownloadOutput:
         cfg = ctx.load_config(KnowledgeDBConfig)
         emb = self._get_embedding_service(ctx, cfg)
+        ctx.report_progress(
+            ProgressEvent(
+                phase="model_download",
+                completed=0,
+                total=0,
+                message=f"Downloading ONNX embedding model '{emb.model_name}'...",
+            )
+        )
         res = emb.download_model(force=req.force)
+        ctx.report_progress(
+            ProgressEvent(
+                phase="model_download",
+                completed=1,
+                total=1,
+                message="Embedding model ready",
+            )
+        )
         return ModelDownloadOutput(
             model_name=res.model_name,
             cache_uri=res.cache_uri,

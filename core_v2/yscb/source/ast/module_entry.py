@@ -240,7 +240,8 @@ class AstModule(Module):
     def parse_files(self, req: ParseFilesInput, ctx: TaskContext) -> ParseFilesOutput:
         """Stateless L0 single-file/batch semantic parser."""
         cfg = ctx.load_config(AstConfig)
-        return self._get_l0(ctx).parse_files(ctx, req, cfg)
+        report_progress = ctx.report_progress if len(req.items) > 1 else None
+        return self._get_l0(ctx).parse_files(ctx, req, cfg, report_progress=report_progress)
 
     @task(cli=None, name="ast.query_regions", summary="Fast L0 SyntaxRegion extraction skipping symbol trees and post_parse_tasks", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=None)
     def query_regions(self, req: QueryRegionsInput, ctx: TaskContext) -> QueryRegionsOutput:
@@ -322,7 +323,15 @@ class AstModule(Module):
     def sync(self, req: SyncInput, ctx: TaskContext) -> SyncOutput:
         """Foreground incremental or rebuild L1 synchronization under ast:db PREEMPT lock."""
         cfg = ctx.load_config(AstConfig)
-        return sync_index(ctx, self._require_store(), self._get_registry(ctx), self._get_l0(ctx), cfg, req)
+        return sync_index(
+            ctx,
+            self._require_store(),
+            self._get_registry(ctx),
+            self._get_l0(ctx),
+            cfg,
+            req,
+            report_progress=ctx.report_progress,
+        )
 
     @task(
         cli=None,
@@ -561,7 +570,16 @@ class AstModule(Module):
         """Execute incremental background sync under serialized ast:db lock with skip_scan=True and cooperative cancel."""
         cfg = ctx.load_config(AstConfig)
         reg = self._get_registry(ctx)
-        return sync_index(ctx, self._require_store(), reg, self._get_l0(ctx), cfg, req, skip_scan=True)
+        return sync_index(
+            ctx,
+            self._require_store(),
+            reg,
+            self._get_l0(ctx),
+            cfg,
+            req,
+            skip_scan=True,
+            report_progress=ctx.report_progress,
+        )
 
     @task(
         cli=("clean",),

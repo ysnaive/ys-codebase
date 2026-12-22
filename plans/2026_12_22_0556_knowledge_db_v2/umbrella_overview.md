@@ -31,13 +31,15 @@
 | **sub_03** | `sub_03_kdb_governance_entry_and_aw_assets` | Full Track | `Completed` | `governance/`（BOM/CRLF、雙表分流、GFM Slug、`D1`~`D4` + `AST_TRAVERSE_EDGES_REF` 繼承鏈）、`module_entry.py`（13 CLI `@task`、`bg_sync` 兩段事件、`macro_spaces_table`、`gate_sync_docs`）、`contributes/agents-workflow.json` + 正交 `assets/skills/knowledge-db/` |
 | **sub_04** | `sub_04_kdb_tests_and_scenarios_e2e` | Full Track | `Completed` | 1:1 子系統測試集、`S01`~`S06` E2E、無 `agents-workflow` 孤立載入驗證、`dev check --strict`、`knowledge-db@build` 本機安裝、Pre-UX 盲審與 Windows 原生統一驗收守門 |
 | **sub_05** | `sub_05_ecosystem_wiring_and_living_spec_promotion` | Full Track | `Completed` | 尾部外部遷移：`core`/`ast`/`agents-workflow` 零耦合詞典與空間貢獻、`P06->kdb.sync_docs->P07` 對齊、v1-vs-v2 盲審 P0+P1+P2 全 8 項修補、母倉 dogfooding 與 `kdb.md` 活規格轉正 |
-| **sub_06** | `sub_06_full_stack_ab_regression_benchmark` | Revision | `Paused` | 總遷移前全棧雙模（1.x vs 2.0 完整棧：`core`+`ast`+`aw`+`aw-coding`+`kdb`）A/B 防退化終測：REV-01 全棧沙盒佈建完成，因 `ast` 2.0 大倉連結器瓶頸暫停交接（`handoff.md`） |
+| **sub_06** | `sub_06_full_stack_ab_regression_benchmark` | Revision | `In Progress` | 總遷移前全棧雙模（1.x vs 2.0 完整棧：`core`+`ast`+`aw`+`aw-coding`+`kdb`）A/B 防退化終測：於 `yslib.net @ 7a7e6611` 同步最新 2.0 引擎、效能優化、21 顆重構技能與 CLI 進度串流後執行 Layer A + Layer B 終測 |
 | **sub_07** | `sub_07_v1_v2_performance_pitfall_audit` | Research | `Completed` | v1 歷史效能坑點考古與 v2 全棧（`core`/`ast`/`kdb`/`aw`/`dev`）3,000+ 檔大倉效能與演算法複雜度深度審計（`R01` 檢出 14 P0 / 18 P1 / 20 P2，裁定出口 ① 三波實作） |
 | **sub_08** | `sub_08_wave_a_core_and_ast_perf` | Full Track | `Completed` | Wave A 基礎乘數與連結器效能攻堅：`core`（`CORE-P0-1..5` + `P1-1..2` + `P2`）與 `ast`（`AST-P0-1..3` + `P1-1..8` + 關鍵 `P2` + 1,500 檔 C# 基準 `264.1ms`） |
 | **sub_09** | `sub_09_wave_b_kdb_perf` | Full Track | `Completed` | Wave B `knowledge-db` 大倉檢索／同步／治理效能攻堅：`KDB-P0-1..6` + `P1-1..5` + `P2-1..5`（穩態熱搜尋 `482ms`、38k 向量矩陣快取 + `mark_generation_bumped`、Stage 1 `executemany`、Stage 2 讓位續跑、批次 `docs check`） |
 | **sub_10** | `sub_10_wave_c_aw_dev_perf_and_benchmarks` | Full Track | `Completed` | Wave C 工具鏈體驗與收尾：`AW-P1-1..2`（`aw release` 短路 `written=0`）、`AW-P2-2`、`DEV-P1-1`、`DEV-P2-4`、全棧 5 模組熱部署、Pre-UX 盲審與統一 Windows 全棧 6 模組回歸驗收通過 |
 | **sub_11** | `sub_11_aw_v2_engine_schema_and_iterate_workflow` | Full Track | `Completed` | 純 2.0 工作流引擎與 Schema 升級：`steps`/`workflows`/`wires` 全棧統一、全小寫 `kebab-case`、`<step-id>[@<param>][#<key>]`、`plan.md`（`Timeline` 相對連結 + `Changelog`）、`aw.sub-plan`（退役 `umbrella_overview`）、`aw.close` 三態、`code.iterate`、Skill `kind`/`trigger` 與 `@{aw.workflows_catalog}()` |
 | **sub_12** | `sub_12_fullstack_v2_skill_architecture_refactor` | Full Track | `Completed` | 全倉 21 顆 Skill 2.0 心智架構重構與純淨化：`plan` 合一、退役頂層 `research`、`standards-docs` 去領域滲漏（`coding-docs.md`）、五大系列命名遷移、`AGENTS.md` 極簡 3 條路由、Phase 2 八項防線補位與全棧回歸驗收 |
+| **sub_13** | `sub_13_perf_loop_and_dev_core_todos` | Full Track | `Completed` | 新增 `code.perf-loop` 不變性效能優化閉環工作流（`agents-workflow-coding`）並批次實作 `TODO-33`（Core 2.0 Daemon 活體現場檢視）與 `TODO-41`（`dev test -k` pytest 風格布林篩選解析器） |
+| **sub_14** | `sub_14_cli_progress_streaming_and_long_tasks` | Full Track | `Completed` | 晉升並落地 `cli_progress_streaming_and_console_contract`（Stage 1 Runtime 進度包絡＋`CliProgressRenderer` 雙模 8 Hz 單行定格／10s 低頻心跳渲染；Stage 2 全棧 `core`/`dev`/`ast`/`knowledge-db` >10s 長任務進度回報） |
 
 ---
 
@@ -55,3 +57,7 @@
 - [x] **里程碑 10 (`sub_10`)**：完成 Wave C（`agents-workflow` + `dev` P1/P2 優化、全棧 `@build` 熱部署與統一 `P06` 驗收守門）
 - [x] **里程碑 11 (`sub_11`)**：完成純 2.0 工作流引擎與 Schema 升級（`steps`/`workflows`/`wires`、`plan.md`、`@param#key`、`aw.sub-plan`、`aw.close`、`code.iterate`、`@{aw.workflows_catalog}()`）
 - [x] **里程碑 12 (`sub_12`)**：完成全倉 21 顆 Skill 2.0 心智架構重構、底座純淨化、`AGENTS.md` 極簡 3 條路由與全棧 Windows 驗收守門
+- [x] **里程碑 13 (`sub_13`)**：落地 `code.perf-loop` 效能閉環工作流與 `TODO-33`（Daemon 活體檢視）/`TODO-41`（`dev test -k` 布林篩選）並通過全棧回歸驗收
+- [x] **里程碑 14 (`sub_14`)**：落地 CLI 雙模進度串流契約（`CliProgressRenderer` + Runtime 包絡）與全棧 4 模組 >10s 長任務進度回報並通過全棧回歸驗收
+- `sub_13_perf_loop_and_dev_core_todos`
+- `sub_14_cli_progress_streaming_and_long_tasks`

@@ -12,7 +12,7 @@ import json
 from typing import Final, Mapping, Optional
 import zipfile
 
-from core.surface.sdk import ErrorCode, TaskContext, YscbError
+from core.surface.sdk import ErrorCode, ProgressEvent, TaskContext, YscbError
 from core.surface.sdk.advanced import JsonValue, ModuleId
 
 from .checker import check_single_module, validate_check_config
@@ -73,6 +73,7 @@ def package_module_zip_bytes(
     run_check: bool,
     sibling_modules: frozenset[str],
     check_config: Optional[CheckConfig],
+    report_sub_stages: bool = False,
 ) -> tuple[bytes, CompileContractsReply, str, tuple[str, ...], int]:
     """編譯模組三契約並於記憶體組裝確定性 Zip（for_release=True 時排除 tests/ 並強制 ≤ 20 MiB）。"""
     src_root = f"module.source://{mod_id}"
@@ -82,6 +83,10 @@ def package_module_zip_bytes(
             f"Module source directory not found: {src_root}",
         )
     if run_check:
+        if report_sub_stages:
+            ctx.report_progress(
+                ProgressEvent(phase="check", completed=0, total=3, message=f"{mod_id}: running pre-build check")
+            )
         report = check_single_module(
             ctx,
             mod_id,
@@ -97,6 +102,10 @@ def package_module_zip_bytes(
                 f"Pre-build static check failed for '{mod_id}' ({report.fail_count} fail(s)): {first_msg}",
                 remediation=f"Run 'yscb dev check {mod_id}' for full diagnostics or pass --no-check to bypass.",
             )
+    if report_sub_stages:
+        ctx.report_progress(
+            ProgressEvent(phase="contracts", completed=1, total=3, message=f"{mod_id}: compiling contracts")
+        )
     outcome = ctx.call(
         CORE_COMPILE_CONTRACTS_REF,
         CompileContractsRequest(module_id=mod_id, source_uri=src_root),
@@ -107,6 +116,11 @@ def package_module_zip_bytes(
             raise YscbError(err.code, err.message, remediation=err.remediation)
         raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Failed to compile contracts for module '{mod_id}'.")
     compiled = outcome.value
+
+    if report_sub_stages:
+        ctx.report_progress(
+            ProgressEvent(phase="pack", completed=2, total=3, message=f"{mod_id}: packaging archive")
+        )
 
     ignore_patterns: list[str] = list(_BUILTIN_BUILD_EXCLUDES)
     if for_release:
@@ -166,6 +180,7 @@ def _build_single_module(
     run_check: bool,
     sibling_modules: frozenset[str],
     check_config: Optional[CheckConfig],
+    report_sub_stages: bool = False,
 ) -> BuiltModuleRecord:
     """建置單一源碼模組為 module.build://<mod>/<ver>.build.zip（預檢或編譯失敗時不清除既有產物）。"""
     zip_bytes, compiled, digest, emitted_contracts, file_count = package_module_zip_bytes(
@@ -175,6 +190,7 @@ def _build_single_module(
         run_check=run_check,
         sibling_modules=sibling_modules,
         check_config=check_config,
+        report_sub_stages=report_sub_stages,
     )
 
     build_dir_uri = f"module.build://{mod_id}"
@@ -222,8 +238,12 @@ def build_modules(ctx: TaskContext, req: BuildModuleInput) -> BuildModuleOutput:
                 ErrorCode.BUSINESS_FAILURE,
                 "No buildable modules (containing manifest.json) found under module.source://.",
             )
+        total_mods = len(discovered)
         records: list[BuiltModuleRecord] = []
-        for mod_id in discovered:
+        for idx, mod_id in enumerate(discovered):
+            ctx.report_progress(
+                ProgressEvent(phase="build", completed=idx, total=total_mods, message=f"building {mod_id}")
+            )
             try:
                 records.append(
                     _build_single_module(
@@ -233,10 +253,14 @@ def build_modules(ctx: TaskContext, req: BuildModuleInput) -> BuildModuleOutput:
                         run_check=run_check,
                         sibling_modules=sibling_set,
                         check_config=check_cfg,
+                        report_sub_stages=(total_mods == 1),
                     )
                 )
             except YscbError as exc:
                 records.append(BuiltModuleRecord(module_id=mod_id, ok=False, error=exc.detail.message))
+        ctx.report_progress(
+            ProgressEvent(phase="build", completed=total_mods, total=total_mods, message=f"built {total_mods} module(s)")
+        )
         return BuildModuleOutput(results=tuple(records))
 
     try:
@@ -246,6 +270,7 @@ def build_modules(ctx: TaskContext, req: BuildModuleInput) -> BuildModuleOutput:
             ErrorCode.CODEC_VALIDATION_FAILED,
             f"Invalid module name '{clean_name}': {exc}",
         ) from exc
+    ctx.report_progress(ProgressEvent(phase="build", completed=0, total=1, message=f"building {mid.value}"))
     rec = _build_single_module(
         ctx,
         mid.value,
@@ -253,5 +278,7 @@ def build_modules(ctx: TaskContext, req: BuildModuleInput) -> BuildModuleOutput:
         run_check=run_check,
         sibling_modules=sibling_set,
         check_config=check_cfg,
+        report_sub_stages=True,
     )
+    ctx.report_progress(ProgressEvent(phase="build", completed=1, total=1, message=f"built {mid.value}"))
     return BuildModuleOutput(results=(rec,))

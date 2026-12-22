@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import sys
 
-from core.surface.sdk import ErrorCode, SemanticUri, TaskRef
+from core.surface.sdk import ErrorCode, ProgressEvent, SemanticUri, TaskRef
 from core.surface.sdk.advanced import TaskId
 from dev.testing import (
     LogicalTestFixture,
@@ -273,6 +273,7 @@ class TestGovernanceUnit(LogicalTestFixture):
         exists_calls: list[str] = []
         query_batches: list[tuple[str, ...]] = []
         traverse_batches: list[tuple[str, ...]] = []
+        progress_events: list[ProgressEvent] = []
 
         class _FakeStat:
             is_dir = False
@@ -287,6 +288,9 @@ class TestGovernanceUnit(LogicalTestFixture):
 
         class _FakeCtx:
             vfs = _FakeVfs()
+
+            def report_progress(self, progress: ProgressEvent) -> None:
+                progress_events.append(progress)
 
             def call(self, ref: TaskRef[object, object], payload: object) -> TaskOutcome[object]:
                 if ref.task_id == AST_QUERY_NODES_REF.task_id:
@@ -348,6 +352,73 @@ class TestGovernanceUnit(LogicalTestFixture):
         self.assertEqual(out.error_count, 0)
         self.assertEqual(out.warn_count, 12)
         self.assertTrue(all(i.category.value == DocCheckCategory.D4_STALE_MEMBER_REF.value for i in out.issues))
+        self.assertEqual(
+            progress_events,
+            [
+                ProgressEvent(phase="docs_check", completed=0, total=12, message="Checked 0/12 managed docs"),
+                ProgressEvent(phase="docs_check", completed=12, total=12, message="Checked 12/12 managed docs"),
+            ],
+        )
+
+    def test_docs_check_batch_throttles_progress_every_32_docs(self) -> None:
+        import importlib
+        from types import ModuleType
+
+        kdb_root = Path(__file__).resolve().parent.parent
+        pkg_name = "_kdb_gov_unit_pkg"
+        if pkg_name not in sys.modules:
+            pkg = ModuleType(pkg_name)
+            pkg.__path__ = [str(kdb_root)]
+            sys.modules[pkg_name] = pkg
+        checker_mod = importlib.import_module(f"{pkg_name}.knowledge_db.governance.checker")
+        models_mod = importlib.import_module(f"{pkg_name}.knowledge_db.store.models")
+
+        rows = tuple(
+            models_mod.ManagedDocRow(
+                file_path=f"docs/d_{i:02d}.md",
+                target=f"T{i}",
+                doc_type="topic",
+                status="active",
+                source_paths_json="[]",
+                related_docs_json="[]",
+                last_updated="2026-12-22",
+                header_issues_json="[]",
+                doc_refs_json="[]",
+                content_hash=f"h{i}",
+            )
+            for i in range(70)
+        )
+        events: list[ProgressEvent] = []
+
+        class _EmptyCtx:
+            vfs = None
+
+            def report_progress(self, progress: ProgressEvent) -> None:
+                events.append(progress)
+
+        class _Repo70:
+            def load_managed_doc_rows(self, path_prefix: object = None) -> tuple[tuple[object, ...], int]:
+                _ = path_prefix
+                return (rows, 0)
+
+            def read_watermarks(self) -> dict[str, str]:
+                return {"acked_ast_gen": "3"}
+
+            def stamp_docs_check_gen(self, _gen: int) -> None:
+                return
+
+        out = checker_mod.run_docs_check(_EmptyCtx(), _Repo70(), strict=False, stamp_watermark=False)
+        self.assertEqual(out.checked_managed_count, 70)
+        self.assertEqual(out.error_count, 0)
+        self.assertEqual(
+            [(ev.phase, ev.completed, ev.total, ev.message) for ev in events],
+            [
+                ("docs_check", 0, 70, "Checked 0/70 managed docs"),
+                ("docs_check", 32, 70, "Checked 32/70 managed docs"),
+                ("docs_check", 64, 70, "Checked 64/70 managed docs"),
+                ("docs_check", 70, 70, "Checked 70/70 managed docs"),
+            ],
+        )
 
 
 class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
@@ -482,10 +553,22 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
         )
 
         with self.client() as cli:
-            idx_out = assert_outcome_ok(self, cli.call(KDB_INDEX_REF, KdbIndexInput()))
+            idx_progress: list[ProgressEvent] = []
+            idx_out = assert_outcome_ok(
+                self,
+                cli.call(KDB_INDEX_REF, KdbIndexInput(), on_progress=idx_progress.append),
+            )
             self.assertGreaterEqual(idx_out.total_symbols, 4)
             self.assertEqual(idx_out.managed_docs, 3)
             self.assertEqual(idx_out.unmanaged_docs, 3)
+            self.assertIn(
+                ProgressEvent(phase="sync_stage1", completed=0, total=0, message="Preparing Stage 1 lexical & symbol sync..."),
+                idx_progress,
+            )
+            s1_file_events = [ev for ev in idx_progress if ev.phase == "sync_stage1" and ev.total > 0]
+            self.assertTrue(s1_file_events, "Expected Stage 1 file sync ProgressEvents")
+            self.assertEqual(s1_file_events[-1].completed, s1_file_events[-1].total)
+            self.assertIn("Stage 1 synced", s1_file_events[-1].message)
 
             # S02: enable_vector_search=True without downloaded model -> [GUARD] in SearchOutput + degraded BM25
             s_out = assert_outcome_ok(
@@ -534,7 +617,19 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
             self.assertEqual(managed_fps, {"docs/README.md", "docs/broken_draft.md", "docs/deprecated_old.md"})
             self.assertEqual(unmanaged_fps, {"docs/SKILL.md", "docs/TODO.md", "docs/guide.md"})
 
-            dchk = assert_outcome_ok(self, cli.call(KDB_DOCS_CHECK_REF, DocsCheckInput()))
+            docs_progress: list[ProgressEvent] = []
+            dchk = assert_outcome_ok(
+                self,
+                cli.call(KDB_DOCS_CHECK_REF, DocsCheckInput(), on_progress=docs_progress.append),
+            )
+            self.assertIn(
+                ProgressEvent(phase="docs_check", completed=0, total=3, message="Checked 0/3 managed docs"),
+                docs_progress,
+            )
+            self.assertIn(
+                ProgressEvent(phase="docs_check", completed=3, total=3, message="Checked 3/3 managed docs"),
+                docs_progress,
+            )
             cats = {(iss.file_path, iss.category, iss.severity) for iss in dchk.issues}
             self.assertIn(("docs/broken_draft.md", DocCheckCategory.D1_HEADER_SCHEMA, DocIssueSeverity.ERROR), cats)
             self.assertIn(("docs/README.md", DocCheckCategory.D2_SOURCE_PATH_MISSING, DocIssueSeverity.ERROR), cats)

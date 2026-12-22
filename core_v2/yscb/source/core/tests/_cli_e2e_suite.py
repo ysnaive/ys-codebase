@@ -1020,7 +1020,7 @@ def _verify_caller_mode_and_security_matrix(tmp_root: Path) -> None:
     check(rc_approved == 7, f"Expected custom ExitCodeProvider 7 under --json, got {rc_approved}")
     pure_json = json.loads(json_ok_out.getvalue())
     check(pure_json["ok"] is True and pure_json["value"]["text"] == "deployed:prod:fast:False")
-    check("deploying-step" in prog_err.getvalue() and "deploying-step" not in json_ok_out.getvalue())
+    check("deploying-step" not in json_ok_out.getvalue() and "deploying-step" not in prog_err.getvalue())
     check("[Update Available]" not in prog_err.getvalue(), "--json must suppress 12h update check notice")
     perf_files = list((root_hp.path / ".cache" / "logs" / "perf").glob("*.jsonl"))
     daily_files = list((root_hp.path / ".cache" / "logs" / "daily").glob("*.jsonl"))

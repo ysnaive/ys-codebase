@@ -16,6 +16,11 @@ from .assertions import (
     assert_yscb_error,
 )
 from .contract import AutoContractTestCase
+from .filter_expr import (
+    FilterExpr,
+    compile_filter_expr,
+    match_filter_expr,
+)
 from .fixtures import (
     CleanRoomTestFixture,
     LogicalTestFixture,
@@ -65,6 +70,7 @@ __all__: tuple[str, ...] = (
     "DEFAULT_TEST_TIMEOUT_MS",
     "EXCLUSIVE_REQUIREMENTS",
     "EXPLICIT_TEST_KINDS",
+    "FilterExpr",
     "HEAVY_LOGICAL_CONFLICT_REQUIREMENTS",
     "LogicalTestFixture",
     "ParametrizeSpec",
@@ -87,10 +93,12 @@ __all__: tuple[str, ...] = (
     "assert_outcome_ok",
     "assert_raises_yscb_error",
     "assert_yscb_error",
+    "compile_filter_expr",
     "contract_test",
     "e2e_test",
     "logical_test",
     "manual_test",
+    "match_filter_expr",
     "non_parallelizable",
     "parametrize",
     "perf_test",

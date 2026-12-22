@@ -28,7 +28,7 @@ from core.filesystem.fs import FileLock, resolve_contained_subpath
 from core.foundation.errors import CallCycleError, ErrorCode, ErrorDetail, TaskCancelledException, YscbError, safe_exception_summary
 from core.foundation.observability import CancellationToken, MAX_SAFE_WAIT_SEC, clamp_positive_sec, ms_to_safe_sec, safe_real_to_float
 from core.foundation.primitives import (
-    HostPath, JsonValue, ModuleId, TaskId, decrement_ref_count, invoke_observer_safely,
+    HostPath, JsonObject, JsonValue, ModuleId, TaskId, decrement_ref_count, invoke_observer_safely,
     require_non_none, require_pure_int,
 )
 
@@ -250,6 +250,7 @@ class LifecycleReloadGate:
         self._global_reload_epoch: int = 0
         self._reloading_all_count: int = 0
         self._transition_seq: int = 0
+        self._quiesce_waiters: int = 0
         self._shutdown_aborted: bool = False
 
     def _abort_for_shutdown(self) -> None:
@@ -730,6 +731,32 @@ class LifecycleReloadGate:
         with self._cond:
             return self._should_wait_on_gate_locked(parent_req, parent_req.task_id.module_id)
 
+    def enter_quiesce_waiter(self) -> None:
+        """入self->於_cond遞增靜止等待計數->無回傳"""
+        with self._cond:
+            self._quiesce_waiters += 1
+
+    def exit_quiesce_waiter(self) -> None:
+        """入self->於_cond遞減靜止等待計數->無回傳"""
+        with self._cond:
+            self._quiesce_waiters = max(0, self._quiesce_waiters - 1)
+
+    def snapshot_quiesce_state(self) -> JsonObject:
+        """入self->於_cond複製靜止與重載純值快照->回JsonObject"""
+        with self._cond:
+            return {
+                "epoch": self._q.epoch,
+                "draining": self._q.draining,
+                "quiesced": self._q.quiesced,
+                "leased": self._q.leased,
+                "resuming": self._q.resuming,
+                "reloading_all": self._reloading_all_count > 0,
+                "reloading_modules": sorted(str(m) for m, c in self._reloading_mod_counts.items() if c > 0),
+                "in_flight_turns": sum(self._in_flight_turns.values()),
+                "admitted_rpc_turns": sum(self._admitted_rpc_turns.values()),
+                "quiesce_waiters": self._quiesce_waiters,
+            }
+
     def wait_for_unquiesced(
         self, request: InvokeRequest, token: CancellationToken, is_reentrant_retiring: Callable[[InvokeRequest], bool],
         *, timeout_ms: Optional[int] = None,
@@ -743,6 +770,7 @@ class LifecycleReloadGate:
                 self._cond.notify_all()
 
         unreg = token.register_callback(_wake_gate)
+        waiting = False
         try:
             while not token.is_cancelled and not is_reentrant_retiring(request):
                 with self._cond:
@@ -756,8 +784,14 @@ class LifecycleReloadGate:
                         return
                     if deadline is not None and time.monotonic() >= deadline:
                         raise YscbError(ErrorCode.TASK_TIMEOUT, f"Timed out waiting for module '{target_mod}' lifecycle gate.", source_task=str(request.task_id))
+                    if not waiting:
+                        self._quiesce_waiters += 1
+                        waiting = True
                     self._cond.wait(timeout=0.02 if deadline is None else min(0.02, max(0.001, deadline - time.monotonic())))
         finally:
+            if waiting:
+                with self._cond:
+                    self._quiesce_waiters = max(0, self._quiesce_waiters - 1)
             unreg()
 def _abort_cold_turn_scope(turn_scope: TurnScope, detail: ErrorDetail, *, fatal_abort: bool = False) -> TurnExecutionReport:
     """入TurnScope、錯誤詳情與致命旗標 -> LIFO關閉回合資源棧並封裝失敗TurnExecutionReport -> 回報告實例。"""

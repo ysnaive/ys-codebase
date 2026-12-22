@@ -9,7 +9,7 @@ import json
 import time
 from typing import Final, Optional
 
-from core.surface.sdk import ErrorCode, TaskContext, TaskOutcome, YscbError
+from core.surface.sdk import ErrorCode, ProgressEvent, TaskContext, TaskOutcome, YscbError
 from typing import TypeVar
 
 _TOut = TypeVar("_TOut")
@@ -68,6 +68,7 @@ from ..store.schema import (
 from .spaces import ResolvedSpaceWeight, resolve_effective_spaces
 
 AST_PARSE_BATCH_LIMIT: Final[int] = 256
+_STAGE1_PROGRESS_BATCH: Final[int] = 64
 COLD_PROBE_SYMBOL_COUNT: Final[int] = 10
 _STAGE2_FLUSH_INTERVAL_S: Final[float] = 1.5
 _STAGE2_MAX_FG_YIELD_WAIT_S: Final[float] = 5.0
@@ -272,9 +273,12 @@ def _build_file_deltas(
 ) -> tuple[tuple[FileStage1Delta, ...], tuple[str, ...]]:
     """Streaming ScopedVfs read inside <=256 chunked L0 AST_PARSE_FILES_REF(include_parts=True)."""
     unique_fps = sorted(set(file_paths))
+    total_files = len(unique_fps)
+    done_files = 0
+    last_reported = 0
     missing_files: list[str] = []
     deltas: list[FileStage1Delta] = []
-    for start in range(0, len(unique_fps), AST_PARSE_BATCH_LIMIT):
+    for start in range(0, total_files, AST_PARSE_BATCH_LIMIT):
         chunk = unique_fps[start : start + AST_PARSE_BATCH_LIMIT]
         chunk_texts: dict[str, str] = {}
         live_chunk: list[str] = []
@@ -282,13 +286,25 @@ def _build_file_deltas(
             uri = file_to_uri.get(fp) or f"project://{fp}"
             if not ctx.vfs.exists(uri):
                 missing_files.append(fp)
+                done_files += 1
                 continue
             try:
                 chunk_texts[fp] = ctx.vfs.read_bytes(uri).decode("utf-8", errors="replace")
                 live_chunk.append(fp)
             except Exception:
                 missing_files.append(fp)
+                done_files += 1
         if not live_chunk:
+            if done_files - last_reported >= _STAGE1_PROGRESS_BATCH or done_files == total_files:
+                ctx.report_progress(
+                    ProgressEvent(
+                        phase="sync_stage1",
+                        completed=done_files,
+                        total=total_files,
+                        message=f"Stage 1 synced {done_files}/{total_files} files",
+                    )
+                )
+                last_reported = done_files
             continue
         parse_items = tuple(FileParseItem(target=fp, inline_content=chunk_texts[fp]) for fp in live_chunk)
         parse_out = _unwrap_call(
@@ -325,6 +341,17 @@ def _build_file_deltas(
                     unmanaged_doc=u_doc,
                 )
             )
+            done_files += 1
+            if done_files - last_reported >= _STAGE1_PROGRESS_BATCH or done_files == total_files:
+                ctx.report_progress(
+                    ProgressEvent(
+                        phase="sync_stage1",
+                        completed=done_files,
+                        total=total_files,
+                        message=f"Stage 1 synced {done_files}/{total_files} files",
+                    )
+                )
+                last_reported = done_files
     return (tuple(deltas), tuple(missing_files))
 
 
@@ -377,6 +404,16 @@ def _run_stage2_vectors(
         last_flush_t = time.monotonic()
 
     try:
+        if not embedding_svc.is_model_loaded:
+            ctx.report_progress(
+                ProgressEvent(
+                    phase="embed_model",
+                    completed=0,
+                    total=0,
+                    message="Loading ONNX embedding model...",
+                )
+            )
+        embedded_done = 0
         if is_cold_probe and total_missing > COLD_PROBE_SYMBOL_COUNT:
             probe_slice = repo.list_missing_vector_inputs(model_name, limit=COLD_PROBE_SYMBOL_COUNT + 1)[
                 :COLD_PROBE_SYMBOL_COUNT
@@ -400,6 +437,15 @@ def _run_stage2_vectors(
                 for s, (v_dim, blob) in zip(probe_slice, vecs)
             )
             _flush_pending()
+            embedded_done += len(probe_slice)
+            ctx.report_progress(
+                ProgressEvent(
+                    phase="sync_stage2",
+                    completed=embedded_done,
+                    total=total_missing,
+                    message=f"Stage 2 embedded {embedded_done}/{total_missing} vectors",
+                )
+            )
             projected_total_ms = probe_ms * (total_missing / float(COLD_PROBE_SYMBOL_COUNT))
             if timeout_ms == 0 or projected_total_ms > timeout_ms:
                 return (computed, True)
@@ -407,6 +453,7 @@ def _run_stage2_vectors(
         missing = repo.list_missing_vector_inputs(model_name)
         offset = 0
         rem_total = len(missing)
+        embedded_total = embedded_done + rem_total
         while offset < rem_total:
             if ctx.cancel_token.is_cancelled:
                 return (computed, True)
@@ -448,8 +495,17 @@ def _run_stage2_vectors(
                 for s, (v_dim, blob) in zip(chunk, vecs)
             )
             offset += len(chunk)
+            embedded_done += len(chunk)
             if len(pending_rows) >= flush_target or (time.monotonic() - last_flush_t) >= _STAGE2_FLUSH_INTERVAL_S:
                 _flush_pending()
+            ctx.report_progress(
+                ProgressEvent(
+                    phase="sync_stage2",
+                    completed=embedded_done,
+                    total=embedded_total,
+                    message=f"Stage 2 embedded {embedded_done}/{embedded_total} vectors",
+                )
+            )
             if offset < rem_total:
                 time.sleep(0.005)
         _flush_pending()
@@ -690,6 +746,14 @@ def sync_workspace(
             vector_degraded=vec_degraded,
         )
 
+    ctx.report_progress(
+        ProgressEvent(
+            phase="sync_stage1",
+            completed=0,
+            total=0,
+            message="Preparing Stage 1 lexical & symbol sync...",
+        )
+    )
     full_rebuild = (
         force
         or event_force_rebuild

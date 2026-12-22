@@ -68,13 +68,43 @@ _SPAWN_LOCK_FILENAME: str = "spawn.lock"
 _SPAWN_LEASE_FILENAME: str = "spawn_lease.json"
 _PERIODIC_STATE_FILENAME: Final[str] = "periodic_state.json"
 _RECENT_BG_ERRORS_MAXLEN: Final[int] = 16
+_MAX_IN_FLIGHT_TASKS_SNAPSHOT: Final[int] = 64
 _WATCHER_FG_YIELD_MAX_SEC: Final[float] = 5.0
 _WORKER_MEM_SWEEP_INTERVAL_SEC: Final[float] = 30.0
 
 
+def _freeze_json_object_tuple(raw: object, *, label: str) -> tuple[JsonObject, ...]:
+    """入序列->校驗並深度複製為唯讀JsonObject元組->回元組或拋錯"""
+    if isinstance(raw, (str, bytes, bytearray, memoryview)) or not isinstance(raw, Sequence):
+        raise ValueError(f"{label} must be a Sequence of JsonObject, got {raw!r}")
+    return tuple(
+        MappingProxyType(clone_strict_json_object(item, label=f"{label}[{idx}]"))
+        for idx, item in enumerate(raw)
+    )
+
+
+def _in_flight_sort_key(row: JsonObject) -> tuple[int, str]:
+    """入在途任務字典->按耗時降序與call_id升序鍵值->回二元組"""
+    raw_ms = row.get("elapsed_ms", 0)
+    ms_val = raw_ms if type(raw_ms) is int else 0
+    return (-ms_val, str(row.get("call_id", "")))
+
+
+@dataclass(slots=True)
+class _ActiveRpcEntry:
+    """受_cond護之在途RPC呼叫即時執行態"""
+
+    call_id: str
+    trace_id: str
+    task_id: str
+    priority: str
+    started_at: float
+    stage: str = "admitting"
+
+
 @dataclass(frozen=True, slots=True)
 class DaemonStatusSnapshot:
-    """守護狀態/計數/工作者/剖析凍結快照,映射唯讀"""
+    """守護狀態/計數/工作者/剖析與即時執行現場凍結快照,映射唯讀"""
 
     state: ContainerState
     pid: int
@@ -89,9 +119,12 @@ class DaemonStatusSnapshot:
     background_error_count: int = 0
     profiler_summary: JsonObject = field(default_factory=dict)
     recent_background_errors: tuple[JsonObject, ...] = ()
+    in_flight_tasks: tuple[JsonObject, ...] = ()
+    active_locks: tuple[JsonObject, ...] = ()
+    quiesce_state: JsonObject = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        """入self->驗非負int/夾限/tuple凍結摘要與近期背景錯誤->回None/拋錯"""
+        """入self->驗非負int/夾限/tuple凍結摘要、背景錯誤與執行現場->回None/拋錯"""
         if not isinstance(self.state, ContainerState):
             raise ValueError(f"DaemonStatusSnapshot.state must be ContainerState, got {self.state!r}")
         for iv, nm, mx in ((self.pid, "pid", None), (self.port, "port", 65535), (self.active_foreground_calls, "active_foreground_calls", None), (self.tasks_handled, "tasks_handled", None), (self.background_error_count, "background_error_count", None)):
@@ -104,13 +137,23 @@ class DaemonStatusSnapshot:
         object.__setattr__(self, "degraded_modules", require_typed_tuple(self.degraded_modules, str, "degraded_modules"))
         cloned_summary = clone_strict_json_object(self.profiler_summary, label="DaemonStatusSnapshot.profiler_summary")
         object.__setattr__(self, "profiler_summary", MappingProxyType(cloned_summary))
-        if isinstance(self.recent_background_errors, (str, bytes, bytearray, memoryview)) or not isinstance(self.recent_background_errors, Sequence):
-            raise ValueError(f"DaemonStatusSnapshot.recent_background_errors must be a Sequence of JsonObject, got {self.recent_background_errors!r}")
-        frozen_errors = tuple(
-            MappingProxyType(clone_strict_json_object(item, label=f"DaemonStatusSnapshot.recent_background_errors[{idx}]"))
-            for idx, item in enumerate(self.recent_background_errors)
+        object.__setattr__(
+            self,
+            "recent_background_errors",
+            _freeze_json_object_tuple(self.recent_background_errors, label="DaemonStatusSnapshot.recent_background_errors"),
         )
-        object.__setattr__(self, "recent_background_errors", frozen_errors)
+        object.__setattr__(
+            self,
+            "in_flight_tasks",
+            _freeze_json_object_tuple(self.in_flight_tasks, label="DaemonStatusSnapshot.in_flight_tasks"),
+        )
+        object.__setattr__(
+            self,
+            "active_locks",
+            _freeze_json_object_tuple(self.active_locks, label="DaemonStatusSnapshot.active_locks"),
+        )
+        cloned_quiesce = clone_strict_json_object(self.quiesce_state, label="DaemonStatusSnapshot.quiesce_state")
+        object.__setattr__(self, "quiesce_state", MappingProxyType(cloned_quiesce))
 
 
 @dataclass(frozen=True, slots=True)
@@ -867,6 +910,7 @@ class WorkspaceDaemon(InboundCallHandler):
         self._cond = threading.Condition()
         self._space_watcher_lock = threading.Lock()
         self._active_fg_calls = self._active_bg_turns = self._lifecycle_ops_in_flight = self._tasks_handled = self._quiesce_waiters = 0
+        self._active_rpc_calls: dict[str, _ActiveRpcEntry] = {}
         self._stopping = self._stopped = False
         self._force_shutdown = self._supervisor_active = self._shutdown_started = self._dispatcher_stopped = False
         self._boot_warming_active = self._deferred_boot_warmup = self._pending_startup_catchup = False
@@ -1870,22 +1914,43 @@ class WorkspaceDaemon(InboundCallHandler):
         return self._resume_from_quiesce_detailed(expected_epoch=expected_epoch)[0]
 
     def snapshot_status(self) -> DaemonStatusSnapshot:
-        """入self -> 彙整端點、容器有效態、活躍回合、Tier1快照、近期背景錯誤與效能剖析摘要 -> 回凍結DaemonStatusSnapshot。"""
+        """入self -> 彙整端點、容器有效態、活躍回合、在途任務、資源鎖、靜默態與效能剖析摘要 -> 回凍結DaemonStatusSnapshot。"""
         ep = self._listener.endpoint
         t1_workers = self._dispatcher.tier1_pool.active_worker_snapshots()
         deg_mods = tuple(sorted(str(m) for m in self._dispatcher.container_lifecycle.degraded_modules.keys()))
         prof_summary = self._profiler_ring_buffer.summarize()
+        active_locks, quiesce_state = self._dispatcher.snapshot_execution_state()
         self._sync_long_period_ttl_exemption()
+        now = time.monotonic()
         with self._cond:
             eff_ttl_rem = None if self._long_period_ttl_exempt else self._idle_monitor.remaining_sec()
-            return DaemonStatusSnapshot(
-                state=self._effective_state_locked(), pid=ep.pid if ep is not None else os.getpid(),
-                boot_id=ep.boot_id if ep is not None else self._boot_id, port=ep.port if ep is not None else 0,
-                uptime_sec=max(0.0, time.monotonic() - self._started_at), idle_ttl_remaining_sec=eff_ttl_rem,
-                active_foreground_calls=self._active_fg_calls, tasks_handled=self._tasks_handled,
-                active_tier1_workers=t1_workers, degraded_modules=deg_mods, background_error_count=len(self._bg_error_diags),
-                profiler_summary=prof_summary, recent_background_errors=tuple(self._recent_bg_errors),
-            )
+            cur_state = self._effective_state_locked()
+            active_fg = self._active_fg_calls
+            tasks_handled = self._tasks_handled
+            bg_err_cnt = len(self._bg_error_diags)
+            recent_bg_errs = tuple(self._recent_bg_errors)
+            in_flight_rows: list[JsonObject] = [
+                {
+                    "call_id": entry.call_id,
+                    "trace_id": entry.trace_id,
+                    "task_id": entry.task_id,
+                    "priority": entry.priority,
+                    "stage": entry.stage,
+                    "elapsed_ms": max(0, int((now - entry.started_at) * 1000.0)),
+                }
+                for entry in self._active_rpc_calls.values()
+            ]
+        in_flight_rows.sort(key=_in_flight_sort_key)
+        return DaemonStatusSnapshot(
+            state=cur_state, pid=ep.pid if ep is not None else os.getpid(),
+            boot_id=ep.boot_id if ep is not None else self._boot_id, port=ep.port if ep is not None else 0,
+            uptime_sec=max(0.0, now - self._started_at), idle_ttl_remaining_sec=eff_ttl_rem,
+            active_foreground_calls=active_fg, tasks_handled=tasks_handled,
+            active_tier1_workers=t1_workers, degraded_modules=deg_mods, background_error_count=bg_err_cnt,
+            profiler_summary=prof_summary, recent_background_errors=recent_bg_errs,
+            in_flight_tasks=tuple(in_flight_rows[:_MAX_IN_FLIGHT_TASKS_SNAPSHOT]),
+            active_locks=active_locks, quiesce_state=quiesce_state,
+        )
 
     def on_call(
         self, stream_id: int, payload: JsonObject, ack_accepted: Callable[[], bool],
@@ -1906,6 +1971,7 @@ class WorkspaceDaemon(InboundCallHandler):
             except (YscbError, KeyError, TypeError, ValueError):
                 prop = None
         is_bg = payload.get("priority") == ExecutionPriority.BACKGROUND.value
+        prio_str = ExecutionPriority.BACKGROUND.value if is_bg else ExecutionPriority.FOREGROUND.value
         call_id = (prop.turn_id if prop is not None and prop.turn_id else "") or uuid.uuid4().hex
         trace_id = (prop.call_tree_id if prop is not None and prop.call_tree_id else "") or call_id
         admit_t0 = time.monotonic()
@@ -1917,21 +1983,41 @@ class WorkspaceDaemon(InboundCallHandler):
         if pre_tmo_ms is not None and pre_tmo_ms <= 0:
             raise YscbError(ErrorCode.TASK_TIMEOUT, f"RPC call '{task_id_str}' timed out immediately.")
         admit_dl = (admit_t0 + ms_to_safe_sec(pre_tmo_ms)) if pre_tmo_ms is not None else None
-        if not self._wait_and_admit_rpc_call(
-            target_mod,
-            call_id,
-            prop,
-            is_bg,
-            peer_cancel_token,
-            deadline=admit_dl,
-            task_label=task_id_str,
-        ):
-            return (False, {"ok": False})
+        rpc_entry_key = uuid.uuid4().hex
+        rpc_entry = _ActiveRpcEntry(
+            call_id=call_id,
+            trace_id=trace_id,
+            task_id=task_id_str,
+            priority=prio_str,
+            started_at=admit_t0,
+            stage="admitting",
+        )
+        with self._cond:
+            self._active_rpc_calls[rpc_entry_key] = rpc_entry
+        admitted = False
+        try:
+            admitted = self._wait_and_admit_rpc_call(
+                target_mod,
+                call_id,
+                prop,
+                is_bg,
+                peer_cancel_token,
+                deadline=admit_dl,
+                task_label=task_id_str,
+            )
+            if not admitted:
+                return (False, {"ok": False})
+        finally:
+            if not admitted:
+                with self._cond:
+                    self._active_rpc_calls.pop(rpc_entry_key, None)
         t0_ns = time.perf_counter_ns()
         rpc_ok = False
         rpc_err_code = ""
         rpc_disconnected = False
         try:
+            with self._cond:
+                rpc_entry.stage = "running"
             elapsed_ms = int((time.monotonic() - admit_t0) * 1000.0)
             post_tmo_ms = self._resolve_rpc_admission_timeout_ms(task_id_str, payload)
             if post_tmo_ms is not None and (post_tmo_ms - elapsed_ms) <= 0:
@@ -1985,6 +2071,7 @@ class WorkspaceDaemon(InboundCallHandler):
             )
             self._dispatcher.reload_gate.exit_rpc_call(target_mod, call_id)
             with self._cond:
+                self._active_rpc_calls.pop(rpc_entry_key, None)
                 if is_bg:
                     self._active_bg_turns = max(0, self._active_bg_turns - 1)
                 else:
@@ -2021,6 +2108,7 @@ class WorkspaceDaemon(InboundCallHandler):
             return False
         reentrant, gate = prop is not None and (prop.is_nested_call or bool(prop.call_stack)), self._dispatcher.reload_gate
         unreg = peer_cancel_token.register_callback(lambda _p, _r: self._wake_cond())
+        tracked_gate_wait = False
         try:
             with self._cond:
                 while True:
@@ -2033,6 +2121,9 @@ class WorkspaceDaemon(InboundCallHandler):
                         else:
                             self._active_fg_calls += 1
                         return True
+                    if not tracked_gate_wait and gate.is_rpc_call_gated(target_mod, prop):
+                        gate.enter_quiesce_waiter()
+                        tracked_gate_wait = True
                     wait_slice = 0.05
                     if deadline is not None:
                         rem_sec = deadline - time.monotonic()
@@ -2045,6 +2136,8 @@ class WorkspaceDaemon(InboundCallHandler):
                     wake = gate.next_quiesce_wakeup()
                     self._cond.wait(timeout=min(wait_slice, wake) if wake is not None else wait_slice)
         finally:
+            if tracked_gate_wait:
+                gate.exit_quiesce_waiter()
             unreg()
 
     def on_control(self, kind: FrameKind, payload: JsonObject) -> JsonObject:

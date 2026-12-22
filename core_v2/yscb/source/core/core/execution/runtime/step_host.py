@@ -20,7 +20,11 @@ from core.execution.runtime.contracts import (
 )
 from core.execution.runtime.coordinator import PriorityHandle
 from core.execution.runtime.gates import LifecycleReloadGate
-from core.execution.runtime.module_slot import LocalStepExecutionSpec, StepContextCallbacks
+from core.execution.runtime.module_slot import (
+    LocalStepExecutionSpec,
+    StepContextCallbacks,
+    build_progress_task_path,
+)
 from core.execution.runtime.route_index import RouteIndexRegistry
 from core.execution.runtime.services import (
     InvocationCorrelationContext,
@@ -521,6 +525,7 @@ class StepHostRunner:
             include_presentation=step_req.include_presentation,
             skip_module_init=step_req.skip_module_init,
             foreground_waiters_probe=_fg_waiters_probe,
+            task_path=build_progress_task_path(step_req.propagation.call_stack, spec.task_id),
         )
         slots = self._sessions.slots_for_turn(turn)
         fallback_spec_tmo = None if env.dynamic_deadline_fn is not None else spec.timeout_ms

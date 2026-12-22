@@ -48,7 +48,8 @@
           "core/execution/runtime/step_host.py",
           "core/execution/runtime/worker_pool.py",
           "core/filesystem/fs/watcher.py",
-          "core/foundation/proc.py"
+          "core/foundation/proc.py",
+          "core/surface/cli/progress.py"
         ]
       },
       "dev": {

@@ -79,6 +79,9 @@ class DaemonStatusSnapshot:
     background_error_count: int = 0
     profiler_summary: JsonObject = field(default_factory=dict)
     recent_background_errors: tuple[JsonObject, ...] = ()
+    in_flight_tasks: tuple[JsonObject, ...] = ()
+    active_locks: tuple[JsonObject, ...] = ()
+    quiesce_state: JsonObject = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

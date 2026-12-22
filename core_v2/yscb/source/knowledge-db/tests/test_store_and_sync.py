@@ -9,7 +9,7 @@ import time
 from types import ModuleType
 from typing import ClassVar
 
-from core.surface.sdk import DispatchMode, Empty, Module, ModuleEnv, SecurityTier, TaskContext, TaskRef, task
+from core.surface.sdk import DispatchMode, Empty, Module, ModuleEnv, ProgressEvent, SecurityTier, TaskContext, TaskRef, task
 from core.surface.sdk.advanced import TaskId
 from dev.testing import TestRequirement, WorkspaceTestFixture, assert_outcome_ok, requires
 
@@ -190,6 +190,52 @@ class TestStoreVectorsAndTolerance(WorkspaceTestFixture):
                 miss_f, tot_f = repo.count_missing_vectors("m_zero")
                 test_case.assertEqual((miss_f, tot_f), (1, 1))
 
+                # Stage 2 multi-batch + cold ONNX load progress via real TaskContext.report_progress
+                batch_syms = tuple(
+                    models_mod.StoredSymbolRow(
+                        f"b.py::bfn_{i}", "b.py", f"bfn_{i}", f"bfn_{i}", "function", "python", i + 1, i + 2,
+                        f"def bfn_{i}()", "", "", 1, 1, 0, 0, f"bh_{i}",
+                    )
+                    for i in range(10)
+                )
+                repo.apply_stage1_delta(
+                    deltas=(models_mod.FileStage1Delta("b.py", ("/s",), batch_syms, ()),),
+                    deleted_files=(),
+                    active_model="m_batch",
+                    watermarks={},
+                    full_rebuild=True,
+                    reuse_vectors=False,
+                )
+
+                class _ColdTrackEmb(emb_mod.EmbeddingService):
+                    def __init__(self) -> None:
+                        super().__init__(ctx.vfs, model_name="m_batch")
+                        self._loaded_flag = False
+                        self._inner = _DeterministicEmbedder()
+
+                    def has_local_model(self) -> bool:
+                        return True
+
+                    @property
+                    def is_model_loaded(self) -> bool:
+                        return self._loaded_flag
+
+                    def embed_texts(self, texts: object) -> tuple[tuple[int, bytes], ...]:
+                        self._loaded_flag = True
+                        self._model = self._inner
+                        return super().embed_texts(texts)
+
+                cold_emb = _ColdTrackEmb()
+                batch_cfg = cfg_mod.KnowledgeDBConfig(
+                    enable_vector_search=True,
+                    embedding_model="m_batch",
+                    vector_batch_size=4,
+                )
+                comp_b, deg_b = sync_mod._run_stage2_vectors(
+                    ctx, repo, batch_cfg, cold_emb, is_cold_probe=False, allow_foreground_yield=False,
+                )
+                test_case.assertEqual((comp_b, deg_b), (10, False))
+
                 # Regression: ast_tracked extracts SpaceIndexStats.space_id (never triggers redundant ast.sync)
                 from core.surface.sdk import SpaceDiffBatch, SpaceId, SpaceSpec, SpaceStatusSnapshot, TaskOutcome
                 from core.surface.sdk.advanced import SnapshotGen
@@ -197,6 +243,7 @@ class TestStoreVectorsAndTolerance(WorkspaceTestFixture):
 
                 sync_calls: list[str] = []
                 query_calls: list[str] = []
+                fake_progress: list[ProgressEvent] = []
 
                 class _FakeSpaces:
                     def list_spaces(self) -> tuple[SpaceSpec, ...]:
@@ -230,6 +277,9 @@ class TestStoreVectorsAndTolerance(WorkspaceTestFixture):
                 class _FakeCtx:
                     spaces = _FakeSpaces()
                     vfs = ctx.vfs
+
+                    def report_progress(self, progress: ProgressEvent) -> None:
+                        fake_progress.append(progress)
 
                     def call(self, ref: TaskRef[object, object], _payload: object) -> TaskOutcome[object]:
                         if ref.task_id == AST_STATUS_REF.task_id:
@@ -298,6 +348,7 @@ class TestStoreVectorsAndTolerance(WorkspaceTestFixture):
                 )
                 test_case.assertEqual(sync_calls, [], "ast_tracked should match SpaceIndexStats.space_id without ast.sync")
                 test_case.assertEqual(query_calls, [], "aligned watermarks should hit O(1) fast-path with 0 ast.query_nodes")
+                test_case.assertEqual(fake_progress, [], "O(1) fast-path should emit zero progress events")
 
                 # When ast_generation advances past acked_ast_gen, incremental path calls ast.query_nodes(sync=False)
                 repo.apply_stage1_delta(
@@ -322,6 +373,10 @@ class TestStoreVectorsAndTolerance(WorkspaceTestFixture):
                 )
                 test_case.assertEqual(sync_calls, [], "incremental ast gen bump should not trigger redundant ast.sync")
                 test_case.assertEqual(query_calls, ["ast.query_nodes"])
+                test_case.assertEqual(
+                    fake_progress,
+                    [ProgressEvent(phase="sync_stage1", completed=0, total=0, message="Preparing Stage 1 lexical & symbol sync...")],
+                )
 
                 # Regression: _extract_signature handles ValueDetail (type_expr, no .signature attribute)
                 from yscb.ast.sdk import Span, SymbolNode, ValueDetail
@@ -340,5 +395,30 @@ class TestStoreVectorsAndTolerance(WorkspaceTestFixture):
                 return {"ok": True}
 
         with self.client(_ProbeMod()) as cli:
-            res = assert_outcome_ok(self, cli.call(TaskRef(TaskId("kdbprobe.run_checks"), Empty, dict), Empty()))
+            stage2_events: list[ProgressEvent] = []
+            res = assert_outcome_ok(
+                self,
+                cli.call(
+                    TaskRef(TaskId("kdbprobe.run_checks"), Empty, dict),
+                    Empty(),
+                    on_progress=stage2_events.append,
+                ),
+            )
             self.assertTrue(res["ok"])
+            self.assertIn(
+                ProgressEvent(phase="embed_model", completed=0, total=0, message="Loading ONNX embedding model..."),
+                stage2_events,
+            )
+            s2_batch_tuples = [
+                (ev.completed, ev.total, ev.message)
+                for ev in stage2_events
+                if ev.phase == "sync_stage2" and ev.total == 10
+            ]
+            self.assertEqual(
+                s2_batch_tuples,
+                [
+                    (4, 10, "Stage 2 embedded 4/10 vectors"),
+                    (8, 10, "Stage 2 embedded 8/10 vectors"),
+                    (10, 10, "Stage 2 embedded 10/10 vectors"),
+                ],
+            )

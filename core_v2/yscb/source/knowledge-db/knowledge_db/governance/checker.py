@@ -10,7 +10,7 @@ import re
 from typing import Final, Optional
 from urllib.parse import unquote
 
-from core.surface.sdk import ScopedVfs, TaskContext, YscbError
+from core.surface.sdk import ProgressEvent, ScopedVfs, TaskContext, YscbError
 from yscb.ast.sdk import (
     AST_QUERY_NODES_REF,
     AST_TRAVERSE_EDGES_REF,
@@ -41,6 +41,7 @@ _MD_EXTS: Final[frozenset[str]] = frozenset({".md", ".markdown"})
 _AST_FILE_BATCH_SIZE: Final[int] = 256
 _AST_TRAVERSE_BATCH_SIZE: Final[int] = 64
 _AST_TRAVERSE_LIMIT: Final[int] = 1000
+_DOCS_CHECK_PROGRESS_BATCH: Final[int] = 32
 
 
 def _vfs_exists_safe(vfs: ScopedVfs, uri: str, cache: Optional[dict[str, bool]] = None) -> bool:
@@ -707,6 +708,15 @@ def run_docs_check(
     managed_rows, unmanaged_count = repo.load_managed_doc_rows(path_prefix=path_prefix)
     wms = repo.read_watermarks()
     ast_gen = int(wms.get(WM_ACKED_AST_GEN, "0") or 0)
+    total_docs = len(managed_rows)
+    ctx.report_progress(
+        ProgressEvent(
+            phase="docs_check",
+            completed=0,
+            total=total_docs,
+            message=f"Checked 0/{total_docs} managed docs",
+        )
+    )
 
     slug_cache: dict[str, frozenset[str]] = {}
     file_sym_cache: dict[str, tuple[SymbolNode, ...]] = {}
@@ -724,6 +734,8 @@ def run_docs_check(
     )
 
     all_issues: list[DocValidationIssue] = []
+    checked = 0
+    last_reported = 0
     for doc in managed_rows:
         all_issues.extend(
             _validate_single_doc(
@@ -749,6 +761,17 @@ def run_docs_check(
                 precomputed_own_types=doc_own_types.get(doc.file_path),
             )
         )
+        checked += 1
+        if checked - last_reported >= _DOCS_CHECK_PROGRESS_BATCH or checked == total_docs:
+            ctx.report_progress(
+                ProgressEvent(
+                    phase="docs_check",
+                    completed=checked,
+                    total=total_docs,
+                    message=f"Checked {checked}/{total_docs} managed docs",
+                )
+            )
+            last_reported = checked
 
     err_cnt = sum(1 for i in all_issues if i.severity == DocIssueSeverity.ERROR)
     warn_cnt = sum(1 for i in all_issues if i.severity == DocIssueSeverity.WARN)

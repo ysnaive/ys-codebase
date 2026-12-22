@@ -1,9 +1,9 @@
 # 專案輕量級待辦與技術債帳本 (TODO Ledger)
 
 > 主題：專案輕量級待辦與技術債帳本  
-> 更新日期：2026-12-21  
+> 更新日期：2026-12-22  
 > 狀態：Active  
-> 最後分配編號：40  
+> 最後分配編號：41  
 > 模型：Unknown  
 
 ---
@@ -54,11 +54,6 @@
 - **建立日期**：2026-11-25
 - **目標範疇**：`core_v2/source/core/core/surface/bootstrap/system_module.py`
 - **備忘與解法要點**：在 3+1 JSONL 日誌與 ImTK 風格 Profiler 引擎落地後，視需要補齊 yscb diag perf/logs/inspect/bundle（含跨流 trace_id 串查、Chrome Trace 匯出、即時鎖與 Worker 現場檢視、一鍵脫敏問題回報包）
-
-### [TODO-33] Core 2.0 Daemon 活體執行現場檢視 (in-flight tasks/locks/waiters)
-- **建立日期**：2026-11-25
-- **目標範疇**：`core_v2/execution/daemon, core_v2/execution/runtime`
-- **備忘與解法要點**：擴充 DaemonStatusSnapshot 與控制查詢，讓線上卡住或慢跑時可即時看到進行中 trace_id/task_id/耗時、resource_key 持有者與 SERIALIZE/PREEMPT/QUIESCE 佇列等候明細（註：COALESCE 已於 2026_12_12_1032 退役；近期背景錯誤明細已於 2026_12_11_1048 落地）
 
 ### [TODO-40] 全倉 2.0 版本 Skill 語料精修（於 knowledge-db 2.0 落地後統一處理）
 - **建立日期**：2026-12-21

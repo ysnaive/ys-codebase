@@ -57,6 +57,7 @@ from core.foundation import (
     JsonValue,
     ModuleId,
     MutableJsonObject,
+    ProgressEvent,
     SemVer4,
     TaskId,
     YscbError,
@@ -502,6 +503,7 @@ def _execute_package_transaction_locked(
 ) -> DeploymentReport:
     # Why: 持交易鎖先令線上 Daemon 靜默排空並於 finally 喚醒，防物化撕裂。
     """入持鎖k,閉包->靜默部署或回滾->回Report"""
+    ctx.report_progress(ProgressEvent(phase="quiesce", completed=0, total=0, message="Quiescing online daemon..."))
     quiesced, q_epoch = quiesce_online_daemon(kernel)
     before_core_fp = _capture_core_install_fingerprint(kernel)
     core_mutated = False
@@ -523,6 +525,9 @@ def _execute_package_transaction_locked(
         with kernel.package_engine.migration_rollback_scope() as rollback_tx:
             for rm_target in validated_removing:
                 rollback_tx.snapshot_module_storage_local(rm_target)
+            ctx.report_progress(
+                ProgressEvent(phase="solve", completed=0, total=0, message="Solving dependencies and staging packages...")
+            )
             try:
                 report = operation_fn()
             except BaseException:
@@ -530,6 +535,14 @@ def _execute_package_transaction_locked(
                     kernel.reload_workspace_metadata()
                 raise
 
+            ctx.report_progress(
+                ProgressEvent(
+                    phase="apply",
+                    completed=0,
+                    total=0,
+                    message="Applying package transaction and syncing environment...",
+                )
+            )
             cur_mig_label = "post-deploy sync"
             try:
                 after_core_fp = _capture_core_install_fingerprint(kernel)
@@ -553,12 +566,25 @@ def _execute_package_transaction_locked(
                         )
 
                 active_ctree = resolve_active_call_tree_id()
-                for trans in report.transitions:
-                    if not trans.is_upgrade or trans.old_version is None or trans.new_version is None:
-                        continue
+                mig_targets = [
+                    trans
+                    for trans in report.transitions
+                    if trans.is_upgrade
+                    and trans.old_version is not None
+                    and trans.new_version is not None
+                    and _module_declares_on_migrate(kernel, trans.module_id)
+                ]
+                total_migs = len(mig_targets)
+                for mig_idx, trans in enumerate(mig_targets, 1):
                     cur_mig_label = f"'{trans.module_id}' ({trans.old_version} -> {trans.new_version})"
-                    if not _module_declares_on_migrate(kernel, trans.module_id):
-                        continue
+                    ctx.report_progress(
+                        ProgressEvent(
+                            phase="migrate",
+                            completed=mig_idx,
+                            total=total_migs,
+                            message=f"Running migration for {trans.module_id}",
+                        )
+                    )
                     rollback_tx.snapshot_module_storage_local(trans.module_id)
                     mig_req = MigrationRequest(old_version=trans.old_version, new_version=trans.new_version)
                     if trans.module_id == CORE_MODULE_ID:
@@ -607,6 +633,7 @@ def _execute_package_transaction_locked(
         ctx.emit(WORKSPACE_RELOADED_EVENT, Empty())
         return report
     finally:
+        ctx.report_progress(ProgressEvent(phase="resume", completed=0, total=0, message="Resuming online daemon..."))
         resume_or_shutdown_online_daemon(
             kernel,
             quiesced,

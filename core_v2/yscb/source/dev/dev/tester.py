@@ -11,7 +11,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -22,7 +22,7 @@ import time
 from typing import Final, Mapping, Optional, Sequence
 import uuid
 
-from core.surface.sdk import ErrorCode, HostPath, TaskContext, YscbError
+from core.surface.sdk import ErrorCode, HostPath, ProgressEvent, TaskContext, YscbError
 from core.surface.sdk.advanced import JsonValue, ModuleId
 
 from .builder import _build_single_module
@@ -47,6 +47,7 @@ from .sandbox_provisioner import (
     provision_module_template,
     prune_sandbox_history,
 )
+from .testing.filter_expr import compile_filter_expr
 
 TEST_LOGS_BASE_URI: Final[str] = "cache://dev/test-logs"
 _WORKER_CONTEXT_ENV_KEY: Final[str] = "YSCB_DEV_TEST_WORKER_CONTEXT_FILE"
@@ -493,6 +494,9 @@ def _run_single_module_tests(
     if req.no_build:
         archive_uri = find_latest_build_archive(ctx, mod_id)
     else:
+        ctx.report_progress(
+            ProgressEvent(phase="build", completed=0, total=0, message=f"{mod_id}: building archive")
+        )
         built = _build_single_module(
             ctx,
             mod_id,
@@ -581,8 +585,13 @@ def _run_discovery_stage(
     return (tests_dir_str, disc_doc, "")
 
 
+def _unit_label(unit_id: str) -> str:
+    return unit_id.rsplit("::", 1)[0] if "::" in unit_id else unit_id
+
+
 def _run_execution_phases(
     ctx: TaskContext,
+    mod_id: str,
     worker_hp: HostPath,
     par_units: Sequence[_PreparedUnit],
     ser_units: Sequence[_PreparedUnit],
@@ -593,23 +602,52 @@ def _run_execution_phases(
     python_exe: Optional[HostPath] = None,
 ) -> list[_UnitExecOutcome]:
     """依序執行 Parallel Phase 與 Serial Phase 測試單元並收集全部結構化結果。"""
+    total_units = len(par_units) + len(ser_units)
+    completed_units = 0
+    passed_cases = 0
+    failed_cases = 0
+
+    def _report_unit_done(outcome: _UnitExecOutcome) -> None:
+        nonlocal completed_units, passed_cases, failed_cases
+        completed_units += 1
+        passed_cases += sum(1 for c in outcome.cases if c.status == "passed")
+        failed_cases += sum(1 for c in outcome.cases if c.status in ("failed", "error"))
+        rel_label = _unit_label(outcome.prepared.unit_id)
+        ctx.report_progress(
+            ProgressEvent(
+                phase="test",
+                completed=completed_units,
+                total=total_units,
+                message=f"{mod_id}: {rel_label} (passed={passed_cases}, failed={failed_cases})",
+            )
+        )
+
     outcomes: list[_UnitExecOutcome] = []
     if par_units:
+        ctx.report_progress(
+            ProgressEvent(
+                phase="test",
+                completed=completed_units,
+                total=total_units,
+                message=f"{mod_id}: running {len(par_units)} parallel unit(s)",
+            )
+        )
         if eff_jobs <= 1 or len(par_units) <= 1:
             for pu in par_units:
-                outcomes.append(
-                    _execute_prepared_unit(
-                        ctx,
-                        worker_hp,
-                        pu,
-                        timeout_sec=eff_timeout_sec,
-                        network_enabled=network_enabled,
-                        python_exe=python_exe,
-                    )
+                res = _execute_prepared_unit(
+                    ctx,
+                    worker_hp,
+                    pu,
+                    timeout_sec=eff_timeout_sec,
+                    network_enabled=network_enabled,
+                    python_exe=python_exe,
                 )
+                outcomes.append(res)
+                _report_unit_done(res)
         else:
+            par_by_idx: dict[int, _UnitExecOutcome] = {}
             with ThreadPoolExecutor(max_workers=min(eff_jobs, len(par_units))) as pool:
-                futs = [
+                fut_to_idx = {
                     pool.submit(
                         _execute_prepared_unit,
                         ctx,
@@ -618,22 +656,34 @@ def _run_execution_phases(
                         timeout_sec=eff_timeout_sec,
                         network_enabled=network_enabled,
                         python_exe=python_exe,
-                    )
+                    ): pu.index
                     for pu in par_units
-                ]
-                for fut in futs:
-                    outcomes.append(fut.result())
+                }
+                for fut in as_completed(fut_to_idx):
+                    res = fut.result()
+                    par_by_idx[fut_to_idx[fut]] = res
+                    _report_unit_done(res)
+            for pu in par_units:
+                outcomes.append(par_by_idx[pu.index])
     for su in ser_units:
-        outcomes.append(
-            _execute_prepared_unit(
-                ctx,
-                worker_hp,
-                su,
-                timeout_sec=eff_timeout_sec,
-                network_enabled=network_enabled,
-                python_exe=python_exe,
+        ctx.report_progress(
+            ProgressEvent(
+                phase="test",
+                completed=completed_units,
+                total=total_units,
+                message=f"{mod_id}: running {_unit_label(su.unit_id)} (passed={passed_cases}, failed={failed_cases})",
             )
         )
+        res = _execute_prepared_unit(
+            ctx,
+            worker_hp,
+            su,
+            timeout_sec=eff_timeout_sec,
+            network_enabled=network_enabled,
+            python_exe=python_exe,
+        )
+        outcomes.append(res)
+        _report_unit_done(res)
     return outcomes
 
 
@@ -732,7 +782,13 @@ def _execute_module_stages(
     eff_jobs: int,
     eff_timeout_sec: float,
 ) -> tuple[ModuleTestReport, str, list[str], list[str]]:
+    ctx.report_progress(
+        ProgressEvent(phase="sandbox", completed=0, total=0, message=f"{mod_id}: provisioning sandbox")
+    )
     tpl = provision_module_template(ctx, run_id, mod_id, archive_uri)
+    ctx.report_progress(
+        ProgressEvent(phase="discover", completed=0, total=0, message=f"{mod_id}: discovering test cases")
+    )
     tests_dir_str, disc_doc, disc_err = _run_discovery_stage(
         ctx,
         tpl,
@@ -782,6 +838,7 @@ def _execute_module_stages(
     )
     outcomes = _run_execution_phases(
         ctx,
+        mod_id,
         worker_hp,
         par_units,
         ser_units,
@@ -789,6 +846,15 @@ def _execute_module_stages(
         eff_timeout_sec=eff_timeout_sec,
         network_enabled=req.network,
         python_exe=tpl.tier1_python_host_path,
+    )
+    total_units = len(par_units) + len(ser_units)
+    ctx.report_progress(
+        ProgressEvent(
+            phase="finalize",
+            completed=total_units,
+            total=total_units,
+            message=f"{mod_id}: writing test report",
+        )
     )
     return _finalize_module_report(
         ctx,
@@ -810,6 +876,14 @@ def run_tests(ctx: TaskContext, req: TestModuleInput) -> TestModuleOutput:
             "Specify either a module name or --all, but not both.",
             remediation="Run 'yscb dev test <module>' or 'yscb dev test --all'.",
         )
+    try:
+        compile_filter_expr(req.filter)
+    except ValueError as exc:
+        raise YscbError(
+            ErrorCode.CODEC_VALIDATION_FAILED,
+            f"Invalid -k filter expression {req.filter!r}: {exc}",
+            remediation="Use terms with 'and', 'or', 'not', and parentheses, e.g. -k '(foo or bar) and not slow'.",
+        ) from exc
     dev_cfg = ctx.load_config(DevConfig)
     check_cfg = dev_cfg.check
     if not req.no_build and not req.no_check:

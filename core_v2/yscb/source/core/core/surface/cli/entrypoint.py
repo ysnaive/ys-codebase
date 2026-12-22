@@ -78,6 +78,7 @@ from core.surface.cli.parser import (
     extract_contextual_global_flags,
     resolve_cli_invocation_with_tree,
 )
+from core.surface.cli.progress import CliProgressRenderer, stream_is_tty
 from core.surface.sdk import ExitCodeProvider
 
 CLI_DEFAULT_PROVIDER_URL: Final[str] = "https://raw.githubusercontent.com/ysnaive/ys-codebase/releases"
@@ -1079,21 +1080,6 @@ def main(
 
     cancel_token = CancellationToken()
 
-    def _on_progress(prog: JsonObject) -> None:
-        phase = prog.get("phase")
-        comp = prog.get("completed")
-        tot = prog.get("total")
-        msg = prog.get("message")
-        parts: list[str] = ["[progress]"]
-        if type(phase) is str and phase:
-            parts.append(phase)
-        if type(comp) is int and type(tot) is int and tot > 0:
-            parts.append(f"({comp}/{tot})")
-        if type(msg) is str and msg:
-            parts.append(msg)
-        if len(parts) > 1:
-            _safe_write_cli_stream(eff_err, " ".join(parts) + "\n")
-
     eff_profile_mem = bool(
         flags.profile_mem
         or _lookup_env_case_insensitive(env_map, "YSCB_PROFILE_MEM").lower() in _TRUTHY_ENV_VALUES
@@ -1188,27 +1174,39 @@ def main(
                 active_profiler=root_profiler,
                 include_presentation=True,
             )
+            progress_renderer = CliProgressRenderer(
+                eff_err,
+                root_task_id=task_entry.task_id.value,
+                caller_mode=caller_env.mode,
+                is_tty=stream_is_tty(eff_err),
+                enabled=not task_entry.interactive_tty,
+                persist_final_line=not flags.json_output,
+            )
             with guard_standard_streams(allow_interactive_tty=task_entry.interactive_tty):
-                if install_signal_guard and threading.current_thread() is threading.main_thread():
-                    sig_guard = SignalWakeupGuard(
-                        _CLI_CANCEL_SIGNALS,
-                        lambda: cancel_token.cancel(reason="Signal interrupt"),
-                    )
-                    sig_guard.install()
-                    try:
+                progress_renderer.start()
+                try:
+                    if install_signal_guard and threading.current_thread() is threading.main_thread():
+                        sig_guard = SignalWakeupGuard(
+                            _CLI_CANCEL_SIGNALS,
+                            lambda: cancel_token.cancel(reason="Signal interrupt"),
+                        )
+                        sig_guard.install()
+                        try:
+                            outcome = session.dispatcher.invoke(
+                                req,
+                                cancel_token=cancel_token,
+                                on_progress=progress_renderer.on_progress,
+                            )
+                        finally:
+                            sig_guard.close()
+                    else:
                         outcome = session.dispatcher.invoke(
                             req,
                             cancel_token=cancel_token,
-                            on_progress=_on_progress,
+                            on_progress=progress_renderer.on_progress,
                         )
-                    finally:
-                        sig_guard.close()
-                else:
-                    outcome = session.dispatcher.invoke(
-                        req,
-                        cancel_token=cancel_token,
-                        on_progress=_on_progress,
-                    )
+                finally:
+                    progress_renderer.close(ok=outcome.ok)
 
         try:
             deferred_daemon = outcome.ok and session.has_deferred_daemon()

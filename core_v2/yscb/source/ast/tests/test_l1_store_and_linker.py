@@ -7,7 +7,7 @@ import sqlite3
 import time
 from types import SimpleNamespace
 
-from core.surface.sdk import CancellationToken, ErrorCode, YscbError
+from core.surface.sdk import CancellationToken, ErrorCode, ProgressEvent, YscbError
 from core.surface.sdk.advanced import TaskId
 from dev.testing import LogicalTestFixture, TestRequirement, WorkspaceTestFixture, assert_outcome_ok, requires
 
@@ -951,3 +951,99 @@ class TestTrack8BStoreAndSync(WorkspaceTestFixture):
         with self.assertRaises(YscbError) as cm_err:
             mod._bg_sync(ast_sdk.SyncInput(spaces=("project/source",)), ctx)  # type: ignore[arg-type]
         self.assertEqual(cm_err.exception.detail.code, ErrorCode.DAEMON_UNAVAILABLE)
+
+    @requires(TestRequirement.ISOLATED_SANDBOX)
+    def test_sync_and_parse_files_emit_ordered_throttled_progress(self) -> None:
+        from ast_engine.sync_engine import _parse_dirty_files
+
+        _configure_test_ast_space(self.sandbox.yscb_root)
+        prog_dir = self.sandbox.project_dir / "prog_pkg"
+        prog_dir.mkdir(parents=True, exist_ok=True)
+        (prog_dir / "alpha.py").write_text("def greet(name: str) -> str:\n    return name\n", encoding="utf-8", newline="\n")
+        (prog_dir / "beta.py").write_text(
+            "from prog_pkg.alpha import greet\n\ndef run() -> str:\n    return greet('ok')\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (prog_dir / "gamma.py").write_text("class Box:\n    def size(self) -> int:\n        return 1\n", encoding="utf-8", newline="\n")
+
+        with self.client() as cli:
+            sync_events: list[ProgressEvent] = []
+            s_out = assert_outcome_ok(
+                self,
+                cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput(rebuild=True), on_progress=sync_events.append),
+            )
+            self.assertGreaterEqual(s_out.parsed_files, 3)
+            phases = [ev.phase for ev in sync_events]
+            self.assertGreaterEqual(len(phases), 4, f"Expected scan/parse/link/commit events, got: {sync_events}")
+            self.assertEqual(phases[0], "scan")
+            self.assertIn("parse", phases)
+            self.assertIn("link", phases)
+            self.assertIn("commit", phases)
+            self.assertLess(phases.index("scan"), phases.index("parse"))
+            self.assertLess(phases.index("parse"), phases.index("link"))
+            self.assertLess(phases.index("link"), phases.index("commit"))
+
+            parse_events = [ev for ev in sync_events if ev.phase == "parse"]
+            self.assertTrue(all(ev.total == s_out.parsed_files and ev.total > 0 for ev in parse_events))
+            self.assertEqual(parse_events[-1].completed, s_out.parsed_files)
+            self.assertEqual([ev.completed for ev in parse_events], sorted(ev.completed for ev in parse_events))
+
+            commit_events = [ev for ev in sync_events if ev.phase == "commit"]
+            self.assertEqual(commit_events[-1].completed, s_out.parsed_files)
+            self.assertEqual(commit_events[-1].total, s_out.parsed_files)
+
+            # ast.parse_files emits parse progress for multi-file batch and stays silent for 1-file call
+            batch_events: list[ProgressEvent] = []
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_PARSE_FILES_REF,
+                    ast_sdk.ParseFilesInput(
+                        items=(
+                            ast_sdk.FileParseItem(target="a.py", inline_content="def a() -> int:\n    return 1\n"),
+                            ast_sdk.FileParseItem(target="b.py", inline_content="def b() -> int:\n    return 2\n"),
+                        ),
+                    ),
+                    on_progress=batch_events.append,
+                ),
+            )
+            self.assertTrue(batch_events)
+            self.assertTrue(all(ev.phase == "parse" and ev.total == 2 for ev in batch_events))
+            self.assertEqual(batch_events[-1].completed, 2)
+
+            single_events: list[ProgressEvent] = []
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_PARSE_FILES_REF,
+                    ast_sdk.ParseFilesInput(
+                        items=(ast_sdk.FileParseItem(target="a.py", inline_content="def a() -> int:\n    return 1\n"),),
+                    ),
+                    on_progress=single_events.append,
+                ),
+            )
+            self.assertEqual(single_events, [])
+
+        # Batch-throttling check (EC-04): 150 dirty files emit ~4 parse events, never per-file
+        throttled: list[ProgressEvent] = []
+        fake_ctx = SimpleNamespace(
+            cancel_token=SimpleNamespace(raise_if_cancelled=lambda: None),
+            vfs=SimpleNamespace(read_bytes=lambda _u: b"x = 1\n"),
+        )
+
+        class _StubL0:
+            def parse_files(self, _ctx: object, req: ast_sdk.ParseFilesInput, _cfg: object, *, report_progress: object = None) -> ast_sdk.ParseFilesOutput:
+                total = len(req.items)
+                if callable(report_progress) and total > 1:
+                    report_progress(ProgressEvent(phase="parse", completed=0, total=total, message=""))
+                    for i in range(64, total, 64):
+                        report_progress(ProgressEvent(phase="parse", completed=i, total=total, message=""))
+                    report_progress(ProgressEvent(phase="parse", completed=total, total=total, message=""))
+                return ast_sdk.ParseFilesOutput(graphs=(), errors={})
+
+        targets = [("project/source", f"m/f{i}.py", f"project://m/f{i}.py") for i in range(150)]
+        _parse_dirty_files(fake_ctx, _StubL0(), ast_sdk.AstConfig(), targets, report_progress=throttled.append)  # type: ignore[arg-type]
+        self.assertLessEqual(len(throttled), 6)
+        self.assertEqual([ev.completed for ev in throttled], [0, 64, 128, 150])
+        self.assertTrue(all(ev.phase == "parse" and ev.total == 150 for ev in throttled))

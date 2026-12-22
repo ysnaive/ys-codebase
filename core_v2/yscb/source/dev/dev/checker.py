@@ -14,7 +14,7 @@ import re
 import sys
 from typing import Final, Mapping, Optional, Sequence
 
-from core.surface.sdk import ErrorCode, SemanticUri, TaskContext, TaskRef, YscbError
+from core.surface.sdk import ErrorCode, ProgressEvent, SemanticUri, TaskContext, TaskRef, YscbError
 from core.surface.sdk.advanced import ModuleId, SemVer4, VersionConstraint
 
 from .ast_rules import (
@@ -1170,18 +1170,26 @@ def check_modules(ctx: TaskContext, req: CheckModuleInput) -> CheckModuleOutput:
                 ErrorCode.BUSINESS_FAILURE,
                 "No checkable modules (containing manifest.json) found under module.source://.",
             )
-        reports = tuple(
-            check_single_module(
-                ctx,
-                mod_id,
-                static_only=req.static_only,
-                strict=req.strict,
-                sibling_modules=sibling_set,
-                check_config=check_cfg,
+        total_mods = len(discovered)
+        reports: list[ModuleCheckReport] = []
+        for idx, mod_id in enumerate(discovered):
+            ctx.report_progress(
+                ProgressEvent(phase="check", completed=idx, total=total_mods, message=f"checking {mod_id}")
             )
-            for mod_id in discovered
+            reports.append(
+                check_single_module(
+                    ctx,
+                    mod_id,
+                    static_only=req.static_only,
+                    strict=req.strict,
+                    sibling_modules=sibling_set,
+                    check_config=check_cfg,
+                )
+            )
+        ctx.report_progress(
+            ProgressEvent(phase="check", completed=total_mods, total=total_mods, message=f"checked {total_mods} module(s)")
         )
-        return CheckModuleOutput(reports=reports, strict=req.strict)
+        return CheckModuleOutput(reports=tuple(reports), strict=req.strict)
 
     try:
         mid = ModuleId(clean_name)

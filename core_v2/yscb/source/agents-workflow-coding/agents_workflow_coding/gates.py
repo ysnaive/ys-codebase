@@ -1,4 +1,4 @@
-"""Ten pure-SDK read-only plan gate implementations for agents-workflow-coding 2.0."""
+"""Thirteen pure-SDK read-only plan gate implementations for agents-workflow-coding 2.0."""
 
 from __future__ import annotations
 
@@ -37,6 +37,29 @@ _REV_H3_RE: Final[re.Pattern[str]] = re.compile(r"^###\s+\[(REV-\d{2,})\](.*)$")
 _BULLET_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\S")
 _EMPTY_FIELD_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+(?:\*\*([^*]+)\*\*|([^：:\n]+?))[：:]\s*$")
 _CHECKED_BOX_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[xX]\]\s+", re.MULTILINE)
+_PERF_LAUNCH_CHECKED_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[xX]\][^\n]*\[授權啟動\]", re.MULTILINE)
+_PERF_ABORT_CHECKED_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[xX]\][^\n]*\[自檢未過[／/]中止\]", re.MULTILINE)
+_PERF_ANY_LAUNCH_BOX_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[ xX]\][^\n]*\[(?:授權啟動|自檢未過[／/]中止)\]", re.MULTILINE)
+_PERF_REVIEW_PASS_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[xX]\][^\n]*\[驗收通過\]", re.MULTILINE)
+_PERF_REVIEW_REJECT_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[xX]\][^\n]*\[退回重修\]", re.MULTILINE)
+_PERF_ANY_REVIEW_BOX_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[ xX]\][^\n]*\[(?:驗收通過|退回重修)\]", re.MULTILINE)
+_PERF_VERDICT_CELL_RE: Final[re.Pattern[str]] = re.compile(r"^(?:KEEP|REVERT|Exit\s*B)$", re.IGNORECASE)
+_PERF_ALL_EXIT_B_RE: Final[re.Pattern[str]] = re.compile(r"(?:Exit\s*B|全數分流|無合規熱點|全數收斂|零\s*KEEP)", re.IGNORECASE)
+_PERF_PENDING_STOP_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\b(?:pending|tbd|wip)\b|尚未停機|進行中|待收官|未停機|待填寫)",
+    re.IGNORECASE,
+)
+_PERF_SEC3_H2_RE: Final[re.Pattern[str]] = re.compile(r"^##\s+3(?:\.|\s|$)")
+_H2_ANY_RE: Final[re.Pattern[str]] = re.compile(r"^##\s+\S")
+_PERF_ZERO_FAIL_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\b0\s*(?:failed|fail|errors?)\b|\b(?:failed|fail|errors?)\s*[=:]\s*0\b|(?:0|零|無)\s*(?:失敗|錯誤|errors?|fail(?:ed)?))",
+    re.IGNORECASE,
+)
+_PERF_NONZERO_FAIL_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\b[1-9]\d*\s*(?:failed|fail|errors?)\b|\b(?:failed|fail|errors?)\s*[=:]\s*[1-9]\d*\b)",
+    re.IGNORECASE,
+)
+_PERF_BAD_STATUS_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:pending|failed|fail|error)\b", re.IGNORECASE)
 _SPLIT_TEMPLATES: Final[dict[int, str]] = {
     1: "P01_requirements_spec.tmpl.md",
     2: "P02_architecture_plan.tmpl.md",
@@ -802,5 +825,512 @@ def run_gate_iterate_dev(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResu
         status="PASS",
         summary="特別授權高頻短循環迭代完成，移交 code.p06 驗收",
         files=("revision_log.md",),
+        issues=md_out.warnings,
+    )
+
+
+def _strip_fences_and_comments(text: str) -> str:
+    return _HTML_COMMENT_STRIP_RE.sub("", _FENCE_STRIP_RE.sub("", text))
+
+
+def _meaningful_section_lines(section_text: str) -> tuple[str, ...]:
+    cleaned = _strip_fences_and_comments(section_text)
+    out: list[str] = []
+    for raw_ln in cleaned.splitlines():
+        s = raw_ln.strip()
+        if not s or s.startswith(">") or s in ("---", "***", "___"):
+            continue
+        out.append(s)
+    return tuple(out)
+
+
+def _find_h2_section_span(doc_text: str, heading_re: re.Pattern[str]) -> Optional[tuple[int, Optional[int]]]:
+    in_fence = False
+    start_line: Optional[int] = None
+    for idx, raw_ln in enumerate(doc_text.splitlines(), start=1):
+        stripped = raw_ln.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if start_line is None:
+            if heading_re.match(stripped) is not None:
+                start_line = idx
+        elif _H2_ANY_RE.match(stripped) is not None:
+            return (start_line, idx)
+    return (start_line, None) if start_line is not None else None
+
+
+def run_gate_perf_preflight(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Verify code.perf-preflight perf_charter.md 3 readiness checks, stop conditions, and §4 sign-off."""
+    charter_uri = req.plan_dir.join("perf_charter.md")
+    if not ctx.vfs.exists(charter_uri):
+        return PlanGateResult(status="NOT_STARTED")
+    md_out, call_errs = _call_verify_md(
+        ctx,
+        charter_uri,
+        "perf_charter.tmpl.md",
+        is_sub_plan=_is_sub_plan_dir(req.plan_dir),
+    )
+    if call_errs or md_out is None:
+        return PlanGateResult(status="FAIL", files=("perf_charter.md",), issues=call_errs)
+    if md_out.issues:
+        return PlanGateResult(status="FAIL", files=("perf_charter.md",), issues=(*md_out.issues, *md_out.warnings))
+
+    sec1_clean = _strip_fences_and_comments(md_out.section_bodies.get("1", ""))
+    sec3_clean = _strip_fences_and_comments(md_out.section_bodies.get("3", ""))
+    sec4_clean = _strip_fences_and_comments(md_out.section_bodies.get("4", ""))
+
+    sec1_checked = len(_CHECKED_BOX_RE.findall(sec1_clean))
+    sec3_checked = len(_CHECKED_BOX_RE.findall(sec3_clean))
+    launch_checked = _PERF_LAUNCH_CHECKED_RE.search(sec4_clean) is not None
+    abort_checked = _PERF_ABORT_CHECKED_RE.search(sec4_clean) is not None
+    any_sec4_checked = _CHECKED_BOX_RE.search(sec4_clean) is not None
+
+    if launch_checked and abort_checked:
+        return PlanGateResult(
+            status="FAIL",
+            files=("perf_charter.md",),
+            issues=(
+                PlanGateIssue(
+                    file="perf_charter.md",
+                    category="SIGN_OFF",
+                    message="Both '[授權啟動]' and '[自檢未過／中止]' are checked in §4; select exactly one.",
+                    fix_hint="Keep only one checked verdict box in §4 of perf_charter.md.",
+                ),
+                *md_out.warnings,
+            ),
+        )
+
+    if abort_checked:
+        return PlanGateResult(
+            status="FAIL",
+            files=("perf_charter.md",),
+            issues=(
+                PlanGateIssue(
+                    file="perf_charter.md",
+                    category="PREFLIGHT_ABORTED",
+                    message="Pre-flight readiness audit did not pass / aborted ('[自檢未過／中止]'); code.perf-loop halted.",
+                    fix_hint="Resolve missing readiness prerequisites before re-running pre-flight, or close/re-scope the plan.",
+                ),
+                *md_out.warnings,
+            ),
+        )
+
+    if any_sec4_checked and not launch_checked:
+        return PlanGateResult(
+            status="FAIL",
+            files=("perf_charter.md",),
+            issues=(
+                PlanGateIssue(
+                    file="perf_charter.md",
+                    category="SIGN_OFF",
+                    message="§4 sign-off is checked without explicit '[授權啟動]' or '[自檢未過／中止]' verdict.",
+                    fix_hint="Include '[授權啟動]' or '[自檢未過／中止]' on the checked '- [x]' line in §4.",
+                ),
+                *md_out.warnings,
+            ),
+        )
+
+    sec1_unchecked = md_out.unchecked_by_section.get("1", 0)
+    if sec1_checked < 3 or sec1_unchecked > 0:
+        return PlanGateResult(
+            status="FAIL",
+            files=("perf_charter.md",),
+            issues=(
+                PlanGateIssue(
+                    file="perf_charter.md",
+                    category="PREFLIGHT_READINESS",
+                    message=f"§1 pre-flight readiness audit requires all readiness checks passed & checked (checked={sec1_checked}, unchecked={sec1_unchecked}).",
+                    fix_hint="Verify all pre-flight checks (tests, reproducible profiling/benchmark, clean Git isolation) and check '- [x]' for each.",
+                ),
+                *md_out.warnings,
+            ),
+        )
+
+    if sec3_checked < 1:
+        return PlanGateResult(
+            status="FAIL",
+            files=("perf_charter.md",),
+            issues=(
+                PlanGateIssue(
+                    file="perf_charter.md",
+                    category="STOP_CONDITION",
+                    message="§3 requires at least 1 checked stop condition before launching code.perf-run.",
+                    fix_hint="Check at least one stop condition (time cap, round cap, convergence cap, or target metric) in §3.",
+                ),
+                *md_out.warnings,
+            ),
+        )
+
+    if _PERF_ANY_LAUNCH_BOX_RE.search(sec4_clean) is None:
+        return PlanGateResult(
+            status="FAIL",
+            files=("perf_charter.md",),
+            issues=(
+                PlanGateIssue(
+                    file="perf_charter.md",
+                    category="SIGN_OFF",
+                    message="§4 launch sign-off checkboxes ('[授權啟動]' / '[自檢未過／中止]') are missing.",
+                    fix_hint="Restore the §4 sign-off checkboxes from template://perf_charter.tmpl.md.",
+                ),
+                *md_out.warnings,
+            ),
+        )
+
+    if not launch_checked:
+        return PlanGateResult(
+            status="IN_PROGRESS",
+            status_label="WAITING_APPROVAL",
+            summary="前置自檢與契約備妥，待開發者 §4 啟動簽核",
+            files=("perf_charter.md",),
+            issues=(
+                PlanGateIssue(
+                    file="perf_charter.md",
+                    category="SIGN_OFF",
+                    message="Pre-flight readiness audit and charter passed; awaiting developer §4 launch sign-off.",
+                    fix_hint="Review §1-§3 with developer and check '[授權啟動]' or '[自檢未過／中止]' in §4.",
+                    severity="INFO",
+                ),
+                *md_out.warnings,
+            ),
+        )
+
+    return PlanGateResult(
+        status="PASS",
+        summary="效能閉環前置自檢全過並獲開發者啟動簽核",
+        files=("perf_charter.md",),
+        issues=md_out.warnings,
+    )
+
+
+def _has_perf_experiment_row(sec1_text: str) -> bool:
+    """Return True if §1 table has >=1 KEEP/REVERT/Exit B verdict cell or explicit all-Exit-B note."""
+    cleaned = _strip_fences_and_comments(sec1_text)
+    non_table_lines: list[str] = []
+    for raw_ln in cleaned.splitlines():
+        stripped = raw_ln.strip()
+        if not stripped or stripped.startswith(">"):
+            continue
+        if stripped.startswith("|") and stripped.endswith("|") and len(stripped) > 2:
+            cells = [c.strip() for c in _UNESCAPED_PIPE_RE.split(stripped[1:-1])]
+            if len(cells) >= 2:
+                if all(_TABLE_SEP_CELL_RE.match(c) is not None for c in cells if c):
+                    continue
+                if "輪次" in cells[0] or any("裁決" in c for c in cells):
+                    continue
+                for cell in cells:
+                    norm = cell.strip().strip("`*_[] ").strip()
+                    if _PERF_VERDICT_CELL_RE.match(norm) is not None:
+                        return True
+                continue
+        non_table_lines.append(stripped)
+    return _PERF_ALL_EXIT_B_RE.search("\n".join(non_table_lines)) is not None
+
+
+def run_gate_perf_run(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Verify code.perf-run dual carriers (experiment_log.md & deferred_audit.md) and §3 stop declaration."""
+    log_uri = req.plan_dir.join("experiment_log.md")
+    audit_uri = req.plan_dir.join("deferred_audit.md")
+    log_exists = ctx.vfs.exists(log_uri)
+    audit_exists = ctx.vfs.exists(audit_uri)
+
+    if not log_exists and not audit_exists:
+        return PlanGateResult(status="NOT_STARTED")
+    if not audit_exists:
+        return PlanGateResult(
+            status="FAIL",
+            files=("experiment_log.md",),
+            issues=(
+                PlanGateIssue(
+                    file="deferred_audit.md",
+                    category="COMPANION",
+                    message="Missing required companion 'deferred_audit.md' alongside 'experiment_log.md'.",
+                    fix_hint="Create 'deferred_audit.md' from template://perf_deferred_audit.tmpl.md (record Exit B items or explicit '無待審計項目').",
+                ),
+            ),
+        )
+    if not log_exists:
+        return PlanGateResult(
+            status="FAIL",
+            files=("deferred_audit.md",),
+            issues=(
+                PlanGateIssue(
+                    file="experiment_log.md",
+                    category="COMPANION",
+                    message="Missing required 'experiment_log.md' alongside 'deferred_audit.md'.",
+                    fix_hint="Create 'experiment_log.md' from template://perf_experiment_log.tmpl.md with Step 0 baseline and iteration rows.",
+                ),
+            ),
+        )
+
+    is_sub = _is_sub_plan_dir(req.plan_dir)
+    audit_out, audit_errs = _call_verify_md(ctx, audit_uri, "perf_deferred_audit.tmpl.md", is_sub_plan=is_sub)
+    if audit_errs or audit_out is None:
+        return PlanGateResult(status="FAIL", files=("experiment_log.md", "deferred_audit.md"), issues=audit_errs)
+    if audit_out.issues:
+        return PlanGateResult(
+            status="FAIL",
+            files=("experiment_log.md", "deferred_audit.md"),
+            issues=(*audit_out.issues, *audit_out.warnings),
+        )
+
+    log_out, log_errs = _call_verify_md(ctx, log_uri, "perf_experiment_log.tmpl.md", is_sub_plan=is_sub)
+    if log_errs or log_out is None:
+        return PlanGateResult(status="FAIL", files=("experiment_log.md", "deferred_audit.md"), issues=log_errs)
+
+    log_text = ctx.vfs.read_text(log_uri)
+    sec3_span = _find_h2_section_span(log_text, _PERF_SEC3_H2_RE)
+    sec3_ph_issues: list[PlanGateIssue] = []
+    hard_issues: list[PlanGateIssue] = []
+    for iss in log_out.issues:
+        in_sec3 = (
+            sec3_span is not None
+            and iss.line is not None
+            and iss.line >= sec3_span[0]
+            and (sec3_span[1] is None or iss.line < sec3_span[1])
+        )
+        if iss.category == "PLACEHOLDER" and in_sec3:
+            sec3_ph_issues.append(iss)
+        else:
+            hard_issues.append(iss)
+
+    warnings = (*log_out.warnings, *audit_out.warnings)
+    if hard_issues:
+        return PlanGateResult(
+            status="FAIL",
+            files=("experiment_log.md", "deferred_audit.md"),
+            issues=(*hard_issues, *warnings),
+        )
+
+    if not _meaningful_section_lines(log_out.section_bodies.get("0", "")):
+        return PlanGateResult(
+            status="FAIL",
+            files=("experiment_log.md", "deferred_audit.md"),
+            issues=(
+                PlanGateIssue(
+                    file="experiment_log.md",
+                    category="EMPTY",
+                    message="§0 Step 0 baseline and hotspot inventory is empty.",
+                    fix_hint="Record isolated branch, baseline benchmark metrics, and hotspot profile in §0.",
+                ),
+                *warnings,
+            ),
+        )
+
+    if not _has_perf_experiment_row(log_out.section_bodies.get("1", "")):
+        return PlanGateResult(
+            status="FAIL",
+            files=("experiment_log.md", "deferred_audit.md"),
+            issues=(
+                PlanGateIssue(
+                    file="experiment_log.md",
+                    category="EXPERIMENT_LOG",
+                    message="§1 iteration summary table must contain at least one KEEP or REVERT row (or explicit all-Exit-B convergence note).",
+                    fix_hint="Add at least one completed KEEP/REVERT experiment row in §1 of experiment_log.md.",
+                ),
+                *warnings,
+            ),
+        )
+
+    sec3_lines = _meaningful_section_lines(log_out.section_bodies.get("3", ""))
+    sec3_text = "\n".join(sec3_lines)
+    if sec3_ph_issues or not sec3_lines or _PERF_PENDING_STOP_RE.search(sec3_text) is not None:
+        return PlanGateResult(
+            status="IN_PROGRESS",
+            summary="效能閉環實驗進行中，尚未宣告 §3 停機原因",
+            files=("experiment_log.md", "deferred_audit.md"),
+            issues=(
+                PlanGateIssue(
+                    file="experiment_log.md",
+                    category="LOOP_ACTIVE",
+                    message="§3 stop-reason declaration is still blank or pending; performance loop remains in progress.",
+                    fix_hint="Continue iterations until a charter stop condition triggers, then write the concrete stop reason in §3.",
+                    severity="INFO",
+                ),
+                *warnings,
+            ),
+        )
+
+    return PlanGateResult(
+        status="PASS",
+        summary="效能閉環實驗完成並已宣告停機收官",
+        files=("experiment_log.md", "deferred_audit.md"),
+        issues=warnings,
+    )
+
+
+def _has_unresolved_regression_marker(text: str) -> bool:
+    if _PERF_NONZERO_FAIL_RE.search(text) is not None:
+        return True
+    scrubbed = _PERF_ZERO_FAIL_RE.sub("", text)
+    return _PERF_BAD_STATUS_TOKEN_RE.search(scrubbed) is not None
+
+
+def _verify_perf_review_sec1(sec1_text: str) -> Optional[str]:
+    """Ensure §1 final regression evidence has >=1 real entry and zero unresolved Pending/Failed/Error markers."""
+    lines = _meaningful_section_lines(sec1_text)
+    if not lines:
+        return "§1 final regression verification evidence is empty."
+    evidence_count = 0
+    for ln in lines:
+        if ln.startswith("|") and ln.endswith("|") and len(ln) > 2:
+            cells = [c.strip() for c in _UNESCAPED_PIPE_RE.split(ln[1:-1])]
+            if all(_TABLE_SEP_CELL_RE.match(c) is not None for c in cells if c):
+                continue
+            if any(h in ln for h in ("執行狀態", "測試編號")) or (cells and cells[0].lower() in ("id", "check", "suite")):
+                continue
+            if any(c.strip().strip("-— ") for c in cells):
+                evidence_count += 1
+            for cell in cells:
+                val = cell.strip().strip("`*_[] ").strip()
+                if val and _has_unresolved_regression_marker(val):
+                    return f"§1 final regression evidence contains unresolved status cell '{val}'."
+            continue
+        if _EMPTY_FIELD_LINE_RE.match(ln) is not None:
+            continue
+        evidence_count += 1
+        if _has_unresolved_regression_marker(ln):
+            return f"§1 final regression evidence contains unresolved Pending/Failed status: '{ln}'."
+    if evidence_count == 0:
+        return "§1 final regression verification evidence has no concrete test results or data rows."
+    return None
+
+
+def run_gate_perf_review(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Verify code.perf-review perf_summary.md regression evidence, gains summary, and §4 sign-off."""
+    summary_uri = req.plan_dir.join("perf_summary.md")
+    if not ctx.vfs.exists(summary_uri):
+        return PlanGateResult(status="NOT_STARTED")
+    md_out, call_errs = _call_verify_md(
+        ctx,
+        summary_uri,
+        "perf_summary.tmpl.md",
+        is_sub_plan=_is_sub_plan_dir(req.plan_dir),
+    )
+    if call_errs or md_out is None:
+        return PlanGateResult(status="FAIL", files=("perf_summary.md",), issues=call_errs)
+    if md_out.issues:
+        return PlanGateResult(status="FAIL", files=("perf_summary.md",), issues=(*md_out.issues, *md_out.warnings))
+
+    sec1_err = _verify_perf_review_sec1(md_out.section_bodies.get("1", ""))
+    if sec1_err is not None:
+        return PlanGateResult(
+            status="FAIL",
+            files=("perf_summary.md",),
+            issues=(
+                PlanGateIssue(
+                    file="perf_summary.md",
+                    category="REGRESSION_EVIDENCE",
+                    message=sec1_err,
+                    fix_hint="Run full regression suite and record passing results with zero Pending/Failed markers in §1.",
+                ),
+                *md_out.warnings,
+            ),
+        )
+
+    if not _meaningful_section_lines(md_out.section_bodies.get("2", "")):
+        return PlanGateResult(
+            status="FAIL",
+            files=("perf_summary.md",),
+            issues=(
+                PlanGateIssue(
+                    file="perf_summary.md",
+                    category="EMPTY",
+                    message="§2 cumulative quantitative performance summary is empty.",
+                    fix_hint="Record total rounds, KEEP/REVERT counts, baseline-vs-final speedup, and KEEP commit list in §2.",
+                ),
+                *md_out.warnings,
+            ),
+        )
+
+    sec4_clean = _strip_fences_and_comments(md_out.section_bodies.get("4", ""))
+    approved_checked = _PERF_REVIEW_PASS_RE.search(sec4_clean) is not None
+    rejected_checked = _PERF_REVIEW_REJECT_RE.search(sec4_clean) is not None
+    any_sec4_checked = _CHECKED_BOX_RE.search(sec4_clean) is not None
+
+    if approved_checked and rejected_checked:
+        return PlanGateResult(
+            status="FAIL",
+            files=("perf_summary.md",),
+            issues=(
+                PlanGateIssue(
+                    file="perf_summary.md",
+                    category="SIGN_OFF",
+                    message="Both '[驗收通過]' and '[退回重修]' are checked in §4; select exactly one.",
+                    fix_hint="Keep only one checked verdict box in §4 of perf_summary.md.",
+                ),
+                *md_out.warnings,
+            ),
+        )
+
+    if rejected_checked:
+        return PlanGateResult(
+            status="FAIL",
+            files=("perf_summary.md",),
+            issues=(
+                PlanGateIssue(
+                    file="perf_summary.md",
+                    category="REVIEW_REJECTED",
+                    message="Developer selected '[退回重修]' in §4; rework required before acceptance.",
+                    fix_hint="Address developer review feedback, re-run full regression, and re-submit perf_summary.md.",
+                ),
+                *md_out.warnings,
+            ),
+        )
+
+    if any_sec4_checked and not approved_checked:
+        return PlanGateResult(
+            status="FAIL",
+            files=("perf_summary.md",),
+            issues=(
+                PlanGateIssue(
+                    file="perf_summary.md",
+                    category="SIGN_OFF",
+                    message="§4 sign-off is checked without explicit '[驗收通過]' or '[退回重修]' verdict.",
+                    fix_hint="Include '[驗收通過]' or '[退回重修]' on the checked '- [x]' line in §4.",
+                ),
+                *md_out.warnings,
+            ),
+        )
+
+    if _PERF_ANY_REVIEW_BOX_RE.search(sec4_clean) is None:
+        return PlanGateResult(
+            status="FAIL",
+            files=("perf_summary.md",),
+            issues=(
+                PlanGateIssue(
+                    file="perf_summary.md",
+                    category="SIGN_OFF",
+                    message="§4 acceptance sign-off checkboxes ('[驗收通過]' / '[退回重修]') are missing.",
+                    fix_hint="Restore the §4 sign-off checkboxes from template://perf_summary.tmpl.md.",
+                ),
+                *md_out.warnings,
+            ),
+        )
+
+    if not approved_checked:
+        return PlanGateResult(
+            status="IN_PROGRESS",
+            status_label="WAITING_APPROVAL",
+            summary="最終全量回歸與成果總結備妥，待開發者 §4 驗收簽核",
+            files=("perf_summary.md",),
+            issues=(
+                PlanGateIssue(
+                    file="perf_summary.md",
+                    category="SIGN_OFF",
+                    message="Final regression verification and summary passed; awaiting developer §4 acceptance sign-off.",
+                    fix_hint="Confirm regression results and Exit B disposition with developer, then check '[驗收通過]' or '[退回重修]' in §4.",
+                    severity="INFO",
+                ),
+                *md_out.warnings,
+            ),
+        )
+
+    return PlanGateResult(
+        status="PASS",
+        summary="效能閉環全量回歸與量化成果已獲開發者驗收通過",
+        files=("perf_summary.md",),
         issues=md_out.warnings,
     )

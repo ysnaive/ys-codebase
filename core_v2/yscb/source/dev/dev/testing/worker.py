@@ -263,17 +263,15 @@ def _iter_test_classes(mod: ModuleType) -> list[type[unittest.TestCase]]:
 
 
 def _case_matches_filter(node_id: str, filter_expr: Optional[str]) -> bool:
-    if not filter_expr:
-        return True
-    needle = filter_expr.strip().lower()
-    if not needle:
-        return True
-    return needle in node_id.lower()
+    from dev.testing.filter_expr import match_filter_expr
+
+    return match_filter_expr(node_id, filter_expr)
 
 
 def _run_discover(cfg: Mapping[str, object]) -> dict[str, object]:
     """掃描受測模組 `tests/test_*.py` 與 Auto-Contract 2.0，輸出分組後之 Discovery JSON 計畫。"""
     from dev.testing.contract import AutoContractTestCase
+    from dev.testing.filter_expr import compile_filter_expr
     from dev.testing.fixtures import LogicalTestFixture, WorkspaceTestFixture
     from dev.testing.requirements import (
         DEFAULT_TEST_TIMEOUT_MS,
@@ -285,6 +283,7 @@ def _run_discover(cfg: Mapping[str, object]) -> dict[str, object]:
     selected_tracks_raw = cfg.get("selected_tracks")
     selected_tracks = {str(t) for t in selected_tracks_raw} if isinstance(selected_tracks_raw, list) else {"Logical", "Contract"}
     filter_expr = str(cfg.get("filter_expr")) if isinstance(cfg.get("filter_expr"), str) else None
+    compiled_filter = compile_filter_expr(filter_expr)
     include_contract = bool(cfg.get("include_contract", True))
 
     units: list[dict[str, object]] = []
@@ -312,7 +311,7 @@ def _run_discover(cfg: Mapping[str, object]) -> dict[str, object]:
                 if meta.kind.value not in selected_tracks:
                     continue
                 node_id = f"{rel_label}::{cls.__name__}.{meth_name}"
-                if not _case_matches_filter(node_id, filter_expr):
+                if compiled_filter is not None and not compiled_filter.matches(node_id):
                     continue
                 phase = "serial" if meta.non_parallelizable else "parallel"
                 needs_ws = is_ws_cls or (TestRequirement.WORKSPACE in meta.requirements)

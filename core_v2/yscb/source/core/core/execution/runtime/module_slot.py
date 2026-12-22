@@ -127,6 +127,23 @@ class LocalStepExecutionSpec:
     include_presentation: bool = False
     skip_module_init: bool = False
     foreground_waiters_probe: Optional[Callable[[], bool]] = None
+    task_path: tuple[str, ...] = ()
+
+
+def build_progress_task_path(
+    call_stack: Sequence[tuple[HostPath, TaskId]],
+    task_id: TaskId,
+) -> tuple[str, ...]:
+    """入呼叫棧與當前TaskId -> 擷取任務鏈並去除相鄰重複 -> 回tuple[str, ...]。"""
+    chain: list[str] = []
+    for _ws, tid in call_stack:
+        tid_s = str(tid)
+        if not chain or chain[-1] != tid_s:
+            chain.append(tid_s)
+    cur_s = str(task_id)
+    if not chain or chain[-1] != cur_s:
+        chain.append(cur_s)
+    return tuple(chain)
 
 
 def _entry_is_contained_py(ent: os.DirEntry[str], mod_dir: Path) -> bool:
@@ -1397,9 +1414,16 @@ class _StepTaskContext(TaskContext):
         return bool(probe()) if probe is not None else False
 
     def report_progress(self, progress: ProgressEvent) -> None:
-        """入ev->發進度回呼->回None"""
+        """入ev->編碼並附掛task_id與task_path後發進度回呼->回None"""
         encoded = DataclassCodec.encode_object(progress, expected_type=ProgressEvent)
-        invoke_observer_safely(lambda: self._spec.callbacks.on_progress(encoded))
+        tid_str = str(self._spec.task_id)
+        path_list: list[JsonValue] = (
+            list(self._spec.task_path) if self._spec.task_path else [tid_str]
+        )
+        enriched: dict[str, JsonValue] = dict(encoded)
+        enriched["task_id"] = tid_str
+        enriched["task_path"] = path_list
+        invoke_observer_safely(lambda: self._spec.callbacks.on_progress(enriched))
 
 
 class _SlotPhase(Enum):

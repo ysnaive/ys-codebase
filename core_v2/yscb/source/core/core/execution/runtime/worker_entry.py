@@ -37,6 +37,7 @@ from core.execution.runtime.module_slot import (
     LocalStepExecutionSpec,
     ProtectedModuleLoader,
     StepContextCallbacks,
+    build_progress_task_path,
     build_sdk_catalog_entries,
 )
 from core.execution.runtime.services import (
@@ -440,6 +441,7 @@ class WorkerSubprocessHandler(InboundCallHandler):
             include_presentation=cmd.include_presentation,
             skip_module_init=cmd.skip_module_init,
             foreground_waiters_probe=_fg_waiters,
+            task_path=build_progress_task_path(cmd.callback_context.propagation.call_stack, cmd.task_id),
         )
         worker_prof = ProfilerSession(root_name=f"Worker/{cmd.task_id.value}", track_memory=cmd.profile_mem)
         c_stack = cmd.callback_context.propagation.call_stack

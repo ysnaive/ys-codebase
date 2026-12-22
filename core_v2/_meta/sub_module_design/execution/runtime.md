@@ -757,6 +757,9 @@ class LifecycleReloadGate:
         self, request: InvokeRequest, token: CancellationToken, is_reentrant_retiring: Callable[[InvokeRequest], bool],
         *, timeout_ms: Optional[int] = None,
     ) -> None: ...
+    def enter_quiesce_waiter(self) -> None: ...
+    def exit_quiesce_waiter(self) -> None: ...
+    def snapshot_quiesce_state(self) -> JsonObject: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -861,6 +864,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
     def run_primary_step(self, request: InvokeRequest, turn: TurnScope) -> StepExecutionResult[JsonValue]: ...
     def run_event_step(self, batch: EventBatchEnvelope, turn: TurnScope) -> Sequence[StepExecutionResult[JsonValue]]: ...
     def finalize_turn_events(self, turn: TurnScope, *, abort_only: bool = False) -> Optional[ErrorDetail]: ...
+    def snapshot_execution_state(self) -> tuple[tuple[JsonObject, ...], JsonObject]: ...
 ```
 
 ## 3.1 協調引擎與隔離模組槽契約 (`coordinator.py` / `module_slot.py` / `wire.py`)
@@ -934,6 +938,7 @@ class LocalStepExecutionSpec:
     include_presentation: bool = False
     skip_module_init: bool = False
     foreground_waiters_probe: Optional[Callable[[], bool]] = None
+    task_path: tuple[str, ...] = ()
 
 
 class PriorityHandle:
@@ -982,6 +987,7 @@ class ResourceCoordinator:
         leader_fn: Callable[[PriorityHandle, CancellationToken], TResult],
         *, extract_release_guard: Optional[Callable[[TResult], Optional[threading.Event]]] = None,
     ) -> CoordinatedExecution[TResult]: ...
+    def snapshot_active_locks(self) -> tuple[JsonObject, ...]: ...
 
 
 class SharedCancelGroup:

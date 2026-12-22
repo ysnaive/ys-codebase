@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, Optional
 
-from core.surface.sdk import TaskContext
+from core.surface.sdk import ProgressEvent, TaskContext
 
 from ...sdk import RetrievalMode, SearchInput, SearchOutput
 from ..config import KnowledgeDBConfig
@@ -303,6 +303,15 @@ class HybridRetrievalEngine:
 
         vec_hits: tuple[tuple[str, float], ...] = ()
         if use_vectors:
+            if not embedding_svc.is_model_loaded:
+                ctx.report_progress(
+                    ProgressEvent(
+                        phase="embed_model",
+                        completed=0,
+                        total=0,
+                        message="Loading ONNX embedding model...",
+                    )
+                )
             q_vec = embedding_svc.embed_query(sel.effective_query)
             if q_vec:
                 vec_cache = self._get_or_load_vector_matrix(repo, embedding_svc.model_name)
