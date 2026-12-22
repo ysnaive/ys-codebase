@@ -157,6 +157,28 @@ def _symbol_exists_in_file(nodes: Sequence[SymbolNode], sym_anchor: str) -> bool
     return False
 
 
+def _strip_leading_dot_slash(path_str: str) -> str:
+    cleaned = path_str.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
+
+
+def _normalize_source_path_entry(raw_sp: str) -> tuple[str, str, str]:
+    """Normalize a source_paths entry into (vfs_uri, workspace_rel_path_or_empty, symbol_anchor)."""
+    path_part, _, sym_anchor = raw_sp.partition("#")
+    norm_sp = path_part.strip().replace("\\", "/")
+    if not norm_sp:
+        return ("", "", "")
+    if norm_sp.startswith("project://"):
+        rel = _strip_leading_dot_slash(norm_sp[len("project://") :])
+        return (f"project://{rel}" if rel else "project://", rel, sym_anchor)
+    if "://" in norm_sp:
+        return (norm_sp, "", sym_anchor)
+    rel = _strip_leading_dot_slash(norm_sp)
+    return (f"project://{rel}" if rel else "", rel, sym_anchor)
+
+
 def _collect_scoped_own_types(
     ctx: TaskContext,
     source_paths: Sequence[str],
@@ -167,10 +189,9 @@ def _collect_scoped_own_types(
     dir_type_counts: dict[str, list[SymbolNode]] = {}
 
     for raw_sp in source_paths:
-        path_only = raw_sp.split("#", 1)[0].strip().replace("\\", "/")
-        if not path_only or "://" in path_only:
+        uri, rel_path, _anchor = _normalize_source_path_entry(raw_sp)
+        if not uri or not rel_path:
             continue
-        uri = _to_vfs_uri(path_only)
         if not _vfs_exists_safe(ctx.vfs, uri):
             continue
         try:
@@ -178,12 +199,12 @@ def _collect_scoped_own_types(
         except Exception:
             continue
         if not st.is_dir:
-            nodes = _query_file_symbols_cached(ctx, path_only, file_sym_cache)
+            nodes = _query_file_symbols_cached(ctx, rel_path, file_sym_cache)
             for n in nodes:
                 if n.kind.lower() in _TYPE_KINDS:
                     own_types[n.name] = n
         else:
-            prefix = path_only.rstrip("/")
+            prefix = rel_path.rstrip("/")
             for child_uri in ctx.vfs.iter_entries(uri, recursive=True):
                 try:
                     c_st = ctx.vfs.stat(child_uri)
@@ -292,8 +313,8 @@ def _validate_single_doc(
                 )
             )
             continue
-        uri = _to_vfs_uri(norm_sp)
-        if not _vfs_exists_safe(ctx.vfs, uri):
+        uri, rel_path, sym_anchor = _normalize_source_path_entry(sp)
+        if not uri or not _vfs_exists_safe(ctx.vfs, uri):
             issues.append(
                 DocValidationIssue(
                     file_path=doc.file_path,
@@ -305,8 +326,8 @@ def _validate_single_doc(
                 )
             )
             continue
-        if sym_anchor and not _LINE_ANCHOR_RE.match(sym_anchor) and "://" not in norm_sp:
-            nodes = _query_file_symbols_cached(ctx, norm_sp, file_sym_cache)
+        if sym_anchor and not _LINE_ANCHOR_RE.match(sym_anchor) and rel_path:
+            nodes = _query_file_symbols_cached(ctx, rel_path, file_sym_cache)
             if not _symbol_exists_in_file(nodes, sym_anchor):
                 issues.append(
                     DocValidationIssue(
@@ -315,7 +336,7 @@ def _validate_single_doc(
                         category=DocCheckCategory.D4_BROKEN_SYMBOL_ANCHOR,
                         severity=DocIssueSeverity.ERROR,
                         message=f"source_paths 符號錨點不存在: '{sp}'",
-                        fix_hint=f"請核對 '{norm_sp}' 現有符號名稱並更新 #{sym_anchor}。",
+                        fix_hint=f"請核對 '{rel_path}' 現有符號名稱並更新 #{sym_anchor}。",
                     )
                 )
     return issues

@@ -167,6 +167,152 @@ class TestStoreVectorsAndTolerance(WorkspaceTestFixture):
                 test_case.assertTrue(deg)
                 miss_after, tot_after = repo.count_missing_vectors("m_probe")
                 test_case.assertEqual((miss_after, tot_after), (5, 15))
+
+                # Regression: jit_vector_timeout_ms=0 immediately cuts off cold probe after 10 symbols
+                zero_cfg = cfg_mod.KnowledgeDBConfig(enable_vector_search=True, embedding_model="m_zero", jit_vector_timeout_ms=0)
+                fast_emb = emb_mod.EmbeddingService(ctx.vfs, model_name="m_zero", custom_embedder=_DeterministicEmbedder())
+                comp0, deg0 = sync_mod._run_stage2_vectors(
+                    ctx, repo, zero_cfg, fast_emb, is_cold_probe=True, allow_foreground_yield=False,
+                )
+                test_case.assertEqual(comp0, 10)
+                test_case.assertTrue(deg0)
+
+                # Regression: reuse_vectors=False (kdb index -f) clears old vectors instead of reusing
+                reused_force, _ = repo.apply_stage1_delta(
+                    deltas=(models_mod.FileStage1Delta("m.py", ("/s",), many_syms[:1], ()),),
+                    deleted_files=(),
+                    active_model="m_zero",
+                    watermarks={},
+                    full_rebuild=True,
+                    reuse_vectors=False,
+                )
+                test_case.assertEqual(reused_force, 0)
+                miss_f, tot_f = repo.count_missing_vectors("m_zero")
+                test_case.assertEqual((miss_f, tot_f), (1, 1))
+
+                # Regression: ast_tracked extracts SpaceIndexStats.space_id (never triggers redundant ast.sync)
+                from core.surface.sdk import SpaceDiffBatch, SpaceId, SpaceSpec, SpaceStatusSnapshot, TaskOutcome
+                from core.surface.sdk.advanced import SnapshotGen
+                from yscb.ast.sdk import AST_QUERY_NODES_REF, AST_STATUS_REF, AST_SYNC_REF, QueryNodesOutput, SpaceIndexStats, StatusOutput
+
+                sync_calls: list[str] = []
+                query_calls: list[str] = []
+
+                class _FakeSpaces:
+                    def list_spaces(self) -> tuple[SpaceSpec, ...]:
+                        return (SpaceSpec(space_id=SpaceId.parse("project/src"), description="src"),)
+
+                    def status(self, space_id: str) -> SpaceStatusSnapshot:
+                        return SpaceStatusSnapshot(
+                            space_id=SpaceId.parse(space_id),
+                            generation=SnapshotGen(1),
+                            config_hash="cfg",
+                            merkle_root="mr",
+                            file_count=0,
+                        )
+
+                    def list_files(self, _space_id: str) -> tuple[object, ...]:
+                        return ()
+
+                    def diff(self, space_id: str, consumer: str = "") -> SpaceDiffBatch:
+                        _ = consumer
+                        return SpaceDiffBatch(
+                            space_id=SpaceId.parse(space_id),
+                            from_gen=SnapshotGen(1),
+                            to_gen=SnapshotGen(1),
+                            config_hash="cfg",
+                            merkle_root="mr",
+                        )
+
+                    def ack_cursor(self, _batch: object, *, consumer: str = "") -> None:
+                        _ = consumer
+
+                class _FakeCtx:
+                    spaces = _FakeSpaces()
+                    vfs = ctx.vfs
+
+                    def call(self, ref: TaskRef[object, object], _payload: object) -> TaskOutcome[object]:
+                        if ref.task_id == AST_STATUS_REF.task_id:
+                            return TaskOutcome(
+                                ok=True,
+                                value=StatusOutput(
+                                    ast_generation=5,
+                                    config_hash="h",
+                                    db_exists=True,
+                                    is_stale=False,
+                                    total_files=0,
+                                    total_symbols=0,
+                                    total_edges=0,
+                                    spaces=(
+                                        SpaceIndexStats(
+                                            space_id="project/src",
+                                            space_generation=1,
+                                            indexed_space_generation=1,
+                                            pending_dirty_files=0,
+                                            file_count=0,
+                                            symbol_count=0,
+                                        ),
+                                    ),
+                                    available_grammars=(),
+                                ),
+                            )
+                        if ref.task_id == AST_QUERY_NODES_REF.task_id:
+                            query_calls.append("ast.query_nodes")
+                            return TaskOutcome(
+                                ok=True,
+                                value=QueryNodesOutput(
+                                    ast_generation=5,
+                                    is_stale=False,
+                                    pending_dirty_files=0,
+                                    total_matched=0,
+                                    nodes=(),
+                                ),
+                            )
+                        if ref.task_id == AST_SYNC_REF.task_id:
+                            sync_calls.append("ast.sync")
+                        raise AssertionError(f"Unexpected call: {ref.task_id}")
+
+                repo.clean_all()
+                fake_ctx: object = _FakeCtx()
+                eff_sp = sync_mod.resolve_effective_spaces(fake_ctx, {"project/src": 1.0})
+                cfg_hash = sync_mod.compute_config_hash(tight_cfg, eff_sp, ("readme",))
+                repo.apply_stage1_delta(
+                    deltas=(),
+                    deleted_files=(),
+                    active_model=tight_cfg.embedding_model,
+                    watermarks={
+                        schema_mod.WM_ACKED_AST_GEN: "5",
+                        schema_mod.WM_CONFIG_HASH: cfg_hash,
+                        schema_mod.WM_EMBEDDING_MODEL: tight_cfg.embedding_model,
+                        schema_mod.space_gen_watermark_key("project/src"): "1",
+                    },
+                )
+                sync_mod.sync_workspace(
+                    fake_ctx,
+                    repo,
+                    tight_cfg,
+                    slow_emb,
+                    raw_space_weights={"project/src": 1.0},
+                    doc_types=("readme",),
+                    run_vectors=False,
+                )
+                test_case.assertEqual(sync_calls, [], "ast_tracked should match SpaceIndexStats.space_id without ast.sync")
+                test_case.assertEqual(query_calls, ["ast.query_nodes"])
+
+                # Regression: _extract_signature handles ValueDetail (type_expr, no .signature attribute)
+                from yscb.ast.sdk import Span, SymbolNode, ValueDetail
+
+                val_node = SymbolNode(
+                    id="v.py::MAX_ITEMS",
+                    name="MAX_ITEMS",
+                    scope_path=(),
+                    fqn="MAX_ITEMS",
+                    kind="constant",
+                    language="python",
+                    span=Span(0, 18, 1, 0, 1, 18),
+                    detail=ValueDetail(type_expr="int"),
+                )
+                test_case.assertEqual(sync_mod._extract_signature(val_node, b"MAX_ITEMS: int = 5"), "MAX_ITEMS: int")
                 return {"ok": True}
 
         with self.client(_ProbeMod()) as cli:

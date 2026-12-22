@@ -1,0 +1,28 @@
+{
+  "lexicon": {
+    "ScopedVfs": {
+      "definition": "Core 2.0 綁定模組身分的受限虛擬檔案系統視圖，強制實施 Scheme B 跨模組讀寫隔離與原子寫入。",
+      "synonyms": ["虛擬檔案系統"],
+      "aliases": ["vfs"],
+      "related": ["SemanticUri", "TaskContext"]
+    },
+    "SemanticUri": {
+      "definition": "Core 2.0 邏輯語意定址協議（如 project://、module://、config://、storage://、storage.local://、cache://），由核心統一解析並隔離宿主路徑。",
+      "synonyms": ["語意 URI"],
+      "aliases": ["uri"],
+      "related": ["ScopedVfs", "SpaceId"]
+    },
+    "ModuleDatabase": {
+      "definition": "Core 2.0 內建之模組專屬 SQLite WAL 倉儲介面，提供交易、唯讀快照與受管 _yscb_watermarks 水位表。",
+      "synonyms": ["模組資料庫"],
+      "aliases": ["sqlite_store"],
+      "related": ["TaskContext", "ScopedVfs"]
+    },
+    "SpaceId": {
+      "definition": "Core 2.0 邏輯檢索空間識別符（如 project/module_source 或聚合空間 /docs、/plans），供 SpaceClient 追蹤檔案清冊與世代差異。",
+      "synonyms": ["檢索空間"],
+      "aliases": ["space"],
+      "related": ["SemanticUri"]
+    }
+  }
+}

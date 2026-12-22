@@ -105,6 +105,7 @@
     "NEW_PLAN_ROUTING_RULES": { "description": "Domain workflow selection rules" },
     "AUTO_DOMAIN_RULES": { "description": "Domain continuous execution rules" },
     "RESEARCH_TYPES": { "description": "Secondary research workflow routing rows" },
+    "RESEARCH_EVIDENCE_GUIDES": { "description": "Optional domain evidence retrieval guides for aw.research" },
     "DOCUMENTATION_DOMAIN_GUIDES": { "description": "Domain documentation guidelines" },
     "SKILL_CREATOR_STANDARDS": { "description": "Extra standards for skill-creator" },
     "SKILL_OPTIMIZER_STANDARDS": { "description": "Extra standards for skill-optimizer" }

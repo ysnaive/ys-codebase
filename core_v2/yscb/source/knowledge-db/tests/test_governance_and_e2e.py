@@ -60,18 +60,53 @@ class TestKdbConstitutionalAudit(LogicalTestFixture):
         kdb_root = Path(__file__).resolve().parent.parent
         contrib_kdb = json.loads((kdb_root / "contributes" / "knowledge-db.json").read_text(encoding="utf-8"))
         self.assertEqual(contrib_kdb.get("space_weights"), {})
+        self.assertNotIn("ScopedVfs", contrib_kdb.get("lexicon", {}))
 
         contrib_aw = json.loads((kdb_root / "contributes" / "agents-workflow.json").read_text(encoding="utf-8"))
         self.assertIn("knowledge-db", contrib_aw.get("skills", {}))
         self.assertNotIn("composites", contrib_aw)
+        sync_act = contrib_aw.get("actions", {}).get("kdb.sync_docs", {})
+        self.assertEqual(
+            sync_act.get("refs", {}).get("docs"),
+            ["skill://knowledge-db/references/doc-governance-guide.md"],
+        )
         wires = contrib_aw.get("wires", [])
-        self.assertTrue(any(w.get("node") == "kdb.sync_docs" and w.get("scope") == ["code.full"] for w in wires))
+        self.assertTrue(
+            any(
+                w.get("node") == "kdb.sync_docs"
+                and w.get("after") == ["code.P06"]
+                and w.get("before") == ["code.P07"]
+                and w.get("scope") == ["code.full"]
+                for w in wires
+            )
+        )
         tokens = {ins.get("token") for ins in contrib_aw.get("inserts", [])}
         self.assertIn("CODE_EXPLORATION_TOOLS", tokens)
+        self.assertIn("CODE_P04_GUIDES", tokens)
+        self.assertIn("CODE_P07_GUIDES", tokens)
+        self.assertIn("RESEARCH_EVIDENCE_GUIDES", tokens)
+        self.assertIn("CODE_RESEARCH_GUIDES", tokens)
         self.assertIn("AGENTS_SKILL_ROUTING", tokens)
         for ins in contrib_aw.get("inserts", []):
             const_val = str(ins.get("const", ""))
             self.assertNotIn("yscb kdb ", const_val)
+        reg_sp_txt = (kdb_root / "assets" / "skills" / "knowledge-db" / "references" / "registered-spaces.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("@{literal.begin}()@{kdb.spaces_table}()@{literal.end}()", reg_sp_txt)
+
+        # Verify source_paths normalization handles leading './' and 'project://' for both D2 and D4
+        import importlib
+        from types import ModuleType
+
+        pkg_name = "_kdb_audit_pkg"
+        if pkg_name not in sys.modules:
+            pkg = ModuleType(pkg_name)
+            pkg.__path__ = [str(kdb_root)]
+            sys.modules[pkg_name] = pkg
+        checker_mod = importlib.import_module(f"{pkg_name}.knowledge_db.governance.checker")
+        self.assertEqual(checker_mod._normalize_source_path_entry("./src/a.py#Foo"), ("project://src/a.py", "src/a.py", "Foo"))
+        self.assertEqual(checker_mod._normalize_source_path_entry("project://src/a.py#Foo"), ("project://src/a.py", "src/a.py", "Foo"))
 
         forbidden_re = re.compile(
             r"\b(?:SPACE_UPDATED_EVENT|pickle|os\.environ|pathlib\.Path|threading\.Lock)\b|#\s*type\s*:\s*ignore\b"

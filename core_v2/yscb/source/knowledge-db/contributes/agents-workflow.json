@@ -16,7 +16,7 @@
       "title": "知識庫文檔同步與連結有效性檢核",
       "refs": {
         "skills": ["documentation"],
-        "docs": ["module://knowledge-db/assets/doc_governance_guide.md"]
+        "docs": ["skill://knowledge-db/references/doc-governance-guide.md"]
       },
       "gates": ["knowledge-db.gate_sync_docs"]
     }
@@ -24,7 +24,8 @@
   "wires": [
     {
       "node": "kdb.sync_docs",
-      "after": ["code.P07"],
+      "after": ["code.P06"],
+      "before": ["code.P07"],
       "scope": ["code.full"]
     }
   ],
@@ -55,9 +56,24 @@
       "const": "- **託管文檔 Header 綁定與靜態檢核**：正式知識庫 `.md` 頂部應維護 `target`、`doc_type`、`status`、`source_paths`、`related_docs`、`last_updated` YAML Frontmatter，更新後執行 `@{task}(\"knowledge-db.docs_check\")` 確保零死鏈與零失效 `source_paths`。"
     },
     {
+      "token": "CODE_P04_GUIDES",
+      "mode": "below",
+      "const": "- **受影響託管文檔與領域詞條盤點**：於 P04 定稿文檔衝擊前，執行 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 盤點受波及之託管文檔，並標記本次需補錄至 `storage://knowledge-db/lexicon.json` 之新專有名詞。"
+    },
+    {
       "token": "CODE_P07_GUIDES",
       "mode": "below",
-      "const": "- **銜接 `kdb.sync_docs` 文檔與詞典同步**：完成 `P07` 後將進入 `kdb.sync_docs`，請同步整理受波及之託管文檔（與必要之 `@{task}(\"knowledge-db.lexicon_add\")` / `@{task}(\"knowledge-db.lexicon_set\")` 專案詞條）並執行 `@{task}(\"knowledge-db.docs_check\")` 取得最新世代綠燈簽章。"
+      "const": "- **彙整 `kdb.sync_docs` 文檔與詞典同步成果**：前置步階 `kdb.sync_docs` 已完成 `@{task}(\"knowledge-db.docs_check\")` 綠燈簽章；請於 `P07_walkthrough.md` 雙層文檔交付表據實彙整本次更新之託管文檔與專案詞典異動。"
+    },
+    {
+      "token": "RESEARCH_EVIDENCE_GUIDES",
+      "mode": "below",
+      "const": "   - **知識庫既有文檔與術語取證（`knowledge-db`）**：收集第一手事實前，先執行 `@{task}(\"knowledge-db.search\") \"<命題關鍵詞>\" --ftype=md` 與 `@{task}(\"knowledge-db.means\") \"<術語>\"`，快速對齊專案現有文檔與專有名詞定義。"
+    },
+    {
+      "token": "CODE_RESEARCH_GUIDES",
+      "mode": "below",
+      "const": "- **知識庫既有文檔與領域術語前置取證**：蒐集事實證據前，優先執行 `@{task}(\"knowledge-db.search\") \"<命題關鍵詞>\" --ftype=md` 與 `@{task}(\"knowledge-db.means\") \"<術語>\"`，對齊現有架構規格與專有名詞定義。"
     },
     {
       "token": "HOW_TO_YSCB_MODULES",

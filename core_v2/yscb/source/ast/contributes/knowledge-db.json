@@ -1,0 +1,20 @@
+{
+  "lexicon": {
+    "SymbolGraph": {
+      "definition": "AST 2.0 確定性 SQLite WAL L1 符號圖譜，索引檔案、符號節點、繼承／呼叫／匯入／引用邊與世代號。",
+      "synonyms": ["符號圖譜", "AST L1"],
+      "related": ["OutlineNode", "EdgeKind"]
+    },
+    "OutlineNode": {
+      "definition": "AST 2.0 透過 L0 Tree-sitter 解析輸出之語言無關符號大綱節點，攜帶符號簽名、行號、Docstring Span 與子成員。",
+      "synonyms": ["符號大綱"],
+      "aliases": ["ast_outline"],
+      "related": ["SymbolGraph"]
+    },
+    "EdgeKind": {
+      "definition": "AST 2.0 語意關聯邊列舉型別（CALLS、INHERITS、IMPLEMENTS、IMPORTS、REFERENCES），供 callers/callees/impact/refs 拓撲走訪。",
+      "synonyms": ["引用邊", "語意邊"],
+      "related": ["SymbolGraph"]
+    }
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "inserts": [
+    {
+      "token": "PROJECT_ROLE_AND_BOUNDARIES",
+      "mode": "below",
+      "uri": "config://agents-workflow/snippets/project_role.md"
+    }
+  ]
+}

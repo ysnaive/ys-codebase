@@ -84,6 +84,13 @@ class HybridRetrievalEngine:
             summary = repo.read_summary(embedding_svc.model_name)
             acked = int(summary.watermarks.get(WM_ACKED_AST_GEN, "0") or 0)
             mode: RetrievalMode = "lexical_bm25_only" if (req.lexical_only or not cfg.enable_vector_search) else "lexical_bm25_degraded"
+            empty_space_guard = (
+                "[GUARD] 當前工作區尚未宣告任何有效之 knowledge-db 檢索空間（space_weights 為空）；"
+                "請於 config://knowledge-db/contribute.json 配置欲納管空間"
+                "（例如 {\"space_weights\": {\"project/module_source\": 1.0}}）。"
+                if (raw_query and not effective_spaces)
+                else ""
+            )
             return SearchOutput(
                 query=raw_query,
                 tier=tier,
@@ -91,6 +98,7 @@ class HybridRetrievalEngine:
                 ast_generation=acked,
                 total=0,
                 results=(),
+                guard_notice=empty_space_guard,
             )
 
         want_vectors = cfg.enable_vector_search and not req.lexical_only
@@ -134,7 +142,6 @@ class HybridRetrievalEngine:
         )
 
         limit_num = _resolve_fetch_limit(req.limit)
-        fetch_limit = max(limit_num * 3, 30)
         sym_pool_cap = max(limit_num * 32, min(max(stats.total_docs, 1), 1000), 60)
 
         vec_hits: tuple[tuple[str, float], ...] = ()
@@ -151,7 +158,7 @@ class HybridRetrievalEngine:
                     kinds=sel.inferred_kinds,
                     ftypes=ftypes,
                 )
-                vec_hits = cosine_similarity_batch(q_vec, vec_blobs)[:fetch_limit]
+                vec_hits = cosine_similarity_batch(q_vec, vec_blobs)[:sym_pool_cap]
                 all_sym_map.update(vec_sym_map)
                 all_file_spaces.update(vec_fs_map)
             else:
@@ -160,7 +167,7 @@ class HybridRetrievalEngine:
                     degraded_notice = DEGRADED_BUSY_NOTICE
 
         fused = fuse_rrf_rankings(
-            bm25_hits[:fetch_limit],
+            bm25_hits[:sym_pool_cap],
             vec_hits,
             symbols_by_id=all_sym_map,
             file_spaces_map=all_file_spaces,
@@ -180,7 +187,7 @@ class HybridRetrievalEngine:
             else:
                 file_uri_map[grp.file_path] = f"project://{grp.file_path}"
 
-        formatted = self._formatter.format_groups(
+        fmt_res = self._formatter.format_groups(
             ctx.vfs,
             ranked_groups,
             tier=tier,
@@ -204,9 +211,10 @@ class HybridRetrievalEngine:
             tier=tier,
             retrieval_mode=r_mode,
             ast_generation=acked,
-            total=len(formatted),
-            results=formatted,
+            total=len(fmt_res.groups) + fmt_res.omitted_groups,
+            results=fmt_res.groups,
             guard_notice=guard_notice,
             degraded_notice=degraded_notice,
             expanded_terms=expanded.expanded_terms,
+            omitted_groups=fmt_res.omitted_groups,
         )

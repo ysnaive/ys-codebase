@@ -5,7 +5,7 @@ description: 執行需求邊界釐清、由近及遠排查、5-Whys 根因分析
 
 # 決策討論與 5-Whys 根因歸因 (Discuss)
 
-本技能為執行中途遭遇非預期異常、驗證連續失敗或範疇越界時的**強制停手與深度歸因機制**，杜絕盲目試錯與淺層敷衍修補；節點契約詳見 [workflow-sop/references/discuss.md](@{path}("skill://workflow-sop/references/discuss.md"))。
+本技能為執行中途遭遇非預期異常、驗證連續失敗或範疇越界時的**強制停手與深度歸因機制**，杜絕盲目試錯與淺層敷衍修補；節點契約詳見 `@{path}("skill://workflow-sop/references/discuss.md")`。
 
 ## 1. 觸發條件與排除邊界
 

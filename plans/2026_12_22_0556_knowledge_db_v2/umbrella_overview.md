@@ -30,7 +30,7 @@
 | **sub_02** | `sub_02_kdb_embedding_sync_and_retrieval` | Full Track | `Completed` | `embedding/`（離線探針、負快取、前處理、10 符號探針）、`sync/`（L1+L0 分塊同步、Stage 1/2 心跳 TTL + 前景讓位）、`retrieval/`（Selector 防誤觸、0.5/0.5 RRF、`[GUARD]`、`DN-32` 降級）、`formatter/`（三級視圖、斷崖 + 階梯衰減、雙重去重） |
 | **sub_03** | `sub_03_kdb_governance_entry_and_aw_assets` | Full Track | `Completed` | `governance/`（BOM/CRLF、雙表分流、GFM Slug、`D1`~`D4` + `AST_TRAVERSE_EDGES_REF` 繼承鏈）、`module_entry.py`（13 CLI `@task`、`bg_sync` 兩段事件、`macro_spaces_table`、`gate_sync_docs`）、`contributes/agents-workflow.json` + 正交 `assets/skills/knowledge-db/` |
 | **sub_04** | `sub_04_kdb_tests_and_scenarios_e2e` | Full Track | `Completed` | 1:1 子系統測試集、`S01`~`S06` E2E、無 `agents-workflow` 孤立載入驗證、`dev check --strict`、`knowledge-db@build` 本機安裝、Pre-UX 盲審與 Windows 原生統一驗收守門 |
-| **sub_05** | `sub_05_ecosystem_wiring_and_living_spec_promotion` | Full Track | `Pending` | 尾部外部遷移：`agents-workflow` 補上 `contributes/{ast,knowledge-db}.json`（`/docs`、`/plans`）、母倉 `core_v2/yscb/config/` 補 `project/module_source` 權重與 dogfooding、`kdb.md` 活規格轉正與跨模組回歸 |
+| **sub_05** | `sub_05_ecosystem_wiring_and_living_spec_promotion` | Full Track | `Completed` | 尾部外部遷移：`core`/`ast`/`agents-workflow` 零耦合詞典與空間貢獻、`P06->kdb.sync_docs->P07` 對齊、v1-vs-v2 盲審 P0+P1+P2 全 8 項修補、母倉 dogfooding 與 `kdb.md` 活規格轉正 |
 | **sub_06** | `sub_06_full_stack_ab_regression_benchmark` | Research | `Pending` | 總遷移前全棧雙模（1.x vs 2.0 完整棧：`core`+`ast`+`aw`+`aw-coding`+`kdb`）A/B 防退化終測，檢驗端到端品質、檢索召回、詞典／文檔治理與 Token 效率基線 |
 
 ---
@@ -41,5 +41,5 @@
 - [x] **里程碑 2 (`sub_02`)**：FastEmbed ONNX 嵌入層、L1+L0 分塊兩段同步與心跳容差狀態機、0.5/0.5 RRF 混合檢索（含 `[GUARD]` 與 `DN-32` 降級）及三級視圖渲染層完成
 - [x] **里程碑 3 (`sub_03`)**：零目錄假設文檔雙表 `D1`~`D4` 治理引擎、13 支 CLI `@task` 宣告式門面、`kdb.sync_docs` 門禁與正交 `agents-workflow` 資產落地
 - [x] **里程碑 4 (`sub_04`)**：`knowledge-db` 全模組測試集（含 `S01`~`S06` E2E 與無 `aw` 孤立測試）完成、`dev check --strict` 0 fails/0 warns、Pre-UX 盲審通過並完成 Windows 原生驗收
-- [ ] **里程碑 5 (`sub_05`)**：`agents-workflow` 空間貢獻、母倉 `core_v2/yscb/config/` dogfooding、`aw compile/release` 與 `kdb.md` 活規格轉正完成並通過跨模組回歸
+- [x] **里程碑 5 (`sub_05`)**：`core`/`ast`/`agents-workflow` 零耦合空間與詞典貢獻、v1-vs-v2 平行盲審 P0+P1+P2 修補、母倉 `core_v2/yscb/config/` dogfooding、`aw release` 與 `kdb.md` 活規格轉正完成並通過 5 模組 Windows 原生 162/162 回歸
 - [ ] **里程碑 6 (`sub_06`)**：完成 1.x vs 2.0 完整棧雙模 A/B 總遷移前防退化終測並產出定論報告

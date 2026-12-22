@@ -1233,9 +1233,11 @@ _DRAFT_SPECS: Final[frozenset[str]] = frozenset({
     "agents-workflow/aw_plan_scenarios.md",
     "ast/ast.md",
     "ast/ast_scenarios.md",
+    "knowledge-db/kdb_scenarios.md",
 })
 _NON_CORE_ACTIVE_SPECS: Final[frozenset[str]] = frozenset({
     "dev/dev.md",
+    "knowledge-db/kdb.md",
 })
 
 

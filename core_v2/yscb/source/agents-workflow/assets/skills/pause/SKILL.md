@@ -5,7 +5,7 @@ description: 凍結當前計畫進度並於計畫目錄建立閱後即焚之 han
 
 # 凍結進度與無縫交接快照 (Pause)
 
-本技能用於中斷工作、結束對話或切換任務前，將現場狀態、未落盤共識與具體重啟步驟安全凍結至 `handoff.md`，交接細節依循 [handoff.md](@{path}("skill://workflow-sop/references/handoff.md")) 與 @{skill}("workflow-sop")。
+本技能用於中斷工作、結束對話或切換任務前，將現場狀態、未落盤共識與具體重啟步驟安全凍結至 `handoff.md`，交接細節依循 `@{path}("skill://workflow-sop/references/handoff.md")` 與 @{skill}("workflow-sop")。
 
 ## 1. 核心目標：零斷層四問
 

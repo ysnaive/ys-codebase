@@ -5,7 +5,7 @@ description: 消費既有計畫之 handoff.md 交接快照或萃取確定性恢�
 
 # 接續開發計畫與恢復現場 (Continue)
 
-本技能用於從 `@{path}("workflow.plans://")` 中既有的未結案計畫恢復工作現場，支援 `handoff.md` 閱後即焚與無快照確定性恢復膠囊；交接規範見 [handoff.md](@{path}("skill://workflow-sop/references/handoff.md"))，後續推進全面遵循 @{skill}("workflow-sop")。
+本技能用於從 `@{path}("workflow.plans://")` 中既有的未結案計畫恢復工作現場，支援 `handoff.md` 閱後即焚與無快照確定性恢復膠囊；交接規範見 `@{path}("skill://workflow-sop/references/handoff.md")`，後續推進全面遵循 @{skill}("workflow-sop")。
 
 ## 1. 適用情境與排除邊界
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Final, Literal, Optional
 
 from core.surface.sdk import ScopedVfs
@@ -60,6 +61,14 @@ def _summarize_doc(doc_text: str) -> str:
     return ""
 
 
+@dataclass(frozen=True, slots=True)
+class FormattedSearchGroups:
+    """Rendered file groups plus count of groups omitted by 8,000-char auto budget."""
+
+    groups: tuple[FileSearchGroup, ...]
+    omitted_groups: int = 0
+
+
 class SearchResultFormatter:
     """Format ranked file groups into 3-tier FileSearchGroup DTOs under token budgets."""
 
@@ -78,7 +87,7 @@ class SearchResultFormatter:
         max_snippet_lines: int,
         include_file_uri: bool,
         file_uri_map: Mapping[str, str],
-    ) -> tuple[FileSearchGroup, ...]:
+    ) -> FormattedSearchGroups:
         """Apply redundancy filtering, score-drop cutoff, and 8,000-char stepped decay."""
         is_auto = limit_spec.strip().lower() == "auto"
         if is_auto:
@@ -94,9 +103,11 @@ class SearchResultFormatter:
         out_groups: list[FileSearchGroup] = []
         char_budget_used = 0
         items_rendered = 0
+        omitted_groups = 0
 
-        for grp in selected_groups:
+        for idx, grp in enumerate(selected_groups):
             if is_auto and char_budget_used >= AUTO_HARD_CHAR_BUDGET and items_rendered >= AUTO_MIN_RENDERED_ITEMS:
+                omitted_groups = len(selected_groups) - idx
                 break
 
             dedup_hits = self._redundancy.filter_group_hits(grp.hits)
@@ -165,7 +176,7 @@ class SearchResultFormatter:
                     spaces=grp.spaces,
                 )
             )
-        return tuple(out_groups)
+        return FormattedSearchGroups(groups=tuple(out_groups), omitted_groups=omitted_groups)
 
     def _build_snippet(
         self,
@@ -194,16 +205,18 @@ class SearchResultFormatter:
             return None
         s_idx = max(0, start_line - 1)
         e_idx = min(len(lines), max(start_line, end_line))
-        slice_raw = lines[s_idx:e_idx]
-        if not slice_raw:
+        slice_numbered = tuple((s_idx + 1 + offset, line) for offset, line in enumerate(lines[s_idx:e_idx]))
+        if not slice_numbered:
             return None
-        purified = self._redundancy.purify_snippet(slice_raw, language=language, summary=summary)
+        purified = self._redundancy.purify_numbered_snippet(slice_numbered, language=language, summary=summary)
         truncated = len(purified) > line_cap
-        shown_lines = purified[:line_cap]
-        shown_end = start_line + len(shown_lines) - 1
+        shown_pairs = purified[:line_cap]
+        shown_start = shown_pairs[0][0]
+        shown_end = shown_pairs[-1][0]
+        formatted_lines = tuple(f"{ln_no:>4d}: {txt}" for ln_no, txt in shown_pairs)
         return SearchCodeSnippet(
-            code="\n".join(shown_lines),
-            code_lines=(start_line, shown_end),
+            code="\n".join(formatted_lines),
+            code_lines=(shown_start, shown_end),
             full_code_lines=(start_line, max(start_line, end_line)),
             truncated=truncated,
         )

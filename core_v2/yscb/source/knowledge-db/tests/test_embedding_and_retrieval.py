@@ -112,6 +112,34 @@ class TestEmbeddingSelectorRrfAndFormatter(LogicalTestFixture):
         self.assertNotIn('    """Validate input."""', purified)
         self.assertEqual(purified[-1], "    return 1")
 
+        # Markdown heading at idx == 0 matching summary is stripped while preserving 1-based line numbers
+        md_purified = red_mod.purify_numbered_snippet_lines(
+            ((10, "## Architecture Overview"), (11, "Core data flow description.")),
+            language="markdown",
+            summary="Architecture Overview",
+        )
+        self.assertEqual(md_purified, ((11, "Core data flow description."),))
+
+        # SearchOutput renders omission footer when 8,000-char budget omits groups
+        sdk_mod = _import_kdb("sdk")
+        omitted_out = sdk_mod.SearchOutput(
+            query="q",
+            tier="preview",
+            retrieval_mode="lexical_bm25_only",
+            ast_generation=1,
+            total=7,
+            results=(
+                sdk_mod.FileSearchGroup(
+                    "a.py",
+                    1.0,
+                    "python",
+                    (sdk_mod.SearchMatchItem("f", "function", 1, 2, 1.0, "def f()"),),
+                ),
+            ),
+            omitted_groups=2,
+        )
+        self.assertIn("omitted 2 file group(s)", omitted_out.render_text())
+
         # Layer 2: parent container wrapping higher-scoring focused child is dropped
         parent = models_mod.StoredSymbolRow("p.py::C", "p.py", "C", "C", "class", "python", 1, 50, "class C", "", "", 1, 1, 0, 0, "hp")
         child = models_mod.StoredSymbolRow("p.py::C.m", "p.py", "m", "C.m", "method", "python", 10, 20, "def m(self)", "", "", 1, 1, 0, 0, "hc")
@@ -140,15 +168,22 @@ class TestEmbeddingOfflineProbeCache(WorkspaceTestFixture):
 
     def test_offline_probe_missing_and_corrupt_negative_cache(self) -> None:
         from typing import ClassVar
-        from core.surface.sdk import DispatchMode, Empty, Module, SecurityTier, TaskContext, TaskRef, task
+        from core.surface.sdk import DispatchMode, Empty, Module, ModuleEnv, SecurityTier, TaskContext, TaskRef, task
         from core.surface.sdk.advanced import TaskId
         from dev.testing import assert_outcome_ok
 
         emb_mod = _import_kdb("knowledge_db.embedding.service")
+        schema_mod = _import_kdb("knowledge_db.store.schema")
         test_case = self
 
         class _EmbProbeMod(Module):
             id: ClassVar[str] = "kdbembprobe"
+
+            def __init__(self) -> None:
+                self._db = None
+
+            def on_init(self, env: ModuleEnv) -> None:
+                self._db = env.open_database(schema_mod.DB_NAME, migrations=schema_mod.KDB_SCHEMA_MIGRATIONS)
 
             @task(cli=None, name="probe", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
             def probe(self, ctx: TaskContext) -> dict[str, bool]:
@@ -163,6 +198,40 @@ class TestEmbeddingOfflineProbeCache(WorkspaceTestFixture):
                 probe_res = svc.probe_status()
                 test_case.assertFalse(probe_res.downloaded)
                 test_case.assertIn("failed initialization", probe_res.error_message)
+
+                # Empty effective spaces emits friendly [GUARD] guidance instead of silent 0 results
+                cfg_mod = _import_kdb("knowledge_db.config")
+                lex_mod = _import_kdb("knowledge_db.lexicon.engine")
+                ret_mod = _import_kdb("knowledge_db.retrieval.engine")
+                repo_mod = _import_kdb("knowledge_db.store.repository")
+                sdk_mod = _import_kdb("sdk")
+                test_case.assertIsNotNone(self._db)
+                repo = repo_mod.KdbRepository(self._db)
+                out_empty = ret_mod.HybridRetrievalEngine().search(
+                    ctx,
+                    sdk_mod.SearchInput(query=("hello",)),
+                    repo=repo,
+                    cfg=cfg_mod.KnowledgeDBConfig(enable_vector_search=False),
+                    embedding_svc=svc,
+                    lexicon=lex_mod.LexiconIndex(()),
+                    raw_space_weights={},
+                    doc_types=("readme",),
+                )
+                test_case.assertEqual(out_empty.total, 0)
+                test_case.assertIs(type(out_empty.guard_notice), str)
+                test_case.assertIn("space_weights", out_empty.guard_notice)
+                test_case.assertIn("[GUARD]", out_empty.render_text())
+                out_blank = ret_mod.HybridRetrievalEngine().search(
+                    ctx,
+                    sdk_mod.SearchInput(query=()),
+                    repo=repo,
+                    cfg=cfg_mod.KnowledgeDBConfig(enable_vector_search=False),
+                    embedding_svc=svc,
+                    lexicon=lex_mod.LexiconIndex(()),
+                    raw_space_weights={},
+                    doc_types=("readme",),
+                )
+                test_case.assertEqual(out_blank.guard_notice, "")
                 return {"ok": True}
 
         with self.client(_EmbProbeMod()) as cli:

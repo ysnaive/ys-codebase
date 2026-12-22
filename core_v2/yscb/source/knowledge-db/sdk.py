@@ -140,6 +140,7 @@ class SearchOutput(HumanRenderable):
     guard_notice: str = ""
     degraded_notice: str = ""
     expanded_terms: tuple[str, ...] = ()
+    omitted_groups: int = 0
 
     def render_text(self) -> str:
         lines: list[str] = []
@@ -171,16 +172,21 @@ class SearchOutput(HumanRenderable):
                 if itm.summary and self.tier in ("preview", "detail"):
                     lines.append(f"      doc: {itm.summary}")
                 if itm.snippet is not None:
-                    for raw_ln in itm.snippet.code.splitlines():
+                    shown_lines = itm.snippet.code.splitlines()
+                    for raw_ln in shown_lines:
                         lines.append(f"      | {raw_ln}")
                     if itm.snippet.truncated and itm.snippet.full_code_lines is not None:
                         f_start, f_end = itm.snippet.full_code_lines
-                        shown = itm.snippet.code_lines[1] - itm.snippet.code_lines[0] + 1
-                        omitted = max(1, (f_end - f_start + 1) - shown)
+                        omitted = max(1, (f_end - f_start + 1) - len(shown_lines))
                         lines.append(
                             f"      | ... [truncated {omitted} lines; "
                             f"target spans lines {f_start}-{f_end}, use 'yscb ast slice' to view]"
                         )
+        if self.omitted_groups > 0:
+            lines.append(
+                f"  ... [omitted {self.omitted_groups} file group(s) due to 8,000-char auto budget; "
+                "pass --limit=<N> to view more]"
+            )
         return "\n".join(lines)
 
 

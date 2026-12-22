@@ -13,10 +13,16 @@
       "synonyms": ["倒數排名融合", "Reciprocal Rank Fusion"],
       "related": ["BM25", "embedding", "hybrid_search"]
     },
-    "ScopedVfs": {
-      "definition": "Core 2.0 綁定模組身分的受限虛擬檔案系統視圖，強制實施 Scheme B 跨模組讀寫隔離與原子寫入。",
-      "aliases": ["vfs", "虛擬檔案系統"],
-      "related": ["SemanticUri", "ModuleEnv"]
+    "ManagedDoc": {
+      "definition": "knowledge-db 2.0 以頂部 YAML Frontmatter 託管簽章鍵（target/doc_type/status/source_paths/related_docs/last_updated）識別之受管知識庫文檔，納入 D1~D4 一致性與漂移檢核。",
+      "synonyms": ["託管文檔", "受管文檔"],
+      "related": ["SpaceWeights", "RRF"]
+    },
+    "SpaceWeights": {
+      "definition": "knowledge-db 2.0 顯式 opt-in 檢索空間權重映射（contributes/knowledge-db.json 與 config://knowledge-db/contribute.json），採零預設空間原則控制納入索引之空間與排序加成。",
+      "synonyms": ["空間權重"],
+      "aliases": ["space_weights"],
+      "related": ["ManagedDoc", "RRF"]
     }
   }
 }

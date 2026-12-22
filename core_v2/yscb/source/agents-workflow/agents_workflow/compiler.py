@@ -223,6 +223,19 @@ def _dispatch_macro_batch(
         return eval_macro_skill(mctx, req)
     if tid_str == "agents-workflow.macro_task":
         return eval_macro_task(mctx, req)
+    if mctx.donor_tasks_index is not None:
+        donor_mod_id, donor_idx = mctx.donor_tasks_index
+        if tid_str.startswith(f"{donor_mod_id}.") and not mctx.ctx.vfs.exists(
+            SemanticUri("module", f"{donor_mod_id}/manifest.json")
+        ):
+            raw_tasks = donor_idx.get("tasks")
+            has_task = isinstance(raw_tasks, (list, tuple)) and any(
+                isinstance(item, Mapping) and item.get("task_id") == tid_str for item in raw_tasks
+            )
+            if has_task:
+                return MacroEvalResult(
+                    values={it.call_id: f"[dry-run:{macro_name}]" for it in req.items}
+                )
     ref = TaskRef(task_id=spec.task, input_type=MacroEvalRequest, output_type=MacroEvalResult)
     outcome = mctx.ctx.call(ref, req)
     if not outcome.ok or outcome.value is None:
@@ -957,7 +970,10 @@ def _compile_all_tiers(
         installed_cache=s1_mctx.installed_cache,
         config_cache=s1_mctx.config_cache,
         phys_cache=s1_mctx.phys_cache,
+        tasks_index_cache=s1_mctx.tasks_index_cache,
+        cli_prefix_cache=s1_mctx.cli_prefix_cache,
         donor_uri_remap=donor_uri_remap,
+        donor_tasks_index=donor_tasks_index,
     )
 
     compiled_skill_md_by_key: dict[tuple[str, str], str] = {}

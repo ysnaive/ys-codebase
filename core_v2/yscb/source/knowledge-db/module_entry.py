@@ -607,7 +607,14 @@ class KnowledgeDbModule(Module):
             tracked_keys.add(sp.space_id)
             if "/" in sp.space_id:
                 tracked_keys.add(f"/{sp.space_id.rsplit('/', 1)[-1]}")
-        event_spaces = set(req.touched_spaces) | set(req.spaces_cleaned)
+        event_spaces: set[str] = set()
+        for raw_sp in (*req.touched_spaces, *req.spaces_cleaned):
+            cleaned_sp = raw_sp.strip()
+            if not cleaned_sp:
+                continue
+            event_spaces.add(cleaned_sp)
+            if "/" in cleaned_sp and not cleaned_sp.startswith("/"):
+                event_spaces.add(f"/{cleaned_sp.split('/', 1)[1]}")
         full_clean = "cleaned" in req.actions and not req.spaces_cleaned
         if event_spaces and not full_clean and not (event_spaces & tracked_keys):
             return

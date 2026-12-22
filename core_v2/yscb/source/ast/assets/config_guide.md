@@ -1,0 +1,4 @@
+- **`ast`（靜態語法樹與確定性符號圖譜）**：
+  - 運作組態 `config://ast/config.project.json`：`default_spaces`（預設 `[]`，採零硬編碼原則）、`auto_sync_max_dirty_files`（預設 `5`）、`max_batch_size`（預設 `256`）、`max_traverse_depth`（預設 `16`）、`max_traverse_nodes`（預設 `2000`）。
+  - 納管空間宣告 `config://ast/contribute.json`：宣告欲納入 L1 符號圖譜之空間清單（如 `{"spaces": ["project/module_source"]}`）；跨模組文檔／計畫空間則由對應模組（如 `agents-workflow`）透過 `contributes/ast.json` 宣告。
+  - 健檢診斷：以 `@{task}("ast.status")` 檢視已納管空間清冊、索引世代、待同步髒檔數與已載入語法清單。

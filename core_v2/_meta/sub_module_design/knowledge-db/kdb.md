@@ -3,8 +3,8 @@
 > **所屬層級**：`Tier 1 領域檢索與知識治理模組`（`module:knowledge-db`，CLI 短別名 `kdb`）
 > **模組路徑**：`core_v2/yscb/source/knowledge-db/`（公開契約 `yscb.knowledge_db.sdk` 對應 `sdk.py`，入口 `module_entry.py`）
 > **上游依賴（Allowed Dependencies）**：`core`（`core.surface.sdk` / `core.surface.sdk.advanced`：`ScopedVfs`、`SpaceClient`、`ModuleDatabase`、`Contributes 2.0`、`ConfigStore`）、`ast`（`yscb.ast.sdk`：`AST_STATUS_REF`、`AST_SYNC_REF`、`AST_QUERY_NODES_REF`、`AST_PARSE_FILES_REF`、`AST_TRAVERSE_EDGES_REF`、`AST_INDEX_UPDATED_EVENT`、`AstIndexUpdatedPayload`、`EdgeKind`、`FileParseItem`、`SyncInput`、`StatusInput`、`QueryNodesInput`、`ParseFilesInput`、`TraverseEdgesInput`、`TraverseDirection`、`parse_selector`）、`agents-workflow`（宣告於 `manifest.json` `"optional"`，採受保護延遲／fallback 匯入 `yscb.agents_workflow.sdk` DTO，確保未安裝 `agents-workflow` 時模組仍可正常載入）
-> **第三方執行期依賴（`pip_dependencies`）**：`fastembed`、`onnxruntime`、`numpy`（因屬 Tier 1 模組，`core.install` 會急切於 `.venv` 備妥上述套件；但於**執行期**若本地尚未下載模型權重或設定 `enable_vector_search=False`，詞彙 BM25、領域詞典與文檔託管檢核仍完全不觸發 ONNX 推論與網路連線）
-> **狀態**：`Architecture Freeze Draft — v2.2 定案版（Post-Codebase-Audit Aligned & Ready for Implementation）`
+> **第三方執行期依賴（`pip_dependencies`）**：`fastembed`、`onnxruntime`、`numpy`、`huggingface-hub`（因屬 Tier 1 模組，`core.install` 會急切於 `.venv` 備妥上述套件；但於**執行期**若本地尚未下載模型權重或設定 `enable_vector_search=False`，詞彙 BM25、領域詞典與文檔託管檢核仍完全不觸發 ONNX 推論與網路連線）
+> **狀態**：`Active Living Spec — v2.3（Landed & Ecosystem-Wired in core_v2）`
 
 ## 1. 模組定位、零號公理與四大正交業務範疇
 
@@ -45,11 +45,10 @@ core_v2/yscb/source/knowledge-db/
 │   ├── knowledge-db.json           # 零硬編碼業務空間（space_weights={}）、核心詞條與預設 doc_types
 │   └── agents-workflow.json        # 貢獻正交 knowledge-db 技能、CODE_EXPLORATION_TOOLS、@{kdb.spaces_table}()、頂層 wires 與靜態插槽
 ├── assets/
-│   ├── doc_governance_guide.md     # kdb.sync_docs 前置指引（託管 Header 欄位與 kdb docs check 流程）
 │   ├── usage_guide.md              # HOW_TO_YSCB_MODULES 速查卡
 │   ├── config_guide.md             # HOW_TO_CONFIG_MODULES 組態速查卡
 │   └── skills/
-│       └── knowledge-db/           # 正交語意檢索、詞典釋義與文檔治理技能及 references/registered-spaces.md
+│       └── knowledge-db/           # 正交語意檢索、詞典釋義與文檔治理技能及 references/{registered-spaces,doc-governance-guide}.md
 ├── sdk.py                          # [L0 公開契約層] yscb.knowledge_db.sdk 強型別不可變 DTO 與 6 支公開 TaskRef
 ├── module_entry.py                 # [L4 宣告式門面層] KnowledgeDbModule (13 支 CLI @task、@on_event、aw 巨集與門禁)
 └── knowledge_db/
@@ -165,10 +164,16 @@ KDB_EXTENSION_POINTS: Final[tuple[ExtensionPointSpec[object], ...]] = (
       "synonyms": ["倒數排名融合", "Reciprocal Rank Fusion"],
       "related": ["BM25", "embedding", "hybrid_search"]
     },
-    "ScopedVfs": {
-      "definition": "Core 2.0 綁定模組身分的受限虛擬檔案系統視圖，強制實施 Scheme B 跨模組讀寫隔離與原子寫入。",
-      "aliases": ["vfs", "虛擬檔案系統"],
-      "related": ["SemanticUri", "ModuleEnv"]
+    "ManagedDoc": {
+      "definition": "knowledge-db 2.0 以頂部 YAML Frontmatter 託管簽章鍵（target/doc_type/status/source_paths/related_docs/last_updated）識別之受管知識庫文檔，納入 D1~D4 一致性與漂移檢核。",
+      "synonyms": ["託管文檔", "受管文檔"],
+      "related": ["SpaceWeights", "RRF"]
+    },
+    "SpaceWeights": {
+      "definition": "knowledge-db 2.0 顯式 opt-in 檢索空間權重映射（contributes/knowledge-db.json 與 config://knowledge-db/contribute.json），採零預設空間原則控制納入索引之空間與排序加成。",
+      "synonyms": ["空間權重"],
+      "aliases": ["space_weights"],
+      "related": ["ManagedDoc", "RRF"]
     }
   }
 }
@@ -930,7 +935,7 @@ CREATE TABLE IF NOT EXISTS unmanaged_docs (
 - **正交技能分工（零觸發歧義）**：
   - `knowledge-db` 註冊專屬技能 **`knowledge-db`**，專職「未知路徑之文檔／概念語意檢索（`kdb search`）、領域專有名詞釋義與詞典維護（`kdb means` / `kdb lexicon`）、託管文檔清冊與一致檢核（`kdb docs list/check`）」，**不重複塞入 `ast` 的 9 支結構／圖譜指令**，確保在純非軟工專案亦精簡獨立。
   - 同時透過 **`CODE_EXPLORATION_TOOLS`** 插槽向 `agents-workflow-coding` 的 `code-exploration` 技能疊加 Stage 0 入口（若連檔名與符號名都未知，先以 `@{task}("knowledge-db.search")` / `@{task}("knowledge-db.means")` 定位座標再接續 `ast`），兩張技能嚴格正交零重疊。
-- **頂層 `wires` 與缺裝靜默安全**：`kdb.sync_docs` 依 `agents-workflow` 2.0 正式頂層 `wires` 契約掛接至 `scope: ["code.full"]`、`after: ["code.P07"]`。當工作區未安裝 `agents-workflow-coding` 時，頂層 `wires` 跳過無對應 composite 之 scope、未消費之 `CODE_P07_GUIDES` / `CODE_EXPLORATION_TOOLS` 插槽亦由編譯器靜默略過（0 ERROR / 0 WARN），無須額外覆蓋組態。所有 CLI 指引一律以 `@{task}("knowledge-db.*")` 巨集渲染以保多宿主可攜性與編譯期靜態連結校驗。
+- **頂層 `wires` 與缺裝靜默安全**：`kdb.sync_docs` 依 `agents-workflow` 2.0 正式頂層 `wires` 契約掛接至 `scope: ["code.full"]`、`after: ["code.P06"]`、`before: ["code.P07"]`（確保 `code.P07` 維持 `code.full` 唯一標準結案終點）。當工作區未安裝 `agents-workflow-coding` 時，頂層 `wires` 跳過無對應 composite 之 scope、未消費之 `CODE_P04_GUIDES` / `CODE_P07_GUIDES` / `CODE_RESEARCH_GUIDES` / `CODE_EXPLORATION_TOOLS` 插槽亦由編譯器靜默略過（0 ERROR / 0 WARN），無須額外覆蓋組態。所有 CLI 指引一律以 `@{task}("knowledge-db.*")` 巨集渲染以保多宿主可攜性與編譯期靜態連結校驗。
 
 ```json
 {
@@ -951,7 +956,7 @@ CREATE TABLE IF NOT EXISTS unmanaged_docs (
       "title": "知識庫文檔同步與連結有效性檢核",
       "refs": {
         "skills": ["documentation"],
-        "docs": ["module://knowledge-db/assets/doc_governance_guide.md"]
+        "docs": ["skill://knowledge-db/references/doc-governance-guide.md"]
       },
       "gates": ["knowledge-db.gate_sync_docs"]
     }
@@ -959,7 +964,8 @@ CREATE TABLE IF NOT EXISTS unmanaged_docs (
   "wires": [
     {
       "node": "kdb.sync_docs",
-      "after": ["code.P07"],
+      "after": ["code.P06"],
+      "before": ["code.P07"],
       "scope": ["code.full"]
     }
   ],
@@ -990,9 +996,24 @@ CREATE TABLE IF NOT EXISTS unmanaged_docs (
       "const": "- **託管文檔 Header 綁定與靜態檢核**：正式知識庫 `.md` 頂部應維護 `target`、`doc_type`、`status`、`source_paths`、`related_docs`、`last_updated` YAML Frontmatter，更新後執行 `@{task}(\"knowledge-db.docs_check\")` 確保零死鏈與零失效 `source_paths`。"
     },
     {
+      "token": "CODE_P04_GUIDES",
+      "mode": "below",
+      "const": "- **受影響託管文檔與領域詞條盤點**：於 P04 定稿文檔衝擊前，執行 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 盤點受波及之託管文檔，並標記本次需補錄至 `storage://knowledge-db/lexicon.json` 之新專有名詞。"
+    },
+    {
       "token": "CODE_P07_GUIDES",
       "mode": "below",
-      "const": "- **銜接 `kdb.sync_docs` 文檔與詞典同步**：完成 `P07` 後將進入 `kdb.sync_docs`，請同步整理受波及之託管文檔（與必要之 `@{task}(\"knowledge-db.lexicon_add\")` / `@{task}(\"knowledge-db.lexicon_set\")` 專案詞條）並執行 `@{task}(\"knowledge-db.docs_check\")` 取得最新世代綠燈簽章。"
+      "const": "- **彙整 `kdb.sync_docs` 文檔與詞典同步成果**：前置步階 `kdb.sync_docs` 已完成 `@{task}(\"knowledge-db.docs_check\")` 綠燈簽章；請於 `P07_walkthrough.md` 雙層文檔交付表據實彙整本次更新之託管文檔與專案詞典異動。"
+    },
+    {
+      "token": "RESEARCH_EVIDENCE_GUIDES",
+      "mode": "below",
+      "const": "   - **知識庫既有文檔與術語取證（`knowledge-db`）**：收集第一手事實前，先執行 `@{task}(\"knowledge-db.search\") \"<命題關鍵詞>\" --ftype=md` 與 `@{task}(\"knowledge-db.means\") \"<術語>\"`，快速對齊專案現有文檔與專有名詞定義。"
+    },
+    {
+      "token": "CODE_RESEARCH_GUIDES",
+      "mode": "below",
+      "const": "- **知識庫既有文檔與領域術語前置取證**：蒐集事實證據前，優先執行 `@{task}(\"knowledge-db.search\") \"<命題關鍵詞>\" --ftype=md` 與 `@{task}(\"knowledge-db.means\") \"<術語>\"`，對齊現有架構規格與專有名詞定義。"
     },
     {
       "token": "HOW_TO_YSCB_MODULES",

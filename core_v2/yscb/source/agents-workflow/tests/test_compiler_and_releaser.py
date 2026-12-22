@@ -446,3 +446,77 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
                 any("frag.md" in f.message for f in v_out.findings),
                 f"Expected donor @{{include}} inside references/ to remap cleanly, got {v_out.findings}",
             )
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_uninstalled_donor_reference_task_macro_and_custom_macro_dry_run(self) -> None:
+        from agents_workflow.dev_validator import DevCheckValidatorInput, DevCheckValidatorOutput
+        from core.surface.sdk import TaskRef
+        from core.surface.sdk.advanced import TaskId
+        from dev.testing import assert_outcome_ok
+
+        mod_dir = self.create_mock_source_module(
+            "fresh_donor",
+            manifest_extra={"dependencies": {"core": ">=2.0.0.0", "agents-workflow": ">=2.0.0.0"}},
+            entry_source=(
+                "from __future__ import annotations\n"
+                "from typing import ClassVar\n"
+                "from core.surface.sdk import DispatchMode, Empty, Module, SecurityTier, TaskContext, task\n"
+                "from yscb.agents_workflow.sdk import MacroEvalRequest, MacroEvalResult\n"
+                "class FreshDonorModule(Module):\n"
+                "    id: ClassVar[str] = 'fresh_donor'\n"
+                "    @task(cli=('ping',), name='ping', summary='Ping', dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)\n"
+                "    def ping(self, ctx: TaskContext) -> Empty:\n"
+                "        _ = ctx\n"
+                "        return Empty()\n"
+                "    @task(cli=None, name='macro_tbl', summary='Tbl', dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)\n"
+                "    def macro_tbl(self, req: MacroEvalRequest, ctx: TaskContext) -> MacroEvalResult:\n"
+                "        _ = (req, ctx)\n"
+                "        return MacroEvalResult()\n"
+            ),
+        )
+        refs_dir = mod_dir / "assets" / "skills" / "fresh-skill" / "references"
+        refs_dir.mkdir(parents=True, exist_ok=True)
+        (mod_dir / "contributes").mkdir(parents=True, exist_ok=True)
+        (mod_dir / "assets" / "skills" / "fresh-skill" / "SKILL.md").write_text(
+            "---\nname: fresh-skill\ndescription: Fresh donor skill\n---\n\nSee [guide.md](./references/guide.md).\n",
+            encoding="utf-8",
+        )
+        (refs_dir / "guide.md").write_text(
+            "Run `@{task}(\"fresh_donor.ping\")` and view:\n\n@{fresh_donor.tbl}()\n",
+            encoding="utf-8",
+        )
+        (mod_dir / "contributes" / "agents-workflow.json").write_text(
+            json.dumps(
+                {
+                    "skills": {"fresh-skill": {"source": "module://fresh_donor/assets/skills/fresh-skill"}},
+                    "macros": {
+                        "fresh_donor.tbl": {
+                            "task": "fresh_donor.macro_tbl",
+                            "kind": "call",
+                            "stage": "stage2",
+                        }
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        val_ref = TaskRef(
+            TaskId("agents-workflow.validate_module_contributes"),
+            DevCheckValidatorInput,
+            DevCheckValidatorOutput,
+        )
+        with self.client() as cli:
+            v_out = assert_outcome_ok(
+                self,
+                cli.call(
+                    val_ref,
+                    DevCheckValidatorInput(
+                        module_id="fresh_donor",
+                        source_root_uri="module.source://fresh_donor",
+                        contributes_targets=("agents-workflow",),
+                    ),
+                ),
+            )
+            fails = [f for f in v_out.findings if f.severity == "FAIL"]
+            self.assertEqual(fails, [], f"Expected zero FAIL findings for uninstalled donor dry-run, got {fails}")

@@ -40,25 +40,25 @@ def deduplicate_file_hits(hits: Sequence[FusedSymbolHit]) -> tuple[FusedSymbolHi
     return tuple(kept) if kept else (hits[0],)
 
 
-def purify_snippet_lines(
-    raw_lines: Sequence[str],
+def purify_numbered_snippet_lines(
+    raw_lines: Sequence[tuple[int, str]],
     *,
     language: str,
     summary: str = "",
-) -> tuple[str, ...]:
-    """Layer 1: strip SPDX/license boilerplate, overlapping doc/heading lines, and extra blanks."""
+) -> tuple[tuple[int, str], ...]:
+    """Layer 1: strip SPDX/license boilerplate, overlapping doc/heading lines, and extra blanks while keeping 1-based line numbers."""
     if not raw_lines:
         return ()
 
     lang_low = language.lower()
     summary_norm = " ".join(summary.strip().split()).lower()
-    cleaned: list[str] = []
+    cleaned: list[tuple[int, str]] = []
     in_py_doc = False
     py_quote = ""
     in_c_block = False
     prev_blank = False
 
-    for idx, line in enumerate(raw_lines):
+    for idx, (ln_no, line) in enumerate(raw_lines):
         stripped = line.strip()
         if idx > 0 and _LICENSE_HEADER_RE.search(stripped):
             continue
@@ -90,7 +90,7 @@ def purify_snippet_lines(
                     in_c_block = True
                 continue
 
-        if idx > 0 and lang_low == "markdown" and stripped.startswith("#") and summary_norm:
+        if lang_low == "markdown" and stripped.startswith("#") and summary_norm:
             heading_txt = stripped.lstrip("#").strip().lower()
             if heading_txt and heading_txt == summary_norm:
                 continue
@@ -101,11 +101,22 @@ def purify_snippet_lines(
             prev_blank = True
         else:
             prev_blank = False
-        cleaned.append(line)
+        cleaned.append((ln_no, line))
 
-    while cleaned and not cleaned[-1].strip():
+    while cleaned and not cleaned[-1][1].strip():
         cleaned.pop()
     return tuple(cleaned) if cleaned else (raw_lines[0],)
+
+
+def purify_snippet_lines(
+    raw_lines: Sequence[str],
+    *,
+    language: str,
+    summary: str = "",
+) -> tuple[str, ...]:
+    """Layer 1 convenience wrapper preserving plain string line output."""
+    numbered = tuple((idx + 1, line) for idx, line in enumerate(raw_lines))
+    return tuple(txt for _, txt in purify_numbered_snippet_lines(numbered, language=language, summary=summary))
 
 
 class UniversalRedundancyFilter:
@@ -126,3 +137,13 @@ class UniversalRedundancyFilter:
     ) -> tuple[str, ...]:
         """Purify noisy headers, duplicate docstrings, and excess blank lines inside one snippet."""
         return purify_snippet_lines(raw_lines, language=language, summary=summary)
+
+    def purify_numbered_snippet(
+        self,
+        raw_lines: Sequence[tuple[int, str]],
+        *,
+        language: str,
+        summary: str = "",
+    ) -> tuple[tuple[int, str], ...]:
+        """Purify noisy headers and overlapping lines while preserving original 1-based line numbers."""
+        return purify_numbered_snippet_lines(raw_lines, language=language, summary=summary)

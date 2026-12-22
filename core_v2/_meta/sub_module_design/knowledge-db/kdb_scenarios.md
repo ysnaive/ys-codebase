@@ -174,22 +174,22 @@ yscb kdb docs check
 | `/plans` | `0.85` | 活躍研發計畫與演進路線圖（預設排除歷史封存歸檔區） |
 ```
 
-### ② `code.full` 尾端 `kdb.sync_docs` 停駐提醒、CLI 簽章與後續 `sub_02` 防偽重驗零死鎖
+### ② `code.full` 尾段 `kdb.sync_docs`（`code.P06 -> kdb.sync_docs -> code.P07`）停駐提醒、CLI 簽章與後續 `sub_02` 防偽重驗零死鎖
 
-母傘計畫 `2026_12_21_1600_kdb_v2` 下的子案 `sub_01_lexicon_cli` 採用 `code.full` 工作流（尾端透過頂層 `wires` 自動接線 `code.P06 -> code.P07 -> kdb.sync_docs`）：
+母傘計畫 `2026_12_21_1600_kdb_v2` 下的子案 `sub_01_lexicon_cli` 採用 `code.full` 工作流（透過頂層 `wires` 自動接線 `code.P06 -> kdb.sync_docs -> code.P07`，`code.P07` 維持標準結案終點）：
 
-1. **16:40 — `sub_01` 完成 `P07_walkthrough.md` 首跑 `plan check`（首次抵達平穩停駐提醒）**：
+1. **16:40 — `sub_01` 完成 `code.P06` 驗收簽核後首跑 `plan check`（首次抵達平穩停駐提醒）**：
    - 此時 `sub_01` 之 `kdb.sync_docs` 在 `changelog.md` 狀態仍為 `pending`，工作區 `ast_generation = 25`、`last_docs_check_gen = 19`。
-   - 執行 `yscb aw plan check`：`code.P07` 過關轉 `[x]`，貪婪推進探測 `kdb.sync_docs` 見 `state != "passed"` 且 `19 < 25`，回傳 **`IN_PROGRESS`**（`status_label="WAITING_DOCS_SYNC"` + `INFO` `PlanGateIssue`，`EXIT 0`），平穩停駐於 `[/] kdb.sync_docs` 並投影完整文檔與詞典同步指引。
-2. **16:43 — Agent 整理文檔並實機執行 `yscb kdb docs check` 簽章過關**：
+   - 執行 `yscb aw plan check`：`code.P06` 過關轉 `[x]`，貪婪推進探測 `kdb.sync_docs` 見 `state != "passed"` 且 `19 < 25`，回傳 **`IN_PROGRESS`**（`status_label="WAITING_DOCS_SYNC"` + `INFO` `PlanGateIssue`，`EXIT 0`），平穩停駐於 `[/] kdb.sync_docs` 並投影完整文檔與詞典同步指引。
+2. **16:43 — Agent 整理文檔並實機執行 `yscb kdb docs check` 簽章過關並進入 `code.P07`**：
    - Agent 更新 `docs/knowledge-db/README.md`（`ast_generation` 推進至 `26`），執行全範圍 CLI 檢查簽章後再跑 `plan check`：
 
 ```bash
 yscb kdb docs check
 # stdout -> [knowledge-db] 文檔一致性檢核 (gen=26, 已檢核託管文檔=49, 未託管略過=24, errors=0, warns=0) [stamped last_docs_check_gen]
 yscb aw plan check
-# stdout -> [PASS] sub_01_lexicon_cli: All plan steps completed.
-# stdout ->   Passed: kdb.sync_docs
+# stdout -> [PASS] sub_01_lexicon_cli: Step advanced.
+# stdout ->   Passed: kdb.sync_docs  |  Frontier: code.P07
 ```
 
 3. **17:30 — 推進兄弟子案 `sub_02` 與母傘 `plan archive` 防偽重驗（零退回死鎖）**：

@@ -1,0 +1,18 @@
+{
+  "space_weights": {
+    "/docs": 1.2,
+    "/plans": 0.85
+  },
+  "lexicon": {
+    "WorkflowGate": {
+      "definition": "agents-workflow 2.0 宣告式步階門禁任務（PlanGateInput -> PlanGateResult），決定計畫前沿步階之 PASS、IN_PROGRESS 停駐或 FAIL 阻斷與防偽重驗。",
+      "synonyms": ["工作流門禁", "plan_gate"],
+      "related": ["StageMacro"]
+    },
+    "StageMacro": {
+      "definition": "agents-workflow 2.0 編譯期巨集系統（Stage 1 結構展開與 Stage 2 語意渲染），支援插槽注入、條件剪枝、@{task} 與擴充模組自訂巨集。",
+      "synonyms": ["編譯期巨集", "aw_macro"],
+      "related": ["WorkflowGate"]
+    }
+  }
+}

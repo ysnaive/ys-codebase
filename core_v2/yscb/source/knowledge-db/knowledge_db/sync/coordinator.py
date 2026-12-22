@@ -150,11 +150,13 @@ def _slice_span_text(node: SymbolNode, part_name: str, source_bytes: bytes) -> s
 
 def _extract_signature(node: SymbolNode, source_bytes: bytes) -> str:
     detail = node.detail
-    if isinstance(detail, (CallableDetail, TypeDetail, ValueDetail)) and detail.signature:
+    if isinstance(detail, (CallableDetail, TypeDetail)) and detail.signature:
         return detail.signature.strip()
     sig_part = _slice_span_text(node, "signature", source_bytes)
     if sig_part:
         return sig_part.splitlines()[0].strip()
+    if isinstance(detail, ValueDetail) and detail.type_expr:
+        return f"{node.name}: {detail.type_expr}".strip()
     return node.name
 
 
@@ -378,7 +380,7 @@ def _run_stage2_vectors(
             )
             offset = COLD_PROBE_SYMBOL_COUNT
             projected_total_ms = probe_ms * (total_missing / float(COLD_PROBE_SYMBOL_COUNT))
-            if timeout_ms > 0 and projected_total_ms > timeout_ms:
+            if timeout_ms == 0 or projected_total_ms > timeout_ms:
                 return (computed, True)
 
         while offset < total_missing:
@@ -540,7 +542,7 @@ def sync_workspace(
 
     ast_status = _unwrap_call(ctx.call(AST_STATUS_REF, StatusInput()), "ast.status")
     current_ast_gen = ast_status.ast_generation
-    ast_tracked = set(ast_status.spaces)
+    ast_tracked = {sp.space_id for sp in ast_status.spaces if sp.indexed_space_generation > 0}
 
     full_rebuild = (
         force
@@ -628,6 +630,7 @@ def sync_workspace(
             watermarks=wm_updates,
             full_rebuild=full_rebuild,
             target_spaces_only=sp_ids if single_space else None,
+            reuse_vectors=not force,
         )
         for batch in diff_batches:
             ctx.spaces.ack_cursor(batch, consumer="knowledge-db")

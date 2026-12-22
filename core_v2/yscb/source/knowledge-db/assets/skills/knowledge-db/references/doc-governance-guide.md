@@ -20,8 +20,8 @@ last_updated: "2026-12-22"
 - 僅含 `name`/`description`（如 `SKILL.md`）或無 Frontmatter 的 `.md` 自動歸入 `unmanaged_docs`，可正常檢索且零報錯。
 - `status: deprecated | archived` 僅檢查 `D1` 標頭結構，豁免 `D2`~`D4` 漂移阻斷。
 
-## 2. `kdb.sync_docs` 過關流程
+## 2. `kdb.sync_docs` 過關流程（`code.P06` → `kdb.sync_docs` → `code.P07`）
 
 1. 檢視本次異動受波及之託管文檔，更新正文、`source_paths`、`related_docs` 與 `last_updated`。
 2. 若本次導入新領域專有名詞或核心縮寫，透過 `@{task}("knowledge-db.lexicon_add")` 或 `@{task}("knowledge-db.lexicon_set")` 補錄至 `storage://knowledge-db/lexicon.json`（嚴禁寫入 `DN-XX` / `DR-XX`）。
-3. 執行全倉 `@{task}("knowledge-db.docs_check")` 確認 `0 ERROR` 並簽章最新世代 `last_docs_check_gen`，再執行 `@{task}("agents-workflow.plan_check")` 過關。
+3. 執行全倉 `@{task}("knowledge-db.docs_check")` 確認 `0 ERROR` 並簽章最新世代 `last_docs_check_gen`，再執行 `@{task}("agents-workflow.plan_check")` 過關進入 `code.P07` 結案。

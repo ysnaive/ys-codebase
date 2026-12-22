@@ -2,3 +2,4 @@
   - 運作組態 `config://knowledge-db/config.project.json`：`enable_vector_search`（預設 `true`）、`embedding_model`（預設 `BAAI/bge-small-zh-v1.5`）、`jit_vector_timeout_ms`（預設 `3000`）、`vector_batch_size`（預設 `32`）、`max_threads`（預設 `"auto"`）。
   - 空間與詞典貢獻 `config://knowledge-db/contribute.json`：宣告 opt-in `space_weights`（如 `{"project/module_source": 1.0}`）、自訂 `doc_types` 與唯讀基底 `lexicon`（注意 `knowledge-db` 自身零硬編碼業務空間）。
   - 專案動態詞典：Git 追蹤於 `storage://knowledge-db/lexicon.json`，透過 `@{task}("knowledge-db.lexicon_add")` / `set` / `remove` 維護。
+  - 健檢診斷：以 `@{task}("knowledge-db.status")` 核對有效空間清冊、索引世代與向量覆蓋率，並以 `@{task}("knowledge-db.model_status")` 確認本地 ONNX 模型快取狀態。

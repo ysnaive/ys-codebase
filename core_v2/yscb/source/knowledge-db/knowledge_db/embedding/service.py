@@ -265,6 +265,12 @@ class EmbeddingService:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=UserWarning)
             warnings.filterwarnings("ignore", category=FutureWarning)
+            try:
+                from huggingface_hub.utils import disable_progress_bars
+
+                disable_progress_bars()
+            except ImportError:
+                pass
             from fastembed import TextEmbedding
 
             try:
@@ -328,7 +334,7 @@ class EmbeddingService:
             self._model = self._init_fastembed(local_only=True)
             self._resolve_or_probe_dim()
             return self._model
-        except (OSError, RuntimeError, ValueError, YscbError):
+        except Exception:
             if onnx_uri:
                 self._neg_probe_sig = (onnx_uri, mtime_ns, size)
                 self._verified_onnx_uri = ""
@@ -353,15 +359,18 @@ class EmbeddingService:
         if model is None:
             return ()
         out: list[tuple[int, bytes]] = []
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=UserWarning)
-            for raw_vec in model.embed(texts):
-                unit = _l2_normalize(tuple(float(v) for v in raw_vec))
-                if not unit:
-                    return ()
-                dim = len(unit)
-                self._dim = dim
-                out.append((dim, encode_float32_blob(unit)))
+        try:
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=UserWarning)
+                for raw_vec in model.embed(texts):
+                    unit = _l2_normalize(tuple(float(v) for v in raw_vec))
+                    if not unit:
+                        return ()
+                    dim = len(unit)
+                    self._dim = dim
+                    out.append((dim, encode_float32_blob(unit)))
+        except Exception:
+            return ()
         if len(out) != len(texts):
             return ()
         return tuple(out)

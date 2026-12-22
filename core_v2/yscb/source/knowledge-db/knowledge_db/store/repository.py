@@ -171,6 +171,7 @@ class KdbRepository:
         watermarks: Mapping[str, str],
         full_rebuild: bool = False,
         target_spaces_only: Optional[tuple[str, ...]] = None,
+        reuse_vectors: bool = True,
     ) -> tuple[int, int]:
         """Commit Stage 1 lexical/doc tables and fqn-keyed vector reuse in a single write tx.
 
@@ -188,6 +189,8 @@ class KdbRepository:
                     tx.execute("DELETE FROM file_spaces")
                     tx.execute("DELETE FROM managed_docs")
                     tx.execute("DELETE FROM unmanaged_docs")
+                    if not reuse_vectors:
+                        tx.execute("DELETE FROM symbol_vectors")
 
             for del_fp in deleted_files:
                 if target_spaces_only:
@@ -205,14 +208,15 @@ class KdbRepository:
 
             for delta in deltas:
                 fp = delta.file_path
-                old_vec_rows = tx.query_all(
-                    "SELECT fqn, kind, text_hash, dim, vector_blob FROM symbol_vectors "
-                    "WHERE file_path = ? AND model_name = ?",
-                    (fp, active_model),
-                )
                 reuse_map: dict[tuple[str, str, str], tuple[int, bytes]] = {}
-                for row in old_vec_rows:
-                    reuse_map[(str(row[0]), str(row[1]), str(row[2]))] = (int(row[3]), bytes(row[4]))
+                if reuse_vectors:
+                    old_vec_rows = tx.query_all(
+                        "SELECT fqn, kind, text_hash, dim, vector_blob FROM symbol_vectors "
+                        "WHERE file_path = ? AND model_name = ?",
+                        (fp, active_model),
+                    )
+                    for row in old_vec_rows:
+                        reuse_map[(str(row[0]), str(row[1]), str(row[2]))] = (int(row[3]), bytes(row[4]))
 
                 _purge_file_payload(tx, fp)
                 if target_spaces_only:
