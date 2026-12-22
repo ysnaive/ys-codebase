@@ -33,6 +33,21 @@ class TestEmbeddingSelectorRrfAndFormatter(LogicalTestFixture):
         self.assertIn("doc marker", built)
         self.assertLess(len(built), len(long_sig) + 520)
 
+    def test_embed_query_and_texts_degrade_to_empty_on_runtime_error(self) -> None:
+        emb_mod = _import_kdb("knowledge_db.embedding.service")
+
+        class _ExplodingEmbedder:
+            def embed(self, texts: object) -> object:
+                raise RuntimeError("simulated onnx runtime inference failure")
+
+        svc = emb_mod.EmbeddingService(
+            None,  # type: ignore[arg-type]
+            model_name="BAAI/bge-small-zh-v1.5",
+            custom_embedder=_ExplodingEmbedder(),
+        )
+        self.assertEqual(svc.embed_query("hello world"), ())
+        self.assertEqual(svc.embed_texts(("hello world",)), ())
+
     def test_guarded_selector_avoids_natural_language_misfires(self) -> None:
         sel_mod = _import_kdb("knowledge_db.retrieval.selector")
         s1 = sel_mod.infer_query_selector("class ScopedVfs")

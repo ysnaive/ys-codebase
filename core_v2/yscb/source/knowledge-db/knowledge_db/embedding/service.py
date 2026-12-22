@@ -383,11 +383,14 @@ class EmbeddingService:
         model = self._ensure_loaded_offline()
         if model is None:
             return ()
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=UserWarning)
-            for raw_vec in model.embed([cleaned]):
-                unit = _l2_normalize(tuple(float(v) for v in raw_vec))
-                if unit:
-                    self._dim = len(unit)
-                return unit
+        try:
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=UserWarning)
+                for raw_vec in model.embed([cleaned]):
+                    unit = _l2_normalize(tuple(float(v) for v in raw_vec))
+                    if unit:
+                        self._dim = len(unit)
+                    return unit
+        except Exception:
+            return ()
         return ()

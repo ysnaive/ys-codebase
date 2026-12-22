@@ -1,0 +1,4 @@
+- **`dev`（模組開發與沙盒測試工具鏈）**：
+  - 適用範圍：僅於開發 YSCB 生態系模組（含 `module.source://` 源碼目錄）之專案需配置；純業務專案維持預設即可。
+  - 團隊組態 `config://dev/config.project.json`：管理 `check.rule_overrides` / `rule_severities`、`test.max_kept_sandboxes` / `default_timeout_sec` / `default_jobs` 與 `release.retention`。
+  - 健檢診斷：執行 `@{task}("core.uri.resolve") module.source://` 核對源碼目錄映射，並以 `@{task}("dev.check") --all --strict` 確認所有開發中模組零違規。

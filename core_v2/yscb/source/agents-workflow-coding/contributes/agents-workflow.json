@@ -103,7 +103,7 @@
     {
       "token": "WORKFLOW_DISCUSS_GUIDES",
       "mode": "below",
-      "const": "### 軟體工程五軸紅隊反詰探針（涉及源碼或架構變更時生效）\n定案 `DR-XX` 前須依序掃描五軸（僅將具真實風險或歧義之維度壓縮為附預設建議解之選擇題反詰）：\n1. **軸一・既有組件查重復用 (`Reuse Discovery`)**：新增類別、序列化器或底層服務前先遵循 @{skill}(\"code-exploration\") 檢索現有符號（如 `@{task}(\"ast.query_nodes\")`），未附正交差異證明嚴禁平行重造輪子。\n2. **軸二・預設值與隱性副作用**：核查新旗標、自動補值或全域註冊納入預設行為時，是否對無頭測試、沙盒隔離或輕量呼叫端造成跨期狀態污染。\n3. **軸三・生命週期與 Teardown 冪等性**：核查掛載、熱重載、取消、逾時與銷毀時，資源釋放順序與失敗回退是否具冪等性與異常安全。\n4. **軸四・跨切面全局不變量**：核查變更是否觸及全域座標／時鐘／ID／序列化契約，防局部修補撕裂全域不變量。\n5. **軸五・顯式排除邊界鎖定 (`Explicitly Excluded`)**：將易引發範疇蔓延之相鄰需求明列排除清單，杜絕實作期偷渡擴充。"
+      "const": "- **軟體工程補充探針（涉及源碼或架構變更時生效）**：\n  - **組件查重復用**：新增類別或底層服務前先遵循 @{skill}(\"code-exploration\") 以 `@{task}(\"ast.query_nodes\")` 核對現有符號，未附正交差異證明嚴禁平行重造輪子。\n  - **無頭與生命週期邊界**：核查新預設值／全域註冊是否污染無頭測試與沙盒隔離，以及熱重載、取消、逾時與銷毀回退之冪等性與異常安全。\n  - **跨切面全局契約**：核查是否觸及全域座標／時鐘／ID／序列化契約，防局部修補撕裂全域不變量。"
     },
     {
       "token": "WORKFLOW_REVISION_GUIDES",
@@ -123,7 +123,7 @@
     {
       "token": "AUTO_DOMAIN_RULES",
       "mode": "below",
-      "const": "- **軟體研發精實連續推進手冊**：詳閱 [code_auto_fastpath.md](./references/code_auto_fastpath.md)（兩階段 JIT 讀模板、同 Session 模板快取復用、DRY Signature-Only 與動刀前憲法守門）。\n- **動態合併載體與品質守門**：連續跨越 `code.P01~P05` 相鄰區間時合併寫入單一 `P{XX}-{YY}_auto.md`（嚴禁與同階段分檔並存防 `[CONFLICT]`），遵循 `@{path}(\"standard://CodeQualityStandards.md\")`、@{skill}(\"testing-sop\") 與雙層文檔對齊；抵達 `code.P06` 預設停靠等人工簽核，僅母傘批次預授權免測時可於 `P06` §3 勾選 `[跳過/免測]` 直通 `code.P07`。"
+      "const": "- **軟體研發精實連續推進手冊**：詳閱 [code_auto_fastpath.md](./references/code_auto_fastpath.md)（兩階段 JIT 讀模板、同 Session 模板快取復用、DRY Signature-Only 與動刀前憲法守門）。\n- **動態合併載體與品質守門**：連續跨越 `code.P01~P05` 相鄰區間時合併寫入單一 `P{XX}-{YY}_auto.md`（嚴禁與同階段分檔並存防 `[CONFLICT]`），遵循 `@{path}(\"standard://CodeQualityStandards.md\")`、@{skill}(\"testing-sop\") 與雙層文檔對齊；抵達 `code.P06` 預設停靠等人工簽核，僅母傘批次預授權免測時可於 `P06` §3 勾選 `[跳過/免測]` 依序推進後續結案步階（至 `code.P07`）。"
     },
     {
       "token": "RESEARCH_TYPES",

@@ -20,7 +20,7 @@
 
 | 任務意圖與規模 | 推薦機制 / 工作流 | 觸發入口或指令 | 核心產物與推進節奏 |
 | :--- | :--- | :--- | :--- |
-| **順手排程多件零足跡待處理小事** | **零足跡佇列 (`queue`)** | @{skill}("queue") | 透過 `yscb aw queue` 管理免建檔輕量任務佇列 |
+| **順手排程多件零足跡待處理小事** | **零足跡佇列 (`queue`)** | @{skill}("queue") | 透過 `@{task}("agents-workflow.queue_list")` 等子命令管理免建檔輕量任務佇列 |
 | **隨手記一筆微觀技術債 / 小點子** | **輕量待辦 (`todo`)** | @{skill}("todo") | 免讀盲寫追加至 `TODO.md`（單調遞增 `TODO-XX`），可日後打包立項 |
 | **長期跨模組構想 / 儲備晉升** | **技術路線圖 (`roadmap`)** | @{skill}("roadmap") | 存於 `@{path}("workflow.roadmap://")` 之 `{topic}.md`，成熟後一鍵晉升立項 |
 | **邊界明確之單步局部修訂** | **快速修訂 (`aw.revision`)** | @{skill}("new-plan") / `@{task}("agents-workflow.plan_new") <slug> -s aw.revision` | 於 `revision_log.md` 紀錄動機、異動與驗證，單步過站 |
@@ -38,4 +38,4 @@
 1. **立項到連續交付（@{skill}("new-plan") → @{skill}("auto")）**：先完成 `aw.discuss` 需求對齊與拍板，再顯式啟動 @{skill}("auto") 連續推進多個步階並以 `@{task}("agents-workflow.plan_check")` 逐站把關，遇阻塞或需人工驗收即自動停手。
 2. **跨視窗省 Token 接力（@{skill}("pause") → 新視窗 @{skill}("continue")）**：對話變長時輸入 @{skill}("pause") 凍結現場至 `handoff.md`；開啟新視窗輸入 @{skill}("continue") 自動恢復斷點並原子清理交接快照。
 3. **遇阻熔斷與盲眼審查（@{skill}("discuss") & @{skill}("blind-subagent")）**：連修 2 次未過或觸及跨界修改立即觸發 @{skill}("discuss") 歸因；需切斷主視窗偏見做冷眼審查或反方辯護時召喚 @{skill}("blind-subagent")。
-4. **多宿主同步與專案擴充（`yscb aw target` / @{skill}("skill-creator") / @{skill}("skill-optimizer")）**：透過 `@{task}("agents-workflow.target_add")` / `@{task}("agents-workflow.target_remove")` / `@{task}("agents-workflow.target_set")` 與 `@{task}("agents-workflow.release_cmd")` 同步多 IDE/CLI；用 @{skill}("skill-creator") 新增專案技能與插槽片段，用 @{skill}("skill-optimizer") 瘦身與優化既有技能。
+4. **多宿主同步與專案擴充（目標同步 / @{skill}("skill-creator") / @{skill}("skill-optimizer")）**：透過 `@{task}("agents-workflow.target_add")` / `@{task}("agents-workflow.target_remove")` / `@{task}("agents-workflow.target_set")` 與 `@{task}("agents-workflow.release_cmd")` 同步多 IDE/CLI；用 @{skill}("skill-creator") 新增專案技能與插槽片段，用 @{skill}("skill-optimizer") 瘦身與優化既有技能。

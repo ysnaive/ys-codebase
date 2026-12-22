@@ -10,6 +10,8 @@
   - 獨立計畫：透過 `@{task}("agents-workflow.plan_add") <正式工作流>` 原地銜接完整流程，或將已完成小修結算後另立計畫。
   - 附掛修訂：嚴禁於已結案舊目錄強塞大型新流程，應將已完工微調結算過關後另開新計畫或新 `sub_XX`。
 
+@{slot}("WORKFLOW_REVISION_GUIDES")
+
 ## 2. 雙軌存在型態與收斂／重開鐵律
 
 - **獨立快速迭代計畫**：透過 `@{task}("agents-workflow.plan_new") <slug> -s aw.revision` 建立，適合單步獨立修訂。
@@ -31,5 +33,3 @@
 - **異動清單**：[關鍵異動檔案路徑]
 - **待確認事項**：`@{task}("agents-workflow.plan_check")` 已通過；請問是否繼續追加修訂或進行歸檔結案？
 ```
-
-@{slot}("WORKFLOW_REVISION_GUIDES")

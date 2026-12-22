@@ -28,7 +28,7 @@ yscb-cli-guide 執行前檢核表：
 ## 2. 雙軌執行與 `-h` 按需自省 (2-Track Execution)
 
 1. **軌跡 A — 技能內建指令直跑 (`Skill-Vetted Fast Pass`)**：各技能步驟中已明文列出完整語法之標準指令（如 `@{task}("core.status")`、`@{task}("agents-workflow.compile_cmd")`、`@{task}("agents-workflow.plan_status")`、`@{task}("agents-workflow.plan_check")`、`@{task}("agents-workflow.list_cmd")`），均已完成安全審核或由技能內建卡點守門，可直接執行無須重複查 `-h`。
-2. **軌跡 B — 非常規指令與未知旗標強制 `-h` 自省 (`JIT -h Inspection`)**：準備調用未於當前技能明文列出之子命令、嘗試非標準旗標或不確定權限等級時，**嚴禁猜測參數**，必須先執行 `yscb <group> [subcommand] -h` 查閱 `Security` 等級、參數型別與守門限制。
+2. **軌跡 B — 非常規指令與未知旗標強制 `-h` 自省 (`JIT -h Inspection`)**：準備調用未於當前技能明文列出之子命令、嘗試非標準旗標或不確定權限等級時，**嚴禁猜測參數**，必須先沿用 `@{task}("core.status")` 同款專案啟動前綴執行 `<cli_prefix> <group> [subcommand] -h` 查閱 `Security` 等級、參數型別與守門限制。
 
 ---
 
@@ -37,7 +37,7 @@ yscb-cli-guide 執行前檢核表：
 - **`[SAFE]`（自主安全）**：唯讀查詢、狀態檢核與試編譯（如 `@{task}("core.status")`、`@{task}("core.config.list")`、`@{task}("core.uri.check")`、`@{task}("agents-workflow.compile_cmd")`、`@{task}("agents-workflow.plan_status")`、`@{task}("agents-workflow.plan_check")`、`@{task}("agents-workflow.list_cmd")`），Agent 可自主執行。
 - **`[CONDITIONAL]`（階段條件）**：具可逆副作用或時序前置約束之操作（如 `@{task}("agents-workflow.target_add")` / `@{task}("agents-workflow.target_remove")` / `@{task}("agents-workflow.target_set")`、`@{task}("agents-workflow.release_cmd")`），須在滿足任務授權與前置檢核條件下執行。
 - **`[GATED]`（授權守門 — Default-Deny 紅線家族）**：未獲開發者於**當前對話輪次**明確許可前，**絕對禁止主動執行**；獲許可後依 CLI 提示帶入單次 `--approve=<token>` 執行，嚴禁嘗試繞過：
-  - **環境與模組異動**：`@{task}("core.install")`（開發熱部署 `@build` 除外）、`@{task}("core.remove")` / `uninstall`、`@{task}("core.update")`、`@{task}("core.rollback")`、`yscb init`
+  - **環境與模組異動**：`@{task}("core.install")`（開發熱部署 `@build` 除外）、`@{task}("core.remove")`、`@{task}("core.purge")`、`@{task}("core.update")`、`@{task}("core.rollback")`
   - **工作流不可逆操作**：`@{task}("agents-workflow.plan_override")`、`@{task}("agents-workflow.plan_archive")`
   - **發布、清理與底層運維**：正式發布打包（@{if.begin}(module="dev")`@{task}("dev.release")`@{if.else}()`dev release`@{if.end}()）、快取與產物抹除（`* clean`）、所有 `op-*` 或 `--force-reset` 類破壞性指令
 
@@ -50,4 +50,4 @@ yscb-cli-guide 執行前檢核表：
 - **切勿因裸指令 `yscb` 不在 PATH 就誤判 CLI 未就緒**：專案工作區一律以 `python yscb.py <args...>`（Linux/macOS：`python3 yscb.py <args...>`）呼叫；未先嘗試 `yscb.py` 腳本前嚴禁降級手寫計畫檔案。
 - **歷史授權不可跨任務沿用**：開發者在前一個任務或先前回合授權過的 `[GATED]` 操作，絕不可沿用至當前任務；每次觸及 `[GATED]` 指令均須重新取得當輪明確確認與新的 `--approve=<token>`。
 - **切勿忽略 `@{task}("agents-workflow.plan_check")` 之非零退出碼與 Fix Hint**：`check` 回傳非零代表產物仍有缺漏或佔位符未清零，須逐項依 Fix Hint 修正後重驗，嚴禁繞過。
-- **切勿在未自省 `-h` 時憑 1.x 記憶猜測舊子命令**：2.0 已統一模組群組語法（如 `yscb daemon`、`@{task}("agents-workflow.plan_check")`），不確定語法一律先跑 `-h`。
+- **切勿在未自省 `-h` 時憑 1.x 記憶猜測舊子命令**：2.0 已統一模組群組語法（如 `@{task}("core.daemon.status")`、`@{task}("agents-workflow.plan_check")`），不確定語法一律先跑 `-h`。

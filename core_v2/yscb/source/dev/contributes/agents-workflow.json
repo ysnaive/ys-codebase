@@ -1,0 +1,19 @@
+{
+  "inserts": [
+    {
+      "token": "HOW_TO_YSCB_MODULES",
+      "mode": "below",
+      "uri": "module://dev/assets/usage_guide.md"
+    },
+    {
+      "token": "HOW_TO_CONFIG_MODULES",
+      "mode": "below",
+      "uri": "module://dev/assets/config_guide.md"
+    },
+    {
+      "token": "AGENTS_CLI_GUIDE",
+      "mode": "below",
+      "const": "- **模組開發工具鏈 (`dev`)**：靜態合規全檢 `@{task}(\"dev.check\") --all --strict`、隔離沙盒測試 `@{task}(\"dev.test\") <module> [-k <pattern>] [--all-scopes]`、本地打包 `@{task}(\"dev.build\") <module>` 與熱部署 `@{task}(\"core.install\") <module>@build --force`；`@{task}(\"dev.release\")`、`@{task}(\"dev.change.clear\")` 與 `@{task}(\"dev.index_patch\")` 屬 `[GATED]` 紅線指令。"
+    }
+  ]
+}

@@ -61,6 +61,11 @@
       "const": "- **受影響託管文檔與領域詞條盤點**：於 P04 定稿文檔衝擊前，執行 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 盤點受波及之託管文檔，並標記本次需補錄至 `storage://knowledge-db/lexicon.json` 之新專有名詞。"
     },
     {
+      "token": "CODE_P06_GUIDES",
+      "mode": "below",
+      "const": "- **後續文檔同步門禁預告（`kdb.sync_docs`）**：`code.P06` 簽核過站後、進入 `code.P07` 結案前將先經過 `kdb.sync_docs` 步階；屆時須更新受影響託管文檔並通過 `@{task}(\"knowledge-db.docs_check\")` 綠燈簽章。"
+    },
+    {
       "token": "CODE_P07_GUIDES",
       "mode": "below",
       "const": "- **彙整 `kdb.sync_docs` 文檔與詞典同步成果**：前置步階 `kdb.sync_docs` 已完成 `@{task}(\"knowledge-db.docs_check\")` 綠燈簽章；請於 `P07_walkthrough.md` 雙層文檔交付表據實彙整本次更新之託管文檔與專案詞典異動。"
@@ -73,7 +78,7 @@
     {
       "token": "CODE_RESEARCH_GUIDES",
       "mode": "below",
-      "const": "- **知識庫既有文檔與領域術語前置取證**：蒐集事實證據前，優先執行 `@{task}(\"knowledge-db.search\") \"<命題關鍵詞>\" --ftype=md` 與 `@{task}(\"knowledge-db.means\") \"<術語>\"`，對齊現有架構規格與專有名詞定義。"
+      "const": "### 知識庫託管文檔與詞典衝擊聯查（`knowledge-db`）\n- 執行 `code.r_verify_api` 與 `code.r_impact` 時，除 AST 呼叫圖外，同步以 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 盤點受影響之託管架構文檔，並以 `@{task}(\"knowledge-db.means\") \"<術語>\"` 核實相關領域術語定義。"
     },
     {
       "token": "HOW_TO_YSCB_MODULES",

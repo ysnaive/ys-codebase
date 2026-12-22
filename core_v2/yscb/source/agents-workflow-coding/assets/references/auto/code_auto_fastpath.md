@@ -8,7 +8,7 @@
 - **三大熔斷防線**：
   1. **零臆測熔斷**：遇規格或邊界歧義立即停手提問，嚴禁腦補。
   2. **偏差／失敗熔斷**：實作遭遇 `Major`/`Critical` 偏差或同一錯誤連續 2 次修復失敗時，立即中斷並觸發 @{skill}("discuss")。
-  3. **P06 人工／UX 驗收絕對停靠**：除母傘批次預授權免測外，抵達 `code.P06` 通過自動化回歸後強制停步等待開發者簽核，嚴禁擅自勾選 `§3` 或直闖 `code.P07`。
+  3. **P06 人工／UX 驗收絕對停靠**：除母傘批次預授權免測外，抵達 `code.P06` 通過自動化回歸後強制停步等待開發者簽核，嚴禁擅自勾選 `§3` 或越過 `code.P06` 推進後續結案步階。
 
 ## 2. 動態合併載體 (`P{XX}-{YY}_auto.md`) 與防腦裂鐵律
 
@@ -34,7 +34,7 @@ code.full /auto 精實檢核表：
    - 遵循 `@{path}("standard://CodeQualityStandards.md")` 完成源碼實作；**凡準備修改 `tests/` 或執行任何測試指令前，強制先讀取 @{skill}("testing-sop")**（載入專案特化測試宿主、回歸指令與排除項目），嚴禁猜測指令或對非測試專案空跑 0 測試即宣告通過，並確實執行**新增單元／邊界測試 + 對應子系統全量回歸 + 專案架構邊界測試**（嚴禁僅跑單一窄濾鏡單測即宣告回歸通過）@{if.begin}(config="agents-workflow-coding:subagents", value="auto")（全新功能或跨模組／跨類別正交實作可依 `@{path}("standard://SubagentStandards.md")` 拆派知情實作子代理）@{if.end}()。
    - **同對話跨子計畫模板免重讀豁免 (`Same-Session Template Cache Reuse`)**：同 Session 連續推進多個母傘 `sub_XX` 且未發生 Context Compaction 時，後續子計畫可沿用已載入之 `PXX-YY_auto.tmpl.md` 與 `P06_test_plan.tmpl.md` 結構，免重複讀檔。
 3. **批次 B（收尾與單次檢核）**：
-   - 即時讀取 `@{path}("template://P06_test_plan.tmpl.md")`，將合併檔 `§4`/`§5` 全部勾選 `[x]`（若有 `Major`/`Critical` 偏差須回寫前置章節並明標 **`已回寫`**），並一次寫出 `P06_test_plan.md`（`§1` 100% 映射 `P01` ID、`§2` 填實測 `Passed`、`§3` 單案留 `- [ ] Pending`；僅母傘批次預授權免測時勾選 `[跳過/免測]` 直通 `code.P07`）。
+   - 即時讀取 `@{path}("template://P06_test_plan.tmpl.md")`，將合併檔 `§4`/`§5` 全部勾選 `[x]`（若有 `Major`/`Critical` 偏差須回寫前置章節並明標 **`已回寫`**），並一次寫出 `P06_test_plan.md`（`§1` 100% 映射 `P01` ID、`§2` 填實測 `Passed`、`§3` 單案留 `- [ ] Pending`；僅母傘批次預授權免測時勾選 `[跳過/免測]` 依序推進後續結案步階）。
    - 執行單次 `@{task}("agents-workflow.plan_check", detail="usage")`（帶入 `--model`）並完成支柱三 Pre-UX 靜態審查（零敷衍修補、零碎片測試、零工單註解）。
 
 ## 4. 抵達 P06 驗收停靠卡（強制 End Turn）
@@ -44,5 +44,5 @@ code.full /auto 精實檢核表：
 - **產出文件**：`plans/{plan_name}/P{XX}-{YY}_auto.md`、`P06_test_plan.md`（§3 待簽核）
 - **推進摘要**：`code.P{XX}~P05` 合併落檔完成；子系統回歸 100% Passed、`@{task}("agents-workflow.plan_check")` 與 Pre-UX 審查通過
 - **手動／UX 驗收項目**：[條列操作步驟與預期；無則填「無」]
-- **待確認事項**：請確認驗收結果為 `[測試通過]` 或 `[跳過/免測]`，確認後將推進至 `code.P07` 結案。
+- **待確認事項**：請確認驗收結果為 `[測試通過]` 或 `[跳過/免測]`，確認後將依 `changelog.md` 推進至後續結案步階（至 `code.P07` 結案）。
 ```
