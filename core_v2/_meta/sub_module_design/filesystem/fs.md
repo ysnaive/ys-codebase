@@ -11,7 +11,7 @@
 
 1. **零符號連結／重解析點穿越與原子寫入（`atomic.py`）**：所有受管檔案寫入均透過同目錄 `.tmp_*` 暫存、`fsync` 與 `os.replace` 原子替換完成；`resolve_contained_subpath`、`resolve_contained_child_dir`、`is_contained_nonsymlink_path` 與 `walk_nonsymlink_dir_tree` 全鏈路拒絕符號連結與 Windows 重解析點（含 Junction）、NTFS `:` 資料流與保留裝置逃逸，並支援僅針對監聽根以下相對子目錄之選配 `ignored_dir_names` 剪枝。
 2. **支援升降級防死鎖之單檔跨進程檔案鎖（`lock.py`）**：`FileLock` 追蹤共享／排他持鎖狀態（`is_shared`），以 `.upg` 升級預約鎖即時攔截雙共享持有者同時升級死鎖並保留 POSIX 既有共享鎖不被中斷摧毀，零耦合上層 `execution` 呼叫樹欄位。
-3. **純標準庫防抖與免回音目錄監聽器（`watcher.py`）**：`PollingDirectoryWatcher` 支援遞迴快照比對、防抖合併、`EchoSuppressionHook` 自寫抑制、`resync_paths` 即時同步，並預設透過 `DEFAULT_WATCHER_IGNORED_DIRS` 剪枝監聽根以下之大型衍生目錄（`.git`、`node_modules`、`.venv`、`.cache`、`build`、`dist`、`target`）。
+3. **純標準庫防抖與免回音目錄監聽器（`watcher.py`）**：`PollingDirectoryWatcher` 支援遞迴快照比對、防抖合併、`EchoSuppressionHook` 自寫抑制、`resync_paths` 即時同步；監看器本身不內建任何預設目錄忽略名單或預處理假設，所有業務／產物目錄剪枝責任一律歸屬呼叫端或 Space 宣告者（透過 `ignored_dir_names` 與 `dir_pruner` 顯式注入）。
 
 ## 2. 公開契約規格 (`core.filesystem.fs.__all__` 完整快照)
 
@@ -26,23 +26,6 @@ from typing import Callable, Final, Optional
 
 from core.foundation import CancellationToken, HostPath, JsonObject, MutableJsonObject
 
-DEFAULT_WATCHER_IGNORED_DIRS: Final[frozenset[str]] = frozenset({
-    ".git",
-    "node_modules",
-    ".venv",
-    ".cache",
-    "build",
-    "dist",
-    "target",
-    ".yscb",
-    ".modules",
-    ".storage.local",
-    ".config.local",
-    ".snapshots",
-    ".mirror",
-    ".pytest_cache",
-    "__pycache__",
-})
 IGNORED_FS_PREFIXES: Final[tuple[str, ...]] = (".tmp_", ".staging_", "__pycache__")
 MAX_JSON_FILE_BYTES: Final[int] = 4 * 1024 * 1024
 
@@ -104,7 +87,7 @@ def try_acquire_contained_lock(root: HostPath, *parts: str, shared: bool=True, t
 def try_resolve_contained_subpath(root: HostPath, *parts: str) -> Optional[HostPath]:
     ...
 
-def walk_nonsymlink_dir_tree(root_dir: str, *, ignored_dir_prefixes: tuple[str, ...]=('.tmp_', '.staging_', '__pycache__'), ignored_dir_names: frozenset[str]=frozenset()) -> Iterator[tuple[str, tuple[os.DirEntry[str], ...]]]:
+def walk_nonsymlink_dir_tree(root_dir: str, *, ignored_dir_prefixes: tuple[str, ...]=('.tmp_', '.staging_', '__pycache__'), ignored_dir_names: frozenset[str]=frozenset(), dir_pruner: Optional[Callable[[str], bool]]=None) -> Iterator[tuple[str, tuple[os.DirEntry[str], ...]]]:
     ...
 
 class FileLock:
@@ -144,7 +127,7 @@ class FileLock:
 
 class PollingDirectoryWatcher:
 
-    def __init__(self, roots: Sequence[HostPath], on_changed: Callable[[frozenset[HostPath]], None], *, debounce_sec: float=0.2, poll_interval_sec: float=0.05, is_suppressed: Optional[EchoSuppressionHook]=None, ignored_dir_names: frozenset[str]=DEFAULT_WATCHER_IGNORED_DIRS) -> None:
+    def __init__(self, roots: Sequence[HostPath], on_changed: Callable[[frozenset[HostPath]], None], *, debounce_sec: float=0.2, poll_interval_sec: float=0.05, is_suppressed: Optional[EchoSuppressionHook]=None, ignored_dir_names: frozenset[str]=frozenset(), dir_pruner: Optional[Callable[[str], bool]]=None) -> None:
         ...
 
     @property

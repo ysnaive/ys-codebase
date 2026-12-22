@@ -70,6 +70,7 @@ class BuiltinMacroContext:
     cli_prefix_cache: Optional[str] = None
     donor_uri_remap: Optional[tuple[str, SemanticUri]] = None
     donor_tasks_index: Optional[tuple[str, Mapping[str, JsonValue]]] = None
+    included_uris: set[str] = field(default_factory=set)
 
 
 def _is_module_installed(mctx: BuiltinMacroContext, mod_id: str) -> bool:
@@ -306,6 +307,7 @@ def eval_macro_include(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> Macr
                 )
             )
             continue
+        mctx.included_uris.add(str(parsed))
         vals[it.call_id] = mctx.ctx.vfs.read_text(parsed).rstrip("\n")
     return MacroEvalResult(values=vals, diagnostics=tuple(diags))
 

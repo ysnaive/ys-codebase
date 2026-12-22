@@ -42,6 +42,7 @@ from .sandbox_provisioner import (
     TemplateProvisionResult,
     cleanup_single_run_sandbox,
     clone_template_for_worker,
+    delete_sandbox_tree,
     find_latest_build_archive,
     provision_module_template,
     prune_sandbox_history,
@@ -363,6 +364,7 @@ def _prepare_execution_units(
     *,
     keep_sandbox: bool,
     network_enabled: bool,
+    eff_jobs: int = 1,
 ) -> tuple[list[_PreparedUnit], list[_PreparedUnit]]:
     meta_uri = f"{tpl.run_root_uri}/_meta"
     temp_root_uri = f"{tpl.run_root_uri}/_tmp"
@@ -372,6 +374,36 @@ def _prepare_execution_units(
     ctx.vfs.mkdir(clean_room_uri, parents=True)
     temp_root_hp = _require_phys(ctx, temp_root_uri)
     clean_room_hp = _require_phys(ctx, clean_room_uri)
+
+    clone_targets: list[tuple[int, str]] = [
+        (idx, f"{tpl.run_root_uri}/w{idx}_{tpl.module_id}")
+        for idx, raw_u in enumerate(raw_units)
+        if bool(raw_u.get("needs_workspace_sandbox", False))
+    ]
+    cloned_hps: dict[int, HostPath] = {}
+    if clone_targets:
+        if eff_jobs > 1 and len(clone_targets) > 1:
+            with ThreadPoolExecutor(max_workers=min(eff_jobs, len(clone_targets))) as pool:
+                fut_map = {
+                    idx: pool.submit(
+                        clone_template_for_worker,
+                        ctx,
+                        tpl.template_uri,
+                        w_uri,
+                        tier1_venv_specs=tpl.tier1_venv_specs,
+                    )
+                    for idx, w_uri in clone_targets
+                }
+                for idx, fut in fut_map.items():
+                    cloned_hps[idx] = fut.result()
+        else:
+            for idx, w_uri in clone_targets:
+                cloned_hps[idx] = clone_template_for_worker(
+                    ctx,
+                    tpl.template_uri,
+                    w_uri,
+                    tier1_venv_specs=tpl.tier1_venv_specs,
+                )
 
     par_units: list[_PreparedUnit] = []
     ser_units: list[_PreparedUnit] = []
@@ -386,12 +418,7 @@ def _prepare_execution_units(
         cwd_uri = temp_root_uri
         if needs_ws:
             worker_sb_uri = f"{tpl.run_root_uri}/w{idx}_{tpl.module_id}"
-            ws_hp = clone_template_for_worker(
-                ctx,
-                tpl.template_uri,
-                worker_sb_uri,
-                tier1_venv_specs=tpl.tier1_venv_specs,
-            )
+            ws_hp = cloned_hps[idx]
             worker_sb_hp_str = str(ws_hp)
             mods_dir_str = str(_require_phys(ctx, f"{worker_sb_uri}/host/.yscb/.modules"))
             cwd_uri = f"{worker_sb_uri}/project"
@@ -491,8 +518,8 @@ def _run_single_module_tests(
             eff_timeout_sec=eff_timeout_sec,
         )
     except BaseException:
-        if not req.keep_sandbox and ctx.vfs.exists(run_root_uri):
-            ctx.vfs.delete(run_root_uri, recursive=True)
+        if not req.keep_sandbox:
+            delete_sandbox_tree(ctx, run_root_uri)
         raise
 
 
@@ -751,6 +778,7 @@ def _execute_module_stages(
         raw_units,
         keep_sandbox=req.keep_sandbox,
         network_enabled=req.network,
+        eff_jobs=eff_jobs,
     )
     outcomes = _run_execution_phases(
         ctx,

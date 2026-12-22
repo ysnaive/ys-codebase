@@ -87,6 +87,7 @@ class CompiledWorkspaceBundle:
     managed_skill_dir_rels: tuple[str, ...]
     diagnostics: tuple[MacroDiagnostic, ...]
     skill_descriptions: Mapping[str, str] = field(default_factory=dict)
+    included_uris: tuple[str, ...] = ()
 
     @property
     def has_errors(self) -> bool:
@@ -923,6 +924,7 @@ def _compile_all_tiers(
             cli_prefix_cache=s1_mctx.cli_prefix_cache,
             donor_uri_remap=donor_uri_remap,
             donor_tasks_index=donor_tasks_index,
+            included_uris=s1_mctx.included_uris,
         )
         s2_inputs = [
             _DocCompileInput(
@@ -1069,6 +1071,7 @@ def _compile_all_tiers(
         managed_skill_dir_rels=tuple(sorted(set(managed_skill_dir_rels))),
         diagnostics=tuple(diags),
         skill_descriptions=skill_descriptions,
+        included_uris=tuple(sorted(s1_mctx.included_uris)),
     )
 
 

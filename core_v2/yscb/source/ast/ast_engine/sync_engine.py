@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import hashlib
 import json
 from pathlib import PurePosixPath
 import time
-from typing import Literal
+from typing import Literal, Optional
 
 from core.surface.sdk import ErrorCode, SpaceDiffBatch, TaskContext, YscbError
 
@@ -74,6 +74,8 @@ def _read_space_dirty_counts(
     ctx: TaskContext,
     registry: GrammarRegistry,
     target_spaces: Sequence[str],
+    *,
+    indexed_watermarks: Optional[Mapping[str, int]] = None,
 ) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
     """Lock-free probe of (space_gen, pending_dirty_ast_files, space_file_count) per space."""
     allowed_exts = registry.indexed_extensions()
@@ -83,8 +85,12 @@ def _read_space_dirty_counts(
     for sp_id in target_spaces:
         try:
             st = ctx.spaces.status(sp_id)
-            space_gens[sp_id] = int(st.generation.value)
+            sp_gen = int(st.generation.value)
+            space_gens[sp_id] = sp_gen
             space_files[sp_id] = int(st.file_count)
+            if indexed_watermarks is not None and sp_gen > 0 and indexed_watermarks.get(sp_id, 0) == sp_gen:
+                dirty_counts[sp_id] = 0
+                continue
             diff = ctx.spaces.diff(sp_id, consumer=_CONSUMER_ID)
             changed: set[str] = set()
             for entry in (*diff.added, *diff.modified, *diff.deleted):
@@ -106,9 +112,9 @@ def collect_status_stats(
     target_spaces: Sequence[str],
 ) -> tuple[int, bool, bool, int, int, int, tuple[SpaceIndexStats, ...]]:
     """Lock-free O(1) snapshot of AST generation, counts, and per-space watermarks."""
-    space_gens, dirty_counts, _sf = _read_space_dirty_counts(ctx, registry, target_spaces)
     db_on_disk = store.db_exists(ctx.vfs)
     if not db_on_disk:
+        space_gens, dirty_counts, _sf = _read_space_dirty_counts(ctx, registry, target_spaces)
         stats = tuple(
             SpaceIndexStats(
                 space_id=sp_id,
@@ -152,6 +158,15 @@ def collect_status_stats(
             s_by_sp[sp_id] = int(sr[0]) if sr is not None else 0
 
     cur_cfg_hash = compute_ast_config_hash(registry, registry.spaces or target_spaces)
+    cfg_matches = stored_cfg_hash is None or stored_cfg_hash == cur_cfg_hash
+    indexed_gens: Optional[dict[str, int]] = (
+        {sp_id: int(watermarks.get(_space_watermark_key(sp_id), "0")) for sp_id in target_spaces}
+        if (ast_gen > 0 and cfg_matches)
+        else None
+    )
+    space_gens, dirty_counts, _sf = _read_space_dirty_counts(
+        ctx, registry, target_spaces, indexed_watermarks=indexed_gens
+    )
     stats_list: list[SpaceIndexStats] = []
     any_stale = bool(target_spaces) and (
         (ast_gen == 0) or (stored_cfg_hash is not None and stored_cfg_hash != cur_cfg_hash)
@@ -396,6 +411,7 @@ def sync_index(
                 registry,
                 preloaded_partial_peers=partial_peers,
                 preloaded_pair_decls=pair_decls,
+                cancel_token=ctx.cancel_token,
             )
             rewritten_edge_files = store.write_edges_diff(
                 tx, dirty_edges, {}, force_files=frozenset(dirty_records.keys())
@@ -425,7 +441,7 @@ def sync_index(
                 )
                 all_records[fp] = graph_to_link_record(graph, sp_keys[0], is_code, part_mod)
 
-            outcome = run_full_4pass_link(all_records, registry)
+            outcome = run_full_4pass_link(all_records, registry, cancel_token=ctx.cancel_token)
             store.write_folded_and_bindings(tx, outcome.folded_groups, outcome.import_bindings)
             rewritten_edge_files = store.write_edges_diff(
                 tx,

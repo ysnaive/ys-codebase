@@ -6,9 +6,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
 import importlib
+import importlib.util
 import inspect
 from pathlib import PurePosixPath
 import threading
+from types import ModuleType
 from typing import Optional
 
 from core.surface.sdk import ErrorCode, YscbError
@@ -26,6 +28,15 @@ class _ThreadParserStore(threading.local):
 
 _THREAD_PARSERS = _ThreadParserStore()
 _GLOBAL_QUERY_CACHE: dict[tuple[str, str], object] = {}
+_TS_CACHE: list[ModuleType] = []
+
+
+def _get_ts() -> ModuleType:
+    if not _TS_CACHE:
+        import tree_sitter as ts
+
+        _TS_CACHE.append(ts)
+    return _TS_CACHE[0]
 
 
 def _hash_query_source(query_src: str) -> str:
@@ -102,6 +113,7 @@ class GrammarRegistry:
         self._by_ext: dict[str, list[RegisteredLanguage]] = {}
         self._ts_lang_cache: dict[str, object] = {}
         self._ts_query_cache: dict[tuple[str, str], object] = {}
+        self._thread_parsers = _ThreadParserStore()
 
         for lang_id in sorted(spec.languages.keys()):
             lang_spec = spec.languages[lang_id]
@@ -241,8 +253,7 @@ class GrammarRegistry:
 
     def get_compiled_query(self, grammar_ref: str, query_src: str) -> object:
         """Compile and atomically cache a tree_sitter.Query keyed by (grammar_ref, query_text_hash)."""
-        import tree_sitter as ts
-
+        ts = _get_ts()
         ref = grammar_ref.strip()
         key = (ref, _hash_query_source(query_src))
         cached = self._ts_query_cache.get(key)
@@ -260,24 +271,28 @@ class GrammarRegistry:
 
     def get_parser(self, grammar_ref: str) -> object:
         """Return a thread-local reusable tree_sitter.Parser bound to grammar_ref."""
-        import tree_sitter as ts
-
+        ts = _get_ts()
         ref = grammar_ref.strip()
-        p_key = f"reg:{id(self)}:{ref}"
-        cached = _THREAD_PARSERS.parsers.get(p_key)
+        cached = self._thread_parsers.parsers.get(ref)
         if isinstance(cached, ts.Parser):
             return cached
         ts_lang = self.load_ts_language(ref)
         if not isinstance(ts_lang, ts.Language):
             raise YscbError(ErrorCode.BUSINESS_FAILURE, "Expected a tree_sitter.Language instance.")
         parser = ts.Parser(ts_lang)
-        _THREAD_PARSERS.parsers[p_key] = parser
+        self._thread_parsers.parsers[ref] = parser
         return parser
 
     def probe_grammars(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        """Probe all registered languages, returning (available_lang_ids, missing_lang_ids)."""
+        """Probe all registered languages via find_spec without eager native .so/.dll loading."""
         available: list[str] = []
         missing: list[str] = []
+        try:
+            has_ts_runtime = importlib.util.find_spec("tree_sitter") is not None
+        except (ImportError, ValueError):
+            has_ts_runtime = False
+        pkg_spec_cache: dict[str, bool] = {}
+
         for lang_id in sorted(self._by_id.keys()):
             reg = self._by_id[lang_id]
             refs: list[str] = []
@@ -292,11 +307,31 @@ class GrammarRegistry:
             if not refs:
                 available.append(lang_id)
                 continue
+            if not has_ts_runtime:
+                missing.append(lang_id)
+                continue
             ok = True
             for ref in refs:
-                try:
-                    self.load_ts_language(ref)
-                except YscbError:
+                clean_ref = ref.strip()
+                if clean_ref in self._ts_lang_cache:
+                    continue
+                if ":" in clean_ref:
+                    pkg_name, fn_name = clean_ref.split(":", 1)
+                else:
+                    pkg_name, fn_name = clean_ref, "language"
+                pkg_name = pkg_name.strip()
+                fn_name = fn_name.strip()
+                if not pkg_name or not fn_name:
+                    ok = False
+                    break
+                found = pkg_spec_cache.get(pkg_name)
+                if found is None:
+                    try:
+                        found = importlib.util.find_spec(pkg_name) is not None
+                    except (ImportError, ValueError):
+                        found = False
+                    pkg_spec_cache[pkg_name] = found
+                if not found:
                     ok = False
                     break
             if ok:
@@ -308,8 +343,7 @@ class GrammarRegistry:
 
 def parse_tree_bytes(ts_language: object, source_bytes: bytes, *, parser: Optional[object] = None) -> object:
     """Parse UTF-8 source bytes with a loaded tree_sitter.Language (reusing thread-local Parser) and return CST Tree."""
-    import tree_sitter as ts
-
+    ts = _get_ts()
     if isinstance(parser, ts.Parser):
         return parser.parse(source_bytes)
     if not isinstance(ts_language, ts.Language):
@@ -331,8 +365,7 @@ def run_query_matches(
     grammar_ref: str = "",
 ) -> tuple[object, list[tuple[int, dict[str, list[object]]]]]:
     """Execute a cached Tree-sitter query via QueryCursor, returning (Query, matches)."""
-    import tree_sitter as ts
-
+    ts = _get_ts()
     if not isinstance(root_node, ts.Node):
         raise YscbError(ErrorCode.BUSINESS_FAILURE, "Expected a tree_sitter.Node instance.")
     if isinstance(compiled_query, ts.Query):

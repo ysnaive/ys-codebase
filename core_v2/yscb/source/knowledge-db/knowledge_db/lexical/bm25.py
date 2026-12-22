@@ -104,6 +104,16 @@ def score_bm25_candidates(
     w_members = FIELD_WEIGHTS["members"]
     w_doc = FIELD_WEIGHTS["doc"]
 
+    k1_plus_1 = BM25_K1 + 1.0
+    k1_one_minus_b = BM25_K1 * (1.0 - BM25_B)
+    k1_b = BM25_K1 * BM25_B
+    k1_b_name = k1_b / max(1.0, stats.avgdl_name)
+    k1_b_sig = k1_b / max(1.0, stats.avgdl_sig)
+    k1_b_members = k1_b / max(1.0, stats.avgdl_members)
+    k1_b_doc = k1_b / max(1.0, stats.avgdl_doc)
+    min_cov_active = len(base_tokens) >= SUBWORD_COVERAGE_MIN_TOKENS
+    base_len_f = float(len(base_tokens)) if base_tokens else 1.0
+
     scored: list[Bm25ScoredHit] = []
     for cand in candidates:
         total_score = 0.0
@@ -111,17 +121,25 @@ def score_bm25_candidates(
         matched_base = 0
         matched_expanded = False
 
+        base_name = k1_one_minus_b + k1_b_name * cand.len_name + 1e-9
+        base_sig = k1_one_minus_b + k1_b_sig * cand.len_sig + 1e-9
+        base_members = k1_one_minus_b + k1_b_members * cand.len_members + 1e-9
+        base_doc = k1_one_minus_b + k1_b_doc * cand.len_doc + 1e-9
+
         for term, freqs in cand.term_field_freqs.items():
             q_weight = query_term_weights.get(term, 0.0)
             if q_weight <= 0.0:
                 continue
             f_name, f_sig, f_members, f_doc = freqs
-            field_sum = (
-                _bm25_field_component(f_name, cand.len_name, stats.avgdl_name, w_name)
-                + _bm25_field_component(f_sig, cand.len_sig, stats.avgdl_sig, w_sig)
-                + _bm25_field_component(f_members, cand.len_members, stats.avgdl_members, w_members)
-                + _bm25_field_component(f_doc, cand.len_doc, stats.avgdl_doc, w_doc)
-            )
+            field_sum = 0.0
+            if f_name > 0:
+                field_sum += w_name * ((f_name * k1_plus_1) / (f_name + base_name))
+            if f_sig > 0:
+                field_sum += w_sig * ((f_sig * k1_plus_1) / (f_sig + base_sig))
+            if f_members > 0:
+                field_sum += w_members * ((f_members * k1_plus_1) / (f_members + base_members))
+            if f_doc > 0:
+                field_sum += w_doc * ((f_doc * k1_plus_1) / (f_doc + base_doc))
             if field_sum <= 0.0:
                 continue
             total_score += q_weight * idf_cache.get(term, 0.0) * field_sum
@@ -135,27 +153,22 @@ def score_bm25_candidates(
             continue
 
         matched_set = frozenset(matched)
-        sym_lower = cand.name.lower()
-        last_seg = extract_last_segment(cand.name)
-        fqn_last = extract_last_segment(cand.fqn)
-        sym_no_punct = _PUNCT_STRIP_RE.sub("", sym_lower)
-        last_no_punct = _PUNCT_STRIP_RE.sub("", last_seg)
-        is_exact = bool(
-            clean_raw
-            and (
-                sym_lower == clean_raw
-                or last_seg == clean_raw
-                or fqn_last == clean_raw
-                or (clean_no_punct and (sym_no_punct == clean_no_punct or last_no_punct == clean_no_punct))
-            )
-        )
+        is_exact = False
+        if clean_raw:
+            sym_lower = cand.name.lower()
+            last_seg = extract_last_segment(cand.name)
+            fqn_last = extract_last_segment(cand.fqn)
+            if sym_lower == clean_raw or last_seg == clean_raw or fqn_last == clean_raw:
+                is_exact = True
+            elif clean_no_punct:
+                if _PUNCT_STRIP_RE.sub("", sym_lower) == clean_no_punct or _PUNCT_STRIP_RE.sub("", last_seg) == clean_no_punct:
+                    is_exact = True
         if is_exact:
             total_score *= EXACT_MATCH_BOOST
 
         expanded_only = matched_base == 0 and matched_expanded
-        if len(base_tokens) >= SUBWORD_COVERAGE_MIN_TOKENS and not is_exact and not matched_expanded:
-            coverage = matched_base / len(base_tokens)
-            if coverage < SUBWORD_COVERAGE_THRESHOLD:
+        if min_cov_active and not is_exact and not matched_expanded:
+            if (matched_base / base_len_f) < SUBWORD_COVERAGE_THRESHOLD:
                 continue
 
         scored.append(

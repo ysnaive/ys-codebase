@@ -297,6 +297,30 @@ class TestStoreVectorsAndTolerance(WorkspaceTestFixture):
                     run_vectors=False,
                 )
                 test_case.assertEqual(sync_calls, [], "ast_tracked should match SpaceIndexStats.space_id without ast.sync")
+                test_case.assertEqual(query_calls, [], "aligned watermarks should hit O(1) fast-path with 0 ast.query_nodes")
+
+                # When ast_generation advances past acked_ast_gen, incremental path calls ast.query_nodes(sync=False)
+                repo.apply_stage1_delta(
+                    deltas=(),
+                    deleted_files=(),
+                    active_model=tight_cfg.embedding_model,
+                    watermarks={
+                        schema_mod.WM_ACKED_AST_GEN: "4",
+                        schema_mod.WM_CONFIG_HASH: cfg_hash,
+                        schema_mod.WM_EMBEDDING_MODEL: tight_cfg.embedding_model,
+                        schema_mod.space_gen_watermark_key("project/src"): "1",
+                    },
+                )
+                sync_mod.sync_workspace(
+                    fake_ctx,
+                    repo,
+                    tight_cfg,
+                    slow_emb,
+                    raw_space_weights={"project/src": 1.0},
+                    doc_types=("readme",),
+                    run_vectors=False,
+                )
+                test_case.assertEqual(sync_calls, [], "incremental ast gen bump should not trigger redundant ast.sync")
                 test_case.assertEqual(query_calls, ["ast.query_nodes"])
 
                 # Regression: _extract_signature handles ValueDetail (type_expr, no .signature attribute)

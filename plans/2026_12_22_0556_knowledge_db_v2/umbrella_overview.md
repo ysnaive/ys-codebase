@@ -31,7 +31,11 @@
 | **sub_03** | `sub_03_kdb_governance_entry_and_aw_assets` | Full Track | `Completed` | `governance/`（BOM/CRLF、雙表分流、GFM Slug、`D1`~`D4` + `AST_TRAVERSE_EDGES_REF` 繼承鏈）、`module_entry.py`（13 CLI `@task`、`bg_sync` 兩段事件、`macro_spaces_table`、`gate_sync_docs`）、`contributes/agents-workflow.json` + 正交 `assets/skills/knowledge-db/` |
 | **sub_04** | `sub_04_kdb_tests_and_scenarios_e2e` | Full Track | `Completed` | 1:1 子系統測試集、`S01`~`S06` E2E、無 `agents-workflow` 孤立載入驗證、`dev check --strict`、`knowledge-db@build` 本機安裝、Pre-UX 盲審與 Windows 原生統一驗收守門 |
 | **sub_05** | `sub_05_ecosystem_wiring_and_living_spec_promotion` | Full Track | `Completed` | 尾部外部遷移：`core`/`ast`/`agents-workflow` 零耦合詞典與空間貢獻、`P06->kdb.sync_docs->P07` 對齊、v1-vs-v2 盲審 P0+P1+P2 全 8 項修補、母倉 dogfooding 與 `kdb.md` 活規格轉正 |
-| **sub_06** | `sub_06_full_stack_ab_regression_benchmark` | Research | `Pending` | 總遷移前全棧雙模（1.x vs 2.0 完整棧：`core`+`ast`+`aw`+`aw-coding`+`kdb`）A/B 防退化終測，檢驗端到端品質、檢索召回、詞典／文檔治理與 Token 效率基線 |
+| **sub_06** | `sub_06_full_stack_ab_regression_benchmark` | Revision | `Paused` | 總遷移前全棧雙模（1.x vs 2.0 完整棧：`core`+`ast`+`aw`+`aw-coding`+`kdb`）A/B 防退化終測：REV-01 全棧沙盒佈建完成，因 `ast` 2.0 大倉連結器瓶頸暫停交接（`handoff.md`） |
+| **sub_07** | `sub_07_v1_v2_performance_pitfall_audit` | Research | `Completed` | v1 歷史效能坑點考古與 v2 全棧（`core`/`ast`/`kdb`/`aw`/`dev`）3,000+ 檔大倉效能與演算法複雜度深度審計（`R01` 檢出 14 P0 / 18 P1 / 20 P2，裁定出口 ① 三波實作） |
+| **sub_08** | `sub_08_wave_a_core_and_ast_perf` | Full Track | `Completed` | Wave A 基礎乘數與連結器效能攻堅：`core`（`CORE-P0-1..5` + `P1-1..2` + `P2`）與 `ast`（`AST-P0-1..3` + `P1-1..8` + 關鍵 `P2` + 1,500 檔 C# 基準 `264.1ms`） |
+| **sub_09** | `sub_09_wave_b_kdb_perf` | Full Track | `Completed` | Wave B `knowledge-db` 大倉檢索／同步／治理效能攻堅：`KDB-P0-1..6` + `P1-1..5` + `P2-1..5`（穩態熱搜尋 `482ms`、38k 向量矩陣快取 + `mark_generation_bumped`、Stage 1 `executemany`、Stage 2 讓位續跑、批次 `docs check`） |
+| **sub_10** | `sub_10_wave_c_aw_dev_perf_and_benchmarks` | Full Track | `Completed` | Wave C 工具鏈體驗與收尾：`AW-P1-1..2`（`aw release` 短路 `written=0`）、`AW-P2-2`、`DEV-P1-1`、`DEV-P2-4`、全棧 5 模組熱部署、Pre-UX 盲審與統一 Windows 全棧 6 模組回歸驗收通過 |
 
 ---
 
@@ -43,3 +47,7 @@
 - [x] **里程碑 4 (`sub_04`)**：`knowledge-db` 全模組測試集（含 `S01`~`S06` E2E 與無 `aw` 孤立測試）完成、`dev check --strict` 0 fails/0 warns、Pre-UX 盲審通過並完成 Windows 原生驗收
 - [x] **里程碑 5 (`sub_05`)**：`core`/`ast`/`agents-workflow` 零耦合空間與詞典貢獻、v1-vs-v2 平行盲審 P0+P1+P2 修補、母倉 `core_v2/yscb/config/` dogfooding、`aw release` 與 `kdb.md` 活規格轉正完成並通過 5 模組 Windows 原生 162/162 回歸
 - [ ] **里程碑 6 (`sub_06`)**：完成 1.x vs 2.0 完整棧雙模 A/B 總遷移前防退化終測並產出定論報告
+- [x] **里程碑 7 (`sub_07`)**：完成 v1 歷史效能坑點盤點與 v2 全棧大倉效能審計報告（`R01`），收斂必修清單並裁定出口 ① 三波實作
+- [x] **里程碑 8 (`sub_08`)**：完成 Wave A（`core` + `ast` 全部 P0/P1 效能修復與大倉合成效能回歸測試）
+- [x] **里程碑 9 (`sub_09`)**：完成 Wave B（`knowledge-db` 全部 P0/P1/P2 效能修復與 Stage 2 讓位續跑／檢索快取回歸測試）
+- [x] **里程碑 10 (`sub_10`)**：完成 Wave C（`agents-workflow` + `dev` P1/P2 優化、全棧 `@build` 熱部署與統一 `P06` 驗收守門）

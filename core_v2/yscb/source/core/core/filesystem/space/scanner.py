@@ -255,12 +255,12 @@ def _is_path_under_space_closure(
     target_hp: HostPath,
 ) -> bool:
     """純記憶體檢查 target_hp 是否位於空間正向閉包任一已解析入口之內或為其祖先（零 I/O）-> 回傳 bool。"""
+    t_key = target_hp.comparison_key.rstrip("/\\")
+    t_sep = f"{t_key}{os.sep}"
     for member_sid in view.collect_positive_closure(sid):
         for _ent_uri, ent_hp in view.resolved_entry_pairs(member_sid):
-            if (
-                spc_compute_rel_str(target_hp.path, ent_hp.path) is not None
-                or spc_compute_rel_str(ent_hp.path, target_hp.path) is not None
-            ):
+            e_key = ent_hp.comparison_key.rstrip("/\\")
+            if t_key == e_key or t_key.startswith(f"{e_key}{os.sep}") or e_key.startswith(t_sep):
                 return True
     return False
 
@@ -410,15 +410,18 @@ class SpaceScanner:
             if rel in prev_files and prev_files[rel].content_hash != cur_f.content_hash
         )
 
-        merkle_items = [
-            SpcMerkleItem(rel_path=f.rel_path, size_bytes=f.size_bytes, content_hash=f.content_hash)
-            for f in next_files.values()
-        ]
-        cur_merkle = spc_compute_merkle_root(merkle_items)
-
         has_delta = bool(added_rels or modified_rels or deleted_rels)
         cfg_changed = prev_snap.exists and prev_snap.config_hash != cur_cfg_hash
         need_new_gen = (not prev_snap.exists) or has_delta or cfg_changed
+
+        if (not need_new_gen) and (not stat_refreshed_rels):
+            cur_merkle = prev_snap.merkle_root
+        else:
+            merkle_items = [
+                SpcMerkleItem(rel_path=f.rel_path, size_bytes=f.size_bytes, content_hash=f.content_hash)
+                for f in next_files.values()
+            ]
+            cur_merkle = spc_compute_merkle_root(merkle_items)
 
         if not need_new_gen:
             noop_stale = False
@@ -671,6 +674,7 @@ class SpaceScanner:
                         size_bytes=st_ent.size_bytes,
                         mtime_ns=st_ent.mtime_ns,
                         policy=eff_policy,
+                        trusted_parent_verified=True,
                     )
                 except OSError:
                     continue
@@ -737,15 +741,15 @@ class SpaceScanner:
         view = spc_capture_registry_view(self._registry)
         patch_start_ns = time.time_ns()
         with self._db.read_snapshot() as snap:
-            snap_rows = snap.query_all("SELECT target_key FROM space_snapshots ORDER BY target_key ASC")
-        tracked_set = {_col_str(r, 0) for r in snap_rows}
+            snap_rows = snap.query_all("SELECT target_key, config_hash FROM space_snapshots ORDER BY target_key ASC")
+        tracked_cfg_by_key = {_col_str(r, 0): _col_str(r, 1) for r in snap_rows}
 
         candidate_ids: list[SpaceId] = [
             s.space_id
             for s in view.list_spaces()
             if s.watch
             and s.space_id.name not in ("gitignore", "readonly")
-            and str(s.space_id) in tracked_set
+            and str(s.space_id) in tracked_cfg_by_key
         ]
 
         batches: list[SpaceDiffBatch] = []
@@ -756,12 +760,29 @@ class SpaceScanner:
             target_key = str(sid)
             cur_cfg_hash = view.config_hash(sid)
 
+            if tracked_cfg_by_key.get(target_key) == cur_cfg_hash:
+                has_closure_hit = False
+                for d_hp in dirty_paths:
+                    if _is_path_under_space_closure(view, sid, d_hp):
+                        has_closure_hit = True
+                        break
+                    if d_hp.path.name.lower() == ".gitignore" and _is_path_under_space_closure(
+                        view, sid, HostPath(d_hp.path.parent)
+                    ):
+                        has_closure_hit = True
+                        break
+                if not has_closure_hit:
+                    continue
+
             with self._db.read_snapshot() as snap:
                 prev_snap = _read_snapshot_meta(snap, target_key)
-                prev_files = _read_stored_files(snap, target_key)
+                if not prev_snap.exists:
+                    continue
+                if prev_snap.config_hash != cur_cfg_hash:
+                    prev_files: dict[str, _SpcStoredFile] = {}
+                else:
+                    prev_files = _read_stored_files(snap, target_key)
 
-            if not prev_snap.exists:
-                continue
             if prev_snap.config_hash != cur_cfg_hash:
                 full_batch = self._scan_locked(sid, force=False, cancel_token=cancel_token, view=view)
                 if full_batch.has_changes:

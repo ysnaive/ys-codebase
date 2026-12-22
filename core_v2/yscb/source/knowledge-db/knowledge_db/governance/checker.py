@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
 import json
 from pathlib import PurePosixPath
@@ -37,13 +38,21 @@ _TYPE_KINDS: Final[frozenset[str]] = frozenset(
     {"class", "struct", "interface", "enum", "type_alias", "trait", "protocol"}
 )
 _MD_EXTS: Final[frozenset[str]] = frozenset({".md", ".markdown"})
+_AST_FILE_BATCH_SIZE: Final[int] = 256
+_AST_TRAVERSE_BATCH_SIZE: Final[int] = 64
+_AST_TRAVERSE_LIMIT: Final[int] = 1000
 
 
-def _vfs_exists_safe(vfs: ScopedVfs, uri: str) -> bool:
+def _vfs_exists_safe(vfs: ScopedVfs, uri: str, cache: Optional[dict[str, bool]] = None) -> bool:
+    if cache is not None and uri in cache:
+        return cache[uri]
     try:
-        return vfs.exists(uri)
+        res = vfs.exists(uri)
     except (YscbError, ValueError):
-        return False
+        res = False
+    if cache is not None:
+        cache[uri] = res
+    return res
 
 
 def _parse_json_str_list(raw: str) -> tuple[str, ...]:
@@ -128,20 +137,125 @@ def _read_heading_slugs_cached(
     return slugs
 
 
+def _batch_query_file_symbols(
+    ctx: TaskContext,
+    rel_paths: Sequence[str],
+    cache: dict[str, tuple[SymbolNode, ...]],
+) -> None:
+    """Batch-fetch AST symbols for missing rel_paths in 256-file RPC chunks."""
+    pending = tuple(dict.fromkeys(fp for fp in rel_paths if fp and fp not in cache))
+    for start in range(0, len(pending), _AST_FILE_BATCH_SIZE):
+        batch = pending[start : start + _AST_FILE_BATCH_SIZE]
+        res = ctx.call(
+            AST_QUERY_NODES_REF,
+            QueryNodesInput(files=batch, include_markup=False, sync=False, limit=0),
+        )
+        grouped: dict[str, list[SymbolNode]] = {fp: [] for fp in batch}
+        if res.ok and res.value is not None:
+            for node in res.value.nodes:
+                norm_fp = _strip_leading_dot_slash(node.file_path)
+                if norm_fp in grouped:
+                    grouped[norm_fp].append(node)
+                elif node.file_path in grouped:
+                    grouped[node.file_path].append(node)
+        for fp in batch:
+            cache[fp] = tuple(grouped[fp])
+
+
 def _query_file_symbols_cached(
     ctx: TaskContext,
     rel_path: str,
     cache: dict[str, tuple[SymbolNode, ...]],
 ) -> tuple[SymbolNode, ...]:
-    if rel_path in cache:
-        return cache[rel_path]
-    res = ctx.call(
-        AST_QUERY_NODES_REF,
-        QueryNodesInput(files=(rel_path,), include_markup=False, limit=0),
+    if rel_path not in cache:
+        _batch_query_file_symbols(ctx, (rel_path,), cache)
+    return cache.get(rel_path, ())
+
+
+def _traverse_single_type_ancestors(
+    ctx: TaskContext,
+    type_node: SymbolNode,
+    ancestor_cache: dict[str, tuple[SymbolNode, ...]],
+) -> tuple[SymbolNode, ...]:
+    trav_res = ctx.call(
+        AST_TRAVERSE_EDGES_REF,
+        TraverseEdgesInput(
+            seeds=(type_node.id,),
+            direction=TraverseDirection.OUT,
+            edge_kinds=(EdgeKind.INHERITS, EdgeKind.IMPLEMENTS, EdgeKind.MERGES_WITH),
+            depth=8,
+            expand_overrides=False,
+            sync=False,
+        ),
     )
-    nodes = res.value.nodes if (res.ok and res.value is not None) else ()
-    cache[rel_path] = nodes
-    return nodes
+    seen: dict[str, SymbolNode] = {type_node.id: type_node}
+    if trav_res.ok and trav_res.value is not None:
+        for layer in trav_res.value.layers:
+            for node in layer.nodes:
+                seen[node.id] = node
+    chain = tuple(seen.values())
+    ancestor_cache[type_node.id] = chain
+    return chain
+
+
+def _batch_traverse_ancestors(
+    ctx: TaskContext,
+    type_nodes: Sequence[SymbolNode],
+    ancestor_cache: dict[str, tuple[SymbolNode, ...]],
+) -> None:
+    """Batch-fetch inheritance/implementation/merge ancestors for unique type nodes."""
+    pending_map: dict[str, SymbolNode] = {}
+    for tn in type_nodes:
+        if tn.id not in ancestor_cache and tn.id not in pending_map:
+            pending_map[tn.id] = tn
+    pending_ids = tuple(pending_map.keys())
+    for start in range(0, len(pending_ids), _AST_TRAVERSE_BATCH_SIZE):
+        batch_ids = pending_ids[start : start + _AST_TRAVERSE_BATCH_SIZE]
+        trav_res = ctx.call(
+            AST_TRAVERSE_EDGES_REF,
+            TraverseEdgesInput(
+                seeds=batch_ids,
+                direction=TraverseDirection.OUT,
+                edge_kinds=(EdgeKind.INHERITS, EdgeKind.IMPLEMENTS, EdgeKind.MERGES_WITH),
+                depth=8,
+                expand_overrides=False,
+                sync=False,
+                limit=_AST_TRAVERSE_LIMIT,
+            ),
+        )
+        if not (trav_res.ok and trav_res.value is not None):
+            for sid in batch_ids:
+                ancestor_cache[sid] = (pending_map[sid],)
+            continue
+        val = trav_res.value
+        if val.truncated or (len(batch_ids) > 1 and val.layers and not val.edges):
+            for sid in batch_ids:
+                _traverse_single_type_ancestors(ctx, pending_map[sid], ancestor_cache)
+            continue
+        nodes_by_id: dict[str, SymbolNode] = {sid: pending_map[sid] for sid in batch_ids}
+        for s_node in val.seed_nodes:
+            nodes_by_id[s_node.id] = s_node
+        for layer in val.layers:
+            for node in layer.nodes:
+                nodes_by_id[node.id] = node
+        if len(batch_ids) == 1 and not val.edges:
+            ancestor_cache[batch_ids[0]] = tuple(nodes_by_id.values())
+            continue
+        adj: dict[str, list[str]] = {}
+        for edge in val.edges:
+            adj.setdefault(edge.source_id, []).extend(edge.resolved_target_ids)
+        for sid in batch_ids:
+            seen: dict[str, SymbolNode] = {sid: nodes_by_id[sid]}
+            q: deque[tuple[str, int]] = deque([(sid, 0)])
+            while q:
+                cur_id, depth = q.popleft()
+                if depth >= 8:
+                    continue
+                for nxt_id in adj.get(cur_id, ()):
+                    if nxt_id not in seen and nxt_id in nodes_by_id:
+                        seen[nxt_id] = nodes_by_id[nxt_id]
+                        q.append((nxt_id, depth + 1))
+            ancestor_cache[sid] = tuple(seen.values())
 
 
 def _symbol_exists_in_file(nodes: Sequence[SymbolNode], sym_anchor: str) -> bool:
@@ -179,10 +293,36 @@ def _normalize_source_path_entry(raw_sp: str) -> tuple[str, str, str]:
     return (f"project://{rel}" if rel else "", rel, sym_anchor)
 
 
+def _list_dir_files_cached(
+    vfs: ScopedVfs,
+    uri: str,
+    prefix: str,
+    dir_files_cache: dict[str, tuple[str, ...]],
+) -> tuple[str, ...]:
+    if uri in dir_files_cache:
+        return dir_files_cache[uri]
+    found: list[str] = []
+    for child_uri in vfs.iter_entries(uri, recursive=True):
+        try:
+            c_st = vfs.stat(child_uri)
+        except Exception:
+            continue
+        if c_st.is_dir:
+            continue
+        child_rel = child_uri.rel_path.lstrip("/")
+        if child_rel.startswith(prefix):
+            found.append(child_rel)
+    res = tuple(found)
+    dir_files_cache[uri] = res
+    return res
+
+
 def _collect_scoped_own_types(
     ctx: TaskContext,
     source_paths: Sequence[str],
     file_sym_cache: dict[str, tuple[SymbolNode, ...]],
+    vfs_exists_cache: dict[str, bool],
+    dir_files_cache: dict[str, tuple[str, ...]],
 ) -> dict[str, SymbolNode]:
     """Collect explicit single-file types and unambiguous directory-unique types for D4 scoping."""
     own_types: dict[str, SymbolNode] = {}
@@ -192,7 +332,7 @@ def _collect_scoped_own_types(
         uri, rel_path, _anchor = _normalize_source_path_entry(raw_sp)
         if not uri or not rel_path:
             continue
-        if not _vfs_exists_safe(ctx.vfs, uri):
+        if not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
             continue
         try:
             st = ctx.vfs.stat(uri)
@@ -205,16 +345,7 @@ def _collect_scoped_own_types(
                     own_types[n.name] = n
         else:
             prefix = rel_path.rstrip("/")
-            for child_uri in ctx.vfs.iter_entries(uri, recursive=True):
-                try:
-                    c_st = ctx.vfs.stat(child_uri)
-                except Exception:
-                    continue
-                if c_st.is_dir:
-                    continue
-                child_rel = child_uri.rel_path.lstrip("/")
-                if not child_rel.startswith(prefix):
-                    continue
+            for child_rel in _list_dir_files_cached(ctx.vfs, uri, prefix, dir_files_cache):
                 nodes = _query_file_symbols_cached(ctx, child_rel, file_sym_cache)
                 for n in nodes:
                     if n.kind.lower() in _TYPE_KINDS:
@@ -237,24 +368,7 @@ def _type_has_member_with_inheritance(
     if type_node.id in ancestor_cache:
         chain_types = ancestor_cache[type_node.id]
     else:
-        trav_res = ctx.call(
-            AST_TRAVERSE_EDGES_REF,
-            TraverseEdgesInput(
-                seeds=(type_node.id,),
-                direction=TraverseDirection.OUT,
-                edge_kinds=(EdgeKind.INHERITS, EdgeKind.IMPLEMENTS, EdgeKind.MERGES_WITH),
-                depth=8,
-                expand_overrides=False,
-                sync=False,
-            ),
-        )
-        seen: dict[str, SymbolNode] = {type_node.id: type_node}
-        if trav_res.ok and trav_res.value is not None:
-            for layer in trav_res.value.layers:
-                for node in layer.nodes:
-                    seen[node.id] = node
-        chain_types = tuple(seen.values())
-        ancestor_cache[type_node.id] = chain_types
+        chain_types = _traverse_single_type_ancestors(ctx, type_node, ancestor_cache)
 
     for t_node in chain_types:
         file_nodes = _query_file_symbols_cached(ctx, t_node.file_path, file_sym_cache)
@@ -277,6 +391,7 @@ def _validate_single_doc(
     slug_cache: dict[str, frozenset[str]],
     file_sym_cache: dict[str, tuple[SymbolNode, ...]],
     ancestor_cache: dict[str, tuple[SymbolNode, ...]],
+    vfs_exists_cache: dict[str, bool],
 ) -> list[DocValidationIssue]:
     issues: list[DocValidationIssue] = []
 
@@ -314,7 +429,7 @@ def _validate_single_doc(
             )
             continue
         uri, rel_path, sym_anchor = _normalize_source_path_entry(sp)
-        if not uri or not _vfs_exists_safe(ctx.vfs, uri):
+        if not uri or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
             issues.append(
                 DocValidationIssue(
                     file_path=doc.file_path,
@@ -350,6 +465,9 @@ def _validate_doc_links_and_members(
     slug_cache: dict[str, frozenset[str]],
     file_sym_cache: dict[str, tuple[SymbolNode, ...]],
     ancestor_cache: dict[str, tuple[SymbolNode, ...]],
+    vfs_exists_cache: dict[str, bool],
+    dir_files_cache: dict[str, tuple[str, ...]],
+    precomputed_own_types: Optional[dict[str, SymbolNode]] = None,
 ) -> list[DocValidationIssue]:
     issues: list[DocValidationIssue] = []
     if doc.status in ("deprecated", "archived"):
@@ -385,7 +503,7 @@ def _validate_doc_links_and_members(
             return
 
         uri = _to_vfs_uri(resolved)
-        if not _vfs_exists_safe(ctx.vfs, uri):
+        if not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
             issues.append(
                 DocValidationIssue(
                     file_path=doc.file_path,
@@ -431,8 +549,15 @@ def _validate_doc_links_and_members(
     for rel_doc in _parse_json_str_list(doc.related_docs_json):
         _check_link_target(rel_doc, 1, "")
 
-    source_paths = _parse_json_str_list(doc.source_paths_json)
-    own_types = _collect_scoped_own_types(ctx, source_paths, file_sym_cache) if source_paths else {}
+    if precomputed_own_types is not None:
+        own_types = precomputed_own_types
+    else:
+        source_paths = _parse_json_str_list(doc.source_paths_json)
+        own_types = (
+            _collect_scoped_own_types(ctx, source_paths, file_sym_cache, vfs_exists_cache, dir_files_cache)
+            if source_paths
+            else {}
+        )
     d4_sev = DocIssueSeverity.ERROR if strict else DocIssueSeverity.WARN
 
     for ref in _parse_doc_refs(doc.doc_refs_json):
@@ -466,6 +591,110 @@ def _validate_doc_links_and_members(
     return issues
 
 
+def _prewarm_docs_ast_caches(
+    ctx: TaskContext,
+    managed_rows: Sequence[ManagedDocRow],
+    *,
+    file_sym_cache: dict[str, tuple[SymbolNode, ...]],
+    ancestor_cache: dict[str, tuple[SymbolNode, ...]],
+    vfs_exists_cache: dict[str, bool],
+    dir_files_cache: dict[str, tuple[str, ...]],
+) -> dict[str, dict[str, SymbolNode]]:
+    """Pre-collect all referenced files & types and fetch AST symbols/ancestors in batched RPCs."""
+    needed_files: list[str] = []
+    seen_files: set[str] = set()
+
+    def _add_file(rel: str) -> None:
+        if rel and rel not in seen_files:
+            seen_files.add(rel)
+            needed_files.append(rel)
+
+    def _collect_link_file(doc_path: str, raw_target: str, snippet: str) -> None:
+        if _is_host_absolute(raw_target, snippet):
+            return
+        path_part, has_hash, anchor = raw_target.partition("#")
+        if not (has_hash and anchor):
+            return
+        resolved = _normalize_rel_path(doc_path, path_part)
+        if resolved is None or "://" in resolved:
+            return
+        ext = PurePosixPath(resolved).suffix.lower()
+        if ext in _MD_EXTS or _LINE_ANCHOR_RE.match(anchor):
+            return
+        if _vfs_exists_safe(ctx.vfs, _to_vfs_uri(resolved), vfs_exists_cache):
+            _add_file(resolved)
+
+    for doc in managed_rows:
+        if doc.status in ("deprecated", "archived"):
+            continue
+        for raw_sp in _parse_json_str_list(doc.source_paths_json):
+            path_part, _, _ = raw_sp.partition("#")
+            norm_sp = path_part.strip().replace("\\", "/")
+            if not norm_sp or _is_host_absolute(norm_sp, ""):
+                continue
+            uri, rel_path, _anchor = _normalize_source_path_entry(raw_sp)
+            if not uri or not rel_path or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
+                continue
+            try:
+                st = ctx.vfs.stat(uri)
+            except Exception:
+                continue
+            if not st.is_dir:
+                _add_file(rel_path)
+            else:
+                prefix = rel_path.rstrip("/")
+                for child_rel in _list_dir_files_cached(ctx.vfs, uri, prefix, dir_files_cache):
+                    _add_file(child_rel)
+        for rel_doc in _parse_json_str_list(doc.related_docs_json):
+            _collect_link_file(doc.file_path, rel_doc, "")
+        for ref in _parse_doc_refs(doc.doc_refs_json):
+            target_expr = str(ref.get("target_expr", "") or "").strip()
+            snippet = str(ref.get("snippet", "") or "").strip()
+            if target_expr and (snippet.startswith("[") or snippet.startswith("![")):
+                _collect_link_file(doc.file_path, target_expr, snippet)
+
+    if needed_files:
+        _batch_query_file_symbols(ctx, needed_files, file_sym_cache)
+
+    doc_own_types: dict[str, dict[str, SymbolNode]] = {}
+    needed_types: list[SymbolNode] = []
+    seen_type_ids: set[str] = set()
+    for doc in managed_rows:
+        if doc.status in ("deprecated", "archived"):
+            continue
+        source_paths = _parse_json_str_list(doc.source_paths_json)
+        own_types = (
+            _collect_scoped_own_types(ctx, source_paths, file_sym_cache, vfs_exists_cache, dir_files_cache)
+            if source_paths
+            else {}
+        )
+        doc_own_types[doc.file_path] = own_types
+        if not own_types:
+            continue
+        for ref in _parse_doc_refs(doc.doc_refs_json):
+            target_expr = str(ref.get("target_expr", "") or "").strip()
+            snippet = str(ref.get("snippet", "") or "").strip()
+            if not (snippet.startswith("`") and "." in target_expr):
+                continue
+            prefix = target_expr.split(".", 1)[0]
+            t_node = own_types.get(prefix)
+            if t_node is not None and t_node.id not in seen_type_ids:
+                seen_type_ids.add(t_node.id)
+                needed_types.append(t_node)
+
+    if needed_types:
+        _batch_traverse_ancestors(ctx, needed_types, ancestor_cache)
+        ancestor_files = [
+            _strip_leading_dot_slash(t_node.file_path)
+            for chain in ancestor_cache.values()
+            for t_node in chain
+            if t_node.file_path and _strip_leading_dot_slash(t_node.file_path) not in file_sym_cache
+        ]
+        if ancestor_files:
+            _batch_query_file_symbols(ctx, ancestor_files, file_sym_cache)
+    return doc_own_types
+
+
 def run_docs_check(
     ctx: TaskContext,
     repo: KdbRepository,
@@ -476,12 +705,23 @@ def run_docs_check(
 ) -> DocsCheckOutput:
     """Run deterministic D1-D4 checks over managed_docs and stamp last_docs_check_gen if full & clean."""
     managed_rows, unmanaged_count = repo.load_managed_doc_rows(path_prefix=path_prefix)
-    summary = repo.read_summary("")
-    ast_gen = int(summary.watermarks.get(WM_ACKED_AST_GEN, "0") or 0)
+    wms = repo.read_watermarks()
+    ast_gen = int(wms.get(WM_ACKED_AST_GEN, "0") or 0)
 
     slug_cache: dict[str, frozenset[str]] = {}
     file_sym_cache: dict[str, tuple[SymbolNode, ...]] = {}
     ancestor_cache: dict[str, tuple[SymbolNode, ...]] = {}
+    vfs_exists_cache: dict[str, bool] = {}
+    dir_files_cache: dict[str, tuple[str, ...]] = {}
+
+    doc_own_types = _prewarm_docs_ast_caches(
+        ctx,
+        managed_rows,
+        file_sym_cache=file_sym_cache,
+        ancestor_cache=ancestor_cache,
+        vfs_exists_cache=vfs_exists_cache,
+        dir_files_cache=dir_files_cache,
+    )
 
     all_issues: list[DocValidationIssue] = []
     for doc in managed_rows:
@@ -493,6 +733,7 @@ def run_docs_check(
                 slug_cache=slug_cache,
                 file_sym_cache=file_sym_cache,
                 ancestor_cache=ancestor_cache,
+                vfs_exists_cache=vfs_exists_cache,
             )
         )
         all_issues.extend(
@@ -503,6 +744,9 @@ def run_docs_check(
                 slug_cache=slug_cache,
                 file_sym_cache=file_sym_cache,
                 ancestor_cache=ancestor_cache,
+                vfs_exists_cache=vfs_exists_cache,
+                dir_files_cache=dir_files_cache,
+                precomputed_own_types=doc_own_types.get(doc.file_path),
             )
         )
 

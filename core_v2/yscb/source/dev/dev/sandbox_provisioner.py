@@ -22,6 +22,13 @@ import zipfile
 from core.surface.sdk import Empty, ErrorCode, HostPath, TaskContext, TaskRef, YscbError
 from core.surface.sdk.advanced import JsonValue
 
+from .testing.sandbox import (
+    fast_copy_host_tree,
+    fast_extract_zip_bytes,
+    fast_materialize_shadow_venv,
+    safe_rmtree_sandbox,
+)
+
 SANDBOX_BASE_URI: Final[str] = "cache://dev/sandboxes"
 _COPY_SKIP_SEGMENTS: Final[frozenset[str]] = frozenset({"__pycache__", ".git", ".pytest_cache"})
 _COPY_SKIP_SUFFIXES: Final[tuple[str, ...]] = (".pyc", ".pyo")
@@ -80,6 +87,21 @@ def _should_skip_copy_rel(rel_posix: str) -> bool:
     return rel_posix.endswith(_COPY_SKIP_SUFFIXES)
 
 
+def _is_ephemeral_sandbox_uri(uri: str) -> bool:
+    return uri == SANDBOX_BASE_URI or uri.startswith(f"{SANDBOX_BASE_URI}/")
+
+
+def delete_sandbox_tree(ctx: TaskContext, target_uri: str) -> None:
+    """安全刪除暫存測試沙盒目錄（含影子 venv 符號連結僅解除連結本身，絕不觸碰宿主目標）。"""
+    if _is_ephemeral_sandbox_uri(target_uri):
+        target_hp = ctx.vfs.try_get_physical_path(target_uri)
+        if target_hp is not None:
+            safe_rmtree_sandbox(target_hp.path)
+            return
+    if ctx.vfs.exists(target_uri):
+        ctx.vfs.delete(target_uri, recursive=True)
+
+
 def copy_vfs_tree(
     ctx: TaskContext,
     src_dir_uri: str,
@@ -88,7 +110,22 @@ def copy_vfs_tree(
     skip_top_dirs: frozenset[str] = frozenset(),
     skip_rel_prefixes: tuple[str, ...] = (),
 ) -> int:
-    """透過純 `ScopedVfs` 遞迴複製目錄樹（略過 `__pycache__`/`.pyc`/`.git` 與選填過濾條件），回傳複製檔數。"""
+    """透過高速宿主沙盒複寫或純 `ScopedVfs` 遞迴複製目錄樹（略過 `__pycache__`/`.pyc`/`.git`），回傳複製檔數。"""
+    if _is_ephemeral_sandbox_uri(dst_dir_uri):
+        src_hp = ctx.vfs.try_get_physical_path(src_dir_uri)
+        dst_hp = ctx.vfs.try_get_physical_path(dst_dir_uri)
+        if src_hp is not None and dst_hp is not None:
+            try:
+                return fast_copy_host_tree(
+                    src_hp.path,
+                    dst_hp.path,
+                    skip_top_dirs=skip_top_dirs,
+                    skip_rel_prefixes=skip_rel_prefixes,
+                    skip_segments=_COPY_SKIP_SEGMENTS,
+                    skip_suffixes=_COPY_SKIP_SUFFIXES,
+                )
+            except OSError:
+                pass
     src_bound = ctx.vfs.bind_uri(src_dir_uri)
     src_prefix = f"{src_bound.rel_path}/" if src_bound.rel_path else ""
     ctx.vfs.mkdir(dst_dir_uri, parents=True)
@@ -148,7 +185,19 @@ def extract_zip_bytes_to_vfs(
     *,
     config_dst_uri: Optional[str] = None,
 ) -> int:
-    """安全解包記憶體 Zip 位元組至 `ScopedVfs` 目標目錄（含 Zip Slip 守門與選配 `configurable/*.tmpl` 部署剝除），回傳檔案數。"""
+    """安全解包記憶體 Zip 位元組至目標目錄（含 Zip Slip 守門與選配 `configurable/*.tmpl` 部署剝除），回傳檔案數。"""
+    if _is_ephemeral_sandbox_uri(dst_dir_uri):
+        dst_hp = ctx.vfs.try_get_physical_path(dst_dir_uri)
+        cfg_hp = ctx.vfs.try_get_physical_path(config_dst_uri) if config_dst_uri is not None else None
+        if dst_hp is not None and (config_dst_uri is None or cfg_hp is not None):
+            try:
+                return fast_extract_zip_bytes(
+                    zip_bytes,
+                    dst_hp.path,
+                    config_dst_dir=cfg_hp.path if cfg_hp is not None else None,
+                )
+            except ValueError as exc:
+                raise YscbError(ErrorCode.SECURITY_GATED, str(exc)) from exc
     ctx.vfs.mkdir(dst_dir_uri, parents=True)
     created_dirs: set[str] = {dst_dir_uri}
     created_cfg_dirs: set[str] = set()
@@ -455,7 +504,7 @@ def materialize_shadow_venvs(
     yscb_dir_uri: str,
     specs: Sequence[Tier1VenvMirrorSpec],
 ) -> None:
-    """於沙盒 `.venv/` 建立無符號連結輕量影子 venv（`_NoSymlinkEnvBuilder` + `.pth` 映射全部宿主 `site-packages`）。"""
+    """於沙盒 `.venv/` 建立輕量影子 venv（優先免子行程零拷貝投影，降級回 `_NoSymlinkEnvBuilder` + `.pth`）。"""
     if not specs:
         return
     venv_root_uri = f"{yscb_dir_uri}/.venv"
@@ -466,6 +515,19 @@ def materialize_shadow_venvs(
     site_rel = "Lib/site-packages" if _IS_WIN else f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
     for spec in specs:
         dst_env_uri = f"{venv_root_uri}/{spec.env_dirname}"
+        dst_env_path = venv_root_hp.path / spec.env_dirname
+        try:
+            fast_ok = fast_materialize_shadow_venv(
+                dst_env_path,
+                metadata=spec.metadata,
+                host_site_packages_dirs=tuple(sp.path for sp in spec.host_site_packages_dirs),
+                host_python_path=spec.host_python_phys.path,
+            )
+        except OSError:
+            fast_ok = False
+        if fast_ok:
+            continue
+        safe_rmtree_sandbox(dst_env_path)
         dst_env_arg = f"{venv_root_hp}/{spec.env_dirname}"
         proc = ctx.run_process(
             (sys.executable, "-c", _SHADOW_VENV_CREATE_SCRIPT, dst_env_arg),
@@ -634,16 +696,14 @@ def cleanup_single_run_sandbox(
     run_root_uri = f"{SANDBOX_BASE_URI}/{run_id}"
     if not keep_all:
         for passed_u in passed_worker_uris:
-            if ctx.vfs.exists(passed_u):
-                ctx.vfs.delete(passed_u, recursive=True)
+            delete_sandbox_tree(ctx, passed_u)
         if ctx.vfs.exists(run_root_uri):
             for entry in list(ctx.vfs.iter_entries(run_root_uri, recursive=False)):
                 if entry.name.startswith(("_template_", "_meta")):
-                    ctx.vfs.delete(entry, recursive=True)
+                    delete_sandbox_tree(ctx, str(entry))
 
     if not failed_worker_uris and not keep_all:
-        if ctx.vfs.exists(run_root_uri):
-            ctx.vfs.delete(run_root_uri, recursive=True)
+        delete_sandbox_tree(ctx, run_root_uri)
         return ()
 
     kept_list = list(failed_worker_uris)
@@ -668,7 +728,7 @@ def prune_sandbox_history(
         return
     if flush_all_history:
         for entry in list(ctx.vfs.iter_entries(SANDBOX_BASE_URI, recursive=False)):
-            ctx.vfs.delete(entry, recursive=True)
+            delete_sandbox_tree(ctx, str(entry))
         return
     limit = max(1, max_kept_sandboxes)
     run_dirs: list[tuple[str, str]] = []
@@ -678,4 +738,4 @@ def prune_sandbox_history(
             run_dirs.append((entry.name, str(entry)))
     run_dirs.sort(key=lambda item: item[0], reverse=True)
     for _name, old_uri in run_dirs[limit:]:
-        ctx.vfs.delete(old_uri, recursive=True)
+        delete_sandbox_tree(ctx, old_uri)

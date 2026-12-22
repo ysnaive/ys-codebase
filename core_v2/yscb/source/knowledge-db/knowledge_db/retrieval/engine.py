@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Literal, Optional
 
 from core.surface.sdk import TaskContext
 
 from ...sdk import RetrievalMode, SearchInput, SearchOutput
 from ..config import KnowledgeDBConfig
-from ..embedding.service import EmbeddingService, cosine_similarity_batch
-from ..formatter.renderer import SearchResultFormatter
+from ..embedding.service import EmbeddingService, build_normalized_matrix, rank_normalized_matrix
+from ..formatter.renderer import SearchResultFormatter, select_ranked_groups
 from ..lexical.bm25 import score_bm25_candidates
 from ..lexicon.engine import LexiconIndex
-from ..store.models import StoredSymbolRow
 from ..store.repository import KdbRepository
 from ..store.schema import WM_ACKED_AST_GEN
 from ..sync.coordinator import (
@@ -25,6 +25,93 @@ from ..sync.coordinator import (
 from ..sync.spaces import resolve_effective_spaces
 from .rrf import aggregate_file_groups, fuse_rrf_rankings
 from .selector import infer_query_selector
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedVectorMatrix:
+    """In-memory L2-normalized float32 vector matrix keyed by (committed_gen, model_name)."""
+
+    committed_gen: int
+    model_name: str
+    dim: int
+    symbol_ids: tuple[str, ...]
+    file_paths: tuple[str, ...]
+    languages: tuple[str, ...]
+    kinds: tuple[str, ...]
+    file_exts: tuple[str, ...]
+    file_spaces_map: Mapping[str, frozenset[str]]
+    matrix_f32: object
+
+
+def _build_vector_filter_mask(
+    cache: _CachedVectorMatrix,
+    *,
+    spaces: Sequence[str],
+    langs: Sequence[str],
+    kinds: Sequence[str],
+    ftypes: Sequence[str],
+) -> tuple[bool, Optional[list[bool]]]:
+    """Build boolean row mask for cached matrix; returns (any_match, mask_or_None_if_all_match)."""
+    n = len(cache.symbol_ids)
+    if n == 0:
+        return (False, None)
+    space_set = frozenset(spaces) if spaces else frozenset()
+    lang_set = frozenset(x.lower() for x in langs) if langs else frozenset()
+    kind_set = frozenset(x.lower() for x in kinds) if kinds else frozenset()
+    simple_exts: set[str] = set()
+    dotted_exts: list[str] = []
+    for raw_ext in ftypes:
+        norm = raw_ext.lower().lstrip(".")
+        if not norm:
+            continue
+        if "." in norm:
+            dotted_exts.append(f".{norm}")
+        else:
+            simple_exts.add(norm)
+    has_ext_filter = bool(simple_exts or dotted_exts)
+
+    file_allowed: dict[str, bool] = {}
+    if space_set or has_ext_filter:
+        fs_map = cache.file_spaces_map
+        for fp, fext in zip(cache.file_paths, cache.file_exts):
+            if fp in file_allowed:
+                continue
+            ok = True
+            if space_set:
+                f_sps = fs_map.get(fp)
+                if not f_sps or f_sps.isdisjoint(space_set):
+                    ok = False
+            if ok and has_ext_filter:
+                ext_ok = fext in simple_exts
+                if not ext_ok and dotted_exts:
+                    fp_low = fp.lower()
+                    ext_ok = any(fp_low.endswith(d) for d in dotted_exts)
+                if not ext_ok:
+                    ok = False
+            file_allowed[fp] = ok
+
+    if not file_allowed and not lang_set and not kind_set:
+        return (True, None)
+
+    mask: list[bool] = [True] * n
+    any_true = False
+    all_true = True
+    for idx in range(n):
+        ok = True
+        if file_allowed and not file_allowed[cache.file_paths[idx]]:
+            ok = False
+        elif lang_set and cache.languages[idx] not in lang_set:
+            ok = False
+        elif kind_set and cache.kinds[idx] not in kind_set:
+            ok = False
+        mask[idx] = ok
+        if ok:
+            any_true = True
+        else:
+            all_true = False
+    if not any_true:
+        return (False, None)
+    return (True, None if all_true else mask)
 
 
 def _parse_ftypes(raw_ftype: Optional[str]) -> tuple[str, ...]:
@@ -54,10 +141,78 @@ def _resolve_fetch_limit(limit_spec: str) -> int:
 class HybridRetrievalEngine:
     """End-to-end retrieval pipeline orchestrator for knowledge-db.search."""
 
-    __slots__ = ("_formatter",)
+    __slots__ = ("_formatter", "_vector_cache")
 
     def __init__(self) -> None:
         self._formatter = SearchResultFormatter()
+        self._vector_cache: Optional[_CachedVectorMatrix] = None
+
+    def _get_or_load_vector_matrix(
+        self,
+        repo: KdbRepository,
+        model_name: str,
+    ) -> Optional[_CachedVectorMatrix]:
+        gen_val = int(repo.db.committed_gen().value)
+        cached = self._vector_cache
+        if cached is not None and cached.committed_gen == gen_val and cached.model_name == model_name:
+            return cached
+        corpus_rows, fs_map = repo.load_vector_matrix_corpus(model_name)
+        if not corpus_rows:
+            empty_cache = _CachedVectorMatrix(
+                committed_gen=gen_val,
+                model_name=model_name,
+                dim=0,
+                symbol_ids=(),
+                file_paths=(),
+                languages=(),
+                kinds=(),
+                file_exts=(),
+                file_spaces_map=fs_map,
+                matrix_f32=(),
+            )
+            self._vector_cache = empty_cache
+            return empty_cache
+
+        target_dim = 0
+        for row in corpus_rows:
+            if row.dim > 0 and len(row.vector_blob) == row.dim * 4:
+                target_dim = row.dim
+                break
+        if target_dim <= 0:
+            return None
+
+        sym_ids: list[str] = []
+        fpaths: list[str] = []
+        langs: list[str] = []
+        kinds: list[str] = []
+        fexts: list[str] = []
+        blobs: list[bytes] = []
+        expected_bytes = target_dim * 4
+        for row in corpus_rows:
+            if row.dim != target_dim or len(row.vector_blob) != expected_bytes:
+                continue
+            sym_ids.append(row.symbol_id)
+            fpaths.append(row.file_path)
+            langs.append(row.language)
+            kinds.append(row.kind)
+            fexts.append(row.file_ext)
+            blobs.append(row.vector_blob)
+
+        mat = build_normalized_matrix(blobs, target_dim)
+        built = _CachedVectorMatrix(
+            committed_gen=gen_val,
+            model_name=model_name,
+            dim=target_dim,
+            symbol_ids=tuple(sym_ids),
+            file_paths=tuple(fpaths),
+            languages=tuple(langs),
+            kinds=tuple(kinds),
+            file_exts=tuple(fexts),
+            file_spaces_map=fs_map,
+            matrix_f32=mat,
+        )
+        self._vector_cache = built
+        return built
 
     def search(
         self,
@@ -81,8 +236,8 @@ class HybridRetrievalEngine:
         space_ids = tuple(sp.space_id for sp in effective_spaces)
 
         if not raw_query or not effective_spaces:
-            summary = repo.read_summary(embedding_svc.model_name)
-            acked = int(summary.watermarks.get(WM_ACKED_AST_GEN, "0") or 0)
+            wms = repo.read_watermarks()
+            acked = int(wms.get(WM_ACKED_AST_GEN, "0") or 0)
             mode: RetrievalMode = "lexical_bm25_only" if (req.lexical_only or not cfg.enable_vector_search) else "lexical_bm25_degraded"
             empty_space_guard = (
                 "[GUARD] 當前工作區尚未宣告任何有效之 knowledge-db 檢索空間（space_weights 為空）；"
@@ -114,6 +269,7 @@ class HybridRetrievalEngine:
                 run_vectors=want_vectors and embedding_svc.has_local_model(),
                 is_cold_probe=True,
                 allow_foreground_yield=False,
+                scan_spaces=True,
             )
 
         tol = evaluate_stage2_tolerance(repo, cfg, embedding_svc, lexical_only=req.lexical_only)
@@ -125,7 +281,7 @@ class HybridRetrievalEngine:
         expanded = lexicon.expand_query(sel.effective_query)
         ftypes = _parse_ftypes(req.ftype)
 
-        cands, term_dfs, stats, sym_map, file_spaces_map = repo.query_bm25_inputs(
+        cands, term_dfs, stats = repo.query_bm25_inputs(
             terms=tuple(expanded.term_weights.keys()),
             spaces=space_ids,
             langs=req.lang,
@@ -143,31 +299,41 @@ class HybridRetrievalEngine:
 
         limit_num = _resolve_fetch_limit(req.limit)
         sym_pool_cap = max(limit_num * 32, min(max(stats.total_docs, 1), 1000), 60)
+        bm25_top = bm25_hits[:sym_pool_cap]
 
         vec_hits: tuple[tuple[str, float], ...] = ()
-        all_sym_map: dict[str, StoredSymbolRow] = dict(sym_map)
-        all_file_spaces: dict[str, tuple[str, ...]] = dict(file_spaces_map)
-
         if use_vectors:
             q_vec = embedding_svc.embed_query(sel.effective_query)
             if q_vec:
-                vec_blobs, vec_sym_map, vec_fs_map = repo.load_filtered_vectors(
-                    active_model=embedding_svc.model_name,
-                    spaces=space_ids,
-                    langs=req.lang,
-                    kinds=sel.inferred_kinds,
-                    ftypes=ftypes,
-                )
-                vec_hits = cosine_similarity_batch(q_vec, vec_blobs)[:sym_pool_cap]
-                all_sym_map.update(vec_sym_map)
-                all_file_spaces.update(vec_fs_map)
+                vec_cache = self._get_or_load_vector_matrix(repo, embedding_svc.model_name)
+                if vec_cache is not None and vec_cache.symbol_ids:
+                    any_match, row_mask = _build_vector_filter_mask(
+                        vec_cache,
+                        spaces=space_ids,
+                        langs=req.lang,
+                        kinds=sel.inferred_kinds,
+                        ftypes=ftypes,
+                    )
+                    if any_match:
+                        vec_hits = rank_normalized_matrix(
+                            q_vec,
+                            vec_cache.symbol_ids,
+                            vec_cache.matrix_f32,
+                            top_k=sym_pool_cap,
+                            mask=row_mask,
+                        )
             else:
                 use_vectors = False
                 if not guard_notice and not degraded_notice:
                     degraded_notice = DEGRADED_BUSY_NOTICE
 
+        winner_ids = tuple(
+            dict.fromkeys([*(h.symbol_id for h in bm25_top), *(sid for sid, _ in vec_hits)])
+        )
+        all_sym_map, all_file_spaces = repo.load_symbols_by_ids(winner_ids)
+
         fused = fuse_rrf_rankings(
-            bm25_hits[:sym_pool_cap],
+            bm25_top,
             vec_hits,
             symbols_by_id=all_sym_map,
             file_spaces_map=all_file_spaces,
@@ -176,20 +342,22 @@ class HybridRetrievalEngine:
             sym_pool_cap=sym_pool_cap,
         )
         ranked_groups = aggregate_file_groups(fused)
+        selected_groups = select_ranked_groups(ranked_groups, limit_spec=req.limit)
 
         file_uri_map: dict[str, str] = {}
-        for grp in ranked_groups:
-            if grp.spaces:
-                try:
-                    file_uri_map[grp.file_path] = str(ctx.spaces.resolve_uri(grp.spaces[0], grp.file_path))
-                except Exception:
+        if tier != "simple" or req.file_uri:
+            for grp in selected_groups:
+                if grp.spaces:
+                    try:
+                        file_uri_map[grp.file_path] = str(ctx.spaces.resolve_uri(grp.spaces[0], grp.file_path))
+                    except Exception:
+                        file_uri_map[grp.file_path] = f"project://{grp.file_path}"
+                else:
                     file_uri_map[grp.file_path] = f"project://{grp.file_path}"
-            else:
-                file_uri_map[grp.file_path] = f"project://{grp.file_path}"
 
         fmt_res = self._formatter.format_groups(
             ctx.vfs,
-            ranked_groups,
+            selected_groups,
             tier=tier,
             limit_spec=req.limit,
             max_snippet_lines=req.max_snippet_lines,
@@ -197,8 +365,8 @@ class HybridRetrievalEngine:
             file_uri_map=file_uri_map,
         )
 
-        post_summary = repo.read_summary(embedding_svc.model_name)
-        acked = int(post_summary.watermarks.get(WM_ACKED_AST_GEN, "0") or 0)
+        post_wms = repo.read_watermarks()
+        acked = int(post_wms.get(WM_ACKED_AST_GEN, "0") or 0)
         if not want_vectors:
             r_mode: RetrievalMode = "lexical_bm25_only"
         elif use_vectors:

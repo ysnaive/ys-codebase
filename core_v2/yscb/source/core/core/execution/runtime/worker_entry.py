@@ -492,7 +492,12 @@ class WorkerSubprocessHandler(InboundCallHandler):
                 strict=strict,
                 lineage=imm_lin,
             )
-            cb_out = ch.call(DataclassCodec.encode_envelope(env), cancel_token=peer_cancel, cancel_grace_ms=500)
+            cb_out = ch.call(
+                DataclassCodec.encode_envelope(env),
+                cancel_token=peer_cancel,
+                cancel_grace_ms=500,
+                trusted_payload=True,
+            )
             _unwrap_emit_imm_callback(cb_out, parent_tid)
 
         def _on_invoke_task(
@@ -515,7 +520,7 @@ class WorkerSubprocessHandler(InboundCallHandler):
                 enc_env = DataclassCodec.encode_envelope(env)
             except YscbError as exc:
                 return TaskOutcome(ok=False, error=exc.detail.with_fallback_task(str(child_tid)))
-            cb_out = ch.call(enc_env, cancel_token=peer_cancel, cancel_grace_ms=500)
+            cb_out = ch.call(enc_env, cancel_token=peer_cancel, cancel_grace_ms=500, trusted_payload=True)
             return _unwrap_invoke_task_callback(cb_out, child_tid)
 
         return StepContextCallbacks(

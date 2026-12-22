@@ -11,9 +11,10 @@ import importlib.metadata
 import json
 from pathlib import PurePosixPath
 import re
-from typing import Final, Mapping, Optional
+import sys
+from typing import Final, Mapping, Optional, Sequence
 
-from core.surface.sdk import ErrorCode, TaskContext, TaskRef, YscbError
+from core.surface.sdk import ErrorCode, SemanticUri, TaskContext, TaskRef, YscbError
 from core.surface.sdk.advanced import ModuleId, SemVer4, VersionConstraint
 
 from .ast_rules import (
@@ -121,9 +122,15 @@ _BUILTIN_SCAN_EXCLUDES: Final[tuple[str, ...]] = (
     "*.pyc",
     "*.pyo",
     ".git",
+    ".changes",
     ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".venv",
+    "node_modules",
     "*.egg-info",
 )
+_PKG_DISTS_CACHE: dict[tuple[str, tuple[str, ...]], Mapping[str, tuple[str, ...]]] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,6 +263,23 @@ normalize_pip_key = _normalize_pip_key
 is_valid_pip_spec = _is_valid_pip_spec
 
 
+def _get_cached_packages_distributions() -> Mapping[str, tuple[str, ...]]:
+    """依 (sys.executable, sys.path) 快照快取 importlib.metadata.packages_distributions()。"""
+    cache_key = (sys.executable, tuple(sys.path))
+    cached = _PKG_DISTS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        raw_map = importlib.metadata.packages_distributions()
+    except (OSError, ValueError):
+        raw_map = {}
+    frozen: dict[str, tuple[str, ...]] = {str(k): tuple(v) for k, v in raw_map.items()}
+    if len(_PKG_DISTS_CACHE) >= 8:
+        _PKG_DISTS_CACHE.clear()
+    _PKG_DISTS_CACHE[cache_key] = frozen
+    return frozen
+
+
 def _resolve_declared_pip_pkgs(canon_pip_keys: set[str]) -> frozenset[str]:
     """將 manifest.pip_dependencies 正規化鍵展開為允許匯入之頂層 Python 套件名集合。"""
     if not canon_pip_keys:
@@ -268,10 +292,7 @@ def _resolve_declared_pip_pkgs(canon_pip_keys: set[str]) -> frozenset[str]:
             continue
         base_dists.add(base_dist)
         allowed.add(base_dist.replace("-", "_"))
-    try:
-        pkg_to_dists = importlib.metadata.packages_distributions()
-    except (OSError, ValueError):
-        pkg_to_dists = {}
+    pkg_to_dists = _get_cached_packages_distributions()
     for imp_pkg, dist_names in pkg_to_dists.items():
         for dist_name in dist_names:
             norm_dn = _normalize_pep503_token(dist_name)
@@ -279,6 +300,40 @@ def _resolve_declared_pip_pkgs(canon_pip_keys: set[str]) -> frozenset[str]:
                 allowed.add(imp_pkg)
                 allowed.add(imp_pkg.lower())
     return frozenset(allowed)
+
+
+def _walk_source_files_pruned(
+    ctx: TaskContext,
+    src_root: str,
+    mod_id: str,
+    ignore_patterns: Sequence[str],
+) -> list[tuple[str, SemanticUri]]:
+    """自頂向下掃描模組源碼樹並於遞迴前剪枝忽略目錄（如 __pycache__/.git/.changes/node_modules）。"""
+    prefix = f"{mod_id}/"
+    collected: list[tuple[str, SemanticUri]] = []
+    stack: list[SemanticUri | str] = [src_root]
+    while stack:
+        cur_dir = stack.pop()
+        for entry_uri in ctx.vfs.iter_entries(cur_dir, recursive=False):
+            rel_full = entry_uri.rel_path
+            if not rel_full.startswith(prefix):
+                continue
+            rel_posix = rel_full[len(prefix) :]
+            if not rel_posix:
+                continue
+            st = ctx.vfs.stat(entry_uri)
+            if not st.exists:
+                continue
+            if st.is_dir:
+                if is_excluded_rel_path(rel_posix, ignore_patterns) or is_excluded_rel_path(f"{rel_posix}/", ignore_patterns):
+                    continue
+                stack.append(entry_uri)
+                continue
+            if is_excluded_rel_path(rel_posix, ignore_patterns):
+                continue
+            collected.append((rel_posix, entry_uri))
+    collected.sort(key=lambda item: item[0])
+    return collected
 
 
 def _validate_dep_id(raw_key: object, label: str, findings: list[CheckFinding]) -> Optional[str]:
@@ -948,18 +1003,8 @@ def check_single_module(
     files_scanned = 0
     contributes_targets: set[str] = set()
     schema_cache: dict[str, Optional[Mapping[str, object]]] = {}
-    prefix = f"{mod_id}/"
-    all_entries = sorted(ctx.vfs.iter_entries(src_root, recursive=True), key=lambda u: u.rel_path)
-    for entry_uri in all_entries:
-        st = ctx.vfs.stat(entry_uri)
-        if not st.exists or st.is_dir:
-            continue
-        rel_full = entry_uri.rel_path
-        if not rel_full.startswith(prefix):
-            continue
-        rel_posix = rel_full[len(prefix) :]
-        if not rel_posix or is_excluded_rel_path(rel_posix, ignore_patterns):
-            continue
+    pruned_entries = _walk_source_files_pruned(ctx, src_root, mod_id, ignore_patterns)
+    for rel_posix, entry_uri in pruned_entries:
         parts = PurePosixPath(rel_posix).parts
         if parts and parts[-1].endswith(_LEFTOVER_TEMP_SUFFIXES):
             _emit_finding(

@@ -117,6 +117,8 @@ class _ActiveWorkerHandle(InboundCallHandler):
         self._env_lease_release: Optional[Callable[[], None]] = env_lease_release
         self._channel: Optional[MultiplexedChannel] = None
         self.boot_fingerprint: str = ""
+        self.boot_meta_key: str = ""
+        self.boot_epoch: int = 0
         self.bound_modules: frozenset[ModuleId] = frozenset()
         self.warmed_modules: set[ModuleId] = set()
         self._lifo_claimed_mods: set[ModuleId] = set()
@@ -412,6 +414,7 @@ def _unload_module_on_handle(handle: _ActiveWorkerHandle, mod_id: ModuleId, *, t
     out = handle.channel.call(
         DataclassCodec.encode_envelope(WorkerCommandEnvelope(action=WorkerCommandKind.UNLOAD_MODULES, modules=(mod_id,))),
         timeout_ms=max(200, int(timeout_sec * 1000)),
+        trusted_payload=True,
     )
     if out.transport_lost:
         if out.was_accepted:
@@ -509,6 +512,63 @@ def _fingerprint_module_sdk_files(mod_dir: HostPath) -> str:
     return h.hexdigest()
 
 
+def _collect_upstream_sdk_entries(
+    descs: Sequence[ModuleDescriptor],
+    sdk_catalog: Sequence[ModuleSdkCatalogEntry],
+) -> list[ModuleSdkCatalogEntry]:
+    """入ds與SDK目錄->BFS展開所有上游直接與遞移依賴條目->回排序list"""
+    if not sdk_catalog:
+        return []
+    cat_by_id = {entry.module_id: entry for entry in sdk_catalog}
+    visited: set[ModuleId] = set()
+    queue: deque[ModuleId] = deque()
+    for d in descs:
+        for dep in d.direct_dependencies:
+            if dep not in visited:
+                visited.add(dep)
+                queue.append(dep)
+    out: list[ModuleSdkCatalogEntry] = []
+    while queue:
+        cur_id = queue.popleft()
+        entry = cat_by_id.get(cur_id)
+        if entry is None:
+            continue
+        out.append(entry)
+        for sub_dep in entry.direct_dependencies:
+            if sub_dep not in visited:
+                visited.add(sub_dep)
+                queue.append(sub_dep)
+    return out
+
+
+def _compute_group_meta_fingerprint(
+    descs: Sequence[ModuleDescriptor],
+    sdk_catalog: Sequence[ModuleSdkCatalogEntry] = (),
+) -> str:
+    """入ds與SDK目錄->純記憶體彙算群組與上游SDK元資料指紋(零磁碟I/O)->回str"""
+    items = sorted(
+        [
+            str(d.module_id), d.module_dir.comparison_key, d.entry_file, d.venv_group or "",
+            d.venv_python.comparison_key if d.venv_python is not None else "",
+            d.eager_warmup, [DataclassCodec.encode_object(t) for t in d.declared_tasks],
+            [str(dep) for dep in d.direct_dependencies],
+        ]
+        for d in descs
+    )
+    upstream_entries = _collect_upstream_sdk_entries(descs, sdk_catalog)
+    if upstream_entries:
+        upstream_items = sorted(
+            [
+                str(entry.module_id),
+                entry.module_dir.comparison_key,
+                [str(sub_dep) for sub_dep in entry.direct_dependencies],
+            ]
+            for entry in upstream_entries
+        )
+        return DataclassCodec.canonical_hash([items, upstream_items])
+    return DataclassCodec.canonical_hash(items)
+
+
 def _compute_group_desc_fingerprint(
     descs: Sequence[ModuleDescriptor],
     sdk_catalog: Sequence[ModuleSdkCatalogEntry] = (),
@@ -524,36 +584,18 @@ def _compute_group_desc_fingerprint(
         ]
         for d in descs
     )
-    if sdk_catalog:
-        cat_by_id = {entry.module_id: entry for entry in sdk_catalog}
-        visited: set[ModuleId] = set()
-        queue: deque[ModuleId] = deque()
-        for d in descs:
-            for dep in d.direct_dependencies:
-                if dep not in visited:
-                    visited.add(dep)
-                    queue.append(dep)
-        upstream_items: list[list[object]] = []
-        while queue:
-            cur_id = queue.popleft()
-            entry = cat_by_id.get(cur_id)
-            if entry is None:
-                continue
-            upstream_items.append(
-                [
-                    str(entry.module_id),
-                    entry.module_dir.comparison_key,
-                    [str(sub_dep) for sub_dep in entry.direct_dependencies],
-                    _fingerprint_module_sdk_files(entry.module_dir),
-                ]
-            )
-            for sub_dep in entry.direct_dependencies:
-                if sub_dep not in visited:
-                    visited.add(sub_dep)
-                    queue.append(sub_dep)
-        if upstream_items:
-            upstream_items.sort()
-            return DataclassCodec.canonical_hash([items, upstream_items])
+    upstream_entries = _collect_upstream_sdk_entries(descs, sdk_catalog)
+    if upstream_entries:
+        upstream_items = sorted(
+            [
+                str(entry.module_id),
+                entry.module_dir.comparison_key,
+                [str(sub_dep) for sub_dep in entry.direct_dependencies],
+                _fingerprint_module_sdk_files(entry.module_dir),
+            ]
+            for entry in upstream_entries
+        )
+        return DataclassCodec.canonical_hash([items, upstream_items])
     return DataclassCodec.canonical_hash(items)
 
 
@@ -855,6 +897,7 @@ def _spawn_connected_worker(
             channel = _accept_authenticated_worker_channel(listen_sock, proc_tree, handle, group_key, auth_token, boot_id, workspace_root, guard)
             handle.bind_channel(channel)
             handle.boot_fingerprint = _compute_group_desc_fingerprint(descriptors, opts.sdk_catalog)
+            handle.boot_meta_key = _compute_group_meta_fingerprint(descriptors, opts.sdk_catalog)
             handle.bound_modules = frozenset(d.module_id for d in descriptors)
             return handle
     except BaseException:
@@ -900,6 +943,7 @@ def _execute_rpc_call_with_watchdog(
             outcome = handle.channel.call(
                 wire_payload, on_progress=spec.on_progress, cancel_token=spec.cancel_token,
                 timeout_ms=effective_timeout_ms, cancel_grace_ms=max(100, spec.grace_ms),
+                trusted_payload=True,
             )
             uncoop = spec.cancel_token is not None and spec.cancel_token.is_cancelled and outcome.result_payload is None
             if outcome.error_code == ErrorCode.TASK_TIMEOUT or outcome.transport_lost or uncoop:
@@ -936,6 +980,7 @@ def _execute_rpc_call_with_watchdog(
         outcome = handle.channel.call(
             wire_payload, on_progress=spec.on_progress, cancel_token=call_cancel,
             timeout_ms=None, cancel_grace_ms=max(100, spec.grace_ms),
+            trusted_payload=True,
         )
         caller_cancelled = spec.cancel_token is not None and spec.cancel_token.is_cancelled
         if dyn_timed_out and not caller_cancelled and outcome.result_payload is None:
@@ -1581,6 +1626,7 @@ class HotWorkerPool:
                 and self._group_epochs.get(group_key, 0) == start_epoch
                 and group_key not in self._workers
             ):
+                spawned.boot_epoch = start_epoch
                 self._workers[group_key] = spawned
                 self._register_spawned_worker_lifo(group_key, spawned)
                 self._mem_monitors.setdefault(group_key, _GroupMemoryHealthMonitor()).reset_for_new_worker(init_rss_mb)
@@ -1594,10 +1640,12 @@ class HotWorkerPool:
         self, group_key: str, descriptors: Sequence[ModuleDescriptor], allow_during_reload: bool, guard: DeadlineGuard,
     ) -> Optional[_ActiveWorkerHandle]:
         """入群組鍵、描述子與DeadlineGuard -> 協調單飛_GroupBootFlight啟動預熱或輪替指紋變更之舊Worker -> 回就緒句柄或None。"""
+        cur_sdk_cat = self._current_sdk_catalog()
         has_eager, target_fp = (
             (any(d.eager_warmup for d in descriptors) and not allow_during_reload),
-            _compute_group_desc_fingerprint(descriptors, self._current_sdk_catalog()),
+            _compute_group_desc_fingerprint(descriptors, cur_sdk_cat),
         )
+        target_meta = _compute_group_meta_fingerprint(descriptors, cur_sdk_cat)
         mismatched_live: Optional[_ActiveWorkerHandle] = None
         with self._state_cond:
             cur_h = self._workers.get(group_key)
@@ -1629,6 +1677,8 @@ class HotWorkerPool:
             else:
                 existing = self._workers.get(group_key)
                 if existing is not None and existing.is_alive and existing.boot_fingerprint == target_fp:
+                    existing.boot_epoch = self._group_epochs.get(group_key, 0)
+                    existing.boot_meta_key = target_meta
                     ready_handle = existing
                 elif any(not h.is_stopped and (has_eager or h.is_closing_for_reload) for h in self._live_retiring_locked(group_key)):
                     retry_later = True
@@ -1761,7 +1811,13 @@ class HotWorkerPool:
             return True
         rem_ms = guard.remaining_ms(10000, expired_message="Timed out before Tier 1 auto-warmup.")
         warm_cmd = WorkerCommandEnvelope(action=WorkerCommandKind.WARMUP, modules=eager_mods, trace_id=trace_id)
-        out = handle.channel.call(DataclassCodec.encode_envelope(warm_cmd), cancel_token=guard.cancel_token, timeout_ms=rem_ms, cancel_grace_ms=_WARMUP_CANCEL_GRACE_MS)
+        out = handle.channel.call(
+            DataclassCodec.encode_envelope(warm_cmd),
+            cancel_token=guard.cancel_token,
+            timeout_ms=rem_ms,
+            cancel_grace_ms=_WARMUP_CANCEL_GRACE_MS,
+            trusted_payload=True,
+        )
         _abort_warmup_if_caller_stopped(handle, out, guard)
         if out.transport_lost or out.error_code is not None or out.result_payload is None:
             return False
@@ -1784,6 +1840,7 @@ class HotWorkerPool:
         out = probe_h.channel.call(
             DataclassCodec.encode_envelope(w_cmd), cancel_token=guard.cancel_token,
             timeout_ms=guard.remaining_ms(5000, expired_message="Timed out during Tier 1 probe warmup."), cancel_grace_ms=_WARMUP_CANCEL_GRACE_MS,
+            trusted_payload=True,
         )
         _abort_warmup_if_caller_stopped(probe_h, out, guard)
         if out.transport_lost or out.error_code is not None or out.result_payload is None:
@@ -1920,12 +1977,19 @@ class HotWorkerPool:
                 if cur_descs:
                     group_key = tier1_group_key_for(cur_descs[0])
             has_eager = any(d.eager_warmup for d in cur_descs) and not spec.bypass_reload_gate
-            cur_fp, quiesced_now = _compute_group_desc_fingerprint(cur_descs), self._any_quiesced(cur_descs)
+            cur_meta_key = _compute_group_meta_fingerprint(cur_descs, self._current_sdk_catalog())
+            quiesced_now = self._any_quiesced(cur_descs)
             with self._state_cond:
                 if self._closed or quiesced_now:
                     raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, "Tier 1 worker group is shut down or quiesced.")
                 fast = self._workers.get(group_key)
-                if fast is not None and fast.is_alive and fast.boot_fingerprint == cur_fp:
+                cur_epoch = self._group_epochs.get(group_key, 0)
+                if (
+                    fast is not None
+                    and fast.is_alive
+                    and fast.boot_epoch == cur_epoch
+                    and fast.boot_meta_key == cur_meta_key
+                ):
                     return fast
                 need_wait = any(not h.is_stopped and (h.is_closing_for_reload or (has_eager and not spec.bypass_reload_gate)) for h in self._live_retiring_locked(group_key))
                 if spec.forbid_retiring_wait and need_wait:
@@ -2308,12 +2372,13 @@ class OneShotVenvHost:
     ) -> _ActiveWorkerHandle:
         """入句柄鍵、群組鍵、呼叫規格與LIFO堆疊 -> 持群組鎖複用同指紋冷Worker或衍生新進程並掛載LIFO關閉器 -> 回句柄。"""
         cur_sdk_cat = self._current_sdk_catalog()
-        target_fp = _compute_group_desc_fingerprint(spec.group_descriptors, cur_sdk_cat)
+        target_meta = _compute_group_meta_fingerprint(spec.group_descriptors, cur_sdk_cat)
         with self._lock:
             fast_entry = self._handles.get(hkey)
-            if fast_entry is not None and fast_entry.handle.is_alive and fast_entry.handle.boot_fingerprint == target_fp:
+            if fast_entry is not None and fast_entry.handle.is_alive and fast_entry.handle.boot_meta_key == target_meta:
                 return fast_entry.handle
             glk = self._group_locks.setdefault(hkey, threading.Lock())
+        target_fp = _compute_group_desc_fingerprint(spec.group_descriptors, cur_sdk_cat)
         _acquire_lock_interruptible(glk, guard)
         try:
             with self._lock:

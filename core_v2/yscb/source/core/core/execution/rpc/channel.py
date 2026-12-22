@@ -407,6 +407,37 @@ def _encode_raw_frame(frame: RpcFrame, *, max_frame_bytes: int) -> bytes:
     return _HEADER_STRUCT.pack(len(body)) + body
 
 
+def _encode_outbound_frame(
+    kind: FrameKind,
+    stream_id: int,
+    payload: JsonObject,
+    meta: Optional[JsonObject] = None,
+    *,
+    max_frame_bytes: int,
+    trusted: bool = False,
+) -> bytes:
+    """入出站欄位與可信旗標->免深拷貝直編或按需檢核線路JSON->回bytes或拋錯"""
+    eff_meta: JsonObject = meta if meta is not None else {}
+    if trusted:
+        return _encode_raw_frame(
+            _frame_from_trusted_wire(kind, stream_id, payload, eff_meta),
+            max_frame_bytes=max_frame_bytes,
+        )
+    validate_wire_json_object(payload, max_depth=MAX_ENVELOPE_JSON_DEPTH, label="RpcFrame.payload")
+    if eff_meta:
+        validate_wire_json_object(eff_meta, max_depth=MAX_ENVELOPE_JSON_DEPTH, label="RpcFrame.meta")
+    try:
+        return _encode_raw_frame(
+            _frame_from_trusted_wire(kind, stream_id, payload, eff_meta),
+            max_frame_bytes=max_frame_bytes,
+        )
+    except TypeError:
+        return _encode_raw_frame(
+            RpcFrame(kind=kind, stream_id=stream_id, payload=payload, meta=eff_meta),
+            max_frame_bytes=max_frame_bytes,
+        )
+
+
 def _is_sock_writable_ready(sock: socket.socket, timeout_sec: float) -> Optional[bool]:
     """入sock秒->探可寫->回bool或None"""
     try:
@@ -673,6 +704,7 @@ class MultiplexedChannel:
         cancel_token: Optional[CancellationToken] = None,
         timeout_ms: Optional[int] = None,
         cancel_grace_ms: Optional[int] = None,
+        trusted_payload: bool = False,
     ) -> RemoteCallOutcome:
         """入負載時限->開流等->回結果"""
         if timeout_ms is not None:
@@ -693,7 +725,9 @@ class MultiplexedChannel:
                 error_message=f"RPC call timed out immediately (timeout_ms={timeout_ms}).",
             )
         clamped_sec = ms_to_safe_sec(timeout_ms) if timeout_ms is not None else None
-        early_err, stream_id, pending = self._open_outbound_call_stream(payload, on_progress)
+        early_err, stream_id, pending = self._open_outbound_call_stream(
+            payload, on_progress, trusted_payload=trusted_payload
+        )
         if early_err is not None or pending is None:
             return require_non_none(early_err)
         return self._await_outbound_call_stream(
@@ -704,6 +738,8 @@ class MultiplexedChannel:
         self,
         payload: JsonObject,
         on_progress: Optional[Callable[[JsonObject], None]],
+        *,
+        trusted_payload: bool = False,
     ) -> tuple[Optional[RemoteCallOutcome], int, Optional[_PendingCallState]]:
         """入負載->配流編碼入列->回元組"""
         with self._cond:
@@ -720,9 +756,12 @@ class MultiplexedChannel:
             self._next_stream_id += 2
 
         try:
-            frame_bytes = _encode_raw_frame(
-                RpcFrame(kind=FrameKind.CALL_START, stream_id=stream_id, payload=payload),
+            frame_bytes = _encode_outbound_frame(
+                FrameKind.CALL_START,
+                stream_id,
+                payload,
                 max_frame_bytes=self._max_frame_bytes,
+                trusted=trusted_payload,
             )
         except OverflowError as exc:
             return (
@@ -776,10 +815,11 @@ class MultiplexedChannel:
     ) -> None:
         """入流號->發CANCEL與寬限->喚醒"""
         self._try_send_frame(
-            RpcFrame(
-                kind=FrameKind.CANCEL,
-                stream_id=stream_id,
-                payload={"preempted": preempted, "reason": reason},
+            _frame_from_trusted_wire(
+                FrameKind.CANCEL,
+                stream_id,
+                {"preempted": preempted, "reason": reason},
+                {},
             )
         )
         if cancel_grace_ms is not None:
@@ -822,7 +862,7 @@ class MultiplexedChannel:
             accepted = pending.was_accepted
             send_cancel = already is None
         if send_cancel:
-            self._try_send_frame(RpcFrame(kind=FrameKind.CANCEL, stream_id=stream_id, payload={}))
+            self._try_send_frame(_frame_from_trusted_wire(FrameKind.CANCEL, stream_id, {}, {}))
         self._check_retire_idle()
         if already is not None:
             return _settle_stream_outcome(pending, already)
@@ -901,7 +941,7 @@ class MultiplexedChannel:
                 send_cancel = not pending.done.is_set()
             if send_cancel:
                 self._try_send_frame(
-                    RpcFrame(kind=FrameKind.CANCEL, stream_id=stream_id, payload={"reason": "Caller interrupted"})
+                    _frame_from_trusted_wire(FrameKind.CANCEL, stream_id, {"reason": "Caller interrupted"}, {})
                 )
             self._check_retire_idle()
             raise
@@ -931,10 +971,16 @@ class MultiplexedChannel:
             self._pending_controls[req_id] = _PendingControlWait(expected_ack, done, holder)
         try:
             try:
-                out_frame = RpcFrame(kind=kind, stream_id=0, payload=payload, meta={"req_id": req_id})
-            except (TypeError, ValueError):
+                out_bytes = _encode_outbound_frame(
+                    kind,
+                    0,
+                    payload,
+                    {"req_id": req_id},
+                    max_frame_bytes=self._max_frame_bytes,
+                )
+            except (TypeError, ValueError, OverflowError):
                 return None
-            if not self._try_send_frame(out_frame):
+            if not self._enqueue_outbound_bytes(out_bytes, priority=True):
                 return None
             if not done.wait(timeout=wait_sec):
                 return None
@@ -949,10 +995,15 @@ class MultiplexedChannel:
         if kind not in _INBOUND_CONTROL_KINDS and kind != FrameKind.PING:
             return False
         try:
-            out_frame = RpcFrame(kind=kind, stream_id=0, payload=payload)
-        except (TypeError, ValueError):
+            out_bytes = _encode_outbound_frame(
+                kind,
+                0,
+                payload,
+                max_frame_bytes=self._max_frame_bytes,
+            )
+        except (TypeError, ValueError, OverflowError):
             return False
-        return self._try_send_frame(out_frame)
+        return self._enqueue_outbound_bytes(out_bytes, priority=True)
 
     def ping(self, *, timeout_ms: int = 2000) -> bool:
         """入毫秒->發PING等PONG->回bool"""
@@ -1261,7 +1312,7 @@ class MultiplexedChannel:
         """入PING幀->帶號回PONG->回None"""
         raw_rid = frame.meta.get("req_id")
         meta_out: JsonObject = {"req_id": raw_rid if type(raw_rid) is str else ""}
-        self._try_send_frame(RpcFrame(kind=FrameKind.PONG, stream_id=0, payload={"ok": True}, meta=meta_out))
+        self._try_send_frame(_frame_from_trusted_wire(FrameKind.PONG, 0, {"ok": True}, meta_out))
 
     def _on_frame_call_start(self, frame: RpcFrame) -> None:
         """入起始幀->驗無重號啟緒->回None"""
@@ -1283,11 +1334,11 @@ class MultiplexedChannel:
             return
         if overloaded:
             self._try_send_frame(
-                RpcFrame(
-                    kind=FrameKind.CALL_RESULT,
-                    stream_id=frame.stream_id,
-                    payload={"ok": False},
-                    meta={
+                _frame_from_trusted_wire(
+                    FrameKind.CALL_RESULT,
+                    frame.stream_id,
+                    {"ok": False},
+                    {
                         "rejected_before_accept": True,
                         "error_code": ErrorCode.DAEMON_UNAVAILABLE.value,
                         "error_message": "Inbound RPC stream concurrency limit exceeded.",
@@ -1354,7 +1405,7 @@ class MultiplexedChannel:
                 if accepted_sent:
                     return True
                 ok = self._try_send_frame(
-                    RpcFrame(kind=FrameKind.CALL_ACCEPTED, stream_id=stream_id, payload={}),
+                    _frame_from_trusted_wire(FrameKind.CALL_ACCEPTED, stream_id, {}, {}),
                     wait_flushed=True,
                 )
                 if ok:
@@ -1365,18 +1416,27 @@ class MultiplexedChannel:
         try:
             if self._handler is None:
                 self._try_send_frame(
-                    RpcFrame(
-                        kind=FrameKind.CALL_RESULT,
-                        stream_id=stream_id,
-                        payload={"ok": False},
-                        meta={"rejected_before_accept": True, "error_message": "No handler bound"},
+                    _frame_from_trusted_wire(
+                        FrameKind.CALL_RESULT,
+                        stream_id,
+                        {"ok": False},
+                        {"rejected_before_accept": True, "error_message": "No handler bound"},
                     )
                 )
                 return
             try:
                 def _emit_progress(prog: JsonObject) -> None:
                     if _ack_accepted():
-                        self._try_send_frame(RpcFrame(kind=FrameKind.PROGRESS, stream_id=stream_id, payload=prog))
+                        try:
+                            encoded_prog = _encode_outbound_frame(
+                                FrameKind.PROGRESS,
+                                stream_id,
+                                prog,
+                                max_frame_bytes=self._max_frame_bytes,
+                            )
+                        except (OverflowError, TypeError, ValueError):
+                            return
+                        self._enqueue_outbound_bytes(encoded_prog, priority=False)
 
                 accepted, res_payload = self._handler.on_call(
                     stream_id,
@@ -1398,7 +1458,7 @@ class MultiplexedChannel:
                 if isinstance(exc, YscbError) and exc.detail.source_task is not None:
                     err_meta["error_source_task"] = exc.detail.source_task
                 if not self._try_send_frame(
-                    RpcFrame(kind=FrameKind.CALL_RESULT, stream_id=stream_id, payload={"ok": False}, meta=err_meta)
+                    _frame_from_trusted_wire(FrameKind.CALL_RESULT, stream_id, {"ok": False}, err_meta)
                 ):
                     self.close()
                 return
@@ -1426,8 +1486,11 @@ class MultiplexedChannel:
         res_meta: JsonObject = {"rejected_before_accept": True} if not eff_accepted else {}
         accepted = eff_accepted
         try:
-            encoded = _encode_raw_frame(
-                RpcFrame(kind=FrameKind.CALL_RESULT, stream_id=stream_id, payload=res_payload, meta=res_meta),
+            encoded = _encode_outbound_frame(
+                FrameKind.CALL_RESULT,
+                stream_id,
+                res_payload,
+                res_meta,
                 max_frame_bytes=self._max_frame_bytes,
             )
             self._enqueue_outbound_bytes(encoded, priority=False)
@@ -1438,7 +1501,7 @@ class MultiplexedChannel:
                 "error_message": safe_exception_summary(exc),
             }
             if not self._try_send_frame(
-                RpcFrame(kind=FrameKind.CALL_RESULT, stream_id=stream_id, payload={"ok": False}, meta=err_meta)
+                _frame_from_trusted_wire(FrameKind.CALL_RESULT, stream_id, {"ok": False}, err_meta)
             ):
                 self.close()
         except (TypeError, ValueError) as exc:
@@ -1448,7 +1511,7 @@ class MultiplexedChannel:
                 "error_message": safe_exception_summary(exc),
             }
             if not self._try_send_frame(
-                RpcFrame(kind=FrameKind.CALL_RESULT, stream_id=stream_id, payload={"ok": False}, meta=err_meta)
+                _frame_from_trusted_wire(FrameKind.CALL_RESULT, stream_id, {"ok": False}, err_meta)
             ):
                 self.close()
 
@@ -1775,6 +1838,7 @@ class PersistentRpcSession:
         cancel_token: Optional[CancellationToken] = None,
         timeout_ms: Optional[int] = None,
         on_reconnect_wait: Optional[Callable[[Optional[CancellationToken]], bool]] = None,
+        trusted_payload: bool = False,
     ) -> RemoteCallOutcome:
         """入負載->併關閉權杖呼叫->回結果"""
         if timeout_ms is not None:
@@ -1793,6 +1857,7 @@ class PersistentRpcSession:
                 cancel_token=eff_tok,
                 timeout_ms=timeout_ms,
                 on_reconnect_wait=on_reconnect_wait,
+                trusted_payload=trusted_payload,
             )
         finally:
             unreg()
@@ -1812,6 +1877,7 @@ class PersistentRpcSession:
         cancel_token: Optional[CancellationToken] = None,
         timeout_ms: Optional[int] = None,
         on_reconnect_wait: Optional[Callable[[Optional[CancellationToken]], bool]] = None,
+        trusted_payload: bool = False,
     ) -> tuple[RemoteCallOutcome, bool]:
         """入負載->收單前斷線重連->回元組"""
         if timeout_ms is not None:
@@ -1915,6 +1981,7 @@ class PersistentRpcSession:
                 cancel_token=cancel_token,
                 timeout_ms=rem_ms,
                 cancel_grace_ms=500,
+                trusted_payload=trusted_payload,
             )
             if outcome.transport_lost:
                 self._discard_channel(ch, force_close=True)
@@ -2114,14 +2181,23 @@ def _encode_control_ack_bytes(req_id: str, resp: JsonObject, max_frame_bytes: in
     """入號回應->編ACK或錯幀->回bytes"""
     meta_out: JsonObject = {"req_id": req_id}
     try:
-        frame = RpcFrame(kind=FrameKind.CONTROL_ACK, stream_id=0, payload=resp, meta=meta_out)
-        return _encode_raw_frame(frame, max_frame_bytes=max_frame_bytes)
+        return _encode_outbound_frame(
+            FrameKind.CONTROL_ACK,
+            0,
+            resp,
+            meta_out,
+            max_frame_bytes=max_frame_bytes,
+        )
     except (TypeError, ValueError, OverflowError, RecursionError) as exc:
         fallback: JsonObject = {"ok": False, "error": safe_exception_summary(exc)}
         try:
-            return _encode_raw_frame(
-                RpcFrame(kind=FrameKind.CONTROL_ACK, stream_id=0, payload=fallback, meta=meta_out),
+            return _encode_outbound_frame(
+                FrameKind.CONTROL_ACK,
+                0,
+                fallback,
+                meta_out,
                 max_frame_bytes=max_frame_bytes,
+                trusted=True,
             )
         except (TypeError, ValueError, OverflowError):
             return None

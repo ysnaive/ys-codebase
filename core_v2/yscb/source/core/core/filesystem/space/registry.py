@@ -21,7 +21,7 @@ from types import MappingProxyType
 from typing import Callable, ClassVar, Final, Iterator, Mapping, Optional, Sequence
 import weakref
 
-from core.filesystem.fs import DEFAULT_WATCHER_IGNORED_DIRS, IGNORED_FS_PREFIXES, has_symlink_raw_path, is_atomic_staging_filename, is_symlink_or_reparse
+from core.filesystem.fs import IGNORED_FS_PREFIXES, has_symlink_raw_path, is_atomic_staging_filename, is_symlink_or_reparse
 from core.filesystem.space.hasher import SPC_BLAKE2B_DIGEST_SIZE, spc_compute_file_hash
 from core.filesystem.space.rules import (
     HashPolicy,
@@ -1132,7 +1132,7 @@ def _walk_own_entries(
                     d_ent.name.startswith(IGNORED_FS_PREFIXES)
                     or is_atomic_staging_filename(d_ent.name)
                     or d_ent.is_symlink()
-                    or is_symlink_or_reparse(d_ent.path)
+                    or (IS_WINDOWS and is_symlink_or_reparse(d_ent.path))
                 ):
                     continue
                 try:
@@ -1979,6 +1979,7 @@ class SpaceRegistry:
                         size_bytes=rec.size_bytes,
                         mtime_ns=rec.mtime_ns,
                         policy=comp.spec.hash_policy,
+                        trusted_parent_verified=True,
                     )
                 except OSError:
                     continue
@@ -1990,6 +1991,41 @@ class SpaceRegistry:
                     size_bytes=rec.size_bytes,
                     mtime_ns=rec.mtime_ns,
                     content_hash=c_hash,
+                )
+
+        return _gen()
+
+    def iter_raw_files(self, space_id: SpaceId | str, *, pattern: Optional[str] = None) -> Iterator[SpaceFileEntry]:
+        """接收空間識別與可選 glob pattern -> 鎖外剪枝掃描排序，不計算內容雜湊（content_hash=''）-> 回傳迭代器，未註冊或壞樣式拋錯。"""
+        snap, comp = self._lookup_compiled(space_id)
+        pat_matcher: Optional[Callable[[str], bool]] = None
+        name_only_matcher: Optional[Callable[[str], bool]] = None
+        if pattern is not None:
+            require_pure_str(pattern, "pattern")
+            stripped_p = pattern.replace("\\", "/").strip("/")
+            if stripped_p:
+                pat_matcher = compile_posix_glob_matcher(stripped_p)
+                if "/" not in stripped_p:
+                    name_only_matcher = pat_matcher
+
+        file_recs = _evaluate_space_file_set(comp.spec.space_id, snap.compiled_by_id, snap.proj_root, snap.control_roots, {})
+        ordered_recs = sorted(file_recs, key=lambda rec: str(rec.rel_path))
+
+        def _gen() -> Iterator[SpaceFileEntry]:
+            for rec in ordered_recs:
+                rel_s = str(rec.rel_path)
+                if pat_matcher is not None:
+                    matched_p = pat_matcher(rel_s) or (
+                        name_only_matcher is not None and name_only_matcher(rec.abs_path.path.name)
+                    )
+                    if not matched_p:
+                        continue
+                yield SpaceFileEntry(
+                    rel_path=rec.rel_path,
+                    abs_path=rec.abs_path,
+                    size_bytes=rec.size_bytes,
+                    mtime_ns=rec.mtime_ns,
+                    content_hash="",
                 )
 
         return _gen()
@@ -2032,22 +2068,12 @@ class SpaceRegistry:
                 if hp is not None and hp not in raw_roots:
                     raw_roots.append(hp)
 
-        ignored_lower = {d.lower() for d in DEFAULT_WATCHER_IGNORED_DIRS}
         ordered = sorted(raw_roots, key=lambda p: (len(p.path.parts), p.comparison_key))
         minimal: list[HostPath] = []
         dir_prefixes: list[str] = []
         for cand in ordered:
             norm_key = cand.comparison_key.rstrip("/\\")
-            covered = False
-            for pfx in dir_prefixes:
-                if norm_key == pfx:
-                    covered = True
-                    break
-                if norm_key.startswith(f"{pfx}{os.sep}"):
-                    rel_tail = norm_key[len(pfx) + len(os.sep) :]
-                    if not any(seg.lower() in ignored_lower for seg in rel_tail.split(os.sep) if seg):
-                        covered = True
-                        break
+            covered = any(norm_key == pfx or norm_key.startswith(f"{pfx}{os.sep}") for pfx in dir_prefixes)
             if covered:
                 continue
             minimal.append(cand)
@@ -2058,6 +2084,68 @@ class SpaceRegistry:
             if not is_reg_file:
                 dir_prefixes.append(norm_key)
         return tuple(sorted(minimal, key=lambda p: p.comparison_key))
+
+    def is_watch_dir_pruned(self, raw_dir: str) -> bool:
+        """接收目錄路徑字串 -> 依 core 控制面內部根目錄與各被監看空間之 exclude 規則判定是否剪枝（非任一入口之祖先時回傳 True），否則回傳 False。"""
+        try:
+            dir_hp = HostPath(raw_dir)
+        except (OSError, ValueError):
+            return False
+        with self._lock:
+            snap = self._snap
+        seed_stack: list[SpaceId] = [
+            sid
+            for sid, comp in snap.compiled_by_id.items()
+            if sid.owner != "" and comp.spec.watch and sid.name not in ("gitignore", "readonly")
+        ]
+        watched_closure: set[SpaceId] = set()
+        while seed_stack:
+            cur_sid = seed_stack.pop()
+            if cur_sid in watched_closure:
+                continue
+            watched_closure.add(cur_sid)
+            cur_comp = snap.compiled_by_id.get(cur_sid)
+            if cur_comp is not None:
+                seed_stack.extend(cur_comp.pos_compose)
+        if not watched_closure:
+            return False
+        dir_key = dir_hp.comparison_key.rstrip("/\\")
+        dir_sep = f"{dir_key}{os.sep}"
+        # core 自身控制面內部運行目錄由精確 HostPath 保護（若某被監看空間顯式以之為入口或子入口則放行）
+        yscb_root = snap.control_roots.yscb_root
+        matched_internal_key: Optional[str] = None
+        if yscb_root is not None:
+            yr_key = yscb_root.comparison_key.rstrip("/\\")
+            for sub in (".modules", ".cache", ".venv", ".snapshots", ".mirror", ".config.local", ".storage.local", "storage.local", ".build"):
+                sub_key = f"{yr_key}{os.sep}{os.path.normcase(sub)}"
+                if dir_key == sub_key or dir_key.startswith(f"{sub_key}{os.sep}"):
+                    matched_internal_key = sub_key
+                    break
+        covered_any = False
+        for sid in watched_closure:
+            comp = snap.compiled_by_id[sid]
+            valid_pairs: list[tuple[SemanticUri, HostPath]] = []
+            for res_ent in comp.resolved_entries:
+                ent_hp = res_ent.host_path
+                if ent_hp is None:
+                    continue
+                ent_key = ent_hp.comparison_key.rstrip("/\\")
+                if ent_key.startswith(dir_sep):
+                    return False
+                if dir_key == ent_key or dir_key.startswith(f"{ent_key}{os.sep}"):
+                    valid_pairs.append((res_ent.uri, ent_hp))
+            if not valid_pairs:
+                continue
+            covered_any = True
+            valid_pairs.sort(key=lambda pair: len(pair[1].path.parts), reverse=True)
+            best_hp = valid_pairs[0][1]
+            best_key = best_hp.comparison_key.rstrip("/\\")
+            blocked_by_internal = matched_internal_key is not None and not (
+                best_key == matched_internal_key or best_key.startswith(f"{matched_internal_key}{os.sep}")
+            )
+            if not blocked_by_internal and not _is_dir_pruned_for_space(comp, dir_hp, best_hp, snap.proj_root):
+                return False
+        return covered_any or (matched_internal_key is not None)
 
     @staticmethod
     def build_stateless_readonly_matcher(

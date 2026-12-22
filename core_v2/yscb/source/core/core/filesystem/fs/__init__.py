@@ -31,14 +31,12 @@ from core.filesystem.fs.lock import (
     try_acquire_contained_lock,
 )
 from core.filesystem.fs.watcher import (
-    DEFAULT_WATCHER_IGNORED_DIRS,
     EchoSuppressionHook,
     PollingDirectoryWatcher,
 )
 
 __all__ = (
     "BeforeReplaceHook",
-    "DEFAULT_WATCHER_IGNORED_DIRS",
     "EchoSuppressionHook",
     "FileLock",
     "IGNORED_FS_PREFIXES",

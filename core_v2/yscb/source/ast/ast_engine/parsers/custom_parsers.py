@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 from dataclasses import replace
 from pathlib import PurePosixPath
 import re
@@ -223,16 +224,24 @@ def parse_css_items(req: CustomParseInput) -> ParseFilesOutput:
     return ParseFilesOutput(graphs=tuple(graphs))
 
 
-def _find_enclosing_section_id(nodes: tuple[SymbolNode, ...], line_no: int, fallback: str) -> str:
-    best = fallback
-    stack = list(nodes)
+def _flatten_section_lines(nodes: tuple[SymbolNode, ...]) -> tuple[list[int], list[str]]:
+    """Flatten heading/section tree in pre-order DFS into parallel (start_lines, symbol_ids) lists."""
+    sec_lines: list[int] = []
+    sec_ids: list[str] = []
+    stack: list[SymbolNode] = list(reversed(nodes))
     while stack:
-        nd = stack.pop(0)
-        if nd.span.start_line <= line_no:
-            best = nd.id
+        nd = stack.pop()
+        sec_lines.append(nd.span.start_line)
+        sec_ids.append(nd.id)
         if nd.children:
-            stack = list(nd.children) + stack
-    return best
+            stack.extend(reversed(nd.children))
+    return (sec_lines, sec_ids)
+
+
+def _find_enclosing_section_id(nodes: tuple[SymbolNode, ...], line_no: int, fallback: str) -> str:
+    sec_lines, sec_ids = _flatten_section_lines(nodes)
+    pos = bisect.bisect_right(sec_lines, line_no) - 1
+    return sec_ids[pos] if pos >= 0 else fallback
 
 
 def refine_markdown_items(req: PostParseRefineInput) -> ParseFilesOutput:
@@ -264,6 +273,7 @@ def refine_markdown_items(req: PostParseRefineInput) -> ParseFilesOutput:
             )
             eff_roots = (fallback_sym,)
         file_scope_id = f"{g.file_path}::__file__"
+        sec_lines, sec_ids = _flatten_section_lines(eff_roots)
         new_edges: list[RelationEdge] = list(g.outgoing_edges)
         seen_keys: set[tuple[str, str, int]] = {(e.source_id, e.target_expr, e.span.start_line) for e in new_edges}
         active_fence: Optional[str] = None
@@ -280,7 +290,8 @@ def refine_markdown_items(req: PostParseRefineInput) -> ParseFilesOutput:
             if active_fence is not None:
                 continue
             sp = _span_for_lines(raw_bytes, offsets, idx, idx)
-            src_id = _find_enclosing_section_id(eff_roots, idx, file_scope_id)
+            sec_pos = bisect.bisect_right(sec_lines, idx) - 1
+            src_id = sec_ids[sec_pos] if sec_pos >= 0 else file_scope_id
             for m_link in _MD_LINK_RE.finditer(line):
                 tgt = m_link.group(2).strip()
                 if tgt.startswith(("http://", "https://", "mailto:")):

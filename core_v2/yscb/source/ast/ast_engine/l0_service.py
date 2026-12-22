@@ -387,6 +387,8 @@ class L0Service:
         """Losslessly slice symbol parts; '<path>::<fqn>' targets run 100% pure L0 without L1 index."""
         items_out: list[SlicedPartItem] = []
         empty_span = Span(0, 0, 1, 0, 1, 0)
+        file_bytes_cache: dict[str, tuple[Optional[tuple[str, bytes]], str]] = {}
+        parsed_cache: dict[str, tuple[Optional[FileSymbolGraph], str]] = {}
         for raw_target in req.targets:
             try:
                 sel = parse_selector(raw_target)
@@ -411,24 +413,38 @@ class L0Service:
                 file_target = res_file
                 if res_sym_id is not None and "::" in res_sym_id:
                     eff_sel = parse_selector(res_sym_id)
-            try:
-                norm_path, source_bytes = resolve_vfs_source_bytes(ctx, file_target)
-            except YscbError as exc:
-                items_out.append(SlicedPartItem(raw_target, "", file_target, req.part, empty_span, "", error=exc.detail.message))
+            cached_bytes = file_bytes_cache.get(file_target)
+            if cached_bytes is None:
+                try:
+                    cached_bytes = (resolve_vfs_source_bytes(ctx, file_target), "")
+                except YscbError as exc:
+                    cached_bytes = (None, exc.detail.message)
+                file_bytes_cache[file_target] = cached_bytes
+            loaded_pair, load_err = cached_bytes
+            if loaded_pair is None:
+                items_out.append(SlicedPartItem(raw_target, "", file_target, req.part, empty_span, "", error=load_err))
                 continue
-            parsed = self.parse_files(
-                ctx,
-                ParseFilesInput(
-                    items=(FileParseItem(target=norm_path, inline_content=source_bytes.decode("utf-8", errors="replace")),),
-                    include_parts=True,
-                ),
-                cfg,
-            )
-            if not parsed.graphs:
-                err_msg = parsed.errors.get(norm_path, f"Failed to parse '{norm_path}'.")
-                items_out.append(SlicedPartItem(raw_target, "", norm_path, req.part, empty_span, "", error=err_msg))
+            norm_path, source_bytes = loaded_pair
+            cached_graph = parsed_cache.get(norm_path)
+            if cached_graph is None:
+                parsed = self.parse_files(
+                    ctx,
+                    ParseFilesInput(
+                        items=(FileParseItem(target=norm_path, inline_content=source_bytes.decode("utf-8", errors="replace")),),
+                        include_parts=True,
+                    ),
+                    cfg,
+                )
+                if parsed.graphs:
+                    cached_graph = (parsed.graphs[0], "")
+                else:
+                    cached_graph = (None, parsed.errors.get(norm_path, f"Failed to parse '{norm_path}'."))
+                parsed_cache[norm_path] = cached_graph
+            graph, parse_err = cached_graph
+            if graph is None:
+                items_out.append(SlicedPartItem(raw_target, "", norm_path, req.part, empty_span, "", error=parse_err))
                 continue
-            matches = find_symbols_in_graph(parsed.graphs[0], eff_sel)
+            matches = find_symbols_in_graph(graph, eff_sel)
             if not matches:
                 items_out.append(
                     SlicedPartItem(raw_target, "", norm_path, req.part, empty_span, "", error=f"Symbol '{eff_sel.qualified_name}' not found in '{norm_path}'.")

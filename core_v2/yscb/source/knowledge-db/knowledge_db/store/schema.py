@@ -12,6 +12,13 @@ WM_ACKED_AST_GEN: Final[str] = "acked_ast_gen"
 WM_CONFIG_HASH: Final[str] = "kdb_config_hash"
 WM_EMBEDDING_MODEL: Final[str] = "embedding_model"
 WM_EMBEDDING_DIM: Final[str] = "embedding_dim"
+WM_TOTAL_SYMBOLS: Final[str] = "total_symbols"
+WM_TOTAL_TERMS: Final[str] = "total_terms"
+WM_MANAGED_DOCS: Final[str] = "managed_docs"
+WM_UNMANAGED_DOCS: Final[str] = "unmanaged_docs"
+WM_EMBEDDED_SYMBOLS: Final[str] = "embedded_symbols"
+WM_EMBEDDED_MODEL: Final[str] = "embedded_model"
+WM_EMBEDDED_DIM: Final[str] = "embedded_dim"
 WM_AVGDL_NAME: Final[str] = "avgdl_name"
 WM_AVGDL_SIG: Final[str] = "avgdl_sig"
 WM_AVGDL_MEMBERS: Final[str] = "avgdl_members"
@@ -101,11 +108,38 @@ _MIGRATION_V1_STATEMENTS: Final[tuple[str, ...]] = (
     )""",
 )
 
+_MIGRATION_V2_STATEMENTS: Final[tuple[str, ...]] = (
+    "CREATE INDEX IF NOT EXISTS idx_vectors_model ON symbol_vectors(model_name, symbol_id, text_hash, dim)",
+    "ALTER TABLE symbols ADD COLUMN file_ext TEXT NOT NULL DEFAULT ''",
+    "CREATE INDEX IF NOT EXISTS idx_symbols_ext ON symbols(file_ext)",
+    "UPDATE symbols SET language = lower(language), kind = lower(kind)",
+    (
+        "UPDATE symbols SET file_ext = CASE "
+        "WHEN instr(file_path, '.') > 0 "
+        "AND instr(substr(file_path, length(rtrim(file_path, replace(file_path, '.', ''))) + 1), '/') = 0 "
+        "AND length(substr(file_path, length(rtrim(file_path, replace(file_path, '.', ''))) + 1)) > 0 "
+        "AND NOT ("
+        "(instr(file_path, '/') = 0 AND substr(file_path, 1, 1) = '.' AND instr(substr(file_path, 2), '.') = 0) "
+        "OR (instr(file_path, '/') > 0 "
+        "AND substr(file_path, length(rtrim(file_path, replace(file_path, '/', ''))) + 1, 1) = '.' "
+        "AND instr(substr(file_path, length(rtrim(file_path, replace(file_path, '/', ''))) + 2), '.') = 0)"
+        ") "
+        "THEN lower(substr(file_path, length(rtrim(file_path, replace(file_path, '.', ''))) + 1)) "
+        "ELSE '' END "
+        "WHERE file_ext = ''"
+    ),
+)
+
 KDB_SCHEMA_MIGRATIONS: Final[tuple[SchemaMigration, ...]] = (
     SchemaMigration(
         version=1,
         description="Initial knowledge-db 2.0 6-table normalized lexical, vector, and doc-stewardship schema",
         sql_statements=_MIGRATION_V1_STATEMENTS,
+    ),
+    SchemaMigration(
+        version=2,
+        description="Add covering model vector index, SARGable file_ext column/index, and lowercase language/kind",
+        sql_statements=_MIGRATION_V2_STATEMENTS,
     ),
 )
 
@@ -119,11 +153,18 @@ __all__: Final[tuple[str, ...]] = (
     "WM_AVGDL_NAME",
     "WM_AVGDL_SIG",
     "WM_CONFIG_HASH",
+    "WM_EMBEDDED_DIM",
+    "WM_EMBEDDED_MODEL",
+    "WM_EMBEDDED_SYMBOLS",
     "WM_EMBEDDING_DIM",
     "WM_EMBEDDING_MODEL",
     "WM_LAST_DOCS_CHECK_GEN",
+    "WM_MANAGED_DOCS",
     "WM_STAGE2_HEARTBEAT_MS",
     "WM_STAGE2_PHASE",
     "WM_STAGE2_STARTED_AT_MS",
+    "WM_TOTAL_SYMBOLS",
+    "WM_TOTAL_TERMS",
+    "WM_UNMANAGED_DOCS",
     "space_gen_watermark_key",
 )

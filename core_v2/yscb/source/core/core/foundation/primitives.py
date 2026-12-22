@@ -1100,7 +1100,8 @@ def _check_strict_json_scalar(val: object, *, label: str) -> JsonPrimitive:
             raise ValueError(f"{label} float must be finite: {val!r}")
         return val
     if type(val) is str:
-        val.encode("utf-8")
+        if not val.isascii():
+            val.encode("utf-8")
         return val
     if isinstance(val, (int, float, str)):
         raise ValueError(f"{label} forbids custom scalar subclass {type(val).__name__}")
@@ -1131,7 +1132,8 @@ def _walk_strict_json(
         for k, v in cur.items():
             if type(k) is not str:
                 raise TypeError(f"{label} mapping key must be exact str, got {type(k).__name__}")
-            k.encode("utf-8")
+            if not k.isascii():
+                k.encode("utf-8")
             val = _walk_strict_json(v, depth + 1, max_depth, label, clone=clone)
             if clone:
                 out_map[k] = val

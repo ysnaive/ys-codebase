@@ -270,7 +270,8 @@ def _stg_normalize_sql_param(val: object) -> SqlParam:
             raise ValueError(f"SQL float parameter must be finite: {val!r}")
         return val
     if type(val) is str:
-        val.encode("utf-8")
+        if not val.isascii():
+            val.encode("utf-8")
         return val
     if type(val) is bytes:
         return val
@@ -284,9 +285,9 @@ def _stg_normalize_sql_params(params: SqlParams) -> tuple[SqlParam, ...]:
     return tuple(_stg_normalize_sql_param(item) for item in params)
 
 
-def _stg_normalize_sql_row(raw_row: Sequence[object]) -> SqlRow:
-    """raw_row:Sequence[object] -> 非 float 驗 _stg_normalize_sql_param，放行 float(NaN/Inf)，無 I/O -> 回傳 SqlRow；違規拋錯。"""
-    return tuple(_stg_normalize_sql_param(col) if type(col) is not float else col for col in raw_row)
+def _stg_normalize_sql_row(raw_row: SqlRow) -> SqlRow:
+    """raw_row:SqlRow -> 信任 SQLite C 層解碼之 UTF-8 文本與 int64 並確保回傳 tuple（免逐欄重編碼）-> 回傳 SqlRow。"""
+    return raw_row if type(raw_row) is tuple else tuple(raw_row)
 
 
 def _stg_exec_sql(
@@ -366,6 +367,8 @@ def _stg_query_all_sql(
         raise _stg_translate_db_error(exc, uri_text) from exc
     finally:
         cur.close()
+    if not rows or type(rows[0]) is tuple:
+        return rows
     return [_stg_normalize_sql_row(r) for r in rows]
 
 
@@ -373,7 +376,7 @@ def _stg_safe_rollback(conn: sqlite3.Connection) -> None:
     """conn:sqlite3.Connection -> in_transaction 時執行 ROLLBACK 關游標並忽略 sqlite3.Error -> 回傳 None 且保證不拋錯。"""
     try:
         if conn.in_transaction:
-            conn.execute("ROLLBACK").close()
+            conn.execute("/*_yscb_int*/ ROLLBACK").close()
     except sqlite3.Error:
         pass
 
@@ -393,7 +396,7 @@ def _stg_read_committed_gen(conn: sqlite3.Connection, uri_text: str) -> Snapshot
     """conn:Connection,uri_text -> 查 _yscb_generation(singleton_id=1) 驗非負純 int -> 回傳 SnapshotGen；損毀拋 STORAGE_CORRUPT。"""
     row = _stg_query_one_sql(
         conn,
-        "SELECT committed_gen FROM _yscb_generation WHERE singleton_id = 1",
+        "/*_yscb_int*/ SELECT committed_gen FROM _yscb_generation WHERE singleton_id = 1",
         (),
         uri_text,
     )
@@ -413,7 +416,7 @@ def _stg_read_watermark(conn: sqlite3.Connection, key: str, uri_text: str) -> Op
         raise ValueError("watermark key must be a non-empty str.")
     row = _stg_query_one_sql(
         conn,
-        "SELECT watermark_value FROM _yscb_watermarks WHERE watermark_key = ?",
+        "/*_yscb_int*/ SELECT watermark_value FROM _yscb_watermarks WHERE watermark_key = ?",
         (clean_key,),
         uri_text,
     )
@@ -430,7 +433,7 @@ def _stg_read_watermark(conn: sqlite3.Connection, key: str, uri_text: str) -> Op
 
 def _stg_read_user_version(conn: sqlite3.Connection, uri_text: str) -> int:
     """conn:Connection,uri_text:str -> 跑 PRAGMA user_version 驗非負純 int -> 回傳 int；異常拋 YscbError(STORAGE_CORRUPT)。"""
-    row = _stg_query_one_sql(conn, "PRAGMA user_version", (), uri_text)
+    row = _stg_query_one_sql(conn, "/*_yscb_int*/ PRAGMA user_version", (), uri_text)
     if row is None or type(row[0]) is not int or row[0] < 0:
         raise YscbError(
             ErrorCode.STORAGE_CORRUPT,
@@ -440,11 +443,19 @@ def _stg_read_user_version(conn: sqlite3.Connection, uri_text: str) -> int:
     return row[0]
 
 
+def _stg_read_schema_version(conn: sqlite3.Connection, uri_text: str) -> int:
+    """conn:Connection,uri_text:str -> 跑 PRAGMA schema_version 取當前結構修訂號 -> 回傳 int（異常或空回 -1）。"""
+    row = _stg_query_one_sql(conn, "/*_yscb_int*/ PRAGMA schema_version", (), uri_text)
+    if row is not None and type(row[0]) is int:
+        return row[0]
+    return -1
+
+
 def _stg_has_initialized_system_tables(conn: sqlite3.Connection, uri_text: str) -> bool:
     """conn:Connection,uri_text -> 查 sqlite_master 雙 _yscb_* 表與單例世代非負 -> 完整 True、否則 False；DB 異常拋 YscbError。"""
     cnt_row = _stg_query_one_sql(
         conn,
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('_yscb_generation', '_yscb_watermarks')",
+        "/*_yscb_int*/ SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('_yscb_generation', '_yscb_watermarks')",
         (),
         uri_text,
     )
@@ -452,7 +463,7 @@ def _stg_has_initialized_system_tables(conn: sqlite3.Connection, uri_text: str) 
         return False
     gen_row = _stg_query_one_sql(
         conn,
-        "SELECT committed_gen FROM _yscb_generation WHERE singleton_id = 1",
+        "/*_yscb_int*/ SELECT committed_gen FROM _yscb_generation WHERE singleton_id = 1",
         (),
         uri_text,
     )
@@ -510,7 +521,7 @@ def _stg_open_sqlite_conn(
                 timeout=options.busy_timeout_ms / 1000.0,
                 isolation_level=None,
                 check_same_thread=False,
-                cached_statements=0,
+                cached_statements=128,
             )
         else:
             raw_uri = physical_path.path.as_uri()
@@ -525,7 +536,7 @@ def _stg_open_sqlite_conn(
                     timeout=options.busy_timeout_ms / 1000.0,
                     isolation_level=None,
                     check_same_thread=False,
-                    cached_statements=0,
+                    cached_statements=128,
                 )
             except sqlite3.OperationalError:
                 conn = sqlite3.connect(
@@ -534,23 +545,23 @@ def _stg_open_sqlite_conn(
                     timeout=options.busy_timeout_ms / 1000.0,
                     isolation_level=None,
                     check_same_thread=False,
-                    cached_statements=0,
+                    cached_statements=128,
                 )
     except sqlite3.Error as exc:
         raise _stg_translate_db_error(exc, uri_text) from exc
     try:
-        _stg_exec_sql(conn, f"PRAGMA busy_timeout = {options.busy_timeout_ms}", (), uri_text)
+        _stg_exec_sql(conn, f"/*_yscb_int*/ PRAGMA busy_timeout = {options.busy_timeout_ms}", (), uri_text)
         if writable:
             wal_deadline = time.monotonic() + (options.busy_timeout_ms / 1000.0)
             wal_sleep = 0.01
             mode_row: Optional[tuple[object, ...]] = None
             while True:
                 try:
-                    cur_mode = _stg_query_one_sql(conn, "PRAGMA journal_mode", (), uri_text)
+                    cur_mode = _stg_query_one_sql(conn, "/*_yscb_int*/ PRAGMA journal_mode", (), uri_text)
                     if cur_mode is not None and isinstance(cur_mode[0], str) and cur_mode[0].lower() == "wal":
                         mode_row = cur_mode
                         break
-                    mode_row = _stg_query_one_sql(conn, "PRAGMA journal_mode = WAL", (), uri_text)
+                    mode_row = _stg_query_one_sql(conn, "/*_yscb_int*/ PRAGMA journal_mode = WAL", (), uri_text)
                     break
                 except YscbError as exc:
                     if exc.detail.code != ErrorCode.TASK_TIMEOUT or time.monotonic() >= wal_deadline:
@@ -563,18 +574,19 @@ def _stg_open_sqlite_conn(
                     f"Failed to enable WAL mode for '{uri_text}' (got {mode_row!r}).",
                     remediation="Ensure 'storage.local://' resides on a local filesystem supporting SQLite WAL.",
                 )
-        _stg_exec_sql(conn, "PRAGMA synchronous = NORMAL", (), uri_text)
-        _stg_exec_sql(conn, "PRAGMA foreign_keys = ON", (), uri_text)
-        _stg_exec_sql(conn, "PRAGMA temp_store = MEMORY", (), uri_text)
+        _stg_exec_sql(conn, "/*_yscb_int*/ PRAGMA synchronous = NORMAL", (), uri_text)
+        _stg_exec_sql(conn, "/*_yscb_int*/ PRAGMA foreign_keys = ON", (), uri_text)
+        _stg_exec_sql(conn, "/*_yscb_int*/ PRAGMA temp_store = MEMORY", (), uri_text)
+        _stg_exec_sql(conn, "/*_yscb_int*/ PRAGMA cache_size = -32768", (), uri_text)
         if writable:
             _stg_exec_sql(
                 conn,
-                f"PRAGMA wal_autocheckpoint = {options.wal_autocheckpoint_pages}",
+                f"/*_yscb_int*/ PRAGMA wal_autocheckpoint = {options.wal_autocheckpoint_pages}",
                 (),
                 uri_text,
             )
         else:
-            _stg_exec_sql(conn, "PRAGMA query_only = ON", (), uri_text)
+            _stg_exec_sql(conn, "/*_yscb_int*/ PRAGMA query_only = ON", (), uri_text)
     except BaseException:
         _stg_safe_close_conn(conn)
         raise
@@ -698,10 +710,48 @@ _STG_AUTH_MUTATION_ACTIONS: Final[frozenset[int]] = frozenset(
 )
 
 
+_STG_DDL_AUTH_ACTIONS: Final[frozenset[int]] = frozenset(
+    {
+        sqlite3.SQLITE_CREATE_TABLE,
+        sqlite3.SQLITE_DROP_TABLE,
+        sqlite3.SQLITE_ALTER_TABLE,
+        sqlite3.SQLITE_CREATE_INDEX,
+        sqlite3.SQLITE_DROP_INDEX,
+        sqlite3.SQLITE_CREATE_TRIGGER,
+        sqlite3.SQLITE_DROP_TRIGGER,
+        sqlite3.SQLITE_CREATE_VIEW,
+        sqlite3.SQLITE_DROP_VIEW,
+        sqlite3.SQLITE_CREATE_TEMP_TABLE,
+        sqlite3.SQLITE_CREATE_TEMP_INDEX,
+        sqlite3.SQLITE_CREATE_TEMP_TRIGGER,
+        sqlite3.SQLITE_CREATE_TEMP_VIEW,
+        sqlite3.SQLITE_DROP_TEMP_TABLE,
+        sqlite3.SQLITE_DROP_TEMP_INDEX,
+        sqlite3.SQLITE_DROP_TEMP_TRIGGER,
+        sqlite3.SQLITE_DROP_TEMP_VIEW,
+        sqlite3.SQLITE_CREATE_VTABLE,
+        sqlite3.SQLITE_DROP_VTABLE,
+    }
+)
+_STG_INTERNAL_SQL_MARKER: Final[str] = "/*_yscb_int*/"
+
+
+def _stg_reject_internal_sql_marker(clean_sql: str, uri_text: str) -> None:
+    """clean_sql,uri_text -> 拒絕業務 SQL 夾帶內部語句快取隔離前綴 -> 違規拋 YscbError(ACCESS_DENIED)。"""
+    if _STG_INTERNAL_SQL_MARKER in clean_sql:
+        raise YscbError(
+            ErrorCode.ACCESS_DENIED,
+            f"Reserved internal SQL marker forbidden in user statement on '{uri_text}'.",
+            remediation="Remove reserved '/*_yscb_int*/' comments from user SQL statements.",
+        )
+
+
 @dataclass(slots=True)
 class _StgWriteAuthGate:
-    """Authorizer 閘門。Post-init: 預設 allow_internal=True，user_sql_scope 切 False 擋 _yscb_* 與交易指令。"""
+    """Authorizer 閘門與連線級元資料快取。Post-init: 預設 allow_internal=True，user_sql_scope 切 False 擋 _yscb_* 與交易指令。"""
     allow_internal: bool = True
+    ddl_seen: bool = False
+    cached_schema_version: int = -1
 
     @contextmanager
     def internal_scope(self) -> Iterator[None]:
@@ -769,6 +819,8 @@ def _stg_install_write_authorizer(conn: sqlite3.Connection, gate: _StgWriteAuthG
             a2 = arg2.lower() if isinstance(arg2, str) else ""
             if a1.startswith("_yscb_") or a2.startswith("_yscb_"):
                 return sqlite3.SQLITE_DENY
+            if action in _STG_DDL_AUTH_ACTIONS:
+                gate.ddl_seen = True
         return sqlite3.SQLITE_OK
 
     conn.set_authorizer(_auth)
@@ -804,6 +856,7 @@ class _StgWriteLease:
     current_gen: SnapshotGen
     auth_gate: _StgWriteAuthGate = field(default_factory=_StgWriteAuthGate)
     bumped: bool = False
+    saw_temp_ddl: bool = False
     active: bool = True
 
 
@@ -884,7 +937,7 @@ class SnapshotReader:
         with lease.auth_gate.internal_scope():
             rows = _stg_query_all_sql(
                 lease.conn,
-                "SELECT watermark_key, watermark_value FROM _yscb_watermarks ORDER BY watermark_key ASC",
+                "/*_yscb_int*/ SELECT watermark_key, watermark_value FROM _yscb_watermarks ORDER BY watermark_key ASC",
                 (),
                 lease.uri_text,
             )
@@ -903,6 +956,7 @@ class SnapshotReader:
         """SnapshotReader,sql,params -> 統一驗證活躍唯讀租約、非空純 SQL 字串與綁定參數正規化 -> 回傳 (lease, clean_sql, norm_params)。"""
         lease = self._active_lease()
         clean_sql = require_pure_str(sql, "sql", non_empty=True)
+        _stg_reject_internal_sql_marker(clean_sql, lease.uri_text)
         return (lease, clean_sql, _stg_normalize_sql_params(params))
 
     def query_one(self, sql: str, params: SqlParams = ()) -> Optional[SqlRow]:
@@ -951,7 +1005,12 @@ class WriteTransaction:
 
     def _prepare_write_sql(self, sql: str) -> tuple[_StgWriteLease, str]:
         """WriteTransaction,sql:str -> 統一驗證活躍寫入租約與非空純 SQL 字串 -> 回傳 (lease, clean_sql)；失效拋 TEARDOWN_ERROR。"""
-        return (self._active_lease(), require_pure_str(sql, "sql", non_empty=True))
+        lease = self._active_lease()
+        clean_sql = require_pure_str(sql, "sql", non_empty=True)
+        _stg_reject_internal_sql_marker(clean_sql, lease.uri_text)
+        if "temp" in clean_sql.lower():
+            lease.saw_temp_ddl = True
+        return (lease, clean_sql)
 
     def execute(self, sql: str, params: SqlParams = ()) -> int:
         """WriteTransaction,sql:str,params -> 經 _prepare_write_sql 與 _stg_guard_ddl_savepoint 守門執行寫入 -> 回傳異動列數 int。"""
@@ -998,7 +1057,7 @@ class WriteTransaction:
         with lease.auth_gate.internal_scope():
             _stg_exec_sql(
                 lease.conn,
-                "INSERT INTO _yscb_watermarks (watermark_key, watermark_value, updated_at_ns) "
+                "/*_yscb_int*/ INSERT INTO _yscb_watermarks (watermark_key, watermark_value, updated_at_ns) "
                 "VALUES (?, ?, ?) "
                 "ON CONFLICT(watermark_key) DO UPDATE SET "
                 "watermark_value = excluded.watermark_value, "
@@ -1016,7 +1075,7 @@ class WriteTransaction:
         with lease.auth_gate.internal_scope():
             _stg_exec_sql(
                 lease.conn,
-                "DELETE FROM _yscb_watermarks WHERE watermark_key = ?",
+                "/*_yscb_int*/ DELETE FROM _yscb_watermarks WHERE watermark_key = ?",
                 (clean_key,),
                 lease.uri_text,
             )
@@ -1030,7 +1089,7 @@ class WriteTransaction:
         with lease.auth_gate.internal_scope():
             _stg_exec_sql(
                 lease.conn,
-                "UPDATE _yscb_generation SET committed_gen = ?, updated_at_ns = ? WHERE singleton_id = 1",
+                "/*_yscb_int*/ UPDATE _yscb_generation SET committed_gen = ?, updated_at_ns = ? WHERE singleton_id = 1",
                 (next_gen.value, time.time_ns()),
                 lease.uri_text,
             )
@@ -1055,20 +1114,20 @@ def _stg_guard_ddl_savepoint(lease: _StgWriteLease, sql: str) -> Iterator[None]:
         yield
         return
     with lease.auth_gate.internal_scope():
-        _stg_exec_sql(lease.conn, "SAVEPOINT _yscb_stmt_guard", (), lease.uri_text)
+        _stg_exec_sql(lease.conn, "/*_yscb_int*/ SAVEPOINT _yscb_stmt_guard", (), lease.uri_text)
     ok = False
     try:
         yield
         with lease.auth_gate.internal_scope():
             _stg_assert_no_unauthorized_internal_objects(lease.conn, lease.uri_text)
-            _stg_exec_sql(lease.conn, "RELEASE SAVEPOINT _yscb_stmt_guard", (), lease.uri_text)
+            _stg_exec_sql(lease.conn, "/*_yscb_int*/ RELEASE SAVEPOINT _yscb_stmt_guard", (), lease.uri_text)
         ok = True
     finally:
         if not ok:
             with lease.auth_gate.internal_scope():
                 try:
-                    lease.conn.execute("ROLLBACK TO SAVEPOINT _yscb_stmt_guard")
-                    lease.conn.execute("RELEASE SAVEPOINT _yscb_stmt_guard")
+                    lease.conn.execute("/*_yscb_int*/ ROLLBACK TO SAVEPOINT _yscb_stmt_guard")
+                    lease.conn.execute("/*_yscb_int*/ RELEASE SAVEPOINT _yscb_stmt_guard")
                 except sqlite3.Error:
                     pass
 
@@ -1080,7 +1139,7 @@ def _stg_assert_no_unauthorized_internal_objects(conn: sqlite3.Connection, uri_t
     """conn,uri_text -> 查 sqlite_master/temp_master '_yscb_' 僅限兩系統表 -> 回傳 None；違規拋 YscbError(ACCESS_DENIED)。"""
     rows = _stg_query_all_sql(
         conn,
-        "SELECT name, tbl_name FROM sqlite_master "
+        "/*_yscb_int*/ SELECT name, tbl_name FROM sqlite_master "
         "WHERE lower(name) LIKE '_yscb_%' OR lower(tbl_name) LIKE '_yscb_%' "
         "UNION ALL "
         "SELECT name, tbl_name FROM sqlite_temp_master "
@@ -1122,7 +1181,7 @@ def _stg_bootstrap_and_migrate(
 ) -> int:
     """write_conn,steps,uri_text,auth_gate -> BEGIN IMMEDIATE 建表、user_sql_scope 遷移稽核後 COMMIT -> 回傳 int；失敗回滾拋錯。"""
     target_ver = len(steps)
-    _stg_exec_sql(write_conn, "BEGIN IMMEDIATE", (), uri_text)
+    _stg_exec_sql(write_conn, "/*_yscb_int*/ BEGIN IMMEDIATE", (), uri_text)
     committed = False
     try:
         db_ver = _stg_read_user_version(write_conn, uri_text)
@@ -1134,9 +1193,9 @@ def _stg_bootstrap_and_migrate(
             )
         if db_ver == target_ver and _stg_has_initialized_system_tables(write_conn, uri_text):
             return target_ver
-        _stg_exec_sql(write_conn, _STG_CREATE_GEN_TABLE_SQL, (), uri_text)
-        _stg_exec_sql(write_conn, _STG_CREATE_WATERMARKS_TABLE_SQL, (), uri_text)
-        _stg_exec_sql(write_conn, _STG_INIT_GEN_ROW_SQL, (), uri_text)
+        _stg_exec_sql(write_conn, f"/*_yscb_int*/ {_STG_CREATE_GEN_TABLE_SQL}", (), uri_text)
+        _stg_exec_sql(write_conn, f"/*_yscb_int*/ {_STG_CREATE_WATERMARKS_TABLE_SQL}", (), uri_text)
+        _stg_exec_sql(write_conn, f"/*_yscb_int*/ {_STG_INIT_GEN_ROW_SQL}", (), uri_text)
         init_gen = _stg_read_committed_gen(write_conn, uri_text)
         lease = _StgWriteLease(
             conn=write_conn,
@@ -1154,11 +1213,12 @@ def _stg_bootstrap_and_migrate(
                     with auth_gate.user_sql_scope():
                         for stmt_sql in step.sql_statements:
                             if stmt_sql.strip():
+                                _stg_reject_internal_sql_marker(stmt_sql, uri_text)
                                 _stg_exec_sql(write_conn, stmt_sql, (), uri_text)
                         if step.migrate_fn is not None:
                             step.migrate_fn(tx)
                     _stg_assert_no_unauthorized_internal_objects(write_conn, uri_text)
-                    _stg_exec_sql(write_conn, f"PRAGMA user_version = {step.version}", (), uri_text)
+                    _stg_exec_sql(write_conn, f"/*_yscb_int*/ PRAGMA user_version = {step.version}", (), uri_text)
                 except YscbError as exc:
                     if exc.detail.code != ErrorCode.BUSINESS_FAILURE:
                         raise
@@ -1178,12 +1238,12 @@ def _stg_bootstrap_and_migrate(
                     ) from exc
         finally:
             lease.active = False
-        _stg_exec_sql(write_conn, "COMMIT", (), uri_text)
+        _stg_exec_sql(write_conn, "/*_yscb_int*/ COMMIT", (), uri_text)
         committed = True
         # Why: 新建或遷移 WAL 庫後立刻執行一次 checkpoint，將初始 schema 頁刷入主檔並截斷 -wal，
         # 避免 virtiofs/FUSE 上緊接開啟之唯讀連線映射剛初始化之 -shm 觸發 SIGBUS。
         try:
-            _stg_query_one_sql(write_conn, "PRAGMA wal_checkpoint(TRUNCATE)", (), uri_text)
+            _stg_query_one_sql(write_conn, "/*_yscb_int*/ PRAGMA wal_checkpoint(TRUNCATE)", (), uri_text)
         except YscbError:
             pass
         return target_ver
@@ -1373,19 +1433,24 @@ class ModuleDatabase:
             lease: Optional[_StgSnapshotLease] = None
             try:
                 with read_gate.internal_scope():
-                    _stg_exec_sql(conn, "PRAGMA query_only = ON", (), self._uri_text)
-                    _stg_exec_sql(conn, "BEGIN DEFERRED", (), self._uri_text)
+                    _stg_exec_sql(conn, "/*_yscb_int*/ PRAGMA query_only = ON", (), self._uri_text)
+                    _stg_exec_sql(conn, "/*_yscb_int*/ BEGIN DEFERRED", (), self._uri_text)
                     snap_gen = _stg_read_committed_gen(conn, self._uri_text)
-                    vt_rows = _stg_query_all_sql(
-                        conn,
-                        "SELECT name FROM sqlite_master WHERE type = 'table' AND upper(sql) LIKE 'CREATE VIRTUAL TABLE%'",
-                        (),
-                        self._uri_text,
-                    )
-                    for vt_row in vt_rows:
-                        if vt_row and type(vt_row[0]) is str and vt_row[0]:
-                            q_vt = vt_row[0].replace('"', '""')
-                            _stg_query_all_sql(conn, f'SELECT 1 FROM "{q_vt}" WHERE 0', (), self._uri_text)
+                    cur_sv = _stg_read_schema_version(conn, self._uri_text)
+                    if cur_sv != read_gate.cached_schema_version:
+                        vt_rows = _stg_query_all_sql(
+                            conn,
+                            "/*_yscb_int*/ SELECT name FROM sqlite_master WHERE type = 'table' AND upper(sql) LIKE 'CREATE VIRTUAL TABLE%'",
+                            (),
+                            self._uri_text,
+                        )
+                        vtabs = tuple(
+                            vt_row[0] for vt_row in vt_rows if vt_row and type(vt_row[0]) is str and vt_row[0]
+                        )
+                        for vt_name in vtabs:
+                            q_vt = vt_name.replace('"', '""')
+                            _stg_query_all_sql(conn, f'/*_yscb_int*/ SELECT 1 FROM "{q_vt}" WHERE 0', (), self._uri_text)
+                        read_gate.cached_schema_version = cur_sv
                 lease = _StgSnapshotLease(
                     conn=conn,
                     uri_text=self._uri_text,
@@ -1431,11 +1496,13 @@ class ModuleDatabase:
                 try:
                     if cancel_token is not None:
                         cancel_token.raise_if_cancelled()
-                    _stg_exec_sql(write_conn, "BEGIN IMMEDIATE", (), self._uri_text)
+                    _stg_exec_sql(write_conn, "/*_yscb_int*/ BEGIN IMMEDIATE", (), self._uri_text)
                     committed = False
                     lease: Optional[_StgWriteLease] = None
                     try:
                         init_gen = _stg_read_committed_gen(write_conn, self._uri_text)
+                        sv_before = _stg_read_schema_version(write_conn, self._uri_text)
+                        self._write_auth_gate.ddl_seen = False
                         lease = _StgWriteLease(
                             conn=write_conn,
                             uri_text=self._uri_text,
@@ -1448,9 +1515,11 @@ class ModuleDatabase:
                             yield tx
                         if cancel_token is not None:
                             cancel_token.raise_if_cancelled()
-                        _stg_assert_no_unauthorized_internal_objects(write_conn, self._uri_text)
+                        sv_after = _stg_read_schema_version(write_conn, self._uri_text)
+                        if sv_after != sv_before or self._write_auth_gate.ddl_seen or lease.saw_temp_ddl:
+                            _stg_assert_no_unauthorized_internal_objects(write_conn, self._uri_text)
                         lease.active = False
-                        _stg_exec_sql(write_conn, "COMMIT", (), self._uri_text)
+                        _stg_exec_sql(write_conn, "/*_yscb_int*/ COMMIT", (), self._uri_text)
                         committed = True
                     finally:
                         if lease is not None:
@@ -1487,7 +1556,7 @@ class ModuleDatabase:
                         )
                     write_conn = self._write_conn
                 mode = "TRUNCATE" if truncate else "PASSIVE"
-                row = _stg_query_one_sql(write_conn, f"PRAGMA wal_checkpoint({mode})", (), self._uri_text)
+                row = _stg_query_one_sql(write_conn, f"/*_yscb_int*/ PRAGMA wal_checkpoint({mode})", (), self._uri_text)
                 if row is None or len(row) < 3 or type(row[1]) is not int or type(row[2]) is not int:
                     return (0, 0)
                 total_frames = max(0, row[1])

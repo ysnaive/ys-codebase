@@ -8,16 +8,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
+import stat
 import subprocess
 import sys
 import time
 from typing import Final, Mapping, Optional, Sequence
+import zipfile
 
 from core.surface.sdk import HostPath
+from core.surface.sdk.advanced import JsonValue
 
 WORKER_CONTEXT_ENV_KEY: Final[str] = "YSCB_DEV_TEST_WORKER_CONTEXT_FILE"
 _STRIP_SUBPROCESS_ENV_PREFIXES: Final[tuple[str, ...]] = ("PYTHON", "PIP_", "_YSCB_")
@@ -114,12 +118,250 @@ def build_sandbox_env(sandbox_root: Path) -> SandboxEnv:
     )
 
 
+def _is_symlink_or_reparse_path(path: Path) -> bool:
+    """不跟隨連結檢查路徑是否為符號連結或 Windows 重解析點（含 Junction）。"""
+    try:
+        st = os.lstat(str(path))
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if sys.platform == "win32":
+        return bool(st.st_file_attributes & 0x400)
+    return False
+
+
+def _unlink_reparse_safe(raw_path: str) -> None:
+    """安全解除單一符號連結或 Windows 目錄 Junction，絕不遞迴進入連結目標。"""
+    try:
+        os.unlink(raw_path)
+    except FileNotFoundError:
+        return
+    except OSError:
+        try:
+            os.rmdir(raw_path)
+        except FileNotFoundError:
+            return
+
+
+def safe_rmtree_sandbox(target_dir: Path) -> None:
+    """後序迭代刪除沙盒目錄；遇符號連結或 Junction 僅解除連結本身，絕不觸碰宿主目標。"""
+    raw_root = str(target_dir)
+    try:
+        root_st = os.lstat(raw_root)
+    except FileNotFoundError:
+        return
+    if _is_symlink_or_reparse_path(target_dir) or not stat.S_ISDIR(root_st.st_mode):
+        _unlink_reparse_safe(raw_root)
+        return
+
+    stack: list[tuple[str, bool]] = [(raw_root, False)]
+    while stack:
+        cur_dir, visited = stack.pop()
+        if visited:
+            try:
+                os.rmdir(cur_dir)
+            except FileNotFoundError:
+                pass
+            except PermissionError:
+                try:
+                    os.chmod(cur_dir, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+                    os.rmdir(cur_dir)
+                except FileNotFoundError:
+                    pass
+            continue
+        try:
+            st_cur = os.lstat(cur_dir)
+            if not (st_cur.st_mode & stat.S_IWRITE):
+                os.chmod(cur_dir, stat.S_IMODE(st_cur.st_mode) | stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+        except OSError:
+            pass
+        stack.append((cur_dir, True))
+        try:
+            with os.scandir(cur_dir) as entries_it:
+                entries = list(entries_it)
+        except FileNotFoundError:
+            stack.pop()
+            continue
+        for ent in entries:
+            ent_path = ent.path
+            try:
+                is_sym = ent.is_symlink() or _is_symlink_or_reparse_path(Path(ent_path))
+                is_sub_dir = False if is_sym else ent.is_dir(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if is_sym:
+                _unlink_reparse_safe(ent_path)
+            elif is_sub_dir:
+                stack.append((ent_path, False))
+            else:
+                try:
+                    os.unlink(ent_path)
+                except FileNotFoundError:
+                    pass
+                except PermissionError:
+                    try:
+                        os.chmod(ent_path, stat.S_IWRITE | stat.S_IREAD)
+                        os.unlink(ent_path)
+                    except FileNotFoundError:
+                        pass
+
+
 def clone_sandbox_dir(src_root: Path, dst_root: Path) -> SandboxEnv:
-    """自模板沙盒建立完整獨立複本（供 `ISOLATED_SANDBOX` 單測使用）。"""
-    if dst_root.exists():
-        shutil.rmtree(dst_root)
-    shutil.copytree(src_root, dst_root, symlinks=False)
+    """自模板沙盒建立完整獨立複本（供 `ISOLATED_SANDBOX` 單測使用，保留影子供享連結）。"""
+    safe_rmtree_sandbox(dst_root)
+    shutil.copytree(src_root, dst_root, symlinks=True)
     return build_sandbox_env(dst_root)
+
+
+def fast_copy_host_tree(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    skip_top_dirs: frozenset[str] = frozenset(),
+    skip_rel_prefixes: tuple[str, ...] = (),
+    skip_segments: frozenset[str] = frozenset({"__pycache__", ".git", ".pytest_cache"}),
+    skip_suffixes: tuple[str, ...] = (".pyc", ".pyo"),
+) -> int:
+    """於暫存測試沙盒執行免雙 fsync 之高速目錄樹複製（剪枝排除段、跳過符號連結、維持目錄邊界）。"""
+    if _is_symlink_or_reparse_path(src_dir) or _is_symlink_or_reparse_path(dst_dir):
+        raise ValueError(f"Refusing symlink/reparse root in fast_copy_host_tree: {src_dir} -> {dst_dir}")
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    stack: list[tuple[Path, Path, str]] = [(src_dir, dst_dir, "")]
+    while stack:
+        cur_src, cur_dst, rel_prefix = stack.pop()
+        cur_dst.mkdir(parents=True, exist_ok=True)
+        with os.scandir(str(cur_src)) as entries_it:
+            for ent in entries_it:
+                name = ent.name
+                if name in skip_segments:
+                    continue
+                if skip_top_dirs and not rel_prefix and name in skip_top_dirs:
+                    continue
+                rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
+                if skip_rel_prefixes and any(rel_posix == p or rel_posix.startswith(f"{p}/") for p in skip_rel_prefixes):
+                    continue
+                ent_p = Path(ent.path)
+                if ent.is_symlink() or _is_symlink_or_reparse_path(ent_p):
+                    continue
+                if ent.is_dir(follow_symlinks=False):
+                    stack.append((ent_p, cur_dst / name, rel_posix))
+                    continue
+                if name.endswith(skip_suffixes):
+                    continue
+                shutil.copyfile(ent.path, str(cur_dst / name))
+                copied += 1
+    return copied
+
+
+def fast_extract_zip_bytes(
+    zip_bytes: bytes,
+    dst_dir: Path,
+    *,
+    config_dst_dir: Optional[Path] = None,
+) -> int:
+    """免雙 fsync 解包 Zip 位元組至測試沙盒目錄（含嚴格 Zip Slip 守門與 configurable/*.tmpl 剝除）。"""
+    if _is_symlink_or_reparse_path(dst_dir):
+        raise ValueError(f"Refusing symlink/reparse destination in fast_extract_zip_bytes: {dst_dir}")
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    created_dirs: set[Path] = {dst_dir}
+    created_cfg_dirs: set[Path] = set()
+    extracted = 0
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
+        for info in zf.infolist():
+            norm = info.filename.replace("\\", "/")
+            if norm.endswith("/"):
+                continue
+            if not norm or norm.startswith("/") or ":" in norm:
+                raise ValueError(f"Unsafe archive member path rejected: {info.filename!r}")
+            pure = PurePosixPath(norm)
+            if any(part in ("", ".", "..") for part in pure.parts):
+                raise ValueError(f"Path traversal archive member rejected: {info.filename!r}")
+            rel_posix = pure.as_posix()
+            if config_dst_dir is not None and (rel_posix == "configurable" or rel_posix.startswith("configurable/")):
+                sub_rel = rel_posix[len("configurable/") :] if rel_posix.startswith("configurable/") else ""
+                if sub_rel.endswith(".tmpl") and len(sub_rel) > len(".tmpl"):
+                    target_rel = sub_rel[: -len(".tmpl")]
+                    if target_rel and not target_rel.endswith("/"):
+                        cfg_target = config_dst_dir.joinpath(*PurePosixPath(target_rel).parts)
+                        if not cfg_target.exists():
+                            cfg_parent = cfg_target.parent
+                            if cfg_parent not in created_cfg_dirs:
+                                cfg_parent.mkdir(parents=True, exist_ok=True)
+                                created_cfg_dirs.add(cfg_parent)
+                            cfg_target.write_bytes(zf.read(info))
+                continue
+            out_path = dst_dir.joinpath(*pure.parts)
+            out_parent = out_path.parent
+            if out_parent not in created_dirs:
+                out_parent.mkdir(parents=True, exist_ok=True)
+                created_dirs.add(out_parent)
+            out_path.write_bytes(zf.read(info))
+            extracted += 1
+    return extracted
+
+
+def fast_materialize_shadow_venv(
+    dst_env_dir: Path,
+    *,
+    metadata: Mapping[str, JsonValue],
+    host_site_packages_dirs: Sequence[Path],
+    host_python_path: Path,
+) -> bool:
+    """建立免子行程輕量影子 Tier 1 venv（POSIX 零拷貝 symlink 直譯器，失敗自動降級複製），不通過則回 False 走完整 EnvBuilder。"""
+    is_win = sys.platform == "win32"
+    bin_dir = dst_env_dir / ("Scripts" if is_win else "bin")
+    site_dir = (
+        dst_env_dir / "Lib" / "site-packages"
+        if is_win
+        else dst_env_dir / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    )
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    site_dir.mkdir(parents=True, exist_ok=True)
+
+    if is_win:
+        host_scripts = host_python_path.parent
+        host_cfg = host_scripts.parent / "pyvenv.cfg"
+        if not host_cfg.is_file() or not host_python_path.is_file():
+            return False
+        shutil.copy2(str(host_cfg), str(dst_env_dir / "pyvenv.cfg"))
+        shutil.copy2(str(host_python_path), str(bin_dir / "python.exe"))
+        for extra_name in ("pythonw.exe",):
+            cand = host_scripts / extra_name
+            if cand.is_file():
+                shutil.copy2(str(cand), str(bin_dir / extra_name))
+        with os.scandir(str(host_scripts)) as sc_it:
+            for ent in sc_it:
+                if ent.is_file() and ent.name.lower().endswith(".dll"):
+                    shutil.copy2(ent.path, str(bin_dir / ent.name))
+    else:
+        base_exe = Path(sys.executable)
+        py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+        cfg_txt = (
+            f"home = {base_exe.parent}\n"
+            "include-system-site-packages = false\n"
+            f"version = {py_ver}\n"
+            f"executable = {base_exe.resolve()}\n"
+        )
+        (dst_env_dir / "pyvenv.cfg").write_text(cfg_txt, encoding="utf-8")
+        dst_py = bin_dir / "python"
+        dst_py3 = bin_dir / "python3"
+        try:
+            os.symlink(str(base_exe), str(dst_py))
+            os.symlink("python", str(dst_py3))
+        except OSError:
+            if dst_py.is_symlink() or dst_py.exists():
+                _unlink_reparse_safe(str(dst_py))
+            shutil.copy2(str(base_exe), str(dst_py))
+
+    (dst_env_dir / ".yscb_env_meta.json").write_text(
+        json.dumps(dict(metadata), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    pth_lines = "".join(f"import site; site.addsitedir({str(sp)!r})\n" for sp in host_site_packages_dirs)
+    (site_dir / "_yscb_host_venv.pth").write_text(pth_lines, encoding="utf-8")
+    return True
 
 
 def require_worker_context() -> WorkerContext:

@@ -240,6 +240,74 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
             v2, _s2, _f2, _i2, lbl2 = _evaluate_step_gates(None, SemanticUri("workflow.plans", "p"), step_snap, spec_multi, (step_snap,))  # type: ignore[arg-type]
         self.assertEqual((v2, lbl2), ("FAIL", None))
 
+    def test_region_cache_scope_deduplicates_ast_queries(self) -> None:
+        from core.surface.sdk import TaskOutcome
+        from yscb.ast.sdk import FileRegionsResult, QueryRegionsInput, QueryRegionsOutput, Span, SyntaxRegion
+        from agents_workflow.ast_adapter import (
+            MarkdownRegionItem,
+            begin_region_cache_scope,
+            query_markdown_regions_chunked,
+        )
+
+        calls: list[QueryRegionsInput] = []
+
+        class _FakeCtx:
+            def call(self, _ref: object, req: QueryRegionsInput) -> TaskOutcome[QueryRegionsOutput]:
+                calls.append(req)
+                results = tuple(
+                    FileRegionsResult(
+                        target=it.target,
+                        language="markdown",
+                        content_hash=f"h:{len(it.inline_content or '')}",
+                        regions=(
+                            SyntaxRegion(
+                                kind="fenced_code_block",
+                                span=Span(start_byte=0, end_byte=4, start_line=1, start_col=1, end_line=1, end_col=5),
+                            ),
+                        ),
+                    )
+                    for it in req.items
+                )
+                return TaskOutcome(ok=True, value=QueryRegionsOutput(results=results))
+
+        fake_ctx = _FakeCtx()
+        md_a = "# Title\n\n## 1. Spec\nBody A\n"
+        md_b = "# Title\n\n## 2. Arch\nBody B\n"
+
+        with begin_region_cache_scope():
+            # Batch with duplicate content only sends 1 item to AST
+            r1 = query_markdown_regions_chunked(
+                fake_ctx,  # type: ignore[arg-type]
+                (MarkdownRegionItem("doc1.md", md_a), MarkdownRegionItem("doc1_copy.md", md_a)),
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(calls[0].items), 1)
+            self.assertEqual(set(r1.keys()), {"doc1.md", "doc1_copy.md"})
+            self.assertEqual(r1["doc1_copy.md"].target, "doc1_copy.md")
+
+            # Nested scope & repeated call with identical content hits cache (0 new AST calls)
+            with begin_region_cache_scope():
+                r2 = query_markdown_regions_chunked(
+                    fake_ctx,  # type: ignore[arg-type]
+                    (MarkdownRegionItem("__doc__.md", md_a),),
+                )
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(r2["__doc__.md"].regions), 1)
+
+            # Distinct content triggers a single new AST call for only the uncached item
+            r3 = query_markdown_regions_chunked(
+                fake_ctx,  # type: ignore[arg-type]
+                (MarkdownRegionItem("doc1.md", md_a), MarkdownRegionItem("doc2.md", md_b)),
+            )
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls[1].items), 1)
+            self.assertEqual(calls[1].items[0].target, "doc2.md")
+            self.assertEqual(set(r3.keys()), {"doc1.md", "doc2.md"})
+
+        # Outside scope, cache is cleared and fresh AST call runs
+        query_markdown_regions_chunked(fake_ctx, (MarkdownRegionItem("doc1.md", md_a),))  # type: ignore[arg-type]
+        self.assertEqual(len(calls), 3)
+
 
 class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
     """End-to-end sandbox tests for Plan DAG state machine, anti-tamper, handoff, override, archive, and backlog."""
@@ -398,6 +466,11 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             sch_dr = assert_outcome_ok(self, cli.call(sch_ref, PlanSearchInput(query="Restored context", dr_only=True, limit=1)))
             self.assertEqual(len(sch_dr.matches), 1)
             self.assertIn("DR-99", sch_dr.matches[0])
+            sch_filt = assert_outcome_ok(self, cli.call(sch_ref, PlanSearchInput(query="Restored context", plan_filter="alpha")))
+            self.assertTrue(len(sch_filt.matches) > 0)
+            self.assertTrue(all("alpha" in m for m in sch_filt.matches))
+            sch_no_arc = assert_outcome_ok(self, cli.call(sch_ref, PlanSearchInput(query="Restored context", include_archived=False)))
+            self.assertEqual(sch_no_arc.matches, ())
             assert_outcome_ok(self, cli.call(act_ref, PlanSetActiveInput(selector="none")))
 
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)

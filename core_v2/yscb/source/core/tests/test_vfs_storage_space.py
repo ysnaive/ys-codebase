@@ -4231,6 +4231,9 @@ class TestVfsStorageSpace(LogicalTestFixture):
     def test_task04_fts5_and_incremental_patch_paths(self) -> None:
         _verify_task04_fts5_and_incremental_patch_paths(self.temp_dir)
 
+    def test_storage_and_space_performance_invariants(self) -> None:
+        _verify_storage_and_space_performance_invariants(self.temp_dir)
+
 
 def _verify_readonly_policy_preserves_posix_exec_bits(base_root: Path) -> None:
     ro_dir = base_root / "ro_exec_bits"
@@ -4528,3 +4531,136 @@ def _verify_task04_fts5_and_incremental_patch_paths(base_root: Path) -> None:
         with mock.patch("core.filesystem.space.registry.os.scandir", side_effect=_counting_scandir):
             _ = c4_scanner.patch_paths(frozenset({HostPath(gi_file)}))
         check(scandir_calls[0] > 0, "Expected .gitignore mutation to trigger fallback scan")
+
+
+def _verify_storage_and_space_performance_invariants(base_root: Path) -> None:
+    import core.filesystem.storage.database as db_mod
+    import core.filesystem.space.scanner as scanner_mod
+
+    ws = base_root / "perf_storage_space"
+    fx = _provision_vfs_hub(ws)
+    proj_hp = fx.project_root
+    if proj_hp is None:
+        raise RuntimeError("Expected project_root")
+    kern = fx.hub.for_kernel()
+
+    # 1. ModuleDatabase: cache_size=-32768, schema_version vtab cache, DDL-only audit, cached_statements authorizer isolation
+    with ModuleDatabase(
+        kern,
+        "storage.local://core/perf_db.db",
+        migrations=(
+            SchemaMigration(
+                version=1,
+                description="Init items and FTS5 table",
+                sql_statements=(
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+                    "CREATE VIRTUAL TABLE docs_fts USING fts5(body)",
+                ),
+            ),
+        ),
+    ) as perf_db:
+        with perf_db._write_auth_gate.internal_scope():
+            cs_row = perf_db._write_conn.execute("PRAGMA cache_size").fetchone()
+        check(cs_row == (-32768,), f"Expected PRAGMA cache_size = -32768, got {cs_row!r}")
+        with perf_db.read_snapshot() as r0:
+            check(r0.committed_gen() == SnapshotGen(0))
+
+        audit_calls = [0]
+        orig_audit = db_mod._stg_assert_no_unauthorized_internal_objects
+
+        def _spy_audit(conn, uri_text):
+            audit_calls[0] += 1
+            return orig_audit(conn, uri_text)
+
+        with mock.patch.object(db_mod, "_stg_assert_no_unauthorized_internal_objects", side_effect=_spy_audit):
+            with perf_db.write_transaction() as tx:
+                tx.execute("INSERT INTO items (id, name) VALUES (?, ?)", (1, "alpha"))
+                tx.execute("INSERT INTO docs_fts (body) VALUES (?)", ("hello perf world",))
+            check(audit_calls[0] == 0, f"Pure DML write_transaction unexpectedly ran internal-object audit: {audit_calls[0]}")
+
+            with perf_db.write_transaction() as tx:
+                tx.execute("CREATE TABLE extra_tbl (k TEXT)")
+            check(audit_calls[0] == 1, f"DDL write_transaction must run internal-object audit: {audit_calls[0]}")
+
+            with perf_db.write_transaction() as tx:
+                tx.execute("CREATE TEMP TABLE tmp_ok (k TEXT)")
+            check(audit_calls[0] == 2, f"TEMP DDL write_transaction must run internal-object audit: {audit_calls[0]}")
+
+        # Authorizer isolation must remain airtight with cached_statements=128
+        with perf_db.write_transaction() as tx:
+            expect_yscb_code(lambda: tx.execute("COMMIT"), ErrorCode.ACCESS_DENIED)
+            expect_yscb_code(lambda: tx.execute("/*_yscb_int*/ COMMIT"), ErrorCode.ACCESS_DENIED)
+            expect_yscb_code(lambda: tx.execute("DELETE FROM _yscb_watermarks WHERE watermark_key = ?", ("k",)), ErrorCode.ACCESS_DENIED)
+        with perf_db.read_snapshot() as snap:
+            expect_yscb_code(lambda: snap.query_all("ROLLBACK"), ErrorCode.ACCESS_DENIED)
+            expect_yscb_code(lambda: snap.query_all("/*_yscb_int*/ SELECT 1"), ErrorCode.ACCESS_DENIED)
+
+        # Virtual table discovery in read_snapshot() is cached per PRAGMA schema_version
+        master_scans = [0]
+        orig_qall = db_mod._stg_query_all_sql
+
+        def _spy_qall(conn, sql, params, uri_text):
+            if "CREATE VIRTUAL TABLE%" in sql:
+                master_scans[0] += 1
+            return orig_qall(conn, sql, params, uri_text)
+
+        with mock.patch.object(db_mod, "_stg_query_all_sql", side_effect=_spy_qall):
+            for _ in range(3):
+                with perf_db.read_snapshot() as snap:
+                    hit = snap.query_all("SELECT body FROM docs_fts WHERE docs_fts MATCH ?", ("perf",))
+                    check(hit == [("hello perf world",)], f"FTS5 query failed under vtab cache: {hit}")
+            check(master_scans[0] == 0, f"Pooled reader re-scanned sqlite_master despite unchanged schema_version: {master_scans[0]}")
+            with perf_db.write_transaction() as tx:
+                tx.execute("CREATE VIRTUAL TABLE docs_fts2 USING fts5(title)")
+                tx.execute("INSERT INTO docs_fts2 (title) VALUES (?)", ("second",))
+            with perf_db.read_snapshot() as snap:
+                hit2 = snap.query_all("SELECT title FROM docs_fts2 WHERE docs_fts2 MATCH ?", ("second",))
+                check(hit2 == [("second",)], f"New FTS5 table failed after schema_version bump: {hit2}")
+            check(master_scans[0] == 1, f"Expected exactly 1 sqlite_master refresh after schema_version bump: {master_scans[0]}")
+
+    # 2. SpaceScanner 0-change Merkle reuse, _patch_paths_locked non-matching fast exit, and SpaceRegistry.iter_raw_files
+    src_a = proj_hp.path / "src_a"
+    other_b = proj_hp.path / "other_b"
+    src_a.mkdir(parents=True, exist_ok=True)
+    other_b.mkdir(parents=True, exist_ok=True)
+    (src_a / "m1.py").write_text("x = 1\n", encoding="utf-8")
+    (other_b / "notes.md").write_text("# hi\n", encoding="utf-8")
+
+    with ModuleDatabase(kern, "storage.local://core/space/perf_space.db") as sp_db:
+        sp_reg = SpaceRegistry(
+            kern,
+            sp_db,
+            static_specs=(
+                SpaceSpec(
+                    space_id=SpaceId("project", "only_a"),
+                    entries=(SemanticUri.parse("project://src_a"),),
+                    include=("*.py",),
+                    watch=True,
+                ),
+            ),
+        )
+        # iter_raw_files must NOT invoke spc_compute_file_hash
+        with mock.patch("core.filesystem.space.registry.spc_compute_file_hash", side_effect=AssertionError("unexpected hash")):
+            raw_entries = list(sp_reg.iter_raw_files("project/only_a"))
+        check(
+            len(raw_entries) == 1 and str(raw_entries[0].rel_path) == "src_a/m1.py" and raw_entries[0].content_hash == "",
+            f"iter_raw_files returned unexpected entries: {raw_entries}",
+        )
+
+        sc = SpaceScanner(sp_reg, sp_db)
+        b1 = sc.scan("project/only_a")
+        check(b1.has_changes and b1.merkle_root != "", f"Initial scan failed: {b1}")
+
+        # Wait past racy-clean window so 0-change rescan reuses previous merkle_root without recomputing
+        time.sleep(0.03)
+        with mock.patch.object(scanner_mod, "spc_compute_merkle_root", side_effect=AssertionError("unexpected merkle recompute")):
+            b2 = sc.scan("project/only_a")
+        check(
+            (not b2.has_changes) and b2.merkle_root == b1.merkle_root and b2.to_gen == b1.to_gen,
+            f"0-change scan did not reuse merkle_root: b1={b1}, b2={b2}",
+        )
+
+        # _patch_paths_locked skips loading space_files from SQLite for non-matching paths
+        with mock.patch.object(scanner_mod, "_read_stored_files", side_effect=AssertionError("unexpected full space_files load")):
+            non_match = sc.patch_paths(frozenset({HostPath(other_b / "notes.md")}))
+        check(non_match == (), f"Expected empty patch_paths result for non-matching path: {non_match}")

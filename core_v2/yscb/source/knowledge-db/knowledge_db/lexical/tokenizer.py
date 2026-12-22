@@ -9,10 +9,10 @@ from typing import Final
 _CJK_OR_WORD_RE: Final[re.Pattern[str]] = re.compile(
     r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\uffef]+|[A-Za-z0-9_]+"
 )
-_CJK_SPAN_RE: Final[re.Pattern[str]] = re.compile(r"^[\u4e00-\u9fff\u3400-\u4dbf\uf900-\uffef]+$")
 _CAMEL_BOUNDARY_1: Final[re.Pattern[str]] = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _CAMEL_BOUNDARY_2: Final[re.Pattern[str]] = re.compile(r"([a-z0-9])([A-Z])")
 _NON_ALNUM_RE: Final[re.Pattern[str]] = re.compile(r"[^a-zA-Z0-9]+")
+_IDENT_CACHE_MAXSIZE: Final[int] = 16_384
 
 DEFAULT_STOPWORDS: Final[frozenset[str]] = frozenset(
     {
@@ -29,7 +29,7 @@ DEFAULT_STOPWORDS: Final[frozenset[str]] = frozenset(
 class MultilingualTokenizer:
     """Deterministic code + CJK tokenizer supporting compound identifiers and CJK unigram+bigram."""
 
-    __slots__ = ("_stopwords", "_keep_original_identifier")
+    __slots__ = ("_stopwords", "_keep_original_identifier", "_ident_cache")
 
     def __init__(
         self,
@@ -39,6 +39,7 @@ class MultilingualTokenizer:
     ) -> None:
         self._stopwords = stopwords
         self._keep_original_identifier = keep_original_identifier
+        self._ident_cache: dict[str, tuple[str, ...]] = {}
 
     def tokenize(self, text: str) -> tuple[str, ...]:
         """Tokenize mixed English/code identifiers and CJK spans into normalized lowercase tokens."""
@@ -47,32 +48,41 @@ class MultilingualTokenizer:
         out: list[str] = []
         for match in _CJK_OR_WORD_RE.finditer(text):
             chunk = match.group(0)
-            if _CJK_SPAN_RE.match(chunk):
+            if not chunk.isascii():
                 self._emit_cjk(chunk, out)
             else:
-                self._emit_identifier(chunk, out)
+                out.extend(self._split_identifier_cached(chunk))
         return tuple(out)
 
     def _emit_cjk(self, span: str, out: list[str]) -> None:
         n = len(span)
+        stops = self._stopwords
         for ch in span:
-            if ch not in self._stopwords:
+            if ch not in stops:
                 out.append(ch)
         for idx in range(n - 1):
             out.append(span[idx : idx + 2])
 
-    def _emit_identifier(self, raw_ident: str, out: list[str]) -> None:
+    def _split_identifier_cached(self, raw_ident: str) -> tuple[str, ...]:
+        cached = self._ident_cache.get(raw_ident)
+        if cached is not None:
+            return cached
         spaced = _CAMEL_BOUNDARY_1.sub(r"\1 \2", raw_ident)
         spaced = _CAMEL_BOUNDARY_2.sub(r"\1 \2", spaced)
+        stops = self._stopwords
         raw_parts = [p.lower() for p in _NON_ALNUM_RE.split(spaced) if p]
-        filtered = [p for p in raw_parts if len(p) >= 2 and p not in self._stopwords]
+        filtered = [p for p in raw_parts if len(p) >= 2 and p not in stops]
         if not filtered and raw_parts:
-            filtered = [p for p in raw_parts if p not in self._stopwords]
-        out.extend(filtered)
+            filtered = [p for p in raw_parts if p not in stops]
         if self._keep_original_identifier and len(raw_parts) > 1:
             joined = _NON_ALNUM_RE.sub("", raw_ident).lower()
-            if joined and joined not in self._stopwords and joined not in filtered:
-                out.append(joined)
+            if joined and joined not in stops and joined not in filtered:
+                filtered.append(joined)
+        result = tuple(filtered)
+        if len(self._ident_cache) >= _IDENT_CACHE_MAXSIZE:
+            self._ident_cache.clear()
+        self._ident_cache[raw_ident] = result
+        return result
 
 
 _DEFAULT_TOKENIZER: Final[MultilingualTokenizer] = MultilingualTokenizer()

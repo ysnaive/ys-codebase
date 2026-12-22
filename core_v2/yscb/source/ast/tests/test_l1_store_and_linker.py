@@ -4,15 +4,26 @@ from __future__ import annotations
 
 from pathlib import Path
 import sqlite3
+import time
+from types import SimpleNamespace
 
+from core.surface.sdk import CancellationToken, ErrorCode, YscbError
 from core.surface.sdk.advanced import TaskId
 from dev.testing import LogicalTestFixture, TestRequirement, WorkspaceTestFixture, assert_outcome_ok, requires
 
-from ast_engine.grammar_registry import GrammarRegistry
+from ast_engine.engine import (
+    _expand_polymorphic_overrides,
+    _query_unresolved_edges_for_seeds,
+    _traverse_edges_from_snapshot,
+)
+from ast_engine.grammar_registry import GrammarRegistry, parse_tree_bytes
+from ast_engine.hashing import build_cst_token_stream, compute_cst_semantic_hash, hash_cst_token_slice
 from ast_engine.link_types import LinkFileRecord, LinkRawEdge, LinkSymbolHeader
 from ast_engine.linker import run_full_4pass_link
 from ast_engine.models import (
+    AstConfig,
     AstContributesSpec,
+    CallableDetail,
     EdgeKind,
     ImportSpec,
     LanguageSpec,
@@ -20,7 +31,13 @@ from ast_engine.models import (
     ResolutionStatus,
     Span,
     SymbolFoldingSpec,
+    SymbolNode,
+    TraverseDirection,
+    TraverseEdgesInput,
+    TypeDetail,
+    ValueDetail,
 )
+from ast_engine.store import AST_SCHEMA_MIGRATIONS, AstStore, encode_detail_json
 import yscb.ast.sdk as ast_sdk
 
 
@@ -212,6 +229,337 @@ class TestLinker4PassLogical(LogicalTestFixture):
                 ("mod_a/util.h::go(int, int)", "mod_a/util.cpp::go(int, int)"),
             },
         )
+
+
+class TestL1StoreAndLinkerPerf(LogicalTestFixture):
+    """Performance and SQLite chunking regression tests for AST 2.0 linker, store, and traversal."""
+
+    def test_large_scale_csharp_like_linker_perf(self) -> None:
+        sp = Span(0, 20, 1, 0, 1, 20)
+        reg = GrammarRegistry.from_contributes(
+            AstContributesSpec(
+                languages={
+                    "csharp": LanguageSpec(
+                        extensions=(".cs",),
+                        receiver_aliases=ReceiverAliasesSpec(self_aliases=("this",), super_aliases=("base",)),
+                        symbol_folding=SymbolFoldingSpec(partial_modifier="partial"),
+                    )
+                }
+            )
+        )
+        ext_usings = tuple(
+            ImportSpec(ns.rsplit(".", 1)[-1], ns, sp, relative_level=0, flags=("wildcard",))
+            for ns in (
+                "System",
+                "System.Collections.Generic",
+                "System.Linq",
+                "System.Text",
+                "System.Threading.Tasks",
+                "System.IO",
+                "System.Net.Http",
+                "System.Diagnostics",
+                "System.Runtime.CompilerServices",
+                "System.Text.Json",
+            )
+        )
+        bcl_calls = (
+            "Console.WriteLine", "String.IsNullOrEmpty", "Task.WhenAll", "JsonSerializer.Serialize",
+            "Math.Max", "Enumerable.Range", "Path.Combine", "Debug.Assert", "Guid.NewGuid", "Convert.ToInt32",
+        )
+        files: dict[str, LinkFileRecord] = {}
+
+        # 5-level MRO chain: Base0 <- Base1 <- Base2 <- Base3 <- Base4
+        for depth in range(5):
+            fp = f"src/Base{depth}.cs"
+            cls_id = f"{fp}::App.Base{depth}"
+            bases = (f"Base{depth - 1}",) if depth > 0 else ()
+            syms = [
+                LinkSymbolHeader(cls_id, fp, None, f"Base{depth}", f"App.Base{depth}", ("App",), "class", "csharp", True, "public", True, False, sp, bases=bases),
+            ]
+            if depth == 0:
+                syms.append(
+                    LinkSymbolHeader(f"{fp}::App.Base0.CoreRun", fp, cls_id, "CoreRun", "App.Base0.CoreRun", ("App", "Base0"), "method", "csharp", True, "public", False, False, sp, arg_count=0)
+                )
+            for k in range(8):
+                syms.append(
+                    LinkSymbolHeader(f"{fp}::App.Base{depth}.H{k}", fp, cls_id, f"H{k}", f"App.Base{depth}.H{k}", ("App", f"Base{depth}"), "method", "csharp", True, "public", False, False, sp, arg_count=1)
+                )
+            files[fp] = LinkFileRecord(fp, "/source", "csharp", True, False, f"db{depth}", (f"Base{depth}",), ext_usings, tuple(syms), ())
+
+        # 1,495 C# files (~15,000 total symbols, 10 external usings/file, 30 unresolved BCL calls/file, partial classes)
+        for i in range(1495):
+            fp = f"src/Mod{i:04d}.cs"
+            is_part = i < 20
+            cls_name = "SharedHost" if is_part else f"Svc{i}"
+            cls_fqn = f"App.{cls_name}"
+            cls_id = f"{fp}::{cls_fqn}"
+            syms = [
+                LinkSymbolHeader(cls_id, fp, None, cls_name, cls_fqn, ("App",), "class", "csharp", True, "public", True, is_part, sp, bases=("Base4",)),
+                LinkSymbolHeader(f"{fp}::{cls_fqn}._dep", fp, cls_id, "_dep", f"{cls_fqn}._dep", ("App", cls_name), "field", "csharp", True, "private", False, False, sp, type_expr="Base0"),
+            ]
+            for m in range(8):
+                syms.append(
+                    LinkSymbolHeader(f"{fp}::{cls_fqn}.M{m}", fp, cls_id, f"M{m}", f"{cls_fqn}.M{m}", ("App", cls_name), "method", "csharp", True, "public", False, False, sp, arg_count=1)
+                )
+            src_m = f"{fp}::{cls_fqn}.M0"
+            raw_edges: list[LinkRawEdge] = [
+                LinkRawEdge(0, src_m, "this.CoreRun", EdgeKind.CALLS, True, sp, arg_count=0),
+                LinkRawEdge(1, src_m, "Base0.CoreRun", EdgeKind.CALLS, True, sp, arg_count=0),
+            ]
+            for c_idx in range(30):
+                bcl = bcl_calls[c_idx % len(bcl_calls)]
+                expr = bcl if c_idx < 15 else f"{bcl}Ex{c_idx}"
+                raw_edges.append(LinkRawEdge(2 + c_idx, src_m, expr, EdgeKind.CALLS, True, sp, arg_count=1))
+            files[fp] = LinkFileRecord(fp, "/source", "csharp", True, False, f"d{i}", (cls_name,), ext_usings, tuple(syms), tuple(raw_edges))
+
+        t0 = time.monotonic()
+        out = run_full_4pass_link(files, reg)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 5.0, f"1,500-file C# 4-pass link took {elapsed:.3f}s (limit 5.0s)")
+
+        # Verify edge resolution accuracy
+        sample_edges = [e for e in out.edges_by_file["src/Mod0500.cs"] if e.edge_kind == EdgeKind.CALLS]
+        by_expr = {e.target_expr: e for e in sample_edges}
+        self.assertEqual(by_expr["this.CoreRun"].resolution_status, ResolutionStatus.RESOLVED)
+        self.assertEqual(by_expr["this.CoreRun"].target_id, "src/Base0.cs::App.Base0.CoreRun")
+        self.assertEqual(by_expr["Base0.CoreRun"].resolution_status, ResolutionStatus.RESOLVED)
+        self.assertEqual(by_expr["Base0.CoreRun"].target_id, "src/Base0.cs::App.Base0.CoreRun")
+        self.assertEqual(by_expr["Console.WriteLine"].resolution_status, ResolutionStatus.UNRESOLVED)
+        self.assertEqual(len(out.folded_groups), 20)
+        merges_0 = [e for e in out.edges_by_file["src/Mod0000.cs"] if e.edge_kind == EdgeKind.MERGES_WITH]
+        self.assertEqual(len(merges_0), 19)
+
+        # Verify cooperative cancellation inside run_full_4pass_link
+        tok = CancellationToken()
+        tok.cancel()
+        with self.assertRaises(YscbError) as cm_cancel:
+            run_full_4pass_link(files, reg, cancel_token=tok)
+        self.assertEqual(cm_cancel.exception.detail.code, ErrorCode.TASK_CANCELLED)
+
+    def test_traverse_and_body_only_over_1000_symbols_chunking(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        try:
+            for mig in AST_SCHEMA_MIGRATIONS:
+                for stmt in mig.sql_statements:
+                    conn.execute(stmt)
+            idx_names = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+            }
+            self.assertIn("idx_folded_file", idx_names)
+            self.assertIn("idx_sym_file_byte", idx_names)
+
+            class _MemAdapter:
+                def committed_gen(self) -> object:
+                    return SimpleNamespace(value=1)
+
+                def query_all(self, sql: str, params: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
+                    return conn.execute(sql, params).fetchall()
+
+                def query_one(self, sql: str, params: tuple[object, ...] = ()) -> tuple[object, ...] | None:
+                    return conn.execute(sql, params).fetchone()
+
+                def execute(self, sql: str, params: tuple[object, ...] = ()) -> None:
+                    conn.execute(sql, params)
+
+                def executemany(self, sql: str, seq: list[tuple[object, ...]]) -> None:
+                    conn.executemany(sql, seq)
+
+            n_targets = 1250
+            file_rows: list[tuple[object, ...]] = [
+                ("pkg/hub.py", "/source", "python", 1, "h_hub", "d_hub", "s_hub", 0, "", "[]", "[]", 1, 1)
+            ]
+            sym_rows: list[tuple[object, ...]] = [
+                (
+                    "pkg/hub.py::hub", "pkg/hub.py", None, "hub", "hub", "[]", "function", "python",
+                    1, "public", 1, 0, 0, 20, 1, 0, 2, 0, 2, "", "", None,
+                )
+            ]
+            edge_rows: list[tuple[object, ...]] = []
+            raw_edges: list[LinkRawEdge] = []
+            sp = Span(0, 10, 1, 0, 1, 10)
+            for i in range(n_targets):
+                fp = f"pkg/f{i:04d}.py"
+                fn = f"fn_{i}"
+                sid = f"{fp}::{fn}"
+                file_rows.append((fp, "/source", "python", 1, f"h{i}", f"d{i}", f"s{i}", 0, "", "[]", "[]", 1, 1))
+                sym_rows.append(
+                    (sid, fp, None, fn, fn, "[]", "function", "python", 1, "public", 1, 0, 0, 10, 1, 0, 1, 10, 1, "", "", None)
+                )
+                edge_rows.append(
+                    ("pkg/hub.py", 0, i, 0, "pkg/hub.py::hub", sid, fp, "calls", 1, fn, 0, "resolved", 0, 10, 1, 0, 1, 10, fn)
+                )
+                raw_edges.append(LinkRawEdge(i, "pkg/hub.py::hub", fn, EdgeKind.CALLS, True, sp, arg_count=0))
+
+            conn.executemany(
+                "INSERT INTO files (file_path, space_key, language, is_code_domain, content_hash, decl_sig_hash, "
+                "semantic_hash, is_barrel, module_doc_summary, exported_json, raw_imports_json, file_gen, updated_at_ns) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                file_rows,
+            )
+            conn.executemany(
+                "INSERT INTO symbols (symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language, "
+                "is_code_domain, visibility, is_exported, is_partial, start_byte, end_byte, start_line, start_col, "
+                "end_line, end_col, line_count, doc_summary, semantic_hash, detail_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                sym_rows,
+            )
+            conn.executemany(
+                "INSERT INTO edges (source_file, is_synthetic, edge_ord, target_ord, source_id, target_id, target_file, "
+                "edge_kind, is_code_edge, target_expr, arg_count, resolution_status, start_byte, end_byte, start_line, "
+                "start_col, end_line, end_col, snippet) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                edge_rows,
+            )
+            conn.commit()
+
+            adapter = _MemAdapter()
+            tr_out = _traverse_edges_from_snapshot(
+                adapter,  # type: ignore[arg-type]
+                TraverseEdgesInput(
+                    seeds=("pkg/hub.py::hub",),
+                    direction=TraverseDirection.OUT,
+                    edge_kinds=(EdgeKind.CALLS,),
+                    depth=2,
+                    limit=1500,
+                ),
+                AstConfig(max_traverse_nodes=1500),
+                (),
+                is_stale=False,
+                pending_dirty=0,
+            )
+            self.assertEqual(tr_out.resolution_status, ResolutionStatus.RESOLVED)
+            self.assertFalse(tr_out.truncated)
+            self.assertEqual(len(tr_out.layers), 1)
+            self.assertEqual(len(tr_out.layers[0].nodes), n_targets)
+            self.assertEqual(len(tr_out.edges), n_targets)
+
+            hub_rec = LinkFileRecord(
+                "pkg/hub.py",
+                "/source",
+                "python",
+                True,
+                False,
+                "d_hub",
+                ("hub",),
+                (),
+                (
+                    LinkSymbolHeader(
+                        "pkg/hub.py::hub", "pkg/hub.py", None, "hub", "hub", (), "function", "python",
+                        True, "public", True, False, sp, arg_count=0,
+                    ),
+                ),
+                tuple(raw_edges),
+            )
+            store = AstStore(lambda: None)  # type: ignore[arg-type, return-value]
+            ctx_files, _ctx_binds, _peers, _pairs = store.load_body_only_context(
+                adapter,  # type: ignore[arg-type]
+                {"pkg/hub.py": hub_rec},
+            )
+            self.assertEqual(len(ctx_files), n_targets + 1)
+        finally:
+            conn.close()
+
+    def test_polymorphic_bfs_unresolved_pushdown_and_cst_hash_parity(self) -> None:
+        # 1. Verify single-pass CstTokenStream slicing is bit-identical to recursive compute_cst_semantic_hash
+        py_src = (
+            '"""Module doc."""\n'
+            "class Svc:\n"
+            '    """Class doc."""\n'
+            "    def run(self, x: int) -> int:\n"
+            '        """Method doc."""\n'
+            "        # inline comment\n"
+            "        return x + 1\n"
+        ).encode("utf-8")
+        reg = GrammarRegistry.from_contributes(
+            AstContributesSpec(
+                languages={"python": LanguageSpec(name="Python", extensions=(".py",), grammar="tree_sitter_python")}
+            )
+        )
+        ts_lang = reg.load_ts_language("tree_sitter_python")
+        tree = parse_tree_bytes(ts_lang, py_src, parser=reg.get_parser("tree_sitter_python"))
+        stream = build_cst_token_stream(tree.root_node, py_src)
+        self.assertIsNotNone(stream)
+        assert stream is not None
+        self.assertEqual(stream.full_hash(), compute_cst_semantic_hash(tree.root_node, py_src))
+        cls_node = [ch for ch in tree.root_node.named_children if ch.type == "class_definition"][0]
+        self.assertEqual(
+            hash_cst_token_slice(stream, cls_node.start_byte, cls_node.end_byte),
+            compute_cst_semantic_hash(cls_node, py_src),
+        )
+
+        # 2. Verify targeted polymorphic BFS and SQL-pushed unresolved audit on :memory: DB
+        conn = sqlite3.connect(":memory:")
+        try:
+            for mig in AST_SCHEMA_MIGRATIONS:
+                for stmt in mig.sql_statements:
+                    conn.execute(stmt)
+            sp = Span(0, 10, 1, 0, 1, 10)
+            conn.executemany(
+                "INSERT INTO files (file_path, space_key, language, is_code_domain, content_hash, decl_sig_hash, "
+                "semantic_hash, is_barrel, module_doc_summary, exported_json, raw_imports_json, file_gen, updated_at_ns) "
+                "VALUES (?, '/source', 'python', 1, 'h', 'd', 's', 0, '', '[]', '[]', 1, 1)",
+                [("gw.py",), ("stripe.py",), ("svc.py",)],
+            )
+            abs_det = encode_detail_json(CallableDetail(arg_count=1, modifiers=("abstract",)))
+            con_det = encode_detail_json(CallableDetail(arg_count=1))
+            fld_det = encode_detail_json(ValueDetail(type_expr="PaymentGateway"))
+            typ_det = encode_detail_json(TypeDetail(modifiers=("abstract",)))
+            conn.executemany(
+                "INSERT INTO symbols (symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language, "
+                "is_code_domain, visibility, is_exported, is_partial, start_byte, end_byte, start_line, start_col, "
+                "end_line, end_col, line_count, doc_summary, semantic_hash, detail_json) "
+                "VALUES (?, ?, ?, ?, ?, '[]', ?, 'python', 1, 'public', 1, 0, 0, 10, 1, 0, 1, 10, 1, '', '', ?)",
+                [
+                    ("gw.py::PaymentGateway", "gw.py", None, "PaymentGateway", "PaymentGateway", "class", typ_det),
+                    ("gw.py::PaymentGateway.charge", "gw.py", "gw.py::PaymentGateway", "charge", "PaymentGateway.charge", "method", abs_det),
+                    ("stripe.py::StripeGateway", "stripe.py", None, "StripeGateway", "StripeGateway", "class", None),
+                    ("stripe.py::StripeGateway.charge", "stripe.py", "stripe.py::StripeGateway", "charge", "StripeGateway.charge", "method", con_det),
+                    ("svc.py::OrderService", "svc.py", None, "OrderService", "OrderService", "class", None),
+                    ("svc.py::OrderService._gw", "svc.py", "svc.py::OrderService", "_gw", "OrderService._gw", "field", fld_det),
+                    ("svc.py::OrderService.checkout", "svc.py", "svc.py::OrderService", "checkout", "OrderService.checkout", "method", con_det),
+                ],
+            )
+            conn.execute(
+                "INSERT INTO import_bindings (source_file, local_alias, target_expr, is_wildcard, is_reexport, "
+                "target_file, target_ids_json, resolution_status) "
+                "VALUES ('svc.py', 'PaymentGateway', 'gw.PaymentGateway', 0, 0, 'gw.py', '[\"gw.py::PaymentGateway\"]', 'resolved')"
+            )
+            conn.executemany(
+                "INSERT INTO edges (source_file, is_synthetic, edge_ord, target_ord, source_id, target_id, target_file, "
+                "edge_kind, is_code_edge, target_expr, arg_count, resolution_status, start_byte, end_byte, start_line, "
+                "start_col, end_line, end_col, snippet) VALUES (?, 0, ?, 0, ?, ?, ?, ?, 1, ?, 1, ?, 0, 10, 1, 0, 1, 10, '')",
+                [
+                    ("stripe.py", 0, "stripe.py::StripeGateway", "gw.py::PaymentGateway", "gw.py", "inherits", "PaymentGateway", "resolved"),
+                    ("svc.py", 0, "svc.py::OrderService.checkout", None, None, "calls", "self._gw.charge_old", "unresolved"),
+                ],
+            )
+            conn.commit()
+
+            class _MemReader:
+                def query_all(self, sql: str, params: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
+                    return conn.execute(sql, params).fetchall()
+
+            reader = _MemReader()
+            charge_node = SymbolNode(
+                "gw.py::PaymentGateway.charge", "charge", ("PaymentGateway",), "PaymentGateway.charge",
+                "method", "python", sp, detail=CallableDetail(arg_count=1, modifiers=("abstract",)),
+            )
+            poly = _expand_polymorphic_overrides(reader, (charge_node,))  # type: ignore[arg-type]
+            self.assertIn("gw.py::PaymentGateway.charge", poly)
+            self.assertEqual([n.id for n in poly["gw.py::PaymentGateway.charge"]], ["stripe.py::StripeGateway.charge"])
+
+            gw_seed = SymbolNode("gw.py::PaymentGateway", "PaymentGateway", (), "PaymentGateway", "class", "python", sp)
+            unres_in = _query_unresolved_edges_for_seeds(reader, (gw_seed,), TraverseDirection.IN, (EdgeKind.CALLS,), ())  # type: ignore[arg-type]
+            self.assertEqual(len(unres_in), 1)
+            self.assertEqual(unres_in[0].target_expr, "self._gw.charge_old")
+
+            chk_seed = SymbolNode("svc.py::OrderService.checkout", "checkout", ("OrderService",), "OrderService.checkout", "method", "python", sp)
+            unres_out = _query_unresolved_edges_for_seeds(reader, (chk_seed,), TraverseDirection.OUT, (EdgeKind.CALLS,), ())  # type: ignore[arg-type]
+            self.assertEqual(len(unres_out), 1)
+            self.assertEqual(unres_out[0].target_expr, "self._gw.charge_old")
+        finally:
+            conn.close()
 
 
 def _configure_test_ast_space(yscb_root: Path) -> None:

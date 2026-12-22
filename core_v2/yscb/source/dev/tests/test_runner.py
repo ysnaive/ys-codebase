@@ -375,11 +375,34 @@ class TestTier1VenvIdentity(LogicalTestFixture):
         self.assertEqual(tuple(str(p) for p in spec.host_site_packages_dirs), (str(HostPath(sp1)), str(HostPath(sp2))))
 
         materialize_shadow_venvs(ok_ctx, "cache://dev/sandboxes/r1/host/.yscb", specs)
-        self.assertIn("_NoSymlinkEnvBuilder", ok_ctx.last_argv[2])
-        pth_entries = [v for k, v in ok_ctx.vfs.written_texts.items() if k.endswith("_yscb_host_venv.pth")]
-        self.assertEqual(len(pth_entries), 1)
-        self.assertIn(repr(str(HostPath(sp1))), pth_entries[0])
-        self.assertIn(repr(str(HostPath(sp2))), pth_entries[0])
+        if sys.platform != "win32":
+            # Fast zero-subprocess path on POSIX materializes pyvenv.cfg, meta, and .pth directly on disk
+            self.assertEqual(ok_ctx.last_argv, ())
+            env_out_dir = base_hp.path / spec.env_dirname
+            self.assertTrue((env_out_dir / "pyvenv.cfg").is_file())
+            self.assertTrue((env_out_dir / ".yscb_env_meta.json").is_file())
+            site_rel = f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+            pth_txt = (env_out_dir / site_rel / "_yscb_host_venv.pth").read_text(encoding="utf-8")
+            self.assertIn(repr(str(HostPath(sp1))), pth_txt)
+            self.assertIn(repr(str(HostPath(sp2))), pth_txt)
+
+            # Fallback path when fast zero-copy projection raises OSError invokes _NoSymlinkEnvBuilder
+            from unittest.mock import patch
+
+            fb_ctx = _StubCtx([shared_env_rec], HostPath(str((self.temp_dir / "sandbox_venv_fb").resolve())))
+            with patch("dev.sandbox_provisioner.fast_materialize_shadow_venv", side_effect=OSError("no symlink")):
+                materialize_shadow_venvs(fb_ctx, "cache://dev/sandboxes/r1/host/.yscb", specs)
+            self.assertIn("_NoSymlinkEnvBuilder", fb_ctx.last_argv[2])
+            pth_entries = [v for k, v in fb_ctx.vfs.written_texts.items() if k.endswith("_yscb_host_venv.pth")]
+            self.assertEqual(len(pth_entries), 1)
+            self.assertIn(repr(str(HostPath(sp1))), pth_entries[0])
+            self.assertIn(repr(str(HostPath(sp2))), pth_entries[0])
+        else:
+            self.assertIn("_NoSymlinkEnvBuilder", ok_ctx.last_argv[2])
+            pth_entries = [v for k, v in ok_ctx.vfs.written_texts.items() if k.endswith("_yscb_host_venv.pth")]
+            self.assertEqual(len(pth_entries), 1)
+            self.assertIn(repr(str(HostPath(sp1))), pth_entries[0])
+            self.assertIn(repr(str(HostPath(sp2))), pth_entries[0])
 
         missing_ctx = _StubCtx([], base_hp)
         err = self.assert_yscb_error(

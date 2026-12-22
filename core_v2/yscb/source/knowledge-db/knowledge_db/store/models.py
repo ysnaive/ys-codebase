@@ -100,6 +100,33 @@ class CorpusSummarySnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class MissingVectorInput:
+    """Lightweight symbol projection for Stage 2 ONNX embedding (excludes members_text & full docstring)."""
+
+    symbol_id: str
+    file_path: str
+    fqn: str
+    name: str
+    kind: str
+    signature: str
+    docstring_head: str
+    text_hash: str
+
+
+@dataclass(frozen=True, slots=True)
+class VectorMatrixCorpusRow:
+    """Lightweight vector + filter metadata row used to build the cached float32 matrix."""
+
+    symbol_id: str
+    file_path: str
+    language: str
+    kind: str
+    file_ext: str
+    dim: int
+    vector_blob: bytes
+
+
+@dataclass(frozen=True, slots=True)
 class FileStage1Delta:
     """Per-file Stage 1 lexical, doc-table, and space-membership payload."""
 
@@ -132,11 +159,13 @@ __all__: Final[tuple[str, ...]] = (
     "CorpusSummarySnapshot",
     "FileStage1Delta",
     "ManagedDocRow",
+    "MissingVectorInput",
     "PostingEntry",
     "Stage2Phase",
     "StoredSymbolRow",
     "StoredVectorRow",
     "UnmanagedDocRow",
+    "VectorMatrixCorpusRow",
     "decode_float32_blob",
     "encode_float32_blob",
 )

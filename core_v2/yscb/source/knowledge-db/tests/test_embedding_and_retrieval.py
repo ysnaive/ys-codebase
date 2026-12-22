@@ -177,6 +177,234 @@ class TestEmbeddingSelectorRrfAndFormatter(LogicalTestFixture):
         kept = ren_mod.apply_auto_score_drop_cutoff(grps)
         self.assertEqual(len(kept), 4)
 
+    def test_rank_normalized_matrix_38k_accuracy_and_latency(self) -> None:
+        import time
+        import numpy as np
+
+        emb_mod = _import_kdb("knowledge_db.embedding.service")
+        rng = np.random.default_rng(42)
+        n_vecs = 38_476
+        dim = 512
+        raw = rng.standard_normal((n_vecs, dim)).astype(np.float32)
+        norms = np.linalg.norm(raw, axis=1, keepdims=True)
+        mat = np.ascontiguousarray(raw / norms, dtype="<f4")
+        q_raw = rng.standard_normal(dim).astype(np.float32)
+        q_unit = q_raw / float(np.linalg.norm(q_raw))
+        q_tuple = tuple(float(x) for x in q_unit)
+        sym_ids = tuple(f"f{i // 15}.cs::Sym{i}" for i in range(n_vecs))
+
+        # Unmasked 38k ranking latency < 200ms and exact Top-20 match vs brute-force
+        t0 = time.monotonic()
+        top20 = emb_mod.rank_normalized_matrix(q_tuple, sym_ids, mat, top_k=20)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 200.0, f"38k rank_normalized_matrix took {elapsed_ms:.1f}ms")
+        self.assertEqual(len(top20), 20)
+
+        brute_dots = mat @ q_unit
+        brute_top20 = sorted(
+            ((sym_ids[i], float(brute_dots[i])) for i in range(n_vecs)),
+            key=lambda p: (-p[1], p[0]),
+        )[:20]
+        self.assertEqual([s for s, _ in top20], [s for s, _ in brute_top20])
+        for (_, sc_fast), (_, sc_ref) in zip(top20, brute_top20):
+            self.assertAlmostEqual(sc_fast, sc_ref, places=5)
+
+        # Masked ranking (sparse <25% mask and dense >=25% mask) matches brute-force exactly
+        for ratio in (0.05, 0.60):
+            mask = [bool((i * 17) % 100 < int(ratio * 100)) for i in range(n_vecs)]
+            masked_top = emb_mod.rank_normalized_matrix(q_tuple, sym_ids, mat, top_k=15, mask=mask)
+            brute_masked = sorted(
+                ((sym_ids[i], float(brute_dots[i])) for i in range(n_vecs) if mask[i]),
+                key=lambda p: (-p[1], p[0]),
+            )[:15]
+            self.assertEqual([s for s, _ in masked_top], [s for s, _ in brute_masked])
+
+        # Exact tie-break determinism (all-identical rows sort lexicographically by symbol_id)
+        tie_mat = np.repeat(q_unit.reshape(1, dim), 25, axis=0).astype("<f4")
+        tie_ids = tuple(f"sym_{i:02d}" for i in range(25))
+        tie_top = emb_mod.rank_normalized_matrix(q_tuple, tie_ids, tie_mat, top_k=10)
+        self.assertEqual([s for s, _ in tie_top], [f"sym_{i:02d}" for i in range(10)])
+
+        # Pure-Python fallback matches numpy path
+        py_rows = tuple(tuple(float(v) for v in mat[i]) for i in range(30))
+        py_top = emb_mod.rank_normalized_matrix(q_tuple, sym_ids[:30], py_rows, top_k=5)
+        np_top = emb_mod.rank_normalized_matrix(q_tuple, sym_ids[:30], mat[:30], top_k=5)
+        self.assertEqual([s for s, _ in py_top], [s for s, _ in np_top])
+
+    def test_tokenizer_cache_isascii_parity_and_lexicon_cached_expansion(self) -> None:
+        import time
+
+        tok_mod = _import_kdb("knowledge_db.lexical.tokenizer")
+        cfg_mod = _import_kdb("knowledge_db.config")
+        lex_eng = _import_kdb("knowledge_db.lexicon.engine")
+
+        tok = tok_mod.MultilingualTokenizer()
+        sample = "解析HTMLParser與scoped_vfs的HttpClientFactory與雙緩衝交換"
+        first = tok.tokenize(sample)
+        second = tok.tokenize(sample)
+        self.assertEqual(first, second)
+        self.assertIn("html", first)
+        self.assertIn("parser", first)
+        self.assertIn("htmlparser", first)
+        self.assertIn("httpclientfactory", first)
+        self.assertIn("雙緩", first)
+
+        # Speed sanity on 20k repeated identifier tokenizations with cache
+        idents = ["HybridRetrievalEngine", "ScopedVfsAdapter", "ASTQueryNodesInput", "KnowledgeDBConfig"] * 5000
+        t0 = time.monotonic()
+        for ident in idents:
+            tok.tokenize(ident)
+        self.assertLess((time.monotonic() - t0) * 1000.0, 500.0)
+
+        # LexiconIndex precompiled regex + memoized expansion parity
+        idx = lex_eng.build_lexicon_index(
+            {
+                "RRF": cfg_mod.LexiconContribSpec(
+                    definition="Reciprocal Rank Fusion",
+                    synonyms=("倒數排名融合",),
+                    aliases=("rank_fusion",),
+                    related=("BM25",),
+                ),
+                "ast": cfg_mod.LexiconContribSpec(
+                    definition="Abstract Syntax Tree",
+                    synonyms=("語法樹",),
+                ),
+            },
+            {},
+        )
+        exp1 = idx.expand_query("查詢 倒數排名融合 與 RRF")
+        exp2 = idx.expand_query("查詢 倒數排名融合 與 RRF")
+        self.assertIs(exp1, exp2)
+        self.assertEqual(exp1.term_weights.get("rrf"), 1.0)
+        self.assertEqual(exp1.term_weights.get("bm25"), 0.25)
+        # Word-boundary guard: 'ast' must not expand inside 'fastembed'
+        self.assertEqual(idx.expand_query("fastembed").expanded_terms, ())
+        self.assertIn("語法樹", idx.expand_query("ast parser").expanded_terms)
+
+    def test_sqlite_inmemory_repo_v2_migration_watermarks_and_sargable_queries(self) -> None:
+        from contextlib import contextmanager
+        import sqlite3
+        from collections.abc import Iterator, Sequence
+        from core.surface.sdk.advanced import SnapshotGen
+
+        schema_mod = _import_kdb("knowledge_db.store.schema")
+        models_mod = _import_kdb("knowledge_db.store.models")
+        repo_mod = _import_kdb("knowledge_db.store.repository")
+
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.execute("CREATE TABLE _yscb_watermarks (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        for mig in schema_mod.KDB_SCHEMA_MIGRATIONS:
+            for stmt in mig.sql_statements:
+                conn.execute(stmt)
+        conn.commit()
+
+        class _MemTx:
+            def execute(self, sql: str, params: Sequence[object] = ()) -> int:
+                return conn.execute(sql, tuple(params)).rowcount
+
+            def executemany(self, sql: str, param_seq: Sequence[Sequence[object]]) -> int:
+                return conn.executemany(sql, [tuple(p) for p in param_seq]).rowcount
+
+            def query_one(self, sql: str, params: Sequence[object] = ()) -> object:
+                return conn.execute(sql, tuple(params)).fetchone()
+
+            def query_all(self, sql: str, params: Sequence[object] = ()) -> list[object]:
+                return conn.execute(sql, tuple(params)).fetchall()
+
+            def set_watermark(self, key: str, value: str) -> None:
+                conn.execute("INSERT OR REPLACE INTO _yscb_watermarks(key, value) VALUES (?, ?)", (key, value))
+
+            def delete_watermark(self, key: str) -> None:
+                conn.execute("DELETE FROM _yscb_watermarks WHERE key = ?", (key,))
+
+            def get_watermark(self, key: str) -> str | None:
+                row = conn.execute("SELECT value FROM _yscb_watermarks WHERE key = ?", (key,)).fetchone()
+                return str(row[0]) if row is not None else None
+
+            def list_watermarks(self) -> dict[str, str]:
+                return {str(r[0]): str(r[1]) for r in conn.execute("SELECT key, value FROM _yscb_watermarks").fetchall()}
+
+            def mark_generation_bumped(self) -> SnapshotGen:
+                db_box.gen += 1
+                return SnapshotGen(db_box.gen)
+
+        class _MemDb:
+            gen = 0
+
+            def committed_gen(self) -> SnapshotGen:
+                return SnapshotGen(self.gen)
+
+            @contextmanager
+            def read_snapshot(self) -> Iterator[_MemTx]:
+                yield _MemTx()
+
+            @contextmanager
+            def write_transaction(self) -> Iterator[_MemTx]:
+                yield _MemTx()
+                conn.commit()
+
+        db_box = _MemDb()
+        repo = repo_mod.KdbRepository(db_box)  # type: ignore[arg-type]
+        s_py = models_mod.StoredSymbolRow(
+            "src/a.py::Alpha", "src/a.py", "Alpha", "Alpha", "Class", "Python", 1, 10,
+            "class Alpha", "m1", "Alpha doc", 1, 2, 1, 2, "ha",
+        )
+        s_cs = models_mod.StoredSymbolRow(
+            "src/b.cs::Beta", "src/b.cs", "Beta", "Beta", "Class", "CSharp", 1, 10,
+            "class Beta", "m2", "Beta doc", 1, 2, 1, 2, "hb",
+        )
+        p_py = (models_mod.PostingEntry("alpha", s_py.symbol_id, f_name=1),)
+        p_cs = (models_mod.PostingEntry("beta", s_cs.symbol_id, f_name=1),)
+        reused, tot = repo.apply_stage1_delta(
+            deltas=(
+                models_mod.FileStage1Delta("src/a.py", ("project/py",), (s_py,), p_py),
+                models_mod.FileStage1Delta("src/b.cs", ("project/cs",), (s_cs,), p_cs),
+            ),
+            deleted_files=(), active_model="m1", watermarks={"acked_ast_gen": "3"}, full_rebuild=True,
+        )
+        self.assertEqual((reused, tot), (0, 2))
+        self.assertEqual(db_box.committed_gen().value, 1)
+        wms = repo.read_watermarks()
+        self.assertEqual(wms[schema_mod.WM_TOTAL_SYMBOLS], "2")
+        self.assertEqual(wms[schema_mod.WM_TOTAL_TERMS], "2")
+        self.assertEqual(repo.read_summary("m1").total_symbols, 2)
+        self.assertEqual(len(repo.list_missing_vector_inputs("m1", limit=1)), 1)
+
+        vec_blob = models_mod.encode_float32_blob((1.0, 0.0, 0.0, 0.0))
+        repo.upsert_vectors_batch(
+            (models_mod.StoredVectorRow(s_py.symbol_id, "src/a.py", "Alpha", "Alpha", "class", "ha", "m1", 4, vec_blob),),
+            active_model="m1", dim=4,
+        )
+        self.assertEqual(repo.read_summary("m1").embedded_symbols, 1)
+        self.assertEqual(repo.read_summary("m1").embedding_dim, 4)
+
+        # Full rebuild bulk reuse preserves m1 vector in 1 query
+        reused2, tot2 = repo.apply_stage1_delta(
+            deltas=(
+                models_mod.FileStage1Delta("src/a.py", ("project/py",), (s_py,), p_py),
+                models_mod.FileStage1Delta("src/b.cs", ("project/cs",), (s_cs,), p_cs),
+            ),
+            deleted_files=(), active_model="m1", watermarks={"acked_ast_gen": "4"}, full_rebuild=True, reuse_vectors=True,
+        )
+        self.assertEqual((reused2, tot2), (1, 2))
+
+        # SARGable BM25 filter by ftype=cs + lazy symbol hydration + GROUP BY space counts + vector matrix corpus
+        cands, dfs, stats = repo.query_bm25_inputs(terms=("alpha", "beta"), ftypes=("cs",), langs=("csharp",), kinds=("class",))
+        self.assertEqual(tuple(c.symbol_id for c in cands), (s_cs.symbol_id,))
+        self.assertEqual(dfs["beta"], 1)
+        self.assertEqual(stats.total_docs, 2)
+        hydrated, fs_map = repo.load_symbols_by_ids((s_cs.symbol_id,))
+        self.assertEqual(hydrated[s_cs.symbol_id].members_text, "m2")
+        self.assertEqual(fs_map["src/b.cs"], ("project/cs",))
+        all_counts = repo.read_all_space_counts(("project/py", "project/cs"))
+        self.assertEqual(all_counts["project/py"], (1, 1, 0, 0))
+        self.assertEqual(all_counts["project/cs"], (1, 1, 0, 0))
+        corpus_rows, corpus_fs = repo.load_vector_matrix_corpus("m1")
+        self.assertEqual(len(corpus_rows), 1)
+        self.assertEqual(corpus_rows[0].file_ext, "py")
+        self.assertEqual(corpus_fs["src/a.py"], frozenset({"project/py"}))
+
 
 class TestEmbeddingOfflineProbeCache(WorkspaceTestFixture):
     """Verify <1ms offline probe and corrupt .onnx negative cache."""

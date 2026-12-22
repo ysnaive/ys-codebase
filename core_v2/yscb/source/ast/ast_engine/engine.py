@@ -4,14 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
+import json
 from typing import Optional
 
 from core.surface.sdk import (
-    DagNodeSpec,
     ErrorCode,
     TaskContext,
     YscbError,
-    compile_dag,
 )
 from core.surface.sdk.advanced import SnapshotReader
 
@@ -54,10 +53,19 @@ from .models import (
     parse_selector,
 )
 from .selector import SYMBOL_SELECT_COLS, resolve_selectors, row_to_symbol_node, strip_dot_slash
-from .store import DB_URI, AstStore, build_space_filter_clause, decode_detail_json
-from .sync_engine import _read_space_dirty_counts
+from .store import DB_URI, SQLITE_IN_CHUNK_SIZE, AstStore, build_space_filter_clause, decode_detail_json, iter_chunks
+from .sync_engine import (
+    _META_CONFIG_HASH_KEY,
+    _read_space_dirty_counts,
+    _space_watermark_key,
+    compute_ast_config_hash,
+)
 
 _CONSUMER_ID: str = "ast"
+
+
+def _escape_sql_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _ensure_snapshot_ready(
@@ -74,7 +82,20 @@ def _ensure_snapshot_ready(
     if not target_spaces:
         return ((), False, 0)
 
-    space_gens, dirty_counts, _sf = _read_space_dirty_counts(ctx, registry, target_spaces)
+    indexed_gens: Optional[dict[str, int]] = None
+    if not force_sync and store.db_exists(ctx.vfs):
+        db = store.get_or_open()
+        with db.read_snapshot() as r_wm:
+            ast_gen = int(r_wm.committed_gen().value)
+            stored_cfg_hash = store.get_meta(r_wm, _META_CONFIG_HASH_KEY)
+            cur_cfg_hash = compute_ast_config_hash(registry, registry.spaces or cfg.default_spaces)
+            if ast_gen > 0 and (stored_cfg_hash is None or stored_cfg_hash == cur_cfg_hash):
+                wms = r_wm.list_watermarks()
+                indexed_gens = {sp_id: int(wms.get(_space_watermark_key(sp_id), "0")) for sp_id in target_spaces}
+
+    space_gens, dirty_counts, _sf = _read_space_dirty_counts(
+        ctx, registry, target_spaces, indexed_watermarks=indexed_gens
+    )
     if any(space_gens.get(sp_id, 0) == 0 for sp_id in target_spaces):
         for sp_id in target_spaces:
             if space_gens.get(sp_id, 0) == 0:
@@ -83,7 +104,9 @@ def _ensure_snapshot_ready(
                 except YscbError as exc:
                     if exc.detail.code not in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
                         raise
-        space_gens, dirty_counts, _sf = _read_space_dirty_counts(ctx, registry, target_spaces)
+        space_gens, dirty_counts, _sf = _read_space_dirty_counts(
+            ctx, registry, target_spaces, indexed_watermarks=indexed_gens
+        )
 
     pending_dirty = sum(dirty_counts.values())
     need_sync = force_sync or (1 <= pending_dirty <= cfg.auto_sync_max_dirty_files)
@@ -237,16 +260,37 @@ def _query_unresolved_edges_for_seeds(
     edge_kinds: tuple[EdgeKind, ...],
     spaces: tuple[str, ...],
 ) -> tuple[RelationEdge, ...]:
-    """Audit unresolved edges associated with seed symbols (e.g. broken calls after rename)."""
+    """Audit unresolved edges associated with seed symbols with SQL predicate pushdown."""
     kind_vals = tuple(k.value for k in edge_kinds)
     kind_ph = ",".join("?" for _ in kind_vals)
-    params: list[object] = list(kind_vals)
     space_where = ""
+    space_params: tuple[object, ...] = ()
     if spaces:
         sp_sql, sp_params = build_space_filter_clause(spaces, "e.source_file")
         if sp_sql:
             space_where = f" AND {sp_sql}"
-            params.extend(sp_params)
+            space_params = sp_params
+
+    seed_id_list = tuple(dict.fromkeys(s.id for s in seed_nodes))
+    if direction == TraverseDirection.OUT:
+        out_rows: list[Sequence[object]] = []
+        chunk_sz = max(1, SQLITE_IN_CHUNK_SIZE - len(kind_vals) - len(space_params))
+        for chunk in iter_chunks(seed_id_list, chunk_sz):
+            s_ph = ",".join("?" for _ in chunk)
+            out_rows.extend(
+                reader.query_all(
+                    "SELECT e.source_id, e.target_id, e.edge_kind, e.target_expr, e.arg_count, "
+                    "e.resolution_status, e.start_byte, e.end_byte, e.start_line, e.start_col, "
+                    "e.end_line, e.end_col, e.snippet, e.source_file, e.edge_ord "
+                    "FROM edges e "
+                    f"WHERE e.source_id IN ({s_ph}) AND e.resolution_status = 'unresolved' "
+                    f"AND e.edge_kind IN ({kind_ph}){space_where}",
+                    (*chunk, *kind_vals, *space_params),
+                )
+            )
+        out_rows.sort(key=lambda r: (str(r[13]), int(str(r[8])), int(str(r[14]))))
+        return _edge_rows_to_relations(out_rows)
+
     rows = reader.query_all(
         "SELECT e.source_id, e.target_id, e.edge_kind, e.target_expr, e.arg_count, "
         "e.resolution_status, e.start_byte, e.end_byte, e.start_line, e.start_col, "
@@ -254,30 +298,51 @@ def _query_unresolved_edges_for_seeds(
         "FROM edges e "
         f"WHERE e.resolution_status = 'unresolved' AND e.edge_kind IN ({kind_ph}){space_where} "
         "ORDER BY e.source_file, e.start_line, e.edge_ord",
-        tuple(params),
+        (*kind_vals, *space_params),
     )
     if not rows:
         return ()
-    seed_ids = {s.id for s in seed_nodes}
-    seed_names = {s.name for s in seed_nodes}
+    seed_ids = set(seed_id_list)
+    seed_names = sorted({s.name for s in seed_nodes if s.name})
+    seed_name_set = set(seed_names)
     seed_fqns = {s.fqn for s in seed_nodes}
-    # Find enclosing types/files whose fields/imports reference any seed type name
     ref_files: set[str] = set()
     ref_field_names: set[str] = set()
-    if direction in (TraverseDirection.IN, TraverseDirection.BOTH):
-        sym_rows = reader.query_all("SELECT file_path, name, detail_json FROM symbols WHERE detail_json IS NOT NULL")
-        for sr in sym_rows:
-            det = decode_detail_json(str(sr[2]) if sr[2] is not None else None)
-            if isinstance(det, ValueDetail) and det.type_expr:
-                if any(sn in det.type_expr for sn in seed_names):
-                    ref_files.add(str(sr[0]))
-                    ref_field_names.add(str(sr[1]))
-        imp_rows = reader.query_all("SELECT source_file, target_expr, target_file FROM import_bindings")
-        seed_files = {s.file_path for s in seed_nodes}
-        for ir in imp_rows:
-            tgt_f = str(ir[2]) if ir[2] is not None else ""
-            tgt_e = str(ir[1]) if ir[1] is not None else ""
-            if tgt_f in seed_files or any(sn in tgt_e for sn in seed_names):
+
+    if seed_names:
+        for name_chunk in iter_chunks(seed_names, 50):
+            like_clauses = " OR ".join("detail_json LIKE ? ESCAPE '\\'" for _ in name_chunk)
+            like_params = tuple(
+                f"%{_escape_sql_like(json.dumps(sn, ensure_ascii=False)[1:-1])}%" for sn in name_chunk
+            )
+            sym_rows = reader.query_all(
+                "SELECT file_path, name, detail_json FROM symbols "
+                f"WHERE detail_json LIKE '%\"detail_kind\":\"value\"%' AND ({like_clauses})",
+                like_params,
+            )
+            for sr in sym_rows:
+                det = decode_detail_json(str(sr[2]) if sr[2] is not None else None)
+                if isinstance(det, ValueDetail) and det.type_expr:
+                    if any(sn in det.type_expr for sn in seed_name_set):
+                        ref_files.add(str(sr[0]))
+                        ref_field_names.add(str(sr[1]))
+
+    seed_files = sorted({s.file_path for s in seed_nodes if s.file_path})
+    for f_chunk in iter_chunks(seed_files):
+        f_ph = ",".join("?" for _ in f_chunk)
+        for ir in reader.query_all(
+            f"SELECT DISTINCT source_file FROM import_bindings WHERE target_file IS NOT NULL AND target_file IN ({f_ph})",
+            f_chunk,
+        ):
+            ref_files.add(str(ir[0]))
+    if seed_names:
+        for name_chunk in iter_chunks(seed_names, 50):
+            imp_likes = " OR ".join("target_expr LIKE ? ESCAPE '\\'" for _ in name_chunk)
+            imp_params = tuple(f"%{_escape_sql_like(sn)}%" for sn in name_chunk)
+            for ir in reader.query_all(
+                f"SELECT DISTINCT source_file FROM import_bindings WHERE {imp_likes}",
+                imp_params,
+            ):
                 ref_files.add(str(ir[0]))
 
     matched: list[Sequence[object]] = []
@@ -285,21 +350,20 @@ def _query_unresolved_edges_for_seeds(
         src_id = str(r[0])
         tgt_expr = str(r[3])
         src_file = str(r[13])
-        hit_out = direction in (TraverseDirection.OUT, TraverseDirection.BOTH) and src_id in seed_ids
+        hit_out = direction == TraverseDirection.BOTH and src_id in seed_ids
         hit_in = False
-        if direction in (TraverseDirection.IN, TraverseDirection.BOTH):
-            leaf = tgt_expr.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
-            if (
-                tgt_expr in seed_names
-                or tgt_expr in seed_fqns
-                or leaf in seed_names
-                or any(sn in tgt_expr for sn in seed_names)
-            ):
-                hit_in = True
-            elif src_file in ref_files and (
-                not ref_field_names or any(fn in tgt_expr for fn in ref_field_names)
-            ):
-                hit_in = True
+        leaf = tgt_expr.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+        if (
+            tgt_expr in seed_name_set
+            or tgt_expr in seed_fqns
+            or leaf in seed_name_set
+            or any(sn in tgt_expr for sn in seed_name_set)
+        ):
+            hit_in = True
+        elif src_file in ref_files and (
+            not ref_field_names or any(fn in tgt_expr for fn in ref_field_names)
+        ):
+            hit_in = True
         if hit_out or hit_in:
             matched.append(r)
     return _edge_rows_to_relations(matched)
@@ -309,20 +373,21 @@ def _expand_folded_type_ids(reader: SnapshotReader, type_ids: Sequence[str]) -> 
     if not type_ids:
         return ()
     uniq = tuple(dict.fromkeys(type_ids))
-    ph = ",".join("?" for _ in uniq)
-    rows = reader.query_all(
-        "SELECT DISTINCT fg2.symbol_id FROM folded_groups fg1 "
-        "JOIN folded_groups fg2 ON fg2.group_key = fg1.group_key "
-        f"WHERE fg1.symbol_id IN ({ph})",
-        uniq,
-    )
     expanded = list(uniq)
     seen = set(uniq)
-    for r in rows:
-        sid = str(r[0])
-        if sid not in seen:
-            seen.add(sid)
-            expanded.append(sid)
+    for chunk in iter_chunks(uniq):
+        ph = ",".join("?" for _ in chunk)
+        rows = reader.query_all(
+            "SELECT DISTINCT fg2.symbol_id FROM folded_groups fg1 "
+            "JOIN folded_groups fg2 ON fg2.group_key = fg1.group_key "
+            f"WHERE fg1.symbol_id IN ({ph})",
+            chunk,
+        )
+        for r in rows:
+            sid = str(r[0])
+            if sid not in seen:
+                seen.add(sid)
+                expanded.append(sid)
     return tuple(sorted(expanded))
 
 
@@ -330,32 +395,34 @@ def _expand_polymorphic_overrides(
     reader: SnapshotReader,
     candidate_nodes: Sequence[SymbolNode],
 ) -> dict[str, tuple[SymbolNode, ...]]:
-    """Expand abstract or interface methods to concrete subtype overrides via Core compile_dag."""
+    """Expand abstract or interface methods to concrete subtype overrides via targeted hop-by-hop BFS."""
     method_nodes = [n for n in candidate_nodes if n.kind == "method"]
     if not method_nodes:
         return {}
     m_ids = tuple(n.id for n in method_nodes)
-    ph = ",".join("?" for _ in m_ids)
-    parent_rows = reader.query_all(
-        f"SELECT symbol_id, parent_id FROM symbols WHERE symbol_id IN ({ph}) AND parent_id IS NOT NULL",
-        m_ids,
-    )
-    parent_by_method: dict[str, str] = {str(r[0]): str(r[1]) for r in parent_rows}
+    parent_by_method: dict[str, str] = {}
+    for chunk in iter_chunks(m_ids):
+        ph = ",".join("?" for _ in chunk)
+        for r in reader.query_all(
+            f"SELECT symbol_id, parent_id FROM symbols WHERE symbol_id IN ({ph}) AND parent_id IS NOT NULL",
+            chunk,
+        ):
+            parent_by_method[str(r[0])] = str(r[1])
     if not parent_by_method:
         return {}
-    p_ids = tuple(set(parent_by_method.values()))
-    p_ph = ",".join("?" for _ in p_ids)
-    p_meta_rows = reader.query_all(
-        f"SELECT symbol_id, kind, detail_json FROM symbols WHERE symbol_id IN ({p_ph})",
-        p_ids,
-    )
+    p_ids = tuple(sorted(set(parent_by_method.values())))
     abstract_types: set[str] = set()
-    for r in p_meta_rows:
-        pid = str(r[0])
-        pkind = str(r[1])
-        pdet = decode_detail_json(str(r[2]) if r[2] is not None else None)
-        if pkind == "interface" or (isinstance(pdet, TypeDetail) and "abstract" in pdet.modifiers):
-            abstract_types.add(pid)
+    for chunk in iter_chunks(p_ids):
+        p_ph = ",".join("?" for _ in chunk)
+        for r in reader.query_all(
+            f"SELECT symbol_id, kind, detail_json FROM symbols WHERE symbol_id IN ({p_ph})",
+            chunk,
+        ):
+            pid = str(r[0])
+            pkind = str(r[1])
+            pdet = decode_detail_json(str(r[2]) if r[2] is not None else None)
+            if pkind == "interface" or (isinstance(pdet, TypeDetail) and "abstract" in pdet.modifiers):
+                abstract_types.add(pid)
     target_methods: list[tuple[SymbolNode, str]] = []
     for n in method_nodes:
         pid = parent_by_method.get(n.id)
@@ -370,41 +437,46 @@ def _expand_polymorphic_overrides(
     if not target_methods:
         return {}
 
-    inh_rows = reader.query_all(
-        "SELECT source_id, target_id FROM edges "
-        "WHERE edge_kind IN ('inherits', 'implements') AND target_id IS NOT NULL"
-    )
-    if not inh_rows:
-        return {}
-    bases_by_type: dict[str, list[str]] = {}
-    all_type_ids: set[str] = set()
-    for r in inh_rows:
-        sub_id, sup_id = str(r[0]), str(r[1])
-        bases_by_type.setdefault(sub_id, []).append(sup_id)
-        all_type_ids.add(sub_id)
-        all_type_ids.add(sup_id)
-    dag_specs = tuple(
-        DagNodeSpec(id=tid, after=tuple(dict.fromkeys(bases_by_type.get(tid, ()))))
-        for tid in sorted(all_type_ids)
-    )
-    dag = compile_dag(dag_specs, missing_target="ignore", on_cycle="append_remaining")
+    desc_cache: dict[str, tuple[str, ...]] = {}
     out: dict[str, tuple[SymbolNode, ...]] = {}
     for method, parent_tid in target_methods:
-        parent_group = _expand_folded_type_ids(reader, (parent_tid,))
-        desc_set: set[str] = set()
-        for pg_id in parent_group:
-            if pg_id in all_type_ids:
-                desc_set.update(dag.descendants(pg_id))
-        if not desc_set:
+        expanded_desc = desc_cache.get(parent_tid)
+        if expanded_desc is None:
+            parent_group = _expand_folded_type_ids(reader, (parent_tid,))
+            visited: set[str] = set(parent_group)
+            desc_set: set[str] = set()
+            frontier: list[str] = list(parent_group)
+            while frontier:
+                next_frontier: list[str] = []
+                for chunk in iter_chunks(frontier):
+                    c_ph = ",".join("?" for _ in chunk)
+                    rows = reader.query_all(
+                        "SELECT DISTINCT source_id FROM edges "
+                        f"WHERE target_id IS NOT NULL AND target_id IN ({c_ph}) "
+                        "AND edge_kind IN ('inherits', 'implements')",
+                        chunk,
+                    )
+                    for r in rows:
+                        sub_id = str(r[0])
+                        if sub_id not in visited:
+                            visited.add(sub_id)
+                            desc_set.add(sub_id)
+                            next_frontier.append(sub_id)
+                frontier = next_frontier
+            expanded_desc = _expand_folded_type_ids(reader, sorted(desc_set)) if desc_set else ()
+            desc_cache[parent_tid] = expanded_desc
+        if not expanded_desc:
             continue
-        expanded_desc = _expand_folded_type_ids(reader, sorted(desc_set))
-        d_ph = ",".join("?" for _ in expanded_desc)
-        impl_rows = reader.query_all(
-            f"SELECT {SYMBOL_SELECT_COLS} FROM symbols s "
-            f"WHERE s.parent_id IN ({d_ph}) AND s.name = ? AND s.kind = 'method' "
-            "ORDER BY s.file_path, s.start_line, s.symbol_id",
-            (*expanded_desc, method.name),
-        )
+        impl_rows: list[Sequence[object]] = []
+        for chunk in iter_chunks(expanded_desc, max(1, SQLITE_IN_CHUNK_SIZE - 1)):
+            d_ph = ",".join("?" for _ in chunk)
+            impl_rows.extend(
+                reader.query_all(
+                    f"SELECT {SYMBOL_SELECT_COLS} FROM symbols s "
+                    f"WHERE s.parent_id IN ({d_ph}) AND s.name = ? AND s.kind = 'method'",
+                    (*chunk, method.name),
+                )
+            )
         req_arg_count = method.detail.arg_count if isinstance(method.detail, CallableDetail) else None
         impls: list[SymbolNode] = []
         for ir in impl_rows:
@@ -419,6 +491,7 @@ def _expand_polymorphic_overrides(
                     continue
             impls.append(cand)
         if impls:
+            impls.sort(key=lambda n: (n.file_path, n.span.start_line, n.id))
             out[method.id] = tuple(impls)
     return out
 
@@ -498,74 +571,90 @@ def _traverse_edges_from_snapshot(
     status_arg: tuple[object, ...] = (req.status_filter.value,) if req.status_filter is not None else ()
 
     seed_id_list = tuple(s.id for s in seed_nodes)
-    seed_union_sql = " UNION ALL ".join("SELECT ?, 0" for _ in seed_id_list)
-    step_clauses: list[str] = []
-    step_params: list[object] = []
-    if req.direction in (TraverseDirection.IN, TraverseDirection.BOTH):
-        step_clauses.append(
-            "SELECT e.source_id, w.depth + 1 FROM walk w "
-            "JOIN edges e ON e.target_id = w.sym_id "
-            f"WHERE w.depth < ? AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause}"
-        )
-        step_params.extend((eff_depth, *kind_vals, *status_arg))
-    if req.direction in (TraverseDirection.OUT, TraverseDirection.BOTH):
-        step_clauses.append(
-            "SELECT e.target_id, w.depth + 1 FROM walk w "
-            "JOIN edges e ON e.source_id = w.sym_id "
-            f"WHERE w.depth < ? AND e.target_id IS NOT NULL AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause}"
-        )
-        step_params.extend((eff_depth, *kind_vals, *status_arg))
+    hop_chunk_sz = max(1, SQLITE_IN_CHUNK_SIZE - len(kind_vals) - len(status_arg))
+    sp_clause = ""
+    sp_extra: tuple[object, ...] = ()
+    if req.spaces:
+        sp_sql, extra_sp = build_space_filter_clause(spaces, "s.file_path")
+        if sp_sql:
+            sp_clause = f" AND {sp_sql}"
+            sp_extra = extra_sp
+    sym_chunk_sz = max(1, SQLITE_IN_CHUNK_SIZE - len(sp_extra))
 
-    cte_sql = (
-        f"WITH RECURSIVE walk(sym_id, depth) AS ({seed_union_sql} UNION "
-        + " UNION ".join(step_clauses)
-        + ") SELECT sym_id, MIN(depth) AS min_depth FROM walk WHERE depth > 0 "
-        "GROUP BY sym_id ORDER BY min_depth, sym_id"
-    )
-    walk_rows = reader.query_all(cte_sql, (*seed_id_list, *step_params))
-    depth_by_id: dict[str, int] = {}
-    for wr in walk_rows:
-        sid = str(wr[0])
-        if sid not in seen_seed_ids:
-            depth_by_id[sid] = int(str(wr[1]))
-
-    # Check direct recursive self-call edges (source_id == target_id == seed_id)
-    seed_ph = ",".join("?" for _ in seed_id_list)
-    self_rows = reader.query_all(
-        "SELECT e.source_id, e.target_id, e.edge_kind, e.target_expr, e.arg_count, "
-        "e.resolution_status, e.start_byte, e.end_byte, e.start_line, e.start_col, "
-        "e.end_line, e.end_col, e.snippet "
-        f"FROM edges e WHERE e.source_id IN ({seed_ph}) AND e.target_id = e.source_id "
-        f"AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause}",
-        (*seed_id_list, *kind_vals, *status_arg),
-    )
-
-    self_seed_ids = {str(r[0]) for r in self_rows}
-    reached_ids = list(depth_by_id.keys())
-    for self_sid in sorted(self_seed_ids):
-        if self_sid not in depth_by_id:
-            reached_ids.append(self_sid)
-            depth_by_id[self_sid] = 1
     sym_by_id: dict[str, SymbolNode] = {s.id: s for s in seed_nodes}
     filtered_reached: list[tuple[int, SymbolNode]] = []
-    if reached_ids:
-        r_ph = ",".join("?" for _ in reached_ids)
-        sp_params: list[object] = list(reached_ids)
-        sp_clause = ""
-        if req.spaces:
-            sp_sql, extra_sp = build_space_filter_clause(spaces, "s.file_path")
-            if sp_sql:
-                sp_clause = f" AND {sp_sql}"
-                sp_params.extend(extra_sp)
-        sym_rows = reader.query_all(
-            f"SELECT {SYMBOL_SELECT_COLS} FROM symbols s JOIN files f ON f.file_path = s.file_path "
-            f"WHERE s.symbol_id IN ({r_ph}){sp_clause}",
-            tuple(sp_params),
+    depth_by_id: dict[str, int] = {}
+
+    def _fetch_reached_symbols(ids: Sequence[str], depth_val: int) -> None:
+        for chunk in iter_chunks(ids, sym_chunk_sz):
+            r_ph = ",".join("?" for _ in chunk)
+            sym_rows = reader.query_all(
+                f"SELECT {SYMBOL_SELECT_COLS} FROM symbols s JOIN files f ON f.file_path = s.file_path "
+                f"WHERE s.symbol_id IN ({r_ph}){sp_clause}",
+                (*chunk, *sp_extra),
+            )
+            for sr in sym_rows:
+                node = row_to_symbol_node(sr)
+                sym_by_id[node.id] = node
+                filtered_reached.append((depth_val, node))
+
+    visited: set[str] = set(seen_seed_ids)
+    frontier: list[str] = sorted(seen_seed_ids)
+    for hop in range(1, eff_depth + 1):
+        discovered: set[str] = set()
+        if req.direction in (TraverseDirection.IN, TraverseDirection.BOTH):
+            for chunk in iter_chunks(frontier, hop_chunk_sz):
+                f_ph = ",".join("?" for _ in chunk)
+                in_rows = reader.query_all(
+                    "SELECT DISTINCT e.source_id FROM edges e "
+                    f"WHERE e.target_id IS NOT NULL AND e.target_id IN ({f_ph}) "
+                    f"AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause}",
+                    (*chunk, *kind_vals, *status_arg),
+                )
+                for r in in_rows:
+                    discovered.add(str(r[0]))
+        if req.direction in (TraverseDirection.OUT, TraverseDirection.BOTH):
+            for chunk in iter_chunks(frontier, hop_chunk_sz):
+                f_ph = ",".join("?" for _ in chunk)
+                out_rows = reader.query_all(
+                    "SELECT DISTINCT e.target_id FROM edges e "
+                    f"WHERE e.source_id IN ({f_ph}) AND e.target_id IS NOT NULL "
+                    f"AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause}",
+                    (*chunk, *kind_vals, *status_arg),
+                )
+                for r in out_rows:
+                    discovered.add(str(r[0]))
+        new_ids = sorted(discovered - visited)
+        if not new_ids:
+            break
+        visited.update(new_ids)
+        for sid in new_ids:
+            depth_by_id[sid] = hop
+        _fetch_reached_symbols(new_ids, hop)
+        if len(filtered_reached) > eff_limit:
+            break
+        frontier = new_ids
+
+    # Check direct recursive self-call edges (source_id == target_id == seed_id)
+    self_rows: list[Sequence[object]] = []
+    for chunk in iter_chunks(seed_id_list, hop_chunk_sz):
+        seed_ph = ",".join("?" for _ in chunk)
+        self_rows.extend(
+            reader.query_all(
+                "SELECT e.source_id, e.target_id, e.edge_kind, e.target_expr, e.arg_count, "
+                "e.resolution_status, e.start_byte, e.end_byte, e.start_line, e.start_col, "
+                "e.end_line, e.end_col, e.snippet "
+                f"FROM edges e WHERE e.source_id IN ({seed_ph}) AND e.target_id = e.source_id "
+                f"AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause}",
+                (*chunk, *kind_vals, *status_arg),
+            )
         )
-        for sr in sym_rows:
-            node = row_to_symbol_node(sr)
-            sym_by_id[node.id] = node
-            filtered_reached.append((depth_by_id[node.id], node))
+    new_self_ids = sorted({str(r[0]) for r in self_rows} - set(depth_by_id.keys()))
+    if new_self_ids:
+        for self_sid in new_self_ids:
+            depth_by_id[self_sid] = 1
+        _fetch_reached_symbols(new_self_ids, 1)
+
     filtered_reached.sort(key=lambda pair: (pair[0], pair[1].file_path, pair[1].span.start_line, pair[1].id))
     truncated = len(filtered_reached) > eff_limit
     kept_reached = filtered_reached[:eff_limit]
@@ -575,19 +664,40 @@ def _traverse_edges_from_snapshot(
     layers = tuple(ReachedNodeLayer(depth=d, nodes=tuple(layers_map[d])) for d in sorted(layers_map.keys()))
 
     active_ids = tuple(dict.fromkeys((*seed_id_list, *(n.id for _, n in kept_reached))))
-    act_ph = ",".join("?" for _ in active_ids)
+    active_id_set = set(active_ids)
     raw_edge_rows: list[Sequence[object]] = list(self_rows)
     if len(active_ids) > 1 or kept_reached:
-        dir_where = f"e.source_id IN ({act_ph}) AND e.target_id IN ({act_ph})"
-        e_rows = reader.query_all(
-            "SELECT e.source_id, e.target_id, e.edge_kind, e.target_expr, e.arg_count, "
-            "e.resolution_status, e.start_byte, e.end_byte, e.start_line, e.start_col, "
-            "e.end_line, e.end_col, e.snippet "
-            f"FROM edges e WHERE {dir_where} AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause} "
-            "ORDER BY e.source_file, e.start_line, e.edge_ord, e.target_ord",
-            (*active_ids, *active_ids, *kind_vals, *status_arg),
-        )
-        raw_edge_rows.extend(e_rows)
+        fetched_edges: list[Sequence[object]] = []
+        if req.direction == TraverseDirection.IN:
+            for chunk in iter_chunks(active_ids, hop_chunk_sz):
+                c_ph = ",".join("?" for _ in chunk)
+                rows_c = reader.query_all(
+                    "SELECT e.source_id, e.target_id, e.edge_kind, e.target_expr, e.arg_count, "
+                    "e.resolution_status, e.start_byte, e.end_byte, e.start_line, e.start_col, "
+                    "e.end_line, e.end_col, e.snippet, e.source_file, e.edge_ord, e.target_ord "
+                    f"FROM edges e WHERE e.target_id IS NOT NULL AND e.target_id IN ({c_ph}) "
+                    f"AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause}",
+                    (*chunk, *kind_vals, *status_arg),
+                )
+                for r in rows_c:
+                    if str(r[0]) in active_id_set:
+                        fetched_edges.append(r)
+        else:
+            for chunk in iter_chunks(active_ids, hop_chunk_sz):
+                c_ph = ",".join("?" for _ in chunk)
+                rows_c = reader.query_all(
+                    "SELECT e.source_id, e.target_id, e.edge_kind, e.target_expr, e.arg_count, "
+                    "e.resolution_status, e.start_byte, e.end_byte, e.start_line, e.start_col, "
+                    "e.end_line, e.end_col, e.snippet, e.source_file, e.edge_ord, e.target_ord "
+                    f"FROM edges e WHERE e.source_id IN ({c_ph}) AND e.target_id IS NOT NULL "
+                    f"AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause}",
+                    (*chunk, *kind_vals, *status_arg),
+                )
+                for r in rows_c:
+                    if str(r[1]) in active_id_set:
+                        fetched_edges.append(r)
+        fetched_edges.sort(key=lambda r: (str(r[13]), int(str(r[8])), int(str(r[14])), int(str(r[15]))))
+        raw_edge_rows.extend(fetched_edges)
 
     seed_id_set = set(seed_id_list)
     non_seed_kept_ids = {n.id for _, n in kept_reached if n.id not in seed_id_set}
@@ -853,37 +963,58 @@ class AstService:
         if not bare_indices:
             return self._l0.slice_parts(ctx, req, cfg)
 
-        # Resolve bare selectors via L1 snapshot, then delegate to L0 slicer
+        # Resolve bare selectors via L1 snapshot, then delegate in one batched L0 call (parses each file once)
         bare_selectors = tuple(req.targets[i] for i in bare_indices)
         res = self.resolve(ctx, ResolveInput(selectors=bare_selectors, sync=False), cfg)
         res_by_idx = {idx: res.results[pos] for pos, idx in enumerate(bare_indices)}
-        items_out: list[SlicedPartItem] = []
+        plan: list[tuple[Optional[SlicedPartItem], Optional[str]]] = []
+        batch_targets: list[str] = []
         for idx, raw_t in enumerate(req.targets):
             if idx not in res_by_idx:
-                sub = self._l0.slice_parts(ctx, SlicePartsInput(targets=(raw_t,), part=req.part, raw=req.raw), cfg)
-                items_out.extend(sub.items)
+                plan.append((None, raw_t))
+                batch_targets.append(raw_t)
                 continue
             r_item = res_by_idx[idx]
             if r_item.status == ResolutionStatus.NOT_FOUND:
-                items_out.append(
-                    SlicedPartItem(
-                        target=raw_t, symbol_id="", file_path="", part=req.part,
-                        span=Span(0, 0, 1, 0, 1, 0), content="", error=f"Symbol not found: {raw_t!r}",
+                plan.append(
+                    (
+                        SlicedPartItem(
+                            target=raw_t, symbol_id="", file_path="", part=req.part,
+                            span=Span(0, 0, 1, 0, 1, 0), content="", error=f"Symbol not found: {raw_t!r}",
+                        ),
+                        None,
                     )
                 )
                 continue
             if r_item.status == ResolutionStatus.AMBIGUOUS:
                 cands = ", ".join(c.id for c in r_item.ambiguous_candidates)
-                items_out.append(
-                    SlicedPartItem(
-                        target=raw_t, symbol_id="", file_path="", part=req.part,
-                        span=Span(0, 0, 1, 0, 1, 0), content="", error=f"Ambiguous selector {raw_t!r}: {cands}",
+                plan.append(
+                    (
+                        SlicedPartItem(
+                            target=raw_t, symbol_id="", file_path="", part=req.part,
+                            span=Span(0, 0, 1, 0, 1, 0), content="", error=f"Ambiguous selector {raw_t!r}: {cands}",
+                        ),
+                        None,
                     )
                 )
                 continue
             for tgt in r_item.targets:
-                sub = self._l0.slice_parts(ctx, SlicePartsInput(targets=(tgt.id,), part=req.part, raw=req.raw), cfg)
-                items_out.extend(sub.items)
+                plan.append((None, tgt.id))
+                batch_targets.append(tgt.id)
+
+        sliced_iter = iter(
+            self._l0.slice_parts(
+                ctx, SlicePartsInput(targets=tuple(batch_targets), part=req.part, raw=req.raw), cfg
+            ).items
+            if batch_targets
+            else ()
+        )
+        items_out: list[SlicedPartItem] = []
+        for err_item, _tgt_str in plan:
+            if err_item is not None:
+                items_out.append(err_item)
+            else:
+                items_out.append(next(sliced_iter))
         return SlicePartsOutput(items=tuple(items_out), raw=req.raw)
 
     def clean(self, ctx: TaskContext, req: CleanInput, cfg: AstConfig) -> CleanOutput:

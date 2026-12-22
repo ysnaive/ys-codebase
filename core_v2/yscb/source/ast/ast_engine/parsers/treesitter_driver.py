@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import bisect
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
+from types import ModuleType
 from typing import Optional
 
 from ..grammar_registry import GrammarRegistry, RegisteredLanguage, parse_tree_bytes, run_query_matches
-from ..hashing import compute_content_hash, compute_cst_semantic_hash, compute_decl_sig_hash
+from ..hashing import (
+    CstTokenStream,
+    build_cst_token_stream,
+    compute_content_hash,
+    compute_cst_semantic_hash,
+    compute_decl_sig_hash,
+    hash_cst_token_slice,
+)
 from ..models import (
     CallableDetail,
     EdgeKind,
@@ -67,25 +76,33 @@ class _RawSymbol:
     children: list[_RawSymbol] = field(default_factory=list)
 
 
-def _node_span(node: object, source_bytes: bytes) -> Span:
-    import tree_sitter as ts
+_TS_CACHE: list[ModuleType] = []
 
+
+def _get_ts() -> ModuleType:
+    if not _TS_CACHE:
+        import tree_sitter as ts
+
+        _TS_CACHE.append(ts)
+    return _TS_CACHE[0]
+
+
+def _node_span(node: object, source_bytes: bytes) -> Span:
+    ts = _get_ts()
     if isinstance(node, ts.Node):
         return make_span_from_points(source_bytes, node.start_byte, node.end_byte, node.start_point, node.end_point)
     return Span(0, 0, 1, 0, 1, 0)
 
 
 def _node_text(node: object, source_bytes: bytes) -> str:
-    import tree_sitter as ts
-
+    ts = _get_ts()
     if isinstance(node, ts.Node):
         return source_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace").strip()
     return ""
 
 
 def _heading_level_from_node(node: object, source_bytes: bytes) -> int:
-    import tree_sitter as ts
-
+    ts = _get_ts()
     if not isinstance(node, ts.Node):
         return 1
     heading_node = node
@@ -128,8 +145,7 @@ def _trim_trailing_ws_span(
 
 
 def _build_signature_line(def_node: object, body_node: object, source_bytes: bytes, fallback_name: str) -> str:
-    import tree_sitter as ts
-
+    ts = _get_ts()
     if not isinstance(def_node, ts.Node):
         return fallback_name
     end_b = body_node.start_byte if isinstance(body_node, ts.Node) and body_node.start_byte > def_node.start_byte else def_node.end_byte
@@ -144,8 +160,7 @@ def _build_signature_line(def_node: object, body_node: object, source_bytes: byt
 
 
 def _extract_leading_comment_doc(def_node: object, source_bytes: bytes) -> tuple[str, Optional[Span]]:
-    import tree_sitter as ts
-
+    ts = _get_ts()
     if not isinstance(def_node, ts.Node):
         return ("", None)
     anchor = def_node
@@ -165,8 +180,7 @@ def _extract_leading_comment_doc(def_node: object, source_bytes: bytes) -> tuple
 
 
 def _extract_module_doc(root_node: object, source_bytes: bytes) -> str:
-    import tree_sitter as ts
-
+    ts = _get_ts()
     if not isinstance(root_node, ts.Node):
         return ""
     for ch in root_node.named_children:
@@ -263,7 +277,9 @@ def _freeze_symbol_list(
     include_parts: bool,
     seen_ids: dict[str, int],
     base_edges: list[RelationEdge],
+    token_stream: Optional[CstTokenStream] = None,
 ) -> tuple[SymbolNode, ...]:
+    ts = _get_ts()
     sep = lang.spec.scope_rules.separator or "."
     resolved_entries: list[tuple[_RawSymbol, str, tuple[str, ...], str, str]] = []
     callable_fqn_counts: dict[str, int] = {}
@@ -306,6 +322,7 @@ def _freeze_symbol_list(
             include_parts,
             seen_ids,
             base_edges,
+            token_stream,
         )
         ordered_base_rels = sorted(raw.base_relations, key=lambda r: (r[0], r[1]))
         if ordered_base_rels:
@@ -316,7 +333,10 @@ def _freeze_symbol_list(
             raw.bases = dedup_bases
         raw.kind = kind
         detail = _make_symbol_detail(raw, vis)
-        sym_sem_hash = compute_cst_semantic_hash(raw.node, source_bytes)
+        if token_stream is not None and isinstance(raw.node, ts.Node):
+            sym_sem_hash = hash_cst_token_slice(token_stream, raw.node.start_byte, raw.node.end_byte)
+        else:
+            sym_sem_hash = compute_cst_semantic_hash(raw.node, source_bytes)
         parts_map = dict(raw.parts) if include_parts else {}
         frozen_out.append(
             SymbolNode(
@@ -353,25 +373,68 @@ def _freeze_symbol_list(
     return tuple(frozen_out)
 
 
+@dataclass(frozen=True, slots=True)
+class _SpanLevelIndex:
+    """Precomputed start_byte and prefix-max end_byte arrays for O(log N) bisect lookup."""
+
+    nodes: tuple[SymbolNode, ...]
+    starts: tuple[int, ...]
+    prefix_max_end: tuple[int, ...]
+    children: tuple[Optional[_SpanLevelIndex], ...]
+
+
+def _build_span_level_index(nodes: tuple[SymbolNode, ...]) -> Optional[_SpanLevelIndex]:
+    if not nodes:
+        return None
+    starts: list[int] = []
+    prefix_max: list[int] = []
+    kids: list[Optional[_SpanLevelIndex]] = []
+    cur_max = -1
+    for nd in nodes:
+        starts.append(nd.span.start_byte)
+        if nd.span.end_byte > cur_max:
+            cur_max = nd.span.end_byte
+        prefix_max.append(cur_max)
+        kids.append(_build_span_level_index(nd.children) if nd.children else None)
+    return _SpanLevelIndex(nodes, tuple(starts), tuple(prefix_max), tuple(kids))
+
+
+def _lookup_enclosing_in_index(
+    level_idx: Optional[_SpanLevelIndex],
+    start_byte: int,
+    fallback_file_id: str,
+) -> str:
+    """Locate the innermost SymbolNode containing start_byte in O(depth * log(siblings))."""
+    best = fallback_file_id
+    cur = level_idx
+    while cur is not None:
+        pos = bisect.bisect_right(cur.starts, start_byte) - 1
+        if pos < 0 or cur.prefix_max_end[pos] <= start_byte:
+            break
+        match_idx = -1
+        if pos == 0 or cur.prefix_max_end[pos - 1] <= start_byte:
+            if start_byte < cur.nodes[pos].span.end_byte:
+                match_idx = pos
+        else:
+            j = pos
+            while j >= 0 and cur.prefix_max_end[j] > start_byte:
+                if start_byte < cur.nodes[j].span.end_byte:
+                    match_idx = j
+                j -= 1
+        if match_idx < 0:
+            break
+        best = cur.nodes[match_idx].id
+        cur = cur.children[match_idx]
+    return best
+
+
 def _find_enclosing_symbol_id(
     roots: tuple[SymbolNode, ...],
     start_byte: int,
     fallback_file_id: str,
 ) -> str:
     """Locate the innermost SymbolNode containing start_byte, else fallback to file scope."""
-    best = fallback_file_id
-    cur_list = roots
-    while cur_list:
-        matched: Optional[SymbolNode] = None
-        for node in cur_list:
-            if node.span.start_byte <= start_byte < node.span.end_byte:
-                matched = node
-                break
-        if matched is None:
-            break
-        best = matched.id
-        cur_list = matched.children
-    return best
+    return _lookup_enclosing_in_index(_build_span_level_index(roots), start_byte, fallback_file_id)
 
 
 class TreeSitterDriver:
@@ -398,8 +461,7 @@ class TreeSitterDriver:
         kinds: tuple[str, ...] = (),
     ) -> tuple[SyntaxRegion, ...]:
         """Fast L0 region-only path skipping symbol tree construction and post_parse_tasks."""
-        import tree_sitter as ts
-
+        ts = _get_ts()
         grammar_ref, ts_lang = self._load_primary_ts_lang(lang, file_path)
         parser = self._registry.get_parser(grammar_ref)
         tree = parse_tree_bytes(ts_lang, source_bytes, parser=parser)
@@ -427,8 +489,7 @@ class TreeSitterDriver:
         seen_refs: set[tuple[int, int, str]],
     ) -> None:
         """Execute optional InlineGrammarSpec.query_files over inline host nodes with absolute file spans."""
-        import tree_sitter as ts
-
+        ts = _get_ts()
         inline_spec = lang.spec.inline
         if inline_spec is None or not inline_spec.grammar or not inline_spec.query_files or not isinstance(root_node, ts.Node):
             return
@@ -501,8 +562,7 @@ class TreeSitterDriver:
         region_kinds: tuple[str, ...] = (),
     ) -> FileSymbolGraph:
         """Parse a single file into an immutable FileSymbolGraph using only declarative LanguageSpec rules."""
-        import tree_sitter as ts
-
+        ts = _get_ts()
         norm_path = file_path.replace("\\", "/")
         grammar_ref, ts_lang = self._load_primary_ts_lang(lang, norm_path)
         parser = self._registry.get_parser(grammar_ref)
@@ -685,15 +745,17 @@ class TreeSitterDriver:
 
         self._collect_inline_query_edges(lang, root_node, source_bytes, raw_calls, seen_calls, raw_refs, seen_refs)
         nested_raw = _nest_raw_symbols(list(raw_by_key.values()))
+        token_stream = build_cst_token_stream(root_node, source_bytes)
         base_edges: list[RelationEdge] = []
         seen_ids: dict[str, int] = {}
         root_nodes = _freeze_symbol_list(
-            nested_raw, norm_path, lang, source_bytes, (), None, include_parts, seen_ids, base_edges
+            nested_raw, norm_path, lang, source_bytes, (), None, include_parts, seen_ids, base_edges, token_stream
         )
         file_scope_id = f"{norm_path}::__file__"
+        span_idx = _build_span_level_index(root_nodes)
         call_edges = [
             RelationEdge(
-                source_id=_find_enclosing_symbol_id(root_nodes, c_span.start_byte, file_scope_id),
+                source_id=_lookup_enclosing_in_index(span_idx, c_span.start_byte, file_scope_id),
                 target_expr=t_expr,
                 kind=EdgeKind.CALLS,
                 span=c_span,
@@ -705,7 +767,7 @@ class TreeSitterDriver:
         ]
         ref_edges = [
             RelationEdge(
-                source_id=_find_enclosing_symbol_id(root_nodes, r_span.start_byte, file_scope_id),
+                source_id=_lookup_enclosing_in_index(span_idx, r_span.start_byte, file_scope_id),
                 target_expr=t_expr,
                 kind=EdgeKind.REFERENCES,
                 span=r_span,
@@ -746,7 +808,7 @@ class TreeSitterDriver:
         )
         c_hash = compute_content_hash(source_bytes)
         d_hash = compute_decl_sig_hash(imports, is_barrel, exported_names, root_nodes)
-        s_hash = compute_cst_semantic_hash(root_node, source_bytes)
+        s_hash = token_stream.full_hash() if token_stream is not None else compute_cst_semantic_hash(root_node, source_bytes)
         return FileSymbolGraph(
             file_path=norm_path,
             language=lang.lang_id,

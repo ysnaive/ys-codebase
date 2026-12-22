@@ -710,3 +710,77 @@ class TestDevChecker(WorkspaceTestFixture):
             self.assertFalse(rep_warn_strict.ok)
             rep_skip = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="val_skip_mod"))).reports[0]
             self.assertTrue(rep_skip.ok)
+
+    def test_pruned_walk_and_cached_packages_distributions(self) -> None:
+        from dataclasses import dataclass
+        import importlib.metadata
+        from unittest.mock import patch
+
+        from core.surface.sdk import SemanticUri
+        from dev.checker import (
+            _BUILTIN_SCAN_EXCLUDES,
+            _PKG_DISTS_CACHE,
+            _get_cached_packages_distributions,
+            _walk_source_files_pruned,
+        )
+
+        # 1) Verify _walk_source_files_pruned never descends into ignored directories
+        visited_dirs: list[str] = []
+
+        @dataclass(frozen=True)
+        class _FakeStat:
+            exists: bool
+            is_dir: bool
+
+        tree: dict[str, tuple[tuple[str, bool], ...]] = {
+            "demo": (
+                ("demo/module_entry.py", False),
+                ("demo/__pycache__", True),
+                ("demo/.git", True),
+                ("demo/.changes", True),
+                ("demo/node_modules", True),
+                ("demo/pkg", True),
+            ),
+            "demo/pkg": (
+                ("demo/pkg/mod.py", False),
+                ("demo/pkg/.pytest_cache", True),
+            ),
+            "demo/__pycache__": (("demo/__pycache__/bad.pyc", False),),
+            "demo/.git": (("demo/.git/HEAD", False),),
+            "demo/.changes": (("demo/.changes/note.py", False),),
+            "demo/node_modules": (("demo/node_modules/evil.py", False),),
+            "demo/pkg/.pytest_cache": (("demo/pkg/.pytest_cache/x.py", False),),
+        }
+        dir_set = {k for k in tree} | {"demo/__pycache__", "demo/.git", "demo/.changes", "demo/node_modules", "demo/pkg/.pytest_cache"}
+
+        class _FakeVfs:
+            def iter_entries(self, uri: SemanticUri | str, *, recursive: bool = False) -> tuple[SemanticUri, ...]:
+                if recursive:
+                    raise AssertionError("Pruned walk must not call recursive=True")
+                rel = uri.rel_path if isinstance(uri, SemanticUri) else SemanticUri.parse(uri).rel_path
+                visited_dirs.append(rel)
+                return tuple(SemanticUri("module.source", child_rel) for child_rel, _is_d in tree.get(rel, ()))
+
+            def stat(self, uri: SemanticUri) -> _FakeStat:
+                return _FakeStat(exists=True, is_dir=(uri.rel_path in dir_set))
+
+        class _FakeCtx:
+            vfs = _FakeVfs()
+
+        found = _walk_source_files_pruned(_FakeCtx(), "module.source://demo", "demo", _BUILTIN_SCAN_EXCLUDES)  # type: ignore[arg-type]
+        self.assertEqual([rel for rel, _u in found], ["module_entry.py", "pkg/mod.py"])
+        self.assertEqual(visited_dirs, ["demo", "demo/pkg"])
+
+        # 2) Verify _get_cached_packages_distributions caches per (sys.executable, sys.path)
+        _PKG_DISTS_CACHE.clear()
+        with patch.object(
+            importlib.metadata,
+            "packages_distributions",
+            return_value={"fake_pkg": ["Fake-Dist"]},
+        ) as mocked_pd:
+            d1 = _get_cached_packages_distributions()
+            d2 = _get_cached_packages_distributions()
+            self.assertEqual(mocked_pd.call_count, 1)
+            self.assertEqual(d1, d2)
+            self.assertEqual(d1["fake_pkg"], ("Fake-Dist",))
+        _PKG_DISTS_CACHE.clear()

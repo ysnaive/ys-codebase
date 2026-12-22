@@ -17,6 +17,22 @@ AUTO_HARD_CHAR_BUDGET: Final[int] = 8000
 AUTO_MIN_RENDERED_ITEMS: Final[int] = 5
 AUTO_TOP_RATIO_CUTOFF: Final[float] = 0.38
 AUTO_PREV_RATIO_CUTOFF: Final[float] = 0.55
+_FILE_LINE_CACHE_MAXSIZE: Final[int] = 32
+
+
+def select_ranked_groups(
+    groups: Sequence[RankedFileGroup],
+    *,
+    limit_spec: str,
+) -> tuple[RankedFileGroup, ...]:
+    """Truncate ranked file groups via auto score-drop cutoff or explicit limit."""
+    if limit_spec.strip().lower() == "auto":
+        return apply_auto_score_drop_cutoff(groups)
+    try:
+        explicit_limit = max(1, int(limit_spec.strip()))
+    except ValueError:
+        explicit_limit = AUTO_FILE_CAP
+    return tuple(groups[:explicit_limit])
 
 
 def apply_auto_score_drop_cutoff(groups: Sequence[RankedFileGroup]) -> tuple[RankedFileGroup, ...]:
@@ -72,10 +88,11 @@ class FormattedSearchGroups:
 class SearchResultFormatter:
     """Format ranked file groups into 3-tier FileSearchGroup DTOs under token budgets."""
 
-    __slots__ = ("_redundancy",)
+    __slots__ = ("_redundancy", "_file_line_cache")
 
     def __init__(self) -> None:
         self._redundancy = UniversalRedundancyFilter()
+        self._file_line_cache: dict[str, tuple[int, int, tuple[str, ...]]] = {}
 
     def format_groups(
         self,
@@ -90,14 +107,7 @@ class SearchResultFormatter:
     ) -> FormattedSearchGroups:
         """Apply redundancy filtering, score-drop cutoff, and 8,000-char stepped decay."""
         is_auto = limit_spec.strip().lower() == "auto"
-        if is_auto:
-            selected_groups = apply_auto_score_drop_cutoff(groups)
-        else:
-            try:
-                explicit_limit = max(1, int(limit_spec.strip()))
-            except ValueError:
-                explicit_limit = AUTO_FILE_CAP
-            selected_groups = tuple(groups[:explicit_limit])
+        selected_groups = select_ranked_groups(groups, limit_spec=limit_spec)
 
         file_lines_cache: dict[str, tuple[str, ...]] = {}
         out_groups: list[FileSearchGroup] = []
@@ -193,13 +203,29 @@ class SearchResultFormatter:
     ) -> Optional[SearchCodeSnippet]:
         lines = cache.get(file_path)
         if lines is None:
-            if not vfs.exists(uri_str):
-                return None
+            cached_entry = self._file_line_cache.get(uri_str)
             try:
-                raw_text = vfs.read_bytes(uri_str).decode("utf-8", errors="replace")
+                st = vfs.stat(uri_str)
+                sig = (st.mtime_ns, st.size_bytes)
             except Exception:
-                return None
-            lines = tuple(raw_text.splitlines())
+                if not vfs.exists(uri_str):
+                    return None
+                sig = None
+            if sig is not None and cached_entry is not None and cached_entry[0] == sig[0] and cached_entry[1] == sig[1]:
+                lines = cached_entry[2]
+            else:
+                try:
+                    raw_text = vfs.read_bytes(uri_str).decode("utf-8", errors="replace")
+                except Exception:
+                    return None
+                lines = tuple(raw_text.splitlines())
+                if sig is not None:
+                    if uri_str in self._file_line_cache:
+                        del self._file_line_cache[uri_str]
+                    elif len(self._file_line_cache) >= _FILE_LINE_CACHE_MAXSIZE:
+                        oldest_key = next(iter(self._file_line_cache))
+                        del self._file_line_cache[oldest_key]
+                    self._file_line_cache[uri_str] = (sig[0], sig[1], lines)
             cache[file_path] = lines
         if not lines:
             return None

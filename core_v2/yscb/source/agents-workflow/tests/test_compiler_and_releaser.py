@@ -520,3 +520,75 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
             )
             fails = [f for f in v_out.findings if f.severity == "FAIL"]
             self.assertEqual(fails, [], f"Expected zero FAIL findings for uninstalled donor dry-run, got {fails}")
+
+    @e2e_test
+    @test_timeout(90000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_release_source_fingerprint_short_circuit_and_self_heal(self) -> None:
+        cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"
+        skill_dir = cfg_aw / "skills" / "fast-skill"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        skill_src = skill_dir / "SKILL.md"
+        skill_src.write_text(
+            "---\nname: fast-skill\ndescription: Fast fingerprint skill.\n---\n# Fast v1\n",
+            encoding="utf-8",
+        )
+        (cfg_aw / "contribute.json").write_text(
+            json.dumps({"skills": {"fast-skill": {"source": "config://agents-workflow/skills/fast-skill"}}}),
+            encoding="utf-8",
+        )
+        self.set_module_config("agents-workflow", {"release_targets": ["antigravity"]}, local=False)
+        release_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
+        manifest_path = self.sandbox.yscb_root / "storage.local" / "agents-workflow" / "release_manifest.json"
+        out_skill = self.sandbox.project_dir / ".agents" / "skills" / "fast-skill" / "SKILL.md"
+
+        with self.client() as cli:
+            r1 = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput()))
+            self.assertTrue(r1.ok, f"Release 1 errors: {r1.errors}")
+            self.assertTrue(len(r1.written) > 0)
+            self.assertTrue(out_skill.is_file())
+            manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertTrue(bool(manifest_doc.get("source_fingerprint")))
+            m1_stat = manifest_path.stat()
+
+            # 2nd run with unchanged sources & outputs short-circuits with zero writes and no manifest rewrite
+            r2 = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=False)))
+            self.assertTrue(r2.ok)
+            self.assertEqual(r2.written, ())
+            self.assertIn("project://.agents/skills/fast-skill/SKILL.md", r2.unchanged)
+            self.assertEqual(manifest_path.stat().st_mtime_ns, m1_stat.st_mtime_ns)
+
+            # Deleting an output file bypasses short-circuit and self-heals immediately
+            out_skill.chmod(0o644)
+            out_skill.unlink()
+            r3 = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=False)))
+            self.assertTrue(r3.ok)
+            self.assertIn("project://.agents/skills/fast-skill/SKILL.md", r3.written)
+            self.assertTrue(out_skill.is_file())
+
+            # Tampering a Tier-2 output file with same byte length bypasses short-circuit and self-heals
+            orig_out = out_skill.read_text(encoding="utf-8")
+            tampered_out = orig_out.replace("Fast v1", "HACK XX")
+            self.assertEqual(len(tampered_out.encode("utf-8")), len(orig_out.encode("utf-8")))
+            out_skill.chmod(0o644)
+            out_skill.write_text(tampered_out, encoding="utf-8")
+            r4 = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=False)))
+            self.assertTrue(r4.ok)
+            self.assertIn("project://.agents/skills/fast-skill/SKILL.md", r4.written)
+            self.assertIn("# Fast v1", out_skill.read_text(encoding="utf-8"))
+
+            # Modifying source file (same byte length) invalidates source fingerprint and recompiles
+            skill_src.write_text(
+                "---\nname: fast-skill\ndescription: Fast fingerprint skill.\n---\n# Fast v2\n",
+                encoding="utf-8",
+            )
+            r5 = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=False)))
+            self.assertTrue(r5.ok)
+            self.assertIn("project://.agents/skills/fast-skill/SKILL.md", r5.written)
+            self.assertIn("# Fast v2", out_skill.read_text(encoding="utf-8"))
+
+            # --force always bypasses short-circuit and rewrites all outputs
+            r6 = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=True)))
+            self.assertTrue(r6.ok)
+            self.assertIn("project://.agents/skills/fast-skill/SKILL.md", r6.written)
+            self.assertEqual(r6.unchanged, ())

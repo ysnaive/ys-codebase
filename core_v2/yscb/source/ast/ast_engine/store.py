@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import hashlib
 import json
 from pathlib import PurePosixPath
@@ -39,6 +39,14 @@ from .models import (
 
 DB_FILENAME: Final[str] = "index.db"
 DB_URI: Final[str] = "storage.local://ast/index.db"
+SQLITE_IN_CHUNK_SIZE: Final[int] = 500
+
+
+def iter_chunks(items: Sequence[str], chunk_size: int = SQLITE_IN_CHUNK_SIZE) -> Iterator[tuple[str, ...]]:
+    """Yield bounded slices of items so SQLite IN (...) queries stay well below the 999 bind-variable limit."""
+    eff_size = max(1, chunk_size)
+    for start in range(0, len(items), eff_size):
+        yield tuple(items[start : start + eff_size])
 
 _MIGRATION_V1_STATEMENTS: Final[tuple[str, ...]] = (
     """CREATE TABLE files (
@@ -152,6 +160,11 @@ _MIGRATION_V2_STATEMENTS: Final[tuple[str, ...]] = (
     ) WITHOUT ROWID""",
 )
 
+_MIGRATION_V3_STATEMENTS: Final[tuple[str, ...]] = (
+    "CREATE INDEX IF NOT EXISTS idx_folded_file ON folded_groups(file_path)",
+    "CREATE INDEX IF NOT EXISTS idx_sym_file_byte ON symbols(file_path, start_byte)",
+)
+
 AST_SCHEMA_MIGRATIONS: Final[tuple[SchemaMigration, ...]] = (
     SchemaMigration(
         version=1,
@@ -162,6 +175,11 @@ AST_SCHEMA_MIGRATIONS: Final[tuple[SchemaMigration, ...]] = (
         version=2,
         description="Add M:N file_spaces membership table and ast_meta configuration table",
         sql_statements=_MIGRATION_V2_STATEMENTS,
+    ),
+    SchemaMigration(
+        version=3,
+        description="Add folded_groups(file_path) and symbols(file_path, start_byte) covering indexes",
+        sql_statements=_MIGRATION_V3_STATEMENTS,
     ),
 )
 
@@ -526,12 +544,16 @@ class AstStore:
         return {str(r[0]) for r in rows}
 
     def load_file_decl_hashes(self, tx: WriteTransaction, file_paths: Sequence[str]) -> dict[str, str]:
-        """Load file_path -> decl_sig_hash ONLY for the given file_paths (O(|dirty|), no full scan)."""
+        """Load file_path -> decl_sig_hash ONLY for the given file_paths (O(|dirty|), chunked <=500)."""
         if not file_paths:
             return {}
-        ph = ",".join("?" for _ in file_paths)
-        rows = tx.query_all(f"SELECT file_path, decl_sig_hash FROM files WHERE file_path IN ({ph})", tuple(file_paths))
-        return {str(r[0]): str(r[1]) for r in rows}
+        out: dict[str, str] = {}
+        for chunk in iter_chunks(file_paths):
+            ph = ",".join("?" for _ in chunk)
+            rows = tx.query_all(f"SELECT file_path, decl_sig_hash FROM files WHERE file_path IN ({ph})", chunk)
+            for r in rows:
+                out[str(r[0])] = str(r[1])
+        return out
 
     def delete_files(self, tx: WriteTransaction, file_paths: Sequence[str]) -> int:
         """Delete files by exact file_path (cascades to file_spaces, symbols, folded_groups, import_bindings, edges)."""
@@ -555,25 +577,30 @@ class AstStore:
             "DELETE FROM file_spaces WHERE file_path = ? AND space_key = ?",
             [(fp, norm) for fp in uniq],
         )
-        ph = ",".join("?" for _ in uniq)
-        orphan_rows = tx.query_all(
-            f"SELECT f.file_path FROM files f WHERE f.file_path IN ({ph}) "
-            "AND NOT EXISTS (SELECT 1 FROM file_spaces fs WHERE fs.file_path = f.file_path) "
-            "ORDER BY f.file_path",
-            tuple(uniq),
-        )
-        orphans = tuple(str(r[0]) for r in orphan_rows)
+        orphan_list: list[str] = []
+        for chunk in iter_chunks(uniq):
+            ph = ",".join("?" for _ in chunk)
+            orphan_rows = tx.query_all(
+                f"SELECT f.file_path FROM files f WHERE f.file_path IN ({ph}) "
+                "AND NOT EXISTS (SELECT 1 FROM file_spaces fs WHERE fs.file_path = f.file_path) "
+                "ORDER BY f.file_path",
+                chunk,
+            )
+            orphan_list.extend(str(r[0]) for r in orphan_rows)
+        orphans = tuple(sorted(orphan_list))
         if orphans:
             self.delete_files(tx, orphans)
-        surviving = [fp for fp in uniq if fp not in set(orphans)]
+        orphan_set = set(orphans)
+        surviving = [fp for fp in uniq if fp not in orphan_set]
         if surviving:
-            s_ph = ",".join("?" for _ in surviving)
-            tx.execute(
-                "UPDATE files SET space_key = COALESCE("
-                "(SELECT MIN(fs.space_key) FROM file_spaces fs WHERE fs.file_path = files.file_path), space_key) "
-                f"WHERE file_path IN ({s_ph}) AND space_key = ?",
-                (*surviving, norm),
-            )
+            for chunk in iter_chunks(surviving):
+                s_ph = ",".join("?" for _ in chunk)
+                tx.execute(
+                    "UPDATE files SET space_key = COALESCE("
+                    "(SELECT MIN(fs.space_key) FROM file_spaces fs WHERE fs.file_path = files.file_path), space_key) "
+                    f"WHERE file_path IN ({s_ph}) AND space_key = ?",
+                    (*chunk, norm),
+                )
         return orphans
 
     def clean_space(self, tx: WriteTransaction, space_keys: Sequence[str]) -> tuple[str, ...]:
@@ -900,15 +927,18 @@ class AstStore:
         *,
         force_files: frozenset[str] = frozenset(),
     ) -> int:
-        """Diff-only SQLite writeback for edges table, rewriting only files whose edge set changed."""
+        """Diff-only SQLite writeback for edges table, skipping redundant hashes/DELETEs on cold rebuild."""
         rewritten = 0
+        edges_empty = (not prev_fps) and (tx.query_one("SELECT 1 FROM edges LIMIT 1") is None)
         all_files = sorted(set(edges_by_file.keys()) | set(force_files))
         for fp in all_files:
             rows = edges_by_file.get(fp, ())
-            new_fp = edge_fingerprint(rows)
-            if fp not in force_files and prev_fps.get(fp) == new_fp:
-                continue
-            tx.execute("DELETE FROM edges WHERE source_file = ?", (fp,))
+            if not edges_empty and fp not in force_files:
+                new_fp = edge_fingerprint(rows)
+                if prev_fps.get(fp) == new_fp:
+                    continue
+            if not edges_empty:
+                tx.execute("DELETE FROM edges WHERE source_file = ?", (fp,))
             if rows:
                 tx.executemany(
                     """INSERT INTO edges (
@@ -954,35 +984,41 @@ class AstStore:
             missing = sorted({f for f in fps if f not in bindings_by_file})
             if not missing:
                 return
-            ph = ",".join("?" for _ in missing)
-            rows = tx.query_all(
-                "SELECT source_file, local_alias, target_expr, is_wildcard, is_reexport, "
-                f"target_file, target_ids_json, resolution_status FROM import_bindings WHERE source_file IN ({ph})",
-                tuple(missing),
-            )
             for f in missing:
                 bindings_by_file.setdefault(f, {})
-            for r in rows:
-                sf = str(r[0])
-                row = ImportBindingRow(
-                    source_file=sf, local_alias=str(r[1]), target_expr=str(r[2]),
-                    is_wildcard=bool(r[3]), is_reexport=bool(r[4]),
-                    target_file=str(r[5]) if r[5] is not None else None,
-                    target_ids=tuple(str(x) for x in json.loads(str(r[6]))),
-                    resolution_status=ResolutionStatus(str(r[7])),
+            for chunk in iter_chunks(missing):
+                ph = ",".join("?" for _ in chunk)
+                rows = tx.query_all(
+                    "SELECT source_file, local_alias, target_expr, is_wildcard, is_reexport, "
+                    f"target_file, target_ids_json, resolution_status FROM import_bindings WHERE source_file IN ({ph})",
+                    chunk,
                 )
-                bindings_by_file[sf][row.local_alias] = row
+                for r in rows:
+                    sf = str(r[0])
+                    row = ImportBindingRow(
+                        source_file=sf, local_alias=str(r[1]), target_expr=str(r[2]),
+                        is_wildcard=bool(r[3]), is_reexport=bool(r[4]),
+                        target_file=str(r[5]) if r[5] is not None else None,
+                        target_ids=tuple(str(x) for x in json.loads(str(r[6]))),
+                        resolution_status=ResolutionStatus(str(r[7])),
+                    )
+                    bindings_by_file[sf][row.local_alias] = row
 
         _load_bindings_for(dirty_paths)
-        d_ph = ",".join("?" for _ in dirty_paths)
-        fg_rows = tx.query_all(
-            "SELECT fg1.group_key, fg1.symbol_id, fg1.is_primary, fg2.symbol_id, fg2.file_path, fg2.is_primary, s2.fqn "
-            "FROM folded_groups fg1 "
-            "JOIN folded_groups fg2 ON fg2.group_key = fg1.group_key AND fg2.symbol_id != fg1.symbol_id "
-            "JOIN symbols s2 ON s2.symbol_id = fg2.symbol_id "
-            f"WHERE fg1.file_path IN ({d_ph}) ORDER BY fg1.symbol_id, fg2.file_path, s2.start_byte",
-            tuple(dirty_paths),
-        )
+        fg_rows: list[Sequence[object]] = []
+        for chunk in iter_chunks(dirty_paths):
+            d_ph = ",".join("?" for _ in chunk)
+            fg_rows.extend(
+                tx.query_all(
+                    "SELECT fg1.group_key, fg1.symbol_id, fg1.is_primary, fg2.symbol_id, fg2.file_path, fg2.is_primary, s2.fqn, s2.start_byte "
+                    "FROM folded_groups fg1 "
+                    "JOIN folded_groups fg2 ON fg2.group_key = fg1.group_key AND fg2.symbol_id != fg1.symbol_id "
+                    "JOIN symbols s2 ON s2.symbol_id = fg2.symbol_id "
+                    f"WHERE fg1.file_path IN ({d_ph})",
+                    chunk,
+                )
+            )
+        fg_rows.sort(key=lambda r: (str(r[1]), str(r[4]), int(str(r[7]))))
         needed_files: set[str] = set()
         for r in fg_rows:
             gk, s1, p1, s2, f2, p2, fqn2 = str(r[0]), str(r[1]), bool(r[2]), str(r[3]), str(r[4]), bool(r[5]), str(r[6])
@@ -1051,88 +1087,105 @@ class AstStore:
             return added
 
         if needed_files:
-            nf = sorted(needed_files)
-            ph = ",".join("?" for _ in nf)
-            _ingest_sym_rows(tx.query_all(f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE kind != 'file' AND file_path IN ({ph})", tuple(nf)))
+            for chunk in iter_chunks(sorted(needed_files)):
+                ph = ",".join("?" for _ in chunk)
+                _ingest_sym_rows(tx.query_all(f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE kind != 'file' AND file_path IN ({ph})", chunk))
         if cand_names:
-            cn = sorted(cand_names)
-            ph = ",".join("?" for _ in cn)
-            _ingest_sym_rows(tx.query_all(f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE kind != 'file' AND name IN ({ph})", tuple(cn)))
+            for chunk in iter_chunks(sorted(cand_names)):
+                ph = ",".join("?" for _ in chunk)
+                _ingest_sym_rows(tx.query_all(f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE kind != 'file' AND name IN ({ph})", chunk))
         if cand_fqns:
-            cf = sorted(cand_fqns)
-            ph = ",".join("?" for _ in cf)
-            _ingest_sym_rows(tx.query_all(f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE kind != 'file' AND fqn IN ({ph})", tuple(cf)))
+            for chunk in iter_chunks(sorted(cand_fqns)):
+                ph = ",".join("?" for _ in chunk)
+                _ingest_sym_rows(tx.query_all(f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE kind != 'file' AND fqn IN ({ph})", chunk))
 
-        # Walk type ancestors + partial peers + children using indexed edge/parent_id queries
+        # Walk type ancestors + partial peers + children using chunked indexed queries
         visited_types: set[str] = set()
+        queried_type_names: set[str] = set()
+        type_kinds_tup = tuple(sorted(_TYPE_KINDS_STORE))
+        tk_ph = ",".join("?" for _ in type_kinds_tup)
+        ft_chunk_limit = max(1, SQLITE_IN_CHUNK_SIZE - len(type_kinds_tup))
+        dual_in_chunk = max(1, SQLITE_IN_CHUNK_SIZE // 2)
         frontier = {s.symbol_id for s in syms_by_id.values() if s.kind in _TYPE_KINDS_STORE}
         for _hop in range(16):
             batch = sorted(frontier - visited_types)
             if not batch:
                 break
             visited_types.update(batch)
-            b_ph = ",".join("?" for _ in batch)
-            fg_t = tx.query_all(
-                "SELECT fg1.symbol_id, fg2.symbol_id FROM folded_groups fg1 "
-                "JOIN folded_groups fg2 ON fg2.group_key = fg1.group_key AND fg2.symbol_id != fg1.symbol_id "
-                f"WHERE fg1.group_key LIKE 'partial:%' AND fg1.symbol_id IN ({b_ph})",
-                tuple(batch),
-            )
             next_types: set[str] = set()
-            for r in fg_t:
-                s1, s2 = str(r[0]), str(r[1])
-                if s2 not in partial_peers.get(s1, ()):
-                    partial_peers.setdefault(s1, []).append(s2)
-                if s2 not in visited_types:
-                    next_types.add(s2)
-            inh_t = tx.query_all(
-                "SELECT target_id FROM edges WHERE edge_kind IN ('inherits', 'implements') "
-                f"AND target_id IS NOT NULL AND source_id IN ({b_ph})",
-                tuple(batch),
-            )
-            for r in inh_t:
-                tid = str(r[0])
-                if tid not in visited_types:
-                    next_types.add(tid)
-            loaded = _ingest_sym_rows(
-                tx.query_all(
-                    f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE kind != 'file' AND (symbol_id IN ({b_ph}) OR parent_id IN ({b_ph}))",
-                    (*batch, *batch),
+            for chunk in iter_chunks(batch):
+                b_ph = ",".join("?" for _ in chunk)
+                fg_t = tx.query_all(
+                    "SELECT fg1.symbol_id, fg2.symbol_id FROM folded_groups fg1 "
+                    "JOIN folded_groups fg2 ON fg2.group_key = fg1.group_key AND fg2.symbol_id != fg1.symbol_id "
+                    f"WHERE fg1.group_key LIKE 'partial:%' AND fg1.symbol_id IN ({b_ph})",
+                    chunk,
                 )
-            )
+                for r in fg_t:
+                    s1, s2 = str(r[0]), str(r[1])
+                    if s2 not in partial_peers.get(s1, ()):
+                        partial_peers.setdefault(s1, []).append(s2)
+                    if s2 not in visited_types:
+                        next_types.add(s2)
+                inh_t = tx.query_all(
+                    "SELECT target_id FROM edges WHERE edge_kind IN ('inherits', 'implements') "
+                    f"AND target_id IS NOT NULL AND source_id IN ({b_ph})",
+                    chunk,
+                )
+                for r in inh_t:
+                    tid = str(r[0])
+                    if tid not in visited_types:
+                        next_types.add(tid)
+            loaded: list[LinkSymbolHeader] = []
+            for chunk in iter_chunks(batch, dual_in_chunk):
+                b_ph = ",".join("?" for _ in chunk)
+                loaded.extend(
+                    _ingest_sym_rows(
+                        tx.query_all(
+                            f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE kind != 'file' AND (symbol_id IN ({b_ph}) OR parent_id IN ({b_ph}))",
+                            (*chunk, *chunk),
+                        )
+                    )
+                )
+            new_ft_names: set[str] = set()
             for hdr in loaded:
                 if hdr.type_expr:
                     ft = _strip_generics_for_lookup(hdr.type_expr.strip()).split("[", 1)[0].strip()
                     ft_short = ft.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
-                    if ft_short:
-                        for fh in _ingest_sym_rows(
-                            tx.query_all(
-                                f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE kind != 'file' AND name = ?",
-                                (ft_short,),
-                            )
-                        ):
-                            if fh.kind in _TYPE_KINDS_STORE:
-                                next_types.add(fh.symbol_id)
+                    if ft_short and ft_short not in queried_type_names:
+                        new_ft_names.add(ft_short)
+            if new_ft_names:
+                queried_type_names.update(new_ft_names)
+                for ft_chunk in iter_chunks(sorted(new_ft_names), ft_chunk_limit):
+                    ft_ph = ",".join("?" for _ in ft_chunk)
+                    for fh in _ingest_sym_rows(
+                        tx.query_all(
+                            f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE kind IN ({tk_ph}) AND name IN ({ft_ph})",
+                            (*type_kinds_tup, *ft_chunk),
+                        )
+                    ):
+                        if fh.symbol_id not in visited_types:
+                            next_types.add(fh.symbol_id)
             frontier = next_types
 
         extra_files = set(extra_syms_by_file.keys()) | needed_files
         if ref_files:
             rf = sorted(f for f in ref_files if f and f not in dirty_set)
-            if rf:
-                r_ph = ",".join("?" for _ in rf)
-                for r in tx.query_all(f"SELECT file_path FROM files WHERE file_path IN ({r_ph})", tuple(rf)):
+            for chunk in iter_chunks(rf):
+                r_ph = ",".join("?" for _ in chunk)
+                for r in tx.query_all(f"SELECT file_path FROM files WHERE file_path IN ({r_ph})", chunk):
                     extra_files.add(str(r[0]))
 
         _load_bindings_for(sorted(extra_files))
         context_files: dict[str, LinkFileRecord] = dict(dirty_records)
         if extra_files:
             ef = sorted(extra_files - dirty_set)
-            if ef:
-                e_ph = ",".join("?" for _ in ef)
+            for chunk in iter_chunks(ef):
+                e_ph = ",".join("?" for _ in chunk)
                 f_rows = tx.query_all(
                     "SELECT file_path, space_key, language, is_code_domain, is_barrel, decl_sig_hash, exported_json "
                     f"FROM files WHERE file_path IN ({e_ph})",
-                    tuple(ef),
+                    chunk,
                 )
                 for fr in f_rows:
                     fp = str(fr[0])

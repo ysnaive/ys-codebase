@@ -1,5 +1,5 @@
 """職責邊界：提供純標準庫實作之跨平台目錄輪詢監看器 PollingDirectoryWatcher，支援多根無連結 scandir 快照比對、去抖動批次合併（含最大延遲上限防飢餓）、VFS 自我寫入回音抑制（Echo Suppression）與指定子路徑主動重掃（resync_paths）；不依賴原生 OS 檔案事件擴充套件。
-信任等級：建構與 resync_paths 要求已驗證之 HostPath 序列與純型別時間／目錄集參數；所有目錄樹走訪與單檔探測均強制過濾 Symlink/Reparse Point、原子寫入暫存檔（.tmp_*）與忽略目錄。
+信任等級：建構與 resync_paths 要求已驗證之 HostPath 序列與純型別時間／目錄集參數；監看器本身不內建任何預設目錄忽略名單或生態系預處理規則，所有業務／產物目錄剪枝責任一律歸屬於呼叫端或 Space 宣告者（透過 ignored_dir_names 與 dir_pruner 顯式注入）；本類別僅強制過濾符號連結／重解析點與原子寫入暫存檔（.tmp_*）。
 並發與跨平台 I/O 不變量：嚴格遵守 _callback_lock -> _scan_lock -> _state_lock 單向鎖順序，外部 on_changed 與 is_suppressed 回呼一律於 _state_lock 外執行防死鎖；補償 Win32 DirEntry.stat() 回傳 st_ino == 0 之平台差異，且回呼拋錯時自動將批次重排回待派發佇列保證變更不漏報。
 """
 
@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import stat
 import threading
 import time
-from typing import Callable, Final, Mapping, Optional, Sequence
+from typing import Callable, Mapping, Optional, Sequence
 
 from core.filesystem.fs.atomic import (
     IGNORED_FS_PREFIXES,
@@ -21,28 +21,9 @@ from core.filesystem.fs.atomic import (
     walk_nonsymlink_dir_tree,
 )
 from core.foundation.observability import MAX_SAFE_WAIT_SEC, clamp_positive_sec, clamp_wait_sec
-from core.foundation.primitives import HostPath, require_typed_frozenset, require_typed_tuple
+from core.foundation.primitives import IS_WINDOWS, HostPath, require_typed_frozenset, require_typed_tuple
 
 EchoSuppressionHook = Callable[[HostPath, int, int, int], bool]
-DEFAULT_WATCHER_IGNORED_DIRS: Final[frozenset[str]] = frozenset(
-    {
-        ".git",
-        "node_modules",
-        ".venv",
-        ".cache",
-        "build",
-        "dist",
-        "target",
-        ".yscb",
-        ".modules",
-        ".storage.local",
-        ".config.local",
-        ".snapshots",
-        ".mirror",
-        ".pytest_cache",
-        "__pycache__",
-    }
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +41,7 @@ def _record_regular_watch_entry(
     prev_by_raw: Mapping[str, tuple[HostPath, _FileStatStamp]],
 ) -> None:
     """接收 scandir 項目 entry、輸出狀態表與前一輪快照索引，過濾符號連結、Reparse Point、原子暫存檔與子目錄後擷取常規檔 stat 指紋（若 Win32 DirEntry.stat 回傳 ino==0 則複用未變更舊指紋或退回 os.lstat 補齊）寫入 out_state；I/O 異常靜默略過。"""
-    if entry.is_symlink() or is_symlink_or_reparse(entry.path) or is_atomic_staging_filename(entry.name):
+    if entry.is_symlink() or (IS_WINDOWS and is_symlink_or_reparse(entry.path)) or is_atomic_staging_filename(entry.name):
         return
     try:
         if not entry.is_dir(follow_symlinks=False):
@@ -150,6 +131,7 @@ def _scan_resync_candidates(
     root_prefixes: tuple[tuple[str, str], ...],
     prev_snap: Mapping[HostPath, _FileStatStamp],
     ignored_dir_names: frozenset[str],
+    dir_pruner: Optional[Callable[[str], bool]] = None,
 ) -> dict[HostPath, _FileStatStamp]:
     """接收待重掃目標路徑序列、監看根與前一輪快照，針對落於監看範圍內之常規檔或非連結子目錄（含覆蓋子監看根之反查）執行局部無連結掃描，回傳收納於監看根下之最新局部指紋字典。"""
     raw_partial: dict[HostPath, _FileStatStamp] = {}
@@ -199,10 +181,17 @@ def _scan_resync_candidates(
                         if sub_stamp is not None:
                             raw_partial[fresh_sub] = sub_stamp
             for wt_raw in walk_targets:
+                if dir_pruner is not None:
+                    try:
+                        if dir_pruner(wt_raw):
+                            continue
+                    except (Exception, SystemExit, GeneratorExit):
+                        pass
                 for _cur_dir, entries in walk_nonsymlink_dir_tree(
                     wt_raw,
                     ignored_dir_prefixes=IGNORED_FS_PREFIXES,
                     ignored_dir_names=ignored_dir_names,
+                    dir_pruner=dir_pruner,
                 ):
                     for entry in entries:
                         _record_regular_watch_entry(entry, raw_partial, prev_snap, prev_by_raw)
@@ -220,17 +209,21 @@ class PollingDirectoryWatcher:
         debounce_sec: float = 0.2,
         poll_interval_sec: float = 0.05,
         is_suppressed: Optional[EchoSuppressionHook] = None,
-        ignored_dir_names: frozenset[str] = DEFAULT_WATCHER_IGNORED_DIRS,
+        ignored_dir_names: frozenset[str] = frozenset(),
+        dir_pruner: Optional[Callable[[str], bool]] = None,
     ) -> None:
-        """接收監看根 HostPath 序列、on_changed 回呼、去抖動與輪詢秒數、可選回音抑制鉤子與忽略目錄名集合，驗證純型別並正規化安全秒數下限後初始化三把互斥鎖與空快照狀態（建構期零磁碟 I/O）；參數違規拋 TypeError/ValueError。"""
+        """接收監看根 HostPath 序列、on_changed 回呼、去抖動與輪詢秒數、可選回音抑制鉤子、忽略目錄名集合（預設空集合，不內建任何目錄預處理；過濾責任歸屬呼叫端或 Space 宣告者）與目錄剪枝鉤子，驗證純型別並正規化安全秒數下限後初始化三把互斥鎖與空快照狀態（建構期零磁碟 I/O）；參數違規拋 TypeError/ValueError。"""
         safe_deb = clamp_wait_sec(debounce_sec, allow_inf=False, allow_none=False, label="debounce_sec")
         safe_poll = clamp_positive_sec(poll_interval_sec, min_sec=0.02, allow_inf=False, label="poll_interval_sec")
+        if dir_pruner is not None and not callable(dir_pruner):
+            raise ValueError("dir_pruner must be callable or None.")
         self._roots = require_typed_tuple(roots, HostPath, "roots")
         self._on_changed = on_changed
         self._debounce_sec = 0.0 if safe_deb == 0.0 else max(0.02, safe_deb)
         self._poll_interval_sec = safe_poll
         self._is_suppressed = is_suppressed
         self._ignored_dir_names = require_typed_frozenset(ignored_dir_names, str, "ignored_dir_names")
+        self._dir_pruner = dir_pruner
         self._state_lock = threading.Lock()
         self._scan_lock = threading.Lock()
         self._callback_lock = threading.RLock()
@@ -350,6 +343,7 @@ class PollingDirectoryWatcher:
                     raw_root,
                     ignored_dir_prefixes=IGNORED_FS_PREFIXES,
                     ignored_dir_names=self._ignored_dir_names,
+                    dir_pruner=self._dir_pruner,
                 ):
                     for entry in entries:
                         _record_regular_watch_entry(entry, state, prev_snap, prev_by_raw)
@@ -395,6 +389,7 @@ class PollingDirectoryWatcher:
                 root_prefixes,
                 prev_snap,
                 self._ignored_dir_names,
+                dir_pruner=self._dir_pruner,
             )
             with self._state_lock:
                 prev_under = {k: v for k, v in self._snapshot.items() if _is_under_any_prefix(k, prefixes)}

@@ -332,3 +332,61 @@ class TestWorkspaceIsolatedSandbox(WorkspaceTestFixture):
     def test_sibling_shared_sandbox_has_no_isolated_marker(self) -> None:
         marker = self.sandbox.yscb_root / "isolated_marker.txt"
         self.assertFalse(marker.exists(), "ISOLATED_SANDBOX mutation leaked into shared sandbox")
+
+    def test_fast_shadow_venv_and_safe_rmtree_preserve_host_target(self) -> None:
+        from dev.testing.sandbox import (
+            fast_copy_host_tree,
+            fast_materialize_shadow_venv,
+            safe_rmtree_sandbox,
+        )
+
+        host_venv = self.temp_dir / "real_host_venv"
+        host_sp = host_venv / "site_packages"
+        host_sp.mkdir(parents=True)
+        sentinel = host_sp / "sentinel_pkg.py"
+        sentinel.write_text("SENTINEL = 'untouched'\n", encoding="utf-8")
+
+        sb_root = self.temp_dir / "ephemeral_sandbox"
+        shadow_env = sb_root / "host" / ".yscb" / ".venv" / "mod_demo_py312_0000000000000000"
+        ok = fast_materialize_shadow_venv(
+            shadow_env,
+            metadata={"group": "mod_demo", "complete": True},
+            host_site_packages_dirs=(host_sp,),
+            host_python_path=shadow_env / "missing_win_exe",
+        )
+        if sys.platform != "win32":
+            self.assertTrue(ok)
+            py_bin = shadow_env / "bin" / "python"
+            self.assertTrue(py_bin.exists())
+            proc = subprocess.run(
+                [str(py_bin), "-c", "import sentinel_pkg; print(sentinel_pkg.SENTINEL)"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            self.assertEqual(proc.stdout.strip(), "untouched")
+
+        # Also plant a symlink pointing to the real host_venv directory inside sb_root
+        linked_dir = sb_root / "linked_host_venv"
+        try:
+            os.symlink(str(host_venv), str(linked_dir), target_is_directory=True)
+        except OSError:
+            pass
+
+        # Verify fast_copy_host_tree copies regular files and skips __pycache__ and symlinks
+        copied_dst = self.temp_dir / "copied_tree"
+        (sb_root / "src_dir" / "__pycache__").mkdir(parents=True)
+        (sb_root / "src_dir" / "__pycache__" / "skip.pyc").write_bytes(b"pyc")
+        (sb_root / "src_dir" / "keep.py").write_text("x = 1\n", encoding="utf-8")
+        copied_n = fast_copy_host_tree(sb_root / "src_dir", copied_dst)
+        self.assertEqual(copied_n, 1)
+        self.assertTrue((copied_dst / "keep.py").is_file())
+        self.assertFalse((copied_dst / "__pycache__").exists())
+
+        # Deleting the ephemeral sandbox MUST NEVER delete or touch the real host_venv!
+        safe_rmtree_sandbox(sb_root)
+        self.assertFalse(sb_root.exists())
+        self.assertTrue(host_venv.is_dir())
+        self.assertTrue(sentinel.is_file())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "SENTINEL = 'untouched'\n")

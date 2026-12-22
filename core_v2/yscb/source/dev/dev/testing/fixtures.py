@@ -57,6 +57,7 @@ from .sandbox import (
     clone_sandbox_dir,
     require_worker_context,
     run_isolated_subprocess,
+    safe_rmtree_sandbox,
 )
 
 _T = TypeVar("_T")
@@ -143,7 +144,10 @@ class LogicalTestFixture(unittest.TestCase):
             failed = after_bad > before_bad
             if not failed and not keep_all:
                 for path_dir in self._ephemeral_dirs:
-                    shutil.rmtree(path_dir, ignore_errors=True)
+                    try:
+                        safe_rmtree_sandbox(path_dir)
+                    except OSError:
+                        shutil.rmtree(path_dir, ignore_errors=True)
         return eff_result
 
     def setUp(self) -> None:

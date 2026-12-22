@@ -56,16 +56,21 @@ from ..store.schema import (
     STAGE2_HEARTBEAT_TTL_MS,
     WM_ACKED_AST_GEN,
     WM_CONFIG_HASH,
+    WM_EMBEDDED_MODEL,
+    WM_EMBEDDED_SYMBOLS,
     WM_EMBEDDING_MODEL,
     WM_STAGE2_HEARTBEAT_MS,
     WM_STAGE2_PHASE,
     WM_STAGE2_STARTED_AT_MS,
+    WM_TOTAL_SYMBOLS,
     space_gen_watermark_key,
 )
 from .spaces import ResolvedSpaceWeight, resolve_effective_spaces
 
 AST_PARSE_BATCH_LIMIT: Final[int] = 256
 COLD_PROBE_SYMBOL_COUNT: Final[int] = 10
+_STAGE2_FLUSH_INTERVAL_S: Final[float] = 1.5
+_STAGE2_MAX_FG_YIELD_WAIT_S: Final[float] = 5.0
 DEGRADED_BUSY_NOTICE: Final[str] = "[後台向量資料庫更新中，已暫時降級為純 BM25 搜尋]"
 
 DocClassifierFn = Callable[
@@ -133,9 +138,8 @@ def _strip_dot_slash(raw: str) -> str:
     return s.lstrip("/")
 
 
-def _has_fresh_stage2_embedding(repo: KdbRepository, model_name: str) -> bool:
-    summary = repo.read_summary(model_name)
-    wms = summary.watermarks
+def _has_fresh_stage2_embedding(repo: KdbRepository, _model_name: str) -> bool:
+    wms = repo.read_watermarks()
     phase = wms.get(WM_STAGE2_PHASE, "idle")
     hb_ms = int(wms.get(WM_STAGE2_HEARTBEAT_MS, "0") or 0)
     return phase == "embedding" and hb_ms > 0 and (_wall_ms() - hb_ms) <= STAGE2_HEARTBEAT_TTL_MS
@@ -266,24 +270,27 @@ def _build_file_deltas(
     file_to_uri: Mapping[str, str],
     doc_classifier: Optional[DocClassifierFn],
 ) -> tuple[tuple[FileStage1Delta, ...], tuple[str, ...]]:
-    """Single-pass ScopedVfs read + <=256 chunked L0 AST_PARSE_FILES_REF(include_parts=True)."""
-    live_texts: dict[str, str] = {}
+    """Streaming ScopedVfs read inside <=256 chunked L0 AST_PARSE_FILES_REF(include_parts=True)."""
+    unique_fps = sorted(set(file_paths))
     missing_files: list[str] = []
-    for fp in sorted(set(file_paths)):
-        uri = file_to_uri.get(fp) or f"project://{fp}"
-        if not ctx.vfs.exists(uri):
-            missing_files.append(fp)
-            continue
-        try:
-            live_texts[fp] = ctx.vfs.read_bytes(uri).decode("utf-8", errors="replace")
-        except Exception:
-            missing_files.append(fp)
-
-    ordered_fps = sorted(live_texts.keys())
     deltas: list[FileStage1Delta] = []
-    for start in range(0, len(ordered_fps), AST_PARSE_BATCH_LIMIT):
-        chunk = ordered_fps[start : start + AST_PARSE_BATCH_LIMIT]
-        parse_items = tuple(FileParseItem(target=fp, inline_content=live_texts[fp]) for fp in chunk)
+    for start in range(0, len(unique_fps), AST_PARSE_BATCH_LIMIT):
+        chunk = unique_fps[start : start + AST_PARSE_BATCH_LIMIT]
+        chunk_texts: dict[str, str] = {}
+        live_chunk: list[str] = []
+        for fp in chunk:
+            uri = file_to_uri.get(fp) or f"project://{fp}"
+            if not ctx.vfs.exists(uri):
+                missing_files.append(fp)
+                continue
+            try:
+                chunk_texts[fp] = ctx.vfs.read_bytes(uri).decode("utf-8", errors="replace")
+                live_chunk.append(fp)
+            except Exception:
+                missing_files.append(fp)
+        if not live_chunk:
+            continue
+        parse_items = tuple(FileParseItem(target=fp, inline_content=chunk_texts[fp]) for fp in live_chunk)
         parse_out = _unwrap_call(
             ctx.call(
                 AST_PARSE_FILES_REF,
@@ -295,8 +302,8 @@ def _build_file_deltas(
         for g in parse_out.graphs:
             graph_by_path[_strip_dot_slash(g.file_path)] = g
 
-        for fp in chunk:
-            raw_text = live_texts[fp]
+        for fp in live_chunk:
+            raw_text = chunk_texts[fp]
             src_bytes = raw_text.encode("utf-8")
             graph = graph_by_path.get(fp)
             if graph is not None:
@@ -330,7 +337,7 @@ def _run_stage2_vectors(
     is_cold_probe: bool,
     allow_foreground_yield: bool,
 ) -> tuple[int, bool]:
-    """Compute missing ONNX vectors in micro-batches with heartbeat TTL and cold 10-symbol probe.
+    """Compute missing ONNX vectors in buffered micro-batches with cold probe and cooperative yield.
 
     Returns (computed_count, degraded).
     """
@@ -340,86 +347,116 @@ def _run_stage2_vectors(
         repo.set_stage2_state(phase="degraded_offline", started_at_ms=0, heartbeat_ms=0)
         return (0, True)
 
-    missing = repo.list_symbols_missing_vectors(embedding_svc.model_name)
-    if not missing:
+    model_name = embedding_svc.model_name
+    total_missing, _ = repo.count_missing_vectors(model_name)
+    if total_missing == 0:
         repo.set_stage2_state(phase="idle", started_at_ms=0, heartbeat_ms=0)
         return (0, False)
 
-    total_missing = len(missing)
     batch_size = max(1, cfg.vector_batch_size)
+    flush_target = min(256, max(128, batch_size * 4))
     timeout_ms = max(0, cfg.jit_vector_timeout_ms)
     computed = 0
     yielded_fg = False
     started_wall = _wall_ms()
     repo.set_stage2_state(phase="embedding", started_at_ms=started_wall, heartbeat_ms=started_wall)
 
+    pending_rows: list[StoredVectorRow] = []
+    last_dim = 0
+    last_flush_t = time.monotonic()
+
+    def _flush_pending(*, force_hb: bool = False) -> None:
+        nonlocal computed, last_flush_t
+        if not pending_rows and not force_hb:
+            return
+        batch_out = tuple(pending_rows)
+        pending_rows.clear()
+        computed += repo.upsert_vectors_batch(
+            batch_out, active_model=model_name, dim=last_dim, heartbeat_ms=_wall_ms()
+        )
+        last_flush_t = time.monotonic()
+
     try:
-        offset = 0
         if is_cold_probe and total_missing > COLD_PROBE_SYMBOL_COUNT:
-            probe_slice = missing[:COLD_PROBE_SYMBOL_COUNT]
+            probe_slice = repo.list_missing_vector_inputs(model_name, limit=COLD_PROBE_SYMBOL_COUNT + 1)[
+                :COLD_PROBE_SYMBOL_COUNT
+            ]
             t0 = time.monotonic()
             texts = [
-                build_symbol_embedding_text(s.kind, s.fqn, s.signature, s.docstring)
+                build_symbol_embedding_text(s.kind, s.fqn, s.signature, s.docstring_head)
                 for s in probe_slice
             ]
             vecs = embedding_svc.embed_texts(texts)
             if not vecs:
                 return (0, True)
             probe_ms = (time.monotonic() - t0) * 1000.0
-            dim = vecs[0][0]
-            rows = tuple(
+            last_dim = vecs[0][0]
+            pending_rows.extend(
                 StoredVectorRow(
                     symbol_id=s.symbol_id, file_path=s.file_path, fqn=s.fqn,
                     name=s.name, kind=s.kind, text_hash=s.text_hash,
-                    model_name=embedding_svc.model_name, dim=v_dim, vector_blob=blob,
+                    model_name=model_name, dim=v_dim, vector_blob=blob,
                 )
                 for s, (v_dim, blob) in zip(probe_slice, vecs)
             )
-            computed += repo.upsert_vectors_batch(
-                rows, active_model=embedding_svc.model_name, dim=dim, heartbeat_ms=_wall_ms()
-            )
-            offset = COLD_PROBE_SYMBOL_COUNT
+            _flush_pending()
             projected_total_ms = probe_ms * (total_missing / float(COLD_PROBE_SYMBOL_COUNT))
             if timeout_ms == 0 or projected_total_ms > timeout_ms:
                 return (computed, True)
 
-        while offset < total_missing:
+        missing = repo.list_missing_vector_inputs(model_name)
+        offset = 0
+        rem_total = len(missing)
+        while offset < rem_total:
             if ctx.cancel_token.is_cancelled:
                 return (computed, True)
             if allow_foreground_yield and ctx.has_foreground_waiters():
-                yielded_fg = True
+                _flush_pending()
                 repo.set_stage2_state(
                     phase="yielded_to_foreground",
                     started_at_ms=0,
                     heartbeat_ms=_wall_ms(),
                 )
-                return (computed, True)
+                yield_start = time.monotonic()
+                while ctx.has_foreground_waiters():
+                    if ctx.cancel_token.is_cancelled or (time.monotonic() - yield_start) >= _STAGE2_MAX_FG_YIELD_WAIT_S:
+                        yielded_fg = True
+                        return (computed, True)
+                    time.sleep(0.05)
+                resume_wall = _wall_ms()
+                repo.set_stage2_state(
+                    phase="embedding",
+                    started_at_ms=resume_wall,
+                    heartbeat_ms=resume_wall,
+                )
 
             chunk = missing[offset : offset + batch_size]
             texts = [
-                build_symbol_embedding_text(s.kind, s.fqn, s.signature, s.docstring)
+                build_symbol_embedding_text(s.kind, s.fqn, s.signature, s.docstring_head)
                 for s in chunk
             ]
             vecs = embedding_svc.embed_texts(texts)
             if not vecs:
                 return (computed, True)
-            dim = vecs[0][0]
-            rows = tuple(
+            last_dim = vecs[0][0]
+            pending_rows.extend(
                 StoredVectorRow(
                     symbol_id=s.symbol_id, file_path=s.file_path, fqn=s.fqn,
                     name=s.name, kind=s.kind, text_hash=s.text_hash,
-                    model_name=embedding_svc.model_name, dim=v_dim, vector_blob=blob,
+                    model_name=model_name, dim=v_dim, vector_blob=blob,
                 )
                 for s, (v_dim, blob) in zip(chunk, vecs)
             )
-            computed += repo.upsert_vectors_batch(
-                rows, active_model=embedding_svc.model_name, dim=dim, heartbeat_ms=_wall_ms()
-            )
             offset += len(chunk)
-            if offset < total_missing:
+            if len(pending_rows) >= flush_target or (time.monotonic() - last_flush_t) >= _STAGE2_FLUSH_INTERVAL_S:
+                _flush_pending()
+            if offset < rem_total:
                 time.sleep(0.005)
+        _flush_pending()
         return (computed, False)
     finally:
+        if pending_rows:
+            _flush_pending()
         if not yielded_fg:
             repo.set_stage2_state(phase="idle", started_at_ms=0, heartbeat_ms=0)
 
@@ -442,10 +479,10 @@ def evaluate_stage2_tolerance(
 
     timeout_ms = max(0, cfg.jit_vector_timeout_ms)
     while True:
-        summary = repo.read_summary(embedding_svc.model_name)
-        phase = summary.watermarks.get(WM_STAGE2_PHASE, "idle")
-        started_ms = int(summary.watermarks.get(WM_STAGE2_STARTED_AT_MS, "0") or 0)
-        heartbeat_ms = int(summary.watermarks.get(WM_STAGE2_HEARTBEAT_MS, "0") or 0)
+        wms = repo.read_watermarks()
+        phase = wms.get(WM_STAGE2_PHASE, "idle")
+        started_ms = int(wms.get(WM_STAGE2_STARTED_AT_MS, "0") or 0)
+        heartbeat_ms = int(wms.get(WM_STAGE2_HEARTBEAT_MS, "0") or 0)
         now_ms = _wall_ms()
         heartbeat_fresh = heartbeat_ms > 0 and (now_ms - heartbeat_ms) <= STAGE2_HEARTBEAT_TTL_MS
 
@@ -472,24 +509,66 @@ def evaluate_stage2_tolerance(
 def _collect_space_file_membership(
     ctx: TaskContext,
     effective_spaces: Sequence[ResolvedSpaceWeight],
-) -> tuple[dict[str, tuple[str, ...]], dict[str, str], dict[str, int]]:
-    """Map every workspace-relative POSIX file path to all effective spaces and readable URI."""
+) -> dict[str, tuple[str, ...]]:
+    """Map every workspace-relative POSIX file path to its effective spaces (without resolve_uri RPCs)."""
     fp_to_spaces: dict[str, list[str]] = {}
-    fp_to_uri: dict[str, str] = {}
-    space_gens: dict[str, int] = {}
     for sp in effective_spaces:
-        st = ctx.spaces.status(sp.space_id)
-        space_gens[sp.space_id] = int(st.generation.value)
         for entry in ctx.spaces.list_files(sp.space_id):
             rel = str(entry.rel_path).replace("\\", "/").lstrip("/")
             if rel:
                 fp_to_spaces.setdefault(rel, []).append(sp.space_id)
-                if rel not in fp_to_uri:
-                    fp_to_uri[rel] = str(ctx.spaces.resolve_uri(sp.space_id, entry.rel_path))
-    return (
-        {fp: tuple(sorted(set(sps))) for fp, sps in fp_to_spaces.items()},
-        fp_to_uri,
-        space_gens,
+    return {fp: tuple(sorted(set(sps))) for fp, sps in fp_to_spaces.items()}
+
+
+def _resolve_dirty_uris(
+    ctx: TaskContext,
+    dirty_files: Sequence[str],
+    file_to_spaces: Mapping[str, tuple[str, ...]],
+) -> dict[str, str]:
+    """Resolve SemanticUris ONLY for actual dirty files needing parsing."""
+    fp_to_uri: dict[str, str] = {}
+    for fp in dirty_files:
+        sps = file_to_spaces.get(fp)
+        if sps:
+            try:
+                fp_to_uri[fp] = str(ctx.spaces.resolve_uri(sps[0], fp))
+                continue
+            except Exception:
+                pass
+        fp_to_uri[fp] = f"project://{fp}"
+    return fp_to_uri
+
+
+def _maybe_run_stage2(
+    ctx: TaskContext,
+    repo: KdbRepository,
+    cfg: KnowledgeDBConfig,
+    embedding_svc: EmbeddingService,
+    *,
+    run_vectors: bool,
+    is_cold_probe: bool,
+    allow_foreground_yield: bool,
+    wms: Mapping[str, str],
+) -> tuple[int, bool]:
+    if not (run_vectors and cfg.enable_vector_search):
+        return (0, False)
+    if (
+        wms.get(WM_EMBEDDED_MODEL) == embedding_svc.model_name
+        and WM_TOTAL_SYMBOLS in wms
+        and WM_EMBEDDED_SYMBOLS in wms
+        and int(wms[WM_EMBEDDED_SYMBOLS] or 0) >= int(wms[WM_TOTAL_SYMBOLS] or 0)
+        and wms.get(WM_STAGE2_PHASE, "idle") == "idle"
+    ):
+        return (0, False)
+    if is_cold_probe and _has_fresh_stage2_embedding(repo, embedding_svc.model_name):
+        return (0, True)
+    return _run_stage2_vectors(
+        ctx,
+        repo,
+        cfg,
+        embedding_svc,
+        is_cold_probe=is_cold_probe,
+        allow_foreground_yield=allow_foreground_yield,
     )
 
 
@@ -507,6 +586,7 @@ def sync_workspace(
     run_vectors: bool = True,
     is_cold_probe: bool = False,
     allow_foreground_yield: bool = False,
+    scan_spaces: bool = False,
     event_updated_files: Sequence[str] = (),
     event_deleted_files: Sequence[str] = (),
     event_force_rebuild: bool = False,
@@ -530,19 +610,85 @@ def sync_workspace(
         )
 
     sp_ids = tuple(sp.space_id for sp in effective_spaces)
-    summary = repo.read_summary(embedding_svc.model_name)
-    wms = summary.watermarks
+    wms = repo.read_watermarks()
     acked_ast_gen = int(wms.get(WM_ACKED_AST_GEN, "0") or 0)
     prev_cfg_hash = wms.get(WM_CONFIG_HASH, "")
     prev_model = wms.get(WM_EMBEDDING_MODEL, "")
     new_cfg_hash = compute_config_hash(cfg, effective_spaces, doc_types)
 
-    if prev_model and prev_model != embedding_svc.model_name:
+    model_switched = bool(prev_model and prev_model != embedding_svc.model_name)
+    if model_switched:
         repo.clear_vectors_for_model_switch(embedding_svc.model_name)
+        wms = repo.read_watermarks()
 
+    space_gens: dict[str, int] = {}
+    if scan_spaces:
+        for sp in effective_spaces:
+            try:
+                scan_batches = ctx.spaces.scan(sp.space_id)
+                matched = next((b for b in scan_batches if str(b.space_id) == sp.space_id), None)
+                if matched is not None:
+                    space_gens[sp.space_id] = int(matched.to_gen.value)
+                elif scan_batches:
+                    space_gens[sp.space_id] = int(scan_batches[0].to_gen.value)
+                else:
+                    space_gens[sp.space_id] = int(ctx.spaces.status(sp.space_id).generation.value)
+            except YscbError as exc:
+                if exc.detail.code in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
+                    space_gens[sp.space_id] = 0
+                    continue
+                raise
+    else:
+        space_gens = {sp.space_id: int(ctx.spaces.status(sp.space_id).generation.value) for sp in effective_spaces}
     ast_status = _unwrap_call(ctx.call(AST_STATUS_REF, StatusInput()), "ast.status")
     current_ast_gen = ast_status.ast_generation
+    ast_space_by_id = {sp.space_id: sp for sp in ast_status.spaces}
     ast_tracked = {sp.space_id for sp in ast_status.spaces if sp.indexed_space_generation > 0}
+    ast_all_synced = all(
+        sp_id in ast_tracked
+        and ast_space_by_id[sp_id].indexed_space_generation >= space_gens[sp_id]
+        and ast_space_by_id[sp_id].pending_dirty_files == 0
+        for sp_id in sp_ids
+    )
+
+    if (
+        not force
+        and not event_force_rebuild
+        and not event_updated_files
+        and not event_deleted_files
+        and not model_switched
+        and ast_all_synced
+        and current_ast_gen == acked_ast_gen
+        and (single_space is not None or (prev_cfg_hash != "" and prev_cfg_hash == new_cfg_hash))
+        and all(
+            space_gen_watermark_key(sp_id) in wms
+            and int(wms.get(space_gen_watermark_key(sp_id), "0") or 0) == space_gens[sp_id]
+            for sp_id in sp_ids
+        )
+    ):
+        computed_vecs, vec_degraded = _maybe_run_stage2(
+            ctx,
+            repo,
+            cfg,
+            embedding_svc,
+            run_vectors=run_vectors,
+            is_cold_probe=is_cold_probe,
+            allow_foreground_yield=allow_foreground_yield,
+            wms=wms,
+        )
+        post_summary = repo.read_summary(embedding_svc.model_name)
+        return SyncResult(
+            acked_ast_generation=acked_ast_gen,
+            updated_files=0,
+            deleted_files=0,
+            total_symbols=post_summary.total_symbols,
+            reused_vectors=0,
+            computed_vectors=computed_vecs,
+            managed_docs=post_summary.managed_doc_count,
+            unmanaged_docs=post_summary.unmanaged_doc_count,
+            elapsed_ms=(time.monotonic() - t_start) * 1000.0,
+            vector_degraded=vec_degraded,
+        )
 
     full_rebuild = (
         force
@@ -550,11 +696,11 @@ def sync_workspace(
         or (current_ast_gen < acked_ast_gen)
         or (not single_space and prev_cfg_hash != new_cfg_hash)
     )
-    if full_rebuild or not all(sp_id in ast_tracked for sp_id in sp_ids):
+    if full_rebuild or not ast_all_synced:
         sync_out = _unwrap_call(ctx.call(AST_SYNC_REF, SyncInput(spaces=sp_ids, rebuild=False)), "ast.sync")
         current_ast_gen = sync_out.ast_generation
 
-    file_to_spaces, file_to_uri, space_gens = _collect_space_file_membership(ctx, effective_spaces)
+    file_to_spaces = _collect_space_file_membership(ctx, effective_spaces)
     diff_batches = []
     dirty_files: set[str] = set()
     deleted_files: set[str] = set()
@@ -562,7 +708,9 @@ def sync_workspace(
     if full_rebuild:
         dirty_files.update(file_to_spaces.keys())
         for sp_id in sp_ids:
-            diff_batches.append(ctx.spaces.diff(sp_id, consumer="knowledge-db"))
+            batch = ctx.spaces.diff(sp_id, consumer="knowledge-db")
+            diff_batches.append(batch)
+            space_gens[sp_id] = max(space_gens.get(sp_id, 0), int(batch.to_gen.value))
     else:
         dirty_files.update(_strip_dot_slash(fp) for fp in event_updated_files if fp)
         deleted_files.update(_strip_dot_slash(fp) for fp in event_deleted_files if fp)
@@ -574,6 +722,7 @@ def sync_workspace(
                         dirty_files.add(fp)
             batch = ctx.spaces.diff(sp_id, consumer="knowledge-db")
             diff_batches.append(batch)
+            space_gens[sp_id] = max(space_gens.get(sp_id, 0), int(batch.to_gen.value))
             for p in batch.added:
                 rel = _strip_dot_slash(str(p))
                 if rel:
@@ -594,7 +743,7 @@ def sync_workspace(
                     kinds=("file",),
                     include_markup=True,
                     since_gen=acked_ast_gen,
-                    sync=True,
+                    sync=False,
                     limit=0,
                 ),
             ),
@@ -610,6 +759,7 @@ def sync_workspace(
     dirty_files.update(still_live_deleted)
     deleted_files -= still_live_deleted
     live_dirty = sorted(fp for fp in dirty_files if fp in file_to_spaces)
+    file_to_uri = _resolve_dirty_uris(ctx, live_dirty, file_to_spaces)
     deltas, gone_during_read = _build_file_deltas(ctx, live_dirty, file_to_spaces, file_to_uri, doc_classifier)
     all_deleted = tuple(sorted(deleted_files | set(gone_during_read)))
 
@@ -621,8 +771,8 @@ def sync_workspace(
         wm_updates[WM_CONFIG_HASH] = new_cfg_hash
 
     reused_vecs = 0
-    total_syms = summary.total_symbols
-    if full_rebuild or deltas or all_deleted or current_ast_gen != acked_ast_gen:
+    stage1_committed = bool(full_rebuild or deltas or all_deleted or current_ast_gen != acked_ast_gen)
+    if stage1_committed:
         reused_vecs, total_syms = repo.apply_stage1_delta(
             deltas=deltas,
             deleted_files=all_deleted,
@@ -634,21 +784,20 @@ def sync_workspace(
         )
         for batch in diff_batches:
             ctx.spaces.ack_cursor(batch, consumer="knowledge-db")
+        wms = repo.read_watermarks()
+    else:
+        total_syms = repo.read_summary(embedding_svc.model_name).total_symbols
 
-    computed_vecs = 0
-    vec_degraded = False
-    if run_vectors and cfg.enable_vector_search:
-        if is_cold_probe and _has_fresh_stage2_embedding(repo, embedding_svc.model_name):
-            vec_degraded = True
-        else:
-            computed_vecs, vec_degraded = _run_stage2_vectors(
-                ctx,
-                repo,
-                cfg,
-                embedding_svc,
-                is_cold_probe=is_cold_probe,
-                allow_foreground_yield=allow_foreground_yield,
-            )
+    computed_vecs, vec_degraded = _maybe_run_stage2(
+        ctx,
+        repo,
+        cfg,
+        embedding_svc,
+        run_vectors=run_vectors,
+        is_cold_probe=is_cold_probe,
+        allow_foreground_yield=allow_foreground_yield,
+        wms=wms,
+    )
 
     post_summary = repo.read_summary(embedding_svc.model_name)
     return SyncResult(

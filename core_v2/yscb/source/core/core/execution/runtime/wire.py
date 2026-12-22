@@ -302,15 +302,36 @@ class DaemonRpcInvokeReply:
             raise ValueError("DaemonRpcInvokeReply.rendered_text must be str or None.")
         if self.exit_code is not None and type(self.exit_code) is not int:
             raise ValueError("DaemonRpcInvokeReply.exit_code must be int or None.")
-        try:
-            # Why: 攔截超深非法JSON護IPC邊界。
-            validate_wire_json_object(
-                {"v": self.raw_value},
-                max_depth=MAX_USER_JSON_DEPTH + 1,
-                label="DaemonRpcInvokeReply.raw_value",
-            )
-        except (TypeError, ValueError) as exc:
-            raise ValueError(safe_exception_summary(exc)) from exc
+        rv = self.raw_value
+        if rv is not None:
+            rv_t = type(rv)
+            if rv_t is bool:
+                pass
+            elif rv_t is str:
+                if not rv.isascii():
+                    try:
+                        rv.encode("utf-8")
+                    except UnicodeEncodeError as exc:
+                        raise ValueError(safe_exception_summary(exc)) from exc
+            elif rv_t is int or rv_t is float:
+                try:
+                    validate_wire_json_object(
+                        {"v": rv},
+                        max_depth=2,
+                        label="DaemonRpcInvokeReply.raw_value",
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(safe_exception_summary(exc)) from exc
+            else:
+                try:
+                    # Why: 攔截超深非法JSON護IPC邊界。
+                    validate_wire_json_object(
+                        {"v": rv},
+                        max_depth=MAX_USER_JSON_DEPTH + 1,
+                        label="DaemonRpcInvokeReply.raw_value",
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(safe_exception_summary(exc)) from exc
         object.__setattr__(self, "event_diagnostics", require_typed_tuple(self.event_diagnostics, ErrorDetail, "event_diagnostics"))
         object.__setattr__(self, "teardown_diagnostics", require_typed_tuple(self.teardown_diagnostics, ErrorDetail, "teardown_diagnostics"))
         object.__setattr__(self, "invoked_tasks", validate_host_task_pairs(self.invoked_tasks, "DaemonRpcInvokeReply.invoked_tasks"))

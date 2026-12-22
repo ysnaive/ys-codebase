@@ -61,6 +61,7 @@ from .builtins_plan_hooks import (
     run_scaffold_outputs,
 )
 from .affix import resolve_effective_skill_names
+from .ast_adapter import begin_region_cache_scope
 from .compiler import _load_packaging_state
 from .markdown_verifier import _display_uri_rel_to_project
 from .plan_ledger import (
@@ -169,6 +170,10 @@ class PlanSearchInput:
         Option(long_name="dr", summary="Filter matches to DR-XX / 決策 decision lines only"),
     ] = False
     limit: Annotated[int, Option(summary="Maximum number of match results to return")] = 50
+    plan_filter: Annotated[
+        Optional[str],
+        Option(long_name="plan", summary="Optional case-insensitive substring filter on plan directory path"),
+    ] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -755,6 +760,11 @@ def run_plan_insert(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutation
 
 def run_plan_check(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
     """Verify prior passed steps (anti-tamper) and greedily advance frontier with incremental persistence."""
+    with begin_region_cache_scope():
+        return _run_plan_check_scoped(ctx, req)
+
+
+def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
     aw_cfg = ctx.load_config(AwConfig)
     actions, _composites, _wires = _load_workflow_registries(ctx)
     on_resume_acts = _on_resume_action_ids(actions)
@@ -1213,6 +1223,11 @@ def _verify_plan_ready_for_archive(
 
 def run_plan_archive(ctx: TaskContext, req: PlanArchiveInput) -> PlanArchiveOutput:
     """Verify top-level plan & all sub_XX children, clean dangling handoff.md, record ARCHIVE audit, and move to archived://."""
+    with begin_region_cache_scope():
+        return _run_plan_archive_scoped(ctx, req)
+
+
+def _run_plan_archive_scoped(ctx: TaskContext, req: PlanArchiveInput) -> PlanArchiveOutput:
     aw_cfg = ctx.load_config(AwConfig)
     actions, _composites, _wires = _load_workflow_registries(ctx)
     top_rel, top_u = resolve_plan_selector(ctx, aw_cfg, req.selector, top_level_only=True)
@@ -1270,20 +1285,35 @@ def run_plan_search(ctx: TaskContext, req: PlanSearchInput) -> PlanSearchOutput:
         raise YscbError(ErrorCode.CONFIG_INVALID, "Search query cannot be empty.")
     if req.limit < 1:
         raise YscbError(ErrorCode.CONFIG_INVALID, "Search --limit must be >= 1.")
+    plan_filter_norm = (req.plan_filter or "").strip().lower()
     aw_cfg = ctx.load_config(AwConfig)
     matches: list[str] = []
+    skip_dirs: frozenset[str] = frozenset({"__pycache__", ".git", ".pytest_cache"})
 
-    def _search_plan_dir(label_prefix: str, plan_rel: str, plan_dir: SemanticUri) -> None:
+    def _search_plan_dir(
+        label_prefix: str,
+        plan_rel: str,
+        entries: Sequence[SemanticUri],
+    ) -> None:
         if len(matches) >= req.limit:
             return
+        if plan_filter_norm and plan_filter_norm not in plan_rel.lower():
+            return
         found_line = False
-        for f_ent in sorted(ctx.vfs.iter_entries(plan_dir, recursive=False), key=lambda u: u.name):
+        for f_ent in entries:
             if len(matches) >= req.limit:
                 return
-            f_st = ctx.vfs.stat(f_ent)
-            if not (f_st.exists and not f_st.is_dir and f_ent.name.endswith(".md")):
+            if not f_ent.name.endswith(".md"):
                 continue
-            for ln_no, raw_ln in enumerate(ctx.vfs.read_text(f_ent).splitlines(), start=1):
+            f_st = ctx.vfs.stat(f_ent)
+            if not (f_st.exists and not f_st.is_dir):
+                continue
+            raw_text = ctx.vfs.read_text(f_ent)
+            if q not in raw_text.lower():
+                continue
+            if req.dr_only and _DR_SEARCH_RE.search(raw_text) is None:
+                continue
+            for ln_no, raw_ln in enumerate(raw_text.splitlines(), start=1):
                 if len(matches) >= req.limit:
                     return
                 if req.dr_only and _DR_SEARCH_RE.search(raw_ln) is None:
@@ -1295,23 +1325,35 @@ def run_plan_search(ctx: TaskContext, req: PlanSearchInput) -> PlanSearchOutput:
         if not found_line and not req.dr_only and q in plan_rel.lower() and len(matches) < req.limit:
             matches.append(f"[{label_prefix}] {plan_rel} (plan name match)")
 
+    def _scan_plan_with_subs(label_prefix: str, plan_rel: str, plan_dir: SemanticUri) -> None:
+        if len(matches) >= req.limit:
+            return
+        children = sorted(ctx.vfs.iter_entries(plan_dir, recursive=False), key=lambda u: u.name)
+        has_changelog = any(c.name == "changelog.md" for c in children)
+        if has_changelog:
+            _search_plan_dir(label_prefix, plan_rel, children)
+        for sub in children:
+            if len(matches) >= req.limit:
+                return
+            if sub.name in skip_dirs or sub.name.endswith(".md"):
+                continue
+            sub_st = ctx.vfs.stat(sub)
+            if sub_st.exists and sub_st.is_dir and ctx.vfs.exists(sub.join("changelog.md")):
+                sub_children = sorted(ctx.vfs.iter_entries(sub, recursive=False), key=lambda u: u.name)
+                _search_plan_dir(label_prefix, f"{plan_rel}/{sub.name}", sub_children)
+
     def _scan_active(root_u: SemanticUri) -> None:
         if not ctx.vfs.exists(root_u) or len(matches) >= req.limit:
             return
         for ent in sorted(ctx.vfs.iter_entries(root_u, recursive=False), key=lambda u: u.name):
             if len(matches) >= req.limit:
                 return
-            st = ctx.vfs.stat(ent)
-            if not st.exists or not st.is_dir or ent.name in ("archived", "roadmap"):
+            if ent.name in ("archived", "roadmap") or ent.name in skip_dirs:
                 continue
-            if ctx.vfs.exists(ent.join("changelog.md")):
-                _search_plan_dir("active", ent.name, ent)
-            for sub in sorted(ctx.vfs.iter_entries(ent, recursive=False), key=lambda u: u.name):
-                if len(matches) >= req.limit:
-                    return
-                sub_st = ctx.vfs.stat(sub)
-                if sub_st.exists and sub_st.is_dir and ctx.vfs.exists(sub.join("changelog.md")):
-                    _search_plan_dir("active", f"{ent.name}/{sub.name}", sub)
+            st = ctx.vfs.stat(ent)
+            if not st.exists or not st.is_dir:
+                continue
+            _scan_plan_with_subs("active", ent.name, ent)
 
     def _scan_archived(root_u: SemanticUri, rel_prefix: str = "", depth: int = 0) -> None:
         if not ctx.vfs.exists(root_u) or len(matches) >= req.limit or depth > 4:
@@ -1319,18 +1361,14 @@ def run_plan_search(ctx: TaskContext, req: PlanSearchInput) -> PlanSearchOutput:
         for ent in sorted(ctx.vfs.iter_entries(root_u, recursive=False), key=lambda u: u.name):
             if len(matches) >= req.limit:
                 return
+            if ent.name in skip_dirs:
+                continue
             st = ctx.vfs.stat(ent)
             if not st.exists or not st.is_dir:
                 continue
             cur_rel = f"{rel_prefix}/{ent.name}" if rel_prefix else ent.name
             if ctx.vfs.exists(ent.join("changelog.md")):
-                _search_plan_dir("archived", cur_rel, ent)
-                for sub in sorted(ctx.vfs.iter_entries(ent, recursive=False), key=lambda u: u.name):
-                    if len(matches) >= req.limit:
-                        return
-                    sub_st = ctx.vfs.stat(sub)
-                    if sub_st.exists and sub_st.is_dir and ctx.vfs.exists(sub.join("changelog.md")):
-                        _search_plan_dir("archived", f"{cur_rel}/{sub.name}", sub)
+                _scan_plan_with_subs("archived", cur_rel, ent)
             else:
                 _scan_archived(ent, cur_rel, depth + 1)
 

@@ -7,9 +7,12 @@ task_checkbox, and headings) without registering a duplicate dialect.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Final
+import hashlib
+from typing import Final, Optional
 
 from core.surface.sdk import ErrorCode, TaskContext, YscbError
 from yscb.ast.sdk import (
@@ -24,6 +27,33 @@ from yscb.ast.sdk import (
 )
 
 MAX_AST_REGION_BATCH: Final[int] = 128
+
+_RegionCacheEntry = tuple[str, tuple[SyntaxRegion, ...]]
+_RegionCacheMap = dict[tuple[str, tuple[str, ...]], _RegionCacheEntry]
+_REGION_CACHE_VAR: Final[ContextVar[Optional[_RegionCacheMap]]] = ContextVar(
+    "aw_markdown_region_cache",
+    default=None,
+)
+
+
+@contextmanager
+def begin_region_cache_scope() -> Iterator[_RegionCacheMap]:
+    """Open a per-invocation Markdown region cache keyed by (sha256(content), kinds).
+
+    Nested scopes reuse the active cache map so multi-step checks (e.g. `run_plan_check`)
+    deduplicate identical Markdown documents and templates across all steps without leaking
+    state across invocations.
+    """
+    existing = _REGION_CACHE_VAR.get()
+    if existing is not None:
+        yield existing
+        return
+    cache: _RegionCacheMap = {}
+    token = _REGION_CACHE_VAR.set(cache)
+    try:
+        yield cache
+    finally:
+        _REGION_CACHE_VAR.reset(token)
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,26 +73,82 @@ def query_markdown_regions_chunked(
     """Batch-query AST built-in Markdown regions while honoring AstConfig.max_batch_size."""
     if not items:
         return {}
+    cache = _REGION_CACHE_VAR.get()
     out: dict[str, FileRegionsResult] = {}
-    for start in range(0, len(items), MAX_AST_REGION_BATCH):
-        chunk = items[start : start + MAX_AST_REGION_BATCH]
-        req = QueryRegionsInput(
-            items=tuple(
-                FileParseItem(
-                    target=it.path,
-                    language="markdown",
-                    inline_content=it.content,
+    if cache is None:
+        for start in range(0, len(items), MAX_AST_REGION_BATCH):
+            chunk = items[start : start + MAX_AST_REGION_BATCH]
+            req = QueryRegionsInput(
+                items=tuple(
+                    FileParseItem(
+                        target=it.path,
+                        language="markdown",
+                        inline_content=it.content,
+                    )
+                    for it in chunk
+                ),
+                kinds=kinds,
+            )
+            outcome = ctx.call(AST_QUERY_REGIONS_REF, req)
+            if not outcome.ok or outcome.value is None:
+                msg = outcome.error.message if outcome.error is not None else "ast.query_regions failed"
+                raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Markdown region extraction failed: {msg}")
+            for res in outcome.value.results:
+                out[res.target] = res
+        return out
+
+    kinds_key = tuple(kinds)
+    pending_by_key: dict[tuple[str, tuple[str, ...]], list[MarkdownRegionItem]] = {}
+    for it in items:
+        digest = hashlib.sha256(it.content.encode("utf-8")).hexdigest()
+        ckey = (digest, kinds_key)
+        hit = cache.get(ckey)
+        if hit is not None:
+            c_hash, c_regs = hit
+            out[it.path] = FileRegionsResult(
+                target=it.path,
+                language="markdown",
+                content_hash=c_hash,
+                regions=c_regs,
+            )
+        else:
+            pending_by_key.setdefault(ckey, []).append(it)
+
+    if pending_by_key:
+        unique_pairs = list(pending_by_key.items())
+        for start in range(0, len(unique_pairs), MAX_AST_REGION_BATCH):
+            chunk_pairs = unique_pairs[start : start + MAX_AST_REGION_BATCH]
+            rep_by_path: dict[str, tuple[tuple[str, tuple[str, ...]], list[MarkdownRegionItem]]] = {}
+            parse_items: list[FileParseItem] = []
+            for ckey, group in chunk_pairs:
+                rep = group[0]
+                rep_by_path[rep.path] = (ckey, group)
+                parse_items.append(
+                    FileParseItem(
+                        target=rep.path,
+                        language="markdown",
+                        inline_content=rep.content,
+                    )
                 )
-                for it in chunk
-            ),
-            kinds=kinds,
-        )
-        outcome = ctx.call(AST_QUERY_REGIONS_REF, req)
-        if not outcome.ok or outcome.value is None:
-            msg = outcome.error.message if outcome.error is not None else "ast.query_regions failed"
-            raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Markdown region extraction failed: {msg}")
-        for res in outcome.value.results:
-            out[res.target] = res
+            req = QueryRegionsInput(items=tuple(parse_items), kinds=kinds)
+            outcome = ctx.call(AST_QUERY_REGIONS_REF, req)
+            if not outcome.ok or outcome.value is None:
+                msg = outcome.error.message if outcome.error is not None else "ast.query_regions failed"
+                raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Markdown region extraction failed: {msg}")
+            for res in outcome.value.results:
+                mapped = rep_by_path.get(res.target)
+                if mapped is None:
+                    out[res.target] = res
+                    continue
+                ckey, group = mapped
+                cache[ckey] = (res.content_hash, res.regions)
+                for member in group:
+                    out[member.path] = FileRegionsResult(
+                        target=member.path,
+                        language=res.language,
+                        content_hash=res.content_hash,
+                        regions=res.regions,
+                    )
     return out
 
 

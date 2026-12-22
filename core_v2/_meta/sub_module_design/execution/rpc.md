@@ -184,6 +184,7 @@ class MultiplexedChannel:
         cancel_token: Optional[CancellationToken] = None,
         timeout_ms: Optional[int] = None,
         cancel_grace_ms: Optional[int] = None,
+        trusted_payload: bool = False,
     ) -> RemoteCallOutcome: ...
     def send_control(self, kind: FrameKind, payload: JsonObject, *, timeout_ms: int = 5000) -> Optional[JsonObject]: ...
     def post_control(self, kind: FrameKind, payload: JsonObject) -> bool: ...
@@ -235,6 +236,7 @@ class PersistentRpcSession:
         cancel_token: Optional[CancellationToken] = None,
         timeout_ms: Optional[int] = None,
         on_reconnect_wait: Optional[Callable[[Optional[CancellationToken]], bool]] = None,
+        trusted_payload: bool = False,
     ) -> RemoteCallOutcome: ...
     def call_with_reachability(
         self,
@@ -244,6 +246,7 @@ class PersistentRpcSession:
         cancel_token: Optional[CancellationToken] = None,
         timeout_ms: Optional[int] = None,
         on_reconnect_wait: Optional[Callable[[Optional[CancellationToken]], bool]] = None,
+        trusted_payload: bool = False,
     ) -> tuple[RemoteCallOutcome, bool]: ...
     def close(self) -> None: ...
 

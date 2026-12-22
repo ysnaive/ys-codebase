@@ -877,8 +877,9 @@ def _walk_nonsymlink_dir_tree_impl(
     *,
     ignored_dir_prefixes: tuple[str, ...] = (".tmp_", ".staging_", "__pycache__"),
     ignored_dir_names: frozenset[str] = frozenset(),
+    dir_pruner: Optional[Callable[[str], bool]] = None,
 ) -> Iterator[tuple[str, tuple[os.DirEntry[str], ...]]]:
-    """接收根目錄路徑字串與忽略規則，准入根目錄後以穩定 DFS 執行 os.scandir，跳過符號連結與 inode 循環；逐層產出 (cur_dir, entries)。"""
+    """接收根目錄路徑字串、忽略規則與可選目錄剪枝鉤子，准入根目錄後以穩定 DFS 執行 os.scandir，跳過符號連結、受剪枝目錄與 inode 循環；逐層產出 (cur_dir, entries)。"""
     root_dir = normalize_posix_root_alias(root_dir)
     visited_inodes: set[tuple[int, int]] = set()
     visited_paths: set[str] = set()
@@ -902,7 +903,7 @@ def _walk_nonsymlink_dir_tree_impl(
                 ent.name.startswith(ignored_dir_prefixes)
                 or (norm_ignored_names and os.path.normcase(ent.name) in norm_ignored_names)
                 or ent.is_symlink()
-                or is_symlink_or_reparse(ent.path)
+                or (IS_WINDOWS and is_symlink_or_reparse(ent.path))
             ):
                 continue
             try:
@@ -911,8 +912,15 @@ def _walk_nonsymlink_dir_tree_impl(
                 continue
             if not is_sub:
                 continue
+            sub_raw = os.path.join(cur_dir, ent.name)
+            if dir_pruner is not None:
+                try:
+                    if dir_pruner(sub_raw):
+                        continue
+                except (Exception, SystemExit, GeneratorExit):
+                    pass
             admitted = _try_admit_walk_dir(
-                os.path.join(cur_dir, ent.name),
+                sub_raw,
                 real_root_norm,
                 visited_inodes,
                 visited_paths,
@@ -927,12 +935,14 @@ def walk_nonsymlink_dir_tree(
     *,
     ignored_dir_prefixes: tuple[str, ...] = (".tmp_", ".staging_", "__pycache__"),
     ignored_dir_names: frozenset[str] = frozenset(),
+    dir_pruner: Optional[Callable[[str], bool]] = None,
 ) -> Iterator[tuple[str, tuple[os.DirEntry[str], ...]]]:
-    """接收根目錄路徑字串 root_dir 與忽略前綴／目錄名集合，准入根目錄後以字典序穩定 DFS 執行 os.scandir，跳過符號連結、越界目錄與 inode 循環；逐層 yield (cur_dir, entries)。"""
+    """接收根目錄路徑字串 root_dir、忽略前綴／目錄名集合與可選目錄剪枝鉤子，准入根目錄後以字典序穩定 DFS 執行 os.scandir，跳過符號連結、受剪枝目錄、越界目錄與 inode 循環；逐層 yield (cur_dir, entries)。"""
     return _walk_nonsymlink_dir_tree_impl(
         root_dir,
         ignored_dir_prefixes=ignored_dir_prefixes,
         ignored_dir_names=ignored_dir_names,
+        dir_pruner=dir_pruner,
     )
 
 

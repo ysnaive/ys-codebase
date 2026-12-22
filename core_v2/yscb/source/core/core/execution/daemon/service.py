@@ -37,7 +37,7 @@ from core.execution.runtime import (
     InvokeRequest, RuntimeDispatcher, TaskRouteSpec, VfsEchoGuardPort, WorkerProcessSnapshot,
 )
 from core.filesystem.fs import (
-    DEFAULT_WATCHER_IGNORED_DIRS, IGNORED_FS_PREFIXES, FileLock, PollingDirectoryWatcher, atomic_write_json, has_symlink_raw_path,
+    IGNORED_FS_PREFIXES, FileLock, PollingDirectoryWatcher, atomic_write_json, has_symlink_raw_path,
     is_atomic_staging_filename, is_symlink_or_reparse, read_json_dict, read_nofollow_regular_bytes,
     resolve_contained_subpath, silent_unlink_contained, try_acquire_contained_lock,
     try_resolve_contained_subpath, walk_nonsymlink_dir_tree,
@@ -172,6 +172,7 @@ class DaemonWatcherConfig:
     watcher_debounce_sec: float = 0.5
     poll_interval_sec: Optional[float] = None
     space_ignored_dir_names: frozenset[str] = frozenset()
+    space_dir_pruner: Optional[Callable[[str], bool]] = None
 
     def __post_init__(self) -> None:
         """入self->驗HostPath元組/TaskId/正float/忽略目錄集->回None/拋錯"""
@@ -188,6 +189,8 @@ class DaemonWatcherConfig:
             "space_ignored_dir_names",
             require_typed_frozenset(self.space_ignored_dir_names, str, "space_ignored_dir_names"),
         )
+        if self.space_dir_pruner is not None and not callable(self.space_dir_pruner):
+            raise ValueError("space_dir_pruner must be callable or None.")
 
     def effective_poll_interval_sec(self) -> float:
         """入self->取覆寫或預設防抖夾限[1.0,2.0]->回float"""
@@ -764,27 +767,63 @@ def _canonical_core_manifest_digest(raw: bytes) -> bytes:
     return hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")).digest()
 
 
-def _scan_core_module_tree(workspace_root: HostPath) -> dict[str, bytes]:
-    """入root->禁symlink走訪記錄檔案內容SHA-256純記憶體快照->回dict"""
+_CORE_TREE_RACY_WINDOW_NS: Final[int] = 1_000_000_000
+
+
+def _scan_core_module_tree(
+    workspace_root: HostPath,
+    *,
+    stat_cache: Optional[dict[str, tuple[int, int, int, int, bytes]]] = None,
+) -> dict[str, bytes]:
+    """入root與可選stat快取->禁symlink走訪並重用未異動檔案之SHA-256純記憶體快照->回dict"""
     core_hp = try_resolve_contained_subpath(workspace_root, MODULES_DIRNAME, str(CORE_MODULE_ID))
     if core_hp is None or not os.path.isdir(str(core_hp)):
+        if stat_cache is not None:
+            stat_cache.clear()
         return {}
     core_root_str = str(core_hp)
     snap: dict[str, bytes] = {}
+    next_cache: dict[str, tuple[int, int, int, int, bytes]] = {}
+    now_ns = time.time_ns()
     for cur_dir, entries in walk_nonsymlink_dir_tree(core_root_str):
         for ent in sorted(entries, key=lambda e: e.name):
             if ent.name.startswith(IGNORED_FS_PREFIXES) or is_atomic_staging_filename(ent.name) or ent.name.endswith(".pyc"):
                 continue
             try:
-                if ent.is_symlink() or is_symlink_or_reparse(ent.path) or not ent.is_file(follow_symlinks=False):
+                if ent.is_symlink() or (IS_WINDOWS and is_symlink_or_reparse(ent.path)) or not ent.is_file(follow_symlinks=False):
                     continue
+                st = ent.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            rel_key = os.path.relpath(os.path.join(cur_dir, ent.name), core_root_str).replace("\\", "/")
+            if (
+                stat_cache is not None
+                and rel_key != "manifest.json"
+                and (now_ns - st.st_mtime_ns) >= _CORE_TREE_RACY_WINDOW_NS
+            ):
+                cached = stat_cache.get(rel_key)
+                if (
+                    cached is not None
+                    and cached[0] == st.st_size
+                    and cached[1] == st.st_mtime_ns
+                    and cached[2] == st.st_ctime_ns
+                    and cached[3] == st.st_ino
+                ):
+                    snap[rel_key] = cached[4]
+                    next_cache[rel_key] = cached
+                    continue
+            try:
                 raw = read_nofollow_regular_bytes(ent.path)
             except OSError:
                 continue
             if raw is None:
                 continue
-            rel_key = os.path.relpath(os.path.join(cur_dir, ent.name), core_root_str).replace("\\", "/")
-            snap[rel_key] = _canonical_core_manifest_digest(raw) if rel_key == "manifest.json" else hashlib.sha256(raw).digest()
+            digest = _canonical_core_manifest_digest(raw) if rel_key == "manifest.json" else hashlib.sha256(raw).digest()
+            snap[rel_key] = digest
+            next_cache[rel_key] = (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, digest)
+    if stat_cache is not None:
+        stat_cache.clear()
+        stat_cache.update(next_cache)
     return snap
 
 
@@ -874,7 +913,8 @@ class WorkspaceDaemon(InboundCallHandler):
                 )
                 if dispatcher.container_lifecycle.base_state == ContainerState.UNINITIALIZED:
                     dispatcher.container_lifecycle.transition_boot_phase(ContainerState.BOOTING)
-            self._boot_core_snapshot = _scan_core_module_tree(workspace_root)
+            self._core_tree_stat_cache: dict[str, tuple[int, int, int, int, bytes]] = {}
+            self._boot_core_snapshot = _scan_core_module_tree(workspace_root, stat_cache=self._core_tree_stat_cache)
         finally:
             if got_init_lk:
                 self._daemon_lock.release()
@@ -1483,6 +1523,8 @@ class WorkspaceDaemon(InboundCallHandler):
             with boot_prof.scope_relative("Daemon/PublishEndpoint"):
                 ep_path = resolve_contained_subpath(self._cache_dir, DAEMON_SUBDIR, DAEMON_ENDPOINT_FILENAME)
                 atomic_write_json(ep_path, build_daemon_endpoint_dict(ep_info), file_mode=0o600)
+            with boot_prof.scope_relative("Daemon/StartSpaceWatcher"):
+                self._sync_space_watcher(resync_existing=False)
             with boot_prof.scope_relative("Daemon/Warmup"):
                 self._run_initial_boot_warmup()
             boot_ok = True
@@ -1733,7 +1775,7 @@ class WorkspaceDaemon(InboundCallHandler):
         """入self -> 檢查dirty顯式core重載旗標或比對core樹純記憶體快照 -> 有異動回True，否則回False。"""
         return (
             self._dirty.has_explicit_core_reload()
-            or _scan_core_module_tree(self._workspace_root) != self._boot_core_snapshot
+            or _scan_core_module_tree(self._workspace_root, stat_cache=self._core_tree_stat_cache) != self._boot_core_snapshot
         )
 
     def _prepare_deferred_warmup_state(self) -> None:
@@ -2119,15 +2161,16 @@ class WorkspaceDaemon(InboundCallHandler):
         return self._watch_cfg.space_watch_roots
 
     def _space_watcher_ignored_dirs(self, space_roots: Sequence[HostPath]) -> frozenset[str]:
-        """入空間監視根序列->合併預設與組態忽略目錄(含嵌套yscb_root目錄名)->回frozenset"""
+        """入空間監視根序列->僅回傳顯式組態忽略目錄（未注入 dir_pruner 時補嵌套 yscb_root 目錄名防掃描控制面）->回frozenset"""
         extra: set[str] = set(self._watch_cfg.space_ignored_dir_names)
-        ws_name = self._workspace_root.path.name
-        if ws_name and any(
-            self._workspace_root != r and r.path in self._workspace_root.path.parents
-            for r in space_roots
-        ):
-            extra.add(ws_name)
-        return DEFAULT_WATCHER_IGNORED_DIRS | frozenset(extra) if extra else DEFAULT_WATCHER_IGNORED_DIRS
+        if self._watch_cfg.space_dir_pruner is None:
+            ws_name = self._workspace_root.path.name
+            if ws_name and any(
+                self._workspace_root != r and r.path in self._workspace_root.path.parents
+                for r in space_roots
+            ):
+                extra.add(ws_name)
+        return frozenset(extra)
 
     def _sync_space_watcher(self, *, resync_existing: bool) -> None:
         """入resync_existing旗標 -> 持_space_watcher_lock比對目標監視根，變更時替換重啟監視器 -> 回None。"""
@@ -2153,6 +2196,7 @@ class WorkspaceDaemon(InboundCallHandler):
                     poll_interval_sec=poll,
                     is_suppressed=supp,
                     ignored_dir_names=self._space_watcher_ignored_dirs(desired),
+                    dir_pruner=self._watch_cfg.space_dir_pruner,
                 )
                 new_watcher.start()
             stop_new = False
@@ -2176,28 +2220,16 @@ class WorkspaceDaemon(InboundCallHandler):
                 old_w.stop()
 
     def _start_watchers_only(self) -> None:
-        """入self -> 建立並啟動.modules、config與語意空間三組PollingDirectoryWatcher -> 回None。"""
+        """入self -> 建立並啟動輕量.modules與config兩組PollingDirectoryWatcher（大倉空間監視延至端點發布後同步啟動）-> 回None。"""
         echo_guard, deb = self._watch_cfg.echo_guard, self._watch_cfg.watcher_debounce_sec
         supp, poll = (echo_guard.is_suppressed if echo_guard is not None else None), self._watch_cfg.effective_poll_interval_sec()
         mods_hp = try_resolve_contained_subpath(self._workspace_root, MODULES_DIRNAME)
         if mods_hp is not None and not is_symlink_or_reparse(str(mods_hp)):
-            self._modules_watcher = PollingDirectoryWatcher((mods_hp,), lambda ps: self._record_watched_dirty("module", ps), debounce_sec=deb, poll_interval_sec=poll, is_suppressed=supp)
+            self._modules_watcher = PollingDirectoryWatcher((mods_hp,), lambda ps: self._record_watched_dirty("module", ps), debounce_sec=deb, poll_interval_sec=poll, is_suppressed=supp, ignored_dir_names=frozenset({"__pycache__"}))
             self._watchers.append(self._modules_watcher)
         if self._watch_cfg.config_watch_roots:
             self._config_watcher = PollingDirectoryWatcher(self._watch_cfg.config_watch_roots, lambda ps: self._record_watched_dirty("config", ps), debounce_sec=deb, poll_interval_sec=poll, is_suppressed=supp)
             self._watchers.append(self._config_watcher)
-        eff_space_roots = self._resolve_effective_space_watch_roots()
-        if eff_space_roots:
-            self._space_watcher = PollingDirectoryWatcher(
-                eff_space_roots,
-                lambda ps: self._record_watched_dirty("space", ps),
-                debounce_sec=deb,
-                poll_interval_sec=poll,
-                is_suppressed=supp,
-                ignored_dir_names=self._space_watcher_ignored_dirs(eff_space_roots),
-            )
-            self._active_space_watch_roots = eff_space_roots
-            self._watchers.append(self._space_watcher)
         started: list[PollingDirectoryWatcher] = []
         try:
             for w in self._watchers:

@@ -55,7 +55,6 @@ from core.execution.runtime import WORKER_AUTH_ENV_KEY, sanitize_caller_env
 from core.filesystem.fs import (
     ensure_private_dir,
     sync_tree_from_manifest,
-    DEFAULT_WATCHER_IGNORED_DIRS,
     FileLock,
     IGNORED_FS_PREFIXES,
     PollingDirectoryWatcher,
@@ -1394,12 +1393,14 @@ def _verify_filesystem_fs(tmp_root: Path) -> None:
     def _is_suppressed(p: HostPath, _m: int, _s: int, _i: int) -> bool:
         return suppressed_flag[0] and p == suppressed_file
 
+    explicit_ignored = frozenset({"build", ".cache", "node_modules"})
     watcher = PollingDirectoryWatcher(
         (watch_dir,),
         _on_watch,
         debounce_sec=0.04,
         poll_interval_sec=0.02,
         is_suppressed=_is_suppressed,
+        ignored_dir_names=explicit_ignored,
     )
     watcher.start()
     try:
@@ -1420,40 +1421,17 @@ def _verify_filesystem_fs(tmp_root: Path) -> None:
         check(normal_file in seen_paths, f"Normal file missing in watcher batches: {seen_paths}")
         check(normal_file in watcher.tracked_paths, "Normal file missing from tracked_paths")
 
-        expected_default_ignored = frozenset(
-            {
-                ".git",
-                "node_modules",
-                ".venv",
-                ".cache",
-                "build",
-                "dist",
-                "target",
-                ".yscb",
-                ".modules",
-                ".storage.local",
-                ".config.local",
-                ".snapshots",
-                ".mirror",
-                ".pytest_cache",
-                "__pycache__",
-            }
-        )
-        check(
-            DEFAULT_WATCHER_IGNORED_DIRS == expected_default_ignored,
-            f"Unexpected DEFAULT_WATCHER_IGNORED_DIRS: {DEFAULT_WATCHER_IGNORED_DIRS}",
-        )
         batches.clear()
         batch_evt.clear()
         pruned_targets: list[HostPath] = []
-        for pruned_name in sorted(expected_default_ignored):
+        for pruned_name in sorted(explicit_ignored):
             pruned_dir = watch_dir.path / pruned_name / "nested"
             pruned_dir.mkdir(parents=True, exist_ok=True)
             pruned_file = HostPath(pruned_dir / "ignored_artifact.txt")
             atomic_write_bytes(pruned_file, b"derived_noise")
             pruned_targets.append(pruned_file)
         time.sleep(0.15)
-        check(not batches, f"Pruned derivative directories triggered watcher: {batches}")
+        check(not batches, f"Pruned directories triggered watcher: {batches}")
         resynced_pruned = watcher.resync_paths((watch_dir,))
         for p_target in pruned_targets:
             check(p_target not in watcher.tracked_paths, f"Pruned file leaked into tracked_paths: {p_target}")
@@ -1469,7 +1447,7 @@ def _verify_filesystem_fs(tmp_root: Path) -> None:
         is_contained_nonsymlink_path(
             anc_watch_dir,
             anc_tracked_file,
-            ignored_dir_names=DEFAULT_WATCHER_IGNORED_DIRS,
+            ignored_dir_names=explicit_ignored,
         ),
         "Ancestor directory named 'build' above watch root must not be pruned",
     )
@@ -1477,7 +1455,7 @@ def _verify_filesystem_fs(tmp_root: Path) -> None:
         not is_contained_nonsymlink_path(
             anc_watch_dir,
             anc_nested_build_file,
-            ignored_dir_names=DEFAULT_WATCHER_IGNORED_DIRS,
+            ignored_dir_names=explicit_ignored,
         ),
         "Relative child directory named 'build' under watch root must be pruned",
     )
@@ -1493,6 +1471,7 @@ def _verify_filesystem_fs(tmp_root: Path) -> None:
         _on_anc_watch,
         debounce_sec=0.04,
         poll_interval_sec=0.02,
+        ignored_dir_names=explicit_ignored,
     )
     anc_watcher.start()
     try:
@@ -2754,10 +2733,13 @@ class TestFoundationFs(LogicalTestFixture):
     def test_task04_proc_memory_agent_model_and_vfs_executable(self) -> None:
         _verify_task04_proc_memory_agent_model_and_vfs_executable(self.temp_dir)
 
+    def test_watcher_dir_pruner_and_worker_pool_hot_fast_path(self) -> None:
+        _verify_watcher_dir_pruner_and_worker_pool_hot_fast_path(self.temp_dir)
+
 
 def _verify_task04_proc_memory_agent_model_and_vfs_executable(base_root: Path) -> None:
     from core.execution.runtime.contracts import _ALLOWED_ENV_EXACT, sanitize_caller_env
-    from core.filesystem.fs import DEFAULT_WATCHER_IGNORED_DIRS, atomic_write_bytes
+    from core.filesystem.fs import atomic_write_bytes
     from core.filesystem.vfs import ReadonlyPolicy, UriMountTable, VfsHub, build_standard_mount_rules
     from core.foundation import (
         HostMemorySnapshot,
@@ -2784,27 +2766,13 @@ def _verify_task04_proc_memory_agent_model_and_vfs_executable(base_root: Path) -
             f"Unexpected HostMemorySnapshot: {host_mem!r}",
         )
 
-    # 2. YSCB_AGENT_MODEL allowlist & watcher ignored dirs
+    # 2. YSCB_AGENT_MODEL allowlist
     check("YSCB_AGENT_MODEL" in PUBLIC_ENV_ALLOWLIST, "YSCB_AGENT_MODEL missing from PUBLIC_ENV_ALLOWLIST")
     check("YSCB_AGENT_MODEL" in _ALLOWED_ENV_EXACT, "YSCB_AGENT_MODEL missing from _ALLOWED_ENV_EXACT")
     san = sanitize_caller_env({"YSCB_AGENT_MODEL": "gemini-2.5-pro"})
     check(san.get("YSCB_AGENT_MODEL") == "gemini-2.5-pro", f"YSCB_AGENT_MODEL stripped: {san}")
     with unittest.mock.patch.dict(os.environ, {"YSCB_AGENT_MODEL": "claude-4"}, clear=False):
         check(read_public_env_value("YSCB_AGENT_MODEL") == "claude-4")
-    expected_ignored = {
-        ".yscb",
-        ".modules",
-        ".storage.local",
-        ".config.local",
-        ".snapshots",
-        ".mirror",
-        ".pytest_cache",
-        "__pycache__",
-    }
-    check(
-        expected_ignored <= DEFAULT_WATCHER_IGNORED_DIRS,
-        f"Missing expected DEFAULT_WATCHER_IGNORED_DIRS entries: {expected_ignored - DEFAULT_WATCHER_IGNORED_DIRS}",
-    )
 
     # 3. atomic_write_bytes & ScopedVfs/KernelVfs executable flag
     ws = base_root / "vfs_exec_flag"
@@ -2844,3 +2812,172 @@ def _verify_task04_proc_memory_agent_model_and_vfs_executable(base_root: Path) -
             f"write_bytes/text_through_readonly(executable=True) under readonly lock must yield 0o555, got {oct(os.lstat(ro_target_p).st_mode & 0o777)}",
         )
     assert_raises_val_error(lambda: mod_vfs.write_bytes("project://bad.sh", b"x", executable=1))  # type: ignore[arg-type]
+
+
+def _verify_watcher_dir_pruner_and_worker_pool_hot_fast_path(base_root: Path) -> None:
+    from core.execution.rpc import InboundCallHandler
+    from core.execution.runtime import (
+        CallPropagationContext,
+        ModuleDescriptor,
+        TaskExposure,
+        TaskRouteSpec,
+    )
+    from core.execution.runtime.worker_pool import (
+        HotWorkerPool,
+        PoolHostCallbacks,
+        WorkerCallSpec,
+        _compute_group_desc_fingerprint,
+        tier1_group_key_for,
+    )
+    from core.execution.runtime.wire import (
+        ModuleSdkCatalogEntry,
+        WorkerCallbackContext,
+        WorkerCommandEnvelope,
+        WorkerCommandKind,
+    )
+    from core.filesystem.fs import PollingDirectoryWatcher, atomic_write_bytes
+
+    # 1. PollingDirectoryWatcher has zero hardcoded default ignored dirs; pruning is 100% caller/space dir_pruner driven
+    w_root = base_root / "watcher_pruner_test"
+    (w_root / "packages").mkdir(parents=True, exist_ok=True)
+    (w_root / "bin").mkdir(parents=True, exist_ok=True)
+    (w_root / "obj").mkdir(parents=True, exist_ok=True)
+    (w_root / "src").mkdir(parents=True, exist_ok=True)
+    pkg_file = HostPath(w_root / "packages" / "mod.ts")
+    bin_file = HostPath(w_root / "bin" / "app.dll")
+    obj_file = HostPath(w_root / "obj" / "tmp.o")
+    src_file = HostPath(w_root / "src" / "app.cs")
+    atomic_write_bytes(pkg_file, b"export const x = 1;")
+    atomic_write_bytes(bin_file, b"dll")
+    atomic_write_bytes(obj_file, b"obj")
+    atomic_write_bytes(src_file, b"class A {}")
+
+    raw_watcher = PollingDirectoryWatcher(
+        (HostPath(w_root),),
+        lambda _paths: None,
+        debounce_sec=0.05,
+        poll_interval_sec=0.05,
+    )
+    raw_watcher.start()
+    try:
+        raw_tracked = raw_watcher.tracked_paths
+        check(pkg_file in raw_tracked, f"packages/ must not be hidden-pruned by default: {raw_tracked}")
+        check(bin_file in raw_tracked, f"bin/ must not be hidden-pruned by default: {raw_tracked}")
+    finally:
+        raw_watcher.stop()
+
+    pruned_dirs_norm = {
+        os.path.normcase(str(w_root / "bin")).rstrip("/\\"),
+        os.path.normcase(str(w_root / "obj")).rstrip("/\\"),
+    }
+    scanned_dirs: list[str] = []
+    orig_scandir = os.scandir
+
+    def _spy_scandir(path: object):
+        scanned_dirs.append(os.path.normcase(str(path)).rstrip("/\\"))
+        return orig_scandir(str(path))
+
+    watcher = PollingDirectoryWatcher(
+        (HostPath(w_root),),
+        lambda _paths: None,
+        debounce_sec=0.05,
+        poll_interval_sec=0.05,
+        dir_pruner=lambda raw_d: os.path.normcase(raw_d).rstrip("/\\") in pruned_dirs_norm,
+    )
+    with unittest.mock.patch("core.filesystem.fs.atomic.os.scandir", side_effect=_spy_scandir):
+        watcher.start()
+        try:
+            tracked = watcher.tracked_paths
+            check(src_file in tracked, f"Expected src/app.cs tracked: {tracked}")
+            check(pkg_file in tracked, f"Expected packages/mod.ts tracked: {tracked}")
+            check(bin_file not in tracked, f"Pruned bin/ leaked into tracked: {tracked}")
+            check(obj_file not in tracked, f"Pruned obj/ leaked into tracked: {tracked}")
+            for pd in pruned_dirs_norm:
+                check(pd not in scanned_dirs, f"os.scandir descended into pruned dir {pd}: {scanned_dirs}")
+        finally:
+            watcher.stop()
+
+    # 2. HotWorkerPool._ensure_worker uses consistent sdk_catalog and zero full SHA-256 rehash on hot RPC
+    ws_wp = base_root / "wp_fast_path"
+    dep_dir = ws_wp / ".modules" / "dep_a"
+    con_dir = ws_wp / ".modules" / "con_b"
+    dep_dir.mkdir(parents=True, exist_ok=True)
+    con_dir.mkdir(parents=True, exist_ok=True)
+    (dep_dir / "sdk.py").write_text("VER = 'v1'\n", encoding="utf-8")
+    (con_dir / "module_entry.py").write_text(
+        "from core.surface.sdk import Module, TaskContext, task\n"
+        "from yscb.dep_a.sdk import VER\n\n"
+        "class ConB(Module):\n"
+        "    id = 'con_b'\n"
+        "    @task(name='ping')\n"
+        "    def ping(self, ctx: TaskContext) -> str:\n"
+        "        _ = (self, ctx)\n"
+        "        return VER\n\n"
+        "def create_module():\n"
+        "    return ConB().to_yscb_module()\n",
+        encoding="utf-8",
+    )
+    con_desc = ModuleDescriptor(
+        module_id=ModuleId("con_b"),
+        module_dir=HostPath(con_dir),
+        venv_group="grp_wp_fast",
+        venv_python=HostPath(sys.executable),
+        declared_tasks=(TaskRouteSpec(task_id=TaskId("con_b.ping"), exposure=TaskExposure.SDK_ONLY),),
+        direct_dependencies=(ModuleId("dep_a"),),
+    )
+    sdk_cat = (ModuleSdkCatalogEntry(module_id=ModuleId("dep_a"), module_dir=HostPath(dep_dir)),)
+
+    class _NoopCb(InboundCallHandler):
+        def on_call(self, stream_id, payload, ack_accepted, emit_progress, peer_cancel_token):
+            _ = (stream_id, payload, ack_accepted, emit_progress, peer_cancel_token)
+            return (True, {"ok": True})
+
+    fp_calls: list[int] = []
+    orig_fp = _compute_group_desc_fingerprint
+
+    def _spy_fp(descs, cat=()):
+        fp_calls.append(len(cat))
+        return orig_fp(descs, cat)
+
+    pool = HotWorkerPool(
+        HostPath(ws_wp),
+        _NoopCb(),
+        host_callbacks=PoolHostCallbacks(resolve_sdk_catalog=lambda: sdk_cat),
+        cache_dir=HostPath(ws_wp / ".cache"),
+    )
+    try:
+        cb_ctx = WorkerCallbackContext(
+            propagation=CallPropagationContext(turn_id="t1"),
+            caller_cwd=HostPath(ws_wp),
+            caller_env={},
+        )
+        spec = WorkerCallSpec(
+            group_descriptors=(con_desc,),
+            command=WorkerCommandEnvelope(
+                action=WorkerCommandKind.RUN_STEP,
+                task_id=TaskId("con_b.ping"),
+                caller_cwd=HostPath(ws_wp),
+                callback_context=cb_ctx,
+            ),
+            timeout_ms=10000,
+        )
+        with unittest.mock.patch("core.execution.runtime.worker_pool._compute_group_desc_fingerprint", side_effect=_spy_fp):
+            out1, _ = pool.call_worker_with_guard(spec)
+            check(out1.error_code is None and out1.result_payload is not None, f"First hot worker call failed: {out1}")
+            check(all(c == 1 for c in fp_calls) and len(fp_calls) >= 1, f"Expected sdk_catalog passed to fingerprint: {fp_calls}")
+            fp_calls.clear()
+            for _ in range(3):
+                out_hot, _ = pool.call_worker_with_guard(spec)
+                check(out_hot.error_code is None and out_hot.result_payload is not None, f"Hot call failed: {out_hot}")
+            check(fp_calls == [], f"Expected zero full-module SHA-256 fingerprint calls on hot RPC, got {fp_calls}")
+            # Epoch bump + upstream SDK edit triggers single recompute with sdk_catalog and respawn
+            (dep_dir / "sdk.py").write_text("VER = 'v2'\n", encoding="utf-8")
+            pool.bump_groups_epoch(frozenset({ModuleId("con_b")}), (con_desc,))
+            out2, _ = pool.call_worker_with_guard(spec)
+            check(out2.error_code is None and out2.result_payload is not None, f"Post-bump call failed: {out2}")
+            check(len(fp_calls) >= 1 and all(c == 1 for c in fp_calls), f"Expected sdk_catalog recompute after epoch bump: {fp_calls}")
+            check(out2.result_payload.get("raw_output") == "v2", f"Expected respawned worker to see VER='v2': {out2.result_payload}")
+            _ = tier1_group_key_for(con_desc)
+    finally:
+        pool.prepare_lifo_shutdown(grace_ms=500)
+        pool.collect_lifo_shutdown_diagnostics()

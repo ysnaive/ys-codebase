@@ -112,6 +112,7 @@ class DaemonWatcherConfig:
     watcher_debounce_sec: float = 0.5
     poll_interval_sec: Optional[float] = None
     space_ignored_dir_names: frozenset[str] = frozenset()
+    space_dir_pruner: Optional[Callable[[str], bool]] = None
 
     def effective_poll_interval_sec(self) -> float: ...
 

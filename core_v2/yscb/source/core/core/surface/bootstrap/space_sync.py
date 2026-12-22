@@ -417,7 +417,7 @@ def sync_gitignore_and_readonly_impl(
         if spec.space_id.name == "readonly":
             is_core_ro = spec.space_id.owner == "core"
             try:
-                entries = list(sp_reg.iter_files(spec.space_id))
+                entries = list(sp_reg.iter_raw_files(spec.space_id))
             except YscbError:
                 continue
             for entry in entries:
@@ -665,7 +665,6 @@ def build_daemon_impl(
                 os.makedirs(str(sub_hp), exist_ok=True)
             cfg_roots.append(sub_hp)
 
-    space_ignored = frozenset({yscb_root.path.name}) if yscb_root.path.name else frozenset()
     watch_cfg = DaemonWatcherConfig(
         echo_guard=echo_guard,
         space_watch_roots=space_registry.collect_watch_roots(),
@@ -673,7 +672,8 @@ def build_daemon_impl(
         on_space_changed_task=TaskId("core.watcher"),
         on_config_changed_task=TaskId("core.config.on_changed"),
         watcher_debounce_sec=watcher_debounce_sec,
-        space_ignored_dir_names=space_ignored,
+        space_ignored_dir_names=frozenset(),
+        space_dir_pruner=space_registry.is_watch_dir_pruned,
     )
     use_kernel_router = bool(daemon_boot_id)
     return WorkspaceDaemon(

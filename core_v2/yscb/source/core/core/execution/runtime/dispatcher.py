@@ -1895,7 +1895,13 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         active_prof = resolve_active_profiler()
         with active_prof.scope_relative("Runtime/RpcCall"):
             if self._opts.persistent_rpc_session is not None:
-                outcome = self._opts.persistent_rpc_session.call(wire_payload, on_progress=on_progress, cancel_token=cancel_token, timeout_ms=rpc_tmo)
+                outcome = self._opts.persistent_rpc_session.call(
+                    wire_payload,
+                    on_progress=on_progress,
+                    cancel_token=cancel_token,
+                    timeout_ms=rpc_tmo,
+                    trusted_payload=True,
+                )
             else:
                 outcome = call_ephemeral_daemon_rpc((self._cache_dir, self._workspace_root), wire_payload, on_progress=on_progress, cancel_token=cancel_token, timeout_ms=rpc_tmo)
             translated = translate_remote_daemon_outcome(outcome, cancel_token, str(request.task_id))

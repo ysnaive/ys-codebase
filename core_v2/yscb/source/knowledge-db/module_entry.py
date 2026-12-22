@@ -49,6 +49,7 @@ from .knowledge_db.governance.checker import run_docs_check
 from .knowledge_db.governance.frontmatter import make_doc_classifier
 from .knowledge_db.lexicon.engine import LexiconIndex, build_lexicon_index
 from .knowledge_db.lexicon.store import (
+    LEXICON_STORAGE_URI,
     ProjectLexiconRecord,
     load_project_lexicon,
     normalize_term_key,
@@ -172,6 +173,7 @@ class KnowledgeDbModule(Module):
         self._repo: Optional[KdbRepository] = None
         self._retrieval = HybridRetrievalEngine()
         self._emb_cache: dict[tuple[str, int], EmbeddingService] = {}
+        self._lexicon_cache: Optional[tuple[tuple[object, ...], LexiconIndex]] = None
 
     def on_init(self, env: ModuleEnv) -> None:
         """Open SQLite WAL index.db with KDB_SCHEMA_MIGRATIONS."""
@@ -193,8 +195,23 @@ class KnowledgeDbModule(Module):
 
     def _load_merged_lexicon(self, ctx: TaskContext) -> LexiconIndex:
         contributed = _extract_contributed_lexicon(ctx)
+        contrib_sig = tuple(
+            (k, spec.definition, spec.synonyms, spec.aliases, spec.related)
+            for k, spec in sorted(contributed.items())
+        )
+        try:
+            st = ctx.vfs.stat(LEXICON_STORAGE_URI)
+            file_sig: tuple[bool, int, int] = (True, st.mtime_ns, st.size_bytes)
+        except Exception:
+            file_sig = (False, 0, 0)
+        cache_key: tuple[object, ...] = (file_sig, contrib_sig)
+        cached = self._lexicon_cache
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
         project_records = load_project_lexicon(ctx.vfs)
-        return build_lexicon_index(contributed, project_records)
+        built = build_lexicon_index(contributed, project_records)
+        self._lexicon_cache = (cache_key, built)
+        return built
 
     @task(
         cli="search",
@@ -253,6 +270,7 @@ class KnowledgeDbModule(Module):
             run_vectors=cfg.enable_vector_search and emb.has_local_model(),
             is_cold_probe=False,
             allow_foreground_yield=False,
+            scan_spaces=True,
         )
         return KdbIndexOutput(
             acked_ast_generation=res.acked_ast_generation,
@@ -288,12 +306,13 @@ class KnowledgeDbModule(Module):
         eff_spaces = resolve_effective_spaces(ctx, weights, single_space=target_space)
         lex = self._load_merged_lexicon(ctx)
 
+        space_counts = repo.read_all_space_counts([sp.space_id for sp in eff_spaces])
         space_stats: list[SpaceCorpusStats] = []
         for sp in eff_spaces:
             sp_st = ctx.spaces.status(sp.space_id)
             live_gen = int(sp_st.generation.value)
             acked_sp = int(wms.get(space_gen_watermark_key(sp.space_id), "0") or 0)
-            f_cnt, s_cnt, m_cnt, u_cnt = repo.read_space_counts(sp.space_id)
+            f_cnt, s_cnt, m_cnt, u_cnt = space_counts.get(sp.space_id, (0, 0, 0, 0))
             space_stats.append(
                 SpaceCorpusStats(
                     space_id=sp.space_id,
@@ -467,6 +486,7 @@ class KnowledgeDbModule(Module):
             related=_split_csv_terms(req.related),
         )
         save_project_lexicon(ctx.vfs, records)
+        self._lexicon_cache = None
         merged = self._load_merged_lexicon(ctx)
         exact_m, _ = merged.lookup_means(cleaned, exact=True)
         return LexiconMutationOutput(action="added", term=cleaned, entry=exact_m[0] if exact_m else None)
@@ -495,6 +515,7 @@ class KnowledgeDbModule(Module):
             related=_split_csv_terms(req.related) if req.related is not None else (prev.related if prev else ()),
         )
         save_project_lexicon(ctx.vfs, records)
+        self._lexicon_cache = None
         merged = self._load_merged_lexicon(ctx)
         exact_m, _ = merged.lookup_means(cleaned, exact=True)
         return LexiconMutationOutput(
@@ -525,6 +546,7 @@ class KnowledgeDbModule(Module):
             raise YscbError(ErrorCode.BUSINESS_FAILURE, f"專案詞典中找不到詞條 '{req.term}'。")
         removed_rec = records.pop(nk)
         save_project_lexicon(ctx.vfs, records)
+        self._lexicon_cache = None
         return LexiconMutationOutput(action="removed", term=removed_rec.term)
 
     @task(
@@ -551,12 +573,13 @@ class KnowledgeDbModule(Module):
             doc_types=doc_types,
             doc_classifier=make_doc_classifier(doc_types),
             run_vectors=False,
+            scan_spaces=True,
         )
         sp_filter = normalize_space_key(req.space) if req.space else None
         managed, unmanaged = repo.list_docs(scope=req.scope, space_id=sp_filter, status=req.status)
-        summary = repo.read_summary(emb.model_name)
+        wms = repo.read_watermarks()
         return DocsListOutput(
-            ast_generation=int(summary.watermarks.get(WM_ACKED_AST_GEN, "0") or 0),
+            ast_generation=int(wms.get(WM_ACKED_AST_GEN, "0") or 0),
             managed=managed,
             unmanaged=unmanaged,
         )
@@ -585,6 +608,7 @@ class KnowledgeDbModule(Module):
             doc_types=doc_types,
             doc_classifier=make_doc_classifier(doc_types),
             run_vectors=False,
+            scan_spaces=True,
         )
         return run_docs_check(ctx, repo, path_prefix=req.path_prefix, strict=req.strict, stamp_watermark=True)
 
@@ -681,6 +705,11 @@ class KnowledgeDbModule(Module):
         concurrency=ConcurrencyMode.PARALLEL,
     )
     def gate_sync_docs(self, req: AwPlanGateRequest, ctx: TaskContext) -> AwPlanGateResult:
+        self_step = next((s for s in req.ledger_steps if s.instance_id == req.instance_id), None)
+        fast_pass = self._try_fast_pass_gate(ctx, self_step)
+        if fast_pass is not None:
+            return fast_pass
+
         report, last_checked_gen = self._evaluate_workspace_docs(ctx)
         if report.error_count > 0:
             gate_issues = tuple(
@@ -700,7 +729,6 @@ class KnowledgeDbModule(Module):
                 issues=gate_issues,
             )
 
-        self_step = next((s for s in req.ledger_steps if s.instance_id == req.instance_id), None)
         if self_step is not None and self_step.state == "passed":
             return AwPlanGateResult(
                 status="PASS",
@@ -749,6 +777,49 @@ class KnowledgeDbModule(Module):
             rows.append(f"| `{sp.space_id}` | `{sp.weight:.2f}` | {desc} |")
         return "\n".join(rows)
 
+    def _try_fast_pass_gate(
+        self,
+        ctx: TaskContext,
+        self_step: Optional[object],
+    ) -> Optional[AwPlanGateResult]:
+        if self_step is None:
+            return None
+        from .knowledge_db.entry_dtos import AwLedgerStepSnapshot
+
+        if not isinstance(self_step, AwLedgerStepSnapshot) or self_step.state != "passed":
+            return None
+        repo = self._require_repo()
+        cfg = ctx.load_config(KnowledgeDBConfig)
+        weights = _extract_contributed_weights(ctx)
+        doc_types = _extract_contributed_doc_types(ctx)
+        emb = self._get_embedding_service(ctx, cfg)
+        sync_res = sync_workspace(
+            ctx,
+            repo,
+            cfg,
+            emb,
+            raw_space_weights=weights,
+            doc_types=doc_types,
+            doc_classifier=make_doc_classifier(doc_types),
+            run_vectors=False,
+            scan_spaces=True,
+        )
+        wms = repo.read_watermarks()
+        last_checked = int(wms.get(WM_LAST_DOCS_CHECK_GEN, "0") or 0)
+        acked_gen = int(wms.get(WM_ACKED_AST_GEN, "0") or 0)
+        if (
+            last_checked > 0
+            and last_checked == acked_gen
+            and sync_res.updated_files == 0
+            and sync_res.deleted_files == 0
+        ):
+            return AwPlanGateResult(
+                status="PASS",
+                summary=self_step.summary
+                or f"已通過託管文檔連結與錨點有效性檢核 (gen={acked_gen})",
+            )
+        return None
+
     def _evaluate_workspace_docs(self, ctx: TaskContext) -> tuple[DocsCheckOutput, int]:
         repo = self._require_repo()
         cfg = ctx.load_config(KnowledgeDBConfig)
@@ -764,8 +835,9 @@ class KnowledgeDbModule(Module):
             doc_types=doc_types,
             doc_classifier=make_doc_classifier(doc_types),
             run_vectors=False,
+            scan_spaces=True,
         )
-        summary = repo.read_summary(emb.model_name)
-        last_checked = int(summary.watermarks.get(WM_LAST_DOCS_CHECK_GEN, "0") or 0)
+        wms = repo.read_watermarks()
+        last_checked = int(wms.get(WM_LAST_DOCS_CHECK_GEN, "0") or 0)
         report = run_docs_check(ctx, repo, path_prefix=None, strict=False, stamp_watermark=False)
         return (report, last_checked)

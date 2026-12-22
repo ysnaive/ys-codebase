@@ -161,6 +161,160 @@ class TestKdbConstitutionalAudit(LogicalTestFixture):
                 sys.modules["yscb.agents_workflow.sdk"] = saved_aw_sdk
 
 
+class TestGovernanceUnit(LogicalTestFixture):
+    """Unit verification of governance/checker.py batched AST RPCs and VFS exists caching."""
+
+    def test_docs_check_batches_ast_queries_and_traversals(self) -> None:
+        import importlib
+        from types import ModuleType
+        from core.surface.sdk import TaskOutcome
+        from yscb.ast.sdk import (
+            AST_QUERY_NODES_REF,
+            AST_TRAVERSE_EDGES_REF,
+            EdgeKind,
+            QueryNodesOutput,
+            ReachedNodeLayer,
+            RelationEdge,
+            ResolutionStatus,
+            Span,
+            SymbolNode,
+            TraverseEdgesOutput,
+        )
+
+        kdb_root = Path(__file__).resolve().parent.parent
+        pkg_name = "_kdb_gov_unit_pkg"
+        if pkg_name not in sys.modules:
+            pkg = ModuleType(pkg_name)
+            pkg.__path__ = [str(kdb_root)]
+            sys.modules[pkg_name] = pkg
+        checker_mod = importlib.import_module(f"{pkg_name}.knowledge_db.governance.checker")
+        models_mod = importlib.import_module(f"{pkg_name}.knowledge_db.store.models")
+
+        sp = Span(0, 10, 1, 0, 1, 10)
+        base_type = SymbolNode(
+            id="src/base.py::BaseCls", name="BaseCls", scope_path=(), fqn="BaseCls",
+            kind="class", language="python", span=sp,
+        )
+        base_method = SymbolNode(
+            id="src/base.py::BaseCls.inherited_ok", name="inherited_ok", scope_path=("BaseCls",),
+            fqn="BaseCls.inherited_ok", kind="method", language="python", span=sp,
+        )
+
+        nodes_by_file: dict[str, tuple[SymbolNode, ...]] = {"src/base.py": (base_type, base_method)}
+        managed_rows = []
+        existing_uris: set[str] = {"project://src/base.py"}
+        for i in range(12):
+            fp = f"src/mod_{i}.py"
+            existing_uris.add(f"project://{fp}")
+            cls_name = f"Service{i}"
+            cls_node = SymbolNode(
+                id=f"{fp}::{cls_name}", name=cls_name, scope_path=(), fqn=cls_name,
+                kind="class", language="python", span=sp,
+            )
+            own_method = SymbolNode(
+                id=f"{fp}::{cls_name}.run", name="run", scope_path=(cls_name,),
+                fqn=f"{cls_name}.run", kind="method", language="python", span=sp,
+            )
+            nodes_by_file[fp] = (cls_node, own_method)
+            refs = [
+                {"target_expr": f"{cls_name}.inherited_ok", "line": 5, "snippet": f"`{cls_name}.inherited_ok`"},
+                {"target_expr": f"{cls_name}.stale_fn", "line": 8, "snippet": f"`{cls_name}.stale_fn`"},
+            ]
+            managed_rows.append(
+                models_mod.ManagedDocRow(
+                    file_path=f"docs/doc_{i}.md",
+                    target=cls_name,
+                    doc_type="topic",
+                    status="active",
+                    source_paths_json=json.dumps([fp]),
+                    related_docs_json="[]",
+                    last_updated="2026-12-22",
+                    header_issues_json="[]",
+                    doc_refs_json=json.dumps(refs),
+                    content_hash=f"h{i}",
+                )
+            )
+
+        exists_calls: list[str] = []
+        query_batches: list[tuple[str, ...]] = []
+        traverse_batches: list[tuple[str, ...]] = []
+
+        class _FakeStat:
+            is_dir = False
+
+        class _FakeVfs:
+            def exists(self, uri: str) -> bool:
+                exists_calls.append(uri)
+                return uri in existing_uris
+
+            def stat(self, _uri: str) -> _FakeStat:
+                return _FakeStat()
+
+        class _FakeCtx:
+            vfs = _FakeVfs()
+
+            def call(self, ref: TaskRef[object, object], payload: object) -> TaskOutcome[object]:
+                if ref.task_id == AST_QUERY_NODES_REF.task_id:
+                    files = tuple(payload.files)  # type: ignore[attr-defined]
+                    query_batches.append(files)
+                    out_nodes = tuple(n for f in files for n in nodes_by_file.get(f, ()))
+                    return TaskOutcome(
+                        ok=True,
+                        value=QueryNodesOutput(
+                            ast_generation=7, is_stale=False, pending_dirty_files=0,
+                            total_matched=len(out_nodes), nodes=out_nodes,
+                        ),
+                    )
+                if ref.task_id == AST_TRAVERSE_EDGES_REF.task_id:
+                    seeds = tuple(payload.seeds)  # type: ignore[attr-defined]
+                    traverse_batches.append(seeds)
+                    edges = tuple(
+                        RelationEdge(
+                            source_id=s, target_expr="BaseCls", kind=EdgeKind.INHERITS,
+                            span=sp, status=ResolutionStatus.RESOLVED,
+                            resolved_target_ids=(base_type.id,),
+                        )
+                        for s in seeds
+                    )
+                    return TaskOutcome(
+                        ok=True,
+                        value=TraverseEdgesOutput(
+                            ast_generation=7, is_stale=False, pending_dirty_files=0,
+                            resolution_status=ResolutionStatus.RESOLVED,
+                            seed_nodes=(),
+                            layers=(ReachedNodeLayer(depth=1, nodes=(base_type,)),),
+                            edges=edges,
+                        ),
+                    )
+                raise AssertionError(f"Unexpected RPC: {ref.task_id}")
+
+        class _FakeRepo:
+            def load_managed_doc_rows(self, path_prefix: object = None) -> tuple[tuple[object, ...], int]:
+                _ = path_prefix
+                return (tuple(managed_rows), 0)
+
+            def read_watermarks(self) -> dict[str, str]:
+                return {"acked_ast_gen": "7"}
+
+            def stamp_docs_check_gen(self, _gen: int) -> None:
+                return
+
+        out = checker_mod.run_docs_check(_FakeCtx(), _FakeRepo(), strict=False, stamp_watermark=False)
+        # 12 docs / 12 files -> 1 batched query for source files + 1 batched query for ancestor base.py = 2 calls (NOT 13+)
+        self.assertEqual(len(query_batches), 2)
+        self.assertEqual(len(query_batches[0]), 12)
+        self.assertEqual(query_batches[1], ("src/base.py",))
+        # 12 types -> 1 batched traverse call (NOT 12!)
+        self.assertEqual(len(traverse_batches), 1)
+        self.assertEqual(len(traverse_batches[0]), 12)
+        # VFS exists cached per unique URI (12 unique URIs checked once each)
+        self.assertEqual(len(exists_calls), 12)
+        # Exact D4 results: inherited_ok passes, stale_fn warns 12 times
+        self.assertEqual(out.error_count, 0)
+        self.assertEqual(out.warn_count, 12)
+        self.assertTrue(all(i.category.value == DocCheckCategory.D4_STALE_MEMBER_REF.value for i in out.issues))
+
+
 class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
     """End-to-end verification of compiled 13 CLI tasks, S01-S06 scenarios, and zero-deadlock sync_docs."""
 

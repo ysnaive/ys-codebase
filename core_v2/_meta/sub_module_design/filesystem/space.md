@@ -181,10 +181,16 @@ class SpaceRegistry:
     def iter_files(self, space_id: SpaceId | str, *, pattern: Optional[str]=None) -> Iterator[SpaceFileEntry]:
         ...
 
+    def iter_raw_files(self, space_id: SpaceId | str, *, pattern: Optional[str]=None) -> Iterator[SpaceFileEntry]:
+        ...
+
     def resolve_file_path(self, space_id: SpaceId | str, rel_path: SpacePath | str) -> HostPath:
         ...
 
     def collect_watch_roots(self) -> tuple[HostPath, ...]:
+        ...
+
+    def is_watch_dir_pruned(self, raw_dir: str) -> bool:
         ...
 
     @staticmethod

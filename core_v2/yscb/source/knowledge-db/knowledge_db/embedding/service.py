@@ -6,6 +6,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 import math
 import re
+import threading
 from types import MappingProxyType
 from typing import Final, Mapping, Optional, Protocol
 import warnings
@@ -82,6 +83,96 @@ def _l2_normalize(vec: Sequence[float]) -> tuple[float, ...]:
     return tuple(float(x) * inv for x in vec)
 
 
+def build_normalized_matrix(blobs: Sequence[bytes], dim: int) -> object:
+    """Build contiguous little-endian float32 (N, dim) matrix (or tuple of float tuples without numpy)."""
+    if not blobs or dim <= 0:
+        return ()
+    try:
+        import numpy as np
+
+        raw = b"".join(blobs)
+        return np.frombuffer(raw, dtype="<f4").reshape(len(blobs), dim)
+    except ImportError:
+        return tuple(decode_float32_blob(b) for b in blobs)
+
+
+def rank_normalized_matrix(
+    query_vec: Sequence[float],
+    symbol_ids: Sequence[str],
+    matrix_f32: object,
+    *,
+    top_k: int,
+    mask: Optional[Sequence[bool]] = None,
+) -> tuple[tuple[str, float], ...]:
+    """Rank pre-L2-normalized float32 matrix via np.dot + O(N) np.argpartition (pure-Python fallback)."""
+    n = len(symbol_ids)
+    if not query_vec or n == 0 or top_k <= 0:
+        return ()
+    try:
+        import numpy as np
+
+        if isinstance(matrix_f32, np.ndarray):
+            if matrix_f32.ndim != 2 or matrix_f32.shape[0] != n or matrix_f32.shape[1] != len(query_vec):
+                return ()
+            q_arr = np.asarray(query_vec, dtype=np.float32)
+            q_norm = float(np.linalg.norm(q_arr))
+            if q_norm <= 0.0:
+                return ()
+            q_arr = q_arr / q_norm
+            idx_source: Optional[np.ndarray] = None
+            if mask is not None:
+                mask_arr = np.asarray(mask, dtype=np.bool_)
+                if mask_arr.shape != (n,):
+                    return ()
+                active_idx = np.flatnonzero(mask_arr)
+                active_count = int(active_idx.size)
+                if active_count == 0:
+                    return ()
+                if active_count < (n >> 2):
+                    dots = matrix_f32[active_idx] @ q_arr
+                    idx_source = active_idx
+                else:
+                    dots = np.where(mask_arr, matrix_f32 @ q_arr, -2.0)
+            else:
+                active_count = n
+                dots = matrix_f32 @ q_arr
+
+            k = min(top_k, active_count)
+            total_dots = int(dots.shape[0])
+            if k < total_dots:
+                part = np.argpartition(-dots, k - 1)[:k]
+                min_top = float(dots[part].min())
+                if int(np.count_nonzero(dots == min_top)) > 1:
+                    cand = np.flatnonzero(dots >= min_top)
+                else:
+                    cand = part
+            else:
+                cand = np.arange(total_dots, dtype=np.intp)
+            if idx_source is not None:
+                scored = [(symbol_ids[int(idx_source[int(i)])], float(dots[int(i)])) for i in cand]
+            else:
+                scored = [(symbol_ids[int(i)], float(dots[int(i)])) for i in cand]
+            scored.sort(key=lambda pair: (-pair[1], pair[0]))
+            return tuple(scored[:k])
+    except ImportError:
+        pass
+
+    q_unit = _l2_normalize(query_vec)
+    if not q_unit or not isinstance(matrix_f32, Sequence):
+        return ()
+    scored_py: list[tuple[str, float]] = []
+    for idx in range(n):
+        if mask is not None and not mask[idx]:
+            continue
+        row_obj = matrix_f32[idx]
+        if not isinstance(row_obj, Sequence) or len(row_obj) != len(q_unit):
+            continue
+        dot = sum(a * float(b) for a, b in zip(q_unit, row_obj))
+        scored_py.append((symbol_ids[idx], dot))
+    scored_py.sort(key=lambda pair: (-pair[1], pair[0]))
+    return tuple(scored_py[:top_k])
+
+
 def cosine_similarity_batch(
     query_vec: Sequence[float],
     candidates: Sequence[tuple[str, int, bytes]],
@@ -155,6 +246,7 @@ class EmbeddingService:
         "_verified_onnx_uri",
         "_neg_probe_sig",
         "_custom_embedder",
+        "_load_inflight",
     )
 
     def __init__(
@@ -175,6 +267,7 @@ class EmbeddingService:
         self._verified_onnx_uri: str = ""
         self._neg_probe_sig: Optional[tuple[str, int, int]] = None
         self._custom_embedder = custom_embedder
+        self._load_inflight: dict[str, threading.Event] = {}
 
     @property
     def model_name(self) -> str:
@@ -329,9 +422,15 @@ class EmbeddingService:
             return self._model
         if not self.has_local_model():
             return None
+        ev = threading.Event()
+        winner = self._load_inflight.setdefault("load", ev)
+        if winner is not ev:
+            winner.wait()
+            return self._model
         onnx_uri, mtime_ns, size = self._find_local_onnx()
         try:
-            self._model = self._init_fastembed(local_only=True)
+            loaded = self._init_fastembed(local_only=True)
+            self._model = loaded
             self._resolve_or_probe_dim()
             return self._model
         except Exception:
@@ -340,6 +439,9 @@ class EmbeddingService:
                 self._verified_onnx_uri = ""
             self._model = None
             return None
+        finally:
+            ev.set()
+            self._load_inflight.pop("load", None)
 
     def _resolve_or_probe_dim(self) -> int:
         if self._dim > 0:
@@ -358,22 +460,39 @@ class EmbeddingService:
         model = self._ensure_loaded_offline()
         if model is None:
             return ()
-        out: list[tuple[int, bytes]] = []
         try:
             with warnings.catch_warnings():
                 warnings.filterwarnings("ignore", category=UserWarning)
-                for raw_vec in model.embed(texts):
-                    unit = _l2_normalize(tuple(float(v) for v in raw_vec))
-                    if not unit:
-                        return ()
-                    dim = len(unit)
-                    self._dim = dim
-                    out.append((dim, encode_float32_blob(unit)))
+                raw_vecs = list(model.embed(texts))
         except Exception:
             return ()
-        if len(out) != len(texts):
+        if len(raw_vecs) != len(texts):
             return ()
-        return tuple(out)
+        try:
+            import numpy as np
+
+            mat = np.asarray(raw_vecs, dtype=np.float32)
+            if mat.ndim != 2 or mat.shape[0] != len(texts) or mat.shape[1] == 0:
+                return ()
+            norms = np.linalg.norm(mat, axis=1, keepdims=True)
+            if bool(np.any(norms <= 0.0)):
+                return ()
+            unit_mat = np.ascontiguousarray(mat / norms, dtype="<f4")
+            dim = int(unit_mat.shape[1])
+            self._dim = dim
+            return tuple((dim, unit_mat[idx].tobytes()) for idx in range(len(texts)))
+        except ImportError:
+            out: list[tuple[int, bytes]] = []
+            for raw_vec in raw_vecs:
+                unit = _l2_normalize(tuple(float(v) for v in raw_vec))
+                if not unit:
+                    return ()
+                dim = len(unit)
+                self._dim = dim
+                out.append((dim, encode_float32_blob(unit)))
+            return tuple(out)
+        except Exception:
+            return ()
 
     def embed_query(self, raw_query: str) -> tuple[float, ...]:
         """Preprocess and embed a search query into a unit L2 vector; returns empty tuple if unavailable."""
