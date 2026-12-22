@@ -50,6 +50,7 @@ YSCB 工作流嚴格區分「第一層宣告式源碼空間（Layer 1 SSOT）」
   - `@{literal.begin}()@{locale}("agent_tool.view_file")@{literal.end}()`：依活躍宿主方言（`antigravity`/`claude`/`opencode`/`codex`）展開對應工具名詞。
   - `@{literal.begin}()@{skill}("discuss")@{literal.end}()`：依活躍宿主與前後綴設定輸出觸發語法（如 `/discuss`、`@discuss`、`$discuss`；傳 `raw=true` 輸出純有效名稱）。
   - `@{literal.begin}()@{task}("agents-workflow.plan_check", detail="usage")@{literal.end}()`：直接讀取並單次編譯快取各已安裝模組之 `tasks.index.json` 與 `AwConfig.cli_prefix`（預設 `"auto"`，依 `yscb.host://` 相對 `project://` 自動推算 `python yscb.py` / `python <rel>/yscb.py`），支援 `detail="cmd|usage|brief|full"` 四檔純文字輸出（不自動包反引號）與編譯期靜態防斷鏈（無效 Task / `sdk_only` / 未安裝模組未包條件編譯守門一律報 Error；`SKILL.md` 主檔克制使用 `cmd`/`usage`/`brief`，`full` 限按需參考檔）。
+  - `@{literal.begin}()@{aw.workflows_catalog}()@{literal.end}()`：於 Stage 2 動態彙整所有已註冊模組之 `workflows`（含自動織入 `wires`）與獨立 `steps` 為 Markdown 表格，消除手寫工作流路由表飄移。
 
 ### 2.3 已註冊 `locales/definition.json` 方言目錄與常見反模式
 
@@ -67,7 +68,7 @@ YSCB 工作流嚴格區分「第一層宣告式源碼空間（Layer 1 SSOT）」
 - @{locale}("agent_syntax.skill_trigger", name="discuss")  # 宿主技能觸發語法（建議優先用 @{skill}("discuss")）
 
 # ❌ 常見錯誤寫法對照（將導致編譯失敗或跨平台斷連）：
-- 錯誤 A（跨技能硬編碼相對路徑）：[workflow-sop](../workflow-sop/SKILL.md)
+- 錯誤 A（跨技能硬編碼相對路徑）：[plan](../plan/SKILL.md)
 - 錯誤 B（教學範例未以 @{literal.begin}() ... @{literal.end}() 保護）：裸寫 @{path}("foo://fake") 導致編譯器誤解析報錯
 - 錯誤 C（捏造未註冊之方言 KEY）：@{locale}("agent_tool.unknown_tool")
 - 錯誤 D（殘留 1.x 舊版雙底線佔位符或 HTML 註解指令）：2.0 編譯器一律改採 @{fn}(...) 統一巨集語法
@@ -80,9 +81,9 @@ YSCB 工作流嚴格區分「第一層宣告式源碼空間（Layer 1 SSOT）」
 
 1. **`SKILL.md` Frontmatter 單一真理來源 (SSOT) 與表格插槽紀律**：
    - 於 `contribute.json` 的 `skills` 映射註冊技能時僅需宣告 `source`（如 `"source": "config://agents-workflow/skills/<name>"`）；技能描述以 `SKILL.md` YAML Frontmatter 之 `description` 為**唯一真理來源（SSOT）**，無須於 JSON 重複維護。
-   - 向 Markdown 表格插槽（如 `AGENTS_SKILL_ROUTING`、`WORKFLOW_PLAN_TYPES`、`RESEARCH_TYPES`）宣告 `inserts` 時，注入內容**必須為合法的單行兩欄（或對應欄數）Markdown 表格列**（例如 ``| **觸發條件** | `@{literal.begin}()@{skill}("...")@{literal.end}()` |``），嚴禁注入標題或獨立段落破壞表格渲染。
+   - 向 Markdown 表格插槽（如 `AGENTS_SKILL_ROUTING`）宣告 `inserts` 時，注入內容**必須為合法的單行兩欄 Markdown 表格列**（例如 ``| **觸發條件** | `@{literal.begin}()@{skill}("...")@{literal.end}()` |``），且僅限極少數「取代原生工具／一偏差即失效」之強制攔截項，嚴禁注入標題或獨立段落破壞表格渲染。
 2. **強制三步靜態驗收守門 (3-Step Verification Gate — 0 Errors / 0 Warnings)**：
    凡新增或修改第一層技能、標準、模板或 `contribute.json` 後，依序執行以下驗證且必須達 **0 Errors / 0 Warnings**：
    - **步驟 ①（乾編譯與靜態門禁）**：`@{task}("agents-workflow.compile_cmd")` — 攔截未定義巨集、Schema 違規、未註冊 Locale 鍵、YAML Frontmatter 錯誤、無效 `skill://` 子路徑、失效 `@{literal.begin}()@{task}@{literal.end}()` 引用與孤兒 `references/*.md`。**若出現任何 Error 或 Warning，嚴禁放行至下一步，必須原地修復第一層源檔並重驗！**
    - **步驟 ②（正式多宿主物化發布）**：`@{task}("agents-workflow.release_cmd")` — 將通過驗證之資產冪等寫入所有活躍宿主目標與 `published/` 空間。
-   - **步驟 ③（模組開發者嚴格合約檢查）**：`@{if.begin}(module="dev")@{task}("dev.check") <module> --strict@{if.else}()python yscb.py dev check <module> --strict@{if.end}()` — 模組源碼開發時必跑，同步驗證 `contributes/agents-workflow.json` 之 `actions`/`composites`/`wires` 拓撲無環性、Hook Task 存在性與乾編譯零警告。
+   - **步驟 ③（模組開發者嚴格合約檢查）**：`@{if.begin}(module="dev")@{task}("dev.check") <module> --strict@{if.else}()python yscb.py dev check <module> --strict@{if.end}()` — 模組源碼開發時必跑，同步驗證 `contributes/agents-workflow.json` 之 `steps`/`workflows`/`wires` 拓撲無環性、`kind`/`trigger` 合法性、Hook Task 存在性與乾編譯零警告。

@@ -61,23 +61,23 @@ class TestAwFoundationPrimitives(LogicalTestFixture):
     def test_frontmatter_parse_duplicate_reject_and_rewrite(self) -> None:
         raw = (
             "---\n"
-            "name: research\n"
+            "name: plan\n"
             "description: >\n"
-            "  Run deep research\n"
-            "  with evidence.\n"
+            "  Plan and drive\n"
+            "  workflow steps.\n"
             "allowed-tools: Read, Grep\n"
             "disable-model-invocation: true\n"
             "---\n"
-            "# Research\n"
+            "# Plan\n"
         )
         self.assertTrue(has_frontmatter_delimiters(raw))
         parsed = parse_frontmatter(raw)
-        self.assertEqual(parsed.fields["name"], "research")
-        self.assertEqual(parsed.fields["description"], "Run deep research with evidence.")
+        self.assertEqual(parsed.fields["name"], "plan")
+        self.assertEqual(parsed.fields["description"], "Plan and drive workflow steps.")
         self.assertIs(parsed.fields["disable-model-invocation"], True)
-        rewritten = rewrite_frontmatter_name(raw, "yscb-research")
-        self.assertIn("name: yscb-research\n", rewritten)
-        self.assertTrue(rewritten.endswith("# Research\n"))
+        rewritten = rewrite_frontmatter_name(raw, "yscb-plan")
+        self.assertIn("name: yscb-plan\n", rewritten)
+        self.assertTrue(rewritten.endswith("# Plan\n"))
 
         dup = "---\nname: a\nname: b\n---\nbody\n"
         with self.assertRaises(ValueError):
@@ -92,16 +92,16 @@ class TestAwFoundationPrimitives(LogicalTestFixture):
         self.assertEqual(normalize_affix_token("yscb-", kind="prefix"), "yscb-")
         self.assertEqual(normalize_affix_token("v2", kind="postfix"), "-v2")
         mapped = resolve_effective_skill_names(
-            {"research": True, "yscb-cli-guide": True, "how-to-yscb": False},
+            {"plan": True, "yscb-demo-manual": True, "how-to-yscb": False},
             prefix="yscb",
             postfix="v2",
         )
-        self.assertEqual(mapped["research"], "yscb-research-v2")
-        self.assertEqual(mapped["yscb-cli-guide"], "yscb-cli-guide-v2")
+        self.assertEqual(mapped["plan"], "yscb-plan-v2")
+        self.assertEqual(mapped["yscb-demo-manual"], "yscb-demo-manual-v2")
         self.assertEqual(mapped["how-to-yscb"], "how-to-yscb")
 
         with self.assertRaises(ValueError):
-            resolve_effective_skill_names({"research": True, "yscb-research": True}, prefix="yscb")
+            resolve_effective_skill_names({"plan": True, "yscb-plan": True}, prefix="yscb")
         with self.assertRaises(ValueError):
             normalize_affix_token("Bad_Prefix", kind="prefix")
 
@@ -178,8 +178,8 @@ class TestAwFoundationPrimitives(LogicalTestFixture):
             insert_owners=("mod1", "mod2", "mod1", "mod2"),
             targets={},
             skills={},
-            live_skills=frozenset({"workflow-sop"}),
-            eff_skill_names={"workflow-sop": "yscb-workflow-sop"},
+            live_skills=frozenset({"plan"}),
+            eff_skill_names={"plan": "yscb-plan"},
             locale_def_keys=frozenset({"agent_tool.view_file"}),
             locale_dialect_keys={},
         )
@@ -214,10 +214,10 @@ class TestAwFoundationPrimitives(LogicalTestFixture):
             aw_sdk.MacroEvalRequest(
                 macro_name="skill",
                 stage="stage2",
-                items=(aw_sdk.MacroCallItem("c_sk", src_u, src_u, 1, "prose", (), args=("workflow-sop",)),),
+                items=(aw_sdk.MacroCallItem("c_sk", src_u, src_u, 1, "prose", (), args=("plan",)),),
             ),
         )
-        self.assertEqual(sk_res.values["c_sk"], "/yscb-workflow-sop")
+        self.assertEqual(sk_res.values["c_sk"], "/yscb-plan")
 
     def test_macro_task_four_details_cli_prefix_and_static_guards(self) -> None:
         aw_idx = {
@@ -607,3 +607,79 @@ class TestAwVerifyMarkdownService(WorkspaceTestFixture):
                 any("Dead skill sub-path" in e and "references/missing.md" in e for e in c_out.errors),
                 f"Expected dead skill sub-path error, got {c_out.errors}",
             )
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_workflows_catalog_macro_and_skill_kind_trigger_validation(self) -> None:
+        cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"
+        sk_dir = cfg_aw / "skills" / "catalog-demo"
+        sk_dir.mkdir(parents=True, exist_ok=True)
+        (sk_dir / "SKILL.md").write_text(
+            "---\nname: catalog-demo\ndescription: Renders workflows catalog macro.\n---\n"
+            "# Catalog\n\n@{aw.workflows_catalog}()\n",
+            encoding="utf-8",
+        )
+        (cfg_aw / "contribute.json").write_text(
+            json.dumps(
+                {
+                    "skills": {
+                        "catalog-demo": {
+                            "source": "config://agents-workflow/skills/catalog-demo",
+                            "kind": "manual",
+                            "trigger": "passive",
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        from agents_workflow.packaging_cli import ReleaseCliInput
+        from agents_workflow.releaser import ReleaseReport
+        from agents_workflow.dev_validator import DevCheckValidatorInput, DevCheckValidatorOutput
+
+        rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
+        val_ref = TaskRef(
+            TaskId("agents-workflow.validate_module_contributes"),
+            DevCheckValidatorInput,
+            DevCheckValidatorOutput,
+        )
+        with self.client() as cli:
+            r_out = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
+            self.assertTrue(r_out.ok, f"Release errors: {r_out.errors}")
+            rendered = (self.sandbox.project_dir / ".agents" / "skills" / "catalog-demo" / "SKILL.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("### 標準工作流 (Workflows)", rendered)
+            self.assertIn("### 獨立步階 (Standalone Steps)", rendered)
+            self.assertIn("`aw.research`", rendered)
+            self.assertIn("`aw.research-frame` → `aw.research-evidence`", rendered)
+            self.assertIn("`aw.discuss`", rendered)
+            self.assertIn("`aw.sub-plan`", rendered)
+            self.assertIn("`aw.close`", rendered)
+            self.assertNotIn("`aw.research-frame` |", rendered)
+
+            # Invalid skill kind/trigger and non-kebab-case step ID rejected by dev_validator
+            bad_mod = self.create_mock_source_module("bad_meta_mod")
+            (bad_mod / "contributes").mkdir(parents=True, exist_ok=True)
+            (bad_mod / "contributes" / "agents-workflow.json").write_text(
+                json.dumps(
+                    {
+                        "skills": {"bad-k": {"kind": "bogus", "trigger": "manual_only"}},
+                        "steps": {"Bad_Mod.Upper_Step": {"title": "Bad"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            v_out = assert_outcome_ok(
+                self,
+                cli.call(
+                    val_ref,
+                    DevCheckValidatorInput(
+                        module_id="bad_meta_mod",
+                        source_root_uri="module.source://bad_meta_mod",
+                        contributes_targets=("agents-workflow",),
+                    ),
+                ),
+            )
+            self.assertTrue(any(f.rule_id == "AW_SKILL_INVALID" and "kind" in f.message for f in v_out.findings))
+            self.assertTrue(any(f.rule_id == "AW_SKILL_INVALID" and "trigger" in f.message for f in v_out.findings))
+            self.assertTrue(any(f.rule_id == "AW_STEP_ID_INVALID" for f in v_out.findings))

@@ -290,6 +290,7 @@ def run_aw_list(ctx: TaskContext, req: AwListInput) -> AwListOutput:
         bundle = compile_workspace_bundle(ctx)
         rows = [
             f"{sid} -> {bundle.eff_skill_names.get(sid, sid)}"
+            + f" [kind={state.skills[sid].kind}, trigger={state.skills[sid].trigger}]"
             + ("" if sid in bundle.live_skills else " [pruned]")
             + (f" — {bundle.skill_descriptions[sid]}" if sid in bundle.skill_descriptions else "")
             for sid in sorted(state.skills.keys())
@@ -301,6 +302,8 @@ def run_aw_list(ctx: TaskContext, req: AwListInput) -> AwListOutput:
                 "skills": {
                     sid: {
                         "effective_name": bundle.eff_skill_names.get(sid, sid),
+                        "kind": state.skills[sid].kind,
+                        "trigger": state.skills[sid].trigger,
                         "live": sid in bundle.live_skills,
                         "description": bundle.skill_descriptions.get(sid, ""),
                     }

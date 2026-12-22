@@ -12,7 +12,7 @@ description: 針對既有 Skill 執行五維度靜態診斷、漸進式揭露無
 ## 適用情境與排除邊界 (`B-Strict`)
 
 - **觸發邊界**：**100% 純顯式觸發（B-Strict）**，嚴禁於一般對話主動觸發。
-- **排除情境**：從零建立新 Skill 或插槽注入請改用 @{skill}("skill-creator")；日常業務開發請走 @{skill}("new-plan")。
+- **排除情境**：從零建立新 Skill 或插槽注入請改用 @{skill}("skill-creator")；日常業務規劃與推進請走 @{skill}("plan")。
 
 ---
 

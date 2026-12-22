@@ -23,12 +23,10 @@ from yscb.agents_workflow.sdk import (
     AW_PLAN_ARCHIVED_EVENT,
     AW_PLAN_COMPLETED_EVENT,
     AW_STEP_PASSED_EVENT,
-    ActionNodeSpec,
     AwConfig,
     AwPlanArchivedPayload,
     AwPlanCompletedPayload,
     AwStepPassedPayload,
-    CompositeNodeSpec,
     GateVerdict,
     LedgerStepSnapshot,
     PlanGateIssue,
@@ -38,10 +36,13 @@ from yscb.agents_workflow.sdk import (
     PlanPrepareResult,
     PlanResumeRequest,
     PlanResumeResult,
+    StepSpec,
     WireSpec,
+    WorkflowSpec,
 )
 
 from .builtins_plan_hooks import (
+    run_check_close,
     run_check_discuss,
     run_check_handoff,
     run_check_outputs,
@@ -51,11 +52,14 @@ from .builtins_plan_hooks import (
     run_check_research_evidence,
     run_check_research_frame,
     run_check_revision,
+    run_check_sub_plan,
     run_check_todo,
+    run_prepare_close,
     run_prepare_discuss,
     run_prepare_handoff,
     run_prepare_research,
     run_prepare_revision,
+    run_prepare_sub_plan,
     run_prepare_todo,
     run_resume_handoff,
     run_scaffold_outputs,
@@ -65,19 +69,22 @@ from .ast_adapter import begin_region_cache_scope
 from .compiler import _load_packaging_state
 from .markdown_verifier import _display_uri_rel_to_project
 from .plan_ledger import (
+    PLAN_LEDGER_FILENAME,
     AuditLogEntry,
-    ParsedChangelog,
+    ParsedPlanLedger,
+    PlanState,
+    classify_plan_state,
     list_active_plan_dirs,
     normalize_single_frontier,
-    parse_changelog_ledger,
+    parse_plan_ledger,
     read_active_plan_rel,
-    render_changelog_ledger,
+    render_plan_ledger,
     resolve_plan_selector,
     utc_now_label,
     utc_now_slug_prefix,
     write_active_plan_rel,
 )
-from .workflow_dag import FlattenedStepRef, flatten_workflow_node
+from .workflow_dag import FlattenedStepRef, flatten_workflow_node, format_step_instance_id, split_step_ref
 
 _VERDICT_SEVERITY: Final[dict[GateVerdict, int]] = {
     "PASS": 0,
@@ -97,10 +104,10 @@ class PlanNewInput:
     """CLI input for `yscb aw plan new`."""
 
     slug: Annotated[str, Arg(name="slug", summary="Plan slug name")]
-    steps: Annotated[tuple[str, ...], Option(short="s", summary="Initial action/composite step refs")] = ()
+    steps: Annotated[tuple[str, ...], Option(short="s", summary="Initial step/workflow refs")] = ()
     parent: Annotated[Optional[str], Option(summary="Parent top-level plan selector for sub_XX")] = None
     no_active: Annotated[bool, Option(summary="Do not set the newly created plan as local active focus")] = False
-    model: Annotated[Optional[str], Option(summary="Model name recorded in changelog audit log")] = None
+    model: Annotated[Optional[str], Option(summary="Model name recorded in plan.md changelog")] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,7 +116,7 @@ class PlanSelectorInput:
 
     selector: Annotated[Optional[str], Arg(name="plan", summary="Optional plan selector (defaults to local active_plan)")] = None
     plan: Annotated[Optional[str], Option(short="p", summary="Plan selector override (alias for positional plan)")] = None
-    model: Annotated[Optional[str], Option(summary="Model name recorded in changelog audit log")] = None
+    model: Annotated[Optional[str], Option(summary="Model name recorded in plan.md changelog")] = None
 
     def effective_selector(self) -> Optional[str]:
         """Resolve positional selector and -p/--plan override consistently."""
@@ -246,6 +253,7 @@ class PlanCheckOutput(HumanRenderable, ExitCodeProvider):
     frontier_guides: tuple[str, ...] = ()
     frontier_skills: tuple[str, ...] = ()
     status_label: Optional[str] = None
+    plan_state: PlanState = "ACTIVE"
 
     def exit_code(self) -> int:
         if self.verdict == "FAIL":
@@ -346,18 +354,18 @@ def _resolve_model_label(ctx: TaskContext, explicit: Optional[str]) -> str:
     return "Unknown"
 
 
-def _on_resume_action_ids(actions: Mapping[str, ActionNodeSpec]) -> frozenset[str]:
-    return frozenset(aid for aid, sp in actions.items() if sp.on_resume is not None)
+def _on_resume_step_ids(steps: Mapping[str, StepSpec]) -> frozenset[str]:
+    return frozenset(sid for sid, sp in steps.items() if sp.on_resume is not None)
 
 
 def _load_workflow_registries(
     ctx: TaskContext,
-) -> tuple[dict[str, ActionNodeSpec], dict[str, CompositeNodeSpec], tuple[WireSpec, ...]]:
+) -> tuple[dict[str, StepSpec], dict[str, WorkflowSpec], tuple[WireSpec, ...]]:
     agg = ctx.load_contributes()
-    actions = dict(agg.decode_point("actions", dict[str, ActionNodeSpec])) if agg.has_point("actions") else {}
-    composites = dict(agg.decode_point("composites", dict[str, CompositeNodeSpec])) if agg.has_point("composites") else {}
+    steps = dict(agg.decode_point("steps", dict[str, StepSpec])) if agg.has_point("steps") else {}
+    workflows = dict(agg.decode_point("workflows", dict[str, WorkflowSpec])) if agg.has_point("workflows") else {}
     wires = tuple(agg.decode_point("wires", tuple[WireSpec, ...])) if agg.has_point("wires") else ()
-    return (actions, composites, wires)
+    return (steps, workflows, wires)
 
 
 def _invoke_prepare(ctx: TaskContext, task_id: TaskId, req: PlanPrepareRequest) -> PlanPrepareResult:
@@ -372,6 +380,10 @@ def _invoke_prepare(ctx: TaskContext, task_id: TaskId, req: PlanPrepareRequest) 
         return run_prepare_handoff(ctx, req)
     if tid == "agents-workflow.prepare_todo":
         return run_prepare_todo(ctx, req)
+    if tid == "agents-workflow.prepare_sub_plan":
+        return run_prepare_sub_plan(ctx, req)
+    if tid == "agents-workflow.prepare_close":
+        return run_prepare_close(ctx, req)
     if tid == "agents-workflow.prepare_research":
         return run_prepare_research(ctx, req)
     ref = TaskRef(task_id=task_id, input_type=PlanPrepareRequest, output_type=PlanPrepareResult)
@@ -394,6 +406,10 @@ def _invoke_gate(ctx: TaskContext, task_id: TaskId, req: PlanGateRequest) -> Pla
         return run_check_handoff(ctx, req)
     if tid == "agents-workflow.check_todo":
         return run_check_todo(ctx, req)
+    if tid == "agents-workflow.check_sub_plan":
+        return run_check_sub_plan(ctx, req)
+    if tid == "agents-workflow.check_close":
+        return run_check_close(ctx, req)
     if tid == "agents-workflow.check_research_frame":
         return run_check_research_frame(ctx, req)
     if tid == "agents-workflow.check_research_evidence":
@@ -410,7 +426,7 @@ def _invoke_gate(ctx: TaskContext, task_id: TaskId, req: PlanGateRequest) -> Pla
         msg = out.error.message if out.error is not None else f"Gate hook '{tid}' failed."
         return PlanGateResult(
             status="FAIL",
-            issues=(PlanGateIssue("changelog.md", "GATE_ERROR", msg, f"Inspect gate task '{tid}'."),),
+            issues=(PlanGateIssue(PLAN_LEDGER_FILENAME, "GATE_ERROR", msg, f"Inspect gate task '{tid}'."),),
         )
     return out.value
 
@@ -431,7 +447,7 @@ def _evaluate_step_gates(
     ctx: TaskContext,
     plan_dir: SemanticUri,
     step: LedgerStepSnapshot,
-    spec: ActionNodeSpec,
+    spec: StepSpec,
     ledger_steps: tuple[LedgerStepSnapshot, ...],
 ) -> tuple[GateVerdict, Optional[str], tuple[str, ...], tuple[PlanGateIssue, ...], Optional[str]]:
     if not spec.gates:
@@ -439,10 +455,11 @@ def _evaluate_step_gates(
     req = PlanGateRequest(
         plan_dir=plan_dir,
         instance_id=step.instance_id,
-        action_id=step.action_id,
+        step_id=step.step_id,
         param=step.param,
         outputs=spec.outputs,
         ledger_steps=ledger_steps,
+        instance_key=step.instance_key,
     )
     worst: GateVerdict = "PASS"
     summary: Optional[str] = step.summary or None
@@ -479,44 +496,70 @@ def _prepare_steps_for_plan(
     plan_dir: SemanticUri,
     node_refs: Sequence[str],
     existing_steps: Sequence[LedgerStepSnapshot],
-    actions: Mapping[str, ActionNodeSpec],
-    composites: Mapping[str, CompositeNodeSpec],
+    steps: Mapping[str, StepSpec],
+    workflows: Mapping[str, WorkflowSpec],
     wires: Sequence[WireSpec] = (),
+    *,
+    parent_plan: Optional[str] = None,
 ) -> list[LedgerStepSnapshot]:
     flattened: list[FlattenedStepRef] = []
     for raw_ref in node_refs:
-        flattened.extend(flatten_workflow_node(raw_ref, actions, composites, wires))
+        base_id, top_param = split_step_ref(raw_ref)
+        if base_id in workflows:
+            wf_spec = workflows[base_id]
+            if wf_spec.param == "required" and not (top_param and top_param.strip()):
+                hint = wf_spec.param_hint or "param"
+                raise YscbError(
+                    ErrorCode.BUSINESS_FAILURE,
+                    f"Workflow '{base_id}' requires '@<{hint}>' parameter.",
+                    remediation=f"Pass '{base_id}@<{hint}>'.",
+                )
+        elif base_id in steps:
+            st_spec = steps[base_id]
+            if st_spec.param == "required" and not (top_param and top_param.strip()):
+                hint = st_spec.param_hint or "param"
+                raise YscbError(
+                    ErrorCode.BUSINESS_FAILURE,
+                    f"Step '{base_id}' requires '@<{hint}>' parameter.",
+                    remediation=f"Pass '{base_id}@<{hint}>'.",
+                )
+        flattened.extend(flatten_workflow_node(raw_ref, steps, workflows, wires))
 
     seen_ids = {s.instance_id for s in existing_steps}
     running_ledger = list(existing_steps)
     created: list[LedgerStepSnapshot] = []
     for fstep in flattened:
         resolved_param = fstep.raw_param
+        instance_key: Optional[str] = None
         summary = fstep.spec.title
         files: tuple[str, ...] = ()
         if fstep.spec.prepare is not None:
             p_req = PlanPrepareRequest(
                 plan_dir=plan_dir,
-                action_id=fstep.action_id,
+                step_id=fstep.step_id,
                 raw_param=fstep.raw_param,
                 outputs=fstep.spec.outputs,
                 ledger_steps=tuple(running_ledger),
+                parent_plan=parent_plan,
             )
             p_res = _invoke_prepare(ctx, fstep.spec.prepare, p_req)
             if p_res.issues:
                 msgs = "; ".join(i.message for i in p_res.issues)
-                raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Prepare failed for '{fstep.action_id}': {msgs}")
+                raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Prepare failed for '{fstep.step_id}': {msgs}")
             if fstep.param_locked and p_res.resolved_param is not None and p_res.resolved_param != fstep.raw_param:
                 raise YscbError(
                     ErrorCode.BUSINESS_FAILURE,
-                    f"Broadcast-locked param '{fstep.raw_param}' for '{fstep.action_id}' cannot be mutated by prepare to '{p_res.resolved_param}'.",
+                    f"Broadcast-locked param '{fstep.raw_param}' for '{fstep.step_id}' cannot be mutated by prepare to '{p_res.resolved_param}'.",
                 )
             if p_res.resolved_param is not None:
                 resolved_param = p_res.resolved_param
+            elif p_res.instance_key is not None and not fstep.param_locked:
+                resolved_param = None
+            instance_key = p_res.instance_key
             if p_res.summary:
                 summary = p_res.summary
             files = p_res.files
-        inst_id = f"{fstep.action_id}@{resolved_param}" if resolved_param else fstep.action_id
+        inst_id = format_step_instance_id(fstep.step_id, resolved_param, instance_key)
         if inst_id in seen_ids:
             raise YscbError(
                 ErrorCode.BUSINESS_FAILURE,
@@ -526,8 +569,9 @@ def _prepare_steps_for_plan(
         seen_ids.add(inst_id)
         snap = LedgerStepSnapshot(
             instance_id=inst_id,
-            action_id=fstep.action_id,
+            step_id=fstep.step_id,
             param=resolved_param,
+            instance_key=instance_key,
             state="pending",
             summary=summary,
             files=files,
@@ -544,9 +588,9 @@ def _active_frontier_index(steps: Sequence[LedgerStepSnapshot]) -> Optional[int]
     return None
 
 
-def _prepend_audit(ledger: ParsedChangelog, action: str, model: str, summary: str) -> ParsedChangelog:
+def _prepend_audit(ledger: ParsedPlanLedger, action: str, model: str, summary: str) -> ParsedPlanLedger:
     entry = AuditLogEntry(timestamp=utc_now_label(), action=action, model=model, summary=summary)
-    return ParsedChangelog(
+    return ParsedPlanLedger(
         plan_name=ledger.plan_name,
         created_at=ledger.created_at,
         parent_plan=ledger.parent_plan,
@@ -555,42 +599,87 @@ def _prepend_audit(ledger: ParsedChangelog, action: str, model: str, summary: st
     )
 
 
-def _read_plan_ledger(ctx: TaskContext, plan_dir: SemanticUri, fallback_name: str) -> ParsedChangelog:
-    cl_u = plan_dir.join("changelog.md")
+def _read_plan_ledger(ctx: TaskContext, plan_dir: SemanticUri, fallback_name: str) -> ParsedPlanLedger:
+    cl_u = plan_dir.join(PLAN_LEDGER_FILENAME)
     if not ctx.vfs.exists(cl_u):
         raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Missing plan ledger '{cl_u}'.")
-    return parse_changelog_ledger(ctx.vfs.read_text(cl_u), fallback_name=fallback_name)
+    return parse_plan_ledger(ctx.vfs.read_text(cl_u), fallback_name=fallback_name)
 
 
-def _write_plan_ledger(ctx: TaskContext, plan_dir: SemanticUri, ledger: ParsedChangelog) -> None:
-    ctx.vfs.write_text(plan_dir.join("changelog.md"), render_changelog_ledger(ledger))
+def _write_plan_ledger(ctx: TaskContext, plan_dir: SemanticUri, ledger: ParsedPlanLedger) -> None:
+    ctx.vfs.write_text(plan_dir.join(PLAN_LEDGER_FILENAME), render_plan_ledger(ledger))
+
+
+def _ensure_frontier_scaffolded(
+    ctx: TaskContext,
+    plan_u: SemanticUri,
+    plan_rel: str,
+    steps: Sequence[LedgerStepSnapshot],
+    model_lbl: str,
+) -> tuple[LedgerStepSnapshot, ...]:
+    """JIT-scaffold child sub_{key}_{slug}/plan.md when active frontier lands on aw.sub-plan."""
+    f_idx = _active_frontier_index(steps)
+    if f_idx is None:
+        return tuple(steps)
+    st = steps[f_idx]
+    if st.step_id != "aw.sub-plan" or not st.param or not st.instance_key:
+        return tuple(steps)
+    sub_dir_name = f"sub_{st.instance_key}_{st.param}"
+    sub_rel_plan = f"{sub_dir_name}/{PLAN_LEDGER_FILENAME}"
+    sub_dir_u = plan_u.join(sub_dir_name)
+    sub_plan_u = sub_dir_u.join(PLAN_LEDGER_FILENAME)
+    if not ctx.vfs.exists(sub_plan_u):
+        ctx.vfs.mkdir(sub_dir_u, parents=True)
+        child_rel = f"{plan_rel}/{sub_dir_name}"
+        child_ledger = ParsedPlanLedger(
+            plan_name=child_rel,
+            created_at=utc_now_label(),
+            parent_plan=plan_rel,
+            steps=(),
+            audit_log=(AuditLogEntry(utc_now_label(), "PLAN_NEW", model_lbl, "由父計畫前沿 JIT 初始化子計畫帳本"),),
+        )
+        _write_plan_ledger(ctx, sub_dir_u, child_ledger)
+    if sub_rel_plan in st.files:
+        return tuple(steps)
+    updated = list(steps)
+    updated[f_idx] = LedgerStepSnapshot(
+        st.instance_id, st.step_id, st.param, st.instance_key, st.state, st.summary, (sub_rel_plan,)
+    )
+    return tuple(updated)
 
 
 def _format_plan_status_bracket(
     steps: Sequence[LedgerStepSnapshot],
-    actions: Mapping[str, ActionNodeSpec],
-    on_resume_acts: frozenset[str],
+    step_specs: Mapping[str, StepSpec],
+    on_resume_steps: frozenset[str],
     *,
     is_top_level: bool,
 ) -> str:
-    norm = normalize_single_frontier(steps, on_resume_actions=on_resume_acts)
+    norm = normalize_single_frontier(steps, on_resume_steps=on_resume_steps)
     total = len(norm)
     done = sum(1 for s in norm if s.state in ("passed", "skipped"))
     f_idx = _active_frontier_index(norm)
-    if f_idx is None:
-        hint = " [HINT: ready to archive]" if is_top_level else ""
-        return f"[COMPLETED | {done}/{total}]{hint}"
+    paused = False
+    if f_idx is not None:
+        f_spec = step_specs.get(norm[f_idx].step_id)
+        paused = f_spec is not None and f_spec.on_resume is not None
+    p_state = classify_plan_state(norm, paused=paused)
+    if p_state == "CLOSED":
+        suffix = " - ready to archive" if is_top_level else ""
+        return f"[CLOSED: {done}/{total}{suffix}]"
+    if p_state == "IDLE" or f_idx is None:
+        return f"[IDLE: {done}/{total} - ready for plan add or aw.close]"
     f_step = norm[f_idx]
-    f_spec = actions.get(f_step.action_id)
-    paused_tag = " (Paused)" if (f_spec is not None and f_spec.on_resume is not None) else ""
-    return f"[{f_step.instance_id} | {done}/{total}]{paused_tag}"
+    if p_state == "PAUSED":
+        return f"[PAUSED: {f_step.instance_id} | {done}/{total}]"
+    return f"[ACTIVE: {f_step.instance_id} | {done}/{total}]"
 
 
 def run_plan_status(ctx: TaskContext) -> PlanStatusOutput:
     """List all active top-level plans and sub_XX child plans with progress, paused state, and archive hints."""
     aw_cfg = ctx.load_config(AwConfig)
-    actions, _composites, _wires = _load_workflow_registries(ctx)
-    on_resume_acts = _on_resume_action_ids(actions)
+    step_specs, _workflows, _wires = _load_workflow_registries(ctx)
+    on_resume_steps = _on_resume_step_ids(step_specs)
     active_rel = read_active_plan_rel(ctx)
     rows: list[str] = []
     known_rels: set[str] = set()
@@ -598,13 +687,13 @@ def run_plan_status(ctx: TaskContext) -> PlanStatusOutput:
         known_rels.add(top_rel)
         mark = "*" if active_rel == top_rel else " "
         ld = _read_plan_ledger(ctx, top_u, top_rel)
-        bracket = _format_plan_status_bracket(ld.steps, actions, on_resume_acts, is_top_level=True)
+        bracket = _format_plan_status_bracket(ld.steps, step_specs, on_resume_steps, is_top_level=True)
         rows.append(f"{mark} {top_rel} {bracket}")
         for sub_rel, sub_u in subs:
             known_rels.add(sub_rel)
             s_mark = "*" if active_rel == sub_rel else " "
             s_ld = _read_plan_ledger(ctx, sub_u, sub_rel)
-            s_bracket = _format_plan_status_bracket(s_ld.steps, actions, on_resume_acts, is_top_level=False)
+            s_bracket = _format_plan_status_bracket(s_ld.steps, step_specs, on_resume_steps, is_top_level=False)
             rows.append(f"  {s_mark} {sub_rel} {s_bracket}")
     warning: Optional[str] = None
     if active_rel is not None and active_rel not in known_rels:
@@ -640,26 +729,91 @@ def run_plan_set_active(ctx: TaskContext, req: PlanSetActiveInput) -> PlanMutati
     )
 
 
+def _sync_parent_for_new_sub_plan(
+    ctx: TaskContext,
+    p_uri: SemanticUri,
+    p_rel: str,
+    clean_slug: str,
+    on_resume_steps: frozenset[str],
+    model_lbl: str,
+) -> tuple[str, ParsedPlanLedger]:
+    """Allocate/reuse sub_NN_<slug> and return (dir_name, updated_parent_ledger) for bidirectional sync."""
+    p_ld = _read_plan_ledger(ctx, p_uri, p_rel)
+    p_steps = list(p_ld.steps)
+    match_idx = next(
+        (i for i, st in enumerate(p_steps) if st.step_id == "aw.sub-plan" and st.param == clean_slug and st.instance_key),
+        None,
+    )
+    if match_idx is not None:
+        st = p_steps[match_idx]
+        if not st.instance_key:
+            raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Sub-plan step '{st.instance_id}' is missing instance key.")
+        dir_name = f"sub_{st.instance_key}_{clean_slug}"
+        if ctx.vfs.exists(p_uri.join(dir_name).join(PLAN_LEDGER_FILENAME)):
+            raise YscbError(
+                ErrorCode.BUSINESS_FAILURE,
+                f"Sub-plan '{dir_name}' already exists under '{p_rel}'.",
+            )
+        sub_rel_plan = f"{dir_name}/{PLAN_LEDGER_FILENAME}"
+        p_steps[match_idx] = LedgerStepSnapshot(
+            st.instance_id, st.step_id, st.param, st.instance_key, st.state, st.summary, (sub_rel_plan,)
+        )
+        p_norm = normalize_single_frontier(p_steps, on_resume_steps=on_resume_steps)
+        p_updated = _prepend_audit(
+            ParsedPlanLedger(p_ld.plan_name, p_ld.created_at, p_ld.parent_plan, p_norm, p_ld.audit_log),
+            "SUB_PLAN_LINK",
+            model_lbl,
+            f"綁定子計畫 `{st.instance_id}` -> `{sub_rel_plan}`",
+        )
+        return (dir_name, p_updated)
+
+    max_sub = 0
+    for ent in ctx.vfs.iter_entries(p_uri, recursive=False):
+        m = _SUB_DIR_RE.match(ent.name)
+        if m is not None:
+            max_sub = max(max_sub, int(m.group(1)))
+    for st in p_steps:
+        if st.step_id == "aw.sub-plan" and st.instance_key and st.instance_key.isdigit():
+            max_sub = max(max_sub, int(st.instance_key))
+    nn = f"{max_sub + 1:02d}"
+    dir_name = f"sub_{nn}_{clean_slug}"
+    sub_rel_plan = f"{dir_name}/{PLAN_LEDGER_FILENAME}"
+    inst_id = format_step_instance_id("aw.sub-plan", clean_slug, nn)
+    p_steps.append(
+        LedgerStepSnapshot(inst_id, "aw.sub-plan", clean_slug, nn, "pending", f"子計畫 {clean_slug}", (sub_rel_plan,))
+    )
+    p_norm = normalize_single_frontier(p_steps, on_resume_steps=on_resume_steps)
+    p_updated = _prepend_audit(
+        ParsedPlanLedger(p_ld.plan_name, p_ld.created_at, p_ld.parent_plan, p_norm, p_ld.audit_log),
+        "SUB_PLAN_LINK",
+        model_lbl,
+        f"登記並連結子計畫 `{inst_id}` -> `{sub_rel_plan}`",
+    )
+    return (dir_name, p_updated)
+
+
 def run_plan_new(ctx: TaskContext, req: PlanNewInput) -> PlanMutationOutput:
-    """Create a new top-level plan or sub_XX child plan (max 2 levels) and initialize changelog.md."""
+    """Create a new top-level plan or sub_XX child plan (max 2 levels) and initialize plan.md."""
     aw_cfg = ctx.load_config(AwConfig)
-    actions, composites, wires = _load_workflow_registries(ctx)
+    step_specs, workflows, wires = _load_workflow_registries(ctx)
+    on_resume_steps = _on_resume_step_ids(step_specs)
     clean_slug = _SLUG_CLEAN_RE.sub("_", req.slug.strip()).strip("_")
     if not clean_slug:
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid plan slug {req.slug!r}.")
 
+    model_lbl = _resolve_model_label(ctx, req.model)
     parent_rel: Optional[str] = None
+    parent_uri: Optional[SemanticUri] = None
+    pending_parent_ledger: Optional[ParsedPlanLedger] = None
     if req.parent and req.parent.strip():
         p_rel, p_uri = resolve_plan_selector(ctx, aw_cfg, req.parent.strip(), top_level_only=True)
         if "/" in p_rel:
             raise YscbError(ErrorCode.BUSINESS_FAILURE, "Maximum plan nesting depth is 2 (top-level -> sub_XX).")
         parent_rel = p_rel
-        max_sub = 0
-        for ent in ctx.vfs.iter_entries(p_uri, recursive=False):
-            m = _SUB_DIR_RE.match(ent.name)
-            if m is not None:
-                max_sub = max(max_sub, int(m.group(1)))
-        dir_name = f"sub_{max_sub + 1:02d}_{clean_slug}"
+        parent_uri = p_uri
+        dir_name, pending_parent_ledger = _sync_parent_for_new_sub_plan(
+            ctx, p_uri, p_rel, clean_slug, on_resume_steps, model_lbl
+        )
         plan_rel = f"{p_rel}/{dir_name}"
         plan_uri = p_uri.join(dir_name)
     else:
@@ -675,10 +829,12 @@ def run_plan_new(ctx: TaskContext, req: PlanNewInput) -> PlanMutationOutput:
 
     ctx.vfs.mkdir(plan_uri, parents=True)
     init_refs = req.steps if req.steps else ("aw.discuss",)
-    prepared = _prepare_steps_for_plan(ctx, plan_uri, init_refs, (), actions, composites, wires)
-    norm_steps = normalize_single_frontier(prepared)
-    model_lbl = _resolve_model_label(ctx, req.model)
-    ledger = ParsedChangelog(
+    prepared = _prepare_steps_for_plan(
+        ctx, plan_uri, init_refs, (), step_specs, workflows, wires, parent_plan=parent_rel
+    )
+    norm_steps = normalize_single_frontier(prepared, on_resume_steps=on_resume_steps)
+    norm_steps = _ensure_frontier_scaffolded(ctx, plan_uri, plan_rel, norm_steps, model_lbl)
+    ledger = ParsedPlanLedger(
         plan_name=plan_rel,
         created_at=utc_now_label(),
         parent_plan=parent_rel,
@@ -686,6 +842,8 @@ def run_plan_new(ctx: TaskContext, req: PlanNewInput) -> PlanMutationOutput:
         audit_log=(AuditLogEntry(utc_now_label(), "PLAN_NEW", model_lbl, f"建立計畫並排入 {len(norm_steps)} 步"),),
     )
     _write_plan_ledger(ctx, plan_uri, ledger)
+    if parent_uri is not None and pending_parent_ledger is not None:
+        _write_plan_ledger(ctx, parent_uri, pending_parent_ledger)
     if not req.no_active:
         write_active_plan_rel(ctx, plan_rel)
     f_idx = _active_frontier_index(norm_steps)
@@ -700,16 +858,20 @@ def run_plan_new(ctx: TaskContext, req: PlanNewInput) -> PlanMutationOutput:
 def run_plan_add(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutationOutput:
     """Append flattened workflow step(s) to the tail of the plan ledger."""
     if not req.nodes:
-        raise YscbError(ErrorCode.CONFIG_INVALID, "At least one workflow node reference is required.")
+        raise YscbError(ErrorCode.CONFIG_INVALID, "At least one workflow step or workflow reference is required.")
     aw_cfg = ctx.load_config(AwConfig)
-    actions, composites, wires = _load_workflow_registries(ctx)
+    step_specs, workflows, wires = _load_workflow_registries(ctx)
+    on_resume_steps = _on_resume_step_ids(step_specs)
     rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
     ld = _read_plan_ledger(ctx, plan_u, rel)
-    prepared = _prepare_steps_for_plan(ctx, plan_u, req.nodes, ld.steps, actions, composites, wires)
-    norm_steps = normalize_single_frontier((*ld.steps, *prepared), on_resume_actions=_on_resume_action_ids(actions))
     model_lbl = _resolve_model_label(ctx, req.model)
+    prepared = _prepare_steps_for_plan(
+        ctx, plan_u, req.nodes, ld.steps, step_specs, workflows, wires, parent_plan=ld.parent_plan
+    )
+    norm_steps = normalize_single_frontier((*ld.steps, *prepared), on_resume_steps=on_resume_steps)
+    norm_steps = _ensure_frontier_scaffolded(ctx, plan_u, rel, norm_steps, model_lbl)
     updated = _prepend_audit(
-        ParsedChangelog(ld.plan_name, ld.created_at, ld.parent_plan, norm_steps, ld.audit_log),
+        ParsedPlanLedger(ld.plan_name, ld.created_at, ld.parent_plan, norm_steps, ld.audit_log),
         "PLAN_ADD",
         model_lbl,
         f"追加步階：{', '.join(s.instance_id for s in prepared)}",
@@ -727,23 +889,26 @@ def run_plan_add(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutationOut
 def run_plan_insert(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutationOutput:
     """Insert flattened workflow step(s) immediately ahead of the current active frontier."""
     if not req.nodes:
-        raise YscbError(ErrorCode.CONFIG_INVALID, "At least one workflow node reference is required.")
+        raise YscbError(ErrorCode.CONFIG_INVALID, "At least one workflow step or workflow reference is required.")
     aw_cfg = ctx.load_config(AwConfig)
-    actions, composites, wires = _load_workflow_registries(ctx)
+    step_specs, workflows, wires = _load_workflow_registries(ctx)
     rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
     ld = _read_plan_ledger(ctx, plan_u, rel)
-    on_resume_acts = _on_resume_action_ids(actions)
-    base_steps = normalize_single_frontier(ld.steps, on_resume_actions=on_resume_acts)
-    prepared = _prepare_steps_for_plan(ctx, plan_u, req.nodes, base_steps, actions, composites, wires)
+    on_resume_steps = _on_resume_step_ids(step_specs)
+    model_lbl = _resolve_model_label(ctx, req.model)
+    base_steps = normalize_single_frontier(ld.steps, on_resume_steps=on_resume_steps)
+    prepared = _prepare_steps_for_plan(
+        ctx, plan_u, req.nodes, base_steps, step_specs, workflows, wires, parent_plan=ld.parent_plan
+    )
     f_idx = _active_frontier_index(base_steps)
     if f_idx is None:
         merged = (*base_steps, *prepared)
     else:
         merged = (*base_steps[:f_idx], *prepared, *base_steps[f_idx:])
-    norm_steps = normalize_single_frontier(merged, on_resume_actions=on_resume_acts)
-    model_lbl = _resolve_model_label(ctx, req.model)
+    norm_steps = normalize_single_frontier(merged, on_resume_steps=on_resume_steps)
+    norm_steps = _ensure_frontier_scaffolded(ctx, plan_u, rel, norm_steps, model_lbl)
     updated = _prepend_audit(
-        ParsedChangelog(ld.plan_name, ld.created_at, ld.parent_plan, norm_steps, ld.audit_log),
+        ParsedPlanLedger(ld.plan_name, ld.created_at, ld.parent_plan, norm_steps, ld.audit_log),
         "PLAN_INSERT",
         model_lbl,
         f"前沿插隊：{', '.join(s.instance_id for s in prepared)}",
@@ -766,14 +931,15 @@ def run_plan_check(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
 
 def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
     aw_cfg = ctx.load_config(AwConfig)
-    actions, _composites, _wires = _load_workflow_registries(ctx)
-    on_resume_acts = _on_resume_action_ids(actions)
+    step_specs, _workflows, _wires = _load_workflow_registries(ctx)
+    on_resume_steps = _on_resume_step_ids(step_specs)
     rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.effective_selector())
     ld = _read_plan_ledger(ctx, plan_u, rel)
     model_lbl = _resolve_model_label(ctx, req.model)
 
-    cur_steps = list(normalize_single_frontier(ld.steps, on_resume_actions=on_resume_acts))
-    cur_ledger = ParsedChangelog(ld.plan_name, ld.created_at, ld.parent_plan, tuple(cur_steps), ld.audit_log)
+    norm_init = normalize_single_frontier(ld.steps, on_resume_steps=on_resume_steps)
+    cur_steps = list(_ensure_frontier_scaffolded(ctx, plan_u, rel, norm_init, model_lbl))
+    cur_ledger = ParsedPlanLedger(ld.plan_name, ld.created_at, ld.parent_plan, tuple(cur_steps), ld.audit_log)
     if tuple(cur_steps) != ld.steps:
         _write_plan_ledger(ctx, plan_u, cur_ledger)
 
@@ -784,15 +950,17 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
         st = cur_steps[idx]
         if st.state != "passed":
             continue
-        spec = actions.get(st.action_id)
+        spec = step_specs.get(st.step_id)
         if spec is None:
             continue
         verdict, _sum, _files, issues, _lbl = _evaluate_step_gates(ctx, plan_u, st, spec, tuple(cur_steps))
         if verdict != "PASS":
-            cur_steps[idx] = LedgerStepSnapshot(st.instance_id, st.action_id, st.param, "pending", st.summary, st.files)
-            reverted = normalize_single_frontier(cur_steps, on_resume_actions=on_resume_acts)
+            cur_steps[idx] = LedgerStepSnapshot(
+                st.instance_id, st.step_id, st.param, st.instance_key, "pending", st.summary, st.files
+            )
+            reverted = normalize_single_frontier(cur_steps, on_resume_steps=on_resume_steps)
             rev_ledger = _prepend_audit(
-                ParsedChangelog(cur_ledger.plan_name, cur_ledger.created_at, cur_ledger.parent_plan, reverted, cur_ledger.audit_log),
+                ParsedPlanLedger(cur_ledger.plan_name, cur_ledger.created_at, cur_ledger.parent_plan, reverted, cur_ledger.audit_log),
                 "ANTI_TAMPER",
                 model_lbl,
                 f"前置步階 `{st.instance_id}` 重驗未通過（{verdict}），前沿已退回",
@@ -807,30 +975,45 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
                 frontier_step=st.instance_id,
                 issues=issues,
                 message=f"Anti-tamper re-verification failed on previously passed step '{st.instance_id}'; frontier rolled back.",
+                plan_state="ACTIVE",
             )
 
     passed_now: list[str] = []
     while True:
         f_idx = _active_frontier_index(cur_steps)
         if f_idx is None:
-            if passed_now:
-                ctx.emit(
-                    AW_PLAN_COMPLETED_EVENT,
-                    AwPlanCompletedPayload(plan_dir=str(plan_u), total_steps=len(cur_steps)),
+            p_state = classify_plan_state(cur_steps)
+            if p_state == "CLOSED":
+                if passed_now:
+                    ctx.emit(
+                        AW_PLAN_COMPLETED_EVENT,
+                        AwPlanCompletedPayload(plan_dir=str(plan_u), total_steps=len(cur_steps)),
+                    )
+                return PlanCheckOutput(
+                    plan_rel=rel,
+                    verdict="PASS",
+                    paused=False,
+                    completed=True,
+                    passed_steps=tuple(passed_now),
+                    frontier_step=None,
+                    issues=(),
+                    message="Plan closed and ready to archive.",
+                    plan_state="CLOSED",
                 )
             return PlanCheckOutput(
                 plan_rel=rel,
                 verdict="PASS",
                 paused=False,
-                completed=True,
+                completed=False,
                 passed_steps=tuple(passed_now),
                 frontier_step=None,
                 issues=(),
-                message="All plan steps completed.",
+                message="All queued steps passed (IDLE). Run 'yscb aw plan add <step>' for next iteration or 'yscb aw plan add aw.close' to close.",
+                plan_state="IDLE",
             )
 
         st = cur_steps[f_idx]
-        spec = actions.get(st.action_id)
+        spec = step_specs.get(st.step_id)
         if spec is None:
             return PlanCheckOutput(
                 plan_rel=rel,
@@ -839,8 +1022,9 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
                 completed=False,
                 passed_steps=tuple(passed_now),
                 frontier_step=st.instance_id,
-                issues=(PlanGateIssue("changelog.md", "UNKNOWN_ACTION", f"Unknown action '{st.action_id}'.", "Install owning module or fix action ID."),),
-                message=f"Action '{st.action_id}' is not registered.",
+                issues=(PlanGateIssue(PLAN_LEDGER_FILENAME, "UNKNOWN_STEP", f"Unknown step '{st.step_id}'.", "Install owning module or fix step ID."),),
+                message=f"Step '{st.step_id}' is not registered.",
+                plan_state="ACTIVE",
             )
 
         verdict, new_sum, new_files, issues, step_label = _evaluate_step_gates(ctx, plan_u, st, spec, tuple(cur_steps))
@@ -848,8 +1032,10 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
             eff_sum = new_sum or st.summary
             eff_files = new_files if new_files else st.files
             if spec.on_resume is not None:
-                cur_steps[f_idx] = LedgerStepSnapshot(st.instance_id, st.action_id, st.param, "active", eff_sum, eff_files)
-                cur_ledger = ParsedChangelog(
+                cur_steps[f_idx] = LedgerStepSnapshot(
+                    st.instance_id, st.step_id, st.param, st.instance_key, "active", eff_sum, eff_files
+                )
+                cur_ledger = ParsedPlanLedger(
                     cur_ledger.plan_name, cur_ledger.created_at, cur_ledger.parent_plan, tuple(cur_steps), cur_ledger.audit_log
                 )
                 _write_plan_ledger(ctx, plan_u, cur_ledger)
@@ -862,12 +1048,16 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
                     frontier_step=st.instance_id,
                     issues=issues,
                     message=f"Step '{st.instance_id}' passed gate and is paused awaiting 'yscb aw plan resume'.",
+                    plan_state="PAUSED",
                 )
 
-            cur_steps[f_idx] = LedgerStepSnapshot(st.instance_id, st.action_id, st.param, "passed", eff_sum, eff_files)
-            cur_steps = list(normalize_single_frontier(cur_steps, on_resume_actions=on_resume_acts))
+            cur_steps[f_idx] = LedgerStepSnapshot(
+                st.instance_id, st.step_id, st.param, st.instance_key, "passed", eff_sum, eff_files
+            )
+            next_norm = normalize_single_frontier(cur_steps, on_resume_steps=on_resume_steps)
+            cur_steps = list(_ensure_frontier_scaffolded(ctx, plan_u, rel, next_norm, model_lbl))
             cur_ledger = _prepend_audit(
-                ParsedChangelog(
+                ParsedPlanLedger(
                     cur_ledger.plan_name, cur_ledger.created_at, cur_ledger.parent_plan, tuple(cur_steps), cur_ledger.audit_log
                 ),
                 f"PASS {st.instance_id}",
@@ -881,7 +1071,7 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
                 AwStepPassedPayload(
                     plan_dir=str(plan_u),
                     instance_id=st.instance_id,
-                    action_id=st.action_id,
+                    step_id=st.step_id,
                     files=eff_files,
                 ),
             )
@@ -910,6 +1100,7 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
             frontier_guides=guide_hints,
             frontier_skills=skill_hints,
             status_label=step_label,
+            plan_state="ACTIVE",
         )
 
 
@@ -925,11 +1116,11 @@ def run_plan_override(ctx: TaskContext, req: PlanOverrideInput) -> PlanMutationO
             remediation="Use --skip to mark a step [-] or --truncate to drop remaining steps.",
         )
     aw_cfg = ctx.load_config(AwConfig)
-    actions, _composites, _wires = _load_workflow_registries(ctx)
-    on_resume_acts = _on_resume_action_ids(actions)
+    step_specs, _workflows, _wires = _load_workflow_registries(ctx)
+    on_resume_steps = _on_resume_step_ids(step_specs)
     rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
     ld = _read_plan_ledger(ctx, plan_u, rel)
-    steps = list(normalize_single_frontier(ld.steps, on_resume_actions=on_resume_acts))
+    steps = list(normalize_single_frontier(ld.steps, on_resume_steps=on_resume_steps))
     model_lbl = _resolve_model_label(ctx, req.model)
 
     if req.skip:
@@ -946,10 +1137,13 @@ def run_plan_override(ctx: TaskContext, req: PlanOverrideInput) -> PlanMutationO
             if target_idx is None:
                 raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Plan '{rel}' has no active frontier step to skip.")
         st = steps[target_idx]
-        steps[target_idx] = LedgerStepSnapshot(st.instance_id, st.action_id, st.param, "skipped", st.summary, st.files)
-        norm = normalize_single_frontier(steps, on_resume_actions=on_resume_acts)
+        steps[target_idx] = LedgerStepSnapshot(
+            st.instance_id, st.step_id, st.param, st.instance_key, "skipped", st.summary, st.files
+        )
+        norm = normalize_single_frontier(steps, on_resume_steps=on_resume_steps)
+        norm = _ensure_frontier_scaffolded(ctx, plan_u, rel, norm, model_lbl)
         updated = _prepend_audit(
-            ParsedChangelog(ld.plan_name, ld.created_at, ld.parent_plan, norm, ld.audit_log),
+            ParsedPlanLedger(ld.plan_name, ld.created_at, ld.parent_plan, norm, ld.audit_log),
             f"OVERRIDE_SKIP {st.instance_id}",
             model_lbl,
             reason,
@@ -969,7 +1163,7 @@ def run_plan_override(ctx: TaskContext, req: PlanOverrideInput) -> PlanMutationO
     dropped = tuple(s.instance_id for s in steps[f_idx:])
     kept = tuple(steps[:f_idx])
     updated = _prepend_audit(
-        ParsedChangelog(ld.plan_name, ld.created_at, ld.parent_plan, kept, ld.audit_log),
+        ParsedPlanLedger(ld.plan_name, ld.created_at, ld.parent_plan, kept, ld.audit_log),
         "OVERRIDE_TRUNCATE",
         model_lbl,
         f"{reason} (截斷 {len(dropped)} 步)",
@@ -988,17 +1182,18 @@ def _build_recovery_capsule(
     aw_cfg: AwConfig,
     rel: str,
     plan_u: SemanticUri,
-    ld: ParsedChangelog,
+    ld: ParsedPlanLedger,
     steps: Sequence[LedgerStepSnapshot],
     f_idx: Optional[int],
-    actions: Mapping[str, ActionNodeSpec],
+    step_specs: Mapping[str, StepSpec],
 ) -> str:
     """Build a deterministic recovery capsule with frontier checklist, DR decisions, impacted files, and recent audit."""
     capsule_lines = [f"Plan: {rel}"]
     if f_idx is not None:
         st = steps[f_idx]
-        spec = actions.get(st.action_id)
-        capsule_lines.append(f"Current frontier: {st.instance_id} — {st.summary}")
+        spec = step_specs.get(st.step_id)
+        label = st.summary or (spec.title if spec is not None else "")
+        capsule_lines.append(f"Current frontier: {st.instance_id} — {label}" if label else f"Current frontier: {st.instance_id}")
         if st.files:
             capsule_lines.append("Files: " + ", ".join(st.files))
             done_cnt = 0
@@ -1026,7 +1221,12 @@ def _build_recovery_capsule(
             resolved_docs = tuple(_resolve_doc_ref_display(ctx, aw_cfg, d) for d in spec.refs.docs)
             capsule_lines.append("Reference docs: " + ", ".join(resolved_docs))
     else:
-        capsule_lines.append("Status: All steps completed (ready to archive).")
+        p_state = classify_plan_state(steps)
+        capsule_lines.append(
+            "Status: Plan CLOSED (ready to archive)."
+            if p_state == "CLOSED"
+            else "Status: Plan IDLE (ready for 'plan add' or 'aw.close')."
+        )
 
     plan_files: list[str] = []
     decisions: list[str] = []
@@ -1063,17 +1263,17 @@ def _build_recovery_capsule(
 def run_plan_resume(ctx: TaskContext, req: PlanSelectorInput) -> PlanResumeOutput:
     """Consume paused on_resume frontier (e.g. aw.handoff burn-after-reading) or emit deterministic CST recovery capsule."""
     aw_cfg = ctx.load_config(AwConfig)
-    actions, _composites, _wires = _load_workflow_registries(ctx)
-    on_resume_acts = _on_resume_action_ids(actions)
+    step_specs, _workflows, _wires = _load_workflow_registries(ctx)
+    on_resume_steps = _on_resume_step_ids(step_specs)
     rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.effective_selector())
     ld = _read_plan_ledger(ctx, plan_u, rel)
     model_lbl = _resolve_model_label(ctx, req.model)
-    steps = list(normalize_single_frontier(ld.steps, on_resume_actions=on_resume_acts))
+    steps = list(normalize_single_frontier(ld.steps, on_resume_steps=on_resume_steps))
     f_idx = _active_frontier_index(steps)
 
     if f_idx is not None:
         st = steps[f_idx]
-        spec = actions.get(st.action_id)
+        spec = step_specs.get(st.step_id)
         if spec is not None and spec.on_resume is not None:
             verdict, _sum, _files, issues, _lbl = _evaluate_step_gates(ctx, plan_u, st, spec, tuple(steps))
             if verdict != "PASS":
@@ -1088,17 +1288,21 @@ def run_plan_resume(ctx: TaskContext, req: PlanSelectorInput) -> PlanResumeOutpu
                 PlanResumeRequest(
                     plan_dir=plan_u,
                     instance_id=st.instance_id,
-                    action_id=st.action_id,
+                    step_id=st.step_id,
                     param=st.param,
                     outputs=spec.outputs,
                     ledger_steps=tuple(steps),
+                    instance_key=st.instance_key,
                 ),
             )
             eff_sum = res.summary if res.summary is not None else st.summary
-            steps[f_idx] = LedgerStepSnapshot(st.instance_id, st.action_id, st.param, "passed", eff_sum, res.files)
-            norm = normalize_single_frontier(steps, on_resume_actions=on_resume_acts)
+            steps[f_idx] = LedgerStepSnapshot(
+                st.instance_id, st.step_id, st.param, st.instance_key, "passed", eff_sum, res.files
+            )
+            norm = normalize_single_frontier(steps, on_resume_steps=on_resume_steps)
+            norm = _ensure_frontier_scaffolded(ctx, plan_u, rel, norm, model_lbl)
             updated = _prepend_audit(
-                ParsedChangelog(ld.plan_name, ld.created_at, ld.parent_plan, norm, ld.audit_log),
+                ParsedPlanLedger(ld.plan_name, ld.created_at, ld.parent_plan, norm, ld.audit_log),
                 f"RESUME {st.instance_id}",
                 model_lbl,
                 eff_sum or "恢復執行並消費暫停交接點",
@@ -1106,7 +1310,7 @@ def run_plan_resume(ctx: TaskContext, req: PlanSelectorInput) -> PlanResumeOutpu
             _write_plan_ledger(ctx, plan_u, updated)
             ctx.emit(
                 AW_STEP_PASSED_EVENT,
-                AwStepPassedPayload(plan_dir=str(plan_u), instance_id=st.instance_id, action_id=st.action_id, files=res.files),
+                AwStepPassedPayload(plan_dir=str(plan_u), instance_id=st.instance_id, step_id=st.step_id, files=res.files),
             )
             next_idx = _active_frontier_index(norm)
             return PlanResumeOutput(
@@ -1120,7 +1324,7 @@ def run_plan_resume(ctx: TaskContext, req: PlanSelectorInput) -> PlanResumeOutpu
         plan_rel=rel,
         consumed_step=None,
         frontier_step=steps[f_idx].instance_id if f_idx is not None else None,
-        output_text=_build_recovery_capsule(ctx, aw_cfg, rel, plan_u, ld, steps, f_idx, actions),
+        output_text=_build_recovery_capsule(ctx, aw_cfg, rel, plan_u, ld, steps, f_idx, step_specs),
     )
 
 
@@ -1159,7 +1363,7 @@ def _resolve_doc_ref_display(ctx: TaskContext, aw_cfg: AwConfig, raw_ref: str) -
 def _resolve_frontier_guidance(
     ctx: TaskContext,
     aw_cfg: AwConfig,
-    spec: ActionNodeSpec,
+    spec: StepSpec,
 ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """Build actionable Output / Guide / Skills hints for the current frontier step."""
     out_hints: list[str] = []
@@ -1195,10 +1399,10 @@ def _verify_plan_ready_for_archive(
     ctx: TaskContext,
     plan_u: SemanticUri,
     plan_rel: str,
-    actions: Mapping[str, ActionNodeSpec],
+    step_specs: Mapping[str, StepSpec],
 ) -> None:
     ld = _read_plan_ledger(ctx, plan_u, plan_rel)
-    norm = normalize_single_frontier(ld.steps, on_resume_actions=_on_resume_action_ids(actions))
+    norm = normalize_single_frontier(ld.steps, on_resume_steps=_on_resume_step_ids(step_specs))
     f_idx = _active_frontier_index(norm)
     if f_idx is not None:
         raise YscbError(
@@ -1206,10 +1410,17 @@ def _verify_plan_ready_for_archive(
             f"Cannot archive '{plan_rel}': unfinished frontier step '{norm[f_idx].instance_id}'.",
             remediation="Complete remaining steps with 'yscb aw plan check' or override with '--skip'/'--truncate'.",
         )
+    p_state = classify_plan_state(norm)
+    if p_state != "CLOSED":
+        raise YscbError(
+            ErrorCode.BUSINESS_FAILURE,
+            f"Cannot archive '{plan_rel}': plan is in '{p_state}' state (must be CLOSED via 'aw.close').",
+            remediation="Run 'yscb aw plan add aw.close' and 'yscb aw plan check' to close the plan before archiving.",
+        )
     for st in norm:
         if st.state != "passed":
             continue
-        spec = actions.get(st.action_id)
+        spec = step_specs.get(st.step_id)
         if spec is None:
             continue
         verdict, _s, _f, issues, _lbl = _evaluate_step_gates(ctx, plan_u, st, spec, norm)
@@ -1222,22 +1433,22 @@ def _verify_plan_ready_for_archive(
 
 
 def run_plan_archive(ctx: TaskContext, req: PlanArchiveInput) -> PlanArchiveOutput:
-    """Verify top-level plan & all sub_XX children, clean dangling handoff.md, record ARCHIVE audit, and move to archived://."""
+    """Verify top-level plan & all sub_XX children are CLOSED, clean dangling handoff.md, record ARCHIVE audit, and move to archived://."""
     with begin_region_cache_scope():
         return _run_plan_archive_scoped(ctx, req)
 
 
 def _run_plan_archive_scoped(ctx: TaskContext, req: PlanArchiveInput) -> PlanArchiveOutput:
     aw_cfg = ctx.load_config(AwConfig)
-    actions, _composites, _wires = _load_workflow_registries(ctx)
+    step_specs, _workflows, _wires = _load_workflow_registries(ctx)
     top_rel, top_u = resolve_plan_selector(ctx, aw_cfg, req.selector, top_level_only=True)
-    _verify_plan_ready_for_archive(ctx, top_u, top_rel, actions)
+    _verify_plan_ready_for_archive(ctx, top_u, top_rel, step_specs)
 
     sub_dirs: list[SemanticUri] = []
     for ent in sorted(ctx.vfs.iter_entries(top_u, recursive=False), key=lambda u: u.name):
         st = ctx.vfs.stat(ent)
-        if st.exists and st.is_dir and ctx.vfs.exists(ent.join("changelog.md")):
-            _verify_plan_ready_for_archive(ctx, ent, f"{top_rel}/{ent.name}", actions)
+        if st.exists and st.is_dir and ctx.vfs.exists(ent.join(PLAN_LEDGER_FILENAME)):
+            _verify_plan_ready_for_archive(ctx, ent, f"{top_rel}/{ent.name}", step_specs)
             sub_dirs.append(ent)
 
     arch_root = aw_cfg.paths.archived
@@ -1329,8 +1540,8 @@ def run_plan_search(ctx: TaskContext, req: PlanSearchInput) -> PlanSearchOutput:
         if len(matches) >= req.limit:
             return
         children = sorted(ctx.vfs.iter_entries(plan_dir, recursive=False), key=lambda u: u.name)
-        has_changelog = any(c.name == "changelog.md" for c in children)
-        if has_changelog:
+        has_ledger = any(c.name == PLAN_LEDGER_FILENAME for c in children)
+        if has_ledger:
             _search_plan_dir(label_prefix, plan_rel, children)
         for sub in children:
             if len(matches) >= req.limit:
@@ -1338,7 +1549,7 @@ def run_plan_search(ctx: TaskContext, req: PlanSearchInput) -> PlanSearchOutput:
             if sub.name in skip_dirs or sub.name.endswith(".md"):
                 continue
             sub_st = ctx.vfs.stat(sub)
-            if sub_st.exists and sub_st.is_dir and ctx.vfs.exists(sub.join("changelog.md")):
+            if sub_st.exists and sub_st.is_dir and ctx.vfs.exists(sub.join(PLAN_LEDGER_FILENAME)):
                 sub_children = sorted(ctx.vfs.iter_entries(sub, recursive=False), key=lambda u: u.name)
                 _search_plan_dir(label_prefix, f"{plan_rel}/{sub.name}", sub_children)
 
@@ -1367,7 +1578,7 @@ def run_plan_search(ctx: TaskContext, req: PlanSearchInput) -> PlanSearchOutput:
             if not st.exists or not st.is_dir:
                 continue
             cur_rel = f"{rel_prefix}/{ent.name}" if rel_prefix else ent.name
-            if ctx.vfs.exists(ent.join("changelog.md")):
+            if ctx.vfs.exists(ent.join(PLAN_LEDGER_FILENAME)):
                 _scan_plan_with_subs("archived", cur_rel, ent)
             else:
                 _scan_archived(ent, cur_rel, depth + 1)
@@ -1379,46 +1590,53 @@ def run_plan_search(ctx: TaskContext, req: PlanSearchInput) -> PlanSearchOutput:
 
 
 def run_workflow_list(ctx: TaskContext) -> WorkflowInspectOutput:
-    """List all registered workflow actions, composites, and orthogonal wiring rules."""
-    actions, composites, wires = _load_workflow_registries(ctx)
-    lines: list[str] = ["[Composites]"]
-    for cid in sorted(composites.keys()):
-        c = composites[cid]
+    """List all registered workflows, standalone steps, member steps, and orthogonal wiring rules."""
+    step_specs, workflows, wires = _load_workflow_registries(ctx)
+    lines: list[str] = ["[Workflows]"]
+    for wid in sorted(workflows.keys()):
+        w = workflows[wid]
         try:
-            flat_cnt = len(flatten_workflow_node(cid, actions, composites, wires))
+            flat_cnt = len(flatten_workflow_node(wid, step_specs, workflows, wires))
             meta = f"{flat_cnt} step(s)"
         except YscbError:
-            meta = f"{len(c.chain)} chain item(s)"
-        scoped_cnt = sum(1 for w in wires if cid in w.scope)
+            meta = f"{len(w.chain)} chain item(s)"
+        scoped_cnt = sum(1 for wr in wires if wid in wr.scope)
         if scoped_cnt:
             meta = f"{meta}, +{scoped_cnt} scoped wire(s)"
-        lines.append(f"  {cid} — {c.title or c.summary} ({meta})")
-    lines.append("[Actions]")
-    for aid in sorted(actions.keys()):
-        a = actions[aid]
-        lines.append(f"  {aid} — {a.title}")
+        lines.append(f"  {wid} — {w.title or w.summary} ({meta})")
+    standalone_ids = [sid for sid in sorted(step_specs.keys()) if step_specs[sid].standalone]
+    member_ids = [sid for sid in sorted(step_specs.keys()) if not step_specs[sid].standalone]
+    lines.append("[Standalone Steps]")
+    for sid in standalone_ids:
+        s = step_specs[sid]
+        lines.append(f"  {sid} — {s.title or s.summary}")
+    if member_ids:
+        lines.append("[Member Steps]")
+        for sid in member_ids:
+            s = step_specs[sid]
+            lines.append(f"  {sid} — {s.title or s.summary}")
     if wires:
         lines.append("[Wires]")
-        for w in wires:
+        for wr in wires:
             parts: list[str] = []
-            if w.after:
-                parts.append(f"after=[{', '.join(w.after)}]")
-            if w.before:
-                parts.append(f"before=[{', '.join(w.before)}]")
-            scope_txt = ", ".join(w.scope)
-            lines.append(f"  {w.node} ({'; '.join(parts)}; scope=[{scope_txt}])")
+            if wr.after:
+                parts.append(f"after=[{', '.join(wr.after)}]")
+            if wr.before:
+                parts.append(f"before=[{', '.join(wr.before)}]")
+            scope_txt = ", ".join(wr.scope)
+            lines.append(f"  {wr.step} ({'; '.join(parts)}; scope=[{scope_txt}])")
     return WorkflowInspectOutput(
-        title=f"Registered workflows ({len(composites)} composite(s), {len(actions)} action(s), {len(wires)} wire(s)):",
+        title=f"Registered workflows ({len(workflows)} workflow(s), {len(step_specs)} step(s), {len(wires)} wire(s)):",
         lines=tuple(lines),
     )
 
 
 def run_workflow_show(ctx: TaskContext, req: WorkflowShowInput) -> WorkflowInspectOutput:
-    """Flatten and display the topological execution sequence of an action or composite reference."""
-    actions, composites, wires = _load_workflow_registries(ctx)
-    steps = flatten_workflow_node(req.node_ref, actions, composites, wires)
+    """Flatten and display the topological execution sequence of a step or workflow reference."""
+    step_specs, workflows, wires = _load_workflow_registries(ctx)
+    steps = flatten_workflow_node(req.node_ref, step_specs, workflows, wires)
     lines = tuple(
-        f"{idx}. {s.action_id}{'@' + s.raw_param if s.raw_param else ''}"
+        f"{idx}. {s.step_id}{'@' + s.raw_param if s.raw_param else ''}"
         + (f" — {s.spec.title}" if s.spec.title else "")
         for idx, s in enumerate(steps, start=1)
     )

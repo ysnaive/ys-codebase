@@ -1,9 +1,9 @@
 # 測試驗證計畫與實機驗收報告 (Test Plan & Verification)
 
 > **建立日期**：[YYYY-MM-DD]  
-> **狀態帳本**：[changelog.md](./changelog.md)  
+> **計畫帳本**：[plan.md](./plan.md)  
 
-> **門禁說明**：`@{task}("agents-workflow.plan_check")` 將嚴格核驗 ① 至少一筆 `FT-XX`/`ET-XX`/`RT-XX` 案例 ② `P01` 所有活躍 `FR/EC/NFR` 100% 追溯覆蓋 ③ §2 狀態欄具 `Passed`/`PASS` 實證且零 `Pending`/`Failed`/`Error` ④ §3 獲開發者確認後勾選 `- [x]` 並帶二元裁決標記。
+> **門禁說明**：`@{task}("agents-workflow.plan_check")` 將嚴格核驗 ① 至少一筆 `FT-XX`/`ET-XX`/`RT-XX` 案例 ② `P01` 所有活躍 `FR/EC/NFR`（或 `code.iterate-dev` 活躍 `REV-XX`）100% 追溯覆蓋 ③ §2 狀態欄具 `Passed`/`PASS` 實證且零 `Pending`/`Failed`/`Error` ④ §3 獲開發者確認後勾選 `- [x]` 並帶二元裁決標記。
 
 ---
 
@@ -28,6 +28,6 @@
 
 ## 3. 人工 / UX 驗證簽核 (Developer Acceptance Sign-Off)
 
-> **強制二元標定**：嚴禁未獲開發者確認即代為勾選！獲開發者明確拍板後，始可勾選 `- [x]` 並於同行明確標註 `[測試通過]`（實機驗收無誤）或 `[跳過/免測]`（開發者明示免測，或引用母計畫 `umbrella_overview.md` 預先批次授權條款）。
+> **強制二元標定**：嚴禁未獲開發者確認即代為勾選！獲開發者明確拍板後，始可勾選 `- [x]` 並於同行明確標註 `[測試通過]`（實機驗收無誤）或 `[跳過/免測]`（開發者明示免測，或引用母計畫預先批次授權條款）。
 
 - [ ] **UX-01**：[待填寫：開發者實機驗收操作與預期效果]（[Pending]）

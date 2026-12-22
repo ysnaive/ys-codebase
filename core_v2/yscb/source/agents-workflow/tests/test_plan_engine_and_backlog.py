@@ -14,7 +14,7 @@ from dev.testing import (
     requires,
     test_timeout,
 )
-from yscb.agents_workflow.sdk import ActionNodeSpec, CompositeNodeSpec, LedgerStepSnapshot, WireSpec
+from yscb.agents_workflow.sdk import LedgerStepSnapshot, StepSpec, WireSpec, WorkflowSpec
 
 from agents_workflow.backlog import (
     QueueItemInput,
@@ -52,42 +52,47 @@ from agents_workflow.plan_engine import (
 )
 from agents_workflow.plan_ledger import (
     AuditLogEntry,
-    ParsedChangelog,
+    ParsedPlanLedger,
+    classify_plan_state,
     normalize_single_frontier,
-    parse_changelog_ledger,
-    render_changelog_ledger,
+    parse_plan_ledger,
+    render_plan_ledger,
 )
-from agents_workflow.workflow_dag import flatten_workflow_node
+from agents_workflow.workflow_dag import (
+    flatten_workflow_node,
+    format_step_instance_id,
+    parse_step_instance_id,
+    validate_workflow_registries,
+)
 
 
 class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
     """Pure unit tests for workflow_dag flattening/wiring/cycles and changelog CST normalization."""
 
-    def test_composite_broadcast_wiring_cycle_and_dup_guard(self) -> None:
-        actions = {
-            "a.one": ActionNodeSpec(title="One"),
-            "a.two": ActionNodeSpec(title="Two"),
-            "a.mid": ActionNodeSpec(title="Mid"),
-            "kdb.docs": ActionNodeSpec(title="Docs Sync"),
-            "kdb.pre": ActionNodeSpec(title="Pre Docs"),
+    def test_workflow_broadcast_wiring_cycle_kebab_and_dup_guard(self) -> None:
+        steps = {
+            "a.one": StepSpec(title="One"),
+            "a.two": StepSpec(title="Two"),
+            "a.mid": StepSpec(title="Mid"),
+            "kdb.docs": StepSpec(title="Docs Sync"),
+            "kdb.pre": StepSpec(title="Pre Docs"),
         }
-        composites = {
-            "c.base": CompositeNodeSpec(chain=("a.one", "a.two")),
-            "c.ext": CompositeNodeSpec(chain=("c.base",)),
-            "c.cyc": CompositeNodeSpec(chain=("a.one", "a.two")),
-            "c.dup": CompositeNodeSpec(chain=("a.one", "a.one")),
+        workflows = {
+            "c.base": WorkflowSpec(chain=("a.one", "a.two")),
+            "c.ext": WorkflowSpec(chain=("c.base",)),
+            "c.cyc": WorkflowSpec(chain=("a.one", "a.two")),
+            "c.dup": WorkflowSpec(chain=("a.one", "a.one")),
         }
         wires = (
-            WireSpec(node="a.mid", after=("a.one",), before=("a.two",), scope=("c.ext",)),
-            WireSpec(node="kdb.docs", before=("a.two",), scope=("*",)),
-            WireSpec(node="kdb.pre", before=("kdb.docs",), scope=("*",)),
-            WireSpec(node="a.one", after=("a.two",), scope=("c.cyc",)),
-            WireSpec(node="kdb.docs", after=("missing.anchor",), scope=("nonexistent.flow",)),
+            WireSpec(step="a.mid", after=("a.one",), before=("a.two",), scope=("c.ext",)),
+            WireSpec(step="kdb.docs", before=("a.two",), scope=("*",)),
+            WireSpec(step="kdb.pre", before=("kdb.docs",), scope=("*",)),
+            WireSpec(step="a.one", after=("a.two",), scope=("c.cyc",)),
+            WireSpec(step="kdb.docs", after=("missing.anchor",), scope=("nonexistent.flow",)),
         )
-        # Scoped wire activates on c.ext (NOT c.base), global wires attach transitively before a.two
-        flat_ext = flatten_workflow_node("c.ext@topic", actions, composites, wires)
+        flat_ext = flatten_workflow_node("c.ext@topic", steps, workflows, wires)
         self.assertEqual(
-            [(s.action_id, s.raw_param, s.param_locked) for s in flat_ext],
+            [(s.step_id, s.raw_param, s.param_locked) for s in flat_ext],
             [
                 ("a.one", "topic", True),
                 ("a.mid", "topic", True),
@@ -96,32 +101,46 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
                 ("a.two", "topic", True),
             ],
         )
-        # Pure c.base excludes c.ext-scoped a.mid, while honoring global kdb.pre -> kdb.docs before a.two
-        flat_base = flatten_workflow_node("c.base", actions, composites, wires)
-        self.assertEqual([s.action_id for s in flat_base], ["a.one", "kdb.pre", "kdb.docs", "a.two"])
-        # Single-action invocation automatically flattens global wires (kdb.pre -> kdb.docs -> a.two)
-        flat_single = flatten_workflow_node("a.two", actions, composites, wires)
-        self.assertEqual([s.action_id for s in flat_single], ["kdb.pre", "kdb.docs", "a.two"])
-        # Single-action without matching anchor stays untouched
-        flat_one = flatten_workflow_node("a.one", actions, composites, wires)
-        self.assertEqual([s.action_id for s in flat_one], ["a.one"])
+        flat_base = flatten_workflow_node("c.base", steps, workflows, wires)
+        self.assertEqual([s.step_id for s in flat_base], ["a.one", "kdb.pre", "kdb.docs", "a.two"])
+        flat_single = flatten_workflow_node("a.two", steps, workflows, wires)
+        self.assertEqual([s.step_id for s in flat_single], ["kdb.pre", "kdb.docs", "a.two"])
+        flat_one = flatten_workflow_node("a.one", steps, workflows, wires)
+        self.assertEqual([s.step_id for s in flat_one], ["a.one"])
         with self.assertRaises(YscbError) as ctx_cyc:
-            flatten_workflow_node("c.cyc", actions, composites, wires)
+            flatten_workflow_node("c.cyc", steps, workflows, wires)
         self.assertEqual(ctx_cyc.exception.detail.code, ErrorCode.CONFIG_INVALID)
         with self.assertRaises(YscbError) as ctx_dup:
-            flatten_workflow_node("c.dup", actions, composites, wires)
+            flatten_workflow_node("c.dup", steps, workflows, wires)
         self.assertIn("Duplicate", ctx_dup.exception.detail.message)
 
-    def test_changelog_round_trip_and_single_frontier_normalization(self) -> None:
+        # Strict lowercase kebab-case rejection (uppercase / underscore / #)
+        bad_errs = validate_workflow_registries(
+            {"Bad.Step": StepSpec(), "a.bad_name": StepSpec()},
+            {"WF.Upper": WorkflowSpec(), "w.under_score": WorkflowSpec()},
+        )
+        self.assertEqual(len(bad_errs), 4)
+        with self.assertRaises(YscbError):
+            flatten_workflow_node("a.one#01", steps, workflows, wires)
+        self.assertEqual(format_step_instance_id("aw.revision", "poc-lru", "01"), "aw.revision@poc-lru#01")
+        self.assertEqual(parse_step_instance_id("aw.revision@poc-lru#01"), ("aw.revision", "poc-lru", "01"))
+        self.assertEqual(parse_step_instance_id("aw.todo#TODO-01"), ("aw.todo", None, "TODO-01"))
+
+    def test_plan_ledger_round_trip_links_states_and_single_frontier(self) -> None:
         steps = (
-            LedgerStepSnapshot("aw.discuss@init", "aw.discuss", "init", "passed", "討論完成", ("discuss.md",)),
-            LedgerStepSnapshot("aw.research_frame@x", "aw.research_frame", "x", "pending", "手改退回", ("R01_x.md",)),
-            LedgerStepSnapshot("aw.research_evidence@x", "aw.research_evidence", "x", "skipped", "略過"),
-            LedgerStepSnapshot("aw.research_analyze@x", "aw.research_analyze", "x", "passed", "舊通過"),
+            LedgerStepSnapshot("aw.discuss@init", "aw.discuss", "init", None, "passed", "", ("discuss_init.md",)),
+            LedgerStepSnapshot("aw.sub-plan@engine#01", "aw.sub-plan", "engine", "01", "pending", "", ("sub_01_engine/plan.md",)),
+            LedgerStepSnapshot("aw.research-evidence@x", "aw.research-evidence", "x", None, "skipped", "", ()),
+            LedgerStepSnapshot("aw.close", "aw.close", None, None, "passed", "", ()),
         )
         norm = normalize_single_frontier(steps)
         self.assertEqual([s.state for s in norm], ["passed", "active", "skipped", "pending"])
-        ledger = ParsedChangelog(
+        self.assertEqual(classify_plan_state(norm), "ACTIVE")
+        self.assertEqual(classify_plan_state(norm, paused=True), "PAUSED")
+        self.assertEqual(classify_plan_state((norm[0],)), "IDLE")
+        self.assertEqual(classify_plan_state((norm[0], LedgerStepSnapshot("aw.close", "aw.close", None, None, "passed", "", ()))), "CLOSED")
+
+        ledger = ParsedPlanLedger(
             plan_name="2026_12_21_demo",
             created_at="2026-12-21 10:00",
             parent_plan=None,
@@ -130,19 +149,23 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
                 AuditLogEntry("2026-12-21 10:00", "PLAN_NEW", "Unknown", "init | pipe\nmultiline"),
             ),
         )
-        rendered = render_changelog_ledger(ledger)
+        rendered = render_plan_ledger(ledger)
+        self.assertIn("## 1. Timeline", rendered)
+        self.assertIn("## 2. Changelog", rendered)
+        self.assertIn("- [x] `aw.discuss@init` — [discuss_init.md](./discuss_init.md)", rendered)
+        self.assertIn("- [/] `aw.sub-plan@engine#01` — [sub_01_engine/](./sub_01_engine/plan.md)", rendered)
+        self.assertIn("- [ ] `aw.close`\n", rendered)
         self.assertIn(r"init \| pipe multiline", rendered)
-        reparsed = parse_changelog_ledger(rendered)
+        reparsed = parse_plan_ledger(rendered)
         self.assertEqual(reparsed.plan_name, "2026_12_21_demo")
         self.assertEqual(reparsed.steps, norm)
         self.assertEqual(reparsed.audit_log[0].action, "PLAN_NEW")
         self.assertEqual(reparsed.audit_log[0].summary, "init | pipe multiline")
 
-        # Consumed aw.handoff (passed + files=()) is preserved across earlier rollback
         rb_steps = (
-            LedgerStepSnapshot("aw.discuss@init", "aw.discuss", "init", "pending", "退回"),
-            LedgerStepSnapshot("aw.handoff@01", "aw.handoff", "01", "passed", "已消費", ()),
-            LedgerStepSnapshot("aw.research_frame@x", "aw.research_frame", "x", "passed", "舊通過", ("R01_x.md",)),
+            LedgerStepSnapshot("aw.discuss@init", "aw.discuss", "init", None, "pending", ""),
+            LedgerStepSnapshot("aw.handoff#01", "aw.handoff", None, "01", "passed", "", ()),
+            LedgerStepSnapshot("aw.research-frame@x", "aw.research-frame", "x", None, "passed", "", ("R01_x.md",)),
         )
         rb_norm = normalize_single_frontier(rb_steps)
         self.assertEqual([s.state for s in rb_norm], ["active", "passed", "pending"])
@@ -175,9 +198,9 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
             paused=False,
             completed=False,
             passed_steps=(),
-            frontier_step="code.P05",
+            frontier_step="code.p05",
             issues=(),
-            message="Frontier stopped at 'code.P05' with verdict IN_PROGRESS.",
+            message="Frontier stopped at 'code.p05' with verdict IN_PROGRESS.",
         )
         self.assertTrue(out_unlabeled.render_text().startswith("[IN_PROGRESS]"))
         out_fail = PlanCheckOutput(
@@ -186,7 +209,7 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
             paused=False,
             completed=False,
             passed_steps=(),
-            frontier_step="code.P06",
+            frontier_step="code.p06",
             issues=(),
             message="Failed.",
             status_label="WAITING_APPROVAL",
@@ -202,7 +225,7 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
             paused=False,
             completed=False,
             passed_steps=(),
-            frontier_step="code.P05",
+            frontier_step="code.p05",
             issues=(),
             message="Still working.",
             status_label="   ",
@@ -214,13 +237,13 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
         from core.surface.sdk import SemanticUri
         from core.surface.sdk.advanced import TaskId
         from agents_workflow.plan_engine import _evaluate_step_gates
-        from yscb.agents_workflow.sdk import ActionNodeSpec, LedgerStepSnapshot
+        from yscb.agents_workflow.sdk import LedgerStepSnapshot, StepSpec
 
-        spec_multi = ActionNodeSpec(
+        spec_multi = StepSpec(
             title="Multi",
             gates=(TaskId("m.g1"), TaskId("m.g2")),
         )
-        step_snap = LedgerStepSnapshot("demo.multi", "demo.multi", None, "active", "Multi")
+        step_snap = LedgerStepSnapshot("demo.multi", "demo.multi", None, None, "active", "Multi")
         with patch(
             "agents_workflow.plan_engine._invoke_gate",
             side_effect=[
@@ -318,6 +341,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
     def test_plan_lifecycle_anti_tamper_override_handoff_and_archive(self) -> None:
         cur_ref = TaskRef(TaskId("agents-workflow.plan_current"), Empty, PlanCurrentOutput)
         new_ref = TaskRef(TaskId("agents-workflow.plan_new"), PlanNewInput, PlanMutationOutput)
+        add_ref = TaskRef(TaskId("agents-workflow.plan_add"), PlanMutateStepsInput, PlanMutationOutput)
         ins_ref = TaskRef(TaskId("agents-workflow.plan_insert"), PlanMutateStepsInput, PlanMutationOutput)
         chk_ref = TaskRef(TaskId("agents-workflow.plan_check"), PlanSelectorInput, PlanCheckOutput)
         ovr_ref = TaskRef(TaskId("agents-workflow.plan_override"), PlanOverrideInput, PlanMutationOutput)
@@ -374,13 +398,14 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             )
             c_pause = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
             self.assertTrue(c_pause.paused)
-            self.assertEqual(c_pause.frontier_step, "aw.handoff@01")
+            self.assertEqual(c_pause.plan_state, "PAUSED")
+            self.assertEqual(c_pause.frontier_step, "aw.handoff#01")
             r_burn = assert_outcome_ok(self, cli.call(res_ref, PlanSelectorInput()))
-            self.assertEqual(r_burn.consumed_step, "aw.handoff@01")
+            self.assertEqual(r_burn.consumed_step, "aw.handoff#01")
             self.assertIn("Finish cache research", r_burn.output_text)
             self.assertFalse((plan_dir / "handoff.md").exists())
 
-            # Second aw.handoff@02 MUST NOT roll back already-consumed aw.handoff@01 even while new handoff.md exists!
+            # Second aw.handoff#02 MUST NOT roll back already-consumed aw.handoff#01 even while new handoff.md exists!
             assert_outcome_ok(self, cli.call(ins_ref, PlanMutateStepsInput(nodes=("aw.handoff",))))
             (plan_dir / "handoff.md").write_text(
                 "# 交接快照 2\n\n## 1. 進度\nCode example `[YYYY-MM-DD]` ok.\n\n## 2. 下一步\nContinue.\n",
@@ -388,11 +413,11 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             )
             c_pause2 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
             self.assertTrue(c_pause2.paused)
-            self.assertEqual(c_pause2.frontier_step, "aw.handoff@02")
+            self.assertEqual(c_pause2.frontier_step, "aw.handoff#02")
             r_burn2 = assert_outcome_ok(self, cli.call(res_ref, PlanSelectorInput()))
-            self.assertEqual(r_burn2.consumed_step, "aw.handoff@02")
+            self.assertEqual(r_burn2.consumed_step, "aw.handoff#02")
 
-            # Anti-tamper rollback across consumed aw.handoff@01/@02 must NOT strand the plan!
+            # Anti-tamper rollback across consumed aw.handoff#01/#02 must NOT strand the plan!
             (plan_dir / "discuss_init.md").write_text("# 討論紀錄\n\n## 1. 背景\n[待填寫]\n", encoding="utf-8")
             c_rb = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
             self.assertEqual(c_rb.frontier_step, "aw.discuss@init")
@@ -402,29 +427,33 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             )
             c_re = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
             self.assertEqual(c_re.passed_steps, ("aw.discuss@init",))
-            self.assertEqual(c_re.frontier_step, "aw.research_frame@cache")
+            self.assertEqual(c_re.frontier_step, "aw.research-frame@cache")
 
             # Recovery capsule when no handoff is active includes DR-01, impacted files, and resolved doc path
             r_cap = assert_outcome_ok(self, cli.call(res_ref, PlanSelectorInput()))
             self.assertIsNone(r_cap.consumed_step)
-            self.assertIn("aw.research_frame@cache", r_cap.output_text)
+            self.assertIn("aw.research-frame@cache", r_cap.output_text)
             self.assertIn("DR-01", r_cap.output_text)
             self.assertIn("Impacted files:", r_cap.output_text)
             self.assertNotIn("skill://", r_cap.output_text)
 
-            # Override --skip and --truncate (with mandatory -m)
+            # Override --skip and --truncate -> plan reaches IDLE (archive MUST be blocked until aw.close!)
             assert_outcome_ok(
                 self,
-                cli.call(ovr_ref, PlanOverrideInput(message="skip research_frame", skip=True), approval_scope=gated_scope),
+                cli.call(ovr_ref, PlanOverrideInput(message="skip research-frame", skip=True), approval_scope=gated_scope),
             )
             assert_outcome_ok(
                 self,
                 cli.call(ovr_ref, PlanOverrideInput(message="truncate remaining research", truncate=True), approval_scope=gated_scope),
             )
-            c_done = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
-            self.assertTrue(c_done.completed)
+            c_idle = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
+            self.assertFalse(c_idle.completed)
+            self.assertEqual(c_idle.plan_state, "IDLE")
+            assert_outcome_error(
+                self, cli.call(arc_ref, PlanArchiveInput(selector="alpha"), approval_scope=gated_scope), ErrorCode.BUSINESS_FAILURE
+            )
 
-            # Sub-plan 2-level nesting OK, 3-level forbidden, archive rejects sub-plan and accepts top substring
+            # Sub-plan 2-level nesting OK (auto-linked in parent), 3-level forbidden, archive rejects sub-plan
             sub = assert_outcome_ok(self, cli.call(new_ref, PlanNewInput(slug="part1", parent="alpha")))
             assert_outcome_error(
                 self, cli.call(new_ref, PlanNewInput(slug="too_deep", parent=sub.plan_rel)), ErrorCode.BUSINESS_FAILURE
@@ -435,7 +464,16 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             assert_outcome_ok(
                 self, cli.call(ovr_ref, PlanOverrideInput(message="skip sub discuss", skip=True, plan=sub.plan_rel), approval_scope=gated_scope)
             )
-            # Regression: aw release enables dynamic readonly on workflow.archived://**; archive must succeed via readonly tunnel
+            assert_outcome_ok(self, cli.call(add_ref, PlanMutateStepsInput(nodes=("aw.close",), plan=sub.plan_rel)))
+            c_sub_closed = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=sub.plan_rel)))
+            self.assertEqual(c_sub_closed.plan_state, "CLOSED")
+
+            # Close parent plan (parent's auto-linked aw.sub-plan@part1#01 passes, then aw.close passes)
+            assert_outcome_ok(self, cli.call(add_ref, PlanMutateStepsInput(nodes=("aw.close",), plan=plan_rel)))
+            c_parent_closed = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=plan_rel)))
+            self.assertTrue(c_parent_closed.completed)
+            self.assertEqual(c_parent_closed.plan_state, "CLOSED")
+
             rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
             rel_out = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
             self.assertTrue(rel_out.ok)
@@ -445,20 +483,18 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
                 1,
             )
 
-            # Dangling handoff.md is cleaned and ARCHIVE audit row is recorded on archive
-            (plan_dir / "handoff.md").write_text("# stale handoff\n", encoding="utf-8")
             arc = assert_outcome_ok(self, cli.call(arc_ref, PlanArchiveInput(selector="alpha", model="TestModel"), approval_scope=gated_scope))
             self.assertTrue(arc.cleared_active)
             self.assertEqual(assert_outcome_ok(self, cli.call(cur_ref, Empty())).active_plan, "none")
             arch_dir = self.sandbox.project_dir / "plans" / "archived" / plan_rel
-            self.assertTrue((arch_dir / "changelog.md").is_file())
+            self.assertTrue((arch_dir / "plan.md").is_file())
             self.assertFalse((arch_dir / "handoff.md").exists())
-            self.assertIn("ARCHIVE", (arch_dir / "changelog.md").read_text(encoding="utf-8"))
+            self.assertIn("ARCHIVE", (arch_dir / "plan.md").read_text(encoding="utf-8"))
 
             # Legacy archived/YYYY/MM/<plan> layout + --dr + --limit search
             leg_dir = self.sandbox.project_dir / "plans" / "archived" / "2025" / "11" / "2025_11_01_legacy"
             leg_dir.mkdir(parents=True, exist_ok=True)
-            (leg_dir / "changelog.md").write_text("# Changelog\n", encoding="utf-8")
+            (leg_dir / "plan.md").write_text("# Plan Ledger\n", encoding="utf-8")
             (leg_dir / "discuss_init.md").write_text("# Discuss\n- DR-99: Restored context legacy\n", encoding="utf-8")
             sch = assert_outcome_ok(self, cli.call(sch_ref, PlanSearchInput(query="Restored context")))
             self.assertTrue(any("[archived]" in m and "alpha" in m and ":" in m for m in sch.matches))
@@ -508,16 +544,17 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             self.assertEqual(len(assert_outcome_ok(self, cli.call(td_list, TodoListInput())).items), 2)
             self.assertEqual(len(assert_outcome_ok(self, cli.call(td_list, TodoListInput(tag="docs"))).items), 1)
 
-            # Normalize "1" / "[TODO-01]" -> "TODO-01" and deduplicate repeated IDs
+            # Normalize "1" / "[TODO-01]" -> "TODO-01" and deduplicate repeated IDs -> aw.todo#TODO-01
             tp_new = assert_outcome_ok(
                 self, cli.call(td_prom, TodoPromoteInput(todo_ids=("1", "[TODO-01]"), slug="fix_typo"))
             )
             self.assertTrue(tp_new.created_new)
-            self.assertEqual(tp_new.added_steps.count("aw.todo@TODO-01"), 1)
+            self.assertEqual(tp_new.added_steps.count("aw.todo#TODO-01"), 1)
             tp_app = assert_outcome_ok(self, cli.call(td_prom, TodoPromoteInput(todo_ids=("TODO-2",))))
             self.assertFalse(tp_app.created_new)
+            self.assertEqual(tp_app.added_steps, ("aw.todo#TODO-02",))
 
-            # Complete discuss_init.md, then aw.todo@TODO-01 should report IN_PROGRESS until checked [x]
+            # Complete discuss_init.md, then aw.todo#TODO-01 should report IN_PROGRESS until checked [x]
             pdir = self.sandbox.project_dir / "plans" / tp_new.plan_rel
             (pdir / "discuss_init.md").write_text(
                 "# Discuss\n\n## 1. 背景與問題定義\nFix.\n\n## 2. 決策紀錄與確認清單\n- [x] Go.\n",
@@ -525,7 +562,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             )
             c_inprog = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
             self.assertEqual(c_inprog.verdict, "IN_PROGRESS")
-            self.assertEqual(c_inprog.frontier_step, "aw.todo@TODO-01")
+            self.assertEqual(c_inprog.frontier_step, "aw.todo#TODO-01")
             todo_md = rm_dir / "TODO.md"
             todo_md.write_text(todo_md.read_text(encoding="utf-8").replace("- [ ] **TODO-01**", "- [x] **TODO-01**"), encoding="utf-8")
             # Completed [x] TODO item cannot be promoted again
@@ -533,8 +570,8 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
                 self, cli.call(td_prom, TodoPromoteInput(todo_ids=("1",), slug="dup_done")), ErrorCode.BUSINESS_FAILURE
             )
             c_pass1 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
-            self.assertEqual(c_pass1.passed_steps, ("aw.todo@TODO-01",))
-            self.assertEqual(c_pass1.frontier_step, "aw.todo@TODO-02")
+            self.assertEqual(c_pass1.passed_steps, ("aw.todo#TODO-01",))
+            self.assertEqual(c_pass1.frontier_step, "aw.todo#TODO-02")
 
             # Zero-footprint optional queue: empty leaves no QUEUE.md; pop/remove deletes QUEUE.md when empty
             q_file = rm_dir / "QUEUE.md"
@@ -554,6 +591,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
     def test_parameterless_research_revision_gate_and_status_diagnostics(self) -> None:
         new_ref = TaskRef(TaskId("agents-workflow.plan_new"), PlanNewInput, PlanMutationOutput)
+        add_ref = TaskRef(TaskId("agents-workflow.plan_add"), PlanMutateStepsInput, PlanMutationOutput)
         chk_ref = TaskRef(TaskId("agents-workflow.plan_check"), PlanSelectorInput, PlanCheckOutput)
         st_ref = TaskRef(TaskId("agents-workflow.plan_status"), Empty, PlanStatusOutput)
         rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
@@ -561,12 +599,12 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
         with self.client() as cli:
             assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
 
-            # 1) Parameterless aw.research: frame..challenge pass, conclude stops WAITING_APPROVAL when §5 unchecked, then PASS
+            # 1) Parameterless aw.research: frame..challenge pass, conclude stops WAITING_APPROVAL when §5 unchecked, then IDLE -> CLOSED
             res_p = assert_outcome_ok(self, cli.call(new_ref, PlanNewInput(slug="bare_aw_res", steps=("aw.research",))))
             rdir = self.sandbox.project_dir / "plans" / res_p.plan_rel
             r_body = (
                 "# 深度技術與方案調研報告 (Research Report)\n\n"
-                "> **建立日期**：2026-12-21  \n> **狀態帳本**：[changelog.md](./changelog.md)  \n\n"
+                "> **建立日期**：2026-12-21  \n> **狀態帳本**：[plan.md](./plan.md)  \n\n"
                 "## 1. 命題拆解與評估判準\n\nProblem framing.\n\n"
                 "## 2. 現況基線與事實取證\n\nBaseline data.\n\n"
                 "## 3. 核心剖析與候選方案權衡\n\nOption comparison.\n\n"
@@ -574,15 +612,14 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
                 "## 5. 結論收斂與出口裁決\n\nExit 1.\n\n"
                 "- [ ] 確認開發者對最終調研結論與流轉出口之拍板裁決\n"
             )
-            # Custom '[待於 ...]' placeholder variants must be rejected by research gates (no false PASS)
             r_unfilled = r_body.replace(
                 "Problem framing.\n",
-                "- 目標：[待於 aw.research_frame 展開量化判準]\n",
+                "- 目標：[待於 aw.research-frame 展開量化判準]\n",
             )
             (rdir / "R01_topic.md").write_text(r_unfilled, encoding="utf-8")
             c_ph = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=res_p.plan_rel)))
             self.assertEqual(c_ph.verdict, "FAIL")
-            self.assertEqual(c_ph.frontier_step, "aw.research_frame")
+            self.assertEqual(c_ph.frontier_step, "aw.research-frame")
             self.assertTrue(any(i.category == "PLACEHOLDER" for i in c_ph.issues))
 
             (rdir / "R01_topic.md").write_text(r_body, encoding="utf-8")
@@ -592,9 +629,8 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             self.assertEqual(c_wait.status_label, "WAITING_APPROVAL")
             self.assertIn("[WAITING_APPROVAL]", c_wait.render_text())
             self.assertTrue(any(i.severity == "INFO" for i in c_wait.issues))
-            self.assertEqual(c_wait.frontier_step, "aw.research_conclude")
+            self.assertEqual(c_wait.frontier_step, "aw.research-conclude")
 
-            # Conflicting positional selector vs --plan option must fail cleanly
             assert_outcome_error(
                 self,
                 cli.call(chk_ref, PlanSelectorInput(selector="a", plan="b")),
@@ -602,27 +638,43 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             )
 
             (rdir / "R01_topic.md").write_text(r_body.replace("- [ ]", "- [x]"), encoding="utf-8")
-            c_all = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
-            self.assertTrue(c_all.completed)
-            self.assertEqual(c_all.passed_steps, ("aw.research_conclude",))
+            c_idle = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
+            self.assertFalse(c_idle.completed)
+            self.assertEqual(c_idle.plan_state, "IDLE")
+            self.assertEqual(c_idle.passed_steps, ("aw.research-conclude",))
 
-            st_done = assert_outcome_ok(self, cli.call(st_ref, Empty()))
-            self.assertTrue(any("[COMPLETED | 5/5] [HINT: ready to archive]" in r for r in st_done.rows))
+            st_idle = assert_outcome_ok(self, cli.call(st_ref, Empty()))
+            self.assertTrue(any("[IDLE: 5/5 - ready for plan add or aw.close]" in r for r in st_idle.rows))
 
-            # 2) aw.revision rejects blank fields / placeholders, IN_PROGRESS when unchecked, PASS when filled
-            rev_p = assert_outcome_ok(self, cli.call(new_ref, PlanNewInput(slug="rev_hard", steps=("aw.revision",))))
+            assert_outcome_ok(self, cli.call(add_ref, PlanMutateStepsInput(nodes=("aw.close",))))
+            c_closed = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
+            self.assertTrue(c_closed.completed)
+            self.assertEqual(c_closed.plan_state, "CLOSED")
+            st_closed = assert_outcome_ok(self, cli.call(st_ref, Empty()))
+            self.assertTrue(any("[CLOSED: 6/6 - ready to archive]" in r for r in st_closed.rows))
+
+            # 2) aw.revision@poc-lru#01 + aw.revision#02 monotonic #key & empty-field rejection
+            rev_p = assert_outcome_ok(
+                self, cli.call(new_ref, PlanNewInput(slug="rev_hard", steps=("aw.revision@poc-lru", "aw.revision")))
+            )
+            self.assertEqual(rev_p.added_or_changed, ("aw.revision@poc-lru#01", "aw.revision#02"))
             rev_dir = self.sandbox.project_dir / "plans" / rev_p.plan_rel
             c_blank = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
             self.assertEqual(c_blank.verdict, "FAIL")
             self.assertTrue(any(i.category == "EMPTY_FIELD" for i in c_blank.issues))
 
             (rev_dir / "revision_log.md").write_text(
-                "# 快速迭代紀錄書\n\n> **建立日期**：2026-12-21\n\n"
-                "### [REV-01] 修補邊界\n"
+                "# 快速迭代紀錄書\n\n> **建立日期**：2026-12-21\n> **狀態帳本**：[plan.md](./plan.md)\n\n"
+                "### [REV-01] poc-lru\n"
                 "- **異動檔案**：`foo.py`\n"
-                "- **變更摘要**：Fixed edge case.\n"
+                "- **變更摘要**：Built LRU prototype.\n"
                 "- **驗證結果**：Passed 3/3.\n"
-                "- [ ] 完成變更與回歸驗證\n",
+                "- [ ] 完成變更與回歸驗證\n\n"
+                "### [REV-02] 快速迭代推進\n"
+                "- **異動檔案**：`bar.py`\n"
+                "- **變更摘要**：Cleaned up edge cases.\n"
+                "- **驗證結果**：Passed 5/5.\n"
+                "- [x] 完成變更與回歸驗證\n",
                 encoding="utf-8",
             )
             self.assertEqual(assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput())).verdict, "IN_PROGRESS")
@@ -630,4 +682,117 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
                 (rev_dir / "revision_log.md").read_text(encoding="utf-8").replace("- [ ]", "- [x]"),
                 encoding="utf-8",
             )
-            self.assertTrue(assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput())).completed)
+            c_rev_idle = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
+            self.assertEqual(c_rev_idle.plan_state, "IDLE")
+            self.assertEqual(c_rev_idle.passed_steps, ("aw.revision@poc-lru#01", "aw.revision#02"))
+
+    @e2e_test
+    @test_timeout(90000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_sub_plan_jit_scaffolding_parent_link_and_close_lifecycle(self) -> None:
+        new_ref = TaskRef(TaskId("agents-workflow.plan_new"), PlanNewInput, PlanMutationOutput)
+        add_ref = TaskRef(TaskId("agents-workflow.plan_add"), PlanMutateStepsInput, PlanMutationOutput)
+        chk_ref = TaskRef(TaskId("agents-workflow.plan_check"), PlanSelectorInput, PlanCheckOutput)
+        arc_ref = TaskRef(TaskId("agents-workflow.plan_archive"), PlanArchiveInput, PlanArchiveOutput)
+        wfl_ref = TaskRef(TaskId("agents-workflow.workflow_list"), Empty, WorkflowInspectOutput)
+        gated_scope = frozenset({TaskId("agents-workflow.plan_archive")})
+
+        with self.client() as cli:
+            wfl = assert_outcome_ok(self, cli.call(wfl_ref, Empty()))
+            wfl_txt = wfl.render_text()
+            self.assertIn("[Workflows]", wfl_txt)
+            self.assertIn("[Standalone Steps]", wfl_txt)
+            self.assertIn("[Member Steps]", wfl_txt)
+
+            # 1) Create parent with 2 pre-planned sub-plans: engine (#01) JIT-scaffolded immediately, ui (#02) deferred!
+            parent = assert_outcome_ok(
+                self,
+                cli.call(new_ref, PlanNewInput(slug="umbrella", steps=("aw.sub-plan@engine", "aw.sub-plan@ui"))),
+            )
+            self.assertEqual(parent.added_or_changed, ("aw.sub-plan@engine#01", "aw.sub-plan@ui#02"))
+            pdir = self.sandbox.project_dir / "plans" / parent.plan_rel
+            sub1_dir = pdir / "sub_01_engine"
+            sub2_dir = pdir / "sub_02_ui"
+            self.assertTrue((sub1_dir / "plan.md").is_file())
+            self.assertFalse(sub2_dir.exists())
+            parent_md = (pdir / "plan.md").read_text(encoding="utf-8")
+            self.assertIn("[sub_01_engine/](./sub_01_engine/plan.md)", parent_md)
+
+            # Reject 3rd-level nesting via aw.sub-plan inside child
+            assert_outcome_error(
+                self,
+                cli.call(add_ref, PlanMutateStepsInput(nodes=("aw.sub-plan@too_deep",), plan=f"{parent.plan_rel}/sub_01_engine")),
+                ErrorCode.BUSINESS_FAILURE,
+            )
+
+            # Parent check holds at WAITING_SUB_PLAN while sub_01_engine is IDLE/ACTIVE
+            c_wait1 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=parent.plan_rel)))
+            self.assertEqual(c_wait1.verdict, "IN_PROGRESS")
+            self.assertEqual(c_wait1.status_label, "WAITING_SUB_PLAN")
+            self.assertEqual(c_wait1.frontier_step, "aw.sub-plan@engine#01")
+
+            # Add work + close to sub_01_engine, verify parent advances and JIT-scaffolds sub_02_ui!
+            sub1_rel = f"{parent.plan_rel}/sub_01_engine"
+            assert_outcome_ok(self, cli.call(add_ref, PlanMutateStepsInput(nodes=("aw.discuss", "aw.close"), plan=sub1_rel)))
+            (sub1_dir / "discuss_init.md").write_text(
+                "# 討論\n\n## 1. 背景與問題定義\nEngine scope.\n\n## 2. 決策紀錄與確認清單\n- [x] Approved.\n",
+                encoding="utf-8",
+            )
+            c_sub1 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=sub1_rel)))
+            self.assertEqual(c_sub1.plan_state, "CLOSED")
+
+            # Pre-create sub_02_ui via --parent BEFORE parent check (bidirectional bind to existing aw.sub-plan@ui#02!)
+            sub2_created = assert_outcome_ok(
+                self,
+                cli.call(new_ref, PlanNewInput(slug="ui", parent=parent.plan_rel, steps=("aw.discuss", "aw.close"))),
+            )
+            self.assertEqual(sub2_created.plan_rel, f"{parent.plan_rel}/sub_02_ui")
+            (sub2_dir / "discuss_init.md").write_text(
+                "# 討論\n\n## 1. 背景與問題定義\nUI scope.\n\n## 2. 決策紀錄與確認清單\n- [x] Approved.\n",
+                encoding="utf-8",
+            )
+            c_sub2 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=sub2_created.plan_rel)))
+            self.assertEqual(c_sub2.plan_state, "CLOSED")
+
+            # Parent check passes both sub-plans -> reaches IDLE
+            c_p_idle = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=parent.plan_rel)))
+            self.assertEqual(c_p_idle.plan_state, "IDLE")
+            self.assertEqual(c_p_idle.passed_steps, ("aw.sub-plan@engine#01", "aw.sub-plan@ui#02"))
+            assert_outcome_error(
+                self,
+                cli.call(arc_ref, PlanArchiveInput(selector=parent.plan_rel), approval_scope=gated_scope),
+                ErrorCode.BUSINESS_FAILURE,
+            )
+
+            # Close parent -> CLOSED, then reopen with aw.discuss@followup + aw.close#02!
+            assert_outcome_ok(self, cli.call(add_ref, PlanMutateStepsInput(nodes=("aw.close",), plan=parent.plan_rel)))
+            c_p_close1 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=parent.plan_rel)))
+            self.assertEqual(c_p_close1.plan_state, "CLOSED")
+            self.assertEqual(c_p_close1.passed_steps, ("aw.close",))
+
+            reopen = assert_outcome_ok(
+                self,
+                cli.call(add_ref, PlanMutateStepsInput(nodes=("aw.discuss@followup", "aw.close"), plan=parent.plan_rel)),
+            )
+            self.assertEqual(reopen.added_or_changed, ("aw.discuss@followup", "aw.close#02"))
+            (pdir / "discuss_followup.md").write_text(
+                "# 討論\n\n## 1. 背景與問題定義\nFollow-up.\n\n## 2. 決策紀錄與確認清單\n- [x] Done.\n",
+                encoding="utf-8",
+            )
+            # Dangling handoff.md must block aw.close#02
+            (pdir / "handoff.md").write_text("# stale\n", encoding="utf-8")
+            c_blocked = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=parent.plan_rel)))
+            self.assertEqual(c_blocked.verdict, "FAIL")
+            self.assertEqual(c_blocked.frontier_step, "aw.close#02")
+            (pdir / "handoff.md").unlink()
+
+            c_p_close2 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=parent.plan_rel)))
+            self.assertTrue(c_p_close2.completed)
+            self.assertEqual(c_p_close2.plan_state, "CLOSED")
+            self.assertEqual(c_p_close2.passed_steps, ("aw.close#02",))
+
+            arc = assert_outcome_ok(
+                self,
+                cli.call(arc_ref, PlanArchiveInput(selector=parent.plan_rel), approval_scope=gated_scope),
+            )
+            self.assertIn(parent.plan_rel, arc.archived_uri)

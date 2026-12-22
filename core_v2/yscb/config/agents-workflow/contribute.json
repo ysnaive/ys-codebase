@@ -6,7 +6,7 @@
       "uri": "config://agents-workflow/snippets/project_role.md"
     },
     {
-      "token": "TESTING_SOP_STANDARDS",
+      "token": "STANDARDS_TESTING_GUIDES",
       "mode": "below",
       "uri": "config://agents-workflow/snippets/testing_guide.md"
     }

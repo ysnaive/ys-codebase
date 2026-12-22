@@ -71,6 +71,8 @@ class SkillSpec:
 
     source: Optional[SemanticUri] = None
     apply_affix: bool = True
+    kind: Literal["command", "protocol", "standard", "manual", "how", "specialist", "meta"] = "command"
+    trigger: Literal["explicit", "passive", "hybrid"] = "explicit"
     references: Annotated[
         Mapping[str, SemanticUri],
         ContribField(merge=MergeStrategy.MERGE),
@@ -224,10 +226,14 @@ class StepOutputSpec:
 
 
 @dataclass(frozen=True, slots=True)
-class ActionNodeSpec:
-    """Six-field pure declarative workflow action node delegating hooks to @tasks."""
+class StepSpec:
+    """Pure declarative workflow step specification delegating hooks to @tasks."""
 
     title: str = ""
+    summary: str = ""
+    param: Literal["none", "optional", "required"] = "none"
+    param_hint: str = ""
+    standalone: bool = True
     refs: StepRefsSpec = field(default_factory=StepRefsSpec)
     outputs: Annotated[tuple[StepOutputSpec, ...], ContribField(merge=MergeStrategy.REPLACE)] = ()
     prepare: Optional[TaskId] = None
@@ -237,31 +243,34 @@ class ActionNodeSpec:
 
 @dataclass(frozen=True, slots=True)
 class WireSpec:
-    """Top-level topological wiring rule attaching `node` relative to anchors within `scope`."""
+    """Top-level topological wiring rule attaching `step` relative to anchors within `scope`."""
 
-    node: str
+    step: str
     after: tuple[str, ...] = ()
     before: tuple[str, ...] = ()
     scope: tuple[str, ...] = ("*",)
 
 
 @dataclass(frozen=True, slots=True)
-class CompositeNodeSpec:
-    """Pure named aggregation container composing ordered actions and sub-composites."""
+class WorkflowSpec:
+    """Pure named workflow container composing ordered steps and sub-workflows."""
 
     title: str = ""
     summary: str = ""
+    param: Literal["none", "optional", "required"] = "none"
+    param_hint: str = ""
     chain: Annotated[tuple[str, ...], ContribField(merge=MergeStrategy.EXTEND)] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class LedgerStepSnapshot:
-    """Parsed snapshot of a changelog.md section-1 step line."""
+    """Parsed snapshot of a plan.md §1 Timeline step line."""
 
     instance_id: str
-    action_id: str
-    param: Optional[str]
-    state: Literal["pending", "active", "passed", "skipped"]
+    step_id: str
+    param: Optional[str] = None
+    instance_key: Optional[str] = None
+    state: Literal["pending", "active", "passed", "skipped"] = "pending"
     summary: str = ""
     files: tuple[str, ...] = ()
 
@@ -280,20 +289,22 @@ class PlanGateIssue:
 
 @dataclass(frozen=True, slots=True)
 class PlanPrepareRequest:
-    """Context passed to a node's prepare @task during plan new/add/insert."""
+    """Context passed to a step's prepare @task during plan new/add/insert."""
 
     plan_dir: SemanticUri
-    action_id: str
+    step_id: str
     raw_param: Optional[str]
     outputs: tuple[StepOutputSpec, ...]
     ledger_steps: tuple[LedgerStepSnapshot, ...]
+    parent_plan: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
 class PlanPrepareResult:
-    """Output of prepare @task (resolved_param, initial summary/files, or blocking issues)."""
+    """Output of prepare @task (resolved_param, instance_key, initial summary/files, or blocking issues)."""
 
     resolved_param: Optional[str] = None
+    instance_key: Optional[str] = None
     summary: Optional[str] = None
     files: tuple[str, ...] = ()
     issues: tuple[PlanGateIssue, ...] = ()
@@ -301,14 +312,15 @@ class PlanPrepareResult:
 
 @dataclass(frozen=True, slots=True)
 class PlanGateRequest:
-    """Read-only context passed to a node's gates @task during plan check/archive."""
+    """Read-only context passed to a step's gates @task during plan check/archive."""
 
     plan_dir: SemanticUri
     instance_id: str
-    action_id: str
+    step_id: str
     param: Optional[str]
     outputs: tuple[StepOutputSpec, ...]
     ledger_steps: tuple[LedgerStepSnapshot, ...]
+    instance_key: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,10 +340,11 @@ class PlanResumeRequest:
 
     plan_dir: SemanticUri
     instance_id: str
-    action_id: str
+    step_id: str
     param: Optional[str]
     outputs: tuple[StepOutputSpec, ...]
     ledger_steps: tuple[LedgerStepSnapshot, ...]
+    instance_key: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,7 +391,7 @@ class AwStepPassedPayload:
 
     plan_dir: str
     instance_id: str
-    action_id: str
+    step_id: str
     files: tuple[str, ...] = ()
 
 
@@ -456,21 +469,21 @@ AW_PACKAGING_EXTENSION_POINTS: Final[tuple[ExtensionPointSpec[object], ...]] = (
 
 AW_WORKFLOW_EXTENSION_POINTS: Final[tuple[ExtensionPointSpec[object], ...]] = (
     ExtensionPointSpec(
-        name="actions",
-        payload_type=dict[str, ActionNodeSpec],
-        description="Reusable context-free functional step nodes.",
+        name="steps",
+        payload_type=dict[str, StepSpec],
+        description="Reusable context-free functional workflow step definitions.",
         merge_strategy=MergeStrategy.MERGE,
     ),
     ExtensionPointSpec(
-        name="composites",
-        payload_type=dict[str, CompositeNodeSpec],
-        description="Pure named aggregation containers composing actions and sub-composites.",
+        name="workflows",
+        payload_type=dict[str, WorkflowSpec],
+        description="Pure named workflow containers composing steps and sub-workflows.",
         merge_strategy=MergeStrategy.MERGE,
     ),
     ExtensionPointSpec(
         name="wires",
         payload_type=tuple[WireSpec, ...],
-        description="Orthogonal topological after/before wiring rules with global ('*') or composite-scoped activation.",
+        description="Orthogonal topological after/before wiring rules with global ('*') or workflow-scoped activation.",
         merge_strategy=MergeStrategy.EXTEND,
     ),
 )

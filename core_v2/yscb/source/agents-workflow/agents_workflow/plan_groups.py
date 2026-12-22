@@ -168,12 +168,12 @@ class QueueTaskGroup(TaskGroup):
 
 
 class WorkflowTaskGroup(TaskGroup):
-    """Inspect registered workflow actions and composite DAG pipelines."""
+    """Inspect registered workflow steps, workflows, and wiring rules."""
 
-    @task(cli=("workflow", "list"), summary="List registered workflow actions and composites", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    @task(cli=("workflow", "list"), summary="List registered workflows, steps, and wires", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def workflow_list(self, ctx: TaskContext) -> WorkflowInspectOutput:
         return run_workflow_list(ctx)
 
-    @task(cli=("workflow", "show"), summary="Flatten and preview a workflow action or composite DAG", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    @task(cli=("workflow", "show"), summary="Flatten and preview a workflow step or workflow DAG", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def workflow_show(self, req: WorkflowShowInput, ctx: TaskContext) -> WorkflowInspectOutput:
         return run_workflow_show(ctx, req)

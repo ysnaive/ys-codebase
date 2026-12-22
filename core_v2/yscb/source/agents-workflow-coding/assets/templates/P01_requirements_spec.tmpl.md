@@ -2,9 +2,9 @@
 
 > **建立日期**：[YYYY-MM-DD]  
 > **上游討論**：[待填寫：對應 discuss_*.md 路徑或「無」]  
-> **狀態帳本**：[changelog.md](./changelog.md)  
+> **計畫帳本**：[plan.md](./plan.md)  
 
-> **追溯契約**：本規格書宣告之所有活躍 `FR-XX`、`EC-XX`、`NFR-XX` 編號將於 `code.P04` 與 `code.P06` 接受 `@{task}("agents-workflow.plan_check")` 自動化 1:1 需求追溯核驗；已廢棄條目請以刪除線 `~~FR-XX~~` 標記而非直接刪號重編。
+> **追溯契約**：本規格書宣告之所有活躍 `FR-XX`、`EC-XX`、`NFR-XX` 編號將於 `code.p04` 與 `code.p06` 接受 `@{task}("agents-workflow.plan_check")` 自動化 1:1 需求追溯核驗；已廢棄條目請以刪除線 `~~FR-XX~~` 標記而非直接刪號重編。
 
 ---
 

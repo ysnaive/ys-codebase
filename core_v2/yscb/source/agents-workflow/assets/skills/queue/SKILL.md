@@ -10,7 +10,7 @@ description: 管理零足跡選配任務排程佇列（QUEUE.md），支援 list
 ## 1. 與 `todo` / `roadmap` 之職責分界
 
 - **@{skill}("queue")（短期排程序列）**：純粹維護「接下來依序要做什麼」的動態優先順序清單，項目取用完畢即自動物理刪除 `QUEUE.md`，維持**零足跡**。
-- **@{skill}("todo")（微觀待辦帳本）**：以單調遞增 `TODO-XX` 持久化追蹤技術債與局部待辦，支援 `todo promote` 綁定至計畫帳本。
+- **@{skill}("todo")（微觀待辦帳本）**：以單調遞增 `TODO-XX` 持久化追蹤技術債與局部待辦，支援 `todo promote` 綁定至 `plan.md` 帳本。
 - **@{skill}("roadmap")（長期策略儲備）**：存放遠期跨模組抽象藍圖提案（`{topic}.md`），不存放日常執行排程。
 
 ## 2. CLI 指令速查表

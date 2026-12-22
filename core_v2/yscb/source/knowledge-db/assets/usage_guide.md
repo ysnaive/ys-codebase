@@ -1,4 +1,4 @@
-- **混合語意檢索、詞典與文檔治理 (`knowledge-db` / `kdb`)**：
+- **混合語意檢索、詞典與文檔治理 (`knowledge-db` / `kdb`，操作手冊見 @{skill}("manual-kdb"))**：
   - 混合語意檢索：`@{task}("knowledge-db.search") "<query>" [-s|-d|--simple] [--ftype=md] [--space=<id>]`
   - 領域術語釋義與編修：`@{task}("knowledge-db.means") "<term>"`、`@{task}("knowledge-db.lexicon_list")`、`@{task}("knowledge-db.lexicon_add")`
   - 託管文檔盤點與檢核：`@{task}("knowledge-db.docs_list")`、`@{task}("knowledge-db.docs_check") [--strict]`

@@ -2,7 +2,7 @@
 
 > **凍結時間**：[YYYY-MM-DD HH:MM]  
 > **當前前線步階**：[待填寫：目前所在步階 ID，如 aw.discuss@init]  
-> **狀態帳本**：[changelog.md](./changelog.md)  
+> **狀態帳本**：[plan.md](./plan.md)  
 
 > **閱後即焚交接機制**：本檔專供跨對話交接暫存高密度上下文；新對話執行 `@{task}("agents-workflow.plan_resume")` 讀取後系統將自動焚毀清除本檔並推進至後續步階，請勿將長期規格僅留存於此處。
 

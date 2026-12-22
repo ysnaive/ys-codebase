@@ -238,7 +238,7 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
             json.dumps(
                 {
                     "skills": {"donor-skill": {"source": "module.source://donor_mod/assets/skills/donor-skill"}},
-                    "actions": {
+                    "steps": {
                         "donor.step": {
                             "gates": ["donor_mod.nonexistent_gate"],
                         }
@@ -392,17 +392,17 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
                             "stage": "stage2",
                         }
                     },
-                    "actions": {
-                        "bad_wf.a": {"title": "A"},
-                        "bad_wf.b": {"title": "B"},
+                    "steps": {
+                        "bad-wf.a": {"title": "A"},
+                        "bad-wf.b": {"title": "B"},
                     },
-                    "composites": {
-                        "bad_wf.loop_a": {"title": "Loop A", "chain": ["bad_wf.loop_b"]},
-                        "bad_wf.loop_b": {"title": "Loop B", "chain": ["bad_wf.loop_a"]},
-                        "bad_wf.wired_cycle": {"title": "Wired", "chain": ["bad_wf.a", "bad_wf.b"]},
+                    "workflows": {
+                        "bad-wf.loop-a": {"title": "Loop A", "chain": ["bad-wf.loop-b"]},
+                        "bad-wf.loop-b": {"title": "Loop B", "chain": ["bad-wf.loop-a"]},
+                        "bad-wf.wired-cycle": {"title": "Wired", "chain": ["bad-wf.a", "bad-wf.b"]},
                     },
                     "wires": [
-                        {"node": "bad_wf.a", "after": ["bad_wf.b"], "scope": ["bad_wf.wired_cycle"]},
+                        {"step": "bad-wf.a", "after": ["bad-wf.b"], "scope": ["bad-wf.wired-cycle"]},
                     ],
                 },
                 indent=2,
@@ -435,11 +435,11 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
             )
             wf_fails = [f for f in v_out.findings if f.rule_id == "AW_WORKFLOW_INVALID" and f.severity == "FAIL"]
             self.assertTrue(
-                any("bad_wf.loop_a" in f.message and "cycle" in f.message.lower() for f in wf_fails),
-                f"Expected composite nesting cycle finding, got {wf_fails}",
+                any("bad-wf.loop-a" in f.message and "cycle" in f.message.lower() for f in wf_fails),
+                f"Expected workflow nesting cycle finding, got {wf_fails}",
             )
             self.assertTrue(
-                any("bad_wf.wired_cycle" in f.message and "cycle" in f.message.lower() for f in wf_fails),
+                any("bad-wf.wired-cycle" in f.message and "cycle" in f.message.lower() for f in wf_fails),
                 f"Expected wire DAG cycle finding, got {wf_fails}",
             )
             self.assertFalse(

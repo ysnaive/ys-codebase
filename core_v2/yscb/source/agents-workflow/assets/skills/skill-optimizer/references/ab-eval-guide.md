@@ -41,7 +41,7 @@
     "split": "validation",
     "query": "我有一個全新快取優化需求想立項開新計畫，幫我挑合適的工作流",
     "should_trigger": false,
-    "rationale": "Near-miss 干擾題：雖含『計畫』關鍵字，但屬開立新計畫，應命中 new-plan"
+    "rationale": "Near-miss 干擾題：雖含『計畫』關鍵字，但屬開立新計畫，應命中 plan"
   }
 ]
 ```

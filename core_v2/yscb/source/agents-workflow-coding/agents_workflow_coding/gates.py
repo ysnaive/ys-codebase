@@ -1,4 +1,4 @@
-"""Nine pure-SDK read-only plan gate implementations for agents-workflow-coding 2.0."""
+"""Ten pure-SDK read-only plan gate implementations for agents-workflow-coding 2.0."""
 
 from __future__ import annotations
 
@@ -29,6 +29,14 @@ _CHECKED_UX_VERDICT_RE: Final[re.Pattern[str]] = re.compile(
     re.MULTILINE,
 )
 _MAJOR_OR_CRITICAL_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:Major|Critical)\b", re.IGNORECASE)
+_FENCE_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"(?m)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$", re.DOTALL)
+_HTML_COMMENT_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"<!--.*?-->", re.DOTALL)
+_STRIKE_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"~~.*?~~", re.DOTALL)
+_REV_ID_RE: Final[re.Pattern[str]] = re.compile(r"\bREV-\d{2,}\b")
+_REV_H3_RE: Final[re.Pattern[str]] = re.compile(r"^###\s+\[(REV-\d{2,})\](.*)$")
+_BULLET_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\S")
+_EMPTY_FIELD_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+(?:\*\*([^*]+)\*\*|([^：:\n]+?))[：:]\s*$")
+_CHECKED_BOX_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[xX]\]\s+", re.MULTILINE)
 _SPLIT_TEMPLATES: Final[dict[int, str]] = {
     1: "P01_requirements_spec.tmpl.md",
     2: "P02_architecture_plan.tmpl.md",
@@ -158,7 +166,7 @@ def _verify_phase_carrier(
 
 
 def _extract_p01_text(ctx: TaskContext, req: PlanGateRequest) -> tuple[Optional[str], Optional[str]]:
-    p01_files = next((s.files for s in req.ledger_steps if s.action_id == "code.P01" and s.files), ())
+    p01_files = next((s.files for s in req.ledger_steps if s.step_id == "code.p01" and s.files), ())
     if p01_files:
         u = req.plan_dir.join(p01_files[0])
         if ctx.vfs.exists(u):
@@ -411,11 +419,28 @@ def run_gate_p06(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
             ),
         )
 
-    p01_name, p01_text = _extract_p01_text(ctx, req)
-    if p01_name and p01_text:
-        missing_ids = sorted(extract_active_requirement_ids(p01_text) - extract_active_requirement_ids(test_text))
-        if missing_ids:
-            joined = ", ".join(missing_ids)
+    has_p01 = any(st.step_id == "code.p01" for st in req.ledger_steps)
+    has_iterate_dev = any(st.step_id == "code.iterate-dev" for st in req.ledger_steps)
+    if not has_p01 and has_iterate_dev:
+        rev_uri = req.plan_dir.join("revision_log.md")
+        if not ctx.vfs.exists(rev_uri):
+            return PlanGateResult(
+                status="FAIL",
+                files=("P06_test_plan.md",),
+                issues=(
+                    PlanGateIssue(
+                        file="revision_log.md",
+                        category="TRACEABILITY",
+                        message="Missing 'revision_log.md' required for code.iterate-dev REV-XX traceability.",
+                        fix_hint="Ensure 'revision_log.md' from code.iterate-dev exists before verifying code.p06.",
+                    ),
+                ),
+            )
+        expected_revs = _extract_active_rev_ids(ctx.vfs.read_text(rev_uri))
+        covered_revs = _extract_active_rev_ids(md_out.section_bodies.get("1", ""))
+        missing_revs = sorted(expected_revs - covered_revs)
+        if missing_revs:
+            joined = ", ".join(missing_revs)
             return PlanGateResult(
                 status="FAIL",
                 files=("P06_test_plan.md",),
@@ -423,11 +448,29 @@ def run_gate_p06(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
                     PlanGateIssue(
                         file="P06_test_plan.md",
                         category="TRACEABILITY",
-                        message=f"Requirement IDs from '{p01_name}' are missing in P06_test_plan.md: {joined}.",
+                        message=f"Iteration IDs from 'revision_log.md' are missing in P06_test_plan.md §1: {joined}.",
                         fix_hint=f"Map {joined} into P06_test_plan.md §1 test cases.",
                     ),
                 ),
             )
+    else:
+        p01_name, p01_text = _extract_p01_text(ctx, req)
+        if p01_name and p01_text:
+            missing_ids = sorted(extract_active_requirement_ids(p01_text) - extract_active_requirement_ids(test_text))
+            if missing_ids:
+                joined = ", ".join(missing_ids)
+                return PlanGateResult(
+                    status="FAIL",
+                    files=("P06_test_plan.md",),
+                    issues=(
+                        PlanGateIssue(
+                            file="P06_test_plan.md",
+                            category="TRACEABILITY",
+                            message=f"Requirement IDs from '{p01_name}' are missing in P06_test_plan.md: {joined}.",
+                            fix_hint=f"Map {joined} into P06_test_plan.md §1 test cases.",
+                        ),
+                    ),
+                )
 
     non_s3_unchecked = sum(cnt for sec_k, cnt in md_out.unchecked_by_section.items() if sec_k != "3")
     if non_s3_unchecked > 0:
@@ -506,7 +549,7 @@ def run_gate_p07(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
 def _find_research_file(ctx: TaskContext, req: PlanGateRequest) -> Optional[str]:
     if req.param is not None:
         for st in reversed(req.ledger_steps):
-            if st.action_id == "aw.research_frame" and st.param == req.param and st.files:
+            if st.step_id == "aw.research-frame" and st.param == req.param and st.files:
                 return st.files[0]
         topic = req.param.strip()
         if topic and ctx.vfs.exists(req.plan_dir):
@@ -519,12 +562,12 @@ def _find_research_file(ctx: TaskContext, req: PlanGateRequest) -> Optional[str]
     # Parameterless fallback (e.g. `code.research` invoked without `@topic`)
     cur_idx = next((i for i, st in enumerate(req.ledger_steps) if st.instance_id == req.instance_id), len(req.ledger_steps))
     for st in reversed(req.ledger_steps[:cur_idx]):
-        if st.action_id == "aw.research_frame" and st.files:
+        if st.step_id == "aw.research-frame" and st.files:
             for fn in st.files:
                 if fn.startswith("R") and fn.endswith(".md"):
                     return fn
     for st in reversed(req.ledger_steps):
-        if st.action_id == "aw.research_frame" and st.files:
+        if st.step_id == "aw.research-frame" and st.files:
             for fn in st.files:
                 if fn.startswith("R") and fn.endswith(".md"):
                     return fn
@@ -600,4 +643,164 @@ def run_gate_r_impact(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
         section_key="4",
         required_heading_hint="衝擊",
         pass_summary="完成架構相容性與呼叫端衝擊預檢",
+    )
+
+
+def _extract_active_rev_ids(text: str) -> frozenset[str]:
+    """Extract active REV-XX IDs after stripping code fences, HTML comments, and strikethrough."""
+    cleaned = _FENCE_STRIP_RE.sub("", text)
+    cleaned = _HTML_COMMENT_STRIP_RE.sub("", cleaned)
+    cleaned = _STRIKE_STRIP_RE.sub("", cleaned)
+    return frozenset(_REV_ID_RE.findall(cleaned))
+
+
+def _verify_iterate_rev_sections(sec1_text: str) -> tuple[PlanGateIssue, ...]:
+    """Ensure §1 contains >=1 '### [REV-XX]' section and each has non-empty bullet fields."""
+    rev_sections: list[tuple[str, list[str]]] = []
+    cur_rev: Optional[str] = None
+    cur_lines: list[str] = []
+    in_fence = False
+
+    for raw_ln in sec1_text.splitlines():
+        stripped = raw_ln.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            if cur_rev is not None:
+                cur_lines.append(raw_ln)
+            continue
+        if not in_fence and raw_ln.startswith("### "):
+            if cur_rev is not None:
+                rev_sections.append((cur_rev, cur_lines))
+                cur_rev = None
+                cur_lines = []
+            m_rev = _REV_H3_RE.match(raw_ln.strip())
+            if m_rev is not None:
+                cur_rev = m_rev.group(1)
+                cur_lines = []
+            continue
+        if cur_rev is not None:
+            cur_lines.append(raw_ln)
+
+    if cur_rev is not None:
+        rev_sections.append((cur_rev, cur_lines))
+
+    if not rev_sections:
+        return (
+            PlanGateIssue(
+                file="revision_log.md",
+                category="SECTION_STRUCTURE",
+                message="No '### [REV-XX]' iteration record found in §1 of revision_log.md.",
+                fix_hint="Add at least one '### [REV-01] <goal>' section with modified files, summary, and verification results in §1.",
+            ),
+        )
+
+    issues: list[PlanGateIssue] = []
+    for rev_id, body_lines in rev_sections:
+        has_non_empty_bullet = False
+        rev_empty_fields = 0
+        sec_in_fence = False
+        for idx, ln in enumerate(body_lines):
+            stripped = ln.strip()
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                sec_in_fence = not sec_in_fence
+                continue
+            if sec_in_fence:
+                continue
+            m_empty = _EMPTY_FIELD_LINE_RE.match(ln)
+            if m_empty is not None:
+                has_sub = False
+                for nxt in body_lines[idx + 1 :]:
+                    if not nxt.strip():
+                        continue
+                    if nxt.startswith(("  ", "\t")) and not nxt.lstrip().startswith("###"):
+                        has_sub = True
+                    break
+                if has_sub:
+                    has_non_empty_bullet = True
+                else:
+                    rev_empty_fields += 1
+                    fname = (m_empty.group(1) or m_empty.group(2) or "").strip()
+                    issues.append(
+                        PlanGateIssue(
+                            file="revision_log.md",
+                            category="EMPTY_FIELD",
+                            message=f"Iteration section '[{rev_id}]' has empty field '{fname}'.",
+                            fix_hint=f"Fill in concrete details for '{fname}' under '[{rev_id}]'.",
+                        )
+                    )
+                continue
+            if _BULLET_LINE_RE.match(ln) is not None:
+                has_non_empty_bullet = True
+
+        if not has_non_empty_bullet and rev_empty_fields == 0:
+            issues.append(
+                PlanGateIssue(
+                    file="revision_log.md",
+                    category="EMPTY",
+                    message=f"Iteration section '[{rev_id}]' has no bullet content.",
+                    fix_hint=f"Add bullet entries (異動檔案 / 變更摘要 / 實機驗證結果) under '[{rev_id}]'.",
+                )
+            )
+    return tuple(issues)
+
+
+def run_gate_iterate_dev(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Verify code.iterate-dev revision_log.md short-cycle records and §2 developer handoff gate."""
+    rev_uri = req.plan_dir.join("revision_log.md")
+    if not ctx.vfs.exists(rev_uri):
+        return PlanGateResult(status="NOT_STARTED")
+    md_out, call_errs = _call_verify_md(
+        ctx,
+        rev_uri,
+        "iterate_revision_log.tmpl.md",
+        is_sub_plan=_is_sub_plan_dir(req.plan_dir),
+    )
+    if call_errs or md_out is None:
+        return PlanGateResult(status="FAIL", files=("revision_log.md",), issues=call_errs)
+    if md_out.issues:
+        return PlanGateResult(status="FAIL", files=("revision_log.md",), issues=(*md_out.issues, *md_out.warnings))
+
+    rev_issues = _verify_iterate_rev_sections(md_out.section_bodies.get("1", ""))
+    if rev_issues:
+        return PlanGateResult(status="FAIL", files=("revision_log.md",), issues=(*rev_issues, *md_out.warnings))
+
+    if md_out.unchecked_by_section.get("2", 0) > 0:
+        return PlanGateResult(
+            status="IN_PROGRESS",
+            status_label="WAITING_APPROVAL",
+            files=("revision_log.md",),
+            issues=(
+                PlanGateIssue(
+                    file="revision_log.md",
+                    category="SIGN_OFF",
+                    message="High-frequency short-cycle iteration in progress; awaiting §2 handoff confirmation.",
+                    fix_hint="Confirm iteration completion with developer and check off '- [x]' in §2 to enter code.p06.",
+                    severity="INFO",
+                ),
+                *md_out.warnings,
+            ),
+            summary="高頻短循環迭代進行中，待開發者勾選結束確認項進入 code.p06",
+        )
+
+    sec2_text = md_out.section_bodies.get("2", "")
+    if _CHECKED_BOX_RE.search(sec2_text) is None:
+        return PlanGateResult(
+            status="FAIL",
+            files=("revision_log.md",),
+            issues=(
+                PlanGateIssue(
+                    file="revision_log.md",
+                    category="SIGN_OFF",
+                    message="§2 handoff gate is missing a checked '- [x]' confirmation checkbox.",
+                    fix_hint="Restore and check off '- [x] 開發者確認高頻迭代結束，進入 code.p06 驗收' in §2.",
+                ),
+                *md_out.warnings,
+            ),
+        )
+
+    return PlanGateResult(
+        status="PASS",
+        summary="特別授權高頻短循環迭代完成，移交 code.p06 驗收",
+        files=("revision_log.md",),
+        issues=md_out.warnings,
     )

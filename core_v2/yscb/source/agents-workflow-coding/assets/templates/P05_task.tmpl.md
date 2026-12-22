@@ -1,7 +1,7 @@
 # 實作任務清單與偏差紀錄 (Implementation Tasks & Deviations)
 
 > **建立日期**：[YYYY-MM-DD]  
-> **狀態帳本**：[changelog.md](./changelog.md)  
+> **計畫帳本**：[plan.md](./plan.md)  
 
 > **實作與品質紅線**：嚴守 `CodeQualityStandards.md`（`D1~D5` 品質基準、嚴禁靜默吞錯與敷衍修補、嚴禁於生產註解或 Docstring 殘留 `FR-XX`/`EC-XX`/`DR-XX` 等工單編號）；每完成一項即刻勾選 `- [x]`。
 

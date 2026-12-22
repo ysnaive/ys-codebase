@@ -47,8 +47,9 @@ except ImportError:
     @dataclass(frozen=True, slots=True)
     class _FallbackLedgerStepSnapshot:
         instance_id: str
-        action_id: str
+        step_id: str
         param: Optional[str] = None
+        instance_key: Optional[str] = None
         state: Literal["pending", "active", "passed", "skipped"] = "pending"
         summary: str = ""
         files: tuple[str, ...] = ()
@@ -66,8 +67,9 @@ except ImportError:
     class _FallbackPlanGateRequest:
         plan_dir: str
         instance_id: str
-        action_id: str
+        step_id: str
         param: Optional[str] = None
+        instance_key: Optional[str] = None
         ledger_steps: tuple[_FallbackLedgerStepSnapshot, ...] = ()
 
     @dataclass(frozen=True, slots=True)

@@ -31,11 +31,20 @@ from .markdown_verifier import (
     _overlaps_any,
     verify_markdown_document,
 )
-from .plan_ledger import utc_now_label
+from .plan_ledger import (
+    PLAN_LEDGER_FILENAME,
+    classify_plan_state,
+    normalize_single_frontier,
+    parse_plan_ledger,
+    utc_now_label,
+)
 
 _REV_NUM_RE: Final[re.Pattern[str]] = re.compile(r"^REV-(\d+)$")
 _SEQ_NUM_RE: Final[re.Pattern[str]] = re.compile(r"^(\d+)$")
 _R_FILE_RE: Final[re.Pattern[str]] = re.compile(r"^R(\d{2,})_(.+)\.md$")
+_SUB_DIR_SLUG_RE: Final[re.Pattern[str]] = re.compile(r"^sub_(\d{2})_(.+)$")
+_SLUG_CLEAN_RE: Final[re.Pattern[str]] = re.compile(r"[^a-zA-Z0-9_-]+")
+_TODO_NUM_RE: Final[re.Pattern[str]] = re.compile(r"^(?:TODO-)?(\d+)$")
 _UNCHECKED_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[ \]\s+", re.MULTILINE)
 _EMPTY_FIELD_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\*\*([^*]+)\*\*[：:]\s*$")
 
@@ -107,10 +116,10 @@ def run_scaffold_outputs(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepa
         return PlanPrepareResult(
             issues=(
                 PlanGateIssue(
-                    file=req.action_id,
+                    file=req.step_id,
                     category="MISSING_PARAM",
-                    message=f"Action '{req.action_id}' requires an instance parameter '@<param>'.",
-                    fix_hint=f"Pass '{req.action_id}@<param>' when running plan new/add/insert.",
+                    message=f"Step '{req.step_id}' requires an instance parameter '@<param>'.",
+                    fix_hint=f"Pass '{req.step_id}@<param>' when running plan new/add/insert.",
                 ),
             )
         )
@@ -122,7 +131,7 @@ def run_scaffold_outputs(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepa
             tmpl_text = _read_template_or_fallback(
                 ctx,
                 out.template,
-                f"# {fname}\n\n> 建立日期：{utc_now_label()}\n> 狀態帳本：[changelog.md](./changelog.md)\n\n## 1. 內容\n\n- [ ] 待辦項\n",
+                f"# {fname}\n\n> 建立日期：{utc_now_label()}\n> 狀態帳本：[plan.md](./plan.md)\n\n## 1. 內容\n\n- [ ] 待辦項\n",
             )
             ctx.vfs.write_text(file_uri, tmpl_text)
         bound_files.append(fname)
@@ -180,7 +189,7 @@ def run_prepare_discuss(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepar
             (
                 f"# 目標對齊與決策討論 ({resolved})\n\n"
                 f"> 建立日期：{utc_now_label()}\n"
-                "> 狀態帳本：[changelog.md](./changelog.md)\n\n"
+                "> 狀態帳本：[plan.md](./plan.md)\n\n"
                 "## 1. 背景與目標\n\n- 待補充\n\n"
                 "## 2. 決策紀錄 (DR)\n\n- [ ] 確認核心決策與排除邊界\n"
             ),
@@ -243,21 +252,27 @@ def run_check_discuss(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
 
 
 def run_prepare_revision(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepareResult:
-    """Prepare aw.revision: auto-increment REV-0N and append ### [REV-0N] section to revision_log.md."""
-    if req.raw_param:
-        resolved = req.raw_param
-    else:
-        max_n = 0
-        for st in req.ledger_steps:
-            if st.action_id == "aw.revision" and st.param:
-                m = _REV_NUM_RE.match(st.param)
-                if m is not None:
-                    max_n = max(max_n, int(m.group(1)))
-        resolved = f"REV-{max_n + 1:02d}"
+    """Prepare aw.revision: always assign monotonic #01/#02 and append ### [REV-NN] to revision_log.md."""
+    max_n = 0
+    for st in req.ledger_steps:
+        if st.step_id != "aw.revision":
+            continue
+        if st.instance_key:
+            m_seq = _SEQ_NUM_RE.match(st.instance_key)
+            if m_seq is not None:
+                max_n = max(max_n, int(m_seq.group(1)))
+                continue
+        if st.param:
+            m_rev = _REV_NUM_RE.match(st.param)
+            if m_rev is not None:
+                max_n = max(max_n, int(m_rev.group(1)))
+    key = f"{max_n + 1:02d}"
+    resolved_param = req.raw_param.strip() if (req.raw_param and req.raw_param.strip()) else None
+    heading = f"### [REV-{key}] {resolved_param}" if resolved_param else f"### [REV-{key}] 快速迭代推進"
 
     rev_uri = req.plan_dir.join("revision_log.md")
     section_block = (
-        f"\n### [{resolved}] 快速迭代推進\n"
+        f"\n{heading}\n"
         "- **異動檔案**：\n"
         "- **變更摘要**：\n"
         "- **驗證結果**：\n"
@@ -267,15 +282,21 @@ def run_prepare_revision(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepa
         header = (
             "# 快速迭代紀錄書 (Revision Log)\n\n"
             f"> 建立日期：{utc_now_label()}\n"
-            "> 狀態帳本：[changelog.md](./changelog.md)\n\n"
+            "> 狀態帳本：[plan.md](./plan.md)\n\n"
             "## 1. 迭代紀錄清單\n"
         )
         ctx.vfs.write_text(rev_uri, header + section_block)
     else:
         existing = ctx.vfs.read_text(rev_uri)
-        if f"### [{resolved}]" not in existing:
+        if f"### [REV-{key}]" not in existing:
             ctx.vfs.write_text(rev_uri, existing.rstrip("\n") + "\n" + section_block)
-    return PlanPrepareResult(resolved_param=resolved, summary="快速迭代推進", files=("revision_log.md",))
+    summary = f"快速迭代推進（{resolved_param}）" if resolved_param else "快速迭代推進"
+    return PlanPrepareResult(
+        resolved_param=resolved_param,
+        instance_key=key,
+        summary=summary,
+        files=("revision_log.md",),
+    )
 
 
 def _check_revision_section_fields(sec_body: str, tag: str, start_line: int) -> list[PlanGateIssue]:
@@ -348,7 +369,12 @@ def run_check_revision(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult
         if scan_issues:
             return PlanGateResult(status="FAIL", files=("revision_log.md",), issues=scan_issues)
 
-    tag = f"### [{req.param}]" if req.param else "### ["
+    if req.instance_key:
+        tag = f"### [REV-{req.instance_key}]"
+    elif req.param:
+        tag = f"### [{req.param}]" if req.param.startswith("REV-") else f"### [REV-{req.param}]"
+    else:
+        tag = "### ["
     pos = text.find(tag)
     if pos < 0:
         return PlanGateResult(
@@ -379,17 +405,16 @@ def run_check_revision(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult
 
 
 def run_prepare_handoff(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepareResult:
-    """Prepare aw.handoff: auto-increment @01/@02 and scaffold handoff.md."""
-    if req.raw_param:
-        resolved = req.raw_param
-    else:
-        max_n = 0
-        for st in req.ledger_steps:
-            if st.action_id == "aw.handoff" and st.param:
-                m = _SEQ_NUM_RE.match(st.param)
-                if m is not None:
-                    max_n = max(max_n, int(m.group(1)))
-        resolved = f"{max_n + 1:02d}"
+    """Prepare aw.handoff: assign monotonic #01/#02 instance_key and scaffold handoff.md."""
+    max_n = 0
+    for st in req.ledger_steps:
+        if st.step_id != "aw.handoff":
+            continue
+        raw_seq = st.instance_key or st.param or ""
+        m = _SEQ_NUM_RE.match(raw_seq)
+        if m is not None:
+            max_n = max(max_n, int(m.group(1)))
+    key = f"{max_n + 1:02d}"
     h_uri = req.plan_dir.join("handoff.md")
     if not ctx.vfs.exists(h_uri):
         tmpl_uri = req.outputs[0].template if req.outputs else "template://handoff.tmpl.md"
@@ -399,13 +424,13 @@ def run_prepare_handoff(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepar
             (
                 "# 中斷現場交接快照 (Handoff)\n\n"
                 f"> 建立日期：{utc_now_label()}\n"
-                "> 狀態帳本：[changelog.md](./changelog.md)\n\n"
+                "> 狀態帳本：[plan.md](./plan.md)\n\n"
                 "## 1. 已完成事項\n\n- \n\n"
                 "## 2. 下一步行動\n\n- \n"
             ),
         )
         ctx.vfs.write_text(h_uri, body)
-    return PlanPrepareResult(resolved_param=resolved, summary="中斷現場凍結交接", files=("handoff.md",))
+    return PlanPrepareResult(resolved_param=None, instance_key=key, summary="中斷現場凍結交接", files=("handoff.md",))
 
 
 def run_check_handoff(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
@@ -458,25 +483,33 @@ def run_resume_handoff(ctx: TaskContext, req: PlanResumeRequest) -> PlanResumeRe
 
 
 def run_prepare_todo(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepareResult:
-    """Prepare hook for aw.todo: verify param ID and record lightweight binding without new file."""
+    """Prepare hook for aw.todo: normalize TODO-XX into instance_key (#TODO-XX) without new file."""
     _ = ctx
-    todo_id = (req.raw_param or "").strip()
-    if not todo_id:
+    raw = (req.raw_param or "").strip().strip("[]").strip().upper()
+    if not raw:
         raise YscbError(ErrorCode.CONFIG_INVALID, "aw.todo requires a param such as 'aw.todo@TODO-01'.")
+    m_num = _TODO_NUM_RE.match(raw)
+    if m_num is not None:
+        tid = f"TODO-{int(m_num.group(1)):02d}"
+    elif raw.startswith("TODO-"):
+        tid = raw
+    else:
+        tid = f"TODO-{raw}"
     return PlanPrepareResult(
-        resolved_param=todo_id,
-        summary=f"處理待辦 {todo_id}",
+        resolved_param=None,
+        instance_key=tid,
+        summary=f"處理待辦 {tid}",
         files=(),
     )
 
 
 def run_check_todo(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     """Gate hook for aw.todo: verify bound TODO entry exists and is marked completed in TODO.md."""
-    todo_id = (req.param or "").strip()
+    todo_id = (req.instance_key or req.param or "").strip()
     if not todo_id:
         return PlanGateResult(
             status="FAIL",
-            issues=(PlanGateIssue("TODO.md", "CONTRACT", "aw.todo step is missing @TODO-XX param.", "Use aw.todo@TODO-XX."),),
+            issues=(PlanGateIssue("TODO.md", "CONTRACT", "aw.todo step is missing #TODO-XX identifier.", "Use aw.todo@TODO-XX."),),
         )
     aw_cfg = ctx.load_config(AwConfig)
     todo_uri = aw_cfg.paths.roadmap.join("TODO.md")
@@ -530,7 +563,7 @@ def _find_research_report_file(ctx: TaskContext, req: PlanGateRequest) -> Option
                     return fn
     if req.param is not None:
         for st in reversed(req.ledger_steps):
-            if st.action_id.startswith("aw.research_") and st.param == req.param and st.files:
+            if st.step_id.startswith("aw.research-") and st.param == req.param and st.files:
                 for fn in st.files:
                     if fn.endswith(".md") and fn.startswith("R"):
                         return fn
@@ -545,12 +578,12 @@ def _find_research_report_file(ctx: TaskContext, req: PlanGateRequest) -> Option
     # Parameterless fallback (e.g. `aw.research` invoked without `@topic`)
     cur_idx = next((i for i, st in enumerate(req.ledger_steps) if st.instance_id == req.instance_id), len(req.ledger_steps))
     for st in reversed(req.ledger_steps[:cur_idx]):
-        if st.action_id == "aw.research_frame" and st.files:
+        if st.step_id == "aw.research-frame" and st.files:
             for fn in st.files:
                 if fn.endswith(".md") and fn.startswith("R"):
                     return fn
     for st in reversed(req.ledger_steps):
-        if st.action_id == "aw.research_frame" and st.files:
+        if st.step_id == "aw.research-frame" and st.files:
             for fn in st.files:
                 if fn.endswith(".md") and fn.startswith("R"):
                     return fn
@@ -566,7 +599,7 @@ def _find_research_report_file(ctx: TaskContext, req: PlanGateRequest) -> Option
 
 
 def run_prepare_research(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepareResult:
-    """Prepare hook for aw.research_frame: scaffold R{NN}_{topic}.md once per topic."""
+    """Prepare hook for aw.research-frame: scaffold R{NN}_{topic}.md once per topic."""
     topic = (req.raw_param or "topic").strip()
     clean_topic = re.sub(r"[^a-zA-Z0-9_-]+", "_", topic).strip("_") or "topic"
     existing: Optional[str] = None
@@ -583,7 +616,7 @@ def run_prepare_research(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepa
             "template://RXX_research_report.tmpl.md",
             (
                 f"# 技術調研報告：{topic}\n\n"
-                f"> 狀態帳本：[changelog.md](./changelog.md)\n\n"
+                "> 狀態帳本：[plan.md](./plan.md)\n\n"
                 "## 1. 命題定義與限制邊界 (Problem Statement & Constraints)\n\n[待填寫]\n\n"
                 "## 2. 現況盤點與事實證據 (Evidence & Baseline)\n\n[待填寫]\n\n"
                 "## 3. 候選方案對比矩陣 (Options Comparison)\n\n[待填寫]\n\n"
@@ -611,7 +644,7 @@ def _check_research_section(
         return PlanGateResult(
             status="NOT_STARTED",
             issues=(
-                PlanGateIssue("RXX_research.md", "MISSING_FILE", "Research report file R{NN}_{topic}.md not found.", "Scaffold via aw.research_frame prepare."),
+                PlanGateIssue("RXX_research.md", "MISSING_FILE", "Research report file R{NN}_{topic}.md not found.", "Scaffold via aw.research-frame prepare."),
             ),
         )
     target_u = req.plan_dir.join(fname)
@@ -697,25 +730,224 @@ def _check_research_section(
 
 
 def run_check_research_frame(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.research_frame: verify §1 Problem Statement."""
+    """Gate hook for aw.research-frame: verify §1 Problem Statement."""
     return _check_research_section(ctx, req, section_hint="1.", pass_label="完成命題定界")
 
 
 def run_check_research_evidence(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.research_evidence: verify §2 Evidence & Baseline."""
+    """Gate hook for aw.research-evidence: verify §2 Evidence & Baseline."""
     return _check_research_section(ctx, req, section_hint="2.", pass_label="完成事實蒐證")
 
 
 def run_check_research_analyze(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.research_analyze: verify §3 Options Comparison."""
+    """Gate hook for aw.research-analyze: verify §3 Options Comparison."""
     return _check_research_section(ctx, req, section_hint="3.", pass_label="完成方案對比")
 
 
 def run_check_research_challenge(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.research_challenge: verify §4 Feasibility & Risks."""
+    """Gate hook for aw.research-challenge: verify §4 Feasibility & Risks."""
     return _check_research_section(ctx, req, section_hint="4.", pass_label="完成風險驗證")
 
 
 def run_check_research_conclude(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.research_conclude: verify §5 Recommendation & Next Exit."""
+    """Gate hook for aw.research-conclude: verify §5 Recommendation & Next Exit."""
     return _check_research_section(ctx, req, section_hint="5.", pass_label="完成調研定論")
+
+
+def run_prepare_sub_plan(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepareResult:
+    """Prepare hook for aw.sub-plan: enforce max depth 2, allocate monotonic NN, and defer dir creation (JIT)."""
+    if req.parent_plan is not None:
+        return PlanPrepareResult(
+            issues=(
+                PlanGateIssue(
+                    file=PLAN_LEDGER_FILENAME,
+                    category="NESTING_LIMIT",
+                    message="Maximum plan nesting depth is 2; sub-plans cannot add aw.sub-plan.",
+                    fix_hint="Add sibling sub-plans under the top-level parent plan instead.",
+                ),
+            )
+        )
+    slug = _SLUG_CLEAN_RE.sub("_", (req.raw_param or "").strip()).strip("_")
+    if not slug:
+        return PlanPrepareResult(
+            issues=(
+                PlanGateIssue(
+                    file=PLAN_LEDGER_FILENAME,
+                    category="MISSING_PARAM",
+                    message="aw.sub-plan requires a non-empty '@<slug>' parameter.",
+                    fix_hint="Pass 'aw.sub-plan@<slug>' when adding a sub-plan step.",
+                ),
+            )
+        )
+    for st in req.ledger_steps:
+        if st.step_id == "aw.sub-plan" and st.param == slug:
+            return PlanPrepareResult(
+                issues=(
+                    PlanGateIssue(
+                        file=PLAN_LEDGER_FILENAME,
+                        category="DUPLICATE_SUB_PLAN",
+                        message=f"Sub-plan slug '{slug}' already exists in plan ledger.",
+                        fix_hint="Choose a distinct '@<slug>' for the new sub-plan.",
+                    ),
+                )
+            )
+
+    max_nn = 0
+    if ctx.vfs.exists(req.plan_dir):
+        for ent in sorted(ctx.vfs.iter_entries(req.plan_dir, recursive=False), key=lambda u: u.name):
+            est = ctx.vfs.stat(ent)
+            if not (est.exists and est.is_dir):
+                continue
+            m_sub = _SUB_DIR_SLUG_RE.match(ent.name)
+            if m_sub is None:
+                continue
+            nn_val = int(m_sub.group(1))
+            max_nn = max(max_nn, nn_val)
+            if m_sub.group(2) == slug and ctx.vfs.exists(ent.join(PLAN_LEDGER_FILENAME)):
+                nn_str = m_sub.group(1)
+                return PlanPrepareResult(
+                    resolved_param=slug,
+                    instance_key=nn_str,
+                    summary=f"子計畫 {slug}",
+                    files=(f"sub_{nn_str}_{slug}/{PLAN_LEDGER_FILENAME}",),
+                )
+
+    for st in req.ledger_steps:
+        if st.step_id == "aw.sub-plan" and st.instance_key:
+            m_seq = _SEQ_NUM_RE.match(st.instance_key)
+            if m_seq is not None:
+                max_nn = max(max_nn, int(m_seq.group(1)))
+
+    next_nn = f"{max_nn + 1:02d}"
+    return PlanPrepareResult(
+        resolved_param=slug,
+        instance_key=next_nn,
+        summary=f"子計畫 {slug}",
+        files=(),
+    )
+
+
+def run_check_sub_plan(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Gate hook for aw.sub-plan: wait until child sub_{NN}_{slug}/plan.md reaches CLOSED state."""
+    slug = (req.param or "").strip()
+    key = (req.instance_key or "").strip()
+    if not slug or not key:
+        return PlanGateResult(
+            status="FAIL",
+            issues=(
+                PlanGateIssue(
+                    file=PLAN_LEDGER_FILENAME,
+                    category="CONTRACT",
+                    message=f"Malformed aw.sub-plan instance '{req.instance_id}' (expected aw.sub-plan@<slug>#<NN>).",
+                    fix_hint="Re-add the sub-plan step via 'yscb aw plan add aw.sub-plan@<slug>'.",
+                ),
+            ),
+        )
+    sub_dir_name = f"sub_{key}_{slug}"
+    sub_rel_plan = f"{sub_dir_name}/{PLAN_LEDGER_FILENAME}"
+    sub_plan_uri = req.plan_dir.join(sub_dir_name).join(PLAN_LEDGER_FILENAME)
+    if not ctx.vfs.exists(sub_plan_uri):
+        return PlanGateResult(
+            status="IN_PROGRESS",
+            status_label="WAITING_SUB_PLAN",
+            summary=f"等待子計畫 {sub_dir_name} 初始化",
+            files=(),
+            issues=(
+                PlanGateIssue(
+                    file=sub_rel_plan,
+                    category="WAITING_SUB_PLAN",
+                    message=f"Child ledger '{sub_rel_plan}' does not exist yet.",
+                    fix_hint=f"Initialize child plan and run 'yscb aw plan add <step> -p .../{sub_dir_name}'.",
+                    severity="INFO",
+                ),
+            ),
+        )
+
+    child_ld = parse_plan_ledger(ctx.vfs.read_text(sub_plan_uri), fallback_name=sub_dir_name)
+    child_norm = normalize_single_frontier(child_ld.steps)
+    child_state = classify_plan_state(child_norm)
+    if child_state != "CLOSED":
+        f_step = next((s.instance_id for s in child_norm if s.state == "active"), None)
+        if not child_norm:
+            msg = f"Sub-plan '{sub_dir_name}' is IDLE (empty timeline; awaiting 'plan add')."
+        elif f_step is not None:
+            msg = f"Sub-plan '{sub_dir_name}' is {child_state} at frontier '{f_step}'."
+        else:
+            msg = f"Sub-plan '{sub_dir_name}' is {child_state} (awaiting 'aw.close')."
+        return PlanGateResult(
+            status="IN_PROGRESS",
+            status_label="WAITING_SUB_PLAN",
+            summary=f"等待子計畫 {sub_dir_name} 結案（{child_state}）",
+            files=(sub_rel_plan,),
+            issues=(
+                PlanGateIssue(
+                    file=sub_rel_plan,
+                    category="WAITING_SUB_PLAN",
+                    message=msg,
+                    fix_hint=f"Complete child '{sub_dir_name}' and pass 'aw.close' via 'yscb aw plan check'.",
+                    severity="INFO",
+                ),
+            ),
+        )
+    return PlanGateResult(status="PASS", summary=f"子計畫 {sub_dir_name} 已結案", files=(sub_rel_plan,))
+
+
+def run_prepare_close(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepareResult:
+    """Prepare hook for aw.close: first close has no #key; subsequent closes allocate monotonic #02/#03."""
+    _ = ctx
+    prior_closes = [st for st in req.ledger_steps if st.step_id == "aw.close"]
+    if not prior_closes:
+        inst_key: Optional[str] = None
+    else:
+        max_n = len(prior_closes)
+        for st in prior_closes:
+            if st.instance_key:
+                m_seq = _SEQ_NUM_RE.match(st.instance_key)
+                if m_seq is not None:
+                    max_n = max(max_n, int(m_seq.group(1)))
+        inst_key = f"{max_n + 1:02d}"
+    return PlanPrepareResult(resolved_param=None, instance_key=inst_key, summary="計畫結案守門", files=())
+
+
+def run_check_close(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Gate hook for aw.close: pure 0-file closing gate requiring prior completed work and no dangling handoff.md."""
+    cur_idx = next((i for i, st in enumerate(req.ledger_steps) if st.instance_id == req.instance_id), len(req.ledger_steps))
+    preceding = req.ledger_steps[:cur_idx]
+    issues: list[PlanGateIssue] = []
+    if not any(st.step_id != "aw.close" for st in preceding):
+        issues.append(
+            PlanGateIssue(
+                file=PLAN_LEDGER_FILENAME,
+                category="NO_PRIOR_WORK",
+                message="aw.close requires at least one preceding non-close step.",
+                fix_hint="Add and complete at least one work step before closing the plan.",
+            )
+        )
+    unfinished = [st.instance_id for st in preceding if st.state not in ("passed", "skipped")]
+    if unfinished:
+        issues.append(
+            PlanGateIssue(
+                file=PLAN_LEDGER_FILENAME,
+                category="PRECEDING_UNFINISHED",
+                message=f"Preceding step(s) are not finished: {', '.join(unfinished)}.",
+                fix_hint="Finish or override all preceding steps before passing aw.close.",
+            )
+        )
+    cur_step = req.ledger_steps[cur_idx] if cur_idx < len(req.ledger_steps) else None
+    is_historical_reopened_close = (
+        cur_step is not None
+        and cur_step.state == "passed"
+        and cur_idx < len(req.ledger_steps) - 1
+    )
+    if not is_historical_reopened_close and ctx.vfs.exists(req.plan_dir.join("handoff.md")):
+        issues.append(
+            PlanGateIssue(
+                file="handoff.md",
+                category="DANGLING_HANDOFF",
+                message="Dangling 'handoff.md' exists in plan directory.",
+                fix_hint="Consume via 'yscb aw plan resume' or delete stale handoff.md before closing.",
+            )
+        )
+    if issues:
+        return PlanGateResult(status="FAIL", files=(), issues=tuple(issues))
+    return PlanGateResult(status="PASS", summary="完成計畫結案守門", files=())

@@ -1,8 +1,7 @@
 # 目標對齊與決策討論 (Discussion & Decisions)
 
 > **建立日期**：[YYYY-MM-DD]  
-> **計畫類型**：[待填寫：Feature / Refactor / Bug Fix / Research / Docs / Governance]  
-> **狀態帳本**：[changelog.md](./changelog.md)  
+> **狀態帳本**：[plan.md](./plan.md)  
 
 ---
 

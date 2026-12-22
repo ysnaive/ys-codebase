@@ -8,7 +8,7 @@ description: 管理長期路線圖技術儲備提案（workflow.roadmap://），
 本技能管理位於 `@{path}("workflow.roadmap://")` 之長期技術儲備庫（`{topic}.md`，不含 `TODO.md` 與 `QUEUE.md`），提供成熟度盤點、抽象提案入庫與 `Consume-on-Promote` 物理晉升立項。
 
 > [!NOTE]
-> **邊界轉交**：近期具體待辦請用 @{skill}("todo")；排程順序請用 @{skill}("queue")；直接立項新任務請用 @{skill}("new-plan")；續作既有計畫請用 @{skill}("continue")。
+> **邊界轉交**：近期具體待辦請用 @{skill}("todo")；排程順序請用 @{skill}("queue")；直接開立或編排計畫請用 @{skill}("plan")；續作既有計畫請用 @{skill}("continue")。
 
 ## 1. 五大核心原則
 
@@ -45,10 +45,10 @@ roadmap 執行檢核表：
 ### 步驟 4：物理晉升立項 (`Consume-on-Promote`)
 - **建立全新計畫或附掛至既有計畫／子計畫**：
   `@{task}("agents-workflow.roadmap_promote", detail="usage")`
-- **原地復用鐵律**：晉升為新計畫後，直接於該已建立之計畫目錄依 @{skill}("new-plan") / @{skill}("workflow-sop") 原地擴充步階，**嚴禁另建第二個重複目錄**。
+- **原地復用鐵律**：晉升為新計畫後，直接於該已建立之計畫目錄依 @{skill}("plan") 原地擴充步階，**嚴禁另建第二個重複目錄**。
 
 ## 常見踩坑指南 (Gotchas)
 
-- **切勿在路線圖檔案內寫死當前暫態程式碼行號或局部 Bug**：路線圖是遠期藍圖，混入暫態細節會隨日常演進迅速過時；近期微觀事項請改走 @{skill}("todo")。
+- **切勿在路線圖檔案內寫死暫態細節或局部瑕疵**：路線圖是遠期藍圖，混入易腐敗之暫態細節會隨日常演進迅速過時；近期微觀事項請改走 @{skill}("todo")。
 - **切勿立項後把 `{topic}.md` 留在儲備庫原地改標記**：必須透過 `roadmap promote` 物理搬移，結案時隨計畫歸檔，徹底杜絕殭屍提案。
 - **切勿對 `TODO.md` 或 `QUEUE.md` 執行 `roadmap promote`**：兩者為保留帳本檔，需分別由 @{skill}("todo") 與 @{skill}("queue") 操作。

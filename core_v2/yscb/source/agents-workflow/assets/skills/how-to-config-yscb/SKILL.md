@@ -13,7 +13,7 @@ description: 盤點與診斷專案內 YSCB 2.0 各模組組態、語意空間映
 
 1. **唯讀探勘先行，確認後寫入 (Audit First)**：Step 1–2 僅限唯讀檢視與 `[SAFE]` CLI；未獲開發者確認診斷與草案卡前，**嚴禁修改任何設定檔**。
 2. **全綠免改短路 (All-Green Short-Circuit)**：若所有基礎檢查、宿主目標、專案角色邊界與模組體檢皆為 `🟢 [OK]`，直接輸出精簡全綠報告卡並詢問是否微調，立即 End Turn。
-3. **本體空間一次對齊 (First-Party Trinity Alignment)**：單次掃描專案根目錄即同步對齊「專案角色邊界 (`project_role.md`) + 領域規範片段（如測試/代碼檢核）+ 語意檢索空間（若已安裝檢索模組）」，杜絕重複掃描或邊界脫節。
+3. **本體空間一次對齊 (First-Party Trinity Alignment)**：單次掃描專案根目錄即同步對齊「專案角色邊界 (`project_role.md`) + 領域規範片段 + 語意檢索空間（若已安裝檢索模組）」，杜絕重複掃描或邊界脫節。
 4. **雙層組態分流與 Git 防護 (Config Tier Guardrail)**：團隊共享規範、路徑映射（`paths.*`）與 `contribute.json` 寫入專案層（`config.project.json` / `config://`）；個人宿主偏好（`release_targets`）與本機覆寫一律寫入 `config.local.json`，並核查 `.gitignore` 已涵蓋 `.config.local/`、`.storage.local/` 與 `*.local.json`。
 5. **零啟動污染 (Zero Startup Pollution)**：完整跨模組健檢矩陣僅於呼叫本技能時載入，絕不塞入日常 @{skill}("context-init")。
 
@@ -37,7 +37,7 @@ how-to-config-yscb 四步配置與健檢閉環：
    - `@{task}("core.uri.check")`（確認語意 URI 綁定路徑有效性）
    - `@{task}("agents-workflow.target_list")`（檢視已註冊與活躍之多宿主投影目標及其二層物化路徑）
    - `@{task}("agents-workflow.list_cmd") slots` 與 `@{task}("agents-workflow.list_cmd") skills`（確認可用插槽與存活技能）
-2. **探勘專案根目錄與 `.gitignore`**：辨識第一方源碼、測試與文檔目錄，以及外部運行黑盒目錄；檢查 `.gitignore` 是否涵蓋 `.config.local/`、`.storage.local/` 與 `*.local.json`。
+2. **探勘專案根目錄與 `.gitignore`**：辨識第一方工作空間（核心業務、驗證與文檔目錄）以及外部運行黑盒目錄；檢查 `.gitignore` 是否涵蓋 `.config.local/`、`.storage.local/` 與 `*.local.json`。
 3. **檢查第一方畫像與 `agents-workflow` 組態**：確認 `paths.{plans,archived,roadmap,docs}`、`skill_prefix` / `skill_postfix` 與 `release_targets`；僅於 `config://agents-workflow/contribute.json` 真實存在時才透過 `@{locale}("agent_tool.view_file")` 讀取檢查 `PROJECT_ROLE_AND_BOUNDARIES` 注入狀態（檔案尚未建立屬正常 `🟡 [未配置]`，切勿盲讀報錯）。
 4. **執行已安裝模組組態健檢**：
 
@@ -60,7 +60,7 @@ how-to-config-yscb 四步配置與健檢閉環：
 ### 專案組態對齊與發布已完成
 - **已更新檔案**：[實際寫入之組態與片段路徑]
 - **守門驗證**：`@{task}("agents-workflow.compile_cmd")` [PASS] / `@{task}("agents-workflow.release_cmd")` [PASS]
-- **下一步建議**：本次對話已載入跨模組體檢上下文，建議**開啟全新對話視窗**，輸入 @{skill}("context-init") 載入最新專案角色邊界，或直接透過 @{skill}("new-plan") 開始實戰。
+- **下一步建議**：本次對話已載入跨模組體檢上下文，建議**開啟全新對話視窗**，輸入 @{skill}("context-init") 載入最新專案角色邊界，或直接透過 @{skill}("plan") 開始實戰。
 ```
 
 ---

@@ -7,6 +7,7 @@ from yscb.agents_workflow.sdk import PlanGateRequest, PlanGateResult
 from yscb.agents_workflow_coding.sdk import AwCodingConfig
 
 from agents_workflow_coding.gates import (
+    run_gate_iterate_dev,
     run_gate_p01,
     run_gate_p02,
     run_gate_p03,
@@ -20,10 +21,10 @@ from agents_workflow_coding.gates import (
 
 
 class AgentsWorkflowCodingModule(Module):
-    """Software engineering workflow capability pack (no top-level CLI; provides 9 pure-SDK gates)."""
+    """Software engineering workflow capability pack (no top-level CLI; provides 10 pure-SDK gates)."""
 
     id = "agents-workflow-coding"
-    description = "Software engineering workflow capability pack (code.full, code.research, and 9 pure-SDK gates)."
+    description = "Software engineering workflow capability pack (code.full, code.research, code.iterate, and 10 pure-SDK gates)."
     config_type = AwCodingConfig
 
     def on_init(self, env: ModuleEnv) -> None:
@@ -65,3 +66,7 @@ class AgentsWorkflowCodingModule(Module):
     @task(name="gate_r_impact", summary="Verify code.research §4 architecture compatibility & caller impact assessment", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def gate_r_impact(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
         return run_gate_r_impact(ctx, req)
+
+    @task(name="gate_iterate_dev", summary="Verify code.iterate-dev revision_log.md short-cycle iterations and §2 handoff gate", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def gate_iterate_dev(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_gate_iterate_dev(ctx, req)

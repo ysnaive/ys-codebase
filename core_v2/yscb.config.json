@@ -19,17 +19,17 @@
     },
     "agents-workflow": {
       "version": "2.0.0.build",
-      "installed_at": "2026-12-22T12:43:05Z",
+      "installed_at": "2026-12-22T16:04:00Z",
       "provider": "./yscb/release"
     },
     "agents-workflow-coding": {
       "version": "2.0.0.build",
-      "installed_at": "2026-12-22T09:27:45Z",
+      "installed_at": "2026-12-22T16:04:00Z",
       "provider": "./yscb/release"
     },
     "knowledge-db": {
       "version": "2.0.0.build",
-      "installed_at": "2026-12-22T12:43:05Z",
+      "installed_at": "2026-12-22T16:04:00Z",
       "provider": "./yscb/release"
     }
   }

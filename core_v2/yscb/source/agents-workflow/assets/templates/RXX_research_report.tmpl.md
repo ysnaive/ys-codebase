@@ -2,9 +2,9 @@
 
 > **調研主題**：[主題名稱]  
 > **建立日期**：[YYYY-MM-DD]  
-> **狀態帳本**：[changelog.md](./changelog.md)  
+> **狀態帳本**：[plan.md](./plan.md)  
 
-> **五步實證調研紀律**：本報告依序對應 `aw.research_frame` → `aw.research_evidence` → `aw.research_analyze` → `aw.research_challenge` → `aw.research_conclude`；§2 嚴守純客觀取證、不預先下結論，§5 須待開發者拍板三出口裁決後方可勾選 `- [x]`。
+> **五步實證調研紀律**：本報告依序對應 `aw.research-frame` → `aw.research-evidence` → `aw.research-analyze` → `aw.research-challenge` → `aw.research-conclude`；§2 嚴守純客觀取證、不預先下結論，§5 須待開發者拍板三出口裁決後方可勾選 `- [x]`。
 
 ---
 

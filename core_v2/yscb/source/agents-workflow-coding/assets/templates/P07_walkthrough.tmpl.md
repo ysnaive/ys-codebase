@@ -1,7 +1,7 @@
 # 完工總結與雙層文檔對齊結案報告 (Walkthrough)
 
 > **建立日期**：[YYYY-MM-DD]  
-> **狀態帳本**：[changelog.md](./changelog.md)  
+> **計畫帳本**：[plan.md](./plan.md)  
 
 ---
 

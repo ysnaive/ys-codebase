@@ -63,34 +63,55 @@ class TestKdbConstitutionalAudit(LogicalTestFixture):
         self.assertNotIn("ScopedVfs", contrib_kdb.get("lexicon", {}))
 
         contrib_aw = json.loads((kdb_root / "contributes" / "agents-workflow.json").read_text(encoding="utf-8"))
-        self.assertIn("knowledge-db", contrib_aw.get("skills", {}))
+        self.assertNotIn("knowledge-db", contrib_aw.get("skills", {}))
+        kdb_skill = contrib_aw.get("skills", {}).get("manual-kdb", {})
+        self.assertEqual(kdb_skill.get("source"), "module://knowledge-db/assets/skills/manual-kdb")
+        self.assertEqual(kdb_skill.get("kind"), "manual")
+        self.assertEqual(kdb_skill.get("trigger"), "passive")
+        self.assertNotIn("workflows", contrib_aw)
+        self.assertNotIn("actions", contrib_aw)
         self.assertNotIn("composites", contrib_aw)
-        sync_act = contrib_aw.get("actions", {}).get("kdb.sync_docs", {})
+        sync_step = contrib_aw.get("steps", {}).get("kdb.sync-docs", {})
+        self.assertTrue(sync_step.get("standalone"))
+        self.assertTrue(bool(sync_step.get("summary")))
+        self.assertEqual(sync_step.get("refs", {}).get("skills"), ["standards-docs"])
         self.assertEqual(
-            sync_act.get("refs", {}).get("docs"),
-            ["skill://knowledge-db/references/doc-governance-guide.md"],
+            sync_step.get("refs", {}).get("docs"),
+            ["skill://manual-kdb/references/doc-governance-guide.md"],
         )
         wires = contrib_aw.get("wires", [])
         self.assertTrue(
             any(
-                w.get("node") == "kdb.sync_docs"
-                and w.get("after") == ["code.P06"]
-                and w.get("before") == ["code.P07"]
-                and w.get("scope") == ["code.full"]
+                w.get("step") == "kdb.sync-docs"
+                and w.get("after") == ["code.p06"]
+                and w.get("before") == ["code.p07"]
+                and w.get("scope") == ["code.full", "code.iterate"]
                 for w in wires
             )
         )
         tokens = {ins.get("token") for ins in contrib_aw.get("inserts", [])}
-        self.assertIn("CODE_EXPLORATION_TOOLS", tokens)
+        self.assertIn("MANUAL_AST_TOOLS", tokens)
+        self.assertIn("STANDARDS_DOCS_DOMAIN_GUIDES", tokens)
+        self.assertIn("PLAN_PREFLIGHT_CHECKS", tokens)
+        self.assertIn("WORKFLOW_DISCUSS_GUIDES", tokens)
         self.assertIn("CODE_P04_GUIDES", tokens)
+        self.assertIn("CODE_P06_GUIDES", tokens)
         self.assertIn("CODE_P07_GUIDES", tokens)
+        self.assertIn("CODE_ITERATE_GUIDES", tokens)
         self.assertIn("RESEARCH_EVIDENCE_GUIDES", tokens)
         self.assertIn("CODE_RESEARCH_GUIDES", tokens)
         self.assertIn("AGENTS_SKILL_ROUTING", tokens)
+        self.assertNotIn("CODE_EXPLORATION_TOOLS", tokens)
+        self.assertNotIn("NEW_PLAN_PREFLIGHT_CHECKS", tokens)
+        self.assertNotIn("DOCUMENTATION_DOMAIN_GUIDES", tokens)
         for ins in contrib_aw.get("inserts", []):
             const_val = str(ins.get("const", ""))
             self.assertNotIn("yscb kdb ", const_val)
-        reg_sp_txt = (kdb_root / "assets" / "skills" / "knowledge-db" / "references" / "registered-spaces.md").read_text(
+            self.assertNotIn('@{skill}("knowledge-db")', const_val)
+        self.assertFalse((kdb_root / "assets" / "skills" / "knowledge-db").exists())
+        skill_md = (kdb_root / "assets" / "skills" / "manual-kdb" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("name: manual-kdb", skill_md)
+        reg_sp_txt = (kdb_root / "assets" / "skills" / "manual-kdb" / "references" / "registered-spaces.md").read_text(
             encoding="utf-8"
         )
         self.assertIn("@{literal.begin}()@{kdb.spaces_table}()@{literal.end}()", reg_sp_txt)
@@ -145,6 +166,20 @@ class TestKdbConstitutionalAudit(LogicalTestFixture):
             mod_dtos = importlib.util.module_from_spec(spec_dtos)
             sys.modules[f"{pkg_name}.knowledge_db.entry_dtos"] = mod_dtos
             spec_dtos.loader.exec_module(mod_dtos)
+            snap = mod_dtos.AwLedgerStepSnapshot(
+                instance_id="kdb.sync-docs",
+                step_id="kdb.sync-docs",
+                instance_key=None,
+                state="active",
+            )
+            req = mod_dtos.AwPlanGateRequest(
+                plan_dir="project://plans/demo",
+                instance_id="kdb.sync-docs",
+                step_id="kdb.sync-docs",
+                instance_key=None,
+                ledger_steps=(snap,),
+            )
+            self.assertEqual(req.step_id, "kdb.sync-docs")
             res = mod_dtos.AwPlanGateResult(status="PASS", summary="ok")
             self.assertEqual(res.status, "PASS")
         finally:
@@ -610,11 +645,18 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
                     gate_ref,
                     PlanGateRequest(
                         plan_dir=plan_uri,
-                        instance_id="kdb.sync_docs",
-                        action_id="kdb.sync_docs",
+                        instance_id="kdb.sync-docs",
+                        step_id="kdb.sync-docs",
                         param=None,
                         outputs=(),
-                        ledger_steps=(LedgerStepSnapshot("kdb.sync_docs", "kdb.sync_docs", None, "active"),),
+                        ledger_steps=(
+                            LedgerStepSnapshot(
+                                instance_id="kdb.sync-docs",
+                                step_id="kdb.sync-docs",
+                                param=None,
+                                state="active",
+                            ),
+                        ),
                     ),
                 ),
             )
@@ -632,11 +674,18 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
                     gate_ref,
                     PlanGateRequest(
                         plan_dir=plan_uri,
-                        instance_id="kdb.sync_docs",
-                        action_id="kdb.sync_docs",
+                        instance_id="kdb.sync-docs",
+                        step_id="kdb.sync-docs",
                         param=None,
                         outputs=(),
-                        ledger_steps=(LedgerStepSnapshot("kdb.sync_docs", "kdb.sync_docs", None, "active"),),
+                        ledger_steps=(
+                            LedgerStepSnapshot(
+                                instance_id="kdb.sync-docs",
+                                step_id="kdb.sync-docs",
+                                param=None,
+                                state="active",
+                            ),
+                        ),
                     ),
                 ),
             )
@@ -651,11 +700,19 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
                     gate_ref,
                     PlanGateRequest(
                         plan_dir=plan_uri,
-                        instance_id="kdb.sync_docs",
-                        action_id="kdb.sync_docs",
+                        instance_id="kdb.sync-docs",
+                        step_id="kdb.sync-docs",
                         param=None,
                         outputs=(),
-                        ledger_steps=(LedgerStepSnapshot("kdb.sync_docs", "kdb.sync_docs", None, "passed", "synced"),),
+                        ledger_steps=(
+                            LedgerStepSnapshot(
+                                instance_id="kdb.sync-docs",
+                                step_id="kdb.sync-docs",
+                                param=None,
+                                state="passed",
+                                summary="synced",
+                            ),
+                        ),
                     ),
                 ),
             )
@@ -675,11 +732,19 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
                     gate_ref,
                     PlanGateRequest(
                         plan_dir=plan_uri,
-                        instance_id="kdb.sync_docs",
-                        action_id="kdb.sync_docs",
+                        instance_id="kdb.sync-docs",
+                        step_id="kdb.sync-docs",
                         param=None,
                         outputs=(),
-                        ledger_steps=(LedgerStepSnapshot("kdb.sync_docs", "kdb.sync_docs", None, "passed", "synced"),),
+                        ledger_steps=(
+                            LedgerStepSnapshot(
+                                instance_id="kdb.sync-docs",
+                                step_id="kdb.sync-docs",
+                                param=None,
+                                state="passed",
+                                summary="synced",
+                            ),
+                        ),
                     ),
                 ),
             )

@@ -25,8 +25,8 @@ description: 文檔與計畫規範手冊。依循專案規範處理文檔與進�
 
 **修改後（軌跡 A — A1 正向邊界；軌跡 B — B-Strict / B-Assist 分級鎖定）**：
 ```yaml
-# 軌跡 A（被動環境攔截 — 明確標的 + 觸發情境，不點名其他技能）
-description: 撰寫與審校專案知識庫文檔（docs/）與公開介面 Docstring。觸發情境：查閱或更新 docs/ 文檔、補充公開介面註解或執行結案雙層審查前。
+# 軌跡 A（被動環境觸發 — 明確標的 + 觸發情境，不點名其他技能）
+description: 撰寫、組織與審校專案系統知識庫文檔（docs/ 之全域總覽、主題手冊與 DESIGN_NOTES）。觸發情境：查閱或更新 docs/ 知識庫文檔，或執行結案知識庫對齊審查前。
 
 # 軌跡 B-Strict（高風險/長流程 — 純顯式觸發）
 description: 針對既有 Skill 執行五維度靜態診斷、漸進式揭露重構與評測生成。僅於顯式輸入指令時觸發，嚴禁主動觸發。
@@ -56,7 +56,7 @@ description: "授權守門技能（Example）。僅於顯式輸入指令時觸�
 ## 模式三：剔除模型常識與跨技能重複條文
 
 - 刪除基礎語法或常見工具安裝教學，僅留專案專屬慣例與硬約束。
-- 刪除重複抄寫的中央標準條文，改以 `@{literal.begin}()@{path}("standard://AgentsStandards.md")@{literal.end}()` 或 `@{literal.begin}()@{skill}("workflow-sop")@{literal.end}()` 單點委派。
+- 刪除重複抄寫的中央標準條文，改以 `@{literal.begin}()@{path}("standard://AgentsStandards.md")@{literal.end}()` 或 `@{literal.begin}()@{skill}("plan")@{literal.end}()` 單點委派。
 
 ---
 
@@ -113,7 +113,7 @@ description: "授權守門技能（Example）。僅於顯式輸入指令時觸�
 2. **條件編譯零膨脹**：對選配模組、特定宿主或組態開關才生效之段落，以條件巨集包覆，未啟用時編譯期自動剔除零殘留：
 
 ```markdown
-@{literal.begin}()@{if.begin}(has_skill="testing-sop")
-- 執行測試回歸前須觸發 @{skill}("testing-sop")。
+@{literal.begin}()@{if.begin}(has_skill="standards-docs")
+- 維護專案知識庫文檔前須遵循 @{skill}("standards-docs")。
 @{if.end}()@{literal.end}()
 ```

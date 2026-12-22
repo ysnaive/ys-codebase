@@ -20,9 +20,14 @@ from yscb.agents_workflow.sdk import (
     MacroLiteral,
     MacroSpanBranch,
     SkillSpec,
+    StepSpec,
     TargetSpec,
     TokenSpec,
+    WireSpec,
+    WorkflowSpec,
 )
+
+from .workflow_dag import flatten_workflow_node
 
 _CORE_CONFIG_INSPECT_TASK: Final[TaskId] = TaskId("core.config.inspect")
 
@@ -967,3 +972,63 @@ def eval_macro_task(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroEv
         vals[it.call_id] = _render_task_full(usage_str, sec_tier, summary, args_list, opts_list)
 
     return MacroEvalResult(values=vals, diagnostics=tuple(diags))
+
+
+def _format_catalog_param(param: str, param_hint: str) -> str:
+    if param == "required":
+        return f"必填 (`@{param_hint}`)" if param_hint else "必填"
+    if param == "optional":
+        return f"可選 (`@{param_hint}`)" if param_hint else "可選"
+    return "無"
+
+
+def _escape_catalog_cell(text: str) -> str:
+    return " ".join(text.splitlines()).strip().replace("|", r"\|")
+
+
+def eval_macro_workflows_catalog(ctx: TaskContext, req: MacroEvalRequest) -> MacroEvalResult:
+    """Stage 2 macro rendering registered workflows and standalone steps as Markdown tables."""
+    agg = ctx.load_contributes()
+    steps: dict[str, StepSpec] = (
+        dict(agg.decode_point("steps", dict[str, StepSpec])) if agg.has_point("steps") else {}
+    )
+    workflows: dict[str, WorkflowSpec] = (
+        dict(agg.decode_point("workflows", dict[str, WorkflowSpec])) if agg.has_point("workflows") else {}
+    )
+    wires: tuple[WireSpec, ...] = (
+        tuple(agg.decode_point("wires", tuple[WireSpec, ...])) if agg.has_point("wires") else ()
+    )
+
+    wf_lines = [
+        "### 標準工作流 (Workflows)",
+        "",
+        "| Workflow | 參數 | 展開步階（含自動織入 Wire） | 適用情境 |",
+        "| :--- | :--- | :--- | :--- |",
+    ]
+    for wid in sorted(workflows.keys()):
+        w = workflows[wid]
+        try:
+            flat = flatten_workflow_node(wid, steps, workflows, wires)
+            chain_txt = " → ".join(f"`{s.step_id}`" for s in flat)
+        except YscbError:
+            chain_txt = " → ".join(f"`{c}`" for c in w.chain)
+        param_txt = _format_catalog_param(w.param, w.param_hint)
+        desc_txt = _escape_catalog_cell(w.summary or w.title)
+        wf_lines.append(f"| `{wid}` | {param_txt} | {chain_txt} | {desc_txt} |")
+
+    step_lines = [
+        "### 獨立步階 (Standalone Steps)",
+        "",
+        "| Step | 參數 | 說明 |",
+        "| :--- | :--- | :--- |",
+    ]
+    for sid in sorted(steps.keys()):
+        s = steps[sid]
+        if not s.standalone:
+            continue
+        param_txt = _format_catalog_param(s.param, s.param_hint)
+        desc_txt = _escape_catalog_cell(s.summary or s.title)
+        step_lines.append(f"| `{sid}` | {param_txt} | {desc_txt} |")
+
+    rendered = "\n".join(wf_lines) + "\n\n" + "\n".join(step_lines)
+    return MacroEvalResult(values={it.call_id: rendered for it in req.items})

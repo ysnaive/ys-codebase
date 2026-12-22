@@ -1,7 +1,7 @@
 # 介面與例外契約規格 (API & Contract Specification)
 
 > **建立日期**：[YYYY-MM-DD]  
-> **狀態帳本**：[changelog.md](./changelog.md)  
+> **計畫帳本**：[plan.md](./plan.md)  
 
 > **Signature-Only 鐵律**：本文件僅宣告公開／跨模組介面簽名、DTO 型別、前置／後置不變量與例外契約，**嚴禁預先撰寫完整函式實作體**。
 

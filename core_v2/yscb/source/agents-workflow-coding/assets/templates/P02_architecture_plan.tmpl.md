@@ -1,9 +1,9 @@
 # 架構設計與影響面盤點 (Architecture Plan)
 
 > **建立日期**：[YYYY-MM-DD]  
-> **狀態帳本**：[changelog.md](./changelog.md)  
+> **計畫帳本**：[plan.md](./plan.md)  
 
-> **伴隨草案提醒**：於獨立拆分模式執行 `code.P02` 時，須同步依 `P06_test_plan.tmpl.md` 建立 `P06_test_plan.md` 測試草案，使測試策略與架構設計並行演進。
+> **伴隨草案提醒**：於獨立拆分模式執行 `code.p02` 時，須同步依 `P06_test_plan.tmpl.md` 建立 `P06_test_plan.md` 測試草案，使測試策略與架構設計並行演進。
 
 ---
 

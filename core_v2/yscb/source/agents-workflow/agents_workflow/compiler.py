@@ -46,6 +46,7 @@ from .builtins_macros import (
     eval_macro_skill,
     eval_macro_slot,
     eval_macro_task,
+    eval_macro_workflows_catalog,
 )
 from .frontmatter import has_frontmatter_delimiters, parse_frontmatter, rewrite_frontmatter_name
 from .macro_parser import ParsedMacroInvocation, parse_macro_invocations
@@ -224,6 +225,8 @@ def _dispatch_macro_batch(
         return eval_macro_skill(mctx, req)
     if tid_str == "agents-workflow.macro_task":
         return eval_macro_task(mctx, req)
+    if tid_str == "agents-workflow.macro_workflows_catalog":
+        return eval_macro_workflows_catalog(mctx.ctx, req)
     if mctx.donor_tasks_index is not None:
         donor_mod_id, donor_idx = mctx.donor_tasks_index
         if tid_str.startswith(f"{donor_mod_id}.") and not mctx.ctx.vfs.exists(
@@ -468,6 +471,16 @@ def _merge_donor_overlay(state: _LoadedPackagingState, overlay: DonorCompileOver
             prev = skills.get(str(sid))
             src = _remap_uri(sval["source"]) if sval.get("source") is not None else (prev.source if prev else None)
             aff = bool(sval["apply_affix"]) if "apply_affix" in sval else (prev.apply_affix if prev else True)
+            raw_kind = str(sval["kind"]) if "kind" in sval else (prev.kind if prev else "command")
+            kind_lit: Literal["command", "protocol", "standard", "manual", "how", "specialist", "meta"] = (
+                raw_kind
+                if raw_kind in ("command", "protocol", "standard", "manual", "how", "specialist", "meta")
+                else "command"
+            )
+            raw_trig = str(sval["trigger"]) if "trigger" in sval else (prev.trigger if prev else "explicit")
+            trig_lit: Literal["explicit", "passive", "hybrid"] = (
+                raw_trig if raw_trig in ("explicit", "passive", "hybrid") else "explicit"
+            )
             refs = dict(prev.references) if prev else {}
             scripts = dict(prev.scripts) if prev else {}
             assets = dict(prev.assets) if prev else {}
@@ -476,7 +489,15 @@ def _merge_donor_overlay(state: _LoadedPackagingState, overlay: DonorCompileOver
                 if isinstance(rmap, Mapping):
                     for rk, rv in rmap.items():
                         bucket[str(rk)] = _remap_uri(rv)
-            skills[str(sid)] = SkillSpec(source=src, apply_affix=aff, references=refs, scripts=scripts, assets=assets)
+            skills[str(sid)] = SkillSpec(
+                source=src,
+                apply_affix=aff,
+                kind=kind_lit,
+                trigger=trig_lit,
+                references=refs,
+                scripts=scripts,
+                assets=assets,
+            )
 
     for key_name, target_dict in (("standards", standards), ("templates", templates)):
         rmap = raw.get(key_name)

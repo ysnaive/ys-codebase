@@ -42,8 +42,10 @@ from agents_workflow.builtins_macros import (
     eval_macro_skill,
     eval_macro_slot,
     eval_macro_task,
+    eval_macro_workflows_catalog,
 )
 from agents_workflow.builtins_plan_hooks import (
+    run_check_close,
     run_check_discuss,
     run_check_handoff,
     run_check_outputs,
@@ -53,11 +55,14 @@ from agents_workflow.builtins_plan_hooks import (
     run_check_research_evidence,
     run_check_research_frame,
     run_check_revision,
+    run_check_sub_plan,
     run_check_todo,
+    run_prepare_close,
     run_prepare_discuss,
     run_prepare_handoff,
     run_prepare_research,
     run_prepare_revision,
+    run_prepare_sub_plan,
     run_prepare_todo,
     run_resume_handoff,
     run_scaffold_outputs,
@@ -140,7 +145,7 @@ class AgentsWorkflowModule(Module):
         "roadmap": "Manage long-term roadmap proposals",
         "todo": "Manage lightweight TODO-XX backlog items",
         "queue": "Manage optional zero-footprint task queue",
-        "workflow": "Inspect registered workflow actions and composites",
+        "workflow": "Inspect registered workflows, steps, and wires",
     }
 
     def on_init(self, env: ModuleEnv) -> None:
@@ -205,6 +210,10 @@ class AgentsWorkflowModule(Module):
     def macro_task(self, req: MacroEvalRequest, ctx: TaskContext) -> MacroEvalResult:
         return eval_macro_task(build_standalone_macro_context(ctx), req)
 
+    @task(name="macro_workflows_catalog", summary="Stage 2 dynamic catalog macro for workflows and standalone steps", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def macro_workflows_catalog(self, req: MacroEvalRequest, ctx: TaskContext) -> MacroEvalResult:
+        return eval_macro_workflows_catalog(ctx, req)
+
     @task(name="scaffold_outputs", summary="Generic prepare hook scaffolding static outputs", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def scaffold_outputs(self, req: PlanPrepareRequest, ctx: TaskContext) -> PlanPrepareResult:
         return run_scaffold_outputs(ctx, req)
@@ -249,27 +258,43 @@ class AgentsWorkflowModule(Module):
     def check_todo(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
         return run_check_todo(ctx, req)
 
-    @task(name="prepare_research", summary="Prepare hook for aw.research_frame", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    @task(name="prepare_sub_plan", summary="Prepare hook for aw.sub-plan", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def prepare_sub_plan(self, req: PlanPrepareRequest, ctx: TaskContext) -> PlanPrepareResult:
+        return run_prepare_sub_plan(ctx, req)
+
+    @task(name="check_sub_plan", summary="Gate hook for aw.sub-plan", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_sub_plan(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_sub_plan(ctx, req)
+
+    @task(name="prepare_close", summary="Prepare hook for aw.close", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def prepare_close(self, req: PlanPrepareRequest, ctx: TaskContext) -> PlanPrepareResult:
+        return run_prepare_close(ctx, req)
+
+    @task(name="check_close", summary="Gate hook for aw.close", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_close(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_close(ctx, req)
+
+    @task(name="prepare_research", summary="Prepare hook for aw.research-frame", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def prepare_research(self, req: PlanPrepareRequest, ctx: TaskContext) -> PlanPrepareResult:
         return run_prepare_research(ctx, req)
 
-    @task(name="check_research_frame", summary="Gate hook for aw.research_frame", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    @task(name="check_research_frame", summary="Gate hook for aw.research-frame", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def check_research_frame(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
         return run_check_research_frame(ctx, req)
 
-    @task(name="check_research_evidence", summary="Gate hook for aw.research_evidence", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    @task(name="check_research_evidence", summary="Gate hook for aw.research-evidence", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def check_research_evidence(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
         return run_check_research_evidence(ctx, req)
 
-    @task(name="check_research_analyze", summary="Gate hook for aw.research_analyze", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    @task(name="check_research_analyze", summary="Gate hook for aw.research-analyze", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def check_research_analyze(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
         return run_check_research_analyze(ctx, req)
 
-    @task(name="check_research_challenge", summary="Gate hook for aw.research_challenge", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    @task(name="check_research_challenge", summary="Gate hook for aw.research-challenge", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def check_research_challenge(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
         return run_check_research_challenge(ctx, req)
 
-    @task(name="check_research_conclude", summary="Gate hook for aw.research_conclude", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    @task(name="check_research_conclude", summary="Gate hook for aw.research-conclude", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def check_research_conclude(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
         return run_check_research_conclude(ctx, req)
 

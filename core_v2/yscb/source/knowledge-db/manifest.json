@@ -12,7 +12,7 @@
   "optional": {
     "agents-workflow": {
       "version": ">=2.0.0.0",
-      "hint": "Enable knowledge-db skill, Stage 2 spaces table macro, and kdb.sync_docs workflow gate"
+      "hint": "Enable manual-kdb skill, Stage 2 spaces table macro, and kdb.sync-docs workflow gate"
     }
   },
   "pip_dependencies": {

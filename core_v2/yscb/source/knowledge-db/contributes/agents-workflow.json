@@ -1,7 +1,9 @@
 {
   "skills": {
-    "knowledge-db": {
-      "source": "module://knowledge-db/assets/skills/knowledge-db"
+    "manual-kdb": {
+      "source": "module://knowledge-db/assets/skills/manual-kdb",
+      "kind": "manual",
+      "trigger": "passive"
     }
   },
   "macros": {
@@ -11,49 +13,51 @@
       "description": "Render registered knowledge-db opt-in spaces and score weights as a Markdown table."
     }
   },
-  "actions": {
-    "kdb.sync_docs": {
+  "steps": {
+    "kdb.sync-docs": {
       "title": "知識庫文檔同步與連結有效性檢核",
+      "summary": "同步受波及之託管文檔與專案領域詞典，並以 kdb docs check 檢核 D1-D4 連結與錨點有效性。",
+      "standalone": true,
       "refs": {
-        "skills": ["documentation"],
-        "docs": ["skill://knowledge-db/references/doc-governance-guide.md"]
+        "skills": ["standards-docs"],
+        "docs": ["skill://manual-kdb/references/doc-governance-guide.md"]
       },
       "gates": ["knowledge-db.gate_sync_docs"]
     }
   },
   "wires": [
     {
-      "node": "kdb.sync_docs",
-      "after": ["code.P06"],
-      "before": ["code.P07"],
-      "scope": ["code.full"]
+      "step": "kdb.sync-docs",
+      "after": ["code.p06"],
+      "before": ["code.p07"],
+      "scope": ["code.full", "code.iterate"]
     }
   ],
   "inserts": [
     {
       "token": "AGENTS_SKILL_ROUTING",
       "mode": "below",
-      "const": "| **未知路徑之文檔／概念語意檢索（`kdb search`）、專案專有名詞釋義（`kdb means`）或託管文檔一致性檢核（`kdb docs check`）** | `@{skill}(\"knowledge-db\")` |"
+      "const": "| **未知路徑之文檔／概念語意檢索（`kdb search`）、專案專有名詞釋義（`kdb means`）或託管文檔一致性檢核（`kdb docs check`）** | `@{skill}(\"manual-kdb\")` |"
     },
     {
-      "token": "CODE_EXPLORATION_TOOLS",
+      "token": "MANUAL_AST_TOOLS",
       "mode": "below",
-      "const": "### 語意檢索與詞典前置入口（`knowledge-db`）\n- 若未知目標檔案或精確符號名，先以 `@{task}(\"knowledge-db.search\") \"<概念或關鍵詞>\" [-s] [--ftype=md]` 鎖定候選檔案與行區間，再銜接上方 `ast outline / slice / callers / impact`。\n- 遇未知專案專有名詞或縮寫時，先以 `@{task}(\"knowledge-db.means\") \"<term>\"` 查詞典釋義（詳閱 @{skill}(\"knowledge-db\")）。"
+      "const": "### 語意檢索與詞典前置入口（`knowledge-db`）\n- 若未知目標檔案或精確符號名，先以 `@{task}(\"knowledge-db.search\") \"<概念或關鍵詞>\" [-s] [--ftype=md]` 鎖定候選檔案與行區間，再銜接上方 `ast outline / slice / callers / impact`。\n- 遇未知專案專有名詞或縮寫時，先以 `@{task}(\"knowledge-db.means\") \"<term>\"` 查詞典釋義（詳閱 @{skill}(\"manual-kdb\")）。"
     },
     {
       "token": "WORKFLOW_DISCUSS_GUIDES",
       "mode": "below",
-      "const": "- **既有資產與領域術語對齊**：收斂架構方案前，先以 `@{task}(\"knowledge-db.search\")` 與 `@{task}(\"knowledge-db.means\")` 核實既有組件與專有名詞定義，避免重複造輪或術語歧義。"
+      "const": "- **既有資產與領域術語對齊**：收斂架構方案前，先以 `@{task}(\"knowledge-db.search\")` 與 `@{task}(\"knowledge-db.means\")` 核實既有組件與專有名詞定義，避免重複造輪或術語歧義（詳閱 @{skill}(\"manual-kdb\")）。"
     },
     {
-      "token": "NEW_PLAN_PREFLIGHT_CHECKS",
+      "token": "PLAN_PREFLIGHT_CHECKS",
       "mode": "below",
-      "const": "- **立項前語意查重**：先執行 `@{task}(\"knowledge-db.search\")`（含 `--ftype=md`）確認目標功能未有現成實作或設計手冊。"
+      "const": "- **立項前語意查重**：先執行 `@{task}(\"knowledge-db.search\")`（含 `--ftype=md`）確認目標功能未有現成實作或設計手冊（詳閱 @{skill}(\"manual-kdb\")）。"
     },
     {
-      "token": "DOCUMENTATION_DOMAIN_GUIDES",
+      "token": "STANDARDS_DOCS_DOMAIN_GUIDES",
       "mode": "below",
-      "const": "- **託管文檔 Header 綁定與靜態檢核**：正式知識庫 `.md` 頂部應維護 `target`、`doc_type`、`status`、`source_paths`、`related_docs`、`last_updated` YAML Frontmatter，更新後執行 `@{task}(\"knowledge-db.docs_check\")` 確保零死鏈與零失效 `source_paths`。"
+      "const": "- **託管文檔 Header 綁定與靜態檢核**：正式知識庫 `.md` 頂部應維護 `target`、`doc_type`、`status`、`source_paths`、`related_docs`、`last_updated` YAML Frontmatter，更新後執行 `@{task}(\"knowledge-db.docs_check\")` 確保零死鏈與零失效 `source_paths`（詳閱 @{skill}(\"manual-kdb\")）。"
     },
     {
       "token": "CODE_P04_GUIDES",
@@ -63,22 +67,27 @@
     {
       "token": "CODE_P06_GUIDES",
       "mode": "below",
-      "const": "- **後續文檔同步門禁預告（`kdb.sync_docs`）**：`code.P06` 簽核過站後、進入 `code.P07` 結案前將先經過 `kdb.sync_docs` 步階；屆時須更新受影響託管文檔並通過 `@{task}(\"knowledge-db.docs_check\")` 綠燈簽章。"
+      "const": "- **後續文檔同步門禁預告（`kdb.sync-docs`）**：`code.p06` 簽核過站後、進入 `code.p07` 結案前將先經過 `kdb.sync-docs` 步階；屆時須更新受影響託管文檔並通過 `@{task}(\"knowledge-db.docs_check\")` 綠燈簽章。"
     },
     {
       "token": "CODE_P07_GUIDES",
       "mode": "below",
-      "const": "- **彙整 `kdb.sync_docs` 文檔與詞典同步成果**：前置步階 `kdb.sync_docs` 已完成 `@{task}(\"knowledge-db.docs_check\")` 綠燈簽章；請於 `P07_walkthrough.md` 雙層文檔交付表據實彙整本次更新之託管文檔與專案詞典異動。"
+      "const": "- **彙整 `kdb.sync-docs` 文檔與詞典同步成果**：前置步階 `kdb.sync-docs` 已完成 `@{task}(\"knowledge-db.docs_check\")` 綠燈簽章；請於 `P07_walkthrough.md` 雙層文檔交付表據實彙整本次更新之託管文檔與專案詞典異動。"
+    },
+    {
+      "token": "CODE_ITERATE_GUIDES",
+      "mode": "below",
+      "const": "- **迭代流程之 `kdb.sync-docs` 文檔同步門禁**：`code.iterate` 軌道中 `kdb.sync-docs` 將於 `code.p06` 之後、`code.p07` 之前自動掛載執行；迭代完成實作與驗證後須同步更新受波及之託管文檔與詞典，並通過 `@{task}(\"knowledge-db.docs_check\")` 綠燈簽章（詳閱 @{skill}(\"manual-kdb\")）。"
     },
     {
       "token": "RESEARCH_EVIDENCE_GUIDES",
       "mode": "below",
-      "const": "   - **知識庫既有文檔與術語取證（`knowledge-db`）**：收集第一手事實前，先執行 `@{task}(\"knowledge-db.search\") \"<命題關鍵詞>\" --ftype=md` 與 `@{task}(\"knowledge-db.means\") \"<術語>\"`，快速對齊專案現有文檔與專有名詞定義。"
+      "const": "   - **知識庫既有文檔與術語取證（`knowledge-db`）**：收集第一手事實前，先執行 `@{task}(\"knowledge-db.search\") \"<命題關鍵詞>\" --ftype=md` 與 `@{task}(\"knowledge-db.means\") \"<術語>\"`，快速對齊專案現有文檔與專有名詞定義（詳閱 @{skill}(\"manual-kdb\")）。"
     },
     {
       "token": "CODE_RESEARCH_GUIDES",
       "mode": "below",
-      "const": "### 知識庫託管文檔與詞典衝擊聯查（`knowledge-db`）\n- 執行 `code.r_verify_api` 與 `code.r_impact` 時，除 AST 呼叫圖外，同步以 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 盤點受影響之託管架構文檔，並以 `@{task}(\"knowledge-db.means\") \"<術語>\"` 核實相關領域術語定義。"
+      "const": "### 知識庫託管文檔與詞典衝擊聯查（`knowledge-db`）\n- 執行 `code.r-verify-api` 與 `code.r-impact` 時，除 @{skill}(\"manual-ast\") 呼叫圖外，同步以 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 盤點受影響之託管架構文檔，並以 `@{task}(\"knowledge-db.means\") \"<術語>\"` 核實相關領域術語定義（詳閱 @{skill}(\"manual-kdb\")）。"
     },
     {
       "token": "HOW_TO_YSCB_MODULES",

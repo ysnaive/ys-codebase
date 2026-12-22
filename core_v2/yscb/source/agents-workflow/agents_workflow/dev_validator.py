@@ -13,10 +13,20 @@ from typing import Final, Optional
 
 from core.surface.sdk import SemanticUri, TaskContext, TaskRef, YscbError
 from core.surface.sdk.advanced import JsonValue, TaskId
-from yscb.agents_workflow.sdk import ActionNodeSpec, CompositeNodeSpec, WireSpec
+from yscb.agents_workflow.sdk import StepSpec, WireSpec, WorkflowSpec
 
 from .compiler import DonorCompileOverlay, compile_workspace_bundle
-from .workflow_dag import flatten_workflow_node, split_node_ref, validate_workflow_registries
+from .workflow_dag import (
+    STEP_OR_WORKFLOW_ID_RE,
+    flatten_workflow_node,
+    split_step_ref,
+    validate_workflow_registries,
+)
+
+_ALLOWED_SKILL_KINDS: Final[frozenset[str]] = frozenset(
+    {"command", "protocol", "standard", "manual", "how", "specialist", "meta"}
+)
+_ALLOWED_SKILL_TRIGGERS: Final[frozenset[str]] = frozenset({"explicit", "passive", "hybrid"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,18 +122,30 @@ def _validate_donor_workflow_contributes(
     raw_obj: Mapping[str, JsonValue],
     findings: list[DevCheckFinding],
 ) -> None:
-    raw_actions = raw_obj.get("actions")
-    raw_composites = raw_obj.get("composites")
+    for legacy_key, new_key in (("actions", "steps"), ("composites", "workflows")):
+        if legacy_key in raw_obj:
+            findings.append(
+                DevCheckFinding(
+                    "AW_WORKFLOW_INVALID",
+                    "CONTRACT",
+                    f"Legacy extension point '{legacy_key}' is removed; migrate to '{new_key}'.",
+                    0,
+                    "contributes/agents-workflow.json",
+                    "FAIL",
+                )
+            )
+    raw_steps = raw_obj.get("steps")
+    raw_workflows = raw_obj.get("workflows")
     raw_wires = raw_obj.get("wires")
-    if not any(isinstance(x, (Mapping, list, tuple)) and x for x in (raw_actions, raw_composites, raw_wires)):
+    if not any(isinstance(x, (Mapping, list, tuple)) and x for x in (raw_steps, raw_workflows, raw_wires)):
         return
 
     agg = ctx.load_contributes()
-    actions: dict[str, ActionNodeSpec] = (
-        dict(agg.decode_point("actions", dict[str, ActionNodeSpec])) if agg.has_point("actions") else {}
+    steps: dict[str, StepSpec] = (
+        dict(agg.decode_point("steps", dict[str, StepSpec])) if agg.has_point("steps") else {}
     )
-    composites: dict[str, CompositeNodeSpec] = (
-        dict(agg.decode_point("composites", dict[str, CompositeNodeSpec])) if agg.has_point("composites") else {}
+    workflows: dict[str, WorkflowSpec] = (
+        dict(agg.decode_point("workflows", dict[str, WorkflowSpec])) if agg.has_point("workflows") else {}
     )
     ws_wires: tuple[WireSpec, ...] = (
         tuple(agg.decode_point("wires", tuple[WireSpec, ...])) if agg.has_point("wires") else ()
@@ -134,31 +156,34 @@ def _validate_donor_workflow_contributes(
         if origin is None or origin.final_owner != module_id:
             merged_wires.append(w)
 
-    donor_comp_ids: list[str] = []
+    donor_wf_ids: list[str] = []
     donor_wires: list[WireSpec] = []
-    if isinstance(raw_actions, Mapping):
-        for act_id, act_val in raw_actions.items():
-            if not isinstance(act_val, Mapping):
+    if isinstance(raw_steps, Mapping):
+        for step_id, step_val in raw_steps.items():
+            if not isinstance(step_val, Mapping):
                 continue
-            actions[str(act_id)] = ActionNodeSpec(title=str(act_val.get("title", "")))
+            steps[str(step_id)] = StepSpec(
+                title=str(step_val.get("title", "")),
+                summary=str(step_val.get("summary", "")),
+            )
 
-    if isinstance(raw_composites, Mapping):
-        for comp_id, comp_val in raw_composites.items():
-            if not isinstance(comp_val, Mapping):
+    if isinstance(raw_workflows, Mapping):
+        for wf_id, wf_val in raw_workflows.items():
+            if not isinstance(wf_val, Mapping):
                 continue
-            cid = str(comp_id)
-            donor_comp_ids.append(cid)
-            raw_chain = comp_val.get("chain")
+            wid = str(wf_id)
+            donor_wf_ids.append(wid)
+            raw_chain = wf_val.get("chain")
             chain = tuple(str(x) for x in raw_chain) if isinstance(raw_chain, (list, tuple)) else ()
-            prev_comp = composites.get(cid)
-            origin = agg.provenance.origin_for(f"/composites/{cid}")
-            if prev_comp is not None and (origin is None or origin.final_owner != module_id):
-                eff_chain = (*prev_comp.chain, *chain)
+            prev_wf = workflows.get(wid)
+            origin = agg.provenance.origin_for(f"/workflows/{wid}")
+            if prev_wf is not None and (origin is None or origin.final_owner != module_id):
+                eff_chain = (*prev_wf.chain, *chain)
             else:
                 eff_chain = chain
-            composites[cid] = CompositeNodeSpec(
-                title=str(comp_val.get("title", prev_comp.title if prev_comp else "")),
-                summary=str(comp_val.get("summary", prev_comp.summary if prev_comp else "")),
+            workflows[wid] = WorkflowSpec(
+                title=str(wf_val.get("title", prev_wf.title if prev_wf else "")),
+                summary=str(wf_val.get("summary", prev_wf.summary if prev_wf else "")),
                 chain=eff_chain,
             )
 
@@ -176,11 +201,11 @@ def _validate_donor_workflow_contributes(
                 if ("scope" in wv and isinstance(raw_scope, (list, tuple)))
                 else ("*",)
             )
-            spec = WireSpec(node=str(wv.get("node", "")), after=after_t, before=before_t, scope=scope_t)
+            spec = WireSpec(step=str(wv.get("step", "")), after=after_t, before=before_t, scope=scope_t)
             donor_wires.append(spec)
             merged_wires.append(spec)
 
-    reg_errs = validate_workflow_registries(actions, composites, merged_wires)
+    reg_errs = validate_workflow_registries(steps, workflows, merged_wires)
     if reg_errs:
         for err in reg_errs:
             findings.append(
@@ -188,30 +213,30 @@ def _validate_donor_workflow_contributes(
             )
         return
 
-    targets_to_flatten: list[str] = list(dict.fromkeys(donor_comp_ids))
+    targets_to_flatten: list[str] = list(dict.fromkeys(donor_wf_ids))
     has_global_wire = any("*" in w.scope for w in donor_wires)
     if has_global_wire:
-        for cid in sorted(composites.keys()):
-            if cid not in targets_to_flatten:
-                targets_to_flatten.append(cid)
+        for wid in sorted(workflows.keys()):
+            if wid not in targets_to_flatten:
+                targets_to_flatten.append(wid)
     for w in donor_wires:
         for sc in w.scope:
-            if sc != "*" and sc in composites and sc not in targets_to_flatten:
+            if sc != "*" and sc in workflows and sc not in targets_to_flatten:
                 targets_to_flatten.append(sc)
         for anchor in (*w.after, *w.before):
             try:
-                a_id, _ = split_node_ref(anchor)
+                a_id, _ = split_step_ref(anchor)
             except YscbError as exc:
                 findings.append(
                     DevCheckFinding("AW_WORKFLOW_INVALID", "CONTRACT", exc.detail.message, 0, "contributes/agents-workflow.json", "FAIL")
                 )
                 continue
-            if a_id in actions and a_id not in targets_to_flatten:
+            if a_id in steps and a_id not in targets_to_flatten:
                 targets_to_flatten.append(a_id)
 
     for target_node in targets_to_flatten:
         try:
-            flatten_workflow_node(target_node, actions, composites, merged_wires)
+            flatten_workflow_node(target_node, steps, workflows, merged_wires)
         except YscbError as exc:
             findings.append(
                 DevCheckFinding(
@@ -252,27 +277,76 @@ def validate_module_aw_contributes(
         return DevCheckValidatorOutput()
 
     known_tasks, donor_tasks_index = _collect_known_task_ids(ctx, req.module_id, req.source_root_uri)
-    raw_actions = raw_obj.get("actions")
-    if isinstance(raw_actions, Mapping):
-        for act_id, act_val in raw_actions.items():
-            if not isinstance(act_val, Mapping):
+    raw_skills = raw_obj.get("skills")
+    if isinstance(raw_skills, Mapping):
+        for sid, sval in raw_skills.items():
+            if not isinstance(sval, Mapping):
                 continue
-            if "@" in str(act_id):
+            if "kind" in sval and sval["kind"] not in _ALLOWED_SKILL_KINDS:
                 findings.append(
-                    DevCheckFinding("AW_ACTION_ID_INVALID", "CONTRACT", f"Action ID '{act_id}' cannot contain '@'.", 0, "contributes/agents-workflow.json", "FAIL")
+                    DevCheckFinding(
+                        "AW_SKILL_INVALID",
+                        "CONTRACT",
+                        f"Skill '{sid}' has invalid kind {sval['kind']!r}; allowed: {', '.join(sorted(_ALLOWED_SKILL_KINDS))}.",
+                        0,
+                        "contributes/agents-workflow.json",
+                        "FAIL",
+                    )
+                )
+            if "trigger" in sval and sval["trigger"] not in _ALLOWED_SKILL_TRIGGERS:
+                findings.append(
+                    DevCheckFinding(
+                        "AW_SKILL_INVALID",
+                        "CONTRACT",
+                        f"Skill '{sid}' has invalid trigger {sval['trigger']!r}; allowed: {', '.join(sorted(_ALLOWED_SKILL_TRIGGERS))}.",
+                        0,
+                        "contributes/agents-workflow.json",
+                        "FAIL",
+                    )
+                )
+
+    raw_steps = raw_obj.get("steps")
+    if isinstance(raw_steps, Mapping):
+        for step_id, step_val in raw_steps.items():
+            if not isinstance(step_val, Mapping):
+                continue
+            if STEP_OR_WORKFLOW_ID_RE.match(str(step_id)) is None:
+                findings.append(
+                    DevCheckFinding(
+                        "AW_STEP_ID_INVALID",
+                        "CONTRACT",
+                        f"Step ID '{step_id}' must match strict lowercase kebab-case '^[a-z0-9][a-z0-9-]*\\.[a-z0-9][a-z0-9-]*$'.",
+                        0,
+                        "contributes/agents-workflow.json",
+                        "FAIL",
+                    )
                 )
             for hook_k in ("prepare", "on_resume"):
-                tid = act_val.get(hook_k)
+                tid = step_val.get(hook_k)
                 if type(tid) is str and tid and known_tasks and tid not in known_tasks:
                     findings.append(
-                        DevCheckFinding("AW_UNKNOWN_TASK", "CONTRACT", f"Action '{act_id}' {hook_k} task '{tid}' is not registered.", 0, "contributes/agents-workflow.json", "FAIL")
+                        DevCheckFinding(
+                            "AW_UNKNOWN_TASK",
+                            "CONTRACT",
+                            f"Step '{step_id}' {hook_k} task '{tid}' is not registered.",
+                            0,
+                            "contributes/agents-workflow.json",
+                            "FAIL",
+                        )
                     )
-            gates = act_val.get("gates")
+            gates = step_val.get("gates")
             if isinstance(gates, (list, tuple)):
                 for tid in gates:
                     if type(tid) is str and tid and known_tasks and tid not in known_tasks:
                         findings.append(
-                            DevCheckFinding("AW_UNKNOWN_TASK", "CONTRACT", f"Action '{act_id}' gate task '{tid}' is not registered.", 0, "contributes/agents-workflow.json", "FAIL")
+                            DevCheckFinding(
+                                "AW_UNKNOWN_TASK",
+                                "CONTRACT",
+                                f"Step '{step_id}' gate task '{tid}' is not registered.",
+                                0,
+                                "contributes/agents-workflow.json",
+                                "FAIL",
+                            )
                         )
 
     raw_macros = raw_obj.get("macros")
