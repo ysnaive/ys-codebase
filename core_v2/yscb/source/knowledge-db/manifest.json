@@ -1,0 +1,35 @@
+{
+  "schema_version": 2,
+  "id": "knowledge-db",
+  "version": "2.0.0.0",
+  "description": "YS-Codebase 2.0 hybrid semantic retrieval, bidirectional domain lexicon, and header-driven Markdown stewardship engine",
+  "entry": "module_entry.py",
+  "venv_group": "knowledge-db",
+  "dependencies": {
+    "core": ">=2.0.0.0",
+    "ast": ">=2.0.0.0"
+  },
+  "optional": {
+    "agents-workflow": {
+      "version": ">=2.0.0.0",
+      "hint": "Enable knowledge-db skill, Stage 2 spaces table macro, and kdb.sync_docs workflow gate"
+    }
+  },
+  "pip_dependencies": {
+    "fastembed": ">=0.3.0",
+    "onnxruntime": ">=1.17.0",
+    "numpy": ">=1.24.0"
+  },
+  "eager_warmup": false,
+  "onboarding": [
+    "yscb kdb search \"<query>\" -s",
+    "yscb kdb means <term>",
+    "yscb kdb docs check",
+    "yscb kdb status"
+  ],
+  "release": {
+    "type": "major",
+    "urgency": "recommended",
+    "summary": "Initial Core 2.0 knowledge-db module with SQLite WAL 6-table store, 4-field BM25 + ONNX RRF, bidirectional lexicon, and D1-D4 doc governance"
+  }
+}

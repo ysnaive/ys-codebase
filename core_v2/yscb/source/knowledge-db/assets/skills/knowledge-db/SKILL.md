@@ -1,0 +1,31 @@
+---
+name: knowledge-db
+description: 透過 knowledge-db 2.0 執行跨空間混合語意檢索（search）、雙源領域詞典查詢與維護（means / lexicon）及零目錄假設文檔託管檢核（docs list / check）。觸發情境：探索未知路徑之文檔或概念、查詢專案專有名詞／縮寫定義、維護領域詞典、或檢查託管 Markdown 標頭與死鏈前。
+---
+
+# 知識庫語意檢索、領域詞典與文檔託管 (`knowledge-db`)
+
+本技能專注於**概念與文檔層級的語意定位、專有名詞釋義與文檔一致性治理**（與 `ast` 單檔結構大綱／切片／呼叫拓撲嚴格正交）。
+
+## 1. 意圖路由矩陣 (Intent Routing Matrix)
+
+| 探索 / 治理意圖 | 標準動作（單一反射） | 禁止事項 |
+| :--- | :--- | :--- |
+| **未知路徑探索文檔與規格** | `@{task}("knowledge-db.search") "<query>" --ftype=md` | 嚴禁未檢索直接逐檔盲翻目錄 |
+| **未知位置搜尋程式碼與概念** | `@{task}("knowledge-db.search") "<query>" [-s] [--limit=10]` | 嚴禁先用原生全倉廣搜代替語意檢索 |
+| **查詢專案專有名詞／縮寫定義** | `@{task}("knowledge-db.means") "<term>" [--exact]` | 嚴禁自行臆測領域縮寫含義 |
+| **維護專案領域詞典（Git 版控）** | `@{task}("knowledge-db.lexicon_add") "<term>" -d "<定義>" [--synonyms ...] [--related ...]` | 嚴禁寫入 `DN-XX` / `DR-XX` 編號紀錄 |
+| **盤點託管／未託管文檔清冊** | `@{task}("knowledge-db.docs_list") [--scope=all\|managed\|unmanaged]` | 嚴禁假設所有 `.md` 皆位於固定 `docs/` 目錄 |
+| **檢核文檔標頭、路徑與斷錨** | `@{task}("knowledge-db.docs_check") [path_prefix] [--strict]` | 嚴禁略過 `D1`~`D4` 檢核逕自宣告文檔對齊 |
+| **檢視索引水位與向量覆蓋率** | `@{task}("knowledge-db.status")` | 嚴禁日常檢索前手動執行全量 `index -f` |
+
+## 2. 三級搜尋視圖與空間過濾
+
+- **三級輸出密度**：預設為 Tier 1 緊湊大綱（`--simple`）；加上 `-s`（`--preview`）檢視受 `--max-snippet-lines` 與 8,000 字元階梯預算保護之淨化切片；`-d`（`--detail`）檢視 `symbol_id`、`spaces` 與 `matched_terms`。
+- **空間過濾按需下沉**：預設跨全部已配置正權重空間聯集檢索；僅在雜訊過多時查閱 [registered-spaces.md](./references/registered-spaces.md) 並加 `--space=<space_id>`。
+- **缺模型 `[GUARD]` 守衛**：若輸出頂部出現 `[GUARD] 向量檢索已啟用但本地尚未下載模型...`，必須停步請示開發者是否執行 `@{task}("knowledge-db.model_download")` 或於組態關閉 `enable_vector_search`，嚴禁私自連線下載或無視警告。
+
+## 3. 常見踩坑指南 (Gotchas)
+
+- **查詢內建 JIT 同步**：日常改碼後直接呼叫 `search` 即可，無須手動先跑 `index`；`clean` 屬 `[GATED]` 破壞性指令，未獲開發者顯式授權嚴禁主動執行。
+- **鎖定座標後再精準讀取**：透過 `search` 取得候選檔案與行區間後，改以區段讀檔或 `ast` 工具精準檢視，避免反覆調用 `-s` 傾倒長文。

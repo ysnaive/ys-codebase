@@ -1,0 +1,209 @@
+"""3-tier formatter with adaptive score-drop cutoff and 8,000-char stepped budget decay."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Final, Literal, Optional
+
+from core.surface.sdk import ScopedVfs
+
+from ...sdk import FileSearchGroup, SearchCodeSnippet, SearchMatchItem
+from ..retrieval.rrf import RankedFileGroup
+from .redundancy import UniversalRedundancyFilter
+
+AUTO_FILE_CAP: Final[int] = 15
+AUTO_HARD_CHAR_BUDGET: Final[int] = 8000
+AUTO_MIN_RENDERED_ITEMS: Final[int] = 5
+AUTO_TOP_RATIO_CUTOFF: Final[float] = 0.38
+AUTO_PREV_RATIO_CUTOFF: Final[float] = 0.55
+
+
+def apply_auto_score_drop_cutoff(groups: Sequence[RankedFileGroup]) -> tuple[RankedFileGroup, ...]:
+    """Prune low-score long-tail groups after top 3 when limit='auto'."""
+    if not groups:
+        return ()
+    capped = groups[:AUTO_FILE_CAP]
+    top_score = capped[0].total_score
+    kept: list[RankedFileGroup] = []
+    prev_score = top_score
+    for idx, grp in enumerate(capped):
+        if idx >= 3 and top_score > 0.0:
+            if grp.total_score < top_score * AUTO_TOP_RATIO_CUTOFF:
+                break
+            if prev_score > 0.0 and grp.total_score < prev_score * AUTO_PREV_RATIO_CUTOFF:
+                break
+        kept.append(grp)
+        prev_score = grp.total_score
+    return tuple(kept)
+
+
+def compute_stepped_line_budget(accumulated_chars: int, *, user_cap: int) -> int:
+    """Compute stepped preview line budget across 3500/6000/7000 char thresholds."""
+    safe_cap = max(1, user_cap)
+    if accumulated_chars < 3500:
+        tier_cap = 30
+    elif accumulated_chars < 6000:
+        ratio = (accumulated_chars - 3500) / 2500.0
+        tier_cap = max(10, int(round(30.0 - 20.0 * ratio)))
+    elif accumulated_chars < 7000:
+        tier_cap = 10
+    else:
+        return 0
+    return min(safe_cap, tier_cap)
+
+
+def _summarize_doc(doc_text: str) -> str:
+    for line in doc_text.splitlines():
+        cleaned = line.strip()
+        if cleaned:
+            return cleaned[:160]
+    return ""
+
+
+class SearchResultFormatter:
+    """Format ranked file groups into 3-tier FileSearchGroup DTOs under token budgets."""
+
+    __slots__ = ("_redundancy",)
+
+    def __init__(self) -> None:
+        self._redundancy = UniversalRedundancyFilter()
+
+    def format_groups(
+        self,
+        vfs: ScopedVfs,
+        groups: Sequence[RankedFileGroup],
+        *,
+        tier: Literal["simple", "preview", "detail"],
+        limit_spec: str,
+        max_snippet_lines: int,
+        include_file_uri: bool,
+        file_uri_map: Mapping[str, str],
+    ) -> tuple[FileSearchGroup, ...]:
+        """Apply redundancy filtering, score-drop cutoff, and 8,000-char stepped decay."""
+        is_auto = limit_spec.strip().lower() == "auto"
+        if is_auto:
+            selected_groups = apply_auto_score_drop_cutoff(groups)
+        else:
+            try:
+                explicit_limit = max(1, int(limit_spec.strip()))
+            except ValueError:
+                explicit_limit = AUTO_FILE_CAP
+            selected_groups = tuple(groups[:explicit_limit])
+
+        file_lines_cache: dict[str, tuple[str, ...]] = {}
+        out_groups: list[FileSearchGroup] = []
+        char_budget_used = 0
+        items_rendered = 0
+
+        for grp in selected_groups:
+            if is_auto and char_budget_used >= AUTO_HARD_CHAR_BUDGET and items_rendered >= AUTO_MIN_RENDERED_ITEMS:
+                break
+
+            dedup_hits = self._redundancy.filter_group_hits(grp.hits)
+            rendered_items: list[SearchMatchItem] = []
+
+            for hit in dedup_hits:
+                sym = hit.symbol
+                summary_line = _summarize_doc(sym.docstring) if tier in ("preview", "detail") else ""
+                snippet_obj: Optional[SearchCodeSnippet] = None
+
+                if tier in ("preview", "detail"):
+                    line_cap = (
+                        compute_stepped_line_budget(char_budget_used, user_cap=max_snippet_lines)
+                        if is_auto
+                        else max(1, max_snippet_lines)
+                    )
+                    if line_cap > 0:
+                        snippet_obj = self._build_snippet(
+                            vfs=vfs,
+                            file_path=grp.file_path,
+                            uri_str=file_uri_map.get(grp.file_path, f"project://{grp.file_path}"),
+                            start_line=sym.start_line,
+                            end_line=sym.end_line,
+                            language=grp.language,
+                            summary=summary_line,
+                            line_cap=line_cap,
+                            cache=file_lines_cache,
+                        )
+
+                item = SearchMatchItem(
+                    name=sym.name,
+                    kind=sym.kind,
+                    line_number=sym.start_line,
+                    end_line=sym.end_line,
+                    score=hit.score,
+                    signature=sym.signature,
+                    summary=summary_line,
+                    snippet=snippet_obj,
+                    symbol_id=sym.symbol_id if tier == "detail" else None,
+                    matched_terms=hit.matched_terms if tier == "detail" else (),
+                )
+                rendered_items.append(item)
+                items_rendered += 1
+                char_budget_used += len(sym.signature or sym.name) + len(summary_line) + 64
+                if snippet_obj is not None:
+                    char_budget_used += len(snippet_obj.code)
+
+            if not rendered_items:
+                continue
+
+            f_uri: Optional[str] = None
+            if include_file_uri:
+                hp = vfs.try_get_physical_path(file_uri_map.get(grp.file_path, f"project://{grp.file_path}"))
+                if hp is not None:
+                    f_uri = f"file:///{str(hp).replace(chr(92), '/').lstrip('/')}"
+                else:
+                    f_uri = file_uri_map.get(grp.file_path, f"project://{grp.file_path}")
+
+            out_groups.append(
+                FileSearchGroup(
+                    file_path=grp.file_path,
+                    total_score=grp.total_score,
+                    language=grp.language,
+                    items=tuple(rendered_items),
+                    file_uri=f_uri,
+                    spaces=grp.spaces,
+                )
+            )
+        return tuple(out_groups)
+
+    def _build_snippet(
+        self,
+        *,
+        vfs: ScopedVfs,
+        file_path: str,
+        uri_str: str,
+        start_line: int,
+        end_line: int,
+        language: str,
+        summary: str,
+        line_cap: int,
+        cache: dict[str, tuple[str, ...]],
+    ) -> Optional[SearchCodeSnippet]:
+        lines = cache.get(file_path)
+        if lines is None:
+            if not vfs.exists(uri_str):
+                return None
+            try:
+                raw_text = vfs.read_bytes(uri_str).decode("utf-8", errors="replace")
+            except Exception:
+                return None
+            lines = tuple(raw_text.splitlines())
+            cache[file_path] = lines
+        if not lines:
+            return None
+        s_idx = max(0, start_line - 1)
+        e_idx = min(len(lines), max(start_line, end_line))
+        slice_raw = lines[s_idx:e_idx]
+        if not slice_raw:
+            return None
+        purified = self._redundancy.purify_snippet(slice_raw, language=language, summary=summary)
+        truncated = len(purified) > line_cap
+        shown_lines = purified[:line_cap]
+        shown_end = start_line + len(shown_lines) - 1
+        return SearchCodeSnippet(
+            code="\n".join(shown_lines),
+            code_lines=(start_line, shown_end),
+            full_code_lines=(start_line, max(start_line, end_line)),
+            truncated=truncated,
+        )

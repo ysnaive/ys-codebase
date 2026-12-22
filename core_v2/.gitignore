@@ -25,6 +25,7 @@ __pycache__/
 /.agents/skills/documentation/
 /.agents/skills/how-to-config-yscb/
 /.agents/skills/how-to-yscb/
+/.agents/skills/knowledge-db/
 /.agents/skills/new-plan/
 /.agents/skills/pause/
 /.agents/skills/queue/

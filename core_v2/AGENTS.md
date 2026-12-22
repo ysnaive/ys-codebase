@@ -42,6 +42,7 @@
 | **維護專案知識庫 `docs/` 或結案文檔對齊審查** | `/documentation` |
 | **探索源碼結構、查閱大檔類別簽名與行號、切取符號部位、追蹤呼叫／繼承／影響面或刪碼前引用審計** *(調用 `read_file` / `grep_search` 探索源碼前)* | `/code-exploration` |
 | **規劃或修改 `tests/` 自動化測試 / 執行 `code.P06` 回歸守門** | `/testing-sop` |
+| **未知路徑之文檔／概念語意檢索（`kdb search`）、專案專有名詞釋義（`kdb means`）或託管文檔一致性檢核（`kdb docs check`）** | `/knowledge-db` |
 
 > [!NOTE]
 > **專案特化技能擴充導引**：若當前專案需擴充特化條件技能路由，請於專案組態 `config://agents-workflow/contribute.json` 宣告 `inserts` 至 `AGENTS_SKILL_ROUTING` 插槽（由 `python yscb.py aw release` 自動編譯注入，杜絕手動修改物化檔衝突）。

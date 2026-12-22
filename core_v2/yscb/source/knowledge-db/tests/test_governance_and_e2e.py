@@ -1,0 +1,499 @@
+"""Constitutional audit, S01-S06 E2E scenarios, D1-D4 doc governance, and AW 2.0 integration tests."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+import sys
+
+from core.surface.sdk import ErrorCode, SemanticUri, TaskRef
+from core.surface.sdk.advanced import TaskId
+from dev.testing import (
+    LogicalTestFixture,
+    TestRequirement,
+    WorkspaceTestFixture,
+    assert_outcome_error,
+    assert_outcome_ok,
+    e2e_test,
+    requires,
+    test_timeout,
+)
+from yscb.knowledge_db.sdk import (
+    DocCheckCategory,
+    DocIssueSeverity,
+    DocsCheckInput,
+    DocsListInput,
+    KDB_DOCS_CHECK_REF,
+    KDB_DOCS_LIST_REF,
+    KDB_INDEX_REF,
+    KDB_MEANS_REF,
+    KDB_SEARCH_REF,
+    KDB_STATUS_REF,
+    KdbIndexInput,
+    KdbStatusInput,
+    MeansInput,
+    SearchInput,
+)
+
+_EXPECTED_CLI_SUBCOMMANDS: tuple[tuple[str, ...], ...] = (
+    ("search",),
+    ("index",),
+    ("status",),
+    ("clean",),
+    ("model", "status"),
+    ("model", "download"),
+    ("means",),
+    ("lexicon", "list"),
+    ("lexicon", "add"),
+    ("lexicon", "set"),
+    ("lexicon", "remove"),
+    ("docs", "list"),
+    ("docs", "check"),
+)
+
+
+class TestKdbConstitutionalAudit(LogicalTestFixture):
+    """Static verification of Axiom-0, pure AST downstream isolation, and compiled contracts."""
+
+    def test_pure_ast_downstream_zero_pickle_and_zero_default_business_spaces(self) -> None:
+        kdb_root = Path(__file__).resolve().parent.parent
+        contrib_kdb = json.loads((kdb_root / "contributes" / "knowledge-db.json").read_text(encoding="utf-8"))
+        self.assertEqual(contrib_kdb.get("space_weights"), {})
+
+        contrib_aw = json.loads((kdb_root / "contributes" / "agents-workflow.json").read_text(encoding="utf-8"))
+        self.assertIn("knowledge-db", contrib_aw.get("skills", {}))
+        self.assertNotIn("composites", contrib_aw)
+        wires = contrib_aw.get("wires", [])
+        self.assertTrue(any(w.get("node") == "kdb.sync_docs" and w.get("scope") == ["code.full"] for w in wires))
+        tokens = {ins.get("token") for ins in contrib_aw.get("inserts", [])}
+        self.assertIn("CODE_EXPLORATION_TOOLS", tokens)
+        self.assertIn("AGENTS_SKILL_ROUTING", tokens)
+        for ins in contrib_aw.get("inserts", []):
+            const_val = str(ins.get("const", ""))
+            self.assertNotIn("yscb kdb ", const_val)
+
+        forbidden_re = re.compile(
+            r"\b(?:SPACE_UPDATED_EVENT|pickle|os\.environ|pathlib\.Path|threading\.Lock)\b|#\s*type\s*:\s*ignore\b"
+        )
+        for py_file in sorted((kdb_root / "knowledge_db").rglob("*.py")) + [kdb_root / "module_entry.py", kdb_root / "sdk.py"]:
+            txt = py_file.read_text(encoding="utf-8")
+            self.assertIsNone(forbidden_re.search(txt), f"Forbidden symbol in {py_file.name}")
+
+    def test_optional_agents_workflow_fallback_loadable(self) -> None:
+        import importlib.util
+        from types import ModuleType
+
+        kdb_root = Path(__file__).resolve().parent.parent
+        saved_aw = sys.modules.get("yscb.agents_workflow")
+        saved_aw_sdk = sys.modules.get("yscb.agents_workflow.sdk")
+        pkg_name = "_kdb_no_aw_test"
+        try:
+            sys.modules.__setitem__("yscb.agents_workflow", None)
+            sys.modules.__setitem__("yscb.agents_workflow.sdk", None)
+            root_pkg = ModuleType(pkg_name)
+            root_pkg.__path__ = [str(kdb_root)]
+            sub_pkg = ModuleType(f"{pkg_name}.knowledge_db")
+            sub_pkg.__path__ = [str(kdb_root / "knowledge_db")]
+            sys.modules[pkg_name] = root_pkg
+            sys.modules[f"{pkg_name}.knowledge_db"] = sub_pkg
+            spec_sdk = importlib.util.spec_from_file_location(f"{pkg_name}.sdk", kdb_root / "sdk.py")
+            assert spec_sdk and spec_sdk.loader
+            mod_sdk = importlib.util.module_from_spec(spec_sdk)
+            sys.modules[f"{pkg_name}.sdk"] = mod_sdk
+            spec_sdk.loader.exec_module(mod_sdk)
+            spec_dtos = importlib.util.spec_from_file_location(
+                f"{pkg_name}.knowledge_db.entry_dtos",
+                kdb_root / "knowledge_db" / "entry_dtos.py",
+            )
+            assert spec_dtos and spec_dtos.loader
+            mod_dtos = importlib.util.module_from_spec(spec_dtos)
+            sys.modules[f"{pkg_name}.knowledge_db.entry_dtos"] = mod_dtos
+            spec_dtos.loader.exec_module(mod_dtos)
+            res = mod_dtos.AwPlanGateResult(status="PASS", summary="ok")
+            self.assertEqual(res.status, "PASS")
+        finally:
+            for k in list(sys.modules.keys()):
+                if k == pkg_name or k.startswith(f"{pkg_name}."):
+                    sys.modules.pop(k, None)
+            if saved_aw is None:
+                sys.modules.pop("yscb.agents_workflow", None)
+            else:
+                sys.modules["yscb.agents_workflow"] = saved_aw
+            if saved_aw_sdk is None:
+                sys.modules.pop("yscb.agents_workflow.sdk", None)
+            else:
+                sys.modules["yscb.agents_workflow.sdk"] = saved_aw_sdk
+
+
+class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
+    """End-to-end verification of compiled 13 CLI tasks, S01-S06 scenarios, and zero-deadlock sync_docs."""
+
+    @e2e_test
+    @test_timeout(120_000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_compiled_tasks_index_and_s01_s04_s05_e2e(self) -> None:
+        idx_path = self.sandbox.yscb_root / ".modules" / "knowledge-db" / "tasks.index.json"
+        self.assertTrue(idx_path.is_file(), f"Missing tasks.index.json: {idx_path}")
+        idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+        cmd_paths: set[tuple[str, ...]] = set()
+        bg_ok = False
+        bg_exec_ok = False
+        for t in idx_data.get("tasks", []):
+            cp = t.get("command_path")
+            if isinstance(cp, list) and cp:
+                cmd_paths.add(tuple(str(x) for x in cp))
+            if t.get("task_id") == "knowledge-db.bg_sync":
+                subs = t.get("subscriptions", [])
+                bg_ok = any(s.get("background_only") is True for s in subs)
+                self.assertIsNone(t.get("resource_key"))
+                self.assertEqual(t.get("concurrency_mode"), "parallel")
+            if t.get("task_id") == "knowledge-db.bg_sync_exec":
+                bg_exec_ok = True
+                self.assertEqual(t.get("resource_key"), "kdb:db")
+                self.assertEqual(t.get("concurrency_mode"), "serialize")
+        for expected_cp in _EXPECTED_CLI_SUBCOMMANDS:
+            self.assertIn(expected_cp, cmd_paths, f"Missing CLI command path {expected_cp}")
+        self.assertTrue(bg_ok and bg_exec_ok)
+
+        def _write_json(path: Path, data: object) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+        def _write_text(path: Path, text: str) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+
+        proj_root = self.sandbox.project_dir
+        yscb_root = self.sandbox.yscb_root
+        _write_json(
+            yscb_root / "config" / "core" / "contribute.json",
+            {
+                "spaces": {
+                    "code": {"entries": ["project://src"], "include": ["*.py"], "exclude": [], "watch": True},
+                    "docs": {"entries": ["project://docs"], "include": ["*.md"], "exclude": [], "watch": True},
+                }
+            },
+        )
+        _write_json(
+            yscb_root / "config" / "ast" / "contribute.json",
+            {"spaces": ["project/code", "project/docs"]},
+        )
+        _write_json(
+            yscb_root / "config" / "knowledge-db" / "contribute.json",
+            {"space_weights": {"project/code": 1.0, "project/docs": 1.2}},
+        )
+
+        _write_text(
+            proj_root / "src" / "base.py",
+            "class BaseEngine:\n    def inherited_ok(self) -> int:\n        return 1\n",
+        )
+        _write_text(
+            proj_root / "src" / "engine.py",
+            (
+                "from .base import BaseEngine\n\n"
+                "class KnowledgeEngine(BaseEngine):\n"
+                '    """Core hybrid search and scheme isolation engine."""\n'
+                "    def search_hybrid(self, query: str) -> list[str]:\n"
+                "        return [query]\n"
+            ),
+        )
+        _write_text(
+            proj_root / "src" / "ephemeral.py",
+            "def vanish_later() -> int:\n    return 42\n",
+        )
+        _write_text(
+            proj_root / "docs" / "SKILL.md",
+            "---\nname: sample-skill\ndescription: demo\n---\n# Sample Skill\nBody\n",
+        )
+        _write_text(proj_root / "docs" / "TODO.md", "# Backlog\n- item 1\n")
+        bom_crlf = "\ufeff---\r\ntarget: DraftTarget\r\n---\r\n# Broken Header\r\n"
+        (proj_root / "docs" / "broken_draft.md").write_bytes(bom_crlf.encode("utf-8"))
+        _write_text(
+            proj_root / "docs" / "guide.md",
+            "# Retrieval Guide\n\n## Valid Heading\nDetails here.\n",
+        )
+        _write_text(
+            proj_root / "src" / "pkg" / "a.py",
+            "class UniqueDirType:\n    def ok_method(self) -> None:\n        pass\n\nclass DupBox:\n    pass\n",
+        )
+        _write_text(
+            proj_root / "src" / "pkg" / "b.py",
+            "class DupBox:\n    pass\n",
+        )
+        _write_text(
+            proj_root / "docs" / "deprecated_old.md",
+            (
+                "---\n"
+                'target: "OldDoc"\n'
+                'doc_type: "topic" # inline comment allowed\n'
+                'status: "deprecated" # skips D2-D4\n'
+                "source_paths:\n"
+                '  - "src/does_not_exist_anymore.py"\n'
+                "---\n# Deprecated Doc\n"
+            ),
+        )
+        _write_text(
+            proj_root / "docs" / "README.md",
+            (
+                "---\n"
+                'target: "Knowledge-DB"\n'
+                'doc_type: "readme" # template inline comment\n'
+                'status: "active"\n'
+                "source_paths:\n"
+                '  - "src/engine.py"\n'
+                '  - "src/engine.py#MissingAnchorSym"\n'
+                '  - "src/pkg"\n'
+                '  - "src/deleted_legacy.py"\n'
+                "related_docs:\n"
+                '  - "./guide.md#valid-heading"\n'
+                'last_updated: "2026-12-22"\n'
+                "---\n"
+                "# Knowledge-DB Overview\n\n"
+                "External example `PIDController.step`, ambiguous `DupBox.ghost`, and stdlib `os.cpu_count()` must not warn.\n"
+                "Valid dir type `UniqueDirType.ok_method` and inherited `KnowledgeEngine.inherited_ok` must not warn.\n"
+                "Removed `KnowledgeEngine.callers` and `UniqueDirType.removed_fn` must emit D4_STALE_MEMBER_REF.\n"
+                "Broken anchor [bad](./guide.md#missing-anchor) and [abs](file:///tmp/x.md) must emit D3.\n"
+            ),
+        )
+
+        with self.client() as cli:
+            idx_out = assert_outcome_ok(self, cli.call(KDB_INDEX_REF, KdbIndexInput()))
+            self.assertGreaterEqual(idx_out.total_symbols, 4)
+            self.assertEqual(idx_out.managed_docs, 3)
+            self.assertEqual(idx_out.unmanaged_docs, 3)
+
+            # S02: enable_vector_search=True without downloaded model -> [GUARD] in SearchOutput + degraded BM25
+            s_out = assert_outcome_ok(
+                self,
+                cli.call(KDB_SEARCH_REF, SearchInput(query=("search_hybrid",), preview=True, max_snippet_lines=8)),
+            )
+            self.assertEqual(s_out.retrieval_mode, "lexical_bm25_degraded")
+            self.assertIn("[GUARD]", s_out.guard_notice)
+            self.assertTrue(s_out.render_text().startswith("[GUARD]"))
+            self.assertGreaterEqual(s_out.total, 1)
+            self.assertEqual(s_out.results[0].file_path, "src/engine.py")
+
+            # S04: Lexicon add/means/bidirectional 0ms search & DN-12 rejection
+            dn_res = cli.call(
+                TaskRef(TaskId("knowledge-db.lexicon_add"), dict, dict),
+                {"term": "DN-12", "definition": "forbidden"},
+            )
+            assert_outcome_error(self, dn_res, ErrorCode.BUSINESS_FAILURE)
+
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    TaskRef(TaskId("knowledge-db.lexicon_add"), dict, dict),
+                    {
+                        "term": "DFSQueueSwap",
+                        "definition": "Double buffer queue swap",
+                        "synonyms": "雙緩衝凍結交換,double_buffer_swap",
+                        "related": "search_hybrid",
+                    },
+                ),
+            )
+            m_out = assert_outcome_ok(self, cli.call(KDB_MEANS_REF, MeansInput(term="雙緩衝凍結交換")))
+            self.assertEqual(m_out.exact_matches[0].term, "DFSQueueSwap")
+
+            exp_search = assert_outcome_ok(
+                self,
+                cli.call(KDB_SEARCH_REF, SearchInput(query=("雙緩衝凍結交換",), lexical_only=True)),
+            )
+            self.assertGreaterEqual(exp_search.total, 1)
+            self.assertEqual(exp_search.results[0].file_path, "src/engine.py")
+
+            # S05: Dual-table list & D1-D4 zero-false-positive check (incl. dir source_paths, --strict & deprecated)
+            dlist = assert_outcome_ok(self, cli.call(KDB_DOCS_LIST_REF, DocsListInput()))
+            managed_fps = {d.file_path for d in dlist.managed}
+            unmanaged_fps = {d.file_path for d in dlist.unmanaged}
+            self.assertEqual(managed_fps, {"docs/README.md", "docs/broken_draft.md", "docs/deprecated_old.md"})
+            self.assertEqual(unmanaged_fps, {"docs/SKILL.md", "docs/TODO.md", "docs/guide.md"})
+
+            dchk = assert_outcome_ok(self, cli.call(KDB_DOCS_CHECK_REF, DocsCheckInput()))
+            cats = {(iss.file_path, iss.category, iss.severity) for iss in dchk.issues}
+            self.assertIn(("docs/broken_draft.md", DocCheckCategory.D1_HEADER_SCHEMA, DocIssueSeverity.ERROR), cats)
+            self.assertIn(("docs/README.md", DocCheckCategory.D2_SOURCE_PATH_MISSING, DocIssueSeverity.ERROR), cats)
+            self.assertIn(("docs/README.md", DocCheckCategory.D3_BROKEN_LINK_OR_ANCHOR, DocIssueSeverity.ERROR), cats)
+            self.assertIn(("docs/README.md", DocCheckCategory.D4_BROKEN_SYMBOL_ANCHOR, DocIssueSeverity.ERROR), cats)
+            self.assertIn(("docs/README.md", DocCheckCategory.D4_STALE_MEMBER_REF, DocIssueSeverity.WARN), cats)
+            self.assertFalse(any(iss.file_path == "docs/deprecated_old.md" for iss in dchk.issues))
+            msgs = " ".join(iss.message for iss in dchk.issues)
+            self.assertNotIn("PIDController", msgs)
+            self.assertNotIn("DupBox", msgs)
+            self.assertNotIn("inherited_ok", msgs)
+            self.assertIn("removed_fn", msgs)
+            self.assertFalse(dchk.watermark_stamped)
+
+            dchk_strict = assert_outcome_ok(self, cli.call(KDB_DOCS_CHECK_REF, DocsCheckInput(strict=True)))
+            strict_d4 = [i for i in dchk_strict.issues if i.category == DocCheckCategory.D4_STALE_MEMBER_REF]
+            self.assertTrue(strict_d4 and all(i.severity == DocIssueSeverity.ERROR for i in strict_d4))
+
+            # Lexicon remove on contributes-only term 'RRF' must fail
+            rm_contrib = cli.call(TaskRef(TaskId("knowledge-db.lexicon_remove"), dict, dict), {"term": "RRF"})
+            assert_outcome_error(self, rm_contrib, ErrorCode.BUSINESS_FAILURE)
+
+            # Empty-symbol file ghost purge: clear src/ephemeral.py to comments only
+            _write_text(proj_root / "src" / "ephemeral.py", "# all symbols deleted\n")
+            assert_outcome_ok(self, cli.call(KDB_INDEX_REF, KdbIndexInput()))
+            ghost_search = assert_outcome_ok(
+                self,
+                cli.call(KDB_SEARCH_REF, SearchInput(query=("vanish_later",), lexical_only=True)),
+            )
+            self.assertEqual(ghost_search.total, 0)
+
+        # Axiom-0: close client cleanly (WinError 32 safe!), delete storage.local/knowledge-db/, and rebuild in fresh client
+        import shutil
+        kdb_local_dir = yscb_root / "storage.local" / "knowledge-db"
+        self.assertTrue((kdb_local_dir / "index.db").is_file(), f"Expected SQLite index.db at {kdb_local_dir}")
+        shutil.rmtree(kdb_local_dir)
+        self.assertFalse(kdb_local_dir.exists())
+
+        with self.client() as cli:
+            rebuilt = assert_outcome_ok(
+                self,
+                cli.call(KDB_SEARCH_REF, SearchInput(query=("search_hybrid",), lexical_only=True)),
+            )
+            self.assertGreaterEqual(rebuilt.total, 1)
+
+            # Fix broken docs -> full docs check stamps last_docs_check_gen -> S06 gate_sync_docs lifecycle
+            (proj_root / "docs" / "broken_draft.md").unlink()
+            _write_text(
+                proj_root / "docs" / "README.md",
+                (
+                    "---\n"
+                    'target: "Knowledge-DB"\n'
+                    'doc_type: "readme"\n'
+                    'status: "active"\n'
+                    "source_paths:\n"
+                    '  - "src/engine.py"\n'
+                    "related_docs:\n"
+                    '  - "./guide.md#valid-heading"\n'
+                    'last_updated: "2026-12-22"\n'
+                    "---\n"
+                    "# Knowledge-DB Overview\n\n"
+                    "Valid inherited `KnowledgeEngine.inherited_ok` and [guide](./guide.md#valid-heading).\n"
+                ),
+            )
+            assert_outcome_ok(self, cli.call(KDB_INDEX_REF, KdbIndexInput()))
+
+            # S06: macro_spaces_table Stage 2 expansion
+            from yscb.agents_workflow.sdk import (
+                LedgerStepSnapshot,
+                MacroCallItem,
+                MacroEvalRequest,
+                MacroEvalResult,
+                PlanGateRequest,
+                PlanGateResult,
+            )
+
+            macro_out = assert_outcome_ok(
+                self,
+                cli.call(
+                    TaskRef(TaskId("knowledge-db.macro_spaces_table"), MacroEvalRequest, MacroEvalResult),
+                    MacroEvalRequest(
+                        macro_name="kdb.spaces_table",
+                        stage="stage2",
+                        items=(
+                            MacroCallItem(
+                                call_id="c1",
+                                source_uri=SemanticUri.parse("project://docs/README.md"),
+                                output_uri=None,
+                                line=1,
+                                enclosing_region="prose",
+                                active_targets=("antigravity",),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            table_md = macro_out.values["c1"]
+            self.assertIn("`project/docs`", table_md)
+            self.assertIn("`1.20`", table_md)
+            self.assertIn("`project/code`", table_md)
+
+            # S06: gate_sync_docs first arrival -> IN_PROGRESS + WAITING_DOCS_SYNC + INFO issue
+            plan_uri = SemanticUri.parse("project://plans/demo")
+            gate_ref = TaskRef(TaskId("knowledge-db.gate_sync_docs"), PlanGateRequest, PlanGateResult)
+            g1 = assert_outcome_ok(
+                self,
+                cli.call(
+                    gate_ref,
+                    PlanGateRequest(
+                        plan_dir=plan_uri,
+                        instance_id="kdb.sync_docs",
+                        action_id="kdb.sync_docs",
+                        param=None,
+                        outputs=(),
+                        ledger_steps=(LedgerStepSnapshot("kdb.sync_docs", "kdb.sync_docs", None, "active"),),
+                    ),
+                ),
+            )
+            self.assertEqual(g1.status, "IN_PROGRESS")
+            self.assertEqual(g1.status_label, "WAITING_DOCS_SYNC")
+            self.assertTrue(any(i.severity == "INFO" for i in g1.issues))
+
+            # Run full docs check -> stamps last_docs_check_gen -> gate returns PASS
+            clean_chk = assert_outcome_ok(self, cli.call(KDB_DOCS_CHECK_REF, DocsCheckInput()))
+            self.assertEqual(clean_chk.error_count, 0)
+            self.assertTrue(clean_chk.watermark_stamped)
+            g2 = assert_outcome_ok(
+                self,
+                cli.call(
+                    gate_ref,
+                    PlanGateRequest(
+                        plan_dir=plan_uri,
+                        instance_id="kdb.sync_docs",
+                        action_id="kdb.sync_docs",
+                        param=None,
+                        outputs=(),
+                        ledger_steps=(LedgerStepSnapshot("kdb.sync_docs", "kdb.sync_docs", None, "active"),),
+                    ),
+                ),
+            )
+            self.assertEqual(g2.status, "PASS")
+
+            # Sibling sub_02 bumps ast_generation -> anti-tamper re-verify on passed step stays PASS (zero deadlock)
+            _write_text(proj_root / "src" / "extra.py", "def sub02_work() -> int:\n    return 2\n")
+            assert_outcome_ok(self, cli.call(KDB_INDEX_REF, KdbIndexInput()))
+            g3 = assert_outcome_ok(
+                self,
+                cli.call(
+                    gate_ref,
+                    PlanGateRequest(
+                        plan_dir=plan_uri,
+                        instance_id="kdb.sync_docs",
+                        action_id="kdb.sync_docs",
+                        param=None,
+                        outputs=(),
+                        ledger_steps=(LedgerStepSnapshot("kdb.sync_docs", "kdb.sync_docs", None, "passed", "synced"),),
+                    ),
+                ),
+            )
+            self.assertEqual(g3.status, "PASS")
+
+            # If a doc link actually breaks later -> anti-tamper re-verify catches it with FAIL
+            _write_text(
+                proj_root / "docs" / "README.md",
+                (
+                    "---\ntarget: \"Knowledge-DB\"\ndoc_type: \"readme\"\nstatus: \"active\"\n"
+                    "source_paths:\n  - \"src/missing_now.py\"\n---\n# Broken\n"
+                ),
+            )
+            g4 = assert_outcome_ok(
+                self,
+                cli.call(
+                    gate_ref,
+                    PlanGateRequest(
+                        plan_dir=plan_uri,
+                        instance_id="kdb.sync_docs",
+                        action_id="kdb.sync_docs",
+                        param=None,
+                        outputs=(),
+                        ledger_steps=(LedgerStepSnapshot("kdb.sync_docs", "kdb.sync_docs", None, "passed", "synced"),),
+                    ),
+                ),
+            )
+            self.assertEqual(g4.status, "FAIL")
+            st_out = assert_outcome_ok(self, cli.call(KDB_STATUS_REF, KdbStatusInput()))
+            self.assertTrue(st_out.db_exists)

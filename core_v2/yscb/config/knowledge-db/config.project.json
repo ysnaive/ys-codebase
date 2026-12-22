@@ -1,0 +1,7 @@
+{
+  "embedding_model": "BAAI/bge-small-zh-v1.5",
+  "enable_vector_search": true,
+  "jit_vector_timeout_ms": 3000,
+  "max_threads": "auto",
+  "vector_batch_size": 32
+}

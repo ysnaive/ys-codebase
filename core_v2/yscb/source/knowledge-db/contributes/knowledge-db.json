@@ -1,0 +1,22 @@
+{
+  "space_weights": {},
+  "doc_types": [
+    "readme",
+    "topic",
+    "design_notes",
+    "changelog",
+    "overview"
+  ],
+  "lexicon": {
+    "RRF": {
+      "definition": "Reciprocal Rank Fusion (k=60)，融合多欄位加權 BM25 與 ONNX 餘弦相似度排名的無母數融合演算法。",
+      "synonyms": ["倒數排名融合", "Reciprocal Rank Fusion"],
+      "related": ["BM25", "embedding", "hybrid_search"]
+    },
+    "ScopedVfs": {
+      "definition": "Core 2.0 綁定模組身分的受限虛擬檔案系統視圖，強制實施 Scheme B 跨模組讀寫隔離與原子寫入。",
+      "aliases": ["vfs", "虛擬檔案系統"],
+      "related": ["SemanticUri", "ModuleEnv"]
+    }
+  }
+}

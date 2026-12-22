@@ -1,0 +1,73 @@
+{
+  "skills": {
+    "knowledge-db": {
+      "source": "module://knowledge-db/assets/skills/knowledge-db"
+    }
+  },
+  "macros": {
+    "kdb.spaces_table": {
+      "task": "knowledge-db.macro_spaces_table",
+      "stage": "stage2",
+      "description": "Render registered knowledge-db opt-in spaces and score weights as a Markdown table."
+    }
+  },
+  "actions": {
+    "kdb.sync_docs": {
+      "title": "知識庫文檔同步與連結有效性檢核",
+      "refs": {
+        "skills": ["documentation"],
+        "docs": ["module://knowledge-db/assets/doc_governance_guide.md"]
+      },
+      "gates": ["knowledge-db.gate_sync_docs"]
+    }
+  },
+  "wires": [
+    {
+      "node": "kdb.sync_docs",
+      "after": ["code.P07"],
+      "scope": ["code.full"]
+    }
+  ],
+  "inserts": [
+    {
+      "token": "AGENTS_SKILL_ROUTING",
+      "mode": "below",
+      "const": "| **未知路徑之文檔／概念語意檢索（`kdb search`）、專案專有名詞釋義（`kdb means`）或託管文檔一致性檢核（`kdb docs check`）** | `@{skill}(\"knowledge-db\")` |"
+    },
+    {
+      "token": "CODE_EXPLORATION_TOOLS",
+      "mode": "below",
+      "const": "### 語意檢索與詞典前置入口（`knowledge-db`）\n- 若未知目標檔案或精確符號名，先以 `@{task}(\"knowledge-db.search\") \"<概念或關鍵詞>\" [-s] [--ftype=md]` 鎖定候選檔案與行區間，再銜接上方 `ast outline / slice / callers / impact`。\n- 遇未知專案專有名詞或縮寫時，先以 `@{task}(\"knowledge-db.means\") \"<term>\"` 查詞典釋義（詳閱 @{skill}(\"knowledge-db\")）。"
+    },
+    {
+      "token": "WORKFLOW_DISCUSS_GUIDES",
+      "mode": "below",
+      "const": "- **既有資產與領域術語對齊**：收斂架構方案前，先以 `@{task}(\"knowledge-db.search\")` 與 `@{task}(\"knowledge-db.means\")` 核實既有組件與專有名詞定義，避免重複造輪或術語歧義。"
+    },
+    {
+      "token": "NEW_PLAN_PREFLIGHT_CHECKS",
+      "mode": "below",
+      "const": "- **立項前語意查重**：先執行 `@{task}(\"knowledge-db.search\")`（含 `--ftype=md`）確認目標功能未有現成實作或設計手冊。"
+    },
+    {
+      "token": "DOCUMENTATION_DOMAIN_GUIDES",
+      "mode": "below",
+      "const": "- **託管文檔 Header 綁定與靜態檢核**：正式知識庫 `.md` 頂部應維護 `target`、`doc_type`、`status`、`source_paths`、`related_docs`、`last_updated` YAML Frontmatter，更新後執行 `@{task}(\"knowledge-db.docs_check\")` 確保零死鏈與零失效 `source_paths`。"
+    },
+    {
+      "token": "CODE_P07_GUIDES",
+      "mode": "below",
+      "const": "- **銜接 `kdb.sync_docs` 文檔與詞典同步**：完成 `P07` 後將進入 `kdb.sync_docs`，請同步整理受波及之託管文檔（與必要之 `@{task}(\"knowledge-db.lexicon_add\")` / `@{task}(\"knowledge-db.lexicon_set\")` 專案詞條）並執行 `@{task}(\"knowledge-db.docs_check\")` 取得最新世代綠燈簽章。"
+    },
+    {
+      "token": "HOW_TO_YSCB_MODULES",
+      "mode": "below",
+      "uri": "module://knowledge-db/assets/usage_guide.md"
+    },
+    {
+      "token": "HOW_TO_CONFIG_MODULES",
+      "mode": "below",
+      "uri": "module://knowledge-db/assets/config_guide.md"
+    }
+  ]
+}
