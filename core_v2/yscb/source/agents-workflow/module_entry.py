@@ -47,11 +47,11 @@ from agents_workflow.builtins_plan_hooks import (
     run_check_discuss,
     run_check_handoff,
     run_check_outputs,
-    run_check_r01,
-    run_check_r02,
-    run_check_r03,
-    run_check_r04,
-    run_check_r05,
+    run_check_research_analyze,
+    run_check_research_challenge,
+    run_check_research_conclude,
+    run_check_research_evidence,
+    run_check_research_frame,
     run_check_revision,
     run_check_todo,
     run_prepare_discuss,
@@ -249,29 +249,29 @@ class AgentsWorkflowModule(Module):
     def check_todo(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
         return run_check_todo(ctx, req)
 
-    @task(name="prepare_research", summary="Prepare hook for aw.r01_frame", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    @task(name="prepare_research", summary="Prepare hook for aw.research_frame", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def prepare_research(self, req: PlanPrepareRequest, ctx: TaskContext) -> PlanPrepareResult:
         return run_prepare_research(ctx, req)
 
-    @task(name="check_r01", summary="Gate hook for aw.r01_frame", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
-    def check_r01(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
-        return run_check_r01(ctx, req)
+    @task(name="check_research_frame", summary="Gate hook for aw.research_frame", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_research_frame(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_research_frame(ctx, req)
 
-    @task(name="check_r02", summary="Gate hook for aw.r02_gather", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
-    def check_r02(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
-        return run_check_r02(ctx, req)
+    @task(name="check_research_evidence", summary="Gate hook for aw.research_evidence", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_research_evidence(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_research_evidence(ctx, req)
 
-    @task(name="check_r03", summary="Gate hook for aw.r03_compare", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
-    def check_r03(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
-        return run_check_r03(ctx, req)
+    @task(name="check_research_analyze", summary="Gate hook for aw.research_analyze", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_research_analyze(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_research_analyze(ctx, req)
 
-    @task(name="check_r04", summary="Gate hook for aw.r04_verify", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
-    def check_r04(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
-        return run_check_r04(ctx, req)
+    @task(name="check_research_challenge", summary="Gate hook for aw.research_challenge", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_research_challenge(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_research_challenge(ctx, req)
 
-    @task(name="check_r05", summary="Gate hook for aw.r05_conclude", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
-    def check_r05(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
-        return run_check_r05(ctx, req)
+    @task(name="check_research_conclude", summary="Gate hook for aw.research_conclude", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_research_conclude(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_research_conclude(ctx, req)
 
     @on_event(CONFIG_CHANGED_EVENT)
     @task(name="on_config_changed", summary="Re-materialize workflow assets after config change", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=RELEASE_LOCK, concurrency=ConcurrencyMode.SERIALIZE)

@@ -160,6 +160,7 @@ class L0Service:
         custom_buckets: dict[str, list[tuple[int, str, RegisteredLanguage, CustomParseItem]]] = {}
 
         for idx, item in enumerate(req.items):
+            ctx.cancel_token.raise_if_cancelled()
             orig_target_by_idx[idx] = item.target
             try:
                 norm_path, source_bytes = self._load_item_bytes(ctx, item)
@@ -203,6 +204,7 @@ class L0Service:
             ordered_results[idx] = (graph, lang, content_text)
 
         for tid_str, bucket in custom_buckets.items():
+            ctx.cancel_token.raise_if_cancelled()
             ref = TaskRef(tid_str, CustomParseInput, ParseFilesOutput)
             outcome = ctx.call(ref, CustomParseInput(items=tuple(b[3] for b in bucket)))
             if not outcome.ok or outcome.value is None:

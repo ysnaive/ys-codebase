@@ -274,7 +274,7 @@ class PlanGateIssue:
     category: str
     message: str
     fix_hint: str
-    severity: Literal["FAIL", "WARN"] = "FAIL"
+    severity: Literal["FAIL", "WARN", "INFO"] = "FAIL"
     line: Optional[int] = None
 
 
@@ -313,12 +313,13 @@ class PlanGateRequest:
 
 @dataclass(frozen=True, slots=True)
 class PlanGateResult:
-    """Four-state gate verdict plus updated summary, files, and Fix Hint issues."""
+    """Four-state gate verdict plus optional downstream semantic hold label, summary, files, and issues."""
 
     status: GateVerdict
     summary: Optional[str] = None
     files: tuple[str, ...] = ()
     issues: tuple[PlanGateIssue, ...] = ()
+    status_label: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)

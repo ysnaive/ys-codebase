@@ -4,7 +4,7 @@
 
 ## 1. 執行拓撲與兩道軟體差量節點
 
-完整 7 步執行序列：`aw.r01_frame` → `aw.r02_evidence` → **`code.r_verify_api`** → `aw.r03_analyze` → `aw.r04_challenge` → **`code.r_impact`** → `aw.r05_conclude`。
+完整 7 步執行序列：`aw.research_frame` → `aw.research_evidence` → **`code.r_verify_api`** → `aw.research_analyze` → `aw.research_challenge` → **`code.r_impact`** → `aw.research_conclude`。
 
 ### 節點 A：`code.r_verify_api`（`§2` 內外部實際 API 與既有源碼基線核實）
 

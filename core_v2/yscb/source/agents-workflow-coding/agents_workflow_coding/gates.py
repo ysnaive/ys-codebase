@@ -449,6 +449,16 @@ def run_gate_p06(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
             status="IN_PROGRESS",
             summary="自動化測試與追溯通過，待開發者驗收簽核",
             files=("P06_test_plan.md",),
+            status_label="WAITING_APPROVAL",
+            issues=(
+                PlanGateIssue(
+                    file="P06_test_plan.md",
+                    category="SIGN_OFF",
+                    message="Automated tests and traceability passed; awaiting developer §3 UX sign-off.",
+                    fix_hint="Confirm UX result ('[測試通過]' or '[跳過/免測]') and check off '- [x]' in §3.",
+                    severity="INFO",
+                ),
+            ),
         )
 
     sec3_text = md_out.section_bodies.get("3", "")
@@ -496,7 +506,7 @@ def run_gate_p07(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
 def _find_research_file(ctx: TaskContext, req: PlanGateRequest) -> Optional[str]:
     if req.param is not None:
         for st in reversed(req.ledger_steps):
-            if st.action_id == "aw.r01_frame" and st.param == req.param and st.files:
+            if st.action_id == "aw.research_frame" and st.param == req.param and st.files:
                 return st.files[0]
         topic = req.param.strip()
         if topic and ctx.vfs.exists(req.plan_dir):
@@ -509,12 +519,12 @@ def _find_research_file(ctx: TaskContext, req: PlanGateRequest) -> Optional[str]
     # Parameterless fallback (e.g. `code.research` invoked without `@topic`)
     cur_idx = next((i for i, st in enumerate(req.ledger_steps) if st.instance_id == req.instance_id), len(req.ledger_steps))
     for st in reversed(req.ledger_steps[:cur_idx]):
-        if st.action_id == "aw.r01_frame" and st.files:
+        if st.action_id == "aw.research_frame" and st.files:
             for fn in st.files:
                 if fn.startswith("R") and fn.endswith(".md"):
                     return fn
     for st in reversed(req.ledger_steps):
-        if st.action_id == "aw.r01_frame" and st.files:
+        if st.action_id == "aw.research_frame" and st.files:
             for fn in st.files:
                 if fn.startswith("R") and fn.endswith(".md"):
                     return fn

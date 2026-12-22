@@ -213,13 +213,14 @@ def run_check_discuss(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
             return PlanGateResult(
                 status="IN_PROGRESS",
                 files=(fname,),
+                status_label="WAITING_APPROVAL",
                 issues=(
                     PlanGateIssue(
                         fname,
                         "CHECKLIST",
                         f"'{fname}' still has {res.unchecked_count} unchecked checklist item(s).",
                         "Confirm all discussion checkpoints with [x].",
-                        severity="WARN",
+                        severity="INFO",
                     ),
                 ),
             )
@@ -235,7 +236,8 @@ def run_check_discuss(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
         return PlanGateResult(
             status="IN_PROGRESS",
             files=(fname,),
-            issues=(PlanGateIssue(fname, "CHECKLIST", f"'{fname}' still has unchecked items.", "Check off confirmed items with [x].", severity="WARN"),),
+            status_label="WAITING_APPROVAL",
+            issues=(PlanGateIssue(fname, "CHECKLIST", f"'{fname}' still has unchecked items.", "Check off confirmed items with [x].", severity="INFO"),),
         )
     return PlanGateResult(status="PASS", summary=f"完成討論對齊（{param}）", files=(fname,))
 
@@ -528,7 +530,7 @@ def _find_research_report_file(ctx: TaskContext, req: PlanGateRequest) -> Option
                     return fn
     if req.param is not None:
         for st in reversed(req.ledger_steps):
-            if st.action_id.startswith("aw.r0") and st.param == req.param and st.files:
+            if st.action_id.startswith("aw.research_") and st.param == req.param and st.files:
                 for fn in st.files:
                     if fn.endswith(".md") and fn.startswith("R"):
                         return fn
@@ -543,12 +545,12 @@ def _find_research_report_file(ctx: TaskContext, req: PlanGateRequest) -> Option
     # Parameterless fallback (e.g. `aw.research` invoked without `@topic`)
     cur_idx = next((i for i, st in enumerate(req.ledger_steps) if st.instance_id == req.instance_id), len(req.ledger_steps))
     for st in reversed(req.ledger_steps[:cur_idx]):
-        if st.action_id == "aw.r01_frame" and st.files:
+        if st.action_id == "aw.research_frame" and st.files:
             for fn in st.files:
                 if fn.endswith(".md") and fn.startswith("R"):
                     return fn
     for st in reversed(req.ledger_steps):
-        if st.action_id == "aw.r01_frame" and st.files:
+        if st.action_id == "aw.research_frame" and st.files:
             for fn in st.files:
                 if fn.endswith(".md") and fn.startswith("R"):
                     return fn
@@ -564,7 +566,7 @@ def _find_research_report_file(ctx: TaskContext, req: PlanGateRequest) -> Option
 
 
 def run_prepare_research(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepareResult:
-    """Prepare hook for aw.r01_frame: scaffold R{NN}_{topic}.md once per topic."""
+    """Prepare hook for aw.research_frame: scaffold R{NN}_{topic}.md once per topic."""
     topic = (req.raw_param or "topic").strip()
     clean_topic = re.sub(r"[^a-zA-Z0-9_-]+", "_", topic).strip("_") or "topic"
     existing: Optional[str] = None
@@ -591,7 +593,7 @@ def run_prepare_research(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepa
         )
         ctx.vfs.write_text(target_u, tpl)
     return PlanPrepareResult(
-        resolved_param=topic,
+        resolved_param=req.raw_param.strip() if (req.raw_param and req.raw_param.strip()) else None,
         summary=f"命題定界：{topic}",
         files=(fname,),
     )
@@ -609,7 +611,7 @@ def _check_research_section(
         return PlanGateResult(
             status="NOT_STARTED",
             issues=(
-                PlanGateIssue("RXX_research.md", "MISSING_FILE", "Research report file R{NN}_{topic}.md not found.", "Scaffold via aw.r01_frame prepare."),
+                PlanGateIssue("RXX_research.md", "MISSING_FILE", "Research report file R{NN}_{topic}.md not found.", "Scaffold via aw.research_frame prepare."),
             ),
         )
     target_u = req.plan_dir.join(fname)
@@ -639,13 +641,14 @@ def _check_research_section(
                 status="IN_PROGRESS",
                 summary=f"調研定論待開發者簽核（尚餘 {res.unchecked_count} 項未勾選）",
                 files=(fname,),
+                status_label="WAITING_APPROVAL",
                 issues=(
                     PlanGateIssue(
                         fname,
                         "CHECKLIST",
                         f"Section §5 still has {res.unchecked_count} unchecked developer sign-off item(s).",
                         "Confirm developer sign-off and check off '- [x]' in §5.",
-                        severity="WARN",
+                        severity="INFO",
                     ),
                     *res.warnings,
                 ),
@@ -679,39 +682,40 @@ def _check_research_section(
             status="IN_PROGRESS",
             summary="調研定論待開發者簽核",
             files=(fname,),
+            status_label="WAITING_APPROVAL",
             issues=(
                 PlanGateIssue(
                     fname,
                     "CHECKLIST",
                     "Section §5 still has unchecked developer sign-off item(s).",
                     "Confirm developer sign-off and check off '- [x]' in §5.",
-                    severity="WARN",
+                    severity="INFO",
                 ),
             ),
         )
     return PlanGateResult(status="PASS", summary=f"{pass_label}（{req.param or fname}）", files=(fname,))
 
 
-def run_check_r01(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.r01_frame: verify §1 Problem Statement."""
+def run_check_research_frame(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Gate hook for aw.research_frame: verify §1 Problem Statement."""
     return _check_research_section(ctx, req, section_hint="1.", pass_label="完成命題定界")
 
 
-def run_check_r02(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.r02_gather: verify §2 Evidence & Baseline."""
+def run_check_research_evidence(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Gate hook for aw.research_evidence: verify §2 Evidence & Baseline."""
     return _check_research_section(ctx, req, section_hint="2.", pass_label="完成事實蒐證")
 
 
-def run_check_r03(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.r03_compare: verify §3 Options Comparison."""
+def run_check_research_analyze(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Gate hook for aw.research_analyze: verify §3 Options Comparison."""
     return _check_research_section(ctx, req, section_hint="3.", pass_label="完成方案對比")
 
 
-def run_check_r04(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.r04_verify: verify §4 Feasibility & Risks."""
+def run_check_research_challenge(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Gate hook for aw.research_challenge: verify §4 Feasibility & Risks."""
     return _check_research_section(ctx, req, section_hint="4.", pass_label="完成風險驗證")
 
 
-def run_check_r05(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.r05_conclude: verify §5 Recommendation & Next Exit."""
+def run_check_research_conclude(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Gate hook for aw.research_conclude: verify §5 Recommendation & Next Exit."""
     return _check_research_section(ctx, req, section_hint="5.", pass_label="完成調研定論")

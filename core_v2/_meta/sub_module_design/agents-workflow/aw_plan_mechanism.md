@@ -33,7 +33,7 @@ flowchart LR
 `aw 2.0` 統一以兩種正交節點組裝任意規模的工作流，並全系統統一採用連續字串 **`{識別唯一 id}@{自帶附加參數}`**（對齊 `systemd` `unit@instance` 實例化慣例）支援單一功能節點的多實例複用與參數透傳：
 
 1. **功能節點（`ActionNodeSpec` — 僅 6 個零魔法欄位的純靜態宣告）**：
-   - 全系統真正執行工作與驗收的原子單元（如 `aw.discuss`、`aw.revision`、`aw.handoff`、`aw.todo`、`aw.r01_frame`～`aw.r05_conclude`、`code.P01`～`code.P07`、`code.r_verify_api`、`code.r_impact`、`kdb.docs`）。
+   - 全系統真正執行工作與驗收的原子單元（如 `aw.discuss`、`aw.revision`、`aw.handoff`、`aw.todo`、`aw.research_frame`～`aw.research_conclude`、`code.P01`～`code.P07`、`code.r_verify_api`、`code.r_impact`、`kdb.docs`）。
    - 僅包含四組純靜態資訊：① 預設標題（`title`）、② 前置輸入知識（`refs: skills + docs`）、③ 預期交付產物與模板靜態提示（`outputs`，純供指引展示與下游 Task 讀取，零驗證語法）、④ 三階段生命週期鉤子（`prepare / gates / on_resume`；人工簽核與批次預授權一律透過產物顯式確認項驅動 `gates` 回傳 `IN_PROGRESS` 或 `PASS`，內核零死常數布林鎖）。**自身不攜帶任何 `after / before` 順序邊，亦不預設插入位置**。
    - 單點定義、全系統零複製共用；且**單一功能節點本身即可直接作為 1 節點微型工作流獨立運行**。
 2. **複合節點（`CompositeNodeSpec` — 純具名聚合容器）與頂層正交接線（`wires: tuple[WireSpec, ...]`）**：
@@ -214,7 +214,7 @@ class PlanGateIssue:
     category: str
     message: str
     fix_hint: str
-    severity: Literal["FAIL", "WARN"] = "FAIL"
+    severity: Literal["FAIL", "WARN", "INFO"] = "FAIL"
     line: Optional[int] = None
 
 
@@ -253,12 +253,13 @@ class PlanGateRequest:
 
 @dataclass(frozen=True, slots=True)
 class PlanGateResult:
-    """gates @task 回傳之四態裁決，以及寫入 changelog.md §1 後方之最新敘述與綁定檔名。"""
+    """gates @task 回傳之四態裁決、可選下游自由語意停靠標籤（status_label），以及最新敘述與綁定檔名。"""
 
     status: GateVerdict
     summary: Optional[str] = None
     files: tuple[str, ...] = ()
     issues: tuple[PlanGateIssue, ...] = ()
+    status_label: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -407,42 +408,42 @@ AW_WORKFLOW_EXTENSION_POINTS: tuple[ExtensionPointSpec[object], ...] = (
       "prepare": "agents-workflow.prepare_todo",
       "gates": ["agents-workflow.check_todo"]
     },
-    "aw.r01_frame": {
+    "aw.research_frame": {
       "title": "命題拆解與評估判準定錨",
       "refs": { "skills": ["research"], "docs": ["skill://research/references/research.md"] },
       "outputs": [{ "path": "R{NN}_{param}.md", "template": "template://RXX_research_report.tmpl.md" }],
       "prepare": "agents-workflow.prepare_research",
-      "gates": ["agents-workflow.check_r01"]
+      "gates": ["agents-workflow.check_research_frame"]
     },
-    "aw.r02_evidence": {
+    "aw.research_evidence": {
       "title": "現況基線與第一手取證",
       "refs": { "docs": ["skill://research/references/research.md"] },
       "outputs": [{ "path": "R{NN}_{param}.md", "description": "填妥 §2 客觀事實與現況基線" }],
-      "gates": ["agents-workflow.check_r02"]
+      "gates": ["agents-workflow.check_research_evidence"]
     },
-    "aw.r03_analyze": {
+    "aw.research_analyze": {
       "title": "核心剖析與方案權衡",
       "refs": { "docs": ["skill://research/references/research.md"] },
       "outputs": [{ "path": "R{NN}_{param}.md", "description": "填妥 §3 機制剖析或候選方案權衡矩陣" }],
-      "gates": ["agents-workflow.check_r03"]
+      "gates": ["agents-workflow.check_research_analyze"]
     },
-    "aw.r04_challenge": {
+    "aw.research_challenge": {
       "title": "反方壓力測試與風險邊界審視",
       "refs": { "docs": ["skill://research/references/research.md"] },
       "outputs": [{ "path": "R{NN}_{param}.md", "description": "填妥 §4 反方拷問、失效條件與翻盤閾值" }],
-      "gates": ["agents-workflow.check_r04"]
+      "gates": ["agents-workflow.check_research_challenge"]
     },
-    "aw.r05_conclude": {
+    "aw.research_conclude": {
       "title": "結論收斂與流轉出口裁決",
       "refs": { "docs": ["skill://research/references/research.md"] },
       "outputs": [{ "path": "R{NN}_{param}.md", "description": "填妥 §5 結論與流轉出口簽核項" }],
-      "gates": ["agents-workflow.check_r05"]
+      "gates": ["agents-workflow.check_research_conclude"]
     }
   },
   "composites": {
     "aw.research": {
       "title": "通用專題調研工作流",
-      "chain": ["aw.r01_frame", "aw.r02_evidence", "aw.r03_analyze", "aw.r04_challenge", "aw.r05_conclude"]
+      "chain": ["aw.research_frame", "aw.research_evidence", "aw.research_analyze", "aw.research_challenge", "aw.research_conclude"]
     }
   }
 }
@@ -558,14 +559,14 @@ AW_WORKFLOW_EXTENSION_POINTS: tuple[ExtensionPointSpec[object], ...] = (
   "wires": [
     {
       "node": "code.r_verify_api",
-      "after": ["aw.r02_evidence"],
-      "before": ["aw.r03_analyze"],
+      "after": ["aw.research_evidence"],
+      "before": ["aw.research_analyze"],
       "scope": ["code.research"]
     },
     {
       "node": "code.r_impact",
-      "after": ["aw.r04_challenge"],
-      "before": ["aw.r05_conclude"],
+      "after": ["aw.research_challenge"],
+      "before": ["aw.research_conclude"],
       "scope": ["code.research"]
     }
   ]

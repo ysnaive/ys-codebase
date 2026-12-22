@@ -16,6 +16,9 @@
 
 | 日期時間 | 類型 | 模型 | 摘要 |
 | :--- | :---: | :--- | :--- |
+| 2026-12-22 04:10 | `PHASE` | Unknown | sub_12 與 sub_13 完成 Windows 原生總驗收並結案 [Milestones 12-13 已勾選] |
+| 2026-12-21 18:05 | `PHASE` | Unknown | sub_11 調研結案；開立 sub_12 (core+ast 空間與運行時加固) 與 sub_13 (aw+aw-coding UX 與門禁語意打磨) |
+| 2026-12-21 17:11 | `PHASE` | Unknown | 依 /btw 交接開立 sub_11_hr_ab_benchmark_research 並落檔 R01 Round 3 歷史重演題本與評分尺 |
 | 2026-12-21 17:07 | `PHASE` | Unknown | sub_10 code-exploration 技能與 ast usage_guide 遷移結案，主計畫 10/10 子計畫全數 Completed |
 | 2026-12-21 16:43 | `PHASE` | Unknown | 依 /btw 檢討決議開立 sub_10_aw_coding_ast_exploration_skill 並更新主計畫為 In Progress |
 | 2026-12-21 16:39 | `PHASE` | Unknown | sub_08 調研與 sub_09 @{task} 巨集及全量資產遷移結案，主計畫 9/9 子計畫全數 Completed |

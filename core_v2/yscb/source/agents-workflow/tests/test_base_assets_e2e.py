@@ -99,14 +99,17 @@ class TestBaseAssetsAndMultiHostE2E(WorkspaceTestFixture):
             self.assertEqual(r_noop.written, ())
 
             wf = assert_outcome_ok(self, cli.call(wfs_ref, WorkflowShowInput(node_ref="aw.research@sync")))
+            auto_skill_text = (self.sandbox.project_dir / ".agents" / "skills" / "auto" / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("[WAITING_APPROVAL]", auto_skill_text)
+            self.assertIn("嚴禁於測試／建置仍有錯誤或未執行 `plan check` 時自創", auto_skill_text)
             self.assertEqual(
                 [ln.split(" ")[1] for ln in wf.lines],
                 [
-                    "aw.r01_frame@sync",
-                    "aw.r02_evidence@sync",
-                    "aw.r03_analyze@sync",
-                    "aw.r04_challenge@sync",
-                    "aw.r05_conclude@sync",
+                    "aw.research_frame@sync",
+                    "aw.research_evidence@sync",
+                    "aw.research_analyze@sync",
+                    "aw.research_challenge@sync",
+                    "aw.research_conclude@sync",
                 ],
             )
 

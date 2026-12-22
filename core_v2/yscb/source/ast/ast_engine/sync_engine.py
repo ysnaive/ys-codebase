@@ -120,7 +120,7 @@ def collect_status_stats(
             )
             for sp_id in target_spaces
         )
-        return (0, False, True, 0, 0, 0, stats)
+        return (0, False, bool(target_spaces), 0, 0, 0, stats)
 
     db = store.get_or_open()
     with db.read_snapshot() as reader:
@@ -153,7 +153,9 @@ def collect_status_stats(
 
     cur_cfg_hash = compute_ast_config_hash(registry, registry.spaces or target_spaces)
     stats_list: list[SpaceIndexStats] = []
-    any_stale = (ast_gen == 0) or (stored_cfg_hash is not None and stored_cfg_hash != cur_cfg_hash)
+    any_stale = bool(target_spaces) and (
+        (ast_gen == 0) or (stored_cfg_hash is not None and stored_cfg_hash != cur_cfg_hash)
+    )
     for sp_id in target_spaces:
         idx_gen = int(watermarks.get(_space_watermark_key(sp_id), "0"))
         sp_gen = space_gens.get(sp_id, 0)
@@ -195,9 +197,11 @@ def _parse_dirty_files(
     vanished_by_space: dict[str, set[str]] = {}
     batch_sz = max(1, cfg.max_batch_size)
     for start in range(0, len(ordered_paths), batch_sz):
+        ctx.cancel_token.raise_if_cancelled()
         chunk_paths = ordered_paths[start : start + batch_sz]
         items: list[FileParseItem] = []
         for rel_path in chunk_paths:
+            ctx.cancel_token.raise_if_cancelled()
             uri_str = uri_by_path[rel_path]
             try:
                 raw_text = ctx.vfs.read_bytes(uri_str).decode("utf-8", errors="replace")
@@ -228,11 +232,35 @@ def sync_index(
     l0: L0Service,
     cfg: AstConfig,
     req: SyncInput,
+    *,
+    skip_scan: bool = False,
 ) -> SyncOutput:
     """Execute mathematically equivalent two-phase incremental sync or full rebuild under ast:db lock."""
     t0 = time.monotonic()
+    ctx.cancel_token.raise_if_cancelled()
     configured_spaces = normalize_space_ids((), fallback=registry.spaces or cfg.default_spaces)
     target_spaces = normalize_space_ids(req.spaces, fallback=configured_spaces)
+    if not target_spaces:
+        cur_gen = 0
+        total_syms = 0
+        total_edges = 0
+        if store.db_exists(ctx.vfs):
+            with store.get_or_open().read_snapshot() as r_empty:
+                cur_gen = int(r_empty.committed_gen().value)
+                s_row = r_empty.query_one("SELECT COUNT(*) FROM symbols WHERE kind != 'file'")
+                e_row = r_empty.query_one("SELECT COUNT(*) FROM edges")
+                total_syms = int(s_row[0]) if s_row is not None else 0
+                total_edges = int(e_row[0]) if e_row is not None else 0
+        return SyncOutput(
+            ast_generation=cur_gen,
+            relink_mode="noop",
+            parsed_files=0,
+            deleted_files=0,
+            rewritten_edge_files=0,
+            total_symbols=total_syms,
+            total_edges=total_edges,
+            elapsed_ms=round((time.monotonic() - t0) * 1000.0, 3),
+        )
     allowed_exts = registry.indexed_extensions()
     cur_cfg_hash = compute_ast_config_hash(registry, configured_spaces)
     db = store.get_or_open()
@@ -251,14 +279,16 @@ def sync_index(
     if config_changed and not req.spaces:
         target_spaces = configured_spaces
 
-    # Ensure SpaceScanner has fresh state for target spaces (skip scan on foreign read-only spaces)
-    for sp_id in target_spaces:
-        try:
-            ctx.spaces.scan(sp_id)
-        except YscbError as exc:
-            if exc.detail.code in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
-                continue
-            raise
+    # Ensure SpaceScanner has fresh state for foreground sync; skip in event-driven bg_sync to prevent causal cycles.
+    if not skip_scan:
+        for sp_id in target_spaces:
+            ctx.cancel_token.raise_if_cancelled()
+            try:
+                ctx.spaces.scan(sp_id)
+            except YscbError as exc:
+                if exc.detail.code in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
+                    continue
+                raise
 
     ack_batches: list[SpaceDiffBatch] = []
     added_set: set[str] = set()

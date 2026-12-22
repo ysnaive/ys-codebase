@@ -115,9 +115,9 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
     def test_changelog_round_trip_and_single_frontier_normalization(self) -> None:
         steps = (
             LedgerStepSnapshot("aw.discuss@init", "aw.discuss", "init", "passed", "討論完成", ("discuss.md",)),
-            LedgerStepSnapshot("aw.r01_frame@x", "aw.r01_frame", "x", "pending", "手改退回", ("R01_x.md",)),
-            LedgerStepSnapshot("aw.r02_evidence@x", "aw.r02_evidence", "x", "skipped", "略過"),
-            LedgerStepSnapshot("aw.r03_analyze@x", "aw.r03_analyze", "x", "passed", "舊通過"),
+            LedgerStepSnapshot("aw.research_frame@x", "aw.research_frame", "x", "pending", "手改退回", ("R01_x.md",)),
+            LedgerStepSnapshot("aw.research_evidence@x", "aw.research_evidence", "x", "skipped", "略過"),
+            LedgerStepSnapshot("aw.research_analyze@x", "aw.research_analyze", "x", "passed", "舊通過"),
         )
         norm = normalize_single_frontier(steps)
         self.assertEqual([s.state for s in norm], ["passed", "active", "skipped", "pending"])
@@ -142,10 +142,103 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
         rb_steps = (
             LedgerStepSnapshot("aw.discuss@init", "aw.discuss", "init", "pending", "退回"),
             LedgerStepSnapshot("aw.handoff@01", "aw.handoff", "01", "passed", "已消費", ()),
-            LedgerStepSnapshot("aw.r01_frame@x", "aw.r01_frame", "x", "passed", "舊通過", ("R01_x.md",)),
+            LedgerStepSnapshot("aw.research_frame@x", "aw.research_frame", "x", "passed", "舊通過", ("R01_x.md",)),
         )
         rb_norm = normalize_single_frontier(rb_steps)
         self.assertEqual([s.state for s in rb_norm], ["active", "passed", "pending"])
+
+    def test_gate_status_label_and_prior_progress_rendering(self) -> None:
+        from agents_workflow.plan_engine import PlanCheckOutput
+        from yscb.agents_workflow.sdk import PlanGateIssue, PlanGateResult
+
+        # Custom downstream status_label renders as top-level badge with exit_code == 0
+        out_custom = PlanCheckOutput(
+            plan_rel="2026_12_21_demo",
+            verdict="IN_PROGRESS",
+            paused=False,
+            completed=False,
+            passed_steps=(),
+            frontier_step="sec.audit",
+            issues=(PlanGateIssue("audit.md", "SIGN_OFF", "Waiting for CI", "Wait", severity="INFO"),),
+            message="Frontier 'sec.audit' held at AWAITING_CI.",
+            status_label="AWAITING_CI",
+        )
+        self.assertEqual(out_custom.exit_code(), 0)
+        rendered_custom = out_custom.render_text()
+        self.assertTrue(rendered_custom.startswith("[AWAITING_CI]"))
+        self.assertIn("- [INFO] (audit.md) [SIGN_OFF]", rendered_custom)
+
+        # Unlabeled IN_PROGRESS renders [IN_PROGRESS]; FAIL ignores status_label
+        out_unlabeled = PlanCheckOutput(
+            plan_rel="2026_12_21_demo",
+            verdict="IN_PROGRESS",
+            paused=False,
+            completed=False,
+            passed_steps=(),
+            frontier_step="code.P05",
+            issues=(),
+            message="Frontier stopped at 'code.P05' with verdict IN_PROGRESS.",
+        )
+        self.assertTrue(out_unlabeled.render_text().startswith("[IN_PROGRESS]"))
+        out_fail = PlanCheckOutput(
+            plan_rel="2026_12_21_demo",
+            verdict="FAIL",
+            paused=False,
+            completed=False,
+            passed_steps=(),
+            frontier_step="code.P06",
+            issues=(),
+            message="Failed.",
+            status_label="WAITING_APPROVAL",
+        )
+        self.assertEqual(out_fail.exit_code(), 1)
+        self.assertTrue(out_fail.render_text().startswith("[FAIL]"))
+        self.assertEqual(PlanGateResult(status="IN_PROGRESS", status_label="CUSTOM_HOLD").status_label, "CUSTOM_HOLD")
+
+        # Whitespace-only status_label falls back to [IN_PROGRESS]
+        out_blank_lbl = PlanCheckOutput(
+            plan_rel="2026_12_21_demo",
+            verdict="IN_PROGRESS",
+            paused=False,
+            completed=False,
+            passed_steps=(),
+            frontier_step="code.P05",
+            issues=(),
+            message="Still working.",
+            status_label="   ",
+        )
+        self.assertTrue(out_blank_lbl.render_text().startswith("[IN_PROGRESS]"))
+
+        # Multi-gate merge: unlabeled IN_PROGRESS suppresses sibling status_label; FAIL suppresses status_label
+        from unittest.mock import patch
+        from core.surface.sdk import SemanticUri
+        from core.surface.sdk.advanced import TaskId
+        from agents_workflow.plan_engine import _evaluate_step_gates
+        from yscb.agents_workflow.sdk import ActionNodeSpec, LedgerStepSnapshot
+
+        spec_multi = ActionNodeSpec(
+            title="Multi",
+            gates=(TaskId("m.g1"), TaskId("m.g2")),
+        )
+        step_snap = LedgerStepSnapshot("demo.multi", "demo.multi", None, "active", "Multi")
+        with patch(
+            "agents_workflow.plan_engine._invoke_gate",
+            side_effect=[
+                PlanGateResult(status="IN_PROGRESS", status_label="WAITING_APPROVAL"),
+                PlanGateResult(status="IN_PROGRESS"),
+            ],
+        ):
+            v1, _s1, _f1, _i1, lbl1 = _evaluate_step_gates(None, SemanticUri("workflow.plans", "p"), step_snap, spec_multi, (step_snap,))  # type: ignore[arg-type]
+        self.assertEqual((v1, lbl1), ("IN_PROGRESS", None))
+        with patch(
+            "agents_workflow.plan_engine._invoke_gate",
+            side_effect=[
+                PlanGateResult(status="IN_PROGRESS", status_label="WAITING_APPROVAL"),
+                PlanGateResult(status="FAIL"),
+            ],
+        ):
+            v2, _s2, _f2, _i2, lbl2 = _evaluate_step_gates(None, SemanticUri("workflow.plans", "p"), step_snap, spec_multi, (step_snap,))  # type: ignore[arg-type]
+        self.assertEqual((v2, lbl2), ("FAIL", None))
 
 
 class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
@@ -184,7 +277,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             self.assertTrue((plan_dir / "discuss_init.md").is_file())
             self.assertTrue((plan_dir / "R01_cache.md").is_file())
 
-            # Complete discuss_init.md -> check advances discuss [x], stops at r01_frame (FAIL, exit_code=1)
+            # Complete discuss_init.md -> check advances discuss [x], stops at research_frame (FAIL, exit_code=1)
             (plan_dir / "discuss_init.md").write_text(
                 "# 討論紀錄\n\n## 1. 背景與問題\nReal background.\n\n## 2. 決策結論\n- [x] Decision locked.\n",
                 encoding="utf-8",
@@ -241,12 +334,12 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             )
             c_re = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
             self.assertEqual(c_re.passed_steps, ("aw.discuss@init",))
-            self.assertEqual(c_re.frontier_step, "aw.r01_frame@cache")
+            self.assertEqual(c_re.frontier_step, "aw.research_frame@cache")
 
             # Recovery capsule when no handoff is active includes DR-01, impacted files, and resolved doc path
             r_cap = assert_outcome_ok(self, cli.call(res_ref, PlanSelectorInput()))
             self.assertIsNone(r_cap.consumed_step)
-            self.assertIn("aw.r01_frame@cache", r_cap.output_text)
+            self.assertIn("aw.research_frame@cache", r_cap.output_text)
             self.assertIn("DR-01", r_cap.output_text)
             self.assertIn("Impacted files:", r_cap.output_text)
             self.assertNotIn("skill://", r_cap.output_text)
@@ -254,7 +347,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             # Override --skip and --truncate (with mandatory -m)
             assert_outcome_ok(
                 self,
-                cli.call(ovr_ref, PlanOverrideInput(message="skip r01", skip=True), approval_scope=gated_scope),
+                cli.call(ovr_ref, PlanOverrideInput(message="skip research_frame", skip=True), approval_scope=gated_scope),
             )
             assert_outcome_ok(
                 self,
@@ -395,7 +488,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
         with self.client() as cli:
             assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
 
-            # 1) Parameterless aw.research: r01..r04 pass, r05 stops IN_PROGRESS when §5 unchecked, then PASS
+            # 1) Parameterless aw.research: frame..challenge pass, conclude stops WAITING_APPROVAL when §5 unchecked, then PASS
             res_p = assert_outcome_ok(self, cli.call(new_ref, PlanNewInput(slug="bare_aw_res", steps=("aw.research",))))
             rdir = self.sandbox.project_dir / "plans" / res_p.plan_rel
             r_body = (
@@ -410,20 +503,23 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             )
             # Custom '[待於 ...]' placeholder variants must be rejected by research gates (no false PASS)
             r_unfilled = r_body.replace(
-                "- 目標：驗證無參數實例 ID。\n",
-                "- 目標：[待於 aw.r01_frame 展開量化判準]\n",
+                "Problem framing.\n",
+                "- 目標：[待於 aw.research_frame 展開量化判準]\n",
             )
             (rdir / "R01_topic.md").write_text(r_unfilled, encoding="utf-8")
             c_ph = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=res_p.plan_rel)))
             self.assertEqual(c_ph.verdict, "FAIL")
-            self.assertEqual(c_ph.frontier_step, "aw.r01_frame")
+            self.assertEqual(c_ph.frontier_step, "aw.research_frame")
             self.assertTrue(any(i.category == "PLACEHOLDER" for i in c_ph.issues))
 
             (rdir / "R01_topic.md").write_text(r_body, encoding="utf-8")
             c_wait = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=res_p.plan_rel)))
             self.assertEqual(len(c_wait.passed_steps), 4)
             self.assertEqual(c_wait.verdict, "IN_PROGRESS")
-            self.assertEqual(c_wait.frontier_step, "aw.r05_conclude")
+            self.assertEqual(c_wait.status_label, "WAITING_APPROVAL")
+            self.assertIn("[WAITING_APPROVAL]", c_wait.render_text())
+            self.assertTrue(any(i.severity == "INFO" for i in c_wait.issues))
+            self.assertEqual(c_wait.frontier_step, "aw.research_conclude")
 
             # Conflicting positional selector vs --plan option must fail cleanly
             assert_outcome_error(
@@ -435,7 +531,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             (rdir / "R01_topic.md").write_text(r_body.replace("- [ ]", "- [x]"), encoding="utf-8")
             c_all = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
             self.assertTrue(c_all.completed)
-            self.assertEqual(c_all.passed_steps, ("aw.r05_conclude",))
+            self.assertEqual(c_all.passed_steps, ("aw.research_conclude",))
 
             st_done = assert_outcome_ok(self, cli.call(st_ref, Empty()))
             self.assertTrue(any("[COMPLETED | 5/5] [HINT: ready to archive]" in r for r in st_done.rows))

@@ -20,7 +20,7 @@ description: 針對需求與決策已確認之計畫自動連續推進多個工�
 
 1. **零臆測熔斷**：遇規格歧義、未定義邊界或遺漏決策時，嚴禁自行腦補，即刻暫停提問。
 2. **雙擊與越界熔斷（Two-Strike → `discuss`）**：同一檢查、實作或驗證連續 2 次失敗，或發現變更超出授權範疇與外部契約時，立即停手轉入 @{skill}("discuss") 執行 5-Whys 歸因。
-3. **人工驗收守門絕對阻斷**：抵達須由開發者實機驗收或最終拍板之核取方塊／守門節點時，強制停步等待確認；**嚴禁自行勾選開發者簽核項或擅自執行 `@{task}("agents-workflow.plan_archive")`**。
+3. **人工驗收守門絕對阻斷與零偽停靠鐵律**：唯有自動化驗證全數通過且 `@{task}("agents-workflow.plan_check")` 明確回報人工停靠態（如 `[WAITING_APPROVAL]`）或全步階完成，始得宣告抵達驗收守門點並 End Turn；**嚴禁於測試／建置仍有錯誤或未執行 `plan check` 時自創「部分完成待收尾」之假停靠點**（遇實作或測試瓶頸必須誠實轉入 @{skill}("discuss") 或 @{skill}("pause")），亦嚴禁自行勾選開發者簽核項或擅自執行 `@{task}("agents-workflow.plan_archive")`。
 
 ## 3. 批次推進與門禁驗證迴圈
 
@@ -28,8 +28,8 @@ description: 針對需求與決策已確認之計畫自動連續推進多個工�
 auto 連續推進檢核表：
 - [ ] 步驟 1：執行 `@{task}("agents-workflow.plan_status")` 與 `@{task}("agents-workflow.plan_check", detail="usage")` 確認當前活躍計畫與可連續推進之步階序列
 - [ ] 步驟 2：每進入一個前沿步階，依 `Guide:` / `Output:` 即時讀取對應參考手冊與範本，精實落檔並避免重複傾倒
-- [ ] 步驟 3：於每個關鍵里程碑執行 `@{task}("agents-workflow.plan_check", detail="usage")`（帶入 `--model`）驗證合規並推進帳本；遇 `FAIL` 或 `ANTI_TAMPER` 立即依 Fix Hint 修復
-- [ ] 步驟 4：抵達人工驗收守門點（或步階全數通過）後輸出極簡抵達卡並立即 End Turn
+- [ ] 步驟 3：完成所有程式碼、受影響測試遷移與自動化驗證回歸（0 Error / 0 Warning），於收尾前**強制執行 `@{task}("agents-workflow.plan_check", detail="usage")`（帶入 `--model`）**確認前置步階全數 `[x]` 且前沿確實停於 `[WAITING_APPROVAL]`（遇 `FAIL`、`IN_PROGRESS` 未完工或 `ANTI_TAMPER` 必須立即修復，嚴禁跳檢交卷）
+- [ ] 步驟 4：僅於步驟 3 通過後輸出極簡抵達卡並立即 End Turn
 ```
 
 ## 4. 領域連續推進規則

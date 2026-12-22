@@ -19,7 +19,7 @@ description: 針對高複雜度命題與多候選方案執行結構化五步深�
 
 ## 2. 通用五步調研認知骨架
 
-開始執行或推進任何調研步階前，**強制精讀**通用執行手冊：[research.md](./references/research.md)（涵蓋 `aw.r01_frame` ~ `aw.r05_conclude`、反陪跑原則、支柱一盲眼探索與三出口卡片格式）。
+開始執行或推進任何調研步階前，**強制精讀**通用執行手冊：[research.md](./references/research.md)（涵蓋 `aw.research_frame` ~ `aw.research_conclude`、反陪跑原則、支柱一盲眼探索與三出口卡片格式）。
 
 ## 3. 二級調研工作流路由表
 
@@ -32,7 +32,7 @@ description: 針對高複雜度命題與多候選方案執行結構化五步深�
 
 ## 4. 三出口流轉裁決與結案閉環
 
-調研推進至 `aw.r05_conclude` 時，必須先依 [research.md](./references/research.md) 呈遞極簡三出口裁決卡並 **End Turn 等待開發者拍板**：
+調研推進至 `aw.research_conclude` 時，必須先依 [research.md](./references/research.md) 呈遞極簡三出口裁決卡並 **End Turn 等待開發者拍板**：
 1. **出口 ① 升級實施**：於同計畫以 `@{task}("agents-workflow.plan_add") <實作工作流>` 原地銜接，或轉交 @{skill}("new-plan") 立項。
 2. **出口 ② 路線圖／待辦儲備**：遠期方案寫入 @{skill}("roadmap")，局部衍生動作登錄 @{skill}("todo")。
 3. **出口 ③ 放棄歸檔**：方案不可行或成本過高，記錄原因後結案歸檔。
@@ -42,5 +42,5 @@ description: 針對高複雜度命題與多候選方案執行結構化五步深�
 ## 常見踩坑指南 (Gotchas)
 
 - **切勿在對話視窗貼出數百行調研長文取代落檔**：正式調研成果以 `R{NN}_{topic}.md` 為唯一真理，對話僅呈遞精簡摘要與出口卡片。
-- **切勿在開發者拍板前搶先勾選 `§5` 簽核項或開工實作**：`aw.r05_conclude` 門禁刻意以未勾選核取方塊攔截未確認流轉，必須先 End Turn 等待裁決。
-- **切勿在 `r02_evidence` 偷跑下結論或於 `r03` 硬湊假陪跑方案**：取證必須保持中立客觀，若屬純機制剖析則深挖證據即可，無須虛構弱方案充數。
+- **切勿在開發者拍板前搶先勾選 `§5` 簽核項或開工實作**：`aw.research_conclude` 門禁刻意以未勾選核取方塊回報 `[WAITING_APPROVAL]` 攔截未確認流轉，必須先 End Turn 等待裁決。
+- **切勿在 `aw.research_evidence` 偷跑下結論或於 `aw.research_analyze` 硬湊假陪跑方案**：取證必須保持中立客觀，若屬純機制剖析則深挖證據即可，無須虛構弱方案充數。

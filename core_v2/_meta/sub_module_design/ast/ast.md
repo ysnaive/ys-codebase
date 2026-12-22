@@ -218,9 +218,9 @@ class LanguageSpec:
 
 @dataclass(frozen=True, slots=True)
 class AstContributesSpec:
-    """module:ast 聚合後之強型別擴充點快照（由雙扁平擴充點 spaces + languages 組裝）。"""
+    """module:ast 聚合後之強型別擴充點快照（由雙扁平擴充點 spaces + languages 組裝；零預設空間，由下游專案或模組按需貢獻）。"""
 
-    spaces: tuple[str, ...] = ("/source",)
+    spaces: tuple[str, ...] = ()
     languages: Mapping[str, LanguageSpec] = field(default_factory=dict)
 
 
@@ -259,7 +259,7 @@ from dataclasses import dataclass
 class AstConfig:
     """config://ast 強型別組態契約。"""
 
-    default_spaces: tuple[str, ...] = ("/source",)
+    default_spaces: tuple[str, ...] = ()
     auto_sync_max_dirty_files: int = 5
     max_batch_size: int = 256
     max_traverse_depth: int = 16

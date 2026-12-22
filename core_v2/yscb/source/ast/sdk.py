@@ -188,7 +188,7 @@ class LanguageSpec:
 class AstContributesSpec:
     """Aggregated Contributes 2.0 snapshot composed from flat spaces and languages extension points."""
 
-    spaces: tuple[str, ...] = ("/source",)
+    spaces: tuple[str, ...] = ()
     languages: Mapping[str, LanguageSpec] = field(default_factory=dict)
 
 
@@ -212,7 +212,7 @@ AST_EXTENSION_POINTS: Final[tuple[ExtensionPointSpec[object], ...]] = (
 class AstConfig:
     """Strongly typed configuration contract for config://ast."""
 
-    default_spaces: tuple[str, ...] = ("/source",)
+    default_spaces: tuple[str, ...] = ()
     auto_sync_max_dirty_files: int = 5
     max_batch_size: int = 256
     max_traverse_depth: int = 16
@@ -839,6 +839,10 @@ class StatusOutput(HumanRenderable):
             lines.append(
                 f"  space {sp.space_id}: space_gen={sp.space_generation} indexed={sp.indexed_space_generation} "
                 f"dirty={sp.pending_dirty_files} files={sp.file_count} symbols={sp.symbol_count}"
+            )
+        if not self.spaces:
+            lines.append(
+                "  spaces: (none configured; contribute L1 spaces via config://core/contribute.json + config://ast/contribute.json)"
             )
         lines.append(f"  grammars available ({len(self.available_grammars)}): {', '.join(self.available_grammars)}")
         if self.missing_grammars:

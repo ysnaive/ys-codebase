@@ -12,7 +12,7 @@
 | **`S02`：前期逐步分檔對齊與一般化 `P{XX}-{YY}_auto.md` 雙模切換** | 高風險底層重構（先審分檔或 `P01-04_auto.md`，再連續推進實作） | 零工作流切換指令、獨立分檔 `P02` 強制伴隨預排 `P06_test_plan.md` 草案（雙產物回報）、後半段 `P03-05_auto.md` 自動分流匹配、`gate_p06` 透過 `LedgerStepSnapshot.files` 跨形態對帳 |
 | **`S03`：單步快速迭代推進（`aw.revision`）與越界熔斷升級 `code.full`** | 百行內零 Public API 變更之局部修復與快速試錯 | 免開多步規格直接以 `aw.revision` 立項（`@REV-01` 單步完成實作與回歸測試留證）；中途若觸及公開 API 變更則原地 `plan add code.full` 無縫升級 |
 | **`S04`：儲備遷入、中途併入 `TODO` 尾端必驗與選配佇列** | `roadmap / todo promote` 立項與實作中途順手清同檔舊債 | `roadmap promote` 物理搬移、`todo promote` 自動 `plan add aw.todo@TODO-XX` 尾端必驗防遺忘、選配無侵入 `queue`（空佇列零檔案，取空自動清除） |
-| **`S05`：`code.research@{topic}` 差量插隊調研、`R{NN}_{topic}.md` 與三出口流轉** | 多主題 `R01..RN` 技術實證探索、附帶評測數據目錄或提前中止 | `Composite@{param}` 向下廣播展開 7 步（基座 5 步 + `code.r_verify_api` / `code.r_impact`）、自動配號 `R01_{topic}.md` / `R02_{topic}.md`、`bench_raw/` 附件目錄共存、`r05_conclude` `IN_PROGRESS` 出口裁決與 `plan override --truncate` 截尾 |
+| **`S05`：`code.research@{topic}` 差量插隊調研、`R{NN}_{topic}.md` 與三出口流轉** | 多主題 `R01..RN` 技術實證探索、附帶評測數據目錄或提前中止 | `Composite@{param}` 向下廣播展開 7 步（基座 5 步 + `code.r_verify_api` / `code.r_impact`）、自動配號 `R01_{topic}.md` / `R02_{topic}.md`、`bench_raw/` 附件目錄共存、`research_conclude` `IN_PROGRESS` 出口裁決與 `plan override --truncate` 截尾 |
 | **`S06`：滾動增殖母傘、跨流程混編與母傘批次免測預授權直通** | 43 案母傘統籌（32.1%）+ 大型多模組審計 `sub_01..1X` 連續推進 | 依 `sub_*/changelog.md` 即時動態聚合（零雙重母傘帳本）、`code.full` 與 `aw.revision` 子案混編、母計畫顯式批次免測預授權時各子案合法勾選 `[跳過/免測]` 直通 `P07` 零死鎖 |
 | **`S07`：非單調返工防偽重驗、手改退回與完工後連續小步迭代** | 後期回改 `P01` 漏補測試、IDE 手改退回、結案前 `REV-01..02` 打磨 | `plan check` 前置 `[x]` 防偽重驗自動降級、VS Code 手改 `[x] → [ ]` 下游拓撲自動正規化、`prepare_revision` 自動遞增 `@REV-0N` 追加章節與動態帳本敘述 |
 | **`S08`：跨視窗 `handoff` 閱後即焚與無預警恢復膠囊** | 長任務跨對話換模型（`/pause` → `/continue`）與突發 Compaction | `plan insert aw.handoff`、`on_resume` 鉤子停駐 `(Paused)`、`plan resume` 執行 `resume_handoff` 物理閱後即焚並更新帳本敘述、無交接檔時 `markdown_cst` 萃取確定性恢復膠囊 |
@@ -248,13 +248,13 @@
 ### `T0` & `T1`（13:00～14:15）— 兩輪 `code.research@{topic}` 展開 7 步並產出 `R01` / `R02`
 
 1. **Agent 與開發者動作**：
-   - **13:00**：呼叫 `plan new wasm_plugin_spike code.research@runtime_survey`：內核將 `@runtime_survey` 向下廣播至攤平後之 7 顆節點（`aw.r01_frame` → `aw.r02_evidence` → `code.r_verify_api` → `aw.r03_analyze` → `aw.r04_challenge` → `code.r_impact` → `aw.r05_conclude`），首步 `prepare_research` 自動配號建立 **`R01_runtime_survey.md`**。
-   - **13:35**：Agent 一口氣完成內部符號與外部 Runtime 真實 API 查證、反方風險拷問與衝擊預檢，寫妥 `R01_runtime_survey.md` `§1`～`§5`（`§5` 出口裁決維持 `- [ ]`），執行 `plan check` 連過前 6 步並以 `IN_PROGRESS` 平穩停駐於 `[/] aw.r05_conclude@runtime_survey`。
+   - **13:00**：呼叫 `plan new wasm_plugin_spike code.research@runtime_survey`：內核將 `@runtime_survey` 向下廣播至攤平後之 7 顆節點（`aw.research_frame` → `aw.research_evidence` → `code.r_verify_api` → `aw.research_analyze` → `aw.research_challenge` → `code.r_impact` → `aw.research_conclude`），首步 `prepare_research` 自動配號建立 **`R01_runtime_survey.md`**。
+   - **13:35**：Agent 一口氣完成內部符號與外部 Runtime 真實 API 查證、反方風險拷問與衝擊預檢，寫妥 `R01_runtime_survey.md` `§1`～`§5`（`§5` 出口裁決維持 `- [ ]`），執行 `plan check` 連過前 6 步並以 `IN_PROGRESS` 平穩停駐於 `[/] aw.research_conclude@runtime_survey`。
    - **13:40～14:15**：開發者拍板再追測子行程 IPC 開銷，勾選 `R01` 出口並執行 `plan add code.research@ipc_overhead`（自動配號建立 **`R02_ipc_overhead.md`**，實測 CSV 存入無帳本附件目錄 `bench_raw/cold_start_samples.csv`）完成第二輪調研簽核。
 2. **調用 CLI**：
    ```bash
    yscb aw plan new wasm_plugin_spike code.research@runtime_survey --model "Gemini 3.1 Pro"
-   yscb aw plan check --model "Gemini 3.1 Pro" -m "完成主流 WASM Runtime 實證盤點，待裁決下一步"  # 停駐 r05 IN_PROGRESS
+   yscb aw plan check --model "Gemini 3.1 Pro" -m "完成主流 WASM Runtime 實證盤點，待裁決下一步"  # 停駐 research_conclude WAITING_APPROVAL
    # （開發者指示加測 IPC 開銷後勾選 R01 §5 並追加第二輪調研）
    yscb aw plan check --model "Gemini 3.1 Pro" -m "確認 R01 結論，續追測子行程橋接開銷"
    yscb aw plan add code.research@ipc_overhead --model "Gemini 3.1 Pro"
@@ -273,14 +273,14 @@
    yscb aw plan archive wasm_plugin_spike
    ```
    ```markdown
-   - [x] `aw.r01_frame@runtime_survey` — 命題拆解與評估判準定錨 (`R01_runtime_survey.md`)
-   - [x] `aw.r02_evidence@runtime_survey` — 現況基線與第一手取證 (`R01_runtime_survey.md`)
+   - [x] `aw.research_frame@runtime_survey` — 命題拆解與評估判準定錨 (`R01_runtime_survey.md`)
+   - [x] `aw.research_evidence@runtime_survey` — 現況基線與第一手取證 (`R01_runtime_survey.md`)
    - [x] `code.r_verify_api@runtime_survey` — 內外部實際 API 與既有源碼基線核實 (`R01_runtime_survey.md`)
-   - [x] `aw.r03_analyze@runtime_survey` — 核心剖析與方案權衡 (`R01_runtime_survey.md`)
-   - [x] `aw.r04_challenge@runtime_survey` — 反方壓力測試與風險邊界審視 (`R01_runtime_survey.md`)
+   - [x] `aw.research_analyze@runtime_survey` — 核心剖析與方案權衡 (`R01_runtime_survey.md`)
+   - [x] `aw.research_challenge@runtime_survey` — 反方壓力測試與風險邊界審視 (`R01_runtime_survey.md`)
    - [x] `code.r_impact@runtime_survey` — 架構相容性與呼叫端衝擊預檢 (`R01_runtime_survey.md`)
-   - [x] `aw.r05_conclude@runtime_survey` — 結論收斂與流轉出口裁決 (`R01_runtime_survey.md`)
-   - [x] `aw.r01_frame@ipc_overhead`..`aw.r05_conclude@ipc_overhead` — 軟體技術與架構實證調研（7 步全過） (`R02_ipc_overhead.md`)
+   - [x] `aw.research_conclude@runtime_survey` — 結論收斂與流轉出口裁決 (`R01_runtime_survey.md`)
+   - [x] `aw.research_frame@ipc_overhead`..`aw.research_conclude@ipc_overhead` — 軟體技術與架構實證調研（7 步全過） (`R02_ipc_overhead.md`)
    - [x] `code.P01` — 需求規格轉譯 (`P01_requirements_spec.md`)
    ```
    *(註：實際 `changelog.md` §1 逐列展開全部 15 顆葉節點，此處第 8 行僅為排版示意折疊。)*

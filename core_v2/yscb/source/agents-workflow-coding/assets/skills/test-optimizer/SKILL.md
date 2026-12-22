@@ -20,7 +20,7 @@ description: 針對存量 tests/ 目錄執行六大病灶體檢（T-01~T-06）�
 ```markdown
 test-optimizer 三步檢核表：
 - [ ] 步驟 1：啟動 code.research@test_suite_purification_audit，對照 T-01~T-06 掃描目標 tests/ 落檔 R01_test_suite_purification_audit.md 並跑 @{task}("agents-workflow.plan_check")
-- [ ] 步驟 2：於 aw.r05_conclude 呈遞「測試集體檢與子系統 1:1 歸戶映射表」與刪除清單，立即 End Turn 等待開發者核定
+- [ ] 步驟 2：於 aw.research_conclude 呈遞「測試集體檢與子系統 1:1 歸戶映射表」與刪除清單，立即 End Turn 等待開發者核定
 - [ ] 步驟 3：(獲出口 ① 核定) 原地升級計畫，執行檔案級 1:1 歸戶、方法級內聚整併、git rm 碎片檔與全量零殘留回歸
 ```
 

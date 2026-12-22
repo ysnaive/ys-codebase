@@ -186,17 +186,33 @@ class TestGrammarRegistry(LogicalTestFixture):
         )
         self.assertTrue(scoped_reg.has_space_scoped_language("guide.md"))
         self.assertEqual(scoped_reg.match_extension("guide.md", space_id="docs").lang_id, "docs_md")
-        self.assertEqual(scoped_reg.match_extension("guide.md", space_ids=("ast/source", "/docs")).lang_id, "docs_md")
-        self.assertEqual(scoped_reg.match_extension("guide.md", space_id="ast/source").lang_id, "markdown")
+        self.assertEqual(scoped_reg.match_extension("guide.md", space_ids=("project/source", "/docs")).lang_id, "docs_md")
+        self.assertEqual(scoped_reg.match_extension("guide.md", space_id="project/source").lang_id, "markdown")
 
 
 class TestAstStatusWorkspace(WorkspaceTestFixture):
-    """Verify Tier 1 shadow .venv execution of ast.status inside an isolated WorkspaceTestFixture."""
+    """Verify Tier 1 shadow .venv zero-default-space behavior inside an isolated WorkspaceTestFixture."""
 
     def test_ast_status_runs_in_tier1_sandbox(self) -> None:
+        sample = self.sandbox.project_dir / "zero_space_demo.py"
+        sample.write_text("def greet() -> str:\n    return 'hi'\n", encoding="utf-8", newline="\n")
         with self.client() as cli:
             out = assert_outcome_ok(self, cli.call(ast_sdk.AST_STATUS_REF, ast_sdk.StatusInput()))
             self.assertEqual(out.ast_generation, 0)
             self.assertFalse(out.db_exists)
-            self.assertTrue(out.is_stale)
+            self.assertFalse(out.is_stale)
+            self.assertEqual(out.spaces, ())
             self.assertEqual(len(out.config_hash), 16)
+            self.assertIn("none configured", out.render_text())
+
+            # Zero-space L1 sync/find must gracefully noop/empty without creating index.db
+            sy = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput()))
+            self.assertEqual(sy.relink_mode, "noop")
+            q = assert_outcome_ok(self, cli.call(ast_sdk.AST_QUERY_NODES_REF, ast_sdk.QueryNodesInput(query="greet")))
+            self.assertEqual(q.total_matched, 0)
+            self.assertFalse(q.is_stale)
+            self.assertFalse((self.sandbox.yscb_root / "storage.local" / "ast" / "index.db").exists())
+
+            # L0 outline still works zero-config without L1 spaces
+            ol = assert_outcome_ok(self, cli.call(ast_sdk.AST_OUTLINE_REF, ast_sdk.OutlineInput(files=("zero_space_demo.py",))))
+            self.assertIn("greet", ol.render_text())

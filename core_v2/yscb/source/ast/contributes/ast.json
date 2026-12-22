@@ -1,7 +1,4 @@
 {
-  "spaces": [
-    "ast/source"
-  ],
   "languages": {
     "python": {
       "name": "Python",

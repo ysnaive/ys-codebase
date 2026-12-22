@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import sqlite3
 
 from core.surface.sdk.advanced import TaskId
@@ -213,6 +214,30 @@ class TestLinker4PassLogical(LogicalTestFixture):
         )
 
 
+def _configure_test_ast_space(yscb_root: Path) -> None:
+    import json as _json
+    core_cfg = yscb_root / "config" / "core" / "contribute.json"
+    ast_cfg = yscb_root / "config" / "ast" / "contribute.json"
+    core_cfg.parent.mkdir(parents=True, exist_ok=True)
+    ast_cfg.parent.mkdir(parents=True, exist_ok=True)
+    core_cfg.write_text(
+        _json.dumps(
+            {
+                "spaces": {
+                    "source": {
+                        "entries": ["project://"],
+                        "include": ["*"],
+                        "exclude": [".git", "__pycache__", ".venv", ".agents", ".vscode"],
+                        "watch": True,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    ast_cfg.write_text(_json.dumps({"spaces": ["project/source"]}), encoding="utf-8")
+
+
 class TestL1SyncAndS06Healing(WorkspaceTestFixture):
     """End-to-end S06 two-phase relinking, UNRESOLVED->RESOLVED healing, and --rebuild parity."""
 
@@ -228,6 +253,7 @@ class TestL1SyncAndS06Healing(WorkspaceTestFixture):
             conn.close()
 
     def test_s06_body_only_contract_relink_healing_and_rebuild_parity(self) -> None:
+        _configure_test_ast_space(self.sandbox.yscb_root)
         app_dir = self.sandbox.project_dir / "app"
         app_dir.mkdir(parents=True, exist_ok=True)
         (app_dir / "metrics.py").write_text("def other() -> None:\n    pass\n", encoding="utf-8", newline="\n")
@@ -305,6 +331,7 @@ class TestTrack8BStoreAndSync(WorkspaceTestFixture):
 
     @requires(TestRequirement.ISOLATED_SANDBOX)
     def test_body_only_preserves_folded_groups_file_spaces_since_gen_and_config_hash(self) -> None:
+        _configure_test_ast_space(self.sandbox.yscb_root)
         p = self.sandbox.project_dir
         (p / "cs").mkdir(parents=True, exist_ok=True)
         (p / "py").mkdir(parents=True, exist_ok=True)
@@ -416,3 +443,83 @@ class TestTrack8BStoreAndSync(WorkspaceTestFixture):
                 conn.close()
             s_inv = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput()))
             self.assertEqual(s_inv.relink_mode, "rebuild")
+
+    def test_sync_skip_scan_and_cooperative_cancel(self) -> None:
+        from types import SimpleNamespace
+        from core.surface.sdk import ErrorCode, YscbError
+        from ast_engine.sync_engine import _parse_dirty_files, sync_index
+
+        class _CancelTok:
+            def __init__(self, cancelled: bool) -> None:
+                self._c = cancelled
+
+            def raise_if_cancelled(self) -> None:
+                if self._c:
+                    raise YscbError(ErrorCode.TASK_PREEMPTED, "preempted")
+
+        # 1. Pre-cancelled token immediately aborts sync_index and _parse_dirty_files cooperatively
+        fake_ctx_cancel = SimpleNamespace(cancel_token=_CancelTok(True))
+        with self.assertRaises(YscbError) as cm1:
+            sync_index(fake_ctx_cancel, None, GrammarRegistry.from_contributes(AstContributesSpec()), None, ast_sdk.AstConfig(), ast_sdk.SyncInput())  # type: ignore[arg-type]
+        self.assertEqual(cm1.exception.detail.code, ErrorCode.TASK_PREEMPTED)
+        with self.assertRaises(YscbError) as cm2:
+            _parse_dirty_files(fake_ctx_cancel, None, ast_sdk.AstConfig(), [("project/source", "a.py", "project://a.py")])  # type: ignore[arg-type]
+        self.assertEqual(cm2.exception.detail.code, ErrorCode.TASK_PREEMPTED)
+
+        # 2. skip_scan=True in sync_index must NEVER invoke ctx.spaces.scan (prevents core.space_updated cycle)
+        scan_calls: list[str] = []
+
+        class _FakeSpaces:
+            def scan(self, sp_id: str) -> None:
+                scan_calls.append(sp_id)
+
+            def diff(self, sp_id: str, *, consumer: str) -> object:
+                return SimpleNamespace(from_gen=SimpleNamespace(value=1), to_gen=SimpleNamespace(value=1), added=(), modified=(), deleted=())
+
+            def ack_cursor(self, batch: object, *, consumer: str) -> None:
+                return None
+
+        class _FakeReader:
+            def __enter__(self) -> _FakeReader:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def committed_gen(self) -> object:
+                return SimpleNamespace(value=1)
+
+            def list_watermarks(self) -> dict[str, str]:
+                return {"space_gen:project/source": "1"}
+
+            def query_all(self, *args: object) -> list[tuple[object, ...]]:
+                return []
+
+            def query_one(self, *args: object) -> tuple[int]:
+                return (0,)
+
+        class _FakeStore:
+            def get_or_open(self) -> object:
+                return SimpleNamespace(read_snapshot=lambda: _FakeReader())
+
+            def get_meta(self, reader: object, key: str) -> str:
+                return "stub"
+
+        reg = GrammarRegistry.from_contributes(AstContributesSpec(spaces=("project/source",)))
+        fake_ctx = SimpleNamespace(cancel_token=_CancelTok(False), spaces=_FakeSpaces())
+        from ast_engine.sync_engine import compute_ast_config_hash
+
+        cfg_h = compute_ast_config_hash(reg, ("project/source",))
+        fake_store = _FakeStore()
+        fake_store.get_meta = lambda r, k: cfg_h  # type: ignore[method-assign]
+        out = sync_index(
+            fake_ctx,  # type: ignore[arg-type]
+            fake_store,  # type: ignore[arg-type]
+            reg,
+            None,  # type: ignore[arg-type]
+            ast_sdk.AstConfig(),
+            ast_sdk.SyncInput(),
+            skip_scan=True,
+        )
+        self.assertEqual(out.relink_mode, "noop")
+        self.assertEqual(scan_calls, [])

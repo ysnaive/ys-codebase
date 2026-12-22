@@ -27,7 +27,7 @@ aw.discuss 執行檢核表：
 ## 3. 決策固化與過站門禁
 
 - 所有經開發者拍板之核心結論須編號紀錄為 `DR-01`、`DR-02`...，作為後續步階之唯一決策溯源基準。
-- `@{task}("agents-workflow.plan_check")` 會驗證 `discuss_{param}.md` 無殘留佔位符、無模板 HTML 註解且所有待確認核取方塊皆已勾選 `[x]`；仍有未勾選項時會回報 `IN_PROGRESS` 並停留在前沿。
+- `@{task}("agents-workflow.plan_check")` 會驗證 `discuss_{param}.md` 無殘留佔位符、無模板 HTML 註解且所有待確認核取方塊皆已勾選 `[x]`；仍有未勾選項時會回報 `[WAITING_APPROVAL]`（`IN_PROGRESS`）並停留在前沿。
 - 開發者尚未明確拍板前，**嚴禁搶先勾選確認項 `[x]`**。
 
 ## 4. 極簡討論確認卡（強制 End Turn）

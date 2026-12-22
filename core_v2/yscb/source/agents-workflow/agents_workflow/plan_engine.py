@@ -45,11 +45,11 @@ from .builtins_plan_hooks import (
     run_check_discuss,
     run_check_handoff,
     run_check_outputs,
-    run_check_r01,
-    run_check_r02,
-    run_check_r03,
-    run_check_r04,
-    run_check_r05,
+    run_check_research_analyze,
+    run_check_research_challenge,
+    run_check_research_conclude,
+    run_check_research_evidence,
+    run_check_research_frame,
     run_check_revision,
     run_check_todo,
     run_prepare_discuss,
@@ -240,6 +240,7 @@ class PlanCheckOutput(HumanRenderable, ExitCodeProvider):
     frontier_outputs: tuple[str, ...] = ()
     frontier_guides: tuple[str, ...] = ()
     frontier_skills: tuple[str, ...] = ()
+    status_label: Optional[str] = None
 
     def exit_code(self) -> int:
         if self.verdict == "FAIL":
@@ -249,7 +250,13 @@ class PlanCheckOutput(HumanRenderable, ExitCodeProvider):
         return 0
 
     def render_text(self) -> str:
-        badge = "ADVANCE" if (self.verdict == "NOT_STARTED" and self.passed_steps) else self.verdict
+        clean_label = self.status_label.strip() if isinstance(self.status_label, str) and self.status_label.strip() else None
+        if self.verdict == "NOT_STARTED" and self.passed_steps:
+            badge = "ADVANCE"
+        elif self.verdict == "IN_PROGRESS" and clean_label:
+            badge = clean_label
+        else:
+            badge = self.verdict
         lines = [f"[{badge}] {self.plan_rel}: {self.message}"]
         if self.passed_steps:
             lines.append("  Passed: " + ", ".join(self.passed_steps))
@@ -382,16 +389,16 @@ def _invoke_gate(ctx: TaskContext, task_id: TaskId, req: PlanGateRequest) -> Pla
         return run_check_handoff(ctx, req)
     if tid == "agents-workflow.check_todo":
         return run_check_todo(ctx, req)
-    if tid == "agents-workflow.check_r01":
-        return run_check_r01(ctx, req)
-    if tid == "agents-workflow.check_r02":
-        return run_check_r02(ctx, req)
-    if tid == "agents-workflow.check_r03":
-        return run_check_r03(ctx, req)
-    if tid == "agents-workflow.check_r04":
-        return run_check_r04(ctx, req)
-    if tid == "agents-workflow.check_r05":
-        return run_check_r05(ctx, req)
+    if tid == "agents-workflow.check_research_frame":
+        return run_check_research_frame(ctx, req)
+    if tid == "agents-workflow.check_research_evidence":
+        return run_check_research_evidence(ctx, req)
+    if tid == "agents-workflow.check_research_analyze":
+        return run_check_research_analyze(ctx, req)
+    if tid == "agents-workflow.check_research_challenge":
+        return run_check_research_challenge(ctx, req)
+    if tid == "agents-workflow.check_research_conclude":
+        return run_check_research_conclude(ctx, req)
     ref = TaskRef(task_id=task_id, input_type=PlanGateRequest, output_type=PlanGateResult)
     out = ctx.call(ref, req)
     if not out.ok or out.value is None:
@@ -421,9 +428,9 @@ def _evaluate_step_gates(
     step: LedgerStepSnapshot,
     spec: ActionNodeSpec,
     ledger_steps: tuple[LedgerStepSnapshot, ...],
-) -> tuple[GateVerdict, Optional[str], tuple[str, ...], tuple[PlanGateIssue, ...]]:
+) -> tuple[GateVerdict, Optional[str], tuple[str, ...], tuple[PlanGateIssue, ...], Optional[str]]:
     if not spec.gates:
-        return ("PASS", step.summary or spec.title or None, step.files, ())
+        return ("PASS", step.summary or spec.title or None, step.files, (), None)
     req = PlanGateRequest(
         plan_dir=plan_dir,
         instance_id=step.instance_id,
@@ -436,17 +443,30 @@ def _evaluate_step_gates(
     summary: Optional[str] = step.summary or None
     files: list[str] = list(step.files)
     issues: list[PlanGateIssue] = []
+    in_progress_labels: list[str] = []
+    has_unlabeled_in_progress = False
     for gate_tid in spec.gates:
         res = _invoke_gate(ctx, gate_tid, req)
         if _VERDICT_SEVERITY[res.status] > _VERDICT_SEVERITY[worst]:
             worst = res.status
+        if res.status == "IN_PROGRESS":
+            lbl = res.status_label.strip() if isinstance(res.status_label, str) and res.status_label.strip() else None
+            if lbl is None:
+                has_unlabeled_in_progress = True
+            else:
+                in_progress_labels.append(lbl)
         if res.summary:
             summary = res.summary
         for fn in res.files:
             if fn not in files:
                 files.append(fn)
         issues.extend(res.issues)
-    return (worst, summary, tuple(files), tuple(issues))
+    eff_label = (
+        in_progress_labels[0]
+        if (worst == "IN_PROGRESS" and not has_unlabeled_in_progress and in_progress_labels)
+        else None
+    )
+    return (worst, summary, tuple(files), tuple(issues), eff_label)
 
 
 def _prepare_steps_for_plan(
@@ -757,7 +777,7 @@ def run_plan_check(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
         spec = actions.get(st.action_id)
         if spec is None:
             continue
-        verdict, _sum, _files, issues = _evaluate_step_gates(ctx, plan_u, st, spec, tuple(cur_steps))
+        verdict, _sum, _files, issues, _lbl = _evaluate_step_gates(ctx, plan_u, st, spec, tuple(cur_steps))
         if verdict != "PASS":
             cur_steps[idx] = LedgerStepSnapshot(st.instance_id, st.action_id, st.param, "pending", st.summary, st.files)
             reverted = normalize_single_frontier(cur_steps, on_resume_actions=on_resume_acts)
@@ -813,7 +833,7 @@ def run_plan_check(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
                 message=f"Action '{st.action_id}' is not registered.",
             )
 
-        verdict, new_sum, new_files, issues = _evaluate_step_gates(ctx, plan_u, st, spec, tuple(cur_steps))
+        verdict, new_sum, new_files, issues, step_label = _evaluate_step_gates(ctx, plan_u, st, spec, tuple(cur_steps))
         if verdict == "PASS":
             eff_sum = new_sum or st.summary
             eff_files = new_files if new_files else st.files
@@ -858,11 +878,15 @@ def run_plan_check(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
             continue
 
         out_hints, guide_hints, skill_hints = _resolve_frontier_guidance(ctx, aw_cfg, spec)
-        msg = (
-            f"Advanced {len(passed_now)} step(s); next frontier '{st.instance_id}' is ready to start."
-            if verdict == "NOT_STARTED" and passed_now
-            else f"Frontier stopped at '{st.instance_id}' with verdict {verdict}."
-        )
+        prior_done = sum(1 for s in cur_steps if s.state in ("passed", "skipped"))
+        if verdict == "NOT_STARTED" and passed_now:
+            msg = f"Advanced {len(passed_now)} step(s); next frontier '{st.instance_id}' is ready to start."
+        elif verdict == "NOT_STARTED" and prior_done > 0:
+            msg = f"Prior {prior_done}/{len(cur_steps)} step(s) passed; frontier '{st.instance_id}' has not started yet."
+        elif verdict == "IN_PROGRESS" and step_label:
+            msg = f"Frontier '{st.instance_id}' held at {step_label}."
+        else:
+            msg = f"Frontier stopped at '{st.instance_id}' with verdict {verdict}."
         return PlanCheckOutput(
             plan_rel=rel,
             verdict=verdict,
@@ -875,6 +899,7 @@ def run_plan_check(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
             frontier_outputs=out_hints,
             frontier_guides=guide_hints,
             frontier_skills=skill_hints,
+            status_label=step_label,
         )
 
 
@@ -892,7 +917,7 @@ def run_plan_override(ctx: TaskContext, req: PlanOverrideInput) -> PlanMutationO
     aw_cfg = ctx.load_config(AwConfig)
     actions, _composites, _wires = _load_workflow_registries(ctx)
     on_resume_acts = _on_resume_action_ids(actions)
-    rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.effective_selector())
+    rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
     ld = _read_plan_ledger(ctx, plan_u, rel)
     steps = list(normalize_single_frontier(ld.steps, on_resume_actions=on_resume_acts))
     model_lbl = _resolve_model_label(ctx, req.model)
@@ -1040,7 +1065,7 @@ def run_plan_resume(ctx: TaskContext, req: PlanSelectorInput) -> PlanResumeOutpu
         st = steps[f_idx]
         spec = actions.get(st.action_id)
         if spec is not None and spec.on_resume is not None:
-            verdict, _sum, _files, issues = _evaluate_step_gates(ctx, plan_u, st, spec, tuple(steps))
+            verdict, _sum, _files, issues, _lbl = _evaluate_step_gates(ctx, plan_u, st, spec, tuple(steps))
             if verdict != "PASS":
                 detail = "; ".join(i.message for i in issues) or f"verdict={verdict}"
                 raise YscbError(
@@ -1177,7 +1202,7 @@ def _verify_plan_ready_for_archive(
         spec = actions.get(st.action_id)
         if spec is None:
             continue
-        verdict, _s, _f, issues = _evaluate_step_gates(ctx, plan_u, st, spec, norm)
+        verdict, _s, _f, issues, _lbl = _evaluate_step_gates(ctx, plan_u, st, spec, norm)
         if verdict != "PASS":
             detail = "; ".join(i.message for i in issues) or f"verdict={verdict}"
             raise YscbError(

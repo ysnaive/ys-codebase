@@ -84,11 +84,12 @@ class TestAstConstitutionalAudit(LogicalTestFixture):
         for forbidden in ("typing.Any", "import pickle", "print(", "getattr("):
             self.assertNotIn(forbidden, sdk_text)
 
-        # Default spaces aligned to ('/source',), since_gen & spaces_cleaned contracts present
+        # Default spaces converged to () (downstream opt-in), since_gen & spaces_cleaned contracts present
         from yscb.ast.sdk import AstConfig, AstContributesSpec, AstIndexUpdatedPayload, QueryNodesInput, parse_selector
 
-        self.assertEqual(AstConfig().default_spaces, ("/source",))
-        self.assertEqual(AstContributesSpec().spaces, ("/source",))
+        self.assertEqual(AstConfig().default_spaces, ())
+        self.assertEqual(AstContributesSpec().spaces, ())
+        self.assertFalse((ast_mod_root / "contributes" / "core.json").exists())
         self.assertIsNone(QueryNodesInput().since_gen)
         self.assertEqual(AstIndexUpdatedPayload(action="cleaned", ast_generation=0, space_generations={}).spaces_cleaned, ())
         self.assertEqual(
@@ -255,12 +256,36 @@ class TestExternalExtensionParityAndContracts(WorkspaceTestFixture):
         _ = L0Service(reg_ext)
 
 
+def _configure_e2e_ast_space(yscb_root: Path) -> None:
+    core_cfg = yscb_root / "config" / "core" / "contribute.json"
+    ast_cfg = yscb_root / "config" / "ast" / "contribute.json"
+    core_cfg.parent.mkdir(parents=True, exist_ok=True)
+    ast_cfg.parent.mkdir(parents=True, exist_ok=True)
+    core_cfg.write_text(
+        json.dumps(
+            {
+                "spaces": {
+                    "source": {
+                        "entries": ["project://"],
+                        "include": ["*"],
+                        "exclude": [".git", "__pycache__", ".venv", ".agents", ".vscode"],
+                        "watch": True,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    ast_cfg.write_text(json.dumps({"spaces": ["project/source"]}), encoding="utf-8")
+
+
 class TestCli12SubcommandsAndPerfE2E(WorkspaceTestFixture):
     """Subprocess CLI E2E across all 12 subcommands, --json purity, exit codes, and 40-file body_only benchmark."""
 
     @e2e_test
     @test_timeout(180_000)
     def test_cli_12_subcommands_json_purity_and_exit_codes(self) -> None:
+        _configure_e2e_ast_space(self.sandbox.yscb_root)
         p = self.sandbox.project_dir
         (p / "src").mkdir(parents=True, exist_ok=True)
         (p / "docs").mkdir(parents=True, exist_ok=True)
@@ -348,6 +373,7 @@ class TestCli12SubcommandsAndPerfE2E(WorkspaceTestFixture):
     @e2e_test
     @test_timeout(120_000)
     def test_body_only_40_files_fast_path_benchmark(self) -> None:
+        _configure_e2e_ast_space(self.sandbox.yscb_root)
         p = self.sandbox.project_dir
         bench_dir = p / "bench40"
         bench_dir.mkdir(parents=True, exist_ok=True)

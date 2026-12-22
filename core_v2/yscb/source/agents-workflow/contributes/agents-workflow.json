@@ -245,31 +245,31 @@
       "prepare": "agents-workflow.prepare_todo",
       "gates": ["agents-workflow.check_todo"]
     },
-    "aw.r01_frame": {
+    "aw.research_frame": {
       "title": "調研命題定界",
       "refs": { "skills": ["research"], "docs": ["skill://research/references/research.md"] },
       "prepare": "agents-workflow.prepare_research",
-      "gates": ["agents-workflow.check_r01"]
+      "gates": ["agents-workflow.check_research_frame"]
     },
-    "aw.r02_evidence": {
+    "aw.research_evidence": {
       "title": "調研事實取證",
       "refs": { "skills": ["research"], "docs": ["skill://research/references/research.md"] },
-      "gates": ["agents-workflow.check_r02"]
+      "gates": ["agents-workflow.check_research_evidence"]
     },
-    "aw.r03_analyze": {
+    "aw.research_analyze": {
       "title": "候選方案剖析權衡",
       "refs": { "skills": ["research"], "docs": ["skill://research/references/research.md"] },
-      "gates": ["agents-workflow.check_r03"]
+      "gates": ["agents-workflow.check_research_analyze"]
     },
-    "aw.r04_challenge": {
+    "aw.research_challenge": {
       "title": "反方壓力測試與風險邊界",
       "refs": { "skills": ["research"], "docs": ["skill://research/references/research.md"] },
-      "gates": ["agents-workflow.check_r04"]
+      "gates": ["agents-workflow.check_research_challenge"]
     },
-    "aw.r05_conclude": {
+    "aw.research_conclude": {
       "title": "調研定論與出口裁決",
       "refs": { "skills": ["research"], "docs": ["skill://research/references/research.md"] },
-      "gates": ["agents-workflow.check_r05"]
+      "gates": ["agents-workflow.check_research_conclude"]
     }
   },
   "composites": {
@@ -277,11 +277,11 @@
       "title": "通用五步深度調研流",
       "summary": "以 R{NN}_{topic}.md 貫穿命題、取證、剖析、拷問與定論之領域無關調研流",
       "chain": [
-        "aw.r01_frame",
-        "aw.r02_evidence",
-        "aw.r03_analyze",
-        "aw.r04_challenge",
-        "aw.r05_conclude"
+        "aw.research_frame",
+        "aw.research_evidence",
+        "aw.research_analyze",
+        "aw.research_challenge",
+        "aw.research_conclude"
       ]
     }
   }

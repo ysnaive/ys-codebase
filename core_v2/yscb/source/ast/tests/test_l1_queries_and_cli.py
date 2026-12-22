@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from core.surface.sdk.advanced import TaskId
 from dev.testing import TestRequirement, WorkspaceTestFixture, requires
 
@@ -30,10 +33,34 @@ from yscb.ast.sdk import (
 )
 
 
+def _configure_l1_query_space(yscb_root: Path) -> None:
+    core_cfg = yscb_root / "config" / "core" / "contribute.json"
+    ast_cfg = yscb_root / "config" / "ast" / "contribute.json"
+    core_cfg.parent.mkdir(parents=True, exist_ok=True)
+    ast_cfg.parent.mkdir(parents=True, exist_ok=True)
+    core_cfg.write_text(
+        json.dumps(
+            {
+                "spaces": {
+                    "source": {
+                        "entries": ["project://"],
+                        "include": ["*"],
+                        "exclude": [".git", "__pycache__", ".venv", ".agents", ".vscode"],
+                        "watch": True,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    ast_cfg.write_text(json.dumps({"spaces": ["project/source"]}), encoding="utf-8")
+
+
 class TestS02S05QueriesAndSelectors(WorkspaceTestFixture):
     """End-to-end verification of S02 -m, S05 ambiguity, overload disambiguation, polymorphic callees, and bare slice."""
 
     def test_s02_s05_partial_merge_ambiguity_polymorphic_and_bare_slice(self) -> None:
+        _configure_l1_query_space(self.sandbox.yscb_root)
         p = self.sandbox.project_dir
         (p / "ui").mkdir(parents=True, exist_ok=True)
         (p / "billing").mkdir(parents=True, exist_ok=True)
@@ -168,7 +195,9 @@ class TestS02S05QueriesAndSelectors(WorkspaceTestFixture):
 class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
     """End-to-end verification of S07 tri-state catch-up, S08 audit/refs, and ast.clean."""
 
+    @requires(TestRequirement.ISOLATED_SANDBOX)
     def test_s07_s08_tristate_catchup_audit_refs_and_clean(self) -> None:
+        _configure_l1_query_space(self.sandbox.yscb_root)
         with self.client() as cli_init:
             cl0 = cli_init.call(
                 AST_CLEAN_REF,
@@ -234,7 +263,7 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
 
             # S08: find --orphans-only catches _orphan_recursive (ignores self-call, excludes exported)
             q_orph = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(orphans_only=True, kinds=("function",)))
-            self.assertTrue(q_orph.ok and q_orph.value is not None)
+            self.assertTrue(q_orph.ok and q_orph.value is not None, f"q_orph failed: {q_orph}")
             orph_names = {n.name for n in q_orph.value.nodes}
             self.assertIn("_orphan_recursive", orph_names)
             self.assertNotIn("long_compute", orph_names)
@@ -268,7 +297,7 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             # S07: 2 dirty files (<= 5) -> auto catch-up sync inside lock=None query (zero lock reentrancy!)
             (p / "pkg" / "extra_1.py").write_text("def extra_one() -> int:\n    return 1\n", encoding="utf-8")
             (p / "pkg" / "extra_2.py").write_text("def extra_two() -> int:\n    return 2\n", encoding="utf-8")
-            sc1 = cli.call("core.space.scan", {"space_id": "ast/source", "force": True})
+            sc1 = cli.call("core.space.scan", {"space_id": "project/source", "force": True})
             self.assertTrue(sc1.ok)
             q_auto = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="extra_two"))
             self.assertTrue(q_auto.ok and q_auto.value is not None)
@@ -278,7 +307,7 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             # S07: 7 dirty files (> 5) -> stale snapshot without sync; --sync catches up
             for idx in range(7):
                 (p / "pkg" / f"bulk_{idx}.py").write_text(f"def bulk_fn_{idx}() -> int:\n    return {idx}\n", encoding="utf-8")
-            sc2 = cli.call("core.space.scan", {"space_id": "ast/source", "force": True})
+            sc2 = cli.call("core.space.scan", {"space_id": "project/source", "force": True})
             self.assertTrue(sc2.ok)
             q_stale = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="bulk_fn_6", sync=False))
             self.assertTrue(q_stale.ok and q_stale.value is not None)
@@ -308,11 +337,12 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertFalse(st.value.db_exists)
             # Re-sync after clean rebuilds cleanly
             re_s = cli.call(AST_SYNC_REF, SyncInput())
-            self.assertTrue(re_s.ok and re_s.value is not None)
+            self.assertTrue(re_s.ok and re_s.value is not None, f"re_s failed: {re_s}")
             self.assertEqual(re_s.value.relink_mode, "rebuild")
 
     @requires(TestRequirement.ISOLATED_SANDBOX)
     def test_track8b_file_traversal_internal_vis_fn_alias_overload_slice_and_direction_filter(self) -> None:
+        _configure_l1_query_space(self.sandbox.yscb_root)
         from yscb.ast.sdk import parse_selector
 
         # Bracket-aware parse_selector
@@ -438,3 +468,29 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertTrue(out_m.ok and out_m.value is not None)
             self.assertIn("ShowPublic", out_m.value.render_text())
             self.assertNotIn("InitPriv", out_m.value.render_text())
+
+    @requires(TestRequirement.ISOLATED_SANDBOX)
+    def test_cold_large_dirty_nonblocking_returns_stale_until_explicit_sync(self) -> None:
+        _configure_l1_query_space(self.sandbox.yscb_root)
+        p = self.sandbox.project_dir / "bulk"
+        p.mkdir(parents=True, exist_ok=True)
+        for i in range(7):
+            (p / f"m_{i}.py").write_text(f"def bulk_fn_{i}() -> int:\n    return {i}\n", encoding="utf-8", newline="\n")
+
+        with self.client() as cli:
+            # Cold empty DB with 7 > auto_sync_max_dirty_files(5): foreground find MUST NOT block or build DB
+            q_stale = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="bulk_fn_0"))
+            self.assertTrue(q_stale.ok and q_stale.value is not None, f"q_stale failed: {q_stale}")
+            self.assertTrue(q_stale.value.is_stale)
+            self.assertGreaterEqual(q_stale.value.pending_dirty_files, 7)
+            self.assertEqual(q_stale.value.ast_generation, 0)
+            self.assertEqual(q_stale.value.total_matched, 0)
+            self.assertIn("[STALE SNAPSHOT:", q_stale.value.render_text())
+            self.assertFalse((self.sandbox.yscb_root / "storage.local" / "ast" / "index.db").exists())
+
+            # Explicit --sync catches up and resolves all 7 files
+            q_fresh = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="bulk_fn_0", sync=True))
+            self.assertTrue(q_fresh.ok and q_fresh.value is not None, f"q_fresh failed: {q_fresh}")
+            self.assertFalse(q_fresh.value.is_stale)
+            self.assertEqual(q_fresh.value.total_matched, 1)
+            self.assertGreaterEqual(q_fresh.value.ast_generation, 1)

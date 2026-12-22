@@ -40,7 +40,7 @@ def normalize_space_id(raw: str) -> str:
     return cleaned if "/" in cleaned else f"/{cleaned}"
 
 
-def normalize_space_ids(raw_spaces: Sequence[str], fallback: Sequence[str] = ("ast/source",)) -> tuple[str, ...]:
+def normalize_space_ids(raw_spaces: Sequence[str], fallback: Sequence[str] = ()) -> tuple[str, ...]:
     """Normalize and deduplicate an ordered sequence of space IDs."""
     source = raw_spaces if raw_spaces else fallback
     seen: set[str] = set()
@@ -72,7 +72,7 @@ class RegisteredLanguage:
 def extract_contributes_spec(
     aggregated: AggregatedContributes,
     *,
-    fallback_spaces: tuple[str, ...] = ("ast/source",),
+    fallback_spaces: tuple[str, ...] = (),
 ) -> AstContributesSpec:
     """Build typed AstContributesSpec from Core 2.0 AggregatedContributes flat extension points."""
     spaces_list: list[str] = []
@@ -125,7 +125,7 @@ class GrammarRegistry:
         cls,
         aggregated: AggregatedContributes,
         *,
-        fallback_spaces: tuple[str, ...] = ("ast/source",),
+        fallback_spaces: tuple[str, ...] = (),
     ) -> GrammarRegistry:
         """Construct registry from Core 2.0 AggregatedContributes."""
         return cls(extract_contributes_spec(aggregated, fallback_spaces=fallback_spaces))
@@ -133,7 +133,7 @@ class GrammarRegistry:
     @property
     def spaces(self) -> tuple[str, ...]:
         """Return normalized L1 indexed spaces."""
-        return normalize_space_ids(self._spec.spaces)
+        return normalize_space_ids(self._spec.spaces, fallback=())
 
     def all_languages(self) -> tuple[RegisteredLanguage, ...]:
         """Return all registered languages ordered by lang_id."""

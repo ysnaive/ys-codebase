@@ -499,6 +499,17 @@ class AstModule(Module):
         cfg = ctx.load_config(AstConfig)
         reg = self._get_registry(ctx)
         tracked = normalize_space_ids((), fallback=reg.spaces or cfg.default_spaces)
+        if not tracked:
+            return SyncOutput(
+                ast_generation=0,
+                relink_mode="noop",
+                parsed_files=0,
+                deleted_files=0,
+                rewritten_edge_files=0,
+                total_symbols=0,
+                total_edges=0,
+                elapsed_ms=0.0,
+            )
         tracked_set = set(tracked)
         relevant_list: list[str] = []
         for sp in normalize_space_ids(req.spaces, fallback=()):
@@ -522,7 +533,7 @@ class AstModule(Module):
                 elapsed_ms=0.0,
             )
         eff_req = SyncInput(spaces=relevant, rebuild=False)
-        return sync_index(ctx, self._require_store(), reg, self._get_l0(ctx), cfg, eff_req)
+        return sync_index(ctx, self._require_store(), reg, self._get_l0(ctx), cfg, eff_req, skip_scan=True)
 
     @task(
         cli=("clean",),

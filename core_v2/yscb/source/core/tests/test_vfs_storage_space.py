@@ -808,6 +808,7 @@ def _verify_space_algebra_pruning_and_dynamic_gitignore(suite_root: Path) -> Non
 
         for builtin_name in ("core/gitignore", "/gitignore", "core/workspace", "/workspace", "/readonly", "readonly"):
             check(isinstance(reg.get_space(builtin_name), SpaceSpec))
+        check(reg.get_space("core/workspace").watch is False, "core/workspace must default to watch=False")
         expect_yscb_code(lambda: reg.get_space("nonexistent/space"), ErrorCode.SPACE_NOT_FOUND)
 
         merged_u = reg.get_space("mod-u/merged")

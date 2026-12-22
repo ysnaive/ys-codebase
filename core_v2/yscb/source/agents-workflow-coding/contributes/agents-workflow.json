@@ -243,14 +243,14 @@
   "wires": [
     {
       "node": "code.r_verify_api",
-      "after": ["aw.r02_evidence"],
-      "before": ["aw.r03_analyze"],
+      "after": ["aw.research_evidence"],
+      "before": ["aw.research_analyze"],
       "scope": ["code.research"]
     },
     {
       "node": "code.r_impact",
-      "after": ["aw.r04_challenge"],
-      "before": ["aw.r05_conclude"],
+      "after": ["aw.research_challenge"],
+      "before": ["aw.research_conclude"],
       "scope": ["code.research"]
     }
   ]

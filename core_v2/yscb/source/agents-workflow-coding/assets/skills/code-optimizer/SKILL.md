@@ -23,7 +23,7 @@ description: 針對存量業務源碼執行五維度診斷（D1~D5）、業務�
 code-optimizer 四步檢核表：
 - [ ] 步驟 1：前置定錨（確認包含式範圍、Mode A/B 生命週期與執行軌道，嚴禁臆測）並啟動 code.research@code_optimization_audit
 - [ ] 步驟 2：先讀 exploration-and-delegation.md 與 diagnostic-matrix.md，執行 D1~D5 診斷與死代碼雙重查證，落檔 R01_code_optimization_audit.md 並跑 @{task}("agents-workflow.plan_check")
-- [ ] 步驟 3：於 aw.r05_conclude 呈遞診斷與三出口裁決卡，立即 End Turn 等待拍板
+- [ ] 步驟 3：於 aw.research_conclude 呈遞診斷與三出口裁決卡，立即 End Turn 等待拍板
 - [ ] 步驟 4：(出口 ①) 原地升級計畫，讀 refactoring-playbook.md 執行 S1~S6 無損重構、回歸測試與量化對照
 ```
 

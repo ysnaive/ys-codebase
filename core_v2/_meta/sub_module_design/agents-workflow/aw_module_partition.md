@@ -17,15 +17,15 @@
 
 | 節點類型 | `agents-workflow`（通用微內核） | `agents-workflow-coding`（軟體研發能力包） | `agents-workflow-session-audit` |
 | :--- | :--- | :--- | :--- |
-| **功能節點 (`actions`)** | 單步節點：`aw.discuss`、`aw.revision`、`aw.handoff`、`aw.todo`；通用調研 5 步節點：`aw.r01_frame`、`aw.r02_evidence`、`aw.r03_analyze`、`aw.r04_challenge`、`aw.r05_conclude` | 標準研發 7 步節點：`code.P01`～`code.P07`；軟體調研差量查證 2 步節點：`code.r_verify_api`、`code.r_impact`（輕量單步研發統一由基座 `aw.revision` 搭配領域插槽承接） | 無強制主幹節點（選配提供獨立評測／審計節點） |
-| **複合流程 (`composites`) 與頂層 `wires`** | `aw.research`（串聯 `aw.r01_frame`～`aw.r05_conclude`，對頂層主表隱藏、由 `/research` 二級調研路由表調度，統一產出 `R{NN}_{topic}.md`） | `code.full`（串聯 `code.P01`～`code.P07`）、`code.research`（以 `chain: ["aw.research"]` 繼承通用 5 步，並由頂層 `wires` 以 `scope: ["code.research"]` 差量織入 `code.r_verify_api` 與 `code.r_impact`） | 無 |
+| **功能節點 (`actions`)** | 單步節點：`aw.discuss`、`aw.revision`、`aw.handoff`、`aw.todo`；通用調研 5 步節點：`aw.research_frame`、`aw.research_evidence`、`aw.research_analyze`、`aw.research_challenge`、`aw.research_conclude` | 標準研發 7 步節點：`code.P01`～`code.P07`；軟體調研差量查證 2 步節點：`code.r_verify_api`、`code.r_impact`（輕量單步研發統一由基座 `aw.revision` 搭配領域插槽承接） | 無強制主幹節點（選配提供獨立評測／審計節點） |
+| **複合流程 (`composites`) 與頂層 `wires`** | `aw.research`（串聯 `aw.research_frame`～`aw.research_conclude`，對頂層主表隱藏、由 `/research` 二級調研路由表調度，統一產出 `R{NN}_{topic}.md`） | `code.full`（串聯 `code.P01`～`code.P07`）、`code.research`（以 `chain: ["aw.research"]` 繼承通用 5 步，並由頂層 `wires` 以 `scope: ["code.research"]` 差量織入 `code.r_verify_api` 與 `code.r_impact`） | 無 |
 
 ## 3. 中央工程規範（`Standards`）與計畫模板（`Templates`）切分表
 
 | 資產類別 | `agents-workflow` | `agents-workflow-coding` | `agents-workflow-session-audit` |
 | :--- | :--- | :--- | :--- |
 | **`Standards`（共 6 份）** | `AgentsStandards.md`、`SubagentStandards.md`、`BlindSubagentStandards.md`（常駐通用）、`SkillDesignStandards.md`、`YscbSkillDesignToolStandards.md` | `CodeQualityStandards.md` | 無（或選配評測基準規範） |
-| **`Templates`（共 15 份：基座 7 + `aw-coding` 8）** | `changelog.tmpl.md`、`discuss.tmpl.md`、`RXX_research_report.tmpl.md`（5 章節對齊 `aw.r01~r05`，產出 `R{NN}_{topic}.md`）、`handoff.tmpl.md`、`revision_log.tmpl.md`、`roadmap.tmpl.md`、`todo.tmpl.md` | `P01_requirements_spec.tmpl.md`、`P02_architecture_plan.tmpl.md`、`P03_api_spec.tmpl.md`、`P04_implementation_plan.tmpl.md`、`P05_task.tmpl.md`、`P06_test_plan.tmpl.md`、`P07_walkthrough.tmpl.md`、`PXX-YY_auto.tmpl.md`（一般化 `01 <= XX < YY <= 05` 區段合併模板） | 無（或選配 `session_audit.tmpl.md`） |
+| **`Templates`（共 15 份：基座 7 + `aw-coding` 8）** | `changelog.tmpl.md`、`discuss.tmpl.md`、`RXX_research_report.tmpl.md`（5 章節對齊 `aw.research_frame`～`aw.research_conclude`，產出 `R{NN}_{topic}.md`）、`handoff.tmpl.md`、`revision_log.tmpl.md`、`roadmap.tmpl.md`、`todo.tmpl.md` | `P01_requirements_spec.tmpl.md`、`P02_architecture_plan.tmpl.md`、`P03_api_spec.tmpl.md`、`P04_implementation_plan.tmpl.md`、`P05_task.tmpl.md`、`P06_test_plan.tmpl.md`、`P07_walkthrough.tmpl.md`、`PXX-YY_auto.tmpl.md`（一般化 `01 <= XX < YY <= 05` 區段合併模板） | 無（或選配 `session_audit.tmpl.md`） |
 
 ## 4. Agent 技能（`Skills` 主體與跨模組掛載伴隨檔）切分表
 

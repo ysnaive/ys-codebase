@@ -36,6 +36,7 @@ from .models import (
     ReachedNodeLayer,
     RelationEdge,
     ResolutionStatus,
+    ResolvedSelectorItem,
     ResolveInput,
     ResolveOutput,
     SlicePartsInput,
@@ -70,21 +71,22 @@ def _ensure_snapshot_ready(
 ) -> tuple[tuple[str, ...], bool, int]:
     """Tri-state lock-free catch-up before opening a WAL read snapshot."""
     target_spaces = normalize_space_ids(req_spaces, fallback=registry.spaces or cfg.default_spaces)
-    _sg, dirty_counts, _sf = _read_space_dirty_counts(ctx, registry, target_spaces)
-    pending_dirty = sum(dirty_counts.values())
-    db_on_disk = store.db_exists(ctx.vfs)
-    ast_gen = 0
-    if db_on_disk:
-        db = store.get_or_open()
-        with db.read_snapshot() as reader:
-            ast_gen = int(reader.committed_gen().value)
+    if not target_spaces:
+        return ((), False, 0)
 
-    need_sync = (
-        not db_on_disk
-        or ast_gen == 0
-        or force_sync
-        or (1 <= pending_dirty <= cfg.auto_sync_max_dirty_files)
-    )
+    space_gens, dirty_counts, _sf = _read_space_dirty_counts(ctx, registry, target_spaces)
+    if any(space_gens.get(sp_id, 0) == 0 for sp_id in target_spaces):
+        for sp_id in target_spaces:
+            if space_gens.get(sp_id, 0) == 0:
+                try:
+                    ctx.spaces.scan(sp_id)
+                except YscbError as exc:
+                    if exc.detail.code not in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
+                        raise
+        space_gens, dirty_counts, _sf = _read_space_dirty_counts(ctx, registry, target_spaces)
+
+    pending_dirty = sum(dirty_counts.values())
+    need_sync = force_sync or (1 <= pending_dirty <= cfg.auto_sync_max_dirty_files)
     if need_sync:
         out = ctx.call(AST_SYNC_REF, SyncInput(spaces=target_spaces, rebuild=False))
         if not out.ok:
@@ -728,6 +730,16 @@ class AstService:
         target_spaces, is_stale, pending = _ensure_snapshot_ready(
             ctx, self._store, self._registry, cfg, req.spaces, force_sync=req.sync
         )
+        if not target_spaces or not self._store.db_exists(ctx.vfs):
+            empty_res = tuple(
+                ResolvedSelectorItem(selector=sel, status=ResolutionStatus.NOT_FOUND) for sel in req.selectors
+            )
+            return ResolveOutput(
+                ast_generation=0,
+                is_stale=is_stale,
+                pending_dirty_files=pending,
+                results=empty_res,
+            )
         db = self._store.get_or_open()
         with db.read_snapshot() as reader:
             ast_gen = int(reader.committed_gen().value)
@@ -743,6 +755,14 @@ class AstService:
         target_spaces, is_stale, pending = _ensure_snapshot_ready(
             ctx, self._store, self._registry, cfg, req.spaces, force_sync=req.sync
         )
+        if not target_spaces or not self._store.db_exists(ctx.vfs):
+            return QueryNodesOutput(
+                ast_generation=0,
+                is_stale=is_stale,
+                pending_dirty_files=pending,
+                total_matched=0,
+                nodes=(),
+            )
         db = self._store.get_or_open()
         with db.read_snapshot() as reader:
             ast_gen = int(reader.committed_gen().value)
@@ -759,6 +779,14 @@ class AstService:
         target_spaces, is_stale, pending = _ensure_snapshot_ready(
             ctx, self._store, self._registry, cfg, req.spaces, force_sync=req.sync
         )
+        if not target_spaces or not self._store.db_exists(ctx.vfs):
+            return TraverseEdgesOutput(
+                ast_generation=0,
+                is_stale=is_stale,
+                pending_dirty_files=pending,
+                resolution_status=ResolutionStatus.NOT_FOUND,
+                seed_nodes=(),
+            )
         db = self._store.get_or_open()
         with db.read_snapshot() as reader:
             return _traverse_edges_from_snapshot(

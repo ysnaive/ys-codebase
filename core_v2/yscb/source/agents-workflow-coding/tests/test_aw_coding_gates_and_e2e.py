@@ -79,6 +79,7 @@ class _PlanCheckOut:
     frontier_outputs: tuple[str, ...] = ()
     frontier_guides: tuple[str, ...] = ()
     frontier_skills: tuple[str, ...] = ()
+    status_label: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,13 +163,13 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertEqual(
                 [ln.split(" ")[1] for ln in wf_r.lines],
                 [
-                    "aw.r01_frame@ipc",
-                    "aw.r02_evidence@ipc",
+                    "aw.research_frame@ipc",
+                    "aw.research_evidence@ipc",
                     "code.r_verify_api@ipc",
-                    "aw.r03_analyze@ipc",
-                    "aw.r04_challenge@ipc",
+                    "aw.research_analyze@ipc",
+                    "aw.research_challenge@ipc",
                     "code.r_impact@ipc",
-                    "aw.r05_conclude@ipc",
+                    "aw.research_conclude@ipc",
                 ],
             )
             res_plan = assert_outcome_ok(self, cli.call(_NEW_REF, _PlanNewIn(slug="ipc_res", steps=("code.research@ipc",))))
@@ -311,7 +312,11 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertTrue(any(i.category == "TRACEABILITY" for i in c_tr.issues))
 
             p06.write_text(p06_base.format(extra_id=", EC-01", ux_line="- [ ] **UX-01**：待驗收"), encoding="utf-8")
-            self.assertEqual(assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn())).verdict, "IN_PROGRESS")
+            c_p6_wait = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_p6_wait.verdict, "IN_PROGRESS")
+            self.assertEqual(c_p6_wait.status_label, "WAITING_APPROVAL")
+            self.assertIn("WAITING_APPROVAL", c_p6_wait.message)
+            self.assertTrue(any(i.severity == "INFO" for i in c_p6_wait.issues))
 
             p06.write_text(p06_base.format(extra_id=", EC-01", ux_line="- [x] **UX-01**：已看過"), encoding="utf-8")
             c_ux = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))

@@ -2,7 +2,7 @@
 
 > 計畫名稱：agents_workflow_v2  
 > 建立日期：2026-12-21  
-> 計畫狀態：Completed  
+> 計畫狀態：In Progress  
 > Umbrella 模式：Pre-planned (預先規劃型)  
 > 模型：Unknown  
 > 模板版本：v1.2  
@@ -36,6 +36,9 @@
 | **sub_08** | `sub_08_ab_benchmark_research` | Research | `Completed` | 以真實專案 `yslib.net` 建立雙盲對等沙盒執行 Round 1（5 場）與 Round 2 三大跨領域進階 A/B 實測（8 場），完成 4 項實戰修補驗證（CLI 100% 命中、Input -24.3%、Cache -26.4%）並收斂出口 ① 轉立 `sub_09` |
 | **sub_09** | `sub_09_aw_task_macro_and_ux_polish` | Full Track | `Completed` | 導入編譯期 `@{task}("<module.task_id>", detail="cmd\|usage\|brief\|full")` 巨集、`cli_prefix: "auto"` 自動入口推算、`tasks.index.json` 靜態防斷鏈與全數 68 份資產＋`contributes` 零漏遷遷移 |
 | **sub_10** | `sub_10_aw_coding_ast_exploration_skill` | Full Track | `Completed` | 於 `agents-workflow-coding` 新增程式碼結構與符號圖譜探索 Skill、注入 `AGENTS_SKILL_ROUTING` 並織入 `code.P02` / `code.r_verify_api` / `code.r_impact` / `code-optimizer`（透過 `@{task}("ast.*")` 零執行期依賴引用 `ast` 2.0，並預留 `knowledge-db` 2.0 插槽） |
+| **sub_11** | `sub_11_hr_ab_benchmark_research` | Research | `Completed` | Round 3 單一基線（`yslib.net @ ac8feec7f3`）真實歷史提交重演 A/B Test（`HR-1` / `HR-2` / `HR-3`），以 100 分 Ground-Truth 品質尺 × Token/AST 效率雙軸驗證 `sub_09`/`sub_10` 並定位 2 項 P0 運行時真蟲與 2 項 UX 改進點（拍板出口 ① 流轉 `sub_12` 與 `sub_13`） |
+| **sub_12** | `sub_12_core_ast_space_and_runtime_hardening` | Full Track | `Completed` | `ast` 移除預設 `ast/source`（零預設空間由下游按需貢獻）、`core/workspace` 改 `watch=False`、修復 `ast.bg_sync` 觸發 `core.space_updated` 因果閉環、空庫大倉不卡前景（`stale=True` + 背景同步）與解析迴圈合作取消防 `transport_lost` |
+| **sub_13** | `sub_13_aw_ux_and_gate_semantics_polish` | Full Track | `Completed` | 調研 5 步階去 `r0X` 化（`aw.research_{frame,evidence,analyze,challenge,conclude}`）、`PlanGateResult.status_label` 自由語意標籤 + `severity="INFO"`、`NOT_STARTED` 前置進度摘要與 `auto/SKILL.md` 頂層 `P06` 硬出口守門 |
 
 ---
 
@@ -51,3 +54,6 @@
 - [x] **里程碑 8 (`sub_08`)**：完成 AW 1.x vs 2.0 雙盲對等 A/B 實測（Round 1 + Round 2 共 13 場）量化歸因與 R01 調研定稿
 - [x] **里程碑 9 (`sub_09`)**：`@{task}` 編譯巨集、`cli_prefix: "auto"` 入口推算與全數資產零漏遷遷移落地，通過 5 模組 `dev check --all --strict`、`aw compile`/`release` 與盲眼審計清零
 - [x] **里程碑 10 (`sub_10`)**：`agents-workflow-coding` 程式碼結構探索技能、`AGENTS_SKILL_ROUTING` 路由與研發節點織入落地，且 `ast` 維持微內核零污染並通過全量 `dev check --all --strict` 與 E2E 驗證
+- [x] **里程碑 11 (`sub_11`)**：完成 Round 3 單一基線歷史重演 6 場 A/B 實測（`HR-1`~`HR-3`），產出 `R01` 題本基準與 `R02` 品質 × 效率雙軸定論並收斂結案
+- [x] **里程碑 12 (`sub_12`)**：`core` 與 `ast` 完成零預設空間收斂、因果閉環根治、大倉空庫非阻塞與合作取消保護，並通過 `dev check --strict` 與全量回歸測試
+- [x] **里程碑 13 (`sub_13`)**：`agents-workflow` 與 `agents-workflow-coding` 完成調研步階重命名、`PlanGateResult.status_label` 自由語意與 `/auto` 頂層硬守門，並通過全量回歸、盲審與 P06 驗收停靠

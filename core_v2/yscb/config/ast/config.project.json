@@ -1,6 +1,6 @@
 {
   "default_spaces": [
-    "/source"
+    "project/module_source"
   ],
   "auto_sync_max_dirty_files": 5,
   "max_batch_size": 256,

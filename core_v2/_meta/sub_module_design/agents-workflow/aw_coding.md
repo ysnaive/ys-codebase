@@ -52,7 +52,7 @@ class AwCodingConfig:
 
 ### 2.1 貢獻之 9 顆原子功能節點與 2 條複合工作流 (`contributes/agents-workflow.json` 工作流區段)
 
-`code.P01`～`code.P07` 均不掛載 `prepare` 預建檔鉤子（遵循延遲落盤，絕不在 `plan add code.full` 時預先倒出 7 個空殼檔案）；`code.research` 透過 `Composite@{param}` 參數向下廣播機制（如 `code.research@ipc_overhead`）與基座 `aw.r01_frame`～`aw.r05_conclude` 共享同一個 `@topic` 實例參數與 `R{NN}_{topic}.md` 報告載體：
+`code.P01`～`code.P07` 均不掛載 `prepare` 預建檔鉤子（遵循延遲落盤，絕不在 `plan add code.full` 時預先倒出 7 個空殼檔案）；`code.research` 透過 `Composite@{param}` 參數向下廣播機制（如 `code.research@ipc_overhead`）與基座 `aw.research_frame`～`aw.research_conclude` 共享同一個 `@topic` 實例參數與 `R{NN}_{topic}.md` 報告載體：
 
 ```json
 {
@@ -218,14 +218,14 @@ class AwCodingConfig:
   "wires": [
     {
       "node": "code.r_verify_api",
-      "after": ["aw.r02_evidence"],
-      "before": ["aw.r03_analyze"],
+      "after": ["aw.research_evidence"],
+      "before": ["aw.research_analyze"],
       "scope": ["code.research"]
     },
     {
       "node": "code.r_impact",
-      "after": ["aw.r04_challenge"],
-      "before": ["aw.r05_conclude"],
+      "after": ["aw.research_challenge"],
+      "before": ["aw.research_conclude"],
       "scope": ["code.research"]
     }
   ]
@@ -236,13 +236,13 @@ class AwCodingConfig:
 
 當開發者或 `/research`、`/code-optimizer`、`/test-optimizer` 執行 `yscb aw plan new <slug> code.research@<topic>`（或 `plan add / insert code.research@<topic>`）時，內核將 `@<topic>` 向下廣播予所有無固定參數之葉節點，攤平為單一 `R{NN}_{topic}.md` 上的 7 個嚴格有序檢核點：
 
-1. `aw.r01_frame@{topic}` — `§1` 命題拆解與評估判準定錨（首步 `prepare_research` 自動掃描目錄分配 `R01_{topic}.md`、`R02_{topic}.md`）
-2. `aw.r02_evidence@{topic}` — `§2` 現況基線與第一手客觀取證（嚴禁在此步下結論）
+1. `aw.research_frame@{topic}` — `§1` 命題拆解與評估判準定錨（首步 `prepare_research` 自動掃描目錄分配 `R01_{topic}.md`、`R02_{topic}.md`）
+2. `aw.research_evidence@{topic}` — `§2` 現況基線與第一手客觀取證（嚴禁在此步下結論）
 3. **`code.r_verify_api@{topic}`** — `§2.2` **內外部實際 API 與源碼基線核實**（強制以 `ast / kdb` 核實內部既有符號與可復用資產，並實機探測外部套件／標準庫／OS 原語真實簽名與例外語意；選配沙盒微原型／Benchmark 數據置於 `poc/` 或 `bench_raw/` 等無 `changelog.md` 附件目錄，**調研期間嚴禁塗改生產源碼空間**）
-4. `aw.r03_analyze@{topic}` — `§3` 核心剖析與方案／模型權衡（對齊 `§1` 判準，禁湊稻草人陪跑方案）
-5. `aw.r04_challenge@{topic}` — `§4` 反方壓力測試與失效邊界審視（Devil's Advocate 反方拷問極端條件與翻盤閾值）
+4. `aw.research_analyze@{topic}` — `§3` 核心剖析與方案／模型權衡（對齊 `§1` 判準，禁湊稻草人陪跑方案）
+5. `aw.research_challenge@{topic}` — `§4` 反方壓力測試與失效邊界審視（Devil's Advocate 反方拷問極端條件與翻盤閾值）
 6. **`code.r_impact@{topic}`** — `§4.2` **架構相容性與呼叫端衝擊預檢**（以 `ast callers` 與依賴拓撲評估落地爆炸半徑，支撐後續選用 `aw.revision`、`code.full` 或拆母傘 `sub_XX` 之客觀判準）
-7. `aw.r05_conclude@{topic}` — `§5` 結論收斂與三大流轉出口裁決（未勾選出口裁決欄時回傳 `IN_PROGRESS` 停駐等待開發者拍板）
+7. `aw.research_conclude@{topic}` — `§5` 結論收斂與三大流轉出口裁決（未勾選出口裁決欄時回傳 `IN_PROGRESS` 停駐等待開發者拍板）
 
 ## 3. 9 支純唯讀 Python 門禁 `@task` 與雙模載體檢核契約
 
@@ -276,7 +276,7 @@ class AwCodingConfig:
 | **`gate_p05`** | `P05_*.md` 或 `P{XX}-{YY}_auto.md` `§5` | ① 若實作任務清單（`§1` 或 `_auto.md` `§5.1`）仍有未勾選 `- [ ]` → 回傳 **`IN_PROGRESS`**；② 全數 `- [x]` 後執行 **`BACKPROP` 偏差反向同步檢查**：分檔與合併模式統一採顯式結構化欄位校驗——偏差紀錄表凡含 `Major` 或 `Critical` 列，該列須明確標註 `已回寫`（例如 `已回寫 P02/P03` 或 `已回寫 §2/§3`），未標註即回 **`FAIL [BACKPROP]`** |
 | **`gate_p06`** | `P06_test_plan.md`（對帳 `code.P01` 帳本綁定檔） | ① 缺檔回 `NOT_STARTED`；② 結構／佔位符違規、缺少 `FT-XX / ET-XX / RT-XX` 案例編號、`§2` 自動化測試結果為空或含未解決 `Failed`/`FAIL`、`§1`/`§2` 有未勾選項、或**對 `code.P01` 綁定檔存在未映射之孤兒 `FR/EC/NFR` ID（`TRACEABILITY`）** → 回傳 **`FAIL`**；③ 僅 `§3` 開發者實機／UX 驗收欄尚有未勾選 `- [ ]` → 回傳 **`IN_PROGRESS`**（`summary="自動化測試與追溯通過，待開發者驗收簽核"`）；④ `§3` 已勾選 `- [x]` 行明確記載 **`[測試通過]`** 或 **`[跳過/免測]`**（僅掃 `§3` 已勾選行，避開模板說明文誤判）→ 回傳 **`PASS`** |
 | **`gate_p07`** | `P07_walkthrough.md` | 缺檔回 `NOT_STARTED`；檢核標準章節、佔位符清零與雙層文檔（`docs/` + Docstrings）交付檢核表全數 `- [x]` 閉合後回傳 `PASS`（不檢查根目錄 `CHANGELOG.md`） |
-| **`gate_r_verify_api`** | 同 `@topic` 首步綁定之 `R{NN}_{topic}.md` `§2` | 由 `ledger_steps` 讀取 `aw.r01_frame@{param}` 綁定之 `R{NN}_{topic}.md`；若 `§2` 尚未建立「內外部實際 API 與源碼基線核實」子節回 `NOT_STARTED`／`FAIL`，含實證內容且無佔位符回 `PASS` |
+| **`gate_r_verify_api`** | 同 `@topic` 首步綁定之 `R{NN}_{topic}.md` `§2` | 由 `ledger_steps` 讀取 `aw.research_frame@{param}` 綁定之 `R{NN}_{topic}.md`；若 `§2` 尚未建立「內外部實際 API 與源碼基線核實」子節回 `NOT_STARTED`／`FAIL`，含實證內容且無佔位符回 `PASS` |
 | **`gate_r_impact`** | 同 `@topic` 首步綁定之 `R{NN}_{topic}.md` `§4` | 由 `ledger_steps` 讀取同 `@param` 之 `R{NN}_{topic}.md`；若 `§4` 尚未建立「架構相容性與呼叫端衝擊預檢」子節回 `NOT_STARTED`／`FAIL`，含衝擊評估且無佔位符回 `PASS` |
 
 ```python
@@ -435,9 +435,9 @@ class AgentsWorkflowCodingModule(Module):
    - **正向觸發邊界**：於 `tests/` 撰寫或修改自動化測試代碼、規劃測試歸戶與執行 `code.P06` 回歸守門前自動攔截（即便未開立計畫、單純修改測試檔亦自動生效）。
    - **核心內容**：專注「六大自動化測試鐵律」（① 子系統 1:1 歸戶 `test_<subsystem>.*`，嚴禁以單次計畫名或 Bug ID 新建碎片測試檔；② 實質副作用與正負雙向異常攔截斷言，禁 Mock 待測本體與空殼斷言；③ 呼叫真實管線產出驗證取代靜態 grep Markdown 文檔；④ 零歷史墓碑斷言與棄用測試同步清理；⑤ 100% 沙盒狀態隔離與 `tearDown / try...finally` 零工作區殘留；⑥ 零跨層反向耦合上層選配業務模組）＋ `P06` 四項衛生自檢清單 ＋ `@{slot}("TESTING_SOP_STANDARDS")` 宿主專案測試指令注入錨點。
 2. **`/code-optimizer`（軌跡 `B-Strict` 純斜線鎖定技能）**：
-   - **核心流程**：專門針對既有業務生產源碼執行「步驟 1 前置三維度定錨（包含式範圍 `File / Module / Project` × 生命週期 `Mode A 收斂期 / Mode B 維護期` × 代理執行軌道，軌道選項依 `agents-workflow-coding:subagents` 條件編譯）→ 步驟 2 原生立項執行 **`code.research`** 產出 `R01_code_optimization_audit.md`（遵循 `CodeQualityStandards.md` `D1~D5` 診斷與死代碼 `callers + search` 雙重查證）→ 步驟 3 停駐於 `aw.r05_conclude` 呈遞三大流轉出口裁決卡 → 步驟 4 拍板出口 ① 後原地 `plan add aw.revision`（單步百行內無 API 變更）或 `plan add code.full`（或開母傘 `sub_XX`）執行 `S1~S6` 行為無損重構、回歸驗證與 Before/After 量化對照」（尾部預留 `@{slot}("CODE_OPTIMIZER_STANDARDS")`）。
+   - **核心流程**：專門針對既有業務生產源碼執行「步驟 1 前置三維度定錨（包含式範圍 `File / Module / Project` × 生命週期 `Mode A 收斂期 / Mode B 維護期` × 代理執行軌道，軌道選項依 `agents-workflow-coding:subagents` 條件編譯）→ 步驟 2 原生立項執行 **`code.research`** 產出 `R01_code_optimization_audit.md`（遵循 `CodeQualityStandards.md` `D1~D5` 診斷與死代碼 `callers + search` 雙重查證）→ 步驟 3 停駐於 `aw.research_conclude` 呈遞三大流轉出口裁決卡 → 步驟 4 拍板出口 ① 後原地 `plan add aw.revision`（單步百行內無 API 變更）或 `plan add code.full`（或開母傘 `sub_XX`）執行 `S1~S6` 行為無損重構、回歸驗證與 Before/After 量化對照」（尾部預留 `@{slot}("CODE_OPTIMIZER_STANDARDS")`）。
 3. **`/test-optimizer`（新增拆分，軌跡 `B-Strict` 純斜線鎖定技能）**：
-   - **核心流程**：與 `/code-optimizer` 1:1 對稱，承接原 1.x `test_suite_audit_and_purification.md` 之重型專項手術——針對既有 `tests/` 目錄執行「步驟 1 範圍與執行軌道定錨 → 步驟 2 原生立項執行 **`code.research`** 掃描六大測試病灶（`T-01` 空殼寬容斷言、`T-02` 計畫名碎片檔與重複 Setup、`T-03` 歷史墓碑、`T-04` 跨層反向耦合與靜態文檔 grep、`T-05` 工作區狀態污染、`T-06` 負向邊界漏測）並產出 `R01_test_suite_purification_audit.md`（含**現有測試檔 → 目標 `test_<subsystem>.*` 1:1 歸戶映射表**）→ 步驟 3 停駐於 `aw.r05_conclude` 等待開發者確認歸戶與刪除清單 → 步驟 4 原地升級執行檔案級歸戶＋同 API 方法級內聚整併、刪除碎片檔與全綠零殘留回歸」（尾部預留 `@{slot}("TEST_OPTIMIZER_STANDARDS")`）。
+   - **核心流程**：與 `/code-optimizer` 1:1 對稱，承接原 1.x `test_suite_audit_and_purification.md` 之重型專項手術——針對既有 `tests/` 目錄執行「步驟 1 範圍與執行軌道定錨 → 步驟 2 原生立項執行 **`code.research`** 掃描六大測試病灶（`T-01` 空殼寬容斷言、`T-02` 計畫名碎片檔與重複 Setup、`T-03` 歷史墓碑、`T-04` 跨層反向耦合與靜態文檔 grep、`T-05` 工作區狀態污染、`T-06` 負向邊界漏測）並產出 `R01_test_suite_purification_audit.md`（含**現有測試檔 → 目標 `test_<subsystem>.*` 1:1 歸戶映射表**）→ 步驟 3 停駐於 `aw.research_conclude` 等待開發者確認歸戶與刪除清單 → 步驟 4 原地升級執行檔案級歸戶＋同 API 方法級內聚整併、刪除碎片檔與全綠零殘留回歸」（尾部預留 `@{slot}("TEST_OPTIMIZER_STANDARDS")`）。
 
 ### 4.2 中央規範（1 份）與研發模板（8 份）
 

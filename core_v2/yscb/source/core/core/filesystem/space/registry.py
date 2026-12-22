@@ -238,7 +238,7 @@ def spc_ensure_space_tables(db: ModuleDatabase) -> None:
 
 
 def _build_builtin_specs() -> tuple[SpaceSpec, ...]:
-    """無參數 -> 純記憶體建構 core/gitignore(watch=False) 與 core/workspace(watch=True) 基底規格，無鎖無 I/O -> 回傳雙元素 SpaceSpec tuple。"""
+    """無參數 -> 純記憶體建構 core/gitignore(watch=False) 與 core/workspace(watch=False) 基底規格，無鎖無 I/O -> 回傳雙元素 SpaceSpec tuple。"""
     project_root_uri = SemanticUri("project", "")
     return (
         SpaceSpec(
@@ -255,7 +255,7 @@ def _build_builtin_specs() -> tuple[SpaceSpec, ...]:
             entries=(project_root_uri,),
             include=("*",),
             exclude=_BUILTIN_WORKSPACE_EXCLUDE,
-            watch=True,
+            watch=False,
             hash_policy=HashPolicy.ADAPTIVE,
             description="Built-in project workspace boundary space.",
         ),
@@ -1478,7 +1478,7 @@ def _load_stateless_dynamic_specs(dynamic_db_path: Optional[HostPath]) -> tuple[
     """接收可選 dynamic_db_path -> 優先讀取同行程活躍 SpaceRegistry 快照（避開 POSIX fcntl 同行程關檔釋鎖與 WAL -shm 破壞），跨行程始以獨立 SQLite 唯讀載入 dynamic_spaces -> 回傳有效 SpaceSpec tuple。"""
     if dynamic_db_path is None:
         return ()
-    in_proc = SpaceRegistry._peek_in_process_dynamic_specs(dynamic_db_path)
+    in_proc = _ActiveSpaceRegistries.peek_dynamic_specs(dynamic_db_path)
     if in_proc is not None:
         return in_proc
     raw_db = str(dynamic_db_path)
@@ -1617,23 +1617,44 @@ def _build_stateless_ro_bundles(
     return tuple(bundles)
 
 
-class SpaceRegistry:
-    """邏輯檔案空間註冊表，整合四層 SpaceSpec 提供查詢、剪枝列舉與無狀態唯讀匹配。Post-init Invariants：_lock 保護不可變 _snap 切換，無常駐控制代碼。"""
+def _peek_registry_open_dynamic_specs(
+    registry: SpaceRegistry,
+    target_key: str,
+) -> Optional[tuple[SpaceSpec, ...]]:
+    """若傳入 SpaceRegistry 對應 target_key 且底層 DB 未關閉，於實例鎖下回傳記憶體動態空間快照。"""
+    if not registry._db.is_closed and registry._db.physical_path.comparison_key == target_key:
+        with registry._lock:
+            return registry._snap.dynamic_specs
+    return None
 
-    _ACTIVE_LOCK: ClassVar[threading.Lock] = threading.Lock()
-    _ACTIVE_REGISTRIES: ClassVar[weakref.WeakSet[SpaceRegistry]] = weakref.WeakSet()
+
+class _ActiveSpaceRegistries:
+    """同行程活躍 SpaceRegistry 弱引用追蹤器，避免同行程重複開關 WAL SQLite 破壞 POSIX fcntl 鎖。"""
+
+    _lock: ClassVar[threading.Lock] = threading.Lock()
+    _instances: ClassVar[weakref.WeakSet[SpaceRegistry]] = weakref.WeakSet()
 
     @classmethod
-    def _peek_in_process_dynamic_specs(cls, db_hp: HostPath) -> Optional[tuple[SpaceSpec, ...]]:
-        """查詢同行程內對應 db_hp 且未關閉之 SpaceRegistry 記憶體動態空間快照，避免同行程重複開關 WAL SQLite 破壞 POSIX fcntl 鎖。"""
+    def register(cls, reg: SpaceRegistry) -> None:
+        """註冊同行程存活之 SpaceRegistry 弱引用。"""
+        with cls._lock:
+            cls._instances.add(reg)
+
+    @classmethod
+    def peek_dynamic_specs(cls, db_hp: HostPath) -> Optional[tuple[SpaceSpec, ...]]:
+        """查詢同行程內對應 db_hp 且未關閉之 SpaceRegistry 記憶體動態空間快照。"""
         target_key = db_hp.comparison_key
-        with cls._ACTIVE_LOCK:
-            candidates = tuple(cls._ACTIVE_REGISTRIES)
+        with cls._lock:
+            candidates = tuple(cls._instances)
         for reg in candidates:
-            if not reg._db.is_closed and reg._db.physical_path.comparison_key == target_key:
-                with reg._lock:
-                    return reg._snap.dynamic_specs
+            specs = _peek_registry_open_dynamic_specs(reg, target_key)
+            if specs is not None:
+                return specs
         return None
+
+
+class SpaceRegistry:
+    """邏輯檔案空間註冊表，整合四層 SpaceSpec 提供查詢、剪枝列舉與無狀態唯讀匹配。Post-init Invariants：_lock 保護不可變 _snap 切換，無常駐控制代碼。"""
 
     def __init__(
         self,
@@ -1662,8 +1683,7 @@ class SpaceRegistry:
             self._overlay_specs,
             authorized_readonly_schemes=self._authorized_readonly_schemes,
         )
-        with SpaceRegistry._ACTIVE_LOCK:
-            SpaceRegistry._ACTIVE_REGISTRIES.add(self)
+        _ActiveSpaceRegistries.register(self)
 
     def _init_overlay_instance(
         self,
@@ -2124,7 +2144,7 @@ def _stat_dynamic_db_token(
 
 def _compute_ro_refresh_token(dynamic_db_path: HostPath) -> tuple[str, object]:
     """優先以同行程活躍 SpaceRegistry 記憶體動態規格為快取指紋，跨行程則回退 SQLite 檔案 stat 指紋。"""
-    in_proc = SpaceRegistry._peek_in_process_dynamic_specs(dynamic_db_path)
+    in_proc = _ActiveSpaceRegistries.peek_dynamic_specs(dynamic_db_path)
     if in_proc is not None:
         return ("mem", in_proc)
     return ("disk", _stat_dynamic_db_token(dynamic_db_path))
