@@ -61,3 +61,20 @@
 - **開發基底深度與威脅模型準則 (`Honest-but-Buggy` Baseline)**：
   - **預設威脅模型（要防什麼）**：本專案定位為本機開發者工具與受信任模組生態系，安全深度一律收斂於 **「防善意但有 Bug 之模組與 AI 誤操作」**——保留入口邊界一次性型別/Schema 校驗、基本路徑防穿越（`..` / Zip Slip / 基本 `is_symlink()`）、原子寫入（`.tmp -> os.replace`）、跨工作區與 `config.local://` / `storage.local://` / `/readonly` 基本隔離、套件 SHA-256 校驗與 `--approve=<token>` / `--allow-bootstrap-mutation` 防誤觸守門。
   - **過度防禦紅線（明確不防，嚴禁主動增補）**：**嚴禁**預設多租戶敵對沙盒威脅模型或引入不可維護的底層黑魔法（如覆寫全域直譯器／執行緒鉤子、執行期堆疊幀呼叫者攔截、對抗級檔案系統／網路微觀競態防護、系統底層權限黑盒操作、內部受信任路徑重複型別樣板與極端競態重型狀態機）；開發與重構以精簡可讀骨架為先，實戰確有真實缺陷再按需補防禦。
+
+## 5. `core_v2` 過渡期開發紅線與指針 (`v1`/`v2` 混雜中間態專用)
+
+當前 `core_v2` 及衍生開發分支處於 1.x 與 2.0 並存之過渡期；進行 2.0 開發、除錯與長任務（含多次 `/compact`）時，以下規範全域優先：
+
+- **雙軌空間硬邊界（1.x 主線零觸碰）**：
+  - **絕對禁改（1.x 主線與環境檔）**：`ys_codebase/source/**`、`docs/**`、根目錄 `yscb.py`、`.agents/**`、`CHANGELOG.md`、`.vscode/settings.json`（亦嚴禁納入 `git commit`）。
+  - **2.0 唯一源碼 SSOT**：`core_v2/yscb/source/{core,dev,ast,knowledge-db,agents-workflow,agents-workflow-coding}/` 與入口檔 `core_v2/yscb.py`；A/B 評測沙盒位於 `/workspace/_yscb_ABTest/`。
+- **雙軌 CLI 指令切分（切勿混用 `yscb.py` 與 `core_v2/yscb.py`）**：
+  - **計畫管理（暫沿用 1.x `plans/`）**：`python3 yscb.py agents-workflow plan verify <plan>`。
+  - **2.0 靜態與元數據守門**：`python3 -O -B core_v2/yscb.py dev check --all --strict`、`python3 -O -B -W error::ResourceWarning core_v2/_meta/verify_repo_meta.py`、`python3 -O -B core_v2/yscb.py aw compile`。
+  - **2.0 沙盒測試（先靶向、收尾全量）**：`python3 -O -B -W error::ResourceWarning core_v2/yscb.py dev test <mod> --all-scopes -k "<expr>"`（全量回歸省略 `-k`；僅改測試碼可加 `--no-build --no-check`；支援 `--profile` / `--profile-mem` 剖析樹）。
+  - **2.0 本機熱部署（`@build` Track A，嚴禁擅自 `bump`/`release`）**：`python3 -O -B core_v2/yscb.py dev build <mod> --no-check` → `python3 -O -B core_v2/yscb.py install <mod>@build --force`（如獲授權亦可用兩段式 `--approve=<token>`）。
+- **核心真理與技能指針**：
+  - **2.0 Living Spec 真理庫**：`core_v2/_meta/`（含 `ROADMAP.md`、`core_v2_wave2_addendum.md`、`sub_module_design/`）——判定 2.0 業務行為是否為確定性 Bug 之唯一依據。
+  - **2.0 效能閉環參考手冊**：`core_v2/.agents/skills/workflow-code-perf-loop/SKILL.md` 及 `core_v2/.agents/skills/plan/references/code_perf_{preflight,run,review}.md`。
+- **長任務紀律**：嚴守 `git` 獨立分支隔離（未獲指令嚴禁合併回 `core_v2` 或 `git push`）；測試僅增回歸不放寬既有斷言；每輪 `KEEP` 驗證全綠即落地 commit，無收益或回歸立即 `REVERT`。
