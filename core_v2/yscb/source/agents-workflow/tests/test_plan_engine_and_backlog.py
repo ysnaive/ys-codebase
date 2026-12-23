@@ -754,10 +754,12 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             c_sub2 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=sub2_created.plan_rel)))
             self.assertEqual(c_sub2.plan_state, "CLOSED")
 
-            # Parent check passes both sub-plans -> reaches IDLE
+            # Parent check passes both sub-plans -> reaches IDLE and surfaces dynamic passed_notes in stdout!
             c_p_idle = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=parent.plan_rel)))
             self.assertEqual(c_p_idle.plan_state, "IDLE")
             self.assertEqual(c_p_idle.passed_steps, ("aw.sub-plan@engine#01", "aw.sub-plan@ui#02"))
+            self.assertTrue(any("[aw.sub-plan@engine#01]" in n for n in c_p_idle.passed_notes))
+            self.assertIn("Note: [aw.sub-plan@engine#01]", c_p_idle.render_text())
             assert_outcome_error(
                 self,
                 cli.call(arc_ref, PlanArchiveInput(selector=parent.plan_rel), approval_scope=gated_scope),
@@ -796,3 +798,33 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
                 cli.call(arc_ref, PlanArchiveInput(selector=parent.plan_rel), approval_scope=gated_scope),
             )
             self.assertIn(parent.plan_rel, arc.archived_uri)
+
+    def test_plan_check_output_renders_passed_notes_and_omits_when_empty(self) -> None:
+        out_with_notes = PlanCheckOutput(
+            plan_rel="2026_12_23_demo",
+            verdict="NOT_STARTED",
+            paused=False,
+            completed=False,
+            passed_steps=("code.p06", "kdb.sync-docs"),
+            frontier_step="code.p07",
+            issues=(),
+            message="Advanced 2 step(s); next frontier 'code.p07' is ready to start.",
+            passed_notes=("[kdb.sync-docs] 已通過 172 篇託管文檔連結與錨點有效性檢核; 受波及託管文檔候選(1): docs/README.md",),
+        )
+        rendered = out_with_notes.render_text()
+        self.assertIn("Passed: code.p06, kdb.sync-docs", rendered)
+        self.assertIn("Note: [kdb.sync-docs] 已通過 172 篇託管文檔連結與錨點有效性檢核; 受波及託管文檔候選(1): docs/README.md", rendered)
+        self.assertLess(rendered.index("Passed:"), rendered.index("Note:"))
+        self.assertLess(rendered.index("Note:"), rendered.index("Frontier: code.p07"))
+
+        out_plain = PlanCheckOutput(
+            plan_rel="2026_12_23_demo",
+            verdict="PASS",
+            paused=False,
+            completed=False,
+            passed_steps=("code.p01",),
+            frontier_step=None,
+            issues=(),
+            message="All queued steps passed (IDLE).",
+        )
+        self.assertNotIn("Note:", out_plain.render_text())

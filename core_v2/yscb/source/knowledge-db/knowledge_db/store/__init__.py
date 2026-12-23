@@ -36,9 +36,11 @@ from .schema import (
     WM_EMBEDDING_DIM,
     WM_EMBEDDING_MODEL,
     WM_LAST_DOCS_CHECK_GEN,
+    WM_LAST_DOCS_CHECK_SIG,
     WM_STAGE2_HEARTBEAT_MS,
     WM_STAGE2_PHASE,
     WM_STAGE2_STARTED_AT_MS,
+    is_plans_space_id,
     space_gen_watermark_key,
 )
 
@@ -64,6 +66,7 @@ __all__: Final[tuple[str, ...]] = (
     "WM_EMBEDDING_DIM",
     "WM_EMBEDDING_MODEL",
     "WM_LAST_DOCS_CHECK_GEN",
+    "WM_LAST_DOCS_CHECK_SIG",
     "WM_STAGE2_HEARTBEAT_MS",
     "WM_STAGE2_PHASE",
     "WM_STAGE2_STARTED_AT_MS",
@@ -73,5 +76,6 @@ __all__: Final[tuple[str, ...]] = (
     "decode_vector_blob",
     "encode_float16_blob",
     "encode_float32_blob",
+    "is_plans_space_id",
     "space_gen_watermark_key",
 )

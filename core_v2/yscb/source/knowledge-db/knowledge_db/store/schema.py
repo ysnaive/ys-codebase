@@ -27,6 +27,7 @@ WM_STAGE2_STARTED_AT_MS: Final[str] = "stage2_started_at_ms"
 WM_STAGE2_HEARTBEAT_MS: Final[str] = "stage2_heartbeat_ms"
 WM_STAGE2_PHASE: Final[str] = "stage2_phase"
 WM_LAST_DOCS_CHECK_GEN: Final[str] = "last_docs_check_gen"
+WM_LAST_DOCS_CHECK_SIG: Final[str] = "last_docs_check_sig"
 
 STAGE2_HEARTBEAT_TTL_MS: Final[int] = 15_000
 
@@ -34,6 +35,12 @@ STAGE2_HEARTBEAT_TTL_MS: Final[int] = 15_000
 def space_gen_watermark_key(space_id: str) -> str:
     """Return canonical per-space watermark key 'space_gen:<space_id>'."""
     return f"space_gen:{space_id}"
+
+
+def is_plans_space_id(space_id: str) -> bool:
+    """Return True when space_id designates a workflow plans space ('/plans' or '<ns>/plans')."""
+    norm = space_id.strip().rstrip("/")
+    return norm == "/plans" or norm.endswith("/plans")
 
 
 _MIGRATION_V1_STATEMENTS: Final[tuple[str, ...]] = (
@@ -240,6 +247,7 @@ __all__: Final[tuple[str, ...]] = (
     "WM_EMBEDDING_DIM",
     "WM_EMBEDDING_MODEL",
     "WM_LAST_DOCS_CHECK_GEN",
+    "WM_LAST_DOCS_CHECK_SIG",
     "WM_MANAGED_DOCS",
     "WM_STAGE2_HEARTBEAT_MS",
     "WM_STAGE2_PHASE",
@@ -247,5 +255,6 @@ __all__: Final[tuple[str, ...]] = (
     "WM_TOTAL_SYMBOLS",
     "WM_TOTAL_TERMS",
     "WM_UNMANAGED_DOCS",
+    "is_plans_space_id",
     "space_gen_watermark_key",
 )

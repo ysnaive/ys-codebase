@@ -883,6 +883,178 @@ class TestGovernanceUnit(LogicalTestFixture):
         self.assertEqual(tuple(c.symbol_id for c in bar_cands), ("src/b.py::Bar",))
         self.assertEqual(bar_dfs["bar"], 1)
 
+    def test_gate_sync_docs_passed_reverify_fast_pass_on_plans_only_and_rechecks_on_doc_edit(self) -> None:
+        import importlib
+        from types import ModuleType
+        from unittest.mock import patch
+        from core.surface.sdk import SemanticUri, SpaceDiffBatch, SpaceId, SpaceSpec, SpaceStatusSnapshot
+        from core.surface.sdk.advanced import SnapshotGen
+
+        kdb_root = Path(__file__).resolve().parent.parent
+        pkg_name = "_kdb_gov_unit_pkg"
+        if pkg_name not in sys.modules:
+            pkg = ModuleType(pkg_name)
+            pkg.__path__ = [str(kdb_root)]
+            sys.modules[pkg_name] = pkg
+        entry_mod = importlib.import_module(f"{pkg_name}.module_entry")
+        schema_mod = importlib.import_module(f"{pkg_name}.knowledge_db.store.schema")
+        cfg_mod = importlib.import_module(f"{pkg_name}.knowledge_db.config")
+        dto_mod = importlib.import_module(f"{pkg_name}.knowledge_db.entry_dtos")
+        sdk_mod = importlib.import_module(f"{pkg_name}.sdk")
+
+        docs_gen = 1
+        docs_merkle = "m-docs-1"
+        src_gen = 2
+        src_merkle = "m-src-2"
+        plans_gen = 1
+        wms: dict[str, str] = {
+            schema_mod.WM_ACKED_AST_GEN: "10",
+            schema_mod.WM_LAST_DOCS_CHECK_GEN: "0",
+            schema_mod.WM_LAST_DOCS_CHECK_SIG: "",
+            schema_mod.space_gen_watermark_key("/docs"): "1",
+            schema_mod.space_gen_watermark_key("project/src"): "2",
+            schema_mod.space_gen_watermark_key("/plans"): "1",
+        }
+        sync_calls = 0
+        docs_check_calls = 0
+
+        class _FakeRepo:
+            def read_watermarks(self) -> dict[str, str]:
+                return dict(wms)
+
+            def list_managed_doc_spaces(self) -> frozenset[str]:
+                return frozenset({"/docs"})
+
+            def load_managed_doc_rows(self) -> tuple[tuple[object, ...], int]:
+                return ((), 0)
+
+            def stamp_docs_check_gen(self, ast_gen: int, *, spaces_sig: str | None = None) -> None:
+                wms[schema_mod.WM_LAST_DOCS_CHECK_GEN] = str(ast_gen)
+                if ast_gen <= 0:
+                    wms[schema_mod.WM_LAST_DOCS_CHECK_SIG] = ""
+                elif spaces_sig is not None:
+                    wms[schema_mod.WM_LAST_DOCS_CHECK_SIG] = spaces_sig
+
+        class _FakeSpaces:
+            def list_spaces(self) -> tuple[SpaceSpec, ...]:
+                return (
+                    SpaceSpec(space_id=SpaceId.parse("agents-workflow/docs"), entries=(SemanticUri.parse("project://docs"),)),
+                    SpaceSpec(space_id=SpaceId.parse("agents-workflow/plans"), entries=(SemanticUri.parse("project://plans"),)),
+                    SpaceSpec(space_id=SpaceId.parse("project/src"), entries=(SemanticUri.parse("project://src"),)),
+                )
+
+            def status(self, space_id: str) -> SpaceStatusSnapshot:
+                g = docs_gen if space_id == "/docs" else (src_gen if space_id == "project/src" else plans_gen)
+                mr = docs_merkle if space_id == "/docs" else (src_merkle if space_id == "project/src" else "m-plans")
+                return SpaceStatusSnapshot(
+                    space_id=SpaceId.parse(space_id),
+                    generation=SnapshotGen(g),
+                    config_hash="cfg",
+                    merkle_root=mr,
+                    file_count=1,
+                )
+
+            def scan(self, space_id: str) -> tuple[SpaceDiffBatch, ...]:
+                g = docs_gen if space_id == "/docs" else (src_gen if space_id == "project/src" else plans_gen)
+                mr = docs_merkle if space_id == "/docs" else (src_merkle if space_id == "project/src" else "m-plans")
+                return (
+                    SpaceDiffBatch(
+                        space_id=SpaceId.parse(space_id),
+                        from_gen=SnapshotGen(g),
+                        to_gen=SnapshotGen(g),
+                        config_hash="cfg",
+                        merkle_root=mr,
+                        added=(),
+                        modified=(),
+                        deleted=(),
+                    ),
+                )
+
+        class _FakeAgg:
+            def has_point(self, name: str) -> bool:
+                return name in ("space_weights", "doc_types")
+
+            def decode_point(self, name: str, _tp: object) -> object:
+                if name == "space_weights":
+                    return {"/docs": 1.2, "project/src": 1.0, "/plans": 0.4}
+                return ("readme", "topic")
+
+        class _FakeCtx:
+            spaces = _FakeSpaces()
+            vfs = None
+
+            def load_config(self, _cls: object) -> object:
+                return cfg_mod.KnowledgeDBConfig(enable_vector_search=False)
+
+            def load_contributes(self) -> object:
+                return _FakeAgg()
+
+        mod = entry_mod.KnowledgeDbModule()
+        mod._repo = _FakeRepo()  # type: ignore[assignment]
+
+        def _fake_sync(*_a: object, **_kw: object) -> None:
+            nonlocal sync_calls
+            sync_calls += 1
+            wms[schema_mod.space_gen_watermark_key("/docs")] = str(docs_gen)
+            wms[schema_mod.space_gen_watermark_key("project/src")] = str(src_gen)
+            wms[schema_mod.space_gen_watermark_key("/plans")] = str(plans_gen)
+
+        def _fake_docs_check(*_a: object, **_kw: object) -> object:
+            nonlocal docs_check_calls
+            docs_check_calls += 1
+            wms[schema_mod.WM_LAST_DOCS_CHECK_GEN] = "10"
+            return sdk_mod.DocsCheckOutput(
+                ast_generation=10,
+                checked_managed_count=172,
+                unmanaged_count=0,
+                error_count=0,
+                warn_count=0,
+                watermark_stamped=True,
+                issues=(),
+            )
+
+        def _make_req(state: str, summary: str = "") -> object:
+            return dto_mod.AwPlanGateRequest(
+                plan_dir="project://plans/demo",
+                instance_id="kdb.sync-docs",
+                step_id="kdb.sync-docs",
+                param=None,
+                outputs=(),
+                ledger_steps=(dto_mod.AwLedgerStepSnapshot(instance_id="kdb.sync-docs", step_id="kdb.sync-docs", state=state, summary=summary),),
+            )
+
+        with (
+            patch.object(entry_mod, "sync_workspace", side_effect=_fake_sync),
+            patch.object(entry_mod, "run_docs_check", side_effect=_fake_docs_check),
+            patch.object(entry_mod, "_find_plan_affected_managed_docs", return_value=("docs/README.md",)),
+        ):
+            # 1) First pass (active): always runs full sync + docs_check and stamps non-plan signature
+            r1 = mod.gate_sync_docs(_make_req("active"), _FakeCtx())
+            self.assertEqual(r1.status, "PASS")
+            self.assertEqual((sync_calls, docs_check_calls), (1, 1))
+            self.assertIn("docs/README.md", r1.summary or "")
+            self.assertTrue(wms[schema_mod.WM_LAST_DOCS_CHECK_SIG])
+
+            # 2) Anti-tamper re-verify (passed) after ONLY /plans changed -> fast-pass with 0 sync / 0 docs_check!
+            plans_gen = 99
+            r2 = mod.gate_sync_docs(_make_req("passed", r1.summary or ""), _FakeCtx())
+            self.assertEqual(r2.status, "PASS")
+            self.assertEqual((sync_calls, docs_check_calls), (1, 1))
+            self.assertEqual(r2.summary, r1.summary)
+
+            # 3) Anti-tamper re-verify (passed) after /docs changed (even with same gen=1 after state.db reset, merkle differs!)
+            docs_merkle = "m-docs-edited-gen1"
+            r3 = mod.gate_sync_docs(_make_req("passed", r1.summary or ""), _FakeCtx())
+            self.assertEqual(r3.status, "PASS")
+            self.assertEqual((sync_calls, docs_check_calls), (2, 2))
+
+            # 4) Anti-tamper re-verify (passed) after /docs gen bumps -> triggers real re-check!
+            docs_gen = 2
+            docs_merkle = "m-docs-2"
+            r4 = mod.gate_sync_docs(_make_req("passed", r1.summary or ""), _FakeCtx())
+            self.assertEqual(r4.status, "PASS")
+            self.assertEqual((sync_calls, docs_check_calls), (3, 3))
+
 
 class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
     """End-to-end verification of compiled 13 CLI tasks, S01-S06 scenarios, and zero-deadlock sync_docs."""

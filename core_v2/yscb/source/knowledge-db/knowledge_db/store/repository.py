@@ -35,6 +35,7 @@ from .schema import (
     WM_EMBEDDING_DIM,
     WM_EMBEDDING_MODEL,
     WM_LAST_DOCS_CHECK_GEN,
+    WM_LAST_DOCS_CHECK_SIG,
     WM_MANAGED_DOCS,
     WM_STAGE2_HEARTBEAT_MS,
     WM_STAGE2_PHASE,
@@ -42,6 +43,7 @@ from .schema import (
     WM_TOTAL_SYMBOLS,
     WM_TOTAL_TERMS,
     WM_UNMANAGED_DOCS,
+    is_plans_space_id,
 )
 
 
@@ -285,6 +287,15 @@ class KdbRepository:
         reused_total = 0
         bulk_clean_rebuild = full_rebuild and not target_spaces_only
         with self._db.write_transaction() as tx:
+            delta_touched_prev_managed = False
+            if not full_rebuild and not deleted_files and deltas:
+                d_fps = tuple(dict.fromkeys(d.file_path for d in deltas))
+                for start in range(0, len(d_fps), 200):
+                    chunk = d_fps[start : start + 200]
+                    ph = ",".join("?" for _ in chunk)
+                    if tx.query_one(f"SELECT 1 FROM managed_docs WHERE file_path IN ({ph}) LIMIT 1", chunk) is not None:
+                        delta_touched_prev_managed = True
+                        break
             bulk_reuse_map: dict[tuple[str, str, str, str], tuple[int, bytes]] = {}
             if bulk_clean_rebuild:
                 if reuse_vectors:
@@ -458,8 +469,20 @@ class KdbRepository:
 
             _refresh_avgdl_watermarks(tx)
             total_syms = _refresh_corpus_count_watermarks(tx, active_model)
-            if deltas or deleted_files:
+            has_non_plan_change = bool(
+                full_rebuild
+                or deleted_files
+                or delta_touched_prev_managed
+                or any(
+                    d.managed_doc is not None
+                    or not d.spaces
+                    or any(not is_plans_space_id(sp) for sp in d.spaces)
+                    for d in deltas
+                )
+            )
+            if has_non_plan_change:
                 tx.set_watermark(WM_LAST_DOCS_CHECK_GEN, "0")
+                tx.set_watermark(WM_LAST_DOCS_CHECK_SIG, "")
             for k, v in watermarks.items():
                 tx.set_watermark(k, v)
             tx.mark_generation_bumped()
@@ -500,6 +523,7 @@ class KdbRepository:
             tx.set_watermark(WM_STAGE2_HEARTBEAT_MS, "0")
             tx.set_watermark(WM_STAGE2_PHASE, "idle")
             tx.set_watermark(WM_LAST_DOCS_CHECK_GEN, "0")
+            tx.set_watermark(WM_LAST_DOCS_CHECK_SIG, "")
             tx.set_watermark(WM_TOTAL_SYMBOLS, "0")
             tx.set_watermark(WM_TOTAL_TERMS, "0")
             tx.set_watermark(WM_MANAGED_DOCS, "0")
@@ -514,8 +538,19 @@ class KdbRepository:
     def clean_space(self, space_id: str, space_wm_key: str) -> int:
         """Remove a single space association and purge only zero-ref orphan files."""
         with self._db.write_transaction() as tx:
+            had_managed_in_space = (
+                tx.query_one(
+                    "SELECT 1 FROM file_spaces fs JOIN managed_docs m ON m.file_path = fs.file_path "
+                    "WHERE fs.space_id = ? LIMIT 1",
+                    (space_id,),
+                )
+                is not None
+            )
             purged_files = self._remove_space_files_tx(tx, space_id)
             tx.delete_watermark(space_wm_key)
+            if not is_plans_space_id(space_id) or had_managed_in_space:
+                tx.set_watermark(WM_LAST_DOCS_CHECK_GEN, "0")
+                tx.set_watermark(WM_LAST_DOCS_CHECK_SIG, "")
             _refresh_avgdl_watermarks(tx)
             active_model = tx.get_watermark(WM_EMBEDDING_MODEL) or tx.get_watermark(WM_EMBEDDED_MODEL) or ""
             _refresh_corpus_count_watermarks(tx, active_model)
@@ -665,10 +700,14 @@ class KdbRepository:
             if heartbeat_ms is not None:
                 tx.set_watermark(WM_STAGE2_HEARTBEAT_MS, str(heartbeat_ms))
 
-    def stamp_docs_check_gen(self, ast_generation: int) -> None:
-        """Stamp last_docs_check_gen watermark after full-workspace 0-ERROR docs check."""
+    def stamp_docs_check_gen(self, ast_generation: int, *, spaces_sig: Optional[str] = None) -> None:
+        """Stamp last_docs_check_gen (and optional non-plan space signature) after full docs check."""
         with self._db.write_transaction() as tx:
             tx.set_watermark(WM_LAST_DOCS_CHECK_GEN, str(ast_generation))
+            if ast_generation <= 0:
+                tx.set_watermark(WM_LAST_DOCS_CHECK_SIG, "")
+            elif spaces_sig is not None:
+                tx.set_watermark(WM_LAST_DOCS_CHECK_SIG, spaces_sig)
 
 
     def _append_symbol_filters(
@@ -1000,6 +1039,23 @@ class KdbRepository:
         """Return the set of all file paths currently indexed in file_spaces."""
         with self._db.read_snapshot() as snap:
             rows = snap.query_all("SELECT DISTINCT file_path FROM file_spaces")
+            return frozenset(str(r[0]) for r in rows)
+
+    def list_indexed_files_by_space(self) -> dict[str, frozenset[str]]:
+        """Return mapping from space_id to frozenset of indexed file_paths in file_spaces."""
+        grouped: dict[str, list[str]] = {}
+        with self._db.read_snapshot() as snap:
+            for r in snap.query_all("SELECT space_id, file_path FROM file_spaces"):
+                grouped.setdefault(str(r[0]), []).append(str(r[1]))
+        return {sp_id: frozenset(fps) for sp_id, fps in grouped.items()}
+
+    def list_managed_doc_spaces(self) -> frozenset[str]:
+        """Return space_ids that currently contain at least one managed_docs entry."""
+        with self._db.read_snapshot() as snap:
+            rows = snap.query_all(
+                "SELECT DISTINCT fs.space_id FROM file_spaces fs "
+                "JOIN managed_docs m ON m.file_path = fs.file_path"
+            )
             return frozenset(str(r[0]) for r in rows)
 
     def find_type_files_by_names(self, names: Sequence[str]) -> dict[str, tuple[str, ...]]:

@@ -67,13 +67,15 @@ from .knowledge_db.store.schema import (
     STAGE2_HEARTBEAT_TTL_MS,
     WM_ACKED_AST_GEN,
     WM_LAST_DOCS_CHECK_GEN,
+    WM_LAST_DOCS_CHECK_SIG,
     WM_STAGE2_HEARTBEAT_MS,
     WM_STAGE2_PHASE,
     WM_STAGE2_STARTED_AT_MS,
+    is_plans_space_id,
     space_gen_watermark_key,
 )
-from .knowledge_db.sync.coordinator import sync_workspace
-from .knowledge_db.sync.spaces import normalize_space_key, resolve_effective_spaces
+from .knowledge_db.sync.coordinator import compute_config_hash, sync_workspace
+from .knowledge_db.sync.spaces import ResolvedSpaceWeight, normalize_space_key, resolve_effective_spaces
 from .sdk import (
     DocsCheckInput,
     DocsCheckOutput,
@@ -629,7 +631,20 @@ class KnowledgeDbModule(Module):
             run_vectors=False,
             scan_spaces=True,
         )
-        return run_docs_check(ctx, repo, path_prefix=req.path_prefix, strict=req.strict, stamp_watermark=True)
+        is_full_check = not (req.path_prefix and req.path_prefix.strip())
+        report = run_docs_check(
+            ctx, repo, path_prefix=req.path_prefix, strict=req.strict, stamp_watermark=False
+        )
+        if is_full_check:
+            if report.error_count == 0:
+                eff_spaces = resolve_effective_spaces(ctx, weights)
+                repo.stamp_docs_check_gen(
+                    report.ast_generation,
+                    spaces_sig=_build_stored_non_plan_docs_sig(ctx, repo, cfg, eff_spaces, doc_types),
+                )
+            else:
+                repo.stamp_docs_check_gen(0)
+        return report
 
     @task(
         name="bg_sync",
@@ -729,6 +744,20 @@ class KnowledgeDbModule(Module):
         cfg = ctx.load_config(KnowledgeDBConfig)
         weights = _extract_contributed_weights(ctx)
         doc_types = _extract_contributed_doc_types(ctx)
+        effective_spaces = resolve_effective_spaces(ctx, weights)
+        if self_step is not None and self_step.state == "passed":
+            wms = repo.read_watermarks()
+            prev_gen = int(wms.get(WM_LAST_DOCS_CHECK_GEN, "0") or 0)
+            prev_sig = wms.get(WM_LAST_DOCS_CHECK_SIG, "")
+            if prev_gen > 0 and prev_sig:
+                live_sig = _scan_non_plan_space_sig(ctx, repo, cfg, effective_spaces, doc_types)
+                if live_sig == prev_sig:
+                    fast_summary = (
+                        self_step.summary
+                        or f"已通過託管文檔連結與錨點有效性檢核 (gen={prev_gen})"
+                    )
+                    return AwPlanGateResult(status="PASS", summary=fast_summary)
+
         emb = self._get_embedding_service(ctx, cfg)
         sync_workspace(
             ctx,
@@ -743,8 +772,9 @@ class KnowledgeDbModule(Module):
         )
         affected_hint = _format_affected_docs_hint(_find_plan_affected_managed_docs(ctx, req, repo))
 
-        report = run_docs_check(ctx, repo, path_prefix=None, strict=False, stamp_watermark=True)
+        report = run_docs_check(ctx, repo, path_prefix=None, strict=False, stamp_watermark=False)
         if report.error_count > 0:
+            repo.stamp_docs_check_gen(0)
             gate_issues = tuple(
                 AwPlanGateIssue(
                     file=iss.file_path,
@@ -762,6 +792,10 @@ class KnowledgeDbModule(Module):
                 issues=gate_issues,
             )
 
+        repo.stamp_docs_check_gen(
+            report.ast_generation,
+            spaces_sig=_build_stored_non_plan_docs_sig(ctx, repo, cfg, effective_spaces, doc_types),
+        )
         base_summary = (
             self_step.summary
             if self_step is not None and self_step.state == "passed" and self_step.summary
@@ -892,3 +926,65 @@ def _format_affected_docs_hint(affected: Sequence[str], *, cap: int = 6) -> str:
     shown = ", ".join(affected[:cap])
     ellipsis = ", ..." if len(affected) > cap else ""
     return f"; 受波及託管文檔候選({len(affected)}): {shown}{ellipsis}"
+
+
+def _build_stored_non_plan_docs_sig(
+    ctx: TaskContext,
+    repo: KdbRepository,
+    cfg: KnowledgeDBConfig,
+    effective_spaces: Sequence[ResolvedSpaceWeight],
+    doc_types: Sequence[str],
+) -> str:
+    """Build deterministic config + non-pure-plans (space_gen, merkle_root) signature."""
+    managed_doc_spaces = repo.list_managed_doc_spaces()
+    cfg_hash = compute_config_hash(cfg, effective_spaces, doc_types)
+    wms = repo.read_watermarks()
+    parts: list[str] = []
+    for sp in effective_spaces:
+        if is_plans_space_id(sp.space_id) and sp.space_id not in managed_doc_spaces:
+            continue
+        s_gen = int(wms.get(space_gen_watermark_key(sp.space_id), "0") or 0)
+        merkle = ""
+        try:
+            merkle = str(ctx.spaces.status(sp.space_id).merkle_root or "")
+        except YscbError as exc:
+            if exc.detail.code not in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
+                raise
+        parts.append(f"{sp.space_id}={s_gen}:{merkle}")
+    return f"{cfg_hash}|{';'.join(sorted(parts))}"
+
+
+def _scan_non_plan_space_sig(
+    ctx: TaskContext,
+    repo: KdbRepository,
+    cfg: KnowledgeDBConfig,
+    effective_spaces: Sequence[ResolvedSpaceWeight],
+    doc_types: Sequence[str],
+) -> str:
+    """Scan non-pure-plans effective spaces and return deterministic config + live (gen, merkle) signature."""
+    managed_doc_spaces = repo.list_managed_doc_spaces()
+    cfg_hash = compute_config_hash(cfg, effective_spaces, doc_types)
+    parts: list[str] = []
+    for sp in effective_spaces:
+        if is_plans_space_id(sp.space_id) and sp.space_id not in managed_doc_spaces:
+            continue
+        s_gen = 0
+        merkle = ""
+        try:
+            scan_batches = ctx.spaces.scan(sp.space_id)
+            matched = next((b for b in scan_batches if str(b.space_id) == sp.space_id), None)
+            if matched is not None:
+                s_gen = int(matched.to_gen.value)
+                merkle = str(matched.merkle_root or "")
+            elif scan_batches:
+                s_gen = int(scan_batches[0].to_gen.value)
+                merkle = str(scan_batches[0].merkle_root or "")
+            else:
+                st = ctx.spaces.status(sp.space_id)
+                s_gen = int(st.generation.value)
+                merkle = str(st.merkle_root or "")
+        except YscbError as exc:
+            if exc.detail.code not in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
+                raise
+        parts.append(f"{sp.space_id}={s_gen}:{merkle}")
+    return f"{cfg_hash}|{';'.join(sorted(parts))}"

@@ -778,19 +778,46 @@ def sync_workspace(
     else:
         dirty_files.update(_strip_dot_slash(fp) for fp in event_updated_files if fp)
         deleted_files.update(_strip_dot_slash(fp) for fp in event_deleted_files if fp)
+        indexed_by_space: Optional[dict[str, frozenset[str]]] = None
         for sp_id in sp_ids:
             sp_wm_val = wms.get(space_gen_watermark_key(sp_id))
-            if (sp_wm_val is None or int(sp_wm_val or 0) == 0) and space_gens.get(sp_id, 0) > 0:
+            has_prior_space_wm = sp_wm_val is not None and int(sp_wm_val or 0) > 0
+            if not has_prior_space_wm and space_gens.get(sp_id, 0) > 0:
                 for fp, sps in file_to_spaces.items():
                     if sp_id in sps:
                         dirty_files.add(fp)
             batch = ctx.spaces.diff(sp_id, consumer="knowledge-db")
             diff_batches.append(batch)
-            space_gens[sp_id] = max(space_gens.get(sp_id, 0), int(batch.to_gen.value))
-            for p in batch.added:
-                rel = _strip_dot_slash(str(p))
-                if rel:
-                    dirty_files.add(rel)
+            to_gen_val = int(batch.to_gen.value)
+            if to_gen_val == 0 and has_prior_space_wm:
+                space_gens[sp_id] = max(space_gens.get(sp_id, 0), int(sp_wm_val or 0))
+            else:
+                space_gens[sp_id] = max(space_gens.get(sp_id, 0), to_gen_val)
+            is_cold_cursor_baseline = (
+                int(batch.from_gen.value) == 0
+                and to_gen_val > 0
+                and has_prior_space_wm
+                and acked_ast_gen > 0
+            )
+            if is_cold_cursor_baseline:
+                if indexed_by_space is None:
+                    indexed_by_space = repo.list_indexed_files_by_space()
+                already_in_space = indexed_by_space.get(sp_id, frozenset())
+                batch_added_rels: set[str] = set()
+                for p in batch.added:
+                    rel = _strip_dot_slash(str(p))
+                    if rel:
+                        batch_added_rels.add(rel)
+                        if rel not in already_in_space:
+                            dirty_files.add(rel)
+                for prev_rel in already_in_space:
+                    if prev_rel not in batch_added_rels:
+                        deleted_files.add(prev_rel)
+            else:
+                for p in batch.added:
+                    rel = _strip_dot_slash(str(p))
+                    if rel:
+                        dirty_files.add(rel)
             for p in batch.modified:
                 rel = _strip_dot_slash(str(p))
                 if rel:
@@ -835,7 +862,13 @@ def sync_workspace(
         wm_updates[WM_CONFIG_HASH] = new_cfg_hash
 
     reused_vecs = 0
-    stage1_committed = bool(full_rebuild or deltas or all_deleted or current_ast_gen != acked_ast_gen)
+    space_wms_changed = any(
+        wms.get(space_gen_watermark_key(sp_id)) != str(s_gen)
+        for sp_id, s_gen in space_gens.items()
+    )
+    stage1_committed = bool(
+        full_rebuild or deltas or all_deleted or current_ast_gen != acked_ast_gen or space_wms_changed
+    )
     if stage1_committed:
         reused_vecs, total_syms = repo.apply_stage1_delta(
             deltas=deltas,
@@ -850,6 +883,9 @@ def sync_workspace(
             ctx.spaces.ack_cursor(batch, consumer="knowledge-db")
         wms = repo.read_watermarks()
     else:
+        for batch in diff_batches:
+            if int(batch.from_gen.value) < int(batch.to_gen.value):
+                ctx.spaces.ack_cursor(batch, consumer="knowledge-db")
         total_syms = repo.read_summary(embedding_svc.model_name).total_symbols
 
     computed_vecs, vec_degraded = _maybe_run_stage2(

@@ -254,6 +254,7 @@ class PlanCheckOutput(HumanRenderable, ExitCodeProvider):
     frontier_skills: tuple[str, ...] = ()
     status_label: Optional[str] = None
     plan_state: PlanState = "ACTIVE"
+    passed_notes: tuple[str, ...] = ()
 
     def exit_code(self) -> int:
         if self.verdict == "FAIL":
@@ -273,6 +274,8 @@ class PlanCheckOutput(HumanRenderable, ExitCodeProvider):
         lines = [f"[{badge}] {self.plan_rel}: {self.message}"]
         if self.passed_steps:
             lines.append("  Passed: " + ", ".join(self.passed_steps))
+        for note in self.passed_notes:
+            lines.append(f"  Note: {note}")
         if self.frontier_step:
             tag = " (Paused - run 'yscb aw plan resume')" if self.paused else ""
             lines.append(f"  Frontier: {self.frontier_step}{tag}")
@@ -979,6 +982,7 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
             )
 
     passed_now: list[str] = []
+    passed_notes: list[str] = []
     while True:
         f_idx = _active_frontier_index(cur_steps)
         if f_idx is None:
@@ -999,6 +1003,7 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
                     issues=(),
                     message="Plan closed and ready to archive.",
                     plan_state="CLOSED",
+                    passed_notes=tuple(passed_notes),
                 )
             return PlanCheckOutput(
                 plan_rel=rel,
@@ -1010,6 +1015,7 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
                 issues=(),
                 message="All queued steps passed (IDLE). Run 'yscb aw plan add <step>' for next iteration or 'yscb aw plan add aw.close' to close.",
                 plan_state="IDLE",
+                passed_notes=tuple(passed_notes),
             )
 
         st = cur_steps[f_idx]
@@ -1025,6 +1031,7 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
                 issues=(PlanGateIssue(PLAN_LEDGER_FILENAME, "UNKNOWN_STEP", f"Unknown step '{st.step_id}'.", "Install owning module or fix step ID."),),
                 message=f"Step '{st.step_id}' is not registered.",
                 plan_state="ACTIVE",
+                passed_notes=tuple(passed_notes),
             )
 
         verdict, new_sum, new_files, issues, step_label = _evaluate_step_gates(ctx, plan_u, st, spec, tuple(cur_steps))
@@ -1049,6 +1056,7 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
                     issues=issues,
                     message=f"Step '{st.instance_id}' passed gate and is paused awaiting 'yscb aw plan resume'.",
                     plan_state="PAUSED",
+                    passed_notes=tuple(passed_notes),
                 )
 
             cur_steps[f_idx] = LedgerStepSnapshot(
@@ -1066,6 +1074,10 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
             )
             _write_plan_ledger(ctx, plan_u, cur_ledger)
             passed_now.append(st.instance_id)
+            clean_sum = (eff_sum or "").strip()
+            clean_title = (spec.title or "").strip()
+            if clean_sum and clean_sum != clean_title:
+                passed_notes.append(f"[{st.instance_id}] {clean_sum}")
             ctx.emit(
                 AW_STEP_PASSED_EVENT,
                 AwStepPassedPayload(
@@ -1101,6 +1113,7 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
             frontier_skills=skill_hints,
             status_label=step_label,
             plan_state="ACTIVE",
+            passed_notes=tuple(passed_notes),
         )
 
 

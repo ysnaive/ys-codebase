@@ -422,3 +422,226 @@ class TestStoreVectorsAndTolerance(WorkspaceTestFixture):
                     (10, 10, "Stage 2 embedded 10/10 vectors"),
                 ],
             )
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_cold_cursor_baseline_dedup_deleted_detection_and_plans_wm_preservation(self) -> None:
+        schema_mod = _import_kdb("knowledge_db.store.schema")
+        models_mod = _import_kdb("knowledge_db.store.models")
+        repo_mod = _import_kdb("knowledge_db.store.repository")
+        cfg_mod = _import_kdb("knowledge_db.config")
+        emb_mod = _import_kdb("knowledge_db.embedding.service")
+        sync_mod = _import_kdb("knowledge_db.sync.coordinator")
+        test_case = self
+
+        class _ColdProbeMod(Module):
+            id: ClassVar[str] = "kdbcoldprobe"
+
+            def __init__(self) -> None:
+                self._db = None
+
+            def on_init(self, env: ModuleEnv) -> None:
+                self._db = env.open_database(schema_mod.DB_NAME, migrations=schema_mod.KDB_SCHEMA_MIGRATIONS)
+
+            @task(name="run_cold_checks", security=SecurityTier.SAFE, dispatch_mode=DispatchMode.COLD_ONLY)
+            def run_cold_checks(self, _req: Empty, ctx: TaskContext) -> dict[str, object]:
+                from core.surface.sdk import SemanticUri, SpaceDiffBatch, SpaceId, SpacePath, SpaceSpec, SpaceStatusSnapshot, TaskOutcome
+                from core.surface.sdk.advanced import SnapshotGen
+                from yscb.ast.sdk import (
+                    AST_PARSE_FILES_REF,
+                    AST_QUERY_NODES_REF,
+                    AST_STATUS_REF,
+                    FileSymbolGraph,
+                    ParseFilesOutput,
+                    QueryNodesOutput,
+                    SpaceIndexStats,
+                    StatusOutput,
+                )
+
+                assert self._db is not None
+                repo = repo_mod.KdbRepository(self._db)
+                cfg = cfg_mod.KnowledgeDBConfig(enable_vector_search=False)
+                emb = emb_mod.EmbeddingService(ctx.vfs, model_name="m-cold", custom_embedder=_DeterministicEmbedder())
+
+                def _delta(fp: str, spaces: tuple[str, ...]) -> object:
+                    return models_mod.FileStage1Delta(
+                        file_path=fp, spaces=spaces, symbols=(), postings=(), managed_doc=None, unmanaged_doc=None
+                    )
+
+                parse_batches: list[tuple[str, ...]] = []
+                acked_batches: list[tuple[str, int, int]] = []
+                live_files = ["src/existing.py", "src/brand_new.py"]
+                sp_gen_cur = 1
+
+                class _Entry:
+                    def __init__(self, rel: str) -> None:
+                        self.rel_path = rel
+
+                class _FakeSpaces:
+                    def list_spaces(self) -> tuple[SpaceSpec, ...]:
+                        return (SpaceSpec(space_id=SpaceId.parse("project/src"), description="src"),)
+
+                    def status(self, space_id: str) -> SpaceStatusSnapshot:
+                        return SpaceStatusSnapshot(
+                            space_id=SpaceId.parse(space_id),
+                            generation=SnapshotGen(sp_gen_cur),
+                            config_hash="cfg",
+                            merkle_root="mr",
+                            file_count=len(live_files),
+                        )
+
+                    def list_files(self, _space_id: str) -> tuple[_Entry, ...]:
+                        return tuple(_Entry(f) for f in live_files)
+
+                    def resolve_uri(self, _space_id: str, rel: str) -> SemanticUri:
+                        return SemanticUri.parse(f"project://{rel}")
+
+                    def diff(self, space_id: str, consumer: str = "") -> SpaceDiffBatch:
+                        _ = consumer
+                        return SpaceDiffBatch(
+                            space_id=SpaceId.parse(space_id),
+                            from_gen=SnapshotGen(0),
+                            to_gen=SnapshotGen(sp_gen_cur),
+                            config_hash="cfg",
+                            merkle_root="mr",
+                            added=tuple(SpacePath(f) for f in live_files),
+                            modified=(),
+                            deleted=(),
+                        )
+
+                    def ack_cursor(self, batch: SpaceDiffBatch, consumer: str = "") -> bool:
+                        acked_batches.append((consumer, batch.from_gen.value, batch.to_gen.value))
+                        return True
+
+                class _FakeVfs:
+                    def exists(self, uri: str) -> bool:
+                        return str(uri).replace("project://", "") in live_files
+
+                    def read_bytes(self, uri: str) -> bytes:
+                        return f"# {uri}\n".encode("utf-8")
+
+                class _FakeCtx:
+                    spaces = _FakeSpaces()
+                    vfs = _FakeVfs()
+
+                    def report_progress(self, _ev: ProgressEvent) -> None:
+                        return
+
+                    def call(self, ref: object, payload: object) -> TaskOutcome[object]:
+                        if ref.task_id == AST_STATUS_REF.task_id:
+                            return TaskOutcome(
+                                ok=True,
+                                value=StatusOutput(
+                                    ast_generation=5,
+                                    config_hash="h",
+                                    db_exists=True,
+                                    is_stale=False,
+                                    total_files=len(live_files),
+                                    total_symbols=0,
+                                    total_edges=0,
+                                    spaces=(
+                                        SpaceIndexStats(
+                                            space_id="project/src",
+                                            space_generation=sp_gen_cur,
+                                            indexed_space_generation=1,
+                                            pending_dirty_files=0,
+                                            file_count=len(live_files),
+                                            symbol_count=0,
+                                        ),
+                                    ),
+                                    available_grammars=(),
+                                ),
+                            )
+                        if ref.task_id == AST_QUERY_NODES_REF.task_id:
+                            return TaskOutcome(ok=True, value=QueryNodesOutput(ast_generation=5, is_stale=False, pending_dirty_files=0, total_matched=0, nodes=()))
+                        if ref.task_id == AST_PARSE_FILES_REF.task_id:
+                            targets = tuple(it.target for it in payload.items)
+                            parse_batches.append(targets)
+                            graphs = tuple(
+                                FileSymbolGraph(
+                                    file_path=t,
+                                    language="python",
+                                    content_hash="h",
+                                    decl_sig_hash="h",
+                                    semantic_hash="h",
+                                    root_nodes=(),
+                                    outgoing_edges=(),
+                                )
+                                for t in targets
+                            )
+                            return TaskOutcome(ok=True, value=ParseFilesOutput(graphs=graphs))
+                        raise AssertionError(f"Unexpected call: {ref.task_id}")
+
+                fake_ctx: object = _FakeCtx()
+                eff_sp = sync_mod.resolve_effective_spaces(fake_ctx, {"project/src": 1.0})
+                cfg_hash = sync_mod.compute_config_hash(cfg, eff_sp, ("readme",))
+
+                # Seed kdb with existing + removed files and prior watermarks (simulating state.db cold cursor reset)
+                repo.apply_stage1_delta(
+                    deltas=(_delta("src/existing.py", ("project/src",)), _delta("src/removed.py", ("project/src",))),
+                    deleted_files=(),
+                    active_model="m-cold",
+                    watermarks={
+                        schema_mod.WM_ACKED_AST_GEN: "5",
+                        schema_mod.WM_CONFIG_HASH: cfg_hash,
+                        schema_mod.WM_EMBEDDING_MODEL: "m-cold",
+                        schema_mod.space_gen_watermark_key("project/src"): "5",
+                    },
+                )
+                # 1) Cold cursor (from_gen=0): must parse ONLY brand_new.py, purge removed.py, skip existing.py, and ack!
+                res1 = sync_mod.sync_workspace(fake_ctx, repo, cfg, emb, raw_space_weights={"project/src": 1.0}, doc_types=("readme",), run_vectors=False)
+                test_case.assertEqual(parse_batches, [("src/brand_new.py",)])
+                test_case.assertEqual(res1.updated_files, 1)
+                test_case.assertEqual(res1.deleted_files, 1)
+                test_case.assertEqual(repo.list_indexed_files(), frozenset({"src/existing.py", "src/brand_new.py"}))
+                test_case.assertEqual(acked_batches, [("knowledge-db", 0, 1)])
+
+                # 2) Zero-change cold cursor (else branch: stage1_committed == False, space_gen already 1): 0 parses + still acks!
+                parse_batches.clear()
+                acked_batches.clear()
+                sp_gen_cur = 1
+                res2 = sync_mod.sync_workspace(
+                    fake_ctx, repo, cfg, emb,
+                    raw_space_weights={"project/src": 1.0}, doc_types=("readme",),
+                    run_vectors=False, event_updated_files=("other/unrelated.py",),
+                )
+                test_case.assertEqual(parse_batches, [])
+                test_case.assertEqual(res2.updated_files, 0)
+                test_case.assertEqual(acked_batches, [("knowledge-db", 0, 1)])
+
+                # 2b) Unscanned space (to_gen=0) must NOT purge indexed files or reset space_gen to 0!
+                parse_batches.clear()
+                sp_gen_cur = 0
+                saved_files = list(live_files)
+                live_files.clear()
+                res_unscanned = sync_mod.sync_workspace(
+                    fake_ctx, repo, cfg, emb,
+                    raw_space_weights={"project/src": 1.0}, doc_types=("readme",), run_vectors=False,
+                )
+                live_files.extend(saved_files)
+                sp_gen_cur = 1
+                test_case.assertEqual(res_unscanned.deleted_files, 0)
+                test_case.assertEqual(repo.list_indexed_files(), frozenset({"src/existing.py", "src/brand_new.py"}))
+                test_case.assertEqual(repo.read_watermarks().get(schema_mod.space_gen_watermark_key("project/src")), "1")
+
+                # 3) Unmanaged /plans delta preserves docs-check watermarks; non-plans delta resets them
+                repo.stamp_docs_check_gen(5, spaces_sig="cfg|project/src=1")
+                repo.apply_stage1_delta(
+                    deltas=(_delta("plans/demo/P07_walkthrough.md", ("/plans",)),),
+                    deleted_files=(), active_model="m-cold", watermarks={},
+                )
+                wms_after_plan = repo.read_watermarks()
+                test_case.assertEqual(wms_after_plan.get(schema_mod.WM_LAST_DOCS_CHECK_GEN), "5")
+                test_case.assertEqual(wms_after_plan.get(schema_mod.WM_LAST_DOCS_CHECK_SIG), "cfg|project/src=1")
+
+                repo.apply_stage1_delta(
+                    deltas=(_delta("src/existing.py", ("project/src",)),),
+                    deleted_files=(), active_model="m-cold", watermarks={},
+                )
+                wms_after_src = repo.read_watermarks()
+                test_case.assertEqual(wms_after_src.get(schema_mod.WM_LAST_DOCS_CHECK_GEN), "0")
+                test_case.assertEqual(wms_after_src.get(schema_mod.WM_LAST_DOCS_CHECK_SIG), "")
+                return {"ok": True}
+
+        with self.client(_ColdProbeMod()) as cli:
+            res = assert_outcome_ok(self, cli.call(TaskRef(TaskId("kdbcoldprobe.run_cold_checks"), Empty, dict), Empty()))
+            self.assertTrue(res["ok"])
