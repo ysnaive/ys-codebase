@@ -25,7 +25,7 @@
 | **長期跨領域構想 / 儲備晉升** | **技術路線圖 (`roadmap`)** | @{skill}("roadmap") | 存於 `@{path}("workflow.roadmap://")` 之 `{topic}.md`，成熟後物理搬移晉升立項 |
 | **需求對齊或異常深度歸因** | **雙模決策討論 (`aw.discuss`)** | @{skill}("discuss") / @{skill}("plan") | 產出 `discuss_*.md` 鎖定 `DR-01..NN` 與顯式排除邊界後再推進 |
 | **邊界明確之單步局部修訂或小實驗** | **受控快速修訂 (`aw.revision`)** | @{skill}("plan") / `@{task}("agents-workflow.plan_new") <slug> -s aw.revision` | 於 `revision_log.md` 紀錄動機、異動與驗證，單步過站 |
-| **高複雜度選型與多方案權衡** | **五步深度調研 (`aw.research`)** | @{skill}("plan") / `@{task}("agents-workflow.plan_new") <slug> -s aw.research@<topic>` | 零生產異動產出 `R{NN}_{topic}.md`，經取證與反方拷問後於三出口拍板 |
+| **跨領域深度調研、方案剖析或多面向審計** | **五步認知調研 (`aw.research`)** | @{skill}("workflow-research") / `@{task}("agents-workflow.plan_new") <slug> -s aw.research@<topic>` | 零生產異動產出 3 節自由正文 `R{NN}_{topic}.md`，經廣域探索、深度求索與反向反詰後收斂詢問後續動作 |
 | **大型多階段任務拆解** | **兩層子計畫 (`aw.sub-plan`)** | @{skill}("plan")（`aw.sub-plan@<slug>#<NN>`） | 父計畫 `plan.md` 排入子計畫步階，子計畫 `sub_<NN>_<slug>/plan.md` 各自獨立推進至 `CLOSED` |
 | **領域完整交付與結案歸檔** | **領域 Workflow + `aw.close`** | @{skill}("plan") → 確認後 @{skill}("auto") → `aw.close` | 依專案已安裝領域模組串接標準步階，全步階完工進入 `IDLE` 後掛入 `aw.close` 宣告 `CLOSED` |
 
@@ -38,4 +38,4 @@
 1. **立項到連續巡航（@{skill}("plan") → @{skill}("auto")）**：先完成 `aw.discuss` 需求對齊與拍板，再顯式啟動 @{skill}("auto") 沿時間軸及 `aw.sub-plan` 連續推進並以 `@{task}("agents-workflow.plan_check")` 逐站把關，遇阻塞或 `[WAITING_APPROVAL]` 人工門禁即自動硬停。
 2. **跨視窗省 Token 接力（@{skill}("pause") → 新視窗 @{skill}("continue")）**：對話變長時輸入 @{skill}("pause") 凍結現場至 `handoff.md`（狀態 `PAUSED`）；開啟新視窗輸入 @{skill}("continue") 自動恢復斷點並閱後即焚清除快照。
 3. **遇阻熔斷與盲眼審查（@{skill}("discuss") & @{skill}("blind-subagent")）**：連試 2 次未過或觸及跨界修改立即觸發 @{skill}("discuss") 模式 B 歸因；需切斷主視窗偏見做冷眼審查或反方辯護時召喚 @{skill}("blind-subagent")。
-4. **多宿主同步與專案擴充（目標同步 / @{skill}("skill-creator") / @{skill}("skill-optimizer")）**：透過 `@{task}("agents-workflow.target_add")` / `@{task}("agents-workflow.target_remove")` / `@{task}("agents-workflow.target_set")` 與 `@{task}("agents-workflow.release_cmd")` 同步多 IDE/CLI；用 @{skill}("skill-creator") 新增專案技能與插槽片段，用 @{skill}("skill-optimizer") 瘦身與優化既有技能。
+4. **多宿主同步與專案擴充（目標同步 / @{skill}("skill-creator") / @{skill}("skill-audit")）**：透過 `@{task}("agents-workflow.target_add")` / `@{task}("agents-workflow.target_remove")` / `@{task}("agents-workflow.target_set")` 與 `@{task}("agents-workflow.release_cmd")` 同步多 IDE/CLI；用 @{skill}("skill-creator") 新增專案技能與插槽片段，用 @{skill}("skill-audit") 執行技能多維度體檢審計。

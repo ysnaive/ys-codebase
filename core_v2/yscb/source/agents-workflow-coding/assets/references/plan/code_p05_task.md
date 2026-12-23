@@ -19,7 +19,7 @@ code.p05 執行檢核表：
   2. 維護完整 Public API Docstrings 與 Why-Driven 動機註解；**嚴禁在生產源碼或 Docstring 留存 `FR-XX`、`EC-XX`、`DR-XX`、`REV-XX`、`D1`、`S1` 等計畫或審計編號**。
   3. 撰寫或修改測試前強制遵循 @{skill}("standards-testing")，落實子系統 1:1 歸戶、實質副作用斷言與 `tearDown`/`try...finally` 沙盒零殘留。
 @{if.begin}(config="agents-workflow-coding:subagents", value="auto")
-- **正交職責平行委派**：局部單軸 Bug 修復由主代理內聯實作；僅當屬全新功能／新建模組或橫跨多模組／多類別正交邊界時，依 `@{path}("standard://SubagentStandards.md")` 與 [exploration-and-delegation.md](./exploration-and-delegation.md) 拆派知情實作子代理協作，主代理負責最終整合與全量驗證。
+- **正交職責平行委派**：局部單軸 Bug 修復由主代理內聯實作；僅當屬全新功能／新建模組或橫跨多模組／多類別正交邊界時，依 `@{path}("standard://SubagentStandards.md")` 拆派知情實作子代理協作，主代理負責最終整合與全量驗證。
 @{if.end}()
 
 ## 2. 實作偏差三級處置與回寫守門 (`gate_p05` `BACKPROP`)

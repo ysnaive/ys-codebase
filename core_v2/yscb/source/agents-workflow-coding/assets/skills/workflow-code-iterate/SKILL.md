@@ -1,6 +1,6 @@
 ---
 name: workflow-code-iterate
-description: 啟動特別授權高頻迭代工作流（code.iterate：高頻短循環開發 + P06/P07 終檢結案），落檔於 plans/ 並維護 revision_log.md。觸發情境：開發者已顯式授權跳過前置規格並進行多輪高頻源碼迭代修訂時。
+description: 啟動特別授權高頻迭代工作流（高頻短循環開發與最終測試文檔驗收結案），落檔於 plans/ 並維護 revision_log.md。觸發情境：開發者已顯式授權跳過前置規格並進行多輪高頻源碼迭代修訂時。
 ---
 
 # 特別授權高頻迭代工作流薄卡 (`code.iterate`)

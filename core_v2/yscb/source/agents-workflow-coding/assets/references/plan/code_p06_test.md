@@ -25,9 +25,9 @@ code.p06 執行檢核表：
 
 向開發者請求人工／UX 驗收前，強制完成三類硬契約檢查（① 敷衍修補／`standards-testing` 六鐵律／`CodeQualityStandards.md` 紅線、② `P01`/`P03` 或 `REV-XX` 契約遺漏、③ Docstring 與架構契約缺口；禁報主觀命名微調，無硬傷回傳 `REVIEW_STATUS: PASSED`）：
 @{if.begin}(config="agents-workflow-coding:subagents", value="auto")
-- **結構影響分流**：全新功能／新建模組或跨模組／跨類別正交變更，優先依 `@{path}("standard://BlindSubagentStandards.md")` 與 [exploration-and-delegation.md](./exploration-and-delegation.md) 派發**唯讀盲審子代理**靜態審查（嚴禁實機跑測，僅以唯讀工具與 `git status --short` / `git diff HEAD` 核查）；明確局部單軸 Bug 修復由主代理內聯完成三類硬契約自檢。
+- **結構影響分流**：全新功能／新建模組或跨模組／跨類別正交變更，優先依 `@{path}("standard://BlindSubagentStandards.md")` 與 @{skill}("blind-subagent") 派發**唯讀盲審子代理**靜態審查（嚴禁實機跑測，僅以唯讀工具與 `git status --short` / `git diff HEAD` 核查）；明確局部單軸 Bug 修復由主代理內聯完成三類硬契約自檢。
 @{if.elif}(config="agents-workflow-coding:subagents", value="manual")
-- **內聯自檢與按需盲審**：預設由主代理內聯完成三類硬契約自檢；若開發者顯式指定或屬高風險跨模組變更，可呼叫 @{skill}("blind-subagent") 靜態審查（見 [exploration-and-delegation.md](./exploration-and-delegation.md)）。
+- **內聯自檢與按需盲審**：預設由主代理內聯完成三類硬契約自檢；若開發者顯式指定或屬高風險跨模組變更，可呼叫 @{skill}("blind-subagent") 靜態審查（見 `@{path}("standard://BlindSubagentStandards.md")`）。
 @{if.else}()
 - **內聯冷眼自檢**：由主代理於主視窗對照 `git status --short` 與 `git diff HEAD` 逐項完成上述三類硬契約靜態自檢。
 @{if.end}()

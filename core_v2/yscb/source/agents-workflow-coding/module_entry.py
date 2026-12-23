@@ -18,16 +18,14 @@ from agents_workflow_coding.gates import (
     run_gate_perf_preflight,
     run_gate_perf_review,
     run_gate_perf_run,
-    run_gate_r_impact,
-    run_gate_r_verify_api,
 )
 
 
 class AgentsWorkflowCodingModule(Module):
-    """Software engineering workflow capability pack (no top-level CLI; provides 13 pure-SDK gates)."""
+    """Software engineering workflow capability pack (no top-level CLI; provides 11 pure-SDK gates)."""
 
     id = "agents-workflow-coding"
-    description = "Software engineering workflow capability pack (code.full, code.research, code.iterate, code.perf-loop, and 13 pure-SDK gates)."
+    description = "Software engineering workflow capability pack (code.full, code.iterate, code.perf-loop, and 11 pure-SDK gates)."
     config_type = AwCodingConfig
 
     def on_init(self, env: ModuleEnv) -> None:
@@ -61,14 +59,6 @@ class AgentsWorkflowCodingModule(Module):
     @task(name="gate_p07", summary="Verify P07 walkthrough and 2-tier documentation alignment", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def gate_p07(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
         return run_gate_p07(ctx, req)
-
-    @task(name="gate_r_verify_api", summary="Verify code.research §2 internal/external API & baseline verification", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
-    def gate_r_verify_api(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
-        return run_gate_r_verify_api(ctx, req)
-
-    @task(name="gate_r_impact", summary="Verify code.research §4 architecture compatibility & caller impact assessment", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
-    def gate_r_impact(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
-        return run_gate_r_impact(ctx, req)
 
     @task(name="gate_iterate_dev", summary="Verify code.iterate-dev revision_log.md short-cycle iterations and §2 handoff gate", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def gate_iterate_dev(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:

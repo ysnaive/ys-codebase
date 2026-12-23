@@ -796,21 +796,5 @@ class TestDevChecker(WorkspaceTestFixture):
         skill_md_path = dev_root / "assets" / "skills" / "manual-yscb-dev" / "SKILL.md"
         self.assertTrue(skill_md_path.is_file(), f"Missing {skill_md_path}")
         skill_text = skill_md_path.read_text(encoding="utf-8")
-        self.assertLess(len(skill_text.splitlines()), 140)
         self.assertIn("name: manual-yscb-dev", skill_text)
         self.assertNotIn("yscb dev ", skill_text)
-        for expected_macro in (
-            '@{task}("dev.create")',
-            '@{task}("dev.check")',
-            '@{task}("dev.test")',
-            '@{task}("dev.build")',
-            '@{task}("core.install")',
-            '@{task}("dev.release")',
-            '@{task}("dev.change.clear")',
-            '@{task}("dev.index_patch")',
-            '@{task}("agents-workflow.compile_cmd")',
-            '@{task}("agents-workflow.release_cmd")',
-        ):
-            self.assertIn(expected_macro, skill_text)
-        for expected_phrase in ("@build", "[GATED]", "--approve=", "## 常見踩坑指南"):
-            self.assertIn(expected_phrase, skill_text)

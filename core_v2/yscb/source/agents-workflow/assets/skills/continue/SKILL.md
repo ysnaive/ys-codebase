@@ -1,6 +1,6 @@
 ---
 name: continue
-description: 消費既有計畫之 handoff.md 交接快照或萃取確定性恢復膠囊以無縫恢復進度。僅於顯式輸入對應指令或明確要求接續既有計畫時觸發。
+description: 消費既有計畫之 handoff.md 交接快照或萃取確定性恢復膠囊以無縫恢復進度。僅於顯式輸入 @{skill}("continue") 或明確要求接續既有計畫時觸發。
 ---
 
 # 接續開發計畫與恢復現場 (Continue)

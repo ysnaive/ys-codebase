@@ -23,11 +23,8 @@ from yscb.agents_workflow.sdk import (
     StepSpec,
     TargetSpec,
     TokenSpec,
-    WireSpec,
     WorkflowSpec,
 )
-
-from .workflow_dag import flatten_workflow_node
 
 _CORE_CONFIG_INSPECT_TASK: Final[TaskId] = TaskId("core.config.inspect")
 
@@ -995,26 +992,18 @@ def eval_macro_workflows_catalog(ctx: TaskContext, req: MacroEvalRequest) -> Mac
     workflows: dict[str, WorkflowSpec] = (
         dict(agg.decode_point("workflows", dict[str, WorkflowSpec])) if agg.has_point("workflows") else {}
     )
-    wires: tuple[WireSpec, ...] = (
-        tuple(agg.decode_point("wires", tuple[WireSpec, ...])) if agg.has_point("wires") else ()
-    )
 
     wf_lines = [
         "### 標準工作流 (Workflows)",
         "",
-        "| Workflow | 參數 | 展開步階（含自動織入 Wire） | 適用情境 |",
-        "| :--- | :--- | :--- | :--- |",
+        "| Workflow | 參數 | 適用情境 |",
+        "| :--- | :--- | :--- |",
     ]
     for wid in sorted(workflows.keys()):
         w = workflows[wid]
-        try:
-            flat = flatten_workflow_node(wid, steps, workflows, wires)
-            chain_txt = " → ".join(f"`{s.step_id}`" for s in flat)
-        except YscbError:
-            chain_txt = " → ".join(f"`{c}`" for c in w.chain)
         param_txt = _format_catalog_param(w.param, w.param_hint)
         desc_txt = _escape_catalog_cell(w.summary or w.title)
-        wf_lines.append(f"| `{wid}` | {param_txt} | {chain_txt} | {desc_txt} |")
+        wf_lines.append(f"| `{wid}` | {param_txt} | {desc_txt} |")
 
     step_lines = [
         "### 獨立步階 (Standalone Steps)",

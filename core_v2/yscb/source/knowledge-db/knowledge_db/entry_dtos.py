@@ -71,6 +71,7 @@ except ImportError:
         param: Optional[str] = None
         instance_key: Optional[str] = None
         ledger_steps: tuple[_FallbackLedgerStepSnapshot, ...] = ()
+        prior_state: Literal["pending", "active", "passed"] = "active"
 
     @dataclass(frozen=True, slots=True)
     class _FallbackPlanGateResult:

@@ -1,4 +1,4 @@
-"""Thirteen pure-SDK read-only plan gate implementations for agents-workflow-coding 2.0."""
+"""Eleven pure-SDK read-only plan gate implementations for agents-workflow-coding 2.0."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from yscb.agents_workflow.sdk import (
 )
 
 _AUTO_CARRIER_RE: Final[re.Pattern[str]] = re.compile(r"^P(\d{2})-(\d{2})_auto\.md$")
-_R_FILE_RE: Final[re.Pattern[str]] = re.compile(r"^R\d{2,}_.+\.md$")
 _TEST_CASE_ID_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:FT|ET|RT)-\d{2,}\b")
 _UNESCAPED_PIPE_RE: Final[re.Pattern[str]] = re.compile(r"(?<!\\)\|")
 _TABLE_SEP_CELL_RE: Final[re.Pattern[str]] = re.compile(r"^:?-{2,}:?$")
@@ -567,106 +566,6 @@ def run_gate_p07(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
             files=("P07_walkthrough.md",),
         )
     return PlanGateResult(status="PASS", summary="完工總結與雙層文檔結案", files=("P07_walkthrough.md",), issues=md_out.warnings)
-
-
-def _find_research_file(ctx: TaskContext, req: PlanGateRequest) -> Optional[str]:
-    if req.param is not None:
-        for st in reversed(req.ledger_steps):
-            if st.step_id == "aw.research-frame" and st.param == req.param and st.files:
-                return st.files[0]
-        topic = req.param.strip()
-        if topic and ctx.vfs.exists(req.plan_dir):
-            clean_t = re.sub(r"[^a-zA-Z0-9_-]+", "_", topic).strip("_")
-            for ent in sorted(ctx.vfs.iter_entries(req.plan_dir, recursive=False), key=lambda u: u.name):
-                if ent.name.startswith("R") and ent.name.endswith(f"_{clean_t}.md"):
-                    return ent.name
-        return None
-
-    # Parameterless fallback (e.g. `code.research` invoked without `@topic`)
-    cur_idx = next((i for i, st in enumerate(req.ledger_steps) if st.instance_id == req.instance_id), len(req.ledger_steps))
-    for st in reversed(req.ledger_steps[:cur_idx]):
-        if st.step_id == "aw.research-frame" and st.files:
-            for fn in st.files:
-                if fn.startswith("R") and fn.endswith(".md"):
-                    return fn
-    for st in reversed(req.ledger_steps):
-        if st.step_id == "aw.research-frame" and st.files:
-            for fn in st.files:
-                if fn.startswith("R") and fn.endswith(".md"):
-                    return fn
-    if ctx.vfs.exists(req.plan_dir):
-        disk_r = [
-            ent.name
-            for ent in sorted(ctx.vfs.iter_entries(req.plan_dir, recursive=False), key=lambda u: u.name)
-            if _R_FILE_RE.match(ent.name) is not None
-        ]
-        if len(disk_r) == 1:
-            return disk_r[0]
-    return None
-
-
-def _verify_research_subsection(
-    ctx: TaskContext,
-    req: PlanGateRequest,
-    *,
-    section_key: str,
-    required_heading_hint: str,
-    pass_summary: str,
-) -> PlanGateResult:
-    fname = _find_research_file(ctx, req)
-    if fname is None:
-        return PlanGateResult(status="NOT_STARTED")
-    r_uri = req.plan_dir.join(fname)
-    if not ctx.vfs.exists(r_uri):
-        return PlanGateResult(status="NOT_STARTED")
-    md_out, call_errs = _call_verify_md(
-        ctx,
-        r_uri,
-        "RXX_research_report.tmpl.md",
-        is_sub_plan=_is_sub_plan_dir(req.plan_dir),
-        section_prefix=f"{section_key}.",
-    )
-    if call_errs or md_out is None:
-        return PlanGateResult(status="FAIL", files=(fname,), issues=call_errs)
-    if md_out.issues:
-        return PlanGateResult(status="FAIL", files=(fname,), issues=(*md_out.issues, *md_out.warnings))
-    body = md_out.section_bodies.get(section_key, "")
-    if required_heading_hint not in body:
-        return PlanGateResult(
-            status="FAIL",
-            files=(fname,),
-            issues=(
-                PlanGateIssue(
-                    file=fname,
-                    category="RESEARCH_SUBSECTION",
-                    message=f"Section §{section_key} of '{fname}' is missing required subsection '{required_heading_hint}'.",
-                    fix_hint=f"Add a '### {required_heading_hint}' subsection with concrete evidence inside §{section_key}.",
-                ),
-            ),
-        )
-    return PlanGateResult(status="PASS", summary=pass_summary, files=(fname,), issues=md_out.warnings)
-
-
-def run_gate_r_verify_api(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Verify code.research §2 includes verified internal/external API & source baseline evidence."""
-    return _verify_research_subsection(
-        ctx,
-        req,
-        section_key="2",
-        required_heading_hint="API",
-        pass_summary="完成內外部實際 API 與源碼基線核實",
-    )
-
-
-def run_gate_r_impact(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Verify code.research §4 includes architecture compatibility & caller impact assessment."""
-    return _verify_research_subsection(
-        ctx,
-        req,
-        section_key="4",
-        required_heading_hint="衝擊",
-        pass_summary="完成架構相容性與呼叫端衝擊預檢",
-    )
 
 
 def _extract_active_rev_ids(text: str) -> frozenset[str]:

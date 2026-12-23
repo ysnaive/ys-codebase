@@ -1,6 +1,6 @@
 # 探索範圍、Mode A/B 雙層查驗與多軌委派指引 (Exploration & Delegation)
 
-本指南定義 @{skill}("code-optimizer") 在探索診斷與實作收斂階段之包含式範圍矩陣、Mode A/B 雙層契約查驗與死代碼雙重查證守門。
+本指南定義 @{skill}("code-audit") 在多面向審計階段之包含式範圍矩陣、Mode A/B 雙層契約查驗、死代碼雙重查證守門與多軌子代理委派契約。
 
 ## 1. 包含式三層範圍矩陣 (`Project ⊃ Module ⊃ File`)
 

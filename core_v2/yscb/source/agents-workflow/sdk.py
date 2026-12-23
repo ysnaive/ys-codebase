@@ -321,6 +321,7 @@ class PlanGateRequest:
     outputs: tuple[StepOutputSpec, ...]
     ledger_steps: tuple[LedgerStepSnapshot, ...]
     instance_key: Optional[str] = None
+    prior_state: Literal["pending", "active", "passed"] = "active"
 
 
 @dataclass(frozen=True, slots=True)

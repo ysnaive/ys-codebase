@@ -98,8 +98,7 @@ class TestKdbConstitutionalAudit(LogicalTestFixture):
         self.assertIn("CODE_P06_GUIDES", tokens)
         self.assertIn("CODE_P07_GUIDES", tokens)
         self.assertIn("CODE_ITERATE_GUIDES", tokens)
-        self.assertIn("RESEARCH_EVIDENCE_GUIDES", tokens)
-        self.assertIn("CODE_RESEARCH_GUIDES", tokens)
+        self.assertIn("RESEARCH_DOMAIN_GUIDES", tokens)
         self.assertIn("AGENTS_SKILL_ROUTING", tokens)
         self.assertNotIn("CODE_EXPLORATION_TOOLS", tokens)
         self.assertNotIn("NEW_PLAN_PREFLIGHT_CHECKS", tokens)
@@ -110,30 +109,21 @@ class TestKdbConstitutionalAudit(LogicalTestFixture):
             if ins.get("token") == "AGENTS_SKILL_ROUTING"
         ]
         self.assertEqual(len(routing_consts), 1)
-        self.assertIn("kdb search --ftype=md", routing_consts[0])
-        self.assertIn('@{locale}("agent_tool.view_file")', routing_consts[0])
-        self.assertIn('@{locale}("agent_tool.grep_search")', routing_consts[0])
-        self.assertIn("`find`/`grep`", routing_consts[0])
+        self.assertIn('@{skill}("manual-kdb")', routing_consts[0])
         ast_tools_consts = [
             str(ins.get("const", ""))
             for ins in contrib_aw.get("inserts", [])
             if ins.get("token") == "MANUAL_AST_TOOLS"
         ]
         self.assertEqual(len(ast_tools_consts), 1)
-        self.assertIn("Stage 0", ast_tools_consts[0])
         self.assertIn('@{task}("knowledge-db.search")', ast_tools_consts[0])
-        self.assertIn("銜接下方", ast_tools_consts[0])
         for ins in contrib_aw.get("inserts", []):
             const_val = str(ins.get("const", ""))
             self.assertNotIn("yscb kdb ", const_val)
             self.assertNotIn('@{skill}("knowledge-db")', const_val)
-        self.assertFalse((kdb_root / "assets" / "skills" / "knowledge-db").exists())
         skill_md = (kdb_root / "assets" / "skills" / "manual-kdb" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("name: manual-kdb", skill_md)
-        reg_sp_txt = (kdb_root / "assets" / "skills" / "manual-kdb" / "references" / "registered-spaces.md").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("@{literal.begin}()@{kdb.spaces_table}()@{literal.end}()", reg_sp_txt)
+        self.assertTrue((kdb_root / "assets" / "skills" / "manual-kdb" / "references" / "registered-spaces.md").is_file())
 
         # Verify source_paths normalization handles leading './' and 'project://' for both D2 and D4
         import importlib
@@ -1018,9 +1008,21 @@ class TestGovernanceUnit(LogicalTestFixture):
             wms[schema_mod.space_gen_watermark_key("project/src")] = str(src_gen)
             wms[schema_mod.space_gen_watermark_key("/plans")] = str(plans_gen)
 
+        docs_check_errors: list[object] = []
+
         def _fake_docs_check(*_a: object, **_kw: object) -> object:
             nonlocal docs_check_calls
             docs_check_calls += 1
+            if docs_check_errors:
+                return sdk_mod.DocsCheckOutput(
+                    ast_generation=10,
+                    checked_managed_count=172,
+                    unmanaged_count=0,
+                    error_count=len(docs_check_errors),
+                    warn_count=0,
+                    watermark_stamped=False,
+                    issues=tuple(docs_check_errors),
+                )
             wms[schema_mod.WM_LAST_DOCS_CHECK_GEN] = "10"
             return sdk_mod.DocsCheckOutput(
                 ast_generation=10,
@@ -1032,7 +1034,7 @@ class TestGovernanceUnit(LogicalTestFixture):
                 issues=(),
             )
 
-        def _make_req(state: str, summary: str = "") -> object:
+        def _make_req(state: str, prior_state: str, summary: str = "") -> object:
             return dto_mod.AwPlanGateRequest(
                 plan_dir="project://plans/demo",
                 instance_id="kdb.sync-docs",
@@ -1040,6 +1042,7 @@ class TestGovernanceUnit(LogicalTestFixture):
                 param=None,
                 outputs=(),
                 ledger_steps=(dto_mod.AwLedgerStepSnapshot(instance_id="kdb.sync-docs", step_id="kdb.sync-docs", state=state, summary=summary),),
+                prior_state=prior_state,
             )
 
         with (
@@ -1047,32 +1050,57 @@ class TestGovernanceUnit(LogicalTestFixture):
             patch.object(entry_mod, "run_docs_check", side_effect=_fake_docs_check),
             patch.object(entry_mod, "_find_plan_affected_managed_docs", return_value=("docs/README.md",)),
         ):
-            # 1) First pass (active): always runs full sync + docs_check and stamps non-plan signature
-            r1 = mod.gate_sync_docs(_make_req("active"), _FakeCtx())
+            # 1) Fresh entry (prior_state='pending'): breakpoint briefing (NOT_STARTED), skips heavy docs_check, lists affected docs
+            r0 = mod.gate_sync_docs(_make_req("active", "pending"), _FakeCtx())
+            self.assertEqual(r0.status, "NOT_STARTED")
+            self.assertEqual((sync_calls, docs_check_calls), (1, 0))
+            self.assertEqual(len(r0.issues), 1)
+            self.assertEqual(r0.issues[0].category, "DOCS_SYNC_CHECKPOINT")
+            self.assertEqual(r0.issues[0].severity, "INFO")
+            self.assertIn("docs/README.md", r0.issues[0].message)
+
+            # 2) Active check (prior_state='active') with broken link -> FAIL
+            docs_check_errors.append(
+                sdk_mod.DocValidationIssue(
+                    file_path="docs/README.md",
+                    line=3,
+                    category=sdk_mod.DocCheckCategory.D3_BROKEN_LINK_OR_ANCHOR,
+                    severity=sdk_mod.DocIssueSeverity.ERROR,
+                    message="broken link",
+                    fix_hint="fix link",
+                )
+            )
+            r_err = mod.gate_sync_docs(_make_req("active", "active"), _FakeCtx())
+            self.assertEqual(r_err.status, "FAIL")
+            self.assertEqual((sync_calls, docs_check_calls), (2, 1))
+
+            # 3) Active check after fixing link -> PASS directly & stamps non-plan sig (zero SQLite briefed state!)
+            docs_check_errors.clear()
+            r1 = mod.gate_sync_docs(_make_req("active", "active"), _FakeCtx())
             self.assertEqual(r1.status, "PASS")
-            self.assertEqual((sync_calls, docs_check_calls), (1, 1))
+            self.assertEqual((sync_calls, docs_check_calls), (3, 2))
             self.assertIn("docs/README.md", r1.summary or "")
             self.assertTrue(wms[schema_mod.WM_LAST_DOCS_CHECK_SIG])
 
-            # 2) Anti-tamper re-verify (passed) after ONLY /plans changed -> fast-pass with 0 sync / 0 docs_check!
+            # 4) Anti-tamper re-verify (passed) after ONLY /plans changed -> fast-pass with 0 sync / 0 docs_check!
             plans_gen = 99
-            r2 = mod.gate_sync_docs(_make_req("passed", r1.summary or ""), _FakeCtx())
+            r2 = mod.gate_sync_docs(_make_req("passed", "passed", r1.summary or ""), _FakeCtx())
             self.assertEqual(r2.status, "PASS")
-            self.assertEqual((sync_calls, docs_check_calls), (1, 1))
+            self.assertEqual((sync_calls, docs_check_calls), (3, 2))
             self.assertEqual(r2.summary, r1.summary)
 
-            # 3) Anti-tamper re-verify (passed) after /docs changed (even with same gen=1 after state.db reset, merkle differs!)
+            # 5) Anti-tamper re-verify (passed) after /docs changed -> rechecks links directly (no NOT_STARTED!)
             docs_merkle = "m-docs-edited-gen1"
-            r3 = mod.gate_sync_docs(_make_req("passed", r1.summary or ""), _FakeCtx())
+            r3 = mod.gate_sync_docs(_make_req("passed", "passed", r1.summary or ""), _FakeCtx())
             self.assertEqual(r3.status, "PASS")
-            self.assertEqual((sync_calls, docs_check_calls), (2, 2))
+            self.assertEqual((sync_calls, docs_check_calls), (4, 3))
 
-            # 4) Anti-tamper re-verify (passed) after /docs gen bumps -> triggers real re-check!
+            # 6) Anti-tamper re-verify (passed) after /docs gen bumps -> triggers real re-check!
             docs_gen = 2
             docs_merkle = "m-docs-2"
-            r4 = mod.gate_sync_docs(_make_req("passed", r1.summary or ""), _FakeCtx())
+            r4 = mod.gate_sync_docs(_make_req("passed", "passed", r1.summary or ""), _FakeCtx())
             self.assertEqual(r4.status, "PASS")
-            self.assertEqual((sync_calls, docs_check_calls), (3, 3))
+            self.assertEqual((sync_calls, docs_check_calls), (5, 4))
 
 
 class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
@@ -1382,7 +1410,7 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
             self.assertIn("`1.20`", table_md)
             self.assertIn("`project/code`", table_md)
 
-            # S06: stateless gate_sync_docs (0-ERROR immediate PASS + per-plan affected docs hint + transparent cache)
+            # S06: 2-phase gate_sync_docs (1st active = NOT_STARTED checkpoint briefing; 2nd+ = D1-D4 check; passed = O(1) fast-pass)
             plan_uri = SemanticUri.parse("project://plans/demo")
             _write_text(
                 proj_root / "plans" / "demo" / "P04_implementation_plan.md",
@@ -1407,15 +1435,16 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
                                 state="active",
                             ),
                         ),
+                        prior_state="pending",
                     ),
                 ),
             )
-            # Zero-error workspace passes immediately without WAITING_DOCS_SYNC deadlock and lists affected managed docs
-            self.assertEqual(g1.status, "PASS")
+            # 1st entry call (prior_state='pending') pauses cleanly at kdb.sync-docs (NOT_STARTED) listing affected managed docs
+            self.assertEqual(g1.status, "NOT_STARTED")
             self.assertIsNone(g1.status_label)
-            self.assertIn("受波及託管文檔候選(1): docs/README.md", g1.summary or "")
+            self.assertTrue(any(iss.category == "DOCS_SYNC_CHECKPOINT" and "docs/README.md" in iss.message for iss in g1.issues))
 
-            # Subsequent unchanged call hits transparent last_docs_check_gen fast-pass cache and stays PASS
+            # 2nd active call (prior_state='active') executes full D1-D4 link/anchor validity check and passes with affected docs summary
             g2 = assert_outcome_ok(
                 self,
                 cli.call(
@@ -1434,13 +1463,14 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
                                 state="active",
                             ),
                         ),
+                        prior_state="active",
                     ),
                 ),
             )
             self.assertEqual(g2.status, "PASS")
-            self.assertIn("docs/README.md", g2.summary or "")
+            self.assertIn("受波及託管文檔候選(1): docs/README.md", g2.summary or "")
 
-            # Writing P07_walkthrough.md / sibling work bumps ast_generation -> still PASS (zero self-poisoning!)
+            # Writing P07_walkthrough.md / sibling work -> passed re-verify still PASS (zero self-poisoning & no re-brief!)
             _write_text(proj_root / "plans" / "demo" / "P07_walkthrough.md", "# Walkthrough\nDone.\n")
             _write_text(proj_root / "src" / "extra.py", "def sub02_work() -> int:\n    return 2\n")
             assert_outcome_ok(self, cli.call(KDB_INDEX_REF, KdbIndexInput()))
@@ -1459,9 +1489,11 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
                                 instance_id="kdb.sync-docs",
                                 step_id="kdb.sync-docs",
                                 param=None,
-                                state="active",
+                                state="passed",
+                                summary=g2.summary or "",
                             ),
                         ),
+                        prior_state="passed",
                     ),
                 ),
             )

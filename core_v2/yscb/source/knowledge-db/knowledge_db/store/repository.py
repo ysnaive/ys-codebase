@@ -709,7 +709,6 @@ class KdbRepository:
             elif spaces_sig is not None:
                 tx.set_watermark(WM_LAST_DOCS_CHECK_SIG, spaces_sig)
 
-
     def _append_symbol_filters(
         self,
         where_parts: list[str],

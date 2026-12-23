@@ -734,18 +734,19 @@ class KnowledgeDbModule(Module):
 
     @task(
         name="gate_sync_docs",
-        summary="Verify D1-D4 managed doc link/anchor validity (0-ERROR pass) and list per-plan affected managed docs.",
+        summary="2-phase doc sync gate: pending entry briefs affected docs (NOT_STARTED), active verifies D1-D4 links.",
         security=SecurityTier.SAFE,
         concurrency=ConcurrencyMode.PARALLEL,
     )
     def gate_sync_docs(self, req: AwPlanGateRequest, ctx: TaskContext) -> AwPlanGateResult:
         self_step = next((s for s in req.ledger_steps if s.instance_id == req.instance_id), None)
+        is_passed_reverify = req.prior_state == "passed" or (self_step is not None and self_step.state == "passed")
         repo = self._require_repo()
         cfg = ctx.load_config(KnowledgeDBConfig)
         weights = _extract_contributed_weights(ctx)
         doc_types = _extract_contributed_doc_types(ctx)
         effective_spaces = resolve_effective_spaces(ctx, weights)
-        if self_step is not None and self_step.state == "passed":
+        if is_passed_reverify:
             wms = repo.read_watermarks()
             prev_gen = int(wms.get(WM_LAST_DOCS_CHECK_GEN, "0") or 0)
             prev_sig = wms.get(WM_LAST_DOCS_CHECK_SIG, "")
@@ -753,7 +754,7 @@ class KnowledgeDbModule(Module):
                 live_sig = _scan_non_plan_space_sig(ctx, repo, cfg, effective_spaces, doc_types)
                 if live_sig == prev_sig:
                     fast_summary = (
-                        self_step.summary
+                        (self_step.summary if self_step is not None else "")
                         or f"已通過託管文檔連結與錨點有效性檢核 (gen={prev_gen})"
                     )
                     return AwPlanGateResult(status="PASS", summary=fast_summary)
@@ -770,7 +771,37 @@ class KnowledgeDbModule(Module):
             run_vectors=False,
             scan_spaces=True,
         )
-        affected_hint = _format_affected_docs_hint(_find_plan_affected_managed_docs(ctx, req, repo))
+        affected_docs = _find_plan_affected_managed_docs(ctx, req, repo)
+        affected_hint = _format_affected_docs_hint(affected_docs)
+
+        if not is_passed_reverify and req.prior_state == "pending":
+            if affected_docs:
+                shown = ", ".join(affected_docs[:12])
+                extra = f" (+{len(affected_docs) - 12} more)" if len(affected_docs) > 12 else ""
+                brief_msg = f"受波及託管文檔候選({len(affected_docs)}): {shown}{extra}"
+                brief_fix = (
+                    "請依 standards-docs 逐篇實讀並同步更新上述受波及託管文檔（含正文、欄位表、source_paths、last_updated）"
+                    "與領域詞典；完成後執行 'yscb aw plan check' 檢核連結與錨點有效性並推進至下一步。"
+                )
+            else:
+                brief_msg = "未偵測到直接受波及之既有託管文檔。"
+                brief_fix = (
+                    "請確認本次異動是否需新增託管文檔或補錄領域詞典（lexicon）；"
+                    "確認無須更新或更新完成後，執行 'yscb aw plan check' 檢核全倉連結有效性並推進至下一步。"
+                )
+            return AwPlanGateResult(
+                status="NOT_STARTED",
+                summary=f"等待對齊受波及託管文檔與領域詞典{affected_hint}",
+                issues=(
+                    AwPlanGateIssue(
+                        file="docs/",
+                        category="DOCS_SYNC_CHECKPOINT",
+                        message=brief_msg,
+                        fix_hint=brief_fix,
+                        severity="INFO",
+                    ),
+                ),
+            )
 
         report = run_docs_check(ctx, repo, path_prefix=None, strict=False, stamp_watermark=False)
         if report.error_count > 0:
@@ -781,7 +812,7 @@ class KnowledgeDbModule(Module):
                     line=iss.line,
                     category=iss.category.value,
                     message=iss.message,
-                    fix_hint=iss.fix_hint or "請修正文檔標頭、source_paths 或相對連結後執行 'yscb kdb docs check'。",
+                    fix_hint=iss.fix_hint or "請修正文檔標頭、source_paths 或相對連結後執行 'yscb aw plan check'。",
                 )
                 for iss in report.issues
                 if iss.severity.value == "error"
@@ -798,7 +829,7 @@ class KnowledgeDbModule(Module):
         )
         base_summary = (
             self_step.summary
-            if self_step is not None and self_step.state == "passed" and self_step.summary
+            if is_passed_reverify and self_step is not None and self_step.summary
             else f"已通過 {report.checked_managed_count} 篇託管文檔連結與錨點有效性檢核 (gen={report.ast_generation})"
         )
         if affected_hint and "受波及託管文檔候選(" not in base_summary:

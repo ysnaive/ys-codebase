@@ -44,6 +44,7 @@
 | **sub_16** | `sub_16_layer_b_workflow_kdb_ast_core_fixes` | Full Track | `Completed` | 根治 `sub_06` Layer B 實戰檢出四項缺陷：B-01 無狀態 `kdb.sync-docs`＋`docs check` 需求驅動 3.7× 提速、B-02 `kind="workflow"` 與 4 顆 `workflow-*` Skill＋禁寫 `brain/`、B-03 `ast.catch_up_sync` (`SERIALIZE`)、B-04 `core.status` `COLD_ONLY`＋三態文案＋`P07` 實讀強化 |
 | **sub_17** | `sub_17_kdb_cold_cursor_fast_reverify_and_plan_notes` | Full Track | `Completed` | 根治 `sub_06` Round 2 實戰檢出三項缺陷：Bug A `kdb` 冷游標全倉誤重解析去重、Bug B `kdb.sync-docs` 防篡改非 `/plans` 簽章快通、Bug C `PlanCheckOutput.passed_notes` 透出動態過關摘要 |
 | **sub_18** | `sub_18_skill_seam_fixes_and_aw_batch_workflow` | Full Track | `Completed` | 落地 `DR-01`～`DR-07`：3 處純結構 Skill 接縫修補、領域無關長任務批次自治工作流 `aw.batch`、`dev` 貢獻 `manual-yscb-dev`、`AGENTS.md §2` 補 `/manual-yscb-cli` 第 4 條路由、`test-optimizer`/`code-optimizer` 對接 `aw.batch` 與防嵌套 |
+| **sub_19** | `sub_19_research_cognitive_checkpoints_audit_skills_and_standards` | Full Track | `Completed` | `PlanGateRequest.prior_state` 解耦 `kdb.sync-docs`、`workflows_catalog` 去展開欄、`aw.research` 認知斷點×3 節自由正文並移除 `code.research`、`code/test/skill-audit` 改名純化、`AgentsStandards.md` 漸進式討論與依賴定案紅線、全倉 27 技能瘦身 |
 
 ---
 
@@ -67,9 +68,11 @@
 - [x] **里程碑 16 (`sub_16`)**：修復 `sub_06` Layer B 實戰四項缺陷（B-01~B-04）並完成全棧 196/196 回歸驗收，推進 `FS-1`/`FS-2` Round 2 覆驗
 - [x] **里程碑 17 (`sub_17`)**：修復 `sub_06` Round 2 檢出三項框架缺陷（Bug A 冷游標去重、Bug B `kdb.sync-docs` 防篡改快通、Bug C `PlanCheckOutput` 透出過關動態摘要）並通過 Windows 全量 62/62 回歸驗收
 - [x] **里程碑 18 (`sub_18`)**：落地 `DR-01`～`DR-07`（3 處 Skill 接縫、`aw.batch`、`manual-yscb-dev`、`/manual-yscb-cli` 路由、`test-optimizer`/`code-optimizer` 對接 `aw.batch`）並完成 Windows `@build` 物化 27 技能與回歸驗收
+- [x] **里程碑 19 (`sub_19`)**：落地 `PlanGateRequest.prior_state` 解耦 `kdb.sync-docs`、`aw.research` 認知斷點×3 節自由正文並移除 `code.research`、`code/test/skill-audit` 改名純化、漸進式討論紅線與全倉 27 技能瘦身
 - `sub_13_perf_loop_and_dev_core_todos`
 - `sub_14_cli_progress_streaming_and_long_tasks`
 - `sub_15_layer_a_perf_db_and_docs_check_fixes`
 - `sub_16_layer_b_workflow_kdb_ast_core_fixes`
 - `sub_17_kdb_cold_cursor_fast_reverify_and_plan_notes`
 - `sub_18_skill_seam_fixes_and_aw_batch_workflow`
+- `sub_19_research_cognitive_checkpoints_audit_skills_and_standards`

@@ -93,12 +93,14 @@
     },
     "blind-subagent": { "source": "module://agents-workflow/assets/skills/blind-subagent", "kind": "specialist", "trigger": "explicit" },
     "skill-creator": { "source": "module://agents-workflow/assets/skills/skill-creator", "kind": "meta", "trigger": "explicit" },
-    "skill-optimizer": {
-      "source": "module://agents-workflow/assets/skills/skill-optimizer",
+    "skill-audit": {
+      "source": "module://agents-workflow/assets/skills/skill-audit",
       "kind": "meta",
       "trigger": "explicit",
       "references": {
-        "ab-eval-guide.md": "module://agents-workflow/assets/skills/skill-optimizer/references/ab-eval-guide.md"
+        "audit-rubric.md": "module://agents-workflow/assets/skills/skill-audit/references/audit-rubric.md",
+        "refactoring-patterns.md": "module://agents-workflow/assets/skills/skill-audit/references/refactoring-patterns.md",
+        "ab-eval-guide.md": "module://agents-workflow/assets/skills/skill-audit/references/ab-eval-guide.md"
       }
     },
     "workflow-research": { "source": "module://agents-workflow/assets/skills/workflow-research", "kind": "workflow", "trigger": "hybrid" },
@@ -117,11 +119,10 @@
     "WORKFLOW_DISCUSS_GUIDES": { "description": "Domain probes for aw.discuss" },
     "WORKFLOW_REVISION_GUIDES": { "description": "Domain guardrails for aw.revision" },
     "AUTO_DOMAIN_RULES": { "description": "Domain continuous cruising rules" },
-    "RESEARCH_EVIDENCE_GUIDES": { "description": "Optional domain evidence retrieval guides for aw.research" },
-    "WORKFLOW_RESEARCH_SPECIALIZATIONS": { "description": "Domain-specialized research workflow table rows overriding base aw.research" },
+    "RESEARCH_DOMAIN_GUIDES": { "description": "Optional domain tool and verification hints injected into aw.research" },
     "STANDARDS_DOCS_DOMAIN_GUIDES": { "description": "Domain knowledge-base documentation guidelines" },
     "SKILL_CREATOR_STANDARDS": { "description": "Extra standards for skill-creator" },
-    "SKILL_OPTIMIZER_STANDARDS": { "description": "Extra standards for skill-optimizer" }
+    "SKILL_AUDIT_STANDARDS": { "description": "Extra standards for skill-audit" }
   },
   "macros": {
     "ignore": {
@@ -300,8 +301,8 @@
       "gates": ["agents-workflow.check_close"]
     },
     "aw.research-frame": {
-      "title": "調研命題定界",
-      "summary": "定義調研問題、邊界約束與評分判準",
+      "title": "問題界定",
+      "summary": "明確核心命題、範疇邊界、考量維度與（多面向調研時之）分片清單",
       "param": "optional",
       "param_hint": "topic",
       "standalone": false,
@@ -309,36 +310,36 @@
       "prepare": "agents-workflow.prepare_research",
       "gates": ["agents-workflow.check_research_frame"]
     },
-    "aw.research-evidence": {
-      "title": "調研事實取證",
-      "summary": "蒐集第一手客觀證據與現況基線",
+    "aw.research-scout": {
+      "title": "廣域探索",
+      "summary": "橫向調研當前公認成熟方案、既有先例／資產與相關領域全貌",
       "param": "optional",
       "param_hint": "topic",
       "standalone": false,
       "refs": { "skills": ["plan"], "docs": ["skill://plan/references/research.md"] },
-      "gates": ["agents-workflow.check_research_evidence"]
+      "gates": ["agents-workflow.check_research_scout"]
     },
-    "aw.research-analyze": {
-      "title": "候選方案剖析權衡",
-      "summary": "依判準對比候選方案之架構取捨",
+    "aw.research-dive": {
+      "title": "深度求索",
+      "summary": "從廣域探索觸及之項目篩選高價值對象深入實證剖析，自由撰寫 §2",
       "param": "optional",
       "param_hint": "topic",
       "standalone": false,
       "refs": { "skills": ["plan"], "docs": ["skill://plan/references/research.md"] },
-      "gates": ["agents-workflow.check_research_analyze"]
+      "gates": ["agents-workflow.check_research_dive"]
     },
-    "aw.research-challenge": {
-      "title": "反方壓力測試與風險邊界",
-      "summary": "反方拷問失效邊界與翻盤閾值",
+    "aw.research-verify": {
+      "title": "反向反詰",
+      "summary": "從結論反推是否適用本次命題、核實假陽性與漏洞，視需要插入 aw.discuss",
       "param": "optional",
       "param_hint": "topic",
       "standalone": false,
       "refs": { "skills": ["plan"], "docs": ["skill://plan/references/research.md"] },
-      "gates": ["agents-workflow.check_research_challenge"]
+      "gates": ["agents-workflow.check_research_verify"]
     },
     "aw.research-conclude": {
-      "title": "調研定論與出口裁決",
-      "summary": "收斂唯一首選建議與三出口流轉拍板",
+      "title": "調研收斂",
+      "summary": "收斂最終結論於 §3 並停靠確認後續動作",
       "param": "optional",
       "param_hint": "topic",
       "standalone": false,
@@ -367,15 +368,15 @@
   },
   "workflows": {
     "aw.research": {
-      "title": "通用五步深度調研流",
-      "summary": "以 R{NN}_{topic}.md 貫穿命題、取證、剖析、拷問與定論之領域無關調研流",
+      "title": "通用五步認知調研流",
+      "summary": "以 3 節自由正文 R{NN}_{topic}.md 配合問題界定、廣域探索、深度求索、反向反詰與收斂之跨領域調研流",
       "param": "optional",
       "param_hint": "topic",
       "chain": [
         "aw.research-frame",
-        "aw.research-evidence",
-        "aw.research-analyze",
-        "aw.research-challenge",
+        "aw.research-scout",
+        "aw.research-dive",
+        "aw.research-verify",
         "aw.research-conclude"
       ]
     },

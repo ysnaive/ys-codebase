@@ -23,7 +23,7 @@ code.p07 三步結案檢核表：
 ## 2. 條件式支柱三二度冷眼盲審
 
 - **情況 A（常規結案，免派子代理）**：若 `code.p06` 人工／UX 驗收期間**未改動源碼與測試**（或僅局部單軸微調），無需派發子代理，直接由主代理完成雙層文檔對齊與結案自檢。
-- **情況 B（UX 期間發生跨模組／跨類別正交改動）**：強制依 `@{path}("standard://BlindSubagentStandards.md")` 與 [exploration-and-delegation.md](./exploration-and-delegation.md) 派發唯讀盲審子代理二度靜態複審，確認即時修正未引入敷衍修補或破壞架構契約後再落檔結案。
+- **情況 B（UX 期間發生跨模組／跨類別正交改動）**：強制依 `@{path}("standard://BlindSubagentStandards.md")` 與 @{skill}("blind-subagent") 派發唯讀盲審子代理二度靜態複審，確認即時修正未引入敷衍修補或破壞架構契約後再落檔結案。
 @{if.end}()
 
 ## 3. 結案報告、`IDLE` 狀態與 `aw.close` / 發布邊界
@@ -33,7 +33,7 @@ code.p07 三步結案檢核表：
 - **嚴禁越權動作**：
   - **嚴禁自主升版或對外發布**：未獲開發者明確指令，絕不擅自變更版本號或執行正式打包發布。
   - **嚴禁擅自歸檔計畫**：計畫目錄預設留存原位，未獲指示絕不執行 `@{task}("agents-workflow.plan_archive")`。
-- **存量技術債自然銜接**：若發現存量結構累積跨檔耦合，可於完工卡建議開發者擇期顯式呼叫 @{skill}("code-optimizer") 或以 @{skill}("todo") 記帳。
+- **存量技術債自然銜接**：若發現存量結構累積跨檔耦合，可於完工卡建議開發者擇期顯式呼叫 @{skill}("code-audit") 或以 @{skill}("todo") 記帳。
 
 @{slot}("CODE_P07_GUIDES")
 

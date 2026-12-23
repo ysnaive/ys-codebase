@@ -1,6 +1,6 @@
 ---
 name: context-init
-description: 載入專案核心規範、CLI 權限守門與進行中計畫大綱以完成對話熱啟動。僅於顯式輸入指令或明確要求初始化專案上下文時觸發。
+description: 載入專案核心規範、CLI 權限守門與進行中計畫大綱以完成對話熱啟動。僅於顯式輸入 @{skill}("context-init") 或明確要求初始化專案上下文時觸發。
 ---
 
 # 專案上下文熱啟動流程 (Context Init)

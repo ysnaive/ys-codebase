@@ -32,9 +32,9 @@ code.p04 執行檢核表：
 3. **工程品質紅線對照**：確認設計完全符合 `@{path}("standard://CodeQualityStandards.md")` 與專案特化規範。
 
 @{if.begin}(config="agents-workflow-coding:subagents", value="auto")
-- **盲審委派**：凡屬全新功能／新建模組或跨模組／跨類別正交變更，優先依 `@{path}("standard://BlindSubagentStandards.md")` 與 [exploration-and-delegation.md](./exploration-and-delegation.md) 派發唯讀盲審子代理核查三項硬指標（無硬傷回傳 `REVIEW_STATUS: PASSED`）；局部單軸 Bug 修復由主代理內聯自檢。
+- **盲審委派**：凡屬全新功能／新建模組或跨模組／跨類別正交變更，優先依 `@{path}("standard://BlindSubagentStandards.md")` 與 @{skill}("blind-subagent") 派發唯讀盲審子代理核查三項硬指標（無硬傷回傳 `REVIEW_STATUS: PASSED`）；局部單軸 Bug 修復由主代理內聯自檢。
 @{if.elif}(config="agents-workflow-coding:subagents", value="manual")
-- **內聯自檢**：預設由主代理完成結構化內聯自檢；高風險或跨模組設計可由開發者按需呼叫 @{skill}("blind-subagent")（委派契約見 [exploration-and-delegation.md](./exploration-and-delegation.md)）。
+- **內聯自檢**：預設由主代理完成結構化內聯自檢；高風險或跨模組設計可由開發者按需呼叫 @{skill}("blind-subagent")（標準契約見 `@{path}("standard://BlindSubagentStandards.md")`）。
 @{if.else}()
 - **純內聯自檢**：於當前視窗完成結構化三項合規自檢並勾選確認後即可進入 `code.p05` 動刀實作。
 @{if.end}()

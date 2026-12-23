@@ -624,13 +624,12 @@ def run_prepare_research(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepa
             ctx,
             "template://RXX_research_report.tmpl.md",
             (
-                f"# 技術調研報告：{topic}\n\n"
+                f"# 專題調研與分析報告：{topic}\n\n"
                 "> 狀態帳本：[plan.md](./plan.md)\n\n"
-                "## 1. 命題定義與限制邊界 (Problem Statement & Constraints)\n\n[待填寫]\n\n"
-                "## 2. 現況盤點與事實證據 (Evidence & Baseline)\n\n[待填寫]\n\n"
-                "## 3. 候選方案對比矩陣 (Options Comparison)\n\n[待填寫]\n\n"
-                "## 4. 可行性驗證與風險評估 (Feasibility & Risks)\n\n[待填寫]\n\n"
-                "## 5. 結論與落地建議 (Recommendation & Next Exit)\n\n[待填寫]\n"
+                "## 1. 背景與調研目標 (Background & Objectives)\n\n[待填寫]\n\n"
+                "## 2. 核心分析與實證評估 (Core Analysis & Evaluation)\n\n[待填寫]\n\n"
+                "## 3. 結論與後續建議 (Conclusion & Next Steps)\n\n[待填寫]\n\n"
+                "- [ ] 確認開發者對調研結論與後續方向之拍板\n"
             ),
         )
         ctx.vfs.write_text(target_u, tpl)
@@ -665,7 +664,7 @@ def _check_research_section(
             ),
         )
     tpl_u = SemanticUri("template", "RXX_research_report.tmpl.md")
-    is_sec5 = section_hint.rstrip(".") == "5"
+    is_conclude = section_hint.rstrip(".") == "3"
     if ctx.vfs.exists(tpl_u):
         res = verify_markdown_document(
             ctx,
@@ -678,18 +677,18 @@ def _check_research_section(
         )
         if res.issues:
             return PlanGateResult(status="FAIL", files=(fname,), issues=(*res.issues, *res.warnings))
-        if is_sec5 and res.unchecked_count > 0:
+        if is_conclude and res.unchecked_count > 0:
             return PlanGateResult(
                 status="IN_PROGRESS",
-                summary=f"調研定論待開發者簽核（尚餘 {res.unchecked_count} 項未勾選）",
+                summary=f"調研結論待開發者確認（尚餘 {res.unchecked_count} 項未勾選）",
                 files=(fname,),
                 status_label="WAITING_APPROVAL",
                 issues=(
                     PlanGateIssue(
                         fname,
                         "CHECKLIST",
-                        f"Section §5 still has {res.unchecked_count} unchecked developer sign-off item(s).",
-                        "Confirm developer sign-off and check off '- [x]' in §5.",
+                        f"Section §3 still has {res.unchecked_count} unchecked developer confirmation item(s).",
+                        "Present conclusion summary to developer, confirm next action, and check off '- [x]' in §3.",
                         severity="INFO",
                     ),
                     *res.warnings,
@@ -719,18 +718,18 @@ def _check_research_section(
             files=(fname,),
             issues=(PlanGateIssue(fname, "PLACEHOLDER", f"Section '## {section_hint}' is empty or has placeholder.", f"Fill section '## {section_hint}'."),),
         )
-    if is_sec5 and _UNCHECKED_RE.search(sec_body) is not None:
+    if is_conclude and _UNCHECKED_RE.search(sec_body) is not None:
         return PlanGateResult(
             status="IN_PROGRESS",
-            summary="調研定論待開發者簽核",
+            summary="調研結論待開發者確認",
             files=(fname,),
             status_label="WAITING_APPROVAL",
             issues=(
                 PlanGateIssue(
                     fname,
                     "CHECKLIST",
-                    "Section §5 still has unchecked developer sign-off item(s).",
-                    "Confirm developer sign-off and check off '- [x]' in §5.",
+                    "Section §3 still has unchecked developer confirmation item(s).",
+                    "Present conclusion summary to developer, confirm next action, and check off '- [x]' in §3.",
                     severity="INFO",
                 ),
             ),
@@ -738,29 +737,78 @@ def _check_research_section(
     return PlanGateResult(status="PASS", summary=f"{pass_label}（{req.param or fname}）", files=(fname,))
 
 
+def _research_checkpoint_hold(
+    ctx: TaskContext,
+    req: PlanGateRequest,
+    *,
+    summary: str,
+    message: str,
+    fix_hint: str,
+) -> PlanGateResult:
+    fname = _find_research_report_file(ctx, req) or "RXX_research.md"
+    return PlanGateResult(
+        status="NOT_STARTED",
+        summary=summary,
+        files=(fname,),
+        issues=(
+            PlanGateIssue(
+                file=fname,
+                category="RESEARCH_CHECKPOINT",
+                message=message,
+                fix_hint=fix_hint,
+                severity="INFO",
+            ),
+        ),
+    )
+
+
 def run_check_research_frame(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.research-frame: verify §1 Problem Statement."""
-    return _check_research_section(ctx, req, section_hint="1.", pass_label="完成命題定界")
+    """Gate hook for aw.research-frame: verify §1 Background & Objectives."""
+    return _check_research_section(ctx, req, section_hint="1.", pass_label="完成問題界定")
 
 
-def run_check_research_evidence(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.research-evidence: verify §2 Evidence & Baseline."""
-    return _check_research_section(ctx, req, section_hint="2.", pass_label="完成事實蒐證")
+def run_check_research_scout(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Gate hook for aw.research-scout: hold on pending entry to focus wide exploration, pass on active/passed."""
+    if req.prior_state == "pending":
+        return _research_checkpoint_hold(
+            ctx,
+            req,
+            summary="聚焦廣域探索：盤點公認成熟方案、既有先例與領域全貌",
+            message="進入廣域探索階段（aw.research-scout）：先橫向調研當前公認成熟方案、既有資產／先例與相關領域全貌，避免過早收窄視角。",
+            fix_hint="完成廣域探索（多面向／大範圍可分批派發盲眼子代理）並鎖定高價值線索後，執行 'yscb aw plan check' 推進至深度求索。",
+        )
+    return _check_research_section(ctx, req, section_hint="1.", pass_label="完成廣域探索")
 
 
-def run_check_research_analyze(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.research-analyze: verify §3 Options Comparison."""
-    return _check_research_section(ctx, req, section_hint="3.", pass_label="完成方案對比")
+def run_check_research_dive(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Gate hook for aw.research-dive: hold on pending entry to focus deep exploration, verify §2 on active/passed."""
+    if req.prior_state == "pending":
+        return _research_checkpoint_hold(
+            ctx,
+            req,
+            summary="聚焦深度求索：針對高價值線索深入實證並自由撰寫 §2",
+            message="進入深度求索階段（aw.research-dive）：從廣域探索觸及的項目中篩選對本次命題真正有用的部分深入剖析，以自由格式撰寫 §2 核心分析與實證評估。",
+            fix_hint="填寫 §2 核心分析與實證評估（禁硬湊無意義陪跑方案）後，執行 'yscb aw plan check' 推進至反向反詰。",
+        )
+    return _check_research_section(ctx, req, section_hint="2.", pass_label="完成深度求索")
 
 
-def run_check_research_challenge(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.research-challenge: verify §4 Feasibility & Risks."""
-    return _check_research_section(ctx, req, section_hint="4.", pass_label="完成風險驗證")
+def run_check_research_verify(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Gate hook for aw.research-verify: hold on pending entry for reverse applicability & false-positive rebuttal."""
+    if req.prior_state == "pending":
+        return _research_checkpoint_hold(
+            ctx,
+            req,
+            summary="聚焦反向反詰：從結論回推適用性與假陽性核實",
+            message="進入反向反詰階段（aw.research-verify）：從目前結論反向回推是否真正適用本次命題的條件與約束、核實假陽性與隱性前提漏洞；若發現需與開發者收斂之分歧，可視需求執行 'yscb aw plan insert aw.discuss@<topic>'。",
+            fix_hint="完成反詰修補 §2 並撰寫 §3 結論與後續建議（保留 '- [ ]' 待確認）後，執行 'yscb aw plan check' 推進至調研收斂。",
+        )
+    return _check_research_section(ctx, req, section_hint="2.", pass_label="完成反向反詰")
 
 
 def run_check_research_conclude(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.research-conclude: verify §5 Recommendation & Next Exit."""
-    return _check_research_section(ctx, req, section_hint="5.", pass_label="完成調研定論")
+    """Gate hook for aw.research-conclude: verify §3 Conclusion & Next Steps with developer confirmation."""
+    return _check_research_section(ctx, req, section_hint="3.", pass_label="完成調研收斂")
 
 
 def run_prepare_sub_plan(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepareResult:

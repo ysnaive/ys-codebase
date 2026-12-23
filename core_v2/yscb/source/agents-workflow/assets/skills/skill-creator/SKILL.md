@@ -1,6 +1,6 @@
 ---
 name: skill-creator
-description: 引導於第一層組態空間或模組建立特化 Skill、插槽注入片段或工作流節點（steps/workflows/wires）並完成編譯驗證發布。僅於顯式輸入指令或明確要求建立新 Skill 與擴充工作流規範時觸發。
+description: 引導於第一層組態空間或模組建立特化 Skill、插槽注入片段或工作流節點（steps/workflows/wires）並完成編譯驗證發布。僅於顯式輸入 @{skill}("skill-creator") 或明確要求建立新 Skill 與擴充工作流規範時觸發。
 ---
 
 # 技能建置與宣告式工作流擴充指南 (Skill Creator)
@@ -12,7 +12,7 @@ description: 引導於第一層組態空間或模組建立特化 Skill、插槽�
 ## 適用情境與排除邊界
 
 - **適用**：從零新建專案專屬作業流、原生工具攔截守門技能、階段插槽注入片段，或為模組擴充 `steps` / `workflows` / `wires`。
-- **排除**：審查或重構既有 Skill 請改用 @{skill}("skill-optimizer")；健檢或初始化基礎組態請改用 @{skill}("how-to-config-yscb")；日常業務任務立項請走 @{skill}("plan")。
+- **排除**：審查既有 Skill 請改用 @{skill}("skill-audit")；健檢或初始化基礎組態請改用 @{skill}("how-to-config-yscb")；日常業務任務立項請走 @{skill}("plan")。
 
 ---
 
@@ -41,7 +41,7 @@ skill-creator 四步建置與擴充檢核表：
 
 1. **執行 `[SAFE]` 探勘指令**（透過 `@{locale}("agent_tool.run_command")`）：
    - `@{task}("agents-workflow.list_cmd") slots`、`@{task}("agents-workflow.list_cmd") macros`、`@{task}("agents-workflow.list_cmd") targets`、`@{task}("agents-workflow.workflow_list")`
-2. **[!] 強制按需載入**：讀取 [extension-guide.md](./references/extension-guide.md)，核對 17 個基礎插槽地圖（留意 `AGENTS_SKILL_ROUTING` 與 `WORKFLOW_RESEARCH_SPECIALIZATIONS` 表格列插槽）、10 大巨集正反寫法、`kind`/`trigger` 分類與 JSON 增量範本。
+2. **[!] 強制按需載入**：讀取 [extension-guide.md](./references/extension-guide.md)，核對 16 個基礎插槽地圖（留意 `AGENTS_SKILL_ROUTING` 表格列插槽）、10 大巨集正反寫法、`kind`/`trigger` 分類與 JSON 增量範本。
 3. **呈遞藍圖確認卡並立即 End Turn**（待開發者確認後方可寫檔與發布）：
 
 ```markdown

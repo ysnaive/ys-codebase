@@ -67,12 +67,12 @@
     {
       "token": "CODE_P06_GUIDES",
       "mode": "below",
-      "const": "- **後續文檔同步門禁預告（`kdb.sync-docs`）**：`code.p06` 簽核過站後、進入 `code.p07` 結案前將先經過 `kdb.sync-docs` 步階；該門禁會自動檢核全倉託管文檔 `0 ERROR` 並於通過摘要列出本計畫受波及之託管文檔候選，屆時請審視並更新受影響文檔與詞典。"
+      "const": "- **後續文檔同步門禁預告（`kdb.sync-docs`）**：`code.p06` 簽核過站後將先停靠於 `kdb.sync-docs` 並列出本計畫受波及之託管文檔候選；請先實讀並同步受影響文檔與詞典，再執行 `@{task}(\"agents-workflow.plan_check\")` 檢核連結與錨點 `0 ERROR` 並推進至 `code.p07`。"
     },
     {
       "token": "CODE_P07_GUIDES",
       "mode": "below",
-      "const": "- **彙整 `kdb.sync-docs` 文檔與詞典同步成果**：前置步階 `kdb.sync-docs` 已完成 `@{task}(\"knowledge-db.docs_check\")` 零錯誤檢核並列出受波及託管文檔候選；請確認受波及文檔與專案詞典皆已同步後，於 `P07_walkthrough.md` 雙層文檔交付表據實彙整本次異動。"
+      "const": "- **彙整 `kdb.sync-docs` 文檔與詞典同步成果**：前置步階 `kdb.sync-docs` 已完成受波及託管文檔對齊與 `@{task}(\"knowledge-db.docs_check\")` 零錯誤檢核；請於 `P07_walkthrough.md` 雙層文檔交付表據實彙整本次異動。"
     },
     {
       "token": "CODE_ITERATE_GUIDES",
@@ -80,14 +80,9 @@
       "const": "- **迭代流程之 `kdb.sync-docs` 文檔同步門禁**：`code.iterate` 軌道中 `kdb.sync-docs` 將於 `code.p06` 之後、`code.p07` 之前自動掛載執行；迭代完成實作與驗證後須同步更新受波及之託管文檔與詞典，並確認 `@{task}(\"knowledge-db.docs_check\")` 零錯誤（詳閱 @{skill}(\"manual-kdb\")）。"
     },
     {
-      "token": "RESEARCH_EVIDENCE_GUIDES",
+      "token": "RESEARCH_DOMAIN_GUIDES",
       "mode": "below",
-      "const": "   - **知識庫既有文檔與術語取證（`knowledge-db`）**：收集第一手事實前，先執行 `@{task}(\"knowledge-db.search\") \"<命題關鍵詞>\" --ftype=md` 與 `@{task}(\"knowledge-db.means\") \"<術語>\"`，快速對齊專案現有文檔與專有名詞定義（詳閱 @{skill}(\"manual-kdb\")）。"
-    },
-    {
-      "token": "CODE_RESEARCH_GUIDES",
-      "mode": "below",
-      "const": "### 知識庫託管文檔與詞典衝擊聯查（`knowledge-db`）\n- 執行 `code.r-verify-api` 與 `code.r-impact` 時，除 @{skill}(\"manual-ast\") 呼叫圖外，同步以 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 盤點受影響之託管架構文檔，並以 `@{task}(\"knowledge-db.means\") \"<術語>\"` 核實相關領域術語定義（詳閱 @{skill}(\"manual-kdb\")）。"
+      "const": "### 知識庫跨空間與詞典取證指引（`knowledge-db`）\n- **`scout` 廣域探索起手**：先並行執行 `@{task}(\"knowledge-db.search\") \"<關鍵詞>\" --ftype=md` 與 `@{task}(\"knowledge-db.search\") \"<關鍵詞>\" [-s]` 盤點既有設計文檔與資產全貌，遇專有名詞以 `@{task}(\"knowledge-db.means\") \"<術語>\"` 核對定義（詳閱 @{skill}(\"manual-kdb\")）。\n- **`verify` 反向核實**：涉及既有關聯文檔或概念契約時，同步以 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 查核受波及託管文檔與歷史設計取捨。"
     },
     {
       "token": "HOW_TO_YSCB_MODULES",

@@ -130,7 +130,7 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
         steps = (
             LedgerStepSnapshot("aw.discuss@init", "aw.discuss", "init", None, "passed", "", ("discuss_init.md",)),
             LedgerStepSnapshot("aw.sub-plan@engine#01", "aw.sub-plan", "engine", "01", "pending", "", ("sub_01_engine/plan.md",)),
-            LedgerStepSnapshot("aw.research-evidence@x", "aw.research-evidence", "x", None, "skipped", "", ()),
+            LedgerStepSnapshot("aw.research-scout@x", "aw.research-scout", "x", None, "skipped", "", ()),
             LedgerStepSnapshot("aw.close", "aw.close", None, None, "passed", "", ()),
         )
         norm = normalize_single_frontier(steps)
@@ -599,22 +599,20 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
         with self.client() as cli:
             assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
 
-            # 1) Parameterless aw.research: frame..challenge pass, conclude stops WAITING_APPROVAL when §5 unchecked, then IDLE -> CLOSED
+            # 1) Parameterless aw.research: frame -> scout/dive/verify checkpoints -> conclude WAITING_APPROVAL -> IDLE -> CLOSED
             res_p = assert_outcome_ok(self, cli.call(new_ref, PlanNewInput(slug="bare_aw_res", steps=("aw.research",))))
             rdir = self.sandbox.project_dir / "plans" / res_p.plan_rel
             r_body = (
-                "# 深度技術與方案調研報告 (Research Report)\n\n"
-                "> **建立日期**：2026-12-21  \n> **狀態帳本**：[plan.md](./plan.md)  \n\n"
-                "## 1. 命題拆解與評估判準\n\nProblem framing.\n\n"
-                "## 2. 現況基線與事實取證\n\nBaseline data.\n\n"
-                "## 3. 核心剖析與候選方案權衡\n\nOption comparison.\n\n"
-                "## 4. 反方壓力測試與風險邊界\n\nRisk bounds.\n\n"
-                "## 5. 結論收斂與出口裁決\n\nExit 1.\n\n"
-                "- [ ] 確認開發者對最終調研結論與流轉出口之拍板裁決\n"
+                "# 專題調研與分析報告 (Research Report)\n\n"
+                "> **建立日期**：2026-12-23  \n> **狀態帳本**：[plan.md](./plan.md)  \n\n"
+                "## 1. 背景與調研目標\n\nProblem framing.\n\n"
+                "## 2. 核心分析與實證評估\n\nFree-form baseline and deep-dive evidence.\n\n"
+                "## 3. 結論與後續建議\n\nAdopt proven baseline approach.\n\n"
+                "- [ ] 確認開發者對調研結論與後續方向之拍板\n"
             )
             r_unfilled = r_body.replace(
                 "Problem framing.\n",
-                "- 目標：[待於 aw.research-frame 展開量化判準]\n",
+                "- 目標：[待於 aw.research-frame 展開目標與邊界]\n",
             )
             (rdir / "R01_topic.md").write_text(r_unfilled, encoding="utf-8")
             c_ph = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=res_p.plan_rel)))
@@ -623,8 +621,17 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             self.assertTrue(any(i.category == "PLACEHOLDER" for i in c_ph.issues))
 
             (rdir / "R01_topic.md").write_text(r_body, encoding="utf-8")
+            c_s1 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=res_p.plan_rel)))
+            self.assertEqual(c_s1.frontier_step, "aw.research-scout")
+            self.assertEqual(c_s1.verdict, "NOT_STARTED")
+            c_s2 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=res_p.plan_rel)))
+            self.assertEqual(c_s2.frontier_step, "aw.research-dive")
+            self.assertEqual(c_s2.verdict, "NOT_STARTED")
+            c_s3 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=res_p.plan_rel)))
+            self.assertEqual(c_s3.frontier_step, "aw.research-verify")
+            self.assertEqual(c_s3.verdict, "NOT_STARTED")
             c_wait = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=res_p.plan_rel)))
-            self.assertEqual(len(c_wait.passed_steps), 4)
+            self.assertEqual(c_wait.passed_steps, ("aw.research-verify",))
             self.assertEqual(c_wait.verdict, "IN_PROGRESS")
             self.assertEqual(c_wait.status_label, "WAITING_APPROVAL")
             self.assertIn("[WAITING_APPROVAL]", c_wait.render_text())

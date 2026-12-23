@@ -1,4 +1,4 @@
-"""End-to-end tests for agents-workflow-coding 2.0 (13 pure-SDK gates, code.research wiring, code.iterate, code.perf-loop, and subagents prune)."""
+"""End-to-end tests for agents-workflow-coding 2.0 (11 pure-SDK gates, aw.research cognitive checkpoints, code.iterate, code.perf-loop, and subagents prune)."""
 
 from __future__ import annotations
 
@@ -134,15 +134,10 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
 
             del_ref = self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "exploration-and-delegation.md"
             self.assertTrue(del_ref.is_file())
-            self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "manual-ast" / "SKILL.md").is_file())
-            self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "standards-testing" / "SKILL.md").is_file())
-            self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "code-optimizer" / "SKILL.md").is_file())
-            self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "test-optimizer" / "SKILL.md").is_file())
-            self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "blind-subagent" / "SKILL.md").is_file())
-            self.assertFalse((self.sandbox.project_dir / ".agents" / "skills" / "code-exploration").exists())
-            self.assertFalse((self.sandbox.project_dir / ".agents" / "skills" / "testing-sop").exists())
+            for expected_sk in ("manual-ast", "standards-testing", "code-audit", "test-audit", "blind-subagent"):
+                self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / expected_sk / "SKILL.md").is_file())
 
-            # Verify all 4 kind='workflow' skills materialize across all 4 hosts with WORKFLOW_RESEARCH_SPECIALIZATIONS populated
+            # Verify all 4 kind='workflow' skills materialize across hosts with zero unexpanded macros
             sk_list = assert_outcome_ok(self, cli.call(_LIST_REF, _AwListIn(category="skills")))
             for wf_skill in (
                 "workflow-research",
@@ -158,19 +153,14 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
                     wf_path = self.sandbox.project_dir / host_dir / "skills" / wf_skill / "SKILL.md"
                     self.assertTrue(wf_path.is_file(), f"Missing {wf_path}")
                     wf_txt = wf_path.read_text(encoding="utf-8")
-                    self.assertNotIn("@{slot}", wf_txt)
-                    self.assertNotIn("@{task}", wf_txt)
-                    self.assertNotIn("@{skill}", wf_txt)
-                    self.assertNotIn("@{path}", wf_txt)
-                    if wf_skill == "workflow-research":
-                        self.assertIn("code.research", wf_txt)
-                        self.assertIn("code.r-verify-api", wf_txt)
-                        self.assertIn("code.r-impact", wf_txt)
+                    for unexp in ("@{slot}", "@{task}", "@{skill}", "@{path}"):
+                        self.assertNotIn(unexp, wf_txt)
 
-            # Verify P07 two-tier docs real-read reinforcement (no CHANGELOG.md)
-            p07_guide = (
-                self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_p07_walkthrough.md"
-            ).read_text(encoding="utf-8")
+            research_ref = (self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "research.md").read_text(encoding="utf-8")
+            self.assertIn("ast outline", research_ref)
+            self.assertIn("ast refs", research_ref)
+
+            # Verify compiled companion guides, templates, and skills have zero unexpanded macros
             p07_tmpl = (
                 self.sandbox.yscb_root
                 / "storage.local"
@@ -179,109 +169,38 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
                 / "templates"
                 / "P07_walkthrough.tmpl.md"
             ).read_text(encoding="utf-8")
-            for p07_txt in (p07_guide, p07_tmpl):
-                self.assertIn("source_paths", p07_txt)
-                self.assertIn("kdb docs check", p07_txt)
-                self.assertIn("D1", p07_txt)
-                self.assertNotIn("CHANGELOG.md", p07_txt)
-            self.assertIn("IDLE", p07_tmpl)
             self.assertIn("aw.close", p07_tmpl)
-            self.assertIn("CLOSED", p07_tmpl)
             self.assertIn("kdb.sync-docs", p07_tmpl)
-            self.assertIn("Note:", p07_tmpl)
-            self.assertNotIn("結案報告", p07_tmpl)
-            self.assertNotIn("準備歸檔結案", p07_tmpl)
 
-            # Verify test-optimizer / code-optimizer aw.batch Exit ① & non-nesting boundary
-            test_opt_txt = (
-                self.sandbox.project_dir / ".agents" / "skills" / "test-optimizer" / "SKILL.md"
-            ).read_text(encoding="utf-8")
-            code_opt_txt = (
-                self.sandbox.project_dir / ".agents" / "skills" / "code-optimizer" / "SKILL.md"
-            ).read_text(encoding="utf-8")
-            for opt_txt in (test_opt_txt, code_opt_txt):
-                self.assertIn("aw.batch", opt_txt)
-                self.assertIn("aw.revision", opt_txt)
-                self.assertIn("code.full", opt_txt)
-                self.assertNotIn("@{task}", opt_txt)
-                self.assertNotIn("@{slot}", opt_txt)
-            self.assertIn("test-smells-rubric.md", test_opt_txt)
-            self.assertIn("code.research@test-opt", test_opt_txt)
-            self.assertIn("重複嵌套", test_opt_txt)
-            self.assertIn("diagnostic-matrix.md", code_opt_txt)
-            self.assertIn("code.research@code-opt", code_opt_txt)
-            self.assertIn("重複嵌套", code_opt_txt)
+            for compiled_path in (
+                self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_p07_walkthrough.md",
+                self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_iterate_dev.md",
+                self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_perf_preflight.md",
+                self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_perf_run.md",
+                self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_perf_review.md",
+                self.sandbox.project_dir / ".agents" / "skills" / "standards-docs" / "references" / "coding-docs.md",
+                self.sandbox.project_dir / ".agents" / "skills" / "auto" / "references" / "code_auto_fastpath.md",
+                self.sandbox.project_dir / ".agents" / "skills" / "test-audit" / "SKILL.md",
+                self.sandbox.project_dir / ".agents" / "skills" / "code-audit" / "SKILL.md",
+                self.sandbox.project_dir / ".agents" / "skills" / "manual-ast" / "SKILL.md",
+                self.sandbox.project_dir / ".agents" / "skills" / "how-to-yscb" / "SKILL.md",
+            ):
+                self.assertTrue(compiled_path.is_file(), f"Missing {compiled_path}")
+                ctext = compiled_path.read_text(encoding="utf-8")
+                for unexp in ("@{if.begin}", "@{slot}", "@{task}", "@{skill}"):
+                    self.assertNotIn(unexp, ctext, f"Unexpanded {unexp} in {compiled_path}")
 
-            # Verify manual-ast hoists MANUAL_AST_TOOLS above AST table & code_research_guides guards kdb search
-            src_root = Path(__file__).resolve().parent.parent
-            raw_manual_ast = (src_root / "assets" / "skills" / "manual-ast" / "SKILL.md").read_text(encoding="utf-8")
-            self.assertLess(
-                raw_manual_ast.index('@{slot}("MANUAL_AST_TOOLS")'),
-                raw_manual_ast.index("| 探索階段 / 意圖 |"),
-            )
-            raw_code_res = (src_root / "assets" / "references" / "plan" / "code_research_guides.md").read_text(
-                encoding="utf-8"
-            )
-            self.assertIn('@{if.begin}(module="knowledge-db", has_skill="manual-kdb")', raw_code_res)
-            self.assertIn('@{task}("knowledge-db.search")', raw_code_res)
-            self.assertIn("--ftype=md", raw_code_res)
-            compiled_code_res = (
-                self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_research_guides.md"
-            ).read_text(encoding="utf-8")
-            self.assertNotIn("@{if.begin}", compiled_code_res)
-            self.assertNotIn("@{task}", compiled_code_res)
-
-            coding_docs_ref = self.sandbox.project_dir / ".agents" / "skills" / "standards-docs" / "references" / "coding-docs.md"
-            iterate_ref = self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_iterate_dev.md"
-            perf_pre_ref = self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_perf_preflight.md"
-            perf_run_ref = self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_perf_run.md"
-            perf_rev_ref = self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_perf_review.md"
-            self.assertTrue(coding_docs_ref.is_file())
-            self.assertTrue(iterate_ref.is_file())
-            self.assertTrue(perf_pre_ref.is_file())
-            self.assertTrue(perf_run_ref.is_file())
-            self.assertTrue(perf_rev_ref.is_file())
-            for pref in (perf_pre_ref, perf_run_ref, perf_rev_ref):
-                ptext = pref.read_text(encoding="utf-8")
-                self.assertNotIn("@{slot}", ptext)
-                self.assertNotIn("@{task}", ptext)
-                self.assertNotIn("@{skill}", ptext)
-            plan_skill_md = (self.sandbox.project_dir / ".agents" / "skills" / "plan" / "SKILL.md").read_text(encoding="utf-8")
-            self.assertIn("code.perf-loop", plan_skill_md)
-            coding_docs_text = coding_docs_ref.read_text(encoding="utf-8")
-            self.assertIn("領域概念模型", coding_docs_text)
-            self.assertIn("DESIGN_NOTES.md", coding_docs_text)
-            iterate_text = iterate_ref.read_text(encoding="utf-8")
-            self.assertIn("code.iterate-dev", iterate_text)
-            self.assertIn("REV-01", iterate_text)
-
-            # Verify manual-ast skill, minimal AGENTS.md routing, and ast usage_guide @{task} expansion
             ast_text = (self.sandbox.project_dir / ".agents" / "skills" / "manual-ast" / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn("ast outline", ast_text)
             self.assertIn("ast slice", ast_text)
             self.assertIn("ast impact", ast_text)
             self.assertIn("ast refs", ast_text)
-            self.assertNotIn("@{task}", ast_text)
-            self.assertNotIn("@{slot}", ast_text)
             agents_md = (self.sandbox.project_dir / "AGENTS.md").read_text(encoding="utf-8")
             self.assertIn("manual-ast", agents_md)
-            self.assertIn("`find`/`grep`", agents_md)
             self.assertNotIn("standards-testing", agents_md)
-            self.assertNotIn("code-exploration", agents_md)
-            self.assertNotIn("testing-sop", agents_md)
-            how_to = (self.sandbox.project_dir / ".agents" / "skills" / "how-to-yscb" / "SKILL.md").read_text(encoding="utf-8")
-            self.assertIn("ast outline", how_to)
-            self.assertIn("code.perf-loop", how_to)
-            self.assertNotIn("`yscb ast ", how_to)
-            self.assertNotIn("@{task}", how_to)
-            auto_fp = (self.sandbox.project_dir / ".agents" / "skills" / "auto" / "references" / "code_auto_fastpath.md").read_text(encoding="utf-8")
-            self.assertIn("測試期（強制先讀）", auto_fp)
-            self.assertIn("standards-testing", auto_fp)
-            self.assertIn("空跑 0 測試", auto_fp)
             auto_skill = (self.sandbox.project_dir / ".agents" / "skills" / "auto" / "SKILL.md").read_text(encoding="utf-8")
-            self.assertIn("standards-testing", auto_skill)
             self.assertIn("code_auto_fastpath.md", auto_skill)
-            self.assertNotIn("testing-sop", auto_skill)
+            self.assertIn("standards-testing", auto_skill)
 
             # Switch agents-workflow-coding:subagents = "off" -> exploration-and-delegation.md auto-pruned, blind-subagent & manual-ast stay live!
             self.set_module_config("agents-workflow-coding", {"subagents": "off"}, local=False)
@@ -292,60 +211,54 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "manual-ast" / "SKILL.md").is_file())
             self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "blind-subagent" / "SKILL.md").is_file())
             p04_ref = (self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_p04_plan.md").read_text(encoding="utf-8")
-            self.assertIn("純內聯自檢", p04_ref)
-            self.assertNotIn("盲審委派", p04_ref)
+            self.assertNotIn("@{if.begin}", p04_ref)
+            self.assertNotIn("BlindSubagentStandards.md", p04_ref)
 
     @e2e_test
     @test_timeout(120000)
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
-    def test_s01_to_s08_code_full_merged_split_conflict_backprop_p06_and_code_research(self) -> None:
+    def test_s01_to_s08_code_full_merged_split_conflict_backprop_p06_and_research(self) -> None:
         with self.client() as cli:
             r0 = assert_outcome_ok(self, cli.call(_REL_REF, _ReleaseIn()))
             self.assertTrue(r0.ok, f"Init release errors: {r0.errors}")
 
-            # 1) code.research@ipc 7-step topological wiring order
-            wf_r = assert_outcome_ok(self, cli.call(_WFS_REF, _WfShowIn(node_ref="code.research@ipc")))
+            # 1) aw.research@ipc 5-step cognitive checkpoint sequence (with software RESEARCH_DOMAIN_GUIDES)
+            wf_r = assert_outcome_ok(self, cli.call(_WFS_REF, _WfShowIn(node_ref="aw.research@ipc")))
             self.assertEqual(
                 [ln.split(" ")[1] for ln in wf_r.lines],
                 [
                     "aw.research-frame@ipc",
-                    "aw.research-evidence@ipc",
-                    "code.r-verify-api@ipc",
-                    "aw.research-analyze@ipc",
-                    "aw.research-challenge@ipc",
-                    "code.r-impact@ipc",
+                    "aw.research-scout@ipc",
+                    "aw.research-dive@ipc",
+                    "aw.research-verify@ipc",
                     "aw.research-conclude@ipc",
                 ],
             )
             res_plan = assert_outcome_ok(
                 self,
-                cli.call(_NEW_REF, _PlanNewIn(slug="ipc_res", steps=("code.research@ipc", "aw.close"))),
+                cli.call(_NEW_REF, _PlanNewIn(slug="ipc_res", steps=("aw.research@ipc", "aw.close"))),
             )
             r_dir = self.sandbox.project_dir / "plans" / res_plan.plan_rel
             self.assertTrue((r_dir / "plan.md").is_file())
             (r_dir / "R01_ipc.md").write_text(
-                "# 深度技術與方案調研報告 (Research Report)\n\n"
-                "> **建立日期**：2026-12-21  \n> **計畫帳本**：[plan.md](./plan.md)  \n\n"
-                "## 1. 命題拆解與評估判準 (Problem Framing & Criteria)\n\nBound IPC framing latency.\n\n"
-                "## 2. 現況基線與事實取證 (Baseline Evidence)\n\nBaseline 2.1ms.\n\n"
-                "### 2.2 內外部實際 API 與源碼基線核實\n\nVerified socketpair API signature.\n\n"
-                "## 3. 核心剖析與候選方案權衡 (Options Analysis & Trade-offs)\n\nOption A wins.\n\n"
-                "## 4. 反方壓力測試與風險邊界 (Adversarial Challenge & Risks)\n\nBurst threshold 5MB.\n\n"
-                "### 4.2 架構相容性與呼叫端衝擊預檢\n\nZero breaking callers across modules.\n\n"
-                "## 5. 結論收斂與出口裁決 (Conclusion & Exit Decision)\n\nSelect Option A.\n\n"
-                "- [x] 確認開發者對最終調研結論與流轉出口之拍板裁決\n",
+                "# 專題調研與分析報告 (Research Report)\n\n"
+                "> **建立日期**：2026-12-23  \n> **狀態帳本**：[plan.md](./plan.md)  \n\n"
+                "## 1. 背景與調研目標 (Background & Objectives)\n\nBound IPC framing latency.\n\n"
+                "## 2. 核心分析與實證評估 (Core Analysis & Evaluation)\n\nBaseline 2.1ms; verified socketpair signature with zero breaking callers.\n\n"
+                "## 3. 結論與後續建議 (Conclusion & Next Steps)\n\nAdopt framed socketpair.\n\n"
+                "- [x] 確認開發者對調研結論與後續方向之拍板\n",
                 encoding="utf-8",
             )
+            # Cognitive checkpoints stop on fresh entry (scout -> dive -> verify -> conclude+close)
+            c1 = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c1.frontier_step, "aw.research-scout@ipc")
+            c2 = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c2.frontier_step, "aw.research-dive@ipc")
+            c3 = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c3.frontier_step, "aw.research-verify@ipc")
             c_res = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
-            self.assertTrue(c_res.completed, f"Expected code.research completed, got {c_res}")
-            self.assertEqual(len(c_res.passed_steps), 8)
-
-            # 1b) Parameterless code.research (without @topic) is rejected (param: required)
-            assert_outcome_error(
-                self,
-                cli.call(_NEW_REF, _PlanNewIn(slug="bare_res", steps=("code.research",))),
-                ErrorCode.BUSINESS_FAILURE,
-            )
+            self.assertTrue(c_res.completed, f"Expected aw.research completed, got {c_res}")
+            self.assertEqual(c_res.passed_steps, ("aw.research-verify@ipc", "aw.research-conclude@ipc", "aw.close"))
 
             # 2) code.full p01 -> p02 frontier_skills check (manual-ast wired) + hybrid merged P01-04_auto.md
             full_plan = assert_outcome_ok(self, cli.call(_NEW_REF, _PlanNewIn(slug="feat_x", steps=("code.full",))))

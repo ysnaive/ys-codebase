@@ -1,6 +1,6 @@
 # 六大跨語言無損重構策略庫與手術指南 (Refactoring Playbook)
 
-本指南定義 @{skill}("code-optimizer") 獲開發者拍板出口 ① 後，對照 `@{path}("standard://CodeQualityStandards.md")` 執行之六把行為無損手術刀（`S1~S6`）與量化驗收對照表規範。
+本指南定義 @{skill}("code-audit") 結論獲開發者拍板並串接下游交付流（`aw.revision` / `code.full` / `aw.batch`）後，對照 `@{path}("standard://CodeQualityStandards.md")` 執行之六把行為無損手術刀（`S1~S6`）與量化驗收對照表規範。
 
 ## 目錄 (Contents)
 

@@ -1,6 +1,6 @@
 ---
 name: queue
-description: 管理零足跡選配任務排程佇列（QUEUE.md），支援 list/add/insert/pop/remove 並於取空時自動物理刪檔。僅於顯式輸入對應指令或明確要求排程佇列操作時觸發。
+description: 管理零足跡選配任務排程佇列（QUEUE.md），支援 list/add/insert/pop/remove 並於取空時自動物理刪檔。僅於顯式輸入 @{skill}("queue") 或明確要求排程佇列操作時觸發。
 ---
 
 # 零足跡選配任務佇列 (Queue)

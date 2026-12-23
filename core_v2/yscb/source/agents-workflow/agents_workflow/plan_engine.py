@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import re
-from typing import Annotated, Final, Optional
+from typing import Annotated, Final, Literal, Optional
 
 from core.surface.sdk import (
     Arg,
@@ -48,11 +48,11 @@ from .builtins_plan_hooks import (
     run_check_discuss,
     run_check_handoff,
     run_check_outputs,
-    run_check_research_analyze,
-    run_check_research_challenge,
     run_check_research_conclude,
-    run_check_research_evidence,
+    run_check_research_dive,
     run_check_research_frame,
+    run_check_research_scout,
+    run_check_research_verify,
     run_check_revision,
     run_check_sub_plan,
     run_check_todo,
@@ -420,12 +420,12 @@ def _invoke_gate(ctx: TaskContext, task_id: TaskId, req: PlanGateRequest) -> Pla
         return run_check_close(ctx, req)
     if tid == "agents-workflow.check_research_frame":
         return run_check_research_frame(ctx, req)
-    if tid == "agents-workflow.check_research_evidence":
-        return run_check_research_evidence(ctx, req)
-    if tid == "agents-workflow.check_research_analyze":
-        return run_check_research_analyze(ctx, req)
-    if tid == "agents-workflow.check_research_challenge":
-        return run_check_research_challenge(ctx, req)
+    if tid == "agents-workflow.check_research_scout":
+        return run_check_research_scout(ctx, req)
+    if tid == "agents-workflow.check_research_dive":
+        return run_check_research_dive(ctx, req)
+    if tid == "agents-workflow.check_research_verify":
+        return run_check_research_verify(ctx, req)
     if tid == "agents-workflow.check_research_conclude":
         return run_check_research_conclude(ctx, req)
     if tid == "agents-workflow.check_batch_plan":
@@ -461,9 +461,16 @@ def _evaluate_step_gates(
     step: LedgerStepSnapshot,
     spec: StepSpec,
     ledger_steps: tuple[LedgerStepSnapshot, ...],
+    *,
+    prior_state: Optional[Literal["pending", "active", "passed"]] = None,
 ) -> tuple[GateVerdict, Optional[str], tuple[str, ...], tuple[PlanGateIssue, ...], Optional[str]]:
     if not spec.gates:
         return ("PASS", step.summary or spec.title or None, step.files, (), None)
+    eff_prior: Literal["pending", "active", "passed"] = (
+        prior_state
+        if prior_state is not None
+        else (step.state if step.state in ("pending", "active", "passed") else "active")
+    )
     req = PlanGateRequest(
         plan_dir=plan_dir,
         instance_id=step.instance_id,
@@ -472,6 +479,7 @@ def _evaluate_step_gates(
         outputs=spec.outputs,
         ledger_steps=ledger_steps,
         instance_key=step.instance_key,
+        prior_state=eff_prior,
     )
     worst: GateVerdict = "PASS"
     summary: Optional[str] = step.summary or None
@@ -950,6 +958,10 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
     model_lbl = _resolve_model_label(ctx, req.model)
 
     norm_init = normalize_single_frontier(ld.steps, on_resume_steps=on_resume_steps)
+    initial_states: dict[str, Literal["pending", "active", "passed"]] = {
+        s.instance_id: (s.state if s.state in ("pending", "active", "passed") else "active")
+        for s in norm_init
+    }
     cur_steps = list(_ensure_frontier_scaffolded(ctx, plan_u, rel, norm_init, model_lbl))
     cur_ledger = ParsedPlanLedger(ld.plan_name, ld.created_at, ld.parent_plan, tuple(cur_steps), ld.audit_log)
     if tuple(cur_steps) != ld.steps:
@@ -965,7 +977,9 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
         spec = step_specs.get(st.step_id)
         if spec is None:
             continue
-        verdict, _sum, _files, issues, _lbl = _evaluate_step_gates(ctx, plan_u, st, spec, tuple(cur_steps))
+        verdict, _sum, _files, issues, _lbl = _evaluate_step_gates(
+            ctx, plan_u, st, spec, tuple(cur_steps), prior_state="passed"
+        )
         if verdict != "PASS":
             cur_steps[idx] = LedgerStepSnapshot(
                 st.instance_id, st.step_id, st.param, st.instance_key, "pending", st.summary, st.files
@@ -1043,7 +1057,14 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
                 passed_notes=tuple(passed_notes),
             )
 
-        verdict, new_sum, new_files, issues, step_label = _evaluate_step_gates(ctx, plan_u, st, spec, tuple(cur_steps))
+        verdict, new_sum, new_files, issues, step_label = _evaluate_step_gates(
+            ctx,
+            plan_u,
+            st,
+            spec,
+            tuple(cur_steps),
+            prior_state=initial_states.get(st.instance_id, "active"),
+        )
         if verdict == "PASS":
             eff_sum = new_sum or st.summary
             eff_files = new_files if new_files else st.files
@@ -1445,7 +1466,9 @@ def _verify_plan_ready_for_archive(
         spec = step_specs.get(st.step_id)
         if spec is None:
             continue
-        verdict, _s, _f, issues, _lbl = _evaluate_step_gates(ctx, plan_u, st, spec, norm)
+        verdict, _s, _f, issues, _lbl = _evaluate_step_gates(
+            ctx, plan_u, st, spec, norm, prior_state="passed"
+        )
         if verdict != "PASS":
             detail = "; ".join(i.message for i in issues) or f"verdict={verdict}"
             raise YscbError(

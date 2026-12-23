@@ -1,6 +1,6 @@
 ---
 name: workflow-code-perf-loop
-description: 啟動不變性效能優化閉環工作流（code.perf-loop：前置自檢 → 自治實驗閉環 → 總驗收與審計處置），於 plans/ 留存契約與實驗日誌。觸發情境：在外部語意、Public API 與測試不變前提下進行可量化效能優化時。
+description: 啟動不變性效能優化閉環工作流（前置自檢、自治多輪效能實驗與總驗收審計），於 plans/ 留存契約與實驗日誌。觸發情境：在外部語意、Public API 與測試不變前提下進行可量化效能優化時。
 ---
 
 # 不變性效能優化閉環薄卡 (`code.perf-loop`)

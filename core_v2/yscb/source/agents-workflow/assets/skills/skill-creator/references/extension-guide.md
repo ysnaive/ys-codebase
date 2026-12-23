@@ -1,11 +1,11 @@
 # YSCB 2.0 技能與工作流擴充契約 (Extension Guide)
 
-本手冊供 @{skill}("skill-creator") 按需載入，收錄雙層物化架構、六大家族與 `kind`/`trigger` 契約、17 個基礎插槽地圖、10 大巨集正反寫法、專案與模組增量 JSON 範本及新建 Skill 檢核清單。
+本手冊供 @{skill}("skill-creator") 按需載入，收錄雙層物化架構、六大家族與 `kind`/`trigger` 契約、16 個基礎插槽地圖、10 大巨集正反寫法、專案與模組增量 JSON 範本及新建 Skill 檢核清單。
 
 ## 目錄 (Contents)
 
 - [1. 雙層空間、第一層扁平路徑與六大家族契約](#1-雙層空間第一層扁平路徑與六大家族契約)
-- [2. 核心 17 個基礎 Stage 1 插槽地圖 (17-Base-Slot Map)](#2-核心-17-個基礎-stage-1-插槽地圖-17-base-slot-map)
+- [2. 核心 16 個基礎 Stage 1 插槽地圖 (16-Base-Slot Map)](#2-核心-16-個基礎-stage-1-插槽地圖-16-base-slot-map)
 - [3. Core 2.0 十大巨集正反寫法對照表](#3-core-20-十大巨集正反寫法對照表)
 - [4. 專案三軌與模組工作流 JSON 增量範本](#4-專案三軌與模組工作流-json-增量範本)
 - [5. 新建 Skill 結構與品質檢核清單](#5-新建-skill-結構與品質檢核清單)
@@ -25,9 +25,9 @@
 
 ---
 
-## 2. 核心 17 個基礎 Stage 1 插槽地圖 (17-Base-Slot Map)
+## 2. 核心 16 個基礎 Stage 1 插槽地圖 (16-Base-Slot Map)
 
-執行 `@{task}("agents-workflow.list_cmd") slots` 可查得含領域模組擴充在內之完整插槽清單。`agents-workflow` 基座提供以下 **17 個標準插槽**（`AGENTS_SKILL_ROUTING` 與 `WORKFLOW_RESEARCH_SPECIALIZATIONS` 為 **`[表格列]`**，注入片段**必須**為合法 Markdown 表格列）：
+執行 `@{task}("agents-workflow.list_cmd") slots` 可查得含領域模組擴充在內之完整插槽清單。`agents-workflow` 基座提供以下 **16 個標準插槽**（`AGENTS_SKILL_ROUTING` 為 **`[表格列]`**，注入片段**必須**為合法 Markdown 表格列）：
 
 | 分類 | Token 名稱 | 宿主位置 | 結構屬性 | 注入用途 |
 | :--- | :--- | :--- | :---: | :--- |
@@ -39,15 +39,14 @@
 | **啟動與工具** | `HOW_TO_YSCB_MODULES` | `how-to-yscb/SKILL.md` | 段落區塊 | 已安裝模組之定位與黃金用法速查卡 |
 | **啟動與工具** | `HOW_TO_CONFIG_MODULES` | `how-to-config-yscb/SKILL.md` | 段落區塊 | 已安裝模組之組態健檢項目與手冊連結 |
 | **計畫與流轉** | `PLAN_PREFLIGHT_CHECKS` | `plan/SKILL.md` §2 | 段落區塊 | 領域立項與容器決策前檢補充 |
-| **計畫與流轉** | `PLAN_SELECTION_HINTS` | `plan/SKILL.md` §3 | 段落區塊 | 領域工作流選型與搭配提示（目錄由 `aw.workflows_catalog` 自動生成） |
+| **計畫與流轉** | `PLAN_SELECTION_HINTS` | `plan/SKILL.md` §2 | 段落區塊 | 領域工作流選型與單層階段手冊索引（完整動態目錄位於 `plan/references/workflow-catalog.md`） |
 | **計畫與流轉** | `WORKFLOW_DISCUSS_GUIDES` | `plan/references/discuss.md` | 段落區塊 | 領域專屬 `aw.discuss` 探針與確認項 |
 | **計畫與流轉** | `WORKFLOW_REVISION_GUIDES` | `plan/references/revision.md` | 段落區塊 | 領域專屬 `aw.revision` 快速修訂護欄 |
 | **計畫與流轉** | `AUTO_DOMAIN_RULES` | `auto/SKILL.md` §4 | 段落區塊 | 領域連續巡航驗收卡點與熔斷規則 |
-| **計畫與流轉** | `RESEARCH_EVIDENCE_GUIDES` | `plan/references/research.md` | 段落區塊 | 領域調研取證檢索與工具指引 |
-| **計畫與流轉** | `WORKFLOW_RESEARCH_SPECIALIZATIONS` | `workflow-research/SKILL.md` | **`[表格列]` (3 欄)** | 掛載領域特化調研工作流列（如 `code.research`） |
+| **計畫與流轉** | `RESEARCH_DOMAIN_GUIDES` | `plan/references/research.md` | 段落區塊 | 領域調研工具取證與反向核實補充指引 |
 | **文檔與元技能** | `STANDARDS_DOCS_DOMAIN_GUIDES` | `standards-docs/SKILL.md` | 段落區塊 | 領域專屬知識庫結構或內聯說明規範 |
 | **文檔與元技能** | `SKILL_CREATOR_STANDARDS` | `skill-creator/SKILL.md` | 段落區塊 | 專案建技命名、目錄或審查補充規約 |
-| **文檔與元技能** | `SKILL_OPTIMIZER_STANDARDS` | `skill-optimizer/SKILL.md` | 段落區塊 | 專案技能體檢與重構補充準則 |
+| **文檔與元技能** | `SKILL_AUDIT_STANDARDS` | `skill-audit/SKILL.md` | 段落區塊 | 專案技能審計補充準則 |
 
 ---
 

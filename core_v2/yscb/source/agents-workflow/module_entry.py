@@ -51,11 +51,11 @@ from agents_workflow.builtins_plan_hooks import (
     run_check_discuss,
     run_check_handoff,
     run_check_outputs,
-    run_check_research_analyze,
-    run_check_research_challenge,
     run_check_research_conclude,
-    run_check_research_evidence,
+    run_check_research_dive,
     run_check_research_frame,
+    run_check_research_scout,
+    run_check_research_verify,
     run_check_revision,
     run_check_sub_plan,
     run_check_todo,
@@ -285,17 +285,17 @@ class AgentsWorkflowModule(Module):
     def check_research_frame(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
         return run_check_research_frame(ctx, req)
 
-    @task(name="check_research_evidence", summary="Gate hook for aw.research-evidence", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
-    def check_research_evidence(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
-        return run_check_research_evidence(ctx, req)
+    @task(name="check_research_scout", summary="Gate hook for aw.research-scout", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_research_scout(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_research_scout(ctx, req)
 
-    @task(name="check_research_analyze", summary="Gate hook for aw.research-analyze", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
-    def check_research_analyze(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
-        return run_check_research_analyze(ctx, req)
+    @task(name="check_research_dive", summary="Gate hook for aw.research-dive", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_research_dive(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_research_dive(ctx, req)
 
-    @task(name="check_research_challenge", summary="Gate hook for aw.research-challenge", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
-    def check_research_challenge(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
-        return run_check_research_challenge(ctx, req)
+    @task(name="check_research_verify", summary="Gate hook for aw.research-verify", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_research_verify(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_research_verify(ctx, req)
 
     @task(name="check_research_conclude", summary="Gate hook for aw.research-conclude", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def check_research_conclude(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
