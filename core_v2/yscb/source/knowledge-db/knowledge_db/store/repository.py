@@ -124,7 +124,7 @@ def _refresh_corpus_count_watermarks(tx: WriteTransaction, active_model: str) ->
 
 def _purge_file_payload(tx: WriteTransaction, file_path: str) -> None:
     tx.execute(
-        "DELETE FROM postings WHERE symbol_id IN (SELECT symbol_id FROM symbols WHERE file_path = ?)",
+        "DELETE FROM postings WHERE sym_rowid IN (SELECT sym_rowid FROM symbols WHERE file_path = ?)",
         (file_path,),
     )
     tx.execute("DELETE FROM symbols WHERE file_path = ?", (file_path,))
@@ -345,7 +345,7 @@ class KdbRepository:
             fs_rows: list[tuple[str, str]] = []
             sym_rows: list[tuple[object, ...]] = []
             vec_rows: list[tuple[object, ...]] = []
-            post_rows: list[tuple[object, ...]] = []
+            raw_postings: list[tuple[str, str, int, int, int, int]] = []
             mdoc_rows: list[tuple[object, ...]] = []
             udoc_rows: list[tuple[object, ...]] = []
 
@@ -374,12 +374,12 @@ class KdbRepository:
                         )
                         reused_total += 1
                 for p in delta.postings:
-                    post_rows.append((p.term, p.symbol_id, p.f_name, p.f_sig, p.f_members, p.f_doc))
+                    raw_postings.append((p.term, p.symbol_id, p.f_name, p.f_sig, p.f_members, p.f_doc))
                 if delta.managed_doc is not None:
                     md = delta.managed_doc
                     mdoc_rows.append(
                         (
-                            md.file_path, md.target, md.doc_type, md.status,
+                            md.file_path, md.doc_type, md.status,
                             md.source_paths_json, md.related_docs_json, md.last_updated,
                             md.header_issues_json, md.doc_refs_json, md.content_hash,
                         )
@@ -405,17 +405,48 @@ class KdbRepository:
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     vec_rows,
                 )
-            if post_rows:
-                tx.executemany(
-                    "INSERT INTO postings (term, symbol_id, f_name, f_sig, f_members, f_doc) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    post_rows,
+            if raw_postings:
+                sym_rowid_map: dict[str, int] = {}
+                if bulk_clean_rebuild:
+                    for r in tx.query_all("SELECT symbol_id, sym_rowid FROM symbols"):
+                        sym_rowid_map[str(r[0])] = int(r[1])
+                else:
+                    posting_fps = tuple(dict.fromkeys(d.file_path for d in deltas if d.postings))
+                    for start in range(0, len(posting_fps), 200):
+                        chunk = posting_fps[start : start + 200]
+                        ph = ",".join("?" for _ in chunk)
+                        for r in tx.query_all(
+                            f"SELECT symbol_id, sym_rowid FROM symbols WHERE file_path IN ({ph})",
+                            chunk,
+                        ):
+                            sym_rowid_map[str(r[0])] = int(r[1])
+                missing_sids = tuple(
+                    dict.fromkeys(p[1] for p in raw_postings if p[1] not in sym_rowid_map)
                 )
+                for start in range(0, len(missing_sids), 200):
+                    chunk = missing_sids[start : start + 200]
+                    ph = ",".join("?" for _ in chunk)
+                    for r in tx.query_all(
+                        f"SELECT symbol_id, sym_rowid FROM symbols WHERE symbol_id IN ({ph})",
+                        chunk,
+                    ):
+                        sym_rowid_map[str(r[0])] = int(r[1])
+                post_rows = [
+                    (term, sym_rowid_map[sid], fn, fs, fm, fd)
+                    for term, sid, fn, fs, fm, fd in raw_postings
+                    if sid in sym_rowid_map
+                ]
+                if post_rows:
+                    tx.executemany(
+                        "INSERT INTO postings (term, sym_rowid, f_name, f_sig, f_members, f_doc) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        post_rows,
+                    )
             if mdoc_rows:
                 tx.executemany(
-                    "INSERT INTO managed_docs (file_path, target, doc_type, status, "
+                    "INSERT INTO managed_docs (file_path, doc_type, status, "
                     "source_paths_json, related_docs_json, last_updated, header_issues_json, "
-                    "doc_refs_json, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "doc_refs_json, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     mdoc_rows,
                 )
             if udoc_rows:
@@ -583,7 +614,7 @@ class KdbRepository:
         dim: int,
         heartbeat_ms: Optional[int] = None,
     ) -> int:
-        """Persist a micro-batch of ONNX float32 vectors via executemany in a short write tx."""
+        """Persist a micro-batch of ONNX float16 vectors via executemany in a short write tx."""
         if not rows and heartbeat_ms is None:
             return 0
         with self._db.write_transaction() as tx:
@@ -722,9 +753,9 @@ class KdbRepository:
             self._append_symbol_filters(where_parts, params, spaces=spaces, langs=langs, kinds=kinds, ftypes=ftypes)
 
             sql = (
-                "SELECT p.term, p.symbol_id, p.f_name, p.f_sig, p.f_members, p.f_doc, "
+                "SELECT p.term, s.symbol_id, p.f_name, p.f_sig, p.f_members, p.f_doc, "
                 "s.name, s.fqn, s.len_name, s.len_sig, s.len_members, s.len_doc "
-                "FROM postings p JOIN symbols s ON p.symbol_id = s.symbol_id "
+                "FROM postings p JOIN symbols s ON s.sym_rowid = p.sym_rowid "
                 f"WHERE {' AND '.join(where_parts)}"
             )
             rows = snap.query_all(sql, tuple(params))
@@ -885,7 +916,7 @@ class KdbRepository:
                     params_m.append(status)
                 w_sql = f" WHERE {' AND '.join(where_m)}" if where_m else ""
                 m_rows = snap.query_all(
-                    "SELECT d.file_path, d.target, d.doc_type, d.status, d.source_paths_json, "
+                    "SELECT d.file_path, d.doc_type, d.status, d.source_paths_json, "
                     f"d.related_docs_json, d.last_updated, d.header_issues_json FROM managed_docs d{w_sql} "
                     "ORDER BY d.file_path",
                     tuple(params_m),
@@ -893,18 +924,17 @@ class KdbRepository:
                 m_spaces = self._load_file_spaces_map(snap, tuple(str(r[0]) for r in m_rows))
                 for r in m_rows:
                     fp = str(r[0])
-                    issues = _parse_str_list_json(str(r[7]))
+                    issues = _parse_str_list_json(str(r[6]))
                     managed_out.append(
                         ManagedDocRecord(
                             file_path=fp,
                             spaces=m_spaces.get(fp, ()),
-                            target=str(r[1]),
-                            doc_type=str(r[2]),
-                            status=str(r[3]),
-                            source_paths=_parse_str_list_json(str(r[4])),
-                            related_docs=_parse_str_list_json(str(r[5])),
-                            last_updated=str(r[6]),
-                            has_header_error=bool(issues) or (str(r[7]).strip() not in ("", "[]")),
+                            doc_type=str(r[1]),
+                            status=str(r[2]),
+                            source_paths=_parse_str_list_json(str(r[3])),
+                            related_docs=_parse_str_list_json(str(r[4])),
+                            last_updated=str(r[5]),
+                            has_header_error=bool(issues) or (str(r[6]).strip() not in ("", "[]")),
                         )
                     )
 
@@ -943,22 +973,22 @@ class KdbRepository:
             if path_prefix:
                 norm_pref = _strip_dot_slash(path_prefix)
                 rows = snap.query_all(
-                    "SELECT file_path, target, doc_type, status, source_paths_json, related_docs_json, "
+                    "SELECT file_path, doc_type, status, source_paths_json, related_docs_json, "
                     "last_updated, header_issues_json, doc_refs_json, content_hash FROM managed_docs "
                     "WHERE file_path = ? OR file_path LIKE ? ORDER BY file_path",
                     (norm_pref, f"{norm_pref.rstrip('/')}/%"),
                 )
             else:
                 rows = snap.query_all(
-                    "SELECT file_path, target, doc_type, status, source_paths_json, related_docs_json, "
+                    "SELECT file_path, doc_type, status, source_paths_json, related_docs_json, "
                     "last_updated, header_issues_json, doc_refs_json, content_hash FROM managed_docs "
                     "ORDER BY file_path"
                 )
             out = tuple(
                 ManagedDocRow(
-                    file_path=str(r[0]), target=str(r[1]), doc_type=str(r[2]), status=str(r[3]),
-                    source_paths_json=str(r[4]), related_docs_json=str(r[5]), last_updated=str(r[6]),
-                    header_issues_json=str(r[7]), doc_refs_json=str(r[8]), content_hash=str(r[9]),
+                    file_path=str(r[0]), doc_type=str(r[1]), status=str(r[2]),
+                    source_paths_json=str(r[3]), related_docs_json=str(r[4]), last_updated=str(r[5]),
+                    header_issues_json=str(r[6]), doc_refs_json=str(r[7]), content_hash=str(r[8]),
                 )
                 for r in rows
             )

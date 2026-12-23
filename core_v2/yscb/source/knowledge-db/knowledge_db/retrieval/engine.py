@@ -175,7 +175,7 @@ class HybridRetrievalEngine:
 
         target_dim = 0
         for row in corpus_rows:
-            if row.dim > 0 and len(row.vector_blob) == row.dim * 4:
+            if row.dim > 0 and len(row.vector_blob) in (row.dim * 2, row.dim * 4):
                 target_dim = row.dim
                 break
         if target_dim <= 0:
@@ -187,9 +187,9 @@ class HybridRetrievalEngine:
         kinds: list[str] = []
         fexts: list[str] = []
         blobs: list[bytes] = []
-        expected_bytes = target_dim * 4
+        valid_byte_lens = (target_dim * 2, target_dim * 4)
         for row in corpus_rows:
-            if row.dim != target_dim or len(row.vector_blob) != expected_bytes:
+            if row.dim != target_dim or len(row.vector_blob) not in valid_byte_lens:
                 continue
             sym_ids.append(row.symbol_id)
             fpaths.append(row.file_path)

@@ -57,7 +57,7 @@
     {
       "token": "STANDARDS_DOCS_DOMAIN_GUIDES",
       "mode": "below",
-      "const": "- **託管文檔 Header 綁定與靜態檢核**：正式知識庫 `.md` 頂部應維護 `target`、`doc_type`、`status`、`source_paths`、`related_docs`、`last_updated` YAML Frontmatter，更新後執行 `@{task}(\"knowledge-db.docs_check\")` 確保零死鏈與零失效 `source_paths`（詳閱 @{skill}(\"manual-kdb\")）。"
+      "const": "- **託管文檔 Header 綁定與靜態檢核**：正式知識庫 `.md` 頂部應維護 `doc_type`、`status`、`source_paths`、`related_docs`、`last_updated` YAML Frontmatter，更新後執行 `@{task}(\"knowledge-db.docs_check\")` 確保零死鏈與零失效 `source_paths`（詳閱 @{skill}(\"manual-kdb\")）。"
     },
     {
       "token": "CODE_P04_GUIDES",

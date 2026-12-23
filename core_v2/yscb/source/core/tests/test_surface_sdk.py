@@ -12,7 +12,9 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from types import MappingProxyType
+from unittest import mock
 from typing import Literal, Annotated, ClassVar, Mapping, Optional, Sequence, TypeVar, cast, get_args, get_type_hints
 
 import core.execution.runtime as rt_mod
@@ -3264,6 +3266,25 @@ def _verify_a3_a4_union_config_visibility_and_scan(tmp_root: Path) -> None:
 
     inspector.add_task("check_a3_a4", _inspect_same_ws)
 
+    def _inspect_hot_scan_fast(ctx: TaskContext) -> dict[str, object]:
+        r_hot = ctx.call("core.space.scan", {"space_id": "mod_a/source", "force": False})
+        raw = r_hot.value if r_hot.ok else None
+        if isinstance(raw, (list, tuple)) and len(raw) == 1:
+            raw = raw[0]
+        if isinstance(raw, Mapping):
+            added = [str(p) for p in raw.get("added", [])]
+            modified = [str(p) for p in raw.get("modified", [])]
+            deleted = [str(p) for p in raw.get("deleted", [])]
+        elif raw is not None and hasattr(raw, "modified"):
+            added = [str(p) for p in getattr(raw, "added", ())]
+            modified = [str(p) for p in getattr(raw, "modified", ())]
+            deleted = [str(p) for p in getattr(raw, "deleted", ())]
+        else:
+            added, modified, deleted = [], [], []
+        return {"ok": r_hot.ok, "added": added, "modified": modified, "deleted": deleted}
+
+    inspector.add_task("check_hot_scan_fast", _inspect_hot_scan_fast)
+
     peer_mod = InMemoryModule("peer_probe")
 
     def _inspect_cross_ws(ctx: TaskContext) -> dict[str, object]:
@@ -3320,6 +3341,29 @@ def _verify_a3_a4_union_config_visibility_and_scan(tmp_root: Path) -> None:
             and xv.get("x_cfg_code") == "access_denied",
             f"Cross-workspace A3/A4 isolation broken: {xv}",
         )
+
+        # Hot scan (0 changes) and small delta (1 modified file) must NOT call SpaceRegistry.iter_files or iter_raw_files
+        time.sleep(0.03)
+        with (
+            mock.patch.object(k_main.space_registry, "iter_files", side_effect=AssertionError("unexpected iter_files in filter_caller_diff_batch")),
+            mock.patch.object(k_main.space_registry, "iter_raw_files", side_effect=AssertionError("unexpected iter_raw_files in filter_caller_diff_batch")),
+        ):
+            r_hot0 = k_main.dispatcher.invoke(
+                InvokeRequest(TaskId("inspector.check_hot_scan_fast"), {}, HostPath(ws_yscb), HostPath(ws_host))
+            )
+            check(
+                r_hot0.ok and isinstance(r_hot0.value, Mapping) and r_hot0.value.get("ok") is True and r_hot0.value.get("modified") == [],
+                f"0-change hot scan via filter_caller_diff_batch failed: {r_hot0}",
+            )
+            (ws_host / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+            time.sleep(0.03)
+            r_hot1 = k_main.dispatcher.invoke(
+                InvokeRequest(TaskId("inspector.check_hot_scan_fast"), {}, HostPath(ws_yscb), HostPath(ws_host))
+            )
+            check(
+                r_hot1.ok and isinstance(r_hot1.value, Mapping) and r_hot1.value.get("ok") is True and r_hot1.value.get("modified") == ["src/app.py"],
+                f"1-file hot scan via filter_caller_diff_batch failed: {r_hot1}",
+            )
     finally:
         k_peer.close()
         k_main.close()

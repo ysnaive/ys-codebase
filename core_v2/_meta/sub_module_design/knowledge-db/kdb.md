@@ -22,10 +22,10 @@
 
 1. **零號公理（100% 版控檔案衍生性 — Zeroth Axiom of Pure File Derivability）**：`knowledge-db` 絕不儲存任何脫離 Git 版控檔案的黑盒狀態或隱藏記憶庫。本機 `storage.local://knowledge-db/`（含 `index.db` 與本地 ONNX 模型快取）在任何時刻被整包刪除後，皆可 100% 由工作區源碼／Markdown 文檔、模組 `Contributes 2.0` 宣告、專案組態以及 Git 版控之 `storage://knowledge-db/lexicon.json` 無損重建。
 2. **純 `AST 2.0` 單向下游與 L1+L0 正交取數不變量**：`knowledge-db` **不直接訂閱 `SPACE_UPDATED_EVENT`**（避免與 `ast.bg_sync` 雙重搶跑），背景僅訂閱 `AST_INDEX_UPDATED_EVENT`；前景與冷啟動結合 `ctx.spaces.diff(space_id, consumer="knowledge-db")`（精確捕捉含「符號被刪空之空檔」與刪檔在內的所有檔案異動）與 L1 `AST_QUERY_NODES_REF(kinds=("file",), since_gen=acked_ast_gen, include_markup=True, sync=True, limit=0)` 定位髒檔集合，單趟透過 `ScopedVfs` 讀取髒檔 UTF-8 內容後，以 `inline_content` 按 `<= 256` 批次呼叫 L0 `AST_PARSE_FILES_REF(..., include_parts=True)` 一次取得每個符號之 `parts["doc"]` Span（透過 `span.slice_text` 切片；Markdown `section`/`doc_section` 則取 `parts["body"]` 與 `parts["signature"]`）、樹狀子成員 `children` 及 `.md` 圍欄外 `EdgeKind.REFERENCES` 引用邊（濾除 Frontmatter 行區間並保留 `edge.snippet` 供檢核 `file:///`）。
-3. **顯式 SQLite 四欄長度表徵與 `fqn` 無碰撞向量繼承不變量**：捨棄黑盒 SQLite `FTS5`，於 `index.db` 建立顯式四欄長度 `symbols(len_name, len_sig, len_members, len_doc)`、`postings(term, symbol_id, f_name, f_sig, f_members, f_doc) WITHOUT ROWID` 與原生 `float32 BLOB` `symbol_vectors` 表；符號上方插入行導致行號平移時，憑包含完整限定名之複合鍵 `(file_path, fqn, kind, text_hash, model_name)` 於 SQLite 內 $O(1)$ 原地繼承舊向量，徹底杜絕同檔並列／嵌套類別同名方法碰撞，零重複 ONNX 推論。
+3. **顯式 SQLite 四欄長度表徵與 `fqn` 無碰撞向量繼承不變量**：捨棄黑盒 SQLite `FTS5`，於 `index.db`（Schema v3）建立顯式 `VACUUM` 安全 `sym_rowid INTEGER PRIMARY KEY` 與四欄長度 `symbols(len_name, len_sig, len_members, len_doc)`、整數 `sym_rowid` 壓縮倒排表 `postings(term, sym_rowid, f_name, f_sig, f_members, f_doc) WITHOUT ROWID`（JOIN `symbols.sym_rowid` 取代長字串鍵重複儲存）與正規化 `float16 BLOB`（相容自動讀取舊 `float32 BLOB`）`symbol_vectors` 表；符號上方插入行導致行號平移時，憑包含完整限定名之複合鍵 `(file_path, fqn, kind, text_hash, model_name)` 於 SQLite 內 $O(1)$ 原地繼承舊向量，徹底杜絕同檔並列／嵌套類別同名方法碰撞，零重複 ONNX 推論。
 4. **雙源領域詞典邊界、雙向等價索引與查詢期零重建不變量**：領域詞典僅收錄**專案領域術語、核心概念、縮寫及中英同義／別名／關聯詞**，**嚴格排除 `DN-XX`（工程妥協防坑應直接寫於源碼 Docstring 或 `DESIGN_NOTES.md`）與 `DR-XX`（計畫局部決策紀錄）**；記憶體載入時自動為 `synonyms` 建立雙向對稱反向索引（`aliases` 維持單向展開）並套用 Max-Weight Retention（`1.0 > 0.6 > 0.25`），詞典編修 `0 ms` 免重建索引即時生效；切換 `embedding_model` 僅重算 `symbol_vectors` 表。
 5. **缺模型嚴格 `[GUARD]` 守衛與雙模輸出潔淨不變量**：當 `enable_vector_search=True` 且本地尚未下載對應 ONNX 權重時，`search` 絕不私自發起網路連線——透過 `SearchOutput.guard_notice` 承載顯式 `[GUARD]` 提示要求 Agent 停步請示開發者執行 `yscb kdb model download` 或關閉 `enable_vector_search`：於人類文字模式由 `SearchOutput.render_text()` 渲染於輸出頂部；於 `--json` 模式由 Core CLI 跳過 `render_text()` 並直接序列化 DTO 欄位，確保 `stdout` 100% 純淨 JSON 且無須改動 `core` 核心或讀取 CLI 內部 `CallerMode`。
-6. **零目錄結構假設之文檔雙表多空間分流與零誤報檢核不變量**：文檔治理不硬編碼任何 `docs/` 目錄樹規則，僅對納管空間內之 `.md`（剝離 UTF-8 BOM 與正規化 `\r\n` 後）檢視頂部 Frontmatter 是否含託管專屬簽章鍵（`target / doc_type / source_paths / related_docs`）分流寫入 `managed_docs` 或 `unmanaged_docs`（空間成員關係統一透過 `file_spaces` 多對多關聯，支援單檔跨多空間零覆蓋）；未託管文檔 100% 可搜尋且零報錯，已託管文檔僅執行 `D1`～`D4` 四條高確定性檢核。
+6. **零目錄結構假設之文檔雙表多空間分流與零誤報檢核不變量**：文檔治理不硬編碼任何 `docs/` 目錄樹規則，僅對納管空間內之 `.md`（剝離 UTF-8 BOM 與正規化 `\r\n` 後）檢視頂部 Frontmatter 是否含託管專屬簽章鍵（`doc_type / source_paths / related_docs`）分流寫入 `managed_docs` 或 `unmanaged_docs`（空間成員關係統一透過 `file_spaces` 多對多關聯，支援單檔跨多空間零覆蓋）；未託管文檔 100% 可搜尋且零報錯，已託管文檔僅執行 `D1`～`D4` 四條高確定性檢核。
 
 ### 1.3 四大不重疊宏觀業務範疇（Orthogonal Business Domains）
 
@@ -165,7 +165,7 @@ KDB_EXTENSION_POINTS: Final[tuple[ExtensionPointSpec[object], ...]] = (
       "related": ["BM25", "embedding", "hybrid_search"]
     },
     "ManagedDoc": {
-      "definition": "knowledge-db 2.0 以頂部 YAML Frontmatter 託管簽章鍵（target/doc_type/status/source_paths/related_docs/last_updated）識別之受管知識庫文檔，納入 D1~D4 一致性與漂移檢核。",
+      "definition": "knowledge-db 2.0 以頂部 YAML Frontmatter 託管簽章鍵（doc_type/source_paths/related_docs）與 status/last_updated 識別之受管知識庫文檔，納入 D1~D4 一致性與漂移檢核。",
       "synonyms": ["託管文檔", "受管文檔"],
       "related": ["SpaceWeights", "RRF"]
     },
@@ -466,7 +466,6 @@ class ManagedDocRecord:
 
     file_path: str
     spaces: tuple[str, ...]
-    target: str
     doc_type: str
     status: str
     source_paths: tuple[str, ...] = ()
@@ -523,7 +522,7 @@ class DocsListOutput(HumanRenderable):
                 sp_str = ",".join(doc.spaces)
                 lines.append(
                     f"    {doc.file_path} (spaces=[{sp_str}], type={doc.doc_type}, "
-                    f"status={doc.status}, target={doc.target!r}, sources={len(doc.source_paths)}){err_flag}"
+                    f"status={doc.status}, sources={len(doc.source_paths)}){err_flag}"
                 )
         if self.unmanaged:
             lines.append("  [Unmanaged Docs Inventory]")
@@ -789,7 +788,8 @@ KDB_INDEX_REF: Final[TaskRef[KdbIndexInput, KdbIndexOutput]] = TaskRef(
 
 ```sql
 CREATE TABLE IF NOT EXISTS symbols (
-    symbol_id       TEXT PRIMARY KEY,
+    sym_rowid       INTEGER PRIMARY KEY,
+    symbol_id       TEXT NOT NULL UNIQUE,
     file_path       TEXT NOT NULL,
     name            TEXT NOT NULL,
     fqn             TEXT NOT NULL,
@@ -804,11 +804,13 @@ CREATE TABLE IF NOT EXISTS symbols (
     len_sig         INTEGER NOT NULL DEFAULT 0,
     len_members     INTEGER NOT NULL DEFAULT 0,
     len_doc         INTEGER NOT NULL DEFAULT 0,
-    text_hash       TEXT NOT NULL
+    text_hash       TEXT NOT NULL,
+    file_ext        TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_path);
 CREATE INDEX IF NOT EXISTS idx_symbols_filter ON symbols(language, kind);
 CREATE INDEX IF NOT EXISTS idx_symbols_name_lower ON symbols(lower(name));
+CREATE INDEX IF NOT EXISTS idx_symbols_ext ON symbols(file_ext);
 
 CREATE TABLE IF NOT EXISTS file_spaces (
     file_path       TEXT NOT NULL,
@@ -819,14 +821,14 @@ CREATE INDEX IF NOT EXISTS idx_file_spaces_space ON file_spaces(space_id, file_p
 
 CREATE TABLE IF NOT EXISTS postings (
     term            TEXT NOT NULL,
-    symbol_id       TEXT NOT NULL,
+    sym_rowid       INTEGER NOT NULL,
     f_name          INTEGER NOT NULL DEFAULT 0,
     f_sig           INTEGER NOT NULL DEFAULT 0,
     f_members       INTEGER NOT NULL DEFAULT 0,
     f_doc           INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (term, symbol_id)
+    PRIMARY KEY (term, sym_rowid)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_postings_symbol ON postings(symbol_id);
+CREATE INDEX IF NOT EXISTS idx_postings_symbol ON postings(sym_rowid);
 
 CREATE TABLE IF NOT EXISTS symbol_vectors (
     symbol_id       TEXT PRIMARY KEY,
@@ -837,14 +839,13 @@ CREATE TABLE IF NOT EXISTS symbol_vectors (
     text_hash       TEXT NOT NULL,
     model_name      TEXT NOT NULL,
     dim             INTEGER NOT NULL,
-    vector_blob     BLOB NOT NULL
+    vector_blob     BLOB NOT NULL  -- canonical L2-normalized little-endian float16 (dim*2 bytes); reader auto-supports legacy float32 (dim*4 bytes)
 );
 CREATE INDEX IF NOT EXISTS idx_vectors_reuse ON symbol_vectors(file_path, fqn, kind, text_hash, model_name);
 CREATE INDEX IF NOT EXISTS idx_vectors_file ON symbol_vectors(file_path);
 
 CREATE TABLE IF NOT EXISTS managed_docs (
     file_path           TEXT PRIMARY KEY,
-    target              TEXT NOT NULL,
     doc_type            TEXT NOT NULL,
     status              TEXT NOT NULL,
     source_paths_json   TEXT NOT NULL DEFAULT '[]',
@@ -917,16 +918,16 @@ CREATE TABLE IF NOT EXISTS unmanaged_docs (
 
 1. **BOM/CRLF 正規化與頂部託管簽章判準**：
    - 解析任何 `.md` 前一律先執行 `text.lstrip("\ufeff").replace("\r\n", "\n")`（防止 Windows CRLF 或 UTF-8 BOM 導致託管文檔漏檢滑入未託管表），僅檢查檔案第 1 行起始之 `---\n ... \n---\n` Frontmatter 區塊。
-   - 定義託管專屬簽章鍵集合 $\mathcal{K}_{\text{managed}} = \{\text{target}, \text{doc\_type}, \text{source\_paths}, \text{related\_docs}\}$：
+   - 定義託管專屬簽章鍵集合 $\mathcal{K}_{\text{managed}} = \{\text{doc\_type}, \text{source\_paths}, \text{related\_docs}\}$：
      - **進入 `managed_docs`**：頂部 Frontmatter 含有 $\mathcal{K}_{\text{managed}}$ 中**任一鍵**（即使漏寫其他必填鍵或型態錯誤，亦強制留在 `managed_docs` 記錄 `D1_HEADER_SCHEMA` 錯誤，絕不滑入未託管表逃檢）。
      - **進入 `unmanaged_docs`**：無頂部 Frontmatter（`frontmatter_kind="none"`），或頂部 Frontmatter 完全不含 $\mathcal{K}_{\text{managed}}$（`frontmatter_kind="other"`，如 `SKILL.md` 的 `name / description`）。
 2. **`D1`～`D4` 四條確定性零誤報檢核規則（針對 `managed_docs`，讀取預存 `doc_refs_json` + L1 符號表）**：
-   - **`D1_HEADER_SCHEMA` (`ERROR`)**：檢核 `target` 非空字串、`doc_type` 屬於已註冊 `doc_types` 集合、`status` 屬於 `draft | active | deprecated | archived`、`source_paths` 與 `related_docs` 為字串陣列、`last_updated`（若有填）符合 `YYYY-MM-DD`。當 `status` 為 `deprecated` 或 `archived` 時，僅驗 `D1`，跳過 `D2`～`D4` 漂移阻斷。
+   - **`D1_HEADER_SCHEMA` (`ERROR`)**：檢核 `doc_type` 屬於已註冊 `doc_types` 集合、`status` 屬於 `draft | active | deprecated | archived`、`source_paths` 與 `related_docs` 為字串陣列、`last_updated`（若有填）符合 `YYYY-MM-DD`（其餘專案自訂擴充鍵如 `namespace`、`owner`、`target` 等均靜默容許）。當 `status` 為 `deprecated` 或 `archived` 時，僅驗 `D1`，跳過 `D2`～`D4` 漂移阻斷。
    - **`D2_SOURCE_PATH_MISSING` (`ERROR`)**：解析 `source_paths` 中每一筆路徑（剝離選配 `#Symbol` 尾綴後，支援 `SemanticUri` 與工作區相對檔案／目錄路徑），透過 `ScopedVfs` 驗證目標檔案或目錄真實存在。
    - **`D3_BROKEN_LINK_OR_ANCHOR` (`ERROR`)**：檢核 `related_docs` 及 `doc_refs_json` 記錄之圍欄外且位於 Frontmatter 之後的相對連結（依 `snippet.startswith("[")` 區分連結與反引號）：同時檢查 `target_expr` 與 `snippet`（因 `ast.refine_markdown` 會自 `target_expr` 剝除 `file:///`），禁止主機絕對路徑（`/workspace/...`、`C:\...`、`file:///`）；目標檔案必須存在。若連結帶 `#anchor`，以**確定性 GFM Slug 規則**（轉小寫、保留 Unicode 字母／數字／中日韓字元／連字號／底線／空白並剔除其餘標點、空白轉 `-`、同檔重複標題依出現序追加 `-1`、`-2`）比對目標 `.md` 標題集合（目標 `.md` 若位於非索引空間但檔案存在於工作區，自動透過 `ScopedVfs` 即時掃描圍欄外 `#` 標題列核驗，杜絕跨空間連結誤報）。
    - **`D4` 精準作用域符號漂移檢核（杜絕通用類別名、教學範例與外部庫誤報）**：
      - **`D4_BROKEN_SYMBOL_ANCHOR` (`ERROR`)**：凡於 `source_paths` 或 Markdown 連結顯式寫明 `path/to/file.py#QualifiedSymbol` 者，透過 `AST_QUERY_NODES_REF(files=(path,), limit=0)` 查詢該檔符號集合，缺席即報 `ERROR`。
-     - **`D4_STALE_MEMBER_REF` (`WARN`，傳入 `--strict` 時升為 `ERROR`)**：針對 `doc_refs_json` 內圍欄外正文反引號 `` `Prefix.member` ``（依 `snippet.startswith("`")` 識別），僅在以下高確定性作用域內檢查：收集本篇 `source_paths` 中**「顯式單檔綁定」內定義之型別**，以及**「目錄綁定」內全目錄唯一且非歧義之型別**（若某目錄下存在多個同名型別則不納入隱式反引號比對）；唯獨當 `Prefix` 命中上述自有型別集合，且該型別本身及透過 **`AST_TRAVERSE_EDGES_REF(direction=OUT, edge_kinds=(INHERITS, IMPLEMENTS, MERGES_WITH))`** 展開之繼承／分部祖先鏈（以 `AST_QUERY_NODES_REF(files=...)` 比對 `scope_path` 取得扁平節點成員）下均不存在名為 `member` 之成員時方才報 `WARN`。
+     - **`D4_STALE_MEMBER_REF` (`WARN`，傳入 `--strict` 時升為 `ERROR`)**：針對 `doc_refs_json` 內圍欄外正文反引號 `` `Prefix.member` ``（依 `snippet.startswith("`")` 識別；凡含路徑分隔符 `/`、`\` 或末段副檔名命中常見檔案副檔名集合如 `.cs`、`.py`、`.md`、`.json` 等之檔名標記如 `` `DagSolver.cs` ``、`` `AssetManagerModule.DirtySave.cs` ``、`` `README.md` `` 一律直接略過），僅在以下高確定性作用域內檢查：收集本篇 `source_paths` 中**「顯式單檔綁定」內定義之型別**，以及**「目錄綁定」內全目錄唯一且非歧義之型別**（若某目錄下存在多個同名型別則不納入隱式反引號比對）；唯獨當 `Prefix` 命中上述自有型別集合，且該型別本身及透過 **`AST_TRAVERSE_EDGES_REF(direction=OUT, edge_kinds=(INHERITS, IMPLEMENTS, MERGES_WITH))`** 展開之繼承／分部祖先鏈（以 `AST_QUERY_NODES_REF(files=...)` 比對 `scope_path` 取得扁平節點成員）下均不存在名為 `member` 之成員時方才報 `WARN`。
 
 ## 6. 與 `agents-workflow 2.0` 正交咬合契約
 
@@ -993,7 +994,7 @@ CREATE TABLE IF NOT EXISTS unmanaged_docs (
     {
       "token": "DOCUMENTATION_DOMAIN_GUIDES",
       "mode": "below",
-      "const": "- **託管文檔 Header 綁定與靜態檢核**：正式知識庫 `.md` 頂部應維護 `target`、`doc_type`、`status`、`source_paths`、`related_docs`、`last_updated` YAML Frontmatter，更新後執行 `@{task}(\"knowledge-db.docs_check\")` 確保零死鏈與零失效 `source_paths`。"
+      "const": "- **託管文檔 Header 綁定與靜態檢核**：正式知識庫 `.md` 頂部應維護 `doc_type`、`status`、`source_paths`、`related_docs`、`last_updated` YAML Frontmatter，更新後執行 `@{task}(\"knowledge-db.docs_check\")` 確保零死鏈與零失效 `source_paths`。"
     },
     {
       "token": "CODE_P04_GUIDES",

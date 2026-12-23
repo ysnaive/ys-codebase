@@ -171,12 +171,75 @@ _BUILTIN_WORKSPACE_EXCLUDE: Final[tuple[str, ...]] = (
 
 _WILDCARD_INC_TOKENS: Final[frozenset[str]] = frozenset({"*", "**", "**/*"})
 
+_FAST_HOST_ROOT_CONTROL_FILENAMES: Final[frozenset[str]] = frozenset(
+    {"yscb.config.json", "yscb.config.local.json", "yscb.py", ".gitignore", ".yscbignore"}
+)
+_FAST_YSCB_PROTECTED_FIRST: Final[frozenset[str]] = frozenset(
+    {
+        ".modules",
+        ".build",
+        ".mirror",
+        ".snapshots",
+        ".temp",
+        ".venv",
+        ".yscbignore",
+        "yscb.config.json",
+        "yscb.config.local.json",
+    }
+)
+_FAST_YSCB_PROTECTED_TWO_SEG: Final[frozenset[str]] = frozenset(
+    {
+        "config/core",
+        "config.local/core",
+        "storage/core",
+        "storage.local/core",
+        ".cache/core",
+        ".cache/locks",
+        ".cache/daemon",
+        ".cache/wheels",
+        "source/core",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _SpcPathPrefix:
+    """預計算 POSIX 絕對路徑前綴與正規化鍵，避免掃描熱路徑反覆呼叫 Path.relative_to()。Post-init Invariants：frozen 唯讀無 I/O。"""
+    exact: str
+    prefix: str
+    prefix_len: int
+    norm_exact: str
+    norm_prefix: str
+    depth: int
+
+
+@dataclass(frozen=True, slots=True)
+class _SpcFastControlRoots:
+    """預計算控制面根路徑前綴表，供熱路徑零 Path.relative_to() 保留區判定。Post-init Invariants：frozen 唯讀無 I/O。"""
+    yscb: Optional[_SpcPathPrefix]
+    host: Optional[_SpcPathPrefix]
+    proj: Optional[_SpcPathPrefix]
+    proj_under_yscb: bool
+    authorized_readonly_schemes: Mapping[str, frozenset[str]]
+
+
+@dataclass(frozen=True, slots=True)
+class _SpcWalkEntry:
+    """單次走訪入口之預計算不可變結構，供高速深度挑選與座標建構。Post-init Invariants：frozen 唯讀無 I/O。"""
+    uri: SemanticUri
+    host_path: HostPath
+    prefix: _SpcPathPrefix
+    name: str
+    under_yscb: bool
+
 
 @dataclass(frozen=True, slots=True)
 class _SpcResolvedEntry:
-    """編譯期入口綁定紀錄，封裝 SemanticUri 與解析後 HostPath（越界或未掛載為 None）。Post-init Invariants：frozen 無鎖無開啟資源。"""
+    """編譯期入口綁定紀錄，封裝 SemanticUri、HostPath 與預計算前綴（越界或未掛載為 None）。Post-init Invariants：frozen 無鎖無開啟資源。"""
     uri: SemanticUri
     host_path: Optional[HostPath]
+    prefix: Optional[_SpcPathPrefix] = None
+    under_yscb: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,13 +269,14 @@ class SpcRawFileRecord:
 
 @dataclass(frozen=True, slots=True)
 class _SpcRegistrySnapshot:
-    """SpaceRegistry 不可變全景快照，含拓樸規格、編譯映射、Blake2b 雜湊與控制根。Post-init Invariants：由 _lock 保護切換，唯讀免釋放。"""
+    """SpaceRegistry 不可變全景快照，含拓樸規格、編譯映射、Blake2b 雜湊、控制根與預計算前綴。Post-init Invariants：由 _lock 保護切換，唯讀免釋放。"""
     ordered_specs: tuple[SpaceSpec, ...]
     compiled_by_id: Mapping[SpaceId, _SpcCompiledSpace]
     config_hashes: Mapping[SpaceId, str]
     proj_root: Optional[HostPath]
     control_roots: SpcControlPlaneRoots
     dynamic_specs: tuple[SpaceSpec, ...]
+    fast_roots: _SpcFastControlRoots
 
 
 def spc_ensure_space_tables(db: ModuleDatabase) -> None:
@@ -449,6 +513,168 @@ def _has_ignored_space_segments(cand_path: Path, base_path: Path, *, is_dir: boo
     return False
 
 
+def _make_path_prefix(hp: HostPath) -> _SpcPathPrefix:
+    """將 HostPath 轉為預計算 _SpcPathPrefix 供熱路徑零 Path.relative_to() 運算，無 I/O -> 回傳 _SpcPathPrefix。"""
+    raw = hp.path.as_posix()
+    exact = raw
+    prefix = raw if raw.endswith("/") else f"{raw}/"
+    norm_exact = os.path.normcase(exact).replace("\\", "/") if IS_WINDOWS else exact
+    norm_prefix = os.path.normcase(prefix).replace("\\", "/") if IS_WINDOWS else prefix
+    return _SpcPathPrefix(
+        exact=exact,
+        prefix=prefix,
+        prefix_len=len(prefix),
+        norm_exact=norm_exact,
+        norm_prefix=norm_prefix,
+        depth=len(hp.path.parts),
+    )
+
+
+def _rel_posix_from_prefix(target_posix: str, target_norm: str, base: _SpcPathPrefix) -> Optional[str]:
+    """純字串前綴計算相對 POSIX 路徑；相等回傳 ''，非子路徑回傳 None（等價 spc_compute_rel_str）。"""
+    if IS_WINDOWS:
+        if target_norm == base.norm_exact:
+            return ""
+        if target_norm.startswith(base.norm_prefix):
+            if len(base.norm_prefix) == base.prefix_len and len(target_norm) == len(target_posix):
+                return target_posix[base.prefix_len:].rstrip("/")
+            return spc_compute_rel_str(Path(target_posix), Path(base.exact))
+        return None
+    if target_posix == base.exact:
+        return ""
+    if target_posix.startswith(base.prefix):
+        return target_posix[base.prefix_len:].rstrip("/")
+    return None
+
+
+def _build_fast_control_roots(control_roots: SpcControlPlaneRoots) -> _SpcFastControlRoots:
+    """由 SpcControlPlaneRoots 預計算 _SpcFastControlRoots 前綴表，無 I/O -> 回傳 _SpcFastControlRoots。"""
+    yscb_pfx = _make_path_prefix(control_roots.yscb_root) if control_roots.yscb_root is not None else None
+    host_pfx = _make_path_prefix(control_roots.host_dir) if control_roots.host_dir is not None else None
+    proj_pfx = _make_path_prefix(control_roots.proj_root) if control_roots.proj_root is not None else None
+    proj_under_yscb = bool(
+        yscb_pfx is not None
+        and proj_pfx is not None
+        and _rel_posix_from_prefix(proj_pfx.exact, proj_pfx.norm_exact, yscb_pfx) is not None
+    )
+    return _SpcFastControlRoots(
+        yscb=yscb_pfx,
+        host=host_pfx,
+        proj=proj_pfx,
+        proj_under_yscb=proj_under_yscb,
+        authorized_readonly_schemes=control_roots.authorized_readonly_schemes,
+    )
+
+
+def _fast_is_foreign_yscb_subtree(
+    rel_yscb: str,
+    owner: str,
+    *,
+    is_readonly_space: bool,
+    authorized_schemes: frozenset[str],
+) -> bool:
+    """判定非 'core' 於 rel_yscb 是否觸及他模組私有區或唯讀禁鎖子樹，無 I/O -> 越界回傳 True。"""
+    if owner == "core":
+        return False
+    parts = [p for p in rel_yscb.split("/") if p]
+    if not parts:
+        return True
+    area = parts[0].lower()
+    sub_owner = parts[1] if len(parts) >= 2 else ""
+    if area in ("config.local", "storage.local"):
+        if owner in ("", "project") or not sub_owner or sub_owner != owner:
+            return True
+    elif area == ".cache":
+        if is_readonly_space and owner in ("", "project"):
+            return True
+        if owner not in ("", "project") and (not sub_owner or sub_owner != owner):
+            return True
+    elif area == "config":
+        if is_readonly_space:
+            return True
+        if owner not in ("", "project") and (not sub_owner or sub_owner != owner):
+            return True
+    elif area == "storage":
+        if is_readonly_space and (owner in ("", "project") or not sub_owner or sub_owner != owner):
+            return True
+    elif area == "source":
+        if is_readonly_space and ("module.source" not in authorized_schemes) and (
+            owner in ("", "project") or not sub_owner or sub_owner != owner
+        ):
+            return True
+    return False
+
+
+def _fast_is_control_plane_reserved(
+    cand_posix: str,
+    cand_norm: str,
+    cand_name: str,
+    roots: _SpcFastControlRoots,
+    *,
+    entry_under_yscb: bool,
+    owner: Optional[str],
+    is_readonly_space: bool,
+) -> bool:
+    """以預計算字串前綴判定候選路徑是否屬控制面保留區（等價 spc_is_control_plane_reserved_path），無 I/O -> 回傳 bool。"""
+    if roots.yscb is not None:
+        rel_yscb = _rel_posix_from_prefix(cand_posix, cand_norm, roots.yscb)
+        if rel_yscb is not None:
+            is_flat_or_sub_proj = bool(
+                roots.proj_under_yscb
+                and roots.proj is not None
+                and _rel_posix_from_prefix(cand_posix, cand_norm, roots.proj) is not None
+            )
+            if not is_flat_or_sub_proj and not entry_under_yscb:
+                return True
+            owner_auth: frozenset[str] = (
+                roots.authorized_readonly_schemes.get(owner, frozenset())
+                if (is_readonly_space and owner and owner not in ("core", "project"))
+                else frozenset()
+            )
+            norm_rel = rel_yscb.lower()
+            slash_idx = norm_rel.find("/")
+            norm_first = norm_rel if slash_idx == -1 else norm_rel[:slash_idx]
+            if norm_first.startswith((".staging_", ".tmp_")) or norm_first in _FAST_YSCB_PROTECTED_FIRST:
+                return True
+            if slash_idx != -1:
+                rest_rel = norm_rel[slash_idx + 1 :]
+                slash2 = rest_rel.find("/")
+                norm_second = rest_rel if slash2 == -1 else rest_rel[:slash2]
+                two_seg = f"{norm_first}/{norm_second}"
+                if two_seg in _FAST_YSCB_PROTECTED_TWO_SEG:
+                    if not (is_readonly_space and ("module.source" in owner_auth) and two_seg == "source/core"):
+                        return True
+            if norm_rel == "":
+                if not is_flat_or_sub_proj:
+                    return True
+            elif owner is not None and _fast_is_foreign_yscb_subtree(
+                rel_yscb,
+                owner,
+                is_readonly_space=is_readonly_space,
+                authorized_schemes=owner_auth,
+            ):
+                return True
+    name_nc = os.path.normcase(cand_name) if IS_WINDOWS else cand_name
+    if roots.host is not None:
+        rel_host = _rel_posix_from_prefix(cand_posix, cand_norm, roots.host)
+        if rel_host:
+            if "/" not in rel_host and name_nc in _FAST_HOST_ROOT_CONTROL_FILENAMES:
+                return True
+            host_chk = rel_host.lower() if IS_WINDOWS else rel_host
+            if ".git" in host_chk and any(seg == ".git" for seg in host_chk.split("/") if seg):
+                return True
+    if roots.proj is not None:
+        rel_proj = _rel_posix_from_prefix(cand_posix, cand_norm, roots.proj)
+        if rel_proj:
+            if "/" not in rel_proj and name_nc == ".gitignore":
+                return True
+            if roots.proj != roots.host:
+                proj_chk = rel_proj.lower() if IS_WINDOWS else rel_proj
+                if ".git" in proj_chk and any(seg == ".git" for seg in proj_chk.split("/") if seg):
+                    return True
+    return False
+
+
 def _compute_space_rel_path(
     file_abs: HostPath,
     entry_abs: HostPath,
@@ -535,14 +761,124 @@ def _preset_has_potential_descendant_exemption(
     return False
 
 
-def _is_dir_pruned_for_space(
-    compiled: _SpcCompiledSpace,
-    dir_abs: HostPath,
-    entry_abs: HostPath,
-    proj_root: Optional[HostPath],
-) -> bool:
-    """接收編譯空間、目錄與入口 HostPath 及 proj_root -> 建構目錄座標判定是否命中 exclude 或無豁免 negated_presets，無 I/O -> 回傳剪枝 bool。"""
-    coords = spc_build_candidate_coords(dir_abs, entry_abs, proj_root, is_dir=True)
+def _fast_build_candidate_coords(
+    cand_posix: str,
+    cand_norm: str,
+    cand_name: str,
+    entry_pfx: _SpcPathPrefix,
+    proj_pfx: Optional[_SpcPathPrefix],
+    *,
+    is_dir: bool,
+) -> SpcCandidateCoords:
+    """以預計算前綴建構 SpcCandidateCoords（等價 spc_build_candidate_coords，零 Path.relative_to()），無 I/O -> 回傳 SpcCandidateCoords。"""
+    norm_abs = cand_norm.rstrip("/")
+    proj_rel_raw = _rel_posix_from_prefix(cand_posix, cand_norm, proj_pfx) if proj_pfx is not None else None
+    if proj_rel_raw is None:
+        proj_rel: Optional[str] = None
+    elif IS_WINDOWS:
+        proj_rel = os.path.normcase(proj_rel_raw).replace("\\", "/")
+    else:
+        proj_rel = proj_rel_raw.replace("\\", "/")
+
+    ent_rel_raw = _rel_posix_from_prefix(cand_posix, cand_norm, entry_pfx)
+    norm_fname = os.path.normcase(cand_name) if IS_WINDOWS else cand_name
+    if ent_rel_raw is None:
+        ent_rel = ""
+    elif ent_rel_raw == "" and not is_dir:
+        ent_rel = norm_fname
+    elif IS_WINDOWS:
+        ent_rel = os.path.normcase(ent_rel_raw).replace("\\", "/")
+    else:
+        ent_rel = ent_rel_raw.replace("\\", "/")
+
+    if ent_rel == proj_rel:
+        if ent_rel:
+            raw_parts = [s for s in ent_rel.split("/") if s]
+            dir_segs = raw_parts if is_dir else raw_parts[:-1]
+        else:
+            dir_segs = []
+    else:
+        dir_segs = []
+        for rel_src in (ent_rel, proj_rel):
+            if not rel_src:
+                continue
+            raw_parts = [s for s in rel_src.split("/") if s]
+            anc_parts = raw_parts if is_dir else raw_parts[:-1]
+            for seg in anc_parts:
+                if seg not in dir_segs:
+                    dir_segs.append(seg)
+    if is_dir:
+        parts = tuple(dir_segs)
+    else:
+        parts = (*dir_segs, norm_fname) if norm_fname else tuple(dir_segs)
+
+    is_proj_anc = False
+    if is_dir and proj_pfx is not None and proj_rel_raw is None:
+        dir_cmp_pfx = cand_norm if cand_norm.endswith("/") else f"{cand_norm}/"
+        is_proj_anc = proj_pfx.norm_exact != cand_norm and proj_pfx.norm_exact.startswith(dir_cmp_pfx)
+    return SpcCandidateCoords(
+        norm_abs=norm_abs,
+        project_rel=proj_rel,
+        entry_rel=ent_rel,
+        parts=parts,
+        is_dir=is_dir,
+        is_project_ancestor=is_proj_anc,
+    )
+
+
+def _compute_space_rel_path_fast(
+    file_posix: str,
+    file_norm: str,
+    file_name: str,
+    entry: _SpcWalkEntry,
+    proj_pfx: Optional[_SpcPathPrefix],
+) -> Optional[SpacePath]:
+    """純字串前綴計算 SpacePath（等價 _compute_space_rel_path，零 Path.relative_to()），無 I/O -> 回傳 SpacePath 或 None。"""
+    if proj_pfx is not None:
+        rel_proj = _rel_posix_from_prefix(file_posix, file_norm, proj_pfx)
+        if rel_proj:
+            try:
+                return SpacePath.parse(rel_proj)
+            except ValueError:
+                pass
+    rel_ent = _rel_posix_from_prefix(file_posix, file_norm, entry.prefix)
+    if rel_ent == "":
+        try:
+            return SpacePath.parse(file_name)
+        except ValueError:
+            return None
+    if rel_ent:
+        prefix = entry.name
+        if not is_valid_relative_segment(prefix):
+            prefix = entry.uri.scheme.replace(".", "_")
+        cand_rel = f"{prefix}/{rel_ent}" if is_valid_relative_segment(prefix) else rel_ent
+        try:
+            return SpacePath.parse(cand_rel)
+        except ValueError:
+            return None
+    return None
+
+
+def _select_deepest_walk_entry(
+    cand_posix: str,
+    cand_norm: str,
+    default_entry: _SpcWalkEntry,
+    all_entries: Sequence[_SpcWalkEntry],
+) -> _SpcWalkEntry:
+    """純字串前綴挑選涵蓋候選路徑之最深 _SpcWalkEntry，無 I/O -> 回傳最深 _SpcWalkEntry。"""
+    best = default_entry
+    best_depth = default_entry.prefix.depth
+    for cand in all_entries:
+        if cand.prefix.depth <= best_depth:
+            continue
+        if _rel_posix_from_prefix(cand_posix, cand_norm, cand.prefix) is not None:
+            best = cand
+            best_depth = cand.prefix.depth
+    return best
+
+
+def _is_dir_pruned_coords(compiled: _SpcCompiledSpace, coords: SpcCandidateCoords) -> bool:
+    """依已建構目錄座標判定是否命中 exclude 或無豁免 negated_presets，無 I/O -> 回傳剪枝 bool。"""
     if compiled.compiled_exclude.matches_fast(coords):
         return True
     for neg_preset in compiled.negated_presets:
@@ -553,6 +889,27 @@ def _is_dir_pruned_for_space(
     return False
 
 
+def _is_file_matched_coords(compiled: _SpcCompiledSpace, coords: SpcCandidateCoords) -> bool:
+    """依已建構檔案座標判定自身規則 exclude -> negated_presets -> include，無 I/O -> 回傳匹配 bool。"""
+    if compiled.compiled_exclude.matches_fast(coords):
+        return False
+    for neg_preset in compiled.negated_presets:
+        if _matches_preset_space_fast(neg_preset, coords):
+            return False
+    return compiled.compiled_include.matches_fast(coords)
+
+
+def _is_dir_pruned_for_space(
+    compiled: _SpcCompiledSpace,
+    dir_abs: HostPath,
+    entry_abs: HostPath,
+    proj_root: Optional[HostPath],
+) -> bool:
+    """接收編譯空間、目錄與入口 HostPath 及 proj_root -> 建構目錄座標判定是否命中 exclude 或無豁免 negated_presets，無 I/O -> 回傳剪枝 bool。"""
+    coords = spc_build_candidate_coords(dir_abs, entry_abs, proj_root, is_dir=True)
+    return _is_dir_pruned_coords(compiled, coords)
+
+
 def _is_file_matched_in_own_space(
     compiled: _SpcCompiledSpace,
     file_abs: HostPath,
@@ -561,12 +918,7 @@ def _is_file_matched_in_own_space(
 ) -> bool:
     """接收編譯空間、檔案與入口 HostPath 及 proj_root -> 純記憶體依 exclude -> negated_presets -> include 判定自身規則，無 I/O -> 回傳匹配 bool。"""
     coords = spc_build_candidate_coords(file_abs, entry_abs, proj_root, is_dir=False)
-    if compiled.compiled_exclude.matches_fast(coords):
-        return False
-    for neg_preset in compiled.negated_presets:
-        if _matches_preset_space_fast(neg_preset, coords):
-            return False
-    return compiled.compiled_include.matches_fast(coords)
+    return _is_file_matched_coords(compiled, coords)
 
 
 def _explain_file_in_own_entry(
@@ -687,6 +1039,7 @@ def _compile_all_spaces(
         proj_root=proj_root,
         authorized_readonly_schemes=frozen_auth,
     )
+    fast_roots = _build_fast_control_roots(control_roots)
 
     compiled_map: dict[SpaceId, _SpcCompiledSpace] = {}
 
@@ -820,15 +1173,24 @@ def _compile_all_spaces(
 
         is_ro_space = sid.name == "readonly"
         sp_auth = frozen_auth.get(sid.owner, frozenset()) if is_ro_space else frozenset()
-        resolved_ents = tuple(
-            _SpcResolvedEntry(
-                uri=ent_u,
-                host_path=_resolve_uri_safe(
-                    vfs, ent_u, sid.owner, is_readonly_space=is_ro_space, authorized_schemes=sp_auth
-                ),
+        resolved_ent_list: list[_SpcResolvedEntry] = []
+        for ent_u in spec.entries:
+            ent_hp = _resolve_uri_safe(
+                vfs, ent_u, sid.owner, is_readonly_space=is_ro_space, authorized_schemes=sp_auth
             )
-            for ent_u in spec.entries
-        )
+            if ent_hp is not None:
+                ent_pfx = _make_path_prefix(ent_hp)
+                ent_under_yscb = bool(
+                    fast_roots.yscb is not None
+                    and _rel_posix_from_prefix(ent_pfx.exact, ent_pfx.norm_exact, fast_roots.yscb) is not None
+                )
+            else:
+                ent_pfx = None
+                ent_under_yscb = False
+            resolved_ent_list.append(
+                _SpcResolvedEntry(uri=ent_u, host_path=ent_hp, prefix=ent_pfx, under_yscb=ent_under_yscb)
+            )
+        resolved_ents = tuple(resolved_ent_list)
         space_uri_resolver: Callable[[SemanticUri, str], Optional[HostPath]] = (
             lambda u, o, _ro=is_ro_space, _a=sp_auth: _resolve_uri_safe(
                 vfs, u, o, is_readonly_space=_ro, authorized_schemes=_a
@@ -930,6 +1292,7 @@ def _compile_all_spaces(
         proj_root=proj_root,
         control_roots=control_roots,
         dynamic_specs=tuple(dynamic_specs),
+        fast_roots=fast_roots,
     )
 
 
@@ -1057,26 +1420,280 @@ def _load_dynamic_specs_from_db(db: ModuleDatabase) -> tuple[SpaceSpec, ...]:
     return _parse_dynamic_spec_rows(rows)
 
 
+def _verify_walked_ancestor_relation(
+    walk_ent_hp: HostPath,
+    walk_ent_pfx: _SpcPathPrefix,
+    neg_ent_hp: HostPath,
+    neg_ent_pfx: _SpcPathPrefix,
+    anc_cache: dict[tuple[str, str], tuple[bool, bool]],
+) -> tuple[bool, bool]:
+    """驗證 neg_ent_hp 相對已走訪入口 walk_ent_hp 之無連結與無忽略段關係並快取，回傳 (no_symlink, no_ignored_seg)。"""
+    if neg_ent_pfx.norm_exact == walk_ent_pfx.norm_exact:
+        return (True, True)
+    if _rel_posix_from_prefix(neg_ent_pfx.exact, neg_ent_pfx.norm_exact, walk_ent_pfx) is not None:
+        return (True, True)
+    key = (walk_ent_pfx.norm_exact, neg_ent_pfx.norm_exact)
+    cached = anc_cache.get(key)
+    if cached is not None:
+        return cached
+    if _has_intervening_symlink(walk_ent_hp.path, neg_ent_hp.path):
+        res = (False, False)
+    elif _has_ignored_space_segments(walk_ent_hp.path, neg_ent_hp.path, is_dir=True):
+        res = (True, False)
+    else:
+        res = (True, True)
+    anc_cache[key] = res
+    return res
+
+
+def _neg_space_covers_entire_dir(
+    neg_comp: _SpcCompiledSpace,
+    compiled_by_id: Mapping[SpaceId, _SpcCompiledSpace],
+    parent_owner: str,
+    parent_excludes_git: bool,
+    dir_posix: str,
+    dir_norm: str,
+    dir_name: str,
+    fast_roots: _SpcFastControlRoots,
+    walk_ent: _SpcWalkEntry,
+    anc_cache: dict[tuple[str, str], tuple[bool, bool]],
+    coords_cache: dict[_SpcPathPrefix, SpcCandidateCoords],
+) -> bool:
+    """保守判定 neg_comp 是否保證匹配 dir_posix 下全部後代常規檔（無子孫豁免且無控制面偏差），供目錄級剪枝使用 -> 回傳 bool。"""
+    if neg_comp.neg_compose:
+        return False
+    neg_sid = neg_comp.spec.space_id
+    cp_safe = True
+    if neg_sid.owner != "core":
+        dir_cmp_pfx = dir_norm if dir_norm.endswith("/") else f"{dir_norm}/"
+        if fast_roots.proj is not None and (
+            dir_norm == fast_roots.proj.norm_exact or fast_roots.proj.norm_exact.startswith(dir_cmp_pfx)
+        ):
+            cp_safe = False
+        elif fast_roots.host is not None and (
+            dir_norm == fast_roots.host.norm_exact or fast_roots.host.norm_exact.startswith(dir_cmp_pfx)
+        ):
+            cp_safe = False
+        elif parent_owner == "core" and not parent_excludes_git:
+            cp_safe = False
+        elif fast_roots.yscb is not None:
+            if (
+                _rel_posix_from_prefix(dir_posix, dir_norm, fast_roots.yscb) is not None
+                or fast_roots.yscb.norm_exact.startswith(dir_cmp_pfx)
+            ):
+                cp_safe = False
+
+    if cp_safe:
+        for res_ent in neg_comp.resolved_entries:
+            ent_hp = res_ent.host_path
+            ent_pfx = res_ent.prefix
+            if ent_hp is None or ent_pfx is None:
+                continue
+            if _rel_posix_from_prefix(dir_posix, dir_norm, ent_pfx) is None:
+                continue
+            no_sym, no_ign = _verify_walked_ancestor_relation(
+                walk_ent.host_path, walk_ent.prefix, ent_hp, ent_pfx, anc_cache
+            )
+            if not no_sym or not no_ign:
+                continue
+            dir_coords = coords_cache.get(ent_pfx)
+            if dir_coords is None:
+                dir_coords = _fast_build_candidate_coords(
+                    dir_posix, dir_norm, dir_name, ent_pfx, fast_roots.proj, is_dir=True
+                )
+                coords_cache[ent_pfx] = dir_coords
+            if neg_comp.compiled_exclude.matches_fast(dir_coords):
+                continue
+            if any(_matches_preset_space_fast(sub_neg, dir_coords) for sub_neg in neg_comp.negated_presets):
+                continue
+            if neg_comp.compiled_include.matches_fast(dir_coords) and not _preset_has_potential_descendant_exemption(
+                neg_comp, dir_coords
+            ):
+                return True
+
+    for pos_id in neg_comp.pos_compose:
+        if neg_sid.owner not in ("", "core") and pos_id.owner != neg_sid.owner and not cp_safe:
+            continue
+        if _neg_space_covers_entire_dir(
+            compiled_by_id[pos_id],
+            compiled_by_id,
+            parent_owner,
+            parent_excludes_git,
+            dir_posix,
+            dir_norm,
+            dir_name,
+            fast_roots,
+            walk_ent,
+            anc_cache,
+            coords_cache,
+        ):
+            return True
+    return False
+
+
+def _matches_space_fast_walked(
+    comp: _SpcCompiledSpace,
+    compiled_by_id: Mapping[SpaceId, _SpcCompiledSpace],
+    target_posix: str,
+    target_norm: str,
+    target_name: str,
+    fast_roots: _SpcFastControlRoots,
+    walk_ent: _SpcWalkEntry,
+    anc_cache: dict[tuple[str, str], tuple[bool, bool]],
+    coords_cache: dict[_SpcPathPrefix, SpcCandidateCoords],
+) -> bool:
+    """針對已由 _walk_own_entries 驗證之常規非連結檔執行零 lstat 與零 Path.relative_to() 遞迴空間匹配 -> 回傳 bool。"""
+    sid = comp.spec.space_id
+    matched_pos = False
+    cand_prefixes: list[_SpcPathPrefix] = []
+    for res_ent in comp.resolved_entries:
+        ent_hp = res_ent.host_path
+        ent_pfx = res_ent.prefix
+        if ent_hp is None or ent_pfx is None:
+            continue
+        if _rel_posix_from_prefix(target_posix, target_norm, ent_pfx) is None:
+            continue
+        no_sym, no_ign = _verify_walked_ancestor_relation(
+            walk_ent.host_path, walk_ent.prefix, ent_hp, ent_pfx, anc_cache
+        )
+        if not no_sym:
+            return False
+        if not no_ign:
+            continue
+        if sid.owner != "core" and _fast_is_control_plane_reserved(
+            target_posix,
+            target_norm,
+            target_name,
+            fast_roots,
+            entry_under_yscb=res_ent.under_yscb,
+            owner=sid.owner,
+            is_readonly_space=(sid.name == "readonly"),
+        ):
+            continue
+        cand_prefixes.append(ent_pfx)
+
+    if len(cand_prefixes) > 1:
+        cand_prefixes.sort(key=lambda pfx: pfx.depth, reverse=True)
+    for ent_pfx in cand_prefixes:
+        coords = coords_cache.get(ent_pfx)
+        if coords is None:
+            coords = _fast_build_candidate_coords(
+                target_posix, target_norm, target_name, ent_pfx, fast_roots.proj, is_dir=False
+            )
+            coords_cache[ent_pfx] = coords
+        if comp.compiled_exclude.matches_fast(coords):
+            continue
+        if any(_matches_preset_space_fast(neg_p, coords) for neg_p in comp.negated_presets):
+            continue
+        if comp.compiled_include.matches_fast(coords):
+            matched_pos = True
+            break
+
+    if not matched_pos:
+        enforce_owner_compose = sid.owner not in ("", "core")
+        target_under_yscb = bool(
+            enforce_owner_compose
+            and fast_roots.yscb is not None
+            and _rel_posix_from_prefix(target_posix, target_norm, fast_roots.yscb) is not None
+        )
+        for pos_id in comp.pos_compose:
+            if (
+                enforce_owner_compose
+                and pos_id.owner != sid.owner
+                and _fast_is_control_plane_reserved(
+                    target_posix,
+                    target_norm,
+                    target_name,
+                    fast_roots,
+                    entry_under_yscb=target_under_yscb,
+                    owner=sid.owner,
+                    is_readonly_space=(sid.name == "readonly"),
+                )
+            ):
+                continue
+            if _matches_space_fast_walked(
+                compiled_by_id[pos_id],
+                compiled_by_id,
+                target_posix,
+                target_norm,
+                target_name,
+                fast_roots,
+                walk_ent,
+                anc_cache,
+                coords_cache,
+            ):
+                matched_pos = True
+                break
+
+    if not matched_pos:
+        return False
+    for neg_id in comp.neg_compose:
+        if _matches_space_fast_walked(
+            compiled_by_id[neg_id],
+            compiled_by_id,
+            target_posix,
+            target_norm,
+            target_name,
+            fast_roots,
+            walk_ent,
+            anc_cache,
+            coords_cache,
+        ):
+            return False
+    return True
+
+
 def _walk_own_entries(
     compiled: _SpcCompiledSpace,
-    proj_root: Optional[HostPath],
-    control_roots: SpcControlPlaneRoots,
+    compiled_by_id: Mapping[SpaceId, _SpcCompiledSpace],
+    fast_roots: _SpcFastControlRoots,
     cancel_token: Optional[CancellationToken] = None,
 ) -> list[SpcRawFileRecord]:
-    """接收編譯空間、根路徑與可選 CancellationToken -> 鎖外以 lstat/scandir 探索入口、拒連結、隔保留區並剪枝 -> 回傳去重 SpcRawFileRecord 列表，取消拋錯。"""
-    enforce_cp_carveout = compiled.spec.space_id.owner != "core"
-    valid_pairs: list[tuple[SemanticUri, HostPath]] = []
+    """接收編譯空間、編譯映射、預計算根前綴與可選 CancellationToken -> 鎖外以 lstat/scandir 探索入口、拒連結、隔保留區並執行自身與 neg_compose 剪枝 -> 回傳去重 SpcRawFileRecord 列表。"""
+    owner = compiled.spec.space_id.owner
+    is_ro = compiled.spec.space_id.name == "readonly"
+    enforce_cp_carveout = owner != "core"
+    valid_entries: list[_SpcWalkEntry] = []
     for res_ent in compiled.resolved_entries:
-        if res_ent.host_path is not None:
-            valid_pairs.append((res_ent.uri, res_ent.host_path))
+        if res_ent.host_path is not None and res_ent.prefix is not None:
+            valid_entries.append(
+                _SpcWalkEntry(
+                    uri=res_ent.uri,
+                    host_path=res_ent.host_path,
+                    prefix=res_ent.prefix,
+                    name=res_ent.host_path.path.name,
+                    under_yscb=res_ent.under_yscb,
+                )
+            )
+    if not valid_entries:
+        return []
 
+    single_entry = len(valid_entries) == 1
+    neg_comps = tuple(compiled_by_id[nid] for nid in compiled.neg_compose)
+    parent_excludes_git = bool(
+        neg_comps
+        and compiled.compiled_exclude.matches_fast(
+            SpcCandidateCoords(norm_abs="", project_rel=".git", entry_rel=".git", parts=(".git",), is_dir=True)
+        )
+        and compiled.compiled_exclude.matches_fast(
+            SpcCandidateCoords(
+                norm_abs="",
+                project_rel="__probe__/.git",
+                entry_rel="__probe__/.git",
+                parts=("__probe__", ".git"),
+                is_dir=True,
+            )
+        )
+    )
+    anc_cache: dict[tuple[str, str], tuple[bool, bool]] = {}
     own_records: list[SpcRawFileRecord] = []
     seen_hps: set[HostPath] = set()
     visited_dirs: set[HostPath] = set()
 
-    for ent_uri, ent_hp in valid_pairs:
+    for ent in valid_entries:
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
+        ent_hp = ent.host_path
         raw_ent = str(ent_hp)
         if is_symlink_or_reparse(raw_ent):
             continue
@@ -1084,39 +1701,71 @@ def _walk_own_entries(
             ent_st = os.lstat(raw_ent)
         except OSError:
             continue
+        ent_posix = ent.prefix.exact
+        ent_norm = ent.prefix.norm_exact
 
         if stat.S_ISREG(ent_st.st_mode):
-            if is_atomic_staging_filename(ent_hp.path.name):
+            if is_atomic_staging_filename(ent.name):
                 continue
-            if enforce_cp_carveout and spc_is_control_plane_reserved_path(ent_hp, control_roots, entry_hp=ent_hp, owner=compiled.spec.space_id.owner, is_readonly_space=(compiled.spec.space_id.name == 'readonly')):
+            if enforce_cp_carveout and _fast_is_control_plane_reserved(
+                ent_posix, ent_norm, ent.name, fast_roots,
+                entry_under_yscb=ent.under_yscb, owner=owner, is_readonly_space=is_ro,
+            ):
                 continue
-            best_u, best_h = _select_deepest_entry_pair(ent_hp.path, (ent_uri, ent_hp), valid_pairs)
-            if _is_file_matched_in_own_space(compiled, ent_hp, best_h, proj_root):
-                rel_sp = _compute_space_rel_path(ent_hp, best_h, best_u, proj_root)
-                if rel_sp is not None and ent_hp not in seen_hps:
-                    seen_hps.add(ent_hp)
-                    own_records.append(
-                        SpcRawFileRecord(
-                            rel_path=rel_sp,
-                            abs_path=ent_hp,
-                            size_bytes=max(0, int(ent_st.st_size)),
-                            mtime_ns=max(0, int(ent_st.st_mtime_ns)),
-                        )
+            best_ent = ent if single_entry else _select_deepest_walk_entry(ent_posix, ent_norm, ent, valid_entries)
+            f_coords = _fast_build_candidate_coords(
+                ent_posix, ent_norm, ent.name, best_ent.prefix, fast_roots.proj, is_dir=False
+            )
+            if not _is_file_matched_coords(compiled, f_coords):
+                continue
+            if neg_comps:
+                f_cache: dict[_SpcPathPrefix, SpcCandidateCoords] = {best_ent.prefix: f_coords}
+                if any(
+                    _matches_space_fast_walked(
+                        nc, compiled_by_id, ent_posix, ent_norm, ent.name, fast_roots, best_ent, anc_cache, f_cache
                     )
+                    for nc in neg_comps
+                ):
+                    continue
+            rel_sp = _compute_space_rel_path_fast(ent_posix, ent_norm, ent.name, best_ent, fast_roots.proj)
+            if rel_sp is not None and ent_hp not in seen_hps:
+                seen_hps.add(ent_hp)
+                own_records.append(
+                    SpcRawFileRecord(
+                        rel_path=rel_sp, abs_path=ent_hp,
+                        size_bytes=max(0, int(ent_st.st_size)), mtime_ns=max(0, int(ent_st.st_mtime_ns)),
+                    )
+                )
             continue
 
         if not stat.S_ISDIR(ent_st.st_mode):
             continue
-        if enforce_cp_carveout and spc_is_control_plane_reserved_path(ent_hp, control_roots, entry_hp=ent_hp, owner=compiled.spec.space_id.owner, is_readonly_space=(compiled.spec.space_id.name == 'readonly')):
+        if enforce_cp_carveout and _fast_is_control_plane_reserved(
+            ent_posix, ent_norm, ent.name, fast_roots,
+            entry_under_yscb=ent.under_yscb, owner=owner, is_readonly_space=is_ro,
+        ):
             continue
-        if _is_dir_pruned_for_space(compiled, ent_hp, ent_hp, proj_root):
+        root_dir_coords = _fast_build_candidate_coords(
+            ent_posix, ent_norm, ent.name, ent.prefix, fast_roots.proj, is_dir=True
+        )
+        if _is_dir_pruned_coords(compiled, root_dir_coords):
             continue
+        if neg_comps:
+            r_cache: dict[_SpcPathPrefix, SpcCandidateCoords] = {ent.prefix: root_dir_coords}
+            if any(
+                _neg_space_covers_entire_dir(
+                    nc, compiled_by_id, owner, parent_excludes_git,
+                    ent_posix, ent_norm, ent.name, fast_roots, ent, anc_cache, r_cache,
+                )
+                for nc in neg_comps
+            ):
+                continue
 
-        dir_stack: list[tuple[HostPath, SemanticUri, HostPath]] = [(ent_hp, ent_uri, ent_hp)]
+        dir_stack: list[tuple[HostPath, str, str, _SpcWalkEntry]] = [(ent_hp, ent_posix, ent_norm, ent)]
         while dir_stack:
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
-            cur_dir, cur_ent_uri, cur_ent_hp = dir_stack.pop()
+            cur_dir, cur_posix, cur_norm, cur_ent = dir_stack.pop()
             if cur_dir in visited_dirs:
                 continue
             visited_dirs.add(cur_dir)
@@ -1126,32 +1775,57 @@ def _walk_own_entries(
             except OSError:
                 continue
 
-            next_dirs: list[tuple[HostPath, SemanticUri, HostPath]] = []
+            cur_posix_slash = cur_posix if cur_posix.endswith("/") else f"{cur_posix}/"
+            cur_norm_slash = cur_norm if cur_norm.endswith("/") else f"{cur_norm}/"
+            next_dirs: list[tuple[HostPath, str, str, _SpcWalkEntry]] = []
             for d_ent in dir_entries:
+                d_name = d_ent.name
                 if (
-                    d_ent.name.startswith(IGNORED_FS_PREFIXES)
-                    or is_atomic_staging_filename(d_ent.name)
+                    d_name.startswith(IGNORED_FS_PREFIXES)
+                    or is_atomic_staging_filename(d_name)
                     or d_ent.is_symlink()
                     or (IS_WINDOWS and is_symlink_or_reparse(d_ent.path))
                 ):
                     continue
                 try:
-                    child_hp = HostPath(d_ent.path)
                     is_sub_dir = d_ent.is_dir(follow_symlinks=False)
-                except (OSError, ValueError):
+                except OSError:
                     continue
-
-                best_uri, best_hp = _select_deepest_entry_pair(
-                    child_hp.path,
-                    (cur_ent_uri, cur_ent_hp),
-                    valid_pairs,
+                child_posix = f"{cur_posix_slash}{d_name}"
+                child_norm = f"{cur_norm_slash}{os.path.normcase(d_name)}" if IS_WINDOWS else child_posix
+                best_ent = (
+                    cur_ent
+                    if single_entry
+                    else _select_deepest_walk_entry(child_posix, child_norm, cur_ent, valid_entries)
                 )
-                if enforce_cp_carveout and spc_is_control_plane_reserved_path(child_hp, control_roots, entry_hp=best_hp, owner=compiled.spec.space_id.owner, is_readonly_space=(compiled.spec.space_id.name == 'readonly')):
+                if enforce_cp_carveout and _fast_is_control_plane_reserved(
+                    child_posix, child_norm, d_name, fast_roots,
+                    entry_under_yscb=best_ent.under_yscb, owner=owner, is_readonly_space=is_ro,
+                ):
                     continue
                 if is_sub_dir:
-                    if _is_dir_pruned_for_space(compiled, child_hp, best_hp, proj_root):
+                    d_coords = _fast_build_candidate_coords(
+                        child_posix, child_norm, d_name, best_ent.prefix, fast_roots.proj, is_dir=True
+                    )
+                    if _is_dir_pruned_coords(compiled, d_coords):
                         continue
-                    next_dirs.append((child_hp, best_uri, best_hp))
+                    if neg_comps:
+                        d_cache: dict[_SpcPathPrefix, SpcCandidateCoords] = {best_ent.prefix: d_coords}
+                        if any(
+                            _neg_space_covers_entire_dir(
+                                nc, compiled_by_id, owner, parent_excludes_git,
+                                child_posix, child_norm, d_name, fast_roots, best_ent, anc_cache, d_cache,
+                            )
+                            for nc in neg_comps
+                        ):
+                            continue
+                    try:
+                        child_hp = HostPath(d_ent.path)
+                    except (OSError, ValueError):
+                        continue
+                    next_posix = child_hp.path.as_posix()
+                    next_norm = os.path.normcase(next_posix).replace("\\", "/") if IS_WINDOWS else next_posix
+                    next_dirs.append((child_hp, next_posix, next_norm, best_ent))
                 else:
                     try:
                         f_st = d_ent.stat(follow_symlinks=False)
@@ -1159,17 +1833,36 @@ def _walk_own_entries(
                         continue
                     if not stat.S_ISREG(f_st.st_mode):
                         continue
-                    if not _is_file_matched_in_own_space(compiled, child_hp, best_hp, proj_root):
+                    f_coords = _fast_build_candidate_coords(
+                        child_posix, child_norm, d_name, best_ent.prefix, fast_roots.proj, is_dir=False
+                    )
+                    if not _is_file_matched_coords(compiled, f_coords):
                         continue
-                    rel_sp = _compute_space_rel_path(child_hp, best_hp, best_uri, proj_root)
-                    if rel_sp is not None and child_hp not in seen_hps:
+                    if neg_comps:
+                        f_cache = {best_ent.prefix: f_coords}
+                        if any(
+                            _matches_space_fast_walked(
+                                nc, compiled_by_id, child_posix, child_norm, d_name,
+                                fast_roots, best_ent, anc_cache, f_cache,
+                            )
+                            for nc in neg_comps
+                        ):
+                            continue
+                    rel_sp = _compute_space_rel_path_fast(
+                        child_posix, child_norm, d_name, best_ent, fast_roots.proj
+                    )
+                    if rel_sp is None:
+                        continue
+                    try:
+                        child_hp = HostPath(d_ent.path)
+                    except (OSError, ValueError):
+                        continue
+                    if child_hp not in seen_hps:
                         seen_hps.add(child_hp)
                         own_records.append(
                             SpcRawFileRecord(
-                                rel_path=rel_sp,
-                                abs_path=child_hp,
-                                size_bytes=max(0, int(f_st.st_size)),
-                                mtime_ns=max(0, int(f_st.st_mtime_ns)),
+                                rel_path=rel_sp, abs_path=child_hp,
+                                size_bytes=max(0, int(f_st.st_size)), mtime_ns=max(0, int(f_st.st_mtime_ns)),
                             )
                         )
             dir_stack.extend(reversed(next_dirs))
@@ -1179,60 +1872,70 @@ def _walk_own_entries(
 def _evaluate_space_file_set(
     sid: SpaceId,
     compiled_by_id: Mapping[SpaceId, _SpcCompiledSpace],
-    proj_root: Optional[HostPath],
-    control_roots: SpcControlPlaneRoots,
+    fast_roots: _SpcFastControlRoots,
     memo: dict[SpaceId, tuple[SpcRawFileRecord, ...]],
     cancel_token: Optional[CancellationToken] = None,
 ) -> tuple[SpcRawFileRecord, ...]:
-    """接收 SpaceId、編譯映射、根路徑與 memo -> 鎖外掃自身入口、遞迴聯集 pos_compose、扣 neg_compose 並對 SpacePath 去重快取 -> 回傳 SpcRawFileRecord tuple。"""
+    """接收 SpaceId、編譯映射、預計算根前綴與 memo -> 鎖外掃自身入口、遞迴聯集 pos_compose、扣 neg_compose 並對 SpacePath 去重快取 -> 回傳 SpcRawFileRecord tuple。"""
     cached = memo.get(sid)
     if cached is not None:
         return cached
     comp = compiled_by_id[sid]
-    raw_candidates: list[SpcRawFileRecord] = _walk_own_entries(
+    own_candidates: list[SpcRawFileRecord] = _walk_own_entries(
         comp,
-        proj_root,
-        control_roots,
+        compiled_by_id,
+        fast_roots,
         cancel_token=cancel_token,
     )
+    pos_candidates: list[SpcRawFileRecord] = []
     enforce_owner_compose = sid.owner not in ("", "core")
     is_ro_parent = sid.name == "readonly"
     for pos_id in comp.pos_compose:
         pos_recs = _evaluate_space_file_set(
-            pos_id, compiled_by_id, proj_root, control_roots, memo, cancel_token=cancel_token
+            pos_id, compiled_by_id, fast_roots, memo, cancel_token=cancel_token
         )
         if enforce_owner_compose and pos_id.owner != sid.owner:
-            pos_recs = tuple(
-                r
-                for r in pos_recs
-                if not spc_is_control_plane_reserved_path(
-                    r.abs_path,
-                    control_roots,
-                    entry_hp=r.abs_path,
+            kept_pos: list[SpcRawFileRecord] = []
+            for r in pos_recs:
+                r_posix = r.abs_path.path.as_posix()
+                r_norm = os.path.normcase(r_posix).replace("\\", "/") if IS_WINDOWS else r_posix
+                r_under_yscb = bool(
+                    fast_roots.yscb is not None
+                    and _rel_posix_from_prefix(r_posix, r_norm, fast_roots.yscb) is not None
+                )
+                if not _fast_is_control_plane_reserved(
+                    r_posix,
+                    r_norm,
+                    r.abs_path.path.name,
+                    fast_roots,
+                    entry_under_yscb=r_under_yscb,
                     owner=sid.owner,
                     is_readonly_space=is_ro_parent,
-                )
-            )
-        raw_candidates.extend(pos_recs)
+                ):
+                    kept_pos.append(r)
+            pos_candidates.extend(kept_pos)
+        else:
+            pos_candidates.extend(pos_recs)
 
-    if comp.neg_compose and raw_candidates:
-        filtered: list[SpcRawFileRecord] = []
-        for rec in raw_candidates:
+    if comp.neg_compose and pos_candidates:
+        filtered_pos: list[SpcRawFileRecord] = []
+        for rec in pos_candidates:
             excluded = False
             for neg_id in comp.neg_compose:
                 if _matches_space_fast_recursive(
                     compiled_by_id[neg_id],
                     compiled_by_id,
                     rec.abs_path,
-                    proj_root,
-                    control_roots,
+                    fast_roots,
                     is_dir=False,
                 ):
                     excluded = True
                     break
             if not excluded:
-                filtered.append(rec)
-        raw_candidates = filtered
+                filtered_pos.append(rec)
+        pos_candidates = filtered_pos
+
+    raw_candidates = own_candidates if not pos_candidates else [*own_candidates, *pos_candidates]
 
     deduped: list[SpcRawFileRecord] = []
     used_rels: set[str] = set()
@@ -1252,12 +1955,11 @@ def _matches_space_fast_recursive(
     comp: _SpcCompiledSpace,
     compiled_by_id: Mapping[SpaceId, _SpcCompiledSpace],
     target_abs: HostPath,
-    proj_root: Optional[HostPath],
-    control_roots: SpcControlPlaneRoots,
+    fast_roots: _SpcFastControlRoots,
     *,
     is_dir: bool,
 ) -> bool:
-    """接收編譯空間、映射與目標 HostPath -> 鎖外以 lstat 拒連結與非常規檔，按深度驗自身規則後遞迴評估 pos/neg_compose -> 回傳匹配 bool。"""
+    """接收編譯空間、映射、目標 HostPath 與預計算根前綴 -> 鎖外以 lstat 拒連結與非常規檔，按深度驗自身規則後遞迴評估 pos/neg_compose -> 回傳匹配 bool。"""
     sid = comp.spec.space_id
     if is_symlink_or_reparse(str(target_abs)):
         return False
@@ -1269,24 +1971,39 @@ def _matches_space_fast_recursive(
         if t_st is not None and not stat.S_ISREG(t_st.st_mode) and not stat.S_ISDIR(t_st.st_mode):
             return False
 
+    target_posix = target_abs.path.as_posix()
+    target_norm = os.path.normcase(target_posix).replace("\\", "/") if IS_WINDOWS else target_posix
+    target_name = target_abs.path.name
     matched_pos = False
-    cand_entries: list[tuple[SemanticUri, HostPath]] = []
+    cand_prefixes: list[_SpcPathPrefix] = []
     for res_ent in comp.resolved_entries:
         ent_hp = res_ent.host_path
-        if ent_hp is None:
+        ent_pfx = res_ent.prefix
+        if ent_hp is None or ent_pfx is None:
             continue
-        if spc_compute_rel_str(target_abs.path, ent_hp.path) is not None:
+        if _rel_posix_from_prefix(target_posix, target_norm, ent_pfx) is not None:
             if _has_intervening_symlink(target_abs.path, ent_hp.path):
                 return False
             if _has_ignored_space_segments(target_abs.path, ent_hp.path, is_dir=is_dir):
                 continue
-            if sid.owner != "core" and spc_is_control_plane_reserved_path(target_abs, control_roots, entry_hp=ent_hp, owner=sid.owner, is_readonly_space=(sid.name == "readonly")):
+            if sid.owner != "core" and _fast_is_control_plane_reserved(
+                target_posix,
+                target_norm,
+                target_name,
+                fast_roots,
+                entry_under_yscb=res_ent.under_yscb,
+                owner=sid.owner,
+                is_readonly_space=(sid.name == "readonly"),
+            ):
                 continue
-            cand_entries.append((res_ent.uri, ent_hp))
+            cand_prefixes.append(ent_pfx)
 
-    cand_entries.sort(key=lambda pair: len(pair[1].path.parts), reverse=True)
-    for _ent_uri, ent_hp in cand_entries:
-        coords = spc_build_candidate_coords(target_abs, ent_hp, proj_root, is_dir=is_dir)
+    if len(cand_prefixes) > 1:
+        cand_prefixes.sort(key=lambda pfx: pfx.depth, reverse=True)
+    for ent_pfx in cand_prefixes:
+        coords = _fast_build_candidate_coords(
+            target_posix, target_norm, target_name, ent_pfx, fast_roots.proj, is_dir=is_dir
+        )
         if comp.compiled_exclude.matches_fast(coords):
             continue
         if any(_matches_preset_space_fast(neg_p, coords) for neg_p in comp.negated_presets):
@@ -1297,15 +2014,23 @@ def _matches_space_fast_recursive(
 
     if not matched_pos:
         enforce_owner_compose = sid.owner not in ("", "core")
+        target_under_yscb = bool(
+            enforce_owner_compose
+            and not is_dir
+            and fast_roots.yscb is not None
+            and _rel_posix_from_prefix(target_posix, target_norm, fast_roots.yscb) is not None
+        )
         for pos_id in comp.pos_compose:
             if (
                 enforce_owner_compose
                 and pos_id.owner != sid.owner
                 and not is_dir
-                and spc_is_control_plane_reserved_path(
-                    target_abs,
-                    control_roots,
-                    entry_hp=target_abs,
+                and _fast_is_control_plane_reserved(
+                    target_posix,
+                    target_norm,
+                    target_name,
+                    fast_roots,
+                    entry_under_yscb=target_under_yscb,
                     owner=sid.owner,
                     is_readonly_space=(sid.name == "readonly"),
                 )
@@ -1315,8 +2040,7 @@ def _matches_space_fast_recursive(
                 compiled_by_id[pos_id],
                 compiled_by_id,
                 target_abs,
-                proj_root,
-                control_roots,
+                fast_roots,
                 is_dir=is_dir,
             ):
                 matched_pos = True
@@ -1329,8 +2053,7 @@ def _matches_space_fast_recursive(
             compiled_by_id[neg_id],
             compiled_by_id,
             target_abs,
-            proj_root,
-            control_roots,
+            fast_roots,
             is_dir=is_dir,
         ):
             return False
@@ -1961,7 +2684,7 @@ class SpaceRegistry:
                 if "/" not in stripped_p:
                     name_only_matcher = pat_matcher
 
-        file_recs = _evaluate_space_file_set(comp.spec.space_id, snap.compiled_by_id, snap.proj_root, snap.control_roots, {})
+        file_recs = _evaluate_space_file_set(comp.spec.space_id, snap.compiled_by_id, snap.fast_roots, {})
         ordered_recs = sorted(file_recs, key=lambda rec: str(rec.rel_path))
 
         def _gen() -> Iterator[SpaceFileEntry]:
@@ -2008,7 +2731,7 @@ class SpaceRegistry:
                 if "/" not in stripped_p:
                     name_only_matcher = pat_matcher
 
-        file_recs = _evaluate_space_file_set(comp.spec.space_id, snap.compiled_by_id, snap.proj_root, snap.control_roots, {})
+        file_recs = _evaluate_space_file_set(comp.spec.space_id, snap.compiled_by_id, snap.fast_roots, {})
         ordered_recs = sorted(file_recs, key=lambda rec: str(rec.rel_path))
 
         def _gen() -> Iterator[SpaceFileEntry]:
@@ -2316,8 +3039,7 @@ def _matches_ro_bundle_entry(
             comp,
             b_snap.compiled_by_id,
             hp,
-            b_snap.proj_root,
-            b_snap.control_roots,
+            b_snap.fast_roots,
             is_dir=False,
         )
     except YscbError:
@@ -2443,8 +3165,7 @@ def _resolve_candidates_in_space(
                     snap.compiled_by_id[neg_id],
                     snap.compiled_by_id,
                     cand_hp,
-                    snap.proj_root,
-                    snap.control_roots,
+                    snap.fast_roots,
                     is_dir=False,
                 )
                 for neg_id in comp.neg_compose
@@ -2532,8 +3253,7 @@ class SpcCapturedRegistryView:
         recs = _evaluate_space_file_set(
             space_id,
             self._snap.compiled_by_id,
-            self._snap.proj_root,
-            self._snap.control_roots,
+            self._snap.fast_roots,
             {},
             cancel_token=cancel_token,
         )

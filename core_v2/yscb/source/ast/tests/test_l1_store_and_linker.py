@@ -342,12 +342,17 @@ class TestL1StoreAndLinkerPerf(LogicalTestFixture):
             for mig in AST_SCHEMA_MIGRATIONS:
                 for stmt in mig.sql_statements:
                     conn.execute(stmt)
-            idx_names = {
-                str(r[0])
-                for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+            idx_rows = {
+                str(r[0]): str(r[1] or "")
+                for r in conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'index'").fetchall()
             }
-            self.assertIn("idx_folded_file", idx_names)
-            self.assertIn("idx_sym_file_byte", idx_names)
+            self.assertIn("idx_folded_file", idx_rows)
+            self.assertIn("idx_sym_file_byte", idx_rows)
+            self.assertNotIn("idx_edges_src_file", idx_rows)
+            self.assertNotIn("idx_edges_tgt_file", idx_rows)
+            self.assertNotIn("idx_edges_status", idx_rows)
+            self.assertIn("idx_edges_out", idx_rows)
+            self.assertIn("WHERE target_id IS NOT NULL", idx_rows["idx_edges_out"])
 
             class _MemAdapter:
                 def committed_gen(self) -> object:
@@ -672,6 +677,72 @@ class TestL1SyncAndS06Healing(WorkspaceTestFixture):
             s3 = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput(rebuild=True)))
             self.assertEqual(s3.relink_mode, "rebuild")
             self.assertEqual(self._read_db_edges(), edges_t2)
+
+    @requires(TestRequirement.ISOLATED_SANDBOX)
+    def test_csharp_enum_member_parent_id_outline_and_query_nodes(self) -> None:
+        _configure_test_ast_space(self.sandbox.yscb_root)
+        cs_dir = self.sandbox.project_dir / "src"
+        cs_dir.mkdir(parents=True, exist_ok=True)
+        (cs_dir / "DagSolveStatus.cs").write_text(
+            "namespace YsLib.Core {\n"
+            "    public enum DagSolveStatus { Ok = 0, DuplicateNode = 1, MissingRequirement = 2 }\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        with self.client() as cli:
+            s_out = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput(rebuild=True)))
+            self.assertGreaterEqual(s_out.parsed_files, 1)
+
+            # Verify SQLite parent_id wiring (D4 compatibility: member.parent_id == enum.symbol_id)
+            db_p = self.sandbox.yscb_root / "storage.local" / "ast" / "index.db"
+            conn = sqlite3.connect(str(db_p))
+            try:
+                enum_row = conn.execute(
+                    "SELECT symbol_id, kind, fqn FROM symbols WHERE file_path = 'src/DagSolveStatus.cs' AND name = 'DagSolveStatus'"
+                ).fetchone()
+                self.assertIsNotNone(enum_row)
+                enum_sid = str(enum_row[0])
+                self.assertEqual(enum_row[1], "enum")
+                self.assertEqual(enum_row[2], "YsLib.Core.DagSolveStatus")
+
+                child_rows = conn.execute(
+                    "SELECT name, kind, fqn, parent_id, visibility FROM symbols "
+                    "WHERE file_path = 'src/DagSolveStatus.cs' AND parent_id = ? ORDER BY start_byte",
+                    (enum_sid,),
+                ).fetchall()
+                self.assertEqual(
+                    [(r[0], r[1], r[2], r[3], r[4]) for r in child_rows],
+                    [
+                        ("Ok", "constant", "YsLib.Core.DagSolveStatus.Ok", enum_sid, "public"),
+                        ("DuplicateNode", "constant", "YsLib.Core.DagSolveStatus.DuplicateNode", enum_sid, "public"),
+                        ("MissingRequirement", "constant", "YsLib.Core.DagSolveStatus.MissingRequirement", enum_sid, "public"),
+                    ],
+                )
+            finally:
+                conn.close()
+
+            # Verify ast.outline exposes enum members under DagSolveStatus
+            ol_out = assert_outcome_ok(
+                self,
+                cli.call(ast_sdk.AST_OUTLINE_REF, ast_sdk.OutlineInput(files=("src/DagSolveStatus.cs",))),
+            )
+            self.assertEqual(len(ol_out.files), 1)
+            ol_enum = ol_out.files[0].nodes[0].children[0]
+            self.assertEqual(ol_enum.fqn, "YsLib.Core.DagSolveStatus")
+            self.assertEqual(
+                [c.name for c in ol_enum.children],
+                ["Ok", "DuplicateNode", "MissingRequirement"],
+            )
+
+            # Verify ast.query_nodes locates DagSolveStatus.DuplicateNode
+            q_out = assert_outcome_ok(
+                self,
+                cli.call(ast_sdk.AST_QUERY_NODES_REF, ast_sdk.QueryNodesInput(query="DuplicateNode")),
+            )
+            matched = [n for n in q_out.nodes if n.fqn == "YsLib.Core.DagSolveStatus.DuplicateNode"]
+            self.assertEqual(len(matched), 1)
+            self.assertEqual(matched[0].kind, "constant")
 
 
 class TestTrack8BStoreAndSync(WorkspaceTestFixture):

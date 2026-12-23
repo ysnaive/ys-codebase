@@ -336,3 +336,71 @@ class TestL0TreeSitterAndRegions(WorkspaceTestFixture):
             self.assertEqual(svc_ch["bare_str"].doc_summary, "")
             sm_sig = svc_ch["sm"].parts["signature"]
             self.assertEqual(sm_sig.start_line, sm_sig.end_line)
+
+    def test_csharp_enum_member_extraction(self) -> None:
+        block_ns_cs = (
+            "namespace YsLib.Core {\n"
+            "    public enum DagSolveStatus { Ok = 0, DuplicateNode = 1, MissingRequirement = 2 }\n"
+            "}\n"
+        )
+        file_ns_cs = (
+            "namespace YsLib.Core;\n"
+            "[Flags]\n"
+            "public enum AccessMask : byte {\n"
+            "    /// <summary>No access.</summary>\n"
+            "    None = 0,\n"
+            "    Read = 1,\n"
+            "    Write\n"
+            "}\n"
+            "public class Outer {\n"
+            "    public enum Inner { Alpha, Beta = 2 }\n"
+            "}\n"
+        )
+        with self.client() as cli:
+            out = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_PARSE_FILES_REF,
+                    ast_sdk.ParseFilesInput(
+                        items=(
+                            ast_sdk.FileParseItem("DagSolveStatus.cs", inline_content=block_ns_cs),
+                            ast_sdk.FileParseItem("AccessMask.cs", inline_content=file_ns_cs),
+                        ),
+                    ),
+                ),
+            )
+            self.assertEqual(out.errors, {})
+            g_block, g_file = out.graphs
+
+            ns = g_block.root_nodes[0]
+            self.assertEqual(ns.fqn, "YsLib.Core")
+            enum_node = ns.children[0]
+            self.assertEqual(enum_node.name, "DagSolveStatus")
+            self.assertEqual(enum_node.kind, "enum")
+            self.assertEqual(enum_node.fqn, "YsLib.Core.DagSolveStatus")
+            self.assertEqual(enum_node.id, "DagSolveStatus.cs::YsLib.Core.DagSolveStatus")
+            members = {c.name: c for c in enum_node.children}
+            self.assertEqual(set(members.keys()), {"Ok", "DuplicateNode", "MissingRequirement"})
+            for m_name in ("Ok", "DuplicateNode", "MissingRequirement"):
+                m = members[m_name]
+                self.assertEqual(m.kind, "constant")
+                self.assertEqual(m.fqn, f"YsLib.Core.DagSolveStatus.{m_name}")
+                self.assertEqual(m.id, f"DagSolveStatus.cs::YsLib.Core.DagSolveStatus.{m_name}")
+                self.assertIsInstance(m.detail, ast_sdk.ValueDetail)
+                if isinstance(m.detail, ast_sdk.ValueDetail):
+                    self.assertEqual(m.detail.visibility, "public")
+
+            f_ns = g_file.root_nodes[0]
+            f_children = {c.name: c for c in f_ns.children}
+            mask = f_children["AccessMask"]
+            self.assertEqual(mask.kind, "enum")
+            mask_members = {c.name: c for c in mask.children}
+            self.assertEqual(set(mask_members.keys()), {"None", "Read", "Write"})
+            self.assertEqual(mask_members["None"].doc_summary, "No access.")
+            self.assertEqual(mask_members["Write"].fqn, "YsLib.Core.AccessMask.Write")
+
+            outer = f_children["Outer"]
+            inner = {c.name: c for c in outer.children}["Inner"]
+            self.assertEqual(inner.kind, "enum")
+            self.assertEqual({c.name for c in inner.children}, {"Alpha", "Beta"})
+            self.assertEqual(inner.children[0].fqn, "YsLib.Core.Outer.Inner.Alpha")

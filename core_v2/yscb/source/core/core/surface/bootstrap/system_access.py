@@ -491,13 +491,23 @@ def filter_caller_diff_batch(
                         )
                     entry_roots.append(phys_root)
 
-    try:
-        live_entries = list(kernel.space_registry.iter_files(sid))
-    except YscbError:
-        live_entries = []
-    if live_entries:
-        _, _ = filter_caller_space_entries(kernel, sid, live_entries)
-    live_abs_by_rel = {fe.rel_path: fe.abs_path for fe in live_entries}
+    if not batch.has_changes:
+        return batch
+
+    live_changed_count = len(batch.added) + len(batch.modified)
+    live_abs_by_rel: dict[SpacePath, HostPath] = {}
+    if live_changed_count > 500:
+        try:
+            live_entries = list(kernel.space_registry.iter_raw_files(sid))
+        except YscbError:
+            live_entries = []
+        live_abs_by_rel = {fe.rel_path: fe.abs_path for fe in live_entries}
+    elif live_changed_count > 0:
+        for sp in (*batch.added, *batch.modified):
+            try:
+                live_abs_by_rel[sp] = kernel.space_registry.resolve_file_path(sid, sp)
+            except YscbError:
+                pass
 
     def _is_rel_visible(rel_sp: SpacePath) -> bool:
         live_hp = live_abs_by_rel.get(rel_sp)

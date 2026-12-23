@@ -28,6 +28,10 @@
   body: (enum_member_declaration_list)? @symbol.body
 ) @definition.enum
 
+(enum_member_declaration
+  name: (identifier) @symbol.name
+) @definition.constant
+
 (namespace_declaration
   name: [(identifier) (qualified_name)] @symbol.name
   body: (declaration_list)? @symbol.body

@@ -1,10 +1,11 @@
-"""L2 SQLite WAL 6-table repository models and float32 BLOB codecs for knowledge-db 2.0."""
+"""L2 SQLite WAL 6-table repository models and float16/float32 BLOB codecs for knowledge-db 2.0."""
 
 from __future__ import annotations
 
 from array import array
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import struct
 import sys
 from typing import Final, Literal
 
@@ -47,7 +48,7 @@ class PostingEntry:
 
 @dataclass(frozen=True, slots=True)
 class StoredVectorRow:
-    """Embedded float32 vector row persisted in `symbol_vectors` table."""
+    """Embedded float16/float32 vector row persisted in `symbol_vectors` table."""
 
     symbol_id: str
     file_path: str
@@ -65,7 +66,6 @@ class ManagedDocRow:
     """Row stored in `managed_docs` for a header-governed Markdown file."""
 
     file_path: str
-    target: str
     doc_type: str
     status: str
     source_paths_json: str
@@ -138,6 +138,20 @@ class FileStage1Delta:
     unmanaged_doc: UnmanagedDocRow | None = None
 
 
+def encode_float16_blob(values: Sequence[float]) -> bytes:
+    """Encode a float sequence into canonical little-endian IEEE 754 float16 bytes without requiring numpy."""
+    if not values:
+        return b""
+    return struct.pack(f"<{len(values)}e", *(float(v) for v in values))
+
+
+def decode_float16_blob(blob: bytes) -> tuple[float, ...]:
+    """Decode canonical little-endian IEEE 754 float16 bytes back into a Python float tuple."""
+    if not blob:
+        return ()
+    return struct.unpack(f"<{len(blob) // 2}e", blob)
+
+
 def encode_float32_blob(values: Sequence[float]) -> bytes:
     """Encode a float sequence into canonical little-endian float32 bytes without requiring numpy."""
     arr = array("f", values)
@@ -155,6 +169,18 @@ def decode_float32_blob(blob: bytes) -> tuple[float, ...]:
     return tuple(arr)
 
 
+def decode_vector_blob(blob: bytes, dim: int) -> tuple[float, ...]:
+    """Decode a vector BLOB supporting both float16 (dim*2 bytes) and legacy float32 (dim*4 bytes)."""
+    if dim <= 0:
+        return ()
+    blen = len(blob)
+    if blen == dim * 2:
+        return decode_float16_blob(blob)
+    if blen == dim * 4:
+        return decode_float32_blob(blob)
+    return ()
+
+
 __all__: Final[tuple[str, ...]] = (
     "CorpusSummarySnapshot",
     "FileStage1Delta",
@@ -166,6 +192,9 @@ __all__: Final[tuple[str, ...]] = (
     "StoredVectorRow",
     "UnmanagedDocRow",
     "VectorMatrixCorpusRow",
+    "decode_float16_blob",
     "decode_float32_blob",
+    "decode_vector_blob",
+    "encode_float16_blob",
     "encode_float32_blob",
 )

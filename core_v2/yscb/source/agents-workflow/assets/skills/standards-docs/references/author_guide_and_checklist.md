@@ -53,7 +53,6 @@
 ### 3.3 YAML Frontmatter 標準 Schema
 ```yaml
 ---
-target: "<Category/Subtopic>"
 doc_type: "overview | readme | topic | design_notes"
 status: "draft | active | deprecated | archived"
 related_docs:

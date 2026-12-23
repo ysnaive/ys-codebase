@@ -248,7 +248,6 @@ class ManagedDocRecord:
 
     file_path: str
     spaces: tuple[str, ...]
-    target: str
     doc_type: str
     status: str
     source_paths: tuple[str, ...] = ()
@@ -305,7 +304,7 @@ class DocsListOutput(HumanRenderable):
                 sp_str = ",".join(doc.spaces)
                 lines.append(
                     f"    {doc.file_path} (spaces=[{sp_str}], type={doc.doc_type}, "
-                    f"status={doc.status}, target={doc.target!r}, sources={len(doc.source_paths)}){err_flag}"
+                    f"status={doc.status}, sources={len(doc.source_paths)}){err_flag}"
                 )
         if self.unmanaged:
             lines.append("  [Unmanaged Docs Inventory]")

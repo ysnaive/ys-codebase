@@ -4664,3 +4664,60 @@ def _verify_storage_and_space_performance_invariants(base_root: Path) -> None:
         with mock.patch.object(scanner_mod, "_read_stored_files", side_effect=AssertionError("unexpected full space_files load")):
             non_match = sc.patch_paths(frozenset({HostPath(other_b / "notes.md")}))
         check(non_match == (), f"Expected empty patch_paths result for non-matching path: {non_match}")
+
+    # 3. SpaceRegistry neg_compose directory-level pruning (with re-inclusion preservation) & zero spc_compute_rel_str in hot walk
+    import core.filesystem.space.registry as reg_mod
+
+    ign_heavy = proj_hp.path / "ignored_heavy" / "nested"
+    partial_ign = proj_hp.path / "partial_ign"
+    ign_heavy.mkdir(parents=True, exist_ok=True)
+    partial_ign.mkdir(parents=True, exist_ok=True)
+    (ign_heavy / "skip.py").write_text("skip = 1\n", encoding="utf-8")
+    (partial_ign / "keep.py").write_text("keep = 1\n", encoding="utf-8")
+    (partial_ign / "drop.py").write_text("drop = 1\n", encoding="utf-8")
+
+    with ModuleDatabase(kern, "storage.local://core/space/perf_neg_prune.db") as prune_db:
+        prune_reg = SpaceRegistry(
+            kern,
+            prune_db,
+            static_specs=(
+                SpaceSpec(
+                    space_id=SpaceId("project", "gitignore"),
+                    entries=(SemanticUri.parse("project://"),),
+                    include=("ignored_heavy/", "partial_ign/"),
+                    exclude=("partial_ign/keep.py",),
+                    watch=False,
+                ),
+                SpaceSpec(
+                    space_id=SpaceId("project", "pruned_code"),
+                    entries=(SemanticUri.parse("project://"),),
+                    include=("*.py",),
+                    compose=("!/gitignore",),
+                    watch=False,
+                ),
+            ),
+        )
+        scanned_dirs: list[str] = []
+        orig_scandir = os.scandir
+
+        def _spy_scandir(path):
+            scanned_dirs.append(str(path))
+            return orig_scandir(path)
+
+        with (
+            mock.patch.object(reg_mod.os, "scandir", side_effect=_spy_scandir),
+            mock.patch.object(reg_mod, "spc_compute_rel_str", side_effect=AssertionError("unexpected spc_compute_rel_str in hot walk")),
+        ):
+            pruned_rels = tuple(str(e.rel_path) for e in prune_reg.iter_raw_files("project/pruned_code"))
+        check(
+            pruned_rels == ("partial_ign/keep.py", "src_a/m1.py"),
+            f"neg_compose pruning/re-inclusion mismatch: {pruned_rels}",
+        )
+        check(
+            not any("ignored_heavy" in d for d in scanned_dirs),
+            f"Expected neg_compose to prune ignored_heavy without scandir: {scanned_dirs}",
+        )
+        check(
+            any("partial_ign" in d for d in scanned_dirs),
+            f"Expected partial_ign with exclude re-inclusion to still be walked: {scanned_dirs}",
+        )

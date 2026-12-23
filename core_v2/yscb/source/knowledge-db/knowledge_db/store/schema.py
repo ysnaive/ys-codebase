@@ -130,6 +130,82 @@ _MIGRATION_V2_STATEMENTS: Final[tuple[str, ...]] = (
     ),
 )
 
+_MIGRATION_V3_STATEMENTS: Final[tuple[str, ...]] = (
+    """CREATE TABLE symbols_v3 (
+        sym_rowid       INTEGER PRIMARY KEY,
+        symbol_id       TEXT NOT NULL UNIQUE,
+        file_path       TEXT NOT NULL,
+        name            TEXT NOT NULL,
+        fqn             TEXT NOT NULL,
+        kind            TEXT NOT NULL,
+        language        TEXT NOT NULL,
+        start_line      INTEGER NOT NULL,
+        end_line        INTEGER NOT NULL,
+        signature       TEXT NOT NULL DEFAULT '',
+        members_text    TEXT NOT NULL DEFAULT '',
+        docstring       TEXT NOT NULL DEFAULT '',
+        len_name        INTEGER NOT NULL DEFAULT 0,
+        len_sig         INTEGER NOT NULL DEFAULT 0,
+        len_members     INTEGER NOT NULL DEFAULT 0,
+        len_doc         INTEGER NOT NULL DEFAULT 0,
+        text_hash       TEXT NOT NULL,
+        file_ext        TEXT NOT NULL DEFAULT ''
+    )""",
+    (
+        "INSERT INTO symbols_v3 ("
+        "sym_rowid, symbol_id, file_path, name, fqn, kind, language, start_line, end_line, "
+        "signature, members_text, docstring, len_name, len_sig, len_members, len_doc, text_hash, file_ext"
+        ") SELECT "
+        "rowid, symbol_id, file_path, name, fqn, kind, language, start_line, end_line, "
+        "signature, members_text, docstring, len_name, len_sig, len_members, len_doc, text_hash, file_ext "
+        "FROM symbols"
+    ),
+    "DROP TABLE symbols",
+    "ALTER TABLE symbols_v3 RENAME TO symbols",
+    "CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_path)",
+    "CREATE INDEX IF NOT EXISTS idx_symbols_filter ON symbols(language, kind)",
+    "CREATE INDEX IF NOT EXISTS idx_symbols_name_lower ON symbols(lower(name))",
+    "CREATE INDEX IF NOT EXISTS idx_symbols_ext ON symbols(file_ext)",
+    """CREATE TABLE postings_v3 (
+        term            TEXT NOT NULL,
+        sym_rowid       INTEGER NOT NULL,
+        f_name          INTEGER NOT NULL DEFAULT 0,
+        f_sig           INTEGER NOT NULL DEFAULT 0,
+        f_members       INTEGER NOT NULL DEFAULT 0,
+        f_doc           INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (term, sym_rowid)
+    ) WITHOUT ROWID""",
+    (
+        "INSERT INTO postings_v3 (term, sym_rowid, f_name, f_sig, f_members, f_doc) "
+        "SELECT p.term, s.sym_rowid, p.f_name, p.f_sig, p.f_members, p.f_doc "
+        "FROM postings p JOIN symbols s ON s.symbol_id = p.symbol_id"
+    ),
+    "DROP TABLE postings",
+    "ALTER TABLE postings_v3 RENAME TO postings",
+    "CREATE INDEX IF NOT EXISTS idx_postings_symbol ON postings(sym_rowid)",
+    """CREATE TABLE managed_docs_v3 (
+        file_path           TEXT PRIMARY KEY,
+        doc_type            TEXT NOT NULL,
+        status              TEXT NOT NULL,
+        source_paths_json   TEXT NOT NULL DEFAULT '[]',
+        related_docs_json   TEXT NOT NULL DEFAULT '[]',
+        last_updated        TEXT NOT NULL DEFAULT '',
+        header_issues_json  TEXT NOT NULL DEFAULT '[]',
+        doc_refs_json       TEXT NOT NULL DEFAULT '[]',
+        content_hash        TEXT NOT NULL
+    )""",
+    (
+        "INSERT INTO managed_docs_v3 ("
+        "file_path, doc_type, status, source_paths_json, related_docs_json, "
+        "last_updated, header_issues_json, doc_refs_json, content_hash"
+        ") SELECT file_path, doc_type, status, source_paths_json, related_docs_json, "
+        "last_updated, header_issues_json, doc_refs_json, content_hash FROM managed_docs"
+    ),
+    "DROP TABLE managed_docs",
+    "ALTER TABLE managed_docs_v3 RENAME TO managed_docs",
+    "CREATE INDEX IF NOT EXISTS idx_managed_docs_status ON managed_docs(status)",
+)
+
 KDB_SCHEMA_MIGRATIONS: Final[tuple[SchemaMigration, ...]] = (
     SchemaMigration(
         version=1,
@@ -140,6 +216,11 @@ KDB_SCHEMA_MIGRATIONS: Final[tuple[SchemaMigration, ...]] = (
         version=2,
         description="Add covering model vector index, SARGable file_ext column/index, and lowercase language/kind",
         sql_statements=_MIGRATION_V2_STATEMENTS,
+    ),
+    SchemaMigration(
+        version=3,
+        description="Compact postings to integer sym_rowid and drop retired managed_docs.target column",
+        sql_statements=_MIGRATION_V3_STATEMENTS,
     ),
 )
 

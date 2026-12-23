@@ -71,7 +71,12 @@ def clean_doc_summary(raw_doc: str) -> str:
         text = text[:-2]
     for line in text.splitlines():
         cleaned = line.strip().lstrip("*/#").strip()
-        if cleaned and not cleaned.startswith("<summary>") and not cleaned.startswith("</summary>"):
+        if cleaned.startswith("<summary>"):
+            cleaned = cleaned[len("<summary>") :]
+            if cleaned.endswith("</summary>"):
+                cleaned = cleaned[: -len("</summary>")]
+            cleaned = cleaned.strip()
+        if cleaned and not cleaned.startswith("</summary>"):
             return cleaned[:240]
     return ""
 

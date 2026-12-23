@@ -14,7 +14,7 @@
       "related": ["BM25", "embedding", "hybrid_search"]
     },
     "ManagedDoc": {
-      "definition": "knowledge-db 2.0 以頂部 YAML Frontmatter 託管簽章鍵（target/doc_type/status/source_paths/related_docs/last_updated）識別之受管知識庫文檔，納入 D1~D4 一致性與漂移檢核。",
+      "definition": "knowledge-db 2.0 以頂部 YAML Frontmatter 託管簽章鍵（doc_type/source_paths/related_docs）與 status/last_updated 識別之受管知識庫文檔，納入 D1~D4 一致性與漂移檢核。",
       "synonyms": ["託管文檔", "受管文檔"],
       "related": ["SpaceWeights", "RRF"]
     },

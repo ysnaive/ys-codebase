@@ -13,7 +13,10 @@ from .models import (
     StoredSymbolRow,
     StoredVectorRow,
     UnmanagedDocRow,
+    decode_float16_blob,
     decode_float32_blob,
+    decode_vector_blob,
+    encode_float16_blob,
     encode_float32_blob,
 )
 from .repository import (
@@ -65,7 +68,10 @@ __all__: Final[tuple[str, ...]] = (
     "WM_STAGE2_PHASE",
     "WM_STAGE2_STARTED_AT_MS",
     "compute_symbol_text_hash",
+    "decode_float16_blob",
     "decode_float32_blob",
+    "decode_vector_blob",
+    "encode_float16_blob",
     "encode_float32_blob",
     "space_gen_watermark_key",
 )

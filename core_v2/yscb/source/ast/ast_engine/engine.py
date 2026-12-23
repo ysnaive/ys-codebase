@@ -274,20 +274,27 @@ def _query_unresolved_edges_for_seeds(
     seed_id_list = tuple(dict.fromkeys(s.id for s in seed_nodes))
     if direction == TraverseDirection.OUT:
         out_rows: list[Sequence[object]] = []
-        chunk_sz = max(1, SQLITE_IN_CHUNK_SIZE - len(kind_vals) - len(space_params))
-        for chunk in iter_chunks(seed_id_list, chunk_sz):
-            s_ph = ",".join("?" for _ in chunk)
-            out_rows.extend(
-                reader.query_all(
-                    "SELECT e.source_id, e.target_id, e.edge_kind, e.target_expr, e.arg_count, "
-                    "e.resolution_status, e.start_byte, e.end_byte, e.start_line, e.start_col, "
-                    "e.end_line, e.end_col, e.snippet, e.source_file, e.edge_ord "
-                    "FROM edges e "
-                    f"WHERE e.source_id IN ({s_ph}) AND e.resolution_status = 'unresolved' "
-                    f"AND e.edge_kind IN ({kind_ph}){space_where}",
-                    (*chunk, *kind_vals, *space_params),
+        ids_by_file: dict[str, list[str]] = {}
+        for s in seed_nodes:
+            ids_by_file.setdefault(s.file_path, []).append(s.id)
+        for seed_file, raw_ids in ids_by_file.items():
+            uniq_ids = tuple(dict.fromkeys(raw_ids))
+            file_where = "e.source_file = ? AND " if seed_file else ""
+            file_param: tuple[object, ...] = (seed_file,) if seed_file else ()
+            chunk_sz = max(1, SQLITE_IN_CHUNK_SIZE - len(file_param) - len(kind_vals) - len(space_params))
+            for chunk in iter_chunks(uniq_ids, chunk_sz):
+                s_ph = ",".join("?" for _ in chunk)
+                out_rows.extend(
+                    reader.query_all(
+                        "SELECT e.source_id, e.target_id, e.edge_kind, e.target_expr, e.arg_count, "
+                        "e.resolution_status, e.start_byte, e.end_byte, e.start_line, e.start_col, "
+                        "e.end_line, e.end_col, e.snippet, e.source_file, e.edge_ord "
+                        "FROM edges e "
+                        f"WHERE {file_where}e.source_id IN ({s_ph}) AND e.resolution_status = 'unresolved' "
+                        f"AND e.edge_kind IN ({kind_ph}){space_where}",
+                        (*file_param, *chunk, *kind_vals, *space_params),
+                    )
                 )
-            )
         out_rows.sort(key=lambda r: (str(r[13]), int(str(r[8])), int(str(r[14]))))
         return _edge_rows_to_relations(out_rows)
 
@@ -644,7 +651,7 @@ def _traverse_edges_from_snapshot(
                 "SELECT e.source_id, e.target_id, e.edge_kind, e.target_expr, e.arg_count, "
                 "e.resolution_status, e.start_byte, e.end_byte, e.start_line, e.start_col, "
                 "e.end_line, e.end_col, e.snippet "
-                f"FROM edges e WHERE e.source_id IN ({seed_ph}) AND e.target_id = e.source_id "
+                f"FROM edges e WHERE e.source_id IN ({seed_ph}) AND e.target_id IS NOT NULL AND e.target_id = e.source_id "
                 f"AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause}",
                 (*chunk, *kind_vals, *status_arg),
             )

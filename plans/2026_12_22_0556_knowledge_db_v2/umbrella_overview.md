@@ -40,6 +40,7 @@
 | **sub_12** | `sub_12_fullstack_v2_skill_architecture_refactor` | Full Track | `Completed` | 全倉 21 顆 Skill 2.0 心智架構重構與純淨化：`plan` 合一、退役頂層 `research`、`standards-docs` 去領域滲漏（`coding-docs.md`）、五大系列命名遷移、`AGENTS.md` 極簡 3 條路由、Phase 2 八項防線補位與全棧回歸驗收 |
 | **sub_13** | `sub_13_perf_loop_and_dev_core_todos` | Full Track | `Completed` | 新增 `code.perf-loop` 不變性效能優化閉環工作流（`agents-workflow-coding`）並批次實作 `TODO-33`（Core 2.0 Daemon 活體現場檢視）與 `TODO-41`（`dev test -k` pytest 風格布林篩選解析器） |
 | **sub_14** | `sub_14_cli_progress_streaming_and_long_tasks` | Full Track | `Completed` | 晉升並落地 `cli_progress_streaming_and_console_contract`（Stage 1 Runtime 進度包絡＋`CliProgressRenderer` 雙模 8 Hz 單行定格／10s 低頻心跳渲染；Stage 2 全棧 `core`/`dev`/`ast`/`knowledge-db` >10s 長任務進度回報） |
+| **sub_15** | `sub_15_layer_a_perf_db_and_docs_check_fixes` | Full Track | `Completed` | 根治 `sub_06` Layer A 檢出三大硬傷：F1 `core` 熱掃描加速（`2,811 -> 239.8 ms`）、F2 `kdb`/`ast` DB 瘦身（`1,020.5 -> 415.2 MB`，`sym_rowid` + `float16` + 邊索引精簡）、F3 C# `enum` 抽取＋`D4` 檔名假陽性清零（`504 -> 45`）＋徹底退役 `target` 契約（`172 -> 0` errors） |
 
 ---
 
@@ -59,5 +60,7 @@
 - [x] **里程碑 12 (`sub_12`)**：完成全倉 21 顆 Skill 2.0 心智架構重構、底座純淨化、`AGENTS.md` 極簡 3 條路由與全棧 Windows 驗收守門
 - [x] **里程碑 13 (`sub_13`)**：落地 `code.perf-loop` 效能閉環工作流與 `TODO-33`（Daemon 活體檢視）/`TODO-41`（`dev test -k` 布林篩選）並通過全棧回歸驗收
 - [x] **里程碑 14 (`sub_14`)**：落地 CLI 雙模進度串流契約（`CliProgressRenderer` + Runtime 包絡）與全棧 4 模組 >10s 長任務進度回報並通過全棧回歸驗收
+- [x] **里程碑 15 (`sub_15`)**：修復 `sub_06` Layer A 三大硬傷（F1 熱搜尋加速、F2 DB 瘦身、F3 `docs check` 假陽性與退役 `target`）並重跑 Layer A 驗證核心指標大幅改善且 Recall@5 維持 100%
 - `sub_13_perf_loop_and_dev_core_todos`
 - `sub_14_cli_progress_streaming_and_long_tasks`
+- `sub_15_layer_a_perf_db_and_docs_check_fixes`

@@ -14,7 +14,7 @@ import warnings
 from core.surface.sdk import ErrorCode, ScopedVfs, YscbError
 
 from ..config import DEFAULT_EMBEDDING_MODEL
-from ..store.models import decode_float32_blob, encode_float32_blob
+from ..store.models import decode_vector_blob, encode_float16_blob
 
 DEFAULT_MODEL_CACHE_URI: Final[str] = "storage.local://@/models"
 
@@ -84,16 +84,41 @@ def _l2_normalize(vec: Sequence[float]) -> tuple[float, ...]:
 
 
 def build_normalized_matrix(blobs: Sequence[bytes], dim: int) -> object:
-    """Build contiguous little-endian float32 (N, dim) matrix (or tuple of float tuples without numpy)."""
+    """Build contiguous L2-normalized float32 (N, dim) matrix from float16 and/or legacy float32 BLOBs."""
     if not blobs or dim <= 0:
         return ()
+    f16_bytes = dim * 2
+    f32_bytes = dim * 4
     try:
         import numpy as np
 
-        raw = b"".join(blobs)
-        return np.frombuffer(raw, dtype="<f4").reshape(len(blobs), dim)
+        n = len(blobs)
+        if all(len(b) == f16_bytes for b in blobs):
+            raw = b"".join(blobs)
+            mat = np.frombuffer(raw, dtype="<f2").reshape(n, dim).astype(np.float32, copy=True)
+        elif all(len(b) == f32_bytes for b in blobs):
+            raw = b"".join(blobs)
+            mat = np.frombuffer(raw, dtype="<f4").reshape(n, dim).astype(np.float32, copy=True)
+        else:
+            mat = np.zeros((n, dim), dtype=np.float32)
+            for idx, b in enumerate(blobs):
+                blen = len(b)
+                if blen == f16_bytes:
+                    mat[idx] = np.frombuffer(b, dtype="<f2").astype(np.float32, copy=False)
+                elif blen == f32_bytes:
+                    mat[idx] = np.frombuffer(b, dtype="<f4")
+        mat = np.where(np.isfinite(mat), mat, 0.0)
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        safe_norms = np.where(np.isfinite(norms) & (norms > 0.0), norms, 1.0)
+        mat /= safe_norms
+        return mat
     except ImportError:
-        return tuple(decode_float32_blob(b) for b in blobs)
+        rows_py: list[tuple[float, ...]] = []
+        for b in blobs:
+            vals = decode_vector_blob(b, dim)
+            unit = _l2_normalize(vals) if vals else ()
+            rows_py.append(unit if unit else vals)
+        return tuple(rows_py)
 
 
 def rank_normalized_matrix(
@@ -177,10 +202,12 @@ def cosine_similarity_batch(
     query_vec: Sequence[float],
     candidates: Sequence[tuple[str, int, bytes]],
 ) -> tuple[tuple[str, float], ...]:
-    """Compute exact L2 cosine similarities against candidate float32 BLOBs."""
+    """Compute exact L2 cosine similarities against candidate float16 or legacy float32 BLOBs."""
     if not query_vec or not candidates:
         return ()
     q_dim = len(query_vec)
+    f16_bytes = q_dim * 2
+    f32_bytes = q_dim * 4
     try:
         import numpy as np
 
@@ -192,10 +219,15 @@ def cosine_similarity_batch(
         valid_ids: list[str] = []
         rows_list: list[np.ndarray] = []
         for sid, dim, blob in candidates:
-            if dim != q_dim or len(blob) != q_dim * 4:
+            if dim != q_dim:
                 continue
-            valid_ids.append(sid)
-            rows_list.append(np.frombuffer(blob, dtype="<f4"))
+            blen = len(blob)
+            if blen == f16_bytes:
+                valid_ids.append(sid)
+                rows_list.append(np.frombuffer(blob, dtype="<f2").astype(np.float32, copy=False))
+            elif blen == f32_bytes:
+                valid_ids.append(sid)
+                rows_list.append(np.frombuffer(blob, dtype="<f4"))
         if not rows_list:
             return ()
         mat = np.vstack(rows_list)
@@ -215,9 +247,9 @@ def cosine_similarity_batch(
             return ()
         scored_py: list[tuple[str, float]] = []
         for sid, dim, blob in candidates:
-            if dim != q_dim or len(blob) != q_dim * 4:
+            if dim != q_dim or len(blob) not in (f16_bytes, f32_bytes):
                 continue
-            vals = decode_float32_blob(blob)
+            vals = decode_vector_blob(blob, q_dim)
             c_unit = _l2_normalize(vals)
             if not c_unit:
                 continue
@@ -459,7 +491,7 @@ class EmbeddingService:
         return 0
 
     def embed_texts(self, texts: Sequence[str]) -> tuple[tuple[int, bytes], ...]:
-        """Embed texts offline into canonical L2-normalized float32 BLOBs; returns empty tuple on unavailability."""
+        """Embed texts offline into canonical L2-normalized float16 BLOBs; returns empty tuple on unavailability."""
         if not texts:
             return ()
         model = self._ensure_loaded_offline()
@@ -479,10 +511,12 @@ class EmbeddingService:
             mat = np.asarray(raw_vecs, dtype=np.float32)
             if mat.ndim != 2 or mat.shape[0] != len(texts) or mat.shape[1] == 0:
                 return ()
-            norms = np.linalg.norm(mat, axis=1, keepdims=True)
-            if bool(np.any(norms <= 0.0)):
+            if not bool(np.all(np.isfinite(mat))):
                 return ()
-            unit_mat = np.ascontiguousarray(mat / norms, dtype="<f4")
+            norms = np.linalg.norm(mat, axis=1, keepdims=True)
+            if not bool(np.all(np.isfinite(norms) & (norms > 0.0))):
+                return ()
+            unit_mat = np.ascontiguousarray(mat / norms, dtype="<f2")
             dim = int(unit_mat.shape[1])
             self._dim = dim
             return tuple((dim, unit_mat[idx].tobytes()) for idx in range(len(texts)))
@@ -494,7 +528,7 @@ class EmbeddingService:
                     return ()
                 dim = len(unit)
                 self._dim = dim
-                out.append((dim, encode_float32_blob(unit)))
+                out.append((dim, encode_float16_blob(unit)))
             return tuple(out)
         except Exception:
             return ()

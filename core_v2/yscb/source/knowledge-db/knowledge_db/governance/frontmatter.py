@@ -13,7 +13,7 @@ from ..store.models import ManagedDocRow, UnmanagedDocRow
 from ..sync.coordinator import DocClassifierFn
 
 MANAGED_SIGNATURE_KEYS: Final[frozenset[str]] = frozenset(
-    {"target", "doc_type", "source_paths", "related_docs"}
+    {"doc_type", "source_paths", "related_docs"}
 )
 ALLOWED_DOC_STATUSES: Final[frozenset[str]] = frozenset(
     {"draft", "active", "deprecated", "archived"}
@@ -161,11 +161,6 @@ def classify_markdown_document(
     issues: list[str] = list(parse_errors)
     missing_req: list[str] = []
 
-    raw_target = fields.get("target")
-    target = raw_target.strip() if isinstance(raw_target, str) else ""
-    if not target:
-        missing_req.append("target")
-
     raw_dtype = fields.get("doc_type")
     doc_type = raw_dtype.strip() if isinstance(raw_dtype, str) else ""
     if not doc_type:
@@ -207,7 +202,6 @@ def classify_markdown_document(
     ]
     managed_row = ManagedDocRow(
         file_path=file_path,
-        target=target,
         doc_type=doc_type,
         status=status,
         source_paths_json=json.dumps(source_paths, ensure_ascii=False),

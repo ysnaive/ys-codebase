@@ -6,7 +6,6 @@
 
 ```yaml
 ---
-target: "模組或子系統名稱"
 doc_type: "readme" # 允許值由 contributes.knowledge-db.doc_types 聚合
 status: "active" # draft | active | deprecated | archived
 source_paths:

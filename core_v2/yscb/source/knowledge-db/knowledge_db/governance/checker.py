@@ -38,10 +38,36 @@ _TYPE_KINDS: Final[frozenset[str]] = frozenset(
     {"class", "struct", "interface", "enum", "type_alias", "trait", "protocol"}
 )
 _MD_EXTS: Final[frozenset[str]] = frozenset({".md", ".markdown"})
+_FILENAME_EXTS: Final[frozenset[str]] = frozenset(
+    {
+        "cs", "py", "pyi", "md", "txt", "json", "jsonl", "yaml", "yml", "toml",
+        "xml", "html", "htm", "css", "scss", "less", "js", "jsx", "ts", "tsx",
+        "mjs", "cjs", "cpp", "hpp", "cc", "hh", "cxx", "rs",
+        "java", "kt", "kts", "swift", "rb", "php", "lua", "sql", "sh", "bash",
+        "bat", "ps1", "csproj", "sln", "ini", "conf",
+        "csv", "tsv", "png", "jpg", "jpeg", "gif",
+        "webp", "svg", "ico", "bmp", "pdf", "zip", "tar", "gz", "whl", "dll",
+        "exe", "so", "dylib", "onnx", "sqlite", "sqlite3",
+        "spice", "cir", "scm", "uxml", "uss", "shader", "hlsl", "cginc",
+        "asmdef", "meta", "asset", "prefab", "unity", "mat",
+    }
+)
 _AST_FILE_BATCH_SIZE: Final[int] = 256
 _AST_TRAVERSE_BATCH_SIZE: Final[int] = 64
 _AST_TRAVERSE_LIMIT: Final[int] = 1000
 _DOCS_CHECK_PROGRESS_BATCH: Final[int] = 32
+
+
+def _is_filename_or_path_expr(target_expr: str) -> bool:
+    """Return True when a backtick expression is a filename or file path rather than Type.Member."""
+    if "/" in target_expr or "\\" in target_expr:
+        return True
+    if "." not in target_expr:
+        return False
+    raw_ext = target_expr.rsplit(".", 1)[-1]
+    if not (raw_ext.islower() or raw_ext.isupper()):
+        return False
+    return raw_ext.lower() in _FILENAME_EXTS
 
 
 def _vfs_exists_safe(vfs: ScopedVfs, uri: str, cache: Optional[dict[str, bool]] = None) -> bool:
@@ -404,7 +430,7 @@ def _validate_single_doc(
                 category=DocCheckCategory.D1_HEADER_SCHEMA,
                 severity=DocIssueSeverity.ERROR,
                 message=msg,
-                fix_hint="請於頂部 YAML Frontmatter 補齊 target、doc_type 與 status (draft | active | deprecated | archived)。",
+                fix_hint="請於頂部 YAML Frontmatter 補齊 doc_type 與 status (draft | active | deprecated | archived)。",
             )
         )
 
@@ -568,7 +594,7 @@ def _validate_doc_links_and_members(
         if not target_expr:
             continue
         if snippet.startswith("`"):
-            if "." not in target_expr or not own_types:
+            if "." not in target_expr or not own_types or _is_filename_or_path_expr(target_expr):
                 continue
             prefix, member = target_expr.split(".", 1)
             member_head = member.split(".", 1)[0]
@@ -675,7 +701,7 @@ def _prewarm_docs_ast_caches(
         for ref in _parse_doc_refs(doc.doc_refs_json):
             target_expr = str(ref.get("target_expr", "") or "").strip()
             snippet = str(ref.get("snippet", "") or "").strip()
-            if not (snippet.startswith("`") and "." in target_expr):
+            if not (snippet.startswith("`") and "." in target_expr) or _is_filename_or_path_expr(target_expr):
                 continue
             prefix = target_expr.split(".", 1)[0]
             t_node = own_types.get(prefix)

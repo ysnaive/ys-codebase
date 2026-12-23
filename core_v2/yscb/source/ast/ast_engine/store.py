@@ -165,6 +165,14 @@ _MIGRATION_V3_STATEMENTS: Final[tuple[str, ...]] = (
     "CREATE INDEX IF NOT EXISTS idx_sym_file_byte ON symbols(file_path, start_byte)",
 )
 
+_MIGRATION_V4_STATEMENTS: Final[tuple[str, ...]] = (
+    "DROP INDEX IF EXISTS idx_edges_src_file",
+    "DROP INDEX IF EXISTS idx_edges_tgt_file",
+    "DROP INDEX IF EXISTS idx_edges_status",
+    "DROP INDEX IF EXISTS idx_edges_out",
+    "CREATE INDEX IF NOT EXISTS idx_edges_out ON edges(source_id, edge_kind, is_code_edge, target_id, resolution_status) WHERE target_id IS NOT NULL",
+)
+
 AST_SCHEMA_MIGRATIONS: Final[tuple[SchemaMigration, ...]] = (
     SchemaMigration(
         version=1,
@@ -180,6 +188,11 @@ AST_SCHEMA_MIGRATIONS: Final[tuple[SchemaMigration, ...]] = (
         version=3,
         description="Add folded_groups(file_path) and symbols(file_path, start_byte) covering indexes",
         sql_statements=_MIGRATION_V3_STATEMENTS,
+    ),
+    SchemaMigration(
+        version=4,
+        description="Drop redundant/unused edges indexes and make idx_edges_out partial (WHERE target_id IS NOT NULL)",
+        sql_statements=_MIGRATION_V4_STATEMENTS,
     ),
 )
 

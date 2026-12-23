@@ -258,7 +258,6 @@ class TestGovernanceUnit(LogicalTestFixture):
             managed_rows.append(
                 models_mod.ManagedDocRow(
                     file_path=f"docs/doc_{i}.md",
-                    target=cls_name,
                     doc_type="topic",
                     status="active",
                     source_paths_json=json.dumps([fp]),
@@ -376,7 +375,6 @@ class TestGovernanceUnit(LogicalTestFixture):
         rows = tuple(
             models_mod.ManagedDocRow(
                 file_path=f"docs/d_{i:02d}.md",
-                target=f"T{i}",
                 doc_type="topic",
                 status="active",
                 source_paths_json="[]",
@@ -419,6 +417,332 @@ class TestGovernanceUnit(LogicalTestFixture):
                 ("docs_check", 70, 70, "Checked 70/70 managed docs"),
             ],
         )
+
+    def test_frontmatter_retires_target_and_accepts_extra_project_keys(self) -> None:
+        import importlib
+        from types import ModuleType
+
+        kdb_root = Path(__file__).resolve().parent.parent
+        pkg_name = "_kdb_gov_unit_pkg"
+        if pkg_name not in sys.modules:
+            pkg = ModuleType(pkg_name)
+            pkg.__path__ = [str(kdb_root)]
+            sys.modules[pkg_name] = pkg
+        fm_mod = importlib.import_module(f"{pkg_name}.knowledge_db.governance.frontmatter")
+
+        # Extra project key (namespace) without retired target passes D1 with 0 errors
+        ns_doc = (
+            "---\n"
+            'namespace: "YsLib.UITK"\n'
+            'doc_type: "spec"\n'
+            'status: "active"\n'
+            'owner: "ui-team"\n'
+            "---\n# UITK Spec\n"
+        )
+        res_ns = fm_mod.classify_markdown_document(
+            "docs/uitk_spec.md", ns_doc, (), allowed_doc_types=frozenset({"spec", "readme"})
+        )
+        self.assertIsNotNone(res_ns.managed)
+        self.assertIsNone(res_ns.unmanaged)
+        self.assertEqual(json.loads(res_ns.managed.header_issues_json), [])  # type: ignore[union-attr]
+
+        # Retired 'target' alone is no longer a managed signature key -> unmanaged ('other')
+        target_only = '---\ntarget: "LegacyOnly"\n---\n# Legacy Note\n'
+        res_legacy = fm_mod.classify_markdown_document(
+            "docs/legacy.md", target_only, (), allowed_doc_types=frozenset({"readme"})
+        )
+        self.assertIsNone(res_legacy.managed)
+        self.assertIsNotNone(res_legacy.unmanaged)
+        self.assertEqual(res_legacy.unmanaged.frontmatter_kind, "other")  # type: ignore[union-attr]
+
+        # Missing doc_type & status with source_paths triggers D1 without mentioning target
+        partial_doc = '---\nsource_paths:\n  - "src/a.py"\n---\n# Draft\n'
+        res_partial = fm_mod.classify_markdown_document(
+            "docs/draft.md", partial_doc, (), allowed_doc_types=frozenset({"readme"})
+        )
+        self.assertIsNotNone(res_partial.managed)
+        issues = json.loads(res_partial.managed.header_issues_json)  # type: ignore[union-attr]
+        self.assertEqual(len(issues), 1)
+        self.assertIn("doc_type, status", issues[0])
+        self.assertNotIn("target", issues[0])
+
+    def test_d4_skips_filenames_and_catches_real_stale_member(self) -> None:
+        import importlib
+        from types import ModuleType
+        from core.surface.sdk import TaskOutcome
+        from yscb.ast.sdk import (
+            AST_QUERY_NODES_REF,
+            AST_TRAVERSE_EDGES_REF,
+            QueryNodesOutput,
+            ResolutionStatus,
+            Span,
+            SymbolNode,
+            TraverseEdgesOutput,
+        )
+
+        kdb_root = Path(__file__).resolve().parent.parent
+        pkg_name = "_kdb_gov_unit_pkg"
+        if pkg_name not in sys.modules:
+            pkg = ModuleType(pkg_name)
+            pkg.__path__ = [str(kdb_root)]
+            sys.modules[pkg_name] = pkg
+        checker_mod = importlib.import_module(f"{pkg_name}.knowledge_db.governance.checker")
+        models_mod = importlib.import_module(f"{pkg_name}.knowledge_db.store.models")
+
+        sp = Span(0, 10, 1, 0, 1, 10)
+        nodes_by_file: dict[str, tuple[SymbolNode, ...]] = {
+            "src/DagSolver.cs": (
+                SymbolNode("src/DagSolver.cs::DagSolver", "DagSolver", (), "DagSolver", "class", "csharp", sp),
+            ),
+            "src/AssetManagerModule.cs": (
+                SymbolNode(
+                    "src/AssetManagerModule.cs::AssetManagerModule",
+                    "AssetManagerModule", (), "AssetManagerModule", "class", "csharp", sp,
+                ),
+            ),
+            "src/engine.py": (
+                SymbolNode("src/engine.py::KnowledgeEngine", "KnowledgeEngine", (), "KnowledgeEngine", "class", "python", sp),
+                SymbolNode(
+                    "src/engine.py::KnowledgeEngine.search_hybrid",
+                    "search_hybrid", ("KnowledgeEngine",), "KnowledgeEngine.search_hybrid", "method", "python", sp,
+                ),
+            ),
+        }
+        refs = [
+            {"target_expr": "DagSolver.cs", "line": 10, "snippet": "`DagSolver.cs`"},
+            {"target_expr": "AssetManagerModule.DirtySave.cs", "line": 11, "snippet": "`AssetManagerModule.DirtySave.cs`"},
+            {"target_expr": "README.md", "line": 12, "snippet": "`README.md`"},
+            {"target_expr": "src/DagSolver.cs", "line": 13, "snippet": "`src/DagSolver.cs`"},
+            {"target_expr": "KnowledgeEngine.search_hybrid", "line": 14, "snippet": "`KnowledgeEngine.search_hybrid`"},
+            {"target_expr": "KnowledgeEngine.nonexistent_method", "line": 15, "snippet": "`KnowledgeEngine.nonexistent_method`"},
+            {"target_expr": "KnowledgeEngine.Log", "line": 16, "snippet": "`KnowledgeEngine.Log`"},
+        ]
+        row = models_mod.ManagedDocRow(
+            file_path="docs/architecture.md",
+            doc_type="topic",
+            status="active",
+            source_paths_json=json.dumps(["src/DagSolver.cs", "src/AssetManagerModule.cs", "src/engine.py"]),
+            related_docs_json="[]",
+            last_updated="2026-12-22",
+            header_issues_json="[]",
+            doc_refs_json=json.dumps(refs),
+            content_hash="h_d4",
+        )
+        traversed_seeds: list[tuple[str, ...]] = []
+
+        class _FakeStat:
+            is_dir = False
+
+        class _FakeVfs:
+            def exists(self, uri: str) -> bool:
+                return uri in {"project://src/DagSolver.cs", "project://src/AssetManagerModule.cs", "project://src/engine.py"}
+
+            def stat(self, _uri: str) -> _FakeStat:
+                return _FakeStat()
+
+        class _FakeCtx:
+            vfs = _FakeVfs()
+
+            def report_progress(self, _progress: ProgressEvent) -> None:
+                return
+
+            def call(self, ref: TaskRef[object, object], payload: object) -> TaskOutcome[object]:
+                if ref.task_id == AST_QUERY_NODES_REF.task_id:
+                    files = tuple(payload.files)  # type: ignore[attr-defined]
+                    out_nodes = tuple(n for f in files for n in nodes_by_file.get(f, ()))
+                    return TaskOutcome(
+                        ok=True,
+                        value=QueryNodesOutput(
+                            ast_generation=9, is_stale=False, pending_dirty_files=0,
+                            total_matched=len(out_nodes), nodes=out_nodes,
+                        ),
+                    )
+                if ref.task_id == AST_TRAVERSE_EDGES_REF.task_id:
+                    seeds = tuple(payload.seeds)  # type: ignore[attr-defined]
+                    traversed_seeds.append(seeds)
+                    return TaskOutcome(
+                        ok=True,
+                        value=TraverseEdgesOutput(
+                            ast_generation=9, is_stale=False, pending_dirty_files=0,
+                            resolution_status=ResolutionStatus.RESOLVED,
+                            seed_nodes=(), layers=(), edges=(),
+                        ),
+                    )
+                raise AssertionError(f"Unexpected RPC: {ref.task_id}")
+
+        class _FakeRepo:
+            def load_managed_doc_rows(self, path_prefix: object = None) -> tuple[tuple[object, ...], int]:
+                _ = path_prefix
+                return ((row,), 0)
+
+            def read_watermarks(self) -> dict[str, str]:
+                return {"acked_ast_gen": "9"}
+
+            def stamp_docs_check_gen(self, _gen: int) -> None:
+                return
+
+        out = checker_mod.run_docs_check(_FakeCtx(), _FakeRepo(), strict=False, stamp_watermark=False)
+        self.assertEqual(out.error_count, 0)
+        self.assertEqual(out.warn_count, 2)
+        warn_msgs = [i.message for i in out.issues]
+        self.assertTrue(any("nonexistent_method" in m for m in warn_msgs))
+        self.assertTrue(any("'Log'" in m for m in warn_msgs))
+        self.assertEqual(out.issues[0].category.value, DocCheckCategory.D4_STALE_MEMBER_REF.value)
+        self.assertIn("nonexistent_method", out.issues[0].message)
+        # Prewarm must NOT waste traverse RPCs on DagSolver / AssetManagerModule filenames
+        self.assertEqual(traversed_seeds, [("src/engine.py::KnowledgeEngine",)])
+
+    def test_float16_vector_codec_and_schema_v2_to_v3_migration(self) -> None:
+        from collections.abc import Iterator, Sequence
+        from contextlib import contextmanager
+        import importlib
+        import sqlite3
+        from types import ModuleType
+        from core.surface.sdk.advanced import SnapshotGen
+
+        kdb_root = Path(__file__).resolve().parent.parent
+        pkg_name = "_kdb_gov_unit_pkg"
+        if pkg_name not in sys.modules:
+            pkg = ModuleType(pkg_name)
+            pkg.__path__ = [str(kdb_root)]
+            sys.modules[pkg_name] = pkg
+        schema_mod = importlib.import_module(f"{pkg_name}.knowledge_db.store.schema")
+        models_mod = importlib.import_module(f"{pkg_name}.knowledge_db.store.models")
+        repo_mod = importlib.import_module(f"{pkg_name}.knowledge_db.store.repository")
+        emb_mod = importlib.import_module(f"{pkg_name}.knowledge_db.embedding.service")
+
+        # 1. float16 packing via EmbeddingService.embed_texts + mixed float16/float32 decoding & cosine parity
+        class _TwoVecEmbedder:
+            def embed(self, docs: Sequence[str]) -> list[list[float]]:
+                return [[0.6, 0.8, 0.0, 0.0] if i % 2 == 0 else [0.0, 0.0, 0.8, 0.6] for i, _ in enumerate(docs)]
+
+        svc = emb_mod.EmbeddingService(None, model_name="m_f16", custom_embedder=_TwoVecEmbedder())  # type: ignore[arg-type]
+        packed = svc.embed_texts(("alpha", "beta"))
+        self.assertEqual(len(packed), 2)
+        self.assertEqual(packed[0][0], 4)
+        self.assertEqual(len(packed[0][1]), 4 * 2)  # float16 = 2 bytes/elem
+
+        legacy_f32_blob = models_mod.encode_float32_blob((0.6, 0.8, 0.0, 0.0))
+        self.assertEqual(len(legacy_f32_blob), 4 * 4)
+        self.assertEqual(len(models_mod.decode_vector_blob(packed[0][1], 4)), 4)
+        self.assertEqual(len(models_mod.decode_vector_blob(legacy_f32_blob, 4)), 4)
+
+        q = (0.6, 0.8, 0.0, 0.0)
+        mat_mixed = emb_mod.build_normalized_matrix((packed[0][1], legacy_f32_blob, packed[1][1]), 4)
+        ranked = emb_mod.rank_normalized_matrix(q, ("s_f16", "s_f32", "s_ortho"), mat_mixed, top_k=3)
+        score_map = dict(ranked)
+        self.assertAlmostEqual(score_map["s_f16"], 1.0, delta=1e-3)
+        self.assertAlmostEqual(score_map["s_f32"], 1.0, delta=1e-5)
+        self.assertAlmostEqual(score_map["s_ortho"], 0.0, delta=1e-3)
+        batch_cos = dict(
+            emb_mod.cosine_similarity_batch(
+                q, (("s_f16", 4, packed[0][1]), ("s_f32", 4, legacy_f32_blob), ("s_ortho", 4, packed[1][1]))
+            )
+        )
+        self.assertAlmostEqual(batch_cos["s_f16"], batch_cos["s_f32"], delta=1e-3)
+
+        # 2. Schema v2 -> v3 migration preserves postings via integer sym_rowid & drops managed_docs.target
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.execute("CREATE TABLE _yscb_watermarks (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        for mig in schema_mod.KDB_SCHEMA_MIGRATIONS[:2]:
+            for stmt in mig.sql_statements:
+                conn.execute(stmt)
+        conn.execute(
+            "INSERT INTO symbols (symbol_id, file_path, name, fqn, kind, language, start_line, end_line, "
+            "signature, members_text, docstring, len_name, len_sig, len_members, len_doc, text_hash, file_ext) "
+            "VALUES ('src/a.py::Foo', 'src/a.py', 'Foo', 'Foo', 'class', 'python', 1, 5, 'class Foo', '', '', 1, 2, 0, 0, 'h1', 'py')"
+        )
+        conn.execute(
+            "INSERT INTO symbols (symbol_id, file_path, name, fqn, kind, language, start_line, end_line, "
+            "signature, members_text, docstring, len_name, len_sig, len_members, len_doc, text_hash, file_ext) "
+            "VALUES ('src/b.py::Bar', 'src/b.py', 'Bar', 'Bar', 'class', 'python', 1, 5, 'class Bar', '', '', 1, 2, 0, 0, 'h2', 'py')"
+        )
+        conn.execute("INSERT INTO file_spaces (file_path, space_id) VALUES ('src/a.py', 'project/code')")
+        conn.execute("INSERT INTO file_spaces (file_path, space_id) VALUES ('src/b.py', 'project/code')")
+        conn.execute(
+            "INSERT INTO postings (term, symbol_id, f_name, f_sig, f_members, f_doc) "
+            "VALUES ('foo', 'src/a.py::Foo', 1, 1, 0, 0)"
+        )
+        conn.execute(
+            "INSERT INTO postings (term, symbol_id, f_name, f_sig, f_members, f_doc) "
+            "VALUES ('bar', 'src/b.py::Bar', 1, 1, 0, 0)"
+        )
+        conn.execute(
+            "INSERT INTO managed_docs (file_path, target, doc_type, status, source_paths_json, related_docs_json, "
+            "last_updated, header_issues_json, doc_refs_json, content_hash) "
+            "VALUES ('docs/a.md', 'LegacyTarget', 'topic', 'active', '[]', '[]', '2026-12-22', '[]', '[]', 'hm1')"
+        )
+        conn.execute("INSERT INTO file_spaces (file_path, space_id) VALUES ('docs/a.md', 'project/docs')")
+        conn.commit()
+
+        # Apply v3 migration
+        for stmt in schema_mod.KDB_SCHEMA_MIGRATIONS[2].sql_statements:
+            conn.execute(stmt)
+        conn.commit()
+
+        post_cols = [r[1] for r in conn.execute("PRAGMA table_info(postings)").fetchall()]
+        self.assertIn("sym_rowid", post_cols)
+        self.assertNotIn("symbol_id", post_cols)
+        mdoc_cols = [r[1] for r in conn.execute("PRAGMA table_info(managed_docs)").fetchall()]
+        self.assertNotIn("target", mdoc_cols)
+
+        class _MemTx:
+            def execute(self, sql: str, params: Sequence[object] = ()) -> int:
+                return conn.execute(sql, tuple(params)).rowcount
+
+            def executemany(self, sql: str, param_seq: Sequence[Sequence[object]]) -> int:
+                return conn.executemany(sql, [tuple(p) for p in param_seq]).rowcount
+
+            def query_one(self, sql: str, params: Sequence[object] = ()) -> object:
+                return conn.execute(sql, tuple(params)).fetchone()
+
+            def query_all(self, sql: str, params: Sequence[object] = ()) -> list[object]:
+                return conn.execute(sql, tuple(params)).fetchall()
+
+            def set_watermark(self, key: str, value: str) -> None:
+                conn.execute("INSERT OR REPLACE INTO _yscb_watermarks(key, value) VALUES (?, ?)", (key, value))
+
+            def delete_watermark(self, key: str) -> None:
+                conn.execute("DELETE FROM _yscb_watermarks WHERE key = ?", (key,))
+
+            def get_watermark(self, key: str) -> str | None:
+                row_w = conn.execute("SELECT value FROM _yscb_watermarks WHERE key = ?", (key,)).fetchone()
+                return str(row_w[0]) if row_w is not None else None
+
+            def list_watermarks(self) -> dict[str, str]:
+                return {str(r[0]): str(r[1]) for r in conn.execute("SELECT key, value FROM _yscb_watermarks").fetchall()}
+
+            def mark_generation_bumped(self) -> SnapshotGen:
+                return SnapshotGen(1)
+
+        class _MemDb:
+            def committed_gen(self) -> SnapshotGen:
+                return SnapshotGen(1)
+
+            @contextmanager
+            def read_snapshot(self) -> Iterator[_MemTx]:
+                yield _MemTx()
+
+            @contextmanager
+            def write_transaction(self) -> Iterator[_MemTx]:
+                yield _MemTx()
+                conn.commit()
+
+        repo = repo_mod.KdbRepository(_MemDb())  # type: ignore[arg-type]
+        cands, dfs, _ = repo.query_bm25_inputs(terms=("foo",))
+        self.assertEqual(tuple(c.symbol_id for c in cands), ("src/a.py::Foo",))
+        self.assertEqual(dfs["foo"], 1)
+        managed_recs, _ = repo.list_docs(scope="managed")
+        self.assertEqual(len(managed_recs), 1)
+        self.assertEqual((managed_recs[0].file_path, managed_recs[0].doc_type, managed_recs[0].status), ("docs/a.md", "topic", "active"))
+        # Incremental file delete purges postings cleanly via sym_rowid, and VACUUM preserves surviving sym_rowid mapping
+        repo.apply_stage1_delta(deltas=(), deleted_files=("src/a.py",), active_model="m_f16", watermarks={})
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM postings").fetchone()[0], 1)
+        conn.execute("VACUUM")
+        bar_cands, bar_dfs, _ = repo.query_bm25_inputs(terms=("bar",))
+        self.assertEqual(tuple(c.symbol_id for c in bar_cands), ("src/b.py::Bar",))
+        self.assertEqual(bar_dfs["bar"], 1)
 
 
 class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
@@ -502,7 +826,7 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
             "---\nname: sample-skill\ndescription: demo\n---\n# Sample Skill\nBody\n",
         )
         _write_text(proj_root / "docs" / "TODO.md", "# Backlog\n- item 1\n")
-        bom_crlf = "\ufeff---\r\ntarget: DraftTarget\r\n---\r\n# Broken Header\r\n"
+        bom_crlf = '\ufeff---\r\nsource_paths:\r\n  - "src/engine.py"\r\n---\r\n# Broken Header\r\n'
         (proj_root / "docs" / "broken_draft.md").write_bytes(bom_crlf.encode("utf-8"))
         _write_text(
             proj_root / "docs" / "guide.md",
@@ -520,7 +844,6 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
             proj_root / "docs" / "deprecated_old.md",
             (
                 "---\n"
-                'target: "OldDoc"\n'
                 'doc_type: "topic" # inline comment allowed\n'
                 'status: "deprecated" # skips D2-D4\n'
                 "source_paths:\n"
@@ -532,7 +855,6 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
             proj_root / "docs" / "README.md",
             (
                 "---\n"
-                'target: "Knowledge-DB"\n'
                 'doc_type: "readme" # template inline comment\n'
                 'status: "active"\n'
                 "source_paths:\n"
@@ -681,7 +1003,6 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
                 proj_root / "docs" / "README.md",
                 (
                     "---\n"
-                    'target: "Knowledge-DB"\n'
                     'doc_type: "readme"\n'
                     'status: "active"\n'
                     "source_paths:\n"
@@ -817,7 +1138,7 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
             _write_text(
                 proj_root / "docs" / "README.md",
                 (
-                    "---\ntarget: \"Knowledge-DB\"\ndoc_type: \"readme\"\nstatus: \"active\"\n"
+                    "---\ndoc_type: \"readme\"\nstatus: \"active\"\n"
                     "source_paths:\n  - \"src/missing_now.py\"\n---\n# Broken\n"
                 ),
             )

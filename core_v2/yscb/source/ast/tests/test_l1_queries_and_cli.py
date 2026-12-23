@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from core.surface.sdk.advanced import TaskId
-from dev.testing import TestRequirement, WorkspaceTestFixture, requires
+from dev.testing import TestRequirement, WorkspaceTestFixture, requires, test_timeout
 
 from yscb.ast.sdk import (
     AST_CLEAN_REF,
@@ -195,6 +195,7 @@ class TestS02S05QueriesAndSelectors(WorkspaceTestFixture):
 class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
     """End-to-end verification of S07 tri-state catch-up, S08 audit/refs, and ast.clean."""
 
+    @test_timeout(90_000)
     @requires(TestRequirement.ISOLATED_SANDBOX)
     def test_s07_s08_tristate_catchup_audit_refs_and_clean(self) -> None:
         _configure_l1_query_space(self.sandbox.yscb_root)

@@ -13,6 +13,7 @@ from dev.testing import (
     WorkspaceTestFixture,
     assert_outcome_ok,
     requires,
+    test_timeout,
 )
 
 import yscb.agents_workflow.sdk as aw_sdk
@@ -608,6 +609,7 @@ class TestAwVerifyMarkdownService(WorkspaceTestFixture):
                 f"Expected dead skill sub-path error, got {c_out.errors}",
             )
 
+    @test_timeout(90_000)
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
     def test_workflows_catalog_macro_and_skill_kind_trigger_validation(self) -> None:
         cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"

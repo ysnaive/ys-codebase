@@ -139,7 +139,7 @@ yscb kdb means "雙緩衝凍結交換"
 
 1. `yscb/source/knowledge-db/assets/skills/knowledge-db/SKILL.md`：頂部具 `---` Frontmatter，但鍵為 `name` 與 `description` $\to$ 自動歸入 **`unmanaged_docs`**（`frontmatter_kind="other"`），**零報錯**。
 2. `plans/roadmap/TODO.md`：無 Frontmatter $\to$ 自動歸入 **`unmanaged_docs`**（`frontmatter_kind="none"`），**零報錯**。
-3. `notes/search_draft.md`（Windows UTF-8 BOM + `\r\n` 換行）：頂部寫了 `target: "Knowledge-DB"` 卻漏寫必填 `doc_type` 與 `status` $\to$ 剝離 BOM 與正規化換行後精準命中託管簽章鍵 `target`，**強制留於 `managed_docs`** 並報 `D1_HEADER_SCHEMA` 錯誤（絕不因 BOM/CRLF 滑入未託管表逃檢）。
+3. `notes/search_draft.md`（Windows UTF-8 BOM + `\r\n` 換行）：頂部寫了 `source_paths: ["src/search.py"]` 卻漏寫必填 `doc_type` 與 `status` $\to$ 剝離 BOM 與正規化換行後精準命中託管簽章鍵 `source_paths`，**強制留於 `managed_docs`** 並報 `D1_HEADER_SCHEMA` 錯誤（絕不因 BOM/CRLF 滑入未託管表逃檢）。
 4. `docs/knowledge-db/README.md`：`status: "active"`，`source_paths` 顯式單檔綁定 `yscb/source/knowledge-db/knowledge_db/engine.py` 與已退役刪除的 `yscb/source/file-space/manager.py`；正文含教學範例反引號 `` `PIDController` ``、標準庫 `` `os.cpu_count()` ``、GFM 斷錨連結 `[檢索細節](./retrieval.md#old-removed-heading)`，以及顯式綁定單檔內自有類別已移除方法反引號 `` `KnowledgeEngine.callers` ``。
 
 執行 `yscb kdb docs check` 時直接讀取預存之 `doc_refs_json` 與 L1 符號表秒級完成檢核（`PIDController` 與 `os.cpu_count()` 完全零誤報）：
