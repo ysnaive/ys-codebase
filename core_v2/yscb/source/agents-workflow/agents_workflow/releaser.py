@@ -284,6 +284,8 @@ def _sync_dynamic_spaces(
     ctx: TaskContext,
     bundle: CompiledWorkspaceBundle,
     aw_cfg: AwConfig,
+    *,
+    extra_ro_uris: Sequence[str] = (),
 ) -> None:
     """Register dynamic agents-workflow/readonly and per-managed-skill-subdir agents-workflow/gitignore."""
     ro_entries: list[str] = ["storage.local://agents-workflow/published", str(aw_cfg.paths.archived)]
@@ -291,6 +293,15 @@ def _sync_dynamic_spaces(
         "storage.local://agents-workflow/published/**",
         f"{str(aw_cfg.paths.archived).rstrip('/')}/**",
     ]
+    for extra_u in extra_ro_uris:
+        if extra_u:
+            ro_entries.append(extra_u)
+            ro_includes.append(extra_u)
+            parsed_extra = SemanticUri.parse(extra_u)
+            parent_extra = str(parsed_extra.parent)
+            if parent_extra and parent_extra not in ("project://", "storage.local://"):
+                ro_entries.append(parent_extra)
+                ro_includes.append(f"{parent_extra.rstrip('/')}/**")
     gi_includes: list[str] = []
     for rel_dir in bundle.managed_skill_dir_rels:
         clean_rel = rel_dir.strip("/")
@@ -512,12 +523,21 @@ def materialize_workspace_bundle(
     removed: list[str] = []
     soft_unmerged: list[str] = []
 
-    if not dry_run:
-        _sync_dynamic_spaces(ctx, bundle, aw_cfg)
+    retired_entries = [
+        (uri_str, prev_entry)
+        for uri_str, prev_entry in sorted(prev_manifest.items())
+        if uri_str not in desired_by_uri
+    ]
+    if not dry_run and retired_entries:
+        # Ensure owner readonly tunnel covers retired artifacts even if spaces.json was stale or mid-recovery.
+        _sync_dynamic_spaces(
+            ctx,
+            bundle,
+            aw_cfg,
+            extra_ro_uris=tuple(u for u, _ in retired_entries),
+        )
 
-    for uri_str, prev_entry in sorted(prev_manifest.items()):
-        if uri_str in desired_by_uri:
-            continue
+    for uri_str, prev_entry in retired_entries:
         prev_kind = str(prev_entry.get("kind", ""))
         prev_marker = str(prev_entry.get("marker", "YSCB_AGENTS"))
         target_u = SemanticUri.parse(uri_str)
@@ -537,6 +557,9 @@ def materialize_workspace_bundle(
                     ctx.vfs.delete_through_readonly(target_u, recursive=False)
                     _prune_empty_parent_dirs(ctx, target_u)
                 removed.append(uri_str)
+
+    if not dry_run:
+        _sync_dynamic_spaces(ctx, bundle, aw_cfg)
 
     prev_written_raw = prev_doc.get("written_at_ns")
     prev_written_ns = prev_written_raw if type(prev_written_raw) is int else 0

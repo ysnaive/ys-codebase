@@ -660,6 +660,13 @@ class TestAwVerifyMarkdownService(WorkspaceTestFixture):
             self.assertIn("`aw.close`", rendered)
             self.assertNotIn("`aw.research-frame` |", rendered)
 
+            # Removing a previously released readonly skill must delete it cleanly without READONLY_VIOLATION
+            (cfg_aw / "contribute.json").write_text(json.dumps({"skills": {}}), encoding="utf-8")
+            r_rm = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
+            self.assertTrue(r_rm.ok, f"Retired skill release errors: {r_rm.errors}")
+            self.assertTrue(any("catalog-demo/SKILL.md" in u for u in r_rm.removed), f"Expected removed catalog-demo, got {r_rm.removed}")
+            self.assertFalse((self.sandbox.project_dir / ".agents" / "skills" / "catalog-demo").exists())
+
             # Invalid skill kind/trigger and non-kebab-case step ID rejected by dev_validator
             bad_mod = self.create_mock_source_module("bad_meta_mod")
             (bad_mod / "contributes").mkdir(parents=True, exist_ok=True)
