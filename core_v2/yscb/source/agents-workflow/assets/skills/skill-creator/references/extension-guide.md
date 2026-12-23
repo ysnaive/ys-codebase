@@ -1,33 +1,33 @@
 # YSCB 2.0 技能與工作流擴充契約 (Extension Guide)
 
-本手冊供 @{skill}("skill-creator") 按需載入，收錄雙層物化架構、五大家族與 `kind`/`trigger` 契約、16 個基礎插槽地圖、10 大巨集正反寫法、專案與模組增量 JSON 範本及新建 Skill 檢核清單。
+本手冊供 @{skill}("skill-creator") 按需載入，收錄雙層物化架構、六大家族與 `kind`/`trigger` 契約、17 個基礎插槽地圖、10 大巨集正反寫法、專案與模組增量 JSON 範本及新建 Skill 檢核清單。
 
 ## 目錄 (Contents)
 
-- [1. 雙層空間、第一層扁平路徑與五大家族契約](#1-雙層空間第一層扁平路徑與五大家族契約)
-- [2. 核心 16 個基礎 Stage 1 插槽地圖 (16-Base-Slot Map)](#2-核心-16-個基礎-stage-1-插槽地圖-16-base-slot-map)
+- [1. 雙層空間、第一層扁平路徑與六大家族契約](#1-雙層空間第一層扁平路徑與六大家族契約)
+- [2. 核心 17 個基礎 Stage 1 插槽地圖 (17-Base-Slot Map)](#2-核心-17-個基礎-stage-1-插槽地圖-17-base-slot-map)
 - [3. Core 2.0 十大巨集正反寫法對照表](#3-core-20-十大巨集正反寫法對照表)
 - [4. 專案三軌與模組工作流 JSON 增量範本](#4-專案三軌與模組工作流-json-增量範本)
 - [5. 新建 Skill 結構與品質檢核清單](#5-新建-skill-結構與品質檢核清單)
 
 ---
 
-## 1. 雙層空間、第一層扁平路徑與五大家族契約
+## 1. 雙層空間、第一層扁平路徑與六大家族契約
 
 - **Layer 1（唯一可寫入之宣告式 SSOT）**：
   - **專案客製層**（`config://agents-workflow/`）：扁平存放 `skills/<id>/SKILL.md`（單層 `references/<file>.md`）、`snippets/<name>.md` 與宣告檔 `contribute.json`。**嚴禁在 `config://agents-workflow/` 下額外套一層 `assets/` 目錄**。
   - **生態系模組層**（`module://<mod>/`）：資產置於 `assets/{skills,standards,templates,snippets}/`，由 `contributes/agents-workflow.json` 宣告。
 - **Layer 2（編譯器物化之三層唯讀投影，嚴禁手改）**：執行 `@{task}("agents-workflow.release_cmd")` 後依活躍 `release_targets` 動態輸出至宿主根目錄入口檔受託管區塊（Tier 1）、宿主技能目錄（Tier 2）與 `storage.local://agents-workflow/published/{standards,templates}/`（Tier 3）；實際路徑以 `@{task}("agents-workflow.target_list")` 為準。
-- **五大家族與 `kind`/`trigger` 宣告**：
-  - 合法 `kind`：`command` / `protocol`（無前綴指令與協議）、`standard`（`standards-*` 工程／領域規範）、`manual`（`manual-*` 工具手冊）、`how`（`how-to-*` 互動引導）、`specialist` / `meta`（專家與元技能）。
+- **六大家族與 `kind`/`trigger` 宣告**：
+  - 合法 `kind`：`command` / `protocol`（無前綴指令與協議）、`workflow`（`workflow-*` 工作流薄卡入口）、`standard`（`standards-*` 工程／領域規範）、`manual`（`manual-*` 工具手冊）、`how`（`how-to-*` 互動引導）、`specialist` / `meta`（專家與元技能）。
   - 合法 `trigger`：`explicit`（純顯式指令）、`passive`（被動依情境或 `Guide:` 載入）、`hybrid`（顯式與自然意圖雙通）。
   - **`AGENTS_SKILL_ROUTING` 嚴格守門**：僅收錄「取代原生工具」或「一偏差即失效」之極少數強制前置攔截項；一般 `standard`/`manual` 技能透過 `description` 與 Step `Guide:` 按需載入，不塞入全域路由表。
 
 ---
 
-## 2. 核心 16 個基礎 Stage 1 插槽地圖 (16-Base-Slot Map)
+## 2. 核心 17 個基礎 Stage 1 插槽地圖 (17-Base-Slot Map)
 
-執行 `@{task}("agents-workflow.list_cmd") slots` 可查得含領域模組擴充在內之完整插槽清單。`agents-workflow` 基座提供以下 **16 個標準插槽**（僅 **`AGENTS_SKILL_ROUTING`** 為 **`[表格列]`**，注入片段**必須**為單行或多行兩欄 Markdown 表格列）：
+執行 `@{task}("agents-workflow.list_cmd") slots` 可查得含領域模組擴充在內之完整插槽清單。`agents-workflow` 基座提供以下 **17 個標準插槽**（`AGENTS_SKILL_ROUTING` 與 `WORKFLOW_RESEARCH_SPECIALIZATIONS` 為 **`[表格列]`**，注入片段**必須**為合法 Markdown 表格列）：
 
 | 分類 | Token 名稱 | 宿主位置 | 結構屬性 | 注入用途 |
 | :--- | :--- | :--- | :---: | :--- |
@@ -44,6 +44,7 @@
 | **計畫與流轉** | `WORKFLOW_REVISION_GUIDES` | `plan/references/revision.md` | 段落區塊 | 領域專屬 `aw.revision` 快速修訂護欄 |
 | **計畫與流轉** | `AUTO_DOMAIN_RULES` | `auto/SKILL.md` §4 | 段落區塊 | 領域連續巡航驗收卡點與熔斷規則 |
 | **計畫與流轉** | `RESEARCH_EVIDENCE_GUIDES` | `plan/references/research.md` | 段落區塊 | 領域調研取證檢索與工具指引 |
+| **計畫與流轉** | `WORKFLOW_RESEARCH_SPECIALIZATIONS` | `workflow-research/SKILL.md` | **`[表格列]` (3 欄)** | 掛載領域特化調研工作流列（如 `code.research`） |
 | **文檔與元技能** | `STANDARDS_DOCS_DOMAIN_GUIDES` | `standards-docs/SKILL.md` | 段落區塊 | 領域專屬知識庫結構或內聯說明規範 |
 | **文檔與元技能** | `SKILL_CREATOR_STANDARDS` | `skill-creator/SKILL.md` | 段落區塊 | 專案建技命名、目錄或審查補充規約 |
 | **文檔與元技能** | `SKILL_OPTIMIZER_STANDARDS` | `skill-optimizer/SKILL.md` | 段落區塊 | 專案技能體檢與重構補充準則 |
@@ -108,7 +109,7 @@
 }
 ```
 
-- **軌跡 ③（五大家族功能特化型 Skill 與選配參考掛載）**：
+- **軌跡 ③（六大家族功能特化型 Skill 與選配參考掛載）**：
 
 ```json
 {

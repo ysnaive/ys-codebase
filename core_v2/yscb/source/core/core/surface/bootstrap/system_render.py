@@ -75,7 +75,13 @@ def _render_workspace_status(summary: str, data: Mapping[str, JsonValue]) -> str
     if type(yscb_root) is str and yscb_root:
         lines.append(f"  YSCB Root: {yscb_root}")
     online = data.get("daemon_online") is True
-    lines.append(f"  Daemon   : {'online' if online else 'offline'}")
+    if online:
+        daemon_label = "online"
+    elif data.get("daemon_enabled") is False:
+        daemon_label = "offline (disabled by config, cold CLI only)"
+    else:
+        daemon_label = "offline (on-demand CLI ready)"
+    lines.append(f"  Daemon   : {daemon_label}")
     lines.append(f"  Modules  : {data.get('installed_module_count', 0)}")
     if "registered_space_count" in data:
         lines.append(f"  Spaces   : {data.get('registered_space_count', 0)}")

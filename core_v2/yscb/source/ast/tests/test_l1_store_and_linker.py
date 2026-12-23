@@ -1118,3 +1118,157 @@ class TestTrack8BStoreAndSync(WorkspaceTestFixture):
         self.assertLessEqual(len(throttled), 6)
         self.assertEqual([ev.completed for ev in throttled], [0, 64, 128, 150])
         self.assertTrue(all(ev.phase == "parse" and ev.total == 150 for ev in throttled))
+
+    @requires(TestRequirement.ISOLATED_SANDBOX)
+    def test_catch_up_sync_serialized_preempt_degradation_and_concurrent_reads(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import json as _json
+        import threading
+        from core.surface.sdk import TaskOutcome
+        from core.surface.sdk.advanced import ErrorDetail
+        from ast_engine.engine import AstService, _ensure_snapshot_ready
+        from ast_engine.models import AST_CATCH_UP_SYNC_REF
+
+        # 1. Verify compiled task lock/concurrency contracts: ast.catch_up_sync=SERIALIZE, ast.sync=PREEMPT
+        self.assertEqual(AST_CATCH_UP_SYNC_REF.task_id, TaskId("ast.catch_up_sync"))
+        idx_path = self.sandbox.yscb_root / ".modules" / "ast" / "tasks.index.json"
+        self.assertTrue(idx_path.is_file(), f"Missing compiled tasks.index.json: {idx_path}")
+        tasks_by_id = {
+            str(t.get("task_id")): t
+            for t in _json.loads(idx_path.read_text(encoding="utf-8")).get("tasks", [])
+        }
+        self.assertIn("ast.sync", tasks_by_id)
+        self.assertIn("ast.catch_up_sync", tasks_by_id)
+        sync_meta = tasks_by_id["ast.sync"]
+        catch_up_meta = tasks_by_id["ast.catch_up_sync"]
+        self.assertEqual(sync_meta.get("resource_key"), "ast:db")
+        self.assertEqual(sync_meta.get("concurrency_mode"), "preempt")
+        self.assertEqual(sync_meta.get("command_path"), ["sync"])
+        self.assertEqual(catch_up_meta.get("resource_key"), "ast:db")
+        self.assertEqual(catch_up_meta.get("concurrency_mode"), "serialize")
+        self.assertFalse(catch_up_meta.get("command_path"))
+
+        # 2. Verify read-path dispatches AST_CATCH_UP_SYNC_REF and gracefully degrades on TASK_PREEMPTED
+        conn = sqlite3.connect(":memory:")
+        try:
+            for mig in AST_SCHEMA_MIGRATIONS:
+                for stmt in mig.sql_statements:
+                    conn.execute(stmt)
+            conn.execute(
+                "INSERT INTO files (file_path, space_key, language, is_code_domain, content_hash, decl_sig_hash, "
+                "semantic_hash, is_barrel, module_doc_summary, exported_json, raw_imports_json, file_gen, updated_at_ns) "
+                "VALUES ('pkg/snap.py', 'project/source', 'python', 1, 'h', 'd', 's', 0, '', '[]', '[]', 1, 1)"
+            )
+            conn.execute(
+                "INSERT INTO symbols (symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language, "
+                "is_code_domain, visibility, is_exported, is_partial, start_byte, end_byte, start_line, start_col, "
+                "end_line, end_col, line_count, doc_summary, semantic_hash, detail_json) "
+                "VALUES ('pkg/snap.py::existing_fn', 'pkg/snap.py', NULL, 'existing_fn', 'existing_fn', '[]', "
+                "'function', 'python', 1, 'public', 1, 0, 0, 20, 1, 0, 2, 0, 2, '', '', NULL)"
+            )
+            conn.commit()
+
+            class _SnapReader:
+                def __enter__(self) -> _SnapReader:
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    return None
+
+                def committed_gen(self) -> object:
+                    return SimpleNamespace(value=1)
+
+                def list_watermarks(self) -> dict[str, str]:
+                    return {"space_gen:project/source": "1"}
+
+                def query_all(self, sql: str, params: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
+                    return conn.execute(sql, params).fetchall()
+
+                def query_one(self, sql: str, params: tuple[object, ...] = ()) -> tuple[object, ...] | None:
+                    return conn.execute(sql, params).fetchone()
+
+            class _MemStore(AstStore):
+                def db_exists(self, _vfs: object) -> bool:
+                    return True
+
+                def get_or_open(self) -> object:
+                    return SimpleNamespace(read_snapshot=lambda: _SnapReader())
+
+            dispatched: list[tuple[object, ast_sdk.SyncInput]] = []
+            sim_err_code = ErrorCode.TASK_PREEMPTED
+
+            class _FakeSpaces:
+                def status(self, _sp_id: str) -> object:
+                    return SimpleNamespace(generation=SimpleNamespace(value=2), file_count=2)
+
+                def diff(self, _sp_id: str, *, consumer: str) -> object:
+                    _ = consumer
+                    return SimpleNamespace(added=("pkg/new.py",), modified=(), deleted=())
+
+            class _FakeCtx:
+                vfs = SimpleNamespace(exists=lambda _u: True)
+                spaces = _FakeSpaces()
+
+                def call(self, ref: object, req: ast_sdk.SyncInput) -> TaskOutcome[ast_sdk.SyncOutput]:
+                    dispatched.append((ref, req))
+                    return TaskOutcome(ok=False, error=ErrorDetail(sim_err_code, f"simulated {sim_err_code.value}"))
+
+            reg = GrammarRegistry.from_contributes(
+                AstContributesSpec(
+                    spaces=("project/source",),
+                    languages={"python": LanguageSpec(extensions=(".py",), grammar="tree_sitter_python")},
+                )
+            )
+            store = _MemStore(lambda: None)  # type: ignore[arg-type, return-value]
+            svc = AstService(store, reg, None)  # type: ignore[arg-type]
+            q_deg = svc.query_nodes(_FakeCtx(), ast_sdk.QueryNodesInput(query="existing_fn"), ast_sdk.AstConfig())  # type: ignore[arg-type]
+            self.assertEqual(len(dispatched), 1)
+            self.assertIs(dispatched[0][0], AST_CATCH_UP_SYNC_REF)
+            self.assertFalse(dispatched[0][1].rebuild)
+            self.assertTrue(q_deg.is_stale)
+            self.assertEqual(q_deg.pending_dirty_files, 1)
+            self.assertEqual([n.name for n in q_deg.nodes], ["existing_fn"])
+
+            sim_err_code = ErrorCode.TASK_CANCELLED
+            with self.assertRaises(YscbError) as cm_cancel:
+                _ensure_snapshot_ready(_FakeCtx(), store, reg, ast_sdk.AstConfig(), (), force_sync=False)  # type: ignore[arg-type]
+            self.assertEqual(cm_cancel.exception.detail.code, ErrorCode.TASK_CANCELLED)
+        finally:
+            conn.close()
+
+        # 3. Concurrent read queries triggering catch-up via online daemon all succeed cleanly without TASK_PREEMPTED
+        _configure_test_ast_space(self.sandbox.yscb_root)
+        pkg_dir = self.sandbox.project_dir / "conc"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "base.py").write_text("def base_sym() -> int:\n    return 1\n", encoding="utf-8", newline="\n")
+        with self.client() as cli:
+            assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput(rebuild=True)))
+            (pkg_dir / "added_a.py").write_text("def conc_alpha() -> int:\n    return 10\n", encoding="utf-8", newline="\n")
+            (pkg_dir / "added_b.py").write_text("def conc_beta() -> int:\n    return 20\n", encoding="utf-8", newline="\n")
+            sc = cli.call("core.space.scan", {"space_id": "project/source", "force": True})
+            self.assertTrue(sc.ok, f"space scan failed: {sc}")
+            st_res = cli.call("core.daemon.start", {})
+            self.assertTrue(st_res.ok, f"daemon start failed: {st_res}")
+            try:
+                barrier = threading.Barrier(4)
+
+                def _worker(query: str, force: bool) -> object:
+                    with self.client() as w_cli:
+                        barrier.wait(timeout=15.0)
+                        return w_cli.call(ast_sdk.AST_QUERY_NODES_REF, ast_sdk.QueryNodesInput(query=query, sync=force))
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futs = [
+                        pool.submit(_worker, "conc_alpha", False),
+                        pool.submit(_worker, "conc_beta", False),
+                        pool.submit(_worker, "conc_alpha", True),
+                        pool.submit(_worker, "conc_beta", True),
+                    ]
+                    outcomes = [f.result(timeout=45.0) for f in futs]
+
+                for out in outcomes:
+                    val = assert_outcome_ok(self, out)  # type: ignore[arg-type]
+                    self.assertFalse(val.is_stale)
+                    self.assertEqual(val.total_matched, 1)
+            finally:
+                cli.call("core.daemon.stop", {})

@@ -1,4 +1,4 @@
-"""E2E tests verifying all 16 base skills, 5 standards, 7 templates, 4 hosts, and real-template Plan execution."""
+"""E2E tests verifying all 17 base skills, 5 standards, 7 templates, 4 hosts, and real-template Plan execution."""
 
 from __future__ import annotations
 
@@ -60,13 +60,15 @@ class TestBaseAssetsAndMultiHostE2E(WorkspaceTestFixture):
             c_out = assert_outcome_ok(self, cli.call(compile_ref, CompileCliInput()))
             self.assertTrue(c_out.ok, f"Compile errors: {c_out.errors}")
             self.assertEqual(c_out.warnings, (), f"Unexpected compile warnings: {c_out.warnings}")
-            self.assertEqual(c_out.live_skill_count, 16)
+            self.assertEqual(c_out.live_skill_count, 17)
 
             agents_md = (self.sandbox.project_dir / "AGENTS.md").read_text(encoding="utf-8")
             claude_md = (self.sandbox.project_dir / "CLAUDE.md").read_text(encoding="utf-8")
             self.assertIn("<!-- === YSCB_AGENTS BEGIN === -->", agents_md)
             self.assertIn("<!-- === YSCB_AGENTS BEGIN === -->", claude_md)
             self.assertIn(r"/plan \| @plan \| $plan", agents_md)
+            self.assertIn("brain/", agents_md)
+            self.assertIn("技術／架構調研報告落檔", agents_md)
             self.assertNotIn("manual-yscb-cli", agents_md)
             self.assertNotIn("standards-docs", agents_md)
             self.assertNotIn("CHANGELOG.md", agents_md)
@@ -109,6 +111,22 @@ class TestBaseAssetsAndMultiHostE2E(WorkspaceTestFixture):
             self.assertTrue(any("standards-docs" in r and "[kind=standard, trigger=passive]" in r for r in sk_list.items))
             self.assertTrue(any("manual-yscb-cli" in r and "[kind=manual, trigger=passive]" in r for r in sk_list.items))
             self.assertTrue(any("auto" in r and "[kind=command, trigger=explicit]" in r for r in sk_list.items))
+            self.assertTrue(any("workflow-research" in r and "[kind=workflow, trigger=hybrid]" in r for r in sk_list.items))
+
+            for host_dir in (".agents", ".claude", ".opencode"):
+                wr_txt = (self.sandbox.project_dir / host_dir / "skills" / "workflow-research" / "SKILL.md").read_text(
+                    encoding="utf-8"
+                )
+                self.assertIn("aw.research", wr_txt)
+                self.assertIn("brain/", wr_txt)
+                self.assertNotIn("@{slot}", wr_txt)
+                self.assertNotIn("@{task}", wr_txt)
+                self.assertNotIn("@{skill}", wr_txt)
+
+            ci_txt = (self.sandbox.project_dir / ".agents" / "skills" / "context-init" / "SKILL.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("Daemon: offline (on-demand CLI ready)", ci_txt)
 
             r_noop = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
             self.assertEqual(r_noop.written, ())

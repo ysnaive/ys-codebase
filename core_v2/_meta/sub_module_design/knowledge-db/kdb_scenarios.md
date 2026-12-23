@@ -13,7 +13,7 @@
 | **`S03`** | **`AST 2.0` L1+L0 增量同步與 `fqn` 向量零重算繼承** | `ctx.spaces.diff` + L1 `kinds=("file",)` + L0 `AST_PARSE_FILES_REF(include_parts=True)` 單趟取數、同檔並列類別同名方法 `(file_path, fqn, kind, text_hash)` 零碰撞繼承 |
 | **`S04`** | **雙源領域詞典 CRUD、雙向同義詞與零重建擴展** | `Contributes` 唯讀基底 + `storage://knowledge-db/lexicon.json` 疊加、攔截 `DN-XX / DR-XX`、雙向 `synonyms` 反向索引 `0 ms` 查詢期 `1.0 / 0.6 / 0.25` 展開 |
 | **`S05`** | **零目錄假設文檔雙表分流與 `D1`～`D4` 零誤報檢核** | BOM/CRLF 正規化、排除 `SKILL.md` 誤判、攔截寫壞標頭滑入未託管表、`D2` 退役 `source_paths`、`D3` GFM `#anchor` 斷錨與 `D4` 自有單檔型別漂移 vs. 範例詞零誤報 |
-| **`S06`** | **`aw 2.0` 空間表巨集、`kdb.sync_docs` 簽章與防偽重驗** | `@{kdb.spaces_table}()` Stage 2 展開、`kdb.sync_docs` 首次 `IN_PROGRESS` 停駐提醒、`kdb docs check` 簽章轉 `PASS`，以及後續推進 `sub_02` 防偽重驗零死鎖 |
+| **`S06`** | **`aw 2.0` 空間表巨集、`kdb.sync-docs` 無狀態門禁與單計畫受波及文檔提示** | `@{kdb.spaces_table}()` Stage 2 展開、`kdb.sync-docs` 零錯誤即時 `PASS` + `last_docs_check_gen` 透明快取 + 單計畫受波及託管文檔候選提示，以及後續推進 `sub_02` 零死鎖與斷鏈 `FAIL` 攔截 |
 
 ## 1. 場景 `S01`：混合語意搜尋三級視圖、父子切片去重與 `0.5/0.5` RRF 檔案聚合
 
@@ -160,11 +160,11 @@ yscb kdb docs check
     Hint: 若該方法已遷移至 'yscb ast callers'，請同步更新文檔正文描述。
 ```
 
-## 6. 場景 `S06`：`aw 2.0` 空間表巨集展開、`kdb.sync_docs` 簽章與母子計畫防偽重驗零死鎖
+## 6. 場景 `S06`：`aw 2.0` 空間表巨集展開、`kdb.sync-docs` 無狀態門禁與單計畫受波及文檔提示
 
 ### ① `aw compile` Stage 2 自動展開 `@{kdb.spaces_table}()`
 
-當執行 `yscb aw compile` 物化技能包時，`knowledge-db/references/registered-spaces.md` 內的 `@{kdb.spaces_table}()` 觸發 `knowledge-db.macro_spaces_table` `@task`，渲染當前工作區已註冊且 `weight > 0` 之有效空間清冊：
+當執行 `yscb aw compile` 物化技能包時，`manual-kdb/references/registered-spaces.md` 內的 `@{kdb.spaces_table}()` 觸發 `knowledge-db.macro_spaces_table` `@task`，渲染當前工作區已註冊且 `weight > 0` 之有效空間清冊：
 
 ```markdown
 | 空間代號 (`space_id`) | 檢索權重 (`weight`) | 空間定位說明 |
@@ -174,23 +174,19 @@ yscb kdb docs check
 | `/plans` | `0.85` | 活躍研發計畫與演進路線圖（預設排除歷史封存歸檔區） |
 ```
 
-### ② `code.full` 尾段 `kdb.sync_docs`（`code.P06 -> kdb.sync_docs -> code.P07`）停駐提醒、CLI 簽章與後續 `sub_02` 防偽重驗零死鎖
+### ② `code.full` 尾段 `kdb.sync-docs`（`code.p06 -> kdb.sync-docs -> code.p07`）無狀態零錯誤快通、受波及文檔提示與斷鏈攔截
 
-母傘計畫 `2026_12_21_1600_kdb_v2` 下的子案 `sub_01_lexicon_cli` 採用 `code.full` 工作流（透過頂層 `wires` 自動接線 `code.P06 -> kdb.sync_docs -> code.P07`，`code.P07` 維持標準結案終點）：
+母傘計畫 `2026_12_21_1600_kdb_v2` 下的子案 `sub_01_lexicon_cli` 採用 `code.full` 工作流（透過頂層 `wires` 自動接線 `code.p06 -> kdb.sync-docs -> code.p07`，`code.p07` 維持標準結案終點）：
 
-1. **16:40 — `sub_01` 完成 `code.P06` 驗收簽核後首跑 `plan check`（首次抵達平穩停駐提醒）**：
-   - 此時 `sub_01` 之 `kdb.sync_docs` 在 `changelog.md` 狀態仍為 `pending`，工作區 `ast_generation = 25`、`last_docs_check_gen = 19`。
-   - 執行 `yscb aw plan check`：`code.P06` 過關轉 `[x]`，貪婪推進探測 `kdb.sync_docs` 見 `state != "passed"` 且 `19 < 25`，回傳 **`IN_PROGRESS`**（`status_label="WAITING_DOCS_SYNC"` + `INFO` `PlanGateIssue`，`EXIT 0`），平穩停駐於 `[/] kdb.sync_docs` 並投影完整文檔與詞典同步指引。
-2. **16:43 — Agent 整理文檔並實機執行 `yscb kdb docs check` 簽章過關並進入 `code.P07`**：
-   - Agent 更新 `docs/knowledge-db/README.md`（`ast_generation` 推進至 `26`），執行全範圍 CLI 檢查簽章後再跑 `plan check`：
+1. **16:40 — `sub_01` 完成 `code.p06` 驗收簽核後跑 `plan check`（零錯誤即時 `PASS` + 受波及文檔候選提示）**：
+   - `gate_sync_docs` 先執行一次 `sync_workspace`（若無異動且 `last_docs_check_gen == acked_ast_gen` 則直接命中透明效能快取快通），否則執行一次按需 SQLite 裁剪之 `run_docs_check(..., stamp_watermark=True)`。
+   - 若全倉託管文檔 `0 ERROR`，門禁即時回傳 **`PASS`**（不再因全域水位 `last_docs_check_gen < ast_generation` 拒簽 `WAITING_DOCS_SYNC`），同時掃描本計畫 `P01-05_auto.md` / `P04_implementation_plan.md` / `P02_architecture_plan.md` 提及之路徑，於 `PASS` 摘要附上受波及託管文檔候選，引導 Agent 在撰寫 `P07_walkthrough.md` 前完成文檔對齊：
 
 ```bash
-yscb kdb docs check
-# stdout -> [knowledge-db] 文檔一致性檢核 (gen=26, 已檢核託管文檔=49, 未託管略過=24, errors=0, warns=0) [stamped last_docs_check_gen]
 yscb aw plan check
 # stdout -> [PASS] sub_01_lexicon_cli: Step advanced.
-# stdout ->   Passed: kdb.sync_docs  |  Frontier: code.P07
+# stdout ->   Passed: kdb.sync-docs (已通過 49 篇託管文檔連結與錨點有效性檢核 (gen=26); 受波及託管文檔候選(1): docs/knowledge-db/README.md)  |  Frontier: code.p07
 ```
 
-3. **17:30 — 推進兄弟子案 `sub_02` 與母傘 `plan archive` 防偽重驗（零退回死鎖）**：
-   - 後續開發 `sub_02` 修改其他檔案使全域 `ast_generation` 推進至 `34`。當母傘執行終局 `yscb aw plan archive` 對 `sub_01` 所有已 `[x]` 步階執行防偽重驗時，`gate_sync_docs` 先確認全倉託管文檔 `report.error_count == 0`，再見 `req.ledger_steps` 中 `sub_01` 之 `kdb.sync_docs` 已為 `state == "passed"`，直接回傳 **`PASS`**（唯有當 `sub_02` 實際弄壞某篇託管文檔連結導致 `error_count > 0` 時才會回傳 `FAIL` 攔截），徹底消除全域世代增長造成的假性降級死鎖。
+2. **17:30 — 撰寫 `P07_walkthrough.md`、推進兄弟子案 `sub_02` 與母傘 `plan archive` 重驗（零自我污染死鎖，斷鏈即時 `FAIL`）**：
+   - 撰寫 `P07_walkthrough.md` 或推進 `sub_02` 導致全域 `ast_generation` 推進至 `34` 時，只要全倉託管文檔維持 `0 ERROR`，`gate_sync_docs` 穩定回傳 **`PASS`**（零自我污染死鎖）；唯有當後續變更實際弄壞某篇託管文檔連結或 `source_paths` 導致 `error_count > 0` 時，門禁回傳 **`FAIL`** 並列出精確 `ERROR` 清單阻斷結案。

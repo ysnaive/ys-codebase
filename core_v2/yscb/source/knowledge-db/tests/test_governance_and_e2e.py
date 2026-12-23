@@ -592,6 +592,145 @@ class TestGovernanceUnit(LogicalTestFixture):
         # Prewarm must NOT waste traverse RPCs on DagSolver / AssetManagerModule filenames
         self.assertEqual(traversed_seeds, [("src/engine.py::KnowledgeEngine",)])
 
+    def test_demand_driven_prewarm_skips_unreferenced_dir_siblings_and_catches_d4(self) -> None:
+        import importlib
+        from types import ModuleType
+        from core.surface.sdk import TaskOutcome
+        from yscb.ast.sdk import (
+            AST_QUERY_NODES_REF,
+            AST_TRAVERSE_EDGES_REF,
+            QueryNodesOutput,
+            ResolutionStatus,
+            Span,
+            SymbolNode,
+            TraverseEdgesOutput,
+        )
+
+        kdb_root = Path(__file__).resolve().parent.parent
+        pkg_name = "_kdb_gov_unit_pkg"
+        if pkg_name not in sys.modules:
+            pkg = ModuleType(pkg_name)
+            pkg.__path__ = [str(kdb_root)]
+            sys.modules[pkg_name] = pkg
+        checker_mod = importlib.import_module(f"{pkg_name}.knowledge_db.governance.checker")
+        models_mod = importlib.import_module(f"{pkg_name}.knowledge_db.store.models")
+
+        sp = Span(0, 10, 1, 0, 1, 10)
+        used_fp = "src/uitk/Button.cs"
+        stale_fp = "src/uitk/Panel.cs"
+        unused_fps = tuple(f"src/uitk/Unused{i}.cs" for i in range(40))
+        nodes_by_file: dict[str, tuple[SymbolNode, ...]] = {
+            used_fp: (
+                SymbolNode(f"{used_fp}::Button", "Button", (), "YsLib.Button", "class", "csharp", sp),
+                SymbolNode(f"{used_fp}::Button.Click", "Click", ("Button",), "YsLib.Button.Click", "method", "csharp", sp),
+            ),
+            stale_fp: (
+                SymbolNode(f"{stale_fp}::Panel", "Panel", (), "YsLib.Panel", "class", "csharp", sp),
+            ),
+        }
+        sql_index: dict[str, tuple[tuple[str, str, str, str], ...]] = {
+            used_fp: (
+                (f"{used_fp}::Button", "Button", "YsLib.Button", "class"),
+                (f"{used_fp}::Button.Click", "Click", "YsLib.Button.Click", "method"),
+            ),
+            stale_fp: ((f"{stale_fp}::Panel", "Panel", "YsLib.Panel", "class"),),
+            **{fp: ((f"{fp}::Unused{i}", f"Unused{i}", f"YsLib.Unused{i}", "class"),) for i, fp in enumerate(unused_fps)},
+        }
+        row = models_mod.ManagedDocRow(
+            file_path="docs/uitk/README.md",
+            doc_type="readme",
+            status="active",
+            source_paths_json=json.dumps(["src/uitk"]),
+            related_docs_json="[]",
+            last_updated="2026-12-23",
+            header_issues_json="[]",
+            doc_refs_json=json.dumps(
+                [
+                    {"target_expr": "Button.Click", "line": 4, "snippet": "`Button.Click`"},
+                    {"target_expr": "Panel.RemovedMethod", "line": 9, "snippet": "`Panel.RemovedMethod`"},
+                ]
+            ),
+            content_hash="h_uitk",
+        )
+        queried_files: list[str] = []
+        traversed_seeds: list[str] = []
+
+        class _DirStat:
+            is_dir = True
+
+        class _FakeVfs:
+            def exists(self, uri: str) -> bool:
+                return uri == "project://src/uitk"
+
+            def stat(self, _uri: str) -> _DirStat:
+                return _DirStat()
+
+            def iter_entries(self, _uri: str, recursive: bool = True) -> tuple[object, ...]:
+                raise AssertionError("Demand-driven SQLite path must not walk directory entries")
+
+        class _FakeCtx:
+            vfs = _FakeVfs()
+
+            def report_progress(self, _progress: ProgressEvent) -> None:
+                return
+
+            def call(self, ref: TaskRef[object, object], payload: object) -> TaskOutcome[object]:
+                if ref.task_id == AST_QUERY_NODES_REF.task_id:
+                    files = tuple(payload.files)  # type: ignore[attr-defined]
+                    queried_files.extend(files)
+                    out_nodes = tuple(n for f in files for n in nodes_by_file.get(f, ()))
+                    return TaskOutcome(
+                        ok=True,
+                        value=QueryNodesOutput(
+                            ast_generation=11, is_stale=False, pending_dirty_files=0,
+                            total_matched=len(out_nodes), nodes=out_nodes,
+                        ),
+                    )
+                if ref.task_id == AST_TRAVERSE_EDGES_REF.task_id:
+                    seeds = tuple(payload.seeds)  # type: ignore[attr-defined]
+                    traversed_seeds.extend(seeds)
+                    return TaskOutcome(
+                        ok=True,
+                        value=TraverseEdgesOutput(
+                            ast_generation=11, is_stale=False, pending_dirty_files=0,
+                            resolution_status=ResolutionStatus.RESOLVED,
+                            seed_nodes=(), layers=(), edges=(),
+                        ),
+                    )
+                raise AssertionError(f"Unexpected RPC: {ref.task_id}")
+
+        class _SqlFakeRepo:
+            def load_managed_doc_rows(self, path_prefix: object = None) -> tuple[tuple[object, ...], int]:
+                _ = path_prefix
+                return ((row,), 0)
+
+            def read_watermarks(self) -> dict[str, str]:
+                return {"acked_ast_gen": "11"}
+
+            def stamp_docs_check_gen(self, _gen: int) -> None:
+                return
+
+            def list_indexed_files(self) -> frozenset[str]:
+                return frozenset(sql_index.keys())
+
+            def find_type_files_by_names(self, names: tuple[str, ...]) -> dict[str, tuple[str, ...]]:
+                mapping = {"Button": (used_fp,), "Panel": (stale_fp,)}
+                return {n: mapping[n] for n in names if n in mapping}
+
+            def load_file_symbol_index(
+                self, file_paths: tuple[str, ...] | list[str]
+            ) -> dict[str, tuple[tuple[str, str, str, str], ...]]:
+                return {fp: sql_index.get(fp, ()) for fp in file_paths}
+
+        out = checker_mod.run_docs_check(_FakeCtx(), _SqlFakeRepo(), strict=False, stamp_watermark=False)
+        # Direct SQLite hit Button.Click skips both AST query & traverse; 40 Unused*.cs are never queried!
+        self.assertEqual(queried_files, [stale_fp])
+        self.assertEqual(traversed_seeds, [f"{stale_fp}::Panel"])
+        self.assertEqual(out.error_count, 0)
+        self.assertEqual(out.warn_count, 1)
+        self.assertEqual(out.issues[0].category.value, DocCheckCategory.D4_STALE_MEMBER_REF.value)
+        self.assertIn("RemovedMethod", out.issues[0].message)
+
     def test_float16_vector_codec_and_schema_v2_to_v3_migration(self) -> None:
         from collections.abc import Iterator, Sequence
         from contextlib import contextmanager
@@ -1052,8 +1191,12 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
             self.assertIn("`1.20`", table_md)
             self.assertIn("`project/code`", table_md)
 
-            # S06: gate_sync_docs first arrival -> IN_PROGRESS + WAITING_DOCS_SYNC + INFO issue
+            # S06: stateless gate_sync_docs (0-ERROR immediate PASS + per-plan affected docs hint + transparent cache)
             plan_uri = SemanticUri.parse("project://plans/demo")
+            _write_text(
+                proj_root / "plans" / "demo" / "P04_implementation_plan.md",
+                "# Implementation Plan\n\nModify `src/engine.py` and `src/pkg/a.py`.\n",
+            )
             gate_ref = TaskRef(TaskId("knowledge-db.gate_sync_docs"), PlanGateRequest, PlanGateResult)
             g1 = assert_outcome_ok(
                 self,
@@ -1076,14 +1219,12 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
                     ),
                 ),
             )
-            self.assertEqual(g1.status, "IN_PROGRESS")
-            self.assertEqual(g1.status_label, "WAITING_DOCS_SYNC")
-            self.assertTrue(any(i.severity == "INFO" for i in g1.issues))
+            # Zero-error workspace passes immediately without WAITING_DOCS_SYNC deadlock and lists affected managed docs
+            self.assertEqual(g1.status, "PASS")
+            self.assertIsNone(g1.status_label)
+            self.assertIn("受波及託管文檔候選(1): docs/README.md", g1.summary or "")
 
-            # Run full docs check -> stamps last_docs_check_gen -> gate returns PASS
-            clean_chk = assert_outcome_ok(self, cli.call(KDB_DOCS_CHECK_REF, DocsCheckInput()))
-            self.assertEqual(clean_chk.error_count, 0)
-            self.assertTrue(clean_chk.watermark_stamped)
+            # Subsequent unchanged call hits transparent last_docs_check_gen fast-pass cache and stays PASS
             g2 = assert_outcome_ok(
                 self,
                 cli.call(
@@ -1106,8 +1247,10 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
                 ),
             )
             self.assertEqual(g2.status, "PASS")
+            self.assertIn("docs/README.md", g2.summary or "")
 
-            # Sibling sub_02 bumps ast_generation -> anti-tamper re-verify on passed step stays PASS (zero deadlock)
+            # Writing P07_walkthrough.md / sibling work bumps ast_generation -> still PASS (zero self-poisoning!)
+            _write_text(proj_root / "plans" / "demo" / "P07_walkthrough.md", "# Walkthrough\nDone.\n")
             _write_text(proj_root / "src" / "extra.py", "def sub02_work() -> int:\n    return 2\n")
             assert_outcome_ok(self, cli.call(KDB_INDEX_REF, KdbIndexInput()))
             g3 = assert_outcome_ok(
@@ -1125,8 +1268,7 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
                                 instance_id="kdb.sync-docs",
                                 step_id="kdb.sync-docs",
                                 param=None,
-                                state="passed",
-                                summary="synced",
+                                state="active",
                             ),
                         ),
                     ),
@@ -1134,7 +1276,7 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
             )
             self.assertEqual(g3.status, "PASS")
 
-            # If a doc link actually breaks later -> anti-tamper re-verify catches it with FAIL
+            # If a doc link actually breaks later -> gate catches it with FAIL and exact error issues
             _write_text(
                 proj_root / "docs" / "README.md",
                 (
@@ -1165,5 +1307,6 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
                 ),
             )
             self.assertEqual(g4.status, "FAIL")
+            self.assertTrue(any(iss.category == "D2_SOURCE_PATH_MISSING" for iss in g4.issues))
             st_out = assert_outcome_ok(self, cli.call(KDB_STATUS_REF, KdbStatusInput()))
             self.assertTrue(st_out.db_exists)

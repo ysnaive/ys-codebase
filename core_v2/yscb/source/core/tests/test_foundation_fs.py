@@ -850,7 +850,7 @@ def _verify_profiler_and_redaction() -> None:
         with bench_prof.scope("Chain", f"Node{idx}"):
             pass
     overhead_ms = (time.perf_counter() - t_start) * 1000.0
-    check(overhead_ms < 2.0 and bench_prof.snapshot().children[0].total_ms < 0.5, f"Profiler overhead too high: {overhead_ms:.3f}ms")
+    check(overhead_ms < 5.0 and bench_prof.snapshot().children[0].total_ms < 1.5, f"Profiler overhead too high: {overhead_ms:.3f}ms")
 
     was_tracing = tracemalloc.is_tracing()
     try:

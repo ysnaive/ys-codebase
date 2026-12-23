@@ -20,19 +20,19 @@ description: 引導於第一層組態空間或模組建立特化 Skill、插槽�
 
 ```markdown
 skill-creator 四步建置與擴充檢核表：
-- [ ] 步驟 1：需求訪談與三軌擴充智能分流（軌跡 ① 純插槽注入 / 軌跡 ② 原生工具攔截型 Skill / 軌跡 ③ 五大家族功能特化 Skill）
+- [ ] 步驟 1：需求訪談與三軌擴充智能分流（軌跡 ① 純插槽注入 / 軌跡 ② 原生工具攔截型 Skill / 軌跡 ③ 六大家族功能特化 Skill）
 - [ ] 步驟 2：執行 CLI 探勘可用插槽/巨集/目標並精讀 extension-guide.md，呈遞「擴充藍圖確認卡」並 End Turn
 - [ ] 步驟 3：於第一層扁平路徑或模組源碼生成合規資產（kind/trigger 宣告、雙軌 description 與 2.0 巨集語法）
 - [ ] 步驟 4：最小增量更新 contribute.json，執行編譯驗證守門與發布並呈遞完成卡
 ```
 
-### 步驟 1：三軌擴充智能分流與五大家族分類 (`3-Track Triage & 5-Family Taxonomy`)
+### 步驟 1：三軌擴充智能分流與六大家族分類 (`3-Track Triage & 6-Family Taxonomy`)
 
 | 擴充軌跡 | 判定條件與特徵 | 第一層產出資產 (`config://agents-workflow/`) | 註冊方式 |
 | :--- | :--- | :--- | :--- |
 | **軌跡 ①：純插槽注入** | 僅需於既有階段或技能補充局部規則（≤ 15 行），無獨立流程 | `snippets/<name>.md`（0 路由表膨脹） | `inserts` 注入目標插槽 |
 | **軌跡 ②：原生工具攔截型 Skill** | **僅限**「取代原生工具」或「一偏差即失效」之極少數強制前置攔截 | `skills/<name>/SKILL.md` + `snippets/<name>_routing.md` | `skills`（`kind`/`trigger`）+ `AGENTS_SKILL_ROUTING` 表格列 |
-| **軌跡 ③：五大家族特化 Skill** | 依定位歸入指令協議（`command`/`protocol`）、規範（`standard`: `standards-*`）、工具手冊（`manual`: `manual-*`）、互動引導（`how`: `how-to-*`）或專家元技能（`specialist`/`meta`）；可選配模組 `steps`/`workflows`/`wires` | `skills/<name>/SKILL.md`（+ 單層 `references/`） | `skills`（標明 `kind` 與 `trigger`: `explicit`/`passive`/`hybrid`）；**不入** `AGENTS_SKILL_ROUTING` |
+| **軌跡 ③：六大家族特化 Skill** | 依定位歸入指令協議（`command`/`protocol`）、工作流薄卡（`workflow`: `workflow-*`）、規範（`standard`: `standards-*`）、工具手冊（`manual`: `manual-*`）、互動引導（`how`: `how-to-*`）或專家元技能（`specialist`/`meta`）；可選配模組 `steps`/`workflows`/`wires` | `skills/<name>/SKILL.md`（+ 單層 `references/`） | `skills`（標明 `kind` 與 `trigger`: `explicit`/`passive`/`hybrid`）；**不入** `AGENTS_SKILL_ROUTING` |
 
 > [!TIP]
 > **過度建技與路由表膨脹防呆 (`EC-02`)**：若僅需在既有工作流補充幾條提醒，主動建議改採**軌跡 ①（純插槽注入）**；一般領域規範與工具手冊一律走**軌跡 ③**（依 `description` 或步階 `Guide:` 載入），**嚴禁**將非原生工具攔截技能硬塞入 `AGENTS_SKILL_ROUTING`。
@@ -41,7 +41,7 @@ skill-creator 四步建置與擴充檢核表：
 
 1. **執行 `[SAFE]` 探勘指令**（透過 `@{locale}("agent_tool.run_command")`）：
    - `@{task}("agents-workflow.list_cmd") slots`、`@{task}("agents-workflow.list_cmd") macros`、`@{task}("agents-workflow.list_cmd") targets`、`@{task}("agents-workflow.workflow_list")`
-2. **[!] 強制按需載入**：讀取 [extension-guide.md](./references/extension-guide.md)，核對 16 個基礎插槽地圖（留意 `AGENTS_SKILL_ROUTING` 唯一表格列插槽）、10 大巨集正反寫法、`kind`/`trigger` 分類與 JSON 增量範本。
+2. **[!] 強制按需載入**：讀取 [extension-guide.md](./references/extension-guide.md)，核對 17 個基礎插槽地圖（留意 `AGENTS_SKILL_ROUTING` 與 `WORKFLOW_RESEARCH_SPECIALIZATIONS` 表格列插槽）、10 大巨集正反寫法、`kind`/`trigger` 分類與 JSON 增量範本。
 3. **呈遞藍圖確認卡並立即 End Turn**（待開發者確認後方可寫檔與發布）：
 
 ```markdown

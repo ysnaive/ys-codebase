@@ -36,4 +36,8 @@ __pycache__/
 /.agents/skills/standards-testing/
 /.agents/skills/test-optimizer/
 /.agents/skills/todo/
+/.agents/skills/workflow-code-full/
+/.agents/skills/workflow-code-iterate/
+/.agents/skills/workflow-code-perf-loop/
+/.agents/skills/workflow-research/
 # === YSCB MANAGED GITIGNORE END ===

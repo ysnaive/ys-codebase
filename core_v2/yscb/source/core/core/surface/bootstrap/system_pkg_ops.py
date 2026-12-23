@@ -83,6 +83,9 @@ from core.surface.sdk import (
     TaskGroup,
     task,
 )
+from core.surface.bootstrap.provider_adapter import (
+    load_daemon_connection_config,
+)
 from core.surface.bootstrap.system_contracts import (
     SystemKernelPort,
     resolve_bound_kernel,
@@ -919,13 +922,14 @@ class PackageTaskGroup(TaskGroup):
         cli="status",
         name="status",
         summary="Inspect overall workspace, daemon, module, and virtual environment health",
-        dispatch_mode=DispatchMode.HYBRID,
+        dispatch_mode=DispatchMode.COLD_ONLY,
         security=SecurityTier.SAFE,
     )
     def workspace_status(self, ctx: TaskContext) -> SystemResultView:
         """入ctx->彙整工作區健康脫敏->回View"""
         kernel = resolve_bound_kernel(self, ctx.workspace_root)
         host_cfg = kernel.config_store.load_host_config()
+        conn_cfg = load_daemon_connection_config(kernel.config_store)
         ep = probe_daemon_endpoint(kernel.cache_dir, kernel.yscb_root)
         envs = kernel.env_pool.list_envs()
         spaces = kernel.space_registry.list_spaces()
@@ -950,6 +954,7 @@ class PackageTaskGroup(TaskGroup):
                 "host_dir": str(kernel.host_dir) if expose_physical else None,
                 "yscb_root": str(kernel.yscb_root) if expose_physical else None,
                 "daemon_online": ep is not None,
+                "daemon_enabled": bool(conn_cfg.enabled),
                 "installed_module_count": len(host_cfg.installed_modules),
                 "registered_space_count": len(spaces),
                 "venv_count": len(envs),

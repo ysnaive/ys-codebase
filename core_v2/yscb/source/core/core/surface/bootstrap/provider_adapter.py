@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Callable, Final, Mapping, Optional, Sequence
 
 from core.execution.daemon import SingleFlightDaemonSpawner
+from core.execution.rpc import DaemonConnectionConfig
 from core.execution.runtime import (
     CORE_MODULE_ID,
     MODULES_DIRNAME,
@@ -653,6 +654,43 @@ def load_flight_log_config(cfg_store: ConfigStore) -> FlightLogConfig:
         except (ValueError, TypeError, KeyError, YscbError):
             return FlightLogConfig()
     return FlightLogConfig()
+
+
+def load_daemon_connection_config(cfg_store: ConfigStore) -> DaemonConnectionConfig:
+    """入store->解碼Daemon連線組態->回設定"""
+    enabled = True
+    auto_spawn = True
+    strict_hot_dispatch = False
+    try:
+        raw_daemon = cfg_store.get_module_value(CORE_MODULE_ID, "daemon", default=None)
+    except (OSError, ValueError, YscbError):
+        return DaemonConnectionConfig()
+    if isinstance(raw_daemon, Mapping):
+        try:
+            decoded = DataclassCodec.decode(DaemonConnectionConfig, raw_daemon)
+            return decoded
+        except (ValueError, TypeError, KeyError, YscbError):
+            raw_en = raw_daemon.get("enabled")
+            if type(raw_en) is bool:
+                enabled = raw_en
+            raw_as = raw_daemon.get("auto_spawn")
+            if type(raw_as) is bool:
+                auto_spawn = raw_as
+            raw_sh = raw_daemon.get("strict_hot_dispatch")
+            if type(raw_sh) is bool:
+                strict_hot_dispatch = raw_sh
+    else:
+        try:
+            raw_en = cfg_store.get_module_value(CORE_MODULE_ID, "daemon.enabled", default=None)
+        except (OSError, ValueError, YscbError):
+            raw_en = None
+        if type(raw_en) is bool:
+            enabled = raw_en
+    return DaemonConnectionConfig(
+        enabled=enabled,
+        auto_spawn=auto_spawn,
+        strict_hot_dispatch=strict_hot_dispatch,
+    )
 
 
 @dataclass(frozen=True, slots=True)

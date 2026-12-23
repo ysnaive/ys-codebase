@@ -82,6 +82,44 @@ def _vfs_exists_safe(vfs: ScopedVfs, uri: str, cache: Optional[dict[str, bool]] 
     return res
 
 
+def _vfs_is_dir_safe(vfs: ScopedVfs, uri: str, cache: Optional[dict[str, Optional[bool]]] = None) -> Optional[bool]:
+    if cache is not None and uri in cache:
+        return cache[uri]
+    try:
+        res: Optional[bool] = bool(vfs.stat(uri).is_dir)
+    except Exception:
+        res = None
+    if cache is not None:
+        cache[uri] = res
+    return res
+
+
+def _extract_doc_backtick_refs(doc: ManagedDocRow) -> tuple[tuple[str, str], ...]:
+    """Extract (Type, member_head) pairs for non-filename backtick Type.Member refs in a doc."""
+    pairs: list[tuple[str, str]] = []
+    for ref in _parse_doc_refs(doc.doc_refs_json):
+        target_expr = str(ref.get("target_expr", "") or "").strip()
+        snippet = str(ref.get("snippet", "") or "").strip()
+        if not (snippet.startswith("`") and "." in target_expr) or _is_filename_or_path_expr(target_expr):
+            continue
+        prefix, member = target_expr.split(".", 1)
+        member_head = member.split(".", 1)[0]
+        if prefix and member_head:
+            pairs.append((prefix, member_head))
+    return tuple(pairs)
+
+
+def _build_indexed_dir_prefixes(indexed_files: frozenset[str]) -> frozenset[str]:
+    """Build O(1) lookup set of non-empty directory prefixes containing at least one indexed file."""
+    prefixes: set[str] = set()
+    for fp in indexed_files:
+        idx = fp.find("/")
+        while idx != -1:
+            prefixes.add(fp[:idx])
+            idx = fp.find("/", idx + 1)
+    return frozenset(prefixes)
+
+
 def _parse_json_str_list(raw: str) -> tuple[str, ...]:
     if not raw:
         return ()
@@ -495,6 +533,7 @@ def _validate_doc_links_and_members(
     vfs_exists_cache: dict[str, bool],
     dir_files_cache: dict[str, tuple[str, ...]],
     precomputed_own_types: Optional[dict[str, SymbolNode]] = None,
+    direct_member_hits: Optional[frozenset[tuple[str, str, str]]] = None,
 ) -> list[DocValidationIssue]:
     issues: list[DocValidationIssue] = []
     if doc.status in ("deprecated", "archived"):
@@ -594,12 +633,18 @@ def _validate_doc_links_and_members(
         if not target_expr:
             continue
         if snippet.startswith("`"):
-            if "." not in target_expr or not own_types or _is_filename_or_path_expr(target_expr):
+            if "." not in target_expr or _is_filename_or_path_expr(target_expr):
                 continue
             prefix, member = target_expr.split(".", 1)
             member_head = member.split(".", 1)[0]
+            if not member_head:
+                continue
+            if direct_member_hits is not None and (doc.file_path, prefix, member_head) in direct_member_hits:
+                continue
+            if not own_types:
+                continue
             type_node = own_types.get(prefix)
-            if type_node is None or not member_head:
+            if type_node is None:
                 continue
             if not _type_has_member_with_inheritance(ctx, type_node, member_head, file_sym_cache, ancestor_cache):
                 issues.append(
@@ -618,23 +663,19 @@ def _validate_doc_links_and_members(
     return issues
 
 
-def _prewarm_docs_ast_caches(
+def _collect_doc_anchor_files(
     ctx: TaskContext,
     managed_rows: Sequence[ManagedDocRow],
-    *,
-    file_sym_cache: dict[str, tuple[SymbolNode, ...]],
-    ancestor_cache: dict[str, tuple[SymbolNode, ...]],
     vfs_exists_cache: dict[str, bool],
-    dir_files_cache: dict[str, tuple[str, ...]],
-) -> dict[str, dict[str, SymbolNode]]:
-    """Pre-collect all referenced files & types and fetch AST symbols/ancestors in batched RPCs."""
-    needed_files: list[str] = []
-    seen_files: set[str] = set()
+) -> list[str]:
+    """Collect code files explicitly targeted by #Symbol anchors in source_paths or Markdown links."""
+    needed: list[str] = []
+    seen: set[str] = set()
 
-    def _add_file(rel: str) -> None:
-        if rel and rel not in seen_files:
-            seen_files.add(rel)
-            needed_files.append(rel)
+    def _add(rel: str) -> None:
+        if rel and rel not in seen:
+            seen.add(rel)
+            needed.append(rel)
 
     def _collect_link_file(doc_path: str, raw_target: str, snippet: str) -> None:
         if _is_host_absolute(raw_target, snippet):
@@ -649,7 +690,7 @@ def _prewarm_docs_ast_caches(
         if ext in _MD_EXTS or _LINE_ANCHOR_RE.match(anchor):
             return
         if _vfs_exists_safe(ctx.vfs, _to_vfs_uri(resolved), vfs_exists_cache):
-            _add_file(resolved)
+            _add(resolved)
 
     for doc in managed_rows:
         if doc.status in ("deprecated", "archived"):
@@ -659,19 +700,10 @@ def _prewarm_docs_ast_caches(
             norm_sp = path_part.strip().replace("\\", "/")
             if not norm_sp or _is_host_absolute(norm_sp, ""):
                 continue
-            uri, rel_path, _anchor = _normalize_source_path_entry(raw_sp)
-            if not uri or not rel_path or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
-                continue
-            try:
-                st = ctx.vfs.stat(uri)
-            except Exception:
-                continue
-            if not st.is_dir:
-                _add_file(rel_path)
-            else:
-                prefix = rel_path.rstrip("/")
-                for child_rel in _list_dir_files_cached(ctx.vfs, uri, prefix, dir_files_cache):
-                    _add_file(child_rel)
+            uri, rel_path, sym_anchor = _normalize_source_path_entry(raw_sp)
+            if sym_anchor and not _LINE_ANCHOR_RE.match(sym_anchor) and uri and rel_path:
+                if _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
+                    _add(rel_path)
         for rel_doc in _parse_json_str_list(doc.related_docs_json):
             _collect_link_file(doc.file_path, rel_doc, "")
         for ref in _parse_doc_refs(doc.doc_refs_json):
@@ -679,6 +711,324 @@ def _prewarm_docs_ast_caches(
             snippet = str(ref.get("snippet", "") or "").strip()
             if target_expr and (snippet.startswith("[") or snippet.startswith("![")):
                 _collect_link_file(doc.file_path, target_expr, snippet)
+    return needed
+
+
+def _prewarm_demand_driven_sql(
+    ctx: TaskContext,
+    repo: KdbRepository,
+    managed_rows: Sequence[ManagedDocRow],
+    doc_backtick_refs: dict[str, tuple[tuple[str, str], ...]],
+    *,
+    indexed_files: frozenset[str],
+    type_files_by_name: dict[str, tuple[str, ...]],
+    anchor_files: Sequence[str],
+    file_sym_cache: dict[str, tuple[SymbolNode, ...]],
+    ancestor_cache: dict[str, tuple[SymbolNode, ...]],
+    vfs_exists_cache: dict[str, bool],
+    vfs_is_dir_cache: dict[str, Optional[bool]],
+    dir_files_cache: dict[str, tuple[str, ...]],
+) -> tuple[dict[str, dict[str, SymbolNode]], frozenset[tuple[str, str, str]]]:
+    """Demand-driven D4 prewarm backed by local SQLite symbols with zero unreferenced file RPCs."""
+    indexed_dirs = _build_indexed_dir_prefixes(indexed_files)
+    sql_files: list[str] = []
+    seen_sql: set[str] = set()
+    ast_files: list[str] = list(anchor_files)
+    seen_ast: set[str] = set(anchor_files)
+
+    def _add_sql(fp: str) -> None:
+        if fp and fp not in seen_sql:
+            seen_sql.add(fp)
+            sql_files.append(fp)
+
+    def _add_ast(fp: str) -> None:
+        if fp and fp not in seen_ast:
+            seen_ast.add(fp)
+            ast_files.append(fp)
+
+    doc_sp_entries: dict[str, tuple[tuple[str, str, bool], ...]] = {}
+    for doc in managed_rows:
+        if doc.status in ("deprecated", "archived"):
+            continue
+        refs = doc_backtick_refs.get(doc.file_path, ())
+        if not refs:
+            continue
+        ref_names = {p for p, _ in refs}
+        entries: list[tuple[str, str, bool]] = []
+        for raw_sp in _parse_json_str_list(doc.source_paths_json):
+            path_part, _, _ = raw_sp.partition("#")
+            norm_sp = path_part.strip().replace("\\", "/")
+            if not norm_sp or _is_host_absolute(norm_sp, ""):
+                continue
+            uri, rel_path, _anchor = _normalize_source_path_entry(raw_sp)
+            if not uri or not rel_path or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
+                continue
+            is_dir = _vfs_is_dir_safe(ctx.vfs, uri, vfs_is_dir_cache)
+            if is_dir is None:
+                continue
+            entries.append((uri, rel_path, is_dir))
+            if not is_dir:
+                if rel_path in indexed_files:
+                    if any(rel_path in type_files_by_name.get(t, ()) for t in ref_names):
+                        _add_sql(rel_path)
+                else:
+                    _add_ast(rel_path)
+            else:
+                prefix = rel_path.rstrip("/")
+                if prefix in indexed_dirs:
+                    pref_slash = f"{prefix}/" if prefix else ""
+                    for tname in ref_names:
+                        for tfp in type_files_by_name.get(tname, ()):
+                            if not pref_slash or tfp.startswith(pref_slash):
+                                _add_sql(tfp)
+                else:
+                    for child_rel in _list_dir_files_cached(ctx.vfs, uri, prefix, dir_files_cache):
+                        _add_ast(child_rel)
+        doc_sp_entries[doc.file_path] = tuple(entries)
+
+    sql_file_syms = repo.load_file_symbol_index(sql_files) if sql_files else {}
+    if ast_files:
+        _batch_query_file_symbols(ctx, ast_files, file_sym_cache)
+
+    return _resolve_sql_hits_and_ast_ancestors(
+        ctx,
+        managed_rows,
+        doc_backtick_refs,
+        doc_sp_entries,
+        indexed_files=indexed_files,
+        indexed_dirs=indexed_dirs,
+        type_files_by_name=type_files_by_name,
+        sql_file_syms=sql_file_syms,
+        file_sym_cache=file_sym_cache,
+        ancestor_cache=ancestor_cache,
+        dir_files_cache=dir_files_cache,
+    )
+
+
+def _resolve_sql_hits_and_ast_ancestors(
+    ctx: TaskContext,
+    managed_rows: Sequence[ManagedDocRow],
+    doc_backtick_refs: dict[str, tuple[tuple[str, str], ...]],
+    doc_sp_entries: dict[str, tuple[tuple[str, str, bool], ...]],
+    *,
+    indexed_files: frozenset[str],
+    indexed_dirs: frozenset[str],
+    type_files_by_name: dict[str, tuple[str, ...]],
+    sql_file_syms: dict[str, tuple[tuple[str, str, str, str], ...]],
+    file_sym_cache: dict[str, tuple[SymbolNode, ...]],
+    ancestor_cache: dict[str, tuple[SymbolNode, ...]],
+    dir_files_cache: dict[str, tuple[str, ...]],
+) -> tuple[dict[str, dict[str, SymbolNode]], frozenset[tuple[str, str, str]]]:
+    """Resolve direct member hits from local SQLite and batch-traverse only remaining types."""
+    member_pair_cache: dict[str, frozenset[tuple[str, str]]] = {}
+
+    def _member_pairs(fp: str) -> frozenset[tuple[str, str]]:
+        cached = member_pair_cache.get(fp)
+        if cached is not None:
+            return cached
+        if fp in sql_file_syms:
+            res = frozenset((name, fqn) for _sid, name, fqn, _kind in sql_file_syms[fp])
+        elif fp in file_sym_cache:
+            res = frozenset((n.name, n.fqn) for n in file_sym_cache[fp])
+        else:
+            res = frozenset()
+        member_pair_cache[fp] = res
+        return res
+
+    doc_own_types: dict[str, dict[str, SymbolNode]] = {}
+    direct_hits: set[tuple[str, str, str]] = set()
+    pending_ast_types: list[tuple[str, str, str, str]] = []
+    verify_files: list[str] = []
+    seen_verify: set[str] = set()
+
+    for doc in managed_rows:
+        if doc.status in ("deprecated", "archived"):
+            continue
+        doc_own_types[doc.file_path] = {}
+        refs = doc_backtick_refs.get(doc.file_path, ())
+        if not refs:
+            continue
+        ref_names = {p for p, _ in refs}
+        own_sql: dict[str, tuple[str, str, str, str]] = {}
+        dir_counts: dict[str, list[tuple[str, str, str, str]]] = {}
+        for uri, rel_path, is_dir in doc_sp_entries.get(doc.file_path, ()):
+            if not is_dir:
+                if rel_path in indexed_files:
+                    for sid, name, fqn, kind in sql_file_syms.get(rel_path, ()):
+                        if name in ref_names and kind in _TYPE_KINDS:
+                            own_sql[name] = (sid, rel_path, name, fqn)
+                else:
+                    for n in file_sym_cache.get(rel_path, ()):
+                        if n.name in ref_names and n.kind.lower() in _TYPE_KINDS:
+                            own_sql[n.name] = (n.id, rel_path, n.name, n.fqn)
+            else:
+                prefix = rel_path.rstrip("/")
+                if prefix in indexed_dirs:
+                    pref_slash = f"{prefix}/" if prefix else ""
+                    for tname in ref_names:
+                        for tfp in type_files_by_name.get(tname, ()):
+                            if not pref_slash or tfp.startswith(pref_slash):
+                                for sid, name, fqn, kind in sql_file_syms.get(tfp, ()):
+                                    if name == tname and kind in _TYPE_KINDS:
+                                        dir_counts.setdefault(tname, []).append((sid, tfp, name, fqn))
+                else:
+                    for child_rel in _list_dir_files_cached(ctx.vfs, uri, prefix, dir_files_cache):
+                        for n in file_sym_cache.get(child_rel, ()):
+                            if n.name in ref_names and n.kind.lower() in _TYPE_KINDS:
+                                dir_counts.setdefault(n.name, []).append((n.id, child_rel, n.name, n.fqn))
+        for tname, matches in dir_counts.items():
+            if tname not in own_sql and len(matches) == 1:
+                own_sql[tname] = matches[0]
+
+        for prefix, member_head in refs:
+            entry = own_sql.get(prefix)
+            if entry is None:
+                continue
+            sid, tfp, _tname, tfqn = entry
+            mpairs = _member_pairs(tfp)
+            if (member_head, f"{tfqn}.{member_head}") in mpairs or (member_head, f"{tfqn}::{member_head}") in mpairs:
+                direct_hits.add((doc.file_path, prefix, member_head))
+            else:
+                pending_ast_types.append((doc.file_path, prefix, sid, tfp))
+                if tfp not in file_sym_cache and tfp not in seen_verify:
+                    seen_verify.add(tfp)
+                    verify_files.append(tfp)
+
+    if verify_files:
+        _batch_query_file_symbols(ctx, verify_files, file_sym_cache)
+
+    needed_types: list[SymbolNode] = []
+    seen_type_ids: set[str] = set()
+    for doc_path, prefix, sid, tfp in pending_ast_types:
+        nodes = file_sym_cache.get(tfp, ())
+        matched = next((n for n in nodes if n.id == sid), None)
+        if matched is None:
+            matched = next((n for n in nodes if n.name == prefix and n.kind.lower() in _TYPE_KINDS), None)
+        if matched is not None:
+            doc_own_types[doc_path][prefix] = matched
+            if matched.id not in seen_type_ids:
+                seen_type_ids.add(matched.id)
+                needed_types.append(matched)
+
+    if needed_types:
+        _batch_traverse_ancestors(ctx, needed_types, ancestor_cache)
+        ancestor_files = [
+            _strip_leading_dot_slash(t_node.file_path)
+            for chain in ancestor_cache.values()
+            for t_node in chain
+            if t_node.file_path and _strip_leading_dot_slash(t_node.file_path) not in file_sym_cache
+        ]
+        if ancestor_files:
+            _batch_query_file_symbols(ctx, ancestor_files, file_sym_cache)
+
+    return (doc_own_types, frozenset(direct_hits))
+
+
+def _prewarm_docs_ast_caches(
+    ctx: TaskContext,
+    repo: KdbRepository,
+    managed_rows: Sequence[ManagedDocRow],
+    *,
+    file_sym_cache: dict[str, tuple[SymbolNode, ...]],
+    ancestor_cache: dict[str, tuple[SymbolNode, ...]],
+    vfs_exists_cache: dict[str, bool],
+    dir_files_cache: dict[str, tuple[str, ...]],
+) -> tuple[dict[str, dict[str, SymbolNode]], frozenset[tuple[str, str, str]]]:
+    """Pre-collect referenced files/types with SQLite demand-driven fast path and batched AST RPCs."""
+    vfs_is_dir_cache: dict[str, Optional[bool]] = {}
+    anchor_files = _collect_doc_anchor_files(ctx, managed_rows, vfs_exists_cache)
+
+    doc_backtick_refs: dict[str, tuple[tuple[str, str], ...]] = {}
+    all_ref_types: set[str] = set()
+    for doc in managed_rows:
+        if doc.status in ("deprecated", "archived"):
+            continue
+        pairs = _extract_doc_backtick_refs(doc)
+        if pairs:
+            doc_backtick_refs[doc.file_path] = pairs
+            for prefix, _member in pairs:
+                all_ref_types.add(prefix)
+
+    has_type_lookup = False
+    type_files_by_name: dict[str, tuple[str, ...]] = {}
+    try:
+        find_type_files = repo.find_type_files_by_names
+    except AttributeError:
+        find_type_files = None
+    if find_type_files is not None:
+        has_type_lookup = True
+        if all_ref_types:
+            type_files_by_name = find_type_files(tuple(sorted(all_ref_types)))
+
+    indexed_files: frozenset[str] = frozenset()
+    try:
+        list_indexed = repo.list_indexed_files
+    except AttributeError:
+        list_indexed = None
+    if list_indexed is not None:
+        indexed_files = list_indexed()
+
+    try:
+        load_file_syms = repo.load_file_symbol_index
+    except AttributeError:
+        load_file_syms = None
+
+    if has_type_lookup and load_file_syms is not None and indexed_files:
+        return _prewarm_demand_driven_sql(
+            ctx,
+            repo,
+            managed_rows,
+            doc_backtick_refs,
+            indexed_files=indexed_files,
+            type_files_by_name=type_files_by_name,
+            anchor_files=anchor_files,
+            file_sym_cache=file_sym_cache,
+            ancestor_cache=ancestor_cache,
+            vfs_exists_cache=vfs_exists_cache,
+            vfs_is_dir_cache=vfs_is_dir_cache,
+            dir_files_cache=dir_files_cache,
+        )
+
+    needed_files: list[str] = list(anchor_files)
+    seen_files: set[str] = set(anchor_files)
+
+    def _add_file(rel: str) -> None:
+        if rel and rel not in seen_files:
+            seen_files.add(rel)
+            needed_files.append(rel)
+
+    use_type_filter = has_type_lookup and bool(type_files_by_name)
+    for doc in managed_rows:
+        if doc.status in ("deprecated", "archived"):
+            continue
+        ref_names = {p for p, _ in doc_backtick_refs.get(doc.file_path, ())}
+        if use_type_filter and not ref_names:
+            continue
+        for raw_sp in _parse_json_str_list(doc.source_paths_json):
+            path_part, _, _ = raw_sp.partition("#")
+            norm_sp = path_part.strip().replace("\\", "/")
+            if not norm_sp or _is_host_absolute(norm_sp, ""):
+                continue
+            uri, rel_path, _anchor = _normalize_source_path_entry(raw_sp)
+            if not uri or not rel_path or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
+                continue
+            is_dir = _vfs_is_dir_safe(ctx.vfs, uri, vfs_is_dir_cache)
+            if is_dir is None:
+                continue
+            if not is_dir:
+                if not use_type_filter or any(rel_path in type_files_by_name.get(t, ()) for t in ref_names):
+                    _add_file(rel_path)
+            else:
+                prefix = rel_path.rstrip("/")
+                if use_type_filter:
+                    pref_slash = f"{prefix}/" if prefix else ""
+                    for tname in ref_names:
+                        for tfp in type_files_by_name.get(tname, ()):
+                            if not pref_slash or tfp.startswith(pref_slash):
+                                _add_file(tfp)
+                else:
+                    for child_rel in _list_dir_files_cached(ctx.vfs, uri, prefix, dir_files_cache):
+                        _add_file(child_rel)
 
     if needed_files:
         _batch_query_file_symbols(ctx, needed_files, file_sym_cache)
@@ -690,20 +1040,41 @@ def _prewarm_docs_ast_caches(
         if doc.status in ("deprecated", "archived"):
             continue
         source_paths = _parse_json_str_list(doc.source_paths_json)
-        own_types = (
-            _collect_scoped_own_types(ctx, source_paths, file_sym_cache, vfs_exists_cache, dir_files_cache)
-            if source_paths
-            else {}
-        )
+        ref_names = {p for p, _ in doc_backtick_refs.get(doc.file_path, ())}
+        if use_type_filter:
+            own_types: dict[str, SymbolNode] = {}
+            dir_counts: dict[str, list[SymbolNode]] = {}
+            for raw_sp in source_paths:
+                uri, rel_path, _anchor = _normalize_source_path_entry(raw_sp)
+                if not uri or not rel_path or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
+                    continue
+                is_dir = _vfs_is_dir_safe(ctx.vfs, uri, vfs_is_dir_cache)
+                if is_dir is False:
+                    for n in file_sym_cache.get(rel_path, ()):
+                        if n.name in ref_names and n.kind.lower() in _TYPE_KINDS:
+                            own_types[n.name] = n
+                elif is_dir is True:
+                    prefix = rel_path.rstrip("/")
+                    pref_slash = f"{prefix}/" if prefix else ""
+                    for tname in ref_names:
+                        for tfp in type_files_by_name.get(tname, ()):
+                            if not pref_slash or tfp.startswith(pref_slash):
+                                for n in file_sym_cache.get(tfp, ()):
+                                    if n.name == tname and n.kind.lower() in _TYPE_KINDS:
+                                        dir_counts.setdefault(tname, []).append(n)
+            for tname, matches in dir_counts.items():
+                if tname not in own_types and len(matches) == 1:
+                    own_types[tname] = matches[0]
+        else:
+            own_types = (
+                _collect_scoped_own_types(ctx, source_paths, file_sym_cache, vfs_exists_cache, dir_files_cache)
+                if source_paths
+                else {}
+            )
         doc_own_types[doc.file_path] = own_types
         if not own_types:
             continue
-        for ref in _parse_doc_refs(doc.doc_refs_json):
-            target_expr = str(ref.get("target_expr", "") or "").strip()
-            snippet = str(ref.get("snippet", "") or "").strip()
-            if not (snippet.startswith("`") and "." in target_expr) or _is_filename_or_path_expr(target_expr):
-                continue
-            prefix = target_expr.split(".", 1)[0]
+        for prefix, _member in doc_backtick_refs.get(doc.file_path, ()):
             t_node = own_types.get(prefix)
             if t_node is not None and t_node.id not in seen_type_ids:
                 seen_type_ids.add(t_node.id)
@@ -719,7 +1090,7 @@ def _prewarm_docs_ast_caches(
         ]
         if ancestor_files:
             _batch_query_file_symbols(ctx, ancestor_files, file_sym_cache)
-    return doc_own_types
+    return (doc_own_types, frozenset())
 
 
 def run_docs_check(
@@ -750,8 +1121,9 @@ def run_docs_check(
     vfs_exists_cache: dict[str, bool] = {}
     dir_files_cache: dict[str, tuple[str, ...]] = {}
 
-    doc_own_types = _prewarm_docs_ast_caches(
+    doc_own_types, direct_member_hits = _prewarm_docs_ast_caches(
         ctx,
+        repo,
         managed_rows,
         file_sym_cache=file_sym_cache,
         ancestor_cache=ancestor_cache,
@@ -785,6 +1157,7 @@ def run_docs_check(
                 vfs_exists_cache=vfs_exists_cache,
                 dir_files_cache=dir_files_cache,
                 precomputed_own_types=doc_own_types.get(doc.file_path),
+                direct_member_hits=direct_member_hits,
             )
         )
         checked += 1
@@ -802,9 +1175,12 @@ def run_docs_check(
     err_cnt = sum(1 for i in all_issues if i.severity == DocIssueSeverity.ERROR)
     warn_cnt = sum(1 for i in all_issues if i.severity == DocIssueSeverity.WARN)
     stamped = False
-    if stamp_watermark and not path_prefix and err_cnt == 0:
-        repo.stamp_docs_check_gen(ast_gen)
-        stamped = True
+    if stamp_watermark and not path_prefix:
+        if err_cnt == 0:
+            repo.stamp_docs_check_gen(ast_gen)
+            stamped = True
+        else:
+            repo.stamp_docs_check_gen(0)
 
     return DocsCheckOutput(
         ast_generation=ast_gen,

@@ -13,6 +13,7 @@ from core.execution.runtime import (
     CallPropagationContext,
     CallerSurface,
     ClientRoutingPolicy,
+    DispatchMode,
     DispatcherHostOptions,
     InvokeRequest,
     ModuleDescriptor,
@@ -21,7 +22,8 @@ from core.execution.runtime import (
     TaskContext,
 )
 from core.foundation import HostPath, JsonObject, ModuleId, ProgressEvent, TaskId
-from core.surface.bootstrap import WorkspaceKernelFactory
+from core.surface.bootstrap import SystemResultView, WorkspaceKernelFactory
+from core.surface.bootstrap.system_render import format_system_result_text
 from core.surface.cli import CallerMode
 from core.surface.cli.progress import CliProgressRenderer, stream_is_tty
 from core.surface.sdk import Module, task
@@ -487,3 +489,120 @@ class TestProgressEnvelopeAndCoreTasks(LogicalTestFixture):
             )
         finally:
             kernel.close()
+
+    def test_core_status_cold_only_and_three_state_daemon_render(self) -> None:
+        # 1. Pure three-state renderer verification (including backward-compatible missing daemon_enabled)
+        txt_online = format_system_result_text(
+            "Workspace status:",
+            {"daemon_online": True, "daemon_enabled": True, "installed_module_count": 1},
+        )
+        txt_online_cfg_false = format_system_result_text(
+            "Workspace status:",
+            {"daemon_online": True, "daemon_enabled": False, "installed_module_count": 1},
+        )
+        txt_off_ready = format_system_result_text(
+            "Workspace status:",
+            {"daemon_online": False, "daemon_enabled": True, "installed_module_count": 1},
+        )
+        txt_off_legacy = format_system_result_text(
+            "Workspace status:",
+            {"daemon_online": False, "installed_module_count": 1},
+        )
+        txt_off_disabled = format_system_result_text(
+            "Workspace status:",
+            {"daemon_online": False, "daemon_enabled": False, "installed_module_count": 1},
+        )
+        check("  Daemon   : online" in txt_online.splitlines(), lambda: f"Unexpected online render: {txt_online!r}")
+        check(
+            "  Daemon   : online" in txt_online_cfg_false.splitlines(),
+            lambda: f"Online daemon must render online regardless of daemon_enabled: {txt_online_cfg_false!r}",
+        )
+        check(
+            "  Daemon   : offline (on-demand CLI ready)" in txt_off_ready.splitlines(),
+            lambda: f"Unexpected offline ready render: {txt_off_ready!r}",
+        )
+        check(
+            "  Daemon   : offline (on-demand CLI ready)" in txt_off_legacy.splitlines(),
+            lambda: f"Missing daemon_enabled must default to on-demand CLI ready: {txt_off_legacy!r}",
+        )
+        check(
+            "  Daemon   : offline (disabled by config, cold CLI only)" in txt_off_disabled.splitlines(),
+            lambda: f"Unexpected offline disabled render: {txt_off_disabled!r}",
+        )
+
+        # 2. Route spec COLD_ONLY + live workspace_status payload & render under default/disabled/local-override config
+        ws_dir = self.temp_dir / "status_cold_ws"
+        host_hp, root_hp = _init_min_ws(ws_dir)
+        cfg_proj = root_hp.path / "config" / "core" / "config.project.json"
+        cfg_local = root_hp.path / "config.local" / "core" / "config.local.json"
+        cfg_proj.parent.mkdir(parents=True, exist_ok=True)
+        cfg_local.parent.mkdir(parents=True, exist_ok=True)
+
+        def _invoke_status() -> tuple[bool, bool, JsonObject, str]:
+            k = WorkspaceKernelFactory.create(host_hp, root_hp, force_cold=False)
+            try:
+                specs = {sp.task_id: sp for sp in k.list_route_specs()}
+                st_spec = specs.get(TaskId("core.status"))
+                check(
+                    st_spec is not None and st_spec.dispatch_mode == DispatchMode.COLD_ONLY,
+                    lambda: f"core.status must be DispatchMode.COLD_ONLY, got {st_spec!r}",
+                )
+                req = InvokeRequest(
+                    task_id=TaskId("core.status"),
+                    raw_input={},
+                    workspace_root=root_hp,
+                    caller_cwd=host_hp,
+                    caller_env={},
+                    caller_surface=CallerSurface.CLI,
+                    routing_policy=ClientRoutingPolicy.AUTO_SPAWN,
+                    include_presentation=True,
+                )
+                out = k.dispatcher.invoke(req, output_type=SystemResultView)
+                check(out.ok and out.value is not None, lambda: f"core.status failed: {out}")
+                return (out.ok, out.executed_hot, out.value.data, out.rendered_text or out.value.render_human())
+            finally:
+                k.close()
+
+        ok_def, hot_def, data_def, ren_def = _invoke_status()
+        check(
+            ok_def
+            and not hot_def
+            and data_def.get("daemon_online") is False
+            and data_def.get("daemon_enabled") is True
+            and "  Daemon   : offline (on-demand CLI ready)" in ren_def.splitlines(),
+            lambda: f"Default core.status mismatch: hot={hot_def} data={data_def} ren={ren_def!r}",
+        )
+
+        cfg_proj.write_text(json.dumps({"daemon": {"enabled": False}}, indent=2), encoding="utf-8")
+        ok_dis, hot_dis, data_dis, ren_dis = _invoke_status()
+        check(
+            ok_dis
+            and not hot_dis
+            and data_dis.get("daemon_online") is False
+            and data_dis.get("daemon_enabled") is False
+            and "  Daemon   : offline (disabled by config, cold CLI only)" in ren_dis.splitlines(),
+            lambda: f"Disabled-daemon core.status mismatch: hot={hot_dis} data={data_dis} ren={ren_dis!r}",
+        )
+
+        cfg_local.write_text(json.dumps({"daemon": {"enabled": True}}, indent=2), encoding="utf-8")
+        ok_ovr, hot_ovr, data_ovr, ren_ovr = _invoke_status()
+        check(
+            ok_ovr
+            and not hot_ovr
+            and data_ovr.get("daemon_online") is False
+            and data_ovr.get("daemon_enabled") is True
+            and "  Daemon   : offline (on-demand CLI ready)" in ren_ovr.splitlines(),
+            lambda: f"Local-override core.status mismatch: hot={hot_ovr} data={data_ovr} ren={ren_ovr!r}",
+        )
+
+        # Dotted daemon.enabled + auto_spawn override must propagate through ConfigStore -> factory & status
+        cfg_local.unlink()
+        cfg_proj.write_text(json.dumps({"daemon.enabled": False, "daemon.auto_spawn": False}, indent=2), encoding="utf-8")
+        ok_dot, hot_dot, data_dot, ren_dot = _invoke_status()
+        check(
+            ok_dot
+            and not hot_dot
+            and data_dot.get("daemon_enabled") is False
+            and "  Daemon   : offline (disabled by config, cold CLI only)" in ren_dot.splitlines(),
+            lambda: f"Dotted daemon.enabled mismatch: data={data_dot} ren={ren_dot!r}",
+        )

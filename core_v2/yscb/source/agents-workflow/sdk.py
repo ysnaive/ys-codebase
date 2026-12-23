@@ -71,7 +71,7 @@ class SkillSpec:
 
     source: Optional[SemanticUri] = None
     apply_affix: bool = True
-    kind: Literal["command", "protocol", "standard", "manual", "how", "specialist", "meta"] = "command"
+    kind: Literal["command", "protocol", "standard", "manual", "how", "specialist", "meta", "workflow"] = "command"
     trigger: Literal["explicit", "passive", "hybrid"] = "explicit"
     references: Annotated[
         Mapping[str, SemanticUri],

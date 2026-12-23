@@ -88,6 +88,21 @@
         "test-smells-rubric.md": "module://agents-workflow-coding/assets/skills/test-optimizer/references/test-smells-rubric.md"
       }
     },
+    "workflow-code-full": {
+      "source": "module://agents-workflow-coding/assets/skills/workflow-code-full",
+      "kind": "workflow",
+      "trigger": "hybrid"
+    },
+    "workflow-code-iterate": {
+      "source": "module://agents-workflow-coding/assets/skills/workflow-code-iterate",
+      "kind": "workflow",
+      "trigger": "hybrid"
+    },
+    "workflow-code-perf-loop": {
+      "source": "module://agents-workflow-coding/assets/skills/workflow-code-perf-loop",
+      "kind": "workflow",
+      "trigger": "hybrid"
+    },
     "plan": {
       "references": {
         "code_p01_requirements.md": "module://agents-workflow-coding/assets/references/plan/code_p01_requirements.md",
@@ -138,6 +153,11 @@
       "token": "AGENTS_SKILL_ROUTING",
       "mode": "below",
       "const": "| **探索源碼結構、查閱大檔類別簽名與行號、切取符號部位、追蹤呼叫／繼承／影響面或刪碼前引用審計** *(調用 `@{locale}(\"agent_tool.view_file\")` / `@{locale}(\"agent_tool.grep_search\")` 探索源碼前)* | `@{skill}(\"manual-ast\")` |"
+    },
+    {
+      "token": "WORKFLOW_RESEARCH_SPECIALIZATIONS",
+      "mode": "below",
+      "const": "| **`code.research`**（軟體研發首選） | 繼承 `aw.research` 並自動織入 `code.r-verify-api`（內外部 API／源碼基線核實）與 `code.r-impact`（呼叫端衝擊預檢）；凡軟體與代碼庫架構調研**優先選用** | `@{task}(\"agents-workflow.plan_new\") <slug> -s code.research@<topic> --model \"<Model>\"` |"
     },
     {
       "token": "PLAN_PREFLIGHT_CHECKS",

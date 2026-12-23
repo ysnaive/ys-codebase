@@ -88,7 +88,8 @@
       "references": {
         "ab-eval-guide.md": "module://agents-workflow/assets/skills/skill-optimizer/references/ab-eval-guide.md"
       }
-    }
+    },
+    "workflow-research": { "source": "module://agents-workflow/assets/skills/workflow-research", "kind": "workflow", "trigger": "hybrid" }
   },
   "tokens": {
     "PROJECT_ROLE_AND_BOUNDARIES": { "description": "Project role and workspace scope boundaries" },
@@ -104,6 +105,7 @@
     "WORKFLOW_REVISION_GUIDES": { "description": "Domain guardrails for aw.revision" },
     "AUTO_DOMAIN_RULES": { "description": "Domain continuous cruising rules" },
     "RESEARCH_EVIDENCE_GUIDES": { "description": "Optional domain evidence retrieval guides for aw.research" },
+    "WORKFLOW_RESEARCH_SPECIALIZATIONS": { "description": "Domain-specialized research workflow table rows overriding base aw.research" },
     "STANDARDS_DOCS_DOMAIN_GUIDES": { "description": "Domain knowledge-base documentation guidelines" },
     "SKILL_CREATOR_STANDARDS": { "description": "Extra standards for skill-creator" },
     "SKILL_OPTIMIZER_STANDARDS": { "description": "Extra standards for skill-optimizer" }

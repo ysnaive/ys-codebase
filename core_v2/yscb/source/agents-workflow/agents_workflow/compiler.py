@@ -472,9 +472,9 @@ def _merge_donor_overlay(state: _LoadedPackagingState, overlay: DonorCompileOver
             src = _remap_uri(sval["source"]) if sval.get("source") is not None else (prev.source if prev else None)
             aff = bool(sval["apply_affix"]) if "apply_affix" in sval else (prev.apply_affix if prev else True)
             raw_kind = str(sval["kind"]) if "kind" in sval else (prev.kind if prev else "command")
-            kind_lit: Literal["command", "protocol", "standard", "manual", "how", "specialist", "meta"] = (
+            kind_lit: Literal["command", "protocol", "standard", "manual", "how", "specialist", "meta", "workflow"] = (
                 raw_kind
-                if raw_kind in ("command", "protocol", "standard", "manual", "how", "specialist", "meta")
+                if raw_kind in ("command", "protocol", "standard", "manual", "how", "specialist", "meta", "workflow")
                 else "command"
             )
             raw_trig = str(sval["trigger"]) if "trigger" in sval else (prev.trigger if prev else "explicit")

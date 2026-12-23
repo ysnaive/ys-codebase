@@ -109,6 +109,7 @@ from core.surface.sdk.advanced import (
 from core.surface.bootstrap.provider_adapter import (
     discover_peer_workspace_host_dir,
     compute_peer_workspace_fingerprint,
+    load_daemon_connection_config,
     load_flight_log_config,
 )
 from core.surface.bootstrap.system_contracts import (
@@ -1121,13 +1122,15 @@ class LazyCliKernelSession:
             return None
         if not (cache_dir.path / DAEMON_SUBDIR / DAEMON_ENDPOINT_FILENAME).is_file():
             return None
+        has_core_cfg = (
+            (ws_root.path / "config" / "core" / "config.project.json").is_file()
+            or (ws_root.path / "config.local" / "core" / "config.local.json").is_file()
+        )
+        cfg_st = self.config_store if has_core_cfg else None
+        if cfg_st is not None and not load_daemon_connection_config(cfg_st).enabled:
+            return None
         if not request.external_flight_owner:
             fl_env = read_flight_log_env()
-            has_core_cfg = (
-                (ws_root.path / "config" / "core" / "config.project.json").is_file()
-                or (ws_root.path / "config.local" / "core" / "config.local.json").is_file()
-            )
-            cfg_st = self.config_store if has_core_cfg else None
             fl_cfg = load_flight_log_config(cfg_st) if cfg_st is not None else FlightLogConfig()
             fl_router = FlightLogRouter(
                 resolve_contained_subpath(cache_dir, "logs"),

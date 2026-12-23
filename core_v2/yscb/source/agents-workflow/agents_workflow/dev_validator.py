@@ -24,7 +24,7 @@ from .workflow_dag import (
 )
 
 _ALLOWED_SKILL_KINDS: Final[frozenset[str]] = frozenset(
-    {"command", "protocol", "standard", "manual", "how", "specialist", "meta"}
+    {"command", "protocol", "standard", "manual", "how", "specialist", "meta", "workflow"}
 )
 _ALLOWED_SKILL_TRIGGERS: Final[frozenset[str]] = frozenset({"explicit", "passive", "hybrid"})
 

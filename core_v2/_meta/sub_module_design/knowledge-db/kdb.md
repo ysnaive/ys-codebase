@@ -927,7 +927,7 @@ CREATE TABLE IF NOT EXISTS unmanaged_docs (
    - **`D3_BROKEN_LINK_OR_ANCHOR` (`ERROR`)**：檢核 `related_docs` 及 `doc_refs_json` 記錄之圍欄外且位於 Frontmatter 之後的相對連結（依 `snippet.startswith("[")` 區分連結與反引號）：同時檢查 `target_expr` 與 `snippet`（因 `ast.refine_markdown` 會自 `target_expr` 剝除 `file:///`），禁止主機絕對路徑（`/workspace/...`、`C:\...`、`file:///`）；目標檔案必須存在。若連結帶 `#anchor`，以**確定性 GFM Slug 規則**（轉小寫、保留 Unicode 字母／數字／中日韓字元／連字號／底線／空白並剔除其餘標點、空白轉 `-`、同檔重複標題依出現序追加 `-1`、`-2`）比對目標 `.md` 標題集合（目標 `.md` 若位於非索引空間但檔案存在於工作區，自動透過 `ScopedVfs` 即時掃描圍欄外 `#` 標題列核驗，杜絕跨空間連結誤報）。
    - **`D4` 精準作用域符號漂移檢核（杜絕通用類別名、教學範例與外部庫誤報）**：
      - **`D4_BROKEN_SYMBOL_ANCHOR` (`ERROR`)**：凡於 `source_paths` 或 Markdown 連結顯式寫明 `path/to/file.py#QualifiedSymbol` 者，透過 `AST_QUERY_NODES_REF(files=(path,), limit=0)` 查詢該檔符號集合，缺席即報 `ERROR`。
-     - **`D4_STALE_MEMBER_REF` (`WARN`，傳入 `--strict` 時升為 `ERROR`)**：針對 `doc_refs_json` 內圍欄外正文反引號 `` `Prefix.member` ``（依 `snippet.startswith("`")` 識別；凡含路徑分隔符 `/`、`\` 或末段副檔名命中常見檔案副檔名集合如 `.cs`、`.py`、`.md`、`.json` 等之檔名標記如 `` `DagSolver.cs` ``、`` `AssetManagerModule.DirtySave.cs` ``、`` `README.md` `` 一律直接略過），僅在以下高確定性作用域內檢查：收集本篇 `source_paths` 中**「顯式單檔綁定」內定義之型別**，以及**「目錄綁定」內全目錄唯一且非歧義之型別**（若某目錄下存在多個同名型別則不納入隱式反引號比對）；唯獨當 `Prefix` 命中上述自有型別集合，且該型別本身及透過 **`AST_TRAVERSE_EDGES_REF(direction=OUT, edge_kinds=(INHERITS, IMPLEMENTS, MERGES_WITH))`** 展開之繼承／分部祖先鏈（以 `AST_QUERY_NODES_REF(files=...)` 比對 `scope_path` 取得扁平節點成員）下均不存在名為 `member` 之成員時方才報 `WARN`。
+     - **`D4_STALE_MEMBER_REF` (`WARN`，傳入 `--strict` 時升為 `ERROR`)**：針對 `doc_refs_json` 內圍欄外正文反引號 `` `Prefix.member` ``（依 `snippet.startswith("`")` 識別；凡含路徑分隔符 `/`、`\` 或末段副檔名命中常見檔案副檔名集合如 `.cs`、`.py`、`.md`、`.json` 等之檔名標記如 `` `DagSolver.cs` ``、`` `AssetManagerModule.DirtySave.cs` ``、`` `README.md` `` 一律直接略過），僅在以下高確定性作用域內檢查：收集本篇 `source_paths` 中**「顯式單檔綁定」內定義之型別**，以及**「目錄綁定」內全目錄唯一且非歧義之型別**（若某目錄下存在多個同名型別則不納入隱式反引號比對）；預熱階段採**按需 SQLite 索引裁剪（Demand-Driven Prewarm）**——先以 `KdbRepository.find_type_files_by_names()`（走 `idx_symbols_name_lower` 索引）與 `load_file_symbol_index()` 僅鎖定文檔實際引用之 `Type` 所在檔案（完全跳過目錄內未被引用的千級兄弟檔）並直接於本地 SQLite 驗證直屬成員快命；僅對本地未直命之剩餘型別（繼承／分部類別或疑似漂移成員）批次呼叫 **`AST_QUERY_NODES_REF`** 與 **`AST_TRAVERSE_EDGES_REF(direction=OUT, edge_kinds=(INHERITS, IMPLEMENTS, MERGES_WITH))`** 展開祖先鏈複核，在 100% 維持 `D1`～`D4` 語意等價前提下達成 10×+ 檢核加速。
 
 ## 6. 與 `agents-workflow 2.0` 正交咬合契約
 
@@ -1030,13 +1030,13 @@ CREATE TABLE IF NOT EXISTS unmanaged_docs (
 }
 ```
 
-### 6.2 `KnowledgeDbModule` 宣告式門面與 `kdb.sync_docs` 防吞提醒暨防偽重驗零死鎖狀態機
+### 6.2 `KnowledgeDbModule` 宣告式門面與 `kdb.sync-docs` 無狀態門禁暨單計畫受波及文檔提示
 
-`gate_sync_docs` 同時兼顧**「首次抵達 `kdb.sync_docs` 時不被貪婪推進吃掉提醒」**以及**「已過關 `[x]` 後面對 `aw 2.0` 防偽重驗（如後續修改 `changelog.md` 或推進兄弟子計畫 `sub_02` 導致全域 `ast_generation` 增長）絕不誤降級死鎖」**（比照 `aw_plan_mechanism.md` §1.5.2 `aw.handoff` 防偽重驗語意）：
+`gate_sync_docs` 採**完全無狀態 `0-ERROR` 門禁 + `last_docs_check_gen` 透明效能快取 + 單計畫受波及託管文檔候選提示**設計（退役全域水位 `WAITING_DOCS_SYNC` 拒簽機制，徹底杜絕多計畫平行開發與寫入 `P07_walkthrough.md` / `plan.md` 造成的自我污染死鎖）：
 
-1. **硬性死鏈／斷錨防線優先（任何時刻皆生效）**：先執行全倉託管文檔 `D1`～`D4` 檢查；只要 `report.error_count > 0`，無論本步階先前是否已過關，一律回傳 **`FAIL`**（確保後續改碼若意外弄壞文檔連結，防偽重驗仍能精準攔截）。
-2. **已過關步階之防偽重驗直通（`self_step.state == "passed"` 且 `error_count == 0`）**：查閱 `req.ledger_steps` 中對應 `req.instance_id` 之狀態；若該步階先前已完成簽章成為 `"passed"` 且當前全倉託管文檔 `0 ERROR`，直接回傳 **`PASS`**，絕不因後續寫入 `changelog.md` 或其他子計畫推進 `ast_generation` 而退回 `IN_PROGRESS` 造成母傘封存死鎖。
-3. **首次抵達前沿之停駐提醒與 CLI 簽章過關（`state != "passed"`）**：當步階尚未過關時，若 `last_docs_check_gen < report.ast_generation` 則回傳 **`IN_PROGRESS`** 並附帶 **`status_label="WAITING_DOCS_SYNC"`** 與一筆 `severity="INFO"` 之 `PlanGateIssue`（因 `aw plan check` 在 `IN_PROGRESS` 態僅渲染 `status_label` 與 `issues`，不印 `summary`），平穩停駐於 `[/] kdb.sync_docs`（`EXIT 0`）並投影完整同步指引與 `kdb docs check` 指令；待 Agent 整理完畢並實機執行 `yscb kdb docs check` 寫入 `last_docs_check_gen == report.ast_generation` 後，再跑 `yscb aw plan check` 即轉為 **`PASS`**。
+1. **透明效能快取快通（Unchanged Fast-Pass）**：先執行一次 `sync_workspace(..., run_vectors=False, scan_spaces=True)`；若 `last_docs_check_gen > 0 and last_docs_check_gen == acked_ast_gen and updated_files == 0 and deleted_files == 0`，跳過重跑 `run_docs_check` 直接回傳 **`PASS`**（省去未變更工作區 ~100% 重檢耗時）。
+2. **硬性死鏈／斷錨防線與零錯誤即時通過**：工作區有變更或尚未快取時，執行一次 `run_docs_check(ctx, repo, path_prefix=None, strict=False, stamp_watermark=True)`——只要 `report.error_count > 0` 即回傳 **`FAIL`** 與精確 `ERROR` 清單阻斷進入 `code.p07`；若 `report.error_count == 0` 則即時回傳 **`PASS`**（同時自動更新 `last_docs_check_gen` 快取供後續防偽重驗秒通），絕不因全域 `ast_generation` 增長而拒絕零錯誤工作區。
+3. **100% 單計畫範疇之受波及託管文檔提示（Zero Global State）**：於 `PASS` 前由純函式 `_find_plan_affected_managed_docs(ctx, req, repo)` 掃描本計畫 `req.plan_dir` 下之規格檔（`P01-05_auto.md`、`P04_implementation_plan.md`、`P02_architecture_plan.md`），擷取提及之專案相對路徑並與全倉 `managed_docs.source_paths` 比對（同時支援單檔精確比對與目錄前綴比對），若命中則於 `PASS` `summary` 附加 `; 受波及託管文檔候選(N): ...`（上限 6 筆＋`...`），協助 Agent 於撰寫 `P07_walkthrough.md` 前精準對齊對應文檔。
 
 ```python
 from __future__ import annotations
@@ -1140,60 +1140,15 @@ class KnowledgeDbModule(Module):
 
     @task(
         name="gate_sync_docs",
-        summary="Remind Agent to sync docs/lexicon and verify D1-D4 link validity via 'yscb kdb docs check'.",
+        summary="Verify D1-D4 managed doc link/anchor validity (0-ERROR pass) and list per-plan affected managed docs.",
         security=SecurityTier.SAFE,
         concurrency=ConcurrencyMode.PARALLEL,
     )
     def gate_sync_docs(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
-        report, last_checked_gen = self._evaluate_workspace_docs(ctx)
-        if report.error_count > 0:
-            gate_issues = tuple(
-                PlanGateIssue(
-                    file=iss.file_path,
-                    line=iss.line,
-                    category=iss.category.value,
-                    message=iss.message,
-                    fix_hint=iss.fix_hint or "請修正文檔標頭、source_paths 或相對連結後執行 'yscb kdb docs check'。",
-                )
-                for iss in report.issues
-                if iss.severity.value == "error"
-            )
-            return PlanGateResult(
-                status="FAIL",
-                summary=f"檢出 {report.error_count} 項託管文檔連結或錨點錯誤",
-                issues=gate_issues,
-            )
-
-        self_step = next((s for s in req.ledger_steps if s.instance_id == req.instance_id), None)
-        if self_step is not None and self_step.state == "passed":
-            return PlanGateResult(
-                status="PASS",
-                summary=self_step.summary
-                or f"已通過 {report.checked_managed_count} 篇託管文檔連結與錨點有效性檢核",
-            )
-
-        if last_checked_gen < report.ast_generation:
-            return PlanGateResult(
-                status="IN_PROGRESS",
-                status_label="WAITING_DOCS_SYNC",
-                issues=(
-                    PlanGateIssue(
-                        file="docs",
-                        category="DOCS_SYNC",
-                        severity="INFO",
-                        message=(
-                            "請檢視並同步本次變更受波及之系統文檔與專案詞典"
-                            f" (checked_gen={last_checked_gen}, current_gen={report.ast_generation})"
-                        ),
-                        fix_hint="完成文檔與詞典整理後執行 'yscb kdb docs check' 簽章最新世代，再執行 'yscb aw plan check'。",
-                    ),
-                ),
-            )
-
-        return PlanGateResult(
-            status="PASS",
-            summary=f"已通過 {report.checked_managed_count} 篇託管文檔連結與錨點有效性檢核 (gen={report.ast_generation})",
-        )
+        # 1. Single sync_workspace + transparent last_docs_check_gen fast-pass cache
+        # 2. If changed or uncached -> run_docs_check(..., stamp_watermark=True) once
+        # 3. error_count > 0 -> FAIL with exact ERROR issues; error_count == 0 -> immediate PASS + per-plan affected docs hint
+        ...
 
     def _render_registered_spaces_markdown(self, ctx: TaskContext) -> str:
         ...
@@ -1209,5 +1164,5 @@ class KnowledgeDbModule(Module):
 3. **行號位移與同檔並列類別同名方法 `fqn` 無碰撞向量繼承測試**：於同檔定義 `ClassA.run` 與 `ClassB.run`，頂部插入 30 行註解平移全檔行號，觸發增量 `index` 後斷言 `computed_vectors == 0`、`reused_vectors == 既有符號總數` 且兩方法各自精準保留自身 `fqn` 向量零錯配。
 4. **四欄獨立 BM25、`0.5/0.5` RRF、缺模型 `[GUARD]`、心跳容差與 `DN-32` 完整度降級測試**：驗證長 Docstring 不稀釋短 `name` 命中分、`last_segment` Exact Match、檔案群組分等於 `max + 0.2 * sum`、斷崖截斷與雙重 `UniversalRedundancyFilter`；驗證缺模型時文字模式由 `SearchOutput.render_text()` 頂部輸出 `[GUARD]` 而 `--json` 保持純淨 DTO；驗證透過 `_yscb_watermarks` 之 `stage2_started_at_ms + stage2_heartbeat_ms (15s TTL) + stage2_phase` 執行剩餘預算等待、前景讓位及向量未滿覆蓋時整體降級純 BM25（零偏斜 RRF）。
 5. **雙向同義詞展開與 `DN/DR` 邊界測試**：驗證僅於鍵 `"RRF"` 下定義 `"synonyms": ["倒數排名融合"]` 時，搜尋 `"倒數排名融合"` 能反向展開 `"RRF"`（`0.6x`）即時召回，且 `lexicon add DN-01 / DR-02` 遭明確拒絕。
-6. **文檔雙表零誤報、`kdb.sync_docs` 停駐提醒與防偽重驗零死鎖測試**：驗證 `SKILL.md` 歸入 `unmanaged_docs`、損壞標頭留於 `managed_docs` 報 `D1`、`file:///` 與 Frontmatter 邊正確處理、`PIDController` 與目錄級同名通用型別零誤報、自有單檔型別失效成員（含 `AST_TRAVERSE_EDGES_REF` 繼承鏈）報 `D4 WARN`；並驗證 `kdb.sync_docs` 首次抵達回 `IN_PROGRESS`（`status_label="WAITING_DOCS_SYNC"` + `INFO` issue）、`kdb docs check` 簽章後轉 `PASS`、且後續推進兄弟 `sub_02` 觸發 `plan check / plan archive` 防偽重驗時穩定保持 `PASS`（唯後續實際破壞文檔連結時降級為 `FAIL`）。
+6. **文檔雙表零誤報、按需 SQLite 預熱加速與 `kdb.sync-docs` 無狀態門禁測試**：驗證 `SKILL.md` 歸入 `unmanaged_docs`、損壞標頭留於 `managed_docs` 報 `D1`、`file:///` 與 Frontmatter 邊正確處理、`PIDController` 與目錄級同名通用型別零誤報、自有單檔型別失效成員（含 `AST_TRAVERSE_EDGES_REF` 繼承鏈）報 `D4 WARN`；驗證按需 SQLite 預熱跳過目錄內未引用兄弟檔且精準捕獲 `D4_STALE_MEMBER_REF`；並驗證 `kdb.sync-docs` 於 `0 ERROR` 時即時回 `PASS`（附本計畫受波及託管文檔候選提示、無 `WAITING_DOCS_SYNC` 全域水位拒簽死鎖）、未變更工作區走 `last_docs_check_gen` 快取快通，唯實際破壞文檔連結時回 `FAIL` 攔截。
 7. **活規格轉正檢查點**：待 `core_v2/yscb/source/knowledge-db/` 與尾部收尾子計畫（`agents-workflow` 空間貢獻 + 母倉組態）實作落地後，於 `verify_repo_meta.py` 將 `knowledge-db/kdb.md` 自 `_DRAFT_SPECS` 晉升至 `_NON_CORE_ACTIVE_SPECS` 並於標頭補入 `Active Living Spec` 標記。

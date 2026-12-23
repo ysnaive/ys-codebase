@@ -2267,8 +2267,11 @@ def _verify_yscb_e2e_lifecycle(tmp_root: Path) -> None:
         )
 
         with YscbClient.connect(HostPath(yscb_root)) as sdk_client:
-            sdk_core_hot = sdk_client.call("core.status")
-            check(sdk_core_hot.ok and sdk_core_hot.executed_hot, f"Expected YscbClient.connect to dispatch core.status hot: {sdk_core_hot}")
+            sdk_core_cold = sdk_client.call("core.status")
+            check(
+                sdk_core_cold.ok and not sdk_core_cold.executed_hot,
+                f"Expected YscbClient.connect to dispatch COLD_ONLY core.status cold: {sdk_core_cold}",
+            )
             sdk_info = sdk_client.call("demo.info", output_type=dict[str, str])
             check(
                 sdk_info.ok
@@ -2289,8 +2292,8 @@ def _verify_yscb_e2e_lifecycle(tmp_root: Path) -> None:
             "    raise SystemExit(2)\n"
             "ws = HostPath(sys.argv[1])\n"
             "with YscbClient.connect(ws) as c:\n"
-            "    hot_r = c.call('core.status')\n"
-            "    cold_r = c.call('core.status', force_cold=True)\n"
+            "    hot_r = c.call('core.list')\n"
+            "    cold_r = c.call('core.list', force_cold=True)\n"
             "sys.stdout.write(json.dumps({'hot_ok': hot_r.ok, 'hot_exec': hot_r.executed_hot, 'cold_ok': cold_r.ok, 'cold_code': cold_r.error.code.value if cold_r.error else ''}))\n"
         )
         cp_standalone_sdk = subprocess.run(

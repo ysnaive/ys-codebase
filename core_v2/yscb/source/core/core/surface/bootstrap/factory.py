@@ -112,6 +112,7 @@ from core.surface.bootstrap.provider_adapter import (
     ModuleProviderAdapter,
     compute_peer_workspace_fingerprint,
     compute_config_and_contributes_fingerprint,
+    load_daemon_connection_config,
     load_flight_log_config,
     coerce_extra_modules,
     discover_allowed_manifests_for_workspace,
@@ -452,15 +453,22 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 self._applied_tier0_code_fp = self._compute_tier0_code_fingerprint()
                 self._last_notified_cfg_fp = self.config_and_contributes_fingerprint()
                 spawner = self._build_daemon_spawner()
+                daemon_cfg = load_daemon_connection_config(self._config_store)
                 conn_cfg = DaemonConnectionConfig(
-                    enabled=(not is_daemon_host and not force_cold),
+                    enabled=(not is_daemon_host and not force_cold and daemon_cfg.enabled),
                     auto_spawn=(
                         not is_daemon_host
                         and not force_cold
+                        and daemon_cfg.enabled
+                        and daemon_cfg.auto_spawn
                         and bool(allow_auto_spawn)
                         and spawner.can_spawn_in_environment()
                     ),
-                    strict_hot_dispatch=False,
+                    strict_hot_dispatch=(
+                        not is_daemon_host
+                        and not force_cold
+                        and daemon_cfg.strict_hot_dispatch
+                    ),
                 )
                 self._spawner = spawner
                 self._dispatcher = RuntimeDispatcher(

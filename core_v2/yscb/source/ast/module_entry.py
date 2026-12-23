@@ -335,6 +335,29 @@ class AstModule(Module):
 
     @task(
         cli=None,
+        name="ast.catch_up_sync",
+        summary="Serialized read-path inline catch-up sync avoiding peer query self-preemption on ast:db",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        lock="ast:db",
+        concurrency=ConcurrencyMode.SERIALIZE,
+    )
+    def catch_up_sync(self, req: SyncInput, ctx: TaskContext) -> SyncOutput:
+        """Serialized incremental read-path catch-up sync under ast:db SERIALIZE lock."""
+        cfg = ctx.load_config(AstConfig)
+        eff_req = SyncInput(spaces=req.spaces, rebuild=False) if req.rebuild else req
+        return sync_index(
+            ctx,
+            self._require_store(),
+            self._get_registry(ctx),
+            self._get_l0(ctx),
+            cfg,
+            eff_req,
+            report_progress=ctx.report_progress,
+        )
+
+    @task(
+        cli=None,
         name="ast.resolve",
         summary="Batch deterministic symbol selector disambiguation over L1 snapshot",
         dispatch_mode=DispatchMode.HYBRID,

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Mapping, Optional
 
 from core.surface.sdk import ErrorCode, TaskRef
-from core.surface.sdk.advanced import TaskId
+from core.surface.sdk.advanced import JsonValue, TaskId
 from dev.testing import (
     TestRequirement,
     WorkspaceTestFixture,
@@ -95,11 +95,24 @@ class _WfShowOut:
     lines: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _AwListIn:
+    category: Optional[str] = None
+
+
+@dataclass(frozen=True, slots=True)
+class _AwListOut:
+    category: str
+    items: tuple[str, ...]
+    data: Mapping[str, JsonValue]
+
+
 _REL_REF = TaskRef(TaskId("agents-workflow.release_cmd"), _ReleaseIn, _ReleaseOut)
 _TSET_REF = TaskRef(TaskId("agents-workflow.target_set"), _TargetSetIn, _ReleaseOut)
 _NEW_REF = TaskRef(TaskId("agents-workflow.plan_new"), _PlanNewIn, _PlanMutOut)
 _CHK_REF = TaskRef(TaskId("agents-workflow.plan_check"), _PlanSelIn, _PlanCheckOut)
 _WFS_REF = TaskRef(TaskId("agents-workflow.workflow_show"), _WfShowIn, _WfShowOut)
+_LIST_REF = TaskRef(TaskId("agents-workflow.list_cmd"), _AwListIn, _AwListOut)
 
 
 class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
@@ -126,6 +139,49 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertTrue((self.sandbox.project_dir / ".agents" / "skills" / "blind-subagent" / "SKILL.md").is_file())
             self.assertFalse((self.sandbox.project_dir / ".agents" / "skills" / "code-exploration").exists())
             self.assertFalse((self.sandbox.project_dir / ".agents" / "skills" / "testing-sop").exists())
+
+            # Verify all 4 kind='workflow' skills materialize across all 4 hosts with WORKFLOW_RESEARCH_SPECIALIZATIONS populated
+            sk_list = assert_outcome_ok(self, cli.call(_LIST_REF, _AwListIn(category="skills")))
+            for wf_skill in (
+                "workflow-research",
+                "workflow-code-full",
+                "workflow-code-iterate",
+                "workflow-code-perf-loop",
+            ):
+                self.assertTrue(
+                    any(wf_skill in row and "[kind=workflow, trigger=hybrid]" in row for row in sk_list.items),
+                    f"Missing kind=workflow entry for {wf_skill} in {sk_list.items}",
+                )
+                for host_dir in (".agents", ".claude", ".opencode"):
+                    wf_path = self.sandbox.project_dir / host_dir / "skills" / wf_skill / "SKILL.md"
+                    self.assertTrue(wf_path.is_file(), f"Missing {wf_path}")
+                    wf_txt = wf_path.read_text(encoding="utf-8")
+                    self.assertNotIn("@{slot}", wf_txt)
+                    self.assertNotIn("@{task}", wf_txt)
+                    self.assertNotIn("@{skill}", wf_txt)
+                    self.assertNotIn("@{path}", wf_txt)
+                    if wf_skill == "workflow-research":
+                        self.assertIn("code.research", wf_txt)
+                        self.assertIn("code.r-verify-api", wf_txt)
+                        self.assertIn("code.r-impact", wf_txt)
+
+            # Verify P07 two-tier docs real-read reinforcement (no CHANGELOG.md)
+            p07_guide = (
+                self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_p07_walkthrough.md"
+            ).read_text(encoding="utf-8")
+            p07_tmpl = (
+                self.sandbox.yscb_root
+                / "storage.local"
+                / "agents-workflow"
+                / "published"
+                / "templates"
+                / "P07_walkthrough.tmpl.md"
+            ).read_text(encoding="utf-8")
+            for p07_txt in (p07_guide, p07_tmpl):
+                self.assertIn("source_paths", p07_txt)
+                self.assertIn("kdb docs check", p07_txt)
+                self.assertIn("D1", p07_txt)
+                self.assertNotIn("CHANGELOG.md", p07_txt)
 
             coding_docs_ref = self.sandbox.project_dir / ".agents" / "skills" / "standards-docs" / "references" / "coding-docs.md"
             iterate_ref = self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_iterate_dev.md"

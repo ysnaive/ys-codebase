@@ -21,6 +21,6 @@ last_updated: "2026-12-22"
 
 ## 2. `kdb.sync-docs` 過關流程（`code.full` / `code.iterate`：`code.p06` → `kdb.sync-docs` → `code.p07`）
 
-1. 對照計畫 `plan.md`（步階推進規範見 @{skill}("plan")）盤點本次異動受波及之託管文檔，依 @{skill}("standards-docs") 更新正文、`source_paths`、`related_docs` 與 `last_updated`（需核實程式碼符號錨點時可搭配 @{skill}("manual-ast")）。
-2. 若本次導入新領域專有名詞或核心縮寫，透過 `@{task}("knowledge-db.lexicon_add")` 或 `@{task}("knowledge-db.lexicon_set")` 補錄至 `storage://knowledge-db/lexicon.json`（嚴禁寫入 `DN-XX` / `DR-XX`）。
-3. 執行全倉 `@{task}("knowledge-db.docs_check")` 確認 `0 ERROR` 並簽章最新世代 `last_docs_check_gen`，再執行 `@{task}("agents-workflow.plan_check")` 更新 `plan.md` 步階狀態，過關進入 `code.p07` 結案。
+1. `kdb.sync-docs` 為無狀態靜態檢核門禁：執行 `@{task}("agents-workflow.plan_check")` 時自動同步工作區並執行全倉 `D1`~`D4` 檢核（無變更時自動命中 `last_docs_check_gen` 透明快取快速放行）；凡存在任何 `ERROR`（斷鏈、斷錨、失效 `source_paths` 或標頭錯誤）即回傳 `FAIL` 阻斷進入 `code.p07`。
+2. `0 ERROR` 時門禁即時 `PASS`，並自動掃描本計畫規格檔（`P01-05_auto.md` / `P04_implementation_plan.md` / `P02_architecture_plan.md`）提及之路徑，於 `PASS` 摘要列出本計畫受波及之託管文檔候選；請於撰寫 `P07_walkthrough.md` 前依 @{skill}("standards-docs") 審視更新受波及文檔正文、`source_paths`、`related_docs` 與 `last_updated`（核實程式碼符號錨點時搭配 @{skill}("manual-ast")）。
+3. 若本次導入新領域專有名詞或核心縮寫，透過 `@{task}("knowledge-db.lexicon_add")` 或 `@{task}("knowledge-db.lexicon_set")` 補錄至 `storage://knowledge-db/lexicon.json`（嚴禁寫入 `DN-XX` / `DR-XX`），更新文檔後可執行 `@{task}("knowledge-db.docs_check")` 確認零錯誤。

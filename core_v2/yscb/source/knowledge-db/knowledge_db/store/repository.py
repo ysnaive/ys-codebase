@@ -458,6 +458,8 @@ class KdbRepository:
 
             _refresh_avgdl_watermarks(tx)
             total_syms = _refresh_corpus_count_watermarks(tx, active_model)
+            if deltas or deleted_files:
+                tx.set_watermark(WM_LAST_DOCS_CHECK_GEN, "0")
             for k, v in watermarks.items():
                 tx.set_watermark(k, v)
             tx.mark_generation_bumped()
@@ -993,3 +995,62 @@ class KdbRepository:
                 for r in rows
             )
             return (out, unmanaged_cnt)
+
+    def list_indexed_files(self) -> frozenset[str]:
+        """Return the set of all file paths currently indexed in file_spaces."""
+        with self._db.read_snapshot() as snap:
+            rows = snap.query_all("SELECT DISTINCT file_path FROM file_spaces")
+            return frozenset(str(r[0]) for r in rows)
+
+    def find_type_files_by_names(self, names: Sequence[str]) -> dict[str, tuple[str, ...]]:
+        """Map exact type symbol names to defining file_paths via indexed lower(name) lookup."""
+        want_exact = frozenset(n for n in names if n)
+        if not want_exact:
+            return {}
+        lowers = tuple(sorted({n.lower() for n in want_exact}))
+        type_kinds = ("class", "struct", "interface", "enum", "type_alias", "trait", "protocol")
+        k_ph = ",".join("?" for _ in type_kinds)
+        acc: dict[str, list[str]] = {}
+        seen: dict[str, set[str]] = {}
+        with self._db.read_snapshot() as snap:
+            for start in range(0, len(lowers), 200):
+                chunk = lowers[start : start + 200]
+                n_ph = ",".join("?" for _ in chunk)
+                rows = snap.query_all(
+                    f"SELECT DISTINCT name, file_path FROM symbols "
+                    f"WHERE lower(name) IN ({n_ph}) AND kind IN ({k_ph})",
+                    (*chunk, *type_kinds),
+                )
+                for r in rows:
+                    name = str(r[0])
+                    if name not in want_exact:
+                        continue
+                    fp = str(r[1])
+                    s_set = seen.setdefault(name, set())
+                    if fp not in s_set:
+                        s_set.add(fp)
+                        acc.setdefault(name, []).append(fp)
+        return {name: tuple(sorted(fps)) for name, fps in acc.items()}
+
+    def load_file_symbol_index(
+        self,
+        file_paths: Sequence[str],
+    ) -> dict[str, tuple[tuple[str, str, str, str], ...]]:
+        """Load compact (symbol_id, name, fqn, kind) tuples for selected indexed file_paths."""
+        uniq = tuple(dict.fromkeys(fp for fp in file_paths if fp))
+        if not uniq:
+            return {}
+        acc: dict[str, list[tuple[str, str, str, str]]] = {fp: [] for fp in uniq}
+        with self._db.read_snapshot() as snap:
+            for start in range(0, len(uniq), 200):
+                chunk = uniq[start : start + 200]
+                ph = ",".join("?" for _ in chunk)
+                rows = snap.query_all(
+                    f"SELECT file_path, symbol_id, name, fqn, kind FROM symbols WHERE file_path IN ({ph})",
+                    chunk,
+                )
+                for r in rows:
+                    fp = str(r[0])
+                    if fp in acc:
+                        acc[fp].append((str(r[1]), str(r[2]), str(r[3]), str(r[4]).lower()))
+        return {fp: tuple(items) for fp, items in acc.items()}

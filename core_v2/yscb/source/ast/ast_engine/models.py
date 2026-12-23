@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from typing import Final
+
+from core.surface.sdk import TaskRef
+from core.surface.sdk.advanced import TaskId
+
 from yscb.ast.sdk import (
     AST_CLEAN_REF,
     AST_EXTENSION_POINTS,
@@ -81,6 +86,11 @@ from yscb.ast.sdk import (
 )
 
 
+AST_CATCH_UP_SYNC_REF: Final[TaskRef[SyncInput, SyncOutput]] = TaskRef(
+    TaskId("ast.catch_up_sync"), SyncInput, SyncOutput
+)
+
+
 def make_span_from_points(
     source: bytes,
     start_byte: int,
@@ -113,6 +123,7 @@ def make_span_from_points(
 
 
 __all__ = [
+    "AST_CATCH_UP_SYNC_REF",
     "AST_CLEAN_REF",
     "AST_EXTENSION_POINTS",
     "AST_INDEX_UPDATED_EVENT",

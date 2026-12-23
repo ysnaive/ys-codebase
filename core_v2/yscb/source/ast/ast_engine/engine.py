@@ -17,8 +17,8 @@ from core.surface.sdk.advanced import SnapshotReader
 from .grammar_registry import GrammarRegistry, normalize_space_ids
 from .l0_service import L0Service
 from .models import (
+    AST_CATCH_UP_SYNC_REF,
     AST_INDEX_UPDATED_EVENT,
-    AST_SYNC_REF,
     AstConfig,
     AstIndexUpdatedPayload,
     CallableDetail,
@@ -111,10 +111,13 @@ def _ensure_snapshot_ready(
     pending_dirty = sum(dirty_counts.values())
     need_sync = force_sync or (1 <= pending_dirty <= cfg.auto_sync_max_dirty_files)
     if need_sync:
-        out = ctx.call(AST_SYNC_REF, SyncInput(spaces=target_spaces, rebuild=False))
+        out = ctx.call(AST_CATCH_UP_SYNC_REF, SyncInput(spaces=target_spaces, rebuild=False))
         if not out.ok:
-            msg = out.error.message if out.error is not None else "AST catch-up sync failed"
-            code = out.error.code if out.error is not None else ErrorCode.BUSINESS_FAILURE
+            err = out.error
+            if err is not None and err.code == ErrorCode.TASK_PREEMPTED:
+                return (target_spaces, True, pending_dirty)
+            msg = err.message if err is not None else "AST catch-up sync failed"
+            code = err.code if err is not None else ErrorCode.BUSINESS_FAILURE
             raise YscbError(code, msg)
         return (target_spaces, False, 0)
     if pending_dirty > cfg.auto_sync_max_dirty_files:

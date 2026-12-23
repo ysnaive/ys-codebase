@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import json
+import re
 import time
 from types import MappingProxyType
-from typing import ClassVar, Optional
+from typing import ClassVar, Final, Optional
 
 from core.surface.sdk import (
     ConcurrencyMode,
@@ -717,17 +719,31 @@ class KnowledgeDbModule(Module):
 
     @task(
         name="gate_sync_docs",
-        summary="Remind Agent to sync docs/lexicon and verify D1-D4 link validity via 'yscb kdb docs check'.",
+        summary="Verify D1-D4 managed doc link/anchor validity (0-ERROR pass) and list per-plan affected managed docs.",
         security=SecurityTier.SAFE,
         concurrency=ConcurrencyMode.PARALLEL,
     )
     def gate_sync_docs(self, req: AwPlanGateRequest, ctx: TaskContext) -> AwPlanGateResult:
         self_step = next((s for s in req.ledger_steps if s.instance_id == req.instance_id), None)
-        fast_pass = self._try_fast_pass_gate(ctx, self_step)
-        if fast_pass is not None:
-            return fast_pass
+        repo = self._require_repo()
+        cfg = ctx.load_config(KnowledgeDBConfig)
+        weights = _extract_contributed_weights(ctx)
+        doc_types = _extract_contributed_doc_types(ctx)
+        emb = self._get_embedding_service(ctx, cfg)
+        sync_workspace(
+            ctx,
+            repo,
+            cfg,
+            emb,
+            raw_space_weights=weights,
+            doc_types=doc_types,
+            doc_classifier=make_doc_classifier(doc_types),
+            run_vectors=False,
+            scan_spaces=True,
+        )
+        affected_hint = _format_affected_docs_hint(_find_plan_affected_managed_docs(ctx, req, repo))
 
-        report, last_checked_gen = self._evaluate_workspace_docs(ctx)
+        report = run_docs_check(ctx, repo, path_prefix=None, strict=False, stamp_watermark=True)
         if report.error_count > 0:
             gate_issues = tuple(
                 AwPlanGateIssue(
@@ -746,35 +762,14 @@ class KnowledgeDbModule(Module):
                 issues=gate_issues,
             )
 
-        if self_step is not None and self_step.state == "passed":
-            return AwPlanGateResult(
-                status="PASS",
-                summary=self_step.summary
-                or f"已通過 {report.checked_managed_count} 篇託管文檔連結與錨點有效性檢核",
-            )
-
-        if last_checked_gen < report.ast_generation:
-            return AwPlanGateResult(
-                status="IN_PROGRESS",
-                status_label="WAITING_DOCS_SYNC",
-                issues=(
-                    AwPlanGateIssue(
-                        file="docs",
-                        category="DOCS_SYNC",
-                        severity="INFO",
-                        message=(
-                            "請檢視並同步本次變更受波及之系統文檔與專案詞典"
-                            f" (checked_gen={last_checked_gen}, current_gen={report.ast_generation})"
-                        ),
-                        fix_hint="完成文檔與詞典整理後執行 'yscb kdb docs check' 簽章最新世代，再執行 'yscb aw plan check'。",
-                    ),
-                ),
-            )
-
-        return AwPlanGateResult(
-            status="PASS",
-            summary=f"已通過 {report.checked_managed_count} 篇託管文檔連結與錨點有效性檢核 (gen={report.ast_generation})",
+        base_summary = (
+            self_step.summary
+            if self_step is not None and self_step.state == "passed" and self_step.summary
+            else f"已通過 {report.checked_managed_count} 篇託管文檔連結與錨點有效性檢核 (gen={report.ast_generation})"
         )
+        if affected_hint and "受波及託管文檔候選(" not in base_summary:
+            base_summary = f"{base_summary}{affected_hint}"
+        return AwPlanGateResult(status="PASS", summary=base_summary)
 
     def _render_registered_spaces_markdown(self, ctx: TaskContext) -> str:
         weights = _extract_contributed_weights(ctx)
@@ -794,67 +789,106 @@ class KnowledgeDbModule(Module):
             rows.append(f"| `{sp.space_id}` | `{sp.weight:.2f}` | {desc} |")
         return "\n".join(rows)
 
-    def _try_fast_pass_gate(
-        self,
-        ctx: TaskContext,
-        self_step: Optional[object],
-    ) -> Optional[AwPlanGateResult]:
-        if self_step is None:
-            return None
-        from .knowledge_db.entry_dtos import AwLedgerStepSnapshot
 
-        if not isinstance(self_step, AwLedgerStepSnapshot) or self_step.state != "passed":
-            return None
-        repo = self._require_repo()
-        cfg = ctx.load_config(KnowledgeDBConfig)
-        weights = _extract_contributed_weights(ctx)
-        doc_types = _extract_contributed_doc_types(ctx)
-        emb = self._get_embedding_service(ctx, cfg)
-        sync_res = sync_workspace(
-            ctx,
-            repo,
-            cfg,
-            emb,
-            raw_space_weights=weights,
-            doc_types=doc_types,
-            doc_classifier=make_doc_classifier(doc_types),
-            run_vectors=False,
-            scan_spaces=True,
-        )
-        wms = repo.read_watermarks()
-        last_checked = int(wms.get(WM_LAST_DOCS_CHECK_GEN, "0") or 0)
-        acked_gen = int(wms.get(WM_ACKED_AST_GEN, "0") or 0)
-        if (
-            last_checked > 0
-            and last_checked == acked_gen
-            and sync_res.updated_files == 0
-            and sync_res.deleted_files == 0
-        ):
-            return AwPlanGateResult(
-                status="PASS",
-                summary=self_step.summary
-                or f"已通過託管文檔連結與錨點有效性檢核 (gen={acked_gen})",
-            )
-        return None
+_PLAN_DOC_CANDIDATES: Final[tuple[str, ...]] = (
+    "P01-05_auto.md",
+    "P04_implementation_plan.md",
+    "P02_architecture_plan.md",
+    "P05_task_plan.md",
+    "P06_test_plan.md",
+    "revision_log.md",
+)
+_PLAN_AUTO_MD_RE: Final[re.Pattern[str]] = re.compile(r"^P\d{2}-\d{2}_auto\.md$")
+_PLAN_PATH_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_./:-])(?:\./|project://)?([A-Za-z0-9_][A-Za-z0-9_.-]*(?:[/\\][A-Za-z0-9_.-]+)+)(?:[/\\]|#[^\s`\"')>,]*)?"
+)
 
-    def _evaluate_workspace_docs(self, ctx: TaskContext) -> tuple[DocsCheckOutput, int]:
-        repo = self._require_repo()
-        cfg = ctx.load_config(KnowledgeDBConfig)
-        weights = _extract_contributed_weights(ctx)
-        doc_types = _extract_contributed_doc_types(ctx)
-        emb = self._get_embedding_service(ctx, cfg)
-        sync_workspace(
-            ctx,
-            repo,
-            cfg,
-            emb,
-            raw_space_weights=weights,
-            doc_types=doc_types,
-            doc_classifier=make_doc_classifier(doc_types),
-            run_vectors=False,
-            scan_spaces=True,
-        )
-        wms = repo.read_watermarks()
-        last_checked = int(wms.get(WM_LAST_DOCS_CHECK_GEN, "0") or 0)
-        report = run_docs_check(ctx, repo, path_prefix=None, strict=False, stamp_watermark=False)
-        return (report, last_checked)
+
+def _normalize_rel_candidate(raw: str) -> str:
+    cleaned = raw.strip().replace("\\", "/")
+    if cleaned.startswith("project://"):
+        cleaned = cleaned[len("project://") :]
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.strip("/").rstrip(".")
+
+
+def _list_plan_spec_filenames(ctx: TaskContext, base_uri: str) -> tuple[str, ...]:
+    names: list[str] = list(_PLAN_DOC_CANDIDATES)
+    seen = set(names)
+    try:
+        for ent in ctx.vfs.iter_entries(base_uri, recursive=False):
+            if ent.is_dir:
+                continue
+            fname = str(ent.uri).replace("\\", "/").rsplit("/", 1)[-1]
+            if fname and fname not in seen and _PLAN_AUTO_MD_RE.match(fname):
+                seen.add(fname)
+                names.append(fname)
+    except Exception:
+        pass
+    return tuple(names)
+
+
+def _find_plan_affected_managed_docs(
+    ctx: TaskContext,
+    req: AwPlanGateRequest,
+    repo: KdbRepository,
+) -> tuple[str, ...]:
+    """Read plan specs under req.plan_dir and match mentioned project paths to managed_docs.source_paths."""
+    plan_dir_raw = str(req.plan_dir).strip().replace("\\", "/").rstrip("/")
+    if not plan_dir_raw:
+        return ()
+    base_uri = plan_dir_raw if "://" in plan_dir_raw else f"project://{plan_dir_raw.lstrip('/')}"
+    mentioned: set[str] = set()
+    for fname in _list_plan_spec_filenames(ctx, base_uri):
+        file_uri = f"{base_uri}/{fname}"
+        try:
+            if not ctx.vfs.exists(file_uri):
+                continue
+            text = ctx.vfs.read_bytes(file_uri).decode("utf-8", errors="replace")
+        except Exception:
+            continue
+        for m in _PLAN_PATH_RE.finditer(text):
+            norm = _normalize_rel_candidate(m.group(1))
+            if norm:
+                mentioned.add(norm)
+    if not mentioned:
+        return ()
+
+    managed_rows, _ = repo.load_managed_doc_rows()
+    affected: list[str] = []
+    for doc in managed_rows:
+        if doc.status in ("deprecated", "archived"):
+            continue
+        try:
+            raw_sps = json.loads(doc.source_paths_json or "[]")
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(raw_sps, list):
+            continue
+        matched = False
+        for raw_sp in raw_sps:
+            if not isinstance(raw_sp, str):
+                continue
+            path_part, _, _ = raw_sp.partition("#")
+            sp_norm = _normalize_rel_candidate(path_part)
+            if not sp_norm:
+                continue
+            sp_pref = f"{sp_norm}/"
+            for mp in mentioned:
+                if mp == sp_norm or mp.startswith(sp_pref) or sp_norm.startswith(f"{mp}/"):
+                    matched = True
+                    break
+            if matched:
+                break
+        if matched:
+            affected.append(doc.file_path)
+    return tuple(affected)
+
+
+def _format_affected_docs_hint(affected: Sequence[str], *, cap: int = 6) -> str:
+    if not affected:
+        return ""
+    shown = ", ".join(affected[:cap])
+    ellipsis = ", ..." if len(affected) > cap else ""
+    return f"; 受波及託管文檔候選({len(affected)}): {shown}{ellipsis}"

@@ -42,6 +42,7 @@ context-init 四步熱啟動檢核表：
 - **預設方式（CLI）**：透過 `@{locale}("agent_tool.run_command")` 執行（Linux/macOS 若環境僅有 `python3` 可替換開頭 `python`）：
   - `@{task}("core.status")`（確認已安裝模組與工作區狀態）
   - `@{task}("agents-workflow.plan_status")`（取得活躍計畫清單與前沿狀態大綱）
+- **無 Daemon 按需就緒提醒**：若 `@{task}("core.status")` 顯示 `Daemon: offline (on-demand CLI ready)`（或 `cold CLI only`），代表無需啟動背景常駐進程，**所有 `ast` / `kdb` / `aw` CLI 指令皆可直接按需執行**。
 - **唯讀降級備援 (Read-Only Fallback)**：僅當專案工作區不存在 `yscb.py` 或環境無終端執行權限時，才改以宿主唯讀檢視工具列出 `@{path}("workflow.plans://")` 下之子目錄名稱掌握大綱。**嚴禁因裸指令 `yscb` 不在 PATH 而未試上方啟動指令即宣告 CLI 未就緒。**
 - **[!] 防膨脹紅線**：**嚴禁於本步驟讀取 `plan.md` 全文、各步階規格檔或 `handoff.md`**；待開發者後續明確指定接續計畫時，交由 @{skill}("continue") 精準載入。
 

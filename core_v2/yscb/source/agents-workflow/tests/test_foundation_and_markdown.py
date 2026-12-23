@@ -685,3 +685,41 @@ class TestAwVerifyMarkdownService(WorkspaceTestFixture):
             self.assertTrue(any(f.rule_id == "AW_SKILL_INVALID" and "kind" in f.message for f in v_out.findings))
             self.assertTrue(any(f.rule_id == "AW_SKILL_INVALID" and "trigger" in f.message for f in v_out.findings))
             self.assertTrue(any(f.rule_id == "AW_STEP_ID_INVALID" for f in v_out.findings))
+
+            # Valid kind='workflow' accepted by dev_validator with zero AW_SKILL_INVALID findings
+            ok_wf_mod = self.create_mock_source_module("ok_wf_kind_mod")
+            (ok_wf_mod / "contributes").mkdir(parents=True, exist_ok=True)
+            (ok_wf_mod / "assets" / "skills" / "workflow-demo").mkdir(parents=True, exist_ok=True)
+            (ok_wf_mod / "assets" / "skills" / "workflow-demo" / "SKILL.md").write_text(
+                "---\nname: workflow-demo\ndescription: Demo workflow skill.\n---\n\n# Demo\n",
+                encoding="utf-8",
+            )
+            (ok_wf_mod / "contributes" / "agents-workflow.json").write_text(
+                json.dumps(
+                    {
+                        "skills": {
+                            "workflow-demo": {
+                                "source": "module://ok_wf_kind_mod/assets/skills/workflow-demo",
+                                "kind": "workflow",
+                                "trigger": "hybrid",
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            v_ok_wf = assert_outcome_ok(
+                self,
+                cli.call(
+                    val_ref,
+                    DevCheckValidatorInput(
+                        module_id="ok_wf_kind_mod",
+                        source_root_uri="module.source://ok_wf_kind_mod",
+                        contributes_targets=("agents-workflow",),
+                    ),
+                ),
+            )
+            self.assertFalse(
+                any(f.rule_id == "AW_SKILL_INVALID" for f in v_ok_wf.findings),
+                f"Unexpected AW_SKILL_INVALID for kind='workflow': {v_ok_wf.findings}",
+            )
