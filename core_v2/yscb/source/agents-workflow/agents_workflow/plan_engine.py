@@ -42,6 +42,8 @@ from yscb.agents_workflow.sdk import (
 )
 
 from .builtins_plan_hooks import (
+    run_check_batch_plan,
+    run_check_batch_review,
     run_check_close,
     run_check_discuss,
     run_check_handoff,
@@ -54,6 +56,7 @@ from .builtins_plan_hooks import (
     run_check_revision,
     run_check_sub_plan,
     run_check_todo,
+    run_prepare_batch_plan,
     run_prepare_close,
     run_prepare_discuss,
     run_prepare_handoff,
@@ -389,6 +392,8 @@ def _invoke_prepare(ctx: TaskContext, task_id: TaskId, req: PlanPrepareRequest) 
         return run_prepare_close(ctx, req)
     if tid == "agents-workflow.prepare_research":
         return run_prepare_research(ctx, req)
+    if tid == "agents-workflow.prepare_batch_plan":
+        return run_prepare_batch_plan(ctx, req)
     ref = TaskRef(task_id=task_id, input_type=PlanPrepareRequest, output_type=PlanPrepareResult)
     out = ctx.call(ref, req)
     if not out.ok or out.value is None:
@@ -423,6 +428,10 @@ def _invoke_gate(ctx: TaskContext, task_id: TaskId, req: PlanGateRequest) -> Pla
         return run_check_research_challenge(ctx, req)
     if tid == "agents-workflow.check_research_conclude":
         return run_check_research_conclude(ctx, req)
+    if tid == "agents-workflow.check_batch_plan":
+        return run_check_batch_plan(ctx, req)
+    if tid == "agents-workflow.check_batch_review":
+        return run_check_batch_review(ctx, req)
     ref = TaskRef(task_id=task_id, input_type=PlanGateRequest, output_type=PlanGateResult)
     out = ctx.call(ref, req)
     if not out.ok or out.value is None:

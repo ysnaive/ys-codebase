@@ -828,3 +828,178 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             message="All queued steps passed (IDLE).",
         )
         self.assertNotIn("Note:", out_plain.render_text())
+
+    @e2e_test
+    @test_timeout(90000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_aw_batch_workflow_gates_deferred_issues_and_full_lifecycle(self) -> None:
+        rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
+        new_ref = TaskRef(TaskId("agents-workflow.plan_new"), PlanNewInput, PlanMutationOutput)
+        add_ref = TaskRef(TaskId("agents-workflow.plan_add"), PlanMutateStepsInput, PlanMutationOutput)
+        ins_ref = TaskRef(TaskId("agents-workflow.plan_insert"), PlanMutateStepsInput, PlanMutationOutput)
+        chk_ref = TaskRef(TaskId("agents-workflow.plan_check"), PlanSelectorInput, PlanCheckOutput)
+
+        with self.client() as cli:
+            assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
+            batch = assert_outcome_ok(self, cli.call(new_ref, PlanNewInput(slug="mega_batch", steps=("aw.batch",))))
+            self.assertEqual(batch.added_or_changed, ("aw.batch-plan", "aw.batch-review"))
+            pdir = self.sandbox.project_dir / "plans" / batch.plan_rel
+            bp_file = pdir / "batch_blueprint.md"
+            self.assertTrue(bp_file.is_file())
+
+            # 1) gate_batch_plan rejects residual template placeholders
+            c_ph = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=batch.plan_rel)))
+            self.assertEqual(c_ph.verdict, "FAIL")
+            self.assertTrue(any(i.category == "PLACEHOLDER" for i in c_ph.issues))
+
+            # 2) gate_batch_plan rejects empty §2 sub-plan table
+            bp_no_rows = (
+                "# 批次子計畫藍圖與授權契約 (Batch Blueprint)\n\n"
+                "> **建立日期**：2026-12-23\n> **狀態帳本**：[plan.md](./plan.md)\n\n"
+                "## 1. 批次總目標與範圍邊界 (Batch Goal & Scope)\n\n- 完成多子計畫批次交付。\n\n"
+                "## 2. 子計畫拆解與依賴拓撲 (Sub-Plans & Dependency Topology)\n\n"
+                "| 順序 | 子計畫 Slug | 預定工作流 | 交付目標摘要 | 前置依賴 |\n"
+                "| :---: | :--- | :--- | :--- | :--- |\n\n"
+                "## 3. 批次授權與雙軌熔斷協議 (Batch Waiver & Triage Policy)\n\n"
+                "- Blocking 立即停手轉 discuss；Non-Blocking 記 deferred_issues.md。\n\n"
+                "## 4. 批次藍圖簽核 (Blueprint Approval)\n\n"
+                "- [ ] 確認子計畫拆解清單、依賴拓撲、批次中繼停靠豁免授權與阻斷／非阻斷雙軌熔斷協議\n"
+            )
+            bp_file.write_text(bp_no_rows, encoding="utf-8")
+            c_no_rows = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=batch.plan_rel)))
+            self.assertEqual(c_no_rows.verdict, "FAIL")
+            self.assertTrue(any(i.category == "SUB_PLAN_TABLE" for i in c_no_rows.issues))
+
+            # 2b) English-renamed empty §2 table must still fail (no false-positive header count)
+            bp_en_empty = bp_no_rows.replace(
+                "| 順序 | 子計畫 Slug | 預定工作流 | 交付目標摘要 | 前置依賴 |",
+                "| # | Sub-Plan | Workflow | Summary | Dep |",
+            )
+            bp_file.write_text(bp_en_empty, encoding="utf-8")
+            c_en_empty = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=batch.plan_rel)))
+            self.assertEqual(c_en_empty.verdict, "FAIL")
+            self.assertTrue(any(i.category == "SUB_PLAN_TABLE" for i in c_en_empty.issues))
+
+            # 3) gate_batch_plan valid blueprint unchecked -> WAITING_APPROVAL; checked -> PASS & ADVANCE
+            bp_valid = bp_no_rows.replace(
+                "| :---: | :--- | :--- | :--- | :--- |\n",
+                "| :---: | :--- | :--- | :--- | :--- |\n| 01 | s1 | aw.discuss | 完成第一子計畫 | 無 |\n",
+            )
+            bp_file.write_text(bp_valid, encoding="utf-8")
+            c_bp_wait = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=batch.plan_rel)))
+            self.assertEqual(c_bp_wait.verdict, "IN_PROGRESS")
+            self.assertEqual(c_bp_wait.status_label, "WAITING_APPROVAL")
+            self.assertEqual(c_bp_wait.frontier_step, "aw.batch-plan")
+
+            bp_file.write_text(bp_valid.replace("- [ ]", "- [x]"), encoding="utf-8")
+            c_bp_pass = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=batch.plan_rel)))
+            self.assertEqual(c_bp_pass.passed_steps, ("aw.batch-plan",))
+            self.assertEqual(c_bp_pass.frontier_step, "aw.batch-review")
+            self.assertEqual(c_bp_pass.exit_code(), 0)
+
+            # 4) gate_batch_review rejects 0 sub-plans in plan.md
+            sum_file = pdir / "batch_summary.md"
+            sum_base = (
+                "# 批次總驗收與延後項裁決報告 (Batch Summary)\n\n"
+                "> **建立日期**：2026-12-23\n> **狀態帳本**：[plan.md](./plan.md)\n\n"
+                "## 1. 子計畫交付總覽 (Sub-Plan Deliverables Summary)\n\n"
+                "| 子計畫 | 採用工作流 | 最終狀態 | 交付摘要與驗證證據 |\n"
+                "| :--- | :--- | :---: | :--- |\n"
+                "| sub_01_s1 | aw.discuss | CLOSED | 完成需求對齊與驗證 |\n\n"
+                "## 2. 延後議題裁決清單 (Deferred Issues Disposition)\n\n"
+                "- **非阻斷延後項處置摘要**：無延後議題\n\n"
+                "## 3. 整體總結與後續建議 (Overall Summary & Follow-Up)\n\n"
+                "- 全部子計畫均已收斂。\n\n"
+                "## 4. 批次總驗收簽核 (Batch Acceptance Sign-Off)\n\n"
+                "- [ ] 確認全體子計畫交付成果與延後議題處置建議，准予完成批次總驗收\n"
+            )
+            sum_file.write_text(sum_base, encoding="utf-8")
+            c_no_sub = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=batch.plan_rel)))
+            self.assertEqual(c_no_sub.verdict, "FAIL")
+            self.assertTrue(any(i.category == "MISSING_SUB_PLANS" for i in c_no_sub.issues))
+
+            # 5) Insert aw.sub-plan@s1 ahead of aw.batch-review, complete sub_01_s1, and log DI-01 in deferred_issues.md
+            ins_out = assert_outcome_ok(
+                self, cli.call(ins_ref, PlanMutateStepsInput(nodes=("aw.sub-plan@s1",), plan=batch.plan_rel))
+            )
+            self.assertEqual(ins_out.added_or_changed, ("aw.sub-plan@s1#01",))
+            sub1_rel = f"{batch.plan_rel}/sub_01_s1"
+            assert_outcome_ok(self, cli.call(add_ref, PlanMutateStepsInput(nodes=("aw.discuss", "aw.close"), plan=sub1_rel)))
+            (pdir / "sub_01_s1" / "discuss_init.md").write_text(
+                "# 討論\n\n## 1. 背景與問題定義\nSub1 scope.\n\n## 2. 決策紀錄與確認清單\n- [x] Done.\n",
+                encoding="utf-8",
+            )
+            c_sub1 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=sub1_rel)))
+            self.assertEqual(c_sub1.plan_state, "CLOSED")
+
+            # 5b) Empty deferred_issues.md with English headers does not block "無延後議題"; empty §3 must fail
+            (pdir / "deferred_issues.md").write_text(
+                "# Deferred Issues\n\n## 1. List\n\n| ID | Sub | Summary | Basis | Action |\n| :---: | :--- | :--- | :--- | :--- |\n",
+                encoding="utf-8",
+            )
+            sum_file.write_text(sum_base.replace("- 全部子計畫均已收斂。", ""), encoding="utf-8")
+            c_empty_s3 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=batch.plan_rel)))
+            self.assertEqual(c_empty_s3.passed_steps, ("aw.sub-plan@s1#01",))
+            self.assertEqual(c_empty_s3.verdict, "FAIL")
+            self.assertTrue(any(i.category == "EMPTY" for i in c_empty_s3.issues))
+
+            sum_file.write_text(sum_base, encoding="utf-8")
+            c_empty_di_ok = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=batch.plan_rel)))
+            self.assertEqual(c_empty_di_ok.verdict, "IN_PROGRESS")
+            self.assertEqual(c_empty_di_ok.status_label, "WAITING_APPROVAL")
+
+            # 5c) Partial placeholder in deferred_issues.md must fail instead of being silently dropped
+            (pdir / "deferred_issues.md").write_text(
+                "# 非阻斷延後議題清單 (Deferred Issues)\n\n"
+                "## 1. 非阻斷延後項總覽表\n\n"
+                "| 編號 | 來源子計畫 | 異常摘要 | 非阻斷判定依據 | 建議處置 |\n"
+                "| :---: | :--- | :--- | :--- | :--- |\n"
+                "| DI-01 | sub_01_s1 | 次要提示文字可微調 | [待填寫] | 記入 TODO |\n",
+                encoding="utf-8",
+            )
+            c_partial_ph = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=batch.plan_rel)))
+            self.assertEqual(c_partial_ph.verdict, "FAIL")
+            self.assertTrue(any(i.category == "PLACEHOLDER" for i in c_partial_ph.issues))
+
+            (pdir / "deferred_issues.md").write_text(
+                "# 非阻斷延後議題清單 (Deferred Issues)\n\n"
+                "## 1. 非阻斷延後項總覽表\n\n"
+                "| 編號 | 來源子計畫 | 異常摘要 | 非阻斷判定依據 | 建議處置 |\n"
+                "| :---: | :--- | :--- | :--- | :--- |\n"
+                "| DI-01 | sub_01_s1 | 次要提示文字可微調 | 不影響後續子計畫 | 記入 TODO |\n",
+                encoding="utf-8",
+            )
+
+            # 6) gate_batch_review rejects batch_summary.md claiming none or only matching DI-010 substring
+            c_miss_di = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=batch.plan_rel)))
+            self.assertEqual(c_miss_di.verdict, "FAIL")
+            self.assertEqual(c_miss_di.frontier_step, "aw.batch-review")
+            self.assertTrue(any(i.category == "DEFERRED_DISPOSITION" for i in c_miss_di.issues))
+
+            sum_file.write_text(
+                sum_base.replace("- **非阻斷延後項處置摘要**：無延後議題", "- **DI-010**：無關編號不應誤匹配目標延後項。"),
+                encoding="utf-8",
+            )
+            c_miss_id = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=batch.plan_rel)))
+            self.assertEqual(c_miss_id.verdict, "FAIL")
+            self.assertTrue(any(i.category == "DEFERRED_DISPOSITION" and "DI-01" in i.message for i in c_miss_id.issues))
+
+            # 7) Cover DI-01 -> WAITING_APPROVAL -> check [x] -> IDLE -> aw.close -> CLOSED
+            sum_with_di = sum_base.replace(
+                "- **非阻斷延後項處置摘要**：無延後議題",
+                "- **DI-01**：來源 `sub_01_s1`，建議記入 TODO 延後微調。",
+            )
+            sum_file.write_text(sum_with_di, encoding="utf-8")
+            c_rev_wait = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=batch.plan_rel)))
+            self.assertEqual(c_rev_wait.verdict, "IN_PROGRESS")
+            self.assertEqual(c_rev_wait.status_label, "WAITING_APPROVAL")
+
+            sum_file.write_text(sum_with_di.replace("- [ ]", "- [x]"), encoding="utf-8")
+            c_rev_idle = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=batch.plan_rel)))
+            self.assertEqual(c_rev_idle.plan_state, "IDLE")
+            self.assertEqual(c_rev_idle.passed_steps, ("aw.batch-review",))
+
+            assert_outcome_ok(self, cli.call(add_ref, PlanMutateStepsInput(nodes=("aw.close",), plan=batch.plan_rel)))
+            c_closed = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=batch.plan_rel)))
+            self.assertTrue(c_closed.completed)
+            self.assertEqual(c_closed.plan_state, "CLOSED")

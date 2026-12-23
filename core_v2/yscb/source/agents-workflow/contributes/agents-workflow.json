@@ -49,6 +49,18 @@
     "todo": {
       "source": "module://agents-workflow/assets/templates/todo.tmpl.md",
       "description": "Monotonic TODO-XX backlog template"
+    },
+    "batch_blueprint": {
+      "source": "module://agents-workflow/assets/templates/batch_blueprint.tmpl.md",
+      "description": "Batch sub-plan blueprint, waiver authorization, and dual-track triage template"
+    },
+    "batch_summary": {
+      "source": "module://agents-workflow/assets/templates/batch_summary.tmpl.md",
+      "description": "Batch final acceptance summary and deferred issues disposition template"
+    },
+    "deferred_issues": {
+      "source": "module://agents-workflow/assets/templates/deferred_issues.tmpl.md",
+      "description": "Non-blocking deferred issues log (DI-XX) for aw.batch sub-plan cruising"
     }
   },
   "skills": {
@@ -89,7 +101,8 @@
         "ab-eval-guide.md": "module://agents-workflow/assets/skills/skill-optimizer/references/ab-eval-guide.md"
       }
     },
-    "workflow-research": { "source": "module://agents-workflow/assets/skills/workflow-research", "kind": "workflow", "trigger": "hybrid" }
+    "workflow-research": { "source": "module://agents-workflow/assets/skills/workflow-research", "kind": "workflow", "trigger": "hybrid" },
+    "workflow-batch": { "source": "module://agents-workflow/assets/skills/workflow-batch", "kind": "workflow", "trigger": "hybrid" }
   },
   "tokens": {
     "PROJECT_ROLE_AND_BOUNDARIES": { "description": "Project role and workspace scope boundaries" },
@@ -331,6 +344,25 @@
       "standalone": false,
       "refs": { "skills": ["plan"], "docs": ["skill://plan/references/research.md"] },
       "gates": ["agents-workflow.check_research_conclude"]
+    },
+    "aw.batch-plan": {
+      "title": "批次子計畫藍圖與授權契約",
+      "summary": "拆解多項子計畫、依賴拓撲與批次免逐站停靠授權並等待簽核",
+      "param": "none",
+      "standalone": false,
+      "refs": { "skills": ["plan"], "docs": ["skill://plan/references/batch_plan.md"] },
+      "outputs": [{ "path": "batch_blueprint.md", "template": "template://batch_blueprint.tmpl.md" }],
+      "prepare": "agents-workflow.prepare_batch_plan",
+      "gates": ["agents-workflow.check_batch_plan"]
+    },
+    "aw.batch-review": {
+      "title": "批次總驗收與延後項裁決",
+      "summary": "彙整全體子計畫交付與非阻斷延後議題清單並進行最終簽核",
+      "param": "none",
+      "standalone": false,
+      "refs": { "skills": ["plan"], "docs": ["skill://plan/references/batch_review.md"] },
+      "outputs": [{ "path": "batch_summary.md", "template": "template://batch_summary.tmpl.md" }],
+      "gates": ["agents-workflow.check_batch_review"]
     }
   },
   "workflows": {
@@ -345,6 +377,15 @@
         "aw.research-analyze",
         "aw.research-challenge",
         "aw.research-conclude"
+      ]
+    },
+    "aw.batch": {
+      "title": "長任務批次自治工作流",
+      "summary": "雙錨點（aw.batch-plan → 動態插隊 aw.sub-plan@... → aw.batch-review）與阻斷／非阻斷雙軌熔斷協議之領域無關長任務批次流",
+      "param": "none",
+      "chain": [
+        "aw.batch-plan",
+        "aw.batch-review"
       ]
     }
   }

@@ -152,7 +152,7 @@
     {
       "token": "AGENTS_SKILL_ROUTING",
       "mode": "below",
-      "const": "| **探索源碼結構、查閱大檔類別簽名與行號、切取符號部位、追蹤呼叫／繼承／影響面或刪碼前引用審計** *(調用 `@{locale}(\"agent_tool.view_file\")` / `@{locale}(\"agent_tool.grep_search\")` 探索源碼前)* | `@{skill}(\"manual-ast\")` |"
+      "const": "| **探索源碼結構、查閱大檔類別簽名與行號、切取符號部位、追蹤呼叫／繼承／影響面或刪碼前引用審計** *(調用 `@{locale}(\"agent_tool.view_file\")`、`@{locale}(\"agent_tool.grep_search\")` 或終端 `find`/`grep` 探索源碼前)* | `@{skill}(\"manual-ast\")` |"
     },
     {
       "token": "WORKFLOW_RESEARCH_SPECIALIZATIONS",

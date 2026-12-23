@@ -38,6 +38,7 @@
 | 任務情境、業務意圖與原生工具調用攔截 | 強制觸發之技能 |
 | :--- | :--- |
 | **涉及新任務立項、技術／架構調研報告落檔、計畫編排、步階流轉或 `plans/` 帳本操作（嚴禁將計畫／調研寫入 IDE 私有暫存目錄）** | `@{skill}("plan")` |
+| **透過終端工具執行任何 `yscb` CLI 指令前，或查詢子命令語法與 `[SAFE]`/`[CONDITIONAL]`/`[GATED]` 權限等級** *(調用 `@{locale}("agent_tool.run_command")` 執行 `yscb` 前)* | `@{skill}("manual-yscb-cli")` |
 @{slot}("AGENTS_SKILL_ROUTING")
 
 > [!NOTE]

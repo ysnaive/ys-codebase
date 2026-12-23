@@ -5,9 +5,11 @@ description: 透過 AST 2.0 零鎖單檔大綱（outline）、結構化部位無
 
 # 程式碼結構與符號圖譜探索 (`manual-ast`)
 
-透過 `ast` 2.0（L0 零鎖即時大綱／無損部位切片 + L1 全倉確定性符號圖譜）執行**三段式讀碼漏斗**：先定位符號座標，再以 `outline` 或 `slice -p skeleton` 掌握檔案骨架與真實行號，最後精準切片或區段讀取，嚴格杜絕重複整檔盲讀與上下文膨脹。
+透過 `ast` 2.0（L0 零鎖即時大綱／無損部位切片 + L1 全倉確定性符號圖譜）執行**分層讀碼漏斗**：未知檔案路徑或概念時優先語意定位候選座標，再以 `outline` 或 `slice -p skeleton` 掌握檔案骨架與真實行號，最後精準切片或區段讀取，嚴格杜絕重複整檔盲讀與上下文膨脹。
 
-## 1. 意圖路由與三段式探索漏斗 (Intent Routing Matrix)
+## 1. 意圖路由與分層探索漏斗 (Intent Routing Matrix)
+
+@{slot}("MANUAL_AST_TOOLS")
 
 | 探索階段 / 意圖 | 標準動作（單一反射） | 禁止事項 |
 | :--- | :--- | :--- |
@@ -21,8 +23,6 @@ description: 透過 AST 2.0 零鎖單檔大綱（outline）、結構化部位無
 | **刪碼前跨空間全引用防線 (`refs`)** | `@{task}("ast.refs") "<selector>"`（一次展開 `CALLS/INHERITS/IMPLEMENTS/IMPORTS/REFERENCES`） | 嚴禁僅憑 `callers == 0` 直接刪除符號 |
 | **通用有向圖遍歷與懸空呼叫審計 (`traverse`)** | `@{task}("ast.traverse_edges") "<selector>" [-d in\|out\|both] [-k ...] [--status-filter unresolved]` | 嚴禁忽略懸空引用邊 |
 | **巨型函式體檢與孤兒死碼初篩 (`find`)** | `@{task}("ast.query_nodes") --min-lines <N>` / `@{task}("ast.query_nodes") --orphans-only` | 嚴禁未經雙重查證即將孤兒清單直接定罪刪除 |
-
-@{slot}("MANUAL_AST_TOOLS")
 
 ## 2. 確定性符號定址與索引狀態速查
 

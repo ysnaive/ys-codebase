@@ -25,7 +25,12 @@ description: 執行結構化技術／架構調研與多方案權衡分析，產�
 ## 啟動與推進方式
 
 1. 先遵循 @{skill}("plan") 盤點活躍計畫：新建容器執行 `@{task}("agents-workflow.plan_new") <slug> -s <wf_id>@<topic> --model "<Model>"`；既有計畫原地延續執行 `@{task}("agents-workflow.plan_add") <wf_id>@<topic> --model "<Model>"`。
-2. 進入前沿步階前精讀 `Guide:`（`@{path}("skill://plan/references/research.md")` 及領域差量手冊），逐節落檔 `R{NN}_{topic}.md` 並以 `@{task}("agents-workflow.plan_check")` 過站。
+@{if.begin}(module="knowledge-db", has_skill="manual-kdb")
+2. **語意檢索起手（先定位文檔與資產，嚴禁盲掃）**：展開探索與 §2 取證前，優先遵循 @{skill}("manual-kdb") 執行 `@{task}("knowledge-db.search") "<命題關鍵詞>" --ftype=md`（必要時補以 `-s` 檢索相關資產及 `@{task}("knowledge-db.means") "<術語>"` 對齊專有名詞），精準鎖定權威文檔與座標後再精讀，嚴禁未檢索直接跨目錄掃描。
+@{if.else}()
+2. **先檢索定位再精讀**：展開探索與 §2 取證前，先透過專案既有關鍵字／語意檢索工具鎖定權威文檔與目標座標再精讀，避免無目標全倉盲掃。
+@{if.end}()
+3. 進入前沿步階前精讀 `Guide:`（`@{path}("skill://plan/references/research.md")` 及領域差量手冊），逐節落檔 `R{NN}_{topic}.md` 並以 `@{task}("agents-workflow.plan_check")` 過站。
 
 ## 常見踩坑指南 (Gotchas)
 

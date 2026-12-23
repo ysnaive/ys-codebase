@@ -5,12 +5,13 @@ description: 針對存量業務源碼執行五維度診斷（D1~D5）、業務�
 
 # 存量代碼五維度診斷與無損重構器 (`code-optimizer`)
 
-本技能基於純 2.0 `Plan × Step × Workflow` 骨架，針對**既有業務生產源碼**執行「前置三維度定錨 → `code.research@code-opt` 五維度診斷落檔 → 三出口裁決 → 原地追加 `aw.revision` / `code.full` 執行外科手術式無損重構 → `aw.close` 結案」。所有帳本（`plan.md`）與過站門禁遵循 @{skill}("plan") 與 `@{path}("standard://CodeQualityStandards.md")`。
+本技能基於純 2.0 `Plan × Step × Workflow` 骨架，針對**既有業務生產源碼**執行「前置三維度定錨 → `code.research@code-opt` 五維度診斷落檔 → 三出口裁決 → 按規模分流 `aw.revision` / `code.full` / `aw.batch` 執行外科手術式無損重構 → `aw.close` 結案」。所有帳本（`plan.md`）與過站門禁遵循 @{skill}("plan") 與 `@{path}("standard://CodeQualityStandards.md")`。
 
 ## 1. 觸發邊界與四大紅線
 
 - **純手動觸發（B-Strict）**：僅於開發者顯式呼叫 @{skill}("code-optimizer") 時啟動，**嚴禁於一般功能開發中途自動攔截**。
 - **正交邊界**：自動化測試集純化改用 @{skill}("test-optimizer") / @{skill}("standards-testing")；Agent 技能重構改用 @{skill}("skill-optimizer")；含新功能或改變外部行為之需求改走 @{skill}("plan")。
+- **禁於子計畫重複嵌套前置診斷**：若上游審計報告（如 `R01_code-opt.md`）或 `aw.batch` 批次藍圖已核定修復清單，各子計畫執行重構時直接引用 [diagnostic-matrix.md](./references/diagnostic-matrix.md)、[refactoring-playbook.md](./references/refactoring-playbook.md) 與 @{skill}("standards-testing") 實施，**嚴禁**在每個子計畫重複嵌套 `code.research@code-opt`。
 - **防過度設計四大紅線**（詳見 `@{path}("standard://CodeQualityStandards.md")`）：
   1. **100% 行為與錯誤語意等價**：嚴禁偷渡功能變更，不得把顯式異常改為靜默空值。
   2. **禁教條設計模式**：百行內直觀邏輯禁堆抽象工廠或空代理層，優先純函式、衛語句與分派表。
@@ -24,7 +25,7 @@ code-optimizer 四步檢核表：
 - [ ] 步驟 1：前置定錨（確認包含式範圍、Mode A/B 生命週期與執行軌道，嚴禁臆測）並啟動 code.research@code-opt
 - [ ] 步驟 2：先讀 exploration-and-delegation.md 與 diagnostic-matrix.md，執行 D1~D5 診斷與 manual-ast refs + grep 死代碼雙重查證，落檔 R01_code-opt.md 並跑 @{task}("agents-workflow.plan_check")
 - [ ] 步驟 3：於 aw.research-conclude 呈遞診斷與三出口裁決卡，立即 End Turn 等待拍板
-- [ ] 步驟 4：(出口 ①) 原地 plan add aw.revision 或 code.full，讀 refactoring-playbook.md 執行 S1~S6 無損重構、回歸測試與量化對照，最終 aw.close 結案（出口 ②/③ 則依決議落帳並 aw.close）
+- [ ] 步驟 4：(出口 ①) 按規模三級分流（<= 100 LOC 走 aw.revision／單模組深度重構走 code.full／跨多模組或大量清單走 aw.batch 拆分子計畫），讀 refactoring-playbook.md 執行 S1~S6 無損重構、回歸測試與量化對照，最終 aw.close 結案（出口 ②/③ 則依決議落帳並 aw.close）
 ```
 
 ### 步驟 1：前置三維度定錨與立項 (`Scope, Lifecycle & Track Gate`)
@@ -55,14 +56,14 @@ code-optimizer 四步檢核表：
 - **產出文件**：`plans/{plan_name}/R{NN}_code-opt.md`（帳本：`plan.md`）
 - **定錨基準**：範圍 `[全專案/模組/檔案]` ｜ 模式 `[Mode A/Mode B]`
 - **診斷摘要**：P0 `[X]` 項、P1 `[Y]` 項、P2 `[Z]` 項（核心瓶頸與 S1~S6 處方；若 P0=0 且 P1=0 註明已達最佳內聚度）
-- **流轉出口**：① 原地追加實施（`plan add aw.revision` / `code.full` / Umbrella）｜② 轉入 @{skill}("roadmap") 或 @{skill}("todo")｜③ 維持現狀結案（`plan add aw.close`）
+- **流轉出口**：① 立即實施（`aw.revision` / `code.full` / `aw.batch`）｜② 轉入 @{skill}("roadmap") 或 @{skill}("todo")｜③ 維持現狀結案（`plan add aw.close`）
 - **待確認事項**：請確認診斷結論並裁決流轉出口（① / ② / ③）？
 ```
 
 ### 步驟 4：原地升級、S1~S6 無損手術與量化驗收
 
 獲開發者拍板 **出口 ①** 並勾選 `§5` 確認項後：
-1. **按影響尺度原地追加步階**：單步 `<= 100 LOC`、0 公開 API 變更且 0 跨模組新依賴執行 `@{task}("agents-workflow.plan_add") aw.revision`；單模組深度重構、涉及 `S6` 拆檔或 `> 100 LOC` 執行 `@{task}("agents-workflow.plan_add") code.full`；跨多模組重構拆母傘 `aw.sub-plan`（`sub_XX`）。
+1. **按影響尺度三級分流**：單步 `<= 100 LOC`、0 公開 API 變更且 0 跨模組新依賴原地執行 `@{task}("agents-workflow.plan_add") aw.revision`；單模組深度重構、涉及 `S6` 拆檔或 `> 100 LOC` 原地執行 `@{task}("agents-workflow.plan_add") code.full`；跨多模組或大量診斷清單改走 **`aw.batch`**（`@{task}("agents-workflow.plan_new") <batch_slug> -s aw.batch` 或原地追加 `aw.batch`），按數量級與類型拆分子計畫批次巡航。
 2. **讀取 [references/refactoring-playbook.md](./references/refactoring-playbook.md)**，以 `@{locale}("agent_tool.file_edit")` 執行 `S1~S6` 無損重構，同步更新測試替身（`Dummy*`/`Mock*`）與調用端。
 3. **防截斷驗收、全量回歸與 `aw.close` 結案**：以 `git status --short` 與 `git diff --stat` 取代未分頁巨型 diff；遵循 @{skill}("standards-testing") 透過 `@{locale}("agent_tool.run_command")` 跑通全量回歸（100% Passed），於結案報告附上 **Before / After 結構量化對照表**，確認無後續修訂後追加並過站 `aw.close` 完成結案。
 

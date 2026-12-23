@@ -45,6 +45,8 @@ from agents_workflow.builtins_macros import (
     eval_macro_workflows_catalog,
 )
 from agents_workflow.builtins_plan_hooks import (
+    run_check_batch_plan,
+    run_check_batch_review,
     run_check_close,
     run_check_discuss,
     run_check_handoff,
@@ -57,6 +59,7 @@ from agents_workflow.builtins_plan_hooks import (
     run_check_revision,
     run_check_sub_plan,
     run_check_todo,
+    run_prepare_batch_plan,
     run_prepare_close,
     run_prepare_discuss,
     run_prepare_handoff,
@@ -297,6 +300,18 @@ class AgentsWorkflowModule(Module):
     @task(name="check_research_conclude", summary="Gate hook for aw.research-conclude", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def check_research_conclude(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
         return run_check_research_conclude(ctx, req)
+
+    @task(name="prepare_batch_plan", summary="Prepare hook for aw.batch-plan", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def prepare_batch_plan(self, req: PlanPrepareRequest, ctx: TaskContext) -> PlanPrepareResult:
+        return run_prepare_batch_plan(ctx, req)
+
+    @task(name="check_batch_plan", summary="Gate hook for aw.batch-plan", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_batch_plan(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_batch_plan(ctx, req)
+
+    @task(name="check_batch_review", summary="Gate hook for aw.batch-review", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def check_batch_review(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
+        return run_check_batch_review(ctx, req)
 
     @on_event(CONFIG_CHANGED_EVENT)
     @task(name="on_config_changed", summary="Re-materialize workflow assets after config change", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=RELEASE_LOCK, concurrency=ConcurrencyMode.SERIALIZE)

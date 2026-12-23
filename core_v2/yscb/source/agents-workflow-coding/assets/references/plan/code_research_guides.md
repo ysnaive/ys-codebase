@@ -10,6 +10,9 @@
 
 - **守門硬條件 (`gate_r_verify_api`)**：必須於 `## 2.` 內建立標題包含 **`API`** 關鍵字之子節（建議命名：`### 2.2 內外部實際 API 與源碼基線核實`），不得含佔位符。
 - **核心查證動作**：
+@{if.begin}(module="knowledge-db", has_skill="manual-kdb")
+  - **跨空間語意與既有文檔起手（`knowledge-db`）**：進入源碼核實前，先遵循 @{skill}("manual-kdb") 執行 `@{task}("knowledge-db.search") "<命題關鍵詞>" --ftype=md` 與跨空間 `@{task}("knowledge-db.search") "<關鍵詞>" [-s]` 鎖定相關設計文檔、歷史決策與候選源碼熱區，再銜接下方 AST 符號核實。
+@{if.end}()
   1. **內部既有資產盤點**：遵循 @{skill}("manual-ast") 透過 `@{task}("ast.query_nodes")`、`@{task}("ast.outline")` 與 `@{task}("ast.slice_parts")` 搭配全文查詢盤點倉庫內可復用之既有類別、工具函式與組態契約，杜絕未查先造輪子。
   2. **外部／標準庫實證**：核實第三方套件或標準庫在當前執行環境之真實函式簽名、預設值、版本行為與例外語意，嚴禁憑記憶臆測。
 - **100% 生產零污染與受控實驗分流鐵律**：

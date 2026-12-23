@@ -1,4 +1,4 @@
-"""Built-in generic (scaffold_outputs/check_outputs) and 9 domain-agnostic aw.* plan hook @tasks."""
+"""Built-in generic (scaffold_outputs/check_outputs) and 12 domain-agnostic aw.* plan hook @tasks."""
 
 from __future__ import annotations
 
@@ -46,7 +46,16 @@ _SUB_DIR_SLUG_RE: Final[re.Pattern[str]] = re.compile(r"^sub_(\d{2})_(.+)$")
 _SLUG_CLEAN_RE: Final[re.Pattern[str]] = re.compile(r"[^a-zA-Z0-9_-]+")
 _TODO_NUM_RE: Final[re.Pattern[str]] = re.compile(r"^(?:TODO-)?(\d+)$")
 _UNCHECKED_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[ \]\s+", re.MULTILINE)
+_CHECKED_BOX_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[xX]\]\s+", re.MULTILINE)
 _EMPTY_FIELD_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\*\*([^*]+)\*\*[：:]\s*$")
+_TABLE_SEP_CELL_RE: Final[re.Pattern[str]] = re.compile(r"^:?-{2,}:?$")
+_DI_ID_RE: Final[re.Pattern[str]] = re.compile(r"\bDI-\d{2,}\b")
+_FENCE_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"(?m)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$", re.DOTALL)
+_HTML_COMMENT_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"<!--.*?-->", re.DOTALL)
+_NO_DEFERRED_ONLY_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:[-*]\s+)?(?:\*\*[^*]+\*\*[：:]\s*)?(?:無延後議題|無待審計項目|無|none|n/a)[。.\s]*$",
+    re.IGNORECASE,
+)
 
 
 def _scan_placeholders_and_comments(
@@ -951,3 +960,329 @@ def run_check_close(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     if issues:
         return PlanGateResult(status="FAIL", files=(), issues=tuple(issues))
     return PlanGateResult(status="PASS", summary="完成計畫結案守門", files=())
+
+
+def _extract_h2_body_fallback(text: str, section_num: str) -> Optional[str]:
+    """Extract H2 section body by numeric prefix when template verification is unavailable."""
+    m = re.search(rf"^##\s+{re.escape(section_num)}\..*?$", text, re.MULTILINE)
+    if m is None:
+        return None
+    after = text[m.end() :]
+    nxt = re.search(r"^##\s+", after, re.MULTILINE)
+    return after[: nxt.start()] if nxt is not None else after
+
+
+def _meaningful_body_lines(section_text: str) -> tuple[str, ...]:
+    """Return non-empty content lines excluding fenced code blocks, HTML comments, blockquotes, and rules."""
+    cleaned = _HTML_COMMENT_STRIP_RE.sub("", _FENCE_STRIP_RE.sub("", section_text))
+    lines: list[str] = []
+    for raw_ln in cleaned.splitlines():
+        s = raw_ln.strip()
+        if not s or s.startswith(">") or s in ("---", "***", "___"):
+            continue
+        lines.append(s)
+    return tuple(lines)
+
+
+def _is_md_table_separator(line: str) -> bool:
+    """Return True if a stripped Markdown pipe line is a table header separator row."""
+    if not (line.startswith("|") and line.endswith("|")):
+        return False
+    cells = [c.strip() for c in line[1:-1].split("|")]
+    non_empty = [c for c in cells if c]
+    return bool(non_empty) and all(_TABLE_SEP_CELL_RE.match(c) is not None for c in non_empty)
+
+
+def _iter_md_table_data_rows(lines: list[str] | tuple[str, ...]) -> tuple[tuple[str, list[str]], ...]:
+    """Extract only Markdown table body rows strictly following a table separator line."""
+    rows: list[tuple[str, list[str]]] = []
+    in_body = False
+    n = len(lines)
+    for i, ln in enumerate(lines):
+        if not (ln.startswith("|") and ln.endswith("|")):
+            in_body = False
+            continue
+        if _is_md_table_separator(ln):
+            in_body = True
+            continue
+        if i + 1 < n and _is_md_table_separator(lines[i + 1]):
+            in_body = False
+            continue
+        if in_body:
+            rows.append((ln, [c.strip() for c in ln[1:-1].split("|")]))
+    return tuple(rows)
+
+
+def _count_sub_plan_table_rows(sec2_text: str) -> int:
+    """Count concrete Markdown table data rows in batch_blueprint.md §2."""
+    count = 0
+    for _ln, cells in _iter_md_table_data_rows(_meaningful_body_lines(sec2_text)):
+        non_empty = [c for c in cells if c.strip("`*_—- ")]
+        if len(non_empty) >= 2:
+            count += 1
+    return count
+
+
+def _inspect_deferred_issues_file(ctx: TaskContext, plan_dir: SemanticUri) -> tuple[bool, tuple[str, ...], bool]:
+    """Inspect optional deferred_issues.md for concrete entries, DI-XX IDs, and partial placeholders."""
+    di_uri = plan_dir.join("deferred_issues.md")
+    if not ctx.vfs.exists(di_uri):
+        return (False, (), False)
+    raw = ctx.vfs.read_text(di_uri)
+    cleaned = _HTML_COMMENT_STRIP_RE.sub("", _FENCE_STRIP_RE.sub("", raw))
+    lines = [ln.strip() for ln in cleaned.splitlines()]
+    di_ids: list[str] = []
+    has_content = False
+    has_partial_placeholder = False
+
+    def _record_ids(text_wo_ph: str) -> None:
+        for m in _DI_ID_RE.finditer(text_wo_ph):
+            if m.group(0) not in di_ids:
+                di_ids.append(m.group(0))
+
+    in_table_body = False
+    n = len(lines)
+    for i, s in enumerate(lines):
+        if not s or s.startswith("#") or s.startswith(">") or s in ("---", "***", "___"):
+            in_table_body = False
+            continue
+        if s.startswith("|") and s.endswith("|"):
+            if _is_md_table_separator(s):
+                in_table_body = True
+                continue
+            if i + 1 < n and _is_md_table_separator(lines[i + 1]):
+                in_table_body = False
+                continue
+            if not in_table_body:
+                continue
+            has_ph = _PLACEHOLDER_RE.search(s) is not None
+            wo_ph = _PLACEHOLDER_RE.sub("", s)
+            cells = [c.strip() for c in wo_ph[1:-1].split("|")]
+            concrete = [c for c in cells if c.strip("`*_—- ")]
+            if not concrete or all(_NO_DEFERRED_ONLY_RE.match(c) is not None for c in concrete):
+                continue
+            has_content = True
+            if has_ph:
+                has_partial_placeholder = True
+            _record_ids(wo_ph)
+            continue
+        in_table_body = False
+        has_ph = _PLACEHOLDER_RE.search(s) is not None
+        wo_ph = _PLACEHOLDER_RE.sub("", s).strip(" -*•\t")
+        if not wo_ph or _NO_DEFERRED_ONLY_RE.match(wo_ph) is not None:
+            continue
+        has_content = True
+        if has_ph:
+            has_partial_placeholder = True
+        _record_ids(wo_ph)
+    return (has_content, tuple(di_ids), has_partial_placeholder)
+
+
+def run_prepare_batch_plan(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepareResult:
+    """Prepare hook for aw.batch-plan: scaffold batch_blueprint.md from template."""
+    fname = "batch_blueprint.md"
+    bp_uri = req.plan_dir.join(fname)
+    if not ctx.vfs.exists(bp_uri):
+        tmpl_uri = req.outputs[0].template if req.outputs else "template://batch_blueprint.tmpl.md"
+        body = _read_template_or_fallback(
+            ctx,
+            tmpl_uri,
+            (
+                "# 批次子計畫藍圖與授權契約 (Batch Blueprint)\n\n"
+                f"> **建立日期**：{utc_now_label()}\n"
+                "> **狀態帳本**：[plan.md](./plan.md)\n\n"
+                "## 1. 批次總目標與範圍邊界 (Batch Goal & Scope)\n\n- **批次總目標**：[待填寫]\n\n"
+                "## 2. 子計畫拆解與依賴拓撲 (Sub-Plans & Dependency Topology)\n\n"
+                "| 順序 | 子計畫 Slug | 預定工作流 | 交付目標摘要 | 前置依賴 |\n"
+                "| :---: | :--- | :--- | :--- | :--- |\n"
+                "| 01 | [待填寫：sub_slug] | [待填寫] | [待填寫] | 無 |\n\n"
+                "## 3. 批次授權與雙軌熔斷協議 (Batch Waiver & Triage Policy)\n\n"
+                "- **阻斷性／非阻斷性紅線**：[待填寫]\n\n"
+                "## 4. 批次藍圖簽核 (Blueprint Approval)\n\n"
+                "- [ ] 確認子計畫拆解清單、依賴拓撲、批次中繼停靠豁免授權與阻斷／非阻斷雙軌熔斷協議\n"
+            ),
+        )
+        ctx.vfs.write_text(bp_uri, body)
+    return PlanPrepareResult(resolved_param=None, summary="批次子計畫藍圖與授權契約", files=(fname,))
+
+
+def run_check_batch_plan(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Gate hook for aw.batch-plan: verify batch_blueprint.md structure, sub-plan rows, waiver policy, and sign-off."""
+    fname = "batch_blueprint.md"
+    bp_uri = req.plan_dir.join(fname)
+    if not ctx.vfs.exists(bp_uri):
+        return PlanGateResult(status="NOT_STARTED", files=(fname,))
+    tpl_u = SemanticUri("template", "batch_blueprint.tmpl.md")
+    warnings: tuple[PlanGateIssue, ...] = ()
+    if ctx.vfs.exists(tpl_u):
+        md_res = verify_markdown_document(ctx, VerifyMarkdownInput(file_uri=bp_uri, template_uri=tpl_u, check_portability=True))
+        warnings = md_res.warnings
+        if md_res.issues:
+            return PlanGateResult(status="FAIL", files=(fname,), issues=(*md_res.issues, *warnings))
+        sec1, sec2 = md_res.section_bodies.get("1", ""), md_res.section_bodies.get("2", "")
+        sec3, sec4 = md_res.section_bodies.get("3", ""), md_res.section_bodies.get("4", "")
+        unchecked_cnt = md_res.unchecked_count
+    else:
+        raw_txt = ctx.vfs.read_text(bp_uri)
+        scan_issues = _scan_placeholders_and_comments(ctx, fname, raw_txt)
+        if scan_issues:
+            return PlanGateResult(status="FAIL", files=(fname,), issues=scan_issues)
+        secs = {k: _extract_h2_body_fallback(raw_txt, k) for k in ("1", "2", "3", "4")}
+        missing = [k for k, v in secs.items() if v is None]
+        if missing:
+            return PlanGateResult(
+                status="FAIL",
+                files=(fname,),
+                issues=(PlanGateIssue(fname, "SECTION_STRUCTURE", f"Missing required section(s): {', '.join(missing)}.", f"Restore all 4 required H2 sections in {fname}."),),
+            )
+        sec1, sec2, sec3, sec4 = secs["1"] or "", secs["2"] or "", secs["3"] or "", secs["4"] or ""
+        unchecked_cnt = len(_UNCHECKED_RE.findall(raw_txt))
+
+    if not _meaningful_body_lines(sec1) or not _meaningful_body_lines(sec3):
+        return PlanGateResult(
+            status="FAIL",
+            files=(fname,),
+            issues=(PlanGateIssue(fname, "EMPTY", "§1 goal/scope or §3 batch waiver/triage policy is empty.", f"Fill in concrete goal/scope (§1) and waiver/triage policy (§3) in {fname}."), *warnings),
+        )
+    if _count_sub_plan_table_rows(sec2) < 1:
+        return PlanGateResult(
+            status="FAIL",
+            files=(fname,),
+            issues=(PlanGateIssue(fname, "SUB_PLAN_TABLE", "§2 sub-plan breakdown table must contain at least 1 concrete sub-plan row.", f"Add at least one concrete sub-plan entry to the §2 table in {fname}."), *warnings),
+        )
+    if unchecked_cnt > 0:
+        return PlanGateResult(
+            status="IN_PROGRESS",
+            status_label="WAITING_APPROVAL",
+            summary=f"批次藍圖備妥，待開發者簽核（尚餘 {unchecked_cnt} 項未勾選）",
+            files=(fname,),
+            issues=(PlanGateIssue(fname, "CHECKLIST", f"'{fname}' still has {unchecked_cnt} unchecked approval item(s).", "Confirm blueprint and check off '- [x]' in §4.", severity="INFO"), *warnings),
+        )
+    if _CHECKED_BOX_RE.search(_FENCE_STRIP_RE.sub("", sec4)) is None:
+        return PlanGateResult(
+            status="FAIL",
+            files=(fname,),
+            issues=(PlanGateIssue(fname, "SIGN_OFF", "§4 blueprint approval checkbox '- [x]' is missing.", f"Restore and check '- [x]' approval checkbox in §4 of {fname}."), *warnings),
+        )
+    return PlanGateResult(status="PASS", summary="完成批次子計畫藍圖與授權簽核", files=(fname,), issues=warnings)
+
+
+def run_check_batch_review(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Gate hook for aw.batch-review: verify >=1 aw.sub-plan, deferred_issues disposition, and final sign-off."""
+    fname = "batch_summary.md"
+    sum_uri = req.plan_dir.join(fname)
+    if not ctx.vfs.exists(sum_uri):
+        return PlanGateResult(status="NOT_STARTED", files=(fname,))
+    tpl_u = SemanticUri("template", "batch_summary.tmpl.md")
+    warnings: tuple[PlanGateIssue, ...] = ()
+    if ctx.vfs.exists(tpl_u):
+        md_res = verify_markdown_document(ctx, VerifyMarkdownInput(file_uri=sum_uri, template_uri=tpl_u, check_portability=True))
+        warnings = md_res.warnings
+        if md_res.issues:
+            return PlanGateResult(status="FAIL", files=(fname,), issues=(*md_res.issues, *warnings))
+        sec1, sec2 = md_res.section_bodies.get("1", ""), md_res.section_bodies.get("2", "")
+        sec3, sec4 = md_res.section_bodies.get("3", ""), md_res.section_bodies.get("4", "")
+        unchecked_cnt = md_res.unchecked_count
+    else:
+        raw_txt = ctx.vfs.read_text(sum_uri)
+        scan_issues = _scan_placeholders_and_comments(ctx, fname, raw_txt)
+        if scan_issues:
+            return PlanGateResult(status="FAIL", files=(fname,), issues=scan_issues)
+        secs = {k: _extract_h2_body_fallback(raw_txt, k) for k in ("1", "2", "3", "4")}
+        missing = [k for k, v in secs.items() if v is None]
+        if missing:
+            return PlanGateResult(
+                status="FAIL",
+                files=(fname,),
+                issues=(PlanGateIssue(fname, "SECTION_STRUCTURE", f"Missing required section(s): {', '.join(missing)}.", f"Restore all 4 required H2 sections in {fname}."),),
+            )
+        sec1, sec2, sec3, sec4 = secs["1"] or "", secs["2"] or "", secs["3"] or "", secs["4"] or ""
+        unchecked_cnt = len(_UNCHECKED_RE.findall(raw_txt))
+
+    cur_idx = next((i for i, st in enumerate(req.ledger_steps) if st.instance_id == req.instance_id), len(req.ledger_steps))
+    preceding_subs = [st for st in req.ledger_steps[:cur_idx] if st.step_id == "aw.sub-plan"]
+    if not preceding_subs:
+        return PlanGateResult(
+            status="FAIL",
+            files=(fname,),
+            issues=(
+                PlanGateIssue(
+                    file=PLAN_LEDGER_FILENAME,
+                    category="MISSING_SUB_PLANS",
+                    message="aw.batch-review requires at least one preceding 'aw.sub-plan' step in plan.md.",
+                    fix_hint="Insert sub-plans ahead of aw.batch-review via 'yscb aw plan insert aw.sub-plan@<slug>' and complete them before review.",
+                ),
+                *warnings,
+            ),
+        )
+
+    if not _meaningful_body_lines(sec1) or not _meaningful_body_lines(sec3):
+        return PlanGateResult(
+            status="FAIL",
+            files=(fname,),
+            issues=(PlanGateIssue(fname, "EMPTY", "§1 deliverables summary or §3 overall summary is empty.", f"Fill in concrete deliverables (§1) and overall summary (§3) in {fname}."), *warnings),
+        )
+
+    has_deferred, di_ids, has_partial_ph = _inspect_deferred_issues_file(ctx, req.plan_dir)
+    if has_partial_ph:
+        return PlanGateResult(
+            status="FAIL",
+            files=(fname, "deferred_issues.md"),
+            issues=(
+                PlanGateIssue(
+                    file="deferred_issues.md",
+                    category="PLACEHOLDER",
+                    message="Non-empty 'deferred_issues.md' still contains unresolved template placeholder(s).",
+                    fix_hint="Replace all '[待填寫...]' placeholders in deferred_issues.md before batch review.",
+                ),
+                *warnings,
+            ),
+        )
+    if has_deferred:
+        sec2_lines = _meaningful_body_lines(sec2)
+        if not sec2_lines or all(_NO_DEFERRED_ONLY_RE.match(ln) is not None for ln in sec2_lines):
+            return PlanGateResult(
+                status="FAIL",
+                files=(fname,),
+                issues=(
+                    PlanGateIssue(
+                        file=fname,
+                        category="DEFERRED_DISPOSITION",
+                        message="Non-empty 'deferred_issues.md' exists, but §2 lacks deferred issues disposition.",
+                        fix_hint=f"Adjudicate all entries from deferred_issues.md in §2 of {fname}.",
+                    ),
+                    *warnings,
+                ),
+            )
+        sec2_ids = set(_DI_ID_RE.findall(_HTML_COMMENT_STRIP_RE.sub("", _FENCE_STRIP_RE.sub("", sec2))))
+        missing_di = [did for did in di_ids if did not in sec2_ids]
+        if missing_di:
+            return PlanGateResult(
+                status="FAIL",
+                files=(fname,),
+                issues=(
+                    PlanGateIssue(
+                        file=fname,
+                        category="DEFERRED_DISPOSITION",
+                        message=f"§2 disposition is missing deferred issue ID(s) from deferred_issues.md: {', '.join(missing_di)}.",
+                        fix_hint=f"Cover {', '.join(missing_di)} with explicit disposition recommendations in §2 of {fname}.",
+                    ),
+                    *warnings,
+                ),
+            )
+
+    if unchecked_cnt > 0:
+        return PlanGateResult(
+            status="IN_PROGRESS",
+            status_label="WAITING_APPROVAL",
+            summary=f"批次總驗收報告備妥，待開發者簽核（尚餘 {unchecked_cnt} 項未勾選）",
+            files=(fname,),
+            issues=(PlanGateIssue(fname, "CHECKLIST", f"'{fname}' still has {unchecked_cnt} unchecked approval item(s).", "Confirm batch summary and check off '- [x]' in §4.", severity="INFO"), *warnings),
+        )
+    if _CHECKED_BOX_RE.search(_FENCE_STRIP_RE.sub("", sec4)) is None:
+        return PlanGateResult(
+            status="FAIL",
+            files=(fname,),
+            issues=(PlanGateIssue(fname, "SIGN_OFF", "§4 batch acceptance checkbox '- [x]' is missing.", f"Restore and check '- [x]' acceptance checkbox in §4 of {fname}."), *warnings),
+        )
+    return PlanGateResult(status="PASS", summary="完成批次總驗收與延後項裁決", files=(fname,), issues=warnings)

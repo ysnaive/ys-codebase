@@ -51,6 +51,7 @@ plan 容器決策與立項檢核表：
 - 單步快速迭代與微調實驗 (`aw.revision`)：[revision.md](./references/revision.md)
 - 中斷現場凍結與閱後即焚交接 (`aw.handoff`)：[handoff.md](./references/handoff.md)（搭配 @{skill}("pause") / @{skill}("continue")）
 - 五步實證深度調研 (`aw.research`)：[research.md](./references/research.md)
+- 長任務批次自治規劃與總驗收 (`aw.batch`)：[batch_plan.md](./references/batch_plan.md)｜[batch_review.md](./references/batch_review.md)（搭配 @{skill}("workflow-batch") / @{skill}("auto")）
 - 相關中樞工具：連續推進 @{skill}("auto")｜待辦 @{skill}("todo")｜路線圖 @{skill}("roadmap")｜排程 @{skill}("queue")｜盲眼審查 @{skill}("blind-subagent")
 
 ## 5. 模板唯讀真理與極簡狀態卡 End Turn

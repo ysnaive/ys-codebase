@@ -37,12 +37,12 @@
     {
       "token": "AGENTS_SKILL_ROUTING",
       "mode": "below",
-      "const": "| **未知路徑之文檔／概念語意檢索（`kdb search`）、專案專有名詞釋義（`kdb means`）或託管文檔一致性檢核（`kdb docs check`）** | `@{skill}(\"manual-kdb\")` |"
+      "const": "| **未知路徑之文檔／概念語意檢索（`kdb search --ftype=md`）、專案專有名詞釋義（`kdb means`）或託管文檔一致性檢核（`kdb docs check`）** *(調用 `@{locale}(\"agent_tool.view_file\")`、`@{locale}(\"agent_tool.grep_search\")`、目錄搜尋或終端 `find`/`grep` 探索未知文檔／概念前)* | `@{skill}(\"manual-kdb\")` |"
     },
     {
       "token": "MANUAL_AST_TOOLS",
       "mode": "below",
-      "const": "### 語意檢索與詞典前置入口（`knowledge-db`）\n- 若未知目標檔案或精確符號名，先以 `@{task}(\"knowledge-db.search\") \"<概念或關鍵詞>\" [-s] [--ftype=md]` 鎖定候選檔案與行區間，再銜接上方 `ast outline / slice / callers / impact`。\n- 遇未知專案專有名詞或縮寫時，先以 `@{task}(\"knowledge-db.means\") \"<term>\"` 查詞典釋義（詳閱 @{skill}(\"manual-kdb\")）。"
+      "const": "### Stage 0：跨空間語意檢索與詞典前置入口（`knowledge-db`）\n- 未知目標檔案路徑、文檔位置或精確符號名時，**優先**以 `@{task}(\"knowledge-db.search\") \"<概念或關鍵詞>\" [-s] [--ftype=md]` 鎖定候選檔案與行區間，再銜接下方 `ast outline / slice / callers / impact` 深入結構分析。\n- 遇未知專案專有名詞或縮寫時，先以 `@{task}(\"knowledge-db.means\") \"<term>\"` 查詞典釋義（詳閱 @{skill}(\"manual-kdb\")）。"
     },
     {
       "token": "WORKFLOW_DISCUSS_GUIDES",

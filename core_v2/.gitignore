@@ -26,6 +26,7 @@ __pycache__/
 /.agents/skills/manual-ast/
 /.agents/skills/manual-kdb/
 /.agents/skills/manual-yscb-cli/
+/.agents/skills/manual-yscb-dev/
 /.agents/skills/pause/
 /.agents/skills/plan/
 /.agents/skills/queue/
@@ -36,6 +37,7 @@ __pycache__/
 /.agents/skills/standards-testing/
 /.agents/skills/test-optimizer/
 /.agents/skills/todo/
+/.agents/skills/workflow-batch/
 /.agents/skills/workflow-code-full/
 /.agents/skills/workflow-code-iterate/
 /.agents/skills/workflow-code-perf-loop/

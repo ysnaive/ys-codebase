@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Mapping, Optional
 
 from core.surface.sdk import ErrorCode, TaskRef
@@ -82,6 +83,7 @@ class _PlanCheckOut:
     frontier_skills: tuple[str, ...] = ()
     status_label: Optional[str] = None
     plan_state: str = "ACTIVE"
+    passed_notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +184,52 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
                 self.assertIn("kdb docs check", p07_txt)
                 self.assertIn("D1", p07_txt)
                 self.assertNotIn("CHANGELOG.md", p07_txt)
+            self.assertIn("IDLE", p07_tmpl)
+            self.assertIn("aw.close", p07_tmpl)
+            self.assertIn("CLOSED", p07_tmpl)
+            self.assertIn("kdb.sync-docs", p07_tmpl)
+            self.assertIn("Note:", p07_tmpl)
+            self.assertNotIn("結案報告", p07_tmpl)
+            self.assertNotIn("準備歸檔結案", p07_tmpl)
+
+            # Verify test-optimizer / code-optimizer aw.batch Exit ① & non-nesting boundary
+            test_opt_txt = (
+                self.sandbox.project_dir / ".agents" / "skills" / "test-optimizer" / "SKILL.md"
+            ).read_text(encoding="utf-8")
+            code_opt_txt = (
+                self.sandbox.project_dir / ".agents" / "skills" / "code-optimizer" / "SKILL.md"
+            ).read_text(encoding="utf-8")
+            for opt_txt in (test_opt_txt, code_opt_txt):
+                self.assertIn("aw.batch", opt_txt)
+                self.assertIn("aw.revision", opt_txt)
+                self.assertIn("code.full", opt_txt)
+                self.assertNotIn("@{task}", opt_txt)
+                self.assertNotIn("@{slot}", opt_txt)
+            self.assertIn("test-smells-rubric.md", test_opt_txt)
+            self.assertIn("code.research@test-opt", test_opt_txt)
+            self.assertIn("重複嵌套", test_opt_txt)
+            self.assertIn("diagnostic-matrix.md", code_opt_txt)
+            self.assertIn("code.research@code-opt", code_opt_txt)
+            self.assertIn("重複嵌套", code_opt_txt)
+
+            # Verify manual-ast hoists MANUAL_AST_TOOLS above AST table & code_research_guides guards kdb search
+            src_root = Path(__file__).resolve().parent.parent
+            raw_manual_ast = (src_root / "assets" / "skills" / "manual-ast" / "SKILL.md").read_text(encoding="utf-8")
+            self.assertLess(
+                raw_manual_ast.index('@{slot}("MANUAL_AST_TOOLS")'),
+                raw_manual_ast.index("| 探索階段 / 意圖 |"),
+            )
+            raw_code_res = (src_root / "assets" / "references" / "plan" / "code_research_guides.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn('@{if.begin}(module="knowledge-db", has_skill="manual-kdb")', raw_code_res)
+            self.assertIn('@{task}("knowledge-db.search")', raw_code_res)
+            self.assertIn("--ftype=md", raw_code_res)
+            compiled_code_res = (
+                self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_research_guides.md"
+            ).read_text(encoding="utf-8")
+            self.assertNotIn("@{if.begin}", compiled_code_res)
+            self.assertNotIn("@{task}", compiled_code_res)
 
             coding_docs_ref = self.sandbox.project_dir / ".agents" / "skills" / "standards-docs" / "references" / "coding-docs.md"
             iterate_ref = self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_iterate_dev.md"
@@ -217,6 +265,7 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertNotIn("@{slot}", ast_text)
             agents_md = (self.sandbox.project_dir / "AGENTS.md").read_text(encoding="utf-8")
             self.assertIn("manual-ast", agents_md)
+            self.assertIn("`find`/`grep`", agents_md)
             self.assertNotIn("standards-testing", agents_md)
             self.assertNotIn("code-exploration", agents_md)
             self.assertNotIn("testing-sop", agents_md)

@@ -784,3 +784,33 @@ class TestDevChecker(WorkspaceTestFixture):
             self.assertEqual(d1, d2)
             self.assertEqual(d1["fake_pkg"], ("Fake-Dist",))
         _PKG_DISTS_CACHE.clear()
+
+    def test_manual_yscb_dev_skill_declaration_and_asset_invariants(self) -> None:
+        dev_root = Path(__file__).resolve().parent.parent
+        contrib_aw = json.loads((dev_root / "contributes" / "agents-workflow.json").read_text(encoding="utf-8"))
+        skill_decl = contrib_aw.get("skills", {}).get("manual-yscb-dev", {})
+        self.assertEqual(skill_decl.get("source"), "module://dev/assets/skills/manual-yscb-dev")
+        self.assertEqual(skill_decl.get("kind"), "manual")
+        self.assertEqual(skill_decl.get("trigger"), "passive")
+
+        skill_md_path = dev_root / "assets" / "skills" / "manual-yscb-dev" / "SKILL.md"
+        self.assertTrue(skill_md_path.is_file(), f"Missing {skill_md_path}")
+        skill_text = skill_md_path.read_text(encoding="utf-8")
+        self.assertLess(len(skill_text.splitlines()), 140)
+        self.assertIn("name: manual-yscb-dev", skill_text)
+        self.assertNotIn("yscb dev ", skill_text)
+        for expected_macro in (
+            '@{task}("dev.create")',
+            '@{task}("dev.check")',
+            '@{task}("dev.test")',
+            '@{task}("dev.build")',
+            '@{task}("core.install")',
+            '@{task}("dev.release")',
+            '@{task}("dev.change.clear")',
+            '@{task}("dev.index_patch")',
+            '@{task}("agents-workflow.compile_cmd")',
+            '@{task}("agents-workflow.release_cmd")',
+        ):
+            self.assertIn(expected_macro, skill_text)
+        for expected_phrase in ("@build", "[GATED]", "--approve=", "## 常見踩坑指南"):
+            self.assertIn(expected_phrase, skill_text)

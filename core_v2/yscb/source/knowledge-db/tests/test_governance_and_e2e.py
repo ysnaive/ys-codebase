@@ -104,6 +104,25 @@ class TestKdbConstitutionalAudit(LogicalTestFixture):
         self.assertNotIn("CODE_EXPLORATION_TOOLS", tokens)
         self.assertNotIn("NEW_PLAN_PREFLIGHT_CHECKS", tokens)
         self.assertNotIn("DOCUMENTATION_DOMAIN_GUIDES", tokens)
+        routing_consts = [
+            str(ins.get("const", ""))
+            for ins in contrib_aw.get("inserts", [])
+            if ins.get("token") == "AGENTS_SKILL_ROUTING"
+        ]
+        self.assertEqual(len(routing_consts), 1)
+        self.assertIn("kdb search --ftype=md", routing_consts[0])
+        self.assertIn('@{locale}("agent_tool.view_file")', routing_consts[0])
+        self.assertIn('@{locale}("agent_tool.grep_search")', routing_consts[0])
+        self.assertIn("`find`/`grep`", routing_consts[0])
+        ast_tools_consts = [
+            str(ins.get("const", ""))
+            for ins in contrib_aw.get("inserts", [])
+            if ins.get("token") == "MANUAL_AST_TOOLS"
+        ]
+        self.assertEqual(len(ast_tools_consts), 1)
+        self.assertIn("Stage 0", ast_tools_consts[0])
+        self.assertIn('@{task}("knowledge-db.search")', ast_tools_consts[0])
+        self.assertIn("銜接下方", ast_tools_consts[0])
         for ins in contrib_aw.get("inserts", []):
             const_val = str(ins.get("const", ""))
             self.assertNotIn("yscb kdb ", const_val)

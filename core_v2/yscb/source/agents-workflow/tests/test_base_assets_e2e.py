@@ -1,4 +1,4 @@
-"""E2E tests verifying all 17 base skills, 5 standards, 7 templates, 4 hosts, and real-template Plan execution."""
+"""E2E tests verifying all 18 base skills, 5 standards, 10 templates, 4 hosts, and real-template Plan execution."""
 
 from __future__ import annotations
 
@@ -60,16 +60,16 @@ class TestBaseAssetsAndMultiHostE2E(WorkspaceTestFixture):
             c_out = assert_outcome_ok(self, cli.call(compile_ref, CompileCliInput()))
             self.assertTrue(c_out.ok, f"Compile errors: {c_out.errors}")
             self.assertEqual(c_out.warnings, (), f"Unexpected compile warnings: {c_out.warnings}")
-            self.assertEqual(c_out.live_skill_count, 17)
+            self.assertEqual(c_out.live_skill_count, 19)
 
             agents_md = (self.sandbox.project_dir / "AGENTS.md").read_text(encoding="utf-8")
             claude_md = (self.sandbox.project_dir / "CLAUDE.md").read_text(encoding="utf-8")
             self.assertIn("<!-- === YSCB_AGENTS BEGIN === -->", agents_md)
             self.assertIn("<!-- === YSCB_AGENTS BEGIN === -->", claude_md)
             self.assertIn(r"/plan \| @plan \| $plan", agents_md)
+            self.assertIn(r"/manual-yscb-cli \| @manual-yscb-cli \| $manual-yscb-cli", agents_md)
             self.assertIn("brain/", agents_md)
             self.assertIn("技術／架構調研報告落檔", agents_md)
-            self.assertNotIn("manual-yscb-cli", agents_md)
             self.assertNotIn("standards-docs", agents_md)
             self.assertNotIn("CHANGELOG.md", agents_md)
             for legacy in ("__@{", "__${", "__#{", "__%{"):
@@ -101,6 +101,9 @@ class TestBaseAssetsAndMultiHostE2E(WorkspaceTestFixture):
                 "revision_log.tmpl.md",
                 "roadmap.tmpl.md",
                 "todo.tmpl.md",
+                "batch_blueprint.tmpl.md",
+                "batch_summary.tmpl.md",
+                "deferred_issues.tmpl.md",
             ):
                 self.assertTrue((pub_tmpl_dir / expected_tmpl).is_file(), f"Missing {expected_tmpl}")
 
@@ -112,6 +115,8 @@ class TestBaseAssetsAndMultiHostE2E(WorkspaceTestFixture):
             self.assertTrue(any("manual-yscb-cli" in r and "[kind=manual, trigger=passive]" in r for r in sk_list.items))
             self.assertTrue(any("auto" in r and "[kind=command, trigger=explicit]" in r for r in sk_list.items))
             self.assertTrue(any("workflow-research" in r and "[kind=workflow, trigger=hybrid]" in r for r in sk_list.items))
+            self.assertTrue(any("workflow-batch" in r and "[kind=workflow, trigger=hybrid]" in r for r in sk_list.items))
+            self.assertTrue(any("manual-yscb-dev" in r and "[kind=manual, trigger=passive]" in r for r in sk_list.items))
 
             for host_dir in (".agents", ".claude", ".opencode"):
                 wr_txt = (self.sandbox.project_dir / host_dir / "skills" / "workflow-research" / "SKILL.md").read_text(
@@ -122,6 +127,20 @@ class TestBaseAssetsAndMultiHostE2E(WorkspaceTestFixture):
                 self.assertNotIn("@{slot}", wr_txt)
                 self.assertNotIn("@{task}", wr_txt)
                 self.assertNotIn("@{skill}", wr_txt)
+                wb_txt = (self.sandbox.project_dir / host_dir / "skills" / "workflow-batch" / "SKILL.md").read_text(
+                    encoding="utf-8"
+                )
+                self.assertIn("aw.batch", wb_txt)
+                self.assertIn("deferred_issues.md", wb_txt)
+                self.assertNotIn("@{task}", wb_txt)
+                self.assertNotIn("@{skill}", wb_txt)
+                md_txt = (self.sandbox.project_dir / host_dir / "skills" / "manual-yscb-dev" / "SKILL.md").read_text(
+                    encoding="utf-8"
+                )
+                self.assertIn("@build", md_txt)
+                self.assertIn("[GATED]", md_txt)
+                self.assertNotIn("@{task}", md_txt)
+                self.assertNotIn("@{skill}", md_txt)
 
             ci_txt = (self.sandbox.project_dir / ".agents" / "skills" / "context-init" / "SKILL.md").read_text(
                 encoding="utf-8"
@@ -134,13 +153,20 @@ class TestBaseAssetsAndMultiHostE2E(WorkspaceTestFixture):
             plan_skill_text = (self.sandbox.project_dir / ".agents" / "skills" / "plan" / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn("### 標準工作流 (Workflows)", plan_skill_text)
             self.assertIn("`aw.research`", plan_skill_text)
+            self.assertIn("`aw.batch`", plan_skill_text)
+            self.assertIn("batch_plan.md", plan_skill_text)
+            self.assertIn("batch_review.md", plan_skill_text)
             self.assertIn("`aw.sub-plan`", plan_skill_text)
             self.assertIn("`aw.close`", plan_skill_text)
 
             wf = assert_outcome_ok(self, cli.call(wfs_ref, WorkflowShowInput(node_ref="aw.research@sync")))
+            wf_batch = assert_outcome_ok(self, cli.call(wfs_ref, WorkflowShowInput(node_ref="aw.batch")))
+            self.assertEqual([ln.split(" ")[1] for ln in wf_batch.lines], ["aw.batch-plan", "aw.batch-review"])
             auto_skill_text = (self.sandbox.project_dir / ".agents" / "skills" / "auto" / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn("[WAITING_APPROVAL]", auto_skill_text)
             self.assertIn("零偽停靠鐵律", auto_skill_text)
+            self.assertIn("aw.batch", auto_skill_text)
+            self.assertIn("§4", auto_skill_text)
             self.assertEqual(
                 [ln.split(" ")[1] for ln in wf.lines],
                 [
