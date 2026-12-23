@@ -2,7 +2,7 @@
 
 > 計畫名稱：agents_workflow_v2  
 > 建立日期：2026-12-21  
-> 計畫狀態：In Progress  
+> 計畫狀態：Completed  
 > Umbrella 模式：Pre-planned (預先規劃型)  
 > 模型：Unknown  
 > 模板版本：v1.2  
