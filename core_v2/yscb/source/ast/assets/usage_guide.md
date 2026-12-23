@@ -6,4 +6,4 @@
 - **全倉靜態圖譜與影響面分析（L1 SQLite WAL）**：
   - `@{task}("ast.query_nodes") [query] [-f] [-s] [-l] [-k] [-v] [--min-lines N] [--orphans-only]` — 全倉符號檢索、巨型函式體檢與零外部入邊死碼篩選。
   - `@{task}("ast.callers")` / `@{task}("ast.callees")` / `@{task}("ast.impact")` / `@{task}("ast.hierarchy")` / `@{task}("ast.refs")` / `@{task}("ast.traverse_edges")` `<seeds...> [--depth N] [--sync]` — 反向呼叫、正向被呼叫（自動展開抽象／介面具象實作）、多跳影響面、繼承階層與刪碼前跨空間全引用防線。
-  - `@{task}("ast.status")` / `@{task}("ast.sync") [--rebuild]` / `@{task}("ast.clean")` — 檢視索引水位、執行兩段式增量同步或冷啟動安全清庫。
+  - `@{task}("ast.status")` / `@{task}("ast.sync") [--rebuild]` — 檢視索引水位或執行兩段式增量同步；`@{task}("ast.clean")` 屬 `[GATED]` 清庫指令（須獲開發者當輪授權）。

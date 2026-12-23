@@ -1,10 +1,11 @@
+@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)
 # 效能閉環回歸總驗收與審計處置 (`code.perf-review`)
 
 本手冊定義 `code.perf-loop` 終步 `code.perf-review` 之最終全量回歸守門、`tests/` 唯讀不變核查、累計量化成果彙整、Exit B 審計處置與開發者最終驗收簽核。
 
 ```markdown
 code.perf-review 執行檢核表：
-- [ ] 1. 於隔離實驗分支執行最終全量回歸測試（遵循 standards-testing）並核查 git diff 確認 tests/ 零異動
+- [ ] 1. 於隔離實驗分支執行最終全量回歸測試@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)（遵循 standards-testing）@{if.end}()並核查 git diff 確認 tests/ 零異動
 - [ ] 2. 依 perf_summary.tmpl.md 建立 perf_summary.md，填齊 §1 回歸證據、§2 累計成果與 KEEP Commit 清單、§3 Exit B 處置建議
 - [ ] 3. 保留 §4 核取方框未勾選 - [ ]，執行 @{task}("agents-workflow.plan_check") 停駐 WAITING_APPROVAL
 - [ ] 4. 呈遞最終驗收回報卡並立即 End Turn；獲開發者拍板後依裁決勾選 [驗收通過] 或 [退回重修]
@@ -45,3 +46,4 @@ code.perf-review 執行檢核表：
 - **Exit B 待審計**：`[M]` 筆（詳見 `deferred_audit.md` 與 §3 處置建議）
 - **待確認事項**：請確認驗收結果為 `[驗收通過]` 或 `[退回重修]`，並指示 Exit B 項目與實驗分支之後續處置？
 ```
+@{if.end}()

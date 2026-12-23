@@ -5,9 +5,8 @@
 ## 目錄 (Contents)
 
 - [1. 文檔歸屬判定樹 (Q1–Q5 Decision Tree)](#1-文檔歸屬判定樹-q1q5-decision-tree)
-- [2. 專題拆解與防膨脹原則 (Overview / Topic / Design Notes)](#2-專題拆解與防膨脹原則-overview--topic--design-notes)
-- [3. 文檔撰寫實作規範](#3-文檔撰寫實作規範)
-- [4. 文檔更新 5 項自我核對清單 (Checklist)](#4-文檔更新-5-項自我核對清單-checklist)
+- [2. 文檔撰寫實作規範](#2-文檔撰寫實作規範)
+- [3. 文檔更新 5 項自我核對清單 (Checklist)](#3-文檔更新-5-項自我核對清單-checklist)
 
 ---
 
@@ -26,42 +25,35 @@
   - 否（精簡概覽、快速導覽或簡短契約）→ 歸入 `docs/<Category>/README.md`
   - 是（具中觀動態機制或詳盡規則）→ 歸入 `docs/<Category>/[topic].md`（獨立專題手冊）
 - **Q5：是否包含「反直覺妥協／權宜對策／不可打破之防坑不變量」？**
-  - 是 → 歸入 `docs/<Category>/DESIGN_NOTES.md`（登記 `DN-XX` + `[!CAUTION]`）
+  - 是 → 歸入 `docs/<Category>/DESIGN_NOTES.md`（以編號 `DN-01`、`DN-02`... 與 `[!CAUTION]` 記錄「為何如此設計、誤改失效後果」及必要歸檔計畫溯源連結）
 
 ---
 
-## 2. 專題拆解與防膨脹原則 (Overview / Topic / Design Notes)
+## 2. 文檔撰寫實作規範
 
-為避免 `README.md` 淪為難以檢索的萬言書，遵循以下三層分流：
-
-1. **概覽入口 (`README.md`)**：聚焦職責邊界（做與不做）、核心名詞表、快速操作速查與通往各 `[topic].md` 的相對連結導航。
-2. **獨立專題 (`[topic].md`)**：收錄跨實體時序互動、多狀態轉移矩陣、多階段流水線契約、跨端協議或資源治理規則；保持「結論與表格優先、少冗言」。
-3. **防坑備忘 (`DESIGN_NOTES.md`)**：以編號 `DN-01`、`DN-02`... 條列「為何如此設計（Why）」、「若誤改會觸發何種失效」與必要之歸檔計畫溯源連結。
-
----
-
-## 3. 文檔撰寫實作規範
-
-### 3.1 超連結規範：可點擊性優先 (Clickability First)
+### 2.1 超連結規範：可點擊性優先 (Clickability First)
 - 文檔內超連結**一律使用相對於當前檔案的標準 POSIX 相對路徑**（如 `[全域總覽](../_project/OVERVIEW.md)`、`[專題手冊](./topic.md)`），確保跨平台工具皆可原生點擊跳轉。
 - **嚴禁硬編碼主機絕對路徑**（如 `/workspace/...`、`C:\...` 或 `file:///`）。
 
-### 3.2 圖表排版優先級與 Mermaid 規則
+### 2.2 圖表排版優先級與 Mermaid 規則
 `Markdown 表格 > 垂直排版 Mermaid (TD / TB) > 橫向 Mermaid (LR) > 純文字 ASCII 圖`
 - 終端輸出禁止 Mermaid；`.md` 文檔本體鼓勵使用垂直排版 Mermaid（`flowchart TD`、`sequenceDiagram`、`stateDiagram-v2` 等），含特殊符號（如括號）之節點標籤須加雙引號包覆。
 
-### 3.3 YAML Frontmatter 標準 Schema
+### 2.3 YAML Frontmatter 標準 Schema
 ```yaml
 ---
-doc_type: "overview | readme | topic | design_notes"
+doc_type: "overview | readme | topic | design_notes | <已註冊擴充類型>"
 status: "draft | active | deprecated | archived"
+source_paths:                # 綁定本檔涵蓋之第一方資產路徑（無對應源碼可省略或留空）
+  - "src/..."
 related_docs:
   - "../_project/OVERVIEW.md"
 last_updated: "YYYY-MM-DD"
 ---
 ```
+> 若專案已安裝 `knowledge-db`，合法 `doc_type` 由已註冊 `contributes.knowledge-db.doc_types` 動態擴充，且 `source_paths`、`related_docs` 與正文連結會受 `kdb docs check` 靜態檢核。
 
-### 3.4 知識點提煉與 Alert 等級矩陣
+### 2.4 知識點提煉與 Alert 等級矩陣
 | Alert 等級 | 使用場景 |
 | :--- | :--- |
 | `[!CAUTION]` | 可能導致嚴重錯誤、資料損壞、不可逆副作用或安全風險之關鍵坑點 |
@@ -71,10 +63,10 @@ last_updated: "YYYY-MM-DD"
 
 ---
 
-## 4. 文檔更新 5 項自我核對清單 (Checklist)
+## 3. 文檔更新 5 項自我核對清單 (Checklist)
 
 - [ ] **1. 現況事實確認 (SSOT vs. Process)**：內容僅陳述當前客觀現況與契約，無歷史過程爭辯或未落地之未來式描寫。
 - [ ] **2. 歸屬與防膨脹結構**：已通過 Q1–Q5 判定歸屬，`README.md` 維持精簡概覽，複雜中觀機制已抽至 `[topic].md`。
 - [ ] **3. 可點擊性與相對路徑**：所有超連結均為有效相對路徑，無死鏈、無廢棄敘述、無主機絕對路徑污染。
 - [ ] **4. 防坑邊界留痕 (`DN-XX`)**：反直覺妥協、權宜對策與關鍵不變量已登記於 `DESIGN_NOTES.md` 並標註 `[!CAUTION]`。
-- [ ] **5. 事實與領域對齊**：知識庫內容與當前專案實際資產、規則契約及已啟用領域文檔規範 100% 一致。
+- [ ] **5. 事實、Frontmatter 與領域對齊**：核對 `source_paths`、`last_updated` 與當前實際資產、規則契約一致（若已安裝 `knowledge-db`，執行 `kdb docs check` 確認 0 Error）。

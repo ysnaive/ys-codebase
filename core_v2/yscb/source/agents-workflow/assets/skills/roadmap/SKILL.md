@@ -1,6 +1,6 @@
 ---
 name: roadmap
-description: 管理長期路線圖技術儲備提案（workflow.roadmap://），執行成熟度比對推薦、提案入庫與 roadmap promote 物理晉升立項。觸發情境：顯式呼叫或詢問長期規劃與路線圖儲備時。
+description: 管理長期路線圖技術儲備提案（@{path}("workflow.roadmap://")），執行成熟度比對推薦、提案入庫與 roadmap promote 物理晉升立項。觸發情境：顯式呼叫或詢問長期規劃與路線圖儲備時。
 ---
 
 # 長期路線圖技術儲備管理 (Roadmap)

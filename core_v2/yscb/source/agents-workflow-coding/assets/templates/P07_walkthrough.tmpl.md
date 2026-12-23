@@ -23,8 +23,7 @@
 
 ## 3. 雙層文檔對齊與品質審查 (Two-Tier Doc Alignment & Quality Audit)
 
-> **雙層對齊原則**：過站前確認中觀知識庫（`docs/`）與微觀公開介面 Docstrings 已與最終實作 100% 同步；無反直覺妥協時 `DESIGN_NOTES.md` 填「免更」。
-> **[!] `docs/` 實讀核對鐵律**：填寫 `docs/` 欄位為「免更」前，**必須先實際閱讀**前一步 `kdb.sync-docs` `Note:`（及 `source_paths` 重疊）列出之受波及候選 `docs/` 正文並更新過時文字、欄位表或契約敘述——`kdb docs check` 僅檢核結構連結與符號（`D1`–`D4`），絕不檢核正文陳舊度。
+> **雙層對齊原則**：過站前確認中觀知識庫（`docs/`）與微觀公開介面 Docstrings 已與最終實作 100% 同步；填寫 `docs/`「免更」前須實讀受波及候選正文（含前置 `kdb.sync-docs` 列出之候選，若有），詳見 `code_p07_walkthrough.md` §1。無反直覺妥協時 `DESIGN_NOTES.md` 填「免更」。
 
 | 維度 | 文件路徑 | 交付狀態 | 驗收重點 |
 | :--- | :--- | :---: | :--- |
@@ -34,7 +33,8 @@
 
 - [ ] **代碼清理與品質守門**：零死代碼、零除錯輸出、零敷衍修補，且生產註解／Docstring 零 `FR-XX`/`EC-XX`/`DR-XX` 等工單編號殘留。
 - [ ] **測試與雙層文檔對齊**：自動化測試全量通過無放寬斷言，`docs/` 與公開介面 Docstrings 已對齊實作現況。
-- [ ] **`code.p07` 過站確認**：執行 `@{task}("agents-workflow.plan_check")` 通過交付與雙層文檔驗收並進入 `IDLE` 態（待確認無後續修訂後，再掛載並過站 `aw.close` 正式封口 `CLOSED`）。
+
+> **過站與結案分流**：確認上方 2 項核對無誤並勾選 `- [x]` 後執行 `@{task}("agents-workflow.plan_check")` 過站；若開發者已明示最終結案，立即接續執行 `@{task}("agents-workflow.plan_add") aw.close` 與 `@{task}("agents-workflow.plan_check")` 封口至 `CLOSED`，否則停駐 `IDLE` 態待指示。
 
 ---
 

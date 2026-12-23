@@ -26,7 +26,7 @@ manual-yscb-dev 本地開發閉環檢核表：
   - `module_entry.py`：純 SDK 模組入口（僅依賴 `core.surface.sdk`）與選配 `sdk.py`（跨模組唯一公開介面邊界）。
   - `contributes/{core,agents-workflow,...}.json`：宣告式對外貢獻（URI Scheme、唯讀空間、技能、步階、插槽與工作流）。
   - `tests/test_<subsystem>.py`：依子系統 1:1 歸戶之隔離沙盒測試（`Logical` / `Contract` / `E2E`）。
-- **編譯期自動生成之三契約檔**（僅由 `dev build` 編譯寫入 `.build.zip`／發布包，**嚴禁**手動建立或殘留於 `module.source://<mod>/`）：
+- **編譯期自動生成之三契約檔**（僅由 `dev build` 編譯寫入 `.build.zip`／發布包，**嚴禁**手動建立或殘留於 `module.source://<mod>/`，否則觸發 `STALE_CONTRACT_ARTIFACT` 失敗）：
   - `tasks.index.json`（CLI 與任務索引）、`config.schema.json`（強型別組態 Schema）、`contributes/_schema.json`（擴充點 Schema）。
 
 ---
@@ -53,13 +53,3 @@ manual-yscb-dev 本地開發閉環檢核表：
 
 - **隨包用戶文檔（`module.source://<mod>/README.md` 與 `assets/usage_guide.md`）**：面向**下游使用者與呼叫端**，僅記載公開 CLI、SDK 契約、組態欄位與安裝用法；嚴禁混入內部計畫編號（`FR-XX`／`DR-XX`）或開發期過程流水帳。
 - **系統知識庫（`docs/`）**：面向**專案維護者與架構師**（詳見 @{skill}("standards-docs")），記錄跨模組拓撲、生命週期不變量與 `DESIGN_NOTES.md` 防坑取捨，不與隨包 `README.md` 互相複製貼上。
-
----
-
-## 常見踩坑指南 (Gotchas)
-
-- **切勿在 `dev test` 前手動跑 `dev build`，亦勿在 `install @build` 後重跑 `dev test`**：`dev test` 已內建沙盒打包同步，重複動作只會白耗時間與 Token。
-- **切勿改完技能／模板資產就直接跑 `aw compile` / `aw release`**：未先完成 `dev build` + `install <mod>@build --force` 時，編譯器讀到的仍是 `.modules/` 舊資產。
-- **切勿在 `module.source://<mod>/` 內手動建立或提交三契約檔**：`tasks.index.json`、`config.schema.json`、`contributes/_schema.json` 留存源碼目錄將觸發 `STALE_CONTRACT_ARTIFACT` 檢查失敗。
-- **切勿直接修改 `.modules/`（運行黑盒）或 `.agents/skills/`（物化產物）**：所有修改一律回到 `module.source://` 源碼空間，並循 Track A 驗證與熱部署同步。
-- **切勿繞過 `dev change add` / `dev release` 手改 `manifest.json` 之 `version`**：正式版號由變更集單調折疊產生，嚴禁擅自跳號或降版。

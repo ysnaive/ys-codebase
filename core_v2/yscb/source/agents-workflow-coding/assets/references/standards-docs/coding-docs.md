@@ -22,7 +22,7 @@
 
 ## 2. 軟體雙層文檔對齊規範 (Two-Tier Alignment)
 
-軟體研發採用「中觀 `docs/` + 微觀 Docstrings」雙層對齊（**無全域根目錄變更日誌強制要求**，過程脈絡留存於 `@{path}("workflow.plans://")` 與 `@{path}("workflow.archived://")`）：
+軟體研發採用「中觀 `docs/` + 微觀 Docstrings」雙層對齊（過程脈絡留存於 `@{path}("workflow.plans://")` 與 `@{path}("workflow.archived://")`）：
 
 1. **中觀層（系統知識庫 `@{path}("workflow.docs://")`）**：
    - **架構與模組手冊**：`docs/_project/ARCHITECTURE.md`、`docs/_project/CLI_SPECIFICATION.md`、`docs/<Category>/README.md` 與獨立專題手冊 `docs/<Category>/[topic].md`。
@@ -37,4 +37,4 @@
 ## 3. 與軟體研發工作流對接 (`code.p04` & `code.p07`)
 
 - **動刀前盤點（`code.p04`）**：於實作計畫雙層文檔衝擊表預先標明須新增／修改／免更之 `docs/` 載體與 Public API Docstrings 目標。
-- **結案驗收（`code.p07`）**：觸發 @{skill}("standards-docs") 逐項核對上述 7 大維度與雙層載體，確認零死鏈、零大段貼碼、零工單註解殘留，再勾選 `P07_walkthrough.md` 結案核對清單。
+- **結案驗收（`code.p07`）**：依上表 7 大維度、雙層載體與 `author_guide_and_checklist.md` 自檢清單逐項核對，確認零死鏈、零大段貼碼、零工單註解殘留，再勾選 `P07_walkthrough.md` 結案核對清單。

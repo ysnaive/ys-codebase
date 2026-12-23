@@ -12,7 +12,7 @@
 - [模式八：收斂 `## 常見踩坑指南 (Gotchas)` 至主檔尾部](#模式八收斂-常見踩坑指南-gotchas-至主檔尾部)
 - [模式九：Core 2.0 插槽解耦與條件編譯瘦身](#模式九core-20-插槽解耦與條件編譯瘦身)
 
-在階段三執行無損重構時，依診斷問題套用下列模式（所有巨集示範均已受 `literal` 保護）：
+於 `skill-audit` 審計獲拍板並轉入下游交付流（如 `aw.revision` 或 `aw.batch`）執行無損重構時，依診斷問題套用下列模式（所有巨集示範均已受 `literal` 保護）：
 
 ---
 
@@ -29,7 +29,7 @@ description: 文檔與計畫規範手冊。依循專案規範處理文檔與進�
 description: 撰寫、組織與審校專案系統知識庫文檔（docs/ 之全域總覽、主題手冊與 DESIGN_NOTES）。觸發情境：查閱或更新 docs/ 知識庫文檔，或執行結案知識庫對齊審查前。
 
 # 軌跡 B-Strict（高風險/長流程 — 純顯式觸發）
-description: 針對既有 Skill 執行五維度靜態診斷、漸進式揭露重構與評測生成。僅於顯式輸入指令時觸發，嚴禁主動觸發。
+description: 針對既有 Skill 執行五維度靜態診斷與漸進式揭露審計。僅於顯式輸入指令時觸發，嚴禁主動觸發。
 
 # 軌跡 B-Assist（會話/輔助指令 — 顯式或明確委託）
 description: 透過盲眼子代理執行無假設探索、冷眼審查與反方查驗。僅於顯式輸入指令或明確要求透過盲眼子代理執行任務時觸發。
@@ -74,7 +74,7 @@ description: "授權守門技能（Example）。僅於顯式輸入指令時觸�
 **修改前**：`請用 view_file 讀檔，並用 Bash 工具跑狀態查詢 CLI。`
 **修改後**：
 ```markdown
-- **預設方式**：透過 `@{literal.begin}()@{locale}("agent_tool.run_command")@{literal.end}()` 執行 `yscb aw plan status`。
+- **預設方式**：透過 `@{literal.begin}()@{locale}("agent_tool.run_command")@{literal.end}()` 執行 `@{literal.begin}()@{task}("agents-workflow.plan_status")@{literal.end}()`。
 - **唯讀備援**：若處於純唯讀沙盒，改以 `@{literal.begin}()@{locale}("agent_tool.view_file")@{literal.end}()` 檢視目錄大綱。
 ```
 
@@ -96,7 +96,7 @@ description: "授權守門技能（Example）。僅於顯式輸入指令時觸�
 ```markdown
 - [ ] Step 1：唯讀探勘與診斷
 - [ ] Step 2：呈遞提案卡並 End Turn 等待拍板
-- [ ] Step 3：寫檔並執行 yscb aw compile -> yscb aw release 驗證
+- [ ] Step 3：寫檔並執行 `@{literal.begin}()@{task}("agents-workflow.compile_cmd")@{literal.end}()` -> `@{literal.begin}()@{task}("agents-workflow.release_cmd")@{literal.end}()` 驗證
 ```
 
 ---

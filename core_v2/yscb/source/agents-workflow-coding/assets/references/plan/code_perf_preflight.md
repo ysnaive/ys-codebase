@@ -1,3 +1,4 @@
+@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)
 # 效能閉環前置自檢與契約 (`code.perf-preflight`)
 
 本手冊定義 `code.perf-loop` 首步 `code.perf-preflight` 之三項專案前置自檢、雙出口不變性紅線、停止條件契約與開發者啟動簽核門禁。
@@ -12,7 +13,7 @@ code.perf-preflight 執行檢核表：
 
 ## 1. 三項專案前置自檢硬門禁 (Pre-Flight Readiness Audit)
 
-進入多輪自治優化前，**嚴禁憑口頭印象跳過實測**，必須透過 `@{locale}("agent_tool.run_command")` 與 @{skill}("manual-ast")／@{skill}("standards-testing") 逐項取證並寫入 `perf_charter.md`（範本 `@{path}("template://perf_charter.tmpl.md")`）：
+進入多輪自治優化前，**嚴禁憑口頭印象跳過實測**，必須透過 `@{locale}("agent_tool.run_command")` 與 @{skill}("manual-ast")@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)／@{skill}("standards-testing")@{if.end}() 逐項取證並寫入 `perf_charter.md`（範本 `@{path}("template://perf_charter.tmpl.md")`）：
 
 1. **測試防護網完備**：確認目標模組具備可重複執行之自動化回歸測試集，實機跑通並記錄指令、案例總數與 100% 通過率；若缺乏核心行為回歸測試保護，**不得啟動閉環**。
 2. **可重現效能分析與量測能力**：確認存在低雜訊、可重現之剖析器（Profiler）或基準量測流程，明確建置組態、預熱與多輪中位數統計口徑；僅憑主觀體感或單次抖動數據不得過關。
@@ -41,3 +42,4 @@ code.perf-preflight 執行檢核表：
 - **契約摘要**：In-Scope `[範圍]` / 停止條件 `[已勾選條件]` / 保留門檻 `[門檻摘要]`
 - **待確認事項**：請確認契約內容，是否授權勾選 `[授權啟動]` 進入 `code.perf-run` 閉環實驗，或選 `[自檢未過／中止]`？
 ```
+@{if.end}()

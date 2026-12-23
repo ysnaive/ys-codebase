@@ -7,6 +7,7 @@ import re
 from typing import Final, Optional
 
 from core.surface.sdk import SemanticUri, TaskContext
+from yscb.agents_workflow_coding.sdk import AwCodingConfig
 from yscb.agents_workflow.sdk import (
     AW_VERIFY_MARKDOWN_REF,
     PlanGateIssue,
@@ -279,6 +280,11 @@ def run_gate_p03(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     return PlanGateResult(status="PASS", summary="介面與例外契約規格", files=(car.filename,), issues=md_out.warnings)
 
 
+def _is_testing_enabled(ctx: TaskContext) -> bool:
+    """Return True unless project config explicitly disables automated testing ('testing': 'off')."""
+    return ctx.load_config(AwCodingConfig).testing != "off"
+
+
 def run_gate_p04(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     """Verify P04 implementation plan & doc impact; split mode left-shifts P01<->P06 traceability."""
     car, md_out, early = _verify_phase_carrier(ctx, req, 4)
@@ -299,23 +305,24 @@ def run_gate_p04(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
                     ),
                 ),
             )
-        p01_name, p01_text = _extract_p01_text(ctx, req)
-        if p01_name and p01_text:
-            missing = sorted(extract_active_requirement_ids(p01_text) - extract_active_requirement_ids(ctx.vfs.read_text(p06_u)))
-            if missing:
-                joined = ", ".join(missing)
-                return PlanGateResult(
-                    status="FAIL",
-                    files=(car.filename,),
-                    issues=(
-                        PlanGateIssue(
-                            file="P06_test_plan.md",
-                            category="TRACEABILITY",
-                            message=f"Left-shift traceability failed: P01 IDs missing in P06_test_plan.md: {joined}.",
-                            fix_hint=f"Map {joined} into 'P06_test_plan.md' §1 before proceeding to P05.",
+        if _is_testing_enabled(ctx):
+            p01_name, p01_text = _extract_p01_text(ctx, req)
+            if p01_name and p01_text:
+                missing = sorted(extract_active_requirement_ids(p01_text) - extract_active_requirement_ids(ctx.vfs.read_text(p06_u)))
+                if missing:
+                    joined = ", ".join(missing)
+                    return PlanGateResult(
+                        status="FAIL",
+                        files=(car.filename,),
+                        issues=(
+                            PlanGateIssue(
+                                file="P06_test_plan.md",
+                                category="TRACEABILITY",
+                                message=f"Left-shift traceability failed: P01 IDs missing in P06_test_plan.md: {joined}.",
+                                fix_hint=f"Map {joined} into 'P06_test_plan.md' §1 before proceeding to P05.",
+                            ),
                         ),
-                    ),
-                )
+                    )
     if md_out.unchecked_count > 0:
         return PlanGateResult(
             status="IN_PROGRESS",
@@ -410,77 +417,61 @@ def run_gate_p06(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     if md_out.issues:
         return PlanGateResult(status="FAIL", files=("P06_test_plan.md",), issues=(*md_out.issues, *md_out.warnings))
 
-    test_text = ctx.vfs.read_text(test_uri)
-    if _TEST_CASE_ID_RE.search(test_text) is None:
-        return PlanGateResult(
-            status="FAIL",
-            files=("P06_test_plan.md",),
-            issues=(
-                PlanGateIssue(
-                    file="P06_test_plan.md",
-                    category="ID_MATRIX",
-                    message="P06_test_plan.md must contain at least one FT-XX, ET-XX, or RT-XX test case ID.",
-                    fix_hint="Add FT-01/ET-01/RT-01 test cases in P06_test_plan.md §1.",
-                ),
-            ),
-        )
-
-    sec2_text = md_out.section_bodies.get("2", "").strip()
-    sec2_err = _verify_p06_sec2_execution_log(sec2_text)
-    if sec2_err is not None:
-        return PlanGateResult(
-            status="FAIL",
-            files=("P06_test_plan.md",),
-            issues=(
-                PlanGateIssue(
-                    file="P06_test_plan.md",
-                    category="TEST_EXECUTION",
-                    message=sec2_err,
-                    fix_hint="Record passing automated test results (Passed/PASS) with zero Pending/Failed/Error rows in P06_test_plan.md §2.",
-                ),
-            ),
-        )
-
-    has_p01 = any(st.step_id == "code.p01" for st in req.ledger_steps)
-    has_iterate_dev = any(st.step_id == "code.iterate-dev" for st in req.ledger_steps)
-    if not has_p01 and has_iterate_dev:
-        rev_uri = req.plan_dir.join("revision_log.md")
-        if not ctx.vfs.exists(rev_uri):
-            return PlanGateResult(
-                status="FAIL",
-                files=("P06_test_plan.md",),
-                issues=(
-                    PlanGateIssue(
-                        file="revision_log.md",
-                        category="TRACEABILITY",
-                        message="Missing 'revision_log.md' required for code.iterate-dev REV-XX traceability.",
-                        fix_hint="Ensure 'revision_log.md' from code.iterate-dev exists before verifying code.p06.",
-                    ),
-                ),
-            )
-        expected_revs = _extract_active_rev_ids(ctx.vfs.read_text(rev_uri))
-        covered_revs = _extract_active_rev_ids(md_out.section_bodies.get("1", ""))
-        missing_revs = sorted(expected_revs - covered_revs)
-        if missing_revs:
-            joined = ", ".join(missing_revs)
+    testing_on = _is_testing_enabled(ctx)
+    if testing_on:
+        test_text = ctx.vfs.read_text(test_uri)
+        if _TEST_CASE_ID_RE.search(test_text) is None:
             return PlanGateResult(
                 status="FAIL",
                 files=("P06_test_plan.md",),
                 issues=(
                     PlanGateIssue(
                         file="P06_test_plan.md",
-                        category="TRACEABILITY",
-                        message=f"Iteration IDs from 'revision_log.md' are missing in P06_test_plan.md §1: {joined}.",
-                        fix_hint=f"Map {joined} into P06_test_plan.md §1 test cases.",
+                        category="ID_MATRIX",
+                        message="P06_test_plan.md must contain at least one FT-XX, ET-XX, or RT-XX test case ID.",
+                        fix_hint="Add FT-01/ET-01/RT-01 test cases in P06_test_plan.md §1.",
                     ),
                 ),
             )
-    else:
-        p01_name, p01_text = _extract_p01_text(ctx, req)
-        if p01_name and p01_text:
-            missing_ids = sorted(extract_active_requirement_ids(p01_text) - extract_active_requirement_ids(test_text))
-            if missing_ids:
-                joined = ", ".join(missing_ids)
+
+        sec2_text = md_out.section_bodies.get("2", "").strip()
+        sec2_err = _verify_p06_sec2_execution_log(sec2_text)
+        if sec2_err is not None:
+            return PlanGateResult(
+                status="FAIL",
+                files=("P06_test_plan.md",),
+                issues=(
+                    PlanGateIssue(
+                        file="P06_test_plan.md",
+                        category="TEST_EXECUTION",
+                        message=sec2_err,
+                        fix_hint="Record passing automated test results (Passed/PASS) with zero Pending/Failed/Error rows in P06_test_plan.md §2.",
+                    ),
+                ),
+            )
+
+        has_p01 = any(st.step_id == "code.p01" for st in req.ledger_steps)
+        has_iterate_dev = any(st.step_id == "code.iterate-dev" for st in req.ledger_steps)
+        if not has_p01 and has_iterate_dev:
+            rev_uri = req.plan_dir.join("revision_log.md")
+            if not ctx.vfs.exists(rev_uri):
+                return PlanGateResult(
+                    status="FAIL",
+                    files=("P06_test_plan.md",),
+                    issues=(
+                        PlanGateIssue(
+                            file="revision_log.md",
+                            category="TRACEABILITY",
+                            message="Missing 'revision_log.md' required for code.iterate-dev REV-XX traceability.",
+                            fix_hint="Ensure 'revision_log.md' from code.iterate-dev exists before verifying code.p06.",
+                        ),
+                    ),
+                )
+            expected_revs = _extract_active_rev_ids(ctx.vfs.read_text(rev_uri))
+            covered_revs = _extract_active_rev_ids(md_out.section_bodies.get("1", ""))
+            missing_revs = sorted(expected_revs - covered_revs)
+            if missing_revs:
+                joined = ", ".join(missing_revs)
                 return PlanGateResult(
                     status="FAIL",
                     files=("P06_test_plan.md",),
@@ -488,11 +479,29 @@ def run_gate_p06(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
                         PlanGateIssue(
                             file="P06_test_plan.md",
                             category="TRACEABILITY",
-                            message=f"Requirement IDs from '{p01_name}' are missing in P06_test_plan.md: {joined}.",
+                            message=f"Iteration IDs from 'revision_log.md' are missing in P06_test_plan.md §1: {joined}.",
                             fix_hint=f"Map {joined} into P06_test_plan.md §1 test cases.",
                         ),
                     ),
                 )
+        else:
+            p01_name, p01_text = _extract_p01_text(ctx, req)
+            if p01_name and p01_text:
+                missing_ids = sorted(extract_active_requirement_ids(p01_text) - extract_active_requirement_ids(test_text))
+                if missing_ids:
+                    joined = ", ".join(missing_ids)
+                    return PlanGateResult(
+                        status="FAIL",
+                        files=("P06_test_plan.md",),
+                        issues=(
+                            PlanGateIssue(
+                                file="P06_test_plan.md",
+                                category="TRACEABILITY",
+                                message=f"Requirement IDs from '{p01_name}' are missing in P06_test_plan.md: {joined}.",
+                                fix_hint=f"Map {joined} into P06_test_plan.md §1 test cases.",
+                            ),
+                        ),
+                    )
 
     non_s3_unchecked = sum(cnt for sec_k, cnt in md_out.unchecked_by_section.items() if sec_k != "3")
     if non_s3_unchecked > 0:
@@ -510,16 +519,26 @@ def run_gate_p06(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
         )
 
     if md_out.unchecked_by_section.get("3", 0) > 0:
+        wait_summary = (
+            "自動化測試與追溯通過，待開發者驗收簽核"
+            if testing_on
+            else "建置與靜態核對完成（testing=off，免自動化測試），待開發者驗收簽核"
+        )
+        wait_msg = (
+            "Automated tests and traceability passed; awaiting developer §3 UX sign-off."
+            if testing_on
+            else "Verification checklist ready (agents-workflow-coding.testing='off'); awaiting developer §3 UX sign-off."
+        )
         return PlanGateResult(
             status="IN_PROGRESS",
-            summary="自動化測試與追溯通過，待開發者驗收簽核",
+            summary=wait_summary,
             files=("P06_test_plan.md",),
             status_label="WAITING_APPROVAL",
             issues=(
                 PlanGateIssue(
                     file="P06_test_plan.md",
                     category="SIGN_OFF",
-                    message="Automated tests and traceability passed; awaiting developer §3 UX sign-off.",
+                    message=wait_msg,
                     fix_hint="Confirm UX result ('[測試通過]' or '[跳過/免測]') and check off '- [x]' in §3.",
                     severity="INFO",
                 ),
@@ -763,6 +782,19 @@ def _find_h2_section_span(doc_text: str, heading_re: re.Pattern[str]) -> Optiona
 
 def run_gate_perf_preflight(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     """Verify code.perf-preflight perf_charter.md 3 readiness checks, stop conditions, and §4 sign-off."""
+    if not _is_testing_enabled(ctx):
+        return PlanGateResult(
+            status="FAIL",
+            files=("perf_charter.md",),
+            issues=(
+                PlanGateIssue(
+                    file="perf_charter.md",
+                    category="TESTING_DISABLED",
+                    message="Project config 'agents-workflow-coding.testing' is 'off'; code.perf-loop requires an automated regression test suite.",
+                    fix_hint="Establish automated regression tests and set agents-workflow-coding.testing='on', or switch to code.full.",
+                ),
+            ),
+        )
     charter_uri = req.plan_dir.join("perf_charter.md")
     if not ctx.vfs.exists(charter_uri):
         return PlanGateResult(status="NOT_STARTED")

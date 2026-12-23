@@ -19,7 +19,7 @@ code.iterate-dev 執行檢核表：
 - **強制不可退讓底線**：
   1. **零臆測（Zero Speculation）**：每輪目標、破壞性邊界或架構取捨有歧義時立即提問，嚴禁擅自腦補。
   2. **零敷衍修補（Zero Shallow Patches）**：嚴守 `@{path}("standard://CodeQualityStandards.md")`（禁靜默吞錯、禁放寬測試斷言、禁 1 行轉發殼、禁生產碼留存 `REV-XX` 工單註解）。
-  3. **架構邊界與實機回歸**：遵循 @{skill}("manual-ast") 查核跨模組衝擊與第一方空間隔離（`source/`），並遵循 @{skill}("standards-testing") 執行架構邊界測試與受影響子系統真實回歸（嚴禁未跑實測即宣告過關）。
+  3. **架構邊界與實機驗證**：遵循 @{skill}("manual-ast") 查核跨模組衝擊與第一方空間隔離（`source/`），@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)並遵循 @{skill}("standards-testing") 執行架構邊界測試與受影響子系統真實回歸（嚴禁未跑實測即宣告過關）@{if.else}()並執行建置／靜態檢查與手測留痕（`testing: off`）@{if.end}()。
 
 ## 2. 多輪 `[REV-01..NN]` 迭代紀錄與 `gate_iterate_dev` 守門
 
@@ -37,7 +37,7 @@ code.iterate-dev 執行檢核表：
 
 1. 勾選 `§2` `- [x]` 並執行 `@{task}("agents-workflow.plan_check")` 後，工作流推進至 `code.p06`。
 2. **剛性短循環追溯鏈 (`REV-XX -> FT/ET/RT`)**：`gate_p06` 會自動抽取 `revision_log.md` 全部活躍 `REV-XX` 編號，強制要求 100% 映射至 `P06_test_plan.md` `§1` 之 `FT/ET/RT` 測試案例並補齊全量回歸與開發者 `§3` 簽核。
-3. `code.p06` 過關後，若專案有織入 `kdb.sync-docs` 則同步知識庫索引，接著進入 `code.p07` 完成雙層文檔對齊（@{skill}("standards-docs")）；抵達 `code.p07` 後計畫為 `IDLE` 態，待確認無追加修訂再過站 `aw.close` 結案。
+3. `code.p06` 過關後（若有織入跨模組門禁則先依下方指引過站），進入 `code.p07` 完成雙層文檔對齊（@{skill}("standards-docs")）；`code.p07` 過站後計畫進入 `IDLE` 態，待確認無追加修訂再過站 `aw.close` 結案（若開發者已明示最終結案則當輪接續 `aw.close` 封口）。
 
 @{slot}("CODE_ITERATE_GUIDES")
 

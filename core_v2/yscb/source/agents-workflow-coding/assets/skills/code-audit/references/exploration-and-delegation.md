@@ -31,17 +31,16 @@
 5. **宣告式組態與註冊表引用**：JSON/YAML 清單、入口點字串或插件宣告引用。
 @{if.begin}(config="agents-workflow-coding:subagents", value="off", expect=false)
 
-## 4. 多軌代理執行與領域回傳契約 (Multi-Track Subagent Delegation)
+## 4. 唯讀審計多軌委派與回傳契約 (Read-Only Multi-Track Audit Delegation)
 
-| 範圍層級 | 可選執行軌道 | 運作方式 |
+| 範圍層級 | 可選執行軌道 | 運作方式（全程純唯讀，不修改生產碼） |
 | :--- | :--- | :--- |
-| **單檔 (`File`)** | **`[軌道 1] 主代理內聯`** | 主代理直接以分段讀取 `@{locale}("agent_tool.file_read_range")` 完成診斷與重構，零子代理開銷。 |
-| **單模組 (`Module`)** | **`[軌道 2A] 內聯` / `[軌道 2B] 盲眼子代理`** | `2A` 節約 Token；`2B` 依 @{skill}("blind-subagent") 與 `@{path}("standard://BlindSubagentStandards.md")` 委派唯讀掃描、反向查驗或 `R02` 盲審。 |
-| **全專案 (`Project`)** | **`[軌道 3A] 序列滾動` / `[軌道 3B] N 路平行`** | `3A` 由主代理逐一完成 `sub_n` 再進 `sub_n+1`；`3B` 按模組每回合上限 3~4 路平行派發，實作期禁各自跑全量耗時編譯測試，由主代理於 `P06` 統一驗證。 |
+| **單檔 (`File`)** | **`[軌道 1] 主代理內聯`** | 主代理直接以分段讀取 `@{locale}("agent_tool.file_read_range")` 完成五維度診斷與假陽性反詰，零子代理開銷。 |
+| **單模組 (`Module`)** | **`[軌道 2A] 內聯` / `[軌道 2B] 盲眼子代理`** | `2A` 節約 Token；`2B` 依 @{skill}("blind-subagent") 與 `@{path}("standard://BlindSubagentStandards.md")` 委派唯讀掃描與反方查驗。 |
+| **全專案 (`Project`)** | **`[軌道 3A] 序列盤點` / `[軌道 3B] N 路平行唯讀審計`** | `3A` 由主代理逐模組盤點彙整；`3B` 按模組分片每回合上限 3~4 路平行派發唯讀盲審子代理，主代理統整寫入審計報告（下游實施交由開發者確認後之 `aw.batch`／`code.full` 承接）。 |
 
 選用 `軌道 2B` 或 `軌道 3B` 時，強制遵循 `@{path}("standard://BlindSubagentStandards.md")`（單回合平行上限 3~4 個、零錨定禁讀既有 `plans/` 產物）：
-- **`Mode I`（單計畫切片探索 — 純唯讀）**：子代理回傳 $\le 400$ Tokens 摘要（契約邊界清單、`S1/S2` 候選清單、`D1~D5` 病灶座標表、既有測試指令），由主代理彙整寫入 `R{NN}`。
-- **`Mode II`（Umbrella 子計畫獨立審計）**：授權子代理直接落檔 `sub_XX/R{NN}_code-opt.md`，僅回傳 $< 50$ Tokens 收據（如 `sub_01 R01 已落檔 | P0:1 P1:4 P2:2`）。
-- **`[Cross-Module Mode A Handoff]`**：`軌道 3B` 平行實作若更動跨模組符號，回條須附帶 `舊符號 -> 新正統符號 + 外部調用座標` 對照表，供主代理編譯前批次對齊。
-- **反向查驗與跨代盲審**：高風險 `P0` 拆檔、`D2` 刪除或 `S3` 合併可派發 Devil's Advocate 反向查核多型分派與 20% 差異不變量；大型重構收尾可派發零錨定子代理產出 `R02` 驗證收斂。
+- **`Mode I`（單報告分片探索 — 純唯讀）**：子代理回傳 $\le 400$ Tokens 摘要（契約邊界清單、`S1/S2` 候選清單、`D1~D5` 病灶座標表、既有測試指令），由主代理彙整寫入 `R{NN}_code-audit.md`。
+- **`Mode II`（外部 `aw.batch` 子計畫獨立審計，非單一 `aw.research@code-audit` 預設）**：若本審計係於已簽核之 `aw.batch` 容器內按子計畫分派，始授權子代理直接落檔 `sub_XX/R{NN}_code-audit.md` 並回傳 $< 50$ Tokens 收據（如 `sub_01 R01 已落檔 | P0:1 P1:4 P2:2`）。
+- **反向證偽查驗**：高風險 `P0` 拆檔、`D2` 刪除或 `S3` 合併建議可派發 Devil's Advocate（原型 ③）反向查核多型分派與 20% 差異不變量，防假陽性處方。
 @{if.end}()

@@ -310,32 +310,14 @@
       "prepare": "agents-workflow.prepare_research",
       "gates": ["agents-workflow.check_research_frame"]
     },
-    "aw.research-scout": {
-      "title": "廣域探索",
-      "summary": "橫向調研當前公認成熟方案、既有先例／資產與相關領域全貌",
+    "aw.research-analyze": {
+      "title": "探索、實證剖析與反詰",
+      "summary": "廣域盤點成熟方案與既有先例、深度實證剖析並反向反詰假陽性，自由撰寫 §2",
       "param": "optional",
       "param_hint": "topic",
       "standalone": false,
       "refs": { "skills": ["plan"], "docs": ["skill://plan/references/research.md"] },
-      "gates": ["agents-workflow.check_research_scout"]
-    },
-    "aw.research-dive": {
-      "title": "深度求索",
-      "summary": "從廣域探索觸及之項目篩選高價值對象深入實證剖析，自由撰寫 §2",
-      "param": "optional",
-      "param_hint": "topic",
-      "standalone": false,
-      "refs": { "skills": ["plan"], "docs": ["skill://plan/references/research.md"] },
-      "gates": ["agents-workflow.check_research_dive"]
-    },
-    "aw.research-verify": {
-      "title": "反向反詰",
-      "summary": "從結論反推是否適用本次命題、核實假陽性與漏洞，視需要插入 aw.discuss",
-      "param": "optional",
-      "param_hint": "topic",
-      "standalone": false,
-      "refs": { "skills": ["plan"], "docs": ["skill://plan/references/research.md"] },
-      "gates": ["agents-workflow.check_research_verify"]
+      "gates": ["agents-workflow.check_research_analyze"]
     },
     "aw.research-conclude": {
       "title": "調研收斂",
@@ -368,15 +350,13 @@
   },
   "workflows": {
     "aw.research": {
-      "title": "通用五步認知調研流",
-      "summary": "以 3 節自由正文 R{NN}_{topic}.md 配合問題界定、廣域探索、深度求索、反向反詰與收斂之跨領域調研流",
+      "title": "通用三步調研流",
+      "summary": "以 3 節自由正文 R{NN}_{topic}.md 1:1 對應問題界定、探索剖析與反詰、結論收斂之跨領域調研流",
       "param": "optional",
       "param_hint": "topic",
       "chain": [
         "aw.research-frame",
-        "aw.research-scout",
-        "aw.research-dive",
-        "aw.research-verify",
+        "aw.research-analyze",
         "aw.research-conclude"
       ]
     },

@@ -155,7 +155,7 @@
     {
       "token": "RESEARCH_DOMAIN_GUIDES",
       "mode": "below",
-      "const": "### 軟體工程調研取證與反詰指引（`agents-workflow-coding`）\n- **`scout` / `dive` 源碼實證**：涉及既有源碼或套件契約時，遵循 @{skill}(\"manual-ast\") 以 `@{task}(\"ast.query_nodes\")`、`@{task}(\"ast.outline\")` 與 `@{task}(\"ast.slice_parts\")` 核實真實符號、簽名與行號，嚴禁憑記憶臆測內外部 API；微原型或量測腳本限置於計畫目錄 `poc/`，零生產源碼污染。\n- **`verify` 反向核實**：涉及重構、刪碼或架構改動時，以 `@{task}(\"ast.impact\")`、`@{task}(\"ast.refs\")` 與全文搜尋複驗跨模組呼叫端爆炸半徑與隱性引用（泛型／多型／反射／組態），避免假陽性與遺漏橋接層。"
+      "const": "### 軟體工程調研取證與反詰指引（`agents-workflow-coding`）\n- **源碼實證**：涉及既有源碼或套件契約時，遵循 @{skill}(\"manual-ast\") 以 `@{task}(\"ast.query_nodes\")`、`@{task}(\"ast.outline\")` 與 `@{task}(\"ast.slice_parts\")` 核實真實符號、簽名與行號，嚴禁憑記憶臆測內外部 API；微原型或量測腳本限置於計畫目錄 `poc/`，零生產源碼污染。\n- **反向核實**：涉及重構、刪碼或架構改動時，以 `@{task}(\"ast.impact\")`、`@{task}(\"ast.refs\")` 與全文搜尋複驗跨模組呼叫端爆炸半徑與隱性引用（泛型／多型／反射／組態），避免假陽性與遺漏橋接層。"
     },
     {
       "token": "PLAN_PREFLIGHT_CHECKS",
@@ -165,22 +165,22 @@
     {
       "token": "PLAN_SELECTION_HINTS",
       "mode": "below",
-      "const": "- **軟體研發手冊**：`aw.revision`（`<=100 LOC`／0 API）｜`code.iterate`（[高頻迭代](./references/code_iterate_dev.md)）｜`code.perf-loop`（[自檢](./references/code_perf_preflight.md)／[實驗](./references/code_perf_run.md)／[總驗收](./references/code_perf_review.md)）｜`code.full`（[P01](./references/code_p01_requirements.md)／[P02](./references/code_p02_architecture.md)／[P03](./references/code_p03_api_spec.md)／[P04](./references/code_p04_plan.md)／[P05](./references/code_p05_task.md)／[P06](./references/code_p06_test.md)／[P07](./references/code_p07_walkthrough.md)@{if.begin}(config=\"agents-workflow-coding:subagents\", value=\"off\", expect=false)／[委派](./references/exploration-and-delegation.md)@{if.end}()）；存量審計用 @{skill}(\"code-audit\")／@{skill}(\"test-audit\")。"
+      "const": "- **軟體研發手冊**：`aw.revision`（`<=100 LOC`／0 API）｜`code.iterate`（[高頻迭代](./references/code_iterate_dev.md)）@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false)｜`code.perf-loop`（[自檢](./references/code_perf_preflight.md)／[實驗](./references/code_perf_run.md)／[總驗收](./references/code_perf_review.md)）@{if.end}()｜`code.full`（[P01](./references/code_p01_requirements.md)／[P02](./references/code_p02_architecture.md)／[P03](./references/code_p03_api_spec.md)／[P04](./references/code_p04_plan.md)／[P05](./references/code_p05_task.md)／[P06](./references/code_p06_test.md)／[P07](./references/code_p07_walkthrough.md)@{if.begin}(config=\"agents-workflow-coding:subagents\", value=\"off\", expect=false)／[委派](./references/exploration-and-delegation.md)@{if.end}()）；存量審計用 @{skill}(\"code-audit\")@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false)／@{skill}(\"test-audit\")@{if.end}()。"
     },
     {
       "token": "WORKFLOW_DISCUSS_GUIDES",
       "mode": "below",
-      "const": "- **軟體工程補充探針（涉及源碼或架構變更時生效）**：\n  - **組件查重復用**：新增類別或底層服務前先遵循 @{skill}(\"manual-ast\") 以 `@{task}(\"ast.query_nodes\")` 核對現有符號，未附正交差異證明嚴禁平行重造輪子。\n  - **無頭與生命週期邊界**：核查新預設值／全域註冊是否污染無頭測試與沙盒隔離，以及熱重載、取消、逾時與銷毀回退之冪等性與異常安全。\n  - **跨切面全局契約**：核查是否觸及全域座標／時鐘／ID／序列化契約，防局部修補撕裂全域不變量。"
+      "const": "- **軟體工程符號查重探針（涉及源碼或架構變更時生效）**：新增類別或底層服務前先遵循 @{skill}(\"manual-ast\") 以 `@{task}(\"ast.query_nodes\")` 核對現有符號，未附正交差異證明嚴禁平行重造輪子。"
     },
     {
       "token": "WORKFLOW_REVISION_GUIDES",
       "mode": "below",
-      "const": "### 軟體快速迭代四門禁與原地升級熔斷界線（涉及源碼變更時生效）\n- **四門禁硬指標**：① 單步可控且原則 `<= 100 LOC`、② Public API 0 新增／0 破壞、③ 0 跨模組新依賴、④ 100% 子系統回歸測試實機留證（遵循 @{skill}(\"standards-testing\")）。\n- **表層微調 vs. 核心邏輯／Bug Fix 分界**：純 UI/UX/DX 文案排版、靜態常數或文檔勘誤適用 `aw.revision`；若變更觸及核心狀態機、多類別控制流重寫或跨模組 Bug 修復，不得強塞 `aw.revision`。\n- **越界原地升級熔斷**：任一門禁超標立即停手請示，由開發者拍板後於同計畫原地執行 `@{task}(\"agents-workflow.plan_add\") code.full` 或（經顯式授權）`@{task}(\"agents-workflow.plan_add\") code.iterate` 升級推進。"
+      "const": "### 軟體快速迭代四門禁與目標升級對應（涉及源碼變更時生效）\n- **四門禁硬指標**：① 單步可控且原則 `<= 100 LOC`、② Public API 0 新增／0 破壞、③ 0 跨模組新依賴、④ @{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false)100% 子系統回歸測試實機留證（遵循 @{skill}(\"standards-testing\")）@{if.else}()建置／靜態檢查與實機手測留證@{if.end}()。\n- **表層微調 vs. 核心邏輯／Bug Fix 分界**：純 UI/UX/DX 文案排版、靜態常數或文檔勘誤適用 `aw.revision`；觸及核心狀態機、多類別重寫或跨模組 Bug 修復須停手請示，依上方強制升級熔斷銜接 `code.full`（若改採 `code.iterate` 則另立計畫避免 `revision_log.md` 格式衝突）。"
     },
     {
       "token": "AUTO_DOMAIN_RULES",
       "mode": "below",
-      "const": "- **軟體研發精實連續推進手冊（必讀）**：`code.full` 或 `aw.sub-plan` 啟動前先完整讀取 [code_auto_fastpath.md](./references/code_auto_fastpath.md)（涵蓋 `P{XX}-{YY}_auto.md` 合併載體、先定位再讀模板落檔、@{skill}(\"standards-testing\") 強制載入與 `code.p06` `WAITING_APPROVAL` 停靠規則）。"
+      "const": "- **軟體研發精實連續推進手冊（必讀）**：`code.full` 或 `aw.sub-plan` 啟動前先完整讀取 [code_auto_fastpath.md](./references/code_auto_fastpath.md)（涵蓋 `P{XX}-{YY}_auto.md` 合併載體、先定位再讀模板落檔@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false)、@{skill}(\"standards-testing\") 強制載入@{if.end}()與 `code.p06` `WAITING_APPROVAL` 停靠規則）。"
     },
     {
       "token": "STANDARDS_DOCS_DOMAIN_GUIDES",
@@ -190,12 +190,12 @@
     {
       "token": "HOW_TO_YSCB_MODULES",
       "mode": "below",
-      "const": "- **軟體研發組合拳 (`agents-workflow-coding`)**：百行小修 `aw.revision`、顯式授權高頻短循環 `code.iterate`、不變性效能閉環 `code.perf-loop`（須過 3 項專案前置自檢）、正式研發 `code.full` + @{skill}(\"auto\")、通用調研 `aw.research@<topic>`、結構探索 @{skill}(\"manual-ast\")、測試守門 @{skill}(\"standards-testing\")、存量代碼與測試審計 @{skill}(\"code-audit\") / @{skill}(\"test-audit\")。"
+      "const": "### agents-workflow-coding — 軟體研發工作流與品質套組\n- 百行小修 `aw.revision`、顯式授權高頻短循環 `code.iterate`@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false)、不變性效能閉環 `code.perf-loop`（須過 3 項專案前置自檢）@{if.end}()、正式研發 `code.full` + @{skill}(\"auto\")、通用調研 `aw.research@<topic>`、結構探索 @{skill}(\"manual-ast\")@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false)、測試守門 @{skill}(\"standards-testing\")@{if.end}()、存量代碼審計 @{skill}(\"code-audit\")@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false) / 測試審計 @{skill}(\"test-audit\")@{if.end}()。"
     },
     {
       "token": "HOW_TO_CONFIG_MODULES",
       "mode": "below",
-      "const": "- **`config://agents-workflow-coding`**：核對 `subagents`（`off` / `manual` / `auto`，個人配額可覆寫於 `config.local.json`）與專案層 `STANDARDS_TESTING_GUIDES` 插槽。"
+      "const": "- **`config://agents-workflow-coding`**：核對 `subagents`（`off` / `manual` / `auto`，個人配額可透過 `@{task}(\"core.config.set\")` 覆寫於本機層 `config.local/`）與 `testing`（`on` / `off`，團隊層寫入 `config://agents-workflow-coding/config.project.json`）。探勘根目錄確認專案是否具備自動化測試架構：有則維持 `testing: \"on\"` 並補齊專案層 `STANDARDS_TESTING_GUIDES`（測試指令與拓撲）；無則建議於團隊層設 `testing: \"off\"`（自動裁剪測試技能並切換 `code.p06` 為人工驗證模式）。"
     }
   ],
   "steps": {

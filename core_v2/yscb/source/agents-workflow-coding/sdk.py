@@ -8,9 +8,10 @@ from typing import Literal
 
 @dataclass(frozen=True, slots=True)
 class AwCodingConfig:
-    """Configuration contract for software engineering workflow SOP and subagent delegation."""
+    """Configuration contract for software engineering workflow SOP, testing mode, and subagent delegation."""
 
     subagents: Literal["off", "manual", "auto"] = "auto"
+    testing: Literal["on", "off"] = "on"
 
 
 __all__ = ["AwCodingConfig"]

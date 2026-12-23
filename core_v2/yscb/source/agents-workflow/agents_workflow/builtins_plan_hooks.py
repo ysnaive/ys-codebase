@@ -737,73 +737,14 @@ def _check_research_section(
     return PlanGateResult(status="PASS", summary=f"{pass_label}（{req.param or fname}）", files=(fname,))
 
 
-def _research_checkpoint_hold(
-    ctx: TaskContext,
-    req: PlanGateRequest,
-    *,
-    summary: str,
-    message: str,
-    fix_hint: str,
-) -> PlanGateResult:
-    fname = _find_research_report_file(ctx, req) or "RXX_research.md"
-    return PlanGateResult(
-        status="NOT_STARTED",
-        summary=summary,
-        files=(fname,),
-        issues=(
-            PlanGateIssue(
-                file=fname,
-                category="RESEARCH_CHECKPOINT",
-                message=message,
-                fix_hint=fix_hint,
-                severity="INFO",
-            ),
-        ),
-    )
-
-
 def run_check_research_frame(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     """Gate hook for aw.research-frame: verify §1 Background & Objectives."""
     return _check_research_section(ctx, req, section_hint="1.", pass_label="完成問題界定")
 
 
-def run_check_research_scout(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.research-scout: hold on pending entry to focus wide exploration, pass on active/passed."""
-    if req.prior_state == "pending":
-        return _research_checkpoint_hold(
-            ctx,
-            req,
-            summary="聚焦廣域探索：盤點公認成熟方案、既有先例與領域全貌",
-            message="進入廣域探索階段（aw.research-scout）：先橫向調研當前公認成熟方案、既有資產／先例與相關領域全貌，避免過早收窄視角。",
-            fix_hint="完成廣域探索（多面向／大範圍可分批派發盲眼子代理）並鎖定高價值線索後，執行 'yscb aw plan check' 推進至深度求索。",
-        )
-    return _check_research_section(ctx, req, section_hint="1.", pass_label="完成廣域探索")
-
-
-def run_check_research_dive(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.research-dive: hold on pending entry to focus deep exploration, verify §2 on active/passed."""
-    if req.prior_state == "pending":
-        return _research_checkpoint_hold(
-            ctx,
-            req,
-            summary="聚焦深度求索：針對高價值線索深入實證並自由撰寫 §2",
-            message="進入深度求索階段（aw.research-dive）：從廣域探索觸及的項目中篩選對本次命題真正有用的部分深入剖析，以自由格式撰寫 §2 核心分析與實證評估。",
-            fix_hint="填寫 §2 核心分析與實證評估（禁硬湊無意義陪跑方案）後，執行 'yscb aw plan check' 推進至反向反詰。",
-        )
-    return _check_research_section(ctx, req, section_hint="2.", pass_label="完成深度求索")
-
-
-def run_check_research_verify(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.research-verify: hold on pending entry for reverse applicability & false-positive rebuttal."""
-    if req.prior_state == "pending":
-        return _research_checkpoint_hold(
-            ctx,
-            req,
-            summary="聚焦反向反詰：從結論回推適用性與假陽性核實",
-            message="進入反向反詰階段（aw.research-verify）：從目前結論反向回推是否真正適用本次命題的條件與約束、核實假陽性與隱性前提漏洞；若發現需與開發者收斂之分歧，可視需求執行 'yscb aw plan insert aw.discuss@<topic>'。",
-            fix_hint="完成反詰修補 §2 並撰寫 §3 結論與後續建議（保留 '- [ ]' 待確認）後，執行 'yscb aw plan check' 推進至調研收斂。",
-        )
-    return _check_research_section(ctx, req, section_hint="2.", pass_label="完成反向反詰")
+def run_check_research_analyze(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Gate hook for aw.research-analyze: verify §2 Core Analysis & Empirical Evaluation."""
+    return _check_research_section(ctx, req, section_hint="2.", pass_label="完成核心分析與實證評估")
 
 
 def run_check_research_conclude(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:

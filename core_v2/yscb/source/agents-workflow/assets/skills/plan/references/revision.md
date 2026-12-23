@@ -9,7 +9,7 @@
   1. **獨立小修**：透過 `@{task}("agents-workflow.plan_new") <slug> -s aw.revision[@<topic>]` 建立，處理需求明確、單步可控之局部修訂、文案潤飾或靜態參數調整。
   2. **調研間受控小實驗**：於 `aw.research` 進行中若須對工作區實物進行受控小幅驗證實驗（超出純 `poc/` 隔離範圍），顯式透過 `@{task}("agents-workflow.plan_insert") aw.revision@<exp>` 留痕執行，嚴禁於調研步階偷改本體資產。
   3. **交付後微調**：於尚未歸檔之既有計畫（包含 `IDLE` 或剛收尾待驗收之計畫）透過 `@{task}("agents-workflow.plan_add") aw.revision[@<topic>]` 追加新一輪微調條目，保留完整審計鏈。
-- **強制升級熔斷**：執行中一旦發現變更超出單步可控範疇、觸及核心架構／跨模組依賴或破壞既有外部契約，**必須立即停手**，轉入 @{skill}("discuss") 評估升級；凡屬同一主題且尚未歸檔之計畫，可直接以 `@{task}("agents-workflow.plan_add") <正式工作流>` 原地升級完整流程（若已屬另一獨立主題或需平行治理，則另開新計畫或 `aw.sub-plan@<slug>`）。
+- **強制升級熔斷**：執行中一旦發現變更超出單步可控範疇、觸及核心架構／跨模組依賴或破壞既有外部契約，**必須立即停手**，轉入 @{skill}("discuss") 評估升級；獲開發者拍板後，若當前未過站之 `aw.revision` 前沿需作廢升級，先經授權以 `@{task}("agents-workflow.plan_override") --skip` 解除阻塞前沿，再以 `@{task}("agents-workflow.plan_add") <正式工作流>` 銜接（注意：若目標工作流與 `aw.revision` 共用不同格式之 `revision_log.md`，或屬另一獨立主題，應改為另立新計畫或 `aw.sub-plan@<slug>` 以免檔名與 `ANTI_TAMPER` 衝突）。
 
 @{slot}("WORKFLOW_REVISION_GUIDES")
 
@@ -30,5 +30,5 @@
 - **產出文件**：`revision_log.md`、`plan.md`
 - **修訂摘要**：[[REV-0N] 1~2 行變更內容與驗證結果]
 - **異動清單**：[關鍵異動檔案路徑]
-- **待確認事項**：`@{task}("agents-workflow.plan_check")` 已通過；請問是否繼續追加步階，或掛入 `aw.close` 結案歸檔？
+- **待確認事項**：`@{task}("agents-workflow.plan_check")` 已通過；請問是否繼續追加步階，或掛入 `aw.close` 宣告結案（歸檔須另經許可執行 `plan archive`）？
 ```

@@ -152,9 +152,7 @@ class TestBaseAssetsAndMultiHostE2E(WorkspaceTestFixture):
                 [ln.split(" ")[1] for ln in wf.lines],
                 [
                     "aw.research-frame@sync",
-                    "aw.research-scout@sync",
-                    "aw.research-dive@sync",
-                    "aw.research-verify@sync",
+                    "aw.research-analyze@sync",
                     "aw.research-conclude@sync",
                 ],
             )
@@ -166,7 +164,7 @@ class TestBaseAssetsAndMultiHostE2E(WorkspaceTestFixture):
             pdir = self.sandbox.project_dir / "plans" / created.plan_rel
             r_file = pdir / "R01_sync.md"
             self.assertTrue(r_file.is_file())
-            # 1) Fill §1 -> passes frame, stops at scout (prior_state='pending' checkpoint)
+            # 1) Fill §1 only -> passes frame, stops at analyze (FAIL on §2 placeholder)
             r_file.write_text(
                 "# 專題調研與分析報告 (Research Report)\n\n"
                 "> **建立日期**：2026-12-23  \n"
@@ -178,36 +176,12 @@ class TestBaseAssetsAndMultiHostE2E(WorkspaceTestFixture):
                 "- [ ] 確認開發者對調研結論與後續方向之拍板\n",
                 encoding="utf-8",
             )
-            c_scout = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
-            self.assertEqual(c_scout.passed_steps, ("aw.research-frame@sync",))
-            self.assertEqual(c_scout.frontier_step, "aw.research-scout@sync")
-            self.assertEqual(c_scout.verdict, "NOT_STARTED")
-            self.assertTrue(any(i.category == "RESEARCH_CHECKPOINT" for i in c_scout.issues))
+            c_analyze = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
+            self.assertEqual(c_analyze.passed_steps, ("aw.research-frame@sync",))
+            self.assertEqual(c_analyze.frontier_step, "aw.research-analyze@sync")
+            self.assertEqual(c_analyze.verdict, "FAIL")
 
-            # 2) Finish wide scout -> passes scout, stops at dive checkpoint
-            c_dive = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
-            self.assertEqual(c_dive.passed_steps, ("aw.research-scout@sync",))
-            self.assertEqual(c_dive.frontier_step, "aw.research-dive@sync")
-            self.assertEqual(c_dive.verdict, "NOT_STARTED")
-
-            # 3) Write free-form §2 -> passes dive, stops at verify checkpoint
-            r_file.write_text(
-                "# 專題調研與分析報告 (Research Report)\n\n"
-                "> **建立日期**：2026-12-23  \n"
-                "> **狀態帳本**：[plan.md](./plan.md)  \n\n"
-                "---\n\n"
-                "## 1. 背景與調研目標 (Background & Objectives)\n\nEvaluate sync latency under 50ms.\n\n"
-                "## 2. 核心分析與實證評估 (Core Analysis & Evaluation)\n\nMeasured baseline p95 is 18ms across 3 mature patterns.\n\n"
-                "## 3. 結論與後續建議 (Conclusion & Next Steps)\n\n[待填寫]\n\n"
-                "- [ ] 確認開發者對調研結論與後續方向之拍板\n",
-                encoding="utf-8",
-            )
-            c_verify = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
-            self.assertEqual(c_verify.passed_steps, ("aw.research-dive@sync",))
-            self.assertEqual(c_verify.frontier_step, "aw.research-verify@sync")
-            self.assertEqual(c_verify.verdict, "NOT_STARTED")
-
-            # 4) Complete reverse rebuttal & fill §3 (unchecked) -> passes verify, holds at conclude WAITING_APPROVAL
+            # 2) Write free-form §2 + §3 (unchecked) -> passes analyze, holds at conclude WAITING_APPROVAL
             r_file.write_text(
                 "# 專題調研與分析報告 (Research Report)\n\n"
                 "> **建立日期**：2026-12-23  \n"
@@ -220,12 +194,12 @@ class TestBaseAssetsAndMultiHostE2E(WorkspaceTestFixture):
                 encoding="utf-8",
             )
             c_wait = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
-            self.assertEqual(c_wait.passed_steps, ("aw.research-verify@sync",))
+            self.assertEqual(c_wait.passed_steps, ("aw.research-analyze@sync",))
             self.assertEqual(c_wait.frontier_step, "aw.research-conclude@sync")
             self.assertEqual(c_wait.verdict, "IN_PROGRESS")
             self.assertEqual(c_wait.status_label, "WAITING_APPROVAL")
 
-            # 5) Check off §3 -> passes conclude -> IDLE -> aw.close -> CLOSED
+            # 3) Check off §3 -> passes conclude -> IDLE -> aw.close -> CLOSED
             r_file.write_text(r_file.read_text(encoding="utf-8").replace("- [ ]", "- [x]"), encoding="utf-8")
             c_idle = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
             self.assertFalse(c_idle.completed, f"Expected IDLE before aw.close, got {c_idle}")

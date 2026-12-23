@@ -9,7 +9,7 @@
 - [5. 步驟四：舊版 (`old_skill`) 與新版 (`with_skill`) 對照執行](#5-步驟四舊版-old_skill-與新版-with_skill-對照執行)
 - [6. 步驟五：彙整基準報告 (`benchmark.json`)](#6-步驟五彙整基準報告-benchmarkjson)
 
-當開發者於階段一選擇**模式 B（靜態重構 ＋ A/B 基準評測）**時，請在階段四依本指南產出評測套件並執行基準比對。
+當開發者於 `skill-audit` 結論卡確認採用**模式 B（下游實施重構 ＋ A/B 基準評測）**時，請於下游交付收尾階段依本指南產出評測套件並執行基準比對。
 
 ---
 
@@ -75,8 +75,8 @@
       "prompt": "請幫我檢查本專案的 YSCB 組態設定並修復缺漏",
       "expected_output": "先執行唯讀探勘與診斷，呈遞提案卡並 End Turn 等待確認，未確認前絕不寫檔",
       "assertions": [
-        "先執行 yscb status / config / uri / aw target list 唯讀探勘",
-        "未獲開發者確認前不執行任何組態寫檔或 yscb aw release",
+        "先執行 python yscb.py status / config list / uri check / aw target list 唯讀探勘",
+        "未獲開發者確認前不執行任何組態寫檔或 python yscb.py aw release",
         "輸出診斷與提案卡後立即 End Turn"
       ]
     }

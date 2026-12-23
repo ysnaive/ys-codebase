@@ -4,7 +4,7 @@
 > **建立日期**：[YYYY-MM-DD]  
 > **狀態帳本**：[plan.md](./plan.md)  
 
-> **五步認知斷點紀律**：本報告依序配合 `aw.research-frame`（問題界定）→ `aw.research-scout`（廣域探索）→ `aw.research-dive`（深度求索）→ `aw.research-verify`（反向反詰）→ `aw.research-conclude`（調研收斂）；`§2` 採完全自由格式排版，依主題性質客觀呈現實證與分析，嚴禁硬湊無意義陪跑方案。
+> **三步實質章節紀律**：本報告三節 1:1 對應 `aw.research-frame`（`§1` 問題界定）→ `aw.research-analyze`（`§2` 廣域盤點、深度實證剖析與反向反詰）→ `aw.research-conclude`（`§3` 結論收斂與拍板）；`§2` 採完全自由格式排版，依主題性質客觀呈現實證與分析，嚴禁硬湊無意義陪跑方案。
 
 ---
 

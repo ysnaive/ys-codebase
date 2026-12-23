@@ -1,3 +1,4 @@
+@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)
 # 不變性效能閉環自治實驗契約 (`code.perf-run`)
 
 本手冊定義 `code.perf-loop` 核心自治階段 `code.perf-run` 之獨立分支初始化、Step 0 基線盤點、單熱點證據驅動實驗迴圈、Exit B 即時分流與 `gate_perf_run` 雙載體守門規則。
@@ -21,7 +22,7 @@ code.perf-run 執行檢核表：
 
 ## 2. 單輪閉環實驗紀律 (Per-Iteration Discipline)
 
-每一輪迭代嚴格遵循以下八步，並全程遵守 `@{path}("standard://CodeQualityStandards.md")` 與 @{skill}("manual-ast")／@{skill}("standards-testing")：
+每一輪迭代嚴格遵循以下八步，並全程遵守 `@{path}("standard://CodeQualityStandards.md")` 與 @{skill}("manual-ast")@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)／@{skill}("standards-testing")@{if.end}()：
 
 1. **停機條件前置檢查**：開輪前先核對 `perf_charter.md` `§3` 所有已勾選之停止條件（時間／輪次／連續收斂／目標達標）；任一觸發即停止開新輪並填寫 `§3` 收官宣告。
 2. **鎖定單一聚焦假設**：僅針對剖析數據證實之單一熱點提出單變因假設，嚴禁單輪同時疊加多個無關改動導致歸因失真。
@@ -32,7 +33,7 @@ code.perf-run 執行檢核表：
 7. **KEEP / REVERT 原子落帳**：
    - **KEEP**：回歸 100% 通過且達契約保留門檻 $\to$ 僅提交該輪代碼為 1 個獨立原子 Commit，記錄 Commit SHA 與數據至 `experiment_log.md` `§1`/`§2`。
    - **REVERT**：未達門檻、收益落於雜訊內或複雜度不成比例 $\to$ 完整還原工作樹代碼異動（不殘留實驗垃圾），**保留 `experiment_log.md` 失敗紀錄與洞察**，避免後輪重複踩坑。
-8. **長程巡航與交接相容**：本階段完整相容 @{skill}("auto")、`/goal` 持續推進，以及 @{skill}("pause") + @{skill}("continue") 跨對話斷點接續；實驗尚未收官時 `§3` 保持待收官態，由 `gate_perf_run` 回傳 `IN_PROGRESS`。
+8. **長程巡航與交接相容**：本階段完整相容 @{skill}("auto")、宿主 IDE 長任務模式（如 `/goal`），以及 @{skill}("pause") + @{skill}("continue") 跨對話斷點接續；實驗尚未收官時 `§3` 保持待收官態，由 `gate_perf_run` 回傳 `IN_PROGRESS`。
 
 ## 3. `gate_perf_run` 雙載體守門規則
 
@@ -41,3 +42,4 @@ code.perf-run 執行檢核表：
 - 當 `§0`/`§1` 完備但 `§3` 尚為空白或 `Pending`/`TBD`/待收官佔位時，守門回傳 `IN_PROGRESS` 表示閉環仍在進行中；填妥具體停機原因後執行 `@{task}("agents-workflow.plan_check")` 即過站進入 `code.perf-review`。
 
 @{slot}("CODE_PERF_LOOP_GUIDES")
+@{if.end}()

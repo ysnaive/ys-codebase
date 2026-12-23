@@ -4,24 +4,27 @@
 
 ```markdown
 code.p04 執行檢核表：
-- [ ] 1. 依 P03 之 Bottom-Up DAG 撰寫 P04_implementation_plan.md 檔案異動與分步任務（T-XX / TASK-XX）
+- [ ] 1. 依 P03 之 Bottom-Up DAG 撰寫 P04_implementation_plan.md 檔案異動與分步任務（TASK-XX）
 - [ ] 2. 完成雙層文檔衝擊盤點（中觀 docs/ + 微觀 Public API Docstrings）
-- [ ] 3. (逐項分檔模式) 依 standards-testing 補齊 P06_test_plan.md §1 案例並驗證 100% 覆蓋完整追溯鏈
+- [ ] 3. (逐項分檔模式) @{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)依 standards-testing 補齊 P06_test_plan.md §1 案例並驗證 100% 覆蓋完整追溯鏈@{if.else}()確認 P06_test_plan.md §1 建置／手測驗證清單完備@{if.end}()
 - [ ] 4. 完成動刀前合規守門並勾選 §3 檢核項 [x]，執行 @{task}("agents-workflow.plan_check") 後呈遞狀態卡並 End Turn
 ```
 
 ## 1. 產物載體與雙層文檔衝擊盤點
 
 - **載體**：逐項分檔寫 `P04_implementation_plan.md`（範本 `@{path}("template://P04_implementation_plan.tmpl.md")`）；連續推進寫 `P{XX}-{YY}_auto.md` `§4`。
-- **雙層文檔衝擊清冊（對齊 @{skill}("standards-docs")，無全域根目錄日誌強制要求）**：
+- **雙層文檔衝擊清冊（對齊 @{skill}("standards-docs")）**：
   - **中觀層 (`docs/`)**：評估是否更新模組手冊（`README.md`）、專題設計手冊或僅記錄反直覺工程妥協之 `DESIGN_NOTES.md`（不須更新則明填「免更」與理由）。
   - **微觀層 (Docstrings)**：列明所有新增／異動 Public API 須同步維護之 Docstrings 與關鍵不變量 Why-Driven 動機註解。
 
-## 2. 左移追溯守門與檢核勾選 (`DR-XX -> FR/EC/NFR -> ADR -> T-XX -> FT/ET/RT`)
+## 2. 左移追溯守門與檢核勾選 (`DR-XX -> FR/EC/NFR -> ADR -> TASK-XX -> FT/ET/RT`)
 
-- **觸發 @{skill}("standards-testing")**：分檔模式定稿 `P06_test_plan.md` §1 前，確認測試檔符合「子系統 1:1 歸戶（`test_<subsystem>.*`）」並涵蓋正向副作用與負向異常攔截，確保完整軟體追溯鏈 **`DR-XX -> FR/EC/NFR -> ADR -> T-XX -> FT/ET/RT`** 零斷裂。
+@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)- **觸發 @{skill}("standards-testing")**：分檔模式定稿 `P06_test_plan.md` §1 前，確認測試檔符合「子系統 1:1 歸戶（`test_<subsystem>.*`）」並涵蓋正向副作用與負向異常攔截，確保完整軟體追溯鏈 **`DR-XX -> FR/EC/NFR -> ADR -> TASK-XX -> FT/ET/RT`** 零斷裂。
 - **守門硬條件 (`gate_p04`)**：
   1. 分檔模式強制檢核 `P06_test_plan.md` 已存在（否則 `COMPANION` 退件），且涵蓋 `P01` 100% 活躍 `FR/EC/NFR` ID（遺漏任何 ID 即以 `TRACEABILITY` 退件）。
+@{if.else}()- **守門硬條件 (`gate_p04`)**：
+  1. 分檔模式強制檢核 `P06_test_plan.md` 驗證草案已存在（`testing: off` 豁免自動化追溯 ID 強制檢核）。
+@{if.end}()
   2. `P04`（或合併檔 `§4`）內所有檢核方框皆須勾選 `- [x]`；未勾選時 `@{task}("agents-workflow.plan_check")` 停駐 `IN_PROGRESS`，嚴禁偷跑進 `code.p05` 改源碼。
 
 ## 3. 動刀前合規守門 (`Pre-Code Constitutional Analyze Gate`)

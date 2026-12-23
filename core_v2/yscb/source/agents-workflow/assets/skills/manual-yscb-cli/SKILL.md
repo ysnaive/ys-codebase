@@ -28,7 +28,7 @@ manual-yscb-cli 執行前檢核表：
 ## 2. 雙軌執行與 `-h` 按需自省 (2-Track Execution)
 
 1. **軌跡 A — 技能內建指令直跑 (`Skill-Vetted Fast Pass`)**：各技能（如 @{skill}("plan")）步驟中已明文列出完整語法之標準指令（如 `@{task}("core.status")`、`@{task}("agents-workflow.compile_cmd")`、`@{task}("agents-workflow.plan_status")`、`@{task}("agents-workflow.plan_check")`、`@{task}("agents-workflow.list_cmd")`），均已完成安全審核或由技能內建卡點守門，可直接執行無須重複查 `-h`。
-2. **軌跡 B — 非常規指令與未知旗標強制 `-h` 自省 (`JIT -h Inspection`)**：準備調用未於當前技能明文列出之子命令、嘗試非標準旗標或不確定權限等級時，**嚴禁猜測參數**，必須先沿用 `@{task}("core.status")` 同款專案啟動前綴執行 `<cli_prefix> <group> [subcommand] -h` 查閱 `Security` 等級、參數型別與守門限制。
+2. **軌跡 B — 非常規指令與未知旗標強制 `-h` 自省 (`JIT -h Inspection`)**：準備調用未於當前技能明文列出之子命令、嘗試非標準旗標或不確定權限等級時，**嚴禁猜測參數**，必須先沿用 `@{task}("core.status")` 相同之啟動入口執行 `<啟動入口> <group> [subcommand] -h` 查閱 `Security` 等級、參數型別與守門限制。
 
 ---
 
@@ -47,7 +47,5 @@ manual-yscb-cli 執行前檢核表：
 
 ## 常見踩坑指南 (Gotchas)
 
-- **切勿因裸指令 `yscb` 不在 PATH 就誤判 CLI 未就緒**：專案工作區一律沿用編譯解算之 `python yscb.py <args...>`（Linux/macOS：`python3 yscb.py <args...>`）呼叫；未先嘗試腳本入口前嚴禁降級手寫 `plan.md`。
 - **歷史授權不可跨任務沿用**：開發者在前一個任務或先前回合授權過的 `[GATED]` 操作，絕不可沿用至當前任務；每次觸及 `[GATED]` 指令均須重新取得當輪明確確認與新的 `--approve=<token>`。
 - **切勿忽略 `@{task}("agents-workflow.plan_check")` 之非零退出碼與 Fix Hint**：`check` 回傳非零代表產物仍有缺漏或佔位符未清零，須逐項依 Fix Hint 修正後重驗，嚴禁繞過。
-- **切勿在未自省 `-h` 時憑舊記憶猜測子命令**：2.0 已統一模組群組語法（如 `@{task}("core.daemon.status")`、`@{task}("agents-workflow.plan_check")`），不確定語法一律先跑 `-h`。

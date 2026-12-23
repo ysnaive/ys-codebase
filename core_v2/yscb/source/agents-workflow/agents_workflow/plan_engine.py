@@ -48,11 +48,9 @@ from .builtins_plan_hooks import (
     run_check_discuss,
     run_check_handoff,
     run_check_outputs,
+    run_check_research_analyze,
     run_check_research_conclude,
-    run_check_research_dive,
     run_check_research_frame,
-    run_check_research_scout,
-    run_check_research_verify,
     run_check_revision,
     run_check_sub_plan,
     run_check_todo,
@@ -420,12 +418,8 @@ def _invoke_gate(ctx: TaskContext, task_id: TaskId, req: PlanGateRequest) -> Pla
         return run_check_close(ctx, req)
     if tid == "agents-workflow.check_research_frame":
         return run_check_research_frame(ctx, req)
-    if tid == "agents-workflow.check_research_scout":
-        return run_check_research_scout(ctx, req)
-    if tid == "agents-workflow.check_research_dive":
-        return run_check_research_dive(ctx, req)
-    if tid == "agents-workflow.check_research_verify":
-        return run_check_research_verify(ctx, req)
+    if tid == "agents-workflow.check_research_analyze":
+        return run_check_research_analyze(ctx, req)
     if tid == "agents-workflow.check_research_conclude":
         return run_check_research_conclude(ctx, req)
     if tid == "agents-workflow.check_batch_plan":
@@ -1036,7 +1030,7 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
                 passed_steps=tuple(passed_now),
                 frontier_step=None,
                 issues=(),
-                message="All queued steps passed (IDLE). Run 'yscb aw plan add <step>' for next iteration or 'yscb aw plan add aw.close' to close.",
+                message="All queued steps passed (IDLE). If final closure was requested, run 'yscb aw plan add aw.close' then 'yscb aw plan check' to seal CLOSED; otherwise run 'yscb aw plan add <step>' for next iteration or stop.",
                 plan_state="IDLE",
                 passed_notes=tuple(passed_notes),
             )
@@ -1259,7 +1253,9 @@ def _build_recovery_capsule(
                 for item in unchecked_items[:3]:
                     capsule_lines.append(f"  - [ ] {item}")
         if spec is not None and spec.refs.skills:
-            capsule_lines.append("Recommended skills: " + ", ".join(spec.refs.skills))
+            live_ref_skills = _filter_live_skill_hints(ctx, aw_cfg, spec.refs.skills)
+            if live_ref_skills:
+                capsule_lines.append("Recommended skills: " + ", ".join(live_ref_skills))
         if spec is not None and spec.refs.docs:
             resolved_docs = tuple(_resolve_doc_ref_display(ctx, aw_cfg, d) for d in spec.refs.docs)
             capsule_lines.append("Reference docs: " + ", ".join(resolved_docs))
@@ -1403,6 +1399,36 @@ def _resolve_doc_ref_display(ctx: TaskContext, aw_cfg: AwConfig, raw_ref: str) -
         return raw_ref
 
 
+def _filter_live_skill_hints(
+    ctx: TaskContext,
+    aw_cfg: AwConfig,
+    raw_skills: Sequence[str],
+) -> tuple[str, ...]:
+    """Filter out compile-pruned skills when the primary target's skills_dir has been materialized."""
+    if not raw_skills:
+        return ()
+    try:
+        state = _load_packaging_state(ctx)
+        first_tid = aw_cfg.release_targets[0] if aw_cfg.release_targets else ""
+        target_spec = state.targets.get(first_tid) if first_tid else None
+        if target_spec is None or target_spec.skills_dir is None or not ctx.vfs.exists(target_spec.skills_dir):
+            return tuple(raw_skills)
+        skill_flags = {sid: sp.apply_affix for sid, sp in state.skills.items()}
+        eff_names = resolve_effective_skill_names(
+            skill_flags,
+            aw_cfg.skill_prefix,
+            aw_cfg.skill_postfix,
+        )
+        kept = [
+            sid
+            for sid in raw_skills
+            if ctx.vfs.exists(target_spec.skills_dir.join(eff_names.get(sid, sid)).join("SKILL.md"))
+        ]
+        return tuple(kept)
+    except (ValueError, YscbError):
+        return tuple(raw_skills)
+
+
 def _resolve_frontier_guidance(
     ctx: TaskContext,
     aw_cfg: AwConfig,
@@ -1417,7 +1443,7 @@ def _resolve_frontier_guidance(
         else:
             out_hints.append(o.path)
     guide_hints = tuple(_resolve_doc_ref_display(ctx, aw_cfg, d) for d in spec.refs.docs)
-    skill_hints = tuple(spec.refs.skills)
+    skill_hints = _filter_live_skill_hints(ctx, aw_cfg, spec.refs.skills)
     return (tuple(out_hints), guide_hints, skill_hints)
 
 

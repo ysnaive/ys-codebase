@@ -1,11 +1,11 @@
 ---
 name: plan
-description: 編排、初始化與推進第零公理計畫容器，維護 plans/ 目錄與 plan.md 單一前沿帳本。觸發情境：判定原地延續或新建計畫容器、調整步階序列、推進前沿門禁或操作 yscb aw plan 指令時。
+description: 編排、初始化與推進 Plan × Step × Workflow 計畫容器，維護 plans/ 目錄與 plan.md 單一前沿帳本。觸發情境：判定原地延續或新建計畫容器、調整步階序列、推進前沿門禁或操作 yscb aw plan 指令時。
 ---
 
 # 計畫編排與執行引擎中樞 (Plan)
 
-本技能統管計畫容器決策、`plan.md` 單一前沿推進與模板／狀態卡交付；查詢完整已註冊工作流目錄、領域選型細則或進階 `[GATED]` 指令（`override`/`archive`/`search`）時，按需讀取 [workflow-catalog.md](./references/workflow-catalog.md)。
+本技能統管計畫容器決策、`plan.md` 單一前沿推進與模板／狀態卡交付。
 
 ## 1. 核心模型與容器決策
 
@@ -19,7 +19,7 @@ plan 容器決策檢核表：
 - [ ] 4. 完成前沿產物並過 `plan check` 後，輸出 5~10 行狀態卡並 End Turn
 ```
 
-- **原地延續 vs. 新建**：同主題未歸檔計畫（含 `IDLE`、`roadmap.md` 或 `aw.todo#TODO-XX`）用 `plan set-active` + `plan add/insert` 原地延續；全新主題才 `plan new`。需落檔之討論一律寫入計畫目錄 `discuss_init.md`，不寫入 IDE 私有暫存目錄（確保計畫目錄為唯一真理）。
+- **原地延續 vs. 新建**：同主題未歸檔計畫（含 `IDLE`、`roadmap.md` 或帳本步階 `aw.todo#TODO-XX`〔CLI 傳入 `aw.todo@TODO-XX`〕）用 `plan set-active` + `plan add/insert` 原地延續；全新主題才 `plan new`。需落檔之討論一律寫入計畫目錄 `discuss_<topic>.md`（如 `discuss_init.md`），不寫入 IDE 私有暫存目錄（確保計畫目錄為唯一真理）。
 - **寬泛需求先收斂**：需求過於抽象時先對話反問，不急建空容器。
 
 @{slot}("PLAN_PREFLIGHT_CHECKS")
@@ -28,14 +28,14 @@ plan 容器決策檢核表：
 
 - **立項與排程**：`@{task}("agents-workflow.plan_status")`、`@{task}("agents-workflow.plan_new", detail="usage")`、`@{task}("agents-workflow.plan_add", detail="usage")`、`@{task}("agents-workflow.plan_insert", detail="usage")`
 - **推進與恢復**：`@{task}("agents-workflow.plan_check", detail="usage")`（重驗防篡改、推進前沿並自動腳手架下一模板）、`@{task}("agents-workflow.plan_resume", detail="usage")`
-- **進階目錄與 `[GATED]` 指令**：需查詢已註冊工作流／獨立步階全表、各領域階段手冊或 `override`/`archive`/`search` 用法時，讀取 [workflow-catalog.md](./references/workflow-catalog.md)（或跑 `@{task}("agents-workflow.workflow_list")`）。
-- **JIT 讀 `Guide:`**：編輯任何前沿產物前先精讀 `plan check` 回報之 `Guide:` 與對應技能（因為門禁會依該手冊校驗必要章節與檢查項），並一律依 CLI 腳手架或 `template://`（如 `@{path}("template://plan.tmpl.md")`）初始化，不翻讀 `@{path}("workflow.archived://")` 舊檔當範本。
+- **工作流目錄與進階 CLI**：需查詢已註冊工作流／獨立步階全表、`search` 或 `[GATED]` 指令（`override`/`archive`）用法時，讀取 [workflow-catalog.md](./references/workflow-catalog.md)（或跑 `@{task}("agents-workflow.workflow_list")`）。
+- **JIT 讀 `Guide:`**：編輯任何前沿產物前先精讀 `plan check` 回報之 `Guide:` 與對應技能（因為門禁會依該手冊校驗必要章節與檢查項），並一律依 CLI 腳手架或已發布範本（如 `@{path}("template://discuss.tmpl.md")`）初始化，不翻讀 `@{path}("workflow.archived://")` 舊檔當範本。
 - **常用單層手冊**：[discuss.md](./references/discuss.md)｜[revision.md](./references/revision.md)｜[handoff.md](./references/handoff.md)｜[research.md](./references/research.md)｜[batch_plan.md](./references/batch_plan.md)｜[batch_review.md](./references/batch_review.md)。
 @{slot}("PLAN_SELECTION_HINTS")
 - **結案與 End Turn**：單步完成並過 `plan check` 後僅輸出極簡狀態卡（產出路徑、摘要、待確認項）並立即 End Turn（僅顯式授權之 @{skill}("auto") 連續區間例外）。
 
 ## 常見踩坑指南 (Gotchas)
 
-- **切勿手改 `plan.md` 勾選狀態或事後修改已過站檔案**：`plan check` 具 `ANTI_TAMPER` 重驗，擅改會直接退回前沿。
+- **切勿手改 `plan.md` 勾選狀態或破壞已過站產物合規性**：`plan check` 具 `ANTI_TAMPER` 全量重驗，擅改會直接退回前沿（合法回寫如 `code.p05` `BACKPROP` 更新 `P02`/`P03` 時，須維持原階段門禁合規）。
 - **切勿未經當輪許可執行 `plan override` 或 `plan archive`**：兩者為 `[GATED]` 不可逆操作，須獲准並附理由 `-m` 與 `--approve=<token>`。
 - **切勿把 `IDLE` 計畫當已結案而重複 `plan new`**：既有步驟跑完但未掛 `aw.close` 時屬 `IDLE`，應原地 `plan add` 延續或補掛 `aw.close` 結案。

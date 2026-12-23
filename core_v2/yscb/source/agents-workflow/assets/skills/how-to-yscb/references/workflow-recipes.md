@@ -21,11 +21,11 @@
 | 任務意圖與規模 | 推薦機制 / 節點 | 觸發入口或指令 | 核心產物與推進節奏 |
 | :--- | :--- | :--- | :--- |
 | **順手排程多件零足跡待處理小事** | **零足跡佇列 (`queue`)** | @{skill}("queue") | 透過 `@{task}("agents-workflow.queue_list")` 等子命令管理免建檔輕量任務佇列 |
-| **隨手記一筆微觀技術債 / 小點子** | **輕量待辦 (`todo`)** | @{skill}("todo") | 免讀盲寫追加至 `TODO.md`（單調遞增 `TODO-XX`），可日後 `todo promote` 綁定 `aw.todo#TODO-XX` |
+| **隨手記一筆微觀技術債 / 小點子** | **輕量待辦 (`todo`)** | @{skill}("todo") | 免讀盲寫追加至 `TODO.md`（單調遞增 `TODO-XX`），可日後 `todo promote`（CLI 傳入 `aw.todo@TODO-XX`，帳本記為 `aw.todo#TODO-XX`） |
 | **長期跨領域構想 / 儲備晉升** | **技術路線圖 (`roadmap`)** | @{skill}("roadmap") | 存於 `@{path}("workflow.roadmap://")` 之 `{topic}.md`，成熟後物理搬移晉升立項 |
 | **需求對齊或異常深度歸因** | **雙模決策討論 (`aw.discuss`)** | @{skill}("discuss") / @{skill}("plan") | 產出 `discuss_*.md` 鎖定 `DR-01..NN` 與顯式排除邊界後再推進 |
 | **邊界明確之單步局部修訂或小實驗** | **受控快速修訂 (`aw.revision`)** | @{skill}("plan") / `@{task}("agents-workflow.plan_new") <slug> -s aw.revision` | 於 `revision_log.md` 紀錄動機、異動與驗證，單步過站 |
-| **跨領域深度調研、方案剖析或多面向審計** | **五步認知調研 (`aw.research`)** | @{skill}("workflow-research") / `@{task}("agents-workflow.plan_new") <slug> -s aw.research@<topic>` | 零生產異動產出 3 節自由正文 `R{NN}_{topic}.md`，經廣域探索、深度求索與反向反詰後收斂詢問後續動作 |
+| **跨領域深度調研、方案剖析或多面向審計** | **三步調研 (`aw.research`)** | @{skill}("workflow-research") / `@{task}("agents-workflow.plan_new") <slug> -s aw.research@<topic>` | 零生產異動產出 3 節自由正文 `R{NN}_{topic}.md`（`frame -> analyze -> conclude`），廣域盤點、深度實證剖析與反詰後收斂詢問後續動作 |
 | **大型多階段任務拆解** | **兩層子計畫 (`aw.sub-plan`)** | @{skill}("plan")（`aw.sub-plan@<slug>#<NN>`） | 父計畫 `plan.md` 排入子計畫步階，子計畫 `sub_<NN>_<slug>/plan.md` 各自獨立推進至 `CLOSED` |
 | **領域完整交付與結案歸檔** | **領域 Workflow + `aw.close`** | @{skill}("plan") → 確認後 @{skill}("auto") → `aw.close` | 依專案已安裝領域模組串接標準步階，全步階完工進入 `IDLE` 後掛入 `aw.close` 宣告 `CLOSED` |
 

@@ -4,9 +4,9 @@
 
 ```markdown
 code.p02 執行檢核表：
-- [ ] 1. 對照 P01 所有 FR/EC/NFR，確認每項皆有明確架構組件、單向依賴邊界與 ADR 承接
+- [ ] 1. 對照 P01 所有 FR/EC/NFR，確認每項皆有明確架構組件、單向依賴邊界與 ADR 承接，並顯式完成「測試策略歸類」
 - [ ] 2. 若涉公開簽名修改或移除，先遵循 manual-ast 盤點全空間呼叫端影響面再撰寫 P02_architecture_plan.md
-- [ ] 3. (逐項分檔模式) 同步依 P06_test_plan.tmpl.md 建立 P06_test_plan.md 草案預排 FT/ET/RT
+- [ ] 3. (逐項分檔模式) 同步依 P06_test_plan.tmpl.md 建立 P06_test_plan.md 草案@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)預排 FT/ET/RT@{if.else}()預排建置與手測項目@{if.end}()
 - [ ] 4. 執行 @{task}("agents-workflow.plan_check") 過站，呈遞極簡狀態卡並立即 End Turn
 ```
 
@@ -21,6 +21,8 @@ code.p02 執行檢核表：
 - **單向依賴拓撲 (Acyclic DAG)**：清楚劃分組件職責與分層邊界，嚴禁引入循環依賴或底層模組反向耦合上層選配模組。
 - **破壞性簽名變更強制呼叫端盤點**：凡涉及移除、重命名或變更既有公開類別、建構子、函式、屬性或事件簽名，填寫受影響檔案清單前**必須先遵循 @{skill}("manual-ast") 執行 `@{task}("ast.impact")`、`@{task}("ast.callers")` 與 `@{task}("ast.refs")` 並搭配全文檢索盤點全空間呼叫端**（涵蓋生產碼、測試與範例空間），嚴禁憑記憶列舉導致實作期編譯返工。
 - **架構決策紀錄 (`ADR-XX` / `[P02:DR-XX]`)**：承接上游 `FR/EC/NFR` 記錄關鍵架構選型、狀態機邊界與快取／一致性取捨。
+@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)- **測試策略歸類（必填，對齊 @{skill}("standards-testing") `§2`）**：於 `P02` 顯式歸類本次任務屬「既有業務 Bug 修正／既有業務功能擴充／新建業務／行為等價重構與效能優化／純文檔組態」哪一類，並列出實際目標測試檔路徑與預計補測重點（嚴禁僅寫 `tests/.../*` 萬用字元）。
+@{if.end}()
 
 ## 3. 圖表排版優先級與 Mermaid 防呆
 

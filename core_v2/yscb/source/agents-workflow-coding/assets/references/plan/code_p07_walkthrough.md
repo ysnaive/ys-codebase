@@ -6,12 +6,12 @@
 code.p07 三步結案檢核表：
 - [ ] 步驟 1（雙層文檔對齊）：觸發 standards-docs 技能，依 P04 盤點同步中觀 docs/ 與微觀 Public API Docstrings
 - [ ] 步驟 2（撰寫結案報告）：落檔 P07_walkthrough.md，檢核 P05 偏差全數閉環、勾選全部檢核項 [x] 並提供推薦 Commit
-- [ ] 步驟 3（最終合規守門）：確認零死代碼／零工單註解殘留，執行 @{task}("agents-workflow.plan_check") 過站，呈遞完工卡並立即 End Turn
+- [ ] 步驟 3（最終合規守門與收口分流）：確認零死代碼／零工單註解殘留並執行 @{task}("agents-workflow.plan_check") 過站；若開發者已明示「最終結案／封口」，立即接續執行 @{task}("agents-workflow.plan_add") aw.close 與 @{task}("agents-workflow.plan_check") 封口至 CLOSED 後回報結案卡；否則停駐 IDLE 呈遞完工卡並 End Turn
 ```
 
 ## 1. 雙層文檔對齊規範 (Two-Tier Doc Alignment)
 
-執行文檔更新前必須觸發 @{skill}("standards-docs")（並參照其掛載之 `coding-docs.md`），按兩層載體精確對齊（**2.0 工作流無全域根目錄變更日誌強制要求**）：
+執行文檔更新前必須觸發 @{skill}("standards-docs")（並參照其掛載之 `coding-docs.md`），按「中觀 `docs/` + 微觀 Docstrings」兩層載體精確對齊：
 1. **中觀知識庫 (`docs/`) — 優先更新載體、實讀核對鐵律與 `DESIGN_NOTES.md` 防膨脹公理**：
    - 優先更新模組手冊（`docs/<Category>/README.md`）或專題架構手冊（`docs/<Category>/<topic>.md`），嚴禁在 `docs/` 複製貼上大段實作碼。
    - **實讀核對鐵律（填 `[免更]` 前強制必查）**：於 `P07_walkthrough.md` 的 `docs/` 列填寫「免更」前，**必須實際讀取並檢核**所有涵蓋本次異動源碼模組之既有 `docs/` 檔案（包含 `kdb.sync-docs` 或 `source_paths` 重疊回報之全部候選檔），凡文字敘述、表格欄位、預設行為或介面契約與最新實作不符者一律同步修訂；切勿誤信 `kdb docs check` 綠燈即免更新（該指令僅檢核 `D1`–`D4` 結構連結與符號存在性，不偵測 prose 文字陳舊）。
@@ -29,7 +29,9 @@ code.p07 三步結案檢核表：
 ## 3. 結案報告、`IDLE` 狀態與 `aw.close` / 發布邊界
 
 - **產物與守門 (`gate_p07`)**：依範本 `@{path}("template://P07_walkthrough.tmpl.md")` 產出 `P07_walkthrough.md`，確認 `P05` 偏差表全數閉環、雙層文檔與代碼清理檢核方框皆勾選 `- [x]`（未勾選停駐 `IN_PROGRESS`）、附上 Conventional Commits 格式推薦訊息，並實機執行 `@{task}("agents-workflow.plan_check")` 過站。
-- **`IDLE` 態與顯式 `aw.close` 結案提醒**：`code.p07` 通過後，若計畫序列尚未包含並通過 `aw.close`，計畫將處於 **`IDLE` 狀態（尚未正式封口）**——在過站 `aw.close` 之前，仍可依需求原地執行 `@{task}("agents-workflow.plan_add") aw.revision` 追加表層微調；確認全部交付無須續修後，執行 `@{task}("agents-workflow.plan_add") aw.close` 並過站 `plan_check` 方正式結案。
+- **`IDLE` 態與顯式 `aw.close` 結案分流**：`code.p07` 通過後，若計畫序列尚未包含 `aw.close`，計畫將處於 **`IDLE` 狀態（尚未正式封口）**。
+  - **開發者已明示最終結案／封口**：無須停在 `IDLE`，於本輪直接執行 `@{task}("agents-workflow.plan_add") aw.close` 並過站 `@{task}("agents-workflow.plan_check")` 正式封口至 `CLOSED` 後，再呈遞完工結案卡並 End Turn。
+  - **開發者未指示最終封口（僅完成 P07）**：停駐 `IDLE` 呈遞下方完工卡詢問後續動作（仍可依需求原地 `@{task}("agents-workflow.plan_add") aw.revision` 追加表層微調，或擇時補跑 `aw.close`）。
 - **嚴禁越權動作**：
   - **嚴禁自主升版或對外發布**：未獲開發者明確指令，絕不擅自變更版本號或執行正式打包發布。
   - **嚴禁擅自歸檔計畫**：計畫目錄預設留存原位，未獲指示絕不執行 `@{task}("agents-workflow.plan_archive")`。

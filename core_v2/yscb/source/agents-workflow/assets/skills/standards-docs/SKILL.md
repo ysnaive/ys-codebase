@@ -48,11 +48,3 @@ description: 撰寫、組織與審校專案系統知識庫文檔（docs/ 之全�
 ## 4. 領域文檔規範擴充
 
 @{slot}("STANDARDS_DOCS_DOMAIN_GUIDES")
-
----
-
-## 常見踩坑指南 (Gotchas)
-
-- **嚴禁把「過程修訂流水帳」寫進 `@{path}("workflow.docs://")` 主文檔**：知識庫只描述「當前現況（Status-Oriented）」，勿在 `README.md` 堆砌「某日把舊版改成新版」之過程流水帳（歷史追溯以歸檔計畫目錄為準）。
-- **嚴禁把長篇細節全塞進 `README.md` 導致入口膨脹**：當單一機制或規則超過 1 頁或涉及多階段狀態流轉時，應拆出獨立 `docs/<Category>/[topic].md` 並於 `README.md` 建立相對連結。
-- **嚴禁在修改既有複雜領域前漏讀 `DESIGN_NOTES.md`**：反直覺防坑設計與不變量集中於此，動手前先查閱可避免重蹈覆轍。

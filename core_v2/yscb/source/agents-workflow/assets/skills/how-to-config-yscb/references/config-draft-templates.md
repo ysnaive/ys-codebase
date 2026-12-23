@@ -8,11 +8,11 @@
 
 | 組態性質 | 建議寫入位置 | 典型設定鍵 | 版本控管 |
 | :--- | :--- | :--- | :---: |
-| **團隊共享組態** | `config.project.json` | `agents-workflow.paths.{plans,archived,roadmap,docs}`、`skill_prefix`、`skill_postfix` | 納入 Git |
+| **團隊共享組態** | `config://<module>/config.project.json` | `paths.{plans,archived,roadmap,docs}`、`skill_prefix`、`skill_postfix` 等模組團隊參數 | 納入 Git |
 | **專案工作流擴充** | `config://agents-workflow/contribute.json` + `snippets/*.md` | `inserts`（`PROJECT_ROLE_AND_BOUNDARIES` 等）、專案自訂 `skills` | 納入 Git |
-| **個人本機偏好** | `config.local.json`（`.config.local/`） | `agents-workflow.release_targets`（個人慣用 IDE/CLI）、本機埠號與密鑰 | **嚴禁入版控** |
+| **個人本機偏好** | `config.local/`（經 `@{task}("agents-workflow.target_set")` / `@{task}("core.config.set")` 寫入，不手改） | `release_targets`（個人慣用 IDE/CLI）、本機埠號與密鑰 | **嚴禁入版控** |
 
-> **`.gitignore` 必含項目**：`.config.local/`、`.storage.local/`、`*.local.json`。
+> **`.gitignore` 必含項目**：`config.local/`、`storage.local/`、`*.local.json`。
 
 ---
 
@@ -24,8 +24,8 @@
 - **① 專案角色與核心使命**：你是 `[專案名稱]` 的核心協作人員，本專案核心目標為 `[一句話核心目的]`。
 - **② 本體業務空間 (`First-Party Scope`)**：本體工作空間為 `[第一方核心目錄與文檔路徑清單]`；日常執行、驗證與問題排查 **100% 聚焦於此**。
 - **③ 外部工具包與黑盒依賴 (`External Toolkits`)**：
-  - **運行與第三方黑盒**：`module://`（已安裝模組僅讀隨包 `README.md`）、`.config.local/`、`.storage.local/`、`.venv/`、`node_modules/`、`vendor/` 預設視為穩定黑盒，嚴禁主動深讀實作或直接修改。
-  - **工作流二層物化唯讀空間**：依 `@{task}("agents-workflow.target_list")` 生效目標所對應之根目錄受託管區塊與技能投影目錄（如 `[由 target list 動態填入之入口檔與 skills_dir]`）屬編譯產物，嚴禁手動修改；所有客製化一律走第一層 `config://agents-workflow/` 並經 `@{task}("agents-workflow.compile_cmd")` 與 `@{task}("agents-workflow.release_cmd")` 同步。
+  - **運行與第三方黑盒**：`module://`（已安裝模組僅讀隨包 `README.md`）、`config.local/`、`storage.local/`、`.venv/`、`node_modules/`、`vendor/` 預設視為穩定黑盒，嚴禁主動深讀實作或直接修改。
+  - **工作流二層物化唯讀空間**：依各開發者本機執行 `@{task}("agents-workflow.target_list")` 對應之宿主入口檔受託管區塊與技能投影目錄屬編譯產物，嚴禁手動修改（亦勿將個人本機宿主目錄硬編碼入版控）；所有客製化一律走第一層 `config://agents-workflow/` 並經 `@{task}("agents-workflow.compile_cmd")` 與 `@{task}("agents-workflow.release_cmd")` 同步。
 ```
 
 ---

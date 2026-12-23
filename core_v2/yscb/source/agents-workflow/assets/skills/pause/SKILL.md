@@ -5,7 +5,7 @@ description: 凍結當前計畫進度並於計畫目錄建立閱後即焚之 han
 
 # 凍結進度與無縫交接快照 (Pause)
 
-本技能用於中斷工作、結束對話或切換任務前，將現場狀態、未落盤共識與具體重啟步驟安全凍結至 `handoff.md`，交接細節依循 `@{path}("skill://plan/references/handoff.md")` 與 @{skill}("plan")。
+本技能用於中斷工作、結束對話或切換任務前，將現場狀態、未落盤共識與具體重啟步驟安全凍結至 `handoff.md`；帳本與計畫調度依循 @{skill}("plan")。
 
 ## 1. 核心目標：零斷層四問
 
@@ -20,15 +20,15 @@ description: 凍結當前計畫進度並於計畫目錄建立閱後即焚之 han
 ```markdown
 pause 現場凍結檢核表：
 - [ ] 步驟 1：執行 `@{task}("agents-workflow.plan_current")` 與 `@{task}("agents-workflow.plan_status")` 鎖定目標計畫（多計畫且無焦點時先向開發者確認）
-- [ ] 步驟 2：執行 `@{task}("agents-workflow.plan_insert") aw.handoff --model "<Model>"`，依五段式契約寫入 `handoff.md` 並執行 `@{task}("agents-workflow.plan_check", detail="usage")` 停駐於 `PAUSED`
+- [ ] 步驟 2：執行 `@{task}("agents-workflow.plan_insert") aw.handoff --model "<Model>"`，依三節五要素交接契約寫入 `handoff.md` 並執行 `@{task}("agents-workflow.plan_check", detail="usage")` 停駐於 `PAUSED`
 - [ ] 步驟 3：呈遞極簡凍結交接卡並立即 End Turn
 ```
 
 ### 步驟 1：鎖定目標計畫（多計畫防呆）
 - 優先透過 `@{task}("agents-workflow.plan_current")` 確認當前焦點；若回報 `none` 且 `@{task}("agents-workflow.plan_status")` 顯示多個進行中計畫，**嚴禁盲猜**，必先向開發者確認目標並以 `@{task}("agents-workflow.plan_set_active", detail="usage")` 鎖定。
 
-### 步驟 2：插隊建檔與五段式高密度內容契約
-- 執行 `@{task}("agents-workflow.plan_insert") aw.handoff --model "<Model>"` 於當前活躍前沿前插隊，依範本 `@{path}("template://handoff.tmpl.md")` 建立 `handoff.md`，並完整填入五項要素（清零佔位符與 HTML 註解）：
+### 步驟 2：插隊建檔與三節五要素高密度內容契約
+- 執行 `@{task}("agents-workflow.plan_insert") aw.handoff --model "<Model>"` 於當前活躍前沿前插隊，依範本 `@{path}("template://handoff.tmpl.md")` 建立 `handoff.md`，並完整填入五項要素（清零 `[待填寫：...]` 佔位符）：
   1. **當前進度與已完成事實**：已落地完成之產物、子任務與通過驗證之範圍。
   2. **未完事項與中斷斷點**：精確標示中斷點、未結細項與暫存狀態。
   3. **踩坑與關鍵注意事項**：關鍵環境限制、已驗證之無效路徑與防呆紅線。

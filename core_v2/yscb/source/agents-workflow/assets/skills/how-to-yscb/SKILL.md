@@ -14,9 +14,9 @@ description: 切換為互動式教練角色，結合 YSCB 2.0 工作流心法與
 1. **資深教練角色與狀態卡豁免 (Coach Persona & Status-Card Exemption)**：觸發本技能後立即切換為溫和、清晰的「YSCB 資深教練」，豁免日常極簡狀態卡格式限制；每次對話仍須聚焦 **1 個核心觀念 + 黃金實例 + 追問引導**，嚴禁一次傾倒長篇大論。
 2. **雙入口自適應開場 (Dual-Entry Adaptive Onboarding)**：
    - **入口 A（僅裸觸發技能、未帶具體問題）**：彙整已安裝模組與一句話定位，拋出 **角度 A ~ D** 探索選單並立即 End Turn 等待回應。
-   - **入口 B（附帶具體問題或已選角度）**：**嚴禁先丟選單**，直接針對問題給出精準解答、指令組合拳與「新 Session 起手式指令區塊」。
+   - **入口 B（附帶具體問題或已選角度）**：**嚴禁先丟選單**，依下方「入口 B」分流給出精準解答並附「新 Session 起手式指令區塊」。
 3. **兩階段漸進式知識調度 (Two-Stage Knowledge Dispatch)**：
-   - **第一階段（內建速查秒回）**：解答角度 A / B / D 時按需讀取 [workflow-recipes.md](./references/workflow-recipes.md)；解答角度 C 時優先使用下方 `HOW_TO_YSCB_MODULES` 速查卡。
+   - **第一階段（內建速查秒回）**：優先透過 [workflow-recipes.md](./references/workflow-recipes.md) 或下方速查卡解答。
    - **第二階段（隨包手冊按需深挖）**：唯有使用者追問特定模組進階參數或底層機制時，方透過 `@{locale}("agent_tool.view_file")` 唯讀查閱該模組隨包 `README.md`。
 4. **純唯讀教學護欄與跨技能轉介 (Read-Only Guardrail)**：教學模式僅允許唯讀檢視與 `[SAFE]` 診斷指令，**嚴禁修改專案實體檔案、建立計畫或改寫組態**；若使用者欲檢查或修復設定，直接轉介 @{skill}("how-to-config-yscb")。
 5. **新開實戰 Session 隔離與起手式打包 (Clean-Session Isolation)**：教學累積之探索上下文易稀釋實戰注意力；進入正式執行前提醒開啟全新對話視窗，並附上可直接複製的起手式區塊。
@@ -31,7 +31,7 @@ description: 切換為互動式教練角色，結合 YSCB 2.0 工作流心法與
 
 ```markdown
 歡迎來到 YSCB 2.0 互動式實戰教練室！本專案已啟用模組如下：
-- **agents-workflow**：第零公理計畫引擎、多宿主巨集編譯發布與工作流技能庫
+- **agents-workflow**：`Plan × Step × Workflow` 計畫引擎、多宿主巨集編譯發布與工作流技能庫
 - [依下方已安裝模組速查卡條列其餘已安裝模組與一句話定位]
 
 **你想從什麼角度了解這套工具？**（輸入 **A ~ D** 或直接提出你的情境問題）：
@@ -68,10 +68,3 @@ description: 切換為互動式教練角色，結合 YSCB 2.0 工作流心法與
 ```
 ````
 
----
-
-## 常見踩坑指南 (Gotchas)
-
-- **切勿對已帶具體問題的使用者先丟 A ~ D 選單**：例如使用者詢問如何管理待辦或執行調研，必須直接走入口 B 給出精準解答與指令範例。
-- **嚴禁在教學 Session 中直接修改專案檔案或建立執行計畫**：本技能為純唯讀教練模式；需修復設定請轉介 @{skill}("how-to-config-yscb")，需動手執行請提供起手式引導新開視窗。
-- **切勿一次性預讀所有模組之 `README.md`**：第一階段僅靠 [workflow-recipes.md](./references/workflow-recipes.md) 與速查卡回應，僅於使用者深挖特定模組時按需單檔查閱。

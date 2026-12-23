@@ -130,7 +130,7 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
         steps = (
             LedgerStepSnapshot("aw.discuss@init", "aw.discuss", "init", None, "passed", "", ("discuss_init.md",)),
             LedgerStepSnapshot("aw.sub-plan@engine#01", "aw.sub-plan", "engine", "01", "pending", "", ("sub_01_engine/plan.md",)),
-            LedgerStepSnapshot("aw.research-scout@x", "aw.research-scout", "x", None, "skipped", "", ()),
+            LedgerStepSnapshot("aw.research-analyze@x", "aw.research-analyze", "x", None, "skipped", "", ()),
             LedgerStepSnapshot("aw.close", "aw.close", None, None, "passed", "", ()),
         )
         norm = normalize_single_frontier(steps)
@@ -357,7 +357,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             assert_outcome_error(self, cli.call(chk_ref, PlanSelectorInput()), ErrorCode.BUSINESS_FAILURE)
 
             wf_out = assert_outcome_ok(self, cli.call(wfs_ref, WorkflowShowInput(node_ref="aw.research@cache")))
-            self.assertEqual(len(wf_out.lines), 5)
+            self.assertEqual(len(wf_out.lines), 3)
 
             created = assert_outcome_ok(
                 self,
@@ -599,7 +599,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
         with self.client() as cli:
             assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
 
-            # 1) Parameterless aw.research: frame -> scout/dive/verify checkpoints -> conclude WAITING_APPROVAL -> IDLE -> CLOSED
+            # 1) Parameterless aw.research: single-turn complete §1-§3 advances frame+analyze -> conclude WAITING_APPROVAL -> IDLE -> CLOSED
             res_p = assert_outcome_ok(self, cli.call(new_ref, PlanNewInput(slug="bare_aw_res", steps=("aw.research",))))
             rdir = self.sandbox.project_dir / "plans" / res_p.plan_rel
             r_body = (
@@ -621,17 +621,8 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             self.assertTrue(any(i.category == "PLACEHOLDER" for i in c_ph.issues))
 
             (rdir / "R01_topic.md").write_text(r_body, encoding="utf-8")
-            c_s1 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=res_p.plan_rel)))
-            self.assertEqual(c_s1.frontier_step, "aw.research-scout")
-            self.assertEqual(c_s1.verdict, "NOT_STARTED")
-            c_s2 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=res_p.plan_rel)))
-            self.assertEqual(c_s2.frontier_step, "aw.research-dive")
-            self.assertEqual(c_s2.verdict, "NOT_STARTED")
-            c_s3 = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=res_p.plan_rel)))
-            self.assertEqual(c_s3.frontier_step, "aw.research-verify")
-            self.assertEqual(c_s3.verdict, "NOT_STARTED")
             c_wait = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=res_p.plan_rel)))
-            self.assertEqual(c_wait.passed_steps, ("aw.research-verify",))
+            self.assertEqual(c_wait.passed_steps, ("aw.research-frame", "aw.research-analyze"))
             self.assertEqual(c_wait.verdict, "IN_PROGRESS")
             self.assertEqual(c_wait.status_label, "WAITING_APPROVAL")
             self.assertIn("[WAITING_APPROVAL]", c_wait.render_text())
@@ -651,14 +642,14 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             self.assertEqual(c_idle.passed_steps, ("aw.research-conclude",))
 
             st_idle = assert_outcome_ok(self, cli.call(st_ref, Empty()))
-            self.assertTrue(any("[IDLE: 5/5 - ready for plan add or aw.close]" in r for r in st_idle.rows))
+            self.assertTrue(any("[IDLE: 3/3 - ready for plan add or aw.close]" in r for r in st_idle.rows))
 
             assert_outcome_ok(self, cli.call(add_ref, PlanMutateStepsInput(nodes=("aw.close",))))
             c_closed = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
             self.assertTrue(c_closed.completed)
             self.assertEqual(c_closed.plan_state, "CLOSED")
             st_closed = assert_outcome_ok(self, cli.call(st_ref, Empty()))
-            self.assertTrue(any("[CLOSED: 6/6 - ready to archive]" in r for r in st_closed.rows))
+            self.assertTrue(any("[CLOSED: 4/4 - ready to archive]" in r for r in st_closed.rows))
 
             # 2) aw.revision@poc-lru#01 + aw.revision#02 monotonic #key & empty-field rejection
             rev_p = assert_outcome_ok(

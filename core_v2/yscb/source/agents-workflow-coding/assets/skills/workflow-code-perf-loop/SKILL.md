@@ -1,4 +1,4 @@
----
+@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)---
 name: workflow-code-perf-loop
 description: 啟動不變性效能優化閉環工作流（前置自檢、自治多輪效能實驗與總驗收審計），於 plans/ 留存契約與實驗日誌。觸發情境：在外部語意、Public API 與測試不變前提下進行可量化效能優化時。
 ---
@@ -29,3 +29,4 @@ description: 啟動不變性效能優化閉環工作流（前置自檢、自治�
 
 - **切勿在三項前置自檢未全數通過時強行啟動實驗**：`gate_perf_preflight` 會強制退件（`PREFLIGHT_READINESS`），且禁止在無回歸保護下自治改碼。
 - **切勿為了讓效能實驗過關而修改 `tests/`**：`code.perf-loop` 期間 `tests/` 為絕對唯讀紅線，涉及契約變動一律轉記 `deferred_audit.md`。
+@{if.end}()

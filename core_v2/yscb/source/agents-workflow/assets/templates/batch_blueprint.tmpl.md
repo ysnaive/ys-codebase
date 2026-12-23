@@ -3,7 +3,7 @@
 > **建立日期**：[YYYY-MM-DD]  
 > **狀態帳本**：[plan.md](./plan.md)  
 
-> **批次自治紀律**：本藍圖獲開發者簽核後，將透過 `@{task}("agents-workflow.plan_insert") aw.sub-plan@<s1> ...` 插隊執行並由中繼子計畫各自自治選用合適工作流；各中繼子計畫仍須通過自身全套必要驗證與門禁，僅豁免中繼人工簽核停靠，最終統一收斂至 `aw.batch-review` 總驗收。
+> **批次自治紀律**：本藍圖獲開發者簽核後，須**先執行 `@{task}("agents-workflow.plan_check")` 過站推前沿至 `aw.batch-review`**，再透過 `@{task}("agents-workflow.plan_insert") aw.sub-plan@<s1> ...` 插隊執行並由中繼子計畫各自自治選用合適工作流；各中繼子計畫仍須通過自身全套必要驗證與門禁，僅豁免中繼人工簽核停靠，最終統一收斂至 `aw.batch-review` 總驗收。
 
 ---
 

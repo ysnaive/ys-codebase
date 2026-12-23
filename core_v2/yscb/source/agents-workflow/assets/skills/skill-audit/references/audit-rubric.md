@@ -1,53 +1,36 @@
 # Skill 五維度靜態審查量表與診斷準則 (Audit Rubric)
 
-## 目錄 (Contents)
-
-- [1. Metadata 與觸發精準度](#1-metadata-與觸發精準度)
-- [2. 上下文經濟與漸進式揭露](#2-上下文經濟與漸進式揭露)
-- [3. 控制自由度校準與跨宿主可攜性](#3-控制自由度校準與跨宿主可攜性)
-- [4. 工作流護欄、檢核表與驗證閉環](#4-工作流護欄檢核表與驗證閉環)
-- [5. 資安與供應鏈防護 (Security & Supply Chain Protection)](#5-資安與供應鏈防護-security--supply-chain-protection)
-- [6. 嚴重度分級基準](#6-嚴重度分級基準)
-
-執行階段二審查時，對照 `@{path}("standard://SkillDesignStandards.md")` 與本量表逐項掃描，將發現歸類為 `Critical`、`Warning` 或 `Suggestion`。
+執行 `analyze`（§2）審計時，以 `@{path}("standard://SkillDesignStandards.md")` 為唯一設計標準（SSOT），對照下列嚴重度分級索引與資安清單將發現歸類為 `Critical`、`Warning` 或 `Suggestion`：
 
 ---
 
-## 1. Metadata 與觸發精準度
+## 1. Metadata 與觸發精準度（規則見標準 §1）
 
-- **主檔名大小寫 (`Critical`)**：入口檔名必須精確為 `SKILL.md`；資料夾內不應殘留人類用 `README.md` (`Warning`)。
-- **YAML 保留字元與格式 (`Critical`)**：`description` 若以 `[`、`{`、`*`、`!`、`@`、`>`、`|` 開頭，必須以雙引號包裹；嚴禁重複鍵或未閉合 `---`。
-- **`name` 欄位約束 (`Critical`)**：1–64 字元，僅限 `a-z`、`0-9` 與單一 `-`（禁開頭/結尾連字號與 `--`），須與父資料夾名及註冊 ID 一致。
-- **`description` 雙軌邊界契約 (`Critical` / `Warning`)**：
-  - 非空、< 1,024 字元、嚴禁 `<` / `>`；核心動詞與交付物前置，自包含且具可觀測 I/O。
-  - **軌跡 A（被動環境攔截 — A1）**：採「用途與交付物＋觸發情境（具體動詞、路徑或工具攔截點）」，預設不寫排除情境且嚴禁跨技能點名。
-  - **軌跡 B（主動顯式指令 — B2）**：`B-Strict` 明確限定「僅於顯式輸入指令時觸發，嚴禁主動觸發」；`B-Assist` 限定「僅於顯式輸入指令或明確要求具體委託動作時觸發」。
+- **`Critical`**：主檔名非精確 `SKILL.md`；YAML 保留字元未引號／重複鍵／未閉合 `---`；`name` 格式違規或與父資料夾／註冊 ID 不符；`description` 空值、超 1,024 字元或含 `<`/`>`；`B-Strict` 留有自然語言觸發後門。
+- **`Warning`**：技能夾殘留人類用 `README.md`；`description` 核心詞未前置、缺可觀測 I/O、軌跡 A 跨技能點名或未正向切分邊界。
 
 ---
 
-## 2. 上下文經濟與漸進式揭露
+## 2. 上下文經濟與漸進式揭露（規則見標準 §2）
 
-- **主體行數與 Token 預算 (`Warning`)**：`SKILL.md` 主體應精實（YSCB 2.0 建議 ≤ 115 行，硬上限 < 500 行）；長表、Schema 與詳盡範例應下沉至 `./references/*.md`。
-- **省略測試剔除常識 (`Warning`)**：刪除解釋基礎模型已知概念（如 JSON/Git 常識）的冗言，僅保留專案專屬契約與防呆。
-- **單層連結深度與零孤兒參考檔 (`Critical` / `Warning`)**：所有 `./references/*.md` 必須由 `SKILL.md` **直接單層連結**並註明按需載入條件；零孤兒檔（`AW_ORPHAN_REFERENCE`）亦無多層巢狀引用。
-- **長參考檔目錄 (`Suggestion`)**：超過 100 行的 `references/*.md` 頂部須附 `## 目錄 (Contents)`。
-
----
-
-## 3. 控制自由度校準與跨宿主可攜性
-
-- **巨集語法與佔位符保護 (`Critical`)**：既有 `@{literal.begin}()@{slot}(...)@{literal.end}()`、`@{literal.begin}()@{path}(...)@{literal.end}()`、`@{literal.begin}()@{locale}(...)@{literal.end}()`、`@{literal.begin}()@{skill}(...)@{literal.end}()` 必須 100% 合法且原樣保留；教學巨集範例須包覆於 `@{literal.begin}()@{literal.begin}()...@{literal.end}()@{literal.end}()`。
-- **跨宿主工具解耦 (`Warning`)**：禁止硬編碼單一 IDE 工具名或未定義鍵名，應改用 `locales/definition.json` 合法鍵之 `@{literal.begin}()@{locale}(...)@{literal.end}()`，並為 CLI 步驟提供唯讀降級備援。
-- **自由度與因果說明 (`Warning` / `Suggestion`)**：依任務脆弱度匹配高/中/低自由度；以「規則＋簡短技術原因 (Why)」取代空洞大寫禁令牆。
-- **語意單一真理 (`Warning`)**：禁止重複貼上中央規範全文，應改以 `@{literal.begin}()@{path}("standard://...")@{literal.end}()` 單點引用。
+- **`Critical`**：`references/*.md` 存在孤兒檔（`AW_ORPHAN_REFERENCE`）或斷鏈。
+- **`Warning`**：`SKILL.md` 超過建議預算（> 120 行，硬上限 500 行）；夾帶基礎模型常識未經省略測試；出現 `ref_a -> ref_b` 多層跳轉或引用未明註按需載入條件。
+- **`Suggestion`**：超過 100 行之 `references/*.md` 頂部缺 `## 目錄 (Contents)`。
 
 ---
 
-## 4. 工作流護欄、檢核表與驗證閉環
+## 3. 控制自由度與跨宿主可攜性（規則見標準 §2.2、§4.3）
 
-- **多步驟檢核表 (`Warning`)**：含 3 個以上相依步驟的工作流，於執行步驟開頭附可勾選 Markdown 檢核表。
-- **規劃-驗證-執行與狀態卡節流 (`Warning`)**：高風險寫檔或發布前須有確認卡與強制 End Turn，並於收尾透過精簡狀態卡回報。
-- **高價值 Gotchas 區塊 (`Suggestion`)**：於 `SKILL.md` 尾部集中收斂 2–3 條反直覺防坑規則。
+- **`Critical`**：既有巨集（`@{literal.begin}()@{slot}/@{path}/@{locale}/@{skill}/@{task}@{literal.end}()`）遭破壞、使用未註冊非法方言鍵（阻斷編譯），或教學範例未包 `literal` 保護。
+- **`Warning`**：硬編碼單一 IDE 工具名；CLI 步驟缺唯讀降級備援；重複抄寫中央標準全文未採 `@{literal.begin}()@{path}("standard://...")@{literal.end}()` 單點引用；自由度與任務脆弱度錯配。
+- **`Suggestion`**：空洞大寫禁令牆缺 1 句技術原因（Why）。
+
+---
+
+## 4. 工作流護欄、檢核表與驗證閉環（規則見標準 §3）
+
+- **`Warning`**：3 步以上相依工作流缺進度檢核表；高風險寫檔／發布前缺確認卡與 End Turn；落盤型技能未節流狀態卡。
+- **`Suggestion`**：具反直覺防坑陷阱之技能尾部缺 `## 常見踩坑指南 (Gotchas)`（若正文已涵蓋則勿重複堆砌）。
 
 ---
 
@@ -66,5 +49,5 @@
 ## 6. 嚴重度分級基準
 
 - **`Critical`（嚴重）**：導致無法載入（YAML/檔名錯誤）、觸發完全失效、損毀巨集或連結、存在資安供應鏈風險或破壞資料。
-- **`Warning`（警告）**：拉高上下文開銷或降低跨宿主穩定度（主體膨脹、孤兒/巢狀參考檔、硬編碼宿主工具、缺驗證閉環或跨技能重複抄寫）。
+- **`Warning`（警告）**：拉高上下文開銷或降低跨宿主穩定度（主體膨脹、巢狀參考檔、硬編碼宿主工具、缺驗證閉環或跨技能重複抄寫）。
 - **`Suggestion`（建議）**：提升一致性與可維護性（補檢核表、收斂 `Gotchas`、補齊長參考檔 TOC、補充規則 Why）。

@@ -25,7 +25,7 @@ code.p01 執行檢核表：
 | **邊界條件 (EC)** | `EC-{XX}` | 覆蓋空值、極值、不存在路徑、逾時、非法格式、例外輸入與並發衝突防禦。 |
 | **非功能需求 (NFR)** | `NFR-{XX}` | 具體量化指標（延遲上限、記憶體上限、跨平台相容性或安全隔離約束）。 |
 
-- **完整軟體追溯鏈鎖定 (`DR-XX -> FR/EC/NFR -> ADR -> T-XX -> FT/ET/RT`)**：`P01` 承接前置決策 `DR-XX` 並編列全部活躍 `FR/EC/NFR` ID，依序下傳至 `code.p02`（`ADR`）、`code.p04`/`code.p05`（`T-XX` / `TASK-XX`）與 `code.p06`（`FT/ET/RT`）；任何活躍 ID 遭遺漏均將被下游守門阻斷過站。
+- **完整軟體追溯鏈鎖定 (`DR-XX -> FR/EC/NFR -> ADR -> TASK-XX -> FT/ET/RT`)**：`P01` 承接前置決策 `DR-XX` 並編列全部活躍 `FR/EC/NFR` ID，依序下傳至 `code.p02`（`ADR`）、`code.p04`/`code.p05`（`TASK-XX`）與 `code.p06`（`FT/ET/RT`）；任何活躍 ID 遭遺漏均將被下游守門阻斷過站。
 - **階段決策 (`[P01:DR-XX]`)**：規格轉譯過程中敲定的細部邊界取捨，同步標註於對應條目或 `plan.md`。
 
 @{slot}("CODE_P01_GUIDES")

@@ -12,7 +12,7 @@ description: 針對既有 Skill（單支快審或全倉多面向審計）執行�
 - **純顯式觸發（B-Strict）**：僅於開發者顯式呼叫 @{skill}("skill-audit") 時啟動，嚴禁主動觸發；新建 Skill 請改用 @{skill}("skill-creator")。
 - **雙軌審計分流**（未明確指定目標範圍時先詢問鎖定）：
   - **軌道 A（單支 Skill 輕量快審 — 免建 `plans/`）**：僅審計單一目標 Skill 時，直接於對話中完成五維度診斷、假陽性反詰與分級審查報告卡並 End Turn，免立項建檔。
-  - **軌道 B（多支／全倉多面向審計 — 走 `aw.research`）**：審計 2 支以上或全倉技能組合時，以 `@{task}("agents-workflow.plan_new") <slug> -s aw.research@skill-audit --model "<Model>"`（或原地 `plan add aw.research@skill-audit`）依 @{skill}("workflow-research") 五步認知斷點推進，於 `R{NN}_skill-audit.md` 落檔。
+  - **軌道 B（多支／全倉多面向審計 — 走 `aw.research`）**：審計 2 支以上或全倉技能組合時，以 `@{task}("agents-workflow.plan_new") <slug> -s aw.research@skill-audit --model "<Model>"`（或原地 `plan add aw.research@skill-audit`）依 @{skill}("workflow-research") 三步調研流推進，於 `R{NN}_skill-audit.md` 落檔。
 
 ## 2. 五維度審計與反詰流程
 
@@ -20,11 +20,9 @@ description: 針對既有 Skill（單支快審或全倉多面向審計）執行�
 
 ```markdown
 skill-audit 審計檢核表：
-- [ ] frame：確認目標 Skill(s)、分流軌道（單支免立項快審 vs. 多支 aw.research@skill-audit）與收尾期待（純靜態模式 A vs. 附 A/B 評測模式 B）
-- [ ] scout：盤點目標目錄檔案、行數預算、跨技能描述重疊與參考檔拓撲
-- [ ] dive：逐維度審查 ① Metadata 與觸發、② 上下文經濟與漸進式揭露、③ 控制自由度與跨宿主巨集可攜性、④ 檢核閉環、⑤ 資安防護
-- [ ] verify：反向反詰每項修改建議是否 100% 保留守門條件、既有巨集（@{literal.begin}()@{slot}/@{path}/@{locale}/@{skill}@{literal.end}()）與相對連結、且無測試句過擬合
-- [ ] conclude：輸出 Critical / Warning / Suggestion 分級審查報告卡並立即 End Turn 等待後續指示
+- [ ] frame（§1）：確認目標 Skill(s) 與分流軌道（單支免立項快審 vs. 多支 aw.research@skill-audit）
+- [ ] analyze（§2）：盤點檔案／行數預算與跨技能重疊 → 逐維度審查 ① Metadata 與觸發、② 上下文經濟與漸進式揭露、③ 控制自由度與跨宿主巨集可攜性、④ 檢核閉環、⑤ 資安防護 → 反向反詰保留守門條件、巨集（@{literal.begin}()@{slot}/@{path}/@{locale}/@{skill}@{literal.end}()）與相對連結且無過擬合
+- [ ] conclude（§3）：輸出 Critical / Warning / Suggestion 分級審查報告卡並立即 End Turn 等待後續指示
 ```
 
 ### 輸出格式：分級審查報告卡（強制 End Turn）
@@ -36,8 +34,8 @@ skill-audit 審計檢核表：
 ### 1. Critical（必須修正：YAML 崩潰、觸發失效、孤兒／死鏈、巨集誤用或資安風險）
 ### 2. Warning（建議修正：主體膨脹、硬編碼宿主工具、跨技能重複或缺乏驗證閉環）
 ### 3. Suggestion（進階打磨：自由度校準、檢核表、長檔目錄或 Gotchas 補強）
-- **後續建議**：[單支直接微調／`aw.revision`，多支串接 `aw.batch`；實施期按需讀取 `refactoring-patterns.md` 與 `ab-eval-guide.md`，收尾跑 `@{task}("agents-workflow.compile_cmd")`]
-- **待確認**：請確認欲採納項目、收尾模式（模式 A 純靜態 / 模式 B 附評測）與後續執行方式？
+- **後續建議**：[單支直接微調／`aw.revision`，多支串接 `aw.batch`；實施期按需讀取 `refactoring-patterns.md` 與 `ab-eval-guide.md`，收尾依序跑 `@{task}("agents-workflow.compile_cmd")`@{if.begin}(module="dev") → `@{task}("dev.check") <mod> --strict`（模組）@{if.end}() → `@{task}("agents-workflow.release_cmd")`]
+- **待確認**：請確認欲採納項目、驗證深度（純靜態驗證 vs. 附 A/B 評測 `ab-eval-guide.md`）與後續執行方式？
 ```
 
 @{slot}("SKILL_AUDIT_STANDARDS")

@@ -11,7 +11,7 @@ aw.discuss 執行檢核表：
 - [ ] 1. 掃描核心背景、既有資產復用性、預設副作用、生命週期回退、跨切面不變量與顯式排除邊界
 - [ ] 2. 將存在真實歧義或風險之維度收斂為高密度選擇題（附推薦預設解）向開發者確認
 - [ ] 3. 寫入 discuss_{param}.md（含背景目標、排除邊界與編號化 DR-01..NN），清零所有佔位符與 HTML 註解
-- [ ] 4. 獲開發者確認後勾選確認項 `[x]`，執行 `@{task}("agents-workflow.plan_check")` 過關並輸出極簡討論卡 End Turn
+- [ ] 4. 保留待確認框 `- [ ]` 並跑 `@{task}("agents-workflow.plan_check")` 停駐 `[WAITING_APPROVAL]`，輸出極簡確認卡 End Turn；獲開發者拍板後再勾選 `[x]` 並執行 `@{task}("agents-workflow.plan_check")` 過站
 ```
 
 ## 2. 挑刺審計員角色與防放水原則

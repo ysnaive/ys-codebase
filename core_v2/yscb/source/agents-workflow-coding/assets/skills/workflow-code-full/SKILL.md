@@ -11,7 +11,7 @@ description: 啟動標準軟體研發全流程工作流（需求規格、架構�
 
 - **適用**：新功能、Public API 異動、跨模組依賴或中大型重構（單步 `<= 100 LOC` 且零 API／零跨模組新依賴改走 `aw.revision`；巨型跨模組改拆 `aw.sub-plan`）。
 - **需求未明先討論**：邊界仍模糊時先掛 `aw.discuss@init` 收斂 `DR-XX`，拍板後再原地追加 `code.full`。
-- **品質與停靠底線**：實作與測試遵循 `@{path}("standard://CodeQualityStandards.md")`、@{skill}("manual-ast")、@{skill}("standards-testing") 與 @{skill}("standards-docs")；`code.p06` 預設停靠 `[WAITING_APPROVAL]` 待開發者驗收簽核。
+- **品質與停靠底線**：實作與驗證遵循 `@{path}("standard://CodeQualityStandards.md")`、@{skill}("manual-ast")@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)、@{skill}("standards-testing")@{if.end}() 與 @{skill}("standards-docs")；`code.p06` 預設停靠 `[WAITING_APPROVAL]` 待開發者驗收簽核。
 
 ## 啟動與推進
 

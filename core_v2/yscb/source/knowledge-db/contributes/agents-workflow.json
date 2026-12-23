@@ -37,7 +37,7 @@
     {
       "token": "AGENTS_SKILL_ROUTING",
       "mode": "below",
-      "const": "| **未知路徑之文檔／概念語意檢索（`kdb search --ftype=md`）、專案專有名詞釋義（`kdb means`）或託管文檔一致性檢核（`kdb docs check`）** *(調用 `@{locale}(\"agent_tool.view_file\")`、`@{locale}(\"agent_tool.grep_search\")`、目錄搜尋或終端 `find`/`grep` 探索未知文檔／概念前)* | `@{skill}(\"manual-kdb\")` |"
+      "const": "| **未知路徑之文檔／概念語意檢索（`kdb search --ftype=md`）、架構／技術調研盤點既有設計文檔、專案專有名詞釋義（`kdb means`）或託管文檔一致性檢核（`kdb docs check`）** *(調用 `@{locale}(\"agent_tool.view_file\")`、`@{locale}(\"agent_tool.grep_search\")`、目錄搜尋或終端 `find`/`grep` 探索文檔／概念前)* | `@{skill}(\"manual-kdb\")` |"
     },
     {
       "token": "MANUAL_AST_TOOLS",
@@ -57,7 +57,7 @@
     {
       "token": "STANDARDS_DOCS_DOMAIN_GUIDES",
       "mode": "below",
-      "const": "- **託管文檔 Header 綁定與靜態檢核**：正式知識庫 `.md` 頂部應維護 `doc_type`、`status`、`source_paths`、`related_docs`、`last_updated` YAML Frontmatter，更新後執行 `@{task}(\"knowledge-db.docs_check\")` 確保零死鏈與零失效 `source_paths`（詳閱 @{skill}(\"manual-kdb\")）。"
+      "const": "- **託管文檔靜態檢核 (`knowledge-db`)**：更新託管 `.md`（Frontmatter Schema 見 [author_guide_and_checklist.md](./references/author_guide_and_checklist.md) §2.3）後，執行 `@{task}(\"knowledge-db.docs_check\")` 確認 `D1`~`D4` 零錯誤；託管分流與 `kdb.sync-docs` 兩段過關流程見 @{skill}(\"manual-kdb\")。"
     },
     {
       "token": "CODE_P04_GUIDES",
@@ -72,7 +72,7 @@
     {
       "token": "CODE_P07_GUIDES",
       "mode": "below",
-      "const": "- **彙整 `kdb.sync-docs` 文檔與詞典同步成果**：前置步階 `kdb.sync-docs` 已完成受波及託管文檔對齊與 `@{task}(\"knowledge-db.docs_check\")` 零錯誤檢核；請於 `P07_walkthrough.md` 雙層文檔交付表據實彙整本次異動。"
+      "const": "- **承接 `kdb.sync-docs` 同步結果**：於 §1 實讀核對受波及託管文檔無陳舊 prose、且前置 `kdb.sync-docs` 通過 `@{task}(\"knowledge-db.docs_check\")` 零錯誤後，於 `P07_walkthrough.md` 雙層文檔交付表據實彙整本次異動。"
     },
     {
       "token": "CODE_ITERATE_GUIDES",
@@ -82,7 +82,7 @@
     {
       "token": "RESEARCH_DOMAIN_GUIDES",
       "mode": "below",
-      "const": "### 知識庫跨空間與詞典取證指引（`knowledge-db`）\n- **`scout` 廣域探索起手**：先並行執行 `@{task}(\"knowledge-db.search\") \"<關鍵詞>\" --ftype=md` 與 `@{task}(\"knowledge-db.search\") \"<關鍵詞>\" [-s]` 盤點既有設計文檔與資產全貌，遇專有名詞以 `@{task}(\"knowledge-db.means\") \"<術語>\"` 核對定義（詳閱 @{skill}(\"manual-kdb\")）。\n- **`verify` 反向核實**：涉及既有關聯文檔或概念契約時，同步以 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 查核受波及託管文檔與歷史設計取捨。"
+      "const": "### 知識庫跨空間與詞典取證指引（`knowledge-db`）\n- **廣域盤點起手**：先並行執行 `@{task}(\"knowledge-db.search\") \"<關鍵詞>\" --ftype=md` 與 `@{task}(\"knowledge-db.search\") \"<關鍵詞>\" [-s]` 盤點既有設計文檔與資產全貌，遇專有名詞以 `@{task}(\"knowledge-db.means\") \"<術語>\"` 核對定義（詳閱 @{skill}(\"manual-kdb\")）。\n- **反向核實**：涉及既有關聯文檔或概念契約時，同步以 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 查核受波及託管文檔與歷史設計取捨。"
     },
     {
       "token": "HOW_TO_YSCB_MODULES",

@@ -80,10 +80,10 @@ YSCB 工作流嚴格區分「第一層宣告式源碼空間（Layer 1 SSOT）」
 ## 3. `contribute.json` 宣告規範與三步靜態驗收守門
 
 1. **`SKILL.md` Frontmatter 單一真理來源 (SSOT) 與表格插槽紀律**：
-   - 於 `contribute.json` 的 `skills` 映射註冊技能時僅需宣告 `source`（如 `"source": "config://agents-workflow/skills/<name>"`）；技能描述以 `SKILL.md` YAML Frontmatter 之 `description` 為**唯一真理來源（SSOT）**，無須於 JSON 重複維護。
+   - 於 `contribute.json` 的 `skills` 映射註冊技能時宣告 `source`、`kind`（`command`/`protocol`/`workflow`/`standard`/`manual`/`how`/`specialist`/`meta`）與 `trigger`（`explicit`/`passive`/`hybrid`）；技能描述一律以 `SKILL.md` YAML Frontmatter 之 `description` 為**唯一真理來源（SSOT）**，無須於 JSON 重複維護。
    - 向 Markdown 表格插槽（如 `AGENTS_SKILL_ROUTING`）宣告 `inserts` 時，注入內容**必須為合法的單行兩欄 Markdown 表格列**（例如 ``| **觸發條件** | `@{literal.begin}()@{skill}("...")@{literal.end}()` |``），且僅限極少數「取代原生工具／一偏差即失效」之強制攔截項，嚴禁注入標題或獨立段落破壞表格渲染。
 2. **強制三步靜態驗收守門 (3-Step Verification Gate — 0 Errors / 0 Warnings)**：
    凡新增或修改第一層技能、標準、模板或 `contribute.json` 後，依序執行以下驗證且必須達 **0 Errors / 0 Warnings**：
    - **步驟 ①（乾編譯與靜態門禁）**：`@{task}("agents-workflow.compile_cmd")` — 攔截未定義巨集、Schema 違規、未註冊 Locale 鍵、YAML Frontmatter 錯誤、無效 `skill://` 子路徑、失效 `@{literal.begin}()@{task}@{literal.end}()` 引用與孤兒 `references/*.md`。**若出現任何 Error 或 Warning，嚴禁放行至下一步，必須原地修復第一層源檔並重驗！**
-   - **步驟 ②（正式多宿主物化發布）**：`@{task}("agents-workflow.release_cmd")` — 將通過驗證之資產冪等寫入所有活躍宿主目標與 `published/` 空間。
-   - **步驟 ③（模組開發者嚴格合約檢查）**：`@{if.begin}(module="dev")@{task}("dev.check") <module> --strict@{if.else}()python yscb.py dev check <module> --strict@{if.end}()` — 模組源碼開發時必跑，同步驗證 `contributes/agents-workflow.json` 之 `steps`/`workflows`/`wires` 拓撲無環性、`kind`/`trigger` 合法性、Hook Task 存在性與乾編譯零警告。
+   - **步驟 ②（模組開發者嚴格合約檢查，模組修改必跑）**：`@{if.begin}(module="dev")@{task}("dev.check") <module> --strict@{if.else}()python yscb.py dev check <module> --strict@{if.end}()` — 同步驗證 `contributes/agents-workflow.json` 之 `steps`/`workflows`/`wires` 拓撲無環性、`kind`/`trigger` 合法性、Hook Task 存在性與乾編譯零警告。
+   - **步驟 ③（正式多宿主物化發布）**：上述驗證全綠後執行 `@{task}("agents-workflow.release_cmd")` — 將通過驗證之資產冪等寫入所有活躍宿主目標與 `published/` 空間。

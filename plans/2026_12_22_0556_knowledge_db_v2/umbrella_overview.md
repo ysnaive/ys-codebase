@@ -45,6 +45,8 @@
 | **sub_17** | `sub_17_kdb_cold_cursor_fast_reverify_and_plan_notes` | Full Track | `Completed` | 根治 `sub_06` Round 2 實戰檢出三項缺陷：Bug A `kdb` 冷游標全倉誤重解析去重、Bug B `kdb.sync-docs` 防篡改非 `/plans` 簽章快通、Bug C `PlanCheckOutput.passed_notes` 透出動態過關摘要 |
 | **sub_18** | `sub_18_skill_seam_fixes_and_aw_batch_workflow` | Full Track | `Completed` | 落地 `DR-01`～`DR-07`：3 處純結構 Skill 接縫修補、領域無關長任務批次自治工作流 `aw.batch`、`dev` 貢獻 `manual-yscb-dev`、`AGENTS.md §2` 補 `/manual-yscb-cli` 第 4 條路由、`test-optimizer`/`code-optimizer` 對接 `aw.batch` 與防嵌套 |
 | **sub_19** | `sub_19_research_cognitive_checkpoints_audit_skills_and_standards` | Full Track | `Completed` | `PlanGateRequest.prior_state` 解耦 `kdb.sync-docs`、`workflows_catalog` 去展開欄、`aw.research` 認知斷點×3 節自由正文並移除 `code.research`、`code/test/skill-audit` 改名純化、`AgentsStandards.md` 漸進式討論與依賴定案紅線、全倉 27 技能瘦身 |
+| **sub_20** | `sub_20_research_3step_testing_taxonomy_and_toggle` | Full Track | `Completed` | `aw.research` 3 步實質產物收斂（`frame -> analyze -> conclude`）、`P02` 五類任務測試策略歸類與 `P06`/`auto` 防跳測修正、`AwCodingConfig.testing`（`"on"`/`"off"`）編譯期 4 宿主零警告裁剪與執行期門禁分流 |
+| **sub_21** | `sub_21_skills_manuals_contradiction_and_hygiene_sweep` | Full Track | `Completed` | Round 5 探索路由與 `IDLE -> aw.close` 收口，及兩輪 4 路 `/blind-subagent` 全倉 91 份編譯版技能／手冊／標準／模板清零（R1 47 項 P0~P2 + R2 20 項殘項收斂、0 死鏈、0 循環跳轉） |
 
 ---
 
@@ -69,6 +71,8 @@
 - [x] **里程碑 17 (`sub_17`)**：修復 `sub_06` Round 2 檢出三項框架缺陷（Bug A 冷游標去重、Bug B `kdb.sync-docs` 防篡改快通、Bug C `PlanCheckOutput` 透出過關動態摘要）並通過 Windows 全量 62/62 回歸驗收
 - [x] **里程碑 18 (`sub_18`)**：落地 `DR-01`～`DR-07`（3 處 Skill 接縫、`aw.batch`、`manual-yscb-dev`、`/manual-yscb-cli` 路由、`test-optimizer`/`code-optimizer` 對接 `aw.batch`）並完成 Windows `@build` 物化 27 技能與回歸驗收
 - [x] **里程碑 19 (`sub_19`)**：落地 `PlanGateRequest.prior_state` 解耦 `kdb.sync-docs`、`aw.research` 認知斷點×3 節自由正文並移除 `code.research`、`code/test/skill-audit` 改名純化、漸進式討論紅線與全倉 27 技能瘦身
+- [x] **里程碑 20 (`sub_20`)**：落地 `aw.research` 3 步實質產物收斂、`P02` 五類測試策略歸類與 `P06`/`auto` 防跳測提示詞修正、`AwCodingConfig.testing`（`"on"`/`"off"`）編譯期裁剪與門禁分流
+- [x] **里程碑 21 (`sub_21`)**：完成 Round 5 四處精準收口與兩輪 4 路 `/blind-subagent` 全倉 91 份技能／手冊／標準／模板純化清零並通過全量回歸
 - `sub_13_perf_loop_and_dev_core_todos`
 - `sub_14_cli_progress_streaming_and_long_tasks`
 - `sub_15_layer_a_perf_db_and_docs_check_fixes`
@@ -76,3 +80,5 @@
 - `sub_17_kdb_cold_cursor_fast_reverify_and_plan_notes`
 - `sub_18_skill_seam_fixes_and_aw_batch_workflow`
 - `sub_19_research_cognitive_checkpoints_audit_skills_and_standards`
+- `sub_20_research_3step_testing_taxonomy_and_toggle`
+- `sub_21_skills_manuals_contradiction_and_hygiene_sweep`

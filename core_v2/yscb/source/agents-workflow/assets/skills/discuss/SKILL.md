@@ -39,7 +39,7 @@ description: 執行雙模決策討論協議：正向起手／轉折需求釐清�
 ```markdown
 discuss 模式 B 歸因檢核表：
 - [ ] 1. 立即停手停止試錯；執行 `@{task}("agents-workflow.plan_insert") aw.discuss@<topic> --model "<Model>"` 並收集現場與 5-Whys 根因
-- [ ] 2. 若橫跨多子系統或陷入思維錨定，依 `@{path}("standard://BlindSubagentStandards.md")` 與 @{skill}("blind-subagent") 派發唯讀盲眼探索
+- [ ] 2. 若橫跨多子系統或陷入思維錨定，依 `@{path}("standard://BlindSubagentStandards.md")` 派發唯讀盲眼探索
 - [ ] 3. 擬定 2~3 種候選方案（含三大範疇出口），輸出下方討論卡並立即 End Turn
 - [ ] 4. 獲拍板後將 DR-XX 寫入 `discuss_<topic>.md`、回填受影響前置產物並執行 `@{task}("agents-workflow.plan_check", detail="usage")`
 ```

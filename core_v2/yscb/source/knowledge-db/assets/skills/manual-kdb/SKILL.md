@@ -23,7 +23,7 @@ description: 透過 knowledge-db 2.0 執行跨空間混合語意檢索（search�
 
 - **三級輸出密度**：預設為 Tier 1 緊湊大綱（`--simple`）；加上 `-s`（`--preview`）檢視受 `--max-snippet-lines` 與 8,000 字元階梯預算保護之淨化切片；`-d`（`--detail`）檢視 `symbol_id`、`spaces` 與 `matched_terms`。
 - **空間過濾按需下沉**：預設跨全部已配置正權重空間聯集檢索；僅在雜訊過多時查閱 [registered-spaces.md](./references/registered-spaces.md) 並加 `--space=<space_id>`。
-- **託管文檔與 `kdb.sync-docs` 治理手冊**：維護託管文檔 YAML Frontmatter，以及於 `code.full`／`code.iterate` 計畫（`plan.md`）執行 `code.p06` → `kdb.sync-docs` → `code.p07` 過關流程時，詳閱 [doc-governance-guide.md](./references/doc-governance-guide.md)（計畫步階與帳本規範見 @{skill}("plan")）。
+- **託管文檔與 `kdb.sync-docs` 治理手冊**：YAML Frontmatter Schema 單一收口於 @{skill}("standards-docs")；託管／未託管分流與 `code.p06` → `kdb.sync-docs` → `code.p07` 兩段過關流程詳閱 [doc-governance-guide.md](./references/doc-governance-guide.md)（計畫帳本見 @{skill}("plan")）。
 - **缺模型 `[GUARD]` 守衛**：若輸出頂部出現 `[GUARD] 向量檢索已啟用但本地尚未下載模型...`，必須停步請示開發者是否執行 `@{task}("knowledge-db.model_download")` 或於組態關閉 `enable_vector_search`，嚴禁私自連線下載或無視警告。
 
 ## 3. 常見踩坑指南 (Gotchas)

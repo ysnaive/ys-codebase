@@ -1,21 +1,8 @@
 # 託管文檔治理與 `kdb.sync-docs` 同步指引
 
-## 1. 託管文檔 YAML Frontmatter 契約
+## 1. 託管文檔分流規則（Frontmatter Schema 詳見 @{skill}("standards-docs")）
 
-凡屬專案正式知識庫文檔（不限目錄位置，寫作體例與三層結構準則依循 @{skill}("standards-docs")），於第 1 行維護 YAML Frontmatter：
-
-```yaml
----
-doc_type: "readme" # 允許值由 contributes.knowledge-db.doc_types 聚合
-status: "active" # draft | active | deprecated | archived
-source_paths:
-  - "path/to/file.py"
-related_docs:
-  - "./architecture.md"
-last_updated: "2026-12-22"
----
-```
-
+- 具正式 YAML Frontmatter（`doc_type` 由 `contributes.knowledge-db.doc_types` 聚合、`status`、`source_paths`、`related_docs`、`last_updated`）之 `.md`（不限目錄位置）歸入 `managed_docs` 並受 `D1`~`D4` 靜態檢核。
 - 僅含 `name`/`description`（如 `SKILL.md`）或無 Frontmatter 的 `.md` 自動歸入 `unmanaged_docs`，可正常檢索且零報錯。
 - `status: deprecated | archived` 僅檢查 `D1` 標頭結構，豁免 `D2`~`D4` 漂移阻斷。
 

@@ -528,13 +528,16 @@ def materialize_workspace_bundle(
         for uri_str, prev_entry in sorted(prev_manifest.items())
         if uri_str not in desired_by_uri
     ]
-    if not dry_run and retired_entries:
-        # Ensure owner readonly tunnel covers retired artifacts even if spaces.json was stale or mid-recovery.
+    retired_ro_uris = tuple(
+        u for u, e in retired_entries if str(e.get("kind", "")) != "entry_inject"
+    )
+    if not dry_run and retired_ro_uris:
+        # Ensure owner readonly tunnel covers retired readonly artifacts even if spaces.json was stale or mid-recovery.
         _sync_dynamic_spaces(
             ctx,
             bundle,
             aw_cfg,
-            extra_ro_uris=tuple(u for u, _ in retired_entries),
+            extra_ro_uris=retired_ro_uris,
         )
 
     for uri_str, prev_entry in retired_entries:

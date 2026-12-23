@@ -222,15 +222,13 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             r0 = assert_outcome_ok(self, cli.call(_REL_REF, _ReleaseIn()))
             self.assertTrue(r0.ok, f"Init release errors: {r0.errors}")
 
-            # 1) aw.research@ipc 5-step cognitive checkpoint sequence (with software RESEARCH_DOMAIN_GUIDES)
+            # 1) aw.research@ipc 3-step substantive section sequence (with software RESEARCH_DOMAIN_GUIDES)
             wf_r = assert_outcome_ok(self, cli.call(_WFS_REF, _WfShowIn(node_ref="aw.research@ipc")))
             self.assertEqual(
                 [ln.split(" ")[1] for ln in wf_r.lines],
                 [
                     "aw.research-frame@ipc",
-                    "aw.research-scout@ipc",
-                    "aw.research-dive@ipc",
-                    "aw.research-verify@ipc",
+                    "aw.research-analyze@ipc",
                     "aw.research-conclude@ipc",
                 ],
             )
@@ -249,16 +247,12 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
                 "- [x] 確認開發者對調研結論與後續方向之拍板\n",
                 encoding="utf-8",
             )
-            # Cognitive checkpoints stop on fresh entry (scout -> dive -> verify -> conclude+close)
-            c1 = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
-            self.assertEqual(c1.frontier_step, "aw.research-scout@ipc")
-            c2 = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
-            self.assertEqual(c2.frontier_step, "aw.research-dive@ipc")
-            c3 = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
-            self.assertEqual(c3.frontier_step, "aw.research-verify@ipc")
             c_res = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
             self.assertTrue(c_res.completed, f"Expected aw.research completed, got {c_res}")
-            self.assertEqual(c_res.passed_steps, ("aw.research-verify@ipc", "aw.research-conclude@ipc", "aw.close"))
+            self.assertEqual(
+                c_res.passed_steps,
+                ("aw.research-frame@ipc", "aw.research-analyze@ipc", "aw.research-conclude@ipc", "aw.close"),
+            )
 
             # 2) code.full p01 -> p02 frontier_skills check (manual-ast wired) + hybrid merged P01-04_auto.md
             full_plan = assert_outcome_ok(self, cli.call(_NEW_REF, _PlanNewIn(slug="feat_x", steps=("code.full",))))
@@ -735,3 +729,72 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertEqual(c_rev_ok.verdict, "PASS")
             self.assertEqual(c_rev_ok.passed_steps, ("code.perf-review",))
             self.assertIsNone(c_rev_ok.frontier_step)
+
+    @e2e_test
+    @test_timeout(120000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_testing_off_prunes_skills_across_4_hosts_and_relaxes_p06_blocks_perf_loop(self) -> None:
+        self.set_module_config(
+            "agents-workflow",
+            {"release_targets": ["antigravity", "claude", "opencode", "codex"]},
+            local=False,
+        )
+        self.set_module_config("agents-workflow-coding", {"testing": "off"}, local=False)
+        with self.client() as cli:
+            rep = assert_outcome_ok(self, cli.call(_REL_REF, _ReleaseIn()))
+            self.assertTrue(rep.ok, f"testing=off release errors: {rep.errors}")
+            self.assertEqual(rep.warnings, (), f"testing=off warnings: {rep.warnings}")
+
+            # 1) standards-testing, test-audit, and workflow-code-perf-loop are 100% pruned across all hosts
+            for host_dir in (".agents", ".claude", ".opencode"):
+                for pruned in ("standards-testing", "test-audit", "workflow-code-perf-loop"):
+                    self.assertFalse(
+                        (self.sandbox.project_dir / host_dir / "skills" / pruned).exists(),
+                        f"Pruned skill {pruned} unexpectedly materialized under {host_dir}",
+                    )
+                self.assertTrue((self.sandbox.project_dir / host_dir / "skills" / "code-audit" / "SKILL.md").is_file())
+                self.assertTrue((self.sandbox.project_dir / host_dir / "skills" / "workflow-code-full" / "SKILL.md").is_file())
+
+            # 2) code.perf-preflight is blocked by TESTING_DISABLED when testing='off'
+            assert_outcome_ok(self, cli.call(_NEW_REF, _PlanNewIn(slug="perf_off", steps=("code.perf-loop",))))
+            c_perf = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_perf.verdict, "FAIL")
+            self.assertTrue(any(i.category == "TESTING_DISABLED" for i in c_perf.issues))
+
+            # 3) code.p06 passes with manual verification (no FT/ET/RT & no §2 Passed) and omits pruned standards-testing from frontier_skills
+            full_p = assert_outcome_ok(self, cli.call(_NEW_REF, _PlanNewIn(slug="manual_only", steps=("code.full",))))
+            pdir = self.sandbox.project_dir / "plans" / full_p.plan_rel
+            (pdir / "P01-05_auto.md").write_text(
+                "# 連續推進綜合規格與實作紀錄 (Auto-Merged Plan)\n\n"
+                "> **建立日期**：2026-12-23  \n> **上游討論**：無  \n> **計畫帳本**：[plan.md](./plan.md)  \n\n"
+                "## 1. 需求規格與邊界契約 (P01)\n\n| **FR-01** | Prototype UI | Renders cleanly | P0 |\n\n"
+                "## 2. 架構設計與異動檔案清單 (P02)\n\n- **測試策略歸類**：純手測原型\n\n"
+                "## 3. 介面與例外契約規格 (P03)\n\n```python\ndef run() -> None: ...\n```\n\n"
+                "## 4. 實作步驟與雙層文檔衝擊規劃 (P04)\n\n- [x] Done\n\n"
+                "## 5. 實作任務清單與偏差紀錄 (P05)\n\n- [x] **TASK-01**：Done\n",
+                encoding="utf-8",
+            )
+            c_p06_not_started = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_p06_not_started.frontier_step, "code.p06")
+            self.assertNotIn("standards-testing", c_p06_not_started.frontier_skills)
+
+            p06_f = pdir / "P06_test_plan.md"
+            p06_f.write_text(
+                "# 測試驗證計畫與實機驗收報告 (Test Plan & Verification)\n\n"
+                "> **建立日期**：2026-12-23  \n> **計畫帳本**：[plan.md](./plan.md)  \n\n"
+                "## 1. 自動化測試案例與需求追溯表 (Automated Test Cases)\n\n"
+                "| **VR-01** | 建置／手測 | 編譯零錯誤並實機啟動 | FR-01 | `build` |\n\n"
+                "## 2. 自動化測試實測紀錄 (Test Execution Log)\n\n"
+                "| **VR-01** | 已完成 | Build OK (0 errors) | 2026-12-23 14:00 |\n\n"
+                "## 3. 人工 / UX 驗證簽核 (Developer Acceptance Sign-Off)\n\n"
+                "- [ ] **UX-01**：實機確認畫面正常\n",
+                encoding="utf-8",
+            )
+            c_wait = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_wait.verdict, "IN_PROGRESS")
+            self.assertEqual(c_wait.status_label, "WAITING_APPROVAL")
+
+            p06_f.write_text(p06_f.read_text(encoding="utf-8").replace("- [ ] **UX-01**：實機確認畫面正常", "- [x] **UX-01**：實機確認畫面正常（[測試通過]）"), encoding="utf-8")
+            c_pass = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_pass.passed_steps, ("code.p06",))
+            self.assertEqual(c_pass.frontier_step, "code.p07")

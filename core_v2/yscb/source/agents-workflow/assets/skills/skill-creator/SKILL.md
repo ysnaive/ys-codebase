@@ -35,13 +35,13 @@ skill-creator 四步建置與擴充檢核表：
 | **軌跡 ③：六大家族特化 Skill** | 依定位歸入指令協議（`command`/`protocol`）、工作流薄卡（`workflow`: `workflow-*`）、規範（`standard`: `standards-*`）、工具手冊（`manual`: `manual-*`）、互動引導（`how`: `how-to-*`）或專家元技能（`specialist`/`meta`）；可選配模組 `steps`/`workflows`/`wires` | `skills/<name>/SKILL.md`（+ 單層 `references/`） | `skills`（標明 `kind` 與 `trigger`: `explicit`/`passive`/`hybrid`）；**不入** `AGENTS_SKILL_ROUTING` |
 
 > [!TIP]
-> **過度建技與路由表膨脹防呆 (`EC-02`)**：若僅需在既有工作流補充幾條提醒，主動建議改採**軌跡 ①（純插槽注入）**；一般領域規範與工具手冊一律走**軌跡 ③**（依 `description` 或步階 `Guide:` 載入），**嚴禁**將非原生工具攔截技能硬塞入 `AGENTS_SKILL_ROUTING`。
+> **過度建技與路由表膨脹防呆**：若僅需在既有工作流補充幾條提醒，主動建議改採**軌跡 ①（純插槽注入）**；一般領域規範與工具手冊一律走**軌跡 ③**（依 `description` 或步階 `Guide:` 載入），**嚴禁**將非原生工具攔截技能硬塞入 `AGENTS_SKILL_ROUTING`。
 
 ### 步驟 2：探勘可用擴充點與「擴充藍圖確認卡」守門
 
 1. **執行 `[SAFE]` 探勘指令**（透過 `@{locale}("agent_tool.run_command")`）：
-   - `@{task}("agents-workflow.list_cmd") slots`、`@{task}("agents-workflow.list_cmd") macros`、`@{task}("agents-workflow.list_cmd") targets`、`@{task}("agents-workflow.workflow_list")`
-2. **[!] 強制按需載入**：讀取 [extension-guide.md](./references/extension-guide.md)，核對 16 個基礎插槽地圖（留意 `AGENTS_SKILL_ROUTING` 表格列插槽）、10 大巨集正反寫法、`kind`/`trigger` 分類與 JSON 增量範本。
+   - `@{task}("agents-workflow.list_cmd") slots`、`@{task}("agents-workflow.list_cmd") macros`、`@{task}("agents-workflow.target_list")`、`@{task}("agents-workflow.workflow_list")`
+2. **[!] 強制按需載入**：讀取 [extension-guide.md](./references/extension-guide.md)，核對 16 個基礎插槽地圖（留意 `AGENTS_SKILL_ROUTING` 表格列插槽）、`kind`/`trigger` 分類與 JSON 增量範本（十大巨集正反寫法見 `@{path}("standard://YscbSkillDesignToolStandards.md")` §2）。
 3. **呈遞藍圖確認卡並立即 End Turn**（待開發者確認後方可寫檔與發布）：
 
 ```markdown
@@ -56,12 +56,12 @@ skill-creator 四步建置與擴充檢核表：
 ### 步驟 3：生成合規第一層資產
 
 - **第一層扁平路徑鐵律**：專案自訂資產置於 `config://agents-workflow/skills/<name>/SKILL.md` 與 `snippets/<name>.md`（**嚴禁**多套一層 `assets/`）；單層附屬手冊置於 `./references/<topic>.md`（> 100 行加 `## 目錄 (Contents)`）。
-- **雙軌 `description` 與精簡預算**：軌跡 A（被動環境觸發）採正向邊界「用途＋觸發情境」；軌跡 B（顯式指令）分 `B-Strict`（純顯式觸發，嚴禁主動觸發）與 `B-Assist`（顯式指令或明確委託）；`SKILL.md` 主體保持精簡（建議 ≤ 115 行），末尾附 `## 常見踩坑指南 (Gotchas)`。
+- **雙軌 `description` 與精簡預算**：軌跡 A（被動環境觸發）採正向邊界「用途＋觸發情境」；軌跡 B（顯式指令）分 `B-Strict`（純顯式觸發，嚴禁主動觸發）與 `B-Assist`（顯式指令或明確委託）；`SKILL.md` 主體依 `SkillDesignStandards.md` 保持精簡（建議 ≤ 120 行、硬上限 500 行），末尾附 `## 常見踩坑指南 (Gotchas)`（若正文已含不重複）。
 - **跨宿主可攜語法**：同技能參考檔用 `./references/<file>.md`；跨空間路徑、工具名與技能觸發使用 `@{literal.begin}()@{path}(...)@{literal.end}()`、`@{literal.begin}()@{locale}(...)@{literal.end}()`、`@{literal.begin}()@{skill}(...)@{literal.end}()`；凡教學巨集範例一律以 `@{literal.begin}()@{literal.begin}()...@{literal.end}()@{literal.end}()` 保護。
 
 ### 步驟 4：增量註冊與驗證發布守門
 
-1. 依 [extension-guide.md](./references/extension-guide.md) §4 以最小增量更新 `config://agents-workflow/contribute.json`（或模組 `contributes/agents-workflow.json`）。
+1. 依 [extension-guide.md](./references/extension-guide.md) §3 以最小增量更新 `config://agents-workflow/contribute.json`（或模組 `contributes/agents-workflow.json`）。
 2. 執行靜態驗證：`@{task}("agents-workflow.compile_cmd")`@{if.begin}(module="dev")（模組開發加跑 `@{task}("dev.check") <mod> --strict`）@{if.end}()，確認 **0 Error / 0 Warning（含 0 孤兒參考檔）**；任一失敗立即回修，嚴禁強行發布。
 3. 驗證全綠後執行 `@{task}("agents-workflow.release_cmd")` 物化同步，呈遞極簡完成卡。
 

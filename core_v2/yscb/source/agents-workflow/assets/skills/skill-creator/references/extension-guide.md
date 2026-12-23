@@ -1,23 +1,18 @@
 # YSCB 2.0 技能與工作流擴充契約 (Extension Guide)
 
-本手冊供 @{skill}("skill-creator") 按需載入，收錄雙層物化架構、六大家族與 `kind`/`trigger` 契約、16 個基礎插槽地圖、10 大巨集正反寫法、專案與模組增量 JSON 範本及新建 Skill 檢核清單。
+本手冊供 @{skill}("skill-creator") 按需載入，收錄 `kind`/`trigger` 契約、16 個基礎插槽地圖與專案／模組增量 JSON 範本（雙層架構、十大巨集語法與品質檢核標準以 `@{path}("standard://SkillDesignStandards.md")` 與 `@{path}("standard://YscbSkillDesignToolStandards.md")` 為唯一真理）。
 
 ## 目錄 (Contents)
 
-- [1. 雙層空間、第一層扁平路徑與六大家族契約](#1-雙層空間第一層扁平路徑與六大家族契約)
+- [1. 六大家族與 `kind`/`trigger` 註冊契約](#1-六大家族與-kindtrigger-註冊契約)
 - [2. 核心 16 個基礎 Stage 1 插槽地圖 (16-Base-Slot Map)](#2-核心-16-個基礎-stage-1-插槽地圖-16-base-slot-map)
-- [3. Core 2.0 十大巨集正反寫法對照表](#3-core-20-十大巨集正反寫法對照表)
-- [4. 專案三軌與模組工作流 JSON 增量範本](#4-專案三軌與模組工作流-json-增量範本)
-- [5. 新建 Skill 結構與品質檢核清單](#5-新建-skill-結構與品質檢核清單)
+- [3. 專案三軌與模組工作流 JSON 增量範本](#3-專案三軌與模組工作流-json-增量範本)
 
 ---
 
-## 1. 雙層空間、第一層扁平路徑與六大家族契約
+## 1. 六大家族與 `kind`/`trigger` 註冊契約
 
-- **Layer 1（唯一可寫入之宣告式 SSOT）**：
-  - **專案客製層**（`config://agents-workflow/`）：扁平存放 `skills/<id>/SKILL.md`（單層 `references/<file>.md`）、`snippets/<name>.md` 與宣告檔 `contribute.json`。**嚴禁在 `config://agents-workflow/` 下額外套一層 `assets/` 目錄**。
-  - **生態系模組層**（`module://<mod>/`）：資產置於 `assets/{skills,standards,templates,snippets}/`，由 `contributes/agents-workflow.json` 宣告。
-- **Layer 2（編譯器物化之三層唯讀投影，嚴禁手改）**：執行 `@{task}("agents-workflow.release_cmd")` 後依活躍 `release_targets` 動態輸出至宿主根目錄入口檔受託管區塊（Tier 1）、宿主技能目錄（Tier 2）與 `storage.local://agents-workflow/published/{standards,templates}/`（Tier 3）；實際路徑以 `@{task}("agents-workflow.target_list")` 為準。
+- **第一層路徑對齊（詳見 `YscbSkillDesignToolStandards.md` §1）**：專案客製層位於 `config://agents-workflow/{skills,snippets}/`（扁平路徑、禁套 `assets/`）；模組內建層位於 `assets/{skills,standards,templates,references}/`（實物路徑依 `@{task}("agents-workflow.target_list")` 動態解算）。
 - **六大家族與 `kind`/`trigger` 宣告**：
   - 合法 `kind`：`command` / `protocol`（無前綴指令與協議）、`workflow`（`workflow-*` 工作流薄卡入口）、`standard`（`standards-*` 工程／領域規範）、`manual`（`manual-*` 工具手冊）、`how`（`how-to-*` 互動引導）、`specialist` / `meta`（專家與元技能）。
   - 合法 `trigger`：`explicit`（純顯式指令）、`passive`（被動依情境或 `Guide:` 載入）、`hybrid`（顯式與自然意圖雙通）。
@@ -50,28 +45,9 @@
 
 ---
 
-## 3. Core 2.0 十大巨集正反寫法對照表
+## 3. 專案三軌與模組工作流 JSON 增量範本
 
-所有引數僅限純字面量（`str` / `int` / `bool`）。下表範例均以 `@{literal.begin}()@{literal.begin}()...@{literal.end}()@{literal.end}()` 保護：
-
-| 巨集（階段） | 正確寫法 (Right) | 常見錯誤 (Wrong) |
-| :--- | :--- | :--- |
-| **`ignore`** (S1) | `@{literal.begin}()@{ignore.begin}() 內部註記 @{ignore.end}()@{literal.end}()` | 漏寫 `ignore.end()` 或使用已廢棄 1.x HTML 註解語法 |
-| **`slot`** (S1) | `@{literal.begin}()@{slot}("AGENTS_STANDARDS")@{literal.end}()`（獨立行） | 拼錯未宣告 Token，或將段落注入 `[表格列]` 插槽 |
-| **`include`** (S1) | `@{literal.begin}()@{include}("module://mod/assets/frag.md")@{literal.end}()` | 指向不存在 URI 或造成 A ↔ B 循環引用 |
-| **`literal`** (S2) | `@{literal.begin}()@{literal.begin}()@{slot}("X")@{literal.end}()@{literal.end}()` | 寫巨集教學範例卻未包 `literal` 導致編譯誤展開 |
-| **`if`** (S2) | `@{literal.begin}()@{if.begin}(has_skill="foo")...@{if.else}()...@{if.end}()@{literal.end}()` | 漏寫 `config="mod:key"` 模組前綴，或對選配技能裸用 `skill` 巨集 |
-| **`path`** (S2) | `@{literal.begin}()@{path}("standard://SkillDesignStandards.md")@{literal.end}()` | 對不存在之 `config://mod/file` 呼叫 `path`（觸發 Dead URI 錯誤） |
-| **`locale`** (S2) | `@{literal.begin}()@{locale}("agent_tool.run_command")@{literal.end}()` | 使用未在 `locales/definition.json` 宣告之無效鍵名（如 `unknown_tool`） |
-| **`skill`** (S2) | `@{literal.begin}()@{skill}("plan")@{literal.end}()` | 對未安裝之選配技能未加 `if(has_skill=...)` 直接呼叫 |
-| **`task`** (S2) | `@{literal.begin}()@{task}("agents-workflow.plan_check", detail="usage")@{literal.end}()` | 引用 `sdk_only` 任務或未安裝模組任務未包 `@{literal.begin}()@{if.begin}(module=...)@{literal.end}()` |
-| **`aw.workflows_catalog`** (S2) | `@{literal.begin}()@{aw.workflows_catalog}()@{literal.end}()` | 手動硬編碼跨模組工作流列表取代動態目錄巨集 |
-
----
-
-## 4. 專案三軌與模組工作流 JSON 增量範本
-
-### 4.1 專案層 `config://agents-workflow/contribute.json`（三軌最小增量）
+### 3.1 專案層 `config://agents-workflow/contribute.json`（三軌最小增量）
 
 - **軌跡 ①（純插槽注入）**：僅新增 `snippets/p_custom.md` 與 `inserts` 條目：
 
@@ -87,7 +63,7 @@
 }
 ```
 
-- **軌跡 ②（原生工具強制攔截型 Skill）**：僅限「取代原生工具」或「一偏差即失效」場景；建立 `skills/db-guard/SKILL.md` 與單行表格列 `snippets/db_guard_routing.md`（`| **執行資料庫遷移工具前** | db-guard |`），同時宣告 `skills` 與 `inserts`：
+- **軌跡 ②（原生工具強制攔截型 Skill）**：僅限「取代原生工具」或「一偏差即失效」場景；建立 `skills/db-guard/SKILL.md` 與單行表格列 `snippets/db_guard_routing.md`（``| **執行資料庫遷移工具前** | `@{literal.begin}()@{skill}("db-guard")@{literal.end}()` |``），同時宣告 `skills` 與 `inserts`：
 
 ```json
 {
@@ -125,7 +101,7 @@
 }
 ```
 
-### 4.2 模組層 `contributes/agents-workflow.json`（`steps` / `workflows` / `wires`）
+### 3.2 模組層 `contributes/agents-workflow.json`（`steps` / `workflows` / `wires`）
 
 模組擴充工作流 DAG 時，於 `contributes/agents-workflow.json` 宣告節點（`steps` / `workflows` 鍵名採小寫 kebab-case 且不可含 `@` 或 `#`；呼叫工作流時支援 `@{literal.begin}()Workflow@{param}@{literal.end}()` 向下廣播至子步階）：
 
@@ -159,12 +135,4 @@
 }
 ```
 
----
-
-## 5. 新建 Skill 結構與品質檢核清單
-
-- [ ] **Frontmatter SSOT**：`name` 與資料夾名一致（小寫英數與 `-`），`description` 非空、無 `<` / `>` 且無未加引號之保留字元（`[`、`*`、`!`、`@`）。
-- [ ] **雙軌觸發邊界**：軌跡 A 寫明用途與前置攔截時機（不點名其他技能）；軌跡 B 明確標註 `B-Strict` 或 `B-Assist`。
-- [ ] **精簡預算與零孤兒參考檔**：`SKILL.md` 控制在 115 行內；每份 `./references/*.md` 皆於主檔顯式連結且單層深度（> 100 行加 `## 目錄 (Contents)`）。
-- [ ] **護欄與收尾完整**：3 步以上附可勾選檢核表，末尾含 `## 常見踩坑指南 (Gotchas)`。
-- [ ] **靜態門禁零錯誤**：通過 `@{task}("agents-workflow.compile_cmd")`@{if.begin}(module="dev")（模組開發加跑 `@{task}("dev.check") <mod> --strict`）@{if.end}()確認 0 Error / 0 Warning。
+> 撰寫完畢後，依 `@{path}("standard://SkillDesignStandards.md")` 與 `@{path}("standard://YscbSkillDesignToolStandards.md")` §3 完成三步靜態驗收與發布。

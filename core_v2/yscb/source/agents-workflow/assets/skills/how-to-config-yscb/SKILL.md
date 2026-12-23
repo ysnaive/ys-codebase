@@ -14,7 +14,7 @@ description: 盤點與診斷專案內 YSCB 2.0 各模組組態、語意空間映
 1. **唯讀探勘先行，確認後寫入 (Audit First)**：Step 1–2 僅限唯讀檢視與 `[SAFE]` CLI；未獲開發者確認診斷與草案卡前，**嚴禁修改任何設定檔**。
 2. **全綠免改短路 (All-Green Short-Circuit)**：若所有基礎檢查、宿主目標、專案角色邊界與模組體檢皆為 `🟢 [OK]`，直接輸出精簡全綠報告卡並詢問是否微調，立即 End Turn。
 3. **本體空間一次對齊 (First-Party Trinity Alignment)**：單次掃描專案根目錄即同步對齊「專案角色邊界 (`project_role.md`) + 領域規範片段 + 語意檢索空間（若已安裝檢索模組）」，杜絕重複掃描或邊界脫節。
-4. **雙層組態分流與 Git 防護 (Config Tier Guardrail)**：團隊共享規範、路徑映射（`paths.*`）與 `contribute.json` 寫入專案層（`config.project.json` / `config://`）；個人宿主偏好（`release_targets`）與本機覆寫一律寫入 `config.local.json`，並核查 `.gitignore` 已涵蓋 `.config.local/`、`.storage.local/` 與 `*.local.json`。
+4. **雙層組態分流與 Git 防護 (Config Tier Guardrail)**：團隊共享規範、路徑映射（`paths.*`）與 `contribute.json` 寫入專案層（`config://<mod>/config.project.json` 與 `config://agents-workflow/contribute.json`）；個人宿主偏好（`release_targets`）與本機覆寫一律經 `@{task}("agents-workflow.target_set")` / `@{task}("core.config.set")` 寫入本機層（`config.local/`），並核查 `.gitignore` 已涵蓋 `config.local/`、`storage.local/` 與 `*.local.json`。
 5. **零啟動污染 (Zero Startup Pollution)**：完整跨模組健檢矩陣僅於呼叫本技能時載入，絕不塞入日常 @{skill}("context-init")。
 
 ---
@@ -37,7 +37,7 @@ how-to-config-yscb 四步配置與健檢閉環：
    - `@{task}("core.uri.check")`（確認語意 URI 綁定路徑有效性）
    - `@{task}("agents-workflow.target_list")`（檢視已註冊與活躍之多宿主投影目標及其二層物化路徑）
    - `@{task}("agents-workflow.list_cmd") slots` 與 `@{task}("agents-workflow.list_cmd") skills`（確認可用插槽與存活技能）
-2. **探勘專案根目錄與 `.gitignore`**：辨識第一方工作空間（核心業務、驗證與文檔目錄）以及外部運行黑盒目錄；檢查 `.gitignore` 是否涵蓋 `.config.local/`、`.storage.local/` 與 `*.local.json`。
+2. **探勘專案根目錄與 `.gitignore`**：辨識第一方工作空間（核心業務、驗證與文檔目錄）以及外部運行黑盒目錄；檢查 `.gitignore` 是否涵蓋 `config.local/`、`storage.local/` 與 `*.local.json`。
 3. **檢查第一方畫像與 `agents-workflow` 組態**：確認 `paths.{plans,archived,roadmap,docs}`、`skill_prefix` / `skill_postfix` 與 `release_targets`；僅於 `config://agents-workflow/contribute.json` 真實存在時才透過 `@{locale}("agent_tool.view_file")` 讀取檢查 `PROJECT_ROLE_AND_BOUNDARIES` 注入狀態（檔案尚未建立屬正常 `🟡 [未配置]`，切勿盲讀報錯）。
 4. **執行已安裝模組組態健檢**：
 
@@ -46,11 +46,11 @@ how-to-config-yscb 四步配置與健檢閉環：
 ### Step 2：呈遞診斷報告與代寫提案卡（強制 End Turn）
 
 - **情境 A（全綠短路）**：全部為 `🟢 [OK]` 時，輸出精簡全綠報告卡並詢問是否有特定參數欲微調，立即 End Turn。
-- **情境 B（存在 `🟡 [未配置]` / `🔴 [異常]`）**：按需讀取 [config-draft-templates.md](./references/config-draft-templates.md) 套用標準範本，輸出「設定健康度診斷表（標註寫入層級：`config.project.json` / `contribute.json` / `config.local.json`）+ 本體空間對齊草案」，向開發者請示確認後**立即 End Turn**。
+- **情境 B（存在 `🟡 [未配置]` / `🔴 [異常]`）**：按需讀取 [config-draft-templates.md](./references/config-draft-templates.md) 套用標準範本，輸出「設定健康度診斷表（標註層級：`config://<mod>/config.project.json` / `contribute.json` / 本機 CLI 設定）+ 本體空間對齊草案」，向開發者請示確認後**立即 End Turn**。
 
 ### Step 3：確認後代寫修復與二步編譯發布守門
 
-獲開發者明確同意後，透過 `@{locale}("agent_tool.file_edit")` 寫入確認之組態與第一層片段，隨後依序執行：
+獲開發者明確同意後，透過 `@{locale}("agent_tool.file_edit")` 寫入專案層組態與第一層片段（本機層改以 `@{task}("agents-workflow.target_set")` / `@{task}("core.config.set")` 寫入，不手改 `config.local/` 黑盒），隨後依序執行：
 1. **靜態編譯守門**：`@{task}("agents-workflow.compile_cmd")` — 嚴格確認 **9 大靜態門禁 0 Error / 0 Warning**（若報錯立即修正，嚴禁跳過直接發布）。
 2. **正式物化發布**：`@{task}("agents-workflow.release_cmd")` — 將第一層片段與設定同步投射至活躍 `release_targets`（必要時先以 `@{task}("agents-workflow.target_set")` / `@{task}("agents-workflow.target_add")` 調整目標）。
 
@@ -67,6 +67,5 @@ how-to-config-yscb 四步配置與健檢閉環：
 
 ## 常見踩坑指南 (Gotchas)
 
-- **嚴禁在未確認提案卡前直接改寫組態**：Step 1–2 必須維持純唯讀探勘，唯有獲開發者明確拍板後方可進入 Step 3 寫檔。
 - **嚴禁在 `project_role.md` 中硬編碼 `.agents/` 或 `.claude/`**：必須依據 `@{task}("agents-workflow.target_list")` 動態解析實際活躍宿主之入口檔與二層技能目錄。
 - **修改 `contribute.json` 或片段後切勿遺漏編譯發布，也無須人工重讀物化全目錄**：依序通過 `@{task}("agents-workflow.compile_cmd")` 與 `@{task}("agents-workflow.release_cmd")` 即完成驗證與生效，無須再逐檔翻讀二層物化輸出。
