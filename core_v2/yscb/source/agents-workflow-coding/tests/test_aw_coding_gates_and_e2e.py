@@ -52,6 +52,7 @@ class _PlanNewIn:
     parent: Optional[str] = None
     no_active: bool = False
     model: Optional[str] = None
+    auto: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,12 +61,16 @@ class _PlanMutOut:
     active_step: Optional[str]
     added_or_changed: tuple[str, ...]
     message: str
+    frontier_outputs: tuple[str, ...] = ()
+    frontier_guides: tuple[str, ...] = ()
+    frontier_skills: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class _PlanSelIn:
     plan: Optional[str] = None
     model: Optional[str] = None
+    auto: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,7 +279,7 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             )
             c_p1_probe = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
             self.assertEqual(c_p1_probe.frontier_step, "code.p02", f"Unexpected P01 probe: {c_p1_probe}")
-            self.assertIn("manual-ast", c_p1_probe.frontier_skills)
+            self.assertIn("manual-ast (.agents/skills/manual-ast/SKILL.md)", c_p1_probe.frontier_skills)
             p01_probe.unlink()
 
             full_plan = assert_outcome_ok(
@@ -776,7 +781,7 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             )
             c_p06_not_started = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
             self.assertEqual(c_p06_not_started.frontier_step, "code.p06")
-            self.assertNotIn("standards-testing", c_p06_not_started.frontier_skills)
+            self.assertFalse(any("standards-testing" in s for s in c_p06_not_started.frontier_skills))
 
             p06_f = pdir / "P06_test_plan.md"
             p06_f.write_text(
@@ -798,3 +803,31 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             c_pass = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
             self.assertEqual(c_pass.passed_steps, ("code.p06",))
             self.assertEqual(c_pass.frontier_step, "code.p07")
+
+    @e2e_test
+    @test_timeout(60000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_code_full_auto_flag_switches_frontier_to_fastpath(self) -> None:
+        with self.client() as cli:
+            assert_outcome_ok(self, cli.call(_REL_REF, _ReleaseIn()))
+            normal_p = assert_outcome_ok(
+                self, cli.call(_NEW_REF, _PlanNewIn(slug="normal_mode", steps=("code.full",), auto=False))
+            )
+            self.assertEqual(normal_p.active_step, "code.p01")
+            self.assertTrue(any("P01_requirements_spec.md" in x for x in normal_p.frontier_outputs))
+            self.assertTrue(any("code_p01_requirements.md" in x for x in normal_p.frontier_guides))
+            self.assertTrue(any("workflow-code-full (" in x for x in normal_p.frontier_skills))
+
+            auto_p = assert_outcome_ok(
+                self, cli.call(_NEW_REF, _PlanNewIn(slug="auto_mode", steps=("code.full",), auto=True))
+            )
+            self.assertEqual(auto_p.active_step, "code.p01")
+            self.assertTrue(any("P01-05_auto.md" in x and "PXX-YY_auto.tmpl.md" in x for x in auto_p.frontier_outputs))
+            self.assertTrue(any("code_auto_fastpath.md" in x for x in auto_p.frontier_guides))
+            self.assertTrue(any("auto (" in x for x in auto_p.frontier_skills))
+            self.assertTrue(any("standards-testing (" in x for x in auto_p.frontier_skills))
+
+            chk_auto = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn(plan=auto_p.plan_rel, auto=True)))
+            self.assertEqual(chk_auto.frontier_step, "code.p01")
+            self.assertTrue(any("P01-05_auto.md" in x for x in chk_auto.frontier_outputs))
+            self.assertTrue(any("code_auto_fastpath.md" in x for x in chk_auto.frontier_guides))

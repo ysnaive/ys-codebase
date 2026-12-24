@@ -218,6 +218,11 @@
         "docs": ["skill://plan/references/code_p01_requirements.md"]
       },
       "outputs": [{ "path": "P01_requirements_spec.md", "template": "template://P01_requirements_spec.tmpl.md" }],
+      "auto_refs": {
+        "skills": ["auto", "standards-testing"],
+        "docs": ["skill://auto/references/code_auto_fastpath.md"]
+      },
+      "auto_outputs": [{ "path": "P01-05_auto.md", "template": "template://PXX-YY_auto.tmpl.md" }],
       "gates": ["agents-workflow-coding.gate_p01"]
     },
     "code.p02": {
@@ -232,6 +237,11 @@
         { "path": "P02_architecture_plan.md", "template": "template://P02_architecture_plan.tmpl.md" },
         { "path": "P06_test_plan.md", "template": "template://P06_test_plan.tmpl.md" }
       ],
+      "auto_refs": {
+        "skills": ["auto", "standards-testing"],
+        "docs": ["skill://auto/references/code_auto_fastpath.md"]
+      },
+      "auto_outputs": [{ "path": "P02-05_auto.md", "template": "template://PXX-YY_auto.tmpl.md" }],
       "gates": ["agents-workflow-coding.gate_p02"]
     },
     "code.p03": {
@@ -240,6 +250,11 @@
       "standalone": false,
       "refs": { "docs": ["skill://plan/references/code_p03_api_spec.md"] },
       "outputs": [{ "path": "P03_api_spec.md", "template": "template://P03_api_spec.tmpl.md" }],
+      "auto_refs": {
+        "skills": ["auto", "standards-testing"],
+        "docs": ["skill://auto/references/code_auto_fastpath.md"]
+      },
+      "auto_outputs": [{ "path": "P03-05_auto.md", "template": "template://PXX-YY_auto.tmpl.md" }],
       "gates": ["agents-workflow-coding.gate_p03"]
     },
     "code.p04": {
@@ -251,6 +266,11 @@
         "docs": ["skill://plan/references/code_p04_plan.md", "standard://CodeQualityStandards.md"]
       },
       "outputs": [{ "path": "P04_implementation_plan.md", "template": "template://P04_implementation_plan.tmpl.md" }],
+      "auto_refs": {
+        "skills": ["auto", "standards-testing"],
+        "docs": ["skill://auto/references/code_auto_fastpath.md", "standard://CodeQualityStandards.md"]
+      },
+      "auto_outputs": [{ "path": "P04-05_auto.md", "template": "template://PXX-YY_auto.tmpl.md" }],
       "gates": ["agents-workflow-coding.gate_p04"]
     },
     "code.p05": {
@@ -262,6 +282,10 @@
         "docs": ["skill://plan/references/code_p05_task.md", "standard://CodeQualityStandards.md"]
       },
       "outputs": [{ "path": "P05_task.md", "template": "template://P05_task.tmpl.md" }],
+      "auto_refs": {
+        "skills": ["auto", "standards-testing"],
+        "docs": ["skill://auto/references/code_auto_fastpath.md", "standard://CodeQualityStandards.md"]
+      },
       "gates": ["agents-workflow-coding.gate_p05"]
     },
     "code.p06": {

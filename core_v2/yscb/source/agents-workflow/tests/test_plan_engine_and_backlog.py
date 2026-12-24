@@ -14,7 +14,16 @@ from dev.testing import (
     requires,
     test_timeout,
 )
-from yscb.agents_workflow.sdk import LedgerStepSnapshot, StepSpec, WireSpec, WorkflowSpec
+from yscb.agents_workflow.sdk import (
+    LedgerStepSnapshot,
+    PlanGateRequest,
+    PlanPrepareRequest,
+    StepOutputSpec,
+    StepRefsSpec,
+    StepSpec,
+    WireSpec,
+    WorkflowSpec,
+)
 
 from agents_workflow.backlog import (
     QueueItemInput,
@@ -1039,3 +1048,94 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             )
             self.assertEqual(add_out.active_step, "aw.research-frame@demo")
             self.assertTrue(bool(add_out.frontier_guides))
+
+    @e2e_test
+    @test_timeout(60000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_plan_auto_flag_passthrough_and_fallback(self) -> None:
+        from unittest.mock import patch
+        from core.surface.sdk import SemanticUri
+        from agents_workflow.plan_engine import (
+            _evaluate_step_gates,
+            _prepare_steps_for_plan,
+            _resolve_frontier_guidance,
+        )
+        from yscb.agents_workflow.sdk import AwConfig, PlanGateResult, PlanPrepareResult
+
+        rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
+        new_ref = TaskRef(TaskId("agents-workflow.plan_new"), PlanNewInput, PlanMutationOutput)
+        chk_ref = TaskRef(TaskId("agents-workflow.plan_check"), PlanSelectorInput, PlanCheckOutput)
+        plan_uri = SemanticUri("workflow.plans", "demo_auto")
+
+        spec_with_auto = StepSpec(
+            title="Demo",
+            refs=StepRefsSpec(skills=("plan",), docs=("skill://plan/references/discuss.md",)),
+            outputs=(StepOutputSpec(path="normal.md", template="template://discuss.tmpl.md"),),
+            auto_refs=StepRefsSpec(skills=("auto",), docs=("skill://plan/references/revision.md",)),
+            auto_outputs=(StepOutputSpec(path="auto_merged.md", template="template://revision_log.tmpl.md"),),
+            prepare=TaskId("demo.prep"),
+            gates=(TaskId("demo.gate"),),
+        )
+        spec_without_auto = StepSpec(
+            title="Fallback",
+            refs=StepRefsSpec(skills=("plan",), docs=("skill://plan/references/discuss.md",)),
+            outputs=(StepOutputSpec(path="plain.md"),),
+        )
+
+        # 1) Verify _prepare_steps_for_plan & _evaluate_step_gates pass auto=False/True & switched outputs to hooks
+        prep_seen: list[PlanPrepareRequest] = []
+        gate_seen: list[PlanGateRequest] = []
+
+        def _cap_prep(_ctx: object, _tid: object, req: PlanPrepareRequest) -> PlanPrepareResult:
+            prep_seen.append(req)
+            return PlanPrepareResult()
+
+        def _cap_gate(_ctx: object, _tid: object, req: PlanGateRequest) -> PlanGateResult:
+            gate_seen.append(req)
+            return PlanGateResult(status="PASS")
+
+        snap = LedgerStepSnapshot("demo.step", "demo.step", None, None, "active", "Demo")
+        with patch("agents_workflow.plan_engine._invoke_prepare", side_effect=_cap_prep):
+            _prepare_steps_for_plan(None, plan_uri, ("demo.step",), (), {"demo.step": spec_with_auto}, {}, auto=False)  # type: ignore[arg-type]
+            _prepare_steps_for_plan(None, plan_uri, ("demo.step",), (), {"demo.step": spec_with_auto}, {}, auto=True)  # type: ignore[arg-type]
+        self.assertEqual([r.auto for r in prep_seen], [False, True])
+        self.assertEqual(prep_seen[0].outputs[0].path, "normal.md")
+        self.assertEqual(prep_seen[1].outputs[0].path, "auto_merged.md")
+
+        with patch("agents_workflow.plan_engine._invoke_gate", side_effect=_cap_gate):
+            _evaluate_step_gates(None, plan_uri, snap, spec_with_auto, (snap,), auto=False)  # type: ignore[arg-type]
+            _evaluate_step_gates(None, plan_uri, snap, spec_with_auto, (snap,), auto=True)  # type: ignore[arg-type]
+        self.assertEqual([r.auto for r in gate_seen], [False, True])
+        self.assertEqual(gate_seen[0].outputs[0].path, "normal.md")
+        self.assertEqual(gate_seen[1].outputs[0].path, "auto_merged.md")
+
+        # 2) Verify _resolve_frontier_guidance switches to auto_refs/auto_outputs and falls back gracefully
+        with patch("agents_workflow.plan_engine._resolve_doc_ref_display", side_effect=lambda _c, _cfg, ref: ref), patch(
+            "agents_workflow.plan_engine._filter_live_skill_hints", side_effect=lambda _c, _cfg, sk: tuple(sk)
+        ):
+            aw_cfg = AwConfig()
+            n_out, n_guide, n_skills = _resolve_frontier_guidance(None, aw_cfg, spec_with_auto, auto=False)  # type: ignore[arg-type]
+            a_out, a_guide, a_skills = _resolve_frontier_guidance(None, aw_cfg, spec_with_auto, auto=True)  # type: ignore[arg-type]
+            fb_out, fb_guide, fb_skills = _resolve_frontier_guidance(None, aw_cfg, spec_without_auto, auto=True)  # type: ignore[arg-type]
+        self.assertTrue(any("normal.md" in x for x in n_out))
+        self.assertEqual(n_guide, ("skill://plan/references/discuss.md",))
+        self.assertEqual(n_skills, ("plan",))
+        self.assertTrue(any("auto_merged.md" in x for x in a_out))
+        self.assertEqual(a_guide, ("skill://plan/references/revision.md",))
+        self.assertEqual(a_skills, ("auto",))
+        self.assertEqual(fb_out, ("plain.md",))
+        self.assertEqual(fb_guide, ("skill://plan/references/discuss.md",))
+        self.assertEqual(fb_skills, ("plan",))
+
+        # 3) E2E: CLI plan new/check accepts --auto and falls back cleanly on steps without auto overrides
+        with self.client() as cli:
+            assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
+            created = assert_outcome_ok(
+                self, cli.call(new_ref, PlanNewInput(slug="auto_fallback", steps=("aw.discuss",), auto=True))
+            )
+            self.assertEqual(created.active_step, "aw.discuss@init")
+            self.assertTrue(any("discuss_init.md" in o for o in created.frontier_outputs))
+            chk_out = assert_outcome_ok(
+                self, cli.call(chk_ref, PlanSelectorInput(selector=created.plan_rel, auto=True))
+            )
+            self.assertEqual(chk_out.frontier_step, "aw.discuss@init")

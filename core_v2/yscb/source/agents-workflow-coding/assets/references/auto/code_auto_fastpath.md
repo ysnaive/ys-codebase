@@ -16,7 +16,7 @@ code.full（含子計畫內 code.full）精實巡航檢核表：
 - [ ] 3. 源碼實作：依 CodeQualityStandards.md 逐項完成 P01~P03 全部需求實作（核對無遺漏項目、無宣告卻未接線之死欄位／死重載）
 @{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)- [ ] 4. 補寫新測試與子系統回歸：讀取 @{skill}("standards-testing") → 依 §2 任務歸類先於既有或新建子系統測試檔補寫針對本次新行為／不變量／邊界的新測試方法（禁止僅跑既有回歸替代補測）→ 執行受影響子系統全量回歸全綠
 @{if.else}()- [ ] 4. 建置與靜態驗證（testing=off）：執行專案建置／型別或靜態檢查並確認 0 錯誤，整理人工手測項目
-@{if.end}()- [ ] 5. 批次 B：驗證完成後再讀 P06_test_plan.tmpl.md → 更新合併檔勾選 [x]（偏差已回寫）→ 寫出 P06_test_plan.md → 跑單次 `@{task}("agents-workflow.plan_check", detail="usage")` 與 Pre-UX 審查 → 輸出卡片 End Turn
+@{if.end}()- [ ] 5. 批次 B：驗證完成後再讀 P06_test_plan.tmpl.md → 更新合併檔勾選 [x]（偏差已回寫）→ 寫出 P06_test_plan.md → 跑單次 `@{task}("agents-workflow.plan_check", detail="usage")`（帶 `--auto` 與 `--model`）與 Pre-UX 審查 → 輸出卡片 End Turn
 ```
 
 1. **先定位座標、再批次 A 落檔（先不預讀 `P06`）**：
@@ -29,4 +29,4 @@ code.full（含子計畫內 code.full）精實巡航檢核表：
 @{if.end}()   - **同對話跨子計畫模板免重讀**：同 Session 連續推進多個 `sub_XX` 且未發生 Context Compaction 時，可直接沿用已載入之 `PXX-YY_auto.tmpl.md` 與 `P06_test_plan.tmpl.md` 結構。
 3. **批次 B（收尾與單次檢核）**：
    - 確認全部需求項目@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)與新增測試@{if.end}()皆真實落地後，讀取 `@{path}("template://P06_test_plan.tmpl.md")`，將合併檔 `§4`/`§5` 勾選 `[x]`（若有 `Major`/`Critical` 偏差必回寫並標註 **`已回寫`**），一次寫出 `P06_test_plan.md`（預設 `§3` 留 `- [ ] Pending`；唯有獲 `aw.batch` 藍圖預授權之中繼子計畫或開發者明示免測之計畫，始可勾選 `- [x]` 標註 `[跳過/免測]` 並續推 `code.p07`）。
-   - 執行單次 `@{task}("agents-workflow.plan_check", detail="usage")`（帶 `--model`）並完成 Pre-UX 靜態審查（零死代碼、零未接線功能、零 Public API 破壞、零工單註解）；單案停靠 `[WAITING_APPROVAL]` 時依 @{skill}("auto") §5 卡片回報並 End Turn。
+   - 執行單次 `@{task}("agents-workflow.plan_check", detail="usage")`（帶 `--auto` 與 `--model`）並完成 Pre-UX 靜態審查（零死代碼、零未接線功能、零 Public API 破壞、零工單註解）；單案停靠 `[WAITING_APPROVAL]` 時依 @{skill}("auto") §5 卡片回報並 End Turn。

@@ -28,6 +28,7 @@ plan 容器決策檢核表：
 
 - **立項與排程**：`@{task}("agents-workflow.plan_status")`、`@{task}("agents-workflow.plan_new", detail="usage")`、`@{task}("agents-workflow.plan_add", detail="usage")`、`@{task}("agents-workflow.plan_insert", detail="usage")`
 - **推進與恢復**：`@{task}("agents-workflow.plan_check", detail="usage")`（重驗防篡改、推進前沿並自動腳手架下一模板）、`@{task}("agents-workflow.plan_resume", detail="usage")`
+- **`--auto` 透傳旗標**：僅於開發者顯式授權 `@{skill}("auto")` 連續巡航時，於 `plan new`／`plan add`／`plan insert`／`plan check` 附加 `--auto`（將自動模式上下文透傳予步階參考文獻與下游門禁；未獲顯式授權嚴禁附加）。
 - **工作流目錄與進階 CLI**：需查詢已註冊工作流／獨立步階全表、`search` 或 `[GATED]` 指令（`override`/`archive`）用法時，讀取 [workflow-catalog.md](./references/workflow-catalog.md)（或跑 `@{task}("agents-workflow.workflow_list")`）。
 - **JIT 讀 `Guide:` 與 `Skills:`**：編輯任何前沿產物前，先精讀 `plan new`／`plan add`／`plan check` 回報之 `Guide:` 與 `Skills:` 實體路徑（門禁會依對應手冊校驗必要章節與檢查項），並一律依 CLI 腳手架或已發布範本（如 `@{path}("template://discuss.tmpl.md")`）初始化，不翻讀 `@{path}("workflow.archived://")` 舊檔當範本。
 - **常用單層手冊**：[discuss.md](./references/discuss.md)｜[revision.md](./references/revision.md)｜[handoff.md](./references/handoff.md)｜[research.md](./references/research.md)｜[batch_plan.md](./references/batch_plan.md)｜[batch_review.md](./references/batch_review.md)。

@@ -109,6 +109,7 @@ class PlanNewInput:
     parent: Annotated[Optional[str], Option(summary="Parent top-level plan selector for sub_XX")] = None
     no_active: Annotated[bool, Option(summary="Do not set the newly created plan as local active focus")] = False
     model: Annotated[Optional[str], Option(summary="Model name recorded in plan.md changelog")] = None
+    auto: Annotated[bool, Option(summary="Pass explicit /auto mode context to step guidance and downstream hooks")] = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +119,7 @@ class PlanSelectorInput:
     selector: Annotated[Optional[str], Arg(name="plan", summary="Optional plan selector (defaults to local active_plan)")] = None
     plan: Annotated[Optional[str], Option(short="p", summary="Plan selector override (alias for positional plan)")] = None
     model: Annotated[Optional[str], Option(summary="Model name recorded in plan.md changelog")] = None
+    auto: Annotated[bool, Option(summary="Pass explicit /auto mode context to step guidance and downstream hooks")] = False
 
     def effective_selector(self) -> Optional[str]:
         """Resolve positional selector and -p/--plan override consistently."""
@@ -145,6 +147,7 @@ class PlanMutateStepsInput:
     nodes: Annotated[tuple[str, ...], Arg(name="node", summary="Action or composite node reference(s)")]
     plan: Annotated[Optional[str], Option(short="p", summary="Plan selector override")] = None
     model: Annotated[Optional[str], Option(summary="Model name recorded in changelog audit log")] = None
+    auto: Annotated[bool, Option(summary="Pass explicit /auto mode context to step guidance and downstream hooks")] = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -466,6 +469,7 @@ def _evaluate_step_gates(
     ledger_steps: tuple[LedgerStepSnapshot, ...],
     *,
     prior_state: Optional[Literal["pending", "active", "passed"]] = None,
+    auto: bool = False,
 ) -> tuple[GateVerdict, Optional[str], tuple[str, ...], tuple[PlanGateIssue, ...], Optional[str]]:
     if not spec.gates:
         return ("PASS", step.summary or spec.title or None, step.files, (), None)
@@ -474,15 +478,17 @@ def _evaluate_step_gates(
         if prior_state is not None
         else (step.state if step.state in ("pending", "active", "passed") else "active")
     )
+    eff_outputs = spec.auto_outputs if (auto and spec.auto_outputs) else spec.outputs
     req = PlanGateRequest(
         plan_dir=plan_dir,
         instance_id=step.instance_id,
         step_id=step.step_id,
         param=step.param,
-        outputs=spec.outputs,
+        outputs=eff_outputs,
         ledger_steps=ledger_steps,
         instance_key=step.instance_key,
         prior_state=eff_prior,
+        auto=auto,
     )
     worst: GateVerdict = "PASS"
     summary: Optional[str] = step.summary or None
@@ -524,6 +530,7 @@ def _prepare_steps_for_plan(
     wires: Sequence[WireSpec] = (),
     *,
     parent_plan: Optional[str] = None,
+    auto: bool = False,
 ) -> list[LedgerStepSnapshot]:
     flattened: list[FlattenedStepRef] = []
     for raw_ref in node_refs:
@@ -557,13 +564,15 @@ def _prepare_steps_for_plan(
         summary = fstep.spec.title
         files: tuple[str, ...] = ()
         if fstep.spec.prepare is not None:
+            eff_outputs = fstep.spec.auto_outputs if (auto and fstep.spec.auto_outputs) else fstep.spec.outputs
             p_req = PlanPrepareRequest(
                 plan_dir=plan_dir,
                 step_id=fstep.step_id,
                 raw_param=fstep.raw_param,
-                outputs=fstep.spec.outputs,
+                outputs=eff_outputs,
                 ledger_steps=tuple(running_ledger),
                 parent_plan=parent_plan,
+                auto=auto,
             )
             p_res = _invoke_prepare(ctx, fstep.spec.prepare, p_req)
             if p_res.issues:
@@ -853,7 +862,7 @@ def run_plan_new(ctx: TaskContext, req: PlanNewInput) -> PlanMutationOutput:
     ctx.vfs.mkdir(plan_uri, parents=True)
     init_refs = req.steps if req.steps else ("aw.discuss",)
     prepared = _prepare_steps_for_plan(
-        ctx, plan_uri, init_refs, (), step_specs, workflows, wires, parent_plan=parent_rel
+        ctx, plan_uri, init_refs, (), step_specs, workflows, wires, parent_plan=parent_rel, auto=req.auto
     )
     norm_steps = normalize_single_frontier(prepared, on_resume_steps=on_resume_steps)
     norm_steps = _ensure_frontier_scaffolded(ctx, plan_uri, plan_rel, norm_steps, model_lbl)
@@ -870,7 +879,9 @@ def run_plan_new(ctx: TaskContext, req: PlanNewInput) -> PlanMutationOutput:
     if not req.no_active:
         write_active_plan_rel(ctx, plan_rel)
     f_idx = _active_frontier_index(norm_steps)
-    out_hints, guide_hints, skill_hints = _resolve_active_frontier_guidance(ctx, aw_cfg, norm_steps, f_idx, step_specs)
+    out_hints, guide_hints, skill_hints = _resolve_active_frontier_guidance(
+        ctx, aw_cfg, norm_steps, f_idx, step_specs, auto=req.auto
+    )
     return PlanMutationOutput(
         plan_rel=plan_rel,
         active_step=norm_steps[f_idx].instance_id if f_idx is not None else None,
@@ -893,7 +904,7 @@ def run_plan_add(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutationOut
     ld = _read_plan_ledger(ctx, plan_u, rel)
     model_lbl = _resolve_model_label(ctx, req.model)
     prepared = _prepare_steps_for_plan(
-        ctx, plan_u, req.nodes, ld.steps, step_specs, workflows, wires, parent_plan=ld.parent_plan
+        ctx, plan_u, req.nodes, ld.steps, step_specs, workflows, wires, parent_plan=ld.parent_plan, auto=req.auto
     )
     norm_steps = normalize_single_frontier((*ld.steps, *prepared), on_resume_steps=on_resume_steps)
     norm_steps = _ensure_frontier_scaffolded(ctx, plan_u, rel, norm_steps, model_lbl)
@@ -905,7 +916,9 @@ def run_plan_add(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutationOut
     )
     _write_plan_ledger(ctx, plan_u, updated)
     f_idx = _active_frontier_index(norm_steps)
-    out_hints, guide_hints, skill_hints = _resolve_active_frontier_guidance(ctx, aw_cfg, norm_steps, f_idx, step_specs)
+    out_hints, guide_hints, skill_hints = _resolve_active_frontier_guidance(
+        ctx, aw_cfg, norm_steps, f_idx, step_specs, auto=req.auto
+    )
     return PlanMutationOutput(
         plan_rel=rel,
         active_step=norm_steps[f_idx].instance_id if f_idx is not None else None,
@@ -929,7 +942,7 @@ def run_plan_insert(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutation
     model_lbl = _resolve_model_label(ctx, req.model)
     base_steps = normalize_single_frontier(ld.steps, on_resume_steps=on_resume_steps)
     prepared = _prepare_steps_for_plan(
-        ctx, plan_u, req.nodes, base_steps, step_specs, workflows, wires, parent_plan=ld.parent_plan
+        ctx, plan_u, req.nodes, base_steps, step_specs, workflows, wires, parent_plan=ld.parent_plan, auto=req.auto
     )
     f_idx = _active_frontier_index(base_steps)
     if f_idx is None:
@@ -946,7 +959,9 @@ def run_plan_insert(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutation
     )
     _write_plan_ledger(ctx, plan_u, updated)
     next_f = _active_frontier_index(norm_steps)
-    out_hints, guide_hints, skill_hints = _resolve_active_frontier_guidance(ctx, aw_cfg, norm_steps, next_f, step_specs)
+    out_hints, guide_hints, skill_hints = _resolve_active_frontier_guidance(
+        ctx, aw_cfg, norm_steps, next_f, step_specs, auto=req.auto
+    )
     return PlanMutationOutput(
         plan_rel=rel,
         active_step=norm_steps[next_f].instance_id if next_f is not None else None,
@@ -993,7 +1008,7 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
         if spec is None:
             continue
         verdict, _sum, _files, issues, _lbl = _evaluate_step_gates(
-            ctx, plan_u, st, spec, tuple(cur_steps), prior_state="passed"
+            ctx, plan_u, st, spec, tuple(cur_steps), prior_state="passed", auto=req.auto
         )
         if verdict != "PASS":
             cur_steps[idx] = LedgerStepSnapshot(
@@ -1079,6 +1094,7 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
             spec,
             tuple(cur_steps),
             prior_state=initial_states.get(st.instance_id, "active"),
+            auto=req.auto,
         )
         if verdict == "PASS":
             eff_sum = new_sum or st.summary
@@ -1134,7 +1150,9 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
             )
             continue
 
-        out_hints, guide_hints, skill_hints = _resolve_frontier_guidance(ctx, aw_cfg, spec, step_files=st.files)
+        out_hints, guide_hints, skill_hints = _resolve_frontier_guidance(
+            ctx, aw_cfg, spec, step_files=st.files, auto=req.auto
+        )
         prior_done = sum(1 for s in cur_steps if s.state in ("passed", "skipped"))
         if verdict == "NOT_STARTED" and passed_now:
             msg = f"Advanced {len(passed_now)} step(s); next frontier '{st.instance_id}' is ready to start."
@@ -1335,7 +1353,9 @@ def run_plan_resume(ctx: TaskContext, req: PlanSelectorInput) -> PlanResumeOutpu
         st = steps[f_idx]
         spec = step_specs.get(st.step_id)
         if spec is not None and spec.on_resume is not None:
-            verdict, _sum, _files, issues, _lbl = _evaluate_step_gates(ctx, plan_u, st, spec, tuple(steps))
+            verdict, _sum, _files, issues, _lbl = _evaluate_step_gates(
+                ctx, plan_u, st, spec, tuple(steps), auto=req.auto
+            )
             if verdict != "PASS":
                 detail = "; ".join(i.message for i in issues) or f"verdict={verdict}"
                 raise YscbError(
@@ -1457,6 +1477,8 @@ def _resolve_active_frontier_guidance(
     steps: Sequence[LedgerStepSnapshot],
     f_idx: Optional[int],
     step_specs: Mapping[str, StepSpec],
+    *,
+    auto: bool = False,
 ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """Resolve Output / Guide / Skills hints for the active frontier step if registered."""
     if f_idx is None:
@@ -1465,7 +1487,7 @@ def _resolve_active_frontier_guidance(
     spec = step_specs.get(st.step_id)
     if spec is None:
         return ((), (), ())
-    return _resolve_frontier_guidance(ctx, aw_cfg, spec, step_files=st.files)
+    return _resolve_frontier_guidance(ctx, aw_cfg, spec, step_files=st.files, auto=auto)
 
 
 def _resolve_frontier_guidance(
@@ -1474,10 +1496,13 @@ def _resolve_frontier_guidance(
     spec: StepSpec,
     *,
     step_files: Sequence[str] = (),
+    auto: bool = False,
 ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """Build actionable Output / Guide / Skills hints for the current frontier step."""
+    eff_outputs = spec.auto_outputs if (auto and spec.auto_outputs) else spec.outputs
+    eff_refs = spec.auto_refs if (auto and spec.auto_refs is not None) else spec.refs
     out_hints: list[str] = []
-    for o in spec.outputs:
+    for o in eff_outputs:
         if o.template:
             tpl_disp = _resolve_doc_ref_display(ctx, aw_cfg, o.template)
             out_hints.append(f"{o.path} (template: {tpl_disp})")
@@ -1485,8 +1510,8 @@ def _resolve_frontier_guidance(
             out_hints.append(o.path)
     if not out_hints and step_files:
         out_hints.extend(step_files)
-    guide_hints = tuple(_resolve_doc_ref_display(ctx, aw_cfg, d) for d in spec.refs.docs)
-    skill_hints = _filter_live_skill_hints(ctx, aw_cfg, spec.refs.skills)
+    guide_hints = tuple(_resolve_doc_ref_display(ctx, aw_cfg, d) for d in eff_refs.docs)
+    skill_hints = _filter_live_skill_hints(ctx, aw_cfg, eff_refs.skills)
     return (tuple(out_hints), guide_hints, skill_hints)
 
 

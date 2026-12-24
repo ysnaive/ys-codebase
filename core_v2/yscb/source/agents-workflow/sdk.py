@@ -236,6 +236,8 @@ class StepSpec:
     standalone: bool = True
     refs: StepRefsSpec = field(default_factory=StepRefsSpec)
     outputs: Annotated[tuple[StepOutputSpec, ...], ContribField(merge=MergeStrategy.REPLACE)] = ()
+    auto_refs: Optional[StepRefsSpec] = None
+    auto_outputs: Annotated[tuple[StepOutputSpec, ...], ContribField(merge=MergeStrategy.REPLACE)] = ()
     prepare: Optional[TaskId] = None
     gates: Annotated[tuple[TaskId, ...], ContribField(merge=MergeStrategy.EXTEND)] = ()
     on_resume: Optional[TaskId] = None
@@ -297,6 +299,7 @@ class PlanPrepareRequest:
     outputs: tuple[StepOutputSpec, ...]
     ledger_steps: tuple[LedgerStepSnapshot, ...]
     parent_plan: Optional[str] = None
+    auto: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +325,7 @@ class PlanGateRequest:
     ledger_steps: tuple[LedgerStepSnapshot, ...]
     instance_key: Optional[str] = None
     prior_state: Literal["pending", "active", "passed"] = "active"
+    auto: bool = False
 
 
 @dataclass(frozen=True, slots=True)

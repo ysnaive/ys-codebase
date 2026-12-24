@@ -43,10 +43,10 @@
 
 | 任務情境、業務意圖與原生工具調用攔截 | 強制觸發之技能 |
 | :--- | :--- |
-| **涉及新任務立項、技術／架構調研報告落檔、計畫編排、步階流轉或 `plans/` 帳本操作（嚴禁將計畫／調研寫入 IDE 私有暫存目錄）** | `/plan` |
+| **涉及新任務立項、需求拍板後啟動正式交付、技術／架構調研報告落檔、計畫編排、步階流轉、`plans/` 帳本操作，或顯式呼叫 `/auto`（必先讀 `/plan` 與 `/auto`；嚴禁將計畫／調研寫入 IDE 私有暫存目錄）** | `/plan` / `/auto` |
 | **透過終端工具執行任何 `yscb` CLI 指令前，或查詢子命令語法與 `[SAFE]`/`[CONDITIONAL]`/`[GATED]` 權限等級** *(調用 `run_command` 執行 `yscb` 前)* | `/manual-yscb-cli` |
 | **探索源碼結構、查閱大檔類別簽名與行號、切取符號部位、追蹤呼叫／繼承／影響面或刪碼前引用審計** *(調用 `read_file`、`grep_search` 或終端 `find`/`grep` 探索源碼前)* | `/manual-ast` |
-| **未知路徑之文檔／概念語意檢索（`kdb search --ftype=md`）、架構／技術調研盤點既有設計文檔、專案專有名詞釋義（`kdb means`）或託管文檔一致性檢核（`kdb docs check`）** *(調用 `read_file`、`grep_search`、目錄搜尋或終端 `find`/`grep` 探索文檔／概念前)* | `/manual-kdb` |
+| **跨檔程式碼／文檔之多關鍵字與概念語意檢索（未知檔案或精確符號名時先用 `kdb search`；支援 `-q` 批次多查詢與 `--ftype=<ext>` 副檔名篩選）、專案專有名詞釋義（`kdb means`）或託管文檔檢核（`kdb docs check`）** *(調用 `read_file`、`grep_search`、目錄搜尋或終端 `find`/`grep` 跨檔探索源碼／文檔前)* | `/manual-kdb` |
 
 > [!NOTE]
 > **路由表極簡紀律 (`AGENTS_SKILL_ROUTING`)**：本表**僅收錄「取代原生工具」或「一偏差即失效」之極少數強制攔截項**，以保持入口提示詞精簡；一般專業規範與操作手冊由模型按 `description` 觸發或隨工作流步階 `Guide:` 按需載入。若專案確需擴充強制攔截路由，請於 `config://agents-workflow/contribute.json` 宣告 `inserts` 至 `AGENTS_SKILL_ROUTING` 插槽並執行 `python yscb.py aw release` 編譯注入。
