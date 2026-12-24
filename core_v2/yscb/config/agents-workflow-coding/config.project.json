@@ -1,3 +1,4 @@
 {
-  "subagents": "auto"
+  "subagents": "auto",
+  "testing": "on"
 }

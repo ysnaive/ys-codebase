@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 import json
-from pathlib import PurePosixPath
 from typing import Final, Optional
 
 from core.surface.sdk import SemanticUri, TaskContext, TaskRef, YscbError
@@ -25,6 +24,8 @@ from yscb.agents_workflow.sdk import (
     TokenSpec,
     WorkflowSpec,
 )
+
+from ._vfs_cache import vfs_exists_cached, vfs_read_text_cached, vfs_try_phys_cached
 
 _CORE_CONFIG_INSPECT_TASK: Final[TaskId] = TaskId("core.config.inspect")
 
@@ -69,6 +70,8 @@ class BuiltinMacroContext:
     )
     phys_cache: dict[str, Optional[str]] = field(default_factory=dict)
     tasks_index_cache: dict[str, Optional[Mapping[str, JsonValue]]] = field(default_factory=dict)
+    tasks_by_id_cache: dict[str, dict[str, Mapping[str, JsonValue]]] = field(default_factory=dict)
+    skill_subpath_cache: dict[tuple[str, str], bool] = field(default_factory=dict)
     cli_prefix_cache: Optional[str] = None
     donor_uri_remap: Optional[tuple[str, SemanticUri]] = None
     donor_tasks_index: Optional[tuple[str, Mapping[str, JsonValue]]] = None
@@ -83,7 +86,7 @@ def _is_module_installed(mctx: BuiltinMacroContext, mod_id: str) -> bool:
         mctx.installed_cache[mod_id] = True
         return True
     try:
-        exists = mctx.ctx.vfs.exists(SemanticUri("module", f"{mod_id}/manifest.json"))
+        exists = vfs_exists_cached(mctx.ctx, SemanticUri("module", f"{mod_id}/manifest.json"))
     except (ValueError, YscbError):
         exists = False
     mctx.installed_cache[mod_id] = exists
@@ -264,7 +267,9 @@ def eval_macro_slot(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroEv
             if ins.const is not None:
                 parts.append(ins.const)
             elif ins.uri is not None:
-                if not mctx.ctx.vfs.exists(ins.uri):
+                try:
+                    ins_txt = vfs_read_text_cached(mctx.ctx, ins.uri)
+                except FileNotFoundError:
                     diags.append(
                         MacroDiagnostic(
                             call_id=it.call_id,
@@ -274,7 +279,7 @@ def eval_macro_slot(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroEv
                     )
                     ok_all = False
                     break
-                parts.append(mctx.ctx.vfs.read_text(ins.uri).rstrip("\n"))
+                parts.append(ins_txt.rstrip("\n"))
         if ok_all:
             vals[it.call_id] = _join_slot_parts(parts)
     return MacroEvalResult(values=vals, diagnostics=tuple(diags))
@@ -299,7 +304,9 @@ def eval_macro_include(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> Macr
                 parsed = d_root.join(parsed.rel_path[len(d_mod) + 1 :])
             elif parsed.rel_path.startswith("@/"):
                 parsed = d_root.join(parsed.rel_path[2:])
-        if not mctx.ctx.vfs.exists(parsed):
+        try:
+            inc_txt = vfs_read_text_cached(mctx.ctx, parsed)
+        except FileNotFoundError:
             diags.append(
                 MacroDiagnostic(
                     call_id=it.call_id,
@@ -310,7 +317,7 @@ def eval_macro_include(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> Macr
             )
             continue
         mctx.included_uris.add(str(parsed))
-        vals[it.call_id] = mctx.ctx.vfs.read_text(parsed).rstrip("\n")
+        vals[it.call_id] = inc_txt.rstrip("\n")
     return MacroEvalResult(values=vals, diagnostics=tuple(diags))
 
 
@@ -490,11 +497,7 @@ def _uri_to_posix_phys(mctx: BuiltinMacroContext, uri: SemanticUri) -> Optional[
     key = str(uri)
     if key in mctx.phys_cache:
         return mctx.phys_cache[key]
-    try:
-        hp = mctx.ctx.vfs.try_get_physical_path(uri)
-    except (ValueError, YscbError):
-        hp = None
-    norm = str(hp).replace("\\", "/") if hp is not None else None
+    norm = vfs_try_phys_cached(mctx.ctx, uri)
     mctx.phys_cache[key] = norm
     return norm
 
@@ -513,8 +516,14 @@ def _resolve_base_phys(mctx: BuiltinMacroContext, item: MacroCallItem, base_raw:
 
 
 def _compute_rel_posix(target_phys: str, base_phys: str) -> str:
-    t_parts = [p for p in PurePosixPath(target_phys.replace("\\", "/")).parts if p not in ("", ".")]
-    b_parts = [p for p in PurePosixPath(base_phys.replace("\\", "/")).parts if p not in ("", ".")]
+    t_norm = target_phys.replace("\\", "/") if "\\" in target_phys else target_phys
+    b_norm = base_phys.replace("\\", "/") if "\\" in base_phys else base_phys
+    t_parts = [p for p in t_norm.split("/") if p and p != "."]
+    b_parts = [p for p in b_norm.split("/") if p and p != "."]
+    if t_norm.startswith("/"):
+        t_parts.insert(0, "/")
+    if b_norm.startswith("/"):
+        b_parts.insert(0, "/")
     common = 0
     limit = min(len(t_parts), len(b_parts))
     while common < limit and t_parts[common] == b_parts[common]:
@@ -526,34 +535,44 @@ def _compute_rel_posix(target_phys: str, base_phys: str) -> str:
 
 
 def _skill_subpath_exists(mctx: BuiltinMacroContext, skill_id: str, sub_rel: str) -> bool:
-    sspec = mctx.skills.get(skill_id)
-    if sspec is None:
-        return False
     clean_rel = sub_rel.strip("/")
     if not clean_rel:
-        return True
+        return skill_id in mctx.skills
+    cache_key = (skill_id, clean_rel)
+    cached = mctx.skill_subpath_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    sspec = mctx.skills.get(skill_id)
+    if sspec is None:
+        mctx.skill_subpath_cache[cache_key] = False
+        return False
+    res = False
     if clean_rel == "SKILL.md":
-        return sspec.source is not None and mctx.ctx.vfs.exists(sspec.source.join("SKILL.md"))
-    for prefix, mounted in (
-        ("references", sspec.references),
-        ("scripts", sspec.scripts),
-        ("assets", sspec.assets),
-    ):
-        if clean_rel == prefix:
-            if mounted:
-                return True
-            return sspec.source is not None and mctx.ctx.vfs.exists(sspec.source.join(prefix))
-        if clean_rel.startswith(f"{prefix}/"):
-            key = clean_rel[len(prefix) + 1 :]
-            if key in mounted and mctx.ctx.vfs.exists(mounted[key]):
-                return True
-    if sspec.source is not None:
-        try:
-            if mctx.ctx.vfs.exists(sspec.source.join(clean_rel)):
-                return True
-        except (ValueError, YscbError):
-            return False
-    return False
+        res = sspec.source is not None and vfs_exists_cached(mctx.ctx, sspec.source.join("SKILL.md"))
+    else:
+        matched_prefix = False
+        for prefix, mounted in (
+            ("references", sspec.references),
+            ("scripts", sspec.scripts),
+            ("assets", sspec.assets),
+        ):
+            if clean_rel == prefix:
+                res = bool(mounted) or (sspec.source is not None and vfs_exists_cached(mctx.ctx, sspec.source.join(prefix)))
+                matched_prefix = True
+                break
+            if clean_rel.startswith(f"{prefix}/"):
+                key = clean_rel[len(prefix) + 1 :]
+                if key in mounted and vfs_exists_cached(mctx.ctx, mounted[key]):
+                    res = True
+                    matched_prefix = True
+                    break
+        if not matched_prefix and sspec.source is not None:
+            try:
+                res = vfs_exists_cached(mctx.ctx, sspec.source.join(clean_rel))
+            except (ValueError, YscbError):
+                res = False
+    mctx.skill_subpath_cache[cache_key] = res
+    return res
 
 
 def eval_macro_path(
@@ -652,7 +671,7 @@ def eval_macro_path(
             if t_phys is None:
                 diags.append(MacroDiagnostic(call_id=it.call_id, line=it.line, message=f"Unresolvable URI '{raw_uri}'."))
                 continue
-            if parsed_u.scheme in ("module", "config") and parsed_u.rel_path and not mctx.ctx.vfs.exists(parsed_u):
+            if parsed_u.scheme in ("module", "config") and parsed_u.rel_path and not vfs_exists_cached(mctx.ctx, parsed_u):
                 diags.append(MacroDiagnostic(call_id=it.call_id, line=it.line, message=f"Dead asset URI '{raw_uri}'."))
                 continue
 
@@ -780,11 +799,11 @@ def _load_module_tasks_index(
         return mctx.donor_tasks_index[1]
     idx_u = SemanticUri("module", f"{mod_id}/tasks.index.json")
     try:
-        if not mctx.ctx.vfs.exists(idx_u):
+        if not vfs_exists_cached(mctx.ctx, idx_u):
             mctx.tasks_index_cache[mod_id] = None
             return None
-        raw = json.loads(mctx.ctx.vfs.read_text(idx_u))
-    except (ValueError, YscbError):
+        raw = json.loads(vfs_read_text_cached(mctx.ctx, idx_u))
+    except (FileNotFoundError, ValueError, YscbError):
         mctx.tasks_index_cache[mod_id] = None
         return None
     parsed: Optional[Mapping[str, JsonValue]] = raw if isinstance(raw, Mapping) else None
@@ -892,13 +911,18 @@ def eval_macro_task(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroEv
             )
             continue
 
-        raw_tasks = raw_idx.get("tasks")
-        task_meta: Optional[Mapping[str, JsonValue]] = None
-        if isinstance(raw_tasks, (list, tuple)):
-            for entry in raw_tasks:
-                if isinstance(entry, Mapping) and entry.get("task_id") == raw_tid:
-                    task_meta = entry
-                    break
+        task_by_id = mctx.tasks_by_id_cache.get(mod_id)
+        if task_by_id is None:
+            task_by_id = {}
+            raw_tasks = raw_idx.get("tasks")
+            if isinstance(raw_tasks, (list, tuple)):
+                for entry in raw_tasks:
+                    if isinstance(entry, Mapping):
+                        etid = entry.get("task_id")
+                        if type(etid) is str and etid not in task_by_id:
+                            task_by_id[etid] = entry
+            mctx.tasks_by_id_cache[mod_id] = task_by_id
+        task_meta = task_by_id.get(raw_tid)
         if task_meta is None:
             diags.append(
                 MacroDiagnostic(

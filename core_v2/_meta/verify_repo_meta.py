@@ -1191,6 +1191,16 @@ def _assert_class_full_parity(
             check(_norm_ann_ast(s_ov.returns, alias_map) == _norm_ann_ast(i_ov.returns, alias_map), lambda: f"Overload #{ov_i} return drift on {label}.{m_name}")
 
 
+def _get_facade_members(mod: object) -> dict[str, object]:
+    ns_map = dict(inspect.getmembers_static(mod))
+    all_tuple = ns_map.get("__all__")
+    if "__getattr__" in ns_map and isinstance(all_tuple, tuple):
+        for sym in all_tuple:
+            if isinstance(sym, str) and sym not in ns_map:
+                ns_map[sym] = getattr(mod, sym)
+    return ns_map
+
+
 def _build_spec_eval_ns(kernel_mods: Sequence[object]) -> dict[str, object]:
     merged: dict[str, object] = {
         "os": os,
@@ -1220,7 +1230,7 @@ def _build_spec_eval_ns(kernel_mods: Sequence[object]) -> dict[str, object]:
         bootstrap_pkg,
         *kernel_mods,
     ):
-        merged.update(dict(inspect.getmembers_static(mod)))
+        merged.update(_get_facade_members(mod))
     return merged
 
 
@@ -1252,7 +1262,7 @@ def _verify_spec_core_import_sources(
             src_mod is not None,
             lambda m=src_mod_name: f"Living spec {fname} imports from unknown module '{m}'",
         )
-        src_members = dict(inspect.getmembers_static(src_mod))
+        src_members = _get_facade_members(src_mod)
         check(
             raw_sym in src_members,
             lambda s=raw_sym, m=src_mod_name: f"Living spec {fname} imports missing symbol '{s}' from '{m}'",
@@ -1340,7 +1350,7 @@ def _verify_execution_living_specs_parity() -> None:
         spec_idx = spec_by_file[fname]
         _verify_spec_core_import_sources(fname, spec_idx.imported_core_from_pairs, facade_all_by_mod)
         alias_map = {**kernel_idx.aliases, **all_specs_idx.aliases, **spec_idx.aliases}
-        ns_map = dict(inspect.getmembers_static(mod))
+        ns_map = _get_facade_members(mod)
         all_tuple = ns_map.get("__all__")
         check(isinstance(all_tuple, tuple))
         if spec_idx.explicit_all is not None:

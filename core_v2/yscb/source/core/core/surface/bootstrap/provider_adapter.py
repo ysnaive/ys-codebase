@@ -284,22 +284,29 @@ def extract_contributed_spaces(
     )
 
 
-def is_valid_disk_tasks_index(idx_hp: Optional[HostPath], expected_module: ModuleId) -> bool:
-    """入p/mid->防穿透驗索引->回bool"""
+def load_valid_disk_tasks_index(
+    idx_hp: Optional[HostPath], expected_module: ModuleId
+) -> Optional[ModuleTasksIndex]:
+    """入p/mid->防穿透讀並驗索引->回ModuleTasksIndex或None"""
     if idx_hp is None or not os.path.isfile(str(idx_hp)) or is_symlink_or_reparse(str(idx_hp)):
-        return False
+        return None
     try:
         raw_bytes = read_nofollow_regular_bytes(str(idx_hp), max_bytes=MAX_JSON_FILE_BYTES)
     except OSError:
-        return False
+        return None
     if raw_bytes is None:
-        return False
+        return None
     try:
         doc = strict_parse_json_object(raw_bytes.decode("utf-8"))
         parsed = ModuleTasksIndex.from_json_dict(doc)
     except (UnicodeDecodeError, ValueError, YscbError):
-        return False
-    return parsed.module_id == expected_module
+        return None
+    return parsed if parsed.module_id == expected_module else None
+
+
+def is_valid_disk_tasks_index(idx_hp: Optional[HostPath], expected_module: ModuleId) -> bool:
+    """入p/mid->防穿透驗索引->回bool"""
+    return load_valid_disk_tasks_index(idx_hp, expected_module) is not None
 
 
 def resolve_launcher_script_path(host_dir: HostPath, explicit: Optional[HostPath]) -> Optional[HostPath]:
@@ -409,6 +416,7 @@ class ModuleProviderAdapter(ModuleProviderPort):
         self._lock = threading.RLock()
         self._cached: Optional[tuple[ModuleDescriptor, ...]] = None
         self._pending_evicted: frozenset[ModuleId] = frozenset()
+        self._initial_tasks_indices: Optional[dict[ModuleId, ModuleTasksIndex]] = None
 
     @property
     def pending_evicted(self) -> frozenset[ModuleId]:
@@ -476,6 +484,8 @@ class ModuleProviderAdapter(ModuleProviderPort):
         active_manifests = {mid: mf for mid, mf in manifests.items() if mid not in self._pending_evicted}
         active_mfs = tuple(active_manifests.values())
         group_specs = ImmutableVenvPool.resolve_group_specs(active_mfs)
+        init_idx_map = self._initial_tasks_indices
+        self._initial_tasks_indices = None
         for mod_id in sorted(manifests.keys(), key=lambda m: m.value):
             if mod_id == CORE_MODULE_ID or mod_id in self._pending_evicted:
                 continue
@@ -484,19 +494,23 @@ class ModuleProviderAdapter(ModuleProviderPort):
             if mod_dir is None:
                 continue
             declared: tuple[TaskRouteSpec, ...] = ()
-            idx_hp = try_resolve_contained_subpath(mod_dir, "tasks.index.json")
-            if idx_hp is not None and not is_symlink_or_reparse(str(idx_hp)):
-                try:
-                    raw_idx = read_nofollow_regular_bytes(str(idx_hp), max_bytes=MAX_JSON_FILE_BYTES)
-                except OSError:
-                    raw_idx = None
-                if raw_idx is not None:
+            pre_idx = init_idx_map.get(mod_id) if init_idx_map is not None else None
+            if pre_idx is not None and pre_idx.module_id == mod_id:
+                declared = pre_idx.to_route_specs()
+            else:
+                idx_hp = try_resolve_contained_subpath(mod_dir, "tasks.index.json")
+                if idx_hp is not None and not is_symlink_or_reparse(str(idx_hp)):
                     try:
-                        doc = strict_parse_json_object(raw_idx.decode("utf-8"))
-                        idx_obj = ModuleTasksIndex.from_json_dict(doc)
-                        declared = idx_obj.to_route_specs() if idx_obj.module_id == mod_id else ()
-                    except (UnicodeDecodeError, ValueError, YscbError):
-                        declared = ()
+                        raw_idx = read_nofollow_regular_bytes(str(idx_hp), max_bytes=MAX_JSON_FILE_BYTES)
+                    except OSError:
+                        raw_idx = None
+                    if raw_idx is not None:
+                        try:
+                            doc = strict_parse_json_object(raw_idx.decode("utf-8"))
+                            idx_obj = ModuleTasksIndex.from_json_dict(doc)
+                            declared = idx_obj.to_route_specs() if idx_obj.module_id == mod_id else ()
+                        except (UnicodeDecodeError, ValueError, YscbError):
+                            declared = ()
 
             venv_py: Optional[HostPath] = None
             env_spec = group_specs.get(mod_id)
@@ -544,13 +558,59 @@ class ModuleProviderAdapter(ModuleProviderPort):
         """入->_lock清快取->回None"""
         with self._lock:
             self._cached = None
+            self._initial_tasks_indices = None
 
     def reload(self) -> None:
         """入->清快取呼回呼->回None"""
         with self._lock:
             self._cached = None
+            self._initial_tasks_indices = None
         if self._on_reload is not None:
             self._on_reload()
+
+
+class _BootModuleProviderAdapter(ModuleProviderAdapter):
+    """啟動期單次複用已驗 tasks.index.json 之內部配接器子類。"""
+
+    def __init__(
+        self,
+        *,
+        yscb_root: HostPath,
+        env_pool: ImmutableVenvPool,
+        core_route_specs: Sequence[TaskRouteSpec],
+        on_reload: Optional[Callable[[], None]] = None,
+        host_dir: Optional[HostPath] = None,
+        initial_tasks_indices: Optional[Mapping[ModuleId, ModuleTasksIndex]] = None,
+    ) -> None:
+        super().__init__(
+            yscb_root=yscb_root,
+            env_pool=env_pool,
+            core_route_specs=core_route_specs,
+            on_reload=on_reload,
+            host_dir=host_dir,
+        )
+        if initial_tasks_indices:
+            self._initial_tasks_indices = dict(initial_tasks_indices)
+
+
+def create_boot_module_provider(
+    *,
+    yscb_root: HostPath,
+    env_pool: ImmutableVenvPool,
+    core_route_specs: Sequence[TaskRouteSpec],
+    on_reload: Optional[Callable[[], None]] = None,
+    host_dir: Optional[HostPath] = None,
+    initial_tasks_indices: Optional[Mapping[ModuleId, ModuleTasksIndex]] = None,
+) -> ModuleProviderAdapter:
+    """建立啟動期可單次複用已驗 tasks.index.json 之 ModuleProviderAdapter。"""
+    return _BootModuleProviderAdapter(
+        yscb_root=yscb_root,
+        env_pool=env_pool,
+        core_route_specs=core_route_specs,
+        on_reload=on_reload,
+        host_dir=host_dir,
+        initial_tasks_indices=initial_tasks_indices,
+    )
 
 
 def compute_dir_py_fingerprint(mod_dir: HostPath) -> str:

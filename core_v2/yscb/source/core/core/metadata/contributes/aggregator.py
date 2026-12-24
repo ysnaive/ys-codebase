@@ -24,6 +24,7 @@ from core.foundation.codec import DataclassCodec
 from core.foundation.dag import DagNodeSpec, compile_dag
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
 from core.foundation.primitives import (
+    IS_WINDOWS,
     HostPath,
     JsonObject,
     JsonValue,
@@ -2311,32 +2312,43 @@ class ContributesAggregator:
                 if os.path.lexists(mod_base):
                     if is_symlink_or_reparse(mod_base) or not os.path.isdir(mod_base):
                         return None
+                    mod_base_prefix_len = len(mod_base) + 1
+                    dm_id_str = dm.id.value
+                    mod_json_items: list[tuple[str, int, int]] = []
                     dir_stack: list[str] = [mod_base]
                     while dir_stack:
                         cur_d = dir_stack.pop()
                         try:
                             with os.scandir(cur_d) as sc_it:
-                                sc_ents = sorted(sc_it, key=lambda e: e.name)
+                                sc_ents = list(sc_it)
                         except OSError:
                             return None
                         for ent in sc_ents:
-                            if ent.name.startswith("__pycache__"):
+                            ent_name = ent.name
+                            if ent_name.startswith("__pycache__"):
                                 continue
-                            if ent.is_symlink() or is_symlink_or_reparse(ent.path):
+                            if ent.is_symlink() or (IS_WINDOWS and is_symlink_or_reparse(ent.path)):
                                 return None
                             if ent.is_dir(follow_symlinks=False):
                                 dir_stack.append(ent.path)
-                            elif ent.name.lower().endswith(".json"):
+                            elif len(ent_name) >= 5 and ent_name[-5:].lower() == ".json":
                                 try:
                                     ent_st = ent.stat(follow_symlinks=False)
                                 except OSError:
                                     return None
                                 if stat.S_ISLNK(ent_st.st_mode) or not stat.S_ISREG(ent_st.st_mode):
                                     return None
-                                rel_j = os.path.relpath(ent.path, mod_base).replace("\\", "/")
-                                pre_stat_items.append(
-                                    (f"mj:{dm.id.value}:{rel_j}", ent_st.st_mtime_ns ^ (ent_st.st_ino << 8), ent_st.st_size)
+                                rel_j = (
+                                    os.path.relpath(ent.path, mod_base).replace("\\", "/")
+                                    if IS_WINDOWS
+                                    else ent.path[mod_base_prefix_len:]
                                 )
+                                mod_json_items.append(
+                                    (f"mj:{dm_id_str}:{rel_j}", ent_st.st_mtime_ns ^ (ent_st.st_ino << 8), ent_st.st_size)
+                                )
+                    if len(mod_json_items) > 1:
+                        mod_json_items.sort(key=lambda item: item[0])
+                    pre_stat_items.extend(mod_json_items)
         sig_items: list[tuple[str, int, int]] = []
         for label, raw_p in probes:
             if has_symlink_raw_path(raw_p):

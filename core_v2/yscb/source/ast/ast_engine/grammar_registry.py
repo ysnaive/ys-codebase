@@ -114,6 +114,7 @@ class GrammarRegistry:
         self._ts_lang_cache: dict[str, object] = {}
         self._ts_query_cache: dict[tuple[str, str], object] = {}
         self._thread_parsers = _ThreadParserStore()
+        self._probe_cache: Optional[tuple[tuple[str, ...], tuple[str, ...]]] = None
 
         for lang_id in sorted(spec.languages.keys()):
             lang_spec = spec.languages[lang_id]
@@ -285,6 +286,8 @@ class GrammarRegistry:
 
     def probe_grammars(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Probe all registered languages via find_spec without eager native .so/.dll loading."""
+        if self._probe_cache is not None:
+            return self._probe_cache
         available: list[str] = []
         missing: list[str] = []
         try:
@@ -338,7 +341,9 @@ class GrammarRegistry:
                 available.append(lang_id)
             else:
                 missing.append(lang_id)
-        return (tuple(available), tuple(missing))
+        result = (tuple(available), tuple(missing))
+        self._probe_cache = result
+        return result
 
 
 def parse_tree_bytes(ts_language: object, source_bytes: bytes, *, parser: Optional[object] = None) -> object:

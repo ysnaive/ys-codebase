@@ -135,6 +135,16 @@ def _visibility_sql(vis: Optional[VisibilityFilter]) -> tuple[str, tuple[object,
     return ("", ())
 
 
+def _split_csv_tokens(values: tuple[str, ...]) -> tuple[str, ...]:
+    out: list[str] = []
+    for raw in values:
+        for part in raw.split(","):
+            cleaned = part.strip()
+            if cleaned:
+                out.append(cleaned)
+    return tuple(out)
+
+
 def _query_nodes_from_snapshot(
     reader: SnapshotReader,
     req: QueryNodesInput,
@@ -142,7 +152,9 @@ def _query_nodes_from_snapshot(
 ) -> tuple[int, tuple[SymbolNode, ...]]:
     where_parts: list[str] = ["1 = 1"]
     params: list[object] = []
-    if not req.kinds or "file" not in req.kinds:
+    norm_kinds = _split_csv_tokens(req.kinds)
+    norm_langs = _split_csv_tokens(req.languages)
+    if not norm_kinds or "file" not in norm_kinds:
         where_parts.append("s.kind != 'file'")
     if not req.include_markup:
         where_parts.append("s.is_code_domain = 1")
@@ -151,23 +163,41 @@ def _query_nodes_from_snapshot(
         if sp_sql:
             where_parts.append(sp_sql)
             params.extend(sp_params)
+    norm_files: tuple[str, ...] = ()
     if req.files:
         norm_files = tuple(strip_dot_slash(f) for f in req.files if f.strip())
-        if norm_files:
-            ph = ",".join("?" for _ in norm_files)
-            where_parts.append(f"s.file_path IN ({ph})")
-            params.extend(norm_files)
+    join_files = False
     if req.since_gen is not None:
-        where_parts.append("f.file_gen > ?")
-        params.append(req.since_gen)
-    if req.languages:
-        ph = ",".join("?" for _ in req.languages)
+        recent_rows = reader.query_all("SELECT file_path FROM files WHERE file_gen > ?", (req.since_gen,))
+        if not recent_rows:
+            return (0, ())
+        if len(recent_rows) <= 500:
+            recent_files = tuple(str(r[0]) for r in recent_rows)
+            if norm_files:
+                nf_set = frozenset(norm_files)
+                recent_files = tuple(fp for fp in recent_files if fp in nf_set)
+                if not recent_files:
+                    return (0, ())
+            ph = ",".join("?" for _ in recent_files)
+            where_parts.append(f"s.file_path IN ({ph})")
+            params.extend(recent_files)
+            norm_files = ()
+        else:
+            join_files = True
+            where_parts.append("f.file_gen > ?")
+            params.append(req.since_gen)
+    if norm_files:
+        ph = ",".join("?" for _ in norm_files)
+        where_parts.append(f"s.file_path IN ({ph})")
+        params.extend(norm_files)
+    if norm_langs:
+        ph = ",".join("?" for _ in norm_langs)
         where_parts.append(f"s.language IN ({ph})")
-        params.extend(req.languages)
-    if req.kinds:
-        ph = ",".join("?" for _ in req.kinds)
+        params.extend(norm_langs)
+    if norm_kinds:
+        ph = ",".join("?" for _ in norm_kinds)
         where_parts.append(f"s.kind IN ({ph})")
-        params.extend(req.kinds)
+        params.extend(norm_kinds)
     vis_clause, vis_params = _visibility_sql(req.visibility)
     if vis_clause:
         where_parts.append(vis_clause.removeprefix(" AND "))
@@ -178,7 +208,10 @@ def _query_nodes_from_snapshot(
     q_txt = req.query.strip().lower()
     if q_txt:
         pat = f"%{q_txt}%"
-        where_parts.append("(LOWER(s.name) LIKE ? OR LOWER(s.fqn) LIKE ?)")
+        if q_txt.isascii():
+            where_parts.append("(s.name LIKE ? OR s.fqn LIKE ?)")
+        else:
+            where_parts.append("(LOWER(s.name) LIKE ? OR LOWER(s.fqn) LIKE ?)")
         params.extend((pat, pat))
     if req.orphans_only:
         where_parts.append("s.is_code_domain = 1")
@@ -189,24 +222,42 @@ def _query_nodes_from_snapshot(
             "AND e.source_id != s.symbol_id AND e.is_code_edge = 1)"
         )
     where_sql = " AND ".join(where_parts)
-    cnt_row = reader.query_one(
-        f"SELECT COUNT(*) FROM symbols s JOIN files f ON f.file_path = s.file_path WHERE {where_sql}",
-        tuple(params),
+    from_sql = (
+        "symbols s JOIN files f ON f.file_path = s.file_path"
+        if join_files
+        else "symbols s"
     )
-    total = int(str(cnt_row[0])) if cnt_row is not None else 0
     order_sql = " ORDER BY s.file_path, s.start_line, s.start_byte, s.symbol_id"
     fetch_params = list(params)
+    has_window_slice = req.limit > 0 or req.offset > 0
     if req.limit > 0:
         order_sql += " LIMIT ? OFFSET ?"
         fetch_params.extend((req.limit, max(0, req.offset)))
     elif req.offset > 0:
         order_sql += " LIMIT -1 OFFSET ?"
         fetch_params.append(req.offset)
+    if not has_window_slice:
+        rows = reader.query_all(
+            f"SELECT {SYMBOL_SELECT_COLS} FROM {from_sql} WHERE {where_sql}{order_sql}",
+            tuple(fetch_params),
+        )
+        return (len(rows), tuple(row_to_symbol_node(r) for r in rows))
     rows = reader.query_all(
-        f"SELECT {SYMBOL_SELECT_COLS} FROM symbols s JOIN files f ON f.file_path = s.file_path WHERE {where_sql}{order_sql}",
+        f"SELECT {SYMBOL_SELECT_COLS}, COUNT(*) OVER() FROM {from_sql} WHERE {where_sql}{order_sql}",
         tuple(fetch_params),
     )
-    return (total, tuple(row_to_symbol_node(r) for r in rows))
+    if rows:
+        raw_total = rows[0][-1]
+        total = raw_total if type(raw_total) is int else int(str(raw_total))
+        return (total, tuple(row_to_symbol_node(r) for r in rows))
+    if req.offset > 0:
+        cnt_row = reader.query_one(
+            f"SELECT COUNT(*) FROM {from_sql} WHERE {where_sql}",
+            tuple(params),
+        )
+        total = int(str(cnt_row[0])) if cnt_row is not None else 0
+        return (total, ())
+    return (0, ())
 
 
 def _edge_rows_to_relations(rows: Sequence[Sequence[object]]) -> tuple[RelationEdge, ...]:
@@ -599,7 +650,7 @@ def _traverse_edges_from_snapshot(
         for chunk in iter_chunks(ids, sym_chunk_sz):
             r_ph = ",".join("?" for _ in chunk)
             sym_rows = reader.query_all(
-                f"SELECT {SYMBOL_SELECT_COLS} FROM symbols s JOIN files f ON f.file_path = s.file_path "
+                f"SELECT {SYMBOL_SELECT_COLS} FROM symbols s "
                 f"WHERE s.symbol_id IN ({r_ph}){sp_clause}",
                 (*chunk, *sp_extra),
             )
@@ -776,9 +827,16 @@ def _find_outline_by_fqn(nodes: tuple[OutlineNode, ...], target_fqn: str) -> Opt
 
 _OUTLINE_METHOD_KINDS: frozenset[str] = frozenset({"function", "method", "constructor"})
 _OUTLINE_FIELD_KINDS: frozenset[str] = frozenset({"field", "property", "constant", "variable", "event", "macro"})
+_OUTLINE_PROPERTY_KINDS: frozenset[str] = frozenset({"property"})
 _OUTLINE_TYPE_KINDS: frozenset[str] = frozenset(
     {"class", "struct", "interface", "enum", "type_alias", "union", "namespace", "subcircuit"}
 )
+_OUTLINE_CATEGORY_SETS: dict[str, frozenset[str]] = {
+    "methods": _OUTLINE_METHOD_KINDS,
+    "fields": _OUTLINE_FIELD_KINDS,
+    "properties": _OUTLINE_PROPERTY_KINDS,
+    "types": _OUTLINE_TYPE_KINDS,
+}
 
 
 def _matches_outline_node_filters(node: OutlineNode, req: OutlineInput) -> bool:
@@ -795,11 +853,8 @@ def _matches_outline_node_filters(node: OutlineNode, req: OutlineInput) -> bool:
         if req.binding == "non-static" and is_static:
             return False
     if req.kind is not None:
-        if req.kind == "methods" and node.kind not in _OUTLINE_METHOD_KINDS:
-            return False
-        if req.kind == "fields" and node.kind not in _OUTLINE_FIELD_KINDS:
-            return False
-        if req.kind == "types" and node.kind not in _OUTLINE_TYPE_KINDS:
+        cats = tuple(p.strip() for p in req.kind.split(",") if p.strip())
+        if not any(node.kind in _OUTLINE_CATEGORY_SETS.get(c, frozenset()) for c in cats):
             return False
     return True
 
@@ -1069,9 +1124,8 @@ class AstService:
                 deleted_files = self._store.clean_space(tx, target_spaces)
                 for sp_id in target_spaces:
                     tx.set_watermark(f"space_gen:{sp_id}", "0")
-                tx.mark_generation_bumped()
-            with db.read_snapshot() as reader:
-                ast_gen = int(reader.committed_gen().value)
+                ast_gen = int(tx.mark_generation_bumped().value)
+                self._store.save_status_stats_cache(tx, ast_gen)
         for sp_id in target_spaces:
             try:
                 ctx.spaces.reset_cursor(sp_id, consumer=_CONSUMER_ID)

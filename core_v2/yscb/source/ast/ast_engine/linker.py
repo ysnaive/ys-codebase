@@ -1036,7 +1036,14 @@ def run_body_only_link(
 
     if cancel_token is not None:
         cancel_token.raise_if_cancelled()
-    hierarchy = _pass3_type_dag_and_fields(idx, existing_bindings, partial_peers, cancel_token=cancel_token)
+    has_code_or_import_dirty = any(
+        (rec := files.get(fp)) is not None and (rec.is_code_domain or bool(rec.imports))
+        for fp in dirty_paths
+    )
+    if has_code_or_import_dirty:
+        hierarchy = _pass3_type_dag_and_fields(idx, existing_bindings, partial_peers, cancel_token=cancel_token)
+    else:
+        hierarchy = _TypeHierarchyContext(direct_bases={}, field_types={})
     ref_resolve_cache: dict[tuple[str, str, int], Optional[str]] = {}
     out: dict[str, tuple[ResolvedEdgeRow, ...]] = {}
     for f_idx, fp in enumerate(sorted(dirty_paths)):

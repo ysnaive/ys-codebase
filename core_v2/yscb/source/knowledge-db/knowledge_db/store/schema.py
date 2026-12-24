@@ -28,6 +28,7 @@ WM_STAGE2_HEARTBEAT_MS: Final[str] = "stage2_heartbeat_ms"
 WM_STAGE2_PHASE: Final[str] = "stage2_phase"
 WM_LAST_DOCS_CHECK_GEN: Final[str] = "last_docs_check_gen"
 WM_LAST_DOCS_CHECK_SIG: Final[str] = "last_docs_check_sig"
+WM_VECTOR_DELTA_LOG: Final[str] = "vector_delta_log"
 
 STAGE2_HEARTBEAT_TTL_MS: Final[int] = 15_000
 

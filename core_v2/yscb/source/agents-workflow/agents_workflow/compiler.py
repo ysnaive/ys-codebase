@@ -28,7 +28,12 @@ from yscb.agents_workflow.sdk import (
 )
 from yscb.ast.sdk import SyntaxRegion
 
-from ._byte_patch import ByteEdit, apply_byte_edits
+from ._vfs_cache import (
+    vfs_exists_cached,
+    vfs_iter_entries_cached,
+    vfs_read_bytes_cached,
+    vfs_read_text_cached,
+)
 from .affix import resolve_effective_skill_names
 from .ast_adapter import (
     MarkdownRegionItem,
@@ -53,6 +58,15 @@ from .macro_parser import ParsedMacroInvocation, parse_macro_invocations
 
 _MAX_STAGE_PASSES: Final[int] = 8
 _MAX_LIVENESS_PASSES: Final[int] = 4
+_COMPILER_REGION_KINDS: Final[tuple[str, ...]] = (
+    "frontmatter",
+    "fenced_code_block",
+    "table_row",
+    "code_span",
+    "link_destination",
+    "html_block",
+    "html_tag",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,24 +109,56 @@ class CompiledWorkspaceBundle:
         return any(d.severity == "ERROR" for d in self.diagnostics)
 
 
+_REGION_PRIORITY: Final[dict[str, int]] = {
+    "frontmatter": 5,
+    "link_destination": 4,
+    "fenced_code_block": 3,
+    "table_row": 2,
+    "code_span": 1,
+}
+_RANK_TO_REGION: Final[tuple[EnclosingRegion, ...]] = (
+    "prose",
+    "code_span",
+    "table_row",
+    "fenced_code_block",
+    "link_destination",
+    "frontmatter",
+)
+
+
 def _classify_enclosing_region(byte_offset: int, regions: Sequence[SyntaxRegion]) -> EnclosingRegion:
     """Classify enclosing syntax region with GFM table-row precedence over inline code_span."""
-    matched: set[str] = set()
+    best_rank = 0
     for reg in regions:
-        if reg.span.start_byte <= byte_offset < reg.span.end_byte:
-            matched.add(reg.kind)
-    if "frontmatter" in matched:
-        return "frontmatter"
-    if "link_destination" in matched:
-        return "link_destination"
-    if "fenced_code_block" in matched:
-        return "fenced_code_block"
-    # Why: GFM 表格儲存格分隔符 `|` 優先於行內反引號 `code_span`，故表格內反引號中的多目標串接亦須轉義 `\|`。
-    if "table_row" in matched:
-        return "table_row"
-    if "code_span" in matched:
-        return "code_span"
-    return "prose"
+        sp = reg.span
+        if sp.start_byte <= byte_offset < sp.end_byte:
+            rk = _REGION_PRIORITY.get(reg.kind, 0)
+            if rk > best_rank:
+                best_rank = rk
+                if best_rank == 5:
+                    return "frontmatter"
+    return _RANK_TO_REGION[best_rank]
+
+
+def _apply_char_edits(text: str, edits: list[tuple[int, int, str]]) -> str:
+    """Apply non-overlapping (start_char, end_char, replacement) edits directly on str without UTF-8 round-trips."""
+    if not edits:
+        return text
+    if len(edits) > 1:
+        edits.sort(key=lambda item: (item[0], item[1]))
+    chunks: list[str] = []
+    cursor = 0
+    for s_c, e_c, rep in edits:
+        if s_c < cursor or e_c < s_c:
+            raise ValueError(f"Overlapping or inverted char edit [{s_c}, {e_c}) after cursor {cursor}")
+        if s_c > cursor:
+            chunks.append(text[cursor:s_c])
+        if rep:
+            chunks.append(rep)
+        cursor = e_c
+    if cursor < len(text):
+        chunks.append(text[cursor:])
+    return "".join(chunks)
 
 
 def _merge_target_values(
@@ -146,9 +192,13 @@ def _load_locale_key_sets(
     def_keys: set[str] = set()
     dialect_keys: dict[str, frozenset[str]] = {}
     def_uri = SemanticUri("module", "agents-workflow/locales/definition.json")
-    if ctx.vfs.exists(def_uri):
+    try:
+        raw_def_txt = vfs_read_text_cached(ctx, def_uri)
+    except FileNotFoundError:
+        raw_def_txt = None
+    if raw_def_txt is not None:
         try:
-            raw_def = json.loads(ctx.vfs.read_text(def_uri))
+            raw_def = json.loads(raw_def_txt)
             if isinstance(raw_def, Mapping):
                 def_keys = {str(k) for k in raw_def.keys()}
         except (ValueError, YscbError) as exc:
@@ -160,7 +210,9 @@ def _load_locale_key_sets(
         if tspec.dialect in dialect_keys:
             continue
         d_uri = SemanticUri("module", f"agents-workflow/locales/{tspec.dialect}.json")
-        if not ctx.vfs.exists(d_uri):
+        try:
+            raw_d_txt = vfs_read_text_cached(ctx, d_uri)
+        except FileNotFoundError:
             if def_keys:
                 diags.append(
                     MacroDiagnostic(
@@ -170,7 +222,7 @@ def _load_locale_key_sets(
                 )
             continue
         try:
-            raw_d = json.loads(ctx.vfs.read_text(d_uri))
+            raw_d = json.loads(raw_d_txt)
             d_set = frozenset(str(k) for k in raw_d.keys()) if isinstance(raw_d, Mapping) else frozenset()
             dialect_keys[tspec.dialect] = d_set
             missing = sorted(def_keys - d_set)
@@ -229,8 +281,8 @@ def _dispatch_macro_batch(
         return eval_macro_workflows_catalog(mctx.ctx, req)
     if mctx.donor_tasks_index is not None:
         donor_mod_id, donor_idx = mctx.donor_tasks_index
-        if tid_str.startswith(f"{donor_mod_id}.") and not mctx.ctx.vfs.exists(
-            SemanticUri("module", f"{donor_mod_id}/manifest.json")
+        if tid_str.startswith(f"{donor_mod_id}.") and not vfs_exists_cached(
+            mctx.ctx, SemanticUri("module", f"{donor_mod_id}/manifest.json")
         ):
             raw_tasks = donor_idx.get("tasks")
             has_task = isinstance(raw_tasks, (list, tuple)) and any(
@@ -285,7 +337,7 @@ def _run_stage_batch(
             region_items = tuple(
                 MarkdownRegionItem(path=did, content=txt) for txt, did in uncached_by_text.items()
             )
-            fetched = query_markdown_regions_chunked(mctx.ctx, region_items)
+            fetched = query_markdown_regions_chunked(mctx.ctx, region_items, kinds=_COMPILER_REGION_KINDS)
             for txt, did in uncached_by_text.items():
                 cache[txt] = fetched[did].regions if did in fetched else ()
 
@@ -294,9 +346,12 @@ def _run_stage_batch(
 
         for did in candidates:
             text = cur_texts[did]
-            raw_bytes = text.encode("utf-8")
             regs = cache.get(text, ())
-            html_spans = extract_html_comment_byte_spans(raw_bytes, regs)
+            html_spans = (
+                extract_html_comment_byte_spans(text.encode("utf-8"), regs)
+                if (regs and "<!--" in text)
+                else ()
+            )
             invs, p_diags = parse_macro_invocations(text, macro_specs, stage=stage, html_comment_spans=html_spans)
             for pd in p_diags:
                 diags.append(
@@ -312,10 +367,26 @@ def _run_stage_batch(
                 continue
             parsed_by_doc[did] = invs
             meta = doc_meta[did]
+            need_byte_off = bool(regs)
+            is_ascii = text.isascii() if need_byte_off else True
+            last_c = 0
+            last_b = 0
             for inv_i, inv in enumerate(invs):
                 call_id = f"{did}#{pass_idx}:{inv_i}"
-                b_off = len(text[: inv.start_char].encode("utf-8"))
-                enclosing = _classify_enclosing_region(b_off, regs)
+                if need_byte_off:
+                    if is_ascii:
+                        b_off = inv.start_char
+                    else:
+                        s_c = inv.start_char
+                        if s_c >= last_c:
+                            last_b += len(text[last_c:s_c].encode("utf-8"))
+                        else:
+                            last_b = len(text[:s_c].encode("utf-8"))
+                        last_c = s_c
+                        b_off = last_b
+                    enclosing = _classify_enclosing_region(b_off, regs)
+                else:
+                    enclosing = "prose"
                 item = MacroCallItem(
                     call_id=call_id,
                     source_uri=meta.source_uri,
@@ -379,17 +450,14 @@ def _run_stage_batch(
         next_dirty: list[str] = []
         for did, pairs in resolved_by_doc.items():
             text = cur_texts[did]
-            raw_bytes = text.encode("utf-8")
-            edits: list[ByteEdit] = []
+            char_edits: list[tuple[int, int, str]] = []
             for inv, rep_str in pairs:
                 if inv.kind == "call" and rep_str == "" and inv.is_standalone:
                     s_c, e_c = inv.standalone_start, inv.standalone_end
                 else:
                     s_c, e_c = inv.start_char, inv.end_char
-                s_b = len(text[:s_c].encode("utf-8"))
-                e_b = len(text[:e_c].encode("utf-8"))
-                edits.append(ByteEdit(start_byte=s_b, end_byte=e_b, replacement=rep_str.encode("utf-8")))
-            new_text = apply_byte_edits(raw_bytes, edits).decode("utf-8")
+                char_edits.append((s_c, e_c, rep_str))
+            new_text = _apply_char_edits(text, char_edits)
             if new_text != text:
                 cur_texts[did] = new_text
                 next_dirty.append(did)
@@ -679,20 +747,71 @@ def _validate_macro_registry(macros: Mapping[str, MacroSpec]) -> list[MacroDiagn
     return diags
 
 
-def _collect_dir_children(ctx: TaskContext, dir_uri: SemanticUri, *, recursive: bool) -> dict[str, SemanticUri]:
-    out: dict[str, SemanticUri] = {}
-    if not ctx.vfs.exists(dir_uri):
-        return out
+def _read_dir_children_text(
+    ctx: TaskContext,
+    dir_uri: SemanticUri,
+    *,
+    recursive: bool,
+    overrides: Mapping[str, SemanticUri],
+) -> tuple[dict[str, SemanticUri], dict[str, Optional[str]]]:
+    uris: dict[str, SemanticUri] = {}
+    texts: dict[str, Optional[str]] = {}
     base_rel = dir_uri.rel_path.rstrip("/")
-    for ent in ctx.vfs.iter_entries(dir_uri, recursive=recursive):
-        st = ctx.vfs.stat(ent)
-        if not st.exists or st.is_dir:
-            continue
+    try:
+        entries = vfs_iter_entries_cached(ctx, dir_uri, recursive=recursive)
+    except (FileNotFoundError, NotADirectoryError):
+        entries = ()
+    for ent in entries:
         ent_rel = ent.rel_path
         rel = ent_rel[len(base_rel) + 1 :] if base_rel and ent_rel.startswith(f"{base_rel}/") else ent.name
-        if rel:
-            out[rel] = ent
-    return out
+        if not rel or rel in overrides:
+            continue
+        try:
+            texts[rel] = vfs_read_text_cached(ctx, ent)
+            uris[rel] = ent
+        except (IsADirectoryError, FileNotFoundError):
+            continue
+    for rk, ru in overrides.items():
+        if "/" not in rk and "\\" not in rk:
+            uris[rk] = ru
+            try:
+                texts[rk] = vfs_read_text_cached(ctx, ru)
+            except FileNotFoundError:
+                texts[rk] = None
+    return (uris, texts)
+
+
+def _read_dir_children_bytes(
+    ctx: TaskContext,
+    dir_uri: SemanticUri,
+    *,
+    recursive: bool,
+    overrides: Mapping[str, SemanticUri],
+) -> tuple[dict[str, SemanticUri], dict[str, Optional[bytes]]]:
+    uris: dict[str, SemanticUri] = {}
+    blobs: dict[str, Optional[bytes]] = {}
+    base_rel = dir_uri.rel_path.rstrip("/")
+    try:
+        entries = vfs_iter_entries_cached(ctx, dir_uri, recursive=recursive)
+    except (FileNotFoundError, NotADirectoryError):
+        entries = ()
+    for ent in entries:
+        ent_rel = ent.rel_path
+        rel = ent_rel[len(base_rel) + 1 :] if base_rel and ent_rel.startswith(f"{base_rel}/") else ent.name
+        if not rel or rel in overrides:
+            continue
+        try:
+            blobs[rel] = vfs_read_bytes_cached(ctx, ent)
+            uris[rel] = ent
+        except (IsADirectoryError, FileNotFoundError):
+            continue
+    for ok, ou in overrides.items():
+        uris[ok] = ou
+        try:
+            blobs[ok] = vfs_read_bytes_cached(ctx, ou)
+        except FileNotFoundError:
+            blobs[ok] = None
+    return (uris, blobs)
 
 
 def _group_skills_dirs(
@@ -796,12 +915,15 @@ def compile_workspace_bundle(
     skill_dir_groups = _group_skills_dirs(state.targets, active_targets)
 
     valid_skill_flags: dict[str, bool] = {}
+    skill_raw_texts: dict[str, str] = {}
     for sid, sspec in sorted(state.skills.items()):
         if sspec.source is None:
             diags.append(MacroDiagnostic(call_id=f"skill:{sid}", message=f"Skill '{sid}' is missing required 'source' URI."))
             continue
         skill_md_uri = sspec.source.join("SKILL.md")
-        if not ctx.vfs.exists(skill_md_uri):
+        try:
+            skill_raw_texts[sid] = vfs_read_text_cached(ctx, skill_md_uri)
+        except FileNotFoundError:
             diags.append(MacroDiagnostic(call_id=f"skill:{sid}", message=f"Skill '{sid}' missing SKILL.md at '{skill_md_uri}'."))
             continue
         for rk in sorted(sspec.references.keys()):
@@ -833,6 +955,7 @@ def compile_workspace_bundle(
         skill_dir_groups=skill_dir_groups,
         entry_groups=entry_groups,
         eff_names=eff_names,
+        skill_raw_texts=skill_raw_texts,
         std_names=std_names,
         tmpl_names=tmpl_names,
         known_stds=known_stds,
@@ -862,6 +985,7 @@ def _compile_all_tiers(
     skill_dir_groups: Sequence[tuple[SemanticUri, tuple[str, ...]]],
     entry_groups: Sequence[tuple[EntryProjectionSpec, tuple[str, ...]]],
     eff_names: Mapping[str, str],
+    skill_raw_texts: Mapping[str, str],
     std_names: Mapping[str, str],
     tmpl_names: Mapping[str, str],
     known_stds: frozenset[str],
@@ -899,7 +1023,7 @@ def _compile_all_tiers(
         if sspec.source is None:
             continue
         src_u = sspec.source.join("SKILL.md")
-        raw_txt = ctx.vfs.read_text(src_u)
+        raw_txt = skill_raw_texts[sid]
         if not raw_txt.lstrip().startswith("@{") and not has_frontmatter_delimiters(raw_txt):
             diags.append(
                 MacroDiagnostic(call_id=f"fm:{sid}", message=f"Skill '{sid}' SKILL.md is missing '---' frontmatter delimiters.")
@@ -942,6 +1066,8 @@ def _compile_all_tiers(
             config_cache=s1_mctx.config_cache,
             phys_cache=s1_mctx.phys_cache,
             tasks_index_cache=s1_mctx.tasks_index_cache,
+            tasks_by_id_cache=s1_mctx.tasks_by_id_cache,
+            skill_subpath_cache=s1_mctx.skill_subpath_cache,
             cli_prefix_cache=s1_mctx.cli_prefix_cache,
             donor_uri_remap=donor_uri_remap,
             donor_tasks_index=donor_tasks_index,
@@ -1124,84 +1250,120 @@ def _compile_skill_companions_and_other_tiers(
         sspec = state.skills[sid]
         if sspec.source is None:
             continue
-        merged_refs = _collect_dir_children(ctx, sspec.source.join("references"), recursive=False)
-        for rk, ru in sspec.references.items():
-            if "/" not in rk and "\\" not in rk:
-                merged_refs[rk] = ru
-        merged_scripts = _collect_dir_children(ctx, sspec.source.join("scripts"), recursive=True)
-        for sk, su in sspec.scripts.items():
-            merged_scripts[sk] = su
-        merged_assets = _collect_dir_children(ctx, sspec.source.join("assets"), recursive=True)
-        for ak, au in sspec.assets.items():
-            merged_assets[ak] = au
+        active_groups = [
+            (g_idx, sdir_u.join(eff_names[sid]), g_tids)
+            for g_idx, (sdir_u, g_tids) in enumerate(skill_dir_groups)
+            if (sid, str(sdir_u.join(eff_names[sid]))) in compiled_skill_md_by_key
+        ]
+        if not active_groups:
+            continue
+        try:
+            skill_root_names = {ent.name for ent in vfs_iter_entries_cached(ctx, sspec.source, recursive=False)}
+        except (FileNotFoundError, NotADirectoryError):
+            skill_root_names = set()
+        if "references" in skill_root_names or sspec.references:
+            merged_refs, ref_texts = _read_dir_children_text(
+                ctx,
+                sspec.source.join("references"),
+                recursive=False,
+                overrides=sspec.references,
+            )
+        else:
+            merged_refs, ref_texts = {}, {}
+        if "scripts" in skill_root_names or sspec.scripts:
+            merged_scripts, script_bytes = _read_dir_children_bytes(
+                ctx,
+                sspec.source.join("scripts"),
+                recursive=True,
+                overrides=sspec.scripts,
+            )
+        else:
+            merged_scripts, script_bytes = {}, {}
+        if "assets" in skill_root_names or sspec.assets:
+            merged_assets, asset_bytes = _read_dir_children_bytes(
+                ctx,
+                sspec.source.join("assets"),
+                recursive=True,
+                overrides=sspec.assets,
+            )
+        else:
+            merged_assets, asset_bytes = {}, {}
 
-        for g_idx, (sdir_u, g_tids) in enumerate(skill_dir_groups):
-            skill_root = sdir_u.join(eff_names[sid])
-            if (sid, str(skill_root)) not in compiled_skill_md_by_key:
-                continue
+        for g_idx, skill_root, g_tids in active_groups:
             for rk, ru in sorted(merged_refs.items()):
-                if not ctx.vfs.exists(ru):
+                r_txt = ref_texts[rk]
+                if r_txt is None:
                     diags.append(MacroDiagnostic(call_id=f"ref:{sid}:{rk}", message=f"Skill '{sid}' reference URI not found: '{ru}'."))
                     continue
                 did = f"ref:{sid}:{rk}@{g_idx}"
                 out_u = skill_root.join("references").join(rk)
                 text_docs.append(
-                    _DocCompileInput(did, ctx.vfs.read_text(ru), ru, out_u, g_tids, shared_target_output=(len(g_tids) > 1))
+                    _DocCompileInput(did, r_txt, ru, out_u, g_tids, shared_target_output=(len(g_tids) > 1))
                 )
                 text_meta[did] = (2, "skill_ref", out_u, "", (sid, str(skill_root), rk))
             for sk, su in sorted(merged_scripts.items()):
-                if not ctx.vfs.exists(su):
+                s_data = script_bytes[sk]
+                if s_data is None:
                     diags.append(MacroDiagnostic(call_id=f"script:{sid}:{sk}", message=f"Skill '{sid}' script URI not found: '{su}'."))
                     continue
-                artifacts.append(CompiledFileArtifact(skill_root.join("scripts").join(sk), 2, "skill_script", ctx.vfs.read_bytes(su), executable=True))
+                artifacts.append(CompiledFileArtifact(skill_root.join("scripts").join(sk), 2, "skill_script", s_data, executable=True))
             for ak, au in sorted(merged_assets.items()):
-                if not ctx.vfs.exists(au):
+                a_data = asset_bytes[ak]
+                if a_data is None:
                     diags.append(MacroDiagnostic(call_id=f"asset:{sid}:{ak}", message=f"Skill '{sid}' asset URI not found: '{au}'."))
                     continue
-                artifacts.append(CompiledFileArtifact(skill_root.join("assets").join(ak), 2, "skill_asset", ctx.vfs.read_bytes(au), executable=False))
+                artifacts.append(CompiledFileArtifact(skill_root.join("assets").join(ak), 2, "skill_asset", a_data, executable=False))
 
-    std_src_by_name: dict[str, SemanticUri] = {}
+    std_src_by_name: dict[str, tuple[SemanticUri, str]] = {}
     for aid, aspec in sorted(state.standards.items()):
-        if not ctx.vfs.exists(aspec.source):
+        try:
+            raw_std = vfs_read_text_cached(ctx, aspec.source)
+        except FileNotFoundError:
             diags.append(MacroDiagnostic(call_id=f"std:{aid}", message=f"Standard '{aid}' source not found: '{aspec.source}'."))
             continue
         fname = std_names[aid]
-        std_src_by_name[fname] = aspec.source
+        std_src_by_name[fname] = (aspec.source, raw_std)
         out_u = SemanticUri("storage.local", f"agents-workflow/published/standards/{fname}")
         did = f"std:{fname}"
-        text_docs.append(_DocCompileInput(did, ctx.vfs.read_text(aspec.source), aspec.source, out_u, active_targets))
+        text_docs.append(_DocCompileInput(did, raw_std, aspec.source, out_u, active_targets))
         text_meta[did] = (3, "standard", out_u, "", None)
 
     for aid, aspec in sorted(state.templates.items()):
-        if not ctx.vfs.exists(aspec.source):
+        try:
+            raw_tmpl = vfs_read_text_cached(ctx, aspec.source)
+        except FileNotFoundError:
             diags.append(MacroDiagnostic(call_id=f"tmpl:{aid}", message=f"Template '{aid}' source not found: '{aspec.source}'."))
             continue
         fname = tmpl_names[aid]
         out_u = SemanticUri("storage.local", f"agents-workflow/published/templates/{fname}")
         did = f"tmpl:{fname}"
-        text_docs.append(_DocCompileInput(did, ctx.vfs.read_text(aspec.source), aspec.source, out_u, active_targets))
+        text_docs.append(_DocCompileInput(did, raw_tmpl, aspec.source, out_u, active_targets))
         text_meta[did] = (3, "template", out_u, "", None)
 
     if aw_cfg.enable_entry_projection:
         for e_idx, (ep, e_tids) in enumerate(entry_groups):
             src_raw = ep.source
             src_u: Optional[SemanticUri] = None
+            src_txt: Optional[str] = None
             if src_raw.startswith("standard://"):
-                src_u = std_src_by_name.get(src_raw[len("standard://") :].strip("/"))
+                std_pair = std_src_by_name.get(src_raw[len("standard://") :].strip("/"))
+                if std_pair is not None:
+                    src_u, src_txt = std_pair
             else:
                 try:
                     cand_u = SemanticUri.parse(src_raw)
-                    if ctx.vfs.exists(cand_u):
-                        src_u = cand_u
-                except ValueError:
+                    src_txt = vfs_read_text_cached(ctx, cand_u)
+                    src_u = cand_u
+                except (ValueError, FileNotFoundError):
                     src_u = None
-            if src_u is None:
+                    src_txt = None
+            if src_u is None or src_txt is None:
                 diags.append(MacroDiagnostic(call_id=f"entry:{e_idx}", message=f"Entry projection source '{src_raw}' not found."))
                 continue
             did = f"entry:{e_idx}:{ep.target}"
             kind_val: Literal["entry_inject", "entry_copy"] = "entry_inject" if ep.mode == "inject" else "entry_copy"
             text_docs.append(
-                _DocCompileInput(did, ctx.vfs.read_text(src_u), src_u, ep.target, e_tids, shared_target_output=(len(e_tids) > 1))
+                _DocCompileInput(did, src_txt, src_u, ep.target, e_tids, shared_target_output=(len(e_tids) > 1))
             )
             text_meta[did] = (1, kind_val, ep.target, ep.marker, None)
 

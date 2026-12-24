@@ -1,28 +1,68 @@
 """職責：metadata.config 門面，1:1 匯出 config.md 19 項符號，隱藏 cfg_*。
 信任：純重匯出層，驗證由各子模組入口把關。
-並發與 I/O：靜態綁定，無鎖、零 I/O。
+並發與 I/O：受控 PEP 562 按需匯入，無鎖、零 I/O。
 """
 
-from core.metadata.config.infill import DeepInfiller
-from core.metadata.config.manifest import (
-    ModuleManifest,
-    OptionalDependencySpec,
-    ReleaseMeta,
-    ReleaseUrgency,
-    lookup_compiled_module_group_summaries,
-    lookup_compiled_module_root_default_tasks,
-    lookup_compiled_module_surface_meta,
-    parse_manifest_dict,
-    register_compiled_module_surface_meta,
+from importlib import import_module
+from operator import attrgetter
+from types import MappingProxyType
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from core.metadata.config.infill import DeepInfiller
+    from core.metadata.config.manifest import (
+        ModuleManifest,
+        OptionalDependencySpec,
+        ReleaseMeta,
+        ReleaseUrgency,
+        lookup_compiled_module_group_summaries,
+        lookup_compiled_module_root_default_tasks,
+        lookup_compiled_module_surface_meta,
+        parse_manifest_dict,
+        register_compiled_module_surface_meta,
+    )
+    from core.metadata.config.matrix import (
+        ConfigStore,
+        HostConfig,
+        InstalledModuleRecord,
+        extract_json_schema_defaults,
+        parse_locale_chain_tokens,
+    )
+    from core.metadata.config.snapshot import SnapshotMeta, SnapshotRetentionPolicy, SnapshotVault
+
+_LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
+    {
+        "ConfigStore": "core.metadata.config.matrix",
+        "DeepInfiller": "core.metadata.config.infill",
+        "HostConfig": "core.metadata.config.matrix",
+        "InstalledModuleRecord": "core.metadata.config.matrix",
+        "ModuleManifest": "core.metadata.config.manifest",
+        "OptionalDependencySpec": "core.metadata.config.manifest",
+        "ReleaseMeta": "core.metadata.config.manifest",
+        "ReleaseUrgency": "core.metadata.config.manifest",
+        "SnapshotMeta": "core.metadata.config.snapshot",
+        "SnapshotRetentionPolicy": "core.metadata.config.snapshot",
+        "SnapshotVault": "core.metadata.config.snapshot",
+        "extract_json_schema_defaults": "core.metadata.config.matrix",
+        "lookup_compiled_module_group_summaries": "core.metadata.config.manifest",
+        "lookup_compiled_module_root_default_tasks": "core.metadata.config.manifest",
+        "lookup_compiled_module_surface_meta": "core.metadata.config.manifest",
+        "parse_locale_chain_tokens": "core.metadata.config.matrix",
+        "parse_manifest_dict": "core.metadata.config.manifest",
+        "register_compiled_module_surface_meta": "core.metadata.config.manifest",
+    }
 )
-from core.metadata.config.matrix import (
-    ConfigStore,
-    HostConfig,
-    InstalledModuleRecord,
-    extract_json_schema_defaults,
-    parse_locale_chain_tokens,
-)
-from core.metadata.config.snapshot import SnapshotMeta, SnapshotRetentionPolicy, SnapshotVault
+
+
+def __getattr__(name: str) -> object:
+    """入屬性名->依PEP 562按需載入config子模組並快取->回屬性值|拋AttributeError"""
+    mod_name = _LAZY_EXPORTS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    val: object = attrgetter(name)(import_module(mod_name))
+    globals()[name] = val
+    return val
+
 
 __all__ = (
     "ConfigStore",

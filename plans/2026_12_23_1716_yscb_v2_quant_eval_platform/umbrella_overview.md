@@ -24,9 +24,11 @@
 | 子計畫編號 | 子計畫目錄名稱 | 分流層級 | 當前狀態 | 核心範疇說明 |
 | :---: | :--- | :---: | :---: | :--- |
 | **sub_01** | `sub_01_joint_ab_harness_and_first_loop` | Revision *(特別授權)* | `Completed` | 建立新世代 `aw`+`kdb`+`ast` 聯合量化自動化跑測架構（`/_yscb_ABTest/v*/`、模擬開發者 SOP 與 Oracle 規格卡、遙測與雙盲評審管線），並完成第一次雙模型（`Helium Low` × `Neon Medium`）端到端閉環驗證 |
+| **sub_02** | `sub_02_v2_hardening_and_perf_loop` | Revision + Perf Loop *(8h `/goal`)* | `Completed` | 單一獨立分支 `feat/v2-hardening-and-perf`：完成階段 1 確定性 Bug 修復與 `ast` CLI 擴充，以及階段 2–4 全 6 模組＋入口檔 48 輪 `code.perf-loop`（47 KEEP / 1 REVERT，`dev check` 21.5×、`kdb_docs_check_dirty1_md` 10.46×）與地毯式確定性 Bug 掃蕩，保留獨立分支待驗收合併 |
 
 ---
 
 ## 3. 主計畫里程碑與推進狀態 (Milestones)
 
 - [x] **里程碑 1 (`sub_01`)**：完成新世代 `aw`+`kdb`+`ast` 聯合量化跑測架構建置與第一次閉環實測（`Helium Low`: `v2 72 > v0 66 > v1 63`；`Neon Medium`: `v2 88 > v0 86 > v1 85`）
+- [x] **里程碑 2 (`sub_02`)**：完成 2.0 首次確定性 Bug 大修掃蕩與全專案 `code.perf-loop` 效能閉環（48 輪：47 KEEP / 1 REVERT，全 6 模組回歸全綠），保留獨立分支 `feat/v2-hardening-and-perf` 待驗收合併

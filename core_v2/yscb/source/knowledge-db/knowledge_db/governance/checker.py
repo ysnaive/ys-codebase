@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Sequence
+from dataclasses import dataclass
 import json
-from pathlib import PurePosixPath
 import re
 from typing import Final, Optional
 from urllib.parse import unquote
@@ -16,6 +16,7 @@ from yscb.ast.sdk import (
     AST_TRAVERSE_EDGES_REF,
     EdgeKind,
     QueryNodesInput,
+    Span,
     SymbolNode,
     TraverseDirection,
     TraverseEdgesInput,
@@ -56,6 +57,7 @@ _AST_FILE_BATCH_SIZE: Final[int] = 256
 _AST_TRAVERSE_BATCH_SIZE: Final[int] = 64
 _AST_TRAVERSE_LIMIT: Final[int] = 1000
 _DOCS_CHECK_PROGRESS_BATCH: Final[int] = 32
+_ZERO_SPAN: Final[Span] = Span(0, 0, 1, 0, 1, 0)
 
 
 def _is_filename_or_path_expr(target_expr: str) -> bool:
@@ -94,19 +96,72 @@ def _vfs_is_dir_safe(vfs: ScopedVfs, uri: str, cache: Optional[dict[str, Optiona
     return res
 
 
-def _extract_doc_backtick_refs(doc: ManagedDocRow) -> tuple[tuple[str, str], ...]:
-    """Extract (Type, member_head) pairs for non-filename backtick Type.Member refs in a doc."""
-    pairs: list[tuple[str, str]] = []
-    for ref in _parse_doc_refs(doc.doc_refs_json):
-        target_expr = str(ref.get("target_expr", "") or "").strip()
-        snippet = str(ref.get("snippet", "") or "").strip()
-        if not (snippet.startswith("`") and "." in target_expr) or _is_filename_or_path_expr(target_expr):
+@dataclass(frozen=True, slots=True)
+class _ParsedDocMeta:
+    """Single-pass parsed JSON fields for one ManagedDocRow during a run_docs_check pass."""
+
+    source_paths: tuple[str, ...]
+    related_docs: tuple[str, ...]
+    doc_refs: tuple[dict[str, object], ...]
+    norm_source_paths: tuple[tuple[str, str, str, str, bool], ...]
+    backtick_refs: tuple[tuple[str, str, int], ...]
+    link_refs: tuple[tuple[str, str, int], ...]
+
+
+def _parse_doc_meta(doc: ManagedDocRow) -> _ParsedDocMeta:
+    source_paths = _parse_json_str_list(doc.source_paths_json)
+    related_docs = _parse_json_str_list(doc.related_docs_json)
+    doc_refs = _parse_doc_refs(doc.doc_refs_json)
+    norm_sps: list[tuple[str, str, str, str, bool]] = []
+    for raw_sp in source_paths:
+        path_part, _, _ = raw_sp.partition("#")
+        norm_sp = path_part.strip().replace("\\", "/")
+        if not norm_sp:
             continue
-        prefix, member = target_expr.split(".", 1)
-        member_head = member.split(".", 1)[0]
-        if prefix and member_head:
-            pairs.append((prefix, member_head))
-    return tuple(pairs)
+        is_abs = _is_host_absolute(norm_sp, "")
+        if is_abs:
+            norm_sps.append((raw_sp, "", "", "", True))
+        else:
+            uri, rel_path, sym_anchor = _normalize_source_path_entry(raw_sp)
+            norm_sps.append((raw_sp, uri, rel_path, sym_anchor, False))
+    bt_refs: list[tuple[str, str, int]] = []
+    lnk_refs: list[tuple[str, str, int]] = []
+    for ref in doc_refs:
+        raw_te = ref.get("target_expr")
+        target_expr = raw_te.strip() if type(raw_te) is str else (str(raw_te or "").strip())
+        if not target_expr:
+            continue
+        raw_sn = ref.get("snippet")
+        snippet = raw_sn.strip() if type(raw_sn) is str else (str(raw_sn or "").strip())
+        if not snippet:
+            continue
+        ch0 = snippet[0]
+        if ch0 == "`":
+            if "." in target_expr and not _is_filename_or_path_expr(target_expr):
+                prefix, member = target_expr.split(".", 1)
+                member_head = member.split(".", 1)[0]
+                if prefix and member_head:
+                    raw_ln = ref.get("line")
+                    line_no = raw_ln if type(raw_ln) is int else int(str(raw_ln or 1))
+                    bt_refs.append((prefix, member_head, line_no))
+        elif ch0 == "[" or snippet.startswith("!["):
+            raw_ln = ref.get("line")
+            line_no = raw_ln if type(raw_ln) is int else int(str(raw_ln or 1))
+            lnk_refs.append((target_expr, snippet, line_no))
+    return _ParsedDocMeta(
+        source_paths=source_paths,
+        related_docs=related_docs,
+        doc_refs=doc_refs,
+        norm_source_paths=tuple(norm_sps),
+        backtick_refs=tuple(bt_refs),
+        link_refs=tuple(lnk_refs),
+    )
+
+
+def _posix_ext_lower(path_str: str) -> str:
+    base = path_str.rsplit("/", 1)[-1]
+    dot = base.rfind(".")
+    return base[dot:].lower() if dot > 0 else ""
 
 
 def _build_indexed_dir_prefixes(indexed_files: frozenset[str]) -> frozenset[str]:
@@ -121,7 +176,7 @@ def _build_indexed_dir_prefixes(indexed_files: frozenset[str]) -> frozenset[str]
 
 
 def _parse_json_str_list(raw: str) -> tuple[str, ...]:
-    if not raw:
+    if not raw or raw == "[]":
         return ()
     try:
         val = json.loads(raw)
@@ -133,7 +188,7 @@ def _parse_json_str_list(raw: str) -> tuple[str, ...]:
 
 
 def _parse_doc_refs(raw: str) -> tuple[dict[str, object], ...]:
-    if not raw:
+    if not raw or raw == "[]":
         return ()
     try:
         val = json.loads(raw)
@@ -145,11 +200,13 @@ def _parse_doc_refs(raw: str) -> tuple[dict[str, object], ...]:
 
 
 def _is_host_absolute(target_expr: str, snippet: str) -> bool:
-    low_t = target_expr.strip().lower()
-    low_s = snippet.lower()
-    if "file:///" in low_t or "file:///" in low_s:
-        return True
-    if target_expr.startswith("/") or _WIN_ABS_RE.match(target_expr):
+    if target_expr:
+        if target_expr[0] == "/":
+            return True
+        if ":" in target_expr:
+            if _WIN_ABS_RE.match(target_expr) or "file:///" in target_expr.lower():
+                return True
+    if snippet and ":" in snippet and "file:///" in snippet.lower():
         return True
     return False
 
@@ -160,8 +217,11 @@ def _normalize_rel_path(doc_file_path: str, raw_target: str) -> Optional[str]:
         return doc_file_path
     if "://" in clean:
         return clean
-    base_dir = PurePosixPath(doc_file_path).parent
-    joined = (base_dir / clean).as_posix()
+    if clean.startswith("/"):
+        joined = clean
+    else:
+        slash = doc_file_path.rfind("/")
+        joined = f"{doc_file_path[:slash]}/{clean}" if slash >= 0 else clean
     parts: list[str] = []
     for seg in joined.split("/"):
         if seg in ("", "."):
@@ -323,6 +383,22 @@ def _batch_traverse_ancestors(
             ancestor_cache[sid] = tuple(seen.values())
 
 
+def _symbol_exists_in_sql_file(
+    rows: Sequence[tuple[str, str, str, str]],
+    sym_anchor: str,
+) -> bool:
+    want = sym_anchor.strip()
+    if not want:
+        return True
+    want_low = want.lower()
+    for _sid, name, fqn, _kind in rows:
+        if name == want or fqn == want or name.lower() == want_low or fqn.lower() == want_low:
+            return True
+        if fqn.lower().endswith(f".{want_low}") or fqn.lower().endswith(f"::{want_low}"):
+            return True
+    return False
+
+
 def _symbol_exists_in_file(nodes: Sequence[SymbolNode], sym_anchor: str) -> bool:
     want = sym_anchor.strip()
     if not want:
@@ -428,6 +504,7 @@ def _type_has_member_with_inheritance(
     member_name: str,
     file_sym_cache: dict[str, tuple[SymbolNode, ...]],
     ancestor_cache: dict[str, tuple[SymbolNode, ...]],
+    sql_file_syms: Optional[dict[str, tuple[tuple[str, str, str, str], ...]]] = None,
 ) -> bool:
     """Check if member_name exists on type_node or any ancestor reached via AST_TRAVERSE_EDGES_REF."""
     if type_node.id in ancestor_cache:
@@ -436,10 +513,16 @@ def _type_has_member_with_inheritance(
         chain_types = _traverse_single_type_ancestors(ctx, type_node, ancestor_cache)
 
     for t_node in chain_types:
-        file_nodes = _query_file_symbols_cached(ctx, t_node.file_path, file_sym_cache)
-        expected_scope = (*t_node.scope_path, t_node.name)
         exact_dot = f"{t_node.fqn}.{member_name}"
         exact_col = f"{t_node.fqn}::{member_name}"
+        t_fp = _strip_leading_dot_slash(t_node.file_path)
+        if sql_file_syms is not None and t_fp in sql_file_syms:
+            for _sid, s_name, s_fqn, _s_kind in sql_file_syms[t_fp]:
+                if s_name == member_name and (s_fqn == exact_dot or s_fqn == exact_col):
+                    return True
+            continue
+        file_nodes = _query_file_symbols_cached(ctx, t_node.file_path, file_sym_cache)
+        expected_scope = (*t_node.scope_path, t_node.name)
         for sym in file_nodes:
             if sym.name != member_name:
                 continue
@@ -457,6 +540,8 @@ def _validate_single_doc(
     file_sym_cache: dict[str, tuple[SymbolNode, ...]],
     ancestor_cache: dict[str, tuple[SymbolNode, ...]],
     vfs_exists_cache: dict[str, bool],
+    sql_file_syms: Optional[dict[str, tuple[tuple[str, str, str, str], ...]]] = None,
+    parsed_meta: Optional[_ParsedDocMeta] = None,
 ) -> list[DocValidationIssue]:
     issues: list[DocValidationIssue] = []
 
@@ -475,13 +560,9 @@ def _validate_single_doc(
     if doc.status in ("deprecated", "archived"):
         return issues
 
-    source_paths = _parse_json_str_list(doc.source_paths_json)
-    for sp in source_paths:
-        path_part, _, sym_anchor = sp.partition("#")
-        norm_sp = path_part.strip().replace("\\", "/")
-        if not norm_sp:
-            continue
-        if _is_host_absolute(norm_sp, ""):
+    meta = parsed_meta if parsed_meta is not None else _parse_doc_meta(doc)
+    for sp, uri, rel_path, sym_anchor, is_abs in meta.norm_source_paths:
+        if is_abs:
             issues.append(
                 DocValidationIssue(
                     file_path=doc.file_path,
@@ -493,7 +574,6 @@ def _validate_single_doc(
                 )
             )
             continue
-        uri, rel_path, sym_anchor = _normalize_source_path_entry(sp)
         if not uri or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
             issues.append(
                 DocValidationIssue(
@@ -507,8 +587,12 @@ def _validate_single_doc(
             )
             continue
         if sym_anchor and not _LINE_ANCHOR_RE.match(sym_anchor) and rel_path:
-            nodes = _query_file_symbols_cached(ctx, rel_path, file_sym_cache)
-            if not _symbol_exists_in_file(nodes, sym_anchor):
+            if sql_file_syms is not None and rel_path in sql_file_syms:
+                found_sym = _symbol_exists_in_sql_file(sql_file_syms[rel_path], sym_anchor)
+            else:
+                nodes = _query_file_symbols_cached(ctx, rel_path, file_sym_cache)
+                found_sym = _symbol_exists_in_file(nodes, sym_anchor)
+            if not found_sym:
                 issues.append(
                     DocValidationIssue(
                         file_path=doc.file_path,
@@ -534,10 +618,13 @@ def _validate_doc_links_and_members(
     dir_files_cache: dict[str, tuple[str, ...]],
     precomputed_own_types: Optional[dict[str, SymbolNode]] = None,
     direct_member_hits: Optional[frozenset[tuple[str, str, str]]] = None,
+    sql_file_syms: Optional[dict[str, tuple[tuple[str, str, str, str], ...]]] = None,
+    parsed_meta: Optional[_ParsedDocMeta] = None,
 ) -> list[DocValidationIssue]:
     issues: list[DocValidationIssue] = []
     if doc.status in ("deprecated", "archived"):
         return issues
+    meta = parsed_meta if parsed_meta is not None else _parse_doc_meta(doc)
 
     def _check_link_target(raw_target: str, line_no: int, snippet: str) -> None:
         if _is_host_absolute(raw_target, snippet):
@@ -583,7 +670,7 @@ def _validate_doc_links_and_members(
             return
 
         if has_hash and anchor:
-            ext = PurePosixPath(resolved).suffix.lower()
+            ext = _posix_ext_lower(resolved)
             if ext in _MD_EXTS:
                 decoded_anchor = unquote(anchor).strip().lower()
                 slugs = _read_heading_slugs_cached(ctx.vfs, resolved, slug_cache)
@@ -599,8 +686,12 @@ def _validate_doc_links_and_members(
                         )
                     )
             elif not _LINE_ANCHOR_RE.match(anchor) and "://" not in resolved:
-                nodes = _query_file_symbols_cached(ctx, resolved, file_sym_cache)
-                if not _symbol_exists_in_file(nodes, anchor):
+                if sql_file_syms is not None and resolved in sql_file_syms:
+                    found_sym = _symbol_exists_in_sql_file(sql_file_syms[resolved], anchor)
+                else:
+                    nodes = _query_file_symbols_cached(ctx, resolved, file_sym_cache)
+                    found_sym = _symbol_exists_in_file(nodes, anchor)
+                if not found_sym:
                     issues.append(
                         DocValidationIssue(
                             file_path=doc.file_path,
@@ -612,13 +703,13 @@ def _validate_doc_links_and_members(
                         )
                     )
 
-    for rel_doc in _parse_json_str_list(doc.related_docs_json):
+    for rel_doc in meta.related_docs:
         _check_link_target(rel_doc, 1, "")
 
     if precomputed_own_types is not None:
         own_types = precomputed_own_types
     else:
-        source_paths = _parse_json_str_list(doc.source_paths_json)
+        source_paths = meta.source_paths
         own_types = (
             _collect_scoped_own_types(ctx, source_paths, file_sym_cache, vfs_exists_cache, dir_files_cache)
             if source_paths
@@ -626,39 +717,29 @@ def _validate_doc_links_and_members(
         )
     d4_sev = DocIssueSeverity.ERROR if strict else DocIssueSeverity.WARN
 
-    for ref in _parse_doc_refs(doc.doc_refs_json):
-        target_expr = str(ref.get("target_expr", "") or "").strip()
-        snippet = str(ref.get("snippet", "") or "").strip()
-        line_no = int(str(ref.get("line", 1) or 1))
-        if not target_expr:
+    for prefix, member_head, line_no in meta.backtick_refs:
+        if direct_member_hits is not None and (doc.file_path, prefix, member_head) in direct_member_hits:
             continue
-        if snippet.startswith("`"):
-            if "." not in target_expr or _is_filename_or_path_expr(target_expr):
-                continue
-            prefix, member = target_expr.split(".", 1)
-            member_head = member.split(".", 1)[0]
-            if not member_head:
-                continue
-            if direct_member_hits is not None and (doc.file_path, prefix, member_head) in direct_member_hits:
-                continue
-            if not own_types:
-                continue
-            type_node = own_types.get(prefix)
-            if type_node is None:
-                continue
-            if not _type_has_member_with_inheritance(ctx, type_node, member_head, file_sym_cache, ancestor_cache):
-                issues.append(
-                    DocValidationIssue(
-                        file_path=doc.file_path,
-                        line=line_no,
-                        category=DocCheckCategory.D4_STALE_MEMBER_REF,
-                        severity=d4_sev,
-                        message=f"source_paths 綁定型別 '{prefix}' 下已不存在成員 '{member_head}'",
-                        fix_hint=f"若該成員已更名或遷移，請同步更新文檔正文描述。",
-                    )
+        if not own_types:
+            continue
+        type_node = own_types.get(prefix)
+        if type_node is None:
+            continue
+        if not _type_has_member_with_inheritance(
+            ctx, type_node, member_head, file_sym_cache, ancestor_cache, sql_file_syms
+        ):
+            issues.append(
+                DocValidationIssue(
+                    file_path=doc.file_path,
+                    line=line_no,
+                    category=DocCheckCategory.D4_STALE_MEMBER_REF,
+                    severity=d4_sev,
+                    message=f"source_paths 綁定型別 '{prefix}' 下已不存在成員 '{member_head}'",
+                    fix_hint="若該成員已更名或遷移，請同步更新文檔正文描述。",
                 )
-        elif snippet.startswith("[") or snippet.startswith("!["):
-            _check_link_target(target_expr, line_no, snippet)
+            )
+    for target_expr, snippet, line_no in meta.link_refs:
+        _check_link_target(target_expr, line_no, snippet)
 
     return issues
 
@@ -667,6 +748,7 @@ def _collect_doc_anchor_files(
     ctx: TaskContext,
     managed_rows: Sequence[ManagedDocRow],
     vfs_exists_cache: dict[str, bool],
+    parsed_meta_by_doc: dict[str, _ParsedDocMeta],
 ) -> list[str]:
     """Collect code files explicitly targeted by #Symbol anchors in source_paths or Markdown links."""
     needed: list[str] = []
@@ -686,7 +768,7 @@ def _collect_doc_anchor_files(
         resolved = _normalize_rel_path(doc_path, path_part)
         if resolved is None or "://" in resolved:
             return
-        ext = PurePosixPath(resolved).suffix.lower()
+        ext = _posix_ext_lower(resolved)
         if ext in _MD_EXTS or _LINE_ANCHOR_RE.match(anchor):
             return
         if _vfs_exists_safe(ctx.vfs, _to_vfs_uri(resolved), vfs_exists_cache):
@@ -695,22 +777,15 @@ def _collect_doc_anchor_files(
     for doc in managed_rows:
         if doc.status in ("deprecated", "archived"):
             continue
-        for raw_sp in _parse_json_str_list(doc.source_paths_json):
-            path_part, _, _ = raw_sp.partition("#")
-            norm_sp = path_part.strip().replace("\\", "/")
-            if not norm_sp or _is_host_absolute(norm_sp, ""):
-                continue
-            uri, rel_path, sym_anchor = _normalize_source_path_entry(raw_sp)
-            if sym_anchor and not _LINE_ANCHOR_RE.match(sym_anchor) and uri and rel_path:
+        meta = parsed_meta_by_doc[doc.file_path]
+        for _raw_sp, uri, rel_path, sym_anchor, is_abs in meta.norm_source_paths:
+            if not is_abs and sym_anchor and not _LINE_ANCHOR_RE.match(sym_anchor) and uri and rel_path:
                 if _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
                     _add(rel_path)
-        for rel_doc in _parse_json_str_list(doc.related_docs_json):
+        for rel_doc in meta.related_docs:
             _collect_link_file(doc.file_path, rel_doc, "")
-        for ref in _parse_doc_refs(doc.doc_refs_json):
-            target_expr = str(ref.get("target_expr", "") or "").strip()
-            snippet = str(ref.get("snippet", "") or "").strip()
-            if target_expr and (snippet.startswith("[") or snippet.startswith("![")):
-                _collect_link_file(doc.file_path, target_expr, snippet)
+        for target_expr, snippet, _line_no in meta.link_refs:
+            _collect_link_file(doc.file_path, target_expr, snippet)
     return needed
 
 
@@ -719,8 +794,10 @@ def _prewarm_demand_driven_sql(
     repo: KdbRepository,
     managed_rows: Sequence[ManagedDocRow],
     doc_backtick_refs: dict[str, tuple[tuple[str, str], ...]],
+    parsed_meta_by_doc: dict[str, _ParsedDocMeta],
     *,
     indexed_files: frozenset[str],
+    indexed_dirs: frozenset[str],
     type_files_by_name: dict[str, tuple[str, ...]],
     anchor_files: Sequence[str],
     file_sym_cache: dict[str, tuple[SymbolNode, ...]],
@@ -728,13 +805,13 @@ def _prewarm_demand_driven_sql(
     vfs_exists_cache: dict[str, bool],
     vfs_is_dir_cache: dict[str, Optional[bool]],
     dir_files_cache: dict[str, tuple[str, ...]],
-) -> tuple[dict[str, dict[str, SymbolNode]], frozenset[tuple[str, str, str]]]:
+    trust_indexed_paths: bool = False,
+) -> tuple[dict[str, dict[str, SymbolNode]], frozenset[tuple[str, str, str]], dict[str, tuple[tuple[str, str, str, str], ...]]]:
     """Demand-driven D4 prewarm backed by local SQLite symbols with zero unreferenced file RPCs."""
-    indexed_dirs = _build_indexed_dir_prefixes(indexed_files)
     sql_files: list[str] = []
     seen_sql: set[str] = set()
-    ast_files: list[str] = list(anchor_files)
-    seen_ast: set[str] = set(anchor_files)
+    ast_files: list[str] = []
+    seen_ast: set[str] = set()
 
     def _add_sql(fp: str) -> None:
         if fp and fp not in seen_sql:
@@ -746,6 +823,14 @@ def _prewarm_demand_driven_sql(
             seen_ast.add(fp)
             ast_files.append(fp)
 
+    for afp in anchor_files:
+        if afp in indexed_files:
+            _add_sql(afp)
+        elif trust_indexed_paths:
+            file_sym_cache[afp] = ()
+        else:
+            _add_ast(afp)
+
     doc_sp_entries: dict[str, tuple[tuple[str, str, bool], ...]] = {}
     for doc in managed_rows:
         if doc.status in ("deprecated", "archived"):
@@ -755,13 +840,8 @@ def _prewarm_demand_driven_sql(
             continue
         ref_names = {p for p, _ in refs}
         entries: list[tuple[str, str, bool]] = []
-        for raw_sp in _parse_json_str_list(doc.source_paths_json):
-            path_part, _, _ = raw_sp.partition("#")
-            norm_sp = path_part.strip().replace("\\", "/")
-            if not norm_sp or _is_host_absolute(norm_sp, ""):
-                continue
-            uri, rel_path, _anchor = _normalize_source_path_entry(raw_sp)
-            if not uri or not rel_path or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
+        for _raw_sp, uri, rel_path, _anchor, is_abs in parsed_meta_by_doc[doc.file_path].norm_source_paths:
+            if is_abs or not uri or not rel_path or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
                 continue
             is_dir = _vfs_is_dir_safe(ctx.vfs, uri, vfs_is_dir_cache)
             if is_dir is None:
@@ -771,6 +851,8 @@ def _prewarm_demand_driven_sql(
                 if rel_path in indexed_files:
                     if any(rel_path in type_files_by_name.get(t, ()) for t in ref_names):
                         _add_sql(rel_path)
+                elif trust_indexed_paths:
+                    file_sym_cache[rel_path] = ()
                 else:
                     _add_ast(rel_path)
             else:
@@ -781,7 +863,7 @@ def _prewarm_demand_driven_sql(
                         for tfp in type_files_by_name.get(tname, ()):
                             if not pref_slash or tfp.startswith(pref_slash):
                                 _add_sql(tfp)
-                else:
+                elif not trust_indexed_paths:
                     for child_rel in _list_dir_files_cached(ctx.vfs, uri, prefix, dir_files_cache):
                         _add_ast(child_rel)
         doc_sp_entries[doc.file_path] = tuple(entries)
@@ -792,6 +874,7 @@ def _prewarm_demand_driven_sql(
 
     return _resolve_sql_hits_and_ast_ancestors(
         ctx,
+        repo,
         managed_rows,
         doc_backtick_refs,
         doc_sp_entries,
@@ -802,11 +885,13 @@ def _prewarm_demand_driven_sql(
         file_sym_cache=file_sym_cache,
         ancestor_cache=ancestor_cache,
         dir_files_cache=dir_files_cache,
+        trust_indexed_paths=trust_indexed_paths,
     )
 
 
 def _resolve_sql_hits_and_ast_ancestors(
     ctx: TaskContext,
+    repo: KdbRepository,
     managed_rows: Sequence[ManagedDocRow],
     doc_backtick_refs: dict[str, tuple[tuple[str, str], ...]],
     doc_sp_entries: dict[str, tuple[tuple[str, str, bool], ...]],
@@ -818,7 +903,8 @@ def _resolve_sql_hits_and_ast_ancestors(
     file_sym_cache: dict[str, tuple[SymbolNode, ...]],
     ancestor_cache: dict[str, tuple[SymbolNode, ...]],
     dir_files_cache: dict[str, tuple[str, ...]],
-) -> tuple[dict[str, dict[str, SymbolNode]], frozenset[tuple[str, str, str]]]:
+    trust_indexed_paths: bool = False,
+) -> tuple[dict[str, dict[str, SymbolNode]], frozenset[tuple[str, str, str]], dict[str, tuple[tuple[str, str, str, str], ...]]]:
     """Resolve direct member hits from local SQLite and batch-traverse only remaining types."""
     member_pair_cache: dict[str, frozenset[tuple[str, str]]] = {}
 
@@ -837,7 +923,7 @@ def _resolve_sql_hits_and_ast_ancestors(
 
     doc_own_types: dict[str, dict[str, SymbolNode]] = {}
     direct_hits: set[tuple[str, str, str]] = set()
-    pending_ast_types: list[tuple[str, str, str, str]] = []
+    pending_ast_types: list[tuple[str, str, str, str, str]] = []
     verify_files: list[str] = []
     seen_verify: set[str] = set()
 
@@ -871,7 +957,7 @@ def _resolve_sql_hits_and_ast_ancestors(
                                 for sid, name, fqn, kind in sql_file_syms.get(tfp, ()):
                                     if name == tname and kind in _TYPE_KINDS:
                                         dir_counts.setdefault(tname, []).append((sid, tfp, name, fqn))
-                else:
+                elif not trust_indexed_paths:
                     for child_rel in _list_dir_files_cached(ctx.vfs, uri, prefix, dir_files_cache):
                         for n in file_sym_cache.get(child_rel, ()):
                             if n.name in ref_names and n.kind.lower() in _TYPE_KINDS:
@@ -889,8 +975,8 @@ def _resolve_sql_hits_and_ast_ancestors(
             if (member_head, f"{tfqn}.{member_head}") in mpairs or (member_head, f"{tfqn}::{member_head}") in mpairs:
                 direct_hits.add((doc.file_path, prefix, member_head))
             else:
-                pending_ast_types.append((doc.file_path, prefix, sid, tfp))
-                if tfp not in file_sym_cache and tfp not in seen_verify:
+                pending_ast_types.append((doc.file_path, prefix, sid, tfp, tfqn))
+                if (not trust_indexed_paths or tfp not in indexed_files) and tfp not in file_sym_cache and tfp not in seen_verify:
                     seen_verify.add(tfp)
                     verify_files.append(tfp)
 
@@ -899,11 +985,23 @@ def _resolve_sql_hits_and_ast_ancestors(
 
     needed_types: list[SymbolNode] = []
     seen_type_ids: set[str] = set()
-    for doc_path, prefix, sid, tfp in pending_ast_types:
-        nodes = file_sym_cache.get(tfp, ())
-        matched = next((n for n in nodes if n.id == sid), None)
-        if matched is None:
-            matched = next((n for n in nodes if n.name == prefix and n.kind.lower() in _TYPE_KINDS), None)
+    for doc_path, prefix, sid, tfp, tfqn in pending_ast_types:
+        matched: Optional[SymbolNode] = None
+        if tfp in file_sym_cache:
+            nodes = file_sym_cache.get(tfp, ())
+            matched = next((n for n in nodes if n.id == sid), None)
+            if matched is None:
+                matched = next((n for n in nodes if n.name == prefix and n.kind.lower() in _TYPE_KINDS), None)
+        elif tfp in indexed_files:
+            matched = SymbolNode(
+                id=sid,
+                name=prefix,
+                scope_path=(),
+                fqn=tfqn,
+                kind="class",
+                language="",
+                span=_ZERO_SPAN,
+            )
         if matched is not None:
             doc_own_types[doc_path][prefix] = matched
             if matched.id not in seen_type_ids:
@@ -912,39 +1010,74 @@ def _resolve_sql_hits_and_ast_ancestors(
 
     if needed_types:
         _batch_traverse_ancestors(ctx, needed_types, ancestor_cache)
-        ancestor_files = [
-            _strip_leading_dot_slash(t_node.file_path)
-            for chain in ancestor_cache.values()
-            for t_node in chain
-            if t_node.file_path and _strip_leading_dot_slash(t_node.file_path) not in file_sym_cache
-        ]
-        if ancestor_files:
-            _batch_query_file_symbols(ctx, ancestor_files, file_sym_cache)
+        anc_sql_files: list[str] = []
+        seen_anc_sql: set[str] = set()
+        anc_ast_files: list[str] = []
+        seen_anc_ast: set[str] = set()
+        for chain in ancestor_cache.values():
+            for t_node in chain:
+                anc_fp = _strip_leading_dot_slash(t_node.file_path)
+                if not anc_fp:
+                    continue
+                if anc_fp in indexed_files:
+                    if anc_fp not in sql_file_syms and anc_fp not in seen_anc_sql:
+                        seen_anc_sql.add(anc_fp)
+                        anc_sql_files.append(anc_fp)
+                elif anc_fp not in file_sym_cache and anc_fp not in seen_anc_ast:
+                    seen_anc_ast.add(anc_fp)
+                    anc_ast_files.append(anc_fp)
+        if anc_sql_files:
+            sql_file_syms.update(repo.load_file_symbol_index(anc_sql_files))
+        if anc_ast_files:
+            _batch_query_file_symbols(ctx, anc_ast_files, file_sym_cache)
 
-    return (doc_own_types, frozenset(direct_hits))
+    return (doc_own_types, frozenset(direct_hits), sql_file_syms)
 
 
 def _prewarm_docs_ast_caches(
     ctx: TaskContext,
     repo: KdbRepository,
     managed_rows: Sequence[ManagedDocRow],
+    parsed_meta_by_doc: dict[str, _ParsedDocMeta],
     *,
     file_sym_cache: dict[str, tuple[SymbolNode, ...]],
     ancestor_cache: dict[str, tuple[SymbolNode, ...]],
     vfs_exists_cache: dict[str, bool],
     dir_files_cache: dict[str, tuple[str, ...]],
-) -> tuple[dict[str, dict[str, SymbolNode]], frozenset[tuple[str, str, str]]]:
+    trust_indexed_paths: bool = False,
+) -> tuple[dict[str, dict[str, SymbolNode]], frozenset[tuple[str, str, str]], dict[str, tuple[tuple[str, str, str, str], ...]]]:
     """Pre-collect referenced files/types with SQLite demand-driven fast path and batched AST RPCs."""
     vfs_is_dir_cache: dict[str, Optional[bool]] = {}
-    anchor_files = _collect_doc_anchor_files(ctx, managed_rows, vfs_exists_cache)
+    indexed_files: frozenset[str] = frozenset()
+    indexed_dirs: frozenset[str] = frozenset()
+    try:
+        list_indexed = repo.list_indexed_files
+    except AttributeError:
+        list_indexed = None
+    if list_indexed is not None:
+        indexed_files = list_indexed()
+    if indexed_files:
+        indexed_dirs = _build_indexed_dir_prefixes(indexed_files)
+    if trust_indexed_paths and indexed_files:
+        for fp in indexed_files:
+            uri_fp = f"project://{fp}"
+            vfs_exists_cache[uri_fp] = True
+            vfs_is_dir_cache[uri_fp] = False
+        for d_pfx in indexed_dirs:
+            uri_dir = f"project://{d_pfx}"
+            vfs_exists_cache[uri_dir] = True
+            vfs_is_dir_cache[uri_dir] = True
+
+    anchor_files = _collect_doc_anchor_files(ctx, managed_rows, vfs_exists_cache, parsed_meta_by_doc)
 
     doc_backtick_refs: dict[str, tuple[tuple[str, str], ...]] = {}
     all_ref_types: set[str] = set()
     for doc in managed_rows:
         if doc.status in ("deprecated", "archived"):
             continue
-        pairs = _extract_doc_backtick_refs(doc)
-        if pairs:
+        bt = parsed_meta_by_doc[doc.file_path].backtick_refs
+        if bt:
+            pairs = tuple((prefix, member_head) for prefix, member_head, _ln in bt)
             doc_backtick_refs[doc.file_path] = pairs
             for prefix, _member in pairs:
                 all_ref_types.add(prefix)
@@ -960,14 +1093,6 @@ def _prewarm_docs_ast_caches(
         if all_ref_types:
             type_files_by_name = find_type_files(tuple(sorted(all_ref_types)))
 
-    indexed_files: frozenset[str] = frozenset()
-    try:
-        list_indexed = repo.list_indexed_files
-    except AttributeError:
-        list_indexed = None
-    if list_indexed is not None:
-        indexed_files = list_indexed()
-
     try:
         load_file_syms = repo.load_file_symbol_index
     except AttributeError:
@@ -979,7 +1104,9 @@ def _prewarm_docs_ast_caches(
             repo,
             managed_rows,
             doc_backtick_refs,
+            parsed_meta_by_doc,
             indexed_files=indexed_files,
+            indexed_dirs=indexed_dirs,
             type_files_by_name=type_files_by_name,
             anchor_files=anchor_files,
             file_sym_cache=file_sym_cache,
@@ -987,6 +1114,7 @@ def _prewarm_docs_ast_caches(
             vfs_exists_cache=vfs_exists_cache,
             vfs_is_dir_cache=vfs_is_dir_cache,
             dir_files_cache=dir_files_cache,
+            trust_indexed_paths=trust_indexed_paths,
         )
 
     needed_files: list[str] = list(anchor_files)
@@ -1090,7 +1218,7 @@ def _prewarm_docs_ast_caches(
         ]
         if ancestor_files:
             _batch_query_file_symbols(ctx, ancestor_files, file_sym_cache)
-    return (doc_own_types, frozenset())
+    return (doc_own_types, frozenset(), {})
 
 
 def run_docs_check(
@@ -1100,6 +1228,7 @@ def run_docs_check(
     path_prefix: Optional[str] = None,
     strict: bool = False,
     stamp_watermark: bool = True,
+    trust_indexed_paths: bool = False,
 ) -> DocsCheckOutput:
     """Run deterministic D1-D4 checks over managed_docs and stamp last_docs_check_gen if full & clean."""
     managed_rows, unmanaged_count = repo.load_managed_doc_rows(path_prefix=path_prefix)
@@ -1121,20 +1250,27 @@ def run_docs_check(
     vfs_exists_cache: dict[str, bool] = {}
     dir_files_cache: dict[str, tuple[str, ...]] = {}
 
-    doc_own_types, direct_member_hits = _prewarm_docs_ast_caches(
+    parsed_meta_by_doc: dict[str, _ParsedDocMeta] = {
+        doc.file_path: _parse_doc_meta(doc) for doc in managed_rows if doc.status not in ("deprecated", "archived")
+    }
+
+    doc_own_types, direct_member_hits, sql_file_syms = _prewarm_docs_ast_caches(
         ctx,
         repo,
         managed_rows,
+        parsed_meta_by_doc,
         file_sym_cache=file_sym_cache,
         ancestor_cache=ancestor_cache,
         vfs_exists_cache=vfs_exists_cache,
         dir_files_cache=dir_files_cache,
+        trust_indexed_paths=trust_indexed_paths,
     )
 
     all_issues: list[DocValidationIssue] = []
     checked = 0
     last_reported = 0
     for doc in managed_rows:
+        pmeta = parsed_meta_by_doc.get(doc.file_path)
         all_issues.extend(
             _validate_single_doc(
                 ctx,
@@ -1144,6 +1280,8 @@ def run_docs_check(
                 file_sym_cache=file_sym_cache,
                 ancestor_cache=ancestor_cache,
                 vfs_exists_cache=vfs_exists_cache,
+                sql_file_syms=sql_file_syms,
+                parsed_meta=pmeta,
             )
         )
         all_issues.extend(
@@ -1158,6 +1296,8 @@ def run_docs_check(
                 dir_files_cache=dir_files_cache,
                 precomputed_own_types=doc_own_types.get(doc.file_path),
                 direct_member_hits=direct_member_hits,
+                sql_file_syms=sql_file_syms,
+                parsed_meta=pmeta,
             )
         )
         checked += 1

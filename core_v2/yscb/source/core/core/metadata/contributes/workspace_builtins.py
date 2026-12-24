@@ -78,6 +78,36 @@ _ISOLATED_YSCB_SUBTREES_CF: Final[tuple[str, ...]] = tuple(s.casefold() for s in
 _HOST_CONTROL_FILENAMES_CF: Final[frozenset[str]] = frozenset(n.casefold() for n in _HOST_CONTROL_FILENAMES)
 
 
+def _posix_is_proper_ancestor(anc: str, desc: str) -> bool:
+    """兩正規化 POSIX 絕對路徑字串 -> 判斷 anc 是否為 desc 之真祖先（無 I/O） -> 回傳 bool。"""
+    if anc == "/":
+        return len(desc) > 1 and desc.startswith("/")
+    a_len = len(anc)
+    return len(desc) > a_len and desc.startswith(anc) and desc[a_len] == "/"
+
+
+def _posix_rel_parts(desc: str, anc: str) -> Optional[tuple[str, ...]]:
+    """兩正規化 POSIX 絕對路徑字串 -> 取 desc 相對 anc 之分段元組（相等回 ()，無關回 None） -> 回傳 tuple 或 None。"""
+    if desc == anc:
+        return ()
+    if anc == "/":
+        return tuple(s for s in desc[1:].split("/") if s) if desc.startswith("/") else None
+    a_len = len(anc)
+    if len(desc) > a_len and desc.startswith(anc) and desc[a_len] == "/":
+        return tuple(desc[a_len + 1 :].split("/"))
+    return None
+
+
+def _posix_parent_and_name(raw_path: str) -> tuple[str, str]:
+    """正規化 POSIX 絕對路徑字串 -> 拆為 (parent_str, name) -> 回傳二元組。"""
+    if raw_path == "/":
+        return ("/", "")
+    idx = raw_path.rfind("/")
+    if idx <= 0:
+        return ("/", raw_path[1:] if idx == 0 else raw_path)
+    return (raw_path[:idx], raw_path[idx + 1 :])
+
+
 # Why: 全程 casefold 比對，防大小寫不敏感系統繞過 .git、config 或跨模組 storage 隔離。
 def is_control_plane_reserved_path(
     hp: HostPath,
@@ -93,6 +123,103 @@ def is_control_plane_reserved_path(
     """HostPath、邊界與 owner -> 以 casefold 比對 .git、保護樹與跨模組區（無I/O） -> 觸禁區回傳 True。"""
     if owner == "core":
         return False
+    if os.name != "nt":
+        p_s = str(hp)
+        yscb_s = str(yscb_root)
+        host_s = str(host_dir)
+        if _posix_is_proper_ancestor(p_s, yscb_s) or _posix_is_proper_ancestor(p_s, host_s) or p_s == host_s:
+            return True
+        eff_proj_s: Optional[str] = (
+            None
+            if project_root_disabled
+            else (str(project_root) if project_root is not None else None)
+        )
+        rel_yscb = _posix_rel_parts(p_s, yscb_s)
+        if rel_yscb is not None:
+            norm_segs = [seg.casefold() for seg in rel_yscb if seg and seg != "."]
+            if not norm_segs or any(seg == ".git" for seg in norm_segs):
+                return True
+            norm_rel = "/".join(norm_segs)
+            for prot_norm in _PROTECTED_YSCB_SUBTREES_CF:
+                if (
+                    norm_rel == prot_norm
+                    or norm_rel.startswith(f"{prot_norm}/")
+                    or prot_norm.startswith(f"{norm_rel}/")
+                ):
+                    return True
+            iso_hit = any(
+                norm_rel == iso_n or norm_rel.startswith(f"{iso_n}/") or iso_n.startswith(f"{norm_rel}/")
+                for iso_n in _ISOLATED_YSCB_SUBTREES_CF
+            )
+            if iso_hit:
+                top = norm_segs[0]
+                if top in ("config", "config.local"):
+                    return True
+                if allow_any_module_storage:
+                    if not (len(norm_segs) >= 2 and top in ("storage", "storage.local", ".cache")):
+                        return True
+                    seg_mod = rel_yscb[1] if len(rel_yscb) >= 2 else ""
+                    if seg_mod.casefold() in _RESERVED_STORAGE_SECOND_SEGS:
+                        return True
+                    try:
+                        _ = ModuleId(seg_mod)
+                    except ValueError:
+                        return True
+                else:
+                    if owner is None or owner in ("", "project"):
+                        return True
+                    owner_nc = owner.casefold()
+                    allowed_prefixes = (
+                        f"storage/{owner_nc}",
+                        f"storage.local/{owner_nc}",
+                        f".cache/{owner_nc}",
+                    )
+                    if not any(norm_rel == pfx or norm_rel.startswith(f"{pfx}/") for pfx in allowed_prefixes):
+                        return True
+            else:
+                top_seg = norm_segs[0]
+                if top_seg in _HOST_CONTROL_FILENAMES_CF or top_seg.startswith((".staging_", ".tmp_")) or top_seg == ".yscbignore":
+                    return True
+                overlaps_project = (
+                    eff_proj_s is not None
+                    and (yscb_s == eff_proj_s or _posix_is_proper_ancestor(yscb_s, eff_proj_s))
+                    and (p_s == eff_proj_s or _posix_is_proper_ancestor(eff_proj_s, p_s))
+                )
+                if top_seg == "source":
+                    is_own_source = (
+                        owner is not None
+                        and owner not in ("", "project")
+                        and len(norm_segs) >= 2
+                        and norm_segs[1] == owner.casefold()
+                    )
+                    if not (
+                        overlaps_project
+                        or allow_any_module_storage
+                        or ("module.source" in authorized_schemes)
+                        or is_own_source
+                    ):
+                        return True
+                elif yscb_s == host_s or owner is None:
+                    if not (overlaps_project or allow_any_module_storage):
+                        return True
+        elif _posix_is_proper_ancestor(host_s, p_s) and not allow_any_module_storage:
+            if eff_proj_s is None or not (p_s == eff_proj_s or _posix_is_proper_ancestor(eff_proj_s, p_s)):
+                return True
+        p_parent, p_name = _posix_parent_and_name(p_s)
+        p_name_cf = p_name.casefold()
+        if p_parent == host_s and p_name_cf in _HOST_CONTROL_FILENAMES_CF:
+            return True
+        proj_s = str(project_root) if project_root is not None else None
+        if proj_s is not None and p_parent == proj_s and p_name_cf == ".gitignore":
+            return True
+        for base_s in (host_s, proj_s):
+            if base_s is None:
+                continue
+            rel_out = _posix_rel_parts(p_s, base_s)
+            if rel_out is not None and any(seg.casefold() == ".git" for seg in rel_out):
+                return True
+        return False
+
     p = hp.path
     yscb_p = yscb_root.path
     host_p = host_dir.path

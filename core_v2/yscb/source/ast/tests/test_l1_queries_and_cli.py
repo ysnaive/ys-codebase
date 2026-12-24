@@ -495,3 +495,40 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertFalse(q_fresh.value.is_stale)
             self.assertEqual(q_fresh.value.total_matched, 1)
             self.assertGreaterEqual(q_fresh.value.ast_generation, 1)
+
+            # Comma-separated kinds filter (-k function,class) splits cleanly
+            q_csv = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="bulk_fn_0", kinds=("function,class",)))
+            self.assertTrue(q_csv.ok and q_csv.value is not None, f"q_csv failed: {q_csv}")
+            self.assertEqual(q_csv.value.total_matched, 1)
+            self.assertEqual(q_csv.value.nodes[0].kind, "function")
+
+            # Single-pass window pagination parity: limit, offset, offset >= total, limit=0, case-insensitive ASCII, since_gen
+            q_page1 = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="BULK_FN_", limit=3, offset=0))
+            self.assertTrue(q_page1.ok and q_page1.value is not None)
+            self.assertEqual(q_page1.value.total_matched, 7)
+            self.assertEqual(len(q_page1.value.nodes), 3)
+
+            q_page2 = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="BULK_FN_", limit=3, offset=6))
+            self.assertTrue(q_page2.ok and q_page2.value is not None)
+            self.assertEqual(q_page2.value.total_matched, 7)
+            self.assertEqual(len(q_page2.value.nodes), 1)
+
+            q_past = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="BULK_FN_", limit=3, offset=99))
+            self.assertTrue(q_past.ok and q_past.value is not None)
+            self.assertEqual(q_past.value.total_matched, 7)
+            self.assertEqual(len(q_past.value.nodes), 0)
+
+            q_all = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="bulk_fn_", limit=0, offset=0))
+            self.assertTrue(q_all.ok and q_all.value is not None)
+            self.assertEqual(q_all.value.total_matched, 7)
+            self.assertEqual(len(q_all.value.nodes), 7)
+
+            q_since_0 = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="bulk_fn_", since_gen=0, limit=5))
+            self.assertTrue(q_since_0.ok and q_since_0.value is not None)
+            self.assertEqual(q_since_0.value.total_matched, 7)
+            self.assertEqual(len(q_since_0.value.nodes), 5)
+
+            q_since_hi = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="bulk_fn_", since_gen=999999, limit=5))
+            self.assertTrue(q_since_hi.ok and q_since_hi.value is not None)
+            self.assertEqual(q_since_hi.value.total_matched, 0)
+            self.assertEqual(len(q_since_hi.value.nodes), 0)

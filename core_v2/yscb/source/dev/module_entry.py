@@ -23,6 +23,7 @@ from yscb.dev.sdk import (
     ChangeClearOutput,
     ChangeListInput,
     ChangeListOutput,
+    CheckFinding,
     CheckModuleInput,
     CheckModuleOutput,
     CreateModuleInput,
@@ -94,7 +95,7 @@ class CheckGroup(TaskGroup["DevModule"]):
     )
     def check(self, req: CheckModuleInput, ctx: TaskContext) -> CheckModuleOutput:
         """執行單一或全量源碼模組之通用靜態與契約合規檢查。"""
-        return check_modules(ctx, req)
+        return check_modules(ctx, req, py_audit_cache=self.module._py_audit_cache)
 
 
 class BuildGroup(TaskGroup["DevModule"]):
@@ -283,3 +284,7 @@ class DevModule(Module):
             "manifest": "Inspect and update module manifest fields and dependencies (show, set, dep, pip)",
         }
     )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._py_audit_cache: dict[tuple[object, ...], tuple[CheckFinding, ...]] = {}

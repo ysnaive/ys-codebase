@@ -2119,7 +2119,7 @@ def _delegate_to_microkernel(
         return WorkspaceKernelFactory.builtin_cli_indices()
 
     register_cli_kernel_factory(_lazy_open_kernel_session, builtin_indices_fn=_lazy_builtin_indices)
-    return int(microkernel_cli_main(list(argv), host_dir=host_hp, yscb_root=root_hp, caller_cwd=cwd_hp, kernel_factory=_lazy_open_kernel_session, boot_start_ns=boot_start_ns))
+    return int(microkernel_cli_main(list(argv), host_dir=host_hp, yscb_root=root_hp, caller_cwd=cwd_hp, boot_start_ns=boot_start_ns))
 
 
 _BOOT_VALUE_PREFIX_FLAGS: Final[frozenset[str]] = frozenset({

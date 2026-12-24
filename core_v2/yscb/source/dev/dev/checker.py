@@ -7,6 +7,7 @@ A~D 類靜態掃描與 E 類 core.compile_contracts 契約驗證；引擎內零�
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import importlib.metadata
 import json
 from pathlib import PurePosixPath
@@ -23,7 +24,12 @@ from .ast_rules import (
     audit_test_base_classes,
     check_file_syntax,
 )
-from .discovery import discover_source_modules, is_excluded_rel_path, match_posix_glob, parse_ignore_patterns
+from .discovery import (
+    compile_exclude_patterns,
+    discover_source_modules,
+    match_posix_glob,
+    parse_ignore_patterns,
+)
 from .models import (
     CORE_COMPILE_CONTRACTS_REF,
     CheckConfig,
@@ -309,7 +315,9 @@ def _walk_source_files_pruned(
     ignore_patterns: Sequence[str],
 ) -> list[tuple[str, SemanticUri]]:
     """自頂向下掃描模組源碼樹並於遞迴前剪枝忽略目錄（如 __pycache__/.git/.changes/node_modules）。"""
+    compiled_excludes = compile_exclude_patterns(ignore_patterns)
     prefix = f"{mod_id}/"
+    prefix_len = len(prefix)
     collected: list[tuple[str, SemanticUri]] = []
     stack: list[SemanticUri | str] = [src_root]
     while stack:
@@ -318,18 +326,16 @@ def _walk_source_files_pruned(
             rel_full = entry_uri.rel_path
             if not rel_full.startswith(prefix):
                 continue
-            rel_posix = rel_full[len(prefix) :]
-            if not rel_posix:
+            rel_posix = rel_full[prefix_len:]
+            if not rel_posix or compiled_excludes.matches(rel_posix):
                 continue
             st = ctx.vfs.stat(entry_uri)
             if not st.exists:
                 continue
             if st.is_dir:
-                if is_excluded_rel_path(rel_posix, ignore_patterns) or is_excluded_rel_path(f"{rel_posix}/", ignore_patterns):
+                if compiled_excludes.matches(f"{rel_posix}/"):
                     continue
                 stack.append(entry_uri)
-                continue
-            if is_excluded_rel_path(rel_posix, ignore_patterns):
                 continue
             collected.append((rel_posix, entry_uri))
     collected.sort(key=lambda item: item[0])
@@ -599,7 +605,9 @@ def _is_valid_configurable_name(parts: tuple[str, ...]) -> bool:
     return fname == "_format.json" or (fname.startswith("config.") and fname.endswith(_CONFIGURABLE_ALLOWED_SUFFIXES))
 
 
-def _check_configurable_file(ctx: TaskContext, entry_uri: str, parts: tuple[str, ...], rel_posix: str) -> list[CheckFinding]:
+def _check_configurable_file(
+    ctx: TaskContext, entry_uri: SemanticUri | str, parts: tuple[str, ...], rel_posix: str
+) -> list[CheckFinding]:
     if not _is_valid_configurable_name(parts):
         return [
             CheckFinding(
@@ -624,7 +632,7 @@ def _check_configurable_file(ctx: TaskContext, entry_uri: str, parts: tuple[str,
     return []
 
 
-def _check_docs_pollution(ctx: TaskContext, entry_uri: str, rel_posix: str) -> list[CheckFinding]:
+def _check_docs_pollution(ctx: TaskContext, entry_uri: SemanticUri | str, rel_posix: str) -> list[CheckFinding]:
     try:
         raw_text = ctx.vfs.read_text(entry_uri)
     except (UnicodeDecodeError, ValueError, YscbError) as exc:
@@ -636,6 +644,8 @@ def _check_docs_pollution(ctx: TaskContext, entry_uri: str, rel_posix: str) -> l
                 0,
             )
         ]
+    if not any(needle in raw_text for needle in _DOCS_POLLUTION_NEEDLES):
+        return []
     findings: list[CheckFinding] = []
     for lineno, line in enumerate(raw_text.splitlines(), start=1):
         for needle in _DOCS_POLLUTION_NEEDLES:
@@ -786,7 +796,7 @@ def _validate_json_schema_value(
 
 def _check_contributes_file(
     ctx: TaskContext,
-    entry_uri: str,
+    entry_uri: SemanticUri | str,
     rel_posix: str,
     target: str,
     *,
@@ -849,7 +859,7 @@ def _check_contributes_file(
     ]
 
 
-def _check_locale_file(ctx: TaskContext, entry_uri: str, rel_posix: str) -> list[CheckFinding]:
+def _check_locale_file(ctx: TaskContext, entry_uri: SemanticUri | str, rel_posix: str) -> list[CheckFinding]:
     try:
         raw_obj = json.loads(ctx.vfs.read_text(entry_uri))
     except (UnicodeDecodeError, ValueError, YscbError) as exc:
@@ -880,28 +890,33 @@ def _run_external_check_validators(
     contributes_targets: frozenset[str],
     policy: _ValidatedCheckPolicy,
     issues: list[CheckIssue],
+    *,
+    preloaded_validators: Optional[tuple[CheckValidatorContribution, ...]] = None,
 ) -> None:
-    try:
-        agg = ctx.load_contributes()
-        validators: tuple[CheckValidatorContribution, ...] = (
-            agg.decode_point("check_validators", tuple[CheckValidatorContribution, ...])
-            if agg.has_point("check_validators")
-            else ()
-        )
-    except YscbError as exc:
-        _emit_finding(
-            CheckFinding(
-                "EXTERNAL_VALIDATOR_ERROR",
-                "CONTRACT",
-                f"Failed to load check_validators contributes: {exc.detail.message}",
-                0,
-            ),
-            mod_id=mod_id,
-            file_path="",
-            policy=policy,
-            issues=issues,
-        )
-        return
+    if preloaded_validators is not None:
+        validators = preloaded_validators
+    else:
+        try:
+            agg = ctx.load_contributes()
+            validators = (
+                agg.decode_point("check_validators", tuple[CheckValidatorContribution, ...])
+                if agg.has_point("check_validators")
+                else ()
+            )
+        except YscbError as exc:
+            _emit_finding(
+                CheckFinding(
+                    "EXTERNAL_VALIDATOR_ERROR",
+                    "CONTRACT",
+                    f"Failed to load check_validators contributes: {exc.detail.message}",
+                    0,
+                ),
+                mod_id=mod_id,
+                file_path="",
+                policy=policy,
+                issues=issues,
+            )
+            return
     sorted_targets = tuple(sorted(contributes_targets))
     for validator in validators:
         triggers = frozenset(t.strip() for t in validator.trigger_contributes_targets if t.strip())
@@ -959,6 +974,9 @@ def _load_validated_policy(ctx: TaskContext, check_config: Optional[CheckConfig]
     return _ValidatedCheckPolicy(overrides=overrides, severities=severities)
 
 
+_PY_AUDIT_CACHE_MAX_ENTRIES: Final[int] = 512
+
+
 def check_single_module(
     ctx: TaskContext,
     mod_id: str,
@@ -967,11 +985,17 @@ def check_single_module(
     strict: bool = False,
     sibling_modules: frozenset[str] = frozenset(),
     check_config: Optional[CheckConfig] = None,
+    validated_policy: Optional[_ValidatedCheckPolicy] = None,
+    shared_top_names_cache: Optional[dict[str, frozenset[str]]] = None,
+    shared_schema_cache: Optional[dict[str, Optional[Mapping[str, object]]]] = None,
+    py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]] = None,
+    preloaded_validators: Optional[tuple[CheckValidatorContribution, ...]] = None,
 ) -> ModuleCheckReport:
     """針對單一源碼模組執行 A~E 五大維度合規檢查（零對象特判）。"""
-    policy = _load_validated_policy(ctx, check_config)
+    policy = validated_policy if validated_policy is not None else _load_validated_policy(ctx, check_config)
     src_root = f"module.source://{mod_id}"
-    if not ctx.vfs.exists(src_root) or not ctx.vfs.stat(src_root).is_dir:
+    src_root_st = ctx.vfs.stat(src_root)
+    if not src_root_st.exists or not src_root_st.is_dir:
         raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Module source directory not found: {src_root}")
 
     issues: list[CheckIssue] = []
@@ -981,20 +1005,32 @@ def check_single_module(
 
     ignore_patterns: list[str] = list(_BUILTIN_SCAN_EXCLUDES)
     ignore_uri = f"{src_root}/.yscbignore"
-    if ctx.vfs.exists(ignore_uri) and not ctx.vfs.stat(ignore_uri).is_dir:
+    ignore_st = ctx.vfs.stat(ignore_uri)
+    if ignore_st.exists and not ignore_st.is_dir:
         ignore_patterns.extend(parse_ignore_patterns(ctx.vfs.read_text(ignore_uri)))
 
-    own_top_names = _collect_own_top_names(ctx, src_root)
+    top_cache = shared_top_names_cache if shared_top_names_cache is not None else {}
+    own_top_names = top_cache.get(mod_id)
+    if own_top_names is None:
+        own_top_names = _collect_own_top_names(ctx, src_root)
+        top_cache[mod_id] = own_top_names
     sibling_pkg_set: set[str] = set()
     for m in sibling_modules:
         if m == mod_id or m == "core":
             continue
         sibling_pkg_set.add(m.replace("-", "_"))
-        sib_root = f"module.source://{m}"
-        if ctx.vfs.exists(sib_root) and ctx.vfs.stat(sib_root).is_dir:
-            for top_nm in _collect_own_top_names(ctx, sib_root):
-                if top_nm not in _NON_CODE_TOP_DIRS:
-                    sibling_pkg_set.add(top_nm)
+        sib_tops = top_cache.get(m)
+        if sib_tops is None:
+            sib_root = f"module.source://{m}"
+            sib_st = ctx.vfs.stat(sib_root)
+            if sib_st.exists and sib_st.is_dir:
+                sib_tops = _collect_own_top_names(ctx, sib_root)
+            else:
+                sib_tops = frozenset()
+            top_cache[m] = sib_tops
+        for top_nm in sib_tops:
+            if top_nm not in _NON_CODE_TOP_DIRS:
+                sibling_pkg_set.add(top_nm)
     sibling_pkgs = frozenset(sibling_pkg_set)
     declared_dep_pkgs = manifest_info.declared_dep_pkgs if manifest_info is not None else frozenset()
     declared_pip_pkgs = manifest_info.declared_pip_pkgs if manifest_info is not None else frozenset()
@@ -1002,10 +1038,12 @@ def check_single_module(
 
     files_scanned = 0
     contributes_targets: set[str] = set()
-    schema_cache: dict[str, Optional[Mapping[str, object]]] = {}
+    schema_cache: dict[str, Optional[Mapping[str, object]]] = (
+        shared_schema_cache if shared_schema_cache is not None else {}
+    )
     pruned_entries = _walk_source_files_pruned(ctx, src_root, mod_id, ignore_patterns)
     for rel_posix, entry_uri in pruned_entries:
-        parts = PurePosixPath(rel_posix).parts
+        parts = tuple(rel_posix.split("/")) if rel_posix else ()
         if parts and parts[-1].endswith(_LEFTOVER_TEMP_SUFFIXES):
             _emit_finding(
                 CheckFinding("LEFTOVER_TEMP_FILE", "STRUCTURE", f"Leftover temporary/backup file '{rel_posix}' must be removed.", 0),
@@ -1030,11 +1068,11 @@ def check_single_module(
             )
             continue
         if parts and parts[0] == "configurable":
-            for finding in _check_configurable_file(ctx, str(entry_uri), parts, rel_posix):
+            for finding in _check_configurable_file(ctx, entry_uri, parts, rel_posix):
                 _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
             continue
         if rel_posix == "README.md" or (bool(parts) and parts[0] in {"docs", "assets"} and rel_posix.endswith(".md")):
-            for finding in _check_docs_pollution(ctx, str(entry_uri), rel_posix):
+            for finding in _check_docs_pollution(ctx, entry_uri, rel_posix):
                 _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
             continue
         if len(parts) == 2 and parts[0] == "scripts" and parts[1].startswith("hook.") and parts[1].endswith(".py"):
@@ -1060,7 +1098,7 @@ def check_single_module(
             contributes_targets.add(target_stem)
             for finding in _check_contributes_file(
                 ctx,
-                str(entry_uri),
+                entry_uri,
                 rel_posix,
                 target_stem,
                 static_only=static_only,
@@ -1070,7 +1108,7 @@ def check_single_module(
                 _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
             continue
         if len(parts) == 2 and parts[0] == "locales" and parts[1].endswith(".json"):
-            for finding in _check_locale_file(ctx, str(entry_uri), rel_posix):
+            for finding in _check_locale_file(ctx, entry_uri, rel_posix):
                 _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
             continue
         if not rel_posix.endswith(".py"):
@@ -1078,8 +1116,8 @@ def check_single_module(
 
         files_scanned += 1
         try:
-            raw_text = ctx.vfs.read_text(entry_uri)
-        except (UnicodeDecodeError, ValueError, YscbError) as exc:
+            raw_bytes = ctx.vfs.read_bytes(entry_uri)
+        except (ValueError, YscbError) as exc:
             _emit_finding(
                 CheckFinding("SYNTAX_ERROR", "QUALITY", f"Unreadable or non-UTF-8 Python source file: {exc}", 0),
                 mod_id=mod_id,
@@ -1088,26 +1126,65 @@ def check_single_module(
                 issues=issues,
             )
             continue
-        tree, syn_findings = check_file_syntax(raw_text, rel_posix)
-        for finding in syn_findings:
-            _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
-        if tree is None:
-            continue
-        if parts and parts[0] == "tests":
-            if parts[-1].startswith("test_"):
-                for finding in audit_test_base_classes(tree):
+        is_test_dir = bool(parts) and parts[0] == "tests"
+        is_test_unit = is_test_dir and parts[-1].startswith("test_")
+        cache_key: Optional[tuple[object, ...]] = None
+        if py_audit_cache is not None:
+            content_sig = hashlib.blake2b(raw_bytes, digest_size=16).hexdigest()
+            if is_test_dir:
+                cache_key = ("test", rel_posix, is_test_unit, content_sig)
+            else:
+                cache_key = (
+                    "src",
+                    mod_id,
+                    rel_posix,
+                    content_sig,
+                    is_tier0,
+                    own_top_names,
+                    declared_dep_pkgs,
+                    sibling_pkgs,
+                    declared_pip_pkgs,
+                )
+            cached_findings = py_audit_cache.get(cache_key)
+            if cached_findings is not None:
+                for finding in cached_findings:
                     _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
+                continue
+        try:
+            raw_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            _emit_finding(
+                CheckFinding("SYNTAX_ERROR", "QUALITY", f"Unreadable or non-UTF-8 Python source file: {exc}", 0),
+                mod_id=mod_id,
+                file_path=rel_posix,
+                policy=policy,
+                issues=issues,
+            )
             continue
-        audit_ctx = SourceAuditContext(
-            module_id=mod_id,
-            rel_posix=rel_posix,
-            declared_dep_pkgs=declared_dep_pkgs,
-            is_tier0=is_tier0,
-            own_top_names=own_top_names,
-            sibling_pkg_names=sibling_pkgs,
-            declared_pip_pkgs=declared_pip_pkgs,
-        )
-        for finding in audit_python_source(raw_text, tree, audit_ctx):
+
+        file_findings: list[CheckFinding] = []
+        tree, syn_findings = check_file_syntax(raw_text, rel_posix)
+        file_findings.extend(syn_findings)
+        if tree is not None:
+            if is_test_dir:
+                if is_test_unit and "unittest" in raw_text:
+                    file_findings.extend(audit_test_base_classes(tree))
+            else:
+                audit_ctx = SourceAuditContext(
+                    module_id=mod_id,
+                    rel_posix=rel_posix,
+                    declared_dep_pkgs=declared_dep_pkgs,
+                    is_tier0=is_tier0,
+                    own_top_names=own_top_names,
+                    sibling_pkg_names=sibling_pkgs,
+                    declared_pip_pkgs=declared_pip_pkgs,
+                )
+                file_findings.extend(audit_python_source(raw_text, tree, audit_ctx))
+        if py_audit_cache is not None and cache_key is not None:
+            if len(py_audit_cache) >= _PY_AUDIT_CACHE_MAX_ENTRIES:
+                py_audit_cache.clear()
+            py_audit_cache[cache_key] = tuple(file_findings)
+        for finding in file_findings:
             _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
 
     contract_checked = False
@@ -1134,6 +1211,7 @@ def check_single_module(
             frozenset(contributes_targets),
             policy,
             issues,
+            preloaded_validators=preloaded_validators,
         )
 
     fail_count = sum(1 for item in issues if item.severity == CheckSeverity.FAIL.value)
@@ -1150,7 +1228,12 @@ def check_single_module(
     )
 
 
-def check_modules(ctx: TaskContext, req: CheckModuleInput) -> CheckModuleOutput:
+def check_modules(
+    ctx: TaskContext,
+    req: CheckModuleInput,
+    *,
+    py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]] = None,
+) -> CheckModuleOutput:
     """入 TaskContext 與 CheckModuleInput -> 單一或全量靜態/契約檢查 -> 回 CheckModuleOutput。"""
     clean_name = req.name.strip() if isinstance(req.name, str) else ""
     if bool(clean_name) == bool(req.all):
@@ -1160,7 +1243,8 @@ def check_modules(ctx: TaskContext, req: CheckModuleInput) -> CheckModuleOutput:
             remediation="Run 'yscb dev check <module>' or 'yscb dev check --all'.",
         )
     check_cfg = ctx.load_config(DevConfig).check
-    _ = validate_check_config(check_cfg)
+    overrides, severities = validate_check_config(check_cfg)
+    validated_policy = _ValidatedCheckPolicy(overrides=overrides, severities=severities)
     discovered = discover_source_modules(ctx)
     sibling_set = frozenset(discovered)
 
@@ -1172,6 +1256,19 @@ def check_modules(ctx: TaskContext, req: CheckModuleInput) -> CheckModuleOutput:
             )
         total_mods = len(discovered)
         reports: list[ModuleCheckReport] = []
+        shared_top_cache: dict[str, frozenset[str]] = {}
+        shared_sc_cache: dict[str, Optional[Mapping[str, object]]] = {}
+        preloaded_vals: Optional[tuple[CheckValidatorContribution, ...]] = None
+        if not req.static_only:
+            try:
+                agg = ctx.load_contributes()
+                preloaded_vals = (
+                    agg.decode_point("check_validators", tuple[CheckValidatorContribution, ...])
+                    if agg.has_point("check_validators")
+                    else ()
+                )
+            except YscbError:
+                preloaded_vals = None
         for idx, mod_id in enumerate(discovered):
             ctx.report_progress(
                 ProgressEvent(phase="check", completed=idx, total=total_mods, message=f"checking {mod_id}")
@@ -1184,6 +1281,11 @@ def check_modules(ctx: TaskContext, req: CheckModuleInput) -> CheckModuleOutput:
                     strict=req.strict,
                     sibling_modules=sibling_set,
                     check_config=check_cfg,
+                    validated_policy=validated_policy,
+                    shared_top_names_cache=shared_top_cache,
+                    shared_schema_cache=shared_sc_cache,
+                    py_audit_cache=py_audit_cache,
+                    preloaded_validators=preloaded_vals,
                 )
             )
         ctx.report_progress(
@@ -1205,5 +1307,7 @@ def check_modules(ctx: TaskContext, req: CheckModuleInput) -> CheckModuleOutput:
         strict=req.strict,
         sibling_modules=sibling_set,
         check_config=check_cfg,
+        validated_policy=validated_policy,
+        py_audit_cache=py_audit_cache,
     )
     return CheckModuleOutput(reports=(rep,), strict=req.strict)

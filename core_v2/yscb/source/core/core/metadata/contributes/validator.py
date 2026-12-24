@@ -234,8 +234,24 @@ _CTB_PRESERVED_EXTRA_KEYS: Final[tuple[str, ...]] = (
 )
 
 
+_CTB_NON_DESC_EXTRA_KEYS: Final[tuple[str, ...]] = tuple(
+    sorted(k for k in _CTB_PRESERVED_EXTRA_KEYS if k != "description")
+)
+
+
 def ctb_deref_schema_info(schema: JsonObject, defs: JsonObject) -> CtbDerefResult:
     """接收 schema 與 defs -> 無鎖追蹤 $defs 鏈並覆疊外層保留標註（零 I/O） -> 回傳 CtbDerefResult，斷鏈或循環設 has_unresolved_ref=True 不拋錯。"""
+    if "$ref" not in schema:
+        ek_items: list[tuple[str, str]] = []
+        for k in _CTB_NON_DESC_EXTRA_KEYS:
+            if k in schema:
+                ek_items.append((k, ctb_canonical_json_key(schema[k])))
+        return CtbDerefResult(
+            resolved=schema,
+            base_target=schema,
+            extras_key=tuple(ek_items) if ek_items else (),
+            has_unresolved_ref=False,
+        )
     cur: JsonObject = schema
     seen_refs: set[str] = set()
     outer_extras: MutableJsonObject = {}

@@ -121,6 +121,36 @@ def build_normalized_matrix(blobs: Sequence[bytes], dim: int) -> object:
         return tuple(rows_py)
 
 
+def patch_normalized_matrix(
+    old_matrix: object,
+    keep_mask: Sequence[bool],
+    new_blobs: Sequence[bytes],
+    dim: int,
+) -> object:
+    """Incrementally drop replaced file rows via keep_mask and append newly L2-normalized rows."""
+    if dim <= 0:
+        return ()
+    new_mat = build_normalized_matrix(new_blobs, dim) if new_blobs else None
+    try:
+        import numpy as np
+
+        if isinstance(old_matrix, np.ndarray):
+            mask_arr = np.asarray(keep_mask, dtype=np.bool_)
+            kept = old_matrix[mask_arr]
+            if new_mat is None:
+                return kept if kept.shape[0] > 0 else ()
+            if isinstance(new_mat, np.ndarray):
+                if kept.shape[0] == 0:
+                    return new_mat
+                return np.vstack((kept, new_mat))
+    except ImportError:
+        pass
+    kept_py = [row for row, keep in zip(old_matrix, keep_mask) if keep] if isinstance(old_matrix, tuple) else []
+    if isinstance(new_mat, tuple):
+        kept_py.extend(new_mat)
+    return tuple(kept_py)
+
+
 def rank_normalized_matrix(
     query_vec: Sequence[float],
     symbol_ids: Sequence[str],
@@ -146,7 +176,11 @@ def rank_normalized_matrix(
             q_arr = q_arr / q_norm
             idx_source: Optional[np.ndarray] = None
             if mask is not None:
-                mask_arr = np.asarray(mask, dtype=np.bool_)
+                mask_arr = (
+                    mask
+                    if (isinstance(mask, np.ndarray) and mask.dtype == np.bool_)
+                    else np.asarray(mask, dtype=np.bool_)
+                )
                 if mask_arr.shape != (n,):
                     return ()
                 active_idx = np.flatnonzero(mask_arr)

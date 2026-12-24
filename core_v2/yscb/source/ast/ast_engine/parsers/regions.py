@@ -3,13 +3,50 @@
 from __future__ import annotations
 
 import bisect
-from collections.abc import Callable
-from typing import Optional
+from collections.abc import Callable, Sequence
+import re
+from types import ModuleType
+from typing import Final, Optional
 
 from ..grammar_registry import GrammarRegistry, RegisteredLanguage, parse_tree_bytes, run_query_matches
 from ..models import JsonScalar, Span, SyntaxRegion, make_span_from_points
 
-_INLINE_HOST_NODE_TYPES: frozenset[str] = frozenset({"inline", "pipe_table_cell"})
+_INLINE_HOST_NODE_TYPES: Final[frozenset[str]] = frozenset({"inline", "pipe_table_cell"})
+_REGION_CAP_RE: Final[re.Pattern[str]] = re.compile(r"@region\.([A-Za-z0-9_]+)")
+_FAST_MD_INLINE_KINDS: Final[frozenset[str]] = frozenset({"code_span", "link_destination", "html_tag"})
+_TS_CACHE: list[ModuleType] = []
+
+
+def _get_ts() -> ModuleType:
+    if not _TS_CACHE:
+        import tree_sitter as ts
+
+        _TS_CACHE.append(ts)
+    return _TS_CACHE[0]
+
+
+def _extract_declared_region_kinds(query_sources: Sequence[str]) -> frozenset[str]:
+    found: set[str] = set()
+    for q_src in query_sources:
+        if q_src:
+            found.update(_REGION_CAP_RE.findall(q_src))
+    return frozenset(found)
+
+
+def _inline_slice_may_match(
+    slice_bytes: bytes,
+    *,
+    need_code: bool,
+    need_link: bool,
+    need_html: bool,
+) -> bool:
+    if need_code and b"`" in slice_bytes:
+        return True
+    if need_html and b"<" in slice_bytes:
+        return True
+    if need_link and b"](" in slice_bytes:
+        return True
+    return False
 
 
 def _build_line_starts(source_bytes: bytes) -> list[int]:
@@ -41,24 +78,34 @@ def _extract_regions_single_layer(
     line_starts: list[int],
     byte_offset: int,
     kinds_filter: frozenset[str],
+    *,
+    precompiled: Optional[Sequence[tuple[object, object]]] = None,
 ) -> list[SyntaxRegion]:
-    import tree_sitter as ts
+    ts = _get_ts()
 
     if not isinstance(root_node, ts.Node):
         return []
     regions: list[SyntaxRegion] = []
     seen_keys: set[tuple[str, int, int]] = set()
-    for q_src in query_sources:
-        if not q_src.strip():
-            continue
-        compiled_q = registry.get_compiled_query(grammar_ref, q_src) if grammar_ref else None
-        query_obj, matches = run_query_matches(
-            ts_lang,
-            q_src,
-            root_node,
-            compiled_query=compiled_q,
-            grammar_ref=grammar_ref,
-        )
+    query_pairs: list[tuple[object, list[tuple[int, dict[str, list[object]]]]]] = []
+    if precompiled is not None:
+        for query_obj, cursor_obj in precompiled:
+            raw_matches = cursor_obj.matches(root_node)
+            query_pairs.append((query_obj, list(raw_matches)))
+    else:
+        for q_src in query_sources:
+            if not q_src.strip():
+                continue
+            compiled_q = registry.get_compiled_query(grammar_ref, q_src) if grammar_ref else None
+            query_obj, matches = run_query_matches(
+                ts_lang,
+                q_src,
+                root_node,
+                compiled_query=compiled_q,
+                grammar_ref=grammar_ref,
+            )
+            query_pairs.append((query_obj, matches))
+    for query_obj, matches in query_pairs:
         if not isinstance(query_obj, ts.Query):
             continue
         for pat_idx, cap_map in matches:
@@ -178,7 +225,7 @@ def extract_regions_from_tree(
     primary_grammar_ref: str = "",
 ) -> tuple[SyntaxRegion, ...]:
     """Extract primary and optional dual-layer inline SyntaxRegions ordered outer-first with parent_index."""
-    import tree_sitter as ts
+    ts = _get_ts()
 
     kinds_filter = frozenset(k.strip() for k in kinds if k.strip())
     line_starts = _build_line_starts(source_bytes)
@@ -187,48 +234,73 @@ def extract_regions_from_tree(
 
     primary_queries = tuple(query_loader(str(u)) for u in lang.spec.region_query_files)
     if primary_queries:
-        collected.extend(
-            _extract_regions_single_layer(
-                registry,
-                eff_primary_ref,
-                primary_ts_lang,
-                primary_queries,
-                primary_root,
-                source_bytes,
-                line_starts,
-                0,
-                kinds_filter,
+        primary_kinds = _extract_declared_region_kinds(primary_queries)
+        if not kinds_filter or not primary_kinds or not kinds_filter.isdisjoint(primary_kinds):
+            collected.extend(
+                _extract_regions_single_layer(
+                    registry,
+                    eff_primary_ref,
+                    primary_ts_lang,
+                    primary_queries,
+                    primary_root,
+                    source_bytes,
+                    line_starts,
+                    0,
+                    kinds_filter,
+                )
             )
-        )
 
     inline_spec = lang.spec.inline
     if inline_spec is not None and inline_spec.grammar and inline_spec.region_query_files and isinstance(primary_root, ts.Node):
-        inline_ts_lang = registry.load_ts_language(inline_spec.grammar)
-        inline_parser = registry.get_parser(inline_spec.grammar)
         inline_queries = tuple(query_loader(str(u)) for u in inline_spec.region_query_files)
-        stack: list[ts.Node] = [primary_root]
-        while stack:
-            nd = stack.pop()
-            if nd.type in _INLINE_HOST_NODE_TYPES:
-                slice_bytes = source_bytes[nd.start_byte : nd.end_byte]
-                if slice_bytes:
-                    inline_tree = parse_tree_bytes(inline_ts_lang, slice_bytes, parser=inline_parser)
-                    if isinstance(inline_tree, ts.Tree):
-                        collected.extend(
-                            _extract_regions_single_layer(
-                                registry,
-                                inline_spec.grammar,
-                                inline_ts_lang,
-                                inline_queries,
-                                inline_tree.root_node,
-                                source_bytes,
-                                line_starts,
-                                nd.start_byte,
-                                kinds_filter,
-                            )
+        inline_kinds = _extract_declared_region_kinds(inline_queries)
+        if not kinds_filter or not inline_kinds or not kinds_filter.isdisjoint(inline_kinds):
+            inline_ts_lang = registry.load_ts_language(inline_spec.grammar)
+            inline_parser = registry.get_parser(inline_spec.grammar)
+            precompiled_inline: list[tuple[object, object]] = []
+            for q_src in inline_queries:
+                if not q_src.strip():
+                    continue
+                cq = registry.get_compiled_query(inline_spec.grammar, q_src)
+                if isinstance(cq, ts.Query):
+                    precompiled_inline.append((cq, ts.QueryCursor(cq)))
+            use_fast_byte_guard = bool(inline_kinds) and inline_kinds.issubset(_FAST_MD_INLINE_KINDS)
+            wanted_inline = (inline_kinds & kinds_filter) if kinds_filter else inline_kinds
+            need_code = "code_span" in wanted_inline
+            need_link = "link_destination" in wanted_inline
+            need_html = "html_tag" in wanted_inline
+            stack: list[ts.Node] = [primary_root]
+            while stack:
+                nd = stack.pop()
+                if nd.type in _INLINE_HOST_NODE_TYPES:
+                    slice_bytes = source_bytes[nd.start_byte : nd.end_byte]
+                    if slice_bytes and (
+                        not use_fast_byte_guard
+                        or _inline_slice_may_match(
+                            slice_bytes,
+                            need_code=need_code,
+                            need_link=need_link,
+                            need_html=need_html,
                         )
-                continue
-            for ch in reversed(nd.named_children):
-                stack.append(ch)
+                    ):
+                        inline_tree = parse_tree_bytes(inline_ts_lang, slice_bytes, parser=inline_parser)
+                        if isinstance(inline_tree, ts.Tree):
+                            collected.extend(
+                                _extract_regions_single_layer(
+                                    registry,
+                                    inline_spec.grammar,
+                                    inline_ts_lang,
+                                    inline_queries,
+                                    inline_tree.root_node,
+                                    source_bytes,
+                                    line_starts,
+                                    nd.start_byte,
+                                    kinds_filter,
+                                    precompiled=precompiled_inline,
+                                )
+                            )
+                    continue
+                for ch in reversed(nd.named_children):
+                    stack.append(ch)
 
     return _assign_parent_indices(collected)

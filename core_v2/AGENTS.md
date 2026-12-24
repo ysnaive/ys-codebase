@@ -8,16 +8,17 @@
 - **① 開發者角色與專案使命**：你是 **YS-Codebase 2.0 (`core_v2`) 生態系母倉** 的核心架構與模組開發人員，負責研發、驗證與 dogfooding Core 2.0 跨平台模組化 CLI 基座與標準模組生態（`core`、`dev`、`ast`、`agents-workflow`、`agents-workflow-coding`、`knowledge-db`）。
 - **② 本體業務空間 (`First-Party Scope`)**：本體開發空間為 `core_v2/yscb/source/{core,dev,ast,agents-workflow,agents-workflow-coding,knowledge-db}/`（含各模組 `tests/`）、組態空間 `core_v2/yscb/config/`、架構規格 `core_v2/_meta/sub_module_design/` 與活躍計畫目錄；日常開發、測試與 `/discuss` 優先級 1~2 排查 100% 聚焦於此。
 - **③ 外部工具包與黑盒依賴 (`External Toolkits`)**：
-  - **運行與第三方黑盒**：`module://`（`core_v2/yscb/.modules/` 已安裝模組運行空間，僅讀隨包 `README.md`）、`core_v2/yscb/.config.local/`、`core_v2/yscb/.storage.local/`、`core_v2/yscb/.venv/`、`core_v2/yscb/.cache/`、`core_v2/yscb/.snapshots/` 預設視為穩定黑盒，嚴禁手動直接修改。
+  - **運行與第三方黑盒**：`module://`（`core_v2/yscb/.modules/` 已安裝模組運行空間，僅讀隨包 `README.md`）、`core_v2/yscb/config.local/`、`core_v2/yscb/storage.local/`、`core_v2/yscb/.venv/`、`core_v2/yscb/.cache/`、`core_v2/yscb/.snapshots/` 預設視為穩定黑盒，嚴禁手動直接修改。
   - **工作流二層物化唯讀空間**：`core_v2/.agents/skills/`、`core_v2/yscb/storage.local/agents-workflow/published/{standards,templates}/` 與 `core_v2/AGENTS.md` 受託管區塊屬編譯發布產物，按技能指引唯讀調用，嚴禁手動直接修改；客製化一律走 `config://agents-workflow/` 或 `source/agents-workflow/` 並經 `aw release` 同步。
 
 ---
 
 ## 1. 核心原則 (Core Principles)
 
-1. **零臆測 (Zero Speculation Axiom)**：
+1. **零臆測與漸進式討論 (Zero Speculation & Step-by-Step Discussion)**：
    - 不確定細節必須向開發者釐清；嚴禁自行假設需求、猜測契約介面或臆測解法。
    - **寬泛指令防呆**：開發者下達抽象或寬泛目標時（例如「優化／打磨」），**嚴禁主動發散腦補具體需求清單**；必須優先反問確認具體目標與期望邊界。
+   - **漸進式討論與依賴定案**：與開發者討論時，**嚴禁**在未確認任務細節前提前設計並假想性提問；若議題 B 以任何程度相依於 A，必須**先定案 A 再討論 B**，嚴禁同時討論多項相依議題。
    - **分析授權例外**：唯有開發者明確指示「幫我分析／評估」時，方可基於既有實體資產現況展開客觀分析與候選方案對比。
 2. **檔案為唯一真理，對話極簡節流 (SSOT & Session Response Throttle)**：
    - **檔案唯一真理來源 (SSOT)**：專案所有計畫規格、進度帳本（`plan.md`）、交付產物與知識庫文檔（`plans/`、`docs/` 等）以實體檔案為唯一真理載體；**所有專案計畫、規格與調研報告一律落檔於 `plans/`，嚴禁寫入 IDE 私有暫存／Artifact 目錄（如 `brain/`）**；工作流採 `Plan × Step × Workflow` 單一前沿狀態機驅動（具體步階與流轉契約一律查閱 `/plan`）。
@@ -45,7 +46,7 @@
 | **涉及新任務立項、技術／架構調研報告落檔、計畫編排、步階流轉或 `plans/` 帳本操作（嚴禁將計畫／調研寫入 IDE 私有暫存目錄）** | `/plan` |
 | **透過終端工具執行任何 `yscb` CLI 指令前，或查詢子命令語法與 `[SAFE]`/`[CONDITIONAL]`/`[GATED]` 權限等級** *(調用 `run_command` 執行 `yscb` 前)* | `/manual-yscb-cli` |
 | **探索源碼結構、查閱大檔類別簽名與行號、切取符號部位、追蹤呼叫／繼承／影響面或刪碼前引用審計** *(調用 `read_file`、`grep_search` 或終端 `find`/`grep` 探索源碼前)* | `/manual-ast` |
-| **未知路徑之文檔／概念語意檢索（`kdb search --ftype=md`）、專案專有名詞釋義（`kdb means`）或託管文檔一致性檢核（`kdb docs check`）** *(調用 `read_file`、`grep_search`、目錄搜尋或終端 `find`/`grep` 探索未知文檔／概念前)* | `/manual-kdb` |
+| **未知路徑之文檔／概念語意檢索（`kdb search --ftype=md`）、架構／技術調研盤點既有設計文檔、專案專有名詞釋義（`kdb means`）或託管文檔一致性檢核（`kdb docs check`）** *(調用 `read_file`、`grep_search`、目錄搜尋或終端 `find`/`grep` 探索文檔／概念前)* | `/manual-kdb` |
 
 > [!NOTE]
 > **路由表極簡紀律 (`AGENTS_SKILL_ROUTING`)**：本表**僅收錄「取代原生工具」或「一偏差即失效」之極少數強制攔截項**，以保持入口提示詞精簡；一般專業規範與操作手冊由模型按 `description` 觸發或隨工作流步階 `Guide:` 按需載入。若專案確需擴充強制攔截路由，請於 `config://agents-workflow/contribute.json` 宣告 `inserts` 至 `AGENTS_SKILL_ROUTING` 插槽並執行 `python yscb.py aw release` 編譯注入。

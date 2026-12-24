@@ -23,7 +23,14 @@ from .models import (
 
 _METHOD_KINDS: frozenset[str] = frozenset({"function", "method", "constructor"})
 _FIELD_KINDS: frozenset[str] = frozenset({"field", "property", "constant", "variable", "event", "macro"})
+_PROPERTY_KINDS: frozenset[str] = frozenset({"property"})
 _TYPE_KINDS: frozenset[str] = frozenset({"class", "struct", "interface", "enum", "type_alias", "union", "namespace", "subcircuit"})
+_CATEGORY_KIND_SETS: Mapping[str, frozenset[str]] = {
+    "methods": _METHOD_KINDS,
+    "fields": _FIELD_KINDS,
+    "properties": _PROPERTY_KINDS,
+    "types": _TYPE_KINDS,
+}
 
 
 def _node_visibility_and_mods(node: SymbolNode) -> tuple[str, tuple[str, ...]]:
@@ -57,11 +64,8 @@ def _matches_outline_filters(node: SymbolNode, req: OutlineInput) -> bool:
         if req.binding == "non-static" and is_static:
             return False
     if req.kind is not None:
-        if req.kind == "methods" and node.kind not in _METHOD_KINDS:
-            return False
-        if req.kind == "fields" and node.kind not in _FIELD_KINDS:
-            return False
-        if req.kind == "types" and node.kind not in _TYPE_KINDS:
+        cats = tuple(p.strip() for p in req.kind.split(",") if p.strip())
+        if not any(node.kind in _CATEGORY_KIND_SETS.get(c, frozenset()) for c in cats):
             return False
     return True
 

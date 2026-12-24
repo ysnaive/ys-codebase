@@ -41,6 +41,7 @@ from core.filesystem.vfs import (
     build_standard_mount_rules,
 )
 from core.foundation import (
+    IS_WINDOWS,
     DailyEventRecord,
     DataclassCodec,
     ErrorCode,
@@ -1004,88 +1005,70 @@ def _create_workspace_services_factory_impl(
     eff_cfg = config_store if config_store is not None else ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
 
     cached_surface_stat: list[tuple[bytes, str]] = []
+    cached_cfg_fp_entry: list[tuple[bytes, str]] = []
 
     def _stat_surface_sig() -> Optional[bytes]:
         now_ns = time.time_ns()
         racy_floor_ns = now_ns - 20_000_000
         sig_h = hashlib.blake2b(digest_size=16)
+        root_str = str(yscb_root)
         for sub_rel in (".modules", "config", "config.local"):
-            raw_top = os.path.join(str(yscb_root), sub_rel)
-            if is_symlink_or_reparse(raw_top):
-                return None
-            sub_hp = try_resolve_contained_subpath(yscb_root, sub_rel)
-            if sub_hp is None or is_symlink_or_reparse(str(sub_hp)):
-                continue
+            raw_top = os.path.join(root_str, sub_rel)
             try:
-                top_st = os.lstat(str(sub_hp))
+                top_st = os.lstat(raw_top)
             except OSError:
                 continue
+            if stat.S_ISLNK(top_st.st_mode) or (IS_WINDOWS and is_symlink_or_reparse(raw_top)):
+                return None
             if not stat.S_ISDIR(top_st.st_mode):
                 return None
             if top_st.st_mtime_ns >= racy_floor_ns:
                 return None
             sig_h.update(f"{sub_rel}:{top_st.st_mtime_ns}:{top_st.st_size}:{top_st.st_ino}:{top_st.st_mode}\n".encode("utf-8"))
             is_mods_tree = sub_rel == ".modules"
-            stack = [(sub_rel, str(sub_hp))]
+            stack: list[tuple[str, str, int]] = [(sub_rel, raw_top, 0)]
             while stack:
-                c_rel, c_dir = stack.pop()
+                c_rel, c_dir, depth = stack.pop()
                 try:
                     with os.scandir(c_dir) as it_c:
                         children = sorted(it_c, key=lambda e: e.name)
                 except OSError:
                     continue
                 for ch in children:
-                    if ch.name.startswith("__pycache__") or (is_mods_tree and ch.name.startswith(".")):
+                    ch_name = ch.name
+                    if ch_name.startswith("__pycache__") or (is_mods_tree and ch_name.startswith(".")):
                         continue
-                    if ch.is_symlink() or is_symlink_or_reparse(ch.path):
-                        return None
+                    try:
+                        if ch.is_symlink() or (IS_WINDOWS and is_symlink_or_reparse(ch.path)):
+                            return None
+                        is_ch_dir = ch.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_mods_tree and not is_ch_dir:
+                        if not ch_name.lower().endswith(".json") or (depth == 1 and ch_name == "tasks.index.json"):
+                            continue
                     try:
                         cst = ch.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    is_ch_dir = stat.S_ISDIR(cst.st_mode)
-                    if is_mods_tree and not is_ch_dir and not ch.name.lower().endswith(".json"):
-                        continue
                     if cst.st_mtime_ns >= racy_floor_ns:
                         return None
-                    ch_rel = f"{c_rel}/{ch.name}"
+                    ch_rel = f"{c_rel}/{ch_name}"
                     sig_h.update(f"{ch_rel}:{cst.st_mtime_ns}:{cst.st_size}:{cst.st_ino}:{cst.st_mode}\n".encode("utf-8"))
-                    if is_ch_dir:
-                        stack.append((ch_rel, ch.path))
-        sp_dir = try_resolve_contained_subpath(yscb_root, "storage.local", "core", "space")
-        if sp_dir is not None and not is_symlink_or_reparse(str(sp_dir)):
-            try:
-                sp_st = os.lstat(str(sp_dir))
-                sp_is_dir = stat.S_ISDIR(sp_st.st_mode)
-            except OSError:
-                sp_is_dir = False
-            if sp_is_dir:
-                for db_name, hdr_len in (("state.db", 100), ("state.db-wal", 32), ("state.db-shm", 136)):
-                    db_p = sp_dir.path / db_name
-                    if is_symlink_or_reparse(str(db_p)):
-                        return None
-                    try:
-                        dst = db_p.lstat()
-                        if dst.st_mtime_ns >= racy_floor_ns:
-                            return None
-                        sig_h.update(f"sp/{db_name}:{dst.st_mtime_ns}:{dst.st_size}:{dst.st_ino}:{dst.st_mode}\n".encode("utf-8"))
-                        if stat.S_ISREG(dst.st_mode):
-                            with db_p.open("rb") as dbf:
-                                sig_h.update(dbf.read(hdr_len))
-                    except OSError:
-                        continue
-        for base_label, base_hp in (("ws", yscb_root), ("host", host_dir)):
+                    if is_ch_dir and (not is_mods_tree or depth < 6):
+                        stack.append((ch_rel, ch.path, depth + 1))
+        for base_label, base_str in (("ws", root_str), ("host", str(host_dir))):
             for fn in ("yscb.config.json", "yscb.config.local.json"):
-                fp_cand = base_hp.path / fn
-                if is_symlink_or_reparse(str(fp_cand)):
-                    return None
+                fp_cand = os.path.join(base_str, fn)
                 try:
-                    fst = fp_cand.lstat()
-                    if fst.st_mtime_ns >= racy_floor_ns:
-                        return None
-                    sig_h.update(f"{base_label}/{fn}:{fst.st_mtime_ns}:{fst.st_size}:{fst.st_ino}:{fst.st_mode}\n".encode("utf-8"))
+                    fst = os.lstat(fp_cand)
                 except OSError:
                     continue
+                if stat.S_ISLNK(fst.st_mode) or (IS_WINDOWS and is_symlink_or_reparse(fp_cand)):
+                    return None
+                if fst.st_mtime_ns >= racy_floor_ns:
+                    return None
+                sig_h.update(f"{base_label}/{fn}:{fst.st_mtime_ns}:{fst.st_size}:{fst.st_ino}:{fst.st_mode}\n".encode("utf-8"))
         return sig_h.digest()
 
     def _compute_modules_surface_fingerprint() -> tuple[str, Optional[bytes]]:
@@ -1096,7 +1079,7 @@ def _create_workspace_services_factory_impl(
         hash_workspace_surface_trees(
             h.update,
             yscb_root,
-            include_space_db=True,
+            include_space_db=False,
             include_tasks_index=False,
         )
         raw_digest = h.hexdigest()[:24]
@@ -1260,13 +1243,23 @@ def _create_workspace_services_factory_impl(
                 is_racy = cur_cached_sig is None
                 if prev_sig is None or cur_cached_sig is None or cur_cached_sig != prev_sig:
                     eff_cfg.reload()
-                cfg_fp = eff_cfg.fingerprint()
+                    cfg_fp = eff_cfg.fingerprint()
+                    if cur_cached_sig is not None:
+                        cached_cfg_fp_entry[:] = [(cur_cached_sig, cfg_fp)]
+                    else:
+                        cached_cfg_fp_entry.clear()
+                elif cached_cfg_fp_entry and cached_cfg_fp_entry[0][0] == cur_cached_sig:
+                    cfg_fp = cached_cfg_fp_entry[0][1]
+                else:
+                    cfg_fp = eff_cfg.fingerprint()
+                    cached_cfg_fp_entry[:] = [(cur_cached_sig, cfg_fp)]
                 base_fp = f"{cfg_fp}:{mods_fp}"
                 fp = f"{base_fp}:{eff_dial or ''}:{eff_raw_env_loc or ''}"
             if is_racy:
                 cache.clear()
                 cached_hub_agg.clear()
                 cached_locale_dicts.clear()
+                cached_cfg_fp_entry.clear()
                 active_base_fp[0] = ""
                 pinned_inj_refs.clear()
             else:

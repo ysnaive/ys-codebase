@@ -17,7 +17,7 @@ __pycache__/
 # [agents-workflow]
 /.agents/skills/auto/
 /.agents/skills/blind-subagent/
-/.agents/skills/code-optimizer/
+/.agents/skills/code-audit/
 /.agents/skills/context-init/
 /.agents/skills/continue/
 /.agents/skills/discuss/
@@ -31,11 +31,11 @@ __pycache__/
 /.agents/skills/plan/
 /.agents/skills/queue/
 /.agents/skills/roadmap/
+/.agents/skills/skill-audit/
 /.agents/skills/skill-creator/
-/.agents/skills/skill-optimizer/
 /.agents/skills/standards-docs/
 /.agents/skills/standards-testing/
-/.agents/skills/test-optimizer/
+/.agents/skills/test-audit/
 /.agents/skills/todo/
 /.agents/skills/workflow-batch/
 /.agents/skills/workflow-code-full/

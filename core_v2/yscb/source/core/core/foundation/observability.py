@@ -577,15 +577,19 @@ def _write_all_fd(fd: int, payload: bytes) -> None:
         written += n_bytes
 
 
+def _is_symlink_stat(st: os.stat_result) -> bool:
+    """輸入前提：`st` 為已取得之 `os.lstat` 結果。核心轉換：免二次系統呼叫判定是否為符號連結或 Windows 重解析點。回傳保證：回傳純 `bool`。"""
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if IS_WINDOWS:
+        return bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    return False
+
+
 def _is_symlink_path(target: Path) -> bool:
     """輸入前提：`target` 為待檢 `Path`。核心轉換與 I/O：檢查是否為符號連結或 Windows 重解析點（含 Junction）。回傳保證與拋錯條件：命中回傳 `True`，不存在或安全回傳 `False`。"""
     try:
-        if os.path.islink(target):
-            return True
-        if IS_WINDOWS:
-            st = os.lstat(target)
-            return bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-        return False
+        return _is_symlink_stat(os.lstat(target))
     except OSError:
         return False
 
@@ -593,18 +597,20 @@ def _is_symlink_path(target: Path) -> bool:
 def _ensure_log_parent_dir(parent_dir: Path, *, create_missing: bool) -> None:
     """輸入前提：`parent_dir` 為目標父目錄 `Path`，`create_missing` 控制是否以 `0o700` 建立缺失目錄。核心轉換與 I/O：檢查現存祖先目錄皆非符號連結（豁免合法 POSIX 根別名），再按需建立缺失目錄。回傳保證與拋錯條件：通過回傳 `None`；偵測到符號連結或非目錄節點時拋出 `YscbError(ErrorCode.ACCESS_DENIED, ...)`。"""
     chain = (*reversed(parent_dir.parents[:-1]), parent_dir) if parent_dir.parents else ()
+    parent_exists = bool(chain)
     for anc in chain:
         try:
             a_st = os.lstat(anc)
         except FileNotFoundError:
+            parent_exists = False
             break
-        if _is_symlink_path(anc):
+        if _is_symlink_stat(a_st):
             if is_allowed_posix_root_symlink(anc):
                 continue
             raise YscbError(ErrorCode.ACCESS_DENIED, f"LogRotator refuses symlinked ancestor directory: {anc}")
         if not stat.S_ISDIR(a_st.st_mode):
             raise YscbError(ErrorCode.ACCESS_DENIED, f"LogRotator ancestor is not a directory: {anc}")
-    if create_missing:
+    if create_missing and not parent_exists:
         os.makedirs(parent_dir, mode=0o700, exist_ok=True)
 
 
@@ -616,7 +622,7 @@ def _verify_log_target(target: Path, *, verify_parent: bool = True) -> Optional[
         st = os.lstat(target)
     except FileNotFoundError:
         return None
-    if _is_symlink_path(target) or not stat.S_ISREG(st.st_mode):
+    if _is_symlink_stat(st) or not stat.S_ISREG(st.st_mode):
         raise YscbError(ErrorCode.ACCESS_DENIED, f"LogRotator refuses symlink or non-regular file: {target}")
     return st
 
@@ -939,22 +945,30 @@ class LogRotator:
                 if in_place_keep is None and self._max_lines is not None and self._max_history_files == 0:
                     in_place_keep = self._max_lines
 
-                cur_size, needs_nl = _file_needs_newline_repair(target, verify_parent=False)
-                if in_place_keep is None and cur_size > 0:
-                    exceeds_bytes = (cur_size + (1 if needs_nl else 0) + len(encoded_line)) > self._max_bytes
+                target_st = _verify_log_target(target, verify_parent=False)
+                if in_place_keep is None and target_st is not None and target_st.st_size > 0:
+                    cur_size = target_st.st_size
+                    line_len = len(encoded_line)
+                    if (cur_size + line_len) > self._max_bytes:
+                        exceeds_bytes = True
+                    elif (cur_size + 1 + line_len) > self._max_bytes:
+                        _, needs_nl = _file_needs_newline_repair(target, verify_parent=False)
+                        exceeds_bytes = needs_nl
+                    else:
+                        exceeds_bytes = False
                     exceeds_lines = (
                         self._max_lines is not None
                         and len(_read_lf_lines_strict(target, verify_parent=False)) >= self._max_lines
                     )
                     if exceeds_bytes or exceeds_lines:
                         self._rotate_history_files_locked()
+                        _verify_log_target(target, verify_parent=False)
 
-                _verify_log_target(target, verify_parent=False)
                 append_flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | (os.O_BINARY if IS_WINDOWS else 0)
                 fd = _open_append_fd_retry(target, append_flags)
                 try:
                     os.set_inheritable(fd, False)
-                    fd_size = os.fstat(fd).st_size
+                    fd_size = os.lseek(fd, 0, os.SEEK_END)
                     fd_needs_nl = False
                     if fd_size > 0:
                         os.lseek(fd, fd_size - 1, os.SEEK_SET)
@@ -962,7 +976,7 @@ class LogRotator:
                         fd_needs_nl = bool(last_b) and last_b != b"\n"
                     write_bytes = (b"\n" + encoded_line) if fd_needs_nl else encoded_line
                     _write_all_fd(fd, write_bytes)
-                    new_size = os.fstat(fd).st_size
+                    new_size = os.lseek(fd, 0, os.SEEK_END) if in_place_keep is not None else 0
                 finally:
                     os.close(fd)
 

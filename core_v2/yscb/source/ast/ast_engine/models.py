@@ -2,11 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Final
-
-from core.surface.sdk import TaskRef
-from core.surface.sdk.advanced import TaskId
-
 from yscb.ast.sdk import (
     AST_CLEAN_REF,
     AST_EXTENSION_POINTS,
@@ -72,6 +67,7 @@ from yscb.ast.sdk import (
     SymbolDetail,
     SymbolFoldingSpec,
     SymbolNode,
+    AST_CATCH_UP_SYNC_REF,
     SyncInput,
     SyncOutput,
     SyntaxRegion,
@@ -83,11 +79,6 @@ from yscb.ast.sdk import (
     VisibilityFilter,
     VisibilityRulesSpec,
     parse_selector,
-)
-
-
-AST_CATCH_UP_SYNC_REF: Final[TaskRef[SyncInput, SyncOutput]] = TaskRef(
-    TaskId("ast.catch_up_sync"), SyncInput, SyncOutput
 )
 
 

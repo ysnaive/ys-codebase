@@ -55,10 +55,6 @@ class ParsedMacroInvocation:
     branches: tuple[MacroSpanBranch, ...] = ()
 
 
-def _line_number_at(text: str, char_idx: int) -> int:
-    return text.count("\n", 0, char_idx) + 1
-
-
 def _standalone_bounds(text: str, start_char: int, end_char: int) -> tuple[bool, int, int]:
     line_start = text.rfind("\n", 0, start_char) + 1
     nl_pos = text.find("\n", end_char)
@@ -71,8 +67,14 @@ def _standalone_bounds(text: str, start_char: int, end_char: int) -> tuple[bool,
 
 
 def _parse_string_literal(text: str, pos: int) -> tuple[str, int]:
+    start = pos + 1
+    end_q = text.find('"', start)
+    if end_q != -1:
+        raw_slice = text[start:end_q]
+        if "\\" not in raw_slice and "\n" not in raw_slice:
+            return (raw_slice, end_q + 1)
     chars: list[str] = []
-    idx = pos + 1
+    idx = start
     n = len(text)
     while idx < n:
         ch = text[idx]
@@ -125,6 +127,16 @@ def _parse_literal_value(text: str, pos: int) -> tuple[MacroLiteral, int]:
 def _parse_arg_list(text: str, open_paren_pos: int) -> tuple[tuple[MacroLiteral, ...], dict[str, MacroLiteral], int]:
     pos = open_paren_pos + 1
     n = len(text)
+    if pos < n:
+        ch0 = text[pos]
+        if ch0 == ")":
+            return ((), {}, pos + 1)
+        if ch0 == '"':
+            end_q = text.find('"', pos + 1)
+            if end_q != -1 and end_q + 1 < n and text[end_q + 1] == ")":
+                raw_slice = text[pos + 1 : end_q]
+                if "\\" not in raw_slice and "\n" not in raw_slice:
+                    return ((raw_slice,), {}, end_q + 2)
     args: list[MacroLiteral] = []
     kwargs: dict[str, MacroLiteral] = {}
     seen_kw = False
@@ -133,22 +145,24 @@ def _parse_arg_list(text: str, open_paren_pos: int) -> tuple[tuple[MacroLiteral,
             pos += 1
         if pos >= n:
             raise ValueError("Unclosed '(' in macro invocation.")
-        if text[pos] == ")":
+        cur_ch = text[pos]
+        if cur_ch == ")":
             return (tuple(args), kwargs, pos + 1)
-        m_id = _IDENT_RE.match(text, pos)
         is_kw = False
-        if m_id is not None:
-            after_id = m_id.end()
-            while after_id < n and text[after_id] in " \t":
-                after_id += 1
-            if after_id < n and text[after_id] == "=":
-                is_kw = True
-                key = m_id.group(0)
-                if key in kwargs:
-                    raise ValueError(f"Duplicate keyword argument '{key}' in macro invocation.")
-                val, pos = _parse_literal_value(text, after_id + 1)
-                kwargs[key] = val
-                seen_kw = True
+        if cur_ch != '"':
+            m_id = _IDENT_RE.match(text, pos)
+            if m_id is not None:
+                after_id = m_id.end()
+                while after_id < n and text[after_id] in " \t":
+                    after_id += 1
+                if after_id < n and text[after_id] == "=":
+                    is_kw = True
+                    key = m_id.group(0)
+                    if key in kwargs:
+                        raise ValueError(f"Duplicate keyword argument '{key}' in macro invocation.")
+                    val, pos = _parse_literal_value(text, after_id + 1)
+                    kwargs[key] = val
+                    seen_kw = True
         if not is_kw:
             if seen_kw:
                 raise ValueError("Positional argument cannot follow keyword argument in macro invocation.")
@@ -258,10 +272,6 @@ def _resolve_marker_spec(
     return (None, None, None)
 
 
-def _byte_offset_of_char(text: str, char_idx: int) -> int:
-    return len(text[:char_idx].encode("utf-8"))
-
-
 def _extract_body_slice(text: str, prev_m: _RawMarker, next_m: _RawMarker) -> str:
     b_start = prev_m.standalone_end if prev_m.is_standalone else prev_m.end_char
     b_end = next_m.standalone_start if next_m.is_standalone else next_m.start_char
@@ -278,7 +288,7 @@ def parse_macro_invocations(
     """Parse outer-first macro invocations for `stage`, respecting opaque shields and HTML comments."""
     invocations: list[ParsedMacroInvocation] = []
     diags: list[MacroDiagnostic] = []
-    all_names = sorted(specs.keys())
+    all_names: Optional[list[str]] = None
 
     # Active outer span frame: (base_name, spec, is_shield_only, depth, branch_markers)
     active_span: Optional[tuple[str, MacroSpec, bool, int, list[_RawMarker]]] = None
@@ -287,18 +297,36 @@ def parse_macro_invocations(
     pos = 0
     n = len(text)
     call_seq = 0
+    is_ascii = text.isascii() if html_comment_spans else True
+    last_byte_c = 0
+    last_byte_off = 0
+    last_line_c = 0
+    cur_line = 1
 
     while pos < n:
-        m = _MACRO_HEAD_RE.search(text, pos)
-        if m is None:
+        at_pos = text.find("@{", pos)
+        if at_pos == -1:
             break
-        start_c = m.start()
-        if html_comment_spans and byte_offset_in_spans(_byte_offset_of_char(text, start_c), html_comment_spans):
-            pos = m.end()
+        m = _MACRO_HEAD_RE.match(text, at_pos)
+        if m is None:
+            pos = at_pos + 2
             continue
+        start_c = at_pos
+        if html_comment_spans:
+            if is_ascii:
+                b_off = start_c
+            else:
+                last_byte_off += len(text[last_byte_c:start_c].encode("utf-8"))
+                last_byte_c = start_c
+                b_off = last_byte_off
+            if byte_offset_in_spans(b_off, html_comment_spans):
+                pos = m.end()
+                continue
 
         raw_name = m.group(1)
-        line_no = _line_number_at(text, start_c)
+        cur_line += text.count("\n", last_line_c, start_c)
+        last_line_c = start_c
+        line_no = cur_line
         base_name, clause, spec = _resolve_marker_spec(raw_name, specs)
 
         if active_span is not None:
@@ -461,6 +489,8 @@ def parse_macro_invocations(
 
         if spec is None or base_name is None:
             if stage == "stage2":
+                if all_names is None:
+                    all_names = sorted(specs.keys())
                 hint_matches = difflib.get_close_matches(raw_name.split(".", 1)[0], all_names, n=3)
                 hint = f"Did you mean: {', '.join(hint_matches)}?" if hint_matches else f"Registered macros: {', '.join(all_names)}."
                 diags.append(

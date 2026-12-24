@@ -289,30 +289,36 @@ def refine_markdown_items(req: PostParseRefineInput) -> ParseFilesOutput:
                 continue
             if active_fence is not None:
                 continue
+            has_link = "](" in line
+            has_bt = "`" in line
+            if not has_link and not has_bt:
+                continue
             sp = _span_for_lines(raw_bytes, offsets, idx, idx)
             sec_pos = bisect.bisect_right(sec_lines, idx) - 1
             src_id = sec_ids[sec_pos] if sec_pos >= 0 else file_scope_id
-            for m_link in _MD_LINK_RE.finditer(line):
-                tgt = m_link.group(2).strip()
-                if tgt.startswith(("http://", "https://", "mailto:")):
-                    continue
-                ek = (src_id, tgt, idx)
-                if ek not in seen_keys:
-                    seen_keys.add(ek)
-                    new_edges.append(
-                        RelationEdge(src_id, tgt, EdgeKind.REFERENCES, sp, snippet=m_link.group(0)[:120], status=ResolutionStatus.UNRESOLVED)
-                    )
-            for m_bt in _MD_BACKTICK_RE.finditer(line):
-                sym_expr = m_bt.group(1).strip()
-                is_camel = any(c.isupper() for c in sym_expr[1:]) and any(c.islower() for c in sym_expr)
-                if "." not in sym_expr and "_" not in sym_expr and not is_camel:
-                    continue
-                ek = (src_id, sym_expr, idx)
-                if ek not in seen_keys:
-                    seen_keys.add(ek)
-                    new_edges.append(
-                        RelationEdge(src_id, sym_expr, EdgeKind.REFERENCES, sp, snippet=m_bt.group(0)[:120], status=ResolutionStatus.UNRESOLVED)
-                    )
+            if has_link:
+                for m_link in _MD_LINK_RE.finditer(line):
+                    tgt = m_link.group(2).strip()
+                    if tgt.startswith(("http://", "https://", "mailto:")):
+                        continue
+                    ek = (src_id, tgt, idx)
+                    if ek not in seen_keys:
+                        seen_keys.add(ek)
+                        new_edges.append(
+                            RelationEdge(src_id, tgt, EdgeKind.REFERENCES, sp, snippet=m_link.group(0)[:120], status=ResolutionStatus.UNRESOLVED)
+                        )
+            if has_bt:
+                for m_bt in _MD_BACKTICK_RE.finditer(line):
+                    sym_expr = m_bt.group(1).strip()
+                    is_camel = any(c.isupper() for c in sym_expr[1:]) and any(c.islower() for c in sym_expr)
+                    if "." not in sym_expr and "_" not in sym_expr and not is_camel:
+                        continue
+                    ek = (src_id, sym_expr, idx)
+                    if ek not in seen_keys:
+                        seen_keys.add(ek)
+                        new_edges.append(
+                            RelationEdge(src_id, sym_expr, EdgeKind.REFERENCES, sp, snippet=m_bt.group(0)[:120], status=ResolutionStatus.UNRESOLVED)
+                        )
         out_graphs.append(replace(g, root_nodes=eff_roots, outgoing_edges=tuple(new_edges)))
     return ParseFilesOutput(graphs=tuple(out_graphs))
 

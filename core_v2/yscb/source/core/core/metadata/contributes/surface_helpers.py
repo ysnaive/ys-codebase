@@ -16,6 +16,7 @@ from core.filesystem.fs import (
     try_resolve_contained_subpath,
 )
 from core.foundation import (
+    IS_WINDOWS,
     HostPath,
     ModuleId,
     SemanticUri,
@@ -105,10 +106,12 @@ def hash_json_dir_shallow(update_fn: Callable[[bytes], None], tag: str, dir_path
         with os.scandir(dir_path) as it_entries:
             entries = sorted(it_entries, key=lambda e: e.name)
         for ent in entries:
-            if ent.is_symlink() or is_symlink_or_reparse(ent.path):
+            if not ent.name.endswith(".json"):
                 continue
-            if ent.is_file(follow_symlinks=False) and ent.name.endswith(".json"):
-                st_f = os.stat(ent.path, follow_symlinks=False)
+            if ent.is_symlink() or (IS_WINDOWS and is_symlink_or_reparse(ent.path)):
+                continue
+            if ent.is_file(follow_symlinks=False):
+                st_f = ent.stat(follow_symlinks=False)
                 update_fn(f"{tag}:{ent.name}:{st_f.st_mtime_ns}:{st_f.st_size}\n".encode("utf-8", errors="surrogateescape"))
     except OSError:
         pass
@@ -131,17 +134,20 @@ def _hash_module_json_tree_bounded(
         except OSError:
             continue
         for ent in entries:
-            if ent.name.startswith(".") or ent.name == "__pycache__" or ent.is_symlink() or is_symlink_or_reparse(ent.path):
+            ent_name = ent.name
+            if ent_name.startswith(".") or ent_name == "__pycache__":
                 continue
-            rel_posix = f"{rel_pfx}/{ent.name}" if rel_pfx else ent.name
+            if ent.is_symlink() or (IS_WINDOWS and is_symlink_or_reparse(ent.path)):
+                continue
+            rel_posix = f"{rel_pfx}/{ent_name}" if rel_pfx else ent_name
             try:
                 if ent.is_dir(follow_symlinks=False):
                     if depth < 6:
                         stack.append((rel_posix, ent.path, depth + 1))
-                elif ent.name.endswith(".json") and ent.is_file(follow_symlinks=False):
+                elif ent_name.endswith(".json") and ent.is_file(follow_symlinks=False):
                     if not include_tasks_index and rel_posix == "tasks.index.json":
                         continue
-                    st_j = os.stat(ent.path, follow_symlinks=False)
+                    st_j = ent.stat(follow_symlinks=False)
                     update_fn(
                         f"mjson:{mod_name}/{rel_posix}:{st_j.st_mtime_ns}:{st_j.st_size}\n".encode(
                             "utf-8",

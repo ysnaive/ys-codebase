@@ -15,8 +15,8 @@ import zipfile
 from core.surface.sdk import ErrorCode, ProgressEvent, TaskContext, YscbError
 from core.surface.sdk.advanced import JsonValue, ModuleId
 
-from .checker import check_single_module, validate_check_config
-from .discovery import discover_source_modules, is_excluded_rel_path, parse_ignore_patterns
+from .checker import _walk_source_files_pruned, check_single_module, validate_check_config
+from .discovery import discover_source_modules, parse_ignore_patterns
 from .models import (
     CORE_COMPILE_CONTRACTS_REF,
     BuildModuleInput,
@@ -130,18 +130,8 @@ def package_module_zip_bytes(
         ignore_patterns.extend(parse_ignore_patterns(ctx.vfs.read_text(ignore_uri)))
 
     archive_files: dict[str, bytes] = {}
-    prefix = f"{mod_id}/"
-    for entry_uri in ctx.vfs.iter_entries(src_root, recursive=True):
-        st = ctx.vfs.stat(entry_uri)
-        if not st.exists or st.is_dir:
-            continue
-        rel_full = entry_uri.rel_path
-        if not rel_full.startswith(prefix):
-            continue
-        rel_posix = rel_full[len(prefix) :]
-        if not rel_posix or rel_posix in _GENERATED_CONTRACT_PATHS:
-            continue
-        if is_excluded_rel_path(rel_posix, ignore_patterns):
+    for rel_posix, entry_uri in _walk_source_files_pruned(ctx, src_root, mod_id, ignore_patterns):
+        if rel_posix in _GENERATED_CONTRACT_PATHS:
             continue
         archive_files[rel_posix] = ctx.vfs.read_bytes(entry_uri)
 

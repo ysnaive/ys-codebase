@@ -9,8 +9,6 @@ import re
 from types import MappingProxyType
 from typing import Final
 
-from .tokenizer import extract_last_segment
-
 BM25_K1: Final[float] = 1.5
 BM25_B: Final[float] = 0.75
 EXACT_MATCH_BOOST: Final[float] = 2.0
@@ -94,18 +92,22 @@ def score_bm25_candidates(
 
     clean_raw = raw_identifier.strip().lower()
     clean_no_punct = _PUNCT_STRIP_RE.sub("", clean_raw) if clean_raw else ""
-    idf_cache: dict[str, float] = {
-        term: _smooth_idf(stats.total_docs, term_doc_freqs.get(term, 0))
-        for term in query_term_weights
+    clean_is_plain_alnum = bool(clean_raw) and clean_raw == clean_no_punct
+    q_idf: dict[str, float] = {
+        term: q_w * _smooth_idf(stats.total_docs, term_doc_freqs.get(term, 0))
+        for term, q_w in query_term_weights.items()
+        if q_w > 0.0
     }
-
-    w_name = FIELD_WEIGHTS["name"]
-    w_sig = FIELD_WEIGHTS["sig"]
-    w_members = FIELD_WEIGHTS["members"]
-    w_doc = FIELD_WEIGHTS["doc"]
+    if not q_idf:
+        return ()
 
     k1_plus_1 = BM25_K1 + 1.0
-    k1_one_minus_b = BM25_K1 * (1.0 - BM25_B)
+    w_name_k1 = FIELD_WEIGHTS["name"] * k1_plus_1
+    w_sig_k1 = FIELD_WEIGHTS["sig"] * k1_plus_1
+    w_members_k1 = FIELD_WEIGHTS["members"] * k1_plus_1
+    w_doc_k1 = FIELD_WEIGHTS["doc"] * k1_plus_1
+
+    k1_om_b = BM25_K1 * (1.0 - BM25_B) + 1e-9
     k1_b = BM25_K1 * BM25_B
     k1_b_name = k1_b / max(1.0, stats.avgdl_name)
     k1_b_sig = k1_b / max(1.0, stats.avgdl_sig)
@@ -121,28 +123,36 @@ def score_bm25_candidates(
         matched_base = 0
         matched_expanded = False
 
-        base_name = k1_one_minus_b + k1_b_name * cand.len_name + 1e-9
-        base_sig = k1_one_minus_b + k1_b_sig * cand.len_sig + 1e-9
-        base_members = k1_one_minus_b + k1_b_members * cand.len_members + 1e-9
-        base_doc = k1_one_minus_b + k1_b_doc * cand.len_doc + 1e-9
+        base_name = -1.0
+        base_sig = -1.0
+        base_members = -1.0
+        base_doc = -1.0
 
         for term, freqs in cand.term_field_freqs.items():
-            q_weight = query_term_weights.get(term, 0.0)
-            if q_weight <= 0.0:
+            q_idf_val = q_idf.get(term)
+            if q_idf_val is None:
                 continue
             f_name, f_sig, f_members, f_doc = freqs
             field_sum = 0.0
             if f_name > 0:
-                field_sum += w_name * ((f_name * k1_plus_1) / (f_name + base_name))
+                if base_name < 0.0:
+                    base_name = k1_om_b + k1_b_name * cand.len_name
+                field_sum += (w_name_k1 * f_name) / (f_name + base_name)
             if f_sig > 0:
-                field_sum += w_sig * ((f_sig * k1_plus_1) / (f_sig + base_sig))
+                if base_sig < 0.0:
+                    base_sig = k1_om_b + k1_b_sig * cand.len_sig
+                field_sum += (w_sig_k1 * f_sig) / (f_sig + base_sig)
             if f_members > 0:
-                field_sum += w_members * ((f_members * k1_plus_1) / (f_members + base_members))
+                if base_members < 0.0:
+                    base_members = k1_om_b + k1_b_members * cand.len_members
+                field_sum += (w_members_k1 * f_members) / (f_members + base_members)
             if f_doc > 0:
-                field_sum += w_doc * ((f_doc * k1_plus_1) / (f_doc + base_doc))
+                if base_doc < 0.0:
+                    base_doc = k1_om_b + k1_b_doc * cand.len_doc
+                field_sum += (w_doc_k1 * f_doc) / (f_doc + base_doc)
             if field_sum <= 0.0:
                 continue
-            total_score += q_weight * idf_cache.get(term, 0.0) * field_sum
+            total_score += q_idf_val * field_sum
             matched.append(term)
             if term in base_tokens:
                 matched_base += 1
@@ -152,17 +162,32 @@ def score_bm25_candidates(
         if total_score <= 0.0:
             continue
 
-        matched_set = frozenset(matched)
         is_exact = False
         if clean_raw:
-            sym_lower = cand.name.lower()
-            last_seg = extract_last_segment(cand.name)
-            fqn_last = extract_last_segment(cand.fqn)
-            if sym_lower == clean_raw or last_seg == clean_raw or fqn_last == clean_raw:
+            sym_lower = cand.name.strip().lower()
+            if sym_lower == clean_raw:
                 is_exact = True
-            elif clean_no_punct:
-                if _PUNCT_STRIP_RE.sub("", sym_lower) == clean_no_punct or _PUNCT_STRIP_RE.sub("", last_seg) == clean_no_punct:
+            else:
+                last_seg = sym_lower.rsplit("::", 1)[-1]
+                if "." in last_seg:
+                    last_seg = last_seg.rsplit(".", 1)[-1]
+                if last_seg == clean_raw:
                     is_exact = True
+                else:
+                    fqn_clean = cand.fqn.strip()
+                    fqn_last = fqn_clean.rsplit("::", 1)[-1]
+                    if "." in fqn_last:
+                        fqn_last = fqn_last.rsplit(".", 1)[-1]
+                    if fqn_last.lower() == clean_raw:
+                        is_exact = True
+                    elif clean_no_punct:
+                        need_sym_sub = not (clean_is_plain_alnum and sym_lower.isascii() and sym_lower.isalnum())
+                        if need_sym_sub and _PUNCT_STRIP_RE.sub("", sym_lower) == clean_no_punct:
+                            is_exact = True
+                        elif last_seg != sym_lower:
+                            need_last_sub = not (clean_is_plain_alnum and last_seg.isascii() and last_seg.isalnum())
+                            if need_last_sub and _PUNCT_STRIP_RE.sub("", last_seg) == clean_no_punct:
+                                is_exact = True
         if is_exact:
             total_score *= EXACT_MATCH_BOOST
 
@@ -171,11 +196,12 @@ def score_bm25_candidates(
             if (matched_base / base_len_f) < SUBWORD_COVERAGE_THRESHOLD:
                 continue
 
+        matched_tup = (matched[0],) if len(matched) == 1 else tuple(sorted(matched))
         scored.append(
             Bm25ScoredHit(
                 symbol_id=cand.symbol_id,
                 score=total_score,
-                matched_terms=tuple(sorted(matched_set)),
+                matched_terms=matched_tup,
                 exact_match=is_exact,
                 expanded_only_match=expanded_only,
             )

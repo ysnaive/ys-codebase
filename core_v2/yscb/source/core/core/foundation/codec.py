@@ -179,7 +179,7 @@ _UNPARAM_SCHEMA_FORMS: Final[tuple[object, ...]] = (
 )
 
 FieldGetter = tuple[str, Callable[[object], object]]
-DcMeta = tuple[tuple[tuple[str, bool], ...], dict[str, object]]
+DcMeta = tuple[tuple[tuple[str, bool], ...], dict[str, object], frozenset[str]]
 
 
 class _UnresolvedLocalHintError(Exception):
@@ -190,9 +190,11 @@ class _ActiveCodecMemo(threading.local):
     """繼承自 `threading.local` 之每執行緒單次頂層操作暫態備忘錄，供遞迴或區域型別共享已解析 `DcMeta` 與已驗證 Schema 集合。Post-init Invariants：首次存取時 `dc_meta = None` 且 `valid_schemas = None`，僅在頂層入口執行期間設為臨時容器並由最外層 `finally` 重設回 `None`。"""
 
     def __init__(self) -> None:
-        """輸入前提：由 `threading.local` 於各執行緒首次存取時自動觸發。核心轉換：將當前執行緒專屬之 `self.dc_meta` 與 `self.valid_schemas` 初始化為 `None`。回傳保證與拋錯條件：回傳 `None`，不拋出例外。"""
+        """輸入前提：由 `threading.local` 於各執行緒首次存取時自動觸發。核心轉換：將當前執行緒專屬之 `self.dc_meta`、`self.valid_schemas`、`self.dc_getters` 與 `self.valid_encode_dcs` 初始化為 `None`。回傳保證與拋錯條件：回傳 `None`，不拋出例外。"""
         self.dc_meta: Optional[dict[type[object], DcMeta]] = None
         self.valid_schemas: Optional[set[object]] = None
+        self.dc_getters: Optional[dict[type[object], tuple[FieldGetter, ...]]] = None
+        self.valid_encode_dcs: Optional[set[type[object]]] = None
 
 
 class _CodecMetadataCache:
@@ -220,6 +222,7 @@ class _CodecMetadataCache:
         self.dc_meta: weakref.WeakKeyDictionary[type[object], DcMeta] = weakref.WeakKeyDictionary()
         self.enum_tables: weakref.WeakKeyDictionary[type[Enum], tuple[tuple[JsonValue, str], ...]] = weakref.WeakKeyDictionary()
         self.valid_type_schemas: weakref.WeakSet[type[object]] = weakref.WeakSet()
+        self.valid_encode_dcs: weakref.WeakSet[type[object]] = weakref.WeakSet()
         self.callable_payloads: weakref.WeakKeyDictionary[object, tuple[bool, Optional[object]]] = weakref.WeakKeyDictionary()
 
 
@@ -249,7 +252,9 @@ def _check_finite_float(val: float, *, path: str) -> float:
 
 
 def _check_str_valid_utf8(s: str, *, path: str) -> str:
-    """輸入前提：`s` 為 `str`，`path` 為錯誤定位 JSON 路徑字串。核心轉換／檢查：執行 `s.encode("utf-8")` 攔截孤立 UTF-16 Surrogate 字元。回傳保證與拋錯條件：通過時原樣回傳 `s`；失敗時鏈式拋出 `YscbError(ErrorCode.CODEC_VALIDATION_FAILED, ...)`。"""
+    """輸入前提：`s` 為 `str`，`path` 為錯誤定位 JSON 路徑字串。核心轉換／檢查：ASCII 字串直接通過，非 ASCII 執行 `s.encode("utf-8")` 攔截孤立 UTF-16 Surrogate 字元。回傳保證與拋錯條件：通過時原樣回傳 `s`；失敗時鏈式拋出 `YscbError(ErrorCode.CODEC_VALIDATION_FAILED, ...)`。"""
+    if s.isascii():
+        return s
     try:
         s.encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -304,19 +309,59 @@ def _decode_str_vo_instance(tp: type[object], raw_str: str) -> object:
 def _strict_json(
     raw: object, *, as_wire: bool, path: str, depth: int, max_depth: int, active_ids: Optional[set[int]] = None
 ) -> JsonValue:
-    """輸入前提：`raw` 為待驗證與正規化物件，`as_wire` 指定序列轉 `list` 或 `tuple`，`depth`/`max_depth` 控制深度，`active_ids` 追蹤活躍容器。核心轉換／檢查：驗證深度、攔截未編碼 `Enum`、精確檢查純量型別與範圍，並對容器執行防環遞迴深拷貝。回傳保證與拋錯條件：回傳嚴格 JSON 子集副本；違規時拋出 `YscbError(ErrorCode.CODEC_VALIDATION_FAILED, ...)`。"""
+    """輸入前提：`raw` 為待驗證與正規化物件，`as_wire` 指定序列轉 `list` 或 `tuple`，`depth`/`max_depth` 控制深度，`active_ids` 追蹤活躍容器。核心轉換／檢查：驗證深度、精確分派純量與容器（攔截未編碼 `Enum`），並對容器執行防環遞迴深拷貝。回傳保證與拋錯條件：回傳嚴格 JSON 子集副本；違規時拋出 `YscbError(ErrorCode.CODEC_VALIDATION_FAILED, ...)`。"""
     if depth > max_depth:
         raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Maximum nesting depth exceeded at {path}")
-    if isinstance(raw, Enum):
-        raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Unencoded Enum {type(raw).__name__} forbidden at {path}")
-    if raw is None or type(raw) is bool:
+    t = type(raw)
+    if t is str:
+        return raw if raw.isascii() else _check_str_valid_utf8(raw, path=path)
+    if raw is None or t is bool:
         return raw
-    if type(raw) is str:
-        return _check_str_valid_utf8(raw, path=path)
-    if type(raw) is int:
-        return _assert_int64_range(raw, path=path)
-    if type(raw) is float:
-        return _check_finite_float(raw, path=path)
+    if t is int:
+        if raw < INT64_MIN or raw > INT64_MAX:
+            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Integer out of int64 range at {path}")
+        return raw
+    if t is float:
+        if not math.isfinite(raw):
+            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Non-finite float at {path}")
+        return raw
+    if t is dict:
+        obj_id = id(raw)
+        if active_ids is not None:
+            if obj_id in active_ids:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Circular reference detected at {path}")
+            active_ids.add(obj_id)
+        try:
+            next_d = depth + 1
+            out: MutableJsonObject = {}
+            for k, v in raw.items():
+                if type(k) is not str:
+                    raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected plain string key at {path}")
+                if not k.isascii():
+                    _check_str_valid_utf8(k, path=path)
+                out[k] = _strict_json(v, as_wire=as_wire, path=f"{path}.{k}", depth=next_d, max_depth=max_depth, active_ids=active_ids)
+            return out
+        finally:
+            if active_ids is not None:
+                active_ids.remove(obj_id)
+    if t is list or t is tuple:
+        obj_id = id(raw)
+        if active_ids is not None:
+            if obj_id in active_ids:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Circular reference detected at {path}")
+            active_ids.add(obj_id)
+        try:
+            next_d = depth + 1
+            seq = [
+                _strict_json(x, as_wire=as_wire, path=f"{path}[{i}]", depth=next_d, max_depth=max_depth, active_ids=active_ids)
+                for i, x in enumerate(raw)
+            ]
+            return seq if as_wire else tuple(seq)
+        finally:
+            if active_ids is not None:
+                active_ids.remove(obj_id)
+    if isinstance(raw, Enum):
+        raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Unencoded Enum {t.__name__} forbidden at {path}")
     if isinstance(raw, (list, tuple, cabc.Mapping)):
         obj_id = id(raw)
         if active_ids is not None:
@@ -325,8 +370,9 @@ def _strict_json(
             active_ids.add(obj_id)
         try:
             if isinstance(raw, (list, tuple)):
+                next_d = depth + 1
                 seq = [
-                    _strict_json(x, as_wire=as_wire, path=f"{path}[{i}]", depth=depth + 1, max_depth=max_depth, active_ids=active_ids)
+                    _strict_json(x, as_wire=as_wire, path=f"{path}[{i}]", depth=next_d, max_depth=max_depth, active_ids=active_ids)
                     for i, x in enumerate(raw)
                 ]
                 return seq if as_wire else tuple(seq)
@@ -334,7 +380,7 @@ def _strict_json(
         finally:
             if active_ids is not None:
                 active_ids.remove(obj_id)
-    raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Invalid JSON value of type {type(raw).__name__} at {path}")
+    raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Invalid JSON value of type {t.__name__} at {path}")
 
 
 def _strict_json_object(
@@ -343,14 +389,16 @@ def _strict_json_object(
     """輸入前提：`raw` 預期為 `Mapping`，其餘參數同 `_strict_json`。核心轉換／檢查：驗證深度與 `Mapping` 型別，確認所有鍵為合法 UTF-8 純 `str` 並遞迴轉換子值為新字典。回傳保證與拋錯條件：回傳全新 `MutableJsonObject`；違規時拋出 `YscbError(ErrorCode.CODEC_VALIDATION_FAILED, ...)`。"""
     if depth > max_depth:
         raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Maximum nesting depth exceeded at {path}")
-    if not isinstance(raw, cabc.Mapping):
+    if type(raw) is not dict and not isinstance(raw, cabc.Mapping):
         raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected JSON object at {path}")
+    next_d = depth + 1
     out: MutableJsonObject = {}
     for k, v in raw.items():
         if type(k) is not str:
             raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected plain string key at {path}")
-        _check_str_valid_utf8(k, path=path)
-        out[k] = _strict_json(v, as_wire=as_wire, path=f"{path}.{k}", depth=depth + 1, max_depth=max_depth, active_ids=active_ids)
+        if not k.isascii():
+            _check_str_valid_utf8(k, path=path)
+        out[k] = _strict_json(v, as_wire=as_wire, path=f"{path}.{k}", depth=next_d, max_depth=max_depth, active_ids=active_ids)
     return out
 
 
@@ -797,8 +845,9 @@ def _get_dc_meta(dc_cls: type[object], localns: Optional[Mapping[str, object]]) 
                     act_meta[dc_cls] = cached
                 return cached
     init_specs = tuple((f.name, f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING) for f in dataclasses.fields(dc_cls) if f.init)
-    hints = _resolve_single_class_hints(dc_cls, {fn for fn, _req in init_specs}, localns)
-    meta: DcMeta = (init_specs, hints)
+    known_names = frozenset(fn for fn, _req in init_specs)
+    hints = _resolve_single_class_hints(dc_cls, set(known_names), localns)
+    meta: DcMeta = (init_specs, hints, known_names)
     if act_meta is not None:
         act_meta[dc_cls] = meta
     cacheable = (
@@ -960,7 +1009,7 @@ def _validate_dc_fields_schema(
     dc_cls: type[object], tv_map: Mapping[object, object], *, localns: Optional[Mapping[str, object]], seen: set[object]
 ) -> None:
     """輸入前提：`dc_cls` 為 `@dataclass`，`tv_map` 為泛型代換表，`seen` 為已驗集合。核心轉換／檢查：取得欄位元資料，確認所有 `init=True` 欄位皆有型別註記並遞迴驗證每個欄位 Schema。回傳保證與拋錯條件：通過回傳 `None`；缺註記或欄位型別不支援時拋出 `YscbError(ErrorCode.CODEC_VALIDATION_FAILED, ...)`。"""
-    init_specs, hints = _get_dc_meta(dc_cls, localns)
+    init_specs, hints, _known = _get_dc_meta(dc_cls, localns)
     for field_name, _req in init_specs:
         if field_name not in hints:
             raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Missing type hint for {dc_cls.__name__}.{field_name}")
@@ -1158,23 +1207,18 @@ def _decode_map_key(key_tp: object, raw_key: object, *, path: str, localns: Opti
 
 def _decode_scalar(tp: type[object], raw: object, *, path: str) -> object:
     """輸入前提：`tp` 為純量、值物件或 `Enum` 類別，`raw` 為待解碼 JSON 值。核心轉換／檢查：嚴格禁止跨型別隱式轉型（唯 `float` 允許接受 int64 純 `int` 轉為有限 `float`），驗證範圍與編碼後建構目標純量或值物件。回傳保證與拋錯條件：回傳目標型別實例；型別或格式錯誤拋出 `YscbError(ErrorCode.CODEC_VALIDATION_FAILED, ...)`。"""
-    if issubclass(tp, Enum):
-        return _decode_enum(tp, raw, path=path)
-    if tp is bool:
-        if type(raw) is not bool:
-            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected bool at {path}, got {type(raw).__name__}")
-        return raw
+    if tp is str:
+        if type(raw) is not str:
+            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected str at {path}, got {type(raw).__name__}")
+        return _check_str_valid_utf8(raw, path=path)
     if tp is int:
         if type(raw) is not int:
             raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected int at {path}, got {type(raw).__name__}")
         return _assert_int64_range(raw, path=path)
-    if tp is SnapshotGen:
-        if type(raw) is not int:
-            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected int for SnapshotGen at {path}, got {type(raw).__name__}")
-        try:
-            return SnapshotGen(_assert_int64_range(raw, path=path))
-        except ValueError as exc:
-            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Invalid SnapshotGen at {path}: {safe_exception_summary(exc)}") from exc
+    if tp is bool:
+        if type(raw) is not bool:
+            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected bool at {path}, got {type(raw).__name__}")
+        return raw
     if tp is float:
         if type(raw) is float:
             return _check_finite_float(raw, path=path)
@@ -1182,19 +1226,26 @@ def _decode_scalar(tp: type[object], raw: object, *, path: str) -> object:
             _assert_int64_range(raw, path=path)
             return _check_finite_float(float(raw), path=path)
         raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected float at {path}, got {type(raw).__name__}")
-    if tp is str:
-        if type(raw) is not str:
-            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected str at {path}, got {type(raw).__name__}")
-        return _check_str_valid_utf8(raw, path=path)
+    if tp is SnapshotGen:
+        if type(raw) is not int:
+            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected int for SnapshotGen at {path}, got {type(raw).__name__}")
+        try:
+            return SnapshotGen(_assert_int64_range(raw, path=path))
+        except ValueError as exc:
+            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Invalid SnapshotGen at {path}: {safe_exception_summary(exc)}") from exc
     if tp is bytes:
         return _decode_bytes(raw, path=path)
-    if type(raw) is not str:
-        raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected str for {tp.__name__} at {path}")
-    _check_str_valid_utf8(raw, path=path)
-    try:
-        return _decode_str_vo_instance(tp, raw)
-    except (YscbError, ValueError, TypeError) as exc:
-        raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Invalid {tp.__name__} at {path}: {safe_exception_summary(exc)}") from exc
+    if tp in _STR_VO_TYPES:
+        if type(raw) is not str:
+            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected str for {tp.__name__} at {path}")
+        _check_str_valid_utf8(raw, path=path)
+        try:
+            return _decode_str_vo_instance(tp, raw)
+        except (YscbError, ValueError, TypeError) as exc:
+            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Invalid {tp.__name__} at {path}: {safe_exception_summary(exc)}") from exc
+    if issubclass(tp, Enum):
+        return _decode_enum(tp, raw, path=path)
+    raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Unsupported scalar type {tp.__name__} at {path}")
 
 
 def _ensure_json_seq(raw: object, *, path: str) -> cabc.Sequence[object]:
@@ -1253,13 +1304,12 @@ def _decode_dataclass(
     """輸入前提：`dc_cls` 為目標 `@dataclass`，`tv_map` 為泛型代換表，`raw` 預期為 `Mapping`。核心轉換／檢查：拒絕任何未知多餘欄位與非 UTF-8 鍵、強制檢查必填欄位存在性，遞迴解碼各欄位後呼叫 `dc_cls(**init_kwargs)` 並捕獲 `__post_init__` 例外轉譯為 `CODEC_VALIDATION_FAILED`。回傳保證與拋錯條件：回傳目標 `@dataclass` 實例；缺欄、多欄或欄位校驗失敗時拋出 `YscbError`。"""
     if not isinstance(raw, cabc.Mapping):
         raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected mapping for {dc_cls.__name__} at {path}")
-    init_specs, hints = _get_dc_meta(dc_cls, localns)
-    known = {fn for fn, _req in init_specs}
+    init_specs, hints, known = _get_dc_meta(dc_cls, localns)
     for raw_k in raw:
         if type(raw_k) is not str:
             raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected string field key on {dc_cls.__name__} at {path}")
-        _check_str_valid_utf8(raw_k, path=path)
         if raw_k not in known:
+            _check_str_valid_utf8(raw_k, path=path)
             raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Unexpected field {raw_k!r} for {dc_cls.__name__} at {path}")
     init_kwargs: dict[str, object] = {}
     for field_name, is_required in init_specs:
@@ -1282,6 +1332,43 @@ def _decode_value(
     """輸入前提：`tp` 為任意受支援目標型別，`raw` 為輸入值，`depth <= max_depth`。核心轉換／檢查：檢查深度上限，分派處理 `JsonValue`／裸容器、`TypeVar`、`Literal`、`Union`、參數化容器、純量與 `@dataclass`。回傳保證與拋錯條件：回傳解碼完成之強型別物件；超深或驗證失敗時拋出 `YscbError(ErrorCode.CODEC_VALIDATION_FAILED, ...)`。"""
     if depth > max_depth:
         raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Maximum nesting depth exceeded at {path}")
+    if type(tp) is type:
+        if tp is str:
+            if type(raw) is not str:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected str at {path}, got {type(raw).__name__}")
+            return raw if raw.isascii() else _check_str_valid_utf8(raw, path=path)
+        if tp is int:
+            if type(raw) is not int:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected int at {path}, got {type(raw).__name__}")
+            return _assert_int64_range(raw, path=path)
+        if tp is bool:
+            if type(raw) is not bool:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected bool at {path}, got {type(raw).__name__}")
+            return raw
+        if tp is float:
+            if type(raw) is float:
+                return _check_finite_float(raw, path=path)
+            if type(raw) is int:
+                _assert_int64_range(raw, path=path)
+                return _check_finite_float(float(raw), path=path)
+            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected float at {path}, got {type(raw).__name__}")
+        if tp is type(None):
+            if raw is not None:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected None at {path}")
+            return None
+        if tp in _STR_VO_TYPES:
+            if type(raw) is not str:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected str for {tp.__name__} at {path}")
+            if not raw.isascii():
+                _check_str_valid_utf8(raw, path=path)
+            try:
+                return _decode_str_vo_instance(tp, raw)
+            except (YscbError, ValueError, TypeError) as exc:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Invalid {tp.__name__} at {path}: {safe_exception_summary(exc)}") from exc
+        if tp is dict:
+            return _strict_json_object(raw, as_wire=False, path=path, depth=depth, max_depth=max_depth)
+        if tp not in _SCALAR_VO_TYPES and dataclasses.is_dataclass(tp) and not _generic_type_params(tp):
+            return _decode_dataclass(tp, {}, raw, path=path, depth=depth, max_depth=max_depth, localns=localns)
     cur = _unwrap_ref_leaf(tp, localns=localns)
     if cur == JsonValue or _is_untyped_wildcard(cur):
         return _strict_json(raw, as_wire=False, path=path, depth=depth, max_depth=max_depth)
@@ -1312,6 +1399,11 @@ def _decode_value(
     if origin is Literal:
         return _decode_literal(cur, raw, path=path)
     if origin in (Union, UnionType):
+        if raw is None and type(None) in args:
+            return None
+        if len(args) == 2 and type(None) in args:
+            other_tp = args[0] if args[1] is type(None) else args[1]
+            return _decode_value(other_tp, raw, path=path, depth=depth, max_depth=max_depth, localns=localns)
         return _first_match(args, lambda b: _decode_value(b, raw, path=path, depth=depth, max_depth=max_depth, localns=localns), f"Value failed union {cur!r} at {path}")
     if origin in (tuple, list, Sequence, cabc.Sequence, frozenset, dict, Mapping, cabc.Mapping):
         return _decode_container(origin, args, raw, path=path, depth=depth, max_depth=max_depth, localns=localns)
@@ -1343,15 +1435,22 @@ def _decode_by_type(tp: object, raw: object, *, max_depth: int, localns: Optiona
 
 # 強型別執行期物件至線路安全 JSON 之防循環參照遞迴編碼管線
 def _get_dataclass_field_getters(dc_cls: type[object]) -> tuple[FieldGetter, ...]:
-    """輸入前提：`dc_cls` 為 `@dataclass` 類別。核心轉換／鎖狀態：非局部類別優先讀取 `dc_getters` 弱引用快取，未命中時為所有 `init=True` 欄位預編譯 `operator.attrgetter` 元組並快取。回傳保證與拋錯條件：回傳 `(field_name, getter)` 元組，不拋出例外。"""
+    """輸入前提：`dc_cls` 為 `@dataclass` 類別。核心轉換／鎖狀態：先查執行緒局部 `dc_getters` 備忘錄，次於非局部類別讀取 `dc_getters` 弱引用快取，未命中時為所有 `init=True` 欄位預編譯 `operator.attrgetter` 元組並快取。回傳保證與拋錯條件：回傳 `(field_name, getter)` 元組，不拋出例外。"""
     cache = _CodecMetadataCache.instance()
+    act_getters = cache.active.dc_getters
+    if act_getters is not None and dc_cls in act_getters:
+        return act_getters[dc_cls]
     local_dc = ".<locals>." in dc_cls.__qualname__
     if not local_dc:
         with cache.lock:
             cached = cache.dc_getters.get(dc_cls)
             if cached is not None:
+                if act_getters is not None:
+                    act_getters[dc_cls] = cached
                 return cached
     getters = tuple((f.name, operator.attrgetter(f.name)) for f in dataclasses.fields(dc_cls) if f.init)
+    if act_getters is not None:
+        act_getters[dc_cls] = getters
     if not local_dc:
         with cache.lock:
             cache.dc_getters[dc_cls] = getters
@@ -1449,25 +1548,25 @@ def _encode_map_key(key_tp: object, val: object, *, path: str) -> str:
 
 def _encode_scalar_typed(tp: type[object], val: object, *, path: str) -> JsonValue:
     """輸入前提：`tp` 為宣告之純量／值物件／`Enum` 類別，`val` 為執行期值。核心轉換／檢查：強制 `type(val) is tp` 精確匹配（不允許 `int` 冒充宣告之 `float`），驗證範圍與編碼後轉為線路 JSON 純量。回傳保證與拋錯條件：回傳合法 `JsonValue`；型別漂移或越界拋出 `YscbError(ErrorCode.CODEC_VALIDATION_FAILED, ...)`。"""
-    if issubclass(tp, Enum):
-        if type(val) is not tp:
-            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected {tp.__name__} at {path}")
-        _get_enum_table(tp)
-        return val.value
     if type(val) is not tp:
         raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected {tp.__name__} at {path}")
-    if tp is int:
-        return _assert_int64_range(val, path=path)
-    if tp is SnapshotGen:
-        return val.value
-    if tp is float:
-        return _check_finite_float(val, path=path)
-    if tp is bytes:
-        return base64.b64encode(val).decode("ascii")
     if tp is str:
         return _check_str_valid_utf8(val, path=path)
+    if tp is int:
+        return _assert_int64_range(val, path=path)
     if tp is bool:
         return val
+    if tp is float:
+        return _check_finite_float(val, path=path)
+    if tp is SnapshotGen:
+        return val.value
+    if tp is bytes:
+        return base64.b64encode(val).decode("ascii")
+    if tp in _STR_VO_TYPES:
+        return str(val)
+    if issubclass(tp, Enum):
+        _get_enum_table(tp)
+        return val.value
     return str(val)
 
 
@@ -1554,7 +1653,7 @@ def _has_erased_or_open_generic_for_encode(tp: object, seen: Optional[set[int]] 
         if _generic_type_params(cur):
             return True
         try:
-            _, sub_hints = _get_dc_meta(cur, None)
+            _, sub_hints, _ = _get_dc_meta(cur, None)
         except (_UnresolvedLocalHintError, YscbError):
             return True
         return any(_has_erased_or_open_generic_for_encode(ft, walk_seen) for ft in sub_hints.values())
@@ -1604,16 +1703,35 @@ def _encode_dataclass_checked(
     active_ids.add(obj_id)
     try:
         try:
-            _, hints = _get_dc_meta(dc_cls, None)
+            _, hints, _ = _get_dc_meta(dc_cls, None)
         except _UnresolvedLocalHintError:
             hints = None
         has_generic_params = bool(_generic_type_params(dc_cls))
+        skip_field_hint_check = False
         if hints is not None and not tv_map and not has_generic_params:
-            if _has_erased_or_open_generic_for_encode(dc_cls):
-                for raw_ft in hints.values():
-                    _assert_no_forbidden_encode_hint(raw_ft)
+            cache = _CodecMetadataCache.instance()
+            act_enc = cache.active.valid_encode_dcs
+            if act_enc is not None and dc_cls in act_enc:
+                skip_field_hint_check = True
             else:
-                _ensure_schema_valid_once(dc_cls, localns=None)
+                globally_valid = False
+                is_non_local = ".<locals>." not in dc_cls.__qualname__
+                if is_non_local:
+                    with cache.lock:
+                        globally_valid = (dc_cls in cache.valid_type_schemas) or (dc_cls in cache.valid_encode_dcs)
+                if not globally_valid:
+                    if _has_erased_or_open_generic_for_encode(dc_cls):
+                        for raw_ft in hints.values():
+                            _assert_no_forbidden_encode_hint(raw_ft)
+                    else:
+                        _ensure_schema_valid_once(dc_cls, localns=None)
+                    if is_non_local:
+                        with cache.lock:
+                            if dc_cls in cache.dc_meta:
+                                cache.valid_encode_dcs.add(dc_cls)
+                if act_enc is not None:
+                    act_enc.add(dc_cls)
+                skip_field_hint_check = True
         out: MutableJsonObject = {}
         for field_name, getter in _get_dataclass_field_getters(dc_cls):
             val = getter(obj)
@@ -1626,12 +1744,22 @@ def _encode_dataclass_checked(
                         _assert_no_forbidden_encode_hint(ft)
                     else:
                         _ensure_schema_valid_once(ft, localns=None)
-                else:
+                elif not skip_field_hint_check:
                     _assert_no_forbidden_encode_hint(ft)
                 out[field_name] = _encode_declared_value(ft, val, path=f"{path}.{field_name}", depth=depth + 1, max_depth=max_depth, active_ids=active_ids)
         return out
     finally:
         active_ids.remove(obj_id)
+
+
+_BARE_ENCODE_CHECKS: Final[tuple[tuple[tuple[object, ...], type[object] | tuple[type[object], ...]], ...]] = (
+    ((dict,), dict),
+    ((cabc.Mapping, Mapping), cabc.Mapping),
+    ((list,), list),
+    ((tuple, Tuple), tuple),
+    ((cabc.Sequence, Sequence), (list, tuple)),
+    ((frozenset,), frozenset),
+)
 
 
 def _encode_declared_value(
@@ -1640,6 +1768,37 @@ def _encode_declared_value(
     """輸入前提：`tp` 為宣告型別，`val` 為執行期值，`depth <= max_depth`。核心轉換／檢查：依宣告型別嚴格分派驗證並序列化為線路 JSON 結構。回傳保證與拋錯條件：回傳 `JsonValue`；執行期值與宣告型別不符時拋出 `YscbError(ErrorCode.CODEC_VALIDATION_FAILED, ...)`。"""
     if depth > max_depth:
         raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Maximum nesting depth exceeded at {path}")
+    if type(tp) is type:
+        if tp is str:
+            if type(val) is not str:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected str at {path}")
+            return val if val.isascii() else _check_str_valid_utf8(val, path=path)
+        if tp is int:
+            if type(val) is not int:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected int at {path}")
+            return _assert_int64_range(val, path=path)
+        if tp is bool:
+            if type(val) is not bool:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected bool at {path}")
+            return val
+        if tp is float:
+            if type(val) is not float:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected float at {path}")
+            return _check_finite_float(val, path=path)
+        if tp is type(None):
+            if val is not None:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected None at {path}")
+            return None
+        if tp in _STR_VO_TYPES:
+            if type(val) is not tp:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected {tp.__name__} at {path}")
+            return str(val)
+        if tp is dict:
+            if not isinstance(val, dict):
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected {tp!r} at {path}")
+            return _encode_untyped_value(val, path=path, depth=depth, max_depth=max_depth, active_ids=active_ids)
+        if tp not in _SCALAR_VO_TYPES and dataclasses.is_dataclass(tp) and not _generic_type_params(tp):
+            return _encode_dataclass_checked(tp, {}, val, path=path, depth=depth, max_depth=max_depth, active_ids=active_ids)
     cur = _unwrap_ref_leaf(tp, localns=None)
     if cur == JsonValue:
         return _strict_json(val, as_wire=True, path=path, depth=depth, max_depth=max_depth, active_ids=active_ids)
@@ -1649,11 +1808,7 @@ def _encode_declared_value(
         if val is not None:
             raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected None at {path}")
         return None
-    bare_checks: tuple[tuple[tuple[object, ...], type[object] | tuple[type[object], ...]], ...] = (
-        ((dict,), dict), ((cabc.Mapping, Mapping), cabc.Mapping), ((list,), list),
-        ((tuple, Tuple), tuple), ((cabc.Sequence, Sequence), (list, tuple)), ((frozenset,), frozenset),
-    )
-    for forms, expected_inst in bare_checks:
+    for forms, expected_inst in _BARE_ENCODE_CHECKS:
         if cur in forms:
             if not isinstance(val, expected_inst) or (cur is list and type(val) is not list):
                 raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected {cur!r} at {path}")
@@ -1668,6 +1823,11 @@ def _encode_declared_value(
     if origin is Literal:
         return _encode_literal_typed(cur, val, path=path)
     if origin in (Union, UnionType):
+        if val is None and type(None) in args:
+            return None
+        if len(args) == 2 and type(None) in args:
+            other_tp = args[0] if args[1] is type(None) else args[1]
+            return _encode_declared_value(other_tp, val, path=path, depth=depth, max_depth=max_depth, active_ids=active_ids)
         return _first_match(args, lambda b: _encode_declared_value(b, val, path=path, depth=depth, max_depth=max_depth, active_ids=active_ids), f"Value failed union {cur!r} at {path}")
     if origin in (tuple, list, Sequence, cabc.Sequence, frozenset, dict, Mapping, cabc.Mapping):
         return _encode_container_typed(origin, args, val, path=path, depth=depth, max_depth=max_depth, active_ids=active_ids)
@@ -1686,7 +1846,7 @@ def _encode_by_type(expected_type: Optional[object], obj: object, *, max_depth: 
     act = cache.active
     owns_act = act.dc_meta is None
     if owns_act:
-        act.dc_meta, act.valid_schemas = {}, set()
+        act.dc_meta, act.valid_schemas, act.dc_getters, act.valid_encode_dcs = {}, set(), {}, set()
     try:
         active_ids: set[int] = set()
         if expected_type is None:
@@ -1697,7 +1857,7 @@ def _encode_by_type(expected_type: Optional[object], obj: object, *, max_depth: 
         raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, str(exc)) from exc
     finally:
         if owns_act:
-            act.dc_meta, act.valid_schemas = None, None
+            act.dc_meta, act.valid_schemas, act.dc_getters, act.valid_encode_dcs = None, None, None, None
 
 
 def _class_or_fields_mention_prefix(dc_cls: type[object], hints: Mapping[str, object], prefix: str) -> bool:
@@ -1787,6 +1947,9 @@ class DataclassCodec:
             for valid_k in list(cache.valid_type_schemas):
                 if valid_k in evicted_cls or _type_mentions_module_prefix(valid_k, clean):
                     cache.valid_type_schemas.discard(valid_k)
+            for valid_enc_k in list(cache.valid_encode_dcs):
+                if valid_enc_k in evicted_cls or _type_mentions_module_prefix(valid_enc_k, clean):
+                    cache.valid_encode_dcs.discard(valid_enc_k)
             for fn_k, cached_v in list(cache.callable_payloads.items()):
                 if _obj_in_module_prefix(fn_k, clean, dot_pkg) or (cached_v[1] is not None and _type_mentions_module_prefix(cached_v[1], clean)):
                     cache.callable_payloads.pop(fn_k, None)
@@ -1998,7 +2161,7 @@ def _export_dc_object_schema(
     ctx: _FndSchemaExportCtx,
 ) -> MutableJsonObject:
     """輸入前提：`dc_cls` 為目標 `@dataclass`，`tv_map` 為泛型代換表，`schema_title` 為標題，`ctx` 為匯出上下文。核心轉換：遍歷所有 `init=True` 欄位生成屬性 Schema、必填清單與 `additionalProperties: False`；針對 `secret_field` 欄位強制標記 `writeOnly: True`、`x-yscb-secret: True` 並隱匿一切非空預設值防機密外洩。回傳保證與拋錯條件：回傳物件 Schema `MutableJsonObject`。"""
-    _, hints = _get_dc_meta(dc_cls, None)
+    _, hints, _ = _get_dc_meta(dc_cls, None)
     props: MutableJsonObject = {}
     required: list[JsonValue] = []
     for fld in dataclasses.fields(dc_cls):

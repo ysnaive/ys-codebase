@@ -22,6 +22,7 @@ import re
 from pathlib import Path
 import stat
 import threading
+import time
 import types
 from types import MappingProxyType
 from typing import Annotated, Callable, Final, Iterator, Mapping, Optional, Sequence, TypeAlias, TypeVar, Union, get_args, get_origin
@@ -51,6 +52,7 @@ from core.foundation.codec import (
 )
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
 from core.foundation.primitives import (
+    IS_WINDOWS,
     EnvHash,
     EventId,
     HostPath,
@@ -1623,6 +1625,8 @@ class ConfigStore:
         self._guard = threading.RLock()
         self._write_lock_depth: int = 0
         self._module_cache: dict[ModuleId, _CfgModuleCacheEntry] = {}
+        self._cached_fp_sig: Optional[bytes] = None
+        self._cached_fp_val: Optional[str] = None
 
     @contextmanager
     def _config_write_lock(self, *, ensure_root: bool = False) -> Iterator[None]:
@@ -1641,6 +1645,8 @@ class ConfigStore:
             try:
                 yield
             finally:
+                self._cached_fp_sig = None
+                self._cached_fp_val = None
                 self._write_lock_depth -= 1
                 if f_lock is not None:
                     f_lock.release()
@@ -2175,9 +2181,69 @@ class ConfigStore:
             self._module_cache.pop(mod_id, None)
         return tuple(written)
 
+    def _compute_fp_stat_sig_locked(self) -> Optional[bytes]:
+        """須持 _guard -> 以輕量 stat 簽章快速驗證 host/config/config.local 無變動且非 20ms 競態與非 symlink -> 回 16B 或 None。"""
+        racy_floor_ns = time.time_ns() - 20_000_000
+        sig_h = hashlib.blake2b(digest_size=16)
+        host_str = str(self._host_dir)
+        for host_fname in (_CFG_HOST_FILENAME, _CFG_HOST_LOCAL_FILENAME):
+            fp_cand = os.path.join(host_str, host_fname)
+            try:
+                fst = os.lstat(fp_cand)
+            except OSError:
+                continue
+            if stat.S_ISLNK(fst.st_mode) or (IS_WINDOWS and is_symlink_or_reparse(fp_cand)):
+                return None
+            if fst.st_mtime_ns >= racy_floor_ns:
+                return None
+            sig_h.update(f"h/{host_fname}:{fst.st_mtime_ns}:{fst.st_size}:{fst.st_ino}:{fst.st_mode}\n".encode("utf-8"))
+        root_str = str(self._yscb_root)
+        for area_tag, dir_name in (
+            ("config", _CFG_PROJECT_DIRNAME),
+            ("config.local", _CFG_LOCAL_DIRNAME),
+        ):
+            area_str = os.path.join(root_str, dir_name)
+            try:
+                ast_st = os.lstat(area_str)
+            except OSError:
+                continue
+            if stat.S_ISLNK(ast_st.st_mode) or (IS_WINDOWS and is_symlink_or_reparse(area_str)):
+                return None
+            if not stat.S_ISDIR(ast_st.st_mode) or ast_st.st_mtime_ns >= racy_floor_ns:
+                return None
+            sig_h.update(f"d/{area_tag}:{ast_st.st_mtime_ns}:{ast_st.st_size}:{ast_st.st_ino}:{ast_st.st_mode}\n".encode("utf-8"))
+            stack: list[tuple[str, str]] = [(area_tag, area_str)]
+            while stack:
+                c_rel, c_dir = stack.pop()
+                try:
+                    with os.scandir(c_dir) as it_c:
+                        children = sorted(it_c, key=lambda e: e.name)
+                except OSError:
+                    continue
+                for ch in children:
+                    ch_name = ch.name
+                    if ch_name.startswith(IGNORED_FS_PREFIXES) or is_atomic_staging_filename(ch_name):
+                        continue
+                    try:
+                        if ch.is_symlink() or (IS_WINDOWS and is_symlink_or_reparse(ch.path)):
+                            return None
+                        cst = ch.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if cst.st_mtime_ns >= racy_floor_ns:
+                        return None
+                    ch_rel = f"{c_rel}/{ch_name}"
+                    sig_h.update(f"{ch_rel}:{cst.st_mtime_ns}:{cst.st_size}:{cst.st_ino}:{cst.st_mode}\n".encode("utf-8"))
+                    if stat.S_ISDIR(cst.st_mode):
+                        stack.append((ch_rel, ch.path))
+        return sig_h.digest()
+
     def fingerprint(self) -> str:
-        """無參算指紋 -> 持 _guard 集宿主檔與雙組態目錄雜湊二次 SHA-256 -> 回 64 字元 hex str。"""
+        """無參算指紋 -> 持 _guard 先驗 stat 快取，未命中則集宿主檔與雙組態目錄雜湊二次 SHA-256 -> 回 64 字元 hex str。"""
         with self._guard:
+            stat_sig = self._compute_fp_stat_sig_locked()
+            if stat_sig is not None and self._cached_fp_sig == stat_sig and self._cached_fp_val is not None:
+                return self._cached_fp_val
             entries: list[tuple[str, str]] = []
             for host_fname in (_CFG_HOST_FILENAME, _CFG_HOST_LOCAL_FILENAME):
                 try:
@@ -2204,7 +2270,14 @@ class ConfigStore:
                 ensure_ascii=True,
                 allow_nan=False,
             ).encode("utf-8")
-            return hashlib.sha256(payload).hexdigest()
+            digest = hashlib.sha256(payload).hexdigest()
+            if stat_sig is not None:
+                self._cached_fp_sig = stat_sig
+                self._cached_fp_val = digest
+            else:
+                self._cached_fp_sig = None
+                self._cached_fp_val = None
+            return digest
 
     def detect_installed_module_drift(self) -> tuple[MutableJsonObject, ...]:
         """無參唯讀偵測模組漂移 -> 持 _guard 比對 yscb.config.json 與 .modules/<mod>/manifest.json -> 回排序漂移項目元組。"""
@@ -2319,9 +2392,11 @@ class ConfigStore:
             return tuple(item for _k, item in drifts)
 
     def reload(self) -> None:
-        """無參重載快取 -> 持 _guard 清空 _module_cache 迫使後續讀取重驗 stat -> 回傳 None。"""
+        """無參重載快取 -> 持 _guard 清空 _module_cache 與指紋快取迫使後續讀取重驗 stat -> 回傳 None。"""
         with self._guard:
             self._module_cache.clear()
+            self._cached_fp_sig = None
+            self._cached_fp_val = None
 
 
 _CFG_CORE_ID: Final[ModuleId] = ModuleId("core")

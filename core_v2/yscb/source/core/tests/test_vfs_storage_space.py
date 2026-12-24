@@ -4234,6 +4234,9 @@ class TestVfsStorageSpace(LogicalTestFixture):
     def test_storage_and_space_performance_invariants(self) -> None:
         _verify_storage_and_space_performance_invariants(self.temp_dir)
 
+    def test_residual_wal_checkpoint_and_worker_signal_diagnostics(self) -> None:
+        _verify_residual_wal_checkpoint_and_worker_signal_diagnostics(self.temp_dir)
+
 
 def _verify_readonly_policy_preserves_posix_exec_bits(base_root: Path) -> None:
     ro_dir = base_root / "ro_exec_bits"
@@ -4721,3 +4724,62 @@ def _verify_storage_and_space_performance_invariants(base_root: Path) -> None:
             any("partial_ign" in d for d in scanned_dirs),
             f"Expected partial_ign with exclude re-inclusion to still be walked: {scanned_dirs}",
         )
+
+
+def _verify_residual_wal_checkpoint_and_worker_signal_diagnostics(base_root: Path) -> None:
+    import signal
+    import sqlite3
+    from core.execution.rpc import RemoteCallOutcome
+    from core.execution.runtime.worker_pool import _annotate_transport_lost_outcome
+    from core.foundation.errors import ErrorCode
+
+    fx = _provision_vfs_hub(base_root / "wal_res_case")
+    kern = fx.hub.for_kernel()
+    mig = (SchemaMigration(version=1, description="init", sql_statements=("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT)",)),)
+    with ModuleDatabase(kern, "storage.local://core/wal_src.db", migrations=mig) as db1:
+        with db1.write_transaction() as tx:
+            tx.execute("INSERT INTO kv VALUES ('a', '1')")
+        src_phys = db1.physical_path.path
+        # Snapshot DB + live -wal + live -shm into a separate path to simulate unclean crash / snapshot restore
+        dst_phys = src_phys.with_name("wal_res.db")
+        shutil.copy2(src_phys, dst_phys)
+        for suf in ("-wal", "-shm"):
+            side = Path(f"{src_phys}{suf}")
+            if side.exists():
+                shutil.copy2(side, Path(f"{dst_phys}{suf}"))
+    wal_bytes_before = Path(f"{dst_phys}-wal").stat().st_size if Path(f"{dst_phys}-wal").exists() else 0
+    # Reopening a snapshot with stale -shm + non-empty -wal on virtiofs/POSIX must NOT SIGBUS and must truncate -wal
+    with ModuleDatabase(kern, "storage.local://core/wal_res.db", migrations=mig) as db2:
+        with db2.read_snapshot() as snap:
+            cnt = snap.query_one("SELECT COUNT(*) FROM kv")
+        check(cnt == (1,), f"Expected 1 row after residual WAL reopen, got {cnt}")
+        wal_after = Path(f"{dst_phys}-wal").stat().st_size if Path(f"{dst_phys}-wal").exists() else 0
+        check(wal_after == 0, f"Expected residual WAL truncated on open (before={wal_bytes_before}), got {wal_after}")
+    # Sequential close + reopen cycles on the same ModuleDatabase must remain 100% SIGBUS-free
+    for i in range(5):
+        with ModuleDatabase(kern, "storage.local://core/wal_res.db", migrations=mig) as db_cyc:
+            with db_cyc.write_transaction() as tx:
+                tx.execute("INSERT OR REPLACE INTO kv VALUES (?, ?)", (f"k{i}", str(i)))
+            with db_cyc.read_snapshot() as snap:
+                c_row = snap.query_one("SELECT COUNT(*) FROM kv")
+            check(c_row is not None and c_row[0] >= 2, f"Unexpected row count in cycle {i}: {c_row}")
+
+    # Verify _annotate_transport_lost_outcome enriches error_message with exit code / signal name
+    class _FakeProc:
+        def __init__(self, rc):
+            self._rc = rc
+        def poll(self):
+            return self._rc
+
+    class _FakeHandle:
+        def __init__(self, rc):
+            self.proc_tree = _FakeProc(rc)
+
+    lost = RemoteCallOutcome(was_accepted=True, transport_lost=True, error_code=ErrorCode.TRANSPORT_LOST, error_message="Peer socket closed before CALL_RESULT.")
+    sig_num = -int(signal.SIGBUS) if hasattr(signal, "SIGBUS") else -9
+    annotated = _annotate_transport_lost_outcome(_FakeHandle(sig_num), lost)  # type: ignore[arg-type]
+    check("worker exited with code" in (annotated.error_message or ""), f"Missing exit code annotation: {annotated}")
+    if hasattr(signal, "SIGBUS"):
+        check("SIGBUS" in (annotated.error_message or ""), f"Missing SIGBUS label: {annotated}")
+    ok_out = RemoteCallOutcome(was_accepted=True, transport_lost=False, error_message="ok")
+    check(_annotate_transport_lost_outcome(_FakeHandle(sig_num), ok_out) is ok_out, "Non-transport_lost outcome must pass through unchanged")

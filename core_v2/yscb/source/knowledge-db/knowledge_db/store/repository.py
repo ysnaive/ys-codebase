@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 import hashlib
 import json
 from typing import Literal, Optional
@@ -43,8 +44,12 @@ from .schema import (
     WM_TOTAL_SYMBOLS,
     WM_TOTAL_TERMS,
     WM_UNMANAGED_DOCS,
+    WM_VECTOR_DELTA_LOG,
     is_plans_space_id,
 )
+
+_MAX_VECTOR_DELTA_LOG_ENTRIES: int = 64
+_MAX_INCREMENTAL_DELTA_FILES: int = 64
 
 
 def _extract_file_ext(file_path: str) -> str:
@@ -99,10 +104,50 @@ def _refresh_avgdl_watermarks(tx: WriteTransaction) -> None:
     tx.set_watermark(WM_AVGDL_DOC, f"{max(1.0, float(row[4] or 1.0)):.6f}")
 
 
-def _refresh_corpus_count_watermarks(tx: WriteTransaction, active_model: str) -> int:
+def _record_vector_delta_log(
+    tx: WriteTransaction,
+    new_gen: int,
+    touched_files: Optional[Sequence[str]],
+) -> None:
+    """Append [new_gen, sorted_files] to bounded vector_delta_log watermark, or clear on rebuild/large delta."""
+    if touched_files is None:
+        tx.set_watermark(WM_VECTOR_DELTA_LOG, "")
+        return
+    uniq = sorted(set(touched_files))
+    if len(uniq) > _MAX_INCREMENTAL_DELTA_FILES:
+        tx.set_watermark(WM_VECTOR_DELTA_LOG, "")
+        return
+    entries: list[list[object]] = []
+    raw_prev = tx.get_watermark(WM_VECTOR_DELTA_LOG)
+    if raw_prev:
+        try:
+            parsed = json.loads(raw_prev)
+            if isinstance(parsed, list):
+                for item in parsed:
+                    if isinstance(item, list) and len(item) == 2 and type(item[0]) is int and isinstance(item[1], list):
+                        entries.append(item)
+        except json.JSONDecodeError:
+            entries = []
+    entries.append([new_gen, uniq])
+    if len(entries) > _MAX_VECTOR_DELTA_LOG_ENTRIES:
+        entries = entries[-_MAX_VECTOR_DELTA_LOG_ENTRIES:]
+    tx.set_watermark(WM_VECTOR_DELTA_LOG, json.dumps(entries, separators=(",", ":"), ensure_ascii=False))
+
+
+def _refresh_corpus_count_watermarks(
+    tx: WriteTransaction,
+    active_model: str,
+    *,
+    known_term_cnt: Optional[int] = None,
+    vectors_unchanged: bool = False,
+) -> int:
     """Persist O(1) corpus & embedded count watermarks inside an active write transaction."""
     sym_cnt = int((tx.query_one("SELECT COUNT(*) FROM symbols") or (0,))[0] or 0)
-    term_cnt = int((tx.query_one("SELECT COUNT(DISTINCT term) FROM postings") or (0,))[0] or 0)
+    term_cnt = (
+        known_term_cnt
+        if known_term_cnt is not None
+        else int((tx.query_one("SELECT COUNT(DISTINCT term) FROM postings") or (0,))[0] or 0)
+    )
     m_cnt = int((tx.query_one("SELECT COUNT(*) FROM managed_docs") or (0,))[0] or 0)
     u_cnt = int((tx.query_one("SELECT COUNT(*) FROM unmanaged_docs") or (0,))[0] or 0)
     tx.set_watermark(WM_TOTAL_SYMBOLS, str(sym_cnt))
@@ -110,29 +155,233 @@ def _refresh_corpus_count_watermarks(tx: WriteTransaction, active_model: str) ->
     tx.set_watermark(WM_MANAGED_DOCS, str(m_cnt))
     tx.set_watermark(WM_UNMANAGED_DOCS, str(u_cnt))
     if active_model:
-        vec_row = tx.query_one(
-            "SELECT COUNT(*), COALESCE(MAX(dim), 0) FROM symbol_vectors WHERE model_name = ?",
-            (active_model,),
+        reuse_vec_wm = (
+            vectors_unchanged
+            and tx.get_watermark(WM_EMBEDDED_MODEL) == active_model
+            and tx.get_watermark(WM_EMBEDDED_SYMBOLS) is not None
         )
-        emb_cnt = int(vec_row[0] or 0) if vec_row else 0
-        emb_dim = int(vec_row[1] or 0) if vec_row else 0
-        tx.set_watermark(WM_EMBEDDED_MODEL, active_model)
-        tx.set_watermark(WM_EMBEDDED_SYMBOLS, str(emb_cnt))
-        tx.set_watermark(WM_EMBEDDED_DIM, str(emb_dim))
-        if emb_dim > 0:
-            tx.set_watermark(WM_EMBEDDING_DIM, str(emb_dim))
+        if not reuse_vec_wm:
+            vec_row = tx.query_one(
+                "SELECT COUNT(*), COALESCE(MAX(dim), 0) FROM symbol_vectors WHERE model_name = ?",
+                (active_model,),
+            )
+            emb_cnt = int(vec_row[0] or 0) if vec_row else 0
+            emb_dim = int(vec_row[1] or 0) if vec_row else 0
+            tx.set_watermark(WM_EMBEDDED_MODEL, active_model)
+            tx.set_watermark(WM_EMBEDDED_SYMBOLS, str(emb_cnt))
+            tx.set_watermark(WM_EMBEDDED_DIM, str(emb_dim))
+            if emb_dim > 0:
+                tx.set_watermark(WM_EMBEDDING_DIM, str(emb_dim))
     return sym_cnt
 
 
-def _purge_file_payload(tx: WriteTransaction, file_path: str) -> None:
-    tx.execute(
-        "DELETE FROM postings WHERE sym_rowid IN (SELECT sym_rowid FROM symbols WHERE file_path = ?)",
-        (file_path,),
+def _purge_file_payload(
+    tx: WriteTransaction,
+    file_path: str,
+    *,
+    existing_vector_sids: Optional[frozenset[str]] = None,
+    keep_vector_sids: Optional[frozenset[str]] = None,
+    stale_sym_rowids: Optional[Sequence[int]] = None,
+    has_managed_doc: bool = True,
+    has_unmanaged_doc: bool = True,
+) -> bool:
+    """Purge per-file lexical/doc rows and only stale symbol_vectors rows; returns True if symbol_vectors changed."""
+    if stale_sym_rowids is not None:
+        if stale_sym_rowids:
+            for start in range(0, len(stale_sym_rowids), 500):
+                chunk = stale_sym_rowids[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                tx.execute(f"DELETE FROM postings WHERE sym_rowid IN ({ph})", chunk)
+                tx.execute(f"DELETE FROM symbols WHERE sym_rowid IN ({ph})", chunk)
+    else:
+        tx.execute(
+            "DELETE FROM postings WHERE sym_rowid IN (SELECT sym_rowid FROM symbols WHERE file_path = ?)",
+            (file_path,),
+        )
+        tx.execute("DELETE FROM symbols WHERE file_path = ?", (file_path,))
+    vectors_mutated = False
+    if existing_vector_sids is not None and keep_vector_sids is not None:
+        stale_sids = tuple(sorted(existing_vector_sids - keep_vector_sids))
+        if stale_sids:
+            for start in range(0, len(stale_sids), 500):
+                chunk = stale_sids[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                tx.execute(
+                    f"DELETE FROM symbol_vectors WHERE file_path = ? AND symbol_id IN ({ph})",
+                    (file_path, *chunk),
+                )
+            vectors_mutated = True
+    else:
+        tx.execute("DELETE FROM symbol_vectors WHERE file_path = ?", (file_path,))
+        vectors_mutated = True
+    if has_managed_doc:
+        tx.execute("DELETE FROM managed_docs WHERE file_path = ?", (file_path,))
+    if has_unmanaged_doc:
+        tx.execute("DELETE FROM unmanaged_docs WHERE file_path = ?", (file_path,))
+    return vectors_mutated
+
+
+@dataclass(frozen=True, slots=True)
+class _IncrementalSymbolDiffPlan:
+    """In-place symbol/posting diff plan eliminating B-tree churn on small incremental edits."""
+
+    keep_sym_sids_by_file: dict[str, set[str]]
+    stale_sym_rowids_by_file: dict[str, list[int]]
+    sym_line_updates: list[tuple[int, int, int]]
+    sym_full_updates: list[tuple[object, ...]]
+    postings_to_delete: list[tuple[str, int]]
+    postings_to_update: list[tuple[int, int, int, int, str, int]]
+    postings_to_insert: list[tuple[str, int, int, int, int, int]]
+    removed_diff_terms: set[str]
+    added_diff_terms: set[str]
+    has_len_change: bool
+
+
+def _plan_incremental_symbol_diff(
+    tx: WriteTransaction,
+    deltas: Sequence[FileStage1Delta],
+) -> _IncrementalSymbolDiffPlan:
+    """Preserve unchanged symbols and diff modified same-symbol_id rows/postings in place."""
+    delta_fps = tuple(d.file_path for d in deltas)
+    existing_by_file: dict[str, dict[str, tuple[int, int, int, tuple[object, ...]]]] = {}
+    for start in range(0, len(delta_fps), 200):
+        chunk = delta_fps[start : start + 200]
+        ph = ",".join("?" for _ in chunk)
+        for row in tx.query_all(
+            "SELECT sym_rowid, symbol_id, file_path, name, fqn, kind, language, "
+            "start_line, end_line, signature, members_text, docstring, "
+            "len_name, len_sig, len_members, len_doc, text_hash, file_ext "
+            f"FROM symbols WHERE file_path IN ({ph})",
+            chunk,
+        ):
+            r_fp = str(row[2])
+            existing_by_file.setdefault(r_fp, {})[str(row[1])] = (
+                int(row[0]),
+                int(row[7]),
+                int(row[8]),
+                (
+                    str(row[3]), str(row[4]), str(row[5]), str(row[6]),
+                    str(row[9]), str(row[10]), str(row[11]),
+                    int(row[12]), int(row[13]), int(row[14]), int(row[15]),
+                    str(row[16]), str(row[17]),
+                ),
+            )
+
+    matched: list[tuple[str, StoredSymbolRow, int, int, int, tuple[object, ...], tuple[object, ...], str]] = []
+    matched_sids_by_file: dict[str, set[str]] = {}
+    keep_rowids_by_file: dict[str, set[int]] = {}
+    for delta in deltas:
+        fp = delta.file_path
+        ex_map = existing_by_file.get(fp)
+        if not ex_map:
+            continue
+        f_ext = _extract_file_ext(fp)
+        for sym in delta.symbols:
+            if sym.file_path != fp:
+                continue
+            ex = ex_map.get(sym.symbol_id)
+            if ex is None:
+                continue
+            rowid, old_s, old_e, ex_content = ex
+            new_content = (
+                sym.name, sym.fqn, sym.kind.lower(), sym.language.lower(),
+                sym.signature, sym.members_text, sym.docstring,
+                sym.len_name, sym.len_sig, sym.len_members, sym.len_doc,
+                sym.text_hash, f_ext,
+            )
+            matched.append((fp, sym, rowid, old_s, old_e, ex_content, new_content, f_ext))
+            matched_sids_by_file.setdefault(fp, set()).add(sym.symbol_id)
+            keep_rowids_by_file.setdefault(fp, set()).add(rowid)
+
+    ex_postings_by_rowid: dict[int, dict[str, tuple[int, int, int, int]]] = {}
+    if matched:
+        matched_rowids = [m[2] for m in matched]
+        for start in range(0, len(matched_rowids), 500):
+            chunk = matched_rowids[start : start + 500]
+            ph = ",".join("?" for _ in chunk)
+            for r in tx.query_all(
+                f"SELECT sym_rowid, term, f_name, f_sig, f_members, f_doc FROM postings WHERE sym_rowid IN ({ph})",
+                chunk,
+            ):
+                ex_postings_by_rowid.setdefault(int(r[0]), {})[str(r[1])] = (
+                    int(r[2]), int(r[3]), int(r[4]), int(r[5]),
+                )
+
+    new_postings_by_file_sid: dict[tuple[str, str], dict[str, tuple[int, int, int, int]]] = {}
+    for delta in deltas:
+        m_sids = matched_sids_by_file.get(delta.file_path)
+        if not m_sids:
+            continue
+        fp = delta.file_path
+        for p in delta.postings:
+            if p.symbol_id in m_sids:
+                new_postings_by_file_sid.setdefault((fp, p.symbol_id), {})[p.term] = (
+                    p.f_name, p.f_sig, p.f_members, p.f_doc,
+                )
+
+    sym_line_updates: list[tuple[int, int, int]] = []
+    sym_full_updates: list[tuple[object, ...]] = []
+    postings_to_delete: list[tuple[str, int]] = []
+    postings_to_update: list[tuple[int, int, int, int, str, int]] = []
+    postings_to_insert: list[tuple[str, int, int, int, int, int]] = []
+    removed_diff_terms: set[str] = set()
+    added_diff_terms: set[str] = set()
+    has_len_change = False
+
+    for fp, sym, rowid, old_s, old_e, ex_content, new_content, f_ext in matched:
+        if ex_content != new_content:
+            if ex_content[7:11] != new_content[7:11]:
+                has_len_change = True
+            sym_full_updates.append(
+                (
+                    sym.name, sym.fqn, sym.kind.lower(), sym.language.lower(),
+                    sym.start_line, sym.end_line, sym.signature, sym.members_text, sym.docstring,
+                    sym.len_name, sym.len_sig, sym.len_members, sym.len_doc, sym.text_hash, f_ext,
+                    rowid,
+                )
+            )
+        elif old_s != sym.start_line or old_e != sym.end_line:
+            sym_line_updates.append((sym.start_line, sym.end_line, rowid))
+
+        ex_p = ex_postings_by_rowid.get(rowid) or {}
+        new_p = new_postings_by_file_sid.get((fp, sym.symbol_id)) or {}
+        if ex_p != new_p:
+            for term, ex_cnts in ex_p.items():
+                new_cnts = new_p.get(term)
+                if new_cnts is None:
+                    postings_to_delete.append((term, rowid))
+                    removed_diff_terms.add(term)
+                elif new_cnts != ex_cnts:
+                    postings_to_update.append((new_cnts[0], new_cnts[1], new_cnts[2], new_cnts[3], term, rowid))
+            for term, new_cnts in new_p.items():
+                if term not in ex_p:
+                    postings_to_insert.append((term, rowid, new_cnts[0], new_cnts[1], new_cnts[2], new_cnts[3]))
+                    added_diff_terms.add(term)
+
+    stale_sym_rowids_by_file: dict[str, list[int]] = {}
+    for delta in deltas:
+        fp = delta.file_path
+        ex_map = existing_by_file.get(fp)
+        if not ex_map:
+            stale_sym_rowids_by_file[fp] = []
+            continue
+        kept_rids = keep_rowids_by_file.get(fp)
+        if kept_rids:
+            stale_sym_rowids_by_file[fp] = [ex[0] for ex in ex_map.values() if ex[0] not in kept_rids]
+        else:
+            stale_sym_rowids_by_file[fp] = [ex[0] for ex in ex_map.values()]
+    return _IncrementalSymbolDiffPlan(
+        keep_sym_sids_by_file=matched_sids_by_file,
+        stale_sym_rowids_by_file=stale_sym_rowids_by_file,
+        sym_line_updates=sym_line_updates,
+        sym_full_updates=sym_full_updates,
+        postings_to_delete=postings_to_delete,
+        postings_to_update=postings_to_update,
+        postings_to_insert=postings_to_insert,
+        removed_diff_terms=removed_diff_terms,
+        added_diff_terms=added_diff_terms,
+        has_len_change=has_len_change,
     )
-    tx.execute("DELETE FROM symbols WHERE file_path = ?", (file_path,))
-    tx.execute("DELETE FROM symbol_vectors WHERE file_path = ?", (file_path,))
-    tx.execute("DELETE FROM managed_docs WHERE file_path = ?", (file_path,))
-    tx.execute("DELETE FROM unmanaged_docs WHERE file_path = ?", (file_path,))
 
 
 class KdbRepository:
@@ -287,15 +536,69 @@ class KdbRepository:
         reused_total = 0
         bulk_clean_rebuild = full_rebuild and not target_spaces_only
         with self._db.write_transaction() as tx:
-            delta_touched_prev_managed = False
-            if not full_rebuild and not deleted_files and deltas:
-                d_fps = tuple(dict.fromkeys(d.file_path for d in deltas))
-                for start in range(0, len(d_fps), 200):
-                    chunk = d_fps[start : start + 200]
+            touched_fps = sorted({*deleted_files, *(d.file_path for d in deltas)})
+            delta_fps = tuple(dict.fromkeys(d.file_path for d in deltas))
+            use_inc_sym_diff = (
+                (not bulk_clean_rebuild)
+                and (not full_rebuild)
+                and bool(deltas)
+                and (len(deltas) <= _MAX_INCREMENTAL_DELTA_FILES)
+                and (len(delta_fps) == len(deltas))
+            )
+            diff_plan: Optional[_IncrementalSymbolDiffPlan] = (
+                _plan_incremental_symbol_diff(tx, deltas) if use_inc_sym_diff else None
+            )
+            keep_sym_sids_by_file = diff_plan.keep_sym_sids_by_file if diff_plan is not None else {}
+            stale_sym_rowids_by_file = diff_plan.stale_sym_rowids_by_file if diff_plan is not None else {}
+
+            use_inc_term_cnt = (not full_rebuild) and (len(touched_fps) <= _MAX_INCREMENTAL_DELTA_FILES)
+            prev_term_raw = tx.get_watermark(WM_TOTAL_TERMS) if use_inc_term_cnt else None
+            old_terms: set[str] = set()
+            if prev_term_raw is not None and touched_fps:
+                if diff_plan is not None:
+                    old_terms.update(diff_plan.removed_diff_terms)
+                    if deleted_files:
+                        del_uniq = tuple(dict.fromkeys(deleted_files))
+                        for start in range(0, len(del_uniq), 200):
+                            chunk = del_uniq[start : start + 200]
+                            ph = ",".join("?" for _ in chunk)
+                            for r in tx.query_all(
+                                "SELECT DISTINCT term FROM postings "
+                                f"WHERE sym_rowid IN (SELECT sym_rowid FROM symbols WHERE file_path IN ({ph}))",
+                                chunk,
+                            ):
+                                old_terms.add(str(r[0]))
+                    all_stale_rids = [rid for rids in stale_sym_rowids_by_file.values() for rid in rids]
+                    for start in range(0, len(all_stale_rids), 500):
+                        chunk = all_stale_rids[start : start + 500]
+                        ph = ",".join("?" for _ in chunk)
+                        for r in tx.query_all(
+                            f"SELECT DISTINCT term FROM postings WHERE sym_rowid IN ({ph})",
+                            chunk,
+                        ):
+                            old_terms.add(str(r[0]))
+                else:
+                    for start in range(0, len(touched_fps), 200):
+                        chunk = touched_fps[start : start + 200]
+                        ph = ",".join("?" for _ in chunk)
+                        for r in tx.query_all(
+                            "SELECT DISTINCT term FROM postings "
+                            f"WHERE sym_rowid IN (SELECT sym_rowid FROM symbols WHERE file_path IN ({ph}))",
+                            chunk,
+                        ):
+                            old_terms.add(str(r[0]))
+
+            existing_mdoc_fps: set[str] = set()
+            existing_udoc_fps: set[str] = set()
+            if not bulk_clean_rebuild and delta_fps:
+                for start in range(0, len(delta_fps), 200):
+                    chunk = delta_fps[start : start + 200]
                     ph = ",".join("?" for _ in chunk)
-                    if tx.query_one(f"SELECT 1 FROM managed_docs WHERE file_path IN ({ph}) LIMIT 1", chunk) is not None:
-                        delta_touched_prev_managed = True
-                        break
+                    for r in tx.query_all(f"SELECT file_path FROM managed_docs WHERE file_path IN ({ph})", chunk):
+                        existing_mdoc_fps.add(str(r[0]))
+                    for r in tx.query_all(f"SELECT file_path FROM unmanaged_docs WHERE file_path IN ({ph})", chunk):
+                        existing_udoc_fps.add(str(r[0]))
+            delta_touched_prev_managed = (not full_rebuild) and (not deleted_files) and bool(existing_mdoc_fps)
             bulk_reuse_map: dict[tuple[str, str, str, str], tuple[int, bytes]] = {}
             if bulk_clean_rebuild:
                 if reuse_vectors:
@@ -318,6 +621,9 @@ class KdbRepository:
                 for sp_id in target_spaces_only:
                     self._remove_space_files_tx(tx, sp_id)
 
+            vector_changed_fps: set[str] = set()
+            keep_vec_sids_by_file: dict[str, set[str]] = {}
+            existing_vec_sids_by_file: dict[str, set[str]] = {}
             if not bulk_clean_rebuild:
                 for del_fp in deleted_files:
                     if target_spaces_only:
@@ -329,14 +635,70 @@ class KdbRepository:
                         rem = tx.query_one("SELECT COUNT(*) FROM file_spaces WHERE file_path = ?", (del_fp,))
                         if rem is None or int(rem[0] or 0) == 0:
                             _purge_file_payload(tx, del_fp)
+                        vector_changed_fps.add(del_fp)
                     else:
                         tx.execute("DELETE FROM file_spaces WHERE file_path = ?", (del_fp,))
                         _purge_file_payload(tx, del_fp)
+                        vector_changed_fps.add(del_fp)
 
-                if reuse_vectors and deltas:
+                existing_spaces_by_file: dict[str, set[str]] = {}
+                if deltas:
                     delta_fps = tuple(dict.fromkeys(d.file_path for d in deltas))
                     for start in range(0, len(delta_fps), 200):
                         chunk = delta_fps[start : start + 200]
+                        ph = ",".join("?" for _ in chunk)
+                        for r_fs in tx.query_all(
+                            f"SELECT file_path, space_id FROM file_spaces WHERE file_path IN ({ph})",
+                            chunk,
+                        ):
+                            existing_spaces_by_file.setdefault(str(r_fs[0]), set()).add(str(r_fs[1]))
+
+                if reuse_vectors and deltas:
+                    delta_fps = tuple(dict.fromkeys(d.file_path for d in deltas))
+                    existing_meta_by_sid: dict[str, tuple[str, str, str, str, str]] = {}
+                    existing_fqn_keys_by_file: dict[str, set[tuple[str, str, str]]] = {}
+                    for start in range(0, len(delta_fps), 200):
+                        chunk = delta_fps[start : start + 200]
+                        ph = ",".join("?" for _ in chunk)
+                        for row in tx.query_all(
+                            "SELECT symbol_id, file_path, fqn, name, kind, text_hash, model_name "
+                            f"FROM symbol_vectors WHERE file_path IN ({ph})",
+                            chunk,
+                        ):
+                            r_sid = str(row[0])
+                            r_fp = str(row[1])
+                            r_fqn = str(row[2])
+                            r_name = str(row[3])
+                            r_kind = str(row[4])
+                            r_hash = str(row[5])
+                            r_model = str(row[6])
+                            existing_vec_sids_by_file.setdefault(r_fp, set()).add(r_sid)
+                            if r_model == active_model:
+                                existing_meta_by_sid[r_sid] = (r_fp, r_fqn, r_name, r_kind, r_hash)
+                                existing_fqn_keys_by_file.setdefault(r_fp, set()).add((r_fqn, r_kind, r_hash))
+
+                    need_blob_fps: list[str] = []
+                    seen_blob_fps: set[str] = set()
+                    for delta in deltas:
+                        fp = delta.file_path
+                        keep_sids: set[str] = set()
+                        fqn_keys = existing_fqn_keys_by_file.get(fp)
+                        for sym in delta.symbols:
+                            kind_low = sym.kind.lower()
+                            prev_meta = existing_meta_by_sid.get(sym.symbol_id)
+                            if prev_meta is not None and prev_meta == (fp, sym.fqn, sym.name, kind_low, sym.text_hash):
+                                keep_sids.add(sym.symbol_id)
+                            elif fqn_keys and (
+                                (sym.fqn, sym.kind, sym.text_hash) in fqn_keys
+                                or (sym.fqn, kind_low, sym.text_hash) in fqn_keys
+                            ):
+                                if fp not in seen_blob_fps:
+                                    seen_blob_fps.add(fp)
+                                    need_blob_fps.append(fp)
+                        keep_vec_sids_by_file[fp] = keep_sids
+
+                    for start in range(0, len(need_blob_fps), 200):
+                        chunk = need_blob_fps[start : start + 200]
                         ph = ",".join("?" for _ in chunk)
                         for row in tx.query_all(
                             "SELECT file_path, fqn, kind, text_hash, dim, vector_blob "
@@ -348,10 +710,44 @@ class KdbRepository:
                                 bytes(row[5]),
                             )
 
+                fs_unchanged_fps: set[str] = set()
                 for delta in deltas:
-                    _purge_file_payload(tx, delta.file_path)
-                    if not target_spaces_only:
-                        tx.execute("DELETE FROM file_spaces WHERE file_path = ?", (delta.file_path,))
+                    fp = delta.file_path
+                    stale_rids = stale_sym_rowids_by_file.get(fp) if use_inc_sym_diff else None
+                    if reuse_vectors:
+                        mutated_v = _purge_file_payload(
+                            tx,
+                            fp,
+                            existing_vector_sids=frozenset(existing_vec_sids_by_file.get(fp, ())),
+                            keep_vector_sids=frozenset(keep_vec_sids_by_file.get(fp, ())),
+                            stale_sym_rowids=stale_rids,
+                            has_managed_doc=(fp in existing_mdoc_fps),
+                            has_unmanaged_doc=(fp in existing_udoc_fps),
+                        )
+                    else:
+                        mutated_v = _purge_file_payload(
+                            tx,
+                            fp,
+                            stale_sym_rowids=stale_rids,
+                            has_managed_doc=(fp in existing_mdoc_fps),
+                            has_unmanaged_doc=(fp in existing_udoc_fps),
+                        )
+                    if mutated_v:
+                        vector_changed_fps.add(fp)
+                    old_sps = existing_spaces_by_file.get(fp, set())
+                    new_sps = set(delta.spaces)
+                    if target_spaces_only:
+                        if not new_sps.issubset(old_sps):
+                            vector_changed_fps.add(fp)
+                        else:
+                            fs_unchanged_fps.add(fp)
+                    elif old_sps != new_sps:
+                        vector_changed_fps.add(fp)
+                        tx.execute("DELETE FROM file_spaces WHERE file_path = ?", (fp,))
+                    else:
+                        fs_unchanged_fps.add(fp)
+            else:
+                fs_unchanged_fps = set()
 
             fs_rows: list[tuple[str, str]] = []
             sym_rows: list[tuple[object, ...]] = []
@@ -363,29 +759,41 @@ class KdbRepository:
             for delta in deltas:
                 fp = delta.file_path
                 f_ext = _extract_file_ext(fp)
-                for sp_id in delta.spaces:
-                    fs_rows.append((fp, sp_id))
+                if fp not in fs_unchanged_fps:
+                    for sp_id in delta.spaces:
+                        fs_rows.append((fp, sp_id))
+                keep_syms = keep_sym_sids_by_file.get(fp)
                 for sym in delta.symbols:
                     kind_low = sym.kind.lower()
                     lang_low = sym.language.lower()
-                    sym_rows.append(
-                        (
-                            sym.symbol_id, sym.file_path, sym.name, sym.fqn, kind_low, lang_low,
-                            sym.start_line, sym.end_line, sym.signature, sym.members_text, sym.docstring,
-                            sym.len_name, sym.len_sig, sym.len_members, sym.len_doc, sym.text_hash, f_ext,
+                    if not (keep_syms and sym.symbol_id in keep_syms):
+                        sym_rows.append(
+                            (
+                                sym.symbol_id, sym.file_path, sym.name, sym.fqn, kind_low, lang_low,
+                                sym.start_line, sym.end_line, sym.signature, sym.members_text, sym.docstring,
+                                sym.len_name, sym.len_sig, sym.len_members, sym.len_doc, sym.text_hash, f_ext,
+                            )
                         )
-                    )
-                    cached = bulk_reuse_map.get((sym.file_path, sym.fqn, sym.kind, sym.text_hash))
-                    if cached is None and kind_low != sym.kind:
-                        cached = bulk_reuse_map.get((sym.file_path, sym.fqn, kind_low, sym.text_hash))
-                    if cached is not None:
-                        dim, blob = cached
-                        vec_rows.append(
-                            (sym.symbol_id, sym.file_path, sym.fqn, sym.name, kind_low, sym.text_hash, active_model, dim, blob)
-                        )
+                    if not bulk_clean_rebuild and sym.symbol_id in keep_vec_sids_by_file.get(fp, ()):
                         reused_total += 1
-                for p in delta.postings:
-                    raw_postings.append((p.term, p.symbol_id, p.f_name, p.f_sig, p.f_members, p.f_doc))
+                    else:
+                        cached = bulk_reuse_map.get((sym.file_path, sym.fqn, sym.kind, sym.text_hash))
+                        if cached is None and kind_low != sym.kind:
+                            cached = bulk_reuse_map.get((sym.file_path, sym.fqn, kind_low, sym.text_hash))
+                        if cached is not None:
+                            dim, blob = cached
+                            vec_rows.append(
+                                (sym.symbol_id, sym.file_path, sym.fqn, sym.name, kind_low, sym.text_hash, active_model, dim, blob)
+                            )
+                            vector_changed_fps.add(fp)
+                            reused_total += 1
+                if keep_syms:
+                    for p in delta.postings:
+                        if p.symbol_id not in keep_syms:
+                            raw_postings.append((p.term, p.symbol_id, p.f_name, p.f_sig, p.f_members, p.f_doc))
+                else:
+                    for p in delta.postings:
+                        raw_postings.append((p.term, p.symbol_id, p.f_name, p.f_sig, p.f_members, p.f_doc))
                 if delta.managed_doc is not None:
                     md = delta.managed_doc
                     mdoc_rows.append(
@@ -399,6 +807,31 @@ class KdbRepository:
                     ud = delta.unmanaged_doc
                     udoc_rows.append((ud.file_path, ud.title, ud.frontmatter_kind, ud.content_hash))
 
+            if diff_plan is not None:
+                if diff_plan.sym_line_updates:
+                    tx.executemany(
+                        "UPDATE symbols SET start_line = ?, end_line = ? WHERE sym_rowid = ?",
+                        diff_plan.sym_line_updates,
+                    )
+                if diff_plan.sym_full_updates:
+                    tx.executemany(
+                        "UPDATE symbols SET name = ?, fqn = ?, kind = ?, language = ?, "
+                        "start_line = ?, end_line = ?, signature = ?, members_text = ?, docstring = ?, "
+                        "len_name = ?, len_sig = ?, len_members = ?, len_doc = ?, text_hash = ?, file_ext = ? "
+                        "WHERE sym_rowid = ?",
+                        diff_plan.sym_full_updates,
+                    )
+                if diff_plan.postings_to_delete:
+                    tx.executemany(
+                        "DELETE FROM postings WHERE term = ? AND sym_rowid = ?",
+                        diff_plan.postings_to_delete,
+                    )
+                if diff_plan.postings_to_update:
+                    tx.executemany(
+                        "UPDATE postings SET f_name = ?, f_sig = ?, f_members = ?, f_doc = ? "
+                        "WHERE term = ? AND sym_rowid = ?",
+                        diff_plan.postings_to_update,
+                    )
             if fs_rows:
                 tx.executemany("INSERT OR IGNORE INTO file_spaces (file_path, space_id) VALUES (?, ?)", fs_rows)
             if sym_rows:
@@ -416,6 +849,7 @@ class KdbRepository:
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     vec_rows,
                 )
+            post_rows: list[tuple[str, int, int, int, int, int]] = []
             if raw_postings:
                 sym_rowid_map: dict[str, int] = {}
                 if bulk_clean_rebuild:
@@ -447,12 +881,38 @@ class KdbRepository:
                     for term, sid, fn, fs, fm, fd in raw_postings
                     if sid in sym_rowid_map
                 ]
-                if post_rows:
-                    tx.executemany(
-                        "INSERT INTO postings (term, sym_rowid, f_name, f_sig, f_members, f_doc) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
-                        post_rows,
+
+            known_term_cnt: Optional[int] = None
+            if prev_term_raw is not None:
+                new_terms = {p[0] for p in post_rows}
+                if diff_plan is not None and diff_plan.added_diff_terms:
+                    new_terms.update(diff_plan.added_diff_terms)
+                probe_terms = sorted(old_terms | new_terms)
+                if not probe_terms:
+                    known_term_cnt = max(0, int(prev_term_raw or 0))
+                else:
+                    still_present: set[str] = set()
+                    for start in range(0, len(probe_terms), 500):
+                        chunk = probe_terms[start : start + 500]
+                        ph = ",".join("?" for _ in chunk)
+                        for r in tx.query_all(f"SELECT DISTINCT term FROM postings WHERE term IN ({ph})", chunk):
+                            still_present.add(str(r[0]))
+                    known_term_cnt = max(
+                        0,
+                        int(prev_term_raw or 0) - len(old_terms - still_present) + len(new_terms - still_present),
                     )
+
+            all_insert_postings = (
+                [*post_rows, *diff_plan.postings_to_insert]
+                if (diff_plan is not None and diff_plan.postings_to_insert)
+                else post_rows
+            )
+            if all_insert_postings:
+                tx.executemany(
+                    "INSERT INTO postings (term, sym_rowid, f_name, f_sig, f_members, f_doc) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    all_insert_postings,
+                )
             if mdoc_rows:
                 tx.executemany(
                     "INSERT INTO managed_docs (file_path, doc_type, status, "
@@ -467,8 +927,22 @@ class KdbRepository:
                     udoc_rows,
                 )
 
-            _refresh_avgdl_watermarks(tx)
-            total_syms = _refresh_corpus_count_watermarks(tx, active_model)
+            syms_content_unchanged = (
+                diff_plan is not None
+                and (not diff_plan.has_len_change)
+                and (not deleted_files)
+                and (not sym_rows)
+                and (not any(stale_sym_rowids_by_file.values()))
+                and (tx.get_watermark(WM_AVGDL_NAME) is not None)
+            )
+            if not syms_content_unchanged:
+                _refresh_avgdl_watermarks(tx)
+            total_syms = _refresh_corpus_count_watermarks(
+                tx,
+                active_model,
+                known_term_cnt=known_term_cnt,
+                vectors_unchanged=(not bulk_clean_rebuild and not full_rebuild and not vector_changed_fps),
+            )
             has_non_plan_change = bool(
                 full_rebuild
                 or deleted_files
@@ -485,7 +959,8 @@ class KdbRepository:
                 tx.set_watermark(WM_LAST_DOCS_CHECK_SIG, "")
             for k, v in watermarks.items():
                 tx.set_watermark(k, v)
-            tx.mark_generation_bumped()
+            new_gen = int(tx.mark_generation_bumped().value)
+            _record_vector_delta_log(tx, new_gen, None if full_rebuild else sorted(vector_changed_fps))
             return (reused_total, total_syms)
 
     def _remove_space_files_tx(self, tx: WriteTransaction, space_id: str) -> int:
@@ -532,7 +1007,8 @@ class KdbRepository:
             tx.set_watermark(WM_EMBEDDED_DIM, "0")
             tx.set_watermark(WM_EMBEDDED_MODEL, "")
             _refresh_avgdl_watermarks(tx)
-            tx.mark_generation_bumped()
+            new_gen = int(tx.mark_generation_bumped().value)
+            _record_vector_delta_log(tx, new_gen, None)
             return removed
 
     def clean_space(self, space_id: str, space_wm_key: str) -> int:
@@ -554,7 +1030,8 @@ class KdbRepository:
             _refresh_avgdl_watermarks(tx)
             active_model = tx.get_watermark(WM_EMBEDDING_MODEL) or tx.get_watermark(WM_EMBEDDED_MODEL) or ""
             _refresh_corpus_count_watermarks(tx, active_model)
-            tx.mark_generation_bumped()
+            new_gen = int(tx.mark_generation_bumped().value)
+            _record_vector_delta_log(tx, new_gen, None)
             return purged_files
 
     def clear_vectors_for_model_switch(self, new_model: str) -> None:
@@ -572,7 +1049,8 @@ class KdbRepository:
             tx.set_watermark(WM_EMBEDDED_MODEL, new_model)
             tx.set_watermark(WM_EMBEDDED_SYMBOLS, str(emb_cnt))
             tx.set_watermark(WM_EMBEDDED_DIM, str(emb_dim))
-            tx.mark_generation_bumped()
+            new_gen = int(tx.mark_generation_bumped().value)
+            _record_vector_delta_log(tx, new_gen, None)
 
     def list_missing_vector_inputs(self, active_model: str, *, limit: int = 0) -> tuple[MissingVectorInput, ...]:
         """Return lightweight symbol inputs lacking a (symbol_id, model_name, text_hash) vector row."""
@@ -677,7 +1155,8 @@ class KdbRepository:
                 tx.set_watermark(WM_EMBEDDED_MODEL, active_model)
                 tx.set_watermark(WM_EMBEDDED_SYMBOLS, str(emb_cnt))
                 tx.set_watermark(WM_EMBEDDED_DIM, str(emb_dim))
-                tx.mark_generation_bumped()
+                new_gen = int(tx.mark_generation_bumped().value)
+                _record_vector_delta_log(tx, new_gen, sorted({row.file_path for row in rows}))
             if dim > 0:
                 tx.set_watermark(WM_EMBEDDING_MODEL, active_model)
                 tx.set_watermark(WM_EMBEDDING_DIM, str(dim))
@@ -820,19 +1299,25 @@ class KdbRepository:
     def load_symbols_by_ids(
         self,
         symbol_ids: Sequence[str],
+        *,
+        include_members: bool = True,
+        include_docstring: bool = True,
+        preloaded_file_spaces: Optional[Mapping[str, frozenset[str]]] = None,
     ) -> tuple[dict[str, StoredSymbolRow], dict[str, tuple[str, ...]]]:
-        """Hydrate full StoredSymbolRow + file_spaces ONLY for final scored winner IDs."""
+        """Hydrate StoredSymbolRow + file_spaces ONLY for final scored winner IDs."""
         uniq_ids = tuple(dict.fromkeys(symbol_ids))
         if not uniq_ids:
             return ({}, {})
+        members_col = "members_text" if include_members else "''"
+        doc_col = "docstring" if include_docstring else "''"
         sym_map: dict[str, StoredSymbolRow] = {}
         with self._db.read_snapshot() as snap:
-            for start in range(0, len(uniq_ids), 200):
-                chunk = uniq_ids[start : start + 200]
+            for start in range(0, len(uniq_ids), 900):
+                chunk = uniq_ids[start : start + 900]
                 ph = ",".join("?" for _ in chunk)
                 rows = snap.query_all(
                     "SELECT symbol_id, file_path, name, fqn, kind, language, start_line, end_line, "
-                    "signature, members_text, docstring, len_name, len_sig, len_members, len_doc, text_hash "
+                    f"signature, {members_col}, {doc_col}, len_name, len_sig, len_members, len_doc, text_hash "
                     f"FROM symbols WHERE symbol_id IN ({ph})",
                     chunk,
                 )
@@ -845,7 +1330,11 @@ class KdbRepository:
                         len_name=int(r[11]), len_sig=int(r[12]), len_members=int(r[13]), len_doc=int(r[14]),
                         text_hash=str(r[15]),
                     )
-            file_spaces_map = self._load_file_spaces_map(snap, tuple({s.file_path for s in sym_map.values()}))
+            uniq_fps = tuple({s.file_path for s in sym_map.values()})
+            if preloaded_file_spaces is not None and all(fp in preloaded_file_spaces for fp in uniq_fps):
+                file_spaces_map = {fp: tuple(sorted(preloaded_file_spaces[fp])) for fp in uniq_fps}
+            else:
+                file_spaces_map = self._load_file_spaces_map(snap, uniq_fps)
             return (sym_map, file_spaces_map)
 
     def load_filtered_vectors(
@@ -884,6 +1373,53 @@ class KdbRepository:
                 )
             file_spaces_map = self._load_file_spaces_map(snap, tuple({s.file_path for s in sym_map.values()}))
             return (tuple(vecs), sym_map, file_spaces_map)
+
+    def read_vector_cache_state(self) -> tuple[int, str]:
+        """Read (committed_gen, vector_delta_log_json) in a single lock-free snapshot."""
+        with self._db.read_snapshot() as snap:
+            gen_val = int(snap.committed_gen().value)
+            log_raw = snap.get_watermark(WM_VECTOR_DELTA_LOG) or ""
+            return (gen_val, log_raw)
+
+    def load_vector_matrix_for_files(
+        self,
+        active_model: str,
+        file_paths: Sequence[str],
+    ) -> tuple[tuple[VectorMatrixCorpusRow, ...], dict[str, frozenset[str]]]:
+        """Load vector blobs + filter metadata + file_spaces ONLY for the given file_paths."""
+        uniq = tuple(dict.fromkeys(file_paths))
+        if not uniq:
+            return ((), {})
+        vec_rows: list[VectorMatrixCorpusRow] = []
+        fs_acc: dict[str, set[str]] = {}
+        with self._db.read_snapshot() as snap:
+            for start in range(0, len(uniq), 200):
+                chunk = uniq[start : start + 200]
+                ph = ",".join("?" for _ in chunk)
+                rows = snap.query_all(
+                    "SELECT v.symbol_id, s.file_path, s.language, s.kind, s.file_ext, v.dim, v.vector_blob "
+                    "FROM symbol_vectors v JOIN symbols s ON v.symbol_id = s.symbol_id "
+                    f"WHERE v.model_name = ? AND s.file_path IN ({ph})",
+                    (active_model, *chunk),
+                )
+                for r in rows:
+                    vec_rows.append(
+                        VectorMatrixCorpusRow(
+                            symbol_id=str(r[0]),
+                            file_path=str(r[1]),
+                            language=str(r[2]).lower(),
+                            kind=str(r[3]).lower(),
+                            file_ext=str(r[4]).lower(),
+                            dim=int(r[5]),
+                            vector_blob=bytes(r[6]),
+                        )
+                    )
+                for r in snap.query_all(
+                    f"SELECT file_path, space_id FROM file_spaces WHERE file_path IN ({ph})",
+                    chunk,
+                ):
+                    fs_acc.setdefault(str(r[0]), set()).add(str(r[1]))
+        return (tuple(vec_rows), {fp: frozenset(sps) for fp, sps in fs_acc.items()})
 
     def load_vector_matrix_corpus(
         self,
@@ -1068,8 +1604,8 @@ class KdbRepository:
         acc: dict[str, list[str]] = {}
         seen: dict[str, set[str]] = {}
         with self._db.read_snapshot() as snap:
-            for start in range(0, len(lowers), 200):
-                chunk = lowers[start : start + 200]
+            for start in range(0, len(lowers), 900):
+                chunk = lowers[start : start + 900]
                 n_ph = ",".join("?" for _ in chunk)
                 rows = snap.query_all(
                     f"SELECT DISTINCT name, file_path FROM symbols "
@@ -1077,10 +1613,11 @@ class KdbRepository:
                     (*chunk, *type_kinds),
                 )
                 for r in rows:
-                    name = str(r[0])
+                    r0, r1 = r[0], r[1]
+                    name = r0 if type(r0) is str else str(r0)
                     if name not in want_exact:
                         continue
-                    fp = str(r[1])
+                    fp = r1 if type(r1) is str else str(r1)
                     s_set = seen.setdefault(name, set())
                     if fp not in s_set:
                         s_set.add(fp)
@@ -1097,15 +1634,24 @@ class KdbRepository:
             return {}
         acc: dict[str, list[tuple[str, str, str, str]]] = {fp: [] for fp in uniq}
         with self._db.read_snapshot() as snap:
-            for start in range(0, len(uniq), 200):
-                chunk = uniq[start : start + 200]
+            for start in range(0, len(uniq), 900):
+                chunk = uniq[start : start + 900]
                 ph = ",".join("?" for _ in chunk)
                 rows = snap.query_all(
                     f"SELECT file_path, symbol_id, name, fqn, kind FROM symbols WHERE file_path IN ({ph})",
                     chunk,
                 )
                 for r in rows:
-                    fp = str(r[0])
-                    if fp in acc:
-                        acc[fp].append((str(r[1]), str(r[2]), str(r[3]), str(r[4]).lower()))
+                    r0, r1, r2, r3, r4 = r[0], r[1], r[2], r[3], r[4]
+                    fp = r0 if type(r0) is str else str(r0)
+                    bucket = acc.get(fp)
+                    if bucket is not None:
+                        bucket.append(
+                            (
+                                r1 if type(r1) is str else str(r1),
+                                r2 if type(r2) is str else str(r2),
+                                r3 if type(r3) is str else str(r3),
+                                (r4 if type(r4) is str else str(r4)).lower(),
+                            )
+                        )
         return {fp: tuple(items) for fp, items in acc.items()}

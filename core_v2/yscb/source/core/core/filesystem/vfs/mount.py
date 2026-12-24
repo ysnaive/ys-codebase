@@ -593,21 +593,30 @@ def _make_reverse_entry(
     )
 
 
-def _match_reverse_entry_fast(
+def _match_reverse_entry_rel_fast(
     entry: _VfsPhysicalReverseEntry,
     abs_path: HostPath,
     cand_trimmed: str,
-) -> Optional[SemanticUri]:
-    """反向項/abs_path/比較鍵 -> 比對前綴並以 OS 排除連結根與 realpath 偏差，切分合法區段 -> SemanticUri 或 None。"""
+    *,
+    caller_verified_no_symlink: bool = False,
+) -> Optional[str]:
+    """反向項/abs_path/比較鍵 -> 比對前綴並排除連結根與 realpath 偏差，回傳正規化相對路徑字串或 None。"""
     if cand_trimmed != entry.root_cmp_trimmed and not cand_trimmed.startswith(entry.root_cmp_prefix):
         return None
+    if os.name != "nt" and caller_verified_no_symlink:
+        if cand_trimmed == entry.root_cmp_trimmed:
+            return ""
+        rel_tail = cand_trimmed[len(entry.root_cmp_prefix) :]
+        if not rel_tail or ("@" in rel_tail and "@" in rel_tail.split("/")):
+            return None
+        return rel_tail
     raw_root = str(entry.root_path)
     if is_symlink_or_reparse(raw_root):
         return None
     if os.path.lexists(raw_root) and os.path.normcase(safe_realpath(raw_root)).rstrip("/\\") != entry.root_cmp_trimmed:
         return None
     if cand_trimmed == entry.root_cmp_trimmed:
-        return SemanticUri(entry.scheme, "")
+        return ""
     raw_abs = str(abs_path)
     abs_parts = Path(raw_abs).parts
     root_parts = entry.root_path.path.parts
@@ -625,7 +634,26 @@ def _match_reverse_entry_fast(
         parts = tuple(p for p in Path(rel_os).parts if p not in ("", "."))
     if not parts or "@" in parts or any(not is_valid_relative_segment(p) for p in parts):
         return None
-    return SemanticUri(entry.scheme, "/".join(parts))
+    return "/".join(parts)
+
+
+def _match_reverse_entry_fast(
+    entry: _VfsPhysicalReverseEntry,
+    abs_path: HostPath,
+    cand_trimmed: str,
+    *,
+    caller_verified_no_symlink: bool = False,
+) -> Optional[SemanticUri]:
+    """反向項/abs_path/比較鍵 -> 委派 _match_reverse_entry_rel_fast 切分合法區段並包裝 -> SemanticUri 或 None。"""
+    rel_path = _match_reverse_entry_rel_fast(
+        entry,
+        abs_path,
+        cand_trimmed,
+        caller_verified_no_symlink=caller_verified_no_symlink,
+    )
+    if rel_path is None:
+        return None
+    return SemanticUri(entry.scheme, rel_path)
 
 
 class UriMountTable:
@@ -764,6 +792,10 @@ class UriMountTable:
         self._undefined_reasons = undefined_reasons
         self._reverse_entries = tuple(reverse_entries)
         self._physical_roots = phys_roots
+        self._physical_root_lens = {
+            m_sch: len(m_root.comparison_key.rstrip("/\\"))
+            for m_sch, m_root in phys_roots
+        }
 
     def list_rules(self) -> tuple[MountRule, ...]:
         """無參數 -> 凍結 MountRule 元組[無鎖] -> 順序一致。"""
@@ -803,7 +835,12 @@ class UriMountTable:
             return None
         cand_trimmed = abs_path.comparison_key.rstrip("/\\")
         for entry in self._reverse_entries:
-            matched_uri = _match_reverse_entry_fast(entry, abs_path, cand_trimmed)
+            matched_uri = _match_reverse_entry_fast(
+                entry,
+                abs_path,
+                cand_trimmed,
+                caller_verified_no_symlink=True,
+            )
             if matched_uri is not None:
                 return matched_uri
         return None
@@ -817,7 +854,12 @@ class UriMountTable:
         cand_trimmed = host_path.comparison_key.rstrip("/\\")
         matches: list[tuple[str, SemanticUri]] = []
         for entry in self._reverse_entries:
-            matched_uri = _match_reverse_entry_fast(entry, host_path, cand_trimmed)
+            matched_uri = _match_reverse_entry_fast(
+                entry,
+                host_path,
+                cand_trimmed,
+                caller_verified_no_symlink=True,
+            )
             if matched_uri is not None:
                 matches.append((entry.scheme, matched_uri))
         return tuple(matches)
@@ -948,16 +990,22 @@ class VfsMountRouteInfo:
 
 def vfs_inspect_mount_route(table: UriMountTable, uri: SemanticUri) -> VfsMountRouteInfo:
     """table 與 URI -> 解析頂層與終端提供者並取未遮罩 HostPath -> VfsMountRouteInfo，違規拋 YscbError。"""
-    prov = table.get_provider(uri.scheme)
+    prov = table._providers.get(uri.scheme)
+    if prov is None:
+        prov = table.get_provider(uri.scheme)
     if uri.scheme in table._undefined_reasons:
         _ = prov.try_get_physical_path(uri)
         return VfsMountRouteInfo(provider=prov, terminal_uri=uri, terminal_provider=prov, unmasked_host_path=None)
     alias_info = table._alias_targets.get(uri.scheme)
     if alias_info is not None:
-        term_prov = table.get_provider(alias_info.terminal_scheme)
-        term_uri = SemanticUri(alias_info.terminal_scheme, alias_info.prefix_rel)
-        if uri.rel_path:
-            term_uri = term_uri.join(uri.rel_path)
+        term_prov = table._providers.get(alias_info.terminal_scheme)
+        if term_prov is None:
+            term_prov = table.get_provider(alias_info.terminal_scheme)
+        if alias_info.prefix_rel and uri.rel_path:
+            combined_rel = f"{alias_info.prefix_rel}/{uri.rel_path}"
+        else:
+            combined_rel = uri.rel_path or alias_info.prefix_rel
+        term_uri = SemanticUri(alias_info.terminal_scheme, combined_rel)
         hp = vfs_try_resolve_unmasked_host_path(term_prov, term_uri)
         return VfsMountRouteInfo(
             provider=prov,
@@ -972,6 +1020,68 @@ def vfs_inspect_mount_route(table: UriMountTable, uri: SemanticUri) -> VfsMountR
 def vfs_list_physical_mount_roots(table: UriMountTable) -> tuple[tuple[str, HostPath], ...]:
     """table -> 讀預排序實體根清單 -> (scheme, HostPath) 元組。"""
     return table._physical_roots
+
+
+def vfs_physical_mount_root_lens(table: UriMountTable) -> Mapping[str, int]:
+    """table -> 讀預計算各實體掛載根長度表 -> 唯讀映射。"""
+    return table._physical_root_lens
+
+
+def vfs_iter_covering_mounts_verified(
+    table: UriMountTable,
+    host_path: HostPath,
+) -> tuple[tuple[str, SemanticUri], ...]:
+    """table 與已核驗無連結之 HostPath -> 免重複全鏈 has_symlink_raw_path 收集所有涵蓋掛載 -> (scheme, SemanticUri) 元組。"""
+    cand_trimmed = host_path.comparison_key.rstrip("/\\")
+    matches: list[tuple[str, SemanticUri]] = []
+    for entry in table._reverse_entries:
+        matched_uri = _match_reverse_entry_fast(
+            entry,
+            host_path,
+            cand_trimmed,
+            caller_verified_no_symlink=True,
+        )
+        if matched_uri is not None:
+            matches.append((entry.scheme, matched_uri))
+    return tuple(matches)
+
+
+def vfs_iter_covering_mount_pairs_verified(
+    table: UriMountTable,
+    host_path: HostPath,
+) -> tuple[tuple[str, str], ...]:
+    """table 與已核驗無連結之 HostPath -> 零 SemanticUri 配置收集所有涵蓋掛載之 `(scheme, rel_path)` 元組。"""
+    cand_trimmed = host_path.comparison_key.rstrip("/\\")
+    matches: list[tuple[str, str]] = []
+    if os.name != "nt":
+        for entry in table._reverse_entries:
+            if cand_trimmed == entry.root_cmp_trimmed:
+                matches.append((entry.scheme, ""))
+            elif cand_trimmed.startswith(entry.root_cmp_prefix):
+                rel_tail = cand_trimmed[len(entry.root_cmp_prefix) :]
+                if rel_tail and ("@" not in rel_tail or "@" not in rel_tail.split("/")):
+                    matches.append((entry.scheme, rel_tail))
+        return tuple(matches)
+    for entry in table._reverse_entries:
+        rel_path = _match_reverse_entry_rel_fast(
+            entry,
+            host_path,
+            cand_trimmed,
+            caller_verified_no_symlink=True,
+        )
+        if rel_path is not None:
+            matches.append((entry.scheme, rel_path))
+    return tuple(matches)
+
+
+def vfs_has_strict_submount_under(
+    table: UriMountTable,
+    host_path: HostPath,
+) -> bool:
+    """table 與已核驗目錄 HostPath -> 判定是否有嚴格位於其子樹內之實體掛載根（零 I/O）-> bool。"""
+    dir_trimmed = host_path.comparison_key.rstrip("/\\")
+    dir_prefix = f"{dir_trimmed}{os.sep}" if dir_trimmed else os.sep
+    return any(entry.root_cmp_trimmed.startswith(dir_prefix) for entry in table._reverse_entries)
 
 
 def _try_extract_root_host_path(

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import math
 import os
 import threading
@@ -33,6 +33,7 @@ from core.execution.runtime import (
     CallPropagationContext,
     ClientRoutingPolicy,
     ConfigViewPort,
+    DaemonRpcInvokeEnvelope,
     DaemonRpcInvokeReply,
     InvokeRequest,
     LOCKS_SUBDIR,
@@ -52,7 +53,7 @@ from core.filesystem.fs import (
     resolve_contained_subpath,
     try_resolve_contained_subpath,
 )
-from core.filesystem.space import GitignoreMaterializer, SpaceRegistry, SpaceScanner
+from core.filesystem.space import GitignoreMaterializer, SpaceRegistry, SpaceScanner, SpaceSpec
 from core.filesystem.storage import ModuleDatabase
 from core.filesystem.vfs import (
     KernelVfs,
@@ -96,20 +97,6 @@ from core.surface.bootstrap.provider_adapter import (
     safe_aggregate_core,
 )
 from core.surface.sdk import MigrationRequest
-
-
-@dataclass(frozen=True, slots=True)
-class _SpaceNotifyRpcEnvelope:
-    """跨進程動態空間通知RPC封包"""
-    task_id: TaskId
-    raw_input: JsonObject
-    workspace_root: HostPath
-    caller_cwd: HostPath
-    timeout_ms: Optional[int] = None
-    caller_env: Mapping[str, str] = field(default_factory=dict)
-    approval_scope: frozenset[TaskId] = field(default_factory=frozenset)
-    allow_conditional: bool = True
-    is_internal_trigger: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,42 +177,51 @@ def rebind_readonly_matcher_impl(
     readonly_policy: ReadonlyPolicy,
     is_reserved_path_fn: Callable[..., bool],
 ) -> None:
-    """入空間表與唯讀策略->回綁全域與擁有者唯讀匹配器->回None"""
+    """入空間表與唯讀策略->回綁全域與擁有者唯讀匹配器（按不可變快照物件身分快取 readonly 規格並先做前綴/規則匹配再驗保留區）->回None"""
+    last_specs_ref: list[Optional[tuple[SpaceSpec, ...]]] = [None]
+    cached_ro_specs: list[tuple[SpaceSpec, ...]] = [()]
+
+    def _get_ro_specs() -> tuple[SpaceSpec, ...]:
+        specs = space_registry.list_spaces()
+        if specs is not last_specs_ref[0]:
+            last_specs_ref[0] = specs
+            cached_ro_specs[0] = tuple(
+                sp for sp in specs if sp.space_id.owner != "" and sp.space_id.name == "readonly"
+            )
+        return cached_ro_specs[0]
+
     def _matches_readonly_space(hp: HostPath) -> bool:
-        for spec in space_registry.list_spaces():
-            if spec.space_id.owner == "":
+        for spec in _get_ro_specs():
+            try:
+                if not space_registry.match_path(spec.space_id, hp).matched:
+                    continue
+            except YscbError:
                 continue
-            if spec.space_id.name == "readonly":
-                if spec.space_id.owner != "core" and is_reserved_path_fn(
-                    hp,
-                    owner=spec.space_id.owner,
-                ):
-                    continue
-                try:
-                    if space_registry.match_path(spec.space_id, hp).matched:
-                        return True
-                except YscbError:
-                    continue
+            if spec.space_id.owner != "core" and is_reserved_path_fn(
+                hp,
+                owner=spec.space_id.owner,
+            ):
+                continue
+            return True
         return False
 
     def _matches_readonly_owner(hp: HostPath, owner: str) -> bool:
         if owner != "core" and is_reserved_path_fn(hp, owner=owner):
             return False
         has_own = False
-        for spec in space_registry.list_spaces():
-            if spec.space_id.owner == "" or spec.space_id.name != "readonly":
-                continue
+        for spec in _get_ro_specs():
             sp_owner = spec.space_id.owner
-            if sp_owner != "core" and is_reserved_path_fn(hp, owner=sp_owner):
-                continue
             try:
                 matched = space_registry.match_path(spec.space_id, hp).matched
             except YscbError:
                 continue
-            if matched:
-                if sp_owner != owner:
-                    return False
-                has_own = True
+            if not matched:
+                continue
+            if sp_owner != "core" and is_reserved_path_fn(hp, owner=sp_owner):
+                continue
+            if sp_owner != owner:
+                return False
+            has_own = True
         return has_own
 
     readonly_policy.update_matcher(_matches_readonly_space, owner_matcher=_matches_readonly_owner)
@@ -574,12 +570,13 @@ def notify_dynamic_space_mutation(
     notify_timeout_ms = 5000 if IS_WINDOWS else 2000
     try:
         wire_payload = DataclassCodec.encode_envelope(
-            _SpaceNotifyRpcEnvelope(
+            DaemonRpcInvokeEnvelope(
                 task_id=TaskId("core.space.on_dynamic_mutated"),
                 raw_input={},
                 workspace_root=yscb_root,
                 caller_cwd=host_dir,
                 timeout_ms=notify_timeout_ms,
+                allow_conditional=True,
             )
         )
         rpc_out = call_ephemeral_daemon_rpc(

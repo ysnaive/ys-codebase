@@ -72,6 +72,30 @@ def resolve_contained_subpath(root: HostPath, *parts: str) -> HostPath:
     """接收基準目錄 HostPath root 與相對路徑片段 parts，驗證 root 與目標全程無 Symlink/Reparse、逐段合法且 commonpath 嚴格收納於 root 內；回傳目標 HostPath，空區段／越界拋 ValueError，偵測連結拋 YscbError(SECURITY_GATED)。"""
     if not isinstance(root, HostPath):
         raise ValueError(f"resolve_contained_subpath requires HostPath root, got {root!r}")
+    if not IS_WINDOWS:
+        raw_root = root.comparison_key
+        real_root_raw = os.path.realpath(raw_root)
+        if real_root_raw != raw_root or is_symlink_or_reparse(raw_root):
+            raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink or reparse root directory: {raw_root}")
+        if not parts:
+            return root
+        cleaned = [validate_relative_segment(p, label="contained subpath segment") for p in parts]
+        cur = real_root_raw
+        ancestor_exists = True
+        last_idx = len(cleaned) - 1
+        for idx, seg in enumerate(cleaned):
+            nxt = f"/{seg}" if cur == "/" else f"{cur}/{seg}"
+            if ancestor_exists:
+                st = _lstat_nofollow_or_none(nxt)
+                if st is None:
+                    ancestor_exists = False
+                else:
+                    if stat.S_ISLNK(st.st_mode):
+                        raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink or reparse point inside '{root}': {nxt}")
+                    if idx < last_idx and not stat.S_ISDIR(st.st_mode):
+                        raise YscbError(ErrorCode.SECURITY_GATED, f"Non-directory intermediate path inside '{root}': {nxt}")
+            cur = nxt
+        return root.join(*cleaned)
     raw_root = str(root)
     real_root_raw = safe_realpath(raw_root)
     if is_symlink_or_reparse(raw_root) or os.path.normcase(real_root_raw) != os.path.normcase(os.path.normpath(raw_root)):
@@ -96,8 +120,8 @@ def resolve_contained_subpath(root: HostPath, *parts: str) -> HostPath:
                     raise YscbError(ErrorCode.SECURITY_GATED, f"Non-directory intermediate path inside '{root}': {nxt}")
                 deepest_existing = nxt
         cur = nxt
-    real_root = os.path.normcase(real_root_raw)
     if deepest_existing != real_root_raw:
+        real_root = os.path.normcase(real_root_raw)
         real_deepest = os.path.normcase(safe_realpath(deepest_existing))
         if real_deepest != os.path.normcase(os.path.normpath(deepest_existing)):
             raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing redirected path inside '{root}': {deepest_existing}")
@@ -126,6 +150,35 @@ def _walk_nonsymlink_path(raw_path: str) -> Optional[str]:
     walk_st = _lstat_nofollow_or_none(walk_path)
     if walk_st is not None and _is_stat_symlink_or_reparse(walk_st):
         return None
+    if not IS_WINDOWS and walk_path.startswith("/"):
+        if walk_path == "/":
+            return "/" if os.path.realpath("/") == "/" else None
+        if (
+            "//" not in walk_path
+            and not walk_path.endswith("/")
+            and "/./" not in walk_path
+            and "/../" not in walk_path
+            and not walk_path.endswith(("/.", "/.."))
+        ):
+            if walk_st is not None:
+                if os.path.realpath(walk_path) != walk_path:
+                    return None
+                for seg in walk_path[1:].split("/"):
+                    if not is_valid_relative_segment(seg):
+                        return None
+                return walk_path
+            slash_idx = walk_path.rfind("/")
+            parent_p = walk_path[:slash_idx] if slash_idx > 0 else "/"
+            parent_st = _lstat_nofollow_or_none(parent_p)
+            if (
+                parent_st is not None
+                and stat.S_ISDIR(parent_st.st_mode)
+                and os.path.realpath(parent_p) == parent_p
+            ):
+                for seg in walk_path[1:].split("/"):
+                    if not is_valid_relative_segment(seg):
+                        return None
+                return walk_path
     cand = Path(walk_path)
     if (cand.drive or cand.anchor) and not cand.is_absolute():
         return None

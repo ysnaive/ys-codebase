@@ -134,29 +134,58 @@ def collect_status_stats(
         ast_gen = int(reader.committed_gen().value)
         watermarks = reader.list_watermarks()
         stored_cfg_hash = store.get_meta(reader, _META_CONFIG_HASH_KEY)
-        f_row = reader.query_one("SELECT COUNT(*) FROM files")
-        s_row = reader.query_one("SELECT COUNT(*) FROM symbols WHERE kind != 'file'")
-        e_row = reader.query_one("SELECT COUNT(*) FROM edges")
-        total_files = int(f_row[0]) if f_row is not None else 0
-        total_symbols = int(s_row[0]) if s_row is not None else 0
-        total_edges = int(e_row[0]) if e_row is not None else 0
-
+        cached_stats = store.load_status_stats_cache(reader, ast_gen) if ast_gen > 0 else None
         f_by_sp: dict[str, int] = {}
         s_by_sp: dict[str, int] = {}
-        for sp_id in target_spaces:
-            cond, sp_params = build_space_key_match((sp_id,), "fs.space_key")
-            fr = reader.query_one(
-                f"SELECT COUNT(DISTINCT fs.file_path) FROM file_spaces fs WHERE {cond}",
-                sp_params,
-            )
-            sr = reader.query_one(
-                "SELECT COUNT(DISTINCT s.symbol_id) FROM file_spaces fs "
-                "JOIN symbols s ON s.file_path = fs.file_path AND s.kind != 'file' "
-                f"WHERE {cond}",
-                sp_params,
-            )
-            f_by_sp[sp_id] = int(fr[0]) if fr is not None else 0
-            s_by_sp[sp_id] = int(sr[0]) if sr is not None else 0
+        if cached_stats is not None:
+            total_files, total_symbols, total_edges, cached_by_space = cached_stats
+            for sp_id in target_spaces:
+                if sp_id.startswith("/"):
+                    matched_keys = [k for k in cached_by_space if k == sp_id or k.endswith(sp_id)]
+                    if not matched_keys:
+                        f_by_sp[sp_id] = 0
+                        s_by_sp[sp_id] = 0
+                        continue
+                    if len(matched_keys) == 1:
+                        f_by_sp[sp_id], s_by_sp[sp_id] = cached_by_space[matched_keys[0]]
+                        continue
+                else:
+                    f_by_sp[sp_id], s_by_sp[sp_id] = cached_by_space.get(sp_id, (0, 0))
+                    continue
+                cond, sp_params = build_space_key_match((sp_id,), "fs.space_key")
+                fr = reader.query_one(
+                    f"SELECT COUNT(DISTINCT fs.file_path) FROM file_spaces fs WHERE {cond}",
+                    sp_params,
+                )
+                sr = reader.query_one(
+                    "SELECT COUNT(DISTINCT s.symbol_id) FROM file_spaces fs "
+                    "JOIN symbols s ON s.file_path = fs.file_path AND s.kind != 'file' "
+                    f"WHERE {cond}",
+                    sp_params,
+                )
+                f_by_sp[sp_id] = int(fr[0]) if fr is not None else 0
+                s_by_sp[sp_id] = int(sr[0]) if sr is not None else 0
+        else:
+            f_row = reader.query_one("SELECT COUNT(*) FROM files")
+            s_row = reader.query_one("SELECT COUNT(*) FROM symbols WHERE kind != 'file'")
+            e_row = reader.query_one("SELECT COUNT(*) FROM edges")
+            total_files = int(f_row[0]) if f_row is not None else 0
+            total_symbols = int(s_row[0]) if s_row is not None else 0
+            total_edges = int(e_row[0]) if e_row is not None else 0
+            for sp_id in target_spaces:
+                cond, sp_params = build_space_key_match((sp_id,), "fs.space_key")
+                fr = reader.query_one(
+                    f"SELECT COUNT(DISTINCT fs.file_path) FROM file_spaces fs WHERE {cond}",
+                    sp_params,
+                )
+                sr = reader.query_one(
+                    "SELECT COUNT(DISTINCT s.symbol_id) FROM file_spaces fs "
+                    "JOIN symbols s ON s.file_path = fs.file_path AND s.kind != 'file' "
+                    f"WHERE {cond}",
+                    sp_params,
+                )
+                f_by_sp[sp_id] = int(fr[0]) if fr is not None else 0
+                s_by_sp[sp_id] = int(sr[0]) if sr is not None else 0
 
     cur_cfg_hash = compute_ast_config_hash(registry, registry.spaces or target_spaces)
     cfg_matches = stored_cfg_hash is None or stored_cfg_hash == cur_cfg_hash
@@ -422,13 +451,23 @@ def sync_index(
             ctx.spaces.ack_cursor(b, consumer=_CONSUMER_ID)
         with db.read_snapshot() as r_noop:
             gen_now = int(r_noop.committed_gen().value)
-            s_row = r_noop.query_one("SELECT COUNT(*) FROM symbols WHERE kind != 'file'")
-            e_row = r_noop.query_one("SELECT COUNT(*) FROM edges")
+            cached = (
+                store.load_status_stats_cache(r_noop, gen_now)
+                if gen_now > 0 and isinstance(store, AstStore)
+                else None
+            )
+            if cached is not None:
+                _tf, total_syms_noop, total_edges_noop, _by_sp = cached
+            else:
+                s_row = r_noop.query_one("SELECT COUNT(*) FROM symbols WHERE kind != 'file'")
+                e_row = r_noop.query_one("SELECT COUNT(*) FROM edges")
+                total_syms_noop = int(str(s_row[0])) if s_row is not None else 0
+                total_edges_noop = int(str(e_row[0])) if e_row is not None else 0
         return SyncOutput(
             ast_generation=gen_now, relink_mode="noop", parsed_files=0, deleted_files=0,
             rewritten_edge_files=0,
-            total_symbols=int(s_row[0]) if s_row is not None else 0,
-            total_edges=int(e_row[0]) if e_row is not None else 0,
+            total_symbols=total_syms_noop,
+            total_edges=total_edges_noop,
             elapsed_ms=round((time.monotonic() - t0) * 1000.0, 3),
         )
 
@@ -453,6 +492,8 @@ def sync_index(
             if all(old_decl_hashes.get(fp) == g.decl_sig_hash for fp, (_sps, g) in parsed_map.items()):
                 relink_mode = "body_only"
 
+        body_stats_out: list[tuple[tuple[str, ...], int, bool]] = []
+        body_edge_deltas: list[int] = []
         if relink_mode == "body_only":
             dirty_records: dict[str, LinkFileRecord] = {}
             for fp in sorted(parsed_map.keys()):
@@ -462,7 +503,7 @@ def sync_index(
                 part_mod = reg_lang.spec.symbol_folding.partial_modifier if reg_lang is not None else ""
                 store.upsert_file_and_symbols(
                     tx, sp_keys[0], graph, is_code, part_mod, next_gen_preview,
-                    space_keys=sp_keys, preserve_folded=True,
+                    space_keys=sp_keys, preserve_folded=True, stats_out=body_stats_out,
                 )
                 dirty_records[fp] = graph_to_link_record(graph, sp_keys[0], is_code, part_mod)
             ctx_files, ctx_bindings, partial_peers, pair_decls = store.load_body_only_context(tx, dirty_records)
@@ -495,69 +536,158 @@ def sync_index(
                     )
                 )
             rewritten_edge_files = store.write_edges_diff(
-                tx, dirty_edges, {}, force_files=frozenset(dirty_records.keys())
+                tx, dirty_edges, {}, force_files=frozenset(dirty_records.keys()), edge_delta_out=body_edge_deltas,
             )
         else:
-            if full_rebuild:
-                if req.spaces:
-                    actually_deleted.update(store.clean_space(tx, target_spaces))
-                    all_records, prev_fps = store.load_link_projections(tx)
-                else:
-                    tx.execute("DELETE FROM files")
-                    all_records, prev_fps = {}, {}
-            else:
+            all_deleted_paths = sorted({fp for paths in deleted_by_space.values() for fp in paths})
+            touched_non_code = sorted(set(parsed_map.keys()) | set(all_deleted_paths))
+            all_parsed_non_code = all(
+                (reg_lang := registry.get_language_by_id(g.language)) is not None
+                and not reg_lang.spec.is_code_domain
+                and not g.imports
+                for _sps, g in parsed_map.values()
+            )
+            use_non_code_fast = (
+                not full_rebuild
+                and bool(touched_non_code)
+                and all_parsed_non_code
+                and store.is_pure_non_code_delta(tx, touched_non_code)
+            )
+            if use_non_code_fast:
+                affected_referrers = store.find_non_code_affected_referrers(
+                    tx,
+                    touched_non_code,
+                    exclude_files=frozenset(parsed_map.keys()),
+                    include_resolved_by_name=bool(added_set or all_deleted_paths),
+                )
                 for sp_id, del_paths in sorted(deleted_by_space.items()):
                     actually_deleted.update(store.delete_files_for_space(tx, sp_id, sorted(del_paths)))
-                all_records, prev_fps = store.load_link_projections(tx)
-
-            for fp in sorted(parsed_map.keys()):
-                sp_keys, graph = parsed_map[fp]
-                actually_deleted.discard(fp)
-                reg_lang = registry.get_language_by_id(graph.language)
-                is_code = reg_lang.spec.is_code_domain if reg_lang is not None else True
-                part_mod = reg_lang.spec.symbol_folding.partial_modifier if reg_lang is not None else ""
-                store.upsert_file_and_symbols(
-                    tx, sp_keys[0], graph, is_code, part_mod, next_gen_preview,
-                    space_keys=sp_keys, preserve_folded=False,
-                )
-                all_records[fp] = graph_to_link_record(graph, sp_keys[0], is_code, part_mod)
-
-            if report_progress is not None:
-                report_progress(
-                    ProgressEvent(
-                        phase="link",
-                        completed=0,
-                        total=0,
-                        message=f"Linking cross-file symbols ({len(all_records)} files)...",
+                dirty_records: dict[str, LinkFileRecord] = {}
+                for fp in sorted(parsed_map.keys()):
+                    sp_keys, graph = parsed_map[fp]
+                    actually_deleted.discard(fp)
+                    store.upsert_file_and_symbols(
+                        tx, sp_keys[0], graph, False, "", next_gen_preview,
+                        space_keys=sp_keys, preserve_folded=False,
                     )
-                )
-            outcome = run_full_4pass_link(all_records, registry, cancel_token=ctx.cancel_token)
-            if report_progress is not None:
-                parsed_count = len(parsed_map)
-                report_progress(
-                    ProgressEvent(
-                        phase="commit",
-                        completed=parsed_count,
-                        total=parsed_count,
-                        message="Persisting AST graph...",
+                    dirty_records[fp] = graph_to_link_record(graph, sp_keys[0], False, "")
+                live_referrers = [fp for fp in affected_referrers if fp not in actually_deleted]
+                extra_records, extra_prev_fps = store.load_file_records_by_paths(tx, live_referrers)
+                dirty_records.update(extra_records)
+                if dirty_records:
+                    ctx_files, ctx_bindings, partial_peers, pair_decls = store.load_body_only_context(tx, dirty_records)
+                    if report_progress is not None:
+                        report_progress(
+                            ProgressEvent(
+                                phase="link",
+                                completed=0,
+                                total=0,
+                                message=f"Linking non-code references ({len(dirty_records)} files)...",
+                            )
+                        )
+                    dirty_edges = run_body_only_link(
+                        frozenset(dirty_records.keys()),
+                        ctx_files,
+                        ctx_bindings,
+                        registry,
+                        preloaded_partial_peers=partial_peers,
+                        preloaded_pair_decls=pair_decls,
+                        cancel_token=ctx.cancel_token,
                     )
+                    if report_progress is not None:
+                        parsed_count = len(parsed_map)
+                        report_progress(
+                            ProgressEvent(
+                                phase="commit",
+                                completed=parsed_count,
+                                total=parsed_count,
+                                message="Persisting AST graph...",
+                            )
+                        )
+                    rewritten_edge_files = store.write_edges_diff(
+                        tx,
+                        dirty_edges,
+                        extra_prev_fps,
+                        force_files=frozenset(parsed_map.keys()),
+                    )
+            else:
+                if full_rebuild:
+                    if req.spaces:
+                        actually_deleted.update(store.clean_space(tx, target_spaces))
+                        all_records, prev_fps = store.load_link_projections(tx)
+                    else:
+                        tx.execute("DELETE FROM files")
+                        all_records, prev_fps = {}, {}
+                else:
+                    for sp_id, del_paths in sorted(deleted_by_space.items()):
+                        actually_deleted.update(store.delete_files_for_space(tx, sp_id, sorted(del_paths)))
+                    all_records, prev_fps = store.load_link_projections(tx)
+
+                for fp in sorted(parsed_map.keys()):
+                    sp_keys, graph = parsed_map[fp]
+                    actually_deleted.discard(fp)
+                    reg_lang = registry.get_language_by_id(graph.language)
+                    is_code = reg_lang.spec.is_code_domain if reg_lang is not None else True
+                    part_mod = reg_lang.spec.symbol_folding.partial_modifier if reg_lang is not None else ""
+                    store.upsert_file_and_symbols(
+                        tx, sp_keys[0], graph, is_code, part_mod, next_gen_preview,
+                        space_keys=sp_keys, preserve_folded=False,
+                    )
+                    all_records[fp] = graph_to_link_record(graph, sp_keys[0], is_code, part_mod)
+
+                if report_progress is not None:
+                    report_progress(
+                        ProgressEvent(
+                            phase="link",
+                            completed=0,
+                            total=0,
+                            message=f"Linking cross-file symbols ({len(all_records)} files)...",
+                        )
+                    )
+                outcome = run_full_4pass_link(all_records, registry, cancel_token=ctx.cancel_token)
+                if report_progress is not None:
+                    parsed_count = len(parsed_map)
+                    report_progress(
+                        ProgressEvent(
+                            phase="commit",
+                            completed=parsed_count,
+                            total=parsed_count,
+                            message="Persisting AST graph...",
+                        )
+                    )
+                store.write_folded_and_bindings(tx, outcome.folded_groups, outcome.import_bindings)
+                rewritten_edge_files = store.write_edges_diff(
+                    tx,
+                    outcome.edges_by_file,
+                    prev_fps,
+                    force_files=frozenset(parsed_map.keys()) if full_rebuild else frozenset(),
                 )
-            store.write_folded_and_bindings(tx, outcome.folded_groups, outcome.import_bindings)
-            rewritten_edge_files = store.write_edges_diff(
-                tx,
-                outcome.edges_by_file,
-                prev_fps,
-                force_files=frozenset(parsed_map.keys()) if full_rebuild else frozenset(),
-            )
 
         for sp_id, g_val in space_to_gen.items():
             tx.set_watermark(_space_watermark_key(sp_id), str(g_val))
         store.set_meta(tx, _META_CONFIG_HASH_KEY, cur_cfg_hash)
         new_gen = int(tx.mark_generation_bumped().value)
-        s_row = tx.query_one("SELECT COUNT(*) FROM symbols WHERE kind != 'file'")
-        e_row = tx.query_one("SELECT COUNT(*) FROM edges")
-        total_syms = int(s_row[0]) if s_row is not None else 0
-        total_edges = int(e_row[0]) if e_row is not None else 0
+        if (
+            relink_mode == "body_only"
+            and isinstance(store, AstStore)
+            and not any(sp_changed for _sps, _sd, sp_changed in body_stats_out)
+        ):
+            total_sym_delta = sum(sd for _sps, sd, _sc in body_stats_out)
+            space_sym_deltas: dict[str, int] = {}
+            for sps, sd, _sc in body_stats_out:
+                if sd != 0:
+                    for sk in sps:
+                        space_sym_deltas[sk] = space_sym_deltas.get(sk, 0) + sd
+            _total_files, total_syms, total_edges = store.save_status_stats_cache_incremental(
+                tx,
+                cur_gen,
+                new_gen,
+                sym_delta=total_sym_delta,
+                edge_delta=sum(body_edge_deltas),
+                space_sym_deltas=space_sym_deltas,
+            )
+        else:
+            _total_files, total_syms, total_edges = store.save_status_stats_cache(tx, new_gen)
 
     for b in ack_batches:
         ctx.spaces.ack_cursor(b, consumer=_CONSUMER_ID)

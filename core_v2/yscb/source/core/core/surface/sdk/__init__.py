@@ -1,64 +1,143 @@
 """職責:主SDK 57符號門面
 信任:foundation/declarative守門
-並發:唯讀零I/O
+並發:受控PEP 562按需匯入，唯讀零I/O
 """
 
-from core.execution.event import EventMetadata
-from core.execution.runtime import (
-    CONFIG_CHANGED_EVENT,
-    MODULE_INSTALLED_EVENT,
-    MODULE_REMOVING_EVENT,
-    SPACE_REGISTRY_CHANGED_EVENT,
-    SPACE_UPDATED_EVENT,
-    WORKSPACE_RELOADED_EVENT,
-    ConcurrencyMode,
-    ConfigChangedEventPayload,
-    DispatchMode,
-    Empty,
-    ExitCodeProvider,
-    HumanRenderable,
-    ModuleLifecycleEventPayload,
-    ProcessResult,
-    SecurityTier,
-    SpaceClient,
-    SpaceUpdatedEventPayload,
-    TaskContext,
-    TaskOutcome,
-    TaskRef,
+from importlib import import_module
+from operator import attrgetter
+from types import MappingProxyType
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from core.execution.event import EventMetadata
+    from core.execution.runtime import (
+        CONFIG_CHANGED_EVENT,
+        MODULE_INSTALLED_EVENT,
+        MODULE_REMOVING_EVENT,
+        SPACE_REGISTRY_CHANGED_EVENT,
+        SPACE_UPDATED_EVENT,
+        WORKSPACE_RELOADED_EVENT,
+        ConcurrencyMode,
+        ConfigChangedEventPayload,
+        DispatchMode,
+        Empty,
+        ExitCodeProvider,
+        HumanRenderable,
+        ModuleLifecycleEventPayload,
+        ProcessResult,
+        SecurityTier,
+        SpaceClient,
+        SpaceUpdatedEventPayload,
+        TaskContext,
+        TaskOutcome,
+        TaskRef,
+    )
+    from core.filesystem.space import SpaceDiffBatch, SpaceFileEntry, SpaceSpec, SpaceStatusSnapshot
+    from core.filesystem.storage import BlobVault, ModuleDatabase, SchemaMigration
+    from core.filesystem.vfs import ScopedVfs
+    from core.foundation import (
+        CancellationToken,
+        CompiledDag,
+        DagCycleError,
+        DagNodeSpec,
+        ErrorCode,
+        HostPath,
+        ProgressEvent,
+        SemanticUri,
+        SpaceId,
+        SpacePath,
+        TaskCancelledException,
+        YscbError,
+        compile_dag,
+        secret_field,
+    )
+    from core.metadata.contributes import ContribField, ExtensionPointSpec, MergeStrategy
+    from core.surface.sdk.declarative import (
+        Arg,
+        MigrationRequest,
+        Module,
+        ModuleEnv,
+        Option,
+        TaskGroup,
+        define_event,
+        on_event,
+        on_migrate,
+        periodic,
+        task,
+    )
+
+_LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
+    {
+        "Arg": "core.surface.sdk.declarative",
+        "BlobVault": "core.filesystem.storage",
+        "CONFIG_CHANGED_EVENT": "core.execution.runtime",
+        "CancellationToken": "core.foundation",
+        "CompiledDag": "core.foundation",
+        "ConcurrencyMode": "core.execution.runtime",
+        "ConfigChangedEventPayload": "core.execution.runtime",
+        "ContribField": "core.metadata.contributes",
+        "DagCycleError": "core.foundation",
+        "DagNodeSpec": "core.foundation",
+        "DispatchMode": "core.execution.runtime",
+        "Empty": "core.execution.runtime",
+        "ErrorCode": "core.foundation",
+        "EventMetadata": "core.execution.event",
+        "ExitCodeProvider": "core.execution.runtime",
+        "ExtensionPointSpec": "core.metadata.contributes",
+        "HostPath": "core.foundation",
+        "HumanRenderable": "core.execution.runtime",
+        "MODULE_INSTALLED_EVENT": "core.execution.runtime",
+        "MODULE_REMOVING_EVENT": "core.execution.runtime",
+        "MergeStrategy": "core.metadata.contributes",
+        "MigrationRequest": "core.surface.sdk.declarative",
+        "Module": "core.surface.sdk.declarative",
+        "ModuleDatabase": "core.filesystem.storage",
+        "ModuleEnv": "core.surface.sdk.declarative",
+        "ModuleLifecycleEventPayload": "core.execution.runtime",
+        "Option": "core.surface.sdk.declarative",
+        "ProcessResult": "core.execution.runtime",
+        "ProgressEvent": "core.foundation",
+        "SPACE_REGISTRY_CHANGED_EVENT": "core.execution.runtime",
+        "SPACE_UPDATED_EVENT": "core.execution.runtime",
+        "SchemaMigration": "core.filesystem.storage",
+        "ScopedVfs": "core.filesystem.vfs",
+        "SecurityTier": "core.execution.runtime",
+        "SemanticUri": "core.foundation",
+        "SpaceClient": "core.execution.runtime",
+        "SpaceDiffBatch": "core.filesystem.space",
+        "SpaceFileEntry": "core.filesystem.space",
+        "SpaceId": "core.foundation",
+        "SpacePath": "core.foundation",
+        "SpaceSpec": "core.filesystem.space",
+        "SpaceStatusSnapshot": "core.filesystem.space",
+        "SpaceUpdatedEventPayload": "core.execution.runtime",
+        "TaskCancelledException": "core.foundation",
+        "TaskContext": "core.execution.runtime",
+        "TaskGroup": "core.surface.sdk.declarative",
+        "TaskOutcome": "core.execution.runtime",
+        "TaskRef": "core.execution.runtime",
+        "WORKSPACE_RELOADED_EVENT": "core.execution.runtime",
+        "YscbError": "core.foundation",
+        "compile_dag": "core.foundation",
+        "define_event": "core.surface.sdk.declarative",
+        "on_event": "core.surface.sdk.declarative",
+        "on_migrate": "core.surface.sdk.declarative",
+        "periodic": "core.surface.sdk.declarative",
+        "secret_field": "core.foundation",
+        "task": "core.surface.sdk.declarative",
+    }
 )
-from core.filesystem.space import SpaceDiffBatch, SpaceFileEntry, SpaceSpec, SpaceStatusSnapshot
-from core.filesystem.storage import BlobVault, ModuleDatabase, SchemaMigration
-from core.filesystem.vfs import ScopedVfs
-from core.foundation import (
-    CancellationToken,
-    CompiledDag,
-    DagCycleError,
-    DagNodeSpec,
-    ErrorCode,
-    HostPath,
-    ProgressEvent,
-    SemanticUri,
-    SpaceId,
-    SpacePath,
-    TaskCancelledException,
-    YscbError,
-    compile_dag,
-    secret_field,
-)
-from core.metadata.contributes import ContribField, ExtensionPointSpec, MergeStrategy
-from core.surface.sdk.declarative import (
-    Arg,
-    MigrationRequest,
-    Module,
-    ModuleEnv,
-    Option,
-    TaskGroup,
-    define_event,
-    on_event,
-    on_migrate,
-    periodic,
-    task,
-)
+
+
+def __getattr__(name: str) -> object:
+    """入屬性名->依PEP 562按需載入sdk匯出符號並快取->回屬性值|拋AttributeError"""
+    mod_name = _LAZY_EXPORTS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    val: object = attrgetter(name)(import_module(mod_name))
+    globals()[name] = val
+    return val
+
 
 __all__: tuple[str, ...] = (
     "Arg",

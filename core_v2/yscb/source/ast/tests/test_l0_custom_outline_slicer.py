@@ -271,3 +271,41 @@ class TestL0CustomParsersOutlineAndSlicer(WorkspaceTestFixture):
                 cli.call(ast_sdk.AST_SLICE_PARTS_REF, ast_sdk.SlicePartsInput(targets=("core/Overloads.cs::Box.Open(float)",))),
             )
             self.assertEqual(sl_bad.exit_code(), 1)
+
+            # outline -k properties & comma-separated multi-category filter + negative invalid choice rejection
+            props_cs = self.sandbox.project_dir / "core" / "Props.cs"
+            props_cs.write_text(
+                "namespace Demo;\n"
+                "public class Panel {\n"
+                "    public int RawField;\n"
+                "    public string Title { get; set; }\n"
+                "    public void Draw() {}\n"
+                "}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            ol_prop = assert_outcome_ok(
+                self,
+                cli.call(ast_sdk.AST_OUTLINE_REF, ast_sdk.OutlineInput(files=("core/Props.cs",), kind="properties")),
+            )
+            prop_txt = ol_prop.render_text()
+            self.assertIn("Title", prop_txt)
+            self.assertNotIn("Draw", prop_txt)
+            self.assertNotIn("RawField", prop_txt)
+
+            ol_multi = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_OUTLINE_REF,
+                    ast_sdk.OutlineInput(files=("core/Props.cs",), kind="methods,properties"),
+                ),
+            )
+            multi_txt = ol_multi.render_text()
+            self.assertIn("Title", multi_txt)
+            self.assertIn("Draw", multi_txt)
+            self.assertNotIn("RawField", multi_txt)
+
+            with self.assertRaises(ValueError):
+                ast_sdk.OutlineInput(files=("core/Props.cs",), kind="bogus")
+            with self.assertRaises(ValueError):
+                ast_sdk.OutlineInput(files=("core/Props.cs",), kind=" , ")

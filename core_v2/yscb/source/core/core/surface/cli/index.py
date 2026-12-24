@@ -156,7 +156,11 @@ def _validate_cli_token_seq(seq: Sequence[str], label: str) -> tuple[str, ...]:
     """入序列->驗無空白控制碼->回元組/拋錯"""
     typed = require_typed_tuple(seq, str, label)
     for tok in typed:
-        if not tok or tok != tok.strip() or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in tok):
+        if not tok:
+            raise ValueError(f"{label} contains blank, whitespace, or control-character token: {tok!r}")
+        if tok.isascii() and tok.isprintable() and " " not in tok:
+            continue
+        if tok != tok.strip() or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in tok):
             raise ValueError(f"{label} contains blank, whitespace, or control-character token: {tok!r}")
     return typed
 
@@ -670,26 +674,26 @@ class IndexedTaskEntry:
         raw_opts = doc.get("options", [])
         raw_subs = doc.get("subscriptions", [])
         if not (
-            isinstance(raw_cmd, list)
-            and isinstance(raw_al, list)
-            and isinstance(raw_pros, list)
-            and isinstance(raw_cons, list)
-            and isinstance(raw_args, list)
-            and isinstance(raw_opts, list)
-            and isinstance(raw_subs, list)
+            type(raw_cmd) is list
+            and type(raw_al) is list
+            and type(raw_pros) is list
+            and type(raw_cons) is list
+            and type(raw_args) is list
+            and type(raw_opts) is list
+            and type(raw_subs) is list
         ):
             raise ValueError("IndexedTaskEntry list fields must be JSON arrays")
         if not (
-            all(isinstance(a, Mapping) for a in raw_args)
-            and all(isinstance(o, Mapping) for o in raw_opts)
-            and all(isinstance(s, Mapping) for s in raw_subs)
+            all(type(a) is dict or isinstance(a, Mapping) for a in raw_args)
+            and all(type(o) is dict or isinstance(o, Mapping) for o in raw_opts)
+            and all(type(s) is dict or isinstance(s, Mapping) for s in raw_subs)
         ):
             raise ValueError("IndexedTaskEntry args, options, and subscriptions items must be JSON objects")
         raw_per = doc.get("periodic")
-        if raw_per is not None and not isinstance(raw_per, Mapping):
+        if raw_per is not None and type(raw_per) is not dict and not isinstance(raw_per, Mapping):
             raise ValueError("IndexedTaskEntry periodic field must be a JSON object or null")
         periodic: Optional[PeriodicScheduleSpec] = None
-        if isinstance(raw_per, Mapping):
+        if raw_per is not None and (type(raw_per) is dict or isinstance(raw_per, Mapping)):
             if "default_interval_sec" not in raw_per:
                 raise ValueError("periodic.default_interval_sec is required")
             iv_raw = raw_per.get("default_interval_sec")
@@ -1380,3 +1384,95 @@ class WorkspaceTasksIndexCache:
                 by_id[d_idx.module_id] = d_idx
         ordered_keys = sorted(by_id.keys(), key=lambda m: (0 if m.value == "core" else 1, m.value))
         return tuple(by_id[k] for k in ordered_keys)
+
+
+_FAST_LEADING_BOOL_FLAGS: Final[frozenset[str]] = frozenset(
+    {"--json", "--cold", "--profile", "--profile-mem", "--offline", "--no-offline"}
+)
+_FAST_LEADING_VALUE_FLAGS: Final[frozenset[str]] = frozenset({"--approve", "--host-dir"})
+
+
+def cli_load_index_for_argv(
+    cache: WorkspaceTasksIndexCache,
+    argv: Sequence[str],
+) -> Optional[tuple[ModuleTasksIndex, ...]]:
+    """命中指紋快取時僅解碼 argv 首個目標模組之 ModuleTasksIndex（其餘情況回傳 None 退回全量 load_all）。"""
+    dd_idx = argv.index("--") if "--" in argv else len(argv)
+    pre_dd = argv[:dd_idx]
+    first_tok: Optional[str] = None
+    idx = 0
+    while idx < len(pre_dd):
+        tok = pre_dd[idx]
+        low = tok.lower()
+        if tok in ("-h", "--help"):
+            return None
+        if first_tok is None:
+            if low in _FAST_LEADING_BOOL_FLAGS or low.startswith("--offline="):
+                idx += 1
+                continue
+            if low.startswith(("--approve=", "--host-dir=")):
+                idx += 1
+                continue
+            if low in _FAST_LEADING_VALUE_FLAGS:
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                return None
+            first_tok = tok
+        idx += 1
+    if not first_tok:
+        return None
+    _allowed_mods, host_cfg_stat = cache._resolve_installed_module_filter()
+    disk_fps = cache._scan_disk_fingerprints()
+    expected_fp_doc: MutableJsonObject = {
+        mod_name: fp_vec for mod_name, (_hp, fp_vec) in sorted(disk_fps.items())
+    }
+    cache_hp = try_resolve_contained_subpath(cache._yscb_root, ".cache", _TASKS_INDEX_FILENAME)
+    if cache_hp is None:
+        return None
+    cached = read_json_dict(cache_hp)
+    if (
+        cached is None
+        or cached.get("schema_version") != TASKS_INDEX_SCHEMA_VERSION
+        or cached.get("fingerprints") != expected_fp_doc
+        or cached.get("host_config_fingerprint") != host_cfg_stat
+    ):
+        return None
+    raw_mods = cached.get("modules")
+    raw_skipped = cached.get("skipped_modules", [])
+    if not (
+        isinstance(raw_mods, list)
+        and all(isinstance(m, Mapping) for m in raw_mods)
+        and isinstance(raw_skipped, list)
+        and all(type(s) is str for s in raw_skipped)
+    ):
+        return None
+    loaded_ids: list[str] = []
+    matched_doc: Optional[Mapping[str, object]] = None
+    core_doc: Optional[Mapping[str, object]] = None
+    for m in raw_mods:
+        mid = m.get("module_id")
+        if type(mid) is not str or not mid:
+            return None
+        loaded_ids.append(mid)
+        if mid == CORE_MODULE_ID.value:
+            core_doc = m
+        raw_al = m.get("module_aliases", ())
+        if mid == first_tok or (isinstance(raw_al, list) and first_tok in raw_al):
+            matched_doc = m
+    skipped_set = set(raw_skipped)
+    loaded_set = set(loaded_ids)
+    if (
+        len(loaded_ids) != len(loaded_set)
+        or len(raw_skipped) != len(skipped_set)
+        or not loaded_set.isdisjoint(skipped_set)
+        or (loaded_set | skipped_set) != set(expected_fp_doc.keys())
+    ):
+        return None
+    chosen = matched_doc if matched_doc is not None else core_doc
+    if chosen is None:
+        return None
+    try:
+        return (ModuleTasksIndex.from_json_dict(chosen),)
+    except (ValueError, YscbError):
+        return None

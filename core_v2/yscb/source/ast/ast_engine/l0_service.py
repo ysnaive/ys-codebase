@@ -31,7 +31,14 @@ from .models import (
     SlicePartsInput,
     SlicePartsOutput,
     Span,
+    SyntaxRegion,
     parse_selector,
+)
+from .parsers.custom_parsers import (
+    parse_css_items,
+    parse_html_items,
+    parse_spice_items,
+    refine_markdown_items,
 )
 from .parsers.treesitter_driver import TreeSitterDriver
 from .slicer import build_file_outline, find_symbols_in_graph, slice_symbol_part
@@ -94,6 +101,7 @@ def resolve_vfs_source_bytes(ctx: TaskContext, target: str) -> tuple[str, bytes]
 
 
 _PARSE_PROGRESS_STEP: int = 64
+_REGION_CACHE_MAX_ENTRIES: int = 512
 
 
 class L0Service:
@@ -102,6 +110,7 @@ class L0Service:
     def __init__(self, registry: GrammarRegistry) -> None:
         self._registry = registry
         self._query_cache: dict[str, str] = {}
+        self._region_cache: dict[tuple[str, str, tuple[str, ...]], tuple[SyntaxRegion, ...]] = {}
 
     def _make_query_loader(self, ctx: TaskContext) -> Callable[[str], str]:
         cache = self._query_cache
@@ -231,14 +240,26 @@ class L0Service:
 
         for tid_str, bucket in custom_buckets.items():
             ctx.cancel_token.raise_if_cancelled()
-            ref = TaskRef(tid_str, CustomParseInput, ParseFilesOutput)
-            outcome = ctx.call(ref, CustomParseInput(items=tuple(b[3] for b in bucket)))
-            if not outcome.ok or outcome.value is None:
-                err_msg = outcome.error.message if outcome.error is not None else f"parser_task '{tid_str}' failed."
+            custom_req = CustomParseInput(items=tuple(b[3] for b in bucket))
+            out_val: Optional[ParseFilesOutput] = None
+            err_msg = ""
+            if tid_str == "ast.parse_html":
+                out_val = parse_html_items(custom_req)
+            elif tid_str == "ast.parse_css":
+                out_val = parse_css_items(custom_req)
+            elif tid_str == "ast.parse_spice":
+                out_val = parse_spice_items(custom_req)
+            else:
+                ref = TaskRef(tid_str, CustomParseInput, ParseFilesOutput)
+                outcome = ctx.call(ref, custom_req)
+                if outcome.ok and outcome.value is not None:
+                    out_val = outcome.value
+                else:
+                    err_msg = outcome.error.message if outcome.error is not None else f"parser_task '{tid_str}' failed."
+            if out_val is None:
                 for _i, orig_t, _l, _ci in bucket:
                     errors[orig_t] = err_msg
                 continue
-            out_val = outcome.value
             by_path: dict[str, FileSymbolGraph] = {g.file_path: g for g in out_val.graphs}
             for b_idx, orig_t, b_lang, b_ci in bucket:
                 if b_ci.file_path in out_val.errors:
@@ -289,14 +310,25 @@ class L0Service:
                     batch_items.append(PostParseRefineItem(file_path=g.file_path, content=content, graph=g))
             if not batch_items:
                 continue
-            ref = TaskRef(tid_str, PostParseRefineInput, ParseFilesOutput)
-            outcome = ctx.call(ref, PostParseRefineInput(items=tuple(batch_items)))
-            if not outcome.ok or outcome.value is None:
-                err_msg = outcome.error.message if outcome.error is not None else f"post_parse_task '{tid_str}' failed."
+            refine_req = PostParseRefineInput(items=tuple(batch_items))
+            out_val_ref: Optional[ParseFilesOutput] = None
+            err_msg_ref = ""
+            if tid_str == "ast.refine_markdown":
+                out_val_ref = refine_markdown_items(refine_req)
+            else:
+                ref = TaskRef(tid_str, PostParseRefineInput, ParseFilesOutput)
+                outcome = ctx.call(ref, refine_req)
+                if outcome.ok and outcome.value is not None:
+                    out_val_ref = outcome.value
+                else:
+                    err_msg_ref = (
+                        outcome.error.message if outcome.error is not None else f"post_parse_task '{tid_str}' failed."
+                    )
+            if out_val_ref is None:
                 for idx in batch_indices:
-                    errors[orig_target_by_idx.get(idx, ordered_results[idx][0].file_path)] = err_msg
+                    errors[orig_target_by_idx.get(idx, ordered_results[idx][0].file_path)] = err_msg_ref
                 continue
-            out_val = outcome.value
+            out_val = out_val_ref
             by_path: dict[str, FileSymbolGraph] = {g.file_path: g for g in out_val.graphs}
             for idx in batch_indices:
                 old_g, lang, content = ordered_results[idx]
@@ -348,13 +380,26 @@ class L0Service:
             if lang is None:
                 errors[item.target] = f"Unsupported or unregistered language for target '{item.target}'."
                 continue
+            content_hash = compute_content_hash(source_bytes)
             if lang.spec.parser_task is not None and not lang.spec.grammar:
                 results.append(
                     FileRegionsResult(
                         target=item.target,
                         language=lang.lang_id,
-                        content_hash=compute_content_hash(source_bytes),
+                        content_hash=content_hash,
                         regions=(),
+                    )
+                )
+                continue
+            cache_key = (lang.lang_id, content_hash, req.kinds)
+            cached_regs = self._region_cache.get(cache_key)
+            if cached_regs is not None:
+                results.append(
+                    FileRegionsResult(
+                        target=item.target,
+                        language=lang.lang_id,
+                        content_hash=content_hash,
+                        regions=cached_regs,
                     )
                 )
                 continue
@@ -363,11 +408,14 @@ class L0Service:
             except YscbError as exc:
                 errors[item.target] = exc.detail.message
                 continue
+            if len(self._region_cache) >= _REGION_CACHE_MAX_ENTRIES:
+                self._region_cache.pop(next(iter(self._region_cache)))
+            self._region_cache[cache_key] = regions
             results.append(
                 FileRegionsResult(
                     target=item.target,
                     language=lang.lang_id,
-                    content_hash=compute_content_hash(source_bytes),
+                    content_hash=content_hash,
                     regions=regions,
                 )
             )

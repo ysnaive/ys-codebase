@@ -30,18 +30,25 @@ from core.filesystem.vfs.echo import VfsEchoGuard
 from core.filesystem.vfs.mount import (
     UriMountTable,
     VfsMountRouteInfo,
+    vfs_has_strict_submount_under,
     vfs_inspect_mount_route,
+    vfs_iter_covering_mount_pairs_verified,
+    vfs_iter_covering_mounts_verified,
     vfs_list_physical_mount_roots,
+    vfs_physical_mount_root_lens,
 )
 from core.filesystem.vfs.provider import (
     PhysicalDirectoryProvider,
+    vfs_exists_resolved_physical,
     vfs_kernel_delete,
     vfs_kernel_mkdir,
     vfs_kernel_move,
     vfs_kernel_write_bytes_atomic,
     vfs_prepare_move_collision,
+    vfs_read_bytes_resolved_physical,
     vfs_replace_entry_with_retry,
     vfs_scoped_write_physical_bytes_atomic,
+    vfs_stat_resolved_physical,
 )
 from core.filesystem.vfs.readonly import ReadonlyPolicy, vfs_relocate_readonly_entry
 from core.foundation.errors import ErrorCode, YscbError
@@ -255,16 +262,26 @@ def _check_single_uri_scheme_policy(
 
 def _has_git_control_segment(rel_path: str) -> bool:
     """接收相對 POSIX `rel_path: str` → 依 `/` 切分並忽略大小寫比對 `.git` 區段（無鎖/I/O）→ 命中回傳 `True` 否則 `False`，不拋錯。"""
-    return any(seg.lower() == ".git" for seg in rel_path.split("/") if seg)
+    if "." not in rel_path:
+        return False
+    low = rel_path.lower()
+    if ".git" not in low:
+        return False
+    return any(seg == ".git" for seg in low.split("/") if seg)
+
+
+def _is_host_control_rel(rel_path: str) -> bool:
+    """接收 `yscb.host` 相對路徑 → 忽略大小寫驗 `.git` 或首段 `_HOST_CONTROL_FILENAMES`（無鎖/I/O）→ 命中回傳 `True` 否則 `False`。"""
+    if not rel_path:
+        return False
+    if _has_git_control_segment(rel_path):
+        return True
+    return rel_path.split("/", 1)[0].lower() in _HOST_CONTROL_FILENAMES
 
 
 def _is_host_control_uri(host_uri: SemanticUri) -> bool:
-    """接收 `yscb.host` 之 `SemanticUri` → 依賴 `rel_path` 正規化不變量忽略大小寫驗 `.git` 或首段 `_HOST_CONTROL_FILENAMES`（無鎖/I/O）→ 命中回傳 `True` 否則 `False`。"""
-    if not host_uri.rel_path:
-        return False
-    if _has_git_control_segment(host_uri.rel_path):
-        return True
-    return host_uri.rel_path.split("/", 1)[0].lower() in _HOST_CONTROL_FILENAMES
+    """接收 `yscb.host` 之 `SemanticUri` → 委派 `_is_host_control_rel` 檢查控制面（無鎖/I/O）→ 命中回傳 `True` 否則 `False`。"""
+    return _is_host_control_rel(host_uri.rel_path)
 
 
 _YSCB_ROOT_RESERVED_FIRST_SEGS: Final[frozenset[str]] = frozenset(
@@ -287,17 +304,22 @@ _YSCB_ROOT_RESERVED_FIRST_SEGS: Final[frozenset[str]] = frozenset(
 )
 
 
-def _is_yscb_root_control_uri(yscb_uri: SemanticUri) -> bool:
-    """接收 `yscb` 之 `SemanticUri` → 忽略大小寫驗 `.git`、`source/core`、保留首段或暫存前綴（無鎖/I/O）→ 命中回傳 `True` 否則 `False`。"""
-    if not yscb_uri.rel_path:
+def _is_yscb_root_control_rel(rel_path: str) -> bool:
+    """接收 `yscb` 相對路徑 → 忽略大小寫驗 `.git`、`source/core`、保留首段或暫存前綴（無鎖/I/O）→ 命中回傳 `True` 否則 `False`。"""
+    if not rel_path:
         return False
-    if _has_git_control_segment(yscb_uri.rel_path):
+    if _has_git_control_segment(rel_path):
         return True
-    low = yscb_uri.rel_path.lower()
+    low = rel_path.lower()
     if low == "source/core" or low.startswith("source/core/"):
         return True
     first_seg = low.split("/", 1)[0]
     return first_seg in _YSCB_ROOT_RESERVED_FIRST_SEGS or first_seg.startswith((".staging_", ".tmp_"))
+
+
+def _is_yscb_root_control_uri(yscb_uri: SemanticUri) -> bool:
+    """接收 `yscb` 之 `SemanticUri` → 委派 `_is_yscb_root_control_rel`（無鎖/I/O）→ 命中回傳 `True` 否則 `False`。"""
+    return _is_yscb_root_control_rel(yscb_uri.rel_path)
 
 
 def _is_project_control_uri(proj_uri: SemanticUri) -> bool:
@@ -310,57 +332,98 @@ def _is_project_control_uri(proj_uri: SemanticUri) -> bool:
 
 
 # Why: project:// 與 yscb.host:// 或 yscb:// 共址時須豁免非控制面外層掛載，防一般專案檔遭核心掛載誤擋。
-def _compute_effective_covering_schemes(
-    covering: tuple[tuple[str, SemanticUri], ...],
-    root_len_by_scheme: dict[str, int],
+def _compute_effective_covering_schemes_pairs(
+    covering: Sequence[tuple[str, str]],
+    root_len_by_scheme: Mapping[str, int],
 ) -> tuple[frozenset[str], bool, bool]:
-    """接收涵蓋 `(scheme, SemanticUri)` 與根長表 → `project` 共址非控制面時豁免 `yscb.host`/`yscb` 算最深 scheme（無 I/O）→ 回傳最深集與雙豁免旗標。"""
-    cov_map = dict(covering)
-    has_project = "project" in cov_map
-    proj_len = root_len_by_scheme.get("project", -1)
-    yscb_len = root_len_by_scheme.get("yscb", -1)
+    """接收涵蓋 `(scheme, rel_path)` 與根長表 → `project` 共址非控制面時豁免 `yscb.host`/`yscb` 算最深 scheme（無 I/O）→ 回傳最深集與雙豁免旗標。"""
+    has_project = False
+    host_rel: Optional[str] = None
+    yscb_rel: Optional[str] = None
+    for m_sch, m_rel in covering:
+        if m_sch == "project":
+            has_project = True
+        elif m_sch == "yscb.host":
+            host_rel = m_rel
+        elif m_sch == "yscb":
+            yscb_rel = m_rel
     exempt_host = (
         has_project
-        and "yscb.host" in cov_map
-        and not _is_host_control_uri(cov_map["yscb.host"])
+        and host_rel is not None
+        and not _is_host_control_rel(host_rel)
     )
     exempt_yscb = (
         has_project
-        and "yscb" in cov_map
-        and yscb_len <= proj_len
-        and not _is_yscb_root_control_uri(cov_map["yscb"])
+        and yscb_rel is not None
+        and root_len_by_scheme.get("yscb", -1) <= root_len_by_scheme.get("project", -1)
+        and not _is_yscb_root_control_rel(yscb_rel)
     )
-    filtered = [
-        (m_sch, m_uri)
-        for m_sch, m_uri in covering
-        if not (m_sch == "yscb.host" and exempt_host)
-        and not (m_sch == "yscb" and exempt_yscb)
-    ]
-    eff_source = filtered if filtered else list(covering)
-    max_len = max((root_len_by_scheme.get(m_sch, 0) for m_sch, _ in eff_source), default=0)
-    deepest_schs = frozenset(m_sch for m_sch, _ in eff_source if root_len_by_scheme.get(m_sch, 0) == max_len)
-    return (deepest_schs, exempt_host, exempt_yscb)
+    max_len = -1
+    deepest: list[str] = []
+    for m_sch, _m_rel in covering:
+        if (m_sch == "yscb.host" and exempt_host) or (m_sch == "yscb" and exempt_yscb):
+            continue
+        cur_len = root_len_by_scheme.get(m_sch, 0)
+        if cur_len > max_len:
+            max_len = cur_len
+            deepest = [m_sch]
+        elif cur_len == max_len:
+            deepest.append(m_sch)
+    if not deepest:
+        max_len = -1
+        for m_sch, _m_rel in covering:
+            cur_len = root_len_by_scheme.get(m_sch, 0)
+            if cur_len > max_len:
+                max_len = cur_len
+                deepest = [m_sch]
+            elif cur_len == max_len:
+                deepest.append(m_sch)
+    return (frozenset(deepest), exempt_host, exempt_yscb)
+
+
+def _compute_effective_covering_schemes(
+    covering: tuple[tuple[str, SemanticUri], ...],
+    root_len_by_scheme: Mapping[str, int],
+) -> tuple[frozenset[str], bool, bool]:
+    """接收涵蓋 `(scheme, SemanticUri)` 與根長表 → 委派 `_compute_effective_covering_schemes_pairs`（無 I/O）→ 回傳最深集與雙豁免旗標。"""
+    return _compute_effective_covering_schemes_pairs(
+        tuple((m_sch, m_uri.rel_path) for m_sch, m_uri in covering),
+        root_len_by_scheme,
+    )
+
+
+def _is_foreign_read_isolated_pair(
+    cfg: _VfsScopeConfig,
+    scheme: str,
+    rel_path: str,
+) -> bool:
+    """接收 `_VfsScopeConfig` 與 `(scheme, rel_path)` → 檢查是否命中 `yscb` 暫存區、`yscb.host` 機密檔或他模組/根 `config.local`（無 I/O）→ 隔離回傳 `True` 否則 `False`。"""
+    if scheme == "yscb":
+        if not rel_path:
+            return False
+        y_first = rel_path.split("/", 1)[0].casefold()
+        return y_first == ".temp" or y_first.startswith((".staging_", ".tmp_"))
+    if scheme == "yscb.host":
+        if not rel_path:
+            return False
+        return rel_path.split("/", 1)[0].casefold() in _HOST_SECRET_FILENAMES
+    if scheme not in _MODULE_READ_ISOLATED_SCHEMES:
+        return False
+    if not rel_path:
+        return True
+    first_seg = rel_path.split("/", 1)[0]
+    return first_seg != cfg.module_id.value
 
 
 def _is_foreign_read_isolated_uri(
     cfg: _VfsScopeConfig,
     candidate_uri: SemanticUri,
 ) -> bool:
-    """接收 `_VfsScopeConfig` 與 URI → 檢查是否命中 `yscb` 暫存區、`yscb.host` 機密檔或他模組/根 `config.local`（無 I/O）→ 隔離回傳 `True` 否則 `False`。"""
-    if candidate_uri.scheme == "yscb" and candidate_uri.rel_path:
-        y_first = candidate_uri.rel_path.split("/", 1)[0].casefold()
-        if y_first == ".temp" or y_first.startswith((".staging_", ".tmp_")):
-            return True
-    if candidate_uri.scheme == "yscb.host" and candidate_uri.rel_path:
-        h_first = candidate_uri.rel_path.split("/", 1)[0].casefold()
-        if h_first in _HOST_SECRET_FILENAMES:
-            return True
-    if candidate_uri.scheme not in _MODULE_READ_ISOLATED_SCHEMES:
-        return False
-    if not candidate_uri.rel_path:
-        return True
-    first_seg = candidate_uri.rel_path.split("/", 1)[0]
-    return first_seg != cfg.module_id.value
+    """接收 `_VfsScopeConfig` 與 URI → 委派 `_is_foreign_read_isolated_pair`（無 I/O）→ 隔離回傳 `True` 否則 `False`。"""
+    return _is_foreign_read_isolated_pair(cfg, candidate_uri.scheme, candidate_uri.rel_path)
+
+
+_YSCB_ONLY_SCHEMES: Final[frozenset[str]] = frozenset({"yscb"})
 
 
 def _check_scheme_read_error(
@@ -371,25 +434,31 @@ def _check_scheme_read_error(
     """接收 `_VfsScopeConfig`、URI 與路由 → 核心放行，模組以兩層判定檢查直接入口與涵蓋掛載之讀黑名單（含鎖，無 I/O）→ 允許回傳 `None`，越權回傳 `ACCESS_DENIED`。"""
     if cfg.is_kernel:
         return None
-    for candidate_uri in (bound, route.terminal_uri):
-        if candidate_uri.scheme in _KERNEL_READ_DENIED_SCHEMES or _is_foreign_read_isolated_uri(cfg, candidate_uri):
-            return ErrorCode.ACCESS_DENIED
+    if bound.scheme in _KERNEL_READ_DENIED_SCHEMES or _is_foreign_read_isolated_pair(cfg, bound.scheme, bound.rel_path):
+        return ErrorCode.ACCESS_DENIED
+    term_uri = route.terminal_uri
+    if term_uri is not bound and (
+        term_uri.scheme in _KERNEL_READ_DENIED_SCHEMES
+        or _is_foreign_read_isolated_pair(cfg, term_uri.scheme, term_uri.rel_path)
+    ):
+        return ErrorCode.ACCESS_DENIED
     if route.unmasked_host_path is not None:
-        covering = cfg.mount_table.iter_covering_mounts(route.unmasked_host_path)
-        if covering:
-            for _m_scheme, m_uri in covering:
-                if _is_foreign_read_isolated_uri(cfg, m_uri):
+        covering_pairs: tuple[tuple[str, str], ...] = (
+            vfs_iter_covering_mount_pairs_verified(cfg.mount_table, route.unmasked_host_path)
+            if isinstance(route.terminal_provider, PhysicalDirectoryProvider)
+            else tuple((m_s, m_u.rel_path) for m_s, m_u in cfg.mount_table.iter_covering_mounts(route.unmasked_host_path))
+        )
+        if covering_pairs:
+            for m_scheme, m_rel in covering_pairs:
+                if _is_foreign_read_isolated_pair(cfg, m_scheme, m_rel):
                     return ErrorCode.ACCESS_DENIED
-            root_len_by_scheme = {
-                m_sch: len(m_root.comparison_key.rstrip("/\\"))
-                for m_sch, m_root in vfs_list_physical_mount_roots(cfg.mount_table)
-            }
-            deepest_schs, _exempt_host, _exempt_yscb = _compute_effective_covering_schemes(
-                covering,
+            root_len_by_scheme = vfs_physical_mount_root_lens(cfg.mount_table)
+            deepest_schs, _exempt_host, _exempt_yscb = _compute_effective_covering_schemes_pairs(
+                covering_pairs,
                 root_len_by_scheme,
             )
             if (deepest_schs & _KERNEL_SUBTREE_READ_DENIED_SCHEMES) or (
-                deepest_schs == frozenset({"yscb"})
+                deepest_schs == _YSCB_ONLY_SCHEMES
             ):
                 return ErrorCode.ACCESS_DENIED
     return None
@@ -407,6 +476,37 @@ def _assert_scheme_read_allowed(
             err_code,
             f"Module '{cfg.module_id}' is not permitted to read '{bound}'.",
         )
+
+
+def _is_uniform_readable_physical_subtree(
+    cfg: _VfsScopeConfig,
+    route: VfsMountRouteInfo,
+) -> bool:
+    """接收已通過讀取授權之目錄路由 → 驗證無嚴格子掛載且覆蓋掛載於全子樹皆維持可讀（零 I/O）→ 可免逐項過濾回傳 `True`。"""
+    dir_hp = route.unmasked_host_path
+    if dir_hp is None or not isinstance(route.terminal_provider, PhysicalDirectoryProvider):
+        return False
+    if vfs_has_strict_submount_under(cfg.mount_table, dir_hp):
+        return False
+    covering_pairs = vfs_iter_covering_mount_pairs_verified(cfg.mount_table, dir_hp)
+    if not covering_pairs:
+        return True
+    has_yscb = False
+    for m_scheme, m_rel in covering_pairs:
+        if m_scheme in _KERNEL_SUBTREE_READ_DENIED_SCHEMES:
+            return False
+        if m_scheme in ("yscb", "yscb.host") and not m_rel:
+            return False
+        if m_scheme == "yscb":
+            has_yscb = True
+    if not has_yscb:
+        return True
+    root_len_by_scheme = vfs_physical_mount_root_lens(cfg.mount_table)
+    yscb_len = root_len_by_scheme.get("yscb", 0)
+    return any(
+        m_scheme not in ("yscb", "yscb.host") and root_len_by_scheme.get(m_scheme, 0) >= yscb_len
+        for m_scheme, _ in covering_pairs
+    )
 
 
 def _filter_readable_entries(
@@ -449,12 +549,13 @@ def _check_scheme_write_error(
             return err
 
     if route.unmasked_host_path is not None:
-        covering = cfg.mount_table.iter_covering_mounts(route.unmasked_host_path)
+        covering = (
+            vfs_iter_covering_mounts_verified(cfg.mount_table, route.unmasked_host_path)
+            if isinstance(route.terminal_provider, PhysicalDirectoryProvider)
+            else cfg.mount_table.iter_covering_mounts(route.unmasked_host_path)
+        )
         if covering:
-            root_len_by_scheme = {
-                m_sch: len(m_root.comparison_key.rstrip("/\\"))
-                for m_sch, m_root in vfs_list_physical_mount_roots(cfg.mount_table)
-            }
+            root_len_by_scheme = vfs_physical_mount_root_lens(cfg.mount_table)
             co_deepest_schemes, exempt_host, exempt_yscb = _compute_effective_covering_schemes(
                 covering, root_len_by_scheme
             )
@@ -860,6 +961,10 @@ class ScopedVfs:
         bound = self.bind_uri(uri)
         route = vfs_inspect_mount_route(cfg.mount_table, bound)
         _assert_scheme_read_allowed(cfg, bound, route)
+        if route.unmasked_host_path is not None:
+            fast_res = vfs_exists_resolved_physical(route.terminal_provider, route.terminal_uri, route.unmasked_host_path)
+            if fast_res is not None:
+                return fast_res
         return route.provider.exists(bound)
 
     def stat(self, uri: SemanticUri | str) -> VfsStat:
@@ -868,10 +973,16 @@ class ScopedVfs:
         bound = self.bind_uri(uri)
         route = vfs_inspect_mount_route(cfg.mount_table, bound)
         _assert_scheme_read_allowed(cfg, bound, route)
-        raw_st = route.provider.stat(bound)
+        backing_hp = route.unmasked_host_path
+        raw_st: Optional[VfsStat] = (
+            vfs_stat_resolved_physical(route.provider, route.terminal_provider, route.terminal_uri, backing_hp)
+            if backing_hp is not None
+            else None
+        )
+        if raw_st is None:
+            raw_st = route.provider.stat(bound)
         if not raw_st.exists:
             return raw_st
-        backing_hp = route.unmasked_host_path
         is_ro = raw_st.is_readonly or (
             backing_hp is not None and cfg.readonly_policy.is_protected(backing_hp)
         )
@@ -890,6 +1001,16 @@ class ScopedVfs:
         bound = self.bind_uri(uri)
         route = vfs_inspect_mount_route(cfg.mount_table, bound)
         _assert_scheme_read_allowed(cfg, bound, route)
+        if route.unmasked_host_path is not None:
+            fast_data = vfs_read_bytes_resolved_physical(
+                route.provider,
+                route.terminal_provider,
+                bound,
+                route.terminal_uri,
+                route.unmasked_host_path,
+            )
+            if fast_data is not None:
+                return fast_data
         return route.provider.read_bytes(bound)
 
     def read_text(self, uri: SemanticUri | str, *, encoding: str = "utf-8") -> str:
@@ -1563,7 +1684,7 @@ class ScopedVfs:
         route = vfs_inspect_mount_route(cfg.mount_table, bound)
         _assert_scheme_read_allowed(cfg, bound, route)
         raw_entries = route.provider.iter_entries(bound, recursive=recursive)
-        if cfg.is_kernel:
+        if cfg.is_kernel or _is_uniform_readable_physical_subtree(cfg, route):
             return raw_entries
         return _filter_readable_entries(cfg, raw_entries)
 
@@ -1573,6 +1694,8 @@ class ScopedVfs:
         bound = self.bind_uri(uri)
         route = vfs_inspect_mount_route(cfg.mount_table, bound)
         _assert_scheme_read_allowed(cfg, bound, route)
+        if route.unmasked_host_path is not None and VfsCapabilities.PHYSICAL_PATH in route.provider.base_capabilities:
+            return route.unmasked_host_path
         return route.provider.try_get_physical_path(bound)
 
     def glob(self, uri_dir: SemanticUri | str, pattern: str) -> tuple[SemanticUri, ...]:

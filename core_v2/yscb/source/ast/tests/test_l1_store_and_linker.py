@@ -1272,3 +1272,76 @@ class TestTrack8BStoreAndSync(WorkspaceTestFixture):
                     self.assertEqual(val.total_matched, 1)
             finally:
                 cli.call("core.daemon.stop", {})
+
+    def test_non_code_markdown_fast_relink_and_status_cache_parity(self) -> None:
+        """Pure non-code Markdown add/heading-edit/delete uses targeted relink with exact rebuild parity and O(1) status stats."""
+        _configure_test_ast_space(self.sandbox.yscb_root)
+        docs_dir = self.sandbox.project_dir / "docs"
+        src_dir = self.sandbox.project_dir / "src"
+        docs_dir.mkdir(parents=True, exist_ok=True)
+        src_dir.mkdir(parents=True, exist_ok=True)
+        (src_dir / "alpha.py").write_text("def greet() -> int:\n    return 1\n", encoding="utf-8", newline="\n")
+        (docs_dir / "guide.md").write_text("# Guide\n\nSee [Spec](./spec.md#Overview).\n", encoding="utf-8", newline="\n")
+        (docs_dir / "spec.md").write_text("# Spec\n\n## Overview\n\nInitial.\n", encoding="utf-8", newline="\n")
+
+        with self.client() as cli:
+            s0 = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput(rebuild=True)))
+            self.assertEqual(s0.relink_mode, "rebuild")
+
+            # 1. Heading rename in spec.md triggers targeted non-code relink (re-links spec.md & guide.md, not alpha.py)
+            (docs_dir / "spec.md").write_text("# Spec\n\n## Overview\n\n## Details\n\nAdded.\n", encoding="utf-8", newline="\n")
+            s1 = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput()))
+            self.assertEqual(s1.relink_mode, "contract_relink")
+            self.assertEqual(s1.parsed_files, 1)
+            self.assertLessEqual(s1.rewritten_edge_files, 2)
+
+            # Verify status stats cache matches exact counts
+            st_fast = assert_outcome_ok(self, cli.call(ast_sdk.AST_STATUS_REF, ast_sdk.StatusInput()))
+            self.assertEqual(st_fast.total_files, s0.parsed_files)
+            self.assertEqual(st_fast.total_symbols, s1.total_symbols)
+            self.assertEqual(st_fast.total_edges, s1.total_edges)
+
+            # Compare incremental snapshot against full rebuild parity
+            q_inc = assert_outcome_ok(
+                self, cli.call(ast_sdk.AST_QUERY_NODES_REF, ast_sdk.QueryNodesInput(include_markup=True))
+            )
+            tr_inc = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_TRAVERSE_EDGES_REF,
+                    ast_sdk.TraverseEdgesInput(seeds=("docs/guide.md",), direction=ast_sdk.TraverseDirection.OUT),
+                ),
+            )
+            s_reb = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput(rebuild=True)))
+            q_reb = assert_outcome_ok(
+                self, cli.call(ast_sdk.AST_QUERY_NODES_REF, ast_sdk.QueryNodesInput(include_markup=True))
+            )
+            tr_reb = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_TRAVERSE_EDGES_REF,
+                    ast_sdk.TraverseEdgesInput(seeds=("docs/guide.md",), direction=ast_sdk.TraverseDirection.OUT),
+                ),
+            )
+            self.assertEqual([n.id for n in q_inc.nodes], [n.id for n in q_reb.nodes])
+            self.assertEqual(
+                [(e.source_id, e.target_expr, e.status, e.resolved_target_ids) for e in tr_inc.edges],
+                [(e.source_id, e.target_expr, e.status, e.resolved_target_ids) for e in tr_reb.edges],
+            )
+            self.assertEqual(s1.total_symbols, s_reb.total_symbols)
+            self.assertEqual(s1.total_edges, s_reb.total_edges)
+
+            # 2. Deleting spec.md re-links guide.md cleanly (previously resolved link becomes unresolved)
+            (docs_dir / "spec.md").unlink()
+            s2 = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput()))
+            self.assertEqual(s2.deleted_files, 1)
+            tr_del = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_TRAVERSE_EDGES_REF,
+                    ast_sdk.TraverseEdgesInput(seeds=("docs/guide.md",), direction=ast_sdk.TraverseDirection.OUT),
+                ),
+            )
+            self.assertTrue(all(e.status != ast_sdk.ResolutionStatus.RESOLVED for e in tr_del.edges))
+            st_after = assert_outcome_ok(self, cli.call(ast_sdk.AST_STATUS_REF, ast_sdk.StatusInput()))
+            self.assertEqual(st_after.total_files, s0.parsed_files - 1)

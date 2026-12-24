@@ -348,7 +348,9 @@ def _audit_single_kernel_ast(
             elif node.module == "importlib":
                 for imp_al in node.names:
                     check(
-                        imp_al.name != "import_module" or rel_posix == "core/execution/runtime/module_slot.py",
+                        imp_al.name != "import_module"
+                        or rel_posix == "core/execution/runtime/module_slot.py"
+                        or rel_posix in _ALLOWED_PEP562_FACADE_INITS,
                         lambda ln=node.lineno: f"Forbidden importlib.import_module import in kernel {rel_posix}:{ln}",
                     )
             elif node.module == "builtins":
@@ -396,7 +398,21 @@ _ALLOWED_KERNEL_ENVIRON_FILES: Final[frozenset[str]] = frozenset(
     }
 )
 
+_ALLOWED_PEP562_FACADE_INITS: Final[frozenset[str]] = frozenset(
+    {
+        "core/execution/runtime/__init__.py",
+        "core/filesystem/fs/__init__.py",
+        "core/filesystem/space/__init__.py",
+        "core/filesystem/vfs/__init__.py",
+        "core/metadata/config/__init__.py",
+        "core/metadata/contributes/__init__.py",
+        "core/surface/cli/__init__.py",
+        "core/surface/sdk/__init__.py",
+    }
+)
+
 _ALLOWED_KERNEL_REFLECTION_FUNCS: Final[dict[str, frozenset[str]]] = {
+    **{p: frozenset({"__getattr__"}) for p in _ALLOWED_PEP562_FACADE_INITS},
     "core/foundation/codec.py": frozenset(
         {
             "_populate_module_and_outer_classes",
@@ -417,7 +433,10 @@ def _assert_allowed_kernel_reflection(tree: ast.AST, rel_posix: str, attr_node: 
     allowed_fns = _ALLOWED_KERNEL_REFLECTION_FUNCS.get(rel_posix, frozenset())
     check(allowed_fns, lambda: f"Reflection {attr_node.attr} forbidden in {rel_posix}:{attr_node.lineno}")
     if attr_node.attr == "import_module":
-        check(rel_posix == "core/execution/runtime/module_slot.py", lambda: f"import_module forbidden in {rel_posix}:{attr_node.lineno}")
+        check(
+            rel_posix == "core/execution/runtime/module_slot.py" or rel_posix in _ALLOWED_PEP562_FACADE_INITS,
+            lambda: f"import_module forbidden in {rel_posix}:{attr_node.lineno}",
+        )
     enclosing = [
         fn.name
         for fn in ast.walk(tree)
@@ -1889,6 +1908,21 @@ def _verify_cross_package_public_exports(py_files: Sequence[Path]) -> None:
     )
     facades = tuple(name for name, _ in facade_pairs)
     pub_all = {name: set(exports) for name, exports in facade_pairs}
+    for fac_mod in (fs_pkg, vfs_pkg, space_pkg, config_pkg, contributes_pkg, runtime_pkg, sdk_pkg, cli_pkg):
+        fac_static = dict(inspect.getmembers_static(fac_mod))
+        lazy_map = fac_static.get("_LAZY_EXPORTS")
+        check(
+            isinstance(lazy_map, types.MappingProxyType) and set(lazy_map.keys()) == set(fac_mod.__all__),
+            f"PEP 562 facade {fac_mod.__name__} _LAZY_EXPORTS drift vs __all__",
+        )
+        for sym in fac_mod.__all__:
+            check(getattr(fac_mod, sym) is not None or sym in fac_mod.__all__, f"Failed lazy export {fac_mod.__name__}.{sym}")
+        missing_caught = False
+        try:
+            _ = getattr(fac_mod, "_definitely_missing_pep562_symbol_")
+        except AttributeError:
+            missing_caught = True
+        check(missing_caught, f"PEP 562 facade {fac_mod.__name__} must raise AttributeError for unknown attr")
     for py_f in py_files:
         rel_mod = "core." + ".".join(py_f.relative_to(core_pkg).with_suffix("").parts)
         own_fac = next((f for f in facades if rel_mod.startswith(f + ".")), "")

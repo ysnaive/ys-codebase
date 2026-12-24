@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -56,7 +57,7 @@ from core.surface.bootstrap.provider_adapter import (
     ProbedModuleArtifacts,
     build_manifest_sdk_catalog,
     compute_dir_py_fingerprint,
-    is_valid_disk_tasks_index,
+    load_valid_disk_tasks_index,
     resolve_manifest_direct_dependencies,
 )
 from core.surface.bootstrap.system_contracts import CompileContractsOutput
@@ -322,16 +323,24 @@ def persist_core_disk_index_if_present(yscb_root: HostPath) -> None:
         return
     idx_hp = try_resolve_contained_subpath(core_dir, "tasks.index.json")
     running_disk_core = core_dir.path in Path(__file__).resolve().parents
-    expected_doc = compile_tasks_index(CoreSystemModule).to_json_dict()
-    if is_valid_disk_tasks_index(idx_hp, CORE_MODULE_ID):
-        if not running_disk_core or idx_hp is None:
-            return
+    existing_doc: Optional[JsonObject] = None
+    existing_valid = False
+    if idx_hp is not None and os.path.isfile(str(idx_hp)) and not is_symlink_or_reparse(str(idx_hp)):
         try:
             raw_existing = read_nofollow_regular_bytes(str(idx_hp), max_bytes=MAX_JSON_FILE_BYTES)
-            if raw_existing is not None and strict_parse_json_object(raw_existing.decode("utf-8")) == expected_doc:
-                return
-        except (OSError, UnicodeDecodeError, ValueError):
+            if raw_existing is not None:
+                parsed_doc = strict_parse_json_object(raw_existing.decode("utf-8"))
+                parsed_idx = ModuleTasksIndex.from_json_dict(parsed_doc)
+                if parsed_idx.module_id == CORE_MODULE_ID:
+                    existing_doc = parsed_doc
+                    existing_valid = True
+        except (OSError, UnicodeDecodeError, ValueError, YscbError):
             pass
+    if existing_valid and not running_disk_core:
+        return
+    expected_doc = compile_tasks_index(CoreSystemModule).to_json_dict()
+    if existing_valid and existing_doc == expected_doc:
+        return
     try:
         dest = resolve_contained_subpath(core_dir, "tasks.index.json")
         atomic_write_json(dest, expected_doc)
@@ -551,12 +560,55 @@ def _run_core_source_compile_subprocess(
         return (None, "compile_error", safe_exception_summary(exc))
 
 
+_CONTRACTS_CACHE_MAX_ENTRIES: Final[int] = 32
+
+
+def _sdk_dir_fingerprint_token(mod_dir: HostPath) -> str:
+    """入模組目錄->組裝sdk.py與sdk/子樹之mtime+size指紋字串->回str"""
+    parts: list[str] = []
+    sdk_py = os.path.join(str(mod_dir), "sdk.py")
+    try:
+        if os.path.isfile(sdk_py) and not is_symlink_or_reparse(sdk_py):
+            st_f = os.stat(sdk_py, follow_symlinks=False)
+            parts.append(f"sdk.py:{st_f.st_mtime_ns}:{st_f.st_size}")
+    except OSError:
+        pass
+    sdk_dir = try_resolve_contained_subpath(mod_dir, "sdk")
+    if sdk_dir is not None and os.path.isdir(str(sdk_dir)) and not is_symlink_or_reparse(str(sdk_dir)):
+        parts.append(f"sdk/:{compute_dir_py_fingerprint(sdk_dir)}")
+    return ";".join(parts)
+
+
+def _compute_contracts_cache_fingerprint(
+    source_dir: HostPath,
+    mf_hp: HostPath,
+    sdk_catalog: Sequence[ModuleSdkCatalogEntry],
+) -> str:
+    """入源碼目錄、manifest與SDK目錄->算確定性mtime+size指紋->回hex字串"""
+    h = hashlib.sha256()
+    h.update(f"py:{sys.executable}\n".encode("utf-8"))
+    try:
+        st_mf = os.stat(str(mf_hp), follow_symlinks=False)
+        h.update(f"mf:{st_mf.st_mtime_ns}:{st_mf.st_size}\n".encode("utf-8"))
+    except OSError:
+        h.update(b"mf:missing\n")
+    h.update(f"src:{compute_dir_py_fingerprint(source_dir)}\n".encode("utf-8"))
+    for entry in sdk_catalog:
+        h.update(
+            f"dep:{entry.module_id.value}:{entry.module_dir.comparison_key}:{entry.direct_dependencies}:{_sdk_dir_fingerprint_token(entry.module_dir)}\n".encode("utf-8")
+        )
+    return h.hexdigest()
+
+
 def compile_module_source_contracts_impl(
     yscb_root: HostPath,
     env_pool: ImmutableVenvPool,
     discover_manifests_fn: Callable[[], dict[ModuleId, ModuleManifest]],
     module_id: ModuleId,
     source_dir: HostPath,
+    *,
+    contracts_cache: Optional[dict[tuple[str, str], tuple[str, CompileContractsOutput]]] = None,
+    cache_lock: Optional[threading.RLock] = None,
 ) -> CompileContractsOutput:
     """入模組ID與源碼路徑->驗證manifest.json並隔離編譯三份靜態契約->回CompileContractsOutput"""
     if is_symlink_or_reparse(str(source_dir)) or not os.path.isdir(str(source_dir)):
@@ -579,6 +631,7 @@ def compile_module_source_contracts_impl(
         ) from exc
     mf = parse_manifest_dict(raw_mf, expected_id=module_id)
     tier = 1 if mf.pip_dependencies else 0
+    cache_key = (module_id.value, source_dir.comparison_key)
     if module_id == CORE_MODULE_ID:
         core_bs_dir = try_resolve_contained_subpath(source_dir, "core", "surface", "bootstrap")
         has_disk_bootstrap = (
@@ -587,6 +640,15 @@ def compile_module_source_contracts_impl(
             and not is_symlink_or_reparse(str(core_bs_dir))
         )
         if has_disk_bootstrap:
+            core_fp = _compute_contracts_cache_fingerprint(source_dir, mf_hp, ()) if contracts_cache is not None else ""
+            if contracts_cache is not None:
+                if cache_lock is not None:
+                    with cache_lock:
+                        cached_item = contracts_cache.get(cache_key)
+                else:
+                    cached_item = contracts_cache.get(cache_key)
+                if cached_item is not None and cached_item[0] == core_fp:
+                    return cached_item[1]
             core_probed, _core_err_kind, core_err_detail = _run_core_source_compile_subprocess(
                 yscb_root,
                 source_dir,
@@ -597,7 +659,7 @@ def compile_module_source_contracts_impl(
                     ErrorCode.BUSINESS_FAILURE,
                     f"Failed to compile contracts for module 'core' from disk source: {core_err_detail}",
                 )
-            return CompileContractsOutput(
+            core_out = CompileContractsOutput(
                 module_id=mf.id.value,
                 version=str(mf.version),
                 tier=tier,
@@ -606,6 +668,17 @@ def compile_module_source_contracts_impl(
                 contributes_schema=core_probed.contributes_schema,
                 compiled_with="core_subprocess",
             )
+            if contracts_cache is not None:
+                if cache_lock is not None:
+                    with cache_lock:
+                        if len(contracts_cache) >= _CONTRACTS_CACHE_MAX_ENTRIES and cache_key not in contracts_cache:
+                            contracts_cache.pop(next(iter(contracts_cache)))
+                        contracts_cache[cache_key] = (core_fp, core_out)
+                else:
+                    if len(contracts_cache) >= _CONTRACTS_CACHE_MAX_ENTRIES and cache_key not in contracts_cache:
+                        contracts_cache.pop(next(iter(contracts_cache)))
+                    contracts_cache[cache_key] = (core_fp, core_out)
+            return core_out
         raw_idx = compile_tasks_index(CoreSystemModule)
         if not raw_idx.description and mf.description:
             raw_idx = replace(raw_idx, description=mf.description)
@@ -626,6 +699,15 @@ def compile_module_source_contracts_impl(
             f"Module '{module_id.value}' entry file '{mf.entry}' not found under '{source_dir}'.",
         )
     sdk_catalog, all_manifests = _build_compile_sdk_catalog(yscb_root, discover_manifests_fn, mf, source_dir)
+    mod_fp = _compute_contracts_cache_fingerprint(source_dir, mf_hp, sdk_catalog) if contracts_cache is not None else ""
+    if contracts_cache is not None:
+        if cache_lock is not None:
+            with cache_lock:
+                cached_mod = contracts_cache.get(cache_key)
+        else:
+            cached_mod = contracts_cache.get(cache_key)
+        if cached_mod is not None and cached_mod[0] == mod_fp:
+            return cached_mod[1]
     direct_deps = resolve_manifest_direct_dependencies(mf, all_manifests)
     src_parent = HostPath(str(source_dir.path.parent))
     base_desc = ModuleDescriptor(
@@ -693,7 +775,7 @@ def compile_module_source_contracts_impl(
             ErrorCode.BUSINESS_FAILURE,
             f"Failed to compile contracts for module '{module_id.value}': {err_detail}",
         )
-    return CompileContractsOutput(
+    out_contracts = CompileContractsOutput(
         module_id=mf.id.value,
         version=str(mf.version),
         tier=tier,
@@ -702,6 +784,17 @@ def compile_module_source_contracts_impl(
         contributes_schema=probed.contributes_schema,
         compiled_with=compiled_with,
     )
+    if contracts_cache is not None:
+        if cache_lock is not None:
+            with cache_lock:
+                if len(contracts_cache) >= _CONTRACTS_CACHE_MAX_ENTRIES and cache_key not in contracts_cache:
+                    contracts_cache.pop(next(iter(contracts_cache)))
+                contracts_cache[cache_key] = (mod_fp, out_contracts)
+        else:
+            if len(contracts_cache) >= _CONTRACTS_CACHE_MAX_ENTRIES and cache_key not in contracts_cache:
+                contracts_cache.pop(next(iter(contracts_cache)))
+            contracts_cache[cache_key] = (mod_fp, out_contracts)
+    return out_contracts
 
 
 def _load_schema_probe_versions(probes_hp: Optional[HostPath]) -> dict[str, str]:
@@ -733,6 +826,7 @@ def ensure_installed_tasks_indices_impl(
     reload_lock: threading.RLock,
     is_closed_fn: Callable[[], bool],
     module_ids: Optional[Iterable[ModuleId]] = None,
+    parsed_indices_out: Optional[dict[ModuleId, ModuleTasksIndex]] = None,
 ) -> bool:
     """入參數->補齊已安裝模組索引與Schema並回傳是否合成新Schema->回bool"""
     with reload_lock:
@@ -768,7 +862,10 @@ def ensure_installed_tasks_indices_impl(
         if mod_dir is None or not os.path.isdir(str(mod_dir)) or is_symlink_or_reparse(str(mod_dir)):
             continue
         idx_hp = try_resolve_contained_subpath(mod_dir, "tasks.index.json")
-        idx_ok = is_valid_disk_tasks_index(idx_hp, mod_id)
+        loaded_idx = load_valid_disk_tasks_index(idx_hp, mod_id)
+        idx_ok = loaded_idx is not None
+        if loaded_idx is not None and parsed_indices_out is not None:
+            parsed_indices_out[mod_id] = loaded_idx
         cfg_sc_hp = try_resolve_contained_subpath(mod_dir, "config.schema.json")
         has_cfg_sc = cfg_sc_hp is not None and os.path.isfile(str(cfg_sc_hp)) and not is_symlink_or_reparse(str(cfg_sc_hp))
         ext_sc_hp = try_resolve_contained_subpath(mod_dir, "contributes", "_schema.json")

@@ -616,6 +616,31 @@ def _raise_unknown_command_error(unknown: str, node: CliCommandNode) -> NoReturn
     )
 
 
+def _raise_unknown_option_error(
+    opt_name: str,
+    by_long: Mapping[str, CliOptionSpec],
+    task_id: str,
+) -> NoReturn:
+    """入未知長選項名稱與任務選項表 -> 查找編輯距離最相近長選項並拋出CODEC_VALIDATION_FAILED -> 必定拋YscbError。"""
+    candidates: list[str] = list(by_long.keys())
+    for long_k, spec in by_long.items():
+        if spec.type_name == "bool":
+            candidates.append(f"no-{long_k}")
+    matches = difflib.get_close_matches(opt_name, sorted(set(candidates)), n=1, cutoff=0.6)
+    suggestion = matches[0] if matches else None
+    hint = f" Did you mean '--{suggestion}'?" if suggestion is not None else ""
+    remed = (
+        f"Did you mean '--{suggestion}'? Run with '--help' to list available options."
+        if suggestion is not None
+        else "Run with '--help' to list available options."
+    )
+    raise YscbError(
+        ErrorCode.CODEC_VALIDATION_FAILED,
+        f"Unknown option '--{opt_name}' for task '{task_id}'.{hint}",
+        remediation=remed,
+    )
+
+
 def _validate_bool_choice(val: bool, choices: Optional[tuple[str, ...]], label: str) -> None:
     """入布林值、選配Literal候選元組與標籤 -> 核對目標布林值是否落於宣告允許之真假集合內 -> 合法回None，違規拋錯。"""
     if choices is None:
@@ -924,10 +949,7 @@ def _parse_task_tokens(task_entry: IndexedTaskEntry, tokens: Sequence[str]) -> J
                     negated_bool = True
 
             if opt_spec is None:
-                raise YscbError(
-                    ErrorCode.CODEC_VALIDATION_FAILED,
-                    f"Unknown option '--{opt_name}' for task '{task_entry.task_id}'.",
-                )
+                _raise_unknown_option_error(opt_name, by_long, task_entry.task_id.value)
             display_flag = f"--{opt_name}"
             idx = _bind_parsed_option(
                 opt_spec,

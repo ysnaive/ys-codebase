@@ -34,13 +34,14 @@ def row_to_symbol_node(row: Sequence[object]) -> SymbolNode:
     raw_scope = str(row[2]) if row[2] else "[]"
     scope_list = json.loads(raw_scope)
     scope_tuple = tuple(str(x) for x in scope_list) if isinstance(scope_list, list) else ()
+    r6, r7, r8, r9, r10, r11 = row[6], row[7], row[8], row[9], row[10], row[11]
     span = Span(
-        start_byte=int(str(row[6])),
-        end_byte=int(str(row[7])),
-        start_line=int(str(row[8])),
-        start_col=int(str(row[9])),
-        end_line=int(str(row[10])),
-        end_col=int(str(row[11])),
+        start_byte=r6 if type(r6) is int else int(str(r6)),
+        end_byte=r7 if type(r7) is int else int(str(r7)),
+        start_line=r8 if type(r8) is int else int(str(r8)),
+        start_col=r9 if type(r9) is int else int(str(r9)),
+        end_line=r10 if type(r10) is int else int(str(r10)),
+        end_col=r11 if type(r11) is int else int(str(r11)),
     )
     detail_raw = str(row[14]) if row[14] is not None else None
     return SymbolNode(
@@ -165,10 +166,7 @@ def _fetch_candidate_rows(
     non_file_clause = "" if parsed.kind_filter == "file" else " AND s.kind != 'file'"
 
     qname = parsed.qualified_name
-    base_sql = (
-        f"SELECT {SYMBOL_SELECT_COLS} FROM symbols s "
-        "JOIN files f ON f.file_path = s.file_path WHERE "
-    )
+    base_sql = f"SELECT {SYMBOL_SELECT_COLS} FROM symbols s WHERE "
     # Tier 0: exact canonical symbol_id match (allows explicit '<file>::__file__')
     exact_id_rows = reader.query_all(
         base_sql + "s.symbol_id = ?" + space_clause + kind_clause + " ORDER BY s.file_path, s.start_line, s.symbol_id",

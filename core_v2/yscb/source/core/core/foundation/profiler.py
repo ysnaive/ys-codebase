@@ -192,16 +192,22 @@ _BOOT_SAFE_CHAR_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_-]+")
 def _read_linux_rss_kb() -> int:
     """輸入前提：無參數，預期於 Linux 環境呼叫。核心轉換與 I/O：優先讀取 `/proc/self/status` 之 `VmRSS`（KiB），失敗則退回 `/proc/self/statm` 乘以分頁大小轉為 KiB。回傳保證與拋錯條件：回傳非負純 `int`，任何異常均 fail-open 回傳 `0`。"""
     try:
-        status_text = Path("/proc/self/status").read_text(encoding="utf-8", errors="ignore")
-        for line in status_text.splitlines():
-            if line.startswith("VmRSS:"):
-                parts = line.split()
-                if len(parts) >= 2 and parts[1].isdigit():
-                    return int(parts[1])
+        raw = Path("/proc/self/status").read_bytes()
+        pos = raw.find(b"\nVmRSS:")
+        if pos >= 0:
+            line_end = raw.find(b"\n", pos + 7)
+            parts = raw[pos + 7 : line_end if line_end >= 0 else len(raw)].split()
+            if parts and parts[0].isdigit():
+                return int(parts[0])
+        elif raw.startswith(b"VmRSS:"):
+            line_end = raw.find(b"\n")
+            parts = raw[6 : line_end if line_end >= 0 else len(raw)].split()
+            if parts and parts[0].isdigit():
+                return int(parts[0])
     except OSError:
         pass
     try:
-        statm_parts = Path("/proc/self/statm").read_text(encoding="utf-8", errors="ignore").split()
+        statm_parts = Path("/proc/self/statm").read_bytes().split()
         if len(statm_parts) >= 2 and statm_parts[1].isdigit():
             page_size = os.sysconf("SC_PAGE_SIZE")
             return max(0, (int(statm_parts[1]) * int(page_size)) // 1024)
@@ -1787,6 +1793,7 @@ class FlightLogRouter:
             self._daemon_filename = f"daemon_{ts_tag}_{os.getpid()}_{boot8}.jsonl"
         self._lock = threading.Lock()
         self._rotators: dict[str, tuple[HostPath, LogRotator]] = {}
+        self._rotator_dates: dict[str, str] = {}
         self._closed = False
         self._daemon_pruned = False
         self._last_daily_prune_date = ""
@@ -1907,11 +1914,15 @@ class FlightLogRouter:
             "fields": redacted_fields if isinstance(redacted_fields, Mapping) else {},
         }
         try:
-            target = self.daily_log_path(date_str=eff_date)
             with self._lock:
                 if self._closed:
                     return
-                rot = self._get_rotator_locked("daily", target)
+                if self._rotator_dates.get("daily") == eff_date and "daily" in self._rotators:
+                    target, rot = self._rotators["daily"]
+                else:
+                    target = self.daily_log_path(date_str=eff_date)
+                    rot = self._get_rotator_locked("daily", target)
+                    self._rotator_dates["daily"] = eff_date
                 rot.append_jsonl(payload)
                 if self._last_daily_prune_date != eff_date:
                     self._last_daily_prune_date = eff_date
@@ -1962,11 +1973,15 @@ class FlightLogRouter:
             "runtime_snapshot": redacted_snap if isinstance(redacted_snap, Mapping) else None,
         }
         try:
-            target = self.perf_log_path(date_str=eff_date)
             with self._lock:
                 if self._closed:
                     return
-                rot = self._get_rotator_locked("perf", target)
+                if self._rotator_dates.get("perf") == eff_date and "perf" in self._rotators:
+                    target, rot = self._rotators["perf"]
+                else:
+                    target = self.perf_log_path(date_str=eff_date)
+                    rot = self._get_rotator_locked("perf", target)
+                    self._rotator_dates["perf"] = eff_date
                 rot.append_jsonl(payload)
                 if self._last_perf_prune_date != eff_date:
                     self._last_perf_prune_date = eff_date

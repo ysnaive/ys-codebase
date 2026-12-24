@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import time
@@ -23,10 +23,10 @@ def _unwrap_call(outcome: TaskOutcome[_TOut], label: str) -> _TOut:
         raise YscbError(code, msg)
     return outcome.value
 from yscb.ast.sdk import (
+    AST_CATCH_UP_SYNC_REF,
     AST_PARSE_FILES_REF,
     AST_QUERY_NODES_REF,
     AST_STATUS_REF,
-    AST_SYNC_REF,
     CallableDetail,
     EdgeKind,
     FileParseItem,
@@ -59,10 +59,12 @@ from ..store.schema import (
     WM_EMBEDDED_MODEL,
     WM_EMBEDDED_SYMBOLS,
     WM_EMBEDDING_MODEL,
+    WM_MANAGED_DOCS,
     WM_STAGE2_HEARTBEAT_MS,
     WM_STAGE2_PHASE,
     WM_STAGE2_STARTED_AT_MS,
     WM_TOTAL_SYMBOLS,
+    WM_UNMANAGED_DOCS,
     space_gen_watermark_key,
 )
 from .spaces import ResolvedSpaceWeight, resolve_effective_spaces
@@ -94,6 +96,7 @@ class SyncResult:
     unmanaged_docs: int
     elapsed_ms: float
     vector_degraded: bool = False
+    space_merkles: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -534,6 +537,8 @@ def evaluate_stage2_tolerance(
         )
 
     timeout_ms = max(0, cfg.jit_vector_timeout_ms)
+    wms: Mapping[str, str] = {}
+    phase = "idle"
     while True:
         wms = repo.read_watermarks()
         phase = wms.get(WM_STAGE2_PHASE, "idle")
@@ -555,6 +560,18 @@ def evaluate_stage2_tolerance(
             if missing_cnt > 0:
                 return ToleranceDecision(use_vectors=False, degraded_notice=DEGRADED_BUSY_NOTICE)
         break
+
+    if (
+        phase == "idle"
+        and wms.get(WM_EMBEDDED_MODEL) == embedding_svc.model_name
+        and WM_TOTAL_SYMBOLS in wms
+        and WM_EMBEDDED_SYMBOLS in wms
+    ):
+        total_syms = int(wms[WM_TOTAL_SYMBOLS] or 0)
+        emb_syms = int(wms[WM_EMBEDDED_SYMBOLS] or 0)
+        if total_syms == 0 or emb_syms >= total_syms:
+            return ToleranceDecision(use_vectors=True)
+        return ToleranceDecision(use_vectors=False, degraded_notice=DEGRADED_BUSY_NOTICE)
 
     missing_cnt, total_syms = repo.count_missing_vectors(embedding_svc.model_name)
     if total_syms > 0 and missing_cnt > 0:
@@ -646,10 +663,16 @@ def sync_workspace(
     event_updated_files: Sequence[str] = (),
     event_deleted_files: Sequence[str] = (),
     event_force_rebuild: bool = False,
+    pre_resolved_spaces: Optional[Sequence[ResolvedSpaceWeight]] = None,
+    skip_summary: bool = False,
 ) -> SyncResult:
     """Coordinate Stage 1 lexical/doc delta commit and Stage 2 ONNX vector catch-up."""
     t_start = time.monotonic()
-    effective_spaces = resolve_effective_spaces(ctx, raw_space_weights, single_space=single_space)
+    effective_spaces = (
+        tuple(pre_resolved_spaces)
+        if pre_resolved_spaces is not None
+        else resolve_effective_spaces(ctx, raw_space_weights, single_space=single_space)
+    )
     if not effective_spaces:
         summary = repo.read_summary(embedding_svc.model_name)
         acked = int(summary.watermarks.get(WM_ACKED_AST_GEN, "0") or 0)
@@ -678,6 +701,7 @@ def sync_workspace(
         wms = repo.read_watermarks()
 
     space_gens: dict[str, int] = {}
+    space_merkles: dict[str, str] = {}
     if scan_spaces:
         for sp in effective_spaces:
             try:
@@ -685,17 +709,25 @@ def sync_workspace(
                 matched = next((b for b in scan_batches if str(b.space_id) == sp.space_id), None)
                 if matched is not None:
                     space_gens[sp.space_id] = int(matched.to_gen.value)
+                    space_merkles[sp.space_id] = str(matched.merkle_root or "")
                 elif scan_batches:
                     space_gens[sp.space_id] = int(scan_batches[0].to_gen.value)
+                    space_merkles[sp.space_id] = str(scan_batches[0].merkle_root or "")
                 else:
-                    space_gens[sp.space_id] = int(ctx.spaces.status(sp.space_id).generation.value)
+                    sp_st = ctx.spaces.status(sp.space_id)
+                    space_gens[sp.space_id] = int(sp_st.generation.value)
+                    space_merkles[sp.space_id] = str(sp_st.merkle_root or "")
             except YscbError as exc:
                 if exc.detail.code in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
                     space_gens[sp.space_id] = 0
+                    space_merkles[sp.space_id] = ""
                     continue
                 raise
     else:
-        space_gens = {sp.space_id: int(ctx.spaces.status(sp.space_id).generation.value) for sp in effective_spaces}
+        for sp in effective_spaces:
+            sp_st = ctx.spaces.status(sp.space_id)
+            space_gens[sp.space_id] = int(sp_st.generation.value)
+            space_merkles[sp.space_id] = str(sp_st.merkle_root or "")
     ast_status = _unwrap_call(ctx.call(AST_STATUS_REF, StatusInput()), "ast.status")
     current_ast_gen = ast_status.ast_generation
     ast_space_by_id = {sp.space_id: sp for sp in ast_status.spaces}
@@ -732,6 +764,20 @@ def sync_workspace(
             allow_foreground_yield=allow_foreground_yield,
             wms=wms,
         )
+        if skip_summary:
+            return SyncResult(
+                acked_ast_generation=acked_ast_gen,
+                updated_files=0,
+                deleted_files=0,
+                total_symbols=int(wms.get(WM_TOTAL_SYMBOLS, "0") or 0),
+                reused_vectors=0,
+                computed_vectors=computed_vecs,
+                managed_docs=int(wms.get(WM_MANAGED_DOCS, "0") or 0),
+                unmanaged_docs=int(wms.get(WM_UNMANAGED_DOCS, "0") or 0),
+                elapsed_ms=(time.monotonic() - t_start) * 1000.0,
+                vector_degraded=vec_degraded,
+                space_merkles=space_merkles,
+            )
         post_summary = repo.read_summary(embedding_svc.model_name)
         return SyncResult(
             acked_ast_generation=acked_ast_gen,
@@ -744,6 +790,7 @@ def sync_workspace(
             unmanaged_docs=post_summary.unmanaged_doc_count,
             elapsed_ms=(time.monotonic() - t_start) * 1000.0,
             vector_degraded=vec_degraded,
+            space_merkles=space_merkles,
         )
 
     ctx.report_progress(
@@ -760,16 +807,31 @@ def sync_workspace(
         or (current_ast_gen < acked_ast_gen)
         or (not single_space and prev_cfg_hash != new_cfg_hash)
     )
-    if full_rebuild or not ast_all_synced:
-        sync_out = _unwrap_call(ctx.call(AST_SYNC_REF, SyncInput(spaces=sp_ids, rebuild=False)), "ast.sync")
+    if full_rebuild:
+        sync_out = _unwrap_call(ctx.call(AST_CATCH_UP_SYNC_REF, SyncInput(spaces=sp_ids, rebuild=False)), "ast.catch_up_sync")
+        current_ast_gen = sync_out.ast_generation
+    elif not ast_all_synced:
+        dirty_ast_spaces = tuple(
+            sp_id
+            for sp_id in sp_ids
+            if not (
+                sp_id in ast_tracked
+                and ast_space_by_id[sp_id].indexed_space_generation >= space_gens[sp_id]
+                and ast_space_by_id[sp_id].pending_dirty_files == 0
+            )
+        )
+        sync_out = _unwrap_call(
+            ctx.call(AST_CATCH_UP_SYNC_REF, SyncInput(spaces=dirty_ast_spaces or sp_ids, rebuild=False)),
+            "ast.catch_up_sync",
+        )
         current_ast_gen = sync_out.ast_generation
 
-    file_to_spaces = _collect_space_file_membership(ctx, effective_spaces)
     diff_batches = []
     dirty_files: set[str] = set()
     deleted_files: set[str] = set()
 
     if full_rebuild:
+        file_to_spaces = _collect_space_file_membership(ctx, effective_spaces)
         dirty_files.update(file_to_spaces.keys())
         for sp_id in sp_ids:
             batch = ctx.spaces.diff(sp_id, consumer="knowledge-db")
@@ -778,14 +840,27 @@ def sync_workspace(
     else:
         dirty_files.update(_strip_dot_slash(fp) for fp in event_updated_files if fp)
         deleted_files.update(_strip_dot_slash(fp) for fp in event_deleted_files if fp)
-        indexed_by_space: Optional[dict[str, frozenset[str]]] = None
+        indexed_by_space = repo.list_indexed_files_by_space()
+        file_spaces_acc: dict[str, set[str]] = {}
+        for idx_sp, idx_fps in indexed_by_space.items():
+            for idx_fp in idx_fps:
+                file_spaces_acc.setdefault(idx_fp, set()).add(idx_sp)
         for sp_id in sp_ids:
             sp_wm_val = wms.get(space_gen_watermark_key(sp_id))
             has_prior_space_wm = sp_wm_val is not None and int(sp_wm_val or 0) > 0
             if not has_prior_space_wm and space_gens.get(sp_id, 0) > 0:
-                for fp, sps in file_to_spaces.items():
-                    if sp_id in sps:
-                        dirty_files.add(fp)
+                try:
+                    entries = ctx.spaces.list_files(sp_id)
+                except YscbError as exc:
+                    if exc.detail.code in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
+                        entries = ()
+                    else:
+                        raise
+                for entry in entries:
+                    rel = _strip_dot_slash(str(entry.rel_path))
+                    if rel:
+                        file_spaces_acc.setdefault(rel, set()).add(sp_id)
+                        dirty_files.add(rel)
             batch = ctx.spaces.diff(sp_id, consumer="knowledge-db")
             diff_batches.append(batch)
             to_gen_val = int(batch.to_gen.value)
@@ -800,51 +875,64 @@ def sync_workspace(
                 and acked_ast_gen > 0
             )
             if is_cold_cursor_baseline:
-                if indexed_by_space is None:
-                    indexed_by_space = repo.list_indexed_files_by_space()
                 already_in_space = indexed_by_space.get(sp_id, frozenset())
                 batch_added_rels: set[str] = set()
                 for p in batch.added:
                     rel = _strip_dot_slash(str(p))
                     if rel:
                         batch_added_rels.add(rel)
+                        file_spaces_acc.setdefault(rel, set()).add(sp_id)
                         if rel not in already_in_space:
                             dirty_files.add(rel)
                 for prev_rel in already_in_space:
                     if prev_rel not in batch_added_rels:
+                        sps_cur = file_spaces_acc.get(prev_rel)
+                        if sps_cur is not None:
+                            sps_cur.discard(sp_id)
+                            if not sps_cur:
+                                file_spaces_acc.pop(prev_rel, None)
                         deleted_files.add(prev_rel)
             else:
                 for p in batch.added:
                     rel = _strip_dot_slash(str(p))
                     if rel:
+                        file_spaces_acc.setdefault(rel, set()).add(sp_id)
                         dirty_files.add(rel)
             for p in batch.modified:
                 rel = _strip_dot_slash(str(p))
                 if rel:
+                    file_spaces_acc.setdefault(rel, set()).add(sp_id)
                     dirty_files.add(rel)
             for p in batch.deleted:
                 rel = _strip_dot_slash(str(p))
                 if rel:
+                    sps_cur = file_spaces_acc.get(rel)
+                    if sps_cur is not None:
+                        sps_cur.discard(sp_id)
+                        if not sps_cur:
+                            file_spaces_acc.pop(rel, None)
                     deleted_files.add(rel)
-        q_out = _unwrap_call(
-            ctx.call(
-                AST_QUERY_NODES_REF,
-                QueryNodesInput(
-                    spaces=sp_ids,
-                    kinds=("file",),
-                    include_markup=True,
-                    since_gen=acked_ast_gen,
-                    sync=False,
-                    limit=0,
+        file_to_spaces = {fp: tuple(sorted(sps)) for fp, sps in file_spaces_acc.items() if sps}
+        if current_ast_gen > acked_ast_gen:
+            q_out = _unwrap_call(
+                ctx.call(
+                    AST_QUERY_NODES_REF,
+                    QueryNodesInput(
+                        spaces=sp_ids,
+                        kinds=("file",),
+                        include_markup=True,
+                        since_gen=acked_ast_gen,
+                        sync=False,
+                        limit=0,
+                    ),
                 ),
-            ),
-            "ast.query_nodes",
-        )
-        current_ast_gen = max(current_ast_gen, q_out.ast_generation)
-        for node in q_out.nodes:
-            rel = _strip_dot_slash(node.file_path)
-            if rel in file_to_spaces:
-                dirty_files.add(rel)
+                "ast.query_nodes",
+            )
+            current_ast_gen = max(current_ast_gen, q_out.ast_generation)
+            for node in q_out.nodes:
+                rel = _strip_dot_slash(node.file_path)
+                if rel in file_to_spaces:
+                    dirty_files.add(rel)
 
     still_live_deleted = {fp for fp in deleted_files if fp in file_to_spaces}
     dirty_files.update(still_live_deleted)
@@ -880,13 +968,18 @@ def sync_workspace(
             reuse_vectors=not force,
         )
         for batch in diff_batches:
-            ctx.spaces.ack_cursor(batch, consumer="knowledge-db")
+            if int(batch.from_gen.value) == 0 or int(batch.from_gen.value) < int(batch.to_gen.value):
+                ctx.spaces.ack_cursor(batch, consumer="knowledge-db")
         wms = repo.read_watermarks()
     else:
         for batch in diff_batches:
             if int(batch.from_gen.value) < int(batch.to_gen.value):
                 ctx.spaces.ack_cursor(batch, consumer="knowledge-db")
-        total_syms = repo.read_summary(embedding_svc.model_name).total_symbols
+        total_syms = (
+            int(wms[WM_TOTAL_SYMBOLS] or 0)
+            if WM_TOTAL_SYMBOLS in wms
+            else repo.read_summary(embedding_svc.model_name).total_symbols
+        )
 
     computed_vecs, vec_degraded = _maybe_run_stage2(
         ctx,
@@ -899,6 +992,20 @@ def sync_workspace(
         wms=wms,
     )
 
+    if skip_summary:
+        return SyncResult(
+            acked_ast_generation=int(wms.get(WM_ACKED_AST_GEN, str(current_ast_gen)) or current_ast_gen),
+            updated_files=len(deltas),
+            deleted_files=len(all_deleted),
+            total_symbols=total_syms,
+            reused_vectors=reused_vecs,
+            computed_vectors=computed_vecs,
+            managed_docs=int(wms.get(WM_MANAGED_DOCS, "0") or 0),
+            unmanaged_docs=int(wms.get(WM_UNMANAGED_DOCS, "0") or 0),
+            elapsed_ms=(time.monotonic() - t_start) * 1000.0,
+            vector_degraded=vec_degraded,
+            space_merkles=space_merkles,
+        )
     post_summary = repo.read_summary(embedding_svc.model_name)
     return SyncResult(
         acked_ast_generation=int(post_summary.watermarks.get(WM_ACKED_AST_GEN, str(current_ast_gen)) or current_ast_gen),
@@ -911,4 +1018,5 @@ def sync_workspace(
         unmanaged_docs=post_summary.unmanaged_doc_count,
         elapsed_ms=(time.monotonic() - t_start) * 1000.0,
         vector_degraded=vec_degraded,
+        space_merkles=space_merkles,
     )

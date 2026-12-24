@@ -11,6 +11,7 @@ from enum import Enum
 import hashlib
 import json
 import os
+import signal
 import socket
 import sys
 import threading
@@ -924,6 +925,37 @@ def _spawn_connected_worker(
                 pass
 
 
+def _annotate_transport_lost_outcome(handle: _ActiveWorkerHandle, outcome: RemoteCallOutcome) -> RemoteCallOutcome:
+    """入Worker句柄與RemoteCallOutcome -> 若transport_lost且子進程已死則補上exit code與訊號名(如SIGBUS) -> 回強化後Outcome。"""
+    if not outcome.transport_lost:
+        return outcome
+    rc = handle.proc_tree.poll()
+    if rc is None:
+        # Why: 子進程因 SIGBUS/SIGSEGV 崩潰關閉 socket 時，kernel 回收 exit status 可能晚數毫秒。
+        for _ in range(5):
+            time.sleep(0.01)
+            rc = handle.proc_tree.poll()
+            if rc is not None:
+                break
+    if rc is None:
+        return outcome
+    sig_label = ""
+    if rc < 0:
+        try:
+            sig_label = f" / {signal.Signals(-rc).name}"
+        except ValueError:
+            sig_label = ""
+    base_msg = (outcome.error_message or "Peer socket closed before CALL_RESULT.").rstrip(".")
+    return RemoteCallOutcome(
+        was_accepted=outcome.was_accepted,
+        transport_lost=outcome.transport_lost,
+        rejected_before_accept=outcome.rejected_before_accept,
+        error_code=outcome.error_code,
+        error_message=f"{base_msg} (worker exited with code {rc}{sig_label}).",
+        result_payload=outcome.result_payload,
+    )
+
+
 def _execute_rpc_call_with_watchdog(
     handle: _ActiveWorkerHandle, wire_payload: JsonObject, spec: WorkerCallSpec,
     effective_timeout_ms: Optional[int], on_uncoop_abort: Callable[[], None],
@@ -945,6 +977,8 @@ def _execute_rpc_call_with_watchdog(
                 timeout_ms=effective_timeout_ms, cancel_grace_ms=max(100, spec.grace_ms),
                 trusted_payload=True,
             )
+            if outcome.transport_lost:
+                outcome = _annotate_transport_lost_outcome(handle, outcome)
             uncoop = spec.cancel_token is not None and spec.cancel_token.is_cancelled and outcome.result_payload is None
             if outcome.error_code == ErrorCode.TASK_TIMEOUT or outcome.transport_lost or uncoop:
                 on_uncoop_abort()
@@ -990,6 +1024,8 @@ def _execute_rpc_call_with_watchdog(
                 error_code=ErrorCode.TASK_TIMEOUT,
                 error_message="Tier 1 step timed out.",
             )
+        if outcome.transport_lost:
+            outcome = _annotate_transport_lost_outcome(handle, outcome)
         uncoop = caller_cancelled and outcome.result_payload is None
         if outcome.error_code == ErrorCode.TASK_TIMEOUT or outcome.transport_lost or uncoop:
             on_uncoop_abort()
@@ -2372,13 +2408,12 @@ class OneShotVenvHost:
     ) -> _ActiveWorkerHandle:
         """入句柄鍵、群組鍵、呼叫規格與LIFO堆疊 -> 持群組鎖複用同指紋冷Worker或衍生新進程並掛載LIFO關閉器 -> 回句柄。"""
         cur_sdk_cat = self._current_sdk_catalog()
-        target_meta = _compute_group_meta_fingerprint(spec.group_descriptors, cur_sdk_cat)
+        target_fp = _compute_group_desc_fingerprint(spec.group_descriptors, cur_sdk_cat)
         with self._lock:
             fast_entry = self._handles.get(hkey)
-            if fast_entry is not None and fast_entry.handle.is_alive and fast_entry.handle.boot_meta_key == target_meta:
+            if fast_entry is not None and fast_entry.handle.is_alive and fast_entry.handle.boot_fingerprint == target_fp:
                 return fast_entry.handle
             glk = self._group_locks.setdefault(hkey, threading.Lock())
-        target_fp = _compute_group_desc_fingerprint(spec.group_descriptors, cur_sdk_cat)
         _acquire_lock_interruptible(glk, guard)
         try:
             with self._lock:

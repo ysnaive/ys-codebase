@@ -528,8 +528,8 @@ class AstStore:
             self._db.close()
         self._db = None
 
-    def get_meta(self, reader: SnapshotReader, key: str) -> Optional[str]:
-        """Read a metadata value from ast_meta inside a lock-free SnapshotReader."""
+    def get_meta(self, reader: SnapshotReader | WriteTransaction, key: str) -> Optional[str]:
+        """Read a metadata value from ast_meta inside a SnapshotReader or WriteTransaction."""
         row = reader.query_one("SELECT value FROM ast_meta WHERE key = ?", (key,))
         return str(row[0]) if row is not None else None
 
@@ -653,20 +653,35 @@ class AstStore:
         *,
         space_keys: Sequence[str] = (),
         preserve_folded: bool = False,
+        stats_out: Optional[list[tuple[tuple[str, ...], int, bool]]] = None,
     ) -> None:
-        """Upsert one file's metadata, M:N file_spaces, and symbols (including {file}::__file__)."""
+        """Upsert one file's metadata, M:N file_spaces, and diff-minimized symbols."""
         now_ns = time.time_ns()
         norm_space = normalize_space_id(space_key)
         all_spaces = tuple(dict.fromkeys(normalize_space_id(s) for s in (space_keys or (norm_space,))))
-        saved_folded: list[tuple[object, ...]] = []
-        if preserve_folded:
-            saved_folded = [
-                (str(r[0]), str(r[1]), str(r[2]), int(str(r[3])))
-                for r in tx.query_all(
-                    "SELECT group_key, symbol_id, file_path, is_primary FROM folded_groups WHERE file_path = ?",
-                    (graph.file_path,),
-                )
-            ]
+        existing_spaces = {
+            str(r[0]) for r in tx.query_all("SELECT space_key FROM file_spaces WHERE file_path = ?", (graph.file_path,))
+        }
+        existing_by_id: dict[str, tuple[object, ...]] = {}
+        old_non_file_cnt = 0
+        for r in tx.query_all(
+            "SELECT symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language, "
+            "is_code_domain, visibility, is_exported, is_partial, "
+            "start_byte, end_byte, start_line, start_col, end_line, end_col, line_count, "
+            "doc_summary, semantic_hash, detail_json "
+            "FROM symbols WHERE file_path = ?",
+            (graph.file_path,),
+        ):
+            sid = str(r[0])
+            if str(r[6]) != "file":
+                old_non_file_cnt += 1
+            existing_by_id[sid] = (
+                sid, str(r[1]), str(r[2]) if r[2] is not None else None,
+                str(r[3]), str(r[4]), str(r[5]), str(r[6]), str(r[7]),
+                int(r[8]), str(r[9]), int(r[10]), int(r[11]),
+                int(r[12]), int(r[13]), int(r[14]), int(r[15]), int(r[16]), int(r[17]), int(r[18]),
+                str(r[19]), str(r[20]), str(r[21]) if r[21] is not None else None,
+            )
         tx.execute(
             """INSERT INTO files (
                 file_path, space_key, language, is_code_domain, content_hash, decl_sig_hash,
@@ -702,11 +717,12 @@ class AstStore:
                 now_ns,
             ),
         )
-        tx.executemany(
-            "INSERT OR IGNORE INTO file_spaces (file_path, space_key) VALUES (?, ?)",
-            [(graph.file_path, sk) for sk in all_spaces],
-        )
-        tx.execute("DELETE FROM symbols WHERE file_path = ?", (graph.file_path,))
+        missing_spaces = [sk for sk in all_spaces if sk not in existing_spaces]
+        if missing_spaces:
+            tx.executemany(
+                "INSERT OR IGNORE INTO file_spaces (file_path, space_key) VALUES (?, ?)",
+                [(graph.file_path, sk) for sk in missing_spaces],
+            )
         exported_set = set(graph.exported_names)
         file_sym_id = f"{graph.file_path}::__file__"
         sym_rows: list[tuple[object, ...]] = [
@@ -776,24 +792,55 @@ class AstStore:
                     _collect(nd.children, nd.id)
 
         _collect(graph.root_nodes, None)
-        if sym_rows:
-            tx.executemany(
-                """INSERT INTO symbols (
-                    symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language,
-                    is_code_domain, visibility, is_exported, is_partial,
-                    start_byte, end_byte, start_line, start_col, end_line, end_col, line_count,
-                    doc_summary, semantic_hash, detail_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                sym_rows,
-            )
-        if saved_folded:
-            restored = [row for row in saved_folded if str(row[1]) in inserted_ids]
-            if restored:
+        if not existing_by_id:
+            if sym_rows:
                 tx.executemany(
-                    "INSERT OR IGNORE INTO folded_groups (group_key, symbol_id, file_path, is_primary) "
-                    "VALUES (?, ?, ?, ?)",
-                    restored,
+                    """INSERT INTO symbols (
+                        symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language,
+                        is_code_domain, visibility, is_exported, is_partial,
+                        start_byte, end_byte, start_line, start_col, end_line, end_col, line_count,
+                        doc_summary, semantic_hash, detail_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    sym_rows,
                 )
+        else:
+            if not preserve_folded:
+                tx.execute("DELETE FROM folded_groups WHERE file_path = ?", (graph.file_path,))
+            to_delete_ids = [sid for sid in existing_by_id if sid not in inserted_ids]
+            to_insert_rows = [row for row in sym_rows if row[0] not in existing_by_id]
+            to_update_rows = [
+                (*row[1:], row[0])
+                for row in sym_rows
+                if row[0] in existing_by_id and existing_by_id[row[0]] != row
+            ]
+            if to_delete_ids:
+                for chunk in iter_chunks(to_delete_ids):
+                    ph = ",".join("?" for _ in chunk)
+                    tx.execute(f"DELETE FROM symbols WHERE symbol_id IN ({ph})", chunk)
+            if to_update_rows:
+                tx.executemany(
+                    """UPDATE symbols SET
+                        file_path=?, parent_id=?, name=?, fqn=?, scope_json=?, kind=?, language=?,
+                        is_code_domain=?, visibility=?, is_exported=?, is_partial=?,
+                        start_byte=?, end_byte=?, start_line=?, start_col=?, end_line=?, end_col=?, line_count=?,
+                        doc_summary=?, semantic_hash=?, detail_json=?
+                    WHERE symbol_id=?""",
+                    to_update_rows,
+                )
+            if to_insert_rows:
+                tx.executemany(
+                    """INSERT INTO symbols (
+                        symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language,
+                        is_code_domain, visibility, is_exported, is_partial,
+                        start_byte, end_byte, start_line, start_col, end_line, end_col, line_count,
+                        doc_summary, semantic_hash, detail_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    to_insert_rows,
+                )
+        if stats_out is not None:
+            new_non_file_cnt = len(sym_rows) - 1
+            union_spaces = tuple(sorted(existing_spaces | set(all_spaces)))
+            stats_out.append((union_spaces, new_non_file_cnt - old_non_file_cnt, bool(missing_spaces)))
 
     def load_file_hashes(self, tx: WriteTransaction) -> dict[str, tuple[str, str, str]]:
         """Load file_path -> (space_key, content_hash, decl_sig_hash) for incremental change routing."""
@@ -939,37 +986,68 @@ class AstStore:
         prev_fps: Mapping[str, str],
         *,
         force_files: frozenset[str] = frozenset(),
+        edge_delta_out: Optional[list[int]] = None,
     ) -> int:
-        """Diff-only SQLite writeback for edges table, skipping redundant hashes/DELETEs on cold rebuild."""
+        """Diff-only SQLite writeback for edges table, skipping identical edge rows on incremental sync."""
         rewritten = 0
         edges_empty = (not prev_fps) and (tx.query_one("SELECT 1 FROM edges LIMIT 1") is None)
         all_files = sorted(set(edges_by_file.keys()) | set(force_files))
         for fp in all_files:
             rows = edges_by_file.get(fp, ())
-            if not edges_empty and fp not in force_files:
-                new_fp = edge_fingerprint(rows)
-                if prev_fps.get(fp) == new_fp:
-                    continue
+            new_tuples = [
+                (
+                    e.source_file, 1 if e.is_synthetic else 0, e.edge_ord, e.target_ord,
+                    e.source_id, e.target_id, e.target_file, e.edge_kind.value,
+                    1 if e.is_code_edge else 0, e.target_expr, e.arg_count,
+                    e.resolution_status.value, e.span.start_byte, e.span.end_byte,
+                    e.span.start_line, e.span.start_col, e.span.end_line, e.span.end_col,
+                    e.snippet,
+                )
+                for e in rows
+            ]
             if not edges_empty:
+                if fp not in force_files:
+                    if not rows and fp not in prev_fps:
+                        continue
+                    new_fp = edge_fingerprint(rows)
+                    if prev_fps.get(fp) == new_fp:
+                        continue
+                elif fp not in prev_fps:
+                    ex_rows = [
+                        (
+                            str(r[0]), int(r[1]), int(r[2]), int(r[3]),
+                            str(r[4]), str(r[5]) if r[5] is not None else None,
+                            str(r[6]) if r[6] is not None else None,
+                            str(r[7]), int(r[8]), str(r[9]), int(r[10]) if r[10] is not None else None,
+                            str(r[11]), int(r[12]), int(r[13]), int(r[14]), int(r[15]),
+                            int(r[16]), int(r[17]), str(r[18]),
+                        )
+                        for r in tx.query_all(
+                            "SELECT source_file, is_synthetic, edge_ord, target_ord, source_id, target_id, target_file, "
+                            "edge_kind, is_code_edge, target_expr, arg_count, resolution_status, "
+                            "start_byte, end_byte, start_line, start_col, end_line, end_col, snippet "
+                            "FROM edges WHERE source_file = ?",
+                            (fp,),
+                        )
+                    ]
+                    if len(ex_rows) == len(new_tuples) and sorted(ex_rows) == sorted(new_tuples):
+                        continue
+                    if edge_delta_out is not None:
+                        edge_delta_out.append(len(new_tuples) - len(ex_rows))
+                elif edge_delta_out is not None:
+                    cnt_r = tx.query_one("SELECT COUNT(*) FROM edges WHERE source_file = ?", (fp,))
+                    edge_delta_out.append(len(new_tuples) - (int(cnt_r[0]) if cnt_r is not None else 0))
                 tx.execute("DELETE FROM edges WHERE source_file = ?", (fp,))
-            if rows:
+            elif edge_delta_out is not None:
+                edge_delta_out.append(len(new_tuples))
+            if new_tuples:
                 tx.executemany(
                     """INSERT INTO edges (
                         source_file, is_synthetic, edge_ord, target_ord, source_id, target_id, target_file,
                         edge_kind, is_code_edge, target_expr, arg_count, resolution_status,
                         start_byte, end_byte, start_line, start_col, end_line, end_col, snippet
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    [
-                        (
-                            e.source_file, 1 if e.is_synthetic else 0, e.edge_ord, e.target_ord,
-                            e.source_id, e.target_id, e.target_file, e.edge_kind.value,
-                            1 if e.is_code_edge else 0, e.target_expr, e.arg_count,
-                            e.resolution_status.value, e.span.start_byte, e.span.end_byte,
-                            e.span.start_line, e.span.start_col, e.span.end_line, e.span.end_col,
-                            e.snippet,
-                        )
-                        for e in rows
-                    ],
+                    new_tuples,
                 )
             rewritten += 1
         return rewritten
@@ -1017,66 +1095,84 @@ class AstStore:
                     )
                     bindings_by_file[sf][row.local_alias] = row
 
-        _load_bindings_for(dirty_paths)
-        fg_rows: list[Sequence[object]] = []
-        for chunk in iter_chunks(dirty_paths):
-            d_ph = ",".join("?" for _ in chunk)
-            fg_rows.extend(
-                tx.query_all(
-                    "SELECT fg1.group_key, fg1.symbol_id, fg1.is_primary, fg2.symbol_id, fg2.file_path, fg2.is_primary, s2.fqn, s2.start_byte "
-                    "FROM folded_groups fg1 "
-                    "JOIN folded_groups fg2 ON fg2.group_key = fg1.group_key AND fg2.symbol_id != fg1.symbol_id "
-                    "JOIN symbols s2 ON s2.symbol_id = fg2.symbol_id "
-                    f"WHERE fg1.file_path IN ({d_ph})",
-                    chunk,
-                )
-            )
-        fg_rows.sort(key=lambda r: (str(r[1]), str(r[4]), int(str(r[7]))))
+        has_code_or_import_dirty = any(rec.is_code_domain or bool(rec.imports) for rec in dirty_records.values())
         needed_files: set[str] = set()
-        for r in fg_rows:
-            gk, s1, p1, s2, f2, p2, fqn2 = str(r[0]), str(r[1]), bool(r[2]), str(r[3]), str(r[4]), bool(r[5]), str(r[6])
-            if gk.startswith("partial:"):
-                partial_peers.setdefault(s1, []).append(s2)
-            elif gk.startswith("pair:") and not p1 and p2:
-                pair_decls.setdefault(s1, []).append((s2, f2, fqn2))
-            if f2 not in dirty_set:
-                needed_files.add(f2)
+        if has_code_or_import_dirty:
+            _load_bindings_for(dirty_paths)
+            fg_rows: list[Sequence[object]] = []
+            for chunk in iter_chunks(dirty_paths):
+                d_ph = ",".join("?" for _ in chunk)
+                fg_rows.extend(
+                    tx.query_all(
+                        "SELECT fg1.group_key, fg1.symbol_id, fg1.is_primary, fg2.symbol_id, fg2.file_path, fg2.is_primary, s2.fqn, s2.start_byte "
+                        "FROM folded_groups fg1 "
+                        "JOIN folded_groups fg2 ON fg2.group_key = fg1.group_key AND fg2.symbol_id != fg1.symbol_id "
+                        "JOIN symbols s2 ON s2.symbol_id = fg2.symbol_id "
+                        f"WHERE fg1.file_path IN ({d_ph})",
+                        chunk,
+                    )
+                )
+            fg_rows.sort(key=lambda r: (str(r[1]), str(r[4]), int(str(r[7]))))
+            for r in fg_rows:
+                gk, s1, p1, s2, f2, p2, fqn2 = str(r[0]), str(r[1]), bool(r[2]), str(r[3]), str(r[4]), bool(r[5]), str(r[6])
+                if gk.startswith("partial:"):
+                    partial_peers.setdefault(s1, []).append(s2)
+                elif gk.startswith("pair:") and not p1 and p2:
+                    pair_decls.setdefault(s1, []).append((s2, f2, fqn2))
+                if f2 not in dirty_set:
+                    needed_files.add(f2)
 
-        for f_map in bindings_by_file.values():
-            for b in f_map.values():
-                if b.target_file and b.target_file not in dirty_set:
-                    needed_files.add(b.target_file)
-                for tid in b.target_ids:
-                    tf = tid.split("::", 1)[0] if "::" in tid else ""
-                    if tf and tf not in dirty_set:
-                        needed_files.add(tf)
+            for f_map in bindings_by_file.values():
+                for b in f_map.values():
+                    if b.target_file and b.target_file not in dirty_set:
+                        needed_files.add(b.target_file)
+                    for tid in b.target_ids:
+                        tf = tid.split("::", 1)[0] if "::" in tid else ""
+                        if tf and tf not in dirty_set:
+                            needed_files.add(tf)
 
         cand_names: set[str] = set()
         cand_fqns: set[str] = set()
         ref_files: set[str] = set()
+        ref_anchor_targets: set[str] = set()
+        dirty_base_names: set[str] = set()
+        dirty_field_type_names: set[str] = set()
+        dirty_enc_type_ids: set[str] = set()
         for fp, rec in dirty_records.items():
             for sym in rec.symbols:
+                if sym.kind in _TYPE_KINDS_STORE:
+                    dirty_enc_type_ids.add(sym.symbol_id)
                 for b_expr in sym.bases:
                     cl = _strip_generics_for_lookup(b_expr.strip()).split("[", 1)[0].strip()
                     if cl:
-                        cand_names.add(cl.rsplit(".", 1)[-1].rsplit("::", 1)[-1])
+                        bn = cl.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+                        cand_names.add(bn)
+                        dirty_base_names.add(bn)
                 if sym.type_expr:
                     cl = _strip_generics_for_lookup(sym.type_expr.strip()).split("[", 1)[0].strip()
                     if cl:
-                        cand_names.add(cl.rsplit(".", 1)[-1].rsplit("::", 1)[-1])
+                        fn_short = cl.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+                        cand_names.add(fn_short)
+                        dirty_field_type_names.add(fn_short)
             for e in rec.raw_edges:
                 raw_e = e.target_expr.strip().replace("?.", ".").replace("->", ".")
                 cl = _strip_generics_for_lookup(raw_e)
                 if e.kind == EdgeKind.REFERENCES and ("/" in raw_e or "#" in raw_e):
-                    p_part = raw_e.split("#", 1)[0]
-                    if p_part:
-                        ref_files.add(_normalize_rel_ref_path(fp, p_part))
-                        ref_files.add(p_part.lstrip("/"))
+                    p_part, anchor = raw_e.split("#", 1) if "#" in raw_e else (raw_e, "")
+                    if p_part and "://" not in p_part:
+                        norm_ref = _normalize_rel_ref_path(fp, p_part)
+                        raw_ref = p_part.lstrip("/")
+                        ref_files.add(norm_ref)
+                        ref_files.add(raw_ref)
+                        if anchor and not anchor.lstrip("L").split("-", 1)[0].isdigit():
+                            ref_anchor_targets.add(norm_ref)
+                            ref_anchor_targets.add(raw_ref)
                 norm = cl.replace("::", ".")
                 parts = [p.strip() for p in norm.split(".") if p.strip()]
                 if parts:
                     cand_names.add(parts[-1])
-                    cand_names.add(parts[0])
+                    if rec.is_code_domain or rec.imports:
+                        cand_names.add(parts[0])
                 if cl:
                     cand_fqns.add(cl)
                 if norm:
@@ -1112,84 +1208,103 @@ class AstStore:
                 ph = ",".join("?" for _ in chunk)
                 _ingest_sym_rows(tx.query_all(f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE kind != 'file' AND fqn IN ({ph})", chunk))
 
-        # Walk type ancestors + partial peers + children using chunked indexed queries
-        visited_types: set[str] = set()
-        queried_type_names: set[str] = set()
-        type_kinds_tup = tuple(sorted(_TYPE_KINDS_STORE))
-        tk_ph = ",".join("?" for _ in type_kinds_tup)
-        ft_chunk_limit = max(1, SQLITE_IN_CHUNK_SIZE - len(type_kinds_tup))
-        dual_in_chunk = max(1, SQLITE_IN_CHUNK_SIZE // 2)
-        frontier = {s.symbol_id for s in syms_by_id.values() if s.kind in _TYPE_KINDS_STORE}
-        for _hop in range(16):
-            batch = sorted(frontier - visited_types)
-            if not batch:
-                break
-            visited_types.update(batch)
-            next_types: set[str] = set()
-            for chunk in iter_chunks(batch):
-                b_ph = ",".join("?" for _ in chunk)
-                fg_t = tx.query_all(
-                    "SELECT fg1.symbol_id, fg2.symbol_id FROM folded_groups fg1 "
-                    "JOIN folded_groups fg2 ON fg2.group_key = fg1.group_key AND fg2.symbol_id != fg1.symbol_id "
-                    f"WHERE fg1.group_key LIKE 'partial:%' AND fg1.symbol_id IN ({b_ph})",
-                    chunk,
-                )
-                for r in fg_t:
-                    s1, s2 = str(r[0]), str(r[1])
-                    if s2 not in partial_peers.get(s1, ()):
-                        partial_peers.setdefault(s1, []).append(s2)
-                    if s2 not in visited_types:
-                        next_types.add(s2)
-                inh_t = tx.query_all(
-                    "SELECT target_id FROM edges WHERE edge_kind IN ('inherits', 'implements') "
-                    f"AND target_id IS NOT NULL AND source_id IN ({b_ph})",
-                    chunk,
-                )
-                for r in inh_t:
-                    tid = str(r[0])
-                    if tid not in visited_types:
-                        next_types.add(tid)
-            loaded: list[LinkSymbolHeader] = []
-            for chunk in iter_chunks(batch, dual_in_chunk):
-                b_ph = ",".join("?" for _ in chunk)
-                loaded.extend(
+        # Walk type ancestors + partial peers + direct children strictly for reachable code types
+        if has_code_or_import_dirty:
+            visited_types: set[str] = set()
+            dual_in_chunk = max(1, SQLITE_IN_CHUNK_SIZE // 2)
+            seed_type_names = dirty_base_names | dirty_field_type_names
+            frontier: set[str] = set(dirty_enc_type_ids)
+            for f_map in bindings_by_file.values():
+                for b in f_map.values():
+                    for tid in b.target_ids:
+                        ts = syms_by_id.get(tid)
+                        if ts is not None and ts.kind in _TYPE_KINDS_STORE:
+                            frontier.add(tid)
+            if seed_type_names:
+                for s in syms_by_id.values():
+                    if s.kind in _TYPE_KINDS_STORE and s.name in seed_type_names:
+                        frontier.add(s.symbol_id)
+            for _hop in range(16):
+                batch = sorted(frontier - visited_types)
+                if not batch:
+                    break
+                visited_types.update(batch)
+                next_types: set[str] = set()
+                for chunk in iter_chunks(batch):
+                    b_ph = ",".join("?" for _ in chunk)
+                    fg_t = tx.query_all(
+                        "SELECT fg1.symbol_id, fg2.symbol_id FROM folded_groups fg1 "
+                        "JOIN folded_groups fg2 ON fg2.group_key = fg1.group_key AND fg2.symbol_id != fg1.symbol_id "
+                        f"WHERE fg1.group_key LIKE 'partial:%' AND fg1.symbol_id IN ({b_ph})",
+                        chunk,
+                    )
+                    for r in fg_t:
+                        s1, s2 = str(r[0]), str(r[1])
+                        if s2 not in partial_peers.get(s1, ()):
+                            partial_peers.setdefault(s1, []).append(s2)
+                        if s2 not in visited_types:
+                            next_types.add(s2)
+                    inh_t = tx.query_all(
+                        "SELECT target_id FROM edges WHERE edge_kind IN ('inherits', 'implements') "
+                        f"AND target_id IS NOT NULL AND source_id IN ({b_ph})",
+                        chunk,
+                    )
+                    for r in inh_t:
+                        tid = str(r[0])
+                        if tid not in visited_types:
+                            next_types.add(tid)
+                for chunk in iter_chunks(batch, dual_in_chunk):
+                    b_ph = ",".join("?" for _ in chunk)
                     _ingest_sym_rows(
                         tx.query_all(
                             f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE kind != 'file' AND (symbol_id IN ({b_ph}) OR parent_id IN ({b_ph}))",
                             (*chunk, *chunk),
                         )
                     )
-                )
-            new_ft_names: set[str] = set()
-            for hdr in loaded:
-                if hdr.type_expr:
-                    ft = _strip_generics_for_lookup(hdr.type_expr.strip()).split("[", 1)[0].strip()
-                    ft_short = ft.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
-                    if ft_short and ft_short not in queried_type_names:
-                        new_ft_names.add(ft_short)
-            if new_ft_names:
-                queried_type_names.update(new_ft_names)
-                for ft_chunk in iter_chunks(sorted(new_ft_names), ft_chunk_limit):
-                    ft_ph = ",".join("?" for _ in ft_chunk)
-                    for fh in _ingest_sym_rows(
-                        tx.query_all(
-                            f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE kind IN ({tk_ph}) AND name IN ({ft_ph})",
-                            (*type_kinds_tup, *ft_chunk),
-                        )
-                    ):
-                        if fh.symbol_id not in visited_types:
-                            next_types.add(fh.symbol_id)
-            frontier = next_types
+                frontier = next_types
 
         extra_files = set(extra_syms_by_file.keys()) | needed_files
         if ref_files:
+            matched_ref_files: set[str] = set()
             rf = sorted(f for f in ref_files if f and f not in dirty_set)
             for chunk in iter_chunks(rf):
                 r_ph = ",".join("?" for _ in chunk)
                 for r in tx.query_all(f"SELECT file_path FROM files WHERE file_path IN ({r_ph})", chunk):
-                    extra_files.add(str(r[0]))
+                    matched_ref_files.add(str(r[0]))
+            unmatched_rf = [f for f in rf if f not in matched_ref_files]
+            if unmatched_rf:
+                for cand_suf in unmatched_rf[:64]:
+                    esc = cand_suf.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    for r in tx.query_all(
+                        "SELECT file_path FROM files WHERE file_path LIKE ? ESCAPE '\\' ORDER BY file_path LIMIT 1",
+                        (f"%/{esc}",),
+                    ):
+                        fp_hit = str(r[0])
+                        if fp_hit not in dirty_set:
+                            matched_ref_files.add(fp_hit)
+            if matched_ref_files:
+                extra_files.update(matched_ref_files)
+                anchor_sym_files = (
+                    sorted(
+                        fp_m
+                        for fp_m in matched_ref_files
+                        if fp_m in ref_anchor_targets
+                        or any(fp_m.endswith(f"/{at}") for at in ref_anchor_targets)
+                    )
+                    if ref_anchor_targets
+                    else []
+                )
+                for chunk in iter_chunks(anchor_sym_files):
+                    r_ph = ",".join("?" for _ in chunk)
+                    _ingest_sym_rows(
+                        tx.query_all(
+                            f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE kind != 'file' AND file_path IN ({r_ph})",
+                            chunk,
+                        )
+                    )
 
-        _load_bindings_for(sorted(extra_files))
+        if has_code_or_import_dirty:
+            _load_bindings_for(sorted(extra_files))
         context_files: dict[str, LinkFileRecord] = dict(dirty_records)
         if extra_files:
             ef = sorted(extra_files - dirty_set)
@@ -1234,3 +1349,266 @@ class AstStore:
                 PartialSiblingHint(str(r[1]), int(r[2]), int(r[3]), int(r[4]))
             )
         return {k: tuple(v) for k, v in grouped.items()}
+
+    def is_pure_non_code_delta(
+        self,
+        tx: WriteTransaction,
+        touched_files: Sequence[str],
+    ) -> bool:
+        """Return True iff every existing DB row for touched_files is non-code, import-free, and absent from folded_groups/import_bindings."""
+        uniq = sorted(set(touched_files))
+        if not uniq:
+            return False
+        for chunk in iter_chunks(uniq):
+            ph = ",".join("?" for _ in chunk)
+            bad_file = tx.query_one(
+                f"SELECT 1 FROM files WHERE file_path IN ({ph}) AND (is_code_domain != 0 OR raw_imports_json NOT IN ('', '[]')) LIMIT 1",
+                chunk,
+            )
+            if bad_file is not None:
+                return False
+            bad_fold = tx.query_one(
+                f"SELECT 1 FROM folded_groups WHERE file_path IN ({ph}) LIMIT 1",
+                chunk,
+            )
+            if bad_fold is not None:
+                return False
+            bad_imp = tx.query_one(
+                f"SELECT 1 FROM import_bindings WHERE source_file IN ({ph}) OR target_file IN ({ph}) LIMIT 1",
+                (*chunk, *chunk),
+            )
+            if bad_imp is not None:
+                return False
+        return True
+
+    def find_non_code_affected_referrers(
+        self,
+        tx: WriteTransaction,
+        touched_files: Sequence[str],
+        *,
+        exclude_files: frozenset[str],
+        include_resolved_by_name: bool,
+    ) -> tuple[str, ...]:
+        """Find non-dirty files holding REFERENCES edges pointing to or potentially matching touched non-code files."""
+        uniq = sorted(set(touched_files))
+        if not uniq:
+            return ()
+        hits: set[str] = set()
+        for chunk in iter_chunks(uniq):
+            ph = ",".join("?" for _ in chunk)
+            for r in tx.query_all(
+                f"SELECT DISTINCT source_file FROM edges WHERE edge_kind = 'references' AND target_file IN ({ph})",
+                chunk,
+            ):
+                sf = str(r[0])
+                if sf not in exclude_files:
+                    hits.add(sf)
+        basenames = sorted({PurePosixPath(fp).name for fp in uniq if PurePosixPath(fp).name})
+        if basenames:
+            status_pred = "" if include_resolved_by_name else " AND resolution_status != 'resolved'"
+            for chunk in iter_chunks(basenames, 100):
+                like_clauses = " OR ".join("target_expr LIKE ? ESCAPE '\\'" for _ in chunk)
+                params = tuple(
+                    f"%{bn.replace(chr(92), chr(92) * 2).replace('%', chr(92) + '%').replace('_', chr(92) + '_')}%"
+                    for bn in chunk
+                )
+                for r in tx.query_all(
+                    f"SELECT DISTINCT source_file FROM edges WHERE edge_kind = 'references'{status_pred} AND ({like_clauses})",
+                    params,
+                ):
+                    sf = str(r[0])
+                    if sf not in exclude_files:
+                        hits.add(sf)
+        return tuple(sorted(hits))
+
+    def load_file_records_by_paths(
+        self,
+        tx: WriteTransaction,
+        file_paths: Sequence[str],
+    ) -> tuple[dict[str, LinkFileRecord], dict[str, str]]:
+        """Load LinkFileRecords and existing edge fingerprints ONLY for the given file_paths."""
+        uniq = sorted(set(file_paths))
+        if not uniq:
+            return ({}, {})
+        file_rows: list[Sequence[object]] = []
+        sym_rows: list[Sequence[object]] = []
+        edge_rows: list[Sequence[object]] = []
+        for chunk in iter_chunks(uniq):
+            ph = ",".join("?" for _ in chunk)
+            file_rows.extend(
+                tx.query_all(
+                    "SELECT file_path, space_key, language, is_code_domain, is_barrel, "
+                    f"decl_sig_hash, exported_json, raw_imports_json FROM files WHERE file_path IN ({ph})",
+                    chunk,
+                )
+            )
+            sym_rows.extend(
+                tx.query_all(
+                    "SELECT symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language, "
+                    "is_code_domain, visibility, is_exported, is_partial, "
+                    "start_byte, end_byte, start_line, start_col, end_line, end_col, detail_json "
+                    f"FROM symbols WHERE kind != 'file' AND file_path IN ({ph}) ORDER BY file_path, start_byte",
+                    chunk,
+                )
+            )
+            edge_rows.extend(
+                tx.query_all(
+                    "SELECT source_file, is_synthetic, edge_ord, target_ord, source_id, target_id, target_file, "
+                    "edge_kind, is_code_edge, target_expr, arg_count, resolution_status, "
+                    "start_byte, end_byte, start_line, start_col, end_line, end_col, snippet "
+                    f"FROM edges WHERE source_file IN ({ph}) ORDER BY source_file, is_synthetic, edge_ord, target_ord",
+                    chunk,
+                )
+            )
+        syms_by_file: dict[str, list[LinkSymbolHeader]] = {}
+        for r in sym_rows:
+            hdr = _row_to_link_symbol_header(r)
+            syms_by_file.setdefault(hdr.file_path, []).append(hdr)
+        raw_edges_by_file: dict[str, list[LinkRawEdge]] = {}
+        existing_resolved_by_file: dict[str, list[ResolvedEdgeRow]] = {}
+        for r in edge_rows:
+            sf = str(r[0])
+            is_syn = bool(r[1])
+            e_ord = int(r[2])
+            t_ord = int(r[3])
+            sp = Span(int(r[12]), int(r[13]), int(r[14]), int(r[15]), int(r[16]), int(r[17]))
+            ek = EdgeKind(str(r[7]))
+            rs = ResolutionStatus(str(r[11]))
+            arg_c = int(r[10]) if r[10] is not None else None
+            existing_resolved_by_file.setdefault(sf, []).append(
+                ResolvedEdgeRow(
+                    sf, is_syn, e_ord, t_ord, str(r[4]),
+                    str(r[5]) if r[5] is not None else None,
+                    str(r[6]) if r[6] is not None else None,
+                    ek, bool(r[8]), str(r[9]), arg_c, rs, sp, str(r[18]),
+                )
+            )
+            if not is_syn and t_ord == 0:
+                raw_edges_by_file.setdefault(sf, []).append(
+                    LinkRawEdge(e_ord, str(r[4]), str(r[9]), ek, bool(r[8]), sp, arg_c, str(r[18]))
+                )
+        records: dict[str, LinkFileRecord] = {}
+        for fr in file_rows:
+            fp = str(fr[0])
+            records[fp] = LinkFileRecord(
+                file_path=fp, space_key=str(fr[1]), language=str(fr[2]),
+                is_code_domain=bool(fr[3]), is_barrel=bool(fr[4]), decl_sig_hash=str(fr[5]),
+                exported_names=tuple(str(x) for x in json.loads(str(fr[6]))),
+                imports=decode_imports_json(str(fr[7])),
+                symbols=tuple(syms_by_file.get(fp, ())),
+                raw_edges=tuple(raw_edges_by_file.get(fp, ())),
+            )
+        prev_fps = {fp: edge_fingerprint(rows) for fp, rows in existing_resolved_by_file.items()}
+        return (records, prev_fps)
+
+    def save_status_stats_cache(
+        self,
+        tx: WriteTransaction,
+        ast_gen: int,
+    ) -> tuple[int, int, int]:
+        """Persist generation-keyed file/symbol/edge and per-space counts into ast_meta for O(1) ast.status."""
+        f_row = tx.query_one("SELECT COUNT(*) FROM files")
+        s_row = tx.query_one("SELECT COUNT(*) FROM symbols WHERE kind != 'file'")
+        e_row = tx.query_one("SELECT COUNT(*) FROM edges")
+        total_files = int(f_row[0]) if f_row is not None else 0
+        total_symbols = int(s_row[0]) if s_row is not None else 0
+        total_edges = int(e_row[0]) if e_row is not None else 0
+        f_by_sp = {
+            str(r[0]): int(r[1])
+            for r in tx.query_all("SELECT space_key, COUNT(*) FROM file_spaces GROUP BY space_key")
+        }
+        s_by_sp = {
+            str(r[0]): int(r[1])
+            for r in tx.query_all(
+                "SELECT fs.space_key, COUNT(*) FROM file_spaces fs "
+                "JOIN symbols s ON s.file_path = fs.file_path AND s.kind != 'file' "
+                "GROUP BY fs.space_key"
+            )
+        }
+        by_space = {
+            sk: [f_by_sp.get(sk, 0), s_by_sp.get(sk, 0)]
+            for sk in sorted(set(f_by_sp.keys()) | set(s_by_sp.keys()))
+        }
+        payload = json.dumps(
+            {
+                "gen": ast_gen,
+                "total_files": total_files,
+                "total_symbols": total_symbols,
+                "total_edges": total_edges,
+                "by_space": by_space,
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        self.set_meta(tx, "ast_stats_cache", payload)
+        return (total_files, total_symbols, total_edges)
+
+    def save_status_stats_cache_incremental(
+        self,
+        tx: WriteTransaction,
+        prev_gen: int,
+        ast_gen: int,
+        *,
+        sym_delta: int,
+        edge_delta: int,
+        space_sym_deltas: Mapping[str, int],
+    ) -> tuple[int, int, int]:
+        """Update ast_stats_cache in O(1) for body-only updates, falling back to full scan on cache miss."""
+        cached = self.load_status_stats_cache(tx, prev_gen) if prev_gen > 0 else None
+        if cached is None:
+            return self.save_status_stats_cache(tx, ast_gen)
+        total_files, total_symbols, total_edges, prev_by_space = cached
+        new_total_syms = total_symbols + sym_delta
+        new_total_edges = total_edges + edge_delta
+        if new_total_syms < 0 or new_total_edges < 0:
+            return self.save_status_stats_cache(tx, ast_gen)
+        by_space: dict[str, list[int]] = {sk: [fc, sc] for sk, (fc, sc) in prev_by_space.items()}
+        for sk, d_sym in space_sym_deltas.items():
+            if sk not in by_space:
+                return self.save_status_stats_cache(tx, ast_gen)
+            updated_sc = by_space[sk][1] + d_sym
+            if updated_sc < 0:
+                return self.save_status_stats_cache(tx, ast_gen)
+            by_space[sk][1] = updated_sc
+        payload = json.dumps(
+            {
+                "gen": ast_gen,
+                "total_files": total_files,
+                "total_symbols": new_total_syms,
+                "total_edges": new_total_edges,
+                "by_space": by_space,
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        self.set_meta(tx, "ast_stats_cache", payload)
+        return (total_files, new_total_syms, new_total_edges)
+
+    def load_status_stats_cache(
+        self,
+        reader: SnapshotReader | WriteTransaction,
+        expected_gen: int,
+    ) -> Optional[tuple[int, int, int, dict[str, tuple[int, int]]]]:
+        """Read generation-matched status stats cache from ast_meta; returns None on miss or mismatch."""
+        raw = self.get_meta(reader, "ast_stats_cache")
+        if not raw:
+            return None
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(doc, dict) or doc.get("gen") != expected_gen:
+            return None
+        raw_sp = doc.get("by_space")
+        if not isinstance(raw_sp, dict):
+            return None
+        by_space: dict[str, tuple[int, int]] = {}
+        for k, v in raw_sp.items():
+            if isinstance(k, str) and isinstance(v, list) and len(v) == 2 and type(v[0]) is int and type(v[1]) is int:
+                by_space[k] = (v[0], v[1])
+            else:
+                return None
+        tf, ts, te = doc.get("total_files"), doc.get("total_symbols"), doc.get("total_edges")
+        if type(tf) is not int or type(ts) is not int or type(te) is not int:
+            return None
+        return (tf, ts, te, by_space)

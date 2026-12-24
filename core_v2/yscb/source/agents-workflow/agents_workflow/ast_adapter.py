@@ -27,6 +27,7 @@ from yscb.ast.sdk import (
 )
 
 MAX_AST_REGION_BATCH: Final[int] = 128
+_REGION_CACHE_MAX_ENTRIES: Final[int] = 512
 
 _RegionCacheEntry = tuple[str, tuple[SyntaxRegion, ...]]
 _RegionCacheMap = dict[tuple[str, tuple[str, ...]], _RegionCacheEntry]
@@ -37,8 +38,10 @@ _REGION_CACHE_VAR: Final[ContextVar[Optional[_RegionCacheMap]]] = ContextVar(
 
 
 @contextmanager
-def begin_region_cache_scope() -> Iterator[_RegionCacheMap]:
-    """Open a per-invocation Markdown region cache keyed by (sha256(content), kinds).
+def begin_region_cache_scope(
+    backing: Optional[_RegionCacheMap] = None,
+) -> Iterator[_RegionCacheMap]:
+    """Open a per-invocation (or caller-backed bounded) Markdown region cache keyed by (sha256(content), kinds).
 
     Nested scopes reuse the active cache map so multi-step checks (e.g. `run_plan_check`)
     deduplicate identical Markdown documents and templates across all steps without leaking
@@ -48,7 +51,7 @@ def begin_region_cache_scope() -> Iterator[_RegionCacheMap]:
     if existing is not None:
         yield existing
         return
-    cache: _RegionCacheMap = {}
+    cache: _RegionCacheMap = backing if backing is not None else {}
     token = _REGION_CACHE_VAR.set(cache)
     try:
         yield cache
@@ -141,6 +144,8 @@ def query_markdown_regions_chunked(
                     out[res.target] = res
                     continue
                 ckey, group = mapped
+                if len(cache) >= _REGION_CACHE_MAX_ENTRIES and ckey not in cache:
+                    cache.pop(next(iter(cache)))
                 cache[ckey] = (res.content_hash, res.regions)
                 for member in group:
                     out[member.path] = FileRegionsResult(

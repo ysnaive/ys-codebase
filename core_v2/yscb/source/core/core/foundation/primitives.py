@@ -171,6 +171,7 @@ _WIN_RESERVED_DEVICE_STEMS: Final[frozenset[str]] = frozenset(
 
 
 _INVALID_SEGMENT_CHAR_RE: Final[re.Pattern[str]] = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]')
+_CTRL_CHAR_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
 _WIN_DEVICE_NS_RE: Final[re.Pattern[str]] = re.compile(r"^[\\/]{2,}[.?](?:[\\/]|$)")
 
 
@@ -178,16 +179,20 @@ def is_valid_relative_segment(segment: str) -> bool:
     """輸入前提：`segment` 為待檢驗之任意執行期物件（函式內部以 `type(segment) is str` 嚴格把關）。核心轉換／檢查：驗證 `segment` 為非空純 `str`、不為 `.` 或 `..`、不含控制字元與 Windows 非法字元（涵蓋 `< > : " / | ? *` 與反斜線）、不以 `.` 或空白結尾、可通過嚴格 UTF-8 編碼，且主檔名不命中 Windows 保留裝置名稱。回傳保證與拋錯條件：永不拋出例外；僅當區段在 POSIX 與 Windows 雙平台皆為安全單層相對名稱時回傳 `True`，否則回傳 `False`。"""
     if type(segment) is not str or not segment or segment in (".", ".."):
         return False
-    if _INVALID_SEGMENT_CHAR_RE.search(segment) is not None:
+    if segment[-1] in (".", " "):
         return False
-    if segment.endswith((".", " ")):
+    if _INVALID_SEGMENT_CHAR_RE.search(segment) is not None:
         return False
     if not segment.isascii():
         try:
             segment.encode("utf-8", errors="strict")
         except UnicodeEncodeError:
             return False
-    stem = segment.split(".", 1)[0].rstrip(". ").lower()
+    dot_pos = segment.find(".")
+    raw_stem = segment[:dot_pos] if dot_pos >= 0 else segment
+    if len(raw_stem) > 6 and raw_stem[-1] not in (".", " "):
+        return True
+    stem = raw_stem.rstrip(". ").lower()
     return stem not in _WIN_RESERVED_DEVICE_STEMS
 
 
@@ -284,6 +289,20 @@ class EventId:
         return self.value
 
 
+class _TrustedCanonicalHostPath(os.PathLike[str]):
+    """內部已驗證規範化 POSIX 絕對路徑載體，專供 HostPath.join 免重複 realpath 與祖先段校驗。"""
+
+    __slots__ = ("_raw",)
+
+    def __init__(self, raw: str) -> None:
+        """封裝已驗 POSIX 規範絕對路徑字串。"""
+        self._raw = raw
+
+    def __fspath__(self) -> str:
+        """回傳封裝之絕對路徑字串。"""
+        return self._raw
+
+
 @dataclass(frozen=True, slots=True)
 class HostPath:
     """經符號連結解析、跨平台區段消毒與大小寫正規化比較鍵封裝之宿主實體絕對路徑值物件。生命週期角色：內核操作宿主磁碟之唯一受信任實體路徑載體，徹底解耦隱式 `os.getcwd()`。Post-init Invariants：凍結且以 `os.path.normcase` 之 `comparison_key` 定義相等與雜湊；`path` 為已絕對化且經 `safe_realpath` 解析之 `Path`（保留 `.venv` Python 啟動器頂層符號連結），所有區段保證無 NUL、無孤立 surrogate、無 NTFS ADS `:` 與無 Windows 保留裝置名。"""
@@ -293,27 +312,40 @@ class HostPath:
 
     def __init__(self, raw: str | os.PathLike[str] | Path) -> None:
         """輸入前提：`raw` 必須為代表絕對路徑之精確 `str`、`Path` 或 `os.PathLike[str]`（拒絕 `bytes`、`Enum`、`str` 子類別及相對路徑）。核心轉換／檢查：經 `os.fspath` 取純 `str`，驗證非空、無 NUL、具絕對錨點且合法 UTF-8；對原始與 `_resolve_canonical_host_path` 解析後路徑雙重驗證區段合法性（並檢核尾隨斜線目標必為目錄），最後寫入 `comparison_key`。回傳保證與拋錯條件：違反任一條件時拋出 `ValueError`；成功時完成凍結欄位綁定。"""
+        if type(raw) is _TrustedCanonicalHostPath:
+            cand_str = os.fspath(raw)
+            object.__setattr__(self, "path", Path(cand_str))
+            object.__setattr__(self, "comparison_key", cand_str)
+            return
         if isinstance(raw, (bytes, bytearray, Enum)) or (isinstance(raw, str) and type(raw) is not str):
             raise ValueError(f"HostPath requires a plain str or PathLike[str], got {raw!r}")
         try:
             raw_str = os.fspath(raw)
         except TypeError as exc:
             raise ValueError(f"HostPath requires a plain str or PathLike[str], got {raw!r}") from exc
-        if type(raw_str) is not str or not raw_str or "\x00" in raw_str or not Path(raw_str).is_absolute():
+        if type(raw_str) is not str or not raw_str or "\x00" in raw_str:
             raise ValueError(f"HostPath requires a non-empty absolute path: {raw!r}")
-        try:
-            raw_str.encode("utf-8", errors="strict")
-        except UnicodeEncodeError as exc:
-            raise ValueError(f"HostPath requires valid UTF-8 path without lone surrogates: {raw!r}") from exc
+        if IS_WINDOWS:
+            if not Path(raw_str).is_absolute():
+                raise ValueError(f"HostPath requires a non-empty absolute path: {raw!r}")
+        elif not raw_str.startswith("/"):
+            raise ValueError(f"HostPath requires a non-empty absolute path: {raw!r}")
+        if not raw_str.isascii():
+            try:
+                raw_str.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(f"HostPath requires valid UTF-8 path without lone surrogates: {raw!r}") from exc
         _validate_host_path_segments(raw_str)
         resolved = _resolve_canonical_host_path(raw_str)
         resolved_str = str(resolved)
-        _validate_host_path_segments(resolved_str)
-        try:
-            resolved_str.encode("utf-8", errors="strict")
-        except UnicodeEncodeError as exc:
-            raise ValueError(f"Resolved HostPath contains non-UTF-8 surrogates: {resolved_str!r}") from exc
-        norm_key = os.path.normcase(resolved_str)
+        if resolved_str != raw_str:
+            _validate_host_path_segments(resolved_str)
+            if not resolved_str.isascii():
+                try:
+                    resolved_str.encode("utf-8", errors="strict")
+                except UnicodeEncodeError as exc:
+                    raise ValueError(f"Resolved HostPath contains non-UTF-8 surrogates: {resolved_str!r}") from exc
+        norm_key = os.path.normcase(resolved_str) if IS_WINDOWS else resolved_str
         object.__setattr__(self, "path", resolved)
         object.__setattr__(self, "comparison_key", norm_key)
 
@@ -321,6 +353,30 @@ class HostPath:
         """輸入前提：`self` 為合法 `HostPath`；`parts` 為零或多個相對路徑字串區段（禁止空字串、絕對路徑、磁碟機錨點、`:`、`..` 或 `.`）。核心轉換／檢查：若 `parts` 為空回傳 `self`；否則逐段以 `require_pure_str` 與 `is_valid_relative_segment` 驗證，保留最末參數尾隨分隔符語意後拼接並建構新 `HostPath`。回傳保證與拋錯條件：任一區段非法或尾隨斜線指向現存檔案時拋出 `ValueError`；成功時回傳新 `HostPath`。"""
         if not parts:
             return self
+        if not IS_WINDOWS:
+            base_str = self.comparison_key
+            if not os.path.islink(base_str):
+                cur_str = base_str
+                fast_ok = True
+                for part in parts:
+                    if (
+                        type(part) is str
+                        and part
+                        and "/" not in part
+                        and "\\" not in part
+                        and ":" not in part
+                        and "\x00" not in part
+                        and is_valid_relative_segment(part)
+                    ):
+                        cur_str = f"/{part}" if cur_str == "/" else f"{cur_str}/{part}"
+                        if os.path.islink(cur_str):
+                            fast_ok = False
+                            break
+                    else:
+                        fast_ok = False
+                        break
+                if fast_ok:
+                    return HostPath(_TrustedCanonicalHostPath(cur_str))
         seps = "/\\" if IS_WINDOWS else "/"
         cleaned: list[str] = []
         for idx, part in enumerate(parts):
@@ -651,16 +707,17 @@ class VersionConstraint:
 def _normalize_semantic_rel_path(raw_rel: str, *, allow_leading_at: bool) -> str:
     """輸入前提：`raw_rel` 為純 `str`，`allow_leading_at` 控制是否允許首段為模組佔位符 `'@'`。核心轉換／檢查：拒絕控制字元，統一反斜線為 `'/'` 並折疊重複斜線，逐段驗證安全相對名稱（阻擋 `.`、`..`、`:` 與保留裝置名）。回傳保證與拋錯條件：回傳正規化 POSIX 相對路徑字串（根路徑為 `''`）；違規時拋出 `ValueError`。"""
     require_pure_str(raw_rel, "SemanticUri.rel_path")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_rel):
+    if _CTRL_CHAR_RE.search(raw_rel) is not None:
         raise ValueError(f"Control characters forbidden in SemanticUri path: {raw_rel!r}")
-    norm_slashes = raw_rel.replace("\\", "/")
+    norm_slashes = raw_rel.replace("\\", "/") if "\\" in raw_rel else raw_rel
     parts = [seg for seg in norm_slashes.split("/") if seg]
     for idx, seg in enumerate(parts):
         if seg == "@":
             if idx == 0 and allow_leading_at:
                 continue
             raise ValueError(f"Module placeholder '@' is only allowed as the first path segment: {raw_rel!r}")
-        validate_relative_segment(seg, label="SemanticUri segment")
+        if not is_valid_relative_segment(seg):
+            raise ValueError(f"Invalid SemanticUri segment: {seg!r}")
     return "/".join(parts)
 
 
@@ -812,13 +869,15 @@ class SpacePath:
         require_pure_str(self.rel_path, "SpacePath.rel_path", non_empty=True)
         if self.rel_path.startswith(("/", "\\")) or self.rel_path.endswith(("/", "\\")):
             raise ValueError(f"SpacePath forbids leading or trailing slashes: {self.rel_path!r}")
-        norm = self.rel_path.replace("\\", "/")
+        norm = self.rel_path.replace("\\", "/") if "\\" in self.rel_path else self.rel_path
         segs = norm.split("/")
         if not segs or any(not s for s in segs):
             raise ValueError(f"SpacePath forbids empty segments: {self.rel_path!r}")
         for seg in segs:
-            validate_relative_segment(seg, label="SpacePath segment")
-        object.__setattr__(self, "rel_path", "/".join(segs))
+            if not is_valid_relative_segment(seg):
+                raise ValueError(f"Invalid SpacePath segment: {seg!r}")
+        if norm != self.rel_path:
+            object.__setattr__(self, "rel_path", norm)
 
     @classmethod
     def parse(cls, raw: str) -> SpacePath:
@@ -932,11 +991,10 @@ def _validate_host_path_segments(path_str: str) -> None:
     if IS_WINDOWS:
         _validate_windows_path_str(path_str)
         return
-    p_obj = Path(path_str)
-    tail = path_str[len(p_obj.anchor) :] if p_obj.anchor else path_str
+    tail = path_str.lstrip("/") if path_str.startswith("/") else path_str
     if ":" in tail:
         raise ValueError(f"Colon / NTFS stream syntax forbidden in HostPath: {path_str!r}")
-    for seg in re.split(r"/+", tail):
+    for seg in tail.split("/"):
         if seg and seg not in (".", "..") and not is_valid_relative_segment(seg):
             raise ValueError(f"Invalid cross-platform path segment {seg!r} in HostPath: {path_str!r}")
 
@@ -961,29 +1019,41 @@ def safe_realpath(raw_path: str) -> str:
 
 def _resolve_canonical_host_path(raw_str: str) -> Path:
     """輸入前提：`raw_str` 為已通過初步區段檢查之絕對路徑純 `str`。核心轉換／檢查：若具尾隨斜線則解析並確認已存在目標必為目錄；若末端位於含 `pyvenv.cfg` 之 `.venv/{bin,Scripts}` 下且為指向實體檔案之符號連結，刻意保留該啟動器連結本身而不穿透至系統 Python，其餘一律完全 `safe_realpath` 解析。回傳保證與拋錯條件：回傳正規化 `Path`；尾隨斜線指向非目錄時拋出 `ValueError`。"""
-    seps = ("/", "\\") if IS_WINDOWS else ("/",)
-    anchor = Path(raw_str).anchor
-    if len(raw_str) > len(anchor) and raw_str.endswith(seps):
-        real_dir = Path(safe_realpath(raw_str))
-        stripped = raw_str.rstrip("/\\" if IS_WINDOWS else "/")
-        if (os.path.lexists(real_dir) or os.path.islink(stripped)) and not real_dir.is_dir():
-            raise ValueError(f"Trailing path separator on non-directory HostPath: {raw_str!r}")
-        return real_dir
+    if IS_WINDOWS:
+        anchor = Path(raw_str).anchor
+        if len(raw_str) > len(anchor) and raw_str.endswith(("/", "\\")):
+            real_dir = Path(safe_realpath(raw_str))
+            stripped = raw_str.rstrip("/\\")
+            if (os.path.lexists(real_dir) or os.path.islink(stripped)) and not real_dir.is_dir():
+                raise ValueError(f"Trailing path separator on non-directory HostPath: {raw_str!r}")
+            return real_dir
+    else:
+        if len(raw_str) > 1 and raw_str.endswith("/"):
+            real_dir = Path(safe_realpath(raw_str))
+            stripped = raw_str.rstrip("/")
+            if (os.path.lexists(real_dir) or os.path.islink(stripped)) and not real_dir.is_dir():
+                raise ValueError(f"Trailing path separator on non-directory HostPath: {raw_str!r}")
+            return real_dir
     parent_str, tail = os.path.split(raw_str)
     if tail in ("", ".", ".."):
         return Path(safe_realpath(raw_str))
-    real_parent = Path(safe_realpath(parent_str))
-    cand = real_parent / tail
+    real_parent_str = safe_realpath(parent_str)
+    cand_str = f"/{tail}" if (not IS_WINDOWS and real_parent_str == "/") else os.path.join(real_parent_str, tail)
+    is_leaf_link = os.path.islink(cand_str)
+    if not is_leaf_link and not IS_WINDOWS:
+        return Path(cand_str)
+    real_parent = Path(real_parent_str)
+    cand = Path(cand_str)
     if (
         # Why: 虛擬環境 bin/python 常為指向系統直譯器之符號連結，必須保留該頂層連結本身否則 Python 將找不到同層級 pyvenv.cfg
-        os.path.islink(cand)
+        is_leaf_link
         and os.path.normcase(real_parent.name) in ("bin", "scripts")
         and (real_parent.parent / "pyvenv.cfg").is_file()
     ):
-        real_target = safe_realpath(str(cand))
+        real_target = safe_realpath(cand_str)
         if os.path.isfile(real_target) and not os.path.isdir(real_target):
             return cand
-    return Path(safe_realpath(str(cand)))
+    return Path(safe_realpath(cand_str))
 
 
 # 純型別執行期收窄守衛與無別名共享之嚴格 int64/UTF-8 JSON 解析與深拷貝原語
@@ -1006,7 +1076,8 @@ def require_pure_str(val: object, label: str = "value", *, non_empty: bool = Fal
     """輸入前提：`val` 為待驗物件，`label` 為欄位標籤，`non_empty` 控制是否要求去空白後非空。核心轉換／檢查：以 `type(val) is str` 拒絕 `str` 子類別與非字串，呼叫 `.encode('utf-8')` 攔截孤立 surrogate，並檢查非空條件。回傳保證與拋錯條件：原樣回傳純 `str`；違規時拋出 `ValueError`。"""
     if type(val) is not str:
         raise ValueError(f"{label} must be an exact str, got {val!r}")
-    val.encode("utf-8")
+    if not val.isascii():
+        val.encode("utf-8")
     if non_empty and not val.strip():
         raise ValueError(f"{label} must be a non-empty plain str.")
     return val
@@ -1059,24 +1130,60 @@ def _validate_typed_elem(item: object, elem_type: type[_T], label: str) -> _T:
     if elem_type in (str, int, float, bool):
         if type(item) is not elem_type:
             raise ValueError(f"{label} elements must be exact {elem_type.__name__}, got {item!r}")
+        if elem_type is str and type(item) is str and not item.isascii():
+            item.encode("utf-8")
     elif not isinstance(item, elem_type):
         raise ValueError(f"{label} elements must be {elem_type.__name__}, got {item!r}")
-    if elem_type is str and type(item) is str:
-        item.encode("utf-8")
     return cast(_T, item)
 
 
 def require_typed_tuple(items: object, elem_type: type[_T], label: str = "items") -> tuple[_T, ...]:
     """輸入前提：`items` 為非字串／位元組之 `Sequence`，`elem_type` 為預期元素型別。核心轉換／檢查：攔截 `str`/`bytes`/`bytearray`/`memoryview` 誤當序列展開，單次迭代驗證每個元素並收斂為 `tuple`。回傳保證與拋錯條件：回傳不可變 `tuple[_T, ...]`；容器或元素違規拋出 `ValueError`。"""
-    if isinstance(items, (str, bytes, bytearray, memoryview)) or not isinstance(items, Sequence):
-        raise ValueError(f"{label} must be a non-string Sequence of {elem_type.__name__}.")
-    return tuple(_validate_typed_elem(item, elem_type, label) for item in items)
+    t = type(items)
+    if t is not tuple and t is not list:
+        if isinstance(items, (str, bytes, bytearray, memoryview)) or not isinstance(items, Sequence):
+            raise ValueError(f"{label} must be a non-string Sequence of {elem_type.__name__}.")
+    if not items:
+        return ()
+    if elem_type is str:
+        for item in items:
+            if type(item) is not str:
+                raise ValueError(f"{label} elements must be exact str, got {item!r}")
+            if not item.isascii():
+                item.encode("utf-8")
+        return cast(tuple[_T, ...], items if t is tuple else tuple(items))
+    if elem_type in (int, float, bool):
+        for item in items:
+            if type(item) is not elem_type:
+                raise ValueError(f"{label} elements must be exact {elem_type.__name__}, got {item!r}")
+        return cast(tuple[_T, ...], items if t is tuple else tuple(items))
+    for item in items:
+        if not isinstance(item, elem_type):
+            raise ValueError(f"{label} elements must be {elem_type.__name__}, got {item!r}")
+    return cast(tuple[_T, ...], items if t is tuple else tuple(items))
 
 
 def require_typed_frozenset(items: object, elem_type: type[_T], label: str = "items") -> frozenset[_T]:
-    """輸入前提：`items` 為非字串／位元組之 `Iterable`，`elem_type` 為預期可雜湊元素型別。核心轉換／檢查：攔截字串與位元組串流，單次迭代以 `_validate_typed_elem` 驗證所有元素後直接收斂為 `frozenset`（零中繼 `tuple` 配置）。回傳保證與拋錯條件：回傳不可變 `frozenset[_T]`；違規時拋出 `ValueError`。"""
-    if isinstance(items, (str, bytes, bytearray, memoryview)) or not isinstance(items, Iterable):
-        raise ValueError(f"{label} must be an Iterable of {elem_type.__name__} (not str/bytes), got {items!r}")
+    """輸入前提：`items` 為非字串／位元組之 `Iterable`，`elem_type` 為預期可雜湊元素型別。核心轉換／檢查：攔截字串與位元組串流，單次迭代驗證所有元素後直接收斂為 `frozenset`。回傳保證與拋錯條件：回傳不可變 `frozenset[_T]`；違規時拋出 `ValueError`。"""
+    t = type(items)
+    if t is not frozenset and t is not set and t is not tuple and t is not list:
+        if isinstance(items, (str, bytes, bytearray, memoryview)) or not isinstance(items, Iterable):
+            raise ValueError(f"{label} must be an Iterable of {elem_type.__name__} (not str/bytes), got {items!r}")
+    if t is frozenset and not items:
+        return cast(frozenset[_T], items)
+    if elem_type is str:
+        if t is frozenset or t is set or t is tuple or t is list:
+            for item in items:
+                if type(item) is not str:
+                    raise ValueError(f"{label} elements must be exact str, got {item!r}")
+                if not item.isascii():
+                    item.encode("utf-8")
+            return cast(frozenset[_T], items if t is frozenset else frozenset(items))
+    if elem_type not in (str, int, float, bool) and (t is frozenset or t is set or t is tuple or t is list):
+        for item in items:
+            if not isinstance(item, elem_type):
+                raise ValueError(f"{label} elements must be {elem_type.__name__}, got {item!r}")
+        return cast(frozenset[_T], items if t is frozenset else frozenset(items))
     return frozenset(_validate_typed_elem(item, elem_type, label) for item in items)
 
 
@@ -1087,25 +1194,26 @@ def is_valid_type_annotation(tp_val: object) -> bool:
 
 def _check_strict_json_scalar(val: object, *, label: str) -> JsonPrimitive:
     """輸入前提：`val` 為待驗純量物件，`label` 為錯誤前綴。核心轉換／檢查：明確拒絕未編碼 `Enum` 與 `int`/`float`/`str` 自訂子類別，驗證 `None`、純 `bool`、int64 純 `int`、有限純 `float` 與合法 UTF-8 純 `str`。回傳保證與拋錯條件：回傳合法 `JsonPrimitive`；子類別或數值越界拋出 `ValueError`，不支援型別拋出 `TypeError`。"""
-    if isinstance(val, Enum):
-        raise ValueError(f"{label} forbids unencoded Enum {type(val).__name__}")
-    if val is None or type(val) is bool:
-        return val
-    if type(val) is int:
-        if not (INT64_MIN <= val <= INT64_MAX):
-            raise ValueError(f"{label} integer out of int64 range: {val!r}")
-        return val
-    if type(val) is float:
-        if not math.isfinite(val):
-            raise ValueError(f"{label} float must be finite: {val!r}")
-        return val
-    if type(val) is str:
+    t = type(val)
+    if t is str:
         if not val.isascii():
             val.encode("utf-8")
         return val
+    if t is int:
+        if val < INT64_MIN or val > INT64_MAX:
+            raise ValueError(f"{label} integer out of int64 range: {val!r}")
+        return val
+    if val is None or t is bool:
+        return val
+    if t is float:
+        if not math.isfinite(val):
+            raise ValueError(f"{label} float must be finite: {val!r}")
+        return val
+    if isinstance(val, Enum):
+        raise ValueError(f"{label} forbids unencoded Enum {t.__name__}")
     if isinstance(val, (int, float, str)):
-        raise ValueError(f"{label} forbids custom scalar subclass {type(val).__name__}")
-    raise TypeError(f"{label} contains unsupported JSON type {type(val).__name__}")
+        raise ValueError(f"{label} forbids custom scalar subclass {t.__name__}")
+    raise TypeError(f"{label} contains unsupported JSON type {t.__name__}")
 
 
 def validate_json_primitive(val: object, label: str = "payload") -> JsonPrimitive:
@@ -1114,6 +1222,56 @@ def validate_json_primitive(val: object, label: str = "payload") -> JsonPrimitiv
         return _check_strict_json_scalar(val, label=label)
     except TypeError as exc:
         raise ValueError(f"{label} contains unsupported JSON type {type(val).__name__}") from exc
+
+
+def _validate_wire_json_node(cur: object, depth: int, max_depth: int, label: str) -> None:
+    """無配置驗證線路 JSON 節點：優先精確內建型別快分派，避開熱路徑 ABC isinstance 與空字典配置。"""
+    if depth > max_depth:
+        raise ValueError(f"{label} exceeded maximum JSON nesting depth ({max_depth}).")
+    t = type(cur)
+    if t is str:
+        if not cur.isascii():
+            cur.encode("utf-8")
+        return
+    if t is int:
+        if cur < INT64_MIN or cur > INT64_MAX:
+            raise ValueError(f"{label} integer out of int64 range: {cur!r}")
+        return
+    if cur is None or t is bool:
+        return
+    if t is float:
+        if not math.isfinite(cur):
+            raise ValueError(f"{label} float must be finite: {cur!r}")
+        return
+    if t is dict:
+        next_d = depth + 1
+        for k, v in cur.items():
+            if type(k) is not str:
+                raise TypeError(f"{label} mapping key must be exact str, got {type(k).__name__}")
+            if not k.isascii():
+                k.encode("utf-8")
+            _validate_wire_json_node(v, next_d, max_depth, label)
+        return
+    if t is list or t is tuple:
+        next_d = depth + 1
+        for item in cur:
+            _validate_wire_json_node(item, next_d, max_depth, label)
+        return
+    if isinstance(cur, Mapping):
+        next_d = depth + 1
+        for k, v in cur.items():
+            if type(k) is not str:
+                raise TypeError(f"{label} mapping key must be exact str, got {type(k).__name__}")
+            if not k.isascii():
+                k.encode("utf-8")
+            _validate_wire_json_node(v, next_d, max_depth, label)
+        return
+    if isinstance(cur, (list, tuple)):
+        next_d = depth + 1
+        for item in cur:
+            _validate_wire_json_node(item, next_d, max_depth, label)
+        return
+    _check_strict_json_scalar(cur, label=label)
 
 
 def _walk_strict_json(
@@ -1125,26 +1283,76 @@ def _walk_strict_json(
     clone: bool,
 ) -> JsonValue:
     """輸入前提：`cur` 為待走訪 JSON 結構，`depth`/`max_depth` 控制巢狀深度，`clone` 指定是否同步建構深拷貝。核心轉換／檢查：遞迴驗證深度上限、`Mapping` 鍵必為合法 UTF-8 純 `str`、序列僅限 `list`/`tuple` 且葉節點符合 `_check_strict_json_scalar`；`clone=True` 時回傳全新 `dict`/`list` 樹。回傳保證與拋錯條件：回傳深拷貝樹或 `None`；超深、非法型別或數值越界拋出 `ValueError` / `TypeError`。"""
+    if not clone:
+        _validate_wire_json_node(cur, depth, max_depth, label)
+        return None
     if depth > max_depth:
         raise ValueError(f"{label} exceeded maximum JSON nesting depth ({max_depth}).")
-    if isinstance(cur, Mapping):
+    t = type(cur)
+    if t is str:
+        if not cur.isascii():
+            cur.encode("utf-8")
+        return cur
+    if t is int:
+        if cur < INT64_MIN or cur > INT64_MAX:
+            raise ValueError(f"{label} integer out of int64 range: {cur!r}")
+        return cur
+    if cur is None or t is bool:
+        return cur
+    if t is float:
+        if not math.isfinite(cur):
+            raise ValueError(f"{label} float must be finite: {cur!r}")
+        return cur
+    if t is dict or isinstance(cur, Mapping):
+        next_d = depth + 1
         out_map: MutableJsonObject = {}
         for k, v in cur.items():
             if type(k) is not str:
                 raise TypeError(f"{label} mapping key must be exact str, got {type(k).__name__}")
             if not k.isascii():
                 k.encode("utf-8")
-            val = _walk_strict_json(v, depth + 1, max_depth, label, clone=clone)
-            if clone:
-                out_map[k] = val
+            out_map[k] = _walk_strict_json(v, next_d, max_depth, label, clone=True)
         return out_map
-    if isinstance(cur, (list, tuple)):
-        if clone:
-            return [_walk_strict_json(item, depth + 1, max_depth, label, clone=True) for item in cur]
-        for item in cur:
-            _walk_strict_json(item, depth + 1, max_depth, label, clone=False)
-        return None
+    if t is list or t is tuple or isinstance(cur, (list, tuple)):
+        next_d = depth + 1
+        return [_walk_strict_json(item, next_d, max_depth, label, clone=True) for item in cur]
     return _check_strict_json_scalar(cur, label=label)
+
+
+def _parse_strict_json_float(token: str) -> float:
+    """json.loads parse_float 回呼：拒絕溢位為非有限值之浮點數。"""
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"Overflowing non-finite JSON float rejected: {token}")
+    return val
+
+
+def _reject_nonfinite_json_constant(token: str) -> None:
+    """json.loads parse_constant 回呼：拒絕 NaN / Infinity / -Infinity。"""
+    raise ValueError(f"Non-finite JSON constant rejected: {token}")
+
+
+def _validate_parsed_json_depth_only(cur: object, depth: int, max_depth: int, label: str) -> None:
+    """僅檢查已由 json.loads 完成純量驗證且無 \\u 轉義之樹巢狀深度。"""
+    if depth > max_depth:
+        raise ValueError(f"{label} exceeded maximum JSON nesting depth ({max_depth}).")
+    t = type(cur)
+    if t is dict:
+        next_d = depth + 1
+        for v in cur.values():
+            vt = type(v)
+            if vt is dict or vt is list:
+                _validate_parsed_json_depth_only(v, next_d, max_depth, label)
+            elif next_d > max_depth:
+                raise ValueError(f"{label} exceeded maximum JSON nesting depth ({max_depth}).")
+    elif t is list:
+        next_d = depth + 1
+        for item in cur:
+            it = type(item)
+            if it is dict or it is list:
+                _validate_parsed_json_depth_only(item, next_d, max_depth, label)
+            elif next_d > max_depth:
+                raise ValueError(f"{label} exceeded maximum JSON nesting depth ({max_depth}).")
 
 
 def validate_wire_json_object(
@@ -1198,32 +1406,28 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, JsonValue]]) -> MutableJs
 
 
 def strict_parse_json_object(raw_text: str) -> MutableJsonObject:
-    """輸入前提：`raw_text` 為原始 JSON 文字純 `str`。核心轉換／檢查：驗證 `raw_text` 為合法 UTF-8 純字串後呼叫 `json.loads`（掛載重複鍵攔截、int64 範圍限制與 `NaN`/`Infinity` 常數拒絕），確認頂層為 `dict` 並透過 `validate_wire_json_object` 攔截超深巢狀與 `\\uD800` 轉義產生之孤立 surrogate。回傳保證與拋錯條件：回傳全新 `MutableJsonObject`；語法、型別、深度或編碼違規一律拋出 `ValueError`。"""
+    """輸入前提：`raw_text` 為原始 JSON 文字純 `str`。核心轉換／檢查：驗證 `raw_text` 為合法 UTF-8 純字串後呼叫 `json.loads`（掛載重複鍵攔截、int64 範圍限制與 `NaN`/`Infinity` 常數拒絕），確認頂層為 `dict` 並攔截超深巢狀與 `\\uD800` 轉義產生之孤立 surrogate。回傳保證與拋錯條件：回傳全新 `MutableJsonObject`；語法、型別、深度或編碼違規一律拋出 `ValueError`。"""
     require_pure_str(raw_text, "raw_text")
-
-    def _parse_float(token: str) -> float:
-        val = float(token)
-        if not math.isfinite(val):
-            raise ValueError(f"Overflowing non-finite JSON float rejected: {token}")
-        return val
-
-    def _reject_const(token: str) -> None:
-        raise ValueError(f"Non-finite JSON constant rejected: {token}")
-
     try:
         decoded = json.loads(
             raw_text,
             object_pairs_hook=_reject_duplicate_json_keys,
-            parse_constant=_reject_const,
-            parse_float=_parse_float,
+            parse_constant=_reject_nonfinite_json_constant,
+            parse_float=_parse_strict_json_float,
             parse_int=_parse_bounded_json_int,
         )
     except RecursionError as exc:
         raise ValueError("JSON nesting depth limit exceeded.") from exc
     if not isinstance(decoded, dict):
         raise ValueError("Expected top-level JSON object.")
-    # Why: json.loads 雖已過濾數值範圍，但合法 ASCII 轉義 \uD800 會解出孤立 surrogate 且需強制限制巢狀深度，故必須二次走訪驗證
-    validate_wire_json_object(decoded, max_depth=MAX_PARSE_JSON_DEPTH, label="JSON")
+    # Why: 無 \u 轉義且原文已驗合法 UTF-8 時，json.loads 絕不會解出孤立 surrogate，僅須驗巢狀深度
+    if "\\u" not in raw_text:
+        try:
+            _validate_parsed_json_depth_only(decoded, 0, MAX_PARSE_JSON_DEPTH, "JSON")
+        except RecursionError as exc:
+            raise ValueError("JSON exceeded maximum JSON recursion depth.") from exc
+    else:
+        validate_wire_json_object(decoded, max_depth=MAX_PARSE_JSON_DEPTH, label="JSON")
     return decoded
 
 

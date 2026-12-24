@@ -31,7 +31,8 @@ from core.surface.sdk.advanced import TaskId
 JsonScalar: TypeAlias = str | int | float | bool | None
 VisibilityFilter: TypeAlias = Literal["public", "non-private", "protected", "internal", "private"]
 BindingFilter: TypeAlias = Literal["static", "non-static"]
-MemberCategoryFilter: TypeAlias = Literal["methods", "fields", "types"]
+MemberCategoryFilter: TypeAlias = Literal["methods", "fields", "properties", "types"]
+_VALID_MEMBER_CATEGORIES: Final[frozenset[str]] = frozenset({"methods", "fields", "properties", "types"})
 
 _KIND_ALIASES: Final[Mapping[str, str]] = {
     "cls": "class",
@@ -631,8 +632,8 @@ class OutlineInput:
         Option(short="b", summary="Filter static vs non-static"),
     ] = None
     kind: Annotated[
-        Optional[MemberCategoryFilter],
-        Option(short="k", summary="Filter category: methods | fields | types"),
+        Optional[str],
+        Option(short="k", summary="Filter category (comma-separated): methods | fields | properties | types"),
     ] = None
     merged: Annotated[
         bool,
@@ -642,6 +643,17 @@ class OutlineInput:
         bool,
         Option(summary="Include 1-line doc_summary (pass --no-doc to omit)"),
     ] = True
+
+    def __post_init__(self) -> None:
+        if self.kind is not None:
+            parts = tuple(p.strip() for p in self.kind.split(",") if p.strip())
+            if not parts:
+                raise ValueError("Invalid kind: expected one or more of [methods | fields | properties | types].")
+            invalid = [p for p in parts if p not in _VALID_MEMBER_CATEGORIES]
+            if invalid:
+                raise ValueError(
+                    f"Invalid kind {invalid[0]!r}: expected one or more of [methods | fields | properties | types]."
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1144,6 +1156,9 @@ AST_STATUS_REF: Final[TaskRef[StatusInput, StatusOutput]] = TaskRef(
 )
 AST_SYNC_REF: Final[TaskRef[SyncInput, SyncOutput]] = TaskRef(
     "ast.sync", SyncInput, SyncOutput
+)
+AST_CATCH_UP_SYNC_REF: Final[TaskRef[SyncInput, SyncOutput]] = TaskRef(
+    "ast.catch_up_sync", SyncInput, SyncOutput
 )
 AST_CLEAN_REF: Final[TaskRef[CleanInput, CleanOutput]] = TaskRef(
     "ast.clean", CleanInput, CleanOutput

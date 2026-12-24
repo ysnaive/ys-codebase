@@ -14,7 +14,10 @@ import sqlite3
 import stat
 import threading
 import time
-from typing import Callable, Final, Iterator, Optional, Sequence, TypeAlias
+from typing import Callable, ClassVar, Final, Iterator, Optional, Sequence, TypeAlias
+
+if os.name == "posix":
+    import fcntl
 
 from core.filesystem.fs import has_symlink_raw_path, is_symlink_or_reparse
 from core.filesystem.vfs import ScopedVfs, VfsCapabilities
@@ -1178,9 +1181,18 @@ def _stg_bootstrap_and_migrate(
     steps: tuple[SchemaMigration, ...],
     uri_text: str,
     auth_gate: _StgWriteAuthGate,
-) -> int:
-    """write_conn,steps,uri_text,auth_gate -> BEGIN IMMEDIATE 建表、user_sql_scope 遷移稽核後 COMMIT -> 回傳 int；失敗回滾拋錯。"""
+) -> tuple[int, bool]:
+    """write_conn,steps,uri_text,auth_gate -> 先快查版本已就緒則免寫鎖，否則 BEGIN IMMEDIATE 建表、遷移稽核後 COMMIT -> 回傳 (ver, did_migrate)；失敗回滾拋錯。"""
     target_ver = len(steps)
+    fast_ver = _stg_read_user_version(write_conn, uri_text)
+    if fast_ver > target_ver:
+        raise YscbError(
+            ErrorCode.SCHEMA_MIGRATION_ERROR,
+            f"Database '{uri_text}' schema version ({fast_ver}) exceeds supported version ({target_ver}).",
+            remediation="Upgrade the module/runtime rather than downgrading a newer local database.",
+        )
+    if fast_ver == target_ver and _stg_has_initialized_system_tables(write_conn, uri_text):
+        return (target_ver, False)
     _stg_exec_sql(write_conn, "/*_yscb_int*/ BEGIN IMMEDIATE", (), uri_text)
     committed = False
     try:
@@ -1192,7 +1204,7 @@ def _stg_bootstrap_and_migrate(
                 remediation="Upgrade the module/runtime rather than downgrading a newer local database.",
             )
         if db_ver == target_ver and _stg_has_initialized_system_tables(write_conn, uri_text):
-            return target_ver
+            return (target_ver, False)
         _stg_exec_sql(write_conn, f"/*_yscb_int*/ {_STG_CREATE_GEN_TABLE_SQL}", (), uri_text)
         _stg_exec_sql(write_conn, f"/*_yscb_int*/ {_STG_CREATE_WATERMARKS_TABLE_SQL}", (), uri_text)
         _stg_exec_sql(write_conn, f"/*_yscb_int*/ {_STG_INIT_GEN_ROW_SQL}", (), uri_text)
@@ -1246,10 +1258,112 @@ def _stg_bootstrap_and_migrate(
             _stg_query_one_sql(write_conn, "/*_yscb_int*/ PRAGMA wal_checkpoint(TRUNCATE)", (), uri_text)
         except YscbError:
             pass
-        return target_ver
+        return (target_ver, True)
     finally:
         if not committed:
             _stg_safe_rollback(write_conn)
+
+
+class _OpenDbPathState:
+    """全進程已開啟之 SQLite 實體路徑參照計數器；避免跨實例誤刪活躍 -shm 檔。"""
+
+    _INSTANCE: ClassVar[Optional[_OpenDbPathState]] = None
+    _INIT_LOCK: ClassVar[threading.Lock] = threading.Lock()
+
+    def __init__(self) -> None:
+        """入self -> 建立互斥鎖與路徑參照計數表 -> 回None。"""
+        self._lock = threading.Lock()
+        self._counts: dict[str, int] = {}
+
+    @classmethod
+    def instance(cls) -> _OpenDbPathState:
+        """入cls -> 雙重檢查鎖取得全進程單例 -> 回_OpenDbPathState。"""
+        if cls._INSTANCE is not None:
+            return cls._INSTANCE
+        with cls._INIT_LOCK:
+            if cls._INSTANCE is None:
+                cls._INSTANCE = cls()
+            return cls._INSTANCE
+
+    def acquire_and_clean(self, path_key: str, physical_path: HostPath) -> None:
+        """入path_key與physical_path -> 若無同進程活躍開啟則清除無主殘留 -shm 並遞增參照計數 -> 回None。"""
+        with self._lock:
+            if self._counts.get(path_key, 0) == 0:
+                _stg_unlink_stale_shm_before_open(physical_path)
+            self._counts[path_key] = self._counts.get(path_key, 0) + 1
+
+    def clean_if_sole_holder(self, path_key: str, physical_path: HostPath) -> None:
+        """入path_key與physical_path -> 僅在同進程唯一持有者時清除剛關閉寫連線之殘留 -shm -> 回None。"""
+        with self._lock:
+            if self._counts.get(path_key, 0) == 1:
+                _stg_unlink_stale_shm_before_open(physical_path)
+
+    def release(self, path_key: str, *, clean_path: Optional[HostPath] = None) -> None:
+        """入path_key與選配clean_path -> 遞減參照計數，歸零時移除項目並選擇性清除無主 -shm -> 回None。"""
+        with self._lock:
+            cur = self._counts.get(path_key, 0)
+            if cur <= 1:
+                self._counts.pop(path_key, None)
+                if clean_path is not None:
+                    _stg_unlink_stale_shm_before_open(clean_path)
+            else:
+                self._counts[path_key] = cur - 1
+
+
+def _stg_unlink_stale_shm_before_open(physical_path: HostPath) -> None:
+    """physical_path -> 若 POSIX 上無同/跨進程持有 WAL-index 鎖則移除殘留 -shm，防 virtiofs ftruncate+mmap SIGBUS -> 回傳 None。"""
+    if os.name != "posix":
+        return
+    shm_str = f"{physical_path}-shm"
+    try:
+        st = os.lstat(shm_str)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return
+    try:
+        fd = os.open(shm_str, os.O_RDWR | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return
+        try:
+            os.unlink(shm_str)
+        except OSError:
+            pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _stg_checkpoint_residual_wal_on_open(
+    write_conn: sqlite3.Connection,
+    physical_path: HostPath,
+    uri_text: str,
+) -> bool:
+    """write_conn,physical_path,uri_text -> 僅偵測非空殘留 -wal 時執行安全 wal_checkpoint(TRUNCATE) 防 virtiofs SIGBUS -> 回傳是否執行 checkpoint。"""
+    base_str = str(physical_path)
+    needs_cp = False
+    try:
+        wal_st = os.stat(f"{base_str}-wal")
+        if wal_st.st_size > 0:
+            needs_cp = True
+    except OSError:
+        pass
+    if not needs_cp:
+        return False
+    # Why: 已遷移之既有 WAL 庫（崩潰復原或外部快照還原）若殘留未刷平之 -wal/-shm，
+    # 在 virtiofs/FUSE 上緊接開啟唯讀連線映射 -shm 會觸發 SIGBUS 秒殺 worker；先以寫連線安全截斷。
+    try:
+        _stg_query_one_sql(write_conn, "/*_yscb_int*/ PRAGMA wal_checkpoint(TRUNCATE)", (), uri_text)
+        return True
+    except YscbError:
+        return False
 
 
 class ModuleDatabase:
@@ -1282,21 +1396,39 @@ class ModuleDatabase:
         active_profiler: Profiler = profiler if profiler is not None else NullProfiler()
         uri_text = str(bound_uri)
         _stg_verify_sqlite_files_safe(phys, uri_text)
+        db_path_key = str(phys)
+        _OpenDbPathState.instance().acquire_and_clean(db_path_key, phys)
         write_auth_gate = _StgWriteAuthGate()
-        with active_profiler.scope_relative("Storage/Open"):
-            write_conn = _stg_open_sqlite_conn(phys, options, uri_text, writable=True)
-            _stg_install_write_authorizer(write_conn, write_auth_gate)
         try:
-            with active_profiler.scope_relative("Storage/Migrate"):
-                final_ver = _stg_bootstrap_and_migrate(write_conn, steps, uri_text, write_auth_gate)
+            with active_profiler.scope_relative("Storage/Open"):
+                write_conn = _stg_open_sqlite_conn(phys, options, uri_text, writable=True)
+                _stg_install_write_authorizer(write_conn, write_auth_gate)
+            try:
+                with active_profiler.scope_relative("Storage/Migrate"):
+                    final_ver, did_migrate = _stg_bootstrap_and_migrate(write_conn, steps, uri_text, write_auth_gate)
+                    did_residual_cp = False
+                    if not did_migrate:
+                        did_residual_cp = _stg_checkpoint_residual_wal_on_open(write_conn, phys, uri_text)
+                if (did_migrate or did_residual_cp) and os.name == "posix":
+                    # Why: virtiofs/FUSE 上新建遷移或截斷殘留 WAL 後若沿用同條連線直接掛唯讀池，首次讀寫會因 -shm 頁快取不同步觸發 SIGBUS；
+                    # 關閉寫連線、清除殘留無主 -shm 後重開已就緒之 WAL 庫即可 100% 根治。
+                    _stg_safe_close_conn(write_conn)
+                    _OpenDbPathState.instance().clean_if_sole_holder(db_path_key, phys)
+                    write_conn = _stg_open_sqlite_conn(phys, options, uri_text, writable=True)
+                    _stg_install_write_authorizer(write_conn, write_auth_gate)
+            except BaseException:
+                _stg_safe_close_conn(write_conn)
+                raise
         except BaseException:
-            _stg_safe_close_conn(write_conn)
+            _OpenDbPathState.instance().release(db_path_key)
             raise
 
         self._write_auth_gate: _StgWriteAuthGate = write_auth_gate
         self._db_uri: SemanticUri = bound_uri
         self._uri_text: str = uri_text
         self._physical_path: HostPath = phys
+        self._open_path_key: str = db_path_key
+        self._open_path_released: bool = False
         self._options: StorageOpenOptions = options
         self._profiler: Profiler = active_profiler
         self._schema_version: int = final_ver
@@ -1600,7 +1732,11 @@ class ModuleDatabase:
             with self._pool_lock:
                 write_conn = self._write_conn
                 self._write_conn = None
+                need_release = not self._open_path_released
+                self._open_path_released = True
             _stg_safe_close_conn(write_conn)
+            if need_release:
+                _OpenDbPathState.instance().release(self._open_path_key, clean_path=self._physical_path)
 
     def __enter__(self) -> ModuleDatabase:
         """ModuleDatabase -> 呼叫 _ensure_open() 驗證未關閉後回傳 self -> 已關閉拋 YscbError(TEARDOWN_ERROR)。"""

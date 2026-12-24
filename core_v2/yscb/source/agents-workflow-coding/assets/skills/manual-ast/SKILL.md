@@ -13,8 +13,8 @@ description: 透過 AST 2.0 零鎖單檔大綱（outline）、結構化部位無
 
 | 探索階段 / 意圖 | 標準動作（單一反射） | 為什麼這樣做 (Why) |
 | :--- | :--- | :--- |
-| **Stage 1：全倉符號定位** | `@{task}("ast.query_nodes") "<query>" [-f <file>] [-s <space>] [-k <kind>] [-v <vis>]` | 確定性鎖定型別與方法所在檔案與行號，免盲掃目錄 |
-| **Stage 1.5：單檔結構大綱（L0 零鎖）** | `@{task}("ast.outline") <files...> [-v non-private] [-k methods\|fields\|types] [-m]` | 秒級取得成員簽名、真實行號與 `[Partial Siblings]` 姊妹檔 |
+| **Stage 1：全倉符號定位** | `@{task}("ast.query_nodes") "<query>" [-f <file>] [-s <space>] [-k <kind[,kind...]>] [-v <vis>]` | 確定性鎖定型別與方法所在檔案與行號，免盲掃目錄（`-k` 支援逗號多值） |
+| **Stage 1.5：單檔結構大綱（L0 零鎖）** | `@{task}("ast.outline") <files...> [-v non-private] [-k methods\|fields\|properties\|types] [-m]` | 秒級取得成員簽名、真實行號與 `[Partial Siblings]` 姊妹檔（`-k` 支援逗號多值） |
 | **Stage 2：無損符號切片（L0 零鎖）** | `@{task}("ast.slice_parts") "<path>::<fqn>" [-p outer\|signature\|doc\|body\|skeleton] [--raw]`；或依大綱 `Lstart-Lend` 用 `@{locale}("agent_tool.file_read_range")`（單次 $\le 160$ 行） | 直接切出目標函式本體或骨架，免重複整檔 `@{locale}("agent_tool.view_file")` 傾倒 |
 | **Stage 3：呼叫者與影響半徑** | `@{task}("ast.callers") "<selector>" [--depth 1] [--include-refs]`／`@{task}("ast.impact") "<selector>" [--depth 3] [--include-refs]` | 修改公開介面或重構前精準盤點跨模組與測試呼叫端 |
 

@@ -333,7 +333,21 @@ def spc_normalize_space_id(raw: SpaceId | str) -> Optional[SpaceId]:
 
 
 def spc_compute_rel_str(target_abs: Path, base_abs: Path) -> Optional[str]:
-    """以 Path.relative_to 算無首尾 '/' 之 POSIX 相對路徑；相等回傳 ''，非子路徑回傳 None。"""
+    """以 POSIX 字串快篩或 Path.relative_to 算無首尾 '/' 之相對路徑；相等回傳 ''，非子路徑回傳 None。"""
+    if os.name != "nt":
+        t_str = str(target_abs)
+        b_str = str(base_abs)
+        if t_str == b_str:
+            return ""
+        if b_str == "/":
+            return t_str[1:].strip("/") if t_str.startswith("/") else None
+        b_len = len(b_str)
+        if len(t_str) > b_len and t_str.startswith(b_str) and t_str[b_len] == "/":
+            rel_s = t_str[b_len + 1 :]
+            if ".." not in rel_s:
+                return rel_s.strip("/")
+        elif t_str.startswith("/") and b_str.startswith("/") and ".." not in t_str and ".." not in b_str:
+            return None
     try:
         rel = target_abs.relative_to(base_abs).as_posix()
     except ValueError:
@@ -692,10 +706,13 @@ class SpcCompiledRuleSet:
         compiled_items: list[_SpcCompiledRule] = []
         fallback_items: list[_SpcCompiledRule] = []
         exact_names: set[str] = set()
+        dir_only_exact_names: set[str] = set()
         ext_suffixes: list[str] = []
         rel_exact: set[str] = set()
+        dir_only_rel_exact: set[str] = set()
         rel_prefixes: list[str] = []
         uri_exact: set[str] = set()
+        dir_only_uri_exact: set[str] = set()
         uri_prefixes: list[str] = []
         has_all = False
 
@@ -709,29 +726,41 @@ class SpcCompiledRuleSet:
             if comp.coordinate == "all" and not comp.dir_only:
                 has_all = True
                 covered = True
-            elif comp.coordinate == "name" and not comp.dir_only:
+            elif comp.coordinate == "name":
+                if not comp.dir_only:
+                    if comp.exact_val is not None:
+                        exact_names.add(comp.exact_val)
+                        covered = True
+                    elif comp.ext_suffix is not None:
+                        ext_suffixes.append(comp.ext_suffix)
+                        covered = True
+                elif comp.exact_val is not None:
+                    dir_only_exact_names.add(comp.exact_val)
+                    covered = True
+            elif comp.coordinate == "rel" and comp.matcher is None:
                 if comp.exact_val is not None:
-                    exact_names.add(comp.exact_val)
+                    if comp.dir_only:
+                        dir_only_rel_exact.add(comp.exact_val)
+                    else:
+                        rel_exact.add(comp.exact_val)
                     covered = True
-                elif comp.ext_suffix is not None:
-                    ext_suffixes.append(comp.ext_suffix)
-                    covered = True
-            elif comp.coordinate == "rel":
-                if comp.exact_val is not None and not comp.dir_only and comp.matcher is None:
-                    rel_exact.add(comp.exact_val)
-                    covered = True
-                if comp.prefix_val is not None and comp.matcher is None:
+                if comp.prefix_val is not None:
                     rel_prefixes.append(comp.prefix_val)
+                    if comp.exact_val is None and not comp.dir_only:
+                        covered = True
+                    elif comp.exact_val is None and comp.dir_only:
+                        covered = True
+            elif comp.coordinate == "uri" and comp.matcher is None:
+                if comp.exact_val is not None:
                     if comp.dir_only:
-                        covered = False
-            elif comp.coordinate == "uri":
-                if comp.exact_val is not None and not comp.dir_only and comp.matcher is None:
-                    uri_exact.add(comp.exact_val)
+                        dir_only_uri_exact.add(comp.exact_val)
+                    else:
+                        uri_exact.add(comp.exact_val)
                     covered = True
-                if comp.prefix_val is not None and comp.matcher is None:
+                if comp.prefix_val is not None:
                     uri_prefixes.append(comp.prefix_val)
-                    if comp.dir_only:
-                        covered = False
+                    if comp.exact_val is None:
+                        covered = True
             if not covered:
                 fallback_items.append(comp)
 
@@ -739,10 +768,13 @@ class SpcCompiledRuleSet:
         self._fallback: tuple[_SpcCompiledRule, ...] = tuple(fallback_items)
         self._has_all = has_all
         self._exact_names: frozenset[str] = frozenset(exact_names)
+        self._dir_only_exact_names: frozenset[str] = frozenset(dir_only_exact_names)
         self._ext_suffixes: tuple[str, ...] = tuple(ext_suffixes)
         self._rel_exact: frozenset[str] = frozenset(rel_exact)
+        self._dir_only_rel_exact: frozenset[str] = frozenset(dir_only_rel_exact)
         self._rel_prefixes: tuple[str, ...] = tuple(rel_prefixes)
         self._uri_exact: frozenset[str] = frozenset(uri_exact)
+        self._dir_only_uri_exact: frozenset[str] = frozenset(dir_only_uri_exact)
         self._uri_prefixes: tuple[str, ...] = tuple(uri_prefixes)
 
     @property
@@ -766,13 +798,31 @@ class SpcCompiledRuleSet:
         """先查 _has_all、frozenset 精確表與前後綴快篩，未中再測 _fallback；回傳 bool。"""
         if self._has_all:
             return True
-        if self._exact_names and any(seg in self._exact_names for seg in coords.parts):
-            return True
-        if self._ext_suffixes and any(seg.endswith(self._ext_suffixes) for seg in coords.parts):
-            return True
+        parts = coords.parts
+        exact_names = self._exact_names
+        if exact_names:
+            for seg in parts:
+                if seg in exact_names:
+                    return True
+        dir_only_names = self._dir_only_exact_names
+        if dir_only_names:
+            dir_segs = parts if coords.is_dir else parts[:-1]
+            for seg in dir_segs:
+                if seg in dir_only_names:
+                    return True
+        ext_sufs = self._ext_suffixes
+        if ext_sufs:
+            for seg in reversed(parts):
+                if seg.endswith(ext_sufs):
+                    return True
         if self._rel_exact:
             if (coords.project_rel and coords.project_rel in self._rel_exact) or (
                 coords.entry_rel and coords.entry_rel in self._rel_exact
+            ):
+                return True
+        if coords.is_dir and self._dir_only_rel_exact:
+            if (coords.project_rel and coords.project_rel in self._dir_only_rel_exact) or (
+                coords.entry_rel and coords.entry_rel in self._dir_only_rel_exact
             ):
                 return True
         if self._rel_prefixes:
@@ -781,6 +831,8 @@ class SpcCompiledRuleSet:
             ):
                 return True
         if self._uri_exact and coords.norm_abs in self._uri_exact:
+            return True
+        if coords.is_dir and self._dir_only_uri_exact and coords.norm_abs in self._dir_only_uri_exact:
             return True
         if self._uri_prefixes and coords.norm_abs.startswith(self._uri_prefixes):
             return True

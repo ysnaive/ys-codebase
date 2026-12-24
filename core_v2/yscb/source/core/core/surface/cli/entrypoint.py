@@ -16,7 +16,7 @@ import signal
 import sys
 import threading
 import time
-from typing import Callable, ClassVar, Final, Mapping, Optional, Protocol, Sequence, TypeVar, overload
+from typing import Callable, ClassVar, Final, Mapping, Optional, Sequence
 import uuid
 
 from core.execution.rpc import read_daemon_endpoint_file
@@ -49,7 +49,6 @@ from core.foundation import (
     ProfilerNodeSnapshot,
     ProfilerSession,
     SignalWakeupGuard,
-    TaskId,
     YscbError,
     guard_standard_streams,
     is_test_sandbox_active,
@@ -70,8 +69,19 @@ from core.surface.cli.caller_mode import (
     CliOutputStream,
     detect_caller_environment,
 )
+from core.surface.cli.fast_session import (
+    CliKernelFactoryFn,
+    CliKernelSession,
+    FastHotCliSession,
+    wrap_fast_hot_cli_factory,
+)
 from core.surface.cli.help_renderer import HelpRenderer
-from core.surface.cli.index import IndexedTaskEntry, ModuleTasksIndex, WorkspaceTasksIndexCache
+from core.surface.cli.index import (
+    IndexedTaskEntry,
+    ModuleTasksIndex,
+    WorkspaceTasksIndexCache,
+    cli_load_index_for_argv,
+)
 from core.surface.cli.parser import (
     CliRouteKind,
     build_cli_command_tree,
@@ -88,109 +98,12 @@ _TRUTHY_ENV_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"}
 _DRIFT_NOTICE_SUPPRESSED_TASKS: Final[frozenset[str]] = frozenset(
     {"core.restore", "core.reload", "core.rollback", "core.status"}
 )
+_UPDATE_CHECK_THROTTLE_SEC: Final[float] = 12 * 3600.0
 _CLI_CANCEL_SIGNALS: Final[tuple[int, ...]] = (
     (int(signal.SIGINT), int(signal.SIGTERM), int(signal.SIGBREAK))
     if IS_WINDOWS
     else (int(signal.SIGINT), int(signal.SIGTERM))
 )
-
-
-_TCliDispOut = TypeVar("_TCliDispOut")
-
-
-class CliDispatcherPort(Protocol):
-    """CLI會話對外暴露之極簡派發Protocol契約；同時相容RuntimeDispatcher與延遲建核代理。"""
-
-    @property
-    def active_turn_count(self) -> int:
-        """入self -> 查詢當前活躍調度輪次數 -> 回int。"""
-        ...
-
-    def drain_teardown_diagnostics(self) -> tuple[ErrorDetail, ...]:
-        """入self -> 排空並回傳關閉期診斷錯誤清單 -> 回tuple[ErrorDetail, ...]。"""
-        ...
-
-    @overload
-    def invoke(
-        self,
-        request: InvokeRequest,
-        *,
-        output_type: type[_TCliDispOut],
-        cancel_token: Optional[CancellationToken] = None,
-        on_progress: Optional[Callable[[JsonObject], None]] = None,
-    ) -> TaskOutcome[_TCliDispOut]: ...
-
-    @overload
-    def invoke(
-        self,
-        request: InvokeRequest,
-        *,
-        output_type: None = None,
-        cancel_token: Optional[CancellationToken] = None,
-        on_progress: Optional[Callable[[JsonObject], None]] = None,
-    ) -> TaskOutcome[JsonValue]: ...
-
-    def invoke(
-        self,
-        request: InvokeRequest,
-        *,
-        output_type: Optional[type[_TCliDispOut]] = None,
-        cancel_token: Optional[CancellationToken] = None,
-        on_progress: Optional[Callable[[JsonObject], None]] = None,
-    ) -> TaskOutcome[_TCliDispOut] | TaskOutcome[JsonValue]:
-        """入InvokeRequest與選配output_type/cancel_token/on_progress -> 執行任務派發 -> 回TaskOutcome。"""
-        ...
-
-
-class CliKernelSession(Protocol):
-    """CLI入口對組裝根內核會話之結構化Protocol契約；隔離cli套件對bootstrap與daemon之直接依賴。"""
-
-    @property
-    def dispatcher(self) -> CliDispatcherPort:
-        """入self -> 取得綁定當前工作區之派發埠實例 -> 回CliDispatcherPort。"""
-        ...
-
-    @property
-    def config_store(self) -> Optional[ConfigStore]:
-        """入self -> 取得會話關聯之ConfigStore（若可用） -> 回ConfigStore或None。"""
-        ...
-
-    def apply_caller_dialect(self, dialect: Optional[str], raw_env_locale: Optional[str] = None) -> None:
-        """入選配dialect與raw_env_locale -> 將偵測所得宿主方言與環境語系同步至內核會話 -> 回None。"""
-        ...
-
-    def resolve_task_output_type(self, task_id: TaskId) -> Optional[object]:
-        """入TaskId -> 查詢目標任務宣告之強型別輸出DTO類別 -> 回型別物件或None。"""
-        ...
-
-    def resolve_task_presentation(
-        self,
-        task_entry: IndexedTaskEntry,
-        raw_value: JsonValue,
-        *,
-        render_human: bool,
-    ) -> tuple[Optional[str], Optional[int]]:
-        """入IndexedTaskEntry、原始JSON結果與render_human -> 解碼任務輸出並計算人類可讀文本與退出碼 -> 回(文本或None, 退出碼或None)。"""
-        ...
-
-    def has_deferred_daemon(self) -> bool:
-        """入self -> 查詢會話是否排定於CLI會話釋放前轉入前景阻塞Daemon模式 -> 回bool。"""
-        ...
-
-    def run_deferred_daemon(self, *, on_ready: Optional[Callable[[], None]] = None) -> tuple[bool, int]:
-        """入選配on_ready回呼 -> 執行排定之前景阻塞Daemon迴圈並回傳執行狀態與退出碼 -> 回(bool, int)。"""
-        ...
-
-    def consume_post_close_exit_code(self) -> Optional[int]:
-        """入self -> 取出並清除會話關閉後需覆寫之最終進程退出碼 -> 回int或None。"""
-        ...
-
-    def close(self) -> None:
-        """入self -> 冪等關閉CLI內核會話並釋放底層連接與資源 -> 回None。"""
-        ...
-
-
-CliKernelFactoryFn = Callable[[HostPath, HostPath, bool], CliKernelSession]
 
 
 class _CliKernelRegistry:
@@ -251,8 +164,14 @@ def _lookup_env_case_insensitive(env_map: Mapping[str, str], key: str) -> str:
 
 
 class _CliSecurityPolicySnapshot:
-    """CLI安全閘門組態快照；封裝擴充Agent環境前綴、非互動審批開關、CI閘控與組態損毀旗標。"""
-    __slots__ = ("agent_env_prefixes", "allow_noninteractive_approve", "ci_approve_gated", "corrupt_security_config")
+    """CLI安全閘門組態快照；封裝擴充Agent環境前綴、非互動審批開關、CI閘控、損毀旗標與已載入core組態字典。"""
+    __slots__ = (
+        "agent_env_prefixes",
+        "allow_noninteractive_approve",
+        "ci_approve_gated",
+        "corrupt_security_config",
+        "core_doc",
+    )
 
     def __init__(
         self,
@@ -260,12 +179,35 @@ class _CliSecurityPolicySnapshot:
         allow_noninteractive_approve: bool = True,
         ci_approve_gated: bool = False,
         corrupt_security_config: bool = False,
+        core_doc: Optional[Mapping[str, JsonValue]] = None,
     ) -> None:
-        """入擴充前綴元組與三項安全布林旗標 -> 保存CLI安全策略欄位供呼叫者偵測與4x3閘門使用 -> 回None。"""
+        """入擴充前綴元組、三項安全布林旗標與預載core組態 -> 保存CLI安全策略欄位供呼叫者偵測、4x3閘門與快路徑複用 -> 回None。"""
         self.agent_env_prefixes = agent_env_prefixes
         self.allow_noninteractive_approve = allow_noninteractive_approve
         self.ci_approve_gated = ci_approve_gated
         self.corrupt_security_config = corrupt_security_config
+        self.core_doc = core_doc
+
+
+def _lookup_dotted_config_key(
+    doc: Mapping[str, JsonValue],
+    dotted_key: str,
+    default: JsonValue = None,
+) -> JsonValue:
+    """入已合併組態字典與點分鍵 -> 依ConfigStore順序先查巢狀路徑再查字面鍵 -> 回JsonValue或預設值。"""
+    parts = dotted_key.split(".")
+    if len(parts) > 1:
+        cur: JsonValue = doc
+        found = True
+        for seg in parts:
+            if isinstance(cur, Mapping) and seg in cur:
+                cur = cur[seg]
+            else:
+                found = False
+                break
+        if found:
+            return cur
+    return doc[dotted_key] if dotted_key in doc else default
 
 
 def _extract_layer_security_prefixes(layer_doc: Optional[Mapping[str, JsonValue]]) -> tuple[bool, Optional[tuple[str, ...]]]:
@@ -334,12 +276,12 @@ def _load_cli_security_policy(
         return _CliSecurityPolicySnapshot(fallback_pfxs, False, False, True)
 
     if "security" in core_doc and not isinstance(core_doc["security"], Mapping):
-        return _CliSecurityPolicySnapshot(fallback_pfxs, False, False, True)
+        return _CliSecurityPolicySnapshot(fallback_pfxs, False, False, True, core_doc)
     sec_map = core_doc["security"] if isinstance(core_doc.get("security"), Mapping) else {}
-    raw_pfxs = store.get_module_value(CORE_MODULE_ID, "security.agent_env_prefixes", None)
-    raw_allow = store.get_module_value(CORE_MODULE_ID, "security.allow_noninteractive_approve", True)
+    raw_pfxs = _lookup_dotted_config_key(core_doc, "security.agent_env_prefixes", None)
+    raw_allow = _lookup_dotted_config_key(core_doc, "security.allow_noninteractive_approve", True)
     has_explicit_ci_cfg = "ci_approve_gated" in sec_map or "security.ci_approve_gated" in core_doc
-    raw_ci = store.get_module_value(CORE_MODULE_ID, "security.ci_approve_gated", None)
+    raw_ci = _lookup_dotted_config_key(core_doc, "security.ci_approve_gated", None)
 
     if isinstance(raw_pfxs, list):
         if any(type(x) is not str for x in raw_pfxs):
@@ -352,13 +294,13 @@ def _load_cli_security_policy(
         pfxs = fallback_pfxs
 
     if any_layer_corrupt:
-        return _CliSecurityPolicySnapshot(pfxs, False, False, True)
+        return _CliSecurityPolicySnapshot(pfxs, False, False, True, core_doc)
     allow_ni = raw_allow if type(raw_allow) is bool else False
     if has_explicit_ci_cfg or raw_ci is not None:
         ci_ok = True if raw_ci is True else False
     else:
         ci_ok = env_ci_approve
-    return _CliSecurityPolicySnapshot(pfxs, allow_ni, ci_ok)
+    return _CliSecurityPolicySnapshot(pfxs, allow_ni, ci_ok, False, core_doc)
 
 
 def _map_error_exit_code(code: ErrorCode) -> int:
@@ -548,13 +490,22 @@ def _is_initialized_workspace(host_dir: HostPath, yscb_root: HostPath) -> bool:
     return os.path.isfile(cfg_path) and not is_symlink_or_reparse(cfg_path)
 
 
-def _load_cli_flight_log_config(host_dir: HostPath, yscb_root: HostPath) -> FlightLogConfig:
-    """入host_dir與yscb_root -> 自ConfigStore讀取core.observability解碼FlightLogConfig，異常回退預設值 -> 回FlightLogConfig。"""
-    try:
-        store = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
-        raw_obs = store.get_module_value(CORE_MODULE_ID, "observability", default=None)
-    except (OSError, ValueError, YscbError):
-        return FlightLogConfig()
+def _load_cli_flight_log_config(
+    host_dir: HostPath,
+    yscb_root: HostPath,
+    *,
+    core_doc: Optional[Mapping[str, JsonValue]] = None,
+) -> FlightLogConfig:
+    """入host_dir、yscb_root與可選預載core_doc -> 讀取core.observability解碼FlightLogConfig，異常回退預設值 -> 回FlightLogConfig。"""
+    raw_obs: JsonValue = None
+    if core_doc is not None:
+        raw_obs = core_doc.get("observability")
+    else:
+        try:
+            store = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
+            raw_obs = store.get_module_value(CORE_MODULE_ID, "observability", default=None)
+        except (OSError, ValueError, YscbError):
+            return FlightLogConfig()
     if isinstance(raw_obs, Mapping):
         try:
             return DataclassCodec.decode(FlightLogConfig, raw_obs)
@@ -769,6 +720,23 @@ def _maybe_emit_update_notice(
         return
     if _lookup_env_case_insensitive(env_map, "YSCB_NO_UPDATE_CHECK").lower() in _TRUTHY_ENV_VALUES:
         return
+    # Why: 12 小時內已檢查且無候選更新或宿主漂移時直接返回，避免每次熱 CLI 尾端載入 packaging.installer。
+    state_hp = try_resolve_contained_subpath(yscb_root, DEFAULT_CACHE_DIRNAME, "core", "update_check.json")
+    if state_hp is not None and not is_symlink_or_reparse(str(state_hp)):
+        cached_upd = read_json_dict(state_hp)
+        if cached_upd is not None:
+            raw_last = cached_upd.get("last_checked_at")
+            raw_drift = cached_upd.get("yscb_host_drift")
+            raw_cands = cached_upd.get("candidates")
+            if (
+                type(raw_last) in (int, float)
+                and float(raw_last) > 0.0
+                and 0.0 <= (time.time() - float(raw_last)) < _UPDATE_CHECK_THROTTLE_SEC
+                and raw_drift is False
+                and isinstance(raw_cands, list)
+                and not raw_cands
+            ):
+                return
     try:
         from core.packaging.installer import ProviderClient, UpdateChecker
 
@@ -821,12 +789,14 @@ def _maybe_emit_module_drift_notice(
     stderr_stream: CliOutputStream,
     *,
     suppress: bool,
+    cfg_store: Optional[ConfigStore] = None,
 ) -> None:
-    """入雙根、stderr流與抑制旗標 -> 純本地唯讀檢查組態與磁碟模組漂移並輸出單行提示 -> 回None。"""
+    """入雙根、stderr流、抑制旗標與可選ConfigStore -> 純本地唯讀檢查組態與磁碟模組漂移並輸出單行提示 -> 回None。"""
     if suppress:
         return
     try:
-        drift = ConfigStore(host_dir=host_dir, yscb_root=yscb_root).detect_installed_module_drift()
+        eff_store = cfg_store if cfg_store is not None else ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
+        drift = eff_store.detect_installed_module_drift()
         if not drift:
             return
         items: list[str] = []
@@ -902,28 +872,46 @@ def main(
     dd_stop = argv_tup.index("--") if "--" in argv_tup else len(argv_tup)
     json_mode_requested = "--json" in argv_tup[:dd_stop]
     try:
-        if builtin_indices is not None:
-            indices = WorkspaceTasksIndexCache(
-                yscb_root,
-                builtin_indices=tuple(builtin_indices),
-                host_dir=host_dir,
-            ).load_all()
-        else:
-            indices = WorkspaceTasksIndexCache(yscb_root, builtin_indices=(), host_dir=host_dir).load_all()
-            if not any(m.module_id == CORE_MODULE_ID for m in indices):
-                fallback_builtins = _CliKernelRegistry.get_builtin_indices()
-                if fallback_builtins:
-                    indices = WorkspaceTasksIndexCache(
-                        yscb_root,
-                        builtin_indices=fallback_builtins,
-                        host_dir=host_dir,
-                    ).load_all()
-        cmd_tree = build_cli_command_tree(indices)
-        flags = extract_contextual_global_flags(argv_tup, indices, prebuilt_root=cmd_tree)
-        rem_dd = flags.remaining_args.index("--") if "--" in flags.remaining_args else len(flags.remaining_args)
-        pre_dd_rem = flags.remaining_args[:rem_dd]
-        json_mode_requested = flags.json_output or (bool(pre_dd_rem) and pre_dd_rem[-1] == "--json")
-        route = resolve_cli_invocation_with_tree(flags, cmd_tree)
+        fast_resolved = False
+        if builtin_indices is None:
+            idx_cache = WorkspaceTasksIndexCache(yscb_root, builtin_indices=(), host_dir=host_dir)
+            fast_indices = cli_load_index_for_argv(idx_cache, argv_tup)
+            if fast_indices is not None:
+                try:
+                    fast_tree = build_cli_command_tree(fast_indices)
+                    fast_flags = extract_contextual_global_flags(argv_tup, fast_indices, prebuilt_root=fast_tree)
+                    fast_route = resolve_cli_invocation_with_tree(fast_flags, fast_tree)
+                    if fast_route.kind == CliRouteKind.TASK and fast_route.task_entry is not None:
+                        indices = fast_indices
+                        cmd_tree = fast_tree
+                        flags = fast_flags
+                        route = fast_route
+                        fast_resolved = True
+                except YscbError:
+                    fast_resolved = False
+        if not fast_resolved:
+            if builtin_indices is not None:
+                indices = WorkspaceTasksIndexCache(
+                    yscb_root,
+                    builtin_indices=tuple(builtin_indices),
+                    host_dir=host_dir,
+                ).load_all()
+            else:
+                indices = WorkspaceTasksIndexCache(yscb_root, builtin_indices=(), host_dir=host_dir).load_all()
+                if not any(m.module_id == CORE_MODULE_ID for m in indices):
+                    fallback_builtins = _CliKernelRegistry.get_builtin_indices()
+                    if fallback_builtins:
+                        indices = WorkspaceTasksIndexCache(
+                            yscb_root,
+                            builtin_indices=fallback_builtins,
+                            host_dir=host_dir,
+                        ).load_all()
+            cmd_tree = build_cli_command_tree(indices)
+            flags = extract_contextual_global_flags(argv_tup, indices, prebuilt_root=cmd_tree)
+            rem_dd = flags.remaining_args.index("--") if "--" in flags.remaining_args else len(flags.remaining_args)
+            pre_dd_rem = flags.remaining_args[:rem_dd]
+            json_mode_requested = flags.json_output or (bool(pre_dd_rem) and pre_dd_rem[-1] == "--json")
+            route = resolve_cli_invocation_with_tree(flags, cmd_tree)
         json_mode_requested = flags.json_output
         if (route.kind == CliRouteKind.HELP or route.task_entry is None) and flags.approve_token is not None:
             raise YscbError(
@@ -992,7 +980,12 @@ def main(
         return 0
 
     task_entry = route.task_entry
-    eff_factory = kernel_factory if kernel_factory is not None else _CliKernelRegistry.get_factory()
+    reg_factory = _CliKernelRegistry.get_factory()
+    eff_factory = (
+        kernel_factory
+        if kernel_factory is not None
+        else (wrap_fast_hot_cli_factory(reg_factory) if reg_factory is not None else None)
+    )
 
     try:
         if task_entry.interactive_tty and (caller_env.mode != CallerMode.HUMAN_TTY or flags.json_output):
@@ -1086,7 +1079,7 @@ def main(
     )
     show_profile_stderr = bool(flags.profile or flags.profile_mem)
     trace_id = uuid.uuid4().hex
-    flight_cfg = _load_cli_flight_log_config(host_dir, yscb_root)
+    flight_cfg = _load_cli_flight_log_config(host_dir, yscb_root, core_doc=sec_policy.core_doc)
     flight_router = _open_cli_flight_router(host_dir, yscb_root, env_map, config=flight_cfg)
     root_profiler = ProfilerSession(root_name=task_entry.task_id.value, track_memory=eff_profile_mem)
     if boot_start_ns is not None:
@@ -1100,9 +1093,10 @@ def main(
             ),
             mount_path="Bootstrap",
         )
-    rss_before = read_process_rss_kb()
-    initial_boot_id = _read_live_daemon_boot_id(yscb_root) if not flags.force_cold else ""
-    if flight_router is not None and flight_router.enabled:
+    flight_enabled = flight_router is not None and flight_router.enabled
+    rss_before = read_process_rss_kb() if flight_enabled else 0
+    initial_boot_id = _read_live_daemon_boot_id(yscb_root) if (flight_enabled and not flags.force_cold) else ""
+    if flight_enabled and flight_router is not None:
         in_ts, in_ms = _now_utc_and_epoch_ms()
         flight_router.record_daily(
             DailyEventRecord(
@@ -1133,6 +1127,8 @@ def main(
         with MemoryTrackingGuard(eff_profile_mem):
             with root_profiler.scope("Bootstrap/OpenSession"):
                 session = eff_factory(host_dir, yscb_root, flags.force_cold)
+                if isinstance(session, FastHotCliSession):
+                    session.bind_resolved_task_entry(task_entry, core_config_doc=sec_policy.core_doc)
             sanitized_env = dict(sanitize_caller_env(env_map))
             raw_user_loc = _lookup_env_case_insensitive(env_map, "YSCB_LOCALE") or sanitized_env.get("YSCB_LOCALE", "")
             try:
@@ -1413,8 +1409,13 @@ def main(
 
         snap = root_profiler.snapshot()
         duration_ms = round(max(0.0, (time.perf_counter_ns() - cli_entry_ns) / 1_000_000.0), 4)
-        rss_after = read_process_rss_kb()
-        eff_boot_id = (_read_live_daemon_boot_id(yscb_root) or initial_boot_id) if outcome.executed_hot else ""
+        rss_after = read_process_rss_kb() if flight_enabled else 0
+        if not outcome.executed_hot or not flight_enabled:
+            eff_boot_id = ""
+        elif initial_boot_id and not task_entry.task_id.value.startswith("core.daemon"):
+            eff_boot_id = initial_boot_id
+        else:
+            eff_boot_id = _read_live_daemon_boot_id(yscb_root) or initial_boot_id
         exec_mode_out = "hot" if outcome.executed_hot else "cold"
         dispatched_tasks = _collect_dispatched_tasks_from_tree(task_entry.task_id.value, snap)
         err_obj = outcome.error if not outcome.ok else None
@@ -1534,6 +1535,7 @@ def main(
                 or emitted_ready
                 or task_entry.task_id.value in _DRIFT_NOTICE_SUPPRESSED_TASKS
             ),
+            cfg_store=shared_cfg_store,
         )
     except (KeyboardInterrupt, BrokenPipeError):
         pass

@@ -520,6 +520,42 @@ def _verify_zero_import_help_and_parser(tmp_root: Path) -> None:
         )
         check(rc_grp == 2 and "strategy" in err_grp.getvalue())
 
+        err_opt_typo = _MockTtyOutput(is_tty=True)
+        rc_opt_typo = cli_main(
+            ["alpha", "deploy", "prod", "--mod", "fast"],
+            host_dir=host_hp,
+            yscb_root=root_hp,
+            env={"YSCB_TEST_SANDBOX": "1"},
+            stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+            stdout_stream=_MockTtyOutput(is_tty=True),
+            stderr_stream=err_opt_typo,
+            install_signal_guard=False,
+        )
+        check(
+            rc_opt_typo == 2
+            and "Unknown option '--mod'" in err_opt_typo.getvalue()
+            and "Did you mean '--mode'?" in err_opt_typo.getvalue(),
+            f"Expected Did you mean '--mode'? for --mod typo, got: {err_opt_typo.getvalue()}",
+        )
+
+        err_opt_far = _MockTtyOutput(is_tty=True)
+        rc_opt_far = cli_main(
+            ["alpha", "deploy", "prod", "--zzzzzz", "fast"],
+            host_dir=host_hp,
+            yscb_root=root_hp,
+            env={"YSCB_TEST_SANDBOX": "1"},
+            stdin_stream=_MockTtyInput(is_tty=True, forbid_read=True),
+            stdout_stream=_MockTtyOutput(is_tty=True),
+            stderr_stream=err_opt_far,
+            install_signal_guard=False,
+        )
+        check(
+            rc_opt_far == 2
+            and "Unknown option '--zzzzzz'" in err_opt_far.getvalue()
+            and "Did you mean" not in err_opt_far.getvalue(),
+            f"Unexpected Did you mean for distant unknown option: {err_opt_far.getvalue()}",
+        )
+
         rc_cold_gate = cli_main(
             ["alpha", "deploy", "prod", "--json"],
             host_dir=host_hp,
@@ -8069,14 +8105,25 @@ def _verify_greenfield_migrate_and_secret_e2e(suite_dir: Path, _unused_prov: Pat
     cp_set_tok = _run_yscb_subproc(gf_ws, ["config", "set", "secmod", "api_token", '"sk-live-999"', "--local", "--json", "--cold"])
     check(cp_set_tok.returncode == 0 and "sk-live-999" not in cp_set_tok.stdout and "[REDACTED]" in cp_set_tok.stdout)
     cp_set_ep = _run_yscb_subproc(gf_ws, ["config", "set", "secmod", "endpoint", '"https://local.override"', "--local", "--json", "--cold"])
-    check(cp_set_ep.returncode == 0 and "local.override" not in cp_set_ep.stdout and "[REDACTED]" in cp_set_ep.stdout)
+    check(
+        cp_set_ep.returncode == 0 and "https://local.override" in cp_set_ep.stdout and "[REDACTED]" not in cp_set_ep.stdout,
+        f"Non-secret config.local override should remain visible on config set: {cp_set_ep.stdout}",
+    )
     if os.name != "nt":
         loc_f = gf_ws / ".yscb" / "config.local" / "secmod" / "config.local.json"
         check(stat.S_IMODE(loc_f.stat().st_mode) == 0o600, f"Expected 0o600 on config.local.json: {oct(loc_f.stat().st_mode)}")
 
+    cp_get_tok = _run_yscb_subproc(gf_ws, ["config", "get", "secmod", "api_token", "--json", "--cold"])
+    check(
+        cp_get_tok.returncode == 0 and "sk-live-999" not in cp_get_tok.stdout and "[REDACTED]" in cp_get_tok.stdout,
+        f"Secret leaked via config get api_token: {cp_get_tok.stdout}",
+    )
+    cp_get_ep = _run_yscb_subproc(gf_ws, ["config", "get", "secmod", "endpoint", "--json", "--cold"])
+    check(
+        cp_get_ep.returncode == 0 and "https://local.override" in cp_get_ep.stdout and "[REDACTED]" not in cp_get_ep.stdout,
+        f"Non-secret config.local override should remain visible via config get endpoint: {cp_get_ep.stdout}",
+    )
     for cfg_cmd in (
-        ["config", "get", "secmod", "api_token", "--json", "--cold"],
-        ["config", "get", "secmod", "endpoint", "--json", "--cold"],
         ["config", "list", "secmod", "--json", "--cold"],
         ["config", "inspect", "secmod", "--json", "--cold"],
     ):
@@ -8084,9 +8131,9 @@ def _verify_greenfield_migrate_and_secret_e2e(suite_dir: Path, _unused_prov: Pat
         check(
             cp_c.returncode == 0
             and "sk-live-999" not in cp_c.stdout
-            and "local.override" not in cp_c.stdout
-            and "[REDACTED]" in cp_c.stdout,
-            f"Secret or config.local leaked via {cfg_cmd}: {cp_c.stdout}",
+            and "[REDACTED]" in cp_c.stdout
+            and "https://local.override" in cp_c.stdout,
+            f"Secret leaked or non-secret config.local missing via {cfg_cmd}: {cp_c.stdout}",
         )
     cp_no_reveal = _run_yscb_subproc(gf_ws, ["config", "get", "secmod", "api_token", "--reveal", "--json", "--cold"])
     check(cp_no_reveal.returncode == 2, f"--reveal must NOT exist on config get: rc={cp_no_reveal.returncode}")

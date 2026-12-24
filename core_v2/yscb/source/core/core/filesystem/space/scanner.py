@@ -21,6 +21,7 @@ from core.filesystem.space.registry import (
     SpcCapturedRegistryView,
     spc_capture_registry_view,
     spc_ensure_space_tables,
+    spc_iter_scan_files,
 )
 from core.filesystem.space.rules import (
     ConsumerCursor,
@@ -109,15 +110,29 @@ def _read_stored_files(reader: SnapshotReader, target_key: str) -> dict[str, _Sp
     )
     out: dict[str, _SpcStoredFile] = {}
     for row in rows:
-        rel_p = _col_str(row, 0)
-        out[rel_p] = _SpcStoredFile(
-            rel_path=rel_p,
-            abs_path=_col_str(row, 1),
-            size_bytes=_col_int(row, 2),
-            mtime_ns=_col_int(row, 3),
-            content_hash=_col_str(row, 4),
-            updated_gen=_col_int(row, 5),
-        )
+        rel_p, abs_p, sz, mt, ch, ugen = row
+        if (
+            type(rel_p) is str
+            and type(abs_p) is str
+            and type(ch) is str
+            and type(sz) is int
+            and type(mt) is int
+            and type(ugen) is int
+            and rel_p.isascii()
+            and abs_p.isascii()
+            and ch.isascii()
+        ):
+            out[rel_p] = _SpcStoredFile(rel_p, abs_p, sz, mt, ch, ugen)
+        else:
+            v_rel = _col_str(row, 0)
+            out[v_rel] = _SpcStoredFile(
+                rel_path=v_rel,
+                abs_path=_col_str(row, 1),
+                size_bytes=_col_int(row, 2),
+                mtime_ns=_col_int(row, 3),
+                content_hash=_col_str(row, 4),
+                updated_gen=_col_int(row, 5),
+            )
     return out
 
 
@@ -230,20 +245,6 @@ def _fold_change_log_ops(
     modified = tuple(SpacePath.parse(k) for k in sorted(k for k, v in states.items() if v == "M"))
     deleted = tuple(SpacePath.parse(k) for k in sorted(k for k, v in states.items() if v == "D"))
     return (added, modified, deleted)
-
-
-# Why: 檔案 mtime_ns 落於掃描起點或上次快照 20ms 內可能同時間戳改寫內容，強制重算雜湊防漏檢
-def _is_racy_clean_candidate(
-    cur_mtime_ns: int,
-    scan_start_ns: int,
-    prev_snap_updated_ns: int,
-) -> bool:
-    """判定 cur_mtime_ns 相對掃描起點或前次快照是否落於 20ms Racy-Clean 視窗；需重算回傳 True。"""
-    if (scan_start_ns - cur_mtime_ns) < _RACY_CLEAN_WINDOW_NS:
-        return True
-    if prev_snap_updated_ns > 0 and cur_mtime_ns >= (prev_snap_updated_ns - _RACY_CLEAN_WINDOW_NS):
-        return True
-    return False
 
 
 
@@ -641,42 +642,49 @@ class SpaceScanner:
             prev_files = _read_stored_files(snap, target_key)
 
         with self._profiler.scope_relative("WalkFiles"):
-            stat_entries = active_view.iter_raw_files(resolved_id, cancel_token=cancel_token)
+            stat_entries = spc_iter_scan_files(active_view, resolved_id, cancel_token=cancel_token)
         next_files: dict[str, _SpcStoredFile] = {}
         stat_refreshed: list[str] = []
         rechecked_racy = False
+        all_reused = True
+        base_can_reuse = (not force) and prev_snap.exists and prev_snap.config_hash == cur_cfg_hash
+        racy_scan_floor_ns = scan_start_ns - _RACY_CLEAN_WINDOW_NS
+        prev_racy_floor_ns = (
+            prev_snap.updated_at_ns - _RACY_CLEAN_WINDOW_NS if prev_snap.updated_at_ns > 0 else 0
+        )
 
         with self._profiler.scope_relative("HashFiles"):
             for st_ent in stat_entries:
                 if cancel_token is not None:
                     cancel_token.raise_if_cancelled()
-                rel_s = str(st_ent.rel_path)
+                rel_s = st_ent.rel_path
                 prev_f = prev_files.get(rel_s)
-                is_racy = _is_racy_clean_candidate(st_ent.mtime_ns, scan_start_ns, prev_snap.updated_at_ns)
-                can_reuse = (
-                    (not force)
-                    and prev_snap.exists
-                    and prev_snap.config_hash == cur_cfg_hash
+                mt_ns = st_ent.mtime_ns
+                is_racy = (mt_ns > racy_scan_floor_ns) or (
+                    prev_racy_floor_ns > 0 and mt_ns >= prev_racy_floor_ns
+                )
+                if (
+                    base_can_reuse
                     and prev_f is not None
                     and prev_f.size_bytes == st_ent.size_bytes
-                    and prev_f.mtime_ns == st_ent.mtime_ns
+                    and prev_f.mtime_ns == mt_ns
                     and not is_racy
-                )
-                if can_reuse and prev_f is not None:
+                ):
                     next_files[rel_s] = prev_f
                     continue
-                if is_racy and prev_f is not None and prev_f.size_bytes == st_ent.size_bytes and prev_f.mtime_ns == st_ent.mtime_ns:
+                all_reused = False
+                if is_racy and prev_f is not None and prev_f.size_bytes == st_ent.size_bytes and prev_f.mtime_ns == mt_ns:
                     rechecked_racy = True
 
                 try:
                     computed_hash = spc_compute_file_hash(
-                        st_ent.abs_path,
+                        HostPath(st_ent.abs_path),
                         size_bytes=st_ent.size_bytes,
-                        mtime_ns=st_ent.mtime_ns,
+                        mtime_ns=mt_ns,
                         policy=eff_policy,
                         trusted_parent_verified=True,
                     )
-                except OSError:
+                except (OSError, ValueError):
                     continue
                 if computed_hash is None:
                     continue
@@ -684,18 +692,28 @@ class SpaceScanner:
                 if (
                     prev_f is not None
                     and prev_f.content_hash == computed_hash
-                    and (prev_f.size_bytes != st_ent.size_bytes or prev_f.mtime_ns != st_ent.mtime_ns)
+                    and (prev_f.size_bytes != st_ent.size_bytes or prev_f.mtime_ns != mt_ns)
                 ):
                     stat_refreshed.append(rel_s)
 
                 next_files[rel_s] = _SpcStoredFile(
                     rel_path=rel_s,
-                    abs_path=str(st_ent.abs_path),
+                    abs_path=st_ent.abs_path,
                     size_bytes=st_ent.size_bytes,
-                    mtime_ns=st_ent.mtime_ns,
+                    mtime_ns=mt_ns,
                     content_hash=computed_hash,
                     updated_gen=prev_f.updated_gen if prev_f is not None else max(1, prev_snap.generation + 1),
                 )
+
+        if all_reused and base_can_reuse and len(next_files) == len(prev_files):
+            cur_gen = SnapshotGen(prev_snap.generation)
+            return SpaceDiffBatch(
+                space_id=resolved_id,
+                from_gen=cur_gen,
+                to_gen=cur_gen,
+                config_hash=cur_cfg_hash,
+                merkle_root=prev_snap.merkle_root,
+            )
 
         return self._commit_snapshot_delta(
             resolved_id=resolved_id,

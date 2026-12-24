@@ -239,7 +239,7 @@ class TestStoreVectorsAndTolerance(WorkspaceTestFixture):
                 # Regression: ast_tracked extracts SpaceIndexStats.space_id (never triggers redundant ast.sync)
                 from core.surface.sdk import SpaceDiffBatch, SpaceId, SpaceSpec, SpaceStatusSnapshot, TaskOutcome
                 from core.surface.sdk.advanced import SnapshotGen
-                from yscb.ast.sdk import AST_QUERY_NODES_REF, AST_STATUS_REF, AST_SYNC_REF, QueryNodesOutput, SpaceIndexStats, StatusOutput
+                from yscb.ast.sdk import AST_CATCH_UP_SYNC_REF, AST_QUERY_NODES_REF, AST_STATUS_REF, AST_SYNC_REF, QueryNodesOutput, SpaceIndexStats, StatusOutput
 
                 sync_calls: list[str] = []
                 query_calls: list[str] = []
@@ -318,8 +318,23 @@ class TestStoreVectorsAndTolerance(WorkspaceTestFixture):
                                     nodes=(),
                                 ),
                             )
-                        if ref.task_id == AST_SYNC_REF.task_id:
-                            sync_calls.append("ast.sync")
+                        if ref.task_id in (AST_SYNC_REF.task_id, AST_CATCH_UP_SYNC_REF.task_id):
+                            sync_calls.append(str(ref.task_id))
+                            from yscb.ast.sdk import SyncOutput
+
+                            return TaskOutcome(
+                                ok=True,
+                                value=SyncOutput(
+                                    ast_generation=6,
+                                    relink_mode="body_only",
+                                    parsed_files=0,
+                                    deleted_files=0,
+                                    rewritten_edge_files=0,
+                                    total_symbols=0,
+                                    total_edges=0,
+                                    elapsed_ms=0.1,
+                                ),
+                            )
                         raise AssertionError(f"Unexpected call: {ref.task_id}")
 
                 repo.clean_all()
@@ -640,8 +655,345 @@ class TestStoreVectorsAndTolerance(WorkspaceTestFixture):
                 wms_after_src = repo.read_watermarks()
                 test_case.assertEqual(wms_after_src.get(schema_mod.WM_LAST_DOCS_CHECK_GEN), "0")
                 test_case.assertEqual(wms_after_src.get(schema_mod.WM_LAST_DOCS_CHECK_SIG), "")
+
+                # 4) Inline upstream sync must call serialized ast.catch_up_sync (never preemptive ast.sync)
+                from yscb.ast.sdk import AST_CATCH_UP_SYNC_REF, AST_SYNC_REF, SyncOutput
+
+                upstream_calls: list[str] = []
+
+                class _UpstreamSyncCtx(_FakeCtx):
+                    def call(self, ref, req_obj, **_kw):
+                        if ref.task_id == AST_STATUS_REF.task_id:
+                            return TaskOutcome(
+                                ok=True,
+                                value=StatusOutput(
+                                    ast_generation=0,
+                                    config_hash="h",
+                                    db_exists=True,
+                                    is_stale=False,
+                                    total_files=0,
+                                    total_symbols=0,
+                                    total_edges=0,
+                                    spaces=(),
+                                    available_grammars=(),
+                                ),
+                            )
+                        if ref.task_id in (AST_SYNC_REF.task_id, AST_CATCH_UP_SYNC_REF.task_id):
+                            upstream_calls.append(str(ref.task_id))
+                            return TaskOutcome(
+                                ok=True,
+                                value=SyncOutput(
+                                    ast_generation=2,
+                                    relink_mode="body_only",
+                                    parsed_files=0,
+                                    deleted_files=0,
+                                    rewritten_edge_files=0,
+                                    total_symbols=0,
+                                    total_edges=0,
+                                    elapsed_ms=0.1,
+                                ),
+                            )
+                        return super().call(ref, req_obj, **_kw)
+
+                sync_mod.sync_workspace(
+                    _UpstreamSyncCtx(),
+                    repo,
+                    cfg,
+                    emb,
+                    raw_space_weights={"project/src": 1.0},
+                    doc_types=("readme",),
+                    run_vectors=False,
+                )
+                test_case.assertEqual(upstream_calls, ["ast.catch_up_sync"])
                 return {"ok": True}
 
         with self.client(_ColdProbeMod()) as cli:
             res = assert_outcome_ok(self, cli.call(TaskRef(TaskId("kdbcoldprobe.run_cold_checks"), Empty, dict), Empty()))
+            self.assertTrue(res["ok"])
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_incremental_term_count_and_vector_cache_patch_parity(self) -> None:
+        schema_mod = _import_kdb("knowledge_db.store.schema")
+        models_mod = _import_kdb("knowledge_db.store.models")
+        repo_mod = _import_kdb("knowledge_db.store.repository")
+        emb_mod = _import_kdb("knowledge_db.embedding.service")
+        ret_mod = _import_kdb("knowledge_db.retrieval.engine")
+        test_case = self
+
+        class _IncProbeMod(Module):
+            id: ClassVar[str] = "kdbincprobe"
+
+            def __init__(self) -> None:
+                self._db = None
+
+            def on_init(self, env: ModuleEnv) -> None:
+                self._db = env.open_database(schema_mod.DB_NAME, migrations=schema_mod.KDB_SCHEMA_MIGRATIONS)
+
+            def on_close(self) -> None:
+                if self._db is not None:
+                    self._db.close()
+
+            @task(name="run_inc_checks", security=SecurityTier.SAFE, dispatch_mode=DispatchMode.COLD_ONLY)
+            def run_inc_checks(self, _req: Empty, ctx: TaskContext) -> dict[str, object]:
+                assert self._db is not None
+                repo = repo_mod.KdbRepository(self._db)
+                model = "m-inc"
+                emb = emb_mod.EmbeddingService(ctx.vfs, model_name=model, custom_embedder=_DeterministicEmbedder())
+
+                def _mk_delta(fp: str, sym_name: str, terms: Sequence[str]) -> object:
+                    sid = f"{fp}::{sym_name}"
+                    th = repo_mod.compute_symbol_text_hash("function", sym_name, f"def {sym_name}()", "")
+                    sym = models_mod.StoredSymbolRow(
+                        symbol_id=sid, file_path=fp, name=sym_name, fqn=sym_name, kind="function",
+                        language="python", start_line=1, end_line=3, signature=f"def {sym_name}()",
+                        members_text="", docstring="", len_name=1, len_sig=2, len_members=0, len_doc=0, text_hash=th,
+                    )
+                    posts = tuple(models_mod.PostingEntry(t, sid, 1, 0, 0, 0) for t in terms)
+                    return models_mod.FileStage1Delta(file_path=fp, spaces=("project/src",), symbols=(sym,), postings=posts)
+
+                def _assert_exact_term_cnt() -> None:
+                    summary = repo.read_summary(model)
+                    with repo.db.read_snapshot() as snap:
+                        live_terms = int((snap.query_one("SELECT COUNT(DISTINCT term) FROM postings") or (0,))[0] or 0)
+                    test_case.assertEqual(summary.total_postings_terms, live_terms)
+
+                def _embed_all_missing() -> None:
+                    missing = repo.list_missing_vector_inputs(model)
+                    if not missing:
+                        return
+                    vecs = emb.embed_texts([f"{m.name} {m.signature}" for m in missing])
+                    rows = [
+                        models_mod.StoredVectorRow(
+                            symbol_id=m.symbol_id, file_path=m.file_path, fqn=m.fqn, name=m.name,
+                            kind=m.kind, text_hash=m.text_hash, model_name=model, dim=dim,
+                            vector_blob=blob,
+                        )
+                        for m, (dim, blob) in zip(missing, vecs)
+                    ]
+                    repo.upsert_vectors_batch(rows, active_model=model, dim=vecs[0][0])
+
+                # 1. Seed 2 files + warm vector cache
+                repo.apply_stage1_delta(
+                    deltas=(_mk_delta("src/a.py", "alpha", ("shared", "alpha_only")), _mk_delta("src/b.py", "beta", ("shared", "beta_only"))),
+                    deleted_files=(),
+                    active_model=model,
+                    watermarks={"acked_ast_gen": "1"},
+                    full_rebuild=True,
+                )
+                _assert_exact_term_cnt()
+                _embed_all_missing()
+
+                eng_inc = ret_mod.HybridRetrievalEngine()
+                c0 = eng_inc._get_or_load_vector_matrix(repo, model)
+                test_case.assertIsNotNone(c0)
+                test_case.assertEqual(len(c0.symbol_ids), 2)
+
+                # 2. Incremental modify src/a.py (replaces alpha_only -> alpha_v2, keeps shared) + embed
+                repo.apply_stage1_delta(
+                    deltas=(_mk_delta("src/a.py", "alpha_v2", ("shared", "alpha_v2", "brand_new")),),
+                    deleted_files=(),
+                    active_model=model,
+                    watermarks={"acked_ast_gen": "2"},
+                    full_rebuild=False,
+                )
+                _assert_exact_term_cnt()
+                _embed_all_missing()
+
+                c_patched = eng_inc._get_or_load_vector_matrix(repo, model)
+                eng_fresh = ret_mod.HybridRetrievalEngine()
+                c_fresh = eng_fresh._get_or_load_vector_matrix(repo, model)
+                test_case.assertIsNotNone(c_patched)
+                test_case.assertIsNotNone(c_fresh)
+                test_case.assertEqual(set(c_patched.symbol_ids), set(c_fresh.symbol_ids))
+                q = emb.embed_query("alpha_v2")
+                r_patched = emb_mod.rank_normalized_matrix(q, c_patched.symbol_ids, c_patched.matrix_f32, top_k=5)
+                r_fresh = emb_mod.rank_normalized_matrix(q, c_fresh.symbol_ids, c_fresh.matrix_f32, top_k=5)
+                test_case.assertEqual([s for s, _ in r_patched], [s for s, _ in r_fresh])
+
+                # 3. Incremental delete src/b.py (drops beta_only, keeps shared)
+                repo.apply_stage1_delta(
+                    deltas=(),
+                    deleted_files=("src/b.py",),
+                    active_model=model,
+                    watermarks={"acked_ast_gen": "3"},
+                    full_rebuild=False,
+                )
+                _assert_exact_term_cnt()
+                c_after_del = eng_inc._get_or_load_vector_matrix(repo, model)
+                test_case.assertIsNotNone(c_after_del)
+                test_case.assertEqual(c_after_del.symbol_ids, ("src/a.py::alpha_v2",))
+                test_case.assertNotIn("src/b.py", c_after_del.file_spaces_map)
+                return {"ok": True}
+
+        with self.client(_IncProbeMod()) as cli:
+            res = assert_outcome_ok(self, cli.call(TaskRef(TaskId("kdbincprobe.run_inc_checks"), Empty, dict), Empty()))
+            self.assertTrue(res["ok"])
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_zero_churn_symbol_posting_and_vector_preservation(self) -> None:
+        schema_mod = _import_kdb("knowledge_db.store.schema")
+        models_mod = _import_kdb("knowledge_db.store.models")
+        repo_mod = _import_kdb("knowledge_db.store.repository")
+        emb_mod = _import_kdb("knowledge_db.embedding.service")
+        ret_mod = _import_kdb("knowledge_db.retrieval.engine")
+        test_case = self
+
+        class _ZeroChurnProbeMod(Module):
+            id: ClassVar[str] = "kdbzerochurn"
+
+            def __init__(self) -> None:
+                self._db = None
+
+            def on_init(self, env: ModuleEnv) -> None:
+                self._db = env.open_database(schema_mod.DB_NAME, migrations=schema_mod.KDB_SCHEMA_MIGRATIONS)
+
+            @task(name="run_checks", security=SecurityTier.SAFE, dispatch_mode=DispatchMode.COLD_ONLY)
+            def run_checks(self, _req: Empty, ctx: TaskContext) -> dict[str, object]:
+                import json
+
+                assert self._db is not None
+                repo = repo_mod.KdbRepository(self._db)
+                emb = emb_mod.EmbeddingService(ctx.vfs, model_name="m-zc", custom_embedder=_DeterministicEmbedder())
+                model = "m-zc"
+
+                def _mk_sym(fp: str, name: str, start: int, end: int, doc: str) -> object:
+                    return models_mod.StoredSymbolRow(
+                        symbol_id=f"{fp}::{name}", file_path=fp, name=name, fqn=name, kind="function",
+                        language="python", start_line=start, end_line=end, signature=f"def {name}():",
+                        members_text="", docstring=doc, len_name=1, len_sig=1, len_members=0, len_doc=1,
+                        text_hash=repo_mod.compute_symbol_text_hash("function", name, f"def {name}():", doc),
+                    )
+
+                def _rowids() -> dict[str, tuple[int, int, int]]:
+                    with repo.db.read_snapshot() as snap:
+                        return {
+                            str(r[0]): (int(r[1]), int(r[2]), int(r[3]))
+                            for r in snap.query_all("SELECT symbol_id, sym_rowid, start_line, end_line FROM symbols")
+                        }
+
+                def _assert_term_parity() -> None:
+                    summary = repo.read_summary(model)
+                    with repo.db.read_snapshot() as snap:
+                        live = int((snap.query_one("SELECT COUNT(DISTINCT term) FROM postings") or (0,))[0] or 0)
+                    test_case.assertEqual(summary.total_postings_terms, live)
+
+                s1 = _mk_sym("src/m.py", "keep_fn", 1, 5, "stable doc")
+                s2 = _mk_sym("src/m.py", "edit_fn", 10, 15, "v1 doc")
+                s3 = _mk_sym("src/m.py", "tail_fn", 20, 25, "tail doc")
+                p1 = (
+                    models_mod.PostingEntry("keep", "src/m.py::keep_fn", 1, 0, 0, 0),
+                    models_mod.PostingEntry("shared", "src/m.py::keep_fn", 0, 0, 0, 1),
+                    models_mod.PostingEntry("edit_v1", "src/m.py::edit_fn", 1, 0, 0, 0),
+                    models_mod.PostingEntry("shared", "src/m.py::edit_fn", 0, 0, 0, 1),
+                    models_mod.PostingEntry("tail", "src/m.py::tail_fn", 1, 0, 0, 0),
+                )
+                repo.apply_stage1_delta(
+                    deltas=(models_mod.FileStage1Delta("src/m.py", ("project/src",), (s1, s2, s3), p1),),
+                    deleted_files=(), active_model=model, watermarks={"acked_ast_gen": "1"}, full_rebuild=True,
+                )
+                vecs = emb.embed_texts(["keep_fn", "edit_fn", "tail_fn"])
+                repo.upsert_vectors_batch(
+                    [
+                        models_mod.StoredVectorRow(s.symbol_id, s.file_path, s.fqn, s.name, s.kind, s.text_hash, model, d, b)
+                        for s, (d, b) in zip((s1, s2, s3), vecs)
+                    ],
+                    active_model=model, dim=vecs[0][0],
+                )
+                # Inject a stale row from an older model_name on the same file to verify cleanup
+                with repo.db.write_transaction() as tx:
+                    tx.execute(
+                        "INSERT INTO symbol_vectors (symbol_id, file_path, fqn, name, kind, text_hash, model_name, dim, vector_blob) "
+                        "VALUES ('src/m.py::stale_old', 'src/m.py', 'stale_old', 'stale_old', 'function', 'h', 'old-model', 4, ?)",
+                        (vecs[0][1],),
+                    )
+                eng = ret_mod.HybridRetrievalEngine()
+                c0 = eng._get_or_load_vector_matrix(repo, model)
+                test_case.assertIsNotNone(c0)
+                before_rids = _rowids()
+
+                # 1. Line-shift-only edit (identical content + postings, shifted start/end lines)
+                s1_shift = _mk_sym("src/m.py", "keep_fn", 3, 7, "stable doc")
+                s2_shift = _mk_sym("src/m.py", "edit_fn", 12, 17, "v1 doc")
+                s3_shift = _mk_sym("src/m.py", "tail_fn", 22, 27, "tail doc")
+                reused, total = repo.apply_stage1_delta(
+                    deltas=(models_mod.FileStage1Delta("src/m.py", ("project/src",), (s1_shift, s2_shift, s3_shift), p1),),
+                    deleted_files=(), active_model=model, watermarks={"acked_ast_gen": "2"}, full_rebuild=False,
+                )
+                test_case.assertEqual((reused, total), (3, 3))
+                after_shift = _rowids()
+                test_case.assertEqual(after_shift["src/m.py::keep_fn"], (before_rids["src/m.py::keep_fn"][0], 3, 7))
+                test_case.assertEqual(after_shift["src/m.py::edit_fn"], (before_rids["src/m.py::edit_fn"][0], 12, 17))
+                test_case.assertEqual(after_shift["src/m.py::tail_fn"], (before_rids["src/m.py::tail_fn"][0], 22, 27))
+                # Stale old-model row must be purged!
+                with repo.db.read_snapshot() as snap:
+                    stale_cnt = int((snap.query_one("SELECT COUNT(*) FROM symbol_vectors WHERE model_name = 'old-model'") or (0,))[0] or 0)
+                test_case.assertEqual(stale_cnt, 0)
+                _assert_term_parity()
+
+                # 2. Pure no-op comment edit (zero vector changes -> empty vector_delta_log entry)
+                reused2, _ = repo.apply_stage1_delta(
+                    deltas=(models_mod.FileStage1Delta("src/m.py", ("project/src",), (s1_shift, s2_shift, s3_shift), p1),),
+                    deleted_files=(), active_model=model, watermarks={"acked_ast_gen": "3"}, full_rebuild=False,
+                )
+                test_case.assertEqual(reused2, 3)
+                log_entries = json.loads(repo.read_watermarks()[schema_mod.WM_VECTOR_DELTA_LOG])
+                test_case.assertEqual(log_entries[-1][1], [])
+                c_noop = eng._get_or_load_vector_matrix(repo, model)
+                test_case.assertIsNotNone(c_noop)
+                test_case.assertEqual(set(c_noop.symbol_ids), {"src/m.py::keep_fn", "src/m.py::edit_fn", "src/m.py::tail_fn"})
+
+                # 3. Partial-file edit: mutate edit_fn in place (same sym_rowid + term-level posting diff)
+                s2_v2 = _mk_sym("src/m.py", "edit_fn", 12, 20, "v2 brand new doc")
+                p2 = (
+                    models_mod.PostingEntry("keep", "src/m.py::keep_fn", 1, 0, 0, 0),
+                    models_mod.PostingEntry("shared", "src/m.py::keep_fn", 0, 0, 0, 1),
+                    models_mod.PostingEntry("edit_v2", "src/m.py::edit_fn", 1, 0, 0, 0),
+                    models_mod.PostingEntry("shared", "src/m.py::edit_fn", 0, 0, 0, 2),
+                    models_mod.PostingEntry("tail", "src/m.py::tail_fn", 1, 0, 0, 0),
+                )
+                reused3, total3 = repo.apply_stage1_delta(
+                    deltas=(models_mod.FileStage1Delta("src/m.py", ("project/src",), (s1_shift, s2_v2, s3_shift), p2),),
+                    deleted_files=(), active_model=model, watermarks={"acked_ast_gen": "4"}, full_rebuild=False,
+                )
+                test_case.assertEqual((reused3, total3), (2, 3))
+                after_partial = _rowids()
+                test_case.assertEqual(after_partial["src/m.py::keep_fn"][0], before_rids["src/m.py::keep_fn"][0])
+                test_case.assertEqual(after_partial["src/m.py::tail_fn"][0], before_rids["src/m.py::tail_fn"][0])
+                test_case.assertEqual(after_partial["src/m.py::edit_fn"], (before_rids["src/m.py::edit_fn"][0], 12, 20))
+                with repo.db.read_snapshot() as snap:
+                    terms = {str(r[0]) for r in snap.query_all("SELECT DISTINCT term FROM postings")}
+                    ed_doc = str((snap.query_one("SELECT docstring FROM symbols WHERE symbol_id = 'src/m.py::edit_fn'") or ("",))[0])
+                    sh_fdoc = int((snap.query_one("SELECT f_doc FROM postings WHERE term = 'shared' AND sym_rowid = ?", (after_partial["src/m.py::edit_fn"][0],)) or (0,))[0])
+                test_case.assertEqual(terms, {"keep", "shared", "edit_v2", "tail"})
+                test_case.assertEqual(ed_doc, "v2 brand new doc")
+                test_case.assertEqual(sh_fdoc, 2)
+                _assert_term_parity()
+                log_entries2 = json.loads(repo.read_watermarks()[schema_mod.WM_VECTOR_DELTA_LOG])
+                test_case.assertEqual(log_entries2[-1][1], ["src/m.py"])
+
+                # 4. Delete tail_fn and add brand_new_fn -> stale symbol purged, new symbol inserted
+                s4 = _mk_sym("src/m.py", "brand_new_fn", 30, 35, "brand new")
+                p3 = (
+                    models_mod.PostingEntry("keep", "src/m.py::keep_fn", 1, 0, 0, 0),
+                    models_mod.PostingEntry("shared", "src/m.py::keep_fn", 0, 0, 0, 1),
+                    models_mod.PostingEntry("edit_v2", "src/m.py::edit_fn", 1, 0, 0, 0),
+                    models_mod.PostingEntry("shared", "src/m.py::edit_fn", 0, 0, 0, 2),
+                    models_mod.PostingEntry("fresh", "src/m.py::brand_new_fn", 1, 0, 0, 0),
+                )
+                reused4, total4 = repo.apply_stage1_delta(
+                    deltas=(models_mod.FileStage1Delta("src/m.py", ("project/src",), (s1_shift, s2_v2, s4), p3),),
+                    deleted_files=(), active_model=model, watermarks={"acked_ast_gen": "5"}, full_rebuild=False,
+                )
+                test_case.assertEqual((reused4, total4), (1, 3))
+                after_del_add = _rowids()
+                test_case.assertNotIn("src/m.py::tail_fn", after_del_add)
+                test_case.assertIn("src/m.py::brand_new_fn", after_del_add)
+                with repo.db.read_snapshot() as snap:
+                    terms2 = {str(r[0]) for r in snap.query_all("SELECT DISTINCT term FROM postings")}
+                test_case.assertEqual(terms2, {"keep", "shared", "edit_v2", "fresh"})
+                _assert_term_parity()
+                return {"ok": True}
+
+        with self.client(_ZeroChurnProbeMod()) as cli:
+            res = assert_outcome_ok(self, cli.call(TaskRef(TaskId("kdbzerochurn.run_checks"), Empty, dict), Empty()))
             self.assertTrue(res["ok"])

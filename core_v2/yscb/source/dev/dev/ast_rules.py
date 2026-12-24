@@ -14,7 +14,7 @@ import re
 import symtable
 import sys
 import tokenize
-from typing import Final, Optional, Sequence
+from typing import Final, Mapping, Optional, Sequence
 import warnings
 
 from .models import CheckFinding
@@ -106,6 +106,8 @@ def check_file_syntax(raw_text: str, rel_posix: str) -> tuple[Optional[ast.Modul
 
 def _check_type_ignore_comments(raw_text: str, findings: list[CheckFinding]) -> None:
     """透過 tokenize 僅掃描註解 token，攔截 # type: ignore 抑制註解。"""
+    if _TYPE_IGNORE_RE.search(raw_text) is None:
+        return
     lines = raw_text.encode("utf-8").splitlines(keepends=True)
     it = iter(lines)
     try:
@@ -133,29 +135,30 @@ def _collect_descendant_free_names(table: symtable.SymbolTable) -> set[str]:
     return names
 
 
-def _collect_comprehension_loads(tree: ast.Module) -> dict[int, set[str]]:
-    out: dict[int, set[str]] = {}
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+def _collect_fn_comprehension_loads(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    loads: set[str] = set()
+    stack: list[ast.AST] = list(fn_node.body)
+    while stack:
+        cur = stack.pop()
+        ctype = type(cur)
+        if ctype in (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda):
             continue
-        loads: set[str] = set()
-        stack: list[ast.AST] = list(node.body)
-        while stack:
-            cur = stack.pop()
-            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-                continue
-            if isinstance(cur, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-                for sub in ast.walk(cur):
-                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
-                        loads.add(sub.id)
-                continue
-            stack.extend(ast.iter_child_nodes(cur))
-        if loads:
-            out.setdefault(node.lineno, set()).update(loads)
-    return out
+        if ctype in (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp):
+            for sub in ast.walk(cur):
+                if type(sub) is ast.Name and type(sub.ctx) is ast.Load:
+                    loads.add(sub.id)
+            continue
+        stack.extend(ast.iter_child_nodes(cur))
+    return loads
 
 
-def _check_symtable(raw_text: str, tree: ast.Module, rel_posix: str, findings: list[CheckFinding]) -> None:
+def _check_symtable(
+    raw_text: str,
+    tree: ast.Module,
+    rel_posix: str,
+    findings: list[CheckFinding],
+    all_nodes: Optional[tuple[ast.AST, ...]] = None,
+) -> None:
     """檢查未定義符號與函式內未使用局部變數（排除 _ 前綴與 comprehension 隱式 .0）。"""
     try:
         with warnings.catch_warnings():
@@ -163,19 +166,39 @@ def _check_symtable(raw_text: str, tree: ast.Module, rel_posix: str, findings: l
             root_table = symtable.symtable(raw_text, rel_posix, "exec")
     except SyntaxError:
         return
-    comp_loads = _collect_comprehension_loads(tree)
+    fn_by_lineno: Optional[dict[int, list[ast.FunctionDef | ast.AsyncFunctionDef]]] = None
+    comp_loads_cache: dict[int, set[str]] = {}
+
+    def _get_comp_loads_for_line(lineno: int) -> set[str]:
+        nonlocal fn_by_lineno
+        cached = comp_loads_cache.get(lineno)
+        if cached is not None:
+            return cached
+        if fn_by_lineno is None:
+            fn_by_lineno = {}
+            nodes_iter = all_nodes if all_nodes is not None else ast.walk(tree)
+            for nd in nodes_iter:
+                if type(nd) in (ast.FunctionDef, ast.AsyncFunctionDef):
+                    fn_by_lineno.setdefault(nd.lineno, []).append(nd)
+        loads: set[str] = set()
+        for fn_nd in fn_by_lineno.get(lineno, ()):
+            loads.update(_collect_fn_comprehension_loads(fn_nd))
+        comp_loads_cache[lineno] = loads
+        return loads
 
     def _walk(table: symtable.SymbolTable, enclosing: set[str]) -> None:
+        syms = table.get_symbols()
         defined = {
             sym.get_name()
-            for sym in table.get_symbols()
+            for sym in syms
             if sym.is_assigned() or sym.is_imported() or sym.is_parameter() or sym.is_namespace()
         }
         visible = enclosing | defined
         child_enc = enclosing if table.get_type() == "class" else visible
         is_fn = table.get_type() == "function"
-        desc_used = (_collect_descendant_free_names(table) | comp_loads.get(table.get_lineno(), set())) if is_fn else set()
-        for sym in table.get_symbols():
+        fn_check_unused = is_fn and table.get_name() not in _COMP_SCOPE_NAMES
+        desc_used: Optional[set[str]] = None
+        for sym in syms:
             name = sym.get_name()
             if sym.is_referenced() and not (
                 sym.is_assigned() or sym.is_imported() or sym.is_parameter() or sym.is_namespace()
@@ -190,23 +213,24 @@ def _check_symtable(raw_text: str, tree: ast.Module, rel_posix: str, findings: l
                         )
                     )
             if (
-                is_fn
-                and table.get_name() not in _COMP_SCOPE_NAMES
+                fn_check_unused
                 and sym.is_local()
                 and sym.is_assigned()
                 and not (sym.is_parameter() or sym.is_imported() or sym.is_namespace() or sym.is_referenced())
                 and not name.startswith("_")
                 and not name.startswith(".")
-                and name not in desc_used
             ):
-                findings.append(
-                    CheckFinding(
-                        rule_id="SYMTABLE_UNUSED_LOCAL",
-                        category="QUALITY",
-                        message=f"Unused local variable '{name}' in '{table.get_name()}'.",
-                        line=table.get_lineno(),
+                if desc_used is None:
+                    desc_used = _collect_descendant_free_names(table) | _get_comp_loads_for_line(table.get_lineno())
+                if name not in desc_used:
+                    findings.append(
+                        CheckFinding(
+                            rule_id="SYMTABLE_UNUSED_LOCAL",
+                            category="QUALITY",
+                            message=f"Unused local variable '{name}' in '{table.get_name()}'.",
+                            line=table.get_lineno(),
+                        )
                     )
-                )
         for child in table.get_children():
             _walk(child, child_enc)
 
@@ -216,10 +240,34 @@ def _check_symtable(raw_text: str, tree: ast.Module, rel_posix: str, findings: l
 def _extract_names_from_type_expr(expr: Optional[ast.AST], used: set[str]) -> None:
     if expr is None:
         return
+    if isinstance(expr, ast.Constant):
+        if isinstance(expr.value, str):
+            val = expr.value
+            if val.isidentifier():
+                used.add(val)
+                return
+            if not val or "\n" in val or "://" in val:
+                return
+            try:
+                parsed = ast.parse(val, mode="eval")
+            except SyntaxError:
+                return
+            for inner in ast.walk(parsed):
+                if isinstance(inner, ast.Name):
+                    used.add(inner.id)
+        return
+    if isinstance(expr, ast.Name):
+        return
     for sub in ast.walk(expr):
         if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            val = sub.value
+            if val.isidentifier():
+                used.add(val)
+                continue
+            if not val or "\n" in val or "://" in val:
+                continue
             try:
-                parsed = ast.parse(sub.value, mode="eval")
+                parsed = ast.parse(val, mode="eval")
             except SyntaxError:
                 continue
             for inner in ast.walk(parsed):
@@ -227,21 +275,15 @@ def _extract_names_from_type_expr(expr: Optional[ast.AST], used: set[str]) -> No
                     used.add(inner.id)
 
 
-def _collect_used_names(tree: ast.Module) -> set[str]:
-    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.AnnAssign):
-            _extract_names_from_type_expr(node.annotation, used)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            _extract_names_from_type_expr(node.returns, used)
-            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
-                _extract_names_from_type_expr(arg.annotation, used)
-            if node.args.vararg is not None:
-                _extract_names_from_type_expr(node.args.vararg.annotation, used)
-            if node.args.kwarg is not None:
-                _extract_names_from_type_expr(node.args.kwarg.annotation, used)
-        elif isinstance(node, ast.Subscript):
-            _extract_names_from_type_expr(node.slice, used)
+def _collect_used_names(
+    tree: ast.Module,
+    all_nodes: Sequence[ast.AST],
+    needed_names: Optional[Mapping[str, int]] = None,
+) -> set[str]:
+    used: set[str] = set()
+    for node in all_nodes:
+        if type(node) is ast.Name and type(node.ctx) is ast.Load:
+            used.add(node.id)
     for stmt in tree.body:
         val_expr: Optional[ast.expr] = None
         if isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in stmt.targets):
@@ -252,10 +294,38 @@ def _collect_used_names(tree: ast.Module) -> set[str]:
             for elt in val_expr.elts:
                 if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                     used.add(elt.value)
+    if needed_names is not None and all(nm in used for nm in needed_names):
+        return used
+    for node in all_nodes:
+        nt = type(node)
+        if nt is ast.AnnAssign:
+            _extract_names_from_type_expr(node.annotation, used)
+        elif nt is ast.FunctionDef or nt is ast.AsyncFunctionDef:
+            _extract_names_from_type_expr(node.returns, used)
+            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                if arg.annotation is not None:
+                    _extract_names_from_type_expr(arg.annotation, used)
+            if node.args.vararg is not None and node.args.vararg.annotation is not None:
+                _extract_names_from_type_expr(node.args.vararg.annotation, used)
+            if node.args.kwarg is not None and node.args.kwarg.annotation is not None:
+                _extract_names_from_type_expr(node.args.kwarg.annotation, used)
+        elif nt is ast.Subscript:
+            sl = node.slice
+            st = type(sl)
+            if st is ast.Constant:
+                if type(sl.value) is str:
+                    _extract_names_from_type_expr(sl, used)
+            elif st in (ast.Tuple, ast.Subscript, ast.BinOp, ast.List):
+                _extract_names_from_type_expr(sl, used)
     return used
 
 
-def _check_top_imports_and_defs(tree: ast.Module, rel_posix: str, findings: list[CheckFinding]) -> None:
+def _check_top_imports_and_defs(
+    tree: ast.Module,
+    all_nodes: Sequence[ast.AST],
+    rel_posix: str,
+    findings: list[CheckFinding],
+) -> None:
     """檢查重複或未使用之頂層匯入、同作用域重複函式定義與可變預設參數。"""
     seen_bound: dict[str, int] = {}
     seen_unaliased_imports: dict[str, set[str]] = {}
@@ -298,8 +368,8 @@ def _check_top_imports_and_defs(tree: ast.Module, rel_posix: str, findings: list
                 else:
                     seen_bound[nm] = stmt.lineno
 
-    if not rel_posix.endswith("__init__.py"):
-        used = _collect_used_names(tree)
+    if not rel_posix.endswith("__init__.py") and seen_bound:
+        used = _collect_used_names(tree, all_nodes, needed_names=seen_bound)
         for nm, lineno in seen_bound.items():
             if nm not in used:
                 findings.append(
@@ -311,7 +381,7 @@ def _check_top_imports_and_defs(tree: ast.Module, rel_posix: str, findings: list
                     )
                 )
 
-    for scope in ast.walk(tree):
+    for scope in all_nodes:
         if isinstance(scope, (ast.Module, ast.ClassDef)):
             seen_fns: set[str] = set()
             for ch in scope.body:
@@ -571,12 +641,200 @@ def _is_host_path_cwd_receiver(expr: ast.AST, pathlib_aliases: set[str], host_pa
     return isinstance(expr, ast.Call) and _is_host_path_cls_expr(expr.func, pathlib_aliases, host_path_cls_aliases)
 
 
+_AUDIT_NODE_TYPES: Final[frozenset[type[ast.AST]]] = frozenset(
+    {
+        ast.Import,
+        ast.ImportFrom,
+        ast.Name,
+        ast.Assert,
+        ast.Attribute,
+        ast.Call,
+        ast.Assign,
+        ast.AugAssign,
+        ast.Delete,
+        ast.ExceptHandler,
+        ast.Global,
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+    }
+)
+
+
+_HAS_TYPE_PARAMS: Final[bool] = sys.version_info >= (3, 12)
+_COLLECTED_NODE_TYPES: Final[frozenset[type[ast.AST]]] = _AUDIT_NODE_TYPES | frozenset(
+    {ast.Module, ast.ClassDef, ast.AnnAssign, ast.Subscript}
+)
+_LEAF_AST_TYPES: Final[frozenset[type[ast.AST]]] = frozenset(
+    {ast.Name, ast.Constant, ast.Import, ast.ImportFrom, ast.Pass, ast.Break, ast.Continue, ast.Global, ast.Nonlocal}
+)
+
+
+def _push_arguments_children(args: ast.arguments, stack: list[ast.AST]) -> None:
+    for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+        if arg.annotation is not None:
+            stack.append(arg.annotation)
+    if args.vararg is not None and args.vararg.annotation is not None:
+        stack.append(args.vararg.annotation)
+    if args.kwarg is not None and args.kwarg.annotation is not None:
+        stack.append(args.kwarg.annotation)
+    stack.extend(args.defaults)
+    for kd in args.kw_defaults:
+        if kd is not None:
+            stack.append(kd)
+
+
+def _collect_audit_nodes_fast(tree: ast.Module) -> list[ast.AST]:
+    """Iterative direct-attribute AST traversal collecting all audit-relevant nodes without iter_fields/getattr."""
+    out: list[ast.AST] = []
+    stack: list[ast.AST] = [tree]
+    collected_types = _COLLECTED_NODE_TYPES
+    leaf_types = _LEAF_AST_TYPES
+    while stack:
+        node = stack.pop()
+        nt = type(node)
+        if nt in collected_types:
+            out.append(node)
+        if nt in leaf_types:
+            continue
+        if nt is ast.Attribute:
+            stack.append(node.value)
+        elif nt is ast.Call:
+            stack.append(node.func)
+            stack.extend(node.args)
+            for kw in node.keywords:
+                stack.append(kw.value)
+        elif nt is ast.Subscript:
+            stack.append(node.value)
+            stack.append(node.slice)
+        elif nt is ast.Tuple or nt is ast.List or nt is ast.Set:
+            stack.extend(node.elts)
+        elif nt is ast.BinOp:
+            stack.append(node.left)
+            stack.append(node.right)
+        elif nt is ast.Compare:
+            stack.append(node.left)
+            stack.extend(node.comparators)
+        elif nt is ast.Assign:
+            stack.extend(node.targets)
+            stack.append(node.value)
+        elif nt is ast.Expr or nt is ast.Starred or nt is ast.Await or nt is ast.YieldFrom:
+            stack.append(node.value)
+        elif nt is ast.Return or nt is ast.Yield:
+            if node.value is not None:
+                stack.append(node.value)
+        elif nt is ast.UnaryOp:
+            stack.append(node.operand)
+        elif nt is ast.BoolOp or nt is ast.JoinedStr:
+            stack.extend(node.values)
+        elif nt is ast.FormattedValue:
+            stack.append(node.value)
+            if node.format_spec is not None:
+                stack.append(node.format_spec)
+        elif nt is ast.If or nt is ast.While:
+            stack.append(node.test)
+            stack.extend(node.body)
+            stack.extend(node.orelse)
+        elif nt is ast.IfExp:
+            stack.append(node.test)
+            stack.append(node.body)
+            stack.append(node.orelse)
+        elif nt is ast.Dict:
+            for k in node.keys:
+                if k is not None:
+                    stack.append(k)
+            stack.extend(node.values)
+        elif nt is ast.AnnAssign:
+            stack.append(node.target)
+            stack.append(node.annotation)
+            if node.value is not None:
+                stack.append(node.value)
+        elif nt is ast.AugAssign or nt is ast.NamedExpr:
+            stack.append(node.target)
+            stack.append(node.value)
+        elif nt is ast.FunctionDef or nt is ast.AsyncFunctionDef:
+            stack.extend(node.decorator_list)
+            _push_arguments_children(node.args, stack)
+            if node.returns is not None:
+                stack.append(node.returns)
+            stack.extend(node.body)
+            if _HAS_TYPE_PARAMS and node.type_params:
+                stack.extend(node.type_params)
+        elif nt is ast.For or nt is ast.AsyncFor:
+            stack.append(node.target)
+            stack.append(node.iter)
+            stack.extend(node.body)
+            stack.extend(node.orelse)
+        elif nt is ast.With or nt is ast.AsyncWith:
+            for item in node.items:
+                stack.append(item.context_expr)
+                if item.optional_vars is not None:
+                    stack.append(item.optional_vars)
+            stack.extend(node.body)
+        elif nt is ast.Try:
+            stack.extend(node.body)
+            stack.extend(node.handlers)
+            stack.extend(node.orelse)
+            stack.extend(node.finalbody)
+        elif nt is ast.ExceptHandler:
+            if node.type is not None:
+                stack.append(node.type)
+            stack.extend(node.body)
+        elif nt is ast.ClassDef:
+            stack.extend(node.decorator_list)
+            stack.extend(node.bases)
+            for kw in node.keywords:
+                stack.append(kw.value)
+            stack.extend(node.body)
+            if _HAS_TYPE_PARAMS and node.type_params:
+                stack.extend(node.type_params)
+        elif nt is ast.Module:
+            stack.extend(node.body)
+        elif nt is ast.ListComp or nt is ast.SetComp or nt is ast.GeneratorExp:
+            stack.append(node.elt)
+            for g in node.generators:
+                stack.append(g.target)
+                stack.append(g.iter)
+                stack.extend(g.ifs)
+        elif nt is ast.DictComp:
+            stack.append(node.key)
+            stack.append(node.value)
+            for g in node.generators:
+                stack.append(g.target)
+                stack.append(g.iter)
+                stack.extend(g.ifs)
+        elif nt is ast.Slice:
+            if node.lower is not None:
+                stack.append(node.lower)
+            if node.upper is not None:
+                stack.append(node.upper)
+            if node.step is not None:
+                stack.append(node.step)
+        elif nt is ast.Lambda:
+            _push_arguments_children(node.args, stack)
+            stack.append(node.body)
+        elif nt is ast.Raise:
+            if node.exc is not None:
+                stack.append(node.exc)
+            if node.cause is not None:
+                stack.append(node.cause)
+        elif nt is ast.Assert:
+            stack.append(node.test)
+            if node.msg is not None:
+                stack.append(node.msg)
+        elif nt is ast.Delete:
+            stack.extend(node.targets)
+        else:
+            stack.extend(ast.iter_child_nodes(node))
+    return out
+
+
 def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext) -> list[CheckFinding]:
     """針對單一業務 Python 檔執行 B/C/D 類完整靜態規則檢查，回傳原始違規清單。"""
     findings: list[CheckFinding] = []
     _check_type_ignore_comments(raw_text, findings)
-    _check_symtable(raw_text, tree, ctx.rel_posix, findings)
-    _check_top_imports_and_defs(tree, ctx.rel_posix, findings)
+    all_nodes = _collect_audit_nodes_fast(tree)
+    _check_symtable(raw_text, tree, ctx.rel_posix, findings, all_nodes=all_nodes)
+    _check_top_imports_and_defs(tree, all_nodes, ctx.rel_posix, findings)
 
     os_aliases: set[str] = {"os"}
     os_path_aliases: set[str] = {"posixpath", "ntpath"}
@@ -594,8 +852,13 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
     functools_aliases: set[str] = {"functools"}
     is_sdk = _is_sdk_file(ctx.rel_posix)
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
+    audited_nodes: list[ast.AST] = []
+    for node in all_nodes:
+        ntype = type(node)
+        if ntype not in _AUDIT_NODE_TYPES:
+            continue
+        audited_nodes.append(node)
+        if ntype is ast.Import:
             for al in node.names:
                 bound = al.asname or al.name.split(".", 1)[0]
                 if al.name == "os":
@@ -625,7 +888,7 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
                     io_aliases.add(bound)
                 elif al.name == "functools":
                     functools_aliases.add(bound)
-        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+        elif ntype is ast.ImportFrom and node.level == 0:
             if node.module == "sys":
                 for al in node.names:
                     if al.name == "path":
@@ -643,8 +906,14 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
                     elif al.name == "*":
                         host_path_cls_aliases.update(_FORBIDDEN_HOST_PATH_CLASSES)
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
+    builtins_or_io_aliases = builtins_aliases | io_aliases
+    for node in audited_nodes:
+        ntype = type(node)
+        if ntype is ast.Name:
+            if node.id == "Any":
+                findings.append(CheckFinding("FORBIDDEN_ANY", "QUALITY", "Type erasure 'Any' is forbidden.", node.lineno))
+            continue
+        if ntype is ast.Import:
             for al in node.names:
                 if is_sdk:
                     _check_sdk_import_purity(al.name, (), node.lineno, ctx, findings)
@@ -724,11 +993,9 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
                         findings.append(CheckFinding("FORBIDDEN_DAEMON_KILLER", "ISOLATION", "Importing 'builtins.input' is forbidden in daemon-safe modules.", node.lineno))
                     elif node.module == "builtins" and nm in _FORBIDDEN_DYNAMIC_CALLS:
                         findings.append(CheckFinding("FORBIDDEN_DYNAMIC_REFLECTION", "QUALITY", f"Importing dynamic builtin '{nm}' is forbidden.", node.lineno))
-        elif isinstance(node, ast.Name) and node.id == "Any":
-            findings.append(CheckFinding("FORBIDDEN_ANY", "QUALITY", "Type erasure 'Any' is forbidden.", node.lineno))
-        elif isinstance(node, ast.Assert):
+        elif ntype is ast.Assert:
             findings.append(CheckFinding("FORBIDDEN_ASSERT", "QUALITY", "Bare 'assert' is stripped under -O; raise YscbError or ValueError.", node.lineno))
-        elif isinstance(node, ast.Attribute):
+        elif ntype is ast.Attribute:
             if node.attr == "Any":
                 findings.append(CheckFinding("FORBIDDEN_ANY", "QUALITY", "Type erasure '.Any' is forbidden.", node.lineno))
             elif node.attr in _FORBIDDEN_DYNAMIC_ATTRS:
@@ -761,7 +1028,7 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
                     findings.append(CheckFinding("FORBIDDEN_UNMANAGED_THREAD", "ISOLATION", "Direct 'concurrent.futures' access is forbidden in business modules.", node.lineno))
                 elif owner in functools_aliases and node.attr in _FORBIDDEN_CACHE_NAMES:
                     findings.append(CheckFinding("FORBIDDEN_PROCESS_CACHE", "QUALITY", f"Process-global 'functools.{node.attr}' is forbidden.", node.lineno))
-                elif owner in (builtins_aliases | io_aliases) and node.attr == "open":
+                elif owner in builtins_or_io_aliases and node.attr == "open":
                     findings.append(CheckFinding("FORBIDDEN_RAW_OPEN", "ISOLATION", f"Direct '{owner}.open' is forbidden; use ctx.vfs.", node.lineno))
                 elif owner in builtins_aliases and node.attr == "print":
                     findings.append(CheckFinding("FORBIDDEN_PRINT", "QUALITY", "Direct 'builtins.print' is forbidden; use ctx.logger or render_text().", node.lineno))
@@ -838,8 +1105,15 @@ def audit_test_base_classes(tree: ast.Module) -> list[CheckFinding]:
     unittest_aliases: set[str] = set()
     unittest_case_aliases: set[str] = set()
     testcase_aliases: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
+    class_nodes: list[ast.ClassDef] = []
+    stmt_stack: list[ast.AST] = list(tree.body)
+    while stmt_stack:
+        node = stmt_stack.pop()
+        ntype = type(node)
+        if ntype is ast.ClassDef:
+            class_nodes.append(node)
+            stmt_stack.extend(node.body)
+        elif ntype is ast.Import:
             for al in node.names:
                 if al.name == "unittest":
                     unittest_aliases.add(al.asname or "unittest")
@@ -848,24 +1122,43 @@ def audit_test_base_classes(tree: ast.Module) -> list[CheckFinding]:
                         unittest_case_aliases.add(al.asname)
                     else:
                         unittest_aliases.add("unittest")
-        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+        elif ntype is ast.ImportFrom and node.level == 0:
             if node.module in {"unittest", "unittest.case"}:
                 for al in node.names:
                     if al.name == "TestCase":
                         testcase_aliases.add(al.asname or "TestCase")
                     elif node.module == "unittest" and al.name == "case":
                         unittest_case_aliases.add(al.asname or "case")
+        elif ntype in (ast.FunctionDef, ast.AsyncFunctionDef, ast.With, ast.AsyncWith, ast.ExceptHandler):
+            stmt_stack.extend(node.body)
+        elif ntype in (ast.If, ast.For, ast.AsyncFor, ast.While):
+            stmt_stack.extend(node.body)
+            stmt_stack.extend(node.orelse)
+        elif ntype is ast.Try:
+            stmt_stack.extend(node.body)
+            stmt_stack.extend(node.handlers)
+            stmt_stack.extend(node.orelse)
+            stmt_stack.extend(node.finalbody)
+        elif ntype is ast.Match:
+            for case in node.cases:
+                stmt_stack.extend(case.body)
+        elif ntype is ast.TryStar:
+            stmt_stack.extend(node.body)
+            stmt_stack.extend(node.handlers)
+            stmt_stack.extend(node.orelse)
+            stmt_stack.extend(node.finalbody)
 
+    if not (unittest_aliases or unittest_case_aliases or testcase_aliases) or not class_nodes:
+        return []
+    combined_unit_aliases = unittest_aliases | unittest_case_aliases
     findings: list[CheckFinding] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.ClassDef):
-            continue
+    for node in class_nodes:
         for base in node.bases:
             is_direct_unittest = False
             if isinstance(base, ast.Name) and base.id in testcase_aliases:
                 is_direct_unittest = True
             elif isinstance(base, ast.Attribute) and base.attr == "TestCase":
-                if isinstance(base.value, ast.Name) and base.value.id in (unittest_aliases | unittest_case_aliases):
+                if isinstance(base.value, ast.Name) and base.value.id in combined_unit_aliases:
                     is_direct_unittest = True
                 elif (
                     isinstance(base.value, ast.Attribute)

@@ -134,27 +134,27 @@ def _split_csv_terms(raw: Optional[str]) -> tuple[str, ...]:
     return tuple(out)
 
 
-def _extract_contributed_weights(ctx: TaskContext) -> dict[str, float]:
-    agg = ctx.load_contributes()
-    if not agg.has_point("space_weights"):
+def _extract_contributed_weights(ctx: TaskContext, agg: Optional[object] = None) -> dict[str, float]:
+    view = agg if agg is not None else ctx.load_contributes()
+    if not view.has_point("space_weights"):
         return {}
-    raw = agg.decode_point("space_weights", dict[str, float])
+    raw = view.decode_point("space_weights", dict[str, float])
     return {k: float(v) for k, v in raw.items() if isinstance(k, str)}
 
 
-def _extract_contributed_doc_types(ctx: TaskContext) -> tuple[str, ...]:
-    agg = ctx.load_contributes()
-    if not agg.has_point("doc_types"):
+def _extract_contributed_doc_types(ctx: TaskContext, agg: Optional[object] = None) -> tuple[str, ...]:
+    view = agg if agg is not None else ctx.load_contributes()
+    if not view.has_point("doc_types"):
         return ("readme", "topic", "design_notes", "changelog", "overview")
-    raw = agg.decode_point("doc_types", tuple[str, ...])
+    raw = view.decode_point("doc_types", tuple[str, ...])
     return tuple(x.strip() for x in raw if x.strip())
 
 
-def _extract_contributed_lexicon(ctx: TaskContext) -> dict[str, LexiconContribSpec]:
-    agg = ctx.load_contributes()
-    if not agg.has_point("lexicon"):
+def _extract_contributed_lexicon(ctx: TaskContext, agg: Optional[object] = None) -> dict[str, LexiconContribSpec]:
+    view = agg if agg is not None else ctx.load_contributes()
+    if not view.has_point("lexicon"):
         return {}
-    return dict(agg.decode_point("lexicon", dict[str, LexiconContribSpec]))
+    return dict(view.decode_point("lexicon", dict[str, LexiconContribSpec]))
 
 
 class KnowledgeDbModule(Module):
@@ -185,6 +185,13 @@ class KnowledgeDbModule(Module):
         self._db = env.open_database(DB_NAME, migrations=KDB_SCHEMA_MIGRATIONS)
         self._repo = KdbRepository(self._db)
 
+    def on_close(self) -> None:
+        """Release cached ModuleDatabase handle cleanly on teardown."""
+        if self._db is not None:
+            self._db.close()
+            self._db = None
+            self._repo = None
+
     def _require_repo(self) -> KdbRepository:
         if self._repo is None:
             raise YscbError(ErrorCode.INTERNAL_ERROR, "KnowledgeDbModule database not initialized.")
@@ -198,8 +205,8 @@ class KnowledgeDbModule(Module):
             self._emb_cache[key] = svc
         return svc
 
-    def _load_merged_lexicon(self, ctx: TaskContext) -> LexiconIndex:
-        contributed = _extract_contributed_lexicon(ctx)
+    def _load_merged_lexicon(self, ctx: TaskContext, agg: Optional[object] = None) -> LexiconIndex:
+        contributed = _extract_contributed_lexicon(ctx, agg)
         contrib_sig = tuple(
             (k, spec.definition, spec.synonyms, spec.aliases, spec.related)
             for k, spec in sorted(contributed.items())
@@ -231,9 +238,10 @@ class KnowledgeDbModule(Module):
         cfg = ctx.load_config(KnowledgeDBConfig)
         repo = self._require_repo()
         emb = self._get_embedding_service(ctx, cfg)
-        lex = self._load_merged_lexicon(ctx)
-        weights = _extract_contributed_weights(ctx)
-        doc_types = _extract_contributed_doc_types(ctx)
+        agg = ctx.load_contributes()
+        lex = self._load_merged_lexicon(ctx, agg)
+        weights = _extract_contributed_weights(ctx, agg)
+        doc_types = _extract_contributed_doc_types(ctx, agg)
         return self._retrieval.search(
             ctx,
             req,
@@ -259,8 +267,9 @@ class KnowledgeDbModule(Module):
         cfg = ctx.load_config(KnowledgeDBConfig)
         repo = self._require_repo()
         emb = self._get_embedding_service(ctx, cfg)
-        weights = _extract_contributed_weights(ctx)
-        doc_types = _extract_contributed_doc_types(ctx)
+        agg = ctx.load_contributes()
+        weights = _extract_contributed_weights(ctx, agg)
+        doc_types = _extract_contributed_doc_types(ctx, agg)
         target_space = None if req.all_spaces else req.space
         res = sync_workspace(
             ctx,
@@ -306,16 +315,23 @@ class KnowledgeDbModule(Module):
         wms = summary.watermarks
         ast_res = ctx.call(AST_STATUS_REF, StatusInput())
         ast_gen_live = ast_res.value.ast_generation if (ast_res.ok and ast_res.value is not None) else 0
-        weights = _extract_contributed_weights(ctx)
+        ast_space_gens: dict[str, int] = {}
+        if ast_res.ok and ast_res.value is not None:
+            for ast_sp in ast_res.value.spaces:
+                ast_space_gens[normalize_space_key(ast_sp.space_id)] = int(ast_sp.space_generation)
+        agg = ctx.load_contributes()
+        weights = _extract_contributed_weights(ctx, agg)
         target_space = None if req.all_spaces else req.space
         eff_spaces = resolve_effective_spaces(ctx, weights, single_space=target_space)
-        lex = self._load_merged_lexicon(ctx)
+        lex = self._load_merged_lexicon(ctx, agg)
 
         space_counts = repo.read_all_space_counts([sp.space_id for sp in eff_spaces])
         space_stats: list[SpaceCorpusStats] = []
         for sp in eff_spaces:
-            sp_st = ctx.spaces.status(sp.space_id)
-            live_gen = int(sp_st.generation.value)
+            live_gen = ast_space_gens.get(sp.space_id)
+            if live_gen is None:
+                sp_st = ctx.spaces.status(sp.space_id)
+                live_gen = int(sp_st.generation.value)
             acked_sp = int(wms.get(space_gen_watermark_key(sp.space_id), "0") or 0)
             f_cnt, s_cnt, m_cnt, u_cnt = space_counts.get(sp.space_id, (0, 0, 0, 0))
             space_stats.append(
@@ -582,10 +598,11 @@ class KnowledgeDbModule(Module):
     def docs_list(self, req: DocsListInput, ctx: TaskContext) -> DocsListOutput:
         repo = self._require_repo()
         cfg = ctx.load_config(KnowledgeDBConfig)
-        weights = _extract_contributed_weights(ctx)
-        doc_types = _extract_contributed_doc_types(ctx)
+        agg = ctx.load_contributes()
+        weights = _extract_contributed_weights(ctx, agg)
+        doc_types = _extract_contributed_doc_types(ctx, agg)
         emb = self._get_embedding_service(ctx, cfg)
-        sync_workspace(
+        sync_res = sync_workspace(
             ctx,
             repo,
             cfg,
@@ -595,12 +612,12 @@ class KnowledgeDbModule(Module):
             doc_classifier=make_doc_classifier(doc_types),
             run_vectors=False,
             scan_spaces=True,
+            skip_summary=True,
         )
         sp_filter = normalize_space_key(req.space) if req.space else None
         managed, unmanaged = repo.list_docs(scope=req.scope, space_id=sp_filter, status=req.status)
-        wms = repo.read_watermarks()
         return DocsListOutput(
-            ast_generation=int(wms.get(WM_ACKED_AST_GEN, "0") or 0),
+            ast_generation=sync_res.acked_ast_generation,
             managed=managed,
             unmanaged=unmanaged,
         )
@@ -617,10 +634,12 @@ class KnowledgeDbModule(Module):
     def docs_check(self, req: DocsCheckInput, ctx: TaskContext) -> DocsCheckOutput:
         repo = self._require_repo()
         cfg = ctx.load_config(KnowledgeDBConfig)
-        weights = _extract_contributed_weights(ctx)
-        doc_types = _extract_contributed_doc_types(ctx)
+        agg = ctx.load_contributes()
+        weights = _extract_contributed_weights(ctx, agg)
+        doc_types = _extract_contributed_doc_types(ctx, agg)
+        eff_spaces = resolve_effective_spaces(ctx, weights)
         emb = self._get_embedding_service(ctx, cfg)
-        sync_workspace(
+        sync_res = sync_workspace(
             ctx,
             repo,
             cfg,
@@ -630,17 +649,30 @@ class KnowledgeDbModule(Module):
             doc_classifier=make_doc_classifier(doc_types),
             run_vectors=False,
             scan_spaces=True,
+            pre_resolved_spaces=eff_spaces,
+            skip_summary=True,
         )
         is_full_check = not (req.path_prefix and req.path_prefix.strip())
         report = run_docs_check(
-            ctx, repo, path_prefix=req.path_prefix, strict=req.strict, stamp_watermark=False
+            ctx,
+            repo,
+            path_prefix=req.path_prefix,
+            strict=req.strict,
+            stamp_watermark=False,
+            trust_indexed_paths=True,
         )
         if is_full_check:
             if report.error_count == 0:
-                eff_spaces = resolve_effective_spaces(ctx, weights)
                 repo.stamp_docs_check_gen(
                     report.ast_generation,
-                    spaces_sig=_build_stored_non_plan_docs_sig(ctx, repo, cfg, eff_spaces, doc_types),
+                    spaces_sig=_build_stored_non_plan_docs_sig(
+                        ctx,
+                        repo,
+                        cfg,
+                        eff_spaces,
+                        doc_types,
+                        pre_merkles=sync_res.space_merkles,
+                    ),
                 )
             else:
                 repo.stamp_docs_check_gen(0)
@@ -965,6 +997,8 @@ def _build_stored_non_plan_docs_sig(
     cfg: KnowledgeDBConfig,
     effective_spaces: Sequence[ResolvedSpaceWeight],
     doc_types: Sequence[str],
+    *,
+    pre_merkles: Optional[Mapping[str, str]] = None,
 ) -> str:
     """Build deterministic config + non-pure-plans (space_gen, merkle_root) signature."""
     managed_doc_spaces = repo.list_managed_doc_spaces()
@@ -975,12 +1009,15 @@ def _build_stored_non_plan_docs_sig(
         if is_plans_space_id(sp.space_id) and sp.space_id not in managed_doc_spaces:
             continue
         s_gen = int(wms.get(space_gen_watermark_key(sp.space_id), "0") or 0)
-        merkle = ""
-        try:
-            merkle = str(ctx.spaces.status(sp.space_id).merkle_root or "")
-        except YscbError as exc:
-            if exc.detail.code not in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
-                raise
+        if pre_merkles is not None and sp.space_id in pre_merkles:
+            merkle = pre_merkles[sp.space_id]
+        else:
+            merkle = ""
+            try:
+                merkle = str(ctx.spaces.status(sp.space_id).merkle_root or "")
+            except YscbError as exc:
+                if exc.detail.code not in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
+                    raise
         parts.append(f"{sp.space_id}={s_gen}:{merkle}")
     return f"{cfg_hash}|{';'.join(sorted(parts))}"
 

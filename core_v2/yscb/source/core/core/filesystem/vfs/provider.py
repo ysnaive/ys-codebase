@@ -550,6 +550,126 @@ def vfs_try_resolve_unmasked_host_path(prov: VfsProvider, uri: SemanticUri) -> O
     return prov.try_get_physical_path(uri)
 
 
+def vfs_exists_resolved_physical(
+    terminal_provider: VfsProvider,
+    terminal_uri: SemanticUri,
+    target_hp: HostPath,
+) -> Optional[bool]:
+    """輸入終端實體提供者、終端 URI 與已核驗 HostPath -> 複用已解析路徑免重複 resolve_contained_subpath -> 回傳 bool 或 None。"""
+    if not isinstance(terminal_provider, PhysicalDirectoryProvider):
+        return None
+    raw_t = str(target_hp)
+    try:
+        st = os.lstat(raw_t)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or (IS_WINDOWS and bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+        raise YscbError(
+            ErrorCode.ACCESS_DENIED,
+            f"Refusing symlink or reparse target: {raw_t if VfsCapabilities.PHYSICAL_PATH in terminal_provider.base_capabilities else str(terminal_uri)}",
+        )
+    return True
+
+
+def vfs_stat_resolved_physical(
+    provider: VfsProvider,
+    terminal_provider: VfsProvider,
+    terminal_uri: SemanticUri,
+    target_hp: HostPath,
+) -> Optional[VfsStat]:
+    """輸入掛載/終端提供者、終端 URI 與已核驗 HostPath -> 複用已解析路徑直跑單次 os.lstat -> 回傳 VfsStat 或 None。"""
+    if not isinstance(terminal_provider, PhysicalDirectoryProvider):
+        return None
+    raw_t = str(target_hp)
+    try:
+        st = os.lstat(raw_t)
+    except FileNotFoundError:
+        return VfsStat(exists=False, is_dir=False, is_readonly=False, size_bytes=0, mtime_ns=0, ino=0)
+    if stat.S_ISLNK(st.st_mode) or (IS_WINDOWS and bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+        err_lbl = raw_t if VfsCapabilities.PHYSICAL_PATH in terminal_provider.base_capabilities else str(terminal_uri)
+        raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink or reparse target: {err_lbl}")
+    is_dir = stat.S_ISDIR(st.st_mode)
+    is_ro = _is_lstat_readonly(st) or (VfsCapabilities.WRITABLE not in provider.base_capabilities)
+    return VfsStat(
+        exists=True,
+        is_dir=is_dir,
+        is_readonly=is_ro,
+        size_bytes=0 if is_dir else int(st.st_size),
+        mtime_ns=int(st.st_mtime_ns),
+        ino=int(st.st_ino),
+    )
+
+
+def vfs_read_bytes_resolved_physical(
+    provider: VfsProvider,
+    terminal_provider: VfsProvider,
+    bound_uri: SemanticUri,
+    terminal_uri: SemanticUri,
+    target_hp: HostPath,
+) -> Optional[bytes]:
+    """輸入掛載/終端提供者、URI 與已核驗非根 HostPath -> 複用已解析路徑直讀常規檔 -> 回傳 bytes 或 None。"""
+    if not isinstance(terminal_provider, PhysicalDirectoryProvider):
+        return None
+    if not bound_uri.rel_path or not terminal_uri.rel_path:
+        return None
+    if VfsCapabilities.READABLE not in provider.base_capabilities:
+        raise YscbError(ErrorCode.ACCESS_DENIED, f"Scheme '{provider.scheme}://' is not readable.")
+    if VfsCapabilities.READABLE not in terminal_provider.base_capabilities:
+        raise YscbError(ErrorCode.ACCESS_DENIED, f"Scheme '{terminal_provider.scheme}://' is not readable.")
+    raw_t = str(target_hp)
+    err_lbl = raw_t if VfsCapabilities.PHYSICAL_PATH in terminal_provider.base_capabilities else str(terminal_uri)
+    if not IS_WINDOWS:
+        try:
+            l_st = os.lstat(raw_t)
+        except FileNotFoundError as exc:
+            if VfsCapabilities.PHYSICAL_PATH not in terminal_provider.base_capabilities:
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), err_lbl) from exc
+            raise
+        if stat.S_ISLNK(l_st.st_mode):
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing to read non-regular or symlinked path: {err_lbl}")
+        if stat.S_ISDIR(l_st.st_mode):
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), err_lbl)
+        if not stat.S_ISREG(l_st.st_mode):
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing to read non-regular or symlinked path: {err_lbl}")
+        try:
+            fd = os.open(raw_t, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError as exc:
+            if VfsCapabilities.PHYSICAL_PATH not in terminal_provider.base_capabilities:
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), err_lbl) from exc
+            raise
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENXIO, errno.EOPNOTSUPP, errno.EMLINK):
+                raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing to read non-regular or symlinked path: {err_lbl}") from exc
+            raise
+        try:
+            f_st = os.fstat(fd)
+            if not stat.S_ISREG(f_st.st_mode) or (
+                l_st.st_ino and f_st.st_ino and (f_st.st_ino, f_st.st_dev) != (l_st.st_ino, l_st.st_dev)
+            ):
+                os.close(fd)
+                raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing to read non-regular or symlinked path: {err_lbl}")
+            raw_io = os.fdopen(fd, "rb")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with raw_io as handle:
+            return handle.read()
+    try:
+        data = read_nofollow_regular_bytes(raw_t)
+    except FileNotFoundError as exc:
+        if VfsCapabilities.PHYSICAL_PATH not in terminal_provider.base_capabilities:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), err_lbl) from exc
+        raise
+    if data is None:
+        if os.path.isdir(raw_t) and not is_symlink_or_reparse(raw_t):
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), err_lbl)
+        raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing to read non-regular or symlinked path: {err_lbl}")
+    return data
+
+
 def vfs_kernel_write_bytes_atomic(
     prov: VfsProvider,
     uri: SemanticUri,
@@ -876,31 +996,53 @@ class PhysicalDirectoryProvider:
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink directory in iter_entries: {err_lbl}")
         if not os.path.isdir(raw_t):
             raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), err_lbl)
-        real_root = safe_realpath(str(self._root_dir))
         collected: list[SemanticUri] = []
+        base_prefix = f"{uri.rel_path}/" if uri.rel_path else ""
         if not recursive:
             with os.scandir(raw_t) as it:
                 entries = sorted(it, key=lambda e: e.name)
             for ent in entries:
-                if is_atomic_staging_filename(ent.name) or ent.is_symlink() or is_symlink_or_reparse(ent.path):
+                ename = ent.name
+                if (
+                    is_atomic_staging_filename(ename)
+                    or ent.is_symlink()
+                    or (IS_WINDOWS and is_symlink_or_reparse(ent.path))
+                ):
                     continue
-                if not is_valid_relative_segment(ent.name) or ent.name == "@":
+                if ename == "@" or not is_valid_relative_segment(ename):
                     continue
-                child_uri = uri.join(ent.name) if uri.rel_path else SemanticUri(self._scheme, ent.name)
-                collected.append(child_uri)
+                collected.append(SemanticUri(self._scheme, f"{base_prefix}{ename}"))
             return iter(collected)
         # Why: 列舉濾除 atomic_write_bytes 暫存檔、symlink/reparse 與 '@'，防中介檔外洩或 @/ 佔位符衝突。
-        walk_base = safe_realpath(raw_t) if uri.rel_path else real_root
+        walk_base = safe_realpath(raw_t) if uri.rel_path else safe_realpath(str(self._root_dir))
+        walk_base_prefix = walk_base.rstrip("/\\") + os.sep
         for cur_dir, entries in walk_nonsymlink_dir_tree(raw_t, ignored_dir_prefixes=()):
+            if cur_dir == walk_base or cur_dir == raw_t:
+                dir_sub_prefix = base_prefix
+            else:
+                if cur_dir.startswith(walk_base_prefix):
+                    rel_dir_raw = cur_dir[len(walk_base_prefix) :]
+                    rel_dir_parts = rel_dir_raw.replace("\\", "/").split("/") if IS_WINDOWS else rel_dir_raw.split("/")
+                else:
+                    rel_os_dir = os.path.relpath(cur_dir, walk_base)
+                    rel_dir_parts = [p for p in Path(rel_os_dir).parts if p not in ("", ".")]
+                if not rel_dir_parts:
+                    dir_sub_prefix = base_prefix
+                elif any(p == "@" or not is_valid_relative_segment(p) for p in rel_dir_parts):
+                    continue
+                else:
+                    dir_sub_prefix = f"{base_prefix}{'/'.join(rel_dir_parts)}/"
             for ent in entries:
-                if is_atomic_staging_filename(ent.name) or ent.is_symlink() or is_symlink_or_reparse(ent.path):
+                ename = ent.name
+                if (
+                    is_atomic_staging_filename(ename)
+                    or ent.is_symlink()
+                    or (IS_WINDOWS and is_symlink_or_reparse(ent.path))
+                ):
                     continue
-                rel_os = os.path.relpath(os.path.join(cur_dir, ent.name), walk_base)
-                rel_parts = tuple(p for p in Path(rel_os).parts if p not in ("", "."))
-                if not rel_parts or "@" in rel_parts or any(not is_valid_relative_segment(p) for p in rel_parts):
+                if ename == "@" or not is_valid_relative_segment(ename):
                     continue
-                sub_rel = "/".join(rel_parts)
-                collected.append(uri.join(sub_rel) if uri.rel_path else SemanticUri(self._scheme, sub_rel))
+                collected.append(SemanticUri(self._scheme, f"{dir_sub_prefix}{ename}"))
         collected.sort(key=lambda item: item.rel_path)
         return iter(collected)
 

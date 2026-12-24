@@ -110,6 +110,7 @@ from core.surface.bootstrap.provider_adapter import (
     safe_aggregate_core,
     resolve_launcher_script_path,
     ModuleProviderAdapter,
+    create_boot_module_provider,
     compute_peer_workspace_fingerprint,
     compute_config_and_contributes_fingerprint,
     load_daemon_connection_config,
@@ -368,6 +369,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         self._post_close_exit_code: Optional[int] = None
         self._tier0_loaded_pkgs: list[str] = []
         self._tier0_output_cache: dict[ModuleId, Tier0OutputCacheEntry] = {}
+        self._contracts_compile_cache: dict[tuple[str, str], tuple[str, CompileContractsOutput]] = {}
         self._child_pool = ChildKernelPool(
             kernel_cls=WorkspaceKernel,
             kernel_type=WorkspaceKernel,
@@ -430,8 +432,9 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         try:
             with self._kernel_profiler.scope_relative("Kernel/SpaceAndServices"):
                 self._rebuild_space_and_services_locked(core_agg)
+            initial_idx_map: dict[ModuleId, ModuleTasksIndex] = {}
             with self._kernel_profiler.scope_relative("Kernel/TasksIndex"):
-                self.ensure_installed_tasks_indices()
+                self._ensure_installed_tasks_indices_with_cache(parsed_indices_out=initial_idx_map)
 
             with self._kernel_profiler.scope_relative("Kernel/Dispatcher"):
                 core_mod = CoreSystemModule(self).to_yscb_module()
@@ -441,12 +444,13 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                     for ym in all_in_mem
                     for bt in ym.tasks()
                 }
-                self._module_provider = ModuleProviderAdapter(
+                self._module_provider = create_boot_module_provider(
                     yscb_root=yscb_root,
                     env_pool=self._env_pool,
                     core_route_specs=tuple(bt.route_spec for bt in core_mod.tasks()),
                     on_reload=self._on_provider_reloaded,
                     host_dir=host_dir,
+                    initial_tasks_indices=initial_idx_map,
                 )
                 self._module_provider_opt = self._module_provider
                 self._applied_metadata_fp = self._compute_metadata_state_fingerprint_locked()
@@ -891,10 +895,17 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             self._discover_allowed_manifests,
             module_id,
             source_dir,
+            contracts_cache=self._contracts_compile_cache,
+            cache_lock=self._reload_lock,
         )
 
-    def ensure_installed_tasks_indices(self, module_ids: Optional[Iterable[ModuleId]] = None) -> None:
-        """入m->補索引Schema->回None"""
+    def _ensure_installed_tasks_indices_with_cache(
+        self,
+        module_ids: Optional[Iterable[ModuleId]] = None,
+        *,
+        parsed_indices_out: Optional[dict[ModuleId, ModuleTasksIndex]] = None,
+    ) -> None:
+        """入m->補索引Schema並選填回寫已解析索引->回None"""
         synthesized_any_schema = ensure_installed_tasks_indices_impl(
             self._yscb_root,
             self._config_store,
@@ -903,6 +914,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             reload_lock=self._reload_lock,
             is_closed_fn=self._is_closed_or_closing,
             module_ids=module_ids,
+            parsed_indices_out=parsed_indices_out,
         )
         if synthesized_any_schema:
             with self._reload_lock:
@@ -921,6 +933,10 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                     core_agg = safe_aggregate_core(self._contributes)
                     self._rebuild_vfs_from_core_agg(core_agg)
                     self._rebuild_space_and_services_locked(core_agg)
+
+    def ensure_installed_tasks_indices(self, module_ids: Optional[Iterable[ModuleId]] = None) -> None:
+        """入m->補索引Schema->回None"""
+        self._ensure_installed_tasks_indices_with_cache(module_ids=module_ids)
 
     def _discover_allowed_manifests(self) -> dict[ModuleId, ModuleManifest]:
         """入->白名單濾清單->回dict"""

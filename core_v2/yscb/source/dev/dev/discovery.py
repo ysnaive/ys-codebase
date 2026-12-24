@@ -6,11 +6,27 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import fnmatch
-from pathlib import PurePosixPath
-from typing import Sequence
+import sys
+from typing import Final, Sequence
 
 from core.surface.sdk import TaskContext
+
+_IS_WIN: Final[bool] = sys.platform == "win32"
+_GLOB_META_CHARS: Final[tuple[str, ...]] = ("*", "?", "[")
+
+
+def _split_posix_parts(rel_posix: str) -> tuple[str, ...]:
+    """純字串拆分相對 POSIX 路徑區段（與 PurePosixPath.parts 等價，免物件配置）。"""
+    segs = tuple(s for s in rel_posix.split("/") if s and s != ".")
+    if rel_posix.startswith("/"):
+        return ("/", *segs)
+    return segs
+
+
+def _has_glob_meta(pattern: str) -> bool:
+    return "*" in pattern or "?" in pattern or "[" in pattern
 
 
 def discover_source_modules(ctx: TaskContext) -> tuple[str, ...]:
@@ -51,8 +67,19 @@ def match_posix_glob(rel_posix: str, pattern: str) -> bool:
         return False
     if norm_pat == "**":
         return True
-    parts = PurePosixPath(norm_rel).parts
-    pat_parts = PurePosixPath(norm_pat).parts
+    if not _has_glob_meta(norm_pat) and "//" not in norm_rel and "/." not in norm_rel and not norm_rel.endswith("/"):
+        return norm_rel == norm_pat
+    parts = _split_posix_parts(norm_rel)
+    pat_parts = _split_posix_parts(norm_pat)
+    if not parts or not pat_parts:
+        return False
+    if "**" not in pat_parts:
+        if len(parts) != len(pat_parts):
+            return False
+        for seg, pat_seg in zip(parts, pat_parts):
+            if seg != pat_seg and not fnmatch.fnmatchcase(seg, pat_seg):
+                return False
+        return True
     return _match_parts_glob(parts, pat_parts)
 
 
@@ -76,10 +103,71 @@ def _match_parts_glob(parts: tuple[str, ...], pat_parts: tuple[str, ...]) -> boo
     return dp[q_len]
 
 
-def is_excluded_rel_path(rel_posix: str, patterns: Sequence[str]) -> bool:
-    """檢查相對 POSIX 路徑是否命中任一排除樣式（支援目錄段與副檔名通配）。"""
-    pure = PurePosixPath(rel_posix)
-    parts = pure.parts
+@dataclass(frozen=True, slots=True)
+class CompiledExcludePatterns:
+    """預編譯排除樣式集，將單段精確名與 *.ext 轉為 O(1)/純字串快路徑並保留 100% fnmatch 語意。"""
+
+    exact_any: frozenset[str]
+    exact_dir: frozenset[str]
+    suffix_any: tuple[str, ...]
+    suffix_dir: tuple[str, ...]
+    seg_any_globs: tuple[str, ...]
+    seg_dir_globs: tuple[str, ...]
+    dir_prefixes: tuple[tuple[str, str], ...]
+    path_globs: tuple[str, ...]
+
+    def matches(self, rel_posix: str) -> bool:
+        """檢查相對 POSIX 路徑是否命中已編譯之任一排除樣式。"""
+        for clean, prefix in self.dir_prefixes:
+            if rel_posix == clean or rel_posix.startswith(prefix):
+                return True
+        if self.path_globs:
+            for p_glob in self.path_globs:
+                if fnmatch.fnmatch(rel_posix, p_glob):
+                    return True
+        parts = _split_posix_parts(rel_posix)
+        if not parts:
+            return False
+        exact_any = self.exact_any
+        suffix_any = self.suffix_any
+        seg_any_globs = self.seg_any_globs
+        for seg in parts:
+            cmp_seg = seg.lower() if _IS_WIN else seg
+            if cmp_seg in exact_any:
+                return True
+            if suffix_any and cmp_seg.endswith(suffix_any):
+                return True
+            if seg_any_globs:
+                for g in seg_any_globs:
+                    if fnmatch.fnmatch(seg, g):
+                        return True
+        if len(parts) > 1 and (self.exact_dir or self.suffix_dir or self.seg_dir_globs):
+            exact_dir = self.exact_dir
+            suffix_dir = self.suffix_dir
+            seg_dir_globs = self.seg_dir_globs
+            for seg in parts[:-1]:
+                cmp_seg = seg.lower() if _IS_WIN else seg
+                if cmp_seg in exact_dir:
+                    return True
+                if suffix_dir and cmp_seg.endswith(suffix_dir):
+                    return True
+                if seg_dir_globs:
+                    for g in seg_dir_globs:
+                        if fnmatch.fnmatch(seg, g):
+                            return True
+        return False
+
+
+def compile_exclude_patterns(patterns: Sequence[str]) -> CompiledExcludePatterns:
+    """將忽略樣式清單預編譯為 CompiledExcludePatterns 供目錄走訪高速複用。"""
+    exact_any: set[str] = set()
+    exact_dir: set[str] = set()
+    suffix_any: list[str] = []
+    suffix_dir: list[str] = []
+    seg_any_globs: list[str] = []
+    seg_dir_globs: list[str] = []
+    dir_prefixes: list[tuple[str, str]] = []
+    path_globs: list[str] = []
     for pat in patterns:
         dir_only = pat.endswith("/")
         clean = pat.rstrip("/").lstrip("/")
@@ -87,12 +175,40 @@ def is_excluded_rel_path(rel_posix: str, patterns: Sequence[str]) -> bool:
             continue
         if "/" in clean:
             if dir_only:
-                if rel_posix == clean or rel_posix.startswith(clean + "/"):
-                    return True
-            elif fnmatch.fnmatch(rel_posix, clean):
-                return True
+                dir_prefixes.append((clean, f"{clean}/"))
+            else:
+                path_globs.append(clean)
+            continue
+        if not _has_glob_meta(clean):
+            tok = clean.lower() if _IS_WIN else clean
+            if dir_only:
+                exact_dir.add(tok)
+            else:
+                exact_any.add(tok)
+            continue
+        if clean.startswith("*") and len(clean) > 1 and not _has_glob_meta(clean[1:]):
+            suf = clean[1:].lower() if _IS_WIN else clean[1:]
+            if dir_only:
+                suffix_dir.append(suf)
+            else:
+                suffix_any.append(suf)
+            continue
+        if dir_only:
+            seg_dir_globs.append(clean)
         else:
-            check_parts = parts[:-1] if dir_only else parts
-            if any(fnmatch.fnmatch(seg, clean) for seg in check_parts):
-                return True
-    return False
+            seg_any_globs.append(clean)
+    return CompiledExcludePatterns(
+        exact_any=frozenset(exact_any),
+        exact_dir=frozenset(exact_dir),
+        suffix_any=tuple(suffix_any),
+        suffix_dir=tuple(suffix_dir),
+        seg_any_globs=tuple(seg_any_globs),
+        seg_dir_globs=tuple(seg_dir_globs),
+        dir_prefixes=tuple(dir_prefixes),
+        path_globs=tuple(path_globs),
+    )
+
+
+def is_excluded_rel_path(rel_posix: str, patterns: Sequence[str]) -> bool:
+    """檢查相對 POSIX 路徑是否命中任一排除樣式（支援目錄段與副檔名通配）。"""
+    return compile_exclude_patterns(patterns).matches(rel_posix)

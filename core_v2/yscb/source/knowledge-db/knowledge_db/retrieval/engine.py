@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import json
 from typing import Literal, Optional
 
 from core.surface.sdk import ProgressEvent, TaskContext
 
 from ...sdk import RetrievalMode, SearchInput, SearchOutput
 from ..config import KnowledgeDBConfig
-from ..embedding.service import EmbeddingService, build_normalized_matrix, rank_normalized_matrix
+from ..embedding.service import (
+    EmbeddingService,
+    build_normalized_matrix,
+    patch_normalized_matrix,
+    rank_normalized_matrix,
+)
 from ..formatter.renderer import SearchResultFormatter, select_ranked_groups
 from ..lexical.bm25 import score_bm25_candidates
 from ..lexicon.engine import LexiconIndex
@@ -23,7 +29,7 @@ from ..sync.coordinator import (
     sync_workspace,
 )
 from ..sync.spaces import resolve_effective_spaces
-from .rrf import aggregate_file_groups, fuse_rrf_rankings
+from .rrf import VECTOR_ONLY_COSINE_MIN, aggregate_file_groups, fuse_rrf_rankings
 from .selector import infer_query_selector
 
 
@@ -92,6 +98,8 @@ def _build_vector_filter_mask(
 
     if not file_allowed and not lang_set and not kind_set:
         return (True, None)
+    if file_allowed and not lang_set and not kind_set and all(file_allowed.values()):
+        return (True, None)
 
     mask: list[bool] = [True] * n
     any_true = False
@@ -141,21 +149,145 @@ def _resolve_fetch_limit(limit_spec: str) -> int:
 class HybridRetrievalEngine:
     """End-to-end retrieval pipeline orchestrator for knowledge-db.search."""
 
-    __slots__ = ("_formatter", "_vector_cache")
+    __slots__ = ("_formatter", "_vector_cache", "_mask_cache", "_mask_cache_tag")
 
     def __init__(self) -> None:
         self._formatter = SearchResultFormatter()
         self._vector_cache: Optional[_CachedVectorMatrix] = None
+        self._mask_cache: dict[tuple[object, ...], tuple[bool, object]] = {}
+        self._mask_cache_tag: tuple[int, str] = (-1, "")
+
+    def _get_vector_filter_mask(
+        self,
+        cache: _CachedVectorMatrix,
+        *,
+        spaces: Sequence[str],
+        langs: Sequence[str],
+        kinds: Sequence[str],
+        ftypes: Sequence[str],
+    ) -> tuple[bool, object]:
+        tag = (cache.committed_gen, cache.model_name)
+        if self._mask_cache_tag != tag:
+            self._mask_cache.clear()
+            self._mask_cache_tag = tag
+        key = (tuple(spaces), tuple(langs), tuple(kinds), tuple(ftypes))
+        hit = self._mask_cache.get(key)
+        if hit is not None:
+            return hit
+        any_m, raw_mask = _build_vector_filter_mask(
+            cache, spaces=spaces, langs=langs, kinds=kinds, ftypes=ftypes
+        )
+        stored_mask: object = raw_mask
+        if raw_mask is not None:
+            try:
+                import numpy as np
+
+                stored_mask = np.asarray(raw_mask, dtype=np.bool_)
+            except ImportError:
+                pass
+        res = (any_m, stored_mask)
+        if len(self._mask_cache) >= 32:
+            self._mask_cache.clear()
+        self._mask_cache[key] = res
+        return res
+
+    def _try_patch_vector_matrix(
+        self,
+        repo: KdbRepository,
+        cached: _CachedVectorMatrix,
+        gen_val: int,
+        delta_log_raw: str,
+    ) -> Optional[_CachedVectorMatrix]:
+        if cached.dim <= 0 or gen_val <= cached.committed_gen or not delta_log_raw:
+            return None
+        try:
+            parsed = json.loads(delta_log_raw)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(parsed, list):
+            return None
+        by_gen: dict[int, list[str]] = {}
+        for item in parsed:
+            if isinstance(item, list) and len(item) == 2 and type(item[0]) is int and isinstance(item[1], list):
+                by_gen[item[0]] = [str(fp) for fp in item[1] if isinstance(fp, str)]
+        touched_files: set[str] = set()
+        for g in range(cached.committed_gen + 1, gen_val + 1):
+            fps = by_gen.get(g)
+            if fps is None:
+                return None
+            touched_files.update(fps)
+        if not touched_files:
+            patched_noop = replace(cached, committed_gen=gen_val)
+            self._vector_cache = patched_noop
+            if self._mask_cache_tag == (cached.committed_gen, cached.model_name):
+                self._mask_cache_tag = (gen_val, cached.model_name)
+            return patched_noop
+        if len(touched_files) > 128:
+            return None
+        delta_rows, delta_fs = repo.load_vector_matrix_for_files(cached.model_name, sorted(touched_files))
+        valid_byte_lens = (cached.dim * 2, cached.dim * 4)
+        new_sids: list[str] = []
+        new_fps: list[str] = []
+        new_langs: list[str] = []
+        new_kinds: list[str] = []
+        new_fexts: list[str] = []
+        new_blobs: list[bytes] = []
+        for row in delta_rows:
+            if row.dim != cached.dim or len(row.vector_blob) not in valid_byte_lens:
+                return None
+            new_sids.append(row.symbol_id)
+            new_fps.append(row.file_path)
+            new_langs.append(row.language)
+            new_kinds.append(row.kind)
+            new_fexts.append(row.file_ext)
+            new_blobs.append(row.vector_blob)
+        keep_mask = [fp not in touched_files for fp in cached.file_paths]
+        kept_sids = [s for s, k in zip(cached.symbol_ids, keep_mask) if k]
+        kept_fps = [f for f, k in zip(cached.file_paths, keep_mask) if k]
+        kept_langs = [lg for lg, k in zip(cached.languages, keep_mask) if k]
+        kept_kinds = [kd for kd, k in zip(cached.kinds, keep_mask) if k]
+        kept_fexts = [fe for fe, k in zip(cached.file_exts, keep_mask) if k]
+        kept_sids.extend(new_sids)
+        kept_fps.extend(new_fps)
+        kept_langs.extend(new_langs)
+        kept_kinds.extend(new_kinds)
+        kept_fexts.extend(new_fexts)
+        patched_mat = patch_normalized_matrix(cached.matrix_f32, keep_mask, new_blobs, cached.dim)
+        merged_fs = dict(cached.file_spaces_map)
+        for fp in touched_files:
+            sps = delta_fs.get(fp)
+            if sps:
+                merged_fs[fp] = sps
+            else:
+                merged_fs.pop(fp, None)
+        patched = _CachedVectorMatrix(
+            committed_gen=gen_val,
+            model_name=cached.model_name,
+            dim=cached.dim if kept_sids else 0,
+            symbol_ids=tuple(kept_sids),
+            file_paths=tuple(kept_fps),
+            languages=tuple(kept_langs),
+            kinds=tuple(kept_kinds),
+            file_exts=tuple(kept_fexts),
+            file_spaces_map=merged_fs,
+            matrix_f32=patched_mat if kept_sids else (),
+        )
+        self._vector_cache = patched
+        return patched
 
     def _get_or_load_vector_matrix(
         self,
         repo: KdbRepository,
         model_name: str,
     ) -> Optional[_CachedVectorMatrix]:
-        gen_val = int(repo.db.committed_gen().value)
+        gen_val, delta_log_raw = repo.read_vector_cache_state()
         cached = self._vector_cache
         if cached is not None and cached.committed_gen == gen_val and cached.model_name == model_name:
             return cached
+        if cached is not None and cached.model_name == model_name:
+            patched = self._try_patch_vector_matrix(repo, cached, gen_val, delta_log_raw)
+            if patched is not None:
+                return patched
         corpus_rows, fs_map = repo.load_vector_matrix_corpus(model_name)
         if not corpus_rows:
             empty_cache = _CachedVectorMatrix(
@@ -257,8 +389,9 @@ class HybridRetrievalEngine:
             )
 
         want_vectors = cfg.enable_vector_search and not req.lexical_only
+        synced_ast_gen: Optional[int] = None
         if not skip_jit_sync:
-            sync_workspace(
+            sync_res = sync_workspace(
                 ctx,
                 repo,
                 cfg,
@@ -270,7 +403,10 @@ class HybridRetrievalEngine:
                 is_cold_probe=True,
                 allow_foreground_yield=False,
                 scan_spaces=True,
+                pre_resolved_spaces=effective_spaces,
+                skip_summary=True,
             )
+            synced_ast_gen = sync_res.acked_ast_generation
 
         tol = evaluate_stage2_tolerance(repo, cfg, embedding_svc, lexical_only=req.lexical_only)
         use_vectors = want_vectors and tol.use_vectors
@@ -302,6 +438,7 @@ class HybridRetrievalEngine:
         bm25_top = bm25_hits[:sym_pool_cap]
 
         vec_hits: tuple[tuple[str, float], ...] = ()
+        vec_cache: Optional[_CachedVectorMatrix] = None
         if use_vectors:
             if not embedding_svc.is_model_loaded:
                 ctx.report_progress(
@@ -316,7 +453,7 @@ class HybridRetrievalEngine:
             if q_vec:
                 vec_cache = self._get_or_load_vector_matrix(repo, embedding_svc.model_name)
                 if vec_cache is not None and vec_cache.symbol_ids:
-                    any_match, row_mask = _build_vector_filter_mask(
+                    any_match, row_mask = self._get_vector_filter_mask(
                         vec_cache,
                         spaces=space_ids,
                         langs=req.lang,
@@ -336,10 +473,19 @@ class HybridRetrievalEngine:
                 if not guard_notice and not degraded_notice:
                     degraded_notice = DEGRADED_BUSY_NOTICE
 
+        bm25_id_set = {h.symbol_id for h in bm25_top}
         winner_ids = tuple(
-            dict.fromkeys([*(h.symbol_id for h in bm25_top), *(sid for sid, _ in vec_hits)])
+            dict.fromkeys([
+                *(h.symbol_id for h in bm25_top),
+                *(sid for sid, cos in vec_hits if cos >= VECTOR_ONLY_COSINE_MIN or sid in bm25_id_set),
+            ])
         )
-        all_sym_map, all_file_spaces = repo.load_symbols_by_ids(winner_ids)
+        all_sym_map, all_file_spaces = repo.load_symbols_by_ids(
+            winner_ids,
+            include_members=False,
+            include_docstring=(tier != "simple"),
+            preloaded_file_spaces=(vec_cache.file_spaces_map if vec_cache is not None else None),
+        )
 
         fused = fuse_rrf_rankings(
             bm25_top,
@@ -374,8 +520,11 @@ class HybridRetrievalEngine:
             file_uri_map=file_uri_map,
         )
 
-        post_wms = repo.read_watermarks()
-        acked = int(post_wms.get(WM_ACKED_AST_GEN, "0") or 0)
+        if synced_ast_gen is not None:
+            acked = synced_ast_gen
+        else:
+            post_wms = repo.read_watermarks()
+            acked = int(post_wms.get(WM_ACKED_AST_GEN, "0") or 0)
         if not want_vectors:
             r_mode: RetrievalMode = "lexical_bm25_only"
         elif use_vectors:
