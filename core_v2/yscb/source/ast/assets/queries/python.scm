@@ -41,6 +41,28 @@
   type: (type)? @symbol.type_expr
 ) @definition.field
 
+(module
+  (expression_statement
+    (assignment
+      left: (identifier) @symbol.name
+      type: (type)? @symbol.type_expr
+      (#not-eq? @symbol.name "__all__")
+    ) @definition.constant
+  )
+  .
+  (expression_statement
+    (string) @symbol.doc
+  )?
+)
+
+(type_alias_statement
+  left: (type (generic_type (identifier) @symbol.name))
+) @definition.type_alias
+
+(type_alias_statement
+  left: (type (identifier) @symbol.name)
+) @definition.type_alias
+
 (call
   function: [(identifier) (attribute)] @call.target
 ) @call.site

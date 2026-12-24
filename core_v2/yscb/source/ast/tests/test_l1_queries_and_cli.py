@@ -362,7 +362,8 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
         )
         (p / "t8b" / "consumer.py").write_text(
             "from t8b.provider import helper_top\n\n"
-            "RESULT = helper_top()\n",
+            "RESULT = helper_top()\n"
+            "helper_top()\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -426,6 +427,7 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertTrue(refs_top.ok and refs_top.value is not None)
             ref_ids = {n.id for layer in refs_top.value.layers for n in layer.nodes}
             ref_files = {n.file_path for layer in refs_top.value.layers for n in layer.nodes}
+            self.assertIn("t8b/consumer.py::RESULT", ref_ids)
             self.assertIn("t8b/consumer.py::__file__", ref_ids)
             self.assertIn("t8b/headless.md", ref_files)
 

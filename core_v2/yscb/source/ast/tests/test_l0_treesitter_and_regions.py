@@ -404,3 +404,38 @@ class TestL0TreeSitterAndRegions(WorkspaceTestFixture):
             self.assertEqual(inner.kind, "enum")
             self.assertEqual({c.name for c in inner.children}, {"Alpha", "Beta"})
             self.assertEqual(inner.children[0].fqn, "YsLib.Core.Outer.Inner.Alpha")
+
+    def test_python_module_constants_pep257_docs_and_pep695_type_aliases(self) -> None:
+        py_src = (
+            "from typing import Annotated, Final\n"
+            "__all__ = ['FileUrl', 'MAX_LEN', 'UserId']\n\n"
+            "FileUrl = Annotated[str, 'file']\n"
+            '"""A type that accepts file URLs."""\n\n'
+            "MAX_LEN: Final[int] = 2083\n"
+            "_PROTECTED_FLAG = True\n"
+            "__PRIVATE_FLAG = False\n"
+            "type UserId = int\n"
+            "type Box[T] = list[T]\n"
+        )
+        with self.client() as cli:
+            out = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_PARSE_FILES_REF,
+                    ast_sdk.ParseFilesInput(items=(ast_sdk.FileParseItem("pkg/networks.py", inline_content=py_src),)),
+                ),
+            )
+            self.assertEqual(out.errors, {})
+            roots = {n.name: n for n in out.graphs[0].root_nodes}
+            self.assertNotIn("__all__", roots)
+            self.assertEqual(roots["FileUrl"].kind, "constant")
+            self.assertEqual(roots["FileUrl"].doc_summary, "A type that accepts file URLs.")
+            self.assertEqual(roots["MAX_LEN"].kind, "constant")
+            self.assertIsInstance(roots["MAX_LEN"].detail, ast_sdk.ValueDetail)
+            if isinstance(roots["MAX_LEN"].detail, ast_sdk.ValueDetail):
+                self.assertEqual(roots["MAX_LEN"].detail.visibility, "public")
+                self.assertEqual(roots["MAX_LEN"].detail.type_expr, "Final[int]")
+            self.assertEqual(roots["_PROTECTED_FLAG"].detail.visibility, "protected")
+            self.assertEqual(roots["__PRIVATE_FLAG"].detail.visibility, "private")
+            self.assertEqual(roots["UserId"].kind, "type_alias")
+            self.assertEqual(roots["Box"].kind, "type_alias")
