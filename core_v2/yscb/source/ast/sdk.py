@@ -976,7 +976,7 @@ class QueryNodesInput:
     """Input DTO for ast.query_nodes / CLI 'ast find'."""
 
     query: Annotated[str, Arg(summary="Symbol name, FQN prefix, or substring pattern (empty matches all)")] = ""
-    files: Annotated[tuple[str, ...], Option(short="f", summary="Filter by exact relative file path(s)")] = ()
+    files: Annotated[tuple[str, ...], Option(short="f", summary="Filter by relative file path(s) or path substring(s)")] = ()
     spaces: Annotated[tuple[str, ...], Option(short="s", summary="Filter by space IDs")] = ()
     languages: Annotated[tuple[str, ...], Option(short="l", summary="Filter by language IDs")] = ()
     kinds: Annotated[tuple[str, ...], Option(short="k", summary="Filter by symbol kinds")] = ()

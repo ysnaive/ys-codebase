@@ -737,6 +737,26 @@ def _strip_env_key_ci(env_map: dict[str, str], target_key: str) -> None:
         env_map.pop(existing_k, None)
 
 
+_DEFAULT_WORKER_THREAD_CAPS: Final[tuple[tuple[str, str], ...]] = (
+    ("OMP_NUM_THREADS", "1"),
+    ("OPENBLAS_NUM_THREADS", "1"),
+    ("MKL_NUM_THREADS", "1"),
+    ("NUMEXPR_NUM_THREADS", "1"),
+    ("ORT_INTRA_OP_NUM_THREADS", "2"),
+    ("ORT_INTER_OP_NUM_THREADS", "1"),
+    ("RAYON_NUM_THREADS", "2"),
+    ("TOKENIZERS_PARALLELISM", "false"),
+)
+
+
+def _apply_default_worker_thread_caps(env_map: dict[str, str]) -> None:
+    """Apply conservative thread-pool defaults unless explicitly set by host/caller."""
+    existing_up = {k.upper() for k in env_map}
+    for cap_k, cap_v in _DEFAULT_WORKER_THREAD_CAPS:
+        if cap_k not in existing_up:
+            env_map[cap_k] = cap_v
+
+
 def _build_worker_subproc_env(auth_token: str, workspace_root: HostPath, opts: _WorkerSpawnOpts) -> dict[str, str]:
     """入tok,o->建淨化env->回dict"""
     raw_host_env = dict(os.environ)
@@ -754,6 +774,7 @@ def _build_worker_subproc_env(auth_token: str, workspace_root: HostPath, opts: _
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if sys.flags.optimize > 0:
         env["PYTHONOPTIMIZE"] = str(sys.flags.optimize)
+    _apply_default_worker_thread_caps(env)
     env[WORKER_AUTH_ENV_KEY] = auth_token
     if opts.is_hot:
         return env

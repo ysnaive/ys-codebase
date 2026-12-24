@@ -178,11 +178,54 @@ def _split_csv_tokens(values: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _resolve_file_filters(
+    reader: SnapshotReader,
+    raw_files: Sequence[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Resolve -f/--files filters: exact file_path first, falling back to substring match with empty warning."""
+    norm_files = tuple(strip_dot_slash(f) for f in raw_files if f.strip())
+    if not norm_files:
+        return ((), ())
+    ph = ",".join("?" for _ in norm_files)
+    exact_hits = {
+        str(r[0]) for r in reader.query_all(f"SELECT file_path FROM files WHERE file_path IN ({ph})", norm_files)
+    }
+    resolved: list[str] = []
+    seen: set[str] = set()
+    unmatched: list[str] = []
+    for tok in norm_files:
+        if tok in exact_hits:
+            if tok not in seen:
+                seen.add(tok)
+                resolved.append(tok)
+            continue
+        pat = f"%{_escape_sql_like(tok.lower())}%"
+        sub_rows = reader.query_all(
+            "SELECT file_path FROM files WHERE LOWER(file_path) LIKE ? ESCAPE '\\' ORDER BY file_path",
+            (pat,),
+        )
+        if sub_rows:
+            for r in sub_rows:
+                fp = str(r[0])
+                if fp not in seen:
+                    seen.add(fp)
+                    resolved.append(fp)
+        else:
+            unmatched.append(tok)
+    if not unmatched:
+        return (tuple(resolved), ())
+    warn = (
+        f"[WARNING] File filter(s) matched 0 indexed files: {', '.join(unmatched)} "
+        "(omit -f to search all files, or pass a path substring)."
+    )
+    return (tuple(resolved), (warn,))
+
+
 def _query_nodes_from_snapshot(
     reader: SnapshotReader,
     req: QueryNodesInput,
     spaces: tuple[str, ...],
-) -> tuple[int, tuple[SymbolNode, ...], tuple[tuple[str, int], ...]]:
+) -> tuple[int, tuple[SymbolNode, ...], tuple[tuple[str, int], ...], tuple[str, ...]]:
     where_parts: list[str] = ["1 = 1"]
     params: list[object] = []
     norm_kinds = _split_csv_tokens(req.kinds)
@@ -197,20 +240,23 @@ def _query_nodes_from_snapshot(
             where_parts.append(sp_sql)
             params.extend(sp_params)
     norm_files: tuple[str, ...] = ()
+    file_warnings: tuple[str, ...] = ()
     if req.files:
-        norm_files = tuple(strip_dot_slash(f) for f in req.files if f.strip())
+        norm_files, file_warnings = _resolve_file_filters(reader, req.files)
+        if not norm_files:
+            return (0, (), (), file_warnings)
     join_files = False
     if req.since_gen is not None:
         recent_rows = reader.query_all("SELECT file_path FROM files WHERE file_gen > ?", (req.since_gen,))
         if not recent_rows:
-            return (0, (), ())
+            return (0, (), (), file_warnings)
         if len(recent_rows) <= 500:
             recent_files = tuple(str(r[0]) for r in recent_rows)
             if norm_files:
                 nf_set = frozenset(norm_files)
                 recent_files = tuple(fp for fp in recent_files if fp in nf_set)
                 if not recent_files:
-                    return (0, (), ())
+                    return (0, (), (), file_warnings)
             ph = ",".join("?" for _ in recent_files)
             where_parts.append(f"s.file_path IN ({ph})")
             params.extend(recent_files)
@@ -276,7 +322,7 @@ def _query_nodes_from_snapshot(
             f"SELECT {SYMBOL_SELECT_COLS} FROM {from_sql} WHERE {where_sql}{order_sql}",
             tuple(fetch_params),
         )
-        return (len(rows), tuple(row_to_symbol_node(r) for r in rows), ())
+        return (len(rows), tuple(row_to_symbol_node(r) for r in rows), (), file_warnings)
     rows = reader.query_all(
         f"SELECT {SYMBOL_SELECT_COLS}, COUNT(*) OVER() FROM {from_sql} WHERE {where_sql}{order_sql}",
         tuple(fetch_params),
@@ -293,15 +339,15 @@ def _query_nodes_from_snapshot(
                 tuple(params),
             )
             file_counts = tuple((str(r[0]), int(str(r[1]))) for r in fc_rows)
-        return (total, nodes, file_counts)
+        return (total, nodes, file_counts, file_warnings)
     if req.offset > 0:
         cnt_row = reader.query_one(
             f"SELECT COUNT(*) FROM {from_sql} WHERE {where_sql}",
             tuple(params),
         )
         total = int(str(cnt_row[0])) if cnt_row is not None else 0
-        return (total, (), ())
-    return (0, (), ())
+        return (total, (), (), file_warnings)
+    return (0, (), (), file_warnings)
 
 
 def _edge_rows_to_relations(rows: Sequence[Sequence[object]]) -> tuple[RelationEdge, ...]:
@@ -1009,7 +1055,7 @@ class AstService:
         db = self._store.get_or_open()
         with db.read_snapshot() as reader:
             ast_gen = int(reader.committed_gen().value)
-            total, nodes, file_counts = _query_nodes_from_snapshot(reader, req, target_spaces)
+            total, nodes, file_counts, file_warnings = _query_nodes_from_snapshot(reader, req, target_spaces)
         return QueryNodesOutput(
             ast_generation=ast_gen,
             is_stale=is_stale,
@@ -1018,7 +1064,7 @@ class AstService:
             nodes=nodes,
             offset=req.offset,
             file_hit_counts=file_counts,
-            warnings=space_warnings,
+            warnings=(*space_warnings, *file_warnings),
         )
 
     def traverse_edges(self, ctx: TaskContext, req: TraverseEdgesInput, cfg: AstConfig) -> TraverseEdgesOutput:

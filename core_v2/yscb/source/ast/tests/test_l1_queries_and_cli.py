@@ -603,6 +603,16 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertTrue(c_bad_sp.ok and c_bad_sp.value is not None)
             self.assertIn("[WARNING] Unknown space(s): pyfakefs", c_bad_sp.value.render_text())
 
+            # 3b) -f file substring fallback & unmatched -f warning
+            q_fsub = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="render", files=("alpha",)))
+            self.assertTrue(q_fsub.ok and q_fsub.value is not None)
+            self.assertEqual([n.file_path for n in q_fsub.value.nodes], ["ux/alpha.py"])
+
+            q_fbad = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="render", files=("no_such_file_xyz",)))
+            self.assertTrue(q_fbad.ok and q_fbad.value is not None)
+            self.assertEqual(q_fbad.value.total_matched, 0)
+            self.assertIn("[WARNING] File filter(s) matched 0 indexed files: no_such_file_xyz", q_fbad.value.render_text())
+
             # 4) 0-relation explicit message & multi-call-site collapse + --limit exposure
             c_zero = cli.call("ast.callers", {"seeds": ("WidgetBox.unused_leaf",)}, output_type=TraverseEdgesOutput)
             self.assertTrue(c_zero.ok and c_zero.value is not None)
