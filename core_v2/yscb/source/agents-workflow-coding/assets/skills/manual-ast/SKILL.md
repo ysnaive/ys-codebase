@@ -15,7 +15,7 @@ description: 透過 AST 2.0 零鎖單檔大綱（outline）、結構化部位無
 | :--- | :--- | :--- |
 | **Stage 1：全倉符號定位** | `@{task}("ast.query_nodes") "<query>" [-f <file>] [-s <space>] [-k <kind[,kind...]>] [-v <vis>]` | 確定性鎖定型別與方法所在檔案與行號，免盲掃目錄（`-k` 支援逗號多值） |
 | **Stage 1.5：單檔結構大綱（L0 零鎖）** | `@{task}("ast.outline") <files...> [-v non-private] [-k methods\|fields\|properties\|types] [-m]` | 秒級取得成員簽名、真實行號與 `[Partial Siblings]` 姊妹檔（`-k` 支援逗號多值） |
-| **Stage 2：無損符號切片（L0 零鎖）** | `@{task}("ast.slice_parts") "<path>::<fqn>" [-p outer\|signature\|doc\|body\|skeleton] [--raw]`；或依大綱 `Lstart-Lend` 用 `@{locale}("agent_tool.file_read_range")`（單次 $\le 160$ 行） | 直接切出目標函式本體或骨架，免重複整檔 `@{locale}("agent_tool.view_file")` 傾倒 |
+| **Stage 2：無損符號切片（L0 零鎖）** | `@{task}("ast.slice_parts") "<p1>::<fqn1>" ["<p2>::<fqn2>" ...] [-p outer\|signature\|doc\|body\|skeleton] [--raw]`；或依大綱 `Lstart-Lend` 用 `@{locale}("agent_tool.file_read_range")`（單次 $\le 160$ 行） | 支援單指令一次切出多個目標函式本體或骨架，免重複整檔 `@{locale}("agent_tool.view_file")` 傾倒 |
 | **Stage 3：呼叫者與影響半徑** | `@{task}("ast.callers") "<selector>" [--depth 1] [--include-refs]`／`@{task}("ast.impact") "<selector>" [--depth 3] [--include-refs]` | 修改公開介面或重構前精準盤點跨模組與測試呼叫端 |
 
 ## 2. 進階圖譜查詢、符號語法與索引狀態
@@ -30,6 +30,6 @@ description: 透過 AST 2.0 零鎖單檔大綱（outline）、結構化部位無
 
 - **`-s` 空間過濾預設免填**：`ast find` / `callers` / `impact` 預設自動搜尋全部已索引空間；切勿憑目錄名臆測 `-s <space>`，確需限定空間時先跑 `@{task}("ast.status")` 確認精確空間 ID（如 `project/src`）。
 - **符號定址用雙冒號 `<path>::<fqn>`**：單冒號 `<file>:<symbol>` 會導致解析失敗。
-- **定位檔案後優先 `outline` / `slice`**：勿只連跑多次 `ast find` 後又回頭整檔盲讀大檔。
+- **定位檔案後優先 `outline` / `slice`（且多目標一次合併）**：勿連跑多次單檔查詢後又整檔盲讀大檔；新增或修改公開型別／API 命名前，必先跑 `@{task}("ast.outline") <file>` 核對同檔完整命名譜系，切勿憑單一搜尋片段類推命名。
 - **`--orphans-only` / `callers == 0` 不等於 0 引用**：刪碼前必以 `@{task}("ast.refs")` + `@{locale}("agent_tool.grep_search")` 雙重排雷（POCO、泛型 `<T>`、多型、`[InternalsVisibleTo]`、反射／組態字串）。
 - **遇 `[Partial Siblings]` 加 `-m`（`--merged`）**：一次檢視跨檔 `partial class` 完整成員，避免漏讀姊妹檔。

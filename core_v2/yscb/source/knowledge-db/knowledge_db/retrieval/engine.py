@@ -7,9 +7,9 @@ from dataclasses import dataclass, replace
 import json
 from typing import Literal, Optional
 
-from core.surface.sdk import ProgressEvent, TaskContext
+from core.surface.sdk import ErrorCode, ProgressEvent, TaskContext, YscbError
 
-from ...sdk import RetrievalMode, SearchInput, SearchOutput
+from ...sdk import BatchQueryResult, RetrievalMode, SearchInput, SearchOutput
 from ..config import KnowledgeDBConfig
 from ..embedding.service import (
     EmbeddingService,
@@ -17,7 +17,7 @@ from ..embedding.service import (
     patch_normalized_matrix,
     rank_normalized_matrix,
 )
-from ..formatter.renderer import SearchResultFormatter, select_ranked_groups
+from ..formatter.renderer import AUTO_HARD_CHAR_BUDGET, SearchResultFormatter, select_ranked_groups
 from ..lexical.bm25 import score_bm25_candidates
 from ..lexicon.engine import LexiconIndex
 from ..store.repository import KdbRepository
@@ -346,6 +346,119 @@ class HybridRetrievalEngine:
         self._vector_cache = built
         return built
 
+    def _run_one_query(
+        self,
+        ctx: TaskContext,
+        req: SearchInput,
+        *,
+        raw_query: str,
+        q_vec: tuple[float, ...],
+        use_vectors: bool,
+        vec_cache: Optional[_CachedVectorMatrix],
+        repo: KdbRepository,
+        lexicon: LexiconIndex,
+        space_ids: tuple[str, ...],
+        effective_weights: Mapping[str, float],
+        ftypes: tuple[str, ...],
+        tier: Literal["simple", "preview", "detail"],
+        limit_num: int,
+        char_budget: Optional[int] = None,
+    ) -> BatchQueryResult:
+        sel = infer_query_selector(raw_query, explicit_kinds=req.kind)
+        expanded = lexicon.expand_query(sel.effective_query)
+
+        cands, term_dfs, stats = repo.query_bm25_inputs(
+            terms=tuple(expanded.term_weights.keys()),
+            spaces=space_ids,
+            langs=req.lang,
+            kinds=sel.inferred_kinds,
+            ftypes=ftypes,
+        )
+        bm25_hits = score_bm25_candidates(
+            cands,
+            query_term_weights=expanded.term_weights,
+            base_tokens=expanded.base_tokens,
+            term_doc_freqs=term_dfs,
+            stats=stats,
+            raw_identifier=sel.raw_identifier,
+        )
+
+        sym_pool_cap = max(limit_num * 32, min(max(stats.total_docs, 1), 1000), 60)
+        bm25_top = bm25_hits[:sym_pool_cap]
+
+        vec_hits: tuple[tuple[str, float], ...] = ()
+        if use_vectors and q_vec and vec_cache is not None and vec_cache.symbol_ids:
+            any_match, row_mask = self._get_vector_filter_mask(
+                vec_cache,
+                spaces=space_ids,
+                langs=req.lang,
+                kinds=sel.inferred_kinds,
+                ftypes=ftypes,
+            )
+            if any_match:
+                vec_hits = rank_normalized_matrix(
+                    q_vec,
+                    vec_cache.symbol_ids,
+                    vec_cache.matrix_f32,
+                    top_k=sym_pool_cap,
+                    mask=row_mask,
+                )
+
+        bm25_id_set = {h.symbol_id for h in bm25_top}
+        winner_ids = tuple(
+            dict.fromkeys([
+                *(h.symbol_id for h in bm25_top),
+                *(sid for sid, cos in vec_hits if cos >= VECTOR_ONLY_COSINE_MIN or sid in bm25_id_set),
+            ])
+        )
+        all_sym_map, all_file_spaces = repo.load_symbols_by_ids(
+            winner_ids,
+            include_members=False,
+            include_docstring=(tier != "simple"),
+            preloaded_file_spaces=(vec_cache.file_spaces_map if vec_cache is not None else None),
+        )
+
+        fused = fuse_rrf_rankings(
+            bm25_top,
+            vec_hits,
+            symbols_by_id=all_sym_map,
+            file_spaces_map=all_file_spaces,
+            effective_weights=effective_weights,
+            use_hybrid=bool(use_vectors and q_vec),
+            sym_pool_cap=sym_pool_cap,
+        )
+        ranked_groups = aggregate_file_groups(fused)
+        selected_groups = select_ranked_groups(ranked_groups, limit_spec=req.limit)
+
+        file_uri_map: dict[str, str] = {}
+        if tier != "simple" or req.file_uri:
+            for grp in selected_groups:
+                if grp.spaces:
+                    try:
+                        file_uri_map[grp.file_path] = str(ctx.spaces.resolve_uri(grp.spaces[0], grp.file_path))
+                    except Exception:
+                        file_uri_map[grp.file_path] = f"project://{grp.file_path}"
+                else:
+                    file_uri_map[grp.file_path] = f"project://{grp.file_path}"
+
+        fmt_res = self._formatter.format_groups(
+            ctx.vfs,
+            selected_groups,
+            tier=tier,
+            limit_spec=req.limit,
+            max_snippet_lines=req.max_snippet_lines,
+            include_file_uri=req.file_uri,
+            file_uri_map=file_uri_map,
+            char_budget=char_budget,
+        )
+        return BatchQueryResult(
+            query=raw_query,
+            total=len(fmt_res.groups) + fmt_res.omitted_groups,
+            results=fmt_res.groups,
+            expanded_terms=expanded.expanded_terms,
+            omitted_groups=fmt_res.omitted_groups,
+        )
+
     def search(
         self,
         ctx: TaskContext,
@@ -361,18 +474,26 @@ class HybridRetrievalEngine:
         skip_jit_sync: bool = False,
     ) -> SearchOutput:
         """Execute JIT sync, tolerance evaluation, 4-field BM25 + ONNX RRF, and 3-tier rendering."""
-        raw_query = " ".join(req.query).strip()
+        pos_query = " ".join(req.query).strip()
+        opt_queries = tuple(q.strip() for q in req.queries if q and q.strip())
+        if pos_query and opt_queries:
+            raise YscbError(
+                ErrorCode.CONFIG_INVALID,
+                "Positional <query...> and repeatable -q/--query are mutually exclusive.",
+            )
+        all_queries = opt_queries if opt_queries else ((pos_query,) if pos_query else ())
+        raw_query = all_queries[0] if len(all_queries) == 1 else " | ".join(all_queries)
         tier = _resolve_tier(req)
         effective_spaces = resolve_effective_spaces(ctx, raw_space_weights, single_space=req.space)
         effective_weights = {sp.space_id: sp.weight for sp in effective_spaces}
         space_ids = tuple(sp.space_id for sp in effective_spaces)
 
-        if not raw_query or not effective_spaces:
+        if not all_queries or not effective_spaces:
             wms = repo.read_watermarks()
             acked = int(wms.get(WM_ACKED_AST_GEN, "0") or 0)
             mode: RetrievalMode = "lexical_bm25_only" if (req.lexical_only or not cfg.enable_vector_search) else "lexical_bm25_degraded"
             empty_space_guard = ""
-            if raw_query and not effective_spaces:
+            if all_queries and not effective_spaces:
                 if req.space and req.space.strip():
                     all_spaces = resolve_effective_spaces(ctx, raw_space_weights, single_space=None)
                     if all_spaces:
@@ -421,32 +542,10 @@ class HybridRetrievalEngine:
         use_vectors = want_vectors and tol.use_vectors
         guard_notice = tol.guard_notice
         degraded_notice = tol.degraded_notice
-
-        sel = infer_query_selector(raw_query, explicit_kinds=req.kind)
-        expanded = lexicon.expand_query(sel.effective_query)
         ftypes = _parse_ftypes(req.ftype)
-
-        cands, term_dfs, stats = repo.query_bm25_inputs(
-            terms=tuple(expanded.term_weights.keys()),
-            spaces=space_ids,
-            langs=req.lang,
-            kinds=sel.inferred_kinds,
-            ftypes=ftypes,
-        )
-        bm25_hits = score_bm25_candidates(
-            cands,
-            query_term_weights=expanded.term_weights,
-            base_tokens=expanded.base_tokens,
-            term_doc_freqs=term_dfs,
-            stats=stats,
-            raw_identifier=sel.raw_identifier,
-        )
-
         limit_num = _resolve_fetch_limit(req.limit)
-        sym_pool_cap = max(limit_num * 32, min(max(stats.total_docs, 1), 1000), 60)
-        bm25_top = bm25_hits[:sym_pool_cap]
 
-        vec_hits: tuple[tuple[str, float], ...] = ()
+        q_vecs: tuple[tuple[float, ...], ...] = tuple(() for _ in all_queries)
         vec_cache: Optional[_CachedVectorMatrix] = None
         if use_vectors:
             if not embedding_svc.is_model_loaded:
@@ -458,75 +557,35 @@ class HybridRetrievalEngine:
                         message="Loading ONNX embedding model...",
                     )
                 )
-            q_vec = embedding_svc.embed_query(sel.effective_query)
-            if q_vec:
+            eff_queries = tuple(infer_query_selector(q, explicit_kinds=req.kind).effective_query for q in all_queries)
+            encoded = embedding_svc.embed_queries(eff_queries)
+            if encoded and any(encoded):
+                q_vecs = encoded
                 vec_cache = self._get_or_load_vector_matrix(repo, embedding_svc.model_name)
-                if vec_cache is not None and vec_cache.symbol_ids:
-                    any_match, row_mask = self._get_vector_filter_mask(
-                        vec_cache,
-                        spaces=space_ids,
-                        langs=req.lang,
-                        kinds=sel.inferred_kinds,
-                        ftypes=ftypes,
-                    )
-                    if any_match:
-                        vec_hits = rank_normalized_matrix(
-                            q_vec,
-                            vec_cache.symbol_ids,
-                            vec_cache.matrix_f32,
-                            top_k=sym_pool_cap,
-                            mask=row_mask,
-                        )
             else:
                 use_vectors = False
                 if not guard_notice and not degraded_notice:
                     degraded_notice = DEGRADED_BUSY_NOTICE
 
-        bm25_id_set = {h.symbol_id for h in bm25_top}
-        winner_ids = tuple(
-            dict.fromkeys([
-                *(h.symbol_id for h in bm25_top),
-                *(sid for sid, cos in vec_hits if cos >= VECTOR_ONLY_COSINE_MIN or sid in bm25_id_set),
-            ])
-        )
-        all_sym_map, all_file_spaces = repo.load_symbols_by_ids(
-            winner_ids,
-            include_members=False,
-            include_docstring=(tier != "simple"),
-            preloaded_file_spaces=(vec_cache.file_spaces_map if vec_cache is not None else None),
-        )
-
-        fused = fuse_rrf_rankings(
-            bm25_top,
-            vec_hits,
-            symbols_by_id=all_sym_map,
-            file_spaces_map=all_file_spaces,
-            effective_weights=effective_weights,
-            use_hybrid=use_vectors,
-            sym_pool_cap=sym_pool_cap,
-        )
-        ranked_groups = aggregate_file_groups(fused)
-        selected_groups = select_ranked_groups(ranked_groups, limit_spec=req.limit)
-
-        file_uri_map: dict[str, str] = {}
-        if tier != "simple" or req.file_uri:
-            for grp in selected_groups:
-                if grp.spaces:
-                    try:
-                        file_uri_map[grp.file_path] = str(ctx.spaces.resolve_uri(grp.spaces[0], grp.file_path))
-                    except Exception:
-                        file_uri_map[grp.file_path] = f"project://{grp.file_path}"
-                else:
-                    file_uri_map[grp.file_path] = f"project://{grp.file_path}"
-
-        fmt_res = self._formatter.format_groups(
-            ctx.vfs,
-            selected_groups,
-            tier=tier,
-            limit_spec=req.limit,
-            max_snippet_lines=req.max_snippet_lines,
-            include_file_uri=req.file_uri,
-            file_uri_map=file_uri_map,
+        per_query_budget = max(1200, AUTO_HARD_CHAR_BUDGET // len(all_queries)) if len(all_queries) > 1 else None
+        batch_out = tuple(
+            self._run_one_query(
+                ctx,
+                req,
+                raw_query=q_txt,
+                q_vec=q_vec,
+                use_vectors=use_vectors,
+                vec_cache=vec_cache,
+                repo=repo,
+                lexicon=lexicon,
+                space_ids=space_ids,
+                effective_weights=effective_weights,
+                ftypes=ftypes,
+                tier=tier,
+                limit_num=limit_num,
+                char_budget=per_query_budget,
+            )
+            for q_txt, q_vec in zip(all_queries, q_vecs)
         )
 
         if synced_ast_gen is not None:
@@ -541,15 +600,28 @@ class HybridRetrievalEngine:
         else:
             r_mode = "lexical_bm25_degraded"
 
+        if len(batch_out) == 1:
+            one = batch_out[0]
+            return SearchOutput(
+                query=one.query,
+                tier=tier,
+                retrieval_mode=r_mode,
+                ast_generation=acked,
+                total=one.total,
+                results=one.results,
+                guard_notice=guard_notice,
+                degraded_notice=degraded_notice,
+                expanded_terms=one.expanded_terms,
+                omitted_groups=one.omitted_groups,
+            )
         return SearchOutput(
             query=raw_query,
             tier=tier,
             retrieval_mode=r_mode,
             ast_generation=acked,
-            total=len(fmt_res.groups) + fmt_res.omitted_groups,
-            results=fmt_res.groups,
+            total=sum(b.total for b in batch_out),
+            results=(),
             guard_notice=guard_notice,
             degraded_notice=degraded_notice,
-            expanded_terms=expanded.expanded_terms,
-            omitted_groups=fmt_res.omitted_groups,
+            batch_results=batch_out,
         )

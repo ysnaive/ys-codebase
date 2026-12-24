@@ -494,6 +494,56 @@ class TestEmbeddingOfflineProbeCache(WorkspaceTestFixture):
                 test_case.assertIn("Unknown space 'nonexistent_space_xyz'", out_bad_sp.guard_notice)
                 test_case.assertIn(live_sp_id, out_bad_sp.guard_notice)
                 test_case.assertNotIn("space_weights 為空", out_bad_sp.guard_notice)
+
+                # Repeatable -q/--query mutual exclusion with positional query
+                from core.surface.sdk import ErrorCode, YscbError
+
+                with test_case.assertRaises(YscbError) as err_ctx:
+                    ret_mod.HybridRetrievalEngine().search(
+                        ctx,
+                        sdk_mod.SearchInput(query=("alpha",), queries=("beta",)),
+                        repo=repo,
+                        cfg=cfg_mod.KnowledgeDBConfig(enable_vector_search=False),
+                        embedding_svc=svc,
+                        lexicon=lex_mod.LexiconIndex(()),
+                        raw_space_weights={live_sp_id: 1.0},
+                        doc_types=("readme",),
+                        skip_jit_sync=True,
+                    )
+                test_case.assertEqual(err_ctx.exception.detail.code, ErrorCode.CONFIG_INVALID)
+
+                # Batch multi-query (-q A -q B) renders per-query sections under shared budget
+                out_batch = ret_mod.HybridRetrievalEngine().search(
+                    ctx,
+                    sdk_mod.SearchInput(queries=("alpha_missing_1", "beta_missing_2")),
+                    repo=repo,
+                    cfg=cfg_mod.KnowledgeDBConfig(enable_vector_search=False),
+                    embedding_svc=svc,
+                    lexicon=lex_mod.LexiconIndex(()),
+                    raw_space_weights={live_sp_id: 1.0},
+                    doc_types=("readme",),
+                    skip_jit_sync=True,
+                )
+                test_case.assertEqual(len(out_batch.batch_results), 2)
+                batch_txt = out_batch.render_text()
+                test_case.assertIn("批次查詢 (2 queries", batch_txt)
+                test_case.assertIn("[1/2]", batch_txt)
+                test_case.assertIn("[2/2]", batch_txt)
+
+                # Single -q query returns standard single-query SearchOutput (batch_results empty)
+                out_single_q = ret_mod.HybridRetrievalEngine().search(
+                    ctx,
+                    sdk_mod.SearchInput(queries=("alpha_missing_1",)),
+                    repo=repo,
+                    cfg=cfg_mod.KnowledgeDBConfig(enable_vector_search=False),
+                    embedding_svc=svc,
+                    lexicon=lex_mod.LexiconIndex(()),
+                    raw_space_weights={live_sp_id: 1.0},
+                    doc_types=("readme",),
+                    skip_jit_sync=True,
+                )
+                test_case.assertEqual(out_single_q.batch_results, ())
+                test_case.assertEqual(out_single_q.query, "alpha_missing_1")
                 return {"ok": True}
 
         with self.client(_EmbProbeMod()) as cli:

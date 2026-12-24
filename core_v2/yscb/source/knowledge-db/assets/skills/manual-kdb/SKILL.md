@@ -11,8 +11,8 @@ description: 透過 knowledge-db 2.0 執行跨空間程式碼與文檔混合語�
 
 | 探索 / 治理意圖 | 標準動作（單一反射） | 禁止事項 |
 | :--- | :--- | :--- |
-| **未知檔案／符號名搜尋程式碼與概念** | `@{task}("knowledge-db.search") "<多關鍵詞或概念>" [--limit=8] [-s]` | 嚴禁先用原生全倉 `grep` 盲搜代替語意檢索，亦勿誤加 `--ftype=md` |
-| **未知路徑探索文檔與規格** | `@{task}("knowledge-db.search") "<query>" --ftype=md` | 嚴禁未檢索直接逐檔盲翻目錄 |
+| **多需求批次廣搜（單次 RPC）** | `@{task}("knowledge-db.search") -q "<主題1>" -q "<主題2>" [--limit=6]` | 嚴禁逐條單次輪詢拖長對話輪次（`-q` 與位置參數互斥） |
+| **單一主題跨倉語意檢索** | `@{task}("knowledge-db.search") "<多關鍵詞或概念>" [--ftype=<ext>] [--limit=8] [-s]` | 嚴禁先用原生全倉 `grep` 盲搜代替語意檢索；僅需限定副檔名（如 `py`/`md`）時再加 `--ftype` |
 | **查詢專案專有名詞／縮寫定義** | `@{task}("knowledge-db.means") "<term>" [--exact]` | 嚴禁自行臆測領域縮寫含義 |
 | **維護專案領域詞典（Git 版控）** | `@{task}("knowledge-db.lexicon_add") "<term>" -d "<定義>" [--synonyms ...] [--related ...]` | 嚴禁寫入 `DN-XX` / `DR-XX` 編號紀錄 |
 | **盤點託管／未託管文檔清冊** | `@{task}("knowledge-db.docs_list") [--scope=all\|managed\|unmanaged]` | 嚴禁假設所有 `.md` 皆位於固定 `docs/` 目錄 |
@@ -29,4 +29,5 @@ description: 透過 knowledge-db 2.0 執行跨空間程式碼與文檔混合語�
 ## 3. 常見踩坑指南 (Gotchas)
 
 - **查詢內建 JIT 同步**：日常改碼後直接呼叫 `search` 即可，無須手動先跑 `index`；`clean` 屬 `[GATED]` 破壞性指令，未獲開發者顯式授權嚴禁主動執行。
-- **鎖定座標後再精準讀取**：透過 `search` 取得候選檔案與行區間後，改以區段讀檔或 @{skill}("manual-ast") 工具（`ast outline`／`slice`）精準檢視，避免反覆調用 `-s` 傾倒長文。
+- **鎖定座標後再精準讀取**：透過 `search` 取得候選檔案與行區間後，改以區段讀檔或結構工具精準檢視，避免反覆調用 `-s` 傾倒長文。
+@{slot}("MANUAL_KDB_DOMAIN_GUIDES")

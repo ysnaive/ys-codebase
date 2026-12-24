@@ -104,10 +104,14 @@ class SearchResultFormatter:
         max_snippet_lines: int,
         include_file_uri: bool,
         file_uri_map: Mapping[str, str],
+        char_budget: Optional[int] = None,
     ) -> FormattedSearchGroups:
         """Apply redundancy filtering, score-drop cutoff, and 8,000-char stepped decay."""
         is_auto = limit_spec.strip().lower() == "auto"
         selected_groups = select_ranked_groups(groups, limit_spec=limit_spec)
+        hard_budget = char_budget if char_budget is not None else AUTO_HARD_CHAR_BUDGET
+        enforce_budget = is_auto or (char_budget is not None)
+        min_items = 1 if char_budget is not None else AUTO_MIN_RENDERED_ITEMS
 
         file_lines_cache: dict[str, tuple[str, ...]] = {}
         out_groups: list[FileSearchGroup] = []
@@ -116,7 +120,7 @@ class SearchResultFormatter:
         omitted_groups = 0
 
         for idx, grp in enumerate(selected_groups):
-            if is_auto and char_budget_used >= AUTO_HARD_CHAR_BUDGET and items_rendered >= AUTO_MIN_RENDERED_ITEMS:
+            if enforce_budget and char_budget_used >= hard_budget and items_rendered >= min_items:
                 omitted_groups = len(selected_groups) - idx
                 break
 

@@ -569,20 +569,32 @@ class EmbeddingService:
 
     def embed_query(self, raw_query: str) -> tuple[float, ...]:
         """Preprocess and embed a search query into a unit L2 vector; returns empty tuple if unavailable."""
-        cleaned = preprocess_embedding_text(raw_query)
-        if not cleaned:
+        batch = self.embed_queries((raw_query,))
+        return batch[0] if batch else ()
+
+    def embed_queries(self, raw_queries: Sequence[str]) -> tuple[tuple[float, ...], ...]:
+        """Batch-embed multiple search queries into unit L2 vectors in one ONNX call."""
+        if not raw_queries:
             return ()
+        cleaned_list = [preprocess_embedding_text(q) for q in raw_queries]
+        non_empty_indices = [idx for idx, txt in enumerate(cleaned_list) if txt]
+        if not non_empty_indices:
+            return tuple(() for _ in raw_queries)
         model = self._ensure_loaded_offline()
         if model is None:
             return ()
         try:
             with warnings.catch_warnings():
                 warnings.filterwarnings("ignore", category=UserWarning)
-                for raw_vec in model.embed([cleaned]):
-                    unit = _l2_normalize(tuple(float(v) for v in raw_vec))
-                    if unit:
-                        self._dim = len(unit)
-                    return unit
+                raw_vecs = list(model.embed([cleaned_list[idx] for idx in non_empty_indices]))
         except Exception:
             return ()
-        return ()
+        if len(raw_vecs) != len(non_empty_indices):
+            return ()
+        out: list[tuple[float, ...]] = [() for _ in raw_queries]
+        for idx, raw_vec in zip(non_empty_indices, raw_vecs):
+            unit = _l2_normalize(tuple(float(v) for v in raw_vec))
+            if unit:
+                self._dim = len(unit)
+            out[idx] = unit
+        return tuple(out)

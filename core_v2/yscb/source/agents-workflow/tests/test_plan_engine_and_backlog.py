@@ -1001,3 +1001,41 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             c_closed = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput(selector=batch.plan_rel)))
             self.assertTrue(c_closed.completed)
             self.assertEqual(c_closed.plan_state, "CLOSED")
+
+    @e2e_test
+    @test_timeout(60000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_plan_mutation_emits_frontier_guidance_and_skill_paths(self) -> None:
+        rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
+        new_ref = TaskRef(TaskId("agents-workflow.plan_new"), PlanNewInput, PlanMutationOutput)
+        add_ref = TaskRef(TaskId("agents-workflow.plan_add"), PlanMutateStepsInput, PlanMutationOutput)
+        ins_ref = TaskRef(TaskId("agents-workflow.plan_insert"), PlanMutateStepsInput, PlanMutationOutput)
+
+        with self.client() as cli:
+            assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
+            created = assert_outcome_ok(self, cli.call(new_ref, PlanNewInput(slug="guide_check", steps=("aw.discuss",))))
+            self.assertEqual(created.active_step, "aw.discuss@init")
+            self.assertTrue(any("discuss_init.md" in o for o in created.frontier_outputs))
+            self.assertTrue(any("discuss.md" in g for g in created.frontier_guides))
+            self.assertTrue(any("discuss (" in s and "SKILL.md)" in s for s in created.frontier_skills))
+            rendered_new = created.render_text()
+            self.assertIn("Output: discuss_init.md", rendered_new)
+            self.assertIn("Guide:", rendered_new)
+            self.assertIn("SKILL.md)", rendered_new)
+
+            ins_out = assert_outcome_ok(
+                self, cli.call(ins_ref, PlanMutateStepsInput(nodes=("aw.research@demo",), plan=created.plan_rel))
+            )
+            self.assertEqual(ins_out.active_step, "aw.research-frame@demo")
+            self.assertTrue(any("research.md" in g for g in ins_out.frontier_guides))
+            self.assertTrue(
+                any("plan (" in s and "SKILL.md)" in s for s in ins_out.frontier_skills),
+                f"Expected materialized SKILL.md path in frontier_skills: {ins_out.frontier_skills}",
+            )
+            self.assertIn("SKILL.md)", ins_out.render_text())
+
+            add_out = assert_outcome_ok(
+                self, cli.call(add_ref, PlanMutateStepsInput(nodes=("aw.revision",), plan=created.plan_rel))
+            )
+            self.assertEqual(add_out.active_step, "aw.research-frame@demo")
+            self.assertTrue(bool(add_out.frontier_guides))

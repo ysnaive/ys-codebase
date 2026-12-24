@@ -42,7 +42,18 @@ class DocCheckCategory(Enum):
 class SearchInput:
     """Input DTO for knowledge-db.search / CLI 'yscb kdb search'."""
 
-    query: Annotated[tuple[str, ...], Arg(summary="Search keywords, symbol selector, or natural-language concept")]
+    query: Annotated[
+        tuple[str, ...],
+        Arg(summary="Search keywords, symbol selector, or natural-language concept"),
+    ] = ()
+    queries: Annotated[
+        tuple[str, ...],
+        Option(
+            short="q",
+            long_name="query",
+            summary="Batch multiple independent queries in one call (repeatable; mutually exclusive with positional query)",
+        ),
+    ] = ()
     preview: Annotated[
         bool,
         Option(short="s", summary="Tier 2 preview mode with line-numbered code/doc snippets", group="view"),
@@ -128,6 +139,59 @@ class FileSearchGroup:
 
 
 @dataclass(frozen=True, slots=True)
+class BatchQueryResult:
+    """Per-query result slice inside a repeatable `-q/--query` batch SearchOutput."""
+
+    query: str
+    total: int
+    results: tuple[FileSearchGroup, ...]
+    expanded_terms: tuple[str, ...] = ()
+    omitted_groups: int = 0
+
+
+def _append_rendered_groups(
+    lines: list[str],
+    results: tuple[FileSearchGroup, ...],
+    *,
+    tier: Literal["simple", "preview", "detail"],
+    omitted_groups: int,
+    budget_label: str = "8,000-char auto budget",
+) -> None:
+    for grp in results:
+        uri_tail = f" ({grp.file_uri})" if grp.file_uri else ""
+        sp_tail = f" spaces={list(grp.spaces)}" if (tier == "detail" and grp.spaces) else ""
+        lines.append(f"  {grp.file_path} [{grp.language}, score={grp.total_score:.4f}]{sp_tail}{uri_tail}")
+        for itm in grp.items:
+            sig = f" :: {itm.signature}" if itm.signature else f" :: {itm.name}"
+            lines.append(
+                f"    L{itm.line_number}-L{itm.end_line} [{itm.kind}, {itm.score:.4f}]{sig}"
+            )
+            if tier == "detail":
+                if itm.symbol_id:
+                    lines.append(f"      id: {itm.symbol_id}")
+                if itm.matched_terms:
+                    lines.append(f"      matched_terms: {', '.join(itm.matched_terms)}")
+            if itm.summary and tier in ("preview", "detail"):
+                lines.append(f"      doc: {itm.summary}")
+            if itm.snippet is not None:
+                shown_lines = itm.snippet.code.splitlines()
+                for raw_ln in shown_lines:
+                    lines.append(f"      | {raw_ln}")
+                if itm.snippet.truncated and itm.snippet.full_code_lines is not None:
+                    f_start, f_end = itm.snippet.full_code_lines
+                    omitted = max(1, (f_end - f_start + 1) - len(shown_lines))
+                    lines.append(
+                        f"      | ... [truncated {omitted} lines; "
+                        f"target spans lines {f_start}-{f_end}, use 'yscb ast slice' to view]"
+                    )
+    if omitted_groups > 0:
+        lines.append(
+            f"  ... [omitted {omitted_groups} file group(s) due to {budget_label}; "
+            "pass --limit=<N> to view more]"
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class SearchOutput(HumanRenderable):
     """Output DTO for knowledge-db.search preserving 3-tier token density and [GUARD] notices."""
 
@@ -141,6 +205,7 @@ class SearchOutput(HumanRenderable):
     degraded_notice: str = ""
     expanded_terms: tuple[str, ...] = ()
     omitted_groups: int = 0
+    batch_results: tuple[BatchQueryResult, ...] = ()
 
     def render_text(self) -> str:
         lines: list[str] = []
@@ -148,6 +213,25 @@ class SearchOutput(HumanRenderable):
             lines.append(self.guard_notice)
         if self.degraded_notice:
             lines.append(self.degraded_notice)
+        if self.batch_results:
+            n_q = len(self.batch_results)
+            lines.append(
+                f"[knowledge-db] 批次查詢 ({n_q} queries, tier={self.tier}, "
+                f"mode={self.retrieval_mode}, gen={self.ast_generation}):"
+            )
+            for idx, bq in enumerate(self.batch_results, start=1):
+                if not bq.results:
+                    lines.append(f"=== [{idx}/{n_q}] 查詢 {bq.query!r}: 查無匹配結果 ===")
+                    continue
+                lines.append(f"=== [{idx}/{n_q}] 查詢 {bq.query!r} (命中 {bq.total} 個檔案群組) ===")
+                _append_rendered_groups(
+                    lines,
+                    bq.results,
+                    tier=self.tier,
+                    omitted_groups=bq.omitted_groups,
+                    budget_label="shared batch char budget",
+                )
+            return "\n".join(lines)
         if not self.results:
             lines.append(f"[knowledge-db] 查無匹配結果: {self.query!r} (mode={self.retrieval_mode})")
             return "\n".join(lines)
@@ -155,38 +239,12 @@ class SearchOutput(HumanRenderable):
             f"[knowledge-db] 查詢 {self.query!r} 命中 {self.total} 個檔案群組 "
             f"(tier={self.tier}, mode={self.retrieval_mode}, gen={self.ast_generation}):"
         )
-        for grp in self.results:
-            uri_tail = f" ({grp.file_uri})" if grp.file_uri else ""
-            sp_tail = f" spaces={list(grp.spaces)}" if (self.tier == "detail" and grp.spaces) else ""
-            lines.append(f"  {grp.file_path} [{grp.language}, score={grp.total_score:.4f}]{sp_tail}{uri_tail}")
-            for itm in grp.items:
-                sig = f" :: {itm.signature}" if itm.signature else f" :: {itm.name}"
-                lines.append(
-                    f"    L{itm.line_number}-L{itm.end_line} [{itm.kind}, {itm.score:.4f}]{sig}"
-                )
-                if self.tier == "detail":
-                    if itm.symbol_id:
-                        lines.append(f"      id: {itm.symbol_id}")
-                    if itm.matched_terms:
-                        lines.append(f"      matched_terms: {', '.join(itm.matched_terms)}")
-                if itm.summary and self.tier in ("preview", "detail"):
-                    lines.append(f"      doc: {itm.summary}")
-                if itm.snippet is not None:
-                    shown_lines = itm.snippet.code.splitlines()
-                    for raw_ln in shown_lines:
-                        lines.append(f"      | {raw_ln}")
-                    if itm.snippet.truncated and itm.snippet.full_code_lines is not None:
-                        f_start, f_end = itm.snippet.full_code_lines
-                        omitted = max(1, (f_end - f_start + 1) - len(shown_lines))
-                        lines.append(
-                            f"      | ... [truncated {omitted} lines; "
-                            f"target spans lines {f_start}-{f_end}, use 'yscb ast slice' to view]"
-                        )
-        if self.omitted_groups > 0:
-            lines.append(
-                f"  ... [omitted {self.omitted_groups} file group(s) due to 8,000-char auto budget; "
-                "pass --limit=<N> to view more]"
-            )
+        _append_rendered_groups(
+            lines,
+            self.results,
+            tier=self.tier,
+            omitted_groups=self.omitted_groups,
+        )
         return "\n".join(lines)
 
 
@@ -515,6 +573,7 @@ KDB_INDEX_REF: Final[TaskRef[KdbIndexInput, KdbIndexOutput]] = TaskRef(
 )
 
 __all__: Final[tuple[str, ...]] = (
+    "BatchQueryResult",
     "DocCheckCategory",
     "DocIssueSeverity",
     "DocScopeFilter",

@@ -13,6 +13,11 @@
       "description": "Render registered knowledge-db opt-in spaces and score weights as a Markdown table."
     }
   },
+  "tokens": {
+    "MANUAL_KDB_DOMAIN_GUIDES": {
+      "description": "Domain-specific follow-up rules appended to manual-kdb (e.g. coding AST naming checks)"
+    }
+  },
   "steps": {
     "kdb.sync-docs": {
       "title": "知識庫文檔同步與連結有效性檢核",
@@ -37,12 +42,17 @@
     {
       "token": "AGENTS_SKILL_ROUTING",
       "mode": "below",
-      "const": "| **跨檔程式碼／文檔之多關鍵字與概念語意檢索（未知檔案或精確符號名時先用 `kdb search \"<關鍵詞>\"`，查文檔加 `--ftype=md`）、專案專有名詞釋義（`kdb means`）或託管文檔檢核（`kdb docs check`）** *(調用 `@{locale}(\"agent_tool.view_file\")`、`@{locale}(\"agent_tool.grep_search\")`、目錄搜尋或終端 `find`/`grep` 跨檔探索源碼／文檔前)* | `@{skill}(\"manual-kdb\")` |"
+      "const": "| **跨檔程式碼／文檔之多關鍵字與概念語意檢索（未知檔案或精確符號名時先用 `kdb search`；支援 `-q` 批次多查詢與 `--ftype=<ext>` 副檔名篩選）、專案專有名詞釋義（`kdb means`）或託管文檔檢核（`kdb docs check`）** *(調用 `@{locale}(\"agent_tool.view_file\")`、`@{locale}(\"agent_tool.grep_search\")`、目錄搜尋或終端 `find`/`grep` 跨檔探索源碼／文檔前)* | `@{skill}(\"manual-kdb\")` |"
     },
     {
       "token": "MANUAL_AST_TOOLS",
       "mode": "below",
-      "const": "### Stage 0：跨空間語意定位入口（`knowledge-db`，未知精確符號名或跨多需求排查時必先走此步）\n- **多關鍵字／概念搜碼**（不知精確符號名或檔名、需依問題描述定位原始碼）：直接執行 `@{task}(\"knowledge-db.search\") \"<多關鍵詞或概念>\" [--limit=8]`（**不加 `--ftype=md`**，BM25 + 向量語意混合召回，優於 `grep` 盲搜）；**查文檔／規格**才加 `--ftype=md`；鎖定檔案後再銜接下方 `ast outline / slice / callers / impact` 深入結構分析。\n- 遇未知專案專有名詞或縮寫時，先以 `@{task}(\"knowledge-db.means\") \"<term>\"` 查詞典釋義（詳閱 @{skill}(\"manual-kdb\")）。"
+      "const": "### Stage 0：跨空間語意定位入口（`knowledge-db`，未知精確符號名或跨多需求排查時必先走此步）\n- **多關鍵字／概念廣搜**：先整理全部待查主題，以 `@{task}(\"knowledge-db.search\") -q \"<主題1>\" -q \"<主題2>\" [--limit=8]` 單次批次定位全倉候選檔（單一查詢直接 `@{task}(\"knowledge-db.search\") \"<關鍵詞>\" [--limit=8]`；僅需限定副檔名時再按需加 `--ftype=<ext>`），鎖定檔案後再銜接下方 `ast outline / slice / callers / impact` 深入結構分析。\n- 遇未知專案專有名詞或縮寫時，先以 `@{task}(\"knowledge-db.means\") \"<term>\"` 查詞典釋義（詳閱 @{skill}(\"manual-kdb\")）。"
+    },
+    {
+      "token": "AGENTS_CLI_GUIDE",
+      "mode": "below",
+      "const": "### 知識庫廣搜批次原則 (`knowledge-db`)\n- **多主題先廣搜再深入**：面對多需求或多缺陷排查，先整理全部待查概念詞，以可重複 `-q` 單次批次執行 `@{task}(\"knowledge-db.search\") -q \"<主題1>\" -q \"<主題2>\" --limit=8`（或同輪並發 2～5 條）一次收齊全倉候選檔案座標；`--ftype=<ext>` 僅在明確需限定副檔名（如 `py`／`md`／`cs`）時按需加上。"
     },
     {
       "token": "WORKFLOW_DISCUSS_GUIDES",
@@ -52,7 +62,7 @@
     {
       "token": "PLAN_PREFLIGHT_CHECKS",
       "mode": "below",
-      "const": "- **立項前跨碼庫語意定位與查重**：針對未知檔案或精確符號名之需求／修復項，先並行執行 `@{task}(\"knowledge-db.search\") \"<關鍵詞>\" [--limit=8]`（查設計文檔另加 `--ftype=md`）快速鎖定受影響檔案、既有實作與設計手冊（詳閱 @{skill}(\"manual-kdb\")）。"
+      "const": "- **立項前跨碼庫語意定位與查重**：針對未知檔案或精確符號名之多項需求／修復項，先以 `@{task}(\"knowledge-db.search\") -q \"<主題1>\" -q \"<主題2>\" --limit=8`（需限定副檔名時再按需加 `--ftype=<ext>`）一次鎖定受影響檔案、既有實作與設計手冊（詳閱 @{skill}(\"manual-kdb\")）。"
     },
     {
       "token": "STANDARDS_DOCS_DOMAIN_GUIDES",

@@ -228,6 +228,9 @@ class PlanMutationOutput(HumanRenderable):
     active_step: Optional[str]
     added_or_changed: tuple[str, ...]
     message: str
+    frontier_outputs: tuple[str, ...] = ()
+    frontier_guides: tuple[str, ...] = ()
+    frontier_skills: tuple[str, ...] = ()
 
     def render_text(self) -> str:
         lines = [self.message]
@@ -235,6 +238,12 @@ class PlanMutationOutput(HumanRenderable):
             lines.append(f"  Frontier: {self.active_step}")
         if self.added_or_changed:
             lines.append("  Steps: " + ", ".join(self.added_or_changed))
+        for out_item in self.frontier_outputs:
+            lines.append(f"  Output: {out_item}")
+        if self.frontier_guides:
+            lines.append("  Guide: " + ", ".join(self.frontier_guides))
+        if self.frontier_skills:
+            lines.append("  Skills: " + ", ".join(self.frontier_skills))
         return "\n".join(lines)
 
 
@@ -861,11 +870,15 @@ def run_plan_new(ctx: TaskContext, req: PlanNewInput) -> PlanMutationOutput:
     if not req.no_active:
         write_active_plan_rel(ctx, plan_rel)
     f_idx = _active_frontier_index(norm_steps)
+    out_hints, guide_hints, skill_hints = _resolve_active_frontier_guidance(ctx, aw_cfg, norm_steps, f_idx, step_specs)
     return PlanMutationOutput(
         plan_rel=plan_rel,
         active_step=norm_steps[f_idx].instance_id if f_idx is not None else None,
         added_or_changed=tuple(s.instance_id for s in norm_steps),
         message=f"Created plan '{plan_rel}'.",
+        frontier_outputs=out_hints,
+        frontier_guides=guide_hints,
+        frontier_skills=skill_hints,
     )
 
 
@@ -892,11 +905,15 @@ def run_plan_add(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutationOut
     )
     _write_plan_ledger(ctx, plan_u, updated)
     f_idx = _active_frontier_index(norm_steps)
+    out_hints, guide_hints, skill_hints = _resolve_active_frontier_guidance(ctx, aw_cfg, norm_steps, f_idx, step_specs)
     return PlanMutationOutput(
         plan_rel=rel,
         active_step=norm_steps[f_idx].instance_id if f_idx is not None else None,
         added_or_changed=tuple(s.instance_id for s in prepared),
         message=f"Appended {len(prepared)} step(s) to '{rel}'.",
+        frontier_outputs=out_hints,
+        frontier_guides=guide_hints,
+        frontier_skills=skill_hints,
     )
 
 
@@ -929,11 +946,15 @@ def run_plan_insert(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutation
     )
     _write_plan_ledger(ctx, plan_u, updated)
     next_f = _active_frontier_index(norm_steps)
+    out_hints, guide_hints, skill_hints = _resolve_active_frontier_guidance(ctx, aw_cfg, norm_steps, next_f, step_specs)
     return PlanMutationOutput(
         plan_rel=rel,
         active_step=norm_steps[next_f].instance_id if next_f is not None else None,
         added_or_changed=tuple(s.instance_id for s in prepared),
         message=f"Inserted {len(prepared)} step(s) ahead of frontier in '{rel}'.",
+        frontier_outputs=out_hints,
+        frontier_guides=guide_hints,
+        frontier_skills=skill_hints,
     )
 
 
@@ -1113,7 +1134,7 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
             )
             continue
 
-        out_hints, guide_hints, skill_hints = _resolve_frontier_guidance(ctx, aw_cfg, spec)
+        out_hints, guide_hints, skill_hints = _resolve_frontier_guidance(ctx, aw_cfg, spec, step_files=st.files)
         prior_done = sum(1 for s in cur_steps if s.state in ("passed", "skipped"))
         if verdict == "NOT_STARTED" and passed_now:
             msg = f"Advanced {len(passed_now)} step(s); next frontier '{st.instance_id}' is ready to start."
@@ -1419,20 +1440,40 @@ def _filter_live_skill_hints(
             aw_cfg.skill_prefix,
             aw_cfg.skill_postfix,
         )
-        kept = [
-            sid
-            for sid in raw_skills
-            if ctx.vfs.exists(target_spec.skills_dir.join(eff_names.get(sid, sid)).join("SKILL.md"))
-        ]
+        kept: list[str] = []
+        for sid in raw_skills:
+            skill_md_u = target_spec.skills_dir.join(eff_names.get(sid, sid)).join("SKILL.md")
+            if ctx.vfs.exists(skill_md_u):
+                disp_path = _display_uri_rel_to_project(ctx, skill_md_u)
+                kept.append(f"{sid} ({disp_path})")
         return tuple(kept)
     except (ValueError, YscbError):
         return tuple(raw_skills)
+
+
+def _resolve_active_frontier_guidance(
+    ctx: TaskContext,
+    aw_cfg: AwConfig,
+    steps: Sequence[LedgerStepSnapshot],
+    f_idx: Optional[int],
+    step_specs: Mapping[str, StepSpec],
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Resolve Output / Guide / Skills hints for the active frontier step if registered."""
+    if f_idx is None:
+        return ((), (), ())
+    st = steps[f_idx]
+    spec = step_specs.get(st.step_id)
+    if spec is None:
+        return ((), (), ())
+    return _resolve_frontier_guidance(ctx, aw_cfg, spec, step_files=st.files)
 
 
 def _resolve_frontier_guidance(
     ctx: TaskContext,
     aw_cfg: AwConfig,
     spec: StepSpec,
+    *,
+    step_files: Sequence[str] = (),
 ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """Build actionable Output / Guide / Skills hints for the current frontier step."""
     out_hints: list[str] = []
@@ -1442,6 +1483,8 @@ def _resolve_frontier_guidance(
             out_hints.append(f"{o.path} (template: {tpl_disp})")
         else:
             out_hints.append(o.path)
+    if not out_hints and step_files:
+        out_hints.extend(step_files)
     guide_hints = tuple(_resolve_doc_ref_display(ctx, aw_cfg, d) for d in spec.refs.docs)
     skill_hints = _filter_live_skill_hints(ctx, aw_cfg, spec.refs.skills)
     return (tuple(out_hints), guide_hints, skill_hints)

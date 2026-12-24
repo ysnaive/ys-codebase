@@ -41,6 +41,10 @@ manual-yscb-cli 執行前檢核表：
   - **工作流不可逆操作**：`@{task}("agents-workflow.plan_override")`、`@{task}("agents-workflow.plan_archive")`
   - **發布、清理與底層運維**：正式發布打包（@{if.begin}(module="dev")`@{task}("dev.release")`@{if.else}()`dev release`@{if.end}()）、快取與產物抹除（`* clean`）、所有 `op-*` 或 `--force-reset` 類破壞性指令
 
+## 4. 批次集成與並發優先原則 (Batch & Concurrency First)
+
+- **減少逐條輪詢**：面對多需求或多目標唯讀探索，優先順序為 **① 單指令原生多目標／批次參數（如 `<files...>`、`<targets...>`、可重複 `-q`）→ ② 同輪並發 2～5 條獨立唯讀指令**，避免逐條單次往返拖長對話輪次與快取重送成本；各領域查詢策略遵循下方模組注入指引。
+
 @{slot}("AGENTS_CLI_GUIDE")
 
 ---
