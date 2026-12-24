@@ -532,3 +532,112 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertTrue(q_since_hi.ok and q_since_hi.value is not None)
             self.assertEqual(q_since_hi.value.total_matched, 0)
             self.assertEqual(len(q_since_hi.value.nodes), 0)
+
+    @requires(TestRequirement.ISOLATED_SANDBOX)
+    def test_cli_ux_like_escape_bare_name_progressive_disclosure_and_invalid_space(self) -> None:
+        _configure_l1_query_space(self.sandbox.yscb_root)
+        p = self.sandbox.project_dir / "ux"
+        p.mkdir(parents=True, exist_ok=True)
+        long_doc = "A" * 140
+        (p / "alpha.py").write_text(
+            f"class FakeFilesystem:\n"
+            f'    """{long_doc}"""\n'
+            f"    def exists(self) -> bool:\n"
+            f"        return True\n\n"
+            f"class WidgetBox:\n"
+            f"    def __init__(self) -> None:\n"
+            f"        self._filesystem = None\n"
+            f"    def render(self) -> int:\n"
+            f"        return 1\n"
+            f"    def close(self) -> None:\n"
+            f"        pass\n"
+            f"    def unused_leaf(self) -> None:\n"
+            f"        pass\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (p / "beta.py").write_text(
+            "from ux.alpha import WidgetBox\n\n"
+            "class Other:\n"
+            "    def render(self) -> int:\n"
+            "        return 2\n\n"
+            "def driver() -> int:\n"
+            "    box1 = WidgetBox()\n"
+            "    box2 = WidgetBox()\n"
+            "    x = len([1, 2])\n"
+            "    return box1.render() + box2.render() + x\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        with self.client() as cli:
+            # 1) LIKE wildcard '_' escaped + bare query matches s.name only (not s.fqn children)
+            q_under = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="_filesystem"))
+            self.assertTrue(q_under.ok and q_under.value is not None)
+            self.assertEqual([n.name for n in q_under.value.nodes], ["_filesystem"])
+
+            q_bare = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="WidgetBox"))
+            self.assertTrue(q_bare.ok and q_bare.value is not None)
+            self.assertEqual([n.name for n in q_bare.value.nodes], ["WidgetBox"])
+
+            q_qual = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="WidgetBox."))
+            self.assertTrue(q_qual.ok and q_qual.value is not None)
+            self.assertGreaterEqual(q_qual.value.total_matched, 4)
+
+            # 2) Progressive disclosure when truncated by limit
+            q_trunc = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="", limit=2))
+            self.assertTrue(q_trunc.ok and q_trunc.value is not None)
+            txt_trunc = q_trunc.value.render_text()
+            self.assertIn("showing 2 of", txt_trunc)
+            self.assertIn("Top files by hits:", txt_trunc)
+            self.assertIn("yscb ast outline <file>", txt_trunc)
+
+            # 3) Unknown -s space emits explicit [WARNING] with available spaces (find + callers)
+            q_bad_sp = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="WidgetBox", spaces=("pyfakefs",)))
+            self.assertTrue(q_bad_sp.ok and q_bad_sp.value is not None)
+            self.assertEqual(q_bad_sp.value.total_matched, 0)
+            self.assertIn("[WARNING] Unknown space(s): pyfakefs", q_bad_sp.value.render_text())
+            self.assertIn("project/source", q_bad_sp.value.render_text())
+
+            c_bad_sp = cli.call("ast.callers", {"seeds": ("WidgetBox",), "spaces": ("pyfakefs",)}, output_type=TraverseEdgesOutput)
+            self.assertTrue(c_bad_sp.ok and c_bad_sp.value is not None)
+            self.assertIn("[WARNING] Unknown space(s): pyfakefs", c_bad_sp.value.render_text())
+
+            # 4) 0-relation explicit message & multi-call-site collapse + --limit exposure
+            c_zero = cli.call("ast.callers", {"seeds": ("WidgetBox.unused_leaf",)}, output_type=TraverseEdgesOutput)
+            self.assertTrue(c_zero.ok and c_zero.value is not None)
+            self.assertIn("(0 matching relations found)", c_zero.value.render_text())
+
+            c_multi = cli.call("ast.callers", {"seeds": ("WidgetBox",), "limit": 50}, output_type=TraverseEdgesOutput)
+            self.assertTrue(c_multi.ok and c_multi.value is not None)
+            txt_multi = c_multi.value.render_text()
+            self.assertIn("Reached: 1 symbols across 1 files:", txt_multi)
+            self.assertIn("L8, L9", txt_multi)
+
+            # 5) Unresolved filter does not explode on unrelated builtins when ref_field_names is empty
+            u_res = cli.call(
+                AST_TRAVERSE_EDGES_REF,
+                TraverseEdgesInput(
+                    seeds=("WidgetBox",),
+                    direction=TraverseDirection.IN,
+                    edge_kinds=(EdgeKind.CALLS,),
+                    status_filter=ResolutionStatus.UNRESOLVED,
+                    limit=5,
+                ),
+            )
+            self.assertTrue(u_res.ok and u_res.value is not None)
+            self.assertFalse(any(e.target_expr == "len" for e in u_res.value.edges))
+
+            # 6) Outline caps long doc_summary & slice formats ambiguous candidates line-by-line
+            ol = cli.call(AST_OUTLINE_REF, OutlineInput(files=("ux/alpha.py",)))
+            self.assertTrue(ol.ok and ol.value is not None)
+            ol_txt = ol.value.render_text()
+            self.assertIn("…", ol_txt)
+            self.assertNotIn("A" * 120, ol_txt)
+
+            sl_amb = cli.call(AST_SLICE_PARTS_REF, SlicePartsInput(targets=("render",)))
+            self.assertTrue(sl_amb.ok and sl_amb.value is not None)
+            sl_txt = sl_amb.value.render_text()
+            self.assertIn("Ambiguous selector 'render'", sl_txt)
+            self.assertIn("\n  - ", sl_txt)
+            self.assertIn("Hint: re-run with '<file>::<fqn>'.", sl_txt)

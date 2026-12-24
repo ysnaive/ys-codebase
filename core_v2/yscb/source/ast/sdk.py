@@ -7,7 +7,7 @@ orthogonal TaskRef descriptors, and the `AST_INDEX_UPDATED_EVENT` contract.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 import re
@@ -695,6 +695,31 @@ class FileOutline:
     error: str = ""
 
 
+_AST_DOC_SUMMARY_MAX_CHARS: Final[int] = 100
+_AST_RENDER_CHAR_BUDGET: Final[int] = 8000
+_AST_RENDER_MIN_ITEMS: Final[int] = 10
+
+
+def _truncate_doc_summary(text: str, max_chars: int = _AST_DOC_SUMMARY_MAX_CHARS) -> str:
+    """Collapse whitespace and bound rendered doc summaries to prevent verbose comment bloat."""
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def _format_top_files_summary(file_counts: Sequence[tuple[str, int]], *, max_files: int = 8) -> str:
+    """Format compact per-file hit counts for progressive disclosure footers."""
+    if not file_counts:
+        return ""
+    shown = file_counts[:max_files]
+    parts = [f"{fp} ({cnt})" for fp, cnt in shown]
+    extra = len(file_counts) - len(shown)
+    if extra > 0:
+        parts.append(f"+{extra} more files")
+    return ", ".join(parts)
+
+
 def _render_outline_nodes(nodes: tuple[OutlineNode, ...], indent: int, merged: bool, out: list[str]) -> None:
     pad = "  " * indent
     for node in nodes:
@@ -710,7 +735,9 @@ def _render_outline_nodes(nodes: tuple[OutlineNode, ...], indent: int, merged: b
             loc = f"[L{node.span.start_line}-L{node.span.end_line}]"
         out.append(f"{pad}{display_label} {loc}{mod_str}")
         if node.doc_summary:
-            out.append(f"{pad}  doc: {node.doc_summary}")
+            doc_txt = _truncate_doc_summary(node.doc_summary)
+            if doc_txt:
+                out.append(f"{pad}  doc: {doc_txt}")
         if not merged and node.partial_siblings:
             sibs = ", ".join(
                 f"{s.file_path} L{s.start_line}-L{s.end_line} ({s.member_count} members)"
@@ -739,7 +766,9 @@ class OutlineOutput(HumanRenderable, ExitCodeProvider):
                 lines.append(f"  [ERROR] {f.error}")
                 continue
             if f.module_doc_summary:
-                lines.append(f"  doc: {f.module_doc_summary}")
+                mod_doc = _truncate_doc_summary(f.module_doc_summary)
+                if mod_doc:
+                    lines.append(f"  doc: {mod_doc}")
             _render_outline_nodes(f.nodes, 1, f.merged, lines)
         return "\n".join(lines)
 
@@ -973,7 +1002,7 @@ class QueryNodesInput:
         Option(summary="Return only symbols in files updated after this ast_generation"),
     ] = None
     sync: Annotated[bool, Option(summary="Force full catch-up sync before querying")] = False
-    limit: Annotated[int, Option(summary="Maximum returned symbols (0 returns all matches)")] = 100
+    limit: Annotated[int, Option(summary="Maximum returned symbols (0 returns all matches)")] = 50
     offset: Annotated[int, Option(summary="Pagination offset")] = 0
 
 
@@ -998,9 +1027,12 @@ class QueryNodesOutput(HumanRenderable):
     pending_dirty_files: int
     total_matched: int
     nodes: tuple[SymbolNode, ...]
+    offset: int = 0
+    file_hit_counts: tuple[tuple[str, int], ...] = ()
+    warnings: tuple[str, ...] = ()
 
     def render_text(self) -> str:
-        lines: list[str] = []
+        lines: list[str] = list(self.warnings)
         if self.is_stale:
             lines.append(
                 f"[STALE SNAPSHOT: gen={self.ast_generation}, {self.pending_dirty_files} dirty files pending; pass --sync to catch up]"
@@ -1010,17 +1042,50 @@ class QueryNodesOutput(HumanRenderable):
         grouped: dict[str, list[SymbolNode]] = {}
         for node in self.nodes:
             grouped.setdefault(node.file_path, []).append(node)
+        char_used = sum(len(ln) + 1 for ln in lines)
+        rendered_count = 0
+        budget_stopped = False
+        omitted_in_page: list[tuple[str, int]] = []
         for fpath in sorted(grouped.keys()):
-            lines.append(f"  {fpath}")
-            for node in sorted(grouped[fpath], key=lambda n: (n.span.start_line, n.span.start_byte)):
+            file_nodes = sorted(grouped[fpath], key=lambda n: (n.span.start_line, n.span.start_byte))
+            if budget_stopped:
+                omitted_in_page.append((fpath, len(file_nodes)))
+                continue
+            header_ln = f"  {fpath}"
+            file_lines: list[str] = []
+            for idx, node in enumerate(file_nodes):
+                if rendered_count >= _AST_RENDER_MIN_ITEMS and char_used >= _AST_RENDER_CHAR_BUDGET:
+                    budget_stopped = True
+                    omitted_in_page.append((fpath, len(file_nodes) - idx))
+                    break
                 vis = _symbol_visibility(node)
                 label = _symbol_signature_or_fqn(node)
                 display_label = label if label.startswith(f"{node.kind} ") else f"{node.kind} {label}"
                 lc = f" ({node.span.line_count} lines)" if node.span.line_count > 1 else ""
-                doc_part = f" — {node.doc_summary}" if node.doc_summary else ""
-                lines.append(
-                    f"    L{node.span.start_line}-L{node.span.end_line}{lc}: {display_label} ({vis}){doc_part}"
-                )
+                doc_short = _truncate_doc_summary(node.doc_summary) if node.doc_summary else ""
+                doc_part = f" — {doc_short}" if doc_short else ""
+                entry_ln = f"    L{node.span.start_line}-L{node.span.end_line}{lc}: {display_label} ({vis}){doc_part}"
+                file_lines.append(entry_ln)
+                char_used += len(entry_ln) + 1
+                rendered_count += 1
+            if file_lines:
+                lines.append(header_ln)
+                char_used += len(header_ln) + 1
+                lines.extend(file_lines)
+        if rendered_count < self.total_matched:
+            offset_note = f", offset={self.offset}" if self.offset > 0 else ""
+            budget_note = "; 8,000-char render budget reached" if budget_stopped else ""
+            lines.append(f"... [showing {rendered_count} of {self.total_matched} symbols{offset_note}{budget_note}]")
+            top_files = (
+                self.file_hit_counts
+                if self.file_hit_counts
+                else tuple(sorted(omitted_in_page, key=lambda kv: (-kv[1], kv[0])))
+            )
+            if top_files:
+                lines.append(f"  Top files by hits: {_format_top_files_summary(top_files)}")
+            lines.append(
+                "  Hint: drill down with 'yscb ast outline <file>' or 'yscb ast find \"<query>\" -f <file>' (or pass --limit/--offset)."
+            )
         return "\n".join(lines)
 
 
@@ -1048,7 +1113,27 @@ class TraverseEdgesInput:
         Option(summary="Optional edge status filter (e.g. 'unresolved' to audit broken calls)"),
     ] = None
     sync: Annotated[bool, Option(summary="Force full catch-up sync before traversal")] = False
-    limit: Annotated[int, Option(summary="Maximum reached nodes")] = 200
+    limit: Annotated[int, Option(summary="Maximum reached nodes (0 for config max)")] = 50
+
+
+def _format_node_edge_note(rel_list: Sequence[RelationEdge]) -> str:
+    """Collapse multiple call/reference sites for the same node onto one concise bracket note."""
+    if not rel_list:
+        return ""
+    first_e = rel_list[0]
+    src_name = first_e.source_file.rsplit("/", 1)[-1]
+    seen_lines: list[int] = []
+    for e in rel_list:
+        if e.kind == first_e.kind and e.source_file == first_e.source_file and e.span.start_line not in seen_lines:
+            seen_lines.append(e.span.start_line)
+    if len(seen_lines) <= 1:
+        line_str = f"L{first_e.span.start_line}"
+    else:
+        shown = ", ".join(f"L{ln}" for ln in seen_lines[:5])
+        extra = len(seen_lines) - 5
+        line_str = f"{shown} (+{extra} more)" if extra > 0 else shown
+    snip = f" `{first_e.snippet}`" if first_e.snippet else ""
+    return f" [{first_e.kind.value} @ {src_name}:{line_str}{snip}]"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1073,6 +1158,8 @@ class TraverseEdgesOutput(HumanRenderable, ExitCodeProvider):
     edges: tuple[RelationEdge, ...] = ()
     polymorphic_implementations: Mapping[str, tuple[SymbolNode, ...]] = field(default_factory=dict)
     truncated: bool = False
+    total_edges: int = 0
+    warnings: tuple[str, ...] = ()
 
     def exit_code(self) -> int:
         if self.resolution_status in (ResolutionStatus.NOT_FOUND, ResolutionStatus.AMBIGUOUS):
@@ -1080,7 +1167,7 @@ class TraverseEdgesOutput(HumanRenderable, ExitCodeProvider):
         return 0
 
     def render_text(self) -> str:
-        lines: list[str] = []
+        lines: list[str] = list(self.warnings)
         if self.is_stale:
             lines.append(
                 f"[STALE SNAPSHOT: gen={self.ast_generation}, {self.pending_dirty_files} dirty files pending; pass --sync to catch up]"
@@ -1089,53 +1176,97 @@ class TraverseEdgesOutput(HumanRenderable, ExitCodeProvider):
             lines.append(
                 f"[AMBIGUOUS] Matched {len(self.ambiguous_candidates)} unrelated symbols across types/files (exit_code=1):"
             )
-            for cand in self.ambiguous_candidates:
+            for cand in self.ambiguous_candidates[:20]:
                 vis = _symbol_visibility(cand)
                 lines.append(
                     f"  - {cand.id} [L{cand.span.start_line}-L{cand.span.end_line}] ({cand.kind}, {vis})"
                 )
+            if len(self.ambiguous_candidates) > 20:
+                lines.append(f"  ... (+{len(self.ambiguous_candidates) - 20} more candidates)")
             lines.append("Hint: Re-run with an explicit scope or file prefix, e.g. '<file>::<fqn>'.")
             return "\n".join(lines)
         if self.resolution_status == ResolutionStatus.NOT_FOUND:
             lines.append(f"[NOT_FOUND] No matching symbol found (gen={self.ast_generation}, exit_code=1).")
             return "\n".join(lines)
         if not self.layers and self.edges and all(e.status == ResolutionStatus.UNRESOLVED for e in self.edges):
-            lines.append(f"Unresolved incoming/outgoing edges check (gen={self.ast_generation}):")
+            tot_e = self.total_edges if self.total_edges > len(self.edges) else len(self.edges)
+            lines.append(f"Unresolved incoming/outgoing edges check (gen={self.ast_generation}, total={tot_e}):")
+            char_used = sum(len(ln) + 1 for ln in lines)
+            shown_e = 0
+            budget_cut = False
             for edge in self.edges:
+                if shown_e >= _AST_RENDER_MIN_ITEMS and char_used >= _AST_RENDER_CHAR_BUDGET:
+                    budget_cut = True
+                    break
                 snip = f" `{edge.snippet}`" if edge.snippet else ""
-                lines.append(f"  [{edge.status.value}] {edge.source_id} [L{edge.span.start_line}]")
-                lines.append(f"    {edge.kind.value}{snip} -> target_expr={edge.target_expr!r} (status={edge.status.value})")
+                l1 = f"  [{edge.status.value}] {edge.source_id} [L{edge.span.start_line}]"
+                l2 = f"    {edge.kind.value}{snip} -> target_expr={edge.target_expr!r} (status={edge.status.value})"
+                lines.extend((l1, l2))
+                char_used += len(l1) + len(l2) + 2
+                shown_e += 1
+            if self.truncated or budget_cut or shown_e < tot_e:
+                b_note = "; 8,000-char render budget reached" if budget_cut else ""
+                lines.append(f"  [TRUNCATED: showing {shown_e} of {tot_e} unresolved edges{b_note}; pass --limit=<N> or -s <space>]")
             return "\n".join(lines)
         for seed in self.seed_nodes:
             lines.append(f"Seed: {seed.id} [L{seed.span.start_line}-L{seed.span.end_line}] (gen={self.ast_generation})")
+        total_reached = sum(len(layer.nodes) for layer in self.layers)
+        if total_reached == 0:
+            lines.append("  (0 matching relations found)")
+            return "\n".join(lines)
+        total_files = len({n.file_path for layer in self.layers for n in layer.nodes})
+        lines.append(f"Reached: {total_reached} symbols across {total_files} files:")
         edges_by_node: dict[str, list[RelationEdge]] = {}
         for edge in self.edges:
             edges_by_node.setdefault(edge.source_id, []).append(edge)
             for tid in edge.resolved_target_ids:
                 edges_by_node.setdefault(tid, []).append(edge)
+        char_used = sum(len(ln) + 1 for ln in lines)
+        rendered_nodes = 0
+        budget_stopped = False
+        omitted_files: dict[str, int] = {}
         for layer in self.layers:
             grouped: dict[str, list[SymbolNode]] = {}
             for node in layer.nodes:
                 grouped.setdefault(node.file_path, []).append(node)
             for fpath in sorted(grouped.keys()):
-                lines.append(f"  [depth={layer.depth}] {fpath}")
-                for node in sorted(grouped[fpath], key=lambda n: (n.span.start_line, n.span.start_byte)):
+                fnodes = sorted(grouped[fpath], key=lambda n: (n.span.start_line, n.span.start_byte))
+                if budget_stopped:
+                    omitted_files[fpath] = omitted_files.get(fpath, 0) + len(fnodes)
+                    continue
+                file_lines: list[str] = []
+                for idx, node in enumerate(fnodes):
+                    if rendered_nodes >= _AST_RENDER_MIN_ITEMS and char_used >= _AST_RENDER_CHAR_BUDGET:
+                        budget_stopped = True
+                        omitted_files[fpath] = omitted_files.get(fpath, 0) + (len(fnodes) - idx)
+                        break
                     label = _symbol_signature_or_fqn(node)
-                    rel_list = edges_by_node.get(node.id, ())
-                    edge_note = ""
-                    if rel_list:
-                        first_e = rel_list[0]
-                        src_name = first_e.source_file.rsplit("/", 1)[-1]
-                        snip = f" `{first_e.snippet}`" if first_e.snippet else ""
-                        edge_note = f" [{first_e.kind.value} @ {src_name}:L{first_e.span.start_line}{snip}]"
-                    lines.append(f"    L{node.span.start_line}: {label}{edge_note}")
+                    edge_note = _format_node_edge_note(edges_by_node.get(node.id, ()))
+                    entry_ln = f"    L{node.span.start_line}: {label}{edge_note}"
+                    file_lines.append(entry_ln)
+                    char_used += len(entry_ln) + 1
+                    rendered_nodes += 1
                     impls = self.polymorphic_implementations.get(node.id, ())
                     if impls:
-                        lines.append(f"      [Implementations: {len(impls)}]")
+                        hdr_i = f"      [Implementations: {len(impls)}]"
+                        file_lines.append(hdr_i)
+                        char_used += len(hdr_i) + 1
                         for impl in impls:
-                            lines.append(f"        - {impl.id} [L{impl.span.start_line}-L{impl.span.end_line}]")
-        if self.truncated:
-            lines.append("  [TRUNCATED: traversal limit reached]")
+                            iln = f"        - {impl.id} [L{impl.span.start_line}-L{impl.span.end_line}]"
+                            file_lines.append(iln)
+                            char_used += len(iln) + 1
+                if file_lines:
+                    grp_hdr = f"  [depth={layer.depth}] {fpath}"
+                    lines.append(grp_hdr)
+                    char_used += len(grp_hdr) + 1
+                    lines.extend(file_lines)
+        if self.truncated or budget_stopped:
+            b_note = "; 8,000-char render budget reached" if budget_stopped else "; traversal limit reached"
+            lines.append(f"  [TRUNCATED: showing {rendered_nodes} of {total_reached} symbols{b_note}]")
+            if omitted_files:
+                top_omitted = sorted(omitted_files.items(), key=lambda kv: (-kv[1], kv[0]))
+                lines.append(f"  Omitted files: {_format_top_files_summary(top_omitted)}")
+            lines.append("  Hint: pass --limit=<N>, -s <space>, or run 'yscb ast outline <file>' to inspect specific files.")
         return "\n".join(lines)
 
 

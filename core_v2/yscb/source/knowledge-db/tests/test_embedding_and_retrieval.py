@@ -475,6 +475,25 @@ class TestEmbeddingOfflineProbeCache(WorkspaceTestFixture):
                     doc_types=("readme",),
                 )
                 test_case.assertEqual(out_blank.guard_notice, "")
+
+                # Invalid --space when valid spaces exist emits Unknown space guard with available spaces
+                live_spaces = ctx.spaces.list_spaces()
+                test_case.assertGreater(len(live_spaces), 0)
+                live_sp_id = str(live_spaces[0].space_id)
+                out_bad_sp = ret_mod.HybridRetrievalEngine().search(
+                    ctx,
+                    sdk_mod.SearchInput(query=("hello",), space="nonexistent_space_xyz"),
+                    repo=repo,
+                    cfg=cfg_mod.KnowledgeDBConfig(enable_vector_search=False),
+                    embedding_svc=svc,
+                    lexicon=lex_mod.LexiconIndex(()),
+                    raw_space_weights={live_sp_id: 1.0},
+                    doc_types=("readme",),
+                )
+                test_case.assertEqual(out_bad_sp.total, 0)
+                test_case.assertIn("Unknown space 'nonexistent_space_xyz'", out_bad_sp.guard_notice)
+                test_case.assertIn(live_sp_id, out_bad_sp.guard_notice)
+                test_case.assertNotIn("space_weights 為空", out_bad_sp.guard_notice)
                 return {"ok": True}
 
         with self.client(_EmbProbeMod()) as cli:

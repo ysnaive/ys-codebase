@@ -28,6 +28,7 @@ description: 透過 AST 2.0 零鎖單檔大綱（outline）、結構化部位無
 
 ## 3. 常見踩坑指南 (Gotchas)
 
+- **`-s` 空間過濾預設免填**：`ast find` / `callers` / `impact` 預設自動搜尋全部已索引空間；切勿憑目錄名臆測 `-s <space>`，確需限定空間時先跑 `@{task}("ast.status")` 確認精確空間 ID（如 `project/src`）。
 - **符號定址用雙冒號 `<path>::<fqn>`**：單冒號 `<file>:<symbol>` 會導致解析失敗。
 - **定位檔案後優先 `outline` / `slice`**：勿只連跑多次 `ast find` 後又回頭整檔盲讀大檔。
 - **`--orphans-only` / `callers == 0` 不等於 0 引用**：刪碼前必以 `@{task}("ast.refs")` + `@{locale}("agent_tool.grep_search")` 雙重排雷（POCO、泛型 `<T>`、多型、`[InternalsVisibleTo]`、反射／組態字串）。

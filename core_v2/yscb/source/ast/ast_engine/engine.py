@@ -68,6 +68,39 @@ def _escape_sql_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _validate_requested_spaces(
+    registry: GrammarRegistry,
+    cfg: AstConfig,
+    req_spaces: Sequence[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Validate explicit -s/--spaces against configured L1 spaces, returning (matched, warnings)."""
+    avail = normalize_space_ids((), fallback=registry.spaces or cfg.default_spaces)
+    if not req_spaces:
+        return (avail, ())
+    norm_req = normalize_space_ids(req_spaces, fallback=())
+    matched: list[str] = []
+    unknown: list[str] = []
+    for sp in norm_req:
+        union_sp = f"/{sp.split('/', 1)[1]}" if ("/" in sp and not sp.startswith("/")) else ""
+        is_hit = (
+            sp in avail
+            or (sp.startswith("/") and any(a.endswith(sp) for a in avail))
+            or (bool(union_sp) and union_sp in avail)
+        )
+        if is_hit:
+            matched.append(sp)
+        else:
+            unknown.append(sp.lstrip("/") if sp.startswith("/") and sp not in req_spaces else sp)
+    if not unknown:
+        return (tuple(matched), ())
+    avail_str = ", ".join(avail) if avail else "(none configured)"
+    warn = (
+        f"[WARNING] Unknown space(s): {', '.join(unknown)}. "
+        f"Available spaces: {avail_str} (omit -s to search all spaces)."
+    )
+    return (tuple(matched), (warn,))
+
+
 def _ensure_snapshot_ready(
     ctx: TaskContext,
     store: AstStore,
@@ -149,7 +182,7 @@ def _query_nodes_from_snapshot(
     reader: SnapshotReader,
     req: QueryNodesInput,
     spaces: tuple[str, ...],
-) -> tuple[int, tuple[SymbolNode, ...]]:
+) -> tuple[int, tuple[SymbolNode, ...], tuple[tuple[str, int], ...]]:
     where_parts: list[str] = ["1 = 1"]
     params: list[object] = []
     norm_kinds = _split_csv_tokens(req.kinds)
@@ -170,14 +203,14 @@ def _query_nodes_from_snapshot(
     if req.since_gen is not None:
         recent_rows = reader.query_all("SELECT file_path FROM files WHERE file_gen > ?", (req.since_gen,))
         if not recent_rows:
-            return (0, ())
+            return (0, (), ())
         if len(recent_rows) <= 500:
             recent_files = tuple(str(r[0]) for r in recent_rows)
             if norm_files:
                 nf_set = frozenset(norm_files)
                 recent_files = tuple(fp for fp in recent_files if fp in nf_set)
                 if not recent_files:
-                    return (0, ())
+                    return (0, (), ())
             ph = ",".join("?" for _ in recent_files)
             where_parts.append(f"s.file_path IN ({ph})")
             params.extend(recent_files)
@@ -207,12 +240,14 @@ def _query_nodes_from_snapshot(
         params.append(req.min_lines)
     q_txt = req.query.strip().lower()
     if q_txt:
-        pat = f"%{q_txt}%"
+        pat = f"%{_escape_sql_like(q_txt)}%"
+        use_fqn = "." in q_txt or "::" in q_txt
+        col = "s.fqn" if use_fqn else "s.name"
         if q_txt.isascii():
-            where_parts.append("(s.name LIKE ? OR s.fqn LIKE ?)")
+            where_parts.append(f"{col} LIKE ? ESCAPE '\\'")
         else:
-            where_parts.append("(LOWER(s.name) LIKE ? OR LOWER(s.fqn) LIKE ?)")
-        params.extend((pat, pat))
+            where_parts.append(f"LOWER({col}) LIKE ? ESCAPE '\\'")
+        params.append(pat)
     if req.orphans_only:
         where_parts.append("s.is_code_domain = 1")
         if not req.include_exported_orphans:
@@ -241,7 +276,7 @@ def _query_nodes_from_snapshot(
             f"SELECT {SYMBOL_SELECT_COLS} FROM {from_sql} WHERE {where_sql}{order_sql}",
             tuple(fetch_params),
         )
-        return (len(rows), tuple(row_to_symbol_node(r) for r in rows))
+        return (len(rows), tuple(row_to_symbol_node(r) for r in rows), ())
     rows = reader.query_all(
         f"SELECT {SYMBOL_SELECT_COLS}, COUNT(*) OVER() FROM {from_sql} WHERE {where_sql}{order_sql}",
         tuple(fetch_params),
@@ -249,15 +284,24 @@ def _query_nodes_from_snapshot(
     if rows:
         raw_total = rows[0][-1]
         total = raw_total if type(raw_total) is int else int(str(raw_total))
-        return (total, tuple(row_to_symbol_node(r) for r in rows))
+        nodes = tuple(row_to_symbol_node(r) for r in rows)
+        file_counts: tuple[tuple[str, int], ...] = ()
+        if total > len(nodes):
+            fc_rows = reader.query_all(
+                f"SELECT s.file_path, COUNT(*) AS cnt FROM {from_sql} WHERE {where_sql} "
+                "GROUP BY s.file_path ORDER BY cnt DESC, s.file_path LIMIT 12",
+                tuple(params),
+            )
+            file_counts = tuple((str(r[0]), int(str(r[1]))) for r in fc_rows)
+        return (total, nodes, file_counts)
     if req.offset > 0:
         cnt_row = reader.query_one(
             f"SELECT COUNT(*) FROM {from_sql} WHERE {where_sql}",
             tuple(params),
         )
         total = int(str(cnt_row[0])) if cnt_row is not None else 0
-        return (total, ())
-    return (0, ())
+        return (total, (), ())
+    return (0, (), ())
 
 
 def _edge_rows_to_relations(rows: Sequence[Sequence[object]]) -> tuple[RelationEdge, ...]:
@@ -421,9 +465,7 @@ def _query_unresolved_edges_for_seeds(
             or any(sn in tgt_expr for sn in seed_name_set)
         ):
             hit_in = True
-        elif src_file in ref_files and (
-            not ref_field_names or any(fn in tgt_expr for fn in ref_field_names)
-        ):
+        elif src_file in ref_files and ref_field_names and any(fn in tgt_expr for fn in ref_field_names):
             hit_in = True
         if hit_out or hit_in:
             matched.append(r)
@@ -565,6 +607,7 @@ def _traverse_edges_from_snapshot(
     *,
     is_stale: bool,
     pending_dirty: int,
+    warnings: tuple[str, ...] = (),
 ) -> TraverseEdgesOutput:
     ast_gen = int(reader.committed_gen().value)
     resolved_items = resolve_selectors(reader, req.seeds, spaces=spaces if req.spaces else ())
@@ -593,6 +636,7 @@ def _traverse_edges_from_snapshot(
             resolution_status=ResolutionStatus.AMBIGUOUS,
             seed_nodes=(),
             ambiguous_candidates=tuple(ambiguous),
+            warnings=warnings,
         )
     if not seed_nodes:
         return TraverseEdgesOutput(
@@ -601,25 +645,30 @@ def _traverse_edges_from_snapshot(
             pending_dirty_files=pending_dirty,
             resolution_status=ResolutionStatus.NOT_FOUND,
             seed_nodes=(),
+            warnings=warnings,
         )
 
     eff_kinds = req.edge_kinds or (EdgeKind.CALLS, EdgeKind.INHERITS, EdgeKind.IMPLEMENTS)
+    eff_limit = cfg.max_traverse_nodes if req.limit <= 0 else min(req.limit, cfg.max_traverse_nodes)
     res_status = ResolutionStatus.OVERLOAD_GROUP if any_overload else ResolutionStatus.RESOLVED
     if req.status_filter == ResolutionStatus.UNRESOLVED:
         unres_edges = _query_unresolved_edges_for_seeds(
             reader, seed_nodes, req.direction, eff_kinds, spaces if req.spaces else ()
         )
+        unres_truncated = len(unres_edges) > eff_limit
         return TraverseEdgesOutput(
             ast_generation=ast_gen,
             is_stale=is_stale,
             pending_dirty_files=pending_dirty,
             resolution_status=res_status,
             seed_nodes=tuple(seed_nodes),
-            edges=unres_edges,
+            edges=unres_edges[:eff_limit],
+            truncated=unres_truncated,
+            total_edges=len(unres_edges),
+            warnings=warnings,
         )
 
     eff_depth = max(1, min(req.depth, cfg.max_traverse_depth))
-    eff_limit = max(1, min(req.limit, cfg.max_traverse_nodes))
     kind_vals = tuple(k.value for k in eff_kinds)
     kind_ph = ",".join("?" for _ in kind_vals)
     non_code_kinds = [k.value for k in eff_kinds if k in (EdgeKind.REFERENCES, EdgeKind.IMPORTS)]
@@ -801,6 +850,8 @@ def _traverse_edges_from_snapshot(
         edges=relations,
         polymorphic_implementations=poly_impls,
         truncated=truncated,
+        total_edges=len(relations),
+        warnings=warnings,
     )
 
 
@@ -927,8 +978,23 @@ class AstService:
         )
 
     def query_nodes(self, ctx: TaskContext, req: QueryNodesInput, cfg: AstConfig) -> QueryNodesOutput:
+        valid_spaces, space_warnings = _validate_requested_spaces(self._registry, cfg, req.spaces)
+        if req.spaces and not valid_spaces:
+            ast_gen = 0
+            if self._store.db_exists(ctx.vfs):
+                with self._store.get_or_open().read_snapshot() as r_gen:
+                    ast_gen = int(r_gen.committed_gen().value)
+            return QueryNodesOutput(
+                ast_generation=ast_gen,
+                is_stale=False,
+                pending_dirty_files=0,
+                total_matched=0,
+                nodes=(),
+                offset=req.offset,
+                warnings=space_warnings,
+            )
         target_spaces, is_stale, pending = _ensure_snapshot_ready(
-            ctx, self._store, self._registry, cfg, req.spaces, force_sync=req.sync
+            ctx, self._store, self._registry, cfg, valid_spaces if req.spaces else (), force_sync=req.sync
         )
         if not target_spaces or not self._store.db_exists(ctx.vfs):
             return QueryNodesOutput(
@@ -937,22 +1003,41 @@ class AstService:
                 pending_dirty_files=pending,
                 total_matched=0,
                 nodes=(),
+                offset=req.offset,
+                warnings=space_warnings,
             )
         db = self._store.get_or_open()
         with db.read_snapshot() as reader:
             ast_gen = int(reader.committed_gen().value)
-            total, nodes = _query_nodes_from_snapshot(reader, req, target_spaces)
+            total, nodes, file_counts = _query_nodes_from_snapshot(reader, req, target_spaces)
         return QueryNodesOutput(
             ast_generation=ast_gen,
             is_stale=is_stale,
             pending_dirty_files=pending,
             total_matched=total,
             nodes=nodes,
+            offset=req.offset,
+            file_hit_counts=file_counts,
+            warnings=space_warnings,
         )
 
     def traverse_edges(self, ctx: TaskContext, req: TraverseEdgesInput, cfg: AstConfig) -> TraverseEdgesOutput:
+        valid_spaces, space_warnings = _validate_requested_spaces(self._registry, cfg, req.spaces)
+        if req.spaces and not valid_spaces:
+            ast_gen = 0
+            if self._store.db_exists(ctx.vfs):
+                with self._store.get_or_open().read_snapshot() as r_gen:
+                    ast_gen = int(r_gen.committed_gen().value)
+            return TraverseEdgesOutput(
+                ast_generation=ast_gen,
+                is_stale=False,
+                pending_dirty_files=0,
+                resolution_status=ResolutionStatus.NOT_FOUND,
+                seed_nodes=(),
+                warnings=space_warnings,
+            )
         target_spaces, is_stale, pending = _ensure_snapshot_ready(
-            ctx, self._store, self._registry, cfg, req.spaces, force_sync=req.sync
+            ctx, self._store, self._registry, cfg, valid_spaces if req.spaces else (), force_sync=req.sync
         )
         if not target_spaces or not self._store.db_exists(ctx.vfs):
             return TraverseEdgesOutput(
@@ -961,11 +1046,18 @@ class AstService:
                 pending_dirty_files=pending,
                 resolution_status=ResolutionStatus.NOT_FOUND,
                 seed_nodes=(),
+                warnings=space_warnings,
             )
         db = self._store.get_or_open()
         with db.read_snapshot() as reader:
             return _traverse_edges_from_snapshot(
-                reader, req, cfg, target_spaces, is_stale=is_stale, pending_dirty=pending
+                reader,
+                req,
+                cfg,
+                target_spaces,
+                is_stale=is_stale,
+                pending_dirty=pending,
+                warnings=space_warnings,
             )
 
     def outline(self, ctx: TaskContext, req: OutlineInput, cfg: AstConfig) -> OutlineOutput:
@@ -1052,12 +1144,18 @@ class AstService:
                 )
                 continue
             if r_item.status == ResolutionStatus.AMBIGUOUS:
-                cands = ", ".join(c.id for c in r_item.ambiguous_candidates)
+                shown_cands = r_item.ambiguous_candidates[:15]
+                cand_lines = [f"  - {c.id} [L{c.span.start_line}-L{c.span.end_line}]" for c in shown_cands]
+                extra = len(r_item.ambiguous_candidates) - len(shown_cands)
+                if extra > 0:
+                    cand_lines.append(f"  ... (+{extra} more candidates)")
+                cand_lines.append("  Hint: re-run with '<file>::<fqn>'.")
+                err_msg = f"Ambiguous selector {raw_t!r} ({len(r_item.ambiguous_candidates)} matches):\n" + "\n".join(cand_lines)
                 plan.append(
                     (
                         SlicedPartItem(
                             target=raw_t, symbol_id="", file_path="", part=req.part,
-                            span=Span(0, 0, 1, 0, 1, 0), content="", error=f"Ambiguous selector {raw_t!r}: {cands}",
+                            span=Span(0, 0, 1, 0, 1, 0), content="", error=err_msg,
                         ),
                         None,
                     )

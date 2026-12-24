@@ -371,13 +371,22 @@ class HybridRetrievalEngine:
             wms = repo.read_watermarks()
             acked = int(wms.get(WM_ACKED_AST_GEN, "0") or 0)
             mode: RetrievalMode = "lexical_bm25_only" if (req.lexical_only or not cfg.enable_vector_search) else "lexical_bm25_degraded"
-            empty_space_guard = (
-                "[GUARD] 當前工作區尚未宣告任何有效之 knowledge-db 檢索空間（space_weights 為空）；"
-                "請於 config://knowledge-db/contribute.json 配置欲納管空間"
-                "（例如 {\"space_weights\": {\"project/module_source\": 1.0}}）。"
-                if (raw_query and not effective_spaces)
-                else ""
-            )
+            empty_space_guard = ""
+            if raw_query and not effective_spaces:
+                if req.space and req.space.strip():
+                    all_spaces = resolve_effective_spaces(ctx, raw_space_weights, single_space=None)
+                    if all_spaces:
+                        avail = ", ".join(sp.space_id for sp in all_spaces)
+                        empty_space_guard = (
+                            f"[GUARD] Unknown space {req.space!r}. Available spaces: {avail} "
+                            "(omit --space to search all spaces)."
+                        )
+                if not empty_space_guard:
+                    empty_space_guard = (
+                        "[GUARD] 當前工作區尚未宣告任何有效之 knowledge-db 檢索空間（space_weights 為空）；"
+                        "請於 config://knowledge-db/contribute.json 配置欲納管空間"
+                        "（例如 {\"space_weights\": {\"project/module_source\": 1.0}}）。"
+                    )
             return SearchOutput(
                 query=raw_query,
                 tier=tier,

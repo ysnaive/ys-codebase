@@ -76,6 +76,7 @@ class CallersCliInput:
     include_refs: Annotated[bool, Option(summary="Include non-code REFERENCES edges")] = False
     spaces: Annotated[tuple[str, ...], Option(short="s", summary="Restrict reached symbols to spaces")] = ()
     sync: Annotated[bool, Option(summary="Force full catch-up sync before traversal")] = False
+    limit: Annotated[int, Option(summary="Maximum reached nodes (0 for config max)")] = 50
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +88,7 @@ class CalleesCliInput:
     expand_overrides: Annotated[bool, Option(summary="Expand abstract/interface methods to implementations")] = True
     spaces: Annotated[tuple[str, ...], Option(short="s", summary="Restrict reached symbols to spaces")] = ()
     sync: Annotated[bool, Option(summary="Force full catch-up sync before traversal")] = False
+    limit: Annotated[int, Option(summary="Maximum reached nodes (0 for config max)")] = 50
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +100,7 @@ class ImpactCliInput:
     include_refs: Annotated[bool, Option(summary="Include non-code REFERENCES edges")] = False
     spaces: Annotated[tuple[str, ...], Option(short="s", summary="Restrict reached symbols to spaces")] = ()
     sync: Annotated[bool, Option(summary="Force full catch-up sync before traversal")] = False
+    limit: Annotated[int, Option(summary="Maximum reached nodes (0 for config max)")] = 50
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +112,7 @@ class HierarchyCliInput:
     depth: Annotated[int, Option(summary="Maximum hierarchy traversal depth")] = 4
     spaces: Annotated[tuple[str, ...], Option(short="s", summary="Restrict reached symbols to spaces")] = ()
     sync: Annotated[bool, Option(summary="Force full catch-up sync before traversal")] = False
+    limit: Annotated[int, Option(summary="Maximum reached nodes (0 for config max)")] = 50
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +122,7 @@ class RefsCliInput:
     seeds: Annotated[tuple[str, ...], Arg(summary="One or more symbol selectors to audit before deletion")]
     spaces: Annotated[tuple[str, ...], Option(short="s", summary="Restrict reached symbols to spaces")] = ()
     sync: Annotated[bool, Option(summary="Force full catch-up sync before traversal")] = False
+    limit: Annotated[int, Option(summary="Maximum reached nodes (0 for config max)")] = 50
 
 
 _AST_BG_SYNC_EXEC_REF: Final[TaskRef[SyncInput, SyncOutput]] = TaskRef(
@@ -420,6 +425,7 @@ class AstModule(Module):
                 spaces=req.spaces,
                 expand_overrides=False,
                 sync=req.sync,
+                limit=req.limit,
             ),
             cfg,
         )
@@ -446,6 +452,7 @@ class AstModule(Module):
                 spaces=req.spaces,
                 expand_overrides=req.expand_overrides,
                 sync=req.sync,
+                limit=req.limit,
             ),
             cfg,
         )
@@ -477,6 +484,7 @@ class AstModule(Module):
                 spaces=req.spaces,
                 expand_overrides=False,
                 sync=req.sync,
+                limit=req.limit,
             ),
             cfg,
         )
@@ -503,6 +511,7 @@ class AstModule(Module):
                 spaces=req.spaces,
                 expand_overrides=False,
                 sync=req.sync,
+                limit=req.limit,
             ),
             cfg,
         )
@@ -535,6 +544,7 @@ class AstModule(Module):
                 spaces=req.spaces,
                 expand_overrides=False,
                 sync=req.sync,
+                limit=req.limit,
             ),
             cfg,
         )
