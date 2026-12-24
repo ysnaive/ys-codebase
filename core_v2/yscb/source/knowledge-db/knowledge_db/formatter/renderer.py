@@ -99,12 +99,13 @@ class SearchResultFormatter:
         vfs: ScopedVfs,
         groups: Sequence[RankedFileGroup],
         *,
-        tier: Literal["simple", "preview", "detail"],
+        tier: Literal["files", "simple", "preview", "detail"],
         limit_spec: str,
         max_snippet_lines: int,
         include_file_uri: bool,
         file_uri_map: Mapping[str, str],
         char_budget: Optional[int] = None,
+        exact_hits_by_file: Optional[Mapping[str, tuple[int, tuple[int, ...]]]] = None,
     ) -> FormattedSearchGroups:
         """Apply redundancy filtering, score-drop cutoff, and 8,000-char stepped decay."""
         is_auto = limit_spec.strip().lower() == "auto"
@@ -165,6 +166,9 @@ class SearchResultFormatter:
                 )
                 rendered_items.append(item)
                 items_rendered += 1
+                if tier == "files":
+                    char_budget_used += len(grp.file_path) + len(sym.name) + 32
+                    break
                 char_budget_used += len(sym.signature or sym.name) + len(summary_line) + 64
                 if snippet_obj is not None:
                     char_budget_used += len(snippet_obj.code)
@@ -180,6 +184,10 @@ class SearchResultFormatter:
                 else:
                     f_uri = file_uri_map.get(grp.file_path, f"project://{grp.file_path}")
 
+            ex_cnt, ex_lines = (0, ())
+            if exact_hits_by_file is not None and grp.file_path in exact_hits_by_file:
+                ex_cnt, ex_lines = exact_hits_by_file[grp.file_path]
+
             out_groups.append(
                 FileSearchGroup(
                     file_path=grp.file_path,
@@ -188,6 +196,8 @@ class SearchResultFormatter:
                     items=tuple(rendered_items),
                     file_uri=f_uri,
                     spaces=grp.spaces,
+                    exact_matches=ex_cnt,
+                    exact_lines=ex_lines,
                 )
             )
         return FormattedSearchGroups(groups=tuple(out_groups), omitted_groups=omitted_groups)

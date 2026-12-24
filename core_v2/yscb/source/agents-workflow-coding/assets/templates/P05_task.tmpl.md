@@ -11,7 +11,7 @@
 
 - [ ] **TASK-01**：[待填寫：核心介面與業務邏輯實作項目]
 - [ ] **TASK-02**：[待填寫：單元測試與邊界異常測試撰寫]
-- [ ] **TASK-DOC**：[待填寫：同步更新新增／異動公開介面 Docstrings 與 Why-Driven 註解（中觀 docs/ 留待 kdb.sync-docs 與 code.p07 對齊）]
+- [ ] **TASK-DOC**：[待填寫：同步更新新增／異動公開介面 Docstrings 與 Why-Driven 註解（中觀 docs/ 留待 code.p07 對齊）]
 
 ---
 

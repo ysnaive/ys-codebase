@@ -544,6 +544,55 @@ class TestEmbeddingOfflineProbeCache(WorkspaceTestFixture):
                 )
                 test_case.assertEqual(out_single_q.batch_results, ())
                 test_case.assertEqual(out_single_q.query, "alpha_missing_1")
+
+                # Exact literal -g/--grep, single-identifier exact fan-out, -f/--file filter, and adaptive tiers
+                grep_mod = _import_kdb("knowledge_db.retrieval.grep_scan")
+
+                test_case.assertTrue(grep_mod.is_single_identifier_query("RECIPE_SYSTEM_TOOL"))
+                test_case.assertTrue(grep_mod.is_single_identifier_query("core:skip_warnings"))
+                test_case.assertTrue(grep_mod.is_single_identifier_query("UrlConstraints"))
+                test_case.assertFalse(grep_mod.is_single_identifier_query("profile replace requires"))
+                flts = grep_mod.parse_file_filters(("src/a.py,src/b.py", "c.py"))
+                test_case.assertEqual(flts, ("src/a.py", "src/b.py", "c.py"))
+                test_case.assertTrue(grep_mod.matches_file_filters("src/a.py", flts))
+                test_case.assertFalse(grep_mod.matches_file_filters("src/z.py", flts))
+
+                # Adaptive tier threshold verification + explicit overrides
+                test_case.assertEqual(
+                    ret_mod._resolve_adaptive_tier(sdk_mod.SearchInput(query=("x",)), 2, is_batch=False),
+                    "preview",
+                )
+                test_case.assertEqual(
+                    ret_mod._resolve_adaptive_tier(sdk_mod.SearchInput(query=("x",)), 7, is_batch=False),
+                    "simple",
+                )
+                test_case.assertEqual(
+                    ret_mod._resolve_adaptive_tier(sdk_mod.SearchInput(query=("x",)), 12, is_batch=False),
+                    "files",
+                )
+                test_case.assertEqual(
+                    ret_mod._resolve_adaptive_tier(sdk_mod.SearchInput(query=("x",), files_only=True), 2, is_batch=False),
+                    "files",
+                )
+                test_case.assertEqual(
+                    ret_mod._resolve_adaptive_tier(sdk_mod.SearchInput(query=("x",), simple=True), 2, is_batch=False),
+                    "simple",
+                )
+
+                # Pure -g/--grep scan works standalone without positional query
+                out_grep = ret_mod.HybridRetrievalEngine().search(
+                    ctx,
+                    sdk_mod.SearchInput(greps=("NONEXISTENT_LITERAL_XYZ",)),
+                    repo=repo,
+                    cfg=cfg_mod.KnowledgeDBConfig(enable_vector_search=False),
+                    embedding_svc=svc,
+                    lexicon=lex_mod.LexiconIndex(()),
+                    raw_space_weights={live_sp_id: 1.0},
+                    doc_types=("readme",),
+                    skip_jit_sync=True,
+                )
+                test_case.assertEqual(len(out_grep.grep_results), 1)
+                test_case.assertIn("精確字面值 'NONEXISTENT_LITERAL_XYZ': 0 命中", out_grep.render_text())
                 return {"ok": True}
 
         with self.client(_EmbProbeMod()) as cli:

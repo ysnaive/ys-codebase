@@ -5,7 +5,7 @@ description: 啟動標準軟體研發全流程工作流（需求規格、架構�
 
 # 標準軟體研發全流程薄卡 (`code.full`)
 
-本薄卡為 `code.full`（`code.p01`～`code.p06` → `[kdb.sync-docs]` → `code.p07`）之快速入口；容器決策遵循 @{skill}("plan")。
+本薄卡為 `code.full`（`code.p01`～`code.p07`，含已織入之跨模組門禁）之快速入口；容器決策遵循 @{skill}("plan")。
 
 ## 適用與前置紅線
 

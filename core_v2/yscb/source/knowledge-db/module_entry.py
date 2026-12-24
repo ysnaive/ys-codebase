@@ -816,11 +816,29 @@ class KnowledgeDbModule(Module):
                     "與領域詞典；完成後執行 'yscb aw plan check' 檢核連結與錨點有效性並推進至下一步。"
                 )
             else:
-                brief_msg = "未偵測到直接受波及之既有託管文檔。"
-                brief_fix = (
-                    "請確認本次異動是否需新增託管文檔或補錄領域詞典（lexicon）；"
-                    "確認無須更新或更新完成後，執行 'yscb aw plan check' 檢核全倉連結有效性並推進至下一步。"
-                )
+                mentioned_paths = _collect_plan_mentioned_paths(ctx, req)
+                unmanaged_total, unmanaged_top = _find_relevant_unmanaged_docs(repo, mentioned_paths)
+                if unmanaged_total > 0 and unmanaged_top:
+                    brief_msg = (
+                        f"未偵測到直接受波及之既有託管文檔；倉庫另有 {unmanaged_total} 篇未託管文檔"
+                        f"（高相關候選：{', '.join(unmanaged_top)}）。"
+                    )
+                    brief_fix = (
+                        "請核對上述既有專案文檔是否須隨本次異動同步更新，並確認是否需補錄領域詞典（lexicon）；"
+                        "確認無須更新或更新完成後，執行 'yscb aw plan check' 檢核連結有效性並推進至下一步。"
+                    )
+                elif unmanaged_total > 0:
+                    brief_msg = f"未偵測到直接受波及之既有託管文檔；倉庫另有 {unmanaged_total} 篇未託管文檔。"
+                    brief_fix = (
+                        "可用 'yscb kdb docs list --scope=unmanaged' 盤點既有專案文檔是否須同步更新，並確認領域詞典（lexicon）；"
+                        "確認完成後執行 'yscb aw plan check' 推進至下一步。"
+                    )
+                else:
+                    brief_msg = "未偵測到直接受波及之既有託管文檔。"
+                    brief_fix = (
+                        "請確認本次異動是否需新增託管文檔或補錄領域詞典（lexicon）；"
+                        "確認無須更新或更新完成後，執行 'yscb aw plan check' 檢核全倉連結有效性並推進至下一步。"
+                    )
             return AwPlanGateResult(
                 status="NOT_STARTED",
                 summary=f"等待對齊受波及託管文檔與領域詞典{affected_hint}",
@@ -864,8 +882,6 @@ class KnowledgeDbModule(Module):
             if is_passed_reverify and self_step is not None and self_step.summary
             else f"已通過 {report.checked_managed_count} 篇託管文檔連結與錨點有效性檢核 (gen={report.ast_generation})"
         )
-        if affected_hint and "受波及託管文檔候選(" not in base_summary:
-            base_summary = f"{base_summary}{affected_hint}"
         return AwPlanGateResult(status="PASS", summary=base_summary)
 
     def _render_registered_spaces_markdown(self, ctx: TaskContext) -> str:
@@ -926,15 +942,11 @@ def _list_plan_spec_filenames(ctx: TaskContext, base_uri: str) -> tuple[str, ...
     return tuple(names)
 
 
-def _find_plan_affected_managed_docs(
-    ctx: TaskContext,
-    req: AwPlanGateRequest,
-    repo: KdbRepository,
-) -> tuple[str, ...]:
-    """Read plan specs under req.plan_dir and match mentioned project paths to managed_docs.source_paths."""
+def _collect_plan_mentioned_paths(ctx: TaskContext, req: AwPlanGateRequest) -> frozenset[str]:
+    """Collect normalized project paths referenced in plan spec files under req.plan_dir."""
     plan_dir_raw = str(req.plan_dir).strip().replace("\\", "/").rstrip("/")
     if not plan_dir_raw:
-        return ()
+        return frozenset()
     base_uri = plan_dir_raw if "://" in plan_dir_raw else f"project://{plan_dir_raw.lstrip('/')}"
     mentioned: set[str] = set()
     for fname in _list_plan_spec_filenames(ctx, base_uri):
@@ -949,6 +961,16 @@ def _find_plan_affected_managed_docs(
             norm = _normalize_rel_candidate(m.group(1))
             if norm:
                 mentioned.add(norm)
+    return frozenset(mentioned)
+
+
+def _find_plan_affected_managed_docs(
+    ctx: TaskContext,
+    req: AwPlanGateRequest,
+    repo: KdbRepository,
+) -> tuple[str, ...]:
+    """Read plan specs under req.plan_dir and match mentioned project paths to managed_docs.source_paths."""
+    mentioned = _collect_plan_mentioned_paths(ctx, req)
     if not mentioned:
         return ()
 
@@ -981,6 +1003,47 @@ def _find_plan_affected_managed_docs(
         if matched:
             affected.append(doc.file_path)
     return tuple(affected)
+
+
+_UNMANAGED_STOP_TOKENS: Final[frozenset[str]] = frozenset(
+    {"py", "md", "ts", "js", "cs", "json", "toml", "yaml", "yml", "src", "lib", "test", "tests", "init", "main", "utils", "common", "core", "base", "index", "plans", "docs"}
+)
+_UNMANAGED_TOK_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+")
+
+
+def _find_relevant_unmanaged_docs(
+    repo: KdbRepository,
+    mentioned_paths: frozenset[str],
+    *,
+    max_candidates: int = 6,
+) -> tuple[int, tuple[str, ...]]:
+    """Return (total_non_plan_unmanaged_docs, top_keyword_matched_doc_paths)."""
+    _managed, unmanaged = repo.list_docs(scope="unmanaged")
+    pool = [
+        u
+        for u in unmanaged
+        if not u.file_path.startswith("plans/") and u.file_path not in ("AGENTS.md", "CLAUDE.md")
+    ]
+    if not pool:
+        return (0, ())
+    query_tokens: set[str] = set()
+    for mp in mentioned_paths:
+        if mp.startswith("plans/"):
+            continue
+        for tok in _UNMANAGED_TOK_RE.findall(mp.lower()):
+            if len(tok) >= 3 and tok not in _UNMANAGED_STOP_TOKENS:
+                query_tokens.add(tok)
+    if not query_tokens:
+        return (len(pool), ())
+    scored: list[tuple[int, str]] = []
+    for u in pool:
+        hay = f"{u.file_path} {u.title}".lower()
+        hay_toks = set(_UNMANAGED_TOK_RE.findall(hay))
+        overlap = len(query_tokens & hay_toks)
+        if overlap > 0:
+            scored.append((overlap, u.file_path))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return (len(pool), tuple(fp for _sc, fp in scored[:max_candidates]))
 
 
 def _format_affected_docs_hint(affected: Sequence[str], *, cap: int = 6) -> str:

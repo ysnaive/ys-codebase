@@ -111,12 +111,16 @@ def build_file_outline(
     """Build a filtered Outline view directly from a FileSymbolGraph (pure L0 when merged=False)."""
     sib_map = partial_siblings_by_fqn if partial_siblings_by_fqn is not None else {}
     nodes = _build_outline_nodes(graph.root_nodes, req, sib_map)
+    total_lines = graph.total_lines
+    if total_lines <= 0 and graph.root_nodes:
+        total_lines = max(n.span.end_line for n in graph.root_nodes)
     return FileOutline(
         file_path=graph.file_path,
         language=graph.language,
         module_doc_summary=graph.module_doc_summary if req.doc else "",
         merged=req.merged,
         nodes=nodes,
+        total_lines=total_lines,
     )
 
 

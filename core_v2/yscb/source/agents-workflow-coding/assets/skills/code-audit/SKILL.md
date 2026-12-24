@@ -19,7 +19,7 @@ description: 針對存量業務源碼執行純唯讀多面向五維度審計（D
 code-audit 三步純唯讀審計檢核表：
 - [ ] frame（§1）：鎖定範圍（File/Module/Project）、Mode A/B、分片清單與執行軌道，啟動 aw.research@code-audit 寫妥 §1
 - [ ] analyze（§2）：廣域掃描模組／檔案與 AST 熱點 → 讀 diagnostic-matrix.md 與 exploration-and-delegation.md 分片執行 D1~D5 診斷與 S1~S6 處方 → 對每筆 D2 死碼／高風險拆檔做 ast.refs + grep 雙重查證與反過度設計反詰
-- [ ] conclude（§3）：彙整 P0/P1/P2 處方與建議落地軌道（aw.revision / code.full / aw.batch / aw.todo / aw.close，或轉記 /todo、/roadmap）至 §3，停靠 WAITING_APPROVAL 呈遞結論卡
+- [ ] conclude（§3）：彙整 P0/P1/P2 處方與建議落地軌道（aw.revision / code.full / aw.batch / aw.todo / aw.close，或轉記 @{skill}("todo")、@{skill}("roadmap")）至 §3，停靠 WAITING_APPROVAL 呈遞結論卡
 ```
 
 1. **前置定錨（`aw.research-frame`）**：未獲開發者明確指定 **① 包含式範圍（`全專案 ⊃ 單一模組 ⊃ 單一檔案`）** 與 **② 生命週期模式（`Mode A` 允許破壞性清理 vs. `Mode B` 維護期門面相容）**@{if.begin}(config="agents-workflow-coding:subagents", value="off", expect=false) 及 **③ 執行軌道（內聯 vs. 分批盲眼子代理）**@{if.end}() 前，嚴禁猜測或派發子代理；確認後以 `@{task}("agents-workflow.plan_new") <slug> -s aw.research@code-audit --model "<Model>"`（或既有計畫 `plan add aw.research@code-audit`）立項並填寫 `§1` 分片清單。

@@ -11,7 +11,7 @@ description: 規範 Core 2.0 生態系模組開發全閉環，涵蓋骨架建立
 manual-yscb-dev 本地開發閉環檢核表：
 - [ ] Step 1：靜態合規全檢 — @{task}("dev.check") <mod> --strict（或 --all --strict）
 - [ ] Step 2：隔離沙盒測試 — @{task}("dev.test") <mod> [-k <pattern>] [--all-scopes]（內建同步，免先跑 dev build）
-- [ ] Step 3：本地打包與 @build 熱部署 — @{task}("dev.build") <mod> && @{task}("core.install") <mod>@build --force（裝後免重跑 dev test）
+- [ ] Step 3：本地打包與 @build 熱部署 — @{task}("dev.build") <mod> && @{task}("core.install") <mod>@build --force（CLI 層 `core.install` 恆為 [GATED]，非 TTY 依授權流程帶單次 --approve=<token>；裝後免重跑 dev test）
 - [ ] Step 4：（若異動 agents-workflow 或技能貢獻資產）於 Step 3 裝完 @build 後再跑 @{task}("agents-workflow.compile_cmd") / @{task}("agents-workflow.release_cmd")
 ```
 
@@ -38,14 +38,14 @@ manual-yscb-dev 本地開發閉環檢核表：
 1. **靜態與契約合規檢查**：執行 `@{task}("dev.check") <mod> --strict` 或 `@{task}("dev.check") --all --strict`，驗證 Manifest v2、SDK 匯入邊界、宿主隔離、Contributes Schema 與契約可編譯性。
 2. **閉包隔離沙盒測試**：執行 `@{task}("dev.test") <mod> [-k <pattern>] [--all-scopes]`（強制 `-W error::ResourceWarning` 零洩漏）。
    - **內建沙盒同步鐵律**：`dev test` 預設已自動完成預檢與 `@build` 沙盒打包同步，**嚴禁在跑 `dev test` 前手動多跑一次 `dev build`**（僅需沿用既有構建時才加 `--no-build`）。
-3. **本地打包與 `@build` 熱部署**：測試全綠後依序執行 `@{task}("dev.build") <mod>` 與 `@{task}("core.install") <mod>@build --force` 完成本機工作區切換。
+3. **本地打包與 `@build` 熱部署**：測試全綠後依序執行 `@{task}("dev.build") <mod>` 與 `@{task}("core.install") <mod>@build --force` 完成本機工作區切換（`core.install` 於 CLI 層恆為 `[GATED]`，非 TTY 未啟用 `ci_approve_gated` 時須依專案授權政策與提示附單次 `--approve=<token>`）。
    - **裝後免重測鐵律**：`install <mod>@build --force` 僅將已驗證封包展開至 `.modules/<mod>/`，**安裝完成後嚴禁重複再跑一次 `dev test`**。
    - **工作流與技能資產編譯順序鐵律**：凡修改 `agents-workflow` 或任何貢獻 `contributes/agents-workflow.json`（技能／模板／插槽）之模組資產後，**必須先執行 `@{task}("dev.build") <mod>` + `@{task}("core.install") <mod>@build --force`**，再執行 `@{task}("agents-workflow.compile_cmd")` 或 `@{task}("agents-workflow.release_cmd")`，確保編譯投影讀取到最新資產而非舊版 `.modules/`。
 
 ### Track B：正式升版與發布（`[GATED]` 紅線守門）
 
 - **日常準備（非破壞性）**：以 `@{task}("dev.change.add")` 登記變更集碎片、`@{task}("dev.change.list")` 預覽折疊目標版號、`@{task}("dev.release_check")` 執行發布前置檢查。
-- **嚴格 `[GATED]` 紅線（Default-Deny）**：`@{task}("dev.release")`、`@{task}("dev.change.clear")`、`@{task}("dev.index_patch")`，以及所有非 `@build` 之 `@{task}("core.install")`、`@{task}("core.remove")`、`@{task}("core.update")` 皆屬 `[GATED]` 高危指令——**未獲開發者於當前對話輪次明確授權並取得單次 `--approve=<token>` 前，嚴禁主動執行**。
+- **嚴格 `[GATED]` 紅線（Default-Deny）**：`@{task}("dev.release")`、`@{task}("dev.change.clear")`、`@{task}("dev.index_patch")`，以及 `@{task}("core.install")`、`@{task}("core.remove")`、`@{task}("core.update")` 在 CLI 層均屬 `[GATED]` 高危指令（非 TTY 皆觸發單次 `--approve=<token>` 守門）；授權政策上 Track A `@build` 本地熱部署須符合專案授權邊界，Track B 正式升版／發布與非 `@build` 套件異動則**嚴禁於未獲開發者當輪明確授權前主動執行**。
 
 ---
 

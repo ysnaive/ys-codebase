@@ -4,7 +4,7 @@
 
 ```markdown
 code.p02 執行檢核表：
-- [ ] 1. 對照 P01 所有 FR/EC/NFR，確認每項皆有明確架構組件、單向依賴邊界與 ADR 承接，並顯式完成「測試策略歸類」
+- [ ] 1. 對照 P01 所有 FR/EC/NFR，確認每項皆有明確架構組件、單向依賴邊界與 ADR 承接@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)，並顯式完成「測試策略歸類」@{if.end}()
 - [ ] 2. 若涉公開簽名修改或移除，先遵循 manual-ast 盤點全空間呼叫端影響面再撰寫 P02_architecture_plan.md
 - [ ] 3. (逐項分檔模式) 同步依 P06_test_plan.tmpl.md 建立 P06_test_plan.md 草案@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)預排 FT/ET/RT@{if.else}()預排建置與手測項目@{if.end}()
 - [ ] 4. 執行 @{task}("agents-workflow.plan_check") 過站，呈遞極簡狀態卡並立即 End Turn
@@ -13,7 +13,7 @@ code.p02 執行檢核表：
 ## 1. 產物載體與分檔伴隨契約
 
 - **載體**：
-  - **逐項分檔模式**：撰寫 `P02_architecture_plan.md`（範本 `@{path}("template://P02_architecture_plan.tmpl.md")`），並**強制同步初始化伴隨草案 `P06_test_plan.md`**（範本 `@{path}("template://P06_test_plan.tmpl.md")`），預先將 `FR-XX` → `FT-XX`、`EC-XX` → `ET-XX` 與回歸測試 `RT-01` 填入 `§1`（缺檔將被 `gate_p02` 以 `COMPANION` 退件）。
+  - **逐項分檔模式**：撰寫 `P02_architecture_plan.md`（範本 `@{path}("template://P02_architecture_plan.tmpl.md")`），並**強制同步初始化伴隨草案 `P06_test_plan.md`**（範本 `@{path}("template://P06_test_plan.tmpl.md")`），@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)預先將 `FR-XX` → `FT-XX`、`EC-XX` → `ET-XX` 與回歸測試 `RT-01` 填入 `§1`@{if.else}()預先將建置／靜態檢查與手測核對項目 `VR-01` 填入 `§1`@{if.end}()（缺檔將被 `gate_p02` 以 `COMPANION` 退件）。
   - **連續推進模式 (@{skill}("auto"))**：撰寫 `P{XX}-{YY}_auto.md` `§2`，免預建空白 `P06_test_plan.md`（待實作與測試完成後於 `code.p06` 一次落檔）。
 
 ## 2. 架構設計與強制影響面盤點

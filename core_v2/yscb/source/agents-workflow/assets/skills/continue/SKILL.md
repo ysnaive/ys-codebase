@@ -25,9 +25,7 @@ continue 狀態恢復檢核表：
 
 ### 步驟 1：CLI 優先確定性恢復 (`CLI-First Resume`)
 1. 執行 `@{task}("agents-workflow.plan_status")` 確認當前焦點與進行中計畫清單；若同時存在多個進行中計畫且未鎖定焦點，**嚴禁盲猜**，先向開發者詢問確認目標後執行 `@{task}("agents-workflow.plan_set_active", detail="usage")`。
-2. 執行 `@{task}("agents-workflow.plan_resume", detail="usage")`（帶入 `--model`）：
-   - **暫停交接消費路徑（閱後即焚）**：若前沿為暫停中之 `aw.handoff`，指令會完整輸出 `handoff.md` 全文、**自動物理刪除 `handoff.md`**、將 `aw.handoff` 標記為 `[x]` 並恢復原中斷前沿步階。
-   - **確定性恢復膠囊路徑（無 `handoff.md`）**：若無暫停交接檔，指令自動從 `plan.md`、現有討論／規格檔提取當前前沿、核取方塊進度、關鍵 `DR-XX` 決策、相關檔案與最近審計事件，免除逐檔盲讀。
+2. 執行 `@{task}("agents-workflow.plan_resume", detail="usage")`（帶入 `--model`），由引擎自動分流消費 `handoff.md`（閱後即焚）或萃取無快照確定性恢復膠囊（雙路徑完整契約見 `@{path}("skill://plan/references/handoff.md")` §3）。
 
 ### 步驟 2：唯讀沙盒 Fallback（僅於無 `@{locale}("agent_tool.run_command")` 權限時）
 1. 檢查目標計畫目錄是否存在 `handoff.md`；若存在則優先精讀其斷點與重啟第 1 步，並於具備寫權限後立即刪除該已消費快照。

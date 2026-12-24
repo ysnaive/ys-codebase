@@ -14,7 +14,7 @@ description: 盤點與診斷專案內 YSCB 2.0 各模組組態、語意空間映
 1. **唯讀探勘先行，確認後寫入 (Audit First)**：Step 1–2 僅限唯讀檢視與 `[SAFE]` CLI；未獲開發者確認診斷與草案卡前，**嚴禁修改任何設定檔**。
 2. **全綠免改短路 (All-Green Short-Circuit)**：若所有基礎檢查、宿主目標、專案角色邊界與模組體檢皆為 `🟢 [OK]`，直接輸出精簡全綠報告卡並詢問是否微調，立即 End Turn。
 3. **本體空間一次對齊 (First-Party Trinity Alignment)**：單次掃描專案根目錄即同步對齊「專案角色邊界 (`project_role.md`) + 領域規範片段 + 語意檢索空間（若已安裝檢索模組）」，杜絕重複掃描或邊界脫節。
-4. **雙層組態分流與 Git 防護 (Config Tier Guardrail)**：團隊共享規範、路徑映射（`paths.*`）與 `contribute.json` 寫入專案層（`config://<mod>/config.project.json` 與 `config://agents-workflow/contribute.json`）；個人宿主偏好（`release_targets`）與本機覆寫一律經 `@{task}("agents-workflow.target_set")` / `@{task}("core.config.set")` 寫入本機層（`config.local/`），並核查 `.gitignore` 已涵蓋 `config.local/`、`storage.local/` 與 `*.local.json`。
+4. **雙層組態分流與 Git 防護 (Config Tier Guardrail)**：團隊共享規範、路徑映射（`paths.*`）與 `contribute.json` 寫入專案層（`config://<mod>/config.project.json` 與 `config://agents-workflow/contribute.json`）；個人宿主偏好（`release_targets`）與本機覆寫一律經 `@{task}("agents-workflow.target_set")` / `@{task}("core.config.set") ... --local` 寫入本機層（`config.local/`），並核查 `.gitignore` 已涵蓋 `config.local/`、`storage.local/` 與 `*.local.json`。
 5. **零啟動污染 (Zero Startup Pollution)**：完整跨模組健檢矩陣僅於呼叫本技能時載入，絕不塞入日常 @{skill}("context-init")。
 
 ---
@@ -50,7 +50,7 @@ how-to-config-yscb 四步配置與健檢閉環：
 
 ### Step 3：確認後代寫修復與二步編譯發布守門
 
-獲開發者明確同意後，透過 `@{locale}("agent_tool.file_edit")` 寫入專案層組態與第一層片段（本機層改以 `@{task}("agents-workflow.target_set")` / `@{task}("core.config.set")` 寫入，不手改 `config.local/` 黑盒），隨後依序執行：
+獲開發者明確同意後，透過 `@{locale}("agent_tool.file_edit")` 寫入專案層組態與第一層片段（本機層改以 `@{task}("agents-workflow.target_set")` / `@{task}("core.config.set") ... --local` 寫入，不手改 `config.local/` 黑盒），隨後依序執行：
 1. **靜態編譯守門**：`@{task}("agents-workflow.compile_cmd")` — 嚴格確認 **9 大靜態門禁 0 Error / 0 Warning**（若報錯立即修正，嚴禁跳過直接發布）。
 2. **正式物化發布**：`@{task}("agents-workflow.release_cmd")` — 將第一層片段與設定同步投射至活躍 `release_targets`（必要時先以 `@{task}("agents-workflow.target_set")` / `@{task}("agents-workflow.target_add")` 調整目標）。
 

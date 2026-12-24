@@ -191,14 +191,19 @@ def run_release_cli(ctx: TaskContext, req: ReleaseCliInput) -> ReleaseReport:
 
 
 def _summarize_target(spec: TargetSpec) -> str:
-    if spec.description.strip():
-        return spec.description.strip()
     parts: list[str] = []
-    if spec.dialect:
+    if spec.description.strip():
+        parts.append(spec.description.strip())
+    elif spec.dialect:
         parts.append(f"dialect={spec.dialect}")
+    meta: list[str] = []
+    if spec.skills_dir is not None:
+        meta.append(f"skills={spec.skills_dir}")
     if spec.entries:
-        parts.append("entries=" + ", ".join(str(e.target) for e in spec.entries))
-    return "; ".join(parts)
+        meta.append("entries=" + ", ".join(str(e.target) for e in spec.entries))
+    if meta:
+        parts.append("[" + "; ".join(meta) + "]")
+    return " ".join(parts)
 
 
 def _load_project_release_targets(ctx: TaskContext) -> list[str]:

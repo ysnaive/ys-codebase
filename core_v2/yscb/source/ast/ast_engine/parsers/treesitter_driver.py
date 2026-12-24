@@ -809,6 +809,7 @@ class TreeSitterDriver:
         c_hash = compute_content_hash(source_bytes)
         d_hash = compute_decl_sig_hash(imports, is_barrel, exported_names, root_nodes)
         s_hash = token_stream.full_hash() if token_stream is not None else compute_cst_semantic_hash(root_node, source_bytes)
+        total_lines = source_bytes.count(b"\n") + (1 if source_bytes and not source_bytes.endswith(b"\n") else 0)
         return FileSymbolGraph(
             file_path=norm_path,
             language=lang.lang_id,
@@ -822,4 +823,5 @@ class TreeSitterDriver:
             imports=tuple(imports),
             outgoing_edges=(*base_edges, *call_edges, *ref_edges),
             regions=regions,
+            total_lines=total_lines,
         )

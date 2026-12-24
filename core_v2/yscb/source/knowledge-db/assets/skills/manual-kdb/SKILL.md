@@ -1,33 +1,31 @@
 ---
 name: manual-kdb
-description: 透過 knowledge-db 2.0 執行跨空間程式碼與文檔混合語意檢索（search）、雙源領域詞典查詢與維護（means / lexicon）及零目錄假設文檔託管檢核（docs list / check）。觸發情境：以多關鍵字或概念跨檔搜尋未知程式碼／Bug 位置、探索未知路徑文檔、查詢專有名詞定義、或檢查託管 Markdown 標頭與死鏈前。
+description: 透過 knowledge-db 2.0 執行跨空間資產與文檔自適應語意檢索（search -q）、空間感知精確字面值窮舉（-g/--grep）、檔案聚焦切片（-f/--file）、領域詞典（means/lexicon）與託管文檔檢核（docs list/check）。觸發情境：跨檔搜尋未知資產／文檔位置、多字面值批次窮舉、查詢專有名詞定義或檢核託管 Markdown 標頭與死鏈前。
 ---
 
-# 知識庫跨碼庫／文檔語意檢索、領域詞典與文檔託管 (`manual-kdb`)
+# 知識庫跨倉語意檢索、字面值窮舉與文檔託管 (`manual-kdb`)
 
-本技能負責**跨全倉程式碼與文檔的 BM25 + 向量混合語意定位、專有名詞釋義與文檔一致性治理**（在不知精確符號名或檔名時先以 `kdb search` 跨檔定位，再銜接 @{skill}("manual-ast") 之 `ast outline / slice / callers / impact` 精準讀碼與拓撲分析；文檔分層準則見 @{skill}("standards-docs")）。
+負責**跨全倉資產與文檔的 BM25 + 向量自適應檢索、空間感知精確字面值窮舉、領域詞典與文檔治理**（@{if.begin}(has_skill="manual-ast")鎖定目標後銜接結構探索 @{skill}("manual-ast")；@{if.end}()文檔分層見 @{skill}("standards-docs")）。
 
-## 1. 意圖路由矩陣 (Intent Routing Matrix)
+## 1. 意圖路由矩陣
 
-| 探索 / 治理意圖 | 標準動作（單一反射） | 禁止事項 |
+| 意圖 | 標準動作（單一反射） | 注意事項 |
 | :--- | :--- | :--- |
-| **多需求批次廣搜（單次 RPC）** | `@{task}("knowledge-db.search") -q "<主題1>" -q "<主題2>" [--limit=6]` | 嚴禁逐條單次輪詢拖長對話輪次（`-q` 與位置參數互斥） |
-| **單一主題跨倉語意檢索** | `@{task}("knowledge-db.search") "<多關鍵詞或概念>" [--ftype=<ext>] [--limit=8] [-s]` | 嚴禁先用原生全倉 `grep` 盲搜代替語意檢索；僅需限定副檔名（如 `py`/`md`）時再加 `--ftype` |
-| **查詢專案專有名詞／縮寫定義** | `@{task}("knowledge-db.means") "<term>" [--exact]` | 嚴禁自行臆測領域縮寫含義 |
-| **維護專案領域詞典（Git 版控）** | `@{task}("knowledge-db.lexicon_add") "<term>" -d "<定義>" [--synonyms ...] [--related ...]` | 嚴禁寫入 `DN-XX` / `DR-XX` 編號紀錄 |
-| **盤點託管／未託管文檔清冊** | `@{task}("knowledge-db.docs_list") [--scope=all\|managed\|unmanaged]` | 嚴禁假設所有 `.md` 皆位於固定 `docs/` 目錄 |
-| **檢核文檔標頭、路徑與斷錨** | `@{task}("knowledge-db.docs_check") [path_prefix] [--strict]` | 嚴禁略過 `D1`~`D4` 檢核逕自宣告文檔對齊 |
-| **檢視索引水位與向量覆蓋率** | `@{task}("knowledge-db.status")` | 嚴禁日常檢索前手動執行全量 `index -f` |
+| **多主題廣搜 + 多字面值窮舉（單次 RPC）** | `@{task}("knowledge-db.search") -q "<主題1>" -q "<主題2>" [-g "<精確字串或鍵名>"] [--ftype=<ext>]` | `-q` 與位置參數互斥；`-g` 可重複且可單獨執行或與 `-q` 混用，100% 窮舉常數／設定鍵／識別符並附精確行號 |
+| **單一概念或識別符檢索** | `@{task}("knowledge-db.search") "<關鍵詞或識別符>" [--ftype=<ext>] [--limit=auto\|N]` | 單一識別符（含 `_`/`.`/`:` 或 CamelCase）自動附掛 `exact@L..` 並補齊引用檔；單次精確字面值查證亦可直接以原生 `@{locale}("agent_tool.grep_search")` 兜底 |
+| **第二輪檔案聚焦取切片** | `@{task}("knowledge-db.search") "<關鍵詞>" -f "<path1>" -f "<path2>" [-s]` | 鎖定 `<=3` 檔時預設 `auto` 自動輸出精簡切片，免多跑 1 輪讀檔 |
+| **領域詞典查閱與維護** | `@{task}("knowledge-db.means") "<term>" [--exact]`｜`@{task}("knowledge-db.lexicon_add") "<term>" -d "<定義>" [--synonyms "a,b"] [--aliases "c,d"] [--related "e,f"]` | 更新既有詞條用 `@{task}("knowledge-db.lexicon_set")`；同義詞／別名／關聯採單一逗號分隔字串；嚴禁臆測縮寫或寫入 `DN-XX`/`DR-XX` 工單編號 |
+| **託管／未託管文檔盤點與檢核** | `@{task}("knowledge-db.docs_list") [--scope=all\|managed\|unmanaged]`｜`@{task}("knowledge-db.docs_check") [prefix] [--strict]` | 零目錄假設（不假設全在 `docs/`）；切勿略過 `D1`~`D4` 檢核 |
+| **檢視索引與向量水位** | `@{task}("knowledge-db.status")` | 日常查詢內建 JIT 同步，免先手動 `index -f` |
 
-## 2. 三級搜尋視圖與空間過濾
+## 2. 量級自適應輸出密度與空間過濾
 
-- **三級輸出密度**：預設為 Tier 1 緊湊大綱（`--simple`）；加上 `-s`（`--preview`）檢視受 `--max-snippet-lines` 與 8,000 字元階梯預算保護之淨化切片；`-d`（`--detail`）檢視 `symbol_id`、`spaces` 與 `matched_terms`。
-- **空間過濾按需下沉**：預設跨全部已配置正權重空間聯集檢索；僅在雜訊過多時查閱 [registered-spaces.md](./references/registered-spaces.md) 並加 `--space=<space_id>`。
-- **託管文檔與 `kdb.sync-docs` 治理手冊**：YAML Frontmatter Schema 單一收口於 @{skill}("standards-docs")；託管／未託管分流與 `code.p06` → `kdb.sync-docs` → `code.p07` 兩段過關流程詳閱 [doc-governance-guide.md](./references/doc-governance-guide.md)（計畫帳本見 @{skill}("plan")）。
-- **缺模型 `[GUARD]` 守衛**：若輸出頂部出現 `[GUARD] 向量檢索已啟用但本地尚未下載模型...`，必須停步請示開發者是否執行 `@{task}("knowledge-db.model_download")` 或於組態關閉 `enable_vector_search`，嚴禁私自連線下載或無視警告。
+- **預設自適應 (`auto`)**：依總命中檔案數 `N` 自動切換——`N <= 3` 檔自動附精簡切片（`<=18` 行 / `6K` 預算）；`4 <= N <= 10` 檔採精簡符號大綱（Top 3 展符號，第 4 檔起 1 檔 1 行）；`N >= 11` 檔或大廣度 `-q` 批次自動壓為 1 檔 1 行高密度清單（含 Top 1 符號與 `exact@L..`）。
+- **顯式旗標覆寫**：`--files-only`（強制 1 檔 1 行）、`--simple`（強制符號大綱）、`-s`（`--preview` 強制切片）、`-d`（`--detail` 強制全診斷）。
+- **空間過濾與治理**：預設跨全部正權重空間聯集檢索；需限單空間時查閱 [registered-spaces.md](./references/registered-spaces.md) 加 `--space=<id>`。託管文檔與 `kdb.sync-docs` 兩段過關流程詳見 [doc-governance-guide.md](./references/doc-governance-guide.md)。
+- **缺模型 `[GUARD]` 守衛**：出現 `[GUARD] 向量檢索已啟用但本地尚未下載模型...` 時，必停步請示是否跑 `@{task}("knowledge-db.model_download")` 或關閉 `enable_vector_search`，嚴禁私自下載或無視。
 
 ## 3. 常見踩坑指南 (Gotchas)
 
-- **查詢內建 JIT 同步**：日常改碼後直接呼叫 `search` 即可，無須手動先跑 `index`；`clean` 屬 `[GATED]` 破壞性指令，未獲開發者顯式授權嚴禁主動執行。
-- **鎖定座標後再精準讀取**：透過 `search` 取得候選檔案與行區間後，改以區段讀檔或結構工具精準檢視，避免反覆調用 `-s` 傾倒長文。
+- **`clean` 屬 `[GATED]`**：未獲當輪顯式授權嚴禁執行；`--ftype=<ext>` 僅在明確需限定副檔名時按需附加。
 @{slot}("MANUAL_KDB_DOMAIN_GUIDES")

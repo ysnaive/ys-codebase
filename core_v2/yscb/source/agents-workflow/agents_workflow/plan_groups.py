@@ -11,6 +11,7 @@ from core.surface.sdk import (
 )
 
 from .backlog import (
+    QueueAddInput,
     QueueItemInput,
     QueueRemoveInput,
     QueueStateOutput,
@@ -151,7 +152,7 @@ class QueueTaskGroup(TaskGroup):
         return run_queue_list(ctx)
 
     @task(cli=("queue", "add"), summary="Append a task to the queue tail", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
-    def queue_add(self, req: QueueItemInput, ctx: TaskContext) -> QueueStateOutput:
+    def queue_add(self, req: QueueAddInput, ctx: TaskContext) -> QueueStateOutput:
         return run_queue_add(ctx, req)
 
     @task(cli=("queue", "insert"), summary="Insert a task at a 1-based queue position", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)

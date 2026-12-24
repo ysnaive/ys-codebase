@@ -26,6 +26,7 @@ from yscb.agents_workflow.sdk import (
 )
 
 from agents_workflow.backlog import (
+    QueueAddInput,
     QueueItemInput,
     QueueRemoveInput,
     QueueStateOutput,
@@ -526,7 +527,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
         td_list = TaskRef(TaskId("agents-workflow.todo_list"), TodoListInput, TodoListOutput)
         td_prom = TaskRef(TaskId("agents-workflow.todo_promote"), TodoPromoteInput, TodoPromoteOutput)
         q_list = TaskRef(TaskId("agents-workflow.queue_list"), Empty, QueueStateOutput)
-        q_add = TaskRef(TaskId("agents-workflow.queue_add"), QueueItemInput, QueueStateOutput)
+        q_add = TaskRef(TaskId("agents-workflow.queue_add"), QueueAddInput, QueueStateOutput)
         q_ins = TaskRef(TaskId("agents-workflow.queue_insert"), QueueItemInput, QueueStateOutput)
         q_pop = TaskRef(TaskId("agents-workflow.queue_pop"), Empty, QueueStateOutput)
         q_rem = TaskRef(TaskId("agents-workflow.queue_remove"), QueueRemoveInput, QueueStateOutput)
@@ -586,7 +587,8 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             q_file = rm_dir / "QUEUE.md"
             self.assertEqual(assert_outcome_ok(self, cli.call(q_list, Empty())).items, ())
             self.assertFalse(q_file.exists())
-            assert_outcome_ok(self, cli.call(q_add, QueueItemInput(entry="task-B")))
+            assert_outcome_ok(self, cli.call(q_add, QueueAddInput(entry="task-B")))
+            assert_outcome_error(self, cli.call(q_ins, QueueItemInput(entry="task-bad", index=0)), ErrorCode.CONFIG_INVALID)
             assert_outcome_ok(self, cli.call(q_ins, QueueItemInput(entry="task-A", index=1)))
             self.assertTrue(q_file.is_file())
             p1 = assert_outcome_ok(self, cli.call(q_pop, Empty()))
@@ -672,6 +674,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
 
             (rev_dir / "revision_log.md").write_text(
                 "# 快速迭代紀錄書\n\n> **建立日期**：2026-12-21\n> **狀態帳本**：[plan.md](./plan.md)\n\n"
+                "## 1. 迭代紀錄清單\n\n"
                 "### [REV-01] poc-lru\n"
                 "- **異動檔案**：`foo.py`\n"
                 "- **變更摘要**：Built LRU prototype.\n"

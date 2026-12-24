@@ -16,6 +16,7 @@ from core.surface.sdk.advanced import SnapshotReader
 
 from .grammar_registry import GrammarRegistry, normalize_space_ids
 from .l0_service import L0Service
+from .query_helpers import query_import_and_type_refs, rank_and_collapse_find_nodes
 from .models import (
     AST_CATCH_UP_SYNC_REF,
     AST_INDEX_UPDATED_EVENT,
@@ -225,7 +226,7 @@ def _query_nodes_from_snapshot(
     reader: SnapshotReader,
     req: QueryNodesInput,
     spaces: tuple[str, ...],
-) -> tuple[int, tuple[SymbolNode, ...], tuple[tuple[str, int], ...], tuple[str, ...]]:
+) -> tuple[int, tuple[SymbolNode, ...], tuple[tuple[str, int], ...], tuple[str, ...], tuple[tuple[str, str], ...]]:
     where_parts: list[str] = ["1 = 1"]
     params: list[object] = []
     norm_kinds = _split_csv_tokens(req.kinds)
@@ -244,19 +245,19 @@ def _query_nodes_from_snapshot(
     if req.files:
         norm_files, file_warnings = _resolve_file_filters(reader, req.files)
         if not norm_files:
-            return (0, (), (), file_warnings)
+            return (0, (), (), file_warnings, ())
     join_files = False
     if req.since_gen is not None:
         recent_rows = reader.query_all("SELECT file_path FROM files WHERE file_gen > ?", (req.since_gen,))
         if not recent_rows:
-            return (0, (), (), file_warnings)
+            return (0, (), (), file_warnings, ())
         if len(recent_rows) <= 500:
             recent_files = tuple(str(r[0]) for r in recent_rows)
             if norm_files:
                 nf_set = frozenset(norm_files)
                 recent_files = tuple(fp for fp in recent_files if fp in nf_set)
                 if not recent_files:
-                    return (0, (), (), file_warnings)
+                    return (0, (), (), file_warnings, ())
             ph = ",".join("?" for _ in recent_files)
             where_parts.append(f"s.file_path IN ({ph})")
             params.extend(recent_files)
@@ -309,6 +310,40 @@ def _query_nodes_from_snapshot(
         else "symbols s"
     )
     order_sql = " ORDER BY s.file_path, s.start_line, s.start_byte, s.symbol_id"
+    if q_txt:
+        # Relevance ranking + bottom-up collapse BEFORE pagination so --limit serves distinct targets
+        rows = reader.query_all(
+            f"SELECT {SYMBOL_SELECT_COLS} FROM {from_sql} WHERE {where_sql}{order_sql}",
+            tuple(params),
+        )
+        if not rows:
+            return (0, (), (), file_warnings, ())
+        all_nodes = tuple(row_to_symbol_node(r) for r in rows)
+        parent_by_id: dict[str, Optional[str]] = {
+            nd.id: (str(r[16]) if r[16] is not None else None) for r, nd in zip(rows, all_nodes)
+        }
+        should_collapse = ("." not in q_txt and "::" not in q_txt) and not (
+            norm_kinds and all(k in ("method", "field", "property", "constant", "enum_member") for k in norm_kinds)
+        )
+        ranked, collapsed_notes = rank_and_collapse_find_nodes(
+            all_nodes,
+            parent_by_id=parent_by_id,
+            query=q_txt,
+            collapse=should_collapse,
+        )
+        total = len(ranked)
+        off = max(0, req.offset)
+        paged = ranked[off : off + req.limit] if req.limit > 0 else ranked[off:]
+        file_counts: tuple[tuple[str, int], ...] = ()
+        if total > len(paged):
+            fc_map: dict[str, int] = {}
+            for nd in ranked:
+                fc_map[nd.file_path] = fc_map.get(nd.file_path, 0) + 1
+            file_counts = tuple(sorted(fc_map.items(), key=lambda kv: (-kv[1], kv[0]))[:12])
+        paged_ids = {nd.id for nd in paged}
+        paged_notes = tuple((pid, txt) for pid, txt in collapsed_notes if pid in paged_ids)
+        return (total, paged, file_counts, file_warnings, paged_notes)
+
     fetch_params = list(params)
     has_window_slice = req.limit > 0 or req.offset > 0
     if req.limit > 0:
@@ -322,7 +357,7 @@ def _query_nodes_from_snapshot(
             f"SELECT {SYMBOL_SELECT_COLS} FROM {from_sql} WHERE {where_sql}{order_sql}",
             tuple(fetch_params),
         )
-        return (len(rows), tuple(row_to_symbol_node(r) for r in rows), (), file_warnings)
+        return (len(rows), tuple(row_to_symbol_node(r) for r in rows), (), file_warnings, ())
     rows = reader.query_all(
         f"SELECT {SYMBOL_SELECT_COLS}, COUNT(*) OVER() FROM {from_sql} WHERE {where_sql}{order_sql}",
         tuple(fetch_params),
@@ -331,7 +366,7 @@ def _query_nodes_from_snapshot(
         raw_total = rows[0][-1]
         total = raw_total if type(raw_total) is int else int(str(raw_total))
         nodes = tuple(row_to_symbol_node(r) for r in rows)
-        file_counts: tuple[tuple[str, int], ...] = ()
+        file_counts = ()
         if total > len(nodes):
             fc_rows = reader.query_all(
                 f"SELECT s.file_path, COUNT(*) AS cnt FROM {from_sql} WHERE {where_sql} "
@@ -339,15 +374,15 @@ def _query_nodes_from_snapshot(
                 tuple(params),
             )
             file_counts = tuple((str(r[0]), int(str(r[1]))) for r in fc_rows)
-        return (total, nodes, file_counts, file_warnings)
+        return (total, nodes, file_counts, file_warnings, ())
     if req.offset > 0:
         cnt_row = reader.query_one(
             f"SELECT COUNT(*) FROM {from_sql} WHERE {where_sql}",
             tuple(params),
         )
         total = int(str(cnt_row[0])) if cnt_row is not None else 0
-        return (total, (), (), file_warnings)
-    return (0, (), (), file_warnings)
+        return (total, (), (), file_warnings, ())
+    return (0, (), (), file_warnings, ())
 
 
 def _edge_rows_to_relations(rows: Sequence[Sequence[object]]) -> tuple[RelationEdge, ...]:
@@ -811,6 +846,27 @@ def _traverse_edges_from_snapshot(
             depth_by_id[self_sid] = 1
         _fetch_reached_symbols(new_self_ids, 1)
 
+    extra_ref_edges: list[RelationEdge] = []
+    if req.direction in (TraverseDirection.IN, TraverseDirection.BOTH) and req.status_filter is None:
+        want_imp = EdgeKind.IMPORTS in eff_kinds
+        want_tref = EdgeKind.REFERENCES in eff_kinds
+        if want_imp or want_tref:
+            ext_pairs, ext_src_ids = query_import_and_type_refs(
+                reader,
+                seed_nodes,
+                include_imports=want_imp,
+                include_type_refs=want_tref,
+                sp_clause=sp_clause,
+                sp_extra=sp_extra,
+            )
+            new_ext_ids = sorted(ext_src_ids - visited)
+            if new_ext_ids:
+                visited.update(new_ext_ids)
+                for sid in new_ext_ids:
+                    depth_by_id[sid] = 1
+                _fetch_reached_symbols(new_ext_ids, 1)
+            extra_ref_edges = [rel for _sid, rel in ext_pairs]
+
     filtered_reached.sort(key=lambda pair: (pair[0], pair[1].file_path, pair[1].span.start_line, pair[1].id))
     truncated = len(filtered_reached) > eff_limit
     kept_reached = filtered_reached[:eff_limit]
@@ -878,6 +934,18 @@ def _traverse_edges_from_snapshot(
         elif req.direction == TraverseDirection.BOTH and (ok_in or ok_out):
             edge_rows.append(er)
     relations = _edge_rows_to_relations(edge_rows)
+    if extra_ref_edges:
+        kept_id_set = {n.id for _, n in kept_reached} | seed_id_set
+        existing_keys = {(e.source_id, e.resolved_target_ids, e.kind, e.span.start_line) for e in relations}
+        merged_rels = list(relations)
+        for ex_e in extra_ref_edges:
+            if ex_e.source_id not in kept_id_set:
+                continue
+            ek = (ex_e.source_id, ex_e.resolved_target_ids, ex_e.kind, ex_e.span.start_line)
+            if ek not in existing_keys:
+                existing_keys.add(ek)
+                merged_rels.append(ex_e)
+        relations = tuple(merged_rels)
 
     poly_impls: dict[str, tuple[SymbolNode, ...]] = {}
     if req.expand_overrides and EdgeKind.CALLS in eff_kinds and req.direction in (TraverseDirection.OUT, TraverseDirection.BOTH):
@@ -1055,7 +1123,9 @@ class AstService:
         db = self._store.get_or_open()
         with db.read_snapshot() as reader:
             ast_gen = int(reader.committed_gen().value)
-            total, nodes, file_counts, file_warnings = _query_nodes_from_snapshot(reader, req, target_spaces)
+            total, nodes, file_counts, file_warnings, collapsed_notes = _query_nodes_from_snapshot(
+                reader, req, target_spaces
+            )
         return QueryNodesOutput(
             ast_generation=ast_gen,
             is_stale=is_stale,
@@ -1065,6 +1135,7 @@ class AstService:
             offset=req.offset,
             file_hit_counts=file_counts,
             warnings=(*space_warnings, *file_warnings),
+            collapsed_notes=collapsed_notes,
         )
 
     def traverse_edges(self, ctx: TaskContext, req: TraverseEdgesInput, cfg: AstConfig) -> TraverseEdgesOutput:

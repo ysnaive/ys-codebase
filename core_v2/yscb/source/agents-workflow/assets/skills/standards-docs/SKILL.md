@@ -1,6 +1,6 @@
 ---
 name: standards-docs
-description: 撰寫、組織與審校專案系統知識庫文檔（docs/ 之全域總覽、主題手冊與 DESIGN_NOTES 設計備忘）。觸發情境：查閱或更新 docs/ 知識庫文檔，或執行結案知識庫對齊審查前。
+description: 撰寫、組織與審校專案系統知識庫文檔（全域總覽、主題手冊與 DESIGN_NOTES 設計備忘）。觸發情境：查閱或更新專案系統知識庫文檔，或執行結案知識庫對齊審查前。
 ---
 
 # 專案知識庫架構與治理標準 (Standards: Docs)
@@ -29,16 +29,16 @@ description: 撰寫、組織與審校專案系統知識庫文檔（docs/ 之全�
 
 | 載體層級 | 標準路徑 | 職責定位 | 維護守門條件 |
 | :--- | :--- | :--- | :--- |
-| **全域總覽層 (Overview)** | `docs/_project/*.md`（如 `OVERVIEW.md` / `ARCHITECTURE.md`） | 專案全域定位、名詞辭典、宏觀邊界與跨分類地圖 | 變更全域定位、核心概念或跨領域邊界時同步更新 |
-| **分類概覽與專題層 (Topic)** | `docs/<Category>/README.md`<br>`docs/<Category>/[topic].md` | `README.md` 保持精簡入口與速查；複雜跨實體機制、狀態流轉或長篇操作規則拆至獨立 `[topic].md` | 修改該領域規則、流程、組態或操作指引時更新 |
-| **防膨脹設計備忘層 (`DESIGN_NOTES.md`)** | `docs/<Category>/DESIGN_NOTES.md` | 集中收錄反直覺妥協、歷史取捨不變量與高風險防坑邊界（編號 `DN-XX` + `[!CAUTION]`） | 異動複雜既有領域前必讀；新增不可打破之防坑約束時登記 |
+| **全域總覽層 (Overview)** | `@{path}("workflow.docs://")/_project/*.md`（如 `OVERVIEW.md` / `ARCHITECTURE.md`） | 專案全域定位、名詞辭典、宏觀邊界與跨分類地圖 | 變更全域定位、核心概念或跨領域邊界時同步更新 |
+| **分類概覽與專題層 (Topic)** | `@{path}("workflow.docs://")/<Category>/README.md`<br>`@{path}("workflow.docs://")/<Category>/[topic].md` | `README.md` 保持精簡入口與速查；複雜跨實體機制、狀態流轉或長篇操作規則拆至獨立 `[topic].md` | 修改該領域規則、流程、組態或操作指引時更新 |
+| **防膨脹設計備忘層 (`DESIGN_NOTES.md`)** | `@{path}("workflow.docs://")/<Category>/DESIGN_NOTES.md` | 集中收錄反直覺妥協、歷史取捨不變量與高風險防坑邊界（編號 `DN-XX` + `[!CAUTION]`） | 異動複雜既有領域前必讀；新增不可打破之防坑約束時登記 |
 
 ---
 
 ## 3. 查閱與撰寫分流 SOP（按需載入作者指南）
 
 - **情境 A：僅需「閱讀／檢索」既有知識庫**：
-  1. 先查 `docs/_project/` 全域總覽或目標領域之 `docs/<Category>/README.md` 定位脈絡。
+  1. 先查 `@{path}("workflow.docs://")/_project/` 全域總覽或目標領域之 `@{path}("workflow.docs://")/<Category>/README.md` 定位脈絡。
   2. 異動既有複雜領域前，**優先檢查該分類下是否存在 `DESIGN_NOTES.md`**，避免誤改已知不變量或踩入防坑邊界。
 - **情境 B：需要「撰寫／新增／修改」知識庫文檔，或執行結案文檔對齊審查**：
   - **[!] 強制按需載入**：動筆前**必須先讀取 [author_guide_and_checklist.md](./references/author_guide_and_checklist.md)**，遵循 Q1–Q5 歸屬決策樹、相對路徑超連結、Mermaid 圖表優先級、YAML Frontmatter Schema 與 5 項自檢清單。

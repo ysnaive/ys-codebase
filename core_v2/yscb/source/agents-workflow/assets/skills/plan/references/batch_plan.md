@@ -22,9 +22,9 @@ aw.batch-plan 執行檢核表：
 2. 立即依藍圖 §2 順序執行動態插隊，將子計畫排入 `aw.batch-review` 之前：
    `@{task}("agents-workflow.plan_insert") aw.sub-plan@<s1> aw.sub-plan@<s2> ... --model "<Model>"`
 3. 啟動 @{skill}("auto") 依序巡航各子計畫：
-   - 每個子計畫（`sub_NN_<slug>/plan.md`）依其任務性質**自治選用合適工作流**並獨立完成驗證與 `aw.close`。
+   - **子計畫切入序**：前沿到達 `aw.sub-plan` 時引擎會自動 JIT 建立空 `IDLE` 子帳本 `sub_<NN>_<slug>/plan.md`（**勿重跑 `plan new --parent`**），但**不自動切換 `active_plan`**；必先以 `@{task}("agents-workflow.plan_set_active") <parent>/sub_<NN>_<slug>`（或指令附 `-p`）切入，再執行 `@{task}("agents-workflow.plan_add") <workflow> --auto` 依任務性質自治推進至驗證與 `aw.close`，子計畫 `CLOSED` 後再切回父計畫執行 `@{task}("agents-workflow.plan_check")` 過站。
    - 嚴守**最多兩層不變量**：子計畫內嚴禁再新增 `aw.sub-plan`。
-   - 獲 `aw.batch-plan` 簽核授權後，中繼子計畫免逐站停靠人工 UX 簽核，但**所有內部交付、靜態檢核與實機驗證不得省略或放水**。
+   - 獲 `aw.batch-plan` 簽核授權後，中繼子計畫免逐站人工簽核停靠，但**所有內部交付、靜態檢核與實機驗證不得省略或放水**。
 
 ## 3. 阻斷／非阻斷雙軌熔斷協議 (Dual-Track Circuit Breaker)
 

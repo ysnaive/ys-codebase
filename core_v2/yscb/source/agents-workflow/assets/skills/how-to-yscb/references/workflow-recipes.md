@@ -26,7 +26,8 @@
 | **需求對齊或異常深度歸因** | **雙模決策討論 (`aw.discuss`)** | @{skill}("discuss") / @{skill}("plan") | 產出 `discuss_*.md` 鎖定 `DR-01..NN` 與顯式排除邊界後再推進 |
 | **邊界明確之單步局部修訂或小實驗** | **受控快速修訂 (`aw.revision`)** | @{skill}("plan") / `@{task}("agents-workflow.plan_new") <slug> -s aw.revision` | 於 `revision_log.md` 紀錄動機、異動與驗證，單步過站 |
 | **跨領域深度調研、方案剖析或多面向審計** | **三步調研 (`aw.research`)** | @{skill}("workflow-research") / `@{task}("agents-workflow.plan_new") <slug> -s aw.research@<topic>` | 零生產異動產出 3 節自由正文 `R{NN}_{topic}.md`（`frame -> analyze -> conclude`），廣域盤點、深度實證剖析與反詰後收斂詢問後續動作 |
-| **大型多階段任務拆解** | **兩層子計畫 (`aw.sub-plan`)** | @{skill}("plan")（`aw.sub-plan@<slug>#<NN>`） | 父計畫 `plan.md` 排入子計畫步階，子計畫 `sub_<NN>_<slug>/plan.md` 各自獨立推進至 `CLOSED` |
+| **大型多階段任務拆解** | **兩層子計畫 (`aw.sub-plan`)** | @{skill}("plan")（CLI 傳 `aw.sub-plan@<slug>`，帳本記為 `aw.sub-plan@<slug>#<NN>`） | 父計畫 `plan.md` 排入子計畫步階，子計畫 `sub_<NN>_<slug>/plan.md` 各自獨立推進至 `CLOSED` |
+| **3～10+ 項批次子計畫藍圖與連續巡航** | **批次計畫流 (`aw.batch`)** | @{skill}("workflow-batch") / `@{task}("agents-workflow.plan_new") <slug> -s aw.batch` | 以 `aw.batch-plan` 簽核藍圖與豁免授權、動態插隊多個 `aw.sub-plan` 連續推進，並以 `aw.batch-review` 統一收斂結案 |
 | **領域完整交付與結案歸檔** | **領域 Workflow + `aw.close`** | @{skill}("plan") → 確認後 @{skill}("auto") → `aw.close` | 依專案已安裝領域模組串接標準步階，全步階完工進入 `IDLE` 後掛入 `aw.close` 宣告 `CLOSED` |
 
 > 可執行 `@{task}("agents-workflow.workflow_list")` 與 `@{task}("agents-workflow.workflow_show", detail="usage")` 即時查詢當前專案已註冊之全部通用與領域工作流及自動織入 `Wire`。

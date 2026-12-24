@@ -18,10 +18,10 @@ description: 執行跨領域三步結構化調研與實證分析，產出 3 節�
 ## 核心紅線與啟動方式
 
 1. **純唯讀零修改紅線**：調研期間**嚴禁修改正式生產資產或持久化組態**（一次性驗證原型僅限計畫目錄 `poc/`）；確須於工作區做受控實驗須先獲許可並 `plan insert aw.revision@<exp>`。
-2. **嚴禁寫入 IDE 私有暫存目錄**：正式調研報告一律落檔於 `@{path}("workflow.plans://")` 下之 `R{NN}_{topic}.md`，**嚴禁**寫入 `brain/` 等私有暫存／Artifact 目錄。
+2. **嚴禁寫入宿主私有暫存目錄**：正式調研報告一律落檔於 `@{path}("workflow.plans://")` 下之 `R{NN}_{topic}.md`，**嚴禁**寫入宿主私有暫存／Artifact 目錄。
 3. **啟動與查閱手冊**：依 @{skill}("plan") 判定容器後執行 `@{task}("agents-workflow.plan_new") <slug> -s aw.research@<topic> --model "<Model>"`（或原地 `plan add aw.research@<topic>`），並精讀 `@{path}("skill://plan/references/research.md")`（含已安裝領域模組之取證與反詰指引）。
 
 ## 常見踩坑指南 (Gotchas)
 
 - **切勿省略廣域盤點與反向反詰就草率定論**：`§2` 動筆前先橫向盤點既有資產與成熟方案，定論前反向查驗假陽性與約束邊界。
-- **切勿為填表硬湊陪跑方案，或將報告寫入對話長文／`brain/`**：`§2` 採自由格式，報告正文落檔於 `plans/<plan>/R{NN}_{topic}.md`。
+- **切勿為填表硬湊陪跑方案，或將報告寫入對話長文／宿主私有暫存目錄**：`§2` 採自由格式，報告正文落檔於 `@{path}("workflow.plans://")/<plan>/R{NN}_{topic}.md`。

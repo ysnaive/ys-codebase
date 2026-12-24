@@ -14,7 +14,7 @@ from core.surface.sdk import (
     TaskRef,
 )
 
-SearchTier = Literal["auto", "simple", "preview", "detail"]
+SearchTier = Literal["auto", "files", "simple", "preview", "detail"]
 RetrievalMode = Literal["hybrid_rrf", "lexical_bm25_degraded", "lexical_bm25_only"]
 LexiconSourceKind = Literal["contributes", "project", "merged"]
 DocStatus = Literal["draft", "active", "deprecated", "archived"]
@@ -54,6 +54,30 @@ class SearchInput:
             summary="Batch multiple independent queries in one call (repeatable; mutually exclusive with positional query)",
         ),
     ] = ()
+    greps: Annotated[
+        tuple[str, ...],
+        Option(
+            short="g",
+            long_name="grep",
+            summary="Exact literal full-text scan across indexed spaces (repeatable; combinable with -q)",
+        ),
+    ] = ()
+    files: Annotated[
+        tuple[str, ...],
+        Option(
+            short="f",
+            long_name="file",
+            summary="Filter results to specific file path(s) or substring(s) (repeatable or comma-separated)",
+        ),
+    ] = ()
+    files_only: Annotated[
+        bool,
+        Option(
+            long_name="files-only",
+            summary="Compact 1-line-per-file broad search view (overrides auto adaptive density)",
+            group="view",
+        ),
+    ] = False
     preview: Annotated[
         bool,
         Option(short="s", summary="Tier 2 preview mode with line-numbered code/doc snippets", group="view"),
@@ -64,7 +88,7 @@ class SearchInput:
     ] = False
     simple: Annotated[
         bool,
-        Option(summary="Tier 1 compact file/symbol outline without snippets", group="view"),
+        Option(summary="Tier 1 symbol outline without snippets (overrides auto adaptive density)", group="view"),
     ] = False
     space: Annotated[
         Optional[str],
@@ -136,6 +160,29 @@ class FileSearchGroup:
     items: tuple[SearchMatchItem, ...]
     file_uri: Optional[str] = None
     spaces: tuple[str, ...] = ()
+    exact_matches: int = 0
+    exact_lines: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class GrepFileHit:
+    """Single-file exact literal match summary returned by -g/--grep."""
+
+    file_path: str
+    match_count: int
+    lines: tuple[int, ...] = ()
+    sample: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GrepQueryResult:
+    """Aggregated exact literal scan result for one -g/--grep pattern."""
+
+    pattern: str
+    total_files: int
+    total_matches: int
+    hits: tuple[GrepFileHit, ...] = ()
+    omitted_files: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,18 +196,48 @@ class BatchQueryResult:
     omitted_groups: int = 0
 
 
+def _format_exact_tag(exact_matches: int, exact_lines: tuple[int, ...]) -> str:
+    if exact_matches <= 0:
+        return ""
+    if not exact_lines:
+        return f"exact={exact_matches}"
+    l_str = ",".join(f"L{ln}" for ln in exact_lines[:6])
+    more = ",…" if exact_matches > len(exact_lines[:6]) else ""
+    return f"exact={exact_matches}@{l_str}{more}"
+
+
+def _format_compact_group_line(grp: FileSearchGroup) -> str:
+    parts: list[str] = [f"{grp.total_score:.4f}"]
+    if grp.items:
+        top = grp.items[0]
+        parts.append(f"L{top.line_number} {top.kind} {top.name}")
+        if len(grp.items) > 1:
+            parts[-1] += f" (+{len(grp.items) - 1})"
+    ex = _format_exact_tag(grp.exact_matches, grp.exact_lines)
+    if ex:
+        parts.append(ex)
+    uri_tail = f" ({grp.file_uri})" if grp.file_uri else ""
+    return f"  {grp.file_path} [{' | '.join(parts)}]{uri_tail}"
+
+
 def _append_rendered_groups(
     lines: list[str],
     results: tuple[FileSearchGroup, ...],
     *,
-    tier: Literal["simple", "preview", "detail"],
+    tier: Literal["files", "simple", "preview", "detail"],
     omitted_groups: int,
     budget_label: str = "8,000-char auto budget",
 ) -> None:
-    for grp in results:
+    for idx, grp in enumerate(results):
+        if tier == "files" or (tier == "simple" and idx >= 3 and not grp.items[:1] == ()):
+            if tier == "files" or (tier == "simple" and idx >= 3):
+                lines.append(_format_compact_group_line(grp))
+                continue
         uri_tail = f" ({grp.file_uri})" if grp.file_uri else ""
         sp_tail = f" spaces={list(grp.spaces)}" if (tier == "detail" and grp.spaces) else ""
-        lines.append(f"  {grp.file_path} [{grp.language}, score={grp.total_score:.4f}]{sp_tail}{uri_tail}")
+        ex_tag = _format_exact_tag(grp.exact_matches, grp.exact_lines)
+        ex_tail = f", {ex_tag}" if ex_tag else ""
+        lines.append(f"  {grp.file_path} [{grp.language}, score={grp.total_score:.4f}{ex_tail}]{sp_tail}{uri_tail}")
         for itm in grp.items:
             sig = f" :: {itm.signature}" if itm.signature else f" :: {itm.name}"
             lines.append(
@@ -187,16 +264,32 @@ def _append_rendered_groups(
     if omitted_groups > 0:
         lines.append(
             f"  ... [omitted {omitted_groups} file group(s) due to {budget_label}; "
-            "pass --limit=<N> to view more]"
+            "pass --limit=<N> or -f <file> to drill down]"
         )
+
+
+def _append_grep_results(lines: list[str], grep_results: tuple[GrepQueryResult, ...]) -> None:
+    n_g = len(grep_results)
+    for idx, gr in enumerate(grep_results, start=1):
+        prefix = f"[{idx}/{n_g}] " if n_g > 1 else ""
+        if not gr.hits:
+            lines.append(f"=== {prefix}精確字面值 {gr.pattern!r}: 0 命中 ===")
+            continue
+        lines.append(f"=== {prefix}精確字面值 {gr.pattern!r} (命中 {gr.total_files} 檔 / {gr.total_matches} 處) ===")
+        for h in gr.hits:
+            ex = _format_exact_tag(h.match_count, h.lines)
+            samp = f" :: {h.sample}" if h.sample else ""
+            lines.append(f"  {h.file_path} [{ex}]{samp}")
+        if gr.omitted_files > 0:
+            lines.append(f"  ... [omitted {gr.omitted_files} file(s); narrow with --ftype or -f <file>]")
 
 
 @dataclass(frozen=True, slots=True)
 class SearchOutput(HumanRenderable):
-    """Output DTO for knowledge-db.search preserving 3-tier token density and [GUARD] notices."""
+    """Output DTO for knowledge-db.search preserving adaptive density, exact grep, and [GUARD] notices."""
 
     query: str
-    tier: Literal["simple", "preview", "detail"]
+    tier: Literal["files", "simple", "preview", "detail"]
     retrieval_mode: RetrievalMode
     ast_generation: int
     total: int
@@ -206,6 +299,7 @@ class SearchOutput(HumanRenderable):
     expanded_terms: tuple[str, ...] = ()
     omitted_groups: int = 0
     batch_results: tuple[BatchQueryResult, ...] = ()
+    grep_results: tuple[GrepQueryResult, ...] = ()
 
     def render_text(self) -> str:
         lines: list[str] = []
@@ -231,20 +325,23 @@ class SearchOutput(HumanRenderable):
                     omitted_groups=bq.omitted_groups,
                     budget_label="shared batch char budget",
                 )
-            return "\n".join(lines)
-        if not self.results:
+        elif self.results:
+            lines.append(
+                f"[knowledge-db] 查詢 {self.query!r} 命中 {self.total} 個檔案群組 "
+                f"(tier={self.tier}, mode={self.retrieval_mode}, gen={self.ast_generation}):"
+            )
+            _append_rendered_groups(
+                lines,
+                self.results,
+                tier=self.tier,
+                omitted_groups=self.omitted_groups,
+            )
+        elif not self.grep_results:
             lines.append(f"[knowledge-db] 查無匹配結果: {self.query!r} (mode={self.retrieval_mode})")
-            return "\n".join(lines)
-        lines.append(
-            f"[knowledge-db] 查詢 {self.query!r} 命中 {self.total} 個檔案群組 "
-            f"(tier={self.tier}, mode={self.retrieval_mode}, gen={self.ast_generation}):"
-        )
-        _append_rendered_groups(
-            lines,
-            self.results,
-            tier=self.tier,
-            omitted_groups=self.omitted_groups,
-        )
+        if self.grep_results:
+            if not self.batch_results and not self.results:
+                lines.append(f"[knowledge-db] 精確字面值掃描 (gen={self.ast_generation}):")
+            _append_grep_results(lines, self.grep_results)
         return "\n".join(lines)
 
 

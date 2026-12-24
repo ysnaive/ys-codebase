@@ -435,6 +435,7 @@ class FileSymbolGraph:
     imports: tuple[ImportSpec, ...] = ()
     outgoing_edges: tuple[RelationEdge, ...] = ()
     regions: tuple[SyntaxRegion, ...] = ()
+    total_lines: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -693,11 +694,13 @@ class FileOutline:
     merged: bool = False
     nodes: tuple[OutlineNode, ...] = ()
     error: str = ""
+    total_lines: int = 0
 
 
 _AST_DOC_SUMMARY_MAX_CHARS: Final[int] = 100
 _AST_RENDER_CHAR_BUDGET: Final[int] = 8000
 _AST_RENDER_MIN_ITEMS: Final[int] = 10
+_AST_LARGE_FILE_LINES: Final[int] = 350
 
 
 def _truncate_doc_summary(text: str, max_chars: int = _AST_DOC_SUMMARY_MAX_CHARS) -> str:
@@ -720,57 +723,152 @@ def _format_top_files_summary(file_counts: Sequence[tuple[str, int]], *, max_fil
     return ", ".join(parts)
 
 
-def _render_outline_nodes(nodes: tuple[OutlineNode, ...], indent: int, merged: bool, out: list[str]) -> None:
+def _format_line_range(start_line: int, end_line: int) -> str:
+    return f"L{start_line}" if start_line == end_line else f"L{start_line}-{end_line}"
+
+
+def _format_compact_mods(visibility: str, modifiers: tuple[str, ...]) -> str:
+    extra = [m for m in modifiers if m and m != visibility and m != "public"]
+    vis_list = ([visibility] if visibility and visibility != "public" else []) + extra
+    return f" ({', '.join(vis_list)})" if vis_list else ""
+
+
+def _format_outline_display_label(node: OutlineNode) -> str:
+    label = node.signature if node.signature else node.name
+    low = label.lstrip().lower()
+    if low.startswith((f"{node.kind} ", "def ", "async def ", "class ", "interface ", "struct ", "enum ", "type ")):
+        return label
+    return f"{node.kind} {label}"
+
+
+def _render_outline_nodes(
+    nodes: tuple[OutlineNode, ...],
+    indent: int,
+    merged: bool,
+    out: list[str],
+    *,
+    include_doc: bool = True,
+    fold_methods: bool = False,
+) -> None:
     pad = "  " * indent
+    # Group plain leaf fields inside the same container onto one lossless summary line
+    field_buf: list[str] = []
+    method_buf: list[str] = []
+
+    def _flush_fields() -> None:
+        if field_buf:
+            out.append(f"{pad}fields: {', '.join(field_buf)}")
+            field_buf.clear()
+
+    def _flush_methods() -> None:
+        if method_buf:
+            out.append(f"{pad}methods: {', '.join(method_buf)}")
+            method_buf.clear()
+
     for node in nodes:
-        mods = [node.visibility] + [m for m in node.modifiers if m != node.visibility]
-        mod_str = f" ({', '.join(m for m in mods if m)})" if any(mods) else ""
-        label = node.signature if node.signature else node.name
-        display_label = label if label.startswith(f"{node.kind} ") else f"{node.kind} {label}"
+        is_plain_field = (
+            node.kind == "field"
+            and not node.children
+            and not node.partial_siblings
+            and not (merged and node.source_file)
+            and (not include_doc or not node.doc_summary)
+        )
+        if is_plain_field:
+            _flush_methods()
+            field_buf.append(f"{node.name}({_format_line_range(node.span.start_line, node.span.end_line)})")
+            continue
+
+        is_foldable_method = (
+            fold_methods
+            and node.kind in ("method", "function", "property")
+            and not node.children
+            and not node.partial_siblings
+            and not (merged and node.source_file)
+        )
+        if is_foldable_method:
+            _flush_fields()
+            method_buf.append(f"{node.name}({_format_line_range(node.span.start_line, node.span.end_line)})")
+            continue
+
+        _flush_fields()
+        _flush_methods()
+        mod_str = _format_compact_mods(node.visibility, node.modifiers)
+        display_label = _format_outline_display_label(node)
         if merged and node.source_file:
-            loc = f"[{node.source_file} L{node.span.start_line}-L{node.span.end_line}]"
+            loc = f"[{node.source_file} {_format_line_range(node.span.start_line, node.span.end_line)}]"
         elif merged and node.partial_siblings:
             loc = f"[merged: {len(node.partial_siblings) + 1} files]"
         else:
-            loc = f"[L{node.span.start_line}-L{node.span.end_line}]"
+            loc = f"[{_format_line_range(node.span.start_line, node.span.end_line)}]"
         out.append(f"{pad}{display_label} {loc}{mod_str}")
-        if node.doc_summary:
+        if include_doc and node.doc_summary:
             doc_txt = _truncate_doc_summary(node.doc_summary)
             if doc_txt:
                 out.append(f"{pad}  doc: {doc_txt}")
         if not merged and node.partial_siblings:
             sibs = ", ".join(
-                f"{s.file_path} L{s.start_line}-L{s.end_line} ({s.member_count} members)"
+                f"{s.file_path} {_format_line_range(s.start_line, s.end_line)} ({s.member_count} members)"
                 for s in node.partial_siblings
             )
             out.append(f"{pad}  [Partial Siblings: {sibs}]")
         if node.children:
-            _render_outline_nodes(node.children, indent + 1, merged, out)
+            _render_outline_nodes(
+                node.children,
+                indent + 1,
+                merged,
+                out,
+                include_doc=include_doc,
+                fold_methods=fold_methods,
+            )
+    _flush_fields()
+    _flush_methods()
 
 
 @dataclass(frozen=True, slots=True)
 class OutlineOutput(HumanRenderable, ExitCodeProvider):
-    """Batch output DTO for ast.outline."""
+    """Batch output DTO for ast.outline with lossless progressive compaction under 8,000-char budget."""
 
     files: tuple[FileOutline, ...]
 
     def exit_code(self) -> int:
         return 1 if any(f.error for f in self.files) else 0
 
-    def render_text(self) -> str:
+    def _render_at_density(self, *, include_doc: bool, fold_methods: bool) -> str:
         lines: list[str] = []
         for f in self.files:
-            tag = f"{f.language}, merged" if f.merged else f.language
+            tag_parts = [f.language] if f.language else []
+            if f.total_lines > 0:
+                if f.total_lines > _AST_LARGE_FILE_LINES:
+                    tag_parts.append(f"{f.total_lines}L -> large: slice")
+                else:
+                    tag_parts.append(f"{f.total_lines}L")
+            if f.merged:
+                tag_parts.append("merged")
+            tag = ", ".join(tag_parts)
             lines.append(f"=== {f.file_path} [{tag}] ===")
             if f.error:
                 lines.append(f"  [ERROR] {f.error}")
                 continue
-            if f.module_doc_summary:
+            if include_doc and f.module_doc_summary:
                 mod_doc = _truncate_doc_summary(f.module_doc_summary)
                 if mod_doc:
                     lines.append(f"  doc: {mod_doc}")
-            _render_outline_nodes(f.nodes, 1, f.merged, lines)
+            _render_outline_nodes(f.nodes, 1, f.merged, lines, include_doc=include_doc, fold_methods=fold_methods)
         return "\n".join(lines)
+
+    def render_text(self) -> str:
+        full_txt = self._render_at_density(include_doc=True, fold_methods=False)
+        if len(full_txt) <= _AST_RENDER_CHAR_BUDGET:
+            return full_txt
+        l1_txt = self._render_at_density(include_doc=False, fold_methods=False)
+        if len(l1_txt) <= _AST_RENDER_CHAR_BUDGET:
+            return l1_txt + "\n[budget] Auto-omitted doc summaries to fit 8,000-char limit (all symbols listed)."
+        l2_txt = self._render_at_density(include_doc=False, fold_methods=True)
+        return (
+            l2_txt
+            + "\n[budget] Auto-folded method signatures to fit 8,000-char limit (all files & symbols listed; "
+            "run 'yscb ast outline <single_file>' for full signatures)."
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1030,6 +1128,7 @@ class QueryNodesOutput(HumanRenderable):
     offset: int = 0
     file_hit_counts: tuple[tuple[str, int], ...] = ()
     warnings: tuple[str, ...] = ()
+    collapsed_notes: tuple[tuple[str, str], ...] = ()
 
     def render_text(self) -> str:
         lines: list[str] = list(self.warnings)
@@ -1039,15 +1138,19 @@ class QueryNodesOutput(HumanRenderable):
             )
         plural = "symbol" if self.total_matched == 1 else "symbols"
         lines.append(f"Matched {self.total_matched} {plural} (gen={self.ast_generation}):")
+        collapse_map = dict(self.collapsed_notes)
         grouped: dict[str, list[SymbolNode]] = {}
+        file_order: list[str] = []
         for node in self.nodes:
+            if node.file_path not in grouped:
+                file_order.append(node.file_path)
             grouped.setdefault(node.file_path, []).append(node)
         char_used = sum(len(ln) + 1 for ln in lines)
         rendered_count = 0
         budget_stopped = False
         omitted_in_page: list[tuple[str, int]] = []
-        for fpath in sorted(grouped.keys()):
-            file_nodes = sorted(grouped[fpath], key=lambda n: (n.span.start_line, n.span.start_byte))
+        for fpath in file_order:
+            file_nodes = grouped[fpath]
             if budget_stopped:
                 omitted_in_page.append((fpath, len(file_nodes)))
                 continue
@@ -1062,9 +1165,11 @@ class QueryNodesOutput(HumanRenderable):
                 label = _symbol_signature_or_fqn(node)
                 display_label = label if label.startswith(f"{node.kind} ") else f"{node.kind} {label}"
                 lc = f" ({node.span.line_count} lines)" if node.span.line_count > 1 else ""
+                col_note = collapse_map.get(node.id, "")
+                col_part = f" ({col_note})" if col_note else ""
                 doc_short = _truncate_doc_summary(node.doc_summary) if node.doc_summary else ""
                 doc_part = f" — {doc_short}" if doc_short else ""
-                entry_ln = f"    L{node.span.start_line}-L{node.span.end_line}{lc}: {display_label} ({vis}){doc_part}"
+                entry_ln = f"    L{node.span.start_line}-L{node.span.end_line}{lc}: {display_label} ({vis}){col_part}{doc_part}"
                 file_lines.append(entry_ln)
                 char_used += len(entry_ln) + 1
                 rendered_count += 1

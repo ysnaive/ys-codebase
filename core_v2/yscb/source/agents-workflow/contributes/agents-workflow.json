@@ -32,7 +32,7 @@
     },
     "RXX_research_report": {
       "source": "module://agents-workflow/assets/templates/RXX_research_report.tmpl.md",
-      "description": "5-section domain-agnostic research report template"
+      "description": "3-section free-body domain-agnostic research report template"
     },
     "handoff": {
       "source": "module://agents-workflow/assets/templates/handoff.tmpl.md",

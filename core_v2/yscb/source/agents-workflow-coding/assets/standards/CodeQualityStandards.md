@@ -40,7 +40,7 @@
    - **[!] 零殘留轉發殼層鐵律**：抽離後**嚴禁在原類別保留 `_helper = staticmethod(_helper)` 或 1 行 `return _helper(...)` 轉發殼**，必須同步將同模組與 `tests/` 內的呼叫點更新至正統純函式入口。
 3. **`S3` 跨方法同構模式聚合與樣板抽離 (Isomorphic Pattern Aggregation)**：
    - 將重複的控制流與資源管理骨架提取為通用包裹函式或 Scoped Context。
-   - **[!] 20% 差異分支不變量保護與 DIM 防遞迴守門**：合併 80% 相似代碼前，必須逐行核對那 **20% 差異分支的業務邊界不變量**（如專屬門檻、快取處置旗標、診斷優先序、局部更新 vs. 全量覆寫）並 100% 無損保留；在支援介面預設實作（C# DIM / Java `default`）的語言中，嚴禁於具體類別方法內寫出 `((IInterface)this).Method(...)` 造成虛擬分派無窮遞迴，必須提取為介面內 `static` 輔助函式共呼。
+   - **[!] 20% 差異分支不變量保護與 DIM 防遞迴守門**：合併 80% 相似代碼前，必須逐行核對那 **20% 差異分支的業務邊界不變量**（如專屬門檻、快取處置旗標、診斷優先序、局部更新 vs. 全量覆寫）並 100% 無損保留，移除過時相容分支（如 `hasattr`）時同步更新 `tests/` 內 `Dummy*`/`Mock*` 測試替身；在支援介面預設實作（C# DIM / Java `default`）的語言中，嚴禁於具體類別方法內寫出 `((IInterface)this).Method(...)` 造成虛擬分派無窮遞迴，必須提取為介面內 `static` 輔助函式共呼。
 4. **`S4` 控制流扁平化與表驅動分派 (Guard Clauses & Table-Driven Dispatch)**：
    - 反轉前置條件作頂部衛語句，使主幹邏輯維持在第 1 層縮排；超過 3~4 個對稱條件分支改用常數分派映射表（Dispatch Map）。
 5. **`S5` 資料團塊封裝與唯讀集合保級 (Data Clump Encapsulation & Read-Only Collection Preservation)**：

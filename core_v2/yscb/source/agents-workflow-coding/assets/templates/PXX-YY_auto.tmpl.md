@@ -63,7 +63,7 @@
 
 - [ ] **TASK-01**：[待填寫：核心介面與業務實作]
 - [ ] **TASK-02**：[待填寫：自動化測試與邊界用例撰寫]
-- [ ] **TASK-DOC**：[待填寫：同步更新新增／異動公開介面 Docstrings 與 Why-Driven 註解（中觀 docs/ 留待 kdb.sync-docs 與 code.p07 對齊）]
+- [ ] **TASK-DOC**：[待填寫：同步更新新增／異動公開介面 Docstrings 與 Why-Driven 註解（中觀 docs/ 留待 code.p07 對齊）]
 
 > **BACKPROP 鐵律**：凡偏差等級為 `Major` 或 `Critical`，必須同步回寫本檔 §2/§3 並於下表「處置方式與同步狀態」明確標註 **`已回寫`**。
 

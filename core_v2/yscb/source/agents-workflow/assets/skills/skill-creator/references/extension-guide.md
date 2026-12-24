@@ -115,7 +115,7 @@
       "param_hint": "topic",
       "standalone": false,
       "refs": { "skills": ["standards-mymod"], "docs": ["skill://standards-mymod/references/design.md"] },
-      "outputs": [{ "path": "design_{param}.md", "template": "mymod_design", "description": "設計檔" }],
+      "outputs": [{ "path": "design_{param}.md", "template": "template://mymod_design.tmpl.md", "description": "設計檔" }],
       "prepare": "agents-workflow.scaffold_outputs",
       "gates": ["agents-workflow.check_outputs"]
     }

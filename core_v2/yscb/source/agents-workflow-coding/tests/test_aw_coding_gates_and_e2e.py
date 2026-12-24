@@ -175,7 +175,7 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
                 / "P07_walkthrough.tmpl.md"
             ).read_text(encoding="utf-8")
             self.assertIn("aw.close", p07_tmpl)
-            self.assertIn("kdb.sync-docs", p07_tmpl)
+            self.assertNotIn("kdb.sync-docs", p07_tmpl)
 
             for compiled_path in (
                 self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_p07_walkthrough.md",

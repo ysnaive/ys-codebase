@@ -135,8 +135,15 @@ class TodoPromoteOutput(HumanRenderable):
 
 
 @dataclass(frozen=True, slots=True)
+class QueueAddInput:
+    """Input for `yscb aw queue add <entry>` (always appends to tail)."""
+
+    entry: Annotated[str, Arg(name="entry", summary="Task description or plan reference")]
+
+
+@dataclass(frozen=True, slots=True)
 class QueueItemInput:
-    """Input for `yscb aw queue add|insert`."""
+    """Input for `yscb aw queue insert <entry> [--index N]`."""
 
     entry: Annotated[str, Arg(name="entry", summary="Task description or plan reference")]
     index: Annotated[Optional[int], Option(summary="1-based position for insert (defaults to 1)")] = None
@@ -446,7 +453,7 @@ def run_queue_list(ctx: TaskContext) -> QueueStateOutput:
     return QueueStateOutput(action="list", popped=None, items=tuple(_read_queue_items(ctx, q_uri)))
 
 
-def run_queue_add(ctx: TaskContext, req: QueueItemInput) -> QueueStateOutput:
+def run_queue_add(ctx: TaskContext, req: QueueAddInput) -> QueueStateOutput:
     """Append an item to the tail of QUEUE.md."""
     entry = req.entry.strip()
     if not entry:
@@ -463,9 +470,11 @@ def run_queue_insert(ctx: TaskContext, req: QueueItemInput) -> QueueStateOutput:
     entry = req.entry.strip()
     if not entry:
         raise YscbError(ErrorCode.CONFIG_INVALID, "Queue entry cannot be empty.")
+    if req.index is not None and req.index < 1:
+        raise YscbError(ErrorCode.CONFIG_INVALID, f"Queue insert index must be >= 1 (1-based), got {req.index}.")
     q_uri = ctx.load_config(AwConfig).paths.roadmap.join("QUEUE.md")
     items = _read_queue_items(ctx, q_uri)
-    pos = max(0, min(len(items), (req.index - 1) if req.index is not None else 0))
+    pos = min(len(items), (req.index - 1) if req.index is not None else 0)
     items.insert(pos, entry)
     _write_queue_items(ctx, q_uri, items)
     return QueueStateOutput(action="insert", popped=None, items=tuple(items))

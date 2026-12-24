@@ -9,7 +9,7 @@ from typing import Literal, Optional
 
 from core.surface.sdk import ErrorCode, ProgressEvent, TaskContext, YscbError
 
-from ...sdk import BatchQueryResult, RetrievalMode, SearchInput, SearchOutput
+from ...sdk import BatchQueryResult, FileSearchGroup, GrepQueryResult, RetrievalMode, SearchInput, SearchOutput
 from ..config import KnowledgeDBConfig
 from ..embedding.service import (
     EmbeddingService,
@@ -29,7 +29,14 @@ from ..sync.coordinator import (
     sync_workspace,
 )
 from ..sync.spaces import resolve_effective_spaces
-from .rrf import VECTOR_ONLY_COSINE_MIN, aggregate_file_groups, fuse_rrf_rankings
+from .grep_scan import (
+    collect_candidate_file_uris,
+    is_single_identifier_query,
+    matches_file_filters,
+    parse_file_filters,
+    scan_exact_literals,
+)
+from .rrf import RankedFileGroup, VECTOR_ONLY_COSINE_MIN, aggregate_file_groups, fuse_rrf_rankings
 from .selector import infer_query_selector
 
 
@@ -129,10 +136,32 @@ def _parse_ftypes(raw_ftype: Optional[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(p for p in parts if p))
 
 
-def _resolve_tier(req: SearchInput) -> Literal["simple", "preview", "detail"]:
+def _resolve_explicit_tier(req: SearchInput) -> Optional[Literal["files", "simple", "preview", "detail"]]:
     if req.detail:
         return "detail"
     if req.preview:
+        return "preview"
+    if req.files_only:
+        return "files"
+    if req.simple:
+        return "simple"
+    return None
+
+
+def _resolve_adaptive_tier(
+    req: SearchInput,
+    total_file_groups: int,
+    *,
+    is_batch: bool,
+) -> Literal["files", "simple", "preview", "detail"]:
+    explicit = _resolve_explicit_tier(req)
+    if explicit is not None:
+        return explicit
+    if is_batch and total_file_groups >= 11:
+        return "files"
+    if total_file_groups >= 11:
+        return "files"
+    if 1 <= total_file_groups <= 3 and not is_batch:
         return "preview"
     return "simple"
 
@@ -346,9 +375,8 @@ class HybridRetrievalEngine:
         self._vector_cache = built
         return built
 
-    def _run_one_query(
+    def _rank_one_query(
         self,
-        ctx: TaskContext,
         req: SearchInput,
         *,
         raw_query: str,
@@ -360,10 +388,10 @@ class HybridRetrievalEngine:
         space_ids: tuple[str, ...],
         effective_weights: Mapping[str, float],
         ftypes: tuple[str, ...],
-        tier: Literal["simple", "preview", "detail"],
+        file_filters: tuple[str, ...],
+        need_docstring: bool,
         limit_num: int,
-        char_budget: Optional[int] = None,
-    ) -> BatchQueryResult:
+    ) -> tuple[str, tuple[RankedFileGroup, ...], tuple[str, ...]]:
         sel = infer_query_selector(raw_query, explicit_kinds=req.kind)
         expanded = lexicon.expand_query(sel.effective_query)
 
@@ -414,7 +442,7 @@ class HybridRetrievalEngine:
         all_sym_map, all_file_spaces = repo.load_symbols_by_ids(
             winner_ids,
             include_members=False,
-            include_docstring=(tier != "simple"),
+            include_docstring=need_docstring,
             preloaded_file_spaces=(vec_cache.file_spaces_map if vec_cache is not None else None),
         )
 
@@ -428,10 +456,26 @@ class HybridRetrievalEngine:
             sym_pool_cap=sym_pool_cap,
         )
         ranked_groups = aggregate_file_groups(fused)
+        if file_filters:
+            ranked_groups = tuple(g for g in ranked_groups if matches_file_filters(g.file_path, file_filters))
         selected_groups = select_ranked_groups(ranked_groups, limit_spec=req.limit)
+        return (raw_query, selected_groups, expanded.expanded_terms)
 
+    def _format_ranked_query(
+        self,
+        ctx: TaskContext,
+        req: SearchInput,
+        *,
+        raw_query: str,
+        selected_groups: tuple[RankedFileGroup, ...],
+        expanded_terms: tuple[str, ...],
+        tier: Literal["files", "simple", "preview", "detail"],
+        max_snippet_lines: int,
+        char_budget: Optional[int],
+        exact_res: Optional[GrepQueryResult],
+    ) -> BatchQueryResult:
         file_uri_map: dict[str, str] = {}
-        if tier != "simple" or req.file_uri:
+        if tier in ("preview", "detail") or req.file_uri:
             for grp in selected_groups:
                 if grp.spaces:
                     try:
@@ -441,21 +485,48 @@ class HybridRetrievalEngine:
                 else:
                     file_uri_map[grp.file_path] = f"project://{grp.file_path}"
 
+        exact_map: dict[str, tuple[int, tuple[int, ...]]] = {}
+        if exact_res is not None:
+            for h in exact_res.hits:
+                exact_map[h.file_path] = (h.match_count, h.lines)
+
         fmt_res = self._formatter.format_groups(
             ctx.vfs,
             selected_groups,
             tier=tier,
             limit_spec=req.limit,
-            max_snippet_lines=req.max_snippet_lines,
+            max_snippet_lines=max_snippet_lines,
             include_file_uri=req.file_uri,
             file_uri_map=file_uri_map,
             char_budget=char_budget,
+            exact_hits_by_file=exact_map if exact_map else None,
         )
+        final_groups = list(fmt_res.groups)
+        if exact_res is not None and exact_res.hits:
+            present = {g.file_path for g in final_groups}
+            extra_cap = 15 if tier == "files" else 8
+            added = 0
+            for h in exact_res.hits:
+                if h.file_path in present:
+                    continue
+                if added >= extra_cap:
+                    break
+                final_groups.append(
+                    FileSearchGroup(
+                        file_path=h.file_path,
+                        total_score=0.0,
+                        language="",
+                        items=(),
+                        exact_matches=h.match_count,
+                        exact_lines=h.lines,
+                    )
+                )
+                added += 1
         return BatchQueryResult(
             query=raw_query,
-            total=len(fmt_res.groups) + fmt_res.omitted_groups,
-            results=fmt_res.groups,
-            expanded_terms=expanded.expanded_terms,
+            total=len(final_groups) + fmt_res.omitted_groups,
+            results=tuple(final_groups),
+            expanded_terms=expanded_terms,
             omitted_groups=fmt_res.omitted_groups,
         )
 
@@ -476,24 +547,31 @@ class HybridRetrievalEngine:
         """Execute JIT sync, tolerance evaluation, 4-field BM25 + ONNX RRF, and 3-tier rendering."""
         pos_query = " ".join(req.query).strip()
         opt_queries = tuple(q.strip() for q in req.queries if q and q.strip())
+        grep_patterns = tuple(g.strip() for g in req.greps if g and g.strip())
         if pos_query and opt_queries:
             raise YscbError(
                 ErrorCode.CONFIG_INVALID,
                 "Positional <query...> and repeatable -q/--query are mutually exclusive.",
             )
         all_queries = opt_queries if opt_queries else ((pos_query,) if pos_query else ())
-        raw_query = all_queries[0] if len(all_queries) == 1 else " | ".join(all_queries)
-        tier = _resolve_tier(req)
+        raw_query = (
+            all_queries[0]
+            if len(all_queries) == 1
+            else (" | ".join(all_queries) if all_queries else " | ".join(grep_patterns))
+        )
+        explicit_tier = _resolve_explicit_tier(req)
+        fallback_tier: Literal["files", "simple", "preview", "detail"] = explicit_tier or "simple"
         effective_spaces = resolve_effective_spaces(ctx, raw_space_weights, single_space=req.space)
         effective_weights = {sp.space_id: sp.weight for sp in effective_spaces}
         space_ids = tuple(sp.space_id for sp in effective_spaces)
+        file_filters = parse_file_filters(req.files)
 
-        if not all_queries or not effective_spaces:
+        if (not all_queries and not grep_patterns) or not effective_spaces:
             wms = repo.read_watermarks()
             acked = int(wms.get(WM_ACKED_AST_GEN, "0") or 0)
             mode: RetrievalMode = "lexical_bm25_only" if (req.lexical_only or not cfg.enable_vector_search) else "lexical_bm25_degraded"
             empty_space_guard = ""
-            if all_queries and not effective_spaces:
+            if (all_queries or grep_patterns) and not effective_spaces:
                 if req.space and req.space.strip():
                     all_spaces = resolve_effective_spaces(ctx, raw_space_weights, single_space=None)
                     if all_spaces:
@@ -510,7 +588,7 @@ class HybridRetrievalEngine:
                     )
             return SearchOutput(
                 query=raw_query,
-                tier=tier,
+                tier=fallback_tier,
                 retrieval_mode=mode,
                 ast_generation=acked,
                 total=0,
@@ -518,7 +596,7 @@ class HybridRetrievalEngine:
                 guard_notice=empty_space_guard,
             )
 
-        want_vectors = cfg.enable_vector_search and not req.lexical_only
+        want_vectors = bool(all_queries) and cfg.enable_vector_search and not req.lexical_only
         synced_ast_gen: Optional[int] = None
         if not skip_jit_sync:
             sync_res = sync_workspace(
@@ -538,10 +616,10 @@ class HybridRetrievalEngine:
             )
             synced_ast_gen = sync_res.acked_ast_generation
 
-        tol = evaluate_stage2_tolerance(repo, cfg, embedding_svc, lexical_only=req.lexical_only)
+        tol = evaluate_stage2_tolerance(repo, cfg, embedding_svc, lexical_only=(req.lexical_only or not all_queries))
         use_vectors = want_vectors and tol.use_vectors
-        guard_notice = tol.guard_notice
-        degraded_notice = tol.degraded_notice
+        guard_notice = tol.guard_notice if all_queries else ""
+        degraded_notice = tol.degraded_notice if all_queries else ""
         ftypes = _parse_ftypes(req.ftype)
         limit_num = _resolve_fetch_limit(req.limit)
 
@@ -567,10 +645,9 @@ class HybridRetrievalEngine:
                 if not guard_notice and not degraded_notice:
                     degraded_notice = DEGRADED_BUSY_NOTICE
 
-        per_query_budget = max(1200, AUTO_HARD_CHAR_BUDGET // len(all_queries)) if len(all_queries) > 1 else None
-        batch_out = tuple(
-            self._run_one_query(
-                ctx,
+        need_doc = explicit_tier in (None, "preview", "detail")
+        ranked_entries = [
+            self._rank_one_query(
                 req,
                 raw_query=q_txt,
                 q_vec=q_vec,
@@ -581,11 +658,52 @@ class HybridRetrievalEngine:
                 space_ids=space_ids,
                 effective_weights=effective_weights,
                 ftypes=ftypes,
-                tier=tier,
+                file_filters=file_filters,
+                need_docstring=need_doc,
                 limit_num=limit_num,
-                char_budget=per_query_budget,
             )
             for q_txt, q_vec in zip(all_queries, q_vecs)
+        ]
+
+        # Single-pass exact literal scan for explicit -g patterns AND single-identifier semantic queries
+        auto_ident_queries = tuple(q for q in all_queries if is_single_identifier_query(q))
+        all_scan_patterns = tuple(dict.fromkeys((*grep_patterns, *auto_ident_queries)))
+        scan_map: dict[str, GrepQueryResult] = {}
+        if all_scan_patterns:
+            cand_files = collect_candidate_file_uris(
+                ctx, repo, space_ids=space_ids, ftypes=ftypes, file_filters=file_filters
+            )
+            for gres in scan_exact_literals(ctx, cand_files, all_scan_patterns):
+                scan_map[gres.pattern] = gres
+
+        explicit_grep_results = tuple(scan_map[p] for p in grep_patterns if p in scan_map)
+        total_candidate_files = sum(
+            len({g.file_path for g in sel_grps} | ({h.file_path for h in scan_map[q_txt].hits} if q_txt in scan_map else set()))
+            for q_txt, sel_grps, _exp in ranked_entries
+        )
+        eff_tier = _resolve_adaptive_tier(req, total_candidate_files, is_batch=len(all_queries) > 1)
+        is_auto_preview = (explicit_tier is None) and (eff_tier == "preview")
+        eff_max_snippet = min(req.max_snippet_lines, 18) if is_auto_preview else req.max_snippet_lines
+        if len(all_queries) > 1:
+            per_query_budget: Optional[int] = max(1200, AUTO_HARD_CHAR_BUDGET // len(all_queries))
+        elif is_auto_preview:
+            per_query_budget = 6000
+        else:
+            per_query_budget = None
+
+        batch_out = tuple(
+            self._format_ranked_query(
+                ctx,
+                req,
+                raw_query=q_txt,
+                selected_groups=sel_grps,
+                expanded_terms=exp_terms,
+                tier=eff_tier,
+                max_snippet_lines=eff_max_snippet,
+                char_budget=per_query_budget,
+                exact_res=scan_map.get(q_txt),
+            )
+            for q_txt, sel_grps, exp_terms in ranked_entries
         )
 
         if synced_ast_gen is not None:
@@ -600,11 +718,23 @@ class HybridRetrievalEngine:
         else:
             r_mode = "lexical_bm25_degraded"
 
+        if not batch_out:
+            return SearchOutput(
+                query=raw_query,
+                tier="files",
+                retrieval_mode=r_mode,
+                ast_generation=acked,
+                total=sum(g.total_files for g in explicit_grep_results),
+                results=(),
+                guard_notice=guard_notice,
+                degraded_notice=degraded_notice,
+                grep_results=explicit_grep_results,
+            )
         if len(batch_out) == 1:
             one = batch_out[0]
             return SearchOutput(
                 query=one.query,
-                tier=tier,
+                tier=eff_tier,
                 retrieval_mode=r_mode,
                 ast_generation=acked,
                 total=one.total,
@@ -613,10 +743,11 @@ class HybridRetrievalEngine:
                 degraded_notice=degraded_notice,
                 expanded_terms=one.expanded_terms,
                 omitted_groups=one.omitted_groups,
+                grep_results=explicit_grep_results,
             )
         return SearchOutput(
             query=raw_query,
-            tier=tier,
+            tier=eff_tier,
             retrieval_mode=r_mode,
             ast_generation=acked,
             total=sum(b.total for b in batch_out),
@@ -624,4 +755,5 @@ class HybridRetrievalEngine:
             guard_notice=guard_notice,
             degraded_notice=degraded_notice,
             batch_results=batch_out,
+            grep_results=explicit_grep_results,
         )

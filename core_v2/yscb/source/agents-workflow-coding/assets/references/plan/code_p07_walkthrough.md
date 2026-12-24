@@ -6,7 +6,7 @@
 code.p07 三步結案檢核表：
 - [ ] 步驟 1（雙層文檔對齊）：觸發 standards-docs 技能，依 P04 盤點同步中觀 docs/ 與微觀 Public API Docstrings
 - [ ] 步驟 2（撰寫結案報告）：落檔 P07_walkthrough.md，檢核 P05 偏差全數閉環、勾選全部檢核項 [x] 並提供推薦 Commit
-- [ ] 步驟 3（最終合規守門與收口分流）：確認零死代碼／零工單註解殘留並執行 @{task}("agents-workflow.plan_check") 過站；若開發者已明示「最終結案／封口」，立即接續執行 @{task}("agents-workflow.plan_add") aw.close 與 @{task}("agents-workflow.plan_check") 封口至 CLOSED 後回報結案卡；否則停駐 IDLE 呈遞完工卡並 End Turn
+- [ ] 步驟 3（最終合規守門與收口分流）：確認零死代碼／零工單註解殘留並執行 @{task}("agents-workflow.plan_check") 過站；若開發者已於 P06 或當輪明示「最終結案／封口」，直接單行串接 `@{task}("agents-workflow.plan_check") && @{task}("agents-workflow.plan_add") aw.close && @{task}("agents-workflow.plan_check")` 封口至 CLOSED 後回報結案卡；否則停駐 IDLE 呈遞完工卡並 End Turn
 ```
 
 ## 1. 雙層文檔對齊規範 (Two-Tier Doc Alignment)
@@ -14,7 +14,7 @@ code.p07 三步結案檢核表：
 執行文檔更新前必須觸發 @{skill}("standards-docs")（並參照其掛載之 `coding-docs.md`），按「中觀 `docs/` + 微觀 Docstrings」兩層載體精確對齊：
 1. **中觀知識庫 (`docs/`) — 優先更新載體、實讀核對鐵律與 `DESIGN_NOTES.md` 防膨脹公理**：
    - 優先更新模組手冊（`docs/<Category>/README.md`）或專題架構手冊（`docs/<Category>/<topic>.md`），嚴禁在 `docs/` 複製貼上大段實作碼。
-   - **實讀核對鐵律（填 `[免更]` 前強制必查）**：於 `P07_walkthrough.md` 的 `docs/` 列填寫「免更」前，**必須實際讀取並檢核**所有涵蓋本次異動源碼模組之既有 `docs/` 檔案（包含 `kdb.sync-docs` 或 `source_paths` 重疊回報之全部候選檔），凡文字敘述、表格欄位、預設行為或介面契約與最新實作不符者一律同步修訂；切勿誤信 `kdb docs check` 綠燈即免更新（該指令僅檢核 `D1`–`D4` 結構連結與符號存在性，不偵測 prose 文字陳舊）。
+   - **實讀核對鐵律（填 `[免更]` 前強制必查）**：於 `P07_walkthrough.md` 的 `docs/` 列填寫「免更」前，**必須實際讀取並檢核**所有涵蓋本次異動源碼模組之既有 `docs/` 檔案正文，凡文字敘述、表格欄位、預設行為或介面契約與最新實作不符者一律同步修訂。
    - **`DESIGN_NOTES.md` 防膨脹公理 (Anti-Bloat Axiom)**：`DESIGN_NOTES.md` 僅限收錄「高度特例、反直覺工程妥協或架構手冊無法直觀看出的防坑取捨」，嚴禁淪為一般功能介紹或流水帳傾倒區。
 2. **微觀源碼註解 (Docstrings & Why-Driven Comments)**：
    - 確認所有新增／變更 Public API 皆具完整 Docstring（職責、參數、回傳、顯式例外），複雜邏輯具 Why-Driven 動機註解，且零殘留 `FR-XX`/`DR-XX`/`EC-XX`/`REV-XX` 工單標籤或除錯輸出。

@@ -9,6 +9,11 @@
       "token": "HOW_TO_CONFIG_MODULES",
       "mode": "below",
       "uri": "module://ast/assets/config_guide.md"
+    },
+    {
+      "token": "AGENTS_CLI_GUIDE",
+      "mode": "below",
+      "const": "- **靜態語法樹 (`ast`)**：`@{task}(\"ast.clean\")` 屬 `[GATED]` 清庫指令（`COLD_ONLY`），未獲當輪授權嚴禁執行。"
     }
   ]
 }

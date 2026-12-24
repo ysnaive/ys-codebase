@@ -1074,12 +1074,12 @@ class TestGovernanceUnit(LogicalTestFixture):
             self.assertEqual(r_err.status, "FAIL")
             self.assertEqual((sync_calls, docs_check_calls), (2, 1))
 
-            # 3) Active check after fixing link -> PASS directly & stamps non-plan sig (zero SQLite briefed state!)
+            # 3) Active check after fixing link -> PASS directly (without re-emitting entry affected_docs hint) & stamps non-plan sig
             docs_check_errors.clear()
             r1 = mod.gate_sync_docs(_make_req("active", "active"), _FakeCtx())
             self.assertEqual(r1.status, "PASS")
             self.assertEqual((sync_calls, docs_check_calls), (3, 2))
-            self.assertIn("docs/README.md", r1.summary or "")
+            self.assertNotIn("受波及託管文檔候選", r1.summary or "")
             self.assertTrue(wms[schema_mod.WM_LAST_DOCS_CHECK_SIG])
 
             # 4) Anti-tamper re-verify (passed) after ONLY /plans changed -> fast-pass with 0 sync / 0 docs_check!
@@ -1468,7 +1468,46 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
                 ),
             )
             self.assertEqual(g2.status, "PASS")
-            self.assertIn("受波及託管文檔候選(1): docs/README.md", g2.summary or "")
+            self.assertNotIn("受波及託管文檔候選", g2.summary or "")
+
+            # Verify unmanaged_docs keyword relevance hint + total count when no managed docs match
+            _write_text(proj_root / "docs" / "network_guide.md", "# Network Guide\nNotes on network module.\n")
+            _write_text(proj_root / "src" / "network_core.py", "def connect_network() -> int:\n    return 1\n")
+            plan_u_dir = proj_root / "plans" / "unmanaged_probe"
+            _write_text(plan_u_dir / "P01-05_auto.md", "# Plan\nTouched `src/network_core.py`.\n")
+            assert_outcome_ok(self, cli.call(KDB_INDEX_REF, KdbIndexInput()))
+            gu1 = assert_outcome_ok(
+                self,
+                cli.call(
+                    gate_ref,
+                    PlanGateRequest(
+                        plan_dir=SemanticUri.parse("project://plans/unmanaged_probe"),
+                        instance_id="kdb.sync-docs",
+                        step_id="kdb.sync-docs",
+                        param=None,
+                        outputs=(),
+                        ledger_steps=(
+                            LedgerStepSnapshot(
+                                instance_id="kdb.sync-docs",
+                                step_id="kdb.sync-docs",
+                                param=None,
+                                state="pending",
+                            ),
+                        ),
+                        prior_state="pending",
+                    ),
+                ),
+            )
+            self.assertEqual(gu1.status, "NOT_STARTED")
+            self.assertTrue(
+                any(
+                    iss.category == "DOCS_SYNC_CHECKPOINT"
+                    and "篇未託管文檔" in iss.message
+                    and "docs/network_guide.md" in iss.message
+                    for iss in gu1.issues
+                ),
+                f"Expected unmanaged doc candidate hint in {gu1.issues}",
+            )
 
             # Writing P07_walkthrough.md / sibling work -> passed re-verify still PASS (zero self-poisoning & no re-brief!)
             _write_text(proj_root / "plans" / "demo" / "P07_walkthrough.md", "# Walkthrough\nDone.\n")

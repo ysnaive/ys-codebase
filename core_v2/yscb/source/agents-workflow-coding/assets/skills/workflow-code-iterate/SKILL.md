@@ -5,7 +5,7 @@ description: 啟動特別授權高頻迭代工作流（高頻短循環開發與�
 
 # 特別授權高頻迭代工作流薄卡 (`code.iterate`)
 
-本薄卡為 `code.iterate`（`code.iterate-dev` → `code.p06` → `[kdb.sync-docs]` → `code.p07`）之快速入口；計畫容器決策與 `plan.md` 帳本規則一律遵循 @{skill}("plan")。
+本薄卡為 `code.iterate`（`code.iterate-dev` → `code.p06` → `code.p07`，含已織入之跨模組門禁）之快速入口；計畫容器決策與 `plan.md` 帳本規則一律遵循 @{skill}("plan")。
 
 ## 適用時機與顯式授權前提
 
@@ -28,4 +28,5 @@ description: 啟動特別授權高頻迭代工作流（高頻短循環開發與�
 ## 常見踩坑指南 (Gotchas)
 
 - **切勿擅自勾選 `revision_log.md` `§2`**：在開發者明確確認高頻迭代結束前，必須維持 `- [ ]` 以免提前鎖死 `code.iterate-dev`。
-- **切勿遺漏任何 `REV-XX` 測試追溯**：`code.p06` 會對 `revision_log.md` 中所有活躍 `REV-XX` 執行剛性覆蓋率檢核。
+@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)- **切勿遺漏任何 `REV-XX` 測試追溯**：`code.p06` 會對 `revision_log.md` 中所有活躍 `REV-XX` 執行剛性覆蓋率檢核。
+@{if.end}()

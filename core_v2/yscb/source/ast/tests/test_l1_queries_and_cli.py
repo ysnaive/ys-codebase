@@ -147,7 +147,7 @@ class TestS02S05QueriesAndSelectors(WorkspaceTestFixture):
             )
             self.assertTrue(out_m.ok and out_m.value is not None)
             rendered_m = out_m.value.render_text()
-            self.assertIn("[csharp, merged]", rendered_m)
+            self.assertIn("[csharp, 7L, merged]", rendered_m)
             self.assertIn("Focus", rendered_m)
             self.assertIn("Window.Events.cs", rendered_m)
             self.assertIn("Measure", rendered_m)
@@ -653,3 +653,87 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertIn("Ambiguous selector 'render'", sl_txt)
             self.assertIn("\n  - ", sl_txt)
             self.assertIn("Hint: re-run with '<file>::<fqn>'.", sl_txt)
+
+    @test_timeout(45000)
+    @requires(TestRequirement.ISOLATED_SANDBOX)
+    def test_outline_folding_find_bottom_up_collapse_and_refs_imports_type_expr(self) -> None:
+        _configure_l1_query_space(self.sandbox.yscb_root)
+        p = self.sandbox.project_dir / "ux"
+        p.mkdir(parents=True, exist_ok=True)
+        (p / "defs.py").write_text(
+            'MY_CONST = "const_val"\n'
+            "class Profile:\n"
+            "    def __init__(self):\n"
+            "        self.alpha = 1\n"
+            "        self.beta = 2\n"
+            "    def profile_load(self):\n"
+            "        return self.alpha\n"
+            "    def profile_dump(self):\n"
+            "        return self.beta\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (p / "consumer.py").write_text(
+            "from ux.defs import MY_CONST, Profile\n"
+            "class Holder:\n"
+            "    active: Profile\n"
+            "    def load_profile(self):\n"
+            "        return MY_CONST\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        # Large file (>350L) to test large: slice header & 8K lossless budget compaction
+        big_lines = ["class BigClass:"]
+        for i in range(1, 200):
+            big_lines.append(f"    def method_{i:03d}(self, arg_alpha_{i}=1, arg_beta_{i}=2):")
+            big_lines.append(f'        """Docstring for method {i}."""')
+            big_lines.append("        return 1")
+        (p / "big.py").write_text("\n".join(big_lines) + "\n", encoding="utf-8", newline="\n")
+
+        with self.client() as cli:
+            sync_res = cli.call(AST_SYNC_REF, SyncInput())
+            self.assertTrue(sync_res.ok)
+
+            # 1) Outline: total_lines tag, lossless field folding, and 8K lossless compaction preserving all symbols
+            ol_small = cli.call(AST_OUTLINE_REF, OutlineInput(files=("ux/defs.py",)))
+            self.assertTrue(ol_small.ok and ol_small.value is not None)
+            txt_small = ol_small.value.render_text()
+            self.assertIn("[python, 9L]", txt_small)
+            self.assertIn("fields: alpha(L4), beta(L5)", txt_small)
+
+            ol_big = cli.call(AST_OUTLINE_REF, OutlineInput(files=("ux/big.py",)))
+            self.assertTrue(ol_big.ok and ol_big.value is not None)
+            txt_big = ol_big.value.render_text()
+            self.assertIn("-> large: slice]", txt_big)
+            self.assertIn("method_001", txt_big)
+            self.assertIn("method_199", txt_big)
+
+            # 2) ast find: exact name ranks first + bottom-up collapse folds child matches into matched parent
+            q_prof = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="Profile"))
+            self.assertTrue(q_prof.ok and q_prof.value is not None)
+            self.assertEqual(q_prof.value.nodes[0].name, "Profile")
+            self.assertEqual(q_prof.value.nodes[0].kind, "class")
+            txt_prof = q_prof.value.render_text()
+            self.assertIn("(+2 methods)", txt_prof)
+            # Holder is NOT matched, so its child method load_profile stays standalone
+            self.assertIn("load_profile", txt_prof)
+            self.assertNotIn("def profile_load", txt_prof)
+
+            # Explicit -k method disables collapse and lists individual methods
+            q_methods = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="profile", kinds=("method",)))
+            self.assertTrue(q_methods.ok and q_methods.value is not None)
+            m_names = {n.name for n in q_methods.value.nodes}
+            self.assertTrue({"profile_load", "profile_dump", "load_profile"}.issubset(m_names))
+
+            # 3) ast refs: discovers Python import_bindings for constant & type_expr field annotation for class
+            r_const = cli.call("ast.refs", {"seeds": ("ux/defs.py::MY_CONST",)}, output_type=TraverseEdgesOutput)
+            self.assertTrue(r_const.ok and r_const.value is not None)
+            self.assertTrue(
+                any(n.file_path == "ux/consumer.py" for layer in r_const.value.layers for n in layer.nodes),
+                f"Expected consumer.py import ref for MY_CONST: {r_const.value.render_text()}",
+            )
+
+            r_cls = cli.call("ast.refs", {"seeds": ("ux/defs.py::Profile",)}, output_type=TraverseEdgesOutput)
+            self.assertTrue(r_cls.ok and r_cls.value is not None)
+            reached_names = {(n.file_path, n.name) for layer in r_cls.value.layers for n in layer.nodes}
+            self.assertIn(("ux/consumer.py", "active"), reached_names)

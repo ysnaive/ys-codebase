@@ -150,7 +150,7 @@
     {
       "token": "AGENTS_SKILL_ROUTING",
       "mode": "below",
-      "const": "| **探索源碼結構、查閱大檔類別簽名與行號、切取符號部位、追蹤呼叫／繼承／影響面或刪碼前引用審計** *(調用 `@{locale}(\"agent_tool.view_file\")`、`@{locale}(\"agent_tool.grep_search\")` 或終端 `find`/`grep` 探索源碼前)* | `@{skill}(\"manual-ast\")` |"
+      "const": "| **查閱源碼大檔結構簽名與行號、無損切片、精準搜尋符號定義、或追蹤呼叫／繼承／型別引用影響面** *(調用 `@{locale}(\"agent_tool.view_file\")` 盲讀大檔前；單次精確字面值查證可直接用原生 `@{locale}(\"agent_tool.grep_search\")`)* | `@{skill}(\"manual-ast\")` |"
     },
     {
       "token": "RESEARCH_DOMAIN_GUIDES",
@@ -160,7 +160,7 @@
     {
       "token": "PLAN_PREFLIGHT_CHECKS",
       "mode": "below",
-      "const": "- **既有符號復用與影響面預檢**：涉及生產源碼變更時，立項前須先遵循 @{skill}(\"manual-ast\") 透過 `@{task}(\"ast.query_nodes\")` / `@{task}(\"ast.outline\")` / `@{task}(\"ast.impact\")` 盤點倉庫可復用組件、公開 API 簽名契約與跨模組／測試呼叫端爆炸半徑。\n- **本體空間邊界確認**：確認所有異動嚴格收斂於第一方源碼空間（`source/`），不直接修改已安裝黑盒或物化產物。"
+      "const": "- **既有符號復用與影響面預檢**：涉及生產源碼變更時，立項前須先遵循 @{skill}(\"manual-ast\") 透過 `@{task}(\"ast.query_nodes\")` / `@{task}(\"ast.outline\")` / `@{task}(\"ast.impact\")` 盤點倉庫可復用組件、公開 API 簽名契約與跨模組／測試呼叫端爆炸半徑。\n- **本體空間邊界確認**：確認所有異動嚴格收斂於專案第一方源碼空間（依 `AGENTS.md` §0 定義），不直接修改第三方依賴或物化產物。"
     },
     {
       "token": "PLAN_SELECTION_HINTS",
@@ -195,17 +195,12 @@
     {
       "token": "HOW_TO_CONFIG_MODULES",
       "mode": "below",
-      "const": "- **`config://agents-workflow-coding`**：核對 `subagents`（`off` / `manual` / `auto`，個人配額可透過 `@{task}(\"core.config.set\")` 覆寫於本機層 `config.local/`）與 `testing`（`on` / `off`，團隊層寫入 `config://agents-workflow-coding/config.project.json`）。探勘根目錄確認專案是否具備自動化測試架構：有則維持 `testing: \"on\"` 並補齊專案層 `STANDARDS_TESTING_GUIDES`（測試指令與拓撲）；無則建議於團隊層設 `testing: \"off\"`（自動裁剪測試技能並切換 `code.p06` 為人工驗證模式）。"
-    },
-    {
-      "token": "AGENTS_CLI_GUIDE",
-      "mode": "below",
-      "const": "### 程式碼結構查詢集成要點 (`agents-workflow-coding`)\n- **先統計目標再一次批次取證**：鎖定所有候選檔案與符號座標後，以單指令多目標一次跑 `@{task}(\"ast.outline\") <f1> <f2> ...` 與 `@{task}(\"ast.slice_parts\") \"<p1>::<fqn1>\" \"<p2>::<fqn2>\" ...`，取代逐檔逐函式輪詢；修改核心公開介面前再對關鍵符號並發 `@{task}(\"ast.callers\")`／`@{task}(\"ast.impact\")`。"
+      "const": "- **`config://agents-workflow-coding`**：核對 `subagents`（`off` / `manual` / `auto`，個人配額可透過 `@{task}(\"core.config.set\") ... --local` 覆寫於本機層 `config.local/`）與 `testing`（`on` / `off`，團隊層寫入 `config://agents-workflow-coding/config.project.json`）。探勘根目錄確認專案是否具備自動化測試架構：有則維持 `testing: \"on\"` 並補齊專案層 `STANDARDS_TESTING_GUIDES`（測試指令與拓撲）；無則建議於團隊層設 `testing: \"off\"`（自動裁剪測試技能並切換 `code.p06` 為人工驗證模式）。"
     },
     {
       "token": "MANUAL_KDB_DOMAIN_GUIDES",
       "mode": "below",
-      "const": "- **程式專案公開 API 命名譜系核對（`agents-workflow-coding`）**：語意命中片段僅供定位檔案座標；涉及新增或修改公開型別／介面命名時，取得檔案路徑後必先執行 `@{task}(\"ast.outline\") <file>` 核對同檔完整符號命名譜系，嚴禁僅憑單一語意命中片段類推公開命名。"
+      "const": "- **公開 API 命名譜系核對（`agents-workflow-coding`）**：涉及新增或修改公開型別／介面命名時，鎖定檔案後必先跑 `@{task}(\"ast.outline\") <file>` 核對同檔完整符號譜系，禁憑單一搜尋片段類推命名。"
     }
   ],
   "steps": {

@@ -3,7 +3,9 @@
 > **建立日期**：[YYYY-MM-DD]  
 > **計畫帳本**：[plan.md](./plan.md)  
 
-> **左移追溯守門**：於獨立拆分模式執行 `code.p04` 時，`@{task}("agents-workflow.plan_check")` 將強制核驗 `P01_requirements_spec.md` 之活躍 `FR/EC/NFR` 皆已映射至 `P06_test_plan.md`；請於動刀前完成測試追溯左移與雙層文檔衝擊盤點。
+@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)> **左移追溯守門**：於獨立拆分模式執行 `code.p04` 時，`@{task}("agents-workflow.plan_check")` 將強制核驗 `P01_requirements_spec.md` 之活躍 `FR/EC/NFR` 皆已映射至 `P06_test_plan.md`；請於動刀前完成測試追溯左移與雙層文檔衝擊盤點。
+@{if.else}()> **動刀前規劃守門**：於獨立拆分模式執行 `code.p04` 時，請於動刀前完成實作拓撲步驟、建置／手測驗證規劃與雙層文檔衝擊盤點。
+@{if.end}()
 
 ---
 
@@ -30,6 +32,6 @@
 
 ## 3. 動刀前合規檢核 (Pre-Code Analyze Gate)
 
-- [ ] 需求對齊與排除邊界 100% 鎖定（`FR-XX`/`EC-XX`/`NFR-XX` 皆有對應契約與 `P06` 測試追溯）
+- [ ] 需求對齊與排除邊界 100% 鎖定（`FR-XX`/`EC-XX`/`NFR-XX` 皆有對應契約@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)與 `P06` 測試追溯@{if.else}()與 `P06` 驗證項目@{if.end}()）
 - [ ] 已查重既有組件不重造輪子，且設計符合 `CodeQualityStandards.md`（無過度設計、無循環依賴、零工單編號註解）
 - [ ] 雙層文檔衝擊清單與實作拓撲步驟已盤點完成
