@@ -1,18 +1,18 @@
 ---
 name: manual-kdb
-description: 透過 knowledge-db 2.0 執行跨空間混合語意檢索（search）、雙源領域詞典查詢與維護（means / lexicon）及零目錄假設文檔託管檢核（docs list / check）。觸發情境：探索未知路徑之文檔或概念、查詢專案專有名詞／縮寫定義、維護領域詞典、或檢查託管 Markdown 標頭與死鏈前。
+description: 透過 knowledge-db 2.0 執行跨空間程式碼與文檔混合語意檢索（search）、雙源領域詞典查詢與維護（means / lexicon）及零目錄假設文檔託管檢核（docs list / check）。觸發情境：以多關鍵字或概念跨檔搜尋未知程式碼／Bug 位置、探索未知路徑文檔、查詢專有名詞定義、或檢查託管 Markdown 標頭與死鏈前。
 ---
 
-# 知識庫語意檢索、領域詞典與文檔託管 (`manual-kdb`)
+# 知識庫跨碼庫／文檔語意檢索、領域詞典與文檔託管 (`manual-kdb`)
 
-本技能專注於**概念與文檔層級的語意定位、專有名詞釋義與文檔一致性治理**（與 @{skill}("manual-ast") 之 `ast` 單檔結構大綱／切片／呼叫拓撲嚴格正交；知識庫文檔編寫與分層準則詳見 @{skill}("standards-docs")）。
+本技能負責**跨全倉程式碼與文檔的 BM25 + 向量混合語意定位、專有名詞釋義與文檔一致性治理**（在不知精確符號名或檔名時先以 `kdb search` 跨檔定位，再銜接 @{skill}("manual-ast") 之 `ast outline / slice / callers / impact` 精準讀碼與拓撲分析；文檔分層準則見 @{skill}("standards-docs")）。
 
 ## 1. 意圖路由矩陣 (Intent Routing Matrix)
 
 | 探索 / 治理意圖 | 標準動作（單一反射） | 禁止事項 |
 | :--- | :--- | :--- |
+| **未知檔案／符號名搜尋程式碼與概念** | `@{task}("knowledge-db.search") "<多關鍵詞或概念>" [--limit=8] [-s]` | 嚴禁先用原生全倉 `grep` 盲搜代替語意檢索，亦勿誤加 `--ftype=md` |
 | **未知路徑探索文檔與規格** | `@{task}("knowledge-db.search") "<query>" --ftype=md` | 嚴禁未檢索直接逐檔盲翻目錄 |
-| **未知位置搜尋程式碼與概念** | `@{task}("knowledge-db.search") "<query>" [-s] [--limit=10]` | 嚴禁先用原生全倉廣搜代替語意檢索 |
 | **查詢專案專有名詞／縮寫定義** | `@{task}("knowledge-db.means") "<term>" [--exact]` | 嚴禁自行臆測領域縮寫含義 |
 | **維護專案領域詞典（Git 版控）** | `@{task}("knowledge-db.lexicon_add") "<term>" -d "<定義>" [--synonyms ...] [--related ...]` | 嚴禁寫入 `DN-XX` / `DR-XX` 編號紀錄 |
 | **盤點託管／未託管文檔清冊** | `@{task}("knowledge-db.docs_list") [--scope=all\|managed\|unmanaged]` | 嚴禁假設所有 `.md` 皆位於固定 `docs/` 目錄 |

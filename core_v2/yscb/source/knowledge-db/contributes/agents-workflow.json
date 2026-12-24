@@ -37,12 +37,12 @@
     {
       "token": "AGENTS_SKILL_ROUTING",
       "mode": "below",
-      "const": "| **未知路徑之文檔／概念語意檢索（`kdb search --ftype=md`）、架構／技術調研盤點既有設計文檔、專案專有名詞釋義（`kdb means`）或託管文檔一致性檢核（`kdb docs check`）** *(調用 `@{locale}(\"agent_tool.view_file\")`、`@{locale}(\"agent_tool.grep_search\")`、目錄搜尋或終端 `find`/`grep` 探索文檔／概念前)* | `@{skill}(\"manual-kdb\")` |"
+      "const": "| **跨檔程式碼／文檔之多關鍵字與概念語意檢索（未知檔案或精確符號名時先用 `kdb search \"<關鍵詞>\"`，查文檔加 `--ftype=md`）、專案專有名詞釋義（`kdb means`）或託管文檔檢核（`kdb docs check`）** *(調用 `@{locale}(\"agent_tool.view_file\")`、`@{locale}(\"agent_tool.grep_search\")`、目錄搜尋或終端 `find`/`grep` 跨檔探索源碼／文檔前)* | `@{skill}(\"manual-kdb\")` |"
     },
     {
       "token": "MANUAL_AST_TOOLS",
       "mode": "below",
-      "const": "### Stage 0：跨空間語意檢索與詞典前置入口（`knowledge-db`）\n- 未知目標檔案路徑、文檔位置或精確符號名時，**優先**以 `@{task}(\"knowledge-db.search\") \"<概念或關鍵詞>\" [-s] [--ftype=md]` 鎖定候選檔案與行區間，再銜接下方 `ast outline / slice / callers / impact` 深入結構分析。\n- 遇未知專案專有名詞或縮寫時，先以 `@{task}(\"knowledge-db.means\") \"<term>\"` 查詞典釋義（詳閱 @{skill}(\"manual-kdb\")）。"
+      "const": "### Stage 0：跨空間語意定位入口（`knowledge-db`，未知精確符號名或跨多需求排查時必先走此步）\n- **多關鍵字／概念搜碼**（不知精確符號名或檔名、需依問題描述定位原始碼）：直接執行 `@{task}(\"knowledge-db.search\") \"<多關鍵詞或概念>\" [--limit=8]`（**不加 `--ftype=md`**，BM25 + 向量語意混合召回，優於 `grep` 盲搜）；**查文檔／規格**才加 `--ftype=md`；鎖定檔案後再銜接下方 `ast outline / slice / callers / impact` 深入結構分析。\n- 遇未知專案專有名詞或縮寫時，先以 `@{task}(\"knowledge-db.means\") \"<term>\"` 查詞典釋義（詳閱 @{skill}(\"manual-kdb\")）。"
     },
     {
       "token": "WORKFLOW_DISCUSS_GUIDES",
@@ -52,7 +52,7 @@
     {
       "token": "PLAN_PREFLIGHT_CHECKS",
       "mode": "below",
-      "const": "- **立項前語意查重**：先執行 `@{task}(\"knowledge-db.search\")`（含 `--ftype=md`）確認目標功能未有現成實作或設計手冊（詳閱 @{skill}(\"manual-kdb\")）。"
+      "const": "- **立項前跨碼庫語意定位與查重**：針對未知檔案或精確符號名之需求／修復項，先並行執行 `@{task}(\"knowledge-db.search\") \"<關鍵詞>\" [--limit=8]`（查設計文檔另加 `--ftype=md`）快速鎖定受影響檔案、既有實作與設計手冊（詳閱 @{skill}(\"manual-kdb\")）。"
     },
     {
       "token": "STANDARDS_DOCS_DOMAIN_GUIDES",
