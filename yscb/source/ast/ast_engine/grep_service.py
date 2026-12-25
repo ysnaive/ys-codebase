@@ -88,9 +88,12 @@ def execute_space_grep(
             if not _matches_ftypes(rel, ftypes) or not _matches_file_filters(rel, file_filters):
                 continue
             try:
-                uri_by_path[rel] = str(ctx.spaces.resolve_uri(sp_id, entry.rel_path))
+                uri_by_path[rel] = str(ctx.resolve_uri(str(entry.abs_path)))
             except YscbError:
-                uri_by_path[rel] = f"project://{rel}"
+                try:
+                    uri_by_path[rel] = str(ctx.spaces.resolve_uri(sp_id, entry.rel_path))
+                except YscbError:
+                    uri_by_path[rel] = f"project://{rel}"
 
     if not uri_by_path and (file_filters or ftypes) and target_spaces:
         flt_desc = ", ".join((*req.files, *(f"*.{e}" for e in ftypes)))
