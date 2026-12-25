@@ -260,7 +260,7 @@ def encode_detail_json(detail: Optional[SymbolDetail]) -> Optional[str]:
         doc = {"detail_kind": "section", "level": detail.level}
     else:
         return None
-    return json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(doc, separators=(",", ":"), ensure_ascii=False)
 
 
 def decode_detail_json(raw: Optional[str]) -> Optional[SymbolDetail]:
@@ -654,34 +654,37 @@ class AstStore:
         space_keys: Sequence[str] = (),
         preserve_folded: bool = False,
         stats_out: Optional[list[tuple[tuple[str, ...], int, bool]]] = None,
+        assume_empty: bool = False,
     ) -> None:
         """Upsert one file's metadata, M:N file_spaces, and diff-minimized symbols."""
         now_ns = time.time_ns()
         norm_space = normalize_space_id(space_key)
         all_spaces = tuple(dict.fromkeys(normalize_space_id(s) for s in (space_keys or (norm_space,))))
-        existing_spaces = {
-            str(r[0]) for r in tx.query_all("SELECT space_key FROM file_spaces WHERE file_path = ?", (graph.file_path,))
-        }
+        existing_spaces: set[str] = set()
         existing_by_id: dict[str, tuple[object, ...]] = {}
         old_non_file_cnt = 0
-        for r in tx.query_all(
-            "SELECT symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language, "
-            "is_code_domain, visibility, is_exported, is_partial, "
-            "start_byte, end_byte, start_line, start_col, end_line, end_col, line_count, "
-            "doc_summary, semantic_hash, detail_json "
-            "FROM symbols WHERE file_path = ?",
-            (graph.file_path,),
-        ):
-            sid = str(r[0])
-            if str(r[6]) != "file":
-                old_non_file_cnt += 1
-            existing_by_id[sid] = (
-                sid, str(r[1]), str(r[2]) if r[2] is not None else None,
-                str(r[3]), str(r[4]), str(r[5]), str(r[6]), str(r[7]),
-                int(r[8]), str(r[9]), int(r[10]), int(r[11]),
-                int(r[12]), int(r[13]), int(r[14]), int(r[15]), int(r[16]), int(r[17]), int(r[18]),
-                str(r[19]), str(r[20]), str(r[21]) if r[21] is not None else None,
-            )
+        if not assume_empty:
+            existing_spaces = {
+                str(r[0]) for r in tx.query_all("SELECT space_key FROM file_spaces WHERE file_path = ?", (graph.file_path,))
+            }
+            for r in tx.query_all(
+                "SELECT symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language, "
+                "is_code_domain, visibility, is_exported, is_partial, "
+                "start_byte, end_byte, start_line, start_col, end_line, end_col, line_count, "
+                "doc_summary, semantic_hash, detail_json "
+                "FROM symbols WHERE file_path = ?",
+                (graph.file_path,),
+            ):
+                sid = str(r[0])
+                if str(r[6]) != "file":
+                    old_non_file_cnt += 1
+                existing_by_id[sid] = (
+                    sid, str(r[1]), str(r[2]) if r[2] is not None else None,
+                    str(r[3]), str(r[4]), str(r[5]), str(r[6]), str(r[7]),
+                    int(r[8]), str(r[9]), int(r[10]), int(r[11]),
+                    int(r[12]), int(r[13]), int(r[14]), int(r[15]), int(r[16]), int(r[17]), int(r[18]),
+                    str(r[19]), str(r[20]), str(r[21]) if r[21] is not None else None,
+                )
         tx.execute(
             """INSERT INTO files (
                 file_path, space_key, language, is_code_domain, content_hash, decl_sig_hash,
@@ -992,6 +995,34 @@ class AstStore:
         rewritten = 0
         edges_empty = (not prev_fps) and (tx.query_one("SELECT 1 FROM edges LIMIT 1") is None)
         all_files = sorted(set(edges_by_file.keys()) | set(force_files))
+        if edges_empty:
+            bulk_tuples: list[tuple[object, ...]] = []
+            for fp in all_files:
+                rows = edges_by_file.get(fp, ())
+                if edge_delta_out is not None:
+                    edge_delta_out.append(len(rows))
+                for e in rows:
+                    bulk_tuples.append(
+                        (
+                            e.source_file, 1 if e.is_synthetic else 0, e.edge_ord, e.target_ord,
+                            e.source_id, e.target_id, e.target_file, e.edge_kind.value,
+                            1 if e.is_code_edge else 0, e.target_expr, e.arg_count,
+                            e.resolution_status.value, e.span.start_byte, e.span.end_byte,
+                            e.span.start_line, e.span.start_col, e.span.end_line, e.span.end_col,
+                            e.snippet,
+                        )
+                    )
+                rewritten += 1
+            if bulk_tuples:
+                tx.executemany(
+                    """INSERT INTO edges (
+                        source_file, is_synthetic, edge_ord, target_ord, source_id, target_id, target_file,
+                        edge_kind, is_code_edge, target_expr, arg_count, resolution_status,
+                        start_byte, end_byte, start_line, start_col, end_line, end_col, snippet
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    bulk_tuples,
+                )
+            return rewritten
         for fp in all_files:
             rows = edges_by_file.get(fp, ())
             new_tuples = [

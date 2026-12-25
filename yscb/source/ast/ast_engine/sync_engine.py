@@ -13,7 +13,7 @@ from core.surface.sdk import ErrorCode, ProgressEvent, SpaceDiffBatch, TaskConte
 
 from .grammar_registry import GrammarRegistry, normalize_space_ids
 from .l0_service import L0Service
-from .link_types import LinkFileRecord
+from .link_types import LinkFileRecord, LinkOutcome
 from .linker import run_body_only_link, run_full_4pass_link
 from .models import (
     AST_INDEX_UPDATED_EVENT,
@@ -505,6 +505,30 @@ def sync_index(
     rewritten_edge_files = 0
     actually_deleted: set[str] = set()
 
+    # For full-DB rebuilds, run the CPU-bound 4-pass linker BEFORE acquiring the exclusive SQLite WriteTx.
+    prelinked_full_rebuild = full_rebuild and not req.spaces
+    precomputed_records: dict[str, LinkFileRecord] = {}
+    precomputed_meta: dict[str, tuple[tuple[str, ...], FileSymbolGraph, bool, str]] = {}
+    precomputed_outcome: Optional[LinkOutcome] = None
+    if prelinked_full_rebuild:
+        for fp in sorted(parsed_map.keys()):
+            sp_keys, graph = parsed_map[fp]
+            reg_lang = registry.get_language_by_id(graph.language)
+            is_code = reg_lang.spec.is_code_domain if reg_lang is not None else True
+            part_mod = reg_lang.spec.symbol_folding.partial_modifier if reg_lang is not None else ""
+            precomputed_meta[fp] = (sp_keys, graph, is_code, part_mod)
+            precomputed_records[fp] = graph_to_link_record(graph, sp_keys[0], is_code, part_mod)
+        if report_progress is not None:
+            report_progress(
+                ProgressEvent(
+                    phase="link",
+                    completed=0,
+                    total=0,
+                    message=f"Linking cross-file symbols ({len(precomputed_records)} files)...",
+                )
+            )
+        precomputed_outcome = run_full_4pass_link(precomputed_records, registry, cancel_token=ctx.cancel_token)
+
     with db.write_transaction(cancel_token=ctx.cancel_token) as tx:
         next_gen_preview = int(tx.current_gen.value) + 1
         if not full_rebuild and not added_set and not deleted_by_space and parsed_map:
@@ -630,6 +654,33 @@ def sync_index(
                         extra_prev_fps,
                         force_files=frozenset(parsed_map.keys()),
                     )
+            elif prelinked_full_rebuild and precomputed_outcome is not None:
+                tx.execute("DELETE FROM files")
+                if report_progress is not None:
+                    parsed_count = len(parsed_map)
+                    report_progress(
+                        ProgressEvent(
+                            phase="commit",
+                            completed=parsed_count,
+                            total=parsed_count,
+                            message="Persisting AST graph...",
+                        )
+                    )
+                for fp in sorted(precomputed_meta.keys()):
+                    sp_keys, graph, is_code, part_mod = precomputed_meta[fp]
+                    store.upsert_file_and_symbols(
+                        tx, sp_keys[0], graph, is_code, part_mod, next_gen_preview,
+                        space_keys=sp_keys, preserve_folded=False, assume_empty=True,
+                    )
+                store.write_folded_and_bindings(
+                    tx, precomputed_outcome.folded_groups, precomputed_outcome.import_bindings
+                )
+                rewritten_edge_files = store.write_edges_diff(
+                    tx,
+                    precomputed_outcome.edges_by_file,
+                    {},
+                    force_files=frozenset(parsed_map.keys()),
+                )
             else:
                 if full_rebuild:
                     if req.spaces:
