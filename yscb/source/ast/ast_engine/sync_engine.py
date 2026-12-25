@@ -449,8 +449,14 @@ def sync_index(
     if not full_rebuild and not added_set and not modified_set and not deleted_by_space:
         for b in ack_batches:
             ctx.spaces.ack_cursor(b, consumer=_CONSUMER_ID)
+        lagging_wms: list[tuple[str, str]] = []
         with db.read_snapshot() as r_noop:
             gen_now = int(r_noop.committed_gen().value)
+            cur_wms_noop = r_noop.list_watermarks()
+            for sp_id, g_val in space_to_gen.items():
+                wm_key = _space_watermark_key(sp_id)
+                if cur_wms_noop.get(wm_key) != str(g_val):
+                    lagging_wms.append((wm_key, str(g_val)))
             cached = (
                 store.load_status_stats_cache(r_noop, gen_now)
                 if gen_now > 0 and isinstance(store, AstStore)
@@ -463,6 +469,10 @@ def sync_index(
                 e_row = r_noop.query_one("SELECT COUNT(*) FROM edges")
                 total_syms_noop = int(str(s_row[0])) if s_row is not None else 0
                 total_edges_noop = int(str(e_row[0])) if e_row is not None else 0
+        if lagging_wms:
+            with db.write_transaction() as tx_wm:
+                for wm_key, wm_val in lagging_wms:
+                    tx_wm.set_watermark(wm_key, wm_val)
         return SyncOutput(
             ast_generation=gen_now, relink_mode="noop", parsed_files=0, deleted_files=0,
             rewritten_edge_files=0,

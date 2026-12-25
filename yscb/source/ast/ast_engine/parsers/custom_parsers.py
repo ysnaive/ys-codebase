@@ -40,7 +40,7 @@ _SASS_VAR_RE = re.compile(r"^\s*\$([a-zA-Z0-9_-]+)\s*:")
 _LESS_VAR_RE = re.compile(r"^\s*@([a-zA-Z0-9_-]+)\s*:")
 
 _MD_FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
-_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:file:///)?([^)\s]+)\)")
+_MD_LINK_RE = re.compile(r'\[([^\]]+)\]\((?:file:///)?([^)\s]+)(?:\s+(?:"[^"]*"|\'[^\']*\'|\([^)]*\)))?\)')
 _MD_BACKTICK_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)(?:\([^`]*\))?`")
 
 
@@ -315,10 +315,12 @@ def refine_markdown_items(req: PostParseRefineInput) -> ParseFilesOutput:
             if fm is not None:
                 marker = fm.group(1)
                 if active_fence is None:
-                    active_fence = marker
-                elif stripped.startswith(active_fence[0] * len(active_fence)):
+                    if marker[0] != "`" or "`" not in stripped[len(marker) :]:
+                        active_fence = marker
+                        continue
+                elif stripped == active_fence[0] * len(stripped) and len(stripped) >= len(active_fence):
                     active_fence = None
-                continue
+                    continue
             if active_fence is not None:
                 continue
             has_link = "](" in line

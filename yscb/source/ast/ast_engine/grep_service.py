@@ -19,7 +19,10 @@ def _parse_csv_tokens(raw_items: Sequence[str], *, strip_dot: bool = False) -> t
     out: list[str] = []
     for item in raw_items:
         for part in item.split(","):
-            norm = part.strip().replace("\\", "/").lstrip("./").lower()
+            norm = part.strip().replace("\\", "/")
+            while norm.startswith("./"):
+                norm = norm[2:]
+            norm = norm.lstrip("/").lower()
             if strip_dot:
                 norm = norm.lstrip(".")
             if norm and norm not in out:
