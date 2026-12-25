@@ -1,5 +1,9 @@
 # YS-Codebase (`ys-codebase`)
 
+> [!WARNING]
+> **YS-Codebase 2.0 遷移進行中（`core_v2` 分支）**  
+> 本分支已完成根目錄 2.0 扶正，引擎工作區統一為 `./yscb/`，入口指令為 `python3 yscb.py`（核心 6 模組：`core`、`dev`、`ast`、`knowledge-db`、`agents-workflow`、`agents-workflow-coding`）。下方舊版 1.x 說明將於本遷移傘計畫 `sub_03` 正式重寫為 2.0 下游導向手冊；完整 1.x 資產與文檔請參閱 `legacy/1.x` 分支。
+
 > 面向 AI Agent 協同開發之微核心架構與模組化工具庫。使用 100% Python 標準庫打造微內核，零核心第三方依賴，支援一鍵單檔自舉與模組化生態擴充。
 
 > [!IMPORTANT]

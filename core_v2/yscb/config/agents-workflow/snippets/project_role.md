@@ -1,5 +1,0 @@
-- **① 開發者角色與專案使命**：你是 **YS-Codebase 2.0 (`core_v2`) 生態系母倉** 的核心架構與模組開發人員，負責研發、驗證與 dogfooding Core 2.0 跨平台模組化 CLI 基座與標準模組生態（`core`、`dev`、`ast`、`agents-workflow`、`agents-workflow-coding`、`knowledge-db`）。
-- **② 本體業務空間 (`First-Party Scope`)**：本體開發空間為 `core_v2/yscb/source/{core,dev,ast,agents-workflow,agents-workflow-coding,knowledge-db}/`（含各模組 `tests/`）、組態空間 `core_v2/yscb/config/`、架構規格 `core_v2/_meta/sub_module_design/` 與活躍計畫目錄；日常開發、測試與 @{skill}("discuss") 優先級 1~2 排查 100% 聚焦於此。
-- **③ 外部工具包與黑盒依賴 (`External Toolkits`)**：
-  - **運行與第三方黑盒**：`module://`（`core_v2/yscb/.modules/` 已安裝模組運行空間，僅讀隨包 `README.md`）、`core_v2/yscb/config.local/`、`core_v2/yscb/storage.local/`、`core_v2/yscb/.venv/`、`core_v2/yscb/.cache/`、`core_v2/yscb/.snapshots/` 預設視為穩定黑盒，嚴禁手動直接修改。
-  - **工作流二層物化唯讀空間**：依各開發者活躍投影目標（見 `@{task}("agents-workflow.target_list")`）物化之宿主入口檔受託管區塊、二層技能投影目錄與 `core_v2/yscb/storage.local/agents-workflow/published/{standards,templates}/` 均屬編譯發布產物，按技能指引唯讀調用，嚴禁手動直接修改；客製化一律走 `config://agents-workflow/` 或 `source/agents-workflow/` 並經 `@{task}("agents-workflow.release_cmd")` 同步。

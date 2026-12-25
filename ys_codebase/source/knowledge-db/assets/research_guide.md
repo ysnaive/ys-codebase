@@ -1,1 +1,0 @@
-- **既有架構與拓撲對齊**：調研涉及既有模組時，優先依 [`knowledge-db-search`](`__#{module://knowledge-db/assets/skills/knowledge-db-search/SKILL.md}__`) 執行 `python __${project://yscb.py}__ knowledge-db search`（定位未知座標）、`python __${project://yscb.py}__ ast outline <file>`（掌握單檔結構大綱與分部姊妹檔）與 `python __${project://yscb.py}__ ast callers` / `callees` / `impact`（盤點真實呼叫鏈與影響半徑）。

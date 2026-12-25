@@ -1,46 +1,36 @@
 {
-  "yscb_root": "./ys_codebase",
-  "default_provider": "./ys_codebase/release",
+  "yscb_root": "./yscb",
+  "default_provider": "./yscb/release",
   "installed_modules": {
     "core": {
-      "version": "1.2.10.1",
-      "installed_at": "2026-11-14 11:13:10",
-      "provider": "./ys_codebase/release"
+      "version": "2.0.0.build",
+      "installed_at": "2026-12-25T16:04:17Z",
+      "provider": "./yscb/release"
     },
     "dev": {
-      "version": "1.1.5.2",
-      "installed_at": "2026-11-10 04:21:07",
-      "provider": "./ys_codebase/release"
-    },
-    "agents-workflow": {
-      "version": "1.2.4.8",
-      "installed_at": "2026-11-10 04:21:07",
-      "provider": "./ys_codebase/release"
-    },
-    "knowledge-db": {
-      "version": "1.2.3.1",
-      "installed_at": "2026-11-14 11:13:52",
-      "provider": "./ys_codebase/release"
-    },
-    "server": {
-      "version": "1.0.7.1",
-      "installed_at": "2026-11-14 11:13:23",
-      "provider": "./ys_codebase/release"
+      "version": "2.0.0.build",
+      "installed_at": "2026-12-25T16:05:29Z",
+      "provider": "./yscb/release"
     },
     "ast": {
-      "version": "1.1.1.1",
-      "installed_at": "2026-11-14 11:13:52",
-      "provider": "./ys_codebase/release"
+      "version": "2.0.0.build",
+      "installed_at": "2026-12-25T16:50:14Z",
+      "provider": "./yscb/release"
     },
-    "vscode-support": {
-      "version": "1.0.0.8",
-      "installed_at": "2026-11-10 04:21:07",
-      "provider": "./ys_codebase/release"
+    "agents-workflow": {
+      "version": "2.0.0.build",
+      "installed_at": "2026-12-25T16:04:17Z",
+      "provider": "./yscb/release"
     },
-    "gdrive-support": {
-      "version": "1.0.1.8",
-      "installed_at": "2026-11-10 13:34:19",
-      "provider": "./ys_codebase/release"
+    "agents-workflow-coding": {
+      "version": "2.0.0.build",
+      "installed_at": "2026-12-25T16:04:17Z",
+      "provider": "./yscb/release"
+    },
+    "knowledge-db": {
+      "version": "2.0.0.build",
+      "installed_at": "2026-12-25T16:04:17Z",
+      "provider": "./yscb/release"
     }
   }
 }

@@ -1,0 +1,31 @@
+{
+  "skills": {
+    "release-modules": {
+      "source": "config://agents-workflow/skills/release-modules",
+      "kind": "command",
+      "trigger": "explicit"
+    }
+  },
+  "inserts": [
+    {
+      "token": "PROJECT_ROLE_AND_BOUNDARIES",
+      "mode": "below",
+      "uri": "config://agents-workflow/snippets/project_role.md"
+    },
+    {
+      "token": "AGENTS_STANDARDS",
+      "mode": "below",
+      "uri": "config://agents-workflow/snippets/engineering_standards.md"
+    },
+    {
+      "token": "AGENTS_CLI_GUIDE",
+      "mode": "below",
+      "uri": "config://agents-workflow/snippets/devcontainer_guardrails.md"
+    },
+    {
+      "token": "STANDARDS_TESTING_GUIDES",
+      "mode": "below",
+      "uri": "config://agents-workflow/snippets/testing_guide.md"
+    }
+  ]
+}

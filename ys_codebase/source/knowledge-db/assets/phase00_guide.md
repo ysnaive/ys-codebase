@@ -1,1 +1,0 @@
-- **知識庫與呼叫拓撲盤點**：盤點既有架構、查閱單檔結構大綱或評估修改爆炸半徑時，遵循 [`knowledge-db-search`](`__#{module://knowledge-db/assets/skills/knowledge-db-search/SKILL.md}__`) 調用 `python __${project://yscb.py}__ knowledge-db search`、`python __${project://yscb.py}__ ast outline <file>` 與 `python __${project://yscb.py}__ ast impact <symbol>`。
