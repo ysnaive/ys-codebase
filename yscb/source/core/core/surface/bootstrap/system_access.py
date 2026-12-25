@@ -456,6 +456,7 @@ def filter_caller_diff_batch(
             if comp_sid is not None and comp_sid not in seen_sids:
                 queue_sids.append(comp_sid)
     entry_roots: list[HostPath] = []
+    cfg_root = try_resolve_contained_subpath(kernel.yscb_root, "config")
     for cur_spec in closure_specs:
         spec_owner = cur_spec.space_id.owner
         cur_foreign = is_foreign_mod_space or (
@@ -505,7 +506,9 @@ def filter_caller_diff_batch(
                 except YscbError:
                     phys_root = None
                 if phys_root is not None:
-                    if cur_foreign and not is_space_file_visible_to_caller(kernel, phys_root, caller_mod, cross_ws):
+                    if cur_foreign and not is_space_file_visible_to_caller(
+                        kernel, phys_root, caller_mod, cross_ws, cfg_root=cfg_root, cfg_root_resolved=True
+                    ):
                         raise YscbError(
                             ErrorCode.ACCESS_DENIED,
                             f"Caller is not permitted to enumerate reserved paths inside foreign space '{sid}'.",
@@ -517,7 +520,7 @@ def filter_caller_diff_batch(
 
     live_changed_count = len(batch.added) + len(batch.modified)
     live_abs_by_rel: dict[SpacePath, HostPath] = {}
-    if live_changed_count > 500:
+    if live_changed_count > 32:
         try:
             live_entries = list(kernel.space_registry.iter_raw_files(sid))
         except YscbError:
@@ -533,12 +536,16 @@ def filter_caller_diff_batch(
     def _is_rel_visible(rel_sp: SpacePath) -> bool:
         live_hp = live_abs_by_rel.get(rel_sp)
         if live_hp is not None:
-            return is_space_file_visible_to_caller(kernel, live_hp, caller_mod, cross_ws)
+            return is_space_file_visible_to_caller(
+                kernel, live_hp, caller_mod, cross_ws, cfg_root=cfg_root, cfg_root_resolved=True
+            )
         parts = tuple(p for p in rel_sp.rel_path.split("/") if p)
         cand_roots = (*entry_roots, kernel.host_dir, kernel.yscb_root)
         for base_hp in cand_roots:
             cand_hp = try_resolve_contained_subpath(base_hp, *parts) if parts else base_hp
-            if cand_hp is not None and not is_space_file_visible_to_caller(kernel, cand_hp, caller_mod, cross_ws):
+            if cand_hp is not None and not is_space_file_visible_to_caller(
+                kernel, cand_hp, caller_mod, cross_ws, cfg_root=cfg_root, cfg_root_resolved=True
+            ):
                 return False
         return True
 
