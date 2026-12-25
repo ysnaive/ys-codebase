@@ -1,4 +1,4 @@
-"""L1 query, recursive graph traversal, polymorphic override expansion, and lifecycle service."""
+"""L1 query, multi-hop graph traversal, polymorphic override expansion, space grep, and lifecycle service."""
 
 from __future__ import annotations
 
@@ -1070,6 +1070,7 @@ class AstService:
         self._l0 = l0
 
     def resolve(self, ctx: TaskContext, req: ResolveInput, cfg: AstConfig) -> ResolveOutput:
+        """Batch-resolve symbol selectors deterministically over a lock-free WAL snapshot."""
         target_spaces, is_stale, pending = _ensure_snapshot_ready(
             ctx, self._store, self._registry, cfg, req.spaces, force_sync=req.sync
         )
@@ -1095,6 +1096,7 @@ class AstService:
         )
 
     def query_nodes(self, ctx: TaskContext, req: QueryNodesInput, cfg: AstConfig) -> QueryNodesOutput:
+        """Query L1 symbols with orthogonal filters, relevance ranking, and upward parent folding."""
         valid_spaces, space_warnings = _validate_requested_spaces(self._registry, cfg, req.spaces)
         if req.spaces and not valid_spaces:
             ast_gen = 0
@@ -1142,6 +1144,7 @@ class AstService:
         )
 
     def traverse_edges(self, ctx: TaskContext, req: TraverseEdgesInput, cfg: AstConfig) -> TraverseEdgesOutput:
+        """Traverse directed symbol relations with optional polymorphic override and import/type_expr expansion."""
         valid_spaces, space_warnings = _validate_requested_spaces(self._registry, cfg, req.spaces)
         if req.spaces and not valid_spaces:
             ast_gen = 0
@@ -1181,6 +1184,7 @@ class AstService:
             )
 
     def outline(self, ctx: TaskContext, req: OutlineInput, cfg: AstConfig) -> OutlineOutput:
+        """Produce pure L0 file outlines with lock-free L1 partial sibling hints or cross-file `-m` merge."""
         if req.merged:
             _ensure_snapshot_ready(ctx, self._store, self._registry, cfg, (), force_sync=False)
 
@@ -1229,6 +1233,7 @@ class AstService:
         return OutlineOutput(files=merged_files)
 
     def slice_parts(self, ctx: TaskContext, req: SlicePartsInput, cfg: AstConfig) -> SlicePartsOutput:
+        """Losslessly slice symbol parts, running pure L0 for `<path>::<fqn>` and L1-assisted resolution for bare selectors."""
         bare_indices: list[int] = []
         for idx, raw_t in enumerate(req.targets):
             try:
@@ -1301,10 +1306,12 @@ class AstService:
         return SlicePartsOutput(items=tuple(items_out), raw=req.raw)
 
     def grep(self, ctx: TaskContext, req: GrepInput, cfg: AstConfig) -> GrepOutput:
+        """Execute lock-free multi-literal exact text search across registered AST spaces."""
         target_spaces, space_warnings = _validate_requested_spaces(self._registry, cfg, req.spaces)
         return execute_space_grep(ctx, self._registry, cfg, req, target_spaces, space_warnings)
 
     def clean(self, ctx: TaskContext, req: CleanInput, cfg: AstConfig) -> CleanOutput:
+        """Purge the full AST SQLite index or selected spaces and reset consumer space cursors."""
         all_spaces = normalize_space_ids((), fallback=self._registry.spaces or cfg.default_spaces)
         if not req.spaces:
             deleted_all: tuple[str, ...] = ()

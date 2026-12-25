@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "entries": {
+    "Axiom-0": {
+      "definition": "agents-workflow 2.0 單一前沿公理：每個活躍計畫僅由唯一 plan.md 帳本與單一當前前沿步階驅動，結案歸檔至 plans/archived 後永久凍結唯讀。",
+      "synonyms": [
+        "單一前沿公理"
+      ],
+      "aliases": [
+        "single_frontier"
+      ],
+      "related": [
+        "WorkflowGate"
+      ]
+    },
+    "CallerMode": {
+      "definition": "Core 2.0 CLI 五層防降級呼叫者環境分類（HUMAN_TTY、NON_TTY、AGENT、CI_PIPELINE），決定 GATED 單次權杖與 CRITICAL 人類終端硬阻斷行為。",
+      "synonyms": [
+        "呼叫者模式"
+      ],
+      "aliases": [],
+      "related": [
+        "SecurityTier"
+      ]
+    },
+    "Contributes": {
+      "definition": "Core 2.0 宣告式 JSON 擴充機制（contributes/<host>.json 與 config://<host>/contribute.json），以宿主模組 Python dataclass 為單一真理來源，編譯輸出 JSON Schema 與不可變聚合結果。",
+      "synonyms": [
+        "宣告式擴充",
+        "擴充點"
+      ],
+      "aliases": [
+        "contributes_2"
+      ],
+      "related": [
+        "SemanticUri",
+        "SpaceId"
+      ]
+    },
+    "Honest-but-Buggy": {
+      "definition": "YS-Codebase 2.0 本機開發者工具威脅模型基準：聚焦防範善意但有 Bug 之模組與 AI 誤操作，明確排除敵對多租戶沙盒與底層黑魔法過度防禦。",
+      "synonyms": [
+        "善意但有錯威脅模型"
+      ],
+      "aliases": [],
+      "related": [
+        "SecurityTier",
+        "ScopedVfs"
+      ]
+    },
+    "Living Spec": {
+      "definition": "隨系統源碼持續演進之受管現況文檔（位於 docs/ 並帶正式 YAML Frontmatter），與凍結歸檔之過程紀錄 plans/archived 嚴格分流。",
+      "synonyms": [
+        "活規格",
+        "Managed Docs"
+      ],
+      "aliases": [
+        "living_spec"
+      ],
+      "related": [
+        "ManagedDoc",
+        "DocSpaces"
+      ]
+    },
+    "RuntimeDispatcher": {
+      "definition": "Core 2.0 execution.runtime 單點派發協調中樞，統一收斂 CLI、SDK、Daemon RPC、事件與排程之 Task 調度、冷熱路由與資源互斥。",
+      "synonyms": [
+        "單點派發中樞"
+      ],
+      "aliases": [],
+      "related": [
+        "TaskOutcome",
+        "SecurityTier"
+      ]
+    },
+    "SecurityTier": {
+      "definition": "Core 2.0 四級安全權限模型（SAFE、CONDITIONAL、GATED、CRITICAL），搭配 CallerMode 實施 4x3 守門、單次 --approve 權杖與 gated_allow_rules 受控白名單。",
+      "synonyms": [
+        "四級權限模型",
+        "安全等級"
+      ],
+      "aliases": [],
+      "related": [
+        "CallerMode",
+        "TaskOutcome"
+      ]
+    },
+    "TaskOutcome": {
+      "definition": "Core 2.0 單點派發中樞回傳之不可變強型別結果容器，封裝 ok、value、error、executed_hot、rendered_text、exit_code 與事件及收尾診斷。",
+      "synonyms": [
+        "任務結果容器"
+      ],
+      "aliases": [],
+      "related": [
+        "RuntimeDispatcher",
+        "SecurityTier"
+      ]
+    },
+    "VFS": {
+      "definition": "Core 2.0 Scheme B 語意虛擬檔案系統層（由 UriMountTable、ScopedVfs、AccessPolicy 與 ReadonlyPolicy 組成），強制透過 SemanticUri 執行跨模組隔離、原子寫入與防符號連結穿越。",
+      "synonyms": [
+        "Scheme B VFS"
+      ],
+      "aliases": [],
+      "related": [
+        "ScopedVfs",
+        "SemanticUri"
+      ]
+    }
+  }
+}

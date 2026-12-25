@@ -29,7 +29,7 @@
 | 子計畫編號 | 子計畫目錄名稱 | 分流層級 | 當前狀態 | 核心範疇說明 |
 | :---: | :--- | :---: | :---: | :--- |
 | **sub_01** | `sub_01_root_cutover` | Full Track | `Completed` | 根目錄 2.0 原子切換（`./yscb/`、`yscb.py`、2.0 `AGENTS.md` + `devcontainer` snippet + 2.0 發布技能、`CHANGELOG.md` 2.0 開篇、盤整 `plans/roadmap/`、清空 1.x `ys_codebase/` 與 `docs/`、上移 `_meta/`，結案原地轉為 2.0 `plan.md` 帳本） |
-| **sub_02** | `sub_02_docs_promotion_and_meta_retirement` | Full Track | `Pending` | 2.0 系統知識庫 `docs/` 轉正（升格 `_meta/sub_module_design/` → `kdb 2.0` 託管 `docs/`）、launcher 純 stdlib 與 Py3.11 f-string 守門內化進 `dev check`、`bootstrap_cabin.py` 移至 `scripts/`、徹底砍除 `_meta/` |
+| **sub_02** | `sub_02_docs_promotion_and_meta_retirement` | Iterate Track | `Completed` | 2.0 系統知識庫 `docs/` 轉正（25 篇託管文檔 + 20 筆詞典）、全倉 28 支 `.py` 零邏輯變更 Docstring 審計、`bootstrap_cabin.py` 移至 `scripts/`、退休過渡 `_meta/` 設計稿並同步 `AGENTS.md`（`_meta/verify_repo_meta.py` 留交 `sub_03` 內化進 `dev check`） |
 | **sub_03** | `sub_03_downstream_ux_docs_and_checker` | Full Track | `Pending` | 下游 UX 取向 `dev check` 隨附手冊守門補齊 + 核心模組下游教學／使用文件補齊 + 正式根目錄 `README.md` |
 
 ---
@@ -37,5 +37,5 @@
 ## 3. 主計畫里程碑與推進狀態 (Milestones)
 
 - [x] **里程碑 1（根目錄 2.0 扶正與計畫帳本接軌）**：於 `core_v2` 完成 `sub_01`，根目錄 `./yscb/` 與 6 大核心模組自給自足運行，本傘計畫無縫切換為 2.0 `plan.md` 格式
-- [ ] **里程碑 2（2.0 內部知識庫轉正與 `_meta/` 歸零）**：完成 `sub_02`，2.0 `docs/` 通過 `yscb kdb docs check --strict`，launcher/Py3.11 守門內化進 `dev check`，`_meta/` 徹底退役
+- [x] **里程碑 2（2.0 內部知識庫轉正與過渡 `_meta/` 設計稿退休）**：完成 `sub_02`，25 篇 2.0 `docs/` 通過 `yscb kdb docs check --strict`，28 支 `.py` 零邏輯差異註解審計與 6/6 `dev check --all --strict` 全過，`bootstrap_cabin.py` 歸位 `scripts/`，`_meta/` 僅餘 `verify_repo_meta.py` 交由 `sub_03` 內化進 `dev check`
 - [ ] **里程碑 3（下游 UX 教學文件與守門就緒）**：完成 `sub_03`，補齊下游模組手冊守門、隨附教學文檔與根目錄 `README.md`，達後續 `vscode-support` / `gdrive-support` / CI 接軌前提

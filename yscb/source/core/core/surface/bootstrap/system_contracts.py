@@ -330,7 +330,7 @@ class _SystemKernelRegistry:
     def bind(cls, yscb_root: HostPath, kernel: SystemKernelPort) -> None:
         """入root,k->持鎖壓弱引用->回None"""
         key = yscb_root.comparison_key
-        # Why: 以 _STACKS_INSTANCE=None 於 RLock 下惰性建表，守 Gate 0 禁類別可變屬性。
+        # Why: 以 _STACKS_INSTANCE=None 於 RLock 下惰性建表，避免類別定義期直接初始化可變容器。
         with cls._LOCK:
             cur = cls._stacks_locked().get(key, [])
             alive = [ref for ref in cur if (obj := ref()) is not None and not obj.is_closed and obj is not kernel]

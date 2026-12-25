@@ -572,9 +572,9 @@ class _ActiveServicesTls(threading.local):
         self.cross_workspace_flags: list[bool] = []
 
 
-# Why: 以惰性雙檢鎖單例封裝 threading.local，嚴守 Gate 0 禁止類別級可變屬性實例化規範。
+# Why: 以惰性雙檢鎖單例封裝 threading.local，避免模組匯入期建立類別級可變全域狀態。
 class _ActiveServicesHolder:
-    """局部儲存持有者；_LOCK雙檢惰性建守規範。"""
+    """局部儲存持有者；以 _LOCK 雙檢鎖惰性初始化執行緒局部容器。"""
     _TLS: ClassVar[Optional[_ActiveServicesTls]] = None
     _LOCK: ClassVar[threading.Lock] = threading.Lock()
 

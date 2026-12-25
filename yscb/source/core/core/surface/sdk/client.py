@@ -1067,7 +1067,7 @@ def _encode_call_input(req: object) -> JsonObject:
 
 
 class _ConnectContext:
-    """RPC之TLS容器;ClassVar鎖惰性建守Gate 0"""
+    """RPC之TLS容器;以ClassVar雙檢鎖惰性初始化，避免類別定義期建立可變狀態。"""
 
     _STATE: ClassVar[Optional[threading.local]] = None
     _INIT_LOCK: ClassVar[threading.Lock] = threading.Lock()

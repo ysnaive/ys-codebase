@@ -215,7 +215,7 @@ def classify_markdown_document(
 
 
 def make_doc_classifier(allowed_doc_types: Sequence[str]) -> DocClassifierFn:
-    """Bind allowed doc_types into a DocClassifierFn callback for SyncCoordinator."""
+    """Bind allowed doc_types into a DocClassifierFn callback for sync_docs_workspace."""
     allowed_set = frozenset(dt.strip() for dt in allowed_doc_types if dt.strip())
 
     def _classify(

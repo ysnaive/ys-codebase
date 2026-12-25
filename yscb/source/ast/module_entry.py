@@ -414,7 +414,7 @@ class AstModule(Module):
         lock=None,
     )
     def traverse_edges(self, req: TraverseEdgesInput, ctx: TaskContext) -> TraverseEdgesOutput:
-        """Lock-free SQLite WITH RECURSIVE multi-hop directed graph traversal."""
+        """Lock-free bounded hop-by-hop BFS directed graph traversal over SQLite WAL snapshots."""
         cfg = ctx.load_config(AstConfig)
         return self._get_service(ctx).traverse_edges(ctx, req, cfg)
 

@@ -1,7 +1,8 @@
 """Dev 2.0 統一無特例靜態憲法檢查引擎（純 ScopedVfs + 純 SDK 門面）。
 
 職責邊界：集中管理 KNOWN_RULE_IDS、config://dev 宣告式規則覆寫校驗、Manifest v2 結構驗證、
-A~D 類靜態掃描與 E 類 core.compile_contracts 契約驗證；引擎內零模組名硬編碼特判。
+六大類別（MANIFEST/STRUCTURE/IMPORT/QUALITY/ISOLATION/CONTRACT）靜態掃描、core.compile_contracts
+契約驗證與外部 check_validators 掛載；引擎內零模組名硬編碼特判。
 """
 
 from __future__ import annotations
@@ -991,7 +992,7 @@ def check_single_module(
     py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]] = None,
     preloaded_validators: Optional[tuple[CheckValidatorContribution, ...]] = None,
 ) -> ModuleCheckReport:
-    """針對單一源碼模組執行 A~E 五大維度合規檢查（零對象特判）。"""
+    """針對單一源碼模組執行六大類別（MANIFEST/STRUCTURE/IMPORT/QUALITY/ISOLATION/CONTRACT）合規檢查（零對象特判）。"""
     policy = validated_policy if validated_policy is not None else _load_validated_policy(ctx, check_config)
     src_root = f"module.source://{mod_id}"
     src_root_st = ctx.vfs.stat(src_root)

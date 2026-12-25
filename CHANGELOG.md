@@ -6,6 +6,17 @@
 
 ## [Unreleased] 2.0.0.0 — 根目錄 2.0 總遷移進行中 (`core_v2`)
 
+### `2026_12_25_1619_core_v2_grand_migration / sub_02_docs_promotion_and_meta_retirement` (Completed)
+
+- **2.0 系統知識庫轉正與詞典播種 (`docs/` + `kdb lexicon`)**：
+  - 依真實源碼去陳轉正建立 25 篇 `knowledge-db` 2.0 託管知識庫文檔（`docs/README.md`、`docs/_project/{OVERVIEW,ARCHITECTURE}.md` 及 `core`/`dev`/`ast`/`knowledge-db`/`agents-workflow` 五大領域手冊與 `DESIGN_NOTES.md`），全數通過 `kdb docs check --strict`（`errors=0, warns=0`）。
+  - 播種 9 筆核心 2.0 領域詞條至 `yscb/storage/knowledge-db/lexicon.json`（與 11 筆模組貢獻詞條合併為 20 筆雙向詞典）。
+- **全倉生產源碼 Docstring 與註解契約審計**：
+  - 針對 `yscb.py` 及 6 大模組（27 支 `.py` 檔）完成公開介面 Docstring 與註解校準，經機械剝除 Docstring 之 `ast.dump` 驗證與 `HEAD` 零邏輯差異，6/6 模組全過 `dev check --all --strict`。
+- **過渡期 `_meta/` 設計稿退休與 `scripts/bootstrap_cabin.py` 歸位**：
+  - 將 Day-0 自舉腳本移置 `scripts/bootstrap_cabin.py`（僅修訂路徑 Docstring），刪除 `_meta/sub_module_design/` 與 5 篇過渡設計稿（留存 `_meta/verify_repo_meta.py` 交由 `sub_03` 內化進 `dev check`）。
+  - 更新 `yscb/config/agents-workflow/snippets/project_role.md` 並執行 `aw compile && aw release --force` 同步 `AGENTS.md`。
+
 ### `2026_12_25_1619_core_v2_grand_migration / sub_01_root_cutover` (Completed)
 
 - **倉庫根目錄 2.0 原子總遷移 (`./yscb/` 扶正)**：

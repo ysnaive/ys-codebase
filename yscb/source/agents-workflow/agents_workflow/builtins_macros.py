@@ -1,4 +1,4 @@
-"""Implementations of the 9 self-contributed agents-workflow 2.0 compiler macros."""
+"""Implementations of the 10 self-contributed agents-workflow 2.0 compiler macros."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ _CORE_CONFIG_INSPECT_REF: Final[TaskRef[_CoreConfigInspectReq, _CoreSystemViewWi
 
 @dataclass(slots=True)
 class BuiltinMacroContext:
-    """Per-compile-run read-only state & caches shared across the 8 built-in macros."""
+    """Per-compile-run read-only state & caches shared across the built-in compiler macros."""
 
     ctx: TaskContext
     aw_config: AwConfig

@@ -807,7 +807,7 @@ def _prewarm_demand_driven_sql(
     dir_files_cache: dict[str, tuple[str, ...]],
     trust_indexed_paths: bool = False,
 ) -> tuple[dict[str, dict[str, SymbolNode]], frozenset[tuple[str, str, str]], dict[str, tuple[tuple[str, str, str, str], ...]]]:
-    """Demand-driven D4 prewarm backed by local SQLite symbols with zero unreferenced file RPCs."""
+    """Optional demand-driven D4 prewarm when repo exposes local symbol lookup hooks."""
     sql_files: list[str] = []
     seen_sql: set[str] = set()
     ast_files: list[str] = []
@@ -905,7 +905,7 @@ def _resolve_sql_hits_and_ast_ancestors(
     dir_files_cache: dict[str, tuple[str, ...]],
     trust_indexed_paths: bool = False,
 ) -> tuple[dict[str, dict[str, SymbolNode]], frozenset[tuple[str, str, str]], dict[str, tuple[tuple[str, str, str, str], ...]]]:
-    """Resolve direct member hits from local SQLite and batch-traverse only remaining types."""
+    """Resolve direct member hits from optional local symbol tables and batch-traverse remaining types."""
     member_pair_cache: dict[str, frozenset[tuple[str, str]]] = {}
 
     def _member_pairs(fp: str) -> frozenset[tuple[str, str]]:
@@ -1046,7 +1046,7 @@ def _prewarm_docs_ast_caches(
     dir_files_cache: dict[str, tuple[str, ...]],
     trust_indexed_paths: bool = False,
 ) -> tuple[dict[str, dict[str, SymbolNode]], frozenset[tuple[str, str, str]], dict[str, tuple[tuple[str, str, str, str], ...]]]:
-    """Pre-collect referenced files/types with SQLite demand-driven fast path and batched AST RPCs."""
+    """Pre-collect referenced files/types via batched AST RPCs (or optional repo symbol hooks if present)."""
     vfs_is_dir_cache: dict[str, Optional[bool]] = {}
     indexed_files: frozenset[str] = frozenset()
     indexed_dirs: frozenset[str] = frozenset()

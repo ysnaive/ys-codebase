@@ -1,4 +1,4 @@
-"""Dev 2.0 四階段兩段式平行／串行測試調度引擎（100% 純 SDK 邊界、零規則豁免）。
+"""Dev 2.0 四階段兩段式平行／串行測試調度引擎（純 SDK 邊界；僅對平行調度器宣告 FORBIDDEN_UNMANAGED_THREAD 豁免）。
 
 職責邊界：
 - Stage 1：自動呼叫 `dev build`（除非 `--no-build`）並透過 `sandbox_provisioner` 建置單模組閉包模板。

@@ -1,4 +1,4 @@
-"""Declarative Tier 1 module entry for knowledge-db 2.0 (pure doc governance & domain lexicon)."""
+"""Declarative Tier 0 module entry for knowledge-db 2.0 (pure doc governance & domain lexicon)."""
 
 from __future__ import annotations
 
@@ -138,7 +138,7 @@ def _extract_contributed_lexicon(ctx: TaskContext, agg: Optional[object] = None)
 
 
 class KnowledgeDbModule(Module):
-    """Declarative Tier 1 module entry for knowledge-db 2.0 (doc governance & domain lexicon)."""
+    """Declarative Tier 0 module entry for knowledge-db 2.0 (doc governance & domain lexicon)."""
 
     id: ClassVar[str] = "knowledge-db"
     aliases: ClassVar[tuple[str, ...]] = ("kdb",)
@@ -204,6 +204,7 @@ class KnowledgeDbModule(Module):
         concurrency=ConcurrencyMode.PARALLEL,
     )
     def status(self, req: KdbStatusInput, ctx: TaskContext) -> KdbStatusOutput:
+        """Return lock-free O(1) doc governance watermarks, per-space counts, and lexicon totals."""
         repo = self._require_repo()
         summary = repo.read_summary()
         wms = summary.watermarks
@@ -261,6 +262,7 @@ class KnowledgeDbModule(Module):
         concurrency=ConcurrencyMode.PREEMPT,
     )
     def clean(self, req: KdbCleanInput, ctx: TaskContext) -> KdbCleanOutput:
+        """Clean a single doc space (with ref-counted row pruning) or truncate the entire index.db."""
         repo = self._require_repo()
         if req.space and not req.all_spaces:
             norm_sp = normalize_space_key(req.space)
@@ -279,6 +281,7 @@ class KnowledgeDbModule(Module):
         concurrency=ConcurrencyMode.PARALLEL,
     )
     def means(self, req: MeansInput, ctx: TaskContext) -> MeansOutput:
+        """Look up one or more domain terms; returns exit 0 even on unmatched terms for safe CLI chaining."""
         clean_terms = tuple(t.strip() for t in req.terms if t and t.strip())
         if not clean_terms:
             raise YscbError(
@@ -326,6 +329,7 @@ class KnowledgeDbModule(Module):
         concurrency=ConcurrencyMode.PARALLEL,
     )
     def lexicon_list(self, req: LexiconListInput, ctx: TaskContext) -> LexiconListOutput:
+        """List merged Contributes and project lexicon entries with optional source or substring filters."""
         lex = self._load_merged_lexicon(ctx)
         return LexiconListOutput(entries=lex.list_entries(source=req.source, query=req.query))
 
@@ -339,6 +343,7 @@ class KnowledgeDbModule(Module):
         concurrency=ConcurrencyMode.SERIALIZE,
     )
     def lexicon_add(self, req: LexiconMutateInput, ctx: TaskContext) -> LexiconMutationOutput:
+        """Add a new project lexicon term to storage://knowledge-db/lexicon.json; fails if duplicate or disallowed ID."""
         cleaned = validate_lexicon_term_allowed(req.term)
         nk = normalize_term_key(cleaned)
         records = load_project_lexicon(ctx.vfs)
@@ -370,6 +375,7 @@ class KnowledgeDbModule(Module):
         concurrency=ConcurrencyMode.SERIALIZE,
     )
     def lexicon_set(self, req: LexiconMutateInput, ctx: TaskContext) -> LexiconMutationOutput:
+        """Create or merge-update a project lexicon term in storage://knowledge-db/lexicon.json."""
         cleaned = validate_lexicon_term_allowed(req.term)
         nk = normalize_term_key(cleaned)
         records = load_project_lexicon(ctx.vfs)
@@ -402,6 +408,7 @@ class KnowledgeDbModule(Module):
         concurrency=ConcurrencyMode.SERIALIZE,
     )
     def lexicon_remove(self, req: LexiconRemoveInput, ctx: TaskContext) -> LexiconMutationOutput:
+        """Remove a project-authored term from storage://knowledge-db/lexicon.json (read-only Contributes terms rejected)."""
         nk = normalize_term_key(req.term)
         records = load_project_lexicon(ctx.vfs)
         if nk not in records:
@@ -427,6 +434,7 @@ class KnowledgeDbModule(Module):
         concurrency=ConcurrencyMode.SERIALIZE,
     )
     def docs_list(self, req: DocsListInput, ctx: TaskContext) -> DocsListOutput:
+        """Sync doc tables and return managed/unmanaged dual-table inventory with optional filters."""
         repo = self._require_repo()
         agg = ctx.load_contributes()
         raw_spaces = _extract_contributed_spaces(ctx, agg)
@@ -466,6 +474,7 @@ class KnowledgeDbModule(Module):
         concurrency=ConcurrencyMode.SERIALIZE,
     )
     def docs_check(self, req: DocsCheckInput, ctx: TaskContext) -> DocsCheckOutput:
+        """Sync AST and doc tables, run D1-D4 static validation, and stamp watermarks on clean full runs."""
         repo = self._require_repo()
         cfg = ctx.load_config(KnowledgeDBConfig)
         agg = ctx.load_contributes()
@@ -519,6 +528,7 @@ class KnowledgeDbModule(Module):
     )
     @on_event(AST_INDEX_UPDATED_EVENT, background_only=True, mapper=_fold_ast_events)
     def bg_sync(self, req: BgSyncEventBatch, ctx: TaskContext) -> None:
+        """Lock-free AST_INDEX_UPDATED_EVENT filter that dispatches serialized doc sync only on tracked doc changes."""
         raw_spaces = _extract_contributed_spaces(ctx)
         eff = resolve_effective_spaces(ctx, raw_spaces)
         if not eff:
@@ -553,6 +563,7 @@ class KnowledgeDbModule(Module):
         concurrency=ConcurrencyMode.SERIALIZE,
     )
     def bg_sync_exec(self, req: BgSyncEventBatch, ctx: TaskContext) -> KdbCleanOutput:
+        """Execute serialized incremental Markdown doc-table sync under kdb:db lock in daemon mode."""
         repo = self._require_repo()
         raw_spaces = _extract_contributed_spaces(ctx)
         doc_types = _extract_contributed_doc_types(ctx)
@@ -576,6 +587,7 @@ class KnowledgeDbModule(Module):
         concurrency=ConcurrencyMode.SERIALIZE,
     )
     def gate_sync_docs(self, req: AwPlanGateRequest, ctx: TaskContext) -> AwPlanGateResult:
+        """Run 2-phase kdb.sync-docs gate with non-plans signature fast-pass on already-passed steps."""
         self_step = next((s for s in req.ledger_steps if s.instance_id == req.instance_id), None)
         is_passed_reverify = req.prior_state == "passed" or (self_step is not None and self_step.state == "passed")
         repo = self._require_repo()

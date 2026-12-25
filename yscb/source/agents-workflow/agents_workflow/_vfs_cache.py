@@ -25,6 +25,7 @@ class ModuleVfsCache:
     phys_cache: dict[tuple[str, str], Optional[str]] = field(default_factory=dict)
 
     def clear(self) -> None:
+        """Clear all cached read-only `module://` entries."""
         self.text_cache.clear()
         self.bytes_cache.clear()
         self.entries_cache.clear()

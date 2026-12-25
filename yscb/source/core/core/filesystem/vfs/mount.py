@@ -1,4 +1,4 @@
-"""語意 URI 掛載路由表、Scheme B 15 標準協定、別名防環與健康診斷。
+"""語意 URI 掛載路由表、Scheme B 14 組標準協定、別名防環與健康診斷。
 職責邊界: 組裝 MountRule 與覆寫 VfsProvider 為無單例 UriMountTable，執行別名展開、能力收緊與 HostPath 雙向轉換; 不做授權裁決。
 信任等級: 路由核心邊界，公開入口強制驗 scheme、值物件型別、未綁定 @/ 與根目錄符號連結/重解析點。
 並發與跨平台: 建構後全不可變(無鎖並發查詢)，反向匹配依 comparison_key 與 normcase 保持決定性。
@@ -168,7 +168,7 @@ def build_standard_mount_rules(
     project_root: Optional[HostPath] = None,
     extra_rules: Sequence[MountRule] = (),
 ) -> tuple[MountRule, ...]:
-    """host_dir/yscb_root/project_root/extra_rules -> 拒連結根(含I/O)、建 15 標準規則並驗無重名 -> 元組，連結拋 ACCESS_DENIED。"""
+    """host_dir/yscb_root/project_root/extra_rules -> 拒連結根(含I/O)、建 14 組標準規則並驗無重名 -> 元組，連結拋 ACCESS_DENIED。"""
     if not isinstance(host_dir, HostPath):
         raise ValueError(f"build_standard_mount_rules requires HostPath host_dir, got {host_dir!r}")
     if not isinstance(yscb_root, HostPath):

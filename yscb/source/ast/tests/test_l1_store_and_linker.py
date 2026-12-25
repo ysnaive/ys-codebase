@@ -1,4 +1,4 @@
-"""L1 SQLite WAL 5-table store, 4-Pass deterministic linker, and S06 two-phase relink tests."""
+"""L1 SQLite WAL store, 4-Pass deterministic linker, and two-phase incremental relink tests."""
 
 from __future__ import annotations
 
@@ -1096,7 +1096,7 @@ class TestTrack8BStoreAndSync(WorkspaceTestFixture):
             )
             self.assertEqual(single_events, [])
 
-        # Batch-throttling check (EC-04): 150 dirty files emit ~4 parse events, never per-file
+        # Batch-throttling check: 150 dirty files emit ~4 parse events, never per-file
         throttled: list[ProgressEvent] = []
         fake_ctx = SimpleNamespace(
             cancel_token=SimpleNamespace(raise_if_cancelled=lambda: None),

@@ -1,4 +1,4 @@
-"""Built-in generic (scaffold_outputs/check_outputs) and 12 domain-agnostic aw.* plan hook @tasks."""
+"""Built-in generic (scaffold_outputs/check_outputs) and 20 domain-agnostic aw.* plan hook @tasks."""
 
 from __future__ import annotations
 

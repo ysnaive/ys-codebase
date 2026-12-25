@@ -757,6 +757,7 @@ def _build_safe_http_opener() -> object:
             headers: Mapping[str, str],
             newurl: str,
         ) -> Optional[urllib.request.Request]:
+            """入請求、重導向碼與目標URL -> 驗證跳轉上限與協定安全性 -> 回新Request或拋安全異常。"""
             self._redirect_count += 1
             if self._redirect_count > _MAX_HTTP_REDIRECTS:
                 raise _BootstrapSecurityError(f"Exceeded max HTTP redirects ({_MAX_HTTP_REDIRECTS}).")

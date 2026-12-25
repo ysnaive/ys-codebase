@@ -218,7 +218,7 @@ class StepRefsSpec:
 
 @dataclass(frozen=True, slots=True)
 class StepOutputSpec:
-    """Static deliverable & template hint for a workflow action node."""
+    """Static deliverable & template hint for a workflow step."""
 
     path: str
     template: Optional[str] = None

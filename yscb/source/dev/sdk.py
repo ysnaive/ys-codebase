@@ -113,7 +113,7 @@ class CheckSeverity(Enum):
 
 
 def _default_check_rule_overrides() -> dict[str, dict[str, tuple[str, ...]]]:
-    """dev 模組預設宣告式靜態例外（僅涵蓋隔離子行程 dev/testing/*.py，可於 config://dev 完全覆寫）。"""
+    """dev 模組預設宣告式靜態例外（涵蓋隔離測試橋接 dev/testing/*.py 與平行調度器 dev/tester.py，可於 config://dev 完全覆寫）。"""
     return {
         "dev": {
             "FORBIDDEN_HOST_PATHLIB": (

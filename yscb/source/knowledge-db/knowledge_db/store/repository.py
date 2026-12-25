@@ -58,13 +58,16 @@ class KdbRepository:
 
     @property
     def db(self) -> ModuleDatabase:
+        """Return the underlying Core 2.0 ModuleDatabase handle."""
         return self._db
 
     def read_watermarks(self) -> dict[str, str]:
+        """Read all key-value watermarks in a lock-free WAL read snapshot."""
         with self._db.read_snapshot() as r:
             return dict(r.list_watermarks())
 
     def read_summary(self) -> CorpusSummarySnapshot:
+        """Return O(1) managed/unmanaged document counts and all watermarks."""
         with self._db.read_snapshot() as r:
             wms = dict(r.list_watermarks())
             m_row = r.query_one("SELECT COUNT(*) FROM managed_docs")
@@ -74,6 +77,7 @@ class KdbRepository:
         return CorpusSummarySnapshot(managed_doc_count=m_cnt, unmanaged_doc_count=u_cnt, watermarks=wms)
 
     def read_all_space_counts(self, space_ids: Sequence[str]) -> dict[str, tuple[int, int, int]]:
+        """Return per-space (indexed_files, managed_docs, unmanaged_docs) counts."""
         out: dict[str, tuple[int, int, int]] = {sp: (0, 0, 0) for sp in space_ids}
         if not space_ids:
             return out
@@ -94,11 +98,13 @@ class KdbRepository:
         return out
 
     def list_indexed_files(self) -> frozenset[str]:
+        """Return the deduplicated set of all file paths tracked in file_spaces."""
         with self._db.read_snapshot() as r:
             rows = r.query_all("SELECT DISTINCT file_path FROM file_spaces")
         return frozenset(str(row[0]) for row in rows)
 
     def list_indexed_files_by_space(self) -> dict[str, tuple[str, ...]]:
+        """Return sorted indexed file paths grouped by space_id."""
         grouped: dict[str, list[str]] = {}
         with self._db.read_snapshot() as r:
             for row in r.query_all("SELECT space_id, file_path FROM file_spaces ORDER BY space_id, file_path"):
@@ -106,6 +112,7 @@ class KdbRepository:
         return {sp: tuple(fps) for sp, fps in grouped.items()}
 
     def list_managed_doc_spaces(self) -> frozenset[str]:
+        """Return all space_ids containing at least one header-governed managed_doc."""
         with self._db.read_snapshot() as r:
             rows = r.query_all(
                 "SELECT DISTINCT fs.space_id FROM file_spaces fs "
@@ -119,6 +126,7 @@ class KdbRepository:
         path_prefix: Optional[str] = None,
         path_prefixes: Sequence[str] = (),
     ) -> tuple[tuple[ManagedDocRow, ...], int]:
+        """Load managed_docs rows and matching unmanaged_docs count filtered by optional path prefixes."""
         norm_prefs = _normalize_prefixes(path_prefix, path_prefixes)
         with self._db.read_snapshot() as r:
             m_rows = r.query_all(
@@ -151,6 +159,7 @@ class KdbRepository:
         status: Optional[DocStatus] = None,
         path_prefixes: Sequence[str] = (),
     ) -> tuple[tuple[ManagedDocRecord, ...], tuple[UnmanagedDocRecord, ...]]:
+        """Query managed and unmanaged document records joined with M:N file_spaces memberships."""
         norm_prefs = _normalize_prefixes(None, path_prefixes)
         spaces_by_file: dict[str, list[str]] = {}
         with self._db.read_snapshot() as r:
@@ -219,6 +228,7 @@ class KdbRepository:
         watermarks: Mapping[str, str],
         full_replace: bool = False,
     ) -> tuple[int, int]:
+        """Atomically apply doc upserts, ref-counted space deletions, and watermark updates; returns (managed, unmanaged) counts."""
         with self._db.write_transaction() as tx:
             if full_replace:
                 tx.execute("DELETE FROM file_spaces")
@@ -275,11 +285,13 @@ class KdbRepository:
         return (m_cnt, u_cnt)
 
     def stamp_docs_check_gen(self, ast_gen: int, *, spaces_sig: str = "") -> None:
+        """Persist or reset last_docs_check_gen and non-plans space signature watermarks."""
         with self._db.write_transaction() as tx:
             tx.set_watermark(WM_LAST_DOCS_CHECK_GEN, str(max(0, int(ast_gen))))
             tx.set_watermark(WM_LAST_DOCS_CHECK_SIG, spaces_sig if ast_gen > 0 else "")
 
     def clean_space(self, space_id: str, space_wm_key: str) -> int:
+        """Unlink a single space from file_spaces, prune unreferenced doc rows, and reset check watermarks."""
         with self._db.write_transaction() as tx:
             c_row = tx.query_one("SELECT COUNT(*) FROM file_spaces WHERE space_id = ?", (space_id,))
             removed = int(c_row[0]) if c_row is not None else 0
@@ -300,6 +312,7 @@ class KdbRepository:
         return removed
 
     def clean_all(self) -> int:
+        """Truncate all 3 doc-stewardship tables and delete every stored watermark."""
         wm_keys = tuple(self.read_watermarks().keys())
         with self._db.write_transaction() as tx:
             c_row = tx.query_one("SELECT COUNT(DISTINCT file_path) FROM file_spaces")

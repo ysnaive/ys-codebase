@@ -1,7 +1,7 @@
 """Dev 2.0 通用無特例 Python AST / symtable / tokenize 靜態規則引擎（純記憶體、零 I/O）。
 
-職責邊界：針對單一 Python 原始檔執行 B 類跨模組匯入邊界、C 類語法與型別反模式、
-D 類隱式狀態與宿主隔離檢查，對所有模組一視同仁，不寫死任何模組名稱豁免。
+職責邊界：針對單一 Python 原始檔執行 IMPORT 類跨模組匯入邊界、QUALITY 類語法與型別反模式、
+ISOLATION 類隱式狀態與宿主隔離，以及 STRUCTURE 類測試基類檢查，對所有模組一視同仁，不寫死任何模組名稱豁免。
 """
 
 from __future__ import annotations
@@ -498,7 +498,7 @@ def _check_single_import_target(
     ctx: SourceAuditContext,
     findings: list[CheckFinding],
 ) -> None:
-    """檢驗單一絕對匯入目標之 B 類跨模組邊界規則（對所有模組一視同仁）。"""
+    """檢驗單一絕對匯入目標之 IMPORT 類跨模組邊界規則（對所有模組一視同仁）。"""
     top = full_mod.split(".", 1)[0]
     if top in {"pickle", "_pickle"}:
         findings.append(

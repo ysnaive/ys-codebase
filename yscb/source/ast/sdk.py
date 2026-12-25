@@ -1,7 +1,7 @@
 """YS-Codebase 2.0 AST public read-only contract facade (`yscb.ast.sdk`).
 
 Provides immutable coordinate and symbol graph DTOs, zero-I/O selector parsing,
-Contributes 2.0 flat extension point definitions, configuration schema, 10
+Contributes 2.0 flat extension point definitions, configuration schema, 12
 orthogonal TaskRef descriptors, and the `AST_INDEX_UPDATED_EVENT` contract.
 """
 
@@ -277,12 +277,15 @@ class Span:
 
     @property
     def line_count(self) -> int:
+        """Return inclusive 1-based physical line count (>= 1)."""
         return max(1, self.end_line - self.start_line + 1)
 
     def contains(self, other: Span) -> bool:
+        """Return True when this byte range fully encloses `other`."""
         return self.start_byte <= other.start_byte and other.end_byte <= self.end_byte
 
     def union(self, other: Span) -> Span:
+        """Return the minimal bounding Span covering both `self` and `other`."""
         if self.start_byte < other.start_byte:
             sb, sl, sc = self.start_byte, self.start_line, self.start_col
         elif other.start_byte < self.start_byte:
@@ -304,11 +307,13 @@ class Span:
         return Span(sb, eb, sl, sc, el, ec)
 
     def slice_bytes(self, source: bytes) -> bytes:
+        """Extract clamped UTF-8 byte slice `[start_byte, end_byte)` from `source`."""
         sb = max(0, min(self.start_byte, len(source)))
         eb = max(sb, min(self.end_byte, len(source)))
         return source[sb:eb]
 
     def slice_text(self, source: bytes, encoding: str = "utf-8") -> str:
+        """Decode the clamped byte slice from `source` using `encoding` with replacement errors."""
         return self.slice_bytes(source).decode(encoding, errors="replace")
 
 
@@ -387,6 +392,7 @@ class SymbolNode:
 
     @property
     def file_path(self) -> str:
+        """Return normalized file path prefix extracted from canonical `id`."""
         return self.id.split("::", 1)[0] if "::" in self.id else ""
 
 
@@ -416,6 +422,7 @@ class RelationEdge:
 
     @property
     def source_file(self) -> str:
+        """Return normalized source file path prefix extracted from `source_id`."""
         return self.source_id.split("::", 1)[0] if "::" in self.source_id else ""
 
 

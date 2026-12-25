@@ -1,7 +1,7 @@
 """基礎底座域（`core.foundation`）統一公開門面，匯聚不可變領域值物件、結構化錯誤階層、強型別編解碼器、JSON Schema 導出器、協作取消與日誌輪替、階層式效能剖析器，以及跨平台受管進程原語。
 
 職責邊界：
-- 負責：以純靜態顯式匯入與排序 `__all__` 暴露基礎底座域跨功能域共用契約，維持與活規格 `foundation.md` 之 1:1 AST 對齊。
+- 負責：以純靜態顯式匯入與排序 `__all__` 暴露基礎底座域跨功能域共用契約，維持與 `docs/core/foundation.md` 公開契約對齊。
 - 不負責：不包含任何執行期組態讀取、檔案系統 I/O、全域可變單例或延遲反射載入（禁止 `__getattr__` 或萬用字元匯入），且嚴禁反向匯入 `filesystem`、`metadata`、`packaging`、`execution`、`surface` 等上層功能域。
 
 信任等級：
@@ -153,7 +153,7 @@ from core.foundation.profiler import (
     render_profiler_tree,
 )
 
-# 顯式列舉基礎底座域公開匯出清冊，供靜態型別檢查與活規格雙向對齊校驗
+# 顯式列舉基礎底座域公開匯出清冊，供靜態型別檢查與公開契約對齊校驗
 __all__ = (
     "CallCycleError",
     "CancellationToken",

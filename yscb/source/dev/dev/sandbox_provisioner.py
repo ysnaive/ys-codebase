@@ -1,4 +1,4 @@
-"""Dev 2.0 測試沙盒模板配給與滾動清理引擎（100% 純 ScopedVfs、零宿主直讀與零規則豁免）。
+"""Dev 2.0 測試沙盒模板配給與滾動清理引擎（以 ScopedVfs 為主介面、本檔零靜態規則豁免，暫存沙盒快路徑委派 dev/testing/sandbox.py）。
 
 職責邊界：於 `cache://dev/sandboxes/<run_id>/` 建立單模組閉包模板工作台（`core` + 遞迴
 `dependencies` + 宿主已安裝 `optional` + 受測 `@build.zip` 解包）、為需要層級 1 沙盒之

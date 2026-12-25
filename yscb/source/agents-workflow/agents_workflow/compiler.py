@@ -106,6 +106,7 @@ class CompiledWorkspaceBundle:
 
     @property
     def has_errors(self) -> bool:
+        """Return True if compilation produced any ERROR-level diagnostic."""
         return any(d.severity == "ERROR" for d in self.diagnostics)
 
 

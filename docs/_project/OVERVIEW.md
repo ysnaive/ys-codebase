@@ -1,0 +1,97 @@
+---
+doc_type: "overview"
+status: "active"
+source_paths:
+  - "yscb.py"
+  - "yscb.config.json"
+  - "yscb/source/core/manifest.json"
+  - "yscb/source/dev/manifest.json"
+  - "yscb/source/ast/manifest.json"
+  - "yscb/source/knowledge-db/manifest.json"
+  - "yscb/source/agents-workflow/manifest.json"
+  - "yscb/source/agents-workflow-coding/manifest.json"
+related_docs:
+  - "../README.md"
+  - "./ARCHITECTURE.md"
+last_updated: "2026-12-25"
+---
+
+# YS-Codebase 2.0 生態系總覽 (`OVERVIEW`)
+
+## 1. 2.0 生態系定位
+
+**YS-Codebase 2.0 (`ys-codebase`)** 是一套以 **Python 3.11+** 打造的跨平台模組化 CLI 基座與 AI Agent 研發工具鏈生態系，核心設計哲學為 **控制反轉（IoC）、萬物皆 `Task` 與單點派發收斂**：
+
+- **超薄純標準庫啟動器（`yscb.py`）**：僅於 `core` 尚未存在時提供最小自舉能力，其餘全部命令零匯入業務源碼並交由 `core.surface.cli` 路由。
+- **六大正交功能域微內核（`core` 2.0）**：以 100% Python 標準庫內建語意 VFS、SQLite WAL 邏輯空間、2×2 組態矩陣、強型別 `Contributes`、不可變雜湊 `.venv` 池、單點派發中樞與每工作區常駐 Daemon；原先分散於獨立常駐進程與空間子系統之基礎能力已完整內化於 `core`。
+- **純淨下游沙盒**：業務模組僅能透過 `core.surface.sdk`（及 `core.surface.sdk.advanced`）與宣告式 `Contributes` 協作，達成「零自管鎖、零裸路徑、零自建常駐執行緒、零執行期動態 `pip`」。
+
+---
+
+## 2. 六大核心模組與單向依賴 DAG
+
+```mermaid
+flowchart TD
+    CORE["core (Tier 0, stdlib microkernel)"]
+    DEV["dev (Tier 0, toolchain)"]
+    AST["ast (Tier 1, tree-sitter venv)"]
+    KDB["knowledge-db (Tier 0, doc governance & lexicon)"]
+    AW["agents-workflow (Tier 0, workflow microkernel)"]
+    AWC["agents-workflow-coding (Tier 0, coding pack)"]
+
+    DEV --> CORE
+    AST --> CORE
+    KDB --> CORE
+    KDB --> AST
+    KDB -. optional .-> AW
+    AW --> CORE
+    AW --> AST
+    AW -. optional .-> DEV
+    AWC --> CORE
+    AWC --> AST
+    AWC --> AW
+```
+
+| 模組 ID | 執行層級 | 必要依賴（選配依賴） | 核心定位與職責 |
+| :--- | :--- | :--- | :--- |
+| **`core`** | Tier 0（純標準庫） | 無 | 六大正交功能域微內核：提供 VFS、邏輯空間、2×2 組態、`Contributes`、套件與 `.venv` 管理、單點 `RuntimeDispatcher`、常駐 `WorkspaceDaemon`、CLI 與雙層 SDK |
+| **`dev`** | Tier 0（純標準庫） | `core` | 模組研發工具鏈：骨架生成、靜態與契約檢查（`dev check`）、確定性 `@build` 打包、隔離測試沙盒（`dev test`）及變更集正式發布管線 |
+| **`ast`** | Tier 1（`venv_group: ast`） | `core` | 多語言靜態語法樹與符號圖譜引擎：L0 Tree-sitter 結構大綱與無損切片、跨空間多字面值掃描（`grep`）與確定性 SQLite WAL L1 符號圖譜 |
+| **`knowledge-db`** | Tier 0（純標準庫） | `core`、`ast`（選配 `agents-workflow`） | YAML Frontmatter 驅動之託管／未託管文檔清冊、`D1`–`D4` 靜態一致性檢核與雙向領域詞典（`lexicon` / `means`） |
+| **`agents-workflow`** | Tier 0（純標準庫） | `core`、`ast`（選配 `dev`） | 領域無關多代理工作流微內核：兩階段巨集編譯器、多宿主技能／入口發布器、Axiom-0 計畫 DAG 帳本引擎與佇列／待辦／路線圖工具 |
+| **`agents-workflow-coding`** | Tier 0（純標準庫） | `core`、`ast`、`agents-workflow` | 軟體工程工作流能力包：提供 `code.full`、`code.iterate`、`code.perf-loop`、純 SDK 門禁任務、研發標準與品質審計技能 |
+
+> [!NOTE]
+> 在六大核心模組中，僅 **`ast`** 為含 `pip_dependencies`（`tree-sitter*`）之 Tier 1 模組，由 `core` 管理單一隔離虛擬環境；其餘五模組（含 `knowledge-db`）皆為 100% Python 標準庫之 Tier 0 模組，無需額外虛擬環境即可直接運行。
+
+---
+
+## 3. 工作區 `./yscb/` 目錄拓撲
+
+宿主倉庫根目錄包含 `yscb.py`、`yscb.config.json`（Git 追蹤之模組清冊與 `yscb_root: "./yscb"`）及選配本機覆寫 `yscb.config.local.json`（不入版控）；核心工作區全部收斂於 `./yscb/`：
+
+| 路徑 | 語意 URI Scheme | 版控與生命週期 | 職責說明 |
+| :--- | :--- | :--- | :--- |
+| `yscb/source/<mod>/` | `module.source://` | Git 追蹤（唯一源碼真理） | 母倉開發用模組原始碼、`manifest.json`、`contributes/` 與 `tests/` |
+| `yscb/config/<mod>/` | `config://` | Git 追蹤（團隊共享） | 各模組專案級組態（`config.project.json`）與專案擴充宣告（`contribute.json`） |
+| `yscb/config.local/<mod>/` | `config.local://` | 不入版控（本機持久化，`0o700`/`0o600`） | 本機環境覆寫與機密欄位（`config.local.json`），跨模組讀寫隔離 |
+| `yscb/storage/<mod>/` | `storage://` | Git 追蹤（共享持久化） | 可入版控之模組共享資料（如 `storage://knowledge-db/lexicon.json`） |
+| `yscb/storage.local/<mod>/` | `storage.local://` | 不入版控（本機持久化） | 模組專屬 SQLite WAL 資料庫（`ast/index.db`、`knowledge-db/index.db`）、Blob 倉與工作流編譯產物 |
+| `yscb/.modules/<mod>/` | `module://` | 不入版控（唯讀運行態） | 經原子解包部署之已安裝模組運行產物；嚴禁手動修改 |
+| `yscb/.build/` | `module.build://` | 不入版控（暫存） | `dev build` 本地打包之 `@build` 暫存產物 |
+| `yscb/.cache/` | `cache://` | 不入版控（可重建快取） | Daemon 端點／鎖檔、單次審批權杖、飛行日誌、預編譯 `tasks.index.json` 與臨時快取 |
+| `yscb/.venv/` | `yscb.venv://` | 不入版控（不可變雜湊池） | Tier 1 模組之 `<group>_<hash>` 隔離虛擬環境 |
+| `yscb/.mirror/` | `module.mirror://` | 不入版控（本機鏡像） | 已下載套件快取，供離線 `reload` / `restore` 與 `rollback` 重建 |
+| `yscb/.snapshots/` | `snapshot://` | 不入版控（唯讀快照） | `SnapshotVault` 自動留存之部署前組態與安裝快照（排除 `config.local`、`storage.local`、`.cache`） |
+| `yscb/release/` | `module.release://` | 由 `dev` 託管（唯讀保護） | `dev` 模組貢獻之本地套件發布倉與 `index.json`（本地預設 `default_provider`） |
+
+---
+
+## 4. `kdb`（`docs/`）與 `plans/` 之 SSOT 邊界
+
+| 載體系統 | 語意定位與納管空間 | 生命週期 | 適用內容 | 禁止混入 |
+| :--- | :--- | :--- | :--- | :--- |
+| **系統知識庫 (`docs/`)** | 現況唯一真理（SSOT），由 `kdb` 透過 `/docs` 空間納管並執行 `D1`–`D4` 靜態檢核 | 隨源碼與架構持續演進（Living Spec） | 全域定位、宏觀不變量、模組契約、中觀動態機制、`DESIGN_NOTES.md` 防坑邊界 | 歷史爭辯、修訂流水帳、未落地假設、大段原始碼貼文 |
+| **領域詞典 (`kdb lexicon`)** | 雙源合併（模組 `contributes` + `storage://knowledge-db/lexicon.json`）雙向術語表 | 持續維護 | 專案專有名詞、縮寫、同義詞與關聯概念 | `DN-XX` 防坑編號、`DR-XX` 決策編號（引擎硬性拒收） |
+| **計畫帳本 (`plans/`)** | 過程導向任務容器，由 `agents-workflow` 透過 `/plans` 空間與 Axiom-0 帳本驅動 | 執行期動態推進；歸檔至 `plans/archived/` 後**永久凍結唯讀** | 需求釐清、實作規格、測試紀錄、階段驗收與歷史決策脈絡 | 作為現行系統架構的唯一查詢入口 |
+| **隨包使用者文檔** | `yscb/source/*/README.md`、`assets/usage_guide.md`、倉庫根 `README.md` | 隨套件發布同步 | 下游安裝者面向之操作指南與入門介紹 | 母倉內部設計備忘或未公開實作細節 |

@@ -6,14 +6,15 @@
 ## 1. Timeline
 
 - [x] `aw.sub-plan@root_cutover#01` — [sub_01_root_cutover/](./sub_01_root_cutover/plan.md)
-- [/] `aw.sub-plan@docs_promotion_and_meta_retirement#02` — [sub_02_docs_promotion_and_meta_retirement/](./sub_02_docs_promotion_and_meta_retirement/plan.md)
-- [ ] `aw.sub-plan@downstream_ux_docs_and_checker#03`
+- [x] `aw.sub-plan@docs_promotion_and_meta_retirement#02` — [sub_02_docs_promotion_and_meta_retirement/](./sub_02_docs_promotion_and_meta_retirement/plan.md)
+- [/] `aw.sub-plan@downstream_ux_docs_and_checker#03` — [sub_03_downstream_ux_docs_and_checker/](./sub_03_downstream_ux_docs_and_checker/plan.md)
 - [ ] `aw.close`
 
 ## 2. Changelog
 
 | 日期時間 | 事件 | 模型 | 摘要 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-25 17:47 | PASS aw.sub-plan@docs_promotion_and_meta_retirement#02 | Gemini Neon (High) | 子計畫 sub_02_docs_promotion_and_meta_retirement 已結案 |
 | 2026-12-25 17:17 | PASS aw.sub-plan@root_cutover#01 | Unknown | 子計畫 sub_01_root_cutover 已結案 |
 | 2026-12-25 16:19 | PLAN_NEW | Gemini Neon (High) | 於 1.x 開立分類型遷移傘計畫 core_v2_grand_migration (umbrella_overview.md) |
 | 2026-12-25 16:38 | DECISION | Unknown | 定案四大遷移細則、legacy/1.x 封檔分支策略與三子計畫純遷移範疇 |

@@ -900,7 +900,7 @@ def _ctb_merge_node(
     return _ctb_replace_subtree(incoming, ptr, schema, defs, donor, prov, ctx)
 
 
-# Why: 嚴禁非 core 組態覆寫內建 15 大標準掛載與控制面保留 URI Scheme，亦禁止經由 spaces 或 readonly compose 越權掛載受保護子樹。
+# Why: 嚴禁非 core 組態覆寫內建 14 組標準掛載與控制面保留 URI Scheme，亦禁止經由 spaces 或 readonly compose 越權掛載受保護子樹。
 CTB_RESERVED_BUILTIN_URI_SCHEMES: Final[frozenset[str]] = frozenset(
     {
         "yscb",

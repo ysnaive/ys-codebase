@@ -1,4 +1,4 @@
-"""職責：metadata.config 門面，1:1 匯出 config.md 19 項符號，隱藏 cfg_*。
+"""職責：metadata.config 門面，匯出 docs/core/metadata.md 所載之 18 項公開符號，隱藏 cfg_*。
 信任：純重匯出層，驗證由各子模組入口把關。
 並發與 I/O：受控 PEP 562 按需匯入，無鎖、零 I/O。
 """

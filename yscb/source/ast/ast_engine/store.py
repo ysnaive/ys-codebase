@@ -1,4 +1,4 @@
-"""SQLite WAL 5-table persistence layer for `storage.local://ast/index.db`."""
+"""SQLite WAL 7-table persistence layer (v1-v4 migrations) for `storage.local://ast/index.db`."""
 
 from __future__ import annotations
 
@@ -506,7 +506,7 @@ _TYPE_KINDS_STORE: Final[frozenset[str]] = frozenset({"class", "struct", "interf
 
 
 class AstStore:
-    """Lifecycle and SQLite WAL 5-table persistence wrapper around ModuleDatabase."""
+    """Lifecycle and SQLite WAL persistence wrapper around ModuleDatabase (v1-v4 schema)."""
 
     def __init__(self, opener: Callable[[], ModuleDatabase]) -> None:
         self._opener = opener
@@ -517,7 +517,7 @@ class AstStore:
         return vfs.exists(DB_URI)
 
     def get_or_open(self) -> ModuleDatabase:
-        """Lazily open and cache ModuleDatabase with v1 5-table SchemaMigration."""
+        """Lazily open and cache ModuleDatabase with AST_SCHEMA_MIGRATIONS (v1-v4)."""
         if self._db is None or self._db.is_closed:
             self._db = self._opener()
         return self._db
