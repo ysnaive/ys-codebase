@@ -7,11 +7,12 @@ task_checkbox, and headings) without registering a duplicate dialect.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
+import json
 from typing import Final, Optional
 
 from core.surface.sdk import ErrorCode, TaskContext, YscbError
@@ -23,11 +24,14 @@ from yscb.ast.sdk import (
     FileSymbolGraph,
     ParseFilesInput,
     QueryRegionsInput,
+    Span,
     SyntaxRegion,
 )
 
 MAX_AST_REGION_BATCH: Final[int] = 128
 _REGION_CACHE_MAX_ENTRIES: Final[int] = 512
+_MD_REGION_DISK_CACHE_URI: Final[str] = "cache://agents-workflow/md_region_cache.json"
+_MD_REGION_DISK_CACHE_VERSION: Final[int] = 1
 
 _RegionCacheEntry = tuple[str, tuple[SyntaxRegion, ...]]
 _RegionCacheMap = dict[tuple[str, tuple[str, ...]], _RegionCacheEntry]
@@ -35,6 +39,117 @@ _REGION_CACHE_VAR: Final[ContextVar[Optional[_RegionCacheMap]]] = ContextVar(
     "aw_markdown_region_cache",
     default=None,
 )
+_DISK_HYDRATED_IDS_VAR: Final[ContextVar[Optional[set[int]]]] = ContextVar(
+    "aw_markdown_region_disk_hydrated",
+    default=None,
+)
+
+
+def _encode_region_disk_key(digest: str, kinds_key: tuple[str, ...]) -> str:
+    return f"{digest}|{','.join(kinds_key)}"
+
+
+def _decode_region_disk_key(raw_key: str) -> Optional[tuple[str, tuple[str, ...]]]:
+    digest, sep, kinds_s = raw_key.partition("|")
+    if not sep or not digest:
+        return None
+    kinds_key = tuple(k for k in kinds_s.split(",") if k) if kinds_s else ()
+    return (digest, kinds_key)
+
+
+def _load_disk_region_cache(ctx: TaskContext, target: _RegionCacheMap) -> None:
+    try:
+        vfs = ctx.vfs
+    except AttributeError:
+        return
+    try:
+        raw_txt = vfs.read_text(_MD_REGION_DISK_CACHE_URI)
+    except (AttributeError, OSError, YscbError):
+        return
+    try:
+        doc = json.loads(raw_txt)
+    except ValueError:
+        return
+    if not isinstance(doc, Mapping) or doc.get("schema_version") != _MD_REGION_DISK_CACHE_VERSION:
+        return
+    raw_entries = doc.get("entries")
+    if not isinstance(raw_entries, Mapping):
+        return
+    for raw_k, raw_v in raw_entries.items():
+        if not isinstance(raw_k, str) or not isinstance(raw_v, list) or len(raw_v) != 2:
+            continue
+        ckey = _decode_region_disk_key(raw_k)
+        c_hash, raw_regs = raw_v[0], raw_v[1]
+        if ckey is None or not isinstance(c_hash, str) or not isinstance(raw_regs, list):
+            continue
+        if ckey in target:
+            continue
+        regs: list[SyntaxRegion] = []
+        ok = True
+        for item in raw_regs:
+            if not isinstance(item, list) or len(item) != 4:
+                ok = False
+                break
+            kind, sp_raw, attrs, pidx = item
+            if (
+                not isinstance(kind, str)
+                or not isinstance(sp_raw, list)
+                or len(sp_raw) != 6
+                or not all(isinstance(n, int) and not isinstance(n, bool) for n in sp_raw)
+                or not isinstance(attrs, dict)
+                or (pidx is not None and (not isinstance(pidx, int) or isinstance(pidx, bool)))
+            ):
+                ok = False
+                break
+            regs.append(
+                SyntaxRegion(
+                    kind=kind,
+                    span=Span(sp_raw[0], sp_raw[1], sp_raw[2], sp_raw[3], sp_raw[4], sp_raw[5]),
+                    attributes=attrs,
+                    parent_index=pidx,
+                )
+            )
+        if ok:
+            if len(target) >= _REGION_CACHE_MAX_ENTRIES:
+                target.pop(next(iter(target)))
+            target[ckey] = (c_hash, tuple(regs))
+
+
+def _save_disk_region_cache(ctx: TaskContext, source: _RegionCacheMap) -> None:
+    keys = list(source.keys())[-_REGION_CACHE_MAX_ENTRIES:]
+    entries: dict[str, object] = {}
+    for ckey in keys:
+        c_hash, regs = source[ckey]
+        entries[_encode_region_disk_key(ckey[0], ckey[1])] = [
+            c_hash,
+            [
+                [
+                    r.kind,
+                    [
+                        r.span.start_byte,
+                        r.span.end_byte,
+                        r.span.start_line,
+                        r.span.start_col,
+                        r.span.end_line,
+                        r.span.end_col,
+                    ],
+                    dict(r.attributes),
+                    r.parent_index,
+                ]
+                for r in regs
+            ],
+        ]
+    try:
+        ctx.vfs.write_text(
+            _MD_REGION_DISK_CACHE_URI,
+            json.dumps(
+                {"schema_version": _MD_REGION_DISK_CACHE_VERSION, "entries": entries},
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ),
+        )
+    except (AttributeError, OSError, YscbError):
+        pass
 
 
 @contextmanager
@@ -53,9 +168,11 @@ def begin_region_cache_scope(
         return
     cache: _RegionCacheMap = backing if backing is not None else {}
     token = _REGION_CACHE_VAR.set(cache)
+    htoken = _DISK_HYDRATED_IDS_VAR.set(set())
     try:
         yield cache
     finally:
+        _DISK_HYDRATED_IDS_VAR.reset(htoken)
         _REGION_CACHE_VAR.reset(token)
 
 
@@ -76,29 +193,17 @@ def query_markdown_regions_chunked(
     """Batch-query AST built-in Markdown regions while honoring AstConfig.max_batch_size."""
     if not items:
         return {}
-    cache = _REGION_CACHE_VAR.get()
+    scoped_cache = _REGION_CACHE_VAR.get()
     out: dict[str, FileRegionsResult] = {}
-    if cache is None:
-        for start in range(0, len(items), MAX_AST_REGION_BATCH):
-            chunk = items[start : start + MAX_AST_REGION_BATCH]
-            req = QueryRegionsInput(
-                items=tuple(
-                    FileParseItem(
-                        target=it.path,
-                        language="markdown",
-                        inline_content=it.content,
-                    )
-                    for it in chunk
-                ),
-                kinds=kinds,
-            )
-            outcome = ctx.call(AST_QUERY_REGIONS_REF, req)
-            if not outcome.ok or outcome.value is None:
-                msg = outcome.error.message if outcome.error is not None else "ast.query_regions failed"
-                raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Markdown region extraction failed: {msg}")
-            for res in outcome.value.results:
-                out[res.target] = res
-        return out
+    if scoped_cache is None:
+        cache: _RegionCacheMap = {}
+        _load_disk_region_cache(ctx, cache)
+    else:
+        cache = scoped_cache
+        hydrated_ids = _DISK_HYDRATED_IDS_VAR.get()
+        if hydrated_ids is not None and id(cache) not in hydrated_ids:
+            hydrated_ids.add(id(cache))
+            _load_disk_region_cache(ctx, cache)
 
     kinds_key = tuple(kinds)
     pending_by_key: dict[tuple[str, tuple[str, ...]], list[MarkdownRegionItem]] = {}
@@ -154,6 +259,7 @@ def query_markdown_regions_chunked(
                         content_hash=res.content_hash,
                         regions=res.regions,
                     )
+        _save_disk_region_cache(ctx, cache)
     return out
 
 
