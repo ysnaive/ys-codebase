@@ -316,7 +316,11 @@ def resolve_task_presentation_impl(
     return (None, None)
 
 
-def persist_core_disk_index_if_present(yscb_root: HostPath) -> None:
+def persist_core_disk_index_if_present(
+    yscb_root: HostPath,
+    *,
+    expected_task_ids: Optional[frozenset[str]] = None,
+) -> None:
     """入root->寫core索引->回None"""
     core_dir = try_resolve_contained_subpath(yscb_root, MODULES_DIRNAME, CORE_MODULE_ID.value)
     if core_dir is None or not os.path.isdir(str(core_dir)) or is_symlink_or_reparse(str(core_dir)):
@@ -325,8 +329,11 @@ def persist_core_disk_index_if_present(yscb_root: HostPath) -> None:
     running_disk_core = core_dir.path in Path(__file__).resolve().parents
     existing_doc: Optional[JsonObject] = None
     existing_valid = False
+    existing_task_ids: Optional[frozenset[str]] = None
+    idx_mtime_ns: int = -1
     if idx_hp is not None and os.path.isfile(str(idx_hp)) and not is_symlink_or_reparse(str(idx_hp)):
         try:
+            idx_mtime_ns = os.lstat(str(idx_hp)).st_mtime_ns
             raw_existing = read_nofollow_regular_bytes(str(idx_hp), max_bytes=MAX_JSON_FILE_BYTES)
             if raw_existing is not None:
                 parsed_doc = strict_parse_json_object(raw_existing.decode("utf-8"))
@@ -334,10 +341,38 @@ def persist_core_disk_index_if_present(yscb_root: HostPath) -> None:
                 if parsed_idx.module_id == CORE_MODULE_ID:
                     existing_doc = parsed_doc
                     existing_valid = True
+                    existing_task_ids = frozenset(t.task_id.value for t in parsed_idx.tasks)
         except (OSError, UnicodeDecodeError, ValueError, YscbError):
             pass
     if existing_valid and not running_disk_core:
         return
+    if (
+        existing_valid
+        and running_disk_core
+        and expected_task_ids is not None
+        and existing_task_ids == expected_task_ids
+        and idx_mtime_ns >= 0
+    ):
+        boot_dir = Path(__file__).resolve().parent
+        src_paths = [
+            core_dir.path / "manifest.json",
+            boot_dir / "system_module.py",
+            boot_dir / "system_groups.py",
+            boot_dir / "system_models.py",
+            boot_dir / "system_contracts.py",
+        ]
+        max_src_ns = 0
+        src_ok = True
+        for sp in src_paths:
+            try:
+                st_ns = os.lstat(str(sp)).st_mtime_ns
+                if st_ns > max_src_ns:
+                    max_src_ns = st_ns
+            except OSError:
+                src_ok = False
+                break
+        if src_ok and idx_mtime_ns >= max_src_ns:
+            return
     expected_doc = compile_tasks_index(CoreSystemModule).to_json_dict()
     if existing_valid and existing_doc == expected_doc:
         return
@@ -827,6 +862,7 @@ def ensure_installed_tasks_indices_impl(
     is_closed_fn: Callable[[], bool],
     module_ids: Optional[Iterable[ModuleId]] = None,
     parsed_indices_out: Optional[dict[ModuleId, ModuleTasksIndex]] = None,
+    initial_manifests: Optional[Mapping[ModuleId, ModuleManifest]] = None,
 ) -> bool:
     """入參數->補齊已安裝模組索引與Schema並回傳是否合成新Schema->回bool"""
     with reload_lock:
@@ -834,7 +870,7 @@ def ensure_installed_tasks_indices_impl(
             return False
         if module_ids is not None:
             config_store.reload()
-    manifests = discover_manifests_fn()
+    manifests = dict(initial_manifests) if (initial_manifests is not None and module_ids is None) else discover_manifests_fn()
     group_specs = ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
     sdk_catalog = build_manifest_sdk_catalog(yscb_root, manifests)
     ProtectedModuleLoader.register_sdk_catalog(yscb_root.comparison_key, sdk_catalog)

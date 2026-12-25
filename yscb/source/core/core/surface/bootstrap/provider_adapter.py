@@ -417,6 +417,7 @@ class ModuleProviderAdapter(ModuleProviderPort):
         self._cached: Optional[tuple[ModuleDescriptor, ...]] = None
         self._pending_evicted: frozenset[ModuleId] = frozenset()
         self._initial_tasks_indices: Optional[dict[ModuleId, ModuleTasksIndex]] = None
+        self._initial_manifests: Optional[dict[ModuleId, ModuleManifest]] = None
 
     @property
     def pending_evicted(self) -> frozenset[ModuleId]:
@@ -474,13 +475,18 @@ class ModuleProviderAdapter(ModuleProviderPort):
                 declared_tasks=self._core_routes,
             )
         ]
-        raw_manifests = discover_installed_manifests_map(self._yscb_root)
-        allowed_mids = self._resolve_registered_module_ids()
-        manifests = (
-            {mid: mf for mid, mf in raw_manifests.items() if mid in allowed_mids}
-            if allowed_mids is not None
-            else raw_manifests
-        )
+        init_mfs = self._initial_manifests
+        self._initial_manifests = None
+        if init_mfs is not None:
+            manifests = init_mfs
+        else:
+            raw_manifests = discover_installed_manifests_map(self._yscb_root)
+            allowed_mids = self._resolve_registered_module_ids()
+            manifests = (
+                {mid: mf for mid, mf in raw_manifests.items() if mid in allowed_mids}
+                if allowed_mids is not None
+                else raw_manifests
+            )
         active_manifests = {mid: mf for mid, mf in manifests.items() if mid not in self._pending_evicted}
         active_mfs = tuple(active_manifests.values())
         group_specs = ImmutableVenvPool.resolve_group_specs(active_mfs)
@@ -559,12 +565,14 @@ class ModuleProviderAdapter(ModuleProviderPort):
         with self._lock:
             self._cached = None
             self._initial_tasks_indices = None
+            self._initial_manifests = None
 
     def reload(self) -> None:
         """入->清快取呼回呼->回None"""
         with self._lock:
             self._cached = None
             self._initial_tasks_indices = None
+            self._initial_manifests = None
         if self._on_reload is not None:
             self._on_reload()
 
@@ -581,6 +589,7 @@ class _BootModuleProviderAdapter(ModuleProviderAdapter):
         on_reload: Optional[Callable[[], None]] = None,
         host_dir: Optional[HostPath] = None,
         initial_tasks_indices: Optional[Mapping[ModuleId, ModuleTasksIndex]] = None,
+        initial_manifests: Optional[Mapping[ModuleId, ModuleManifest]] = None,
     ) -> None:
         super().__init__(
             yscb_root=yscb_root,
@@ -591,6 +600,8 @@ class _BootModuleProviderAdapter(ModuleProviderAdapter):
         )
         if initial_tasks_indices:
             self._initial_tasks_indices = dict(initial_tasks_indices)
+        if initial_manifests is not None:
+            self._initial_manifests = dict(initial_manifests)
 
 
 def create_boot_module_provider(
@@ -601,6 +612,7 @@ def create_boot_module_provider(
     on_reload: Optional[Callable[[], None]] = None,
     host_dir: Optional[HostPath] = None,
     initial_tasks_indices: Optional[Mapping[ModuleId, ModuleTasksIndex]] = None,
+    initial_manifests: Optional[Mapping[ModuleId, ModuleManifest]] = None,
 ) -> ModuleProviderAdapter:
     """建立啟動期可單次複用已驗 tasks.index.json 之 ModuleProviderAdapter。"""
     return _BootModuleProviderAdapter(
@@ -610,6 +622,7 @@ def create_boot_module_provider(
         on_reload=on_reload,
         host_dir=host_dir,
         initial_tasks_indices=initial_tasks_indices,
+        initial_manifests=initial_manifests,
     )
 
 

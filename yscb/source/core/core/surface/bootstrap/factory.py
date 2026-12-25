@@ -434,10 +434,14 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 self._rebuild_space_and_services_locked(core_agg)
             initial_idx_map: dict[ModuleId, ModuleTasksIndex] = {}
             with self._kernel_profiler.scope_relative("Kernel/TasksIndex"):
-                self._ensure_installed_tasks_indices_with_cache(parsed_indices_out=initial_idx_map)
+                self._ensure_installed_tasks_indices_with_cache(
+                    parsed_indices_out=initial_idx_map,
+                    initial_manifests=manifests_map,
+                )
 
             with self._kernel_profiler.scope_relative("Kernel/Dispatcher"):
                 core_mod = CoreSystemModule(self).to_yscb_module()
+                core_task_ids = frozenset(bt.task_id.value for bt in core_mod.tasks())
                 all_in_mem = (core_mod, *extra_modules)
                 self._output_types: dict[TaskId, object] = {
                     bt.task_id: bt.metadata.output_type
@@ -451,11 +455,13 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                     on_reload=self._on_provider_reloaded,
                     host_dir=host_dir,
                     initial_tasks_indices=initial_idx_map,
+                    initial_manifests=manifests_map,
                 )
                 self._module_provider_opt = self._module_provider
                 self._applied_metadata_fp = self._compute_metadata_state_fingerprint_locked()
-                self._applied_tier0_code_fp = self._compute_tier0_code_fingerprint()
-                self._last_notified_cfg_fp = self.config_and_contributes_fingerprint()
+                if not (force_cold and not is_daemon_host):
+                    self._applied_tier0_code_fp = compute_tier0_code_fingerprint(self._yscb_root, manifests_map)
+                    self._last_notified_cfg_fp = self.config_and_contributes_fingerprint()
                 spawner = self._build_daemon_spawner()
                 daemon_cfg = load_daemon_connection_config(self._config_store)
                 conn_cfg = DaemonConnectionConfig(
@@ -500,7 +506,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                     ),
                 )
                 bind_locale_getter_owner(self._dispatcher, self._locale_getter_fn)
-                self._persist_core_disk_index_if_present()
+                self._persist_core_disk_index_if_present(expected_task_ids=core_task_ids)
                 if not self._is_managed_child:
                     bind_system_kernel(yscb_root, self)
         except BaseException:
@@ -879,9 +885,9 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         """入->列路由->回Sequence"""
         return self._dispatcher.list_route_specs()
 
-    def _persist_core_disk_index_if_present(self) -> None:
+    def _persist_core_disk_index_if_present(self, *, expected_task_ids: Optional[frozenset[str]] = None) -> None:
         """入->寫core索引->回None"""
-        persist_core_disk_index_if_present(self._yscb_root)
+        persist_core_disk_index_if_present(self._yscb_root, expected_task_ids=expected_task_ids)
 
     def compile_module_source_contracts(
         self,
@@ -904,6 +910,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         module_ids: Optional[Iterable[ModuleId]] = None,
         *,
         parsed_indices_out: Optional[dict[ModuleId, ModuleTasksIndex]] = None,
+        initial_manifests: Optional[Mapping[ModuleId, ModuleManifest]] = None,
     ) -> None:
         """入m->補索引Schema並選填回寫已解析索引->回None"""
         synthesized_any_schema = ensure_installed_tasks_indices_impl(
@@ -915,6 +922,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             is_closed_fn=self._is_closed_or_closing,
             module_ids=module_ids,
             parsed_indices_out=parsed_indices_out,
+            initial_manifests=initial_manifests,
         )
         if synthesized_any_schema:
             with self._reload_lock:
@@ -1022,9 +1030,9 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 if self._closed or self._closing:
                     return
                 cur_t0_fp = self._compute_tier0_code_fingerprint()
-                if cur_t0_fp != self._applied_tier0_code_fp:
+                if self._applied_tier0_code_fp and cur_t0_fp != self._applied_tier0_code_fp:
                     self._evict_cached_tier0_output_pkgs_locked()
-                    self._applied_tier0_code_fp = cur_t0_fp
+                self._applied_tier0_code_fp = cur_t0_fp
                 if self._compute_metadata_state_fingerprint_locked() != self._applied_metadata_fp:
                     self._refresh_kernel_components_locked(clear_tier0_output_cache=False)
 
