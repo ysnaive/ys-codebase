@@ -71,6 +71,8 @@
 | W4-04 | 22:34 | PERF | `ast` `ast_engine/{link_types,store,linker,grep_service,sync_engine}.py` | 零拷貝 `outgoing_edges` + `enc_type` `call_cache` (`W4-P3`)、父目錄 `resolve_uri` 快取 (`W4-P4`)、安全 `ack_cursor`/延遲 `file_spaces` (`W4-P5` 安全子集) | `04_ast_cold_index`: `6474 -> 6090.95ms (-5.9%)`；`06_grep`: `631 -> 575.69ms (-8.8%)`；`09_kdb`: `737.66ms` | PASS | KEEP | `eb54d921` |
 | W4-05 | 22:35 | BUG | `dev` `dev/discovery.py`, `tests/test_testing_kit.py` | 修正尾斜線 `dir/` 剪枝失效與多段 `dir_only` glob（不誤殺同名一般檔，`W4-BUG-03`） | `dev` 74/74 PASS（含 `dir_only` 不誤殺單測） | PASS | KEEP | `1bff114f` |
 | W4-06 | 22:40 | HYG | `core`, `ast`, `yscb.py` (12 files) | 抽取共用 `_ast_audit_helpers.py`/`_ast_space_helper.py`、去重 VFS/mount/installer/launcher 前導與移除薄轉發 (`W4-H-01/02/04..08`) | `-255` 淨行數，`core` 51/51 架構／啟動器／VFS 測試 PASS | PASS | KEEP | `e2b98096` |
+| W5-01 | 23:08 | BUG+HYG | `ast` `ast_engine/{store,slicer}.py`, `tests/` | 修復 Wave 4 `W4-P3` 回歸：`load_body_only_context` 改讀 `outgoing_edges or raw_edges` (`W5-BUG-01` P1)；去重 `slicer.py` 參數切分保留空白折疊 (`W5-H-01`) | 新增增量外連與 Tier-4 單測；`ast` 45/45 PASS | PASS | KEEP | `e4b1fdbb` |
+| W5-02 | 23:09 | BUG | `agents-workflow` `plan_engine.py`, `builtins_macros.py`, `tests/` | 修正 `_resolve_model_label` 改讀正規 `YSCB_AGENT_MODEL` (`W5-BUG-02`)、`eval_macro_path` 補齊 `donor_uri_remap` 與 `@/` 來源歸屬守衛 (`W5-BUG-03`)；登錄 `DA-10` | 新增 2 項單元回歸測試；`aw` 30/30 PASS | PASS | KEEP | `151ce8c7` |
 
 ---
 
@@ -130,6 +132,11 @@
   - `09_kdb_docs_check_warm`: `811.92 -> 737.66ms` (**-9.1%**，`IQR 20.58`，累計 **-42.0%** 且涵蓋 2× 託管文檔)
   - `10_aw_compile_warm`: `487.21 -> 451.82ms` (**-7.3%**，`IQR 10.17`，累計 **-32.9%**)
 - **Wave 4 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**261/261 PASS**（`core` 97/97、`dev` 74/74、`ast` 44/44、`knowledge-db` 12/12、`agents-workflow` 29/29、`agents-workflow-coding` 5/5；新增 3 項 Wave 4 單元回歸測試），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
+
+### Wave 5 總結（`7e086cc4` -> `151ce8c7`，2 KEEP / 0 REVERT）
+- **三路盲眼審計 + 盲眼假陽性審批**：效能盲審經無 profiler A/B 實證宣告 **`AUDIT_CONVERGED: 0 FINDINGS`**；BUG 盲審揪出 1 項 Wave 4 回歸（`W5-BUG-01` P1：`store.py:1277` 漏掃 `outgoing_edges`）與 2 項既有 P2 缺陷（`W5-BUG-02` `YSCB_AGENT_MODEL`、`W5-BUG-03` `eval_macro_path` donor 重映射）；潔淨度盲審收斂至僅 1 項 Exit A（`W5-H-01` `slicer.py` 去重）與 1 項 Exit B（`W5-H-02` `_byte_patch.py` 登錄為 `DA-10`）。
+- **Wave 5 效能驗證**（[poc/wave5_after.json](./poc/wave5_after.json)，`sha=151ce8c7`）：暖路徑全數維持 Wave 4 紀錄水準（`05` `448.05ms`、`06` `596.36ms`、`07` `480.63ms`、`08` `466.90ms`、`09` `764.80ms`、`10` `456.22ms`），零效能回歸。
+- **Wave 5 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**263/263 PASS**（`core` 97/97、`dev` 74/74、`ast` 45/45、`knowledge-db` 12/12、`agents-workflow` 30/30、`agents-workflow-coding` 5/5；新增 2 項 Wave 5 單元回歸測試），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
 
 ---
 
