@@ -56,6 +56,15 @@ _FILENAME_EXTS: Final[frozenset[str]] = frozenset(
         "asmdef", "meta", "asset", "prefab", "unity", "mat",
     }
 )
+_NON_CODE_ASSET_EXTS: Final[frozenset[str]] = frozenset(
+    {
+        ".md", ".markdown", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".tmpl",
+        ".txt", ".rst", ".html", ".htm", ".css", ".scss", ".less", ".scm", ".lock",
+        ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".bmp", ".webp", ".pdf",
+        ".zip", ".tar", ".gz", ".whl", ".pyc", ".pyo", ".db", ".sqlite", ".sqlite3",
+        ".wal", ".shm", ".csv", ".tsv", ".log",
+    }
+)
 _AST_FILE_BATCH_SIZE: Final[int] = 256
 _AST_TRAVERSE_BATCH_SIZE: Final[int] = 64
 _AST_TRAVERSE_LIMIT: Final[int] = 1000
@@ -1313,23 +1322,18 @@ def _prewarm_docs_ast_caches(
                 continue
             if not doc_backtick_refs.get(doc.file_path):
                 continue
-            for raw_sp in _parse_json_str_list(doc.source_paths_json):
-                path_part, _, _ = raw_sp.partition("#")
-                norm_sp = path_part.strip().replace("\\", "/")
-                if not norm_sp or _is_host_absolute(norm_sp, ""):
-                    continue
-                uri, rel_path, _anchor = _normalize_source_path_entry(raw_sp)
-                if not uri or not rel_path or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
+            for _raw_sp, uri, rel_path, _anchor, is_abs in parsed_meta_by_doc[doc.file_path].norm_source_paths:
+                if is_abs or not uri or not rel_path or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
                     continue
                 is_dir = _vfs_is_dir_safe(ctx.vfs, uri, vfs_is_dir_cache)
                 if is_dir is False:
-                    if rel_path not in seen_cands:
+                    if rel_path not in seen_cands and _posix_ext_lower(rel_path) not in _NON_CODE_ASSET_EXTS:
                         seen_cands.add(rel_path)
                         candidate_files.append(rel_path)
                 elif is_dir is True:
                     prefix = rel_path.rstrip("/")
                     for child_rel in _list_dir_files_cached(ctx.vfs, uri, prefix, dir_files_cache):
-                        if child_rel not in seen_cands:
+                        if child_rel not in seen_cands and _posix_ext_lower(child_rel) not in _NON_CODE_ASSET_EXTS:
                             seen_cands.add(child_rel)
                             candidate_files.append(child_rel)
         if len(candidate_files) > 16:
@@ -1355,13 +1359,8 @@ def _prewarm_docs_ast_caches(
         ref_names = {p for p, _ in doc_backtick_refs.get(doc.file_path, ())}
         if not ref_names:
             continue
-        for raw_sp in _parse_json_str_list(doc.source_paths_json):
-            path_part, _, _ = raw_sp.partition("#")
-            norm_sp = path_part.strip().replace("\\", "/")
-            if not norm_sp or _is_host_absolute(norm_sp, ""):
-                continue
-            uri, rel_path, _anchor = _normalize_source_path_entry(raw_sp)
-            if not uri or not rel_path or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
+        for _raw_sp, uri, rel_path, _anchor, is_abs in parsed_meta_by_doc[doc.file_path].norm_source_paths:
+            if is_abs or not uri or not rel_path or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
                 continue
             is_dir = _vfs_is_dir_safe(ctx.vfs, uri, vfs_is_dir_cache)
             if is_dir is None:
@@ -1390,14 +1389,13 @@ def _prewarm_docs_ast_caches(
     for doc in managed_rows:
         if doc.status in ("deprecated", "archived"):
             continue
-        source_paths = _parse_json_str_list(doc.source_paths_json)
+        pmeta = parsed_meta_by_doc[doc.file_path]
         ref_names = {p for p, _ in doc_backtick_refs.get(doc.file_path, ())}
         if use_type_filter:
             own_types: dict[str, SymbolNode] = {}
             dir_counts: dict[str, list[SymbolNode]] = {}
-            for raw_sp in source_paths:
-                uri, rel_path, _anchor = _normalize_source_path_entry(raw_sp)
-                if not uri or not rel_path or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
+            for _raw_sp, uri, rel_path, _anchor, is_abs in pmeta.norm_source_paths:
+                if is_abs or not uri or not rel_path or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
                     continue
                 is_dir = _vfs_is_dir_safe(ctx.vfs, uri, vfs_is_dir_cache)
                 if is_dir is False:
@@ -1418,8 +1416,8 @@ def _prewarm_docs_ast_caches(
                     own_types[tname] = matches[0]
         else:
             own_types = (
-                _collect_scoped_own_types(ctx, source_paths, file_sym_cache, vfs_exists_cache, dir_files_cache)
-                if source_paths
+                _collect_scoped_own_types(ctx, pmeta.source_paths, file_sym_cache, vfs_exists_cache, dir_files_cache)
+                if pmeta.source_paths
                 else {}
             )
         doc_own_types[doc.file_path] = own_types

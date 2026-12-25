@@ -289,9 +289,14 @@ class KdbRepository:
 
     def stamp_docs_check_gen(self, ast_gen: int, *, spaces_sig: str = "") -> None:
         """Persist or reset last_docs_check_gen and non-plans space signature watermarks."""
+        target_gen = str(max(0, int(ast_gen)))
+        target_sig = spaces_sig if ast_gen > 0 else ""
+        cur = self.read_watermarks()
+        if cur.get(WM_LAST_DOCS_CHECK_GEN) == target_gen and cur.get(WM_LAST_DOCS_CHECK_SIG) == target_sig:
+            return
         with self._db.write_transaction() as tx:
-            tx.set_watermark(WM_LAST_DOCS_CHECK_GEN, str(max(0, int(ast_gen))))
-            tx.set_watermark(WM_LAST_DOCS_CHECK_SIG, spaces_sig if ast_gen > 0 else "")
+            tx.set_watermark(WM_LAST_DOCS_CHECK_GEN, target_gen)
+            tx.set_watermark(WM_LAST_DOCS_CHECK_SIG, target_sig)
 
     def clean_space(self, space_id: str, space_wm_key: str) -> int:
         """Unlink a single space from file_spaces, prune unreferenced doc rows, and reset check watermarks."""
