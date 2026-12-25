@@ -123,8 +123,9 @@ class CompiledExcludePatterns:
 
     def matches(self, rel_posix: str) -> bool:
         """檢查相對 POSIX 路徑是否命中已編譯之任一排除樣式。"""
+        is_dir_path = rel_posix.endswith("/")
         for clean, prefix in self.dir_prefixes:
-            if rel_posix == clean or rel_posix.startswith(prefix):
+            if rel_posix.startswith(prefix) or (is_dir_path and rel_posix == clean):
                 return True
         if self.path_globs:
             for p_glob in self.path_globs:
@@ -146,11 +147,12 @@ class CompiledExcludePatterns:
                 for g in seg_any_globs:
                     if fnmatch.fnmatch(seg, g):
                         return True
-        if len(parts) > 1 and (self.exact_dir or self.suffix_dir or self.seg_dir_globs):
+        dir_segs = parts if is_dir_path else parts[:-1]
+        if dir_segs and (self.exact_dir or self.suffix_dir or self.seg_dir_globs):
             exact_dir = self.exact_dir
             suffix_dir = self.suffix_dir
             seg_dir_globs = self.seg_dir_globs
-            for seg in parts[:-1]:
+            for seg in dir_segs:
                 cmp_seg = seg.lower() if _IS_WIN else seg
                 if cmp_seg in exact_dir:
                     return True
@@ -180,7 +182,10 @@ def compile_exclude_patterns(patterns: Sequence[str]) -> CompiledExcludePatterns
             continue
         if "/" in clean:
             if dir_only:
-                dir_prefixes.append((clean, f"{clean}/"))
+                if _has_glob_meta(clean):
+                    path_globs.append(f"{clean}/*")
+                else:
+                    dir_prefixes.append((clean, f"{clean}/"))
             else:
                 path_globs.append(clean)
             continue

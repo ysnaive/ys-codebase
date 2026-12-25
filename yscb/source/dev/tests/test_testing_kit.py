@@ -491,3 +491,27 @@ class TestFilterExpr(LogicalTestFixture):
             with self.subTest(expr=bad):
                 with self.assertRaises(ValueError):
                     compile_filter_expr(bad)
+
+    def test_compiled_exclude_patterns_dir_only_and_multi_segment_glob(self) -> None:
+        """Verify W4-BUG-03: trailing-slash dir pruning and multi-segment dir_only globs without killing files."""
+        from dev.discovery import compile_exclude_patterns
+
+        compiled = compile_exclude_patterns(("tests/", "foo/bar/", "foo/*/baz/", "*.egg-info/"))
+        # Single-segment dir_only rules match trailing-slash dir paths and descendants, never plain files
+        self.assertTrue(compiled.matches("tests/"))
+        self.assertTrue(compiled.matches("pkg/tests/"))
+        self.assertTrue(compiled.matches("tests/test_a.py"))
+        self.assertFalse(compiled.matches("tests"))
+        self.assertTrue(compiled.matches("pkg.egg-info/"))
+        self.assertTrue(compiled.matches("pkg.egg-info/PKG-INFO"))
+        self.assertFalse(compiled.matches("pkg.egg-info"))
+
+        # Multi-segment literal dir_only rules match dir and children, never a file of the same name
+        self.assertTrue(compiled.matches("foo/bar/"))
+        self.assertTrue(compiled.matches("foo/bar/x.py"))
+        self.assertFalse(compiled.matches("foo/bar"))
+
+        # Multi-segment glob dir_only rules match dir and children, never a file of the same name
+        self.assertTrue(compiled.matches("foo/x/baz/"))
+        self.assertTrue(compiled.matches("foo/x/baz/y.py"))
+        self.assertFalse(compiled.matches("foo/x/baz"))
