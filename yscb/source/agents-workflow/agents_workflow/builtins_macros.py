@@ -93,23 +93,28 @@ def _is_module_installed(mctx: BuiltinMacroContext, mod_id: str) -> bool:
     return exists
 
 
+def inspect_module_config_live(
+    ctx: TaskContext, mod_id: str
+) -> tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]:
+    """Fetch live (effective_config, schema) for a module via core.config.inspect."""
+    outcome = ctx.call(_CORE_CONFIG_INSPECT_REF, _CoreConfigInspectReq(module=mod_id))
+    if not outcome.ok or outcome.value is None:
+        return ({}, None)
+    data = outcome.value.data
+    raw_eff = data.get("effective")
+    raw_sc = data.get("schema")
+    eff_map: Mapping[str, JsonValue] = raw_eff if isinstance(raw_eff, Mapping) else {}
+    sc_map: Optional[Mapping[str, JsonValue]] = raw_sc if isinstance(raw_sc, Mapping) else None
+    return (eff_map, sc_map)
+
+
 def _inspect_module_config(
     mctx: BuiltinMacroContext, mod_id: str
 ) -> tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]:
     cached = mctx.config_cache.get(mod_id)
     if cached is not None:
         return cached
-    outcome = mctx.ctx.call(_CORE_CONFIG_INSPECT_REF, _CoreConfigInspectReq(module=mod_id))
-    if not outcome.ok or outcome.value is None:
-        res: tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]] = ({}, None)
-        mctx.config_cache[mod_id] = res
-        return res
-    data = outcome.value.data
-    raw_eff = data.get("effective")
-    raw_sc = data.get("schema")
-    eff_map: Mapping[str, JsonValue] = raw_eff if isinstance(raw_eff, Mapping) else {}
-    sc_map: Optional[Mapping[str, JsonValue]] = raw_sc if isinstance(raw_sc, Mapping) else None
-    res = (eff_map, sc_map)
+    res = inspect_module_config_live(mctx.ctx, mod_id)
     mctx.config_cache[mod_id] = res
     return res
 

@@ -22,14 +22,21 @@ _AUTO_CARRIER_RE: Final[re.Pattern[str]] = re.compile(r"^P(\d{2})-(\d{2})_auto\.
 _TEST_CASE_ID_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:FT|ET|RT)-\d{2,}\b")
 _UNESCAPED_PIPE_RE: Final[re.Pattern[str]] = re.compile(r"(?<!\\)\|")
 _TABLE_SEP_CELL_RE: Final[re.Pattern[str]] = re.compile(r"^:?-{2,}:?$")
-_SEC2_BAD_STATUS_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:pending|failed|fail|error)\b", re.IGNORECASE)
+_SEC2_BAD_STATUS_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:pending|failed|fail|error)(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+_PERF_STATUS_COL_HEADER_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:執行狀態|狀態|結果|status|result|verdict)",
+    re.IGNORECASE,
+)
+_FENCE_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\n]*)$")
 _SEC2_PASS_STATUS_RE: Final[re.Pattern[str]] = re.compile(r"(?:\b(?:passed|pass|ok)\b|通過)", re.IGNORECASE)
 _CHECKED_UX_VERDICT_RE: Final[re.Pattern[str]] = re.compile(
     r"^\s*[-*]\s+\[[xX]\].*\[(?:測試通過|跳過/免測)\]",
     re.MULTILINE,
 )
 _MAJOR_OR_CRITICAL_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:Major|Critical)\b", re.IGNORECASE)
-_FENCE_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"(?m)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$", re.DOTALL)
 _HTML_COMMENT_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"<!--.*?-->", re.DOTALL)
 _STRIKE_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"~~.*?~~", re.DOTALL)
 _REV_ID_RE: Final[re.Pattern[str]] = re.compile(r"\bREV-\d{2,}\b")
@@ -350,6 +357,39 @@ def run_gate_p05(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     return PlanGateResult(status="PASS", summary="任務實作與偏差紀錄", files=(car.filename,), issues=md_out.warnings)
 
 
+def _update_fence_state(
+    raw_ln: str,
+    active_fence: Optional[tuple[str, int]],
+) -> tuple[Optional[tuple[str, int]], bool]:
+    """Track CommonMark code fences by (char, min_len) so nested ``` inside ```` or ~~~ stay enclosed."""
+    stripped = raw_ln.strip()
+    if active_fence is None:
+        m = _FENCE_OPEN_RE.match(raw_ln)
+        if m is None:
+            return (None, False)
+        marker = m.group(1)
+        info = m.group(2)
+        if marker[0] == "`" and "`" in info:
+            return (None, False)
+        return ((marker[0], len(marker)), True)
+    f_char, f_len = active_fence
+    if stripped and len(stripped) >= f_len and all(ch == f_char for ch in stripped):
+        return (None, True)
+    return (active_fence, False)
+
+
+def _strip_fenced_blocks(text: str) -> str:
+    """Remove CommonMark fenced code blocks line-by-line preserving non-fenced text."""
+    out: list[str] = []
+    fence: Optional[tuple[str, int]] = None
+    for raw_ln in text.splitlines(keepends=True):
+        fence, is_fence_ln = _update_fence_state(raw_ln, fence)
+        if is_fence_ln or fence is not None:
+            continue
+        out.append(raw_ln)
+    return "".join(out)
+
+
 def _verify_p06_sec2_execution_log(sec2_text: str) -> Optional[str]:
     """Validate P06 §2 execution log table status column (2nd cell) or non-table pass evidence."""
     stripped_all = sec2_text.strip()
@@ -360,15 +400,13 @@ def _verify_p06_sec2_execution_log(sec2_text: str) -> Optional[str]:
     pass_rows = 0
     bad_rows: list[str] = []
     prose_lines: list[str] = []
-    in_fence = False
+    fence: Optional[tuple[str, int]] = None
 
     for raw_ln in stripped_all.splitlines():
+        fence, is_fence_ln = _update_fence_state(raw_ln, fence)
+        if is_fence_ln or fence is not None:
+            continue
         stripped = raw_ln.strip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
         if stripped.startswith("|") and stripped.endswith("|") and len(stripped) > 2:
             cells = [c.strip() for c in _UNESCAPED_PIPE_RE.split(stripped[1:-1])]
             if len(cells) >= 2:
@@ -590,7 +628,7 @@ def run_gate_p07(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
 
 def _extract_active_rev_ids(text: str) -> frozenset[str]:
     """Extract active REV-XX IDs after stripping code fences, HTML comments, and strikethrough."""
-    cleaned = _FENCE_STRIP_RE.sub("", text)
+    cleaned = _strip_fenced_blocks(text)
     cleaned = _HTML_COMMENT_STRIP_RE.sub("", cleaned)
     cleaned = _STRIKE_STRIP_RE.sub("", cleaned)
     return frozenset(_REV_ID_RE.findall(cleaned))
@@ -601,16 +639,15 @@ def _verify_iterate_rev_sections(sec1_text: str) -> tuple[PlanGateIssue, ...]:
     rev_sections: list[tuple[str, list[str]]] = []
     cur_rev: Optional[str] = None
     cur_lines: list[str] = []
-    in_fence = False
+    fence: Optional[tuple[str, int]] = None
 
     for raw_ln in sec1_text.splitlines():
-        stripped = raw_ln.strip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
+        fence, is_fence_ln = _update_fence_state(raw_ln, fence)
+        if is_fence_ln:
             if cur_rev is not None:
                 cur_lines.append(raw_ln)
             continue
-        if not in_fence and raw_ln.startswith("### "):
+        if fence is None and raw_ln.startswith("### "):
             if cur_rev is not None:
                 rev_sections.append((cur_rev, cur_lines))
                 cur_rev = None
@@ -632,7 +669,7 @@ def _verify_iterate_rev_sections(sec1_text: str) -> tuple[PlanGateIssue, ...]:
                 file="revision_log.md",
                 category="SECTION_STRUCTURE",
                 message="No '### [REV-XX]' iteration record found in §1 of revision_log.md.",
-                fix_hint="Add at least one '### [REV-01] <goal>' section with modified files, summary, and verification results in §1.",
+                fix_hint="Add at least one '### [REV-XX] <goal>' section with modified files, summary, and verification results in §1.",
             ),
         )
 
@@ -640,13 +677,10 @@ def _verify_iterate_rev_sections(sec1_text: str) -> tuple[PlanGateIssue, ...]:
     for rev_id, body_lines in rev_sections:
         has_non_empty_bullet = False
         rev_empty_fields = 0
-        sec_in_fence = False
+        sec_fence: Optional[tuple[str, int]] = None
         for idx, ln in enumerate(body_lines):
-            stripped = ln.strip()
-            if stripped.startswith("```") or stripped.startswith("~~~"):
-                sec_in_fence = not sec_in_fence
-                continue
-            if sec_in_fence:
+            sec_fence, is_sec_fence = _update_fence_state(ln, sec_fence)
+            if is_sec_fence or sec_fence is not None:
                 continue
             m_empty = _EMPTY_FIELD_LINE_RE.match(ln)
             if m_empty is not None:
@@ -749,7 +783,7 @@ def run_gate_iterate_dev(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResu
 
 
 def _strip_fences_and_comments(text: str) -> str:
-    return _HTML_COMMENT_STRIP_RE.sub("", _FENCE_STRIP_RE.sub("", text))
+    return _HTML_COMMENT_STRIP_RE.sub("", _strip_fenced_blocks(text))
 
 
 def _meaningful_section_lines(section_text: str) -> tuple[str, ...]:
@@ -764,15 +798,13 @@ def _meaningful_section_lines(section_text: str) -> tuple[str, ...]:
 
 
 def _find_h2_section_span(doc_text: str, heading_re: re.Pattern[str]) -> Optional[tuple[int, Optional[int]]]:
-    in_fence = False
+    fence: Optional[tuple[str, int]] = None
     start_line: Optional[int] = None
     for idx, raw_ln in enumerate(doc_text.splitlines(), start=1):
+        fence, is_fence_ln = _update_fence_state(raw_ln, fence)
+        if is_fence_ln or fence is not None:
+            continue
         stripped = raw_ln.strip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
         if start_line is None:
             if heading_re.match(stripped) is not None:
                 start_line = idx
@@ -1106,23 +1138,40 @@ def _verify_perf_review_sec1(sec1_text: str) -> Optional[str]:
     if not lines:
         return "§1 final regression verification evidence is empty."
     evidence_count = 0
+    status_col_indices: Optional[tuple[int, ...]] = None
     for ln in lines:
         if ln.startswith("|") and ln.endswith("|") and len(ln) > 2:
             cells = [c.strip() for c in _UNESCAPED_PIPE_RE.split(ln[1:-1])]
             if all(_TABLE_SEP_CELL_RE.match(c) is not None for c in cells if c):
                 continue
-            if any(h in ln for h in ("執行狀態", "測試編號")) or (cells and cells[0].lower() in ("id", "check", "suite")):
+            if any(h in ln for h in ("執行狀態", "測試編號", "狀態")) or (
+                cells and cells[0].lower() in ("id", "check", "suite", "module", "模組", "項目")
+            ):
+                matched_cols = tuple(
+                    idx for idx, hdr in enumerate(cells) if _PERF_STATUS_COL_HEADER_RE.search(hdr) is not None
+                )
+                status_col_indices = matched_cols if matched_cols else None
                 continue
             if any(c.strip().strip("-— ") for c in cells):
                 evidence_count += 1
-            for cell in cells:
+            for idx, cell in enumerate(cells):
                 val = cell.strip().strip("`*_[] ").strip()
-                if val and _has_unresolved_regression_marker(val):
+                if not val:
+                    continue
+                if _PERF_NONZERO_FAIL_RE.search(val) is not None:
+                    return f"§1 final regression evidence contains unresolved status cell '{val}'."
+                check_status_word = (
+                    status_col_indices is None or idx in status_col_indices
+                )
+                if check_status_word and _has_unresolved_regression_marker(val):
                     return f"§1 final regression evidence contains unresolved status cell '{val}'."
             continue
+        status_col_indices = None
         if _EMPTY_FIELD_LINE_RE.match(ln) is not None:
             continue
         evidence_count += 1
+        if _PERF_NONZERO_FAIL_RE.search(ln) is not None:
+            return f"§1 final regression evidence contains unresolved Pending/Failed status: '{ln}'."
         if _has_unresolved_regression_marker(ln):
             return f"§1 final regression evidence contains unresolved Pending/Failed status: '{ln}'."
     if evidence_count == 0:

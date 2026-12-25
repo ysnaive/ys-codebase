@@ -731,3 +731,59 @@ class TestAwVerifyMarkdownService(WorkspaceTestFixture):
                 any(f.rule_id == "AW_SKILL_INVALID" for f in v_ok_wf.findings),
                 f"Unexpected AW_SKILL_INVALID for kind='workflow': {v_ok_wf.findings}",
             )
+
+
+class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):
+    """Verify md_region_cache.json invalidates when AST manifest/contributes fingerprint changes (W2-BUG-02)."""
+
+    def test_disk_region_cache_invalidates_on_ast_engine_fp_change(self) -> None:
+        from core.surface.sdk import TaskOutcome
+        from yscb.ast.sdk import FileRegionsResult, QueryRegionsOutput, Span, SyntaxRegion
+        from agents_workflow.ast_adapter import MarkdownRegionItem, query_markdown_regions_chunked
+
+        vfs_files: dict[str, bytes] = {
+            "module://ast/manifest.json": b'{"version":"2.0.0"}',
+            "module://ast/contributes/ast.json": b'{"languages":{}}',
+        }
+        rpc_calls = 0
+
+        class _MemVfs:
+            def read_bytes(self, uri: str) -> bytes:
+                if uri not in vfs_files:
+                    raise FileNotFoundError(uri)
+                return vfs_files[uri]
+
+            def read_text(self, uri: str) -> str:
+                return self.read_bytes(uri).decode("utf-8")
+
+            def write_text(self, uri: str, text: str) -> None:
+                vfs_files[uri] = text.encode("utf-8")
+
+        class _FakeCtx:
+            vfs = _MemVfs()
+
+            def call(self, _ref: object, req: object) -> TaskOutcome[QueryRegionsOutput]:
+                nonlocal rpc_calls
+                rpc_calls += 1
+                res = tuple(
+                    FileRegionsResult(
+                        target=it.target,
+                        language="markdown",
+                        content_hash="abc",
+                        regions=(SyntaxRegion("heading", Span(0, 5, 1, 0, 1, 5)),),
+                    )
+                    for it in req.items  # type: ignore[attr-defined]
+                )
+                return TaskOutcome(ok=True, value=QueryRegionsOutput(results=res))
+
+        ctx = _FakeCtx()
+        items = (MarkdownRegionItem(path="a.md", content="# Hi\n"),)
+        query_markdown_regions_chunked(ctx, items)  # type: ignore[arg-type]
+        self.assertEqual(rpc_calls, 1)
+        # Second call hits disk cache with matching AST engine_fp
+        query_markdown_regions_chunked(ctx, items)  # type: ignore[arg-type]
+        self.assertEqual(rpc_calls, 1)
+        # Bumping module://ast/manifest.json invalidates disk cache
+        vfs_files["module://ast/manifest.json"] = b'{"version":"2.0.1"}'
+        query_markdown_regions_chunked(ctx, items)  # type: ignore[arg-type]
+        self.assertEqual(rpc_calls, 2)

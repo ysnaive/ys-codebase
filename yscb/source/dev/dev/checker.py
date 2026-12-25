@@ -1427,6 +1427,9 @@ def check_workspace_launcher(
     *,
     policy: _ValidatedCheckPolicy,
     strict: bool = False,
+    py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]] = None,
+    py_audit_disk_cache: Optional[dict[str, tuple[CheckFinding, ...]]] = None,
+    py_audit_disk_dirty: Optional[list[bool]] = None,
 ) -> Optional[ModuleCheckReport]:
     """工作區級靜態啟動器守門：純 VFS 檢核 yscb.host://yscb.py 與 project://scripts/bootstrap_cabin.py（零模組名硬編碼）。"""
     targets: list[tuple[str, str, bool]] = []
@@ -1442,7 +1445,8 @@ def check_workspace_launcher(
     for uri, display_path, full_launcher_audit in targets:
         files_scanned += 1
         try:
-            raw_text = ctx.vfs.read_bytes(uri).decode("utf-8")
+            raw_bytes = ctx.vfs.read_bytes(uri)
+            raw_text = raw_bytes.decode("utf-8")
         except (UnicodeDecodeError, ValueError, YscbError) as exc:
             _emit_finding(
                 CheckFinding("SYNTAX_ERROR", "QUALITY", f"Unreadable or non-UTF-8 workspace script: {exc}", 0),
@@ -1452,13 +1456,43 @@ def check_workspace_launcher(
                 issues=issues,
             )
             continue
-        tree, syn_findings = check_file_syntax(raw_text, display_path)
-        file_findings: list[CheckFinding] = list(syn_findings)
-        if tree is not None:
-            if full_launcher_audit:
-                file_findings.extend(audit_launcher_source(raw_text, tree))
-            else:
-                file_findings.extend(check_py311_fstring_compat(raw_text, tree))
+        cache_key: Optional[tuple[object, ...]] = None
+        disk_key: Optional[str] = None
+        cached_findings: Optional[tuple[CheckFinding, ...]] = None
+        if py_audit_cache is not None or py_audit_disk_cache is not None:
+            content_digest = hashlib.sha256(raw_bytes).hexdigest()
+            cache_key = ("__workspace_launcher__", display_path, full_launcher_audit, content_digest)
+            if py_audit_cache is not None:
+                cached_findings = py_audit_cache.get(cache_key)
+            if cached_findings is None and py_audit_disk_cache is not None:
+                disk_key = _py_audit_disk_key(cache_key)
+                cached_findings = py_audit_disk_cache.get(disk_key)
+                if cached_findings is not None and py_audit_cache is not None:
+                    if len(py_audit_cache) >= _PY_AUDIT_CACHE_MAX_ENTRIES:
+                        py_audit_cache.clear()
+                    py_audit_cache[cache_key] = cached_findings
+        if cached_findings is not None:
+            file_findings = list(cached_findings)
+        else:
+            tree, syn_findings = check_file_syntax(raw_text, display_path)
+            file_findings = list(syn_findings)
+            if tree is not None:
+                if full_launcher_audit:
+                    file_findings.extend(audit_launcher_source(raw_text, tree))
+                else:
+                    file_findings.extend(check_py311_fstring_compat(raw_text, tree))
+            if cache_key is not None:
+                findings_tuple = tuple(file_findings)
+                if py_audit_cache is not None:
+                    if len(py_audit_cache) >= _PY_AUDIT_CACHE_MAX_ENTRIES:
+                        py_audit_cache.clear()
+                    py_audit_cache[cache_key] = findings_tuple
+                if py_audit_disk_cache is not None:
+                    eff_disk_key = disk_key if disk_key is not None else _py_audit_disk_key(cache_key)
+                    if py_audit_disk_cache.get(eff_disk_key) != findings_tuple:
+                        py_audit_disk_cache[eff_disk_key] = findings_tuple
+                        if py_audit_disk_dirty is not None:
+                            py_audit_disk_dirty[0] = True
         for finding in file_findings:
             _emit_finding(
                 finding,
@@ -1559,7 +1593,14 @@ def check_modules(
                     message=f"checking {_WORKSPACE_LAUNCHER_REPORT_ID}",
                 )
             )
-            launcher_rep = check_workspace_launcher(ctx, policy=validated_policy, strict=req.strict)
+            launcher_rep = check_workspace_launcher(
+                ctx,
+                policy=validated_policy,
+                strict=req.strict,
+                py_audit_cache=py_audit_cache,
+                py_audit_disk_cache=disk_cache,
+                py_audit_disk_dirty=disk_dirty,
+            )
             if launcher_rep is not None:
                 reports.append(launcher_rep)
         if disk_cache is not None and disk_dirty[0]:

@@ -9,6 +9,7 @@ from typing import Mapping, Optional
 from core.surface.sdk import ErrorCode, TaskRef
 from core.surface.sdk.advanced import JsonValue, TaskId
 from dev.testing import (
+    LogicalTestFixture,
     TestRequirement,
     WorkspaceTestFixture,
     assert_outcome_error,
@@ -831,3 +832,71 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertEqual(chk_auto.frontier_step, "code.p01")
             self.assertTrue(any("P01-05_auto.md" in x for x in chk_auto.frontier_outputs))
             self.assertTrue(any("code_auto_fastpath.md" in x for x in chk_auto.frontier_guides))
+
+
+class TestAwCodingGateUnit(LogicalTestFixture):
+    """Fast unit tests for CommonMark fence tracking and perf-review status matching (W2-BUG-08)."""
+
+    def test_commonmark_nested_fences_and_perf_review_notes_not_false_positive(self) -> None:
+        import importlib
+        import sys
+        from types import ModuleType
+
+        awc_root = Path(__file__).resolve().parent.parent
+        pkg_name = "_awc_gate_unit_pkg"
+        if pkg_name not in sys.modules:
+            pkg = ModuleType(pkg_name)
+            pkg.__path__ = [str(awc_root)]
+            sys.modules[pkg_name] = pkg
+        gates = importlib.import_module(f"{pkg_name}.agents_workflow_coding.gates")
+
+        # 1. Nested ``` inside ```` or ~~~ must stay inside fence
+        nested_md = (
+            "````markdown\n"
+            "### [REV-99] Fake inside 4-backtick fence\n"
+            "```python\n"
+            "x = 1\n"
+            "```\n"
+            "## 3. Fake H2 still inside 4-backtick fence\n"
+            "````\n"
+            "### [REV-01] Real revision\n"
+            "- **異動檔案**：a.py\n"
+            "## 3. Real Stop Reason\n"
+        )
+        self.assertEqual(gates._extract_active_rev_ids(nested_md), frozenset({"REV-01"}))
+        span = gates._find_h2_section_span(nested_md, gates._PERF_SEC3_H2_RE)
+        self.assertEqual(span, (10, None))
+
+        # 2. P06 §2 nested fence containing a fake Failed table row is ignored
+        sec2 = (
+            "~~~markdown\n"
+            "```\n"
+            "| FT-99 | Failed | ignored inside tilde fence |\n"
+            "```\n"
+            "~~~\n"
+            "| FT-01 | PASS | All fail-closed checks passed |\n"
+        )
+        self.assertIsNone(gates._verify_p06_sec2_execution_log(sec2))
+
+        # 3. _verify_perf_review_sec1 allows passing notes mentioning fail-closed / error handling
+        ok_table = (
+            "| Module | Status | Notes |\n"
+            "| :--- | :--- | :--- |\n"
+            "| core | PASS | 97/97 passed (fail-closed & error handling verified) |\n"
+        )
+        self.assertIsNone(gates._verify_perf_review_sec1(ok_table))
+
+        # 4. Real failure in status column or nonzero fail count in notes still fails
+        bad_status = (
+            "| Module | Status | Notes |\n"
+            "| :--- | :--- | :--- |\n"
+            "| core | Failed | needs fix |\n"
+        )
+        self.assertIsNotNone(gates._verify_perf_review_sec1(bad_status))
+
+        bad_count = (
+            "| Module | Status | Notes |\n"
+            "| :--- | :--- | :--- |\n"
+            "| core | PASS | 95 passed, 2 failed |\n"
+        )
+        self.assertIsNotNone(gates._verify_perf_review_sec1(bad_count))

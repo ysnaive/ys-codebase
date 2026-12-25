@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+import hashlib
 import json
 from typing import Final, Literal, Optional
 
@@ -23,12 +26,18 @@ from yscb.agents_workflow.sdk import (
     MacroParamSpec,
     MacroSpec,
     SkillSpec,
+    StepSpec,
     TargetSpec,
     TokenSpec,
+    WorkflowSpec,
 )
 from yscb.ast.sdk import SyntaxRegion
 
 from ._vfs_cache import (
+    CompileDependencyRecorder,
+    begin_compile_dep_recorder,
+    get_active_module_root_key,
+    mark_compile_non_cacheable,
     vfs_exists_cached,
     vfs_iter_entries_cached,
     vfs_read_bytes_cached,
@@ -52,6 +61,7 @@ from .builtins_macros import (
     eval_macro_slot,
     eval_macro_task,
     eval_macro_workflows_catalog,
+    inspect_module_config_live,
 )
 from .frontmatter import has_frontmatter_delimiters, parse_frontmatter, rewrite_frontmatter_name
 from .macro_parser import ParsedMacroInvocation, parse_macro_invocations
@@ -294,6 +304,7 @@ def _dispatch_macro_batch(
                     values={it.call_id: f"[dry-run:{macro_name}]" for it in req.items}
                 )
     ref = TaskRef(task_id=spec.task, input_type=MacroEvalRequest, output_type=MacroEvalResult)
+    mark_compile_non_cacheable()
     outcome = mctx.ctx.call(ref, req)
     if not outcome.ok or outcome.value is None:
         err_msg = outcome.error.message if outcome.error is not None else f"Macro task '{tid_str}' failed."
@@ -880,6 +891,130 @@ def _template_output_name(asset_id: str, spec: AssetSpec) -> str:
     return f"{stem}.tmpl.md"
 
 
+_COMPILE_CACHE_MAX_ENTRIES: Final[int] = 8
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedBundleEntry:
+    bundle: CompiledWorkspaceBundle
+    deps: CompileDependencyRecorder
+    config_snapshots: tuple[tuple[str, Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]], ...]
+
+
+@dataclass(slots=True)
+class CompileBundleCache:
+    """Bounded instance-owned compile cache revalidated against non-`module://` VFS reads and config."""
+
+    entries: dict[str, _CachedBundleEntry] = field(default_factory=dict)
+
+    def clear(self) -> None:
+        self.entries.clear()
+
+
+_COMPILE_CACHE_VAR: Final[ContextVar[Optional[CompileBundleCache]]] = ContextVar(
+    "aw_compile_bundle_cache",
+    default=None,
+)
+
+
+@contextmanager
+def begin_compile_cache_scope(
+    backing: Optional[CompileBundleCache] = None,
+) -> Iterator[CompileBundleCache]:
+    """Activate a bounded workspace compile cache for the current invocation."""
+    existing = _COMPILE_CACHE_VAR.get()
+    if existing is not None:
+        yield existing
+        return
+    cache = backing if backing is not None else CompileBundleCache()
+    token = _COMPILE_CACHE_VAR.set(cache)
+    try:
+        yield cache
+    finally:
+        _COMPILE_CACHE_VAR.reset(token)
+
+
+def _compute_compile_cache_key(
+    ctx: TaskContext,
+    root_key: str,
+    target_filter: Optional[str],
+    aw_cfg: AwConfig,
+    state: _LoadedPackagingState,
+    donor_overlay: Optional[DonorCompileOverlay],
+) -> str:
+    h = hashlib.sha256()
+    agg = ctx.load_contributes()
+    steps = dict(agg.decode_point("steps", dict[str, StepSpec])) if agg.has_point("steps") else {}
+    workflows = dict(agg.decode_point("workflows", dict[str, WorkflowSpec])) if agg.has_point("workflows") else {}
+    parts: list[str] = [
+        root_key,
+        repr(target_filter),
+        repr(aw_cfg),
+        repr(state),
+        repr(sorted(steps.items())),
+        repr(sorted(workflows.items())),
+    ]
+    if donor_overlay is not None:
+        parts.append(
+            json.dumps(
+                {
+                    "module_id": donor_overlay.module_id,
+                    "source_root_uri": donor_overlay.source_root_uri,
+                    "raw_contributes": donor_overlay.raw_contributes,
+                    "donor_tasks_index": donor_overlay.donor_tasks_index,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                default=lambda o: dict(o) if isinstance(o, Mapping) else repr(o),
+            )
+        )
+    for p in parts:
+        h.update(p.encode("utf-8"))
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _revalidate_compile_entry(ctx: TaskContext, entry: _CachedBundleEntry) -> bool:
+    deps = entry.deps
+    if deps.non_cacheable:
+        return False
+    for u_str, expected in deps.file_stats.items():
+        try:
+            st = ctx.vfs.stat(u_str)
+        except (ValueError, YscbError, OSError):
+            if expected is not None:
+                return False
+            continue
+        if expected is None:
+            return False
+        cur = (True, bool(st.is_dir), int(st.size_bytes), int(st.mtime_ns or 0)) if st.exists else (False, False, 0, 0)
+        if cur != expected:
+            return False
+    for u_str, expected_ex in deps.exists_probes.items():
+        try:
+            if ctx.vfs.exists(u_str) != expected_ex:
+                return False
+        except (ValueError, YscbError, OSError):
+            return False
+    for (u_str, recursive), expected_list in deps.dir_entries.items():
+        try:
+            cur_list = tuple(str(e) for e in ctx.vfs.iter_entries(u_str, recursive=recursive))
+        except (FileNotFoundError, NotADirectoryError):
+            if expected_list is not None:
+                return False
+            continue
+        except (ValueError, YscbError, OSError):
+            return False
+        if cur_list != expected_list:
+            return False
+    for mod_id, expected_eff, expected_sc in entry.config_snapshots:
+        live_eff, live_sc = inspect_module_config_live(ctx, mod_id)
+        if live_eff != expected_eff or live_sc != expected_sc:
+            return False
+    return True
+
+
 def compile_workspace_bundle(
     ctx: TaskContext,
     *,
@@ -889,6 +1024,45 @@ def compile_workspace_bundle(
     """Compile all Tier 1, Tier 2, and Tier 3 workflow assets purely in memory with 9 static gates."""
     aw_cfg = ctx.load_config(AwConfig)
     state = _load_packaging_state(ctx, donor_overlay=donor_overlay)
+    compile_cache = _COMPILE_CACHE_VAR.get()
+    root_key = get_active_module_root_key() if compile_cache is not None else ""
+    cache_key = ""
+    if compile_cache is not None and root_key:
+        cache_key = _compute_compile_cache_key(ctx, root_key, target_filter, aw_cfg, state, donor_overlay)
+        cached_entry = compile_cache.entries.get(cache_key)
+        if cached_entry is not None and _revalidate_compile_entry(ctx, cached_entry):
+            return cached_entry.bundle
+
+    with begin_compile_dep_recorder() as dep_rec:
+        recorded_configs: dict[str, tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]] = {}
+        bundle = _compile_workspace_bundle_uncached(
+            ctx,
+            aw_cfg=aw_cfg,
+            state=state,
+            target_filter=target_filter,
+            donor_overlay=donor_overlay,
+            recorded_configs=recorded_configs,
+        )
+    if compile_cache is not None and cache_key and not dep_rec.non_cacheable:
+        if len(compile_cache.entries) >= _COMPILE_CACHE_MAX_ENTRIES and cache_key not in compile_cache.entries:
+            compile_cache.entries.pop(next(iter(compile_cache.entries)))
+        compile_cache.entries[cache_key] = _CachedBundleEntry(
+            bundle=bundle,
+            deps=dep_rec,
+            config_snapshots=tuple((k, v[0], v[1]) for k, v in sorted(recorded_configs.items())),
+        )
+    return bundle
+
+
+def _compile_workspace_bundle_uncached(
+    ctx: TaskContext,
+    *,
+    aw_cfg: AwConfig,
+    state: _LoadedPackagingState,
+    target_filter: Optional[str],
+    donor_overlay: Optional[DonorCompileOverlay],
+    recorded_configs: dict[str, tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]],
+) -> CompiledWorkspaceBundle:
     diags: list[MacroDiagnostic] = []
     diags.extend(_validate_macro_registry(state.macros))
 
@@ -974,6 +1148,7 @@ def compile_workspace_bundle(
             if (donor_overlay is not None and donor_overlay.donor_tasks_index is not None)
             else None
         ),
+        recorded_configs=recorded_configs,
     )
 
 
@@ -996,6 +1171,7 @@ def _compile_all_tiers(
     initial_diags: list[MacroDiagnostic],
     donor_uri_remap: Optional[tuple[str, SemanticUri]] = None,
     donor_tasks_index: Optional[tuple[str, Mapping[str, JsonValue]]] = None,
+    recorded_configs: Optional[dict[str, tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]]] = None,
 ) -> CompiledWorkspaceBundle:
     diags = list(initial_diags)
     artifacts: list[CompiledFileArtifact] = []
@@ -1210,6 +1386,9 @@ def _compile_all_tiers(
                 if (sid, str(skill_root)) not in compiled_skill_md_by_key:
                     continue
                 managed_skill_dir_rels.append(f"{base_r}/{eff_names[sid]}")
+
+    if recorded_configs is not None:
+        recorded_configs.update(final_mctx.config_cache)
 
     return CompiledWorkspaceBundle(
         artifacts=tuple(sorted(artifacts, key=lambda a: (a.tier, str(a.output_uri)))),

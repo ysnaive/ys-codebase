@@ -41,6 +41,67 @@ _ACTIVE_CACHE_VAR: Final[ContextVar[Optional[tuple[ModuleVfsCache, str]]]] = Con
 )
 
 
+@dataclass(slots=True)
+class CompileDependencyRecorder:
+    """Tracks non-`module://` VFS probes during a single workspace compile for cache revalidation."""
+
+    file_stats: dict[str, Optional[tuple[bool, bool, int, int]]] = field(default_factory=dict)
+    exists_probes: dict[str, bool] = field(default_factory=dict)
+    dir_entries: dict[tuple[str, bool], Optional[tuple[str, ...]]] = field(default_factory=dict)
+    non_cacheable: bool = False
+
+
+_ACTIVE_RECORDER_VAR: Final[ContextVar[Optional[CompileDependencyRecorder]]] = ContextVar(
+    "aw_compile_dep_recorder",
+    default=None,
+)
+
+
+def get_active_module_root_key() -> str:
+    """Return the active workspace `module://` physical root key, or '' if unscoped."""
+    active = _ACTIVE_CACHE_VAR.get()
+    return active[1] if active is not None else ""
+
+
+def mark_compile_non_cacheable() -> None:
+    """Flag the active compile dependency recorder as non-cacheable (e.g. external RPC macro)."""
+    rec = _ACTIVE_RECORDER_VAR.get()
+    if rec is not None:
+        rec.non_cacheable = True
+
+
+@contextmanager
+def begin_compile_dep_recorder() -> Iterator[CompileDependencyRecorder]:
+    """Record all non-`module://` VFS reads/probes executed inside the block."""
+    rec = CompileDependencyRecorder()
+    token = _ACTIVE_RECORDER_VAR.set(rec)
+    try:
+        yield rec
+    finally:
+        _ACTIVE_RECORDER_VAR.reset(token)
+
+
+def _record_non_module_file(ctx: TaskContext, uri: SemanticUri) -> None:
+    rec = _ACTIVE_RECORDER_VAR.get()
+    if rec is None or uri.scheme == "module":
+        return
+    u_str = str(uri)
+    if u_str in rec.file_stats:
+        return
+    try:
+        st = ctx.vfs.stat(uri)
+    except (ValueError, YscbError, OSError):
+        rec.file_stats[u_str] = None
+        return
+    if not st.exists:
+        rec.file_stats[u_str] = (False, False, 0, 0)
+        return
+    mtime_ns = st.mtime_ns if st.mtime_ns is not None else 0
+    if mtime_ns <= 0:
+        rec.non_cacheable = True
+    rec.file_stats[u_str] = (True, bool(st.is_dir), int(st.size_bytes), int(mtime_ns))
+
+
 @contextmanager
 def begin_module_vfs_cache_scope(
     ctx: TaskContext,
@@ -71,6 +132,7 @@ def _vfs_read_cached(
     bucket_getter: Callable[[ModuleVfsCache], dict[tuple[str, str], Optional[_TVal]]],
 ) -> _TVal:
     if uri.scheme != "module":
+        _record_non_module_file(ctx, uri)
         return reader(uri)
     active = _ACTIVE_CACHE_VAR.get()
     if active is None or not active[1]:
@@ -111,7 +173,16 @@ def vfs_read_bytes_cached(ctx: TaskContext, uri: SemanticUri) -> bytes:
 def vfs_iter_entries_cached(ctx: TaskContext, uri: SemanticUri, *, recursive: bool) -> tuple[SemanticUri, ...]:
     """List directory entries via VFS, caching strictly immutable `module://` directories."""
     if uri.scheme != "module":
-        return tuple(ctx.vfs.iter_entries(uri, recursive=recursive))
+        rec = _ACTIVE_RECORDER_VAR.get()
+        try:
+            entries = tuple(ctx.vfs.iter_entries(uri, recursive=recursive))
+        except (FileNotFoundError, NotADirectoryError):
+            if rec is not None:
+                rec.dir_entries[(str(uri), recursive)] = None
+            raise
+        if rec is not None:
+            rec.dir_entries[(str(uri), recursive)] = tuple(str(e) for e in entries)
+        return entries
     active = _ACTIVE_CACHE_VAR.get()
     if active is None or not active[1]:
         return tuple(ctx.vfs.iter_entries(uri, recursive=recursive))
@@ -138,7 +209,11 @@ def vfs_iter_entries_cached(ctx: TaskContext, uri: SemanticUri, *, recursive: bo
 def vfs_exists_cached(ctx: TaskContext, uri: SemanticUri) -> bool:
     """Check VFS existence, caching strictly immutable `module://` probes when scoped."""
     if uri.scheme != "module":
-        return ctx.vfs.exists(uri)
+        exists = ctx.vfs.exists(uri)
+        rec = _ACTIVE_RECORDER_VAR.get()
+        if rec is not None:
+            rec.exists_probes[str(uri)] = exists
+        return exists
     active = _ACTIVE_CACHE_VAR.get()
     if active is None or not active[1]:
         return ctx.vfs.exists(uri)

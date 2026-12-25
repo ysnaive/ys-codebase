@@ -28,7 +28,31 @@ from yscb.ast.sdk import (
 MAX_AST_REGION_BATCH: Final[int] = 128
 _REGION_CACHE_MAX_ENTRIES: Final[int] = 512
 _MD_REGION_DISK_CACHE_URI: Final[str] = "cache://agents-workflow/md_region_cache.json"
-_MD_REGION_DISK_CACHE_VERSION: Final[int] = 1
+_MD_REGION_DISK_CACHE_VERSION: Final[int] = 2
+_AST_ENGINE_FP_URIS: Final[tuple[str, ...]] = (
+    "module://ast/manifest.json",
+    "module://ast/contributes/ast.json",
+)
+
+
+def _compute_ast_engine_fp(ctx: TaskContext) -> str:
+    """Compute a lightweight fingerprint of the installed AST module manifest and query contributes."""
+    try:
+        vfs = ctx.vfs
+    except AttributeError:
+        return ""
+    h = hashlib.sha256()
+    h.update(f"v{_MD_REGION_DISK_CACHE_VERSION}\0".encode("utf-8"))
+    for uri in _AST_ENGINE_FP_URIS:
+        try:
+            data = vfs.read_bytes(uri)
+        except (AttributeError, FileNotFoundError, OSError, ValueError, YscbError):
+            data = b""
+        h.update(uri.encode("utf-8"))
+        h.update(b"\0")
+        h.update(data)
+        h.update(b"\0")
+    return h.hexdigest()[:16]
 
 _RegionCacheEntry = tuple[str, tuple[SyntaxRegion, ...]]
 _RegionCacheMap = dict[tuple[str, tuple[str, ...]], _RegionCacheEntry]
@@ -54,7 +78,7 @@ def _decode_region_disk_key(raw_key: str) -> Optional[tuple[str, tuple[str, ...]
     return (digest, kinds_key)
 
 
-def _load_disk_region_cache(ctx: TaskContext, target: _RegionCacheMap) -> None:
+def _load_disk_region_cache(ctx: TaskContext, target: _RegionCacheMap, engine_fp: str) -> None:
     try:
         vfs = ctx.vfs
     except AttributeError:
@@ -67,7 +91,11 @@ def _load_disk_region_cache(ctx: TaskContext, target: _RegionCacheMap) -> None:
         doc = json.loads(raw_txt)
     except ValueError:
         return
-    if not isinstance(doc, Mapping) or doc.get("schema_version") != _MD_REGION_DISK_CACHE_VERSION:
+    if (
+        not isinstance(doc, Mapping)
+        or doc.get("schema_version") != _MD_REGION_DISK_CACHE_VERSION
+        or doc.get("engine_fp") != engine_fp
+    ):
         return
     raw_entries = doc.get("entries")
     if not isinstance(raw_entries, Mapping):
@@ -112,7 +140,7 @@ def _load_disk_region_cache(ctx: TaskContext, target: _RegionCacheMap) -> None:
             target[ckey] = (c_hash, tuple(regs))
 
 
-def _save_disk_region_cache(ctx: TaskContext, source: _RegionCacheMap) -> None:
+def _save_disk_region_cache(ctx: TaskContext, source: _RegionCacheMap, engine_fp: str) -> None:
     keys = list(source.keys())[-_REGION_CACHE_MAX_ENTRIES:]
     entries: dict[str, object] = {}
     for ckey in keys:
@@ -140,7 +168,11 @@ def _save_disk_region_cache(ctx: TaskContext, source: _RegionCacheMap) -> None:
         ctx.vfs.write_text(
             _MD_REGION_DISK_CACHE_URI,
             json.dumps(
-                {"schema_version": _MD_REGION_DISK_CACHE_VERSION, "entries": entries},
+                {
+                    "schema_version": _MD_REGION_DISK_CACHE_VERSION,
+                    "engine_fp": engine_fp,
+                    "entries": entries,
+                },
                 separators=(",", ":"),
                 ensure_ascii=False,
             ),
@@ -192,15 +224,16 @@ def query_markdown_regions_chunked(
         return {}
     scoped_cache = _REGION_CACHE_VAR.get()
     out: dict[str, FileRegionsResult] = {}
+    engine_fp = _compute_ast_engine_fp(ctx)
     if scoped_cache is None:
         cache: _RegionCacheMap = {}
-        _load_disk_region_cache(ctx, cache)
+        _load_disk_region_cache(ctx, cache, engine_fp)
     else:
         cache = scoped_cache
         hydrated_ids = _DISK_HYDRATED_IDS_VAR.get()
         if hydrated_ids is not None and id(cache) not in hydrated_ids:
             hydrated_ids.add(id(cache))
-            _load_disk_region_cache(ctx, cache)
+            _load_disk_region_cache(ctx, cache, engine_fp)
 
     kinds_key = tuple(kinds)
     pending_by_key: dict[tuple[str, tuple[str, ...]], list[MarkdownRegionItem]] = {}
@@ -256,7 +289,7 @@ def query_markdown_regions_chunked(
                         content_hash=res.content_hash,
                         regions=res.regions,
                     )
-        _save_disk_region_cache(ctx, cache)
+        _save_disk_region_cache(ctx, cache, engine_fp)
     return out
 
 
