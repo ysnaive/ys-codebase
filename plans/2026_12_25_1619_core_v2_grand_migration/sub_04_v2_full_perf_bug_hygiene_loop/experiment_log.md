@@ -48,6 +48,15 @@
 | W1-14 | 19:41 | HYG | `core/ast/dev/aw` (14 files) | 刪除只寫不讀 `nested_committed_events`、14 支無引用內部符號與 2 支薄轉發 (`H-04/06/08/12`) | `-176/+2` 行，`dev check --all --strict` 7/7 PASS | PASS | KEEP | `d133aec9` |
 | W1-15a | 19:45 | HYG | `core/dev/aw` (11 files) | 去重 88L mount/space 輔助 (`H-02`)、5 組檔內克隆 (`H-09`)、vfs 正則 (`H-11`)、收窄 `gc.py` (`H-10`) | `-287/+147` 行，`TestCoreArchitecture` 11/11 PASS | PASS | KEEP | `18646b90` |
 | W1-15b | 19:48 | HYG | `core/dev` (8 files) | 整併 5 處 PEP 503/440 pip 解析 (`H-03`) 與 manifest/installer 依賴解析 (`H-07`) | `-208/+168` 行，`dev check --all --strict` 7/7 PASS | PASS | KEEP | `7bb864a4` |
+| W2-01 | 20:09 | BUG+PERF | `core` `bootstrap/contract_compiler`, `tests/test_core_architecture` | 修復 Wave 1 `P6` `system_models.py` 死路徑 (`W2-BUG-01/P7`)、修正單跑 `KeyError` 與補齊 daemon DAG 守門 (`W2-BUG-03`) | `02_status_cold` 恢復 skip-recompile 快路徑；單跑架構測試 9/9 PASS | PASS | KEEP | `42413bf0` |
+| W2-02 | 20:14 | PERF | `core` `foundation/codec.py` | 新增預編譯 `_DcCodecPlan` 快取、Union O(1) 派發、ASCII scalar 快路徑與 `JsonValue` 身份守衛 (`W2-P3`) | 13,259 符號 `encode+decode` `1010 -> 385.6ms (2.62×)` | PASS | KEEP | `ba751138` |
+| W2-03 | 20:19 | PERF+HYG | `core` `space/registry.py`, `bootstrap/system_access.py` | `iter_files` 複用 SQLite hash 快取（含雙 20ms racy-clean 防護，`W2-P6`）、去重 `iter_files`/`watched_closure` (`W2-H-08`) 與迴圈外提 `cfg_root` | `06_grep_warm`: `713.91 -> 668.98ms (-6.3%)`; `core` space 26/26 PASS | PASS | KEEP | `25b44c0a` |
+| W2-04 | 20:27 | BUG+PERF | `ast` `engine/selector/grammar_registry/models/l0/sync/store/driver` | 修復 SQL `IN` 999 參數上限 (`W2-BUG-06`)、零拷貝 query、跳過 `parts`、單次解碼與 3 批次 `executemany` (`W2-P4`) | `ast` 42/42 PASS，`04_ast_cold_index` 進入 6.8s 區間 | PASS | KEEP | `73c365a2` |
+| W2-05 | 20:32 | PERF | `ast` `ast_engine/hashing.py`, `parsers/treesitter_driver.py` | 以 C 層 Tree-sitter `@ign/@str/@doc` 查詢取代 Python 葉走訪，保留字串空白並與 `TreeCursor` 位元等價 (`W2-P1`) | `04_ast_cold_index`: `9008.35 -> 6826.97ms (-24.2%)`; `ast` 43/43 PASS | PASS | KEEP | `8935517e` |
+| W2-06 | 20:36 | BUG+PERF | `knowledge-db` `sync/coordinator`, `governance/{frontmatter,checker}` | 修復 `ast.parse_files` 失敗靜默寫空 (`W2-BUG-04`)、YAML 尾註 (`W2-BUG-07`)、Phase-1 過濾 (`W2-BUG-05`) 並啟用 `AST_RESOLVE_REF` (`W2-P2`) | `09_kdb_docs_check_warm`: `1539.23 -> 782.85ms (-49.1% / 1.97×)` | PASS | KEEP | `9e561a69` |
+| W2-07 | 20:41 | BUG+PERF | `aw`, `aw-coding`, `dev` | `md_region_cache` 加 AST 指紋 (`W2-BUG-02`)、有界依賴驗證編譯快取與 launcher 快取 (`W2-P5`)、CommonMark 圍欄與 perf-review 修正 (`W2-BUG-08`) | `10_aw_compile_warm`: `560.29 -> 455.35ms (-18.7%)`; `03_dev_check`: `-2.9%` | PASS | KEEP | `a44237b7` |
+| W2-08 | 20:48 | HYG | `core` (16 files) | 去重 115L 暫態 Daemon RPC (`W2-H-01`)、65L 安全樹 (`W2-H-02`)、installed_probe (`W2-H-04`)、子行程編譯器 (`W2-H-06`)、CLI 旗標 (`W2-H-07`) 與移除死碼 (`W2-H-03/10`) | `-305` 淨行數，`TestCoreArchitecture` 9/9 PASS，`01_help` `427.04ms` | PASS | KEEP | `ef40f1bd` |
+| W2-09 | 20:52 | HYG | `core/ast/kdb/aw/dev` (32 files) | 跨模組去重 (`W2-H-09/11`)、清除未用參數與只寫欄位 (`W2-H-12/13`)、收窄 `except` (`W2-H-14`)、內聯薄轉發與測試死匯入 (`W2-H-15/16`) | `-102` 淨行數，`dev check --all --strict` 7/7 PASS | PASS | KEEP | `19b5c4f5` |
 
 ---
 
@@ -67,6 +76,21 @@
   - `09_kdb_docs_check_warm`: `1272.50 -> 1539.23ms` *(因 `BUG-01` 修復使 12 份 `docs/core/*.md` 首次對真實 134 支 `core` 檔執行 D4 檢核；`ast.query_nodes` 2× 調用佔 50.8%，納入 Wave 2 效能靶點)*
   - `10_aw_compile_warm`: `673.78 -> 560.29ms` (**-16.8%**)
 - **Wave 1 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**253/253 PASS**（`core` 97/97、`dev` 73/73、`ast` 42/42、`knowledge-db` 11/11、`agents-workflow` 26/26、`agents-workflow-coding` 4/4），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
+
+### Wave 2 總結（`d65a25c9` -> `19b5c4f5`，9 KEEP / 0 REVERT）
+- **三路盲眼審計 + 盲眼假陽性審批**：合併 31 項候選（`poc/wave2_candidates.md`），經獨立盲眼審查修正多項架構與邊界細節（`W2-P1` 字串空白保留與 C-query/TreeCursor 雙軌位元等價、`W2-P2` `>16` 閘門保護既有 RPC 測試、`W2-H-13` 排除 `_LazySdkWorkspaceContext._contributes` 等 5 類假陽性只寫欄位），3 項 Exit B 登錄至 `deferred_audit.md`（`DA-04`~`DA-06`）。
+- **Wave 2 效能總表**（[poc/wave2_after.json](./poc/wave2_after.json)，Warmup 1× + N=5 中位數，`/tmp/yscb_perf_bench_ws`；10/10 測項全數進步，零回歸）：
+  - `01_launcher_help_cold`: `444.08 -> 427.04ms` (**-3.8%**，累計 **-38.7%**)
+  - `02_core_status_cold`: `1103.95 -> 1032.95ms` (**-6.4%**，累計 **-17.0%**)
+  - `03_dev_check_all_cold`: `2113.92 -> 2051.79ms` (**-2.9%**，累計 **-82.3% / 5.66×**)
+  - `04_ast_cold_index`: `9008.35 -> 6826.97ms` (**-24.2%**，346 檔含 135 支 `core` 源碼)
+  - `05_daemon_warm_list`: `462.61 -> 441.12ms` (**-4.6%**，累計 **-36.9%**)
+  - `06_ast_grep_multi_warm`: `713.91 -> 668.98ms` (**-6.3%**，累計 **-60.1% / 2.51×**)
+  - `07_ast_refs_warm`: `504.73 -> 471.91ms` (**-6.5%**，累計 **-36.6%**)
+  - `08_ast_impact_warm`: `471.57 -> 450.04ms` (**-4.6%**，累計 **-35.7%**)
+  - `09_kdb_docs_check_warm`: `1539.23 -> 782.85ms` (**-49.1% / 1.97×**，累計 **-38.5%** 且涵蓋雙倍文檔)
+  - `10_aw_compile_warm`: `560.29 -> 455.35ms` (**-18.7%**，累計 **-32.4%**，已逼近 CLI 啟動下限)
+- **Wave 2 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**257/257 PASS**（`core` 97/97、`dev` 73/73、`ast` 43/43、`knowledge-db` 12/12、`agents-workflow` 27/27、`agents-workflow-coding` 5/5；新增 4 項 Wave 2 單元回歸測試），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
 
 ---
 
