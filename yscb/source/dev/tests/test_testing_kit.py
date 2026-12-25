@@ -16,7 +16,6 @@ from dev.testing import (
     CliRunResult,
     LogicalTestFixture,
     PerformanceAssert,
-    SandboxSecurityError,
     StressTestGuard,
     TestKind,
     TestRequirement,

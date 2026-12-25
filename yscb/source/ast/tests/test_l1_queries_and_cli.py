@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from core.surface.sdk import ErrorCode
 from core.surface.sdk.advanced import TaskId

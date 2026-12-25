@@ -17,7 +17,6 @@ import symtable
 import sys
 import tokenize
 import types
-import typing
 from typing import Final, Mapping, Optional, Sequence
 import warnings
 

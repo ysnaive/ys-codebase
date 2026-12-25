@@ -9,8 +9,7 @@ import inspect
 from pathlib import Path
 import sys
 import types
-import typing
-from typing import Final, Iterator, Optional, Sequence
+from typing import Final, Iterator, Sequence
 
 from dev.testing import LogicalTestFixture
 
