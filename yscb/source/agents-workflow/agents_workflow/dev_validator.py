@@ -136,10 +136,23 @@ def _validate_donor_workflow_contributes(
             steps[sid] = spec
     workflows: dict[str, WorkflowSpec] = {}
     removed_wfs: set[str] = set()
+    stripped_chain_wfs: set[str] = set()
     for wid, wspec in ws_workflows.items():
         origin = agg.provenance.origin_for(f"/workflows/{wid}")
         if origin is not None and origin.contributors == (module_id,):
             removed_wfs.add(wid)
+        elif origin is not None and module_id in origin.contributors:
+            kept_chain: list[str] = []
+            stripped_any = False
+            for c_idx, step_ref in enumerate(wspec.chain):
+                el_origin = agg.provenance.origin_for(f"/workflows/{wid}/chain/{c_idx}")
+                if el_origin is not None and el_origin.contributors == (module_id,):
+                    stripped_any = True
+                else:
+                    kept_chain.append(step_ref)
+            if stripped_any:
+                stripped_chain_wfs.add(wid)
+            workflows[wid] = WorkflowSpec(title=wspec.title, summary=wspec.summary, chain=tuple(kept_chain))
         else:
             workflows[wid] = wspec
     merged_wires: list[WireSpec] = []
@@ -148,7 +161,13 @@ def _validate_donor_workflow_contributes(
         if origin is None or origin.final_owner != module_id:
             merged_wires.append(w)
 
-    if not has_donor_decls and not removed_steps and not removed_wfs and len(merged_wires) == len(ws_wires):
+    if (
+        not has_donor_decls
+        and not removed_steps
+        and not removed_wfs
+        and not stripped_chain_wfs
+        and len(merged_wires) == len(ws_wires)
+    ):
         return
 
     donor_wf_ids: list[str] = []
@@ -174,9 +193,9 @@ def _validate_donor_workflow_contributes(
             raw_chain = wf_val.get("chain")
             chain = tuple(str(x) for x in raw_chain) if isinstance(raw_chain, (list, tuple)) else ()
             prev_wf = workflows.get(wid)
-            origin = agg.provenance.origin_for(f"/workflows/{wid}")
-            if prev_wf is not None and (origin is None or origin.final_owner != module_id):
-                eff_chain = (*prev_wf.chain, *chain)
+            if prev_wf is not None:
+                prev_set = set(prev_wf.chain)
+                eff_chain = (*prev_wf.chain, *(x for x in chain if x not in prev_set))
             else:
                 eff_chain = chain
             workflows[wid] = WorkflowSpec(
@@ -213,7 +232,7 @@ def _validate_donor_workflow_contributes(
 
     targets_to_flatten: list[str] = list(dict.fromkeys(donor_wf_ids))
     has_global_wire = any("*" in w.scope for w in donor_wires)
-    if has_global_wire or removed_steps or removed_wfs:
+    if has_global_wire or removed_steps or removed_wfs or stripped_chain_wfs:
         for wid in sorted(workflows.keys()):
             if wid not in targets_to_flatten:
                 targets_to_flatten.append(wid)

@@ -290,6 +290,13 @@ def eval_macro_slot(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroEv
     return MacroEvalResult(values=vals, diagnostics=tuple(diags))
 
 
+def _is_uri_under_root(uri: Optional[SemanticUri], root: SemanticUri) -> bool:
+    """Return True iff uri equals root or is a descendant path under root."""
+    if uri is None:
+        return False
+    return uri == root or (uri.scheme == root.scheme and uri.rel_path.startswith(f"{root.rel_path}/"))
+
+
 def eval_macro_include(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroEvalResult:
     """Stage 1 include macro: inline a VFS Markdown fragment."""
     vals: dict[str, str] = {}
@@ -307,7 +314,7 @@ def eval_macro_include(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> Macr
                 parsed = d_root
             elif parsed.rel_path.startswith(f"{d_mod}/"):
                 parsed = d_root.join(parsed.rel_path[len(d_mod) + 1 :])
-            elif parsed.rel_path.startswith("@/"):
+            elif parsed.rel_path.startswith("@/") and _is_uri_under_root(it.source_uri, d_root):
                 parsed = d_root.join(parsed.rel_path[2:])
         try:
             inc_txt = vfs_read_text_cached(mctx.ctx, parsed)
@@ -680,17 +687,7 @@ def eval_macro_path(
                     check_u = d_root
                 elif parsed_u.rel_path.startswith(f"{d_mod}/"):
                     check_u = d_root.join(parsed_u.rel_path[len(d_mod) + 1 :])
-                elif (
-                    parsed_u.rel_path.startswith("@/")
-                    and it.source_uri is not None
-                    and (
-                        it.source_uri == d_root
-                        or (
-                            it.source_uri.scheme == d_root.scheme
-                            and it.source_uri.rel_path.startswith(f"{d_root.rel_path}/")
-                        )
-                    )
-                ):
+                elif parsed_u.rel_path.startswith("@/") and _is_uri_under_root(it.source_uri, d_root):
                     sub = parsed_u.rel_path[2:]
                     check_u = d_root.join(sub)
                     phys_u = SemanticUri("module", f"{d_mod}/{sub}")

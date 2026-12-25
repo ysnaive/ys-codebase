@@ -365,6 +365,129 @@ class TestMacroParserLogic(LogicalTestFixture):
         self.assertEqual(res.values["c1"], "yscb/.modules/fresh/docs/guide.md")
         self.assertEqual(res.values["c2"], "yscb/.modules/fresh/assets/a.txt")
 
+    def test_w6_dev_validator_multi_contrib_chain_and_include_guard(self) -> None:
+        """Verify W6-BUG-03 (per-element chain strip on multi-contributor workflows) and W6-BUG-04 (eval_macro_include @/ guard)."""
+        from core.surface.sdk import SemanticUri
+        from yscb.agents_workflow.sdk import AwConfig, MacroCallItem, MacroEvalRequest, StepSpec, WorkflowSpec
+        from agents_workflow.builtins_macros import BuiltinMacroContext, eval_macro_include
+        from agents_workflow.dev_validator import DevCheckFinding, _validate_donor_workflow_contributes
+
+        class _Origin:
+            def __init__(self, owner: str, contributors: tuple[str, ...]) -> None:
+                self.final_owner = owner
+                self.contributors = contributors
+
+        class _Prov:
+            def __init__(self, origins: dict[str, _Origin]) -> None:
+                self._origins = origins
+
+            def origin_for(self, ptr: str) -> object:
+                return self._origins.get(ptr)
+
+        class _Agg:
+            def __init__(self) -> None:
+                self._pts: dict[str, object] = {
+                    "steps": {
+                        "base.s1": StepSpec(title="S1", summary="Base"),
+                        "demo.s2": StepSpec(title="S2", summary="Demo"),
+                        "extra.s3": StepSpec(title="S3", summary="Extra"),
+                    },
+                    "workflows": {
+                        "shared.wf": WorkflowSpec(title="Shared", summary="", chain=("base.s1", "demo.s2", "extra.s3")),
+                    },
+                    "wires": (),
+                }
+                self.provenance = _Prov(
+                    {
+                        "/steps/base.s1": _Origin("base", ("base",)),
+                        "/steps/demo.s2": _Origin("demo", ("demo",)),
+                        "/steps/extra.s3": _Origin("extra", ("extra",)),
+                        "/workflows/shared.wf": _Origin("extra", ("base", "demo", "extra")),
+                        "/workflows/shared.wf/chain/0": _Origin("base", ("base",)),
+                        "/workflows/shared.wf/chain/1": _Origin("demo", ("demo",)),
+                        "/workflows/shared.wf/chain/2": _Origin("extra", ("extra",)),
+                    }
+                )
+
+            def has_point(self, name: str) -> bool:
+                return name in self._pts
+
+            def decode_point(self, name: str, _tp: object) -> object:
+                return self._pts[name]
+
+        class _Ctx:
+            def load_contributes(self) -> _Agg:
+                return _Agg()
+
+        # Re-validating demo with its own chain ["demo.s2"] MUST NOT duplicate demo.s2 or drop base.s1 / extra.s3
+        findings_ok: list[DevCheckFinding] = []
+        _validate_donor_workflow_contributes(
+            _Ctx(),
+            "demo",
+            {
+                "steps": {"demo.s2": {"title": "S2", "summary": "Demo"}},
+                "workflows": {"shared.wf": {"title": "Shared", "chain": ["demo.s2"]}},
+            },
+            findings_ok,
+        )
+        self.assertEqual(findings_ok, [])
+
+        # W6-BUG-04: eval_macro_include only remaps module://@/ for source_uri under donor root
+        class _IncVfs:
+            def read_text(self, uri: SemanticUri) -> str:
+                if str(uri) == "module.source://fresh/frag.md":
+                    return "donor-frag"
+                raise FileNotFoundError(str(uri))
+
+        class _IncCtx:
+            vfs = _IncVfs()
+
+        d_root = SemanticUri("module.source", "fresh")
+        mctx = BuiltinMacroContext(
+            ctx=_IncCtx(),  # type: ignore[arg-type]
+            aw_config=AwConfig(),
+            tokens={},
+            inserts=(),
+            insert_owners=(),
+            targets={},
+            skills={},
+            live_skills=frozenset(),
+            eff_skill_names={},
+            locale_def_keys=frozenset(),
+            locale_dialect_keys={},
+            donor_uri_remap=("fresh", d_root),
+        )
+        res = eval_macro_include(
+            mctx,
+            MacroEvalRequest(
+                macro_name="include",
+                stage="stage1",
+                items=(
+                    MacroCallItem(
+                        call_id="own",
+                        source_uri=d_root.join("skills/s/SKILL.md"),
+                        output_uri=SemanticUri("project", ".agents/skills/s/SKILL.md"),
+                        active_targets=("antigravity",),
+                        enclosing_region="prose",
+                        line=1,
+                        args=("module://@/frag.md",),
+                    ),
+                    MacroCallItem(
+                        call_id="foreign",
+                        source_uri=SemanticUri("module", "other/skills/s/SKILL.md"),
+                        output_uri=SemanticUri("project", ".agents/skills/s/SKILL.md"),
+                        active_targets=("antigravity",),
+                        enclosing_region="prose",
+                        line=2,
+                        args=("module://@/frag.md",),
+                    ),
+                ),
+            ),
+        )
+        self.assertEqual(res.values.get("own"), "donor-frag")
+        self.assertNotIn("foreign", res.values)
+        self.assertTrue(any(d.call_id == "foreign" for d in res.diagnostics))
+
 
 class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
     """End-to-end sandbox tests for 2-stage compilation, multi-host release, soft-unmerge, and gates."""
@@ -798,13 +921,15 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
         skill_dir.mkdir(parents=True, exist_ok=True)
         skill_src = skill_dir / "SKILL.md"
         skill_src.write_text(
-            "---\nname: fast-skill\ndescription: Fast fingerprint skill.\n---\n# Fast v1\n",
+            "---\nname: fast-skill\ndescription: Fast fingerprint skill.\n---\n# Fast v1\n"
+            "@{if.begin}(config=\"core:idle_timeout_sec\", value=300)\nDefaultTimeout\n@{if.else}()\nCustomTimeout\n@{if.end}()\n",
             encoding="utf-8",
         )
         (cfg_aw / "contribute.json").write_text(
             json.dumps({"skills": {"fast-skill": {"source": "config://agents-workflow/skills/fast-skill"}}}),
             encoding="utf-8",
         )
+        self.set_module_config("core", {"idle_timeout_sec": 300}, local=False)
         self.set_module_config("agents-workflow", {"release_targets": ["antigravity"]}, local=False)
         release_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
         manifest_path = self.sandbox.yscb_root / "storage.local" / "agents-workflow" / "release_manifest.json"
@@ -817,6 +942,7 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
             self.assertTrue(out_skill.is_file())
             manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertTrue(bool(manifest_doc.get("source_fingerprint")))
+            self.assertIn("core", manifest_doc.get("config_fingerprints", {}))
             m1_stat = manifest_path.stat()
 
             # 2nd run with unchanged sources & outputs short-circuits with zero writes and no manifest rewrite
@@ -825,6 +951,14 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
             self.assertEqual(r2.written, ())
             self.assertIn("project://.agents/skills/fast-skill/SKILL.md", r2.unchanged)
             self.assertEqual(manifest_path.stat().st_mtime_ns, m1_stat.st_mtime_ns)
+
+            # W6-BUG-02: cross-module config.local:// override invalidates short-circuit and recompiles
+            self.assertIn("DefaultTimeout", out_skill.read_text(encoding="utf-8"))
+            self.set_module_config("core", {"idle_timeout_sec": 900}, local=True)
+            r2b = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=False)))
+            self.assertTrue(r2b.ok)
+            self.assertIn("project://.agents/skills/fast-skill/SKILL.md", r2b.written)
+            self.assertIn("CustomTimeout", out_skill.read_text(encoding="utf-8"))
 
             # Deleting an output file bypasses short-circuit and self-heals immediately
             out_skill.chmod(0o644)

@@ -113,6 +113,7 @@ class CompiledWorkspaceBundle:
     diagnostics: tuple[MacroDiagnostic, ...]
     skill_descriptions: Mapping[str, str] = field(default_factory=dict)
     included_uris: tuple[str, ...] = ()
+    config_fingerprints: Mapping[str, str] = field(default_factory=dict)
 
 
 _REGION_PRIORITY: Final[dict[str, int]] = {
@@ -1028,6 +1029,14 @@ def _canonical_json(val: object) -> str:
     )
 
 
+def compute_config_fingerprint(
+    eff: Mapping[str, JsonValue],
+    sc: Optional[Mapping[str, JsonValue]],
+) -> str:
+    """Compute a deterministic SHA-256 fingerprint for a module's live effective config and schema."""
+    return hashlib.sha256(_canonical_json((eff, sc)).encode("utf-8")).hexdigest()
+
+
 def _is_donor_metadata_equivalent(
     ctx: TaskContext,
     base_state: _LoadedPackagingState,
@@ -1535,6 +1544,10 @@ def _compile_all_tiers(
 
     if recorded_configs is not None:
         recorded_configs.update(final_mctx.config_cache)
+    config_fingerprints = {
+        mod_id: compute_config_fingerprint(eff, sc)
+        for mod_id, (eff, sc) in sorted(final_mctx.config_cache.items())
+    }
 
     return CompiledWorkspaceBundle(
         artifacts=tuple(sorted(artifacts, key=lambda a: (a.tier, str(a.output_uri)))),
@@ -1545,6 +1558,7 @@ def _compile_all_tiers(
         diagnostics=tuple(diags),
         skill_descriptions=skill_descriptions,
         included_uris=tuple(sorted(s1_mctx.included_uris)),
+        config_fingerprints=config_fingerprints,
     )
 
 

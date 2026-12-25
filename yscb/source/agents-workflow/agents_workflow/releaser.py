@@ -20,12 +20,14 @@ from core.surface.sdk.advanced import JsonValue
 from yscb.agents_workflow.sdk import AwConfig
 
 from ._cli_dtos import ReleaseReport as ReleaseReport
+from .builtins_macros import inspect_module_config_live
 from .compiler import (
     CompiledFileArtifact,
     CompiledWorkspaceBundle,
     _LoadedPackagingState,
     _load_packaging_state,
     compile_workspace_bundle,
+    compute_config_fingerprint,
 )
 
 MANIFEST_URI: Final[SemanticUri] = SemanticUri("storage.local", "agents-workflow/release_manifest.json")
@@ -149,8 +151,7 @@ def _collect_source_uris(
         for ep in tspec.entries:
             if not ep.source.startswith("standard://"):
                 uris.add(ep.source)
-    for root_s in ("config://", "config.local://"):
-        _collect_vfs_files_safe(ctx, SemanticUri.parse(root_s), recursive=True, out=uris)
+    _collect_vfs_files_safe(ctx, SemanticUri.parse("config://"), recursive=True, out=uris)
     try:
         mod_root = SemanticUri.parse("module://")
         if ctx.vfs.exists(mod_root):
@@ -364,12 +365,14 @@ def _try_short_circuit_release(
     prev_files = prev_doc.get("files")
     prev_sources = prev_doc.get("source_files")
     prev_targets = prev_doc.get("active_targets")
+    prev_cfg_fps = prev_doc.get("config_fingerprints")
     if (
         type(prev_fp) is not str
         or not prev_fp
         or not isinstance(prev_files, Mapping)
         or not isinstance(prev_sources, Mapping)
         or not isinstance(prev_targets, list)
+        or not isinstance(prev_cfg_fps, Mapping)
     ):
         return None
 
@@ -386,6 +389,13 @@ def _try_short_circuit_release(
     cur_fp = _compute_meta_fingerprint(ctx, aw_cfg, state, cur_source_uris)
     if cur_fp != prev_fp or len(prev_sources) != len(cur_source_uris):
         return None
+
+    for mod_id_raw, expected_fp in prev_cfg_fps.items():
+        if type(mod_id_raw) is not str or type(expected_fp) is not str:
+            return None
+        live_eff, live_sc = inspect_module_config_live(ctx, mod_id_raw)
+        if compute_config_fingerprint(live_eff, live_sc) != expected_fp:
+            return None
 
     for uri_str in cur_source_uris:
         prev_src = prev_sources.get(uri_str)
@@ -610,6 +620,7 @@ def materialize_workspace_bundle(
             "schema_version": _MANIFEST_SCHEMA_VERSION,
             "written_at_ns": time.time_ns(),
             "source_fingerprint": source_fp,
+            "config_fingerprints": dict(bundle.config_fingerprints),
             "included_uris": list(bundle.included_uris),
             "warnings": list(warnings),
             "active_targets": list(bundle.active_targets),
