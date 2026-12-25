@@ -323,14 +323,14 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertFalse(q_fresh.value.is_stale)
             self.assertEqual([n.name for n in q_fresh.value.nodes], ["bulk_fn_6"])
 
-            # ast.clean requires GATED approval & removes DB cleanly, resets cursors, and status reports db_exists=False
-            cl_denied = cli.call(AST_CLEAN_REF, CleanInput(), force_cold=True)
-            self.assertFalse(cl_denied.ok)
+            # ast.clean is CONDITIONAL + COLD_ONLY: runs directly with force_cold=True without GATED approval_scope
+            idx_doc = json.loads((self.sandbox.yscb_root / ".modules" / "ast" / "tasks.index.json").read_text(encoding="utf-8"))
+            clean_entry = next(t for t in idx_doc["tasks"] if t["task_id"] == "ast.clean")
+            self.assertEqual(clean_entry["security_tier"], "conditional")
             cl = cli.call(
                 AST_CLEAN_REF,
                 CleanInput(),
                 force_cold=True,
-                approval_scope=frozenset({TaskId("ast.clean")}),
             )
             self.assertTrue(cl.ok and cl.value is not None, f"clean failed: {cl}")
             self.assertTrue(cl.value.db_removed)

@@ -255,7 +255,7 @@ class KnowledgeDbModule(Module):
         cli="clean",
         name="clean",
         summary="Clean index.db entirely or unlink a single doc space.",
-        security=SecurityTier.GATED,
+        security=SecurityTier.CONDITIONAL,
         dispatch_mode=DispatchMode.COLD_ONLY,
         lock="kdb:db",
         concurrency=ConcurrencyMode.PREEMPT,
@@ -272,16 +272,49 @@ class KnowledgeDbModule(Module):
     @task(
         cli="means",
         name="means",
-        summary="Look up domain term definition, bidirectional synonyms, aliases, and related terms.",
+        summary="Look up one or more domain term definitions, bidirectional synonyms, aliases, and related terms.",
         security=SecurityTier.SAFE,
         dispatch_mode=DispatchMode.HYBRID,
         lock=None,
         concurrency=ConcurrencyMode.PARALLEL,
     )
     def means(self, req: MeansInput, ctx: TaskContext) -> MeansOutput:
+        clean_terms = tuple(t.strip() for t in req.terms if t and t.strip())
+        if not clean_terms:
+            raise YscbError(
+                ErrorCode.CODEC_VALIDATION_FAILED,
+                "請至少提供一個查詢術語（例：yscb kdb means \"TermA\" \"TermB\"）。",
+            )
         lex = self._load_merged_lexicon(ctx)
-        exact_m, rel_m = lex.lookup_means(req.term, exact=req.exact)
-        return MeansOutput(query=req.term, exact_matches=exact_m, related_matches=rel_m)
+        exact_list: list[LexiconEntry] = []
+        exact_seen: set[str] = set()
+        rel_candidates: list[LexiconEntry] = []
+        unmatched: list[str] = []
+        for q_term in clean_terms:
+            ex_m, rl_m = lex.lookup_means(q_term, exact=req.exact)
+            if not ex_m and not rl_m:
+                if q_term not in unmatched:
+                    unmatched.append(q_term)
+                continue
+            for ent in ex_m:
+                nk = normalize_term_key(ent.term)
+                if nk not in exact_seen:
+                    exact_seen.add(nk)
+                    exact_list.append(ent)
+            rel_candidates.extend(rl_m)
+        rel_list: list[LexiconEntry] = []
+        rel_seen: set[str] = set(exact_seen)
+        for ent in rel_candidates:
+            nk = normalize_term_key(ent.term)
+            if nk not in rel_seen:
+                rel_seen.add(nk)
+                rel_list.append(ent)
+        return MeansOutput(
+            queries=clean_terms,
+            exact_matches=tuple(exact_list),
+            related_matches=tuple(rel_list),
+            unmatched_terms=tuple(unmatched),
+        )
 
     @task(
         cli=("lexicon", "list"),
@@ -633,7 +666,12 @@ class KnowledgeDbModule(Module):
         )
         if report.error_count > 0:
             repo.stamp_docs_check_gen(0)
-            gate_issues = tuple(
+            err_items = sorted(
+                (iss for iss in report.issues if iss.severity.value == "error"),
+                key=lambda i: (i.file_path, i.line),
+            )
+            cap = cfg.max_rendered_issues if cfg.max_rendered_issues > 0 else 25
+            rendered_issues = [
                 AwPlanGateIssue(
                     file=iss.file_path,
                     line=iss.line,
@@ -641,13 +679,22 @@ class KnowledgeDbModule(Module):
                     message=iss.message,
                     fix_hint=iss.fix_hint or "請修正文檔標頭、source_paths 或相對連結後執行 'yscb aw plan check'。",
                 )
-                for iss in report.issues
-                if iss.severity.value == "error"
-            )
+                for iss in err_items[:cap]
+            ]
+            omitted_cnt = len(err_items) - len(rendered_issues)
+            if omitted_cnt > 0:
+                rendered_issues.append(
+                    AwPlanGateIssue(
+                        file="docs/",
+                        category="DOCS_CHECK_FOLDED",
+                        message=f"... 另有 {omitted_cnt} 項錯誤已摺疊（全倉共 {report.error_count} 項錯誤）",
+                        fix_hint="請執行 'yscb kdb docs check [path_prefix...]' 分目錄檢視完整明細。",
+                    )
+                )
             return AwPlanGateResult(
                 status="FAIL",
                 summary=f"檢出 {report.error_count} 項託管文檔連結或錨點錯誤",
-                issues=gate_issues,
+                issues=tuple(rendered_issues),
             )
 
         repo.stamp_docs_check_gen(

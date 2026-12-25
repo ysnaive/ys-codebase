@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import re
 import stat
 import threading
 from types import MappingProxyType
@@ -1472,6 +1473,73 @@ def _ctb_validate_core_builtin_extras(
             filtered_schemes[scheme_key] = spec_val
         if changed_schemes:
             out_points["uri_schemes"] = filtered_schemes
+
+    raw_gated_rules = out_points.get("gated_allow_rules")
+    if isinstance(raw_gated_rules, Mapping):
+        filtered_gated_rules: dict[str, JsonValue] = {}
+        changed_gated_rules = False
+        ex_gated_map = existing_merged.get("gated_allow_rules") if isinstance(existing_merged, Mapping) else None
+        for rule_key, rule_val in raw_gated_rules.items():
+            if isinstance(rule_val, Mapping):
+                rule_ptr = ctb_join_pointer("/gated_allow_rules", rule_key)
+                has_existing_rule = (
+                    is_project_override
+                    and isinstance(ex_gated_map, Mapping)
+                    and rule_key in ex_gated_map
+                )
+                pat_val = rule_val.get("pattern")
+                if pat_val is None:
+                    if not has_existing_rule:
+                        changed_gated_rules = True
+                        issues.append(
+                            ValidationIssue(
+                                severity=severity,
+                                source_label=source_label,
+                                json_pointer=rule_ptr,
+                                message=f"gated_allow_rules entry '{rule_key}' must specify a non-empty 'pattern' regex.",
+                            )
+                        )
+                        continue
+                else:
+                    if type(pat_val) is not str or not pat_val.strip():
+                        changed_gated_rules = True
+                        issues.append(
+                            ValidationIssue(
+                                severity=severity,
+                                source_label=source_label,
+                                json_pointer=ctb_join_pointer(rule_ptr, "pattern"),
+                                message=f"gated_allow_rules entry '{rule_key}' pattern must be a non-empty string.",
+                            )
+                        )
+                        continue
+                    try:
+                        _ = re.compile(pat_val)
+                    except re.error as exc:
+                        changed_gated_rules = True
+                        issues.append(
+                            ValidationIssue(
+                                severity=severity,
+                                source_label=source_label,
+                                json_pointer=ctb_join_pointer(rule_ptr, "pattern"),
+                                message=f"Invalid regex pattern in gated_allow_rules '{rule_key}': {exc}",
+                            )
+                        )
+                        continue
+                en_val = rule_val.get("enabled")
+                if en_val is not None and type(en_val) is not bool:
+                    changed_gated_rules = True
+                    issues.append(
+                        ValidationIssue(
+                            severity=severity,
+                            source_label=source_label,
+                            json_pointer=ctb_join_pointer(rule_ptr, "enabled"),
+                            message=f"gated_allow_rules entry '{rule_key}' enabled must be a boolean.",
+                        )
+                    )
+                    continue
+            filtered_gated_rules[rule_key] = rule_val
+        if changed_gated_rules:
+            out_points["gated_allow_rules"] = filtered_gated_rules
 
     if donor_module is not None and "locales" in out_points:
         raw_loc_ptrs = out_points["locales"]

@@ -57,7 +57,10 @@ class LexiconEntry:
 class MeansInput:
     """Input DTO for knowledge-db.means / CLI 'yscb kdb means'."""
 
-    term: Annotated[str, Arg(summary="Domain term, concept name, or acronym to look up")]
+    terms: Annotated[
+        tuple[str, ...],
+        Arg(name="term", summary="One or more domain terms, concept names, or acronyms to look up"),
+    ] = ()
     exact: Annotated[
         bool,
         Option(summary="Match normalized term/synonym/alias keys only without substring fallback"),
@@ -65,19 +68,19 @@ class MeansInput:
 
 
 @dataclass(frozen=True, slots=True)
-class MeansOutput(HumanRenderable, ExitCodeProvider):
-    """Output DTO for knowledge-db.means."""
+class MeansOutput(HumanRenderable):
+    """Output DTO for knowledge-db.means (returns exit 0 even on 0 matches for safe CLI chaining)."""
 
-    query: str
+    queries: tuple[str, ...]
     exact_matches: tuple[LexiconEntry, ...]
     related_matches: tuple[LexiconEntry, ...] = ()
+    unmatched_terms: tuple[str, ...] = ()
 
-    def exit_code(self) -> int:
-        return 0 if (self.exact_matches or self.related_matches) else 1
+    @property
+    def query(self) -> str:
+        return self.queries[0] if self.queries else ""
 
     def render_text(self) -> str:
-        if not self.exact_matches and not self.related_matches:
-            return f"[knowledge-db] 詞典未收錄術語: {self.query!r}（可使用 'yscb ast grep' 搜尋工作區關鍵詞）"
         lines: list[str] = []
         for entry in (*self.exact_matches, *self.related_matches):
             lines.append(f"=== {entry.term} [{entry.source}] ===")
@@ -89,6 +92,10 @@ class MeansOutput(HumanRenderable, ExitCodeProvider):
                 lines.append(f"  別名: {', '.join(entry.aliases)}")
             if entry.related:
                 lines.append(f"  關聯詞: {', '.join(entry.related)}")
+        if self.unmatched_terms or (not self.exact_matches and not self.related_matches):
+            miss_list = self.unmatched_terms or self.queries
+            miss_disp = ", ".join(repr(t) for t in miss_list)
+            lines.append(f"[knowledge-db] 詞典未收錄術語: {miss_disp}（可使用 'yscb ast grep' 搜尋工作區關鍵詞）")
         return "\n".join(lines)
 
 

@@ -54,6 +54,7 @@ if TYPE_CHECKING:
         GlobalCliFlags,
         build_cli_command_tree,
         extract_global_flags,
+        format_canonical_cli_command,
         resolve_cli_invocation,
     )
 
@@ -91,6 +92,7 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "detect_caller_mode": "core.surface.cli.caller_mode",
         "evaluate_security_gate": "core.surface.cli.approval",
         "extract_global_flags": "core.surface.cli.parser",
+        "format_canonical_cli_command": "core.surface.cli.parser",
         "main": "core.surface.cli.entrypoint",
         "register_cli_kernel_factory": "core.surface.cli.entrypoint",
         "render_task_help": "core.surface.cli.help_renderer",
@@ -142,6 +144,7 @@ __all__: tuple[str, ...] = (
     "detect_caller_mode",
     "evaluate_security_gate",
     "extract_global_flags",
+    "format_canonical_cli_command",
     "main",
     "register_cli_kernel_factory",
     "render_task_help",

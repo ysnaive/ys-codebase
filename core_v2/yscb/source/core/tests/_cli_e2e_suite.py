@@ -100,6 +100,7 @@ from core.surface.cli import (
     detect_caller_environment,
     GlobalCliFlags,
     extract_global_flags,
+    format_canonical_cli_command,
     main as cli_main,
     resolve_cli_invocation,
 )
@@ -2184,7 +2185,7 @@ def _verify_yscb_e2e_lifecycle(tmp_root: Path) -> None:
     check(cp_banner_json.returncode == 9 and json.loads(cp_banner_json.stdout)["value"]["headline"] == "v1.0.0.0")
 
     cp_clist = _run_yscb_subproc(host_dir, ["contributes", "list", "core", "--json", "--cold"])
-    check(cp_clist.returncode == 0 and set(json.loads(cp_clist.stdout)["value"]["data"]["core"]) == {"locales", "spaces", "uri_schemes"})
+    check(cp_clist.returncode == 0 and set(json.loads(cp_clist.stdout)["value"]["data"]["core"]) == {"gated_allow_rules", "locales", "spaces", "uri_schemes"})
     cp_ccheck_ok = _run_yscb_subproc(host_dir, ["contributes", "check", "--json", "--cold"])
     check(cp_ccheck_ok.returncode == 0 and json.loads(cp_ccheck_ok.stdout)["value"]["data"]["ok"] is True)
     cp_cinsp = _run_yscb_subproc(host_dir, ["contributes", "inspect", "core", "--provenance", "--json", "--cold"])
@@ -11547,6 +11548,183 @@ def _verify_shared_alias_cli_routing(suite_dir: Path) -> None:
     _verify_shared_alias_family_and_help(suite_dir)
     _verify_shared_alias_anti_hijack_and_symmetric_collisions()
     _verify_shared_alias_root_defaults()
+
+
+def _verify_gated_allow_rules_and_canonical_cli(suite_dir: Path) -> None:
+    """Verify canonical CLI formatting, anti-spoofing quoting, contributed gated_allow_rules, config patterns, and CRITICAL immunity."""
+    @dataclass(frozen=True)
+    class _DeployIn:
+        specs: Annotated[tuple[str, ...], Arg(name="spec")]
+        force: Annotated[bool, Option(short="f")] = False
+        offline: Annotated[bool, Option()] = False
+        ignore_sha256: Annotated[bool, Option()] = False
+        note: Annotated[str, Option()] = ""
+
+    class _AllowDemoMod(Module):
+        id = "allowdemo"
+        description = "Demo gated allowlist module"
+
+        @task(cli="deploy", name="deploy", summary="Deploy specs", security=SecurityTier.GATED)
+        def deploy(self, req: _DeployIn, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return f"DEPLOYED:{','.join(req.specs)}:force={req.force}"
+
+        @task(cli="wipe", name="wipe", summary="Critical wipe", security=SecurityTier.CRITICAL)
+        def wipe(self, ctx: TaskContext) -> str:
+            _ = (self, ctx)
+            return "WIPED"
+
+    ws = suite_dir / "gated_allow_ws"
+    host_p = ws / "host"
+    root_p = ws / "yscb"
+    (root_p / ".modules" / "allowdemo" / "contributes").mkdir(parents=True, exist_ok=True)
+    (root_p / ".cache").mkdir(parents=True, exist_ok=True)
+    host_p.mkdir(parents=True, exist_ok=True)
+    idx = compile_tasks_index(_AllowDemoMod)
+    (root_p / ".modules" / "allowdemo" / "manifest.json").write_text(
+        json.dumps({"id": "allowdemo", "version": "1.0.0.0", "description": "Demo"}), encoding="utf-8"
+    )
+    (root_p / ".modules" / "allowdemo" / "tasks.index.json").write_text(
+        json.dumps(idx.to_json_dict()), encoding="utf-8"
+    )
+    (root_p / ".modules" / "allowdemo" / "contributes" / "core.json").write_text(
+        json.dumps({
+            "gated_allow_rules": {
+                "allowdemo.local_build": {
+                    "pattern": r"^allowdemo deploy(?: [a-z0-9_-]+@build)+(?: --force)?(?: --offline)?$",
+                    "description": "Allow local @build deploy",
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    indices = (idx,)
+    r1 = resolve_cli_invocation(extract_global_flags(["--cold", "--json", "allowdemo", "deploy", "-f", "ast@build", "kdb@build"], indices), indices)
+    assert r1.task_entry is not None
+    c1 = format_canonical_cli_command(r1.node.canonical_path, r1.task_entry, r1.normalized_input)
+    check(c1 == "allowdemo deploy ast@build kdb@build --force", f"Unexpected canonical CLI: {c1!r}")
+    r_spoof = resolve_cli_invocation(
+        extract_global_flags(["allowdemo", "deploy", "ast@build", "--note=--force --offline", "--", "--offline"], indices),
+        indices,
+    )
+    assert r_spoof.task_entry is not None
+    c_spoof = format_canonical_cli_command(r_spoof.node.canonical_path, r_spoof.task_entry, r_spoof.normalized_input)
+    check(
+        c_spoof == 'allowdemo deploy ast@build "--offline" --note="--force --offline"',
+        f"Expected anti-spoof quoting in canonical CLI: {c_spoof!r}",
+    )
+
+    host_hp, root_hp = HostPath(host_p), HostPath(root_p)
+    agent_env = {"YSCB_TEST_SANDBOX": "1", "ANTIGRAVITY_SESSION": "1"}
+    real_kf = lambda h, r, _c: WorkspaceKernelFactory.create(h, r, force_cold=True, extra_modules=(_AllowDemoMod(),))
+
+    # 1) Contributed gated_allow_rules passes matching @build in 1 turn through real RuntimeDispatcher Stage 1!
+    out_ok = _MockTtyOutput(is_tty=False)
+    rc_ok = cli_main(
+        ["allowdemo", "deploy", "-f", "ast@build", "--json"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env=agent_env,
+        stdout_stream=out_ok,
+        stderr_stream=_MockTtyOutput(is_tty=False),
+        kernel_factory=real_kf,
+        builtin_indices=indices,
+        install_signal_guard=False,
+    )
+    ok_doc = json.loads(out_ok.getvalue())
+    check(
+        rc_ok == 0 and ok_doc.get("ok") is True and ok_doc.get("value") == "DEPLOYED:ast@build:force=True",
+        f"Expected contributed allow rule to pass real Stage 1 gate: rc={rc_ok} out={out_ok.getvalue()!r}",
+    )
+
+    # 2) Non-matching args (--ignore-sha256 or non-@build spec) still blocked with exit 4 & shows Command:
+    out_blk = _MockTtyOutput(is_tty=False)
+    rc_blk = cli_main(
+        ["allowdemo", "deploy", "ast@build", "--ignore-sha256", "--json"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env=agent_env,
+        stdout_stream=out_blk,
+        stderr_stream=_MockTtyOutput(is_tty=False),
+        kernel_factory=real_kf,
+        builtin_indices=indices,
+        install_signal_guard=False,
+    )
+    blk_msg = str(json.loads(out_blk.getvalue()).get("error", {}).get("message", ""))
+    check(rc_blk == 4 and "Command: allowdemo deploy ast@build --ignore-sha256" in blk_msg, f"Expected block with canonical Command: {blk_msg!r}")
+
+    # 3) Project contribute.json disabling rule -> blocked; config.local gated_allow_patterns -> allowed; CRITICAL never bypassed!
+    (root_p / "config" / "core").mkdir(parents=True, exist_ok=True)
+    (root_p / "config" / "core" / "contribute.json").write_text(
+        json.dumps({"gated_allow_rules": {"allowdemo.local_build": {"enabled": False}}}), encoding="utf-8"
+    )
+    rc_dis = cli_main(
+        ["allowdemo", "deploy", "-f", "ast@build", "--json"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env=agent_env,
+        stdout_stream=_MockTtyOutput(is_tty=False),
+        stderr_stream=_MockTtyOutput(is_tty=False),
+        kernel_factory=real_kf,
+        builtin_indices=indices,
+        install_signal_guard=False,
+    )
+    check(rc_dis == 4, f"Expected project enabled=False override to re-gate command: rc={rc_dis}")
+
+    (root_p / "config.local" / "core").mkdir(parents=True, exist_ok=True)
+    (root_p / "config.local" / "core" / "config.local.json").write_text(
+        json.dumps({"security": {"gated_allow_patterns": [r"^allowdemo (?:deploy ast@build --force|wipe)$"]}}),
+        encoding="utf-8",
+    )
+    rc_loc = cli_main(
+        ["allowdemo", "deploy", "-f", "ast@build", "--json"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env=agent_env,
+        stdout_stream=_MockTtyOutput(is_tty=False),
+        stderr_stream=_MockTtyOutput(is_tty=False),
+        kernel_factory=real_kf,
+        builtin_indices=indices,
+        install_signal_guard=False,
+    )
+    rc_crit = cli_main(
+        ["allowdemo", "wipe", "--json"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env=agent_env,
+        stdout_stream=_MockTtyOutput(is_tty=False),
+        stderr_stream=_MockTtyOutput(is_tty=False),
+        kernel_factory=real_kf,
+        builtin_indices=indices,
+        install_signal_guard=False,
+    )
+    check(rc_loc == 0 and rc_crit == 4, f"Expected local pattern allow on GATED (rc={rc_loc}) and CRITICAL immunity (rc={rc_crit})")
+
+    # 4) Corrupt regex in config fails closed; invalid regex in contributes caught by ContributesAggregator.validate_all
+    (root_p / "config.local" / "core" / "config.local.json").write_text(
+        json.dumps({"security": {"gated_allow_patterns": ["[unclosed"]}}), encoding="utf-8"
+    )
+    rc_bad_re = cli_main(
+        ["allowdemo", "deploy", "-f", "ast@build", "--json"],
+        host_dir=host_hp,
+        yscb_root=root_hp,
+        env=agent_env,
+        stdout_stream=_MockTtyOutput(is_tty=False),
+        stderr_stream=_MockTtyOutput(is_tty=False),
+        kernel_factory=real_kf,
+        builtin_indices=indices,
+        install_signal_guard=False,
+    )
+    check(rc_bad_re == 4, f"Corrupt regex in security.gated_allow_patterns must fail closed: rc={rc_bad_re}")
+    from core.metadata.contributes import ContributesAggregator, core_builtin_extension_points, discover_installed_manifests_map
+    agg_chk = ContributesAggregator(
+        yscb_root=root_hp,
+        manifests=tuple(discover_installed_manifests_map(root_hp).values()),
+        live_specs={ModuleId("core"): core_builtin_extension_points()},
+    )
+    bad_rep = agg_chk.validate_donor_file("project", ModuleId("core"), {"gated_allow_rules": {"bad": {"pattern": "[unclosed"}}}, strict=True)
+    check(not bad_rep.ok, "Expected ContributesAggregator to reject invalid regex in gated_allow_rules")
 
 
 __all__ = ("run_surface_cli_e2e_suite",)

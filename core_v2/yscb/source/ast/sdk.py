@@ -1020,7 +1020,7 @@ class SyncOutput(HumanRenderable):
 
 @dataclass(frozen=True, slots=True)
 class CleanInput:
-    """Input DTO for ast.clean (GATED + COLD_ONLY)."""
+    """Input DTO for ast.clean (CONDITIONAL + COLD_ONLY)."""
 
     spaces: Annotated[
         tuple[str, ...],

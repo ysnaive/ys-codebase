@@ -27,6 +27,7 @@ from core.execution.runtime import (
     ClientRoutingPolicy,
     DEFAULT_CACHE_DIRNAME,
     InvokeRequest,
+    SecurityTier,
     TaskOutcome,
     sanitize_caller_env,
 )
@@ -61,6 +62,11 @@ from core.foundation import (
     safe_exception_summary,
 )
 from core.metadata.config import ConfigStore, HostConfig, ReleaseUrgency, parse_locale_chain_tokens
+from core.metadata.contributes import (
+    ContributesAggregator,
+    core_builtin_extension_points,
+    discover_installed_manifests_map,
+)
 from core.surface.cli.approval import ApprovalTokenStore, evaluate_security_gate
 from core.surface.cli.caller_mode import (
     CallerEnvironment,
@@ -86,6 +92,7 @@ from core.surface.cli.parser import (
     CliRouteKind,
     build_cli_command_tree,
     extract_contextual_global_flags,
+    format_canonical_cli_command,
     resolve_cli_invocation_with_tree,
 )
 from core.surface.cli.progress import CliProgressRenderer, stream_is_tty
@@ -164,13 +171,15 @@ def _lookup_env_case_insensitive(env_map: Mapping[str, str], key: str) -> str:
 
 
 class _CliSecurityPolicySnapshot:
-    """CLI安全閘門組態快照；封裝擴充Agent環境前綴、非互動審批開關、CI閘控、損毀旗標與已載入core組態字典。"""
+    """CLI安全閘門組態快照；封裝擴充Agent環境前綴、非互動審批開關、CI閘控、正則白名單、損毀旗標與已載入core組態字典。"""
     __slots__ = (
         "agent_env_prefixes",
+        "allow_contributed_gated_rules",
         "allow_noninteractive_approve",
         "ci_approve_gated",
         "corrupt_security_config",
         "core_doc",
+        "gated_allow_patterns",
     )
 
     def __init__(
@@ -180,13 +189,17 @@ class _CliSecurityPolicySnapshot:
         ci_approve_gated: bool = False,
         corrupt_security_config: bool = False,
         core_doc: Optional[Mapping[str, JsonValue]] = None,
+        allow_contributed_gated_rules: bool = True,
+        gated_allow_patterns: tuple[str, ...] = (),
     ) -> None:
-        """入擴充前綴元組、三項安全布林旗標與預載core組態 -> 保存CLI安全策略欄位供呼叫者偵測、4x3閘門與快路徑複用 -> 回None。"""
+        """入擴充前綴元組、安全布林旗標、白名單正則元組與預載core組態 -> 保存CLI安全策略欄位供呼叫者偵測與4x3閘門複用 -> 回None。"""
         self.agent_env_prefixes = agent_env_prefixes
         self.allow_noninteractive_approve = allow_noninteractive_approve
         self.ci_approve_gated = ci_approve_gated
         self.corrupt_security_config = corrupt_security_config
         self.core_doc = core_doc
+        self.allow_contributed_gated_rules = allow_contributed_gated_rules
+        self.gated_allow_patterns = gated_allow_patterns
 
 
 def _lookup_dotted_config_key(
@@ -250,6 +263,40 @@ def _read_optional_core_layer_doc(yscb_root: Optional[HostPath], *parts: str) ->
         return (True, None)
 
 
+def _extract_layer_gated_allow_patterns(layer_doc: Optional[Mapping[str, JsonValue]]) -> tuple[bool, tuple[str, ...]]:
+    """入選配組態層字典 -> 擷取並編譯校驗security.gated_allow_patterns非空正則清單 -> 回(是否損毀, 正則字串元組)。"""
+    if not isinstance(layer_doc, Mapping):
+        return (False, ())
+    cand_val: JsonValue = None
+    has_cand = False
+    if "security" in layer_doc:
+        sec_v = layer_doc["security"]
+        if isinstance(sec_v, Mapping):
+            if "gated_allow_patterns" in sec_v:
+                cand_val = sec_v["gated_allow_patterns"]
+                has_cand = True
+        else:
+            return (True, ())
+    if "security.gated_allow_patterns" in layer_doc:
+        cand_val = layer_doc["security.gated_allow_patterns"]
+        has_cand = True
+    if not has_cand:
+        return (False, ())
+    if not isinstance(cand_val, list):
+        return (True, ())
+    cleaned: list[str] = []
+    for raw_p in cand_val:
+        if type(raw_p) is not str or not raw_p.strip():
+            return (True, ())
+        pat = raw_p.strip()
+        try:
+            _ = re.compile(pat)
+        except re.error:
+            return (True, ())
+        cleaned.append(pat)
+    return (False, tuple(cleaned))
+
+
 def _load_cli_security_policy(
     store: ConfigStore,
     env_map: Mapping[str, str],
@@ -266,9 +313,20 @@ def _load_cli_security_policy(
     fallback_pfxs: tuple[str, ...] = (
         loc_pfxs if loc_pfxs is not None else (proj_pfxs if proj_pfxs is not None else ())
     )
-    host_err, _ = _read_optional_core_layer_doc(host_dir, "yscb.config.json")
-    hloc_err, _ = _read_optional_core_layer_doc(host_dir, "yscb.config.local.json")
+    host_err, host_doc = _read_optional_core_layer_doc(host_dir, "yscb.config.json")
+    hloc_err, hloc_doc = _read_optional_core_layer_doc(host_dir, "yscb.config.local.json")
     any_layer_corrupt = host_err or hloc_err or proj_err or loc_err or proj_bad or loc_bad
+
+    merged_allow_pats: list[str] = []
+    seen_pats: set[str] = set()
+    for l_doc in (host_doc, hloc_doc, proj_doc, loc_doc):
+        pat_bad, l_pats = _extract_layer_gated_allow_patterns(l_doc)
+        if pat_bad:
+            any_layer_corrupt = True
+        for p_str in l_pats:
+            if p_str not in seen_pats:
+                seen_pats.add(p_str)
+                merged_allow_pats.append(p_str)
 
     try:
         core_doc = store.get_module_dict(CORE_MODULE_ID)
@@ -276,10 +334,18 @@ def _load_cli_security_policy(
         return _CliSecurityPolicySnapshot(fallback_pfxs, False, False, True)
 
     if "security" in core_doc and not isinstance(core_doc["security"], Mapping):
-        return _CliSecurityPolicySnapshot(fallback_pfxs, False, False, True, core_doc)
+        return _CliSecurityPolicySnapshot(fallback_pfxs, False, False, True, core_doc, False, ())
     sec_map = core_doc["security"] if isinstance(core_doc.get("security"), Mapping) else {}
     raw_pfxs = _lookup_dotted_config_key(core_doc, "security.agent_env_prefixes", None)
     raw_allow = _lookup_dotted_config_key(core_doc, "security.allow_noninteractive_approve", True)
+    raw_allow_ctb = _lookup_dotted_config_key(core_doc, "security.allow_contributed_gated_rules", True)
+    if type(raw_allow_ctb) is not bool:
+        any_layer_corrupt = True
+    if not merged_allow_pats:
+        core_pat_bad, core_pats = _extract_layer_gated_allow_patterns(core_doc)
+        if core_pat_bad:
+            any_layer_corrupt = True
+        merged_allow_pats.extend(p for p in core_pats if p not in seen_pats)
     has_explicit_ci_cfg = "ci_approve_gated" in sec_map or "security.ci_approve_gated" in core_doc
     raw_ci = _lookup_dotted_config_key(core_doc, "security.ci_approve_gated", None)
 
@@ -294,13 +360,77 @@ def _load_cli_security_policy(
         pfxs = fallback_pfxs
 
     if any_layer_corrupt:
-        return _CliSecurityPolicySnapshot(pfxs, False, False, True, core_doc)
+        return _CliSecurityPolicySnapshot(pfxs, False, False, True, core_doc, False, ())
     allow_ni = raw_allow if type(raw_allow) is bool else False
+    allow_ctb = raw_allow_ctb if type(raw_allow_ctb) is bool else False
     if has_explicit_ci_cfg or raw_ci is not None:
         ci_ok = True if raw_ci is True else False
     else:
         ci_ok = env_ci_approve
-    return _CliSecurityPolicySnapshot(pfxs, allow_ni, ci_ok, False, core_doc)
+    return _CliSecurityPolicySnapshot(pfxs, allow_ni, ci_ok, False, core_doc, allow_ctb, tuple(merged_allow_pats))
+
+
+def _resolve_effective_gated_allow_patterns(
+    yscb_root: HostPath,
+    host_dir: HostPath,
+    sec_policy: _CliSecurityPolicySnapshot,
+) -> tuple[str, ...]:
+    """入雙根路徑與安全策略快照 -> 合併config正則與已安裝啟用模組之gated_allow_rules（損毀時Fail-Closed略過） -> 回正則字串元組。"""
+    if sec_policy.corrupt_security_config:
+        return ()
+    patterns: list[str] = list(sec_policy.gated_allow_patterns)
+    seen: set[str] = set(patterns)
+    if not sec_policy.allow_contributed_gated_rules:
+        return tuple(patterns)
+    ctb_err, _ = _read_optional_core_layer_doc(yscb_root, "config", "core", "contribute.json")
+    if ctb_err:
+        return tuple(patterns)
+    try:
+        host_err_m, host_doc_m = _read_optional_core_layer_doc(host_dir, "yscb.config.json")
+        if host_err_m:
+            return tuple(patterns)
+        allowed_mods: Optional[frozenset[str]] = None
+        if isinstance(host_doc_m, Mapping):
+            raw_im = host_doc_m.get("installed_modules")
+            if isinstance(raw_im, Mapping):
+                allowed_mods = frozenset(
+                    {str(k) for k, v in raw_im.items() if type(k) is str and isinstance(v, Mapping)}
+                    | {CORE_MODULE_ID.value}
+                )
+            else:
+                allowed_mods = frozenset({CORE_MODULE_ID.value})
+        manifests_map = discover_installed_manifests_map(yscb_root)
+        if allowed_mods is not None:
+            manifests_map = {mid: mf for mid, mf in manifests_map.items() if mid.value in allowed_mods}
+        agg = ContributesAggregator(
+            yscb_root=yscb_root,
+            manifests=tuple(manifests_map.values()),
+            live_specs={CORE_MODULE_ID: core_builtin_extension_points()},
+        )
+        core_agg = agg.aggregate(CORE_MODULE_ID, strict=False)
+    except (OSError, ValueError, YscbError):
+        return tuple(patterns)
+    raw_rules = core_agg.raw_merged.get("gated_allow_rules")
+    if isinstance(raw_rules, Mapping):
+        for rule_key in sorted(raw_rules.keys()):
+            rule_obj = raw_rules[rule_key]
+            if not isinstance(rule_obj, Mapping):
+                continue
+            if rule_obj.get("enabled", True) is not True:
+                continue
+            raw_pat = rule_obj.get("pattern")
+            if type(raw_pat) is not str or not raw_pat.strip():
+                continue
+            clean_pat = raw_pat.strip()
+            if clean_pat in seen:
+                continue
+            try:
+                _ = re.compile(clean_pat)
+            except re.error:
+                continue
+            seen.add(clean_pat)
+            patterns.append(clean_pat)
+    return tuple(patterns)
 
 
 def _map_error_exit_code(code: ErrorCode) -> int:
@@ -1010,6 +1140,15 @@ def main(
             "force_cold": flags.force_cold,
             "host_dir": host_dir.comparison_key,
         }
+        canonical_cmd: Optional[str] = None
+        eff_allow_pats: tuple[str, ...] = ()
+        if task_entry.security_tier == SecurityTier.GATED:
+            canonical_cmd = format_canonical_cli_command(
+                route.node.canonical_path,
+                task_entry,
+                route.normalized_input,
+            )
+            eff_allow_pats = _resolve_effective_gated_allow_patterns(yscb_root, host_dir, sec_policy)
         gate_res = evaluate_security_gate(
             task_id=task_entry.task_id,
             security_tier=task_entry.security_tier,
@@ -1022,6 +1161,8 @@ def main(
             ci_approve_gated=sec_policy.ci_approve_gated,
             stdin_stream=eff_in,
             stderr_stream=eff_err,
+            canonical_command=canonical_cmd,
+            gated_allow_patterns=eff_allow_pats,
         )
     except KeyboardInterrupt:
         gate_cancel_err = ErrorDetail(

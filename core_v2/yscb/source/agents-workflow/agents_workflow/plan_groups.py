@@ -107,7 +107,7 @@ class PlanTaskGroup(TaskGroup):
     def plan_resume(self, req: PlanSelectorInput, ctx: TaskContext) -> PlanResumeOutput:
         return run_plan_resume(ctx, req)
 
-    @task(cli=("plan", "archive"), summary="Verify and archive a completed top-level plan into workflow.archived://", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.GATED)
+    @task(cli=("plan", "archive"), summary="Verify and archive a completed top-level plan into workflow.archived://", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.CONDITIONAL)
     def plan_archive(self, req: PlanArchiveInput, ctx: TaskContext) -> PlanArchiveOutput:
         return run_plan_archive(ctx, req)
 

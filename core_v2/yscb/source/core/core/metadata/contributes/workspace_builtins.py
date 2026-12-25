@@ -348,8 +348,17 @@ class CoreSpaceContribution:
     description: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class CoreGatedAllowRule:
+    """gated_allow_rules 項目契約。Post-init Invariants：frozen/slots 不可變。"""
+
+    pattern: Optional[str] = None
+    description: str = ""
+    enabled: bool = True
+
+
 def core_builtin_extension_points() -> tuple[ExtensionPointSpec[object], ...]:
-    """無參數 -> 組裝 uri_schemes、spaces、locales 三項 ExtensionPointSpec（無I/O） -> 回傳元組。"""
+    """無參數 -> 組裝 uri_schemes、spaces、locales、gated_allow_rules 四項 ExtensionPointSpec（無I/O） -> 回傳元組。"""
     return (
         ExtensionPointSpec(
             name="uri_schemes",
@@ -368,6 +377,12 @@ def core_builtin_extension_points() -> tuple[ExtensionPointSpec[object], ...]:
             payload_type=dict[str, str],
             description="Module locale dictionary file pointers contributed to core.",
             merge_strategy=MergeStrategy.BUCKET_BY_DONOR,
+        ),
+        ExtensionPointSpec(
+            name="gated_allow_rules",
+            payload_type=dict[str, CoreGatedAllowRule],
+            description="Canonical CLI regex allowlist rules downgrading matching GATED invocations to CONDITIONAL.",
+            merge_strategy=MergeStrategy.UNIQUE,
         ),
     )
 
@@ -536,6 +551,7 @@ def load_workspace_locale_catalog(
 
 
 __all__ = (
+    "CoreGatedAllowRule",
     "CoreSpaceContribution",
     "CoreUriSchemeContribution",
     "core_builtin_extension_points",

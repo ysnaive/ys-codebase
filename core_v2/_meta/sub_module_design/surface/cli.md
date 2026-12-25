@@ -186,10 +186,13 @@ def detect_caller_environment(*, env: Optional[Mapping[str, str]]=None, stdin_st
 def detect_caller_mode(*, env: Optional[Mapping[str, str]]=None, stdin_stream: Optional[CliInputStream]=None, stdout_stream: Optional[CliOutputStream]=None, extra_agent_env_prefixes: Sequence[str]=()) -> CallerMode:
     ...
 
-def evaluate_security_gate(*, task_id: TaskId, security_tier: SecurityTier, caller_mode: CallerMode, normalized_input: JsonObject, summary: str, token_store: ApprovalTokenStore, approve_token: Optional[str]=None, allow_noninteractive_approve: bool=True, ci_approve_gated: bool=False, stdin_stream: Optional[CliInputStream]=None, stderr_stream: Optional[CliOutputStream]=None) -> SecurityGateResult:
+def evaluate_security_gate(*, task_id: TaskId, security_tier: SecurityTier, caller_mode: CallerMode, normalized_input: JsonObject, summary: str, token_store: ApprovalTokenStore, approve_token: Optional[str]=None, allow_noninteractive_approve: bool=True, ci_approve_gated: bool=False, stdin_stream: Optional[CliInputStream]=None, stderr_stream: Optional[CliOutputStream]=None, canonical_command: Optional[str]=None, gated_allow_patterns: Sequence[str]=()) -> SecurityGateResult:
     ...
 
 def extract_global_flags(argv: Sequence[str], indices: Sequence[ModuleTasksIndex]=()) -> GlobalCliFlags:
+    ...
+
+def format_canonical_cli_command(canonical_path: Sequence[str], task_entry: IndexedTaskEntry, normalized_input: Mapping[str, JsonValue]) -> str:
     ...
 
 def main(argv: Sequence[str], *, host_dir: HostPath, yscb_root: HostPath, caller_cwd: Optional[HostPath]=None, env: Optional[Mapping[str, str]]=None, stdin_stream: Optional[CliInputStream]=None, stdout_stream: Optional[CliOutputStream]=None, stderr_stream: Optional[CliOutputStream]=None, kernel_factory: Optional[CliKernelFactoryFn]=None, builtin_indices: Optional[Sequence[ModuleTasksIndex]]=None, install_signal_guard: bool=True, boot_start_ns: Optional[int]=None) -> int:
@@ -479,7 +482,7 @@ class WorkspaceTasksIndexCache:
 
     def load_all(self, *, force_rebuild: bool=False) -> tuple[ModuleTasksIndex, ...]:
         ...
-__all__: tuple[str, ...] = ('ApprovalTokenStore', 'CLI_DEFAULT_PROVIDER_URL', 'CLI_DEFAULT_SELF_UPDATE_URL', 'CORE_BOOTSTRAP_PROTOCOL_VERSION', 'CallerEnvironment', 'CallerMode', 'CliArgSpec', 'CliCommandNode', 'CliDispatcherPort', 'CliInputStream', 'CliKernelFactoryFn', 'CliKernelSession', 'CliOptionSpec', 'CliOutputStream', 'CliRouteKind', 'CliRouteResolution', 'CliSubscriptionSpec', 'GlobalCliFlags', 'HelpRenderer', 'IndexedTaskEntry', 'ModuleTasksIndex', 'PendingApprovalRecord', 'SecurityGateResult', 'TASKS_INDEX_SCHEMA_VERSION', 'WorkspaceTasksIndexCache', 'build_cli_command_tree', 'compile_tasks_index', 'compute_approval_args_hash', 'detect_caller_environment', 'detect_caller_mode', 'evaluate_security_gate', 'extract_global_flags', 'main', 'register_cli_kernel_factory', 'render_task_help', 'resolve_cli_invocation')
+__all__: tuple[str, ...] = ('ApprovalTokenStore', 'CLI_DEFAULT_PROVIDER_URL', 'CLI_DEFAULT_SELF_UPDATE_URL', 'CORE_BOOTSTRAP_PROTOCOL_VERSION', 'CallerEnvironment', 'CallerMode', 'CliArgSpec', 'CliCommandNode', 'CliDispatcherPort', 'CliInputStream', 'CliKernelFactoryFn', 'CliKernelSession', 'CliOptionSpec', 'CliOutputStream', 'CliRouteKind', 'CliRouteResolution', 'CliSubscriptionSpec', 'GlobalCliFlags', 'HelpRenderer', 'IndexedTaskEntry', 'ModuleTasksIndex', 'PendingApprovalRecord', 'SecurityGateResult', 'TASKS_INDEX_SCHEMA_VERSION', 'WorkspaceTasksIndexCache', 'build_cli_command_tree', 'compile_tasks_index', 'compute_approval_args_hash', 'detect_caller_environment', 'detect_caller_mode', 'evaluate_security_gate', 'extract_global_flags', 'format_canonical_cli_command', 'main', 'register_cli_kernel_factory', 'render_task_help', 'resolve_cli_invocation')
 ```
 
 ---

@@ -21,11 +21,11 @@ description: 規範 yscb 通用命令列法則：單行與引號防呆、常駐 
 ## 3. 四級權限模型與 `[GATED]` / `[CRITICAL]` 紅線
 
 - **`[SAFE]`**：唯讀查詢、狀態、編譯發布與門禁檢核（如 `status`、`aw compile`、`aw release`、`aw plan status/check`），可自主執行。
-- **`[CONDITIONAL]`**：具可逆副作用之組態、投影目標與工作區維護操作（如 `aw target add/remove/set`、`config set`、`fs clean`），須滿足任務授權與前置條件。
-- **`[GATED]`（Default-Deny 紅線）**：未獲開發者**當輪**明確許可嚴禁主動執行；獲准後依 CLI 提示帶單次 `--approve=<token>`（不可跨任務沿用）。涵蓋：
-  - 套件異動：`install`（開發熱部署 `@build` 亦為 CLI `[GATED]`，須依授權流程執行）、`remove`、`update`；
-  - 不可逆工作流與檔案操作：`aw plan override`、`aw plan archive`、`file-lock unlock`、`restore`；
-  - 擴充模組之 `[GATED]` 清庫／發布指令（詳見 §5 與各模組手冊）。
+- **`[CONDITIONAL]`**：具可逆副作用之組態、投影目標、快取清庫與結案歸檔操作（如 `aw target add/remove/set`、`config set`、`fs/ast/kdb clean`、`aw plan archive`），須滿足任務授權與前置條件。
+- **`[GATED]`（Default-Deny 紅線）**：未獲開發者**當輪**明確許可嚴禁主動執行；獲准後依 CLI 提示帶單次 `--approve=<token>`（不可跨任務沿用；命中工作區 `gated_allow_rules` / `security.gated_allow_patterns` 正則白名單之受控子模式如 `@build` 熱部署與 `dev release --dry-run` 則自動降級視同 `[CONDITIONAL]` 直通）。涵蓋：
+  - 套件異動：非 `@build` 之 `install`、`remove`、`update`、`restore`；
+  - 不可逆工作流與破鎖操作：`aw plan override`、`file-lock unlock`；
+  - 擴充模組之 `[GATED]` 發布與帳本修補指令（詳見 §5 與各模組手冊）。
 - **`[CRITICAL]`（人類終端專屬紅線）**：如 `purge`、`rollback` 等高破壞性回復／清除操作，**引擎明文禁止 `--approve=<token>` 並於非 TTY／AI 模式硬阻斷**；嚴禁嘗試繞過，必請人類開發者於互動終端親自執行。
 
 ## 4. 批次與並發優先通則

@@ -29,12 +29,12 @@ plan 容器決策檢核表：
 - **推進與恢復**：`@{task}("agents-workflow.plan_check", detail="usage")`（防篡改全量重驗並推進前沿）｜`@{task}("agents-workflow.plan_resume", detail="usage")`
 - **`--auto` 透傳旗標**：僅於開發者顯式授權 @{skill}("auto") 時附加於 `plan new/add/insert/check`，切換自動模式參考文獻並透傳予下游門禁；未獲授權嚴禁附加。
 - **獲准結案單行串接**：若開發者已明示最終結案，完成最終交付步階後可直接單行串接 `plan check && plan add aw.close && plan check` 封口至 `CLOSED`；未明示結案則維持 `IDLE`。
-- **工作流目錄與進階 CLI**：查已註冊工作流全表、`search` 或 `[GATED]` 指令（`override`/`archive`）請讀 [workflow-catalog.md](./references/workflow-catalog.md)（或跑 `@{task}("agents-workflow.workflow_list")`）。
-- **JIT 讀 `Guide:` 與 `Skills:`**：編輯前沿產物前先精讀 CLI 回報之 `Guide:` 與 `Skills:` 實體路徑，一律依 CLI 腳手架或已發布範本初始化，嚴禁翻讀 `@{path}("workflow.archived://")` 舊檔當範本。
+- **工作流目錄與進階 CLI**：查已註冊工作流全表、`search`、`archive` 或 `[GATED]` 指令（`override`）請讀 [workflow-catalog.md](./references/workflow-catalog.md)（或跑 `@{task}("agents-workflow.workflow_list")`）。
+- **JIT 讀 `Guide:` 與 `Skills:`**：編輯前沿產物前先精讀 CLI 回報之 `Guide:` 與 `Skills:` 實體路徑，一律依 CLI 腳手架或已發布範本初始化，嚴禁翻讀 `@{path}("workflow.archived://")` 舊檔當格式範本（跨階段續作僅可按需查閱 `plan status` 提示之 `Recent closed` 結案摘要掌握前序業務脈絡）。
 - **常用單層手冊**：[discuss.md](./references/discuss.md)｜[revision.md](./references/revision.md)｜[handoff.md](./references/handoff.md)｜[research.md](./references/research.md)｜[batch_plan.md](./references/batch_plan.md)｜[batch_review.md](./references/batch_review.md)。
 @{slot}("PLAN_SELECTION_HINTS")
 
 ## 常見踩坑指南 (Gotchas)
 
 - **禁手改 `plan.md` 勾選態或破壞已過站產物**：`plan check` 具 `ANTI_TAMPER` 重驗，擅改直接退回前沿（合法上游回寫須維持原門禁合規）。
-- **禁未獲當輪許可執行 `plan override` 或 `plan archive`**（兩者皆為 `[GATED]` 須附 `--approve=<token>`，其中 `plan override` 另必填 `-m`）；**禁把 `IDLE` 當已結案重複 `plan new`**。
+- **禁未獲當輪許可執行 `plan override` 或擅跑 `plan archive`**（`plan override` 為 `[GATED]` 須附 `--approve=<token>` 與 `-m`；`plan archive` 為 `[CONDITIONAL]`，僅於開發者明示歸檔時執行）；**禁把 `IDLE` 當已結案重複 `plan new`**。

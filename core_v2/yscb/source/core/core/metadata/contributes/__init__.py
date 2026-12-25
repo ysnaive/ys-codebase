@@ -38,6 +38,7 @@ if TYPE_CHECKING:
         validate_locale_bundle,
     )
     from core.metadata.contributes.workspace_builtins import (
+        CoreGatedAllowRule,
         CoreSpaceContribution,
         CoreUriSchemeContribution,
         core_builtin_extension_points,
@@ -54,6 +55,7 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "ContribField": "core.metadata.contributes.spec",
         "ContributesAggregator": "core.metadata.contributes.aggregator",
         "ContributesSchemaBundle": "core.metadata.contributes.spec",
+        "CoreGatedAllowRule": "core.metadata.contributes.workspace_builtins",
         "CoreSpaceContribution": "core.metadata.contributes.workspace_builtins",
         "CoreUriSchemeContribution": "core.metadata.contributes.workspace_builtins",
         "ExtensionPointSpec": "core.metadata.contributes.spec",
@@ -100,6 +102,7 @@ __all__ = (
     "ContribField",
     "ContributesAggregator",
     "ContributesSchemaBundle",
+    "CoreGatedAllowRule",
     "CoreSpaceContribution",
     "CoreUriSchemeContribution",
     "ExtensionPointSpec",

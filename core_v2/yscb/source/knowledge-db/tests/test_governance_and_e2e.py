@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import sys
 
-from core.surface.sdk import ErrorCode, ProgressEvent, SemanticUri, TaskRef
+from core.surface.sdk import ErrorCode, ExitCodeProvider, ProgressEvent, SemanticUri, TaskRef
 from core.surface.sdk.advanced import TaskId
 from dev.testing import (
     LogicalTestFixture,
@@ -526,8 +526,20 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
                     {"term": "DFSQueueSwap", "definition": "Double buffer queue swap", "synonyms": "雙緩衝凍結交換"},
                 ),
             )
-            m_out = assert_outcome_ok(self, cli.call(KDB_MEANS_REF, MeansInput(term="雙緩衝凍結交換")))
+            m_out = assert_outcome_ok(self, cli.call(KDB_MEANS_REF, MeansInput(terms=("雙緩衝凍結交換",))))
             self.assertEqual(m_out.exact_matches[0].term, "DFSQueueSwap")
+            m_batch = assert_outcome_ok(
+                self,
+                cli.call(KDB_MEANS_REF, MeansInput(terms=("雙緩衝凍結交換", "ManagedDoc", "UnregisteredTermXYZ"))),
+            )
+            self.assertEqual({e.term for e in m_batch.exact_matches}, {"DFSQueueSwap", "ManagedDoc"})
+            self.assertEqual(m_batch.unmatched_terms, ("UnregisteredTermXYZ",))
+            self.assertIn("'UnregisteredTermXYZ'", m_batch.render_text())
+            m_miss = assert_outcome_ok(self, cli.call(KDB_MEANS_REF, MeansInput(terms=("NoSuchTerm1", "NoSuchTerm2"))))
+            self.assertEqual(m_miss.exact_matches, ())
+            self.assertEqual(m_miss.unmatched_terms, ("NoSuchTerm1", "NoSuchTerm2"))
+            self.assertFalse(isinstance(m_miss, ExitCodeProvider))
+            assert_outcome_error(self, cli.call(KDB_MEANS_REF, MeansInput(terms=())), ErrorCode.CODEC_VALIDATION_FAILED)
 
             rm_contrib = cli.call(TaskRef(TaskId("knowledge-db.lexicon_remove"), dict, dict), {"term": "ManagedDoc"})
             assert_outcome_error(self, rm_contrib, ErrorCode.BUSINESS_FAILURE)
@@ -696,9 +708,10 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
             self.assertEqual(gu1.status, "NOT_STARTED")
             self.assertTrue(any("docs/network_guide.md" in iss.message for iss in gu1.issues))
 
+            missing_lines = "\n".join(f'  - "src/missing_{idx:02d}.py"' for idx in range(27))
             _write_text(
                 proj_root / "docs" / "README.md",
-                '---\ndoc_type: "readme"\nstatus: "active"\nsource_paths:\n  - "src/missing_now.py"\n---\n# Broken\n',
+                f'---\ndoc_type: "readme"\nstatus: "active"\nsource_paths:\n{missing_lines}\n---\n# Broken\n',
             )
             g4 = assert_outcome_ok(
                 self,
@@ -716,5 +729,7 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
             )
             self.assertEqual(g4.status, "FAIL")
             self.assertTrue(any(iss.category == "D2_SOURCE_PATH_MISSING" for iss in g4.issues))
+            self.assertTrue(any(iss.category == "DOCS_CHECK_FOLDED" for iss in g4.issues))
+            self.assertEqual(len(g4.issues), 26)
             st_out = assert_outcome_ok(self, cli.call(KDB_STATUS_REF, KdbStatusInput()))
             self.assertTrue(st_out.db_exists)

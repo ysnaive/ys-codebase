@@ -636,11 +636,11 @@ class AstModule(Module):
         summary="Safely purge storage.local://ast/index.db and reset AST space cursors (COLD_ONLY)",
         usage_pros=("冷啟動安全清除索引資料庫與空間游標，釋放句柄防 Windows 檔鎖",),
         dispatch_mode=DispatchMode.COLD_ONLY,
-        security=SecurityTier.GATED,
+        security=SecurityTier.CONDITIONAL,
         lock="ast:db",
         concurrency=ConcurrencyMode.PREEMPT,
     )
     def clean(self, req: CleanInput, ctx: TaskContext) -> CleanOutput:
-        """Cold-only gated purge of AST index database or selected spaces."""
+        """Cold-only conditional purge of AST index database or selected spaces."""
         cfg = ctx.load_config(AstConfig)
         return self._get_service(ctx).clean(ctx, req, cfg)

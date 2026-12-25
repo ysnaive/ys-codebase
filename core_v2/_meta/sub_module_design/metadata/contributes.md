@@ -179,6 +179,12 @@ class ContributesSchemaBundle:
         ...
 
 @dataclass(frozen=True, slots=True)
+class CoreGatedAllowRule:
+    pattern: Optional[str] = None
+    description: str = ''
+    enabled: bool = True
+
+@dataclass(frozen=True, slots=True)
 class CoreSpaceContribution:
     entries: tuple[str, ...] = ()
     include: tuple[str, ...] = ()
@@ -290,7 +296,7 @@ class ValidationReport:
 class ValidationSeverity(Enum):
     WARNING = 'warning'
     ERROR = 'error'
-__all__: tuple[str, ...] = ('AggregatedContributes', 'ContribField', 'ContributesAggregator', 'ContributesSchemaBundle', 'CoreSpaceContribution', 'CoreUriSchemeContribution', 'ExtensionPointSpec', 'MergeStrategy', 'ParsedSpaceContribution', 'ProvenanceEntry', 'ProvenanceGraph', 'ResolvedProjectRoot', 'ValidatedUriSchemeSpec', 'ValidationIssue', 'ValidationReport', 'ValidationSeverity', 'compile_extension_points', 'core_builtin_extension_points', 'discover_installed_manifests_map', 'extract_parsed_space_contributions', 'extract_validated_uri_schemes', 'hash_json_dir_shallow', 'hash_workspace_surface_trees', 'is_control_plane_reserved_path', 'is_permitted_contributed_mount_root', 'load_workspace_locale_catalog', 'parse_locale_chain_tokens', 'probe_workspace_host_dir', 'resolve_workspace_project_root', 'scan_workspace_locale_dictionaries', 'validate_locale_bundle')
+__all__: tuple[str, ...] = ('AggregatedContributes', 'ContribField', 'ContributesAggregator', 'ContributesSchemaBundle', 'CoreGatedAllowRule', 'CoreSpaceContribution', 'CoreUriSchemeContribution', 'ExtensionPointSpec', 'MergeStrategy', 'ParsedSpaceContribution', 'ProvenanceEntry', 'ProvenanceGraph', 'ResolvedProjectRoot', 'ValidatedUriSchemeSpec', 'ValidationIssue', 'ValidationReport', 'ValidationSeverity', 'compile_extension_points', 'core_builtin_extension_points', 'discover_installed_manifests_map', 'extract_parsed_space_contributions', 'extract_validated_uri_schemes', 'hash_json_dir_shallow', 'hash_workspace_surface_trees', 'is_control_plane_reserved_path', 'is_permitted_contributed_mount_root', 'load_workspace_locale_catalog', 'parse_locale_chain_tokens', 'probe_workspace_host_dir', 'resolve_workspace_project_root', 'scan_workspace_locale_dictionaries', 'validate_locale_bundle')
 ```
 
 ---
@@ -303,6 +309,7 @@ __all__: tuple[str, ...] = ('AggregatedContributes', 'ContribField', 'Contribute
 | **`uri_schemes`** | `UNIQUE`（按 `token`） | 模組自訂語意協議宣告（`token`、`target_uri`/`config_binding`、`description`），由組裝根轉為 `vfs.MountRule` |
 | **`spaces`** | `BUCKET_BY_DONOR` + `MERGE` | 各模組靜態 `SpaceSpec` 定義（`gitignore`、`workspace`、`readonly`、`source`、`docs`、`plans` 等），由組裝根餵入 `space.SpaceRegistry` |
 | **`locales`** | `BUCKET_BY_DONOR` | 各模組語系檔指標（`definition` + `<lang-id>` 相對路徑），經 `validate_locale_bundle` 檢查孤兒鍵、路徑穿越與 `{placeholder}` 一致性後載入 `foundation.LocaleCatalog` |
+| **`gated_allow_rules`** | `UNIQUE` | 正規化 Canonical CLI 正則白名單規則（`pattern`、`description`、`enabled`），將匹配之 `GATED` 呼叫於 CLI 閘門條件式降級視同 `CONDITIONAL` 直通（`CRITICAL` 永不開放） |
 
 ### 4.2 雙重驗證與跨 Tier 協作不變量
 1. **Strict Egress vs. Tolerant Ingress**：

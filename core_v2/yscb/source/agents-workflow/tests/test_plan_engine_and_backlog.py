@@ -484,6 +484,12 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             self.assertTrue(c_parent_closed.completed)
             self.assertEqual(c_parent_closed.plan_state, "CLOSED")
 
+            st_ref = TaskRef(TaskId("agents-workflow.plan_status"), Empty, PlanStatusOutput)
+            st_closed = assert_outcome_ok(self, cli.call(st_ref, Empty()))
+            self.assertIsNotNone(st_closed.recent_closed)
+            self.assertIn(plan_rel, st_closed.recent_closed or "")
+            self.assertIn("Recent closed:", st_closed.render_text())
+
             rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
             rel_out = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
             self.assertTrue(rel_out.ok)
@@ -493,8 +499,14 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
                 1,
             )
 
-            arc = assert_outcome_ok(self, cli.call(arc_ref, PlanArchiveInput(selector="alpha", model="TestModel"), approval_scope=gated_scope))
+            assert_outcome_error(
+                self,
+                cli.call(ovr_ref, PlanOverrideInput(message="no token", skip=True, plan=plan_rel)),
+                ErrorCode.SECURITY_GATED,
+            )
+            arc = assert_outcome_ok(self, cli.call(arc_ref, PlanArchiveInput(selector="alpha", model="TestModel")))
             self.assertTrue(arc.cleared_active)
+            self.assertIsNone(assert_outcome_ok(self, cli.call(st_ref, Empty())).recent_closed)
             self.assertEqual(assert_outcome_ok(self, cli.call(cur_ref, Empty())).active_plan, "none")
             arch_dir = self.sandbox.project_dir / "plans" / "archived" / plan_rel
             self.assertTrue((arch_dir / "plan.md").is_file())

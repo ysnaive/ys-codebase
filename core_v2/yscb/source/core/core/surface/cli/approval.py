@@ -8,10 +8,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hmac
 import io
+import re
 import secrets
 import sys
 import time
-from typing import Final, Mapping, Optional
+from typing import Final, Mapping, Optional, Sequence
 
 from core.execution.runtime import LOCKS_SUBDIR, SecurityTier
 from core.filesystem.fs import (
@@ -33,6 +34,7 @@ from core.foundation import (
     require_pure_bool,
     require_pure_str,
     require_typed_frozenset,
+    require_typed_tuple,
     safe_real_to_float,
 )
 from core.surface.cli.caller_mode import CallerMode, CliInputStream, CliOutputStream
@@ -349,10 +351,15 @@ def evaluate_security_gate(
     ci_approve_gated: bool = False,
     stdin_stream: Optional[CliInputStream] = None,
     stderr_stream: Optional[CliOutputStream] = None,
+    canonical_command: Optional[str] = None,
+    gated_allow_patterns: Sequence[str] = (),
 ) -> SecurityGateResult:
-    """入等級/mode/庫->跑4x3守門->回結果|拋錯"""
+    """入等級/mode/庫/正規命令與白名單正則->跑4x3守門與條件直通->回結果|拋錯"""
     require_pure_bool(allow_noninteractive_approve, "allow_noninteractive_approve")
     require_pure_bool(ci_approve_gated, "ci_approve_gated")
+    if canonical_command is not None:
+        require_pure_str(canonical_command, "canonical_command")
+    allow_pats = require_typed_tuple(gated_allow_patterns, str, "gated_allow_patterns")
 
     if security_tier in (SecurityTier.SAFE, SecurityTier.CONDITIONAL):
         if approve_token is not None:
@@ -400,6 +407,16 @@ def evaluate_security_gate(
             )
         return SecurityGateResult(approval_scope=frozenset({task_id}))
 
+    if approve_token is None and canonical_command:
+        for pat in allow_pats:
+            if not pat:
+                continue
+            try:
+                if re.fullmatch(pat, canonical_command) is not None:
+                    return SecurityGateResult(approval_scope=frozenset({task_id}))
+            except re.error:
+                continue
+
     if caller_mode == CallerMode.CI_PIPELINE and ci_approve_gated and approve_token is None:
         return SecurityGateResult(approval_scope=frozenset({task_id}))
 
@@ -446,11 +463,13 @@ def evaluate_security_gate(
         )
 
     issued = token_store.issue_token(task_id, normalized_input, summary=summary)
+    canon_line = f"Command: {canonical_command}\n" if canonical_command else ""
     raise YscbError(
         ErrorCode.SECURITY_GATED,
         (
             f"[GATED] Task '{task_id}' requires explicit developer authorization.\n"
             f"Impact: {summary or task_id.value}\n"
+            f"{canon_line}"
             f"Ask the developer for permission first, then re-run once with --approve={issued.token} "
             "(valid for 300s, single-use)."
         ),

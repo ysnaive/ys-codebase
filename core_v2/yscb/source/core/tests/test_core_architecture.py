@@ -769,6 +769,7 @@ _ALLOWED_CORE_IMPORTS_BY_PREFIX: Final[tuple[tuple[str, tuple[str, ...]], ...]] 
             "core.execution.event",
             "core.execution.lifecycle",
             "core.packaging.installer",
+            "core.metadata.contributes",
             "core.metadata.config",
             "core.filesystem.fs",
             "core.filesystem.vfs",

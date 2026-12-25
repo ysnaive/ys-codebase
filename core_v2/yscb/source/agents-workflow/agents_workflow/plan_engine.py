@@ -201,6 +201,7 @@ class PlanStatusOutput(HumanRenderable):
     active_plan: Optional[str]
     rows: tuple[str, ...]
     warning: Optional[str] = None
+    recent_closed: Optional[str] = None
 
     def render_text(self) -> str:
         lines = [f"Active plan: {self.active_plan or 'none'}"]
@@ -210,6 +211,8 @@ class PlanStatusOutput(HumanRenderable):
             lines.append("  (no active plans)")
         else:
             lines.extend(f"  {r}" for r in self.rows)
+        if self.recent_closed:
+            lines.append(f"  Recent closed: {self.recent_closed}")
         return "\n".join(lines)
 
 
@@ -680,6 +683,24 @@ def _ensure_frontier_scaffolded(
     return tuple(updated)
 
 
+def _classify_ledger_status(
+    steps: Sequence[LedgerStepSnapshot],
+    step_specs: Mapping[str, StepSpec],
+    on_resume_steps: frozenset[str],
+) -> tuple[PlanState, str, int, int]:
+    norm = normalize_single_frontier(steps, on_resume_steps=on_resume_steps)
+    total = len(norm)
+    done = sum(1 for s in norm if s.state in ("passed", "skipped"))
+    f_idx = _active_frontier_index(norm)
+    paused = False
+    f_id = ""
+    if f_idx is not None:
+        f_id = norm[f_idx].instance_id
+        f_spec = step_specs.get(norm[f_idx].step_id)
+        paused = f_spec is not None and f_spec.on_resume is not None
+    return (classify_plan_state(norm, paused=paused), f_id, done, total)
+
+
 def _format_plan_status_bracket(
     steps: Sequence[LedgerStepSnapshot],
     step_specs: Mapping[str, StepSpec],
@@ -687,24 +708,38 @@ def _format_plan_status_bracket(
     *,
     is_top_level: bool,
 ) -> str:
-    norm = normalize_single_frontier(steps, on_resume_steps=on_resume_steps)
-    total = len(norm)
-    done = sum(1 for s in norm if s.state in ("passed", "skipped"))
-    f_idx = _active_frontier_index(norm)
-    paused = False
-    if f_idx is not None:
-        f_spec = step_specs.get(norm[f_idx].step_id)
-        paused = f_spec is not None and f_spec.on_resume is not None
-    p_state = classify_plan_state(norm, paused=paused)
+    p_state, f_id, done, total = _classify_ledger_status(steps, step_specs, on_resume_steps)
     if p_state == "CLOSED":
         suffix = " - ready to archive" if is_top_level else ""
         return f"[CLOSED: {done}/{total}{suffix}]"
-    if p_state == "IDLE" or f_idx is None:
+    if p_state == "IDLE" or not f_id:
         return f"[IDLE: {done}/{total} - ready for plan add or aw.close]"
-    f_step = norm[f_idx]
     if p_state == "PAUSED":
-        return f"[PAUSED: {f_step.instance_id} | {done}/{total}]"
-    return f"[ACTIVE: {f_step.instance_id} | {done}/{total}]"
+        return f"[PAUSED: {f_id} | {done}/{total}]"
+    return f"[ACTIVE: {f_id} | {done}/{total}]"
+
+
+def _resolve_closed_plan_summary_rel(
+    ctx: TaskContext,
+    top_u: SemanticUri,
+    ld: ParsedPlanLedger,
+    step_specs: Mapping[str, StepSpec],
+) -> str:
+    p07_u = top_u.join("P07_walkthrough.md")
+    if ctx.vfs.exists(p07_u):
+        return _display_uri_rel_to_project(ctx, p07_u)
+    for st in reversed(ld.steps):
+        if st.step_id == "aw.close":
+            continue
+        for fn in reversed(st.files):
+            if fn.endswith(".md") and ctx.vfs.exists(top_u.join(fn)):
+                return _display_uri_rel_to_project(ctx, top_u.join(fn))
+        spec = step_specs.get(st.step_id)
+        if spec is not None:
+            for out_spec in reversed(spec.outputs):
+                if "{" not in out_spec.path and out_spec.path.endswith(".md") and ctx.vfs.exists(top_u.join(out_spec.path)):
+                    return _display_uri_rel_to_project(ctx, top_u.join(out_spec.path))
+    return _display_uri_rel_to_project(ctx, top_u.join(PLAN_LEDGER_FILENAME))
 
 
 def run_plan_status(ctx: TaskContext) -> PlanStatusOutput:
@@ -715,16 +750,27 @@ def run_plan_status(ctx: TaskContext) -> PlanStatusOutput:
     active_rel = read_active_plan_rel(ctx)
     rows: list[str] = []
     known_rels: set[str] = set()
+    has_open_plan = False
+    closed_top_plans: list[tuple[tuple[str, str, str], str, SemanticUri, ParsedPlanLedger]] = []
     for top_rel, top_u, subs in list_active_plan_dirs(ctx, aw_cfg):
         known_rels.add(top_rel)
         mark = "*" if active_rel == top_rel else " "
         ld = _read_plan_ledger(ctx, top_u, top_rel)
+        top_state, _fid, _done, _tot = _classify_ledger_status(ld.steps, step_specs, on_resume_steps)
+        if top_state != "CLOSED":
+            has_open_plan = True
+        else:
+            last_ts = ld.audit_log[0].timestamp if ld.audit_log else ""
+            closed_top_plans.append(((last_ts, ld.created_at, top_rel), top_rel, top_u, ld))
         bracket = _format_plan_status_bracket(ld.steps, step_specs, on_resume_steps, is_top_level=True)
         rows.append(f"{mark} {top_rel} {bracket}")
         for sub_rel, sub_u in subs:
             known_rels.add(sub_rel)
             s_mark = "*" if active_rel == sub_rel else " "
             s_ld = _read_plan_ledger(ctx, sub_u, sub_rel)
+            sub_state, _sf, _sd, _st = _classify_ledger_status(s_ld.steps, step_specs, on_resume_steps)
+            if sub_state != "CLOSED":
+                has_open_plan = True
             s_bracket = _format_plan_status_bracket(s_ld.steps, step_specs, on_resume_steps, is_top_level=False)
             rows.append(f"  {s_mark} {sub_rel} {s_bracket}")
     warning: Optional[str] = None
@@ -733,7 +779,17 @@ def run_plan_status(ctx: TaskContext) -> PlanStatusOutput:
             f"Active plan '{active_rel}' not found on disk (may have been deleted or archived). "
             "Run 'yscb aw plan set-active none' to clear."
         )
-    return PlanStatusOutput(active_plan=active_rel, rows=tuple(rows), warning=warning)
+    recent_closed: Optional[str] = None
+    if not has_open_plan and closed_top_plans:
+        _sort_key, latest_rel, latest_u, latest_ld = max(closed_top_plans, key=lambda item: item[0])
+        summary_rel = _resolve_closed_plan_summary_rel(ctx, latest_u, latest_ld, step_specs)
+        recent_closed = f"{latest_rel} (summary: {summary_rel})"
+    return PlanStatusOutput(
+        active_plan=active_rel,
+        rows=tuple(rows),
+        warning=warning,
+        recent_closed=recent_closed,
+    )
 
 
 def run_plan_current(ctx: TaskContext) -> PlanCurrentOutput:

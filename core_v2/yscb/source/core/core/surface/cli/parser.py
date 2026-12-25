@@ -1353,3 +1353,73 @@ def resolve_cli_invocation_with_tree(
         task_entry=cur.default_task,
         normalized_input=normalized_dto,
     )
+
+
+_SAFE_BARE_CANONICAL_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_@./:+=-]+$")
+
+
+def _quote_canonical_cli_scalar(raw_val: JsonValue, *, is_positional: bool) -> str:
+    """入JSON純量或dict與位置旗標 -> 轉單行標準字串，對含空白、特殊字元或以'-'開頭之位置參數執行JSON雙引號轉義（無I/O） -> 回str。"""
+    if raw_val is True:
+        text = "true"
+    elif raw_val is False:
+        text = "false"
+    elif isinstance(raw_val, (int, float)):
+        text = str(raw_val)
+    elif isinstance(raw_val, Mapping):
+        text = json.dumps(dict(raw_val), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    elif type(raw_val) is str:
+        text = raw_val
+    else:
+        text = json.dumps(raw_val, ensure_ascii=False, separators=(",", ":"))
+    if (
+        text
+        and not (is_positional and text.startswith("-"))
+        and _SAFE_BARE_CANONICAL_TOKEN_RE.fullmatch(text) is not None
+    ):
+        return text
+    return json.dumps(text, ensure_ascii=False)
+
+
+def format_canonical_cli_command(
+    canonical_path: Sequence[str],
+    task_entry: IndexedTaskEntry,
+    normalized_input: Mapping[str, JsonValue],
+) -> str:
+    """入正規命令路徑、IndexedTaskEntry與已解析DTO字典 -> 剝除全域旗標並依位置順序與字典序長選項組裝確定性單行CLI字串（無I/O） -> 回str。"""
+    path_tup = require_typed_tuple(canonical_path, str, "canonical_path")
+    if not isinstance(task_entry, IndexedTaskEntry):
+        raise ValueError(f"task_entry must be IndexedTaskEntry, got {type(task_entry).__name__}")
+    if not isinstance(normalized_input, Mapping):
+        raise ValueError("normalized_input must be a Mapping")
+    parts: list[str] = [seg.strip() for seg in path_tup if seg.strip()]
+    pos_slots: list[tuple[bool, list[str]]] = []
+    for arg_spec in task_entry.args:
+        val = normalized_input.get(arg_spec.field, arg_spec.default)
+        if arg_spec.is_variadic:
+            items = val if isinstance(val, list) else []
+            rendered = [_quote_canonical_cli_scalar(elem, is_positional=True) for elem in items]
+            pos_slots.append((bool(rendered), rendered))
+        else:
+            include = arg_spec.required or (val != arg_spec.default and val is not None)
+            rendered = [] if val is None else [_quote_canonical_cli_scalar(val, is_positional=True)]
+            pos_slots.append((include and bool(rendered), rendered))
+    last_included = -1
+    for idx, (inc, _toks) in enumerate(pos_slots):
+        if inc:
+            last_included = idx
+    for idx in range(last_included + 1):
+        parts.extend(pos_slots[idx][1])
+    for opt_spec in sorted(task_entry.options, key=lambda o: o.long_name):
+        val = normalized_input.get(opt_spec.field, opt_spec.default)
+        if not opt_spec.required and val == opt_spec.default:
+            continue
+        if opt_spec.type_name == "bool":
+            parts.append(f"--{opt_spec.long_name}" if val is True else f"--no-{opt_spec.long_name}")
+        elif opt_spec.is_multi:
+            if isinstance(val, list):
+                for elem in val:
+                    parts.append(f"--{opt_spec.long_name}={_quote_canonical_cli_scalar(elem, is_positional=False)}")
+        elif val is not None:
+            parts.append(f"--{opt_spec.long_name}={_quote_canonical_cli_scalar(val, is_positional=False)}")
+    return " ".join(parts)

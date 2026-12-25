@@ -17,5 +17,15 @@
       ],
       "description": "Dev-governed readonly protection for released packages/ledgers and module manifests."
     }
+  },
+  "gated_allow_rules": {
+    "dev.install_local_build": {
+      "pattern": "^install(?: [a-z0-9_-]+@build)+(?: --force)?(?: --offline)?$",
+      "description": "Allow local @build package hot-deployment without GATED approval token when dev is installed."
+    },
+    "dev.release_dry_run": {
+      "pattern": "^dev release(?: [a-z0-9_-]+)?(?: --all)?(?: --all-scopes)? --dry-run(?: --sync-launcher)?(?: --with-tests)?$",
+      "description": "Allow zero-mutation dev release --dry-run preview without GATED approval token."
+    }
   }
 }

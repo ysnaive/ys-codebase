@@ -20,7 +20,7 @@ Pure read-only polyglot syntax tree, L0 structural region extractor, and determi
 | L0 | `AST_SLICE_PARTS_REF` | `ast.slice_parts` | Lossless symbol slicing (`outer`, `signature`, `doc`, `body`, `skeleton`, etc.) |
 | L1 | `AST_STATUS_REF` | `ast.status` | O(1) lock-free generation, dirty counts, and grammar availability snapshot |
 | L1 | `AST_SYNC_REF` | `ast.sync` | Two-phase incremental relink or `--rebuild` under `ast:db` (`PREEMPT`) |
-| L1 | `AST_CLEAN_REF` | `ast.clean` | `COLD_ONLY` + `GATED` purge of `index.db` and space cursors |
+| L1 | `AST_CLEAN_REF` | `ast.clean` | `COLD_ONLY` + `CONDITIONAL` purge of `index.db` and space cursors |
 | L1 | `AST_RESOLVE_REF` | `ast.resolve` | Deterministic selector disambiguation (`RESOLVED`/`OVERLOAD_GROUP`/`AMBIGUOUS`/`NOT_FOUND`) |
 | L1 | `AST_QUERY_NODES_REF` | `ast.query_nodes` | Orthogonal symbol query (`--min-lines`, `--orphans-only`, `--include-markup`, `--since-gen`) |
 | L1 | `AST_TRAVERSE_EDGES_REF` | `ast.traverse_edges` | Cycle-safe SQLite `WITH RECURSIVE` traversal + polymorphic override expansion |

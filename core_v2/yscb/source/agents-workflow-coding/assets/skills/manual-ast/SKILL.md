@@ -23,6 +23,6 @@ description: 透過 AST 2.0 跨空間多字面值批次掃描（grep）、符號
 
 - **進階圖譜**：下游 `@{task}("ast.callees") "<sel>"`｜繼承 `@{task}("ast.hierarchy") "<sel>" [-d both\|in\|out]`｜有向圖與懸空邊 `@{task}("ast.traverse_edges") "<sel>" [--status-filter unresolved]`｜體檢 `@{task}("ast.query_nodes") --min-lines <N>` / `--orphans-only`。
 - **定址語法**：`[kind ] [<path>::]<qualified_name>[(param_types)][#ordinal]`（雙冒號 `<path>::<fqn>` 走純 L0 零鎖快路徑；跨檔重名 `[AMBIGUOUS]` 時補 `<path>::`）。
-- **空間與狀態**：`-s` 預設免填（自動涵蓋全部已註冊納管空間）；`@{task}("ast.status")` 檢視水位，L1 查詢內建增量追趕（大改後可附 `--sync` 或跑 `@{task}("ast.sync")`）。`@{task}("ast.clean")` 屬 `[GATED]`，未獲授權禁執行。
+- **空間與狀態**：`-s` 預設免填（自動涵蓋全部已註冊納管空間）；`@{task}("ast.status")` 檢視水位，L1 查詢內建增量追趕（大改後可附 `--sync` 或跑 `@{task}("ast.sync")`）；`@{task}("ast.clean")` 為 `[CONDITIONAL]` 清庫指令。
 
 @{slot}("MANUAL_AST_GUIDES")
