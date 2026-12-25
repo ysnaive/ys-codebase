@@ -14,7 +14,6 @@ import io
 import json
 from pathlib import PurePosixPath
 import platform
-import re
 import sys
 from typing import Final, Mapping, Optional, Sequence
 import zipfile
@@ -22,6 +21,7 @@ import zipfile
 from core.surface.sdk import Empty, ErrorCode, HostPath, TaskContext, TaskRef, YscbError
 from core.surface.sdk.advanced import JsonValue
 
+from .discovery import VENV_GROUP_RE, parse_pip_clauses, parse_pip_key_and_extras
 from .testing.sandbox import (
     fast_copy_host_tree,
     fast_extract_zip_bytes,
@@ -32,9 +32,7 @@ from .testing.sandbox import (
 SANDBOX_BASE_URI: Final[str] = "cache://dev/sandboxes"
 _COPY_SKIP_SEGMENTS: Final[frozenset[str]] = frozenset({"__pycache__", ".git", ".pytest_cache"})
 _COPY_SKIP_SUFFIXES: Final[tuple[str, ...]] = (".pyc", ".pyo")
-_PEP503_SEP_RE: Final[re.Pattern[str]] = re.compile(r"[-_.]+")
-_PEP440_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"^(===|~=|==|!=|<=|>=|<|>)\s+")
-_ENV_GROUP_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")
+_ENV_GROUP_RE = VENV_GROUP_RE
 _IS_WIN: Final[bool] = sys.platform == "win32"
 
 
@@ -305,31 +303,6 @@ def _collect_dependency_closure(
     return (versions, to_copy, dep_manifests)
 
 
-def _norm_pep503(raw: str) -> str:
-    return _PEP503_SEP_RE.sub("-", raw.strip()).lower()
-
-
-def _parse_pip_key(raw_key: str) -> tuple[str, frozenset[str]]:
-    cleaned = raw_key.strip()
-    if "[" not in cleaned and "]" not in cleaned:
-        return (_norm_pep503(cleaned), frozenset())
-    base_part, extras_part = cleaned[:-1].split("[", 1)
-    extras = frozenset(_norm_pep503(e) for e in extras_part.split(",") if e.strip())
-    return (_norm_pep503(base_part), extras)
-
-
-def _parse_pip_clauses(raw_ver: str) -> tuple[str, ...]:
-    trimmed = raw_ver.strip()
-    if not trimmed or trimmed == "*":
-        return ()
-    out: set[str] = set()
-    for seg in trimmed.split(","):
-        compact = _PEP440_SPACE_RE.sub(r"\1", seg.strip())
-        if compact and compact not in ("*", "==*"):
-            out.add(compact)
-    return tuple(sorted(out))
-
-
 def compute_tier1_env_identities(
     manifests: Sequence[Mapping[str, object]],
 ) -> dict[str, tuple[str, str, list[str], tuple[str, ...]]]:
@@ -356,8 +329,8 @@ def compute_tier1_env_identities(
         for raw_pkg, raw_ver in raw_pip.items():
             if not isinstance(raw_pkg, str) or not isinstance(raw_ver, str):
                 continue
-            base_pkg, pkg_extras = _parse_pip_key(raw_pkg)
-            g_cls.setdefault(base_pkg, set()).update(_parse_pip_clauses(raw_ver))
+            base_pkg, pkg_extras = parse_pip_key_and_extras(raw_pkg)
+            g_cls.setdefault(base_pkg, set()).update(parse_pip_clauses(raw_ver))
             g_ext.setdefault(base_pkg, set()).update(pkg_extras)
     result: dict[str, tuple[str, str, list[str], tuple[str, ...]]] = {}
     for grp, mids in sorted(members_by_group.items()):

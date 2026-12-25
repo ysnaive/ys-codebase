@@ -18,7 +18,11 @@ if TYPE_CHECKING:
         lookup_compiled_module_group_summaries,
         lookup_compiled_module_root_default_tasks,
         lookup_compiled_module_surface_meta,
+        normalize_pep503_token,
         parse_manifest_dict,
+        parse_pip_constraint_clauses,
+        parse_pip_package_and_extras,
+        parse_raw_dependencies_dict,
         register_compiled_module_surface_meta,
     )
     from core.metadata.config.matrix import (
@@ -47,8 +51,12 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "lookup_compiled_module_group_summaries": "core.metadata.config.manifest",
         "lookup_compiled_module_root_default_tasks": "core.metadata.config.manifest",
         "lookup_compiled_module_surface_meta": "core.metadata.config.manifest",
+        "normalize_pep503_token": "core.metadata.config.manifest",
         "parse_locale_chain_tokens": "core.metadata.config.matrix",
         "parse_manifest_dict": "core.metadata.config.manifest",
+        "parse_pip_constraint_clauses": "core.metadata.config.manifest",
+        "parse_pip_package_and_extras": "core.metadata.config.manifest",
+        "parse_raw_dependencies_dict": "core.metadata.config.manifest",
         "register_compiled_module_surface_meta": "core.metadata.config.manifest",
     }
 )
@@ -80,7 +88,11 @@ __all__ = (
     "lookup_compiled_module_group_summaries",
     "lookup_compiled_module_root_default_tasks",
     "lookup_compiled_module_surface_meta",
+    "normalize_pep503_token",
     "parse_locale_chain_tokens",
     "parse_manifest_dict",
+    "parse_pip_constraint_clauses",
+    "parse_pip_package_and_extras",
+    "parse_raw_dependencies_dict",
     "register_compiled_module_surface_meta",
 )

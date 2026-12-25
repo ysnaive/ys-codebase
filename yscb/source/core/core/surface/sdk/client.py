@@ -89,7 +89,12 @@ from core.foundation import (
     strict_parse_json_object,
     validate_relative_segment,
 )
-from core.metadata.config import ConfigStore, ModuleManifest
+from core.metadata.config import (
+    ConfigStore,
+    ModuleManifest,
+    parse_pip_constraint_clauses,
+    parse_pip_package_and_extras,
+)
 from core.metadata.contributes import (
     AggregatedContributes,
     ContributesAggregator,
@@ -171,12 +176,6 @@ def register_sdk_child_dispatcher_factory(factory: Optional[SdkChildDispatcherFa
 
 _MAX_INDEX_FILE_BYTES: Final[int] = 8 * 1024 * 1024
 _MAX_ENV_META_BYTES: Final[int] = 65536
-_PEP503_SEP_RE: Final[re.Pattern[str]] = re.compile(r"[-_.]+")
-_PEP503_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
-_PEP440_CLAUSE_OP_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"^(===|~=|==|!=|<=|>=|<|>)\s+")
-_PEP440_CLAUSE_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?:===|~=|==|!=|<=|>=|<|>)[0-9A-Za-z][0-9A-Za-z.*+!_-]*$"
-)
 _ENV_GROUP_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")
 _NON_READONLY_SPACE_GRANT_SCHEMES: Final[frozenset[str]] = frozenset({"storage", "config"})
 
@@ -410,53 +409,6 @@ def _parse_indexed_route_specs(idx_file: Path, mod_id: ModuleId) -> tuple[TaskRo
     return tuple(routes)
 
 
-def _normalize_pep503_name(raw_token: str) -> str:
-    """入s->PEP503正規化->回str|拋錯"""
-    require_pure_str(raw_token, "pip package", non_empty=True)
-    collapsed = _PEP503_SEP_RE.sub("-", raw_token.strip()).lower()
-    if _PEP503_NAME_RE.fullmatch(collapsed) is None:
-        raise ValueError(f"Invalid pip package token: {raw_token!r}")
-    return collapsed
-
-
-def _parse_pip_pkg_and_extras(raw_key: str) -> tuple[str, frozenset[str]]:
-    """入key->拆名與extras->回tuple|拋錯"""
-    require_pure_str(raw_key, "pip package key", non_empty=True)
-    cleaned = raw_key.strip()
-    if "[" not in cleaned and "]" not in cleaned:
-        return (_normalize_pep503_name(cleaned), frozenset())
-    if not cleaned.endswith("]") or cleaned.count("[") != 1 or cleaned.count("]") != 1:
-        raise ValueError(f"Malformed extras in pip package name: {raw_key!r}")
-    base_part, extras_part = cleaned[:-1].split("[", 1)
-    norm_base = _normalize_pep503_name(base_part)
-    raw_extras = [e.strip() for e in extras_part.split(",")]
-    if not raw_extras or any(not e for e in raw_extras):
-        raise ValueError(f"Empty extra in pip package name: {raw_key!r}")
-    return (norm_base, frozenset(_normalize_pep503_name(e) for e in raw_extras))
-
-
-def _parse_pip_clauses(raw_constraint: str) -> tuple[str, ...]:
-    """入s->PEP440驗排->回tuple|拋錯"""
-    require_pure_str(raw_constraint, "pip constraint")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_constraint):
-        raise ValueError("Control characters forbidden in pip constraint")
-    trimmed = raw_constraint.strip()
-    if not trimmed or trimmed == "*":
-        return ()
-    parts = [seg.strip() for seg in trimmed.split(",")]
-    if not parts or any(not seg for seg in parts):
-        raise ValueError("Malformed pip constraint clause")
-    out: set[str] = set()
-    for seg in parts:
-        compact = _PEP440_CLAUSE_OP_SPACE_RE.sub(r"\1", seg)
-        if compact in ("*", "==*"):
-            continue
-        if _PEP440_CLAUSE_RE.fullmatch(compact) is None:
-            raise ValueError(f"Invalid PEP 440 clause: {seg!r}")
-        out.add(compact)
-    return tuple(sorted(out))
-
-
 def _build_unready_tier1_sentinel(workspace_root: HostPath, token: str) -> HostPath:
     """入root/tok->組哨兵路徑->回HostPath"""
     stem = f".yscb_unready_tier1_{token}"
@@ -574,8 +526,8 @@ def _resolve_tier1_venv_pythons(
             pkg_bucket: dict[str, set[str]] = {}
             ext_bucket: dict[str, set[str]] = {}
             for raw_pkg, raw_ver in mf.pip_dependencies.items():
-                norm_base, pkg_extras = _parse_pip_pkg_and_extras(raw_pkg)
-                pkg_bucket.setdefault(norm_base, set()).update(_parse_pip_clauses(raw_ver))
+                norm_base, pkg_extras = parse_pip_package_and_extras(raw_pkg)
+                pkg_bucket.setdefault(norm_base, set()).update(parse_pip_constraint_clauses(raw_ver))
                 ext_bucket.setdefault(norm_base, set()).update(pkg_extras)
             if not pkg_bucket:
                 raise ValueError("Empty Tier 1 dependencies")

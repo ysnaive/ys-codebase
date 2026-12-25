@@ -43,6 +43,7 @@ from core.metadata.config import (
     ModuleManifest,
     ReleaseUrgency,
     parse_manifest_dict,
+    parse_raw_dependencies_dict,
 )
 from core.packaging.env import EnvSpec
 
@@ -391,33 +392,11 @@ def ins_assert_not_reserved_module_id(
 
 def _parse_dep_dict(raw_deps: object, *, context_label: str) -> dict[ModuleId, VersionConstraint]:
     """入JSON->解約束拒保留字->回dict"""
-    if not isinstance(raw_deps, Mapping):
-        raise YscbError(
-            ErrorCode.PACKAGE_INTEGRITY_ERROR,
-            f"Invalid dependencies object in {context_label}: expected JSON object.",
-        )
-    parsed: dict[ModuleId, VersionConstraint] = {}
-    for raw_k, raw_v in raw_deps.items():
-        if type(raw_k) is not str or type(raw_v) is not str:
-            raise YscbError(
-                ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                f"Invalid dependency entry in {context_label}: expected string key/value.",
-            )
-        try:
-            mod_k = ModuleId(raw_k)
-            ver_c = VersionConstraint.parse(raw_v)
-        except ValueError as exc:
-            raise YscbError(
-                ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                f"Invalid dependency specification '{raw_k}: {raw_v}' in {context_label}: {exc}",
-            ) from exc
-        ins_assert_not_reserved_module_id(
-            mod_k,
-            code=ErrorCode.PACKAGE_INTEGRITY_ERROR,
-            label=f"Dependency key in {context_label}",
-        )
-        parsed[mod_k] = ver_c
-    return parsed
+    return parse_raw_dependencies_dict(
+        raw_deps,
+        label=context_label,
+        error_code=ErrorCode.PACKAGE_INTEGRITY_ERROR,
+    )
 
 
 def _parse_release_urgency(raw_urgency: object, raw_type: object, *, context_label: str) -> ReleaseUrgency:

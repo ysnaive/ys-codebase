@@ -8,12 +8,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import fnmatch
+import re
 import sys
-from typing import Final, Sequence
+from typing import Final, Optional, Sequence
 
 from core.surface.sdk import TaskContext
 
 _IS_WIN: Final[bool] = sys.platform == "win32"
+VENV_GROUP_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")
+PEP503_SEP_RE: Final[re.Pattern[str]] = re.compile(r"[-_.]+")
+PEP503_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
+PEP440_OP_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"^(===|~=|==|!=|<=|>=|<|>)\s+")
+PEP440_CLAUSE_RE: Final[re.Pattern[str]] = re.compile(r"^(?:===|~=|==|!=|<=|>=|<|>)[0-9A-Za-z][0-9A-Za-z.*+!_-]*$")
 
 
 def _split_posix_parts(rel_posix: str) -> tuple[str, ...]:
@@ -206,3 +212,39 @@ def compile_exclude_patterns(patterns: Sequence[str]) -> CompiledExcludePatterns
         dir_prefixes=tuple(dir_prefixes),
         path_globs=tuple(path_globs),
     )
+
+
+def normalize_pep503_token(raw_token: str) -> Optional[str]:
+    """將單一 PEP 503 套件或 extra 名稱正規化為小寫連字號形式；非法時回傳 None。"""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_token):
+        return None
+    cleaned = raw_token.strip()
+    if not cleaned:
+        return None
+    collapsed = PEP503_SEP_RE.sub("-", cleaned).lower()
+    if PEP503_NAME_RE.fullmatch(collapsed) is None:
+        return None
+    return collapsed
+
+
+def parse_pip_key_and_extras(raw_key: str) -> tuple[str, frozenset[str]]:
+    """將 pip 套件鍵拆分為正規化主名與 extras 集合（供沙盒環境指紋計算使用）。"""
+    cleaned = raw_key.strip()
+    if "[" not in cleaned and "]" not in cleaned:
+        return (PEP503_SEP_RE.sub("-", cleaned).lower(), frozenset())
+    base_part, extras_part = cleaned[:-1].split("[", 1)
+    extras = frozenset(PEP503_SEP_RE.sub("-", e.strip()).lower() for e in extras_part.split(",") if e.strip())
+    return (PEP503_SEP_RE.sub("-", base_part.strip()).lower(), extras)
+
+
+def parse_pip_clauses(raw_ver: str) -> tuple[str, ...]:
+    """將 PEP 440 約束字串拆解並排序為正規化子句元組。"""
+    trimmed = raw_ver.strip()
+    if not trimmed or trimmed == "*":
+        return ()
+    out: set[str] = set()
+    for seg in trimmed.split(","):
+        compact = PEP440_OP_SPACE_RE.sub(r"\1", seg.strip())
+        if compact and compact not in ("*", "==*"):
+            out.add(compact)
+    return tuple(sorted(out))

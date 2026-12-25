@@ -195,15 +195,63 @@ def _cfg_freeze_optional_dependencies(
     return MappingProxyType(out)
 
 
-def _cfg_normalize_pep503_token(raw_token: str, *, label: str) -> str:
-    """入 raw_token, label -> 轉小寫摺疊 [-_.]+ 為 - 並驗 PEP 503(無I/O) -> 回 str 或拋 CONFIG_INVALID。"""
+def normalize_pep503_token(raw_token: str, *, label: str = "pip package name") -> str:
+    """入 raw_token, label -> 轉小寫摺疊 [-_.]+ 為 - 並驗 PEP 503(無I/O) -> 回 str 或拋 ValueError。"""
+    require_pure_str(raw_token, label, non_empty=True)
     collapsed = _CFG_PEP503_SEP_RE.sub("-", raw_token.strip()).lower()
     if not collapsed or _CFG_PEP503_NAME_RE.fullmatch(collapsed) is None:
+        raise ValueError(f"Invalid {label}: {raw_token!r}")
+    return collapsed
+
+
+def parse_pip_package_and_extras(raw_key: str) -> tuple[str, frozenset[str]]:
+    """入 raw_key -> 拆解並以 PEP 503 正規化套件名與 extras(無I/O) -> 回 (base, extras) 或拋 ValueError。"""
+    require_pure_str(raw_key, "pip package name", non_empty=True)
+    cleaned = raw_key.strip()
+    if "[" not in cleaned and "]" not in cleaned:
+        return (normalize_pep503_token(cleaned, label="pip package name"), frozenset())
+    if not cleaned.endswith("]") or cleaned.count("[") != 1 or cleaned.count("]") != 1:
+        raise ValueError(f"Malformed extras in pip package name: {raw_key!r}")
+    base_part, extras_part = cleaned[:-1].split("[", 1)
+    norm_base = normalize_pep503_token(base_part, label="pip package name")
+    raw_extras = [item.strip() for item in extras_part.split(",")]
+    if not raw_extras or any(not item for item in raw_extras):
+        raise ValueError(f"Empty extra identifier in pip package name: {raw_key!r}")
+    norm_extras = frozenset(normalize_pep503_token(item, label="pip package extra") for item in raw_extras)
+    return (norm_base, norm_extras)
+
+
+def parse_pip_constraint_clauses(raw_constraint: str) -> tuple[str, ...]:
+    """入 raw_constraint -> 禁控制字元並正規化排序 PEP 440 約束子句(無I/O) -> 回 tuple[str, ...] 或拋 ValueError。"""
+    require_pure_str(raw_constraint, "pip version constraint")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_constraint):
+        raise ValueError(f"Control characters forbidden in pip version constraint: {raw_constraint!r}")
+    trimmed = raw_constraint.strip()
+    if not trimmed or trimmed == "*":
+        return ()
+    parts = [seg.strip() for seg in trimmed.split(",")]
+    if not parts or any(not seg for seg in parts):
+        raise ValueError(f"Malformed comma clause in pip version constraint: {raw_constraint!r}")
+    normalized: set[str] = set()
+    for seg in parts:
+        compact = _CFG_PEP440_CLAUSE_OP_SPACE_RE.sub(r"\1", seg)
+        if compact in ("*", "==*"):
+            continue
+        if _CFG_PEP440_CLAUSE_RE.fullmatch(compact) is None:
+            raise ValueError(f"Invalid PEP 440 version specifier clause {seg!r} in {raw_constraint!r}")
+        normalized.add(compact)
+    return tuple(sorted(normalized))
+
+
+def _cfg_normalize_pep503_token(raw_token: str, *, label: str) -> str:
+    """入 raw_token, label -> 轉小寫摺疊 [-_.]+ 為 - 並驗 PEP 503(無I/O) -> 回 str 或拋 CONFIG_INVALID。"""
+    try:
+        return normalize_pep503_token(raw_token, label=label)
+    except ValueError as exc:
         raise YscbError(
             ErrorCode.CONFIG_INVALID,
             f"Invalid {label} in ModuleManifest.pip_dependencies: {raw_token!r}",
-        )
-    return collapsed
+        ) from exc
 
 
 def _cfg_normalize_pip_package_key(clean_pkg: str, raw_pkg: object) -> str:
@@ -455,25 +503,39 @@ def _cfg_validate_mapping_keys(
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Unknown keys {unknown} in {label}.")
 
 
-def _cfg_parse_raw_dependencies(raw_deps: object, *, label: str) -> dict[ModuleId, VersionConstraint]:
-    """入 raw_deps, label -> 驗純 str 映射並解析 ModuleId/VersionConstraint(無I/O) -> 回 dict 或拋錯。"""
+def parse_raw_dependencies_dict(
+    raw_deps: object,
+    *,
+    label: str,
+    error_code: ErrorCode = ErrorCode.CONFIG_INVALID,
+) -> dict[ModuleId, VersionConstraint]:
+    """入 raw_deps, label, error_code -> 驗純 str 映射並解析 ModuleId/VersionConstraint(無I/O) -> 回 dict 或拋錯。"""
     if not isinstance(raw_deps, Mapping):
-        raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid dependencies object in {label}: expected JSON object.")
+        raise YscbError(error_code, f"Invalid dependencies object in {label}: expected JSON object.")
     parsed: dict[ModuleId, VersionConstraint] = {}
     for raw_k, raw_v in raw_deps.items():
         if type(raw_k) is not str or type(raw_v) is not str:
-            raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid dependency entry in {label}: expected string key/value.")
+            raise YscbError(error_code, f"Invalid dependency entry in {label}: expected string key/value.")
         try:
             mod_k = ModuleId(raw_k)
             ver_c = VersionConstraint.parse(raw_v)
         except ValueError as exc:
             raise YscbError(
-                ErrorCode.CONFIG_INVALID,
+                error_code,
                 f"Invalid dependency specification '{raw_k}: {raw_v}' in {label}: {exc}",
             ) from exc
-        cfg_assert_not_reserved_module_id(mod_k, f"Dependency key in {label}")
+        if mod_k.value in CFG_RESERVED_NON_MODULE_IDS:
+            raise YscbError(
+                error_code,
+                f"Dependency key in {label} uses reserved identifier '{mod_k.value}'.",
+            )
         parsed[mod_k] = ver_c
     return parsed
+
+
+def _cfg_parse_raw_dependencies(raw_deps: object, *, label: str) -> dict[ModuleId, VersionConstraint]:
+    """入 raw_deps, label -> 驗純 str 映射並解析 ModuleId/VersionConstraint(無I/O) -> 回 dict 或拋錯。"""
+    return parse_raw_dependencies_dict(raw_deps, label=label, error_code=ErrorCode.CONFIG_INVALID)
 
 
 def _cfg_parse_raw_optional_specs(raw_opt: object, *, label: str) -> dict[ModuleId, OptionalDependencySpec]:

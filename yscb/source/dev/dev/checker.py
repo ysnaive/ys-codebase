@@ -28,9 +28,13 @@ from .ast_rules import (
     check_py311_fstring_compat,
 )
 from .discovery import (
+    PEP440_CLAUSE_RE,
+    PEP440_OP_SPACE_RE,
+    VENV_GROUP_RE,
     compile_exclude_patterns,
     discover_source_modules,
     match_posix_glob,
+    normalize_pep503_token,
     parse_ignore_patterns,
 )
 from .models import (
@@ -120,11 +124,9 @@ _MANIFEST_ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
 _OPTIONAL_ALLOWED_KEYS: Final[frozenset[str]] = frozenset({"version", "hint"})
 _RELEASE_ALLOWED_KEYS: Final[frozenset[str]] = frozenset({"type", "release_type", "urgency", "summary"})
 _RELEASE_VALID_URGENCIES: Final[frozenset[str]] = frozenset({"optional", "recommended", "critical"})
-_VENV_GROUP_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")
-_PEP503_SEP_RE: Final[re.Pattern[str]] = re.compile(r"[-_.]+")
-_PEP503_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
-_PEP440_OP_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"^(===|~=|==|!=|<=|>=|<|>)\s+")
-_PEP440_CLAUSE_RE: Final[re.Pattern[str]] = re.compile(r"^(?:===|~=|==|!=|<=|>=|<|>)[0-9A-Za-z][0-9A-Za-z.*+!_-]*$")
+_VENV_GROUP_RE = VENV_GROUP_RE
+_PEP440_OP_SPACE_RE = PEP440_OP_SPACE_RE
+_PEP440_CLAUSE_RE = PEP440_CLAUSE_RE
 _ARCHIVE_SPEC_SUFFIXES: Final[tuple[str, ...]] = (".whl", ".zip", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")
 _STALE_CONTRACT_PATHS: Final[frozenset[str]] = frozenset(
     {"tasks.index.json", "config.schema.json", "contributes/_schema.json"}
@@ -204,18 +206,6 @@ def validate_check_config(cfg: CheckConfig) -> tuple[Mapping[str, Mapping[str, t
     return (clean_overrides, clean_severities)
 
 
-def _normalize_pep503_token(raw_token: str) -> Optional[str]:
-    if _has_control_chars(raw_token):
-        return None
-    cleaned = raw_token.strip()
-    if not cleaned:
-        return None
-    collapsed = _PEP503_SEP_RE.sub("-", cleaned).lower()
-    if _PEP503_NAME_RE.fullmatch(collapsed) is None:
-        return None
-    return collapsed
-
-
 def _normalize_pip_key(raw_key: object) -> Optional[str]:
     if type(raw_key) is not str or _has_control_chars(raw_key):
         return None
@@ -223,11 +213,11 @@ def _normalize_pip_key(raw_key: object) -> Optional[str]:
     if not clean_pkg:
         return None
     if "[" not in clean_pkg and "]" not in clean_pkg:
-        return _normalize_pep503_token(clean_pkg)
+        return normalize_pep503_token(clean_pkg)
     if not clean_pkg.endswith("]") or clean_pkg.count("[") != 1 or clean_pkg.count("]") != 1:
         return None
     base_part, extras_part = clean_pkg[:-1].split("[", 1)
-    canon_base = _normalize_pep503_token(base_part)
+    canon_base = normalize_pep503_token(base_part)
     if canon_base is None:
         return None
     raw_extras = [item.strip() for item in extras_part.split(",")]
@@ -236,7 +226,7 @@ def _normalize_pip_key(raw_key: object) -> Optional[str]:
     norm_extras: list[str] = []
     seen_extras: set[str] = set()
     for extra_item in raw_extras:
-        canon_extra = _normalize_pep503_token(extra_item)
+        canon_extra = normalize_pep503_token(extra_item)
         if canon_extra is None or canon_extra in seen_extras:
             return None
         seen_extras.add(canon_extra)
@@ -308,7 +298,7 @@ def _resolve_declared_pip_pkgs(canon_pip_keys: set[str]) -> frozenset[str]:
     pkg_to_dists = _get_cached_packages_distributions()
     for imp_pkg, dist_names in pkg_to_dists.items():
         for dist_name in dist_names:
-            norm_dn = _normalize_pep503_token(dist_name)
+            norm_dn = normalize_pep503_token(dist_name)
             if norm_dn is not None and norm_dn in base_dists:
                 allowed.add(imp_pkg)
                 allowed.add(imp_pkg.lower())

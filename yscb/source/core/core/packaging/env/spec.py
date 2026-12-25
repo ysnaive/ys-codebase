@@ -38,18 +38,16 @@ from core.foundation.primitives import (
     safe_real_to_float,
     validate_relative_segment,
 )
-from core.metadata.config import ModuleManifest
+from core.metadata.config import (
+    ModuleManifest,
+    parse_pip_constraint_clauses,
+    parse_pip_package_and_extras,
+)
 
 _ENV_META_FILENAME: Final[str] = ".yscb_env_meta.json"
 _PYVENV_CFG_FILENAME: Final[str] = "pyvenv.cfg"
 _MAX_PYVENV_CFG_BYTES: Final[int] = 65536
-_PEP503_SEP_RE: Final[re.Pattern[str]] = re.compile(r"[-_.]+")
-_PEP503_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
-_PEP440_CLAUSE_OP_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"^(===|~=|==|!=|<=|>=|<|>)\s+")
 _ENV_GROUP_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")
-_PEP440_CLAUSE_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?:===|~=|==|!=|<=|>=|<|>)[0-9A-Za-z][0-9A-Za-z.*+!_-]*$"
-)
 _PIP_SPEC_OP_SEARCH_RE: Final[re.Pattern[str]] = re.compile(r"(?:===|~=|==|!=|<=|>=|<|>)")
 _FORBIDDEN_SPEC_CHARS: Final[frozenset[str]] = frozenset({"/", "\\", ":", "@", ";"})
 _FORBIDDEN_ARCHIVE_SUFFIXES: Final[tuple[str, ...]] = (
@@ -71,54 +69,6 @@ def env_validate_group_name(group: str) -> str:
     return validated
 
 
-def _normalize_pep503_token(raw_token: str, *, label: str) -> str:
-    """入token->小寫折疊驗PEP503->回str或拋錯"""
-    require_pure_str(raw_token, label, non_empty=True)
-    collapsed = _PEP503_SEP_RE.sub("-", raw_token.strip()).lower()
-    if _PEP503_NAME_RE.fullmatch(collapsed) is None:
-        raise ValueError(f"Invalid {label}: {raw_token!r}")
-    return collapsed
-
-
-def _parse_pip_package_and_extras(raw_key: str) -> tuple[str, frozenset[str]]:
-    """入鍵->拆解正規化套件與extras->回元組或拋錯"""
-    require_pure_str(raw_key, "pip package name", non_empty=True)
-    cleaned = raw_key.strip()
-    if "[" not in cleaned and "]" not in cleaned:
-        return (_normalize_pep503_token(cleaned, label="pip package name"), frozenset())
-    if not cleaned.endswith("]") or cleaned.count("[") != 1 or cleaned.count("]") != 1:
-        raise ValueError(f"Malformed extras in pip package name: {raw_key!r}")
-    base_part, extras_part = cleaned[:-1].split("[", 1)
-    norm_base = _normalize_pep503_token(base_part, label="pip package name")
-    raw_extras = [item.strip() for item in extras_part.split(",")]
-    if not raw_extras or any(not item for item in raw_extras):
-        raise ValueError(f"Empty extra identifier in pip package name: {raw_key!r}")
-    norm_extras = frozenset(_normalize_pep503_token(item, label="pip package extra") for item in raw_extras)
-    return (norm_base, norm_extras)
-
-
-def _parse_pip_constraint_clauses(raw_constraint: str) -> tuple[str, ...]:
-    """入約束->禁控制字元排序PEP440->回元組或拋錯"""
-    require_pure_str(raw_constraint, "pip version constraint")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_constraint):
-        raise ValueError(f"Control characters forbidden in pip version constraint: {raw_constraint!r}")
-    trimmed = raw_constraint.strip()
-    if not trimmed or trimmed == "*":
-        return ()
-    parts = [seg.strip() for seg in trimmed.split(",")]
-    if not parts or any(not seg for seg in parts):
-        raise ValueError(f"Malformed comma clause in pip version constraint: {raw_constraint!r}")
-    normalized: set[str] = set()
-    for seg in parts:
-        compact = _PEP440_CLAUSE_OP_SPACE_RE.sub(r"\1", seg)
-        if compact in ("*", "==*"):
-            continue
-        if _PEP440_CLAUSE_RE.fullmatch(compact) is None:
-            raise ValueError(f"Invalid PEP 440 version specifier clause {seg!r} in {raw_constraint!r}")
-        normalized.add(compact)
-    return tuple(sorted(normalized))
-
-
 def _validate_pip_spec_entry(raw_entry: str) -> str:
     """入規格->禁旗標特殊字元與封存後綴->回str或拋錯"""
     require_pure_str(raw_entry, "EnvSpec.pip_specs entry", non_empty=True)
@@ -137,14 +87,14 @@ def _validate_pip_spec_entry(raw_entry: str) -> str:
         raise ValueError(f"Archive path or wheel filename forbidden in EnvSpec.pip_specs: {raw_entry!r}")
     op_match = _PIP_SPEC_OP_SEARCH_RE.search(cleaned)
     if op_match is None:
-        _parse_pip_package_and_extras(cleaned)
+        parse_pip_package_and_extras(cleaned)
     else:
         pkg_part = cleaned[: op_match.start()]
         ver_part = cleaned[op_match.start() :]
         if not pkg_part:
             raise ValueError(f"Missing package name in EnvSpec.pip_specs entry: {raw_entry!r}")
-        _parse_pip_package_and_extras(pkg_part)
-        parsed_clauses = _parse_pip_constraint_clauses(ver_part)
+        parse_pip_package_and_extras(pkg_part)
+        parsed_clauses = parse_pip_constraint_clauses(ver_part)
         if not parsed_clauses:
             raise ValueError(f"Non-canonical wildcard constraint in EnvSpec.pip_specs entry: {raw_entry!r}")
     return cleaned
@@ -309,8 +259,8 @@ def env_compute_spec_from_deps(group: str, pip_dependencies: Mapping[str, str]) 
     clauses_by_pkg: dict[str, set[str]] = {}
     extras_by_pkg: dict[str, set[str]] = {}
     for raw_pkg, raw_ver in pip_dependencies.items():
-        norm_base, extras = _parse_pip_package_and_extras(raw_pkg)
-        clauses = _parse_pip_constraint_clauses(raw_ver)
+        norm_base, extras = parse_pip_package_and_extras(raw_pkg)
+        clauses = parse_pip_constraint_clauses(raw_ver)
         clauses_by_pkg.setdefault(norm_base, set()).update(clauses)
         extras_by_pkg.setdefault(norm_base, set()).update(extras)
     canonical_list: list[str] = []
@@ -361,8 +311,8 @@ def env_resolve_manifest_specs(manifests: Sequence[ModuleManifest]) -> Mapping[M
         pkg_map = clauses_by_group.setdefault(clean_group, {})
         ext_map = extras_by_group.setdefault(clean_group, {})
         for raw_pkg, raw_ver in manifest.pip_dependencies.items():
-            norm_base, extras = _parse_pip_package_and_extras(raw_pkg)
-            clauses = _parse_pip_constraint_clauses(raw_ver)
+            norm_base, extras = parse_pip_package_and_extras(raw_pkg)
+            clauses = parse_pip_constraint_clauses(raw_ver)
             pkg_map.setdefault(norm_base, set()).update(clauses)
             ext_map.setdefault(norm_base, set()).update(extras)
     resolved: dict[ModuleId, EnvSpec] = {}
