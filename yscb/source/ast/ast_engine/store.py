@@ -623,6 +623,157 @@ class AstStore:
         )
         return orphans
 
+    def bulk_insert_fresh_files_and_symbols(
+        self,
+        tx: WriteTransaction,
+        items: Sequence[tuple[tuple[str, ...], FileSymbolGraph, bool, str]],
+        file_gen: int,
+    ) -> None:
+        """Bulk-insert files, file_spaces, and symbols into an empty DB using 3 batched executemany calls."""
+        if not items:
+            return
+        now_ns = time.time_ns()
+        file_rows: list[tuple[object, ...]] = []
+        space_rows: list[tuple[str, str]] = []
+        sym_rows: list[tuple[object, ...]] = []
+
+        for sp_keys, graph, is_code_domain, partial_modifier in items:
+            norm_space = normalize_space_id(sp_keys[0])
+            all_spaces = tuple(dict.fromkeys(normalize_space_id(s) for s in sp_keys))
+            fp = graph.file_path
+            is_code_int = 1 if is_code_domain else 0
+            exp_json = (
+                json.dumps(list(graph.exported_names), separators=(",", ":"), ensure_ascii=False)
+                if graph.exported_names
+                else "[]"
+            )
+            imp_json = encode_imports_json(graph.imports) if graph.imports else "[]"
+            file_rows.append(
+                (
+                    fp,
+                    norm_space,
+                    graph.language,
+                    is_code_int,
+                    graph.content_hash,
+                    graph.decl_sig_hash,
+                    graph.semantic_hash,
+                    1 if graph.is_barrel else 0,
+                    graph.module_doc_summary,
+                    exp_json,
+                    imp_json,
+                    file_gen,
+                    now_ns,
+                )
+            )
+            for sk in all_spaces:
+                space_rows.append((fp, sk))
+            exported_set = set(graph.exported_names) if graph.exported_names else None
+            slash_idx = fp.rfind("/")
+            base_name = fp[slash_idx + 1 :] if slash_idx >= 0 else fp
+            sym_rows.append(
+                (
+                    f"{fp}::__file__",
+                    fp,
+                    None,
+                    base_name,
+                    "__file__",
+                    "[]",
+                    "file",
+                    graph.language,
+                    is_code_int,
+                    "public",
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    1,
+                    0,
+                    1,
+                    graph.module_doc_summary,
+                    graph.semantic_hash,
+                    None,
+                )
+            )
+
+            def _collect(nodes: tuple[SymbolNode, ...], parent_id: Optional[str]) -> None:
+                for nd in nodes:
+                    vis = "public"
+                    mods: tuple[str, ...] = ()
+                    det = nd.detail
+                    if isinstance(det, (CallableDetail, TypeDetail, ValueDetail)):
+                        vis, mods = det.visibility, det.modifiers
+                    is_exp = (
+                        1
+                        if (
+                            parent_id is None
+                            and (("exported" in mods) or (exported_set is not None and nd.name in exported_set))
+                        )
+                        else 0
+                    )
+                    is_part = 1 if (partial_modifier and partial_modifier in mods) else 0
+                    sp = nd.span
+                    scope_json = (
+                        json.dumps(list(nd.scope_path), separators=(",", ":"), ensure_ascii=False)
+                        if nd.scope_path
+                        else "[]"
+                    )
+                    sym_rows.append(
+                        (
+                            nd.id,
+                            fp,
+                            parent_id,
+                            nd.name,
+                            nd.fqn,
+                            scope_json,
+                            nd.kind,
+                            nd.language,
+                            is_code_int,
+                            vis,
+                            is_exp,
+                            is_part,
+                            sp.start_byte,
+                            sp.end_byte,
+                            sp.start_line,
+                            sp.start_col,
+                            sp.end_line,
+                            sp.end_col,
+                            sp.line_count,
+                            nd.doc_summary,
+                            nd.semantic_hash,
+                            encode_detail_json(det),
+                        )
+                    )
+                    if nd.children:
+                        _collect(nd.children, nd.id)
+
+            _collect(graph.root_nodes, None)
+
+        tx.executemany(
+            """INSERT INTO files (
+                file_path, space_key, language, is_code_domain, content_hash, decl_sig_hash,
+                semantic_hash, is_barrel, module_doc_summary, exported_json, raw_imports_json,
+                file_gen, updated_at_ns
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            file_rows,
+        )
+        if space_rows:
+            tx.executemany(
+                "INSERT OR IGNORE INTO file_spaces (file_path, space_key) VALUES (?, ?)",
+                space_rows,
+            )
+        if sym_rows:
+            tx.executemany(
+                """INSERT INTO symbols (
+                    symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language,
+                    is_code_domain, visibility, is_exported, is_partial,
+                    start_byte, end_byte, start_line, start_col, end_line, end_col, line_count,
+                    doc_summary, semantic_hash, detail_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                sym_rows,
+            )
+
     def upsert_file_and_symbols(
         self,
         tx: WriteTransaction,

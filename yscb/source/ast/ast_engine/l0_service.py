@@ -158,6 +158,7 @@ class L0Service:
         cfg: AstConfig,
         *,
         space_by_target: Optional[Mapping[str, str]] = None,
+        raw_bytes_by_target: Optional[Mapping[str, bytes]] = None,
         report_progress: Optional[Callable[[ProgressEvent], None]] = None,
     ) -> ParseFilesOutput:
         """Batch-parse VFS files or inline_content via Tree-sitter or parser_task, then apply post_parse_tasks."""
@@ -197,11 +198,15 @@ class L0Service:
                 )
                 last_reported = idx
             orig_target_by_idx[idx] = item.target
-            try:
-                norm_path, source_bytes = self._load_item_bytes(ctx, item)
-            except YscbError as exc:
-                errors[item.target] = exc.detail.message
-                continue
+            if raw_bytes_by_target is not None and item.target in raw_bytes_by_target:
+                norm_path = _strip_dot_slash(item.target)
+                source_bytes = raw_bytes_by_target[item.target]
+            else:
+                try:
+                    norm_path, source_bytes = self._load_item_bytes(ctx, item)
+                except YscbError as exc:
+                    errors[item.target] = exc.detail.message
+                    continue
             sp_hint = (
                 space_by_target.get(item.target) or space_by_target.get(norm_path)
                 if space_by_target is not None
@@ -211,8 +216,8 @@ class L0Service:
             if lang is None:
                 errors[item.target] = f"Unsupported or unregistered language for target '{item.target}'."
                 continue
-            content_text = source_bytes.decode("utf-8")
             if lang.spec.parser_task is not None:
+                content_text = source_bytes.decode("utf-8", errors="replace")
                 c_item = CustomParseItem(
                     file_path=norm_path,
                     language=lang.lang_id,
@@ -236,6 +241,7 @@ class L0Service:
             except YscbError as exc:
                 errors[item.target] = exc.detail.message
                 continue
+            content_text = source_bytes.decode("utf-8", errors="replace") if lang.spec.post_parse_tasks else ""
             ordered_results[idx] = (graph, lang, content_text)
 
         for tid_str, bucket in custom_buckets.items():

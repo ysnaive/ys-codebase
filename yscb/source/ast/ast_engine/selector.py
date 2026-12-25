@@ -18,7 +18,7 @@ from .models import (
     SymbolNode,
     parse_selector,
 )
-from .store import build_space_filter_clause, decode_detail_json
+from .store import build_space_filter_clause, decode_detail_json, iter_chunks
 
 SYMBOL_SELECT_COLS: Final[str] = (
     "s.symbol_id, s.name, s.scope_json, s.fqn, s.kind, s.language, "
@@ -131,14 +131,15 @@ def _file_matches_prefix(file_path: str, prefix: str) -> bool:
 def _load_symbol_group_keys(reader: SnapshotReader, symbol_ids: Sequence[str]) -> dict[str, tuple[str, int]]:
     if not symbol_ids:
         return {}
-    placeholders = ",".join("?" for _ in symbol_ids)
-    rows = reader.query_all(
-        f"SELECT symbol_id, group_key, is_primary FROM folded_groups WHERE symbol_id IN ({placeholders})",
-        tuple(symbol_ids),
-    )
     out: dict[str, tuple[str, int]] = {}
-    for row in rows:
-        out[str(row[0])] = (str(row[1]), int(str(row[2])))
+    for chunk in iter_chunks(symbol_ids):
+        placeholders = ",".join("?" for _ in chunk)
+        rows = reader.query_all(
+            f"SELECT symbol_id, group_key, is_primary FROM folded_groups WHERE symbol_id IN ({placeholders})",
+            chunk,
+        )
+        for row in rows:
+            out[str(row[0])] = (str(row[1]), int(str(row[2])))
     return out
 
 

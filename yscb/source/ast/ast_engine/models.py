@@ -95,15 +95,16 @@ def make_span_from_points(
     end_point: tuple[int, int],
 ) -> Span:
     """Build a 1-based Span from 0-based Tree-sitter points, converging trailing-newline end_line."""
-    sb = max(0, min(start_byte, len(source)))
-    eb = max(sb, min(end_byte, len(source)))
+    src_len = len(source)
+    sb = 0 if start_byte < 0 else (src_len if start_byte > src_len else start_byte)
+    eb = sb if end_byte < sb else (src_len if end_byte > src_len else end_byte)
     start_line = start_point[0] + 1
     start_col = start_point[1]
     end_line = end_point[0] + 1
     end_col = end_point[1]
-    if eb > sb and end_col == 0 and end_line > start_line and source[eb - 1 : eb] == b"\n":
+    if eb > sb and end_col == 0 and end_line > start_line and source[eb - 1] == 10:
         prev_end = eb - 1
-        if prev_end > sb and source[prev_end - 1 : prev_end] == b"\r":
+        if prev_end > sb and source[prev_end - 1] == 13:
             prev_end -= 1
         prev_nl = source.rfind(b"\n", 0, prev_end)
         end_line = end_line - 1
@@ -113,8 +114,8 @@ def make_span_from_points(
         end_byte=eb,
         start_line=start_line,
         start_col=start_col,
-        end_line=max(start_line, end_line),
-        end_col=max(0, end_col),
+        end_line=start_line if end_line < start_line else end_line,
+        end_col=0 if end_col < 0 else end_col,
     )
 
 

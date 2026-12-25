@@ -640,37 +640,39 @@ class TreeSitterDriver:
                                 else _build_signature_line(def_node, body_nd, source_bytes, name_txt)
                             )
                         ret_txt = _node_text(ret_nd, source_bytes).lstrip(":").strip() if ret_nd is not None else ""
-                        parts: dict[str, Span] = {"outer": span}
-                        if name_nd is not None:
-                            parts["name"] = _node_span(name_nd, source_bytes)
-                        if params_nd is not None:
-                            parts["parameters"] = _node_span(params_nd, source_bytes)
-                        if ret_nd is not None:
-                            parts["return_type"] = _node_span(ret_nd, source_bytes)
-                        if doc_span is not None:
-                            parts["doc"] = doc_span
-                        if isinstance(body_nd, ts.Node):
-                            parts["body"] = _node_span(body_nd, source_bytes)
-                            sig_end = max(def_node.start_byte, body_nd.start_byte)
-                            parts["signature"] = _trim_trailing_ws_span(
-                                source_bytes, def_node.start_byte, sig_end, def_node.start_point
-                            )
-                        elif isinstance(header_nd, ts.Node):
-                            parts["signature"] = _trim_trailing_ws_span(
-                                source_bytes, header_nd.start_byte, header_nd.end_byte, header_nd.start_point
-                            )
-                            if header_nd.end_byte < def_node.end_byte:
-                                parts["body"] = make_span_from_points(
-                                    source_bytes, header_nd.end_byte, def_node.end_byte, header_nd.end_point, def_node.end_point
+                        parts: dict[str, Span] = {}
+                        if include_parts:
+                            parts["outer"] = span
+                            if name_nd is not None:
+                                parts["name"] = _node_span(name_nd, source_bytes)
+                            if params_nd is not None:
+                                parts["parameters"] = _node_span(params_nd, source_bytes)
+                            if ret_nd is not None:
+                                parts["return_type"] = _node_span(ret_nd, source_bytes)
+                            if doc_span is not None:
+                                parts["doc"] = doc_span
+                            if isinstance(body_nd, ts.Node):
+                                parts["body"] = _node_span(body_nd, source_bytes)
+                                sig_end = max(def_node.start_byte, body_nd.start_byte)
+                                parts["signature"] = _trim_trailing_ws_span(
+                                    source_bytes, def_node.start_byte, sig_end, def_node.start_point
                                 )
-                        elif eof_sig_end is not None:
-                            parts["signature"] = _trim_trailing_ws_span(
-                                source_bytes, def_node.start_byte, eof_sig_end, def_node.start_point
-                            )
-                        else:
-                            parts["signature"] = _trim_trailing_ws_span(
-                                source_bytes, def_node.start_byte, def_node.end_byte, def_node.start_point
-                            )
+                            elif isinstance(header_nd, ts.Node):
+                                parts["signature"] = _trim_trailing_ws_span(
+                                    source_bytes, header_nd.start_byte, header_nd.end_byte, header_nd.start_point
+                                )
+                                if header_nd.end_byte < def_node.end_byte:
+                                    parts["body"] = make_span_from_points(
+                                        source_bytes, header_nd.end_byte, def_node.end_byte, header_nd.end_point, def_node.end_point
+                                    )
+                            elif eof_sig_end is not None:
+                                parts["signature"] = _trim_trailing_ws_span(
+                                    source_bytes, def_node.start_byte, eof_sig_end, def_node.start_point
+                                )
+                            else:
+                                parts["signature"] = _trim_trailing_ws_span(
+                                    source_bytes, def_node.start_byte, def_node.end_byte, def_node.start_point
+                                )
                         raw_by_key[key] = _RawSymbol(
                             kind="section" if def_kind == "heading" else def_kind,
                             name=name_txt,
@@ -731,7 +733,15 @@ class TreeSitterDriver:
                         if c_key not in seen_calls:
                             seen_calls.add(c_key)
                             c_span = _node_span(call_site, source_bytes)
-                            snip = _node_text(call_site, source_bytes).splitlines()[0][:140]
+                            cs_sb = call_site.start_byte
+                            cs_eb = call_site.end_byte
+                            nl_pos = source_bytes.find(b"\n", cs_sb, cs_eb)
+                            line_eb = nl_pos if nl_pos >= 0 else cs_eb
+                            snip_eb = line_eb if line_eb <= cs_sb + 564 else cs_sb + 564
+                            snip_raw = source_bytes[cs_sb:snip_eb]
+                            if snip_raw.endswith(b"\r"):
+                                snip_raw = snip_raw[:-1]
+                            snip = snip_raw.decode("utf-8", errors="replace")[:140]
                             raw_calls.append((call_site, target_expr, c_span, extract_call_arg_count(call_site), snip))
 
         self._collect_inline_query_edges(lang, root_node, source_bytes, raw_calls, seen_calls, raw_refs, seen_refs)

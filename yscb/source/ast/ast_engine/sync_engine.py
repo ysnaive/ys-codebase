@@ -260,11 +260,12 @@ def _parse_dirty_files(
         ctx.cancel_token.raise_if_cancelled()
         chunk_paths = ordered_paths[start : start + batch_sz]
         items: list[FileParseItem] = []
+        raw_bytes_map: dict[str, bytes] = {}
         for rel_path in chunk_paths:
             ctx.cancel_token.raise_if_cancelled()
             uri_str = uri_by_path[rel_path]
             try:
-                raw_text = ctx.vfs.read_bytes(uri_str).decode("utf-8", errors="replace")
+                raw_bytes = ctx.vfs.read_bytes(uri_str)
             except YscbError:
                 try:
                     still_exists = ctx.vfs.exists(uri_str)
@@ -274,7 +275,11 @@ def _parse_dirty_files(
                     for sp_id in spaces_by_path[rel_path]:
                         vanished_by_space.setdefault(sp_id, set()).add(rel_path)
                 continue
-            items.append(FileParseItem(target=rel_path, inline_content=raw_text))
+            raw_bytes_map[rel_path] = raw_bytes
+            if isinstance(l0, L0Service):
+                items.append(FileParseItem(target=rel_path))
+            else:
+                items.append(FileParseItem(target=rel_path, inline_content=raw_bytes.decode("utf-8", errors="replace")))
         done_after_chunk = min(start + len(chunk_paths), total_files)
         if items:
             chunk_cb: Optional[Callable[[ProgressEvent], None]] = None
@@ -295,12 +300,22 @@ def _parse_dirty_files(
                     )
 
                 chunk_cb = _forward_chunk_progress
-            out = l0.parse_files(
-                ctx,
-                ParseFilesInput(items=tuple(items), include_parts=False),
-                cfg,
-                report_progress=chunk_cb,
-            )
+            req_parse = ParseFilesInput(items=tuple(items), include_parts=False)
+            if isinstance(l0, L0Service):
+                out = l0.parse_files(
+                    ctx,
+                    req_parse,
+                    cfg,
+                    raw_bytes_by_target=raw_bytes_map,
+                    report_progress=chunk_cb,
+                )
+            else:
+                out = l0.parse_files(
+                    ctx,
+                    req_parse,
+                    cfg,
+                    report_progress=chunk_cb,
+                )
             for g in out.graphs:
                 sp_keys = tuple(spaces_by_path.get(g.file_path, ()))
                 if sp_keys:
@@ -666,12 +681,11 @@ def sync_index(
                             message="Persisting AST graph...",
                         )
                     )
-                for fp in sorted(precomputed_meta.keys()):
-                    sp_keys, graph, is_code, part_mod = precomputed_meta[fp]
-                    store.upsert_file_and_symbols(
-                        tx, sp_keys[0], graph, is_code, part_mod, next_gen_preview,
-                        space_keys=sp_keys, preserve_folded=False, assume_empty=True,
-                    )
+                store.bulk_insert_fresh_files_and_symbols(
+                    tx,
+                    [precomputed_meta[fp] for fp in sorted(precomputed_meta.keys())],
+                    next_gen_preview,
+                )
                 store.write_folded_and_bindings(
                     tx, precomputed_outcome.folded_groups, precomputed_outcome.import_bindings
                 )

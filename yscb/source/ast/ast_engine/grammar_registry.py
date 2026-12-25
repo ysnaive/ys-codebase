@@ -388,8 +388,4 @@ def run_query_matches(
             query = stored if isinstance(stored, ts.Query) else compiled
     cursor = ts.QueryCursor(query)
     raw_matches = cursor.matches(root_node)
-    out: list[tuple[int, dict[str, list[object]]]] = []
-    for pat_idx, cap_map in raw_matches:
-        typed_map: dict[str, list[object]] = {str(k): list(v) for k, v in cap_map.items()}
-        out.append((int(pat_idx), typed_map))
-    return (query, out)
+    return (query, raw_matches)

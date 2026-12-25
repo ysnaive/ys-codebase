@@ -190,10 +190,11 @@ def _resolve_file_filters(
     norm_files = tuple(strip_dot_slash(f) for f in raw_files if f.strip())
     if not norm_files:
         return ((), ())
-    ph = ",".join("?" for _ in norm_files)
-    exact_hits = {
-        str(r[0]) for r in reader.query_all(f"SELECT file_path FROM files WHERE file_path IN ({ph})", norm_files)
-    }
+    exact_hits: set[str] = set()
+    for chunk in iter_chunks(norm_files):
+        ph = ",".join("?" for _ in chunk)
+        for r in reader.query_all(f"SELECT file_path FROM files WHERE file_path IN ({ph})", chunk):
+            exact_hits.add(str(r[0]))
     resolved: list[str] = []
     seen: set[str] = set()
     unmatched: list[str] = []
@@ -269,10 +270,14 @@ def _query_nodes_from_snapshot(
             join_files = True
             where_parts.append("f.file_gen > ?")
             params.append(req.since_gen)
+    chunked_files: Optional[tuple[str, ...]] = None
     if norm_files:
-        ph = ",".join("?" for _ in norm_files)
-        where_parts.append(f"s.file_path IN ({ph})")
-        params.extend(norm_files)
+        if len(norm_files) <= SQLITE_IN_CHUNK_SIZE:
+            ph = ",".join("?" for _ in norm_files)
+            where_parts.append(f"s.file_path IN ({ph})")
+            params.extend(norm_files)
+        else:
+            chunked_files = norm_files
     if norm_langs:
         ph = ",".join("?" for _ in norm_langs)
         where_parts.append(f"s.language IN ({ph})")
@@ -313,12 +318,31 @@ def _query_nodes_from_snapshot(
         else "symbols s"
     )
     order_sql = " ORDER BY s.file_path, s.start_line, s.start_byte, s.symbol_id"
+
+    def _query_all_rows() -> list[Sequence[object]]:
+        if chunked_files is None:
+            return list(
+                reader.query_all(
+                    f"SELECT {SYMBOL_SELECT_COLS} FROM {from_sql} WHERE {where_sql}{order_sql}",
+                    tuple(params),
+                )
+            )
+        chunk_sz = max(1, SQLITE_IN_CHUNK_SIZE - len(params))
+        acc: list[Sequence[object]] = []
+        for f_chunk in iter_chunks(chunked_files, chunk_sz):
+            c_ph = ",".join("?" for _ in f_chunk)
+            acc.extend(
+                reader.query_all(
+                    f"SELECT {SYMBOL_SELECT_COLS} FROM {from_sql} WHERE {where_sql} AND s.file_path IN ({c_ph})",
+                    (*params, *f_chunk),
+                )
+            )
+        acc.sort(key=lambda r: (str(r[15]), int(str(r[8])), int(str(r[6])), str(r[0])))
+        return acc
+
     if q_txt:
         # Relevance ranking + bottom-up collapse BEFORE pagination so --limit serves distinct targets
-        rows = reader.query_all(
-            f"SELECT {SYMBOL_SELECT_COLS} FROM {from_sql} WHERE {where_sql}{order_sql}",
-            tuple(params),
-        )
+        rows = _query_all_rows()
         if not rows:
             return (0, (), (), file_warnings, ())
         all_nodes = tuple(row_to_symbol_node(r) for r in rows)
@@ -346,6 +370,21 @@ def _query_nodes_from_snapshot(
         paged_ids = {nd.id for nd in paged}
         paged_notes = tuple((pid, txt) for pid, txt in collapsed_notes if pid in paged_ids)
         return (total, paged, file_counts, file_warnings, paged_notes)
+
+    if chunked_files is not None:
+        all_rows = _query_all_rows()
+        total = len(all_rows)
+        off = max(0, req.offset)
+        paged_rows = all_rows[off : off + req.limit] if req.limit > 0 else all_rows[off:]
+        nodes = tuple(row_to_symbol_node(r) for r in paged_rows)
+        file_counts_c: tuple[tuple[str, int], ...] = ()
+        if total > len(nodes):
+            fc_map_c: dict[str, int] = {}
+            for r in all_rows:
+                fp_c = str(r[15])
+                fc_map_c[fp_c] = fc_map_c.get(fp_c, 0) + 1
+            file_counts_c = tuple(sorted(fc_map_c.items(), key=lambda kv: (-kv[1], kv[0]))[:12])
+        return (total, nodes, file_counts_c, file_warnings, ())
 
     fetch_params = list(params)
     has_window_slice = req.limit > 0 or req.offset > 0
