@@ -566,6 +566,115 @@ class TestL1StoreAndLinkerPerf(LogicalTestFixture):
         finally:
             conn.close()
 
+    def test_cst_semantic_hash_c_query_parity_and_sql_in_chunking(self) -> None:
+        from ast_engine.engine import _query_nodes_from_snapshot, _resolve_file_filters
+        from ast_engine.selector import _load_symbol_group_keys
+
+        # 1. C-level query vs TreeCursor parity, string whitespace preservation, leading comments before docstring, comment-gap join
+        reg = GrammarRegistry.from_contributes(
+            AstContributesSpec(
+                languages={
+                    "python": LanguageSpec(name="Python", extensions=(".py",), grammar="tree_sitter_python"),
+                    "csharp": LanguageSpec(name="C#", extensions=(".cs",), grammar="tree_sitter_c_sharp"),
+                    "javascript": LanguageSpec(name="JS", extensions=(".js",), grammar="tree_sitter_javascript"),
+                }
+            )
+        )
+        py_lang = reg.load_ts_language("tree_sitter_python")
+        py_parser = reg.get_parser("tree_sitter_python")
+        py_a = b'# header comment\n"""Module doc."""\nclass A:\n    # leading cmt\n    """Class doc."""\n    def f(self):\n        return "hello   world"\n'
+        py_b = b'class A:\n    def f(self):\n        return "hello   world"\n'
+        py_ws_diff = b'class A:\n    def f(self):\n        return "hello world"\n'
+        py_cmt_gap = b"x = a\n# mid\nb = 1\n"
+        py_no_cmt = b"x = a\nb = 1\n"
+        py_merged = b"x = ab = 1\n"
+
+        for src in (py_a, py_b, py_ws_diff, py_cmt_gap):
+            tr = parse_tree_bytes(py_lang, src, parser=py_parser)
+            s_fast = build_cst_token_stream(tr.root_node, src, ts_lang=py_lang)
+            s_slow = build_cst_token_stream(tr.root_node, src)
+            assert s_fast is not None and s_slow is not None
+            self.assertEqual(s_fast.full_hash(), s_slow.full_hash())
+            self.assertEqual(s_fast.full_hash(), compute_cst_semantic_hash(tr.root_node, src))
+            for ch in tr.root_node.named_children:
+                self.assertEqual(
+                    hash_cst_token_slice(s_fast, ch.start_byte, ch.end_byte),
+                    compute_cst_semantic_hash(ch, src),
+                )
+
+        h_a = compute_cst_semantic_hash(parse_tree_bytes(py_lang, py_a, parser=py_parser).root_node, py_a, ts_lang=py_lang)
+        h_b = compute_cst_semantic_hash(parse_tree_bytes(py_lang, py_b, parser=py_parser).root_node, py_b, ts_lang=py_lang)
+        h_ws = compute_cst_semantic_hash(parse_tree_bytes(py_lang, py_ws_diff, parser=py_parser).root_node, py_ws_diff, ts_lang=py_lang)
+        self.assertEqual(h_a, h_b)
+        self.assertNotEqual(h_a, h_ws)
+
+        h_gap = compute_cst_semantic_hash(parse_tree_bytes(py_lang, py_cmt_gap, parser=py_parser).root_node, py_cmt_gap, ts_lang=py_lang)
+        h_noc = compute_cst_semantic_hash(parse_tree_bytes(py_lang, py_no_cmt, parser=py_parser).root_node, py_no_cmt, ts_lang=py_lang)
+        h_mrg = compute_cst_semantic_hash(parse_tree_bytes(py_lang, py_merged, parser=py_parser).root_node, py_merged, ts_lang=py_lang)
+        self.assertEqual(h_gap, h_noc)
+        self.assertNotEqual(h_gap, h_mrg)
+
+        # Non-Python grammars (C# & JS): C-level query compiles cleanly and matches TreeCursor fallback
+        for gram_ref, src_a, src_b in (
+            ("tree_sitter_c_sharp", b'class C { /*c*/ string s = "a   b"; }\n', b'class C { string s = "a b"; }\n'),
+            ("tree_sitter_javascript", b'const s = "a   b"; // cmt\n', b'const s = "a b";\n'),
+        ):
+            t_lang = reg.load_ts_language(gram_ref)
+            t_p = reg.get_parser(gram_ref)
+            tr_a = parse_tree_bytes(t_lang, src_a, parser=t_p)
+            tr_b = parse_tree_bytes(t_lang, src_b, parser=t_p)
+            self.assertEqual(
+                compute_cst_semantic_hash(tr_a.root_node, src_a, ts_lang=t_lang),
+                compute_cst_semantic_hash(tr_a.root_node, src_a),
+            )
+            self.assertNotEqual(
+                compute_cst_semantic_hash(tr_a.root_node, src_a, ts_lang=t_lang),
+                compute_cst_semantic_hash(tr_b.root_node, src_b, ts_lang=t_lang),
+            )
+
+        # 2. W2-BUG-06: >1,000 SQL IN parameters chunk cleanly without sqlite3 OperationalError
+        conn = sqlite3.connect(":memory:")
+        try:
+            for mig in AST_SCHEMA_MIGRATIONS:
+                for stmt in mig.sql_statements:
+                    conn.execute(stmt)
+            n_items = 1100
+            conn.executemany(
+                "INSERT INTO files (file_path, space_key, language, is_code_domain, content_hash, decl_sig_hash, "
+                "semantic_hash, is_barrel, module_doc_summary, exported_json, raw_imports_json, file_gen, updated_at_ns) "
+                "VALUES (?, '/source', 'python', 1, 'h', 'd', 's', 0, '', '[]', '[]', 1, 1)",
+                [(f"pkg/f{i}.py",) for i in range(n_items)],
+            )
+            conn.executemany(
+                "INSERT INTO symbols (symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language, "
+                "is_code_domain, visibility, is_exported, is_partial, start_byte, end_byte, start_line, start_col, "
+                "end_line, end_col, line_count, doc_summary, semantic_hash, detail_json) "
+                "VALUES (?, ?, NULL, ?, ?, '[]', 'function', 'python', 1, 'public', 1, 0, 0, 10, 1, 0, 1, 10, 1, '', '', NULL)",
+                [(f"pkg/f{i}.py::fn{i}", f"pkg/f{i}.py", f"fn{i}", f"fn{i}") for i in range(n_items)],
+            )
+            conn.executemany(
+                "INSERT INTO folded_groups (group_key, symbol_id, file_path, is_primary) VALUES (?, ?, ?, ?)",
+                [("g0", "pkg/f0.py::fn0", "pkg/f0.py", 1), ("g1099", "pkg/f1099.py::fn1099", "pkg/f1099.py", 1)],
+            )
+            conn.commit()
+
+            class _ChunkReader:
+                def query_all(self, sql: str, params: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
+                    return conn.execute(sql, params).fetchall()
+
+            rd = _ChunkReader()
+            all_paths = tuple(f"pkg/f{i}.py" for i in range(n_items))
+            resolved, unmatched = _resolve_file_filters(rd, all_paths)  # type: ignore[arg-type]
+            self.assertEqual(len(resolved), n_items)
+            self.assertEqual(unmatched, ())
+            total_m, nodes, *_ = _query_nodes_from_snapshot(rd, ast_sdk.QueryNodesInput(files=all_paths, limit=2000), ())  # type: ignore[arg-type]
+            self.assertEqual(total_m, n_items)
+            self.assertEqual(len(nodes), n_items)
+            gkeys = _load_symbol_group_keys(rd, [f"pkg/f{i}.py::fn{i}" for i in range(n_items)])  # type: ignore[arg-type]
+            self.assertEqual(set(gkeys.keys()), {"pkg/f0.py::fn0", "pkg/f1099.py::fn1099"})
+        finally:
+            conn.close()
+
 
 def _configure_test_ast_space(yscb_root: Path) -> None:
     import json as _json

@@ -746,7 +746,7 @@ class TreeSitterDriver:
 
         self._collect_inline_query_edges(lang, root_node, source_bytes, raw_calls, seen_calls, raw_refs, seen_refs)
         nested_raw = _nest_raw_symbols(list(raw_by_key.values()))
-        token_stream = build_cst_token_stream(root_node, source_bytes)
+        token_stream = build_cst_token_stream(root_node, source_bytes, ts_lang=ts_lang)
         base_edges: list[RelationEdge] = []
         seen_ids: dict[str, int] = {}
         root_nodes = _freeze_symbol_list(
@@ -809,7 +809,11 @@ class TreeSitterDriver:
         )
         c_hash = compute_content_hash(source_bytes)
         d_hash = compute_decl_sig_hash(imports, is_barrel, exported_names, root_nodes)
-        s_hash = token_stream.full_hash() if token_stream is not None else compute_cst_semantic_hash(root_node, source_bytes)
+        s_hash = (
+            token_stream.full_hash()
+            if token_stream is not None
+            else compute_cst_semantic_hash(root_node, source_bytes, ts_lang=ts_lang)
+        )
         total_lines = source_bytes.count(b"\n") + (1 if source_bytes and not source_bytes.endswith(b"\n") else 0)
         return FileSymbolGraph(
             file_path=norm_path,
