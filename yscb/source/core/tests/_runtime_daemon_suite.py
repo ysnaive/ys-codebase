@@ -77,7 +77,6 @@ from core.execution.runtime import (
     TaskOutcome,
     TaskRouteSpec,
     WORKSPACE_RELOADED_EVENT_ID,
-    WorkerProcessSnapshot,
     WorkerRecycleRecord,
     WorkerStepReply,
     YscbModule,

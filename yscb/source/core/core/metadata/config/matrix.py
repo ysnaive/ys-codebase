@@ -1860,6 +1860,54 @@ class ConfigStore:
         merged = self.get_module_dict(mod_id)
         return _cfg_decode_with_schema(config_cls, merged)
 
+    def _validate_and_persist_layer_locked(
+        self,
+        mod_id: ModuleId,
+        *,
+        local: bool,
+        target_doc: MutableJsonObject,
+        other_doc: JsonObject,
+        lit_props: frozenset[str],
+        disk_schema: Optional[JsonObject],
+        schema_cls: Optional[type[object]] = None,
+    ) -> None:
+        """鎖內合併目標層與對側層、驗證 schema_cls/disk_schema、安全落盤並清快取 -> 無回傳或拋錯。"""
+        other_expanded = _cfg_expand_dotted_layer_keys(other_doc, literal_schema_props=lit_props)
+        cand_proj = other_expanded if local else target_doc
+        cand_local = target_doc if local else other_expanded
+        cand_merged = cfg_deep_merge_json_objects(cand_proj, cand_local)
+        if schema_cls is not None:
+            _cfg_decode_with_schema(schema_cls, cand_merged)
+            if not local:
+                _cfg_decode_with_schema(schema_cls, cand_proj)
+        if disk_schema is not None:
+            raw_defs = disk_schema.get("$defs")
+            if not isinstance(raw_defs, Mapping):
+                raw_defs = disk_schema.get("definitions")
+            defs_map: JsonObject = raw_defs if isinstance(raw_defs, Mapping) else {}
+            schema_defaults = extract_json_schema_defaults(disk_schema, defs_map)
+            _cfg_validate_against_loaded_schema(
+                disk_schema,
+                cand_merged,
+                defaults_doc=schema_defaults,
+            )
+            if not local:
+                _cfg_validate_against_loaded_schema(
+                    disk_schema,
+                    cand_proj,
+                    defaults_doc=schema_defaults,
+                )
+        dest = resolve_contained_subpath(
+            self._yscb_root,
+            _CFG_LOCAL_DIRNAME if local else _CFG_PROJECT_DIRNAME,
+            mod_id.value,
+            _CFG_MOD_LOCAL_FILENAME if local else _CFG_MOD_PROJECT_FILENAME,
+        )
+        if local:
+            _cfg_ensure_private_local_dirs(self._yscb_root, mod_id)
+        _cfg_write_json_checked(dest, target_doc, file_mode=_CFG_LOCAL_FILE_MODE if local else None)
+        self._module_cache.pop(mod_id, None)
+
     def set_value(
         self,
         module_id: ModuleId,
@@ -1916,40 +1964,15 @@ class ConfigStore:
                 literal_schema_props=lit_props,
             )
             _cfg_apply_set_key(target_doc, clean_key, eff_parts, cloned_val)
-            cand_proj = _cfg_expand_dotted_layer_keys(proj_doc, literal_schema_props=lit_props) if local else target_doc
-            cand_local = target_doc if local else _cfg_expand_dotted_layer_keys(local_doc, literal_schema_props=lit_props)
-            cand_merged = cfg_deep_merge_json_objects(cand_proj, cand_local)
-            if schema_cls is not None:
-                _cfg_decode_with_schema(schema_cls, cand_merged)
-                if not local:
-                    _cfg_decode_with_schema(schema_cls, cand_proj)
-            if disk_schema is not None:
-                raw_defs = disk_schema.get("$defs")
-                if not isinstance(raw_defs, Mapping):
-                    raw_defs = disk_schema.get("definitions")
-                defs_map: JsonObject = raw_defs if isinstance(raw_defs, Mapping) else {}
-                schema_defaults = extract_json_schema_defaults(disk_schema, defs_map)
-                _cfg_validate_against_loaded_schema(
-                    disk_schema,
-                    cand_merged,
-                    defaults_doc=schema_defaults,
-                )
-                if not local:
-                    _cfg_validate_against_loaded_schema(
-                        disk_schema,
-                        cand_proj,
-                        defaults_doc=schema_defaults,
-                    )
-            dest = resolve_contained_subpath(
-                self._yscb_root,
-                _CFG_LOCAL_DIRNAME if local else _CFG_PROJECT_DIRNAME,
-                mod_id.value,
-                _CFG_MOD_LOCAL_FILENAME if local else _CFG_MOD_PROJECT_FILENAME,
+            self._validate_and_persist_layer_locked(
+                mod_id,
+                local=local,
+                target_doc=target_doc,
+                other_doc=proj_doc if local else local_doc,
+                lit_props=lit_props,
+                disk_schema=disk_schema,
+                schema_cls=schema_cls,
             )
-            if local:
-                _cfg_ensure_private_local_dirs(self._yscb_root, mod_id)
-            _cfg_write_json_checked(dest, target_doc, file_mode=_CFG_LOCAL_FILE_MODE if local else None)
-            self._module_cache.pop(mod_id, None)
 
     def unset_value(
         self,
@@ -2004,31 +2027,14 @@ class ConfigStore:
                 )
                 or {}
             )
-            cand_proj = _cfg_expand_dotted_layer_keys(other_doc, literal_schema_props=lit_props) if local else existing_doc
-            cand_local = existing_doc if local else _cfg_expand_dotted_layer_keys(other_doc, literal_schema_props=lit_props)
-            cand_merged = cfg_deep_merge_json_objects(cand_proj, cand_local)
-            if disk_schema is not None:
-                raw_defs = disk_schema.get("$defs")
-                if not isinstance(raw_defs, Mapping):
-                    raw_defs = disk_schema.get("definitions")
-                defs_map: JsonObject = raw_defs if isinstance(raw_defs, Mapping) else {}
-                schema_defaults = extract_json_schema_defaults(disk_schema, defs_map)
-                _cfg_validate_against_loaded_schema(
-                    disk_schema,
-                    cand_merged,
-                    defaults_doc=schema_defaults,
-                )
-                if not local:
-                    _cfg_validate_against_loaded_schema(
-                        disk_schema,
-                        cand_proj,
-                        defaults_doc=schema_defaults,
-                    )
-            dest = resolve_contained_subpath(self._yscb_root, sub_dir, mod_id.value, fname)
-            if local:
-                _cfg_ensure_private_local_dirs(self._yscb_root, mod_id)
-            _cfg_write_json_checked(dest, existing_doc, file_mode=_CFG_LOCAL_FILE_MODE if local else None)
-            self._module_cache.pop(mod_id, None)
+            self._validate_and_persist_layer_locked(
+                mod_id,
+                local=local,
+                target_doc=existing_doc,
+                other_doc=other_doc,
+                lit_props=lit_props,
+                disk_schema=disk_schema,
+            )
             return True
 
     def get_module_local_dict(self, module_id: ModuleId) -> MutableJsonObject:

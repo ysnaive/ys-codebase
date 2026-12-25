@@ -782,11 +782,6 @@ class SpcCompiledRuleSet:
         """回傳原始規則元組 _rules；回傳 tuple[SpcRuleItem, ...]，不拋錯。"""
         return self._rules
 
-    @property
-    def is_empty(self) -> bool:
-        """檢查 _compiled 是否為空；回傳 bool。"""
-        return len(self._compiled) == 0
-
     def find_match(self, coords: SpcCandidateCoords) -> Optional[SpcRuleItem]:
         """按宣告順序走訪 _compiled 找首條命中供診斷溯源；回傳 SpcRuleItem 或 None。"""
         for comp in self._compiled:

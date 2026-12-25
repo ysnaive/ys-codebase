@@ -793,9 +793,8 @@ class _CachedPeerChildEntry:
 
 class _FallbackSdkChildDispatcherPool:
     """子派發池;RLock護_children/_retired"""
-    def __init__(self, workspace_root: HostPath, use_rpc: bool) -> None:
-        """入root/rpc->建RLock與池->無"""
-        self._parent_root = workspace_root
+    def __init__(self, use_rpc: bool) -> None:
+        """入rpc->建RLock與池->無"""
         self._use_rpc = use_rpc
         self._lock = threading.RLock()
         self._closed = False
@@ -1427,7 +1426,7 @@ class YscbClient:
                     child_disp_fn = cast(Callable[[HostPath], RuntimeDispatcher], raw_child_fn)
                     child_factory_bound = True
             if child_disp_fn is None:
-                fb_pool = _FallbackSdkChildDispatcherPool(self._workspace_root, self._use_rpc)
+                fb_pool = _FallbackSdkChildDispatcherPool(self._use_rpc)
                 closers.append(fb_pool.close)
                 child_disp_fn = fb_pool.resolve_child
             conn_cfg = DaemonConnectionConfig(

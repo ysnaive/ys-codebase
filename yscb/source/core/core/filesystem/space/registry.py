@@ -1639,18 +1639,21 @@ def _neg_space_covers_entire_dir(
     return False
 
 
-def _matches_space_fast_walked(
+def _matches_space_fast_core(
     comp: _SpcCompiledSpace,
     compiled_by_id: Mapping[SpaceId, _SpcCompiledSpace],
     target_posix: str,
     target_norm: str,
     target_name: str,
     fast_roots: _SpcFastControlRoots,
-    walk_ent: _SpcWalkEntry,
-    anc_cache: dict[tuple[str, str], tuple[bool, bool]],
-    coords_cache: dict[_SpcPathPrefix, SpcCandidateCoords],
+    *,
+    is_dir: bool,
+    target_abs: Optional[HostPath],
+    walk_ent: Optional[_SpcWalkEntry],
+    anc_cache: Optional[dict[tuple[str, str], tuple[bool, bool]]],
+    coords_cache: Optional[dict[_SpcPathPrefix, SpcCandidateCoords]],
 ) -> bool:
-    """針對已由 _walk_own_entries 驗證之常規非連結檔執行零 lstat 與零 Path.relative_to() 遞迴空間匹配 -> 回傳 bool。"""
+    """統一高速遞迴空間匹配核心（支援已走訪零 lstat 路徑與單點遞迴路徑，無閉包配置）-> 回傳 bool。"""
     sid = comp.spec.space_id
     matched_pos = False
     cand_prefixes: list[_SpcPathPrefix] = []
@@ -1661,13 +1664,19 @@ def _matches_space_fast_walked(
             continue
         if _rel_posix_from_prefix(target_posix, target_norm, ent_pfx) is None:
             continue
-        no_sym, no_ign = _verify_walked_ancestor_relation(
-            walk_ent.host_path, walk_ent.prefix, ent_hp, ent_pfx, anc_cache
-        )
-        if not no_sym:
-            return False
-        if not no_ign:
-            continue
+        if walk_ent is not None and anc_cache is not None:
+            no_sym, no_ign = _verify_walked_ancestor_relation(
+                walk_ent.host_path, walk_ent.prefix, ent_hp, ent_pfx, anc_cache
+            )
+            if not no_sym:
+                return False
+            if not no_ign:
+                continue
+        elif target_abs is not None:
+            if _has_intervening_symlink(target_abs.path, ent_hp.path):
+                return False
+            if _has_ignored_space_segments(target_abs.path, ent_hp.path, is_dir=is_dir):
+                continue
         if sid.owner != "core" and _fast_is_control_plane_reserved(
             target_posix,
             target_norm,
@@ -1684,12 +1693,13 @@ def _matches_space_fast_walked(
     if len(cand_prefixes) > 1:
         cand_prefixes.sort(key=lambda pfx: pfx.depth, reverse=True)
     for ent_pfx in cand_prefixes:
-        coords = coords_cache.get(ent_pfx)
+        coords = coords_cache.get(ent_pfx) if coords_cache is not None else None
         if coords is None:
             coords = _fast_build_candidate_coords(
-                target_posix, target_norm, target_name, ent_pfx, fast_roots.proj, is_dir=False
+                target_posix, target_norm, target_name, ent_pfx, fast_roots.proj, is_dir=is_dir
             )
-            coords_cache[ent_pfx] = coords
+            if coords_cache is not None:
+                coords_cache[ent_pfx] = coords
         if comp.compiled_exclude.matches_fast(coords):
             continue
         if any(_matches_preset_space_fast(neg_p, coords) for neg_p in comp.negated_presets):
@@ -1702,6 +1712,7 @@ def _matches_space_fast_walked(
         enforce_owner_compose = sid.owner not in ("", "core")
         target_under_yscb = bool(
             enforce_owner_compose
+            and not is_dir
             and fast_roots.yscb is not None
             and _rel_posix_from_prefix(target_posix, target_norm, fast_roots.yscb) is not None
         )
@@ -1709,6 +1720,7 @@ def _matches_space_fast_walked(
             if (
                 enforce_owner_compose
                 and pos_id.owner != sid.owner
+                and not is_dir
                 and _fast_is_control_plane_reserved(
                     target_posix,
                     target_norm,
@@ -1720,16 +1732,18 @@ def _matches_space_fast_walked(
                 )
             ):
                 continue
-            if _matches_space_fast_walked(
+            if _matches_space_fast_core(
                 compiled_by_id[pos_id],
                 compiled_by_id,
                 target_posix,
                 target_norm,
                 target_name,
                 fast_roots,
-                walk_ent,
-                anc_cache,
-                coords_cache,
+                is_dir=is_dir,
+                target_abs=target_abs,
+                walk_ent=walk_ent,
+                anc_cache=anc_cache,
+                coords_cache=coords_cache,
             ):
                 matched_pos = True
                 break
@@ -1737,19 +1751,48 @@ def _matches_space_fast_walked(
     if not matched_pos:
         return False
     for neg_id in comp.neg_compose:
-        if _matches_space_fast_walked(
+        if _matches_space_fast_core(
             compiled_by_id[neg_id],
             compiled_by_id,
             target_posix,
             target_norm,
             target_name,
             fast_roots,
-            walk_ent,
-            anc_cache,
-            coords_cache,
+            is_dir=is_dir,
+            target_abs=target_abs,
+            walk_ent=walk_ent,
+            anc_cache=anc_cache,
+            coords_cache=coords_cache,
         ):
             return False
     return True
+
+
+def _matches_space_fast_walked(
+    comp: _SpcCompiledSpace,
+    compiled_by_id: Mapping[SpaceId, _SpcCompiledSpace],
+    target_posix: str,
+    target_norm: str,
+    target_name: str,
+    fast_roots: _SpcFastControlRoots,
+    walk_ent: _SpcWalkEntry,
+    anc_cache: dict[tuple[str, str], tuple[bool, bool]],
+    coords_cache: dict[_SpcPathPrefix, SpcCandidateCoords],
+) -> bool:
+    """針對已由 _walk_own_entries 驗證之常規非連結檔執行零 lstat 與零 Path.relative_to() 遞迴空間匹配 -> 回傳 bool。"""
+    return _matches_space_fast_core(
+        comp,
+        compiled_by_id,
+        target_posix,
+        target_norm,
+        target_name,
+        fast_roots,
+        is_dir=False,
+        target_abs=None,
+        walk_ent=walk_ent,
+        anc_cache=anc_cache,
+        coords_cache=coords_cache,
+    )
 
 
 def _compute_dir_cp_fast_safe(
@@ -2212,7 +2255,6 @@ def _matches_space_fast_recursive(
     prechecked_lstat: bool = False,
 ) -> bool:
     """接收編譯空間、映射、目標 HostPath 與預計算根前綴 -> 鎖外以單次 lstat 拒連結與非常規檔，按深度驗自身規則後遞迴評估 pos/neg_compose -> 回傳匹配 bool。"""
-    sid = comp.spec.space_id
     if not prechecked_lstat:
         is_sym, _is_d_probe, is_nonreg = _probe_target_lstat_kind(target_abs)
         if is_sym or (not is_dir and is_nonreg):
@@ -2221,93 +2263,19 @@ def _matches_space_fast_recursive(
     target_posix = target_abs.path.as_posix() if IS_WINDOWS else target_abs.comparison_key
     target_norm = os.path.normcase(target_posix).replace("\\", "/") if IS_WINDOWS else target_posix
     target_name = target_abs.path.name
-    matched_pos = False
-    cand_prefixes: list[_SpcPathPrefix] = []
-    for res_ent in comp.resolved_entries:
-        ent_hp = res_ent.host_path
-        ent_pfx = res_ent.prefix
-        if ent_hp is None or ent_pfx is None:
-            continue
-        if _rel_posix_from_prefix(target_posix, target_norm, ent_pfx) is not None:
-            if _has_intervening_symlink(target_abs.path, ent_hp.path):
-                return False
-            if _has_ignored_space_segments(target_abs.path, ent_hp.path, is_dir=is_dir):
-                continue
-            if sid.owner != "core" and _fast_is_control_plane_reserved(
-                target_posix,
-                target_norm,
-                target_name,
-                fast_roots,
-                entry_under_yscb=res_ent.under_yscb,
-                owner=sid.owner,
-                is_readonly_space=(sid.name == "readonly"),
-                allow_source_core_read=(sid.name not in ("readonly", "gitignore") and res_ent.uri.scheme == "module.source"),
-            ):
-                continue
-            cand_prefixes.append(ent_pfx)
-
-    if len(cand_prefixes) > 1:
-        cand_prefixes.sort(key=lambda pfx: pfx.depth, reverse=True)
-    for ent_pfx in cand_prefixes:
-        coords = _fast_build_candidate_coords(
-            target_posix, target_norm, target_name, ent_pfx, fast_roots.proj, is_dir=is_dir
-        )
-        if comp.compiled_exclude.matches_fast(coords):
-            continue
-        if any(_matches_preset_space_fast(neg_p, coords) for neg_p in comp.negated_presets):
-            continue
-        if comp.compiled_include.matches_fast(coords):
-            matched_pos = True
-            break
-
-    if not matched_pos:
-        enforce_owner_compose = sid.owner not in ("", "core")
-        target_under_yscb = bool(
-            enforce_owner_compose
-            and not is_dir
-            and fast_roots.yscb is not None
-            and _rel_posix_from_prefix(target_posix, target_norm, fast_roots.yscb) is not None
-        )
-        for pos_id in comp.pos_compose:
-            if (
-                enforce_owner_compose
-                and pos_id.owner != sid.owner
-                and not is_dir
-                and _fast_is_control_plane_reserved(
-                    target_posix,
-                    target_norm,
-                    target_name,
-                    fast_roots,
-                    entry_under_yscb=target_under_yscb,
-                    owner=sid.owner,
-                    is_readonly_space=(sid.name == "readonly"),
-                )
-            ):
-                continue
-            if _matches_space_fast_recursive(
-                compiled_by_id[pos_id],
-                compiled_by_id,
-                target_abs,
-                fast_roots,
-                is_dir=is_dir,
-                prechecked_lstat=True,
-            ):
-                matched_pos = True
-                break
-
-    if not matched_pos:
-        return False
-    for neg_id in comp.neg_compose:
-        if _matches_space_fast_recursive(
-            compiled_by_id[neg_id],
-            compiled_by_id,
-            target_abs,
-            fast_roots,
-            is_dir=is_dir,
-            prechecked_lstat=True,
-        ):
-            return False
-    return True
+    return _matches_space_fast_core(
+        comp,
+        compiled_by_id,
+        target_posix,
+        target_norm,
+        target_name,
+        fast_roots,
+        is_dir=is_dir,
+        target_abs=target_abs,
+        walk_ent=None,
+        anc_cache=None,
+        coords_cache=None,
+    )
 
 
 def _explain_space_match_recursive(

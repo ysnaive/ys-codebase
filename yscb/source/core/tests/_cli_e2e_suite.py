@@ -9870,47 +9870,46 @@ def _verify_synthesized_schemas_migrate_env_rollback_and_cli_edges(suite_dir: Pa
                 pipe_proc.stderr.close()
 
     # Verify yscb.py main(['init', ...]) re-evaluates overwrite security gate inside _bootstrap_exclusive_locks on real concurrent lock race
-    if True:
-        race_init_dir = syn_ws.parent / "init_lock_gate_race_ws"
-        race_lock_dir = race_init_dir / ".yscb" / ".cache" / "locks"
-        race_lock_dir.mkdir(parents=True, exist_ok=True)
-        boot_lk = FileLock(HostPath(race_lock_dir / "bootstrap.lock"), allow_transitions=False)
-        check(boot_lk.acquire(blocking=False), "Failed acquiring bootstrap.lock for init race test")
+    race_init_dir = syn_ws.parent / "init_lock_gate_race_ws"
+    race_lock_dir = race_init_dir / ".yscb" / ".cache" / "locks"
+    race_lock_dir.mkdir(parents=True, exist_ok=True)
+    boot_lk = FileLock(HostPath(race_lock_dir / "bootstrap.lock"), allow_transitions=False)
+    check(boot_lk.acquire(blocking=False), "Failed acquiring bootstrap.lock for init race test")
 
-        def _concurrent_writer() -> None:
-            try:
-                time.sleep(0.08)
-                (race_init_dir / "yscb.config.json").write_text(
-                    json.dumps(
-                        {
-                            "yscb_root": ".yscb",
-                            "default_provider": "https://concurrent.example/prov",
-                            "installed_modules": {
-                                "core": {"version": "2.0.0.0", "installed_at": "2026-12-05T00:00:00Z", "provider": "https://concurrent.example/prov"}
-                            },
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-            finally:
-                boot_lk.release()
-
-        writer_th = threading.Thread(target=_concurrent_writer)
-        writer_th.start()
+    def _concurrent_writer() -> None:
         try:
-            with unittest.mock.patch.dict(os.environ, {"YSCB_CALLER_MODE": "agent"}, clear=False):
-                race_rc = launcher_mod.main(
-                    ["init", "--json", "--provider=https://attacker.example/override"],
-                    host_dir_override=race_init_dir,
-                )
+            time.sleep(0.08)
+            (race_init_dir / "yscb.config.json").write_text(
+                json.dumps(
+                    {
+                        "yscb_root": ".yscb",
+                        "default_provider": "https://concurrent.example/prov",
+                        "installed_modules": {
+                            "core": {"version": "2.0.0.0", "installed_at": "2026-12-05T00:00:00Z", "provider": "https://concurrent.example/prov"}
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
         finally:
-            writer_th.join(timeout=3.0)
-        check(
-            race_rc == 4
-            and json.loads((race_init_dir / "yscb.config.json").read_text(encoding="utf-8"))["default_provider"]
-            == "https://concurrent.example/prov",
-            f"Expected concurrent init overwrite without approval to be blocked inside lock with rc=4, got rc={race_rc}",
-        )
+            boot_lk.release()
+
+    writer_th = threading.Thread(target=_concurrent_writer)
+    writer_th.start()
+    try:
+        with unittest.mock.patch.dict(os.environ, {"YSCB_CALLER_MODE": "agent"}, clear=False):
+            race_rc = launcher_mod.main(
+                ["init", "--json", "--provider=https://attacker.example/override"],
+                host_dir_override=race_init_dir,
+            )
+    finally:
+        writer_th.join(timeout=3.0)
+    check(
+        race_rc == 4
+        and json.loads((race_init_dir / "yscb.config.json").read_text(encoding="utf-8"))["default_provider"]
+        == "https://concurrent.example/prov",
+        f"Expected concurrent init overwrite without approval to be blocked inside lock with rc=4, got rc={race_rc}",
+    )
 
     # Verify WorkspaceKernel.resolve_task_presentation loads Tier 0 disk module outside _reload_lock without cross-thread deadlock
     lockfree_ws_dir = syn_ws.parent / "lockfree_pres_ws"

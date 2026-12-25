@@ -4328,13 +4328,15 @@ def _verify_remove_rollback_uri_override_and_vo_schema(suite_root: Path) -> None
     st_loc_file.write_text("precious_local_state", encoding="utf-8")
     if not IS_WINDOWS and os.geteuid() != 0:
         os.chmod(eng_host, 0o500)
+        remove_failed = False
         try:
             try:
                 eng.remove((ModuleId("ymod"),), purge_level=PurgeLevel.CLEAN)
             except YscbError:
-                pass
+                remove_failed = True
         finally:
             os.chmod(eng_host, 0o755)
+        check(remove_failed, "remove(CLEAN) against unwritable host dir must raise YscbError")
         check(
             st_loc_file.is_file() and st_loc_file.read_text(encoding="utf-8") == "precious_local_state",
             "Failed remove(CLEAN) transaction must restore storage.local/ymod!",

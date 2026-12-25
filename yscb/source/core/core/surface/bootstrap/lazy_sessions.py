@@ -433,17 +433,13 @@ class _SdkChildDispatcherPool:
 
     def __init__(
         self,
-        host_dir: Optional[HostPath],
-        yscb_root: HostPath,
         *,
         kernel_cls: Callable[..., ManagedKernelPort],
         kernel_type: type[object],
     ) -> None:
         """入p->建_lock容器->回None"""
-        self._parent_host = host_dir
         self._kernel_cls = kernel_cls
         self._kernel_type = kernel_type
-        self._parent_root = yscb_root
         self._lock = threading.RLock()
         self._closed = False
         self._children: dict[str, tuple[ManagedKernelPort, str]] = {}
@@ -525,7 +521,8 @@ def open_sdk_child_dispatcher_pool(
     kernel_type: type[object],
 ) -> tuple[Callable[[HostPath], object], Callable[[], None]]:
     """入p->建池->回tuple"""
-    pool = _SdkChildDispatcherPool(host_dir, yscb_root, kernel_cls=kernel_cls, kernel_type=kernel_type)
+    _ = (host_dir, yscb_root)
+    pool = _SdkChildDispatcherPool(kernel_cls=kernel_cls, kernel_type=kernel_type)
     return (pool.resolve_child, pool.close)
 
 
