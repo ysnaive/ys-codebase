@@ -44,6 +44,38 @@ _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:file:///)?([^)\s]+)\)")
 _MD_BACKTICK_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)(?:\([^`]*\))?`")
 
 
+def _find_inline_code_spans(line: str) -> list[tuple[int, int]]:
+    """Return [start, end) character intervals of CommonMark inline backtick code spans on one line."""
+    spans: list[tuple[int, int]] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        if line[i] != "`":
+            i += 1
+            continue
+        run_start = i
+        while i < n and line[i] == "`":
+            i += 1
+        tick_len = i - run_start
+        j = i
+        closed = False
+        while j < n:
+            if line[j] != "`":
+                j += 1
+                continue
+            close_start = j
+            while j < n and line[j] == "`":
+                j += 1
+            if j - close_start == tick_len:
+                spans.append((run_start, j))
+                i = j
+                closed = True
+                break
+        if not closed:
+            break
+    return spans
+
+
 def _line_byte_offsets(source_bytes: bytes) -> list[int]:
     offs = [0]
     pos = 0
@@ -297,7 +329,11 @@ def refine_markdown_items(req: PostParseRefineInput) -> ParseFilesOutput:
             sec_pos = bisect.bisect_right(sec_lines, idx) - 1
             src_id = sec_ids[sec_pos] if sec_pos >= 0 else file_scope_id
             if has_link:
+                code_spans = _find_inline_code_spans(line) if has_bt else ()
                 for m_link in _MD_LINK_RE.finditer(line):
+                    close_bracket_pos = m_link.start(1) + len(m_link.group(1))
+                    if code_spans and any(cs <= close_bracket_pos < ce for cs, ce in code_spans):
+                        continue
                     tgt = m_link.group(2).strip()
                     if tgt.startswith(("http://", "https://", "mailto:")):
                         continue

@@ -150,7 +150,7 @@
     {
       "token": "AGENTS_SKILL_ROUTING",
       "mode": "below",
-      "const": "| **查閱源碼大檔結構簽名與行號、無損切片、精準搜尋符號定義、或追蹤呼叫／繼承／型別引用影響面** *(調用 `@{locale}(\"agent_tool.view_file\")` 盲讀大檔前；原生 `@{locale}(\"agent_tool.grep_search\")` 僅限單檔局部查證)* | `@{skill}(\"manual-ast\")` |"
+      "const": "| **跨檔多字面值／常數／文檔關鍵詞批次搜尋（`ast grep`）、符號定義定位（`ast find`）、大檔結構大綱（`ast outline`）、無損切片與呼叫／引用影響面追蹤** *(跨檔搜尋或調用 `@{locale}(\"agent_tool.view_file\")` 盲讀大檔前；原生 `@{locale}(\"agent_tool.grep_search\")` 僅限單檔局部查證)* | `@{skill}(\"manual-ast\")` |"
     },
     {
       "token": "RESEARCH_DOMAIN_GUIDES",
@@ -196,11 +196,6 @@
       "token": "HOW_TO_CONFIG_MODULES",
       "mode": "below",
       "const": "- **`config://agents-workflow-coding`**：核對 `subagents`（`off` / `manual` / `auto`，個人配額可透過 `@{task}(\"core.config.set\") ... --local` 覆寫於本機層 `config.local/`）與 `testing`（`on` / `off`，團隊層寫入 `config://agents-workflow-coding/config.project.json`）。探勘根目錄確認專案是否具備自動化測試架構：有則維持 `testing: \"on\"` 並補齊專案層 `STANDARDS_TESTING_GUIDES`（測試指令與拓撲）；無則建議於團隊層設 `testing: \"off\"`（自動裁剪測試技能並切換 `code.p06` 為人工驗證模式）。"
-    },
-    {
-      "token": "MANUAL_KDB_DOMAIN_GUIDES",
-      "mode": "below",
-      "const": "- **公開 API 命名譜系核對（`agents-workflow-coding`）**：涉及新增或修改公開型別／介面命名時，鎖定檔案後必先跑 `@{task}(\"ast.outline\") <file>` 核對同檔完整符號譜系，禁憑單一搜尋片段類推命名。"
     }
   ],
   "steps": {

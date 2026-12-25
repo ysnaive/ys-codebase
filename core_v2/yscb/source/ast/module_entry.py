@@ -32,6 +32,8 @@ from yscb.ast.sdk import (
     CleanOutput,
     CustomParseInput,
     EdgeKind,
+    GrepInput,
+    GrepOutput,
     OutlineInput,
     OutlineOutput,
     ParseFilesInput,
@@ -387,6 +389,20 @@ class AstModule(Module):
         """Lock-free orthogonal L1 symbol table query."""
         cfg = ctx.load_config(AstConfig)
         return self._get_service(ctx).query_nodes(ctx, req, cfg)
+
+    @task(
+        cli=("grep",),
+        name="ast.grep",
+        summary="Batch exact literal search across all registered AST spaces with adaptive output folding",
+        usage_pros=("單次並發掃描多個常數、字串、設定鍵或文檔關鍵詞，零鎖直掃納管空間並自動折疊防爆 Context",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        lock=None,
+    )
+    def grep(self, req: GrepInput, ctx: TaskContext) -> GrepOutput:
+        """Lock-free multi-pattern exact literal scan across registered spaces."""
+        cfg = ctx.load_config(AstConfig)
+        return self._get_service(ctx).grep(ctx, req, cfg)
 
     @task(
         cli=("traverse",),

@@ -1,6 +1,7 @@
-### `ast` — 靜態語法樹與確定性符號圖譜引擎
+### `ast` — 靜態語法樹、多字面值掃描與確定性符號圖譜引擎
 
-- **零索引讀碼漏斗（L0，免建庫即時回應）**：
+- **零鎖檢索與讀碼漏斗（免等待索引鎖即時回應）**：
+  - `@{task}("ast.grep") <pattern...> [-g <pat>] [-f <path>] [--ftype <ext>] [-s <space>] [-i]` — 跨所有已註冊納管空間（含源碼、測試與文檔）單次並發掃描多個常數、字串、設定鍵或關鍵詞（內建 4K 字元自適應折疊防爆 Context）。
   - `@{task}("ast.outline") <files...> [-v non-private] [-k methods|fields|properties|types] [-m]` — 檢視檔案結構大綱與首行契約摘要（`-k` 支援逗號多值，如 `-k methods,properties`；`-m` 合併跨檔 `partial` 成員）。
   - `@{task}("ast.slice_parts") <file>::<fqn> [-p outer|signature|doc|body|skeleton] [--raw]` — 無損切取指定符號部位（`-p skeleton` 折疊方法體並保留原檔真實 `1-based` 行號）。
 - **全倉靜態圖譜與影響面分析（L1 SQLite WAL）**：

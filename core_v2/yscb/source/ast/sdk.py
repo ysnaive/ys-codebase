@@ -1411,6 +1411,97 @@ AST_TRAVERSE_EDGES_REF: Final[TaskRef[TraverseEdgesInput, TraverseEdgesOutput]] 
 
 
 @dataclass(frozen=True, slots=True)
+class GrepInput:
+    """Input DTO for ast.grep / CLI 'ast grep'."""
+
+    patterns: Annotated[
+        tuple[str, ...],
+        Arg(summary="One or more exact literal patterns to search across registered spaces"),
+    ] = ()
+    grep: Annotated[
+        tuple[str, ...],
+        Option(short="g", summary="Additional exact literal pattern(s) (repeatable; combinable with positional patterns)"),
+    ] = ()
+    files: Annotated[
+        tuple[str, ...],
+        Option(short="f", summary="Filter by relative file path(s) or path substring(s)"),
+    ] = ()
+    ftype: Annotated[
+        tuple[str, ...],
+        Option(summary="Filter by file extension(s) without leading dot (e.g. cs, py, md, json)"),
+    ] = ()
+    spaces: Annotated[
+        tuple[str, ...],
+        Option(short="s", summary="Restrict scan to specific registered space ID(s)"),
+    ] = ()
+    ignore_case: Annotated[
+        bool,
+        Option(short="i", summary="Case-insensitive literal matching"),
+    ] = False
+    limit: Annotated[
+        int,
+        Option(summary="Maximum files rendered per pattern (0 uses adaptive 4,000-char budget)"),
+    ] = 0
+
+
+@dataclass(frozen=True, slots=True)
+class GrepFileHit:
+    """Single-file exact literal match summary for ast.grep."""
+
+    file_path: str
+    match_count: int
+    lines: tuple[int, ...] = ()
+    sample: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GrepPatternResult:
+    """Per-pattern exact literal search results across registered spaces."""
+
+    pattern: str
+    total_files: int
+    total_matches: int
+    hits: tuple[GrepFileHit, ...] = ()
+    omitted_files: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class GrepOutput(HumanRenderable):
+    """Output DTO for ast.grep / CLI 'ast grep'."""
+
+    scanned_files: int
+    results: tuple[GrepPatternResult, ...]
+    warnings: tuple[str, ...] = ()
+
+    def render_text(self) -> str:
+        lines: list[str] = list(self.warnings)
+        total_pats = len(self.results)
+        lines.append(f"[ast grep] Literal scan across {self.scanned_files} files:")
+        for idx, res in enumerate(self.results, start=1):
+            prefix = f"[{idx}/{total_pats}] " if total_pats > 1 else ""
+            if res.total_files == 0:
+                lines.append(f"=== {prefix}Literal '{res.pattern}': 0 matches ===")
+                continue
+            lines.append(
+                f"=== {prefix}Literal '{res.pattern}' ({res.total_files} files / {res.total_matches} matches) ==="
+            )
+            for hit in res.hits:
+                ln_str = ",".join(f"L{ln}" for ln in hit.lines)
+                more = ",..." if hit.match_count > len(hit.lines) else ""
+                loc = f"@{ln_str}{more}" if ln_str else ""
+                snip = f" :: {hit.sample}" if hit.sample else ""
+                lines.append(f"  {hit.file_path} [exact={hit.match_count}{loc}]{snip}")
+            if res.omitted_files > 0:
+                lines.append(
+                    f"  ... [omitted {res.omitted_files} file(s); narrow with -f <file>, --ftype <ext>, or --limit <N>]"
+                )
+        return "\n".join(lines)
+
+
+AST_GREP_REF: Final[TaskRef[GrepInput, GrepOutput]] = TaskRef("ast.grep", GrepInput, GrepOutput)
+
+
+@dataclass(frozen=True, slots=True)
 class AstIndexUpdatedPayload:
     """AST generation advancement payload emitted only when ast_generation advances or after clean."""
 

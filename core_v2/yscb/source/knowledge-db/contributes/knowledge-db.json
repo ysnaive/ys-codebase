@@ -1,5 +1,5 @@
 {
-  "space_weights": {},
+  "spaces": [],
   "doc_types": [
     "readme",
     "topic",
@@ -8,21 +8,16 @@
     "overview"
   ],
   "lexicon": {
-    "RRF": {
-      "definition": "Reciprocal Rank Fusion (k=60)，融合多欄位加權 BM25 與 ONNX 餘弦相似度排名的無母數融合演算法。",
-      "synonyms": ["倒數排名融合", "Reciprocal Rank Fusion"],
-      "related": ["BM25", "embedding", "hybrid_search"]
-    },
     "ManagedDoc": {
       "definition": "knowledge-db 2.0 以頂部 YAML Frontmatter 託管簽章鍵（doc_type/source_paths/related_docs）與 status/last_updated 識別之受管知識庫文檔，納入 D1~D4 一致性與漂移檢核。",
       "synonyms": ["託管文檔", "受管文檔"],
-      "related": ["SpaceWeights", "RRF"]
+      "related": ["DocSpaces"]
     },
-    "SpaceWeights": {
-      "definition": "knowledge-db 2.0 顯式 opt-in 檢索空間權重映射（contributes/knowledge-db.json 與 config://knowledge-db/contribute.json），採零預設空間原則控制納入索引之空間與排序加成。",
-      "synonyms": ["空間權重"],
-      "aliases": ["space_weights"],
-      "related": ["ManagedDoc", "RRF"]
+    "DocSpaces": {
+      "definition": "knowledge-db 2.0 顯式 opt-in 文檔納管空間清單（contributes/knowledge-db.json 與 config://knowledge-db/contribute.json），由 agents-workflow 預設註冊 /docs 與 /plans。",
+      "synonyms": ["文檔空間"],
+      "aliases": ["kdb_spaces"],
+      "related": ["ManagedDoc"]
     }
   }
 }

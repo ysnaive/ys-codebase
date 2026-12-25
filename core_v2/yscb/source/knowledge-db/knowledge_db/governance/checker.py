@@ -1229,6 +1229,7 @@ def run_docs_check(
     strict: bool = False,
     stamp_watermark: bool = True,
     trust_indexed_paths: bool = False,
+    max_rendered_issues: int = 25,
 ) -> DocsCheckOutput:
     """Run deterministic D1-D4 checks over managed_docs and stamp last_docs_check_gen if full & clean."""
     managed_rows, unmanaged_count = repo.load_managed_doc_rows(path_prefix=path_prefix)
@@ -1330,4 +1331,5 @@ def run_docs_check(
         warn_count=warn_cnt,
         watermark_stamped=stamped,
         issues=tuple(all_issues),
+        max_rendered_issues=max_rendered_issues,
     )

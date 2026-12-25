@@ -37,8 +37,8 @@
 | :--- | :--- |
 | **任務立項、需求拍板啟動正式交付、調研報告落檔、`plans/` 帳本與步階流轉，或顯式呼叫 `/auto`（必先讀 `/plan` 與 `/auto`）** | `/plan` / `/auto` |
 | **透過終端執行任何 `yscb` CLI 指令前，或查詢指令四級權限（`[SAFE]`/`[CONDITIONAL]`/`[GATED]`/`[CRITICAL]`）** *(調用 `run_command` 執行 `yscb` 前)* | `/manual-yscb-cli` |
-| **查閱源碼大檔結構簽名與行號、無損切片、精準搜尋符號定義、或追蹤呼叫／繼承／型別引用影響面** *(調用 `read_file` 盲讀大檔前；原生 `grep_search` 僅限單檔局部查證)* | `/manual-ast` |
-| **跨檔未知資產／文檔之概念語意廣搜、多字面值批次窮舉、領域詞典釋義（`kdb means`）或託管文檔檢核（`kdb docs check`）** *(未知路徑探索資產／文檔或任何跨檔多目標搜尋前；原生 `grep_search` 僅限單檔局部查證)* | `/manual-kdb` |
+| **跨檔多字面值／常數／文檔關鍵詞批次搜尋（`ast grep`）、符號定義定位（`ast find`）、大檔結構大綱（`ast outline`）、無損切片與呼叫／引用影響面追蹤** *(跨檔搜尋或調用 `read_file` 盲讀大檔前；原生 `grep_search` 僅限單檔局部查證)* | `/manual-ast` |
+| **領域詞典釋義與維護（`kdb means/lexicon`）、託管文檔清冊盤點（`kdb docs list`）或 `D1`~`D4` 文檔連結與錨點檢核（`kdb docs check`）** *(查詢專有名詞定義、盤點受波及託管文檔或檢核 Markdown 標頭／死鏈前)* | `/manual-kdb` |
 
 > [!NOTE]
 > 專案需擴充強制路由請於 `config://agents-workflow/contribute.json` 注入 `AGENTS_SKILL_ROUTING` 並執行 `python yscb.py aw release`。

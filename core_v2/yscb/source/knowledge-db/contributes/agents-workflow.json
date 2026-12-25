@@ -6,18 +6,6 @@
       "trigger": "passive"
     }
   },
-  "macros": {
-    "kdb.spaces_table": {
-      "task": "knowledge-db.macro_spaces_table",
-      "stage": "stage2",
-      "description": "Render registered knowledge-db opt-in spaces and score weights as a Markdown table."
-    }
-  },
-  "tokens": {
-    "MANUAL_KDB_DOMAIN_GUIDES": {
-      "description": "Domain-specific follow-up rules appended to manual-kdb (e.g. coding AST naming checks)"
-    }
-  },
   "steps": {
     "kdb.sync-docs": {
       "title": "知識庫文檔同步與連結有效性檢核",
@@ -42,22 +30,17 @@
     {
       "token": "AGENTS_SKILL_ROUTING",
       "mode": "below",
-      "const": "| **跨檔未知資產／文檔之概念語意廣搜、多字面值批次窮舉、領域詞典釋義（`kdb means`）或託管文檔檢核（`kdb docs check`）** *(未知路徑探索資產／文檔或任何跨檔多目標搜尋前；原生 `@{locale}(\"agent_tool.grep_search\")` 僅限單檔局部查證)* | `@{skill}(\"manual-kdb\")` |"
-    },
-    {
-      "token": "MANUAL_AST_TOOLS",
-      "mode": "below",
-      "const": "### Stage 0：跨空間語意與字面值批次入口（`knowledge-db`，未知精確檔案座標時優先）\n- 先以 `@{task}(\"knowledge-db.search\") -q \"<主題1>\" -q \"<主題2>\" [-g \"<常數/設定鍵>\"]` 單次並發收齊候選檔與精確行號（量級自適應防截斷），或以 `@{task}(\"knowledge-db.means\") \"<term>\"` 查詞典釋義（詳閱 @{skill}(\"manual-kdb\")）。"
+      "const": "| **領域詞典釋義與維護（`kdb means/lexicon`）、託管文檔清冊盤點（`kdb docs list`）或 `D1`~`D4` 文檔連結與錨點檢核（`kdb docs check`）** *(查詢專有名詞定義、盤點受波及託管文檔或檢核 Markdown 標頭／死鏈前)* | `@{skill}(\"manual-kdb\")` |"
     },
     {
       "token": "WORKFLOW_DISCUSS_GUIDES",
       "mode": "below",
-      "const": "- **既有資產與領域術語對齊**：收斂方案前先以 `@{task}(\"knowledge-db.search\")` 與 `@{task}(\"knowledge-db.means\")` 核實既有組件與術語定義（詳閱 @{skill}(\"manual-kdb\")）。"
+      "const": "- **領域術語與託管文檔對齊**：收斂方案前遇到專案專有名詞先以 `@{task}(\"knowledge-db.means\")` 核實定義，並以 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 掌握既有設計文檔（詳閱 @{skill}(\"manual-kdb\")）。"
     },
     {
       "token": "PLAN_PREFLIGHT_CHECKS",
       "mode": "below",
-      "const": "- **立項前跨倉定位與查重**：未知檔案或跨多需求排查時，先以 `@{task}(\"knowledge-db.search\") -q \"<主題1>\" -q \"<主題2>\" [-g \"<字面值>\"]` 一次鎖定受影響檔案與既有實作（詳閱 @{skill}(\"manual-kdb\")）。"
+      "const": "- **立項前託管文檔與術語盤點**：涉及跨模組契約或專有名詞時，搭配 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 與 `@{task}(\"knowledge-db.means\")` 核對既有文檔與領域詞典（詳閱 @{skill}(\"manual-kdb\")）。"
     },
     {
       "token": "STANDARDS_DOCS_DOMAIN_GUIDES",
@@ -87,7 +70,7 @@
     {
       "token": "RESEARCH_DOMAIN_GUIDES",
       "mode": "below",
-      "const": "### 知識庫跨空間與詞典取證指引（`knowledge-db`）\n- **廣域盤點起手**：以單次 `@{task}(\"knowledge-db.search\") -q \"<主題1>\" -q \"<主題2>\" [-g \"<精確字面值>\"]`（僅需專查文檔時才附 `--ftype=md`）盤點既有設計文檔與資產全貌，遇專有名詞以 `@{task}(\"knowledge-db.means\") \"<術語>\"` 核對定義（詳閱 @{skill}(\"manual-kdb\")）。\n- **反向核實**：涉及既有關聯文檔或概念契約時，同步以 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 查核受波及託管文檔與歷史設計取捨。"
+      "const": "### 知識庫託管文檔與詞典取證指引（`knowledge-db`）\n- **文檔清冊與術語核實**：以 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 盤點既有受管設計文檔與 `source_paths` 綁定範圍，遇專有名詞以 `@{task}(\"knowledge-db.means\") \"<術語>\"` 核對權威定義（詳閱 @{skill}(\"manual-kdb\")）。"
     },
     {
       "token": "HOW_TO_YSCB_MODULES",

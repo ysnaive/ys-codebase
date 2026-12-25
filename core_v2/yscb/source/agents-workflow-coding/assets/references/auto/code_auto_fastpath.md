@@ -11,7 +11,7 @@
 
 ```markdown
 code.full（含子計畫內 code.full）精實巡航檢核表：
-- [ ] 1. 全子系統探索與核心取證：先以 @{if.begin}(has_skill="manual-kdb")@{skill}("manual-kdb") 與 @{if.end}()@{skill}("manual-ast") 鎖定全部異動檔與非呼叫引用，並**在落檔規格前並發讀完各目標子系統核心實作**（`<=150L` 小檔一次直讀；已 `ast outline` 或 `>150L` 檔僅以 `ast slice` 或區段 `read_file` 切取目標函式，禁再整檔全讀）與 1–2 份對應既有測試檔慣例
+- [ ] 1. 全子系統探索與核心取證：先以 @{skill}("manual-ast")（`ast grep` 批次多字面值＋`ast find`＋`ast outline`）@{if.begin}(has_skill="manual-kdb")及 @{skill}("manual-kdb")（查閱詞典與託管文檔清單）@{if.end}()鎖定全部異動檔與非呼叫引用，並**在落檔規格前並發讀完各目標子系統核心實作**（`<=150L` 小檔一次直讀；`>150L` 檔依 `ast outline` 行號以單次多目標 `ast slice` 或**同輪一次讀足 `200~400L` 完整修改區段**，嚴禁跨多輪每次切讀 50~100 行擠牙膏，亦禁盲目整檔重讀上千行巨檔）與 1–2 份對應既有測試檔慣例
 - [ ] 2. 批次 A：僅讀 PXX-YY_auto.tmpl.md（先不讀 P06 與長篇標準檔）→ 立即落檔 P{XX}-{YY}_auto.md（真實路徑、§2 顯式標定「測試策略歸類」與精確測試檔名、Signature-Only、§5 [ ]）並過動刀前合規自檢
 - [ ] 3. 源碼實作：依 P01~P03 逐項完成全部需求實作（嚴守紅線：無死代碼／未接線欄位／吞例外／降低 API 可見性，生產註解禁殘留工單編號）
 @{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)- [ ] 4. 補寫新測試與子系統回歸：讀取 @{skill}("standards-testing") → 依 §2 歸類先核對既有代表測試檔慣例，優先於既有子系統測試檔擴充邊界與負向案例（僅全新獨立子系統新建檔，禁僅跑舊回歸替代補測）→ 執行受影響子系統全量回歸全綠

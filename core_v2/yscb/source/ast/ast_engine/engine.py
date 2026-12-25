@@ -15,6 +15,7 @@ from core.surface.sdk import (
 from core.surface.sdk.advanced import SnapshotReader
 
 from .grammar_registry import GrammarRegistry, normalize_space_ids
+from .grep_service import execute_space_grep
 from .l0_service import L0Service
 from .query_helpers import query_import_and_type_refs, rank_and_collapse_find_nodes
 from .models import (
@@ -27,6 +28,8 @@ from .models import (
     CleanOutput,
     EdgeKind,
     FileOutline,
+    GrepInput,
+    GrepOutput,
     OutlineInput,
     OutlineNode,
     OutlineOutput,
@@ -1296,6 +1299,10 @@ class AstService:
             else:
                 items_out.append(next(sliced_iter))
         return SlicePartsOutput(items=tuple(items_out), raw=req.raw)
+
+    def grep(self, ctx: TaskContext, req: GrepInput, cfg: AstConfig) -> GrepOutput:
+        target_spaces, space_warnings = _validate_requested_spaces(self._registry, cfg, req.spaces)
+        return execute_space_grep(ctx, self._registry, cfg, req, target_spaces, space_warnings)
 
     def clean(self, ctx: TaskContext, req: CleanInput, cfg: AstConfig) -> CleanOutput:
         all_spaces = normalize_space_ids((), fallback=self._registry.spaces or cfg.default_spaces)

@@ -1,8 +1,8 @@
-"""Core 2.0 SpaceId normalization and opt-in space_weights resolution (zero default spaces)."""
+"""Core 2.0 SpaceId normalization and opt-in doc space resolution (zero default spaces)."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Optional
 
@@ -10,20 +10,15 @@ from core.surface.sdk import SpaceId, SpaceSpec, TaskContext
 
 
 @dataclass(frozen=True, slots=True)
-class ResolvedSpaceWeight:
-    """Validated opt-in space matched against Core 2.0 SpaceClient."""
+class ResolvedDocSpace:
+    """Validated opt-in doc space matched against Core 2.0 SpaceClient."""
 
     space_id: str
-    weight: float
     description: str
 
 
 def normalize_space_key(raw_key: str) -> str:
-    """Normalize a space weight key to a valid Core 2.0 SpaceId string.
-
-    Bare names without '/' (e.g. 'docs') are normalized to synthetic union '/docs'
-    so SpaceId.parse() and ctx.spaces.diff() accept them cleanly.
-    """
+    """Normalize a space key to a valid Core 2.0 SpaceId string ('docs' -> '/docs')."""
     cleaned = raw_key.strip()
     if not cleaned:
         return ""
@@ -45,11 +40,11 @@ def _index_live_spaces(live_specs: Sequence[SpaceSpec]) -> tuple[dict[str, Space
 
 def resolve_effective_spaces(
     ctx: TaskContext,
-    raw_weights: Mapping[str, float],
+    raw_spaces: Sequence[str],
     *,
     single_space: Optional[str] = None,
-) -> tuple[ResolvedSpaceWeight, ...]:
-    """Intersect positive space_weights with live registered spaces (unregistered silently skipped)."""
+) -> tuple[ResolvedDocSpace, ...]:
+    """Intersect contributed doc spaces with live registered spaces (unregistered silently skipped)."""
     live_specs = ctx.spaces.list_spaces()
     by_full, by_union = _index_live_spaces(live_specs)
 
@@ -60,11 +55,8 @@ def resolve_effective_spaces(
         except ValueError:
             return ()
 
-    resolved: dict[str, ResolvedSpaceWeight] = {}
-    for raw_key, raw_w in sorted(raw_weights.items()):
-        weight = float(raw_w)
-        if weight <= 0.0:
-            continue
+    resolved: dict[str, ResolvedDocSpace] = {}
+    for raw_key in raw_spaces:
         try:
             norm_key = normalize_space_key(raw_key)
         except ValueError:
@@ -90,25 +82,7 @@ def resolve_effective_spaces(
             if canonical_id != target_norm and cand_union != target_norm:
                 continue
 
-        prev = resolved.get(canonical_id)
-        if prev is None or weight > prev.weight:
-            resolved[canonical_id] = ResolvedSpaceWeight(
-                space_id=canonical_id,
-                weight=weight,
-                description=desc,
-            )
+        if canonical_id not in resolved:
+            resolved[canonical_id] = ResolvedDocSpace(space_id=canonical_id, description=desc)
 
-    return tuple(sorted(resolved.values(), key=lambda r: (-r.weight, r.space_id)))
-
-
-def space_weight_for_file(
-    file_spaces: Sequence[str],
-    effective_weights: Mapping[str, float],
-) -> float:
-    """Return max positive weight across all registered spaces containing a file."""
-    best = 0.0
-    for sp in file_spaces:
-        w = effective_weights.get(sp, 0.0)
-        if w > best:
-            best = w
-    return best if best > 0.0 else 1.0
+    return tuple(sorted(resolved.values(), key=lambda r: r.space_id))

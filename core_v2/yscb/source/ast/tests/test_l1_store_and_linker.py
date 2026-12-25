@@ -605,6 +605,7 @@ class TestL1SyncAndS06Healing(WorkspaceTestFixture):
         finally:
             conn.close()
 
+    @requires(TestRequirement.ISOLATED_SANDBOX)
     def test_s06_body_only_contract_relink_healing_and_rebuild_parity(self) -> None:
         _configure_test_ast_space(self.sandbox.yscb_root)
         app_dir = self.sandbox.project_dir / "app"
@@ -773,57 +774,46 @@ class TestTrack8BStoreAndSync(WorkspaceTestFixture):
             newline="\n",
         )
 
+        db_p = self.sandbox.yscb_root / "storage.local" / "ast" / "index.db"
         with self.client() as cli:
             s0 = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput(rebuild=True)))
             self.assertEqual(s0.relink_mode, "rebuild")
             gen0 = s0.ast_generation
-            db_p = self.sandbox.yscb_root / "storage.local" / "ast" / "index.db"
 
-            # Verify is_exported=1 ONLY on top-level run, NOT on Worker.run
-            conn = sqlite3.connect(str(db_p))
-            try:
-                exp_rows = dict(
-                    conn.execute("SELECT fqn, is_exported FROM symbols WHERE file_path = 'py/exp.py' AND name = 'run'").fetchall()
-                )
-                self.assertEqual(exp_rows.get("run"), 1)
-                self.assertEqual(exp_rows.get("Worker.run"), 0)
-                folded_before = conn.execute("SELECT group_key, symbol_id FROM folded_groups ORDER BY group_key, symbol_id").fetchall()
-                self.assertEqual(len(folded_before), 2)
-                imp_span_before = conn.execute(
-                    "SELECT start_line, end_byte FROM edges WHERE source_file = 'py/exp.py' AND edge_kind = 'imports'"
-                ).fetchall()
-                self.assertTrue(imp_span_before and imp_span_before[0][0] == 3 and imp_span_before[0][1] > 0)
-            finally:
-                conn.close()
+        # Verify is_exported=1 ONLY on top-level run, NOT on Worker.run (outside live client to avoid virtiofs -shm SIGBUS)
+        conn = sqlite3.connect(str(db_p))
+        try:
+            exp_rows = dict(
+                conn.execute("SELECT fqn, is_exported FROM symbols WHERE file_path = 'py/exp.py' AND name = 'run'").fetchall()
+            )
+            self.assertEqual(exp_rows.get("run"), 1)
+            self.assertEqual(exp_rows.get("Worker.run"), 0)
+            folded_before = conn.execute("SELECT group_key, symbol_id FROM folded_groups ORDER BY group_key, symbol_id").fetchall()
+            self.assertEqual(len(folded_before), 2)
+            imp_span_before = conn.execute(
+                "SELECT start_line, end_byte FROM edges WHERE source_file = 'py/exp.py' AND edge_kind = 'imports'"
+            ).fetchall()
+            self.assertTrue(imp_span_before and imp_span_before[0][0] == 3 and imp_span_before[0][1] > 0)
+        finally:
+            conn.close()
 
-            # Body-only edit to Win.A.cs and py/exp.py -> folded_groups & real IMPORTS span preserved!
-            (p / "cs" / "Win.A.cs").write_text(
-                "namespace UI;\npublic partial class Win {\n    public int Calc() { return 42; }\n}\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            (p / "py" / "exp.py").write_text(
-                "__all__ = ['run']\n\nfrom py.lib import helper\n\n"
-                "def run() -> int:\n    # body edit\n    return helper() + 1\n\n"
-                "class Worker:\n    def run(self) -> int:\n        return 1\n",
-                encoding="utf-8",
-                newline="\n",
-            )
+        # Body-only edit to Win.A.cs and py/exp.py -> folded_groups & real IMPORTS span preserved!
+        (p / "cs" / "Win.A.cs").write_text(
+            "namespace UI;\npublic partial class Win {\n    public int Calc() { return 42; }\n}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (p / "py" / "exp.py").write_text(
+            "__all__ = ['run']\n\nfrom py.lib import helper\n\n"
+            "def run() -> int:\n    # body edit\n    return helper() + 1\n\n"
+            "class Worker:\n    def run(self) -> int:\n        return 1\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        with self.client() as cli:
             s1 = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput()))
             self.assertEqual(s1.relink_mode, "body_only")
             gen1 = s1.ast_generation
-
-            conn = sqlite3.connect(str(db_p))
-            try:
-                folded_after = conn.execute("SELECT group_key, symbol_id FROM folded_groups ORDER BY group_key, symbol_id").fetchall()
-                self.assertEqual(folded_after, folded_before, "body_only MUST preserve folded_groups!")
-                imp_span_after = conn.execute(
-                    "SELECT start_line, end_byte FROM edges WHERE source_file = 'py/exp.py' AND edge_kind = 'imports'"
-                ).fetchall()
-                self.assertEqual(imp_span_after, imp_span_before, "body_only MUST preserve real IMPORTS spans!")
-            finally:
-                conn.close()
-
             # since_gen filters strictly to files modified after gen0
             q_since = assert_outcome_ok(self, cli.call(ast_sdk.AST_QUERY_NODES_REF, ast_sdk.QueryNodesInput(since_gen=gen0)))
             since_files = {n.file_path for n in q_since.nodes}
@@ -831,14 +821,22 @@ class TestTrack8BStoreAndSync(WorkspaceTestFixture):
             q_since_latest = assert_outcome_ok(self, cli.call(ast_sdk.AST_QUERY_NODES_REF, ast_sdk.QueryNodesInput(since_gen=gen1)))
             self.assertEqual(q_since_latest.nodes, ())
 
+        conn = sqlite3.connect(str(db_p))
+        try:
+            folded_after = conn.execute("SELECT group_key, symbol_id FROM folded_groups ORDER BY group_key, symbol_id").fetchall()
+            self.assertEqual(folded_after, folded_before, "body_only MUST preserve folded_groups!")
+            imp_span_after = conn.execute(
+                "SELECT start_line, end_byte FROM edges WHERE source_file = 'py/exp.py' AND edge_kind = 'imports'"
+            ).fetchall()
+            self.assertEqual(imp_span_after, imp_span_before, "body_only MUST preserve real IMPORTS spans!")
             # M:N file_spaces: add extra membership 'extra/sp' for py/exp.py and orphan 'extra/sp' file check via clean -s
-            conn = sqlite3.connect(str(db_p))
-            try:
-                conn.execute("INSERT OR IGNORE INTO file_spaces (file_path, space_key) VALUES ('py/exp.py', 'extra/sp')")
-                conn.commit()
-            finally:
-                conn.close()
+            conn.execute("INSERT OR IGNORE INTO file_spaces (file_path, space_key) VALUES ('py/exp.py', 'extra/sp')")
+            conn.commit()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            conn.close()
 
+        with self.client() as cli:
             cl_sub = assert_outcome_ok(
                 self,
                 cli.call(
@@ -853,13 +851,15 @@ class TestTrack8BStoreAndSync(WorkspaceTestFixture):
             q_survive = assert_outcome_ok(self, cli.call(ast_sdk.AST_QUERY_NODES_REF, ast_sdk.QueryNodesInput(files=("py/exp.py",))))
             self.assertGreaterEqual(len(q_survive.nodes), 2)
 
-            # ast_config_hash invalidation triggers rebuild instead of noop
-            conn = sqlite3.connect(str(db_p))
-            try:
-                conn.execute("UPDATE ast_meta SET value = 'stale_cfg_hash_00' WHERE key = 'ast_config_hash'")
-                conn.commit()
-            finally:
-                conn.close()
+        # ast_config_hash invalidation triggers rebuild instead of noop
+        conn = sqlite3.connect(str(db_p))
+        try:
+            conn.execute("UPDATE ast_meta SET value = 'stale_cfg_hash_00' WHERE key = 'ast_config_hash'")
+            conn.commit()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            conn.close()
+        with self.client() as cli:
             s_inv = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput()))
             self.assertEqual(s_inv.relink_mode, "rebuild")
 
@@ -1273,6 +1273,7 @@ class TestTrack8BStoreAndSync(WorkspaceTestFixture):
             finally:
                 cli.call("core.daemon.stop", {})
 
+    @requires(TestRequirement.ISOLATED_SANDBOX)
     def test_non_code_markdown_fast_relink_and_status_cache_parity(self) -> None:
         """Pure non-code Markdown add/heading-edit/delete uses targeted relink with exact rebuild parity and O(1) status stats."""
         _configure_test_ast_space(self.sandbox.yscb_root)

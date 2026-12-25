@@ -1,11 +1,10 @@
-"""Declarative Tier 1 module entry for knowledge-db 2.0 (13 CLI tasks, bg_sync, AW macro & gate)."""
+"""Declarative Tier 1 module entry for knowledge-db 2.0 (pure doc governance & domain lexicon)."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import json
 import re
-import time
 from types import MappingProxyType
 from typing import ClassVar, Final, Optional
 
@@ -17,7 +16,6 @@ from core.surface.sdk import (
     Module,
     ModuleDatabase,
     ModuleEnv,
-    ProgressEvent,
     SecurityTier,
     TaskContext,
     TaskRef,
@@ -28,10 +26,7 @@ from core.surface.sdk import (
 from yscb.ast.sdk import AST_INDEX_UPDATED_EVENT, AST_STATUS_REF, AstIndexUpdatedPayload, StatusInput
 
 from .knowledge_db.config import KDB_EXTENSION_POINTS, KnowledgeDBConfig, LexiconContribSpec
-from .knowledge_db.embedding.service import EmbeddingService
 from .knowledge_db.entry_dtos import (
-    AwMacroEvalRequest,
-    AwMacroEvalResult,
     AwPlanGateIssue,
     AwPlanGateRequest,
     AwPlanGateResult,
@@ -43,10 +38,6 @@ from .knowledge_db.entry_dtos import (
     LexiconMutateInput,
     LexiconMutationOutput,
     LexiconRemoveInput,
-    ModelDownloadInput,
-    ModelDownloadOutput,
-    ModelStatusInput,
-    ModelStatusOutput,
 )
 from .knowledge_db.governance.checker import run_docs_check
 from .knowledge_db.governance.frontmatter import make_doc_classifier
@@ -59,43 +50,32 @@ from .knowledge_db.lexicon.store import (
     save_project_lexicon,
     validate_lexicon_term_allowed,
 )
-from .knowledge_db.retrieval.engine import HybridRetrievalEngine
 from .knowledge_db.store.repository import KdbRepository
 from .knowledge_db.store.schema import (
     DB_NAME,
     KDB_SCHEMA_MIGRATIONS,
-    STAGE2_HEARTBEAT_TTL_MS,
     WM_ACKED_AST_GEN,
     WM_LAST_DOCS_CHECK_GEN,
     WM_LAST_DOCS_CHECK_SIG,
-    WM_STAGE2_HEARTBEAT_MS,
-    WM_STAGE2_PHASE,
-    WM_STAGE2_STARTED_AT_MS,
     is_plans_space_id,
     space_gen_watermark_key,
 )
-from .knowledge_db.sync.coordinator import compute_config_hash, sync_workspace
-from .knowledge_db.sync.spaces import ResolvedSpaceWeight, normalize_space_key, resolve_effective_spaces
+from .knowledge_db.sync.coordinator import compute_config_hash, sync_docs_workspace
+from .knowledge_db.sync.spaces import ResolvedDocSpace, normalize_space_key, resolve_effective_spaces
 from .sdk import (
     DocsCheckInput,
     DocsCheckOutput,
     DocsListInput,
     DocsListOutput,
-    KdbIndexInput,
-    KdbIndexOutput,
     KdbStatusInput,
     KdbStatusOutput,
     MeansInput,
     MeansOutput,
-    RetrievalMode,
-    SearchInput,
-    SearchOutput,
     SpaceCorpusStats,
-    VectorIndexStats,
 )
 
-_BG_SYNC_EXEC_REF: TaskRef[BgSyncEventBatch, KdbIndexOutput] = TaskRef(
-    "knowledge-db.bg_sync_exec", BgSyncEventBatch, KdbIndexOutput
+_BG_SYNC_EXEC_REF: TaskRef[BgSyncEventBatch, KdbCleanOutput] = TaskRef(
+    "knowledge-db.bg_sync_exec", BgSyncEventBatch, KdbCleanOutput
 )
 
 
@@ -107,8 +87,8 @@ def _fold_ast_events(batch: Sequence[AstIndexUpdatedPayload]) -> BgSyncEventBatc
     touched_spaces: set[str] = set()
     for ev in batch:
         actions.append(ev.action)
-        updated.update(ev.updated_files)
-        deleted.update(ev.deleted_files)
+        updated.update(f for f in ev.updated_files if f.lower().endswith((".md", ".markdown")))
+        deleted.update(f for f in ev.deleted_files if f.lower().endswith((".md", ".markdown")))
         cleaned_spaces.update(ev.spaces_cleaned)
         touched_spaces.update(ev.space_generations.keys())
     return BgSyncEventBatch(
@@ -134,12 +114,12 @@ def _split_csv_terms(raw: Optional[str]) -> tuple[str, ...]:
     return tuple(out)
 
 
-def _extract_contributed_weights(ctx: TaskContext, agg: Optional[object] = None) -> dict[str, float]:
+def _extract_contributed_spaces(ctx: TaskContext, agg: Optional[object] = None) -> tuple[str, ...]:
     view = agg if agg is not None else ctx.load_contributes()
-    if not view.has_point("space_weights"):
-        return {}
-    raw = view.decode_point("space_weights", dict[str, float])
-    return {k: float(v) for k, v in raw.items() if isinstance(k, str)}
+    if not view.has_point("spaces"):
+        return ()
+    raw = view.decode_point("spaces", tuple[str, ...])
+    return tuple(x.strip() for x in raw if isinstance(x, str) and x.strip())
 
 
 def _extract_contributed_doc_types(ctx: TaskContext, agg: Optional[object] = None) -> tuple[str, ...]:
@@ -158,16 +138,15 @@ def _extract_contributed_lexicon(ctx: TaskContext, agg: Optional[object] = None)
 
 
 class KnowledgeDbModule(Module):
-    """Declarative Tier 1 module entry for knowledge-db 2.0."""
+    """Declarative Tier 1 module entry for knowledge-db 2.0 (doc governance & domain lexicon)."""
 
     id: ClassVar[str] = "knowledge-db"
     aliases: ClassVar[tuple[str, ...]] = ("kdb",)
-    description: ClassVar[str] = "Semantic hybrid search, domain lexicon, and header-driven doc stewardship."
+    description: ClassVar[str] = "Header-driven Markdown documentation governance and domain lexicon."
     config_type: ClassVar[Optional[type[object]]] = KnowledgeDBConfig
     extension_points: ClassVar[tuple[ExtensionPointSpec[object], ...]] = KDB_EXTENSION_POINTS
     group_summaries: ClassVar[Mapping[str, str]] = MappingProxyType(
         {
-            "model": "Inspect or pre-download local FastEmbed ONNX embedding weights",
             "lexicon": "Manage Git-tracked project domain lexicon entries",
             "docs": "List managed/unmanaged Markdown tables and run D1-D4 link/anchor checks",
         }
@@ -176,8 +155,6 @@ class KnowledgeDbModule(Module):
     def __init__(self) -> None:
         self._db: Optional[ModuleDatabase] = None
         self._repo: Optional[KdbRepository] = None
-        self._retrieval = HybridRetrievalEngine()
-        self._emb_cache: dict[tuple[str, int], EmbeddingService] = {}
         self._lexicon_cache: Optional[tuple[tuple[object, ...], LexiconIndex]] = None
 
     def on_init(self, env: ModuleEnv) -> None:
@@ -196,14 +173,6 @@ class KnowledgeDbModule(Module):
         if self._repo is None:
             raise YscbError(ErrorCode.INTERNAL_ERROR, "KnowledgeDbModule database not initialized.")
         return self._repo
-
-    def _get_embedding_service(self, ctx: TaskContext, cfg: KnowledgeDBConfig) -> EmbeddingService:
-        key = (cfg.embedding_model, cfg.resolve_thread_budget())
-        svc = self._emb_cache.get(key)
-        if svc is None:
-            svc = EmbeddingService(ctx.vfs, model_name=key[0], threads=key[1])
-            self._emb_cache[key] = svc
-        return svc
 
     def _load_merged_lexicon(self, ctx: TaskContext, agg: Optional[object] = None) -> LexiconIndex:
         contributed = _extract_contributed_lexicon(ctx, agg)
@@ -226,92 +195,17 @@ class KnowledgeDbModule(Module):
         return built
 
     @task(
-        cli="search",
-        name="search",
-        summary="Hybrid 4-field BM25 + ONNX RRF search across opt-in spaces with 3-tier rendering.",
-        security=SecurityTier.SAFE,
-        dispatch_mode=DispatchMode.HYBRID,
-        lock=None,
-        concurrency=ConcurrencyMode.PARALLEL,
-    )
-    def search(self, req: SearchInput, ctx: TaskContext) -> SearchOutput:
-        cfg = ctx.load_config(KnowledgeDBConfig)
-        repo = self._require_repo()
-        emb = self._get_embedding_service(ctx, cfg)
-        agg = ctx.load_contributes()
-        lex = self._load_merged_lexicon(ctx, agg)
-        weights = _extract_contributed_weights(ctx, agg)
-        doc_types = _extract_contributed_doc_types(ctx, agg)
-        return self._retrieval.search(
-            ctx,
-            req,
-            repo=repo,
-            cfg=cfg,
-            embedding_svc=emb,
-            lexicon=lex,
-            raw_space_weights=weights,
-            doc_types=doc_types,
-            doc_classifier=make_doc_classifier(doc_types),
-        )
-
-    @task(
-        cli="index",
-        name="index",
-        summary="Synchronize lexical postings, doc tables, and ONNX vectors across opt-in spaces.",
-        security=SecurityTier.CONDITIONAL,
-        dispatch_mode=DispatchMode.HYBRID,
-        lock="kdb:db",
-        concurrency=ConcurrencyMode.PREEMPT,
-    )
-    def index(self, req: KdbIndexInput, ctx: TaskContext) -> KdbIndexOutput:
-        cfg = ctx.load_config(KnowledgeDBConfig)
-        repo = self._require_repo()
-        emb = self._get_embedding_service(ctx, cfg)
-        agg = ctx.load_contributes()
-        weights = _extract_contributed_weights(ctx, agg)
-        doc_types = _extract_contributed_doc_types(ctx, agg)
-        target_space = None if req.all_spaces else req.space
-        res = sync_workspace(
-            ctx,
-            repo,
-            cfg,
-            emb,
-            raw_space_weights=weights,
-            doc_types=doc_types,
-            doc_classifier=make_doc_classifier(doc_types),
-            single_space=target_space,
-            force=req.force,
-            run_vectors=cfg.enable_vector_search and emb.has_local_model(),
-            is_cold_probe=False,
-            allow_foreground_yield=False,
-            scan_spaces=True,
-        )
-        return KdbIndexOutput(
-            acked_ast_generation=res.acked_ast_generation,
-            updated_files=res.updated_files,
-            deleted_files=res.deleted_files,
-            total_symbols=res.total_symbols,
-            reused_vectors=res.reused_vectors,
-            computed_vectors=res.computed_vectors,
-            managed_docs=res.managed_docs,
-            unmanaged_docs=res.unmanaged_docs,
-            elapsed_ms=res.elapsed_ms,
-        )
-
-    @task(
         cli="status",
         name="status",
-        summary="Lock-free O(1) observability snapshot of watermarks, corpus stats, and vector coverage.",
+        summary="Lock-free O(1) observability snapshot of doc governance watermarks and lexicon stats.",
         security=SecurityTier.SAFE,
         dispatch_mode=DispatchMode.HYBRID,
         lock=None,
         concurrency=ConcurrencyMode.PARALLEL,
     )
     def status(self, req: KdbStatusInput, ctx: TaskContext) -> KdbStatusOutput:
-        cfg = ctx.load_config(KnowledgeDBConfig)
         repo = self._require_repo()
-        emb = self._get_embedding_service(ctx, cfg)
-        summary = repo.read_summary(emb.model_name)
+        summary = repo.read_summary()
         wms = summary.watermarks
         ast_res = ctx.call(AST_STATUS_REF, StatusInput())
         ast_gen_live = ast_res.value.ast_generation if (ast_res.ok and ast_res.value is not None) else 0
@@ -320,9 +214,9 @@ class KnowledgeDbModule(Module):
             for ast_sp in ast_res.value.spaces:
                 ast_space_gens[normalize_space_key(ast_sp.space_id)] = int(ast_sp.space_generation)
         agg = ctx.load_contributes()
-        weights = _extract_contributed_weights(ctx, agg)
+        raw_spaces = _extract_contributed_spaces(ctx, agg)
         target_space = None if req.all_spaces else req.space
-        eff_spaces = resolve_effective_spaces(ctx, weights, single_space=target_space)
+        eff_spaces = resolve_effective_spaces(ctx, raw_spaces, single_space=target_space)
         lex = self._load_merged_lexicon(ctx, agg)
 
         space_counts = repo.read_all_space_counts([sp.space_id for sp in eff_spaces])
@@ -333,70 +227,34 @@ class KnowledgeDbModule(Module):
                 sp_st = ctx.spaces.status(sp.space_id)
                 live_gen = int(sp_st.generation.value)
             acked_sp = int(wms.get(space_gen_watermark_key(sp.space_id), "0") or 0)
-            f_cnt, s_cnt, m_cnt, u_cnt = space_counts.get(sp.space_id, (0, 0, 0, 0))
+            f_cnt, m_cnt, u_cnt = space_counts.get(sp.space_id, (0, 0, 0))
             space_stats.append(
                 SpaceCorpusStats(
                     space_id=sp.space_id,
-                    weight=sp.weight,
                     space_generation=live_gen,
                     acked_space_generation=acked_sp,
                     in_sync=(acked_sp == live_gen),
                     indexed_files=f_cnt,
-                    symbol_count=s_cnt,
                     managed_doc_count=m_cnt,
                     unmanaged_doc_count=u_cnt,
                 )
             )
 
-        downloaded = emb.has_local_model()
-        total_syms = summary.total_symbols
-        emb_syms = summary.embedded_symbols
-        cov_pct = (100.0 * emb_syms / total_syms) if total_syms > 0 else (100.0 if downloaded else 0.0)
-        phase = wms.get(WM_STAGE2_PHASE, "idle")
-        started_ms = int(wms.get(WM_STAGE2_STARTED_AT_MS, "0") or 0)
-        hb_ms = int(wms.get(WM_STAGE2_HEARTBEAT_MS, "0") or 0)
-        now_ms = int(time.time() * 1000)
-        busy_ms = (
-            max(0, now_ms - started_ms)
-            if (phase == "embedding" and started_ms > 0 and hb_ms > 0 and (now_ms - hb_ms) <= STAGE2_HEARTBEAT_TTL_MS)
-            else 0
-        )
-
-        if not cfg.enable_vector_search:
-            r_mode: RetrievalMode = "lexical_bm25_only"
-        elif downloaded and (total_syms == 0 or emb_syms >= total_syms) and busy_ms == 0:
-            r_mode = "hybrid_rrf"
-        else:
-            r_mode = "lexical_bm25_degraded"
-
         return KdbStatusOutput(
             db_exists=ctx.vfs.exists(f"storage.local://@/{DB_NAME}.db"),
-            retrieval_mode=r_mode,
             ast_generation=ast_gen_live,
             acked_ast_generation=int(wms.get(WM_ACKED_AST_GEN, "0") or 0),
             last_docs_check_gen=int(wms.get(WM_LAST_DOCS_CHECK_GEN, "0") or 0),
-            total_symbols=total_syms,
-            total_postings_terms=summary.total_postings_terms,
             lexicon_term_count=len(lex.list_entries()),
             managed_doc_count=summary.managed_doc_count,
             unmanaged_doc_count=summary.unmanaged_doc_count,
-            vector=VectorIndexStats(
-                enabled=cfg.enable_vector_search,
-                model_name=emb.model_name,
-                model_downloaded=downloaded,
-                dimension=summary.embedding_dim,
-                embedded_symbols=emb_syms,
-                total_symbols=total_syms,
-                coverage_pct=cov_pct,
-                stage2_busy_elapsed_ms=busy_ms,
-            ),
             spaces=tuple(space_stats),
         )
 
     @task(
         cli="clean",
         name="clean",
-        summary="Clean index.db entirely or unlink a single space with ref-counted orphan reclamation.",
+        summary="Clean index.db entirely or unlink a single doc space.",
         security=SecurityTier.GATED,
         dispatch_mode=DispatchMode.COLD_ONLY,
         lock="kdb:db",
@@ -412,68 +270,9 @@ class KnowledgeDbModule(Module):
         return KdbCleanOutput(scope="all", removed_count=removed)
 
     @task(
-        cli=("model", "status"),
-        name="model_status",
-        summary="Inspect local FastEmbed ONNX model cache readiness and embedding dimensionality.",
-        security=SecurityTier.SAFE,
-        dispatch_mode=DispatchMode.HYBRID,
-        lock=None,
-        concurrency=ConcurrencyMode.PARALLEL,
-    )
-    def model_status(self, req: ModelStatusInput, ctx: TaskContext) -> ModelStatusOutput:
-        cfg = ctx.load_config(KnowledgeDBConfig)
-        emb = self._get_embedding_service(ctx, cfg)
-        probe = emb.probe_status()
-        dim = probe.dimension
-        if dim == 0:
-            dim = self._require_repo().read_summary(emb.model_name).embedding_dim
-        return ModelStatusOutput(
-            model_name=probe.model_name,
-            cache_uri=probe.cache_uri,
-            downloaded=probe.downloaded,
-            dimension=dim,
-            error_message=probe.error_message,
-        )
-
-    @task(
-        cli=("model", "download"),
-        name="model_download",
-        summary="Download configured FastEmbed ONNX embedding weights into storage.local://@/models.",
-        security=SecurityTier.CONDITIONAL,
-        dispatch_mode=DispatchMode.COLD_ONLY,
-        lock=None,
-        concurrency=ConcurrencyMode.PARALLEL,
-    )
-    def model_download(self, req: ModelDownloadInput, ctx: TaskContext) -> ModelDownloadOutput:
-        cfg = ctx.load_config(KnowledgeDBConfig)
-        emb = self._get_embedding_service(ctx, cfg)
-        ctx.report_progress(
-            ProgressEvent(
-                phase="model_download",
-                completed=0,
-                total=0,
-                message=f"Downloading ONNX embedding model '{emb.model_name}'...",
-            )
-        )
-        res = emb.download_model(force=req.force)
-        ctx.report_progress(
-            ProgressEvent(
-                phase="model_download",
-                completed=1,
-                total=1,
-                message="Embedding model ready",
-            )
-        )
-        return ModelDownloadOutput(
-            model_name=res.model_name,
-            cache_uri=res.cache_uri,
-            dimension=res.dimension,
-        )
-
-    @task(
         cli="means",
         name="means",
-        summary="Look up domain term definition, bidirectional synonyms (0.6x), aliases, and related terms.",
+        summary="Look up domain term definition, bidirectional synonyms, aliases, and related terms.",
         security=SecurityTier.SAFE,
         dispatch_mode=DispatchMode.HYBRID,
         lock=None,
@@ -527,7 +326,6 @@ class KnowledgeDbModule(Module):
         merged = self._load_merged_lexicon(ctx)
         exact_m, _ = merged.lookup_means(cleaned, exact=True)
         return LexiconMutationOutput(action="added", term=cleaned, entry=exact_m[0] if exact_m else None)
-
 
     @task(
         cli=("lexicon", "set"),
@@ -592,27 +390,22 @@ class KnowledgeDbModule(Module):
         summary="List managed_docs and unmanaged_docs dual-table inventory joined via M:N file_spaces.",
         security=SecurityTier.SAFE,
         dispatch_mode=DispatchMode.HYBRID,
-        lock=None,
-        concurrency=ConcurrencyMode.PARALLEL,
+        lock="kdb:db",
+        concurrency=ConcurrencyMode.SERIALIZE,
     )
     def docs_list(self, req: DocsListInput, ctx: TaskContext) -> DocsListOutput:
         repo = self._require_repo()
-        cfg = ctx.load_config(KnowledgeDBConfig)
         agg = ctx.load_contributes()
-        weights = _extract_contributed_weights(ctx, agg)
+        raw_spaces = _extract_contributed_spaces(ctx, agg)
         doc_types = _extract_contributed_doc_types(ctx, agg)
-        emb = self._get_embedding_service(ctx, cfg)
-        sync_res = sync_workspace(
+        sync_res = sync_docs_workspace(
             ctx,
             repo,
-            cfg,
-            emb,
-            raw_space_weights=weights,
+            raw_spaces=raw_spaces,
             doc_types=doc_types,
             doc_classifier=make_doc_classifier(doc_types),
-            run_vectors=False,
             scan_spaces=True,
-            skip_summary=True,
+            sync_ast=False,
         )
         sp_filter = normalize_space_key(req.space) if req.space else None
         managed, unmanaged = repo.list_docs(scope=req.scope, space_id=sp_filter, status=req.status)
@@ -628,29 +421,25 @@ class KnowledgeDbModule(Module):
         summary="Run deterministic D1-D4 validation on managed docs and stamp last_docs_check_gen when clean.",
         security=SecurityTier.SAFE,
         dispatch_mode=DispatchMode.HYBRID,
-        lock=None,
-        concurrency=ConcurrencyMode.PARALLEL,
+        lock="kdb:db",
+        concurrency=ConcurrencyMode.SERIALIZE,
     )
     def docs_check(self, req: DocsCheckInput, ctx: TaskContext) -> DocsCheckOutput:
         repo = self._require_repo()
         cfg = ctx.load_config(KnowledgeDBConfig)
         agg = ctx.load_contributes()
-        weights = _extract_contributed_weights(ctx, agg)
+        raw_spaces = _extract_contributed_spaces(ctx, agg)
         doc_types = _extract_contributed_doc_types(ctx, agg)
-        eff_spaces = resolve_effective_spaces(ctx, weights)
-        emb = self._get_embedding_service(ctx, cfg)
-        sync_res = sync_workspace(
+        eff_spaces = resolve_effective_spaces(ctx, raw_spaces)
+        sync_res = sync_docs_workspace(
             ctx,
             repo,
-            cfg,
-            emb,
-            raw_space_weights=weights,
+            raw_spaces=raw_spaces,
             doc_types=doc_types,
             doc_classifier=make_doc_classifier(doc_types),
-            run_vectors=False,
             scan_spaces=True,
+            sync_ast=True,
             pre_resolved_spaces=eff_spaces,
-            skip_summary=True,
         )
         is_full_check = not (req.path_prefix and req.path_prefix.strip())
         report = run_docs_check(
@@ -659,7 +448,8 @@ class KnowledgeDbModule(Module):
             path_prefix=req.path_prefix,
             strict=req.strict,
             stamp_watermark=False,
-            trust_indexed_paths=True,
+            trust_indexed_paths=False,
+            max_rendered_issues=cfg.max_rendered_issues,
         )
         if is_full_check:
             if report.error_count == 0:
@@ -668,7 +458,6 @@ class KnowledgeDbModule(Module):
                     spaces_sig=_build_stored_non_plan_docs_sig(
                         ctx,
                         repo,
-                        cfg,
                         eff_spaces,
                         doc_types,
                         pre_merkles=sync_res.space_merkles,
@@ -680,7 +469,7 @@ class KnowledgeDbModule(Module):
 
     @task(
         name="bg_sync",
-        summary="Lock-free filter for AST_INDEX_UPDATED_EVENT dispatching serialized background sync.",
+        summary="Lock-free filter for AST_INDEX_UPDATED_EVENT dispatching serialized doc sync.",
         security=SecurityTier.SAFE,
         dispatch_mode=DispatchMode.DAEMON_ONLY,
         lock=None,
@@ -688,8 +477,8 @@ class KnowledgeDbModule(Module):
     )
     @on_event(AST_INDEX_UPDATED_EVENT, background_only=True, mapper=_fold_ast_events)
     def bg_sync(self, req: BgSyncEventBatch, ctx: TaskContext) -> None:
-        weights = _extract_contributed_weights(ctx)
-        eff = resolve_effective_spaces(ctx, weights)
+        raw_spaces = _extract_contributed_spaces(ctx)
+        eff = resolve_effective_spaces(ctx, raw_spaces)
         if not eff:
             return
         tracked_keys: set[str] = set()
@@ -715,75 +504,49 @@ class KnowledgeDbModule(Module):
 
     @task(
         name="bg_sync_exec",
-        summary="Serialized Stage 1 lexical/doc delta sync + Stage 2 micro-batched ONNX catch-up.",
+        summary="Serialized Markdown doc-table delta sync worker.",
         security=SecurityTier.SAFE,
         dispatch_mode=DispatchMode.DAEMON_ONLY,
         lock="kdb:db",
         concurrency=ConcurrencyMode.SERIALIZE,
     )
-    def bg_sync_exec(self, req: BgSyncEventBatch, ctx: TaskContext) -> KdbIndexOutput:
-        cfg = ctx.load_config(KnowledgeDBConfig)
+    def bg_sync_exec(self, req: BgSyncEventBatch, ctx: TaskContext) -> KdbCleanOutput:
         repo = self._require_repo()
-        emb = self._get_embedding_service(ctx, cfg)
-        weights = _extract_contributed_weights(ctx)
+        raw_spaces = _extract_contributed_spaces(ctx)
         doc_types = _extract_contributed_doc_types(ctx)
-        res = sync_workspace(
+        res = sync_docs_workspace(
             ctx,
             repo,
-            cfg,
-            emb,
-            raw_space_weights=weights,
+            raw_spaces=raw_spaces,
             doc_types=doc_types,
             doc_classifier=make_doc_classifier(doc_types),
-            run_vectors=cfg.enable_vector_search and emb.has_local_model(),
-            is_cold_probe=False,
-            allow_foreground_yield=True,
-            event_updated_files=req.updated_files,
-            event_deleted_files=req.deleted_files,
-            event_force_rebuild=any(act in ("cleaned", "rebuilt") for act in req.actions),
+            force=any(act in ("cleaned", "rebuilt") for act in req.actions),
+            scan_spaces=False,
+            sync_ast=False,
         )
-        return KdbIndexOutput(
-            acked_ast_generation=res.acked_ast_generation,
-            updated_files=res.updated_files,
-            deleted_files=res.deleted_files,
-            total_symbols=res.total_symbols,
-            reused_vectors=res.reused_vectors,
-            computed_vectors=res.computed_vectors,
-            managed_docs=res.managed_docs,
-            unmanaged_docs=res.unmanaged_docs,
-            elapsed_ms=res.elapsed_ms,
-        )
-
-    @task(
-        name="macro_spaces_table",
-        summary="Render registered knowledge-db spaces and weights table for Stage 2 skill packaging.",
-        security=SecurityTier.SAFE,
-        concurrency=ConcurrencyMode.PARALLEL,
-    )
-    def macro_spaces_table(self, req: AwMacroEvalRequest, ctx: TaskContext) -> AwMacroEvalResult:
-        table_md = self._render_registered_spaces_markdown(ctx)
-        return AwMacroEvalResult(values={item.call_id: table_md for item in req.items})
+        return KdbCleanOutput(scope="bg_sync", removed_count=res.deleted_files)
 
     @task(
         name="gate_sync_docs",
         summary="2-phase doc sync gate: pending entry briefs affected docs (NOT_STARTED), active verifies D1-D4 links.",
         security=SecurityTier.SAFE,
-        concurrency=ConcurrencyMode.PARALLEL,
+        lock="kdb:db",
+        concurrency=ConcurrencyMode.SERIALIZE,
     )
     def gate_sync_docs(self, req: AwPlanGateRequest, ctx: TaskContext) -> AwPlanGateResult:
         self_step = next((s for s in req.ledger_steps if s.instance_id == req.instance_id), None)
         is_passed_reverify = req.prior_state == "passed" or (self_step is not None and self_step.state == "passed")
         repo = self._require_repo()
         cfg = ctx.load_config(KnowledgeDBConfig)
-        weights = _extract_contributed_weights(ctx)
+        raw_spaces = _extract_contributed_spaces(ctx)
         doc_types = _extract_contributed_doc_types(ctx)
-        effective_spaces = resolve_effective_spaces(ctx, weights)
+        effective_spaces = resolve_effective_spaces(ctx, raw_spaces)
         if is_passed_reverify:
             wms = repo.read_watermarks()
             prev_gen = int(wms.get(WM_LAST_DOCS_CHECK_GEN, "0") or 0)
             prev_sig = wms.get(WM_LAST_DOCS_CHECK_SIG, "")
             if prev_gen > 0 and prev_sig:
-                live_sig = _scan_non_plan_space_sig(ctx, repo, cfg, effective_spaces, doc_types)
+                live_sig = _scan_non_plan_space_sig(ctx, repo, effective_spaces, doc_types)
                 if live_sig == prev_sig:
                     fast_summary = (
                         (self_step.summary if self_step is not None else "")
@@ -791,17 +554,15 @@ class KnowledgeDbModule(Module):
                     )
                     return AwPlanGateResult(status="PASS", summary=fast_summary)
 
-        emb = self._get_embedding_service(ctx, cfg)
-        sync_workspace(
+        sync_res = sync_docs_workspace(
             ctx,
             repo,
-            cfg,
-            emb,
-            raw_space_weights=weights,
+            raw_spaces=raw_spaces,
             doc_types=doc_types,
             doc_classifier=make_doc_classifier(doc_types),
-            run_vectors=False,
             scan_spaces=True,
+            sync_ast=not (not is_passed_reverify and req.prior_state == "pending"),
+            pre_resolved_spaces=effective_spaces,
         )
         affected_docs = _find_plan_affected_managed_docs(ctx, req, repo)
         affected_hint = _format_affected_docs_hint(affected_docs)
@@ -853,7 +614,14 @@ class KnowledgeDbModule(Module):
                 ),
             )
 
-        report = run_docs_check(ctx, repo, path_prefix=None, strict=False, stamp_watermark=False)
+        report = run_docs_check(
+            ctx,
+            repo,
+            path_prefix=None,
+            strict=False,
+            stamp_watermark=False,
+            max_rendered_issues=cfg.max_rendered_issues,
+        )
         if report.error_count > 0:
             repo.stamp_docs_check_gen(0)
             gate_issues = tuple(
@@ -875,7 +643,13 @@ class KnowledgeDbModule(Module):
 
         repo.stamp_docs_check_gen(
             report.ast_generation,
-            spaces_sig=_build_stored_non_plan_docs_sig(ctx, repo, cfg, effective_spaces, doc_types),
+            spaces_sig=_build_stored_non_plan_docs_sig(
+                ctx,
+                repo,
+                effective_spaces,
+                doc_types,
+                pre_merkles=sync_res.space_merkles,
+            ),
         )
         base_summary = (
             self_step.summary
@@ -883,24 +657,6 @@ class KnowledgeDbModule(Module):
             else f"已通過 {report.checked_managed_count} 篇託管文檔連結與錨點有效性檢核 (gen={report.ast_generation})"
         )
         return AwPlanGateResult(status="PASS", summary=base_summary)
-
-    def _render_registered_spaces_markdown(self, ctx: TaskContext) -> str:
-        weights = _extract_contributed_weights(ctx)
-        eff = resolve_effective_spaces(ctx, weights)
-        if not eff:
-            return (
-                "| 空間代號 (`space_id`) | 檢索權重 (`weight`) | 空間定位說明 |\n"
-                "| :--- | :---: | :--- |\n"
-                "| *(尚未配置檢索空間)* | `-` | 請於 `config://knowledge-db/contribute.json` 宣告 `space_weights` |"
-            )
-        rows = [
-            "| 空間代號 (`space_id`) | 檢索權重 (`weight`) | 空間定位說明 |",
-            "| :--- | :---: | :--- |",
-        ]
-        for sp in eff:
-            desc = sp.description or "已納管檢索空間"
-            rows.append(f"| `{sp.space_id}` | `{sp.weight:.2f}` | {desc} |")
-        return "\n".join(rows)
 
 
 _PLAN_DOC_CANDIDATES: Final[tuple[str, ...]] = (
@@ -1057,15 +813,14 @@ def _format_affected_docs_hint(affected: Sequence[str], *, cap: int = 6) -> str:
 def _build_stored_non_plan_docs_sig(
     ctx: TaskContext,
     repo: KdbRepository,
-    cfg: KnowledgeDBConfig,
-    effective_spaces: Sequence[ResolvedSpaceWeight],
+    effective_spaces: Sequence[ResolvedDocSpace],
     doc_types: Sequence[str],
     *,
     pre_merkles: Optional[Mapping[str, str]] = None,
 ) -> str:
     """Build deterministic config + non-pure-plans (space_gen, merkle_root) signature."""
     managed_doc_spaces = repo.list_managed_doc_spaces()
-    cfg_hash = compute_config_hash(cfg, effective_spaces, doc_types)
+    cfg_hash = compute_config_hash(effective_spaces, doc_types)
     wms = repo.read_watermarks()
     parts: list[str] = []
     for sp in effective_spaces:
@@ -1088,13 +843,12 @@ def _build_stored_non_plan_docs_sig(
 def _scan_non_plan_space_sig(
     ctx: TaskContext,
     repo: KdbRepository,
-    cfg: KnowledgeDBConfig,
-    effective_spaces: Sequence[ResolvedSpaceWeight],
+    effective_spaces: Sequence[ResolvedDocSpace],
     doc_types: Sequence[str],
 ) -> str:
     """Scan non-pure-plans effective spaces and return deterministic config + live (gen, merkle) signature."""
     managed_doc_spaces = repo.list_managed_doc_spaces()
-    cfg_hash = compute_config_hash(cfg, effective_spaces, doc_types)
+    cfg_hash = compute_config_hash(effective_spaces, doc_types)
     parts: list[str] = []
     for sp in effective_spaces:
         if is_plans_space_id(sp.space_id) and sp.space_id not in managed_doc_spaces:

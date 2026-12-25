@@ -25,7 +25,8 @@ class TestL0CustomParsersOutlineAndSlicer(WorkspaceTestFixture):
         )
         md_src = (
             "# Architecture\n"
-            "See `ScopedVfs.read_bytes` and [spec](./vfs.md#L10).\n"
+            "See `ScopedVfs.read_bytes`, [`CodeLink`](./real.md#sec), and [spec](./vfs.md#L10).\n"
+            "Regex `^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$` and `` `[fake](./nope.md)` `` must NOT emit links.\n"
             "```python\n"
             "# `Ignored.InFence` should not be extracted\n"
             "```\n"
@@ -76,6 +77,9 @@ class TestL0CustomParsersOutlineAndSlicer(WorkspaceTestFixture):
             ref_targets = [e.target_expr for e in g_md.outgoing_edges if e.kind == ast_sdk.EdgeKind.REFERENCES]
             self.assertIn("ScopedVfs.read_bytes", ref_targets)
             self.assertIn("./vfs.md#L10", ref_targets)
+            self.assertIn("./real.md#sec", ref_targets)
+            self.assertNotIn("?:[a-z0-9._-]*[a-z0-9]", ref_targets)
+            self.assertNotIn("./nope.md", ref_targets)
             self.assertNotIn("Ignored.InFence", ref_targets)
 
     def test_outline_filters_and_s01_skeleton_true_line_numbers(self) -> None:

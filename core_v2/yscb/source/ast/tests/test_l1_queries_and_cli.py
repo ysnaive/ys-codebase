@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from core.surface.sdk import ErrorCode
 from core.surface.sdk.advanced import TaskId
 from dev.testing import TestRequirement, WorkspaceTestFixture, requires, test_timeout
 
@@ -755,3 +756,28 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             err_file = s_miss.value.items[1].error
             self.assertIn("Available in 'ux/defs.py':", err_file)
             self.assertIn("class Profile(L", err_file)
+
+            # 5) ast grep: lock-free batch multi-literal scan across registered spaces (+ negative empty pattern)
+            from yscb.ast.sdk import AST_GREP_REF, GrepInput
+
+            g_out = cli.call(
+                AST_GREP_REF,
+                GrepInput(patterns=("MY_CONST",), grep=("profile_load", "NONEXISTENT_TOKEN_XYZ")),
+            )
+            self.assertTrue(g_out.ok and g_out.value is not None)
+            g_txt = g_out.value.render_text()
+            self.assertIn("Literal 'MY_CONST' (2 files /", g_txt)
+            self.assertIn("Literal 'profile_load' (1 files /", g_txt)
+            self.assertIn("Literal 'NONEXISTENT_TOKEN_XYZ': 0 matches", g_txt)
+
+            g_flt = cli.call(
+                AST_GREP_REF,
+                GrepInput(patterns=("my_const",), files=("consumer",), ftype=("py",), ignore_case=True),
+            )
+            self.assertTrue(g_flt.ok and g_flt.value is not None)
+            self.assertEqual(g_flt.value.results[0].total_files, 1)
+            self.assertEqual(g_flt.value.results[0].hits[0].file_path, "ux/consumer.py")
+
+            g_empty = cli.call(AST_GREP_REF, GrepInput())
+            self.assertFalse(g_empty.ok)
+            self.assertEqual(g_empty.error.code, ErrorCode.CODEC_VALIDATION_FAILED)
