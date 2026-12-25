@@ -35,6 +35,7 @@ from .models import (
     SymbolNode,
     TypeDetail,
     ValueDetail,
+    detail_to_dict,
 )
 
 DB_FILENAME: Final[str] = "index.db"
@@ -228,37 +229,8 @@ def build_space_filter_clause(
 
 def encode_detail_json(detail: Optional[SymbolDetail]) -> Optional[str]:
     """Serialize role-typed SymbolDetail to compact JSON string."""
-    if detail is None:
-        return None
-    if isinstance(detail, CallableDetail):
-        doc: dict[str, object] = {
-            "detail_kind": "callable",
-            "signature": detail.signature,
-            "return_type": detail.return_type,
-            "arg_count": detail.arg_count,
-            "visibility": detail.visibility,
-            "modifiers": list(detail.modifiers),
-            "decorators": list(detail.decorators),
-        }
-    elif isinstance(detail, TypeDetail):
-        doc = {
-            "detail_kind": "type",
-            "signature": detail.signature,
-            "bases": list(detail.bases),
-            "visibility": detail.visibility,
-            "modifiers": list(detail.modifiers),
-            "decorators": list(detail.decorators),
-        }
-    elif isinstance(detail, ValueDetail):
-        doc = {
-            "detail_kind": "value",
-            "type_expr": detail.type_expr,
-            "visibility": detail.visibility,
-            "modifiers": list(detail.modifiers),
-        }
-    elif isinstance(detail, SectionDetail):
-        doc = {"detail_kind": "section", "level": detail.level}
-    else:
+    doc = detail_to_dict(detail)
+    if doc is None:
         return None
     return json.dumps(doc, separators=(",", ":"), ensure_ascii=False)
 
@@ -543,6 +515,105 @@ def _assemble_link_file_records(
     return (records, prev_fps)
 
 
+def _append_file_symbol_rows(
+    sym_rows: list[tuple[object, ...]],
+    graph: FileSymbolGraph,
+    is_code_int: int,
+    partial_modifier: str,
+    *,
+    inserted_ids: Optional[set[str]] = None,
+) -> None:
+    """Append synthetic __file__ row and flattened SymbolNode rows for one FileSymbolGraph."""
+    fp = graph.file_path
+    file_sym_id = f"{fp}::__file__"
+    slash_idx = fp.rfind("/")
+    base_name = fp[slash_idx + 1 :] if slash_idx >= 0 else fp
+    if inserted_ids is not None:
+        inserted_ids.add(file_sym_id)
+    sym_rows.append(
+        (
+            file_sym_id,
+            fp,
+            None,
+            base_name,
+            "__file__",
+            "[]",
+            "file",
+            graph.language,
+            is_code_int,
+            "public",
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            1,
+            0,
+            1,
+            graph.module_doc_summary,
+            graph.semantic_hash,
+            None,
+        )
+    )
+    exported_set = set(graph.exported_names) if graph.exported_names else None
+
+    def _collect(nodes: tuple[SymbolNode, ...], parent_id: Optional[str]) -> None:
+        for nd in nodes:
+            vis = "public"
+            mods: tuple[str, ...] = ()
+            det = nd.detail
+            if isinstance(det, (CallableDetail, TypeDetail, ValueDetail)):
+                vis, mods = det.visibility, det.modifiers
+            is_exp = (
+                1
+                if (
+                    parent_id is None
+                    and (("exported" in mods) or (exported_set is not None and nd.name in exported_set))
+                )
+                else 0
+            )
+            is_part = 1 if (partial_modifier and partial_modifier in mods) else 0
+            if inserted_ids is not None:
+                inserted_ids.add(nd.id)
+            sp = nd.span
+            scope_json = (
+                json.dumps(list(nd.scope_path), separators=(",", ":"), ensure_ascii=False)
+                if nd.scope_path
+                else "[]"
+            )
+            sym_rows.append(
+                (
+                    nd.id,
+                    fp,
+                    parent_id,
+                    nd.name,
+                    nd.fqn,
+                    scope_json,
+                    nd.kind,
+                    nd.language,
+                    is_code_int,
+                    vis,
+                    is_exp,
+                    is_part,
+                    sp.start_byte,
+                    sp.end_byte,
+                    sp.start_line,
+                    sp.start_col,
+                    sp.end_line,
+                    sp.end_col,
+                    sp.line_count,
+                    nd.doc_summary,
+                    nd.semantic_hash,
+                    encode_detail_json(det),
+                )
+            )
+            if nd.children:
+                _collect(nd.children, nd.id)
+
+    _collect(graph.root_nodes, None)
+
+
 class AstStore:
     """Lifecycle and SQLite WAL persistence wrapper around ModuleDatabase (v1-v4 schema)."""
 
@@ -705,88 +776,7 @@ class AstStore:
             )
             for sk in all_spaces:
                 space_rows.append((fp, sk))
-            exported_set = set(graph.exported_names) if graph.exported_names else None
-            slash_idx = fp.rfind("/")
-            base_name = fp[slash_idx + 1 :] if slash_idx >= 0 else fp
-            sym_rows.append(
-                (
-                    f"{fp}::__file__",
-                    fp,
-                    None,
-                    base_name,
-                    "__file__",
-                    "[]",
-                    "file",
-                    graph.language,
-                    is_code_int,
-                    "public",
-                    0,
-                    0,
-                    0,
-                    0,
-                    1,
-                    0,
-                    1,
-                    0,
-                    1,
-                    graph.module_doc_summary,
-                    graph.semantic_hash,
-                    None,
-                )
-            )
-
-            def _collect(nodes: tuple[SymbolNode, ...], parent_id: Optional[str]) -> None:
-                for nd in nodes:
-                    vis = "public"
-                    mods: tuple[str, ...] = ()
-                    det = nd.detail
-                    if isinstance(det, (CallableDetail, TypeDetail, ValueDetail)):
-                        vis, mods = det.visibility, det.modifiers
-                    is_exp = (
-                        1
-                        if (
-                            parent_id is None
-                            and (("exported" in mods) or (exported_set is not None and nd.name in exported_set))
-                        )
-                        else 0
-                    )
-                    is_part = 1 if (partial_modifier and partial_modifier in mods) else 0
-                    sp = nd.span
-                    scope_json = (
-                        json.dumps(list(nd.scope_path), separators=(",", ":"), ensure_ascii=False)
-                        if nd.scope_path
-                        else "[]"
-                    )
-                    sym_rows.append(
-                        (
-                            nd.id,
-                            fp,
-                            parent_id,
-                            nd.name,
-                            nd.fqn,
-                            scope_json,
-                            nd.kind,
-                            nd.language,
-                            is_code_int,
-                            vis,
-                            is_exp,
-                            is_part,
-                            sp.start_byte,
-                            sp.end_byte,
-                            sp.start_line,
-                            sp.start_col,
-                            sp.end_line,
-                            sp.end_col,
-                            sp.line_count,
-                            nd.doc_summary,
-                            nd.semantic_hash,
-                            encode_detail_json(det),
-                        )
-                    )
-                    if nd.children:
-                        _collect(nd.children, nd.id)
-
-            _collect(graph.root_nodes, None)
+            _append_file_symbol_rows(sym_rows, graph, is_code_int, partial_modifier)
 
         tx.executemany(
             """INSERT INTO files (
@@ -896,75 +886,15 @@ class AstStore:
                 "INSERT OR IGNORE INTO file_spaces (file_path, space_key) VALUES (?, ?)",
                 [(graph.file_path, sk) for sk in missing_spaces],
             )
-        exported_set = set(graph.exported_names)
-        file_sym_id = f"{graph.file_path}::__file__"
-        sym_rows: list[tuple[object, ...]] = [
-            (
-                file_sym_id,
-                graph.file_path,
-                None,
-                PurePosixPath(graph.file_path).name,
-                "__file__",
-                "[]",
-                "file",
-                graph.language,
-                1 if is_code_domain else 0,
-                "public",
-                0,
-                0,
-                0,
-                0,
-                1,
-                0,
-                1,
-                0,
-                1,
-                graph.module_doc_summary,
-                graph.semantic_hash,
-                None,
-            )
-        ]
-        inserted_ids: set[str] = {file_sym_id}
-
-        def _collect(nodes: tuple[SymbolNode, ...], parent_id: Optional[str]) -> None:
-            for nd in nodes:
-                vis = "public"
-                mods: tuple[str, ...] = ()
-                if isinstance(nd.detail, (CallableDetail, TypeDetail, ValueDetail)):
-                    vis, mods = nd.detail.visibility, nd.detail.modifiers
-                is_exp = 1 if (parent_id is None and (("exported" in mods) or (nd.name in exported_set))) else 0
-                is_part = 1 if (bool(partial_modifier) and partial_modifier in mods) else 0
-                inserted_ids.add(nd.id)
-                sym_rows.append(
-                    (
-                        nd.id,
-                        graph.file_path,
-                        parent_id,
-                        nd.name,
-                        nd.fqn,
-                        json.dumps(list(nd.scope_path), separators=(",", ":"), ensure_ascii=False),
-                        nd.kind,
-                        nd.language,
-                        1 if is_code_domain else 0,
-                        vis,
-                        is_exp,
-                        is_part,
-                        nd.span.start_byte,
-                        nd.span.end_byte,
-                        nd.span.start_line,
-                        nd.span.start_col,
-                        nd.span.end_line,
-                        nd.span.end_col,
-                        nd.span.line_count,
-                        nd.doc_summary,
-                        nd.semantic_hash,
-                        encode_detail_json(nd.detail),
-                    )
-                )
-                if nd.children:
-                    _collect(nd.children, nd.id)
-
-        _collect(graph.root_nodes, None)
+        sym_rows: list[tuple[object, ...]] = []
+        inserted_ids: set[str] = set()
+        _append_file_symbol_rows(
+            sym_rows,
+            graph,
+            1 if is_code_domain else 0,
+            partial_modifier,
+            inserted_ids=inserted_ids,
+        )
         if not existing_by_id:
             if sym_rows:
                 tx.executemany(

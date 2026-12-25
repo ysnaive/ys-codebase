@@ -15,13 +15,9 @@ if TYPE_CHECKING:
     import tree_sitter as ts
 
 from .models import (
-    CallableDetail,
     ImportSpec,
-    SectionDetail,
-    SymbolDetail,
     SymbolNode,
-    TypeDetail,
-    ValueDetail,
+    detail_to_dict,
 )
 
 _WS_COLLAPSE_RE = re.compile(r"\s+")
@@ -140,43 +136,6 @@ def compute_content_hash(source_bytes: bytes) -> str:
     return hashlib.sha256(source_bytes).hexdigest()
 
 
-def _detail_contract_dict(detail: SymbolDetail | None) -> dict[str, object] | None:
-    if detail is None:
-        return None
-    if isinstance(detail, CallableDetail):
-        return {
-            "detail_kind": "callable",
-            "signature": detail.signature,
-            "return_type": detail.return_type,
-            "arg_count": detail.arg_count,
-            "visibility": detail.visibility,
-            "modifiers": list(detail.modifiers),
-            "decorators": list(detail.decorators),
-        }
-    if isinstance(detail, TypeDetail):
-        return {
-            "detail_kind": "type",
-            "signature": detail.signature,
-            "bases": list(detail.bases),
-            "visibility": detail.visibility,
-            "modifiers": list(detail.modifiers),
-            "decorators": list(detail.decorators),
-        }
-    if isinstance(detail, ValueDetail):
-        return {
-            "detail_kind": "value",
-            "type_expr": detail.type_expr,
-            "visibility": detail.visibility,
-            "modifiers": list(detail.modifiers),
-        }
-    if isinstance(detail, SectionDetail):
-        return {
-            "detail_kind": "section",
-            "level": detail.level,
-        }
-    return None
-
-
 def _symbol_contract_dict(node: SymbolNode) -> dict[str, object]:
     """Project a SymbolNode to its line- and body-independent declaration contract."""
     return {
@@ -186,7 +145,7 @@ def _symbol_contract_dict(node: SymbolNode) -> dict[str, object]:
         "fqn": node.fqn,
         "kind": node.kind,
         "language": node.language,
-        "detail": _detail_contract_dict(node.detail),
+        "detail": detail_to_dict(node.detail),
         "children": [_symbol_contract_dict(child) for child in node.children],
     }
 

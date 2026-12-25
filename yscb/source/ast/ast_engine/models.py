@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 from yscb.ast.sdk import (
     AST_CLEAN_REF,
     AST_EXTENSION_POINTS,
@@ -119,6 +121,41 @@ def make_span_from_points(
     )
 
 
+def detail_to_dict(detail: Optional[SymbolDetail]) -> Optional[dict[str, object]]:
+    """Serialize role-typed SymbolDetail to its canonical plain-dict representation."""
+    if detail is None:
+        return None
+    if isinstance(detail, CallableDetail):
+        return {
+            "detail_kind": "callable",
+            "signature": detail.signature,
+            "return_type": detail.return_type,
+            "arg_count": detail.arg_count,
+            "visibility": detail.visibility,
+            "modifiers": list(detail.modifiers),
+            "decorators": list(detail.decorators),
+        }
+    if isinstance(detail, TypeDetail):
+        return {
+            "detail_kind": "type",
+            "signature": detail.signature,
+            "bases": list(detail.bases),
+            "visibility": detail.visibility,
+            "modifiers": list(detail.modifiers),
+            "decorators": list(detail.decorators),
+        }
+    if isinstance(detail, ValueDetail):
+        return {
+            "detail_kind": "value",
+            "type_expr": detail.type_expr,
+            "visibility": detail.visibility,
+            "modifiers": list(detail.modifiers),
+        }
+    if isinstance(detail, SectionDetail):
+        return {"detail_kind": "section", "level": detail.level}
+    return None
+
+
 __all__ = [
     "AST_CATCH_UP_SYNC_REF",
     "AST_CLEAN_REF",
@@ -200,6 +237,7 @@ __all__ = [
     "ValueDetail",
     "VisibilityFilter",
     "VisibilityRulesSpec",
+    "detail_to_dict",
     "make_span_from_points",
     "parse_selector",
 ]

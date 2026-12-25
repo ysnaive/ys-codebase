@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Optional
@@ -702,6 +702,47 @@ def _lookup_member_on_type(
     return []
 
 
+def _resolve_member_chain(
+    start_type_ids: Sequence[str],
+    chain_parts: Sequence[str],
+    idx: _WorkspaceIndex,
+    hierarchy: _TypeHierarchyContext,
+    partial_peers: Mapping[str, list[str]],
+) -> list[LinkSymbolHeader]:
+    """Walk multi-segment member chains (nested types and typed fields) starting from type IDs."""
+    if not start_type_ids or not chain_parts:
+        return []
+    cur_tids: list[str] = list(start_type_ids)
+    last_idx = len(chain_parts) - 1
+    for seg_i, seg_name in enumerate(chain_parts):
+        step_hits: list[LinkSymbolHeader] = []
+        seen_hits: set[str] = set()
+        for tid in cur_tids:
+            for h in _lookup_member_on_type(tid, seg_name, idx, hierarchy, partial_peers, include_self=True):
+                if h.symbol_id not in seen_hits:
+                    seen_hits.add(h.symbol_id)
+                    step_hits.append(h)
+        if not step_hits:
+            return []
+        if seg_i == last_idx:
+            return step_hits
+        next_tids: list[str] = []
+        seen_next: set[str] = set()
+        for h in step_hits:
+            cand_tid: Optional[str] = None
+            if h.kind in _TYPE_KINDS:
+                cand_tid = h.symbol_id
+            elif h.parent_id is not None:
+                cand_tid = hierarchy.field_types.get((h.parent_id, h.name))
+            if cand_tid is not None and cand_tid not in seen_next:
+                seen_next.add(cand_tid)
+                next_tids.append(cand_tid)
+        if not next_tids:
+            return []
+        cur_tids = next_tids
+    return []
+
+
 @dataclass(frozen=True, slots=True)
 class _WildcardLookup:
     """Pre-filtered, per-file indexed wildcard import binding for O(1) lookup."""
@@ -831,29 +872,27 @@ def _resolve_single_edge(
             return _disambiguate_candidates(cands, arg_count)
         if len(parts) >= 2:
             is_named_sym = _is_named_symbol_import(b, idx)
+            chain_parts = parts[1:]
+            type_tids = [
+                tid
+                for tid in b.target_ids
+                if (t_sym := idx.sym_by_id.get(tid)) is not None and t_sym.kind in _TYPE_KINDS
+            ]
             if is_named_sym:
-                has_type_target = False
-                for tid in b.target_ids:
-                    t_sym = idx.sym_by_id.get(tid)
-                    if t_sym is not None and t_sym.kind in _TYPE_KINDS:
-                        has_type_target = True
-                        found = _lookup_member_on_type(tid, parts[1], idx, hierarchy, partial_peers, include_self=True)
-                        if found:
-                            return _disambiguate_candidates(found, arg_count)
-                if has_type_target:
+                if type_tids:
+                    found = _resolve_member_chain(type_tids, chain_parts, idx, hierarchy, partial_peers)
+                    if found:
+                        return _disambiguate_candidates(found, arg_count)
                     return (ResolutionStatus.UNRESOLVED, ())
             if b.target_file is not None:
-                sub_name = ".".join(parts[1:])
+                sub_name = ".".join(chain_parts)
                 hits = idx.syms_by_file_fqn.get((b.target_file, sub_name)) or idx.syms_by_file_name.get((b.target_file, parts[-1]))
                 if hits:
                     return _disambiguate_candidates(hits, arg_count)
-            if not is_named_sym:
-                for tid in b.target_ids:
-                    t_sym = idx.sym_by_id.get(tid)
-                    if t_sym is not None and t_sym.kind in _TYPE_KINDS:
-                        found = _lookup_member_on_type(tid, parts[1], idx, hierarchy, partial_peers, include_self=True)
-                        if found:
-                            return _disambiguate_candidates(found, arg_count)
+            if not is_named_sym and type_tids:
+                found = _resolve_member_chain(type_tids, chain_parts, idx, hierarchy, partial_peers)
+                if found:
+                    return _disambiguate_candidates(found, arg_count)
 
     # Wildcard imports (pre-filtered & pre-indexed per file)
     for wl in active_wildcards:

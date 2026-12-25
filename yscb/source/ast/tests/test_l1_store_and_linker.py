@@ -831,6 +831,99 @@ class TestL1StoreAndLinkerPerf(LogicalTestFixture):
         finally:
             conn.close()
 
+    def test_w6_linker_multi_segment_named_type_chains(self) -> None:
+        """Verify W6-BUG-01: 3+ segment nested type & inherited typed-field chains resolve cleanly and broken chains stay UNRESOLVED."""
+        reg = GrammarRegistry.from_contributes(
+            AstContributesSpec(
+                languages={"python": LanguageSpec(name="Python", extensions=(".py",), grammar="tree_sitter_python")}
+            )
+        )
+        sp = Span(0, 10, 1, 0, 1, 10)
+
+        def _hdr(
+            fp: str,
+            name: str,
+            fqn: str,
+            kind: str,
+            parent: Optional[str] = None,
+            bases: tuple[str, ...] = (),
+            type_expr: str = "",
+        ) -> LinkSymbolHeader:
+            return LinkSymbolHeader(
+                symbol_id=f"{fp}::{fqn}",
+                file_path=fp,
+                parent_id=parent,
+                name=name,
+                fqn=fqn,
+                scope_path=tuple(fqn.split(".")[:-1]),
+                kind=kind,
+                language="python",
+                is_code_domain=True,
+                visibility="public",
+                is_exported=True,
+                is_partial=False,
+                span=sp,
+                bases=bases,
+                type_expr=type_expr,
+            )
+
+        svc_rec = LinkFileRecord(
+            "svc.py", "/source", "python", True, False, "hs", ("Service",), (),
+            (
+                _hdr("svc.py", "Service", "Service", "class"),
+                _hdr("svc.py", "run", "Service.run", "method", "svc.py::Service"),
+            ),
+            (),
+        )
+        base_rec = LinkFileRecord(
+            "base.py", "/source", "python", True, False, "hb", ("Base",),
+            (ImportSpec(target_expr="svc:Service", local_alias="Service", span=sp),),
+            (
+                _hdr("base.py", "Base", "Base", "class"),
+                _hdr("base.py", "svc", "Base.svc", "field", "base.py::Base", type_expr="Service"),
+                _hdr("base.py", "raw", "Base.raw", "field", "base.py::Base"),
+            ),
+            (),
+        )
+        a_rec = LinkFileRecord(
+            "a.py", "/source", "python", True, False, "ha", ("Outer", "Child"),
+            (ImportSpec(target_expr="base:Base", local_alias="Base", span=sp),),
+            (
+                _hdr("a.py", "Outer", "Outer", "class"),
+                _hdr("a.py", "Inner", "Outer.Inner", "class", "a.py::Outer"),
+                _hdr("a.py", "build", "Outer.Inner.build", "method", "a.py::Outer.Inner"),
+                _hdr("a.py", "Child", "Child", "class", bases=("Base",)),
+            ),
+            (LinkRawEdge(0, "a.py::Child", "Base", EdgeKind.INHERITS, True, sp),),
+        )
+        caller_rec = LinkFileRecord(
+            "caller.py", "/source", "python", True, False, "hc", ("main",),
+            (
+                ImportSpec(target_expr="a:Outer", local_alias="Outer", span=sp),
+                ImportSpec(target_expr="a:Child", local_alias="Child", span=sp),
+            ),
+            (_hdr("caller.py", "main", "main", "function"),),
+            (
+                LinkRawEdge(0, "caller.py::main", "Outer.Inner.build", EdgeKind.CALLS, True, sp),
+                LinkRawEdge(1, "caller.py::main", "Child.svc.run", EdgeKind.CALLS, True, sp),
+                LinkRawEdge(2, "caller.py::main", "Outer.Inner.missing", EdgeKind.CALLS, True, sp),
+                LinkRawEdge(3, "caller.py::main", "Child.raw.run", EdgeKind.CALLS, True, sp),
+            ),
+        )
+        outcome = run_full_4pass_link(
+            {"svc.py": svc_rec, "base.py": base_rec, "a.py": a_rec, "caller.py": caller_rec},
+            reg,
+        )
+        by_expr = {e.target_expr: e for e in outcome.edges_by_file["caller.py"] if not e.is_synthetic}
+        self.assertEqual(by_expr["Outer.Inner.build"].resolution_status, ResolutionStatus.RESOLVED)
+        self.assertEqual(by_expr["Outer.Inner.build"].target_id, "a.py::Outer.Inner.build")
+        self.assertEqual(by_expr["Child.svc.run"].resolution_status, ResolutionStatus.RESOLVED)
+        self.assertEqual(by_expr["Child.svc.run"].target_id, "svc.py::Service.run")
+        self.assertEqual(by_expr["Outer.Inner.missing"].resolution_status, ResolutionStatus.UNRESOLVED)
+        self.assertIsNone(by_expr["Outer.Inner.missing"].target_id)
+        self.assertEqual(by_expr["Child.raw.run"].resolution_status, ResolutionStatus.UNRESOLVED)
+        self.assertIsNone(by_expr["Child.raw.run"].target_id)
+
 
 def _configure_test_ast_space(yscb_root: Path) -> None:
     import json as _json
