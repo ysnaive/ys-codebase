@@ -233,11 +233,6 @@ def discover_peer_workspace_host_dir(peer_ws: HostPath) -> HostPath:
     )
 
 
-def extract_registered_mids_strict(host_hp: HostPath, expected_yscb_root: HostPath) -> Optional[frozenset[ModuleId]]:
-    """入host/根->驗根取模組->回frozenset?"""
-    return extract_registered_module_ids_strict(host_hp, expected_yscb_root)
-
-
 class ModuleProviderAdapter(ModuleProviderPort):
     """清單/venv/索引配接器；_lock護快取"""
 
@@ -636,7 +631,7 @@ def discover_allowed_manifests_for_workspace(
     has_host_cfg = cfg_hp is not None and not is_symlink_or_reparse(str(cfg_hp)) and os.path.isfile(str(cfg_hp))
     if not has_host_cfg:
         return raw_mfs
-    extracted = extract_registered_mids_strict(host_dir, yscb_root)
+    extracted = extract_registered_module_ids_strict(host_dir, yscb_root)
     allowed = (extracted if extracted is not None else frozenset({CORE_MODULE_ID})) | extra_module_ids
     return {mid: mf for mid, mf in raw_mfs.items() if mid in allowed}
 

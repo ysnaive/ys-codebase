@@ -53,6 +53,7 @@ from core.packaging.installer.models import (
     INS_MAX_ZIP_ARCHIVE_BYTES,
     IndexReleaseRecord,
     RemoteModuleIndex,
+    ins_stat_verified_zip_file,
     ins_assert_not_reserved_module_id,
     ins_parse_manifest_dict,
     ins_parse_remote_index,
@@ -859,29 +860,7 @@ def _copy_verified_source_zip(
     expected_version: Optional[SemVer4] = None,
 ) -> HostPath:
     """入src/dst->驗簽替換->回HostPath"""
-    raw_src = str(src_zip)
-    if is_symlink_or_reparse(raw_src) or has_symlink_raw_path(raw_src):
-        raise YscbError(
-            ErrorCode.PACKAGE_INTEGRITY_ERROR,
-            f"Refusing symlink package zip '{src_zip}'.",
-        )
-    try:
-        st = os.lstat(raw_src)
-    except OSError as exc:
-        raise YscbError(
-            ErrorCode.PACKAGE_INTEGRITY_ERROR,
-            f"Package zip archive not found or unreadable at '{src_zip}': {safe_exception_summary(exc)}",
-        ) from exc
-    if not stat.S_ISREG(st.st_mode):
-        raise YscbError(
-            ErrorCode.PACKAGE_INTEGRITY_ERROR,
-            f"Local package archive '{src_zip}' must be a regular file.",
-        )
-    if st.st_size > max_bytes:
-        raise YscbError(
-            ErrorCode.PACKAGE_INTEGRITY_ERROR,
-            f"Local package archive '{src_zip}' exceeds {max_bytes} bytes limit.",
-        )
+    st = ins_stat_verified_zip_file(src_zip, max_bytes=max_bytes)
     if src_zip == dest_zip:
         ins_verify_zip_archive(
             dest_zip,
@@ -895,7 +874,7 @@ def _copy_verified_source_zip(
                 expected_version=expected_version,
             )
         return dest_zip
-    _stream_copy_regular_nofollow(raw_src, tmp_raw, st, max_bytes)
+    _stream_copy_regular_nofollow(str(src_zip), tmp_raw, st, max_bytes)
     tmp_hp = HostPath(tmp_raw)
     ins_verify_zip_archive(
         tmp_hp,

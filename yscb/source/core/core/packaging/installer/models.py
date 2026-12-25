@@ -697,10 +697,12 @@ class InsZipPathCollisionTracker:
             self._files_by_folded[folded_file] = raw_name
 
 
-def ins_open_verified_zip_stream(zip_path: HostPath) -> BinaryIO:
-    """入path->禁連結驗inode->回IO"""
-    if not isinstance(zip_path, HostPath):
-        raise ValueError(f"zip_path must be HostPath, got {zip_path!r}")
+def ins_stat_verified_zip_file(
+    zip_path: HostPath,
+    *,
+    max_bytes: int = INS_MAX_ZIP_ARCHIVE_BYTES,
+) -> os.stat_result:
+    """入zip路徑與上限->拒連結驗常規檔與體積->回stat_result或拋錯"""
     raw_zip = str(zip_path)
     if is_symlink_or_reparse(raw_zip) or has_symlink_raw_path(raw_zip):
         raise YscbError(
@@ -719,11 +721,20 @@ def ins_open_verified_zip_stream(zip_path: HostPath) -> BinaryIO:
             ErrorCode.PACKAGE_INTEGRITY_ERROR,
             f"Package zip archive is not a regular file: '{zip_path}'.",
         )
-    if st.st_size > INS_MAX_ZIP_ARCHIVE_BYTES:
+    if st.st_size > max_bytes:
         raise YscbError(
             ErrorCode.PACKAGE_INTEGRITY_ERROR,
-            f"Package zip archive '{zip_path}' exceeds {INS_MAX_ZIP_ARCHIVE_BYTES} bytes limit.",
+            f"Package zip archive '{zip_path}' exceeds {max_bytes} bytes limit.",
         )
+    return st
+
+
+def ins_open_verified_zip_stream(zip_path: HostPath) -> BinaryIO:
+    """入path->禁連結驗inode->回IO"""
+    if not isinstance(zip_path, HostPath):
+        raise ValueError(f"zip_path must be HostPath, got {zip_path!r}")
+    raw_zip = str(zip_path)
+    st = ins_stat_verified_zip_file(zip_path, max_bytes=INS_MAX_ZIP_ARCHIVE_BYTES)
 
     try:
         fd = os.open(raw_zip, _ZIP_NOFOLLOW_OPEN_FLAGS)

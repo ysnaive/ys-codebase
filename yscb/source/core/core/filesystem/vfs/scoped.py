@@ -892,6 +892,78 @@ def _select_deepest_allowed_mounts(
     return eff_candidates
 
 
+def _validate_move_walk_child(
+    cfg: _VfsScopeConfig,
+    *,
+    cur_root: str,
+    dst_hp: HostPath,
+    rel_prefix: str,
+    child_name: str,
+    kind_label: str,
+    bound_src: SemanticUri,
+    bound_dst: SemanticUri,
+    move_root_lens: tuple[int, ...],
+) -> tuple[HostPath, HostPath]:
+    """驗證目錄搬移子項之來源與目的控制路徑安全並回傳 (cand_src, cand_dst)；違規拋 YscbError。"""
+    rel_sub = f"{rel_prefix}{child_name}"
+    try:
+        cand_src = HostPath(os.path.join(cur_root, child_name))
+    except ValueError as exc:
+        raise YscbError(
+            ErrorCode.ACCESS_DENIED,
+            f"Invalid source {kind_label} segment '{child_name}' during move from '{bound_src}': {exc}",
+        ) from exc
+    if _is_covering_control_host_path(cfg, cand_src, move_root_lens):
+        raise YscbError(
+            ErrorCode.ACCESS_DENIED,
+            f"Module '{cfg.module_id}' cannot move protected control path '{child_name}' under '{bound_src}'.",
+        )
+    try:
+        cand_dst = HostPath(os.path.join(str(dst_hp), *rel_sub.split("/")))
+    except ValueError as exc:
+        raise YscbError(
+            ErrorCode.ACCESS_DENIED,
+            f"Invalid {kind_label} segment '{rel_sub}' during move to '{bound_dst}': {exc}",
+        ) from exc
+    if _is_covering_control_host_path(cfg, cand_dst, move_root_lens):
+        raise YscbError(
+            ErrorCode.ACCESS_DENIED,
+            f"Module '{cfg.module_id}' cannot move {kind_label} '{rel_sub}' onto protected control path under '{bound_dst}'.",
+        )
+    return (cand_src, cand_dst)
+
+
+def _finalize_move_relocation(
+    cfg: _VfsScopeConfig,
+    *,
+    is_dir: bool,
+    src_hp: Optional[HostPath],
+    dst_hp: Optional[HostPath],
+    single_src_prot: bool,
+    single_src_ro: bool,
+    relocated_ro_children: Sequence[tuple[HostPath, HostPath, bool, bool, bool]],
+) -> None:
+    """搬移成功後同步套用單檔與目錄子項之 ReadonlyPolicy 保護狀態遷移；無回傳。"""
+    if not is_dir and src_hp is not None and dst_hp is not None:
+        vfs_relocate_readonly_entry(
+            cfg.readonly_policy,
+            src_hp,
+            dst_hp,
+            src_protected=single_src_prot,
+            dst_protected=cfg.readonly_policy.is_protected(dst_hp),
+            was_src_os_ro=single_src_ro,
+        )
+    for s_ch, d_ch, s_pr, d_pr, s_ro in relocated_ro_children:
+        vfs_relocate_readonly_entry(
+            cfg.readonly_policy,
+            s_ch,
+            d_ch,
+            src_protected=s_pr,
+            dst_protected=d_pr,
+            was_src_os_ro=s_ro,
+        )
+
+
 class ScopedVfs:
     """綁定 `ModuleId` 之沙盒門面，執行 `@/` 展開、讀寫隔離、控制面遮蔽與唯讀穿透。Post-init Invariants：僅由 `VfsHub` 鑄造並以 `__slots__` 持不可變 `_VfsScopeConfig`，無自身鎖或控制代碼。"""
 
@@ -1415,57 +1487,30 @@ class ScopedVfs:
                         f"Module '{cfg.module_id}' cannot move '.git' control metadata from '{bound_src}' to '{bound_dst}'.",
                     )
                 for dn in dirnames:
-                    rel_d = f"{rel_prefix}{dn}"
-                    try:
-                        cand_src_dir = HostPath(os.path.join(cur_root, dn))
-                    except ValueError as exc:
-                        raise YscbError(
-                            ErrorCode.ACCESS_DENIED,
-                            f"Invalid source directory segment '{dn}' during move from '{bound_src}': {exc}",
-                        ) from exc
-                    if _is_covering_control_host_path(cfg, cand_src_dir, move_root_lens):
-                        raise YscbError(
-                            ErrorCode.ACCESS_DENIED,
-                            f"Module '{cfg.module_id}' cannot move protected control path '{dn}' under '{bound_src}'.",
-                        )
-                    try:
-                        cand_dst_dir = HostPath(os.path.join(str(dst_hp), *rel_d.split("/")))
-                    except ValueError as exc:
-                        raise YscbError(
-                            ErrorCode.ACCESS_DENIED,
-                            f"Invalid directory segment '{rel_d}' during move to '{bound_dst}': {exc}",
-                        ) from exc
-                    if _is_covering_control_host_path(cfg, cand_dst_dir, move_root_lens):
-                        raise YscbError(
-                            ErrorCode.ACCESS_DENIED,
-                            f"Module '{cfg.module_id}' cannot move directory '{rel_d}' onto protected control path under '{bound_dst}'.",
-                        )
+                    _validate_move_walk_child(
+                        cfg,
+                        cur_root=cur_root,
+                        dst_hp=dst_hp,
+                        rel_prefix=rel_prefix,
+                        child_name=dn,
+                        kind_label="directory",
+                        bound_src=bound_src,
+                        bound_dst=bound_dst,
+                        move_root_lens=move_root_lens,
+                    )
                 for fn in filenames:
                     rel_sub = f"{rel_prefix}{fn}"
-                    try:
-                        cand_src_child = HostPath(os.path.join(cur_root, fn))
-                    except ValueError as exc:
-                        raise YscbError(
-                            ErrorCode.ACCESS_DENIED,
-                            f"Invalid source file segment '{fn}' during move from '{bound_src}': {exc}",
-                        ) from exc
-                    if _is_covering_control_host_path(cfg, cand_src_child, move_root_lens):
-                        raise YscbError(
-                            ErrorCode.ACCESS_DENIED,
-                            f"Module '{cfg.module_id}' cannot move protected control path '{fn}' under '{bound_src}'.",
-                        )
-                    try:
-                        cand_dst_child = HostPath(os.path.join(str(dst_hp), *rel_sub.split("/")))
-                    except ValueError as exc:
-                        raise YscbError(
-                            ErrorCode.ACCESS_DENIED,
-                            f"Invalid file segment '{rel_sub}' during move to '{bound_dst}': {exc}",
-                        ) from exc
-                    if _is_covering_control_host_path(cfg, cand_dst_child, move_root_lens):
-                        raise YscbError(
-                            ErrorCode.ACCESS_DENIED,
-                            f"Module '{cfg.module_id}' cannot move file '{rel_sub}' onto protected control path under '{bound_dst}'.",
-                        )
+                    cand_src_child, cand_dst_child = _validate_move_walk_child(
+                        cfg,
+                        cur_root=cur_root,
+                        dst_hp=dst_hp,
+                        rel_prefix=rel_prefix,
+                        child_name=fn,
+                        kind_label="file",
+                        bound_src=bound_src,
+                        bound_dst=bound_dst,
+                        move_root_lens=move_root_lens,
+                    )
                     dst_child_prot = cfg.readonly_policy.is_protected(cand_dst_child)
                     if dst_child_prot and not has_move_tunnel:
                         raise YscbError(
@@ -1504,24 +1549,15 @@ class ScopedVfs:
                             vfs_kernel_move(term_prov, term_src, term_dst)
                         else:
                             term_prov.move(term_src, term_dst)
-                    if not src_st.is_dir and src_hp is not None and dst_hp is not None:
-                        vfs_relocate_readonly_entry(
-                            cfg.readonly_policy,
-                            src_hp,
-                            dst_hp,
-                            src_protected=single_src_prot,
-                            dst_protected=cfg.readonly_policy.is_protected(dst_hp),
-                            was_src_os_ro=single_src_ro,
-                        )
-                    for s_ch, d_ch, s_pr, d_pr, s_ro in relocated_ro_children:
-                        vfs_relocate_readonly_entry(
-                            cfg.readonly_policy,
-                            s_ch,
-                            d_ch,
-                            src_protected=s_pr,
-                            dst_protected=d_pr,
-                            was_src_os_ro=s_ro,
-                        )
+                    _finalize_move_relocation(
+                        cfg,
+                        is_dir=src_st.is_dir,
+                        src_hp=src_hp,
+                        dst_hp=dst_hp,
+                        single_src_prot=single_src_prot,
+                        single_src_ro=single_src_ro,
+                        relocated_ro_children=relocated_ro_children,
+                    )
                     self._record_move_echo(src_hp, dst_hp, moved_children)
                     return
                 except OSError as exc:
@@ -1548,24 +1584,15 @@ class ScopedVfs:
                         stack.enter_context(cfg.readonly_policy.authorized_write_tunnel(dst_hp))
                     vfs_prepare_move_collision(raw_src, raw_dst, err_dst=str(bound_dst))
                     vfs_replace_entry_with_retry(raw_src, raw_dst)
-                if not src_st.is_dir:
-                    vfs_relocate_readonly_entry(
-                        cfg.readonly_policy,
-                        src_hp,
-                        dst_hp,
-                        src_protected=single_src_prot,
-                        dst_protected=cfg.readonly_policy.is_protected(dst_hp),
-                        was_src_os_ro=single_src_ro,
-                    )
-                for s_ch, d_ch, s_pr, d_pr, s_ro in relocated_ro_children:
-                    vfs_relocate_readonly_entry(
-                        cfg.readonly_policy,
-                        s_ch,
-                        d_ch,
-                        src_protected=s_pr,
-                        dst_protected=d_pr,
-                        was_src_os_ro=s_ro,
-                    )
+                _finalize_move_relocation(
+                    cfg,
+                    is_dir=src_st.is_dir,
+                    src_hp=src_hp,
+                    dst_hp=dst_hp,
+                    single_src_prot=single_src_prot,
+                    single_src_ro=single_src_ro,
+                    relocated_ro_children=relocated_ro_children,
+                )
                 self._record_move_echo(src_hp, dst_hp, moved_children)
                 return
             except OSError as exc:

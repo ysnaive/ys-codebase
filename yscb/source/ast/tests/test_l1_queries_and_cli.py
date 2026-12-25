@@ -34,27 +34,7 @@ from yscb.ast.sdk import (
 )
 
 
-def _configure_l1_query_space(yscb_root: Path) -> None:
-    core_cfg = yscb_root / "config" / "core" / "contribute.json"
-    ast_cfg = yscb_root / "config" / "ast" / "contribute.json"
-    core_cfg.parent.mkdir(parents=True, exist_ok=True)
-    ast_cfg.parent.mkdir(parents=True, exist_ok=True)
-    core_cfg.write_text(
-        json.dumps(
-            {
-                "spaces": {
-                    "source": {
-                        "entries": ["project://"],
-                        "include": ["*"],
-                        "exclude": [".git", "__pycache__", ".venv", ".agents", ".vscode"],
-                        "watch": True,
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    ast_cfg.write_text(json.dumps({"spaces": ["project/source"]}), encoding="utf-8")
+from _ast_space_helper import configure_test_ast_space as _configure_l1_query_space
 
 
 class TestS02S05QueriesAndSelectors(WorkspaceTestFixture):

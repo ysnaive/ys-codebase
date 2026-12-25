@@ -1571,37 +1571,65 @@ def _deploy_with_mirror_fallback(
         raise
 
 
-def _handle_init(argv: Sequence[str], host_dir: Path, caller_cwd: Path, *, json_mode: bool = False) -> int:
-    """入init參數與雙目錄->驗權限持鎖部署或修復core並寫入組態->回退出碼"""
-    provider_arg: Optional[str] = None
-    yscb_root_rel: Optional[str] = None
-    fix_mode = ignore_sha = allow_mutation = cli_offline = False
+@dataclass(frozen=True, slots=True)
+class _BootstrapCommonFlags:
+    """引導指令共用旗標解析結果（不可變）。"""
 
+    ignore_sha: bool
+    allow_mutation: bool
+    cli_offline: bool
+    remaining: tuple[str, ...]
+    exit_code: Optional[int] = None
+
+
+def _parse_bootstrap_common_flags(
+    argv: Sequence[str],
+    *,
+    cmd_name: str,
+    usage_line: str,
+    value_opts: frozenset[str],
+    json_mode: bool,
+) -> _BootstrapCommonFlags:
+    """解析 init / self-update 共用前導旗標與 --help/--approve/--offline 防呆；回傳不可變結構。"""
+    ignore_sha = allow_mutation = cli_offline = False
+    remaining: list[str] = []
     idx = 0
     while idx < len(argv):
         tok = argv[idx]
+        if tok in value_opts:
+            remaining.append(tok)
+            if idx + 1 < len(argv):
+                remaining.append(argv[idx + 1])
+                idx += 2
+                continue
+            idx += 1
+            continue
         if tok == "--":
             if idx + 1 < len(argv):
-                return _boot_err(json_mode, f"Unexpected positional argument for 'yscb init': {argv[idx + 1]}", "codec_validation_failed", exit_code=2)
+                rc = _boot_err(json_mode, f"Unexpected positional argument for 'yscb {cmd_name}': {argv[idx + 1]}", "codec_validation_failed", exit_code=2)
+                return _BootstrapCommonFlags(ignore_sha, allow_mutation, cli_offline, (), exit_code=rc)
             break
         if tok in ("-h", "--help"):
-            return _emit_bootstrap_help(
-                "Usage: yscb init [--provider=<url_or_path>] [--yscb-root=<rel>] [--offline] [--fix] [--ignore-sha256] [--allow-bootstrap-mutation]\n",
-                ["init"], json_mode=json_mode,
-            )
+            rc = _emit_bootstrap_help(usage_line, [cmd_name], json_mode=json_mode)
+            return _BootstrapCommonFlags(ignore_sha, allow_mutation, cli_offline, (), exit_code=rc)
         if tok in ("--json", "--cold", "--profile", "--profile-mem"):
             idx += 1
             continue
         if tok == "--approve" or tok.startswith("--approve="):
-            return _boot_err(json_mode, "Bootstrap primitive 'yscb init' uses '--allow-bootstrap-mutation' instead of '--approve'.", "security_gated", exit_code=4, remediation="Re-run with '--allow-bootstrap-mutation' after explicit human approval.")
+            rc = _boot_err(
+                json_mode,
+                f"Bootstrap primitive 'yscb {cmd_name}' uses '--allow-bootstrap-mutation' instead of '--approve'.",
+                "security_gated",
+                exit_code=4,
+                remediation="Re-run with '--allow-bootstrap-mutation' after explicit human approval.",
+            )
+            return _BootstrapCommonFlags(ignore_sha, allow_mutation, cli_offline, (), exit_code=rc)
         m_off, off_val = _parse_offline_cli_token(tok)
         if m_off:
             if off_val is None:
-                return _boot_err(json_mode, f"Invalid boolean literal for '--offline=': {tok.split('=', 1)[1]!r}", "codec_validation_failed", exit_code=2)
+                rc = _boot_err(json_mode, f"Invalid boolean literal for '--offline=': {tok.split('=', 1)[1]!r}", "codec_validation_failed", exit_code=2)
+                return _BootstrapCommonFlags(ignore_sha, allow_mutation, cli_offline, (), exit_code=rc)
             cli_offline, idx = off_val, idx + 1
-            continue
-        if tok == "--fix":
-            fix_mode, idx = True, idx + 1
             continue
         if tok == "--ignore-sha256":
             ignore_sha, idx = True, idx + 1
@@ -1609,13 +1637,41 @@ def _handle_init(argv: Sequence[str], host_dir: Path, caller_cwd: Path, *, json_
         if tok == "--allow-bootstrap-mutation":
             allow_mutation, idx = True, idx + 1
             continue
-        m_p, p_val, nxt_i = _consume_value_opt(argv, idx, "--provider")
+        remaining.append(tok)
+        idx += 1
+    return _BootstrapCommonFlags(ignore_sha, allow_mutation, cli_offline, tuple(remaining))
+
+
+def _handle_init(argv: Sequence[str], host_dir: Path, caller_cwd: Path, *, json_mode: bool = False) -> int:
+    """入init參數與雙目錄->驗權限持鎖部署或修復core並寫入組態->回退出碼"""
+    common = _parse_bootstrap_common_flags(
+        argv,
+        cmd_name="init",
+        usage_line="Usage: yscb init [--provider=<url_or_path>] [--yscb-root=<rel>] [--offline] [--fix] [--ignore-sha256] [--allow-bootstrap-mutation]\n",
+        value_opts=frozenset({"--provider", "--yscb-root"}),
+        json_mode=json_mode,
+    )
+    if common.exit_code is not None:
+        return common.exit_code
+    provider_arg: Optional[str] = None
+    yscb_root_rel: Optional[str] = None
+    fix_mode = False
+    ignore_sha, allow_mutation, cli_offline = common.ignore_sha, common.allow_mutation, common.cli_offline
+
+    rem = common.remaining
+    idx = 0
+    while idx < len(rem):
+        tok = rem[idx]
+        if tok == "--fix":
+            fix_mode, idx = True, idx + 1
+            continue
+        m_p, p_val, nxt_i = _consume_value_opt(rem, idx, "--provider")
         if m_p:
             if p_val is None:
                 return _boot_err(json_mode, "Option '--provider' requires a non-empty value.", "codec_validation_failed", exit_code=2)
             provider_arg, idx = p_val, nxt_i
             continue
-        m_r, r_val, nxt_i = _consume_value_opt(argv, idx, "--yscb-root")
+        m_r, r_val, nxt_i = _consume_value_opt(rem, idx, "--yscb-root")
         if m_r:
             if r_val is None:
                 return _boot_err(json_mode, "Option '--yscb-root' requires a non-empty value.", "codec_validation_failed", exit_code=2)
@@ -1863,46 +1919,30 @@ def _handle_self_update(
     json_mode: bool = False,
 ) -> int:
     """入self-update參數->驗審批拉取驗雜湊與AST後原子替換yscb.py->回退出碼"""
+    common = _parse_bootstrap_common_flags(
+        argv,
+        cmd_name="self-update",
+        usage_line="Usage: yscb self-update [--url=<url_or_path>] [--sha256=<hex>] [--offline] [--ignore-sha256] [--allow-bootstrap-mutation]\n",
+        value_opts=frozenset({"--url", "--sha256"}),
+        json_mode=json_mode,
+    )
+    if common.exit_code is not None:
+        return common.exit_code
     target_url: Optional[str] = None
     expected_sha: Optional[str] = None
-    ignore_sha = allow_mutation = cli_offline = False
+    ignore_sha, allow_mutation, cli_offline = common.ignore_sha, common.allow_mutation, common.cli_offline
 
+    rem = common.remaining
     idx = 0
-    while idx < len(argv):
-        tok = argv[idx]
-        if tok == "--":
-            if idx + 1 < len(argv):
-                return _boot_err(json_mode, f"Unexpected positional argument for 'yscb self-update': {argv[idx + 1]}", "codec_validation_failed", exit_code=2)
-            break
-        if tok in ("-h", "--help"):
-            return _emit_bootstrap_help(
-                "Usage: yscb self-update [--url=<url_or_path>] [--sha256=<hex>] [--offline] [--ignore-sha256] [--allow-bootstrap-mutation]\n",
-                ["self-update"], json_mode=json_mode,
-            )
-        if tok in ("--json", "--cold", "--profile", "--profile-mem"):
-            idx += 1
-            continue
-        if tok == "--approve" or tok.startswith("--approve="):
-            return _boot_err(json_mode, "Bootstrap primitive 'yscb self-update' uses '--allow-bootstrap-mutation' instead of '--approve'.", "security_gated", exit_code=4, remediation="Re-run with '--allow-bootstrap-mutation' after explicit human approval.")
-        m_off, off_val = _parse_offline_cli_token(tok)
-        if m_off:
-            if off_val is None:
-                return _boot_err(json_mode, f"Invalid boolean literal for '--offline=': {tok.split('=', 1)[1]!r}", "codec_validation_failed", exit_code=2)
-            cli_offline, idx = off_val, idx + 1
-            continue
-        if tok == "--ignore-sha256":
-            ignore_sha, idx = True, idx + 1
-            continue
-        if tok == "--allow-bootstrap-mutation":
-            allow_mutation, idx = True, idx + 1
-            continue
-        m_u, u_val, nxt_i = _consume_value_opt(argv, idx, "--url")
+    while idx < len(rem):
+        tok = rem[idx]
+        m_u, u_val, nxt_i = _consume_value_opt(rem, idx, "--url")
         if m_u:
             if u_val is None:
                 return _boot_err(json_mode, "Option '--url' requires a non-empty value.", "codec_validation_failed", exit_code=2)
             target_url, idx = u_val, nxt_i
             continue
-        m_s, s_val, nxt_i = _consume_value_opt(argv, idx, "--sha256")
+        m_s, s_val, nxt_i = _consume_value_opt(rem, idx, "--sha256")
         if m_s:
             if s_val is None:
                 return _boot_err(json_mode, "Option '--sha256' requires a non-empty hex value.", "codec_validation_failed", exit_code=2)
