@@ -197,6 +197,44 @@ class _ActiveCodecMemo(threading.local):
         self.valid_encode_dcs: Optional[set[type[object]]] = None
 
 
+@dataclass(frozen=True, slots=True)
+class _DcFieldPlan:
+    """預編譯非泛型 @dataclass 單一欄位之快速編解碼計畫；避免熱迴圈重複反射與字串拼接。"""
+
+    name: str
+    is_required: bool
+    getter: Callable[[object], object]
+    raw_type: object
+    kind: int
+    aux_type: Optional[type[object]] = None
+    union_dcs: Optional[frozenset[type[object]]] = None
+    union_tag_field: str = ""
+    union_tag_map: Optional[Mapping[object, type[object]]] = None
+
+
+@dataclass(frozen=True, slots=True)
+class _DcCodecPlan:
+    """預編譯非泛型 @dataclass 全欄位快速編解碼計畫。"""
+
+    fields: tuple[_DcFieldPlan, ...]
+    known: frozenset[str]
+
+
+_FP_GENERIC: Final[int] = 0
+_FP_STR: Final[int] = 1
+_FP_INT: Final[int] = 2
+_FP_BOOL: Final[int] = 3
+_FP_FLOAT: Final[int] = 4
+_FP_OPT_STR: Final[int] = 5
+_FP_OPT_INT: Final[int] = 6
+_FP_TUPLE_STR: Final[int] = 7
+_FP_DC: Final[int] = 8
+_FP_OPT_DC: Final[int] = 9
+_FP_UNION_DC: Final[int] = 10
+_FP_OPT_UNION_DC: Final[int] = 11
+_FP_TUPLE_DC: Final[int] = 12
+
+
 class _CodecMetadataCache:
     """行程級執行緒安全弱引用元資料快取單例，集中儲存可快取 `@dataclass` 之屬性讀取器、`DcMeta`、`Enum` 對照表、已驗證靜態型別與負載推導結果。Post-init Invariants：所有 `WeakKeyDictionary`／`WeakSet` 之讀寫皆須在持有 `self.lock` (`RLock`) 下進行，且絕不快取含 `.<locals>.` 或循環參照之類別。"""
 
@@ -220,6 +258,7 @@ class _CodecMetadataCache:
         self.lock = threading.RLock()
         self.dc_getters: weakref.WeakKeyDictionary[type[object], tuple[FieldGetter, ...]] = weakref.WeakKeyDictionary()
         self.dc_meta: weakref.WeakKeyDictionary[type[object], DcMeta] = weakref.WeakKeyDictionary()
+        self.dc_plans: weakref.WeakKeyDictionary[type[object], _DcCodecPlan] = weakref.WeakKeyDictionary()
         self.enum_tables: weakref.WeakKeyDictionary[type[Enum], tuple[tuple[JsonValue, str], ...]] = weakref.WeakKeyDictionary()
         self.valid_type_schemas: weakref.WeakSet[type[object]] = weakref.WeakSet()
         self.valid_encode_dcs: weakref.WeakSet[type[object]] = weakref.WeakSet()
@@ -1291,6 +1330,210 @@ def _decode_container(
     return out if origin is dict else types.MappingProxyType(out)
 
 
+def _is_concrete_codec_dc(tp: object) -> bool:
+    """入tp->判是否為非純量值物件且非泛型之具體@dataclass->回bool"""
+    return isinstance(tp, type) and tp not in _SCALAR_VO_TYPES and dataclasses.is_dataclass(tp) and not _generic_type_params(tp)
+
+
+def _detect_union_dc_discriminator(
+    dcs: tuple[type[object], ...],
+) -> tuple[str, Optional[Mapping[object, type[object]]]]:
+    """入具體@dataclass分支元組->嘗試偵測唯一Literal鑑別欄位供O(1)解碼分派->回(欄位名,對照表或None)"""
+    if len(dcs) < 2:
+        return ("", None)
+    branch_literals: list[dict[str, object]] = []
+    for dc in dcs:
+        try:
+            _, b_hints, _ = _get_dc_meta(dc, None)
+        except (_UnresolvedLocalHintError, YscbError):
+            return ("", None)
+        lits: dict[str, object] = {}
+        for fn, ft in b_hints.items():
+            try:
+                u = _unwrap_ref_leaf(ft, localns=None)
+            except YscbError:
+                continue
+            if get_origin(u) is Literal:
+                l_args = get_args(u)
+                if len(l_args) == 1 and isinstance(l_args[0], (str, int, bool)):
+                    lits[fn] = l_args[0]
+        if not lits:
+            return ("", None)
+        branch_literals.append(lits)
+    common_keys = set(branch_literals[0].keys())
+    for bl in branch_literals[1:]:
+        common_keys &= set(bl.keys())
+    for cand_field in sorted(common_keys):
+        tag_map: dict[object, type[object]] = {}
+        ok = True
+        for dc, bl in zip(dcs, branch_literals):
+            lv = bl[cand_field]
+            if lv in tag_map:
+                ok = False
+                break
+            tag_map[lv] = dc
+        if ok:
+            return (cand_field, types.MappingProxyType(tag_map))
+    return ("", None)
+
+
+def _classify_dc_field_plan(
+    name: str,
+    is_required: bool,
+    getter: Callable[[object], object],
+    raw_type: object,
+) -> _DcFieldPlan:
+    """入欄位元資料->預分類為快速編解碼計畫->回_DcFieldPlan"""
+    try:
+        cur = _unwrap_ref_leaf(raw_type, localns=None)
+    except YscbError:
+        return _DcFieldPlan(name, is_required, getter, raw_type, _FP_GENERIC)
+    if type(cur) is type:
+        if cur is str:
+            return _DcFieldPlan(name, is_required, getter, raw_type, _FP_STR)
+        if cur is int:
+            return _DcFieldPlan(name, is_required, getter, raw_type, _FP_INT)
+        if cur is bool:
+            return _DcFieldPlan(name, is_required, getter, raw_type, _FP_BOOL)
+        if cur is float:
+            return _DcFieldPlan(name, is_required, getter, raw_type, _FP_FLOAT)
+        if _is_concrete_codec_dc(cur):
+            return _DcFieldPlan(name, is_required, getter, raw_type, _FP_DC, aux_type=cur)
+        return _DcFieldPlan(name, is_required, getter, raw_type, _FP_GENERIC)
+    origin, args = get_origin(cur), get_args(cur)
+    if origin is tuple and len(args) == 2 and args[1] is Ellipsis:
+        elem = args[0]
+        if elem is str:
+            return _DcFieldPlan(name, is_required, getter, raw_type, _FP_TUPLE_STR)
+        if _is_concrete_codec_dc(elem):
+            return _DcFieldPlan(name, is_required, getter, raw_type, _FP_TUPLE_DC, aux_type=elem)
+    if origin in (Union, UnionType):
+        has_none = type(None) in args
+        non_none = tuple(a for a in args if a is not type(None))
+        if has_none and len(non_none) == 1:
+            inner = non_none[0]
+            if inner is str:
+                return _DcFieldPlan(name, is_required, getter, raw_type, _FP_OPT_STR)
+            if inner is int:
+                return _DcFieldPlan(name, is_required, getter, raw_type, _FP_OPT_INT)
+            if _is_concrete_codec_dc(inner):
+                return _DcFieldPlan(name, is_required, getter, raw_type, _FP_OPT_DC, aux_type=inner)
+        if non_none and all(_is_concrete_codec_dc(b) for b in non_none):
+            dc_branches = cast(tuple[type[object], ...], non_none)
+            tag_f, tag_m = _detect_union_dc_discriminator(dc_branches)
+            return _DcFieldPlan(
+                name,
+                is_required,
+                getter,
+                raw_type,
+                _FP_OPT_UNION_DC if has_none else _FP_UNION_DC,
+                union_dcs=frozenset(dc_branches),
+                union_tag_field=tag_f,
+                union_tag_map=tag_m,
+            )
+    return _DcFieldPlan(name, is_required, getter, raw_type, _FP_GENERIC)
+
+
+def _get_dc_codec_plan(dc_cls: type[object]) -> Optional[_DcCodecPlan]:
+    """入非泛型@dataclass->查或建置弱引用欄位計畫快取(區域類別回None)->回_DcCodecPlan?"""
+    if ".<locals>." in dc_cls.__qualname__ or _generic_type_params(dc_cls):
+        return None
+    cache = _CodecMetadataCache.instance()
+    with cache.lock:
+        hit = cache.dc_plans.get(dc_cls)
+    if hit is not None:
+        return hit
+    try:
+        init_specs, hints, known = _get_dc_meta(dc_cls, None)
+    except (_UnresolvedLocalHintError, YscbError):
+        return None
+    getters_by_name = dict(_get_dataclass_field_getters(dc_cls))
+    if any(fn not in getters_by_name for fn, _ in init_specs):
+        return None
+    plans = tuple(
+        _classify_dc_field_plan(fn, is_req, getters_by_name[fn], hints[fn])
+        for fn, is_req in init_specs
+    )
+    plan = _DcCodecPlan(fields=plans, known=known)
+    with cache.lock:
+        if dc_cls in cache.dc_meta:
+            cache.dc_plans[dc_cls] = plan
+    return plan
+
+
+def _decode_field_fast(
+    fp: _DcFieldPlan,
+    rv: object,
+    *,
+    parent_path: str,
+    next_depth: int,
+    max_depth: int,
+) -> object:
+    """入欄位計畫與原始值->依預分類標籤無反射快速解碼並保留完整錯誤路徑->回強型別值"""
+    if next_depth > max_depth:
+        raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Maximum nesting depth exceeded at {parent_path}.{fp.name}")
+    k = fp.kind
+    if k == _FP_STR:
+        if type(rv) is str and rv.isascii():
+            return rv
+        return _decode_value(str, rv, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, localns=None)
+    if k == _FP_INT:
+        if type(rv) is int and INT64_MIN <= rv <= INT64_MAX:
+            return rv
+        return _decode_value(int, rv, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, localns=None)
+    if k == _FP_BOOL:
+        if type(rv) is bool:
+            return rv
+        raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected bool at {parent_path}.{fp.name}, got {type(rv).__name__}")
+    if k == _FP_FLOAT:
+        if type(rv) is float and math.isfinite(rv):
+            return rv
+        return _decode_value(float, rv, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, localns=None)
+    if k == _FP_OPT_STR:
+        if rv is None:
+            return None
+        if type(rv) is str and rv.isascii():
+            return rv
+        return _decode_value(str, rv, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, localns=None)
+    if k == _FP_OPT_INT:
+        if rv is None:
+            return None
+        if type(rv) is int and INT64_MIN <= rv <= INT64_MAX:
+            return rv
+        return _decode_value(int, rv, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, localns=None)
+    if k == _FP_TUPLE_STR:
+        if isinstance(rv, (list, tuple)):
+            if not rv:
+                return ()
+            if next_depth + 1 <= max_depth and all(type(x) is str and x.isascii() for x in rv):
+                return tuple(rv)
+        return _decode_value(fp.raw_type, rv, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, localns=None)
+    if k == _FP_DC and fp.aux_type is not None:
+        return _decode_dataclass(fp.aux_type, {}, rv, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, localns=None)
+    if k == _FP_OPT_DC and fp.aux_type is not None:
+        if rv is None:
+            return None
+        return _decode_dataclass(fp.aux_type, {}, rv, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, localns=None)
+    if k == _FP_TUPLE_DC and fp.aux_type is not None:
+        if isinstance(rv, (list, tuple)):
+            if not rv:
+                return ()
+            dc_elem = fp.aux_type
+            elem_depth = next_depth + 1
+            if elem_depth <= max_depth:
+                f_path = f"{parent_path}.{fp.name}"
+                return tuple(_decode_dataclass(dc_elem, {}, item, path=f"{f_path}[{i}]", depth=elem_depth, max_depth=max_depth, localns=None) for i, item in enumerate(rv))
+        return _decode_value(fp.raw_type, rv, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, localns=None)
+    if k == _FP_OPT_UNION_DC and rv is None:
+        return None
+    if k in (_FP_UNION_DC, _FP_OPT_UNION_DC) and fp.union_tag_map is not None and isinstance(rv, cabc.Mapping):
+        tag_val = rv.get(fp.union_tag_field)
+        target_dc = fp.union_tag_map.get(tag_val) if isinstance(tag_val, (str, int, bool)) else None
+        if target_dc is not None:
+            return _decode_dataclass(target_dc, {}, rv, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, localns=None)
+    return _decode_value(fp.raw_type, rv, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, localns=None)
+
+
 def _decode_dataclass(
     dc_cls: type[object],
     tv_map: Mapping[object, object],
@@ -1304,20 +1547,37 @@ def _decode_dataclass(
     """輸入前提：`dc_cls` 為目標 `@dataclass`，`tv_map` 為泛型代換表，`raw` 預期為 `Mapping`。核心轉換／檢查：拒絕任何未知多餘欄位與非 UTF-8 鍵、強制檢查必填欄位存在性，遞迴解碼各欄位後呼叫 `dc_cls(**init_kwargs)` 並捕獲 `__post_init__` 例外轉譯為 `CODEC_VALIDATION_FAILED`。回傳保證與拋錯條件：回傳目標 `@dataclass` 實例；缺欄、多欄或欄位校驗失敗時拋出 `YscbError`。"""
     if not isinstance(raw, cabc.Mapping):
         raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected mapping for {dc_cls.__name__} at {path}")
-    init_specs, hints, known = _get_dc_meta(dc_cls, localns)
-    for raw_k in raw:
-        if type(raw_k) is not str:
-            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected string field key on {dc_cls.__name__} at {path}")
-        if raw_k not in known:
-            _check_str_valid_utf8(raw_k, path=path)
-            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Unexpected field {raw_k!r} for {dc_cls.__name__} at {path}")
-    init_kwargs: dict[str, object] = {}
-    for field_name, is_required in init_specs:
-        if field_name in raw:
-            ft = _substitute_typevars(hints[field_name], tv_map) if tv_map else hints[field_name]
-            init_kwargs[field_name] = _decode_value(ft, raw[field_name], path=f"{path}.{field_name}", depth=depth + 1, max_depth=max_depth, localns=localns)
-        elif is_required:
-            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Missing required field {dc_cls.__name__}.{field_name} at {path}")
+    plan = _get_dc_codec_plan(dc_cls) if (not tv_map and localns is None) else None
+    if plan is not None:
+        known = plan.known
+        for raw_k in raw:
+            if type(raw_k) is not str:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected string field key on {dc_cls.__name__} at {path}")
+            if raw_k not in known:
+                _check_str_valid_utf8(raw_k, path=path)
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Unexpected field {raw_k!r} for {dc_cls.__name__} at {path}")
+        next_depth = depth + 1
+        init_kwargs: dict[str, object] = {}
+        for fp in plan.fields:
+            if fp.name in raw:
+                init_kwargs[fp.name] = _decode_field_fast(fp, raw[fp.name], parent_path=path, next_depth=next_depth, max_depth=max_depth)
+            elif fp.is_required:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Missing required field {dc_cls.__name__}.{fp.name} at {path}")
+    else:
+        init_specs, hints, known = _get_dc_meta(dc_cls, localns)
+        for raw_k in raw:
+            if type(raw_k) is not str:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected string field key on {dc_cls.__name__} at {path}")
+            if raw_k not in known:
+                _check_str_valid_utf8(raw_k, path=path)
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Unexpected field {raw_k!r} for {dc_cls.__name__} at {path}")
+        init_kwargs = {}
+        for field_name, is_required in init_specs:
+            if field_name in raw:
+                ft = _substitute_typevars(hints[field_name], tv_map) if tv_map else hints[field_name]
+                init_kwargs[field_name] = _decode_value(ft, raw[field_name], path=f"{path}.{field_name}", depth=depth + 1, max_depth=max_depth, localns=localns)
+            elif is_required:
+                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Missing required field {dc_cls.__name__}.{field_name} at {path}")
     try:
         return dc_cls(**init_kwargs)
     except YscbError:
@@ -1370,15 +1630,16 @@ def _decode_value(
         if tp not in _SCALAR_VO_TYPES and dataclasses.is_dataclass(tp) and not _generic_type_params(tp):
             return _decode_dataclass(tp, {}, raw, path=path, depth=depth, max_depth=max_depth, localns=localns)
     cur = _unwrap_ref_leaf(tp, localns=localns)
-    if cur == JsonValue or _is_untyped_wildcard(cur):
+    origin = get_origin(cur)
+    if cur is JsonValue or _is_untyped_wildcard(cur) or (origin in (Union, UnionType) and cur == JsonValue):
         return _strict_json(raw, as_wire=False, path=path, depth=depth, max_depth=max_depth)
     if cur is type(None):
         if raw is not None:
             raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected None at {path}")
         return None
-    if cur == JsonObject or cur in (cabc.Mapping, Mapping):
+    if cur is JsonObject or cur in (cabc.Mapping, Mapping) or (origin in (cabc.Mapping, Mapping) and cur == JsonObject):
         return types.MappingProxyType(_strict_json_object(raw, as_wire=False, path=path, depth=depth, max_depth=max_depth))
-    if cur == MutableJsonObject or cur is dict:
+    if cur is MutableJsonObject or cur is dict or (origin is dict and cur == MutableJsonObject):
         return _strict_json_object(raw, as_wire=False, path=path, depth=depth, max_depth=max_depth)
     if cur is list:
         return [_strict_json(x, as_wire=False, path=f"{path}[{i}]", depth=depth + 1, max_depth=max_depth) for i, x in enumerate(_ensure_json_seq(raw, path=path))]
@@ -1395,7 +1656,7 @@ def _decode_value(
         if cur.__bound__ is not None:
             return _decode_value(cur.__bound__, raw, path=path, depth=depth, max_depth=max_depth, localns=localns)
         return _strict_json(raw, as_wire=False, path=path, depth=depth, max_depth=max_depth)
-    origin, args = get_origin(cur), get_args(cur)
+    args = get_args(cur)
     if origin is Literal:
         return _decode_literal(cur, raw, path=path)
     if origin in (Union, UnionType):
@@ -1689,6 +1950,79 @@ def _assert_no_forbidden_encode_hint(tp: object, seen: Optional[set[int]] = None
             _assert_no_forbidden_encode_hint(a_tp, walk_seen)
 
 
+def _encode_field_fast(
+    fp: _DcFieldPlan,
+    val: object,
+    *,
+    parent_path: str,
+    next_depth: int,
+    max_depth: int,
+    active_ids: set[int],
+) -> JsonValue:
+    """入欄位計畫與執行期值->依預分類標籤無反射快速編碼並保留完整錯誤路徑->回JsonValue"""
+    if next_depth > max_depth:
+        raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Maximum nesting depth exceeded at {parent_path}.{fp.name}")
+    k = fp.kind
+    if k == _FP_STR:
+        if type(val) is str and val.isascii():
+            return val
+        return _encode_declared_value(str, val, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, active_ids=active_ids)
+    if k == _FP_INT:
+        if type(val) is int and INT64_MIN <= val <= INT64_MAX:
+            return val
+        return _encode_declared_value(int, val, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, active_ids=active_ids)
+    if k == _FP_BOOL:
+        if type(val) is bool:
+            return val
+        raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected bool at {parent_path}.{fp.name}")
+    if k == _FP_FLOAT:
+        if type(val) is float and math.isfinite(val):
+            return val
+        return _encode_declared_value(float, val, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, active_ids=active_ids)
+    if k == _FP_OPT_STR:
+        if val is None:
+            return None
+        if type(val) is str and val.isascii():
+            return val
+        return _encode_declared_value(str, val, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, active_ids=active_ids)
+    if k == _FP_OPT_INT:
+        if val is None:
+            return None
+        if type(val) is int and INT64_MIN <= val <= INT64_MAX:
+            return val
+        return _encode_declared_value(int, val, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, active_ids=active_ids)
+    if k == _FP_TUPLE_STR:
+        if type(val) is tuple:
+            if not val:
+                return []
+            if next_depth + 1 <= max_depth and all(type(x) is str and x.isascii() for x in val):
+                return list(val)
+        return _encode_declared_value(fp.raw_type, val, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, active_ids=active_ids)
+    if k == _FP_DC and fp.aux_type is not None:
+        return _encode_dataclass_checked(fp.aux_type, {}, val, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, active_ids=active_ids)
+    if k == _FP_OPT_DC and fp.aux_type is not None:
+        if val is None:
+            return None
+        return _encode_dataclass_checked(fp.aux_type, {}, val, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, active_ids=active_ids)
+    if k == _FP_TUPLE_DC and fp.aux_type is not None:
+        if type(val) is tuple:
+            if not val:
+                return []
+            dc_elem = fp.aux_type
+            elem_depth = next_depth + 1
+            if elem_depth <= max_depth:
+                f_path = f"{parent_path}.{fp.name}"
+                return [_encode_dataclass_checked(dc_elem, {}, item, path=f"{f_path}[{i}]", depth=elem_depth, max_depth=max_depth, active_ids=active_ids) for i, item in enumerate(val)]
+        return _encode_declared_value(fp.raw_type, val, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, active_ids=active_ids)
+    if k == _FP_OPT_UNION_DC and val is None:
+        return None
+    if k in (_FP_UNION_DC, _FP_OPT_UNION_DC) and fp.union_dcs is not None:
+        v_cls = type(val)
+        if v_cls in fp.union_dcs:
+            return _encode_dataclass_checked(v_cls, {}, val, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, active_ids=active_ids)
+    return _encode_declared_value(fp.raw_type, val, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, active_ids=active_ids)
+
+
 def _encode_dataclass_checked(
     dc_cls: type[object], tv_map: Mapping[object, object], obj: object, *, path: str, depth: int, max_depth: int, active_ids: set[int]
 ) -> MutableJsonObject:
@@ -1733,6 +2067,12 @@ def _encode_dataclass_checked(
                     act_enc.add(dc_cls)
                 skip_field_hint_check = True
         out: MutableJsonObject = {}
+        plan = _get_dc_codec_plan(dc_cls) if (hints is not None and not tv_map and skip_field_hint_check) else None
+        if plan is not None:
+            next_depth = depth + 1
+            for fp in plan.fields:
+                out[fp.name] = _encode_field_fast(fp, fp.getter(obj), parent_path=path, next_depth=next_depth, max_depth=max_depth, active_ids=active_ids)
+            return out
         for field_name, getter in _get_dataclass_field_getters(dc_cls):
             val = getter(obj)
             if hints is None:
@@ -1800,7 +2140,8 @@ def _encode_declared_value(
         if tp not in _SCALAR_VO_TYPES and dataclasses.is_dataclass(tp) and not _generic_type_params(tp):
             return _encode_dataclass_checked(tp, {}, val, path=path, depth=depth, max_depth=max_depth, active_ids=active_ids)
     cur = _unwrap_ref_leaf(tp, localns=None)
-    if cur == JsonValue:
+    origin = get_origin(cur)
+    if cur is JsonValue or (origin in (Union, UnionType) and cur == JsonValue):
         return _strict_json(val, as_wire=True, path=path, depth=depth, max_depth=max_depth, active_ids=active_ids)
     if _is_untyped_wildcard(cur):
         return _encode_untyped_value(val, path=path, depth=depth, max_depth=max_depth, active_ids=active_ids)
@@ -1819,7 +2160,7 @@ def _encode_declared_value(
         if cur.__bound__ is not None:
             return _encode_declared_value(cur.__bound__, val, path=path, depth=depth, max_depth=max_depth, active_ids=active_ids)
         return _encode_untyped_value(val, path=path, depth=depth, max_depth=max_depth, active_ids=active_ids)
-    origin, args = get_origin(cur), get_args(cur)
+    args = get_args(cur)
     if origin is Literal:
         return _encode_literal_typed(cur, val, path=path)
     if origin in (Union, UnionType):
@@ -1941,6 +2282,9 @@ class DataclassCodec:
             for cls_k in list(cache.dc_getters):
                 if cls_k in evicted_cls or _type_mentions_module_prefix(cls_k, clean):
                     cache.dc_getters.pop(cls_k, None)
+            for cls_k in list(cache.dc_plans):
+                if cls_k in evicted_cls or _type_mentions_module_prefix(cls_k, clean):
+                    cache.dc_plans.pop(cls_k, None)
             for enum_k in list(cache.enum_tables):
                 if _obj_in_module_prefix(enum_k, clean, dot_pkg):
                     cache.enum_tables.pop(enum_k, None)
