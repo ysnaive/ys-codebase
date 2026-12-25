@@ -108,7 +108,7 @@ def _parse_leading_frontmatter(norm_text: str) -> tuple[Optional[dict[str, str |
             cur_list_key = None
             continue
         key = m.group(1).strip()
-        val_raw = m.group(2).strip()
+        val_raw = _strip_yaml_inline_comment(m.group(2))
         if not val_raw:
             fields[key] = []
             cur_list_key = key

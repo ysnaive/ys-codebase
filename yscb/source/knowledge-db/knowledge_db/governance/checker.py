@@ -13,9 +13,12 @@ from urllib.parse import unquote
 from core.surface.sdk import ProgressEvent, ScopedVfs, TaskContext, YscbError
 from yscb.ast.sdk import (
     AST_QUERY_NODES_REF,
+    AST_RESOLVE_REF,
     AST_TRAVERSE_EDGES_REF,
     EdgeKind,
     QueryNodesInput,
+    ResolutionStatus,
+    ResolveInput,
     Span,
     SymbolNode,
     TraverseDirection,
@@ -265,15 +268,18 @@ def _read_heading_slugs_cached(
 def _batch_query_file_type_map(
     ctx: TaskContext,
     rel_paths: Sequence[str],
-) -> dict[str, tuple[str, ...]]:
-    """Phase-1 lightweight AST query fetching only type-kind symbols to map type name -> file paths."""
+) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[SymbolNode, ...]], bool]:
+    """Phase-1 lightweight AST query fetching only type-kind symbols per candidate file."""
     pending = tuple(dict.fromkeys(fp for fp in rel_paths if fp))
     if not pending:
-        return {}
+        return ({}, {}, True)
     type_kinds = tuple(sorted(_TYPE_KINDS))
     by_name: dict[str, list[str]] = {}
+    by_file: dict[str, list[SymbolNode]] = {}
+    all_ok = True
     for start in range(0, len(pending), _AST_FILE_BATCH_SIZE):
         batch = pending[start : start + _AST_FILE_BATCH_SIZE]
+        batch_set = frozenset(batch)
         res = ctx.call(
             AST_QUERY_NODES_REF,
             QueryNodesInput(
@@ -285,17 +291,60 @@ def _batch_query_file_type_map(
             ),
         )
         if not res.ok or res.value is None:
+            all_ok = False
             continue
         for node in res.value.nodes:
             if node.kind.lower() not in _TYPE_KINDS:
                 continue
             norm_fp = _strip_leading_dot_slash(node.file_path)
-            if not norm_fp:
+            if not norm_fp or norm_fp not in batch_set:
                 continue
             bucket = by_name.setdefault(node.name, [])
             if norm_fp not in bucket:
                 bucket.append(norm_fp)
-    return {name: tuple(fps) for name, fps in by_name.items()}
+            by_file.setdefault(norm_fp, []).append(node)
+    return (
+        {name: tuple(fps) for name, fps in by_name.items()},
+        {fp: tuple(nodes) for fp, nodes in by_file.items()},
+        all_ok,
+    )
+
+
+def _batch_resolve_direct_members(
+    ctx: TaskContext,
+    queries: Sequence[tuple[str, str, str, str]],
+) -> tuple[frozenset[tuple[str, str, str]], bool]:
+    """Batch-resolve direct (file_path, fqn, sep, member_name) via AST_RESOLVE_REF.
+
+    Returns (resolved_keys={(file_path, fqn, member_name)}, rpc_available).
+    """
+    unique_specs = tuple(dict.fromkeys(queries))
+    if not unique_specs:
+        return (frozenset(), True)
+    selectors: list[str] = []
+    spec_by_selector: dict[str, tuple[str, str, str]] = {}
+    for fp, fqn, sep, member in unique_specs:
+        sel = f"{fp}::{fqn}{sep}{member}"
+        if sel not in spec_by_selector:
+            spec_by_selector[sel] = (fp, fqn, member)
+            selectors.append(sel)
+    hits: set[tuple[str, str, str]] = set()
+    for start in range(0, len(selectors), _AST_FILE_BATCH_SIZE):
+        batch = tuple(selectors[start : start + _AST_FILE_BATCH_SIZE])
+        res = ctx.call(AST_RESOLVE_REF, ResolveInput(selectors=batch, sync=False))
+        if not res.ok or res.value is None:
+            return (frozenset(hits), False)
+        for item in res.value.results:
+            if item.status == ResolutionStatus.NOT_FOUND:
+                continue
+            spec = spec_by_selector.get(item.selector)
+            if spec is None:
+                continue
+            t_fp, _t_fqn, member_head = spec
+            cands = (*item.targets, *item.ambiguous_candidates)
+            if any(_strip_leading_dot_slash(c.file_path) == t_fp and c.name == member_head for c in cands):
+                hits.add(spec)
+    return (frozenset(hits), True)
 
 
 def _batch_query_file_symbols(
@@ -1070,6 +1119,99 @@ def _resolve_sql_hits_and_ast_ancestors(
     return (doc_own_types, frozenset(direct_hits), sql_file_syms)
 
 
+def _prewarm_phase1_resolve_fast_path(
+    ctx: TaskContext,
+    managed_rows: Sequence[ManagedDocRow],
+    parsed_meta_by_doc: dict[str, _ParsedDocMeta],
+    doc_backtick_refs: dict[str, tuple[tuple[str, str], ...]],
+    type_files_by_name: dict[str, tuple[str, ...]],
+    type_nodes_by_file: dict[str, tuple[SymbolNode, ...]],
+    anchor_files: Sequence[str],
+    *,
+    file_sym_cache: dict[str, tuple[SymbolNode, ...]],
+    ancestor_cache: dict[str, tuple[SymbolNode, ...]],
+    vfs_exists_cache: dict[str, bool],
+    vfs_is_dir_cache: dict[str, Optional[bool]],
+) -> tuple[dict[str, dict[str, SymbolNode]], frozenset[tuple[str, str, str]], dict[str, tuple[tuple[str, str, str, str], ...]]]:
+    """Use Phase-1 type nodes + AST_RESOLVE_REF so only unresolved/inherited misses load full file symbols."""
+    doc_own_types: dict[str, dict[str, SymbolNode]] = {}
+    ref_bindings: list[tuple[str, str, str, SymbolNode]] = []
+    resolve_queries: list[tuple[str, str, str, str]] = []
+
+    for doc in managed_rows:
+        if doc.status in ("deprecated", "archived"):
+            continue
+        refs = doc_backtick_refs.get(doc.file_path, ())
+        if not refs:
+            doc_own_types[doc.file_path] = {}
+            continue
+        ref_names = {p for p, _ in refs}
+        own_types: dict[str, SymbolNode] = {}
+        dir_counts: dict[str, list[SymbolNode]] = {}
+        for _raw_sp, uri, rel_path, _anchor, is_abs in parsed_meta_by_doc[doc.file_path].norm_source_paths:
+            if is_abs or not uri or not rel_path or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
+                continue
+            is_dir = _vfs_is_dir_safe(ctx.vfs, uri, vfs_is_dir_cache)
+            if is_dir is False:
+                for n in type_nodes_by_file.get(rel_path, ()):
+                    if n.name in ref_names:
+                        own_types[n.name] = n
+            elif is_dir is True:
+                prefix = rel_path.rstrip("/")
+                pref_slash = f"{prefix}/" if prefix else ""
+                for tname in ref_names:
+                    for tfp in type_files_by_name.get(tname, ()):
+                        if not pref_slash or tfp.startswith(pref_slash):
+                            for n in type_nodes_by_file.get(tfp, ()):
+                                if n.name == tname:
+                                    dir_counts.setdefault(tname, []).append(n)
+        for tname, matches in dir_counts.items():
+            if tname not in own_types and len(matches) == 1:
+                own_types[tname] = matches[0]
+        doc_own_types[doc.file_path] = own_types
+        for prefix, member_head in refs:
+            t_node = own_types.get(prefix)
+            if t_node is None:
+                continue
+            t_fp = _strip_leading_dot_slash(t_node.file_path)
+            sep = "::" if t_node.language in ("cpp", "c") else "."
+            ref_bindings.append((doc.file_path, prefix, member_head, t_node))
+            resolve_queries.append((t_fp, t_node.fqn, sep, member_head))
+
+    resolved_keys, _rpc_ok = _batch_resolve_direct_members(ctx, resolve_queries)
+    direct_hits: set[tuple[str, str, str]] = set()
+    needed_files: list[str] = list(anchor_files)
+    seen_files: set[str] = set(anchor_files)
+    needed_types: list[SymbolNode] = []
+    seen_type_ids: set[str] = set()
+
+    for doc_path, prefix, member_head, t_node in ref_bindings:
+        t_fp = _strip_leading_dot_slash(t_node.file_path)
+        if (t_fp, t_node.fqn, member_head) in resolved_keys:
+            direct_hits.add((doc_path, prefix, member_head))
+            continue
+        if t_fp and t_fp not in seen_files:
+            seen_files.add(t_fp)
+            needed_files.append(t_fp)
+        if t_node.id not in seen_type_ids:
+            seen_type_ids.add(t_node.id)
+            needed_types.append(t_node)
+
+    if needed_files:
+        _batch_query_file_symbols(ctx, needed_files, file_sym_cache)
+    if needed_types:
+        _batch_traverse_ancestors(ctx, needed_types, ancestor_cache)
+        ancestor_files = [
+            _strip_leading_dot_slash(t_node.file_path)
+            for chain in ancestor_cache.values()
+            for t_node in chain
+            if t_node.file_path and _strip_leading_dot_slash(t_node.file_path) not in file_sym_cache
+        ]
+        if ancestor_files:
+            _batch_query_file_symbols(ctx, ancestor_files, file_sym_cache)
+    return (doc_own_types, frozenset(direct_hits), {})
+
+
 def _prewarm_docs_ast_caches(
     ctx: TaskContext,
     repo: KdbRepository,
@@ -1190,8 +1332,21 @@ def _prewarm_docs_ast_caches(
                             seen_cands.add(child_rel)
                             candidate_files.append(child_rel)
         if len(candidate_files) > 16:
-            type_files_by_name = _batch_query_file_type_map(ctx, candidate_files)
-            use_type_filter = True
+            p1_by_name, p1_by_file, p1_ok = _batch_query_file_type_map(ctx, candidate_files)
+            if p1_ok:
+                return _prewarm_phase1_resolve_fast_path(
+                    ctx,
+                    managed_rows,
+                    parsed_meta_by_doc,
+                    doc_backtick_refs,
+                    p1_by_name,
+                    p1_by_file,
+                    anchor_files,
+                    file_sym_cache=file_sym_cache,
+                    ancestor_cache=ancestor_cache,
+                    vfs_exists_cache=vfs_exists_cache,
+                    vfs_is_dir_cache=vfs_is_dir_cache,
+                )
 
     for doc in managed_rows:
         if doc.status in ("deprecated", "archived"):

@@ -77,10 +77,17 @@ def sync_docs_workspace(
     """Incrementally synchronize managed_docs and unmanaged_docs across registered doc spaces."""
     t0 = time.monotonic()
     eff_spaces = tuple(pre_resolved_spaces) if pre_resolved_spaces is not None else resolve_effective_spaces(ctx, raw_spaces)
+    ast_gen = 0
     if sync_ast:
-        ctx.call(AST_CATCH_UP_SYNC_REF, SyncInput())
-    ast_st = ctx.call(AST_STATUS_REF, StatusInput())
-    ast_gen = int(ast_st.value.ast_generation) if (ast_st.ok and ast_st.value is not None) else 0
+        sync_out = ctx.call(AST_CATCH_UP_SYNC_REF, SyncInput())
+        if sync_out.ok and sync_out.value is not None:
+            ast_gen = int(sync_out.value.ast_generation)
+        else:
+            ast_st = ctx.call(AST_STATUS_REF, StatusInput())
+            ast_gen = int(ast_st.value.ast_generation) if (ast_st.ok and ast_st.value is not None) else 0
+    else:
+        ast_st = ctx.call(AST_STATUS_REF, StatusInput())
+        ast_gen = int(ast_st.value.ast_generation) if (ast_st.ok and ast_st.value is not None) else 0
     if not eff_spaces:
         summ = repo.read_summary()
         return SyncResult(ast_gen, 0, 0, summ.managed_doc_count, summ.unmanaged_doc_count, round((time.monotonic() - t0) * 1000.0, 2))
@@ -225,7 +232,17 @@ def _ingest_dirty_markdown(
         chunk = to_parse[start : start + _PARSE_BATCH_SIZE]
         parse_items = tuple(FileParseItem(target=rel, inline_content=txt) for rel, txt in chunk)
         p_out = ctx.call(AST_PARSE_FILES_REF, ParseFilesInput(items=parse_items, include_parts=False))
-        graphs_by_fp = {g.file_path: g for g in (p_out.value.graphs if (p_out.ok and p_out.value is not None) else ())}
+        if not p_out.ok or p_out.value is None:
+            err_code = p_out.error.code if p_out.error is not None else ErrorCode.BUSINESS_FAILURE
+            err_msg = p_out.error.message if p_out.error is not None else "ast.parse_files failed"
+            raise YscbError(err_code, f"Markdown AST parse failed during knowledge-db sync: {err_msg}")
+        if p_out.value.errors:
+            sample = next(iter(p_out.value.errors.items()))
+            raise YscbError(
+                ErrorCode.BUSINESS_FAILURE,
+                f"Markdown AST parse reported {len(p_out.value.errors)} file error(s), e.g. '{sample[0]}': {sample[1]}",
+            )
+        graphs_by_fp = {g.file_path: g for g in p_out.value.graphs}
         for rel, txt in chunk:
             g = graphs_by_fp.get(rel)
             ref_edges: list[dict[str, object]] = []

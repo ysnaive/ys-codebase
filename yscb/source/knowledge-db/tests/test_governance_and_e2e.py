@@ -431,6 +431,215 @@ class TestGovernanceUnit(LogicalTestFixture):
             self.assertEqual(r3.status, "PASS")
             self.assertEqual((sync_calls, docs_check_calls), (3, 2))
 
+    def test_w2_frontmatter_comment_sync_parse_abort_and_phase1_resolve(self) -> None:
+        import importlib
+        from types import ModuleType
+        from core.surface.sdk import ErrorCode, ProgressEvent, SpaceId, SpaceStatusSnapshot, TaskOutcome, TaskRef, YscbError
+        from core.surface.sdk.advanced import ErrorDetail, SnapshotGen
+        from yscb.ast.sdk import (
+            AST_CATCH_UP_SYNC_REF,
+            AST_PARSE_FILES_REF,
+            AST_QUERY_NODES_REF,
+            AST_RESOLVE_REF,
+            AST_STATUS_REF,
+            AST_TRAVERSE_EDGES_REF,
+            EdgeKind,
+            QueryNodesOutput,
+            ReachedNodeLayer,
+            RelationEdge,
+            ResolutionStatus,
+            ResolvedSelectorItem,
+            ResolveOutput,
+            Span,
+            SymbolNode,
+            SyncOutput,
+            TraverseEdgesOutput,
+        )
+
+        kdb_root = Path(__file__).resolve().parent.parent
+        pkg_name = "_kdb_gov_unit_pkg"
+        if pkg_name not in sys.modules:
+            pkg = ModuleType(pkg_name)
+            pkg.__path__ = [str(kdb_root)]
+            sys.modules[pkg_name] = pkg
+        fm_mod = importlib.import_module(f"{pkg_name}.knowledge_db.governance.frontmatter")
+        sync_mod = importlib.import_module(f"{pkg_name}.knowledge_db.sync.coordinator")
+        spaces_mod = importlib.import_module(f"{pkg_name}.knowledge_db.sync.spaces")
+        checker_mod = importlib.import_module(f"{pkg_name}.knowledge_db.governance.checker")
+        models_mod = importlib.import_module(f"{pkg_name}.knowledge_db.store.models")
+
+        # 1. W2-BUG-07: YAML list header with inline '# comment' parses cleanly & keeps #anchor intact
+        md_cmt = (
+            "---\n"
+            "doc_type: topic # doc type\n"
+            "status: active\n"
+            "source_paths: # core files\n"
+            "  - src/a.py#MyClass\n"
+            "related_docs: [] # empty inline\n"
+            "---\n# Title\n"
+        )
+        cls_res = fm_mod.classify_markdown_document("docs/a.md", md_cmt, (), allowed_doc_types=frozenset({"topic"}))
+        self.assertIsNotNone(cls_res.managed)
+        assert cls_res.managed is not None
+        self.assertEqual(json.loads(cls_res.managed.header_issues_json), [])
+        self.assertEqual(json.loads(cls_res.managed.source_paths_json), ["src/a.py#MyClass"])
+        self.assertEqual(json.loads(cls_res.managed.related_docs_json), [])
+
+        # 2. W2-BUG-04: failed AST_PARSE_FILES_REF aborts sync before apply_doc_delta; sync_ast skips AST_STATUS_REF
+        applied = False
+        status_called = False
+
+        class _FailParseCtx:
+            class _Sp:
+                def scan(self, _sid: str) -> tuple[object, ...]:
+                    return ()
+
+                def status(self, sid: str) -> SpaceStatusSnapshot:
+                    return SpaceStatusSnapshot(SpaceId.parse(sid), SnapshotGen(3), "cfg", "mk", 1)
+
+                def list_files(self, _sid: str) -> tuple[object, ...]:
+                    class _Ent:
+                        rel_path = "docs/a.md"
+                    return (_Ent(),)
+
+                def resolve_uri(self, _sid: str, rel: str) -> str:
+                    return f"project://{rel}"
+
+            class _Vfs:
+                def read_bytes(self, _u: str) -> bytes:
+                    return md_cmt.encode("utf-8")
+
+            spaces = _Sp()
+            vfs = _Vfs()
+
+            def call(self, ref: TaskRef[object, object], _payload: object) -> TaskOutcome[object]:
+                nonlocal status_called
+                if ref.task_id == AST_CATCH_UP_SYNC_REF.task_id:
+                    return TaskOutcome(ok=True, value=SyncOutput(ast_generation=9, relink_mode="noop", parsed_files=0, deleted_files=0, rewritten_edge_files=0, total_symbols=1, total_edges=0, elapsed_ms=1.0))
+                if ref.task_id == AST_STATUS_REF.task_id:
+                    status_called = True
+                    return TaskOutcome(ok=True, value=None)
+                if ref.task_id == AST_PARSE_FILES_REF.task_id:
+                    return TaskOutcome(ok=False, error=ErrorDetail(code=ErrorCode.BUSINESS_FAILURE, message="boom"))
+                raise AssertionError(f"Unexpected RPC: {ref.task_id}")
+
+        class _StubRepo:
+            class _Db:
+                def read_snapshot(self) -> object:
+                    class _R:
+                        def __enter__(self) -> _R:
+                            return self
+                        def __exit__(self, *_a: object) -> None:
+                            return None
+                        def query_all(self, _sql: str) -> list[object]:
+                            return []
+                    return _R()
+            db = _Db()
+            def read_watermarks(self) -> dict[str, str]:
+                return {}
+            def list_indexed_files_by_space(self) -> dict[str, list[str]]:
+                return {}
+            def load_managed_doc_rows(self) -> tuple[tuple[object, ...], int]:
+                return ((), 0)
+            def apply_doc_delta(self, **_kw: object) -> tuple[int, int]:
+                nonlocal applied
+                applied = True
+                return (0, 0)
+
+        with self.assertRaises(YscbError):
+            sync_mod.sync_docs_workspace(
+                _FailParseCtx(),
+                _StubRepo(),
+                raw_spaces=("/docs",),
+                doc_types=("topic",),
+                doc_classifier=fm_mod.make_doc_classifier(("topic",)),
+                sync_ast=True,
+                pre_resolved_spaces=(spaces_mod.ResolvedDocSpace("/docs", ()),),
+            )
+        self.assertFalse(applied)
+        self.assertFalse(status_called)
+
+        # 3. W2-P2 + W2-BUG-05: >16 candidates uses AST_RESOLVE_REF (incl. OVERLOAD_GROUP), filters out-of-batch nodes
+        sp = Span(0, 10, 1, 0, 1, 10)
+        base_type = SymbolNode("src/base.py::Base", "Base", (), "Base", "class", "python", sp)
+        base_mem = SymbolNode("src/base.py::Base.inh", "inh", ("Base",), "Base.inh", "method", "python", sp)
+        stray_node = SymbolNode("src/other.py::Cls00", "Cls00", (), "Cls00", "class", "python", sp)
+        rows_18: list[object] = []
+        existing: set[str] = {"project://src/base.py"}
+        types_by_fp: dict[str, SymbolNode] = {}
+        full_by_fp: dict[str, tuple[SymbolNode, ...]] = {"src/base.py": (base_type, base_mem)}
+        for i in range(18):
+            fp = f"src/m{i:02d}.py"
+            cname = f"Cls{i:02d}"
+            existing.add(f"project://{fp}")
+            t_nd = SymbolNode(f"{fp}::{cname}", cname, (), cname, "class", "python", sp)
+            m_nd = SymbolNode(f"{fp}::{cname}.ok", "ok", (cname,), f"{cname}.ok", "method", "python", sp)
+            types_by_fp[fp] = t_nd
+            full_by_fp[fp] = (t_nd, m_nd)
+            refs = [{"target_expr": f"{cname}.ok", "line": 3, "snippet": f"`{cname}.ok`"}]
+            if i == 0:
+                refs.append({"target_expr": f"{cname}.inh", "line": 4, "snippet": f"`{cname}.inh`"})
+            rows_18.append(
+                models_mod.ManagedDocRow(
+                    f"docs/d{i:02d}.md", "topic", "active", json.dumps([fp]), "[]", "2026-12-25", "[]", json.dumps(refs), f"h{i}"
+                )
+            )
+        resolve_calls = 0
+        full_query_files: list[str] = []
+
+        class _P2Ctx:
+            class _V:
+                def exists(self, u: str) -> bool:
+                    return u in existing
+                def stat(self, _u: str) -> object:
+                    class _S:
+                        is_dir = False
+                    return _S()
+            vfs = _V()
+            def report_progress(self, _p: ProgressEvent) -> None:
+                return
+            def call(self, ref: TaskRef[object, object], payload: object) -> TaskOutcome[object]:
+                nonlocal resolve_calls
+                if ref.task_id == AST_QUERY_NODES_REF.task_id:
+                    files = tuple(payload.files)  # type: ignore[attr-defined]
+                    kinds = tuple(payload.kinds)  # type: ignore[attr-defined]
+                    if kinds:
+                        out_n = tuple(types_by_fp[f] for f in files if f in types_by_fp) + (stray_node,)
+                    else:
+                        full_query_files.extend(files)
+                        out_n = tuple(n for f in files for n in full_by_fp.get(f, ()))
+                    return TaskOutcome(ok=True, value=QueryNodesOutput(5, False, 0, len(out_n), out_n))
+                if ref.task_id == AST_RESOLVE_REF.task_id:
+                    resolve_calls += 1
+                    items = []
+                    for sel in payload.selectors:  # type: ignore[attr-defined]
+                        if sel.endswith(".ok"):
+                            fp_p, _, fqn_p = sel.partition("::")
+                            t_p = full_by_fp[fp_p][1]
+                            items.append(ResolvedSelectorItem(sel, ResolutionStatus.OVERLOAD_GROUP, targets=(t_p,)))
+                        else:
+                            items.append(ResolvedSelectorItem(sel, ResolutionStatus.NOT_FOUND))
+                    return TaskOutcome(ok=True, value=ResolveOutput(5, False, 0, tuple(items)))
+                if ref.task_id == AST_TRAVERSE_EDGES_REF.task_id:
+                    seeds = tuple(payload.seeds)  # type: ignore[attr-defined]
+                    edges = tuple(RelationEdge(s, "Base", EdgeKind.INHERITS, sp, status=ResolutionStatus.RESOLVED, resolved_target_ids=(base_type.id,)) for s in seeds)
+                    return TaskOutcome(ok=True, value=TraverseEdgesOutput(5, False, 0, ResolutionStatus.RESOLVED, (), layers=(ReachedNodeLayer(1, (base_type,)),), edges=edges))
+                raise AssertionError(f"Unexpected RPC: {ref.task_id}")
+
+        class _P2Repo:
+            def load_managed_doc_rows(self, path_prefix: object = None) -> tuple[tuple[object, ...], int]:
+                return (tuple(rows_18), 0)
+            def read_watermarks(self) -> dict[str, str]:
+                return {"acked_ast_gen": "5"}
+            def stamp_docs_check_gen(self, _g: int) -> None:
+                return
+
+        p2_out = checker_mod.run_docs_check(_P2Ctx(), _P2Repo(), strict=True, stamp_watermark=False)
+        self.assertEqual(resolve_calls, 1)
+        self.assertEqual(p2_out.error_count, 0)
+        self.assertEqual(p2_out.warn_count, 0)
+        self.assertEqual(set(full_query_files), {"src/m00.py", "src/base.py"})
+
 
 class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
     """End-to-end verification of 9 compiled CLI tasks, lexicon, D1-D4 inline-code immunity, and gate_sync_docs."""
