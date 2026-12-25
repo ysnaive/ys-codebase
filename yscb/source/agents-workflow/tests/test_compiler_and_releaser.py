@@ -292,6 +292,79 @@ class TestMacroParserLogic(LogicalTestFixture):
         )
         self.assertEqual(findings_ok, [])
 
+    def test_w5_model_env_label_and_macro_path_donor_remap(self) -> None:
+        """Verify W5-BUG-02 (YSCB_AGENT_MODEL) and W5-BUG-03 (eval_macro_path donor_uri_remap)."""
+        from core.surface.sdk import SemanticUri
+        from yscb.agents_workflow.sdk import AwConfig, MacroCallItem, MacroEvalRequest
+        from agents_workflow.builtins_macros import BuiltinMacroContext, eval_macro_path
+        from agents_workflow.plan_engine import _resolve_model_label
+
+        class _EnvCtx:
+            def __init__(self, env: dict[str, str]) -> None:
+                self.caller_env = env
+
+        self.assertEqual(_resolve_model_label(_EnvCtx({"YSCB_AGENT_MODEL": "Gemini-Test"}), None), "Gemini-Test")  # type: ignore[arg-type]
+        self.assertEqual(_resolve_model_label(_EnvCtx({"YSCB_AGENT_MODEL": "Gemini-Test"}), "Explicit"), "Explicit")  # type: ignore[arg-type]
+        self.assertEqual(_resolve_model_label(_EnvCtx({}), None), "Unknown")  # type: ignore[arg-type]
+
+        class _PathVfs:
+            def exists(self, uri: SemanticUri) -> bool:
+                return str(uri) in {"module.source://fresh/docs/guide.md", "module.source://fresh/assets/a.txt"}
+
+            def try_get_physical_path(self, uri: SemanticUri) -> str:
+                if uri.scheme == "project":
+                    return "/ws"
+                if uri.scheme == "module":
+                    return f"/ws/yscb/.modules/{uri.rel_path}"
+                return f"/ws/yscb/source/{uri.rel_path}"
+
+        class _PathCtx:
+            vfs = _PathVfs()
+
+        d_root = SemanticUri("module.source", "fresh")
+        mctx = BuiltinMacroContext(
+            ctx=_PathCtx(),  # type: ignore[arg-type]
+            aw_config=AwConfig(),
+            tokens={},
+            inserts=(),
+            insert_owners=(),
+            targets={},
+            skills={},
+            live_skills=frozenset(),
+            eff_skill_names={},
+            locale_def_keys=frozenset(),
+            locale_dialect_keys={},
+            donor_uri_remap=("fresh", d_root),
+        )
+        req = MacroEvalRequest(
+            macro_name="path",
+            stage="stage2",
+            items=(
+                MacroCallItem(
+                    call_id="c1",
+                    source_uri=d_root.join("skills/s/SKILL.md"),
+                    output_uri=SemanticUri("project", ".agents/skills/s/SKILL.md"),
+                    active_targets=("antigravity",),
+                    enclosing_region="prose",
+                    line=1,
+                    args=("module://fresh/docs/guide.md",),
+                ),
+                MacroCallItem(
+                    call_id="c2",
+                    source_uri=d_root.join("skills/s/SKILL.md"),
+                    output_uri=SemanticUri("project", ".agents/skills/s/SKILL.md"),
+                    active_targets=("antigravity",),
+                    enclosing_region="prose",
+                    line=2,
+                    args=("module://@/assets/a.txt",),
+                ),
+            ),
+        )
+        res = eval_macro_path(mctx, req)
+        self.assertEqual(res.diagnostics, ())
+        self.assertEqual(res.values["c1"], "yscb/.modules/fresh/docs/guide.md")
+        self.assertEqual(res.values["c2"], "yscb/.modules/fresh/assets/a.txt")
+
 
 class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
     """End-to-end sandbox tests for 2-stage compilation, multi-host release, soft-unmerge, and gates."""

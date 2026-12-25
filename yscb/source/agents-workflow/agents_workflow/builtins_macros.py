@@ -672,11 +672,33 @@ def eval_macro_path(
             backing_u = SemanticUri("storage.local", f"agents-workflow/published/templates/{parsed_u.rel_path}".rstrip("/"))
             t_phys = _uri_to_posix_phys(mctx, backing_u)
         else:
-            t_phys = _uri_to_posix_phys(mctx, parsed_u)
+            check_u = parsed_u
+            phys_u = parsed_u
+            if mctx.donor_uri_remap is not None and parsed_u.scheme == "module":
+                d_mod, d_root = mctx.donor_uri_remap
+                if parsed_u.rel_path == d_mod:
+                    check_u = d_root
+                elif parsed_u.rel_path.startswith(f"{d_mod}/"):
+                    check_u = d_root.join(parsed_u.rel_path[len(d_mod) + 1 :])
+                elif (
+                    parsed_u.rel_path.startswith("@/")
+                    and it.source_uri is not None
+                    and (
+                        it.source_uri == d_root
+                        or (
+                            it.source_uri.scheme == d_root.scheme
+                            and it.source_uri.rel_path.startswith(f"{d_root.rel_path}/")
+                        )
+                    )
+                ):
+                    sub = parsed_u.rel_path[2:]
+                    check_u = d_root.join(sub)
+                    phys_u = SemanticUri("module", f"{d_mod}/{sub}")
+            t_phys = _uri_to_posix_phys(mctx, phys_u)
             if t_phys is None:
                 diags.append(MacroDiagnostic(call_id=it.call_id, line=it.line, message=f"Unresolvable URI '{raw_uri}'."))
                 continue
-            if parsed_u.scheme in ("module", "config") and parsed_u.rel_path and not vfs_exists_cached(mctx.ctx, parsed_u):
+            if parsed_u.scheme in ("module", "config") and parsed_u.rel_path and not vfs_exists_cached(mctx.ctx, check_u):
                 diags.append(MacroDiagnostic(call_id=it.call_id, line=it.line, message=f"Dead asset URI '{raw_uri}'."))
                 continue
 

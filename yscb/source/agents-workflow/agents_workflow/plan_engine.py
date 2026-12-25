@@ -117,7 +117,7 @@ _CHECKBOX_ITEM_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[([ xX])\]\
 def _resolve_model_label(ctx: TaskContext, explicit: Optional[str]) -> str:
     if explicit and explicit.strip():
         return explicit.strip()
-    env_model = ctx.caller_env.get("YSCB_MODEL", "").strip()
+    env_model = ctx.caller_env.get("YSCB_AGENT_MODEL", "").strip()
     if env_model:
         return env_model
     return "Unknown"
