@@ -596,6 +596,121 @@ def _run_core_source_compile_subprocess(
 
 
 _CONTRACTS_CACHE_MAX_ENTRIES: Final[int] = 32
+_CONTRACTS_DISK_CACHE_SCHEMA_VERSION: Final[int] = 1
+
+
+def _contracts_disk_cache_path(yscb_root: HostPath) -> Optional[HostPath]:
+    """入倉根->定位磁碟契約編譯快取檔路徑->回HostPath?"""
+    return try_resolve_contained_subpath(
+        yscb_root, DEFAULT_CACHE_DIRNAME, "core", "contracts_compile_cache.json"
+    )
+
+
+def _read_contracts_disk_entries(cache_hp: Optional[HostPath]) -> dict[str, dict[str, object]]:
+    """入快取路徑->安全讀取有效v1磁碟快取條目表->回dict"""
+    if cache_hp is None or not os.path.isfile(str(cache_hp)) or is_symlink_or_reparse(str(cache_hp)):
+        return {}
+    try:
+        raw_b = read_nofollow_regular_bytes(str(cache_hp), max_bytes=MAX_JSON_FILE_BYTES)
+        if raw_b is None:
+            return {}
+        doc = strict_parse_json_object(raw_b.decode("utf-8"))
+        if doc.get("schema_version") != _CONTRACTS_DISK_CACHE_SCHEMA_VERSION:
+            return {}
+        raw_entries = doc.get("entries")
+        if not isinstance(raw_entries, Mapping):
+            return {}
+        out: dict[str, dict[str, object]] = {}
+        for k, v in raw_entries.items():
+            if type(k) is str and isinstance(v, Mapping):
+                fp_v = v.get("fp")
+                out_v = v.get("out")
+                if type(fp_v) is str and isinstance(out_v, Mapping):
+                    out[k] = {"fp": fp_v, "out": dict(out_v)}
+        return out
+    except (OSError, UnicodeDecodeError, ValueError, YscbError):
+        return {}
+
+
+def _lookup_contracts_cache(
+    yscb_root: HostPath,
+    cache_key: tuple[str, str],
+    fp: str,
+    contracts_cache: Optional[dict[tuple[str, str], tuple[str, CompileContractsOutput]]],
+    cache_lock: Optional[threading.RLock],
+) -> Optional[CompileContractsOutput]:
+    """入鍵與指紋->先查記憶體再查磁碟LRU快取並回填記憶體->回CompileContractsOutput?"""
+    if not fp:
+        return None
+    if contracts_cache is not None:
+        if cache_lock is not None:
+            with cache_lock:
+                cached_item = contracts_cache.get(cache_key)
+        else:
+            cached_item = contracts_cache.get(cache_key)
+        if cached_item is not None and cached_item[0] == fp:
+            return cached_item[1]
+    cache_hp = _contracts_disk_cache_path(yscb_root)
+    disk_key = f"{cache_key[0]}|{cache_key[1]}"
+    disk_entries = _read_contracts_disk_entries(cache_hp)
+    hit = disk_entries.get(disk_key)
+    if hit is None or hit.get("fp") != fp:
+        return None
+    try:
+        decoded = DataclassCodec.decode(CompileContractsOutput, hit["out"])
+    except (TypeError, ValueError, YscbError):
+        return None
+    if contracts_cache is not None:
+        if cache_lock is not None:
+            with cache_lock:
+                if len(contracts_cache) >= _CONTRACTS_CACHE_MAX_ENTRIES and cache_key not in contracts_cache:
+                    contracts_cache.pop(next(iter(contracts_cache)))
+                contracts_cache[cache_key] = (fp, decoded)
+        else:
+            if len(contracts_cache) >= _CONTRACTS_CACHE_MAX_ENTRIES and cache_key not in contracts_cache:
+                contracts_cache.pop(next(iter(contracts_cache)))
+            contracts_cache[cache_key] = (fp, decoded)
+    return decoded
+
+
+def _store_contracts_cache(
+    yscb_root: HostPath,
+    cache_key: tuple[str, str],
+    fp: str,
+    out: CompileContractsOutput,
+    contracts_cache: Optional[dict[tuple[str, str], tuple[str, CompileContractsOutput]]],
+    cache_lock: Optional[threading.RLock],
+) -> None:
+    """入編譯結果->寫入記憶體與磁碟有界LRU快取（失敗靜默容忍）->回None"""
+    if not fp:
+        return
+    if contracts_cache is not None:
+        if cache_lock is not None:
+            with cache_lock:
+                if len(contracts_cache) >= _CONTRACTS_CACHE_MAX_ENTRIES and cache_key not in contracts_cache:
+                    contracts_cache.pop(next(iter(contracts_cache)))
+                contracts_cache[cache_key] = (fp, out)
+        else:
+            if len(contracts_cache) >= _CONTRACTS_CACHE_MAX_ENTRIES and cache_key not in contracts_cache:
+                contracts_cache.pop(next(iter(contracts_cache)))
+            contracts_cache[cache_key] = (fp, out)
+    cache_hp = _contracts_disk_cache_path(yscb_root)
+    if cache_hp is None:
+        return
+    disk_key = f"{cache_key[0]}|{cache_key[1]}"
+    try:
+        entries = _read_contracts_disk_entries(cache_hp)
+        entries.pop(disk_key, None)
+        entries[disk_key] = {"fp": fp, "out": DataclassCodec.encode_object(out)}
+        while len(entries) > _CONTRACTS_CACHE_MAX_ENTRIES:
+            entries.pop(next(iter(entries)))
+        os.makedirs(str(cache_hp.path.parent), exist_ok=True)
+        atomic_write_json(
+            cache_hp,
+            {"schema_version": _CONTRACTS_DISK_CACHE_SCHEMA_VERSION, "entries": entries},
+        )
+    except (OSError, TypeError, ValueError, YscbError):
+        pass
 
 
 def _sdk_dir_fingerprint_token(mod_dir: HostPath) -> str:
@@ -622,6 +737,11 @@ def _compute_contracts_cache_fingerprint(
     """入源碼目錄、manifest與SDK目錄->算確定性mtime+size指紋->回hex字串"""
     h = hashlib.sha256()
     h.update(f"py:{sys.executable}\n".encode("utf-8"))
+    try:
+        st_cc = os.stat(__file__, follow_symlinks=False)
+        h.update(f"cc:{st_cc.st_mtime_ns}:{st_cc.st_size}\n".encode("utf-8"))
+    except OSError:
+        pass
     try:
         st_mf = os.stat(str(mf_hp), follow_symlinks=False)
         h.update(f"mf:{st_mf.st_mtime_ns}:{st_mf.st_size}\n".encode("utf-8"))
@@ -675,15 +795,10 @@ def compile_module_source_contracts_impl(
             and not is_symlink_or_reparse(str(core_bs_dir))
         )
         if has_disk_bootstrap:
-            core_fp = _compute_contracts_cache_fingerprint(source_dir, mf_hp, ()) if contracts_cache is not None else ""
-            if contracts_cache is not None:
-                if cache_lock is not None:
-                    with cache_lock:
-                        cached_item = contracts_cache.get(cache_key)
-                else:
-                    cached_item = contracts_cache.get(cache_key)
-                if cached_item is not None and cached_item[0] == core_fp:
-                    return cached_item[1]
+            core_fp = _compute_contracts_cache_fingerprint(source_dir, mf_hp, ())
+            cached_core = _lookup_contracts_cache(yscb_root, cache_key, core_fp, contracts_cache, cache_lock)
+            if cached_core is not None:
+                return cached_core
             core_probed, _core_err_kind, core_err_detail = _run_core_source_compile_subprocess(
                 yscb_root,
                 source_dir,
@@ -703,16 +818,7 @@ def compile_module_source_contracts_impl(
                 contributes_schema=core_probed.contributes_schema,
                 compiled_with="core_subprocess",
             )
-            if contracts_cache is not None:
-                if cache_lock is not None:
-                    with cache_lock:
-                        if len(contracts_cache) >= _CONTRACTS_CACHE_MAX_ENTRIES and cache_key not in contracts_cache:
-                            contracts_cache.pop(next(iter(contracts_cache)))
-                        contracts_cache[cache_key] = (core_fp, core_out)
-                else:
-                    if len(contracts_cache) >= _CONTRACTS_CACHE_MAX_ENTRIES and cache_key not in contracts_cache:
-                        contracts_cache.pop(next(iter(contracts_cache)))
-                    contracts_cache[cache_key] = (core_fp, core_out)
+            _store_contracts_cache(yscb_root, cache_key, core_fp, core_out, contracts_cache, cache_lock)
             return core_out
         raw_idx = compile_tasks_index(CoreSystemModule)
         if not raw_idx.description and mf.description:
@@ -734,15 +840,10 @@ def compile_module_source_contracts_impl(
             f"Module '{module_id.value}' entry file '{mf.entry}' not found under '{source_dir}'.",
         )
     sdk_catalog, all_manifests = _build_compile_sdk_catalog(yscb_root, discover_manifests_fn, mf, source_dir)
-    mod_fp = _compute_contracts_cache_fingerprint(source_dir, mf_hp, sdk_catalog) if contracts_cache is not None else ""
-    if contracts_cache is not None:
-        if cache_lock is not None:
-            with cache_lock:
-                cached_mod = contracts_cache.get(cache_key)
-        else:
-            cached_mod = contracts_cache.get(cache_key)
-        if cached_mod is not None and cached_mod[0] == mod_fp:
-            return cached_mod[1]
+    mod_fp = _compute_contracts_cache_fingerprint(source_dir, mf_hp, sdk_catalog)
+    cached_mod = _lookup_contracts_cache(yscb_root, cache_key, mod_fp, contracts_cache, cache_lock)
+    if cached_mod is not None:
+        return cached_mod
     direct_deps = resolve_manifest_direct_dependencies(mf, all_manifests)
     src_parent = HostPath(str(source_dir.path.parent))
     base_desc = ModuleDescriptor(
@@ -819,16 +920,7 @@ def compile_module_source_contracts_impl(
         contributes_schema=probed.contributes_schema,
         compiled_with=compiled_with,
     )
-    if contracts_cache is not None:
-        if cache_lock is not None:
-            with cache_lock:
-                if len(contracts_cache) >= _CONTRACTS_CACHE_MAX_ENTRIES and cache_key not in contracts_cache:
-                    contracts_cache.pop(next(iter(contracts_cache)))
-                contracts_cache[cache_key] = (mod_fp, out_contracts)
-        else:
-            if len(contracts_cache) >= _CONTRACTS_CACHE_MAX_ENTRIES and cache_key not in contracts_cache:
-                contracts_cache.pop(next(iter(contracts_cache)))
-            contracts_cache[cache_key] = (mod_fp, out_contracts)
+    _store_contracts_cache(yscb_root, cache_key, mod_fp, out_contracts, contracts_cache, cache_lock)
     return out_contracts
 
 
