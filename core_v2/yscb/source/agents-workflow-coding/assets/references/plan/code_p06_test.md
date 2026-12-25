@@ -20,7 +20,7 @@ code.p06 執行檢核表：
 - **守門 ②（測試衛生與增量 Diff 微觀收斂）**：逐項核對 @{skill}("standards-testing") 四項衛生清單，並在全綠回歸保護傘下檢視本次 `git diff`，清除新增之 `S2` 1 行轉發殼、`S3` 重複骨架、`S4` 深層巢狀與工單編號註解；部署或物化同步後禁無意義重複跑同一套測試。
 - **`gate_p06` 四道剛性檢核**：
   1. **完整追溯鏈核驗**：`§1` 至少含一項 `FT-XX`、`ET-XX` 或 `RT-XX` 案例，且 100% 覆蓋 `P01` 全部活躍 `FR/EC/NFR` ID（`DR-XX -> FR/EC/NFR -> ADR -> TASK-XX -> FT/ET/RT`）或 `code.iterate-dev` 全部活躍 `REV-XX` ID（`REV-XX -> FT/ET/RT`）；漏列即觸發 `TRACEABILITY` 退件。
-  2. `§2` 實測紀錄狀態欄須至少有一筆 `Passed`/`PASS` 且**零未解決之 `Pending`/`Failed`/`Fail`/`Error`**（否則觸發 `TEST_EXECUTION` 退件）。
+  2. `§2` 實測紀錄狀態欄須至少有一筆 `Passed`/`PASS` 且**零未解決之 `Pending`/`Failed`/`Fail`/`Error`**（否則觸發 `TEST_EXECUTION` 退件）；**實測摘要須原樣貼出每次測試命令末行原文（嚴禁心算合併通過數或隱匿初跑失敗），改動生產碼後若僅跑局部復驗須明註復驗範圍**。
   3. `§1` 與 `§2` 不可有未勾選項目（`UNCHECKED_ITEM`）。
   4. `§3` 未勾選 `- [ ]` 時自動停駐 `IN_PROGRESS`（`WAITING_APPROVAL`）等待人工簽核；勾選 `- [x]` 時**同一行必須明載 `[測試通過]` 或 `[跳過/免測]`**（否則觸發 `UX_VERDICT` 退件）。
 @{if.else}()- **無自動化測試模式（`testing: off`）**：完成建置／靜態檢查與 `git diff` 微觀無損收斂（清除新增之 `S2` 轉發殼、`S3` 重複骨架、`S4` 深層巢狀與工單註解）；`gate_p06` 豁免自動化 `FT/ET/RT` 與 `§2 Passed` 檢查，專責守門 `P06` 結構與 `§3` 人工／UX 二元簽核（`[測試通過]` 或 `[跳過/免測]`）。

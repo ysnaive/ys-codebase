@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import difflib
 from typing import Optional
 
 from .models import (
@@ -221,6 +222,50 @@ def find_symbols_in_graph(graph: FileSymbolGraph, sel: ParsedSelector) -> list[S
         idx = sel.ordinal - 1
         return [candidates[idx]] if 0 <= idx < len(candidates) else []
     return candidates
+
+
+def suggest_similar_symbols(graph: FileSymbolGraph, qname: str, *, limit: int = 8) -> str:
+    """Return a compact one-line hint of available/similar symbols in the same scope or file."""
+    all_nodes = _iter_all_symbols(graph.root_nodes)
+    if not all_nodes:
+        return ""
+    if "." in qname:
+        scope, member = qname.rsplit(".", 1)
+        scope_prefix = f"{scope}."
+        suffix_prefix = f".{scope}."
+        direct: list[SymbolNode] = []
+        for n in all_nodes:
+            if n.fqn.startswith(scope_prefix) and "." not in n.fqn[len(scope_prefix) :]:
+                direct.append(n)
+            elif suffix_prefix in n.fqn:
+                tail = n.fqn.split(suffix_prefix, 1)[1]
+                if "." not in tail:
+                    direct.append(n)
+        same_member = [n.fqn for n in all_nodes if n.name == member and n.fqn != qname]
+        if direct:
+            names = [n.name for n in direct]
+            if len(names) > limit:
+                close = difflib.get_close_matches(member, names, n=limit, cutoff=0.35)
+                rest = [nm for nm in names if nm not in close]
+                shown = (close + rest)[:limit]
+                extra = len(names) - len(shown)
+                hint = f"Available in {scope}: {', '.join(shown)} (+{extra} more)"
+            else:
+                hint = f"Available in {scope}: {', '.join(names)}"
+            if same_member:
+                hint += f" (also matched: {', '.join(same_member[:3])})"
+            return hint
+    qlow = qname.lower()
+    fqns = [n.fqn for n in all_nodes]
+    close_fqns = difflib.get_close_matches(qname, fqns, n=limit, cutoff=0.4)
+    substr_fqns = [n.fqn for n in all_nodes if qlow in n.fqn.lower() and n.fqn not in close_fqns]
+    top_fqns = [n.fqn for n in graph.root_nodes if n.fqn not in close_fqns and n.fqn not in substr_fqns]
+    merged = (close_fqns + substr_fqns + top_fqns)[:limit]
+    if not merged:
+        return ""
+    extra = max(0, len(fqns) - len(merged))
+    suffix = f" (+{extra} more)" if extra > 0 else ""
+    return f"Available in '{graph.file_path}': {', '.join(merged)}{suffix}"
 
 
 def _build_skeleton(source_bytes: bytes, node: SymbolNode) -> tuple[str, Span, tuple[int, ...]]:

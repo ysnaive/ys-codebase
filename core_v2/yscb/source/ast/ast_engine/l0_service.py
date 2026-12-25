@@ -41,7 +41,7 @@ from .parsers.custom_parsers import (
     refine_markdown_items,
 )
 from .parsers.treesitter_driver import TreeSitterDriver
-from .slicer import build_file_outline, find_symbols_in_graph, slice_symbol_part
+from .slicer import build_file_outline, find_symbols_in_graph, slice_symbol_part, suggest_similar_symbols
 
 
 def _strip_dot_slash(path_str: str) -> str:
@@ -529,9 +529,11 @@ class L0Service:
                 continue
             matches = find_symbols_in_graph(graph, eff_sel)
             if not matches:
-                items_out.append(
-                    SlicedPartItem(raw_target, "", norm_path, req.part, empty_span, "", error=f"Symbol '{eff_sel.qualified_name}' not found in '{norm_path}'.")
-                )
+                hint = suggest_similar_symbols(graph, eff_sel.qualified_name)
+                msg = f"Symbol '{eff_sel.qualified_name}' not found in '{norm_path}'."
+                if hint:
+                    msg = f"{msg} {hint}"
+                items_out.append(SlicedPartItem(raw_target, "", norm_path, req.part, empty_span, "", error=msg))
                 continue
             node = matches[0]
             try:

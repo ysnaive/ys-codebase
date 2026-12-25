@@ -11,9 +11,9 @@
 
 ```markdown
 code.full（含子計畫內 code.full）精實巡航檢核表：
-- [ ] 1. 全子系統探索與核心取證：先以 @{if.begin}(has_skill="manual-kdb")@{skill}("manual-kdb") 與 @{if.end}()@{skill}("manual-ast") 鎖定全部異動檔與非呼叫引用，並**在落檔規格前並發讀完各目標子系統核心實作**（`<=350L` 檔一次讀完、`>350L` 檔單輪切完關鍵區段）與 1–2 份對應既有測試檔慣例
-- [ ] 2. 批次 A：僅讀 PXX-YY_auto.tmpl.md（先不讀 P06）→ 立即落檔 P{XX}-{YY}_auto.md（真實路徑、§2 顯式標定「測試策略歸類」與精確測試檔名、Signature-Only、§5 [ ]）並過動刀前合規自檢
-- [ ] 3. 源碼實作：依 CodeQualityStandards.md 逐項完成 P01~P03 全部需求實作（核對無遺漏項目、無宣告卻未接線之死欄位／死重載）
+- [ ] 1. 全子系統探索與核心取證：先以 @{if.begin}(has_skill="manual-kdb")@{skill}("manual-kdb") 與 @{if.end}()@{skill}("manual-ast") 鎖定全部異動檔與非呼叫引用，並**在落檔規格前並發讀完各目標子系統核心實作**（`<=150L` 小檔一次直讀；已 `ast outline` 或 `>150L` 檔僅以 `ast slice` 或區段 `read_file` 切取目標函式，禁再整檔全讀）與 1–2 份對應既有測試檔慣例
+- [ ] 2. 批次 A：僅讀 PXX-YY_auto.tmpl.md（先不讀 P06 與長篇標準檔）→ 立即落檔 P{XX}-{YY}_auto.md（真實路徑、§2 顯式標定「測試策略歸類」與精確測試檔名、Signature-Only、§5 [ ]）並過動刀前合規自檢
+- [ ] 3. 源碼實作：依 P01~P03 逐項完成全部需求實作（嚴守紅線：無死代碼／未接線欄位／吞例外／降低 API 可見性，生產註解禁殘留工單編號）
 @{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)- [ ] 4. 補寫新測試與子系統回歸：讀取 @{skill}("standards-testing") → 依 §2 歸類先核對既有代表測試檔慣例，優先於既有子系統測試檔擴充邊界與負向案例（僅全新獨立子系統新建檔，禁僅跑舊回歸替代補測）→ 執行受影響子系統全量回歸全綠
 @{if.else}()- [ ] 4. 建置與靜態驗證（testing=off）：執行專案建置／型別或靜態檢查並確認 0 錯誤，整理人工手測項目
 @{if.end}()- [ ] 5. 批次 B：驗證完成後先過 Pre-UX 靜態審查，再讀 P06_test_plan.tmpl.md → 更新合併檔勾選 [x]（偏差已回寫）→ 寫出 P06_test_plan.md → 跑單次 `@{task}("agents-workflow.plan_check", detail="usage")`（帶 `--auto` 與 `--model`）→ 輸出卡片 End Turn
@@ -21,7 +21,7 @@ code.full（含子計畫內 code.full）精實巡航檢核表：
 
 1. **先讀透核心實作與既有測試慣例、再批次 A 落檔（先不預讀 `P06`）**：
    - 先完成全部目標子系統之核心邏輯與非呼叫引用取證（避免只拿到檔名就倉促寫規格、動工後被迫反覆串行微查）；取證完成後**僅讀取** `@{path}("template://PXX-YY_auto.tmpl.md")`，**讀完即寫出 `P{XX}-{YY}_auto.md`**（於 `§2` 顯式完成「測試策略歸類」與精確測試檔路徑），免逐份讀 `code_p01..05.md`。
-   - **DRY 與 `§3` Signature-Only**：異動清單單點列於 `§2`；`§3` 僅寫型別簽名與例外契約（不預貼函式本體）；動刀前核對 `DR-XX`、排除邊界與 `@{path}("standard://CodeQualityStandards.md")`@{if.begin}(config="agents-workflow-coding:subagents", value="auto")（全新功能／新建模組或跨模組正交變更優先依 `@{path}("standard://BlindSubagentStandards.md")` 派發唯讀盲審子代理；局部單軸修復內聯自檢）@{if.else}()（內聯結構化自檢）@{if.end}()。
+   - **DRY 與 `§3` Signature-Only**：異動清單單點列於 `§2`；`§3` 僅寫型別簽名與例外契約（不預貼函式本體）；動刀前內聯核對 `DR-XX`、排除邊界與品質紅線（零死代碼、零未接線欄位、零吞例外、零工單註解；免於早階預讀 `CodeQualityStandards.md`）@{if.begin}(config="agents-workflow-coding:subagents", value="auto")（全新功能／新建模組或跨模組正交變更優先依 `@{path}("standard://BlindSubagentStandards.md")` 派發唯讀盲審子代理；局部單軸修復內聯自檢）@{if.else}()（內聯結構化自檢）@{if.end}()。
 2. **源碼實作與驗證階段**：
    - 嚴禁以死代碼、宣告未接線欄位、預設初始化消音警告或降低公開 API 可見性敷衍過關@{if.begin}(config="agents-workflow-coding:subagents", value="auto")（跨模組正交實作可依 `@{path}("standard://SubagentStandards.md")` 拆派實作子代理）@{if.end}()。
 @{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)   - **補測先行，回歸收底**：動 `tests/` 或跑任何測試前**必先讀取 @{skill}("standards-testing")**，依 `P02` 測試策略歸類先補齊針對本次改動的新單元／邊界／防退化測試方法，再執行**對應子系統全量回歸**（不以既有回歸替代補測，也不以單一窄濾鏡代替回歸）。

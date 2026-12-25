@@ -150,7 +150,7 @@
     {
       "token": "AGENTS_SKILL_ROUTING",
       "mode": "below",
-      "const": "| **查閱源碼大檔結構簽名與行號、無損切片、精準搜尋符號定義、或追蹤呼叫／繼承／型別引用影響面** *(調用 `@{locale}(\"agent_tool.view_file\")` 盲讀大檔前；單次精確字面值查證可直接用原生 `@{locale}(\"agent_tool.grep_search\")`)* | `@{skill}(\"manual-ast\")` |"
+      "const": "| **查閱源碼大檔結構簽名與行號、無損切片、精準搜尋符號定義、或追蹤呼叫／繼承／型別引用影響面** *(調用 `@{locale}(\"agent_tool.view_file\")` 盲讀大檔前；原生 `@{locale}(\"agent_tool.grep_search\")` 僅限單檔局部查證)* | `@{skill}(\"manual-ast\")` |"
     },
     {
       "token": "RESEARCH_DOMAIN_GUIDES",
@@ -263,7 +263,7 @@
       "outputs": [{ "path": "P04_implementation_plan.md", "template": "template://P04_implementation_plan.tmpl.md" }],
       "auto_refs": {
         "skills": ["auto", "standards-testing"],
-        "docs": ["skill://auto/references/code_auto_fastpath.md", "standard://CodeQualityStandards.md"]
+        "docs": ["skill://auto/references/code_auto_fastpath.md"]
       },
       "auto_outputs": [{ "path": "P04-05_auto.md", "template": "template://PXX-YY_auto.tmpl.md" }],
       "gates": ["agents-workflow-coding.gate_p04"]
@@ -279,7 +279,7 @@
       "outputs": [{ "path": "P05_task.md", "template": "template://P05_task.tmpl.md" }],
       "auto_refs": {
         "skills": ["auto", "standards-testing"],
-        "docs": ["skill://auto/references/code_auto_fastpath.md", "standard://CodeQualityStandards.md"]
+        "docs": ["skill://auto/references/code_auto_fastpath.md"]
       },
       "gates": ["agents-workflow-coding.gate_p05"]
     },

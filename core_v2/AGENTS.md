@@ -37,8 +37,8 @@
 | :--- | :--- |
 | **任務立項、需求拍板啟動正式交付、調研報告落檔、`plans/` 帳本與步階流轉，或顯式呼叫 `/auto`（必先讀 `/plan` 與 `/auto`）** | `/plan` / `/auto` |
 | **透過終端執行任何 `yscb` CLI 指令前，或查詢指令四級權限（`[SAFE]`/`[CONDITIONAL]`/`[GATED]`/`[CRITICAL]`）** *(調用 `run_command` 執行 `yscb` 前)* | `/manual-yscb-cli` |
-| **查閱源碼大檔結構簽名與行號、無損切片、精準搜尋符號定義、或追蹤呼叫／繼承／型別引用影響面** *(調用 `read_file` 盲讀大檔前；單次精確字面值查證可直接用原生 `grep_search`)* | `/manual-ast` |
-| **跨檔未知資產／文檔之概念語意廣搜、多字面值批次窮舉、領域詞典釋義（`kdb means`）或託管文檔檢核（`kdb docs check`）** *(未知路徑探索資產／文檔前；單次精確字面值查證可直接用原生 `grep_search`)* | `/manual-kdb` |
+| **查閱源碼大檔結構簽名與行號、無損切片、精準搜尋符號定義、或追蹤呼叫／繼承／型別引用影響面** *(調用 `read_file` 盲讀大檔前；原生 `grep_search` 僅限單檔局部查證)* | `/manual-ast` |
+| **跨檔未知資產／文檔之概念語意廣搜、多字面值批次窮舉、領域詞典釋義（`kdb means`）或託管文檔檢核（`kdb docs check`）** *(未知路徑探索資產／文檔或任何跨檔多目標搜尋前；原生 `grep_search` 僅限單檔局部查證)* | `/manual-kdb` |
 
 > [!NOTE]
 > 專案需擴充強制路由請於 `config://agents-workflow/contribute.json` 注入 `AGENTS_SKILL_ROUTING` 並執行 `python yscb.py aw release`。

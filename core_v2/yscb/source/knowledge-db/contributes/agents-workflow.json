@@ -42,7 +42,7 @@
     {
       "token": "AGENTS_SKILL_ROUTING",
       "mode": "below",
-      "const": "| **跨檔未知資產／文檔之概念語意廣搜、多字面值批次窮舉、領域詞典釋義（`kdb means`）或託管文檔檢核（`kdb docs check`）** *(未知路徑探索資產／文檔前；單次精確字面值查證可直接用原生 `@{locale}(\"agent_tool.grep_search\")`)* | `@{skill}(\"manual-kdb\")` |"
+      "const": "| **跨檔未知資產／文檔之概念語意廣搜、多字面值批次窮舉、領域詞典釋義（`kdb means`）或託管文檔檢核（`kdb docs check`）** *(未知路徑探索資產／文檔或任何跨檔多目標搜尋前；原生 `@{locale}(\"agent_tool.grep_search\")` 僅限單檔局部查證)* | `@{skill}(\"manual-kdb\")` |"
     },
     {
       "token": "MANUAL_AST_TOOLS",

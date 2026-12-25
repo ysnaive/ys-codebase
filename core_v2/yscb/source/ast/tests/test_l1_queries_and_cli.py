@@ -682,7 +682,7 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             encoding="utf-8",
             newline="\n",
         )
-        # Large file (>350L) to test large: slice header & 8K lossless budget compaction
+        # Large file (>150L) to test large: slice header & 8K lossless budget compaction
         big_lines = ["class BigClass:"]
         for i in range(1, 200):
             big_lines.append(f"    def method_{i:03d}(self, arg_alpha_{i}=1, arg_beta_{i}=2):")
@@ -737,3 +737,19 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertTrue(r_cls.ok and r_cls.value is not None)
             reached_names = {(n.file_path, n.name) for layer in r_cls.value.layers for n in layer.nodes}
             self.assertIn(("ux/consumer.py", "active"), reached_names)
+
+            # 4) ast slice not-found hints list available members of the same class / file
+            s_miss = cli.call(
+                AST_SLICE_PARTS_REF,
+                SlicePartsInput(targets=("ux/defs.py::Profile.nonexistent", "ux/defs.py::NoSuchSym")),
+            )
+            self.assertTrue(s_miss.ok and s_miss.value is not None)
+            self.assertEqual(s_miss.value.exit_code(), 1)
+            err_cls = s_miss.value.items[0].error
+            self.assertIn("not found in 'ux/defs.py'", err_cls)
+            self.assertIn("Available in Profile:", err_cls)
+            self.assertIn("profile_load", err_cls)
+            self.assertIn("profile_dump", err_cls)
+            err_file = s_miss.value.items[1].error
+            self.assertIn("Available in 'ux/defs.py':", err_file)
+            self.assertIn("Profile", err_file)

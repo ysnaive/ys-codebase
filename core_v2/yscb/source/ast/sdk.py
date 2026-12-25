@@ -700,7 +700,7 @@ class FileOutline:
 _AST_DOC_SUMMARY_MAX_CHARS: Final[int] = 100
 _AST_RENDER_CHAR_BUDGET: Final[int] = 8000
 _AST_RENDER_MIN_ITEMS: Final[int] = 10
-_AST_LARGE_FILE_LINES: Final[int] = 350
+_AST_LARGE_FILE_LINES: Final[int] = 150
 
 
 def _truncate_doc_summary(text: str, max_chars: int = _AST_DOC_SUMMARY_MAX_CHARS) -> str:

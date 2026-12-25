@@ -28,7 +28,7 @@ code.p07 三步結案檢核表：
 
 ## 3. 結案報告、`IDLE` 狀態與 `aw.close` / 發布邊界
 
-- **產物與守門 (`gate_p07`)**：依範本 `@{path}("template://P07_walkthrough.tmpl.md")` 產出 `P07_walkthrough.md`，確認 `P05` 偏差表全數閉環、雙層文檔與代碼清理檢核方框皆勾選 `- [x]`（未勾選停駐 `IN_PROGRESS`）、附上 Conventional Commits 格式推薦訊息，並實機執行 `@{task}("agents-workflow.plan_check")` 過站。
+- **產物與守門 (`gate_p07`)**：依範本 `@{path}("template://P07_walkthrough.tmpl.md")` 產出 `P07_walkthrough.md`，確認 `P05` 偏差表全數閉環、**變更檔案清單逐檔完整列舉（嚴禁折疊省略為 `...(N 檔)`）**、**驗證摘要據實標註最終實測範圍（改動生產碼後僅跑局部復驗者，嚴禁將其洗白為前次全量「100% 通過」）**、雙層文檔與代碼清理檢核方框皆勾選 `- [x]`（未勾選停駐 `IN_PROGRESS`）、附上 Conventional Commits 格式推薦訊息，並實機執行 `@{task}("agents-workflow.plan_check")` 過站。
 - **`IDLE` 態與顯式 `aw.close` 結案分流**：`code.p07` 通過後，若計畫序列尚未包含 `aw.close`，計畫將處於 **`IDLE` 狀態（尚未正式封口）**。
   - **開發者已明示最終結案／封口**：無須停在 `IDLE`，於本輪直接執行 `@{task}("agents-workflow.plan_add") aw.close` 並過站 `@{task}("agents-workflow.plan_check")` 正式封口至 `CLOSED` 後，再呈遞完工結案卡並 End Turn。
   - **開發者未指示最終封口（僅完成 P07）**：停駐 `IDLE` 呈遞下方完工卡詢問後續動作（仍可依需求原地 `@{task}("agents-workflow.plan_add") aw.revision` 追加表層微調，或擇時補跑 `aw.close`）。
