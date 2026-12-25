@@ -3,16 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 import re
-from typing import Annotated, Final, Literal, Optional
+from typing import Final, Literal, Optional
 
 from core.surface.sdk import (
-    Arg,
     ErrorCode,
-    ExitCodeProvider,
-    HumanRenderable,
-    Option,
     SemanticUri,
     TaskContext,
     TaskRef,
@@ -39,6 +34,25 @@ from yscb.agents_workflow.sdk import (
     StepSpec,
     WireSpec,
     WorkflowSpec,
+)
+
+from ._cli_dtos import (
+    PlanArchiveInput as PlanArchiveInput,
+    PlanArchiveOutput as PlanArchiveOutput,
+    PlanCheckOutput as PlanCheckOutput,
+    PlanCurrentOutput as PlanCurrentOutput,
+    PlanMutateStepsInput as PlanMutateStepsInput,
+    PlanMutationOutput as PlanMutationOutput,
+    PlanNewInput as PlanNewInput,
+    PlanOverrideInput as PlanOverrideInput,
+    PlanResumeOutput as PlanResumeOutput,
+    PlanSearchInput as PlanSearchInput,
+    PlanSearchOutput as PlanSearchOutput,
+    PlanSelectorInput as PlanSelectorInput,
+    PlanSetActiveInput as PlanSetActiveInput,
+    PlanStatusOutput as PlanStatusOutput,
+    WorkflowInspectOutput as WorkflowInspectOutput,
+    WorkflowShowInput as WorkflowShowInput,
 )
 
 from .builtins_plan_hooks import (
@@ -98,270 +112,6 @@ _SLUG_CLEAN_RE: Final[re.Pattern[str]] = re.compile(r"[^a-zA-Z0-9_-]+")
 _DR_ID_RE: Final[re.Pattern[str]] = re.compile(r"\bDR-\d+\b")
 _DR_SEARCH_RE: Final[re.Pattern[str]] = re.compile(r"(?:\bDR-\d+\b|決策)", re.IGNORECASE)
 _CHECKBOX_ITEM_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s+(.+?)\s*$")
-
-
-@dataclass(frozen=True, slots=True)
-class PlanNewInput:
-    """CLI input for `yscb aw plan new`."""
-
-    slug: Annotated[str, Arg(name="slug", summary="Plan slug name")]
-    steps: Annotated[tuple[str, ...], Option(short="s", summary="Initial step/workflow refs")] = ()
-    parent: Annotated[Optional[str], Option(summary="Parent top-level plan selector for sub_XX")] = None
-    no_active: Annotated[bool, Option(summary="Do not set the newly created plan as local active focus")] = False
-    model: Annotated[Optional[str], Option(summary="Model name recorded in plan.md changelog")] = None
-    auto: Annotated[bool, Option(summary="Pass explicit /auto mode context to step guidance and downstream hooks")] = False
-
-
-@dataclass(frozen=True, slots=True)
-class PlanSelectorInput:
-    """CLI input targeting a single plan via optional positional selector or -p override."""
-
-    selector: Annotated[Optional[str], Arg(name="plan", summary="Optional plan selector (defaults to local active_plan)")] = None
-    plan: Annotated[Optional[str], Option(short="p", summary="Plan selector override (alias for positional plan)")] = None
-    model: Annotated[Optional[str], Option(summary="Model name recorded in plan.md changelog")] = None
-    auto: Annotated[bool, Option(summary="Pass explicit /auto mode context to step guidance and downstream hooks")] = False
-
-    def effective_selector(self) -> Optional[str]:
-        """Resolve positional selector and -p/--plan override consistently."""
-        pos = (self.selector or "").strip() or None
-        opt = (self.plan or "").strip() or None
-        if pos is not None and opt is not None and pos != opt:
-            raise YscbError(
-                ErrorCode.BUSINESS_FAILURE,
-                f"Conflicting plan selectors: positional '{pos}' vs --plan '{opt}'.",
-            )
-        return opt or pos
-
-
-@dataclass(frozen=True, slots=True)
-class PlanSetActiveInput:
-    """CLI input for `yscb aw plan set-active <plan|none>`."""
-
-    selector: Annotated[str, Arg(name="plan", summary="Plan selector or 'none' to clear focus")]
-
-
-@dataclass(frozen=True, slots=True)
-class PlanMutateStepsInput:
-    """CLI input for `yscb aw plan add|insert`."""
-
-    nodes: Annotated[tuple[str, ...], Arg(name="node", summary="Action or composite node reference(s)")]
-    plan: Annotated[Optional[str], Option(short="p", summary="Plan selector override")] = None
-    model: Annotated[Optional[str], Option(summary="Model name recorded in changelog audit log")] = None
-    auto: Annotated[bool, Option(summary="Pass explicit /auto mode context to step guidance and downstream hooks")] = False
-
-
-@dataclass(frozen=True, slots=True)
-class PlanOverrideInput:
-    """CLI input for `yscb aw plan override --skip|--truncate -m <reason>`."""
-
-    message: Annotated[str, Option(short="m", summary="Mandatory audit justification for override")]
-    skip: Annotated[bool, Option(summary="Mark frontier (or --step) as skipped [-] without executing gates")] = False
-    truncate: Annotated[bool, Option(summary="Truncate frontier and all trailing pending steps")] = False
-    step: Annotated[Optional[str], Option(summary="Specific instance_id to skip (only with --skip)")] = None
-    plan: Annotated[Optional[str], Option(short="p", summary="Plan selector override")] = None
-    model: Annotated[Optional[str], Option(summary="Model name recorded in changelog audit log")] = None
-
-
-@dataclass(frozen=True, slots=True)
-class PlanArchiveInput:
-    """CLI input for `yscb aw plan archive [selector]`."""
-
-    selector: Annotated[Optional[str], Arg(name="plan", summary="Top-level plan selector (defaults to active_plan)")] = None
-    model: Annotated[Optional[str], Option(summary="Model name recorded in changelog audit log")] = None
-
-
-@dataclass(frozen=True, slots=True)
-class PlanSearchInput:
-    """CLI input for `yscb aw plan search <query>`."""
-
-    query: Annotated[str, Arg(name="query", summary="Case-insensitive keyword to search plans and archives")]
-    include_archived: Annotated[bool, Option(summary="Include archived plans in search results")] = True
-    dr_only: Annotated[
-        bool,
-        Option(long_name="dr", summary="Filter matches to DR-XX / 決策 decision lines only"),
-    ] = False
-    limit: Annotated[int, Option(summary="Maximum number of match results to return")] = 50
-    plan_filter: Annotated[
-        Optional[str],
-        Option(long_name="plan", summary="Optional case-insensitive substring filter on plan directory path"),
-    ] = None
-
-
-@dataclass(frozen=True, slots=True)
-class WorkflowShowInput:
-    """CLI input for `yscb aw workflow show <id>`."""
-
-    node_ref: Annotated[str, Arg(name="node", summary="Action or composite reference (supports @{param})")]
-
-
-@dataclass(frozen=True, slots=True)
-class PlanStatusOutput(HumanRenderable):
-    """Output for `yscb aw plan status`."""
-
-    active_plan: Optional[str]
-    rows: tuple[str, ...]
-    warning: Optional[str] = None
-    recent_closed: Optional[str] = None
-
-    def render_text(self) -> str:
-        lines = [f"Active plan: {self.active_plan or 'none'}"]
-        if self.warning:
-            lines.append(f"  [WARN] {self.warning}")
-        if not self.rows:
-            lines.append("  (no active plans)")
-        else:
-            lines.extend(f"  {r}" for r in self.rows)
-        if self.recent_closed:
-            lines.append(f"  Recent closed: {self.recent_closed}")
-        return "\n".join(lines)
-
-
-@dataclass(frozen=True, slots=True)
-class PlanCurrentOutput(HumanRenderable):
-    """Output for `yscb aw plan current`."""
-
-    active_plan: str
-
-    def render_text(self) -> str:
-        return self.active_plan
-
-
-@dataclass(frozen=True, slots=True)
-class PlanMutationOutput(HumanRenderable):
-    """Output for `plan new`, `plan add`, `plan insert`, `plan override`, `plan set-active`."""
-
-    plan_rel: str
-    active_step: Optional[str]
-    added_or_changed: tuple[str, ...]
-    message: str
-    frontier_outputs: tuple[str, ...] = ()
-    frontier_guides: tuple[str, ...] = ()
-    frontier_skills: tuple[str, ...] = ()
-
-    def render_text(self) -> str:
-        lines = [self.message]
-        if self.active_step:
-            lines.append(f"  Frontier: {self.active_step}")
-        if self.added_or_changed:
-            lines.append("  Steps: " + ", ".join(self.added_or_changed))
-        for out_item in self.frontier_outputs:
-            lines.append(f"  Output: {out_item}")
-        if self.frontier_guides:
-            lines.append("  Guide: " + ", ".join(self.frontier_guides))
-        if self.frontier_skills:
-            lines.append("  Skills: " + ", ".join(self.frontier_skills))
-        return "\n".join(lines)
-
-
-@dataclass(frozen=True, slots=True)
-class PlanCheckOutput(HumanRenderable, ExitCodeProvider):
-    """Output for `yscb aw plan check|verify` with deterministic exit code."""
-
-    plan_rel: str
-    verdict: GateVerdict
-    paused: bool
-    completed: bool
-    passed_steps: tuple[str, ...]
-    frontier_step: Optional[str]
-    issues: tuple[PlanGateIssue, ...]
-    message: str
-    frontier_outputs: tuple[str, ...] = ()
-    frontier_guides: tuple[str, ...] = ()
-    frontier_skills: tuple[str, ...] = ()
-    status_label: Optional[str] = None
-    plan_state: PlanState = "ACTIVE"
-    passed_notes: tuple[str, ...] = ()
-
-    def exit_code(self) -> int:
-        if self.verdict == "FAIL":
-            return 1
-        if self.verdict == "NOT_STARTED":
-            return 0 if self.passed_steps else 1
-        return 0
-
-    def render_text(self) -> str:
-        clean_label = self.status_label.strip() if isinstance(self.status_label, str) and self.status_label.strip() else None
-        if self.verdict == "NOT_STARTED" and self.passed_steps:
-            badge = "ADVANCE"
-        elif self.verdict == "IN_PROGRESS" and clean_label:
-            badge = clean_label
-        else:
-            badge = self.verdict
-        lines = [f"[{badge}] {self.plan_rel}: {self.message}"]
-        if self.passed_steps:
-            lines.append("  Passed: " + ", ".join(self.passed_steps))
-        for note in self.passed_notes:
-            lines.append(f"  Note: {note}")
-        if self.frontier_step:
-            tag = " (Paused - run 'yscb aw plan resume')" if self.paused else ""
-            lines.append(f"  Frontier: {self.frontier_step}{tag}")
-        for out_item in self.frontier_outputs:
-            lines.append(f"  Output: {out_item}")
-        if self.frontier_guides:
-            lines.append("  Guide: " + ", ".join(self.frontier_guides))
-        if self.frontier_skills:
-            lines.append("  Skills: " + ", ".join(self.frontier_skills))
-        for iss in self.issues:
-            loc = f"{iss.file}:{iss.line}" if iss.line else iss.file
-            lines.append(f"  - [{iss.severity}] ({loc}) [{iss.category}] {iss.message}")
-            if iss.fix_hint:
-                lines.append(f"      Fix: {iss.fix_hint}")
-        return "\n".join(lines)
-
-
-@dataclass(frozen=True, slots=True)
-class PlanResumeOutput(HumanRenderable):
-    """Output for `yscb aw plan resume`."""
-
-    plan_rel: str
-    consumed_step: Optional[str]
-    frontier_step: Optional[str]
-    output_text: str
-
-    def render_text(self) -> str:
-        header = (
-            f"Resumed '{self.plan_rel}' (consumed '{self.consumed_step}', next frontier: {self.frontier_step or 'COMPLETED'}):"
-            if self.consumed_step
-            else f"Recovery capsule for '{self.plan_rel}' (frontier: {self.frontier_step or 'COMPLETED'}):"
-        )
-        return f"{header}\n{self.output_text}".rstrip()
-
-
-@dataclass(frozen=True, slots=True)
-class PlanArchiveOutput(HumanRenderable):
-    """Output for `yscb aw plan archive`."""
-
-    plan_rel: str
-    archived_uri: str
-    cleared_active: bool
-
-    def render_text(self) -> str:
-        tail = " (cleared active focus)" if self.cleared_active else ""
-        return f"Archived '{self.plan_rel}' -> '{self.archived_uri}'{tail}."
-
-
-@dataclass(frozen=True, slots=True)
-class PlanSearchOutput(HumanRenderable):
-    """Output for `yscb aw plan search`."""
-
-    query: str
-    matches: tuple[str, ...]
-
-    def render_text(self) -> str:
-        if not self.matches:
-            return f"No plans matched '{self.query}'."
-        return f"Matches for '{self.query}' ({len(self.matches)}):\n" + "\n".join(f"  - {m}" for m in self.matches)
-
-
-@dataclass(frozen=True, slots=True)
-class WorkflowInspectOutput(HumanRenderable):
-    """Output for `yscb aw workflow list|show`."""
-
-    title: str
-    lines: tuple[str, ...]
-
-    def render_text(self) -> str:
-        return "\n".join((self.title, *(f"  {ln}" for ln in self.lines)))
 
 
 def _resolve_model_label(ctx: TaskContext, explicit: Optional[str]) -> str:

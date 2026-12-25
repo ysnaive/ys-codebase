@@ -2,21 +2,32 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import re
-from typing import Annotated, Final, Optional
+from typing import Final, Optional
 
 from core.surface.sdk import (
-    Arg,
     ErrorCode,
-    HumanRenderable,
-    Option,
     SemanticUri,
     TaskContext,
     YscbError,
 )
 from yscb.agents_workflow.sdk import AwConfig
 
+from ._cli_dtos import (
+    QueueAddInput as QueueAddInput,
+    QueueItemInput as QueueItemInput,
+    QueueRemoveInput as QueueRemoveInput,
+    QueueStateOutput as QueueStateOutput,
+    RoadmapListOutput as RoadmapListOutput,
+    RoadmapPromoteInput as RoadmapPromoteInput,
+    RoadmapPromoteOutput as RoadmapPromoteOutput,
+    TodoAddInput as TodoAddInput,
+    TodoAddOutput as TodoAddOutput,
+    TodoListInput as TodoListInput,
+    TodoListOutput as TodoListOutput,
+    TodoPromoteInput as TodoPromoteInput,
+    TodoPromoteOutput as TodoPromoteOutput,
+)
 from .plan_engine import (
     PlanMutateStepsInput,
     PlanNewInput,
@@ -32,149 +43,6 @@ _QUEUE_ITEM_RE: Final[re.Pattern[str]] = re.compile(r"^\s*(\d+)\.\s+(.*)$")
 _RESERVED_ROADMAP_NAMES: Final[frozenset[str]] = frozenset({"todo", "todo.md", "queue", "queue.md"})
 _ROADMAP_H1_RE: Final[re.Pattern[str]] = re.compile(r"^#\s+(.+?)\s*$")
 _ROADMAP_META_RE: Final[re.Pattern[str]] = re.compile(r"^>\s*(?:\*\*)?([^:*：]+?)(?:\*\*)?[：:]\s*(.+?)\s*$")
-
-
-@dataclass(frozen=True, slots=True)
-class RoadmapListOutput(HumanRenderable):
-    """Output for `yscb aw roadmap list`."""
-
-    items: tuple[str, ...]
-
-    def render_text(self) -> str:
-        if not self.items:
-            return "Roadmap is empty."
-        return "Roadmap proposals:\n" + "\n".join(f"  - {it}" for it in self.items)
-
-
-@dataclass(frozen=True, slots=True)
-class RoadmapPromoteInput:
-    """Input for `yscb aw roadmap promote <topic> [--slug <slug>] [--plan <selector>]`."""
-
-    topic: Annotated[str, Arg(name="topic", summary="Roadmap topic filename, stem, or unique substring")]
-    slug: Annotated[Optional[str], Option(summary="Optional override slug for the promoted plan")] = None
-    plan: Annotated[
-        Optional[str],
-        Option(short="p", summary="Attach roadmap proposal into an existing plan instead of creating a new one"),
-    ] = None
-    steps: Annotated[tuple[str, ...], Option(short="s", summary="Optional initial workflow steps (default aw.discuss)")] = ()
-    model: Annotated[Optional[str], Option(summary="Model name for audit log")] = None
-
-
-@dataclass(frozen=True, slots=True)
-class RoadmapPromoteOutput(HumanRenderable):
-    """Output for `yscb aw roadmap promote`."""
-
-    source_file: str
-    plan_rel: str
-    moved_to: str
-
-    def render_text(self) -> str:
-        return f"Promoted roadmap '{self.source_file}' -> plan '{self.plan_rel}' ({self.moved_to})."
-
-
-@dataclass(frozen=True, slots=True)
-class TodoAddInput:
-    """Input for `yscb aw todo add <text>`."""
-
-    text: Annotated[str, Arg(name="text", summary="Concise description of the TODO item")]
-    tag: Annotated[Optional[str], Option(summary="Optional short category tag")] = None
-
-
-@dataclass(frozen=True, slots=True)
-class TodoAddOutput(HumanRenderable):
-    """Output for `yscb aw todo add`."""
-
-    todo_id: str
-    file_uri: str
-
-    def render_text(self) -> str:
-        return f"Appended {self.todo_id} to {self.file_uri}."
-
-
-@dataclass(frozen=True, slots=True)
-class TodoListInput:
-    """Input for `yscb aw todo list`."""
-
-    all_items: Annotated[bool, Option(short="a", summary="Include already completed [x] TODO items")] = False
-    tag: Annotated[Optional[str], Option(summary="Filter TODO items by [tag] (case-insensitive)")] = None
-
-
-@dataclass(frozen=True, slots=True)
-class TodoListOutput(HumanRenderable):
-    """Output for `yscb aw todo list`."""
-
-    items: tuple[str, ...]
-
-    def render_text(self) -> str:
-        if not self.items:
-            return "No matching TODO items."
-        return "TODO items:\n" + "\n".join(f"  - {it}" for it in self.items)
-
-
-@dataclass(frozen=True, slots=True)
-class TodoPromoteInput:
-    """Input for `yscb aw todo promote <ids...> [--slug <slug>]`."""
-
-    todo_ids: Annotated[tuple[str, ...], Arg(name="todo_id", summary="One or more TODO-XX identifiers")]
-    slug: Annotated[Optional[str], Option(summary="Create a new plan with this slug; omit to append to active plan")] = None
-    plan: Annotated[Optional[str], Option(short="p", summary="Target plan selector when omitting --slug")] = None
-    model: Annotated[Optional[str], Option(summary="Model name for audit log")] = None
-
-
-@dataclass(frozen=True, slots=True)
-class TodoPromoteOutput(HumanRenderable):
-    """Output for `yscb aw todo promote`."""
-
-    plan_rel: str
-    created_new: bool
-    added_steps: tuple[str, ...]
-
-    def render_text(self) -> str:
-        verb = "Created plan" if self.created_new else "Appended to plan"
-        return f"{verb} '{self.plan_rel}' with steps: {', '.join(self.added_steps)}."
-
-
-@dataclass(frozen=True, slots=True)
-class QueueAddInput:
-    """Input for `yscb aw queue add <entry>` (always appends to tail)."""
-
-    entry: Annotated[str, Arg(name="entry", summary="Task description or plan reference")]
-
-
-@dataclass(frozen=True, slots=True)
-class QueueItemInput:
-    """Input for `yscb aw queue insert <entry> [--index N]`."""
-
-    entry: Annotated[str, Arg(name="entry", summary="Task description or plan reference")]
-    index: Annotated[Optional[int], Option(summary="1-based position for insert (defaults to 1)")] = None
-
-
-@dataclass(frozen=True, slots=True)
-class QueueRemoveInput:
-    """Input for `yscb aw queue remove <index>`."""
-
-    index: Annotated[int, Arg(name="index", summary="1-based index of the item to remove")]
-
-
-@dataclass(frozen=True, slots=True)
-class QueueStateOutput(HumanRenderable):
-    """Output for all `yscb aw queue` operations."""
-
-    action: str
-    popped: Optional[str]
-    items: tuple[str, ...]
-
-    def render_text(self) -> str:
-        lines: list[str] = []
-        if self.popped is not None:
-            lines.append(f"Popped: {self.popped}")
-        if not self.items:
-            lines.append("Queue is empty (no QUEUE.md file on disk).")
-        else:
-            lines.append(f"Queue ({len(self.items)} item(s)):")
-            for idx, it in enumerate(self.items, start=1):
-                lines.append(f"  {idx}. {it}")
-        return "\n".join(lines)
 
 
 def _clean_slug(raw: str) -> str:

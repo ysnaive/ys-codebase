@@ -1015,24 +1015,123 @@ def _revalidate_compile_entry(ctx: TaskContext, entry: _CachedBundleEntry) -> bo
     return True
 
 
-def compile_workspace_bundle(
+def _is_donor_metadata_equivalent(
+    ctx: TaskContext,
+    base_state: _LoadedPackagingState,
+    donor_overlay: DonorCompileOverlay,
+) -> bool:
+    """Return True iff donor contributes/tasks metadata match the installed module & base state."""
+    d_mod = donor_overlay.module_id
+    if donor_overlay.donor_tasks_index is None:
+        return False
+    try:
+        inst_ctb = json.loads(vfs_read_text_cached(ctx, SemanticUri("module", f"{d_mod}/contributes/agents-workflow.json")))
+    except (FileNotFoundError, ValueError, YscbError, OSError):
+        return False
+    if inst_ctb != donor_overlay.raw_contributes:
+        return False
+    try:
+        inst_ti = json.loads(vfs_read_text_cached(ctx, SemanticUri("module", f"{d_mod}/tasks.index.json")))
+    except (FileNotFoundError, ValueError, YscbError, OSError):
+        return False
+    if inst_ti != donor_overlay.donor_tasks_index:
+        return False
+    remapped = DonorCompileOverlay(
+        module_id=d_mod,
+        source_root_uri=f"module://{d_mod}",
+        raw_contributes=donor_overlay.raw_contributes,
+        donor_tasks_index=donor_overlay.donor_tasks_index,
+    )
+    return _merge_donor_overlay(base_state, remapped) == base_state
+
+
+def _verify_donor_source_matches_module_deps(
+    ctx: TaskContext,
+    donor_overlay: DonorCompileOverlay,
+    deps: CompileDependencyRecorder,
+) -> bool:
+    """Verify every recorded module://<donor>/... dependency matches source_root_uri by content/entries."""
+    d_mod = donor_overlay.module_id
+    prefix = f"{d_mod}/"
+    src_root = SemanticUri.parse(donor_overlay.source_root_uri)
+
+    def _map_rel(rel_path: str) -> Optional[SemanticUri]:
+        if rel_path == d_mod:
+            return src_root
+        if rel_path.startswith(prefix):
+            return src_root.join(rel_path[len(prefix) :])
+        return None
+
+    for rel_path, expected_text in deps.module_text_reads.items():
+        src_uri = _map_rel(rel_path)
+        if src_uri is None:
+            continue
+        try:
+            cur_text: Optional[str] = ctx.vfs.read_text(src_uri)
+        except FileNotFoundError:
+            cur_text = None
+        except (ValueError, YscbError, OSError):
+            return False
+        if cur_text != expected_text:
+            return False
+    for rel_path, expected_bytes in deps.module_bytes_reads.items():
+        src_uri = _map_rel(rel_path)
+        if src_uri is None:
+            continue
+        try:
+            cur_bytes: Optional[bytes] = ctx.vfs.read_bytes(src_uri)
+        except FileNotFoundError:
+            cur_bytes = None
+        except (ValueError, YscbError, OSError):
+            return False
+        if cur_bytes != expected_bytes:
+            return False
+    for rel_path, expected_exists in deps.module_exists_probes.items():
+        src_uri = _map_rel(rel_path)
+        if src_uri is None:
+            continue
+        try:
+            if ctx.vfs.exists(src_uri) != expected_exists:
+                return False
+        except (ValueError, YscbError, OSError):
+            return False
+    for (rel_path, recursive), expected_rels in deps.module_dir_entries.items():
+        src_uri = _map_rel(rel_path)
+        if src_uri is None:
+            continue
+        try:
+            entries = tuple(ctx.vfs.iter_entries(src_uri, recursive=recursive))
+        except (FileNotFoundError, NotADirectoryError):
+            if expected_rels is not None:
+                return False
+            continue
+        except (ValueError, YscbError, OSError):
+            return False
+        if expected_rels is None:
+            return False
+        base_rel = src_uri.rel_path.rstrip("/")
+        sub_prefix = f"{base_rel}/" if base_rel else ""
+        cur_rels = tuple(
+            sorted(
+                e.rel_path[len(sub_prefix) :] if sub_prefix and e.rel_path.startswith(sub_prefix) else e.name
+                for e in entries
+            )
+        )
+        if cur_rels != expected_rels:
+            return False
+    return True
+
+
+def _compile_and_store_cached(
     ctx: TaskContext,
     *,
-    target_filter: Optional[str] = None,
-    donor_overlay: Optional[DonorCompileOverlay] = None,
-) -> CompiledWorkspaceBundle:
-    """Compile all Tier 1, Tier 2, and Tier 3 workflow assets purely in memory with 9 static gates."""
-    aw_cfg = ctx.load_config(AwConfig)
-    state = _load_packaging_state(ctx, donor_overlay=donor_overlay)
-    compile_cache = _COMPILE_CACHE_VAR.get()
-    root_key = get_active_module_root_key() if compile_cache is not None else ""
-    cache_key = ""
-    if compile_cache is not None and root_key:
-        cache_key = _compute_compile_cache_key(ctx, root_key, target_filter, aw_cfg, state, donor_overlay)
-        cached_entry = compile_cache.entries.get(cache_key)
-        if cached_entry is not None and _revalidate_compile_entry(ctx, cached_entry):
-            return cached_entry.bundle
-
+    compile_cache: Optional[CompileBundleCache],
+    cache_key: str,
+    aw_cfg: AwConfig,
+    state: _LoadedPackagingState,
+    target_filter: Optional[str],
+    donor_overlay: Optional[DonorCompileOverlay],
+) -> tuple[CompiledWorkspaceBundle, CompileDependencyRecorder]:
     with begin_compile_dep_recorder() as dep_rec:
         recorded_configs: dict[str, tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]] = {}
         bundle = _compile_workspace_bundle_uncached(
@@ -1051,6 +1150,66 @@ def compile_workspace_bundle(
             deps=dep_rec,
             config_snapshots=tuple((k, v[0], v[1]) for k, v in sorted(recorded_configs.items())),
         )
+    return (bundle, dep_rec)
+
+
+def compile_workspace_bundle(
+    ctx: TaskContext,
+    *,
+    target_filter: Optional[str] = None,
+    donor_overlay: Optional[DonorCompileOverlay] = None,
+) -> CompiledWorkspaceBundle:
+    """Compile all Tier 1, Tier 2, and Tier 3 workflow assets purely in memory with 9 static gates."""
+    aw_cfg = ctx.load_config(AwConfig)
+    base_state = _load_packaging_state(ctx, donor_overlay=None)
+    compile_cache = _COMPILE_CACHE_VAR.get()
+    root_key = get_active_module_root_key() if compile_cache is not None else ""
+
+    if (
+        donor_overlay is not None
+        and compile_cache is not None
+        and root_key
+        and _is_donor_metadata_equivalent(ctx, base_state, donor_overlay)
+    ):
+        base_key = _compute_compile_cache_key(ctx, root_key, target_filter, aw_cfg, base_state, None)
+        base_entry = compile_cache.entries.get(base_key)
+        if base_entry is not None and _revalidate_compile_entry(ctx, base_entry):
+            if not base_entry.bundle.diagnostics and _verify_donor_source_matches_module_deps(
+                ctx, donor_overlay, base_entry.deps
+            ):
+                return base_entry.bundle
+        else:
+            base_bundle, base_deps = _compile_and_store_cached(
+                ctx,
+                compile_cache=compile_cache,
+                cache_key=base_key,
+                aw_cfg=aw_cfg,
+                state=base_state,
+                target_filter=target_filter,
+                donor_overlay=None,
+            )
+            if not base_bundle.diagnostics and _verify_donor_source_matches_module_deps(
+                ctx, donor_overlay, base_deps
+            ):
+                return base_bundle
+
+    state = _merge_donor_overlay(base_state, donor_overlay) if donor_overlay is not None else base_state
+    cache_key = ""
+    if compile_cache is not None and root_key:
+        cache_key = _compute_compile_cache_key(ctx, root_key, target_filter, aw_cfg, state, donor_overlay)
+        cached_entry = compile_cache.entries.get(cache_key)
+        if cached_entry is not None and _revalidate_compile_entry(ctx, cached_entry):
+            return cached_entry.bundle
+
+    bundle, _dep_rec = _compile_and_store_cached(
+        ctx,
+        compile_cache=compile_cache,
+        cache_key=cache_key,
+        aw_cfg=aw_cfg,
+        state=state,
+        target_filter=target_filter,
+        donor_overlay=donor_overlay,
+    )
     return bundle
 
 

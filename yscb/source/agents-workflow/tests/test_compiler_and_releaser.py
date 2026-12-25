@@ -97,6 +97,80 @@ class TestMacroParserLogic(LogicalTestFixture):
         _invs4, diags4 = parse_macro_invocations("@{if.else}()", specs, stage="stage2")
         self.assertTrue(any("without a matching" in d.message for d in diags4))
 
+    def test_donor_overlay_equivalence_verifier(self) -> None:
+        """Verify W3-P2 donor equivalence catches SKILL.md edits, binary edits, and new references/ files."""
+        from core.surface.sdk import SemanticUri
+        from agents_workflow._vfs_cache import CompileDependencyRecorder
+        from agents_workflow.compiler import (
+            DonorCompileOverlay,
+            _verify_donor_source_matches_module_deps,
+        )
+
+        class _MemVfs:
+            def __init__(self, texts: dict[str, str], blobs: dict[str, bytes], dirs: dict[str, tuple[str, ...]]) -> None:
+                self._texts = texts
+                self._blobs = blobs
+                self._dirs = dirs
+
+            def read_text(self, uri: SemanticUri) -> str:
+                key = str(uri)
+                if key not in self._texts:
+                    raise FileNotFoundError(key)
+                return self._texts[key]
+
+            def read_bytes(self, uri: SemanticUri) -> bytes:
+                key = str(uri)
+                if key not in self._blobs:
+                    raise FileNotFoundError(key)
+                return self._blobs[key]
+
+            def exists(self, uri: SemanticUri) -> bool:
+                key = str(uri)
+                return key in self._texts or key in self._blobs or key in self._dirs
+
+            def iter_entries(self, uri: SemanticUri, *, recursive: bool = False) -> tuple[SemanticUri, ...]:
+                _ = recursive
+                key = str(uri)
+                if key not in self._dirs:
+                    raise FileNotFoundError(key)
+                return tuple(uri.join(rel) for rel in self._dirs[key])
+
+        class _Ctx:
+            def __init__(self, vfs: _MemVfs) -> None:
+                self.vfs = vfs
+
+        overlay = DonorCompileOverlay(
+            module_id="demo",
+            source_root_uri="module.source://demo",
+            raw_contributes={},
+            donor_tasks_index={},
+        )
+        deps = CompileDependencyRecorder(
+            module_text_reads={
+                "demo/skills/s1/SKILL.md": "# v1\n",
+                "other/skills/x/SKILL.md": "# unrelated\n",
+            },
+            module_bytes_reads={"demo/skills/s1/assets/logo.bin": b"\x01\x02"},
+            module_exists_probes={"demo/manifest.json": True},
+            module_dir_entries={("demo/skills/s1/references", False): None},
+        )
+        base_texts = {"module.source://demo/skills/s1/SKILL.md": "# v1\n", "module.source://demo/manifest.json": "{}"}
+        base_blobs = {"module.source://demo/skills/s1/assets/logo.bin": b"\x01\x02"}
+        base_dirs: dict[str, tuple[str, ...]] = {}
+        self.assertTrue(_verify_donor_source_matches_module_deps(_Ctx(_MemVfs(base_texts, base_blobs, base_dirs)), overlay, deps))
+
+        # Edited SKILL.md must invalidate equivalence
+        edited_texts = dict(base_texts, **{"module.source://demo/skills/s1/SKILL.md": "# v2\n"})
+        self.assertFalse(_verify_donor_source_matches_module_deps(_Ctx(_MemVfs(edited_texts, base_blobs, base_dirs)), overlay, deps))
+
+        # Edited binary asset must invalidate equivalence
+        edited_blobs = {"module.source://demo/skills/s1/assets/logo.bin": b"\x01\x03"}
+        self.assertFalse(_verify_donor_source_matches_module_deps(_Ctx(_MemVfs(base_texts, edited_blobs, base_dirs)), overlay, deps))
+
+        # Newly created references/ directory with a file must invalidate equivalence
+        added_dirs = {"module.source://demo/skills/s1/references": ("new_ref.md",)}
+        self.assertFalse(_verify_donor_source_matches_module_deps(_Ctx(_MemVfs(base_texts, base_blobs, added_dirs)), overlay, deps))
+
 
 class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
     """End-to-end sandbox tests for 2-stage compilation, multi-host release, soft-unmerge, and gates."""

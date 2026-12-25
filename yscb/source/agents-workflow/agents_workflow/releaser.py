@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 import hashlib
 import json
 import re
@@ -11,8 +10,6 @@ import time
 from typing import Final, Optional
 
 from core.surface.sdk import (
-    ExitCodeProvider,
-    HumanRenderable,
     SemanticUri,
     SpaceId,
     SpaceSpec,
@@ -22,6 +19,7 @@ from core.surface.sdk import (
 from core.surface.sdk.advanced import JsonValue
 from yscb.agents_workflow.sdk import AwConfig
 
+from ._cli_dtos import ReleaseReport as ReleaseReport
 from .compiler import (
     CompiledFileArtifact,
     CompiledWorkspaceBundle,
@@ -33,39 +31,6 @@ from .compiler import (
 MANIFEST_URI: Final[SemanticUri] = SemanticUri("storage.local", "agents-workflow/release_manifest.json")
 _MANIFEST_SCHEMA_VERSION: Final[int] = 1
 _RACILY_CLEAN_WINDOW_NS: Final[int] = 2_000_000_000
-
-
-@dataclass(frozen=True, slots=True)
-class ReleaseReport(HumanRenderable, ExitCodeProvider):
-    """Structured report of a 3-tier materialization pass."""
-
-    ok: bool
-    dry_run: bool
-    active_targets: tuple[str, ...]
-    written: tuple[str, ...]
-    unchanged: tuple[str, ...]
-    removed: tuple[str, ...]
-    soft_unmerged: tuple[str, ...]
-    warnings: tuple[str, ...]
-    errors: tuple[str, ...]
-
-    def exit_code(self) -> int:
-        return 0 if self.ok else 1
-
-    def render_text(self) -> str:
-        prefix = "[Dry-Run] " if self.dry_run else ""
-        if not self.ok:
-            lines = [f"{prefix}Release blocked ({len(self.errors)} error(s)):"]
-            lines.extend(f"  - [ERROR] {e}" for e in self.errors)
-            return "\n".join(lines)
-        lines = [
-            f"{prefix}Release completed (targets={', '.join(self.active_targets) or '(none)'}): "
-            f"written={len(self.written)}, unchanged={len(self.unchanged)}, "
-            f"removed={len(self.removed)}, unmerged={len(self.soft_unmerged)}, warnings={len(self.warnings)}"
-        ]
-        for w in self.warnings:
-            lines.append(f"  - [WARN] {w}")
-        return "\n".join(lines)
 
 
 def _sha256_hex(data: bytes) -> str:

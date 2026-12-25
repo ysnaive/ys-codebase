@@ -43,11 +43,15 @@ _ACTIVE_CACHE_VAR: Final[ContextVar[Optional[tuple[ModuleVfsCache, str]]]] = Con
 
 @dataclass(slots=True)
 class CompileDependencyRecorder:
-    """Tracks non-`module://` VFS probes during a single workspace compile for cache revalidation."""
+    """Tracks non-`module://` and `module://` VFS probes during a single workspace compile."""
 
     file_stats: dict[str, Optional[tuple[bool, bool, int, int]]] = field(default_factory=dict)
     exists_probes: dict[str, bool] = field(default_factory=dict)
     dir_entries: dict[tuple[str, bool], Optional[tuple[str, ...]]] = field(default_factory=dict)
+    module_text_reads: dict[str, Optional[str]] = field(default_factory=dict)
+    module_bytes_reads: dict[str, Optional[bytes]] = field(default_factory=dict)
+    module_exists_probes: dict[str, bool] = field(default_factory=dict)
+    module_dir_entries: dict[tuple[str, bool], Optional[tuple[str, ...]]] = field(default_factory=dict)
     non_cacheable: bool = False
 
 
@@ -130,18 +134,30 @@ def _vfs_read_cached(
     uri: SemanticUri,
     reader: Callable[[SemanticUri], _TVal],
     bucket_getter: Callable[[ModuleVfsCache], dict[tuple[str, str], Optional[_TVal]]],
+    rec_bucket_getter: Callable[[CompileDependencyRecorder], dict[str, Optional[_TVal]]],
 ) -> _TVal:
     if uri.scheme != "module":
         _record_non_module_file(ctx, uri)
         return reader(uri)
+    rec = _ACTIVE_RECORDER_VAR.get()
     active = _ACTIVE_CACHE_VAR.get()
     if active is None or not active[1]:
-        return reader(uri)
+        try:
+            data = reader(uri)
+        except FileNotFoundError:
+            if rec is not None:
+                rec_bucket_getter(rec)[uri.rel_path] = None
+            raise
+        if rec is not None:
+            rec_bucket_getter(rec)[uri.rel_path] = data
+        return data
     cache, root_key = active
     bucket = bucket_getter(cache)
     key = (root_key, uri.rel_path)
     if key in bucket:
         val = bucket[key]
+        if rec is not None:
+            rec_bucket_getter(rec)[uri.rel_path] = val
         if val is None:
             raise FileNotFoundError(str(uri))
         return val
@@ -152,28 +168,43 @@ def _vfs_read_cached(
             bucket.clear()
         bucket[key] = None
         cache.exists_cache[key] = False
+        if rec is not None:
+            rec_bucket_getter(rec)[uri.rel_path] = None
         raise
     if len(bucket) >= _MAX_ENTRIES:
         bucket.clear()
     bucket[key] = data
     cache.exists_cache[key] = True
+    if rec is not None:
+        rec_bucket_getter(rec)[uri.rel_path] = data
     return data
 
 
 def vfs_read_text_cached(ctx: TaskContext, uri: SemanticUri) -> str:
     """Read UTF-8 text from VFS, caching strictly immutable `module://` entries when scoped."""
-    return _vfs_read_cached(ctx, uri, ctx.vfs.read_text, lambda c: c.text_cache)
+    return _vfs_read_cached(ctx, uri, ctx.vfs.read_text, lambda c: c.text_cache, lambda r: r.module_text_reads)
 
 
 def vfs_read_bytes_cached(ctx: TaskContext, uri: SemanticUri) -> bytes:
     """Read raw bytes from VFS, caching strictly immutable `module://` entries when scoped."""
-    return _vfs_read_cached(ctx, uri, ctx.vfs.read_bytes, lambda c: c.bytes_cache)
+    return _vfs_read_cached(ctx, uri, ctx.vfs.read_bytes, lambda c: c.bytes_cache, lambda r: r.module_bytes_reads)
+
+
+def _relative_entry_names(dir_uri: SemanticUri, entries: tuple[SemanticUri, ...]) -> tuple[str, ...]:
+    base_rel = dir_uri.rel_path.rstrip("/")
+    prefix = f"{base_rel}/" if base_rel else ""
+    return tuple(
+        sorted(
+            e.rel_path[len(prefix) :] if prefix and e.rel_path.startswith(prefix) else e.name
+            for e in entries
+        )
+    )
 
 
 def vfs_iter_entries_cached(ctx: TaskContext, uri: SemanticUri, *, recursive: bool) -> tuple[SemanticUri, ...]:
     """List directory entries via VFS, caching strictly immutable `module://` directories."""
+    rec = _ACTIVE_RECORDER_VAR.get()
     if uri.scheme != "module":
-        rec = _ACTIVE_RECORDER_VAR.get()
         try:
             entries = tuple(ctx.vfs.iter_entries(uri, recursive=recursive))
         except (FileNotFoundError, NotADirectoryError):
@@ -185,11 +216,23 @@ def vfs_iter_entries_cached(ctx: TaskContext, uri: SemanticUri, *, recursive: bo
         return entries
     active = _ACTIVE_CACHE_VAR.get()
     if active is None or not active[1]:
-        return tuple(ctx.vfs.iter_entries(uri, recursive=recursive))
+        try:
+            entries = tuple(ctx.vfs.iter_entries(uri, recursive=recursive))
+        except (FileNotFoundError, NotADirectoryError):
+            if rec is not None:
+                rec.module_dir_entries[(uri.rel_path, recursive)] = None
+            raise
+        if rec is not None:
+            rec.module_dir_entries[(uri.rel_path, recursive)] = _relative_entry_names(uri, entries)
+        return entries
     cache, root_key = active
     key = (root_key, uri.rel_path, recursive)
     if key in cache.entries_cache:
         cached = cache.entries_cache[key]
+        if rec is not None:
+            rec.module_dir_entries[(uri.rel_path, recursive)] = (
+                None if cached is None else _relative_entry_names(uri, cached)
+            )
         if cached is None:
             raise FileNotFoundError(str(uri))
         return cached
@@ -199,33 +242,44 @@ def vfs_iter_entries_cached(ctx: TaskContext, uri: SemanticUri, *, recursive: bo
         if len(cache.entries_cache) >= _MAX_ENTRIES:
             cache.entries_cache.clear()
         cache.entries_cache[key] = None
+        if rec is not None:
+            rec.module_dir_entries[(uri.rel_path, recursive)] = None
         raise
     if len(cache.entries_cache) >= _MAX_ENTRIES:
         cache.entries_cache.clear()
     cache.entries_cache[key] = entries
+    if rec is not None:
+        rec.module_dir_entries[(uri.rel_path, recursive)] = _relative_entry_names(uri, entries)
     return entries
 
 
 def vfs_exists_cached(ctx: TaskContext, uri: SemanticUri) -> bool:
     """Check VFS existence, caching strictly immutable `module://` probes when scoped."""
+    rec = _ACTIVE_RECORDER_VAR.get()
     if uri.scheme != "module":
         exists = ctx.vfs.exists(uri)
-        rec = _ACTIVE_RECORDER_VAR.get()
         if rec is not None:
             rec.exists_probes[str(uri)] = exists
         return exists
     active = _ACTIVE_CACHE_VAR.get()
     if active is None or not active[1]:
-        return ctx.vfs.exists(uri)
+        exists = ctx.vfs.exists(uri)
+        if rec is not None:
+            rec.module_exists_probes[uri.rel_path] = exists
+        return exists
     cache, root_key = active
     key = (root_key, uri.rel_path)
     cached = cache.exists_cache.get(key)
     if cached is not None:
+        if rec is not None:
+            rec.module_exists_probes[uri.rel_path] = cached
         return cached
     exists = ctx.vfs.exists(uri)
     if len(cache.exists_cache) >= _MAX_ENTRIES:
         cache.exists_cache.clear()
     cache.exists_cache[key] = exists
+    if rec is not None:
+        rec.module_exists_probes[uri.rel_path] = exists
     return exists
 
 

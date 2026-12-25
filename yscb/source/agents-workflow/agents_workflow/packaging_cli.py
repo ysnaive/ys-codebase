@@ -3,24 +3,46 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import json
-from typing import Annotated, Final, Optional
+from typing import Final
 
 from core.surface.sdk import (
-    Arg,
     ErrorCode,
-    ExitCodeProvider,
-    HumanRenderable,
-    Option,
     SemanticUri,
     TaskContext,
     TaskRef,
     YscbError,
 )
-from core.surface.sdk.advanced import JsonValue, TaskId
+from core.surface.sdk.advanced import TaskId
 from yscb.agents_workflow.sdk import AwConfig, TargetSpec
 
+from ._cli_dtos import (
+    RELEASE_LOCK,
+    AwListInput,
+    AwListOutput,
+    CompileCliInput,
+    CompileCliOutput,
+    ReleaseCliInput,
+    TargetListOutput,
+    TargetMutateInput,
+)
+
+__all__ = [
+    "RELEASE_LOCK",
+    "AwListInput",
+    "AwListOutput",
+    "CompileCliInput",
+    "CompileCliOutput",
+    "ReleaseCliInput",
+    "TargetListOutput",
+    "TargetMutateInput",
+    "build_standalone_macro_context",
+    "run_aw_list",
+    "run_compile_cli",
+    "run_target_list",
+    "run_target_mutate",
+]
 from .builtins_macros import BuiltinMacroContext, _CoreSystemViewWire
 from .compiler import (
     _load_locale_key_sets,
@@ -30,7 +52,6 @@ from .compiler import (
 from .markdown_verifier import _display_uri_rel_to_project
 from .releaser import ReleaseReport, materialize_workspace_bundle
 
-RELEASE_LOCK: Final[str] = "agents-workflow:release"
 _PROJECT_CONFIG_URI: Final[SemanticUri] = SemanticUri("config", "agents-workflow/config.project.json")
 
 
@@ -47,105 +68,6 @@ _CORE_CONFIG_SET_REF: Final[TaskRef[_CoreConfigSetReq, _CoreSystemViewWire]] = T
     input_type=_CoreConfigSetReq,
     output_type=_CoreSystemViewWire,
 )
-
-
-@dataclass(frozen=True, slots=True)
-class CompileCliInput:
-    """CLI input for `yscb aw compile`."""
-
-    target: Annotated[Optional[str], Option(summary="Compile only for a single target ID")] = None
-
-
-@dataclass(frozen=True, slots=True)
-class CompileCliOutput(HumanRenderable, ExitCodeProvider):
-    """CLI output for `yscb aw compile`."""
-
-    ok: bool
-    active_targets: tuple[str, ...]
-    artifact_count: int
-    live_skill_count: int
-    errors: tuple[str, ...]
-    warnings: tuple[str, ...]
-
-    def exit_code(self) -> int:
-        return 0 if self.ok else 1
-
-    def render_text(self) -> str:
-        header = (
-            f"[PASS] Compile dry-run OK (targets={', '.join(self.active_targets) or '(none)'}, "
-            f"artifacts={self.artifact_count}, skills={self.live_skill_count}, warnings={len(self.warnings)})"
-            if self.ok
-            else f"[FAIL] Compile dry-run failed ({len(self.errors)} error(s), {len(self.warnings)} warning(s))"
-        )
-        lines = [header]
-        for err in self.errors:
-            lines.append(f"  - [ERROR] {err}")
-        for warn in self.warnings:
-            lines.append(f"  - [WARN] {warn}")
-        return "\n".join(lines)
-
-
-@dataclass(frozen=True, slots=True)
-class ReleaseCliInput:
-    """CLI input for `yscb aw release`."""
-
-    force: Annotated[bool, Option(short="f", summary="Force rewrite all artifacts ignoring manifest hashes")] = False
-    dry_run: Annotated[bool, Option(summary="Preview changes without modifying disk")] = False
-
-
-@dataclass(frozen=True, slots=True)
-class TargetMutateInput:
-    """CLI input for `yscb aw target add|remove|set`."""
-
-    targets: Annotated[tuple[str, ...], Arg(name="target", summary="Target host ID(s)")]
-    project: Annotated[bool, Option(summary="Write to shared config.project.json instead of local override")] = False
-
-
-@dataclass(frozen=True, slots=True)
-class TargetListOutput(HumanRenderable):
-    """CLI output for `yscb aw target list`."""
-
-    active_targets: tuple[str, ...]
-    registered_targets: tuple[str, ...]
-    orphan_targets: tuple[str, ...] = ()
-    target_descriptions: Mapping[str, str] = field(default_factory=dict)
-
-    def render_text(self) -> str:
-        lines = ["Active targets: " + (", ".join(self.active_targets) or "(none)"), "Registered targets:"]
-        active_set = set(self.active_targets)
-        for tid in self.registered_targets:
-            mark = "*" if tid in active_set else " "
-            desc = self.target_descriptions.get(tid, "")
-            suffix = f" — {desc}" if desc else ""
-            lines.append(f"  {mark} {tid}{suffix}")
-        for tid in self.orphan_targets:
-            lines.append(f"  * {tid} [ORPHAN]")
-        return "\n".join(lines)
-
-
-@dataclass(frozen=True, slots=True)
-class AwListInput:
-    """CLI input for `yscb aw list [category]`."""
-
-    category: Annotated[
-        Optional[str],
-        Arg(name="category", summary="Optional category: skills|standards|templates|slots|macros|targets"),
-    ] = None
-
-
-@dataclass(frozen=True, slots=True)
-class AwListOutput(HumanRenderable):
-    """CLI output for `yscb aw list`."""
-
-    category: str
-    items: tuple[str, ...]
-    data: Mapping[str, JsonValue]
-
-    def render_text(self) -> str:
-        lines = [f"agents-workflow {self.category} ({len(self.items)}):"]
-        for it in self.items:
-            lines.append(f"  - {it}")
-        return "\n".join(lines)
 
 
 def build_standalone_macro_context(ctx: TaskContext) -> BuiltinMacroContext:

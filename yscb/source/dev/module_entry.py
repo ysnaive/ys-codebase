@@ -45,23 +45,6 @@ from yscb.dev.sdk import (
     TestModuleOutput,
 )
 
-from .dev.builder import build_modules
-from .dev.checker import check_modules
-from .dev.releaser import (
-    add_change,
-    check_releases,
-    clear_changes,
-    list_changes,
-    patch_release_index,
-    release_modules,
-    set_manifest,
-    show_manifest,
-    update_manifest_dep,
-    update_manifest_pip,
-)
-from .dev.scaffold import create_module_scaffold
-from .dev.tester import run_tests
-
 
 class ScaffoldGroup(TaskGroup["DevModule"]):
     """模組骨架建立指令群組。"""
@@ -76,6 +59,8 @@ class ScaffoldGroup(TaskGroup["DevModule"]):
     )
     def create(self, req: CreateModuleInput, ctx: TaskContext) -> CreateModuleOutput:
         """於 module.source://<name>/ 建立標準 Core 2.0 模組骨架。"""
+        from .dev.scaffold import create_module_scaffold
+
         return create_module_scaffold(ctx, req)
 
 
@@ -95,6 +80,8 @@ class CheckGroup(TaskGroup["DevModule"]):
     )
     def check(self, req: CheckModuleInput, ctx: TaskContext) -> CheckModuleOutput:
         """執行單一或全量源碼模組之通用靜態與契約合規檢查。"""
+        from .dev.checker import check_modules
+
         return check_modules(ctx, req, py_audit_cache=self.module._py_audit_cache)
 
 
@@ -114,6 +101,8 @@ class BuildGroup(TaskGroup["DevModule"]):
     )
     def build(self, req: BuildModuleInput, ctx: TaskContext) -> BuildModuleOutput:
         """預檢並編譯模組契約，輸出確定性 .build.zip 封包。"""
+        from .dev.builder import build_modules
+
         return build_modules(ctx, req)
 
 
@@ -133,6 +122,8 @@ class TestGroup(TaskGroup["DevModule"]):
     )
     def test(self, req: TestModuleInput, ctx: TaskContext) -> TestModuleOutput:
         """執行單一或全量源碼模組之隔離沙盒測試與 Auto-Contract 2.0 驗證。"""
+        from .dev.tester import run_tests
+
         return run_tests(ctx, req)
 
 
@@ -150,6 +141,8 @@ class ChangeGroup(TaskGroup["DevModule"]):
     )
     def change_add(self, req: ChangeAddInput, ctx: TaskContext) -> ChangeAddOutput:
         """新增開發期變更集碎片。"""
+        from .dev.releaser import add_change
+
         return add_change(ctx, req)
 
     @task(
@@ -162,6 +155,8 @@ class ChangeGroup(TaskGroup["DevModule"]):
     )
     def change_list(self, req: ChangeListInput, ctx: TaskContext) -> ChangeListOutput:
         """列出待消費變更集。"""
+        from .dev.releaser import list_changes
+
         return list_changes(ctx, req)
 
     @task(
@@ -174,6 +169,8 @@ class ChangeGroup(TaskGroup["DevModule"]):
     )
     def change_clear(self, req: ChangeClearInput, ctx: TaskContext) -> ChangeClearOutput:
         """清空指定模組變更集。"""
+        from .dev.releaser import clear_changes
+
         return clear_changes(ctx, req)
 
 
@@ -189,6 +186,8 @@ class ManifestGroup(TaskGroup["DevModule"]):
     )
     def manifest_show(self, req: ManifestShowInput, ctx: TaskContext) -> ManifestShowOutput:
         """檢視 manifest.json。"""
+        from .dev.releaser import show_manifest
+
         return show_manifest(ctx, req)
 
     @task(
@@ -201,6 +200,8 @@ class ManifestGroup(TaskGroup["DevModule"]):
     )
     def manifest_set(self, req: ManifestSetInput, ctx: TaskContext) -> ManifestUpdateOutput:
         """穿隧修改 manifest.json 一般欄位。"""
+        from .dev.releaser import set_manifest
+
         return set_manifest(ctx, req)
 
     @task(
@@ -212,6 +213,8 @@ class ManifestGroup(TaskGroup["DevModule"]):
     )
     def manifest_dep(self, req: ManifestDepInput, ctx: TaskContext) -> ManifestUpdateOutput:
         """穿隧修改 manifest.json 模組依賴。"""
+        from .dev.releaser import update_manifest_dep
+
         return update_manifest_dep(ctx, req)
 
     @task(
@@ -223,6 +226,8 @@ class ManifestGroup(TaskGroup["DevModule"]):
     )
     def manifest_pip(self, req: ManifestPipInput, ctx: TaskContext) -> ManifestUpdateOutput:
         """穿隧修改 manifest.json pip 依賴。"""
+        from .dev.releaser import update_manifest_pip
+
         return update_manifest_pip(ctx, req)
 
 
@@ -239,6 +244,8 @@ class ReleaseGroup(TaskGroup["DevModule"]):
     )
     def release_check(self, req: ReleaseCheckInput, ctx: TaskContext) -> ReleaseCheckOutput:
         """執行發布預檢。"""
+        from .dev.releaser import check_releases
+
         return check_releases(ctx, req)
 
     @task(
@@ -255,6 +262,8 @@ class ReleaseGroup(TaskGroup["DevModule"]):
     )
     def release(self, req: ReleaseModuleInput, ctx: TaskContext) -> ReleaseModuleOutput:
         """執行純淨模組發布。"""
+        from .dev.releaser import release_modules
+
         return release_modules(ctx, req)
 
     @task(
@@ -267,6 +276,8 @@ class ReleaseGroup(TaskGroup["DevModule"]):
     )
     def index_patch(self, req: IndexPatchInput, ctx: TaskContext) -> IndexPatchOutput:
         """穿隧修補發布帳本。"""
+        from .dev.releaser import patch_release_index
+
         return patch_release_index(ctx, req)
 
 

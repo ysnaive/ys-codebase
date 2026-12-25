@@ -15,6 +15,11 @@ from core.surface.sdk import SemanticUri, TaskContext, TaskRef, YscbError
 from core.surface.sdk.advanced import JsonValue, TaskId
 from yscb.agents_workflow.sdk import StepSpec, WireSpec, WorkflowSpec
 
+from ._cli_dtos import (
+    DevCheckFinding as DevCheckFinding,
+    DevCheckValidatorInput as DevCheckValidatorInput,
+    DevCheckValidatorOutput as DevCheckValidatorOutput,
+)
 from .compiler import DonorCompileOverlay, compile_workspace_bundle
 from .workflow_dag import (
     STEP_OR_WORKFLOW_ID_RE,
@@ -27,34 +32,6 @@ _ALLOWED_SKILL_KINDS: Final[frozenset[str]] = frozenset(
     {"command", "protocol", "standard", "manual", "how", "specialist", "meta", "workflow"}
 )
 _ALLOWED_SKILL_TRIGGERS: Final[frozenset[str]] = frozenset({"explicit", "passive", "hybrid"})
-
-
-@dataclass(frozen=True, slots=True)
-class DevCheckFinding:
-    """Wire-compatible mirror of dev.sdk.CheckFinding (zero hard dependency on dev)."""
-
-    rule_id: str
-    category: str
-    message: str
-    line: int = 0
-    file_path: str = ""
-    severity: str = "FAIL"
-
-
-@dataclass(frozen=True, slots=True)
-class DevCheckValidatorInput:
-    """Wire-compatible mirror of dev.sdk.CheckValidatorInput."""
-
-    module_id: str
-    source_root_uri: str
-    contributes_targets: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class DevCheckValidatorOutput:
-    """Wire-compatible mirror of dev.sdk.CheckValidatorOutput."""
-
-    findings: tuple[DevCheckFinding, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
