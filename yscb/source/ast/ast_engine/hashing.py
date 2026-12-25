@@ -51,6 +51,7 @@ _STRING_LITERAL_EXACT: frozenset[str] = frozenset(
 )
 
 _TS_CACHE: list[ModuleType] = []
+_EMPTY_SPAN_QUERY: object = object()
 _SPAN_QUERY_CACHE: dict[int, tuple[object, Optional[object]]] = {}
 
 
@@ -90,11 +91,14 @@ def _get_span_query(ts_lang: object) -> Optional[object]:
     comment_kinds: set[str] = set()
     string_kinds: set[str] = set()
     named_kinds: set[str] = set()
+    has_unnamed_special = False
     for kind_id in range(ts_lang.node_kind_count):
-        if not ts_lang.node_kind_is_named(kind_id):
-            continue
         kind_name = ts_lang.node_kind_for_id(kind_id)
         if not kind_name:
+            continue
+        if not ts_lang.node_kind_is_named(kind_id):
+            if _is_comment_kind(kind_name) or _is_string_literal_kind(kind_name):
+                has_unnamed_special = True
             continue
         named_kinds.add(kind_name)
         if _is_comment_kind(kind_name):
@@ -103,7 +107,7 @@ def _get_span_query(ts_lang: object) -> Optional[object]:
             string_kinds.add(kind_name)
     base_lines = [f"({k}) @ign" for k in sorted(comment_kinds)] + [f"({k}) @str" for k in sorted(string_kinds)]
     if not base_lines:
-        compiled: Optional[object] = None
+        compiled: Optional[object] = None if has_unnamed_special else _EMPTY_SPAN_QUERY
     else:
         with_doc = base_lines + (
             ["(expression_statement (string)) @doc"]
@@ -228,6 +232,9 @@ class CstTokenStream:
     span_starts: tuple[int, ...]
     span_ends: tuple[int, ...]
     span_is_str: tuple[bool, ...]
+    gap_norms: tuple[bytes, ...] = ()
+    gap_lead_ws: tuple[bool, ...] = ()
+    gap_trail_ws: tuple[bool, ...] = ()
 
     def full_hash(self) -> str:
         """Compute SHA-256 over the full root span."""
@@ -338,25 +345,61 @@ def build_cst_token_stream(
     raw_ign: list[tuple[int, int]] = []
     raw_str: list[tuple[int, int]] = []
     query = _get_span_query(ts_lang) if ts_lang is not None else None
-    if query is not None:
-        caps = ts.QueryCursor(query).captures(root_node)
-        for nd in caps.get("ign", ()):
-            raw_ign.append((nd.start_byte, nd.end_byte))
-        for nd in caps.get("doc", ()):
-            if _is_python_docstring_stmt(nd):
-                raw_ign.append((nd.start_byte, nd.end_byte))
-        for nd in caps.get("str", ()):
-            raw_str.append((nd.start_byte, nd.end_byte))
+    if query is _EMPTY_SPAN_QUERY:
+        starts: tuple[int, ...] = ()
+        ends: tuple[int, ...] = ()
+        is_str: tuple[bool, ...] = ()
     else:
-        raw_ign, raw_str = _collect_spans_via_cursor(root_node)
-    starts, ends, is_str = _compile_span_table(raw_ign, raw_str)
+        if query is not None:
+            caps = ts.QueryCursor(query).captures(root_node)
+            for nd in caps.get("ign", ()):
+                raw_ign.append((nd.start_byte, nd.end_byte))
+            for nd in caps.get("doc", ()):
+                if _is_python_docstring_stmt(nd):
+                    raw_ign.append((nd.start_byte, nd.end_byte))
+            for nd in caps.get("str", ()):
+                raw_str.append((nd.start_byte, nd.end_byte))
+        else:
+            raw_ign, raw_str = _collect_spans_via_cursor(root_node)
+        starts, ends, is_str = _compile_span_table(raw_ign, raw_str)
+    r_start = root_node.start_byte
+    r_end = root_node.end_byte
+    gap_norms: list[bytes] = []
+    gap_lead_ws: list[bool] = []
+    gap_trail_ws: list[bool] = []
+    prev_end = r_start
+    for sp_s, sp_e in zip(starts, ends):
+        if sp_s > prev_end:
+            chunk = source_bytes[prev_end:sp_s]
+            parts = chunk.split()
+            gap_norms.append(b" ".join(parts) if parts else b"")
+            gap_lead_ws.append(chunk[:1].isspace())
+            gap_trail_ws.append(chunk[-1:].isspace())
+        else:
+            gap_norms.append(b"")
+            gap_lead_ws.append(False)
+            gap_trail_ws.append(False)
+        prev_end = sp_e
+    if r_end > prev_end:
+        chunk = source_bytes[prev_end:r_end]
+        parts = chunk.split()
+        gap_norms.append(b" ".join(parts) if parts else b"")
+        gap_lead_ws.append(chunk[:1].isspace())
+        gap_trail_ws.append(chunk[-1:].isspace())
+    else:
+        gap_norms.append(b"")
+        gap_lead_ws.append(False)
+        gap_trail_ws.append(False)
     return CstTokenStream(
         source_bytes=source_bytes,
-        root_start=root_node.start_byte,
-        root_end=root_node.end_byte,
+        root_start=r_start,
+        root_end=r_end,
         span_starts=starts,
         span_ends=ends,
         span_is_str=is_str,
+        gap_norms=tuple(gap_norms),
+        gap_lead_ws=tuple(gap_lead_ws),
+        gap_trail_ws=tuple(gap_trail_ws),
     )
 
 
@@ -367,6 +410,11 @@ def hash_cst_token_slice(stream: CstTokenStream, start_byte: int, end_byte: int)
     starts = stream.span_starts
     ends = stream.span_ends
     is_str = stream.span_is_str
+    gap_norms = stream.gap_norms
+    gap_lead_ws = stream.gap_lead_ws
+    gap_trail_ws = stream.gap_trail_ws
+    r_start = stream.root_start
+    r_end = stream.root_end
     n = len(starts)
     idx = bisect.bisect_right(ends, start_byte)
     cursor = start_byte
@@ -377,16 +425,28 @@ def hash_cst_token_slice(stream: CstTokenStream, start_byte: int, end_byte: int)
         sp_s = starts[idx]
         sp_e = ends[idx]
         if sp_s > cursor:
-            chunk = src[cursor:sp_s]
-            parts = chunk.split()
-            if parts:
-                if has_output and (need_sep or chunk[:1].isspace()):
-                    h.update(b" ")
-                h.update(b" ".join(parts))
-                has_output = True
-                need_sep = chunk[-1:].isspace()
-            elif has_output:
-                need_sep = True
+            gap_s = ends[idx - 1] if idx > 0 else r_start
+            if cursor == gap_s and gap_norms:
+                gn = gap_norms[idx]
+                if gn:
+                    if has_output and (need_sep or gap_lead_ws[idx]):
+                        h.update(b" ")
+                    h.update(gn)
+                    has_output = True
+                    need_sep = gap_trail_ws[idx]
+                elif has_output:
+                    need_sep = True
+            else:
+                chunk = src[cursor:sp_s]
+                parts = chunk.split()
+                if parts:
+                    if has_output and (need_sep or chunk[:1].isspace()):
+                        h.update(b" ")
+                    h.update(b" ".join(parts))
+                    has_output = True
+                    need_sep = chunk[-1:].isspace()
+                elif has_output:
+                    need_sep = True
         clip_s = sp_s if sp_s >= start_byte else start_byte
         clip_e = sp_e if sp_e <= end_byte else end_byte
         if is_str[idx]:
@@ -402,12 +462,21 @@ def hash_cst_token_slice(stream: CstTokenStream, start_byte: int, end_byte: int)
         idx += 1
 
     if cursor < end_byte:
-        chunk = src[cursor:end_byte]
-        parts = chunk.split()
-        if parts:
-            if has_output and (need_sep or chunk[:1].isspace()):
-                h.update(b" ")
-            h.update(b" ".join(parts))
+        gap_s = ends[idx - 1] if idx > 0 else r_start
+        gap_e = starts[idx] if idx < n else r_end
+        if cursor == gap_s and end_byte == gap_e and gap_norms:
+            gn = gap_norms[idx]
+            if gn:
+                if has_output and (need_sep or gap_lead_ws[idx]):
+                    h.update(b" ")
+                h.update(gn)
+        else:
+            chunk = src[cursor:end_byte]
+            parts = chunk.split()
+            if parts:
+                if has_output and (need_sep or chunk[:1].isspace()):
+                    h.update(b" ")
+                h.update(b" ".join(parts))
     return h.hexdigest()
 
 

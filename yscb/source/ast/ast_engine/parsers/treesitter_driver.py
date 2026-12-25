@@ -90,7 +90,13 @@ def _get_ts() -> ModuleType:
 def _node_span(node: object, source_bytes: bytes) -> Span:
     ts = _get_ts()
     if isinstance(node, ts.Node):
-        return make_span_from_points(source_bytes, node.start_byte, node.end_byte, node.start_point, node.end_point)
+        sp = node.start_point
+        ep = node.end_point
+        if sp[0] == ep[0]:
+            sb = node.start_byte
+            eb = node.end_byte
+            return Span(sb, eb, sp[0] + 1, sp[1], ep[0] + 1, ep[1])
+        return make_span_from_points(source_bytes, node.start_byte, node.end_byte, sp, ep)
     return Span(0, 0, 1, 0, 1, 0)
 
 
@@ -583,11 +589,39 @@ class TreeSitterDriver:
                 has_export_syntax = True
             compiled_q = self._registry.get_compiled_query(grammar_ref, q_src)
             _q, matches = run_query_matches(ts_lang, q_src, root_node, compiled_query=compiled_q, grammar_ref=grammar_ref)
+            ts_node_cls = ts.Node
             for _pat_idx, cap_map in matches:
+                if "call.site" in cap_map and len(cap_map) <= 2 and ("call.target" in cap_map or "call.name" in cap_map):
+                    call_site = cap_map["call.site"][0]
+                    fn_list = cap_map.get("call.target") or cap_map.get("call.name")
+                    if fn_list:
+                        fn_nd = fn_list[0]
+                        target_expr = source_bytes[fn_nd.start_byte : fn_nd.end_byte].decode("utf-8", errors="replace").strip()
+                        if target_expr:
+                            cs_sb = call_site.start_byte
+                            cs_eb = call_site.end_byte
+                            c_key = (cs_sb, cs_eb, target_expr)
+                            if c_key not in seen_calls:
+                                seen_calls.add(c_key)
+                                sp = call_site.start_point
+                                ep = call_site.end_point
+                                if sp[0] == ep[0]:
+                                    c_span = Span(cs_sb, cs_eb, sp[0] + 1, sp[1], ep[0] + 1, ep[1])
+                                else:
+                                    c_span = make_span_from_points(source_bytes, cs_sb, cs_eb, sp, ep)
+                                nl_pos = source_bytes.find(b"\n", cs_sb, cs_eb)
+                                line_eb = nl_pos if nl_pos >= 0 else cs_eb
+                                snip_eb = line_eb if line_eb <= cs_sb + 564 else cs_sb + 564
+                                snip_raw = source_bytes[cs_sb:snip_eb]
+                                if snip_raw.endswith(b"\r"):
+                                    snip_raw = snip_raw[:-1]
+                                snip = snip_raw.decode("utf-8", errors="replace")[:140]
+                                raw_calls.append((call_site, target_expr, c_span, extract_call_arg_count(call_site), snip))
+                    continue
                 def_kind: Optional[str] = None
                 def_node: Optional[ts.Node] = None
                 for cap_name, nlist in cap_map.items():
-                    if cap_name.startswith("definition.") and nlist and isinstance(nlist[0], ts.Node):
+                    if cap_name.startswith("definition.") and nlist and isinstance(nlist[0], ts_node_cls):
                         def_kind = cap_name[11:]
                         def_node = nlist[0]
                         break

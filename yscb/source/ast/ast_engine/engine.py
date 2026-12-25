@@ -119,8 +119,22 @@ def _ensure_snapshot_ready(
     if not target_spaces:
         return ((), False, 0)
 
+    if force_sync:
+        out = ctx.call(AST_CATCH_UP_SYNC_REF, SyncInput(spaces=target_spaces, rebuild=False))
+        if not out.ok:
+            err = out.error
+            if err is not None and err.code == ErrorCode.TASK_PREEMPTED:
+                _sg, dirty_counts, _sf = _read_space_dirty_counts(
+                    ctx, registry, target_spaces, indexed_watermarks=None
+                )
+                return (target_spaces, True, sum(dirty_counts.values()))
+            msg = err.message if err is not None else "AST catch-up sync failed"
+            code = err.code if err is not None else ErrorCode.BUSINESS_FAILURE
+            raise YscbError(code, msg)
+        return (target_spaces, False, 0)
+
     indexed_gens: Optional[dict[str, int]] = None
-    if not force_sync and store.db_exists(ctx.vfs):
+    if store.db_exists(ctx.vfs):
         db = store.get_or_open()
         with db.read_snapshot() as r_wm:
             ast_gen = int(r_wm.committed_gen().value)
@@ -146,7 +160,7 @@ def _ensure_snapshot_ready(
         )
 
     pending_dirty = sum(dirty_counts.values())
-    need_sync = force_sync or (1 <= pending_dirty <= cfg.auto_sync_max_dirty_files)
+    need_sync = 1 <= pending_dirty <= cfg.auto_sync_max_dirty_files
     if need_sync:
         out = ctx.call(AST_CATCH_UP_SYNC_REF, SyncInput(spaces=target_spaces, rebuild=False))
         if not out.ok:

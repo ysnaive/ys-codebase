@@ -381,6 +381,7 @@ def sync_index(
         cur_gen = int(r_init.committed_gen().value)
         cur_wms = r_init.list_watermarks()
         prev_cfg_hash = store.get_meta(r_init, _META_CONFIG_HASH_KEY)
+        db_has_zero_files = r_init.query_one("SELECT 1 FROM files LIMIT 1") is None
         for sp_id in target_spaces:
             rows_sp = r_init.query_all("SELECT file_path FROM file_spaces WHERE space_key = ?", (sp_id,))
             existing_by_space[sp_id] = {str(r[0]) for r in rows_sp}
@@ -521,7 +522,7 @@ def sync_index(
     actually_deleted: set[str] = set()
 
     # For full-DB rebuilds, run the CPU-bound 4-pass linker BEFORE acquiring the exclusive SQLite WriteTx.
-    prelinked_full_rebuild = full_rebuild and not req.spaces
+    prelinked_full_rebuild = full_rebuild and (db_has_zero_files or not req.spaces)
     precomputed_records: dict[str, LinkFileRecord] = {}
     precomputed_meta: dict[str, tuple[tuple[str, ...], FileSymbolGraph, bool, str]] = {}
     precomputed_outcome: Optional[LinkOutcome] = None
