@@ -1,6 +1,6 @@
 ---
 name: manual-ast
-description: 透過 AST 2.0 零鎖結構大綱（outline）、符號部位無損切片（slice）與確定性符號圖譜（find/callers/callees/impact/hierarchy/refs/traverse）執行程式碼結構探索與影響面評估。觸發情境：查閱大檔類別簽名與行號、切取方法本體或骨架、精準搜尋符號定義、追蹤呼叫／繼承／型別引用關係、或評估公開介面修改爆炸半徑前。
+description: 透過 AST 2.0 零鎖結構大綱（outline）、符號部位無損切片（slice）與確定性符號圖譜（find/callers/callees/impact/hierarchy/refs/traverse）執行程式碼結構探索與影響面評估。觸發情境：查閱大檔類別簽名與行號、切取方法本體或骨架、精準搜尋符號定義、追蹤呼叫／繼承／型別引用關係、評估公開介面修改爆炸半徑、或調用原生搜尋與讀檔工具探索源碼前。
 ---
 
 # 程式碼結構與符號圖譜探索 (`manual-ast`)

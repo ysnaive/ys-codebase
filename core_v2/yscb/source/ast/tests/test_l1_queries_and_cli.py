@@ -738,7 +738,7 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             reached_names = {(n.file_path, n.name) for layer in r_cls.value.layers for n in layer.nodes}
             self.assertIn(("ux/consumer.py", "active"), reached_names)
 
-            # 4) ast slice not-found hints list available members of the same class / file
+            # 4) ast slice not-found hints return compact mini-outline (methods first + line spans)
             s_miss = cli.call(
                 AST_SLICE_PARTS_REF,
                 SlicePartsInput(targets=("ux/defs.py::Profile.nonexistent", "ux/defs.py::NoSuchSym")),
@@ -747,9 +747,11 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertEqual(s_miss.value.exit_code(), 1)
             err_cls = s_miss.value.items[0].error
             self.assertIn("not found in 'ux/defs.py'", err_cls)
-            self.assertIn("Available in Profile:", err_cls)
-            self.assertIn("profile_load", err_cls)
-            self.assertIn("profile_dump", err_cls)
+            self.assertIn("Available in Profile", err_cls)
+            self.assertIn("methods:", err_cls)
+            self.assertIn("profile_load(L", err_cls)
+            self.assertIn("profile_dump(L", err_cls)
+            self.assertIn("members:", err_cls)
             err_file = s_miss.value.items[1].error
             self.assertIn("Available in 'ux/defs.py':", err_file)
-            self.assertIn("Profile", err_file)
+            self.assertIn("class Profile(L", err_file)

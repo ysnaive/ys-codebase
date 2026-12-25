@@ -1,6 +1,6 @@
 ---
 name: manual-kdb
-description: 透過 knowledge-db 2.0 執行跨空間資產與文檔自適應語意檢索（search -q）、空間感知精確字面值窮舉（-g/--grep）、檔案聚焦切片（-f/--file）、領域詞典（means/lexicon）與託管文檔檢核（docs list/check）。觸發情境：跨檔搜尋未知資產／文檔位置、多字面值批次窮舉、查詢專有名詞定義或檢核託管 Markdown 標頭與死鏈前。
+description: 透過 knowledge-db 2.0 執行跨空間資產與文檔自適應語意檢索（search -q）、空間感知精確字面值窮舉（-g/--grep）、檔案聚焦切片（-f/--file）、領域詞典（means/lexicon）與託管文檔檢核（docs list/check）。觸發情境：跨檔搜尋未知資產／文檔位置、多字面值批次窮舉、查詢專有名詞定義、檢核託管 Markdown 標頭與死鏈、或調用原生搜尋與讀檔工具跨檔探索前。
 ---
 
 # 知識庫跨倉語意檢索、字面值窮舉與文檔託管 (`manual-kdb`)
@@ -12,7 +12,7 @@ description: 透過 knowledge-db 2.0 執行跨空間資產與文檔自適應語�
 | 意圖 | 標準動作（單一反射） | 注意事項 |
 | :--- | :--- | :--- |
 | **多主題廣搜 + 多字面值窮舉（單次 RPC）** | `@{task}("knowledge-db.search") -q "<主題1>" -q "<主題2>" [-g "<精確字串或鍵名>"] [--ftype=<ext>]` | `-q` 與位置參數互斥；`-g` 可重複且可單獨執行或與 `-q` 混用，100% 窮舉常數／設定鍵／識別符並附精確行號 |
-| **單一概念或識別符檢索** | `@{task}("knowledge-db.search") "<關鍵詞或識別符>" [--ftype=<ext>] [--limit=auto\|N]` | 單一識別符（含 `_`/`.`/`:` 或 CamelCase）自動附掛 `exact@L..` 並補齊引用檔；單次精確字面值查證亦可直接以原生 `@{locale}("agent_tool.grep_search")` 兜底 |
+| **單一概念或識別符檢索** | `@{task}("knowledge-db.search") "<關鍵詞或識別符>" [--ftype=<ext>] [--limit=auto\|N]` | 單一識別符（含 `_`/`.`/`:` 或 CamelCase）自動附掛 `exact@L..` 並補齊引用檔；單檔局部查證可直接用原生 `@{locale}("agent_tool.grep_search")` |
 | **第二輪檔案聚焦取切片** | `@{task}("knowledge-db.search") "<關鍵詞>" -f "<path1>" -f "<path2>" [-s]` | 鎖定 `<=3` 檔時預設 `auto` 自動輸出精簡切片，免多跑 1 輪讀檔 |
 | **領域詞典查閱與維護** | `@{task}("knowledge-db.means") "<term>" [--exact]`｜`@{task}("knowledge-db.lexicon_add") "<term>" -d "<定義>" [--synonyms "a,b"] [--aliases "c,d"] [--related "e,f"]` | 更新既有詞條用 `@{task}("knowledge-db.lexicon_set")`；同義詞／別名／關聯採單一逗號分隔字串；嚴禁臆測縮寫或寫入 `DN-XX`/`DR-XX` 工單編號 |
 | **託管／未託管文檔盤點與檢核** | `@{task}("knowledge-db.docs_list") [--scope=all\|managed\|unmanaged]`｜`@{task}("knowledge-db.docs_check") [prefix] [--strict]` | 零目錄假設（不假設全在 `docs/`）；切勿略過 `D1`~`D4` 檢核 |
