@@ -148,10 +148,11 @@ class TestMacroParserLogic(LogicalTestFixture):
         deps = CompileDependencyRecorder(
             module_text_reads={
                 "demo/skills/s1/SKILL.md": "# v1\n",
+                "demo/tasks.index.json": "{\"tasks\": []}",
                 "other/skills/x/SKILL.md": "# unrelated\n",
             },
             module_bytes_reads={"demo/skills/s1/assets/logo.bin": b"\x01\x02"},
-            module_exists_probes={"demo/manifest.json": True},
+            module_exists_probes={"demo/manifest.json": True, "demo/tasks.index.json": True},
             module_dir_entries={("demo/skills/s1/references", False): None},
         )
         base_texts = {"module.source://demo/skills/s1/SKILL.md": "# v1\n", "module.source://demo/manifest.json": "{}"}
@@ -213,6 +214,83 @@ class TestMacroParserLogic(LogicalTestFixture):
             donor_tasks_index=changed_ti,
         )
         self.assertFalse(_is_donor_metadata_equivalent(_Ctx(_MemVfs(meta_texts, {}, {})), base_state, diff_overlay))
+
+    def test_validate_donor_workflow_strips_sole_owned_steps_preserves_merged_workflows(self) -> None:
+        """Verify W4-BUG-04 strips solely-owned installed steps but preserves multi-contributor workflows."""
+        from yscb.agents_workflow.sdk import StepSpec, WorkflowSpec
+        from agents_workflow.dev_validator import DevCheckFinding, _validate_donor_workflow_contributes
+
+        class _Origin:
+            def __init__(self, owner: str, contributors: tuple[str, ...]) -> None:
+                self.final_owner = owner
+                self.contributors = contributors
+
+        class _Prov:
+            def __init__(self, origins: dict[str, _Origin]) -> None:
+                self._origins = origins
+
+            def origin_for(self, ptr: str) -> object:
+                return self._origins.get(ptr)
+
+        class _Agg:
+            def __init__(self) -> None:
+                self._pts: dict[str, object] = {
+                    "steps": {
+                        "demo.old-step": StepSpec(title="Old", summary="Removed in source"),
+                        "demo.keep": StepSpec(title="Keep", summary="Kept"),
+                        "base.init": StepSpec(title="Base", summary="Upstream"),
+                    },
+                    "workflows": {
+                        "demo.wf": WorkflowSpec(title="Demo WF", summary="", chain=("demo.old-step",)),
+                        "base.shared": WorkflowSpec(title="Shared", summary="", chain=("base.init",)),
+                    },
+                    "wires": (),
+                }
+                self.provenance = _Prov(
+                    {
+                        "/steps/demo.old-step": _Origin("demo", ("demo",)),
+                        "/steps/demo.keep": _Origin("demo", ("demo",)),
+                        "/steps/base.init": _Origin("base", ("base",)),
+                        "/workflows/demo.wf": _Origin("demo", ("demo",)),
+                        "/workflows/base.shared": _Origin("demo", ("base", "demo")),
+                    }
+                )
+
+            def has_point(self, name: str) -> bool:
+                return name in self._pts
+
+            def decode_point(self, name: str, _tp: object) -> object:
+                return self._pts[name]
+
+        class _Ctx:
+            def load_contributes(self) -> _Agg:
+                return _Agg()
+
+        # Donor deleted demo.old-step but forgot to update demo.wf chain -> MUST FAIL
+        findings: list[DevCheckFinding] = []
+        _validate_donor_workflow_contributes(
+            _Ctx(),
+            "demo",
+            {
+                "steps": {"demo.keep": {"title": "Keep", "summary": "Kept"}},
+                "workflows": {"demo.wf": {"title": "Demo WF", "chain": ["demo.old-step"]}},
+            },
+            findings,
+        )
+        self.assertTrue(any(f.rule_id == "AW_WORKFLOW_INVALID" and "demo.old-step" in f.message for f in findings))
+
+        # Donor extends base.shared (multi-contributor) without re-declaring base.init -> MUST PASS
+        findings_ok: list[DevCheckFinding] = []
+        _validate_donor_workflow_contributes(
+            _Ctx(),
+            "demo",
+            {
+                "steps": {"demo.keep": {"title": "Keep", "summary": "Kept"}},
+                "workflows": {"base.shared": {"title": "Shared", "chain": ["demo.keep"]}},
+            },
+            findings_ok,
+        )
+        self.assertEqual(findings_ok, [])
 
 
 class TestCompilerReleaserAndValidator(WorkspaceTestFixture):

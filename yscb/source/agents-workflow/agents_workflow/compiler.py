@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 from typing import Final, Literal, Optional, TypeVar
@@ -1079,8 +1079,11 @@ def _verify_donor_source_matches_module_deps(
     d_mod = donor_overlay.module_id
     prefix = f"{d_mod}/"
     src_root = SemanticUri.parse(donor_overlay.source_root_uri)
+    tasks_index_rel = f"{d_mod}/tasks.index.json" if donor_overlay.donor_tasks_index is not None else ""
 
     def _map_rel(rel_path: str) -> Optional[SemanticUri]:
+        if tasks_index_rel and rel_path == tasks_index_rel:
+            return None
         if rel_path == d_mod:
             return src_root
         if rel_path.startswith(prefix):
@@ -1411,29 +1414,7 @@ def _compile_all_tiers(
     skill_divergences: dict[str, tuple[str, ...]] = {}
     for _pass in range(_MAX_LIVENESS_PASSES):
         skill_divergences = {}
-        s2_mctx = BuiltinMacroContext(
-            ctx=ctx,
-            aw_config=aw_cfg,
-            tokens=state.tokens,
-            inserts=state.inserts,
-            insert_owners=state.insert_owners,
-            targets=state.targets,
-            skills=state.skills,
-            live_skills=live_skills,
-            eff_skill_names=eff_names,
-            locale_def_keys=def_keys,
-            locale_dialect_keys=dialect_keys,
-            installed_cache=s1_mctx.installed_cache,
-            config_cache=s1_mctx.config_cache,
-            phys_cache=s1_mctx.phys_cache,
-            tasks_index_cache=s1_mctx.tasks_index_cache,
-            tasks_by_id_cache=s1_mctx.tasks_by_id_cache,
-            skill_subpath_cache=s1_mctx.skill_subpath_cache,
-            cli_prefix_cache=s1_mctx.cli_prefix_cache,
-            donor_uri_remap=donor_uri_remap,
-            donor_tasks_index=donor_tasks_index,
-            included_uris=s1_mctx.included_uris,
-        )
+        s2_mctx = replace(s1_mctx, live_skills=live_skills)
         s2_inputs = [
             _DocCompileInput(
                 d.doc_id,
@@ -1465,29 +1446,7 @@ def _compile_all_tiers(
         live_skills = next_live
     diags.extend(last_s2_diags)
 
-    final_mctx = BuiltinMacroContext(
-        ctx=ctx,
-        aw_config=aw_cfg,
-        tokens=state.tokens,
-        inserts=state.inserts,
-        insert_owners=state.insert_owners,
-        targets=state.targets,
-        skills=state.skills,
-        live_skills=live_skills,
-        eff_skill_names=eff_names,
-        locale_def_keys=def_keys,
-        locale_dialect_keys=dialect_keys,
-        installed_cache=s1_mctx.installed_cache,
-        config_cache=s1_mctx.config_cache,
-        phys_cache=s1_mctx.phys_cache,
-        tasks_index_cache=s1_mctx.tasks_index_cache,
-        tasks_by_id_cache=s1_mctx.tasks_by_id_cache,
-        skill_subpath_cache=s1_mctx.skill_subpath_cache,
-        cli_prefix_cache=s1_mctx.cli_prefix_cache,
-        donor_uri_remap=donor_uri_remap,
-        donor_tasks_index=donor_tasks_index,
-        included_uris=s1_mctx.included_uris,
-    )
+    final_mctx = replace(s1_mctx, live_skills=live_skills)
 
     compiled_skill_md_by_key: dict[tuple[str, str], str] = {}
     for did, out_txt in skill_after_s2.items():

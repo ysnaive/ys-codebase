@@ -114,24 +114,42 @@ def _validate_donor_workflow_contributes(
     raw_steps = raw_obj.get("steps")
     raw_workflows = raw_obj.get("workflows")
     raw_wires = raw_obj.get("wires")
-    if not any(isinstance(x, (Mapping, list, tuple)) and x for x in (raw_steps, raw_workflows, raw_wires)):
-        return
+    has_donor_decls = any(isinstance(x, (Mapping, list, tuple)) and x for x in (raw_steps, raw_workflows, raw_wires))
 
     agg = ctx.load_contributes()
-    steps: dict[str, StepSpec] = (
+    ws_steps: dict[str, StepSpec] = (
         dict(agg.decode_point("steps", dict[str, StepSpec])) if agg.has_point("steps") else {}
     )
-    workflows: dict[str, WorkflowSpec] = (
+    ws_workflows: dict[str, WorkflowSpec] = (
         dict(agg.decode_point("workflows", dict[str, WorkflowSpec])) if agg.has_point("workflows") else {}
     )
     ws_wires: tuple[WireSpec, ...] = (
         tuple(agg.decode_point("wires", tuple[WireSpec, ...])) if agg.has_point("wires") else ()
     )
+    steps: dict[str, StepSpec] = {}
+    removed_steps: set[str] = set()
+    for sid, spec in ws_steps.items():
+        origin = agg.provenance.origin_for(f"/steps/{sid}")
+        if origin is not None and origin.contributors == (module_id,):
+            removed_steps.add(sid)
+        else:
+            steps[sid] = spec
+    workflows: dict[str, WorkflowSpec] = {}
+    removed_wfs: set[str] = set()
+    for wid, wspec in ws_workflows.items():
+        origin = agg.provenance.origin_for(f"/workflows/{wid}")
+        if origin is not None and origin.contributors == (module_id,):
+            removed_wfs.add(wid)
+        else:
+            workflows[wid] = wspec
     merged_wires: list[WireSpec] = []
     for idx, w in enumerate(ws_wires):
         origin = agg.provenance.origin_for(f"/wires/{idx}")
         if origin is None or origin.final_owner != module_id:
             merged_wires.append(w)
+
+    if not has_donor_decls and not removed_steps and not removed_wfs and len(merged_wires) == len(ws_wires):
+        return
 
     donor_wf_ids: list[str] = []
     donor_wires: list[WireSpec] = []
@@ -139,7 +157,9 @@ def _validate_donor_workflow_contributes(
         for step_id, step_val in raw_steps.items():
             if not isinstance(step_val, Mapping):
                 continue
-            steps[str(step_id)] = StepSpec(
+            sid_s = str(step_id)
+            removed_steps.discard(sid_s)
+            steps[sid_s] = StepSpec(
                 title=str(step_val.get("title", "")),
                 summary=str(step_val.get("summary", "")),
             )
@@ -149,6 +169,7 @@ def _validate_donor_workflow_contributes(
             if not isinstance(wf_val, Mapping):
                 continue
             wid = str(wf_id)
+            removed_wfs.discard(wid)
             donor_wf_ids.append(wid)
             raw_chain = wf_val.get("chain")
             chain = tuple(str(x) for x in raw_chain) if isinstance(raw_chain, (list, tuple)) else ()
@@ -192,7 +213,7 @@ def _validate_donor_workflow_contributes(
 
     targets_to_flatten: list[str] = list(dict.fromkeys(donor_wf_ids))
     has_global_wire = any("*" in w.scope for w in donor_wires)
-    if has_global_wire:
+    if has_global_wire or removed_steps or removed_wfs:
         for wid in sorted(workflows.keys()):
             if wid not in targets_to_flatten:
                 targets_to_flatten.append(wid)
