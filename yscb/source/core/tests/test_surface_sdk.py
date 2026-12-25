@@ -824,11 +824,14 @@ def _verify_facade_and_zero_leak() -> None:
         "SPACE_UPDATED_EVENT_ID_STR",
         "SPACE_REGISTRY_CHANGED_EVENT_ID_STR",
     ):
-        check(leaked not in sdk.__all__ and leaked not in sdk_members)
-        check(leaked not in sdk_adv.__all__ and leaked not in adv_members)
+        check(leaked not in sdk.__all__ and leaked not in sdk_members and not hasattr(sdk, leaked))
+        check(leaked not in sdk_adv.__all__ and leaked not in adv_members and not hasattr(sdk_adv, leaked))
     for adv_only in ("YscbClient", "InMemoryModule", "format_output", "ProfilerSession", "TaskMetadata", "YscbModule"):
         check(adv_only not in sdk.__all__ and adv_only in sdk_adv.__all__)
-    check(all(sym in sdk_members for sym in expected_primary))
+    sdk_dir = frozenset(dir(sdk))
+    check(all(sym in sdk_dir and getattr(sdk, sym) is not None for sym in expected_primary))
+    sdk_members_post = dict(inspect.getmembers_static(sdk))
+    check(all(sym in sdk_members_post for sym in expected_primary))
     check(all(sym in adv_members for sym in expected_advanced))
     check(TaskOutcome is not None and YscbModule is not None)
 

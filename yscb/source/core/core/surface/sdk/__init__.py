@@ -139,6 +139,11 @@ def __getattr__(name: str) -> object:
     return val
 
 
+def __dir__() -> list[str]:
+    """無參數->回傳含全部延遲匯出符號之模組屬性名清單->供dir()與反射檢視"""
+    return sorted({*globals(), *__all__})
+
+
 __all__: tuple[str, ...] = (
     "Arg",
     "BlobVault",
