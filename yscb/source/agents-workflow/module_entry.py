@@ -33,7 +33,7 @@ from yscb.agents_workflow.sdk import (
 )
 
 from agents_workflow._vfs_cache import ModuleVfsCache, begin_module_vfs_cache_scope
-from agents_workflow.ast_adapter import _RegionCacheMap, begin_region_cache_scope
+from agents_workflow.ast_adapter import RegionCacheState, begin_region_cache_scope
 from agents_workflow.compiler import CompileBundleCache, begin_compile_cache_scope
 from agents_workflow.builtins_macros import (
     eval_macro_if,
@@ -152,7 +152,7 @@ class AgentsWorkflowModule(Module):
     }
 
     def __init__(self) -> None:
-        self._region_cache: _RegionCacheMap = {}
+        self._region_cache: RegionCacheState = RegionCacheState()
         self._module_vfs_cache: ModuleVfsCache = ModuleVfsCache()
         self._compile_cache: CompileBundleCache = CompileBundleCache()
 
@@ -329,6 +329,7 @@ class AgentsWorkflowModule(Module):
     @on_event(CONFIG_CHANGED_EVENT)
     @task(name="on_config_changed", summary="Re-materialize workflow assets after config change", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=RELEASE_LOCK, concurrency=ConcurrencyMode.SERIALIZE)
     def on_config_changed(self, ctx: TaskContext) -> None:
+        self._region_cache.clear()
         self._module_vfs_cache.clear()
         self._compile_cache.clear()
         with (
@@ -341,6 +342,7 @@ class AgentsWorkflowModule(Module):
     @on_event(WORKSPACE_RELOADED_EVENT)
     @task(name="on_workspace_reloaded", summary="Re-materialize workflow assets after workspace reload", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=RELEASE_LOCK, concurrency=ConcurrencyMode.SERIALIZE)
     def on_workspace_reloaded(self, ctx: TaskContext) -> None:
+        self._region_cache.clear()
         self._module_vfs_cache.clear()
         self._compile_cache.clear()
         with (
@@ -357,6 +359,7 @@ class AgentsWorkflowModule(Module):
     @task(name="on_module_removing", summary="Clean up materialized workflow assets on self-uninstall", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=RELEASE_LOCK, concurrency=ConcurrencyMode.SERIALIZE)
     def on_module_removing(self, req: Empty, ctx: TaskContext) -> None:
         _ = req
+        self._region_cache.clear()
         self._module_vfs_cache.clear()
         self._compile_cache.clear()
         cleanup_on_self_uninstall(ctx)

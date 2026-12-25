@@ -783,7 +783,17 @@ class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):
         # Second call hits disk cache with matching AST engine_fp
         query_markdown_regions_chunked(ctx, items)  # type: ignore[arg-type]
         self.assertEqual(rpc_calls, 1)
-        # Bumping module://ast/manifest.json invalidates disk cache
+        # Bumping module://ast/manifest.json invalidates both in-memory RegionCacheState and disk cache (W3-BUG-05)
+        from agents_workflow.ast_adapter import RegionCacheState, begin_region_cache_scope
+
+        state = RegionCacheState()
+        with begin_region_cache_scope(state):
+            query_markdown_regions_chunked(ctx, items)  # type: ignore[arg-type]
+        self.assertEqual(rpc_calls, 1)
         vfs_files["module://ast/manifest.json"] = b'{"version":"2.0.1"}'
-        query_markdown_regions_chunked(ctx, items)  # type: ignore[arg-type]
+        with begin_region_cache_scope(state):
+            query_markdown_regions_chunked(ctx, items)  # type: ignore[arg-type]
+        self.assertEqual(rpc_calls, 2)
+        with begin_region_cache_scope(state):
+            query_markdown_regions_chunked(ctx, items)  # type: ignore[arg-type]
         self.assertEqual(rpc_calls, 2)

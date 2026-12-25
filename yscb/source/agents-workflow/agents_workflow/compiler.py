@@ -1297,9 +1297,12 @@ def _compile_all_tiers(
         config_cache=s1_mctx.config_cache,
         phys_cache=s1_mctx.phys_cache,
         tasks_index_cache=s1_mctx.tasks_index_cache,
+        tasks_by_id_cache=s1_mctx.tasks_by_id_cache,
+        skill_subpath_cache=s1_mctx.skill_subpath_cache,
         cli_prefix_cache=s1_mctx.cli_prefix_cache,
         donor_uri_remap=donor_uri_remap,
         donor_tasks_index=donor_tasks_index,
+        included_uris=s1_mctx.included_uris,
     )
 
     compiled_skill_md_by_key: dict[tuple[str, str], str] = {}

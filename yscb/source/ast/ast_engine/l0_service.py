@@ -54,6 +54,8 @@ def _strip_dot_slash(path_str: str) -> str:
 
 def _normalize_utf8_bytes(data: bytes) -> bytes:
     """Ensure bytes are valid UTF-8 once before parsing/slicing so byte spans always align."""
+    if data.isascii():
+        return data
     try:
         data.decode("utf-8")
         return data
@@ -200,7 +202,8 @@ class L0Service:
             orig_target_by_idx[idx] = item.target
             if raw_bytes_by_target is not None and item.target in raw_bytes_by_target:
                 norm_path = _strip_dot_slash(item.target)
-                source_bytes = raw_bytes_by_target[item.target]
+                raw_b = raw_bytes_by_target[item.target]
+                source_bytes = raw_b if raw_b.isascii() else _normalize_utf8_bytes(raw_b)
             else:
                 try:
                     norm_path, source_bytes = self._load_item_bytes(ctx, item)

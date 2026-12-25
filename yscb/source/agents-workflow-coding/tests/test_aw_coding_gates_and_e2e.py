@@ -900,3 +900,12 @@ class TestAwCodingGateUnit(LogicalTestFixture):
             "| core | PASS | 95 passed, 2 failed |\n"
         )
         self.assertIsNotNone(gates._verify_perf_review_sec1(bad_count))
+
+        # 5. W3-BUG-01: Data row containing '狀態' must NOT be misclassified as header or pass FAILED
+        data_row_with_status_word = (
+            "| Suite | 說明 | 狀態 |\n"
+            "| :--- | :--- | :--- |\n"
+            "| core | 狀態機回歸 | FAILED |\n"
+            "| dev | 全量檢查 | FAILED |\n"
+        )
+        self.assertIsNotNone(gates._verify_perf_review_sec1(data_row_with_status_word))

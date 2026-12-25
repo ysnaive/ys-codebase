@@ -1139,19 +1139,32 @@ def _verify_perf_review_sec1(sec1_text: str) -> Optional[str]:
         return "§1 final regression verification evidence is empty."
     evidence_count = 0
     status_col_indices: Optional[tuple[int, ...]] = None
-    for ln in lines:
+    in_table_body = False
+    n_lines = len(lines)
+    for line_idx, ln in enumerate(lines):
         if ln.startswith("|") and ln.endswith("|") and len(ln) > 2:
             cells = [c.strip() for c in _UNESCAPED_PIPE_RE.split(ln[1:-1])]
             if all(_TABLE_SEP_CELL_RE.match(c) is not None for c in cells if c):
+                in_table_body = True
                 continue
-            if any(h in ln for h in ("執行狀態", "測試編號", "狀態")) or (
-                cells and cells[0].lower() in ("id", "check", "suite", "module", "模組", "項目")
-            ):
-                matched_cols = tuple(
-                    idx for idx, hdr in enumerate(cells) if _PERF_STATUS_COL_HEADER_RE.search(hdr) is not None
+            if not in_table_body:
+                next_is_sep = False
+                if line_idx + 1 < n_lines:
+                    nxt = lines[line_idx + 1]
+                    if nxt.startswith("|") and nxt.endswith("|") and len(nxt) > 2:
+                        nxt_cells = [c.strip() for c in _UNESCAPED_PIPE_RE.split(nxt[1:-1])]
+                        next_is_sep = all(_TABLE_SEP_CELL_RE.match(c) is not None for c in nxt_cells if c)
+                is_header = next_is_sep or (
+                    any(h in ln for h in ("執行狀態", "測試編號"))
+                    or (bool(cells) and cells[0].lower() in ("id", "check", "suite", "module", "模組", "項目"))
                 )
-                status_col_indices = matched_cols if matched_cols else None
-                continue
+                if is_header:
+                    matched_cols = tuple(
+                        idx for idx, hdr in enumerate(cells) if _PERF_STATUS_COL_HEADER_RE.search(hdr) is not None
+                    )
+                    status_col_indices = matched_cols if matched_cols else None
+                    continue
+                in_table_body = True
             if any(c.strip().strip("-— ") for c in cells):
                 evidence_count += 1
             for idx, cell in enumerate(cells):
@@ -1160,12 +1173,11 @@ def _verify_perf_review_sec1(sec1_text: str) -> Optional[str]:
                     continue
                 if _PERF_NONZERO_FAIL_RE.search(val) is not None:
                     return f"§1 final regression evidence contains unresolved status cell '{val}'."
-                check_status_word = (
-                    status_col_indices is None or idx in status_col_indices
-                )
+                check_status_word = status_col_indices is None or idx in status_col_indices
                 if check_status_word and _has_unresolved_regression_marker(val):
                     return f"§1 final regression evidence contains unresolved status cell '{val}'."
             continue
+        in_table_body = False
         status_col_indices = None
         if _EMPTY_FIELD_LINE_RE.match(ln) is not None:
             continue

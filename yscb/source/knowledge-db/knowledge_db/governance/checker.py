@@ -338,9 +338,15 @@ def _batch_resolve_direct_members(
             spec = spec_by_selector.get(item.selector)
             if spec is None:
                 continue
-            t_fp, _t_fqn, member_head = spec
+            t_fp, t_fqn, member_head = spec
+            exact_fqns = (f"{t_fqn}.{member_head}", f"{t_fqn}::{member_head}")
             cands = (*item.targets, *item.ambiguous_candidates)
-            if any(_strip_leading_dot_slash(c.file_path) == t_fp and c.name == member_head for c in cands):
+            if any(
+                _strip_leading_dot_slash(c.file_path) == t_fp
+                and c.name == member_head
+                and c.fqn in exact_fqns
+                for c in cands
+            ):
                 hits.add(spec)
     return (frozenset(hits), True)
 

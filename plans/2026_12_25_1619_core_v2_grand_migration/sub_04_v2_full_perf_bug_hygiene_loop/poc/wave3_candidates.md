@@ -1,0 +1,34 @@
+# Wave 3 Merged Candidate Dossier (For Independent Blind False-Positive Review)
+
+## A. Performance Candidates (W3-P1–W3-P8)
+- **W3-P1 [Exit A]** `core` `vfs/scoped.py:1788-1812`, `vfs/mount.py:846-862`:
+  - `ScopedVfs.resolve_caller_uri` runs 4× redundant symlink/realpath walks (~54 `lstat`s/call = 106ms for 392 files). Skip `_assert_no_uncollapsed_raw_symlink` when `raw_joined == norm_raw`, pass `caller_verified_no_symlink` / precomputed covering mounts to `iter_covering_mounts` & read permission checks, reuse `target_hp` on reverse-mounted URI. Est. -70–85ms (`06_ast_grep`: -11–13%) & -65–75ms (`04_ast_cold_index`).
+- **W3-P2 [Exit A]** `agents-workflow` `compiler.py:943-1055`, `dev_validator.py:368-375`, `ast_adapter.py:194,219-232`:
+  - `dev check --all` runs 5× full workspace compiles (~450ms) because `donor_overlay` misses `CompileBundleCache`, AND `begin_region_cache_scope` resets `_DISK_HYDRATED_IDS_VAR` re-parsing 407KB `md_region_cache.json` 5× + hashing `engine_fp` 35×. Add exact content-equivalence normalization (`donor_overlay -> None` when donor's `contributes/agents-workflow.json`, `tasks.index.json`, and all donor-referenced files/dirs match installed `module://<mod_id>/`), plus persistent hydrated-`engine_fp` marker on module-owned region cache state. Est. -350–450ms (`03_dev_check_all_cold`: -17–22%).
+- **W3-P3 [Exit A]** `core` `storage/database.py:284-288,1025-1032`:
+  - `WriteTransaction.executemany` copies 105k already-tuple rows via per-row generator (`193ms -> 51ms`, -142ms on `04_ast_cold_index`). Inline exact-type validation loop preserving `bool`/`int64`/`math.isfinite`/UTF-8 surrogate checks and pass `param_seq` directly when all rows are `tuple`.
+- **W3-P4 [Exit A]** `ast` `treesitter_driver.py:575-715`, `engine.py:114-160`, `hashing.py:92-128,328-415`, `sync_engine.py:424`:
+  - (1) Fast-path `call.site` (80% of 95k matches) & single-line `Span` in `parse_file` (-150–200ms); (2) skip `_read_space_dirty_counts` when `force_sync=True` (eliminates duplicate `core.space.diff` RPC, -75–100ms); (3) `_EMPTY_SPAN_QUERY` sentinel for Markdown/0-comment grammars (-18ms) + pre-normalize code gaps once per file (-35ms); (4) `prelinked_full_rebuild = full_rebuild and (is_cold_db or not req.spaces)` when DB is truly empty. Est. -280–360ms on `04_ast_cold_index`.
+- **W3-P5 [Exit A]** `dev/module_entry.py:48-65` & `agents-workflow/{module_entry,plan_groups}.py`:
+  - Defer heavy implementation imports (`releaser`/`tester`/`builder`/`scaffold` in `dev`; `plan_engine`/`backlog`/`builtins_plan_hooks`/`markdown_verifier`/`releaser` in `aw` via thin `_cli_dtos.py`) into `@task` bodies while keeping all `@task` DTO signatures top-level. Est. -120–140ms on `03_dev_check_all_cold`.
+- **W3-P6 [Exit A]** `knowledge-db` `coordinator.py:72-115`, `repository.py:290-295`, `checker.py:1305-1325`:
+  - Skip redundant `ctx.spaces.scan` on doc spaces already scanned by `AST_CATCH_UP_SYNC_REF`; make `stamp_docs_check_gen` no-op when watermarks unchanged; exclude non-code extensions (`.json`, `.tmpl`, `.md`, etc.) from Phase-1 `candidate_files` (avoids 21 `LIKE` table scans) & reuse `parsed_meta_by_doc`. Est. -30–45ms on `09_kdb_docs_check_warm`.
+- **W3-P7 [Exit B]** `core` cold bootstrap eager imports (`installer` 102ms, `daemon` 66ms, `packaging.env` 35ms; requires `_ALLOWED_PEP562_FACADE_INITS` change -> defer to `deferred_audit.md`).
+- **W3-P8 [Exit B]** `ast.sdk.QueryNodesInput.names` filter for `kdb` Phase-1 (-100–110ms on `09_kdb_docs_check_warm`; changes Public SDK DTO -> defer to `deferred_audit.md`).
+
+## B. Bug Candidates (W3-BUG-01–W3-BUG-05)
+- **W3-BUG-01 [P1]** `agents-workflow-coding/gates.py:1147-1156` (Wave 2 regression): `_verify_perf_review_sec1` checks `"狀態" in ln` on EVERY table row, so a data row like `| core | 狀態機回歸 | FAILED |` is misclassified as a header, skipped, and overwrites `status_col_indices`, letting subsequent `FAILED` rows pass! Fix: track `in_table_body` structurally around `| --- |` separator.
+- **W3-BUG-02 [P1]** `agents-workflow/compiler.py:1286-1305,1401` (pre-existing): `final_mctx` omits `included_uris=s1_mctx.included_uris`, silently dropping all `@{include}` URIs from standards, templates, skill references, and Tier-1 entry files -> `aw release` short-circuit ignores edits to those included fragments.
+- **W3-BUG-03 [P2]** `ast/ast_engine/l0_service.py:201-203` (Wave 2 regression): `raw_bytes_by_target` bypasses `_normalize_utf8_bytes()`, causing L1/L0 byte-span & `content_hash` mismatch on non-UTF-8 files. Fix: `raw_b if raw_b.isascii() else _normalize_utf8_bytes(raw_b)`.
+- **W3-BUG-04 [P2]** `knowledge-db/governance/checker.py:341-345` (Wave 2 regression): `_batch_resolve_direct_members` discards `t_fqn`, letting AST Tier-2 suffix match (`Outer.Foo.m` for `Foo.m`) falsely suppress `D4_STALE_MEMBER_REF`. Fix: require `c.fqn in (f"{t_fqn}.{member_head}", f"{t_fqn}::{member_head}")`.
+- **W3-BUG-05 [P2]** `agents-workflow/module_entry.py:332,344,360` + `ast_adapter.py:224-292` (Wave 2 incomplete fix): `AgentsWorkflowModule._region_cache` is never cleared on `WORKSPACE_RELOADED_EVENT`/`CONFIG_CHANGED_EVENT`, serving stale AST regions and poisoning disk cache under the new `engine_fp`.
+
+## C. Code Hygiene Candidates (W3-H-01–W3-H-08)
+- **W3-H-01** `ast/ast_engine/store.py:980-1058` vs `1562-1641` (~52L): extract `_assemble_link_file_records` and reuse `_row_to_link_symbol_header`.
+- **W3-H-02** `agents-workflow-coding/gates.py:852-969` vs `1231-1317` (~60L): extract `_evaluate_dual_verdict_signoff` for identical §4 sign-off state machines.
+- **W3-H-03** `core/filesystem/space/registry.py:1642-1752` vs `2205-2310` (~75–80L): unify `_matches_space_fast_walked` and `_matches_space_fast_recursive` behind `_matches_space_fast_impl`.
+- **W3-H-04** `ast/ast_engine/sync_engine.py:568-602` vs `637-671` (~30L): extract `_link_and_write_dirty_edges` for `body_only` vs `use_non_code_fast`.
+- **W3-H-05** `agents-workflow/plan_engine.py:960-994` vs `997-1037` (~32L): unify `run_plan_add` and `run_plan_insert` via `_mutate_plan_steps`.
+- **W3-H-06** `agents-workflow/compiler.py:762-793` vs `796-826` (~25L): unify `_read_dir_children_text` and `_read_dir_children_bytes`.
+- **W3-H-07** `core/metadata/config/matrix.py:1880-1952` vs `1976-2032` (~35L): extract `_validate_and_persist_layer_locked` in `ConfigStore`.
+- **W3-H-08** (~15L bundle): write-only `_SdkChildDispatcherPool._parent_host/_parent_root` (`lazy_sessions.py:443,446`) & `_FallbackSdkChildDispatcherPool._parent_root` (`sdk/client.py:798`); dead internal properties `SpcCompiledRuleSet.is_empty` (`space/rules.py:786`) & `CompiledWorkspaceBundle.has_errors` (`compiler.py:118`); narrow `except Exception:` in `kdb/module_entry.py:186`; tighten `test_metadata_packaging.py:4332-4335`, unindent `if True:` in `_cli_e2e_suite.py:9873`, remove unused imports `test_testing_kit.py:9` (`time`) & `_runtime_daemon_suite.py:45` (`WorkerProcessSnapshot`).

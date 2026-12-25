@@ -640,6 +640,24 @@ class TestGovernanceUnit(LogicalTestFixture):
         self.assertEqual(p2_out.warn_count, 0)
         self.assertEqual(set(full_query_files), {"src/m00.py", "src/base.py"})
 
+        # 4. W3-BUG-04: _batch_resolve_direct_members must reject Tier-2 suffix match (Outer.Foo.m != Foo.m)
+        nested_m = SymbolNode("src/a.py::Outer.Foo.stale", "stale", ("Outer", "Foo"), "Outer.Foo.stale", "method", "python", sp)
+
+        class _SuffixCtx:
+            def call(self, _ref: object, payload: object) -> TaskOutcome[object]:
+                sels = payload.selectors  # type: ignore[attr-defined]
+                return TaskOutcome(
+                    ok=True,
+                    value=ResolveOutput(
+                        5, False, 0,
+                        tuple(ResolvedSelectorItem(s, ResolutionStatus.RESOLVED, targets=(nested_m,)) for s in sels),
+                    ),
+                )
+
+        hits, ok_flag = checker_mod._batch_resolve_direct_members(_SuffixCtx(), [("src/a.py", "Foo", ".", "stale")])
+        self.assertTrue(ok_flag)
+        self.assertEqual(hits, frozenset())
+
 
 class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
     """End-to-end verification of 9 compiled CLI tasks, lexicon, D1-D4 inline-code immunity, and gate_sync_docs."""

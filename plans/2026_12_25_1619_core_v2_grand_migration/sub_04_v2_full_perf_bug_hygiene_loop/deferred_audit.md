@@ -17,6 +17,9 @@
 | **DA-04** | 啟動效能 (`W2-B1`) | `core/foundation/__init__.py` | 允許 `core.foundation` 使用 PEP 562 延遲載入 `proc`/`profiler`（消除每次 CLI 預載 `subprocess`/`tracemalloc`/`pickle`） | `test_core_architecture.py` 刻意將 `core/foundation/__init__.py` 排除於 `_ALLOWED_PEP562_FACADE_INITS` 之外 | 高收益（每次 CLI -55~65ms / -13–15%）；須開發者拍板放寬門面規則 |
 | **DA-05** | 公開介面清理 (`W2-H-03`) | `core.surface.cli.detect_caller_mode` | `detect_caller_mode` 在全倉 0 呼叫者，但匯出於 `core.surface.cli.__all__` | 移除公開門面符號屬潛在外部相容性異動 | 零效能收益；低風險但屬公開符號移除 |
 | **DA-06** | 跨子包微克隆 (`W2-H-10`) | `profiler.py`↔`wire.py`、`fs/atomic.py`↔`config/snapshot.py`、`env/pool.py`↔`provider_adapter.py` | 3 組 9–20 行跨子包小輔助函式重複（其中 `atomic.py` 與 `snapshot.py` 重試參數不同） | 跨子包共享須擴充 `core.foundation`/`fs`/`env` 之 `__all__`（其中 `foundation.__all__` 與 `docs/core/foundation.md` 對齊） | 低收益 vs 擴張公開門面表面積，建議維持現狀 |
+| **DA-07** | 冷啟動效能 (`W3-P7`) | `core/packaging/{installer,env}/__init__.py`、`core/execution/daemon/__init__.py`、`core/surface/bootstrap/__init__.py` | `WorkspaceKernelFactory` 冷匯入即預載 `installer` (102ms)、`daemon` (66ms)、`packaging.env` (35ms) | 須修改 `test_core_architecture.py` `_ALLOWED_PEP562_FACADE_INITS` 白名單放行四處 PEP 562 門面 | 高收益（`02_status_cold` -170~220ms / -16–21%，`03_dev_check` -8–11%）；建議與 `DA-04` 併案評估 |
+| **DA-08** | Public SDK 擴展 (`W3-P8`) | `yscb.ast.sdk.QueryNodesInput` (`names` 過濾欄) | `kdb docs check` Phase-1 查詢 197 檔回傳 866 個型別節點（619KB / 118ms），若加 `names` 過濾僅回 84 筆（61KB / 12ms，9.5× 快） | 變更凍結 Public SDK DTO `QueryNodesInput` 欄位簽名 | 高收益（`09_kdb_docs_check_warm` 再降 -100~110ms / -13–14%）；建議後續小版擴充 SDK 時採納 |
+| **DA-09** | Public SDK 擴展 (`W3-P6 Part 1`) | `yscb.ast.sdk.SyncOutput`（回報已掃描空間集） | `kdb docs check` 觸發 `AST_CATCH_UP_SYNC_REF` 後無法得知 AST 已掃描哪些空間，仍須重掃文檔空間 (~15-20ms) | 若無 `SyncOutput` 明確回報已掃空間，跳過 `ctx.spaces.scan` 會漏掃 KDB 獨有空間 | 中低收益（-15~20ms）；建議與 `DA-08` 一併納入後續 AST SDK 擴容評估 |
 
 ---
 
@@ -57,3 +60,21 @@
 - **實測瓶頸證據**：每組僅 9–20 行（`atomic.py` 6×10ms 與 `snapshot.py` 8×15ms 參數本就不同）。
 - **為何觸及不變性（Exit B 依據）**：`_verify_cross_package_public_exports` 要求跨子包引用必須擴充目標子包 `__all__`（含受文檔鎖定之 `core.foundation.__all__`）。
 - **建議後續處置**：收益遠小於公開門面膨脹成本，建議維持現狀。
+
+### DA-07：冷啟動子包 PEP 562 惰性匯入 (`W3-P7`)
+- **目標模組 / 符號**：`core/packaging/installer/__init__.py`、`core/packaging/env/__init__.py`、`core/execution/daemon/__init__.py`、`core/surface/bootstrap/{__init__,factory}.py`
+- **實測瓶頸證據**：Wave 3 `-X importtime` 實測 `from core.surface.bootstrap import WorkspaceKernelFactory` 耗 525.4ms，其中 `installer`（102.5ms）、`daemon.service`（66ms）與 `packaging.env`（34.8ms）於所有 `--cold` 唯讀指令皆未被使用。
+- **為何觸及不變性（Exit B 依據）**：須修改 `test_core_architecture.py` `_ALLOWED_PEP562_FACADE_INITS` 白名單。
+- **建議後續處置**：強烈推薦與 `DA-04` 合併立項，預期讓 `--cold` 全家桶再降 220–280ms。
+
+### DA-08：`ast.sdk.QueryNodesInput.names` 精確名稱集合下推 (`W3-P8`)
+- **目標模組 / 符號**：`yscb/source/ast/sdk.py::QueryNodesInput`、`yscb/source/ast/ast_engine/engine.py`、`yscb/source/knowledge-db/knowledge_db/governance/checker.py`
+- **實測瓶頸證據**：Wave 3 實測 `09_kdb_docs_check_warm` Phase-1 傳送 866 個型別節點（619KB JSON / 118.4ms），若以已知 233 個反引號前綴下推 SQL `s.name IN (...)` 僅回 84 筆（61KB / 12.4ms，9.5× 加速）。
+- **為何觸及不變性（Exit B 依據）**：修改凍結 Public SDK DTO `QueryNodesInput`。
+- **建議後續處置**：推薦於下一輪 AST 2.1 SDK 擴容時新增選配 `names: tuple[str, ...] = ()`（向後相容）。
+
+### DA-09：`ast.sdk.SyncOutput` 回報已掃描空間以消除 KDB 重掃 (`W3-P6 Part 1`)
+- **目標模組 / 符號**：`yscb/source/ast/sdk.py::SyncOutput`、`yscb/source/knowledge-db/knowledge_db/sync/coordinator.py`
+- **實測瓶頸證據**：`docs_check` 呼叫 `AST_CATCH_UP_SYNC_REF` 後再掃描文檔空間多耗 ~15–20ms；因 `SyncOutput` 未揭露已掃空間清單，盲目跳過將導致 KDB 獨有空間漏掃。
+- **為何觸及不變性（Exit B 依據）**：擴充 `SyncOutput` 公開 DTO 欄位。
+- **建議後續處置**：與 `DA-08` 一併納入後續 AST SDK 擴容評估。

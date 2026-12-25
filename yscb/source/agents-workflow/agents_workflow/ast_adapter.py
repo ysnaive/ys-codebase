@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 from typing import Final, Optional
@@ -56,12 +56,26 @@ def _compute_ast_engine_fp(ctx: TaskContext) -> str:
 
 _RegionCacheEntry = tuple[str, tuple[SyntaxRegion, ...]]
 _RegionCacheMap = dict[tuple[str, tuple[str, ...]], _RegionCacheEntry]
-_REGION_CACHE_VAR: Final[ContextVar[Optional[_RegionCacheMap]]] = ContextVar(
+
+
+@dataclass(slots=True)
+class RegionCacheState:
+    """Instance-owned Markdown region cache with engine-fingerprint hydration tracking."""
+
+    entries: _RegionCacheMap = field(default_factory=dict)
+    hydrated_engine_fp: Optional[str] = None
+
+    def clear(self) -> None:
+        self.entries.clear()
+        self.hydrated_engine_fp = None
+
+
+_REGION_CACHE_VAR: Final[ContextVar[Optional[RegionCacheState]]] = ContextVar(
     "aw_markdown_region_cache",
     default=None,
 )
-_DISK_HYDRATED_IDS_VAR: Final[ContextVar[Optional[set[int]]]] = ContextVar(
-    "aw_markdown_region_disk_hydrated",
+_SCOPE_ENGINE_FP_VAR: Final[ContextVar[Optional[str]]] = ContextVar(
+    "aw_markdown_region_scope_fp",
     default=None,
 )
 
@@ -183,25 +197,30 @@ def _save_disk_region_cache(ctx: TaskContext, source: _RegionCacheMap, engine_fp
 
 @contextmanager
 def begin_region_cache_scope(
-    backing: Optional[_RegionCacheMap] = None,
+    backing: Optional[RegionCacheState | _RegionCacheMap] = None,
 ) -> Iterator[_RegionCacheMap]:
     """Open a per-invocation (or caller-backed bounded) Markdown region cache keyed by (sha256(content), kinds).
 
-    Nested scopes reuse the active cache map so multi-step checks (e.g. `run_plan_check`)
+    Nested scopes reuse the active cache state so multi-step checks (e.g. `run_plan_check`)
     deduplicate identical Markdown documents and templates across all steps without leaking
     state across invocations.
     """
     existing = _REGION_CACHE_VAR.get()
     if existing is not None:
-        yield existing
+        yield existing.entries
         return
-    cache: _RegionCacheMap = backing if backing is not None else {}
-    token = _REGION_CACHE_VAR.set(cache)
-    htoken = _DISK_HYDRATED_IDS_VAR.set(set())
+    if isinstance(backing, RegionCacheState):
+        state = backing
+    elif backing is not None:
+        state = RegionCacheState(entries=backing)
+    else:
+        state = RegionCacheState()
+    token = _REGION_CACHE_VAR.set(state)
+    fp_token = _SCOPE_ENGINE_FP_VAR.set(None)
     try:
-        yield cache
+        yield state.entries
     finally:
-        _DISK_HYDRATED_IDS_VAR.reset(htoken)
+        _SCOPE_ENGINE_FP_VAR.reset(fp_token)
         _REGION_CACHE_VAR.reset(token)
 
 
@@ -222,18 +241,25 @@ def query_markdown_regions_chunked(
     """Batch-query AST built-in Markdown regions while honoring AstConfig.max_batch_size."""
     if not items:
         return {}
-    scoped_cache = _REGION_CACHE_VAR.get()
+    scoped_state = _REGION_CACHE_VAR.get()
     out: dict[str, FileRegionsResult] = {}
-    engine_fp = _compute_ast_engine_fp(ctx)
-    if scoped_cache is None:
+    if scoped_state is None:
+        engine_fp = _compute_ast_engine_fp(ctx)
         cache: _RegionCacheMap = {}
         _load_disk_region_cache(ctx, cache, engine_fp)
     else:
-        cache = scoped_cache
-        hydrated_ids = _DISK_HYDRATED_IDS_VAR.get()
-        if hydrated_ids is not None and id(cache) not in hydrated_ids:
-            hydrated_ids.add(id(cache))
-            _load_disk_region_cache(ctx, cache, engine_fp)
+        cached_fp = _SCOPE_ENGINE_FP_VAR.get()
+        if cached_fp is None:
+            engine_fp = _compute_ast_engine_fp(ctx)
+            _SCOPE_ENGINE_FP_VAR.set(engine_fp)
+        else:
+            engine_fp = cached_fp
+        if scoped_state.hydrated_engine_fp != engine_fp:
+            if scoped_state.hydrated_engine_fp is not None:
+                scoped_state.entries.clear()
+            _load_disk_region_cache(ctx, scoped_state.entries, engine_fp)
+            scoped_state.hydrated_engine_fp = engine_fp
+        cache = scoped_state.entries
 
     kinds_key = tuple(kinds)
     pending_by_key: dict[tuple[str, tuple[str, ...]], list[MarkdownRegionItem]] = {}
