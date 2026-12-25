@@ -435,9 +435,6 @@ def sync_index(
         cur_wms = r_init.list_watermarks()
         prev_cfg_hash = store.get_meta(r_init, _META_CONFIG_HASH_KEY)
         db_has_zero_files = r_init.query_one("SELECT 1 FROM files LIMIT 1") is None
-        for sp_id in target_spaces:
-            rows_sp = r_init.query_all("SELECT file_path FROM file_spaces WHERE space_key = ?", (sp_id,))
-            existing_by_space[sp_id] = {str(r[0]) for r in rows_sp}
     is_cold_db = cur_gen == 0 or not cur_wms
     config_changed = prev_cfg_hash is not None and prev_cfg_hash != cur_cfg_hash
     full_rebuild = req.rebuild or is_cold_db or config_changed
@@ -501,6 +498,10 @@ def sync_index(
             space_to_gen[sp_id] = int(batch.to_gen.value)
             abs_by_rel: dict[str, object] = {}
             if int(batch.from_gen.value) == 0:
+                if sp_id not in existing_by_space:
+                    with db.read_snapshot() as r_sp:
+                        rows_sp = r_sp.query_all("SELECT file_path FROM file_spaces WHERE space_key = ?", (sp_id,))
+                        existing_by_space[sp_id] = {str(r[0]) for r in rows_sp}
                 present_in_space: set[str] = set()
                 for entry in ctx.spaces.list_files(sp_id):
                     rel = str(entry.rel_path).replace("\\", "/")
@@ -527,7 +528,8 @@ def sync_index(
 
     if not full_rebuild and not added_set and not modified_set and not deleted_by_space:
         for b in ack_batches:
-            ctx.spaces.ack_cursor(b, consumer=_CONSUMER_ID)
+            if b.from_gen != b.to_gen:
+                ctx.spaces.ack_cursor(b, consumer=_CONSUMER_ID)
         lagging_wms: list[tuple[str, str]] = []
         with db.read_snapshot() as r_noop:
             gen_now = int(r_noop.committed_gen().value)

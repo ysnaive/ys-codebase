@@ -417,19 +417,6 @@ def graph_to_link_record(
                 _walk(nd.children, nd.id)
 
     _walk(graph.root_nodes, None)
-    raw_edges = tuple(
-        LinkRawEdge(
-            edge_ord=idx,
-            source_id=e.source_id,
-            target_expr=e.target_expr,
-            kind=e.kind,
-            is_code_edge=(is_code_domain and e.kind != EdgeKind.REFERENCES),
-            span=e.span,
-            arg_count=e.arg_count,
-            snippet=e.snippet,
-        )
-        for idx, e in enumerate(graph.outgoing_edges)
-    )
     return LinkFileRecord(
         file_path=graph.file_path,
         space_key=space_key,
@@ -440,7 +427,8 @@ def graph_to_link_record(
         exported_names=graph.exported_names,
         imports=graph.imports,
         symbols=tuple(headers),
-        raw_edges=raw_edges,
+        raw_edges=(),
+        outgoing_edges=graph.outgoing_edges,
     )
 
 

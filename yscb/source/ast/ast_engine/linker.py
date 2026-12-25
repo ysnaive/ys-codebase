@@ -15,7 +15,6 @@ from .link_types import (
     FoldedGroupRow,
     ImportBindingRow,
     LinkFileRecord,
-    LinkRawEdge,
     LinkSymbolHeader,
     ResolvedEdgeRow,
     LinkOutcome,
@@ -734,7 +733,9 @@ def _is_named_symbol_import(b: ImportBindingRow, idx: _WorkspaceIndex) -> bool:
 
 def _resolve_single_edge(
     file_rec: LinkFileRecord,
-    edge: LinkRawEdge,
+    target_expr: str,
+    edge_kind: EdgeKind,
+    arg_count: Optional[int],
     idx: _WorkspaceIndex,
     bindings: Mapping[str, ImportBindingRow],
     hierarchy: _TypeHierarchyContext,
@@ -746,36 +747,44 @@ def _resolve_single_edge(
     ref_resolve_cache: Optional[dict[tuple[str, str, int], Optional[str]]] = None,
 ) -> tuple[ResolutionStatus, tuple[str, ...]]:
     """Pass 4: 4-tier lexical / type+MRO+field / import / global-or-anchor waterfall."""
-    raw_expr = edge.target_expr.strip().replace("?.", ".").replace("->", ".")
-    expr = _strip_generic_type_args(raw_expr)
-    if not expr:
-        return (ResolutionStatus.UNRESOLVED, ())
+    is_simple_ident = target_expr.isidentifier()
+    if is_simple_ident:
+        expr = target_expr
+    else:
+        raw_expr = target_expr.strip().replace("?.", ".").replace("->", ".")
+        expr = _strip_generic_type_args(raw_expr)
+        if not expr:
+            return (ResolutionStatus.UNRESOLVED, ())
 
     # Base class edge (INHERITS / IMPLEMENTS)
-    if edge.kind in (EdgeKind.INHERITS, EdgeKind.IMPLEMENTS):
+    if edge_kind in (EdgeKind.INHERITS, EdgeKind.IMPLEMENTS):
         t_id = _resolve_type_name(expr, file_rec.file_path, idx, bindings)
         if t_id is not None:
             return (ResolutionStatus.RESOLVED, (t_id,))
         return (ResolutionStatus.EXTERNAL, ())
 
-    # File-anchor or Markdown relative link reference (e.g. ./vfs.md#L10 or path#Symbol)
-    if edge.kind == EdgeKind.REFERENCES and ("/" in expr or "#" in expr):
-        path_part, anchor = (expr.split("#", 1) if "#" in expr else (expr, ""))
-        if path_part:
-            cand_f = _resolve_module_file(
-                file_rec.file_path, path_part, 1, idx, (), (), resolve_cache=ref_resolve_cache
-            )
-            if cand_f is not None:
-                if anchor and not anchor.lstrip("L").split("-", 1)[0].isdigit():
-                    by_f = idx.syms_by_file_fqn.get((cand_f, anchor)) or idx.syms_by_file_name.get((cand_f, anchor))
-                    if by_f:
-                        return _disambiguate_candidates(by_f, edge.arg_count)
-                return (ResolutionStatus.RESOLVED, (f"{cand_f}::__file__",))
+    if is_simple_ident:
+        norm_expr = expr
+        parts = [expr]
+    else:
+        # File-anchor or Markdown relative link reference (e.g. ./vfs.md#L10 or path#Symbol)
+        if edge_kind == EdgeKind.REFERENCES and ("/" in expr or "#" in expr):
+            path_part, anchor = (expr.split("#", 1) if "#" in expr else (expr, ""))
+            if path_part:
+                cand_f = _resolve_module_file(
+                    file_rec.file_path, path_part, 1, idx, (), (), resolve_cache=ref_resolve_cache
+                )
+                if cand_f is not None:
+                    if anchor and not anchor.lstrip("L").split("-", 1)[0].isdigit():
+                        by_f = idx.syms_by_file_fqn.get((cand_f, anchor)) or idx.syms_by_file_name.get((cand_f, anchor))
+                        if by_f:
+                            return _disambiguate_candidates(by_f, arg_count)
+                    return (ResolutionStatus.RESOLVED, (f"{cand_f}::__file__",))
 
-    norm_expr = expr.replace("::", ".")
-    parts = [p.strip() for p in norm_expr.split(".") if p.strip()]
-    if not parts:
-        return (ResolutionStatus.UNRESOLVED, ())
+        norm_expr = expr.replace("::", ".") if "::" in expr else expr
+        parts = [p.strip() for p in norm_expr.split(".") if p.strip()]
+        if not parts:
+            return (ResolutionStatus.UNRESOLVED, ())
 
     # Tier 2 (explicit receiver: self.m / self.field.m / super.m)
     if len(parts) >= 2 and enc_type is not None:
@@ -784,17 +793,17 @@ def _resolve_single_edge(
             if len(parts) == 2:
                 found = _lookup_member_on_type(enc_type, parts[1], idx, hierarchy, partial_peers, include_self=True)
                 if found:
-                    return _disambiguate_candidates(found, edge.arg_count)
+                    return _disambiguate_candidates(found, arg_count)
             elif len(parts) == 3:
                 f_type = hierarchy.field_types.get((enc_type, parts[1]))
                 if f_type is not None:
                     found = _lookup_member_on_type(f_type, parts[2], idx, hierarchy, partial_peers, include_self=True)
                     if found:
-                        return _disambiguate_candidates(found, edge.arg_count)
+                        return _disambiguate_candidates(found, arg_count)
         elif head in super_aliases and len(parts) == 2:
             found = _lookup_member_on_type(enc_type, parts[1], idx, hierarchy, partial_peers, include_self=False)
             if found:
-                return _disambiguate_candidates(found, edge.arg_count)
+                return _disambiguate_candidates(found, arg_count)
 
     # Tier 1 (same-file lexical scope / enclosing type implicit member)
     if len(parts) == 1:
@@ -802,14 +811,14 @@ def _resolve_single_edge(
         if enc_type is not None:
             found = _lookup_member_on_type(enc_type, name, idx, hierarchy, partial_peers, include_self=True)
             if found:
-                return _disambiguate_candidates(found, edge.arg_count)
+                return _disambiguate_candidates(found, arg_count)
         local_hits = idx.syms_by_file_name.get((file_rec.file_path, name), [])
         if local_hits:
-            return _disambiguate_candidates(local_hits, edge.arg_count)
+            return _disambiguate_candidates(local_hits, arg_count)
     else:
         local_fqn = idx.syms_by_file_fqn.get((file_rec.file_path, expr), []) or idx.syms_by_file_fqn.get((file_rec.file_path, norm_expr), [])
         if local_fqn:
-            return _disambiguate_candidates(local_fqn, edge.arg_count)
+            return _disambiguate_candidates(local_fqn, arg_count)
 
     # Tier 3 (Pass 2 import_bindings)
     head = parts[0]
@@ -819,7 +828,7 @@ def _resolve_single_edge(
             return (ResolutionStatus.EXTERNAL, ())
         if len(parts) == 1 and b.target_ids:
             cands = [idx.sym_by_id[tid] for tid in b.target_ids if tid in idx.sym_by_id]
-            return _disambiguate_candidates(cands, edge.arg_count)
+            return _disambiguate_candidates(cands, arg_count)
         if len(parts) >= 2:
             is_named_sym = _is_named_symbol_import(b, idx)
             if is_named_sym:
@@ -830,28 +839,28 @@ def _resolve_single_edge(
                         has_type_target = True
                         found = _lookup_member_on_type(tid, parts[1], idx, hierarchy, partial_peers, include_self=True)
                         if found:
-                            return _disambiguate_candidates(found, edge.arg_count)
+                            return _disambiguate_candidates(found, arg_count)
                 if has_type_target:
                     return (ResolutionStatus.UNRESOLVED, ())
             if b.target_file is not None:
                 sub_name = ".".join(parts[1:])
                 hits = idx.syms_by_file_fqn.get((b.target_file, sub_name)) or idx.syms_by_file_name.get((b.target_file, parts[-1]))
                 if hits:
-                    return _disambiguate_candidates(hits, edge.arg_count)
+                    return _disambiguate_candidates(hits, arg_count)
             if not is_named_sym:
                 for tid in b.target_ids:
                     t_sym = idx.sym_by_id.get(tid)
                     if t_sym is not None and t_sym.kind in _TYPE_KINDS:
                         found = _lookup_member_on_type(tid, parts[1], idx, hierarchy, partial_peers, include_self=True)
                         if found:
-                            return _disambiguate_candidates(found, edge.arg_count)
+                            return _disambiguate_candidates(found, arg_count)
 
     # Wildcard imports (pre-filtered & pre-indexed per file)
     for wl in active_wildcards:
         if wl.target_file is not None:
             hits = idx.syms_by_file_fqn.get((wl.target_file, norm_expr)) or idx.syms_by_file_name.get((wl.target_file, parts[-1]))
             if hits:
-                return _disambiguate_candidates(hits, edge.arg_count)
+                return _disambiguate_candidates(hits, arg_count)
         if wl.by_fqn or wl.by_name:
             f_hits = wl.by_fqn.get(norm_expr)
             n_hits = wl.by_name.get(parts[-1])
@@ -862,19 +871,19 @@ def _resolve_single_edge(
                     if s.symbol_id not in seen_wb:
                         seen_wb.add(s.symbol_id)
                         wb_hits.append(s)
-                return _disambiguate_candidates(wb_hits, edge.arg_count)
+                return _disambiguate_candidates(wb_hits, arg_count)
             wb_one = f_hits or n_hits
             if wb_one:
-                return _disambiguate_candidates(wb_one, edge.arg_count)
+                return _disambiguate_candidates(wb_one, arg_count)
 
     # Tier 4 (global FQN or unique symbol match; 2+ unrelated -> AMBIGUOUS)
     fqn_hits = idx.syms_by_fqn.get(expr) or idx.syms_by_fqn.get(norm_expr)
     if fqn_hits:
-        return _disambiguate_candidates(fqn_hits, edge.arg_count)
+        return _disambiguate_candidates(fqn_hits, arg_count)
     if len(parts) == 1:
         name_hits = idx.syms_by_name.get(parts[0], [])
         if name_hits:
-            return _disambiguate_candidates(name_hits, edge.arg_count)
+            return _disambiguate_candidates(name_hits, arg_count)
     else:
         dot_hits = idx.syms_by_dot_suffix.get(norm_expr)
         cpp_hits = idx.syms_by_cpp_suffix.get(expr)
@@ -885,10 +894,10 @@ def _resolve_single_edge(
                 if s.symbol_id not in seen_suf:
                     seen_suf.add(s.symbol_id)
                     suff_hits.append(s)
-            return _disambiguate_candidates(suff_hits, edge.arg_count)
+            return _disambiguate_candidates(suff_hits, arg_count)
         suff_one = dot_hits or cpp_hits
         if suff_one:
-            return _disambiguate_candidates(suff_one, edge.arg_count)
+            return _disambiguate_candidates(suff_one, arg_count)
     return (ResolutionStatus.UNRESOLVED, ())
 
 
@@ -921,20 +930,34 @@ def _expand_resolved_edges(
     active_wildcards = tuple(active_wl_list)
 
     enc_type_cache: dict[str, Optional[str]] = {}
-    call_cache: dict[tuple[str, EdgeKind, str, Optional[int]], tuple[ResolutionStatus, tuple[str, ...]]] = {}
+    call_cache: dict[tuple[Optional[str], EdgeKind, str, Optional[int]], tuple[ResolutionStatus, tuple[str, ...]]] = {}
     out: list[ResolvedEdgeRow] = []
-    for raw_e in file_rec.raw_edges:
-        c_key = (raw_e.source_id, raw_e.kind, raw_e.target_expr, raw_e.arg_count)
+    fp = file_rec.file_path
+    is_code_dom = file_rec.is_code_domain
+    if file_rec.outgoing_edges:
+        edge_iter = (
+            (e_ord, e.source_id, e.target_expr, e.kind, is_code_dom and e.kind != EdgeKind.REFERENCES, e.span, e.arg_count, e.snippet)
+            for e_ord, e in enumerate(file_rec.outgoing_edges)
+        )
+    else:
+        edge_iter = (
+            (re_.edge_ord, re_.source_id, re_.target_expr, re_.kind, re_.is_code_edge, re_.span, re_.arg_count, re_.snippet)
+            for re_ in file_rec.raw_edges
+        )
+    for edge_ord, src_id, t_expr, e_kind, is_code_e, e_span, e_arg_cnt, e_snip in edge_iter:
+        if src_id in enc_type_cache:
+            enc_type = enc_type_cache[src_id]
+        else:
+            enc_type = _enclosing_type_id(src_id, idx)
+            enc_type_cache[src_id] = enc_type
+        c_key = (enc_type, e_kind, t_expr, e_arg_cnt)
         cached_res = call_cache.get(c_key)
         if cached_res is None:
-            if raw_e.source_id in enc_type_cache:
-                enc_type = enc_type_cache[raw_e.source_id]
-            else:
-                enc_type = _enclosing_type_id(raw_e.source_id, idx)
-                enc_type_cache[raw_e.source_id] = enc_type
             cached_res = _resolve_single_edge(
                 file_rec,
-                raw_e,
+                t_expr,
+                e_kind,
+                e_arg_cnt,
                 idx,
                 bindings,
                 hierarchy,
@@ -950,9 +973,9 @@ def _expand_resolved_edges(
         if not target_ids:
             out.append(
                 ResolvedEdgeRow(
-                    file_rec.file_path, False, raw_e.edge_ord, 0, raw_e.source_id,
-                    None, None, raw_e.kind, raw_e.is_code_edge, raw_e.target_expr,
-                    raw_e.arg_count, status, raw_e.span, raw_e.snippet,
+                    fp, False, edge_ord, 0, src_id,
+                    None, None, e_kind, is_code_e, t_expr,
+                    e_arg_cnt, status, e_span, e_snip,
                 )
             )
             continue
@@ -960,9 +983,9 @@ def _expand_resolved_edges(
             t_file = tid.split("::", 1)[0] if "::" in tid else None
             out.append(
                 ResolvedEdgeRow(
-                    file_rec.file_path, False, raw_e.edge_ord, t_ord, raw_e.source_id,
-                    tid, t_file, raw_e.kind, raw_e.is_code_edge, raw_e.target_expr,
-                    raw_e.arg_count, status, raw_e.span, raw_e.snippet,
+                    fp, False, edge_ord, t_ord, src_id,
+                    tid, t_file, e_kind, is_code_e, t_expr,
+                    e_arg_cnt, status, e_span, e_snip,
                 )
             )
     out.extend(syn_edges)

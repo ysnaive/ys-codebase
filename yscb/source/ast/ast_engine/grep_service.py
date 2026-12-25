@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Final
+from typing import Final, Optional
 
-from core.surface.sdk import ErrorCode, TaskContext, YscbError
+from core.surface.sdk import ErrorCode, SemanticUri, TaskContext, YscbError
 
 from .models import GrepFileHit, GrepInput, GrepOutput, GrepPatternResult
 
@@ -67,6 +67,7 @@ def execute_space_grep(
     warnings: list[str] = list(space_warnings)
 
     uri_by_path: dict[str, str] = {}
+    dir_uri_cache: dict[str, Optional[SemanticUri]] = {}
     for sp_id in target_spaces:
         ctx.cancel_token.raise_if_cancelled()
         try:
@@ -84,8 +85,31 @@ def execute_space_grep(
                 continue
             if not _matches_ftypes(rel, ftypes) or not _matches_file_filters(rel, file_filters):
                 continue
+            abs_str = str(entry.abs_path)
+            norm_abs = abs_str.replace("\\", "/") if "\\" in abs_str else abs_str
+            sep_idx = norm_abs.rfind("/")
+            parent_dir = norm_abs[:sep_idx] if sep_idx > 0 else ""
+            fname = norm_abs[sep_idx + 1 :] if sep_idx >= 0 else ""
+            resolved_uri: Optional[str] = None
+            if parent_dir and fname:
+                if parent_dir in dir_uri_cache:
+                    dir_uri = dir_uri_cache[parent_dir]
+                else:
+                    try:
+                        dir_uri = ctx.resolve_uri(parent_dir)
+                    except (YscbError, ValueError):
+                        dir_uri = None
+                    dir_uri_cache[parent_dir] = dir_uri
+                if dir_uri is not None:
+                    try:
+                        resolved_uri = str(dir_uri.join(fname))
+                    except ValueError:
+                        resolved_uri = None
+            if resolved_uri is not None:
+                uri_by_path[rel] = resolved_uri
+                continue
             try:
-                uri_by_path[rel] = str(ctx.resolve_uri(str(entry.abs_path)))
+                uri_by_path[rel] = str(ctx.resolve_uri(abs_str))
             except YscbError:
                 try:
                     uri_by_path[rel] = str(ctx.spaces.resolve_uri(sp_id, entry.rel_path))

@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .models import EdgeKind, ImportSpec, ResolutionStatus, Span
+from .models import EdgeKind, ImportSpec, RelationEdge, ResolutionStatus, Span
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +59,8 @@ class LinkFileRecord:
     exported_names: tuple[str, ...]
     imports: tuple[ImportSpec, ...]
     symbols: tuple[LinkSymbolHeader, ...]
-    raw_edges: tuple[LinkRawEdge, ...]
+    raw_edges: tuple[LinkRawEdge, ...] = ()
+    outgoing_edges: tuple[RelationEdge, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
