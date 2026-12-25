@@ -65,6 +65,12 @@
 | W3-06 | 21:44 | HYG | `core` (8 files) | 零閉包整併高速空間匹配 (`W3-H-03`)、抽取組態層驗證落盤 (`W3-H-07`)、清除只寫欄位與未用參數及收緊測試斷言 (`W3-H-08`) | `-35` 淨行數，`core` 45/45 靶向測試 PASS | PASS | KEEP | `13469651` |
 | W3-07 | 21:46 | HYG | `ast`, `aw`, `aw-coding`, `kdb`, `dev` (7 files) | 去重 `store`/`sync_engine`/`plan_engine`/`compiler`/`gates` (`W3-H-01/02/04/05/06`)、收窄 `kdb` `except` 與測試清理 (`W3-H-08`) | `-48` 淨行數，`dev check` 7/7 + 跨模組 Logical PASS | PASS | KEEP | `3cd37ed1` |
 | W3-08 | 21:59 | PERF | `agents-workflow` `compiler.py`, `tests/test_compiler_and_releaser.py` | 修正 `W3-P2` `mappingproxy`/`tuple` 正規 JSON 比對與 `inserts` 排序比較，達成 5/5 donor 命中基準快取 | `dev check --all --strict --cold` 無 tracemalloc 實測 `1097.7ms` (`validate` 5/5 命中) | PASS | KEEP | `11e85f28` |
+| W4-01 | 22:28 | PERF | `core` `surface/bootstrap/system_access.py` | 下調 `filter_caller_diff_batch` 批次掃描門檻 `500->32` 並外提 `cfg_root` 快取 (`W4-P2`) | `core` VFS/Space/Arch 33/33 PASS；`core.space.diff` 顯著降載 | PASS | KEEP | `d6943fb4` |
+| W4-02 | 22:29 | PERF+BUG+HYG | `agents-workflow` `compiler.py`, `dev_validator.py`, `tests/` | 略過 `tasks.index.json` 實體檔比對達成真正 5/5 基準命中 (`W4-P1`)、剝離獨佔舊安裝 steps/wfs (`W4-BUG-04`)、以 `replace()` 消 42L (`W4-H-03`) | `03_dev_check_all_cold`: `2008.14 -> 1766.90ms (-12.0%)`；`aw` 29/29 PASS | PASS | KEEP | `226a0c1f` |
+| W4-03 | 22:31 | BUG | `ast` `ast_engine/{linker,selector}.py`, `tests/` | 修正具名型別匯入成員解析優先序並保留模組匯入語意 (`W4-BUG-01`)、調整 `selector` 先 `(param_types)` 後 `#ordinal` (`W4-BUG-02`) | 新增 2 項單元回歸測試；`ast` linker/selector PASS | PASS | KEEP | `f884c89b` |
+| W4-04 | 22:34 | PERF | `ast` `ast_engine/{link_types,store,linker,grep_service,sync_engine}.py` | 零拷貝 `outgoing_edges` + `enc_type` `call_cache` (`W4-P3`)、父目錄 `resolve_uri` 快取 (`W4-P4`)、安全 `ack_cursor`/延遲 `file_spaces` (`W4-P5` 安全子集) | `04_ast_cold_index`: `6474 -> 6090.95ms (-5.9%)`；`06_grep`: `631 -> 575.69ms (-8.8%)`；`09_kdb`: `737.66ms` | PASS | KEEP | `eb54d921` |
+| W4-05 | 22:35 | BUG | `dev` `dev/discovery.py`, `tests/test_testing_kit.py` | 修正尾斜線 `dir/` 剪枝失效與多段 `dir_only` glob（不誤殺同名一般檔，`W4-BUG-03`） | `dev` 74/74 PASS（含 `dir_only` 不誤殺單測） | PASS | KEEP | `1bff114f` |
+| W4-06 | 22:40 | HYG | `core`, `ast`, `yscb.py` (12 files) | 抽取共用 `_ast_audit_helpers.py`/`_ast_space_helper.py`、去重 VFS/mount/installer/launcher 前導與移除薄轉發 (`W4-H-01/02/04..08`) | `-255` 淨行數，`core` 51/51 架構／啟動器／VFS 測試 PASS | PASS | KEEP | `e2b98096` |
 
 ---
 
@@ -109,6 +115,21 @@
   - `09_kdb_docs_check_warm`: 乾淨輪次 `774.03ms`（`11e85f28` `811.92ms`，`ast.query_nodes` Alloc `-11.3%`，且消除重複檢查時的 SQLite WAL 寫入鎖）。
   - 其餘熱／冷基礎工作負載（`01` `446.67ms`、`02` `1065.46ms`、`05` `466.02ms`、`07` `479.89ms`、`08` `463.16ms`、`10` `487.21ms`）皆維持穩定底線，零功能或記憶體回歸。
 - **Wave 3 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**258/258 PASS**（`core` 97/97、`dev` 73/73、`ast` 43/43、`knowledge-db` 12/12、`agents-workflow` 28/28、`agents-workflow-coding` 5/5；新增 4 項 Wave 3 單元回歸測試），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
+
+### Wave 4 總結（`c4f64fac` -> `e2b98096`，6 KEEP / 0 REVERT）
+- **三路盲眼審計 + 盲眼假陽性審批**：合併 17 項候選（`poc/wave4_candidates.md`），經獨立盲眼 Devil's Advocate 駁回 `W4-P5` 不安全略過 `diff`（僅保留 `from_gen == to_gen` 略 `ack_cursor` 與延遲 `file_spaces` 查詢）並揭露 4 項關鍵邊界（`W4-BUG-01` 模組匯入區分、`W4-BUG-03` `dir_only` 禁誤殺一般檔、`W4-BUG-04` 跨模組 MERGE workflow 用 `contributors == (module_id,)`、`W4-P3` 保留 `LinkFileRecord` 位置相容）。
+- **Wave 4 效能總表**（[poc/wave4_after.json](./poc/wave4_after.json)，`sha=e2b98096`，Warmup 1× + N=5 中位數，`/tmp/yscb_perf_bench_ws`；全部主力測項創歷史新高）：
+  - `01_launcher_help_cold`: **`428.55ms`** (`IQR 14.69`，累計 **-38.5%**)
+  - `02_core_status_cold`: **`1037.04ms`** (`IQR 18.66`，累計 **-16.7%**)
+  - `03_dev_check_all_cold`: `2008.14 -> 1766.90ms` (**-12.0%**，`IQR 49.05`，累計 **-84.8% / 6.57×**)
+  - `04_ast_cold_index`: `6474.40 -> 6090.95ms` (**-5.9%**，`IQR 132.00`，較 Wave 1 9008ms 累計 **-32.4%**，已納管 349 檔)
+  - `05_daemon_warm_list`: **`453.27ms`** (`IQR 35.32`，累計 **-35.2%**)
+  - `06_ast_grep_multi_warm`: `631.43 -> 575.69ms` (**-8.8%**，`IQR 20.36`，累計 **-65.7% / 2.91×**)
+  - `07_ast_refs_warm`: `479.89 -> 466.88ms` (**-2.7%**，`IQR 8.30`，累計 **-37.3%**)
+  - `08_ast_impact_warm`: `463.16 -> 445.29ms` (**-3.9%**，`IQR 12.08`，累計 **-36.4%**)
+  - `09_kdb_docs_check_warm`: `811.92 -> 737.66ms` (**-9.1%**，`IQR 20.58`，累計 **-42.0%** 且涵蓋 2× 託管文檔)
+  - `10_aw_compile_warm`: `487.21 -> 451.82ms` (**-7.3%**，`IQR 10.17`，累計 **-32.9%**)
+- **Wave 4 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**261/261 PASS**（`core` 97/97、`dev` 74/74、`ast` 44/44、`knowledge-db` 12/12、`agents-workflow` 29/29、`agents-workflow-coding` 5/5；新增 3 項 Wave 4 單元回歸測試），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
 
 ---
 
