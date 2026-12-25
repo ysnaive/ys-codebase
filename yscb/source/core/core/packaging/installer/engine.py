@@ -91,6 +91,27 @@ _TX_GUARD_AREAS: Final[tuple[tuple[str, str], ...]] = (
 )
 
 
+def _make_installed_provider_resolver(
+    host_cfg: HostConfig,
+    prov_override: Optional[str],
+    cancel_token: Optional[CancellationToken],
+) -> Callable[[ModuleId], str]:
+    """入宿主組態、覆寫來源與取消權杖->回傳依已裝紀錄回退預設來源之解析閉包->回Callable"""
+    def _resolve(target_mod: ModuleId) -> str:
+        _check_cancel(cancel_token)
+        return (
+            prov_override
+            or (
+                host_cfg.installed_modules[target_mod].provider
+                if target_mod in host_cfg.installed_modules
+                else ""
+            )
+            or host_cfg.default_provider
+        )
+
+    return _resolve
+
+
 @dataclass(frozen=True, slots=True)
 class _InsPlannedPackage:
     """待部署DTO;凍結ver/prov/mf"""
@@ -1941,24 +1962,13 @@ class OfflinePackageEngine:
                     offline=eff_offline,
                 )
 
-                def _resolve_upd_provider(target_mod: ModuleId) -> str:
-                    _check_cancel(cancel_token)
-                    return (
-                        prov_override
-                        or (
-                            host_cfg.installed_modules[target_mod].provider
-                            if target_mod in host_cfg.installed_modules
-                            else ""
-                        )
-                        or host_cfg.default_provider
-                    )
-
+                resolve_provider = _make_installed_provider_resolver(host_cfg, prov_override, cancel_token)
                 reqs = [
                     PackageRequest(
                         module_id=m,
                         version_spec=None,
                         is_build=cur_installed[m].is_build,
-                        provider_override=_resolve_upd_provider(m),
+                        provider_override=resolve_provider(m),
                     )
                     for m in targets
                 ]
@@ -1967,7 +1977,7 @@ class OfflinePackageEngine:
                     reqs,
                     cur_installed,
                     provider_client,
-                    _resolve_upd_provider,
+                    resolve_provider,
                     same_major_only=True,
                     only_changed=True,
                     force_fetch=False,
@@ -2072,24 +2082,13 @@ class OfflinePackageEngine:
                     offline=eff_offline,
                 )
 
-                def _resolve_res_provider(target_mod: ModuleId) -> str:
-                    _check_cancel(cancel_token)
-                    return (
-                        prov_override
-                        or (
-                            host_cfg.installed_modules[target_mod].provider
-                            if target_mod in host_cfg.installed_modules
-                            else ""
-                        )
-                        or host_cfg.default_provider
-                    )
-
+                resolve_provider = _make_installed_provider_resolver(host_cfg, prov_override, cancel_token)
                 staged_items: list[_InsPlannedPackage] = []
                 restored_versions: dict[ModuleId, SemVer4] = {}
                 ordered_ids = sorted(host_cfg.installed_modules.keys(), key=_core_first_key)
 
                 for mod_id in ordered_ids:
-                    eff_prov = _resolve_res_provider(mod_id)
+                    eff_prov = resolve_provider(mod_id)
                     inst_rec = host_cfg.installed_modules[mod_id]
                     target_ver = inst_rec.version
 
@@ -2165,7 +2164,7 @@ class OfflinePackageEngine:
                     staged_items,
                     restored_versions,
                     provider_client,
-                    _resolve_res_provider,
+                    resolve_provider,
                     force_fetch=force,
                     ignore_sha256=ignore_sha256,
                     mirror_journal=mirror_journal,

@@ -544,17 +544,24 @@ def _collect_upstream_sdk_entries(
     return out
 
 
-def _compute_group_meta_fingerprint(
+def _compute_group_fingerprint_impl(
     descs: Sequence[ModuleDescriptor],
-    sdk_catalog: Sequence[ModuleSdkCatalogEntry] = (),
+    sdk_catalog: Sequence[ModuleSdkCatalogEntry],
+    *,
+    include_file_hashes: bool,
 ) -> str:
-    """入ds與SDK目錄->純記憶體彙算群組與上游SDK元資料指紋(零磁碟I/O)->回str"""
+    """入ds、SDK目錄與檔案雜湊旗標->排序彙算群組與上游SDK指紋->回str"""
     items = sorted(
         [
             str(d.module_id), d.module_dir.comparison_key, d.entry_file, d.venv_group or "",
             d.venv_python.comparison_key if d.venv_python is not None else "",
             d.eager_warmup, [DataclassCodec.encode_object(t) for t in d.declared_tasks],
             [str(dep) for dep in d.direct_dependencies],
+            *(
+                (_fingerprint_tier1_descriptor_files(d),)
+                if include_file_hashes
+                else ()
+            ),
         ]
         for d in descs
     )
@@ -565,11 +572,24 @@ def _compute_group_meta_fingerprint(
                 str(entry.module_id),
                 entry.module_dir.comparison_key,
                 [str(sub_dep) for sub_dep in entry.direct_dependencies],
+                *(
+                    (_fingerprint_module_sdk_files(entry.module_dir),)
+                    if include_file_hashes
+                    else ()
+                ),
             ]
             for entry in upstream_entries
         )
         return DataclassCodec.canonical_hash([items, upstream_items])
     return DataclassCodec.canonical_hash(items)
+
+
+def _compute_group_meta_fingerprint(
+    descs: Sequence[ModuleDescriptor],
+    sdk_catalog: Sequence[ModuleSdkCatalogEntry] = (),
+) -> str:
+    """入ds與SDK目錄->純記憶體彙算群組與上游SDK元資料指紋(零磁碟I/O)->回str"""
+    return _compute_group_fingerprint_impl(descs, sdk_catalog, include_file_hashes=False)
 
 
 def _compute_group_desc_fingerprint(
@@ -577,29 +597,7 @@ def _compute_group_desc_fingerprint(
     sdk_catalog: Sequence[ModuleSdkCatalogEntry] = (),
 ) -> str:
     """入ds與SDK目錄->排序彙算群組與上游SDK指紋->回str"""
-    items = sorted(
-        [
-            str(d.module_id), d.module_dir.comparison_key, d.entry_file, d.venv_group or "",
-            d.venv_python.comparison_key if d.venv_python is not None else "",
-            d.eager_warmup, [DataclassCodec.encode_object(t) for t in d.declared_tasks],
-            [str(dep) for dep in d.direct_dependencies],
-            _fingerprint_tier1_descriptor_files(d),
-        ]
-        for d in descs
-    )
-    upstream_entries = _collect_upstream_sdk_entries(descs, sdk_catalog)
-    if upstream_entries:
-        upstream_items = sorted(
-            [
-                str(entry.module_id),
-                entry.module_dir.comparison_key,
-                [str(sub_dep) for sub_dep in entry.direct_dependencies],
-                _fingerprint_module_sdk_files(entry.module_dir),
-            ]
-            for entry in upstream_entries
-        )
-        return DataclassCodec.canonical_hash([items, upstream_items])
-    return DataclassCodec.canonical_hash(items)
+    return _compute_group_fingerprint_impl(descs, sdk_catalog, include_file_hashes=True)
 
 
 def _accept_authenticated_worker_channel(

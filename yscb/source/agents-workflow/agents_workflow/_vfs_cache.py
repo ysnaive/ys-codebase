@@ -6,9 +6,11 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Final, Optional
+from typing import Callable, Final, Optional, TypeVar
 
 from core.surface.sdk import SemanticUri, TaskContext, YscbError
+
+_TVal = TypeVar("_TVal", str, bytes)
 
 _MAX_ENTRIES: Final[int] = 512
 _MODULE_ROOT_URI: Final[SemanticUri] = SemanticUri("module", "")
@@ -62,62 +64,48 @@ def begin_module_vfs_cache_scope(
         _ACTIVE_CACHE_VAR.reset(token)
 
 
-def vfs_read_text_cached(ctx: TaskContext, uri: SemanticUri) -> str:
-    """Read UTF-8 text from VFS, caching strictly immutable `module://` entries when scoped."""
+def _vfs_read_cached(
+    ctx: TaskContext,
+    uri: SemanticUri,
+    reader: Callable[[SemanticUri], _TVal],
+    bucket_getter: Callable[[ModuleVfsCache], dict[tuple[str, str], Optional[_TVal]]],
+) -> _TVal:
     if uri.scheme != "module":
-        return ctx.vfs.read_text(uri)
+        return reader(uri)
     active = _ACTIVE_CACHE_VAR.get()
     if active is None or not active[1]:
-        return ctx.vfs.read_text(uri)
+        return reader(uri)
     cache, root_key = active
+    bucket = bucket_getter(cache)
     key = (root_key, uri.rel_path)
-    if key in cache.text_cache:
-        val = cache.text_cache[key]
+    if key in bucket:
+        val = bucket[key]
         if val is None:
             raise FileNotFoundError(str(uri))
         return val
     try:
-        text = ctx.vfs.read_text(uri)
+        data = reader(uri)
     except FileNotFoundError:
-        if len(cache.text_cache) >= _MAX_ENTRIES:
-            cache.text_cache.clear()
-        cache.text_cache[key] = None
+        if len(bucket) >= _MAX_ENTRIES:
+            bucket.clear()
+        bucket[key] = None
         cache.exists_cache[key] = False
         raise
-    if len(cache.text_cache) >= _MAX_ENTRIES:
-        cache.text_cache.clear()
-    cache.text_cache[key] = text
+    if len(bucket) >= _MAX_ENTRIES:
+        bucket.clear()
+    bucket[key] = data
     cache.exists_cache[key] = True
-    return text
+    return data
+
+
+def vfs_read_text_cached(ctx: TaskContext, uri: SemanticUri) -> str:
+    """Read UTF-8 text from VFS, caching strictly immutable `module://` entries when scoped."""
+    return _vfs_read_cached(ctx, uri, ctx.vfs.read_text, lambda c: c.text_cache)
 
 
 def vfs_read_bytes_cached(ctx: TaskContext, uri: SemanticUri) -> bytes:
     """Read raw bytes from VFS, caching strictly immutable `module://` entries when scoped."""
-    if uri.scheme != "module":
-        return ctx.vfs.read_bytes(uri)
-    active = _ACTIVE_CACHE_VAR.get()
-    if active is None or not active[1]:
-        return ctx.vfs.read_bytes(uri)
-    cache, root_key = active
-    key = (root_key, uri.rel_path)
-    if key in cache.bytes_cache:
-        val = cache.bytes_cache[key]
-        if val is None:
-            raise FileNotFoundError(str(uri))
-        return val
-    try:
-        data = ctx.vfs.read_bytes(uri)
-    except FileNotFoundError:
-        if len(cache.bytes_cache) >= _MAX_ENTRIES:
-            cache.bytes_cache.clear()
-        cache.bytes_cache[key] = None
-        cache.exists_cache[key] = False
-        raise
-    if len(cache.bytes_cache) >= _MAX_ENTRIES:
-        cache.bytes_cache.clear()
-    cache.bytes_cache[key] = data
-    cache.exists_cache[key] = True
-    return data
+    return _vfs_read_cached(ctx, uri, ctx.vfs.read_bytes, lambda c: c.bytes_cache)
 
 
 def vfs_iter_entries_cached(ctx: TaskContext, uri: SemanticUri, *, recursive: bool) -> tuple[SemanticUri, ...]:

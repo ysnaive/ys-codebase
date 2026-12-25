@@ -9,7 +9,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
-import re
 from typing import BinaryIO, Final, Iterator, Mapping, NoReturn, Optional, Sequence
 
 from core.filesystem.fs import (
@@ -23,6 +22,7 @@ from core.filesystem.vfs.capabilities import VfsCapabilities, VfsStat
 from core.filesystem.vfs.provider import (
     PhysicalDirectoryProvider,
     VfsProvider,
+    _SCHEME_TOKEN_RE,
     vfs_try_resolve_unmasked_host_path,
 )
 from core.foundation.errors import ErrorCode, YscbError
@@ -37,7 +37,6 @@ from core.foundation.primitives import (
     safe_realpath,
 )
 
-_MOUNT_SCHEME_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)*$")
 _CORE_PROVIDER_MODULE: Final[ModuleId] = ModuleId("core")
 
 _CAPS_RO_TRACKED: Final[VfsCapabilities] = (
@@ -79,7 +78,7 @@ _CAPS_RW_EPHEMERAL: Final[VfsCapabilities] = (
 def _validate_mount_scheme_str(scheme: str, *, label: str = "scheme") -> str:
     """scheme 與 label -> 驗非空純 str 與點分正則 -> scheme，非法拋錯。"""
     require_pure_str(scheme, label, non_empty=True)
-    if _MOUNT_SCHEME_RE.fullmatch(scheme) is None:
+    if _SCHEME_TOKEN_RE.fullmatch(scheme) is None:
         raise ValueError(f"Invalid VFS {label}: {scheme!r}")
     return scheme
 

@@ -32,16 +32,6 @@ from core.filesystem.fs import (
     resolve_contained_subpath,
     try_resolve_contained_subpath,
 )
-from core.filesystem.space import (
-    HashPolicy,
-    SpaceSpec,
-)
-from core.filesystem.vfs import (
-    MountRule,
-    UriMountTable,
-    VfsCapabilities,
-    build_standard_mount_rules,
-)
 from core.foundation import (
     DataclassCodec,
     ErrorCode,
@@ -50,7 +40,6 @@ from core.foundation import (
     IS_WINDOWS,
     JsonObject,
     ModuleId,
-    SemanticUri,
     YscbError,
     is_public_env_truthy,
     is_test_sandbox_active,
@@ -66,12 +55,8 @@ from core.metadata.contributes import (
     ContributesAggregator,
     ExtensionPointSpec,
     ProvenanceGraph,
-    ResolvedProjectRoot,
     discover_installed_manifests_map,
-    extract_parsed_space_contributions,
-    extract_validated_uri_schemes,
     hash_workspace_surface_trees,
-    is_permitted_contributed_mount_root,
     probe_workspace_host_dir,
 )
 from core.packaging.env import EnvSpec, ImmutableVenvPool
@@ -190,98 +175,6 @@ def safe_aggregate_core(contributes: ContributesAggregator) -> AggregatedContrib
             raw_merged={},
             provenance=ProvenanceGraph({}),
         )
-
-
-def build_extra_mount_rules(
-    host_dir: HostPath,
-    yscb_root: HostPath,
-    proj_info: ResolvedProjectRoot,
-    cfg_store: ConfigStore,
-    core_agg: AggregatedContributes,
-) -> tuple[MountRule, ...]:
-    """入路徑/組態->濾越界URI->回tuple"""
-    rules: list[MountRule] = []
-    caps = (
-        VfsCapabilities.READABLE
-        | VfsCapabilities.WRITABLE
-        | VfsCapabilities.PERSISTENT
-        | VfsCapabilities.ENUMERABLE
-        | VfsCapabilities.PHYSICAL_PATH
-        | VfsCapabilities.GIT_TRACKED
-    )
-    for item in extract_validated_uri_schemes(host_dir, cfg_store, core_agg):
-        eff_target_path = item.target_path
-        eff_target_uri = item.target_uri
-        if eff_target_path is None and eff_target_uri is not None and eff_target_uri.scheme == "yscb":
-            if not eff_target_uri.rel_path:
-                continue
-            mat_hp = try_resolve_contained_subpath(yscb_root, *eff_target_uri.rel_path.split("/"))
-            if mat_hp is None:
-                continue
-            eff_target_path = mat_hp
-            eff_target_uri = None
-        try:
-            cand_rule = MountRule(
-                scheme=item.scheme,
-                target_path=eff_target_path,
-                target_uri=eff_target_uri,
-                capabilities=caps,
-                provider_module=item.provider_module,
-                config_binding=item.config_binding,
-                description=item.description,
-            )
-            probe_table = UriMountTable(
-                build_standard_mount_rules(
-                    host_dir,
-                    yscb_root,
-                    project_root=proj_info.project_root,
-                    extra_rules=(*rules, cand_rule),
-                )
-            )
-        except (ValueError, YscbError):
-            continue
-        resolved_hp: Optional[HostPath] = None
-        try:
-            resolved_hp = probe_table.resolve_physical(SemanticUri(item.scheme, ""))
-        except YscbError as exc:
-            if exc.detail.code != ErrorCode.URI_UNDEFINED:
-                continue
-            resolved_hp = None
-        if not is_permitted_contributed_mount_root(
-            resolved_hp,
-            owner=item.owner,
-            host_dir=host_dir,
-            yscb_root=yscb_root,
-            proj_info=proj_info,
-        ):
-            continue
-        rules.append(cand_rule)
-    return tuple(rules)
-
-
-def extract_contributed_spaces(
-    core_agg: AggregatedContributes,
-    *,
-    authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
-) -> tuple[SpaceSpec, ...]:
-    """入貢獻->轉SpaceSpec->回tuple"""
-    return tuple(
-        SpaceSpec(
-            space_id=item.space_id,
-            entries=item.entries,
-            include=item.include,
-            exclude=item.exclude,
-            presets=item.presets,
-            compose=item.compose,
-            watch=item.watch,
-            hash_policy=HashPolicy(item.hash_policy_name),
-            description=item.description,
-        )
-        for item in extract_parsed_space_contributions(
-            core_agg,
-            authorized_readonly_schemes=authorized_readonly_schemes,
-        )
-    )
 
 
 def load_valid_disk_tasks_index(

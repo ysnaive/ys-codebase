@@ -18,6 +18,7 @@ from core.filesystem.fs import (
     resolve_contained_subpath,
     try_resolve_contained_subpath,
 )
+from core.foundation.errors import YscbError
 from core.foundation.primitives import (
     IS_WINDOWS,
     HostPath,
@@ -195,7 +196,7 @@ class EnvGarbageCollector:
         require_pure_bool(force_all, "force_all")
         try:
             venv_root = env_resolve_venv_root(self._pool)
-        except Exception:
+        except (OSError, ValueError, YscbError):
             return EnvGcResult()
         if not os.path.isdir(str(venv_root)) or is_symlink_or_reparse(str(venv_root)):
             return EnvGcResult()

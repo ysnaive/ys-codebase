@@ -699,6 +699,45 @@ class VfsReadonlyTaskGroup(TaskGroup):
         res = kernel.sync_gitignore_and_readonly()
         return SystemResultView("Readonly file locks synchronized.", res)
 
+    def _run_file_lock_op(self, req: FileLockPathReqInput, ctx: TaskContext, *, lock: bool) -> SystemResultView:
+        """入req,ctx,lock->持雙鎖加減唯讀鎖->回View"""
+        action = "lock" if lock else "unlock"
+        kernel = resolve_bound_kernel(self, ctx.workspace_root)
+        st_caller = resolve_active_caller_module()
+        cross_ws = is_active_cross_workspace_call()
+        enforce_isolation = (st_caller is not None and st_caller != CORE_MODULE_ID) or cross_ws
+        expose_physical = not cross_ws
+        clean_raw = require_pure_str(req.path, "path", non_empty=True).strip()
+        if enforce_isolation and "://" not in clean_raw:
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                f"Module and cross-workspace callers must pass a SemanticUri to 'core.file_lock.{action}'.",
+            )
+        if cross_ws and st_caller != CORE_MODULE_ID:
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"Cross-workspace caller is not permitted to {action} files.")
+        eff_raw = clean_raw
+        if "://" in clean_raw:
+            parsed_u = SemanticUri.parse(clean_raw)
+            if parsed_u.uses_module_placeholder:
+                if st_caller is not None and not cross_ws:
+                    parsed_u = parsed_u.bind_module(st_caller)
+                else:
+                    raise YscbError(ErrorCode.ACCESS_DENIED, f"Unbound module placeholder '@/' in URI: {parsed_u}")
+            verify_uri_inspection_access(kernel, parsed_u, None, action=action)
+            eff_raw = str(parsed_u)
+        with kernel.space_sync_guard():
+            try:
+                hp = resolve_cli_path_or_uri(kernel, eff_raw, ctx.caller_cwd)
+            except YscbError as exc:
+                raise sanitize_isolated_path_error(exc, eff_raw, hide_phys=cross_ws) from exc
+            mapped_uri = kernel.mount_table.to_uri(hp)
+            verify_file_lock_target_access(kernel, hp, action=action)
+            changed = kernel.readonly_policy.lock_file(hp) if lock else kernel.readonly_policy.unlock_file(hp)
+        shown_path = str(hp) if expose_physical else str(mapped_uri or eff_raw)
+        verb = "Locked" if lock else "Unlocked"
+        key = "locked" if lock else "unlocked"
+        return SystemResultView(f"{verb} {shown_path}: {changed}", {"path": shown_path, key: changed})
+
     @task(
         cli=("file-lock", "lock"),
         name="core.file_lock.lock",
@@ -709,39 +748,7 @@ class VfsReadonlyTaskGroup(TaskGroup):
     )
     def file_lock_lock(self, req: FileLockPathReqInput, ctx: TaskContext) -> SystemResultView:
         """入req,ctx->持雙鎖加唯讀鎖->回View"""
-        kernel = resolve_bound_kernel(self, ctx.workspace_root)
-        st_caller = resolve_active_caller_module()
-        cross_ws = is_active_cross_workspace_call()
-        enforce_isolation = (st_caller is not None and st_caller != CORE_MODULE_ID) or cross_ws
-        expose_physical = not cross_ws
-        clean_raw = require_pure_str(req.path, "path", non_empty=True).strip()
-        if enforce_isolation and "://" not in clean_raw:
-            raise YscbError(
-                ErrorCode.ACCESS_DENIED,
-                "Module and cross-workspace callers must pass a SemanticUri to 'core.file_lock.lock'.",
-            )
-        if cross_ws and st_caller != CORE_MODULE_ID:
-            raise YscbError(ErrorCode.ACCESS_DENIED, "Cross-workspace caller is not permitted to lock files.")
-        eff_raw = clean_raw
-        if "://" in clean_raw:
-            parsed_u = SemanticUri.parse(clean_raw)
-            if parsed_u.uses_module_placeholder:
-                if st_caller is not None and not cross_ws:
-                    parsed_u = parsed_u.bind_module(st_caller)
-                else:
-                    raise YscbError(ErrorCode.ACCESS_DENIED, f"Unbound module placeholder '@/' in URI: {parsed_u}")
-            verify_uri_inspection_access(kernel, parsed_u, None, action="lock")
-            eff_raw = str(parsed_u)
-        with kernel.space_sync_guard():
-            try:
-                hp = resolve_cli_path_or_uri(kernel, eff_raw, ctx.caller_cwd)
-            except YscbError as exc:
-                raise sanitize_isolated_path_error(exc, eff_raw, hide_phys=cross_ws) from exc
-            mapped_uri = kernel.mount_table.to_uri(hp)
-            verify_file_lock_target_access(kernel, hp, action="lock")
-            locked = kernel.readonly_policy.lock_file(hp)
-        shown_path = str(hp) if expose_physical else str(mapped_uri or eff_raw)
-        return SystemResultView(f"Locked {shown_path}: {locked}", {"path": shown_path, "locked": locked})
+        return self._run_file_lock_op(req, ctx, lock=True)
 
     @task(
         cli=("file-lock", "unlock"),
@@ -753,39 +760,7 @@ class VfsReadonlyTaskGroup(TaskGroup):
     )
     def file_lock_unlock(self, req: FileLockPathReqInput, ctx: TaskContext) -> SystemResultView:
         """入req,ctx->持雙鎖解唯讀鎖->回View"""
-        kernel = resolve_bound_kernel(self, ctx.workspace_root)
-        st_caller = resolve_active_caller_module()
-        cross_ws = is_active_cross_workspace_call()
-        enforce_isolation = (st_caller is not None and st_caller != CORE_MODULE_ID) or cross_ws
-        expose_physical = not cross_ws
-        clean_raw = require_pure_str(req.path, "path", non_empty=True).strip()
-        if enforce_isolation and "://" not in clean_raw:
-            raise YscbError(
-                ErrorCode.ACCESS_DENIED,
-                "Module and cross-workspace callers must pass a SemanticUri to 'core.file_lock.unlock'.",
-            )
-        if cross_ws and st_caller != CORE_MODULE_ID:
-            raise YscbError(ErrorCode.ACCESS_DENIED, "Cross-workspace caller is not permitted to unlock files.")
-        eff_raw = clean_raw
-        if "://" in clean_raw:
-            parsed_u = SemanticUri.parse(clean_raw)
-            if parsed_u.uses_module_placeholder:
-                if st_caller is not None and not cross_ws:
-                    parsed_u = parsed_u.bind_module(st_caller)
-                else:
-                    raise YscbError(ErrorCode.ACCESS_DENIED, f"Unbound module placeholder '@/' in URI: {parsed_u}")
-            verify_uri_inspection_access(kernel, parsed_u, None, action="unlock")
-            eff_raw = str(parsed_u)
-        with kernel.space_sync_guard():
-            try:
-                hp = resolve_cli_path_or_uri(kernel, eff_raw, ctx.caller_cwd)
-            except YscbError as exc:
-                raise sanitize_isolated_path_error(exc, eff_raw, hide_phys=cross_ws) from exc
-            mapped_uri = kernel.mount_table.to_uri(hp)
-            verify_file_lock_target_access(kernel, hp, action="unlock")
-            unlocked = kernel.readonly_policy.unlock_file(hp)
-        shown_path = str(hp) if expose_physical else str(mapped_uri or eff_raw)
-        return SystemResultView(f"Unlocked {shown_path}: {unlocked}", {"path": shown_path, "unlocked": unlocked})
+        return self._run_file_lock_op(req, ctx, lock=False)
 
 
 class SpaceGitignoreTaskGroup(TaskGroup):

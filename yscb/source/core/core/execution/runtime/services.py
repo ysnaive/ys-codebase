@@ -814,7 +814,7 @@ def build_default_module_services(workspace_root: HostPath, module_id: ModuleId)
     )
 
 
-def _extract_contributed_mount_rules(
+def build_extra_mount_rules(
     host_dir: HostPath,
     yscb_root: HostPath,
     proj_info: ResolvedProjectRoot,
@@ -881,7 +881,7 @@ def _extract_contributed_mount_rules(
     return tuple(rules)
 
 
-def _extract_contributed_space_specs(
+def extract_contributed_spaces(
     core_agg: AggregatedContributes,
     *,
     authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
@@ -1069,7 +1069,7 @@ def _create_workspace_services_factory_impl(
                         provenance=ProvenanceGraph({}),
                     )
                 proj_info = resolve_workspace_project_root(host_dir, eff_cfg)
-                extra_rules = _extract_contributed_mount_rules(host_dir, yscb_root, proj_info, eff_cfg, core_agg)
+                extra_rules = build_extra_mount_rules(host_dir, yscb_root, proj_info, eff_cfg, core_agg)
                 std_rules = build_standard_mount_rules(
                     host_dir,
                     yscb_root,
@@ -1080,7 +1080,7 @@ def _create_workspace_services_factory_impl(
                 mount_tbl = UriMountTable(std_rules)
                 probe_hub = VfsHub(mount_tbl, readonly_policy=ro_policy, access_policy=acc_policy)
                 dyn_db_hp = try_resolve_contained_subpath(yscb_root, "storage.local", "core", "space", "state.db")
-                static_sp = _extract_contributed_space_specs(
+                static_sp = extract_contributed_spaces(
                     core_agg,
                     authorized_readonly_schemes=auth_ro_schemes,
                 )
@@ -1313,8 +1313,10 @@ __all__: tuple[str, ...] = (
     "bind_locale_getter_dialect",
     "bind_locale_getter_owner",
     "build_default_module_services",
+    "build_extra_mount_rules",
     "build_worker_module_services_factory",
     "build_workspace_module_services_factory",
+    "extract_contributed_spaces",
     "lookup_cold_workspace_dialect",
     "lookup_cold_workspace_dialect_state",
     "lookup_locale_getter_dialect",

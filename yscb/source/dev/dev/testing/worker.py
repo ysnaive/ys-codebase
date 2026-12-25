@@ -471,12 +471,17 @@ class _UnitTestResult(unittest.TestResult):
         )
         self._active_test_id = None
 
-    def addFailure(self, test: unittest.TestCase, err: _ExcInfo) -> None:
-        super().addFailure(test, err)
-        tb_txt = self.failures[-1][1]
-        msg = tb_txt.strip().splitlines()[-1] if tb_txt.strip() else "Assertion failed"
+    def _record_failure_or_error(
+        self,
+        test: unittest.TestCase,
+        *,
+        status: str,
+        tb_txt: str,
+        default_msg: str,
+    ) -> None:
+        msg = tb_txt.strip().splitlines()[-1] if tb_txt.strip() else default_msg
         if id(test) == self._active_test_id:
-            self._active_status = "failed"
+            self._active_status = status
             self._active_tb = tb_txt
             self._active_message = msg
         else:
@@ -486,7 +491,7 @@ class _UnitTestResult(unittest.TestResult):
                     "kind": "Lifecycle",
                     "phase": "serial",
                     "requirements": [],
-                    "status": "failed",
+                    "status": status,
                     "duration_ms": 0.0,
                     "message": msg,
                     "traceback": tb_txt,
@@ -495,29 +500,23 @@ class _UnitTestResult(unittest.TestResult):
                 }
             )
 
+    def addFailure(self, test: unittest.TestCase, err: _ExcInfo) -> None:
+        super().addFailure(test, err)
+        self._record_failure_or_error(
+            test,
+            status="failed",
+            tb_txt=self.failures[-1][1],
+            default_msg="Assertion failed",
+        )
+
     def addError(self, test: unittest.TestCase, err: _ExcInfo) -> None:
         super().addError(test, err)
-        tb_txt = self.errors[-1][1]
-        msg = tb_txt.strip().splitlines()[-1] if tb_txt.strip() else "Unhandled error"
-        if id(test) == self._active_test_id:
-            self._active_status = "error"
-            self._active_tb = tb_txt
-            self._active_message = msg
-        else:
-            self.records.append(
-                {
-                    "node_id": str(test.id()),
-                    "kind": "Lifecycle",
-                    "phase": "serial",
-                    "requirements": [],
-                    "status": "error",
-                    "duration_ms": 0.0,
-                    "message": msg,
-                    "traceback": tb_txt,
-                    "stdout": "",
-                    "stderr": "",
-                }
-            )
+        self._record_failure_or_error(
+            test,
+            status="error",
+            tb_txt=self.errors[-1][1],
+            default_msg="Unhandled error",
+        )
 
     def addSkip(self, test: unittest.TestCase, reason: str) -> None:
         super().addSkip(test, reason)

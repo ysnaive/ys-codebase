@@ -39,7 +39,9 @@ from core.execution.runtime import (
     LOCKS_SUBDIR,
     ModuleRuntimeServices,
     RuntimeDispatcher,
+    build_extra_mount_rules,
     build_workspace_module_services_factory,
+    extract_contributed_spaces,
     resolve_vfs_access_policy,
 )
 from core.filesystem.fs import (
@@ -91,8 +93,6 @@ from core.metadata.contributes import (
 from core.packaging.env import ImmutableVenvPool
 from core.packaging.installer import OfflinePackageEngine
 from core.surface.bootstrap.provider_adapter import (
-    build_extra_mount_rules,
-    extract_contributed_spaces,
     filter_authorized_readonly_schemes,
     safe_aggregate_core,
 )
