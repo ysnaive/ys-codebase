@@ -32,6 +32,7 @@ from core.filesystem.vfs.mount import (
     VfsMountRouteInfo,
     vfs_has_strict_submount_under,
     vfs_inspect_mount_route,
+    vfs_inspect_mount_route_verified,
     vfs_iter_covering_mount_pairs_verified,
     vfs_iter_covering_mounts_verified,
     vfs_list_physical_mount_roots,
@@ -843,18 +844,21 @@ def _select_deepest_allowed_mounts(
     cfg: _VfsScopeConfig,
     target_hp: HostPath,
     raw_label: str,
+    *,
+    caller_verified_no_symlink: bool = False,
 ) -> tuple[tuple[str, SemanticUri], ...]:
     """接收 `_VfsScopeConfig`、`HostPath` 與標籤 → 查涵蓋掛載（含鎖），核心排共址 `yscb.host`、模組擋讀取隔離與四純內核掛載 → 回傳最深 `(scheme, SemanticUri)`，越權拋 `YscbError`。"""
-    covering = cfg.mount_table.iter_covering_mounts(target_hp)
+    covering = (
+        vfs_iter_covering_mounts_verified(cfg.mount_table, target_hp)
+        if caller_verified_no_symlink
+        else cfg.mount_table.iter_covering_mounts(target_hp)
+    )
     if not covering:
         raise YscbError(
             ErrorCode.ACCESS_DENIED,
             f"Path '{raw_label}' is outside all mounted workspace VFS roots.",
         )
-    root_len_by_scheme = {
-        m_sch: len(m_root.comparison_key.rstrip("/\\"))
-        for m_sch, m_root in vfs_list_physical_mount_roots(cfg.mount_table)
-    }
+    root_len_by_scheme = vfs_physical_mount_root_lens(cfg.mount_table)
     if cfg.is_kernel:
         max_root_len = max((root_len_by_scheme.get(m_sch, 0) for m_sch, _ in covering), default=0)
         deepest_k = tuple((m_sch, m_uri) for m_sch, m_uri in covering if root_len_by_scheme.get(m_sch, 0) == max_root_len)
@@ -1796,16 +1800,19 @@ class ScopedVfs:
         if any(":" in seg for seg in segs_to_check):
             raise ValueError(f"Illegal drive or stream syntax in path: {raw_path!r}")
         raw_joined = str(cand) if cand.is_absolute() else os.path.join(str(caller_cwd), clean)
-        _assert_no_uncollapsed_raw_symlink(raw_joined, clean)
         norm_raw = os.path.normpath(normalize_posix_root_alias(raw_joined))
+        if raw_joined != norm_raw:
+            _assert_no_uncollapsed_raw_symlink(raw_joined, clean)
         if has_symlink_raw_path(norm_raw) or is_symlink_or_reparse(norm_raw):
             raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink path: '{clean}'.")
         target_hp = HostPath(norm_raw)
-        candidates = _select_deepest_allowed_mounts(cfg, target_hp, clean)
+        candidates = _select_deepest_allowed_mounts(
+            cfg, target_hp, clean, caller_verified_no_symlink=True
+        )
         if not candidates:
             raise YscbError(ErrorCode.ACCESS_DENIED, f"No accessible VFS mount covers path '{clean}'.")
         chosen_uri = next((m_uri for m_sch, m_uri in candidates if m_sch == "project"), candidates[0][1])
-        chosen_route = vfs_inspect_mount_route(cfg.mount_table, chosen_uri)
+        chosen_route = vfs_inspect_mount_route_verified(cfg.mount_table, chosen_uri, target_hp)
         if not cfg.is_kernel and (
             chosen_uri.scheme in _KERNEL_READ_DENIED_SCHEMES
             or chosen_route.terminal_uri.scheme in _KERNEL_READ_DENIED_SCHEMES

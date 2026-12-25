@@ -1015,6 +1015,47 @@ def vfs_inspect_mount_route(table: UriMountTable, uri: SemanticUri) -> VfsMountR
     return VfsMountRouteInfo(provider=prov, terminal_uri=uri, terminal_provider=prov, unmasked_host_path=hp)
 
 
+def vfs_inspect_mount_route_verified(
+    table: UriMountTable,
+    uri: SemanticUri,
+    verified_hp: HostPath,
+) -> VfsMountRouteInfo:
+    """table、URI 與已核驗無連結之 HostPath -> 實體提供者免重複 resolve_contained_subpath -> VfsMountRouteInfo。"""
+    prov = table._providers.get(uri.scheme)
+    if prov is None:
+        prov = table.get_provider(uri.scheme)
+    if uri.scheme in table._undefined_reasons:
+        _ = prov.try_get_physical_path(uri)
+        return VfsMountRouteInfo(provider=prov, terminal_uri=uri, terminal_provider=prov, unmasked_host_path=None)
+    alias_info = table._alias_targets.get(uri.scheme)
+    if alias_info is not None:
+        term_prov = table._providers.get(alias_info.terminal_scheme)
+        if term_prov is None:
+            term_prov = table.get_provider(alias_info.terminal_scheme)
+        if alias_info.prefix_rel and uri.rel_path:
+            combined_rel = f"{alias_info.prefix_rel}/{uri.rel_path}"
+        else:
+            combined_rel = uri.rel_path or alias_info.prefix_rel
+        term_uri = SemanticUri(alias_info.terminal_scheme, combined_rel)
+        hp: Optional[HostPath] = (
+            verified_hp
+            if isinstance(term_prov, PhysicalDirectoryProvider)
+            else vfs_try_resolve_unmasked_host_path(term_prov, term_uri)
+        )
+        return VfsMountRouteInfo(
+            provider=prov,
+            terminal_uri=term_uri,
+            terminal_provider=term_prov,
+            unmasked_host_path=hp,
+        )
+    hp_direct: Optional[HostPath] = (
+        verified_hp
+        if isinstance(prov, PhysicalDirectoryProvider)
+        else vfs_try_resolve_unmasked_host_path(prov, uri)
+    )
+    return VfsMountRouteInfo(provider=prov, terminal_uri=uri, terminal_provider=prov, unmasked_host_path=hp_direct)
+
+
 def vfs_list_physical_mount_roots(table: UriMountTable) -> tuple[tuple[str, HostPath], ...]:
     """table -> 讀預排序實體根清單 -> (scheme, HostPath) 元組。"""
     return table._physical_roots

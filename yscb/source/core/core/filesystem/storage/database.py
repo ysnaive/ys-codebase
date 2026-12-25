@@ -311,10 +311,52 @@ def _stg_exec_sql(
         cur.close()
 
 
+def _stg_validate_executemany_rows(param_seq: Sequence[SqlParams]) -> Sequence[SqlParams]:
+    """param_seq -> 精確型別驗證每列每欄參數；若外層為 list/tuple 且全列為 tuple 則零拷貝直傳 -> 回傳驗證後序列。"""
+    if isinstance(param_seq, (str, bytes, bytearray, memoryview)) or not isinstance(param_seq, Sequence):
+        raise TypeError(f"param_seq must be a non-string Sequence, got {type(param_seq).__name__}")
+    int_min = INT64_MIN
+    int_max = INT64_MAX
+    isfinite = math.isfinite
+    direct_ok = type(param_seq) in (list, tuple)
+    converted: Optional[list[tuple[SqlParam, ...]]] = None
+    for idx, row_params in enumerate(param_seq):
+        row_t = type(row_params)
+        if row_t is tuple:
+            for val in row_params:
+                vt = type(val)
+                if vt is str:
+                    if not val.isascii():
+                        val.encode("utf-8")
+                elif val is None or vt is bool or vt is bytes:
+                    continue
+                elif vt is int:
+                    if not (int_min <= val <= int_max):
+                        raise ValueError(f"SQL integer parameter out of int64 range: {val!r}")
+                elif vt is float:
+                    if not isfinite(val):
+                        raise ValueError(f"SQL float parameter must be finite: {val!r}")
+                else:
+                    raise TypeError(f"Unsupported SQL parameter type {vt.__name__}: {val!r}")
+            if converted is not None:
+                converted.append(row_params)
+            continue
+        norm_row = _stg_normalize_sql_params(row_params)
+        if converted is None:
+            direct_ok = False
+            converted = [tuple(param_seq[i]) for i in range(idx)]
+        converted.append(norm_row)
+    if converted is not None:
+        return converted
+    if direct_ok:
+        return param_seq
+    return [tuple(r) for r in param_seq]
+
+
 def _stg_exec_many_sql(
     conn: sqlite3.Connection,
     sql: str,
-    param_rows: list[tuple[SqlParam, ...]],
+    param_rows: Sequence[SqlParams],
     uri_text: str,
 ) -> int:
     """conn:Connection,sql,param_rows,uri_text -> 空列回傳 0，否則跑 executemany 並關 Cursor -> 回傳 int；sqlite3.Error 轉拋 YscbError。"""
@@ -1025,9 +1067,7 @@ class WriteTransaction:
     def executemany(self, sql: str, param_seq: Sequence[SqlParams]) -> int:
         """WriteTransaction,sql:str,param_seq -> 經 _prepare_write_sql 正規化參數列並於 _stg_guard_ddl_savepoint 執行批次寫入 -> 回傳 int。"""
         lease, clean_sql = self._prepare_write_sql(sql)
-        if isinstance(param_seq, (str, bytes, bytearray, memoryview)) or not isinstance(param_seq, Sequence):
-            raise TypeError(f"param_seq must be a non-string Sequence, got {type(param_seq).__name__}")
-        norm_rows = [_stg_normalize_sql_params(row_params) for row_params in param_seq]
+        norm_rows = _stg_validate_executemany_rows(param_seq)
         with _stg_guard_ddl_savepoint(lease, clean_sql):
             return _stg_exec_many_sql(lease.conn, clean_sql, norm_rows, lease.uri_text)
 
