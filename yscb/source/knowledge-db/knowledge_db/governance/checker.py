@@ -262,6 +262,42 @@ def _read_heading_slugs_cached(
     return slugs
 
 
+def _batch_query_file_type_map(
+    ctx: TaskContext,
+    rel_paths: Sequence[str],
+) -> dict[str, tuple[str, ...]]:
+    """Phase-1 lightweight AST query fetching only type-kind symbols to map type name -> file paths."""
+    pending = tuple(dict.fromkeys(fp for fp in rel_paths if fp))
+    if not pending:
+        return {}
+    type_kinds = tuple(sorted(_TYPE_KINDS))
+    by_name: dict[str, list[str]] = {}
+    for start in range(0, len(pending), _AST_FILE_BATCH_SIZE):
+        batch = pending[start : start + _AST_FILE_BATCH_SIZE]
+        res = ctx.call(
+            AST_QUERY_NODES_REF,
+            QueryNodesInput(
+                files=batch,
+                kinds=type_kinds,
+                include_markup=False,
+                sync=False,
+                limit=0,
+            ),
+        )
+        if not res.ok or res.value is None:
+            continue
+        for node in res.value.nodes:
+            if node.kind.lower() not in _TYPE_KINDS:
+                continue
+            norm_fp = _strip_leading_dot_slash(node.file_path)
+            if not norm_fp:
+                continue
+            bucket = by_name.setdefault(node.name, [])
+            if norm_fp not in bucket:
+                bucket.append(norm_fp)
+    return {name: tuple(fps) for name, fps in by_name.items()}
+
+
 def _batch_query_file_symbols(
     ctx: TaskContext,
     rel_paths: Sequence[str],
@@ -1126,11 +1162,42 @@ def _prewarm_docs_ast_caches(
             needed_files.append(rel)
 
     use_type_filter = has_type_lookup and bool(type_files_by_name)
+    if not use_type_filter and all_ref_types:
+        candidate_files: list[str] = []
+        seen_cands: set[str] = set()
+        for doc in managed_rows:
+            if doc.status in ("deprecated", "archived"):
+                continue
+            if not doc_backtick_refs.get(doc.file_path):
+                continue
+            for raw_sp in _parse_json_str_list(doc.source_paths_json):
+                path_part, _, _ = raw_sp.partition("#")
+                norm_sp = path_part.strip().replace("\\", "/")
+                if not norm_sp or _is_host_absolute(norm_sp, ""):
+                    continue
+                uri, rel_path, _anchor = _normalize_source_path_entry(raw_sp)
+                if not uri or not rel_path or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
+                    continue
+                is_dir = _vfs_is_dir_safe(ctx.vfs, uri, vfs_is_dir_cache)
+                if is_dir is False:
+                    if rel_path not in seen_cands:
+                        seen_cands.add(rel_path)
+                        candidate_files.append(rel_path)
+                elif is_dir is True:
+                    prefix = rel_path.rstrip("/")
+                    for child_rel in _list_dir_files_cached(ctx.vfs, uri, prefix, dir_files_cache):
+                        if child_rel not in seen_cands:
+                            seen_cands.add(child_rel)
+                            candidate_files.append(child_rel)
+        if len(candidate_files) > 16:
+            type_files_by_name = _batch_query_file_type_map(ctx, candidate_files)
+            use_type_filter = True
+
     for doc in managed_rows:
         if doc.status in ("deprecated", "archived"):
             continue
         ref_names = {p for p, _ in doc_backtick_refs.get(doc.file_path, ())}
-        if use_type_filter and not ref_names:
+        if not ref_names:
             continue
         for raw_sp in _parse_json_str_list(doc.source_paths_json):
             path_part, _, _ = raw_sp.partition("#")

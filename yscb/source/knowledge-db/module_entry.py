@@ -499,7 +499,7 @@ class KnowledgeDbModule(Module):
             path_prefixes=clean_prefixes,
             strict=req.strict,
             stamp_watermark=False,
-            trust_indexed_paths=False,
+            trust_indexed_paths=True,
             max_rendered_issues=cfg.max_rendered_issues,
         )
         if is_full_check:
