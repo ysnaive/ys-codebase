@@ -200,6 +200,54 @@ class CliRouteResolution:
     normalized_input: JsonObject = field(default_factory=dict)
 
 
+@dataclass(slots=True)
+class _GlobalFlagParseState:
+    """全域旗標掃描之可變狀態容器（避免回傳寬元組）。"""
+
+    help_requested: bool = False
+    json_output: bool = False
+    force_cold: bool = False
+    approve_token: Optional[str] = None
+    profile: bool = False
+    profile_mem: bool = False
+
+
+def _consume_global_flag_token(
+    tokens: tuple[str, ...],
+    idx: int,
+    state: _GlobalFlagParseState,
+) -> Optional[int]:
+    """入 tokens/idx/state -> 若當前位置為全域旗標則更新 state 並回傳下一個索引 -> 回 int|None。"""
+    tok = tokens[idx]
+    if tok in ("-h", "--help"):
+        state.help_requested = True
+        return idx + 1
+    if tok == "--json":
+        state.json_output = True
+        return idx + 1
+    if tok == "--cold":
+        state.force_cold = True
+        return idx + 1
+    if tok == "--profile":
+        state.profile = True
+        return idx + 1
+    if tok == "--profile-mem":
+        state.profile_mem = True
+        return idx + 1
+    if tok.startswith("--approve="):
+        val = tok[len("--approve=") :].strip()
+        if not val:
+            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, "Flag '--approve=' requires a non-empty token.")
+        state.approve_token = val
+        return idx + 1
+    if tok == "--approve":
+        if idx + 1 >= len(tokens) or not tokens[idx + 1].strip() or tokens[idx + 1].strip().startswith("-"):
+            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, "Flag '--approve' requires a non-empty token argument.")
+        state.approve_token = tokens[idx + 1].strip()
+        return idx + 2
+    return None
+
+
 def extract_global_flags(
     argv: Sequence[str],
     indices: Sequence[ModuleTasksIndex] = (),
@@ -208,12 +256,7 @@ def extract_global_flags(
     tokens = _coerce_cli_argv_tokens(argv)
     if indices:
         return extract_contextual_global_flags(tokens, indices)
-    help_req = False
-    json_out = False
-    cold = False
-    profile_req = False
-    profile_mem_req = False
-    approve_tok: Optional[str] = None
+    st = _GlobalFlagParseState()
     rem: list[str] = []
     idx = 0
     after_double_dash = False
@@ -230,50 +273,21 @@ def extract_global_flags(
             after_double_dash = True
             idx += 1
             continue
-        if tok in ("-h", "--help"):
-            help_req = True
-            idx += 1
-            continue
-        if tok == "--json":
-            json_out = True
-            idx += 1
-            continue
-        if tok == "--cold":
-            cold = True
-            idx += 1
-            continue
-        if tok == "--profile":
-            profile_req = True
-            idx += 1
-            continue
-        if tok == "--profile-mem":
-            profile_mem_req = True
-            idx += 1
-            continue
-        if tok.startswith("--approve="):
-            val = tok[len("--approve=") :].strip()
-            if not val:
-                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, "Flag '--approve=' requires a non-empty token.")
-            approve_tok = val
-            idx += 1
-            continue
-        if tok == "--approve":
-            if idx + 1 >= len(tokens) or not tokens[idx + 1].strip() or tokens[idx + 1].strip().startswith("-"):
-                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, "Flag '--approve' requires a non-empty token argument.")
-            approve_tok = tokens[idx + 1].strip()
-            idx += 2
+        next_idx = _consume_global_flag_token(tokens, idx, st)
+        if next_idx is not None:
+            idx = next_idx
             continue
         rem.append(tok)
         idx += 1
 
     return GlobalCliFlags(
-        help_requested=help_req,
-        json_output=json_out,
-        force_cold=cold,
-        approve_token=approve_tok,
+        help_requested=st.help_requested,
+        json_output=st.json_output,
+        force_cold=st.force_cold,
+        approve_token=st.approve_token,
         remaining_args=_ContextualRemainingTuple(rem, tokens),
-        profile=profile_req,
-        profile_mem=profile_mem_req,
+        profile=st.profile,
+        profile_mem=st.profile_mem,
     )
 
 
@@ -1116,12 +1130,7 @@ def extract_contextual_global_flags(
     cur = root
     in_cmd_prefix = True
     after_double_dash = False
-    help_req = False
-    json_out = False
-    cold = False
-    profile_req = False
-    profile_mem_req = False
-    approve_tok: Optional[str] = None
+    st = _GlobalFlagParseState()
     rem: list[str] = []
     missing_val_pair: Optional[tuple[str, str]] = None
     idx = 0
@@ -1159,38 +1168,9 @@ def extract_contextual_global_flags(
                     missing_val_pair = (tok, nxt_t)
             idx += 1
             continue
-        if tok in ("-h", "--help"):
-            help_req = True
-            idx += 1
-            continue
-        if tok == "--json":
-            json_out = True
-            idx += 1
-            continue
-        if tok == "--cold":
-            cold = True
-            idx += 1
-            continue
-        if tok == "--profile":
-            profile_req = True
-            idx += 1
-            continue
-        if tok == "--profile-mem":
-            profile_mem_req = True
-            idx += 1
-            continue
-        if tok.startswith("--approve="):
-            val = tok[len("--approve=") :].strip()
-            if not val:
-                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, "Flag '--approve=' requires a non-empty token.")
-            approve_tok = val
-            idx += 1
-            continue
-        if tok == "--approve":
-            if idx + 1 >= len(tokens) or not tokens[idx + 1].strip() or tokens[idx + 1].strip().startswith("-"):
-                raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, "Flag '--approve' requires a non-empty token argument.")
-            approve_tok = tokens[idx + 1].strip()
-            idx += 2
+        next_idx = _consume_global_flag_token(tokens, idx, st)
+        if next_idx is not None:
+            idx = next_idx
             continue
         if in_cmd_prefix:
             if tok.startswith("-"):
@@ -1210,13 +1190,13 @@ def extract_contextual_global_flags(
         idx += 1
 
     return GlobalCliFlags(
-        help_requested=help_req,
-        json_output=json_out,
-        force_cold=cold,
-        approve_token=approve_tok,
+        help_requested=st.help_requested,
+        json_output=st.json_output,
+        force_cold=st.force_cold,
+        approve_token=st.approve_token,
         remaining_args=_ContextualRemainingTuple(rem, tokens, missing_val_pair=missing_val_pair),
-        profile=profile_req,
-        profile_mem=profile_mem_req,
+        profile=st.profile,
+        profile_mem=st.profile_mem,
     )
 
 

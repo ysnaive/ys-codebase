@@ -108,6 +108,80 @@ def _posix_parent_and_name(raw_path: str) -> tuple[str, str]:
     return (raw_path[:idx], raw_path[idx + 1 :])
 
 
+def _is_reserved_yscb_rel_parts(
+    rel_parts: tuple[str, ...],
+    *,
+    owner: Optional[str],
+    allow_any_module_storage: bool,
+    authorized_schemes: frozenset[str],
+    overlaps_project: bool,
+    yscb_equals_host: bool,
+) -> bool:
+    """依相對 yscb_root 路徑段判定保護樹、跨模組隔離與來源樹邊界（無 I/O）。"""
+    norm_segs = [seg.casefold() for seg in rel_parts if seg and seg != "."]
+    if not norm_segs or any(seg == ".git" for seg in norm_segs):
+        return True
+    norm_rel = "/".join(norm_segs)
+    for prot_norm in _PROTECTED_YSCB_SUBTREES_CF:
+        if (
+            norm_rel == prot_norm
+            or norm_rel.startswith(f"{prot_norm}/")
+            or prot_norm.startswith(f"{norm_rel}/")
+        ):
+            return True
+    iso_hit = any(
+        norm_rel == iso_n or norm_rel.startswith(f"{iso_n}/") or iso_n.startswith(f"{norm_rel}/")
+        for iso_n in _ISOLATED_YSCB_SUBTREES_CF
+    )
+    if iso_hit:
+        top = norm_segs[0]
+        if top in ("config", "config.local"):
+            return True
+        if allow_any_module_storage:
+            if not (len(norm_segs) >= 2 and top in ("storage", "storage.local", ".cache")):
+                return True
+            seg_mod = rel_parts[1] if len(rel_parts) >= 2 else ""
+            if seg_mod.casefold() in _RESERVED_STORAGE_SECOND_SEGS:
+                return True
+            try:
+                _ = ModuleId(seg_mod)
+            except ValueError:
+                return True
+        else:
+            if owner is None or owner in ("", "project"):
+                return True
+            owner_nc = owner.casefold()
+            allowed_prefixes = (
+                f"storage/{owner_nc}",
+                f"storage.local/{owner_nc}",
+                f".cache/{owner_nc}",
+            )
+            if not any(norm_rel == pfx or norm_rel.startswith(f"{pfx}/") for pfx in allowed_prefixes):
+                return True
+    else:
+        top_seg = norm_segs[0]
+        if top_seg in _HOST_CONTROL_FILENAMES_CF or top_seg.startswith((".staging_", ".tmp_")) or top_seg == ".yscbignore":
+            return True
+        if top_seg == "source":
+            is_own_source = (
+                owner is not None
+                and owner not in ("", "project")
+                and len(norm_segs) >= 2
+                and norm_segs[1] == owner.casefold()
+            )
+            if not (
+                overlaps_project
+                or allow_any_module_storage
+                or ("module.source" in authorized_schemes)
+                or is_own_source
+            ):
+                return True
+        elif yscb_equals_host or owner is None:
+            if not (overlaps_project or allow_any_module_storage):
+                return True
+    return False
+
+
 # Why: 全程 casefold 比對，防大小寫不敏感系統繞過 .git、config 或跨模組 storage 隔離。
 def is_control_plane_reserved_path(
     hp: HostPath,
@@ -136,72 +210,20 @@ def is_control_plane_reserved_path(
         )
         rel_yscb = _posix_rel_parts(p_s, yscb_s)
         if rel_yscb is not None:
-            norm_segs = [seg.casefold() for seg in rel_yscb if seg and seg != "."]
-            if not norm_segs or any(seg == ".git" for seg in norm_segs):
-                return True
-            norm_rel = "/".join(norm_segs)
-            for prot_norm in _PROTECTED_YSCB_SUBTREES_CF:
-                if (
-                    norm_rel == prot_norm
-                    or norm_rel.startswith(f"{prot_norm}/")
-                    or prot_norm.startswith(f"{norm_rel}/")
-                ):
-                    return True
-            iso_hit = any(
-                norm_rel == iso_n or norm_rel.startswith(f"{iso_n}/") or iso_n.startswith(f"{norm_rel}/")
-                for iso_n in _ISOLATED_YSCB_SUBTREES_CF
+            overlaps_project = (
+                eff_proj_s is not None
+                and (yscb_s == eff_proj_s or _posix_is_proper_ancestor(yscb_s, eff_proj_s))
+                and (p_s == eff_proj_s or _posix_is_proper_ancestor(eff_proj_s, p_s))
             )
-            if iso_hit:
-                top = norm_segs[0]
-                if top in ("config", "config.local"):
-                    return True
-                if allow_any_module_storage:
-                    if not (len(norm_segs) >= 2 and top in ("storage", "storage.local", ".cache")):
-                        return True
-                    seg_mod = rel_yscb[1] if len(rel_yscb) >= 2 else ""
-                    if seg_mod.casefold() in _RESERVED_STORAGE_SECOND_SEGS:
-                        return True
-                    try:
-                        _ = ModuleId(seg_mod)
-                    except ValueError:
-                        return True
-                else:
-                    if owner is None or owner in ("", "project"):
-                        return True
-                    owner_nc = owner.casefold()
-                    allowed_prefixes = (
-                        f"storage/{owner_nc}",
-                        f"storage.local/{owner_nc}",
-                        f".cache/{owner_nc}",
-                    )
-                    if not any(norm_rel == pfx or norm_rel.startswith(f"{pfx}/") for pfx in allowed_prefixes):
-                        return True
-            else:
-                top_seg = norm_segs[0]
-                if top_seg in _HOST_CONTROL_FILENAMES_CF or top_seg.startswith((".staging_", ".tmp_")) or top_seg == ".yscbignore":
-                    return True
-                overlaps_project = (
-                    eff_proj_s is not None
-                    and (yscb_s == eff_proj_s or _posix_is_proper_ancestor(yscb_s, eff_proj_s))
-                    and (p_s == eff_proj_s or _posix_is_proper_ancestor(eff_proj_s, p_s))
-                )
-                if top_seg == "source":
-                    is_own_source = (
-                        owner is not None
-                        and owner not in ("", "project")
-                        and len(norm_segs) >= 2
-                        and norm_segs[1] == owner.casefold()
-                    )
-                    if not (
-                        overlaps_project
-                        or allow_any_module_storage
-                        or ("module.source" in authorized_schemes)
-                        or is_own_source
-                    ):
-                        return True
-                elif yscb_s == host_s or owner is None:
-                    if not (overlaps_project or allow_any_module_storage):
-                        return True
+            if _is_reserved_yscb_rel_parts(
+                rel_yscb,
+                owner=owner,
+                allow_any_module_storage=allow_any_module_storage,
+                authorized_schemes=authorized_schemes,
+                overlaps_project=overlaps_project,
+                yscb_equals_host=(yscb_s == host_s),
+            ):
+                return True
         elif _posix_is_proper_ancestor(host_s, p_s) and not allow_any_module_storage:
             if eff_proj_s is None or not (p_s == eff_proj_s or _posix_is_proper_ancestor(eff_proj_s, p_s)):
                 return True
@@ -232,76 +254,20 @@ def is_control_plane_reserved_path(
     )
     if p == yscb_p or yscb_p in p.parents:
         rel_parts = () if p == yscb_p else p.relative_to(yscb_p).parts
-        norm_segs = [seg.casefold() for seg in rel_parts if seg and seg != "."]
-        if not norm_segs or any(seg == ".git" for seg in norm_segs):
-            return True
-        norm_rel = "/".join(norm_segs)
-        for prot_norm in _PROTECTED_YSCB_SUBTREES_CF:
-            if (
-                norm_rel == prot_norm
-                or norm_rel.startswith(f"{prot_norm}/")
-                or prot_norm.startswith(f"{norm_rel}/")
-            ):
-                return True
-        iso_norms = _ISOLATED_YSCB_SUBTREES_CF
-        iso_hit = any(
-            norm_rel == iso_n or norm_rel.startswith(f"{iso_n}/") or iso_n.startswith(f"{norm_rel}/")
-            for iso_n in iso_norms
+        overlaps_project = (
+            eff_proj_p is not None
+            and (yscb_p == eff_proj_p or yscb_p in eff_proj_p.parents)
+            and (p == eff_proj_p or eff_proj_p in p.parents)
         )
-        if iso_hit:
-            top = norm_segs[0]
-            if top in ("config", "config.local"):
-                return True
-            if allow_any_module_storage:
-                if not (
-                    len(norm_segs) >= 2
-                    and top in ("storage", "storage.local", ".cache")
-                ):
-                    return True
-                seg_mod = rel_parts[1] if len(rel_parts) >= 2 else ""
-                if seg_mod.casefold() in _RESERVED_STORAGE_SECOND_SEGS:
-                    return True
-                try:
-                    _ = ModuleId(seg_mod)
-                except ValueError:
-                    return True
-            else:
-                if owner is None or owner in ("", "project"):
-                    return True
-                owner_nc = owner.casefold()
-                allowed_prefixes = (
-                    f"storage/{owner_nc}",
-                    f"storage.local/{owner_nc}",
-                    f".cache/{owner_nc}",
-                )
-                if not any(norm_rel == pfx or norm_rel.startswith(f"{pfx}/") for pfx in allowed_prefixes):
-                    return True
-        else:
-            top_seg = norm_segs[0]
-            if top_seg in _HOST_CONTROL_FILENAMES_CF or top_seg.startswith((".staging_", ".tmp_")) or top_seg == ".yscbignore":
-                return True
-            overlaps_project = (
-                eff_proj_p is not None
-                and (yscb_p == eff_proj_p or yscb_p in eff_proj_p.parents)
-                and (p == eff_proj_p or eff_proj_p in p.parents)
-            )
-            if top_seg == "source":
-                is_own_source = (
-                    owner is not None
-                    and owner not in ("", "project")
-                    and len(norm_segs) >= 2
-                    and norm_segs[1] == owner.casefold()
-                )
-                if not (
-                    overlaps_project
-                    or allow_any_module_storage
-                    or ("module.source" in authorized_schemes)
-                    or is_own_source
-                ):
-                    return True
-            elif yscb_p == host_p or owner is None:
-                if not (overlaps_project or allow_any_module_storage):
-                    return True
+        if _is_reserved_yscb_rel_parts(
+            rel_parts,
+            owner=owner,
+            allow_any_module_storage=allow_any_module_storage,
+            authorized_schemes=authorized_schemes,
+            overlaps_project=overlaps_project,
+            yscb_equals_host=(yscb_p == host_p),
+        ):
+            return True
     elif host_p in p.parents and not allow_any_module_storage:
         if eff_proj_p is None or not (p == eff_proj_p or eff_proj_p in p.parents):
             return True

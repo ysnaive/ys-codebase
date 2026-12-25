@@ -147,12 +147,6 @@ def active_step_invocation_scope(
         _ActiveServicesHolder.invocations().pop()
 
 
-def resolve_active_executing_module() -> Optional[ModuleId]:
-    """無參 -> 讀取當前執行緒最內層執行中步驟或生命週期鉤子之ModuleId -> 回ModuleId或None。"""
-    active_stack = _ActiveServicesHolder.stack()
-    return active_stack[-1].module_id if active_stack else None
-
-
 def resolve_active_caller_module() -> Optional[ModuleId]:
     """無參 -> 讀取當前執行緒巢狀呼叫之直接父層ModuleId -> 回ModuleId或None。"""
     inv = _ActiveServicesHolder.invocations()
@@ -218,7 +212,6 @@ __all__: tuple[str, ...] = (
     "resolve_active_call_tree_id",
     "resolve_active_caller_module",
     "resolve_active_correlation",
-    "resolve_active_executing_module",
     "resolve_active_profiler",
     "resolve_active_step_env_locale",
 )

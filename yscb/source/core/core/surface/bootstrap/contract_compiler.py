@@ -239,7 +239,7 @@ def resolve_tier0_disk_output_type(
             ProtectedModuleLoader.cleanup_package(stale_pkg_key)
 
 
-def _decode_task_presentation(
+def decode_task_presentation(
     output_tp: object,
     raw_value: JsonValue,
     *,
@@ -289,7 +289,7 @@ def resolve_task_presentation_impl(
     if mem_tp is not None:
         if not render_human and not task_entry.custom_exit_code:
             return (None, 0)
-        return _decode_task_presentation(mem_tp, raw_value, render_human=render_human)
+        return decode_task_presentation(mem_tp, raw_value, render_human=render_human)
 
     needs_custom = (render_human and task_entry.custom_render) or task_entry.custom_exit_code
     if not needs_custom:
@@ -311,7 +311,7 @@ def resolve_task_presentation_impl(
         )
         if disk_tp is None:
             return (None, None)
-        return _decode_task_presentation(disk_tp, raw_value, render_human=render_human)
+        return decode_task_presentation(disk_tp, raw_value, render_human=render_human)
 
     return (None, None)
 
@@ -385,44 +385,23 @@ def persist_core_disk_index_if_present(
         pass
 
 
-def _run_contract_compile_subprocess(
+def _execute_compile_subprocess(
     yscb_root: HostPath,
-    python_exe: HostPath,
-    desc: ModuleDescriptor,
-    mf_description: str,
-    sdk_catalog: Sequence[ModuleSdkCatalogEntry] = (),
+    cmd: list[str],
+    pythonpath: str,
     *,
-    modules_root: Optional[HostPath] = None,
+    label: str,
 ) -> tuple[Optional[ProbedModuleArtifacts], str, str]:
-    """入py/d/選配modules_root->隔離子行程編譯契約->回(產物?,錯誤類,詳情)"""
+    """入指令列與PYTHONPATH->於隔離UTF-8子行程執行契約編譯並解析JSON回傳->回(產物?,錯誤類,詳情)"""
     sub_env = build_isolated_python_env()
-    sub_env["PYTHONPATH"] = str(Path(__file__).resolve().parents[3])
+    sub_env["PYTHONPATH"] = pythonpath
     sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
     sub_env["PYTHONUTF8"] = "1"
     sub_env["PYTHONIOENCODING"] = "utf-8"
-    desc_json = json.dumps(DataclassCodec.encode_object(desc), separators=(",", ":"), ensure_ascii=False)
-    sdk_cat_json = json.dumps(
-        [DataclassCodec.encode_object(entry) for entry in sdk_catalog],
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
-    mod_root_arg = str(modules_root) if modules_root is not None else ""
     win_flags = subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0
     try:
         cp = subprocess.run(
-            [
-                str(python_exe),
-                "-X",
-                "utf8",
-                "-B",
-                "-c",
-                _TIER1_COMPILE_INDEX_SNIPPET,
-                str(yscb_root),
-                desc_json,
-                mf_description,
-                sdk_cat_json,
-                mod_root_arg,
-            ],
+            cmd,
             cwd=str(yscb_root),
             env=sub_env,
             capture_output=True,
@@ -446,7 +425,7 @@ def _run_contract_compile_subprocess(
             err_txt = str(doc.get("error") or cp.stderr.strip() or "unknown compile error")
             return (None, err_kind, err_txt)
         if not isinstance(doc.get("index"), Mapping):
-            return (None, "compile_error", "Missing 'index' object in contract compiler output.")
+            return (None, "compile_error", f"Missing 'index' object in {label} output.")
         idx_obj = ModuleTasksIndex.from_json_dict(doc["index"])
         raw_cfg_sc = doc.get("config_schema")
         raw_ext_sc = doc.get("contributes_schema")
@@ -461,6 +440,43 @@ def _run_contract_compile_subprocess(
         )
     except (ValueError, YscbError) as exc:
         return (None, "compile_error", safe_exception_summary(exc))
+
+
+def _run_contract_compile_subprocess(
+    yscb_root: HostPath,
+    python_exe: HostPath,
+    desc: ModuleDescriptor,
+    mf_description: str,
+    sdk_catalog: Sequence[ModuleSdkCatalogEntry] = (),
+    *,
+    modules_root: Optional[HostPath] = None,
+) -> tuple[Optional[ProbedModuleArtifacts], str, str]:
+    """入py/d/選配modules_root->隔離子行程編譯契約->回(產物?,錯誤類,詳情)"""
+    desc_json = json.dumps(DataclassCodec.encode_object(desc), separators=(",", ":"), ensure_ascii=False)
+    sdk_cat_json = json.dumps(
+        [DataclassCodec.encode_object(entry) for entry in sdk_catalog],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    mod_root_arg = str(modules_root) if modules_root is not None else ""
+    return _execute_compile_subprocess(
+        yscb_root,
+        [
+            str(python_exe),
+            "-X",
+            "utf8",
+            "-B",
+            "-c",
+            _TIER1_COMPILE_INDEX_SNIPPET,
+            str(yscb_root),
+            desc_json,
+            mf_description,
+            sdk_cat_json,
+            mod_root_arg,
+        ],
+        str(Path(__file__).resolve().parents[3]),
+        label="contract compiler",
+    )
 
 
 def _compile_tier1_tasks_index(
@@ -539,62 +555,21 @@ def _run_core_source_compile_subprocess(
     mf_description: str,
 ) -> tuple[Optional[ProbedModuleArtifacts], str, str]:
     """入source_dir->隔離子行程由磁碟源碼編譯core契約->回(產物?,錯誤類,詳情)"""
-    sub_env = build_isolated_python_env()
-    sub_env["PYTHONPATH"] = str(source_dir)
-    sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
-    sub_env["PYTHONUTF8"] = "1"
-    sub_env["PYTHONIOENCODING"] = "utf-8"
-    win_flags = subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0
-    try:
-        cp = subprocess.run(
-            [
-                sys.executable,
-                "-X",
-                "utf8",
-                "-B",
-                "-c",
-                _CORE_COMPILE_CONTRACTS_SNIPPET,
-                str(source_dir),
-                mf_description,
-            ],
-            cwd=str(yscb_root),
-            env=sub_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15.0,
-            check=False,
-            creationflags=win_flags,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return (None, "subprocess_error", safe_exception_summary(exc))
-    raw_out = cp.stdout.strip()
-    if not raw_out:
-        err_msg = cp.stderr.strip() or f"subprocess exited with code {cp.returncode}"
-        return (None, "subprocess_error", err_msg)
-    try:
-        doc = strict_parse_json_object(raw_out)
-        if doc.get("ok") is not True:
-            err_kind = str(doc.get("error_kind") or "compile_error")
-            err_txt = str(doc.get("error") or cp.stderr.strip() or "unknown compile error")
-            return (None, err_kind, err_txt)
-        if not isinstance(doc.get("index"), Mapping):
-            return (None, "compile_error", "Missing 'index' object in core contract compiler output.")
-        idx_obj = ModuleTasksIndex.from_json_dict(doc["index"])
-        raw_cfg_sc = doc.get("config_schema")
-        raw_ext_sc = doc.get("contributes_schema")
-        return (
-            ProbedModuleArtifacts(
-                tasks_index=idx_obj,
-                config_schema=dict(raw_cfg_sc) if isinstance(raw_cfg_sc, Mapping) else None,
-                contributes_schema=dict(raw_ext_sc) if isinstance(raw_ext_sc, Mapping) else None,
-            ),
-            "",
-            "",
-        )
-    except (ValueError, YscbError) as exc:
-        return (None, "compile_error", safe_exception_summary(exc))
+    return _execute_compile_subprocess(
+        yscb_root,
+        [
+            sys.executable,
+            "-X",
+            "utf8",
+            "-B",
+            "-c",
+            _CORE_COMPILE_CONTRACTS_SNIPPET,
+            str(source_dir),
+            mf_description,
+        ],
+        str(source_dir),
+        label="core contract compiler",
+    )
 
 
 _CONTRACTS_CACHE_MAX_ENTRIES: Final[int] = 32

@@ -485,67 +485,6 @@ def lookup_cold_workspace_dialect(yscb_root: HostPath) -> Optional[str]:
     return _LocaleGetterDialectRegistry.lookup_cold_root(yscb_root)
 
 
-class _HostDialectRegistry:
-    """宿主方言註冊表；_LOCK護惰性單例字典。"""
-    _LOCK: ClassVar[threading.RLock] = threading.RLock()
-    _INSTANCE: ClassVar[Optional[_HostDialectRegistry]] = None
-
-    def __init__(self) -> None:
-        """無參->建空方言字典->建構"""
-        self.dialects: dict[str, str] = {}
-
-    @classmethod
-    def _store(cls) -> _HostDialectRegistry:
-        """無參->持鎖惰性建取單例->回註冊表"""
-        if cls._INSTANCE is None:
-            cls._INSTANCE = cls()
-        return cls._INSTANCE
-
-    @classmethod
-    def bind(cls, yscb_root: HostPath, dialect: Optional[str]) -> None:
-        """入倉根與方言->持_LOCK淨化寫或刪->回None"""
-        key = yscb_root.comparison_key
-        clean = dialect.strip() if isinstance(dialect, str) and dialect.strip() else None
-        with cls._LOCK:
-            dialects = cls._store().dialects
-            if clean is None:
-                dialects.pop(key, None)
-            else:
-                dialects[key] = clean
-
-    @classmethod
-    def unbind(cls, yscb_root: HostPath) -> None:
-        """入倉根->持_LOCK刪方言->回None"""
-        with cls._LOCK:
-            cls._store().dialects.pop(yscb_root.comparison_key, None)
-
-    @classmethod
-    def resolve(cls, yscb_root: HostPath) -> Optional[str]:
-        """入倉根->持_LOCK查顯式方言->回字串或None"""
-        with cls._LOCK:
-            return cls._store().dialects.get(yscb_root.comparison_key)
-
-
-def register_workspace_host_dialect(yscb_root: HostPath, dialect: Optional[str]) -> None:
-    """入倉根與方言->委派綁宿主方言->回None"""
-    _HostDialectRegistry.bind(yscb_root, dialect)
-
-
-def unregister_workspace_host_dialect(yscb_root: HostPath) -> None:
-    """入倉根->委派清宿主方言->回None"""
-    _HostDialectRegistry.unbind(yscb_root)
-
-
-def resolve_explicit_workspace_host_dialect(yscb_root: HostPath) -> Optional[str]:
-    """入倉根->查顯式宿主方言->回字串或None"""
-    return _HostDialectRegistry.resolve(yscb_root)
-
-
-def resolve_workspace_host_dialect(yscb_root: HostPath) -> Optional[str]:
-    """入倉根->回顯式方言或冷偵測->回字串或None"""
-    return _HostDialectRegistry.resolve(yscb_root) or lookup_cold_workspace_dialect(yscb_root)
-
-
 def _capture_proxy_caller() -> Optional[str]:
     """無參->回溯兩幀擷檔名行號釋幀->回字串或None"""
     cur = inspect.currentframe()
@@ -1152,7 +1091,7 @@ def _create_workspace_services_factory_impl(
         elif locale_getter is not None:
             eff_dial = None
         else:
-            eff_dial = resolve_workspace_host_dialect(yscb_root) or dialect
+            eff_dial = lookup_cold_workspace_dialect(yscb_root) or dialect
         injected_mode = (
             not owns_config_store
             and contributes_aggregator is not None
@@ -1321,16 +1260,12 @@ __all__: tuple[str, ...] = (
     "lookup_cold_workspace_dialect_state",
     "lookup_locale_getter_dialect",
     "lookup_owner_locale_dialect",
-    "register_workspace_host_dialect",
     "resolve_active_call_tree_id",
     "resolve_active_correlation",
     "resolve_active_module_services",
     "resolve_active_profiler",
     "resolve_active_step_env_locale",
-    "resolve_explicit_workspace_host_dialect",
-    "resolve_workspace_host_dialect",
     "unbind_locale_getter_dialect",
     "unbind_locale_getter_owner",
-    "unregister_workspace_host_dialect",
     "unwrap_active_profiler",
 )

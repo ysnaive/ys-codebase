@@ -92,6 +92,7 @@ from core.foundation import (
 from core.metadata.config import (
     ConfigStore,
     ModuleManifest,
+    extract_registered_module_ids_strict,
     parse_pip_constraint_clauses,
     parse_pip_package_and_extras,
 )
@@ -603,55 +604,6 @@ def _discover_initialized_host_context(
     return (None, None)
 
 
-def _extract_sdk_registered_mids_strict(host_hp: HostPath, expected_ws: HostPath) -> Optional[frozenset[ModuleId]]:
-    """入host/root->核根取模組集->回frozenset|None"""
-    cfg_p = host_hp.path / "yscb.config.json"
-    if _is_symlink_or_reparse_path(cfg_p) or not cfg_p.is_file():
-        return None
-    raw_b = _read_nofollow_bounded_bytes(cfg_p, _MAX_INDEX_FILE_BYTES)
-    if raw_b is None:
-        return frozenset({CORE_MODULE_ID})
-    try:
-        doc = strict_parse_json_object(raw_b.decode("utf-8"))
-        lcfg_p = host_hp.path / "yscb.config.local.json"
-        ldoc: Optional[Mapping[str, object]] = None
-        if os.path.lexists(lcfg_p):
-            if _is_symlink_or_reparse_path(lcfg_p):
-                return frozenset({CORE_MODULE_ID})
-            lraw_b = _read_nofollow_bounded_bytes(lcfg_p, _MAX_INDEX_FILE_BYTES)
-            if lraw_b is None:
-                return frozenset({CORE_MODULE_ID})
-            ldoc = strict_parse_json_object(lraw_b.decode("utf-8"))
-        raw_yr = (
-            ldoc.get("yscb_root")
-            if (ldoc is not None and "yscb_root" in ldoc and ldoc.get("yscb_root") is not None)
-            else doc.get("yscb_root", ".yscb")
-        )
-        if type(raw_yr) is not str or not raw_yr.strip():
-            return frozenset({CORE_MODULE_ID})
-        root_cand = Path(raw_yr.strip())
-        if (root_cand.drive or root_cand.anchor) and not root_cand.is_absolute():
-            return frozenset({CORE_MODULE_ID})
-        raw_root_cand = root_cand if root_cand.is_absolute() else (host_hp.path / root_cand)
-        if _has_forbidden_symlink_in_path(raw_root_cand) or _is_symlink_or_reparse_path(raw_root_cand):
-            return frozenset({CORE_MODULE_ID})
-        if HostPath(raw_root_cand) != expected_ws:
-            return None
-        raw_im = doc.get("installed_modules")
-        if not isinstance(raw_im, Mapping):
-            return frozenset({CORE_MODULE_ID})
-        mids: set[ModuleId] = {CORE_MODULE_ID}
-        for k, v in raw_im.items():
-            if type(k) is str and isinstance(v, Mapping):
-                try:
-                    mids.add(ModuleId(k))
-                except ValueError:
-                    pass
-        return frozenset(mids)
-    except (OSError, UnicodeDecodeError, ValueError, YscbError):
-        return frozenset({CORE_MODULE_ID})
-
-
 class _SdkWorkspaceModuleProvider(ModuleProviderPort):
     """模組提供者;RLock護_cached與排除集"""
 
@@ -695,7 +647,7 @@ class _SdkWorkspaceModuleProvider(ModuleProviderPort):
                 break
         allowed_mids: Optional[frozenset[ModuleId]] = None
         if disc_host is not None:
-            extracted = _extract_sdk_registered_mids_strict(disc_host, self._workspace_root)
+            extracted = extract_registered_module_ids_strict(disc_host, self._workspace_root)
             allowed_mids = extracted if extracted is not None else frozenset({CORE_MODULE_ID})
         elif has_explicit_or_std_cfg:
             allowed_mids = frozenset({CORE_MODULE_ID})
@@ -1221,7 +1173,7 @@ class _LazySdkWorkspaceContext(ConfigViewPort):
         raw_mfs = discover_installed_manifests_map(self._workspace_root)
         user_mids = frozenset(self._live_specs.keys()) | {CORE_MODULE_ID}
         if self._host_dir is not None:
-            extracted = _extract_sdk_registered_mids_strict(self._host_dir, self._workspace_root)
+            extracted = extract_registered_module_ids_strict(self._host_dir, self._workspace_root)
             allowed = (extracted if extracted is not None else frozenset({CORE_MODULE_ID})) | user_mids
             return tuple(mf for mid, mf in raw_mfs.items() if mid in allowed)
         for chk_dir in (

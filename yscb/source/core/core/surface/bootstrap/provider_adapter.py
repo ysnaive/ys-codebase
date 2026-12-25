@@ -49,6 +49,8 @@ from core.foundation import (
 from core.metadata.config import (
     ConfigStore,
     ModuleManifest,
+    discover_installed_modules_with_fingerprint,
+    extract_registered_module_ids_strict,
 )
 from core.metadata.contributes import (
     AggregatedContributes,
@@ -233,52 +235,7 @@ def discover_peer_workspace_host_dir(peer_ws: HostPath) -> HostPath:
 
 def extract_registered_mids_strict(host_hp: HostPath, expected_yscb_root: HostPath) -> Optional[frozenset[ModuleId]]:
     """入host/根->驗根取模組->回frozenset?"""
-    cfg_hp = try_resolve_contained_subpath(host_hp, "yscb.config.json")
-    if cfg_hp is None or is_symlink_or_reparse(str(cfg_hp)) or not os.path.isfile(str(cfg_hp)):
-        return None
-    try:
-        raw_b = read_nofollow_regular_bytes(str(cfg_hp), max_bytes=MAX_JSON_FILE_BYTES)
-        if raw_b is None:
-            return frozenset({CORE_MODULE_ID})
-        doc = strict_parse_json_object(raw_b.decode("utf-8"))
-        lcfg_hp = try_resolve_contained_subpath(host_hp, "yscb.config.local.json")
-        ldoc: Optional[Mapping[str, object]] = None
-        if lcfg_hp is not None:
-            if is_symlink_or_reparse(str(lcfg_hp)):
-                return frozenset({CORE_MODULE_ID})
-            if os.path.lexists(str(lcfg_hp)):
-                lraw_b = read_nofollow_regular_bytes(str(lcfg_hp), max_bytes=MAX_JSON_FILE_BYTES)
-                if lraw_b is None:
-                    return frozenset({CORE_MODULE_ID})
-                ldoc = strict_parse_json_object(lraw_b.decode("utf-8"))
-        raw_yr = (
-            ldoc.get("yscb_root")
-            if (ldoc is not None and "yscb_root" in ldoc and ldoc.get("yscb_root") is not None)
-            else doc.get("yscb_root", ".yscb")
-        )
-        if type(raw_yr) is not str or not raw_yr.strip():
-            return frozenset({CORE_MODULE_ID})
-        root_cand = Path(raw_yr.strip())
-        if (root_cand.drive or root_cand.anchor) and not root_cand.is_absolute():
-            return frozenset({CORE_MODULE_ID})
-        raw_root_cand = root_cand if root_cand.is_absolute() else (host_hp.path / root_cand)
-        if has_symlink_raw_path(str(raw_root_cand)) or is_symlink_or_reparse(str(raw_root_cand)):
-            return frozenset({CORE_MODULE_ID})
-        if HostPath(raw_root_cand) != expected_yscb_root:
-            return None
-        raw_im = doc.get("installed_modules")
-        if not isinstance(raw_im, Mapping):
-            return frozenset({CORE_MODULE_ID})
-        mids: set[ModuleId] = {CORE_MODULE_ID}
-        for k, v in raw_im.items():
-            if type(k) is str and isinstance(v, Mapping):
-                try:
-                    mids.add(ModuleId(k))
-                except ValueError:
-                    pass
-        return frozenset(mids)
-    except (OSError, UnicodeDecodeError, ValueError, YscbError):
-        return frozenset({CORE_MODULE_ID})
+    return extract_registered_module_ids_strict(host_hp, expected_yscb_root)
 
 
 class ModuleProviderAdapter(ModuleProviderPort):
@@ -323,35 +280,8 @@ class ModuleProviderAdapter(ModuleProviderPort):
 
     def _resolve_registered_module_ids(self) -> Optional[frozenset[ModuleId]]:
         """入->尋組態模組->回frozenset?"""
-        cands: list[Path] = []
-        if self._host_dir is not None:
-            cands.append(self._host_dir.path)
-        cur_p = self._yscb_root.path
-        for _ in range(64):
-            if is_symlink_or_reparse(str(cur_p)):
-                break
-            if cur_p not in cands:
-                cands.append(cur_p)
-            if cur_p.parent == cur_p:
-                break
-            cur_p = cur_p.parent
-        for cand_p in cands:
-            if has_symlink_raw_path(str(cand_p)) or is_symlink_or_reparse(str(cand_p)):
-                continue
-            cand_hp = HostPath(cand_p)
-            cfg_hp = try_resolve_contained_subpath(cand_hp, "yscb.config.json")
-            if cfg_hp is not None and not is_symlink_or_reparse(str(cfg_hp)) and os.path.isfile(str(cfg_hp)):
-                is_direct_host = (
-                    (self._host_dir is not None and cand_p == self._host_dir.path)
-                    or cand_p == self._yscb_root.path
-                    or (self._yscb_root.path.name == ".yscb" and cand_p == self._yscb_root.path.parent)
-                )
-                extracted = extract_registered_mids_strict(cand_hp, self._yscb_root)
-                if extracted is not None:
-                    return extracted
-                if is_direct_host:
-                    return frozenset({CORE_MODULE_ID})
-        return None
+        mids, _fp = discover_installed_modules_with_fingerprint(self._yscb_root, host_dir=self._host_dir)
+        return mids
 
     def _build_descriptors(self) -> tuple[ModuleDescriptor, ...]:
         """入->聚清單索引venv->回tuple"""

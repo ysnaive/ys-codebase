@@ -10,8 +10,10 @@ from enum import Enum
 import re
 import threading
 from types import MappingProxyType
-from typing import ClassVar, Final, Mapping, Optional
+from typing import ClassVar, Final, Mapping, Optional, TypeVar
 from weakref import WeakKeyDictionary
+
+_TVal = TypeVar("_TVal")
 
 from core.foundation.errors import ErrorCode, YscbError
 from core.foundation.primitives import (
@@ -143,56 +145,48 @@ def _cfg_validate_venv_group(raw_group: Optional[str]) -> Optional[str]:
     return group
 
 
+def _cfg_freeze_module_mapping(
+    raw: object,
+    value_type: type[_TVal],
+    *,
+    field_name: str,
+    value_label: str,
+) -> Mapping[ModuleId, _TVal]:
+    """入 raw 與值型別 -> 驗 Mapping[非保留ModuleId, value_type]（無I/O） -> 回 MappingProxyType 或拋錯。"""
+    if not isinstance(raw, Mapping):
+        raise YscbError(
+            ErrorCode.CONFIG_INVALID,
+            f"ModuleManifest.{field_name} must be a Mapping, got {type(raw).__name__}",
+        )
+    out: dict[ModuleId, _TVal] = {}
+    for mod_id, val in raw.items():
+        if not isinstance(mod_id, ModuleId):
+            raise YscbError(
+                ErrorCode.CONFIG_INVALID,
+                f"ModuleManifest.{field_name} keys must be ModuleId, got {mod_id!r}",
+            )
+        cfg_assert_not_reserved_module_id(mod_id, f"ModuleManifest.{field_name} key")
+        if not isinstance(val, value_type):
+            raise YscbError(
+                ErrorCode.CONFIG_INVALID,
+                f"ModuleManifest.{field_name}[{mod_id}] must be {value_label}, got {val!r}",
+            )
+        out[mod_id] = val
+    return MappingProxyType(out)
+
+
 def _cfg_freeze_dependencies(
     raw: object,
 ) -> Mapping[ModuleId, VersionConstraint]:
     """入 raw -> 驗 Mapping[非保留ModuleId, VersionConstraint]（無I/O） -> 回 MappingProxyType 或拋錯。"""
-    if not isinstance(raw, Mapping):
-        raise YscbError(
-            ErrorCode.CONFIG_INVALID,
-            f"ModuleManifest.dependencies must be a Mapping, got {type(raw).__name__}",
-        )
-    out: dict[ModuleId, VersionConstraint] = {}
-    for mod_id, constraint in raw.items():
-        if not isinstance(mod_id, ModuleId):
-            raise YscbError(
-                ErrorCode.CONFIG_INVALID,
-                f"ModuleManifest.dependencies keys must be ModuleId, got {mod_id!r}",
-            )
-        cfg_assert_not_reserved_module_id(mod_id, "ModuleManifest.dependencies key")
-        if not isinstance(constraint, VersionConstraint):
-            raise YscbError(
-                ErrorCode.CONFIG_INVALID,
-                f"ModuleManifest.dependencies[{mod_id}] must be VersionConstraint, got {constraint!r}",
-            )
-        out[mod_id] = constraint
-    return MappingProxyType(out)
+    return _cfg_freeze_module_mapping(raw, VersionConstraint, field_name="dependencies", value_label="VersionConstraint")
 
 
 def _cfg_freeze_optional_dependencies(
     raw: object,
 ) -> Mapping[ModuleId, OptionalDependencySpec]:
     """入 raw -> 驗 Mapping[非保留ModuleId, OptionalDependencySpec](無I/O) -> 回唯讀映射或拋 CONFIG_INVALID。"""
-    if not isinstance(raw, Mapping):
-        raise YscbError(
-            ErrorCode.CONFIG_INVALID,
-            f"ModuleManifest.optional must be a Mapping, got {type(raw).__name__}",
-        )
-    out: dict[ModuleId, OptionalDependencySpec] = {}
-    for mod_id, spec in raw.items():
-        if not isinstance(mod_id, ModuleId):
-            raise YscbError(
-                ErrorCode.CONFIG_INVALID,
-                f"ModuleManifest.optional keys must be ModuleId, got {mod_id!r}",
-            )
-        cfg_assert_not_reserved_module_id(mod_id, "ModuleManifest.optional key")
-        if not isinstance(spec, OptionalDependencySpec):
-            raise YscbError(
-                ErrorCode.CONFIG_INVALID,
-                f"ModuleManifest.optional[{mod_id}] must be OptionalDependencySpec, got {spec!r}",
-            )
-        out[mod_id] = spec
-    return MappingProxyType(out)
+    return _cfg_freeze_module_mapping(raw, OptionalDependencySpec, field_name="optional", value_label="OptionalDependencySpec")
 
 
 def normalize_pep503_token(raw_token: str, *, label: str = "pip package name") -> str:

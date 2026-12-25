@@ -35,6 +35,7 @@ if TYPE_CHECKING:
         CliDispatcherPort,
         CliKernelFactoryFn,
         CliKernelSession,
+        invoke_ephemeral_daemon_rpc_for_entry,
     )
     from core.surface.cli.help_renderer import HelpRenderer, render_task_help
     from core.surface.cli.index import (
@@ -93,6 +94,7 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "evaluate_security_gate": "core.surface.cli.approval",
         "extract_global_flags": "core.surface.cli.parser",
         "format_canonical_cli_command": "core.surface.cli.parser",
+        "invoke_ephemeral_daemon_rpc_for_entry": "core.surface.cli.fast_session",
         "main": "core.surface.cli.entrypoint",
         "register_cli_kernel_factory": "core.surface.cli.entrypoint",
         "render_task_help": "core.surface.cli.help_renderer",
@@ -145,6 +147,7 @@ __all__: tuple[str, ...] = (
     "evaluate_security_gate",
     "extract_global_flags",
     "format_canonical_cli_command",
+    "invoke_ephemeral_daemon_rpc_for_entry",
     "main",
     "register_cli_kernel_factory",
     "render_task_help",

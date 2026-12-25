@@ -43,7 +43,6 @@ from core.execution.runtime.services import (
     BoundLocaleDialect,
     HOST_DIALECT_ENV_KEY,
     lookup_cold_workspace_dialect_state,
-    resolve_explicit_workspace_host_dialect,
 )
 from core.execution.runtime.coordinator import PriorityHandle, wait_on_event_with_cancel
 from core.execution.runtime.wire import (
@@ -786,10 +785,6 @@ def _build_worker_subproc_env(auth_token: str, workspace_root: HostPath, opts: _
             _strip_env_key_ci(env, "YSCB_LOCALE")
             if bd.raw_env_locale_override:
                 env["YSCB_LOCALE"] = bd.raw_env_locale_override
-        return env
-    explicit_dial = resolve_explicit_workspace_host_dialect(workspace_root)
-    if explicit_dial is not None:
-        env[HOST_DIALECT_ENV_KEY] = explicit_dial
         return env
     cold_state = lookup_cold_workspace_dialect_state(workspace_root)
     if cold_state.has_active_kernel:

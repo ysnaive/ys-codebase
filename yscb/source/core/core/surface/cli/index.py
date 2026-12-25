@@ -8,7 +8,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import os
-from pathlib import Path
 import stat
 from types import MappingProxyType
 from typing import Final, Mapping, Optional, Sequence
@@ -30,7 +29,6 @@ from core.execution.runtime import (
 from core.filesystem.fs import (
     MAX_JSON_FILE_BYTES,
     atomic_write_json,
-    has_symlink_raw_path,
     is_symlink_or_reparse,
     read_json_dict,
     read_nofollow_regular_bytes,
@@ -58,6 +56,8 @@ from core.foundation import (
     require_typed_tuple,
     strict_parse_json_object,
 )
+
+from core.metadata.config import discover_installed_modules_with_fingerprint
 
 TASKS_INDEX_SCHEMA_VERSION: Final[int] = 2
 _TASKS_INDEX_FILENAME: Final[str] = "tasks.index.json"
@@ -738,110 +738,10 @@ class WorkspaceTasksIndexCache:
 
     def _resolve_installed_module_filter(self) -> tuple[Optional[frozenset[str]], Optional[list[int]]]:
         """入self -> 無連結探測宿主yscb.config.json解析installed_modules白名單與組態檔stat指紋 -> 回(白名單或None, 指紋或None)。"""
-        cands: list[Path] = []
-        if self._host_dir is not None:
-            cands.append(self._host_dir.path)
-        cur_p = self._yscb_root.path
-        for _ in range(64):
-            if is_symlink_or_reparse(str(cur_p)):
-                break
-            if cur_p not in cands:
-                cands.append(cur_p)
-            if cur_p.parent == cur_p:
-                break
-            cur_p = cur_p.parent
-        for cand_p in cands:
-            if has_symlink_raw_path(str(cand_p)) or is_symlink_or_reparse(str(cand_p)):
-                continue
-            cand_hp = HostPath(cand_p)
-            cfg_hp = try_resolve_contained_subpath(cand_hp, "yscb.config.json")
-            if cfg_hp is not None and not is_symlink_or_reparse(str(cfg_hp)):
-                try:
-                    st = os.lstat(str(cfg_hp))
-                except OSError:
-                    st = None
-                if st is not None and stat.S_ISREG(st.st_mode):
-                    is_direct_host = (
-                        (self._host_dir is not None and cand_p == self._host_dir.path)
-                        or cand_p == self._yscb_root.path
-                        or (self._yscb_root.path.name == ".yscb" and cand_p == self._yscb_root.path.parent)
-                    )
-                    doc = read_json_dict(cfg_hp)
-                    if not isinstance(doc, Mapping):
-                        if is_direct_host:
-                            return (frozenset({CORE_MODULE_ID.value}), [int(st.st_mtime_ns), int(st.st_size), -1, -1])
-                    else:
-                        lcfg_hp = try_resolve_contained_subpath(cand_hp, "yscb.config.local.json")
-                        lst: Optional[os.stat_result] = None
-                        ldoc: Optional[Mapping[str, object]] = None
-                        if lcfg_hp is not None and os.path.lexists(str(lcfg_hp)):
-                            if is_symlink_or_reparse(str(lcfg_hp)):
-                                if is_direct_host:
-                                    return (frozenset({CORE_MODULE_ID.value}), [int(st.st_mtime_ns), int(st.st_size), -2, -2])
-                                continue
-                            try:
-                                cand_lst = os.lstat(str(lcfg_hp))
-                                if stat.S_ISREG(cand_lst.st_mode):
-                                    lst = cand_lst
-                                    ldoc = read_json_dict(lcfg_hp)
-                                    if not isinstance(ldoc, Mapping):
-                                        if is_direct_host:
-                                            return (
-                                                frozenset({CORE_MODULE_ID.value}),
-                                                [int(st.st_mtime_ns), int(st.st_size), int(cand_lst.st_mtime_ns), int(cand_lst.st_size)],
-                                            )
-                                        continue
-                            except OSError:
-                                lst = None
-                        raw_rel = (
-                            str(ldoc["yscb_root"]).strip()
-                            if (isinstance(ldoc, Mapping) and type(ldoc.get("yscb_root")) is str and str(ldoc["yscb_root"]).strip())
-                            else (str(doc.get("yscb_root", ".yscb")).strip() if type(doc.get("yscb_root", ".yscb")) is str else ".yscb")
-                        )
-                        resolved_yr: Optional[HostPath] = None
-                        root_cand = Path(raw_rel)
-                        if (root_cand.drive or root_cand.anchor) and not root_cand.is_absolute():
-                            resolved_yr = None
-                        elif root_cand.is_absolute():
-                            if (
-                                ".." not in root_cand.parts
-                                and not has_symlink_raw_path(str(root_cand))
-                                and not is_symlink_or_reparse(str(root_cand))
-                            ):
-                                try:
-                                    resolved_yr = HostPath(root_cand)
-                                except (OSError, ValueError):
-                                    resolved_yr = None
-                        else:
-                            norm_rel = raw_rel.replace("\\", "/").strip()
-                            raw_segs = [seg for seg in norm_rel.split("/") if seg and seg != "."]
-                            if ".." in norm_rel.split("/"):
-                                resolved_yr = None
-                            elif not raw_segs:
-                                resolved_yr = cand_hp
-                            else:
-                                cand_raw = cand_p.joinpath(*raw_segs)
-                                if not has_symlink_raw_path(str(cand_raw)) and not is_symlink_or_reparse(str(cand_raw)):
-                                    try:
-                                        resolved_yr = HostPath(cand_raw)
-                                    except (OSError, ValueError):
-                                        resolved_yr = None
-                        if resolved_yr is not None and resolved_yr == self._yscb_root:
-                            fp_vals = [
-                                int(st.st_mtime_ns),
-                                int(st.st_size),
-                                int(lst.st_mtime_ns) if lst is not None else -1,
-                                int(lst.st_size) if lst is not None else -1,
-                            ]
-                            raw_im = doc.get("installed_modules")
-                            if isinstance(raw_im, Mapping):
-                                allowed = frozenset(
-                                    {str(k) for k, v in raw_im.items() if type(k) is str and isinstance(v, Mapping)}
-                                    | {CORE_MODULE_ID.value}
-                                )
-                                return (allowed, fp_vals)
-                            return (frozenset({CORE_MODULE_ID.value}), fp_vals)
-        return (None, None)
+        mids, fp_vals = discover_installed_modules_with_fingerprint(self._yscb_root, host_dir=self._host_dir)
+        if mids is None:
+            return (None, None)
+        return (frozenset(m.value for m in mids), fp_vals)
 
     def _has_valid_module_manifest(self, mod_name: str) -> bool:
         """入模組目錄名 -> 對非core模組無連結讀取manifest.json核對id欄位與目錄名一致 -> 合法回True，否則回False。"""

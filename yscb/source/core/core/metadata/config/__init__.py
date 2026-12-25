@@ -10,6 +10,10 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from core.metadata.config.infill import DeepInfiller
+    from core.metadata.config.installed_probe import (
+        discover_installed_modules_with_fingerprint,
+        extract_registered_module_ids_strict,
+    )
     from core.metadata.config.manifest import (
         ModuleManifest,
         OptionalDependencySpec,
@@ -47,7 +51,9 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "SnapshotMeta": "core.metadata.config.snapshot",
         "SnapshotRetentionPolicy": "core.metadata.config.snapshot",
         "SnapshotVault": "core.metadata.config.snapshot",
+        "discover_installed_modules_with_fingerprint": "core.metadata.config.installed_probe",
         "extract_json_schema_defaults": "core.metadata.config.matrix",
+        "extract_registered_module_ids_strict": "core.metadata.config.installed_probe",
         "lookup_compiled_module_group_summaries": "core.metadata.config.manifest",
         "lookup_compiled_module_root_default_tasks": "core.metadata.config.manifest",
         "lookup_compiled_module_surface_meta": "core.metadata.config.manifest",
@@ -84,7 +90,9 @@ __all__ = (
     "SnapshotMeta",
     "SnapshotRetentionPolicy",
     "SnapshotVault",
+    "discover_installed_modules_with_fingerprint",
     "extract_json_schema_defaults",
+    "extract_registered_module_ids_strict",
     "lookup_compiled_module_group_summaries",
     "lookup_compiled_module_root_default_tasks",
     "lookup_compiled_module_surface_meta",

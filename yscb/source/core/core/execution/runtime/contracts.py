@@ -119,7 +119,6 @@ _URL_CRED_ENV_UPPER: frozenset[str] = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "A
 _INLINE_ENV_URL_CRED_RE = re.compile(r"(?:^|(?<=[\s,;]))([a-zA-Z][a-zA-Z0-9+.-]*://|//)?[^/\s?#]+@")
 WORKER_AUTH_ENV_KEY: str = "_YSCB_WORKER_AUTH_TOKEN"
 LOCKS_SUBDIR: str = "locks"
-INSTALLER_LOCK_STEM: str = "installer"
 INSTALLER_LOCK_FILENAME: str = "installer.lock"
 MODULES_DIRNAME: str = ".modules"
 DEFAULT_CACHE_DIRNAME: str = ".cache"
