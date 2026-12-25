@@ -69,6 +69,21 @@ def _render_module_entry(module_id: str, description: str) -> str:
     )
 
 
+def _render_module_readme(module_id: str, description: str) -> str:
+    """產生符合下游視角規範之最小模組 README.md 範本。"""
+    return (
+        f"# `{module_id}`\n"
+        "\n"
+        f"{description}\n"
+        "\n"
+        "## Quick Start\n"
+        "\n"
+        "```bash\n"
+        f"python yscb.py {module_id} status\n"
+        "```\n"
+    )
+
+
 def create_module_scaffold(ctx: TaskContext, req: CreateModuleInput) -> CreateModuleOutput:
     """入 TaskContext 與 CreateModuleInput -> 驗證名稱並寫入 2.0 骨架至 module.source://<name>/ -> 回 CreateModuleOutput。"""
     raw_name = req.name.strip()
@@ -120,6 +135,7 @@ def create_module_scaffold(ctx: TaskContext, req: CreateModuleInput) -> CreateMo
 
     files_to_write: tuple[tuple[str, str], ...] = (
         ("manifest.json", json.dumps(manifest_doc, indent=2, ensure_ascii=False) + "\n"),
+        ("README.md", _render_module_readme(mid.value, description)),
         ("module_entry.py", _render_module_entry(mid.value, description)),
         ("configurable/config.project.json.tmpl", "{}\n"),
         (".yscbignore", ignore_text),

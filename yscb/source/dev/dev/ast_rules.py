@@ -662,7 +662,7 @@ _AUDIT_NODE_TYPES: Final[frozenset[type[ast.AST]]] = frozenset(
 
 _HAS_TYPE_PARAMS: Final[bool] = sys.version_info >= (3, 12)
 _COLLECTED_NODE_TYPES: Final[frozenset[type[ast.AST]]] = _AUDIT_NODE_TYPES | frozenset(
-    {ast.Module, ast.ClassDef, ast.AnnAssign, ast.Subscript}
+    {ast.Module, ast.ClassDef, ast.AnnAssign, ast.Subscript, ast.FormattedValue}
 )
 _LEAF_AST_TYPES: Final[frozenset[type[ast.AST]]] = frozenset(
     {ast.Name, ast.Constant, ast.Import, ast.ImportFrom, ast.Pass, ast.Break, ast.Continue, ast.Global, ast.Nonlocal}
@@ -833,6 +833,7 @@ def audit_python_source(raw_text: str, tree: ast.Module, ctx: SourceAuditContext
     findings: list[CheckFinding] = []
     _check_type_ignore_comments(raw_text, findings)
     all_nodes = _collect_audit_nodes_fast(tree)
+    findings.extend(check_py311_fstring_compat(raw_text, tree, all_nodes=all_nodes))
     _check_symtable(raw_text, tree, ctx.rel_posix, findings, all_nodes=all_nodes)
     _check_top_imports_and_defs(tree, all_nodes, ctx.rel_posix, findings)
 
@@ -1179,4 +1180,324 @@ def audit_test_base_classes(tree: ast.Module) -> list[CheckFinding]:
                         line=node.lineno,
                     )
                 )
+    return findings
+
+
+def _extract_expr_byte_slice(raw_lines: Sequence[bytes], node: ast.expr) -> str:
+    lineno = node.lineno
+    end_lineno = node.end_lineno
+    col = node.col_offset
+    end_col = node.end_col_offset
+    if end_lineno is None or end_col is None or lineno < 1 or end_lineno > len(raw_lines):
+        return ""
+    if lineno == end_lineno:
+        return raw_lines[lineno - 1][col:end_col].decode("utf-8", errors="replace")
+    parts = [raw_lines[lineno - 1][col:]]
+    parts.extend(raw_lines[lineno : end_lineno - 1])
+    parts.append(raw_lines[end_lineno - 1][:end_col])
+    return b"".join(parts).decode("utf-8", errors="replace")
+
+
+def check_py311_fstring_compat(
+    raw_text: str,
+    tree: ast.Module,
+    *,
+    all_nodes: Optional[Sequence[ast.AST]] = None,
+) -> list[CheckFinding]:
+    """純 AST 檢核 f-string 運算式內是否含反斜線（PEP 701 於 Python 3.11 會觸發 SyntaxError）。"""
+    if "\\" not in raw_text:
+        return []
+    raw_lines = raw_text.encode("utf-8").splitlines(keepends=True)
+    nodes_iter = all_nodes if all_nodes is not None else tuple(ast.walk(tree))
+    findings: list[CheckFinding] = []
+    for node in nodes_iter:
+        if type(node) is ast.FormattedValue:
+            seg = _extract_expr_byte_slice(raw_lines, node.value)
+            if "\\" in seg:
+                findings.append(
+                    CheckFinding(
+                        rule_id="PY311_FSTRING_BACKSLASH",
+                        category="QUALITY",
+                        message=f"Python 3.11 incompatibility: backslash inside f-string expression: {seg!r}",
+                        line=node.lineno,
+                    )
+                )
+    return findings
+
+
+_LAUNCHER_BOOT_DELEGATE_FNS: Final[frozenset[str]] = frozenset(
+    {"_delegate_to_microkernel", "_lazy_open_kernel_session", "_lazy_builtin_indices"}
+)
+_LAUNCHER_ALLOWED_DELEGATE_MODS: Final[frozenset[str]] = frozenset(
+    {"core.foundation", "core.surface.cli", "core.surface.bootstrap"}
+)
+_LAUNCHER_PLATFORM_STDLIB_IMPORTS: Final[frozenset[str]] = frozenset(
+    {"ctypes", "msvcrt", "fcntl", "resource", "winreg", "termios"}
+)
+_LAUNCHER_IMMUTABLE_GLOBAL_CALLS: Final[frozenset[str]] = frozenset(
+    {
+        "WinDLL",
+        "POINTER",
+        "frozenset",
+        "tuple",
+        "TypeVar",
+        "NewType",
+        "compile",
+        "ModuleId",
+        "TaskId",
+        "EventId",
+        "EventMetadata",
+        "min",
+        "max",
+        "float",
+        "int",
+        "str",
+        "bool",
+        "bytes",
+        "MappingProxyType",
+        "CDLL",
+        "CFUNCTYPE",
+        "WINFUNCTYPE",
+        "Struct",
+        "_resolve_msg_dontwait",
+        "isfile",
+    }
+)
+_LAUNCHER_IMMUTABLE_CLASS_EXTRA_CALLS: Final[frozenset[str]] = frozenset(
+    {"field", "auto", "DaemonConnectionConfig"}
+)
+_LAUNCHER_PRIVATE_CLASSVAR_SYNC_CALLS: Final[frozenset[str]] = frozenset(
+    {"Lock", "RLock", "WeakKeyDictionary", "WeakSet"}
+)
+
+
+def _is_launcher_mutable_global_expr(expr: Optional[ast.expr]) -> bool:
+    if expr is None:
+        return False
+    if isinstance(expr, (ast.Dict, ast.List, ast.Set, ast.DictComp, ast.ListComp, ast.SetComp)):
+        return True
+    if isinstance(expr, ast.BoolOp):
+        return any(_is_launcher_mutable_global_expr(v) for v in expr.values)
+    if isinstance(expr, ast.BinOp):
+        return _is_launcher_mutable_global_expr(expr.left) or _is_launcher_mutable_global_expr(expr.right)
+    if isinstance(expr, ast.IfExp):
+        return _is_launcher_mutable_global_expr(expr.body) or _is_launcher_mutable_global_expr(expr.orelse)
+    if isinstance(expr, ast.NamedExpr):
+        return _is_launcher_mutable_global_expr(expr.value)
+    if isinstance(expr, ast.Call):
+        fn = expr.func
+        callee = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+        return callee not in _LAUNCHER_IMMUTABLE_GLOBAL_CALLS
+    return False
+
+
+def _has_classvar_annotation(stmt: ast.stmt) -> bool:
+    if not isinstance(stmt, ast.AnnAssign):
+        return False
+    return any(isinstance(n, ast.Name) and n.id == "ClassVar" for n in ast.walk(stmt.annotation))
+
+
+def _is_launcher_mutable_class_attr_expr(cls_node: ast.ClassDef, ch: ast.Assign | ast.AnnAssign) -> bool:
+    expr = ch.value
+    if not _is_launcher_mutable_global_expr(expr):
+        return False
+    if isinstance(expr, ast.Call):
+        fn = expr.func
+        callee = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+        if callee in _LAUNCHER_IMMUTABLE_CLASS_EXTRA_CALLS:
+            return False
+        if cls_node.name.startswith("_") and _has_classvar_annotation(ch) and callee in _LAUNCHER_PRIVATE_CLASSVAR_SYNC_CALLS:
+            return False
+    return True
+
+
+def _is_type_checking_guard(test_expr: ast.expr) -> bool:
+    return (isinstance(test_expr, ast.Name) and test_expr.id == "TYPE_CHECKING") or (
+        isinstance(test_expr, ast.Attribute) and test_expr.attr == "TYPE_CHECKING"
+    )
+
+
+def _is_platform_guard_expr(test_expr: ast.expr) -> bool:
+    unparsed = ast.unparse(test_expr)
+    return any(tok in unparsed for tok in ("IS_WINDOWS", "os.name", "sys.platform", "O_NOFOLLOW"))
+
+
+def _iter_control_flow_blocks(stmt: ast.stmt) -> list[list[ast.stmt]]:
+    if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+        return [stmt.body, stmt.orelse]
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        return [stmt.body]
+    if isinstance(stmt, (ast.Try, ast.TryStar)):
+        return [stmt.body, *[h.body for h in stmt.handlers], stmt.orelse, stmt.finalbody]
+    if isinstance(stmt, ast.Match):
+        return [c.body for c in stmt.cases]
+    return []
+
+
+def _audit_launcher_scoped_globals_and_imports(
+    stmts: Sequence[ast.stmt],
+    *,
+    scope_kind: str,
+    cls_owner: Optional[ast.ClassDef],
+    findings: list[CheckFinding],
+) -> None:
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            if scope_kind in {"top", "type_checking"}:
+                continue
+            if scope_kind == "platform_if":
+                mods = (
+                    [al.name.split(".", 1)[0] for al in stmt.names]
+                    if isinstance(stmt, ast.Import)
+                    else ([stmt.module.split(".", 1)[0]] if stmt.module else [])
+                )
+                if mods and all(m in _LAUNCHER_PLATFORM_STDLIB_IMPORTS for m in mods):
+                    continue
+            findings.append(
+                CheckFinding(
+                    "LAUNCHER_STATIC_VIOLATION",
+                    "ISOLATION",
+                    f"Non-top-level import is forbidden in launcher ({scope_kind}).",
+                    stmt.lineno,
+                )
+            )
+            continue
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            if cls_owner is not None:
+                if _is_launcher_mutable_class_attr_expr(cls_owner, stmt):
+                    findings.append(
+                        CheckFinding(
+                            "LAUNCHER_STATIC_VIOLATION",
+                            "ISOLATION",
+                            f"Mutable class-level attribute is forbidden in launcher class '{cls_owner.name}'.",
+                            stmt.lineno,
+                        )
+                    )
+            elif _is_launcher_mutable_global_expr(stmt.value):
+                findings.append(
+                    CheckFinding(
+                        "LAUNCHER_STATIC_VIOLATION",
+                        "ISOLATION",
+                        "Mutable module-level global is forbidden in launcher.",
+                        stmt.lineno,
+                    )
+                )
+            continue
+        if isinstance(stmt, ast.ClassDef):
+            _audit_launcher_scoped_globals_and_imports(
+                stmt.body,
+                scope_kind="class",
+                cls_owner=stmt,
+                findings=findings,
+            )
+            continue
+        if isinstance(stmt, ast.If) and cls_owner is None and _is_type_checking_guard(stmt.test):
+            _audit_launcher_scoped_globals_and_imports(stmt.body, scope_kind="type_checking", cls_owner=None, findings=findings)
+            _audit_launcher_scoped_globals_and_imports(stmt.orelse, scope_kind=scope_kind, cls_owner=None, findings=findings)
+            continue
+        if isinstance(stmt, ast.If) and cls_owner is None and scope_kind in {"top", "platform_if"} and _is_platform_guard_expr(stmt.test):
+            _audit_launcher_scoped_globals_and_imports(stmt.body, scope_kind="platform_if", cls_owner=None, findings=findings)
+            _audit_launcher_scoped_globals_and_imports(stmt.orelse, scope_kind="platform_if", cls_owner=None, findings=findings)
+            continue
+        next_kind = "class" if cls_owner is not None else "branch"
+        for sub_block in _iter_control_flow_blocks(stmt):
+            if sub_block:
+                _audit_launcher_scoped_globals_and_imports(sub_block, scope_kind=next_kind, cls_owner=cls_owner, findings=findings)
+
+
+def _audit_launcher_unused_privates(tree: ast.Module, findings: list[CheckFinding]) -> None:
+    defs: dict[str, int] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and stmt.name.startswith("_") and not stmt.name.startswith("__"):
+            defs[stmt.name] = stmt.lineno
+        elif isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name) and tgt.id.startswith("_") and not tgt.id.startswith("__"):
+                    defs[tgt.id] = stmt.lineno
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id.startswith("_") and not stmt.target.id.startswith("__"):
+            defs[stmt.target.id] = stmt.lineno
+        elif isinstance(stmt, ast.If):
+            for sub in stmt.body + stmt.orelse:
+                if isinstance(sub, (ast.FunctionDef, ast.ClassDef)) and sub.name.startswith("_") and not sub.name.startswith("__"):
+                    defs[sub.name] = sub.lineno
+                elif isinstance(sub, ast.Assign):
+                    for tgt in sub.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id.startswith("_") and not tgt.id.startswith("__"):
+                            defs[tgt.id] = sub.lineno
+                elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.target.id.startswith("_") and not sub.target.id.startswith("__"):
+                    defs[sub.target.id] = sub.lineno
+
+    all_walked = tuple(ast.walk(tree))
+    loads = {n.id for n in all_walked if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    attr_loads = {n.attr for n in all_walked if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load)} | loads
+    for sym_name, ln in defs.items():
+        if sym_name not in loads:
+            findings.append(
+                CheckFinding(
+                    "LAUNCHER_STATIC_VIOLATION",
+                    "ISOLATION",
+                    f"Unused private module symbol '{sym_name}' in launcher.",
+                    ln,
+                )
+            )
+    for node in all_walked:
+        if isinstance(node, ast.ClassDef):
+            for ch in node.body:
+                if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)) and ch.name.startswith("_") and not ch.name.startswith("__"):
+                    if ch.name not in attr_loads:
+                        findings.append(
+                            CheckFinding(
+                                "LAUNCHER_STATIC_VIOLATION",
+                                "ISOLATION",
+                                f"Unused private class method '{node.name}.{ch.name}' in launcher.",
+                                ch.lineno,
+                            )
+                        )
+
+
+def _audit_launcher_stdlib_imports(tree: ast.Module, findings: list[CheckFinding]) -> None:
+    def _visit(node: ast.AST, in_delegate_fn: bool) -> None:
+        now_in_delegate = in_delegate_fn or (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _LAUNCHER_BOOT_DELEGATE_FNS
+        )
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top_pkg = alias.name.split(".", 1)[0]
+                if top_pkg not in _STDLIB_TOP_NAMES:
+                    findings.append(
+                        CheckFinding(
+                            "LAUNCHER_STATIC_VIOLATION",
+                            "ISOLATION",
+                            f"Non-stdlib import '{alias.name}' is forbidden in launcher.",
+                            node.lineno,
+                        )
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            mod_str = node.module or ""
+            top_pkg = mod_str.split(".", 1)[0]
+            if not (now_in_delegate and node.level == 0 and mod_str in _LAUNCHER_ALLOWED_DELEGATE_MODS):
+                if node.level != 0 or top_pkg not in _STDLIB_TOP_NAMES:
+                    findings.append(
+                        CheckFinding(
+                            "LAUNCHER_STATIC_VIOLATION",
+                            "ISOLATION",
+                            f"Non-stdlib from-import '{mod_str}' is forbidden in launcher.",
+                            node.lineno,
+                        )
+                    )
+        for ch in ast.iter_child_nodes(node):
+            _visit(ch, now_in_delegate)
+
+    _visit(tree, False)
+
+
+def audit_launcher_source(raw_text: str, tree: ast.Module) -> list[CheckFinding]:
+    """靜態檢核工作區根啟動器（yscb.py）之純標準庫匯入、不可變全域、頂層匯入、未使用私有符號與 Python 3.11 f-string 相容性。"""
+    findings: list[CheckFinding] = []
+    findings.extend(check_py311_fstring_compat(raw_text, tree))
+    _audit_launcher_unused_privates(tree, findings)
+    _audit_launcher_scoped_globals_and_imports(tree.body, scope_kind="top", cls_owner=None, findings=findings)
+    _audit_launcher_stdlib_imports(tree, findings)
     return findings

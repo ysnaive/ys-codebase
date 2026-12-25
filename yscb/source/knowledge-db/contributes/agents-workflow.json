@@ -85,7 +85,7 @@
     {
       "token": "AGENTS_CLI_GUIDE",
       "mode": "below",
-      "const": "- **知識庫 (`knowledge-db`)**：`@{task}(\"knowledge-db.clean\")` 屬 `[GATED]` 清庫指令（`COLD_ONLY`），未獲當輪授權嚴禁執行（完整用法見 @{skill}(\"manual-kdb\")）。"
+      "const": "- **知識庫 (`knowledge-db`)**：`@{task}(\"knowledge-db.clean\")` 屬 `[CONDITIONAL]` 清庫指令（`COLD_ONLY`），僅於重設本機索引快取時使用（完整用法見 @{skill}(\"manual-kdb\")）。"
     }
   ]
 }

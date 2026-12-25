@@ -372,6 +372,10 @@ class WorkspaceTestFixture(LogicalTestFixture):
             entry_source if entry_source is not None else default_entry,
             encoding="utf-8",
         )
+        (mod_dir / "README.md").write_text(
+            f"# `{module_id}`\n\nMock source module {module_id}.\n",
+            encoding="utf-8",
+        )
         return mod_dir
 
     def create_mock_package(

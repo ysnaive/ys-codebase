@@ -798,3 +798,221 @@ class TestDevChecker(WorkspaceTestFixture):
         skill_text = skill_md_path.read_text(encoding="utf-8")
         self.assertIn("name: manual-yscb-dev", skill_text)
         self.assertNotIn("yscb dev ", skill_text)
+
+
+    def test_py311_fstring_backslash_rule(self) -> None:
+        from dev.checker import KNOWN_RULE_IDS
+
+        self.assertTrue(
+            {
+                "PY311_FSTRING_BACKSLASH",
+                "MODULE_README_MISSING",
+                "DOCS_INTERNAL_TAG_POLLUTION",
+                "LAUNCHER_STATIC_VIOLATION",
+            }.issubset(KNOWN_RULE_IDS)
+        )
+        self.assertEqual(len(KNOWN_RULE_IDS), 46)
+
+        bad_mod = self.create_mock_source_module("fstr_bad")
+        _write_lines(
+            bad_mod / "bad_fstr.py",
+            (
+                "from __future__ import annotations",
+                "def render(items: list[str]) -> tuple[str, str]:",
+                r'    s1 = f"中文前綴{' + "'\\n'" + r'.join(items)}"',
+                "    s2 = f'{(",
+                r'        "\t".join(items)',
+                "    )}'",
+                "    return (s1, s2)",
+            ),
+        )
+        _write_lines(
+            bad_mod / "tests" / "test_fstr.py",
+            (
+                "from __future__ import annotations",
+                "def helper(xs: list[str]) -> str:",
+                r'    return f"{' + "'\\n'" + r'.join(xs)}"',
+            ),
+        )
+
+        good_mod = self.create_mock_source_module("fstr_ok")
+        _write_lines(
+            good_mod / "ok_fstr.py",
+            (
+                "from __future__ import annotations",
+                "def render(items: list[str]) -> str:",
+                r'    sep = "\n"',
+                r'    return f"中文{sep.join(items)}\n"',
+            ),
+        )
+
+        with self.client() as cli:
+            bad_rep = assert_outcome_ok(
+                self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="fstr_bad", static_only=True))
+            ).reports[0]
+            self.assertFalse(bad_rep.ok)
+            fstr_hits = [it for it in bad_rep.issues if it.rule_id == "PY311_FSTRING_BACKSLASH"]
+            self.assertEqual(len(fstr_hits), 3, f"Expected 3 PY311_FSTRING_BACKSLASH hits: {fstr_hits}")
+            self.assertEqual({it.file_path for it in fstr_hits}, {"bad_fstr.py", "tests/test_fstr.py"})
+
+            ok_rep = assert_outcome_ok(
+                self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="fstr_ok", static_only=True))
+            ).reports[0]
+            self.assertTrue(ok_rep.ok, f"Clean f-strings must pass: {ok_rep}")
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_readme_missing_internal_tags_and_expanded_docs_pollution(self) -> None:
+        missing_mod = self.create_mock_source_module("no_readme_mod")
+        (missing_mod / "README.md").unlink()
+
+        empty_mod = self.create_mock_source_module("empty_readme_mod")
+        (empty_mod / "README.md").write_text("   \n\t\n", encoding="utf-8")
+
+        tag_bad = self.create_mock_source_module("doc_tag_bad")
+        (tag_bad / "README.md").write_text(
+            "# `doc_tag_bad`\n\nSee ys_codebase/source/doc_tag_bad and FR-01, EC-02, [DN-AST-01].\n",
+            encoding="utf-8",
+        )
+        (tag_bad / "assets").mkdir(parents=True, exist_ok=True)
+        (tag_bad / "assets" / "usage_guide.md").write_text(
+            "Ref _meta/sub_module_design/core.md plus NFR-03 and DR-04.\n",
+            encoding="utf-8",
+        )
+        (tag_bad / "assets" / "config_guide.md").write_text(
+            "Tracked by REV-05 and DN-02.\n",
+            encoding="utf-8",
+        )
+
+        tag_ok = self.create_mock_source_module("doc_tag_ok")
+        (tag_ok / "README.md").write_text(
+            "# `doc_tag_ok`\n\nDownstream guide. Never leak literal DN-XX or DR-XX tickets.\n",
+            encoding="utf-8",
+        )
+        (tag_ok / "docs").mkdir(parents=True, exist_ok=True)
+        (tag_ok / "docs" / "DESIGN_NOTES.md").write_text(
+            "# Design Notes\n\n## DN-01 and [DN-AST-01] are allowed in internal docs/.\n",
+            encoding="utf-8",
+        )
+        (tag_ok / "assets" / "templates").mkdir(parents=True, exist_ok=True)
+        (tag_ok / "assets" / "templates" / "spec.md").write_text("Template example FR-01.\n", encoding="utf-8")
+
+        with self.client() as cli:
+            miss_rep = assert_outcome_ok(
+                self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="no_readme_mod", static_only=True))
+            ).reports[0]
+            self.assertFalse(miss_rep.ok)
+            self.assertEqual(_rule_ids(miss_rep), {"MODULE_README_MISSING"})
+
+            emp_rep = assert_outcome_ok(
+                self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="empty_readme_mod", static_only=True))
+            ).reports[0]
+            self.assertFalse(emp_rep.ok)
+            self.assertEqual(_rule_ids(emp_rep), {"MODULE_README_MISSING"})
+
+            bad_rep = assert_outcome_ok(
+                self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="doc_tag_bad", static_only=True))
+            ).reports[0]
+            self.assertFalse(bad_rep.ok)
+            self.assertEqual(_rule_ids(bad_rep), {"DOCS_PATH_POLLUTION", "DOCS_INTERNAL_TAG_POLLUTION"})
+            path_files = {it.file_path for it in bad_rep.issues if it.rule_id == "DOCS_PATH_POLLUTION"}
+            self.assertEqual(path_files, {"README.md", "assets/usage_guide.md"})
+            tag_files = {it.file_path for it in bad_rep.issues if it.rule_id == "DOCS_INTERNAL_TAG_POLLUTION"}
+            self.assertEqual(tag_files, {"README.md", "assets/usage_guide.md", "assets/config_guide.md"})
+
+            ok_rep = assert_outcome_ok(
+                self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="doc_tag_ok", static_only=True))
+            ).reports[0]
+            self.assertTrue(ok_rep.ok, f"Clean docs and internal docs/ DN-XX must pass: {ok_rep}")
+
+        self.set_module_config(
+            "dev",
+            {"check": {"rule_overrides": {"no_readme_mod": {"MODULE_README_MISSING": ["README.md"]}}}},
+        )
+        with self.client() as cli:
+            ov_rep = assert_outcome_ok(
+                self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="no_readme_mod", static_only=True))
+            ).reports[0]
+            self.assertTrue(ov_rep.ok, f"MODULE_README_MISSING must be overridable via config://dev: {ov_rep}")
+
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_workspace_static_launcher_guard(self) -> None:
+        self.create_mock_source_module("wk_mod")
+        boot_script = self.sandbox.project_dir / "scripts" / "bootstrap_cabin.py"
+        _write_lines(
+            boot_script,
+            (
+                "from __future__ import annotations",
+                "def ok_msg(items: list[str]) -> str:",
+                r'    sep = "\n"',
+                '    return f"{sep.join(items)}"',
+            ),
+        )
+
+        with self.client() as cli:
+            clean_all = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(all=True, static_only=True)))
+            self.assertTrue(clean_all.all_ok, f"Real yscb.py + clean bootstrap_cabin.py must pass: {clean_all.render_text()}")
+            launcher_reps = [r for r in clean_all.reports if r.module_id == "workspace-launcher"]
+            self.assertEqual(len(launcher_reps), 1)
+            self.assertEqual(launcher_reps[0].files_scanned, 2)
+            self.assertEqual(launcher_reps[0].fail_count, 0)
+
+        launcher_path = self.sandbox.host_dir / "yscb.py"
+        _write_lines(
+            launcher_path,
+            (
+                "from __future__ import annotations",
+                "import os",
+                "from typing import TYPE_CHECKING",
+                "if TYPE_CHECKING:",
+                "    import pathlib",
+                'if os.name == "nt":',
+                "    import msvcrt",
+                "import third_party_leak",
+                "BAD_GLOBAL = []",
+                "_unused_priv = 42",
+                "if True:",
+                "    import json",
+                "class _Helper:",
+                "    BAD_CLS_ATTR = {}",
+                "    def _unused_method(self) -> int:",
+                "        return 1",
+                "def _delegate_to_microkernel() -> object:",
+                "    from core.surface.cli import main",
+                "    return (main, third_party_leak, json, _Helper, BAD_GLOBAL, os)",
+                "def _bad_fstr(xs: list[str]) -> str:",
+                '    return f"{"\\n".join(xs)}"',
+                "def main() -> object:",
+                "    return (_delegate_to_microkernel(), _bad_fstr([]))",
+            ),
+        )
+        _write_lines(
+            boot_script,
+            (
+                "from __future__ import annotations",
+                "def broken_py311(xs: list[str]) -> str:",
+                '    return f"{"\\t".join(xs)}"',
+            ),
+        )
+
+        with self.client() as cli:
+            bad_all = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(all=True, static_only=True)))
+            self.assertFalse(bad_all.all_ok)
+            l_rep = next(r for r in bad_all.reports if r.module_id == "workspace-launcher")
+            self.assertFalse(l_rep.ok)
+            self.assertEqual(_rule_ids(l_rep), {"LAUNCHER_STATIC_VIOLATION", "PY311_FSTRING_BACKSLASH"})
+            fstr_files = {it.file_path for it in l_rep.issues if it.rule_id == "PY311_FSTRING_BACKSLASH"}
+            self.assertEqual(fstr_files, {"yscb.py", "scripts/bootstrap_cabin.py"})
+            l_msgs = " | ".join(it.message for it in l_rep.issues if it.rule_id == "LAUNCHER_STATIC_VIOLATION")
+            for expected_fragment in (
+                "third_party_leak",
+                "Mutable module-level global",
+                "Mutable class-level attribute",
+                "Non-top-level import",
+                "_unused_priv",
+                "_Helper._unused_method",
+            ):
+                self.assertIn(expected_fragment, l_msgs)
+            self.assertNotIn("core.surface.cli", l_msgs)
+            self.assertNotIn("msvcrt", l_msgs)
+            self.assertNotIn("pathlib", l_msgs)

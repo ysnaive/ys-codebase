@@ -21,9 +21,11 @@ from core.surface.sdk.advanced import ModuleId, SemVer4, VersionConstraint
 
 from .ast_rules import (
     SourceAuditContext,
+    audit_launcher_source,
     audit_python_source,
     audit_test_base_classes,
     check_file_syntax,
+    check_py311_fstring_compat,
 )
 from .discovery import (
     compile_exclude_patterns,
@@ -56,7 +58,9 @@ KNOWN_RULE_IDS: Final[frozenset[str]] = frozenset(
         "INVALID_CONFIGURABLE_FILE",
         "LEFTOVER_TEMP_FILE",
         "TEST_BASE_CLASS_VIOLATION",
+        "MODULE_README_MISSING",
         "DOCS_PATH_POLLUTION",
+        "DOCS_INTERNAL_TAG_POLLUTION",
         "CONTRIBUTES_JSON_INVALID",
         "CONTRIBUTES_SCHEMA_VIOLATION",
         "LOCALE_JSON_INVALID",
@@ -67,6 +71,7 @@ KNOWN_RULE_IDS: Final[frozenset[str]] = frozenset(
         "FORBIDDEN_PICKLE_IMPORT",
         "SDK_PURITY_VIOLATION",
         "SYNTAX_ERROR",
+        "PY311_FSTRING_BACKSLASH",
         "SYMTABLE_UNDEFINED",
         "SYMTABLE_UNUSED_LOCAL",
         "UNUSED_OR_DUPLICATE_IMPORT",
@@ -89,6 +94,7 @@ KNOWN_RULE_IDS: Final[frozenset[str]] = frozenset(
         "FORBIDDEN_UNMANAGED_THREAD",
         "FORBIDDEN_DAEMON_KILLER",
         "FORBIDDEN_GLOBAL_STMT",
+        "LAUNCHER_STATIC_VIOLATION",
         "CONTRACT_COMPILE_FAILED",
         "EXTERNAL_VALIDATOR_ERROR",
     }
@@ -589,6 +595,14 @@ _DOCS_POLLUTION_NEEDLES: Final[tuple[str, ...]] = (
     "project://source/",
     "yscb://source/",
     "core_v2/yscb/source/",
+    "ys_codebase/source/",
+    "_meta/sub_module_design/",
+)
+_DOWNSTREAM_DOC_PATHS: Final[frozenset[str]] = frozenset(
+    {"README.md", "assets/usage_guide.md", "assets/config_guide.md"}
+)
+_INTERNAL_DOC_TAG_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:FR|EC|NFR|DR|REV|DN)-\d+\b|\[DN-[A-Z0-9-]+\]"
 )
 _NON_CODE_TOP_DIRS: Final[frozenset[str]] = frozenset(
     {"assets", "configurable", "contributes", "docs", "locales", "scripts", "tests"}
@@ -645,17 +659,31 @@ def _check_docs_pollution(ctx: TaskContext, entry_uri: SemanticUri | str, rel_po
                 0,
             )
         ]
-    if not any(needle in raw_text for needle in _DOCS_POLLUTION_NEEDLES):
+    check_paths = any(needle in raw_text for needle in _DOCS_POLLUTION_NEEDLES)
+    check_tags = rel_posix in _DOWNSTREAM_DOC_PATHS and (_INTERNAL_DOC_TAG_RE.search(raw_text) is not None)
+    if not check_paths and not check_tags:
         return []
     findings: list[CheckFinding] = []
     for lineno, line in enumerate(raw_text.splitlines(), start=1):
-        for needle in _DOCS_POLLUTION_NEEDLES:
-            if needle in line:
+        if check_paths:
+            for needle in _DOCS_POLLUTION_NEEDLES:
+                if needle in line:
+                    findings.append(
+                        CheckFinding(
+                            "DOCS_PATH_POLLUTION",
+                            "STRUCTURE",
+                            f"Hardcoded '{needle}' path is forbidden in module docs; use 'module://<mod>/' URI instead.",
+                            lineno,
+                        )
+                    )
+        if check_tags:
+            for match in _INTERNAL_DOC_TAG_RE.finditer(line):
+                tag = match.group(0)
                 findings.append(
                     CheckFinding(
-                        "DOCS_PATH_POLLUTION",
+                        "DOCS_INTERNAL_TAG_POLLUTION",
                         "STRUCTURE",
-                        f"Hardcoded '{needle}' path is forbidden in module docs; use 'module://<mod>/' URI instead.",
+                        f"Internal process/design tag '{tag}' is forbidden in downstream module doc '{rel_posix}'.",
                         lineno,
                     )
                 )
@@ -1004,6 +1032,39 @@ def check_single_module(
     for finding in mf_findings:
         _emit_finding(finding, mod_id=mod_id, file_path="manifest.json", policy=policy, issues=issues)
 
+    readme_uri = f"{src_root}/README.md"
+    readme_st = ctx.vfs.stat(readme_uri)
+    if not readme_st.exists or readme_st.is_dir:
+        _emit_finding(
+            CheckFinding(
+                "MODULE_README_MISSING",
+                "STRUCTURE",
+                f"Module '{mod_id}' must provide a non-empty root 'README.md'.",
+                0,
+            ),
+            mod_id=mod_id,
+            file_path="README.md",
+            policy=policy,
+            issues=issues,
+        )
+    else:
+        try:
+            if not ctx.vfs.read_text(readme_uri).strip():
+                _emit_finding(
+                    CheckFinding(
+                        "MODULE_README_MISSING",
+                        "STRUCTURE",
+                        f"Module '{mod_id}' root 'README.md' must not be empty.",
+                        0,
+                    ),
+                    mod_id=mod_id,
+                    file_path="README.md",
+                    policy=policy,
+                    issues=issues,
+                )
+        except (UnicodeDecodeError, ValueError, YscbError):
+            pass
+
     ignore_patterns: list[str] = list(_BUILTIN_SCAN_EXCLUDES)
     ignore_uri = f"{src_root}/.yscbignore"
     ignore_st = ctx.vfs.stat(ignore_uri)
@@ -1168,6 +1229,7 @@ def check_single_module(
         file_findings.extend(syn_findings)
         if tree is not None:
             if is_test_dir:
+                file_findings.extend(check_py311_fstring_compat(raw_text, tree))
                 if is_test_unit and "unittest" in raw_text:
                     file_findings.extend(audit_test_base_classes(tree))
             else:
@@ -1229,6 +1291,79 @@ def check_single_module(
     )
 
 
+_WORKSPACE_LAUNCHER_REPORT_ID: Final[str] = "workspace-launcher"
+_WORKSPACE_LAUNCHER_URI: Final[str] = "yscb.host://yscb.py"
+_WORKSPACE_BOOTSTRAP_URI: Final[str] = "project://scripts/bootstrap_cabin.py"
+
+
+def _vfs_file_exists(ctx: TaskContext, uri: str) -> bool:
+    try:
+        st = ctx.vfs.stat(uri)
+    except (ValueError, YscbError):
+        return False
+    return st.exists and not st.is_dir
+
+
+def check_workspace_launcher(
+    ctx: TaskContext,
+    *,
+    policy: _ValidatedCheckPolicy,
+    strict: bool = False,
+) -> Optional[ModuleCheckReport]:
+    """工作區級靜態啟動器守門：純 VFS 檢核 yscb.host://yscb.py 與 project://scripts/bootstrap_cabin.py（零模組名硬編碼）。"""
+    targets: list[tuple[str, str, bool]] = []
+    if _vfs_file_exists(ctx, _WORKSPACE_LAUNCHER_URI):
+        targets.append((_WORKSPACE_LAUNCHER_URI, "yscb.py", True))
+    if _vfs_file_exists(ctx, _WORKSPACE_BOOTSTRAP_URI):
+        targets.append((_WORKSPACE_BOOTSTRAP_URI, "scripts/bootstrap_cabin.py", False))
+    if not targets:
+        return None
+
+    issues: list[CheckIssue] = []
+    files_scanned = 0
+    for uri, display_path, full_launcher_audit in targets:
+        files_scanned += 1
+        try:
+            raw_text = ctx.vfs.read_bytes(uri).decode("utf-8")
+        except (UnicodeDecodeError, ValueError, YscbError) as exc:
+            _emit_finding(
+                CheckFinding("SYNTAX_ERROR", "QUALITY", f"Unreadable or non-UTF-8 workspace script: {exc}", 0),
+                mod_id=_WORKSPACE_LAUNCHER_REPORT_ID,
+                file_path=display_path,
+                policy=policy,
+                issues=issues,
+            )
+            continue
+        tree, syn_findings = check_file_syntax(raw_text, display_path)
+        file_findings: list[CheckFinding] = list(syn_findings)
+        if tree is not None:
+            if full_launcher_audit:
+                file_findings.extend(audit_launcher_source(raw_text, tree))
+            else:
+                file_findings.extend(check_py311_fstring_compat(raw_text, tree))
+        for finding in file_findings:
+            _emit_finding(
+                finding,
+                mod_id=_WORKSPACE_LAUNCHER_REPORT_ID,
+                file_path=display_path,
+                policy=policy,
+                issues=issues,
+            )
+
+    fail_count = sum(1 for item in issues if item.severity == CheckSeverity.FAIL.value)
+    warn_count = sum(1 for item in issues if item.severity == CheckSeverity.WARN.value)
+    is_ok = (fail_count == 0) and (not strict or warn_count == 0)
+    return ModuleCheckReport(
+        module_id=_WORKSPACE_LAUNCHER_REPORT_ID,
+        ok=is_ok,
+        files_scanned=files_scanned,
+        contract_checked=False,
+        fail_count=fail_count,
+        warn_count=warn_count,
+        issues=tuple(issues),
+    )
+
+
 def check_modules(
     ctx: TaskContext,
     req: CheckModuleInput,
@@ -1255,7 +1390,8 @@ def check_modules(
                 ErrorCode.BUSINESS_FAILURE,
                 "No checkable modules (containing manifest.json) found under module.source://.",
             )
-        total_mods = len(discovered)
+        has_launcher = _vfs_file_exists(ctx, _WORKSPACE_LAUNCHER_URI) or _vfs_file_exists(ctx, _WORKSPACE_BOOTSTRAP_URI)
+        total_targets = len(discovered) + (1 if has_launcher else 0)
         reports: list[ModuleCheckReport] = []
         shared_top_cache: dict[str, frozenset[str]] = {}
         shared_sc_cache: dict[str, Optional[Mapping[str, object]]] = {}
@@ -1272,7 +1408,7 @@ def check_modules(
                 preloaded_vals = None
         for idx, mod_id in enumerate(discovered):
             ctx.report_progress(
-                ProgressEvent(phase="check", completed=idx, total=total_mods, message=f"checking {mod_id}")
+                ProgressEvent(phase="check", completed=idx, total=total_targets, message=f"checking {mod_id}")
             )
             reports.append(
                 check_single_module(
@@ -1289,8 +1425,25 @@ def check_modules(
                     preloaded_validators=preloaded_vals,
                 )
             )
+        if has_launcher:
+            ctx.report_progress(
+                ProgressEvent(
+                    phase="check",
+                    completed=len(discovered),
+                    total=total_targets,
+                    message=f"checking {_WORKSPACE_LAUNCHER_REPORT_ID}",
+                )
+            )
+            launcher_rep = check_workspace_launcher(ctx, policy=validated_policy, strict=req.strict)
+            if launcher_rep is not None:
+                reports.append(launcher_rep)
         ctx.report_progress(
-            ProgressEvent(phase="check", completed=total_mods, total=total_mods, message=f"checked {total_mods} module(s)")
+            ProgressEvent(
+                phase="check",
+                completed=total_targets,
+                total=total_targets,
+                message=f"checked {total_targets} target(s)",
+            )
         )
         return CheckModuleOutput(reports=tuple(reports), strict=req.strict)
 

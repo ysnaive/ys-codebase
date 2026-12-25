@@ -749,6 +749,11 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
                     "__pycache__", "*.pyc", "tasks.index.json", "config.schema.json", "_schema.json"
                 ),
             )
+            if not (dst / "README.md").is_file():
+                (dst / "README.md").write_text(
+                    f"# `{mod_name}`\n\nStaged module {mod_name} for clean-room dogfooding.\n",
+                    encoding="utf-8",
+                )
         core_exemptions = [
             "FORBIDDEN_DAEMON_KILLER",
             "FORBIDDEN_DYNAMIC_REFLECTION",

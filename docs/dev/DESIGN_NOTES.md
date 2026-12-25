@@ -102,3 +102,13 @@ last_updated: "2026-12-25"
 
 - **提交點不變量**（見 `dev/releaser.py` `_release_single_module`）：`manifest.json` 穿隧升版、`<ver>.zip` 打包寫入與 `index.json` 穿隧更新三者皆完成後即進入不可逆提交點（`committed = True`）。提交前任一步驟失敗，於 `finally` 刪除半成品 `.zip` 並還原 `manifest.json` 原文，同時完整保留 `.changes/*.json`；提交後才清理 `.changes/`、移除超窗舊 `.zip` 並發射事件，絕不回滾已落帳之正式發布。
 - **`yanked` 與淘汰視窗互動**（見 `_update_release_index_tunneled`）：`versions` 陣列僅收錄 `status == "active"` 且 `yanked == false` 之升冪版本；但計算 `max_triplets` × `max_revisions_per_triplet` 淘汰視窗時必須先納入所有 `status == "active"`（含 `yanked: true`）版本，確保已撤回版本的實體 `.zip` 仍能正常超窗轉為 `pruned` 並回收磁碟空間，裁剪後再由 `versions` 剔除 `yanked: true`。
+
+
+---
+
+## DN-08：工作區級啟動器靜態守門必須掛於 `dev check --all` 且禁止硬編碼模組名
+
+> [!CAUTION]
+> 切勿在 `dev/checker.py` 中以 `if mod_id == "core":` 綁定 `yscb.py` 或 `scripts/bootstrap_cabin.py` 的靜態稽核，也不可使用裸 `pathlib.Path` 讀取工作區根目錄。
+
+- **原因**：根啟動器 `yscb.py` 位於宿主工作區 `yscb.host://yscb.py`（並非任何單一 `module.source://<mod>/` 內部檔案）。`check_workspace_launcher()` 透過 `ScopedVfs` 探測 `yscb.host://yscb.py` 與 `project://scripts/bootstrap_cabin.py`，僅於檔案存在時在 `dev check --all` 產出獨立的 `workspace-launcher` 報告（使用 `LAUNCHER_STATIC_VIOLATION` 與 `PY311_FSTRING_BACKSLASH`），同時維持 DN-02 零模組特判原則，並允許下游工作區透過 `config://dev` 宣告式調整嚴重度或豁免。

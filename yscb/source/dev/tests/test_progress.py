@@ -92,11 +92,14 @@ class TestDevProgressReporting(WorkspaceTestFixture):
                 ),
             )
             self.assertTrue(check_out.all_ok)
-            self.assertEqual(len(check_out.reports), 2)
+            self.assertEqual(
+                {rep.module_id for rep in check_out.reports},
+                {"prog_a", "prog_b", "workspace-launcher"},
+            )
             check_evs = [ev for ev in check_events if ev.phase == "check"]
-            self.assertGreaterEqual(len(check_evs), 3)
-            self.assertTrue(all(0 <= ev.completed <= ev.total == 2 for ev in check_evs))
-            self.assertEqual(check_evs[-1].completed, 2)
+            self.assertGreaterEqual(len(check_evs), 4)
+            self.assertTrue(all(0 <= ev.completed <= ev.total == 3 for ev in check_evs))
+            self.assertEqual(check_evs[-1].completed, 3)
 
     @test_timeout(180_000)
     def test_dev_test_emits_sandbox_discover_test_and_finalize_progress(self) -> None:

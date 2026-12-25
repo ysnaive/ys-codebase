@@ -34,17 +34,17 @@ last_updated: "2026-12-25"
 
 ## 1. 統一無特例 AST 靜態憲法檢查 (`dev/checker.py` & `dev/ast_rules.py`)
 
-`dev check` 遵循「引擎零模組名硬編碼特判」原則，共定義 **42 條** `KNOWN_RULE_IDS`（涵蓋 **6 大類別**），所有規則預設嚴重度皆為 `FAIL`，並統一透過 `config://dev`（`CheckConfig`）宣告式覆寫檔案豁免（區段級 POSIX glob，`*` 不跨 `/`、`**` 跨任意層）或嚴重度（`FAIL` / `WARN` / `OFF`）。
+`dev check` 遵循「引擎零模組名硬編碼特判」原則，共定義 **46 條** `KNOWN_RULE_IDS`（涵蓋 **6 大類別**），所有規則預設嚴重度皆為 `FAIL`，並統一透過 `config://dev`（`CheckConfig`）宣告式覆寫檔案豁免（區段級 POSIX glob，`*` 不跨 `/`、`**` 跨任意層）或嚴重度（`FAIL` / `WARN` / `OFF`）。
 
-### 1.1 42 條靜態與契約規則矩陣
+### 1.1 46 條靜態與契約規則矩陣
 
 | 類別 (`category`) | 數量 | 規則識別碼 (`KNOWN_RULE_IDS`) | 檢查範圍與核心不變量 |
 | :--- | :---: | :--- | :--- |
 | `MANIFEST` | 1 | `MANIFEST_INVALID` | 驗證 `manifest.json` 12 鍵閉集、`schema_version == 2`、`ModuleId`、四段 `SemVer4`、`dependencies` / `optional`（`{"version", "hint"}`）、`pip_dependencies`（PEP 503/440）、`venv_group` 與 `entry` 存在性 |
-| `STRUCTURE` | 8 | `LEGACY_HOOK_FILE`, `STALE_CONTRACT_ARTIFACT`, `SCATTERED_CONFIG_FILE`, `INVALID_CONFIGURABLE_FILE`, `LEFTOVER_TEMP_FILE`, `TEST_BASE_CLASS_VIOLATION`, `DOCS_PATH_POLLUTION`, `LOCALE_JSON_INVALID` | 攔截 1.x `scripts/hook.*.py`、源碼殘留契約檔、根目錄散落 `config.*`、非法 `configurable/` 檔名或損毀 JSON、`.tmp`/`.bak`/`.orig`/`~` 暫存檔、直接繼承 `unittest.TestCase`（須改承 `dev.testing` 基類）、模組內 `.md` 硬編碼源碼路徑、損毀 `locales/*.json` |
+| `STRUCTURE` | 10 | `LEGACY_HOOK_FILE`, `STALE_CONTRACT_ARTIFACT`, `SCATTERED_CONFIG_FILE`, `INVALID_CONFIGURABLE_FILE`, `LEFTOVER_TEMP_FILE`, `TEST_BASE_CLASS_VIOLATION`, `MODULE_README_MISSING`, `DOCS_PATH_POLLUTION`, `DOCS_INTERNAL_TAG_POLLUTION`, `LOCALE_JSON_INVALID` | 攔截 1.x `scripts/hook.*.py`、源碼殘留契約檔、根目錄散落 `config.*`、非法 `configurable/` 檔名或損毀 JSON、`.tmp`/`.bak`/`.orig`/`~` 暫存檔、直接繼承 `unittest.TestCase`（須改承 `dev.testing` 基類）、缺漏或空白根 `README.md`、模組 `.md` 硬編碼源碼路徑（含 `ys_codebase/source/` 與 `_meta/sub_module_design/`）、下游模組文檔（`README.md` / `assets/usage_guide.md` / `assets/config_guide.md`）外洩內部標籤（`FR`/`EC`/`NFR`/`DR`/`REV`/`DN` 編號與 `[DN-...]`，內部 `docs/` 不受此限）與損毀 `locales/*.json` |
 | `IMPORT` | 6 | `FORBIDDEN_CORE_IMPORT`, `INVALID_YSCB_SDK_IMPORT`, `CROSS_MODULE_SOURCE_IMPORT`, `UNDECLARED_THIRD_PARTY_IMPORT`, `FORBIDDEN_PICKLE_IMPORT`, `SDK_PURITY_VIOLATION` | 強制僅匯入 `core.surface.sdk(.advanced)`、跨模組僅經已宣告之 `yscb.<dep>.sdk`、禁直導兄弟源碼包、禁未宣告第三方套件（Tier 0 零第三方）、禁 `pickle`/`_pickle`；`sdk.py` / `sdk/*.py` 嚴禁相對匯入與內部依賴 |
-| `QUALITY` | 12 | `SYNTAX_ERROR`, `SYMTABLE_UNDEFINED`, `SYMTABLE_UNUSED_LOCAL`, `UNUSED_OR_DUPLICATE_IMPORT`, `DUPLICATE_DEF`, `MUTABLE_DEFAULT_ARG`, `FORBIDDEN_ANY`, `FORBIDDEN_TYPE_IGNORE`, `FORBIDDEN_ASSERT`, `FORBIDDEN_PRINT`, `FORBIDDEN_PROCESS_CACHE`, `FORBIDDEN_DYNAMIC_REFLECTION` | `ast.parse` + 純記憶體 `compile` 攔截 `SyntaxError` 與 `SyntaxWarning`；`symtable` 查未定義／未使用區域變數；AST 與 `tokenize` 攔截冗餘匯入、重複定義、可變預設引數、`Any`、`# type: ignore`、`assert`、`print`、`@lru_cache`/`@cache` 與 `eval`/`exec`/`getattr` 等動態反射 |
-| `ISOLATION` | 11 | `FORBIDDEN_IMPLICIT_CWD`, `FORBIDDEN_SYS_PATH_MUTATION`, `FORBIDDEN_OS_ENVIRON`, `FORBIDDEN_RAW_OPEN`, `FORBIDDEN_OS_PATH`, `FORBIDDEN_HOST_PATHLIB`, `FORBIDDEN_SUBPROCESS`, `FORBIDDEN_THREADING_LOCK`, `FORBIDDEN_UNMANAGED_THREAD`, `FORBIDDEN_DAEMON_KILLER`, `FORBIDDEN_GLOBAL_STMT` | 守護長駐 Daemon 與 VFS 邊界：禁 `getcwd`/`chdir`/`abspath`/`Path.cwd()`、禁異動 `sys.path`、禁直讀 `os.environ`、禁裸 `open()` / `os.path` / `pathlib.Path`、禁裸 `subprocess`、禁 `threading.Lock/Thread` 與 `concurrent.futures`/`multiprocessing`、禁 `sys.exit`/`os._exit`/`input`/`signal.signal`/`importlib.reload`/裸 `except:` 與 `global` |
+| `QUALITY` | 13 | `SYNTAX_ERROR`, `PY311_FSTRING_BACKSLASH`, `SYMTABLE_UNDEFINED`, `SYMTABLE_UNUSED_LOCAL`, `UNUSED_OR_DUPLICATE_IMPORT`, `DUPLICATE_DEF`, `MUTABLE_DEFAULT_ARG`, `FORBIDDEN_ANY`, `FORBIDDEN_TYPE_IGNORE`, `FORBIDDEN_ASSERT`, `FORBIDDEN_PRINT`, `FORBIDDEN_PROCESS_CACHE`, `FORBIDDEN_DYNAMIC_REFLECTION` | `ast.parse` + 純記憶體 `compile` 攔截 `SyntaxError` 與 `SyntaxWarning`；純 AST UTF-8 位元組切片攔截 `ast.FormattedValue.value` 反斜線（確保 Python 3.11 相容，涵蓋源碼、`tests/` 與啟動器）；`symtable` 查未定義／未使用區域變數；AST 與 `tokenize` 攔截冗餘匯入、重複定義、可變預設引數、`Any`、`# type: ignore`、`assert`、`print`、`@lru_cache`/`@cache` 與 `eval`/`exec`/`getattr` 等動態反射 |
+| `ISOLATION` | 12 | `FORBIDDEN_IMPLICIT_CWD`, `FORBIDDEN_SYS_PATH_MUTATION`, `FORBIDDEN_OS_ENVIRON`, `FORBIDDEN_RAW_OPEN`, `FORBIDDEN_OS_PATH`, `FORBIDDEN_HOST_PATHLIB`, `FORBIDDEN_SUBPROCESS`, `FORBIDDEN_THREADING_LOCK`, `FORBIDDEN_UNMANAGED_THREAD`, `FORBIDDEN_DAEMON_KILLER`, `FORBIDDEN_GLOBAL_STMT`, `LAUNCHER_STATIC_VIOLATION` | 守護長駐 Daemon、VFS 與工作區啟動器邊界：禁 `getcwd`/`chdir`/`abspath`/`Path.cwd()`、禁異動 `sys.path`、禁直讀 `os.environ`、禁裸 `open()` / `os.path` / `pathlib.Path`、禁裸 `subprocess`、禁 `threading.Lock/Thread` 與 `concurrent.futures`/`multiprocessing`、禁 `sys.exit`/`os._exit`/`input`/`signal.signal`/`importlib.reload`/裸 `except:` 與 `global`；並於 `--all` 檢核 `yscb.host://yscb.py` 純標準庫匯入、不可變全域／類別屬性、頂層匯入與未使用私有符號 |
 | `CONTRACT` | 4 | `CONTRIBUTES_JSON_INVALID`, `CONTRIBUTES_SCHEMA_VIOLATION`, `CONTRACT_COMPILE_FAILED`, `EXTERNAL_VALIDATOR_ERROR` | 驗證 `contributes/<target>.json` 語法與目標模組 `contributes/_schema.json`（含 `$ref`/`anyOf`/`enum`/`additionalProperties`），呼叫 `core.compile_contracts` 驗證三契約可編譯性，並執行已註冊之外部 `check_validators` |
 
 ### 1.2 檢查流程、外部驗證器與行程內快取
@@ -55,6 +55,9 @@ last_updated: "2026-12-25"
    - `contributes/<target>.json` 優先讀取已安裝之 `module://<target>/contributes/_schema.json`；未安裝時若 `<target>` 位於 `module.source://`，會即時呼叫 `core.compile_contracts` 取得 Schema。
    - 透過 `ctx.load_contributes()` 解碼 `check_validators` 擴充點（`CheckValidatorContribution`），依 `trigger_contributes_targets` 篩選並以 `CheckValidatorInput` 呼叫外部驗證任務，將回傳 `CheckFinding` 一併套用專案 `rule_overrides` / `rule_severities` 策略。
 4. **`--strict` 裁決**：預設僅 `fail_count == 0` 即通過；開啟 `--strict` 時要求 `fail_count == 0` 且 `warn_count == 0`。
+5. **工作區級靜態啟動器守門 (`check_workspace_launcher`)**：執行 `dev check --all` 時，若工作區存在 `yscb.host://yscb.py` 或 `project://scripts/bootstrap_cabin.py`，引擎會以純 `ScopedVfs` 追加一份 `workspace-launcher` 報告（零模組名硬編碼）：
+   - 對 `yscb.host://yscb.py` 執行 `audit_launcher_source()`，驗證純標準庫匯入（僅 `_delegate_to_microkernel` / `_lazy_open_kernel_session` / `_lazy_builtin_indices` 允許委派匯入 `core.{foundation,surface.cli,surface.bootstrap}`）、不可變模組／類別全域、頂層匯入（排除 `TYPE_CHECKING` 與平台條件標準庫守衛）、無未使用私有模組符號／類別方法，以及 `PY311_FSTRING_BACKSLASH`。
+   - 對 `project://scripts/bootstrap_cabin.py`（若存在）執行語法與 `PY311_FSTRING_BACKSLASH` 檢核。
 
 ---
 

@@ -6,6 +6,15 @@
 
 ## [Unreleased] 2.0.0.0 — 根目錄 2.0 總遷移進行中 (`core_v2`)
 
+### `2026_12_25_1619_core_v2_grand_migration / sub_03_downstream_ux_docs_and_checker` (Completed)
+
+- **`dev check` 下游文檔與啟動器靜態守門升級（42 → 46 條規則）**：
+  - 新增 `PY311_FSTRING_BACKSLASH`、`MODULE_README_MISSING`、`DOCS_INTERNAL_TAG_POLLUTION`、`LAUNCHER_STATIC_VIOLATION` 並擴充 `DOCS_PATH_POLLUTION`（涵蓋 `ys_codebase/source/` 與 `_meta/sub_module_design/`）；透過純 `ScopedVfs` 之 `check_workspace_launcher()` 於 `dev check --all` 輸出 `workspace-launcher` 報告（維持 DN-02 零模組硬編碼），並同步 `dev create` 骨架與 `docs/dev/`。
+- **啟動器執行期元稽核內化與 `_meta/` 徹底退役**：
+  - 將 `_meta/verify_repo_meta.py --launcher` 完整遷移至 `yscb/source/core/tests/test_launcher_audit.py`（6 支測試），徹底刪除 `_meta/` 目錄。
+- **2.0 正式根目錄 `README.md` 與六大模組下游隨包手冊齊備**：
+  - 全面重寫根目錄 `README.md` 為 YS-Codebase 2.0 正式入口指南；補齊／重寫全 6 核心模組下游 `README.md`（徹底移除過時 1.x 與 BM25/ONNX 殘留），修正 `ast`/`knowledge-db` `contributes/agents-workflow.json` 清庫權限為 `[CONDITIONAL]` 並完成 `@build` 熱部署與 `aw release --force` 同步。
+
 ### `2026_12_25_1619_core_v2_grand_migration / sub_02_docs_promotion_and_meta_retirement` (Completed)
 
 - **2.0 系統知識庫轉正與詞典播種 (`docs/` + `kdb lexicon`)**：

@@ -40,6 +40,7 @@ class TestDevScaffold(WorkspaceTestFixture):
             alpha_dir = self.sandbox.yscb_root / "source" / "alpha_mod"
             for rel in (
                 "manifest.json",
+                "README.md",
                 "module_entry.py",
                 "configurable/config.project.json.tmpl",
                 ".yscbignore",

@@ -9,12 +9,12 @@
     },
     "dev": {
       "version": "2.0.0.build",
-      "installed_at": "2026-12-25T16:05:29Z",
+      "installed_at": "2026-12-25T18:05:21Z",
       "provider": "./yscb/release"
     },
     "ast": {
       "version": "2.0.0.build",
-      "installed_at": "2026-12-25T16:50:14Z",
+      "installed_at": "2026-12-25T18:05:21Z",
       "provider": "./yscb/release"
     },
     "agents-workflow": {
@@ -29,7 +29,7 @@
     },
     "knowledge-db": {
       "version": "2.0.0.build",
-      "installed_at": "2026-12-25T16:04:17Z",
+      "installed_at": "2026-12-25T18:05:21Z",
       "provider": "./yscb/release"
     }
   }

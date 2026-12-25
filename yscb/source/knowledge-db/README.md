@@ -1,21 +1,57 @@
-# `knowledge-db` 2.0 (`kdb`)
+# YS-Codebase `knowledge-db` 2.0 Module (`kdb`)
 
-YS-Codebase 2.0 混合語意檢索、雙源領域詞典與零目錄假設文檔託管模組。
+Pure-stdlib Tier 0 header-driven Markdown documentation governance and bidirectional domain lexicon engine (`dependencies: core >=2.0.0.0, ast >=2.0.0.0`; optional `agents-workflow >=2.0.0.0`).
 
-## 核心能力
+> [!NOTE]
+> `knowledge-db` 2.0 has zero third-party `pip` dependencies. All local state under `storage.local://knowledge-db/` (`index.db`) is a disposable cache that rebuilds losslessly from version-controlled Markdown files and `storage://knowledge-db/lexicon.json`.
 
-- **混合語意搜尋（`yscb kdb search`）**：四欄獨立 `avgdl` 加權 Okapi BM25（`k1=1.5, b=0.75`）+ FastEmbed ONNX 雙軌 `0.5/0.5` RRF（`k=60`）、`max + 0.2 * sum` 檔案群組聚合、三級視圖（`Simple / Preview / Detail`）、`limit="auto"` 斷崖與 8,000 字元階梯衰減、雙重 `UniversalRedundancyFilter` 及缺模型 `[GUARD]` 守衛。
-- **雙源領域詞典（`yscb kdb means` / `yscb kdb lexicon`）**：`Contributes 2.0` 唯讀基底疊加 Git 版控 `storage://knowledge-db/lexicon.json`，支援雙向同義詞（`0.6x`）、單向別名（`0.6x`）、關聯詞（`0.25x`）`0 ms` 免重建展開，嚴禁收錄 `DN-XX` / `DR-XX`。
-- **零目錄假設文檔雙表與 `D1`~`D4` 檢核（`yscb kdb docs list/check`）**：依頂部 Frontmatter 簽章鍵分流 `managed_docs` 與 `unmanaged_docs`，檢核標頭 Schema（`D1`）、`source_paths`（`D2`）、相對連結與 GFM `#anchor`（`D3`）及自有型別繼承鏈符號漂移（`D4`）。
-- **零號公理**：本機 `storage.local://knowledge-db/`（SQLite WAL `index.db` 與 ONNX 權重快取）隨時可整包刪除並由版控檔案 100% 無損重建。
+## Core Capabilities
 
-## 快速上手
+- **Managed / Unmanaged Dual-Table Inventory (`kdb docs list`)**: Classifies Markdown files across explicit opt-in document spaces into `managed_docs` (top YAML Frontmatter with signature keys `doc_type`/`source_paths`/`related_docs` plus `status`/`last_updated`) and `unmanaged_docs`, with automatic directory folding when results exceed 30 files.
+- **Deterministic `D1`–`D4` Static Governance (`kdb docs check`)**:
+  - `D1`: Frontmatter schema compliance and registered `doc_type` validation.
+  - `D2`: Existence of declared `source_paths` and `related_docs` targets.
+  - `D3`: Relative Markdown links and GitHub-Flavored Markdown `#anchor` target resolution.
+  - `D4`: Scoped backtick member drift check (`` `Type.Member` ``) verified against the `ast` symbol graph (reported as `WARN` by default; promoted to `ERROR` with `--strict`).
+- **Bidirectional Domain Lexicon (`kdb means` / `kdb lexicon`)**: Merges read-only contributed base entries with Git-tracked `storage://knowledge-db/lexicon.json`, supporting definitions, bidirectional `synonyms`, directional `aliases`, and associative `related` terms. Batch lookups via `kdb means <terms...>` always return exit code `0` (including unknown terms) so chained commands do not abort.
+- **Workflow Gate (`kdb.sync-docs`)**: When `agents-workflow` is installed, automatically wires `kdb.sync-docs` (`knowledge-db.gate_sync_docs`) after `code.p06` and before `code.p07` to surface impacted managed docs and enforce zero `D1`–`D4` errors before closeout.
+
+## CLI Reference
+
+| Command | Security | Description |
+| :--- | :--- | :--- |
+| `kdb docs list [path_prefix...] [--scope=all\|managed\|unmanaged] [--space=<id>] [--status=<st>] [--full]` | `[SAFE]` | List managed and unmanaged Markdown inventory across registered doc spaces. |
+| `kdb docs check [path_prefix...] [--strict]` | `[SAFE]` | Run deterministic `D1`–`D4` validation and stamp `last_docs_check_gen` on clean full-workspace runs. |
+| `kdb means <terms...> [--exact]` | `[SAFE]` | Batch-lookup one or more domain terms, synonyms, aliases, and related terms (exit `0` on misses). |
+| `kdb lexicon list` | `[SAFE]` | List merged contributed base and Git-tracked project lexicon entries. |
+| `kdb lexicon add <term> -d "<def>" [--synonyms "..."] [--aliases "..."] [--related "..."]` | `[CONDITIONAL]` | Add a new domain term to `storage://knowledge-db/lexicon.json` (rejects internal design-note / decision-record IDs). |
+| `kdb lexicon set <term> [-d "..."] [--synonyms "..."] [--aliases "..."] [--related "..."]` | `[CONDITIONAL]` | Create or update a project lexicon entry. |
+| `kdb lexicon remove <term>` | `[CONDITIONAL]` | Remove a project-defined term from `storage://knowledge-db/lexicon.json`. |
+| `kdb status` | `[SAFE]` | Lock-free O(1) snapshot of doc space watermarks, counts, and lexicon statistics. |
+| `kdb clean [space \| --all]` | `[CONDITIONAL]` | `COLD_ONLY` safe purge of `index.db` or a single doc space. |
+
+## Quickstart
 
 ```bash
-yscb kdb status
-yscb kdb model status
-yscb kdb model download          # 選配：顯式冷進程預載本地 ONNX 模型
-yscb kdb search "查詢關鍵詞" -s
-yscb kdb means RRF
-yscb kdb docs check
+python3 yscb.py kdb status
+python3 yscb.py kdb docs list --scope=managed
+python3 yscb.py kdb docs check --strict
+python3 yscb.py kdb means ManagedDoc DocSpaces
+python3 yscb.py kdb lexicon add "MyTerm" -d "Concise domain definition" --synonyms "AliasA,AliasB"
 ```
+
+## Configuration & Extension Points
+
+- **Runtime Config (`config://knowledge-db/config.project.json`)**:
+  - `max_rendered_issues` (default `25`): Maximum validation issues expanded per `kdb docs check` run before folding remaining diagnostics.
+- **Contributes (`contributes/knowledge-db.json` or `config://knowledge-db/contribute.json`)**:
+  - `spaces`: Explicit opt-in `core.space` IDs scanned for Markdown docs (`agents-workflow` registers `/docs` and `/plans`).
+  - `doc_types`: Allowed Frontmatter `doc_type` values (built-in defaults: `readme`, `topic`, `design_notes`, `changelog`, `overview`).
+  - `lexicon`: Read-only base domain terminology entries (`definition`, `synonyms`, `aliases`, `related`).
+- **Public SDK (`yscb.knowledge_db.sdk`)**: Exposes `KDB_MEANS_REF`, `KDB_DOCS_LIST_REF`, `KDB_DOCS_CHECK_REF`, and `KDB_STATUS_REF`.
+
+## Further Reading
+
+- Quick usage card: [assets/usage_guide.md](assets/usage_guide.md)
+- Configuration guide: [assets/config_guide.md](assets/config_guide.md)
+- Agent skill manual: [assets/skills/manual-kdb/SKILL.md](assets/skills/manual-kdb/SKILL.md)

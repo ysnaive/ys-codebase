@@ -1,340 +1,164 @@
-# YS-Codebase (`ys-codebase`)
+# YS-Codebase 2.0 (`ys-codebase`)
 
-> [!WARNING]
-> **YS-Codebase 2.0 遷移進行中（`core_v2` 分支）**  
-> 本分支已完成根目錄 2.0 扶正，引擎工作區統一為 `./yscb/`，入口指令為 `python3 yscb.py`（核心 6 模組：`core`、`dev`、`ast`、`knowledge-db`、`agents-workflow`、`agents-workflow-coding`）。下方舊版 1.x 說明將於本遷移傘計畫 `sub_03` 正式重寫為 2.0 下游導向手冊；完整 1.x 資產與文檔請參閱 `legacy/1.x` 分支。
-
-> 面向 AI Agent 協同開發之微核心架構與模組化工具庫。使用 100% Python 標準庫打造微內核，零核心第三方依賴，支援一鍵單檔自舉與模組化生態擴充。
+> 面向 AI Agent 協同開發的 **Python 3.11+** 模組化 CLI 微內核與生態系工具鏈：以 100% Python 標準庫打造超薄啟動器（`yscb.py`）與六域微內核（`core`），將檔案隔離、邏輯空間、組態擴充、套件與 `.venv` 隔離、常駐熱派發與四級安全守門統一收斂於核心，讓下游模組專注於純粹的領域能力。
 
 > [!IMPORTANT]
-> ### [AI Agent Onboarding] 給 AI Agent 的安裝與初始化指引
-> 若需將本工具庫或擴充模組導入目標專案環境，請直接參閱下方 **[3. 安裝與 5 分鐘快速上手指南 (Quickstart & Setup Guide)](#3-安裝與-5-分鐘快速上手指南-quickstart--setup-guide)**，並嚴格遵守各模組的 **Pre-flight Check**（在執行設定寫入前先向開發者確認路徑與目標 IDE）。安裝完成後，開發者亦可隨時透過互動式教練技能 **`/how-to-config-yscb`**（組態體檢與空間對齊）與 **`/how-to-yscb`**（工作流與工具互動導覽）快速掌握最佳實踐。
+> ### AI Agent Onboarding 指引
+> 導入或維護專案時，請先參閱下方 **[4. 5 分鐘快速上手與 AI Agent 導入](#4-5-分鐘快速上手與-ai-agent-導入)**；執行工作流目標設定或組態寫入前，先向開發者確認目錄路徑與目標平台（`antigravity` / `claude` / `opencode` / `codex`）。就緒後可透過 **`/how-to-config-yscb`**（組態診斷與空間對齊）與 **`/how-to-yscb`**（工作流與工具導覽）快速掌握最佳實踐。
 
 ---
 
 ## 1. 系統架構全景 (Architecture Overview)
 
-系統由超薄宿主入口腳本 (`yscb.py`)、微內核 (`core`) 與六大生態系擴充模組組成（含 `file-space` $\to$ `ast` $\to$ `knowledge-db` 三階單向無環圖）：
+YS-Codebase 2.0 採「控制反轉（IoC）、萬物皆 `Task`、單點派發收斂」架構，由純標準庫啟動器 `yscb.py`、六大正交功能域微內核 `core`（內建常駐 Daemon 與 SQLite WAL 邏輯空間）與五個標準生態模組組成：
 
 ```mermaid
 graph TD
-    classDef host fill:#1e3a8a,stroke:#3b82f6,stroke-width:2px,color:#fff;
-    classDef core fill:#0f766e,stroke:#14b8a6,stroke-width:2px,color:#fff;
-    classDef mod fill:#4c1d95,stroke:#8b5cf6,stroke-width:2px,color:#fff;
+    Host["超薄啟動器 yscb.py (純 Python 3.11+ 標準庫)"]
 
-    Host["CLI 入口與自舉器<br/><code>python yscb.py</code>"]:::host
-
-    subgraph Kernel ["Core 微核心 (module:core)"]
-        URI["First-Class VFS 與語意 URI<br/><i>core.uri / core.vfs 18 項標準正交協議</i>"]:::core
-        Config["2x2 組態矩陣與多語系引擎<br/><i>config.project / config.local 與 core.locale 宿主專有名詞</i>"]:::core
-        Installer["套件與環境管理器<br/><i>releases 分支 / 相依交集自癒 / 快照回滾 / 私有 .venv 隔離</i>"]:::core
+    subgraph Core ["core (Tier 0 — 六大正交功能域微內核)"]
+        D12["foundation + filesystem (Scheme B VFS / SQLite WAL Space)"]
+        D34["metadata (2x2 Config / Contributes 2.0) + packaging (不可變 .venv 池)"]
+        D56["execution (RuntimeDispatcher / Warm Daemon) + surface (CLI / SDK)"]
     end
 
-    subgraph Ecosystem ["核心生態系模組 (Ecosystem Modules)"]
-        Workflow["Agent 技能與開發規範 (agents-workflow)<br/><i>SOP 0~7 / 6 大計畫分支 / 8 大平台 Target 投影</i>"]:::mod
-        FileSpace["通用檔案空間與分級指紋底座 (file-space)<br/><i>雙軌空間聚合 / 四模雜湊 / YFP2 二進位快照 / 多消費者游標</i>"]:::mod
-        AST["靜態語法樹與呼叫拓撲引擎 (ast)<br/><i>10 語言方言隔離 / partial 雙層聚合 / outline 大綱 / CallGraph</i>"]:::mod
-        Knowledge["知識庫與語意檢索 (knowledge-db)<br/><i>單次解析符號共享 / BM25 + ONNX 向量 RRF / 兩階段背景補齊</i>"]:::mod
-        Server["常駐守護與熱派發中樞 (server)<br/><i>&lt;10ms Hot-IPC / WarmWorker 背景服務 / 雙軌熱重載</i>"]:::mod
-        Dev["模組開發者工具箱 (dev)<br/><i>腳手架生成 / 8 步合規檢核 / 隔離沙盒測試 / 雙軌發布治理</i>"]:::mod
+    subgraph Ecosystem ["2.0 標準生態模組"]
+        Dev["dev (Tier 0 — 靜態守門 / 沙盒測試 / 發布)"]
+        AST["ast (Tier 1 — Tree-sitter L0 切片 / L1 符號圖譜)"]
+        KDB["knowledge-db (Tier 0 — Frontmatter 文檔治理 / 詞典)"]
+        AW["agents-workflow (Tier 0 — 巨集編譯 / 4 宿主發布 / Plan DAG)"]
+        AWC["agents-workflow-coding (Tier 0 — 軟體研發工作流與門禁包)"]
     end
 
-    Host --> Kernel
-    Kernel --> Ecosystem
-    FileSpace --> AST
-    AST --> Knowledge
+    Host --> Core
+    Dev --> Core
+    AST --> Core
+    KDB --> Core
+    KDB --> AST
+    AW --> Core
+    AW --> AST
+    AWC --> Core
+    AWC --> AST
+    AWC --> AW
 ```
 
 ---
 
-## 2. 七大核心模組清單 (Ecosystem Modules)
+## 2. 六大核心模組清冊 (Ecosystem Modules)
 
-| 模組名稱 | 模組標識 | 職責定位與核心價值 | 隨包手冊語意位置 (安裝後) | 系統知識庫手冊 (本倉) |
-| :--- | :--- | :--- | :--- | :--- |
-| **Core** | `module:core` | **微核心基礎設施**：套件生命週期管理（對接單層 `releases` 分支、`index.json` 雙軌版本帳本與相依交集自檢自癒）、First-Class VFS (`core.vfs`) 與 Scheme B 正交語意 URI (`core.uri`)、2x2 組態矩陣、多語系與宿主專有名詞引擎 (`core.locale`)、CLI 飛行紀錄器 (`core.telemetry`)、私有微環境 (`PipManager`) 與四段式 SemVer 引擎。 | `module://core/README.md`<br/>*(預設：`.yscb/.modules/core/README.md`)* | [docs/core/README.md](./docs/core/README.md) |
-| **Agents-Workflow** | `module:agents-workflow` | **AI Agent 技能與工作流引擎**：SOP 0~7 開發流程、6 大計畫分支拓撲、6 大中央工程與子代理標準、8 大主流 AI 平台 `release_target` 投影、19 個內建工作流與領域 Skills（全生態系共 22 個 Skills），以及 `plan` / `roadmap` / `todo` / `session-trace` 管理工具鏈。 | `module://agents-workflow/README.md`<br/>*(預設：`.yscb/.modules/agents-workflow/README.md`)* | [docs/agents-workflow/README.md](./docs/agents-workflow/README.md) |
-| **File-Space** | `module:file-space` | **通用檔案空間與指紋底座 (Layer 1)**：雙軌空間定義聚合（`config/file-space/contribute.json` 與模組貢獻）、雙階段四模分級雜湊 (`adaptive`/`full_hash`/`stat_only`/`lazy_stabilized`)、`YFP2` 單調世代二進位快照、多消費者獨立水位線與 `file-space-watcher` 常駐監聽。 | `module://file-space/README.md`<br/>*(預設：`.yscb/.modules/file-space/README.md`)* | [docs/file-space/README.md](./docs/file-space/README.md) |
-| **AST** | `module:ast` | **靜態語法樹與呼叫拓撲引擎 (Layer 2)**：10 大語言宣告式 AST / Tree-sitter 方言隔離解析 (`dialects/<lang>`)、C# `partial class` 雙層無損聚合、確定性同名異載群組定址、單檔結構化大綱 (`outline` 三維度正交過濾) 與跨檔案呼叫圖譜 (`callers`/`callees`/`impact`)。 | `module://ast/README.md`<br/>*(預設：`.yscb/.modules/ast/README.md`)* | [docs/ast/README.md](./docs/ast/README.md) |
-| **Knowledge-DB** | `module:knowledge-db` | **知識庫與混合語意檢索引擎 (Layer 3)**：透過單次解析符號共享直接消費 `module:ast` 快照、宣告式空間權重 (`space_weights`)、BM25 + FastEmbed ONNX 雙軌向量 RRF 複合檢索、`KnowledgeDBServiceWorker` 兩階段背景向量補齊與毫秒級動態降級。 | `module://knowledge-db/README.md`<br/>*(預設：`.yscb/.modules/knowledge-db/README.md`)* | [docs/knowledge-db/README.md](./docs/knowledge-db/README.md) |
-| **Server** | `module:server` | **常駐守護與背景服務中樞**：Master/WarmWorker 雙進程隔離、`<10ms` 極速 Hot-IPC 派發、`.modules/` 雙軌自動熱重載、背景服務託管 (`ServiceManager`) 與即時 Flush 滾動日誌。 | `module://server/README.md`<br/>*(預設：`.yscb/.modules/server/README.md`)* | [docs/server/README.md](./docs/server/README.md) |
-| **Dev** | `module:dev` | **模組開發工具箱**：擴充模組腳手架生成 (`create`)、8 步靜態合規檢查 (`check`)、隔離沙盒平行跑測 (`test`)、3-Gate 發布預檢 (`release-check`)、雙軌元數據打包發布 (`build`/`release`/`release-git`) 與事後索引修補 (`index-patch`)。 | `module://dev/README.md`<br/>*(預設：`.yscb/.modules/dev/README.md`)* | [docs/dev/README.md](./docs/dev/README.md) |
+在六大核心模組中，僅 **`ast`** 為含第三方依賴（`tree-sitter*`）之 **Tier 1** 模組，由 `core` 管理獨立雜湊 `.venv`；其餘五模組（含 `knowledge-db`）皆為 100% Python 標準庫之 **Tier 0** 模組，無需虛擬環境即可直接運行。
 
-> **提示**：隨時可透過 `python yscb.py uri resolve module://<mod>/README.md` 取得任一已安裝模組隨包手冊的實體絕對路徑。
+| 模組 ID | 層級 | 必要依賴 | 核心定位與能力 | 隨包手冊（安裝後） | 內部架構知識庫 |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| **`core`** | Tier 0 | 無 | 六域微內核：Scheme B 語意 VFS、三層 SQLite WAL 邏輯空間、2×2 組態矩陣、`Contributes` 2.0、不可變 `.venv` 池、單點派發、每工作區常駐 Daemon、零匯入 CLI 與雙層 SDK | `module://core/README.md` | [docs/core/README.md](./docs/core/README.md) |
+| **`dev`** | Tier 0 | `core` | 模組研發工具鏈：腳手架生成（`create`）、靜態與契約檢查（`check`）、隔離兩層沙盒測試（`test`）、`@build` 確定性打包與變更集發布（`change` / `release`） | `module://dev/README.md` | [docs/dev/README.md](./docs/dev/README.md) |
+| **`ast`** | Tier 1 | `core` | 10 語言 Tree-sitter 引擎：L0 零鎖大綱（`outline`）與無損切片（`slice`）、跨空間多字面值掃描（`grep`）、確定性 SQLite WAL L1 符號圖譜與拓撲追蹤（`find` / `refs` / `callers` / `callees` / `impact` / `hierarchy` / `traverse`） | `module://ast/README.md` | [docs/ast/README.md](./docs/ast/README.md) |
+| **`knowledge-db`** | Tier 0 | `core`、`ast` | 純標準庫文檔治理與詞典引擎：託管／未託管雙表清冊（`docs list`）、`D1`–`D4` 標頭與源碼錨點靜態檢核（`docs check`）、雙向領域詞典（`means` / `lexicon`）與 `kdb.sync-docs` 工作流門禁 | `module://knowledge-db/README.md` | [docs/knowledge-db/README.md](./docs/knowledge-db/README.md) |
+| **`agents-workflow`** | Tier 0 | `core`、`ast` | 領域無關多代理工作流微內核：兩階段巨集編譯器（`compile` / `release`）、4 宿主投影（`antigravity`、`claude`、`opencode`、`codex`）、Axiom-0 計畫 DAG 帳本（`plan`）與 `todo` / `roadmap` / `queue` | `module://agents-workflow/README.md` | [docs/agents-workflow/README.md](./docs/agents-workflow/README.md) |
+| **`agents-workflow-coding`** | Tier 0 | `core`、`ast`、`agents-workflow` | 軟體工程工作流能力包：提供 `code.full`、`code.iterate`、`code.perf-loop`、純 SDK 門禁與品質審計技能（`manual-ast`、`standards-testing`、`code-audit`、`test-audit`） | `module://agents-workflow-coding/README.md` | [docs/agents-workflow/README.md](./docs/agents-workflow/README.md) |
 
----
-
-## 3. 安裝與 5 分鐘快速上手指南 (Quickstart & Setup Guide)
-
-### 3.1 步驟一：基礎環境自舉與宿主綁定 (`core`)
-
-1. **環境需求**：Python 3.9+（核心僅使用 Python 標準庫，無需預裝第三方套件）。
-2. **一鍵自舉初始化**：
-   從 YSCB 發布倉庫取得單一入口檔案 `yscb.py` 放入您的專案根目錄，執行 `init` 自動自官方線上 `releases` 分支拉取並解壓最新 `core` 模組與生成錨點檔 `yscb.config.json`：
-   ```bash
-   # 全新初始化工作區 (預設建立 .yscb 工具目錄並自動寫入 yscb.config.json)
-   python yscb.py init
-
-   # [既有工作區自癒 / Clone 後環境還原] 檢修修復 core 或依 yscb.config.json 還原全套模組
-   python yscb.py init --fix
-   python yscb.py restore
-   ```
-3. **綁定宿主專案根目錄並驗證**：
-   ```bash
-   # 設定 project_root (路徑為相對於 yscb.py 所在目錄之相對路徑)
-   python yscb.py config set core project_root ./
-
-   # 檢查語意 URI 狀態 (確認 project:// 等核心協議為 OK)
-   python yscb.py uri check
-   ```
-4. **初始化後之宿主目錄結構對照**：
-   ```text
-   my-project/                  <-- project:// (宿主專案根目錄)
-   ├── yscb.py                  <-- yscb.host:// (單檔 CLI 入口腳本)
-   ├── yscb.config.json         <-- init 自動生成的錨點與鎖定檔 (紀錄工具目錄位置與模組版本鎖定)
-   └── .yscb/                   <-- yscb:// (YSCB 工具與運行根目錄；自舉母倉自訂為 ys_codebase/)
-       ├── .modules/            <-- module:// (已安裝模組運行空間，如 .yscb/.modules/core/)
-       ├── .mirror/             <-- module.mirror:// (不可變套件快取與離線索引鏡像)
-       ├── .venv/               <-- yscb.venv:// (Wheel-Only 私有隔離微環境，按需自動建立)
-       ├── config/              <-- config:// (2x2 組態矩陣：config.project.json 與 config.local.json)
-       └── source/              <-- module.source:// (執行 dev create 時建立自訂擴充模組源碼之位置)
-   ```
+> [!NOTE]
+> - 隨時可透過 `python3 yscb.py uri resolve module://<mod>/README.md` 取得任一已安裝模組隨包手冊的實體路徑。
+> - `vscode-support` 與 `gdrive-support` 將於後續 2.0 獨立計畫陸續遷移併入。
 
 ---
 
-### 3.2 步驟二：`agents-workflow` 技能與開發規範設定
+## 3. 工作區目錄拓撲 (`./yscb/`)
 
-`agents-workflow` 提供 AI Agent 協同開發所需的 **SOP 0~7 生命週期**（含 `P{XX}-05_auto.md` 單檔連續推進與 Review Gate 結案審查）、**6 大計畫分支**（Full Track、Fast Track、Umbrella、Revision、Research、Roadmap/Todo 雙層儲備）與 **純 Skill 技能包體系**。
+宿主專案根目錄放置單檔入口 `yscb.py` 與 Git 追蹤錨點 `yscb.config.json`（選配本機覆寫 `yscb.config.local.json` 不入版控）；所有引擎狀態與組態收斂於 `./yscb/`（由 `yscb_root` 指定）：
 
-#### 安裝與設定步驟
-
-1. **安裝模組**：
-   ```bash
-   python yscb.py install agents-workflow
-   ```
-
-> [!CAUTION]
-> ### [Pre-flight Check] 給 AI Agent 的初始化確認提示
-> 在執行一鍵初始化與設定 Release Target 前，**Agent 必須先向開發者確認以下兩點**：
-> 1. **目錄配置**：確認是否使用預設路徑（`plans/`、`docs/`、`plans/archived/`、`plans/roadmap/`），或需自訂路徑？
-> 2. **目標環境 (IDE Target)**：詢問開發者使用的 AI 開發環境（支援 `antigravity`、`claude`、`codex`、`cursor`、`copilot`、`windsurf`、`opencode`、`roo` 共 8 大平台），確認要啟用哪一個或哪幾個 Target？
-
-2. **一鍵初始化工作流目錄與語意協議 (`init --default`)**：
-   ```bash
-   # 自動建立並綁定 plans/, docs/, plans/archived/, plans/roadmap/
-   python yscb.py agents-workflow init --default -y
-   ```
-   *(若需自訂路徑，可透過 `python yscb.py config set agents-workflow paths.plans project://my_plans` 個別設定)*
-
-3. **設定目標開發環境 (Release Target) 並自動發布規範**：
-   ```bash
-   # 查看支援的 8 大目標環境清單與啟用狀態 (預設啟用 antigravity)
-   python yscb.py agents-workflow release-target --list
-
-   # 啟用目標環境 (--proj 代表寫入專案共享設定，執行時會自動觸發完整原子發布！)
-   python yscb.py agents-workflow release-target --add claude --proj
-
-   # (選用) 若僅使用單一環境 (如純 Claude Code)，可移除預設的 antigravity 並自動清理其舊檔：
-   python yscb.py agents-workflow release-target --remove antigravity --proj
-
-   # (選用) 日後若手動修改了組態或規範模板，可隨時手動觸發重新編譯與發布：
-   python yscb.py agents-workflow release
-   ```
-
-   **8 大內建目標環境 (Release Target) 物化產物對照表**：
-   | Target 名稱 | 適用 AI 開發環境 | 規範入口檔 (`agents_md`) | Skills 投影目錄 | 模板與標準參考目錄 |
-   | :--- | :--- | :--- | :--- | :--- |
-   | `antigravity` | Google Antigravity IDE | `AGENTS.md` | `.agents/skills/<name>/SKILL.md` | `.agents/.yscb/{templates,standards}/` |
-   | `claude` | Anthropic Claude Code | `CLAUDE.md` | `.claude/skills/<name>/SKILL.md` | `.claude/.yscb/{templates,standards}/` |
-   | `codex` | OpenAI Codex CLI / IDE | `AGENTS.md` | `.agents/skills/<name>/SKILL.md` | `.agents/.yscb/{templates,standards}/` |
-   | `cursor` | Cursor IDE | `AGENTS.md` | `.cursor/skills/<name>/SKILL.md` | `.cursor/.yscb/{templates,standards}/` |
-   | `copilot` | GitHub Copilot | `.github/copilot-instructions.md` | `.github/skills/<name>/SKILL.md` | `.github/.yscb/{templates,standards}/` |
-   | `windsurf` | Windsurf IDE | `AGENTS.md` | `.windsurf/skills/<name>/SKILL.md` | `.windsurf/.yscb/{templates,standards}/` |
-   | `opencode` | OpenCode CLI / IDE | `AGENTS.md` | `.opencode/skills/<name>/SKILL.md` | `.opencode/.yscb/{templates,standards}/` |
-   | `roo` | Roo Code | `AGENTS.md` | `.roo/skills/<name>/SKILL.md` | `.roo/.yscb/{templates,standards}/` |
-
-   *(註：當同時啟用多個共用 `AGENTS.md` 的 Target 時，編譯器會自動將宿主專有名詞與技能相對路徑去重並以 `" / "` 並聯渲染，同時支援執行期環境變數自動嗅探)*
-
-4. **驗證工作流狀態**：
-   ```bash
-   python yscb.py agents-workflow plan status
-   python yscb.py agents-workflow list
-   ```
+| 路徑 | 語意 URI | 版控屬性 | 用途說明 |
+| :--- | :--- | :---: | :--- |
+| `yscb/config/<mod>/` | `config://` | Git 追蹤 | 團隊共享模組組態（`config.project.json`）與專案擴充宣告（`contribute.json`） |
+| `yscb/config.local/<mod>/` | `config.local://` | 不入版控 | 本機個人覆寫與機密欄位（`config.local.json`，POSIX `0o700`/`0o600` 且跨模組隔離） |
+| `yscb/storage/<mod>/` | `storage://` | Git 追蹤 | 可入版控之模組持久化資料（如 `storage://knowledge-db/lexicon.json` 領域詞典） |
+| `yscb/storage.local/<mod>/` | `storage.local://` | 不入版控 | 模組專屬 SQLite WAL 資料庫（`ast/index.db`、`knowledge-db/index.db`）與工作流編譯產物 |
+| `yscb/source/<mod>/` | `module.source://` | Git 追蹤 | 模組研發原始碼（母倉或自建擴充模組工作區） |
+| `yscb/.modules/` | `module://` | 不入版控 | 原子部署之已安裝模組運行空間（唯讀黑盒，嚴禁手動修改） |
+| `yscb/.venv/` | `yscb.venv://` | 不入版控 | Tier 1 模組之不可變雜湊隔離虛擬環境池（`<group>_<hash>`） |
+| `yscb/.cache/` | `cache://` | 不入版控 | 常駐 Daemon 端點、預編譯 `tasks.index.json`、飛行日誌與可重建暫存快取 |
+| `yscb/.build/`、`.mirror/`、`.snapshots/` | `module.build://` 等 | 不入版控 | `@build` 打包暫存、離線套件鏡像與部署前組態快照（`SnapshotVault`） |
 
 ---
 
-### 3.3 步驟三：`file-space`、`ast` 與 `knowledge-db` 三階知識檢索設定
+## 4. 5 分鐘快速上手與 AI Agent 導入
 
-知識庫體系採用 `file-space`（檔案空間與指紋底座）$\to$ `ast`（靜態語法樹、單檔大綱 `outline` 與呼叫圖譜 `callers/callees/impact`）$\to$ `knowledge-db`（BM25 詞彙 + FastEmbed ONNX 向量雙軌 RRF 複合語意檢索）三階架構。
+**環境需求**：**Python 3.11+**（核心零第三方套件依賴，跨 Windows / Linux / macOS）。
 
-#### 安裝與設定步驟
-
-1. **安裝模組**（安裝 `knowledge-db` 時會自動連帶解析並安裝底層相依模組 `file-space` 與 `ast`、在 `yscb.venv://` 配置 Wheel 依賴，並向 `agents-workflow` 導出 `knowledge-db-search` 技能）：
-   ```bash
-   python yscb.py install knowledge-db
-   ```
-
-> [!CAUTION]
-> ### [Pre-flight Check] 給 AI Agent 的檢索空間與模型確認提示
-> 安裝完成後、初次建立索引前，**Agent 必須先向開發者確認以下兩點**：
-> 1. **源碼掃描目錄 (`spaces`)**：詢問專案中需要納入檢索的原始碼目錄（例如 `src/`、`lib/`、`app/`）與檔案格式？
-> 2. **向量檢索模式**：詢問是否要下載本地 ONNX 向量模型（`model download`，約 130MB，支援語意混合檢索），或關閉向量檢索改用輕量極速之純 BM25 詞彙模式？
-
-2. **設定專案源碼掃描空間 (`config/file-space/contribute.json`) 與檢索權重 (`config/knowledge-db/contribute.json`)**：
-   在 `config/file-space/contribute.json` 設定專案原始碼掃描範圍與分級雜湊策略（若檔案不存在可直接建立）：
-   ```json
-   {
-     "spaces": {
-       "source": {
-         "description": "專案核心原始碼空間",
-         "include": ["project://src", "project://lib"],
-         "exclude": ["**/__pycache__/**", "**/node_modules/**"],
-         "file_patterns": ["*.py", "*.cpp", "*.h", "*.cs", "*.ts", "*.js"],
-         "hash_policy": "adaptive",
-         "watch": true,
-         "weight": 1.0
-       }
-     }
-   }
-   ```
-   *(註：空間幾何定義統一由 `config/file-space/contribute.json` 託管；若需在 `knowledge-db` 覆寫各空間檢索排序權重，可於 `config/knowledge-db/contribute.json` 設定 `{"space_weights": {"source": 1.2}}`)*
-
-3. **配置向量模型（二選一）**：
-   ```bash
-   # 方案 A (推薦)：預載本地 ONNX 向量模型，啟用 BM25 + 向量語意 RRF 混合檢索
-   python yscb.py knowledge-db model download
-
-   # 方案 B (輕量極速)：免下載向量模型，使用純 BM25 詞彙檢索
-   python yscb.py config set knowledge-db enable_vector_search false
-   ```
-
-4. **一鍵建立全管線索引並驗證 AST 導航與語意檢索**：
-   ```bash
-   # 一鍵執行：增量指紋掃描 (file-space) -> AST 符號與呼叫圖譜 (ast) -> BM25 倒排與向量特徵建置 (knowledge-db)
-   python yscb.py knowledge-db index
-
-   # 檢查檔案空間、AST 拓撲與知識庫索引就緒狀態
-   python yscb.py file-space status
-   python yscb.py ast status
-   python yscb.py knowledge-db status
-
-   # Stage 1 未知座標語意檢索 -> Stage 1.5 單檔結構大綱導航 -> 呼叫拓撲追蹤
-   python yscb.py knowledge-db search "核心關鍵字" -s
-   python yscb.py ast outline src/main.py --public --methods
-   python yscb.py ast callers TargetSymbol -s
-   ```
-
----
-
-### 3.4 步驟四：`server` 常駐加速與背景守護設定 (推薦安裝)
-
-`server` 模組透過常駐預熱 `WarmWorker` 將 CLI 調用延遲由冷啟動 ~1s 降至 **<10ms**，並自動託管 `knowledge-db` 背景檔案監聽（`KnowledgeDBServiceWorker`，存檔 500ms 防抖自動差量熱修補索引）與 `.modules/` 雙軌熱重載。
+### 4.1 下游專案初始化與還原
 
 ```bash
-# 1. 安裝模組
-python yscb.py install server
+# 1. 新專案單檔自舉（拉取 core 並建立 ./yscb 與 yscb.config.json）
+python3 yscb.py init
 
-# 2. 在一般終端環境啟動背景常駐守護進程 (輸出結構化啟動參數橫幅)
-python yscb.py server start
+# 2. Clone 既有專案後一鍵還原 yscb.config.json 宣告之所有模組
+python3 yscb.py restore
 
-# [IDE Agent 環境專用] 在受限的沙盒終端中，請透過 IDE 背景任務 (Background/Daemon Task) 執行：
-python yscb.py server start --console
-
-# 3. 查看運行狀態、Uptime、監聽目錄與託管背景服務清冊
-python yscb.py server status
-
-# 4. 優雅停止服務並檢視本次運行統計總結報告 (Uptime / Tasks Handled / Archived Log)
-python yscb.py server stop
+# 3. 檢查工作區、Daemon、模組與虛擬環境健康狀態
+python3 yscb.py status
+python3 yscb.py uri check
 ```
-> **沙盒環境防呆提示**：由於 `server` 預設啟用 `auto_spawn=true`（一般 CLI 執行時若發現 Server 未啟動會自動嘗試於背景拉起 Master 進程），若您處於**不支援背景常駐任務的受限沙盒終端**，請先執行 `python yscb.py config set server auto_spawn false --local` 切換為純冷派發模式，避免受限沙盒回收背景子進程。
+
+### 4.2 本生態系母倉 Day-0 開發自舉
+
+全新 Clone 本倉庫（`yscb/.modules/` 尚未存在）時，先冷種子最小自舉對（`core` + `dev`），再以標準 `@build` 流程熱部署其他開發中模組：
+
+```bash
+# Day-0 冷種子 core + dev（已自舉時自動略過並以狀態碼 0 退出）
+python3 scripts/bootstrap_cabin.py
+
+# 日常本機打包與熱部署（命中 dev 貢獻之 gated_allow_rules，無需額外 --approve）
+python3 yscb.py dev build <module>
+python3 yscb.py install <module>@build --force
+```
+
+### 4.3 AI Agent 工作流目標設定與發布 (`agents-workflow`)
+
+```bash
+# 查看已註冊與啟用中的宿主投影目標（支援 antigravity / claude / opencode / codex）
+python3 yscb.py aw target list
+
+# 設定目標宿主並編譯發布入口規則、標準手冊與技能目錄
+python3 yscb.py aw target set antigravity
+python3 yscb.py aw compile
+python3 yscb.py aw release
+```
+
+> [!TIP]
+> 發布完成後，直接在 AI Agent 對話中呼叫 **`/how-to-config-yscb`** 盤點組態與空間映射，或呼叫 **`/how-to-yscb`** 依已安裝模組展開互動式工作流導覽。
 
 ---
 
-### 3.5 步驟五：`dev` 擴充模組開發工具箱 (供插件/模組開發者)
+## 5. 核心 CLI 速查與四級安全模型
 
-若您希望在專案中開發自訂的 YS-Codebase 擴充模組（安裝 `dev` 後會自動導出 `yscb-module-dev` 與 `/bump-revision` 技能）：
+預設走每工作區常駐 **Warm Daemon** 熱派發（`HYBRID`，首次按需自動背景拉起）；附加 `--cold` 可強制單次隔離冷啟動，附加 `--json` 可輸出嚴格單一 JSON `TaskOutcome`。
 
-```bash
-# 1. 安裝開發者工具箱
-python yscb.py install dev
+### 5.1 六模組常用指令速查
 
-# 2. 一鍵生成標準模組骨架 (自動建立於 module.source://<name>，即預設 .yscb/source/my-plugin/)
-python yscb.py dev create my-plugin --desc="自訂業務擴充模組"
+| 領域 | 常用指令 | 說明 |
+| :--- | :--- | :--- |
+| **`core` 工作區與套件** | `python3 yscb.py status` / `list`<br>`python3 yscb.py install <mod>` / `update` / `remove <mod>`<br>`python3 yscb.py daemon start\|stop\|status\|reload`<br>`python3 yscb.py config inspect <mod>` / `fs status` / `uri list` | 檢視狀態、管理模組生命週期、操作常駐 Daemon、檢視脫敏組態、邏輯空間與語意 URI |
+| **`ast` 程式碼檢索** | `python3 yscb.py ast grep "<詞1>" "<詞2>"`<br>`python3 yscb.py ast find "<symbol>"` / `outline <file...>`<br>`python3 yscb.py ast slice "<file>::<fqn>" -p body\|skeleton`<br>`python3 yscb.py ast refs\|callers\|callees\|impact "<sel>"` | 跨空間多字面值掃描、符號檢索、零鎖大綱與無損切片、跨檔引用與影響面追蹤（`ast clean` 為 `[CONDITIONAL]` + `COLD_ONLY`） |
+| **`knowledge-db` 文檔與詞典** | `python3 yscb.py kdb docs list [prefix]`<br>`python3 yscb.py kdb docs check [prefix] --strict`<br>`python3 yscb.py kdb means <term...>`<br>`python3 yscb.py kdb lexicon add "<term>" -d "<定義>"` | 盤點託管／未託管文檔清冊、執行 `D1`–`D4` 靜態連結與符號錨點檢核、查詢與維護雙向領域詞典（`kdb clean` 為 `[CONDITIONAL]` + `COLD_ONLY`） |
+| **`agents-workflow` 工作流** | `python3 yscb.py aw compile` / `aw release`<br>`python3 yscb.py aw plan status\|new\|add\|check\|resume`<br>`python3 yscb.py aw todo` / `aw roadmap` / `aw queue` | 編譯發布多宿主規則與技能、推進 Axiom-0 單一前沿計畫帳本與門禁（含 `agents-workflow-coding` 之 `code.full` / `code.iterate` / `code.perf-loop`） |
+| **`dev` 模組研發** | `python3 yscb.py dev create <name>` / `dev check <mod> --strict`<br>`python3 yscb.py dev test <mod> --all-scopes`<br>`python3 yscb.py dev build <mod>` / `dev release --dry-run` | 骨架生成、靜態紅線檢核、兩層隔離沙盒測試、本地 `@build` 打包與變更集發布管線 |
 
-# 查詢新模組源碼的實體絕對路徑以便編輯代碼
-python yscb.py uri resolve module.source://my-plugin
+### 5.2 四級安全守門與 `gated_allow_rules`
 
-# 3. 執行 8 步靜態合規檢查與隔離沙盒測試 (支援 -q 節流與 --sync 通過後自動熱安裝 @build)
-python yscb.py dev check my-plugin
-python yscb.py dev test my-plugin -q --sync
-
-# 4. 或手動執行本地 @build 通道熱安裝試用
-python yscb.py install my-plugin@build --force
-```
-> **提示**：對於僅供單一專案內部使用之小範圍特化自建模組，**建議長期維持以 `@build` 版自部署使用**，免去版本號遞增與 `release/` 釋出維護問題（跨機 `git clone` 後執行 `restore` 或任意指令時，系統亦會自動從 `source/<name>` 無感打包還原 `@build` 模組）。
+| 安全等級 | 行為與守門規則 | 典型指令 |
+| :--- | :--- | :--- |
+| **`[SAFE]`** | 唯讀查詢、狀態檢視與靜態檢核，直接放行 | `status`、`list`、`ast outline/grep`、`kdb docs check`、`aw compile`、`dev check` |
+| **`[CONDITIONAL]`** | 具可逆副作用之組態、建置、清庫與歸檔操作，滿足前置條件即可執行 | `config set`、`aw target set`、`aw plan archive`、`ast clean`、`kdb clean`、`dev build` |
+| **`[GATED]`** | **預設拒絕**：人類互動終端提示 `[y/N]`；非互動／Agent 模式簽發 300 秒單次 `--approve=<token>`（綁定參數雜湊，焚毀即失效）；命中 `gated_allow_rules`（如本地 `install <mod>@build`、`dev release --dry-run`）或 `security.gated_allow_patterns` 時自動降級直通 | `install`、`update`、`remove`、`restore`、`aw plan override`、`dev release` |
+| **`[CRITICAL]`** | **僅限人類互動終端**：嚴禁 `--approve=<token>` 與白名單降級，非 TTY／Agent／CI 一律硬性阻斷，須於真實終端輸入確認詞組 | `purge`、`rollback` |
 
 ---
 
-## 4. 常用 CLI 指令速查表 (CLI Cheat Sheet)
+## 6. 知識庫、變更日誌與歷史封存
 
-```bash
-# ── 宿主自舉、套件與組態 (Host & Core) ─────────────────────────
-python yscb.py init [--fix]                              # 初始化工作區或自癒修復 core 模組
-python yscb.py self-update                               # 升級宿主起手腳本 yscb.py
-python yscb.py restore [--force]                         # 依 yscb.config.json 鎖定清單一鍵還原所有模組
-python yscb.py list [--remote]                           # 查看已安裝或遠端可用模組清單
-python yscb.py status                                    # 查看模組健康度與更新狀態
-python yscb.py install <module>[@ver] [--force]          # 安裝模組 (完成後自動輸出 Next Steps)
-python yscb.py update [<module>]                         # 更新指定或全部已安裝模組
-python yscb.py rollback [snapshot_id]                    # 回滾至指定雙層組態與模組快照
-python yscb.py config list [--mod=<module>] [--local]    # 列出模組組態 (專案層級與本機覆蓋)
-python yscb.py uri list / uri check                      # 列出或檢查全系統 Scheme B 語意 URI 協議
-python yscb.py contributes list / contributes check      # 列出或校驗全系統 Contributes 擴充點契約
-
-# ── AI Agent 技能與計畫管理 (Agents-Workflow) ──────────────────
-python yscb.py agents-workflow init --default [-y]       # 一鍵初始化工作流目錄與協議
-python yscb.py agents-workflow release [--force]         # 編譯並原子發布 AGENTS.md 與 Skills
-python yscb.py agents-workflow release-target --list     # 查看 8 大 AI 開發環境 Target 啟用狀態
-python yscb.py agents-workflow plan status [--resume]    # 查詢進行中計畫狀態矩陣或提取斷點恢復膠囊
-python yscb.py agents-workflow plan verify [plan_name]   # 稽核計畫結構、追溯差集或免讀追加 changelog (--log)
-python yscb.py agents-workflow plan search "<kw>" [--dr] # 跨活躍與封存計畫檢索全文或 DR (--full / --json)
-python yscb.py agents-workflow plan archive <plan_name>  # 安全歸檔已完成計畫 (4 重守門檢查)
-python yscb.py agents-workflow roadmap [list|promote]    # 檢視宏觀技術路線圖儲備或晉升立項
-python yscb.py agents-workflow todo [list|add|promote]   # 免讀追加、查詢或打包提取 TODO.md 輕量待辦
-python yscb.py agents-workflow session-trace [--json]    # 提取當前對話之三級摩擦軌跡供 /session-audit 診斷
-
-# ── 檔案空間與增量指紋底座 (File-Space) ────────────────────────
-python yscb.py file-space status [--space=<s_name>]      # 查看已註冊檔案空間、世代水位與消費者游標
-python yscb.py file-space scan [--space=<s_name>]        # 執行雙階段增量指紋掃描並更新 YFP2 快照
-python yscb.py file-space files [--space=<s_name>]       # 列出空間內納管之有效檔案清單
-python yscb.py file-space diff --consumer=<id> [--ack]   # 檢視特定消費者相對於最新快照之增量差異
-python yscb.py file-space clean [--consumer=<id>]        # 清理指紋快照或重置特定消費者游標
-
-# ── 靜態語法樹與呼叫拓撲引擎 (AST) ─────────────────────────────
-python yscb.py ast outline <file> [--public|--methods]   # 單檔結構化大綱與起訖行號 (支援三維度過濾與 --merged)
-python yscb.py ast callers <symbol> [-s] [--json]        # 追蹤誰調用了該符號 (支援同型別 Overload 自動群組展開)
-python yscb.py ast callees <symbol> [-s] [--json]        # 追蹤該符號內部調用了誰 (下游被調用方)
-python yscb.py ast impact <symbol> --depth=2 [--json]    # 評估符號修改之多階擴散影響半徑
-python yscb.py ast status / clean                        # 查看 AST 快照世代、已註冊方言或清除 AST 索引快取
-
-# ── 知識庫與混合語意檢索 (Knowledge-DB) ────────────────────────
-python yscb.py knowledge-db index [--all]                # 一鍵全管線建立/更新索引
-python yscb.py knowledge-db status [--scan]              # 查看後台服務、三大索引覆蓋率與空間水位狀態
-python yscb.py knowledge-db search "<query>" --json -s   # 帶 AST 代碼切片之複合語意檢索 (支援 --ftype / --space)
-python yscb.py knowledge-db model status / download      # 檢查或下載本地 ONNX 向量嵌入模型
-python yscb.py knowledge-db clean [--all]                # 清理知識庫索引快取
-
-# ── 常駐加速與守護服務 (Server) ────────────────────────────────
-python yscb.py server start [--console|--daemon]         # 啟動常駐守護進程並輸出參數橫幅
-python yscb.py server status                             # 查看 Master/Worker PID、Uptime 與服務狀態
-python yscb.py server reload                             # 手動熱重載 Worker 子進程
-python yscb.py server stop [--force]                     # 優雅停止服務並輸出運行統計總結報告
-
-# ── 擴充模組開發與測試 (Dev) ───────────────────────────────────
-python yscb.py dev create <name> [--desc="..."]          # 建立自訂模組標準骨架
-python yscb.py dev check [<name> | --all] [--json]       # 執行 8 步靜態架構與契約合規檢查
-python yscb.py dev test [<name> | --all] [-q] [--sync]   # 執行隔離沙盒平行測試 (支援通過後直裝 @build)
-python yscb.py dev bump-[major|minor|patch|revision] <m> # 單向遞增模組 manifest.json 四段式版號
-python yscb.py dev release-check [<name> | --all]        # 執行發布前 3-Gate 就緒預檢
-python yscb.py dev release <name> [--type=...]           # 打包純淨發布包至 release/ 並寫入雙軌元數據
-python yscb.py dev index-patch <name> --ver=<v> [...]    # 免重打包事後修補歷史版本依賴與狀態元數據
-```
+- **系統知識庫（SSOT 內部架構手冊）**：
+  - [知識庫總入口 (`docs/README.md`)](./docs/README.md)
+  - [2.0 生態系總覽 (`docs/_project/OVERVIEW.md`)](./docs/_project/OVERVIEW.md)
+  - [宏觀系統架構與跨領域不變量 (`docs/_project/ARCHITECTURE.md`)](./docs/_project/ARCHITECTURE.md)
+- **版本演進**：[CHANGELOG.md](./CHANGELOG.md)
+- **1.x 歷史封存**：YS-Codebase 1.x 完整終版源碼、文檔與變更日誌永久保存於 `legacy/1.x` 分支。

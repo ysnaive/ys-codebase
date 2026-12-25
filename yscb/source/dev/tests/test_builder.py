@@ -214,6 +214,7 @@ class TestDevBuilder(WorkspaceTestFixture):
         core_mf_obj = json.loads((self.sandbox.yscb_root / ".modules" / "core" / "manifest.json").read_text(encoding="utf-8"))
         core_mf_obj["version"] = "2.0.0.0"
         (core_src / "manifest.json").write_text(json.dumps(core_mf_obj, indent=2) + "\n", encoding="utf-8")
+        (core_src / "README.md").write_text("# `core`\n\nCore stub for contract compilation test.\n", encoding="utf-8")
         (core_src / "core" / "__init__.py").write_text('"""Core package entry stub."""\n', encoding="utf-8")
 
         demo_src = self.create_mock_source_module(

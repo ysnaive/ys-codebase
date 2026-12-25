@@ -37,7 +37,7 @@ last_updated: "2026-12-25"
 | `sdk.py` / `dev/models.py` | 公開契約 SSOT（`yscb.dev.sdk`）與 `CORE_COMPILE_CONTRACTS_REF` 內部編譯請求 DTO |
 | `dev/scaffold.py` | `dev create` 骨架引擎，純 `ScopedVfs` 寫入最小 2.0 模組（`manifest.json` 經唯讀穿隧寫入） |
 | `dev/discovery.py` | 共用 `module.source://` 掃描、`.yscbignore` 解析與區段級 POSIX glob 匹配 |
-| `dev/checker.py` / `dev/ast_rules.py` | 42 條六大類別無特例靜態規則、`core.compile_contracts` 契約驗證與外部 `check_validators` 調度 |
+| `dev/checker.py` / `dev/ast_rules.py` | 46 條六大類別無特例靜態規則（含工作區啟動器靜態守門）、`core.compile_contracts` 契約驗證與外部 `check_validators` 調度 |
 | `dev/builder.py` | 三契約編譯與記憶體確定性 Zip 封裝（`@build.zip` 保留 `tests/`；發布 `.zip` 排除 `tests/` 且 ≤ 20 MiB） |
 | `dev/tester.py` / `dev/sandbox_provisioner.py` | 四階段兩段式（Parallel → Serial）測試調度、單模組閉包模板配給、Tier 1 影子 venv 與滾動清理 |
 | `dev/testing/` | 隔離 Worker 子行程橋接層（三軸宣告、三層基類、Auto-Contract 2.0、`-k` 布林篩選、強型別斷言） |
@@ -66,7 +66,7 @@ last_updated: "2026-12-25"
 | CLI 指令 | `TaskId` / SDK `TaskRef` | 安全分級 | 職責摘要 |
 | :--- | :--- | :---: | :--- |
 | `dev create <name> [--desc]` | `dev.create` (`DEV_CREATE_REF`) | `CONDITIONAL` | 建立 `module.source://<name>/` 標準 2.0 骨架（禁止保留 ID） |
-| `dev check [name] [-a] [--static-only] [--strict]` | `dev.check` (`DEV_CHECK_REF`) | `SAFE` | 執行 42 條六類靜態規則、三契約編譯與外部驗證器 |
+| `dev check [name] [-a] [--static-only] [--strict]` | `dev.check` (`DEV_CHECK_REF`) | `SAFE` | 執行 46 條六類靜態規則、三契約編譯、外部驗證器與 `--all` 工作區啟動器靜態守門 |
 | `dev build [name] [-a] [--no-clean] [--no-check]` | `dev.build` (`DEV_BUILD_REF`) | `CONDITIONAL` | 預檢、編譯三契約並輸出確定性 `module.build://<mod>/<ver>.build.zip` |
 | `dev test [name] [-a] [--e2e\|--stress\|--perf\|--manual\|--full\|--all-scopes] [--network] [-k] [--list]` | `dev.test` (`DEV_TEST_REF`) | `SAFE` | 執行二層隔離沙盒測試、Auto-Contract 2.0 與強制 `-W error::ResourceWarning` |
 | `dev change add <mod> --{major\|minor\|patch\|revision} -m "..." [--urgency]` | `dev.change.add` (`DEV_CHANGE_ADD_REF`) | `CONDITIONAL` | 寫入獨立無衝突碎片 `<mod>/.changes/<ts>_<rand6>.json` |
