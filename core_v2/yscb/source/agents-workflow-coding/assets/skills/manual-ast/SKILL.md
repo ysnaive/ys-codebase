@@ -16,7 +16,7 @@ description: 透過 AST 2.0 跨空間多字面值批次掃描（grep）、符號
 | **Stage 1A：跨空間多字面值批次掃描** | `@{task}("ast.grep") "<詞1>" "<詞2>" [-g "<詞3>"] [-f <file>] [--ftype <ext>] [-i]` | 單次 RPC 並發窮舉多個常數、設定鍵、CSS/訊息字串或文檔關鍵詞（零鎖直掃所有納管空間含 `docs/`，自動折疊防截斷） |
 | **Stage 1B：符號定義定位** | `@{task}("ast.query_nodes") "<query>" [-f <file>] [-s <space>] [-k <kind,...>] [-v <vis>]` | 依相關度排序（精確 > 前綴 > 子字串）並向上折疊已命中容器之子成員，免成員洗版（帶 `.`/`::` 或單數成員類型 `-k method,field` 展開） |
 | **Stage 1.5：結構大綱（L0 零鎖）** | `@{task}("ast.outline") <files...> [-v non-private] [-k methods\|fields\|properties\|types] [-m]` | 單指令多檔列出全部符號與真實行號（內建 8K 無損折疊防截斷），核對同檔完整公開命名譜系；遇 `[Partial Siblings]` 加 `-m` 合併檢視 |
-| **Stage 2：精準一次讀足（禁擠牙膏）** | `@{task}("ast.slice_parts") "<p1>::<fqn1>" ["<p2>::<fqn2>" ...] [-p outer\|signature\|doc\|body\|skeleton]` | **`<=150L` 小檔免大綱一次直讀**；`>150L` 大檔依 `outline` 行號：**唯讀查證**用單次多目標 `ast slice`；**欲編輯檔案**須於**同一輪一次讀足完整目標區段（如 `200~400L` 連續範圍或同輪併發讀齊）**，嚴禁跨多輪每次切讀 50~100 行擠牙膏，亦禁無行號盲讀上千行巨檔 |
+| **Stage 2：分流精準讀碼（禁大段通讀參考檔與擠牙膏）** | `@{task}("ast.slice_parts") "<p1>::<fqn1>" ["<p2>::<fqn2>" ...] [-p outer\|signature\|doc\|body\|skeleton]` | **`<=150L` 小檔免大綱一次直讀**；`>150L` 大檔嚴格分流：**唯讀參考／查證介面與測試慣例**一律先 `ast outline` 再用單次多目標 `ast slice`（或依命中行號窄讀 `<=120L`，嚴禁對非修改參考檔直讀數百行）；**已確認欲落刀修改之目標方法／區段**則依 `outline` `Lstart-Lend` 於同一輪一次讀完該目標成員，嚴禁跨多輪每次 50 行擠牙膏 |
 | **Stage 3：引用與影響面防線** | `@{task}("ast.refs") "<sel>"`｜`@{task}("ast.callers") "<sel>"`｜`@{task}("ast.impact") "<sel>" [--depth 3]` | 修改公開介面或刪碼前盤點呼叫端、顯式 `import` 綁定與 `type_expr` 型別引用；動態字串／反射搭配 `@{task}("ast.grep")` 排雷 |
 
 ## 2. 進階圖譜、定址語法與索引狀態

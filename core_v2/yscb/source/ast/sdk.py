@@ -1465,6 +1465,15 @@ class GrepPatternResult:
     omitted_files: int = 0
 
 
+_GREP_REGEX_HINT_TOKENS: Final[tuple[str, ...]] = (r"\.", r"\(", r"\)", r"\[", r"\b", r"\s", r"\w", r"\d", ".*", ".+")
+
+
+def _looks_like_regex_pattern(pat: str) -> bool:
+    if len(pat) >= 2 and (pat.startswith("^") or pat.endswith("$")):
+        return True
+    return any(tok in pat for tok in _GREP_REGEX_HINT_TOKENS)
+
+
 @dataclass(frozen=True, slots=True)
 class GrepOutput(HumanRenderable):
     """Output DTO for ast.grep / CLI 'ast grep'."""
@@ -1481,6 +1490,10 @@ class GrepOutput(HumanRenderable):
             prefix = f"[{idx}/{total_pats}] " if total_pats > 1 else ""
             if res.total_files == 0:
                 lines.append(f"=== {prefix}Literal '{res.pattern}': 0 matches ===")
+                if _looks_like_regex_pattern(res.pattern):
+                    lines.append(
+                        "  Hint: 'ast grep' performs exact literal substring matching (not regex); try removing regex escapes/operators."
+                    )
                 continue
             lines.append(
                 f"=== {prefix}Literal '{res.pattern}' ({res.total_files} files / {res.total_matches} matches) ==="

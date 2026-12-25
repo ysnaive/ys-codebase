@@ -19,6 +19,25 @@ from .schema import (
 )
 
 
+def _normalize_prefixes(path_prefix: Optional[str], path_prefixes: Sequence[str]) -> tuple[str, ...]:
+    raw_items: list[str] = []
+    if path_prefix:
+        raw_items.append(path_prefix)
+    raw_items.extend(path_prefixes)
+    out: list[str] = []
+    for item in raw_items:
+        norm = item.strip().replace("\\", "/").lstrip("./").rstrip("/")
+        if norm and norm not in out:
+            out.append(norm)
+    return tuple(out)
+
+
+def _matches_prefixes(file_path: str, prefixes: tuple[str, ...]) -> bool:
+    if not prefixes:
+        return True
+    return any(file_path == pref or file_path.startswith(f"{pref}/") for pref in prefixes)
+
+
 def _parse_json_tuple(raw: str) -> tuple[str, ...]:
     if not raw or raw == "[]":
         return ()
@@ -94,27 +113,25 @@ class KdbRepository:
             )
         return frozenset(str(row[0]) for row in rows)
 
-    def load_managed_doc_rows(self, *, path_prefix: Optional[str] = None) -> tuple[tuple[ManagedDocRow, ...], int]:
-        norm_pref = path_prefix.strip().replace("\\", "/").lstrip("./") if path_prefix else ""
+    def load_managed_doc_rows(
+        self,
+        *,
+        path_prefix: Optional[str] = None,
+        path_prefixes: Sequence[str] = (),
+    ) -> tuple[tuple[ManagedDocRow, ...], int]:
+        norm_prefs = _normalize_prefixes(path_prefix, path_prefixes)
         with self._db.read_snapshot() as r:
-            if norm_pref:
-                like_pat = norm_pref.rstrip("/") + "/%"
-                m_rows = r.query_all(
-                    "SELECT file_path, doc_type, status, source_paths_json, related_docs_json, "
-                    "last_updated, header_issues_json, doc_refs_json, content_hash FROM managed_docs "
-                    "WHERE file_path = ? OR file_path LIKE ? ORDER BY file_path",
-                    (norm_pref.rstrip("/"), like_pat),
-                )
-                u_row = r.query_one(
-                    "SELECT COUNT(*) FROM unmanaged_docs WHERE file_path = ? OR file_path LIKE ?",
-                    (norm_pref.rstrip("/"), like_pat),
-                )
+            m_rows = r.query_all(
+                "SELECT file_path, doc_type, status, source_paths_json, related_docs_json, "
+                "last_updated, header_issues_json, doc_refs_json, content_hash FROM managed_docs ORDER BY file_path"
+            )
+            if norm_prefs:
+                m_rows = [mr for mr in m_rows if _matches_prefixes(str(mr[0]), norm_prefs)]
+                u_rows = r.query_all("SELECT file_path FROM unmanaged_docs")
+                u_cnt = sum(1 for ur in u_rows if _matches_prefixes(str(ur[0]), norm_prefs))
             else:
-                m_rows = r.query_all(
-                    "SELECT file_path, doc_type, status, source_paths_json, related_docs_json, "
-                    "last_updated, header_issues_json, doc_refs_json, content_hash FROM managed_docs ORDER BY file_path"
-                )
                 u_row = r.query_one("SELECT COUNT(*) FROM unmanaged_docs")
+                u_cnt = int(u_row[0]) if u_row is not None else 0
         managed = tuple(
             ManagedDocRow(
                 file_path=str(r[0]), doc_type=str(r[1]), status=str(r[2]),
@@ -124,7 +141,7 @@ class KdbRepository:
             )
             for r in m_rows
         )
-        return (managed, int(u_row[0]) if u_row is not None else 0)
+        return (managed, u_cnt)
 
     def list_docs(
         self,
@@ -132,7 +149,9 @@ class KdbRepository:
         scope: DocScopeFilter = "all",
         space_id: Optional[str] = None,
         status: Optional[DocStatus] = None,
+        path_prefixes: Sequence[str] = (),
     ) -> tuple[tuple[ManagedDocRecord, ...], tuple[UnmanagedDocRecord, ...]]:
+        norm_prefs = _normalize_prefixes(None, path_prefixes)
         spaces_by_file: dict[str, list[str]] = {}
         with self._db.read_snapshot() as r:
             for row in r.query_all("SELECT file_path, space_id FROM file_spaces ORDER BY file_path, space_id"):
@@ -146,6 +165,8 @@ class KdbRepository:
                 )
                 for mr in m_rows:
                     fp = str(mr[0])
+                    if not _matches_prefixes(fp, norm_prefs):
+                        continue
                     sps = tuple(spaces_by_file.get(fp, ()))
                     if space_id and space_id not in sps:
                         continue
@@ -173,6 +194,8 @@ class KdbRepository:
                 )
                 for ur in u_rows:
                     fp = str(ur[0])
+                    if not _matches_prefixes(fp, norm_prefs):
+                        continue
                     sps = tuple(spaces_by_file.get(fp, ()))
                     if space_id and space_id not in sps:
                         continue

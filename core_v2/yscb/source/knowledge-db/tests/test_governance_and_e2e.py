@@ -535,6 +535,61 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
             dlist = assert_outcome_ok(self, cli.call(KDB_DOCS_LIST_REF, DocsListInput()))
             self.assertEqual({d.file_path for d in dlist.managed}, {"docs/README.md", "docs/broken_draft.md", "docs/deprecated_old.md"})
             self.assertEqual({d.file_path for d in dlist.unmanaged}, {"docs/SKILL.md", "docs/TODO.md", "docs/guide.md"})
+            dlist_pref = assert_outcome_ok(
+                self,
+                cli.call(KDB_DOCS_LIST_REF, DocsListInput(path_prefixes=("docs/README.md", "docs/guide.md"))),
+            )
+            self.assertEqual([d.file_path for d in dlist_pref.managed], ["docs/README.md"])
+            self.assertEqual([u.file_path for u in dlist_pref.unmanaged], ["docs/guide.md"])
+
+            from yscb.knowledge_db.sdk import DocsListOutput, ManagedDocRecord
+
+            many_docs = tuple(
+                ManagedDocRecord(
+                    file_path=f"docs/mod_{i // 10}/doc_{i:02d}.md",
+                    spaces=("/docs",),
+                    doc_type="topic",
+                    status="active",
+                    has_header_error=(i == 0),
+                )
+                for i in range(35)
+            )
+            folded_list_txt = DocsListOutput(ast_generation=1, managed=many_docs, unmanaged=()).render_text()
+            self.assertIn("Directory Summary (35 files)", folded_list_txt)
+            self.assertIn("[HEADER_ERROR] docs/mod_0/doc_00.md", folded_list_txt)
+            self.assertIn("docs/mod_1/ (10 managed)", folded_list_txt)
+            self.assertNotIn("docs/mod_1/doc_15.md", folded_list_txt)
+            full_list_txt = DocsListOutput(ast_generation=1, managed=many_docs, unmanaged=(), full=True).render_text()
+            self.assertIn("docs/mod_1/doc_15.md", full_list_txt)
+
+            dchk_multi = assert_outcome_ok(
+                self,
+                cli.call(KDB_DOCS_CHECK_REF, DocsCheckInput(path_prefixes=("docs/README.md", "docs/deprecated_old.md"))),
+            )
+            self.assertEqual(dchk_multi.checked_managed_count, 2)
+            self.assertFalse(dchk_multi.watermark_stamped)
+
+            strict_60 = DocsCheckOutput(
+                ast_generation=1,
+                checked_managed_count=60,
+                unmanaged_count=0,
+                error_count=60,
+                warn_count=0,
+                watermark_stamped=False,
+                issues=tuple(
+                    DocValidationIssue(
+                        file_path=f"docs/f_{i:02d}.md",
+                        line=i + 1,
+                        category=DocCheckCategory.D4_STALE_MEMBER_REF,
+                        severity=DocIssueSeverity.ERROR,
+                        message=f"stale member ref {i}",
+                        fix_hint="update member ref",
+                    )
+                    for i in range(60)
+                ),
+            ).render_text()
+            self.assertLessEqual(len(strict_60), 5000)
+            self.assertIn("... [folded 35 issue(s)", strict_60)
 
             dchk = assert_outcome_ok(self, cli.call(KDB_DOCS_CHECK_REF, DocsCheckInput()))
             cats = {(iss.file_path, iss.category, iss.severity) for iss in dchk.issues}

@@ -408,11 +408,19 @@ class KnowledgeDbModule(Module):
             sync_ast=False,
         )
         sp_filter = normalize_space_key(req.space) if req.space else None
-        managed, unmanaged = repo.list_docs(scope=req.scope, space_id=sp_filter, status=req.status)
+        clean_prefixes = tuple(p.strip() for p in req.path_prefixes if p and p.strip())
+        managed, unmanaged = repo.list_docs(
+            scope=req.scope,
+            space_id=sp_filter,
+            status=req.status,
+            path_prefixes=clean_prefixes,
+        )
         return DocsListOutput(
             ast_generation=sync_res.acked_ast_generation,
             managed=managed,
             unmanaged=unmanaged,
+            filtered_prefixes=clean_prefixes,
+            full=req.full,
         )
 
     @task(
@@ -441,11 +449,12 @@ class KnowledgeDbModule(Module):
             sync_ast=True,
             pre_resolved_spaces=eff_spaces,
         )
-        is_full_check = not (req.path_prefix and req.path_prefix.strip())
+        clean_prefixes = tuple(p.strip() for p in req.path_prefixes if p and p.strip())
+        is_full_check = not clean_prefixes
         report = run_docs_check(
             ctx,
             repo,
-            path_prefix=req.path_prefix,
+            path_prefixes=clean_prefixes,
             strict=req.strict,
             stamp_watermark=False,
             trust_indexed_paths=False,

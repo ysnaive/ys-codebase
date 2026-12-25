@@ -1226,13 +1226,17 @@ def run_docs_check(
     repo: KdbRepository,
     *,
     path_prefix: Optional[str] = None,
+    path_prefixes: Sequence[str] = (),
     strict: bool = False,
     stamp_watermark: bool = True,
     trust_indexed_paths: bool = False,
     max_rendered_issues: int = 25,
 ) -> DocsCheckOutput:
     """Run deterministic D1-D4 checks over managed_docs and stamp last_docs_check_gen if full & clean."""
-    managed_rows, unmanaged_count = repo.load_managed_doc_rows(path_prefix=path_prefix)
+    if path_prefixes:
+        managed_rows, unmanaged_count = repo.load_managed_doc_rows(path_prefixes=path_prefixes)
+    else:
+        managed_rows, unmanaged_count = repo.load_managed_doc_rows(path_prefix=path_prefix)
     wms = repo.read_watermarks()
     ast_gen = int(wms.get(WM_ACKED_AST_GEN, "0") or 0)
     total_docs = len(managed_rows)
@@ -1316,7 +1320,7 @@ def run_docs_check(
     err_cnt = sum(1 for i in all_issues if i.severity == DocIssueSeverity.ERROR)
     warn_cnt = sum(1 for i in all_issues if i.severity == DocIssueSeverity.WARN)
     stamped = False
-    if stamp_watermark and not path_prefix:
+    if stamp_watermark and not path_prefix and not path_prefixes:
         if err_cnt == 0:
             repo.stamp_docs_check_gen(ast_gen)
             stamped = True

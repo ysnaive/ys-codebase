@@ -11,8 +11,8 @@ description: 透過 knowledge-db 2.0 執行託管／未託管文檔雙表清冊�
 
 | 意圖 | 標準動作（單一反射） | 注意事項 |
 | :--- | :--- | :--- |
-| **託管／未託管文檔盤點** | `@{task}("knowledge-db.docs_list") [--scope=all\|managed\|unmanaged] [--space=<id>]` | 列出 `doc_type`、`status` 與 `source_paths` 綁定數；零目錄假設（不假設全在 `docs/`） |
-| **`D1`~`D4` 文檔一致性檢核** | `@{task}("knowledge-db.docs_check") [path_prefix] [--strict]` | 檢核 Frontmatter、`source_paths`、`related_docs`、相對連結與 `` `Type.Member` `` 存活（自動摺疊超長警告；傳 `path_prefix` 查單一目錄／檔案） |
+| **託管／未託管文檔盤點** | `@{task}("knowledge-db.docs_list") [path_prefix...] [--scope=all\|managed\|unmanaged] [--space=<id>] [--full]` | 超過 30 篇時預設自動按目錄聚合摘要（傳入目錄前綴如 `docs/ModuleA` 可展開單一子樹明細，免傾倒全倉清冊） |
+| **`D1`~`D4` 文檔一致性檢核** | `@{task}("knowledge-db.docs_check") [path_prefix...] [--strict]` | 支援單次傳入多個目錄或檔案前綴批次檢核 Frontmatter、`source_paths`、相對連結與 `` `Type.Member` `` 存活（省略前綴檢核全倉並自動摺疊超長診斷） |
 | **領域詞典查閱與維護** | `@{task}("knowledge-db.means") "<term>" [--exact]`｜`@{task}("knowledge-db.lexicon_add") "<term>" -d "<定義>" [--synonyms "a,b"] [--aliases "c,d"] [--related "e,f"]` | 更新既有詞條用 `@{task}("knowledge-db.lexicon_set")`；同義詞／別名／關聯採單一逗號分隔字串；嚴禁寫入 `DN-XX`/`DR-XX` 工單編號 |
 | **檢視治理狀態水位** | `@{task}("knowledge-db.status")` | `docs list/check` 內建增量同步；`@{task}("knowledge-db.clean")` 屬 `[GATED]`，未獲當輪授權嚴禁執行 |
 

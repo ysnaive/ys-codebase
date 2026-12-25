@@ -762,13 +762,14 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
 
             g_out = cli.call(
                 AST_GREP_REF,
-                GrepInput(patterns=("MY_CONST",), grep=("profile_load", "NONEXISTENT_TOKEN_XYZ")),
+                GrepInput(patterns=("MY_CONST",), grep=("profile_load", "NONEXISTENT_TOKEN_XYZ", r"\.tab")),
             )
             self.assertTrue(g_out.ok and g_out.value is not None)
             g_txt = g_out.value.render_text()
             self.assertIn("Literal 'MY_CONST' (2 files /", g_txt)
             self.assertIn("Literal 'profile_load' (1 files /", g_txt)
-            self.assertIn("Literal 'NONEXISTENT_TOKEN_XYZ': 0 matches", g_txt)
+            self.assertIn("Literal 'NONEXISTENT_TOKEN_XYZ': 0 matches ===\n=== [4/4] Literal '\\.tab': 0 matches ===", g_txt)
+            self.assertIn("exact literal substring matching (not regex)", g_txt)
 
             g_flt = cli.call(
                 AST_GREP_REF,

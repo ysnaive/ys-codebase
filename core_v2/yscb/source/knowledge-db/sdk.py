@@ -19,7 +19,8 @@ DocStatus = Literal["draft", "active", "deprecated", "archived"]
 DocScopeFilter = Literal["all", "managed", "unmanaged"]
 
 _DOCS_CHECK_DEFAULT_CAP: Final[int] = 25
-_DOCS_CHECK_CHAR_BUDGET: Final[int] = 6_000
+_DOCS_CHECK_CHAR_BUDGET: Final[int] = 4_500
+_DOCS_LIST_FOLD_THRESHOLD: Final[int] = 30
 
 
 class DocIssueSeverity(Enum):
@@ -119,6 +120,10 @@ class UnmanagedDocRecord:
 class DocsListInput:
     """Input DTO for knowledge-db.docs_list / CLI 'yscb kdb docs list'."""
 
+    path_prefixes: Annotated[
+        tuple[str, ...],
+        Arg(summary="Optional file or directory prefix filter(s); omit for workspace summary"),
+    ] = ()
     scope: Annotated[
         DocScopeFilter,
         Option(summary="Table filter: all | managed | unmanaged"),
@@ -131,6 +136,18 @@ class DocsListInput:
         Optional[DocStatus],
         Option(summary="Filter managed docs by lifecycle status"),
     ] = None
+    full: Annotated[
+        bool,
+        Option(summary="Expand all individual document rows without directory folding"),
+    ] = False
+
+
+def _group_doc_paths_by_dir(file_paths: tuple[str, ...]) -> list[tuple[str, int]]:
+    counts: dict[str, int] = {}
+    for fp in file_paths:
+        d_key = fp.rsplit("/", 1)[0] if "/" in fp else "."
+        counts[d_key] = counts.get(d_key, 0) + 1
+    return sorted(counts.items(), key=lambda kv: kv[0])
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,28 +157,53 @@ class DocsListOutput(HumanRenderable):
     ast_generation: int
     managed: tuple[ManagedDocRecord, ...]
     unmanaged: tuple[UnmanagedDocRecord, ...]
+    filtered_prefixes: tuple[str, ...] = ()
+    full: bool = False
 
     def render_text(self) -> str:
         lines = [
             f"[knowledge-db] 文檔託管雙表清冊 (gen={self.ast_generation}, "
             f"已託管={len(self.managed)}, 未託管={len(self.unmanaged)}):"
         ]
+        can_fold = not self.full and not self.filtered_prefixes
+        did_fold = False
         if self.managed:
-            lines.append("  [Managed Docs]")
-            for doc in self.managed:
-                err_flag = " [HEADER_ERROR]" if doc.has_header_error else ""
-                sp_str = ",".join(doc.spaces)
-                lines.append(
-                    f"    {doc.file_path} (spaces=[{sp_str}], type={doc.doc_type}, "
-                    f"status={doc.status}, sources={len(doc.source_paths)}){err_flag}"
-                )
+            if can_fold and len(self.managed) > _DOCS_LIST_FOLD_THRESHOLD:
+                did_fold = True
+                err_docs = [d for d in self.managed if d.has_header_error]
+                lines.append(f"  [Managed Docs — Directory Summary ({len(self.managed)} files)]")
+                for doc in err_docs:
+                    lines.append(f"    [HEADER_ERROR] {doc.file_path} (type={doc.doc_type}, status={doc.status})")
+                for d_key, cnt in _group_doc_paths_by_dir(tuple(d.file_path for d in self.managed)):
+                    label = f"{d_key}/" if d_key != "." else "(root)"
+                    lines.append(f"    {label} ({cnt} managed)")
+            else:
+                lines.append("  [Managed Docs]")
+                for doc in self.managed:
+                    err_flag = " [HEADER_ERROR]" if doc.has_header_error else ""
+                    sp_str = ",".join(doc.spaces)
+                    lines.append(
+                        f"    {doc.file_path} (spaces=[{sp_str}], type={doc.doc_type}, "
+                        f"status={doc.status}, sources={len(doc.source_paths)}){err_flag}"
+                    )
         if self.unmanaged:
-            lines.append("  [Unmanaged Docs Inventory]")
-            for udoc in self.unmanaged:
-                sp_str = ",".join(udoc.spaces)
-                lines.append(
-                    f"    {udoc.file_path} (spaces=[{sp_str}], fm={udoc.frontmatter_kind}, title={udoc.title!r})"
-                )
+            if can_fold and len(self.unmanaged) > _DOCS_LIST_FOLD_THRESHOLD:
+                did_fold = True
+                lines.append(f"  [Unmanaged Docs Inventory — Directory Summary ({len(self.unmanaged)} files)]")
+                for d_key, cnt in _group_doc_paths_by_dir(tuple(u.file_path for u in self.unmanaged)):
+                    label = f"{d_key}/" if d_key != "." else "(root)"
+                    lines.append(f"    {label} ({cnt} unmanaged)")
+            else:
+                lines.append("  [Unmanaged Docs Inventory]")
+                for udoc in self.unmanaged:
+                    sp_str = ",".join(udoc.spaces)
+                    lines.append(
+                        f"    {udoc.file_path} (spaces=[{sp_str}], fm={udoc.frontmatter_kind}, title={udoc.title!r})"
+                    )
+        if did_fold:
+            lines.append(
+                "  Hint: pass path prefix(es) (e.g. 'yscb kdb docs list <dir_prefix>') or '--full' to expand individual files."
+            )
         return "\n".join(lines)
 
 
@@ -181,10 +223,10 @@ class DocValidationIssue:
 class DocsCheckInput:
     """Input DTO for knowledge-db.docs_check / CLI 'yscb kdb docs check'."""
 
-    path_prefix: Annotated[
-        Optional[str],
-        Arg(summary="Optional file or directory prefix filter; omit for full-workspace check & watermark stamp"),
-    ] = None
+    path_prefixes: Annotated[
+        tuple[str, ...],
+        Arg(summary="Optional file or directory prefix filter(s); omit for full-workspace check & watermark stamp"),
+    ] = ()
     strict: Annotated[
         bool,
         Option(summary="Promote D4 scoped backtick member drift warnings (WARN) to hard errors (ERROR)"),
@@ -222,11 +264,7 @@ class DocsCheckOutput(HumanRenderable, ExitCodeProvider):
         shown = 0
         omitted_by_file: dict[str, int] = {}
         for iss in ordered:
-            is_err = iss.severity == DocIssueSeverity.ERROR
-            if not is_err and (shown >= cap or char_used >= _DOCS_CHECK_CHAR_BUDGET):
-                omitted_by_file[iss.file_path] = omitted_by_file.get(iss.file_path, 0) + 1
-                continue
-            if is_err and shown >= cap * 2 and char_used >= _DOCS_CHECK_CHAR_BUDGET * 2:
+            if shown >= cap or char_used >= _DOCS_CHECK_CHAR_BUDGET:
                 omitted_by_file[iss.file_path] = omitted_by_file.get(iss.file_path, 0) + 1
                 continue
             l1 = f"  [{iss.severity.value.upper()}] {iss.file_path}:L{iss.line} ({iss.category.value}) {iss.message}"
