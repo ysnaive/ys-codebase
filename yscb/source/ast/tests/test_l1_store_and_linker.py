@@ -675,6 +675,80 @@ class TestL1StoreAndLinkerPerf(LogicalTestFixture):
         finally:
             conn.close()
 
+    def test_w4_linker_named_type_member_priority_and_selector_params_before_ordinal(self) -> None:
+        """Verify W4-BUG-01 (named type import MRO priority + module import intact) and W4-BUG-02 (params before #ordinal)."""
+        from ast_engine.selector import _apply_ordinal_and_params, parse_selector
+
+        reg = GrammarRegistry.from_contributes(
+            AstContributesSpec(
+                languages={"python": LanguageSpec(name="Python", extensions=(".py",), grammar="tree_sitter_python")}
+            )
+        )
+        sp = Span(0, 10, 1, 0, 1, 10)
+
+        def _hdr(fp: str, name: str, fqn: str, kind: str, parent: Optional[str] = None, bases: tuple[str, ...] = ()) -> LinkSymbolHeader:
+            return LinkSymbolHeader(
+                symbol_id=f"{fp}::{fqn}", file_path=fp, parent_id=parent, name=name, fqn=fqn,
+                scope_path=tuple(fqn.split(".")[:-1]), kind=kind, language="python",
+                is_code_domain=True, visibility="public", is_exported=True, is_partial=False,
+                span=sp, bases=bases,
+            )
+
+        base_rec = LinkFileRecord(
+            "base.py", "/source", "python", True, False, "hb", ("Base",), (),
+            (_hdr("base.py", "Base", "Base", "class"), _hdr("base.py", "bar", "Base.bar", "method", "base.py::Base")),
+            (),
+        )
+        a_rec = LinkFileRecord(
+            "a.py", "/source", "python", True, False, "ha", ("Child", "Other", "top_fn"),
+            (ImportSpec(target_expr="base:Base", local_alias="Base", span=sp),),
+            (
+                _hdr("a.py", "Child", "Child", "class", bases=("Base",)),
+                _hdr("a.py", "foo", "Child.foo", "method", "a.py::Child"),
+                _hdr("a.py", "Other", "Other", "class"),
+                _hdr("a.py", "foo", "Other.foo", "method", "a.py::Other"),
+                _hdr("a.py", "bar", "Other.bar", "method", "a.py::Other"),
+                _hdr("a.py", "top_fn", "top_fn", "function"),
+            ),
+            (LinkRawEdge(0, "a.py::Child", "Base", EdgeKind.INHERITS, True, sp),),
+        )
+        caller_rec = LinkFileRecord(
+            "caller.py", "/source", "python", True, False, "hc", ("run",),
+            (
+                ImportSpec(target_expr="a:Child", local_alias="Child", span=sp),
+                ImportSpec(target_expr="a", local_alias="a", span=sp),
+            ),
+            (_hdr("caller.py", "run", "run", "function"),),
+            (
+                LinkRawEdge(0, "caller.py::run", "Child.foo", EdgeKind.CALLS, True, sp),
+                LinkRawEdge(1, "caller.py::run", "Child.bar", EdgeKind.CALLS, True, sp),
+                LinkRawEdge(2, "caller.py::run", "a.top_fn", EdgeKind.CALLS, True, sp),
+            ),
+        )
+        outcome = run_full_4pass_link({"base.py": base_rec, "a.py": a_rec, "caller.py": caller_rec}, reg)
+        by_expr = {e.target_expr: e for e in outcome.edges_by_file["caller.py"] if not e.is_synthetic}
+        self.assertEqual(by_expr["Child.foo"].resolution_status, ResolutionStatus.RESOLVED)
+        self.assertEqual(by_expr["Child.foo"].target_id, "a.py::Child.foo")
+        self.assertEqual(by_expr["Child.bar"].resolution_status, ResolutionStatus.RESOLVED)
+        self.assertEqual(by_expr["Child.bar"].target_id, "base.py::Base.bar")
+        self.assertEqual(by_expr["a.top_fn"].resolution_status, ResolutionStatus.RESOLVED)
+        self.assertEqual(by_expr["a.top_fn"].target_id, "a.py::top_fn")
+
+        # W4-BUG-02: param_types must filter BEFORE #ordinal is applied
+        n_int = SymbolNode(
+            "f.py::f(int)", "f", (), "f", "function", "python", sp,
+            detail=CallableDetail(arg_count=1, signature="def f(x: int)"),
+        )
+        n_str = SymbolNode(
+            "f.py::f(str)", "f", (), "f", "function", "python", sp,
+            detail=CallableDetail(arg_count=1, signature="def f(x: str)"),
+        )
+        cands = [(n_int, "f.py", None), (n_str, "f.py", None)]
+        picked = _apply_ordinal_and_params(cands, parse_selector("f(str)#1"))
+        self.assertEqual([c[0].id for c in picked], ["f.py::f(str)"])
+        picked_ord2 = _apply_ordinal_and_params(cands, parse_selector("f#2"))
+        self.assertEqual([c[0].id for c in picked_ord2], ["f.py::f(str)"])
+
 
 def _configure_test_ast_space(yscb_root: Path) -> None:
     import json as _json

@@ -246,14 +246,6 @@ def _apply_ordinal_and_params(
     parsed: ParsedSelector,
 ) -> list[tuple[SymbolNode, str, Optional[str]]]:
     items = list(cands)
-    if parsed.ordinal is not None and items:
-        explicit = [c for c in items if c[0].id.endswith(f"#{parsed.ordinal}")]
-        if explicit:
-            items = explicit
-        elif 1 <= parsed.ordinal <= len(items):
-            items = [items[parsed.ordinal - 1]]
-        else:
-            items = []
     if parsed.param_types is not None and items:
         strict: list[tuple[SymbolNode, str, Optional[str]]] = []
         loose: list[tuple[SymbolNode, str, Optional[str]]] = []
@@ -264,6 +256,14 @@ def _apply_ordinal_and_params(
             elif arg_ok:
                 loose.append(c)
         items = strict if strict else loose
+    if parsed.ordinal is not None and items:
+        explicit = [c for c in items if c[0].id.endswith(f"#{parsed.ordinal}")]
+        if explicit:
+            items = explicit
+        elif 1 <= parsed.ordinal <= len(items):
+            items = [items[parsed.ordinal - 1]]
+        else:
+            items = []
     return items
 
 

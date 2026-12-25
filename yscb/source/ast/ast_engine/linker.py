@@ -712,6 +712,26 @@ class _WildcardLookup:
     by_name: Mapping[str, list[LinkSymbolHeader]]
 
 
+def _is_named_symbol_import(b: ImportBindingRow, idx: _WorkspaceIndex) -> bool:
+    """Return True if b imports a specific named symbol (e.g. 'from a import Child'), not a whole module."""
+    if b.is_wildcard or not b.target_ids:
+        return False
+    t_expr = b.target_expr.strip()
+    if ":" in t_expr and not t_expr.startswith(":"):
+        _, sym_p = t_expr.split(":", 1)
+        return bool(sym_p and sym_p not in ("*", "default"))
+    if "." in t_expr:
+        tail = t_expr.rsplit(".", 1)[1]
+        if all(
+            (s := idx.sym_by_id.get(tid)) is not None and s.name == tail
+            for tid in b.target_ids
+        ):
+            if b.target_file is None:
+                return True
+            return PurePosixPath(b.target_file).stem != tail
+    return False
+
+
 def _resolve_single_edge(
     file_rec: LinkFileRecord,
     edge: LinkRawEdge,
@@ -801,17 +821,30 @@ def _resolve_single_edge(
             cands = [idx.sym_by_id[tid] for tid in b.target_ids if tid in idx.sym_by_id]
             return _disambiguate_candidates(cands, edge.arg_count)
         if len(parts) >= 2:
+            is_named_sym = _is_named_symbol_import(b, idx)
+            if is_named_sym:
+                has_type_target = False
+                for tid in b.target_ids:
+                    t_sym = idx.sym_by_id.get(tid)
+                    if t_sym is not None and t_sym.kind in _TYPE_KINDS:
+                        has_type_target = True
+                        found = _lookup_member_on_type(tid, parts[1], idx, hierarchy, partial_peers, include_self=True)
+                        if found:
+                            return _disambiguate_candidates(found, edge.arg_count)
+                if has_type_target:
+                    return (ResolutionStatus.UNRESOLVED, ())
             if b.target_file is not None:
                 sub_name = ".".join(parts[1:])
                 hits = idx.syms_by_file_fqn.get((b.target_file, sub_name)) or idx.syms_by_file_name.get((b.target_file, parts[-1]))
                 if hits:
                     return _disambiguate_candidates(hits, edge.arg_count)
-            for tid in b.target_ids:
-                t_sym = idx.sym_by_id.get(tid)
-                if t_sym is not None and t_sym.kind in _TYPE_KINDS:
-                    found = _lookup_member_on_type(tid, parts[1], idx, hierarchy, partial_peers, include_self=True)
-                    if found:
-                        return _disambiguate_candidates(found, edge.arg_count)
+            if not is_named_sym:
+                for tid in b.target_ids:
+                    t_sym = idx.sym_by_id.get(tid)
+                    if t_sym is not None and t_sym.kind in _TYPE_KINDS:
+                        found = _lookup_member_on_type(tid, parts[1], idx, hierarchy, partial_peers, include_self=True)
+                        if found:
+                            return _disambiguate_candidates(found, edge.arg_count)
 
     # Wildcard imports (pre-filtered & pre-indexed per file)
     for wl in active_wildcards:
