@@ -358,8 +358,10 @@ def persist_core_disk_index_if_present(
             core_dir.path / "manifest.json",
             boot_dir / "system_module.py",
             boot_dir / "system_groups.py",
-            boot_dir / "system_models.py",
+            boot_dir / "system_pkg_ops.py",
+            boot_dir / "system_render.py",
             boot_dir / "system_contracts.py",
+            boot_dir.parent / "cli" / "index_compiler.py",
         ]
         max_src_ns = 0
         src_ok = True

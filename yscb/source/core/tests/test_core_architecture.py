@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import builtins
 from dataclasses import dataclass, field
+import importlib
 import inspect
 import json
 import shutil
@@ -213,7 +214,9 @@ def _resolve_except_expr_obj(
 
 def _assert_valid_except_handlers(tree: ast.AST, mod_name: str, label: str) -> None:
     canon_mod = mod_name[:-9] if mod_name.endswith(".__init__") else mod_name
-    mod_obj = sys.modules[canon_mod]
+    mod_obj = sys.modules.get(canon_mod)
+    if mod_obj is None:
+        mod_obj = importlib.import_module(canon_mod)
     ns = dict(inspect.getmembers(mod_obj))
     bi_ns = dict(inspect.getmembers(builtins))
     for node in ast.walk(tree):
@@ -1507,7 +1510,9 @@ def _assert_self_method_call_arity(cls_obj: type[object], call_node: ast.Call, l
 
 
 def _verify_module_runtime_type_hints(mod_name: str) -> None:
-    mod = sys.modules[mod_name]
+    mod = sys.modules.get(mod_name)
+    if mod is None:
+        mod = importlib.import_module(mod_name)
     _walk_runtime_type_hints(mod, mod_name, set())
     _assert_module_class_self_attrs(mod, mod_name)
     src_file = inspect.getsourcefile(mod) if inspect.ismodule(mod) else None
@@ -2241,7 +2246,7 @@ _CORE_FORBIDDEN_BY_PREFIX: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     ("core.execution.rpc", ("core.foundation.codec", "core.execution.event", "core.execution.lifecycle", "core.execution.runtime", "core.execution.daemon", "core.surface")),
     ("core.execution.lifecycle", ("core.execution.rpc", "core.execution.runtime", "core.execution.daemon", "core.surface")),
     ("core.execution.runtime", ("core.execution.daemon", "core.packaging", "core.surface")),
-    ("core.execution.daemon", ("core.metadata", "core.packaging", "core.execution.event", "core.surface", "core.execution.runtime.contracts", "core.execution.runtime.coordinator", "core.execution.runtime.dispatcher", "core.execution.runtime.gates", "core.execution.runtime.module_slot", "core.execution.runtime.route_index", "core.execution.runtime.services", "core.execution.runtime.step_host", "core.execution.runtime.turn_session", "core.execution.runtime.wire", "core.execution.runtime.worker_entry", "core.execution.runtime.worker_pool")),
+    ("core.execution.daemon", ("core.metadata", "core.packaging", "core.execution.event", "core.surface", "core.execution.runtime.context_vars", "core.execution.runtime.contracts", "core.execution.runtime.coordinator", "core.execution.runtime.dispatcher", "core.execution.runtime.gates", "core.execution.runtime.module_slot", "core.execution.runtime.route_index", "core.execution.runtime.services", "core.execution.runtime.step_host", "core.execution.runtime.turn_session", "core.execution.runtime.wire", "core.execution.runtime.worker_entry", "core.execution.runtime.worker_pool")),
     ("core.surface.sdk", ("core.execution.daemon", "core.packaging", "core.filesystem.fs", "core.surface.cli", "core.surface.bootstrap")),
     ("core.surface.cli", ("core.execution.daemon", "core.surface.bootstrap")),
 )
