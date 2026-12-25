@@ -1095,37 +1095,60 @@ def run_prepare_batch_plan(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPre
     return PlanPrepareResult(resolved_param=None, summary="批次子計畫藍圖與授權契約", files=(fname,))
 
 
-def run_check_batch_plan(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Gate hook for aw.batch-plan: verify batch_blueprint.md structure, sub-plan rows, waiver policy, and sign-off."""
-    fname = "batch_blueprint.md"
-    bp_uri = req.plan_dir.join(fname)
-    if not ctx.vfs.exists(bp_uri):
-        return PlanGateResult(status="NOT_STARTED", files=(fname,))
-    tpl_u = SemanticUri("template", "batch_blueprint.tmpl.md")
-    warnings: tuple[PlanGateIssue, ...] = ()
+def _verify_batch_carrier_sections(
+    ctx: TaskContext,
+    plan_dir: SemanticUri,
+    fname: str,
+    template_name: str,
+) -> tuple[Optional[PlanGateResult], tuple[str, str, str, str], int, tuple[PlanGateIssue, ...]]:
+    """Shared carrier verification preamble for batch_blueprint.md and batch_summary.md."""
+    doc_uri = plan_dir.join(fname)
+    if not ctx.vfs.exists(doc_uri):
+        return (PlanGateResult(status="NOT_STARTED", files=(fname,)), ("", "", "", ""), 0, ())
+    tpl_u = SemanticUri("template", template_name)
     if ctx.vfs.exists(tpl_u):
-        md_res = verify_markdown_document(ctx, VerifyMarkdownInput(file_uri=bp_uri, template_uri=tpl_u, check_portability=True))
+        md_res = verify_markdown_document(
+            ctx, VerifyMarkdownInput(file_uri=doc_uri, template_uri=tpl_u, check_portability=True)
+        )
         warnings = md_res.warnings
         if md_res.issues:
-            return PlanGateResult(status="FAIL", files=(fname,), issues=(*md_res.issues, *warnings))
-        sec1, sec2 = md_res.section_bodies.get("1", ""), md_res.section_bodies.get("2", "")
-        sec3, sec4 = md_res.section_bodies.get("3", ""), md_res.section_bodies.get("4", "")
-        unchecked_cnt = md_res.unchecked_count
-    else:
-        raw_txt = ctx.vfs.read_text(bp_uri)
-        scan_issues = _scan_placeholders_and_comments(ctx, fname, raw_txt)
-        if scan_issues:
-            return PlanGateResult(status="FAIL", files=(fname,), issues=scan_issues)
-        secs = {k: _extract_h2_body_fallback(raw_txt, k) for k in ("1", "2", "3", "4")}
-        missing = [k for k, v in secs.items() if v is None]
-        if missing:
-            return PlanGateResult(
+            return (PlanGateResult(status="FAIL", files=(fname,), issues=(*md_res.issues, *warnings)), ("", "", "", ""), 0, warnings)
+        secs = (
+            md_res.section_bodies.get("1", ""),
+            md_res.section_bodies.get("2", ""),
+            md_res.section_bodies.get("3", ""),
+            md_res.section_bodies.get("4", ""),
+        )
+        return (None, secs, md_res.unchecked_count, warnings)
+    raw_txt = ctx.vfs.read_text(doc_uri)
+    scan_issues = _scan_placeholders_and_comments(ctx, fname, raw_txt)
+    if scan_issues:
+        return (PlanGateResult(status="FAIL", files=(fname,), issues=scan_issues), ("", "", "", ""), 0, ())
+    raw_secs = {k: _extract_h2_body_fallback(raw_txt, k) for k in ("1", "2", "3", "4")}
+    missing = [k for k, v in raw_secs.items() if v is None]
+    if missing:
+        return (
+            PlanGateResult(
                 status="FAIL",
                 files=(fname,),
                 issues=(PlanGateIssue(fname, "SECTION_STRUCTURE", f"Missing required section(s): {', '.join(missing)}.", f"Restore all 4 required H2 sections in {fname}."),),
-            )
-        sec1, sec2, sec3, sec4 = secs["1"] or "", secs["2"] or "", secs["3"] or "", secs["4"] or ""
-        unchecked_cnt = len(_UNCHECKED_RE.findall(raw_txt))
+            ),
+            ("", "", "", ""),
+            0,
+            (),
+        )
+    secs = (raw_secs["1"] or "", raw_secs["2"] or "", raw_secs["3"] or "", raw_secs["4"] or "")
+    return (None, secs, len(_UNCHECKED_RE.findall(raw_txt)), ())
+
+
+def run_check_batch_plan(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
+    """Gate hook for aw.batch-plan: verify batch_blueprint.md structure, sub-plan rows, waiver policy, and sign-off."""
+    fname = "batch_blueprint.md"
+    early, (sec1, sec2, sec3, sec4), unchecked_cnt, warnings = _verify_batch_carrier_sections(
+        ctx, req.plan_dir, fname, "batch_blueprint.tmpl.md"
+    )
+    if early is not None:
+        return early
 
     if not _meaningful_body_lines(sec1) or not _meaningful_body_lines(sec3):
         return PlanGateResult(
@@ -1159,34 +1182,11 @@ def run_check_batch_plan(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResu
 def run_check_batch_review(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     """Gate hook for aw.batch-review: verify >=1 aw.sub-plan, deferred_issues disposition, and final sign-off."""
     fname = "batch_summary.md"
-    sum_uri = req.plan_dir.join(fname)
-    if not ctx.vfs.exists(sum_uri):
-        return PlanGateResult(status="NOT_STARTED", files=(fname,))
-    tpl_u = SemanticUri("template", "batch_summary.tmpl.md")
-    warnings: tuple[PlanGateIssue, ...] = ()
-    if ctx.vfs.exists(tpl_u):
-        md_res = verify_markdown_document(ctx, VerifyMarkdownInput(file_uri=sum_uri, template_uri=tpl_u, check_portability=True))
-        warnings = md_res.warnings
-        if md_res.issues:
-            return PlanGateResult(status="FAIL", files=(fname,), issues=(*md_res.issues, *warnings))
-        sec1, sec2 = md_res.section_bodies.get("1", ""), md_res.section_bodies.get("2", "")
-        sec3, sec4 = md_res.section_bodies.get("3", ""), md_res.section_bodies.get("4", "")
-        unchecked_cnt = md_res.unchecked_count
-    else:
-        raw_txt = ctx.vfs.read_text(sum_uri)
-        scan_issues = _scan_placeholders_and_comments(ctx, fname, raw_txt)
-        if scan_issues:
-            return PlanGateResult(status="FAIL", files=(fname,), issues=scan_issues)
-        secs = {k: _extract_h2_body_fallback(raw_txt, k) for k in ("1", "2", "3", "4")}
-        missing = [k for k, v in secs.items() if v is None]
-        if missing:
-            return PlanGateResult(
-                status="FAIL",
-                files=(fname,),
-                issues=(PlanGateIssue(fname, "SECTION_STRUCTURE", f"Missing required section(s): {', '.join(missing)}.", f"Restore all 4 required H2 sections in {fname}."),),
-            )
-        sec1, sec2, sec3, sec4 = secs["1"] or "", secs["2"] or "", secs["3"] or "", secs["4"] or ""
-        unchecked_cnt = len(_UNCHECKED_RE.findall(raw_txt))
+    early, (sec1, sec2, sec3, sec4), unchecked_cnt, warnings = _verify_batch_carrier_sections(
+        ctx, req.plan_dir, fname, "batch_summary.tmpl.md"
+    )
+    if early is not None:
+        return early
 
     cur_idx = next((i for i, st in enumerate(req.ledger_steps) if st.instance_id == req.instance_id), len(req.ledger_steps))
     preceding_subs = [st for st in req.ledger_steps[:cur_idx] if st.step_id == "aw.sub-plan"]

@@ -462,7 +462,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 if not (force_cold and not is_daemon_host):
                     self._applied_tier0_code_fp = compute_tier0_code_fingerprint(self._yscb_root, manifests_map)
                     self._last_notified_cfg_fp = self.config_and_contributes_fingerprint()
-                spawner = self._build_daemon_spawner()
+                spawner = build_daemon_spawner_for_workspace(self._host_dir, self._cache_dir, self._resolved_script_path)
                 daemon_cfg = load_daemon_connection_config(self._config_store)
                 conn_cfg = DaemonConnectionConfig(
                     enabled=(not is_daemon_host and not force_cold and daemon_cfg.enabled),
@@ -709,14 +709,6 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             owner=owner,
             allow_any_module_storage=allow_any_module_storage,
             authorized_schemes=owner_auth,
-        )
-
-    def _build_daemon_spawner(self) -> SingleFlightDaemonSpawner:
-        """入->建背景啟動器->回Spawner"""
-        return build_daemon_spawner_for_workspace(
-            self._host_dir,
-            self._cache_dir,
-            self._resolved_script_path,
         )
 
     @property

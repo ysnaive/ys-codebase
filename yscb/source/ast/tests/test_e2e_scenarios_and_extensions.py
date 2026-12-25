@@ -20,7 +20,6 @@ from dev.testing import (
 )
 
 from yscb.ast.sdk import (
-    AST_PARSE_FILES_REF,
     AST_QUERY_REGIONS_REF,
     AST_SYNC_REF,
     CallableDetail,
@@ -28,7 +27,6 @@ from yscb.ast.sdk import (
     EdgeKind,
     FileParseItem,
     FileSymbolGraph,
-    ParseFilesInput,
     ParseFilesOutput,
     PostParseRefineInput,
     QueryRegionsInput,

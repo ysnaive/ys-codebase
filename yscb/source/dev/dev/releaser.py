@@ -457,6 +457,21 @@ def set_manifest(ctx: TaskContext, req: ManifestSetInput) -> ManifestUpdateOutpu
     return ManifestUpdateOutput(module_id=mid.value, manifest_uri=uri, changed=True, updated_fields=tuple(updated))
 
 
+def _require_valid_version_constraint(raw_constraint: object) -> str:
+    """驗證非空且合法之 VersionConstraint 字串，失敗拋 CODEC_VALIDATION_FAILED。"""
+    raw_c = raw_constraint.strip() if isinstance(raw_constraint, str) else ""
+    if not raw_c:
+        raise YscbError(
+            ErrorCode.CODEC_VALIDATION_FAILED,
+            "Version constraint is required unless --remove is specified.",
+        )
+    try:
+        _ = VersionConstraint.parse(raw_c)
+    except ValueError as exc:
+        raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Invalid version constraint {raw_c!r}: {exc}") from exc
+    return raw_c
+
+
 def update_manifest_dep(ctx: TaskContext, req: ManifestDepInput) -> ManifestUpdateOutput:
     """穿隧新增、更新或移除 manifest.json 之 dependencies / optional 項目。"""
     mid = _parse_module_id(req.name)
@@ -478,16 +493,7 @@ def update_manifest_dep(ctx: TaskContext, req: ManifestDepInput) -> ManifestUpda
             mf["optional"] = dict(sorted(opt_deps.items()))
             _write_manifest_tunneled(ctx, mid.value, mf)
             return ManifestUpdateOutput(module_id=mid.value, manifest_uri=uri, changed=True, updated_fields=("optional",))
-        raw_c = req.constraint.strip() if isinstance(req.constraint, str) else ""
-        if not raw_c:
-            raise YscbError(
-                ErrorCode.CODEC_VALIDATION_FAILED,
-                "Version constraint is required unless --remove is specified.",
-            )
-        try:
-            _ = VersionConstraint.parse(raw_c)
-        except ValueError as exc:
-            raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Invalid version constraint {raw_c!r}: {exc}") from exc
+        raw_c = _require_valid_version_constraint(req.constraint)
         new_entry: dict[str, str] = {"version": raw_c}
         if req.hint is not None:
             clean_hint = req.hint.strip()
@@ -513,16 +519,7 @@ def update_manifest_dep(ctx: TaskContext, req: ManifestDepInput) -> ManifestUpda
         _write_manifest_tunneled(ctx, mid.value, mf)
         return ManifestUpdateOutput(module_id=mid.value, manifest_uri=uri, changed=True, updated_fields=(field_key,))
 
-    raw_c = req.constraint.strip() if isinstance(req.constraint, str) else ""
-    if not raw_c:
-        raise YscbError(
-            ErrorCode.CODEC_VALIDATION_FAILED,
-            "Version constraint is required unless --remove is specified.",
-        )
-    try:
-        _ = VersionConstraint.parse(raw_c)
-    except ValueError as exc:
-        raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Invalid version constraint {raw_c!r}: {exc}") from exc
+    raw_c = _require_valid_version_constraint(req.constraint)
     if deps.get(dep_mid.value) == raw_c:
         return ManifestUpdateOutput(module_id=mid.value, manifest_uri=uri, changed=False, updated_fields=())
     deps[dep_mid.value] = raw_c

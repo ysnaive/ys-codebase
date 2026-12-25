@@ -390,15 +390,6 @@ def ins_assert_not_reserved_module_id(
         )
 
 
-def _parse_dep_dict(raw_deps: object, *, context_label: str) -> dict[ModuleId, VersionConstraint]:
-    """入JSON->解約束拒保留字->回dict"""
-    return parse_raw_dependencies_dict(
-        raw_deps,
-        label=context_label,
-        error_code=ErrorCode.PACKAGE_INTEGRITY_ERROR,
-    )
-
-
 def _parse_release_urgency(raw_urgency: object, raw_type: object, *, context_label: str) -> ReleaseUrgency:
     """入欄位->轉緊急度->拋錯"""
     if raw_urgency is not None and type(raw_urgency) is not str:
@@ -541,7 +532,7 @@ def ins_parse_remote_index(raw_doc: JsonObject, expected_module_id: ModuleId) ->
                 f"Invalid release status {raw_status!r} in {label}.",
             )
         deps_arg: Mapping[ModuleId, VersionConstraint] = (
-            _parse_dep_dict(entry["dependencies"], context_label=label)
+            parse_raw_dependencies_dict(entry["dependencies"], label=label, error_code=ErrorCode.PACKAGE_INTEGRITY_ERROR)
             if "dependencies" in entry
             else _UNSET_DEPS_SENTINEL
         )

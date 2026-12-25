@@ -483,7 +483,7 @@ class FileLock:
                 timeout_msg="Timed out restoring shared file lock after failed upgrade.",
             )
             return True
-        except Exception:
+        except (OSError, YscbError, TaskCancelledException):
             return False
 
     def _acquire_transition_gate(

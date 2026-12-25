@@ -92,7 +92,7 @@ def _vfs_is_dir_safe(vfs: ScopedVfs, uri: str, cache: Optional[dict[str, Optiona
         return cache[uri]
     try:
         res: Optional[bool] = bool(vfs.stat(uri).is_dir)
-    except Exception:
+    except (OSError, ValueError, YscbError):
         res = None
     if cache is not None:
         cache[uri] = res
@@ -105,7 +105,6 @@ class _ParsedDocMeta:
 
     source_paths: tuple[str, ...]
     related_docs: tuple[str, ...]
-    doc_refs: tuple[dict[str, object], ...]
     norm_source_paths: tuple[tuple[str, str, str, str, bool], ...]
     backtick_refs: tuple[tuple[str, str, int], ...]
     link_refs: tuple[tuple[str, str, int], ...]
@@ -154,7 +153,6 @@ def _parse_doc_meta(doc: ManagedDocRow) -> _ParsedDocMeta:
     return _ParsedDocMeta(
         source_paths=source_paths,
         related_docs=related_docs,
-        doc_refs=doc_refs,
         norm_source_paths=tuple(norm_sps),
         backtick_refs=tuple(bt_refs),
         link_refs=tuple(lnk_refs),
@@ -257,7 +255,7 @@ def _read_heading_slugs_cached(
         return frozenset()
     try:
         raw = vfs.read_bytes(uri).decode("utf-8", errors="replace")
-    except Exception:
+    except (OSError, ValueError, YscbError):
         cache[target_path] = frozenset()
         return frozenset()
     slugs = extract_markdown_heading_slugs(raw)
@@ -620,10 +618,7 @@ def _validate_single_doc(
     ctx: TaskContext,
     doc: ManagedDocRow,
     *,
-    strict: bool,
-    slug_cache: dict[str, frozenset[str]],
     file_sym_cache: dict[str, tuple[SymbolNode, ...]],
-    ancestor_cache: dict[str, tuple[SymbolNode, ...]],
     vfs_exists_cache: dict[str, bool],
     sql_file_syms: Optional[dict[str, tuple[tuple[str, str, str, str], ...]]] = None,
     parsed_meta: Optional[_ParsedDocMeta] = None,
@@ -1502,10 +1497,7 @@ def run_docs_check(
             _validate_single_doc(
                 ctx,
                 doc,
-                strict=strict,
-                slug_cache=slug_cache,
                 file_sym_cache=file_sym_cache,
-                ancestor_cache=ancestor_cache,
                 vfs_exists_cache=vfs_exists_cache,
                 sql_file_syms=sql_file_syms,
                 parsed_meta=pmeta,

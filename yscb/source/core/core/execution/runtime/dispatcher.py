@@ -312,7 +312,6 @@ class _ImmediateEventDispatchSpec:
     raw_payload: JsonObject
     propagation: CallPropagationContext
     strict: bool
-    emitter_task: Optional[TaskId]
     parent_step_cancel: Optional[CancellationToken]
     parent_prio: Optional[PriorityHandle]
     step_deadline: Optional[float]
@@ -1772,7 +1771,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             self._dispatch_immediate_event(
                 _ImmediateEventDispatchSpec(
                     event_id=env.event_id, raw_payload=env.raw_payload, propagation=replace(auth_prop, lineage=imm_lin),
-                    strict=env.strict, emitter_task=emit_tid, parent_step_cancel=cb_cancel,
+                    strict=env.strict, parent_step_cancel=cb_cancel,
                     parent_prio=step_bind.prio_handle, step_deadline=step_bind.current_deadline(),
                 ),
                 turn,
@@ -2054,7 +2053,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             on_emit_imm=lambda eid, ev_raw, imm_lin, strict: self._dispatch_immediate_event(
                 _ImmediateEventDispatchSpec(
                     event_id=eid, raw_payload=ev_raw, propagation=replace(prop, call_tree_id=ctree, lineage=imm_lin),
-                    strict=strict, emitter_task=env.spec.task_id, parent_step_cancel=env.step_cancel,
+                    strict=strict, parent_step_cancel=env.step_cancel,
                     parent_prio=priority_getter, step_deadline=env.current_guard().deadline,
                 ),
                 turn,

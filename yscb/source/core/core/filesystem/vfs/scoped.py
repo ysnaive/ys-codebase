@@ -317,11 +317,6 @@ def _is_yscb_root_control_rel(rel_path: str) -> bool:
     return first_seg in _YSCB_ROOT_RESERVED_FIRST_SEGS or first_seg.startswith((".staging_", ".tmp_"))
 
 
-def _is_yscb_root_control_uri(yscb_uri: SemanticUri) -> bool:
-    """接收 `yscb` 之 `SemanticUri` → 委派 `_is_yscb_root_control_rel`（無鎖/I/O）→ 命中回傳 `True` 否則 `False`。"""
-    return _is_yscb_root_control_rel(yscb_uri.rel_path)
-
-
 def _is_project_control_uri(proj_uri: SemanticUri) -> bool:
     """接收 `project` 之 `SemanticUri` → 忽略大小寫驗 `.git` 區段或根層 `.gitignore`（無鎖/I/O）→ 屬控制面回傳 `True` 否則 `False`。"""
     if not proj_uri.rel_path:
@@ -609,7 +604,7 @@ def _is_covering_mount_control_blocked(
     if m_scheme == "yscb":
         if _has_git_control_segment(m_uri.rel_path):
             return True
-        if _is_yscb_root_control_uri(m_uri) and ("project" in co_deepest_schemes):
+        if _is_yscb_root_control_rel(m_uri.rel_path) and ("project" in co_deepest_schemes):
             max_other_len = max(
                 (root_len_by_scheme.get(s, 0) for s, _ in covering if s not in ("project", "yscb.host")),
                 default=0,

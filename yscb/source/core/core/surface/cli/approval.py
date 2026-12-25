@@ -285,7 +285,7 @@ def _read_verified_tty_line(
     if eff_stdin is not None:
         try:
             is_tty = bool(eff_stdin.isatty())
-        except Exception:
+        except (OSError, ValueError, AttributeError):
             is_tty = False
     if eff_stdin is None or not is_tty:
         raise YscbError(

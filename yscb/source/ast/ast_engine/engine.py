@@ -1347,7 +1347,7 @@ class AstService:
     def grep(self, ctx: TaskContext, req: GrepInput, cfg: AstConfig) -> GrepOutput:
         """Execute lock-free multi-literal exact text search across registered AST spaces."""
         target_spaces, space_warnings = _validate_requested_spaces(self._registry, cfg, req.spaces)
-        return execute_space_grep(ctx, self._registry, cfg, req, target_spaces, space_warnings)
+        return execute_space_grep(ctx, req, target_spaces, space_warnings)
 
     def clean(self, ctx: TaskContext, req: CleanInput, cfg: AstConfig) -> CleanOutput:
         """Purge the full AST SQLite index or selected spaces and reset consumer space cursors."""

@@ -912,7 +912,7 @@ class WorkspaceDaemon(InboundCallHandler):
         self._active_fg_calls = self._active_bg_turns = self._lifecycle_ops_in_flight = self._tasks_handled = self._quiesce_waiters = 0
         self._active_rpc_calls: dict[str, _ActiveRpcEntry] = {}
         self._stopping = self._stopped = False
-        self._force_shutdown = self._supervisor_active = self._shutdown_started = self._dispatcher_stopped = False
+        self._force_shutdown = self._shutdown_started = self._dispatcher_stopped = False
         self._boot_warming_active = self._deferred_boot_warmup = self._pending_startup_catchup = False
         self._shutdown_diagnostics: tuple[ErrorDetail, ...] = ()
         self._bg_teardown_diags: deque[ErrorDetail] = deque(maxlen=256)
@@ -1149,8 +1149,6 @@ class WorkspaceDaemon(InboundCallHandler):
             sigs = (int(signal.SIGINT), int(signal.SIGTERM), int(signal.SIGBREAK)) if IS_WINDOWS else (int(signal.SIGINT), int(signal.SIGTERM))
             sig_guard = SignalWakeupGuard(sigs, self.request_shutdown, on_second_signal=lambda: self.request_shutdown(force=True))
             sig_guard.install()
-            with self._cond:
-                self._supervisor_active = True
             self._boot_and_publish_endpoint(norm_ttl, ready_callback)
             self._run_supervisor_loop()
             with self._cond:
@@ -1166,7 +1164,6 @@ class WorkspaceDaemon(InboundCallHandler):
                 if sig_guard is not None:
                     sig_guard.close()
                 with self._cond:
-                    self._supervisor_active = False
                     force_end = self._force_shutdown
                     self._cond.notify_all()
                 self._execute_full_shutdown(force=force_end)

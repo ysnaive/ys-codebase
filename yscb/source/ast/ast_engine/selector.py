@@ -56,7 +56,7 @@ def row_to_symbol_node(row: Sequence[object]) -> SymbolNode:
     )
 
 
-def _split_top_level_params(inner: str) -> list[str]:
+def split_top_level_params(inner: str) -> list[str]:
     parts: list[str] = []
     depth = 0
     buf: list[str] = []
@@ -85,7 +85,7 @@ def _extract_param_segments(signature: str) -> list[str]:
     rpar = signature.rfind(")")
     if lpar < 0 or rpar <= lpar:
         return []
-    segs = _split_top_level_params(signature[lpar + 1 : rpar])
+    segs = split_top_level_params(signature[lpar + 1 : rpar])
     if segs and segs[0].split(":", 1)[0].strip() in ("self", "cls", "this"):
         segs = segs[1:]
     return segs

@@ -49,7 +49,7 @@ def _inline_slice_may_match(
     return False
 
 
-def _build_line_starts(source_bytes: bytes) -> list[int]:
+def build_line_starts(source_bytes: bytes) -> list[int]:
     starts = [0]
     pos = 0
     while True:
@@ -228,7 +228,7 @@ def extract_regions_from_tree(
     ts = _get_ts()
 
     kinds_filter = frozenset(k.strip() for k in kinds if k.strip())
-    line_starts = _build_line_starts(source_bytes)
+    line_starts = build_line_starts(source_bytes)
     collected: list[SyntaxRegion] = []
     eff_primary_ref = primary_grammar_ref or lang.spec.grammar
 

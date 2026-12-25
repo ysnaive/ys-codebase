@@ -2493,7 +2493,7 @@ def _try_encode_field_default(fld: dataclasses.Field[object], resolved_tp: objec
         try:
             sample = fld.default_factory()
             return (True, DataclassCodec.encode_typed(resolved_tp, sample))
-        except (YscbError, Exception):
+        except Exception:
             return (False, None)
     return (False, None)
 

@@ -167,7 +167,6 @@ class AstModule(Module):
     extension_points = AST_EXTENSION_POINTS
 
     def __init__(self) -> None:
-        self._env: Optional[ModuleEnv] = None
         self._registry: Optional[GrammarRegistry] = None
         self._l0: Optional[L0Service] = None
         self._store: Optional[AstStore] = None
@@ -175,7 +174,6 @@ class AstModule(Module):
 
     def on_init(self, env: ModuleEnv) -> None:
         """Initialize Contributes registry and lazy AstStore without creating index.db eagerly."""
-        self._env = env
         cfg = env.load_config(AstConfig)
         agg = env.load_contributes()
         reg = GrammarRegistry.from_aggregated(agg, fallback_spaces=cfg.default_spaces)

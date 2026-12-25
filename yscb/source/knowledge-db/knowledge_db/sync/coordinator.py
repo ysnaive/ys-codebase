@@ -58,10 +58,6 @@ def compute_config_hash(effective_spaces: Sequence[ResolvedDocSpace], doc_types:
     return hashlib.blake2b(raw, digest_size=8).hexdigest()
 
 
-def _is_markdown_file(rel_path: str) -> bool:
-    return rel_path.lower().endswith(_MD_EXTS)
-
-
 def sync_docs_workspace(
     ctx: TaskContext,
     repo: KdbRepository,
@@ -128,7 +124,7 @@ def sync_docs_workspace(
         try:
             for entry in ctx.spaces.list_files(sp.space_id):
                 rel = str(entry.rel_path).replace("\\", "/")
-                if not _is_markdown_file(rel):
+                if not rel.lower().endswith(_MD_EXTS):
                     continue
                 uri = str(ctx.spaces.resolve_uri(sp.space_id, entry.rel_path))
                 md_map[rel] = uri

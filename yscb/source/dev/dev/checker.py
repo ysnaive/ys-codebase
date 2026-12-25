@@ -156,7 +156,6 @@ class _ValidatedCheckPolicy:
 
 @dataclass(frozen=True, slots=True)
 class _ParsedManifestInfo:
-    module_id: str
     declared_dep_pkgs: frozenset[str]
     is_tier0: bool
     declared_pip_pkgs: frozenset[str] = frozenset()
@@ -515,7 +514,6 @@ def _validate_manifest_v2(ctx: TaskContext, mod_id: str, src_root: str) -> tuple
         return (None, findings)
     return (
         _ParsedManifestInfo(
-            module_id=mod_id,
             declared_dep_pkgs=frozenset(declared_dep_pkgs),
             is_tier0=is_tier0,
             declared_pip_pkgs=_resolve_declared_pip_pkgs(seen_pip_keys),

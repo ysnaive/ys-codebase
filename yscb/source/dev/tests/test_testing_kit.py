@@ -7,7 +7,6 @@ import os
 import subprocess
 import sys
 import time
-import unittest
 
 from core.surface.sdk import ErrorCode, TaskOutcome, YscbError
 from core.surface.sdk.advanced import ErrorDetail

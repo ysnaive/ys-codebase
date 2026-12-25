@@ -34,7 +34,7 @@ from ..models import (
     ValueDetail,
     make_span_from_points,
 )
-from .regions import _INLINE_HOST_NODE_TYPES, _build_line_starts, _byte_to_point, extract_regions_from_tree
+from .regions import _INLINE_HOST_NODE_TYPES, _byte_to_point, build_line_starts, extract_regions_from_tree
 from .ts_helpers import (
     clean_doc_summary,
     extract_call_arg_count,
@@ -494,7 +494,7 @@ class TreeSitterDriver:
         ]
         if not inline_queries:
             return
-        line_starts = _build_line_starts(source_bytes)
+        line_starts = build_line_starts(source_bytes)
         stack: list[ts.Node] = [root_node]
         while stack:
             nd = stack.pop()

@@ -308,8 +308,7 @@ class TurnEngine(Generic[TReq]):
             kind=kind,
             cancel_token=cancel_token or CancellationToken(),
         )
-        fatal_event_error: Optional[ErrorDetail] = None
-        try:
+        def _body() -> tuple[StepExecutionResult[JsonValue], Optional[ErrorDetail]]:
             primary_res = self._executor.run_primary_step(request, scope)
             if primary_res.committed_events and not primary_res.fatal_abort_turn:
                 scope.event_queue.append_committed(primary_res.committed_events)
@@ -326,6 +325,18 @@ class TurnEngine(Generic[TReq]):
                     primary_res, fatal_event_error = _apply_cascade_finalize_error(primary_res, cas_err)
                 if primary_res.ok and fatal_event_error is None and scope.cancel_token.is_cancelled:
                     primary_res = _cancelled_turn_result(scope.cancel_token)
+            return (primary_res, fatal_event_error)
+
+        return self._run_turn_guarded(scope, _body)
+
+    def _run_turn_guarded(
+        self,
+        scope: TurnScope,
+        body: Callable[[], tuple[StepExecutionResult[JsonValue], Optional[ErrorDetail]]],
+    ) -> TurnExecutionReport:
+        """入scope與主體回呼->包覆KeyboardInterrupt/BaseException保護與LIFO收尾->回TurnExecutionReport"""
+        try:
+            primary_res, fatal_err = body()
         except KeyboardInterrupt:
             try:
                 self._executor.finalize_turn_events(scope, abort_only=True)
@@ -338,14 +349,13 @@ class TurnEngine(Generic[TReq]):
             finally:
                 scope.close_scoped_stack_recorded()
             raise
-
         teardown_errs = scope.close_scoped_stack_recorded()
         return TurnExecutionReport(
             turn_id=scope.turn_id,
             primary_result=primary_res,
             event_diagnostics=scope.snapshot_event_diagnostics(),
             teardown_diagnostics=teardown_errs,
-            fatal_event_error=fatal_event_error,
+            fatal_event_error=fatal_err,
         )
 
     def execute_event_turn(
@@ -358,9 +368,9 @@ class TurnEngine(Generic[TReq]):
         """入scope/seeds->入列跑BFS排空與LIFO->回TurnExecutionReport"""
         if not isinstance(scope, TurnScope):
             raise ValueError(f"scope must be TurnScope, got {scope!r}")
-        primary_res: StepExecutionResult[JsonValue] = StepExecutionResult(ok=True)
-        fatal_err: Optional[ErrorDetail] = None
-        try:
+
+        def _body() -> tuple[StepExecutionResult[JsonValue], Optional[ErrorDetail]]:
+            primary_res: StepExecutionResult[JsonValue] = StepExecutionResult(ok=True)
             if seed_records and not scope.cancel_token.is_cancelled:
                 if on_events_staged is not None:
                     on_events_staged(seed_records)
@@ -373,27 +383,9 @@ class TurnEngine(Generic[TReq]):
                 primary_res, fatal_err = _apply_cascade_finalize_error(primary_res, cas_err)
             if primary_res.ok and fatal_err is None and scope.cancel_token.is_cancelled:
                 primary_res = _cancelled_turn_result(scope.cancel_token)
-        except KeyboardInterrupt:
-            try:
-                self._executor.finalize_turn_events(scope, abort_only=True)
-            finally:
-                sig_rep = _abort_scope_on_sigint(scope)
-            return sig_rep
-        except BaseException:
-            try:
-                self._executor.finalize_turn_events(scope, abort_only=True)
-            finally:
-                scope.close_scoped_stack_recorded()
-            raise
+            return (primary_res, fatal_err)
 
-        teardown_errs = scope.close_scoped_stack_recorded()
-        return TurnExecutionReport(
-            turn_id=scope.turn_id,
-            primary_result=primary_res,
-            event_diagnostics=scope.snapshot_event_diagnostics(),
-            teardown_diagnostics=teardown_errs,
-            fatal_event_error=fatal_err,
-        )
+        return self._run_turn_guarded(scope, _body)
 
     def drain_turn_scope(
         self,

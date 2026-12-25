@@ -60,7 +60,6 @@ class _PreparedUnit:
     index: int
     unit_id: str
     phase: str
-    needs_workspace_sandbox: bool
     worker_sandbox_uri: Optional[str]
     unit_cfg_hp: HostPath
     unit_out_uri: str
@@ -75,7 +74,6 @@ class _UnitExecOutcome:
     ok: bool
     cases: tuple[TestCaseRecord, ...]
     log_blocks: tuple[str, ...]
-    error_msg: str = ""
 
 
 def validate_test_config(cfg: TestConfig) -> TestConfig:
@@ -256,7 +254,7 @@ def _execute_prepared_unit(
             message=err,
             traceback=proc.stderr.strip(),
         )
-        return _UnitExecOutcome(prepared=unit, ok=False, cases=(rec,), log_blocks=tuple(logs), error_msg=err)
+        return _UnitExecOutcome(prepared=unit, ok=False, cases=(rec,), log_blocks=tuple(logs))
 
     if not ctx.vfs.exists(unit.unit_out_uri):
         err = f"Worker unit '{unit.unit_id}' exited with rc={proc.returncode} without writing result JSON."
@@ -269,7 +267,7 @@ def _execute_prepared_unit(
             message=err,
             traceback=(proc.stderr.strip() or proc.stdout.strip()),
         )
-        return _UnitExecOutcome(prepared=unit, ok=False, cases=(rec,), log_blocks=tuple(logs), error_msg=err)
+        return _UnitExecOutcome(prepared=unit, ok=False, cases=(rec,), log_blocks=tuple(logs))
 
     try:
         raw_doc = json.loads(ctx.vfs.read_text(unit.unit_out_uri))
@@ -283,7 +281,7 @@ def _execute_prepared_unit(
             phase=unit.phase,
             message=err,
         )
-        return _UnitExecOutcome(prepared=unit, ok=False, cases=(rec,), log_blocks=tuple(logs), error_msg=err)
+        return _UnitExecOutcome(prepared=unit, ok=False, cases=(rec,), log_blocks=tuple(logs))
 
     if not isinstance(raw_doc, dict):
         err = f"Worker unit '{unit.unit_id}' result root is not a JSON object."
@@ -295,7 +293,7 @@ def _execute_prepared_unit(
             phase=unit.phase,
             message=err,
         )
-        return _UnitExecOutcome(prepared=unit, ok=False, cases=(rec,), log_blocks=tuple(logs), error_msg=err)
+        return _UnitExecOutcome(prepared=unit, ok=False, cases=(rec,), log_blocks=tuple(logs))
 
     unit_err = str(raw_doc.get("unit_error", "")).strip()
     if unit_err:
@@ -310,7 +308,7 @@ def _execute_prepared_unit(
             traceback=tb_txt,
         )
         logs.append(f"[unit_error] {unit_err}\n{tb_txt}")
-        return _UnitExecOutcome(prepared=unit, ok=False, cases=(rec,), log_blocks=tuple(logs), error_msg=unit_err)
+        return _UnitExecOutcome(prepared=unit, ok=False, cases=(rec,), log_blocks=tuple(logs))
 
     cases = _parse_case_records(raw_doc.get("cases"))
     raw_cases_list = raw_doc.get("cases")
@@ -459,7 +457,6 @@ def _prepare_execution_units(
             index=idx,
             unit_id=unit_id,
             phase=phase,
-            needs_workspace_sandbox=needs_ws,
             worker_sandbox_uri=worker_sb_uri,
             unit_cfg_hp=_require_phys(ctx, cfg_uri),
             unit_out_uri=out_uri,

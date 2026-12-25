@@ -461,7 +461,7 @@ def _check_proc_zombie_stat(pid: int) -> bool:
             )
             st_str = cp.stdout.strip()
             return not st_str or st_str.startswith("Z")
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
             return False
     return False
 

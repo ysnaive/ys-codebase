@@ -785,7 +785,6 @@ class UriMountTable:
         phys_roots = tuple((entry.scheme, entry.root_path) for entry in reverse_entries)
 
         self._rules = validated_rules
-        self._rules_by_scheme = rules_by_scheme
         self._providers = built_providers
         self._alias_targets = alias_targets
         self._undefined_reasons = undefined_reasons

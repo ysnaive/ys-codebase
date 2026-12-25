@@ -9,6 +9,7 @@ import re
 from typing import Optional
 
 from ..hashing import compute_content_hash, compute_decl_sig_hash, compute_text_semantic_hash
+from .regions import build_line_starts
 from ..models import (
     CallableDetail,
     CustomParseInput,
@@ -76,18 +77,6 @@ def _find_inline_code_spans(line: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _line_byte_offsets(source_bytes: bytes) -> list[int]:
-    offs = [0]
-    pos = 0
-    while True:
-        idx = source_bytes.find(b"\n", pos)
-        if idx < 0:
-            break
-        offs.append(idx + 1)
-        pos = idx + 1
-    return offs
-
-
 def _span_for_lines(source_bytes: bytes, offsets: list[int], start_line: int, end_line: int) -> Span:
     total_lines = len(offsets)
     sl = max(1, min(start_line, total_lines))
@@ -115,7 +104,7 @@ def parse_html_items(req: CustomParseInput) -> ParseFilesOutput:
     for item in req.items:
         norm_path = item.file_path.replace("\\", "/")
         raw_bytes = item.content.encode("utf-8")
-        offsets = _line_byte_offsets(raw_bytes)
+        offsets = build_line_starts(raw_bytes)
         lines = item.content.splitlines()
         nodes: list[SymbolNode] = []
         seen: dict[str, int] = {}
@@ -184,7 +173,7 @@ def parse_css_items(req: CustomParseInput) -> ParseFilesOutput:
     for item in req.items:
         norm_path = item.file_path.replace("\\", "/")
         raw_bytes = item.content.encode("utf-8")
-        offsets = _line_byte_offsets(raw_bytes)
+        offsets = build_line_starts(raw_bytes)
         lines = item.content.splitlines()
         nodes: list[SymbolNode] = []
         seen: dict[str, int] = {}
@@ -276,7 +265,7 @@ def refine_markdown_items(req: PostParseRefineInput) -> ParseFilesOutput:
     for item in req.items:
         g = item.graph
         raw_bytes = item.content.encode("utf-8")
-        offsets = _line_byte_offsets(raw_bytes)
+        offsets = build_line_starts(raw_bytes)
         lines = item.content.splitlines()
         eff_roots = g.root_nodes
         if not eff_roots and item.content.strip():
@@ -419,7 +408,7 @@ def parse_spice_items(req: CustomParseInput) -> ParseFilesOutput:
     for item in req.items:
         norm_path = item.file_path.replace("\\", "/")
         raw_bytes = item.content.encode("utf-8")
-        offsets = _line_byte_offsets(raw_bytes)
+        offsets = build_line_starts(raw_bytes)
         raw_lines = item.content.splitlines()
         total_lines = max(1, len(raw_lines))
         logical = _aggregate_spice_lines(raw_lines)

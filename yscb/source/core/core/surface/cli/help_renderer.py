@@ -146,7 +146,7 @@ class HelpRenderer:
             else:
                 lines.append("")
                 lines.append("SUBCOMMANDS:" if self.compact_mode else "AVAILABLE SUBCOMMANDS:")
-                lines.extend(self._render_subcommands(node))
+                lines.extend(self._render_subcommand_rows(node, sorted(node.children)))
 
         if task_entry is not None:
             if task_entry.args:
@@ -206,10 +206,6 @@ class HelpRenderer:
                 right_text = f"{badge}{owner_tag}{child.summary}".strip()
             rows.append((f"{child_name}{alias_part}", right_text))
         return self._format_two_col(rows)
-
-    def _render_subcommands(self, node: CliCommandNode) -> list[str]:
-        """入CliCommandNode -> 按字典序排列子節點名稱、別名與摘要並雙欄格式化（無I/O） -> 回區段行串列。"""
-        return self._render_subcommand_rows(node, sorted(node.children))
 
     def _render_arguments(self, args: Sequence[CliArgSpec]) -> list[str]:
         """入CliArgSpec序列 -> 組合位置參數語法標記與必填選填摘要並雙欄格式化（無I/O） -> 回區段行串列。"""

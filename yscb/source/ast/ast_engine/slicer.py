@@ -22,6 +22,8 @@ from .models import (
     ValueDetail,
 )
 
+from .selector import split_top_level_params
+
 _METHOD_KINDS: frozenset[str] = frozenset({"function", "method", "constructor"})
 _FIELD_KINDS: frozenset[str] = frozenset({"field", "property", "constant", "variable", "event", "macro"})
 _PROPERTY_KINDS: frozenset[str] = frozenset({"property"})
@@ -142,26 +144,7 @@ def _extract_sig_param_types(signature: str, arg_count: int) -> Optional[tuple[s
     inner = signature[lpar + 1 : rpar].strip()
     if not inner:
         return ()
-    parts: list[str] = []
-    depth = 0
-    buf: list[str] = []
-    for ch in inner:
-        if ch in "([{<":
-            depth += 1
-            buf.append(ch)
-        elif ch in ")]}>":
-            depth = max(0, depth - 1)
-            buf.append(ch)
-        elif ch == "," and depth == 0:
-            seg = "".join(buf).strip()
-            if seg and seg not in ("/", "*"):
-                parts.append(seg)
-            buf = []
-        else:
-            buf.append(ch)
-    tail = "".join(buf).strip()
-    if tail and tail not in ("/", "*"):
-        parts.append(tail)
+    parts = [seg for seg in split_top_level_params(inner) if seg not in ("/", "*")]
     if len(parts) == arg_count + 1 and parts[0].split(":", 1)[0].strip() in ("self", "cls", "this"):
         parts = parts[1:]
     out: list[str] = []

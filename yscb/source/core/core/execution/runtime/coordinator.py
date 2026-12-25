@@ -233,7 +233,6 @@ class _QueuedWaiter:
     wake_event: threading.Event = field(default_factory=threading.Event)
     enqueued_at: float = field(default_factory=time.monotonic)
     aborted_preempt: bool = False
-    promoted: bool = False
 
 
 @dataclass(slots=True)
@@ -476,7 +475,7 @@ def _release_and_promote_next_locked(bucket: _ResourceBucket, holder: _ActiveHol
                 nxt = bucket.waiters.pop(0)
                 if not nxt.aborted_preempt:
                     nxt.holder.acquired_at = time.monotonic()
-                    bucket.active, nxt.promoted = nxt.holder, True
+                    bucket.active = nxt.holder
                     nxt.wake_event.set()
                     break
         bucket.cond.notify_all()

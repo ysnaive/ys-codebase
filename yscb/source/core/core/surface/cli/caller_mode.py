@@ -213,7 +213,7 @@ def _safe_isatty(stream: Optional[CliInputStream | CliOutputStream]) -> bool:
         return False
     try:
         return bool(stream.isatty())
-    except Exception:
+    except (OSError, ValueError, AttributeError):
         return False
 
 

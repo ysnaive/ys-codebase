@@ -527,11 +527,6 @@ def parse_raw_dependencies_dict(
     return parsed
 
 
-def _cfg_parse_raw_dependencies(raw_deps: object, *, label: str) -> dict[ModuleId, VersionConstraint]:
-    """入 raw_deps, label -> 驗純 str 映射並解析 ModuleId/VersionConstraint(無I/O) -> 回 dict 或拋錯。"""
-    return parse_raw_dependencies_dict(raw_deps, label=label, error_code=ErrorCode.CONFIG_INVALID)
-
-
 def _cfg_parse_raw_optional_specs(raw_opt: object, *, label: str) -> dict[ModuleId, OptionalDependencySpec]:
     """入 raw_opt, label -> 驗白名單並解析 ModuleId/OptionalDependencySpec(無I/O) -> 回 dict 或拋錯。"""
     if not isinstance(raw_opt, Mapping):
@@ -745,7 +740,7 @@ def parse_manifest_dict(
     raw_entry = raw.get("entry", "module_entry.py")
     if type(raw_entry) is not str or not raw_entry.strip():
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid 'entry' in {label}.")
-    deps = _cfg_parse_raw_dependencies(raw.get("dependencies", {}), label=label)
+    deps = parse_raw_dependencies_dict(raw.get("dependencies", {}), label=label, error_code=ErrorCode.CONFIG_INVALID)
     opt_specs = _cfg_parse_raw_optional_specs(raw.get("optional", {}), label=label)
     pip_deps = _cfg_parse_raw_pip_dependencies(raw.get("pip_dependencies", {}), label=label)
     raw_group = raw.get("venv_group")

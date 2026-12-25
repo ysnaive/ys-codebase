@@ -12,7 +12,6 @@ from types import ModuleType
 from typing import ClassVar
 
 from core.surface.sdk import DispatchMode, Module, ModuleEnv, SecurityTier, TaskContext, task
-from core.surface.sdk.advanced import SnapshotGen
 from dev.testing import LogicalTestFixture, TestRequirement, WorkspaceTestFixture, requires
 
 

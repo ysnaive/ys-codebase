@@ -7,8 +7,7 @@ from typing import Final
 
 from core.surface.sdk import ErrorCode, TaskContext, YscbError
 
-from .grammar_registry import GrammarRegistry
-from .models import AstConfig, GrepFileHit, GrepInput, GrepOutput, GrepPatternResult
+from .models import GrepFileHit, GrepInput, GrepOutput, GrepPatternResult
 
 _MAX_GREP_FILE_BYTES: Final[int] = 1_048_576
 _MAX_GREP_LINES_PER_FILE: Final[int] = 8
@@ -46,8 +45,6 @@ def _matches_ftypes(rel_path: str, ftypes: Sequence[str]) -> bool:
 
 def execute_space_grep(
     ctx: TaskContext,
-    registry: GrammarRegistry,
-    cfg: AstConfig,
     req: GrepInput,
     target_spaces: Sequence[str],
     space_warnings: Sequence[str],
