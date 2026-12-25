@@ -2634,6 +2634,76 @@ class _ActiveSpaceRegistries:
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedSpaceFileHash:
+    """space_files 雜湊快取列（供 iter_files 跳過未變更檔案重複雜湊）。"""
+
+    abs_path: str
+    size_bytes: int
+    mtime_ns: int
+    content_hash: str
+
+
+_ITER_RACY_CLEAN_WINDOW_NS: Final[int] = 20_000_000
+
+
+def _load_cached_space_hashes(
+    db: ModuleDatabase,
+    target_key: str,
+    expected_cfg_hash: str,
+) -> tuple[int, dict[str, _CachedSpaceFileHash]]:
+    """入db/target_key/config_hash->無鎖讀快照表雜湊快取（未建表回空）->回(updated_at_ns,快取表)"""
+    try:
+        with db.read_snapshot() as reader:
+            snap_row = reader.query_one(
+                "SELECT config_hash, updated_at_ns FROM space_snapshots WHERE target_key = ?",
+                (target_key,),
+            )
+            if snap_row is None or str(snap_row[0]) != expected_cfg_hash:
+                return (0, {})
+            raw_updated = snap_row[1]
+            updated_at_ns = raw_updated if type(raw_updated) is int else 0
+            rows = reader.query_all(
+                "SELECT rel_path, abs_path, size_bytes, mtime_ns, content_hash "
+                "FROM space_files WHERE target_key = ?",
+                (target_key,),
+            )
+    except YscbError:
+        return (0, {})
+    out: dict[str, _CachedSpaceFileHash] = {}
+    for row in rows:
+        rel_p, abs_p, sz, mt, ch = row
+        if (
+            type(rel_p) is str
+            and type(abs_p) is str
+            and type(ch) is str
+            and type(sz) is int
+            and type(mt) is int
+            and ch
+        ):
+            out[rel_p] = _CachedSpaceFileHash(abs_p, sz, mt, ch)
+    return (updated_at_ns, out)
+
+
+def _collect_watched_closure(snap: _SpcRegistrySnapshot) -> set[SpaceId]:
+    """入快照->收集具 watch 旗標空間與 pos_compose 遞移閉包->回 SpaceId 集合"""
+    seed_stack: list[SpaceId] = [
+        sid
+        for sid, comp in snap.compiled_by_id.items()
+        if sid.owner != "" and comp.spec.watch and sid.name not in ("gitignore", "readonly")
+    ]
+    watched_closure: set[SpaceId] = set()
+    while seed_stack:
+        cur_sid = seed_stack.pop()
+        if cur_sid in watched_closure:
+            continue
+        watched_closure.add(cur_sid)
+        cur_comp = snap.compiled_by_id.get(cur_sid)
+        if cur_comp is not None:
+            seed_stack.extend(cur_comp.pos_compose)
+    return watched_closure
+
+
 class SpaceRegistry:
     """邏輯檔案空間註冊表，整合四層 SpaceSpec 提供查詢、剪枝列舉與無狀態唯讀匹配。Post-init Invariants：_lock 保護不可變 _snap 切換，無常駐控制代碼。"""
 
@@ -2946,9 +3016,15 @@ class SpaceRegistry:
             prechecked_lstat=True,
         )
 
-    def iter_files(self, space_id: SpaceId | str, *, pattern: Optional[str] = None) -> Iterator[SpaceFileEntry]:
-        """接收空間識別與可選 glob pattern -> 取快照後鎖外剪枝掃描排序，於惰性生成器按 HashPolicy 算雜湊並略過消失檔 -> 回傳迭代器，未註冊或壞樣式拋錯。"""
+    def _iter_matched_file_records(
+        self,
+        space_id: SpaceId | str,
+        *,
+        pattern: Optional[str] = None,
+    ) -> tuple[_SpcCompiledSpace, str, list[SpcRawFileRecord]]:
+        """入空間識別與選配 glob->鎖外掃描、排序並過濾檔案紀錄->回(_SpcCompiledSpace, config_hash, 紀錄清單)"""
         snap, comp = self._lookup_compiled(space_id)
+        cfg_hash = snap.config_hashes.get(comp.spec.space_id, "")
         pat_matcher: Optional[Callable[[str], bool]] = None
         name_only_matcher: Optional[Callable[[str], bool]] = None
         if pattern is not None:
@@ -2961,28 +3037,55 @@ class SpaceRegistry:
 
         file_recs = _evaluate_space_file_set(comp.spec.space_id, snap.compiled_by_id, snap.fast_roots, {})
         ordered_recs = sorted(file_recs, key=lambda rec: str(rec.rel_path))
+        if pat_matcher is None:
+            return (comp, cfg_hash, ordered_recs)
+        matched_recs = [
+            rec
+            for rec in ordered_recs
+            if pat_matcher(str(rec.rel_path))
+            or (name_only_matcher is not None and name_only_matcher(rec.abs_path.path.name))
+        ]
+        return (comp, cfg_hash, matched_recs)
+
+    def iter_files(self, space_id: SpaceId | str, *, pattern: Optional[str] = None) -> Iterator[SpaceFileEntry]:
+        """接收空間識別與可選 glob pattern -> 取快照後鎖外剪枝掃描排序，於惰性生成器優先複用 SQLite 雜湊快取（含 racy-clean 防護）並略過消失檔 -> 回傳迭代器，未註冊或壞樣式拋錯。"""
+        comp, cfg_hash, matched_recs = self._iter_matched_file_records(space_id, pattern=pattern)
+        updated_at_ns, cached_hashes = (
+            _load_cached_space_hashes(self._db, str(comp.spec.space_id), cfg_hash)
+            if cfg_hash
+            else (0, {})
+        )
+        now_ns = time.time_ns()
+        racy_now_floor = now_ns - _ITER_RACY_CLEAN_WINDOW_NS
+        racy_prev_floor = updated_at_ns - _ITER_RACY_CLEAN_WINDOW_NS if updated_at_ns > 0 else 0
 
         def _gen() -> Iterator[SpaceFileEntry]:
-            for rec in ordered_recs:
+            for rec in matched_recs:
                 rel_s = str(rec.rel_path)
-                if pat_matcher is not None:
-                    matched_p = pat_matcher(rel_s) or (
-                        name_only_matcher is not None and name_only_matcher(rec.abs_path.path.name)
-                    )
-                    if not matched_p:
-                        continue
-                try:
-                    c_hash = spc_compute_file_hash(
-                        rec.abs_path,
-                        size_bytes=rec.size_bytes,
-                        mtime_ns=rec.mtime_ns,
-                        policy=comp.spec.hash_policy,
-                        trusted_parent_verified=True,
-                    )
-                except OSError:
-                    continue
+                c_hash: Optional[str] = None
+                prev = cached_hashes.get(rel_s)
+                if (
+                    prev is not None
+                    and prev.abs_path == str(rec.abs_path)
+                    and prev.size_bytes == rec.size_bytes
+                    and prev.mtime_ns == rec.mtime_ns
+                    and rec.mtime_ns <= racy_now_floor
+                    and (updated_at_ns <= 0 or rec.mtime_ns < racy_prev_floor)
+                ):
+                    c_hash = prev.content_hash
                 if c_hash is None:
-                    continue
+                    try:
+                        c_hash = spc_compute_file_hash(
+                            rec.abs_path,
+                            size_bytes=rec.size_bytes,
+                            mtime_ns=rec.mtime_ns,
+                            policy=comp.spec.hash_policy,
+                            trusted_parent_verified=True,
+                        )
+                    except OSError:
+                        continue
+                    if c_hash is None:
+                        continue
                 yield SpaceFileEntry(
                     rel_path=rec.rel_path,
                     abs_path=rec.abs_path,
@@ -2995,29 +3098,10 @@ class SpaceRegistry:
 
     def iter_raw_files(self, space_id: SpaceId | str, *, pattern: Optional[str] = None) -> Iterator[SpaceFileEntry]:
         """接收空間識別與可選 glob pattern -> 鎖外剪枝掃描排序，不計算內容雜湊（content_hash=''）-> 回傳迭代器，未註冊或壞樣式拋錯。"""
-        snap, comp = self._lookup_compiled(space_id)
-        pat_matcher: Optional[Callable[[str], bool]] = None
-        name_only_matcher: Optional[Callable[[str], bool]] = None
-        if pattern is not None:
-            require_pure_str(pattern, "pattern")
-            stripped_p = pattern.replace("\\", "/").strip("/")
-            if stripped_p:
-                pat_matcher = compile_posix_glob_matcher(stripped_p)
-                if "/" not in stripped_p:
-                    name_only_matcher = pat_matcher
-
-        file_recs = _evaluate_space_file_set(comp.spec.space_id, snap.compiled_by_id, snap.fast_roots, {})
-        ordered_recs = sorted(file_recs, key=lambda rec: str(rec.rel_path))
+        _, _, matched_recs = self._iter_matched_file_records(space_id, pattern=pattern)
 
         def _gen() -> Iterator[SpaceFileEntry]:
-            for rec in ordered_recs:
-                rel_s = str(rec.rel_path)
-                if pat_matcher is not None:
-                    matched_p = pat_matcher(rel_s) or (
-                        name_only_matcher is not None and name_only_matcher(rec.abs_path.path.name)
-                    )
-                    if not matched_p:
-                        continue
+            for rec in matched_recs:
                 yield SpaceFileEntry(
                     rel_path=rec.rel_path,
                     abs_path=rec.abs_path,
@@ -3043,20 +3127,7 @@ class SpaceRegistry:
         """無參數 -> 自快照收集 watch 空間及 pos_compose 閉包入口，鎖外探測檔案並剔除已被上層涵蓋（無忽略中段）之子根 -> 回傳排序最簡 HostPath tuple。"""
         with self._lock:
             snap = self._snap
-        seed_stack: list[SpaceId] = [
-            sid
-            for sid, comp in snap.compiled_by_id.items()
-            if sid.owner != "" and comp.spec.watch and sid.name not in ("gitignore", "readonly")
-        ]
-        watched_closure: set[SpaceId] = set()
-        while seed_stack:
-            cur_sid = seed_stack.pop()
-            if cur_sid in watched_closure:
-                continue
-            watched_closure.add(cur_sid)
-            cur_comp = snap.compiled_by_id.get(cur_sid)
-            if cur_comp is not None:
-                seed_stack.extend(cur_comp.pos_compose)
+        watched_closure = _collect_watched_closure(snap)
 
         raw_roots: list[HostPath] = []
         for sid in watched_closure:
@@ -3091,20 +3162,7 @@ class SpaceRegistry:
             return False
         with self._lock:
             snap = self._snap
-        seed_stack: list[SpaceId] = [
-            sid
-            for sid, comp in snap.compiled_by_id.items()
-            if sid.owner != "" and comp.spec.watch and sid.name not in ("gitignore", "readonly")
-        ]
-        watched_closure: set[SpaceId] = set()
-        while seed_stack:
-            cur_sid = seed_stack.pop()
-            if cur_sid in watched_closure:
-                continue
-            watched_closure.add(cur_sid)
-            cur_comp = snap.compiled_by_id.get(cur_sid)
-            if cur_comp is not None:
-                seed_stack.extend(cur_comp.pos_compose)
+        watched_closure = _collect_watched_closure(snap)
         if not watched_closure:
             return False
         dir_key = dir_hp.comparison_key.rstrip("/\\")

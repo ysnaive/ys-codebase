@@ -345,13 +345,19 @@ def verify_uri_inspection_access(kernel: SystemKernelPort, uri: Optional[Semanti
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Module '{caller_mod}' cannot {action} reserved control-plane path.")
 
 
-def _is_public_config_space_path(kernel: SystemKernelPort, abs_hp: HostPath) -> bool:
+def _is_public_config_space_path(
+    kernel: SystemKernelPort,
+    abs_hp: HostPath,
+    *,
+    cfg_root: Optional[HostPath] = None,
+    cfg_root_resolved: bool = False,
+) -> bool:
     """入k,路徑->判是否位於公開config/目錄內且非.git->回bool"""
-    cfg_root = try_resolve_contained_subpath(kernel.yscb_root, "config")
-    if cfg_root is None:
+    eff_cfg = cfg_root if cfg_root_resolved else try_resolve_contained_subpath(kernel.yscb_root, "config")
+    if eff_cfg is None:
         return False
     p = abs_hp.path
-    c = cfg_root.path
+    c = eff_cfg.path
     if p != c and c not in p.parents:
         return False
     rel_parts = () if p == c else p.relative_to(c).parts
@@ -363,6 +369,9 @@ def is_space_file_visible_to_caller(
     abs_hp: HostPath,
     caller_mod: Optional[ModuleId],
     cross_ws: bool,
+    *,
+    cfg_root: Optional[HostPath] = None,
+    cfg_root_resolved: bool = False,
 ) -> bool:
     """入k,路徑,身分->判非控制面->回bool"""
     if caller_mod == CORE_MODULE_ID and not cross_ws:
@@ -370,7 +379,7 @@ def is_space_file_visible_to_caller(
     if cross_ws:
         return not kernel.is_reserved_control_plane_path(abs_hp, owner=None, allow_any_module_storage=False)
     if caller_mod is not None:
-        if _is_public_config_space_path(kernel, abs_hp):
+        if _is_public_config_space_path(kernel, abs_hp, cfg_root=cfg_root, cfg_root_resolved=cfg_root_resolved):
             return True
         return not kernel.is_reserved_control_plane_path(
             abs_hp,
@@ -393,7 +402,19 @@ def filter_caller_space_entries(
     if caller_mod is None and not cross_ws:
         return (list(entries), False)
     sid = space_id_raw if isinstance(space_id_raw, SpaceId) else SpaceId.parse(space_id_raw)
-    visible = [e for e in entries if is_space_file_visible_to_caller(kernel, e.abs_path, caller_mod, cross_ws)]
+    cfg_root = try_resolve_contained_subpath(kernel.yscb_root, "config") if not cross_ws else None
+    visible = [
+        e
+        for e in entries
+        if is_space_file_visible_to_caller(
+            kernel,
+            e.abs_path,
+            caller_mod,
+            cross_ws,
+            cfg_root=cfg_root,
+            cfg_root_resolved=True,
+        )
+    ]
     if len(visible) < len(entries) and sid.owner not in ("", "core", "project") and (
         cross_ws or (caller_mod is not None and sid.owner != caller_mod.value)
     ):
