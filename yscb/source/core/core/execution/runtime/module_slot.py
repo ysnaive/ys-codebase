@@ -45,14 +45,16 @@ from core.execution.runtime.contracts import (
     YscbModuleConvertible,
     decode_outcome_as,
 )
-from core.execution.runtime.services import (
+from core.execution.runtime.context_vars import (
     active_lazy_module_services_scope,
     active_module_services_scope,
     active_step_caller_env_scope,
     active_step_invocation_scope,
-    build_default_module_services,
     resolve_active_call_tree_id,
     resolve_active_profiler,
+)
+from core.execution.runtime.services import (
+    build_default_module_services,
     unwrap_active_profiler,
 )
 from core.execution.runtime.wire import ModuleSdkCatalogEntry, WorkerMapBatchReply, WorkerStepReply

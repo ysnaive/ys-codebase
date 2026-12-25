@@ -40,8 +40,8 @@ from core.execution.event import (
     EventOrdering,
     normalize_payload_filter,
 )
-from core.filesystem.space import SpaceDiffBatch, SpaceFileEntry, SpaceSpec, SpaceStatusSnapshot
-from core.filesystem.vfs import ScopedVfs
+import core.filesystem.space as _space
+import core.filesystem.vfs as _vfs
 from core.foundation.codec import DataclassCodec
 from core.foundation.errors import ErrorCode, ErrorDetail, TaskCancelledException, YscbError, safe_exception_summary
 from core.foundation.observability import CancellationToken, LocaleCatalog, ProgressEvent, StructuredLogger
@@ -79,7 +79,7 @@ from core.foundation.primitives import (
     require_typed_tuple,
     safe_real_to_float,
 )
-from core.metadata.contributes import AggregatedContributes
+import core.metadata.contributes as _ctb
 
 TIn = TypeVar("TIn")
 TOut = TypeVar("TOut")
@@ -966,11 +966,11 @@ class ModuleRuntimeServices:
 
     module_id: ModuleId
     workspace_root: HostPath
-    vfs: ScopedVfs
+    vfs: _vfs.ScopedVfs
     logger: StructuredLogger
     locale: LocaleCatalog
     config_loader: Callable[[type[object]], object]
-    contributes_loader: Callable[[], AggregatedContributes]
+    contributes_loader: Callable[[], _ctb.AggregatedContributes]
     profiler: Profiler = field(default_factory=NullProfiler)
 
     def __post_init__(self) -> None:
@@ -979,7 +979,7 @@ class ModuleRuntimeServices:
             raise ValueError(f"ModuleRuntimeServices.module_id must be ModuleId, got {self.module_id!r}")
         if not isinstance(self.workspace_root, HostPath):
             raise ValueError(f"ModuleRuntimeServices.workspace_root must be HostPath, got {self.workspace_root!r}")
-        if not isinstance(self.vfs, ScopedVfs):
+        if not isinstance(self.vfs, _vfs.ScopedVfs):
             raise ValueError(f"ModuleRuntimeServices.vfs must be ScopedVfs, got {self.vfs!r}")
         if not isinstance(self.locale, LocaleCatalog):
             raise ValueError(f"ModuleRuntimeServices.locale must be LocaleCatalog, got {self.locale!r}")
@@ -1021,20 +1021,20 @@ class SpaceClient:
             raise ValueError(f"SpaceClient requires TaskContext, got {ctx!r}")
         self._ctx = ctx
 
-    def list_spaces(self, *, owner: Optional[str] = None) -> tuple[SpaceSpec, ...]:
+    def list_spaces(self, *, owner: Optional[str] = None) -> tuple[_space.SpaceSpec, ...]:
         """入owner->查空間清單->回SpaceSpec元組"""
         if owner is not None:
             require_pure_str(owner, "owner", non_empty=True)
-        out = self._ctx.call("core.space.list", {"owner": owner}, output_type=tuple[SpaceSpec, ...])
+        out = self._ctx.call("core.space.list", {"owner": owner}, output_type=tuple[_space.SpaceSpec, ...])
         return _unwrap_space_outcome(out)
 
-    def status(self, space_id: SpaceId | str) -> SpaceStatusSnapshot:
+    def status(self, space_id: SpaceId | str) -> _space.SpaceStatusSnapshot:
         """入sid->查空間狀態->回SpaceStatusSnapshot"""
         sid = _normalize_space_id_str(space_id)
-        out = self._ctx.call("core.space.status", {"space_id": sid}, output_type=SpaceStatusSnapshot)
+        out = self._ctx.call("core.space.status", {"space_id": sid}, output_type=_space.SpaceStatusSnapshot)
         return _unwrap_space_outcome(out)
 
-    def list_files(self, space_id: SpaceId | str, *, pattern: Optional[str] = None) -> tuple[SpaceFileEntry, ...]:
+    def list_files(self, space_id: SpaceId | str, *, pattern: Optional[str] = None) -> tuple[_space.SpaceFileEntry, ...]:
         """入sid與pattern->列空間檔案->回元組"""
         sid = _normalize_space_id_str(space_id)
         if pattern is not None:
@@ -1042,29 +1042,29 @@ class SpaceClient:
         out = self._ctx.call(
             "core.space.files",
             {"space_id": sid, "pattern": pattern},
-            output_type=tuple[SpaceFileEntry, ...],
+            output_type=tuple[_space.SpaceFileEntry, ...],
         )
         return _unwrap_space_outcome(out)
 
-    def diff(self, space_id: SpaceId | str, *, consumer: Optional[str] = None) -> SpaceDiffBatch:
+    def diff(self, space_id: SpaceId | str, *, consumer: Optional[str] = None) -> _space.SpaceDiffBatch:
         """入sid與consumer->讀增量差異->回批次"""
         sid = _normalize_space_id_str(space_id)
         eff_consumer = self._ctx.module_id.value if consumer is None else require_pure_str(consumer, "consumer", non_empty=True)
         out = self._ctx.call(
             "core.space.diff",
             {"space_id": sid, "consumer": eff_consumer},
-            output_type=SpaceDiffBatch,
+            output_type=_space.SpaceDiffBatch,
         )
         return _unwrap_space_outcome(out)
 
-    def scan(self, space_id: Optional[SpaceId | str] = None, *, force: bool = False) -> tuple[SpaceDiffBatch, ...]:
+    def scan(self, space_id: Optional[SpaceId | str] = None, *, force: bool = False) -> tuple[_space.SpaceDiffBatch, ...]:
         """入sid與force->觸發增量掃描->回批次元組"""
         sid = None if space_id is None else _normalize_space_id_str(space_id)
         require_pure_bool(force, "force")
         out = self._ctx.call(
             "core.space.scan",
             {"space_id": sid, "force": force},
-            output_type=tuple[SpaceDiffBatch, ...],
+            output_type=tuple[_space.SpaceDiffBatch, ...],
         )
         return _unwrap_space_outcome(out)
 
@@ -1079,9 +1079,9 @@ class SpaceClient:
         )
         return _unwrap_space_outcome(out)
 
-    def ack_cursor(self, batch: SpaceDiffBatch, *, consumer: Optional[str] = None) -> bool:
+    def ack_cursor(self, batch: _space.SpaceDiffBatch, *, consumer: Optional[str] = None) -> bool:
         """入batch與consumer->CAS確認->回bool或拋錯"""
-        if not isinstance(batch, SpaceDiffBatch):
+        if not isinstance(batch, _space.SpaceDiffBatch):
             raise ValueError(f"SpaceClient.ack_cursor requires SpaceDiffBatch, got {batch!r}")
         eff_consumer = self._ctx.module_id.value if consumer is None else require_pure_str(consumer, "consumer", non_empty=True)
         raw_out = self._ctx.call(
@@ -1104,10 +1104,10 @@ class SpaceClient:
                 return cast(bool, payload["acked"])
         raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Unexpected core.space.ack_cursor response: {val!r}")
 
-    def set_dynamic(self, name: str, spec: SpaceSpec) -> bool:
+    def set_dynamic(self, name: str, spec: _space.SpaceSpec) -> bool:
         """入name與spec->設動態空間->回bool或拋錯"""
         require_pure_str(name, "name", non_empty=True)
-        if not isinstance(spec, SpaceSpec):
+        if not isinstance(spec, _space.SpaceSpec):
             raise ValueError(f"SpaceClient.set_dynamic requires SpaceSpec, got {spec!r}")
         out = self._ctx.call(
             "core.space.set_dynamic",
@@ -1325,7 +1325,7 @@ class TaskContext(ABC):
 
     @property
     @abstractmethod
-    def vfs(self) -> ScopedVfs:
+    def vfs(self) -> _vfs.ScopedVfs:
         """入self->取受限VFS->回ScopedVfs"""
         ...
 
@@ -1352,7 +1352,7 @@ class TaskContext(ABC):
         ...
 
     @abstractmethod
-    def load_contributes(self) -> AggregatedContributes:
+    def load_contributes(self) -> _ctb.AggregatedContributes:
         """入self->載聚合擴充->回AggregatedContributes"""
         ...
 

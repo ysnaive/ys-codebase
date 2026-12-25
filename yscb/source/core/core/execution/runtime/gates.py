@@ -22,7 +22,7 @@ from core.execution.runtime.contracts import (
     SelfMutationScope, TaskExposure, TaskRouteSpec, WATCHER_TASK_ID,
 )
 from core.execution.runtime.coordinator import ResourceCoordinator
-from core.execution.runtime.services import resolve_active_call_tree_id
+from core.execution.runtime.context_vars import resolve_active_call_tree_id
 from core.execution.runtime.worker_pool import tier1_group_key_for
 from core.filesystem.fs import FileLock, resolve_contained_subpath
 from core.foundation.errors import CallCycleError, ErrorCode, ErrorDetail, TaskCancelledException, YscbError, safe_exception_summary

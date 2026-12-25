@@ -48,15 +48,17 @@ from core.execution.runtime.module_slot import (
     rt_active_slot_modules,
 )
 from core.execution.runtime.route_index import RouteIndexRegistry
-from core.execution.runtime.services import (
-    BoundLocaleDialect,
+from core.execution.runtime.context_vars import (
     InvocationCorrelationContext,
     active_invocation_correlation_scope,
     active_step_invocation_scope,
-    lookup_owner_locale_dialect,
     resolve_active_call_tree_id,
     resolve_active_correlation,
     resolve_active_profiler,
+)
+from core.execution.runtime.services import (
+    BoundLocaleDialect,
+    lookup_owner_locale_dialect,
 )
 from core.execution.runtime.step_host import (
     EquivCallContext, RawInvokeResult, StepExecutionEnv, StepHostRunner, WorkerCallbackBridge,

@@ -26,7 +26,7 @@ from core.execution.runtime.module_slot import (
     build_progress_task_path,
 )
 from core.execution.runtime.route_index import RouteIndexRegistry
-from core.execution.runtime.services import (
+from core.execution.runtime.context_vars import (
     InvocationCorrelationContext,
     active_cross_workspace_call_scope,
     active_invocation_correlation_scope,

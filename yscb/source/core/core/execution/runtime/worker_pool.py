@@ -34,13 +34,15 @@ from core.execution.runtime.contracts import (
     WorkerProcessSnapshot,
     WorkerRecycleRecord,
 )
+from core.execution.runtime.context_vars import (
+    active_step_invocation_scope,
+    resolve_active_call_tree_id,
+    resolve_active_profiler,
+)
 from core.execution.runtime.services import (
     BoundLocaleDialect,
     HOST_DIALECT_ENV_KEY,
-    active_step_invocation_scope,
     lookup_cold_workspace_dialect_state,
-    resolve_active_call_tree_id,
-    resolve_active_profiler,
     resolve_explicit_workspace_host_dialect,
 )
 from core.execution.runtime.coordinator import PriorityHandle, wait_on_event_with_cancel

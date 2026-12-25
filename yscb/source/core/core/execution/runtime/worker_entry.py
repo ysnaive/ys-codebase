@@ -40,12 +40,14 @@ from core.execution.runtime.module_slot import (
     build_progress_task_path,
     build_sdk_catalog_entries,
 )
-from core.execution.runtime.services import (
-    HOST_DIALECT_ENV_KEY,
+from core.execution.runtime.context_vars import (
     InvocationCorrelationContext,
     active_cross_workspace_call_scope,
     active_invocation_correlation_scope,
     active_step_invocation_scope,
+)
+from core.execution.runtime.services import (
+    HOST_DIALECT_ENV_KEY,
     build_default_module_services,
     build_worker_module_services_factory,
 )

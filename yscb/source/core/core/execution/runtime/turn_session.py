@@ -30,7 +30,8 @@ from core.execution.runtime.contracts import (
 )
 from core.execution.runtime.coordinator import PriorityHandle
 from core.execution.runtime.module_slot import LocalModuleSlotRegistry, ProtectedModuleLoader
-from core.execution.runtime.services import BoundLocaleDialect, InvocationCorrelationContext
+from core.execution.runtime.context_vars import InvocationCorrelationContext
+from core.execution.runtime.services import BoundLocaleDialect
 from core.execution.runtime.wire import ModuleSdkCatalogEntry
 from core.execution.runtime.worker_pool import OneShotVenvHost
 from core.foundation.errors import ErrorCode, ErrorDetail, YscbError

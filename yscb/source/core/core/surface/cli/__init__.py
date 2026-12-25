@@ -45,8 +45,8 @@ if TYPE_CHECKING:
         IndexedTaskEntry,
         ModuleTasksIndex,
         WorkspaceTasksIndexCache,
-        compile_tasks_index,
     )
+    from core.surface.cli.index_compiler import compile_tasks_index
     from core.surface.cli.parser import (
         CliCommandNode,
         CliRouteKind,
@@ -86,7 +86,7 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "TASKS_INDEX_SCHEMA_VERSION": "core.surface.cli.index",
         "WorkspaceTasksIndexCache": "core.surface.cli.index",
         "build_cli_command_tree": "core.surface.cli.parser",
-        "compile_tasks_index": "core.surface.cli.index",
+        "compile_tasks_index": "core.surface.cli.index_compiler",
         "compute_approval_args_hash": "core.surface.cli.approval",
         "detect_caller_environment": "core.surface.cli.caller_mode",
         "detect_caller_mode": "core.surface.cli.caller_mode",

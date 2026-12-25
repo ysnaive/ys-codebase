@@ -26,9 +26,11 @@ from core.execution.runtime import (
     CallerSurface,
     ClientRoutingPolicy,
     DEFAULT_CACHE_DIRNAME,
+    ExitCodeProvider,
     InvokeRequest,
     SecurityTier,
     TaskOutcome,
+    format_output,
     sanitize_caller_env,
 )
 from core.filesystem.fs import has_symlink_raw_path, is_symlink_or_reparse, read_json_dict, resolve_contained_subpath, try_resolve_contained_subpath
@@ -62,11 +64,7 @@ from core.foundation import (
     safe_exception_summary,
 )
 from core.metadata.config import ConfigStore, HostConfig, ReleaseUrgency, parse_locale_chain_tokens
-from core.metadata.contributes import (
-    ContributesAggregator,
-    core_builtin_extension_points,
-    discover_installed_manifests_map,
-)
+import core.metadata.contributes as _ctb
 from core.surface.cli.approval import ApprovalTokenStore, evaluate_security_gate
 from core.surface.cli.caller_mode import (
     CallerEnvironment,
@@ -96,7 +94,6 @@ from core.surface.cli.parser import (
     resolve_cli_invocation_with_tree,
 )
 from core.surface.cli.progress import CliProgressRenderer, stream_is_tty
-from core.surface.sdk import ExitCodeProvider
 
 CLI_DEFAULT_PROVIDER_URL: Final[str] = "https://raw.githubusercontent.com/ysnaive/ys-codebase/releases"
 CLI_DEFAULT_SELF_UPDATE_URL: Final[str] = "https://raw.githubusercontent.com/ysnaive/ys-codebase/releases/yscb.py"
@@ -399,13 +396,13 @@ def _resolve_effective_gated_allow_patterns(
                 )
             else:
                 allowed_mods = frozenset({CORE_MODULE_ID.value})
-        manifests_map = discover_installed_manifests_map(yscb_root)
+        manifests_map = _ctb.discover_installed_manifests_map(yscb_root)
         if allowed_mods is not None:
             manifests_map = {mid: mf for mid, mf in manifests_map.items() if mid.value in allowed_mods}
-        agg = ContributesAggregator(
+        agg = _ctb.ContributesAggregator(
             yscb_root=yscb_root,
             manifests=tuple(manifests_map.values()),
-            live_specs={CORE_MODULE_ID: core_builtin_extension_points()},
+            live_specs={CORE_MODULE_ID: _ctb.core_builtin_extension_points()},
         )
         core_agg = agg.aggregate(CORE_MODULE_ID, strict=False)
     except (OSError, ValueError, YscbError):
@@ -528,8 +525,6 @@ def _fallback_decode_output(
                     else 0
                 )
                 return (None, code_only)
-            from core.surface.sdk.advanced import format_output
-
             txt, code = format_output(typed_val)
             return (txt, code if isinstance(typed_val, ExitCodeProvider) else 0)
         except (TypeError, ValueError, YscbError):
