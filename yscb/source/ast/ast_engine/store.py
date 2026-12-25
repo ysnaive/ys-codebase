@@ -1274,7 +1274,7 @@ class AstStore:
                         fn_short = cl.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
                         cand_names.add(fn_short)
                         dirty_field_type_names.add(fn_short)
-            for e in rec.raw_edges:
+            for e in (rec.outgoing_edges or rec.raw_edges):
                 raw_e = e.target_expr.strip().replace("?.", ".").replace("->", ".")
                 cl = _strip_generics_for_lookup(raw_e)
                 if e.kind == EdgeKind.REFERENCES and ("/" in raw_e or "#" in raw_e):

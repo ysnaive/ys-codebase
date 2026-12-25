@@ -749,6 +749,88 @@ class TestL1StoreAndLinkerPerf(LogicalTestFixture):
         picked_ord2 = _apply_ordinal_and_params(cands, parse_selector("f#2"))
         self.assertEqual([c[0].id for c in picked_ord2], ["f.py::f(str)"])
 
+    def test_w5_load_body_only_context_reads_outgoing_edges(self) -> None:
+        """Verify W5-BUG-01: load_body_only_context inspects outgoing_edges when raw_edges is empty."""
+        from ast_engine.linker import run_body_only_link
+        from ast_engine.models import RelationEdge
+
+        reg = GrammarRegistry.from_contributes(
+            AstContributesSpec(
+                languages={
+                    "python": LanguageSpec(name="Python", extensions=(".py",), grammar="tree_sitter_python"),
+                    "markdown": LanguageSpec(name="Markdown", extensions=(".md",), is_code_domain=False, grammar="builtin_markdown"),
+                }
+            )
+        )
+        conn = sqlite3.connect(":memory:")
+        try:
+            for mig in AST_SCHEMA_MIGRATIONS:
+                for stmt in mig.sql_statements:
+                    conn.execute(stmt)
+            sp = Span(0, 10, 1, 0, 1, 10)
+            conn.executemany(
+                "INSERT INTO files (file_path, space_key, language, is_code_domain, content_hash, decl_sig_hash, "
+                "semantic_hash, is_barrel, module_doc_summary, exported_json, raw_imports_json, file_gen, updated_at_ns) "
+                "VALUES (?, '/source', ?, ?, 'h', 'd', 's', 0, '', '[]', '[]', 1, 1)",
+                [("docs/spec.md", "markdown", 0), ("svc.py", "python", 1)],
+            )
+            conn.executemany(
+                "INSERT INTO symbols (symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language, "
+                "is_code_domain, visibility, is_exported, is_partial, start_byte, end_byte, start_line, start_col, "
+                "end_line, end_col, line_count, doc_summary, semantic_hash, detail_json) "
+                "VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, 'public', 1, 0, 0, 10, 1, 0, 1, 10, 1, '', '', NULL)",
+                [
+                    ("docs/spec.md::Overview", "docs/spec.md", None, "Overview", "Overview", "heading", "markdown", 0),
+                    ("svc.py::Service", "svc.py", None, "Service", "Service", "class", "python", 1),
+                    ("svc.py::Service.run", "svc.py", "svc.py::Service", "run", "Service.run", "method", "python", 1),
+                    ("svc.py::helper_fn", "svc.py", None, "helper_fn", "helper_fn", "function", "python", 1),
+                ],
+            )
+            conn.commit()
+
+            class _MemTx:
+                def query_all(self, sql: str, params: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
+                    return conn.execute(sql, params).fetchall()
+
+            store = AstStore(None)  # type: ignore[arg-type]
+            md_rec = LinkFileRecord(
+                "docs/guide.md", "/source", "markdown", False, False, "hg", (), (),
+                (),
+                raw_edges=(),
+                outgoing_edges=(
+                    RelationEdge("docs/guide.md::__file__", "./spec.md#Overview", EdgeKind.REFERENCES, sp),
+                    RelationEdge("docs/guide.md::__file__", "Service.run", EdgeKind.REFERENCES, sp),
+                ),
+            )
+            code_rec = LinkFileRecord(
+                "caller.py", "/source", "python", True, False, "hc", (), (),
+                (
+                    LinkSymbolHeader(
+                        "caller.py::main", "caller.py", None, "main", "main", (), "function", "python",
+                        True, "public", True, False, sp,
+                    ),
+                ),
+                raw_edges=(),
+                outgoing_edges=(
+                    RelationEdge("caller.py::main", "helper_fn", EdgeKind.CALLS, sp, arg_count=0),
+                ),
+            )
+            dirty = {"docs/guide.md": md_rec, "caller.py": code_rec}
+            ctx_files, ctx_bindings, peers, pair_decls = store.load_body_only_context(_MemTx(), dirty)  # type: ignore[arg-type]
+            self.assertIn("docs/spec.md", ctx_files)
+            self.assertIn("svc.py", ctx_files)
+            edges = run_body_only_link(
+                frozenset(dirty.keys()), ctx_files, ctx_bindings, reg,
+                preloaded_partial_peers=peers, preloaded_pair_decls=pair_decls,
+            )
+            md_by_expr = {e.target_expr: e for e in edges["docs/guide.md"]}
+            self.assertEqual(md_by_expr["./spec.md#Overview"].target_id, "docs/spec.md::Overview")
+            self.assertEqual(md_by_expr["Service.run"].target_id, "svc.py::Service.run")
+            code_by_expr = {e.target_expr: e for e in edges["caller.py"]}
+            self.assertEqual(code_by_expr["helper_fn"].target_id, "svc.py::helper_fn")
+        finally:
+            conn.close()
+
 
 def _configure_test_ast_space(yscb_root: Path) -> None:
     import json as _json

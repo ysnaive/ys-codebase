@@ -161,30 +161,6 @@ def _extract_sig_param_types(signature: str, arg_count: int) -> Optional[tuple[s
     return tuple(out)
 
 
-def _split_top_level_commas(text: str) -> tuple[str, ...]:
-    parts: list[str] = []
-    cur: list[str] = []
-    depth = 0
-    for ch in text:
-        if ch in "([<{":
-            depth += 1
-            cur.append(ch)
-        elif ch in ")]>}":
-            depth = max(0, depth - 1)
-            cur.append(ch)
-        elif ch == "," and depth == 0:
-            seg = " ".join("".join(cur).split())
-            if seg:
-                parts.append(seg)
-            cur = []
-        else:
-            cur.append(ch)
-    tail = " ".join("".join(cur).split())
-    if tail:
-        parts.append(tail)
-    return tuple(parts)
-
-
 def _callable_matches_param_types(node: SymbolNode, want_types: tuple[str, ...]) -> bool:
     if node.kind not in _METHOD_KINDS or not isinstance(node.detail, CallableDetail):
         return False
@@ -197,7 +173,7 @@ def _callable_matches_param_types(node: SymbolNode, want_types: tuple[str, ...])
     if id_body.endswith(")") and "(" in id_body:
         lpar = id_body.rfind("(")
         inner = id_body[lpar + 1 : -1].strip()
-        id_types = () if not inner else _split_top_level_commas(inner)
+        id_types = () if not inner else tuple(" ".join(p.split()) for p in split_top_level_params(inner))
         return id_types == norm_want
     sig_types = _extract_sig_param_types(node.detail.signature, node.detail.arg_count)
     if sig_types is None:
