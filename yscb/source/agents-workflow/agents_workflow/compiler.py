@@ -1017,6 +1017,17 @@ def _revalidate_compile_entry(ctx: TaskContext, entry: _CachedBundleEntry) -> bo
     return True
 
 
+def _canonical_json(val: object) -> str:
+    """Serialize nested Mapping/list/tuple JSON trees canonically (treating mappingproxy==dict, tuple==list)."""
+    return json.dumps(
+        val,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=lambda o: dict(o) if isinstance(o, Mapping) else repr(o),
+    )
+
+
 def _is_donor_metadata_equivalent(
     ctx: TaskContext,
     base_state: _LoadedPackagingState,
@@ -1030,13 +1041,13 @@ def _is_donor_metadata_equivalent(
         inst_ctb = json.loads(vfs_read_text_cached(ctx, SemanticUri("module", f"{d_mod}/contributes/agents-workflow.json")))
     except (FileNotFoundError, ValueError, YscbError, OSError):
         return False
-    if inst_ctb != donor_overlay.raw_contributes:
+    if _canonical_json(inst_ctb) != _canonical_json(donor_overlay.raw_contributes):
         return False
     try:
         inst_ti = json.loads(vfs_read_text_cached(ctx, SemanticUri("module", f"{d_mod}/tasks.index.json")))
     except (FileNotFoundError, ValueError, YscbError, OSError):
         return False
-    if inst_ti != donor_overlay.donor_tasks_index:
+    if _canonical_json(inst_ti) != _canonical_json(donor_overlay.donor_tasks_index):
         return False
     remapped = DonorCompileOverlay(
         module_id=d_mod,
@@ -1044,7 +1055,19 @@ def _is_donor_metadata_equivalent(
         raw_contributes=donor_overlay.raw_contributes,
         donor_tasks_index=donor_overlay.donor_tasks_index,
     )
-    return _merge_donor_overlay(base_state, remapped) == base_state
+    merged = _merge_donor_overlay(base_state, remapped)
+    if (
+        merged.skills != base_state.skills
+        or merged.standards != base_state.standards
+        or merged.templates != base_state.templates
+        or merged.tokens != base_state.tokens
+        or merged.macros != base_state.macros
+        or merged.targets != base_state.targets
+    ):
+        return False
+    base_own_inserts = [ins for ins, own in zip(base_state.inserts, base_state.insert_owners) if own == d_mod]
+    merged_own_inserts = [ins for ins, own in zip(merged.inserts, merged.insert_owners) if own == d_mod]
+    return base_own_inserts == merged_own_inserts
 
 
 def _verify_donor_source_matches_module_deps(

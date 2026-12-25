@@ -171,6 +171,49 @@ class TestMacroParserLogic(LogicalTestFixture):
         added_dirs = {"module.source://demo/skills/s1/references": ("new_ref.md",)}
         self.assertFalse(_verify_donor_source_matches_module_deps(_Ctx(_MemVfs(base_texts, base_blobs, added_dirs)), overlay, deps))
 
+        # Verify _is_donor_metadata_equivalent handles MappingProxyType/tuple tasks_index and multi-module insert ordering
+        from types import MappingProxyType
+        from yscb.agents_workflow.sdk import InsertSpec
+        from agents_workflow.compiler import _LoadedPackagingState, _is_donor_metadata_equivalent
+
+        raw_ctb = {
+            "inserts": [{"token": "T1", "mode": "below", "const": "demo-line"}],
+        }
+        raw_ti = {"tasks": [{"task_id": "demo.run", "cli": ["run"]}]}
+        frozen_ti = MappingProxyType({"tasks": (MappingProxyType({"task_id": "demo.run", "cli": ("run",)}),)})
+        meta_texts = {
+            "module://demo/contributes/agents-workflow.json": json.dumps(raw_ctb),
+            "module://demo/tasks.index.json": json.dumps(raw_ti),
+        }
+        base_state = _LoadedPackagingState(
+            skills={},
+            standards={},
+            templates={},
+            tokens={},
+            inserts=(
+                InsertSpec(token="T1", mode="below", const="demo-line"),
+                InsertSpec(token="T1", mode="below", const="other-line"),
+            ),
+            insert_owners=("demo", "other"),
+            macros={},
+            targets={},
+        )
+        eq_overlay = DonorCompileOverlay(
+            module_id="demo",
+            source_root_uri="module.source://demo",
+            raw_contributes=raw_ctb,
+            donor_tasks_index=frozen_ti,
+        )
+        self.assertTrue(_is_donor_metadata_equivalent(_Ctx(_MemVfs(meta_texts, {}, {})), base_state, eq_overlay))
+        changed_ti = MappingProxyType({"tasks": (MappingProxyType({"task_id": "demo.other", "cli": ("other",)}),)})
+        diff_overlay = DonorCompileOverlay(
+            module_id="demo",
+            source_root_uri="module.source://demo",
+            raw_contributes=raw_ctb,
+            donor_tasks_index=changed_ti,
+        )
+        self.assertFalse(_is_donor_metadata_equivalent(_Ctx(_MemVfs(meta_texts, {}, {})), base_state, diff_overlay))
+
 
 class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
     """End-to-end sandbox tests for 2-stage compilation, multi-host release, soft-unmerge, and gates."""
