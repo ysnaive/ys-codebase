@@ -4237,6 +4237,9 @@ class TestVfsStorageSpace(LogicalTestFixture):
     def test_residual_wal_checkpoint_and_worker_signal_diagnostics(self) -> None:
         _verify_residual_wal_checkpoint_and_worker_signal_diagnostics(self.temp_dir)
 
+    def test_module_source_space_includes_source_core_while_gitignore_and_readonly_block(self) -> None:
+        _verify_module_source_space_includes_source_core(self.temp_dir)
+
 
 def _verify_readonly_policy_preserves_posix_exec_bits(base_root: Path) -> None:
     ro_dir = base_root / "ro_exec_bits"
@@ -4783,3 +4786,53 @@ def _verify_residual_wal_checkpoint_and_worker_signal_diagnostics(base_root: Pat
         check("SIGBUS" in (annotated.error_message or ""), f"Missing SIGBUS label: {annotated}")
     ok_out = RemoteCallOutcome(was_accepted=True, transport_lost=False, error_message="ok")
     check(_annotate_transport_lost_outcome(_FakeHandle(sig_num), ok_out) is ok_out, "Non-transport_lost outcome must pass through unchanged")
+
+
+def _verify_module_source_space_includes_source_core(base_root: Path) -> None:
+    fx = _provision_vfs_hub(base_root / "mod_src_core_case")
+    core_sample = fx.yscb_root.path / "source" / "core" / "sample_core.py"
+    other_sample = fx.yscb_root.path / "source" / "dev" / "sample_dev.py"
+    core_sample.parent.mkdir(parents=True, exist_ok=True)
+    other_sample.parent.mkdir(parents=True, exist_ok=True)
+    core_sample.write_text("x = 1\n", encoding="utf-8")
+    other_sample.write_text("y = 2\n", encoding="utf-8")
+    core_hp = HostPath(core_sample)
+    other_hp = HostPath(other_sample)
+
+    with ModuleDatabase(fx.hub.for_kernel(), "storage.local://core/space/mod_src_core.db") as sp_db:
+        expect_yscb_code(
+            lambda: SpaceRegistry(
+                fx.hub.for_kernel(),
+                sp_db,
+                static_specs=(
+                    SpaceSpec(
+                        space_id=SpaceId("alpha", "readonly"),
+                        entries=(SemanticUri.parse("module.source://"),),
+                        include=("*",),
+                    ),
+                ),
+            ),
+            ErrorCode.ACCESS_DENIED,
+        )
+        reg = SpaceRegistry(
+            fx.hub.for_kernel(),
+            sp_db,
+            static_specs=(
+                SpaceSpec(
+                    space_id=SpaceId("project", "module_source"),
+                    entries=(SemanticUri.parse("module.source://"),),
+                    include=("*",),
+                ),
+                SpaceSpec(
+                    space_id=SpaceId("project", "gitignore"),
+                    entries=(SemanticUri.parse("module.source://"),),
+                    include=("*",),
+                ),
+            ),
+        )
+        scanner = SpaceScanner(reg, sp_db)
+        scanner.scan(SpaceId("project", "module_source"))
+        ms_files = {str(e.abs_path) for e in reg.iter_files(SpaceId("project", "module_source"))}
+        check(str(core_hp) in ms_files and str(other_hp) in ms_files, f"project/module_source must include source/core: {ms_files}")
+        check(reg.match_path(SpaceId("project", "module_source"), core_hp).matched, "match_path() must accept source/core in project/module_source")
+        check(not reg.match_path(SpaceId("project", "gitignore"), core_hp).matched, "gitignore space must still block source/core")

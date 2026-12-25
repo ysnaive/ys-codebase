@@ -37,6 +37,7 @@ from core.filesystem.space.rules import (
     spc_compute_rel_str,
     spc_extract_embedded_rule_uri,
     spc_is_control_plane_reserved_path,
+    spc_is_foreign_yscb_subtree,
     spc_normalize_space_id,
     spc_sort_owner_keys,
 )
@@ -620,45 +621,6 @@ def _build_fast_control_roots(control_roots: SpcControlPlaneRoots) -> _SpcFastCo
     )
 
 
-def _fast_is_foreign_yscb_subtree(
-    rel_yscb: str,
-    owner: str,
-    *,
-    is_readonly_space: bool,
-    authorized_schemes: frozenset[str],
-) -> bool:
-    """判定非 'core' 於 rel_yscb 是否觸及他模組私有區或唯讀禁鎖子樹，無 I/O -> 越界回傳 True。"""
-    if owner == "core":
-        return False
-    parts = [p for p in rel_yscb.split("/") if p]
-    if not parts:
-        return True
-    area = parts[0].lower()
-    sub_owner = parts[1] if len(parts) >= 2 else ""
-    if area in ("config.local", "storage.local"):
-        if owner in ("", "project") or not sub_owner or sub_owner != owner:
-            return True
-    elif area == ".cache":
-        if is_readonly_space and owner in ("", "project"):
-            return True
-        if owner not in ("", "project") and (not sub_owner or sub_owner != owner):
-            return True
-    elif area == "config":
-        if is_readonly_space:
-            return True
-        if owner not in ("", "project") and (not sub_owner or sub_owner != owner):
-            return True
-    elif area == "storage":
-        if is_readonly_space and (owner in ("", "project") or not sub_owner or sub_owner != owner):
-            return True
-    elif area == "source":
-        if is_readonly_space and ("module.source" not in authorized_schemes) and (
-            owner in ("", "project") or not sub_owner or sub_owner != owner
-        ):
-            return True
-    return False
-
-
 def _fast_is_control_plane_reserved(
     cand_posix: str,
     cand_norm: str,
@@ -668,6 +630,7 @@ def _fast_is_control_plane_reserved(
     entry_under_yscb: bool,
     owner: Optional[str],
     is_readonly_space: bool,
+    allow_source_core_read: bool = False,
 ) -> bool:
     """以預計算字串前綴判定候選路徑是否屬控制面保留區（等價 spc_is_control_plane_reserved_path），無 I/O -> 回傳 bool。"""
     if roots.yscb is not None:
@@ -696,12 +659,15 @@ def _fast_is_control_plane_reserved(
                 norm_second = rest_rel if slash2 == -1 else rest_rel[:slash2]
                 two_seg = f"{norm_first}/{norm_second}"
                 if two_seg in _FAST_YSCB_PROTECTED_TWO_SEG:
-                    if not (is_readonly_space and ("module.source" in owner_auth) and two_seg == "source/core"):
+                    allow_sc = (is_readonly_space and ("module.source" in owner_auth)) or (
+                        allow_source_core_read and not is_readonly_space
+                    )
+                    if not (allow_sc and two_seg == "source/core"):
                         return True
             if norm_rel == "":
                 if not is_flat_or_sub_proj:
                     return True
-            elif owner is not None and _fast_is_foreign_yscb_subtree(
+            elif owner is not None and spc_is_foreign_yscb_subtree(
                 rel_yscb,
                 owner,
                 is_readonly_space=is_readonly_space,
@@ -1710,6 +1676,7 @@ def _matches_space_fast_walked(
             entry_under_yscb=res_ent.under_yscb,
             owner=sid.owner,
             is_readonly_space=(sid.name == "readonly"),
+            allow_source_core_read=(sid.name not in ("readonly", "gitignore") and res_ent.uri.scheme == "module.source"),
         ):
             continue
         cand_prefixes.append(ent_pfx)
@@ -1838,6 +1805,7 @@ def _walk_own_entries(
     """接收編譯空間、編譯映射、預計算根前綴與可選 CancellationToken -> 鎖外以 lstat/scandir 探索入口、拒連結、隔保留區並執行自身與 neg_compose 剪枝 -> 回傳去重 SpcScanFileEntry 列表。"""
     owner = compiled.spec.space_id.owner
     is_ro = compiled.spec.space_id.name == "readonly"
+    is_gi = compiled.spec.space_id.name == "gitignore"
     enforce_cp_carveout = owner != "core"
     valid_entries: list[_SpcWalkEntry] = []
     for res_ent in compiled.resolved_entries:
@@ -1896,6 +1864,7 @@ def _walk_own_entries(
             if enforce_cp_carveout and _fast_is_control_plane_reserved(
                 ent_posix, ent_norm, ent.name, fast_roots,
                 entry_under_yscb=ent.under_yscb, owner=owner, is_readonly_space=is_ro,
+                allow_source_core_read=(not is_ro and not is_gi and ent.uri.scheme == "module.source"),
             ):
                 continue
             best_ent = ent if single_entry else _select_deepest_walk_entry(ent_posix, ent_norm, ent, valid_entries)
@@ -1930,6 +1899,7 @@ def _walk_own_entries(
         if enforce_cp_carveout and _fast_is_control_plane_reserved(
             ent_posix, ent_norm, ent.name, fast_roots,
             entry_under_yscb=ent.under_yscb, owner=owner, is_readonly_space=is_ro,
+            allow_source_core_read=(not is_ro and not is_gi and ent.uri.scheme == "module.source"),
         ):
             continue
         root_dir_coords = _fast_build_candidate_coords(
@@ -2004,6 +1974,7 @@ def _walk_own_entries(
                     elif _fast_is_control_plane_reserved(
                         child_posix, child_norm, d_name, fast_roots,
                         entry_under_yscb=best_ent.under_yscb, owner=owner, is_readonly_space=is_ro,
+                        allow_source_core_read=(not is_ro and not is_gi and best_ent.uri.scheme == "module.source"),
                     ):
                         continue
                 if is_sub_dir:
@@ -2270,6 +2241,7 @@ def _matches_space_fast_recursive(
                 entry_under_yscb=res_ent.under_yscb,
                 owner=sid.owner,
                 is_readonly_space=(sid.name == "readonly"),
+                allow_source_core_read=(sid.name not in ("readonly", "gitignore") and res_ent.uri.scheme == "module.source"),
             ):
                 continue
             cand_prefixes.append(ent_pfx)
@@ -2383,7 +2355,14 @@ def _explain_space_match_recursive(
         filtered_cands = [
             (u, h)
             for (u, h) in cand_entries
-            if not spc_is_control_plane_reserved_path(target_abs, control_roots, entry_hp=h, owner=sid.owner, is_readonly_space=(sid.name == 'readonly'))
+            if not spc_is_control_plane_reserved_path(
+                target_abs,
+                control_roots,
+                entry_hp=h,
+                owner=sid.owner,
+                is_readonly_space=(sid.name == "readonly"),
+                allow_source_core_read=(sid.name not in ("readonly", "gitignore") and u.scheme == "module.source"),
+            )
         ]
         if len(filtered_cands) != len(cand_entries):
             saw_ignored_segment = True
@@ -3415,7 +3394,14 @@ def _resolve_candidates_in_space(
     for cand_hp, ent_uri, ent_hp in own_cands:
         if cand_hp in seen_hps or is_atomic_staging_filename(cand_hp.path.name):
             continue
-        if sid.owner != "core" and spc_is_control_plane_reserved_path(cand_hp, snap.control_roots, entry_hp=ent_hp, owner=sid.owner, is_readonly_space=(sid.name == "readonly")):
+        if sid.owner != "core" and spc_is_control_plane_reserved_path(
+            cand_hp,
+            snap.control_roots,
+            entry_hp=ent_hp,
+            owner=sid.owner,
+            is_readonly_space=(sid.name == "readonly"),
+            allow_source_core_read=(sid.name not in ("readonly", "gitignore") and ent_uri.scheme == "module.source"),
+        ):
             continue
         raw_c = str(cand_hp)
         if is_symlink_or_reparse(raw_c):

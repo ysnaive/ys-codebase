@@ -1009,7 +1009,7 @@ _SPC_YSCB_PROTECTED_SUBTREES: tuple[str, ...] = (
 )
 
 
-def _spc_is_foreign_yscb_subtree(
+def spc_is_foreign_yscb_subtree(
     rel_yscb: str,
     owner: str,
     *,
@@ -1055,6 +1055,7 @@ def spc_is_control_plane_reserved_path(
     entry_hp: Optional[HostPath] = None,
     owner: Optional[str] = None,
     is_readonly_space: bool = False,
+    allow_source_core_read: bool = False,
 ) -> bool:
     """檢查 cand_hp 是否落於受保護 yscb 子樹、暫存項、他模組區、控制檔、proj_root/.gitignore 或 .git；回傳 bool。"""
     cand_p = cand_hp.path
@@ -1077,7 +1078,9 @@ def spc_is_control_plane_reserved_path(
                 return True
             norm_rel = rel_yscb.lower()
             norm_first = norm_rel.split("/", 1)[0]
-            allow_source_core = is_readonly_space and ("module.source" in owner_auth)
+            allow_source_core = (is_readonly_space and ("module.source" in owner_auth)) or (
+                allow_source_core_read and not is_readonly_space
+            )
             if norm_first.startswith((".staging_", ".tmp_")) or any(
                 (not (allow_source_core and pfx == "source/core"))
                 and (norm_rel == pfx or norm_rel.startswith(f"{pfx}/"))
@@ -1087,7 +1090,7 @@ def spc_is_control_plane_reserved_path(
             if norm_rel == "":
                 if not is_flat_or_sub_proj:
                     return True
-            elif owner is not None and _spc_is_foreign_yscb_subtree(
+            elif owner is not None and spc_is_foreign_yscb_subtree(
                 rel_yscb,
                 owner,
                 is_readonly_space=is_readonly_space,
