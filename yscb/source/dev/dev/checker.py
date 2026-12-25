@@ -1003,7 +1003,117 @@ def _load_validated_policy(ctx: TaskContext, check_config: Optional[CheckConfig]
     return _ValidatedCheckPolicy(overrides=overrides, severities=severities)
 
 
-_PY_AUDIT_CACHE_MAX_ENTRIES: Final[int] = 512
+_PY_AUDIT_CACHE_MAX_ENTRIES: Final[int] = 2048
+_PY_AUDIT_DISK_CACHE_URI: Final[str] = "cache://dev/py_audit_cache.json"
+_PY_AUDIT_DISK_CACHE_VERSION: Final[int] = 1
+_PY_AUDIT_ENGINE_URIS: Final[tuple[str, ...]] = (
+    "module://dev/dev/ast_rules.py",
+    "module://dev/dev/checker.py",
+    "module://dev/dev/discovery.py",
+)
+
+
+def _compute_py_audit_engine_fp(ctx: TaskContext) -> Optional[str]:
+    """雜湊 dev 靜態規則引擎源碼以作為磁碟快取版本戳；不支援時回傳 None。"""
+    h = hashlib.blake2b(digest_size=16)
+    h.update(f"rules:{len(KNOWN_RULE_IDS)}\n".encode("utf-8"))
+    for uri in _PY_AUDIT_ENGINE_URIS:
+        try:
+            raw = ctx.vfs.read_bytes(uri)
+        except (OSError, YscbError):
+            return None
+        h.update(uri.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(raw)
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def _py_audit_disk_key(cache_key: tuple[object, ...]) -> str:
+    """將記憶體快取元組正規化為穩定短雜湊鍵。"""
+    norm: list[object] = []
+    for item in cache_key:
+        if isinstance(item, (frozenset, set)):
+            norm.append(sorted(str(x) for x in item))
+        else:
+            norm.append(item)
+    raw = json.dumps(norm, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.blake2b(raw.encode("utf-8"), digest_size=16).hexdigest()
+
+
+def _load_py_audit_disk_cache(
+    ctx: TaskContext,
+    engine_fp: Optional[str],
+) -> dict[str, tuple[CheckFinding, ...]]:
+    """從 cache://dev/py_audit_cache.json 讀取同版本規則引擎之靜態檢查快取。"""
+    if not engine_fp:
+        return {}
+    try:
+        raw_txt = ctx.vfs.read_text(_PY_AUDIT_DISK_CACHE_URI)
+    except (OSError, YscbError):
+        return {}
+    try:
+        doc = json.loads(raw_txt)
+    except ValueError:
+        return {}
+    if (
+        not isinstance(doc, Mapping)
+        or doc.get("schema_version") != _PY_AUDIT_DISK_CACHE_VERSION
+        or doc.get("engine_fp") != engine_fp
+    ):
+        return {}
+    raw_entries = doc.get("entries")
+    if not isinstance(raw_entries, Mapping):
+        return {}
+    loaded: dict[str, tuple[CheckFinding, ...]] = {}
+    for k, v in raw_entries.items():
+        if not isinstance(k, str) or not isinstance(v, list):
+            continue
+        items: list[CheckFinding] = []
+        valid = True
+        for row in v:
+            if (
+                isinstance(row, list)
+                and len(row) == 4
+                and isinstance(row[0], str)
+                and isinstance(row[1], str)
+                and isinstance(row[2], str)
+                and isinstance(row[3], int)
+                and not isinstance(row[3], bool)
+            ):
+                items.append(CheckFinding(row[0], row[1], row[2], row[3]))
+            else:
+                valid = False
+                break
+        if valid:
+            loaded[k] = tuple(items)
+    return loaded
+
+
+def _save_py_audit_disk_cache(
+    ctx: TaskContext,
+    engine_fp: Optional[str],
+    entries: Mapping[str, tuple[CheckFinding, ...]],
+) -> None:
+    """將有界靜態檢查快取原子寫回 cache://dev/py_audit_cache.json（失敗靜默容忍）。"""
+    if not engine_fp:
+        return
+    trimmed_keys = list(entries.keys())[-_PY_AUDIT_CACHE_MAX_ENTRIES:]
+    payload = {
+        "schema_version": _PY_AUDIT_DISK_CACHE_VERSION,
+        "engine_fp": engine_fp,
+        "entries": {
+            k: [[f.rule_id, f.category, f.message, f.line] for f in entries[k]]
+            for k in trimmed_keys
+        },
+    }
+    try:
+        ctx.vfs.write_text(
+            _PY_AUDIT_DISK_CACHE_URI,
+            json.dumps(payload, separators=(",", ":"), ensure_ascii=False),
+        )
+    except (OSError, YscbError):
+        pass
 
 
 def check_single_module(
@@ -1018,6 +1128,8 @@ def check_single_module(
     shared_top_names_cache: Optional[dict[str, frozenset[str]]] = None,
     shared_schema_cache: Optional[dict[str, Optional[Mapping[str, object]]]] = None,
     py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]] = None,
+    py_audit_disk_cache: Optional[dict[str, tuple[CheckFinding, ...]]] = None,
+    py_audit_disk_dirty: Optional[list[bool]] = None,
     preloaded_validators: Optional[tuple[CheckValidatorContribution, ...]] = None,
 ) -> ModuleCheckReport:
     """針對單一源碼模組執行六大類別（MANIFEST/STRUCTURE/IMPORT/QUALITY/ISOLATION/CONTRACT）合規檢查（零對象特判）。"""
@@ -1191,7 +1303,8 @@ def check_single_module(
         is_test_dir = bool(parts) and parts[0] == "tests"
         is_test_unit = is_test_dir and parts[-1].startswith("test_")
         cache_key: Optional[tuple[object, ...]] = None
-        if py_audit_cache is not None:
+        disk_key: Optional[str] = None
+        if py_audit_cache is not None or py_audit_disk_cache is not None:
             content_sig = hashlib.blake2b(raw_bytes, digest_size=16).hexdigest()
             if is_test_dir:
                 cache_key = ("test", rel_posix, is_test_unit, content_sig)
@@ -1207,7 +1320,14 @@ def check_single_module(
                     sibling_pkgs,
                     declared_pip_pkgs,
                 )
-            cached_findings = py_audit_cache.get(cache_key)
+            cached_findings = py_audit_cache.get(cache_key) if py_audit_cache is not None else None
+            if cached_findings is None and py_audit_disk_cache is not None:
+                disk_key = _py_audit_disk_key(cache_key)
+                cached_findings = py_audit_disk_cache.get(disk_key)
+                if cached_findings is not None and py_audit_cache is not None:
+                    if len(py_audit_cache) >= _PY_AUDIT_CACHE_MAX_ENTRIES:
+                        py_audit_cache.clear()
+                    py_audit_cache[cache_key] = cached_findings
             if cached_findings is not None:
                 for finding in cached_findings:
                     _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
@@ -1243,10 +1363,18 @@ def check_single_module(
                     declared_pip_pkgs=declared_pip_pkgs,
                 )
                 file_findings.extend(audit_python_source(raw_text, tree, audit_ctx))
-        if py_audit_cache is not None and cache_key is not None:
-            if len(py_audit_cache) >= _PY_AUDIT_CACHE_MAX_ENTRIES:
-                py_audit_cache.clear()
-            py_audit_cache[cache_key] = tuple(file_findings)
+        if cache_key is not None:
+            findings_tuple = tuple(file_findings)
+            if py_audit_cache is not None:
+                if len(py_audit_cache) >= _PY_AUDIT_CACHE_MAX_ENTRIES:
+                    py_audit_cache.clear()
+                py_audit_cache[cache_key] = findings_tuple
+            if py_audit_disk_cache is not None:
+                eff_disk_key = disk_key if disk_key is not None else _py_audit_disk_key(cache_key)
+                if py_audit_disk_cache.get(eff_disk_key) != findings_tuple:
+                    py_audit_disk_cache[eff_disk_key] = findings_tuple
+                    if py_audit_disk_dirty is not None:
+                        py_audit_disk_dirty[0] = True
         for finding in file_findings:
             _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
 
@@ -1383,6 +1511,11 @@ def check_modules(
     validated_policy = _ValidatedCheckPolicy(overrides=overrides, severities=severities)
     discovered = discover_source_modules(ctx)
     sibling_set = frozenset(discovered)
+    engine_fp = _compute_py_audit_engine_fp(ctx) if py_audit_cache is not None else None
+    disk_cache: Optional[dict[str, tuple[CheckFinding, ...]]] = (
+        _load_py_audit_disk_cache(ctx, engine_fp) if engine_fp is not None else None
+    )
+    disk_dirty: list[bool] = [False]
 
     if req.all:
         if not discovered:
@@ -1422,6 +1555,8 @@ def check_modules(
                     shared_top_names_cache=shared_top_cache,
                     shared_schema_cache=shared_sc_cache,
                     py_audit_cache=py_audit_cache,
+                    py_audit_disk_cache=disk_cache,
+                    py_audit_disk_dirty=disk_dirty,
                     preloaded_validators=preloaded_vals,
                 )
             )
@@ -1437,6 +1572,8 @@ def check_modules(
             launcher_rep = check_workspace_launcher(ctx, policy=validated_policy, strict=req.strict)
             if launcher_rep is not None:
                 reports.append(launcher_rep)
+        if disk_cache is not None and disk_dirty[0]:
+            _save_py_audit_disk_cache(ctx, engine_fp, disk_cache)
         ctx.report_progress(
             ProgressEvent(
                 phase="check",
@@ -1463,5 +1600,9 @@ def check_modules(
         check_config=check_cfg,
         validated_policy=validated_policy,
         py_audit_cache=py_audit_cache,
+        py_audit_disk_cache=disk_cache,
+        py_audit_disk_dirty=disk_dirty,
     )
+    if disk_cache is not None and disk_dirty[0]:
+        _save_py_audit_disk_cache(ctx, engine_fp, disk_cache)
     return CheckModuleOutput(reports=(rep,), strict=req.strict)
