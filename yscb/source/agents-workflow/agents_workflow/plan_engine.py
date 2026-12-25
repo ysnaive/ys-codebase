@@ -707,8 +707,13 @@ def run_plan_new(ctx: TaskContext, req: PlanNewInput) -> PlanMutationOutput:
     )
 
 
-def run_plan_add(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutationOutput:
-    """Append flattened workflow step(s) to the tail of the plan ledger."""
+def _mutate_plan_steps(
+    ctx: TaskContext,
+    req: PlanMutateStepsInput,
+    *,
+    mode: Literal["add", "insert"],
+) -> PlanMutationOutput:
+    """Append or insert flattened workflow steps into the target plan ledger."""
     if not req.nodes:
         raise YscbError(ErrorCode.CONFIG_INVALID, "At least one workflow step or workflow reference is required.")
     aw_cfg = ctx.load_config(AwConfig)
@@ -717,59 +722,28 @@ def run_plan_add(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutationOut
     rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
     ld = _read_plan_ledger(ctx, plan_u, rel)
     model_lbl = _resolve_model_label(ctx, req.model)
-    prepared = _prepare_steps_for_plan(
-        ctx, plan_u, req.nodes, ld.steps, step_specs, workflows, wires, parent_plan=ld.parent_plan, auto=req.auto
-    )
-    norm_steps = normalize_single_frontier((*ld.steps, *prepared), on_resume_steps=on_resume_steps)
-    norm_steps = _ensure_frontier_scaffolded(ctx, plan_u, rel, norm_steps, model_lbl)
-    updated = _prepend_audit(
-        ParsedPlanLedger(ld.plan_name, ld.created_at, ld.parent_plan, norm_steps, ld.audit_log),
-        "PLAN_ADD",
-        model_lbl,
-        f"追加步階：{', '.join(s.instance_id for s in prepared)}",
-    )
-    _write_plan_ledger(ctx, plan_u, updated)
-    f_idx = _active_frontier_index(norm_steps)
-    out_hints, guide_hints, skill_hints = _resolve_active_frontier_guidance(
-        ctx, aw_cfg, norm_steps, f_idx, step_specs, auto=req.auto
-    )
-    return PlanMutationOutput(
-        plan_rel=rel,
-        active_step=norm_steps[f_idx].instance_id if f_idx is not None else None,
-        added_or_changed=tuple(s.instance_id for s in prepared),
-        message=f"Appended {len(prepared)} step(s) to '{rel}'.",
-        frontier_outputs=out_hints,
-        frontier_guides=guide_hints,
-        frontier_skills=skill_hints,
-    )
-
-
-def run_plan_insert(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutationOutput:
-    """Insert flattened workflow step(s) immediately ahead of the current active frontier."""
-    if not req.nodes:
-        raise YscbError(ErrorCode.CONFIG_INVALID, "At least one workflow step or workflow reference is required.")
-    aw_cfg = ctx.load_config(AwConfig)
-    step_specs, workflows, wires = _load_workflow_registries(ctx)
-    rel, plan_u = resolve_plan_selector(ctx, aw_cfg, req.plan)
-    ld = _read_plan_ledger(ctx, plan_u, rel)
-    on_resume_steps = _on_resume_step_ids(step_specs)
-    model_lbl = _resolve_model_label(ctx, req.model)
-    base_steps = normalize_single_frontier(ld.steps, on_resume_steps=on_resume_steps)
+    base_steps = normalize_single_frontier(ld.steps, on_resume_steps=on_resume_steps) if mode == "insert" else ld.steps
     prepared = _prepare_steps_for_plan(
         ctx, plan_u, req.nodes, base_steps, step_specs, workflows, wires, parent_plan=ld.parent_plan, auto=req.auto
     )
-    f_idx = _active_frontier_index(base_steps)
-    if f_idx is None:
-        merged = (*base_steps, *prepared)
+    if mode == "insert":
+        f_idx = _active_frontier_index(base_steps)
+        merged = (*base_steps, *prepared) if f_idx is None else (*base_steps[:f_idx], *prepared, *base_steps[f_idx:])
+        audit_code = "PLAN_INSERT"
+        audit_prefix = "前沿插隊"
+        msg = f"Inserted {len(prepared)} step(s) ahead of frontier in '{rel}'."
     else:
-        merged = (*base_steps[:f_idx], *prepared, *base_steps[f_idx:])
+        merged = (*base_steps, *prepared)
+        audit_code = "PLAN_ADD"
+        audit_prefix = "追加步階"
+        msg = f"Appended {len(prepared)} step(s) to '{rel}'."
     norm_steps = normalize_single_frontier(merged, on_resume_steps=on_resume_steps)
     norm_steps = _ensure_frontier_scaffolded(ctx, plan_u, rel, norm_steps, model_lbl)
     updated = _prepend_audit(
         ParsedPlanLedger(ld.plan_name, ld.created_at, ld.parent_plan, norm_steps, ld.audit_log),
-        "PLAN_INSERT",
+        audit_code,
         model_lbl,
-        f"前沿插隊：{', '.join(s.instance_id for s in prepared)}",
+        f"{audit_prefix}：{', '.join(s.instance_id for s in prepared)}",
     )
     _write_plan_ledger(ctx, plan_u, updated)
     next_f = _active_frontier_index(norm_steps)
@@ -780,11 +754,21 @@ def run_plan_insert(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutation
         plan_rel=rel,
         active_step=norm_steps[next_f].instance_id if next_f is not None else None,
         added_or_changed=tuple(s.instance_id for s in prepared),
-        message=f"Inserted {len(prepared)} step(s) ahead of frontier in '{rel}'.",
+        message=msg,
         frontier_outputs=out_hints,
         frontier_guides=guide_hints,
         frontier_skills=skill_hints,
     )
+
+
+def run_plan_add(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutationOutput:
+    """Append flattened workflow step(s) to the tail of the plan ledger."""
+    return _mutate_plan_steps(ctx, req, mode="add")
+
+
+def run_plan_insert(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutationOutput:
+    """Insert flattened workflow step(s) immediately ahead of the current active frontier."""
+    return _mutate_plan_steps(ctx, req, mode="insert")
 
 
 def run_plan_check(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:

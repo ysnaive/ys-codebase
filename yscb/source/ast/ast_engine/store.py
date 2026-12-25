@@ -505,6 +505,56 @@ _LINK_SYM_COLS: Final[str] = (
 _TYPE_KINDS_STORE: Final[frozenset[str]] = frozenset({"class", "struct", "interface", "enum", "type_alias", "union"})
 
 
+def _assemble_link_file_records(
+    file_rows: Sequence[Sequence[object]],
+    sym_rows: Sequence[Sequence[object]],
+    edge_rows: Sequence[Sequence[object]],
+) -> tuple[dict[str, LinkFileRecord], dict[str, str]]:
+    """Assemble LinkFileRecords and existing edge fingerprints from queried file/symbol/edge rows."""
+    syms_by_file: dict[str, list[LinkSymbolHeader]] = {}
+    for r in sym_rows:
+        hdr = _row_to_link_symbol_header(r)
+        syms_by_file.setdefault(hdr.file_path, []).append(hdr)
+
+    raw_edges_by_file: dict[str, list[LinkRawEdge]] = {}
+    existing_resolved_by_file: dict[str, list[ResolvedEdgeRow]] = {}
+    for r in edge_rows:
+        sf = str(r[0])
+        is_syn = bool(r[1])
+        e_ord = int(r[2])
+        t_ord = int(r[3])
+        sp = Span(int(r[12]), int(r[13]), int(r[14]), int(r[15]), int(r[16]), int(r[17]))
+        ek = EdgeKind(str(r[7]))
+        rs = ResolutionStatus(str(r[11]))
+        arg_c = int(r[10]) if r[10] is not None else None
+        existing_resolved_by_file.setdefault(sf, []).append(
+            ResolvedEdgeRow(
+                sf, is_syn, e_ord, t_ord, str(r[4]),
+                str(r[5]) if r[5] is not None else None,
+                str(r[6]) if r[6] is not None else None,
+                ek, bool(r[8]), str(r[9]), arg_c, rs, sp, str(r[18]),
+            )
+        )
+        if not is_syn and t_ord == 0:
+            raw_edges_by_file.setdefault(sf, []).append(
+                LinkRawEdge(e_ord, str(r[4]), str(r[9]), ek, bool(r[8]), sp, arg_c, str(r[18]))
+            )
+
+    records: dict[str, LinkFileRecord] = {}
+    for fr in file_rows:
+        fp = str(fr[0])
+        records[fp] = LinkFileRecord(
+            file_path=fp, space_key=str(fr[1]), language=str(fr[2]),
+            is_code_domain=bool(fr[3]), is_barrel=bool(fr[4]), decl_sig_hash=str(fr[5]),
+            exported_names=tuple(str(x) for x in json.loads(str(fr[6]))),
+            imports=decode_imports_json(str(fr[7])),
+            symbols=tuple(syms_by_file.get(fp, ())),
+            raw_edges=tuple(raw_edges_by_file.get(fp, ())),
+        )
+    prev_fps = {fp: edge_fingerprint(rows) for fp, rows in existing_resolved_by_file.items()}
+    return (records, prev_fps)
+
+
 class AstStore:
     """Lifecycle and SQLite WAL persistence wrapper around ModuleDatabase (v1-v4 schema)."""
 
@@ -993,69 +1043,13 @@ class AstStore:
                       start_byte, end_byte, start_line, start_col, end_line, end_col, detail_json
                FROM symbols WHERE kind != 'file' ORDER BY file_path, start_byte"""
         )
-        syms_by_file: dict[str, list[LinkSymbolHeader]] = {}
-        for r in sym_rows:
-            det = decode_detail_json(str(r[18]) if r[18] is not None else None)
-            arg_cnt = det.arg_count if isinstance(det, CallableDetail) else None
-            t_expr = det.type_expr if isinstance(det, ValueDetail) else ""
-            bases = det.bases if isinstance(det, TypeDetail) else ()
-            mods = det.modifiers if isinstance(det, (CallableDetail, TypeDetail, ValueDetail)) else ()
-            sp = Span(int(r[12]), int(r[13]), int(r[14]), int(r[15]), int(r[16]), int(r[17]))
-            hdr = LinkSymbolHeader(
-                symbol_id=str(r[0]), file_path=str(r[1]),
-                parent_id=str(r[2]) if r[2] is not None else None,
-                name=str(r[3]), fqn=str(r[4]),
-                scope_path=tuple(str(x) for x in json.loads(str(r[5]))),
-                kind=str(r[6]), language=str(r[7]),
-                is_code_domain=bool(r[8]), visibility=str(r[9]),
-                is_exported=bool(r[10]), is_partial=bool(r[11]),
-                span=sp, arg_count=arg_cnt, type_expr=t_expr, bases=bases, modifiers=mods,
-            )
-            syms_by_file.setdefault(hdr.file_path, []).append(hdr)
-
         edge_rows = tx.query_all(
             """SELECT source_file, is_synthetic, edge_ord, target_ord, source_id, target_id, target_file,
                       edge_kind, is_code_edge, target_expr, arg_count, resolution_status,
                       start_byte, end_byte, start_line, start_col, end_line, end_col, snippet
                FROM edges ORDER BY source_file, is_synthetic, edge_ord, target_ord"""
         )
-        raw_edges_by_file: dict[str, list[LinkRawEdge]] = {}
-        existing_resolved_by_file: dict[str, list[ResolvedEdgeRow]] = {}
-        for r in edge_rows:
-            sf = str(r[0])
-            is_syn = bool(r[1])
-            e_ord = int(r[2])
-            t_ord = int(r[3])
-            sp = Span(int(r[12]), int(r[13]), int(r[14]), int(r[15]), int(r[16]), int(r[17]))
-            ek = EdgeKind(str(r[7]))
-            rs = ResolutionStatus(str(r[11]))
-            arg_c = int(r[10]) if r[10] is not None else None
-            existing_resolved_by_file.setdefault(sf, []).append(
-                ResolvedEdgeRow(
-                    sf, is_syn, e_ord, t_ord, str(r[4]),
-                    str(r[5]) if r[5] is not None else None,
-                    str(r[6]) if r[6] is not None else None,
-                    ek, bool(r[8]), str(r[9]), arg_c, rs, sp, str(r[18]),
-                )
-            )
-            if not is_syn and t_ord == 0:
-                raw_edges_by_file.setdefault(sf, []).append(
-                    LinkRawEdge(e_ord, str(r[4]), str(r[9]), ek, bool(r[8]), sp, arg_c, str(r[18]))
-                )
-
-        records: dict[str, LinkFileRecord] = {}
-        for fr in file_rows:
-            fp = str(fr[0])
-            records[fp] = LinkFileRecord(
-                file_path=fp, space_key=str(fr[1]), language=str(fr[2]),
-                is_code_domain=bool(fr[3]), is_barrel=bool(fr[4]), decl_sig_hash=str(fr[5]),
-                exported_names=tuple(str(x) for x in json.loads(str(fr[6]))),
-                imports=decode_imports_json(str(fr[7])),
-                symbols=tuple(syms_by_file.get(fp, ())),
-                raw_edges=tuple(raw_edges_by_file.get(fp, ())),
-            )
-        prev_fps = {fp: edge_fingerprint(rows) for fp, rows in existing_resolved_by_file.items()}
-        return (records, prev_fps)
+        return _assemble_link_file_records(file_rows, sym_rows, edge_rows)
 
     def write_folded_and_bindings(
         self,
@@ -1598,46 +1592,7 @@ class AstStore:
                     chunk,
                 )
             )
-        syms_by_file: dict[str, list[LinkSymbolHeader]] = {}
-        for r in sym_rows:
-            hdr = _row_to_link_symbol_header(r)
-            syms_by_file.setdefault(hdr.file_path, []).append(hdr)
-        raw_edges_by_file: dict[str, list[LinkRawEdge]] = {}
-        existing_resolved_by_file: dict[str, list[ResolvedEdgeRow]] = {}
-        for r in edge_rows:
-            sf = str(r[0])
-            is_syn = bool(r[1])
-            e_ord = int(r[2])
-            t_ord = int(r[3])
-            sp = Span(int(r[12]), int(r[13]), int(r[14]), int(r[15]), int(r[16]), int(r[17]))
-            ek = EdgeKind(str(r[7]))
-            rs = ResolutionStatus(str(r[11]))
-            arg_c = int(r[10]) if r[10] is not None else None
-            existing_resolved_by_file.setdefault(sf, []).append(
-                ResolvedEdgeRow(
-                    sf, is_syn, e_ord, t_ord, str(r[4]),
-                    str(r[5]) if r[5] is not None else None,
-                    str(r[6]) if r[6] is not None else None,
-                    ek, bool(r[8]), str(r[9]), arg_c, rs, sp, str(r[18]),
-                )
-            )
-            if not is_syn and t_ord == 0:
-                raw_edges_by_file.setdefault(sf, []).append(
-                    LinkRawEdge(e_ord, str(r[4]), str(r[9]), ek, bool(r[8]), sp, arg_c, str(r[18]))
-                )
-        records: dict[str, LinkFileRecord] = {}
-        for fr in file_rows:
-            fp = str(fr[0])
-            records[fp] = LinkFileRecord(
-                file_path=fp, space_key=str(fr[1]), language=str(fr[2]),
-                is_code_domain=bool(fr[3]), is_barrel=bool(fr[4]), decl_sig_hash=str(fr[5]),
-                exported_names=tuple(str(x) for x in json.loads(str(fr[6]))),
-                imports=decode_imports_json(str(fr[7])),
-                symbols=tuple(syms_by_file.get(fp, ())),
-                raw_edges=tuple(raw_edges_by_file.get(fp, ())),
-            )
-        prev_fps = {fp: edge_fingerprint(rows) for fp, rows in existing_resolved_by_file.items()}
-        return (records, prev_fps)
+        return _assemble_link_file_records(file_rows, sym_rows, edge_rows)
 
     def save_status_stats_cache(
         self,

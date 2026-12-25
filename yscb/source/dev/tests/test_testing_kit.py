@@ -6,7 +6,6 @@ from dataclasses import dataclass
 import os
 import subprocess
 import sys
-import time
 
 from core.surface.sdk import ErrorCode, TaskOutcome, YscbError
 from core.surface.sdk.advanced import ErrorDetail

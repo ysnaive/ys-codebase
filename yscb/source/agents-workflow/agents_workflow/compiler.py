@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
 import json
-from typing import Final, Literal, Optional
+from typing import Final, Literal, Optional, TypeVar
 
 from core.surface.sdk import SemanticUri, TaskContext, TaskRef, YscbError
 from core.surface.sdk.advanced import JsonValue, TaskId
@@ -113,11 +113,6 @@ class CompiledWorkspaceBundle:
     diagnostics: tuple[MacroDiagnostic, ...]
     skill_descriptions: Mapping[str, str] = field(default_factory=dict)
     included_uris: tuple[str, ...] = ()
-
-    @property
-    def has_errors(self) -> bool:
-        """Return True if compilation produced any ERROR-level diagnostic."""
-        return any(d.severity == "ERROR" for d in self.diagnostics)
 
 
 _REGION_PRIORITY: Final[dict[str, int]] = {
@@ -759,15 +754,20 @@ def _validate_macro_registry(macros: Mapping[str, MacroSpec]) -> list[MacroDiagn
     return diags
 
 
-def _read_dir_children_text(
+_TDirVal = TypeVar("_TDirVal", str, bytes)
+
+
+def _read_dir_children(
     ctx: TaskContext,
     dir_uri: SemanticUri,
     *,
     recursive: bool,
     overrides: Mapping[str, SemanticUri],
-) -> tuple[dict[str, SemanticUri], dict[str, Optional[str]]]:
+    reader: Callable[[TaskContext, SemanticUri], _TDirVal],
+    flat_overrides_only: bool,
+) -> tuple[dict[str, SemanticUri], dict[str, Optional[_TDirVal]]]:
     uris: dict[str, SemanticUri] = {}
-    texts: dict[str, Optional[str]] = {}
+    values: dict[str, Optional[_TDirVal]] = {}
     base_rel = dir_uri.rel_path.rstrip("/")
     try:
         entries = vfs_iter_entries_cached(ctx, dir_uri, recursive=recursive)
@@ -779,18 +779,36 @@ def _read_dir_children_text(
         if not rel or rel in overrides:
             continue
         try:
-            texts[rel] = vfs_read_text_cached(ctx, ent)
+            values[rel] = reader(ctx, ent)
             uris[rel] = ent
         except (IsADirectoryError, FileNotFoundError):
             continue
-    for rk, ru in overrides.items():
-        if "/" not in rk and "\\" not in rk:
-            uris[rk] = ru
-            try:
-                texts[rk] = vfs_read_text_cached(ctx, ru)
-            except FileNotFoundError:
-                texts[rk] = None
-    return (uris, texts)
+    for ok, ou in overrides.items():
+        if flat_overrides_only and ("/" in ok or "\\" in ok):
+            continue
+        uris[ok] = ou
+        try:
+            values[ok] = reader(ctx, ou)
+        except FileNotFoundError:
+            values[ok] = None
+    return (uris, values)
+
+
+def _read_dir_children_text(
+    ctx: TaskContext,
+    dir_uri: SemanticUri,
+    *,
+    recursive: bool,
+    overrides: Mapping[str, SemanticUri],
+) -> tuple[dict[str, SemanticUri], dict[str, Optional[str]]]:
+    return _read_dir_children(
+        ctx,
+        dir_uri,
+        recursive=recursive,
+        overrides=overrides,
+        reader=vfs_read_text_cached,
+        flat_overrides_only=True,
+    )
 
 
 def _read_dir_children_bytes(
@@ -800,30 +818,14 @@ def _read_dir_children_bytes(
     recursive: bool,
     overrides: Mapping[str, SemanticUri],
 ) -> tuple[dict[str, SemanticUri], dict[str, Optional[bytes]]]:
-    uris: dict[str, SemanticUri] = {}
-    blobs: dict[str, Optional[bytes]] = {}
-    base_rel = dir_uri.rel_path.rstrip("/")
-    try:
-        entries = vfs_iter_entries_cached(ctx, dir_uri, recursive=recursive)
-    except (FileNotFoundError, NotADirectoryError):
-        entries = ()
-    for ent in entries:
-        ent_rel = ent.rel_path
-        rel = ent_rel[len(base_rel) + 1 :] if base_rel and ent_rel.startswith(f"{base_rel}/") else ent.name
-        if not rel or rel in overrides:
-            continue
-        try:
-            blobs[rel] = vfs_read_bytes_cached(ctx, ent)
-            uris[rel] = ent
-        except (IsADirectoryError, FileNotFoundError):
-            continue
-    for ok, ou in overrides.items():
-        uris[ok] = ou
-        try:
-            blobs[ok] = vfs_read_bytes_cached(ctx, ou)
-        except FileNotFoundError:
-            blobs[ok] = None
-    return (uris, blobs)
+    return _read_dir_children(
+        ctx,
+        dir_uri,
+        recursive=recursive,
+        overrides=overrides,
+        reader=vfs_read_bytes_cached,
+        flat_overrides_only=False,
+    )
 
 
 def _group_skills_dirs(

@@ -183,7 +183,7 @@ class KnowledgeDbModule(Module):
         try:
             st = ctx.vfs.stat(LEXICON_STORAGE_URI)
             file_sig: tuple[bool, int, int] = (True, st.mtime_ns, st.size_bytes)
-        except Exception:
+        except (AttributeError, FileNotFoundError, OSError, ValueError, YscbError):
             file_sig = (False, 0, 0)
         cache_key: tuple[object, ...] = (file_sig, contrib_sig)
         cached = self._lexicon_cache

@@ -813,6 +813,119 @@ def _find_h2_section_span(doc_text: str, heading_re: re.Pattern[str]) -> Optiona
     return (start_line, None) if start_line is not None else None
 
 
+def _evaluate_dual_verdict_checked_errors(
+    *,
+    filename: str,
+    positive_checked: bool,
+    negative_checked: bool,
+    any_checked: bool,
+    pos_label: str,
+    neg_label: str,
+    neg_category: str,
+    neg_message: str,
+    neg_fix_hint: str,
+    warnings: tuple[PlanGateIssue, ...],
+) -> Optional[PlanGateResult]:
+    """Check conflicting, rejected/aborted, or unlabeled §4 dual-verdict checkboxes."""
+    if positive_checked and negative_checked:
+        return PlanGateResult(
+            status="FAIL",
+            files=(filename,),
+            issues=(
+                PlanGateIssue(
+                    file=filename,
+                    category="SIGN_OFF",
+                    message=f"Both '{pos_label}' and '{neg_label}' are checked in §4; select exactly one.",
+                    fix_hint=f"Keep only one checked verdict box in §4 of {filename}.",
+                ),
+                *warnings,
+            ),
+        )
+    if negative_checked:
+        return PlanGateResult(
+            status="FAIL",
+            files=(filename,),
+            issues=(
+                PlanGateIssue(
+                    file=filename,
+                    category=neg_category,
+                    message=neg_message,
+                    fix_hint=neg_fix_hint,
+                ),
+                *warnings,
+            ),
+        )
+    if any_checked and not positive_checked:
+        return PlanGateResult(
+            status="FAIL",
+            files=(filename,),
+            issues=(
+                PlanGateIssue(
+                    file=filename,
+                    category="SIGN_OFF",
+                    message=f"§4 sign-off is checked without explicit '{pos_label}' or '{neg_label}' verdict.",
+                    fix_hint=f"Include '{pos_label}' or '{neg_label}' on the checked '- [x]' line in §4.",
+                ),
+                *warnings,
+            ),
+        )
+    return None
+
+
+def _finalize_dual_verdict_signoff(
+    *,
+    filename: str,
+    sec4_clean: str,
+    any_box_re: re.Pattern[str],
+    positive_checked: bool,
+    missing_message: str,
+    missing_fix_hint: str,
+    wait_summary: str,
+    wait_message: str,
+    wait_fix_hint: str,
+    pass_summary: str,
+    warnings: tuple[PlanGateIssue, ...],
+) -> PlanGateResult:
+    """Validate §4 box presence and return WAITING_APPROVAL or PASS."""
+    if any_box_re.search(sec4_clean) is None:
+        return PlanGateResult(
+            status="FAIL",
+            files=(filename,),
+            issues=(
+                PlanGateIssue(
+                    file=filename,
+                    category="SIGN_OFF",
+                    message=missing_message,
+                    fix_hint=missing_fix_hint,
+                ),
+                *warnings,
+            ),
+        )
+    if not positive_checked:
+        return PlanGateResult(
+            status="IN_PROGRESS",
+            status_label="WAITING_APPROVAL",
+            summary=wait_summary,
+            files=(filename,),
+            issues=(
+                PlanGateIssue(
+                    file=filename,
+                    category="SIGN_OFF",
+                    message=wait_message,
+                    fix_hint=wait_fix_hint,
+                    severity="INFO",
+                ),
+                *warnings,
+            ),
+        )
+    return PlanGateResult(
+        status="PASS",
+        summary=pass_summary,
+        files=(filename,),
+        issues=warnings,
+    )
+
+
 def run_gate_perf_preflight(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     """Verify code.perf-preflight perf_charter.md 3 readiness checks, stop conditions, and §4 sign-off."""
     if not _is_testing_enabled(ctx):
@@ -852,50 +965,20 @@ def run_gate_perf_preflight(ctx: TaskContext, req: PlanGateRequest) -> PlanGateR
     abort_checked = _PERF_ABORT_CHECKED_RE.search(sec4_clean) is not None
     any_sec4_checked = _CHECKED_BOX_RE.search(sec4_clean) is not None
 
-    if launch_checked and abort_checked:
-        return PlanGateResult(
-            status="FAIL",
-            files=("perf_charter.md",),
-            issues=(
-                PlanGateIssue(
-                    file="perf_charter.md",
-                    category="SIGN_OFF",
-                    message="Both '[授權啟動]' and '[自檢未過／中止]' are checked in §4; select exactly one.",
-                    fix_hint="Keep only one checked verdict box in §4 of perf_charter.md.",
-                ),
-                *md_out.warnings,
-            ),
-        )
-
-    if abort_checked:
-        return PlanGateResult(
-            status="FAIL",
-            files=("perf_charter.md",),
-            issues=(
-                PlanGateIssue(
-                    file="perf_charter.md",
-                    category="PREFLIGHT_ABORTED",
-                    message="Pre-flight readiness audit did not pass / aborted ('[自檢未過／中止]'); code.perf-loop halted.",
-                    fix_hint="Resolve missing readiness prerequisites before re-running pre-flight, or close/re-scope the plan.",
-                ),
-                *md_out.warnings,
-            ),
-        )
-
-    if any_sec4_checked and not launch_checked:
-        return PlanGateResult(
-            status="FAIL",
-            files=("perf_charter.md",),
-            issues=(
-                PlanGateIssue(
-                    file="perf_charter.md",
-                    category="SIGN_OFF",
-                    message="§4 sign-off is checked without explicit '[授權啟動]' or '[自檢未過／中止]' verdict.",
-                    fix_hint="Include '[授權啟動]' or '[自檢未過／中止]' on the checked '- [x]' line in §4.",
-                ),
-                *md_out.warnings,
-            ),
-        )
+    early_signoff = _evaluate_dual_verdict_checked_errors(
+        filename="perf_charter.md",
+        positive_checked=launch_checked,
+        negative_checked=abort_checked,
+        any_checked=any_sec4_checked,
+        pos_label="[授權啟動]",
+        neg_label="[自檢未過／中止]",
+        neg_category="PREFLIGHT_ABORTED",
+        neg_message="Pre-flight readiness audit did not pass / aborted ('[自檢未過／中止]'); code.perf-loop halted.",
+        neg_fix_hint="Resolve missing readiness prerequisites before re-running pre-flight, or close/re-scope the plan.",
+        warnings=md_out.warnings,
+    )
+    if early_signoff is not None:
+        return early_signoff
 
     sec1_unchecked = md_out.unchecked_by_section.get("1", 0)
     if sec1_checked < 3 or sec1_unchecked > 0:
@@ -928,44 +1011,18 @@ def run_gate_perf_preflight(ctx: TaskContext, req: PlanGateRequest) -> PlanGateR
             ),
         )
 
-    if _PERF_ANY_LAUNCH_BOX_RE.search(sec4_clean) is None:
-        return PlanGateResult(
-            status="FAIL",
-            files=("perf_charter.md",),
-            issues=(
-                PlanGateIssue(
-                    file="perf_charter.md",
-                    category="SIGN_OFF",
-                    message="§4 launch sign-off checkboxes ('[授權啟動]' / '[自檢未過／中止]') are missing.",
-                    fix_hint="Restore the §4 sign-off checkboxes from template://perf_charter.tmpl.md.",
-                ),
-                *md_out.warnings,
-            ),
-        )
-
-    if not launch_checked:
-        return PlanGateResult(
-            status="IN_PROGRESS",
-            status_label="WAITING_APPROVAL",
-            summary="前置自檢與契約備妥，待開發者 §4 啟動簽核",
-            files=("perf_charter.md",),
-            issues=(
-                PlanGateIssue(
-                    file="perf_charter.md",
-                    category="SIGN_OFF",
-                    message="Pre-flight readiness audit and charter passed; awaiting developer §4 launch sign-off.",
-                    fix_hint="Review §1-§3 with developer and check '[授權啟動]' or '[自檢未過／中止]' in §4.",
-                    severity="INFO",
-                ),
-                *md_out.warnings,
-            ),
-        )
-
-    return PlanGateResult(
-        status="PASS",
-        summary="效能閉環前置自檢全過並獲開發者啟動簽核",
-        files=("perf_charter.md",),
-        issues=md_out.warnings,
+    return _finalize_dual_verdict_signoff(
+        filename="perf_charter.md",
+        sec4_clean=sec4_clean,
+        any_box_re=_PERF_ANY_LAUNCH_BOX_RE,
+        positive_checked=launch_checked,
+        missing_message="§4 launch sign-off checkboxes ('[授權啟動]' / '[自檢未過／中止]') are missing.",
+        missing_fix_hint="Restore the §4 sign-off checkboxes from template://perf_charter.tmpl.md.",
+        wait_summary="前置自檢與契約備妥，待開發者 §4 啟動簽核",
+        wait_message="Pre-flight readiness audit and charter passed; awaiting developer §4 launch sign-off.",
+        wait_fix_hint="Review §1-§3 with developer and check '[授權啟動]' or '[自檢未過／中止]' in §4.",
+        pass_summary="效能閉環前置自檢全過並獲開發者啟動簽核",
+        warnings=md_out.warnings,
     )
 
 
@@ -1243,87 +1300,31 @@ def run_gate_perf_review(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResu
     rejected_checked = _PERF_REVIEW_REJECT_RE.search(sec4_clean) is not None
     any_sec4_checked = _CHECKED_BOX_RE.search(sec4_clean) is not None
 
-    if approved_checked and rejected_checked:
-        return PlanGateResult(
-            status="FAIL",
-            files=("perf_summary.md",),
-            issues=(
-                PlanGateIssue(
-                    file="perf_summary.md",
-                    category="SIGN_OFF",
-                    message="Both '[驗收通過]' and '[退回重修]' are checked in §4; select exactly one.",
-                    fix_hint="Keep only one checked verdict box in §4 of perf_summary.md.",
-                ),
-                *md_out.warnings,
-            ),
-        )
+    early_signoff = _evaluate_dual_verdict_checked_errors(
+        filename="perf_summary.md",
+        positive_checked=approved_checked,
+        negative_checked=rejected_checked,
+        any_checked=any_sec4_checked,
+        pos_label="[驗收通過]",
+        neg_label="[退回重修]",
+        neg_category="REVIEW_REJECTED",
+        neg_message="Developer selected '[退回重修]' in §4; rework required before acceptance.",
+        neg_fix_hint="Address developer review feedback, re-run full regression, and re-submit perf_summary.md.",
+        warnings=md_out.warnings,
+    )
+    if early_signoff is not None:
+        return early_signoff
 
-    if rejected_checked:
-        return PlanGateResult(
-            status="FAIL",
-            files=("perf_summary.md",),
-            issues=(
-                PlanGateIssue(
-                    file="perf_summary.md",
-                    category="REVIEW_REJECTED",
-                    message="Developer selected '[退回重修]' in §4; rework required before acceptance.",
-                    fix_hint="Address developer review feedback, re-run full regression, and re-submit perf_summary.md.",
-                ),
-                *md_out.warnings,
-            ),
-        )
-
-    if any_sec4_checked and not approved_checked:
-        return PlanGateResult(
-            status="FAIL",
-            files=("perf_summary.md",),
-            issues=(
-                PlanGateIssue(
-                    file="perf_summary.md",
-                    category="SIGN_OFF",
-                    message="§4 sign-off is checked without explicit '[驗收通過]' or '[退回重修]' verdict.",
-                    fix_hint="Include '[驗收通過]' or '[退回重修]' on the checked '- [x]' line in §4.",
-                ),
-                *md_out.warnings,
-            ),
-        )
-
-    if _PERF_ANY_REVIEW_BOX_RE.search(sec4_clean) is None:
-        return PlanGateResult(
-            status="FAIL",
-            files=("perf_summary.md",),
-            issues=(
-                PlanGateIssue(
-                    file="perf_summary.md",
-                    category="SIGN_OFF",
-                    message="§4 acceptance sign-off checkboxes ('[驗收通過]' / '[退回重修]') are missing.",
-                    fix_hint="Restore the §4 sign-off checkboxes from template://perf_summary.tmpl.md.",
-                ),
-                *md_out.warnings,
-            ),
-        )
-
-    if not approved_checked:
-        return PlanGateResult(
-            status="IN_PROGRESS",
-            status_label="WAITING_APPROVAL",
-            summary="最終全量回歸與成果總結備妥，待開發者 §4 驗收簽核",
-            files=("perf_summary.md",),
-            issues=(
-                PlanGateIssue(
-                    file="perf_summary.md",
-                    category="SIGN_OFF",
-                    message="Final regression verification and summary passed; awaiting developer §4 acceptance sign-off.",
-                    fix_hint="Confirm regression results and Exit B disposition with developer, then check '[驗收通過]' or '[退回重修]' in §4.",
-                    severity="INFO",
-                ),
-                *md_out.warnings,
-            ),
-        )
-
-    return PlanGateResult(
-        status="PASS",
-        summary="效能閉環全量回歸與量化成果已獲開發者驗收通過",
-        files=("perf_summary.md",),
-        issues=md_out.warnings,
+    return _finalize_dual_verdict_signoff(
+        filename="perf_summary.md",
+        sec4_clean=sec4_clean,
+        any_box_re=_PERF_ANY_REVIEW_BOX_RE,
+        positive_checked=approved_checked,
+        missing_message="§4 acceptance sign-off checkboxes ('[驗收通過]' / '[退回重修]') are missing.",
+        missing_fix_hint="Restore the §4 sign-off checkboxes from template://perf_summary.tmpl.md.",
+        wait_summary="最終全量回歸與成果總結備妥，待開發者 §4 驗收簽核",
+        wait_message="Final regression verification and summary passed; awaiting developer §4 acceptance sign-off.",
+        wait_fix_hint="Confirm regression results and Exit B disposition with developer, then check '[驗收通過]' or '[退回重修]' in §4.",
+        pass_summary="效能閉環全量回歸與量化成果已獲開發者驗收通過",
+        warnings=md_out.warnings,
     )

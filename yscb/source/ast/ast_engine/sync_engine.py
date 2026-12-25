@@ -10,6 +10,7 @@ import time
 from typing import Literal, Optional
 
 from core.surface.sdk import ErrorCode, ProgressEvent, SpaceDiffBatch, TaskContext, YscbError
+from core.surface.sdk.advanced import WriteTransaction
 
 from .grammar_registry import GrammarRegistry, normalize_space_ids
 from .l0_service import L0Service
@@ -335,6 +336,58 @@ def _parse_dirty_files(
     return (parsed_map, vanished_by_space)
 
 
+def _link_and_write_dirty_edges(
+    ctx: TaskContext,
+    tx: WriteTransaction,
+    store: AstStore,
+    registry: GrammarRegistry,
+    dirty_records: Mapping[str, LinkFileRecord],
+    prev_fps: Mapping[str, str],
+    force_files: frozenset[str],
+    *,
+    parsed_count: int,
+    link_label: str,
+    report_progress: Optional[Callable[[ProgressEvent], None]] = None,
+    edge_delta_out: Optional[list[int]] = None,
+) -> int:
+    """Load bounded linking context for dirty records, relink edges, and persist diff."""
+    ctx_files, ctx_bindings, partial_peers, pair_decls = store.load_body_only_context(tx, dirty_records)
+    if report_progress is not None:
+        report_progress(
+            ProgressEvent(
+                phase="link",
+                completed=0,
+                total=0,
+                message=f"{link_label} ({len(dirty_records)} files)...",
+            )
+        )
+    dirty_edges = run_body_only_link(
+        frozenset(dirty_records.keys()),
+        ctx_files,
+        ctx_bindings,
+        registry,
+        preloaded_partial_peers=partial_peers,
+        preloaded_pair_decls=pair_decls,
+        cancel_token=ctx.cancel_token,
+    )
+    if report_progress is not None:
+        report_progress(
+            ProgressEvent(
+                phase="commit",
+                completed=parsed_count,
+                total=parsed_count,
+                message="Persisting AST graph...",
+            )
+        )
+    return store.write_edges_diff(
+        tx,
+        dirty_edges,
+        prev_fps,
+        force_files=force_files,
+        edge_delta_out=edge_delta_out,
+    )
+
+
 def sync_index(
     ctx: TaskContext,
     store: AstStore,
@@ -566,37 +619,18 @@ def sync_index(
                     space_keys=sp_keys, preserve_folded=True, stats_out=body_stats_out,
                 )
                 dirty_records[fp] = graph_to_link_record(graph, sp_keys[0], is_code, part_mod)
-            ctx_files, ctx_bindings, partial_peers, pair_decls = store.load_body_only_context(tx, dirty_records)
-            if report_progress is not None:
-                report_progress(
-                    ProgressEvent(
-                        phase="link",
-                        completed=0,
-                        total=0,
-                        message=f"Linking cross-file symbols ({len(dirty_records)} files)...",
-                    )
-                )
-            dirty_edges = run_body_only_link(
-                frozenset(dirty_records.keys()),
-                ctx_files,
-                ctx_bindings,
+            rewritten_edge_files = _link_and_write_dirty_edges(
+                ctx,
+                tx,
+                store,
                 registry,
-                preloaded_partial_peers=partial_peers,
-                preloaded_pair_decls=pair_decls,
-                cancel_token=ctx.cancel_token,
-            )
-            if report_progress is not None:
-                parsed_count = len(parsed_map)
-                report_progress(
-                    ProgressEvent(
-                        phase="commit",
-                        completed=parsed_count,
-                        total=parsed_count,
-                        message="Persisting AST graph...",
-                    )
-                )
-            rewritten_edge_files = store.write_edges_diff(
-                tx, dirty_edges, {}, force_files=frozenset(dirty_records.keys()), edge_delta_out=body_edge_deltas,
+                dirty_records,
+                {},
+                frozenset(dirty_records.keys()),
+                parsed_count=len(parsed_map),
+                link_label="Linking cross-file symbols",
+                report_progress=report_progress,
+                edge_delta_out=body_edge_deltas,
             )
         else:
             all_deleted_paths = sorted({fp for paths in deleted_by_space.values() for fp in paths})
@@ -635,40 +669,17 @@ def sync_index(
                 extra_records, extra_prev_fps = store.load_file_records_by_paths(tx, live_referrers)
                 dirty_records.update(extra_records)
                 if dirty_records:
-                    ctx_files, ctx_bindings, partial_peers, pair_decls = store.load_body_only_context(tx, dirty_records)
-                    if report_progress is not None:
-                        report_progress(
-                            ProgressEvent(
-                                phase="link",
-                                completed=0,
-                                total=0,
-                                message=f"Linking non-code references ({len(dirty_records)} files)...",
-                            )
-                        )
-                    dirty_edges = run_body_only_link(
-                        frozenset(dirty_records.keys()),
-                        ctx_files,
-                        ctx_bindings,
-                        registry,
-                        preloaded_partial_peers=partial_peers,
-                        preloaded_pair_decls=pair_decls,
-                        cancel_token=ctx.cancel_token,
-                    )
-                    if report_progress is not None:
-                        parsed_count = len(parsed_map)
-                        report_progress(
-                            ProgressEvent(
-                                phase="commit",
-                                completed=parsed_count,
-                                total=parsed_count,
-                                message="Persisting AST graph...",
-                            )
-                        )
-                    rewritten_edge_files = store.write_edges_diff(
+                    rewritten_edge_files = _link_and_write_dirty_edges(
+                        ctx,
                         tx,
-                        dirty_edges,
+                        store,
+                        registry,
+                        dirty_records,
                         extra_prev_fps,
-                        force_files=frozenset(parsed_map.keys()),
+                        frozenset(parsed_map.keys()),
+                        parsed_count=len(parsed_map),
+                        link_label="Linking non-code references",
+                        report_progress=report_progress,
                     )
             elif prelinked_full_rebuild and precomputed_outcome is not None:
                 tx.execute("DELETE FROM files")
