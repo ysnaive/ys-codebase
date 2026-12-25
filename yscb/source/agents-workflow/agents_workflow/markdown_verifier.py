@@ -102,10 +102,15 @@ def _line_byte_starts(raw_bytes: bytes) -> list[int]:
     return starts
 
 
-def _collect_excluded_code_spans(regions: Sequence[SyntaxRegion]) -> tuple[tuple[int, int], ...]:
+def _collect_excluded_code_spans(
+    regions: Sequence[SyntaxRegion],
+    *,
+    include_inline: bool = True,
+) -> tuple[tuple[int, int], ...]:
+    kinds = ("fenced_code_block", "code_span") if include_inline else ("fenced_code_block",)
     spans: list[tuple[int, int]] = []
     for reg in regions:
-        if reg.kind in ("fenced_code_block", "code_span"):
+        if reg.kind in kinds:
             spans.append((reg.span.start_byte, reg.span.end_byte))
     spans.sort()
     return tuple(spans)
@@ -348,8 +353,10 @@ def verify_markdown_document(
             )
         )
 
-    doc_sections = _extract_h2_sections(doc_text, doc_code_spans)
-    tmpl_sections = _extract_h2_sections(tmpl_text, tmpl_code_spans)
+    doc_fenced_spans = _collect_excluded_code_spans(doc_regions, include_inline=False)
+    tmpl_fenced_spans = _collect_excluded_code_spans(tmpl_regions, include_inline=False)
+    doc_sections = _extract_h2_sections(doc_text, doc_fenced_spans)
+    tmpl_sections = _extract_h2_sections(tmpl_text, tmpl_fenced_spans)
     preamble_end_line = doc_sections[0].start_line - 1 if doc_sections else len(doc_lines)
     if req.section_heading_prefix:
         expected_sections = [s for s in tmpl_sections if _match_prefix(s, req.section_heading_prefix)]

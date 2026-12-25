@@ -59,7 +59,6 @@ _PERF_NONZERO_FAIL_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:\b[1-9]\d*\s*(?:failed|fail|errors?)\b|\b(?:failed|fail|errors?)\s*[=:]\s*[1-9]\d*\b)",
     re.IGNORECASE,
 )
-_PERF_BAD_STATUS_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:pending|failed|fail|error)\b", re.IGNORECASE)
 _SPLIT_TEMPLATES: Final[dict[int, str]] = {
     1: "P01_requirements_spec.tmpl.md",
     2: "P02_architecture_plan.tmpl.md",
@@ -381,7 +380,7 @@ def _verify_p06_sec2_execution_log(sec2_text: str) -> Optional[str]:
                     continue
                 table_data_rows += 1
                 status_val = cells[1].strip().strip("`*_[] ").strip()
-                if _SEC2_BAD_STATUS_RE.search(status_val) is not None:
+                if _has_unresolved_regression_marker(status_val):
                     bad_rows.append(f"{cells[0]}={status_val}")
                 elif _SEC2_PASS_STATUS_RE.search(status_val) is not None:
                     pass_rows += 1
@@ -398,6 +397,8 @@ def _verify_p06_sec2_execution_log(sec2_text: str) -> Optional[str]:
     prose_body = "\n".join(prose_lines).strip()
     if not prose_body or _SEC2_PASS_STATUS_RE.search(prose_body) is None:
         return "§2 automated test execution log lacks Passed/PASS execution evidence."
+    if _has_unresolved_regression_marker(prose_body):
+        return "§2 automated test execution log prose contains unresolved Pending/Failed/Error status."
     return None
 
 
@@ -1096,7 +1097,7 @@ def _has_unresolved_regression_marker(text: str) -> bool:
     if _PERF_NONZERO_FAIL_RE.search(text) is not None:
         return True
     scrubbed = _PERF_ZERO_FAIL_RE.sub("", text)
-    return _PERF_BAD_STATUS_TOKEN_RE.search(scrubbed) is not None
+    return _SEC2_BAD_STATUS_RE.search(scrubbed) is not None
 
 
 def _verify_perf_review_sec1(sec1_text: str) -> Optional[str]:

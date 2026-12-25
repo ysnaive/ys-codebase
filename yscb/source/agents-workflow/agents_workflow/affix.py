@@ -6,8 +6,7 @@ from collections.abc import Mapping
 import re
 from typing import Final, Literal
 
-_KEBAB_AFFIX_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-_KEBAB_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_KEBAB_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 
 def normalize_affix_token(raw: str, *, kind: Literal["prefix", "postfix"]) -> str:
@@ -18,7 +17,7 @@ def normalize_affix_token(raw: str, *, kind: Literal["prefix", "postfix"]) -> st
     if not stripped:
         return ""
     core = stripped.rstrip("-") if kind == "prefix" else stripped.lstrip("-")
-    if not core or _KEBAB_AFFIX_RE.fullmatch(core) is None:
+    if not core or _KEBAB_TOKEN_RE.fullmatch(core) is None:
         raise ValueError(
             f"Invalid skill_{kind} {raw!r}: must be lowercase kebab-case ([a-z0-9-])."
         )
@@ -27,7 +26,7 @@ def normalize_affix_token(raw: str, *, kind: Literal["prefix", "postfix"]) -> st
 
 def apply_skill_affix(skill_id: str, *, apply_affix: bool, norm_prefix: str, norm_postfix: str) -> str:
     """Compute idempotent effective skill name without duplicating existing prefix/postfix tokens."""
-    if _KEBAB_ID_RE.fullmatch(skill_id) is None:
+    if _KEBAB_TOKEN_RE.fullmatch(skill_id) is None:
         raise ValueError(f"Invalid skill_id {skill_id!r}: must be lowercase kebab-case.")
     if not apply_affix:
         return skill_id

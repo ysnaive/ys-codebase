@@ -867,9 +867,17 @@ def _sync_parent_for_new_sub_plan(
     dir_name = f"sub_{nn}_{clean_slug}"
     sub_rel_plan = f"{dir_name}/{PLAN_LEDGER_FILENAME}"
     inst_id = format_step_instance_id("aw.sub-plan", clean_slug, nn)
-    p_steps.append(
-        LedgerStepSnapshot(inst_id, "aw.sub-plan", clean_slug, nn, "pending", f"子計畫 {clean_slug}", (sub_rel_plan,))
+    new_step = LedgerStepSnapshot(
+        inst_id, "aw.sub-plan", clean_slug, nn, "pending", f"子計畫 {clean_slug}", (sub_rel_plan,)
     )
+    insert_idx = len(p_steps)
+    while (
+        insert_idx > 0
+        and p_steps[insert_idx - 1].state in ("pending", "active")
+        and p_steps[insert_idx - 1].step_id in ("aw.close", "aw.batch-review")
+    ):
+        insert_idx -= 1
+    p_steps.insert(insert_idx, new_step)
     p_norm = normalize_single_frontier(p_steps, on_resume_steps=on_resume_steps)
     p_updated = _prepend_audit(
         ParsedPlanLedger(p_ld.plan_name, p_ld.created_at, p_ld.parent_plan, p_norm, p_ld.audit_log),
