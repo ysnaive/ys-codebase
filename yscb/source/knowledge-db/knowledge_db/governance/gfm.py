@@ -6,7 +6,7 @@ import re
 import unicodedata
 from typing import Final
 
-_FENCE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*(?:```|~~~)")
+_FENCE_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 _HEADING_RE: Final[re.Pattern[str]] = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
 _INLINE_MD_LINK_RE: Final[re.Pattern[str]] = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 
@@ -38,14 +38,24 @@ def extract_markdown_heading_slugs(raw_text: str) -> frozenset[str]:
                 start_idx = idx + 1
                 break
 
-    in_fence = False
+    fence_char = ""
+    fence_len = 0
     counts: dict[str, int] = {}
     slugs: set[str] = set()
     for line in lines[start_idx:]:
-        if _FENCE_RE.match(line):
-            in_fence = not in_fence
-            continue
-        if in_fence:
+        fm = _FENCE_OPEN_RE.match(line)
+        if fm is not None:
+            marker, tail = fm.group(1), fm.group(2)
+            if not fence_char:
+                if marker[0] != "`" or "`" not in tail:
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    continue
+            elif marker[0] == fence_char and len(marker) >= fence_len and not tail.strip():
+                fence_char = ""
+                fence_len = 0
+                continue
+        if fence_char:
             continue
         m = _HEADING_RE.match(line)
         if not m:

@@ -755,13 +755,17 @@ def _list_plan_spec_filenames(ctx: TaskContext, base_uri: str) -> tuple[str, ...
     seen = set(names)
     try:
         for ent in ctx.vfs.iter_entries(base_uri, recursive=False):
-            if ent.is_dir:
+            try:
+                st = ctx.vfs.stat(ent)
+            except (YscbError, OSError):
                 continue
-            fname = str(ent.uri).replace("\\", "/").rsplit("/", 1)[-1]
+            if not st.exists or st.is_dir:
+                continue
+            fname = ent.name
             if fname and fname not in seen and _PLAN_AUTO_MD_RE.match(fname):
                 seen.add(fname)
                 names.append(fname)
-    except Exception:
+    except (YscbError, OSError):
         pass
     return tuple(names)
 
@@ -779,7 +783,7 @@ def _collect_plan_mentioned_paths(ctx: TaskContext, req: AwPlanGateRequest) -> f
             if not ctx.vfs.exists(file_uri):
                 continue
             text = ctx.vfs.read_bytes(file_uri).decode("utf-8", errors="replace")
-        except Exception:
+        except (YscbError, OSError):
             continue
         for m in _PLAN_PATH_RE.finditer(text):
             norm = _normalize_rel_candidate(m.group(1))

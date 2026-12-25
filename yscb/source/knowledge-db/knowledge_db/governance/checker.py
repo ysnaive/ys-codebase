@@ -446,7 +446,7 @@ def _list_dir_files_cached(
     for child_uri in vfs.iter_entries(uri, recursive=True):
         try:
             c_st = vfs.stat(child_uri)
-        except Exception:
+        except (YscbError, OSError):
             continue
         if c_st.is_dir:
             continue
@@ -477,7 +477,7 @@ def _collect_scoped_own_types(
             continue
         try:
             st = ctx.vfs.stat(uri)
-        except Exception:
+        except (YscbError, OSError):
             continue
         if not st.is_dir:
             nodes = _query_file_symbols_cached(ctx, rel_path, file_sym_cache)

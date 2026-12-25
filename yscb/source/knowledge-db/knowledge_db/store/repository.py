@@ -26,7 +26,10 @@ def _normalize_prefixes(path_prefix: Optional[str], path_prefixes: Sequence[str]
     raw_items.extend(path_prefixes)
     out: list[str] = []
     for item in raw_items:
-        norm = item.strip().replace("\\", "/").lstrip("./").rstrip("/")
+        norm = item.strip().replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.strip("/")
         if norm and norm not in out:
             out.append(norm)
     return tuple(out)

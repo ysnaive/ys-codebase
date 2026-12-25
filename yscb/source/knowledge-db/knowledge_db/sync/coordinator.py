@@ -204,7 +204,7 @@ def _ingest_dirty_markdown(
         uri = dirty_uris[rel]
         try:
             raw_text = ctx.vfs.read_bytes(uri).decode("utf-8", errors="replace")
-        except Exception:
+        except (YscbError, OSError):
             continue
         new_sps = tuple(sorted(set(all_spaces_for_file.get(rel, ()))))
         if not full_rebuild and prev_hashes.get(rel) == _quick_md_hash(raw_text):
