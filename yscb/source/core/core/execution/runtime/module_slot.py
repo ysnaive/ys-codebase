@@ -2123,32 +2123,6 @@ class LocalModuleSlotRegistry:
         with self._lock:
             return any(tree_id in slot.lifecycle_owner_trees for slot in self._slots.values())
 
-    def lookup_task(self, task_id: TaskId, *, require_initialized: bool = True) -> BoundTask:
-        """入tid->就緒取Task->回Task/拋Err"""
-        self._raise_if_degraded(task_id.module_id, str(task_id))
-        cur_tid = threading.get_ident()
-        cur_tree = resolve_active_call_tree_id()
-        for _attempt in range(3):
-            if require_initialized:
-                self.ensure_module_loaded_and_initialized(task_id.module_id)
-            else:
-                self.ensure_module_artifact_loaded(task_id.module_id)
-            with self._lock:
-                slot = self._slot_locked(task_id.module_id)
-                reentrant_lc = slot.is_owned_by_lifecycle(cur_tid, cur_tree)
-                ready = slot.artifact is not None and (
-                    not require_initialized
-                    or reentrant_lc
-                    or slot.phase in (_SlotPhase.INITIALIZED, _SlotPhase.STARTED)
-                )
-                task = slot.tasks.get(task_id) if ready else None
-            if not ready:
-                continue
-            if task is None:
-                raise YscbError(ErrorCode.TASK_NOT_FOUND, f"Task '{task_id}' not found in module '{task_id.module_id}'.", source_task=str(task_id))
-            return task
-        raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, f"Module '{task_id.module_id}' concurrently reloaded during lookup.", source_task=str(task_id))
-
     def map_batch_locally(self, task_id: TaskId, event_id: EventId, event_payloads: Sequence[JsonObject]) -> WorkerMapBatchReply:
         """入tid,eid->釘選映事件->回Rep"""
         pinned_art: Optional[LoadedModuleArtifact] = None

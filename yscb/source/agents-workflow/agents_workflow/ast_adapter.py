@@ -17,12 +17,9 @@ from typing import Final, Optional
 
 from core.surface.sdk import ErrorCode, TaskContext, YscbError
 from yscb.ast.sdk import (
-    AST_PARSE_FILES_REF,
     AST_QUERY_REGIONS_REF,
     FileParseItem,
     FileRegionsResult,
-    FileSymbolGraph,
-    ParseFilesInput,
     QueryRegionsInput,
     Span,
     SyntaxRegion,
@@ -260,35 +257,6 @@ def query_markdown_regions_chunked(
                         regions=res.regions,
                     )
         _save_disk_region_cache(ctx, cache)
-    return out
-
-
-def parse_markdown_files_chunked(
-    ctx: TaskContext,
-    items: Sequence[MarkdownRegionItem],
-) -> dict[str, FileSymbolGraph]:
-    """Batch-parse AST built-in Markdown headings/symbols while honoring batch limits."""
-    if not items:
-        return {}
-    out: dict[str, FileSymbolGraph] = {}
-    for start in range(0, len(items), MAX_AST_REGION_BATCH):
-        chunk = items[start : start + MAX_AST_REGION_BATCH]
-        req = ParseFilesInput(
-            items=tuple(
-                FileParseItem(
-                    target=it.path,
-                    language="markdown",
-                    inline_content=it.content,
-                )
-                for it in chunk
-            ),
-        )
-        outcome = ctx.call(AST_PARSE_FILES_REF, req)
-        if not outcome.ok or outcome.value is None:
-            msg = outcome.error.message if outcome.error is not None else "ast.parse_files failed"
-            raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Markdown CST parse failed: {msg}")
-        for graph in outcome.value.graphs:
-            out[graph.file_path] = graph
     return out
 
 

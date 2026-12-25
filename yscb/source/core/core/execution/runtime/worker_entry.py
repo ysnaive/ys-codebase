@@ -546,10 +546,6 @@ class WorkerSubprocessHandler(InboundCallHandler):
                 self._pre_elevated_steps.popitem(last=False)
 
     def on_control(self, kind: FrameKind, payload: JsonObject) -> JsonObject:
-        """入k,p->處控制訊框->回dict"""
-        return self._on_control_guarded(kind, payload)
-
-    def _on_control_guarded(self, kind: FrameKind, payload: JsonObject) -> JsonObject:
         """入k,p->處STOP或提權->回dict"""
         try:
             if kind == FrameKind.CONTROL_STOP:

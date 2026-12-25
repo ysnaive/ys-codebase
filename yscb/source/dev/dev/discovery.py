@@ -14,7 +14,6 @@ from typing import Final, Sequence
 from core.surface.sdk import TaskContext
 
 _IS_WIN: Final[bool] = sys.platform == "win32"
-_GLOB_META_CHARS: Final[tuple[str, ...]] = ("*", "?", "[")
 
 
 def _split_posix_parts(rel_posix: str) -> tuple[str, ...]:
@@ -207,8 +206,3 @@ def compile_exclude_patterns(patterns: Sequence[str]) -> CompiledExcludePatterns
         dir_prefixes=tuple(dir_prefixes),
         path_globs=tuple(path_globs),
     )
-
-
-def is_excluded_rel_path(rel_posix: str, patterns: Sequence[str]) -> bool:
-    """檢查相對 POSIX 路徑是否命中任一排除樣式（支援目錄段與副檔名通配）。"""
-    return compile_exclude_patterns(patterns).matches(rel_posix)

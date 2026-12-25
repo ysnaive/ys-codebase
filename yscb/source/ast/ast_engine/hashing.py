@@ -143,20 +143,6 @@ class CstTokenStream:
         return hashlib.sha256(b"\x1f".join(self.tokens)).hexdigest()
 
 
-def _is_docstring_expr_stmt(node: object, parent_type: str, is_first_named_in_block: bool) -> bool:
-    if not is_first_named_in_block:
-        return False
-    if parent_type not in ("module", "block"):
-        return False
-    ts = _get_ts()
-    if not isinstance(node, ts.Node):
-        return False
-    if node.type != "expression_statement":
-        return False
-    named = node.named_children
-    return len(named) == 1 and named[0].type == "string"
-
-
 def build_cst_token_stream(root_node: object, source_bytes: bytes) -> Optional[CstTokenStream]:
     """Walk CST once in document order, collecting non-comment, non-docstring leaf token spans."""
     ts = _get_ts()

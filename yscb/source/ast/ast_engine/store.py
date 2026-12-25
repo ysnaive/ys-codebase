@@ -541,21 +541,6 @@ class AstStore:
             (key, value),
         )
 
-    def add_file_spaces(self, tx: WriteTransaction, pairs: Sequence[tuple[str, str]]) -> None:
-        """Insert M:N (file_path, space_key) memberships idempotently."""
-        if not pairs:
-            return
-        tx.executemany(
-            "INSERT OR IGNORE INTO file_spaces (file_path, space_key) VALUES (?, ?)",
-            [(fp, normalize_space_id(sk)) for fp, sk in pairs],
-        )
-
-    def load_space_file_paths(self, tx: WriteTransaction, space_key: str) -> set[str]:
-        """Load all indexed file_paths currently belonging to a specific space_key."""
-        norm = normalize_space_id(space_key)
-        rows = tx.query_all("SELECT file_path FROM file_spaces WHERE space_key = ?", (norm,))
-        return {str(r[0]) for r in rows}
-
     def load_file_decl_hashes(self, tx: WriteTransaction, file_paths: Sequence[str]) -> dict[str, str]:
         """Load file_path -> decl_sig_hash ONLY for the given file_paths (O(|dirty|), chunked <=500)."""
         if not file_paths:
@@ -637,10 +622,6 @@ class AstStore:
             params,
         )
         return orphans
-
-    def purge_spaces(self, tx: WriteTransaction, space_keys: Sequence[str]) -> tuple[str, ...]:
-        """Clean M:N space memberships for the specified space keys, returning deleted file paths."""
-        return self.clean_space(tx, space_keys)
 
     def upsert_file_and_symbols(
         self,
@@ -845,11 +826,6 @@ class AstStore:
             union_spaces = tuple(sorted(existing_spaces | set(all_spaces)))
             stats_out.append((union_spaces, new_non_file_cnt - old_non_file_cnt, bool(missing_spaces)))
 
-    def load_file_hashes(self, tx: WriteTransaction) -> dict[str, tuple[str, str, str]]:
-        """Load file_path -> (space_key, content_hash, decl_sig_hash) for incremental change routing."""
-        rows = tx.query_all("SELECT file_path, space_key, content_hash, decl_sig_hash FROM files")
-        return {str(r[0]): (str(r[1]), str(r[2]), str(r[3])) for r in rows}
-
     def load_link_projections(
         self,
         tx: WriteTransaction,
@@ -929,26 +905,6 @@ class AstStore:
             )
         prev_fps = {fp: edge_fingerprint(rows) for fp, rows in existing_resolved_by_file.items()}
         return (records, prev_fps)
-
-    def load_import_bindings_map(self, tx: WriteTransaction) -> dict[str, dict[str, ImportBindingRow]]:
-        """Load persisted import_bindings keyed by (source_file -> local_alias -> row)."""
-        rows = tx.query_all(
-            """SELECT source_file, local_alias, target_expr, is_wildcard, is_reexport,
-                      target_file, target_ids_json, resolution_status
-               FROM import_bindings"""
-        )
-        out: dict[str, dict[str, ImportBindingRow]] = {}
-        for r in rows:
-            sf = str(r[0])
-            row = ImportBindingRow(
-                source_file=sf, local_alias=str(r[1]), target_expr=str(r[2]),
-                is_wildcard=bool(r[3]), is_reexport=bool(r[4]),
-                target_file=str(r[5]) if r[5] is not None else None,
-                target_ids=tuple(str(x) for x in json.loads(str(r[6]))),
-                resolution_status=ResolutionStatus(str(r[7])),
-            )
-            out.setdefault(sf, {})[row.local_alias] = row
-        return out
 
     def write_folded_and_bindings(
         self,

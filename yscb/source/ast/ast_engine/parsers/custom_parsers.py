@@ -270,12 +270,6 @@ def _flatten_section_lines(nodes: tuple[SymbolNode, ...]) -> tuple[list[int], li
     return (sec_lines, sec_ids)
 
 
-def _find_enclosing_section_id(nodes: tuple[SymbolNode, ...], line_no: int, fallback: str) -> str:
-    sec_lines, sec_ids = _flatten_section_lines(nodes)
-    pos = bisect.bisect_right(sec_lines, line_no) - 1
-    return sec_ids[pos] if pos >= 0 else fallback
-
-
 def refine_markdown_items(req: PostParseRefineInput) -> ParseFilesOutput:
     """Built-in post_parse_tasks hook extracting backtick/link REFERENCES edges and headingless doc_section fallback."""
     out_graphs: list[FileSymbolGraph] = []

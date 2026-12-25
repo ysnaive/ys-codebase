@@ -26,8 +26,6 @@ SYMBOL_SELECT_COLS: Final[str] = (
     "s.doc_summary, s.semantic_hash, s.detail_json, s.file_path, s.parent_id"
 )
 
-_ORD_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(r"#(\d+)$")
-
 
 def row_to_symbol_node(row: Sequence[object]) -> SymbolNode:
     """Reconstruct an immutable SymbolNode from a standard SYMBOL_SELECT_COLS SQL row."""

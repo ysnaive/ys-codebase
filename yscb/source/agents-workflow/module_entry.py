@@ -88,7 +88,6 @@ from agents_workflow.packaging_cli import (
     build_standalone_macro_context,
     run_aw_list,
     run_compile_cli,
-    run_release_cli,
     run_target_list,
     run_target_mutate,
 )
@@ -167,7 +166,7 @@ class AgentsWorkflowModule(Module):
     @task(cli=("release",), summary="Materialize 3-tier workflow assets with manifest diff & readonly lock", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=RELEASE_LOCK, concurrency=ConcurrencyMode.SERIALIZE)
     def release_cmd(self, req: ReleaseCliInput, ctx: TaskContext) -> ReleaseReport:
         with begin_module_vfs_cache_scope(ctx, self._module_vfs_cache), begin_region_cache_scope(self._region_cache):
-            return run_release_cli(ctx, req)
+            return materialize_workspace_bundle(ctx, force=req.force, dry_run=req.dry_run)
 
     @task(cli=("list",), summary="Inspect aggregated skills, standards, templates, slots, macros, or targets", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def list_cmd(self, req: AwListInput, ctx: TaskContext) -> AwListOutput:

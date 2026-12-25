@@ -70,7 +70,6 @@ class ActiveTurnSession:
     closing: bool = False
     invoked_tasks: dict[tuple[HostPath, TaskId], None] = field(default_factory=dict)
     extra_teardown_diags: list[ErrorDetail] = field(default_factory=list)
-    nested_committed_events: list[RawEventRecord] = field(default_factory=list)
     latched_fatal_error: Optional[ErrorDetail] = None
     step5_drain_release: Optional[Callable[[], None]] = None
 
@@ -404,7 +403,6 @@ class TurnSessionRegistry:
             if sess is not None:
                 if sess.latched_fatal_error is None:
                     sess.latched_fatal_error = err
-                sess.nested_committed_events.clear()
         turn.event_queue.clear()
 
     def get_latched_fatal_error(self, turn: TurnScope) -> Optional[ErrorDetail]:
@@ -595,23 +593,10 @@ class TurnSessionRegistry:
         turn: TurnScope,
         events: tuple[RawEventRecord, ...],
     ) -> None:
-        """入事件->記緩衝推佇列->回None"""
+        """入事件->推入回合事件佇列->回None"""
         if not events:
             return
-        with self._lock:
-            sess = self._sessions.get(turn.turn_id)
-            if sess is not None and not sess.closing:
-                sess.nested_committed_events.extend(events)
         turn.event_queue.append_committed(events)
-
-    def drain_session_nested_events(self, session: ActiveTurnSession) -> tuple[RawEventRecord, ...]:
-        """入會話->持鎖取空嵌套事件->回元組"""
-        with self._lock:
-            if not session.nested_committed_events:
-                return ()
-            out = tuple(session.nested_committed_events)
-            session.nested_committed_events.clear()
-            return out
 
     def record_imm_or_turn_diagnostic(
         self,

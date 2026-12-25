@@ -428,15 +428,6 @@ def _lookup_enclosing_in_index(
     return best
 
 
-def _find_enclosing_symbol_id(
-    roots: tuple[SymbolNode, ...],
-    start_byte: int,
-    fallback_file_id: str,
-) -> str:
-    """Locate the innermost SymbolNode containing start_byte, else fallback to file scope."""
-    return _lookup_enclosing_in_index(_build_span_level_index(roots), start_byte, fallback_file_id)
-
-
 class TreeSitterDriver:
     """Zero-language-branch Tree-sitter parser and SyntaxRegion extractor."""
 

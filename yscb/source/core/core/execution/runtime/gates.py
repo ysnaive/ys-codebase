@@ -663,11 +663,6 @@ class LifecycleReloadGate:
         with self._cond:
             return self._reloading_all_count > 0 or any(d.module_id in self._reloading_mod_counts for d in descriptors)
 
-    def has_leased_pre_quiesce(self, turn_id: str, call_tree_id: str) -> bool:
-        """入turn與tree->於_cond查靜止前->回bool"""
-        with self._cond:
-            return any(bool(k) and k in self._q.pre_quiesce_ids for k in (turn_id, call_tree_id))
-
     def _can_wait_leased_quiesce_locked(self, request: InvokeRequest) -> bool:
         """入request（持_cond）->判靜止可等->回bool"""
         if not self._q.leased:

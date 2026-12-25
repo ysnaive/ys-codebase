@@ -185,11 +185,6 @@ def run_compile_cli(ctx: TaskContext, req: CompileCliInput) -> CompileCliOutput:
     )
 
 
-def run_release_cli(ctx: TaskContext, req: ReleaseCliInput) -> ReleaseReport:
-    """Execute 3-tier materialization."""
-    return materialize_workspace_bundle(ctx, force=req.force, dry_run=req.dry_run)
-
-
 def _summarize_target(spec: TargetSpec) -> str:
     parts: list[str] = []
     if spec.description.strip():

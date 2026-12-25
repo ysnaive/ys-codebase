@@ -304,11 +304,6 @@ def load_valid_disk_tasks_index(
     return parsed if parsed.module_id == expected_module else None
 
 
-def is_valid_disk_tasks_index(idx_hp: Optional[HostPath], expected_module: ModuleId) -> bool:
-    """入p/mid->防穿透驗索引->回bool"""
-    return load_valid_disk_tasks_index(idx_hp, expected_module) is not None
-
-
 def resolve_launcher_script_path(host_dir: HostPath, explicit: Optional[HostPath]) -> Optional[HostPath]:
     """入host/p->防穿透探腳本->回HostPath?"""
     if explicit is not None:
