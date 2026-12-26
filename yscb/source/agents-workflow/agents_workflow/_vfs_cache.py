@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+import json
 from typing import Callable, Final, Optional, TypeVar
 
 from core.surface.sdk import SemanticUri, TaskContext, YscbError
@@ -22,17 +23,21 @@ class ModuleVfsCache:
 
     text_cache: dict[tuple[str, str], Optional[str]] = field(default_factory=dict)
     bytes_cache: dict[tuple[str, str], Optional[bytes]] = field(default_factory=dict)
+    json_cache: dict[tuple[str, str], object] = field(default_factory=dict)
     entries_cache: dict[tuple[str, str, bool], Optional[tuple[SemanticUri, ...]]] = field(default_factory=dict)
     exists_cache: dict[tuple[str, str], bool] = field(default_factory=dict)
     phys_cache: dict[tuple[str, str], Optional[str]] = field(default_factory=dict)
+    decoded_workflow_regs: Optional[tuple[object, object]] = None
 
     def clear(self) -> None:
         """Clear all cached read-only `module://` entries."""
         self.text_cache.clear()
         self.bytes_cache.clear()
+        self.json_cache.clear()
         self.entries_cache.clear()
         self.exists_cache.clear()
         self.phys_cache.clear()
+        self.decoded_workflow_regs = None
 
 
 _ACTIVE_CACHE_VAR: Final[ContextVar[Optional[tuple[ModuleVfsCache, str]]]] = ContextVar(
@@ -65,6 +70,29 @@ def get_active_module_root_key() -> str:
     """Return the active workspace `module://` physical root key, or '' if unscoped."""
     active = _ACTIVE_CACHE_VAR.get()
     return active[1] if active is not None else ""
+
+
+def get_active_module_vfs_cache() -> Optional[ModuleVfsCache]:
+    """Return the active instance-scoped ModuleVfsCache, or None if unscoped."""
+    active = _ACTIVE_CACHE_VAR.get()
+    return active[0] if active is not None else None
+
+
+def vfs_read_json_cached(ctx: TaskContext, uri: SemanticUri) -> object:
+    """Read and parse a strictly read-only `module://` JSON file with bounded caching."""
+    active = _ACTIVE_CACHE_VAR.get()
+    if uri.scheme == "module" and active is not None:
+        cache, root_key = active
+        key = (root_key, uri.rel_path)
+        if key in cache.json_cache:
+            return cache.json_cache[key]
+        raw_txt = vfs_read_text_cached(ctx, uri)
+        parsed = json.loads(raw_txt)
+        if len(cache.json_cache) >= _MAX_ENTRIES:
+            cache.json_cache.clear()
+        cache.json_cache[key] = parsed
+        return parsed
+    return json.loads(vfs_read_text_cached(ctx, uri))
 
 
 def mark_compile_non_cacheable() -> None:

@@ -372,13 +372,25 @@ def verify_donor_deps_against_source(
         src_uri = _map_rel(rel_path)
         if src_uri is None:
             continue
-        try:
-            raw_txt = ctx.vfs.read_text(src_uri)
-            cur_val: Optional[str] = _blake2b16_bytes(raw_txt.encode("utf-8")) if hash_content else raw_txt
-        except FileNotFoundError:
-            cur_val = None
-        except (ValueError, YscbError, OSError):
-            return False
+        if hash_content:
+            try:
+                cur_val: Optional[str] = _blake2b16_bytes(ctx.vfs.read_bytes(src_uri))
+            except FileNotFoundError:
+                try:
+                    cur_val = _blake2b16_bytes(ctx.vfs.read_text(src_uri).encode("utf-8"))
+                except FileNotFoundError:
+                    cur_val = None
+                except (ValueError, YscbError, OSError):
+                    return False
+            except (ValueError, YscbError, OSError):
+                return False
+        else:
+            try:
+                cur_val = ctx.vfs.read_text(src_uri)
+            except FileNotFoundError:
+                cur_val = None
+            except (ValueError, YscbError, OSError):
+                return False
         if cur_val != expected_text:
             return False
     for rel_path, expected_bytes in bytes_items:

@@ -54,6 +54,7 @@ from ._vfs_cache import (
     vfs_exists_cached,
     vfs_iter_entries_cached,
     vfs_read_bytes_cached,
+    vfs_read_json_cached,
     vfs_read_text_cached,
 )
 from .affix import resolve_effective_skill_names
@@ -1061,6 +1062,24 @@ def compute_config_fingerprint(
     return hashlib.sha256(_canonical_json((eff, sc)).encode("utf-8")).hexdigest()
 
 
+def _json_tree_equal(a: object, b: object) -> bool:
+    """Short-circuit structural equality matching _canonical_json (Mapping==dict, tuple==list, strict scalar types)."""
+    if a is b:
+        return True
+    if isinstance(a, Mapping):
+        if not isinstance(b, Mapping) or len(a) != len(b):
+            return False
+        for k, va in a.items():
+            if k not in b or not _json_tree_equal(va, b[k]):
+                return False
+        return True
+    if isinstance(a, (list, tuple)):
+        if not isinstance(b, (list, tuple)) or len(a) != len(b):
+            return False
+        return all(_json_tree_equal(xa, xb) for xa, xb in zip(a, b))
+    return type(a) is type(b) and a == b
+
+
 def _is_donor_metadata_equivalent(
     ctx: TaskContext,
     base_state: _LoadedPackagingState,
@@ -1071,16 +1090,16 @@ def _is_donor_metadata_equivalent(
     if donor_overlay.donor_tasks_index is None:
         return False
     try:
-        inst_ctb = json.loads(vfs_read_text_cached(ctx, SemanticUri("module", f"{d_mod}/contributes/agents-workflow.json")))
+        inst_ctb = vfs_read_json_cached(ctx, SemanticUri("module", f"{d_mod}/contributes/agents-workflow.json"))
     except (FileNotFoundError, ValueError, YscbError, OSError):
         return False
-    if _canonical_json(inst_ctb) != _canonical_json(donor_overlay.raw_contributes):
+    if not _json_tree_equal(inst_ctb, donor_overlay.raw_contributes):
         return False
     try:
-        inst_ti = json.loads(vfs_read_text_cached(ctx, SemanticUri("module", f"{d_mod}/tasks.index.json")))
+        inst_ti = vfs_read_json_cached(ctx, SemanticUri("module", f"{d_mod}/tasks.index.json"))
     except (FileNotFoundError, ValueError, YscbError, OSError):
         return False
-    if _canonical_json(inst_ti) != _canonical_json(donor_overlay.donor_tasks_index):
+    if not _json_tree_equal(inst_ti, donor_overlay.donor_tasks_index):
         return False
     remapped = DonorCompileOverlay(
         module_id=d_mod,

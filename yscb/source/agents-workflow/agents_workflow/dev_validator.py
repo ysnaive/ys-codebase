@@ -22,6 +22,7 @@ from ._cli_dtos import (
 )
 from .compiler import DonorCompileOverlay, compile_workspace_bundle
 from ._prof import prof_scope
+from ._vfs_cache import get_active_module_vfs_cache
 from .workflow_dag import (
     STEP_OR_WORKFLOW_ID_RE,
     flatten_workflow_node,
@@ -73,25 +74,37 @@ def _collect_known_task_ids(
     ctx: TaskContext,
     target_mod: str,
     source_root_uri: str,
+    *,
+    need_workspace_tasks: bool = True,
 ) -> tuple[set[str], Optional[Mapping[str, JsonValue]]]:
     known: set[str] = set()
     donor_tasks_index: Optional[Mapping[str, JsonValue]] = None
-    tl_out = ctx.call(_TASKS_LIST_REF, _TasksListReq())
-    if tl_out.ok and isinstance(tl_out.value, Mapping):
-        raw_tasks = tl_out.value.get("tasks")
-        if isinstance(raw_tasks, (list, tuple)):
-            for item in raw_tasks:
-                if isinstance(item, Mapping) and type(item.get("task_id")) is str:
-                    known.add(str(item["task_id"]))
+    if need_workspace_tasks:
+        tl_out = ctx.call(_TASKS_LIST_REF, _TasksListReq())
+        if tl_out.ok and isinstance(tl_out.value, Mapping):
+            raw_tasks = tl_out.value.get("tasks")
+            if isinstance(raw_tasks, (list, tuple)):
+                for item in raw_tasks:
+                    if isinstance(item, Mapping) and type(item.get("task_id")) is str:
+                        known.add(str(item["task_id"]))
     cc_out = ctx.call(_COMPILE_CONTRACTS_REF, _CompileContractsReq(module_id=target_mod, source_uri=source_root_uri))
     if cc_out.ok and cc_out.value is not None:
         donor_tasks_index = cc_out.value.tasks_index
-        raw_idx_tasks = cc_out.value.tasks_index.get("tasks")
-        if isinstance(raw_idx_tasks, (list, tuple)):
-            for item in raw_idx_tasks:
-                if isinstance(item, Mapping) and type(item.get("task_id")) is str:
-                    known.add(str(item["task_id"]))
+        if need_workspace_tasks:
+            raw_idx_tasks = cc_out.value.tasks_index.get("tasks")
+            if isinstance(raw_idx_tasks, (list, tuple)):
+                for item in raw_idx_tasks:
+                    if isinstance(item, Mapping) and type(item.get("task_id")) is str:
+                        known.add(str(item["task_id"]))
     return (known, donor_tasks_index)
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedWorkspaceWorkflowRegs:
+    ws_steps: dict[str, StepSpec]
+    ws_workflows: dict[str, WorkflowSpec]
+    ws_wires: tuple[WireSpec, ...]
+    owned_mods: frozenset[str]
 
 
 def _validate_donor_workflow_contributes(
@@ -118,15 +131,48 @@ def _validate_donor_workflow_contributes(
     has_donor_decls = any(isinstance(x, (Mapping, list, tuple)) and x for x in (raw_steps, raw_workflows, raw_wires))
 
     agg = ctx.load_contributes()
-    ws_steps: dict[str, StepSpec] = (
-        dict(agg.decode_point("steps", dict[str, StepSpec])) if agg.has_point("steps") else {}
-    )
-    ws_workflows: dict[str, WorkflowSpec] = (
-        dict(agg.decode_point("workflows", dict[str, WorkflowSpec])) if agg.has_point("workflows") else {}
-    )
-    ws_wires: tuple[WireSpec, ...] = (
-        tuple(agg.decode_point("wires", tuple[WireSpec, ...])) if agg.has_point("wires") else ()
-    )
+    active_cache = get_active_module_vfs_cache()
+    cached_regs: Optional[_CachedWorkspaceWorkflowRegs] = None
+    if active_cache is not None and active_cache.decoded_workflow_regs is not None:
+        cached_agg, cached_val = active_cache.decoded_workflow_regs
+        if cached_agg is agg and isinstance(cached_val, _CachedWorkspaceWorkflowRegs):
+            cached_regs = cached_val
+    if cached_regs is None:
+        ws_steps_d: dict[str, StepSpec] = (
+            dict(agg.decode_point("steps", dict[str, StepSpec])) if agg.has_point("steps") else {}
+        )
+        ws_workflows_d: dict[str, WorkflowSpec] = (
+            dict(agg.decode_point("workflows", dict[str, WorkflowSpec])) if agg.has_point("workflows") else {}
+        )
+        ws_wires_d: tuple[WireSpec, ...] = (
+            tuple(agg.decode_point("wires", tuple[WireSpec, ...])) if agg.has_point("wires") else ()
+        )
+        owned_mods_set: set[str] = set()
+        for sid in ws_steps_d:
+            origin = agg.provenance.origin_for(f"/steps/{sid}")
+            if origin is not None:
+                owned_mods_set.update(origin.contributors)
+        for wid in ws_workflows_d:
+            origin = agg.provenance.origin_for(f"/workflows/{wid}")
+            if origin is not None:
+                owned_mods_set.update(origin.contributors)
+        for idx in range(len(ws_wires_d)):
+            origin = agg.provenance.origin_for(f"/wires/{idx}")
+            if origin is not None and origin.final_owner:
+                owned_mods_set.add(origin.final_owner)
+        cached_regs = _CachedWorkspaceWorkflowRegs(
+            ws_steps=ws_steps_d,
+            ws_workflows=ws_workflows_d,
+            ws_wires=ws_wires_d,
+            owned_mods=frozenset(owned_mods_set),
+        )
+        if active_cache is not None:
+            active_cache.decoded_workflow_regs = (agg, cached_regs)
+    ws_steps = cached_regs.ws_steps
+    ws_workflows = cached_regs.ws_workflows
+    ws_wires = cached_regs.ws_wires
+    if not has_donor_decls and module_id not in cached_regs.owned_mods:
+        return
     steps: dict[str, StepSpec] = {}
     removed_steps: set[str] = set()
     for sid, spec in ws_steps.items():
@@ -294,8 +340,19 @@ def validate_module_aw_contributes(
     if not isinstance(raw_obj, dict):
         return DevCheckValidatorOutput()
 
+    raw_steps = raw_obj.get("steps")
+    raw_macros = raw_obj.get("macros")
+    need_workspace_tasks = (
+        (isinstance(raw_steps, Mapping) and bool(raw_steps))
+        or (isinstance(raw_macros, Mapping) and bool(raw_macros))
+    )
     with prof_scope(ctx, "Aw/DevValidateCollectTasks"):
-        known_tasks, donor_tasks_index = _collect_known_task_ids(ctx, req.module_id, req.source_root_uri)
+        known_tasks, donor_tasks_index = _collect_known_task_ids(
+            ctx,
+            req.module_id,
+            req.source_root_uri,
+            need_workspace_tasks=need_workspace_tasks,
+        )
     raw_skills = raw_obj.get("skills")
     if isinstance(raw_skills, Mapping):
         for sid, sval in raw_skills.items():
