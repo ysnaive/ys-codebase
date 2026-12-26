@@ -6,13 +6,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 import os
 import re
 import stat
 import threading
 from types import MappingProxyType
-from typing import Final, Mapping, Optional, Sequence
+from typing import Final, Optional, Sequence
 
 from core.filesystem.fs import (
     MAX_JSON_FILE_BYTES,
@@ -164,6 +165,8 @@ class _CtbMergeCtx:
     is_project_override: bool
     unique_owners: dict[str, dict[str, str]]
     issues: list[ValidationIssue]
+    unique_schema_memo: dict[int, bool] = field(default_factory=dict)
+    unique_schema_pinned: list[object] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -487,13 +490,15 @@ def _ctb_select_branch_for_value(
 ) -> JsonObject:
     """輸入 Schema、JsonValue 與 $defs -> 展開分支後依序嘗試嚴格與寬鬆匹配，未命中回退首分支或解參照節點（無 I/O） -> 回傳單一 JsonObject 分支不拋錯。"""
     cands = _ctb_iter_candidate_branches(schema, defs)
+    if len(cands) <= 1:
+        return cands[0] if cands else ctb_deref_schema(schema, defs)
     for cand in cands:
         if ctb_schema_branch_matches_strict(val, cand, defs):
             return cand
     for cand in cands:
         if _ctb_branch_matches_value(cand, val, defs):
             return cand
-    return cands[0] if cands else ctb_deref_schema(schema, defs)
+    return cands[0]
 
 
 def _ctb_resolve_compatible_branch(
@@ -593,6 +598,85 @@ def _ctb_prune_unique_owners(ptr: str, ctx: _CtbMergeCtx) -> None:
         del ctx.unique_owners[k]
 
 
+_CTB_UNIQUE_SCAN_MAX_DEPTH: Final[int] = 64
+_CTB_UNIQUE_SCAN_MAX_NODES: Final[int] = 2048
+
+
+def _ctb_schema_has_unique_strategy(
+    schema: JsonObject,
+    defs: JsonObject,
+    ctx: _CtbMergeCtx,
+) -> bool:
+    """輸入 Schema、$defs 與合併上下文 -> 檢查子樹是否含 x-yscb-merge=='unique'（防循環 $ref 汙染與 id() ABA） -> 含 unique 回傳 True。"""
+    if not schema:
+        return False
+    memo = ctx.unique_schema_memo
+    pinned = ctx.unique_schema_pinned
+    budget = [_CTB_UNIQUE_SCAN_MAX_NODES]
+
+    def _walk(node: JsonObject, depth: int, visiting: frozenset[int]) -> tuple[bool, bool]:
+        if not node:
+            return (False, False)
+        if depth > _CTB_UNIQUE_SCAN_MAX_DEPTH or budget[0] <= 0:
+            return (True, True)
+        budget[0] -= 1
+        if node.get("x-yscb-merge") == "unique":
+            return (True, False)
+        d_info = ctb_deref_schema_info(node, defs)
+        resolved = d_info.resolved
+        if resolved.get("x-yscb-merge") == "unique":
+            return (True, False)
+        cache_obj = d_info.base_target if resolved is d_info.base_target else node
+        key = id(cache_obj)
+        cached = memo.get(key)
+        if cached is not None:
+            return (cached, False)
+        if key in visiting:
+            return (False, True)
+        next_vis = visiting | {key}
+        saw_cycle = False
+        for seq_k in ("anyOf", "oneOf", "allOf", "prefixItems"):
+            seq = resolved.get(seq_k)
+            if isinstance(seq, (list, tuple)):
+                for item in seq:
+                    if isinstance(item, Mapping):
+                        found, cyc = _walk(item, depth + 1, next_vis)
+                        if found:
+                            memo[key] = True
+                            pinned.append(cache_obj)
+                            return (True, False)
+                        if cyc:
+                            saw_cycle = True
+        props = resolved.get("properties")
+        if isinstance(props, Mapping):
+            for prop_sc in props.values():
+                if isinstance(prop_sc, Mapping):
+                    found, cyc = _walk(prop_sc, depth + 1, next_vis)
+                    if found:
+                        memo[key] = True
+                        pinned.append(cache_obj)
+                        return (True, False)
+                    if cyc:
+                        saw_cycle = True
+        for single_k in ("additionalProperties", "items"):
+            sub_sc = resolved.get(single_k)
+            if isinstance(sub_sc, Mapping):
+                found, cyc = _walk(sub_sc, depth + 1, next_vis)
+                if found:
+                    memo[key] = True
+                    pinned.append(cache_obj)
+                    return (True, False)
+                if cyc:
+                    saw_cycle = True
+        if not saw_cycle:
+            memo[key] = False
+            pinned.append(cache_obj)
+        return (False, saw_cycle)
+
+    found_root, _ = _walk(schema, 0, frozenset())
+    return found_root
+
+
 def _ctb_seed_unique_owners_recursive(
     ptr: str,
     val: JsonValue,
@@ -602,6 +686,8 @@ def _ctb_seed_unique_owners_recursive(
     ctx: _CtbMergeCtx,
 ) -> None:
     """輸入新節點 ptr、val、schema、$defs、donor 與上下文 -> 對 UNIQUE 層登記擁有者並遞迴走訪子樹（無 I/O） -> 原地更新 unique_owners 不拋錯。"""
+    if not _ctb_schema_has_unique_strategy(schema, defs, ctx):
+        return
     resolved = _ctb_deref_preserving_meta(schema, defs)
     active_sc = _ctb_select_branch_for_value(resolved, val, defs)
     raw_m = resolved.get("x-yscb-merge")

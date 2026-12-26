@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import difflib
 from enum import Enum
@@ -15,7 +16,7 @@ import json
 import math
 import os
 import re
-from typing import Final, Mapping, Optional, Sequence
+from typing import Final, Optional, Sequence
 
 from core.filesystem.fs import (
     MAX_JSON_FILE_BYTES,
