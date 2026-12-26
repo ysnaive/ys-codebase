@@ -245,6 +245,22 @@
   - 其餘穩守紀錄：`01` `241.48ms`、`02` `622.70ms`、`05` `288.29ms`、`06` `417.41ms`、`07` `311.08ms`、`08` `292.60ms`。
 - **Wave 13 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**281/281 PASS**（`core` 103/103、`dev` 74/74、`ast` 51/51、`knowledge-db` 12/12、`agents-workflow` 36/36、`agents-workflow-coding` 5/5；新增 3 項單元回歸測試），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
 
+### Wave 14 總結（`b973df38` -> `7f79d7e3`，4 KEEP / 0 REVERT / 1 反方駁回）
+- **三路盲眼審計 + 盲眼假陽性審批**：合併 8 項候選（`poc/wave14_candidates.md`：效能 2 項 `W14-P1`/`W14-P2`、BUG 2 項皆 P2 / 0 P1、潔淨度 4 項 copy-paste 去重 / 全倉 254 檔死碼與吞錯歸零），經盲眼 Devil's Advocate（`98abdf0f`）逐條複審：**7 項 `[VERIFIED_SAFE]`、1 項 `[REJECTED]`**（駁回 `W14-P2` `gc.disable()`：於共置 `venv_group: "ast"` 常駐多執行緒 Tier 1 Worker 突變行程全域 GC 狀態違反隔離精神，且受 `FORBIDDEN_THREADING_LOCK`/`FORBIDDEN_GLOBAL_STMT` 結構性禁止鎖保護，並橫跨阻塞 I/O 與外部 RPC）：
+  - `113f9baa`（`W14-P1a`/`W14-BUG-01`/`W14-BUG-02`）：`ast/grep_service.py` 區分大小寫 UTF-8 字节字面值快掃（嚴格排他 `\x0b`/`\x0c`/`\x1c`–`\x1e`/孤立 `\r`/`\x85`/`\u2028`/`\u2029` 與 `\ufffd`，未命中檔零解碼）＋保留 `SemanticUri`；`store.py` `edge_fingerprint()` 補齊 `start_line/start_col/end_line/end_col/snippet` 修正 `contract_relink` 與 `--rebuild` 不等價；`engine.py` `_ensure_snapshot_ready` 修正 `ast_config_hash` 漂移且 0 髒檔誤報 `is_stale=False`（遵守全配置空間檔案數、門檻為 0 停用與搶占回傳約束）。
+  - `d453e0fd`（`W14-P1b`）：`core/filesystem/vfs/{provider.py, mount.py, scoped.py}` 新增 POSIX 唯讀零 `HostPath` 單次 `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` + `os.fstat` 快路徑（保留根與中繼目錄 `lstat` 驗 symlink、完整兩層覆蓋掛載隔離、以及 `ENOENT`/`ELOOP`/`EISDIR`/`PermissionError`/FIFO 例外完全對齊，公開 `resolve_contained_subpath` 與 `fs.__all__` 零變更）。
+  - `0dca7ab6`（`W14-H-01`/`W14-H-02`）：`ConfigStore` 抽出 `_read_and_merge_module_layers(..., tolerate_invalid_schema=...)` 保留 `get_module_redacted_dict` fail-closed 語意；`database.py` `_STG_AUTH_MUTATION_ACTIONS` 改由 `_STG_DDL_AUTH_ACTIONS | frozenset(...)` 衍生消除 20L 重複。
+  - `7f79d7e3`（`W14-H-03`/`W14-H-04`）：抽出 `_build_fake_env_result` 與 `_harness.init_minimal_workspace` 消除兩處測試輔助重複（零改動任何斷言）。
+- **Wave 14 效能驗證**（[poc/wave14_after.json](./poc/wave14_after.json)，`sha=7f79d7e3`，Warmup 1× + N=5 中位數，`/tmp/yscb_perf_bench_ws`；**6 項場景再創全閉環歷史最低紀錄**）：
+  - `06_ast_grep_multi_warm`: `417.41 ->` **`382.66ms`**（**-34.75ms / -8.3% / 3.8× IQR**，累計 **`1676.08 -> 382.66ms` = -77.2% / 4.38×**！）
+  - `04_ast_cold_index`: `5260.86 ->` **`5176.16ms`**（**-84.70ms / -1.6%**，較 W1 9008ms 累計 **-42.5%**）
+  - `02_core_status_cold`: `622.70 ->` **`619.13ms`**（累計 **-50.3% / 2.01×**）
+  - `05_daemon_warm_list`: `288.29 ->` **`275.34ms`**（累計 **-60.6% / 2.54×**）
+  - `07_ast_refs_warm`: `311.08 ->` **`305.92ms`**（累計 **-58.9% / 2.43×**）
+  - `08_ast_impact_warm`: `292.60 ->` **`289.42ms`**（累計 **-58.6% / 2.42×**）
+  - 其餘穩守紀錄：`01` `240.82ms`、`03` `1168.52ms`、`09` `500.35ms`、`10` `289.74ms`。
+- **Wave 14 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**282/282 PASS**（`core` 103/103、`dev` 74/74、`ast` 52/52、`knowledge-db` 12/12、`agents-workflow` 36/36、`agents-workflow-coding` 5/5；新增 1 項綜合單元回歸測試），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
+
 ---
 
 ## 3. 停機原因與收官宣告 (Stop Reason & Loop Closure)
