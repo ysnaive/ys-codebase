@@ -76,6 +76,11 @@
 | W6-01 | 23:35 | BUG+HYG | `ast` `ast_engine/{linker,models,hashing,store}.py`, `tests/` | 修復 Wave 4 `W4-BUG-01` 回歸：`_resolve_member_chain` 支援 3+ 段巢狀型別與繼承欄位鏈 (`W6-BUG-01`)；抽取 `detail_to_dict` 與 `_append_file_symbol_rows` (`W6-H-01/02`) | 新增 4 案例鏈式解析單測；`ast` 46/46 PASS（`-109` 淨碼行） | PASS | KEEP | `b79e58bf` |
 | W6-02 | 23:37 | BUG | `agents-workflow` `compiler,releaser,dev_validator,builtins_macros`, `tests/` | `release_manifest.json` 記錄跨模組 `config_fingerprints` 補齊 `config.local://` 失效 (`W6-BUG-02`)、逐元素剝離自有 workflow chain (`W6-BUG-03`)、`eval_macro_include` 補 `@/` 歸屬守衛 (`W6-BUG-04`) | 新增跨模組 `config.local://` 實測與 3 模組 chain 單測；`aw` 31/31 PASS | PASS | KEEP | `7dba8547` |
 | W6-03 | 23:38 | HYG | `core`, `dev`, `ast` (`tests/`, 4 files) | 清除 4 支測試檔內 5 處未用匯入 (`W6-H-03`) | `dev check --all --strict` 7/7 PASS | PASS | KEEP | `e1e14119` |
+| W7-01 | 00:15 | PERF | `core` `foundation/codec.py`, `tests/` | `_ActiveCodecMemo` 補齊 `dc_plans` 消除循環型 `@dataclass`（`SymbolNode`）單次請求 1,852× 重編譯 (`W7-P1`) | `09_kdb_docs_check_warm`: `771.77 -> 660.85ms (-14.4%)`；新增循環計畫單測 | PASS | KEEP | `fdb4eb79` |
+| W7-02 | 00:18 | PERF | `yscb.py` | `--help`/`-h` 經既有 `core.surface.cli` PEP 562 門面直通渲染，免預載 `entrypoint.py` 等 12 支模組 (`W7-P2`) | `01_launcher_help_cold`: `430.38 -> 335.59ms (-22.0%，累計 -51.8% / 2.08×)` | PASS | KEEP | `f22a3324` |
+| W7-03 | 00:19 | BUG+HYG | `core` `system_groups,lazy_sessions,surface_helpers,provider` | `env_repair` `os.scandir` 加 `with` 防 FD 洩漏 (`W7-BUG-03`)；去重 peer 複用、空間邊界與刪檔重試 (`W7-H-03/04/06`) | `-26` 淨行數；`core` 98/98 PASS | PASS | KEEP | `37b14c14` |
+| W7-04 | 00:21 | BUG+HYG | `ast`, `knowledge-db` (9 files) | `config_changed` 搭 `req.spaces` 強制全重建 (`W7-BUG-01` P1)、`kdb docs check` 回報 `watermark_stamped=True` (`W7-BUG-02` P1)；去重 outline/subckt/SQL/JSON (`W7-H-01/05/07/08`) | `ast` 46/46 + `kdb` 12/12 PASS（新增 2 項回歸斷言，`-37` 淨行數） | PASS | KEEP | `f4c40f0b` |
+| W7-05 | 00:22 | BUG+HYG | `agents-workflow` `packaging_cli,module_entry`, `tests/` | 獨立巨集套用 `skill_prefix`/`postfix` 含 `ValueError` 回退 (`W7-BUG-04`)、`aw list` 對齊編譯器檔名 (`W7-BUG-05`)、抽取 `_compile_cache_scope` (`W7-H-02`) | 新增獨立巨集與列表單測；`aw` 32/32 PASS | PASS | KEEP | `4924f752` |
 
 ---
 
@@ -145,6 +150,21 @@
 - **三路盲眼審計 + 盲眼假陽性審批**：效能盲審連續第 2 輪宣告 **`AUDIT_CONVERGED: 0 FINDINGS`**；BUG 盲審揪出 1 項 Wave 4 回歸（`W6-BUG-01`：`linker.py` 3+ 段具名型別成員鏈截斷）與 3 項既有 `agents-workflow` 缺陷（`W6-BUG-02` `config.local://` 跨模組短接漏失、`W6-BUG-03` 多貢獻者 workflow chain 覆寫、`W6-BUG-04` `eval_macro_include` `@/` 欠缺來源守衛）；潔淨度盲審全倉僅餘 `ast` 兩組去重（`W6-H-01/02`）與 4 支測試未用匯入（`W6-H-03`），7/7 經盲眼 Devil's Advocate 複審核准落地。
 - **Wave 6 效能驗證**（[poc/wave6_after.json](./poc/wave6_after.json)，`sha=e1e14119`）：`01` `430.38ms`、`02` `1037.76ms`、`03` `1780.86ms`、`04` `6093.34ms`、`05` `457.61ms`、`06` `590.27ms`、`07` `464.58ms`、`08` `452.98ms`、`09` `771.77ms`、`10` `543.81ms`（標準 Python 暖編譯實測穩定 `~303ms`），全面維持紀錄水位，零效能回歸。
 - **Wave 6 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**265/265 PASS**（`core` 97/97、`dev` 74/74、`ast` 46/46、`knowledge-db` 12/12、`agents-workflow` 31/31、`agents-workflow-coding` 5/5；新增 2 項 Wave 6 單元回歸測試與跨模組 `config.local://` 沙盒實測），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
+
+### Wave 7 總結（`6bb87d40` -> `4924f752`，5 KEEP / 0 REVERT）
+- **三路盲眼審計 + 盲眼假陽性審批**：合併 15 項候選（`poc/wave7_candidates.md`：效能 2 項、BUG 5 項含 2 項 P1、潔淨度 8 項 copy-paste 去重；未用匯入／死碼／只寫欄位／吞錯已全數收斂至 0），經盲眼 Devil's Advocate 15/15 複審核准並補齊關鍵邊界（`W7-P2` 四項 AST／旗標白名單約束、`W7-BUG-04` `ValueError` 回退、`W7-H-06` 保留 symlink 訊息）；另將 AST 2-thread 平行解析登錄至 Exit B `DA-11`。
+- **Wave 7 效能總表**（[poc/wave7_after.json](./poc/wave7_after.json)，`sha=4924f752`，Warmup 1× + N=5 中位數，`/tmp/yscb_perf_bench_ws`；多項主力場景刷新全閉環紀錄）：
+  - `01_launcher_help_cold`: `430.38 -> 335.59ms` (**-22.0%**，`IQR 16.05`，累計 **-51.8% / 2.08×**)
+  - `02_core_status_cold`: `1037.86ms` (`IQR 18.17`，累計 **-16.6%**)
+  - `03_dev_check_all_cold`: **`1739.29ms`** (`IQR 11.75`，累計 **-85.0% / 6.67×**)
+  - `04_ast_cold_index`: `6116.97ms` (`IQR 181.63`，較 Wave 1 9008ms 累計 **-32.1%**，349 檔)
+  - `05_daemon_warm_list`: `449.72ms` (`IQR 23.27`，累計 **-35.7%**)
+  - `06_ast_grep_multi_warm`: **`573.72ms`** (`IQR 20.64`，累計 **-65.8% / 2.92×**)
+  - `07_ast_refs_warm`: `469.07ms` (`IQR 17.10`，累計 **-37.0%**)
+  - `08_ast_impact_warm`: `446.48ms` (`IQR 9.71`，累計 **-36.2%**)
+  - `09_kdb_docs_check_warm`: `771.77 -> 660.85ms` (**-14.4%**，`IQR 19.50`，累計 **-48.1% / 1.93×** 且涵蓋 2× 託管文檔)
+  - `10_aw_compile_warm`: **`449.35ms`** (`IQR 9.61`，累計 **-33.3%**)
+- **Wave 7 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**267/267 PASS**（`core` 98/98、`dev` 74/74、`ast` 46/46、`knowledge-db` 12/12、`agents-workflow` 32/32、`agents-workflow-coding` 5/5；新增 2 項單元回歸測試並收緊 2 項現有測試斷言），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns, `[stamped last_docs_check_gen]`)**。
 
 ---
 

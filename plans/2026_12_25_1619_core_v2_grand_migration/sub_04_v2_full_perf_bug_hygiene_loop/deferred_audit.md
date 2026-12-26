@@ -21,6 +21,7 @@
 | **DA-08** | Public SDK 擴展 (`W3-P8`) | `yscb.ast.sdk.QueryNodesInput` (`names` 過濾欄) | `kdb docs check` Phase-1 查詢 197 檔回傳 866 個型別節點（619KB / 118ms），若加 `names` 過濾僅回 84 筆（61KB / 12ms，9.5× 快） | 變更凍結 Public SDK DTO `QueryNodesInput` 欄位簽名 | 高收益（`09_kdb_docs_check_warm` 再降 -100~110ms / -13–14%）；建議後續小版擴充 SDK 時採納 |
 | **DA-09** | Public SDK 擴展 (`W3-P6 Part 1`) | `yscb.ast.sdk.SyncOutput`（回報已掃描空間集） | `kdb docs check` 觸發 `AST_CATCH_UP_SYNC_REF` 後無法得知 AST 已掃描哪些空間，仍須重掃文檔空間 (~15-20ms) | 若無 `SyncOutput` 明確回報已掃空間，跳過 `ctx.spaces.scan` 會漏掃 KDB 獨有空間 | 中低收益（-15~20ms）；建議與 `DA-08` 一併納入後續 AST SDK 擴容評估 |
 | **DA-10** | 孤立內部模組清理 (`W5-H-02`) | `agents-workflow/agents_workflow/_byte_patch.py` | 68 行生產碼在全倉 0 生產呼叫者，僅由孤立單測 `test_foundation_and_markdown.py:41-61` 與 `docs/agents-workflow/compiler.md:13` 引用 | 移除須同步刪除既有單測（觸及本閉環測試斷言不變性紅線） | 零效能收益；建議後續常規維護移除並同步清理孤立單測與文檔 frontmatter |
+| **DA-11** | Public SDK 擴展 (`W7-P-Obs`) | `core.surface.sdk.TaskContext` / `ast_engine/parsers/treesitter_driver.py` | 2-thread 平行化 `TreeSitterDriver.parse_file`（利用 `py-tree-sitter` C 層釋放 GIL 與既有 thread-local parser）實測 `2950.8 -> 2427.1ms`（`-523.7ms / -8.6%`） | `dev/ast_rules.py:928-975`（`FORBIDDEN_UNMANAGED_THREAD`）禁業務模組自建執行緒，須由 Core SDK 新增託管平行執行原語 | 中高效益（`04_ast_cold_index` 再降 ~8.6%）；建議未來 SDK 擴容評估 |
 
 ---
 
@@ -85,3 +86,9 @@
 - **實測瓶頸證據**：全倉生產碼 0 匯入／0 呼叫，僅 `tests/test_foundation_and_markdown.py:21,41-61` 孤立單測與 `docs/agents-workflow/compiler.md:13` 引用。
 - **為何觸及不變性（Exit B 依據）**：物理刪除須同步移除既有單元測試與文檔引用，觸犯閉環測試斷言不變性。
 - **建議後續處置**：結案後於常規維護移除檔案、孤立單測與文檔 `source_paths` 條目。
+
+### DA-11：AST 2-Thread 平行解析需 Core 託管執行緒池原語 (`W7-P-Obs`)
+- **目標模組 / 符號**：`yscb/source/ast/ast_engine/parsers/treesitter_driver.py`、`yscb/source/core/core/surface/sdk/`
+- **實測瓶頸證據**：Wave 7 盲審實測 2-thread 平行化 `TreeSitterDriver.parse_file`（`py-tree-sitter` C 層釋放 GIL + 既有 thread-local `GrammarRegistry.get_parser`）可使解析耗時 `2950.8 -> 2427.1ms`（`-523.7ms / -8.6%` on `04_ast_cold_index`）。
+- **為何觸及不變性（Exit B 依據）**：`dev/ast_rules.py:928-975`（`FORBIDDEN_UNMANAGED_THREAD`）明禁業務模組匯入 `concurrent.futures`/`threading.Thread`，須於 Core Public SDK 新增受控並發執行原語。
+- **建議後續處置**：若後續需進一步壓縮大型倉庫冷索引耗時，於 Core SDK 設計受控 worker map 原語時一併納入評估。
