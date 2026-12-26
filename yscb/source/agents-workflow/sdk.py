@@ -36,12 +36,11 @@ GateVerdict = Literal["PASS", "IN_PROGRESS", "NOT_STARTED", "FAIL"]
 
 @dataclass(frozen=True, slots=True)
 class AwPathsConfig:
-    """Workspace plan and documentation path mapping configuration."""
+    """Workspace plan path mapping configuration."""
 
     plans: SemanticUri = SemanticUri.parse("project://plans")
     archived: SemanticUri = SemanticUri.parse("project://plans/archived")
     roadmap: SemanticUri = SemanticUri.parse("project://plans/roadmap")
-    docs: SemanticUri = SemanticUri.parse("project://docs")
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +58,7 @@ class AwConfig:
 
 @dataclass(frozen=True, slots=True)
 class AssetSpec:
-    """Workspace singleton engineering standard (standard://) or template (template://) spec."""
+    """Workspace singleton engineering standard (aw.standard://) or template (aw.template://) spec."""
 
     source: SemanticUri
     description: str = ""
@@ -135,7 +134,7 @@ class EntryProjectionSpec:
     """Host root entry constitution projection rule (inject managed block or copy whole file)."""
 
     target: SemanticUri
-    source: str = "standard://AgentsStandards.md"
+    source: str = "aw.standard://AgentsStandards.md"
     mode: Literal["inject", "copy"] = "inject"
     marker: str = "YSCB_AGENTS"
 
@@ -437,13 +436,13 @@ AW_PACKAGING_EXTENSION_POINTS: Final[tuple[ExtensionPointSpec[object], ...]] = (
     ExtensionPointSpec(
         name="standards",
         payload_type=dict[str, AssetSpec],
-        description="Workspace singleton engineering standards materialized to standard://.",
+        description="Workspace singleton engineering standards materialized to aw.standard://.",
         merge_strategy=MergeStrategy.MERGE,
     ),
     ExtensionPointSpec(
         name="templates",
         payload_type=dict[str, AssetSpec],
-        description="Workspace singleton *.tmpl.md workflow templates materialized to template://.",
+        description="Workspace singleton *.tmpl.md workflow templates materialized to aw.template://.",
         merge_strategy=MergeStrategy.MERGE,
     ),
     ExtensionPointSpec(

@@ -1,5 +1,5 @@
 ---
-doc_type: "design_notes"
+doc_type: "coding.adr"
 status: "active"
 source_paths:
   - "yscb/source/knowledge-db/manifest.json"
@@ -11,7 +11,7 @@ related_docs:
   - "./README.md"
   - "./governance.md"
   - "../ast/README.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # `knowledge-db` 設計備忘與防坑邊界
@@ -46,14 +46,14 @@ last_updated: "2026-12-25"
 > [!CAUTION]
 > 輸出摺疊**僅作用於呈現層**。`run_docs_check` 必須完整掃描所有目標託管文檔並累積完整 `error_count`：`error_count > 0` 時退出碼必為 `1`、`last_docs_check_gen` 必歸零、`gate_sync_docs` 必回傳 `FAIL`。嚴禁為節省輸出而提前跳出檢核迴圈。
 
-## `DN-04`：零預設業務空間與「非純 `plans` 空間簽章」重驗快通
+## `DN-04`：`kdb.docs://` 單一歸屬與「非純 `plans` 空間簽章」重驗快通
 
-`knowledge-db` 自身 `contributes/knowledge-db.json` 刻意宣告 `"spaces": []`，將文檔空間註冊權交還給定義空間的上游模組（`agents-workflow` 注入 `"/docs"` 與 `"/plans"`）與宿主專案（`config://knowledge-db/contribute.json`），避免在不同專案結構下產生幽靈路徑。
+`knowledge-db` 透過 `contributes/core.json` 宣告 `kdb.docs://`（對應 `KnowledgeDBConfig.paths.docs`，預設 `project://docs`）與 `knowledge-db/docs` 空間，並於 `contributes/knowledge-db.json` 僅自註冊 `"spaces": ["/docs"]`（其餘業務空間如 `"/plans"` 由 `agents-workflow` 或宿主專案 `config://knowledge-db/contribute.json` 按需注入）。
 
-同時，在工作流通過 `kdb.sync-docs` 並進入 `code.p07` 後，開發者與 Agent 必然會持續編輯 `plans/` 下的結案摘要檔（例如 `P07_walkthrough.md`）。若已通過的 `kdb.sync-docs` 在每次 `aw plan check` 重驗時，因 `/plans` 空間世代前進就重複觸發全倉同步與 `D1`–`D4` 掃描，會帶來無意義的延遲。因此系統以 `last_docs_check_sig` 記錄「`kdb_config_hash` + 所有非純 `plans` 空間之 `(space_gen, merkle_root)`」，重驗時簽章一致即直接 `PASS`。
+同時，在工作流通過 `kdb.sync-docs` 並進入 `code.p07` 後，開發者與 Agent 必然會持續編輯 `plans/` 下的結案摘要檔（例如 `P07_walkthrough.md`）。若已通過的 `kdb.sync-docs` 在每次 `aw plan check` 重驗時，因 `/plans` 空間世代前進就重複觸發全倉同步與 `D1`–`D4` 掃描，會帶來無意義的延遲。因此系統以 `last_docs_check_sig` 記錄「治理策略指紋（`spaces`、`docs_root`、`doc_types`、啟用中 `checkers`）+ 所有非純 `plans` 空間之 `(space_gen, merkle_root)`」，重驗時簽章一致即直接 `PASS`。
 
 > [!CAUTION]
-> 排除條件嚴格限定為「屬於 `plans` 空間 **且** `list_managed_doc_spaces()` 中該空間不含任何 `managed_docs`」。一旦 `/plans` 空間內出現任何帶託管 Header 的 `.md`，或任何非 `plans` 空間的 `space_gen` / `merkle_root` 變動，快通必須立即失效並執行完整同步與 `D1`–`D4` 檢核。
+> 排除條件嚴格限定為「屬於 `plans` 空間 **且** `list_managed_doc_spaces()` 中該空間不含任何 `managed_docs`」。一旦 `/plans` 空間內出現任何帶託管 Header 的 `.md`，或任何非 `plans` 空間的 `space_gen` / `merkle_root`、`docs_root`、`doc_types` 或啟用中 `checkers` 變動，快通必須立即失效並執行完整同步、`D1`–`D4` 與下游 `checkers` 檢核。
 
 ## `DN-05`：單向事件接棒與 `D4` 靜態檢核不取代正文實讀
 

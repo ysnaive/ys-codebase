@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+import hashlib
 import json
 import re
 from types import MappingProxyType
@@ -27,7 +28,7 @@ from core.surface.sdk import (
 )
 from yscb.ast.sdk import AST_INDEX_UPDATED_EVENT, AST_STATUS_REF, AstIndexUpdatedPayload, StatusInput
 
-from .knowledge_db.config import KDB_EXTENSION_POINTS, KnowledgeDBConfig, LexiconContribSpec
+from .knowledge_db.config import DocCheckerSpec, KDB_EXTENSION_POINTS, KnowledgeDBConfig, LexiconContribSpec
 from .knowledge_db.entry_dtos import (
     AwPlanGateIssue,
     AwPlanGateRequest,
@@ -67,13 +68,18 @@ from .knowledge_db.store.schema import (
     is_plans_space_id,
     space_gen_watermark_key,
 )
-from .knowledge_db.sync.coordinator import compute_config_hash, sync_docs_workspace
+from .knowledge_db.sync.coordinator import sync_docs_workspace
 from .knowledge_db.sync.spaces import ResolvedDocSpace, normalize_space_key, resolve_effective_spaces
 from .sdk import (
+    DocCheckCategory,
+    DocCheckHookRequest,
+    DocCheckHookResult,
+    DocIssueSeverity,
     DocsCheckInput,
     DocsCheckOutput,
     DocsListInput,
     DocsListOutput,
+    DocValidationIssue,
     KdbStatusInput,
     KdbStatusOutput,
     MeansInput,
@@ -132,9 +138,138 @@ def _extract_contributed_spaces(ctx: TaskContext, agg: Optional[object] = None) 
 def _extract_contributed_doc_types(ctx: TaskContext, agg: Optional[object] = None) -> tuple[str, ...]:
     view = agg if agg is not None else ctx.load_contributes()
     if not view.has_point("doc_types"):
-        return ("readme", "topic", "design_notes", "changelog", "overview")
+        return ()
     raw = view.decode_point("doc_types", tuple[str, ...])
-    return tuple(x.strip() for x in raw if x.strip())
+    return tuple(dict.fromkeys(x.strip() for x in raw if isinstance(x, str) and x.strip()))
+
+
+def _extract_contributed_checkers(ctx: TaskContext, agg: Optional[object] = None) -> dict[str, DocCheckerSpec]:
+    view = agg if agg is not None else ctx.load_contributes()
+    if not view.has_point("checkers"):
+        return {}
+    return dict(view.decode_point("checkers", dict[str, DocCheckerSpec]))
+
+
+def _compute_docs_check_policy_hash(
+    effective_spaces: Sequence[ResolvedDocSpace],
+    doc_types: Sequence[str],
+    checkers: Mapping[str, DocCheckerSpec],
+    docs_root: str = "",
+) -> str:
+    """Compute deterministic fingerprint covering spaces, docs_root, registered doc_types, and enabled checkers."""
+    payload = {
+        "spaces": [sp.space_id for sp in effective_spaces],
+        "docs_root": docs_root,
+        "doc_types": sorted({d.strip() for d in doc_types if d.strip()}),
+        "checkers": [
+            (cid, spec.task.value if spec.task is not None else "", True)
+            for cid, spec in sorted(checkers.items())
+            if spec.enabled
+        ],
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.blake2b(raw, digest_size=8).hexdigest()
+
+
+def _run_enabled_checkers_and_merge(
+    ctx: TaskContext,
+    repo: KdbRepository,
+    cfg: KnowledgeDBConfig,
+    base_report: DocsCheckOutput,
+    *,
+    checkers: Mapping[str, DocCheckerSpec],
+    doc_types: Sequence[str],
+    path_prefixes: tuple[str, ...],
+    strict: bool,
+) -> DocsCheckOutput:
+    """Dispatch enabled contributes.knowledge-db.checkers hooks over full corpus and merge issues."""
+    enabled_items = [(cid, spec) for cid, spec in sorted(checkers.items()) if spec.enabled]
+    if not enabled_items:
+        return base_report
+
+    all_managed, all_unmanaged = repo.list_docs(scope="all", path_prefixes=())
+    docs_root = cfg.paths.docs.rel_path.strip("/") if cfg.paths.docs.scheme == "project" else ""
+    hook_req = DocCheckHookRequest(
+        managed_docs=all_managed,
+        unmanaged_docs=all_unmanaged,
+        path_prefixes=path_prefixes,
+        strict=strict,
+        registered_doc_types=tuple(doc_types),
+        docs_root=docs_root,
+    )
+    extra_issues: list[DocValidationIssue] = []
+    for checker_id, spec in enabled_items:
+        if spec.task is None:
+            extra_issues.append(
+                DocValidationIssue(
+                    file_path=docs_root or ".",
+                    line=1,
+                    category=DocCheckCategory.CUSTOM_RULE,
+                    severity=DocIssueSeverity.ERROR,
+                    message=f"啟用中的文檔檢測器 '{checker_id}' 缺少必要欄位 'task'。",
+                    fix_hint=(
+                        f"請於 contributes/knowledge-db.json 或 config://knowledge-db/contribute.json "
+                        f"為 checkers.{checker_id} 補齊有效 task，或設 enabled=false 停用。"
+                    ),
+                    rule_id=f"checker_error:{checker_id}",
+                )
+            )
+            continue
+        task_ref: TaskRef[DocCheckHookRequest, DocCheckHookResult] = TaskRef(
+            spec.task.value, DocCheckHookRequest, DocCheckHookResult
+        )
+        try:
+            outcome = ctx.call(task_ref, hook_req)
+        except YscbError as exc:
+            err_msg = exc.detail.message or str(exc)
+            extra_issues.append(
+                DocValidationIssue(
+                    file_path=docs_root or ".",
+                    line=1,
+                    category=DocCheckCategory.CUSTOM_RULE,
+                    severity=DocIssueSeverity.ERROR,
+                    message=f"文檔檢測器 '{checker_id}' ({spec.task.value}) 執行失敗：{err_msg}",
+                    fix_hint=(
+                        f"請確認檢測器 '{spec.task.value}' 已安裝且符合 DocCheckHookRequest -> DocCheckHookResult 契約，"
+                        f"或於 config://knowledge-db/contribute.json 將 checkers.{checker_id}.enabled 設為 false。"
+                    ),
+                    rule_id=f"checker_error:{checker_id}",
+                )
+            )
+            continue
+        if not outcome.ok or outcome.value is None:
+            err_msg = outcome.error.message if outcome.error is not None else "unknown error"
+            extra_issues.append(
+                DocValidationIssue(
+                    file_path=docs_root or ".",
+                    line=1,
+                    category=DocCheckCategory.CUSTOM_RULE,
+                    severity=DocIssueSeverity.ERROR,
+                    message=f"文檔檢測器 '{checker_id}' ({spec.task.value}) 執行失敗：{err_msg}",
+                    fix_hint=(
+                        f"請確認檢測器 '{spec.task.value}' 已安裝且符合 DocCheckHookRequest -> DocCheckHookResult 契約，"
+                        f"或於 config://knowledge-db/contribute.json 將 checkers.{checker_id}.enabled 設為 false。"
+                    ),
+                    rule_id=f"checker_error:{checker_id}",
+                )
+            )
+            continue
+        for iss in outcome.value.issues:
+            if strict and iss.severity == DocIssueSeverity.WARN:
+                iss = replace(iss, severity=DocIssueSeverity.ERROR)
+            extra_issues.append(iss)
+
+    if not extra_issues:
+        return base_report
+    merged_issues = (*base_report.issues, *extra_issues)
+    err_cnt = sum(1 for i in merged_issues if i.severity == DocIssueSeverity.ERROR)
+    warn_cnt = sum(1 for i in merged_issues if i.severity == DocIssueSeverity.WARN)
+    return replace(
+        base_report,
+        issues=merged_issues,
+        error_count=err_cnt,
+        warn_count=warn_cnt,
+    )
 
 
 def _extract_contributed_lexicon(ctx: TaskContext, agg: Optional[object] = None) -> dict[str, LexiconContribSpec]:
@@ -449,13 +584,11 @@ class KnowledgeDbModule(Module):
         repo = self._require_repo()
         agg = ctx.load_contributes()
         raw_spaces = _extract_contributed_spaces(ctx, agg)
-        doc_types = _extract_contributed_doc_types(ctx, agg)
         sync_res = sync_docs_workspace(
             ctx,
             repo,
             raw_spaces=raw_spaces,
-            doc_types=doc_types,
-            doc_classifier=make_doc_classifier(doc_types),
+            doc_classifier=make_doc_classifier(),
             scan_spaces=True,
             sync_ast=False,
         )
@@ -491,13 +624,13 @@ class KnowledgeDbModule(Module):
         agg = ctx.load_contributes()
         raw_spaces = _extract_contributed_spaces(ctx, agg)
         doc_types = _extract_contributed_doc_types(ctx, agg)
+        checkers = _extract_contributed_checkers(ctx, agg)
         eff_spaces = resolve_effective_spaces(ctx, raw_spaces)
         sync_res = sync_docs_workspace(
             ctx,
             repo,
             raw_spaces=raw_spaces,
-            doc_types=doc_types,
-            doc_classifier=make_doc_classifier(doc_types),
+            doc_classifier=make_doc_classifier(),
             scan_spaces=True,
             sync_ast=True,
             pre_resolved_spaces=eff_spaces,
@@ -507,7 +640,7 @@ class KnowledgeDbModule(Module):
         kdb_db_gen = repo.read_committed_gen()
         space_ids = tuple(sp.space_id for sp in eff_spaces)
         space_merkles = tuple(sorted(sync_res.space_merkles.items()))
-        cache_key: tuple[object, ...] = (clean_prefixes, req.strict, cfg.max_rendered_issues, tuple(doc_types))
+        cache_key: tuple[object, ...] = (clean_prefixes, req.strict, cfg.max_rendered_issues)
         cached_entry = self._docs_check_cache.get(cache_key)
         if cached_entry is not None and revalidate_docs_check_cache_entry(
             ctx.vfs,
@@ -561,8 +694,19 @@ class KnowledgeDbModule(Module):
                 self._docs_check_cache[cache_key] = new_entry
             else:
                 self._docs_check_cache.pop(cache_key, None)
+        report = _run_enabled_checkers_and_merge(
+            ctx,
+            repo,
+            cfg,
+            report,
+            checkers=checkers,
+            doc_types=doc_types,
+            path_prefixes=clean_prefixes,
+            strict=req.strict,
+        )
         if is_full_check:
             if report.error_count == 0:
+                docs_root = cfg.paths.docs.rel_path.strip("/") if cfg.paths.docs.scheme == "project" else ""
                 repo.stamp_docs_check_gen(
                     report.ast_generation,
                     spaces_sig=_build_stored_non_plan_docs_sig(
@@ -570,6 +714,8 @@ class KnowledgeDbModule(Module):
                         repo,
                         eff_spaces,
                         doc_types,
+                        checkers,
+                        docs_root=docs_root,
                         pre_merkles=sync_res.space_merkles,
                     ),
                 )
@@ -626,13 +772,11 @@ class KnowledgeDbModule(Module):
         """Execute serialized incremental Markdown doc-table sync under kdb:db lock in daemon mode."""
         repo = self._require_repo()
         raw_spaces = _extract_contributed_spaces(ctx)
-        doc_types = _extract_contributed_doc_types(ctx)
         res = sync_docs_workspace(
             ctx,
             repo,
             raw_spaces=raw_spaces,
-            doc_types=doc_types,
-            doc_classifier=make_doc_classifier(doc_types),
+            doc_classifier=make_doc_classifier(),
             force=any(act in ("cleaned", "rebuilt") for act in req.actions),
             scan_spaces=False,
             sync_ast=False,
@@ -652,15 +796,18 @@ class KnowledgeDbModule(Module):
         is_passed_reverify = req.prior_state == "passed" or (self_step is not None and self_step.state == "passed")
         repo = self._require_repo()
         cfg = ctx.load_config(KnowledgeDBConfig)
-        raw_spaces = _extract_contributed_spaces(ctx)
-        doc_types = _extract_contributed_doc_types(ctx)
+        agg = ctx.load_contributes()
+        raw_spaces = _extract_contributed_spaces(ctx, agg)
+        doc_types = _extract_contributed_doc_types(ctx, agg)
+        checkers = _extract_contributed_checkers(ctx, agg)
         effective_spaces = resolve_effective_spaces(ctx, raw_spaces)
+        docs_root = cfg.paths.docs.rel_path.strip("/") if cfg.paths.docs.scheme == "project" else ""
         if is_passed_reverify:
             wms = repo.read_watermarks()
             prev_gen = int(wms.get(WM_LAST_DOCS_CHECK_GEN, "0") or 0)
             prev_sig = wms.get(WM_LAST_DOCS_CHECK_SIG, "")
             if prev_gen > 0 and prev_sig:
-                live_sig = _scan_non_plan_space_sig(ctx, repo, effective_spaces, doc_types)
+                live_sig = _scan_non_plan_space_sig(ctx, repo, effective_spaces, doc_types, checkers, docs_root=docs_root)
                 if live_sig == prev_sig:
                     fast_summary = (
                         (self_step.summary if self_step is not None else "")
@@ -672,8 +819,7 @@ class KnowledgeDbModule(Module):
             ctx,
             repo,
             raw_spaces=raw_spaces,
-            doc_types=doc_types,
-            doc_classifier=make_doc_classifier(doc_types),
+            doc_classifier=make_doc_classifier(),
             scan_spaces=True,
             sync_ast=not (not is_passed_reverify and req.prior_state == "pending"),
             pre_resolved_spaces=effective_spaces,
@@ -736,18 +882,28 @@ class KnowledgeDbModule(Module):
             stamp_watermark=False,
             max_rendered_issues=cfg.max_rendered_issues,
         )
+        report = _run_enabled_checkers_and_merge(
+            ctx,
+            repo,
+            cfg,
+            report,
+            checkers=checkers,
+            doc_types=doc_types,
+            path_prefixes=(),
+            strict=False,
+        )
+        cap = cfg.max_rendered_issues if cfg.max_rendered_issues > 0 else 25
         if report.error_count > 0:
             repo.stamp_docs_check_gen(0)
             err_items = sorted(
                 (iss for iss in report.issues if iss.severity.value == "error"),
                 key=lambda i: (i.file_path, i.line),
             )
-            cap = cfg.max_rendered_issues if cfg.max_rendered_issues > 0 else 25
             rendered_issues = [
                 AwPlanGateIssue(
                     file=iss.file_path,
                     line=iss.line,
-                    category=iss.category.value,
+                    category=f"{iss.category.value}:{iss.rule_id}" if iss.rule_id else iss.category.value,
                     message=iss.message,
                     fix_hint=iss.fix_hint or "請修正文檔標頭、source_paths 或相對連結後執行 'yscb aw plan check'。",
                 )
@@ -776,14 +932,34 @@ class KnowledgeDbModule(Module):
                 repo,
                 effective_spaces,
                 doc_types,
+                checkers,
+                docs_root=docs_root,
                 pre_merkles=sync_res.space_merkles,
             ),
         )
         base_summary = (
-            self_step.summary
-            if is_passed_reverify and self_step is not None and self_step.summary
-            else f"已通過 {report.checked_managed_count} 篇託管文檔連結與錨點有效性檢核 (gen={report.ast_generation})"
+            f"已通過 {report.checked_managed_count} 篇託管文檔連結與錨點有效性檢核 (gen={report.ast_generation})"
         )
+        if report.warn_count > 0:
+            warn_items = sorted(
+                (iss for iss in report.issues if iss.severity.value == "warn"),
+                key=lambda i: (i.file_path, i.line),
+            )
+            preview_items = [f"{iss.rule_id or iss.category.value} @ {iss.file_path}" for iss in warn_items[:5]]
+            extra_note = f" (+{len(warn_items) - 5} more)" if len(warn_items) > 5 else ""
+            base_summary = f"{base_summary}；另有 {report.warn_count} 項 WARN ({', '.join(preview_items)}{extra_note})"
+            warn_issues = tuple(
+                AwPlanGateIssue(
+                    file=iss.file_path,
+                    line=iss.line,
+                    category=f"{iss.category.value}:{iss.rule_id}" if iss.rule_id else iss.category.value,
+                    message=iss.message,
+                    fix_hint=iss.fix_hint or "請執行 'yscb kdb docs check' 檢視 WARN 明細。",
+                    severity="WARN",
+                )
+                for iss in warn_items[:cap]
+            )
+            return AwPlanGateResult(status="PASS", summary=base_summary, issues=warn_issues)
         return AwPlanGateResult(status="PASS", summary=base_summary)
 
 
@@ -947,12 +1123,14 @@ def _build_stored_non_plan_docs_sig(
     repo: KdbRepository,
     effective_spaces: Sequence[ResolvedDocSpace],
     doc_types: Sequence[str],
+    checkers: Mapping[str, DocCheckerSpec],
     *,
+    docs_root: str = "",
     pre_merkles: Optional[Mapping[str, str]] = None,
 ) -> str:
-    """Build deterministic config + non-pure-plans (space_gen, merkle_root) signature."""
+    """Build deterministic policy + non-pure-plans (space_gen, merkle_root) signature."""
     managed_doc_spaces = repo.list_managed_doc_spaces()
-    cfg_hash = compute_config_hash(effective_spaces, doc_types)
+    cfg_hash = _compute_docs_check_policy_hash(effective_spaces, doc_types, checkers, docs_root=docs_root)
     wms = repo.read_watermarks()
     parts: list[str] = []
     for sp in effective_spaces:
@@ -977,10 +1155,13 @@ def _scan_non_plan_space_sig(
     repo: KdbRepository,
     effective_spaces: Sequence[ResolvedDocSpace],
     doc_types: Sequence[str],
+    checkers: Mapping[str, DocCheckerSpec],
+    *,
+    docs_root: str = "",
 ) -> str:
-    """Scan non-pure-plans effective spaces and return deterministic config + live (gen, merkle) signature."""
+    """Scan non-pure-plans effective spaces and return deterministic policy + live (gen, merkle) signature."""
     managed_doc_spaces = repo.list_managed_doc_spaces()
-    cfg_hash = compute_config_hash(effective_spaces, doc_types)
+    cfg_hash = _compute_docs_check_policy_hash(effective_spaces, doc_types, checkers, docs_root=docs_root)
     parts: list[str] = []
     for sp in effective_spaces:
         if is_plans_space_id(sp.space_id) and sp.space_id not in managed_doc_spaces:

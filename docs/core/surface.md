@@ -1,5 +1,5 @@
 ---
-doc_type: "topic"
+doc_type: "coding.design"
 status: "active"
 source_paths:
   - "yscb/source/core/core/surface/sdk"
@@ -10,7 +10,7 @@ related_docs:
   - "./README.md"
   - "./execution.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # Domain 6：對外門面、組裝根與純標準庫啟動器（`core.surface` & `yscb.py`）

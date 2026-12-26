@@ -4,13 +4,13 @@
 
 ## 1. 載體、前置條件與執行檢核表
 
-- **載體**：母計畫目錄下之 `batch_summary.md`（範本 `@{path}("template://batch_summary.tmpl.md")`），並承接選配之 `deferred_issues.md`。
+- **載體**：母計畫目錄下之 `batch_summary.md`（範本 `@{path}("aw.template://batch_summary.tmpl.md")`），並承接選配之 `deferred_issues.md`。
 - **門禁前置條件**：`plan.md` 於 `aw.batch-review` 之前必須包含**至少 1 個已完成之 `aw.sub-plan` 實例**；若 `deferred_issues.md` 存在且含非空 `DI-XX` 條目，`batch_summary.md` §2 必須逐一涵蓋處置建議，否則門禁直接退件。
 
 ```markdown
 aw.batch-review 執行檢核表：
 - [ ] 1. 確認所有排入之 `aw.sub-plan` 均已完結（`CLOSED` 或經授權 `SKIPPED`），並執行必要的跨子計畫全局驗證
-- [ ] 2. 依 `@{path}("template://batch_summary.tmpl.md")` 產出 `batch_summary.md`，完整填寫 §1 子計畫交付總覽與 §3 整體總結
+- [ ] 2. 依 `@{path}("aw.template://batch_summary.tmpl.md")` 產出 `batch_summary.md`，完整填寫 §1 子計畫交付總覽與 §3 整體總結
 - [ ] 3. 檢查母計畫是否存在 `deferred_issues.md`；若有條目，於 §2 逐筆列出所有 `DI-XX` 並給出具體處置建議（追加修復／記 TODO／轉路線圖／忽略）；若無則明載「無延後議題」
 - [ ] 4. 保留 §4 簽核方塊為 `- [ ]`，執行 `@{task}("agents-workflow.plan_check")` 確認停靠 `[WAITING_APPROVAL]`，呈遞總驗收卡並 End Turn
 ```

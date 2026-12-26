@@ -4,7 +4,7 @@
 
 ## 1. 載體與執行檢核表
 
-- **載體**：計畫目錄下之 `batch_blueprint.md`（由 `aw.batch-plan` 依範本 `@{path}("template://batch_blueprint.tmpl.md")` 自動初始化）。
+- **載體**：計畫目錄下之 `batch_blueprint.md`（由 `aw.batch-plan` 依範本 `@{path}("aw.template://batch_blueprint.tmpl.md")` 自動初始化）。
 
 ```markdown
 aw.batch-plan 執行檢核表：
@@ -31,7 +31,7 @@ aw.batch-plan 執行檢核表：
 批次巡航期間若觸發異常、雙擊失敗（Two-Strike）或範疇衝突，**強制先做阻斷評估**：
 
 - **軌道 A — 阻斷性異常（Blocking）**：會破壞或影響後續子計畫之契約介面、依賴順序、建置基線或全局正確性 → **立即停手**，轉入 @{skill}("discuss") 執行根因分析並請示開發者裁決。
-- **軌道 B — 非阻斷性異常（Non-Blocking）**：已實證不影響後續子計畫推進之局部缺陷、邊界異動或獨立遺留項 → 依範本 `@{path}("template://deferred_issues.tmpl.md")` 於**母計畫目錄**維護 `deferred_issues.md`，逐筆編號 `DI-01`、`DI-02`... 記載來源子計畫、異常事實、非阻斷依據與建議處置，跳過該項並繼續巡航剩餘子計畫，統一留待 `aw.batch-review` 裁決。
+- **軌道 B — 非阻斷性異常（Non-Blocking）**：已實證不影響後續子計畫推進之局部缺陷、邊界異動或獨立遺留項 → 依範本 `@{path}("aw.template://deferred_issues.tmpl.md")` 於**母計畫目錄**維護 `deferred_issues.md`，逐筆編號 `DI-01`、`DI-02`... 記載來源子計畫、異常事實、非阻斷依據與建議處置，跳過該項並繼續巡航剩餘子計畫，統一留待 `aw.batch-review` 裁決。
 
 ## 4. 極簡藍圖簽核卡（強制 End Turn）
 

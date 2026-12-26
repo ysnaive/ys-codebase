@@ -5,7 +5,7 @@ description: 管理零足跡選配任務排程佇列（QUEUE.md），支援 list
 
 # 零足跡選配任務佇列 (Queue)
 
-本技能管理位於 `@{path}("workflow.roadmap://")/QUEUE.md` 之輕量執行排程佇列，協助開發者按先後順序排定接下來要執行的任務或計畫。
+本技能管理位於 `@{path}("aw.roadmap://")/QUEUE.md` 之輕量執行排程佇列，協助開發者按先後順序排定接下來要執行的任務或計畫。
 
 ## 1. 與 `todo` / `roadmap` 之職責分界
 

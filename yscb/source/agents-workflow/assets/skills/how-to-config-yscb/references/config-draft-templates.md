@@ -8,7 +8,7 @@
 
 | 組態性質 | 建議寫入位置 | 典型設定鍵 | 版本控管 |
 | :--- | :--- | :--- | :---: |
-| **團隊共享組態** | `config://<module>/config.project.json` | `paths.{plans,archived,roadmap,docs}`、`skill_prefix`、`skill_postfix` 等模組團隊參數 | 納入 Git |
+| **團隊共享組態** | `config://<module>/config.project.json` | `paths.{plans,archived,roadmap}`、`skill_prefix`、`skill_postfix` 等模組團隊參數 | 納入 Git |
 | **專案工作流擴充** | `config://agents-workflow/contribute.json` + `snippets/*.md` | `inserts`（`PROJECT_ROLE_AND_BOUNDARIES` 等）、專案自訂 `skills` | 納入 Git |
 | **個人本機偏好** | `config.local/`（經 `@{task}("agents-workflow.target_set")` / `@{task}("core.config.set") ... --local` 寫入，不手改） | `release_targets`（個人慣用 IDE/CLI）、本機埠號與密鑰 | **嚴禁入版控** |
 

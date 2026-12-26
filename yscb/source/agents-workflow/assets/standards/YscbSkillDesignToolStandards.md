@@ -46,7 +46,7 @@ YSCB 工作流嚴格區分「第一層宣告式源碼空間（Layer 1 SSOT）」
 - **Stage 2（條件編譯、多宿主並聯與語意解析）**：
   - `@{literal.begin}()@{literal.begin}() ... @{literal.end}()@{literal.end}()`：原樣保護巨集教學文字，支援同種巢狀深度計數。
   - `@{literal.begin}()@{if.begin}(target="claude") ... @{if.elif}(...) ... @{if.else}() ... @{if.end}()@{literal.end}()`：支援 `target`、`module`、`has_skill`、`config="mod:key"`（搭 `value` / `expect`）條件編譯。
-  - `@{literal.begin}()@{path}("standard://AgentsStandards.md")@{literal.end}()`：解析任意 VFS URI 或 `skill://<id>/...` 為跨平台 POSIX 相對路徑（同步驗證 `skill://` 子路徑真實存在）。
+  - `@{literal.begin}()@{path}("aw.standard://AgentsStandards.md")@{literal.end}()`：解析任意 VFS URI 或 `skill://<id>/...` 為跨平台 POSIX 相對路徑（同步驗證 `skill://` 子路徑真實存在）。
   - `@{literal.begin}()@{locale}("agent_tool.view_file")@{literal.end}()`：依活躍宿主方言（`antigravity`/`claude`/`opencode`/`codex`）展開對應工具名詞。
   - `@{literal.begin}()@{skill}("discuss")@{literal.end}()`：依活躍宿主與前後綴設定輸出觸發語法（如 `/discuss`、`@discuss`、`$discuss`；傳 `raw=true` 輸出純有效名稱）。
   - `@{literal.begin}()@{task}("agents-workflow.plan_check", detail="usage")@{literal.end}()`：直接讀取並單次編譯快取各已安裝模組之 `tasks.index.json` 與 `AwConfig.cli_prefix`（預設 `"auto"`，依 `yscb.host://` 相對 `project://` 自動推算 `python yscb.py` / `python <rel>/yscb.py`），支援 `detail="cmd|usage|brief|full"` 四檔純文字輸出（不自動包反引號）與編譯期靜態防斷鏈（無效 Task / `sdk_only` / 未安裝模組未包條件編譯守門一律報 Error；`SKILL.md` 主檔克制使用 `cmd`/`usage`/`brief`，`full` 限按需參考檔）。

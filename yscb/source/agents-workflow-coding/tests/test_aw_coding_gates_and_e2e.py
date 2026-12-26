@@ -432,6 +432,12 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             p06.write_text(p06_pass_failword, encoding="utf-8")
             c_p6_ok = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
             self.assertEqual(c_p6_ok.passed_steps, ("code.p06",))
+            self.assertEqual(c_p6_ok.frontier_step, "kdb.sync-docs")
+
+            # kdb.sync-docs wired between code.p06 and code.p07: second check passes kdb.sync-docs
+            c_kdb_ok = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_kdb_ok.passed_steps, ("kdb.sync-docs",))
+            self.assertEqual(c_kdb_ok.frontier_step, "code.p07")
 
             # P07: 2-tier docs pass cleanly with zero CHANGELOG.md requirement + aw.close closes plan
             (pdir / "P07_walkthrough.md").write_text(
@@ -458,11 +464,11 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             r0 = assert_outcome_ok(self, cli.call(_REL_REF, _ReleaseIn()))
             self.assertTrue(r0.ok, f"Init release errors: {r0.errors}")
 
-            # 1) Flattening code.iterate -> code.iterate-dev, code.p06, code.p07
+            # 1) Flattening code.iterate -> code.iterate-dev, code.p06, kdb.sync-docs, code.p07
             wf_it = assert_outcome_ok(self, cli.call(_WFS_REF, _WfShowIn(node_ref="code.iterate")))
             self.assertEqual(
                 [ln.split(" ")[1] for ln in wf_it.lines],
-                ["code.iterate-dev", "code.p06", "code.p07"],
+                ["code.iterate-dev", "code.p06", "kdb.sync-docs", "code.p07"],
             )
 
             # 2) Duplicate code.iterate in same plan rejected (BUSINESS_FAILURE)
@@ -540,7 +546,11 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             p06.write_text(p06_tpl.format(rev_ids="REV-01, REV-02"), encoding="utf-8")
             c_p6 = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
             self.assertEqual(c_p6.passed_steps, ("code.p06",))
-            self.assertEqual(c_p6.frontier_step, "code.p07")
+            self.assertEqual(c_p6.frontier_step, "kdb.sync-docs")
+
+            c_kdb_it = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_kdb_it.passed_steps, ("kdb.sync-docs",))
+            self.assertEqual(c_kdb_it.frontier_step, "code.p07")
 
             # 8) Advances to code.p07 -> PASS
             (idir / "P07_walkthrough.md").write_text(
@@ -860,7 +870,28 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             p06_f.write_text(p06_f.read_text(encoding="utf-8").replace("- [ ] **UX-01**：實機確認畫面正常", "- [x] **UX-01**：實機確認畫面正常（[測試通過]）"), encoding="utf-8")
             c_pass = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
             self.assertEqual(c_pass.passed_steps, ("code.p06",))
-            self.assertEqual(c_pass.frontier_step, "code.p07")
+            self.assertEqual(c_pass.frontier_step, "kdb.sync-docs")
+
+            # Verify testing="off" keeps kdb.sync-docs and coding.spec_companion checker active
+            from yscb.knowledge_db.sdk import DocCheckCategory, DocsCheckInput, DocIssueSeverity, KDB_DOCS_CHECK_REF
+
+            (self.sandbox.project_dir / "src").mkdir(parents=True, exist_ok=True)
+            (self.sandbox.project_dir / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (self.sandbox.project_dir / "docs" / "app").mkdir(parents=True, exist_ok=True)
+            (self.sandbox.project_dir / "docs" / "app" / "README.md").write_text(
+                '---\ndoc_type: "coding.overview"\nstatus: "active"\nsource_paths:\n  - "src/app.py"\n---\n# App\n',
+                encoding="utf-8",
+            )
+            chk_off = assert_outcome_ok(self, cli.call(KDB_DOCS_CHECK_REF, DocsCheckInput()))
+            self.assertTrue(
+                any(
+                    i.category == DocCheckCategory.CUSTOM_RULE
+                    and i.rule_id == "coding.missing_spec"
+                    and i.severity == DocIssueSeverity.WARN
+                    for i in chk_off.issues
+                ),
+                chk_off.issues,
+            )
 
     @e2e_test
     @test_timeout(60000)
@@ -966,3 +997,112 @@ class TestAwCodingGateUnit(LogicalTestFixture):
             "| dev | 全量檢查 | FAILED |\n"
         )
         self.assertIsNotNone(gates._verify_perf_review_sec1(data_row_with_status_word))
+
+    def test_check_coding_docs_companion_spec_rules_and_boundaries(self) -> None:
+        """Verify coding.spec_companion checker: normal/nested categories, related_docs#anchor, exclusions, custom/empty docs_root, partial path_prefixes, and strict promotion."""
+        import importlib
+        import sys
+        from types import ModuleType
+        from yscb.knowledge_db.sdk import (
+            DocCheckCategory,
+            DocCheckHookRequest,
+            DocIssueSeverity,
+            ManagedDocRecord,
+        )
+
+        awc_root = Path(__file__).resolve().parent.parent
+        pkg_name = "_awc_gate_unit_pkg"
+        if pkg_name not in sys.modules:
+            pkg = ModuleType(pkg_name)
+            pkg.__path__ = [str(awc_root)]
+            sys.modules[pkg_name] = pkg
+        checkers = importlib.import_module(f"{pkg_name}.agents_workflow_coding.doc_checkers")
+
+        docs = (
+            # Excluded: root README, _project subtree, empty source_paths, non-overview
+            ManagedDocRecord("docs/README.md", ("/docs",), "coding.overview", "active", ("src/a.py",)),
+            ManagedDocRecord("docs/_project/README.md", ("/docs",), "coding.overview", "active", ("src/a.py",)),
+            ManagedDocRecord("docs/empty_src/README.md", ("/docs",), "coding.overview", "active", ()),
+            ManagedDocRecord("docs/topic_only/README.md", ("/docs",), "coding.design", "active", ("src/a.py",)),
+            # Satisfied via same-dir active coding.spec
+            ManagedDocRecord("docs/core/README.md", ("/docs",), "coding.overview", "active", ("src/core",)),
+            ManagedDocRecord("docs/core/spec.md", ("/docs",), "coding.spec", "active", ("src/core",)),
+            # Satisfied via nested <Category> + draft coding.spec
+            ManagedDocRecord("docs/sub/mod/README.md", ("/docs",), "coding.overview", "active", ("src/sub/mod",)),
+            ManagedDocRecord("docs/sub/mod/behavior_spec.md", ("/docs",), "coding.spec", "draft", ("src/sub/mod",)),
+            # Satisfied via related_docs with #anchor
+            ManagedDocRecord(
+                "docs/linked/README.md",
+                ("/docs",),
+                "coding.overview",
+                "active",
+                ("src/linked",),
+                related_docs=("../core/spec.md#cli-contract",),
+            ),
+            # Missing companion (archived spec does NOT count)
+            ManagedDocRecord("docs/missing/README.md", ("/docs",), "coding.overview", "active", ("src/missing",)),
+            ManagedDocRecord("docs/missing/old_spec.md", ("/docs",), "coding.spec", "archived", ("src/missing",)),
+            # Prefix boundary test target
+            ManagedDocRecord("docs/core_v2/README.md", ("/docs",), "coding.overview", "active", ("src/core_v2",)),
+        )
+
+        # Full check (non-strict) -> only docs/missing/README.md and docs/core_v2/README.md emit WARN
+        res_full = checkers.run_check_coding_docs(None, DocCheckHookRequest(docs, (), (), False, (), "docs"))  # type: ignore[arg-type]
+        self.assertEqual([i.file_path for i in res_full.issues], ["docs/missing/README.md", "docs/core_v2/README.md"])
+        self.assertTrue(
+            all(
+                i.category == DocCheckCategory.CUSTOM_RULE
+                and i.rule_id == "coding.missing_spec"
+                and i.severity == DocIssueSeverity.WARN
+                for i in res_full.issues
+            )
+        )
+
+        # Strict check promotes WARN -> ERROR
+        res_strict = checkers.run_check_coding_docs(None, DocCheckHookRequest(docs, (), (), True, (), "docs"))  # type: ignore[arg-type]
+        self.assertTrue(all(i.severity == DocIssueSeverity.ERROR for i in res_strict.issues))
+
+        # Partial path_prefixes=("docs/core/README.md",) sees full corpus spec -> 0 issues; ("docs/core",) does NOT match docs/core_v2
+        res_single = checkers.run_check_coding_docs(
+            None, DocCheckHookRequest(docs, (), ("docs/core/README.md",), False, (), "docs")  # type: ignore[arg-type]
+        )
+        self.assertEqual(res_single.issues, ())
+        res_dir = checkers.run_check_coding_docs(
+            None, DocCheckHookRequest(docs, (), ("docs/core",), False, (), "docs")  # type: ignore[arg-type]
+        )
+        self.assertEqual(res_dir.issues, ())
+
+        # Custom nested docs_root and empty docs_root == "" (project://)
+        custom_docs = (
+            ManagedDocRecord("documentation/dev/auth/README.md", ("/docs",), "coding.overview", "active", ("src/auth",)),
+        )
+        res_custom = checkers.run_check_coding_docs(
+            None, DocCheckHookRequest(custom_docs, (), (), False, (), "documentation/dev")  # type: ignore[arg-type]
+        )
+        self.assertEqual([i.file_path for i in res_custom.issues], ["documentation/dev/auth/README.md"])
+
+        root_docs = (
+            ManagedDocRecord("README.md", ("/docs",), "coding.overview", "active", ("src/root",)),
+            ManagedDocRecord("billing/README.md", ("/docs",), "coding.overview", "active", ("src/billing",)),
+        )
+        res_empty_root = checkers.run_check_coding_docs(
+            None, DocCheckHookRequest(root_docs, (), (), False, (), "")  # type: ignore[arg-type]
+        )
+        self.assertEqual([i.file_path for i in res_empty_root.issues], ["billing/README.md"])
+
+        # Reject workspace-escaping '..' & absolute/external related_docs; normalize empty prefixes ('./') to full check
+        escape_docs = (
+            ManagedDocRecord("docs/core/spec.md", ("/docs",), "coding.spec", "active", ("src/core",)),
+            ManagedDocRecord(
+                "docs/esc/README.md",
+                ("/docs",),
+                "coding.overview",
+                "active",
+                ("src/esc",),
+                related_docs=("../../../docs/core/spec.md", "/docs/core/spec.md", "https://example.com/spec.md"),
+            ),
+        )
+        res_esc = checkers.run_check_coding_docs(
+            None, DocCheckHookRequest(escape_docs, (), ("./", "/"), False, (), "docs")  # type: ignore[arg-type]
+        )
+        self.assertEqual([i.file_path for i in res_esc.issues], ["docs/esc/README.md"])

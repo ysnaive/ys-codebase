@@ -1,43 +1,32 @@
 {
   "uri_schemes": {
-    "standard": {
+    "aw.standard": {
       "target_uri": "storage.local://@/published/standards",
       "description": "Compiled read-only workflow standards singleton."
     },
-    "template": {
+    "aw.template": {
       "target_uri": "storage.local://@/published/templates",
       "description": "Compiled read-only workflow templates singleton."
     },
-    "workflow.plans": {
+    "aw.plans": {
       "config_binding": "agents-workflow.paths.plans",
       "description": "Active workflow plans directory."
     },
-    "workflow.archived": {
+    "aw.archived": {
       "config_binding": "agents-workflow.paths.archived",
       "description": "Archived workflow plans directory."
     },
-    "workflow.roadmap": {
+    "aw.roadmap": {
       "config_binding": "agents-workflow.paths.roadmap",
       "description": "Workflow roadmap and TODO backlog directory."
-    },
-    "workflow.docs": {
-      "config_binding": "agents-workflow.paths.docs",
-      "description": "Project SSOT documentation directory."
     }
   },
   "spaces": {
-    "docs": {
-      "description": "Project SSOT documentation space",
-      "entries": ["workflow.docs://"],
-      "include": ["*.md", "*.txt", "*.json", "*.yaml", "*.yml"],
-      "exclude": [".git"],
-      "watch": true
-    },
     "plans": {
       "description": "Active workflow plans space",
-      "entries": ["workflow.plans://"],
+      "entries": ["aw.plans://"],
       "include": ["*.md"],
-      "exclude": [".git", "workflow.archived://"],
+      "exclude": [".git", "aw.archived://"],
       "watch": true
     }
   },

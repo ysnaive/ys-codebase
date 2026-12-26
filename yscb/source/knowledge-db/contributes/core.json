@@ -1,0 +1,17 @@
+{
+  "uri_schemes": {
+    "kdb.docs": {
+      "config_binding": "knowledge-db.paths.docs",
+      "description": "Project SSOT documentation directory managed by knowledge-db."
+    }
+  },
+  "spaces": {
+    "docs": {
+      "description": "Project SSOT documentation space",
+      "entries": ["kdb.docs://"],
+      "include": ["*.md", "*.txt", "*.json", "*.yaml", "*.yml"],
+      "exclude": [".git"],
+      "watch": true
+    }
+  }
+}

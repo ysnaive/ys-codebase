@@ -4,6 +4,16 @@
       "source": "module://knowledge-db/assets/skills/manual-kdb",
       "kind": "manual",
       "trigger": "passive"
+    },
+    "standards-docs": {
+      "source": "module://knowledge-db/assets/skills/standards-docs",
+      "kind": "standard",
+      "trigger": "passive"
+    }
+  },
+  "tokens": {
+    "STANDARDS_DOCS_DOMAIN_GUIDES": {
+      "description": "Domain knowledge-base taxonomy (doc_types), layout conventions, and authoring guidelines"
     }
   },
   "steps": {
@@ -41,11 +51,6 @@
       "token": "PLAN_PREFLIGHT_CHECKS",
       "mode": "below",
       "const": "- **立項前託管文檔與術語盤點**：涉及跨模組契約或專有名詞時，搭配 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 與 `@{task}(\"knowledge-db.means\")` 核對既有文檔與領域詞典（詳閱 @{skill}(\"manual-kdb\")）。"
-    },
-    {
-      "token": "STANDARDS_DOCS_DOMAIN_GUIDES",
-      "mode": "below",
-      "const": "- **託管文檔 Schema 與靜態檢核 (`knowledge-db`)**：合法 `doc_type` 由已註冊 `contributes.knowledge-db.doc_types` 動態擴充；更新託管 `.md` 後執行 `@{task}(\"knowledge-db.docs_check\")` 確認 `D1`~`D4`（標頭、`source_paths`、`related_docs`、連結／錨點）零錯誤；託管分流與 `kdb.sync-docs` 兩段過關流程見 @{skill}(\"manual-kdb\")。"
     },
     {
       "token": "CODE_P04_GUIDES",

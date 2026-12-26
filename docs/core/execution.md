@@ -1,5 +1,5 @@
 ---
-doc_type: "topic"
+doc_type: "coding.design"
 status: "active"
 source_paths:
   - "yscb/source/core/core/execution/event"
@@ -11,7 +11,7 @@ related_docs:
   - "./README.md"
   - "./surface.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # Domain 5：執行、RPC 與常駐調度域（`core.execution`）

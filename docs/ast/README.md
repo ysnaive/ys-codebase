@@ -1,5 +1,5 @@
 ---
-doc_type: "readme"
+doc_type: "coding.overview"
 status: "active"
 source_paths:
   - "yscb/source/ast/manifest.json"
@@ -12,7 +12,7 @@ related_docs:
   - "./DESIGN_NOTES.md"
   - "../_project/OVERVIEW.md"
   - "../core/README.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # `ast 2.0` 靜態語法與確定性符號圖譜模組

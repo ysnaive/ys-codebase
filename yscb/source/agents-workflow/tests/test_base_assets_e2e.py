@@ -1,4 +1,4 @@
-"""E2E tests verifying all 18 base skills, 5 standards, 10 templates, 4 hosts, and real-template Plan execution."""
+"""E2E tests verifying all 17 base skills, 5 standards, 10 templates, 4 hosts, and real-template Plan execution."""
 
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ class TestBaseAssetsAndMultiHostE2E(WorkspaceTestFixture):
             c_out = assert_outcome_ok(self, cli.call(compile_ref, CompileCliInput()))
             self.assertTrue(c_out.ok, f"Compile errors: {c_out.errors}")
             self.assertEqual(c_out.warnings, (), f"Unexpected compile warnings: {c_out.warnings}")
-            self.assertGreaterEqual(c_out.live_skill_count, 18)
+            self.assertGreaterEqual(c_out.live_skill_count, 17)
 
             agents_md = (self.sandbox.project_dir / "AGENTS.md").read_text(encoding="utf-8")
             claude_md = (self.sandbox.project_dir / "CLAUDE.md").read_text(encoding="utf-8")
@@ -108,7 +108,7 @@ class TestBaseAssetsAndMultiHostE2E(WorkspaceTestFixture):
             sk_list = assert_outcome_ok(self, cli.call(list_ref, AwListInput(category="skills")))
             self.assertTrue(any("plan" in r and "[kind=command, trigger=hybrid]" in r for r in sk_list.items))
             self.assertTrue(any("discuss" in r and "[kind=protocol, trigger=hybrid]" in r for r in sk_list.items))
-            self.assertTrue(any("standards-docs" in r and "[kind=standard, trigger=passive]" in r for r in sk_list.items))
+            self.assertFalse(any("standards-docs" in r for r in sk_list.items))
             self.assertTrue(any("manual-yscb-cli" in r and "[kind=manual, trigger=passive]" in r for r in sk_list.items))
             self.assertTrue(any("auto" in r and "[kind=command, trigger=explicit]" in r for r in sk_list.items))
             self.assertTrue(any("workflow-research" in r and "[kind=workflow, trigger=hybrid]" in r for r in sk_list.items))

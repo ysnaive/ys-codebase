@@ -12,7 +12,7 @@ code.p01 執行檢核表：
 
 ## 1. 產物載體與守門契約
 
-- **載體**：逐項推進寫 `P01_requirements_spec.md`（範本 `@{path}("template://P01_requirements_spec.tmpl.md")`）；經 @{skill}("auto") 連續推進寫 `P{XX}-{YY}_auto.md` `§1`（同一階段嚴禁並存分檔與合併檔，否則觸發 `[CONFLICT]`）。
+- **載體**：逐項推進寫 `P01_requirements_spec.md`（範本 `@{path}("aw.template://P01_requirements_spec.tmpl.md")`）；經 @{skill}("auto") 連續推進寫 `P{XX}-{YY}_auto.md` `§1`（同一階段嚴禁並存分檔與合併檔，否則觸發 `[CONFLICT]`）。
 - **守門硬條件 (`gate_p01`)**：`P01` 必須包含至少一項有效 `FR-XX`、`EC-XX` 或 `NFR-XX` 需求 ID（否則觸發 `ID_MATRIX` 退件），且清零所有 `[待填寫]` 佔位符與非法絕對路徑。
 
 ## 2. 三大需求分類與完整軟體追溯鏈起點

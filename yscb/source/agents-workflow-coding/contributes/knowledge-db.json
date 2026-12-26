@@ -1,0 +1,18 @@
+{
+  "doc_types": [
+    "coding.overview",
+    "coding.architecture",
+    "coding.spec",
+    "coding.design",
+    "coding.reference",
+    "coding.guide",
+    "coding.adr"
+  ],
+  "checkers": {
+    "coding.spec_companion": {
+      "task": "agents-workflow-coding.check_coding_docs",
+      "enabled": true,
+      "description": "Verify each formal module coding.overview README with non-empty source_paths has at least one companion coding.spec document."
+    }
+  }
+}

@@ -245,13 +245,13 @@ def run_aw_list(ctx: TaskContext, req: AwListInput) -> AwListOutput:
         )
     if cat == "standards":
         items = tuple(
-            f"{k} -> {_display_uri_rel_to_project(ctx, SemanticUri('standard', _standard_output_name(k, v)))} (src: {v.source})"
+            f"{k} -> {_display_uri_rel_to_project(ctx, SemanticUri('aw.standard', _standard_output_name(k, v)))} (src: {v.source})"
             for k, v in sorted(state.standards.items())
         )
         return AwListOutput("standards", items, {"standards": sorted(state.standards.keys())})
     if cat == "templates":
         items = tuple(
-            f"{k} -> {_display_uri_rel_to_project(ctx, SemanticUri('template', _template_output_name(k, v)))} (src: {v.source})"
+            f"{k} -> {_display_uri_rel_to_project(ctx, SemanticUri('aw.template', _template_output_name(k, v)))} (src: {v.source})"
             for k, v in sorted(state.templates.items())
         )
         return AwListOutput("templates", items, {"templates": sorted(state.templates.keys())})

@@ -1,5 +1,5 @@
 ---
-doc_type: "readme"
+doc_type: "coding.overview"
 status: "active"
 source_paths:
   - "yscb.py"
@@ -15,7 +15,7 @@ related_docs:
   - "./ast/README.md"
   - "./knowledge-db/README.md"
   - "./agents-workflow/README.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # YS-Codebase 2.0 系統知識庫 (`docs/`)

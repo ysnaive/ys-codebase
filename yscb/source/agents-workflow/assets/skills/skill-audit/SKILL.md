@@ -5,7 +5,7 @@ description: 針對既有 Skill（單支快審或全倉多面向審計）執行�
 
 # AI Agent 技能多面向審計預設 (`skill-audit`)
 
-本技能依據 `@{path}("standard://SkillDesignStandards.md")` 與 [audit-rubric.md](./references/audit-rubric.md)，針對既有 Skill（`SKILL.md` 及附屬 `references/`、`scripts/`）執行五維度純唯讀診斷。**本技能聚焦審計與分級報告，不自帶硬綁定重構流程**；獲開發者確認後，單支可直接微調或走 `aw.revision`，多支／全倉建議串接 `aw.batch` 並按需引用 [refactoring-patterns.md](./references/refactoring-patterns.md) 與 [ab-eval-guide.md](./references/ab-eval-guide.md)。
+本技能依據 `@{path}("aw.standard://SkillDesignStandards.md")` 與 [audit-rubric.md](./references/audit-rubric.md)，針對既有 Skill（`SKILL.md` 及附屬 `references/`、`scripts/`）執行五維度純唯讀診斷。**本技能聚焦審計與分級報告，不自帶硬綁定重構流程**；獲開發者確認後，單支可直接微調或走 `aw.revision`，多支／全倉建議串接 `aw.batch` 並按需引用 [refactoring-patterns.md](./references/refactoring-patterns.md) 與 [ab-eval-guide.md](./references/ab-eval-guide.md)。
 
 ## 1. 觸發邊界與雙軌審計模式
 
@@ -16,7 +16,7 @@ description: 針對既有 Skill（單支快審或全倉多面向審計）執行�
 
 ## 2. 五維度審計與反詰流程
 
-**強制前置閱讀**：讀取 `@{path}("standard://SkillDesignStandards.md")` 與 [audit-rubric.md](./references/audit-rubric.md)。
+**強制前置閱讀**：讀取 `@{path}("aw.standard://SkillDesignStandards.md")` 與 [audit-rubric.md](./references/audit-rubric.md)。
 
 ```markdown
 skill-audit 審計檢核表：

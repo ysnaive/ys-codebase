@@ -1211,7 +1211,7 @@ def run_plan_resume(ctx: TaskContext, req: PlanSelectorInput) -> PlanResumeOutpu
 
 
 def _resolve_doc_ref_display(ctx: TaskContext, aw_cfg: AwConfig, raw_ref: str) -> str:
-    """Resolve `skill://`, `standard://`, `template://`, or VFS URI to an affix-aware workspace-readable path."""
+    """Resolve `skill://`, `aw.standard://`, `aw.template://`, or VFS URI to an affix-aware workspace-readable path."""
     if raw_ref.startswith("skill://"):
         tail = raw_ref[len("skill://") :].lstrip("/")
         try:
@@ -1322,7 +1322,7 @@ def _archive_copy_through_readonly(
     src_dir: SemanticUri,
     dst_dir: SemanticUri,
 ) -> None:
-    """Copy a completed plan subtree into readonly-protected `workflow.archived://` atomically."""
+    """Copy a completed plan subtree into readonly-protected `aw.archived://` atomically."""
     for ent in sorted(ctx.vfs.iter_entries(src_dir, recursive=False), key=lambda u: u.name):
         st = ctx.vfs.stat(ent)
         if not st.exists:

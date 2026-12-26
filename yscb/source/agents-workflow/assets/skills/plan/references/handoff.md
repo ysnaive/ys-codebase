@@ -4,7 +4,7 @@
 
 ## 1. 載體與凍結機制
 
-- **載體**：計畫目錄下之 `handoff.md`（範本 `@{path}("template://handoff.tmpl.md")`），由 `@{task}("agents-workflow.plan_insert") aw.handoff` 於當前活躍前沿之前插隊並自動配發 `#01`/`#02` 序號（帳本記為 `aw.handoff#01`）。
+- **載體**：計畫目錄下之 `handoff.md`（範本 `@{path}("aw.template://handoff.tmpl.md")`），由 `@{task}("agents-workflow.plan_insert") aw.handoff` 於當前活躍前沿之前插隊並自動配發 `#01`/`#02` 序號（帳本記為 `aw.handoff#01`）。
 - **停駐 `PAUSED` 狀態**：寫妥 `handoff.md` 後執行 `@{task}("agents-workflow.plan_check")`，引擎以 AST 驗證檔案非空、無殘留佔位符與模板註解；驗證通過後因 `aw.handoff` 綁定 `on_resume` 鉤子，計畫會安全停駐於 `PAUSED` 狀態（不會提前標記 `[x]`），等待新對話消費。
 
 ## 2. `handoff.md` 五段式高密度交接契約

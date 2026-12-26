@@ -8,11 +8,12 @@ Pure-stdlib Tier 0 header-driven Markdown documentation governance and bidirecti
 ## Core Capabilities
 
 - **Managed / Unmanaged Dual-Table Inventory (`kdb docs list`)**: Classifies Markdown files across explicit opt-in document spaces into `managed_docs` (top YAML Frontmatter with signature keys `doc_type`/`source_paths`/`related_docs` plus `status`/`last_updated`) and `unmanaged_docs`, with automatic directory folding when results exceed 30 files.
-- **Deterministic `D1`–`D4` Static Governance (`kdb docs check`)**:
-  - `D1`: Frontmatter schema compliance and registered `doc_type` validation.
+- **Deterministic `D1`–`D4` Static Governance + Custom Checkers (`kdb docs check`)**:
+  - `D1`: Frontmatter schema compliance (open-tag `doc_type`: any non-empty `doc_type` is accepted as a tag).
   - `D2`: Existence of declared `source_paths` and `related_docs` targets.
   - `D3`: Relative Markdown links and GitHub-Flavored Markdown `#anchor` target resolution.
   - `D4`: Scoped backtick member drift check (`` `Type.Member` ``) verified against the `ast` symbol graph (reported as `WARN` by default; promoted to `ERROR` with `--strict`).
+  - `CUSTOM_RULE`: Extensible downstream `@task` checkers declared via `contributes.knowledge-db.checkers`.
 - **Bidirectional Domain Lexicon (`kdb means` / `kdb lexicon`)**: Merges read-only contributed base entries with Git-tracked `storage://knowledge-db/lexicon.json`, supporting definitions, bidirectional `synonyms`, directional `aliases`, and associative `related` terms. Batch lookups via `kdb means <terms...>` always return exit code `0` (including unknown terms) so chained commands do not abort.
 - **Workflow Gate (`kdb.sync-docs`)**: When `agents-workflow` is installed, automatically wires `kdb.sync-docs` (`knowledge-db.gate_sync_docs`) after `code.p06` and before `code.p07` to surface impacted managed docs and enforce zero `D1`–`D4` errors before closeout.
 
@@ -43,12 +44,14 @@ python3 yscb.py kdb lexicon add "MyTerm" -d "Concise domain definition" --synony
 ## Configuration & Extension Points
 
 - **Runtime Config (`config://knowledge-db/config.project.json`)**:
+  - `paths.docs` (default `project://docs`): Workspace documentation root bound to `kdb.docs://` and the `/docs` space.
   - `max_rendered_issues` (default `25`): Maximum validation issues expanded per `kdb docs check` run before folding remaining diagnostics.
 - **Contributes (`contributes/knowledge-db.json` or `config://knowledge-db/contribute.json`)**:
-  - `spaces`: Explicit opt-in `core.space` IDs scanned for Markdown docs (`agents-workflow` registers `/docs` and `/plans`).
-  - `doc_types`: Allowed Frontmatter `doc_type` values (built-in defaults: `readme`, `topic`, `design_notes`, `changelog`, `overview`).
+  - `spaces`: Explicit opt-in `core.space` IDs scanned for Markdown docs (`knowledge-db` registers `/docs`; `agents-workflow` adds `/plans`).
+  - `doc_types`: Registered domain `doc_type` taxonomy (open-tag model: `knowledge-db` ships `[]` by default; unregistered non-empty `doc_type` values are accepted as tags).
+  - `checkers`: Declarative downstream `@task` document checkers (`DocCheckHookRequest -> DocCheckHookResult`, `MergeStrategy.MERGE`, project override via `enabled: false`) invoked during `kdb docs check` and `kdb.sync-docs`.
   - `lexicon`: Read-only base domain terminology entries (`definition`, `synonyms`, `aliases`, `related`).
-- **Public SDK (`yscb.knowledge_db.sdk`)**: Exposes `KDB_MEANS_REF`, `KDB_DOCS_LIST_REF`, `KDB_DOCS_CHECK_REF`, and `KDB_STATUS_REF`.
+- **Public SDK (`yscb.knowledge_db.sdk`)**: Exposes `KDB_MEANS_REF`, `KDB_DOCS_LIST_REF`, `KDB_DOCS_CHECK_REF`, `KDB_STATUS_REF`, `DocCheckHookRequest`, `DocCheckHookResult`, and `DocCheckCategory.CUSTOM_RULE`.
 
 ## Further Reading
 

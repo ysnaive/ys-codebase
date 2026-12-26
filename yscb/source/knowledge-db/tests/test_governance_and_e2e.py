@@ -57,13 +57,22 @@ class TestKdbConstitutionalAudit(LogicalTestFixture):
         self.assertNotIn("venv_group", manifest)
 
         contrib_kdb = json.loads((kdb_root / "contributes" / "knowledge-db.json").read_text(encoding="utf-8"))
-        self.assertEqual(contrib_kdb.get("spaces"), [])
+        self.assertEqual(contrib_kdb.get("spaces"), ["/docs"])
+        self.assertEqual(contrib_kdb.get("doc_types"), [])
         self.assertNotIn("space_weights", contrib_kdb)
         self.assertNotIn("ScopedVfs", contrib_kdb.get("lexicon", {}))
+
+        contrib_core = json.loads((kdb_root / "contributes" / "core.json").read_text(encoding="utf-8"))
+        self.assertIn("kdb.docs", contrib_core.get("uri_schemes", {}))
+        self.assertIn("docs", contrib_core.get("spaces", {}))
+        contrib_ast = json.loads((kdb_root / "contributes" / "ast.json").read_text(encoding="utf-8"))
+        self.assertEqual(contrib_ast.get("spaces"), ["/docs"])
 
         contrib_aw = json.loads((kdb_root / "contributes" / "agents-workflow.json").read_text(encoding="utf-8"))
         self.assertNotIn("knowledge-db", contrib_aw.get("skills", {}))
         self.assertNotIn("macros", contrib_aw)
+        self.assertIn("standards-docs", contrib_aw.get("skills", {}))
+        self.assertIn("STANDARDS_DOCS_DOMAIN_GUIDES", contrib_aw.get("tokens", {}))
         kdb_skill = contrib_aw.get("skills", {}).get("manual-kdb", {})
         self.assertEqual(kdb_skill.get("source"), "module://knowledge-db/assets/skills/manual-kdb")
         self.assertEqual(kdb_skill.get("kind"), "manual")
@@ -312,13 +321,14 @@ class TestGovernanceUnit(LogicalTestFixture):
         sync_mod = importlib.import_module(f"{pkg_name}.knowledge_db.sync.coordinator")
         sdk_mod = importlib.import_module(f"{pkg_name}.sdk")
 
-        ns_doc = '---\nnamespace: "YsLib.UITK"\ndoc_type: "spec"\nstatus: "active"\n---\n# UITK Spec\n'
-        res_ns = fm_mod.classify_markdown_document("docs/uitk.md", ns_doc, (), allowed_doc_types=frozenset({"spec"}))
+        ns_doc = '---\nnamespace: "YsLib.UITK"\ndoc_type: "custom.unregistered"\nstatus: "active"\n---\n# UITK Spec\n'
+        res_ns = fm_mod.classify_markdown_document("docs/uitk.md", ns_doc, ())
         self.assertIsNotNone(res_ns.managed)
+        self.assertEqual(res_ns.managed.doc_type, "custom.unregistered")  # type: ignore[union-attr]
         self.assertEqual(json.loads(res_ns.managed.header_issues_json), [])  # type: ignore[union-attr]
 
         target_only = '---\ntarget: "LegacyOnly"\n---\n# Legacy\n'
-        res_leg = fm_mod.classify_markdown_document("docs/leg.md", target_only, (), allowed_doc_types=frozenset({"readme"}))
+        res_leg = fm_mod.classify_markdown_document("docs/leg.md", target_only, ())
         self.assertIsNone(res_leg.managed)
         self.assertEqual(res_leg.unmanaged.frontmatter_kind, "other")  # type: ignore[union-attr]
 
@@ -610,7 +620,7 @@ class TestGovernanceUnit(LogicalTestFixture):
         class _NoopRepo:
             def read_watermarks(self) -> dict[str, str]:
                 return {
-                    sync_mod.WM_CONFIG_HASH: sync_mod.compute_config_hash(pre_sps, ("topic",)),
+                    sync_mod.WM_CONFIG_HASH: sync_mod.compute_config_hash(pre_sps),
                     sync_mod.space_gen_watermark_key("project/docs"): "1",
                     sync_mod.space_gen_watermark_key("mod/shared"): "1",
                     sync_mod.space_gen_watermark_key("/docs"): "1",
@@ -634,8 +644,7 @@ class TestGovernanceUnit(LogicalTestFixture):
             _DedupCtx(),
             _NoopRepo(),
             raw_spaces=("/docs",),
-            doc_types=("topic",),
-            doc_classifier=fm_mod.make_doc_classifier(("topic",)),
+            doc_classifier=fm_mod.make_doc_classifier(),
             sync_ast=True,
             pre_resolved_spaces=pre_sps,
         )
@@ -689,7 +698,7 @@ class TestGovernanceUnit(LogicalTestFixture):
             "related_docs: [] # empty inline\n"
             "---\n# Title\n"
         )
-        cls_res = fm_mod.classify_markdown_document("docs/a.md", md_cmt, (), allowed_doc_types=frozenset({"topic"}))
+        cls_res = fm_mod.classify_markdown_document("docs/a.md", md_cmt, ())
         self.assertIsNotNone(cls_res.managed)
         assert cls_res.managed is not None
         self.assertEqual(json.loads(cls_res.managed.header_issues_json), [])
@@ -762,8 +771,7 @@ class TestGovernanceUnit(LogicalTestFixture):
                 _FailParseCtx(),
                 _StubRepo(),
                 raw_spaces=("/docs",),
-                doc_types=("topic",),
-                doc_classifier=fm_mod.make_doc_classifier(("topic",)),
+                doc_classifier=fm_mod.make_doc_classifier(),
                 sync_ast=True,
                 pre_resolved_spaces=(spaces_mod.ResolvedDocSpace("/docs", ()),),
             )
@@ -868,6 +876,165 @@ class TestGovernanceUnit(LogicalTestFixture):
         hits, ok_flag = checker_mod._batch_resolve_direct_members(_SuffixCtx(), [("src/a.py", "Foo", ".", "stale")])
         self.assertTrue(ok_flag)
         self.assertEqual(hits, frozenset())
+
+    def test_checkers_dispatch_fail_closed_override_warn_summary_and_reverify(self) -> None:
+        """Verify checkers extension point: full corpus on path_prefixes, enabled=False skip, Fail-Closed, strict promotion, and gate_sync_docs WARN summary & reverify recompute."""
+        import importlib
+        from types import ModuleType
+        from unittest.mock import patch
+        from core.surface.sdk import SpaceDiffBatch, SpaceId, SpaceSpec, SpaceStatusSnapshot, TaskOutcome
+        from core.surface.sdk.advanced import ErrorDetail, SnapshotGen
+
+        kdb_root = Path(__file__).resolve().parent.parent
+        pkg_name = "_kdb_gov_unit_pkg"
+        if pkg_name not in sys.modules:
+            pkg = ModuleType(pkg_name)
+            pkg.__path__ = [str(kdb_root)]
+            sys.modules[pkg_name] = pkg
+        entry_mod = importlib.import_module(f"{pkg_name}.module_entry")
+        cfg_mod = importlib.import_module(f"{pkg_name}.knowledge_db.config")
+        dto_mod = importlib.import_module(f"{pkg_name}.knowledge_db.entry_dtos")
+        schema_mod = importlib.import_module(f"{pkg_name}.knowledge_db.store.schema")
+        sync_mod = importlib.import_module(f"{pkg_name}.knowledge_db.sync.coordinator")
+        sdk_mod = importlib.import_module(f"{pkg_name}.sdk")
+
+        doc_a = sdk_mod.ManagedDocRecord("custom/docs/core/README.md", ("/docs",), "coding.overview", "active", ("src/a.py",))
+        doc_b = sdk_mod.ManagedDocRecord("custom/docs/core/spec.md", ("/docs",), "coding.spec", "active", ("src/a.py",))
+        seen_reqs: list[object] = []
+
+        class _HookRepo:
+            def list_docs(self, *, scope: str = "all", path_prefixes: tuple[str, ...] = ()) -> tuple[tuple[object, ...], tuple[object, ...]]:
+                assert scope == "all" and path_prefixes == ()
+                return ((doc_a, doc_b), ())
+
+        warn_iss = sdk_mod.DocValidationIssue(
+            file_path="custom/docs/core/README.md",
+            line=1,
+            category=sdk_mod.DocCheckCategory.CUSTOM_RULE,
+            severity=sdk_mod.DocIssueSeverity.WARN,
+            message="missing companion spec",
+            fix_hint="add spec.md",
+            rule_id="coding.missing_spec",
+        )
+
+        class _HookCtx:
+            def call(self, ref: TaskRef[object, object], payload: object) -> TaskOutcome[object]:
+                seen_reqs.append((ref.task_id.value, payload))
+                if ref.task_id.value == "mod.ok_warn":
+                    return TaskOutcome(ok=True, value=sdk_mod.DocCheckHookResult(issues=(warn_iss,)))
+                return TaskOutcome(ok=False, error=ErrorDetail(code=ErrorCode.BUSINESS_FAILURE, message="crashed"))
+
+        base_rep = sdk_mod.DocsCheckOutput(10, 1, 0, 0, 0, False, ())
+        cfg_custom = cfg_mod.KnowledgeDBConfig(paths=cfg_mod.KdbPathsConfig(docs=SemanticUri.parse("project://custom/docs")))
+        checkers_map = {
+            "disabled_one": cfg_mod.DocCheckerSpec(task=TaskId("mod.never"), enabled=False),
+            "warn_one": cfg_mod.DocCheckerSpec(task=TaskId("mod.ok_warn"), enabled=True),
+            "missing_task": cfg_mod.DocCheckerSpec(task=None, enabled=True),
+            "broken_task": cfg_mod.DocCheckerSpec(task=TaskId("mod.broken"), enabled=True),
+        }
+        merged = entry_mod._run_enabled_checkers_and_merge(
+            _HookCtx(),
+            _HookRepo(),
+            cfg_custom,
+            base_rep,
+            checkers=checkers_map,
+            doc_types=("coding.overview", "coding.spec"),
+            path_prefixes=("custom/docs/core/README.md",),
+            strict=False,
+        )
+        self.assertEqual([t for t, _ in seen_reqs], ["mod.broken", "mod.ok_warn"])
+        req_payload = seen_reqs[1][1]
+        self.assertEqual(len(req_payload.managed_docs), 2)
+        self.assertEqual(req_payload.path_prefixes, ("custom/docs/core/README.md",))
+        self.assertEqual(req_payload.docs_root, "custom/docs")
+        self.assertEqual((merged.error_count, merged.warn_count), (2, 1))
+        rule_ids = {i.rule_id for i in merged.issues}
+        self.assertEqual(rule_ids, {"coding.missing_spec", "checker_error:missing_task", "checker_error:broken_task"})
+        self.assertIn("CUSTOM_RULE:coding.missing_spec", merged.render_text())
+        self.assertIn("CUSTOM_RULE:checker_error:missing_task", merged.render_text())
+
+        # Strict mode promotes checker WARN -> ERROR and empty docs_root normalizes to ""
+        cfg_root = cfg_mod.KnowledgeDBConfig(paths=cfg_mod.KdbPathsConfig(docs=SemanticUri.parse("project://")))
+        seen_reqs.clear()
+        merged_strict = entry_mod._run_enabled_checkers_and_merge(
+            _HookCtx(),
+            _HookRepo(),
+            cfg_root,
+            base_rep,
+            checkers={"warn_one": cfg_mod.DocCheckerSpec(task=TaskId("mod.ok_warn"), enabled=True)},
+            doc_types=(),
+            path_prefixes=(),
+            strict=True,
+        )
+        self.assertEqual(seen_reqs[0][1].docs_root, "")
+        self.assertEqual((merged_strict.error_count, merged_strict.warn_count), (1, 0))
+
+        # gate_sync_docs surfaces WARN in summary + issues, and recomputes fresh summary on non-fast-pass reverify
+        wms: dict[str, str] = {schema_mod.WM_ACKED_AST_GEN: "10", schema_mod.space_gen_watermark_key("/docs"): "1"}
+        docs_merkle = "mk-1"
+        emit_warn = True
+
+        class _GateRepo(_HookRepo):
+            def read_watermarks(self) -> dict[str, str]:
+                return dict(wms)
+            def list_managed_doc_spaces(self) -> frozenset[str]:
+                return frozenset({"/docs"})
+            def load_managed_doc_rows(self) -> tuple[tuple[object, ...], int]:
+                return ((), 0)
+            def stamp_docs_check_gen(self, ast_gen: int, *, spaces_sig: str = "") -> None:
+                wms[schema_mod.WM_LAST_DOCS_CHECK_GEN] = str(ast_gen)
+                wms[schema_mod.WM_LAST_DOCS_CHECK_SIG] = "" if ast_gen <= 0 else spaces_sig
+
+        class _GateSpaces:
+            def list_spaces(self) -> tuple[SpaceSpec, ...]:
+                return (SpaceSpec(space_id=SpaceId.parse("knowledge-db/docs"), entries=(SemanticUri.parse("project://docs"),)),)
+            def status(self, sid: str) -> SpaceStatusSnapshot:
+                return SpaceStatusSnapshot(SpaceId.parse(sid), SnapshotGen(1), "cfg", docs_merkle, 1)
+            def scan(self, sid: str) -> tuple[SpaceDiffBatch, ...]:
+                return (SpaceDiffBatch(SpaceId.parse(sid), SnapshotGen(1), SnapshotGen(1), "cfg", docs_merkle, (), (), ()),)
+
+        class _GateAgg:
+            def has_point(self, name: str) -> bool:
+                return name in ("spaces", "doc_types", "checkers")
+            def decode_point(self, name: str, _tp: object) -> object:
+                if name == "spaces":
+                    return ("/docs",)
+                if name == "doc_types":
+                    return ("coding.overview", "coding.spec")
+                return {"warn_one": cfg_mod.DocCheckerSpec(task=TaskId("mod.ok_warn"), enabled=True)}
+
+        class _GateCtx:
+            spaces = _GateSpaces()
+            vfs = None
+            def load_config(self, _cls: object) -> object:
+                return cfg_mod.KnowledgeDBConfig()
+            def load_contributes(self) -> object:
+                return _GateAgg()
+            def call(self, _ref: object, _payload: object) -> TaskOutcome[object]:
+                return TaskOutcome(ok=True, value=sdk_mod.DocCheckHookResult(issues=(warn_iss,) if emit_warn else ()))
+
+        from yscb.agents_workflow.sdk import LedgerStepSnapshot
+        mod = entry_mod.KnowledgeDbModule()
+        mod._repo = _GateRepo()  # type: ignore[assignment]
+        with (
+            patch.object(entry_mod, "sync_docs_workspace", side_effect=lambda *_a, **_kw: sync_mod.SyncResult(10, 0, 0, 1, 0, 1.0, {"/docs": docs_merkle})),
+            patch.object(entry_mod, "run_docs_check", side_effect=lambda *_a, **_kw: sdk_mod.DocsCheckOutput(10, 2, 0, 0, 0, False, ())),
+            patch.object(entry_mod, "_find_plan_affected_managed_docs", return_value=()),
+        ):
+            req_act = dto_mod.AwPlanGateRequest("project://plans/d", "kdb.sync-docs", "kdb.sync-docs", None, (), (LedgerStepSnapshot("kdb.sync-docs", "kdb.sync-docs", "active"),), "active")
+            r_warn = mod.gate_sync_docs(req_act, _GateCtx())
+            self.assertEqual(r_warn.status, "PASS")
+            self.assertIn("coding.missing_spec", r_warn.summary)
+            self.assertEqual(len(r_warn.issues), 1)
+            self.assertEqual(r_warn.issues[0].severity, "WARN")
+            # Edit docs and clear warn -> non-fast-pass reverify MUST recompute summary (no stale WARN echo)
+            docs_merkle = "mk-2"
+            emit_warn = False
+            req_re = dto_mod.AwPlanGateRequest("project://plans/d", "kdb.sync-docs", "kdb.sync-docs", None, (), (LedgerStepSnapshot("kdb.sync-docs", "kdb.sync-docs", "passed", r_warn.summary),), "passed")
+            r_clean = mod.gate_sync_docs(req_re, _GateCtx())
+            self.assertEqual(r_clean.status, "PASS")
+            self.assertNotIn("WARN", r_clean.summary)
+            self.assertEqual(r_clean.issues, ())
 
 
 class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):

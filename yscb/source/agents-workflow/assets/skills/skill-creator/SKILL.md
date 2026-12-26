@@ -5,7 +5,7 @@ description: 引導於第一層組態空間或模組建立特化 Skill、插槽�
 
 # 技能建置與宣告式工作流擴充指南 (Skill Creator)
 
-本技能遵循 `@{path}("standard://SkillDesignStandards.md")` 與 `@{path}("standard://YscbSkillDesignToolStandards.md")`，引導開發者於專案第一層組態空間（`config://agents-workflow/`）或生態系模組（`contributes/agents-workflow.json`）建立新 Skill、插槽片段或工作流節點。
+本技能遵循 `@{path}("aw.standard://SkillDesignStandards.md")` 與 `@{path}("aw.standard://YscbSkillDesignToolStandards.md")`，引導開發者於專案第一層組態空間（`config://agents-workflow/`）或生態系模組（`contributes/agents-workflow.json`）建立新 Skill、插槽片段或工作流節點。
 
 ---
 
@@ -41,7 +41,7 @@ skill-creator 四步建置與擴充檢核表：
 
 1. **執行 `[SAFE]` 探勘指令**（透過 `@{locale}("agent_tool.run_command")`）：
    - `@{task}("agents-workflow.list_cmd") slots`、`@{task}("agents-workflow.list_cmd") macros`、`@{task}("agents-workflow.target_list")`、`@{task}("agents-workflow.workflow_list")`
-2. **[!] 強制按需載入**：讀取 [extension-guide.md](./references/extension-guide.md)，核對 16 個基礎插槽地圖（留意 `AGENTS_SKILL_ROUTING` 表格列插槽）、`kind`/`trigger` 分類與 JSON 增量範本（十大巨集正反寫法見 `@{path}("standard://YscbSkillDesignToolStandards.md")` §2）。
+2. **[!] 強制按需載入**：讀取 [extension-guide.md](./references/extension-guide.md)，核對 15 個基礎插槽地圖（留意 `AGENTS_SKILL_ROUTING` 表格列插槽）、`kind`/`trigger` 分類與 JSON 增量範本（十大巨集正反寫法見 `@{path}("aw.standard://YscbSkillDesignToolStandards.md")` §2）。
 3. **呈遞藍圖確認卡並立即 End Turn**（待開發者確認後方可寫檔與發布）：
 
 ```markdown

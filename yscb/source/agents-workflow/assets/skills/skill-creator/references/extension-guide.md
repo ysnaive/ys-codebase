@@ -1,11 +1,11 @@
 # YSCB 2.0 技能與工作流擴充契約 (Extension Guide)
 
-本手冊供 @{skill}("skill-creator") 按需載入，收錄 `kind`/`trigger` 契約、16 個基礎插槽地圖與專案／模組增量 JSON 範本（雙層架構、十大巨集語法與品質檢核標準以 `@{path}("standard://SkillDesignStandards.md")` 與 `@{path}("standard://YscbSkillDesignToolStandards.md")` 為唯一真理）。
+本手冊供 @{skill}("skill-creator") 按需載入，收錄 `kind`/`trigger` 契約、15 個基座插槽地圖與專案／模組增量 JSON 範本（雙層架構、十大巨集語法與品質檢核標準以 `@{path}("aw.standard://SkillDesignStandards.md")` 與 `@{path}("aw.standard://YscbSkillDesignToolStandards.md")` 為唯一真理）。
 
 ## 目錄 (Contents)
 
 - [1. 六大家族與 `kind`/`trigger` 註冊契約](#1-六大家族與-kindtrigger-註冊契約)
-- [2. 核心 16 個基礎 Stage 1 插槽地圖 (16-Base-Slot Map)](#2-核心-16-個基礎-stage-1-插槽地圖-16-base-slot-map)
+- [2. 核心 15 個基座 Stage 1 插槽地圖 (15-Base-Slot Map)](#2-核心-15-個基座-stage-1-插槽地圖-15-base-slot-map)
 - [3. 專案三軌與模組工作流 JSON 增量範本](#3-專案三軌與模組工作流-json-增量範本)
 
 ---
@@ -39,9 +39,10 @@
 | **計畫與流轉** | `WORKFLOW_REVISION_GUIDES` | `plan/references/revision.md` | 段落區塊 | 領域專屬 `aw.revision` 快速修訂護欄 |
 | **計畫與流轉** | `AUTO_DOMAIN_RULES` | `auto/SKILL.md` §4 | 段落區塊 | 領域連續巡航驗收卡點與熔斷規則 |
 | **計畫與流轉** | `RESEARCH_DOMAIN_GUIDES` | `plan/references/research.md` | 段落區塊 | 領域調研工具取證與反向核實補充指引 |
-| **文檔與元技能** | `STANDARDS_DOCS_DOMAIN_GUIDES` | `standards-docs/SKILL.md` | 段落區塊 | 領域專屬知識庫結構或內聯說明規範 |
-| **文檔與元技能** | `SKILL_CREATOR_STANDARDS` | `skill-creator/SKILL.md` | 段落區塊 | 專案建技命名、目錄或審查補充規約 |
-| **文檔與元技能** | `SKILL_AUDIT_STANDARDS` | `skill-audit/SKILL.md` | 段落區塊 | 專案技能審計補充準則 |
+| **元技能** | `SKILL_CREATOR_STANDARDS` | `skill-creator/SKILL.md` | 段落區塊 | 專案建技命名、目錄或審查補充規約 |
+| **元技能** | `SKILL_AUDIT_STANDARDS` | `skill-audit/SKILL.md` | 段落區塊 | 專案技能審計補充準則 |
+
+> 註：知識庫領域擴充插槽 `STANDARDS_DOCS_DOMAIN_GUIDES` 由 `knowledge-db` 模組隨 `standards-docs` 貢獻。
 
 ---
 
@@ -115,7 +116,7 @@
       "param_hint": "topic",
       "standalone": false,
       "refs": { "skills": ["standards-mymod"], "docs": ["skill://standards-mymod/references/design.md"] },
-      "outputs": [{ "path": "design_{param}.md", "template": "template://mymod_design.tmpl.md", "description": "設計檔" }],
+      "outputs": [{ "path": "design_{param}.md", "template": "aw.template://mymod_design.tmpl.md", "description": "設計檔" }],
       "prepare": "agents-workflow.scaffold_outputs",
       "gates": ["agents-workflow.check_outputs"]
     }
@@ -135,4 +136,4 @@
 }
 ```
 
-> 撰寫完畢後，依 `@{path}("standard://SkillDesignStandards.md")` 與 `@{path}("standard://YscbSkillDesignToolStandards.md")` §3 完成三步靜態驗收與發布。
+> 撰寫完畢後，依 `@{path}("aw.standard://SkillDesignStandards.md")` 與 `@{path}("aw.standard://YscbSkillDesignToolStandards.md")` §3 完成三步靜態驗收與發布。

@@ -13,7 +13,7 @@ code.perf-review 執行檢核表：
 
 ## 1. 暫態錨點清除、最終全量回歸與不變性核查
 
-結案前必須透過 `@{locale}("agent_tool.run_command")` 取得以下四項硬證據並寫入 `perf_summary.md`（範本 `@{path}("template://perf_summary.tmpl.md")`）：
+結案前必須透過 `@{locale}("agent_tool.run_command")` 取得以下四項硬證據並寫入 `perf_summary.md`（範本 `@{path}("aw.template://perf_summary.tmpl.md")`）：
 
 1. **長任務暫態目標錨點歸零**：若 `code.perf-run` 曾於宿主入口檔（`AGENTS.md`/`CLAUDE.md`/`GEMINI.md`）追加 `<!-- === YSCB_TEMP_LOOP_GOAL BEGIN/END === -->`，驗收前**必須完整移除**並確認 `git diff <base>..HEAD -- AGENTS.md` 無殘留（`gate_perf_review` 會進行程式化硬檢核，殘留即 `FAIL`）。
 2. **全量回歸全綠證據**：執行完整回歸測試集（涵蓋所有測試軌道而非僅跑子集），記錄精確指令與通過／失敗計數；若有任何失敗，不得放行驗收。

@@ -1,5 +1,5 @@
 ---
-doc_type: "design_notes"
+doc_type: "coding.adr"
 status: "active"
 source_paths:
   - "yscb/source/agents-workflow/agents_workflow/compiler.py"
@@ -14,7 +14,7 @@ related_docs:
   - "./compiler.md"
   - "./plan_engine.md"
   - "./coding_pack.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # `agents-workflow` 設計備忘與防坑不變量 (`DESIGN_NOTES`)
@@ -50,7 +50,7 @@ last_updated: "2026-12-25"
 
 - **為何禁 `--pass`**：`plan check` 每次執行前皆對前沿之前所有 `[x]` 步階執行防偽重驗（Anti-Tamper Re-verification）；若允許人工強行寫入 `[x]`，下次 `plan check` 立即因門禁重驗失敗觸發 `ANTI_TAMPER` 退回，造成狀態震盪。以 `[-]` 明確表達人類豁免並由防偽循環跳過，確保 `[x]` 100% 等價於門禁實證通過。
 - **已消費 `on_resume` 免疫保護**：如 `aw.handoff` 經 `plan resume` 閱後即焚後實體 `handoff.md` 已刪除且 `files=()`；`is_consumed_on_resume_step` 與 `run_check_handoff` 確保該已消費歷史步階在上游退回或防偽重驗時不會被誤判缺檔或降回 `[ ]`。
-- **為何 `plan archive` 降級為 `CONDITIONAL`**：`plan archive` 並非破壞性刪除，而是受嚴格前置條件守護之可逆封存——`_verify_plan_ready_for_archive` 強制驗證頂層計畫與全部 `sub_XX` 皆處於 `CLOSED`（通過 `aw.close`）且全體 `[x]` 步階通過終局防偽重驗後，才透過 `write_bytes_through_readonly` 搬移至 `workflow.archived://`（複製失敗時原子回滾已寫目標），故歸入 `CONDITIONAL` 而非 `GATED`。
+- **為何 `plan archive` 降級為 `CONDITIONAL`**：`plan archive` 並非破壞性刪除，而是受嚴格前置條件守護之可逆封存——`_verify_plan_ready_for_archive` 強制驗證頂層計畫與全部 `sub_XX` 皆處於 `CLOSED`（通過 `aw.close`）且全體 `[x]` 步階通過終局防偽重驗後，才透過 `write_bytes_through_readonly` 搬移至 `aw.archived://`（複製失敗時原子回滾已寫目標），故歸入 `CONDITIONAL` 而非 `GATED`。
 
 ---
 

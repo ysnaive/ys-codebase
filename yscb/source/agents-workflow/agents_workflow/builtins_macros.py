@@ -662,7 +662,7 @@ def eval_macro_path(
             diags.append(MacroDiagnostic(call_id=it.call_id, line=it.line, message=f"Invalid URI {raw_uri!r}: {exc}"))
             continue
 
-        if parsed_u.scheme == "standard":
+        if parsed_u.scheme == "aw.standard":
             if parsed_u.rel_path and known_standards and parsed_u.rel_path not in known_standards:
                 diags.append(
                     MacroDiagnostic(call_id=it.call_id, line=it.line, message=f"Unknown standard asset '{raw_uri}'.")
@@ -670,7 +670,7 @@ def eval_macro_path(
                 continue
             backing_u = SemanticUri("storage.local", f"agents-workflow/published/standards/{parsed_u.rel_path}".rstrip("/"))
             t_phys = _uri_to_posix_phys(mctx, backing_u)
-        elif parsed_u.scheme == "template":
+        elif parsed_u.scheme == "aw.template":
             if parsed_u.rel_path and known_templates and parsed_u.rel_path not in known_templates:
                 diags.append(
                     MacroDiagnostic(call_id=it.call_id, line=it.line, message=f"Unknown template asset '{raw_uri}'.")

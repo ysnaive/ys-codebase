@@ -1,5 +1,5 @@
 ---
-doc_type: "topic"
+doc_type: "coding.design"
 status: "active"
 source_paths:
   - "yscb/source/dev/contributes/core.json"
@@ -23,7 +23,7 @@ related_docs:
   - "./README.md"
   - "./DESIGN_NOTES.md"
   - "../core/README.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # `dev 2.0` 工具鏈內部設計手冊

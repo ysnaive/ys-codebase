@@ -261,7 +261,7 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
                 PlanGateResult(status="IN_PROGRESS"),
             ],
         ):
-            v1, _s1, _f1, _i1, lbl1 = _evaluate_step_gates(None, SemanticUri("workflow.plans", "p"), step_snap, spec_multi, (step_snap,))  # type: ignore[arg-type]
+            v1, _s1, _f1, _i1, lbl1 = _evaluate_step_gates(None, SemanticUri("aw.plans", "p"), step_snap, spec_multi, (step_snap,))  # type: ignore[arg-type]
         self.assertEqual((v1, lbl1), ("IN_PROGRESS", None))
         with patch(
             "agents_workflow.plan_engine._invoke_gate",
@@ -270,7 +270,7 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
                 PlanGateResult(status="FAIL"),
             ],
         ):
-            v2, _s2, _f2, _i2, lbl2 = _evaluate_step_gates(None, SemanticUri("workflow.plans", "p"), step_snap, spec_multi, (step_snap,))  # type: ignore[arg-type]
+            v2, _s2, _f2, _i2, lbl2 = _evaluate_step_gates(None, SemanticUri("aw.plans", "p"), step_snap, spec_multi, (step_snap,))  # type: ignore[arg-type]
         self.assertEqual((v2, lbl2), ("FAIL", None))
 
     def test_region_cache_scope_deduplicates_ast_queries(self) -> None:
@@ -1080,14 +1080,14 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
         rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
         new_ref = TaskRef(TaskId("agents-workflow.plan_new"), PlanNewInput, PlanMutationOutput)
         chk_ref = TaskRef(TaskId("agents-workflow.plan_check"), PlanSelectorInput, PlanCheckOutput)
-        plan_uri = SemanticUri("workflow.plans", "demo_auto")
+        plan_uri = SemanticUri("aw.plans", "demo_auto")
 
         spec_with_auto = StepSpec(
             title="Demo",
             refs=StepRefsSpec(skills=("plan",), docs=("skill://plan/references/discuss.md",)),
-            outputs=(StepOutputSpec(path="normal.md", template="template://discuss.tmpl.md"),),
+            outputs=(StepOutputSpec(path="normal.md", template="aw.template://discuss.tmpl.md"),),
             auto_refs=StepRefsSpec(skills=("auto",), docs=("skill://plan/references/revision.md",)),
-            auto_outputs=(StepOutputSpec(path="auto_merged.md", template="template://revision_log.tmpl.md"),),
+            auto_outputs=(StepOutputSpec(path="auto_merged.md", template="aw.template://revision_log.tmpl.md"),),
             prepare=TaskId("demo.prep"),
             gates=(TaskId("demo.gate"),),
         )

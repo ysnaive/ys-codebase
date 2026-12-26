@@ -1,5 +1,5 @@
 ---
-doc_type: "topic"
+doc_type: "coding.design"
 status: "active"
 source_paths:
   - "yscb/source/core/core/filesystem/fs"
@@ -12,7 +12,7 @@ related_docs:
   - "./foundation.md"
   - "./metadata.md"
   - "../_project/ARCHITECTURE.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # `core.filesystem`：底層檔案原語、能力 VFS、WAL 儲存與邏輯檔案空間
@@ -88,7 +88,7 @@ flowchart TD
 
 ### 3.2 Provider、雙層唯讀、免回音與隔離不變量
 - **可抽換 `VfsProvider`**：生產環境使用 `PhysicalDirectoryProvider`（全程委派 `filesystem.fs` 原子寫入與無符號連結圍欄，且 `write_text` 預設將純文字正規化為 UTF-8 LF）；單元測試可注入純記憶體 `MemoryVfsProvider` 達成零磁碟等價驗證。
-- **跨協議同實體路徑收斂**：`ReadonlyPolicy` 與 `VfsEchoGuard` 一律以正規化 `HostPath` 為鍵，確保指向同一實體檔的多組協議（如 `workflow.plans://a.md` 與 `project://plans/a.md`）共用一致的唯讀防護與自寫回音抑制。
+- **跨協議同實體路徑收斂**：`ReadonlyPolicy` 與 `VfsEchoGuard` 一律以正規化 `HostPath` 為鍵，確保指向同一實體檔的多組協議（如 `aw.plans://a.md` 與 `project://plans/a.md`）共用一致的唯讀防護與自寫回音抑制。
 - **雙層唯讀防護（`ReadonlyPolicy`）**：
   1. **VFS 層**：未授權 `ScopedVfs` 寫入受保護路徑一律拋 `YscbError(ErrorCode.READONLY_VIOLATION)`。
   2. **OS 位元層**：鎖定時於 POSIX 剝除寫入位元同時保留既有 `+x`（`(mode & 0o777) & ~0o222`），解鎖恢復擁有者寫入位元（`| 0o200`）；於 Windows 設 `FILE_ATTRIBUTE_READONLY`。具授權之 `KernelVfs` 或 `AccessPolicy.readonly_tunnel_modules` 透過 `ReadonlyPolicy.authorized_write_tunnel` 執行「解鎖 -> 原子替換 -> `finally` 強制重鎖」。

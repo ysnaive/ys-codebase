@@ -12,16 +12,16 @@ code.p05 執行檢核表：
 
 ## 1. 產物載體與空間隔離紀律
 
-- **載體**：逐項分檔寫 `P05_task.md`（範本 `@{path}("template://P05_task.tmpl.md")`）；連續推進寫 `P{XX}-{YY}_auto.md` `§5`。尚有任何未勾選 `- [ ]` 任務時，`gate_p05` 維持 `IN_PROGRESS`。
+- **載體**：逐項分檔寫 `P05_task.md`（範本 `@{path}("aw.template://P05_task.tmpl.md")`）；連續推進寫 `P{XX}-{YY}_auto.md` `§5`。尚有任何未勾選 `- [ ]` 任務時，`gate_p05` 維持 `IN_PROGRESS`。
 - **源碼空間唯一真理**：100% 編輯專案源碼空間（`source/`），嚴禁手動塗改已安裝運行空間、第三方黑盒或編譯物化產物。
 - **代碼品質與測試連鎖遵循**：
-  1. 嚴守 `@{path}("standard://CodeQualityStandards.md")` 四大防過度設計紅線與 `S1~S6` 法則（主幹階段管線化 `S1`、無狀態剝離且**零 1 行轉發殼** `S2`、同構合併保護 20% 差異不變量 `S3`、衛語句扁平化 `S4`）。
+  1. 嚴守 `@{path}("aw.standard://CodeQualityStandards.md")` 四大防過度設計紅線與 `S1~S6` 法則（主幹階段管線化 `S1`、無狀態剝離且**零 1 行轉發殼** `S2`、同構合併保護 20% 差異不變量 `S3`、衛語句扁平化 `S4`）。
   2. 維護完整 Public API Docstrings 與 Why-Driven 動機註解；**嚴禁在生產源碼或 Docstring 留存 `FR-XX`、`EC-XX`、`DR-XX`、`REV-XX`、`D1`、`S1` 等計畫或審計編號**。
 @{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)  3. 撰寫或修改測試前強制遵循 @{skill}("standards-testing")，依 `P02` 測試策略歸類落實子系統 1:1 歸戶、新增單元／邊界測試、實質副作用斷言與 `tearDown`/`try...finally` 沙盒零殘留。
 @{if.else}()  3. 本專案未啟用自動化測試架構（`testing: off`），完成實作後執行專案建置／靜態檢查確保 0 錯誤。
 @{if.end}()
 @{if.begin}(config="agents-workflow-coding:subagents", value="auto")
-- **正交職責平行委派**：局部單軸 Bug 修復由主代理內聯實作；僅當屬全新功能／新建模組或橫跨多模組／多類別正交邊界時，依 `@{path}("standard://SubagentStandards.md")` 拆派知情實作子代理協作，主代理負責最終整合與全量驗證。
+- **正交職責平行委派**：局部單軸 Bug 修復由主代理內聯實作；僅當屬全新功能／新建模組或橫跨多模組／多類別正交邊界時，依 `@{path}("aw.standard://SubagentStandards.md")` 拆派知情實作子代理協作，主代理負責最終整合與全量驗證。
 @{if.end}()
 
 ## 2. 實作偏差三級處置與回寫守門 (`gate_p05` `BACKPROP`)

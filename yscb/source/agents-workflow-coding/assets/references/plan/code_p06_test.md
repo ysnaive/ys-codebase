@@ -15,7 +15,7 @@ code.p06 執行檢核表：
 
 ## 1. 雙重驗收守門與 `gate_p06` 硬檢核
 
-- **載體**：`P06_test_plan.md`（範本 `@{path}("template://P06_test_plan.tmpl.md")`）。
+- **載體**：`P06_test_plan.md`（範本 `@{path}("aw.template://P06_test_plan.tmpl.md")`）。
 @{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)- **守門 ①（補測與子系統回歸全綠）**：透過 `@{locale}("agent_tool.run_command")` 跑過依測試策略歸類補齊之新增案例（`code.full` 依 `P02` 歸類對齊 `FR/EC/NFR`；`code.iterate` 依實作影響歸類對齊 `REV-XX`）與所有受影響子系統完整回歸測試（100% Passed）；同一錯誤連續 2 次修復失敗或破壞 API 簽名時，**強制停手觸發 @{skill}("discuss")**。
 - **守門 ②（測試衛生與增量 Diff 微觀收斂）**：逐項核對 @{skill}("standards-testing") 四項衛生清單，並在全綠回歸保護傘下檢視本次 `git diff`，清除新增之 `S2` 1 行轉發殼、`S3` 重複骨架、`S4` 深層巢狀與工單編號註解；部署或物化同步後禁無意義重複跑同一套測試。
 - **`gate_p06` 四道剛性檢核**：
@@ -30,9 +30,9 @@ code.p06 執行檢核表：
 
 向開發者請求人工／UX 驗收前，強制完成三類硬契約檢查（① 敷衍修補@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)／`standards-testing` 六鐵律@{if.end}()／`CodeQualityStandards.md` 紅線、② `P01`/`P03` 或 `REV-XX` 契約遺漏、③ Docstring 與架構契約缺口；禁報主觀命名微調，無硬傷回傳 `REVIEW_STATUS: PASSED`）：
 @{if.begin}(config="agents-workflow-coding:subagents", value="auto")
-- **結構影響分流**：全新功能／新建模組或跨模組／跨類別正交變更，優先依 `@{path}("standard://BlindSubagentStandards.md")` 與 @{skill}("blind-subagent") 派發**唯讀盲審子代理**靜態審查（嚴禁實機跑測，僅以唯讀工具與 `git status --short` / `git diff HEAD` 核查）；明確局部單軸 Bug 修復由主代理內聯完成三類硬契約自檢。
+- **結構影響分流**：全新功能／新建模組或跨模組／跨類別正交變更，優先依 `@{path}("aw.standard://BlindSubagentStandards.md")` 與 @{skill}("blind-subagent") 派發**唯讀盲審子代理**靜態審查（嚴禁實機跑測，僅以唯讀工具與 `git status --short` / `git diff HEAD` 核查）；明確局部單軸 Bug 修復由主代理內聯完成三類硬契約自檢。
 @{if.elif}(config="agents-workflow-coding:subagents", value="manual")
-- **內聯自檢與按需盲審**：預設由主代理內聯完成三類硬契約自檢；若開發者顯式指定或屬高風險跨模組變更，可呼叫 @{skill}("blind-subagent") 靜態審查（見 `@{path}("standard://BlindSubagentStandards.md")`）。
+- **內聯自檢與按需盲審**：預設由主代理內聯完成三類硬契約自檢；若開發者顯式指定或屬高風險跨模組變更，可呼叫 @{skill}("blind-subagent") 靜態審查（見 `@{path}("aw.standard://BlindSubagentStandards.md")`）。
 @{if.else}()
 - **內聯冷眼自檢**：由主代理於主視窗對照 `git status --short` 與 `git diff HEAD` 逐項完成上述三類硬契約靜態自檢。
 @{if.end}()

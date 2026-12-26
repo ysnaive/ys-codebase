@@ -14,8 +14,8 @@ code.perf-run 執行檢核表：
 ## 1. 雙載體初始化、暫態目標錨定與 Step 0 基線
 
 - **雙強制載體**：
-  - `experiment_log.md`（範本 `@{path}("template://perf_experiment_log.tmpl.md")`）：記錄 Step 0 基線、總表、逐輪／逐波剖析數據與最終停機宣告。
-  - `deferred_audit.md`（範本 `@{path}("template://perf_deferred_audit.tmpl.md")`）：記錄所有 Exit B 候選項目；若全程無項目亦須建立並明載「無待審計項目」。
+  - `experiment_log.md`（範本 `@{path}("aw.template://perf_experiment_log.tmpl.md")`）：記錄 Step 0 基線、總表、逐輪／逐波剖析數據與最終停機宣告。
+  - `deferred_audit.md`（範本 `@{path}("aw.template://perf_deferred_audit.tmpl.md")`）：記錄所有 Exit B 候選項目；若全程無項目亦須建立並明載「無待審計項目」。
 - **獨立分支與長任務暫態目標錨定**：
   1. 確認工作樹乾淨後切出 `perf_charter.md` 約定之隔離分支（嚴禁於主開發分支直接試錯）。
   2. 若契約啟用「長任務暫態目標錨定」，於切出隔離分支後，在宿主入口檔（如 `AGENTS.md`）之 `<!-- === YSCB_AGENTS END === -->` **之後**（未啟用託管標記者附於文末；**嚴禁修改受託管區塊內部**）追加 $\le 15$ 行獨立暫態區塊，作為跨 `/compact` 防遺忘錨點：
@@ -31,12 +31,12 @@ code.perf-run 執行檢核表：
 
 ## 2. 雙模式閉環執行紀律
 
-全程遵守 `@{path}("standard://CodeQualityStandards.md")` 與 @{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)@{skill}("standards-testing")@{if.end}()；工具呼叫嚴格遵循契約鎖定之探路工具模式（選 `ast-kdb-fast` 時搭配 @{skill}("manual-ast")；選 `no-ast-kdb` 時**嚴禁呼叫 `ast`/`kdb` 相關工具**，改以目錄列舉與原生讀檔逐檔探索）。
+全程遵守 `@{path}("aw.standard://CodeQualityStandards.md")` 與 @{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)@{skill}("standards-testing")@{if.end}()；工具呼叫嚴格遵循契約鎖定之探路工具模式（選 `ast-kdb-fast` 時搭配 @{skill}("manual-ast")；選 `no-ast-kdb` 時**嚴禁呼叫 `ast`/`kdb` 相關工具**，改以目錄列舉與原生讀檔逐檔探索）。
 
 @{if.begin}(config="agents-workflow-coding:subagents", value="auto")
 ### 2.1 多波次 Wave 閉環協定（`wave-subagent` 模式，推薦用於中長任務）
 
-每個 Wave 固定執行五拍，並依 `@{path}("standard://BlindSubagentStandards.md")` 維持唯讀盲審與零預設偏見：
+每個 Wave 固定執行五拍，並依 `@{path}("aw.standard://BlindSubagentStandards.md")` 維持唯讀盲審與零預設偏見：
 
 1. **Wave 基線遙測與停機預檢**：核對 `perf_charter.md` `§3` 所有停止條件；以最新波後數據作為本波基線（首波即 Step 0）。
 2. **盲眼子代理平行探路（1～3 路）**：
@@ -51,7 +51,7 @@ code.perf-run 執行檢核表：
 @{if.elif}(config="agents-workflow-coding:subagents", value="manual")
 ### 2.1 多波次 Wave 閉環協定（預設內聯 `wave-inline`／按需委派 `wave-subagent`）
 
-每個 Wave 固定執行五拍；**預設由主代理分軸循序內聯探路與反詰自審**，僅於開發者顯式指定或呼叫 @{skill}("blind-subagent") 時，改以 1～3 路唯讀盲眼子代理平行探路＋獨立盲眼反方子代理假陽性反詰（見 `@{path}("standard://BlindSubagentStandards.md")`）：
+每個 Wave 固定執行五拍；**預設由主代理分軸循序內聯探路與反詰自審**，僅於開發者顯式指定或呼叫 @{skill}("blind-subagent") 時，改以 1～3 路唯讀盲眼子代理平行探路＋獨立盲眼反方子代理假陽性反詰（見 `@{path}("aw.standard://BlindSubagentStandards.md")`）：
 
 1. **Wave 基線遙測與停機預檢**：核對 `perf_charter.md` `§3` 所有停止條件；以最新波後數據作為本波基線（首波即 Step 0）。
 2. **分軸探路（1～3 軸）**：

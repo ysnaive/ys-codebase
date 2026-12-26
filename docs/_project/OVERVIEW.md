@@ -1,5 +1,5 @@
 ---
-doc_type: "overview"
+doc_type: "coding.overview"
 status: "active"
 source_paths:
   - "yscb.py"
@@ -13,7 +13,7 @@ source_paths:
 related_docs:
   - "../README.md"
   - "./ARCHITECTURE.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # YS-Codebase 2.0 生態系總覽 (`OVERVIEW`)
@@ -50,6 +50,7 @@ flowchart TD
     AWC --> CORE
     AWC --> AST
     AWC --> AW
+    AWC --> KDB
 ```
 
 | 模組 ID | 執行層級 | 必要依賴（選配依賴） | 核心定位與職責 |
@@ -57,9 +58,9 @@ flowchart TD
 | **`core`** | Tier 0（純標準庫） | 無 | 六大正交功能域微內核：提供 VFS、邏輯空間、2×2 組態、`Contributes`、套件與 `.venv` 管理、單點 `RuntimeDispatcher`、常駐 `WorkspaceDaemon`、CLI 與雙層 SDK |
 | **`dev`** | Tier 0（純標準庫） | `core` | 模組研發工具鏈：骨架生成、靜態與契約檢查（`dev check`）、確定性 `@build` 打包、隔離測試沙盒（`dev test`）及變更集正式發布管線 |
 | **`ast`** | Tier 1（`venv_group: ast`） | `core` | 多語言靜態語法樹與符號圖譜引擎：L0 Tree-sitter 結構大綱與無損切片、跨空間多字面值掃描（`grep`）與確定性 SQLite WAL L1 符號圖譜 |
-| **`knowledge-db`** | Tier 0（純標準庫） | `core`、`ast`（選配 `agents-workflow`） | YAML Frontmatter 驅動之託管／未託管文檔清冊、`D1`–`D4` 靜態一致性檢核與雙向領域詞典（`lexicon` / `means`） |
-| **`agents-workflow`** | Tier 0（純標準庫） | `core`、`ast`（選配 `dev`） | 領域無關多代理工作流微內核：兩階段巨集編譯器、多宿主技能／入口發布器、Axiom-0 計畫 DAG 帳本引擎與佇列／待辦／路線圖工具 |
-| **`agents-workflow-coding`** | Tier 0（純標準庫） | `core`、`ast`、`agents-workflow` | 軟體工程工作流能力包：提供 `code.full`、`code.iterate`、`code.perf-loop`、純 SDK 門禁任務、研發標準與品質審計技能 |
+| **`knowledge-db`** | Tier 0（純標準庫） | `core`、`ast`（選配 `agents-workflow`） | `kdb.docs://` 系統知識庫治理引擎：YAML Frontmatter 開放標籤雙表清冊、`D1`–`D4`＋下游 `checkers` 檢核、領域無關 `standards-docs` 與雙向領域詞典（`lexicon` / `means`） |
+| **`agents-workflow`** | Tier 0（純標準庫） | `core`、`ast`（選配 `dev`） | 領域無關多代理工作流微內核：兩階段巨集編譯器、多宿主技能／入口發布器、Axiom-0 計畫 DAG 帳本引擎（`aw.*`）與佇列／待辦／路線圖工具 |
+| **`agents-workflow-coding`** | Tier 0（純標準庫） | `core`、`ast`、`agents-workflow`、`knowledge-db` | 軟體工程工作流能力包：提供 `code.full`、`code.iterate`、`code.perf-loop`、純 SDK 門禁、7 類 `coding.*` 文檔分類與 `check_coding_docs`、研發標準與品質審計技能 |
 
 > [!NOTE]
 > 在六大核心模組中，僅 **`ast`** 為含 `pip_dependencies`（`tree-sitter*`）之 Tier 1 模組，由 `core` 管理單一隔離虛擬環境；其餘五模組（含 `knowledge-db`）皆為 100% Python 標準庫之 Tier 0 模組，無需額外虛擬環境即可直接運行。

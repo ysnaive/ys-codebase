@@ -136,10 +136,8 @@ def classify_markdown_document(
     file_path: str,
     raw_text: str,
     ref_edges: Sequence[dict[str, object]],
-    *,
-    allowed_doc_types: frozenset[str],
 ) -> ParsedDocClassification:
-    """Classify one Markdown file into managed_docs or unmanaged_docs with D1 header diagnostics."""
+    """Classify one Markdown file into managed_docs or unmanaged_docs with open-tag D1 header diagnostics."""
     norm = raw_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     content_hash = hashlib.blake2b(norm.encode("utf-8"), digest_size=8).hexdigest()
     fields, fm_end_line, parse_errors = _parse_leading_frontmatter(norm)
@@ -165,8 +163,6 @@ def classify_markdown_document(
     doc_type = raw_dtype.strip() if isinstance(raw_dtype, str) else ""
     if not doc_type:
         missing_req.append("doc_type")
-    elif allowed_doc_types and doc_type not in allowed_doc_types:
-        issues.append(f"doc_type '{doc_type}' 不在已註冊集合內: {sorted(allowed_doc_types)}")
 
     raw_status = fields.get("status")
     status = raw_status.strip() if isinstance(raw_status, str) else ""
@@ -214,16 +210,15 @@ def classify_markdown_document(
     return ParsedDocClassification(managed=managed_row, unmanaged=None, frontmatter_end_line=fm_end_line)
 
 
-def make_doc_classifier(allowed_doc_types: Sequence[str]) -> DocClassifierFn:
-    """Bind allowed doc_types into a DocClassifierFn callback for sync_docs_workspace."""
-    allowed_set = frozenset(dt.strip() for dt in allowed_doc_types if dt.strip())
+def make_doc_classifier() -> DocClassifierFn:
+    """Build an open-tag DocClassifierFn callback for sync_docs_workspace."""
 
     def _classify(
         file_path: str,
         raw_text: str,
         ref_edges: Sequence[dict[str, object]],
     ) -> tuple[Optional[ManagedDocRow], Optional[UnmanagedDocRow]]:
-        res = classify_markdown_document(file_path, raw_text, ref_edges, allowed_doc_types=allowed_set)
+        res = classify_markdown_document(file_path, raw_text, ref_edges)
         return (res.managed, res.unmanaged)
 
     return _classify

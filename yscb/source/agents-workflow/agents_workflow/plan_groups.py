@@ -100,7 +100,7 @@ class PlanTaskGroup(TaskGroup):
 
         return run_plan_resume(ctx, req)
 
-    @task(cli=("plan", "archive"), summary="Verify and archive a completed top-level plan into workflow.archived://", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.CONDITIONAL)
+    @task(cli=("plan", "archive"), summary="Verify and archive a completed top-level plan into aw.archived://", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.CONDITIONAL)
     def plan_archive(self, req: PlanArchiveInput, ctx: TaskContext) -> PlanArchiveOutput:
         from .plan_engine import run_plan_archive
 
@@ -114,7 +114,7 @@ class PlanTaskGroup(TaskGroup):
 
 
 class RoadmapTaskGroup(TaskGroup):
-    """Manage long-term roadmap proposals under workflow.roadmap://."""
+    """Manage long-term roadmap proposals under aw.roadmap://."""
 
     @task(cli=("roadmap", "list"), summary="List roadmap proposal files", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def roadmap_list(self, ctx: TaskContext) -> RoadmapListOutput:
@@ -130,7 +130,7 @@ class RoadmapTaskGroup(TaskGroup):
 
 
 class TodoTaskGroup(TaskGroup):
-    """Manage lightweight TODO-XX items in workflow.roadmap://TODO.md."""
+    """Manage lightweight TODO-XX items in aw.roadmap://TODO.md."""
 
     @task(cli=("todo", "add"), summary="Append a monotonically numbered TODO-XX entry", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def todo_add(self, req: TodoAddInput, ctx: TaskContext) -> TodoAddOutput:
@@ -152,7 +152,7 @@ class TodoTaskGroup(TaskGroup):
 
 
 class QueueTaskGroup(TaskGroup):
-    """Optional zero-footprint task queue backed by workflow.roadmap://QUEUE.md."""
+    """Optional zero-footprint task queue backed by aw.roadmap://QUEUE.md."""
 
     @task(cli=("queue", "list"), summary="List queued tasks without creating QUEUE.md", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def queue_list(self, ctx: TaskContext) -> QueueStateOutput:

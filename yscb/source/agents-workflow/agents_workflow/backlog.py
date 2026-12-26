@@ -92,7 +92,7 @@ def _normalize_todo_id(raw_id: str) -> str:
 
 
 def run_roadmap_list(ctx: TaskContext, *, status: Optional[str] = None) -> RoadmapListOutput:
-    """List roadmap proposals under workflow.roadmap:// with parsed title/status/date summary."""
+    """List roadmap proposals under aw.roadmap:// with parsed title/status/date summary."""
     aw_cfg = ctx.load_config(AwConfig)
     rm_dir = aw_cfg.paths.roadmap
     if not ctx.vfs.exists(rm_dir):
@@ -197,7 +197,7 @@ def run_roadmap_promote(ctx: TaskContext, req: RoadmapPromoteInput) -> RoadmapPr
 
 
 def run_todo_add(ctx: TaskContext, req: TodoAddInput) -> TodoAddOutput:
-    """Blind-append a monotonically numbered TODO-XX item to workflow.roadmap://TODO.md."""
+    """Blind-append a monotonically numbered TODO-XX item to aw.roadmap://TODO.md."""
     text = req.text.strip()
     if not text:
         raise YscbError(ErrorCode.CONFIG_INVALID, "TODO item description cannot be empty.")
@@ -219,7 +219,7 @@ def run_todo_add(ctx: TaskContext, req: TodoAddInput) -> TodoAddOutput:
 
 
 def run_todo_list(ctx: TaskContext, req: TodoListInput) -> TodoListOutput:
-    """List open (or all) TODO-XX items from workflow.roadmap://TODO.md with optional --tag filter."""
+    """List open (or all) TODO-XX items from aw.roadmap://TODO.md with optional --tag filter."""
     aw_cfg = ctx.load_config(AwConfig)
     todo_u = aw_cfg.paths.roadmap.join("TODO.md")
     if not ctx.vfs.exists(todo_u):

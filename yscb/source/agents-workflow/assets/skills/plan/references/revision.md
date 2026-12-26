@@ -4,7 +4,7 @@
 
 ## 1. 載體、三大適用角色與強制升級熔斷
 
-- **載體**：計畫目錄下之 `revision_log.md`（範本 `@{path}("template://revision_log.tmpl.md")`），由 `@{task}("agents-workflow.plan_new")` / `@{task}("agents-workflow.plan_add")` / `@{task}("agents-workflow.plan_insert")`（帶 `aw.revision[@<topic>]`）自動配發遞增實例鍵 `#01` / `#02`（帳本記為 `aw.revision[@<topic>]#<NN>`）並追加 `### [REV-<NN>]` 獨立修訂節。
+- **載體**：計畫目錄下之 `revision_log.md`（範本 `@{path}("aw.template://revision_log.tmpl.md")`），由 `@{task}("agents-workflow.plan_new")` / `@{task}("agents-workflow.plan_add")` / `@{task}("agents-workflow.plan_insert")`（帶 `aw.revision[@<topic>]`）自動配發遞增實例鍵 `#01` / `#02`（帳本記為 `aw.revision[@<topic>]#<NN>`）並追加 `### [REV-<NN>]` 獨立修訂節。
 - **三大適用角色**：
   1. **獨立小修**：透過 `@{task}("agents-workflow.plan_new") <slug> -s aw.revision[@<topic>]` 建立，處理需求明確、單步可控之局部修訂、文案潤飾或靜態參數調整。
   2. **調研間受控小實驗**：於 `aw.research` 進行中若須對工作區實物進行受控小幅驗證實驗（超出純 `poc/` 隔離範圍），顯式透過 `@{task}("agents-workflow.plan_insert") aw.revision@<exp>` 留痕執行，嚴禁於調研步階偷改本體資產。

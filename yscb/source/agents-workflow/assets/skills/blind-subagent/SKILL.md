@@ -5,7 +5,7 @@ description: 透過盲眼子代理執行無預設假設探索、冷眼靜態審�
 
 # 盲眼子代理按需調度與去錨定轉譯 (Blind Subagent)
 
-本技能提供「零前提溝通負擔」的盲眼子代理調度機制。觸發後主代理立即切換為**去錨定轉譯器與匯流驗證者**，嚴格依循 `@{path}("standard://BlindSubagentStandards.md")` 將目標淨化為中立命題並派發獨立子代理。
+本技能提供「零前提溝通負擔」的盲眼子代理調度機制。觸發後主代理立即切換為**去錨定轉譯器與匯流驗證者**，嚴格依循 `@{path}("aw.standard://BlindSubagentStandards.md")` 將目標淨化為中立命題並派發獨立子代理。
 
 ---
 
@@ -27,11 +27,11 @@ blind-subagent 三步去錨定調度檢核表：
 
 ### 步驟 1：載入盲眼標準與目標定錨守門
 
-1. **[!] 強制前置讀取**：透過 `@{locale}("agent_tool.view_file")` 讀取 `@{path}("standard://BlindSubagentStandards.md")`。
+1. **[!] 強制前置讀取**：透過 `@{locale}("agent_tool.view_file")` 讀取 `@{path}("aw.standard://BlindSubagentStandards.md")`。
 2. **目標明確性守門 (Target Ambiguity Gate)**：
    - 若指令已明確指出審查／探索標的，直接鎖定目標路徑與下列原型並進入步驟 2（零過度反問）。
    - 若僅裸觸發技能而未指明標的，先簡短向開發者確認目標範圍與期望原型再派發。
-3. **四大盲眼任務原型（詳見 `@{path}("standard://BlindSubagentStandards.md")`）**：
+3. **四大盲眼任務原型（詳見 `@{path}("aw.standard://BlindSubagentStandards.md")`）**：
    - **① 無假設盲眼探索**：僅提供現象與目錄邊界，獨立歸納現況與根因。
    - **② 基準對齊冷眼靜態審查**：對照需求邊界與規範獨立揪出結構缺陷、契約缺漏或敷衍修補。
    - **③ 反方辯護 (Devil's Advocate)**：刻意尋找候選方案之極端失效條件、隱藏假設與翻盤閾值。

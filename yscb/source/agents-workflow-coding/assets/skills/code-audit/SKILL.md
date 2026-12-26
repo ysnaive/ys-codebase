@@ -11,7 +11,7 @@ description: 針對存量業務源碼執行純唯讀多面向五維度審計（D
 
 - **純顯式觸發（B-Strict）**：僅於開發者顯式呼叫 @{skill}("code-audit") 時啟動，嚴禁於一般開發中途自動攔截。
 - **正交邊界**：@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)存量測試審計用 @{skill}("test-audit")；@{if.end}()技能審計用 @{skill}("skill-audit")；日常功能開發走 @{skill}("plan")。
-- **防過度設計四大紅線**（詳見 `@{path}("standard://CodeQualityStandards.md")`）：① 處方須保證 100% 行為與錯誤語意等價；② 禁教條設計模式；③ 禁碎紙機奈米函式與湊數拆檔（`P0=0, P1=0` 應誠實建議免改結案）；④ 實施期禁在生產碼留存 `D1~D5`、`S1~S6` 或工單編號。
+- **防過度設計四大紅線**（詳見 `@{path}("aw.standard://CodeQualityStandards.md")`）：① 處方須保證 100% 行為與錯誤語意等價；② 禁教條設計模式；③ 禁碎紙機奈米函式與湊數拆檔（`P0=0, P1=0` 應誠實建議免改結案）；④ 實施期禁在生產碼留存 `D1~D5`、`S1~S6` 或工單編號。
 
 ## 2. 對應 `aw.research` 三步純唯讀審計流程
 

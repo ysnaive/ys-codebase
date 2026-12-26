@@ -1,5 +1,5 @@
 ---
-doc_type: "readme"
+doc_type: "coding.overview"
 status: "active"
 source_paths:
   - "yscb/source/dev/manifest.json"
@@ -14,7 +14,7 @@ related_docs:
   - "./DESIGN_NOTES.md"
   - "../_project/OVERVIEW.md"
   - "../core/README.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # `dev 2.0` 模組架構總覽

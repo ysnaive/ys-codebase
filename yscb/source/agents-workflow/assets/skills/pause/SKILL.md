@@ -26,7 +26,7 @@ pause 現場凍結檢核表：
 
 ```markdown
 ### [PAUSE] 現場上下文凍結完成
-- **交接檔案**：`@{path}("workflow.plans://")/<plan_rel>/handoff.md`（狀態：`PAUSED`）
+- **交接檔案**：`@{path}("aw.plans://")/<plan_rel>/handoff.md`（狀態：`PAUSED`）
 - **凍結斷點**：[原中斷步階與簡短狀態]
 - **重啟第 1 步**：[極精確的首個接手檔案或指令]
 - **下次接手**：於新對話觸發 @{skill}("continue") 即可閱後即焚並無縫續作

@@ -685,7 +685,7 @@ def _merge_donor_overlay(state: _LoadedPackagingState, overlay: DonorCompileOver
                     if not isinstance(ev, Mapping) or ev.get("target") is None:
                         continue
                     ep_mode: Literal["inject", "copy"] = "copy" if str(ev.get("mode", "inject")) == "copy" else "inject"
-                    ep_src_raw = str(ev.get("source", "standard://AgentsStandards.md"))
+                    ep_src_raw = str(ev.get("source", "aw.standard://AgentsStandards.md"))
                     if ep_src_raw.startswith("module://"):
                         ep_src_raw = str(_remap_uri(ep_src_raw))
                     ep_list.append(
@@ -1800,8 +1800,8 @@ def _compile_skill_companions_and_other_tiers(
             src_raw = ep.source
             src_u: Optional[SemanticUri] = None
             src_txt: Optional[str] = None
-            if src_raw.startswith("standard://"):
-                std_pair = std_src_by_name.get(src_raw[len("standard://") :].strip("/"))
+            if src_raw.startswith("aw.standard://"):
+                std_pair = std_src_by_name.get(src_raw[len("aw.standard://") :].strip("/"))
                 if std_pair is not None:
                     src_u, src_txt = std_pair
             else:

@@ -1,5 +1,5 @@
 ---
-doc_type: "topic"
+doc_type: "coding.design"
 status: "active"
 source_paths:
   - "yscb/source/ast/sdk.py"

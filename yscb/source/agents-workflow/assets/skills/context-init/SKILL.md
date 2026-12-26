@@ -19,12 +19,12 @@ context-init 四步熱啟動檢核表：
 
 ### 步驟 1：加載專案行為準則與防呆紀律
 
-- 透過 `@{locale}("agent_tool.view_file")` 讀取宿主入口規範檔（如 `AGENTS.md` / `CLAUDE.md`）或 `@{path}("standard://AgentsStandards.md")`，提取**專案角色與主客體空間邊界**、**三大核心原則**與**條件技能分流矩陣**。
+- 透過 `@{locale}("agent_tool.view_file")` 讀取宿主入口規範檔（如 `AGENTS.md` / `CLAUDE.md`）或 `@{path}("aw.standard://AgentsStandards.md")`，提取**專案角色與主客體空間邊界**、**三大核心原則**與**條件技能分流矩陣**。
 
 ### 步驟 2：加載 CLI 執行指南與選配專案總覽
 
-- 掌握 @{skill}("manual-yscb-cli") 之單行防呆、常駐 Daemon 與 `[SAFE]` / `[CONDITIONAL]` / `[GATED]` / `[CRITICAL]` 四級權限守門。
-- 若 `@{path}("workflow.docs://")/_project/` 存在專案總覽文檔（如 `OVERVIEW.md`、`STANDARDS.md` 或 `ARCHITECTURE.md`），僅快速掃描頂部定位摘要（不存在即略過）。
+- 掌握 @{skill}("manual-yscb-cli") 之單行防呆、常駐 Daemon 與 `[SAFE]` / `[CONDITIONAL]` / `[GATED]` / `[CRITICAL]` 四級權限守門。@{if.begin}(module="knowledge-db")
+- 若 `@{path}("kdb.docs://")/_project/` 存在專案總覽文檔（如 `OVERVIEW.md`、`STANDARDS.md` 或 `ARCHITECTURE.md`），僅快速掃描頂部定位摘要（不存在即略過）。@{if.end}()
 
 ### 步驟 3：檢視已安裝模組與進行中計畫大綱（僅看大綱）
 
@@ -33,7 +33,7 @@ context-init 四步熱啟動檢核表：
   - `@{task}("core.list")`（取得已安裝模組清單與版本）
   - `@{task}("agents-workflow.plan_status")`（取得活躍計畫清單與前沿狀態大綱）
 - **無 Daemon 按需就緒提醒**：若 `@{task}("core.status")` 顯示 `Daemon: offline (on-demand CLI ready)`（或 `cold CLI only`），代表無需啟動背景常駐進程，**所有已安裝模組之 CLI 指令皆可直接按需執行**。
-- **唯讀降級備援**：僅當工作區不存在啟動檔或無終端執行權限時，改以宿主唯讀檢視工具列出 `@{path}("workflow.plans://")` 子目錄名掌握大綱；嚴禁因裸指令 `yscb` 不在 PATH 未試上述入口即宣告 CLI 未就緒。
+- **唯讀降級備援**：僅當工作區不存在啟動檔或無終端執行權限時，改以宿主唯讀檢視工具列出 `@{path}("aw.plans://")` 子目錄名掌握大綱；嚴禁因裸指令 `yscb` 不在 PATH 未試上述入口即宣告 CLI 未就緒。
 - **[!] 防膨脹紅線**：本階段**嚴禁讀取任何 `plan.md` 全文、階段規格檔或 `handoff.md`**；待開發者指定接續時再由 @{skill}("continue") 精準載入。
 
 @{slot}("WORKFLOW_CONTEXTINIT")
@@ -53,4 +53,4 @@ context-init 四步熱啟動檢核表：
 ## 常見踩坑指南 (Gotchas)
 
 - **切勿在熱啟動階段深讀計畫內檔或預載各技能之 `references/` 子檔**：熱啟動僅取大綱以防汙染全新視窗，深度接手走 @{skill}("continue")，參考手冊一律按需載入。
-- **切勿因找不到選配檔案而報錯中斷**：`_project/` 總覽檔或空的 `@{path}("workflow.plans://")` 屬正常現象，略過並如實標註於狀態卡即可。
+- **切勿因找不到選配檔案而報錯中斷**：`_project/` 總覽檔或空的 `@{path}("aw.plans://")` 屬正常現象，略過並如實標註於狀態卡即可。

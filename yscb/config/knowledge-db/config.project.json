@@ -1,3 +1,6 @@
 {
-  "max_rendered_issues": 25
+  "max_rendered_issues": 25,
+  "paths": {
+    "docs": "project://docs"
+  }
 }

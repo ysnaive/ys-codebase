@@ -1,5 +1,5 @@
 ---
-doc_type: "topic"
+doc_type: "coding.design"
 status: "active"
 source_paths:
   - "yscb/source/agents-workflow/agents_workflow/plan_engine.py"
@@ -40,7 +40,7 @@ stateDiagram-v2
     IDLE --> ACTIVE: plan add <step|workflow>
     IDLE --> CLOSED: plan add aw.close + plan check 過關
     CLOSED --> ACTIVE: plan add 追加新迭代 (重開計畫)
-    CLOSED --> [*]: plan archive (CONDITIONAL 封存至 workflow.archived://)
+    CLOSED --> [*]: plan archive (CONDITIONAL 封存至 aw.archived://)
 ```
 
 ## 2. 防偽重驗、貪婪推進與三鉤子 `@task` 契約
@@ -59,14 +59,14 @@ stateDiagram-v2
 - **`prepare`**（`PlanPrepareRequest -> PlanPrepareResult`）：於 `plan new`/`add`/`insert` 呼叫，負責配號 `instance_key`、補全 `resolved_param` 或建立初始檔；通用內建版為 `agents-workflow.scaffold_outputs`。
 - **`gates`**（`PlanGateRequest -> PlanGateResult`）：純唯讀門禁，回傳四態裁決、`status_label`、`files` 與 `PlanGateIssue`；通用內建版為 `agents-workflow.check_outputs`。
 - **`on_resume`**（`PlanResumeRequest -> PlanResumeResult`）：於 `plan resume` 命中 `PAUSED` 前沿時執行（如 `aw.handoff` 印出並刪除瞬態檔）；若當前非 `PAUSED`，`plan resume` 自動萃取確定性恢復膠囊（含 `plan.md` 摘要、最近討論決策與進行中清單）。
-- **`AW_VERIFY_MARKDOWN_REF`**（`markdown_verifier.py`）：公開跨模組 AST 2.0 Markdown CST 檢核服務，比對 `template://*.tmpl.md` 檢核標題、殘留 HTML 註解與動態 `[...]` 佔位符（自動排除程式碼區塊與行內反引號）、防否定詞誤判之章節對齊（缺漏 `<50%` 標 `QUICK_PATCH`、`>=50%` 標 `FULL_REWRITE`）、選配 H2 前綴切片（`section_heading_prefix`）、按章節未勾選計數（`unchecked_by_section`）與本機絕對路徑可攜性警告。
+- **`AW_VERIFY_MARKDOWN_REF`**（`markdown_verifier.py`）：公開跨模組 AST 2.0 Markdown CST 檢核服務，比對 `aw.template://*.tmpl.md` 檢核標題、殘留 HTML 註解與動態 `[...]` 佔位符（自動排除程式碼區塊與行內反引號）、防否定詞誤判之章節對齊（缺漏 `<50%` 標 `QUICK_PATCH`、`>=50%` 標 `FULL_REWRITE`）、選配 H2 前綴切片（`section_heading_prefix`）、按章節未勾選計數（`unchecked_by_section`）與本機絕對路徑可攜性警告。
 
 ## 3. `--auto` 旗標透傳與前沿指引切換
 
 `plan new`、`plan add`、`plan insert` 與 `plan check` 皆支援 `--auto` 旗標，貫穿整條執行鏈路：
 
 1. **DTO 透傳**：`PlanNewInput.auto`、`PlanMutateStepsInput.auto`、`PlanSelectorInput.auto` 向下傳入 `PlanPrepareRequest.auto` 與 `PlanGateRequest.auto`，使下游鉤子感知當前是否處於 `/auto` 連續巡航模式。
-2. **指引與產物自動切換**：`_resolve_frontier_guidance`、`_prepare_steps_for_plan` 與 `_evaluate_step_gates` 在 `auto=True` 且 `StepSpec` 宣告了 `auto_refs` / `auto_outputs` 時，自動以精簡合併指引取代分步指引（例如 `code.p01`–`code.p04` 改投影 `P{XX}-05_auto.md` + `template://PXX-YY_auto.tmpl.md` 與 `skill://auto/references/code_auto_fastpath.md`），並以 `_filter_live_skill_hints` 過濾掉已被條件編譯裁剪之技能。
+2. **指引與產物自動切換**：`_resolve_frontier_guidance`、`_prepare_steps_for_plan` 與 `_evaluate_step_gates` 在 `auto=True` 且 `StepSpec` 宣告了 `auto_refs` / `auto_outputs` 時，自動以精簡合併指引取代分步指引（例如 `code.p01`–`code.p04` 改投影 `P{XX}-05_auto.md` + `aw.template://PXX-YY_auto.tmpl.md` 與 `skill://auto/references/code_auto_fastpath.md`），並以 `_filter_live_skill_hints` 過濾掉已被條件編譯裁剪之技能。
 
 ## 4. 內建領域無關步階與雙工作流（`builtins_plan_hooks.py`）
 
@@ -77,7 +77,7 @@ stateDiagram-v2
 | **`aw.discuss`** | 可選 (`@topic`) | 預設 `param="init"` 建 `discuss_{param}.md`，驗證模板與全數清單勾選；未勾選時停駐 `WAITING_APPROVAL`。 |
 | **`aw.revision`** | 可選 (`@topic`) | 自動配號 `#01`/`#02` 並於 `revision_log.md` 追加 `### [REV-NN]`；驗證非空欄位與勾選項。 |
 | **`aw.handoff`** | 無 | 自動配號 `#01`/`#02` 建 `handoff.md`；過關後停駐 `PAUSED`，經 `plan resume` 呼叫 `resume_handoff` 閱後即焚並清空 `files=()`。 |
-| **`aw.todo`** | 必填 (`@TODO-XX`) | 正規化 `#TODO-XX`，檢核 `workflow.roadmap://TODO.md` 中對應條目是否已勾選 `- [x]`（未勾選回 `IN_PROGRESS`）。 |
+| **`aw.todo`** | 必填 (`@TODO-XX`) | 正規化 `#TODO-XX`，檢核 `aw.roadmap://TODO.md` 中對應條目是否已勾選 `- [x]`（未勾選回 `IN_PROGRESS`）。 |
 | **`aw.sub-plan`** | 必填 (`@slug`) | 嚴格 2 層嵌套上限（子計畫內禁止再加 `aw.sub-plan`）；`prepare` 分配單調 `NN` 延遲建檔，待前沿抵達時由 `_ensure_frontier_scaffolded` JIT 初始化 `sub_{NN}_{slug}/plan.md`；門禁停駐 `WAITING_SUB_PLAN` 直至子計畫達 `CLOSED`。透過 `plan new --parent <top>` 建子計畫時自動雙向同步父帳本 `SUB_PLAN_LINK`。 |
 | **`aw.close`** | 無 | 0 檔結案守門：首個結案無 `#key`，重開後再次結案自動配號 `#02`/`#03`；要求前置至少 1 筆非 close 步階全數完結且無殘留 `handoff.md`。 |
 | **`aw.research`** | 可選 (`@topic`) | 3 步通用調研流（`aw.research-frame` $\to$ `aw.research-analyze` $\to$ `aw.research-conclude`），共寫單一 3 節自由正文 `R{NN}_{topic}.md`（§1 問題界定、§2 探索剖析與反詰、§3 結論收斂並於未勾選確認項時停駐 `WAITING_APPROVAL`）。 |
@@ -88,11 +88,11 @@ stateDiagram-v2
 - **本機顯式焦點（`cache://agents-workflow/active_plan.json`）**：`plan current` 永遠回傳 `EXIT 0`（未綁定輸出 `none`）。除顯式 `-p <plan>`（不改寫快取）外，操作指令嚴格讀取本機焦點、絕不盲猜目錄。
 - **`aw plan status` 與 `Recent closed` 指標**：列示全部頂層計畫與 `sub_XX` 子計畫狀態框（`[ACTIVE]`、`[PAUSED]`、`[IDLE]`、`[CLOSED]`）；子計畫列以縮排樹狀符號（`├─`/`└─`）省略父計畫目錄前綴以提升可讀性，頂部 `Active plan:` 與 `PlanStatusOutput.active_plan` 仍保留完整相對路徑。當工作區**存在 0 筆開放中（非 `CLOSED`）計畫**但尚有未封存之 `CLOSED` 頂層計畫時，`PlanStatusOutput.recent_closed` 自動計算最近一筆已結案頂層計畫並解析其摘要指標檔（優先序：`P07_walkthrough.md` $\to$ 最後一筆非 `aw.close` 步階之 `.md` 產物 $\to$ `plan.md`）。
 - **`plan override`（`[GATED]`）**：二元人工干預——必填 `--skip`（標記 `[-]`，可搭配 `--step` 指定實例）或 `--truncate`（截除當前前沿與後方全部尾巴步階），並強制填寫 `-m "<理由>"`（見 [DESIGN_NOTES.md](./DESIGN_NOTES.md) `DN-03`）。
-- **`plan archive <selector>`（`[CONDITIONAL]`）**：僅接受頂層計畫選擇器（指涉子計畫直接拒絕）；強制確認母計畫與全部 `sub_XX` 子計畫均為 `CLOSED` 且通過終局防偽重驗，清理殘留 `handoff.md`、寫入 `ARCHIVE` 審計列，經 `write_bytes_through_readonly` 搬移至 `workflow.archived://<plan_rel>`（失敗時自動清理殘留目標），若焦點指向該案或其子計畫則清空為 `none` 並發送 `AW_PLAN_ARCHIVED_EVENT`。
+- **`plan archive <selector>`（`[CONDITIONAL]`）**：僅接受頂層計畫選擇器（指涉子計畫直接拒絕）；強制確認母計畫與全部 `sub_XX` 子計畫均為 `CLOSED` 且通過終局防偽重驗，清理殘留 `handoff.md`、寫入 `ARCHIVE` 審計列，經 `write_bytes_through_readonly` 搬移至 `aw.archived://<plan_rel>`（失敗時自動清理殘留目標），若焦點指向該案或其子計畫則清空為 `none` 並發送 `AW_PLAN_ARCHIVED_EVENT`。
 - **`plan search <query>`（`[SAFE]`）**：支援跨活躍與封存計畫（含平鋪與歷史 `YYYY/MM` 目錄）全文檢索與 `--dr` 決策紀錄過濾。
 
 ## 6. 儲備與排程子引擎（`backlog.py`）
 
-- **`roadmap`**（`workflow.roadmap://*.md`）：`roadmap list` 解析提案標題／狀態／日期；`roadmap promote <topic>` 將提案實體搬移為計畫內 `roadmap.md`（預設建新計畫掛載 `aw.discuss`，傳 `-p <plan>` 則附加至既有計畫；拒收保留名 `TODO.md`/`QUEUE.md`）。
-- **`todo`**（`workflow.roadmap://TODO.md`）：`todo add` 免讀盲寫追加單調遞增 `TODO-XX`（支援 `--tag`）；`todo list` 過濾未完成項（`-a` 含已完成）；`todo promote <ids...>` 拒收已勾選 `[x]` 項，傳 `--slug` 建新案掛載 `aw.discuss` + `aw.todo@TODO-XX`，省略則排入當前活躍（或 `-p`）計畫尾端。
-- **`queue`**（`workflow.roadmap://QUEUE.md`）：**零足跡選配有序佇列**（`list` 不建檔、`add` 排隊尾、`insert [--index N]` 預設插第 1 位、`pop` 取隊首、`remove <index>` 刪指定項），當佇列取空時自動物理刪除 `QUEUE.md`。
+- **`roadmap`**（`aw.roadmap://*.md`）：`roadmap list` 解析提案標題／狀態／日期；`roadmap promote <topic>` 將提案實體搬移為計畫內 `roadmap.md`（預設建新計畫掛載 `aw.discuss`，傳 `-p <plan>` 則附加至既有計畫；拒收保留名 `TODO.md`/`QUEUE.md`）。
+- **`todo`**（`aw.roadmap://TODO.md`）：`todo add` 免讀盲寫追加單調遞增 `TODO-XX`（支援 `--tag`）；`todo list` 過濾未完成項（`-a` 含已完成）；`todo promote <ids...>` 拒收已勾選 `[x]` 項，傳 `--slug` 建新案掛載 `aw.discuss` + `aw.todo@TODO-XX`，省略則排入當前活躍（或 `-p`）計畫尾端。
+- **`queue`**（`aw.roadmap://QUEUE.md`）：**零足跡選配有序佇列**（`list` 不建檔、`add` 排隊尾、`insert [--index N]` 預設插第 1 位、`pop` 取隊首、`remove <index>` 刪指定項），當佇列取空時自動物理刪除 `QUEUE.md`。

@@ -1,6 +1,6 @@
 # Skill 五維度靜態審查量表與診斷準則 (Audit Rubric)
 
-執行 `analyze`（§2）審計時，以 `@{path}("standard://SkillDesignStandards.md")` 為唯一設計標準（SSOT），對照下列嚴重度分級索引與資安清單將發現歸類為 `Critical`、`Warning` 或 `Suggestion`：
+執行 `analyze`（§2）審計時，以 `@{path}("aw.standard://SkillDesignStandards.md")` 為唯一設計標準（SSOT），對照下列嚴重度分級索引與資安清單將發現歸類為 `Critical`、`Warning` 或 `Suggestion`：
 
 ---
 
@@ -22,7 +22,7 @@
 ## 3. 控制自由度與跨宿主可攜性（規則見標準 §2.2、§4.3）
 
 - **`Critical`**：既有巨集（`@{literal.begin}()@{slot}/@{path}/@{locale}/@{skill}/@{task}@{literal.end}()`）遭破壞、使用未註冊非法方言鍵（阻斷編譯），或教學範例未包 `literal` 保護。
-- **`Warning`**：硬編碼單一 IDE 工具名；CLI 步驟缺唯讀降級備援；重複抄寫中央標準全文未採 `@{literal.begin}()@{path}("standard://...")@{literal.end}()` 單點引用；自由度與任務脆弱度錯配。
+- **`Warning`**：硬編碼單一 IDE 工具名；CLI 步驟缺唯讀降級備援；重複抄寫中央標準全文未採 `@{literal.begin}()@{path}("aw.standard://...")@{literal.end}()` 單點引用；自由度與任務脆弱度錯配。
 - **`Suggestion`**：空洞大寫禁令牆缺 1 句技術原因（Why）。
 
 ---

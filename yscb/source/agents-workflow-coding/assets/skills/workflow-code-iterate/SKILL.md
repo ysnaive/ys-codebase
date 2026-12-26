@@ -15,7 +15,7 @@ description: 啟動特別授權高頻迭代工作流（高頻短循環開發與�
 ## 核心紅線
 
 1. **多輪 `[REV-XX]` 實證留痕**：每輪循環於 `revision_log.md` `§1` 追加 `### [REV-XX]`（異動檔案、變更摘要、實機驗證結果，零空欄位），並維持 `§2` 為 `- [ ]`（停駐 `[WAITING_APPROVAL]`）供無限輪迭代。
-2. **零敷衍與實機驗證**：嚴守 `@{path}("standard://CodeQualityStandards.md")`@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false) 與 @{skill}("standards-testing")，每輪必跑實機測試回歸@{if.else}()，每輪必過建置／靜態檢查與手測留痕@{if.end}()，嚴禁生產碼殘留 `REV-XX` 標籤。
+2. **零敷衍與實機驗證**：嚴守 `@{path}("aw.standard://CodeQualityStandards.md")`@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false) 與 @{skill}("standards-testing")，每輪必跑實機測試回歸@{if.else}()，每輪必過建置／靜態檢查與手測留痕@{if.end}()，嚴禁生產碼殘留 `REV-XX` 標籤。
 3. **終檢驗收與結案**：獲開發者確認結束迭代後始可勾選 `§2` `- [x]`；進入 `code.p06` @{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)時 `gate_p06` 會強制驗證全部活躍 `REV-XX` 100% 追溯至自動化測試案例@{if.else}()完成建置／手測與開發者 `§3` 簽核@{if.end}()，再走 `code.p07` 雙層文檔結案。
 
 ## 啟動與推進方式

@@ -1,5 +1,5 @@
 ---
-doc_type: "overview"
+doc_type: "coding.architecture"
 status: "active"
 source_paths:
   - "yscb/source/core/core/filesystem/vfs/mount.py"
@@ -14,7 +14,7 @@ source_paths:
 related_docs:
   - "../README.md"
   - "./OVERVIEW.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # YS-Codebase 2.0 宏觀系統架構與跨領域不變量 (`ARCHITECTURE`)
@@ -61,7 +61,7 @@ flowchart TD
 
 | 空間層級 | 命名格式 | 定義來源 | 範例 |
 | :--- | :--- | :--- | :--- |
-| **內建／模組宣告空間** | `<module>/<name>` | `core` 內建或各模組 `contributes/core.json` 的 `spaces` 欄位 | `core/workspace`、`agents-workflow/docs`、`dev/readonly` |
+| **內建／模組宣告空間** | `<module>/<name>` | `core` 內建或各模組 `contributes/core.json` 的 `spaces` 欄位 | `core/workspace`、`knowledge-db/docs`、`agents-workflow/plans`、`dev/readonly` |
 | **專案宣告空間** | `project/<name>` | 專案組態 `config://core/contribute.json` 的 `spaces` 欄位 | `project/module_source`（涵蓋 `module.source://`） |
 | **同名自動聚合空間** | `/<name>` | 引擎自動聯集所有擁有者下同名之 `<owner>/<name>` 空間 | `/docs`、`/plans`、`/readonly`、`/gitignore`、`/workspace` |
 
@@ -74,7 +74,7 @@ flowchart TD
   - 可讀寫追蹤：`project://`、`module.source://`、`config://`、`storage://`
   - 本機持久化可讀寫：`config.local://`、`storage.local://`
   - 暫存可重建可讀寫：`module.build://`、`cache://`
-- **模組貢獻 Scheme**（透過 `core` 擴充點 `uri_schemes` 動態註冊）：如 `dev` 貢獻 `module.release://`；`agents-workflow` 貢獻 `standard://`、`template://`、`workflow.docs://`、`workflow.plans://`、`workflow.archived://`、`workflow.roadmap://`。
+- **模組貢獻 Scheme**（透過 `core` 擴充點 `uri_schemes` 動態註冊）：如 `dev` 貢獻 `module.release://`；`knowledge-db` 貢獻 `kdb.docs://`；`agents-workflow` 貢獻 `aw.standard://`、`aw.template://`、`aw.plans://`、`aw.archived://`、`aw.roadmap://`。
 - **隔離與唯讀保護不變量**：
   - `@/` 語法自動綁定呼叫者自身 `module_id`（如 `storage.local://@/index.db`）。
   - 核心獨占 Scheme（`yscb`、`yscb.host`、`module`、`module.mirror`、`snapshot`、`yscb.venv`）禁止下游寫入；模組隔離 Scheme（`config.local`、`cache`、`storage.local`）禁止跨模組寫入（其中 `config.local` 同時實施跨模組讀隔離）。

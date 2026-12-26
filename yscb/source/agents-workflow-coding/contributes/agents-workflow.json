@@ -185,7 +185,7 @@
     {
       "token": "STANDARDS_DOCS_DOMAIN_GUIDES",
       "mode": "below",
-      "const": "- **軟體工程 7 大知識維度與雙層文檔對齊**：詳閱 [coding-docs.md](./references/coding-docs.md)（領域模型／靜態邊界／中觀動態機制／Public API Docstrings／`DESIGN_NOTES.md` 防坑／`CLI_SPECIFICATION`／演進脈絡）。\n- **雙層對齊紅線**：中觀 `docs/` 嚴禁複製大段實作碼與過程流水帳；微觀維護 Public API Docstrings 與 Why-Driven 動機註解，嚴禁殘留工單或審計編號。"
+      "const": "- **軟體工程 7 類典範文檔類型（`coding.*`）與雙層文檔對齊**：詳閱 [coding-docs.md](./references/coding-docs.md)（`coding.overview` / `coding.architecture` / `coding.spec` / `coding.design` / `coding.reference` / `coding.guide` / `coding.adr`，以及正式模組 `coding.overview` 必備伴生 `coding.spec` 下游規格書規則）。\n- **雙層對齊紅線**：中觀 `@{path}(\"kdb.docs://\")` 嚴禁複製大段實作碼與過程流水帳；微觀維護 Public API Docstrings 與 Why-Driven 動機註解，嚴禁殘留工單或審計編號。"
     },
     {
       "token": "HOW_TO_YSCB_MODULES",
@@ -207,12 +207,12 @@
         "skills": ["workflow-code-full"],
         "docs": ["skill://plan/references/code_p01_requirements.md"]
       },
-      "outputs": [{ "path": "P01_requirements_spec.md", "template": "template://P01_requirements_spec.tmpl.md" }],
+      "outputs": [{ "path": "P01_requirements_spec.md", "template": "aw.template://P01_requirements_spec.tmpl.md" }],
       "auto_refs": {
         "skills": ["auto", "standards-testing"],
         "docs": ["skill://auto/references/code_auto_fastpath.md"]
       },
-      "auto_outputs": [{ "path": "P01-05_auto.md", "template": "template://PXX-YY_auto.tmpl.md" }],
+      "auto_outputs": [{ "path": "P01-05_auto.md", "template": "aw.template://PXX-YY_auto.tmpl.md" }],
       "gates": ["agents-workflow-coding.gate_p01"]
     },
     "code.p02": {
@@ -224,14 +224,14 @@
         "docs": ["skill://plan/references/code_p02_architecture.md"]
       },
       "outputs": [
-        { "path": "P02_architecture_plan.md", "template": "template://P02_architecture_plan.tmpl.md" },
-        { "path": "P06_test_plan.md", "template": "template://P06_test_plan.tmpl.md" }
+        { "path": "P02_architecture_plan.md", "template": "aw.template://P02_architecture_plan.tmpl.md" },
+        { "path": "P06_test_plan.md", "template": "aw.template://P06_test_plan.tmpl.md" }
       ],
       "auto_refs": {
         "skills": ["auto", "standards-testing"],
         "docs": ["skill://auto/references/code_auto_fastpath.md"]
       },
-      "auto_outputs": [{ "path": "P02-05_auto.md", "template": "template://PXX-YY_auto.tmpl.md" }],
+      "auto_outputs": [{ "path": "P02-05_auto.md", "template": "aw.template://PXX-YY_auto.tmpl.md" }],
       "gates": ["agents-workflow-coding.gate_p02"]
     },
     "code.p03": {
@@ -239,12 +239,12 @@
       "summary": "定義公開與跨模組介面簽名、DTO 不變量與例外契約",
       "standalone": false,
       "refs": { "docs": ["skill://plan/references/code_p03_api_spec.md"] },
-      "outputs": [{ "path": "P03_api_spec.md", "template": "template://P03_api_spec.tmpl.md" }],
+      "outputs": [{ "path": "P03_api_spec.md", "template": "aw.template://P03_api_spec.tmpl.md" }],
       "auto_refs": {
         "skills": ["auto", "standards-testing"],
         "docs": ["skill://auto/references/code_auto_fastpath.md"]
       },
-      "auto_outputs": [{ "path": "P03-05_auto.md", "template": "template://PXX-YY_auto.tmpl.md" }],
+      "auto_outputs": [{ "path": "P03-05_auto.md", "template": "aw.template://PXX-YY_auto.tmpl.md" }],
       "gates": ["agents-workflow-coding.gate_p03"]
     },
     "code.p04": {
@@ -253,14 +253,14 @@
       "standalone": false,
       "refs": {
         "skills": ["standards-testing"],
-        "docs": ["skill://plan/references/code_p04_plan.md", "standard://CodeQualityStandards.md"]
+        "docs": ["skill://plan/references/code_p04_plan.md", "aw.standard://CodeQualityStandards.md"]
       },
-      "outputs": [{ "path": "P04_implementation_plan.md", "template": "template://P04_implementation_plan.tmpl.md" }],
+      "outputs": [{ "path": "P04_implementation_plan.md", "template": "aw.template://P04_implementation_plan.tmpl.md" }],
       "auto_refs": {
         "skills": ["auto", "standards-testing"],
         "docs": ["skill://auto/references/code_auto_fastpath.md"]
       },
-      "auto_outputs": [{ "path": "P04-05_auto.md", "template": "template://PXX-YY_auto.tmpl.md" }],
+      "auto_outputs": [{ "path": "P04-05_auto.md", "template": "aw.template://PXX-YY_auto.tmpl.md" }],
       "gates": ["agents-workflow-coding.gate_p04"]
     },
     "code.p05": {
@@ -269,9 +269,9 @@
       "standalone": false,
       "refs": {
         "skills": ["standards-testing"],
-        "docs": ["skill://plan/references/code_p05_task.md", "standard://CodeQualityStandards.md"]
+        "docs": ["skill://plan/references/code_p05_task.md", "aw.standard://CodeQualityStandards.md"]
       },
-      "outputs": [{ "path": "P05_task.md", "template": "template://P05_task.tmpl.md" }],
+      "outputs": [{ "path": "P05_task.md", "template": "aw.template://P05_task.tmpl.md" }],
       "auto_refs": {
         "skills": ["auto", "standards-testing"],
         "docs": ["skill://auto/references/code_auto_fastpath.md"]
@@ -284,9 +284,9 @@
       "standalone": false,
       "refs": {
         "skills": ["standards-testing"],
-        "docs": ["skill://plan/references/code_p06_test.md", "standard://CodeQualityStandards.md"]
+        "docs": ["skill://plan/references/code_p06_test.md", "aw.standard://CodeQualityStandards.md"]
       },
-      "outputs": [{ "path": "P06_test_plan.md", "template": "template://P06_test_plan.tmpl.md" }],
+      "outputs": [{ "path": "P06_test_plan.md", "template": "aw.template://P06_test_plan.tmpl.md" }],
       "gates": ["agents-workflow-coding.gate_p06"]
     },
     "code.p07": {
@@ -297,7 +297,7 @@
         "skills": ["standards-docs"],
         "docs": ["skill://plan/references/code_p07_walkthrough.md"]
       },
-      "outputs": [{ "path": "P07_walkthrough.md", "template": "template://P07_walkthrough.tmpl.md" }],
+      "outputs": [{ "path": "P07_walkthrough.md", "template": "aw.template://P07_walkthrough.tmpl.md" }],
       "gates": ["agents-workflow-coding.gate_p07"]
     },
     "code.iterate-dev": {
@@ -306,9 +306,9 @@
       "standalone": false,
       "refs": {
         "skills": ["manual-ast", "standards-testing"],
-        "docs": ["skill://plan/references/code_iterate_dev.md", "standard://CodeQualityStandards.md"]
+        "docs": ["skill://plan/references/code_iterate_dev.md", "aw.standard://CodeQualityStandards.md"]
       },
-      "outputs": [{ "path": "revision_log.md", "template": "template://iterate_revision_log.tmpl.md" }],
+      "outputs": [{ "path": "revision_log.md", "template": "aw.template://iterate_revision_log.tmpl.md" }],
       "gates": ["agents-workflow-coding.gate_iterate_dev"]
     },
     "code.perf-preflight": {
@@ -319,7 +319,7 @@
         "skills": ["manual-ast", "standards-testing"],
         "docs": ["skill://plan/references/code_perf_preflight.md"]
       },
-      "outputs": [{ "path": "perf_charter.md", "template": "template://perf_charter.tmpl.md" }],
+      "outputs": [{ "path": "perf_charter.md", "template": "aw.template://perf_charter.tmpl.md" }],
       "gates": ["agents-workflow-coding.gate_perf_preflight"]
     },
     "code.perf-run": {
@@ -328,11 +328,11 @@
       "standalone": false,
       "refs": {
         "skills": ["manual-ast", "standards-testing"],
-        "docs": ["skill://plan/references/code_perf_run.md", "standard://CodeQualityStandards.md"]
+        "docs": ["skill://plan/references/code_perf_run.md", "aw.standard://CodeQualityStandards.md"]
       },
       "outputs": [
-        { "path": "experiment_log.md", "template": "template://perf_experiment_log.tmpl.md" },
-        { "path": "deferred_audit.md", "template": "template://perf_deferred_audit.tmpl.md" }
+        { "path": "experiment_log.md", "template": "aw.template://perf_experiment_log.tmpl.md" },
+        { "path": "deferred_audit.md", "template": "aw.template://perf_deferred_audit.tmpl.md" }
       ],
       "gates": ["agents-workflow-coding.gate_perf_run"]
     },
@@ -344,7 +344,7 @@
         "skills": ["standards-testing"],
         "docs": ["skill://plan/references/code_perf_review.md"]
       },
-      "outputs": [{ "path": "perf_summary.md", "template": "template://perf_summary.tmpl.md" }],
+      "outputs": [{ "path": "perf_summary.md", "template": "aw.template://perf_summary.tmpl.md" }],
       "gates": ["agents-workflow-coding.gate_perf_review"]
     }
   },

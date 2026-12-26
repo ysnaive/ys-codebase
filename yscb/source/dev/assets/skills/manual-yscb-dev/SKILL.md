@@ -52,4 +52,4 @@ manual-yscb-dev 本地開發閉環檢核表：
 ## 3. 模組文檔視角隔離 (Module Documentation Perspective Isolation)
 
 - **隨包用戶文檔（`module.source://<mod>/README.md` 與 `assets/usage_guide.md`）**：面向**下游使用者與呼叫端**，僅記載公開 CLI、SDK 契約、組態欄位與安裝用法；嚴禁混入內部計畫編號（`FR-XX`／`DR-XX`）或開發期過程流水帳。
-- **系統知識庫（`docs/`）**：面向**專案維護者與架構師**（詳見 @{skill}("standards-docs")），記錄跨模組拓撲、生命週期不變量與 `DESIGN_NOTES.md` 防坑取捨，不與隨包 `README.md` 互相複製貼上。
+- **系統知識庫（`docs/`）**：面向**專案維護者與架構師**@{if.begin}(has_skill="standards-docs")（詳見 @{skill}("standards-docs")）@{if.end}()，記錄跨模組拓撲、生命週期不變量與 `DESIGN_NOTES.md` 防坑取捨，不與隨包 `README.md` 互相複製貼上。

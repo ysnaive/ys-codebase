@@ -1,5 +1,5 @@
 ---
-doc_type: "design_notes"
+doc_type: "coding.adr"
 status: "active"
 source_paths:
   - "yscb/source/dev/sdk.py"
@@ -16,7 +16,7 @@ related_docs:
   - "./README.md"
   - "./toolchain.md"
   - "../core/README.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # `dev 2.0` 設計備忘與防坑邊界 (`DESIGN_NOTES`)

@@ -3,7 +3,6 @@
   "language": "zh",
   "paths": {
     "archived": "project://plans/archived",
-    "docs": "project://docs",
     "plans": "project://plans",
     "roadmap": "project://plans/roadmap"
   },

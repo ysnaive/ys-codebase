@@ -9,7 +9,7 @@ description: 編排、初始化與推進 Plan × Step × Workflow 計畫容器�
 
 ## 1. 核心模型與容器決策
 
-- **模型**：`Plan`（`@{path}("workflow.plans://")` 獨立目錄 + `plan.md`，狀態 `ACTIVE`/`PAUSED`/`IDLE`/`CLOSED`；大型任務可拆 `aw.sub-plan@<slug>`，帳本記為 `aw.sub-plan@<slug>#<NN>`，最多兩層，前沿到達時引擎自動 JIT 建立空 `IDLE` 子帳本但不切 `active_plan`，須以 `plan set-active <parent>/sub_<NN>_<slug>` 或 `-p` 切入再 `plan add`）× `Step`（單一前沿 `[/]`）× `Workflow`（展開步階鏈）× `Wire`（跨模組織入）。`--model` 填入當輪平台宣告模型，無宣告填 `Unknown`。
+- **模型**：`Plan`（`@{path}("aw.plans://")` 獨立目錄 + `plan.md`，狀態 `ACTIVE`/`PAUSED`/`IDLE`/`CLOSED`；大型任務可拆 `aw.sub-plan@<slug>`，帳本記為 `aw.sub-plan@<slug>#<NN>`，最多兩層，前沿到達時引擎自動 JIT 建立空 `IDLE` 子帳本但不切 `active_plan`，須以 `plan set-active <parent>/sub_<NN>_<slug>` 或 `-p` 切入再 `plan add`）× `Step`（單一前沿 `[/]`）× `Workflow`（展開步階鏈）× `Wire`（跨模組織入）。`--model` 填入當輪平台宣告模型，無宣告填 `Unknown`。
 
 ```markdown
 plan 容器決策檢核表：
@@ -30,7 +30,7 @@ plan 容器決策檢核表：
 - **`--auto` 透傳旗標**：僅於開發者顯式授權 @{skill}("auto") 時附加於 `plan new/add/insert/check`，切換自動模式參考文獻並透傳予下游門禁；未獲授權嚴禁附加。
 - **獲准結案單行串接**：若開發者已明示最終結案，完成最終交付步階後可直接單行串接 `plan check && plan add aw.close && plan check` 封口至 `CLOSED`；未明示結案則維持 `IDLE`。
 - **工作流目錄與進階 CLI**：查已註冊工作流全表、`search`、`archive` 或 `[GATED]` 指令（`override`）請讀 [workflow-catalog.md](./references/workflow-catalog.md)（或跑 `@{task}("agents-workflow.workflow_list")`）。
-- **JIT 讀 `Guide:` 與 `Skills:`**：編輯前沿產物前先精讀 CLI 回報之 `Guide:` 與 `Skills:` 實體路徑，一律依 CLI 腳手架或已發布範本初始化，嚴禁翻讀 `@{path}("workflow.archived://")` 舊檔當格式範本（跨階段續作僅可按需查閱 `plan status` 提示之 `Recent closed` 結案摘要掌握前序業務脈絡）。
+- **JIT 讀 `Guide:` 與 `Skills:`**：編輯前沿產物前先精讀 CLI 回報之 `Guide:` 與 `Skills:` 實體路徑，一律依 CLI 腳手架或已發布範本初始化，嚴禁翻讀 `@{path}("aw.archived://")` 舊檔當格式範本（跨階段續作僅可按需查閱 `plan status` 提示之 `Recent closed` 結案摘要掌握前序業務脈絡）。
 - **常用單層手冊**：[discuss.md](./references/discuss.md)｜[revision.md](./references/revision.md)｜[handoff.md](./references/handoff.md)｜[research.md](./references/research.md)｜[batch_plan.md](./references/batch_plan.md)｜[batch_review.md](./references/batch_review.md)。
 @{slot}("PLAN_SELECTION_HINTS")
 

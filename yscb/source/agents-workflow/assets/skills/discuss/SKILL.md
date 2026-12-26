@@ -31,7 +31,7 @@ description: 執行尚未建立 Plan 前之純對話需求釐清協議，以及�
 ```markdown
 discuss 模式 B 歸因檢核表：
 - [ ] 1. 立即停手；已有活躍計畫時執行 `@{task}("agents-workflow.plan_insert") aw.discuss@<topic> --model "<Model>"` 收集現場與 5-Whys 根因
-- [ ] 2. 跨多子系統或陷入錨定時，依 `@{path}("standard://BlindSubagentStandards.md")` 派發唯讀盲眼探索
+- [ ] 2. 跨多子系統或陷入錨定時，依 `@{path}("aw.standard://BlindSubagentStandards.md")` 派發唯讀盲眼探索
 - [ ] 3. 擬定 2~3 種候選方案（含三大範疇出口），輸出 §4 歸因卡並立即 End Turn
 - [ ] 4. 獲拍板後將 DR-XX 寫入 `discuss_<topic>.md`、回填受影響前置產物並跑 `@{task}("agents-workflow.plan_check", detail="usage")`
 ```

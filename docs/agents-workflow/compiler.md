@@ -1,5 +1,5 @@
 ---
-doc_type: "topic"
+doc_type: "coding.design"
 status: "active"
 source_paths:
   - "yscb/source/agents-workflow/agents_workflow/compiler.py"
@@ -18,7 +18,7 @@ related_docs:
   - "./plan_engine.md"
   - "./coding_pack.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # 雙階段無狀態巨集編譯器與多宿主三層發布 (`compiler`)
@@ -37,10 +37,10 @@ flowchart TD
     S1["Stage 1 靜態結構組裝 (上限 8 輪)\nignore / slot / include"]
     AST["AST 2.0 內建 language=markdown\n分批 query_regions (<=128) + HTML 註解辨識"]
     Live["Stage 2 SKILL.md Liveness 不動點 (上限 4 輪)\n條件編譯 + 空檔自動裁剪 + 兩階段 Frontmatter 校驗與 name: 同步"]
-    Rest["Stage 2 伴隨檔與 Tier 3 / Tier 1 展開\nreferences/*.md (含孤兒檢查) + scripts/assets 原樣拷貝 + standard:// + template:// + entries"]
+    Rest["Stage 2 伴隨檔與 Tier 3 / Tier 1 展開\nreferences/*.md (含孤兒檢查) + scripts/assets 原樣拷貝 + aw.standard:// + aw.template:// + entries"]
     T1["Tier 1 宿主入口憲法\n(AGENTS.md / CLAUDE.md 託管區塊)"]
     T2["Tier 2 宿主技能樹\n(.agents/skills / .claude/skills / .opencode/skills)"]
-    T3["Tier 3 工作區單例庫\n(standard:// 與 template://)"]
+    T3["Tier 3 工作區單例庫\n(aw.standard:// 與 aw.template://)"]
 
     L1 --> Affix --> S1 --> AST --> Live --> Rest
     Rest --> T1
@@ -65,15 +65,15 @@ flowchart TD
 | **`include`** | `call` / `stage1` | - | `(uri: str)` | 內聯 `module://` 或 `config://` Markdown 片段並記錄於 `included_uris` 供發布指紋追蹤。 |
 | **`literal`** | `span` / `stage2` | `false` | `()` | 剝除外層開關並原樣保留內部文字，供文件教學安全展示未展開巨集語法。 |
 | **`if`** | `span` / `stage2` | `true` | `.begin`/`.elif`: `(target="", module="", has_skill="", config="", value=true, expect=true)`；`.else`: `()` | 條件編譯與死分支短路；`config` 強制完整 `"<module>:<dotted.key>"` 格式並對照 `core.config.inspect` Schema 校驗鍵名、列舉值與嚴格型別相等（未安裝模組安全判 `false`）。 |
-| **`path`** | `call` / `stage2` | - | `(uri: str, base="project://")` | 將 `standard://`、`template://`、`skill://` 或任意 VFS URI 解算為相對 POSIX 路徑（`skill://` 支援前後綴解析並驗證子路徑存在）。 |
+| **`path`** | `call` / `stage2` | - | `(uri: str, base="project://")` | 將 `aw.standard://`、`aw.template://`、`skill://` 或任意 VFS URI 解算為相對 POSIX 路徑（`skill://` 支援前後綴解析並驗證子路徑存在）。 |
 | **`locale`** | `call` / `stage2` | - | `(key: str, **kwargs)` | 驗證詞條鍵存在後，依宿主 `dialect` 與 `AwConfig.language` 透過 `Core 2.0` `LocaleCatalog` 解算宿主工具名詞。 |
 | **`skill`** | `call` / `stage2` | - | `(id: str, raw=false)` | 驗證技能存活並套用生效名稱 `eff_name`；`raw=false` 套用宿主 `agent_syntax.skill_trigger`（`/name`、`@name`、`$name`），`raw=true` 輸出純名稱。 |
 | **`task`** | `call` / `stage2` | - | `(id: str, detail="cmd", alias=true)` | 讀取目標模組 `tasks.index.json` 執行靜態連結驗證，依 `AwConfig.cli_prefix`（預設 `auto`，透過 `yscb.host://` 相對 `project://` 自動計算）輸出 4 種粒度：`cmd`、`usage`、`brief`、`full`。 |
 | **`aw.workflows_catalog`** | `call` / `stage2` | - | `()` | 動態彙整所有已註冊 `workflows` 與 `standalone=true` `steps` 輸出 Markdown 路由總表。 |
 
-## 3. 16 個基座靜態插槽 (`tokens`)
+## 3. 15 個基座靜態插槽 (`tokens`)
 
-`agents-workflow` 透過 `tokens` 擴充點定義 16 個領域無關之命名插槽，供下游能力包（如 `agents-workflow-coding`、`knowledge-db`）與專案組態透過 `inserts` 注入靜態內容：
+`agents-workflow` 透過 `tokens` 擴充點定義 15 個領域無關之命名插槽，供下游能力包（如 `agents-workflow-coding`、`knowledge-db`）與專案組態透過 `inserts` 注入靜態內容（知識庫領域指引插槽 `STANDARDS_DOCS_DOMAIN_GUIDES` 則由 `knowledge-db` 宣告並隨 `standards-docs` 技能提供）：
 
 | 插槽分組 | Token 名稱 | 用途定位 |
 | :--- | :--- | :--- |
@@ -90,8 +90,7 @@ flowchart TD
 | | `WORKFLOW_REVISION_GUIDES` | `aw.revision` 領域快速迭代紅線與升級熔斷門檻 |
 | | `AUTO_DOMAIN_RULES` | `/auto` 領域連續巡航規則與快路徑指引 |
 | | `RESEARCH_DOMAIN_GUIDES` | 注入 `aw.research` 之領域取證與反向核實工具指引 |
-| **文檔與元技能擴充** | `STANDARDS_DOCS_DOMAIN_GUIDES` | 領域知識庫文檔結構與靜態檢核補充 |
-| | `SKILL_CREATOR_STANDARDS` | `/skill-creator` 建置標準擴充 |
+| **元技能擴充** | `SKILL_CREATOR_STANDARDS` | `/skill-creator` 建置標準擴充 |
 | | `SKILL_AUDIT_STANDARDS` | `/skill-audit` 審計標準擴充 |
 
 ## 4. 四大內建宿主目標與多宿主並聯規則
@@ -116,5 +115,5 @@ flowchart TD
 - **`python yscb.py aw compile [--target <id>]`**（`SAFE`）：純記憶體執行完整雙階段編譯、巨集型別與 Schema 驗證、前後綴碰撞守門、Post-Stage-2 Frontmatter 檢查與孤兒參考警告，零磁碟副作用；當 `dev` 模組已安裝時，`agents-workflow.validate_module_contributes` 透過 `DonorCompileOverlay` 在記憶體套用待檢模組源碼之 `contributes/agents-workflow.json` 與 `tasks.index.json` 整合進 `yscb dev check`。
 - **`python yscb.py aw release [--force] [--dry-run]`**（`SAFE`，持 `agents-workflow:release` 鎖）：
   1. **快速短迴路**：非 `--force` / `--dry-run` 時，`_try_short_circuit_release` 比對 `storage.local://agents-workflow/release_manifest.json` 內的 `source_fingerprint`、來源與產物之 `size`/`mtime_ns`（針對 2 秒內 racily-clean 視窗與 `entry_inject` 補算 SHA-256），完全未異動時直接免編譯返還。
-  2. **差量物化與動態空間同步**：對已下架產物執行 `entry_inject` 軟剝離（保留區塊外手寫內容，僅全空時刪檔）或透過 `delete_through_readonly` 清除並裁剪空父目錄；透過 `ctx.spaces.set_dynamic` 同步 `agents-workflow/readonly`（含 `published/**`、`workflow.archived://**`、受管技能子目錄與 `entry_copy`）與 `agents-workflow/gitignore`（僅受管單一技能子目錄與 `entry_copy`）；最後以 `write_text_through_readonly` / `write_bytes_through_readonly` 寫入變更檔並落盤新帳本。
+  2. **差量物化與動態空間同步**：對已下架產物執行 `entry_inject` 軟剝離（保留區塊外手寫內容，僅全空時刪檔）或透過 `delete_through_readonly` 清除並裁剪空父目錄；透過 `ctx.spaces.set_dynamic` 同步 `agents-workflow/readonly`（含 `published/**`、`aw.archived://**`、受管技能子目錄與 `entry_copy`）與 `agents-workflow/gitignore`（僅受管單一技能子目錄與 `entry_copy`）；最後以 `write_text_through_readonly` / `write_bytes_through_readonly` 寫入變更檔並落盤新帳本。
   3. **事件驅動同步**：監聽 `CONFIG_CHANGED_EVENT` 與 `WORKSPACE_RELOADED_EVENT` 清空 `ModuleVfsCache` 並自動差量重發布；監聽 `MODULE_REMOVING_EVENT` 於 `agents-workflow` 自身卸載時執行 Tier 1 軟剝離與 Tier 2/3 清理。

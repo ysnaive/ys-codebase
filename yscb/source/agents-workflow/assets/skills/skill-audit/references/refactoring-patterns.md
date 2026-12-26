@@ -56,7 +56,7 @@ description: "授權守門技能（Example）。僅於顯式輸入指令時觸�
 ## 模式三：剔除模型常識與跨技能重複條文
 
 - 刪除基礎語法或常見工具安裝教學，僅留專案專屬慣例與硬約束。
-- 刪除重複抄寫的中央標準條文，改以 `@{literal.begin}()@{path}("standard://AgentsStandards.md")@{literal.end}()` 或 `@{literal.begin}()@{skill}("plan")@{literal.end}()` 單點委派。
+- 刪除重複抄寫的中央標準條文，改以 `@{literal.begin}()@{path}("aw.standard://AgentsStandards.md")@{literal.end}()` 或 `@{literal.begin}()@{skill}("plan")@{literal.end}()` 單點委派。
 
 ---
 

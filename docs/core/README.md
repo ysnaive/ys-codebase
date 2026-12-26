@@ -1,5 +1,5 @@
 ---
-doc_type: "readme"
+doc_type: "coding.overview"
 status: "active"
 source_paths:
   - "yscb/source/core/core/__init__.py"
@@ -14,7 +14,7 @@ related_docs:
   - "./execution.md"
   - "./surface.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # `core` 微內核架構總覽

@@ -12,4 +12,4 @@
 - **歷史與跨計畫檢索**：`@{task}("agents-workflow.plan_search", detail="usage")`
 - **授權覆寫與歸檔（`[GATED]`，須當輪顯式許可並附 `--approve=<token>`）**：
   - `@{task}("agents-workflow.plan_override", detail="usage")`（跳站 `--skip` 或截斷 `--truncate`，必附理由 `-m`）
-  - `@{task}("agents-workflow.plan_archive", detail="usage")`（僅 `CLOSED` 計畫可封存至 `@{path}("workflow.archived://")`）
+  - `@{task}("agents-workflow.plan_archive", detail="usage")`（僅 `CLOSED` 計畫可封存至 `@{path}("aw.archived://")`）

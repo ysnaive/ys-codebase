@@ -13,7 +13,7 @@
 
 ## 2. 軟體研發三大委派原型
 
-所有盲眼審查與平行實作均須遵循 `@{path}("standard://BlindSubagentStandards.md")` 與 `@{path}("standard://SubagentStandards.md")`（單回合平行派發上限 **3~4 個**）：
+所有盲眼審查與平行實作均須遵循 `@{path}("aw.standard://BlindSubagentStandards.md")` 與 `@{path}("aw.standard://SubagentStandards.md")`（單回合平行派發上限 **3~4 個**）：
 
 | 適用階段 | 委派原型 | 權限與隔離契約 | 回傳與收斂要求 |
 | :--- | :--- | :--- | :--- |

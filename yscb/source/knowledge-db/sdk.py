@@ -31,13 +31,14 @@ class DocIssueSeverity(Enum):
 
 
 class DocCheckCategory(Enum):
-    """Managed document D1-D4 validation rule categories."""
+    """Managed document D1-D4 and custom downstream checker validation rule categories."""
 
     D1_HEADER_SCHEMA = "D1_HEADER_SCHEMA"
     D2_SOURCE_PATH_MISSING = "D2_SOURCE_PATH_MISSING"
     D3_BROKEN_LINK_OR_ANCHOR = "D3_BROKEN_LINK_OR_ANCHOR"
     D4_BROKEN_SYMBOL_ANCHOR = "D4_BROKEN_SYMBOL_ANCHOR"
     D4_STALE_MEMBER_REF = "D4_STALE_MEMBER_REF"
+    CUSTOM_RULE = "CUSTOM_RULE"
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,7 +217,7 @@ class DocsListOutput(HumanRenderable):
 
 @dataclass(frozen=True, slots=True)
 class DocValidationIssue:
-    """Single deterministic D1-D4 validation diagnostic on a managed Markdown document."""
+    """Single deterministic D1-D4 or downstream checker diagnostic on a managed Markdown document."""
 
     file_path: str
     line: int
@@ -224,6 +225,26 @@ class DocValidationIssue:
     severity: DocIssueSeverity
     message: str
     fix_hint: str = ""
+    rule_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class DocCheckHookRequest:
+    """Input DTO dispatched by knowledge-db to downstream contributes.knowledge-db.checkers @task hooks."""
+
+    managed_docs: tuple[ManagedDocRecord, ...]
+    unmanaged_docs: tuple[UnmanagedDocRecord, ...]
+    path_prefixes: tuple[str, ...] = ()
+    strict: bool = False
+    registered_doc_types: tuple[str, ...] = ()
+    docs_root: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class DocCheckHookResult:
+    """Output DTO returned by downstream contributes.knowledge-db.checkers @task hooks."""
+
+    issues: tuple[DocValidationIssue, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,7 +295,8 @@ class DocsCheckOutput(HumanRenderable, ExitCodeProvider):
             if shown >= cap or char_used >= _DOCS_CHECK_CHAR_BUDGET:
                 omitted_by_file[iss.file_path] = omitted_by_file.get(iss.file_path, 0) + 1
                 continue
-            l1 = f"  [{iss.severity.value.upper()}] {iss.file_path}:L{iss.line} ({iss.category.value}) {iss.message}"
+            cat_label = f"{iss.category.value}:{iss.rule_id}" if iss.rule_id else iss.category.value
+            l1 = f"  [{iss.severity.value.upper()}] {iss.file_path}:L{iss.line} ({cat_label}) {iss.message}"
             lines.append(l1)
             char_used += len(l1) + 1
             if iss.fix_hint:
@@ -349,6 +371,8 @@ KDB_STATUS_REF: Final[TaskRef[KdbStatusInput, KdbStatusOutput]] = TaskRef("knowl
 
 __all__: Final[tuple[str, ...]] = (
     "DocCheckCategory",
+    "DocCheckHookRequest",
+    "DocCheckHookResult",
     "DocIssueSeverity",
     "DocScopeFilter",
     "DocStatus",

@@ -1,5 +1,5 @@
 ---
-doc_type: "topic"
+doc_type: "coding.design"
 status: "active"
 source_paths:
   - "yscb/source/knowledge-db/knowledge_db/governance/frontmatter.py"
@@ -34,17 +34,18 @@ last_updated: "2026-12-26"
    - **有交集** $\to$ 歸入 `managed_docs`：記錄 `doc_type`、`status`、`source_paths`、`related_docs`、`last_updated`、`header_issues_json`，並將 AST 解析所得 `EdgeKind.REFERENCES` 邊中位於 Frontmatter 結束行之後的正文引用存入 `doc_refs_json`。
 4. **`docs list` 目錄自動摺疊**：`DocsListOutput.render_text()` 在未指定 `path_prefixes` 且未附 `--full` 時，若 `managed` 或 `unmanaged` 任一表超過 30 篇（`_DOCS_LIST_FOLD_THRESHOLD = 30`），自動按父目錄彙總計數，但一律先置頂列出所有 `has_header_error=True` 的託管文檔以防遺漏。
 
-## 2. `D1`–`D4` 靜態檢核規則與 `doc_types` 動態擴充 (`checker.py` & `gfm.py`)
+## 2. `D1`–`D4` 靜態檢核規則、開放標籤與下游 `checkers` 擴充 (`checker.py`, `gfm.py` & `module_entry.py`)
 
 | 規則分類 (`DocCheckCategory`) | 檢核對象與失敗條件 | 預設嚴重度 | `--strict` 行為 | `deprecated`/`archived` |
 | :--- | :--- | :--- | :--- | :--- |
-| `D1_HEADER_SCHEMA` | 缺少必填 `doc_type` 或 `status`；`doc_type` 不在已註冊集合內；`status` 非 `draft\|active\|deprecated\|archived`；`source_paths`/`related_docs` 非字串陣列；`last_updated` 非 `YYYY-MM-DD`；Frontmatter 孤立陣列語法錯誤 | `ERROR` | `ERROR` | **仍執行檢核** |
+| `D1_HEADER_SCHEMA` | 缺少必填 `doc_type` 或 `status`；`status` 非 `draft\|active\|deprecated\|archived`；`source_paths`/`related_docs` 非字串陣列；`last_updated` 非 `YYYY-MM-DD`；Frontmatter 孤立陣列語法錯誤（開放標籤：`doc_type` 僅需為非空字串） | `ERROR` | `ERROR` | **仍執行檢核** |
 | `D2_SOURCE_PATH_MISSING` | `source_paths` 含主機絕對路徑（`/`、`C:\`、`file:///`）或目標檔案／目錄於 VFS 不存在 | `ERROR` | `ERROR` | 豁免 |
 | `D3_BROKEN_LINK_OR_ANCHOR` | `related_docs` 或正文 `[text](target)` / `![alt](target)` 使用主機絕對路徑／`file:///`、相對路徑越出工作區邊界、目標不存在，或 `.md#anchor` 對應 GFM Slug 不存在 | `ERROR` | `ERROR` | 豁免 |
 | `D4_BROKEN_SYMBOL_ANCHOR` | `source_paths` 或正文相對連結指向非 Markdown 檔案且附非行號錨點（`#Symbol` 而非 `#L10-L20`），但該檔案 AST 符號中查無此名稱或 FQN 後綴 | `ERROR` | `ERROR` | 豁免 |
 | `D4_STALE_MEMBER_REF` | 正文行內反引號 `` `Type.Member` `` 中 `Type` 命中本檔 `source_paths` 綁定型別，且於該型別與 8 層繼承／實作／合併祖先鏈皆查無 `Member` | `WARN` | **升級為 `ERROR`** | 豁免 |
+| `CUSTOM_RULE` | 下游模組透過 `contributes.knowledge-db.checkers` 註冊之 `@task`（`DocCheckHookRequest -> DocCheckHookResult`，附 `rule_id`）；啟用中 checker 缺 `task` 或執行失敗時 Fail-Closed 回報 `checker_error:<id>` | 依規則定義（通常 `WARN`） | `WARN` 升級 `ERROR` | 依下游規則 |
 
-- **`doc_types` 動態聚合**：`contributes.knowledge-db.doc_types` 採 `MergeStrategy.EXTEND` 合併所有已安裝模組與 `config://knowledge-db/contribute.json` 之宣告；本模組自貢獻預設集合 `("readme", "topic", "design_notes", "changelog", "overview")`。
+- **開放標籤 `doc_types` 與 `checkers` 雙入口共用派發**：`contributes.knowledge-db.doc_types` 預設為 `[]`，未註冊之非空 `doc_type` 靜默當作標籤載入且不納入 `WM_CONFIG_HASH` SQLite 重建指紋；`docs_check`（於 `D1`–`D4` 快取之後）與 `gate_sync_docs` 共用 `_run_enabled_checkers_and_merge`，一律傳入全倉未過濾 `list_docs(scope="all")`、`path_prefixes`、`registered_doc_types` 與 `docs_root`，並將活躍 `checkers` 與 `doc_types` 併入 `WM_LAST_DOCS_CHECK_SIG` 防快通陳舊。
 - **GFM Slug 規則（`gfm.py`）**：`extract_markdown_heading_slugs` 會略過開頭 Frontmatter 與 ```` ``` ```` / `~~~` 圍欄代碼塊；`compute_gfm_slug` 剝離行內連結語法與反引號後轉小寫，保留 `-`、`_` 與 Unicode `L`/`N` 類別字元（含中文）、將空白轉 `-`，重複標題依序追加 `-1`、`-2`。比對錨點時同時接受 `unquote(anchor).lower()` 與原始 `anchor.lower()`。
 - **零誤報過濾規則**：
   - 反引號表達式含 `/` 或 `\`，或末段副檔名屬於 `_FILENAME_EXTS`（如 `.py`、`.cs`、`.md`、`.json`、`.onnx` 等）時視為檔名路徑，不作 `Type.Member` 解析。
@@ -83,7 +84,7 @@ flowchart TD
 | `file_spaces` (`WITHOUT ROWID`) | `PK (file_path, space_id)` + `idx_file_spaces_space(space_id, file_path)` | M:N 追蹤單一 Markdown 跨多納管空間成員關係；支援多空間引用計數安全清理 |
 | `managed_docs` | `PK file_path`、`doc_type`、`status`、`source_paths_json`、`related_docs_json`、`last_updated`、`header_issues_json`、`doc_refs_json`、`content_hash` | 存放所有含託管簽章鍵之文檔解析快照與正文引用邊 |
 | `unmanaged_docs` | `PK file_path`、`title`、`frontmatter_kind`、`content_hash` | 存放無託管簽章鍵文檔清冊，供 `docs list` 與無託管推薦候選查詢 |
-| `acked_ast_gen` / `kdb_config_hash` | 整數世代 / 8-byte `blake2b` | 記錄已對齊之 AST 世代與 `(effective_spaces, doc_types)` 組態指紋；指紋異動自動觸發全量重建 |
+| `acked_ast_gen` / `kdb_config_hash` | 整數世代 / 8-byte `blake2b` | 記錄已對齊之 AST 世代與 `effective_spaces` 組態指紋；指紋異動自動觸發全量重建 |
 | `space_gen:<space_id>` | 每空間整數世代 | 追蹤各納管空間最近一次同步之 `SpaceClient` 世代，世代一致直接跳過掃描 |
 | `managed_docs` / `unmanaged_docs` | 篇數統計字串 | 隨每次 `apply_doc_delta` 原子寫入之摘要計數 |
 | `last_docs_check_gen` / `last_docs_check_sig` | 整數世代 / 非純 `plans` 空間簽章 | 全倉 `docs check` 零錯誤時烙印，供 `status` 觀測與 `gate_sync_docs` 重驗快通 |

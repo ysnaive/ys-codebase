@@ -9,7 +9,7 @@ description: 啟動不變性效能優化閉環工作流（前置策略自檢、�
 
 ## 適用時機
 
-- **適用**：在**外部業務行為不變**、**Public API 簽名與語意不變**與**既有有效測試斷言零放寬**前提下，執行證據驅動之單點微調或@{if.begin}(config="agents-workflow-coding:subagents", value="auto")**多波次 Wave 閉環**（1～3 路平行盲眼子代理探路 → 獨立盲眼反方假陽性反詰 → 主代理落地與遙測；見 `@{path}("standard://BlindSubagentStandards.md")`）@{if.elif}(config="agents-workflow-coding:subagents", value="manual")**多波次 Wave 閉環**（預設主代理分軸循序內聯探路與反詰自審；僅於開發者顯式指定或呼叫 @{skill}("blind-subagent") 時委派盲眼子代理探路與反方複審）@{if.else}()**多波次純主視窗 Wave 閉環**（`wave-inline`：主代理分波分軸循序探路 → 內聯反詰自檢清單濾除假陽性 → 落地與遙測）@{if.end}()。
+- **適用**：在**外部業務行為不變**、**Public API 簽名與語意不變**與**既有有效測試斷言零放寬**前提下，執行證據驅動之單點微調或@{if.begin}(config="agents-workflow-coding:subagents", value="auto")**多波次 Wave 閉環**（1～3 路平行盲眼子代理探路 → 獨立盲眼反方假陽性反詰 → 主代理落地與遙測；見 `@{path}("aw.standard://BlindSubagentStandards.md")`）@{if.elif}(config="agents-workflow-coding:subagents", value="manual")**多波次 Wave 閉環**（預設主代理分軸循序內聯探路與反詰自審；僅於開發者顯式指定或呼叫 @{skill}("blind-subagent") 時委派盲眼子代理探路與反方複審）@{if.else}()**多波次純主視窗 Wave 閉環**（`wave-inline`：主代理分波分軸循序探路 → 內聯反詰自檢清單濾除假陽性 → 落地與遙測）@{if.end}()。
 - **排除**：需調整業務語意、破壞性重構公開介面或放寬既有測試斷言之變更，改走 `code.full`。
 
 ## 核心紅線與可選策略

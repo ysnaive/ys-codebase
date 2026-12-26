@@ -4,7 +4,7 @@
 
 ## 1. 載體與執行檢核表
 
-- **載體**：計畫目錄下之 `discuss_{param}.md`（預設 `discuss_init.md`，由 `@{task}("agents-workflow.plan_new")` / `@{task}("agents-workflow.plan_add")` / `@{task}("agents-workflow.plan_insert")` 帶 `aw.discuss[@<topic>]` 依範本 `@{path}("template://discuss.tmpl.md")` 自動初始化）。
+- **載體**：計畫目錄下之 `discuss_{param}.md`（預設 `discuss_init.md`，由 `@{task}("agents-workflow.plan_new")` / `@{task}("agents-workflow.plan_add")` / `@{task}("agents-workflow.plan_insert")` 帶 `aw.discuss[@<topic>]` 依範本 `@{path}("aw.template://discuss.tmpl.md")` 自動初始化）。
 
 ```markdown
 aw.discuss 執行檢核表：

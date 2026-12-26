@@ -18,12 +18,12 @@ code.iterate-dev 執行檢核表：
   2. 豁免 `aw.revision` 之單步 `<= 100 LOC` 與公開 API 凍結上限，允許連續多輪快速調整介面與結構。
 - **強制不可退讓底線**：
   1. **零臆測（Zero Speculation）**：每輪目標、破壞性邊界或架構取捨有歧義時立即提問，嚴禁擅自腦補。
-  2. **零敷衍修補（Zero Shallow Patches）**：嚴守 `@{path}("standard://CodeQualityStandards.md")`（禁靜默吞錯、禁放寬測試斷言、禁 1 行轉發殼、禁生產碼留存 `REV-XX` 工單註解）。
+  2. **零敷衍修補（Zero Shallow Patches）**：嚴守 `@{path}("aw.standard://CodeQualityStandards.md")`（禁靜默吞錯、禁放寬測試斷言、禁 1 行轉發殼、禁生產碼留存 `REV-XX` 工單註解）。
   3. **架構邊界與實機驗證**：遵循 @{skill}("manual-ast") 查核跨模組衝擊與第一方空間隔離（`source/`），@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)並遵循 @{skill}("standards-testing") 執行架構邊界測試與受影響子系統真實回歸（嚴禁未跑實測即宣告過關）@{if.else}()並執行建置／靜態檢查與手測留痕（`testing: off`）@{if.end}()。
 
 ## 2. 多輪 `[REV-01..NN]` 迭代紀錄與 `gate_iterate_dev` 守門
 
-- **載體**：`revision_log.md`（範本 `@{path}("template://iterate_revision_log.tmpl.md")`），帳本追蹤於 `plan.md`。
+- **載體**：`revision_log.md`（範本 `@{path}("aw.template://iterate_revision_log.tmpl.md")`），帳本追蹤於 `plan.md`。
 - **多輪追加規範**：每輪迭代於 `§1` 遞增建立 `### [REV-01]`、`### [REV-02]` … `### [REV-NN]`，逐項填寫非空條列欄位：
   - **異動檔案**：精確列出該輪修改之檔案路徑。
   - **變更摘要**：具體設計意圖與實質變更內容。

@@ -52,12 +52,9 @@ class SyncResult:
     ast_total_edges: int = 0
 
 
-def compute_config_hash(effective_spaces: Sequence[ResolvedDocSpace], doc_types: Sequence[str]) -> str:
-    """Compute deterministic fingerprint of doc spaces and doc_types."""
-    payload = {
-        "spaces": [sp.space_id for sp in effective_spaces],
-        "doc_types": sorted(set(doc_types)),
-    }
+def compute_config_hash(effective_spaces: Sequence[ResolvedDocSpace]) -> str:
+    """Compute deterministic SQLite rebuild fingerprint of effective doc spaces."""
+    payload = {"spaces": [sp.space_id for sp in effective_spaces]}
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.blake2b(raw, digest_size=8).hexdigest()
 
@@ -67,7 +64,6 @@ def sync_docs_workspace(
     repo: KdbRepository,
     *,
     raw_spaces: Sequence[str],
-    doc_types: Sequence[str],
     doc_classifier: DocClassifierFn,
     force: bool = False,
     scan_spaces: bool = True,
@@ -114,7 +110,7 @@ def sync_docs_workspace(
         )
 
     wms = repo.read_watermarks()
-    cfg_hash = compute_config_hash(eff_spaces, doc_types)
+    cfg_hash = compute_config_hash(eff_spaces)
     full_rebuild = force or (wms.get(WM_CONFIG_HASH, "") != cfg_hash)
 
     space_merkles: dict[str, str] = {}

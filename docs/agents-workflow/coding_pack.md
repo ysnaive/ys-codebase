@@ -1,12 +1,14 @@
 ---
-doc_type: "topic"
+doc_type: "coding.design"
 status: "active"
 source_paths:
   - "yscb/source/agents-workflow-coding/manifest.json"
   - "yscb/source/agents-workflow-coding/module_entry.py"
   - "yscb/source/agents-workflow-coding/sdk.py"
   - "yscb/source/agents-workflow-coding/agents_workflow_coding/gates.py"
+  - "yscb/source/agents-workflow-coding/agents_workflow_coding/doc_checkers.py"
   - "yscb/source/agents-workflow-coding/contributes/agents-workflow.json"
+  - "yscb/source/agents-workflow-coding/contributes/knowledge-db.json"
 related_docs:
   - "./README.md"
   - "./compiler.md"
@@ -17,7 +19,7 @@ last_updated: "2026-12-26"
 
 # 軟體工程能力包：`agents-workflow-coding` (`coding_pack`)
 
-`agents-workflow-coding` 是建構於 `agents-workflow` 2.0 微內核之上的軟體研發領域擴充包。本模組**無獨立頂層 CLI**，且嚴格恪守純 SDK 跨模組隔離（僅匯入 `yscb.agents_workflow.sdk` 並調用 `AW_VERIFY_MARKDOWN_REF` 與 `extract_active_requirement_ids`），透過 `contributes/agents-workflow.json` 向基座注入 3 條工作流、11 支純唯讀門禁 `@task`、1 份中央規範、13 份模板、7 顆技能、跨模組 `references/` 掛載、14 個專案插槽與 10 筆基座注入。
+`agents-workflow-coding` 是建構於 `agents-workflow` 2.0 微內核與 `knowledge-db` 2.0 之上（必選相依 `knowledge-db >= 2.0.0.0`）的軟體研發領域擴充包。本模組**無獨立頂層 CLI**，且嚴格恪守純 SDK 跨模組隔離（僅匯入 `yscb.agents_workflow.sdk` 與 `yscb.knowledge_db.sdk`），透過 `contributes/agents-workflow.json` 向基座注入 3 條工作流、11 支純唯讀門禁 `@task`、1 份中央規範、13 份模板、7 顆技能、跨模組 `references/` 掛載、14 個專案插槽與 10 筆基座注入；並透過 `contributes/knowledge-db.json` 註冊 7 類典範 `coding.*` 文檔分類與 `check_coding_docs` 伴生規格檢測器。
 
 ## 1. 組態雙開關（`AwCodingConfig`）與條件編譯／門禁連動
 
@@ -64,8 +66,8 @@ flowchart TD
 `code.p01`–`code.p05` 共用純唯讀載體解析器 `_resolve_phase_carrier(ctx, plan_dir, phase_num)`，天然支援**分步獨立檔**與 **`/auto` 連續合併檔**混用：
 
 - **合法載體匹配**：單一階段 `N`（`1..5`）同時掃描獨立檔 `^P0{N}_.+\.md$`（排除 `_auto.md`）與一般化區段合併檔 `^P(\d{2})-(\d{2})_auto\.md$`（強制 `01 <= XX < YY <= 05` 且 `XX <= N <= YY`；反轉或越界檔名直接回報 `FAIL [INVALID_CARRIER]`）。
-- **防裂腦裁決**：命中 0 檔回傳 `NOT_STARTED`；命中 $\ge 2$ 檔（例如同時存在 `P02_architecture_plan.md` 與 `P01-05_auto.md`）回傳 `FAIL [CONFLICT]`；命中唯一合併檔時，自動將 `AW_VERIFY_MARKDOWN_REF` 切換至 `template://PXX-YY_auto.tmpl.md` 並以 `section_heading_prefix="{N}."` 精準切檢單一 H2 子樹。
-- **與 `--auto` 旗標協同**：`code.p01`–`code.p04` 於 `StepSpec` 宣告 `auto_outputs`（`P0{N}-05_auto.md` + `template://PXX-YY_auto.tmpl.md`）與 `auto_refs`（`auto` + `standards-testing` + `skill://auto/references/code_auto_fastpath.md`），帶 `--auto` 時自動切換輸出指引。
+- **防裂腦裁決**：命中 0 檔回傳 `NOT_STARTED`；命中 $\ge 2$ 檔（例如同時存在 `P02_architecture_plan.md` 與 `P01-05_auto.md`）回傳 `FAIL [CONFLICT]`；命中唯一合併檔時，自動將 `AW_VERIFY_MARKDOWN_REF` 切換至 `aw.template://PXX-YY_auto.tmpl.md` 並以 `section_heading_prefix="{N}."` 精準切檢單一 H2 子樹。
+- **與 `--auto` 旗標協同**：`code.p01`–`code.p04` 於 `StepSpec` 宣告 `auto_outputs`（`P0{N}-05_auto.md` + `aw.template://PXX-YY_auto.tmpl.md`）與 `auto_refs`（`auto` + `standards-testing` + `skill://auto/references/code_auto_fastpath.md`），帶 `--auto` 時自動切換輸出指引。
 
 ## 4. 11 支純 SDK 門禁 `@task` 檢核矩陣（`gates.py`）
 
@@ -83,9 +85,10 @@ flowchart TD
 | **`gate_perf_run`** | `code.perf-run`<br>`experiment_log.md` + `deferred_audit.md` | 強制雙載體同時存在（缺任一檔回 `FAIL [COMPANION]`）；§0 基線非空、§1 至少 1 列 `KEEP`/`REVERT`/`Exit B`（或全數分流說明）；§3 停機原因仍為空／Pending／佔位符時回 `IN_PROGRESS` 保持迴圈開啟，填妥後轉 `PASS`。 |
 | **`gate_perf_review`** | `code.perf-review`<br>`perf_summary.md` | 優先掃描宿主入口檔（`AGENTS.md`/`CLAUDE.md`/`GEMINI.md`）不得殘留 `YSCB_TEMP_LOOP_GOAL` 暫態錨點（殘留回 `FAIL [TEMP_GOAL_RESIDUAL]`）；§1 最終全量回歸實證非空且無未解決 `Pending`/`Failed`/`Error` 標記（正確辨識 `0 failed`）；§2 累計量化成果非空；§4 互斥簽核 `[驗收通過]` / `[退回重修]`（未勾選停駐 `WAITING_APPROVAL`，退回重修回 `FAIL [REVIEW_REJECTED]`）。 |
 
-## 5. 資產清單、跨模組參考掛載與 14 個專案插槽
+## 5. 資產清單、7 類 `coding.*` 文檔治理與 14 個專案插槽
 
-- **中央規範與模板**：貢獻 `standard://CodeQualityStandards.md` 及 13 份模板（`P01`–`P07`、`PXX-YY_auto`、`iterate_revision_log`、`perf_charter`、`perf_experiment_log`、`perf_deferred_audit`、`perf_summary`）。
+- **中央規範與模板**：貢獻 `aw.standard://CodeQualityStandards.md` 及 13 份模板（`P01`–`P07`、`PXX-YY_auto`、`iterate_revision_log`、`perf_charter`、`perf_experiment_log`、`perf_deferred_audit`、`perf_summary`）。
+- **7 類典範 `coding.*` 與 `check_coding_docs`（`contributes/knowledge-db.json`）**：向 `knowledge-db` 註冊 `coding.overview`、`coding.architecture`、`coding.spec`、`coding.design`、`coding.reference`、`coding.guide`、`coding.adr` 及 `coding.spec_companion` 檢測器（`agents-workflow-coding.check_coding_docs`，`lock=None`，不受 `testing="off"` 影響）：凡正式模組入口 `<docs_root>/<subpath>/README.md`（排除根目錄與 `_project/`，具 `coding.overview` + 非空 `source_paths`）缺漏同目錄或 `related_docs` 伴生之 `active`/`draft` `coding.spec` 時發出 `WARN`（`CUSTOM_RULE:coding.missing_spec`，`--strict` 升級 `ERROR`）。
 - **7 顆自有技能與跨模組掛載**：
   - 自有技能：`manual-ast`（被動手冊）、`standards-testing`（被動測試規範）、`code-audit`（顯式存量代碼五維度審計）、`test-audit`（顯式存量測試六大病灶審計）、`workflow-code-full`、`workflow-code-iterate`、`workflow-code-perf-loop`。
   - 跨模組掛載：向基座 `plan` 掛載 12 份單階段／委派參考手冊、向 `auto` 掛載 `code_auto_fastpath.md`、向 `standards-docs` 掛載 `coding-docs.md`。

@@ -8,16 +8,24 @@
 - [x] `aw.sub-plan@root_cutover#01` — [sub_01_root_cutover/](./sub_01_root_cutover/plan.md)
 - [x] `aw.sub-plan@docs_promotion_and_meta_retirement#02` — [sub_02_docs_promotion_and_meta_retirement/](./sub_02_docs_promotion_and_meta_retirement/plan.md)
 - [x] `aw.sub-plan@downstream_ux_docs_and_checker#03` — [sub_03_downstream_ux_docs_and_checker/](./sub_03_downstream_ux_docs_and_checker/plan.md)
-- [/] `aw.sub-plan@v2_full_perf_bug_hygiene_loop#04` — [sub_04_v2_full_perf_bug_hygiene_loop/](./sub_04_v2_full_perf_bug_hygiene_loop/plan.md)
-- [ ] `aw.sub-plan@v2_full_perf_bug_hygiene_loop#04` — [sub_04_v2_full_perf_bug_hygiene_loop/](./sub_04_v2_full_perf_bug_hygiene_loop/plan.md)
-- [ ] `aw.close`
-- [ ] `aw.sub-plan@exit_b_polish_and_cleanup#05` — [sub_05_exit_b_polish_and_cleanup/](./sub_05_exit_b_polish_and_cleanup/plan.md)
-- [ ] `aw.sub-plan@opt_loop_retrospective#06` — [sub_06_opt_loop_retrospective/](./sub_06_opt_loop_retrospective/plan.md)
+- [x] `aw.sub-plan@v2_full_perf_bug_hygiene_loop#04` — [sub_04_v2_full_perf_bug_hygiene_loop/](./sub_04_v2_full_perf_bug_hygiene_loop/plan.md)
+- [x] `aw.sub-plan@v2_full_perf_bug_hygiene_loop#04` — [sub_04_v2_full_perf_bug_hygiene_loop/](./sub_04_v2_full_perf_bug_hygiene_loop/plan.md)
+- [x] `aw.close`
+- [x] `aw.sub-plan@exit_b_polish_and_cleanup#05` — [sub_05_exit_b_polish_and_cleanup/](./sub_05_exit_b_polish_and_cleanup/plan.md)
+- [x] `aw.sub-plan@opt_loop_retrospective#06` — [sub_06_opt_loop_retrospective/](./sub_06_opt_loop_retrospective/plan.md)
+- [x] `aw.sub-plan@docs_governance_unification#07` — [sub_07_docs_governance_unification/](./sub_07_docs_governance_unification/plan.md)
 
 ## 2. Changelog
 
 | 日期時間 | 事件 | 模型 | 摘要 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-26 12:16 | PASS aw.sub-plan@docs_governance_unification#07 | Unknown | 子計畫 sub_07_docs_governance_unification 已結案 |
+| 2026-12-26 12:16 | PASS aw.sub-plan@opt_loop_retrospective#06 | Unknown | 子計畫 sub_06_opt_loop_retrospective 已結案 |
+| 2026-12-26 12:16 | PASS aw.sub-plan@exit_b_polish_and_cleanup#05 | Unknown | 子計畫 sub_05_exit_b_polish_and_cleanup 已結案 |
+| 2026-12-26 12:16 | PASS aw.close | Unknown | 完成計畫結案守門 |
+| 2026-12-26 12:16 | PASS aw.sub-plan@v2_full_perf_bug_hygiene_loop#04 | Unknown | 子計畫 sub_04_v2_full_perf_bug_hygiene_loop 已結案 |
+| 2026-12-26 12:16 | PASS aw.sub-plan@v2_full_perf_bug_hygiene_loop#04 | Unknown | 子計畫 sub_04_v2_full_perf_bug_hygiene_loop 已結案 |
+| 2026-12-26 11:01 | SUB_PLAN_LINK | Gemini Neon (High) | 登記並連結子計畫 `aw.sub-plan@docs_governance_unification#07` -> `sub_07_docs_governance_unification/plan.md` |
 | 2026-12-26 09:53 | SUB_PLAN_LINK | Gemini Neon (High) | 登記並連結子計畫 `aw.sub-plan@opt_loop_retrospective#06` -> `sub_06_opt_loop_retrospective/plan.md` |
 | 2026-12-26 08:53 | SUB_PLAN_LINK | Gemini Neon (High) | 登記並連結子計畫 `aw.sub-plan@exit_b_polish_and_cleanup#05` -> `sub_05_exit_b_polish_and_cleanup/plan.md` |
 | 2026-12-25 18:38 | PASS aw.sub-plan@downstream_ux_docs_and_checker#03 | Gemini Neon (High) | 子計畫 sub_03_downstream_ux_docs_and_checker 已結案 |

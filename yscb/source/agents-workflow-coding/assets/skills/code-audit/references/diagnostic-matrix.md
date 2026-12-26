@@ -1,6 +1,6 @@
 # 跨語言五維度靜態診斷矩陣與嚴重度判準 (Diagnostic Matrix)
 
-本指南定義 @{skill}("code-audit") 在 `aw.research@code-audit` 產出 `R{NN}_code-audit.md` 時，對照 `@{path}("standard://CodeQualityStandards.md")` 之三級嚴重度判準與 `D1~D5` 跨語言診斷矩陣。
+本指南定義 @{skill}("code-audit") 在 `aw.research@code-audit` 產出 `R{NN}_code-audit.md` 時，對照 `@{path}("aw.standard://CodeQualityStandards.md")` 之三級嚴重度判準與 `D1~D5` 跨語言診斷矩陣。
 
 ## 1. 三級嚴重度判準與零處方榮譽結案守門
 
@@ -16,7 +16,7 @@
 > **零 P0/P1 收斂榮譽結案守門（Convergence Stop-Loss Gate）**：  
 > 若受檢目標高度內聚且檢出 **`P0 = 0` 且 `P1 = 0`**（僅餘零星 `P2`），必須誠實標記各維度為 `Pass`，並於 `§3` 直接建議維持現狀結案。嚴禁為湊處方而違反防過度設計紅線強拆檔案或疊加抽象層。
 
-## 2. `D1 ~ D5` 審計探針與重構索引（完整定義見 `@{path}("standard://CodeQualityStandards.md")` §2）
+## 2. `D1 ~ D5` 審計探針與重構索引（完整定義見 `@{path}("aw.standard://CodeQualityStandards.md")` §2）
 
 | 維度 | 核心審查焦點 | 對應 AST / 靜態探針 | 對應策略 |
 | :---: | :--- | :--- | :---: |
@@ -28,7 +28,7 @@
 
 ## 3. `R{NN}_code-audit.md` 建議內容組織 (`aw.research@code-audit`)
 
-`aw.research` 採 **3 節自由正文模板**（`@{path}("template://RXX_research_report.tmpl.md")`），`§2` 依受審範圍自由排版，建議涵蓋以下核心要點：
+`aw.research` 採 **3 節自由正文模板**（`@{path}("aw.template://RXX_research_report.tmpl.md")`），`§2` 依受審範圍自由排版，建議涵蓋以下核心要點：
 
 - **`§1 背景與調研目標`**：鎖定範圍（`File`/`Module`/`Project`）、`Mode A/B`、執行軌道、分片清單與 `P0/P1/P2` 判準。
 - **`§2 核心分析與實證評估`**（自由組織子章節）：

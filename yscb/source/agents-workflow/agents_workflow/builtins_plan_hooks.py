@@ -191,7 +191,7 @@ def run_prepare_discuss(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepar
     fname = f"discuss_{resolved}.md"
     file_uri = req.plan_dir.join(fname)
     if not ctx.vfs.exists(file_uri):
-        tmpl_uri = req.outputs[0].template if req.outputs else "template://discuss.tmpl.md"
+        tmpl_uri = req.outputs[0].template if req.outputs else "aw.template://discuss.tmpl.md"
         body = _read_template_or_fallback(
             ctx,
             tmpl_uri,
@@ -219,7 +219,7 @@ def run_check_discuss(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
                 PlanGateIssue(fname, "MISSING_FILE", f"Missing discuss file '{fname}'.", "Scaffold via aw.discuss prepare."),
             ),
         )
-    tpl_u = SemanticUri("template", "discuss.tmpl.md")
+    tpl_u = SemanticUri("aw.template", "discuss.tmpl.md")
     if ctx.vfs.exists(tpl_u):
         res = verify_markdown_document(
             ctx,
@@ -364,7 +364,7 @@ def run_check_revision(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult
         return PlanGateResult(status="NOT_STARTED", files=("revision_log.md",))
     text = ctx.vfs.read_text(rev_uri)
     warnings: tuple[PlanGateIssue, ...] = ()
-    tpl_u = SemanticUri("template", "revision_log.tmpl.md")
+    tpl_u = SemanticUri("aw.template", "revision_log.tmpl.md")
     if ctx.vfs.exists(tpl_u):
         md_res = verify_markdown_document(
             ctx,
@@ -426,7 +426,7 @@ def run_prepare_handoff(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepar
     key = f"{max_n + 1:02d}"
     h_uri = req.plan_dir.join("handoff.md")
     if not ctx.vfs.exists(h_uri):
-        tmpl_uri = req.outputs[0].template if req.outputs else "template://handoff.tmpl.md"
+        tmpl_uri = req.outputs[0].template if req.outputs else "aw.template://handoff.tmpl.md"
         body = _read_template_or_fallback(
             ctx,
             tmpl_uri,
@@ -457,7 +457,7 @@ def run_check_handoff(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
             files=("handoff.md",),
             issues=(PlanGateIssue("handoff.md", "EMPTY", "handoff.md cannot be empty.", "Write handoff context before pausing."),),
         )
-    tpl_u = SemanticUri("template", "handoff.tmpl.md")
+    tpl_u = SemanticUri("aw.template", "handoff.tmpl.md")
     if ctx.vfs.exists(tpl_u):
         res = verify_markdown_document(
             ctx,
@@ -622,7 +622,7 @@ def run_prepare_research(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepa
     if not ctx.vfs.exists(target_u):
         tpl = _read_template_or_fallback(
             ctx,
-            "template://RXX_research_report.tmpl.md",
+            "aw.template://RXX_research_report.tmpl.md",
             (
                 f"# 專題調研與分析報告：{topic}\n\n"
                 "> 狀態帳本：[plan.md](./plan.md)\n\n"
@@ -663,7 +663,7 @@ def _check_research_section(
                 PlanGateIssue(fname, "MISSING_FILE", f"Missing research file '{fname}'.", "Create the research report file."),
             ),
         )
-    tpl_u = SemanticUri("template", "RXX_research_report.tmpl.md")
+    tpl_u = SemanticUri("aw.template", "RXX_research_report.tmpl.md")
     is_conclude = section_hint.rstrip(".") == "3"
     if ctx.vfs.exists(tpl_u):
         res = verify_markdown_document(
@@ -1072,7 +1072,7 @@ def run_prepare_batch_plan(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPre
     fname = "batch_blueprint.md"
     bp_uri = req.plan_dir.join(fname)
     if not ctx.vfs.exists(bp_uri):
-        tmpl_uri = req.outputs[0].template if req.outputs else "template://batch_blueprint.tmpl.md"
+        tmpl_uri = req.outputs[0].template if req.outputs else "aw.template://batch_blueprint.tmpl.md"
         body = _read_template_or_fallback(
             ctx,
             tmpl_uri,
@@ -1105,7 +1105,7 @@ def _verify_batch_carrier_sections(
     doc_uri = plan_dir.join(fname)
     if not ctx.vfs.exists(doc_uri):
         return (PlanGateResult(status="NOT_STARTED", files=(fname,)), ("", "", "", ""), 0, ())
-    tpl_u = SemanticUri("template", template_name)
+    tpl_u = SemanticUri("aw.template", template_name)
     if ctx.vfs.exists(tpl_u):
         md_res = verify_markdown_document(
             ctx, VerifyMarkdownInput(file_uri=doc_uri, template_uri=tpl_u, check_portability=True)

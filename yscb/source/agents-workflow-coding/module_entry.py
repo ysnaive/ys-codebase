@@ -5,7 +5,9 @@ from __future__ import annotations
 from core.surface.sdk import DispatchMode, Module, ModuleEnv, SecurityTier, TaskContext, task
 from yscb.agents_workflow.sdk import PlanGateRequest, PlanGateResult
 from yscb.agents_workflow_coding.sdk import AwCodingConfig
+from yscb.knowledge_db.sdk import DocCheckHookRequest, DocCheckHookResult
 
+from agents_workflow_coding.doc_checkers import run_check_coding_docs
 from agents_workflow_coding.gates import (
     run_gate_iterate_dev,
     run_gate_p01,
@@ -75,3 +77,13 @@ class AgentsWorkflowCodingModule(Module):
     @task(name="gate_perf_review", summary="Verify code.perf-review perf_summary.md final regression evidence, gains summary, and §4 acceptance sign-off", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def gate_perf_review(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
         return run_gate_perf_review(ctx, req)
+
+    @task(
+        name="check_coding_docs",
+        summary="Verify formal module coding.overview READMEs have companion coding.spec documentation",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        lock=None,
+    )
+    def check_coding_docs(self, req: DocCheckHookRequest, ctx: TaskContext) -> DocCheckHookResult:
+        return run_check_coding_docs(ctx, req)

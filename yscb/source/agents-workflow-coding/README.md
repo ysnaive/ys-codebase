@@ -1,8 +1,8 @@
 # YS-Codebase `agents-workflow-coding` 2.0 Module
 
-Pure-stdlib Tier 0 software engineering workflow capability pack extending `agents-workflow` (`dependencies: agents-workflow >=2.0.0.0, ast >=2.0.0.0, core >=2.0.0.0`).
+Pure-stdlib Tier 0 software engineering workflow capability pack extending `agents-workflow` and `knowledge-db` (`dependencies: agents-workflow >=2.0.0.0, ast >=2.0.0.0, core >=2.0.0.0, knowledge-db >=2.0.0.0`).
 
-This module exposes no top-level CLI commands of its own. Instead, it contributes software engineering workflows, 11 pure-SDK plan gate tasks (invoked automatically by `yscb aw plan check`), 7 skills, 13 templates, `CodeQualityStandards.md`, and slot injections into `agents-workflow`.
+This module exposes no top-level CLI commands of its own. Instead, it contributes software engineering workflows, 11 pure-SDK plan gate tasks (invoked automatically by `yscb aw plan check`), 7 skills, 13 templates, `CodeQualityStandards.md`, 7 canonical `coding.*` documentation types + `check_coding_docs` checker (`contributes/knowledge-db.json`), and slot injections into `agents-workflow`.
 
 ## Workflows Included
 
@@ -26,7 +26,7 @@ Compiled and materialized to your active host targets via `yscb aw release`:
 | `workflow-code-iterate` | `workflow` | `hybrid` | Guided launcher for `code.iterate`. |
 | `workflow-code-perf-loop` | `workflow` | `hybrid` | Guided launcher for `code.perf-loop`. |
 
-In addition, `agents-workflow-coding` mounts coding-specific reference guides into core `agents-workflow` skills (`plan`, `auto`, and `standards-docs`).
+In addition, `agents-workflow-coding` mounts coding-specific reference guides into `agents-workflow` (`plan`, `auto`) and `knowledge-db` (`standards-docs`).
 
 ## Configuration (`config://agents-workflow-coding`)
 
@@ -39,7 +39,7 @@ Configured via `AwCodingConfig` (`yscb.agents_workflow_coding.sdk`):
 
 ## How It Extends `agents-workflow`
 
-- **Pure-SDK Plan Gates (`module_entry.py`)**: Registers 11 `[SAFE]` gate tasks (`gate_p01`–`gate_p07`, `gate_iterate_dev`, `gate_perf_preflight`, `gate_perf_run`, `gate_perf_review`) bound to each step in `contributes/agents-workflow.json`.
+- **Pure-SDK Plan Gates & Doc Checker (`module_entry.py`)**: Registers 11 `[SAFE]` gate tasks (`gate_p01`–`gate_p07`, `gate_iterate_dev`, `gate_perf_preflight`, `gate_perf_run`, `gate_perf_review`) bound to each step in `contributes/agents-workflow.json`, plus `check_coding_docs` (`lock=None`) contributed to `knowledge-db.checkers` alongside the 7 canonical `coding.*` `doc_types` (`coding.overview`, `coding.architecture`, `coding.spec`, `coding.design`, `coding.reference`, `coding.guide`, `coding.adr`).
 - **Custom Project Slots (`tokens`)**: Declares host-project extension slots (`CODE_P01_GUIDES`–`CODE_P07_GUIDES`, `CODE_ITERATE_GUIDES`, `CODE_PERF_LOOP_GUIDES`, `MANUAL_AST_TOOLS`, `MANUAL_AST_GUIDES`, `STANDARDS_TESTING_GUIDES`, `CODE_AUDIT_STANDARDS`, `TEST_AUDIT_STANDARDS`) that projects can populate in `config://agents-workflow/contribute.json`.
 - **Activation**: After installing `agents-workflow-coding`, run:
 

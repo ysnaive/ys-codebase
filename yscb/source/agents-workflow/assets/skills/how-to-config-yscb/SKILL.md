@@ -38,7 +38,7 @@ how-to-config-yscb 四步配置與健檢閉環：
    - `@{task}("agents-workflow.target_list")`（檢視已註冊與活躍之多宿主投影目標及其二層物化路徑）
    - `@{task}("agents-workflow.list_cmd") slots` 與 `@{task}("agents-workflow.list_cmd") skills`（確認可用插槽與存活技能）
 2. **探勘專案根目錄與 `.gitignore`**：辨識第一方工作空間（核心業務、驗證與文檔目錄）以及外部運行黑盒目錄；檢查 `.gitignore` 是否涵蓋 `config.local/`、`storage.local/` 與 `*.local.json`。
-3. **檢查第一方畫像與 `agents-workflow` 組態**：確認 `paths.{plans,archived,roadmap,docs}`、`skill_prefix` / `skill_postfix` 與 `release_targets`；僅於 `config://agents-workflow/contribute.json` 真實存在時才透過 `@{locale}("agent_tool.view_file")` 讀取檢查 `PROJECT_ROLE_AND_BOUNDARIES` 注入狀態（檔案尚未建立屬正常 `🟡 [未配置]`，切勿盲讀報錯）。
+3. **檢查第一方畫像與 `agents-workflow` 組態**：確認 `paths.{plans,archived,roadmap}`、`skill_prefix` / `skill_postfix` 與 `release_targets`；僅於 `config://agents-workflow/contribute.json` 真實存在時才透過 `@{locale}("agent_tool.view_file")` 讀取檢查 `PROJECT_ROLE_AND_BOUNDARIES` 注入狀態（檔案尚未建立屬正常 `🟡 [未配置]`，切勿盲讀報錯）。
 4. **執行已安裝模組組態健檢**：
 
 @{slot}("HOW_TO_CONFIG_MODULES")

@@ -1,6 +1,6 @@
 """Markdown CST structural verifier backing `AW_VERIFY_MARKDOWN_REF`.
 
-Validates plan artifacts against `template://*.tmpl.md` using AST 2.0 built-in `markdown`
+Validates plan artifacts against `aw.template://*.tmpl.md` using AST 2.0 built-in `markdown`
 regions and headings:
 - Immutable top metadata & absence of residual HTML comments / dynamic `[...]` placeholders
   outside fenced code blocks and inline code spans

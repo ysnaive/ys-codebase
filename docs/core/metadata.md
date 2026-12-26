@@ -1,5 +1,5 @@
 ---
-doc_type: "topic"
+doc_type: "coding.design"
 status: "active"
 source_paths:
   - "yscb/source/core/core/metadata/config"
@@ -11,7 +11,7 @@ related_docs:
   - "./filesystem.md"
   - "./packaging.md"
   - "../_project/ARCHITECTURE.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # `core.metadata`：強型別組態矩陣、智能快照與 Contributes 2.0 擴充引擎

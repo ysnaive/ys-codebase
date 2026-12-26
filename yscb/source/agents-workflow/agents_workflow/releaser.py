@@ -149,7 +149,7 @@ def _collect_source_uris(
         if tspec.dialect:
             uris.add(f"module://agents-workflow/locales/{tspec.dialect}.json")
         for ep in tspec.entries:
-            if not ep.source.startswith("standard://"):
+            if not ep.source.startswith("aw.standard://"):
                 uris.add(ep.source)
     _collect_vfs_files_safe(ctx, SemanticUri.parse("config://"), recursive=True, out=uris)
     try:
@@ -200,7 +200,6 @@ def _compute_meta_fingerprint(
                 "plans": str(aw_cfg.paths.plans),
                 "archived": str(aw_cfg.paths.archived),
                 "roadmap": str(aw_cfg.paths.roadmap),
-                "docs": str(aw_cfg.paths.docs),
             },
         },
         "skills": {

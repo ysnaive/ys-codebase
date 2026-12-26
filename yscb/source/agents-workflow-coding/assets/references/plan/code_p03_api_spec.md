@@ -12,7 +12,7 @@ code.p03 執行檢核表：
 
 ## 1. 產物載體與核心紅線
 
-- **載體**：逐項分檔寫 `P03_api_spec.md`（範本 `@{path}("template://P03_api_spec.tmpl.md")`）；連續推進寫 `P{XX}-{YY}_auto.md` `§3`。
+- **載體**：逐項分檔寫 `P03_api_spec.md`（範本 `@{path}("aw.template://P03_api_spec.tmpl.md")`）；連續推進寫 `P{XX}-{YY}_auto.md` `§3`。
 - **Signature-Only 鐵律**：`P03` 僅允許定義類別、DTO、函式簽名（完整 Type Hints）、前置／後置不變量與例外契約，**嚴禁在規格檔預先貼入函式內部實作程式碼本體**，防止浪費 Token 與規格和實作脫節。
 - **顯式例外契約**：必須明確宣告錯誤碼或自定義例外型別與觸發條件，嚴禁使用模糊泛型例外或設計靜默吞錯（Silent Catch）之契約。
 

@@ -543,14 +543,14 @@ class TestMacroParserLogic(LogicalTestFixture):
             self.assertEqual(mctx_bad.eff_skill_names, {"plan": "plan", "pinned": "pinned"})
 
             std_out = run_aw_list(_FakeCtx(AwConfig()), AwListInput(category="standards"))  # type: ignore[arg-type]
-            self.assertTrue(any("standard://Guide.md " in it for it in std_out.items), std_out.items)
+            self.assertTrue(any("aw.standard://Guide.md " in it for it in std_out.items), std_out.items)
             self.assertFalse(any(".md.md" in it for it in std_out.items), std_out.items)
-            self.assertTrue(any("standard://CustomStd.md " in it for it in std_out.items), std_out.items)
+            self.assertTrue(any("aw.standard://CustomStd.md " in it for it in std_out.items), std_out.items)
 
             tmpl_out = run_aw_list(_FakeCtx(AwConfig()), AwListInput(category="templates"))  # type: ignore[arg-type]
-            self.assertTrue(any("template://Plan.tmpl.md " in it for it in tmpl_out.items), tmpl_out.items)
+            self.assertTrue(any("aw.template://Plan.tmpl.md " in it for it in tmpl_out.items), tmpl_out.items)
             self.assertFalse(any(".tmpl.md.tmpl.md" in it for it in tmpl_out.items), tmpl_out.items)
-            self.assertTrue(any("template://CustomTmpl.tmpl.md " in it for it in tmpl_out.items), tmpl_out.items)
+            self.assertTrue(any("aw.template://CustomTmpl.tmpl.md " in it for it in tmpl_out.items), tmpl_out.items)
 
     def test_w8_non_cacheable_release_bypasses_short_circuit(self) -> None:
         """Verify W8-BUG-04: release_manifest with non_cacheable=True never short-circuits."""
@@ -593,7 +593,7 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
             "# Demo (`@{skill}(\"demo-skill\")`)\n"
             "Read [guide](./references/guide.md) using `@{locale}(\"agent_tool.view_file\")`.\n"
             "Run `python @{path}(\"skill://demo-skill/scripts/check.py\")`.\n"
-            "Spec: `@{path}(\"standard://AgentsStandards.md\")`.\n",
+            "Spec: `@{path}(\"aw.standard://AgentsStandards.md\")`.\n",
             encoding="utf-8",
         )
         (skill_dir / "references" / "guide.md").write_text("# Guide\nHello.\n", encoding="utf-8")

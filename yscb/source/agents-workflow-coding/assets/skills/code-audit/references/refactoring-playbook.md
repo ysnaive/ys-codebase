@@ -1,6 +1,6 @@
 # 無損重構實施指南與量化驗收表 (Refactoring Playbook)
 
-本指南供 @{skill}("code-audit") 結論獲開發者拍板並串接下游交付流（`aw.revision` / `code.full` / `aw.batch`）時按需載入。**`S1~S6` 六大無損法則、20% 差異不變量、DIM 防遞迴、集合唯讀保級與三大免拆守門之唯一真理定義於 `@{path}("standard://CodeQualityStandards.md")` §1 與 §3**，實施前必先精讀該標準。
+本指南供 @{skill}("code-audit") 結論獲開發者拍板並串接下游交付流（`aw.revision` / `code.full` / `aw.batch`）時按需載入。**`S1~S6` 六大無損法則、20% 差異不變量、DIM 防遞迴、集合唯讀保級與三大免拆守門之唯一真理定義於 `@{path}("aw.standard://CodeQualityStandards.md")` §1 與 §3**，實施前必先精讀該標準。
 
 ## 1. `D1~D5` → `S1~S6` 下游實施核對清單
 

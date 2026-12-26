@@ -6,7 +6,7 @@
 > **目標範疇**：[待填寫：涉及之抽象子系統、領域或模組邊界]  
 > **前置解鎖條件**：[待填寫：啟動所需前置條件；隨時可啟動填「無」]  
 
-> **路線圖流轉提示**：本檔存放於 `@{path}("workflow.roadmap://")/<topic>.md`；待前置條件成熟時，執行 `@{task}("agents-workflow.roadmap_promote") <topic>` 將提案晉升為正式開發計畫。
+> **路線圖流轉提示**：本檔存放於 `@{path}("aw.roadmap://")/<topic>.md`；待前置條件成熟時，執行 `@{task}("agents-workflow.roadmap_promote") <topic>` 將提案晉升為正式開發計畫。
 
 ---
 
