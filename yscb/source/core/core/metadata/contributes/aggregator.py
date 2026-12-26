@@ -1331,6 +1331,81 @@ def _ctb_validate_owner_space_spec_entry(
     return True
 
 
+def _ctb_filter_owner_spaces_point(
+    out_points: MutableJsonObject,
+    *,
+    owner: str,
+    severity: ValidationSeverity,
+    source_label: str,
+    issues: list[ValidationIssue],
+    strict: bool,
+    authorized_schemes: frozenset[str] = frozenset(),
+    initial_closure_source: Optional[Mapping[str, JsonValue]] = None,
+) -> None:
+    """入out_points與owner->校驗spaces條目與readonly閉包並依strict過濾->回None"""
+    spaces_raw = out_points.get("spaces")
+    if not isinstance(spaces_raw, Mapping):
+        return
+    kept_sp: dict[str, JsonValue] = {}
+    closure_nodes: dict[str, CtbSpaceClosureNode] = {}
+    if isinstance(initial_closure_source, Mapping):
+        for ex_k, ex_v in initial_closure_source.items():
+            if type(ex_k) is str and isinstance(ex_v, Mapping):
+                ex_node = _ctb_build_closure_node_from_raw(ex_v)
+                if ex_node is not None:
+                    closure_nodes[ex_k.split("/", 1)[-1] if "/" in ex_k else ex_k] = ex_node
+    ro_key: Optional[str] = None
+    dropped_sp = False
+    for sp_k, sp_v in spaces_raw.items():
+        if type(sp_k) is not str:
+            continue
+        if _ctb_validate_owner_space_spec_entry(
+            sp_k,
+            sp_v,
+            ctb_join_pointer("/spaces", sp_k),
+            owner=owner,
+            forbid_readonly=False,
+            severity=severity,
+            source_label=source_label,
+            issues=issues,
+            authorized_schemes=authorized_schemes,
+        ):
+            kept_sp[sp_k] = sp_v
+            if isinstance(sp_v, Mapping):
+                c_node = _ctb_build_closure_node_from_raw(sp_v)
+                short_k = sp_k.split("/", 1)[-1] if "/" in sp_k else sp_k
+                if c_node is not None:
+                    closure_nodes[short_k] = c_node
+                if short_k == "readonly":
+                    ro_key = sp_k
+        else:
+            dropped_sp = True
+    if ro_key is not None:
+        ro_err = ctb_audit_readonly_closure_nodes(
+            owner,
+            closure_nodes,
+            authorized_schemes=authorized_schemes,
+        )
+        if ro_err is not None:
+            issues.append(
+                ValidationIssue(
+                    severity=severity,
+                    source_label=source_label,
+                    json_pointer=ctb_join_pointer("/spaces", ro_key),
+                    message=ro_err,
+                )
+            )
+            kept_sp.pop(ro_key, None)
+            dropped_sp = True
+    if dropped_sp:
+        if strict:
+            out_points.pop("spaces", None)
+        elif kept_sp:
+            out_points["spaces"] = kept_sp
+        else:
+            out_points.pop("spaces", None)
+
+
 def _ctb_validate_core_builtin_extras(
     *,
     yscb_root: HostPath,
@@ -1579,65 +1654,20 @@ def _ctb_validate_core_builtin_extras(
                             )
                         )
     if donor_module is not None and donor_module != _CORE_TARGET_ID and "spaces" in out_points:
-        mod_spaces_raw = out_points.get("spaces")
-        if isinstance(mod_spaces_raw, Mapping):
-            kept_mod_sp: dict[str, JsonValue] = {}
-            mod_closure_nodes: dict[str, CtbSpaceClosureNode] = {}
-            mod_ro_key: Optional[str] = None
-            dropped_mod_sp = False
-            donor_auth_schemes = (
-                authorized_readonly_schemes.get(donor_module.value, frozenset())
-                if authorized_readonly_schemes is not None
-                else frozenset()
-            )
-            for sp_k, sp_v in mod_spaces_raw.items():
-                if type(sp_k) is not str:
-                    continue
-                if _ctb_validate_owner_space_spec_entry(
-                    sp_k,
-                    sp_v,
-                    ctb_join_pointer("/spaces", sp_k),
-                    owner=donor_module.value,
-                    forbid_readonly=False,
-                    severity=severity,
-                    source_label=source_label,
-                    issues=issues,
-                    authorized_schemes=donor_auth_schemes,
-                ):
-                    kept_mod_sp[sp_k] = sp_v
-                    if isinstance(sp_v, Mapping):
-                        c_node = _ctb_build_closure_node_from_raw(sp_v)
-                        short_k = sp_k.split("/", 1)[-1] if "/" in sp_k else sp_k
-                        if c_node is not None:
-                            mod_closure_nodes[short_k] = c_node
-                        if short_k == "readonly":
-                            mod_ro_key = sp_k
-                else:
-                    dropped_mod_sp = True
-            if mod_ro_key is not None:
-                ro_mod_err = ctb_audit_readonly_closure_nodes(
-                    donor_module.value,
-                    mod_closure_nodes,
-                    authorized_schemes=donor_auth_schemes,
-                )
-                if ro_mod_err is not None:
-                    issues.append(
-                        ValidationIssue(
-                            severity=severity,
-                            source_label=source_label,
-                            json_pointer=ctb_join_pointer("/spaces", mod_ro_key),
-                            message=ro_mod_err,
-                        )
-                    )
-                    kept_mod_sp.pop(mod_ro_key, None)
-                    dropped_mod_sp = True
-            if dropped_mod_sp:
-                if strict:
-                    out_points.pop("spaces", None)
-                elif kept_mod_sp:
-                    out_points["spaces"] = kept_mod_sp
-                else:
-                    out_points.pop("spaces", None)
+        donor_auth_schemes = (
+            authorized_readonly_schemes.get(donor_module.value, frozenset())
+            if authorized_readonly_schemes is not None
+            else frozenset()
+        )
+        _ctb_filter_owner_spaces_point(
+            out_points,
+            owner=donor_module.value,
+            severity=severity,
+            source_label=source_label,
+            issues=issues,
+            strict=strict,
+            authorized_schemes=donor_auth_schemes,
+        )
     elif is_project_override:
         if "locales" in out_points:
             issues.append(
@@ -1717,63 +1747,17 @@ def _ctb_validate_core_builtin_extras(
             else:
                 clean_bucket_ov.pop("locales", None)
 
-        proj_spaces_own = out_points.get("spaces")
-        if isinstance(proj_spaces_own, Mapping):
-            kept_proj_sp: dict[str, JsonValue] = {}
-            proj_closure_nodes: dict[str, CtbSpaceClosureNode] = {}
-            ex_sp_bucket = existing_merged.get("spaces") if isinstance(existing_merged, Mapping) else None
-            ex_proj_map = ex_sp_bucket.get("project") if isinstance(ex_sp_bucket, Mapping) else None
-            if isinstance(ex_proj_map, Mapping):
-                for ex_k, ex_v in ex_proj_map.items():
-                    if type(ex_k) is str and isinstance(ex_v, Mapping):
-                        ex_node = _ctb_build_closure_node_from_raw(ex_v)
-                        if ex_node is not None:
-                            proj_closure_nodes[ex_k.split("/", 1)[-1] if "/" in ex_k else ex_k] = ex_node
-            proj_ro_key: Optional[str] = None
-            dropped_proj_sp = False
-            for sp_k, sp_v in proj_spaces_own.items():
-                if type(sp_k) is not str:
-                    continue
-                if _ctb_validate_owner_space_spec_entry(
-                    sp_k,
-                    sp_v,
-                    ctb_join_pointer("/spaces", sp_k),
-                    owner="project",
-                    forbid_readonly=False,
-                    severity=severity,
-                    source_label=source_label,
-                    issues=issues,
-                ):
-                    kept_proj_sp[sp_k] = sp_v
-                    if isinstance(sp_v, Mapping):
-                        p_node = _ctb_build_closure_node_from_raw(sp_v)
-                        short_pk = sp_k.split("/", 1)[-1] if "/" in sp_k else sp_k
-                        if p_node is not None:
-                            proj_closure_nodes[short_pk] = p_node
-                        if short_pk == "readonly":
-                            proj_ro_key = sp_k
-                else:
-                    dropped_proj_sp = True
-            if proj_ro_key is not None:
-                ro_proj_err = ctb_audit_readonly_closure_nodes("project", proj_closure_nodes)
-                if ro_proj_err is not None:
-                    issues.append(
-                        ValidationIssue(
-                            severity=severity,
-                            source_label=source_label,
-                            json_pointer=ctb_join_pointer("/spaces", proj_ro_key),
-                            message=ro_proj_err,
-                        )
-                    )
-                    kept_proj_sp.pop(proj_ro_key, None)
-                    dropped_proj_sp = True
-            if dropped_proj_sp:
-                if strict:
-                    out_points.pop("spaces", None)
-                elif kept_proj_sp:
-                    out_points["spaces"] = kept_proj_sp
-                else:
-                    out_points.pop("spaces", None)
+        ex_sp_bucket = existing_merged.get("spaces") if isinstance(existing_merged, Mapping) else None
+        ex_proj_map = ex_sp_bucket.get("project") if isinstance(ex_sp_bucket, Mapping) else None
+        _ctb_filter_owner_spaces_point(
+            out_points,
+            owner="project",
+            severity=severity,
+            source_label=source_label,
+            issues=issues,
+            strict=strict,
+            initial_closure_source=ex_proj_map if isinstance(ex_proj_map, Mapping) else None,
+        )
 
         sp_bucket_ov = clean_bucket_ov.get("spaces")
         if sp_bucket_ov:

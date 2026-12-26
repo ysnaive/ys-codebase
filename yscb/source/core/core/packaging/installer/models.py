@@ -14,7 +14,7 @@ import re
 import stat
 import time
 from types import MappingProxyType
-from typing import BinaryIO, Final, Mapping, Optional, TypeVar
+from typing import BinaryIO, Callable, Final, Mapping, Optional, TypeVar
 import zipfile
 import zlib
 
@@ -867,7 +867,6 @@ def ins_verify_zip_archive(
     if expected_sha256 is not None:
         require_pure_str(expected_sha256, "expected_sha256")
 
-    raw_zip = str(zip_path)
     with ins_open_verified_zip_stream(zip_path) as raw_stream:
         if not ignore_sha256 and expected_sha256 is not None:
             exp_clean = expected_sha256.strip().lower()
@@ -906,34 +905,58 @@ def ins_verify_zip_archive(
                     f"SHA-256 mismatch for '{zip_path}': expected {exp_clean}, got {actual_sha}.",
                 )
 
-        try:
-            with zipfile.ZipFile(raw_stream, "r") as zf:
-                infos = zf.infolist()
-                if len(infos) > INS_MAX_ZIP_MEMBERS:
+        ins_stream_verified_zip_archive(
+            zip_path,
+            raw_stream,
+            error_context=f"Corrupted or invalid zip archive '{zip_path}'",
+        )
+
+
+def ins_stream_verified_zip_archive(
+    zip_path: HostPath,
+    raw_stream: BinaryIO,
+    *,
+    error_context: str,
+    on_dir: Optional[Callable[[tuple[str, ...]], None]] = None,
+    open_file_sink: Optional[Callable[[str, tuple[str, ...], int], BinaryIO]] = None,
+) -> None:
+    """入Zip與串流->驗成員數/碰撞/上限/壓縮比並選配寫入->拋PACKAGE_INTEGRITY_ERROR"""
+    raw_zip = str(zip_path)
+    try:
+        with zipfile.ZipFile(raw_stream, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > INS_MAX_ZIP_MEMBERS:
+                raise YscbError(
+                    ErrorCode.PACKAGE_INTEGRITY_ERROR,
+                    f"Zip archive '{zip_path}' contains {len(infos)} entries, exceeding {INS_MAX_ZIP_MEMBERS} limit.",
+                )
+            collision_tracker = InsZipPathCollisionTracker()
+            total_uncompressed = 0
+            for info in infos:
+                parts = ins_validate_zip_member_info(info, archive_label=raw_zip)
+                if not parts:
+                    continue
+                is_dir_entry = info.is_dir() or info.filename.endswith("/")
+                collision_tracker.register(
+                    parts,
+                    is_dir=is_dir_entry,
+                    raw_name=info.filename,
+                    archive_label=raw_zip,
+                )
+                if is_dir_entry:
+                    if on_dir is not None:
+                        on_dir(parts)
+                    continue
+                if info.file_size > INS_MAX_ZIP_SINGLE_BYTES:
                     raise YscbError(
                         ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                        f"Zip archive '{zip_path}' contains {len(infos)} entries, exceeding {INS_MAX_ZIP_MEMBERS} limit.",
+                        f"Zip entry {info.filename!r} in '{zip_path}' exceeds {INS_MAX_ZIP_SINGLE_BYTES} bytes limit.",
                     )
-                collision_tracker = InsZipPathCollisionTracker()
-                total_uncompressed = 0
-                for info in infos:
-                    parts = ins_validate_zip_member_info(info, archive_label=raw_zip)
-                    if not parts:
-                        continue
-                    is_dir_entry = info.is_dir() or info.filename.endswith("/")
-                    collision_tracker.register(
-                        parts,
-                        is_dir=is_dir_entry,
-                        raw_name=info.filename,
-                        archive_label=raw_zip,
-                    )
-                    if is_dir_entry:
-                        continue
-                    if info.file_size > INS_MAX_ZIP_SINGLE_BYTES:
-                        raise YscbError(
-                            ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                            f"Zip entry {info.filename!r} in '{zip_path}' exceeds {INS_MAX_ZIP_SINGLE_BYTES} bytes limit.",
-                        )
+                unix_mode = (info.external_attr >> 16) & 0xFFFF
+                out_f: Optional[BinaryIO] = (
+                    open_file_sink(info.filename, parts, unix_mode) if open_file_sink is not None else None
+                )
+                try:
                     entry_bytes = 0
                     with zf.open(info, "r") as zf_stream:
                         while True:
@@ -960,22 +983,27 @@ def ins_verify_zip_archive(
                                     ErrorCode.PACKAGE_INTEGRITY_ERROR,
                                     f"Zip entry {info.filename!r} in '{zip_path}' exceeded compression ratio limit ({INS_MAX_ZIP_COMPRESSION_RATIO}:1).",
                                 )
-        except YscbError:
-            raise
-        except (
-            zipfile.BadZipFile,
-            zipfile.LargeZipFile,
-            zlib.error,
-            EOFError,
-            OSError,
-            ValueError,
-            RuntimeError,
-            NotImplementedError,
-        ) as exc:
-            raise YscbError(
-                ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                f"Corrupted or invalid zip archive '{zip_path}': {safe_exception_summary(exc)}",
-            ) from exc
+                            if out_f is not None:
+                                out_f.write(chunk)
+                finally:
+                    if out_f is not None:
+                        out_f.close()
+    except YscbError:
+        raise
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        zlib.error,
+        EOFError,
+        OSError,
+        ValueError,
+        RuntimeError,
+        NotImplementedError,
+    ) as exc:
+        raise YscbError(
+            ErrorCode.PACKAGE_INTEGRITY_ERROR,
+            f"{error_context}: {safe_exception_summary(exc)}",
+        ) from exc
 
 
 def ins_peek_zip_manifest(

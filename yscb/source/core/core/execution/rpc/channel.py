@@ -1792,6 +1792,31 @@ def probe_daemon_endpoint(
     return info
 
 
+def _abort_if_cancelled_or_expired(
+    cancel_token: Optional[CancellationToken],
+    guard: DeadlineGuard,
+    timeout_ms: int,
+    cancel_msg: str,
+    *,
+    check_deadline: bool = True,
+) -> Optional[RemoteCallOutcome]:
+    """入取消權杖與期限守衛->依序檢查取消或逾時->中止回RemoteCallOutcome否則None"""
+    if cancel_token is not None and cancel_token.is_cancelled:
+        c_code = ErrorCode.TASK_PREEMPTED if cancel_token.is_preempted else ErrorCode.TASK_CANCELLED
+        return RemoteCallOutcome(
+            was_accepted=False,
+            error_code=c_code,
+            error_message=cancel_token.reason or cancel_msg,
+        )
+    if check_deadline and guard.deadline is not None and time.monotonic() >= guard.deadline:
+        return RemoteCallOutcome(
+            was_accepted=False,
+            error_code=ErrorCode.TASK_TIMEOUT,
+            error_message=f"RPC call timed out after {timeout_ms}ms.",
+        )
+    return None
+
+
 class PersistentRpcSession:
     """跨休眠停機自癒會話，_lock護代"""
 
@@ -1912,59 +1937,30 @@ class PersistentRpcSession:
                     RemoteCallOutcome(was_accepted=False, error_code=ErrorCode.TASK_TIMEOUT, error_message=exc.detail.message),
                     reached_any,
                 )
-            if cancel_token is not None and cancel_token.is_cancelled:
-                c_code = ErrorCode.TASK_PREEMPTED if cancel_token.is_preempted else ErrorCode.TASK_CANCELLED
-                return (
-                    RemoteCallOutcome(
-                        was_accepted=False,
-                        error_code=c_code,
-                        error_message=cancel_token.reason or "RPC call cancelled before connect.",
-                    ),
-                    reached_any,
-                )
+            aborted = _abort_if_cancelled_or_expired(
+                cancel_token,
+                guard,
+                timeout_ms,
+                "RPC call cancelled before connect.",
+                check_deadline=False,
+            )
+            if aborted is not None:
+                return (aborted, reached_any)
             ch = self._ensure_channel(guard=guard, cancel_token=cancel_token)
             if ch is None:
-                if cancel_token is not None and cancel_token.is_cancelled:
-                    c_code = ErrorCode.TASK_PREEMPTED if cancel_token.is_preempted else ErrorCode.TASK_CANCELLED
-                    return (
-                        RemoteCallOutcome(
-                            was_accepted=False,
-                            error_code=c_code,
-                            error_message=cancel_token.reason or "RPC call cancelled during connect.",
-                        ),
-                        reached_any,
-                    )
-                if guard.deadline is not None and time.monotonic() >= guard.deadline:
-                    return (
-                        RemoteCallOutcome(
-                            was_accepted=False,
-                            error_code=ErrorCode.TASK_TIMEOUT,
-                            error_message=f"RPC call timed out after {timeout_ms}ms.",
-                        ),
-                        reached_any,
-                    )
+                aborted = _abort_if_cancelled_or_expired(
+                    cancel_token, guard, timeout_ms, "RPC call cancelled during connect."
+                )
+                if aborted is not None:
+                    return (aborted, reached_any)
                 if attempt < 2 and self._can_retry_missing(guard, on_reconnect_wait):
                     attempt += 1
                     continue
-                if cancel_token is not None and cancel_token.is_cancelled:
-                    c_code = ErrorCode.TASK_PREEMPTED if cancel_token.is_preempted else ErrorCode.TASK_CANCELLED
-                    return (
-                        RemoteCallOutcome(
-                            was_accepted=False,
-                            error_code=c_code,
-                            error_message=cancel_token.reason or "RPC call cancelled.",
-                        ),
-                        reached_any,
-                    )
-                if guard.deadline is not None and time.monotonic() >= guard.deadline:
-                    return (
-                        RemoteCallOutcome(
-                            was_accepted=False,
-                            error_code=ErrorCode.TASK_TIMEOUT,
-                            error_message=f"RPC call timed out after {timeout_ms}ms.",
-                        ),
-                        reached_any,
-                    )
+                aborted = _abort_if_cancelled_or_expired(
+                    cancel_token, guard, timeout_ms, "RPC call cancelled."
+                )
+                if aborted is not None:
+                    return (aborted, reached_any)
                 return (
                     RemoteCallOutcome(
                         was_accepted=False,

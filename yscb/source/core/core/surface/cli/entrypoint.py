@@ -834,6 +834,45 @@ def _collect_dispatched_tasks_from_tree(
     return tuple(seen)
 
 
+def _emit_pre_dispatch_error(
+    host_dir: HostPath,
+    yscb_root: HostPath,
+    env_map: Mapping[str, str],
+    *,
+    eff_out: object,
+    eff_err: object,
+    json_mode: bool,
+    task_id_str: str,
+    argv_tuple: tuple[str, ...],
+    caller_mode_str: str,
+    caller_cwd: HostPath,
+    exit_code: int,
+    cli_entry_ns: int,
+    err_det: ErrorDetail,
+    human_text: str,
+    raw_approve_token: Optional[str] = None,
+) -> int:
+    """入錯誤詳情與輸出串流 -> 雙軌輸出並登錄派發前飛行日誌失敗紀錄 -> 回exit_code。"""
+    if json_mode:
+        _write_json_outcome(eff_out, TaskOutcome(ok=False, error=err_det))
+    else:
+        _safe_write_cli_stream(eff_err, human_text)
+    _record_pre_dispatch_failure(
+        host_dir,
+        yscb_root,
+        env_map,
+        task_id_str=task_id_str,
+        argv_tuple=argv_tuple,
+        caller_mode_str=caller_mode_str,
+        caller_cwd=caller_cwd,
+        exit_code=exit_code,
+        cli_entry_ns=cli_entry_ns,
+        err_det=err_det,
+        raw_approve_token=raw_approve_token,
+    )
+    return exit_code
+
+
 def _record_pre_dispatch_failure(
     host_dir: HostPath,
     yscb_root: HostPath,
@@ -1285,46 +1324,24 @@ def main(
             )
     except KeyboardInterrupt:
         pre_cancel_err = ErrorDetail(ErrorCode.TASK_CANCELLED, "Interrupted by SIGINT.", source_task="cli.parse")
-        if json_mode_requested:
-            _write_json_outcome(eff_out, TaskOutcome(ok=False, error=pre_cancel_err))
-        else:
-            _safe_write_cli_stream(eff_err, "Interrupted.\n")
-        _record_pre_dispatch_failure(
-            host_dir,
-            yscb_root,
-            env_map,
-            task_id_str="cli.parse",
-            argv_tuple=argv_tup,
-            caller_mode_str=caller_env.mode.value,
-            caller_cwd=eff_cwd,
-            exit_code=130,
-            cli_entry_ns=cli_entry_ns,
-            err_det=pre_cancel_err,
+        return _emit_pre_dispatch_error(
+            host_dir, yscb_root, env_map, eff_out=eff_out, eff_err=eff_err,
+            json_mode=json_mode_requested, task_id_str="cli.parse", argv_tuple=argv_tup,
+            caller_mode_str=caller_env.mode.value, caller_cwd=eff_cwd, exit_code=130,
+            cli_entry_ns=cli_entry_ns, err_det=pre_cancel_err, human_text="Interrupted.\n",
         )
-        return 130
     except YscbError as exc:
         err_det = exc.detail
-        code = _map_error_exit_code(err_det.code)
-        if json_mode_requested:
-            _write_json_outcome(eff_out, TaskOutcome(ok=False, error=err_det))
-        else:
-            err_msg = f"Error [{err_det.code.value}]: {err_det.message}\n"
-            if err_det.remediation:
-                err_msg += f"Hint: {err_det.remediation}\n"
-            _safe_write_cli_stream(eff_err, err_msg)
-        _record_pre_dispatch_failure(
-            host_dir,
-            yscb_root,
-            env_map,
-            task_id_str=err_det.source_task or "cli.parse",
-            argv_tuple=argv_tup,
-            caller_mode_str=caller_env.mode.value,
-            caller_cwd=eff_cwd,
-            exit_code=code,
-            cli_entry_ns=cli_entry_ns,
-            err_det=err_det,
+        err_msg = f"Error [{err_det.code.value}]: {err_det.message}\n"
+        if err_det.remediation:
+            err_msg += f"Hint: {err_det.remediation}\n"
+        return _emit_pre_dispatch_error(
+            host_dir, yscb_root, env_map, eff_out=eff_out, eff_err=eff_err,
+            json_mode=json_mode_requested, task_id_str=err_det.source_task or "cli.parse",
+            argv_tuple=argv_tup, caller_mode_str=caller_env.mode.value, caller_cwd=eff_cwd,
+            exit_code=_map_error_exit_code(err_det.code), cli_entry_ns=cli_entry_ns,
+            err_det=err_det, human_text=err_msg,
         )
-        return code
 
     if route.kind == CliRouteKind.HELP or route.task_entry is None:
         help_txt = HelpRenderer(caller_env.mode).render_node(route.node)
@@ -1404,47 +1421,25 @@ def main(
             "Interrupted by SIGINT.",
             source_task=task_entry.task_id.value,
         )
-        if flags.json_output or json_mode_requested:
-            _write_json_outcome(eff_out, TaskOutcome(ok=False, error=gate_cancel_err))
-        else:
-            _safe_write_cli_stream(eff_err, "Interrupted.\n")
-        _record_pre_dispatch_failure(
-            host_dir,
-            yscb_root,
-            env_map,
-            task_id_str=task_entry.task_id.value,
-            argv_tuple=argv_tup,
-            caller_mode_str=caller_env.mode.value,
-            caller_cwd=eff_cwd,
-            exit_code=130,
-            cli_entry_ns=cli_entry_ns,
-            err_det=gate_cancel_err,
+        return _emit_pre_dispatch_error(
+            host_dir, yscb_root, env_map, eff_out=eff_out, eff_err=eff_err,
+            json_mode=flags.json_output or json_mode_requested, task_id_str=task_entry.task_id.value,
+            argv_tuple=argv_tup, caller_mode_str=caller_env.mode.value, caller_cwd=eff_cwd,
+            exit_code=130, cli_entry_ns=cli_entry_ns, err_det=gate_cancel_err,
+            human_text="Interrupted.\n",
         )
-        return 130
     except YscbError as exc:
         err_det = exc.detail
-        code = _map_error_exit_code(err_det.code)
-        if flags.json_output or json_mode_requested:
-            _write_json_outcome(eff_out, TaskOutcome(ok=False, error=err_det))
-        else:
-            gate_msg = f"Error [{err_det.code.value}]: {err_det.message}\n"
-            if err_det.remediation:
-                gate_msg += f"Hint: {err_det.remediation}\n"
-            _safe_write_cli_stream(eff_err, gate_msg)
-        _record_pre_dispatch_failure(
-            host_dir,
-            yscb_root,
-            env_map,
-            task_id_str=task_entry.task_id.value,
-            argv_tuple=argv_tup,
-            caller_mode_str=caller_env.mode.value,
-            caller_cwd=eff_cwd,
-            exit_code=code,
-            cli_entry_ns=cli_entry_ns,
-            err_det=err_det,
-            raw_approve_token=flags.approve_token,
+        gate_msg = f"Error [{err_det.code.value}]: {err_det.message}\n"
+        if err_det.remediation:
+            gate_msg += f"Hint: {err_det.remediation}\n"
+        return _emit_pre_dispatch_error(
+            host_dir, yscb_root, env_map, eff_out=eff_out, eff_err=eff_err,
+            json_mode=flags.json_output or json_mode_requested, task_id_str=task_entry.task_id.value,
+            argv_tuple=argv_tup, caller_mode_str=caller_env.mode.value, caller_cwd=eff_cwd,
+            exit_code=_map_error_exit_code(err_det.code), cli_entry_ns=cli_entry_ns,
+            err_det=err_det, human_text=gate_msg, raw_approve_token=flags.approve_token,
         )
-        return code
 
     cancel_token = CancellationToken()
 

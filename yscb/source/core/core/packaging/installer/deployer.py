@@ -12,10 +12,8 @@ import py_compile
 import shutil
 import stat
 import threading
-from typing import Final, Mapping, Optional
+from typing import BinaryIO, Final, Mapping, Optional
 import warnings
-import zipfile
-import zlib
 
 from core.filesystem.fs import (
     MAX_JSON_FILE_BYTES,
@@ -43,13 +41,8 @@ from core.foundation.proc import is_process_alive
 from core.metadata.config import ConfigStore, ModuleManifest, extract_json_schema_defaults
 from core.packaging.installer.models import (
     INS_MAX_ZIP_ARCHIVE_BYTES,
-    INS_MAX_ZIP_COMPRESSION_RATIO,
-    INS_MAX_ZIP_MEMBERS,
-    INS_MAX_ZIP_SINGLE_BYTES,
     INS_MAX_ZIP_TOTAL_BYTES,
-    INS_ZIP_RATIO_CHECK_MIN_BYTES,
     IndexReleaseRecord,
-    InsZipPathCollisionTracker,
     PurgeLevel,
     ins_assert_not_reserved_module_id,
     ins_has_dependencies_override,
@@ -58,7 +51,7 @@ from core.packaging.installer.models import (
     ins_parse_manifest_dict,
     ins_rewrite_manifest_dependencies_json,
     ins_robust_rmtree,
-    ins_validate_zip_member_info,
+    ins_stream_verified_zip_archive,
     ins_verify_zip_archive,
 )
 
@@ -118,96 +111,41 @@ def _read_config_schema_defaults(staging_hp: HostPath) -> MutableJsonObject:
 
 def _extract_verified_zip_into_staging(zip_path: HostPath, staging_hp: HostPath) -> None:
     """入Zip/stage->禁連結解壓->拋錯"""
-    raw_zip = str(zip_path)
-    try:
-        with ins_open_verified_zip_stream(zip_path) as raw_stream, zipfile.ZipFile(raw_stream, "r") as zf:
-            infos = zf.infolist()
-            if len(infos) > INS_MAX_ZIP_MEMBERS:
-                raise YscbError(
-                    ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                    f"Zip archive '{zip_path}' exceeds {INS_MAX_ZIP_MEMBERS} entries limit.",
-                )
-            collision_tracker = InsZipPathCollisionTracker()
-            total_extracted = 0
-            for info in infos:
-                parts = ins_validate_zip_member_info(info, archive_label=raw_zip)
-                if not parts:
-                    continue
-                is_dir_entry = info.is_dir() or info.filename.endswith("/")
-                collision_tracker.register(
-                    parts,
-                    is_dir=is_dir_entry,
-                    raw_name=info.filename,
-                    archive_label=raw_zip,
-                )
-                dest_member = resolve_contained_subpath(staging_hp, *parts)
-                if is_dir_entry:
-                    os.makedirs(str(dest_member), exist_ok=True)
-                    assert_no_symlink_raw_path(str(dest_member))
-                    continue
-                if info.file_size > INS_MAX_ZIP_SINGLE_BYTES:
-                    raise YscbError(
-                        ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                        f"Zip entry '{info.filename}' exceeds {INS_MAX_ZIP_SINGLE_BYTES} bytes limit.",
-                    )
-                os.makedirs(str(dest_member.path.parent), exist_ok=True)
-                assert_no_symlink_raw_path(str(dest_member))
-                if os.path.lexists(str(dest_member)):
-                    raise YscbError(
-                        ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                        f"Duplicate zip entry '{info.filename}' in '{zip_path}'.",
-                    )
-                unix_mode = (info.external_attr >> 16) & 0xFFFF
-                file_mode = 0o755 if (not IS_WINDOWS and bool(unix_mode & 0o111)) else 0o644
-                fd = os.open(str(dest_member), _NOFOLLOW_EXCL_WRITE_FLAGS, file_mode)
+    def _on_dir(parts: tuple[str, ...]) -> None:
+        dest_member = resolve_contained_subpath(staging_hp, *parts)
+        os.makedirs(str(dest_member), exist_ok=True)
+        assert_no_symlink_raw_path(str(dest_member))
+
+    def _open_sink(filename: str, parts: tuple[str, ...], unix_mode: int) -> BinaryIO:
+        dest_member = resolve_contained_subpath(staging_hp, *parts)
+        os.makedirs(str(dest_member.path.parent), exist_ok=True)
+        assert_no_symlink_raw_path(str(dest_member))
+        if os.path.lexists(str(dest_member)):
+            raise YscbError(
+                ErrorCode.PACKAGE_INTEGRITY_ERROR,
+                f"Duplicate zip entry '{filename}' in '{zip_path}'.",
+            )
+        file_mode = 0o755 if (not IS_WINDOWS and bool(unix_mode & 0o111)) else 0o644
+        fd = os.open(str(dest_member), _NOFOLLOW_EXCL_WRITE_FLAGS, file_mode)
+        try:
+            if not IS_WINDOWS and file_mode == 0o755:
                 try:
-                    if not IS_WINDOWS and file_mode == 0o755:
-                        try:
-                            os.fchmod(fd, 0o755)
-                        except OSError:
-                            pass
-                    out_f = os.fdopen(fd, "wb")
-                except BaseException:
-                    os.close(fd)
-                    raise
-                file_extracted = 0
-                with out_f, zf.open(info, "r") as src_f:
-                    while True:
-                        chunk = src_f.read(65536)
-                        if not chunk:
-                            break
-                        file_extracted += len(chunk)
-                        total_extracted += len(chunk)
-                        if file_extracted > INS_MAX_ZIP_SINGLE_BYTES or total_extracted > INS_MAX_ZIP_TOTAL_BYTES:
-                            raise YscbError(
-                                ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                                f"Zip extraction exceeded uncompressed size limit in '{zip_path}'.",
-                            )
-                        if file_extracted >= INS_ZIP_RATIO_CHECK_MIN_BYTES and (
-                            info.compress_size <= 0
-                            or file_extracted > info.compress_size * INS_MAX_ZIP_COMPRESSION_RATIO
-                        ):
-                            raise YscbError(
-                                ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                                f"Zip entry '{info.filename}' in '{zip_path}' exceeded compression ratio limit.",
-                            )
-                        out_f.write(chunk)
-    except YscbError:
-        raise
-    except (
-        zipfile.BadZipFile,
-        zipfile.LargeZipFile,
-        zlib.error,
-        OSError,
-        EOFError,
-        ValueError,
-        RuntimeError,
-        NotImplementedError,
-    ) as exc:
-        raise YscbError(
-            ErrorCode.PACKAGE_INTEGRITY_ERROR,
-            f"Failed extracting '{zip_path}' into staging: {safe_exception_summary(exc)}",
-        ) from exc
+                    os.fchmod(fd, 0o755)
+                except OSError:
+                    pass
+            return os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    with ins_open_verified_zip_stream(zip_path) as raw_stream:
+        ins_stream_verified_zip_archive(
+            zip_path,
+            raw_stream,
+            error_context=f"Failed extracting '{zip_path}' into staging",
+            on_dir=_on_dir,
+            open_file_sink=_open_sink,
+        )
 
 
 def _strip_staging_templates_and_verify(staging_hp: HostPath) -> None:

@@ -785,6 +785,124 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             "degraded_module_count": len(self._container.degraded_modules),
         }
 
+    def _record_flight_start(
+        self,
+        *,
+        trace_id: str,
+        task_id: str,
+        exec_mode: str,
+        profiler: Profiler,
+        write_disk: bool,
+        record_ring: bool,
+        daily_module: str,
+        daily_message: str,
+    ) -> tuple[InvocationCorrelationContext, int]:
+        """入追蹤ID、剖析器與落盤旗標->建關聯上下文寫IN日誌並量測RSS->回(關聯, rss_kb)"""
+        router = self._flight_log_router
+        corr = InvocationCorrelationContext(
+            trace_id=trace_id,
+            task_id=task_id,
+            exec_mode=exec_mode,
+            daemon_boot_id=self._daemon_boot_id,
+            profiler=profiler,
+            flight_log_router=router,
+        )
+        if write_disk and router is not None:
+            in_ts, in_ms = _now_utc_and_epoch_ms()
+            router.record_daily(
+                DailyEventRecord(
+                    ts_utc=in_ts,
+                    epoch_ms=in_ms,
+                    kind="IN",
+                    trace_id=trace_id,
+                    daemon_boot_id=self._daemon_boot_id,
+                    pid=os.getpid(),
+                    exec_mode=exec_mode,
+                    module=daily_module,
+                    task_id=task_id,
+                    level=LogLevel.INFO,
+                    message=daily_message,
+                )
+            )
+        rss_before = read_process_rss_kb() if (write_disk or record_ring) else 0
+        return (corr, rss_before)
+
+    def _emit_execution_trace(
+        self,
+        *,
+        trace_id: str,
+        task_id: str,
+        caller_mode: str,
+        caller_cwd: str,
+        executed_hot: bool,
+        ok: bool,
+        err: Optional[ErrorDetail],
+        t0_ns: int,
+        rss_before: int,
+        mem_tracked: bool,
+        dispatched_tasks: tuple[str, ...],
+        profiler: Profiler,
+        record_ring: bool,
+        write_disk: bool,
+        exec_mode: str = "",
+        daily_out_module: str = "",
+        daily_out_message: str = "",
+    ) -> None:
+        """入執行結果與耗時起點->組裝ExecutionTraceRecord寫環形緩衝、OUT日誌與perf->回None"""
+        duration_ms = round(max(0.0, (time.perf_counter_ns() - t0_ns) / 1_000_000.0), 4)
+        rss_after = read_process_rss_kb()
+        out_ts, out_ms = _now_utc_and_epoch_ms()
+        exit_code = 0 if ok else 1
+        attach_diag = (not ok) or (duration_ms >= _resolve_slow_threshold_ms(self._opts.config_view, self._flight_log_router))
+        trace_rec = ExecutionTraceRecord(
+            ts_utc=out_ts,
+            epoch_ms=out_ms,
+            trace_id=trace_id,
+            daemon_boot_id=self._daemon_boot_id,
+            pid=os.getpid(),
+            task_id=task_id,
+            args=(),
+            caller_mode=caller_mode,
+            caller_cwd=caller_cwd,
+            executed_hot=executed_hot,
+            exit_code=exit_code,
+            ok=ok,
+            duration_ms=duration_ms,
+            rss_kb=rss_after,
+            rss_delta_kb=rss_after - rss_before,
+            mem_tracked=mem_tracked,
+            dispatched_tasks=dispatched_tasks,
+            profiler_tree=profiler.snapshot(),
+            error_code=err.code.value if err is not None else "",
+            error_detail=_redacted_error_detail_dict(err) if attach_diag else None,
+            runtime_snapshot=self._build_runtime_snapshot() if attach_diag else None,
+        )
+        ring = self._profiler_ring_buffer
+        if record_ring and ring is not None:
+            ring.record(trace_rec)
+        router = self._flight_log_router
+        if write_disk and router is not None and router.enabled:
+            if daily_out_module:
+                router.record_daily(
+                    DailyEventRecord(
+                        ts_utc=out_ts,
+                        epoch_ms=out_ms,
+                        kind="OUT",
+                        trace_id=trace_id,
+                        daemon_boot_id=self._daemon_boot_id,
+                        pid=os.getpid(),
+                        exec_mode=exec_mode,
+                        module=daily_out_module,
+                        task_id=task_id,
+                        level=LogLevel.INFO if ok else LogLevel.ERROR,
+                        ok=ok,
+                        duration_ms=duration_ms,
+                        exit_code=exit_code,
+                        message=err.message if err is not None else daily_out_message,
+                    )
+                )
+            router.record_perf(trace_rec)
+
     def _record_flight_completion(
         self,
         *,
@@ -801,9 +919,6 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         record_ring: bool,
     ) -> None:
         """入請求、耗時、RSS與結果->寫緩衝與日誌->回None"""
-        duration_ms = round(max(0.0, (time.perf_counter_ns() - t0_ns) / 1_000_000.0), 4)
-        rss_after = read_process_rss_kb()
-        out_ts, out_ms = _now_utc_and_epoch_ms()
         if raw_res is not None:
             ok = raw_res.outcome.ok
             err = raw_res.outcome.error
@@ -818,56 +933,25 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             )
             executed_hot = self._opts.is_daemon_host
             dispatched = (str(request.task_id),)
-        exit_code = 0 if ok else 1
-        err_code = err.code.value if err is not None else ""
-        attach_diag = (not ok) or (duration_ms >= _resolve_slow_threshold_ms(self._opts.config_view, self._flight_log_router))
-        trace_rec = ExecutionTraceRecord(
-            ts_utc=out_ts,
-            epoch_ms=out_ms,
+        self._emit_execution_trace(
             trace_id=eff_tree_id,
-            daemon_boot_id=self._daemon_boot_id,
-            pid=os.getpid(),
             task_id=str(request.task_id),
-            args=(),
             caller_mode=request.caller_surface.value,
             caller_cwd=str(request.caller_cwd),
             executed_hot=executed_hot,
-            exit_code=exit_code,
             ok=ok,
-            duration_ms=duration_ms,
-            rss_kb=rss_after,
-            rss_delta_kb=rss_after - rss_before,
+            err=err,
+            t0_ns=t0_ns,
+            rss_before=rss_before,
             mem_tracked=eff_profile_mem,
             dispatched_tasks=dispatched,
-            profiler_tree=active_prof.snapshot(),
-            error_code=err_code,
-            error_detail=_redacted_error_detail_dict(err) if attach_diag else None,
-            runtime_snapshot=self._build_runtime_snapshot() if attach_diag else None,
+            profiler=active_prof,
+            record_ring=record_ring,
+            write_disk=write_disk,
+            exec_mode=exec_mode,
+            daily_out_module=request.task_id.module_id.value,
+            daily_out_message=f"task_done:{request.task_id}",
         )
-        ring = self._profiler_ring_buffer
-        if record_ring and ring is not None:
-            ring.record(trace_rec)
-        router = self._flight_log_router
-        if write_disk and router is not None and router.enabled:
-            router.record_daily(
-                DailyEventRecord(
-                    ts_utc=out_ts,
-                    epoch_ms=out_ms,
-                    kind="OUT",
-                    trace_id=eff_tree_id,
-                    daemon_boot_id=self._daemon_boot_id,
-                    pid=os.getpid(),
-                    exec_mode=exec_mode,
-                    module=request.task_id.module_id.value,
-                    task_id=str(request.task_id),
-                    level=LogLevel.INFO if ok else LogLevel.ERROR,
-                    ok=ok,
-                    duration_ms=duration_ms,
-                    exit_code=exit_code,
-                    message=err.message if err is not None else f"task_done:{request.task_id}",
-                )
-            )
-            router.record_perf(trace_rec)
 
     def _invoke_raw(
         self, request: InvokeRequest, *, cancel_token: Optional[CancellationToken] = None,
@@ -894,32 +978,16 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         router = self._flight_log_router
         write_disk = owns_flight_disk and router is not None and router.enabled
         record_ring = is_top_level and self._profiler_ring_buffer is not None
-        corr = InvocationCorrelationContext(
+        corr, rss_before = self._record_flight_start(
             trace_id=eff_tree_id,
             task_id=str(request.task_id),
             exec_mode=exec_mode,
-            daemon_boot_id=self._daemon_boot_id,
             profiler=active_prof,
-            flight_log_router=router,
+            write_disk=write_disk,
+            record_ring=record_ring,
+            daily_module=request.task_id.module_id.value,
+            daily_message=f"task_start:{request.task_id}",
         )
-        if write_disk and router is not None:
-            in_ts, in_ms = _now_utc_and_epoch_ms()
-            router.record_daily(
-                DailyEventRecord(
-                    ts_utc=in_ts,
-                    epoch_ms=in_ms,
-                    kind="IN",
-                    trace_id=eff_tree_id,
-                    daemon_boot_id=self._daemon_boot_id,
-                    pid=os.getpid(),
-                    exec_mode=exec_mode,
-                    module=request.task_id.module_id.value,
-                    task_id=str(request.task_id),
-                    level=LogLevel.INFO,
-                    message=f"task_start:{request.task_id}",
-                )
-            )
-        rss_before = read_process_rss_kb() if (write_disk or record_ring) else 0
         eff_turn_guard = (
             turn_guard
             if turn_guard is not None
@@ -1319,32 +1387,16 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         router = self._flight_log_router
         write_disk = router is not None and router.enabled
         record_ring = self._profiler_ring_buffer is not None
-        corr = InvocationCorrelationContext(
+        corr, rss_before = self._record_flight_start(
             trace_id=tid,
             task_id=ev_label,
             exec_mode=exec_mode,
-            daemon_boot_id=self._daemon_boot_id,
             profiler=ev_prof,
-            flight_log_router=router,
+            write_disk=write_disk,
+            record_ring=record_ring,
+            daily_module=event_id.module_id.value,
+            daily_message=f"event_start:{event_id.value}",
         )
-        if write_disk and router is not None:
-            in_ts, in_ms = _now_utc_and_epoch_ms()
-            router.record_daily(
-                DailyEventRecord(
-                    ts_utc=in_ts,
-                    epoch_ms=in_ms,
-                    kind="IN",
-                    trace_id=tid,
-                    daemon_boot_id=self._daemon_boot_id,
-                    pid=os.getpid(),
-                    exec_mode=exec_mode,
-                    module=event_id.module_id.value,
-                    task_id=ev_label,
-                    level=LogLevel.INFO,
-                    message=f"event_start:{event_id.value}",
-                )
-            )
-        rss_before = read_process_rss_kb() if (write_disk or record_ring) else 0
         t0_ns = time.perf_counter_ns()
         report_out: Optional[TurnExecutionReport] = None
         try:
@@ -1362,61 +1414,31 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 detach_bg()
             turn_cg.close_all()
             if write_disk or record_ring:
-                ev_dur_ms = round(max(0.0, (time.perf_counter_ns() - t0_ns) / 1_000_000.0), 4)
-                ev_rss = read_process_rss_kb()
-                out_ts, out_ms = _now_utc_and_epoch_ms()
                 ev_err = (
                     (report_out.fatal_event_error or report_out.primary_result.error)
                     if report_out is not None
                     else None
                 )
                 ev_ok = report_out is not None and ev_err is None and report_out.primary_result.ok
-                ev_diag = (not ev_ok) or (ev_dur_ms >= _resolve_slow_threshold_ms(self._opts.config_view, self._flight_log_router))
-                ev_trace = ExecutionTraceRecord(
-                    ts_utc=out_ts,
-                    epoch_ms=out_ms,
+                self._emit_execution_trace(
                     trace_id=tid,
-                    daemon_boot_id=self._daemon_boot_id,
-                    pid=os.getpid(),
                     task_id=ev_label,
-                    args=(),
                     caller_mode="event",
                     caller_cwd=str(self._workspace_root),
                     executed_hot=self._opts.is_daemon_host,
-                    exit_code=0 if ev_ok else 1,
                     ok=ev_ok,
-                    duration_ms=ev_dur_ms,
-                    rss_kb=ev_rss,
-                    rss_delta_kb=ev_rss - rss_before,
+                    err=ev_err,
+                    t0_ns=t0_ns,
+                    rss_before=rss_before,
                     mem_tracked=False,
                     dispatched_tasks=(ev_label,),
-                    profiler_tree=ev_prof.snapshot(),
-                    error_code=ev_err.code.value if ev_err is not None else "",
-                    error_detail=_redacted_error_detail_dict(ev_err) if ev_diag else None,
-                    runtime_snapshot=self._build_runtime_snapshot() if ev_diag else None,
+                    profiler=ev_prof,
+                    record_ring=record_ring,
+                    write_disk=write_disk,
+                    exec_mode=exec_mode,
+                    daily_out_module=event_id.module_id.value,
+                    daily_out_message=f"event_done:{event_id.value}",
                 )
-                if record_ring and self._profiler_ring_buffer is not None:
-                    self._profiler_ring_buffer.record(ev_trace)
-                if write_disk and router is not None:
-                    router.record_daily(
-                        DailyEventRecord(
-                            ts_utc=out_ts,
-                            epoch_ms=out_ms,
-                            kind="OUT",
-                            trace_id=tid,
-                            daemon_boot_id=self._daemon_boot_id,
-                            pid=os.getpid(),
-                            exec_mode=exec_mode,
-                            module=event_id.module_id.value,
-                            task_id=ev_label,
-                            level=LogLevel.INFO if ev_ok else LogLevel.ERROR,
-                            ok=ev_ok,
-                            duration_ms=ev_dur_ms,
-                            exit_code=0 if ev_ok else 1,
-                            message=ev_err.message if ev_err is not None else f"event_done:{event_id.value}",
-                        )
-                    )
-                    router.record_perf(ev_trace)
     def cancel_all_active_turns(self, reason: str = "Forced shutdown") -> None:
         """入原因->強排空取消回合->回None"""
         require_pure_str(reason, "reason")
@@ -1543,27 +1565,24 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 detach_bg()
             turn_cg.close_all()
             if write_disk or record_ring:
-                ev_dur_ms = round(max(0.0, (time.perf_counter_ns() - t0_ns) / 1_000_000.0), 4)
-                ev_rss = read_process_rss_kb()
-                out_ts, out_ms = _now_utc_and_epoch_ms()
                 ev_err = (report_out.fatal_event_error or report_out.primary_result.error) if report_out is not None else None
                 ev_ok = report_out is not None and ev_err is None and report_out.primary_result.ok
-                ev_diag = (not ev_ok) or (ev_dur_ms >= _resolve_slow_threshold_ms(self._opts.config_view, self._flight_log_router))
-                ev_trace = ExecutionTraceRecord(
-                    ts_utc=out_ts, epoch_ms=out_ms, trace_id=tid, daemon_boot_id=self._daemon_boot_id,
-                    pid=os.getpid(), task_id=ev_label, args=(), caller_mode="event",
-                    caller_cwd=str(self._workspace_root), executed_hot=True,
-                    exit_code=0 if ev_ok else 1, ok=ev_ok, duration_ms=ev_dur_ms,
-                    rss_kb=ev_rss, rss_delta_kb=ev_rss - rss_before, mem_tracked=False,
-                    dispatched_tasks=(str(batch.target_task_id),), profiler_tree=ev_prof.snapshot(),
-                    error_code=ev_err.code.value if ev_err is not None else "",
-                    error_detail=_redacted_error_detail_dict(ev_err) if ev_diag else None,
-                    runtime_snapshot=self._build_runtime_snapshot() if ev_diag else None,
+                self._emit_execution_trace(
+                    trace_id=tid,
+                    task_id=ev_label,
+                    caller_mode="event",
+                    caller_cwd=str(self._workspace_root),
+                    executed_hot=True,
+                    ok=ev_ok,
+                    err=ev_err,
+                    t0_ns=t0_ns,
+                    rss_before=rss_before,
+                    mem_tracked=False,
+                    dispatched_tasks=(str(batch.target_task_id),),
+                    profiler=ev_prof,
+                    record_ring=record_ring,
+                    write_disk=write_disk,
                 )
-                if record_ring and self._profiler_ring_buffer is not None:
-                    self._profiler_ring_buffer.record(ev_trace)
-                if write_disk and router is not None:
-                    router.record_perf(ev_trace)
 
     def shutdown(self, grace_ms: int = 3000) -> tuple[ErrorDetail, ...]:
         """入毫秒->排空停池卸模->回診斷元組"""
