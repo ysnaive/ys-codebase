@@ -16,18 +16,20 @@ import uuid
 from core.execution.event import RawEventRecord
 from core.execution.lifecycle import TurnKind, TurnScope
 from core.execution.rpc import InboundCallHandler
-from core.execution.runtime.contracts import (
+from core.execution.runtime.cli_contracts import (
     MODULES_DIRNAME,
-    CallPropagationContext,
     ClientRoutingPolicy,
+    ExecutionPriority,
+)
+from core.execution.runtime.contracts import (
     EnvLeaseAcquireFn,
     EnvTouchUsedFn,
-    ExecutionPriority,
     ModuleDescriptor,
     ModuleProviderPort,
     ModuleRuntimeServices,
     YscbModule,
 )
+from core.execution.runtime.daemon_wire import CallPropagationContext
 from core.execution.runtime.coordinator import PriorityHandle
 from core.execution.runtime.module_slot import LocalModuleSlotRegistry, ProtectedModuleLoader
 from core.execution.runtime.context_vars import InvocationCorrelationContext

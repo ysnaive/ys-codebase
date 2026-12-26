@@ -23,13 +23,15 @@ import uuid
 from core.execution.lifecycle import LifoResourceStack
 from core.execution.rpc import FrameKind, InboundCallHandler, MultiplexedChannel, RemoteCallOutcome, accept_worker_handshake, bind_loopback_ephemeral
 from pathlib import Path
-from core.execution.runtime.contracts import (
-    sanitize_caller_env,
+from core.execution.runtime.cli_contracts import (
     DEFAULT_CACHE_DIRNAME,
     WORKER_AUTH_ENV_KEY,
+    ExecutionPriority,
+    sanitize_caller_env,
+)
+from core.execution.runtime.contracts import (
     EnvLeaseAcquireFn,
     EnvTouchUsedFn,
-    ExecutionPriority,
     ModuleDescriptor,
     WorkerProcessSnapshot,
     WorkerRecycleRecord,

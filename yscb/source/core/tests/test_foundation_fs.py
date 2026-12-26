@@ -2768,7 +2768,7 @@ class TestFoundationFs(LogicalTestFixture):
 
 
 def _verify_task04_proc_memory_agent_model_and_vfs_executable(base_root: Path) -> None:
-    from core.execution.runtime.contracts import _ALLOWED_ENV_EXACT, sanitize_caller_env
+    from core.execution.runtime.cli_contracts import _ALLOWED_ENV_EXACT, sanitize_caller_env
     from core.filesystem.fs import atomic_write_bytes
     from core.filesystem.vfs import ReadonlyPolicy, UriMountTable, VfsHub, build_standard_mount_rules
     from core.foundation import (

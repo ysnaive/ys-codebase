@@ -28,19 +28,21 @@ import uuid
 
 from core.execution.event import CausalLineage, EventMetadata, TaskLocalOutbox
 from core.execution.lifecycle import ContainerState, LifoResourceStack, WorkerContainerLifecycle
-from core.execution.runtime.contracts import (
-    MODULES_DIRNAME,
+from core.execution.runtime.cli_contracts import (
     CORE_MODULE_ID,
-    BoundTask,
+    MODULES_DIRNAME,
     ClientRoutingPolicy,
     Empty,
     ExecutionPriority,
+    TaskOutcome,
+    TaskRouteSpec,
+)
+from core.execution.runtime.contracts import (
+    BoundTask,
     ModuleDescriptor,
     ModuleRuntimeServices,
     TaskContext,
-    TaskOutcome,
     TaskRef,
-    TaskRouteSpec,
     YscbModule,
     YscbModuleConvertible,
     decode_outcome_as,

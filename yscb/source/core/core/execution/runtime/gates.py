@@ -16,11 +16,14 @@ from typing import Callable, Iterator, Optional, Sequence
 import weakref
 
 from core.execution.lifecycle import ColdTurnRunner, StepExecutionResult, TurnEngine, TurnExecutionReport, TurnScope
-from core.execution.runtime.contracts import (
-    INSTALLER_LOCK_FILENAME, LOCKS_SUBDIR, CallPropagationContext, CallerSurface, ClientRoutingPolicy, CORE_MODULE_ID, ConfigViewPort,
-    DispatchMode, ExecutionPriority, InvokeRequest, ModuleDescriptor, SecurityTier,
-    SelfMutationScope, TaskExposure, TaskRouteSpec, WATCHER_TASK_ID,
+from core.execution.runtime.cli_contracts import (
+    CORE_MODULE_ID, LOCKS_SUBDIR, CallerSurface, ClientRoutingPolicy, DispatchMode, ExecutionPriority,
+    SecurityTier, SelfMutationScope, TaskExposure, TaskRouteSpec,
 )
+from core.execution.runtime.contracts import (
+    INSTALLER_LOCK_FILENAME, WATCHER_TASK_ID, ConfigViewPort, ModuleDescriptor,
+)
+from core.execution.runtime.daemon_wire import CallPropagationContext, InvokeRequest
 from core.execution.runtime.coordinator import ResourceCoordinator
 from core.execution.runtime.context_vars import resolve_active_call_tree_id
 from core.execution.runtime.worker_pool import tier1_group_key_for

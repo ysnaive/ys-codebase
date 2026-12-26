@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Callable, Final, Generic, Iterator, Optional, Sequence, TypeVar
 
-from core.execution.runtime.contracts import DEFAULT_CACHE_DIRNAME, LOCKS_SUBDIR, ConcurrencyMode, ExecutionPriority
+from core.execution.runtime.cli_contracts import DEFAULT_CACHE_DIRNAME, LOCKS_SUBDIR, ConcurrencyMode, ExecutionPriority
 from core.execution.runtime.context_vars import resolve_active_profiler
 from core.filesystem.fs import FileLock, resolve_contained_subpath
 from core.foundation.errors import ErrorCode, YscbError

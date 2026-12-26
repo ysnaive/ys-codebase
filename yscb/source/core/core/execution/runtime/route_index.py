@@ -11,14 +11,16 @@ from types import MappingProxyType
 from typing import Mapping, Optional, Sequence, Callable
 
 from core.execution.lifecycle import ContainerState, LifoResourceStack, WorkerContainerLifecycle
-from core.execution.runtime.contracts import (
-    INSTALLER_LOCK_FILENAME,
+from core.execution.runtime.cli_contracts import (
     LOCKS_SUBDIR,
     MODULES_DIRNAME,
-    ModuleDescriptor,
-    ModuleProviderPort,
     SubscriptionRouteSpec,
     TaskRouteSpec,
+)
+from core.execution.runtime.contracts import (
+    INSTALLER_LOCK_FILENAME,
+    ModuleDescriptor,
+    ModuleProviderPort,
     YscbModule,
 )
 from core.execution.runtime.gates import LifecycleReloadGate

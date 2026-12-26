@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 import threading
 from typing import Callable, ClassVar, Iterator, Mapping, Optional
 
-from core.execution.runtime.contracts import ModuleRuntimeServices
+import core.execution.runtime as _rt
 from core.foundation import FlightLogRouter, HostPath, ModuleId, NullProfiler, Profiler
 
 
@@ -32,7 +32,7 @@ class _ActiveServicesEntry:
 
     workspace_root: HostPath
     module_id: ModuleId
-    loader: Callable[[], ModuleRuntimeServices]
+    loader: Callable[[], _rt.ModuleRuntimeServices]
 
 
 class _ActiveServicesTls(threading.local):
@@ -91,7 +91,7 @@ class _ActiveServicesHolder:
 
 
 @contextmanager
-def active_module_services_scope(services: ModuleRuntimeServices) -> Iterator[None]:
+def active_module_services_scope(services: _rt.ModuleRuntimeServices) -> Iterator[None]:
     """入ModuleRuntimeServices -> 壓入當前執行緒活躍服務棧並於finally彈出（無I/O） -> 產出上下文範圍。"""
     _ActiveServicesHolder.stack().append(
         _ActiveServicesEntry(services.workspace_root, services.module_id, lambda: services)
@@ -106,7 +106,7 @@ def active_module_services_scope(services: ModuleRuntimeServices) -> Iterator[No
 def active_lazy_module_services_scope(
     workspace_root: HostPath,
     module_id: ModuleId,
-    loader: Callable[[], ModuleRuntimeServices],
+    loader: Callable[[], _rt.ModuleRuntimeServices],
 ) -> Iterator[None]:
     """入倉根、ModuleId與惰性loader -> 壓入按需載入服務項至TLS棧並於finally彈出 -> 產出上下文範圍。"""
     _ActiveServicesHolder.stack().append(_ActiveServicesEntry(workspace_root, module_id, loader))

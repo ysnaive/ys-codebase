@@ -24,13 +24,15 @@ from core.execution.rpc import (
     RpcEndpointInfo,
     connect_and_handshake,
 )
-from core.execution.runtime.contracts import (
+from core.execution.runtime.cli_contracts import (
     WORKER_AUTH_ENV_KEY,
     ClientRoutingPolicy,
     ExecutionPriority,
+    TaskOutcome,
+)
+from core.execution.runtime.contracts import (
     ModuleDescriptor,
     ModuleRuntimeServices,
-    TaskOutcome,
 )
 from core.execution.runtime.module_slot import (
     LocalModuleSlotRegistry,

@@ -23,12 +23,19 @@ from core.execution.lifecycle import (
     TurnKind, TurnScope, WorkerContainerLifecycle,
 )
 from core.execution.rpc import DaemonConnectionConfig, PersistentRpcSession, call_ephemeral_daemon_rpc
+from core.execution.runtime.cli_contracts import (
+    CORE_MODULE_ID, MODULES_DIRNAME,
+    CallerSurface, ClientRoutingPolicy, ConcurrencyMode, DispatchMode, ExecutionPriority,
+    SelfMutationScope, TaskOutcome, TaskRouteSpec, sanitize_caller_env,
+)
 from core.execution.runtime.contracts import (
-    CONFIG_CHANGED_EVENT_ID, CORE_MODULE_ID, MODULES_DIRNAME, WATCHER_TASK_ID,
-    CallPropagationContext, CallerSurface, ClientRoutingPolicy, ConcurrencyMode, ConfigViewPort,
-    DaemonSpawner, DeferredBackgroundEventScheduler, DeferredBackgroundSubscriberBatch, DispatchMode, EnvLeaseAcquireFn, EnvTouchUsedFn, ExecutionPriority, InvokeRequest, ModuleDescriptor,
-    ModuleProviderPort, ModuleRuntimeServices, SelfMutationScope, TaskMetadata, TaskOutcome, TaskRouteSpec,
-    Tier1WorkerPool, YscbModule, decode_outcome_as, sanitize_caller_env,
+    CONFIG_CHANGED_EVENT_ID, WATCHER_TASK_ID,
+    ConfigViewPort, DaemonSpawner, DeferredBackgroundEventScheduler, DeferredBackgroundSubscriberBatch,
+    EnvLeaseAcquireFn, EnvTouchUsedFn, ModuleDescriptor, ModuleProviderPort, ModuleRuntimeServices,
+    TaskMetadata, Tier1WorkerPool, YscbModule, decode_outcome_as,
+)
+from core.execution.runtime.daemon_wire import (
+    CallPropagationContext, DaemonRpcInvokeEnvelope, DaemonRpcInvokeReply, InvokeRequest,
 )
 from core.execution.runtime.coordinator import (
     CoordinatedExecution, PriorityHandle, ResourceAcquireSpec, ResourceCoordinator, SharedCancelGroup,
@@ -67,7 +74,7 @@ from core.execution.runtime.step_host import (
 )
 from core.execution.runtime.turn_session import ActiveStepBinding, ActiveTurnSession, TurnSessionRegistry, merge_deadlines
 from core.execution.runtime.wire import (
-    DaemonRpcInvokeEnvelope, DaemonRpcInvokeReply, ModuleSdkCatalogEntry, WorkerCallbackEnvelope, WorkerCallbackKind,
+    ModuleSdkCatalogEntry, WorkerCallbackEnvelope, WorkerCallbackKind,
     WorkerCallbackReply, WorkerWarmupReply,
 )
 from core.execution.runtime.worker_pool import HotWorkerPool, PoolHostCallbacks, RetiringGroupBusyError, tier1_group_key_for

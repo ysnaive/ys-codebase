@@ -10,52 +10,25 @@ from enum import Enum
 from typing import Mapping, Optional, Sequence
 
 from core.execution.event import CausalLineage, RawEventRecord
-from core.execution.runtime.contracts import (
+from core.execution.runtime.cli_contracts import (
     CORE_MODULE_ID,
-    validate_host_task_pairs,
-    CallPropagationContext,
-    CallerSurface,
     ClientRoutingPolicy,
     ExecutionPriority,
-    ModuleDescriptor,
 )
-from core.foundation.errors import ErrorDetail, safe_exception_summary
+from core.execution.runtime.contracts import ModuleDescriptor
+from core.execution.runtime.daemon_wire import (
+    CallPropagationContext,
+    _sanitize_profiler_tree_wire,
+)
+from core.foundation.errors import ErrorDetail
 from core.foundation.primitives import (
-    MAX_USER_JSON_DEPTH,
     EventId,
     HostPath,
     JsonObject,
     JsonValue,
     ModuleId,
-    MutableJsonObject,
     TaskId,
-    require_pure_bool,
-    require_typed_tuple,
-    validate_wire_json_object,
 )
-from core.foundation.profiler import ProfilerNodeSnapshot, decode_profiler_snapshot
-
-
-def _snapshot_to_wire_dict(snap: ProfilerNodeSnapshot) -> MutableJsonObject:
-    """入快照->遞迴轉字典->回字典"""
-    return {
-        "name": snap.name,
-        "self_ms": snap.self_ms,
-        "total_ms": snap.total_ms,
-        "calls": snap.calls,
-        "alloc_kb": snap.alloc_kb,
-        "callers": list(snap.callers),
-        "children": [_snapshot_to_wire_dict(ch) for ch in snap.children],
-    }
-
-
-def _sanitize_profiler_tree_wire(raw: Optional[JsonValue]) -> Optional[JsonValue]:
-    """入原樹->解碼重轉->回樹或None"""
-    if raw is None:
-        return None
-    # Why: 跨IPC剖析樹先清洗防污染宿主。
-    decoded = decode_profiler_snapshot(raw)
-    return _snapshot_to_wire_dict(decoded) if decoded is not None else None
 
 
 class WorkerCommandKind(Enum):
@@ -258,82 +231,3 @@ class WorkerCallbackReply:
     teardown_diagnostics: tuple[ErrorDetail, ...] = ()
     executed_hot: bool = False
     fatal_abort_turn: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class DaemonRpcInvokeEnvelope:
-    """凍結Client發Daemon請求信封"""
-
-    task_id: TaskId
-    raw_input: JsonObject
-    workspace_root: HostPath
-    caller_cwd: HostPath
-    caller_env: Mapping[str, str] = field(default_factory=dict)
-    caller_surface: CallerSurface = CallerSurface.SDK
-    priority: ExecutionPriority = ExecutionPriority.FOREGROUND
-    approval_scope: frozenset[TaskId] = frozenset()
-    allow_conditional: bool = True
-    timeout_ms: Optional[int] = None
-    propagation: CallPropagationContext = field(default_factory=CallPropagationContext)
-    client_owns_flight_logs: bool = False
-    include_presentation: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class DaemonRpcInvokeReply:
-    """凍結Daemon結果、軌跡與診斷信封"""
-
-    ok: bool
-    raw_value: JsonValue = None
-    error: Optional[ErrorDetail] = None
-    event_diagnostics: tuple[ErrorDetail, ...] = ()
-    teardown_diagnostics: tuple[ErrorDetail, ...] = ()
-    invoked_tasks: tuple[tuple[HostPath, TaskId], ...] = ()
-    profiler_tree: Optional[JsonValue] = None
-    rendered_text: Optional[str] = None
-    exit_code: Optional[int] = None
-
-    def __post_init__(self) -> None:
-        """入欄位->強驗型別深度淨樹->過或拋"""
-        require_pure_bool(self.ok, "DaemonRpcInvokeReply.ok")
-        if self.error is not None and not isinstance(self.error, ErrorDetail):
-            raise ValueError("DaemonRpcInvokeReply.error must be ErrorDetail or None.")
-        if self.rendered_text is not None and type(self.rendered_text) is not str:
-            raise ValueError("DaemonRpcInvokeReply.rendered_text must be str or None.")
-        if self.exit_code is not None and type(self.exit_code) is not int:
-            raise ValueError("DaemonRpcInvokeReply.exit_code must be int or None.")
-        rv = self.raw_value
-        if rv is not None:
-            rv_t = type(rv)
-            if rv_t is bool:
-                pass
-            elif rv_t is str:
-                if not rv.isascii():
-                    try:
-                        rv.encode("utf-8")
-                    except UnicodeEncodeError as exc:
-                        raise ValueError(safe_exception_summary(exc)) from exc
-            elif rv_t is int or rv_t is float:
-                try:
-                    validate_wire_json_object(
-                        {"v": rv},
-                        max_depth=2,
-                        label="DaemonRpcInvokeReply.raw_value",
-                    )
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(safe_exception_summary(exc)) from exc
-            else:
-                try:
-                    # Why: 攔截超深非法JSON護IPC邊界。
-                    validate_wire_json_object(
-                        {"v": rv},
-                        max_depth=MAX_USER_JSON_DEPTH + 1,
-                        label="DaemonRpcInvokeReply.raw_value",
-                    )
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(safe_exception_summary(exc)) from exc
-        object.__setattr__(self, "event_diagnostics", require_typed_tuple(self.event_diagnostics, ErrorDetail, "event_diagnostics"))
-        object.__setattr__(self, "teardown_diagnostics", require_typed_tuple(self.teardown_diagnostics, ErrorDetail, "teardown_diagnostics"))
-        object.__setattr__(self, "invoked_tasks", validate_host_task_pairs(self.invoked_tasks, "DaemonRpcInvokeReply.invoked_tasks"))
-        if self.profiler_tree is not None:
-            object.__setattr__(self, "profiler_tree", _sanitize_profiler_tree_wire(self.profiler_tree))

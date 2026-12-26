@@ -12,7 +12,6 @@ import stat
 from types import MappingProxyType
 from typing import Final, Mapping, Optional, Sequence
 
-import core.execution.event as _event
 from core.execution.runtime import (
     CORE_MODULE_ID,
     CliBindingSpec,
@@ -303,7 +302,15 @@ class CliSubscriptionSpec:
             raise ValueError(f"CliSubscriptionSpec.event_id must be EventId, got {self.event_id!r}")
         require_pure_bool(self.background_only, "CliSubscriptionSpec.background_only")
         if self.payload_filter is not None:
-            object.__setattr__(self, "payload_filter", _event.normalize_payload_filter(self.payload_filter))
+            object.__setattr__(
+                self,
+                "payload_filter",
+                SubscriptionRouteSpec(
+                    event_id=self.event_id,
+                    payload_filter=self.payload_filter,
+                    background_only=self.background_only,
+                ).payload_filter,
+            )
 
     def to_json_dict(self) -> JsonObject:
         """入self -> 將事件ID、負載過濾與背景旗標轉為純JSON字典（無I/O） -> 回JsonObject。"""

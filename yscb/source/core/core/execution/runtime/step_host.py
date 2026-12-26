@@ -15,9 +15,11 @@ from core.execution.lifecycle import (
     StepExecutionResult, TurnExecutionReport, TurnKind, TurnScope, WorkerContainerLifecycle,
 )
 from core.execution.rpc import InboundCallHandler, RemoteCallOutcome
-from core.execution.runtime.contracts import (
-    CORE_MODULE_ID, ClientRoutingPolicy, ExecutionPriority, InvokeRequest, ModuleDescriptor, TaskOutcome, TaskRouteSpec,
+from core.execution.runtime.cli_contracts import (
+    CORE_MODULE_ID, ClientRoutingPolicy, ExecutionPriority, TaskOutcome, TaskRouteSpec,
 )
+from core.execution.runtime.contracts import ModuleDescriptor
+from core.execution.runtime.daemon_wire import DaemonRpcInvokeReply, InvokeRequest
 from core.execution.runtime.coordinator import PriorityHandle
 from core.execution.runtime.gates import LifecycleReloadGate
 from core.execution.runtime.module_slot import (
@@ -35,7 +37,7 @@ from core.execution.runtime.context_vars import (
 )
 from core.execution.runtime.turn_session import ActiveStepBinding, TurnSessionRegistry, merge_deadlines
 from core.execution.runtime.wire import (
-    DaemonRpcInvokeReply, WorkerCallbackContext, WorkerCallbackEnvelope, WorkerCallbackReply,
+    WorkerCallbackContext, WorkerCallbackEnvelope, WorkerCallbackReply,
     WorkerCommandEnvelope, WorkerCommandKind, WorkerMapBatchReply, WorkerStepReply,
 )
 from core.execution.runtime.worker_pool import HotWorkerPool, WorkerCallSpec

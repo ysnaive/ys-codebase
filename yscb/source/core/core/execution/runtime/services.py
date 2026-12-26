@@ -27,7 +27,8 @@ from core.execution.runtime.context_vars import (
     resolve_active_profiler,
     resolve_active_step_env_locale,
 )
-from core.execution.runtime.contracts import CORE_MODULE_ID, ConfigViewPort, ModuleRuntimeServices
+from core.execution.runtime.cli_contracts import CORE_MODULE_ID
+from core.execution.runtime.contracts import ConfigViewPort, ModuleRuntimeServices
 from core.filesystem.fs import (
     has_symlink_raw_path,
     is_symlink_or_reparse,
