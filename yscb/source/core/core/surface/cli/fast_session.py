@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 import threading
 from typing import Callable, Mapping, Optional, Protocol, TypeVar, overload
@@ -120,52 +121,78 @@ def invoke_ephemeral_daemon_rpc_for_entry(
     rpc_tmo = None if req_tmo is None else req_tmo + 250
     eff_tree_id = resolve_active_call_tree_id() or prop.call_tree_id or uuid.uuid4().hex
     eff_prop = replace(prop, call_tree_id=eff_tree_id, profile_mem=request.profile_mem)
-    try:
-        wire_payload = DataclassCodec.encode_envelope(
-            DaemonRpcInvokeEnvelope(
-                task_id=request.task_id,
-                raw_input=request.raw_input,
-                workspace_root=request.workspace_root,
-                caller_cwd=request.caller_cwd,
-                caller_env=sanitize_caller_env(request.caller_env),
-                caller_surface=request.caller_surface,
-                priority=request.priority,
-                approval_scope=request.approval_scope,
-                allow_conditional=request.allow_conditional,
-                timeout_ms=req_tmo,
-                propagation=eff_prop,
-                client_owns_flight_logs=request.external_flight_owner,
-                include_presentation=request.include_presentation,
-            )
-        )
-    except (YscbError, TypeError, ValueError):
-        return None
-    raw_out = call_ephemeral_daemon_rpc(
-        (cache_dir, ws_root),
-        wire_payload,
-        on_progress=on_progress,
-        cancel_token=eff_tok,
-        timeout_ms=rpc_tmo,
+    rpc_scope = (
+        request.active_profiler.scope_relative("DaemonRPC")
+        if request.active_profiler is not None
+        else nullcontext()
     )
-    if raw_out is None:
-        return None
-    if not raw_out.was_accepted:
-        if eff_tok.is_cancelled:
+    with rpc_scope:
+        try:
+            wire_payload = DataclassCodec.encode_envelope(
+                DaemonRpcInvokeEnvelope(
+                    task_id=request.task_id,
+                    raw_input=request.raw_input,
+                    workspace_root=request.workspace_root,
+                    caller_cwd=request.caller_cwd,
+                    caller_env=sanitize_caller_env(request.caller_env),
+                    caller_surface=request.caller_surface,
+                    priority=request.priority,
+                    approval_scope=request.approval_scope,
+                    allow_conditional=request.allow_conditional,
+                    timeout_ms=req_tmo,
+                    propagation=eff_prop,
+                    client_owns_flight_logs=request.external_flight_owner,
+                    include_presentation=request.include_presentation,
+                )
+            )
+        except (YscbError, TypeError, ValueError):
+            return None
+        raw_out = call_ephemeral_daemon_rpc(
+            (cache_dir, ws_root),
+            wire_payload,
+            on_progress=on_progress,
+            cancel_token=eff_tok,
+            timeout_ms=rpc_tmo,
+        )
+        if raw_out is None:
+            return None
+        if not raw_out.was_accepted:
+            if eff_tok.is_cancelled:
+                return TaskOutcome(
+                    ok=False,
+                    error=ErrorDetail(
+                        ErrorCode.TASK_CANCELLED,
+                        eff_tok.reason or "Task cancelled.",
+                        source_task=fallback_task,
+                    ),
+                )
+            if raw_out.error_code in (
+                ErrorCode.CODEC_VALIDATION_FAILED,
+                ErrorCode.PAYLOAD_TOO_LARGE,
+                ErrorCode.TASK_CANCELLED,
+                ErrorCode.TASK_PREEMPTED,
+                ErrorCode.TASK_TIMEOUT,
+            ):
+                return TaskOutcome(
+                    ok=False,
+                    error=ErrorDetail(
+                        raw_out.error_code,
+                        raw_out.error_message or raw_out.error_code.value,
+                        source_task=fallback_task,
+                    ),
+                )
+            return None
+        if raw_out.transport_lost:
             return TaskOutcome(
                 ok=False,
                 error=ErrorDetail(
-                    ErrorCode.TASK_CANCELLED,
-                    eff_tok.reason or "Task cancelled.",
+                    ErrorCode.TRANSPORT_LOST,
+                    raw_out.error_message or "Daemon connection lost after CALL_ACCEPTED; refusing automatic re-run.",
                     source_task=fallback_task,
                 ),
+                executed_hot=True,
             )
-        if raw_out.error_code in (
-            ErrorCode.CODEC_VALIDATION_FAILED,
-            ErrorCode.PAYLOAD_TOO_LARGE,
-            ErrorCode.TASK_CANCELLED,
-            ErrorCode.TASK_PREEMPTED,
-            ErrorCode.TASK_TIMEOUT,
-        ):
+        if raw_out.error_code is not None:
             return TaskOutcome(
                 ok=False,
                 error=ErrorDetail(
@@ -173,46 +200,26 @@ def invoke_ephemeral_daemon_rpc_for_entry(
                     raw_out.error_message or raw_out.error_code.value,
                     source_task=fallback_task,
                 ),
+                executed_hot=True,
             )
-        return None
-    if raw_out.transport_lost:
-        return TaskOutcome(
-            ok=False,
-            error=ErrorDetail(
-                ErrorCode.TRANSPORT_LOST,
-                raw_out.error_message or "Daemon connection lost after CALL_ACCEPTED; refusing automatic re-run.",
-                source_task=fallback_task,
-            ),
-            executed_hot=True,
-        )
-    if raw_out.error_code is not None:
-        return TaskOutcome(
-            ok=False,
-            error=ErrorDetail(
-                raw_out.error_code,
-                raw_out.error_message or raw_out.error_code.value,
-                source_task=fallback_task,
-            ),
-            executed_hot=True,
-        )
-    if raw_out.result_payload is None:
-        return TaskOutcome(
-            ok=False,
-            error=ErrorDetail(
-                ErrorCode.TRANSPORT_LOST,
-                "Daemon returned empty payload after CALL_ACCEPTED; refusing automatic re-run.",
-                source_task=fallback_task,
-            ),
-            executed_hot=True,
-        )
-    try:
-        reply = DataclassCodec.decode_envelope(DaemonRpcInvokeReply, raw_out.result_payload)
-    except YscbError as exc:
-        return TaskOutcome(ok=False, error=exc.detail.with_fallback_task(fallback_task), executed_hot=True)
-    if request.active_profiler is not None and reply.profiler_tree is not None:
-        decoded_prof = _fnd.decode_profiler_snapshot(reply.profiler_tree)
-        if decoded_prof is not None:
-            request.active_profiler.merge_subtree(decoded_prof, mount_path="DaemonRPC")
+        if raw_out.result_payload is None:
+            return TaskOutcome(
+                ok=False,
+                error=ErrorDetail(
+                    ErrorCode.TRANSPORT_LOST,
+                    "Daemon returned empty payload after CALL_ACCEPTED; refusing automatic re-run.",
+                    source_task=fallback_task,
+                ),
+                executed_hot=True,
+            )
+        try:
+            reply = DataclassCodec.decode_envelope(DaemonRpcInvokeReply, raw_out.result_payload)
+        except YscbError as exc:
+            return TaskOutcome(ok=False, error=exc.detail.with_fallback_task(fallback_task), executed_hot=True)
+        if request.active_profiler is not None and reply.profiler_tree is not None:
+            decoded_prof = _fnd.decode_profiler_snapshot(reply.profiler_tree)
+            if decoded_prof is not None:
+                request.active_profiler.merge_subtree(decoded_prof)
     err = reply.error.with_fallback_task(fallback_task) if reply.error is not None else None
     return TaskOutcome(
         ok=reply.ok,

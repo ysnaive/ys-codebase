@@ -34,7 +34,8 @@ from core.execution.rpc import (
 from core.execution.runtime import (
     CONFIG_CHANGED_EVENT_ID, CORE_MODULE_ID, INSTALLER_LOCK_FILENAME, LOCKS_SUBDIR, MODULES_DIRNAME,
     CallPropagationContext, ConfigViewPort, DaemonRpcInvokeReply, DaemonSpawner, DeferredBackgroundSubscriberBatch, ExecutionPriority,
-    InvokeRequest, RuntimeDispatcher, TaskRouteSpec, VfsEchoGuardPort, WorkerProcessSnapshot,
+    InvocationCorrelationContext, InvokeRequest, RuntimeDispatcher, TaskRouteSpec, VfsEchoGuardPort, WorkerProcessSnapshot,
+    active_invocation_correlation_scope,
 )
 from core.filesystem.fs import (
     IGNORED_FS_PREFIXES, FileLock, PollingDirectoryWatcher, atomic_write_json, has_symlink_raw_path,
@@ -1612,29 +1613,37 @@ class WorkspaceDaemon(InboundCallHandler):
             self._pending_startup_catchup = self._watch_cfg.on_space_changed_task is not None
         self._log_daemon_event("boot_start", detail={"ttl_sec": norm_ttl})
         boot_prof = ProfilerSession(root_name="daemon.boot")
+        boot_corr = InvocationCorrelationContext(
+            trace_id=self._boot_id,
+            daemon_boot_id=self._boot_id,
+            exec_mode="daemon",
+            profiler=boot_prof,
+            flight_log_router=self._flight_log_router,
+        )
         rss_before = read_process_rss_kb()
         t0_ns = time.perf_counter_ns()
         boot_ok = False
         boot_err: Optional[JsonObject] = None
         try:
-            with boot_prof.scope_relative("Daemon/ListenerStart"):
-                ep_info = self._listener.start(pid=os.getpid())
-            with self._cond:
-                stop_early = self._stopping or self._stopped
-            if stop_early:
-                self._listener.stop_accepting()
-                return
-            self._dispatcher.container_lifecycle.transition_boot_phase(ContainerState.WARMING)
-            with boot_prof.scope_relative("Daemon/StartWatchers"):
-                self._start_watchers_only()
-            with boot_prof.scope_relative("Daemon/PublishEndpoint"):
-                ep_path = resolve_contained_subpath(self._cache_dir, DAEMON_SUBDIR, DAEMON_ENDPOINT_FILENAME)
-                atomic_write_json(ep_path, build_daemon_endpoint_dict(ep_info), file_mode=0o600)
-            with boot_prof.scope_relative("Daemon/StartSpaceWatcher"):
-                self._sync_space_watcher(resync_existing=False)
-            with boot_prof.scope_relative("Daemon/Warmup"):
-                self._run_initial_boot_warmup()
-            boot_ok = True
+            with active_invocation_correlation_scope(boot_corr):
+                with boot_prof.scope_relative("Daemon/ListenerStart"):
+                    ep_info = self._listener.start(pid=os.getpid())
+                with self._cond:
+                    stop_early = self._stopping or self._stopped
+                if stop_early:
+                    self._listener.stop_accepting()
+                    return
+                self._dispatcher.container_lifecycle.transition_boot_phase(ContainerState.WARMING)
+                with boot_prof.scope_relative("Daemon/StartWatchers"):
+                    self._start_watchers_only()
+                with boot_prof.scope_relative("Daemon/PublishEndpoint"):
+                    ep_path = resolve_contained_subpath(self._cache_dir, DAEMON_SUBDIR, DAEMON_ENDPOINT_FILENAME)
+                    atomic_write_json(ep_path, build_daemon_endpoint_dict(ep_info), file_mode=0o600)
+                with boot_prof.scope_relative("Daemon/StartSpaceWatcher"):
+                    self._sync_space_watcher(resync_existing=False)
+                with boot_prof.scope_relative("Daemon/Warmup"):
+                    self._run_initial_boot_warmup()
+                boot_ok = True
         except BaseException as exc:
             boot_err = {"error": safe_exception_summary(exc)}
             raise
@@ -2116,7 +2125,14 @@ class WorkspaceDaemon(InboundCallHandler):
                 self._tasks_handled += 1
                 if not is_bg:
                     self._idle_monitor.record_external_activity()
-            reply: DaemonRpcInvokeReply = self._dispatcher.invoke_daemon_rpc(eff_payload, peer_cancel_token, emit_progress, pre_turn_id=call_id)
+            admit_wait_ms = round(max(0.0, (time.monotonic() - admit_t0) * 1000.0), 4)
+            reply: DaemonRpcInvokeReply = self._dispatcher.invoke_daemon_rpc(
+                eff_payload,
+                peer_cancel_token,
+                emit_progress,
+                pre_turn_id=call_id,
+                admission_wait_ms=admit_wait_ms,
+            )
             rpc_ok = reply.ok
             rpc_err_code = reply.error.code.value if reply.error is not None else ""
             if reply.ok and (
@@ -2452,38 +2468,46 @@ class WorkspaceDaemon(InboundCallHandler):
         mod_names = sorted(str(m) for m in target_mods)
         self._log_daemon_event("reload_start", detail={"reload_all": reload_all, "modules": mod_names})
         rel_prof = ProfilerSession(root_name="daemon.reload")
+        rel_corr = InvocationCorrelationContext(
+            trace_id=self._boot_id,
+            daemon_boot_id=self._boot_id,
+            exec_mode="daemon",
+            profiler=rel_prof,
+            flight_log_router=self._flight_log_router,
+        )
         rss_before = read_process_rss_kb()
         t0_ns = time.perf_counter_ns()
         rel_ok = False
         rel_err: Optional[JsonObject] = None
         cfg_changed = False
         try:
-            with rel_prof.scope_relative("Daemon/ResyncWatchers"):
-                self._resync_modules_watcher(None if reload_all else target_mods)
-                drained_cfg = self._dirty.drain_config_paths()
-                resynced_cfg = (
-                    self._config_watcher.resync_paths(self._watch_cfg.config_watch_roots)
-                    if (self._config_watcher is not None and self._watch_cfg.config_watch_roots)
-                    else frozenset()
-                )
-            touched_cfg = extra_config_paths | drained_cfg | resynced_cfg
-            with rel_prof.scope_relative("Daemon/ReloadConfig"):
-                cfg_changed = (
-                    self._dispatcher.reload_config_and_contributes(
-                        changed_paths=[str(p) for p in sorted(touched_cfg, key=str)],
-                        emit_event=False,
+            with active_invocation_correlation_scope(rel_corr):
+                with rel_prof.scope_relative("Daemon/ResyncWatchers"):
+                    self._resync_modules_watcher(None if reload_all else target_mods)
+                    drained_cfg = self._dirty.drain_config_paths()
+                    resynced_cfg = (
+                        self._config_watcher.resync_paths(self._watch_cfg.config_watch_roots)
+                        if (self._config_watcher is not None and self._watch_cfg.config_watch_roots)
+                        else frozenset()
                     )
-                    if touched_cfg
-                    else False
-                )
-            with rel_prof.scope_relative("Daemon/ReloadModules"):
-                self._dispatcher.reload_affected_modules(target_mods)
-            with rel_prof.scope_relative("Daemon/RefreshTriggers"):
-                self._sync_space_watcher(resync_existing=False)
-                self._periodic_loop.refresh_schedules()
-                self._sync_long_period_ttl_exemption()
-            rel_ok = True
-            return touched_cfg if cfg_changed else frozenset()
+                touched_cfg = extra_config_paths | drained_cfg | resynced_cfg
+                with rel_prof.scope_relative("Daemon/ReloadConfig"):
+                    cfg_changed = (
+                        self._dispatcher.reload_config_and_contributes(
+                            changed_paths=[str(p) for p in sorted(touched_cfg, key=str)],
+                            emit_event=False,
+                        )
+                        if touched_cfg
+                        else False
+                    )
+                with rel_prof.scope_relative("Daemon/ReloadModules"):
+                    self._dispatcher.reload_affected_modules(target_mods)
+                with rel_prof.scope_relative("Daemon/RefreshTriggers"):
+                    self._sync_space_watcher(resync_existing=False)
+                    self._periodic_loop.refresh_schedules()
+                    self._sync_long_period_ttl_exemption()
+                rel_ok = True
+                return touched_cfg if cfg_changed else frozenset()
         except BaseException as exc:
             rel_err = {"error": safe_exception_summary(exc)}
             raise

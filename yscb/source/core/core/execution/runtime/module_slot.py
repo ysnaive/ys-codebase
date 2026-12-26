@@ -1971,7 +1971,11 @@ class LocalModuleSlotRegistry:
         """入id,m->跑鉤敗逐出->回Mod"""
         _ = _ensure_scoped_finder()
         try:
-            with guard_standard_streams(), active_step_invocation_scope(module_id, hook_tree_id):
+            with (
+                resolve_active_profiler().scope_relative("ModuleLifecycle", f"{module_id.value}.{hook_tag}"),
+                guard_standard_streams(),
+                active_step_invocation_scope(module_id, hook_tree_id),
+            ):
                 if self._require_eager_start:
                     with active_step_caller_env_scope({}):
                         with active_module_services_scope(self._resolve_module_services(module_id)):
@@ -2170,7 +2174,8 @@ class LocalModuleSlotRegistry:
                     forced_retiring.extend(s.retiring)
                     s.retiring.clear()
         self._container.clear_degraded(modules)
-        return self._finalize_unloaded_batches(immediate_closers, evicted_pkgs, forced_retiring)
+        with resolve_active_profiler().scope_relative("ModuleLifecycle/Unload"):
+            return self._finalize_unloaded_batches(immediate_closers, evicted_pkgs, forced_retiring)
 
     def _finalize_unloaded_batches(
         self,

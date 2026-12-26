@@ -94,6 +94,7 @@ from core.foundation.profiler import (
     FlightLogRouter,
     MemoryTrackingGuard,
     Profiler,
+    ProfilerNodeSnapshot,
     ProfilerRingBuffer,
     ProfilerSession,
     read_process_rss_kb,
@@ -704,7 +705,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
 
     def invoke_daemon_rpc(
         self, payload: JsonObject, cancel_token: CancellationToken, on_progress: Callable[[JsonObject], None],
-        *, pre_turn_id: str = "",
+        *, pre_turn_id: str = "", admission_wait_ms: float = 0.0,
     ) -> DaemonRpcInvokeReply:
         """入RPC載荷與權杖->驗同倉熱跑封效能樹->回回覆"""
         try:
@@ -716,6 +717,16 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 )
             prop = rpc_env.propagation
             rpc_prof = ProfilerSession(root_name=f"Daemon/{rpc_env.task_id.value}", track_memory=prop.profile_mem)
+            if admission_wait_ms >= 0.5:
+                rpc_prof.merge_subtree(
+                    ProfilerNodeSnapshot(
+                        name="RpcAdmissionWait",
+                        self_ms=admission_wait_ms,
+                        total_ms=admission_wait_ms,
+                        calls=1,
+                    ),
+                    mount_path="Runtime",
+                )
             req = InvokeRequest(
                 task_id=rpc_env.task_id, raw_input=rpc_env.raw_input, workspace_root=rpc_env.workspace_root,
                 caller_cwd=rpc_env.caller_cwd, caller_env=rpc_env.caller_env, caller_surface=rpc_env.caller_surface,

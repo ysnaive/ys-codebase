@@ -47,6 +47,7 @@ from core.execution.runtime.context_vars import (
     active_cross_workspace_call_scope,
     active_invocation_correlation_scope,
     active_step_invocation_scope,
+    resolve_active_profiler,
 )
 from core.execution.runtime.services import (
     HOST_DIALECT_ENV_KEY,
@@ -148,16 +149,17 @@ def _resolve_worker_services_factory(
         if not bound_factory:
             with init_lock:
                 if not bound_factory:
-                    probed = probe_workspace_host_dir(workspace_root)
-                    if probed is not None:
-                        bound_factory.append(
-                            build_worker_module_services_factory(
-                                probed,
-                                workspace_root,
-                                dialect=eff_dial,
-                                is_hot_container=is_hot_container,
+                    with resolve_active_profiler().scope_relative("Worker/InitServices"):
+                        probed = probe_workspace_host_dir(workspace_root)
+                        if probed is not None:
+                            bound_factory.append(
+                                build_worker_module_services_factory(
+                                    probed,
+                                    workspace_root,
+                                    dialect=eff_dial,
+                                    is_hot_container=is_hot_container,
+                                )
                             )
-                        )
         if bound_factory:
             return bound_factory[0](mod_id)
         return build_default_module_services(workspace_root, mod_id)
@@ -489,22 +491,23 @@ class WorkerSubprocessHandler(InboundCallHandler):
     ) -> StepContextCallbacks:
         """入tid,ctx->建逆向RPC回呼->回集"""
         def _on_emit_imm(eid: EventId, ev_raw: JsonObject, imm_lin: CausalLineage, strict: bool) -> None:
-            ch = self._require_channel()
-            env = WorkerCallbackEnvelope(
-                callback=WorkerCallbackKind.EMIT_IMM,
-                context_meta=cb_ctx,
-                event_id=eid,
-                raw_payload=ev_raw,
-                strict=strict,
-                lineage=imm_lin,
-            )
-            cb_out = ch.call(
-                DataclassCodec.encode_envelope(env),
-                cancel_token=peer_cancel,
-                cancel_grace_ms=500,
-                trusted_payload=True,
-            )
-            _unwrap_emit_imm_callback(cb_out, parent_tid)
+            with resolve_active_profiler().scope_relative("Worker/CallbackEmitImm", eid.value):
+                ch = self._require_channel()
+                env = WorkerCallbackEnvelope(
+                    callback=WorkerCallbackKind.EMIT_IMM,
+                    context_meta=cb_ctx,
+                    event_id=eid,
+                    raw_payload=ev_raw,
+                    strict=strict,
+                    lineage=imm_lin,
+                )
+                cb_out = ch.call(
+                    DataclassCodec.encode_envelope(env),
+                    cancel_token=peer_cancel,
+                    cancel_grace_ms=500,
+                    trusted_payload=True,
+                )
+                _unwrap_emit_imm_callback(cb_out, parent_tid)
 
         def _on_invoke_task(
             child_tid: TaskId,
@@ -512,22 +515,23 @@ class WorkerSubprocessHandler(InboundCallHandler):
             target_ws: Optional[HostPath],
             r_pol: Optional[ClientRoutingPolicy],
         ) -> TaskOutcome[JsonValue]:
-            ch = self._require_channel()
-            env = WorkerCallbackEnvelope(
-                callback=WorkerCallbackKind.INVOKE_TASK,
-                context_meta=cb_ctx,
-                task_id=child_tid,
-                raw_input=encoded_in,
-                target_workspace=target_ws,
-                routing_policy=r_pol,
-                lineage=base_lineage,
-            )
-            try:
-                enc_env = DataclassCodec.encode_envelope(env)
-            except YscbError as exc:
-                return TaskOutcome(ok=False, error=exc.detail.with_fallback_task(str(child_tid)))
-            cb_out = ch.call(enc_env, cancel_token=peer_cancel, cancel_grace_ms=500, trusted_payload=True)
-            return _unwrap_invoke_task_callback(cb_out, child_tid)
+            with resolve_active_profiler().scope_relative("Worker/CallbackInvoke", child_tid.value):
+                ch = self._require_channel()
+                env = WorkerCallbackEnvelope(
+                    callback=WorkerCallbackKind.INVOKE_TASK,
+                    context_meta=cb_ctx,
+                    task_id=child_tid,
+                    raw_input=encoded_in,
+                    target_workspace=target_ws,
+                    routing_policy=r_pol,
+                    lineage=base_lineage,
+                )
+                try:
+                    enc_env = DataclassCodec.encode_envelope(env)
+                except YscbError as exc:
+                    return TaskOutcome(ok=False, error=exc.detail.with_fallback_task(str(child_tid)))
+                cb_out = ch.call(enc_env, cancel_token=peer_cancel, cancel_grace_ms=500, trusted_payload=True)
+                return _unwrap_invoke_task_callback(cb_out, child_tid)
 
         return StepContextCallbacks(
             on_emit_imm=_on_emit_imm,

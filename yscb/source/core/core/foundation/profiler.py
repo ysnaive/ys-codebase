@@ -28,7 +28,7 @@ import threading
 import time
 import tracemalloc
 from types import MappingProxyType
-from typing import Callable, Final, Mapping, Optional, Protocol, Sequence, cast
+from typing import Callable, ClassVar, Final, Mapping, Optional, Protocol, Sequence, cast
 
 from core.foundation.errors import ErrorCode, YscbError, sanitize_utf8_text
 from core.foundation.observability import LogLevel, LogRotator, _is_symlink_path
@@ -870,6 +870,14 @@ class Profiler(Protocol):
 class _NullScopeGuard(AbstractContextManager[None]):
     """供 `NullProfiler` 使用之零開銷無狀態空操作上下文管理器。Post-init Invariants：`__slots__ = ()` 不持有任何鎖或參照，進出區塊零副作用。"""
     __slots__ = ()
+    _INSTANCE: ClassVar[Optional["_NullScopeGuard"]] = None
+
+    def __new__(cls) -> "_NullScopeGuard":
+        inst = cls._INSTANCE
+        if inst is None:
+            inst = super().__new__(cls)
+            cls._INSTANCE = inst
+        return inst
 
     def __enter__(self) -> None:
         """輸入前提：`with` 進入時自動呼叫。核心轉換：空操作。回傳保證與拋錯條件：固定回傳 `None`，不拋出例外。"""
@@ -882,6 +890,17 @@ class _NullScopeGuard(AbstractContextManager[None]):
 
 class NullProfiler:
     """當效能剖析未啟用時注入之零開銷空操作 `Profiler` 實作體（Null Object Pattern）。Post-init Invariants：不配置任何節點樹、鎖或執行緒局部狀態，所有計時範疇進出皆為常數時間空操作。"""
+    __slots__ = ()
+    _INSTANCE: ClassVar[Optional["NullProfiler"]] = None
+
+    def __new__(cls) -> "NullProfiler":
+        if cls is NullProfiler:
+            inst = cls._INSTANCE
+            if inst is None:
+                inst = super().__new__(cls)
+                cls._INSTANCE = inst
+            return inst
+        return super().__new__(cls)
 
     def scope(
         self,

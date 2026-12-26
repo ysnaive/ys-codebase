@@ -1285,6 +1285,7 @@ def main(
     argv_tup = tuple(str(a) for a in argv)
 
     shared_cfg_store: Optional[_cfg.ConfigStore] = None
+    t_sec_start = time.perf_counter_ns()
     sec_policy = _load_cli_security_policy(shared_cfg_store, env_map, host_dir=host_dir, yscb_root=yscb_root)
     caller_env: CallerEnvironment = detect_caller_environment(
         env=env_map,
@@ -1300,6 +1301,7 @@ def main(
             caller_env.stdin_isatty,
             caller_env.stdout_isatty,
         )
+    t_route_start = time.perf_counter_ns()
 
     dd_stop = argv_tup.index("--") if "--" in argv_tup else len(argv_tup)
     json_mode_requested = "--json" in argv_tup[:dd_stop]
@@ -1390,6 +1392,7 @@ def main(
         return 0
 
     task_entry = route.task_entry
+    t_gate_start = time.perf_counter_ns()
     reg_factory = _CliKernelRegistry.get_factory()
     eff_factory = (
         kernel_factory
@@ -1475,6 +1478,7 @@ def main(
             err_det=err_det, human_text=gate_msg, raw_approve_token=flags.approve_token,
         )
 
+    t_gate_end = time.perf_counter_ns()
     cancel_token = CancellationToken()
 
     eff_profile_mem = bool(
@@ -1495,6 +1499,16 @@ def main(
                 total_ms=launcher_ms,
                 calls=1,
             ),
+            mount_path="Bootstrap",
+        )
+    for pre_name, pre_start, pre_end in (
+        ("SecurityPolicy", t_sec_start, t_route_start),
+        ("CliIndexAndRoute", t_route_start, t_gate_start),
+        ("SecurityGate", t_gate_start, t_gate_end),
+    ):
+        pre_ms = round(max(0.0, (pre_end - pre_start) / 1_000_000.0), 4)
+        root_profiler.merge_subtree(
+            _fnd.ProfilerNodeSnapshot(name=pre_name, self_ms=pre_ms, total_ms=pre_ms, calls=1),
             mount_path="Bootstrap",
         )
     flight_enabled = flight_router is not None and flight_router.enabled
@@ -1719,58 +1733,60 @@ def main(
         else:
             buf_out = io.StringIO()
             buf_err = io.StringIO()
-            if flags.json_output:
-                if outcome.ok:
-                    if outcome.exit_code is not None:
-                        exit_code = outcome.exit_code
-                    else:
-                        _unused_txt, custom_exit = _fallback_decode_output(
-                            session,
-                            task_entry,
-                            outcome.value,
-                            render_human=False,
-                        )
-                        if custom_exit is not None:
-                            exit_code = custom_exit
-                        elif task_entry.custom_exit_code:
-                            exit_code = 1
-                            outcome = TaskOutcome(
-                                ok=False,
-                                error=ErrorDetail(
-                                    ErrorCode.BUSINESS_FAILURE,
-                                    f"Task '{task_entry.task_id}' declared custom exit code but produced none.",
-                                    source_task=task_entry.task_id.value,
-                                ),
-                                event_diagnostics=outcome.event_diagnostics,
-                                teardown_diagnostics=outcome.teardown_diagnostics,
-                                executed_hot=outcome.executed_hot,
-                            )
+            with root_profiler.scope("Cli/RenderOutput"):
+                if flags.json_output:
+                    if outcome.ok:
+                        if outcome.exit_code is not None:
+                            exit_code = outcome.exit_code
                         else:
-                            exit_code = 0
-                else:
-                    exit_code = (
-                        130
-                        if cancel_token.is_cancelled
-                        else _map_error_exit_code(
-                            outcome.error.code if outcome.error is not None else ErrorCode.BUSINESS_FAILURE
+                            _unused_txt, custom_exit = _fallback_decode_output(
+                                session,
+                                task_entry,
+                                outcome.value,
+                                render_human=False,
+                            )
+                            if custom_exit is not None:
+                                exit_code = custom_exit
+                            elif task_entry.custom_exit_code:
+                                exit_code = 1
+                                outcome = TaskOutcome(
+                                    ok=False,
+                                    error=ErrorDetail(
+                                        ErrorCode.BUSINESS_FAILURE,
+                                        f"Task '{task_entry.task_id}' declared custom exit code but produced none.",
+                                        source_task=task_entry.task_id.value,
+                                    ),
+                                    event_diagnostics=outcome.event_diagnostics,
+                                    teardown_diagnostics=outcome.teardown_diagnostics,
+                                    executed_hot=outcome.executed_hot,
+                                )
+                            else:
+                                exit_code = 0
+                    else:
+                        exit_code = (
+                            130
+                            if cancel_token.is_cancelled
+                            else _map_error_exit_code(
+                                outcome.error.code if outcome.error is not None else ErrorCode.BUSINESS_FAILURE
+                            )
                         )
-                    )
-            else:
-                exit_code = _render_human_outcome(outcome, task_entry, session, buf_out, buf_err)
-                if not outcome.ok and cancel_token.is_cancelled:
-                    exit_code = 130
+                else:
+                    exit_code = _render_human_outcome(outcome, task_entry, session, buf_out, buf_err)
+                    if not outcome.ok and cancel_token.is_cancelled:
+                        exit_code = 130
 
-            try:
-                session.close()
-                session_closed = True
+            with root_profiler.scope("Cli/CloseSession"):
                 try:
-                    post_close_rc = session.consume_post_close_exit_code()
-                except AttributeError:
-                    post_close_rc = None
-            except BaseException as close_exc:
-                session_closed = True
-                if outcome.ok or not isinstance(close_exc, Exception):
-                    raise
+                    session.close()
+                    session_closed = True
+                    try:
+                        post_close_rc = session.consume_post_close_exit_code()
+                    except AttributeError:
+                        post_close_rc = None
+                except BaseException as close_exc:
+                    session_closed = True
+                    if outcome.ok or not isinstance(close_exc, Exception):
+                        raise
 
             if flags.json_output:
                 _write_json_outcome(eff_out, outcome)

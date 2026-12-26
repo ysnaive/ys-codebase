@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import inspect
 import os
 import sys
 import threading
@@ -148,21 +147,6 @@ class _PendingDaemonSync:
     core_restart: bool = False
 
 
-def _capture_kernel_profiler_caller() -> Optional[str]:
-    """入->擷呼叫檔行->回str?"""
-    frame = inspect.currentframe()
-    try:
-        cur = frame.f_back if frame is not None else None
-        if cur is not None:
-            cur = cur.f_back
-        if cur is None:
-            return None
-        fname = os.path.basename(cur.f_code.co_filename) or "<unknown>"
-        return f"{fname}:{cur.f_lineno}"
-    finally:
-        del frame
-
-
 class _KernelActiveProfiler:
     """雙階Profiler配接器；固定slots"""
 
@@ -197,11 +181,7 @@ class _KernelActiveProfiler:
         caller: Optional[str] = None,
     ) -> AbstractContextManager[None]:
         """入p/n->開絕對區間->回CtxMgr"""
-        target = self._target()
-        if isinstance(target, NullProfiler):
-            return target.scope(path, name, caller=caller)
-        eff_caller = caller if caller is not None else _capture_kernel_profiler_caller()
-        return target.scope(path, name, caller=eff_caller)
+        return self._target().scope(path, name, caller=caller)
 
     def scope_relative(
         self,
@@ -211,11 +191,7 @@ class _KernelActiveProfiler:
         caller: Optional[str] = None,
     ) -> AbstractContextManager[None]:
         """入p/n->開相對區間->回CtxMgr"""
-        target = self._target()
-        if isinstance(target, NullProfiler):
-            return target.scope_relative(path, name, caller=caller)
-        eff_caller = caller if caller is not None else _capture_kernel_profiler_caller()
-        return target.scope_relative(path, name, caller=eff_caller)
+        return self._target().scope_relative(path, name, caller=caller)
 
     def merge_subtree(
         self,

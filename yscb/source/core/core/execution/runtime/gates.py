@@ -25,7 +25,7 @@ from core.execution.runtime.contracts import (
 )
 from core.execution.runtime.daemon_wire import CallPropagationContext, InvokeRequest
 from core.execution.runtime.coordinator import ResourceCoordinator
-from core.execution.runtime.context_vars import resolve_active_call_tree_id
+from core.execution.runtime.context_vars import resolve_active_call_tree_id, resolve_active_profiler
 from core.execution.runtime.worker_pool import tier1_group_key_for
 from core.filesystem.fs import FileLock, resolve_contained_subpath
 from core.foundation.errors import CallCycleError, ErrorCode, ErrorDetail, TaskCancelledException, YscbError, safe_exception_summary
@@ -914,14 +914,17 @@ class ColdInstallerLockManager:
         with self.reentry_lock:
             in_mem_held = bool(call_tree_id) and (lock_key in self.leases)
         if in_mem_held:
-            return self._invoke_bootstrap_safely()
+            with resolve_active_profiler().scope_relative("Runtime/RefreshColdRoutes"):
+                return self._invoke_bootstrap_safely()
         lock = self._installer_lock_file()
         try:
-            lock.acquire(shared=True, blocking=True, timeout_sec=_rem_lock_sec(deadline, 10.0, lock.lock_path), cancel_token=token)
+            with resolve_active_profiler().scope_relative("Runtime/ColdLockWait"):
+                lock.acquire(shared=True, blocking=True, timeout_sec=_rem_lock_sec(deadline, 10.0, lock.lock_path), cancel_token=token)
         except (TaskCancelledException, YscbError) as exc:
             return exc.detail
         try:
-            return self._invoke_bootstrap_safely()
+            with resolve_active_profiler().scope_relative("Runtime/RefreshColdRoutes"):
+                return self._invoke_bootstrap_safely()
         finally:
             lock.release()
 
@@ -946,7 +949,8 @@ class ColdInstallerLockManager:
         try:
             try:
                 lock_file = self._installer_lock_file()
-                lock_file.acquire(shared=not need_excl, blocking=True, timeout_sec=_rem_lock_sec(deadline, 30.0, lock_file.lock_path), cancel_token=host_token)
+                with resolve_active_profiler().scope_relative("Runtime/ColdLockWait"):
+                    lock_file.acquire(shared=not need_excl, blocking=True, timeout_sec=_rem_lock_sec(deadline, 30.0, lock_file.lock_path), cancel_token=host_token)
                 lock = lock_file
             except (TaskCancelledException, YscbError) as exc:
                 return _abort_cold_turn_scope(turn_scope, exc.detail.with_fallback_task(str(next_req.task_id)))

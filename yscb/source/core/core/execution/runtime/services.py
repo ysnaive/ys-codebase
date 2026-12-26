@@ -13,10 +13,8 @@ from datetime import datetime, timezone
 import hashlib
 import time
 import stat
-import inspect
 import os
 import threading
-import types
 from typing import Callable, ClassVar, Final, Mapping, Optional, Sequence
 import weakref
 
@@ -486,23 +484,6 @@ def lookup_cold_workspace_dialect(yscb_root: HostPath) -> Optional[str]:
     return _LocaleGetterDialectRegistry.lookup_cold_root(yscb_root)
 
 
-def _capture_proxy_caller() -> Optional[str]:
-    """無參->回溯兩幀擷檔名行號釋幀->回字串或None"""
-    cur = inspect.currentframe()
-    frame: Optional[types.FrameType] = None
-    try:
-        if cur is not None and cur.f_back is not None:
-            frame = cur.f_back.f_back
-        if frame is None:
-            return None
-        filename = frame.f_code.co_filename
-        base = os.path.basename(filename) if filename else "<unknown>"
-        return f"{base}:{frame.f_lineno}"
-    finally:
-        del frame
-        del cur
-
-
 class _ActiveBoundProfiler:
     """無狀態Profiler代理，空slots轉發實例。"""
 
@@ -515,12 +496,8 @@ class _ActiveBoundProfiler:
         *,
         caller: Optional[str] = None,
     ) -> AbstractContextManager[None]:
-        """入選配路徑、名稱與caller -> 解析當前執行緒Profiler並補齊呼叫端位置開啟絕對量測區間 -> 回ContextManager。"""
-        target = resolve_active_profiler()
-        if isinstance(target, NullProfiler):
-            return target.scope(path, name, caller=caller)
-        eff_caller = caller if caller is not None else _capture_proxy_caller()
-        return target.scope(path, name, caller=eff_caller)
+        """入選配路徑、名稱與caller -> 解析當前執行緒Profiler直接轉發開啟絕對量測區間 -> 回ContextManager。"""
+        return resolve_active_profiler().scope(path, name, caller=caller)
 
     def scope_relative(
         self,
@@ -529,12 +506,8 @@ class _ActiveBoundProfiler:
         *,
         caller: Optional[str] = None,
     ) -> AbstractContextManager[None]:
-        """入相對路徑、名稱與caller -> 解析當前執行緒Profiler並補齊呼叫端位置開啟相對量測區間 -> 回ContextManager。"""
-        target = resolve_active_profiler()
-        if isinstance(target, NullProfiler):
-            return target.scope_relative(path, name, caller=caller)
-        eff_caller = caller if caller is not None else _capture_proxy_caller()
-        return target.scope_relative(path, name, caller=eff_caller)
+        """入相對路徑、名稱與caller -> 解析當前執行緒Profiler直接轉發開啟相對量測區間 -> 回ContextManager。"""
+        return resolve_active_profiler().scope_relative(path, name, caller=caller)
 
     def merge_subtree(
         self,

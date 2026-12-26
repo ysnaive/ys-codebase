@@ -24,6 +24,7 @@ from core.execution.runtime import (
     ModuleProviderPort,
     ModuleSdkCatalogEntry,
     ProtectedModuleLoader,
+    resolve_active_profiler,
 )
 from core.filesystem.fs import (
     MAX_JSON_FILE_BYTES,
@@ -394,53 +395,54 @@ def _execute_compile_subprocess(
     label: str,
 ) -> tuple[Optional[ProbedModuleArtifacts], str, str]:
     """入指令列與PYTHONPATH->於隔離UTF-8子行程執行契約編譯並解析JSON回傳->回(產物?,錯誤類,詳情)"""
-    sub_env = build_isolated_python_env()
-    sub_env["PYTHONPATH"] = pythonpath
-    sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
-    sub_env["PYTHONUTF8"] = "1"
-    sub_env["PYTHONIOENCODING"] = "utf-8"
-    win_flags = subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0
-    try:
-        cp = subprocess.run(
-            cmd,
-            cwd=str(yscb_root),
-            env=sub_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15.0,
-            check=False,
-            creationflags=win_flags,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return (None, "subprocess_error", safe_exception_summary(exc))
-    raw_out = cp.stdout.strip()
-    if not raw_out:
-        err_msg = cp.stderr.strip() or f"subprocess exited with code {cp.returncode}"
-        return (None, "subprocess_error", err_msg)
-    try:
-        doc = strict_parse_json_object(raw_out)
-        if doc.get("ok") is not True:
-            err_kind = str(doc.get("error_kind") or "compile_error")
-            err_txt = str(doc.get("error") or cp.stderr.strip() or "unknown compile error")
-            return (None, err_kind, err_txt)
-        if not isinstance(doc.get("index"), Mapping):
-            return (None, "compile_error", f"Missing 'index' object in {label} output.")
-        idx_obj = ModuleTasksIndex.from_json_dict(doc["index"])
-        raw_cfg_sc = doc.get("config_schema")
-        raw_ext_sc = doc.get("contributes_schema")
-        return (
-            ProbedModuleArtifacts(
-                tasks_index=idx_obj,
-                config_schema=dict(raw_cfg_sc) if isinstance(raw_cfg_sc, Mapping) else None,
-                contributes_schema=dict(raw_ext_sc) if isinstance(raw_ext_sc, Mapping) else None,
-            ),
-            "",
-            "",
-        )
-    except (ValueError, YscbError) as exc:
-        return (None, "compile_error", safe_exception_summary(exc))
+    with resolve_active_profiler().scope_relative("Contracts/SubprocessCompile", label):
+        sub_env = build_isolated_python_env()
+        sub_env["PYTHONPATH"] = pythonpath
+        sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        sub_env["PYTHONUTF8"] = "1"
+        sub_env["PYTHONIOENCODING"] = "utf-8"
+        win_flags = subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0
+        try:
+            cp = subprocess.run(
+                cmd,
+                cwd=str(yscb_root),
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15.0,
+                check=False,
+                creationflags=win_flags,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return (None, "subprocess_error", safe_exception_summary(exc))
+        raw_out = cp.stdout.strip()
+        if not raw_out:
+            err_msg = cp.stderr.strip() or f"subprocess exited with code {cp.returncode}"
+            return (None, "subprocess_error", err_msg)
+        try:
+            doc = strict_parse_json_object(raw_out)
+            if doc.get("ok") is not True:
+                err_kind = str(doc.get("error_kind") or "compile_error")
+                err_txt = str(doc.get("error") or cp.stderr.strip() or "unknown compile error")
+                return (None, err_kind, err_txt)
+            if not isinstance(doc.get("index"), Mapping):
+                return (None, "compile_error", f"Missing 'index' object in {label} output.")
+            idx_obj = ModuleTasksIndex.from_json_dict(doc["index"])
+            raw_cfg_sc = doc.get("config_schema")
+            raw_ext_sc = doc.get("contributes_schema")
+            return (
+                ProbedModuleArtifacts(
+                    tasks_index=idx_obj,
+                    config_schema=dict(raw_cfg_sc) if isinstance(raw_cfg_sc, Mapping) else None,
+                    contributes_schema=dict(raw_ext_sc) if isinstance(raw_ext_sc, Mapping) else None,
+                ),
+                "",
+                "",
+            )
+        except (ValueError, YscbError) as exc:
+            return (None, "compile_error", safe_exception_summary(exc))
 
 
 def _run_contract_compile_subprocess(
