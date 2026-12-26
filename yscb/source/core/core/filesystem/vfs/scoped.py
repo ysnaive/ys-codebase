@@ -30,10 +30,13 @@ from core.filesystem.vfs.echo import VfsEchoGuard
 from core.filesystem.vfs.mount import (
     UriMountTable,
     VfsMountRouteInfo,
+    VfsPosixFastReadRoute,
     vfs_has_strict_submount_under,
     vfs_inspect_mount_route,
     vfs_inspect_mount_route_verified,
+    vfs_inspect_posix_fast_read_route,
     vfs_iter_covering_mount_pairs_verified,
+    vfs_iter_covering_mount_pairs_verified_str,
     vfs_iter_covering_mounts_verified,
     vfs_list_physical_mount_roots,
     vfs_physical_mount_root_lens,
@@ -46,6 +49,7 @@ from core.filesystem.vfs.provider import (
     vfs_kernel_move,
     vfs_kernel_write_bytes_atomic,
     vfs_prepare_move_collision,
+    vfs_read_bytes_posix_fast_path,
     vfs_read_bytes_resolved_physical,
     vfs_replace_entry_with_retry,
     vfs_scoped_write_physical_bytes_atomic,
@@ -422,6 +426,27 @@ def _is_foreign_read_isolated_uri(
 _YSCB_ONLY_SCHEMES: Final[frozenset[str]] = frozenset({"yscb"})
 
 
+def _check_scheme_read_error_pairs(
+    cfg: _VfsScopeConfig,
+    covering_pairs: tuple[tuple[str, str], ...],
+) -> Optional[ErrorCode]:
+    """接收 `_VfsScopeConfig` 與覆蓋掛載對 -> 執行兩層讀黑名單判定 -> 允許回 None，越權回 ACCESS_DENIED。"""
+    if covering_pairs:
+        for m_scheme, m_rel in covering_pairs:
+            if _is_foreign_read_isolated_pair(cfg, m_scheme, m_rel):
+                return ErrorCode.ACCESS_DENIED
+        root_len_by_scheme = vfs_physical_mount_root_lens(cfg.mount_table)
+        deepest_schs, _exempt_host, _exempt_yscb = _compute_effective_covering_schemes_pairs(
+            covering_pairs,
+            root_len_by_scheme,
+        )
+        if (deepest_schs & _KERNEL_SUBTREE_READ_DENIED_SCHEMES) or (
+            deepest_schs == _YSCB_ONLY_SCHEMES
+        ):
+            return ErrorCode.ACCESS_DENIED
+    return None
+
+
 def _check_scheme_read_error(
     cfg: _VfsScopeConfig,
     bound: SemanticUri,
@@ -444,20 +469,43 @@ def _check_scheme_read_error(
             if isinstance(route.terminal_provider, PhysicalDirectoryProvider)
             else tuple((m_s, m_u.rel_path) for m_s, m_u in cfg.mount_table.iter_covering_mounts(route.unmasked_host_path))
         )
-        if covering_pairs:
-            for m_scheme, m_rel in covering_pairs:
-                if _is_foreign_read_isolated_pair(cfg, m_scheme, m_rel):
-                    return ErrorCode.ACCESS_DENIED
-            root_len_by_scheme = vfs_physical_mount_root_lens(cfg.mount_table)
-            deepest_schs, _exempt_host, _exempt_yscb = _compute_effective_covering_schemes_pairs(
-                covering_pairs,
-                root_len_by_scheme,
-            )
-            if (deepest_schs & _KERNEL_SUBTREE_READ_DENIED_SCHEMES) or (
-                deepest_schs == _YSCB_ONLY_SCHEMES
-            ):
-                return ErrorCode.ACCESS_DENIED
+        return _check_scheme_read_error_pairs(cfg, covering_pairs)
     return None
+
+
+def _assert_scheme_read_allowed_posix_fast(
+    cfg: _VfsScopeConfig,
+    bound: SemanticUri,
+    route: VfsPosixFastReadRoute,
+) -> None:
+    """接收 POSIX 唯讀快路徑路由 -> 免建 HostPath 驗完整兩層讀取隔離 -> 遭拒拋 ACCESS_DENIED。"""
+    if cfg.is_kernel:
+        return
+    term_uri = route.terminal_uri
+    if (
+        bound.scheme in _KERNEL_READ_DENIED_SCHEMES
+        or _is_foreign_read_isolated_pair(cfg, bound.scheme, bound.rel_path)
+        or (
+            term_uri is not bound
+            and (
+                term_uri.scheme in _KERNEL_READ_DENIED_SCHEMES
+                or _is_foreign_read_isolated_pair(cfg, term_uri.scheme, term_uri.rel_path)
+            )
+        )
+    ):
+        raise YscbError(
+            ErrorCode.ACCESS_DENIED,
+            f"Module '{cfg.module_id}' is not permitted to read '{bound}'.",
+        )
+    covering_pairs = vfs_iter_covering_mount_pairs_verified_str(
+        cfg.mount_table, route.raw_path.rstrip("/")
+    )
+    err_code = _check_scheme_read_error_pairs(cfg, covering_pairs)
+    if err_code is not None:
+        raise YscbError(
+            err_code,
+            f"Module '{cfg.module_id}' is not permitted to read '{bound}'.",
+        )
 
 
 def _assert_scheme_read_allowed(
@@ -1070,6 +1118,16 @@ class ScopedVfs:
         """接收檔案 `SemanticUri | str` → 驗讀取隔離後委派 `provider.read_bytes` 防 Symlink 讀檔 → 回傳 `bytes`，缺檔、目錄或越權拋 OS 例外或 `YscbError`。"""
         cfg = self._cfg()
         bound = self.bind_uri(uri)
+        if not IS_WINDOWS:
+            fast_route = vfs_inspect_posix_fast_read_route(cfg.mount_table, bound)
+            if fast_route is not None:
+                _assert_scheme_read_allowed_posix_fast(cfg, bound, fast_route)
+                return vfs_read_bytes_posix_fast_path(
+                    fast_route.provider,
+                    fast_route.terminal_provider,
+                    fast_route.terminal_uri,
+                    fast_route.raw_path,
+                )
         route = vfs_inspect_mount_route(cfg.mount_table, bound)
         _assert_scheme_read_allowed(cfg, bound, route)
         if route.unmasked_host_path is not None:

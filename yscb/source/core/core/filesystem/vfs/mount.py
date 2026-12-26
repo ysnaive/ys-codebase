@@ -23,6 +23,7 @@ from core.filesystem.vfs.provider import (
     PhysicalDirectoryProvider,
     VfsProvider,
     _SCHEME_TOKEN_RE,
+    vfs_resolve_posix_read_str,
     vfs_try_resolve_unmasked_host_path,
 )
 from core.foundation.errors import ErrorCode, YscbError
@@ -1026,6 +1027,63 @@ def _vfs_inspect_mount_route_core(
         else vfs_try_resolve_unmasked_host_path(prov, uri)
     )
     return VfsMountRouteInfo(provider=prov, terminal_uri=uri, terminal_provider=prov, unmasked_host_path=hp_direct)
+
+
+@dataclass(frozen=True, slots=True)
+class VfsPosixFastReadRoute:
+    """封裝 POSIX 唯讀快路徑之頂層/終端提供者與已驗中繼無連結之實體路徑字串。"""
+
+    provider: VfsProvider
+    terminal_uri: SemanticUri
+    terminal_provider: VfsProvider
+    raw_path: str
+
+
+def vfs_inspect_posix_fast_read_route(
+    table: UriMountTable,
+    uri: SemanticUri,
+) -> Optional[VfsPosixFastReadRoute]:
+    """table 與 URI（POSIX 專用）-> 非根實體提供者免建 HostPath 與免葉檔 lstat -> VfsPosixFastReadRoute 或 None。"""
+    if os.name == "nt" or not uri.rel_path or uri.scheme in table._undefined_reasons:
+        return None
+    prov = table._providers.get(uri.scheme)
+    if prov is None:
+        prov = table.get_provider(uri.scheme)
+    alias_info = table._alias_targets.get(uri.scheme)
+    if alias_info is not None:
+        term_prov = table._providers.get(alias_info.terminal_scheme)
+        if term_prov is None:
+            term_prov = table.get_provider(alias_info.terminal_scheme)
+        combined_rel = f"{alias_info.prefix_rel}/{uri.rel_path}" if alias_info.prefix_rel else uri.rel_path
+        term_uri = SemanticUri(alias_info.terminal_scheme, combined_rel)
+    else:
+        term_prov = prov
+        term_uri = uri
+    raw_path = vfs_resolve_posix_read_str(term_prov, term_uri)
+    if raw_path is None:
+        return None
+    return VfsPosixFastReadRoute(
+        provider=prov,
+        terminal_uri=term_uri,
+        terminal_provider=term_prov,
+        raw_path=raw_path,
+    )
+
+
+def vfs_iter_covering_mount_pairs_verified_str(
+    table: UriMountTable,
+    cand_trimmed: str,
+) -> tuple[tuple[str, str], ...]:
+    """table 與已正規化無連結之 POSIX 路徑字串 -> 零 HostPath/SemanticUri 配置收集覆蓋掛載 `(scheme, rel_path)` 元組。"""
+    matches: list[tuple[str, str]] = []
+    for entry in table._reverse_entries:
+        if cand_trimmed == entry.root_cmp_trimmed:
+            matches.append((entry.scheme, ""))
+        elif cand_trimmed.startswith(entry.root_cmp_prefix):
+            rel_tail = cand_trimmed[len(entry.root_cmp_prefix) :]
+            if rel_tail and ("@" not in rel_tail or "@" not in rel_tail.split("/")):
+                matches.append((entry.scheme, rel_tail))
+    return tuple(matches)
 
 
 def vfs_inspect_mount_route(table: UriMountTable, uri: SemanticUri) -> VfsMountRouteInfo:

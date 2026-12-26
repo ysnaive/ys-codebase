@@ -581,6 +581,100 @@ def vfs_stat_resolved_physical(
     )
 
 
+def vfs_resolve_posix_read_str(prov: VfsProvider, uri: SemanticUri) -> Optional[str]:
+    """輸入 VfsProvider 與非根 SemanticUri（POSIX 唯讀快路徑）-> 驗根與中繼目錄無 symlink（免葉檔 lstat 與 HostPath 建構）-> 回傳實體路徑字串或 None。"""
+    if IS_WINDOWS or not isinstance(prov, PhysicalDirectoryProvider) or not uri.rel_path:
+        return None
+    scheme, root_dir = _physical_provider_coords(prov)
+    _check_provider_uri_head(uri, scheme)
+    raw_root = root_dir.comparison_key
+    real_root_raw = os.path.realpath(raw_root)
+    if real_root_raw != raw_root or is_symlink_or_reparse(raw_root):
+        raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink or reparse root directory: {raw_root}")
+    parts = uri.rel_path.split("/")
+    cur = real_root_raw
+    last_idx = len(parts) - 1
+    ancestor_exists = True
+    for idx, seg in enumerate(parts):
+        if not seg or seg in (".", "..", "@") or "\\" in seg or "\x00" in seg:
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"Invalid contained subpath for '{uri}': {seg!r}")
+        nxt = f"/{seg}" if cur == "/" else f"{cur}/{seg}"
+        if idx < last_idx and ancestor_exists:
+            try:
+                st = os.lstat(nxt)
+            except OSError:
+                ancestor_exists = False
+            else:
+                if stat.S_ISLNK(st.st_mode):
+                    raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink or reparse point inside '{root_dir}': {nxt}")
+                if not stat.S_ISDIR(st.st_mode):
+                    raise YscbError(ErrorCode.ACCESS_DENIED, f"Non-directory intermediate path inside '{root_dir}': {nxt}")
+        cur = nxt
+    return cur
+
+
+def vfs_read_bytes_posix_fast_path(
+    provider: VfsProvider,
+    terminal_provider: VfsProvider,
+    terminal_uri: SemanticUri,
+    raw_path: str,
+) -> bytes:
+    """輸入掛載/終端實體提供者與已驗中繼無連結之 POSIX 路徑 -> 單次 O_RDONLY|O_NOFOLLOW|O_NONBLOCK + fstat 讀常規檔 -> 回傳 bytes。"""
+    if VfsCapabilities.READABLE not in provider.base_capabilities:
+        raise YscbError(ErrorCode.ACCESS_DENIED, f"Scheme '{provider.scheme}://' is not readable.")
+    if VfsCapabilities.READABLE not in terminal_provider.base_capabilities:
+        raise YscbError(ErrorCode.ACCESS_DENIED, f"Scheme '{terminal_provider.scheme}://' is not readable.")
+    expose_path = VfsCapabilities.PHYSICAL_PATH in terminal_provider.base_capabilities
+    err_lbl = raw_path if expose_path else str(terminal_uri)
+    try:
+        fd = os.open(raw_path, _NOFOLLOW_OPEN_FLAGS)
+    except FileNotFoundError as exc:
+        if not expose_path:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), err_lbl) from exc
+        raise
+    except PermissionError:
+        try:
+            l_st = os.lstat(raw_path)
+        except OSError:
+            l_st = None
+        if l_st is not None:
+            if stat.S_ISDIR(l_st.st_mode):
+                raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), err_lbl) from None
+            if stat.S_ISLNK(l_st.st_mode) or not stat.S_ISREG(l_st.st_mode):
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    f"Refusing to read non-regular or symlinked path: {err_lbl}",
+                ) from None
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENXIO, errno.EOPNOTSUPP, errno.EMLINK):
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                f"Refusing to read non-regular or symlinked path: {err_lbl}",
+            ) from exc
+        if exc.errno == errno.EISDIR:
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), err_lbl) from exc
+        raise
+    try:
+        f_st = os.fstat(fd)
+        if stat.S_ISDIR(f_st.st_mode):
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), err_lbl)
+        if not stat.S_ISREG(f_st.st_mode):
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                f"Refusing to read non-regular or symlinked path: {err_lbl}",
+            )
+        raw_io = os.fdopen(fd, "rb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    with raw_io as handle:
+        return handle.read()
+
+
 def vfs_read_bytes_resolved_physical(
     provider: VfsProvider,
     terminal_provider: VfsProvider,
