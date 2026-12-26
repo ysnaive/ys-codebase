@@ -2691,11 +2691,41 @@ def _verify_foundation_dag_primitive() -> None:
             raise AssertionError("Invalid DAG input/policy must raise ValueError")
 
 
+@dataclass(frozen=True, slots=True)
+class _W7CyclicCodecNode:
+    name: str
+    children: tuple[_W7CyclicCodecNode, ...] = ()
+
+
 class TestFoundationFs(LogicalTestFixture):
     """Decomposed test_foundation_fs.py checks."""
 
     def test_codec_contracts(self) -> None:
         _verify_codec_contracts()
+
+    def test_w7_cyclic_dataclass_active_memo_dc_plans(self) -> None:
+        """Verify W7-P1: cyclic dataclass compiles _DcCodecPlan once per encode/decode and clears active memo."""
+        from core.foundation import codec as codec_mod
+
+        tree = _W7CyclicCodecNode(
+            "root",
+            tuple(_W7CyclicCodecNode(f"c{i}", (_W7CyclicCodecNode(f"leaf{i}"),)) for i in range(6)),
+        )
+        orig_classify = codec_mod._classify_dc_field_plan
+        calls: list[str] = []
+
+        def _spy_classify(name: str, is_req: bool, getter: object, raw_type: object) -> object:
+            calls.append(name)
+            return orig_classify(name, is_req, getter, raw_type)  # type: ignore[arg-type]
+
+        with unittest.mock.patch.object(codec_mod, "_classify_dc_field_plan", side_effect=_spy_classify):
+            raw = DataclassCodec.encode_typed(_W7CyclicCodecNode, tree)
+            check(len(calls) == 2, f"Expected 1 plan compile (2 fields) on encode, got {len(calls)} calls")
+            calls.clear()
+            decoded = DataclassCodec.decode(_W7CyclicCodecNode, raw)
+            check(len(calls) == 2, f"Expected 1 plan compile (2 fields) on decode, got {len(calls)} calls")
+        check(decoded == tree, "Cyclic tree round-trip mismatch")
+        check(codec_mod._CodecMetadataCache.instance().active.dc_plans is None, "active.dc_plans must reset to None")
 
     def test_wave12_value_objects_and_env(self) -> None:
         _verify_wave12_value_objects_and_env()

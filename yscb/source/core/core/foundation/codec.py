@@ -190,11 +190,12 @@ class _ActiveCodecMemo(threading.local):
     """繼承自 `threading.local` 之每執行緒單次頂層操作暫態備忘錄，供遞迴或區域型別共享已解析 `DcMeta` 與已驗證 Schema 集合。Post-init Invariants：首次存取時 `dc_meta = None` 且 `valid_schemas = None`，僅在頂層入口執行期間設為臨時容器並由最外層 `finally` 重設回 `None`。"""
 
     def __init__(self) -> None:
-        """輸入前提：由 `threading.local` 於各執行緒首次存取時自動觸發。核心轉換：將當前執行緒專屬之 `self.dc_meta`、`self.valid_schemas`、`self.dc_getters` 與 `self.valid_encode_dcs` 初始化為 `None`。回傳保證與拋錯條件：回傳 `None`，不拋出例外。"""
+        """輸入前提：由 `threading.local` 於各執行緒首次存取時自動觸發。核心轉換：將當前執行緒專屬之 `self.dc_meta`、`self.valid_schemas`、`self.dc_getters`、`self.valid_encode_dcs` 與 `self.dc_plans` 初始化為 `None`。回傳保證與拋錯條件：回傳 `None`，不拋出例外。"""
         self.dc_meta: Optional[dict[type[object], DcMeta]] = None
         self.valid_schemas: Optional[set[object]] = None
         self.dc_getters: Optional[dict[type[object], tuple[FieldGetter, ...]]] = None
         self.valid_encode_dcs: Optional[set[type[object]]] = None
+        self.dc_plans: Optional[dict[type[object], _DcCodecPlan]] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1435,13 +1436,20 @@ def _classify_dc_field_plan(
 
 
 def _get_dc_codec_plan(dc_cls: type[object]) -> Optional[_DcCodecPlan]:
-    """入非泛型@dataclass->查或建置弱引用欄位計畫快取(區域類別回None)->回_DcCodecPlan?"""
+    """入非泛型@dataclass->查執行緒暫態備忘錄或弱引用欄位計畫快取(區域類別回None)->回_DcCodecPlan?"""
     if ".<locals>." in dc_cls.__qualname__ or _generic_type_params(dc_cls):
         return None
     cache = _CodecMetadataCache.instance()
+    act_plans = cache.active.dc_plans
+    if act_plans is not None:
+        act_hit = act_plans.get(dc_cls)
+        if act_hit is not None:
+            return act_hit
     with cache.lock:
         hit = cache.dc_plans.get(dc_cls)
     if hit is not None:
+        if act_plans is not None:
+            act_plans[dc_cls] = hit
         return hit
     try:
         init_specs, hints, known = _get_dc_meta(dc_cls, None)
@@ -1455,6 +1463,8 @@ def _get_dc_codec_plan(dc_cls: type[object]) -> Optional[_DcCodecPlan]:
         for fn, is_req in init_specs
     )
     plan = _DcCodecPlan(fields=plans, known=known)
+    if act_plans is not None:
+        act_plans[dc_cls] = plan
     with cache.lock:
         if dc_cls in cache.dc_meta:
             cache.dc_plans[dc_cls] = plan
@@ -1683,7 +1693,7 @@ def _decode_by_type(tp: object, raw: object, *, max_depth: int, localns: Optiona
     act = cache.active
     owns_act = act.dc_meta is None
     if owns_act:
-        act.dc_meta, act.valid_schemas = {}, set()
+        act.dc_meta, act.valid_schemas, act.dc_plans = {}, set(), {}
     try:
         _ensure_schema_valid_once(tp, localns=localns)
         return _decode_value(tp, raw, path="$", depth=0, max_depth=max_depth, localns=localns)
@@ -1691,7 +1701,7 @@ def _decode_by_type(tp: object, raw: object, *, max_depth: int, localns: Optiona
         raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, str(exc)) from exc
     finally:
         if owns_act:
-            act.dc_meta, act.valid_schemas = None, None
+            act.dc_meta, act.valid_schemas, act.dc_plans = None, None, None
 
 
 # 強型別執行期物件至線路安全 JSON 之防循環參照遞迴編碼管線
@@ -2187,7 +2197,7 @@ def _encode_by_type(expected_type: Optional[object], obj: object, *, max_depth: 
     act = cache.active
     owns_act = act.dc_meta is None
     if owns_act:
-        act.dc_meta, act.valid_schemas, act.dc_getters, act.valid_encode_dcs = {}, set(), {}, set()
+        act.dc_meta, act.valid_schemas, act.dc_getters, act.valid_encode_dcs, act.dc_plans = {}, set(), {}, set(), {}
     try:
         active_ids: set[int] = set()
         if expected_type is None:
@@ -2198,7 +2208,7 @@ def _encode_by_type(expected_type: Optional[object], obj: object, *, max_depth: 
         raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, str(exc)) from exc
     finally:
         if owns_act:
-            act.dc_meta, act.valid_schemas, act.dc_getters, act.valid_encode_dcs = None, None, None, None
+            act.dc_meta, act.valid_schemas, act.dc_getters, act.valid_encode_dcs, act.dc_plans = None, None, None, None, None
 
 
 def _class_or_fields_mention_prefix(dc_cls: type[object], hints: Mapping[str, object], prefix: str) -> bool:
