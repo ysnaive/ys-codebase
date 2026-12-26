@@ -19,11 +19,11 @@ if TYPE_CHECKING:
         DaemonWatcherConfig,
         IdleTtlMonitor,
         PeriodicTriggerLoop,
-        SingleFlightDaemonSpawner,
         WorkspaceDaemon,
     )
     from core.execution.daemon.spawn_probe import (
         REAP_THRESHOLD,
+        SingleFlightDaemonSpawner,
         bind_daemon_pid,
         env_fingerprint,
         is_reaping_env,
@@ -44,7 +44,7 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "IdleTtlMonitor": "core.execution.daemon.service",
         "PeriodicTriggerLoop": "core.execution.daemon.service",
         "REAP_THRESHOLD": "core.execution.daemon.spawn_probe",
-        "SingleFlightDaemonSpawner": "core.execution.daemon.service",
+        "SingleFlightDaemonSpawner": "core.execution.daemon.spawn_probe",
         "WorkspaceDaemon": "core.execution.daemon.service",
         "bind_daemon_pid": "core.execution.daemon.spawn_probe",
         "env_fingerprint": "core.execution.daemon.spawn_probe",

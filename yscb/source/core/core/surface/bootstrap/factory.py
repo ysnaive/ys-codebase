@@ -28,6 +28,7 @@ from core.execution.runtime import (
     YscbModule,
     bind_locale_getter_dialect,
     bind_locale_getter_owner,
+    make_active_bound_profiler,
     resolve_active_call_tree_id,
     resolve_vfs_access_policy,
     unbind_locale_getter_dialect,
@@ -366,7 +367,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 self._snapshot_vault = SnapshotVault(host_dir=host_dir, yscb_root=yscb_root)
                 self._readonly_policy = ReadonlyPolicy()
                 self._echo_guard = VfsEchoGuard()
-                self._env_pool = _env.ImmutableVenvPool(yscb_root=yscb_root, cache_dir=self._cache_dir)
+                self._env_pool: Optional[_env.ImmutableVenvPool] = None
                 self._env_probe: Optional[_env.EnvHealthProbe] = None
                 self._env_gc: Optional[_env.EnvGarbageCollector] = None
                 self._package_engine: Optional[_installer.OfflinePackageEngine] = None
@@ -496,7 +497,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
 
     def _acquire_env_lease(self, venv_python: HostPath) -> Optional[Callable[[], None]]:
         """入py->取venv租約->回回呼?"""
-        lease = _env.acquire_env_lease_for_python(self._env_pool, venv_python)
+        lease = _env.acquire_env_lease_for_python(self.env_pool, venv_python)
         return lease.release if lease is not None else None
 
     def _touch_env_used_for_python(self, venv_python: HostPath) -> None:
@@ -560,7 +561,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         self._locale = bundle.locale
         self._sync_bound_locale_dialect_locked()
         self._svc_factory = bundle.svc_factory
-        self._kernel_profiler.bind_runtime_profiler(self._svc_factory(CORE_MODULE_ID).profiler)
+        self._kernel_profiler.bind_runtime_profiler(make_active_bound_profiler())
         self._space_scanner = bundle.space_scanner
 
     def _is_closed_or_closing(self) -> bool:
@@ -794,21 +795,23 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
 
     @property
     def env_pool(self) -> _env.ImmutableVenvPool:
-        """入->讀環境池->回環境池"""
+        """入->按需建環境池->回環境池"""
+        if self._env_pool is None:
+            self._env_pool = _env.ImmutableVenvPool(yscb_root=self._yscb_root, cache_dir=self._cache_dir)
         return self._env_pool
 
     @property
     def env_probe(self) -> _env.EnvHealthProbe:
         """入->按需建探測器->回探測器"""
         if self._env_probe is None:
-            self._env_probe = _env.EnvHealthProbe(self._env_pool)
+            self._env_probe = _env.EnvHealthProbe(self.env_pool)
         return self._env_probe
 
     @property
     def env_gc(self) -> _env.EnvGarbageCollector:
         """入->按需建回收器->回回收器"""
         if self._env_gc is None:
-            self._env_gc = _env.EnvGarbageCollector(self._env_pool)
+            self._env_gc = _env.EnvGarbageCollector(self.env_pool)
         return self._env_gc
 
     @property
@@ -821,7 +824,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                     yscb_root=self._yscb_root,
                     config_store=self._config_store,
                     snapshot_vault=self._snapshot_vault,
-                    env_pool=self._env_pool,
+                    env_pool=self.env_pool,
                     vfs=self._kernel_vfs,
                 )
             return self._package_engine
@@ -877,7 +880,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         """入模組ID與源碼路徑->驗證manifest.json並隔離編譯三份靜態契約->回CompileContractsOutput"""
         return compile_module_source_contracts_impl(
             self._yscb_root,
-            self._env_pool,
+            self.env_pool,
             self._discover_allowed_manifests,
             module_id,
             source_dir,

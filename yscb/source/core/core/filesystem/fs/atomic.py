@@ -44,7 +44,7 @@ _ATOMIC_STAGING_RE = re.compile(r"\.tmp_\d+_[0-9a-f]{12}$")
 
 def is_atomic_staging_filename(name: str) -> bool:
     """接收單一檔名字串 name，以預編譯正則比對是否符合原子寫入暫存檔命名格式 .tmp_<pid>_<hex12>（純記憶體比對零磁碟 I/O）；回傳 bool 不拋錯。"""
-    return _ATOMIC_STAGING_RE.search(name) is not None
+    return ".tmp_" in name and _ATOMIC_STAGING_RE.search(name) is not None
 
 
 def _lstat_nofollow_or_none(raw_path: str) -> Optional[os.stat_result]:

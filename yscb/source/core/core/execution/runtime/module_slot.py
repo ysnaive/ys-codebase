@@ -1232,7 +1232,9 @@ class _StepTaskContext(TaskContext):
     @property
     def profiler(self) -> Profiler:
         """入()->取Profiler->回Profiler"""
-        return unwrap_active_profiler(self._svc().profiler)
+        if self._cached_services is not None:
+            return unwrap_active_profiler(self._cached_services.profiler)
+        return resolve_active_profiler()
 
     def load_config(self, config_cls: type[TConfig]) -> TConfig:
         """入cls->載cfg->回TConfig"""

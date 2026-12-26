@@ -1838,6 +1838,7 @@ class ConfigStore:
             mod_id.value,
             _CFG_MOD_SCHEMA_FILENAME,
         )
+        racy_floor_ns = time.time_ns() - 2_000_000_000
         proj_sig = _cfg_stat_signature(proj_path)
         local_sig = _cfg_stat_signature(local_path)
         schema_sig = _cfg_stat_signature(schema_path)
@@ -1850,6 +1851,9 @@ class ConfigStore:
             and proj_sig.mtime_ns >= 0
             and local_sig.mtime_ns >= 0
             and schema_sig.mtime_ns >= 0
+            and (not proj_sig.exists or proj_sig.mtime_ns < racy_floor_ns)
+            and (not local_sig.exists or local_sig.mtime_ns < racy_floor_ns)
+            and (not schema_sig.exists or schema_sig.mtime_ns < racy_floor_ns)
         ):
             return cached.merged
         merged, _disk_schema, _lit_props = self._read_and_merge_module_layers(
@@ -1866,6 +1870,9 @@ class ConfigStore:
             and post_proj_sig.mtime_ns >= 0
             and post_local_sig.mtime_ns >= 0
             and post_schema_sig.mtime_ns >= 0
+            and (not post_proj_sig.exists or post_proj_sig.mtime_ns < racy_floor_ns)
+            and (not post_local_sig.exists or post_local_sig.mtime_ns < racy_floor_ns)
+            and (not post_schema_sig.exists or post_schema_sig.mtime_ns < racy_floor_ns)
         ):
             if mod_id not in self._module_cache and len(self._module_cache) >= _CFG_MODULE_CACHE_MAX:
                 oldest_key = next(iter(self._module_cache))

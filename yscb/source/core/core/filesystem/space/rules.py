@@ -691,6 +691,18 @@ def _rule_matches_coords(comp: _SpcCompiledRule, coords: SpcCandidateCoords) -> 
     return False
 
 
+@dataclass(frozen=True, slots=True)
+class SpcLeafRuleView:
+    """單層葉節點快速比對檢視：僅於無 _fallback 與無目錄前綴規則時啟用，免為每檔配置 SpcCandidateCoords。"""
+
+    eligible: bool
+    has_all: bool
+    exact_names: frozenset[str]
+    ext_suffixes: tuple[str, ...]
+    rel_exact: frozenset[str]
+    uri_exact: frozenset[str]
+
+
 class SpcCompiledRuleSet:
     """對稱預編譯規則集與剪枝器。拆分為 O(1) 集合／前後綴快篩表與 _fallback tuple，唯讀無鎖。"""
 
@@ -776,6 +788,18 @@ class SpcCompiledRuleSet:
         self._uri_exact: frozenset[str] = frozenset(uri_exact)
         self._dir_only_uri_exact: frozenset[str] = frozenset(dir_only_uri_exact)
         self._uri_prefixes: tuple[str, ...] = tuple(uri_prefixes)
+        self._leaf_view = SpcLeafRuleView(
+            eligible=(not self._fallback and not self._rel_prefixes and not self._uri_prefixes),
+            has_all=self._has_all,
+            exact_names=self._exact_names,
+            ext_suffixes=self._ext_suffixes,
+            rel_exact=self._rel_exact,
+            uri_exact=self._uri_exact,
+        )
+
+    def leaf_fast_view(self) -> SpcLeafRuleView:
+        """回傳預建置之唯讀葉節點快篩檢視 SpcLeafRuleView，無 I/O 無鎖。"""
+        return self._leaf_view
 
     @property
     def items(self) -> tuple[SpcRuleItem, ...]:

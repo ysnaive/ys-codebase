@@ -30,6 +30,7 @@ from core.execution.runtime.contracts import ConfigViewPort, ModuleRuntimeServic
 from core.filesystem.fs import (
     has_symlink_raw_path,
     is_symlink_or_reparse,
+    resolve_contained_subpath,
     try_resolve_contained_subpath,
 )
 from core.filesystem.space import HashPolicy, SpaceRegistry, SpaceSpec
@@ -62,7 +63,6 @@ from core.foundation import (
     NullProfiler,
     Profiler,
     ProfilerNodeSnapshot,
-    SemanticUri,
     StructuredLogger,
     YscbError,
     clone_strict_json_object,
@@ -727,14 +727,31 @@ def build_default_module_services(workspace_root: HostPath, module_id: ModuleId)
     )
 
 
+def make_active_bound_profiler() -> Profiler:
+    """無參數 -> 建立委派當前 ContextVar Profiler 之無狀態介面轉接器 -> 回 Profiler。"""
+    return _ActiveBoundProfiler()
+
+
 def build_extra_mount_rules(
     host_dir: HostPath,
     yscb_root: HostPath,
     proj_info: ResolvedProjectRoot,
     cfg_store: ConfigStore,
     core_agg: AggregatedContributes,
+    *,
+    std_rules: Optional[tuple[MountRule, ...]] = None,
 ) -> tuple[MountRule, ...]:
     """入雙根、專案根資訊、ConfigStore與core聚合結果 -> 轉換驗證通過之uri_schemes為額外MountRule元組 -> 回MountRule元組。"""
+    base_std = (
+        std_rules
+        if std_rules is not None
+        else build_standard_mount_rules(
+            host_dir,
+            yscb_root,
+            project_root=proj_info.project_root,
+        )
+    )
+    rules_by_scheme: dict[str, MountRule] = {r.scheme: r for r in base_std}
     rules: list[MountRule] = []
     caps = (
         VfsCapabilities.READABLE
@@ -765,23 +782,49 @@ def build_extra_mount_rules(
                 config_binding=item.config_binding,
                 description=item.description,
             )
-            probe_table = UriMountTable(
-                build_standard_mount_rules(
-                    host_dir,
-                    yscb_root,
-                    project_root=proj_info.project_root,
-                    extra_rules=(*rules, cand_rule),
-                )
-            )
         except (ValueError, YscbError):
             continue
+        if cand_rule.scheme in rules_by_scheme:
+            continue
+        if cand_rule.target_path is not None and (
+            is_symlink_or_reparse(str(cand_rule.target_path))
+            or has_symlink_raw_path(str(cand_rule.target_path))
+        ):
+            continue
+
+        # Resolve alias chain in memory against base_std + accepted rules + cand_rule
         resolved_hp: Optional[HostPath] = None
-        try:
-            resolved_hp = probe_table.resolve_physical(SemanticUri(item.scheme, ""))
-        except YscbError as exc:
-            if exc.detail.code != ErrorCode.URI_UNDEFINED:
-                continue
-            resolved_hp = None
+        valid_target = True
+        cur_rule: Optional[MountRule] = cand_rule
+        prefix_parts: list[str] = []
+        visited: set[str] = set()
+        while cur_rule is not None and cur_rule.target_uri is not None:
+            if cur_rule.scheme in visited:
+                valid_target = False
+                break
+            visited.add(cur_rule.scheme)
+            t_uri = cur_rule.target_uri
+            if t_uri.rel_path:
+                prefix_parts.append(t_uri.rel_path)
+            next_scheme = t_uri.scheme
+            if next_scheme == cand_rule.scheme:
+                valid_target = False
+                break
+            cur_rule = rules_by_scheme.get(next_scheme)
+        if not valid_target:
+            continue
+        if cur_rule is not None and cur_rule.target_path is not None:
+            term_hp = cur_rule.target_path
+            if prefix_parts:
+                full_rel = "/".join(reversed(prefix_parts))
+                try:
+                    resolved_hp = resolve_contained_subpath(term_hp, *full_rel.split("/"))
+                except (ValueError, YscbError):
+                    continue
+            else:
+                if has_symlink_raw_path(str(term_hp)):
+                    continue
+                resolved_hp = term_hp
         if not is_permitted_contributed_mount_root(
             resolved_hp,
             owner=item.owner,
@@ -790,6 +833,7 @@ def build_extra_mount_rules(
             proj_info=proj_info,
         ):
             continue
+        rules_by_scheme[cand_rule.scheme] = cand_rule
         rules.append(cand_rule)
     return tuple(rules)
 
@@ -982,15 +1026,21 @@ def _create_workspace_services_factory_impl(
                         provenance=ProvenanceGraph({}),
                     )
                 proj_info = resolve_workspace_project_root(host_dir, eff_cfg)
-                extra_rules = build_extra_mount_rules(host_dir, yscb_root, proj_info, eff_cfg, core_agg)
-                std_rules = build_standard_mount_rules(
+                base_std_rules = build_standard_mount_rules(
                     host_dir,
                     yscb_root,
                     project_root=proj_info.project_root,
-                    extra_rules=extra_rules,
+                )
+                extra_rules = build_extra_mount_rules(
+                    host_dir,
+                    yscb_root,
+                    proj_info,
+                    eff_cfg,
+                    core_agg,
+                    std_rules=base_std_rules,
                 )
                 ro_policy = ReadonlyPolicy()
-                mount_tbl = UriMountTable(std_rules)
+                mount_tbl = UriMountTable((*base_std_rules, *extra_rules))
                 probe_hub = VfsHub(mount_tbl, readonly_policy=ro_policy, access_policy=acc_policy)
                 dyn_db_hp = try_resolve_contained_subpath(yscb_root, "storage.local", "core", "space", "state.db")
                 static_sp = extract_contributed_spaces(
@@ -1142,7 +1192,6 @@ def _create_workspace_services_factory_impl(
 
             def _load_cfg(config_cls: type[object], _m: ModuleId = eff_cfg_mod) -> object:
                 with lock:
-                    eff_cfg.reload()
                     return eff_cfg.load_typed(_m, config_cls)
 
             def _load_contrib(_m: ModuleId = module_id, _agg: ContributesAggregator = agg) -> AggregatedContributes:

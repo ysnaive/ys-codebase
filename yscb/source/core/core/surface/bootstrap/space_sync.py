@@ -115,12 +115,18 @@ def build_vfs_from_core_agg(
     """入組態與貢獻->建置掛載表與VfsHub->回VfsRebuildResult"""
     proj_info = resolve_workspace_project_root(host_dir, config_store)
     proj_root, proj_disabled = proj_info.project_root, proj_info.disabled
+    base_std_rules = build_standard_mount_rules(
+        host_dir,
+        yscb_root,
+        project_root=proj_root,
+    )
     extra_mounts = build_extra_mount_rules(
         host_dir,
         yscb_root,
         proj_info,
         config_store,
         core_agg,
+        std_rules=base_std_rules,
     )
     active_roots: list[HostPath] = []
     seen_root_keys: set[str] = set()
@@ -137,14 +143,7 @@ def build_vfs_from_core_agg(
         if r_ck not in seen_root_keys:
             seen_root_keys.add(r_ck)
             active_roots.append(cand_r)
-    mount_table = UriMountTable(
-        build_standard_mount_rules(
-            host_dir,
-            yscb_root,
-            project_root=proj_root,
-            extra_rules=extra_mounts,
-        )
-    )
+    mount_table = UriMountTable((*base_std_rules, *extra_mounts))
     acc_policy = resolve_vfs_access_policy(config_store)
     auth_ro = filter_authorized_readonly_schemes(acc_policy.extra_writable_schemes)
     vfs_hub = VfsHub(

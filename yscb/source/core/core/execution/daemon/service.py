@@ -22,18 +22,16 @@ import uuid
 
 from core.execution.daemon.spawn_probe import (
     bind_daemon_pid,
-    is_reaping_env,
     mark_clean_exit,
-    record_spawn,
 )
 from core.execution.lifecycle import ContainerState
 from core.execution.rpc import (
     DAEMON_ENDPOINT_FILENAME, DAEMON_SUBDIR, FrameKind, InboundCallHandler,
-    RpcServerListener, build_daemon_endpoint_dict, probe_daemon_endpoint,
+    RpcServerListener, build_daemon_endpoint_dict,
 )
 from core.execution.runtime import (
     CONFIG_CHANGED_EVENT_ID, CORE_MODULE_ID, INSTALLER_LOCK_FILENAME, LOCKS_SUBDIR, MODULES_DIRNAME,
-    CallPropagationContext, ConfigViewPort, DaemonRpcInvokeReply, DaemonSpawner, DeferredBackgroundSubscriberBatch, ExecutionPriority,
+    CallPropagationContext, ConfigViewPort, DaemonRpcInvokeReply, DeferredBackgroundSubscriberBatch, ExecutionPriority,
     InvocationCorrelationContext, InvokeRequest, RuntimeDispatcher, TaskRouteSpec, VfsEchoGuardPort, WorkerProcessSnapshot,
     active_invocation_correlation_scope,
 )
@@ -51,7 +49,7 @@ from core.foundation.primitives import (
     clone_strict_json_object, require_non_none, require_pure_bool, require_pure_int, require_pure_str,
     require_typed_frozenset, require_typed_tuple, safe_real_to_float, strict_parse_json_object,
 )
-from core.foundation.proc import SignalWakeupGuard, is_process_alive, is_public_env_truthy, read_flight_log_env, spawn_detached
+from core.foundation.proc import SignalWakeupGuard, read_flight_log_env
 from core.foundation.profiler import (
     DaemonLogRecord,
     ExecutionTraceRecord,
@@ -65,8 +63,6 @@ from core.foundation.profiler import (
 
 DaemonRunState = ContainerState
 _DAEMON_LOCK_FILENAME: str = "daemon.lock"
-_SPAWN_LOCK_FILENAME: str = "spawn.lock"
-_SPAWN_LEASE_FILENAME: str = "spawn_lease.json"
 _PERIODIC_STATE_FILENAME: Final[str] = "periodic_state.json"
 _RECENT_BG_ERRORS_MAXLEN: Final[int] = 16
 _MAX_IN_FLIGHT_TASKS_SNAPSHOT: Final[int] = 64
@@ -405,86 +401,6 @@ class _DirtyPathsAccumulator:
         """入self->加鎖判_reload_modules含core->回bool"""
         with self._lock:
             return CORE_MODULE_ID in self._reload_modules
-
-
-class SingleFlightDaemonSpawner(DaemonSpawner):
-    """單飛啟動器,非阻塞spawn鎖與租約防啟動風暴"""
-
-    def __init__(
-        self, cache_dir: HostPath, daemon_argv_builder: Callable[[HostPath], Sequence[str]],
-        *, lease_cooldown_sec: float = 1.5, sandbox_restricted: bool = False,
-    ) -> None:
-        """入cache/builder->夾限冷卻秒->回None/拋錯"""
-        self._cache_dir, self._argv_builder = cache_dir, daemon_argv_builder
-        self._lease_cooldown_sec = clamp_wait_sec(lease_cooldown_sec, allow_inf=False, allow_none=False, label="lease_cooldown_sec")
-        self._sandbox_restricted = sandbox_restricted
-
-    def can_spawn_in_environment(self) -> bool:
-        """入self->依沙盒旗標與實證背景回收探測判可否拉起->回bool"""
-        if self._sandbox_restricted:
-            return False
-        if is_public_env_truthy("YSCB_FORCE_DAEMON"):
-            return True
-        return not is_reaping_env(self._cache_dir)
-
-    def try_spawn_background(self, workspace_root: HostPath) -> bool:
-        """入root->探端點驗回收探針持spawn鎖拉起並紀錄PID->回bool"""
-        if probe_daemon_endpoint(self._cache_dir, workspace_root) is not None:
-            return False
-        if self._sandbox_restricted:
-            return False
-        if not is_public_env_truthy("YSCB_FORCE_DAEMON") and is_reaping_env(
-            self._cache_dir,
-            workspace_root=workspace_root,
-            daemon_active=False,
-        ):
-            return False
-        try:
-            lock = FileLock(resolve_contained_subpath(self._cache_dir, DAEMON_SUBDIR, _SPAWN_LOCK_FILENAME), allow_transitions=False)
-            if not lock.acquire(blocking=False):
-                return False
-        except (OSError, ValueError, YscbError):
-            return False
-        try:
-            if probe_daemon_endpoint(self._cache_dir, workspace_root) is not None:
-                return False
-            lease_path = resolve_contained_subpath(self._cache_dir, DAEMON_SUBDIR, _SPAWN_LEASE_FILENAME)
-            now_epoch = time.time()
-            if _is_spawn_lease_active(read_json_dict(lease_path), now_epoch, self._lease_cooldown_sec):
-                return False
-            spawned_pid = spawn_detached(list(self._argv_builder(workspace_root)), cwd=workspace_root)
-            atomic_write_json(lease_path, {"spawned_epoch": now_epoch, "pid": spawned_pid})
-            record_spawn(self._cache_dir, spawned_pid)
-            return True
-        except (OSError, ValueError, YscbError):
-            return False
-        finally:
-            lock.release()
-
-
-def _is_spawn_lease_active(
-    lease_data: Optional[JsonObject],
-    now_epoch: float,
-    cooldown_sec: float,
-    *,
-    ignore_pid: Optional[int] = None,
-) -> bool:
-    """入dict/時戳/冷卻秒->驗視窗內且PID存活->回bool"""
-    if lease_data is None:
-        return False
-    ts_raw, pid_raw = lease_data.get("spawned_epoch", 0.0), lease_data.get("pid", 0)
-    try:
-        last_ts = safe_real_to_float(ts_raw)
-    except ValueError:
-        return False
-    lease_pid = pid_raw if isinstance(pid_raw, int) and not isinstance(pid_raw, bool) else 0
-    return (
-        math.isfinite(last_ts)
-        and lease_pid > 0
-        and lease_pid != ignore_pid
-        and 0.0 <= (now_epoch - last_ts) < cooldown_sec
-        and is_process_alive(lease_pid)
-    )
 
 
 def _normalize_idle_ttl_sec(ttl_sec: Optional[float]) -> Optional[float]:

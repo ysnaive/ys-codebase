@@ -25,6 +25,7 @@ from core.filesystem.fs import (
     read_nofollow_regular_bytes,
     resolve_contained_subpath,
 )
+from core.foundation.errors import YscbError
 from core.foundation.primitives import (
     IS_WINDOWS,
     EnvHash,
@@ -461,6 +462,19 @@ def env_quick_probe_issues(env_dir: HostPath, spec: EnvSpec) -> tuple[str, ...]:
         if meta.pip_specs != spec.pip_specs:
             issues.append("Environment metadata pip_specs does not match spec.")
     return tuple(issues)
+
+
+def env_probe_ready_python(yscb_root: HostPath, spec: EnvSpec) -> Optional[HostPath]:
+    """入根與EnvSpec->純唯讀檢查虛擬環境就緒並回傳直譯器路徑(不匯入venv)->回HostPath或None"""
+    if not isinstance(spec, EnvSpec):
+        raise ValueError(f"Expected EnvSpec, got {spec!r}")
+    try:
+        env_dir = resolve_contained_subpath(yscb_root, ".venv", spec.dirname)
+    except YscbError:
+        return None
+    if env_quick_probe_issues(env_dir, spec):
+        return None
+    return env_find_python_exe(env_dir)
 
 
 def _ensure_dir_writable(raw_dir: str, *, clear_readonly: bool) -> None:

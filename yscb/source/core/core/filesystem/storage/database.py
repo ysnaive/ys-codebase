@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import errno
 import math
 import os
 import sqlite3
@@ -526,7 +527,7 @@ def _stg_verify_sqlite_files_safe(physical_path: HostPath, uri_text: str) -> Non
             remediation="Ensure 'storage.local://' contains only regular directories and files.",
         )
     for idx, cand in enumerate((raw_base, f"{raw_base}-wal", f"{raw_base}-shm", f"{raw_base}-journal")):
-        if is_symlink_or_reparse(cand) or has_symlink_raw_path(cand):
+        if os.name != "posix" and is_symlink_or_reparse(cand):
             raise YscbError(
                 ErrorCode.ACCESS_DENIED,
                 f"Refusing symlink or reparse SQLite file for '{uri_text}': {cand}",
@@ -536,6 +537,12 @@ def _stg_verify_sqlite_files_safe(physical_path: HostPath, uri_text: str) -> Non
             st = os.lstat(cand)
         except FileNotFoundError:
             continue
+        if stat.S_ISLNK(st.st_mode):
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                f"Refusing symlink or reparse SQLite file for '{uri_text}': {cand}",
+                remediation="Remove symbolic links or reparse points from 'storage.local://'.",
+            )
         if stat.S_ISDIR(st.st_mode) and idx == 0:
             raise YscbError(
                 ErrorCode.STORAGE_CORRUPT,
@@ -556,9 +563,11 @@ def _stg_open_sqlite_conn(
     uri_text: str,
     *,
     writable: bool,
+    verify_files: bool = True,
 ) -> sqlite3.Connection:
     """physical_path,options,uri_text,writable -> 驗檔後 isolation_level=None 開連線設 WAL/PRAGMA -> 回傳 Connection；失敗關檔拋錯。"""
-    _stg_verify_sqlite_files_safe(physical_path, uri_text)
+    if verify_files:
+        _stg_verify_sqlite_files_safe(physical_path, uri_text)
     try:
         if writable:
             conn = sqlite3.connect(
@@ -1304,12 +1313,15 @@ class _OpenDbPathState:
                 cls._INSTANCE = cls()
             return cls._INSTANCE
 
-    def acquire_and_clean(self, path_key: str, physical_path: HostPath) -> None:
-        """入path_key與physical_path -> 若無同進程活躍開啟則清除無主殘留 -shm 並遞增參照計數 -> 回None。"""
+    def acquire_and_clean(self, path_key: str, physical_path: HostPath) -> bool:
+        """入path_key與physical_path -> 若無同進程活躍開啟則清除無主殘留 -shm 並遞增參照計數 -> 回是否已有活躍同/跨進程持有者。"""
         with self._lock:
-            if self._counts.get(path_key, 0) == 0:
-                _stg_unlink_stale_shm_before_open(physical_path)
-            self._counts[path_key] = self._counts.get(path_key, 0) + 1
+            cur = self._counts.get(path_key, 0)
+            shared_live = cur > 0
+            if cur == 0:
+                shared_live = _stg_unlink_stale_shm_before_open(physical_path)
+            self._counts[path_key] = cur + 1
+            return shared_live
 
     def clean_if_sole_holder(self, path_key: str, physical_path: HostPath) -> None:
         """入path_key與physical_path -> 僅在同進程唯一持有者時清除剛關閉寫連線之殘留 -shm -> 回None。"""
@@ -1329,30 +1341,31 @@ class _OpenDbPathState:
                 self._counts[path_key] = cur - 1
 
 
-def _stg_unlink_stale_shm_before_open(physical_path: HostPath) -> None:
-    """physical_path -> 若 POSIX 上無同/跨進程持有 WAL-index 鎖則移除殘留 -shm，防 virtiofs ftruncate+mmap SIGBUS -> 回傳 None。"""
+def _stg_unlink_stale_shm_before_open(physical_path: HostPath) -> bool:
+    """physical_path -> 若 POSIX 上無同/跨進程持有 WAL-index 鎖則移除殘留 -shm，防 virtiofs ftruncate+mmap SIGBUS -> 回傳是否有活躍跨進程鎖持有者。"""
     if os.name != "posix":
-        return
+        return False
     shm_str = f"{physical_path}-shm"
     try:
         st = os.lstat(shm_str)
     except OSError:
-        return
+        return False
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return
+        return False
     try:
         fd = os.open(shm_str, os.O_RDWR | os.O_NOFOLLOW)
     except OSError:
-        return
+        return False
     try:
         try:
             fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return
+        except OSError as exc:
+            return exc.errno in (errno.EAGAIN, errno.EACCES)
         try:
             os.unlink(shm_str)
         except OSError:
             pass
+        return False
     finally:
         try:
             os.close(fd)
@@ -1365,7 +1378,7 @@ def _stg_checkpoint_residual_wal_on_open(
     physical_path: HostPath,
     uri_text: str,
 ) -> bool:
-    """write_conn,physical_path,uri_text -> 僅偵測非空殘留 -wal 時執行安全 wal_checkpoint(TRUNCATE) 防 virtiofs SIGBUS -> 回傳是否執行 checkpoint。"""
+    """write_conn,physical_path,uri_text -> 僅偵測非空殘留 -wal 時執行安全 wal_checkpoint(TRUNCATE) 防 virtiofs SIGBUS -> 回傳是否完成無阻塞 checkpoint。"""
     base_str = str(physical_path)
     needs_cp = False
     try:
@@ -1379,8 +1392,8 @@ def _stg_checkpoint_residual_wal_on_open(
     # Why: 已遷移之既有 WAL 庫（崩潰復原或外部快照還原）若殘留未刷平之 -wal/-shm，
     # 在 virtiofs/FUSE 上緊接開啟唯讀連線映射 -shm 會觸發 SIGBUS 秒殺 worker；先以寫連線安全截斷。
     try:
-        _stg_query_one_sql(write_conn, "/*_yscb_int*/ PRAGMA wal_checkpoint(TRUNCATE)", (), uri_text)
-        return True
+        row = _stg_query_one_sql(write_conn, "/*_yscb_int*/ PRAGMA wal_checkpoint(TRUNCATE)", (), uri_text)
+        return row is not None and len(row) >= 1 and row[0] == 0
     except YscbError:
         return False
 
@@ -1416,17 +1429,17 @@ class ModuleDatabase:
         uri_text = str(bound_uri)
         _stg_verify_sqlite_files_safe(phys, uri_text)
         db_path_key = str(phys)
-        _OpenDbPathState.instance().acquire_and_clean(db_path_key, phys)
+        shared_live = _OpenDbPathState.instance().acquire_and_clean(db_path_key, phys)
         write_auth_gate = _StgWriteAuthGate()
         try:
             with active_profiler.scope_relative("Storage/Open"):
-                write_conn = _stg_open_sqlite_conn(phys, options, uri_text, writable=True)
+                write_conn = _stg_open_sqlite_conn(phys, options, uri_text, writable=True, verify_files=False)
                 _stg_install_write_authorizer(write_conn, write_auth_gate)
             try:
                 with active_profiler.scope_relative("Storage/Migrate"):
                     final_ver, did_migrate = _stg_bootstrap_and_migrate(write_conn, steps, uri_text, write_auth_gate)
                     did_residual_cp = False
-                    if not did_migrate:
+                    if not did_migrate and not shared_live:
                         did_residual_cp = _stg_checkpoint_residual_wal_on_open(write_conn, phys, uri_text)
                 if (did_migrate or did_residual_cp) and os.name == "posix":
                     # Why: virtiofs/FUSE 上新建遷移或截斷殘留 WAL 後若沿用同條連線直接掛唯讀池，首次讀寫會因 -shm 頁快取不同步觸發 SIGBUS；
@@ -1584,7 +1597,6 @@ class ModuleDatabase:
             lease: Optional[_StgSnapshotLease] = None
             try:
                 with read_gate.internal_scope():
-                    _stg_exec_sql(conn, "/*_yscb_int*/ PRAGMA query_only = ON", (), self._uri_text)
                     _stg_exec_sql(conn, "/*_yscb_int*/ BEGIN DEFERRED", (), self._uri_text)
                     snap_gen = _stg_read_committed_gen(conn, self._uri_text)
                     cur_sv = _stg_read_schema_version(conn, self._uri_text)

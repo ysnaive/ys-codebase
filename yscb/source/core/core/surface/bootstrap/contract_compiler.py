@@ -1256,7 +1256,7 @@ def _load_schema_probe_versions(probes_hp: Optional[HostPath]) -> dict[str, str]
 def ensure_installed_tasks_indices_impl(
     yscb_root: HostPath,
     config_store: ConfigStore,
-    env_pool: _env.ImmutableVenvPool,
+    env_pool: Optional[_env.ImmutableVenvPool],
     discover_manifests_fn: Callable[[], dict[ModuleId, ModuleManifest]],
     *,
     reload_lock: threading.RLock,
@@ -1272,7 +1272,7 @@ def ensure_installed_tasks_indices_impl(
         if module_ids is not None:
             config_store.reload()
     manifests = dict(initial_manifests) if (initial_manifests is not None and module_ids is None) else discover_manifests_fn()
-    group_specs = _env.ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
+    group_specs = _env.env_resolve_manifest_specs(tuple(manifests.values()))
     sdk_catalog = build_manifest_sdk_catalog(yscb_root, manifests)
     ProtectedModuleLoader.register_sdk_catalog(yscb_root.comparison_key, sdk_catalog)
     targets = (
@@ -1355,7 +1355,14 @@ def ensure_installed_tasks_indices_impl(
                     ProtectedModuleLoader.cleanup_package(art.package_key)
         else:
             env_spec = group_specs.get(mod_id)
-            venv_py = env_pool.get_python_executable(env_spec) if env_spec is not None else None
+            if env_spec is not None:
+                venv_py = (
+                    env_pool.get_python_executable(env_spec)
+                    if env_pool is not None
+                    else _env.env_probe_ready_python(yscb_root, env_spec)
+                )
+            else:
+                venv_py = None
             if venv_py is not None:
                 probe_desc = ModuleDescriptor(
                     module_id=mod_id,

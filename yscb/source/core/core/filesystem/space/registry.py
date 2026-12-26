@@ -294,9 +294,16 @@ class _SpcRegistrySnapshot:
 
 
 def spc_ensure_space_tables(db: ModuleDatabase) -> None:
-    """接收 ModuleDatabase -> 寫交易內冪等檢查並補建五張空間表，建表後於無閒置讀者前即刻 checkpoint -> 無回傳；db 型別錯拋 ValueError，SQL 異常上拋。"""
+    """接收 ModuleDatabase -> 先以唯讀快照快速驗證五張空間表，缺失時始進寫交易冪等補建並 checkpoint -> 無回傳；db 型別錯拋 ValueError，SQL 異常上拋。"""
     if not isinstance(db, ModuleDatabase):
         raise ValueError(f"Expected ModuleDatabase, got {db!r}")
+    with db.read_snapshot() as snap:
+        snap_rows = snap.query_all(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN "
+            "('dynamic_spaces', 'space_snapshots', 'space_files', 'space_change_log', 'consumer_cursors')"
+        )
+        if _SPACE_REQUIRED_TABLES <= {require_pure_str(r[0], "table_name") for r in snap_rows}:
+            return
     created = False
     with db.write_transaction() as tx:
         rows = tx.query_all(
@@ -1801,21 +1808,31 @@ def _compute_dir_cp_fast_safe(
     cur_posix: str,
     cur_norm: str,
     fast_roots: _SpcFastControlRoots,
+    *,
+    single_entry: bool = False,
 ) -> bool:
-    """判定已通過控制面檢查之目錄是否遠離 yscb/host/proj 根，供子項以 d_name=='.git' 快篩；無 I/O -> 回傳 bool。"""
+    """判定已通過控制面檢查之目錄是否可於子項以 d_name=='.git' 快篩；無 I/O -> 回傳 bool。"""
     cur_norm_slash = cur_norm if cur_norm.endswith("/") else f"{cur_norm}/"
-    yscb_r = fast_roots.yscb
-    if yscb_r is not None and (
-        _rel_posix_from_prefix(cur_posix, cur_norm, yscb_r) is not None
-        or yscb_r.norm_exact.startswith(cur_norm_slash)
-    ):
-        return False
     host_r = fast_roots.host
     if host_r is not None and (cur_norm == host_r.norm_exact or host_r.norm_exact.startswith(cur_norm_slash)):
         return False
     proj_r = fast_roots.proj
     if proj_r is not None and (cur_norm == proj_r.norm_exact or proj_r.norm_exact.startswith(cur_norm_slash)):
         return False
+    yscb_r = fast_roots.yscb
+    if yscb_r is not None:
+        rel_yscb = _rel_posix_from_prefix(cur_posix, cur_norm, yscb_r)
+        if rel_yscb is not None:
+            if not single_entry or "/" not in rel_yscb:
+                return False
+            in_host_or_proj = (
+                (host_r is not None and _rel_posix_from_prefix(cur_posix, cur_norm, host_r) is not None)
+                or (proj_r is not None and _rel_posix_from_prefix(cur_posix, cur_norm, proj_r) is not None)
+            )
+            if not in_host_or_proj:
+                return False
+        elif yscb_r.norm_exact.startswith(cur_norm_slash):
+            return False
     return True
 
 
@@ -1888,6 +1905,10 @@ def _walk_own_entries(
     own_records: list[SpcScanFileEntry] = []
     seen_keys: set[str] = set()
     visited_dirs: set[str] = set()
+    valid_segs: set[str] = set()
+    exc_leaf = compiled.compiled_exclude.leaf_fast_view()
+    inc_leaf = compiled.compiled_include.leaf_fast_view()
+    use_leaf_fast = not compiled.negated_presets and exc_leaf.eligible and inc_leaf.eligible
 
     for ent in valid_entries:
         if cancel_token is not None:
@@ -1964,22 +1985,40 @@ def _walk_own_entries(
                 continue
 
         root_cp_fast_safe = (
-            _compute_dir_cp_fast_safe(ent_posix, ent_norm, fast_roots) if enforce_cp_carveout else False
+            _compute_dir_cp_fast_safe(ent_posix, ent_norm, fast_roots, single_entry=single_entry)
+            if enforce_cp_carveout
+            else False
         )
         root_rel_pfx = _compute_dir_rel_prefix(ent_posix, ent_norm, fast_roots)
+        root_inc_matched = (
+            (inc_leaf.has_all or compiled.compiled_include.matches_fast(root_dir_coords))
+            if use_leaf_fast
+            else False
+        )
         dir_stack: list[
-            tuple[Optional[HostPath], str, str, _SpcWalkEntry, SpcCandidateCoords, bool, Optional[str]]
-        ] = [(ent_hp if IS_WINDOWS else None, ent_posix, ent_norm, ent, root_dir_coords, root_cp_fast_safe, root_rel_pfx)]
+            tuple[Optional[HostPath], str, str, _SpcWalkEntry, SpcCandidateCoords, bool, Optional[str], bool]
+        ] = [
+            (
+                ent_hp if IS_WINDOWS else None,
+                ent_posix,
+                ent_norm,
+                ent,
+                root_dir_coords,
+                root_cp_fast_safe,
+                root_rel_pfx,
+                root_inc_matched,
+            )
+        ]
         while dir_stack:
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
-            cur_dir_hp, cur_posix, cur_norm, cur_ent, cur_d_coords, cur_cp_safe, cur_rel_pfx = dir_stack.pop()
+            cur_dir_hp, cur_posix, cur_norm, cur_ent, cur_d_coords, cur_cp_safe, cur_rel_pfx, cur_inc_matched = dir_stack.pop()
             if cur_norm in visited_dirs:
                 continue
             visited_dirs.add(cur_norm)
             try:
                 with os.scandir(str(cur_dir_hp) if cur_dir_hp is not None else cur_posix) as scan_it:
-                    dir_entries = sorted(scan_it, key=lambda d: d.name)
+                    dir_entries = list(scan_it) if single_entry else sorted(scan_it, key=lambda d: d.name)
             except OSError:
                 continue
 
@@ -1989,7 +2028,7 @@ def _walk_own_entries(
             cur_ent_rel = cur_d_coords.entry_rel
             cur_dir_parts = cur_d_coords.parts
             next_dirs: list[
-                tuple[Optional[HostPath], str, str, _SpcWalkEntry, SpcCandidateCoords, bool, Optional[str]]
+                tuple[Optional[HostPath], str, str, _SpcWalkEntry, SpcCandidateCoords, bool, Optional[str], bool]
             ] = []
             for d_ent in dir_entries:
                 d_name = d_ent.name
@@ -2047,47 +2086,125 @@ def _walk_own_entries(
                         next_norm = os.path.normcase(next_posix).replace("\\", "/")
                         next_dir_hp: Optional[HostPath] = child_hp
                     else:
-                        if not is_valid_relative_segment(d_name):
-                            continue
+                        if d_name not in valid_segs:
+                            if not is_valid_relative_segment(d_name):
+                                continue
+                            valid_segs.add(d_name)
                         next_posix = child_posix
                         next_norm = child_norm
                         next_dir_hp = None
                     next_cp_safe = (
                         True
                         if cur_cp_safe
-                        else (_compute_dir_cp_fast_safe(next_posix, next_norm, fast_roots) if enforce_cp_carveout else False)
+                        else (
+                            _compute_dir_cp_fast_safe(next_posix, next_norm, fast_roots, single_entry=single_entry)
+                            if enforce_cp_carveout
+                            else False
+                        )
                     )
                     next_rel_pfx = (
                         f"{cur_rel_pfx}{d_name}/"
                         if (cur_rel_pfx is not None and not IS_WINDOWS)
                         else _compute_dir_rel_prefix(next_posix, next_norm, fast_roots)
                     )
+                    next_inc_matched = (
+                        (cur_inc_matched or compiled.compiled_include.matches_fast(d_coords))
+                        if use_leaf_fast
+                        else False
+                    )
                     next_dirs.append(
-                        (next_dir_hp, next_posix, next_norm, best_ent, d_coords, next_cp_safe, next_rel_pfx)
+                        (
+                            next_dir_hp,
+                            next_posix,
+                            next_norm,
+                            best_ent,
+                            d_coords,
+                            next_cp_safe,
+                            next_rel_pfx,
+                            next_inc_matched,
+                        )
                     )
                 else:
-                    if best_ent is cur_ent:
-                        f_proj_rel = (
-                            (f"{cur_proj_rel}/{norm_fname}" if cur_proj_rel else norm_fname)
-                            if cur_proj_rel is not None
-                            else None
-                        )
-                        f_ent_rel = f"{cur_ent_rel}/{norm_fname}" if cur_ent_rel else norm_fname
-                        f_coords = SpcCandidateCoords(
-                            norm_abs=child_norm,
-                            project_rel=f_proj_rel,
-                            entry_rel=f_ent_rel,
-                            parts=(*cur_dir_parts, norm_fname),
-                            is_dir=False,
-                            is_project_ancestor=False,
-                        )
+                    f_coords: Optional[SpcCandidateCoords] = None
+                    if best_ent is cur_ent and use_leaf_fast:
+                        if exc_leaf.has_all:
+                            continue
+                        if exc_leaf.exact_names and norm_fname in exc_leaf.exact_names:
+                            continue
+                        if exc_leaf.ext_suffixes and norm_fname.endswith(exc_leaf.ext_suffixes):
+                            continue
+                        if exc_leaf.uri_exact and child_norm in exc_leaf.uri_exact:
+                            continue
+                        f_proj_rel: Optional[str] = None
+                        f_ent_rel: Optional[str] = None
+                        if exc_leaf.rel_exact:
+                            f_proj_rel = (
+                                (f"{cur_proj_rel}/{norm_fname}" if cur_proj_rel else norm_fname)
+                                if cur_proj_rel is not None
+                                else None
+                            )
+                            f_ent_rel = f"{cur_ent_rel}/{norm_fname}" if cur_ent_rel else norm_fname
+                            if (f_proj_rel and f_proj_rel in exc_leaf.rel_exact) or f_ent_rel in exc_leaf.rel_exact:
+                                continue
+                        if not cur_inc_matched:
+                            inc_hit = (
+                                (bool(inc_leaf.exact_names) and norm_fname in inc_leaf.exact_names)
+                                or (bool(inc_leaf.ext_suffixes) and norm_fname.endswith(inc_leaf.ext_suffixes))
+                                or (bool(inc_leaf.uri_exact) and child_norm in inc_leaf.uri_exact)
+                            )
+                            if not inc_hit and inc_leaf.rel_exact:
+                                if f_ent_rel is None:
+                                    f_proj_rel = (
+                                        (f"{cur_proj_rel}/{norm_fname}" if cur_proj_rel else norm_fname)
+                                        if cur_proj_rel is not None
+                                        else None
+                                    )
+                                    f_ent_rel = f"{cur_ent_rel}/{norm_fname}" if cur_ent_rel else norm_fname
+                                inc_hit = (
+                                    (bool(f_proj_rel) and f_proj_rel in inc_leaf.rel_exact)
+                                    or f_ent_rel in inc_leaf.rel_exact
+                                )
+                            if not inc_hit:
+                                continue
+                        if neg_comps:
+                            if f_ent_rel is None:
+                                f_proj_rel = (
+                                    (f"{cur_proj_rel}/{norm_fname}" if cur_proj_rel else norm_fname)
+                                    if cur_proj_rel is not None
+                                    else None
+                                )
+                                f_ent_rel = f"{cur_ent_rel}/{norm_fname}" if cur_ent_rel else norm_fname
+                            f_coords = SpcCandidateCoords(
+                                norm_abs=child_norm,
+                                project_rel=f_proj_rel,
+                                entry_rel=f_ent_rel,
+                                parts=(*cur_dir_parts, norm_fname),
+                                is_dir=False,
+                                is_project_ancestor=False,
+                            )
                     else:
-                        f_coords = _fast_build_candidate_coords(
-                            child_posix, child_norm, d_name, best_ent.prefix, fast_roots.proj, is_dir=False
-                        )
-                    if not _is_file_matched_coords(compiled, f_coords):
-                        continue
-                    if neg_comps:
+                        if best_ent is cur_ent:
+                            f_proj_rel = (
+                                (f"{cur_proj_rel}/{norm_fname}" if cur_proj_rel else norm_fname)
+                                if cur_proj_rel is not None
+                                else None
+                            )
+                            f_ent_rel = f"{cur_ent_rel}/{norm_fname}" if cur_ent_rel else norm_fname
+                            f_coords = SpcCandidateCoords(
+                                norm_abs=child_norm,
+                                project_rel=f_proj_rel,
+                                entry_rel=f_ent_rel,
+                                parts=(*cur_dir_parts, norm_fname),
+                                is_dir=False,
+                                is_project_ancestor=False,
+                            )
+                        else:
+                            f_coords = _fast_build_candidate_coords(
+                                child_posix, child_norm, d_name, best_ent.prefix, fast_roots.proj, is_dir=False
+                            )
+                        if not _is_file_matched_coords(compiled, f_coords):
+                            continue
+                    if neg_comps and f_coords is not None:
                         f_cache = {best_ent.prefix: f_coords}
                         if any(
                             _matches_space_fast_walked(
@@ -2104,8 +2221,10 @@ def _walk_own_entries(
                     if not stat.S_ISREG(f_st.st_mode):
                         continue
                     if cur_rel_pfx is not None:
-                        if not is_valid_relative_segment(d_name):
-                            continue
+                        if d_name not in valid_segs:
+                            if not is_valid_relative_segment(d_name):
+                                continue
+                            valid_segs.add(d_name)
                         rel_s = f"{cur_rel_pfx}{d_name}"
                     else:
                         rel_sp = _compute_space_rel_path_fast(
@@ -3647,14 +3766,13 @@ def spc_iter_scan_files(
     *,
     cancel_token: Optional[CancellationToken] = None,
 ) -> tuple[SpcScanFileEntry, ...]:
-    """供 SpaceScanner 使用之輕量無鎖掃描入口，免為未異動檔案重複配置 SpacePath/HostPath -> 回傳依 rel_path 排序之 SpcScanFileEntry tuple。"""
+    """供 SpaceScanner 使用之輕量無鎖掃描入口，免為未異動檔案重複配置 SpacePath/HostPath -> 回傳未強制排序之 SpcScanFileEntry tuple。"""
     _ = view.get_space(space_id)
     snap = view._snap
-    recs = _evaluate_space_file_set_scan(
+    return _evaluate_space_file_set_scan(
         space_id,
         snap.compiled_by_id,
         snap.fast_roots,
         {},
         cancel_token=cancel_token,
     )
-    return tuple(sorted(recs, key=lambda r: r.rel_path))

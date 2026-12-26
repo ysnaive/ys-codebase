@@ -24,6 +24,8 @@ if TYPE_CHECKING:
         EnvHealthReport,
         EnvMetadata,
         EnvSpec,
+        env_probe_ready_python,
+        env_resolve_manifest_specs,
     )
 
 _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
@@ -39,6 +41,8 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "ImmutableVenvPool": "core.packaging.env.pool",
         "acquire_env_lease_for_python": "core.packaging.env.pool",
         "acquire_env_shared_lease": "core.packaging.env.pool",
+        "env_probe_ready_python": "core.packaging.env.spec",
+        "env_resolve_manifest_specs": "core.packaging.env.spec",
         "touch_env_last_used": "core.packaging.env.pool",
     }
 )
@@ -71,5 +75,7 @@ __all__ = (
     "ImmutableVenvPool",
     "acquire_env_lease_for_python",
     "acquire_env_shared_lease",
+    "env_probe_ready_python",
+    "env_resolve_manifest_specs",
     "touch_env_last_used",
 )

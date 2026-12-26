@@ -240,7 +240,7 @@ class ModuleProviderAdapter(ModuleProviderPort):
         self,
         *,
         yscb_root: HostPath,
-        env_pool: _env.ImmutableVenvPool,
+        env_pool: Optional[_env.ImmutableVenvPool],
         core_route_specs: Sequence[TaskRouteSpec],
         on_reload: Optional[Callable[[], None]] = None,
         host_dir: Optional[HostPath] = None,
@@ -302,7 +302,7 @@ class ModuleProviderAdapter(ModuleProviderPort):
             )
         active_manifests = {mid: mf for mid, mf in manifests.items() if mid not in self._pending_evicted}
         active_mfs = tuple(active_manifests.values())
-        group_specs = _env.ImmutableVenvPool.resolve_group_specs(active_mfs)
+        group_specs = _env.env_resolve_manifest_specs(active_mfs)
         init_idx_map = self._initial_tasks_indices
         self._initial_tasks_indices = None
         for mod_id in sorted(manifests.keys(), key=lambda m: m.value):
@@ -334,7 +334,11 @@ class ModuleProviderAdapter(ModuleProviderPort):
             venv_py: Optional[HostPath] = None
             env_spec = group_specs.get(mod_id)
             if env_spec is not None:
-                venv_py = self._env_pool.get_python_executable(env_spec)
+                venv_py = (
+                    self._env_pool.get_python_executable(env_spec)
+                    if self._env_pool is not None
+                    else _env.env_probe_ready_python(self._yscb_root, env_spec)
+                )
                 if venv_py is None:
                     venv_py = build_unready_tier1_sentinel(self._yscb_root, env_spec.group)
             elif mf.is_tier1:
@@ -397,7 +401,7 @@ class _BootModuleProviderAdapter(ModuleProviderAdapter):
         self,
         *,
         yscb_root: HostPath,
-        env_pool: _env.ImmutableVenvPool,
+        env_pool: Optional[_env.ImmutableVenvPool],
         core_route_specs: Sequence[TaskRouteSpec],
         on_reload: Optional[Callable[[], None]] = None,
         host_dir: Optional[HostPath] = None,
@@ -420,7 +424,7 @@ class _BootModuleProviderAdapter(ModuleProviderAdapter):
 def create_boot_module_provider(
     *,
     yscb_root: HostPath,
-    env_pool: _env.ImmutableVenvPool,
+    env_pool: Optional[_env.ImmutableVenvPool],
     core_route_specs: Sequence[TaskRouteSpec],
     on_reload: Optional[Callable[[], None]] = None,
     host_dir: Optional[HostPath] = None,
@@ -652,7 +656,7 @@ def collect_active_env_specs_from_manifests(
     manifests: Mapping[ModuleId, ModuleManifest],
 ) -> tuple[_env.EnvSpec, ...]:
     """入清單映射->去重推導活躍Tier1虛擬環境規格->回tuple"""
-    group_specs = _env.ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
+    group_specs = _env.env_resolve_manifest_specs(tuple(manifests.values()))
     specs: list[_env.EnvSpec] = []
     seen: set[str] = set()
     for mod_id in sorted(group_specs.keys(), key=lambda m: m.value):
