@@ -261,6 +261,17 @@
   - 其餘穩守紀錄：`01` `240.82ms`、`03` `1168.52ms`、`09` `500.35ms`、`10` `289.74ms`。
 - **Wave 14 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**282/282 PASS**（`core` 103/103、`dev` 74/74、`ast` 52/52、`knowledge-db` 12/12、`agents-workflow` 36/36、`agents-workflow-coding` 5/5；新增 1 項綜合單元回歸測試），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
 
+### Wave 15 總結（`9213bf55` -> `ab59b846`，3 KEEP / 0 REVERT；潔淨度全倉 254 檔歸零收斂）
+- **三路盲眼審計 + 盲眼假陽性審批**：潔淨度盲審（`55e7502e`）對全倉 254 支 `.py` 檔正式宣告 **`AUDIT_CONVERGED: 0 FINDINGS`**；效能盲審提出 2 項（`W15-P1`/`W15-P2`）、BUG 盲審提出 1 項 P1（`W15-BUG-01`），合併 3 項候選（`poc/wave15_candidates.md`）經盲眼 Devil's Advocate（`767df5b7`）3/3 `[VERIFIED_SAFE]` 核准並鎖定全部架構與邊界約束：
+  - `8d943b40`（`W15-P1`）：`core/metadata/contributes/{aggregator.py, validator.py}` 於 `_ctb_select_branch_for_value` 補非聯集早退、於 `_CtbMergeCtx` 新增單次呼叫週期 `unique_schema_memo`/`unique_schema_pinned`（採 `(found, saw_cycle)` 防循環 `$ref` 記憶化汙染與 `id()` ABA）剪枝無 `unique` 子樹遍歷，並改用 `collections.abc.Mapping`。
+  - `a12834ee`（`W15-P2`）：`core/filesystem/space/registry.py` `_evaluate_space_file_set` 單次呼叫父目錄 `HostPath` 快取（含反斜線守衛）＋`core/foundation/{primitives.py, codec.py}` 單次解碼 `parent_realpath_memo`（嚴格驗證父目錄與解析後父目錄區段／UTF-8、葉檔 `islink` 退回完整路徑、經 `_TrustedCanonicalHostPath` 零 `object.__setattr__` 與零 `__all__` 變動）。
+  - `ab59b846`（`W15-BUG-01` [P1]）：`ast/ast_engine/{sync_engine.py, store.py}` 修正純非程式碼增量快路徑漏重連符號名／FQN 引用（對稱差集 `old_sym_sigs ^ new_sym_sigs`、遇 `_TYPE_KINDS` 退回 4-Pass、精確 `target_expr IN (...)` 與泛型／箭頭正規化比對、零子字串 LIKE 假陽性、含 `>512 keys` / `>128 referrers` 斷路器）。
+- **Wave 15 效能驗證**（[poc/wave15_after.json](./poc/wave15_after.json)，`sha=ab59b846`，Warmup 1× + N=5 中位數，`/tmp/yscb_perf_bench_ws`）：
+  - `03_dev_check_all_cold`: `1168.52 (W14) / 1142.25 (W13) ->` **`1116.22ms`**（**`IQR 7.56ms`**，`-52.30ms / -4.5% vs W14 = 6.9× IQR`，較 Step 0 `11609.54ms` 累計 **`-90.4% / 10.40×`**，刷新全閉環歷史最低紀錄！）
+  - `06_ast_grep_multi_warm`: **`383.03ms`**（`min 375.35ms`，穩守累計 **-77.1% / 4.38×**）
+  - 其餘穩守紀錄：`01` `238.37ms`（`IQR 3.12`）、`02` `625.98ms`、`04` `5291.47ms`、`05` `291.99ms`、`07` `311.32ms`、`08` `294.80ms`、`09` `494.43ms`、`10` `288.69ms`。
+- **Wave 15 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**283/283 PASS**（`core` 103/103、`dev` 74/74、`ast` 53/53、`knowledge-db` 12/12、`agents-workflow` 36/36、`agents-workflow-coding` 5/5；新增 1 項 AST 非程式碼符號引用單元回歸測試），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
+
 ---
 
 ## 3. 停機原因與收官宣告 (Stop Reason & Loop Closure)
