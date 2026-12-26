@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import json
 from typing import Optional
 
@@ -1081,6 +1081,43 @@ def _merge_outline_nodes(
     return tuple(merged)
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedL1Query:
+    """Normalized L1 snapshot readiness state shared by query_nodes and traverse_edges."""
+
+    ready: bool
+    target_spaces: tuple[str, ...]
+    ast_gen: int
+    is_stale: bool
+    pending: int
+    warnings: tuple[str, ...]
+
+
+def _prepare_l1_query_state(
+    ctx: TaskContext,
+    store: AstStore,
+    registry: GrammarRegistry,
+    cfg: AstConfig,
+    spaces: tuple[str, ...],
+    *,
+    force_sync: bool,
+) -> _PreparedL1Query:
+    """Validate requested spaces and ensure L1 snapshot readiness with zero-DB fast path."""
+    valid_spaces, space_warnings = _validate_requested_spaces(registry, cfg, spaces)
+    if spaces and not valid_spaces:
+        ast_gen = 0
+        if store.db_exists(ctx.vfs):
+            with store.get_or_open().read_snapshot() as r_gen:
+                ast_gen = int(r_gen.committed_gen().value)
+        return _PreparedL1Query(False, (), ast_gen, False, 0, space_warnings)
+    target_spaces, is_stale, pending = _ensure_snapshot_ready(
+        ctx, store, registry, cfg, valid_spaces if spaces else (), force_sync=force_sync
+    )
+    if not target_spaces or not store.db_exists(ctx.vfs):
+        return _PreparedL1Query(False, (), 0, is_stale, pending, space_warnings)
+    return _PreparedL1Query(True, target_spaces, 0, is_stale, pending, space_warnings)
+
+
 class AstService:
     """Coordinated L0/L1 AST service implementing queries, traversal, merged outline, slice, and clean."""
 
@@ -1117,79 +1154,46 @@ class AstService:
 
     def query_nodes(self, ctx: TaskContext, req: QueryNodesInput, cfg: AstConfig) -> QueryNodesOutput:
         """Query L1 symbols with orthogonal filters, relevance ranking, and upward parent folding."""
-        valid_spaces, space_warnings = _validate_requested_spaces(self._registry, cfg, req.spaces)
-        if req.spaces and not valid_spaces:
-            ast_gen = 0
-            if self._store.db_exists(ctx.vfs):
-                with self._store.get_or_open().read_snapshot() as r_gen:
-                    ast_gen = int(r_gen.committed_gen().value)
+        prep = _prepare_l1_query_state(ctx, self._store, self._registry, cfg, req.spaces, force_sync=req.sync)
+        if not prep.ready:
             return QueryNodesOutput(
-                ast_generation=ast_gen,
-                is_stale=False,
-                pending_dirty_files=0,
+                ast_generation=prep.ast_gen,
+                is_stale=prep.is_stale,
+                pending_dirty_files=prep.pending,
                 total_matched=0,
                 nodes=(),
                 offset=req.offset,
-                warnings=space_warnings,
-            )
-        target_spaces, is_stale, pending = _ensure_snapshot_ready(
-            ctx, self._store, self._registry, cfg, valid_spaces if req.spaces else (), force_sync=req.sync
-        )
-        if not target_spaces or not self._store.db_exists(ctx.vfs):
-            return QueryNodesOutput(
-                ast_generation=0,
-                is_stale=is_stale,
-                pending_dirty_files=pending,
-                total_matched=0,
-                nodes=(),
-                offset=req.offset,
-                warnings=space_warnings,
+                warnings=prep.warnings,
             )
         db = self._store.get_or_open()
         with db.read_snapshot() as reader:
             ast_gen = int(reader.committed_gen().value)
             total, nodes, file_counts, file_warnings, collapsed_notes = _query_nodes_from_snapshot(
-                reader, req, target_spaces
+                reader, req, prep.target_spaces
             )
         return QueryNodesOutput(
             ast_generation=ast_gen,
-            is_stale=is_stale,
-            pending_dirty_files=pending,
+            is_stale=prep.is_stale,
+            pending_dirty_files=prep.pending,
             total_matched=total,
             nodes=nodes,
             offset=req.offset,
             file_hit_counts=file_counts,
-            warnings=(*space_warnings, *file_warnings),
+            warnings=(*prep.warnings, *file_warnings),
             collapsed_notes=collapsed_notes,
         )
 
     def traverse_edges(self, ctx: TaskContext, req: TraverseEdgesInput, cfg: AstConfig) -> TraverseEdgesOutput:
         """Traverse directed symbol relations with optional polymorphic override and import/type_expr expansion."""
-        valid_spaces, space_warnings = _validate_requested_spaces(self._registry, cfg, req.spaces)
-        if req.spaces and not valid_spaces:
-            ast_gen = 0
-            if self._store.db_exists(ctx.vfs):
-                with self._store.get_or_open().read_snapshot() as r_gen:
-                    ast_gen = int(r_gen.committed_gen().value)
+        prep = _prepare_l1_query_state(ctx, self._store, self._registry, cfg, req.spaces, force_sync=req.sync)
+        if not prep.ready:
             return TraverseEdgesOutput(
-                ast_generation=ast_gen,
-                is_stale=False,
-                pending_dirty_files=0,
+                ast_generation=prep.ast_gen,
+                is_stale=prep.is_stale,
+                pending_dirty_files=prep.pending,
                 resolution_status=ResolutionStatus.NOT_FOUND,
                 seed_nodes=(),
-                warnings=space_warnings,
-            )
-        target_spaces, is_stale, pending = _ensure_snapshot_ready(
-            ctx, self._store, self._registry, cfg, valid_spaces if req.spaces else (), force_sync=req.sync
-        )
-        if not target_spaces or not self._store.db_exists(ctx.vfs):
-            return TraverseEdgesOutput(
-                ast_generation=0,
-                is_stale=is_stale,
-                pending_dirty_files=pending,
-                resolution_status=ResolutionStatus.NOT_FOUND,
-                seed_nodes=(),
-                warnings=space_warnings,
+                warnings=prep.warnings,
             )
         db = self._store.get_or_open()
         with db.read_snapshot() as reader:
@@ -1197,10 +1201,10 @@ class AstService:
                 reader,
                 req,
                 cfg,
-                target_spaces,
-                is_stale=is_stale,
-                pending_dirty=pending,
-                warnings=space_warnings,
+                prep.target_spaces,
+                is_stale=prep.is_stale,
+                pending_dirty=prep.pending,
+                warnings=prep.warnings,
             )
 
     def outline(self, ctx: TaskContext, req: OutlineInput, cfg: AstConfig) -> OutlineOutput:

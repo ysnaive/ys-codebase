@@ -187,7 +187,31 @@ class TestGrammarRegistry(LogicalTestFixture):
         self.assertTrue(scoped_reg.has_space_scoped_language("guide.md"))
         self.assertEqual(scoped_reg.match_extension("guide.md", space_id="docs").lang_id, "docs_md")
         self.assertEqual(scoped_reg.match_extension("guide.md", space_ids=("project/source", "/docs")).lang_id, "docs_md")
+        # W12-BUG-01: named owner/docs space from match_spaces expands unidirectionally to /docs
+        self.assertEqual(scoped_reg.match_extension("guide.md", space_ids=("project/docs",)).lang_id, "docs_md")
         self.assertEqual(scoped_reg.match_extension("guide.md", space_id="project/source").lang_id, "markdown")
+
+        # Exact owner/docs beats union /docs, and querying union /docs never mis-matches owner-specific alpha/docs
+        tier_reg = GrammarRegistry.from_contributes(
+            AstContributesSpec(
+                languages={
+                    "alpha_md": LanguageSpec(name="Alpha MD", extensions=(".md",), spaces=("alpha/docs",), grammar="tree_sitter_markdown"),
+                    "union_md": LanguageSpec(name="Union MD", extensions=(".md",), spaces=("docs",), grammar="tree_sitter_markdown"),
+                    "markdown": LanguageSpec(name="Markdown", extensions=(".md",), grammar="tree_sitter_markdown"),
+                }
+            )
+        )
+        self.assertEqual(tier_reg.match_extension("g.md", space_id="alpha/docs").lang_id, "alpha_md")
+        self.assertEqual(tier_reg.match_extension("g.md", space_id="beta/docs").lang_id, "union_md")
+        owner_only_reg = GrammarRegistry.from_contributes(
+            AstContributesSpec(
+                languages={
+                    "alpha_md": LanguageSpec(name="Alpha MD", extensions=(".md",), spaces=("alpha/docs",), grammar="tree_sitter_markdown"),
+                    "markdown": LanguageSpec(name="Markdown", extensions=(".md",), grammar="tree_sitter_markdown"),
+                }
+            )
+        )
+        self.assertEqual(owner_only_reg.match_extension("g.md", space_id="/docs").lang_id, "markdown")
 
 
 class TestAstStatusWorkspace(WorkspaceTestFixture):

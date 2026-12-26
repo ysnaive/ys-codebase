@@ -177,17 +177,30 @@ class GrammarRegistry:
         candidates = self._by_ext.get(ext)
         if not candidates:
             return None
-        norm_spaces: set[str] = set()
+        exact_spaces: set[str] = set()
+        union_spaces: set[str] = set()
+        raw_spaces: list[str] = []
         if space_id:
-            norm_spaces.add(normalize_space_id(space_id))
+            raw_spaces.append(space_id)
         for sp in space_ids:
             if sp and sp.strip():
-                norm_spaces.add(normalize_space_id(sp))
-        if norm_spaces:
+                raw_spaces.append(sp)
+        for sp in raw_spaces:
+            norm = normalize_space_id(sp)
+            exact_spaces.add(norm)
+            if "/" in norm and not norm.startswith("/"):
+                union_spaces.add(f"/{norm.split('/', 1)[1]}")
+        if exact_spaces:
             for cand in candidates:
                 if cand.spec.spaces:
                     allowed = {normalize_space_id(s) for s in cand.spec.spaces}
-                    if allowed & norm_spaces:
+                    if allowed & exact_spaces:
+                        return cand
+        if union_spaces:
+            for cand in candidates:
+                if cand.spec.spaces:
+                    allowed = {normalize_space_id(s) for s in cand.spec.spaces}
+                    if allowed & union_spaces:
                         return cand
         for cand in candidates:
             if not cand.spec.spaces:
