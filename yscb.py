@@ -2021,14 +2021,17 @@ def _handle_self_update(
         if not any(isinstance(n, ast.FunctionDef) and n.name == "main" for n in parsed_ast.body):
             raise RuntimeError("Downloaded yscb.py failed structural AST validation (missing main()).")
         lock_root: Optional[Path] = None
+        seen_roots: list[Path] = []
         for cand_hd in (script_host_dir, host_dir.resolve()):
             try:
                 b_cfg, l_cfg = _load_host_configs(cand_hd, tolerate_corrupt=True)
                 if isinstance(b_cfg, Mapping):
                     cand_r = _resolve_yscb_root_path(cand_hd, _extract_strict_yscb_root_rel(b_cfg, l_cfg))
                     if cand_r.is_dir() and not _is_reparse_or_symlink(cand_r):
-                        lock_root = cand_r
-                        break
+                        if lock_root is None:
+                            lock_root = cand_r
+                        if cand_r not in seen_roots:
+                            seen_roots.append(cand_r)
             except (OSError, ValueError, RuntimeError):
                 continue
         if lock_root is not None:
@@ -2036,6 +2039,20 @@ def _handle_self_update(
                 _atomic_write_bytes(script_path, script_bytes)
         else:
             _atomic_write_bytes(script_path, script_bytes)
+        for cand_r in seen_roots:
+            cache_dir = cand_r / ".cache"
+            core_cache_dir = cache_dir / "core"
+            upd_cache = core_cache_dir / "update_check.json"
+            if (
+                not _is_reparse_or_symlink(cache_dir)
+                and not _is_reparse_or_symlink(core_cache_dir)
+                and not _is_reparse_or_symlink(upd_cache)
+                and upd_cache.is_file()
+            ):
+                try:
+                    upd_cache.unlink()
+                except OSError:
+                    pass
     except _BootstrapSecurityError as exc:
         return _boot_err(json_mode, f"Self-update blocked by security policy: {exc}", "security_gated", exit_code=4)
     except (_BootstrapTransportError, TimeoutError, ConnectionError) as exc:

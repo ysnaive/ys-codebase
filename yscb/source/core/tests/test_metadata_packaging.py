@@ -6738,6 +6738,9 @@ class TestMetadataPackaging(LogicalTestFixture):
     def test_deployer_precompiles_dual_opt_bytecode_quietly(self) -> None:
         _verify_deployer_precompiles_dual_opt_bytecode_quietly(self.temp_dir)
 
+    def test_update_checker_throttled_cache_prunes_stale_candidates_and_drift(self) -> None:
+        _verify_update_checker_throttled_cache_prunes_stale_candidates_and_drift(self.temp_dir)
+
     @e2e_test
     @test_timeout(60_000)
     def test_update_checker_versioning_and_restore_installed_at(self) -> None:
@@ -7204,3 +7207,103 @@ def _verify_deployer_precompiles_dual_opt_bytecode_quietly(tmp_path: Path) -> No
             code_obj.co_filename == str(installed_py),
             f"Precompiled co_filename must point to final path, got {code_obj.co_filename!r}",
         )
+
+
+def _verify_update_checker_throttled_cache_prunes_stale_candidates_and_drift(tmp_path: Path) -> None:
+    """W10-BUG-03: Throttled update_check.json prunes upgraded/removed candidates & stale launcher drift."""
+    ws = tmp_path / "upd_prune_ws"
+    yscb_root_path = ws / "yscb"
+    (yscb_root_path / ".cache" / "core").mkdir(parents=True, exist_ok=True)
+    yscb_py = ws / "yscb.py"
+    yscb_py.write_text('__version__ = "2.0.0.0"\ndef main(): pass\n', encoding="utf-8")
+    host_cfg_path = ws / "yscb.config.json"
+    host_cfg_path.write_text(
+        json.dumps(
+            {
+                "yscb_root": "./yscb",
+                "default_provider": "./yscb/release",
+                "installed_modules": {
+                    "demo": {"version": "1.0.0.0", "installed_at": "2026-01-01T00:00:00Z", "provider": "./yscb/release"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    host_dir = HostPath(ws)
+    yscb_root = HostPath(yscb_root_path)
+    store = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
+    v1_sha = hashlib.sha256(yscb_py.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    now_ep = time.time()
+    cache_file = yscb_root_path / ".cache" / "core" / "update_check.json"
+    cache_file.write_text(
+        json.dumps(
+            {
+                "last_checked_at": now_ep,
+                "checked_at_utc": "2026-01-01T00:00:00Z",
+                "yscb_host_drift": True,
+                "local_launcher_sha256": v1_sha,
+                "candidates": [
+                    {
+                        "module_id": "demo",
+                        "current_version": "1.0.0.0",
+                        "latest_version": "1.1.0.0",
+                        "max_urgency": "recommended",
+                        "summaries": ["fix"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    clean_env = {TEST_SANDBOX_ENV_KEY: "", "YSCB_OFFLINE": "", "YSCB_NO_UPDATE_CHECK": ""}
+    with (
+        mock.patch.dict(os.environ, clean_env, clear=False),
+        mock.patch("core.packaging.installer.update_checker.is_test_sandbox_active", return_value=False),
+    ):
+        prov = ProviderClient(yscb_root=yscb_root, default_provider="./yscb/release", offline=False, host_dir=host_dir)
+        checker = UpdateChecker(
+            host_dir=host_dir,
+            yscb_root=yscb_root,
+            config_store=store,
+            provider=prov,
+            self_update_url="",
+        )
+        rep1 = checker.check_if_due(force=False, offline=False)
+        check(
+            rep1.throttled and len(rep1.candidates) == 1 and rep1.yscb_host_drift is True,
+            f"Expected active cached candidate + drift before upgrade: {rep1}",
+        )
+        # Upgrade demo to 1.1.0.0 and update yscb.py
+        host_cfg_path.write_text(
+            json.dumps(
+                {
+                    "yscb_root": "./yscb",
+                    "default_provider": "./yscb/release",
+                    "installed_modules": {
+                        "demo": {"version": "1.1.0.0", "installed_at": "2026-01-02T00:00:00Z", "provider": "./yscb/release"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        yscb_py.write_text('__version__ = "2.0.1.0"\ndef main(): pass\n', encoding="utf-8")
+        # Simulate fresh CLI invocation loading updated yscb.config.json & yscb.py
+        checker2 = UpdateChecker(
+            host_dir=host_dir,
+            yscb_root=yscb_root,
+            config_store=ConfigStore(host_dir=host_dir, yscb_root=yscb_root),
+            provider=prov,
+            self_update_url="",
+        )
+        rep2 = checker2.check_if_due(force=False, offline=False)
+        check(
+            rep2.throttled and len(rep2.candidates) == 0 and rep2.yscb_host_drift is False,
+            f"Stale candidate or launcher drift must be pruned after upgrade: {rep2}",
+        )
+    persisted = json.loads(cache_file.read_text(encoding="utf-8"))
+    check(
+        persisted.get("last_checked_at") == now_ep
+        and persisted.get("candidates") == []
+        and persisted.get("yscb_host_drift") is False,
+        f"Pruned cache writeback must preserve last_checked_at: {persisted}",
+    )

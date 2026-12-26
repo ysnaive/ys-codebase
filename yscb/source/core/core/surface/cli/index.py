@@ -979,8 +979,9 @@ def cli_load_index_for_argv(
     ):
         return None
     loaded_ids: list[str] = []
-    matched_doc: Optional[Mapping[str, object]] = None
     core_doc: Optional[Mapping[str, object]] = None
+    exact_mod_doc: Optional[Mapping[str, object]] = None
+    alias_docs: list[Mapping[str, object]] = []
     for m in raw_mods:
         mid = m.get("module_id")
         if type(mid) is not str or not mid:
@@ -988,9 +989,13 @@ def cli_load_index_for_argv(
         loaded_ids.append(mid)
         if mid == CORE_MODULE_ID.value:
             core_doc = m
-        raw_al = m.get("module_aliases", ())
-        if mid == first_tok or (isinstance(raw_al, list) and first_tok in raw_al):
-            matched_doc = m
+            continue
+        if mid == first_tok:
+            exact_mod_doc = m
+        else:
+            raw_al = m.get("module_aliases", ())
+            if isinstance(raw_al, list) and first_tok in raw_al:
+                alias_docs.append(m)
     skipped_set = set(raw_skipped)
     loaded_set = set(loaded_ids)
     if (
@@ -1000,9 +1005,33 @@ def cli_load_index_for_argv(
         or (loaded_set | skipped_set) != set(expected_fp_doc.keys())
     ):
         return None
-    chosen = matched_doc if matched_doc is not None else core_doc
-    if chosen is None:
+    if core_doc is None:
         return None
+    core_reserved: set[str] = {"init", "self-update"}
+    raw_core_tasks = core_doc.get("tasks", ())
+    if isinstance(raw_core_tasks, list):
+        for t in raw_core_tasks:
+            if not isinstance(t, Mapping) or t.get("exposure") != TaskExposure.CLI_AND_SDK.value:
+                continue
+            cp = t.get("command_path")
+            if isinstance(cp, list) and cp and type(cp[0]) is str and cp[0]:
+                core_reserved.add(cp[0])
+                if len(cp) == 1:
+                    t_aliases = t.get("aliases")
+                    if isinstance(t_aliases, list):
+                        for al in t_aliases:
+                            if type(al) is str and al:
+                                core_reserved.add(al)
+    if first_tok == CORE_MODULE_ID.value or first_tok in core_reserved:
+        chosen: Mapping[str, object] = core_doc
+    elif exact_mod_doc is not None:
+        chosen = exact_mod_doc
+    elif len(alias_docs) == 1:
+        chosen = alias_docs[0]
+    elif len(alias_docs) >= 2:
+        return None
+    else:
+        chosen = core_doc
     try:
         return (ModuleTasksIndex.from_json_dict(chosen),)
     except (ValueError, YscbError):

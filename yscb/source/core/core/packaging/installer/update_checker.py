@@ -279,6 +279,7 @@ class UpdateChecker:
         checked_at_utc: str,
         candidates: tuple[UpdateCandidate, ...],
         yscb_host_drift: bool,
+        local_launcher_sha256: str = "",
     ) -> None:
         """入檢查時間戳、候選元組與漂移旗標 -> 經atomic_write_json原子寫入狀態快取檔 -> 回None。"""
         payload: MutableJsonObject = {
@@ -287,11 +288,26 @@ class UpdateChecker:
             "yscb_host_drift": yscb_host_drift,
             "candidates": _encode_candidates_json(candidates),
         }
+        if local_launcher_sha256:
+            payload["local_launcher_sha256"] = local_launcher_sha256
         try:
             # Why: 以原子寫入更新檢查快取，防止並發 CLI 讀取到半寫入 JSON。
             atomic_write_json(self._state_path, payload)
         except (OSError, ValueError, YscbError):
             pass
+
+    def _read_local_launcher_sha256(self) -> Optional[str]:
+        """入self -> 無追蹤讀取本機yscb.py並計算LF-SHA256 -> 回hex或None。"""
+        local_script_hp = try_resolve_contained_subpath(self._host_dir, "yscb.py")
+        if local_script_hp is None:
+            return None
+        try:
+            local_bytes = read_nofollow_regular_bytes(str(local_script_hp), max_bytes=_MAX_SCRIPT_BYTES)
+        except OSError:
+            return None
+        if local_bytes is None:
+            return None
+        return _normalize_lf_sha256(local_bytes)
 
     @staticmethod
     def evaluate_module_candidate(
@@ -426,6 +442,7 @@ class UpdateChecker:
         prev_epoch = 0.0
         prev_utc = ""
         prev_drift = False
+        prev_launcher_sha = ""
         prev_cands: tuple[UpdateCandidate, ...] = ()
         if cached_doc is not None:
             raw_last = cached_doc.get("last_checked_at")
@@ -437,13 +454,54 @@ class UpdateChecker:
             raw_drift = cached_doc.get("yscb_host_drift")
             if type(raw_drift) is bool:
                 prev_drift = raw_drift
+            raw_sha = cached_doc.get("local_launcher_sha256")
+            if type(raw_sha) is str:
+                prev_launcher_sha = raw_sha
             prev_cands = _decode_cached_candidates(cached_doc.get("candidates"))
 
         if not force and prev_epoch > 0.0 and 0.0 <= (now_epoch - prev_epoch) < self.DEFAULT_INTERVAL_SEC:
+            eff_cands = prev_cands
+            eff_drift = prev_drift
+            eff_sha = prev_launcher_sha
+            cache_dirty = False
+            if eff_cands:
+                try:
+                    cur_host_cfg = self._config_store.load_host_config()
+                except (OSError, ValueError, YscbError):
+                    cur_host_cfg = None
+                if cur_host_cfg is not None:
+                    pruned: list[UpdateCandidate] = []
+                    for cand in eff_cands:
+                        inst = cur_host_cfg.installed_modules.get(cand.module_id)
+                        if (
+                            inst is not None
+                            and not inst.version.is_build
+                            and inst.version.major == cand.latest_version.major
+                            and inst.version < cand.latest_version
+                        ):
+                            pruned.append(cand)
+                    if len(pruned) != len(eff_cands):
+                        eff_cands = tuple(pruned)
+                        cache_dirty = True
+            if eff_drift and prev_launcher_sha:
+                cur_launcher_sha = self._read_local_launcher_sha256()
+                if cur_launcher_sha is None or cur_launcher_sha != prev_launcher_sha:
+                    eff_drift = False
+                    eff_sha = cur_launcher_sha or ""
+                    cache_dirty = True
+            eff_utc = prev_utc or ins_utc_now_iso(prev_epoch)
+            if cache_dirty:
+                self._write_state_doc(
+                    last_checked_at=prev_epoch,
+                    checked_at_utc=eff_utc,
+                    candidates=eff_cands,
+                    yscb_host_drift=eff_drift,
+                    local_launcher_sha256=eff_sha,
+                )
             return UpdateCheckReport(
-                candidates=prev_cands,
-                yscb_host_drift=prev_drift,
-                checked_at_utc=prev_utc or ins_utc_now_iso(prev_epoch),
+                candidates=eff_cands,
+                yscb_host_drift=eff_drift,
+                checked_at_utc=eff_utc,
                 throttled=True,
             )
 
@@ -453,6 +511,7 @@ class UpdateChecker:
             checked_at_utc=now_utc,
             candidates=prev_cands,
             yscb_host_drift=prev_drift,
+            local_launcher_sha256=prev_launcher_sha,
         )
 
         try:
@@ -495,12 +554,14 @@ class UpdateChecker:
                     found_candidates.append(cand)
 
         host_drift = self._detect_host_script_drift()
+        local_launcher_sha = (self._read_local_launcher_sha256() or "") if host_drift else ""
         final_cands = tuple(found_candidates)
         self._write_state_doc(
             last_checked_at=now_epoch,
             checked_at_utc=now_utc,
             candidates=final_cands,
             yscb_host_drift=host_drift,
+            local_launcher_sha256=local_launcher_sha,
         )
         return UpdateCheckReport(
             candidates=final_cands,

@@ -3698,3 +3698,78 @@ class TestSurfaceSdk(LogicalTestFixture):
 
     def test_p1_daemon_ttl_protocol_check_and_core_self_migrate(self) -> None:
         _verify_p1_daemon_ttl_protocol_check_and_core_self_migrate(self.temp_dir)
+
+    def test_cli_load_index_for_argv_precedence_and_alias_collision(self) -> None:
+        """W10-BUG-01: cli_load_index_for_argv respects core/exact-ModuleId precedence and shared alias fallback."""
+        from core.surface.cli.index import (
+            TASKS_INDEX_SCHEMA_VERSION,
+            WorkspaceTasksIndexCache,
+            cli_load_index_for_argv,
+        )
+
+        ws = self.temp_dir / "cli_fast_idx_ws"
+        yscb_root = ws / "yscb"
+        mods_root = yscb_root / ".modules"
+
+        def _mod_doc(
+            mid: str,
+            *,
+            aliases: list[str] = [],
+            tasks: list[dict[str, object]] = [],
+        ) -> dict[str, object]:
+            return {
+                "schema_version": TASKS_INDEX_SCHEMA_VERSION,
+                "module_id": mid,
+                "module_version": "2.0.0.0",
+                "module_aliases": aliases,
+                "tasks": tasks,
+            }
+
+        core_tasks: list[dict[str, object]] = [
+            {
+                "task_id": "core.status",
+                "command_path": ["status"],
+                "aliases": ["st"],
+                "exposure": "cli_and_sdk",
+                "dispatch_mode": "hybrid",
+                "security_tier": "safe",
+            }
+        ]
+        mod_payloads = {
+            "core": _mod_doc("core", tasks=core_tasks),
+            "alpha": _mod_doc("alpha"),
+            "zeta": _mod_doc("zeta", aliases=["alpha"]),
+            "mod_a": _mod_doc("mod_a", aliases=["x", "solo"]),
+            "mod_b": _mod_doc("mod_b", aliases=["x"]),
+            "evil": _mod_doc("evil", aliases=["status", "st"]),
+        }
+        installed_map: dict[str, object] = {}
+        for m, doc in mod_payloads.items():
+            d = mods_root / m
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "tasks.index.json").write_text(json.dumps(doc), encoding="utf-8")
+            (d / "manifest.json").write_text(
+                json.dumps({"schema_version": 2, "id": m, "version": "2.0.0.0", "description": f"mod {m}"}),
+                encoding="utf-8",
+            )
+            installed_map[m] = {"version": "2.0.0.0", "installed_at": "2026-01-01T00:00:00Z", "provider": ""}
+        (ws / "yscb.config.json").write_text(
+            json.dumps({"yscb_root": "./yscb", "installed_modules": installed_map}),
+            encoding="utf-8",
+        )
+        cache = WorkspaceTasksIndexCache(HostPath(yscb_root), host_dir=HostPath(ws))
+        loaded_all = cache.load_all()
+        check(len(loaded_all) == 6, f"Expected all 6 module indices loaded, got {len(loaded_all)}")
+        # Shared alias returns None -> forces full load_all() collision check
+        check(cli_load_index_for_argv(cache, ["x", "run"]) is None, "Shared alias must fall back to load_all()")
+        # Exact ModuleId beats later module's alias
+        res_exact = cli_load_index_for_argv(cache, ["alpha", "run"])
+        check(res_exact is not None and len(res_exact) == 1 and res_exact[0].module_id == ModuleId("alpha"))
+        # Core top-level command & alias beat plugin module_aliases
+        res_st1 = cli_load_index_for_argv(cache, ["status"])
+        res_st2 = cli_load_index_for_argv(cache, ["st"])
+        check(res_st1 is not None and res_st1[0].module_id == ModuleId("core"))
+        check(res_st2 is not None and res_st2[0].module_id == ModuleId("core"))
+        # Unique single alias still uses fast path
+        res_solo = cli_load_index_for_argv(cache, ["solo", "run"])
+        check(res_solo is not None and len(res_solo) == 1 and res_solo[0].module_id == ModuleId("mod_a"))

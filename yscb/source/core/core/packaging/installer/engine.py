@@ -947,6 +947,19 @@ class OfflinePackageEngine:
             self._tx_seq += 1
             return self._tx_seq
 
+    def _invalidate_update_check_cache(self) -> None:
+        """入self->安全刪除update_check.json防升級後過期提示->回None"""
+        cache_hp = try_resolve_contained_subpath(self._yscb_root, ".cache", "core", "update_check.json")
+        if cache_hp is None:
+            return
+        raw_p = str(cache_hp)
+        if is_symlink_or_reparse(raw_p) or has_symlink_raw_path(raw_p):
+            return
+        try:
+            os.unlink(raw_p)
+        except OSError:
+            pass
+
     @contextlib.contextmanager
     def _engine_tx_lock(self, cancel_token: Optional[CancellationToken] = None) -> Iterator[None]:
         """入token->_op_lock配FileLock->釋放"""
@@ -1791,6 +1804,7 @@ class OfflinePackageEngine:
                 installed_modules=updated_records,
             )
         )
+        self._invalidate_update_check_cache()
         return DeploymentReport(
             installed=installed_out,
             removed=tuple(removed_orphans),
@@ -2057,6 +2071,7 @@ class OfflinePackageEngine:
                 try:
                     for orphan_m in orphan_mods:
                         self._deployer.remove_module(orphan_m, purge_level=PurgeLevel.NONE)
+                    self._invalidate_update_check_cache()
                     return DeploymentReport(
                         installed={},
                         removed=tuple(orphan_mods),
@@ -2328,6 +2343,7 @@ class OfflinePackageEngine:
                             installed_modules=remaining_records,
                         )
                     )
+                self._invalidate_update_check_cache()
                 return DeploymentReport(
                     installed={},
                     removed=tuple(deduped),
@@ -2528,6 +2544,7 @@ class OfflinePackageEngine:
                             )
                         )
 
+                self._invalidate_update_check_cache()
                 return DeploymentReport(
                     installed=reload_report.installed,
                     removed=tuple(removed_ids),
