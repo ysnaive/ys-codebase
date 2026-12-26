@@ -9,6 +9,9 @@ from pathlib import PurePosixPath
 from typing import Optional
 
 from core.surface.sdk import CancellationToken
+from core.surface.sdk.advanced import Profiler
+
+from ._prof import prof_scope_opt
 
 from .grammar_registry import GrammarRegistry
 from .link_types import (
@@ -1106,38 +1109,45 @@ def run_full_4pass_link(
     registry: GrammarRegistry,
     *,
     cancel_token: Optional[CancellationToken] = None,
+    profiler: Optional[Profiler] = None,
 ) -> LinkOutcome:
     """Execute complete deterministic 4-Pass linking over all indexed files."""
-    if cancel_token is not None:
-        cancel_token.raise_if_cancelled()
-    idx = _build_workspace_index(files)
-    if cancel_token is not None:
-        cancel_token.raise_if_cancelled()
-    folded_rows, syn_edges, partial_peers = _pass1_folding(idx, registry)
-    if cancel_token is not None:
-        cancel_token.raise_if_cancelled()
-    binding_rows, bindings_by_file = _pass2_imports(idx, registry, syn_edges, cancel_token=cancel_token)
-    if cancel_token is not None:
-        cancel_token.raise_if_cancelled()
-    hierarchy = _pass3_type_dag_and_fields(idx, bindings_by_file, partial_peers, cancel_token=cancel_token)
-    if cancel_token is not None:
-        cancel_token.raise_if_cancelled()
-    ref_resolve_cache: _ResolveCache = {}
-    edges_by_file: dict[str, tuple[ResolvedEdgeRow, ...]] = {}
-    for f_idx, fp in enumerate(sorted(files.keys())):
-        if cancel_token is not None and (f_idx & 31) == 0:
+    with prof_scope_opt(profiler, "Ast/Link4Pass"):
+        if cancel_token is not None:
             cancel_token.raise_if_cancelled()
-        edges_by_file[fp] = _expand_resolved_edges(
-            files[fp],
-            idx,
-            bindings_by_file.get(fp, {}),
-            hierarchy,
-            partial_peers,
-            registry,
-            syn_edges.get(fp, []),
-            ref_resolve_cache,
-        )
-    return LinkOutcome(tuple(folded_rows), tuple(binding_rows), edges_by_file)
+        with prof_scope_opt(profiler, "Ast/LinkBuildIndex"):
+            idx = _build_workspace_index(files)
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        with prof_scope_opt(profiler, "Ast/LinkPass1Fold"):
+            folded_rows, syn_edges, partial_peers = _pass1_folding(idx, registry)
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        with prof_scope_opt(profiler, "Ast/LinkPass2Imports"):
+            binding_rows, bindings_by_file = _pass2_imports(idx, registry, syn_edges, cancel_token=cancel_token)
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        with prof_scope_opt(profiler, "Ast/LinkPass3TypeDag"):
+            hierarchy = _pass3_type_dag_and_fields(idx, bindings_by_file, partial_peers, cancel_token=cancel_token)
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        with prof_scope_opt(profiler, "Ast/LinkPass4Resolve"):
+            ref_resolve_cache: _ResolveCache = {}
+            edges_by_file: dict[str, tuple[ResolvedEdgeRow, ...]] = {}
+            for f_idx, fp in enumerate(sorted(files.keys())):
+                if cancel_token is not None and (f_idx & 31) == 0:
+                    cancel_token.raise_if_cancelled()
+                edges_by_file[fp] = _expand_resolved_edges(
+                    files[fp],
+                    idx,
+                    bindings_by_file.get(fp, {}),
+                    hierarchy,
+                    partial_peers,
+                    registry,
+                    syn_edges.get(fp, []),
+                    ref_resolve_cache,
+                )
+        return LinkOutcome(tuple(folded_rows), tuple(binding_rows), edges_by_file)
 
 
 def _binding_alias_for_import(t_expr: str, local_alias: str, is_wild: bool) -> str:

@@ -9,6 +9,8 @@ from typing import Optional
 
 from core.surface.sdk import ErrorCode, ProgressEvent, SemanticUri, TaskContext, TaskRef, YscbError
 
+from ._prof import prof_scope
+
 from .grammar_registry import GrammarRegistry, RegisteredLanguage
 from .hashing import compute_content_hash, compute_decl_sig_hash
 from .models import (
@@ -188,98 +190,102 @@ class L0Service:
                 )
             )
 
-        for idx, item in enumerate(req.items):
-            ctx.cancel_token.raise_if_cancelled()
-            if progress_cb is not None and idx > 0 and (idx - last_reported) >= _PARSE_PROGRESS_STEP:
-                progress_cb(
-                    ProgressEvent(
-                        phase="parse",
-                        completed=idx,
-                        total=total_items,
-                        message=f"Parsing files ({idx}/{total_items})",
+        with prof_scope(ctx, "Ast/L0TreeSitterBatch"):
+            for idx, item in enumerate(req.items):
+                ctx.cancel_token.raise_if_cancelled()
+                if progress_cb is not None and idx > 0 and (idx - last_reported) >= _PARSE_PROGRESS_STEP:
+                    progress_cb(
+                        ProgressEvent(
+                            phase="parse",
+                            completed=idx,
+                            total=total_items,
+                            message=f"Parsing files ({idx}/{total_items})",
+                        )
                     )
+                    last_reported = idx
+                orig_target_by_idx[idx] = item.target
+                if raw_bytes_by_target is not None and item.target in raw_bytes_by_target:
+                    norm_path = _strip_dot_slash(item.target)
+                    raw_b = raw_bytes_by_target[item.target]
+                    source_bytes = raw_b if raw_b.isascii() else _normalize_utf8_bytes(raw_b)
+                else:
+                    try:
+                        norm_path, source_bytes = self._load_item_bytes(ctx, item)
+                    except YscbError as exc:
+                        errors[item.target] = exc.detail.message
+                        continue
+                sp_hint = (
+                    space_by_target.get(item.target) or space_by_target.get(norm_path)
+                    if space_by_target is not None
+                    else None
                 )
-                last_reported = idx
-            orig_target_by_idx[idx] = item.target
-            if raw_bytes_by_target is not None and item.target in raw_bytes_by_target:
-                norm_path = _strip_dot_slash(item.target)
-                raw_b = raw_bytes_by_target[item.target]
-                source_bytes = raw_b if raw_b.isascii() else _normalize_utf8_bytes(raw_b)
-            else:
+                lang = self._resolve_language(ctx, item, norm_path, space_id=sp_hint)
+                if lang is None:
+                    errors[item.target] = f"Unsupported or unregistered language for target '{item.target}'."
+                    continue
+                if lang.spec.parser_task is not None:
+                    content_text = source_bytes.decode("utf-8", errors="replace")
+                    c_item = CustomParseItem(
+                        file_path=norm_path,
+                        language=lang.lang_id,
+                        content=content_text,
+                        content_hash=compute_content_hash(source_bytes),
+                        include_parts=req.include_parts,
+                        include_regions=req.include_regions,
+                        region_kinds=req.region_kinds,
+                    )
+                    custom_buckets.setdefault(lang.spec.parser_task.value, []).append((idx, item.target, lang, c_item))
+                    continue
                 try:
-                    norm_path, source_bytes = self._load_item_bytes(ctx, item)
+                    graph = driver.parse_file(
+                        lang,
+                        norm_path,
+                        source_bytes,
+                        include_parts=req.include_parts,
+                        include_regions=req.include_regions,
+                        region_kinds=req.region_kinds,
+                    )
                 except YscbError as exc:
                     errors[item.target] = exc.detail.message
                     continue
-            sp_hint = (
-                space_by_target.get(item.target) or space_by_target.get(norm_path)
-                if space_by_target is not None
-                else None
-            )
-            lang = self._resolve_language(ctx, item, norm_path, space_id=sp_hint)
-            if lang is None:
-                errors[item.target] = f"Unsupported or unregistered language for target '{item.target}'."
-                continue
-            if lang.spec.parser_task is not None:
-                content_text = source_bytes.decode("utf-8", errors="replace")
-                c_item = CustomParseItem(
-                    file_path=norm_path,
-                    language=lang.lang_id,
-                    content=content_text,
-                    content_hash=compute_content_hash(source_bytes),
-                    include_parts=req.include_parts,
-                    include_regions=req.include_regions,
-                    region_kinds=req.region_kinds,
-                )
-                custom_buckets.setdefault(lang.spec.parser_task.value, []).append((idx, item.target, lang, c_item))
-                continue
-            try:
-                graph = driver.parse_file(
-                    lang,
-                    norm_path,
-                    source_bytes,
-                    include_parts=req.include_parts,
-                    include_regions=req.include_regions,
-                    region_kinds=req.region_kinds,
-                )
-            except YscbError as exc:
-                errors[item.target] = exc.detail.message
-                continue
-            content_text = source_bytes.decode("utf-8", errors="replace") if lang.spec.post_parse_tasks else ""
-            ordered_results[idx] = (graph, lang, content_text)
+                content_text = source_bytes.decode("utf-8", errors="replace") if lang.spec.post_parse_tasks else ""
+                ordered_results[idx] = (graph, lang, content_text)
 
-        for tid_str, bucket in custom_buckets.items():
-            ctx.cancel_token.raise_if_cancelled()
-            custom_req = CustomParseInput(items=tuple(b[3] for b in bucket))
-            out_val: Optional[ParseFilesOutput] = None
-            err_msg = ""
-            if tid_str == "ast.parse_html":
-                out_val = parse_html_items(custom_req)
-            elif tid_str == "ast.parse_css":
-                out_val = parse_css_items(custom_req)
-            elif tid_str == "ast.parse_spice":
-                out_val = parse_spice_items(custom_req)
-            else:
-                ref = TaskRef(tid_str, CustomParseInput, ParseFilesOutput)
-                outcome = ctx.call(ref, custom_req)
-                if outcome.ok and outcome.value is not None:
-                    out_val = outcome.value
-                else:
-                    err_msg = outcome.error.message if outcome.error is not None else f"parser_task '{tid_str}' failed."
-            if out_val is None:
-                for _i, orig_t, _l, _ci in bucket:
-                    errors[orig_t] = err_msg
-                continue
-            by_path: dict[str, FileSymbolGraph] = {g.file_path: g for g in out_val.graphs}
-            for b_idx, orig_t, b_lang, b_ci in bucket:
-                if b_ci.file_path in out_val.errors:
-                    errors[orig_t] = out_val.errors[b_ci.file_path]
-                elif b_ci.file_path in by_path:
-                    ordered_results[b_idx] = (by_path[b_ci.file_path], b_lang, b_ci.content)
-                else:
-                    errors[orig_t] = f"parser_task '{tid_str}' omitted graph for '{orig_t}'."
+        if custom_buckets:
+            with prof_scope(ctx, "Ast/L0CustomParsers"):
+                for tid_str, bucket in custom_buckets.items():
+                    ctx.cancel_token.raise_if_cancelled()
+                    custom_req = CustomParseInput(items=tuple(b[3] for b in bucket))
+                    out_val: Optional[ParseFilesOutput] = None
+                    err_msg = ""
+                    if tid_str == "ast.parse_html":
+                        out_val = parse_html_items(custom_req)
+                    elif tid_str == "ast.parse_css":
+                        out_val = parse_css_items(custom_req)
+                    elif tid_str == "ast.parse_spice":
+                        out_val = parse_spice_items(custom_req)
+                    else:
+                        ref = TaskRef(tid_str, CustomParseInput, ParseFilesOutput)
+                        outcome = ctx.call(ref, custom_req)
+                        if outcome.ok and outcome.value is not None:
+                            out_val = outcome.value
+                        else:
+                            err_msg = outcome.error.message if outcome.error is not None else f"parser_task '{tid_str}' failed."
+                    if out_val is None:
+                        for _i, orig_t, _l, _ci in bucket:
+                            errors[orig_t] = err_msg
+                        continue
+                    by_path: dict[str, FileSymbolGraph] = {g.file_path: g for g in out_val.graphs}
+                    for b_idx, orig_t, b_lang, b_ci in bucket:
+                        if b_ci.file_path in out_val.errors:
+                            errors[orig_t] = out_val.errors[b_ci.file_path]
+                        elif b_ci.file_path in by_path:
+                            ordered_results[b_idx] = (by_path[b_ci.file_path], b_lang, b_ci.content)
+                        else:
+                            errors[orig_t] = f"parser_task '{tid_str}' omitted graph for '{orig_t}'."
 
-        self._apply_post_parse_tasks(ctx, ordered_results, orig_target_by_idx, errors)
+        with prof_scope(ctx, "Ast/L0PostParseTasks"):
+            self._apply_post_parse_tasks(ctx, ordered_results, orig_target_by_idx, errors)
         if progress_cb is not None:
             progress_cb(
                 ProgressEvent(
@@ -375,61 +381,62 @@ class L0Service:
         driver = TreeSitterDriver(self._registry, self._make_query_loader(ctx))
         results: list[FileRegionsResult] = []
         errors: dict[str, str] = {}
-        for item in req.items:
-            try:
-                norm_path, source_bytes = self._load_item_bytes(ctx, item)
-            except YscbError as exc:
-                errors[item.target] = exc.detail.message
-                continue
-            sp_hint = (
-                space_by_target.get(item.target) or space_by_target.get(norm_path)
-                if space_by_target is not None
-                else None
-            )
-            lang = self._resolve_language(ctx, item, norm_path, space_id=sp_hint)
-            if lang is None:
-                errors[item.target] = f"Unsupported or unregistered language for target '{item.target}'."
-                continue
-            content_hash = compute_content_hash(source_bytes)
-            if lang.spec.parser_task is not None and not lang.spec.grammar:
+        with prof_scope(ctx, "Ast/L0QueryRegions"):
+            for item in req.items:
+                try:
+                    norm_path, source_bytes = self._load_item_bytes(ctx, item)
+                except YscbError as exc:
+                    errors[item.target] = exc.detail.message
+                    continue
+                sp_hint = (
+                    space_by_target.get(item.target) or space_by_target.get(norm_path)
+                    if space_by_target is not None
+                    else None
+                )
+                lang = self._resolve_language(ctx, item, norm_path, space_id=sp_hint)
+                if lang is None:
+                    errors[item.target] = f"Unsupported or unregistered language for target '{item.target}'."
+                    continue
+                content_hash = compute_content_hash(source_bytes)
+                if lang.spec.parser_task is not None and not lang.spec.grammar:
+                    results.append(
+                        FileRegionsResult(
+                            target=item.target,
+                            language=lang.lang_id,
+                            content_hash=content_hash,
+                            regions=(),
+                        )
+                    )
+                    continue
+                grammar_ref = lang.grammar_ref_for_extension(PurePosixPath(norm_path).suffix)
+                cache_key = (lang.lang_id, grammar_ref, content_hash, req.kinds)
+                cached_regs = self._region_cache.get(cache_key)
+                if cached_regs is not None:
+                    results.append(
+                        FileRegionsResult(
+                            target=item.target,
+                            language=lang.lang_id,
+                            content_hash=content_hash,
+                            regions=cached_regs,
+                        )
+                    )
+                    continue
+                try:
+                    regions = driver.extract_regions(lang, norm_path, source_bytes, kinds=req.kinds)
+                except YscbError as exc:
+                    errors[item.target] = exc.detail.message
+                    continue
+                if len(self._region_cache) >= _REGION_CACHE_MAX_ENTRIES:
+                    self._region_cache.pop(next(iter(self._region_cache)))
+                self._region_cache[cache_key] = regions
                 results.append(
                     FileRegionsResult(
                         target=item.target,
                         language=lang.lang_id,
                         content_hash=content_hash,
-                        regions=(),
+                        regions=regions,
                     )
                 )
-                continue
-            grammar_ref = lang.grammar_ref_for_extension(PurePosixPath(norm_path).suffix)
-            cache_key = (lang.lang_id, grammar_ref, content_hash, req.kinds)
-            cached_regs = self._region_cache.get(cache_key)
-            if cached_regs is not None:
-                results.append(
-                    FileRegionsResult(
-                        target=item.target,
-                        language=lang.lang_id,
-                        content_hash=content_hash,
-                        regions=cached_regs,
-                    )
-                )
-                continue
-            try:
-                regions = driver.extract_regions(lang, norm_path, source_bytes, kinds=req.kinds)
-            except YscbError as exc:
-                errors[item.target] = exc.detail.message
-                continue
-            if len(self._region_cache) >= _REGION_CACHE_MAX_ENTRIES:
-                self._region_cache.pop(next(iter(self._region_cache)))
-            self._region_cache[cache_key] = regions
-            results.append(
-                FileRegionsResult(
-                    target=item.target,
-                    language=lang.lang_id,
-                    content_hash=content_hash,
-                    regions=regions,
-                )
-            )
         return QueryRegionsOutput(results=tuple(results), errors=errors)
 
     def outline(

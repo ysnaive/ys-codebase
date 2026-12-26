@@ -12,7 +12,9 @@ from core.surface.sdk import (
     TaskContext,
     YscbError,
 )
-from core.surface.sdk.advanced import SnapshotReader
+from core.surface.sdk.advanced import Profiler, SnapshotReader
+
+from ._prof import get_ctx_profiler, prof_scope, prof_scope_opt
 
 from .grammar_registry import GrammarRegistry, normalize_space_ids
 from .grep_service import execute_space_grep
@@ -125,6 +127,20 @@ def _ensure_snapshot_ready(
     force_sync: bool,
 ) -> tuple[tuple[str, ...], bool, int]:
     """Tri-state lock-free catch-up before opening a WAL read snapshot."""
+    with prof_scope(ctx, "Ast/EnsureSnapshotReady"):
+        return _ensure_snapshot_ready_impl(ctx, store, registry, cfg, req_spaces, force_sync=force_sync)
+
+
+def _ensure_snapshot_ready_impl(
+    ctx: TaskContext,
+    store: AstStore,
+    registry: GrammarRegistry,
+    cfg: AstConfig,
+    req_spaces: Sequence[str],
+    *,
+    force_sync: bool,
+) -> tuple[tuple[str, ...], bool, int]:
+    """Internal implementation of lock-free tri-state snapshot catch-up."""
     target_spaces = normalize_space_ids(req_spaces, fallback=registry.spaces or cfg.default_spaces)
     if not target_spaces:
         return ((), False, 0)
@@ -818,9 +834,11 @@ def _traverse_edges_from_snapshot(
     is_stale: bool,
     pending_dirty: int,
     warnings: tuple[str, ...] = (),
+    profiler: Optional[Profiler] = None,
 ) -> TraverseEdgesOutput:
     ast_gen = int(reader.committed_gen().value)
-    resolved_items = resolve_selectors(reader, req.seeds, spaces=spaces if req.spaces else ())
+    with prof_scope_opt(profiler, "Ast/ResolveSeeds"):
+        resolved_items = resolve_selectors(reader, req.seeds, spaces=spaces if req.spaces else ())
     ambiguous: list[SymbolNode] = []
     seed_nodes: list[SymbolNode] = []
     seen_seed_ids: set[str] = set()
@@ -862,9 +880,10 @@ def _traverse_edges_from_snapshot(
     eff_limit = cfg.max_traverse_nodes if req.limit <= 0 else min(req.limit, cfg.max_traverse_nodes)
     res_status = ResolutionStatus.OVERLOAD_GROUP if any_overload else ResolutionStatus.RESOLVED
     if req.status_filter == ResolutionStatus.UNRESOLVED:
-        unres_edges = _query_unresolved_edges_for_seeds(
-            reader, seed_nodes, req.direction, eff_kinds, spaces if req.spaces else ()
-        )
+        with prof_scope_opt(profiler, "Ast/TraverseUnresolved"):
+            unres_edges = _query_unresolved_edges_for_seeds(
+                reader, seed_nodes, req.direction, eff_kinds, spaces if req.spaces else ()
+            )
         unres_truncated = len(unres_edges) > eff_limit
         return TraverseEdgesOutput(
             ast_generation=ast_gen,
@@ -920,40 +939,41 @@ def _traverse_edges_from_snapshot(
 
     visited: set[str] = set(seen_seed_ids)
     frontier: list[str] = sorted(seen_seed_ids)
-    for hop in range(1, eff_depth + 1):
-        discovered: set[str] = set()
-        if req.direction in (TraverseDirection.IN, TraverseDirection.BOTH):
-            for chunk in iter_chunks(frontier, hop_chunk_sz):
-                f_ph = ",".join("?" for _ in chunk)
-                in_rows = reader.query_all(
-                    "SELECT DISTINCT e.source_id FROM edges e "
-                    f"WHERE e.target_id IS NOT NULL AND e.target_id IN ({f_ph}) "
-                    f"AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause}",
-                    (*chunk, *kind_vals, *status_arg),
-                )
-                for r in in_rows:
-                    discovered.add(str(r[0]))
-        if req.direction in (TraverseDirection.OUT, TraverseDirection.BOTH):
-            for chunk in iter_chunks(frontier, hop_chunk_sz):
-                f_ph = ",".join("?" for _ in chunk)
-                out_rows = reader.query_all(
-                    "SELECT DISTINCT e.target_id FROM edges e "
-                    f"WHERE e.source_id IN ({f_ph}) AND e.target_id IS NOT NULL "
-                    f"AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause}",
-                    (*chunk, *kind_vals, *status_arg),
-                )
-                for r in out_rows:
-                    discovered.add(str(r[0]))
-        new_ids = sorted(discovered - visited)
-        if not new_ids:
-            break
-        visited.update(new_ids)
-        for sid in new_ids:
-            depth_by_id[sid] = hop
-        _fetch_reached_symbols(new_ids, hop)
-        if len(filtered_reached) > eff_limit:
-            break
-        frontier = new_ids
+    with prof_scope_opt(profiler, "Ast/TraverseBfs"):
+        for hop in range(1, eff_depth + 1):
+            discovered: set[str] = set()
+            if req.direction in (TraverseDirection.IN, TraverseDirection.BOTH):
+                for chunk in iter_chunks(frontier, hop_chunk_sz):
+                    f_ph = ",".join("?" for _ in chunk)
+                    in_rows = reader.query_all(
+                        "SELECT DISTINCT e.source_id FROM edges e "
+                        f"WHERE e.target_id IS NOT NULL AND e.target_id IN ({f_ph}) "
+                        f"AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause}",
+                        (*chunk, *kind_vals, *status_arg),
+                    )
+                    for r in in_rows:
+                        discovered.add(str(r[0]))
+            if req.direction in (TraverseDirection.OUT, TraverseDirection.BOTH):
+                for chunk in iter_chunks(frontier, hop_chunk_sz):
+                    f_ph = ",".join("?" for _ in chunk)
+                    out_rows = reader.query_all(
+                        "SELECT DISTINCT e.target_id FROM edges e "
+                        f"WHERE e.source_id IN ({f_ph}) AND e.target_id IS NOT NULL "
+                        f"AND e.edge_kind IN ({kind_ph}) AND {code_filter}{status_clause}",
+                        (*chunk, *kind_vals, *status_arg),
+                    )
+                    for r in out_rows:
+                        discovered.add(str(r[0]))
+            new_ids = sorted(discovered - visited)
+            if not new_ids:
+                break
+            visited.update(new_ids)
+            for sid in new_ids:
+                depth_by_id[sid] = hop
+            _fetch_reached_symbols(new_ids, hop)
+            if len(filtered_reached) > eff_limit:
+                break
+            frontier = new_ids
 
     # Check direct recursive self-call edges (source_id == target_id == seed_id)
     self_rows: list[Sequence[object]] = []
@@ -980,21 +1000,22 @@ def _traverse_edges_from_snapshot(
         want_imp = EdgeKind.IMPORTS in eff_kinds
         want_tref = EdgeKind.REFERENCES in eff_kinds
         if want_imp or want_tref:
-            ext_pairs, ext_src_ids = query_import_and_type_refs(
-                reader,
-                seed_nodes,
-                include_imports=want_imp,
-                include_type_refs=want_tref,
-                sp_clause=sp_clause,
-                sp_extra=sp_extra,
-            )
-            new_ext_ids = sorted(ext_src_ids - visited)
-            if new_ext_ids:
-                visited.update(new_ext_ids)
-                for sid in new_ext_ids:
-                    depth_by_id[sid] = 1
-                _fetch_reached_symbols(new_ext_ids, 1)
-            extra_ref_edges = [rel for _sid, rel in ext_pairs]
+            with prof_scope_opt(profiler, "Ast/TraverseImportAndTypeRefs"):
+                ext_pairs, ext_src_ids = query_import_and_type_refs(
+                    reader,
+                    seed_nodes,
+                    include_imports=want_imp,
+                    include_type_refs=want_tref,
+                    sp_clause=sp_clause,
+                    sp_extra=sp_extra,
+                )
+                new_ext_ids = sorted(ext_src_ids - visited)
+                if new_ext_ids:
+                    visited.update(new_ext_ids)
+                    for sid in new_ext_ids:
+                        depth_by_id[sid] = 1
+                    _fetch_reached_symbols(new_ext_ids, 1)
+                extra_ref_edges = [rel for _sid, rel in ext_pairs]
 
     filtered_reached.sort(key=lambda pair: (pair[0], pair[1].file_path, pair[1].span.start_line, pair[1].id))
     truncated = len(filtered_reached) > eff_limit
@@ -1078,10 +1099,11 @@ def _traverse_edges_from_snapshot(
 
     poly_impls: dict[str, tuple[SymbolNode, ...]] = {}
     if req.expand_overrides and EdgeKind.CALLS in eff_kinds and req.direction in (TraverseDirection.OUT, TraverseDirection.BOTH):
-        cand_by_id: dict[str, SymbolNode] = {}
-        for nd in (*seed_nodes, *(n for _, n in kept_reached)):
-            cand_by_id.setdefault(nd.id, nd)
-        poly_impls = _expand_polymorphic_overrides(reader, tuple(cand_by_id.values()))
+        with prof_scope_opt(profiler, "Ast/ExpandPolymorphicOverrides"):
+            cand_by_id: dict[str, SymbolNode] = {}
+            for nd in (*seed_nodes, *(n for _, n in kept_reached)):
+                cand_by_id.setdefault(nd.id, nd)
+            poly_impls = _expand_polymorphic_overrides(reader, tuple(cand_by_id.values()))
 
     return TraverseEdgesOutput(
         ast_generation=ast_gen,
@@ -1216,7 +1238,8 @@ class AstService:
         db = self._store.get_or_open()
         with db.read_snapshot() as reader:
             ast_gen = int(reader.committed_gen().value)
-            results = resolve_selectors(reader, req.selectors, spaces=target_spaces if req.spaces else ())
+            with prof_scope(ctx, "Ast/ResolveSelectors"):
+                results = resolve_selectors(reader, req.selectors, spaces=target_spaces if req.spaces else ())
         return ResolveOutput(
             ast_generation=ast_gen,
             is_stale=is_stale,
@@ -1240,9 +1263,10 @@ class AstService:
         db = self._store.get_or_open()
         with db.read_snapshot() as reader:
             ast_gen = int(reader.committed_gen().value)
-            total, nodes, file_counts, file_warnings, collapsed_notes = _query_nodes_from_snapshot(
-                reader, req, prep.target_spaces
-            )
+            with prof_scope(ctx, "Ast/QueryNodes"):
+                total, nodes, file_counts, file_warnings, collapsed_notes = _query_nodes_from_snapshot(
+                    reader, req, prep.target_spaces
+                )
         return QueryNodesOutput(
             ast_generation=ast_gen,
             is_stale=prep.is_stale,
@@ -1277,6 +1301,7 @@ class AstService:
                 is_stale=prep.is_stale,
                 pending_dirty=prep.pending,
                 warnings=prep.warnings,
+                profiler=get_ctx_profiler(ctx),
             )
 
     def outline(self, ctx: TaskContext, req: OutlineInput, cfg: AstConfig) -> OutlineOutput:

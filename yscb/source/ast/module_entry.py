@@ -25,6 +25,8 @@ from core.surface.sdk import (
 )
 from core.surface.sdk.advanced import TaskId
 
+from ast_engine._prof import prof_scope
+
 from yscb.ast.sdk import (
     AST_EXTENSION_POINTS,
     AstConfig,
@@ -297,10 +299,12 @@ class AstModule(Module):
         reg = self._get_registry(ctx)
         store = self._require_store()
         target_spaces = normalize_space_ids(req.spaces, fallback=reg.spaces or cfg.default_spaces)
-        avail, missing = reg.probe_grammars()
-        gen, db_ok, is_stale, n_files, n_syms, n_edges, sp_stats = collect_status_stats(
-            ctx, store, reg, target_spaces
-        )
+        with prof_scope(ctx, "Ast/ProbeGrammars"):
+            avail, missing = reg.probe_grammars()
+        with prof_scope(ctx, "Ast/StatusDirtyProbe"):
+            gen, db_ok, is_stale, n_files, n_syms, n_edges, sp_stats = collect_status_stats(
+                ctx, store, reg, target_spaces
+            )
         cfg_hash = compute_ast_config_hash(reg, reg.spaces or cfg.default_spaces)
         return StatusOutput(
             ast_generation=gen,

@@ -7,6 +7,8 @@ from typing import Final, Optional
 
 from core.surface.sdk import ErrorCode, SemanticUri, TaskContext, YscbError
 
+from ._prof import prof_scope
+
 from .models import GrepFileHit, GrepInput, GrepOutput, GrepPatternResult
 
 _MAX_GREP_FILE_BYTES: Final[int] = 1_048_576
@@ -132,53 +134,54 @@ def execute_space_grep(
 
     uri_by_path: dict[str, SemanticUri] = {}
     dir_uri_cache: dict[str, Optional[SemanticUri]] = {}
-    for sp_id in target_spaces:
-        ctx.cancel_token.raise_if_cancelled()
-        try:
-            ctx.spaces.scan(sp_id)
-            entries = ctx.spaces.list_files(sp_id)
-        except YscbError as exc:
-            if exc.detail.code in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
-                continue
-            raise
-        for entry in entries:
-            if entry.size_bytes <= 0 or entry.size_bytes > _MAX_GREP_FILE_BYTES:
-                continue
-            rel = str(entry.rel_path).replace("\\", "/")
-            if rel in uri_by_path:
-                continue
-            if not _matches_ftypes(rel, ftypes) or not _matches_file_filters(rel, file_filters):
-                continue
-            abs_str = str(entry.abs_path)
-            norm_abs = abs_str.replace("\\", "/") if "\\" in abs_str else abs_str
-            sep_idx = norm_abs.rfind("/")
-            parent_dir = norm_abs[:sep_idx] if sep_idx > 0 else ""
-            fname = norm_abs[sep_idx + 1 :] if sep_idx >= 0 else ""
-            resolved_uri: Optional[SemanticUri] = None
-            if parent_dir and fname:
-                if parent_dir in dir_uri_cache:
-                    dir_uri = dir_uri_cache[parent_dir]
-                else:
-                    try:
-                        dir_uri = ctx.resolve_uri(parent_dir)
-                    except (YscbError, ValueError):
-                        dir_uri = None
-                    dir_uri_cache[parent_dir] = dir_uri
-                if dir_uri is not None:
-                    try:
-                        resolved_uri = dir_uri.join(fname)
-                    except ValueError:
-                        resolved_uri = None
-            if resolved_uri is not None:
-                uri_by_path[rel] = resolved_uri
-                continue
+    with prof_scope(ctx, "Ast/GrepCollectFiles"):
+        for sp_id in target_spaces:
+            ctx.cancel_token.raise_if_cancelled()
             try:
-                uri_by_path[rel] = ctx.resolve_uri(abs_str)
-            except YscbError:
+                ctx.spaces.scan(sp_id)
+                entries = ctx.spaces.list_files(sp_id)
+            except YscbError as exc:
+                if exc.detail.code in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
+                    continue
+                raise
+            for entry in entries:
+                if entry.size_bytes <= 0 or entry.size_bytes > _MAX_GREP_FILE_BYTES:
+                    continue
+                rel = str(entry.rel_path).replace("\\", "/")
+                if rel in uri_by_path:
+                    continue
+                if not _matches_ftypes(rel, ftypes) or not _matches_file_filters(rel, file_filters):
+                    continue
+                abs_str = str(entry.abs_path)
+                norm_abs = abs_str.replace("\\", "/") if "\\" in abs_str else abs_str
+                sep_idx = norm_abs.rfind("/")
+                parent_dir = norm_abs[:sep_idx] if sep_idx > 0 else ""
+                fname = norm_abs[sep_idx + 1 :] if sep_idx >= 0 else ""
+                resolved_uri: Optional[SemanticUri] = None
+                if parent_dir and fname:
+                    if parent_dir in dir_uri_cache:
+                        dir_uri = dir_uri_cache[parent_dir]
+                    else:
+                        try:
+                            dir_uri = ctx.resolve_uri(parent_dir)
+                        except (YscbError, ValueError):
+                            dir_uri = None
+                        dir_uri_cache[parent_dir] = dir_uri
+                    if dir_uri is not None:
+                        try:
+                            resolved_uri = dir_uri.join(fname)
+                        except ValueError:
+                            resolved_uri = None
+                if resolved_uri is not None:
+                    uri_by_path[rel] = resolved_uri
+                    continue
                 try:
-                    uri_by_path[rel] = ctx.spaces.resolve_uri(sp_id, entry.rel_path)
+                    uri_by_path[rel] = ctx.resolve_uri(abs_str)
                 except YscbError:
-                    uri_by_path[rel] = SemanticUri.parse(f"project://{rel}")
+                    try:
+                        uri_by_path[rel] = ctx.spaces.resolve_uri(sp_id, entry.rel_path)
+                    except YscbError:
+                        uri_by_path[rel] = SemanticUri.parse(f"project://{rel}")
 
     if not uri_by_path and (file_filters or ftypes) and target_spaces:
         flt_desc = ", ".join((*req.files, *(f"*.{e}" for e in ftypes)))
@@ -190,52 +193,53 @@ def execute_space_grep(
     raw_hits: dict[str, list[GrepFileHit]] = {pat: [] for pat in patterns}
     per_pat_matches: dict[str, int] = {pat: 0 for pat in patterns}
 
-    for rel in sorted(uri_by_path.keys()):
-        ctx.cancel_token.raise_if_cancelled()
-        try:
-            raw_bytes = ctx.vfs.read_bytes(uri_by_path[rel])
-        except YscbError:
-            continue
-        if b"\x00" in raw_bytes[:4096]:
-            continue
-        if byte_needle_pairs is not None:
-            hit_bytes = [(pat, b_ndl) for pat, b_ndl in byte_needle_pairs if b_ndl in raw_bytes]
-            if not hit_bytes:
+    with prof_scope(ctx, "Ast/GrepScanFiles"):
+        for rel in sorted(uri_by_path.keys()):
+            ctx.cancel_token.raise_if_cancelled()
+            try:
+                raw_bytes = ctx.vfs.read_bytes(uri_by_path[rel])
+            except YscbError:
                 continue
-            if not _has_special_splitlines_eol(raw_bytes):
-                for pat, b_ndl in hit_bytes:
-                    count, line_nos, sample = _scan_bytes_literal_hits(raw_bytes, b_ndl)
-                    if count > 0:
-                        per_pat_matches[pat] += count
-                        raw_hits[pat].append(GrepFileHit(file_path=rel, match_count=count, lines=line_nos, sample=sample))
+            if b"\x00" in raw_bytes[:4096]:
                 continue
-            text = raw_bytes.decode("utf-8", errors="replace")
-            orig_lines = text.splitlines()
-            cmp_lines = orig_lines
-            hit_needles = [(pat, pat) for pat, _ in hit_bytes]
-        else:
-            text = raw_bytes.decode("utf-8", errors="replace")
-            haystack = text.lower() if ignore_case else text
-            hit_needles = [(pat, ndl) for pat, ndl in needle_pairs if ndl in haystack]
-            if not hit_needles:
-                continue
-            orig_lines = text.splitlines()
-            cmp_lines = haystack.splitlines() if ignore_case else orig_lines
-        for pat, ndl in hit_needles:
-            line_nos_fb: list[int] = []
-            sample_fb = ""
-            count_fb = 0
-            for idx, cmp_ln in enumerate(cmp_lines, start=1):
-                c = cmp_ln.count(ndl)
-                if c > 0:
-                    count_fb += c
-                    if len(line_nos_fb) < _MAX_GREP_LINES_PER_FILE:
-                        line_nos_fb.append(idx)
-                    if not sample_fb and idx <= len(orig_lines):
-                        sample_fb = " ".join(orig_lines[idx - 1].strip().split())[:100]
-            if count_fb > 0:
-                per_pat_matches[pat] += count_fb
-                raw_hits[pat].append(GrepFileHit(file_path=rel, match_count=count_fb, lines=tuple(line_nos_fb), sample=sample_fb))
+            if byte_needle_pairs is not None:
+                hit_bytes = [(pat, b_ndl) for pat, b_ndl in byte_needle_pairs if b_ndl in raw_bytes]
+                if not hit_bytes:
+                    continue
+                if not _has_special_splitlines_eol(raw_bytes):
+                    for pat, b_ndl in hit_bytes:
+                        count, line_nos, sample = _scan_bytes_literal_hits(raw_bytes, b_ndl)
+                        if count > 0:
+                            per_pat_matches[pat] += count
+                            raw_hits[pat].append(GrepFileHit(file_path=rel, match_count=count, lines=line_nos, sample=sample))
+                    continue
+                text = raw_bytes.decode("utf-8", errors="replace")
+                orig_lines = text.splitlines()
+                cmp_lines = orig_lines
+                hit_needles = [(pat, pat) for pat, _ in hit_bytes]
+            else:
+                text = raw_bytes.decode("utf-8", errors="replace")
+                haystack = text.lower() if ignore_case else text
+                hit_needles = [(pat, ndl) for pat, ndl in needle_pairs if ndl in haystack]
+                if not hit_needles:
+                    continue
+                orig_lines = text.splitlines()
+                cmp_lines = haystack.splitlines() if ignore_case else orig_lines
+            for pat, ndl in hit_needles:
+                line_nos_fb: list[int] = []
+                sample_fb = ""
+                count_fb = 0
+                for idx, cmp_ln in enumerate(cmp_lines, start=1):
+                    c = cmp_ln.count(ndl)
+                    if c > 0:
+                        count_fb += c
+                        if len(line_nos_fb) < _MAX_GREP_LINES_PER_FILE:
+                            line_nos_fb.append(idx)
+                        if not sample_fb and idx <= len(orig_lines):
+                            sample_fb = " ".join(orig_lines[idx - 1].strip().split())[:100]
+                if count_fb > 0:
+                    per_pat_matches[pat] += count_fb
+                    raw_hits[pat].append(GrepFileHit(file_path=rel, match_count=count_fb, lines=tuple(line_nos_fb), sample=sample_fb))
 
     per_pat_budget = max(1200, _GREP_CHAR_BUDGET // max(1, len(patterns)))
     results: list[GrepPatternResult] = []

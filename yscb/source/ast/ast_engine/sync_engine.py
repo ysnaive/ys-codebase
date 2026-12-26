@@ -13,6 +13,7 @@ from core.surface.sdk import ErrorCode, ProgressEvent, SpaceDiffBatch, TaskConte
 from core.surface.sdk.advanced import WriteTransaction
 
 from .grammar_registry import GrammarRegistry, normalize_space_ids
+from ._prof import get_ctx_profiler, prof_scope
 from .l0_service import L0Service
 from .link_types import LinkFileRecord, LinkOutcome
 from .linker import run_body_only_link, run_full_4pass_link
@@ -416,7 +417,8 @@ def _link_and_write_dirty_edges(
     edge_delta_out: Optional[list[int]] = None,
 ) -> int:
     """Load bounded linking context for dirty records, relink edges, and persist diff."""
-    ctx_files, ctx_bindings, partial_peers, pair_decls = store.load_body_only_context(tx, dirty_records)
+    with prof_scope(ctx, "Ast/LoadBodyOnlyContext"):
+        ctx_files, ctx_bindings, partial_peers, pair_decls = store.load_body_only_context(tx, dirty_records)
     if report_progress is not None:
         report_progress(
             ProgressEvent(
@@ -426,15 +428,16 @@ def _link_and_write_dirty_edges(
                 message=f"{link_label} ({len(dirty_records)} files)...",
             )
         )
-    dirty_edges = run_body_only_link(
-        frozenset(dirty_records.keys()),
-        ctx_files,
-        ctx_bindings,
-        registry,
-        preloaded_partial_peers=partial_peers,
-        preloaded_pair_decls=pair_decls,
-        cancel_token=ctx.cancel_token,
-    )
+    with prof_scope(ctx, "Ast/LinkBodyOnly"):
+        dirty_edges = run_body_only_link(
+            frozenset(dirty_records.keys()),
+            ctx_files,
+            ctx_bindings,
+            registry,
+            preloaded_partial_peers=partial_peers,
+            preloaded_pair_decls=pair_decls,
+            cancel_token=ctx.cancel_token,
+        )
     if report_progress is not None:
         report_progress(
             ProgressEvent(
@@ -444,13 +447,14 @@ def _link_and_write_dirty_edges(
                 message="Persisting AST graph...",
             )
         )
-    return store.write_edges_diff(
-        tx,
-        dirty_edges,
-        prev_fps,
-        force_files=force_files,
-        edge_delta_out=edge_delta_out,
-    )
+    with prof_scope(ctx, "Ast/WriteEdgesDiff"):
+        return store.write_edges_diff(
+            tx,
+            dirty_edges,
+            prev_fps,
+            force_files=force_files,
+            edge_delta_out=edge_delta_out,
+        )
 
 
 def sync_index(
@@ -514,88 +518,89 @@ def sync_index(
         report_progress(
             ProgressEvent(phase="scan", completed=0, total=0, message="Scanning workspace spaces...")
         )
-    scanned_spaces_list: list[str] = []
-    if not skip_scan:
-        for sp_id in target_spaces:
-            ctx.cancel_token.raise_if_cancelled()
-            try:
-                ctx.spaces.scan(sp_id)
-                scanned_spaces_list.append(sp_id)
-            except YscbError as exc:
-                if exc.detail.code in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
-                    continue
-                raise
-    scanned_spaces_tuple = tuple(dict.fromkeys(scanned_spaces_list))
+    with prof_scope(ctx, "Ast/SyncScanDiff"):
+        scanned_spaces_list: list[str] = []
+        if not skip_scan:
+            for sp_id in target_spaces:
+                ctx.cancel_token.raise_if_cancelled()
+                try:
+                    ctx.spaces.scan(sp_id)
+                    scanned_spaces_list.append(sp_id)
+                except YscbError as exc:
+                    if exc.detail.code in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
+                        continue
+                    raise
+        scanned_spaces_tuple = tuple(dict.fromkeys(scanned_spaces_list))
 
-    ack_batches: list[SpaceDiffBatch] = []
-    added_set: set[str] = set()
-    modified_set: set[str] = set()
-    deleted_by_space: dict[str, set[str]] = {}
-    dirty_targets: list[tuple[str, str, str]] = []
-    space_to_gen: dict[str, int] = {}
+        ack_batches: list[SpaceDiffBatch] = []
+        added_set: set[str] = set()
+        modified_set: set[str] = set()
+        deleted_by_space: dict[str, set[str]] = {}
+        dirty_targets: list[tuple[str, str, str]] = []
+        space_to_gen: dict[str, int] = {}
 
-    def _resolve_space_file_uri(sp_id: str, rel_path: object, abs_path: Optional[object] = None) -> str:
-        if abs_path is not None:
-            try:
-                return str(ctx.resolve_uri(str(abs_path)))
-            except YscbError:
-                pass
-        return str(ctx.spaces.resolve_uri(sp_id, rel_path))
+        def _resolve_space_file_uri(sp_id: str, rel_path: object, abs_path: Optional[object] = None) -> str:
+            if abs_path is not None:
+                try:
+                    return str(ctx.resolve_uri(str(abs_path)))
+                except YscbError:
+                    pass
+            return str(ctx.spaces.resolve_uri(sp_id, rel_path))
 
-    if full_rebuild:
-        for sp_id in target_spaces:
-            try:
-                batch = ctx.spaces.diff(sp_id, consumer=_CONSUMER_ID)
-            except YscbError as exc:
-                if exc.detail.code == ErrorCode.SPACE_NOT_FOUND:
-                    continue
-                raise
-            ack_batches.append(batch)
-            space_to_gen[sp_id] = int(batch.to_gen.value)
-            for entry in ctx.spaces.list_files(sp_id):
-                rel = str(entry.rel_path).replace("\\", "/")
-                if _is_indexed_path(rel, allowed_exts):
-                    added_set.add(rel)
-                    dirty_targets.append((sp_id, rel, _resolve_space_file_uri(sp_id, entry.rel_path, entry.abs_path)))
-    else:
-        for sp_id in target_spaces:
-            try:
-                batch = ctx.spaces.diff(sp_id, consumer=_CONSUMER_ID)
-            except YscbError as exc:
-                if exc.detail.code == ErrorCode.SPACE_NOT_FOUND:
-                    continue
-                raise
-            ack_batches.append(batch)
-            space_to_gen[sp_id] = int(batch.to_gen.value)
-            abs_by_rel: dict[str, object] = {}
-            if int(batch.from_gen.value) == 0:
-                if sp_id not in existing_by_space:
-                    with db.read_snapshot() as r_sp:
-                        rows_sp = r_sp.query_all("SELECT file_path FROM file_spaces WHERE space_key = ?", (sp_id,))
-                        existing_by_space[sp_id] = {str(r[0]) for r in rows_sp}
-                present_in_space: set[str] = set()
+        if full_rebuild:
+            for sp_id in target_spaces:
+                try:
+                    batch = ctx.spaces.diff(sp_id, consumer=_CONSUMER_ID)
+                except YscbError as exc:
+                    if exc.detail.code == ErrorCode.SPACE_NOT_FOUND:
+                        continue
+                    raise
+                ack_batches.append(batch)
+                space_to_gen[sp_id] = int(batch.to_gen.value)
                 for entry in ctx.spaces.list_files(sp_id):
                     rel = str(entry.rel_path).replace("\\", "/")
                     if _is_indexed_path(rel, allowed_exts):
-                        present_in_space.add(rel)
-                        abs_by_rel[rel] = entry.abs_path
-                ghosts = existing_by_space.get(sp_id, set()) - present_in_space
-                if ghosts:
-                    deleted_by_space.setdefault(sp_id, set()).update(ghosts)
-            for p in batch.added:
-                rel = str(p).replace("\\", "/")
-                if _is_indexed_path(rel, allowed_exts):
-                    added_set.add(rel)
-                    dirty_targets.append((sp_id, rel, _resolve_space_file_uri(sp_id, p, abs_by_rel.get(rel))))
-            for p in batch.modified:
-                rel = str(p).replace("\\", "/")
-                if _is_indexed_path(rel, allowed_exts):
-                    modified_set.add(rel)
-                    dirty_targets.append((sp_id, rel, _resolve_space_file_uri(sp_id, p, abs_by_rel.get(rel))))
-            for p in batch.deleted:
-                rel = str(p).replace("\\", "/")
-                if _is_indexed_path(rel, allowed_exts):
-                    deleted_by_space.setdefault(sp_id, set()).add(rel)
+                        added_set.add(rel)
+                        dirty_targets.append((sp_id, rel, _resolve_space_file_uri(sp_id, entry.rel_path, entry.abs_path)))
+        else:
+            for sp_id in target_spaces:
+                try:
+                    batch = ctx.spaces.diff(sp_id, consumer=_CONSUMER_ID)
+                except YscbError as exc:
+                    if exc.detail.code == ErrorCode.SPACE_NOT_FOUND:
+                        continue
+                    raise
+                ack_batches.append(batch)
+                space_to_gen[sp_id] = int(batch.to_gen.value)
+                abs_by_rel: dict[str, object] = {}
+                if int(batch.from_gen.value) == 0:
+                    if sp_id not in existing_by_space:
+                        with db.read_snapshot() as r_sp:
+                            rows_sp = r_sp.query_all("SELECT file_path FROM file_spaces WHERE space_key = ?", (sp_id,))
+                            existing_by_space[sp_id] = {str(r[0]) for r in rows_sp}
+                    present_in_space: set[str] = set()
+                    for entry in ctx.spaces.list_files(sp_id):
+                        rel = str(entry.rel_path).replace("\\", "/")
+                        if _is_indexed_path(rel, allowed_exts):
+                            present_in_space.add(rel)
+                            abs_by_rel[rel] = entry.abs_path
+                    ghosts = existing_by_space.get(sp_id, set()) - present_in_space
+                    if ghosts:
+                        deleted_by_space.setdefault(sp_id, set()).update(ghosts)
+                for p in batch.added:
+                    rel = str(p).replace("\\", "/")
+                    if _is_indexed_path(rel, allowed_exts):
+                        added_set.add(rel)
+                        dirty_targets.append((sp_id, rel, _resolve_space_file_uri(sp_id, p, abs_by_rel.get(rel))))
+                for p in batch.modified:
+                    rel = str(p).replace("\\", "/")
+                    if _is_indexed_path(rel, allowed_exts):
+                        modified_set.add(rel)
+                        dirty_targets.append((sp_id, rel, _resolve_space_file_uri(sp_id, p, abs_by_rel.get(rel))))
+                for p in batch.deleted:
+                    rel = str(p).replace("\\", "/")
+                    if _is_indexed_path(rel, allowed_exts):
+                        deleted_by_space.setdefault(sp_id, set()).add(rel)
 
     if not full_rebuild and not added_set and not modified_set and not deleted_by_space:
         for b in ack_batches:
@@ -634,13 +639,14 @@ def sync_index(
             scanned_spaces=scanned_spaces_tuple,
         )
 
-    parsed_map, vanished_by_space = _parse_dirty_files(
-        ctx,
-        l0,
-        cfg,
-        dirty_targets,
-        report_progress=report_progress,
-    )
+    with prof_scope(ctx, "Ast/ParseDirtyFiles"):
+        parsed_map, vanished_by_space = _parse_dirty_files(
+            ctx,
+            l0,
+            cfg,
+            dirty_targets,
+            report_progress=report_progress,
+        )
     for sp_id, vanished_paths in vanished_by_space.items():
         deleted_by_space.setdefault(sp_id, set()).update(vanished_paths)
 
@@ -670,7 +676,12 @@ def sync_index(
                     message=f"Linking cross-file symbols ({len(precomputed_records)} files)...",
                 )
             )
-        precomputed_outcome = run_full_4pass_link(precomputed_records, registry, cancel_token=ctx.cancel_token)
+        precomputed_outcome = run_full_4pass_link(
+            precomputed_records,
+            registry,
+            cancel_token=ctx.cancel_token,
+            profiler=get_ctx_profiler(ctx),
+        )
 
     with db.write_transaction(cancel_token=ctx.cancel_token) as tx:
         next_gen_preview = int(tx.current_gen.value) + 1
@@ -786,45 +797,49 @@ def sync_index(
                             message="Persisting AST graph...",
                         )
                     )
-                store.bulk_insert_fresh_files_and_symbols(
-                    tx,
-                    [precomputed_meta[fp] for fp in sorted(precomputed_meta.keys())],
-                    next_gen_preview,
-                )
-                store.write_folded_and_bindings(
-                    tx, precomputed_outcome.folded_groups, precomputed_outcome.import_bindings
-                )
-                rewritten_edge_files = store.write_edges_diff(
-                    tx,
-                    precomputed_outcome.edges_by_file,
-                    {},
-                    force_files=frozenset(parsed_map.keys()),
-                )
-                store.recreate_secondary_indexes(tx)
-            else:
-                if full_rebuild:
-                    if req.spaces and not config_changed:
-                        actually_deleted.update(store.clean_space(tx, target_spaces))
-                        all_records, prev_fps = store.load_link_projections(tx)
-                    else:
-                        tx.execute("DELETE FROM files")
-                        all_records, prev_fps = {}, {}
-                else:
-                    for sp_id, del_paths in sorted(deleted_by_space.items()):
-                        actually_deleted.update(store.delete_files_for_space(tx, sp_id, sorted(del_paths)))
-                    all_records, prev_fps = store.load_link_projections(tx)
-
-                for fp in sorted(parsed_map.keys()):
-                    sp_keys, graph = parsed_map[fp]
-                    actually_deleted.discard(fp)
-                    reg_lang = registry.get_language_by_id(graph.language)
-                    is_code = reg_lang.spec.is_code_domain if reg_lang is not None else True
-                    part_mod = reg_lang.spec.symbol_folding.partial_modifier if reg_lang is not None else ""
-                    store.upsert_file_and_symbols(
-                        tx, sp_keys[0], graph, is_code, part_mod, next_gen_preview,
-                        space_keys=sp_keys, preserve_folded=False,
+                with prof_scope(ctx, "Ast/PersistSymbols"):
+                    store.bulk_insert_fresh_files_and_symbols(
+                        tx,
+                        [precomputed_meta[fp] for fp in sorted(precomputed_meta.keys())],
+                        next_gen_preview,
                     )
-                    all_records[fp] = graph_to_link_record(graph, sp_keys[0], is_code, part_mod)
+                with prof_scope(ctx, "Ast/PersistEdgesAndIndexes"):
+                    store.write_folded_and_bindings(
+                        tx, precomputed_outcome.folded_groups, precomputed_outcome.import_bindings
+                    )
+                    rewritten_edge_files = store.write_edges_diff(
+                        tx,
+                        precomputed_outcome.edges_by_file,
+                        {},
+                        force_files=frozenset(parsed_map.keys()),
+                    )
+                    store.recreate_secondary_indexes(tx)
+            else:
+                with prof_scope(ctx, "Ast/LoadLinkProjections"):
+                    if full_rebuild:
+                        if req.spaces and not config_changed:
+                            actually_deleted.update(store.clean_space(tx, target_spaces))
+                            all_records, prev_fps = store.load_link_projections(tx)
+                        else:
+                            tx.execute("DELETE FROM files")
+                            all_records, prev_fps = {}, {}
+                    else:
+                        for sp_id, del_paths in sorted(deleted_by_space.items()):
+                            actually_deleted.update(store.delete_files_for_space(tx, sp_id, sorted(del_paths)))
+                        all_records, prev_fps = store.load_link_projections(tx)
+
+                with prof_scope(ctx, "Ast/PersistSymbols"):
+                    for fp in sorted(parsed_map.keys()):
+                        sp_keys, graph = parsed_map[fp]
+                        actually_deleted.discard(fp)
+                        reg_lang = registry.get_language_by_id(graph.language)
+                        is_code = reg_lang.spec.is_code_domain if reg_lang is not None else True
+                        part_mod = reg_lang.spec.symbol_folding.partial_modifier if reg_lang is not None else ""
+                        store.upsert_file_and_symbols(
+                            tx, sp_keys[0], graph, is_code, part_mod, next_gen_preview,
+                            space_keys=sp_keys, preserve_folded=False,
+                        )
+                        all_records[fp] = graph_to_link_record(graph, sp_keys[0], is_code, part_mod)
 
                 if report_progress is not None:
                     report_progress(
@@ -835,7 +850,12 @@ def sync_index(
                             message=f"Linking cross-file symbols ({len(all_records)} files)...",
                         )
                     )
-                outcome = run_full_4pass_link(all_records, registry, cancel_token=ctx.cancel_token)
+                outcome = run_full_4pass_link(
+                    all_records,
+                    registry,
+                    cancel_token=ctx.cancel_token,
+                    profiler=get_ctx_profiler(ctx),
+                )
                 if report_progress is not None:
                     parsed_count = len(parsed_map)
                     report_progress(
@@ -846,39 +866,41 @@ def sync_index(
                             message="Persisting AST graph...",
                         )
                     )
-                store.write_folded_and_bindings(tx, outcome.folded_groups, outcome.import_bindings)
-                rewritten_edge_files = store.write_edges_diff(
-                    tx,
-                    outcome.edges_by_file,
-                    prev_fps,
-                    force_files=frozenset(parsed_map.keys()) if full_rebuild else frozenset(),
-                )
+                with prof_scope(ctx, "Ast/PersistEdgesAndIndexes"):
+                    store.write_folded_and_bindings(tx, outcome.folded_groups, outcome.import_bindings)
+                    rewritten_edge_files = store.write_edges_diff(
+                        tx,
+                        outcome.edges_by_file,
+                        prev_fps,
+                        force_files=frozenset(parsed_map.keys()) if full_rebuild else frozenset(),
+                    )
 
         for sp_id, g_val in space_to_gen.items():
             tx.set_watermark(_space_watermark_key(sp_id), str(g_val))
         store.set_meta(tx, _META_CONFIG_HASH_KEY, cur_cfg_hash)
         new_gen = int(tx.mark_generation_bumped().value)
-        if (
-            relink_mode == "body_only"
-            and isinstance(store, AstStore)
-            and not any(sp_changed for _sps, _sd, sp_changed in body_stats_out)
-        ):
-            total_sym_delta = sum(sd for _sps, sd, _sc in body_stats_out)
-            space_sym_deltas: dict[str, int] = {}
-            for sps, sd, _sc in body_stats_out:
-                if sd != 0:
-                    for sk in sps:
-                        space_sym_deltas[sk] = space_sym_deltas.get(sk, 0) + sd
-            _total_files, total_syms, total_edges = store.save_status_stats_cache_incremental(
-                tx,
-                cur_gen,
-                new_gen,
-                sym_delta=total_sym_delta,
-                edge_delta=sum(body_edge_deltas),
-                space_sym_deltas=space_sym_deltas,
-            )
-        else:
-            _total_files, total_syms, total_edges = store.save_status_stats_cache(tx, new_gen)
+        with prof_scope(ctx, "Ast/SaveStatsCache"):
+            if (
+                relink_mode == "body_only"
+                and isinstance(store, AstStore)
+                and not any(sp_changed for _sps, _sd, sp_changed in body_stats_out)
+            ):
+                total_sym_delta = sum(sd for _sps, sd, _sc in body_stats_out)
+                space_sym_deltas: dict[str, int] = {}
+                for sps, sd, _sc in body_stats_out:
+                    if sd != 0:
+                        for sk in sps:
+                            space_sym_deltas[sk] = space_sym_deltas.get(sk, 0) + sd
+                _total_files, total_syms, total_edges = store.save_status_stats_cache_incremental(
+                    tx,
+                    cur_gen,
+                    new_gen,
+                    sym_delta=total_sym_delta,
+                    edge_delta=sum(body_edge_deltas),
+                    space_sym_deltas=space_sym_deltas,
+                )
+            else:
+                _total_files, total_syms, total_edges = store.save_status_stats_cache(tx, new_gen)
 
     for b in ack_batches:
         ctx.spaces.ack_cursor(b, consumer=_CONSUMER_ID)
