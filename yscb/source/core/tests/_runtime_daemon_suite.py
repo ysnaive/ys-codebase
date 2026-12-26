@@ -1194,7 +1194,32 @@ def _verify_daemon_shell_and_controls(tmp_root: Path, venv_py: Path) -> None:
     try:
         rig_sh.dispatcher.container_lifecycle.transition_boot_phase(ContainerState.READY)
         snap = daemon.snapshot_status()
-        check(isinstance(snap, DaemonStatusSnapshot) and snap.state == DaemonRunState.READY, f"Bad status snapshot: {snap}")
+        check(
+            isinstance(snap, DaemonStatusSnapshot)
+            and snap.state == DaemonRunState.READY
+            and isinstance(snap.daemon_rss_mb, float)
+            and snap.daemon_rss_mb >= 0.0
+            and snap.total_in_flight_tasks == len(snap.in_flight_tasks)
+            and snap.active_background_turns >= 0
+            and snap.queued_background_events >= 0
+            and isinstance(snap.periodic_schedules, tuple),
+            f"Bad status snapshot: {snap}",
+        )
+        ctrl_st = daemon.on_control(FrameKind.CONTROL_STATUS, {})
+        st_wire = ctrl_st.get("status") if isinstance(ctrl_st, dict) else None
+        check(
+            isinstance(ctrl_st, dict)
+            and ctrl_st.get("ok") is True
+            and isinstance(st_wire, dict)
+            and {
+                "daemon_rss_mb",
+                "total_in_flight_tasks",
+                "active_background_turns",
+                "queued_background_events",
+                "periodic_schedules",
+            } <= set(st_wire.keys()),
+            f"CONTROL_STATUS missing telemetry fields: {ctrl_st}",
+        )
         bg_errs = daemon.drain_background_errors()
         check(isinstance(bg_errs, tuple) and all(isinstance(e, ErrorDetail) for e in bg_errs), "Bad background error tuple")
         ctrl_bad = daemon.on_control(FrameKind.CONTROL_REQUEST, {"action": "status"})
@@ -4332,6 +4357,29 @@ def _verify_periodic_state_persistence_and_resilience(tmp_root: Path) -> None:
             loop1.start()
             check(tick_ev.wait(timeout=3.0), "Initial periodic tick did not fire")
             wait_until(lambda: (read_json_dict(state_path) or {}).get("per_persist.tick") is not None, timeout_sec=3.0)
+            wait_until(
+                lambda: any(
+                    r.get("task_id") == "per_persist.tick"
+                    and r.get("in_flight") is False
+                    and isinstance(r.get("last_completed_utc_ms"), int)
+                    and isinstance(r.get("next_due_in_sec"), float)
+                    and float(r["next_due_in_sec"]) > 0.0
+                    for r in loop1.snapshot_schedules()
+                ),
+                timeout_sec=3.0,
+            )
+            sched_rows = loop1.snapshot_schedules()
+            check(
+                len(sched_rows) == 1
+                and sched_rows[0]["task_id"] == "per_persist.tick"
+                and sched_rows[0]["enabled"] is True
+                and sched_rows[0]["interval_sec"] == 60.0
+                and sched_rows[0]["in_flight"] is False
+                and isinstance(sched_rows[0]["last_completed_utc_ms"], int)
+                and isinstance(sched_rows[0]["next_due_in_sec"], float)
+                and 0.0 < float(sched_rows[0]["next_due_in_sec"]) <= 60.0,
+                f"Unexpected periodic_schedules snapshot: {sched_rows}",
+            )
         finally:
             loop1.stop(drain_timeout_sec=2.0)
         doc1 = read_json_dict(state_path)

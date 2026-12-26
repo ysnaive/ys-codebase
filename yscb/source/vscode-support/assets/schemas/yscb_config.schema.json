@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "YSCB 2.0 Host Workspace Config",
+  "type": "object",
+  "properties": {
+    "yscb_root": { "type": "string" },
+    "default_provider": { "type": "string" },
+    "installed_modules": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["version", "installed_at", "provider"],
+        "properties": {
+          "version": { "type": "string" },
+          "installed_at": { "type": "string" },
+          "provider": { "type": "string" }
+        }
+      }
+    }
+  }
+}

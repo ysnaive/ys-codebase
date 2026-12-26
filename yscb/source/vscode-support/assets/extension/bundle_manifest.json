@@ -1,0 +1,14 @@
+{
+  "dist_bytes": 42935,
+  "dist_sha256": "d5e77b42073951d79fa51fcbfca838936fbfc5cc8fc1fb2c9afd1f0f21289883",
+  "protocol_version": 1,
+  "sources": {
+    "configWebview.ts": "425eced9d09d4f99e00346ca9097f737944c4ccd1acf5ae986ed60e3c6901f96",
+    "extension.ts": "ee4f0f3649431914f317159e1c8078ac0d9aa60ca256cfd651c198730dfe6d85",
+    "offlineStore.ts": "44741dbf172c9880f0bba75b1b5163d972ca02f24b7202eb4b99f1f3828a1638",
+    "rpcClient.ts": "b7c8a47756c7587b61be300f150039966edb704d16abb804a58e456b1403eb15",
+    "safetyRouter.ts": "bc425da04e94d998da8ccbb563c8bf8c54cb4793c6ea662b2eaf655d16e2c574",
+    "types.ts": "37fee1c3abc026ded50915470942fb3827dace13d56863e651256275b652ac8f",
+    "viewCoordinator.ts": "53788643bbe5708c49b4f91708ec8befdfdf4d0fc446f8ee8fe3461d08f189e8"
+  }
+}

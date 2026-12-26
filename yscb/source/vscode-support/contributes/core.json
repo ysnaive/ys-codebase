@@ -1,0 +1,12 @@
+{
+  "spaces": {
+    "gitignore": {
+      "description": "Ignore generated VS Code schemas and Route A local workspace extension bundle.",
+      "entries": ["project://"],
+      "include": [
+        ".vscode/schemas/",
+        ".vscode/extensions/yscb-vscode/"
+      ]
+    }
+  }
+}

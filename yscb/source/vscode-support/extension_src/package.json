@@ -1,0 +1,18 @@
+{
+  "name": "yscb-vscode-extension-src",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Development-only TypeScript sources for vscode-support 2.0 Route A local extension",
+  "scripts": {
+    "typecheck": "node node_modules/typescript/bin/tsc --noEmit",
+    "build": "node build.mjs",
+    "test": "node build.mjs --test-modules && node --test test/*.test.mjs"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.89.0",
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.2"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "check_validators": [
+    {
+      "task_id": "vscode-support.validate_contributes_and_bundle",
+      "trigger_contributes_targets": ["vscode-support"]
+    }
+  ]
+}

@@ -150,14 +150,14 @@ stateDiagram-v2
 ### 6.2 四大背景觸發源與 `core` 異動安全停機
 1. **空間變更監視**：`WARMING` 前即啟動 `PollingDirectoryWatcher` 建立初始基線（預設輪詢 `1.0s`，活躍前景呼叫期間讓步並設 `5.0s` 防飢餓上限），首次 `READY` 觸發一次 `startup_catchup=True`。
 2. **單趟去重重載與 30s 記憶體巡檢**：在共享 `installer.lock` 內先重同步監視基線再單趟完成模組／組態重載；`READY` 且未靜默時每 `30s` 鎖外呼叫 `sweep_idle_worker_memory`（絕不續命 Idle TTL）。
-3. **定時排程（`PeriodicTriggerLoop`）**：依 `enabled_config_key` 動態啟停、嚴格 `fixed-delay` 防重疊堆積，完成時間原子落盤至 `.cache/daemon/periodic_state.json`。
+3. **定時排程（`PeriodicTriggerLoop`）**：依 `enabled_config_key` 動態啟停、嚴格 `fixed-delay` 防重疊堆積，完成時間原子落盤至 `.cache/daemon/periodic_state.json`，並透過記憶體快取之 `PeriodicTriggerLoop.snapshot_schedules` 提供零磁碟 I/O 排程倒數快照。
 4. **前景脫鉤背景訂閱（`background_only=True`）與 `core` 異動安全退出**：前景命中 `background_only=True` 訂閱者時入列單飛背景執行緒以獨立 `HOT_BACKGROUND` Turn 執行；`WorkspaceDaemon` 於 `__init__` 擷取純記憶體 `.modules/core` SHA-256 基線，若偵測 `core` 異動則**安全排空 `DRAINING` -> 關閉監聽並刪除 `daemon.json` -> 釋放 `daemon.lock` 乾淨退出**，交由下次呼叫 `auto_spawn` 拉起新版。
 
 ### 6.3 `CONTROL_*` 控制訊框回應契約
 
 | 控制幀 | 請求負載 | 核心回應與行為 |
 | :--- | :--- | :--- |
-| `CONTROL_STATUS` | 無 | `{"ok": True, "status": <DaemonStatusSnapshot>}`（含最近 16 筆只讀背景錯誤與 `profiler_summary`，不續命 TTL） |
+| `CONTROL_STATUS` | 無 | `{"ok": True, "status": <DaemonStatusSnapshot>}`（含主進程 `daemon_rss_mb`、`in_flight_tasks` 與截斷前 `total_in_flight_tasks`、`active_background_turns`、`queued_background_events`、`periodic_schedules`、最近 16 筆背景錯誤與 `profiler_summary`，不續命 TTL） |
 | `CONTROL_QUIESCE` | `DaemonQuiesceControl(lease_sec, drain_timeout_sec)` | 成功進入全域靜默回傳 `state`、`epoch` 與 `teardown_diagnostics`；排水逾時回 `error="daemon_busy"` |
 | `CONTROL_RESUME` | `DaemonResumeControl(expected_epoch)` | 回傳 `state`、`reloaded`、`restart_required` 與 `teardown_diagnostics`（若 `installer.lock` 忙則排入監督迴圈延遲恢復） |
 | `CONTROL_RELOAD` | `DaemonReloadControl(modules)` | 熱重載指定或全部模組；預熱／靜默期回 `deferred=True`；若 `core` 異動回 `restart_required=True` 並排空退出 |

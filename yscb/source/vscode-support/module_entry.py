@@ -1,0 +1,137 @@
+"""Declarative Core 2.0 module facade for module:vscode-support."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import ClassVar, Optional
+
+from core.surface.sdk import (
+    CONFIG_CHANGED_EVENT,
+    ConcurrencyMode,
+    Empty,
+    ExtensionPointSpec,
+    MODULE_REMOVING_EVENT,
+    Module,
+    ModuleLifecycleEventPayload,
+    SecurityTier,
+    TaskContext,
+    WORKSPACE_RELOADED_EVENT,
+    on_event,
+    task,
+)
+
+from sdk import (
+    VSCODE_EXTENSION_POINTS,
+    VscodeProjectionReport,
+    VscodeSupportConfig,
+    VscodeSyncInput,
+)
+from vscode_support.workspace_sync import (
+    DevCheckValidatorInput,
+    DevCheckValidatorOutput,
+    run_revert,
+    run_status,
+    run_sync,
+    run_validate_contributes_and_bundle,
+)
+
+
+def _map_self_removing(batch: Sequence[ModuleLifecycleEventPayload]) -> Empty | None:
+    """Trigger revert only when 'vscode-support' itself is being removed."""
+    for payload in batch:
+        if "vscode-support" in payload.modules:
+            return Empty()
+    return None
+
+
+class VscodeSupportModule(Module):
+    """Tier 0 IDE workspace projector, Pylance SDK bridge, and Route A local extension synthesizer."""
+
+    id: ClassVar[str] = "vscode-support"
+    aliases: ClassVar[tuple[str, ...]] = ("vscode",)
+    description: ClassVar[str] = "VS Code workspace projection, Pylance SDK stub bridge, and Route A local workspace extension."
+    config_type: ClassVar[Optional[type[object]]] = VscodeSupportConfig
+    extension_points: ClassVar[tuple[ExtensionPointSpec[object], ...]] = VSCODE_EXTENSION_POINTS
+
+    @task(
+        cli="status",
+        name="status",
+        summary="Inspect VS Code settings, projected schemas, SDK bridge, and local extension status",
+        security=SecurityTier.SAFE,
+    )
+    def status(self, ctx: TaskContext) -> VscodeProjectionReport:
+        return run_status(ctx)
+
+    @task(
+        cli="sync",
+        name="sync",
+        summary="Sync Pylance SDK bridge, JSON schemas, .vscode/settings.json, and Route A local extension",
+        security=SecurityTier.CONDITIONAL,
+        lock="vscode:sync",
+        concurrency=ConcurrencyMode.SERIALIZE,
+    )
+    def sync(self, req: VscodeSyncInput, ctx: TaskContext) -> VscodeProjectionReport:
+        return run_sync(ctx, dry_run=req.dry_run)
+
+    @task(
+        cli="revert",
+        name="revert",
+        summary="Reversibly strip YSCB 2.0 VS Code settings and remove generated schemas, extension, and typings",
+        security=SecurityTier.CONDITIONAL,
+        lock="vscode:sync",
+        concurrency=ConcurrencyMode.SERIALIZE,
+    )
+    def revert(self, ctx: TaskContext) -> VscodeProjectionReport:
+        return run_revert(ctx)
+
+    @task(
+        name="on_reloaded",
+        summary="Reconcile VS Code projection on workspace reload when auto_sync is enabled",
+        security=SecurityTier.SAFE,
+        lock="vscode:sync",
+        concurrency=ConcurrencyMode.SERIALIZE,
+    )
+    @on_event(WORKSPACE_RELOADED_EVENT)
+    def on_reloaded(self, ctx: TaskContext) -> VscodeProjectionReport:
+        cfg = ctx.load_config(VscodeSupportConfig)
+        if not cfg.auto_sync:
+            return VscodeProjectionReport(ok=True)
+        return run_sync(ctx, dry_run=False)
+
+    @task(
+        name="on_config_changed",
+        summary="Reconcile VS Code projection on workspace config change when auto_sync is enabled",
+        security=SecurityTier.SAFE,
+        lock="vscode:sync",
+        concurrency=ConcurrencyMode.SERIALIZE,
+    )
+    @on_event(CONFIG_CHANGED_EVENT)
+    def on_config_changed(self, ctx: TaskContext) -> VscodeProjectionReport:
+        cfg = ctx.load_config(VscodeSupportConfig)
+        if not cfg.auto_sync:
+            return VscodeProjectionReport(ok=True)
+        return run_sync(ctx, dry_run=False)
+
+    @task(
+        name="on_self_removing",
+        summary="Revert VS Code projection when vscode-support itself is being uninstalled",
+        security=SecurityTier.SAFE,
+        lock="vscode:sync",
+        concurrency=ConcurrencyMode.SERIALIZE,
+    )
+    @on_event(MODULE_REMOVING_EVENT, mapper=_map_self_removing)
+    def on_self_removing(self, ctx: TaskContext) -> VscodeProjectionReport:
+        return run_revert(ctx)
+
+    @task(
+        name="validate_contributes_and_bundle",
+        summary="Validate contributes/vscode-support.json identifiers and extension bundle SHA-256 sync",
+        security=SecurityTier.SAFE,
+    )
+    def validate_contributes_and_bundle(
+        self, req: DevCheckValidatorInput, ctx: TaskContext
+    ) -> DevCheckValidatorOutput:
+        return run_validate_contributes_and_bundle(ctx, req)
+
+
+MODULE = VscodeSupportModule()

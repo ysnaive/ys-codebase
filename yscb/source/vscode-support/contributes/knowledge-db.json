@@ -1,0 +1,16 @@
+{
+  "lexicon": {
+    "LocalWorkspaceExtension": {
+      "definition": "VS Code 1.89+ 原生工作區本地擴充（Route A），物化於 project://.vscode/extensions/yscb-vscode/ 並標記 extensionKind: ['workspace']，隨倉版本隔離且零全域 .vsix 污染。",
+      "synonyms": ["路線 A 本地擴充", "工作區本地擴充"],
+      "aliases": ["yscb-vscode"],
+      "related": ["ViewProtocol", "Contributes", "SemanticUri"]
+    },
+    "ViewProtocol": {
+      "definition": "vscode-support 2.0 定義之純資料驅動宣言式視圖與狀態列／診斷 DTO 契約（ViewProtocol v1），允許業務模組零前端程式碼透過 contributes/vscode-support.json 掛載原生 VS Code 面板與動作。",
+      "synonyms": ["宣告式視圖協定"],
+      "aliases": ["ViewProtocol v1"],
+      "related": ["LocalWorkspaceExtension", "Contributes"]
+    }
+  }
+}

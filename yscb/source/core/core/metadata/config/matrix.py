@@ -1194,6 +1194,117 @@ def _cfg_redact_merged_node(
     return redact_sensitive_value(val)
 
 
+def _cfg_is_non_empty_secret_value(val: JsonValue) -> bool:
+    """入 val -> 判定機密值是否為已設定非空值 -> 回 bool。"""
+    if val is None:
+        return False
+    if isinstance(val, (str, Mapping, list)):
+        return len(val) > 0
+    return True
+
+
+def _cfg_strip_local_secrets(
+    val: JsonValue,
+    secret_paths: frozenset[_CfgSecretPath],
+    path: tuple[Optional[str | int], ...],
+    configured_secrets: set[str],
+    depth: int = 0,
+    active_schemas: tuple[tuple[Mapping[str, JsonValue], JsonObject], ...] = (),
+    literal_schema_props: frozenset[str] = frozenset(),
+) -> tuple[bool, JsonValue]:
+    """入本機覆寫節點與機密集 -> 徹底剔除機密鍵並彙整已設定之點分機密鍵名 -> 回 (keep, cleaned)。"""
+    if depth > 64:
+        return (False, None)
+    is_sc_secret = bool(path) and any(
+        sc_n.get("writeOnly") is True or sc_n.get("x-yscb-secret") is True
+        for sc_n, _defs in active_schemas
+    )
+    if (
+        is_sc_secret
+        or _cfg_matches_secret_path(secret_paths, path)
+        or (bool(path) and type(path[-1]) is str and is_sensitive_key(path[-1]))
+    ):
+        if _cfg_is_non_empty_secret_value(val):
+            dotted = ".".join(str(seg) for seg in path if seg is not None)
+            if dotted:
+                configured_secrets.add(dotted)
+        return (False, None)
+    if isinstance(val, Mapping):
+        out_map: MutableJsonObject = {}
+        had_stripped = False
+        for k, v in val.items():
+            k_str = k if type(k) is str else str(k)
+            if (
+                "." in k_str
+                and not (depth == 0 and k_str in literal_schema_props)
+                and _cfg_is_dotted_key_secret_by_schema_or_path(k_str, path, active_schemas, secret_paths)
+            ):
+                had_stripped = True
+                if _cfg_is_non_empty_secret_value(v):
+                    prefix = ".".join(str(seg) for seg in path if seg is not None)
+                    configured_secrets.add(f"{prefix}.{k_str}" if prefix else k_str)
+                continue
+            child_schemas = _cfg_advance_schema_for_prop(active_schemas, k_str) if active_schemas else ()
+            keep, cleaned = _cfg_strip_local_secrets(
+                v,
+                secret_paths,
+                (*path, k_str),
+                configured_secrets,
+                depth + 1,
+                child_schemas,
+                literal_schema_props,
+            )
+            if keep:
+                out_map[k_str] = cleaned
+            else:
+                had_stripped = True
+        if not out_map and had_stripped:
+            return (False, None)
+        return (True, out_map)
+    if isinstance(val, list):
+        out_list: list[JsonValue] = []
+        for idx_item, item in enumerate(val):
+            keep, cleaned = _cfg_strip_local_secrets(
+                item,
+                secret_paths,
+                (*path, idx_item),
+                configured_secrets,
+                depth + 1,
+                _cfg_advance_schema_for_index(active_schemas, idx_item) if active_schemas else (),
+                literal_schema_props,
+            )
+            if keep:
+                out_list.append(cleaned)
+        return (True, out_list)
+    return (True, redact_sensitive_value(val))
+
+
+def _cfg_build_secret_context(
+    schema_cls: Optional[type[object]],
+    disk_schema: Optional[JsonObject],
+) -> tuple[frozenset[_CfgSecretPath], tuple[tuple[Mapping[str, JsonValue], JsonObject], ...]]:
+    """入 schema_cls 與 disk_schema -> 彙整機密路徑集與展開 Schema 節點 -> 回 (secret_paths, expanded_roots)。"""
+    secret_paths: set[_CfgSecretPath] = set()
+    root_schemas: list[tuple[Mapping[str, JsonValue], JsonObject]] = []
+    if schema_cls is not None:
+        _cfg_collect_dataclass_secret_paths(schema_cls, (), secret_paths, frozenset())
+        try:
+            cls_sc = SchemaExporter.export(schema_cls)
+            cls_raw_defs = cls_sc.get("$defs")
+            cls_defs: JsonObject = cls_raw_defs if isinstance(cls_raw_defs, Mapping) else {}
+            root_schemas.append((cls_sc, cls_defs))
+        except (ValueError, TypeError, YscbError):
+            pass
+    if disk_schema is not None:
+        raw_defs = disk_schema.get("$defs")
+        if not isinstance(raw_defs, Mapping):
+            raw_defs = disk_schema.get("definitions")
+        defs_map: JsonObject = raw_defs if isinstance(raw_defs, Mapping) else {}
+        _cfg_collect_schema_secret_paths(disk_schema, defs_map, (), secret_paths, 0)
+        root_schemas.append((disk_schema, defs_map))
+    return (frozenset(secret_paths), _cfg_expand_active_schema_nodes(root_schemas))
+
+
 def _cfg_write_bytes_checked(dest: HostPath, data: bytes) -> None:
     """入 dest: HostPath, data: bytes -> 經 atomic_write_bytes 落盤 -> 失敗拋 YscbError。"""
     try:
@@ -1611,6 +1722,15 @@ class HostConfig:
                 )
             frozen_mods[mod_id] = rec
         object.__setattr__(self, "installed_modules", MappingProxyType(frozen_mods))
+
+
+@dataclass(frozen=True, slots=True)
+class ModuleConfigLayersSnapshot:
+    """模組雙層組態來源與已設定本機機密鍵名快照（無鎖、不可變外殼）。"""
+
+    project_layer: MutableJsonObject
+    local_layer: MutableJsonObject
+    configured_local_secrets: tuple[str, ...]
 
 
 class ConfigStore:
@@ -2083,29 +2203,60 @@ class ConfigStore:
                 mod_id,
                 tolerate_invalid_schema=False,
             )
-            secret_paths: set[_CfgSecretPath] = set()
-            root_schemas: list[tuple[Mapping[str, JsonValue], JsonObject]] = []
-            if schema_cls is not None:
-                _cfg_collect_dataclass_secret_paths(schema_cls, (), secret_paths, frozenset())
-                try:
-                    cls_sc = SchemaExporter.export(schema_cls)
-                    cls_raw_defs = cls_sc.get("$defs")
-                    cls_defs: JsonObject = cls_raw_defs if isinstance(cls_raw_defs, Mapping) else {}
-                    root_schemas.append((cls_sc, cls_defs))
-                except (ValueError, TypeError, YscbError):
-                    pass
-            if disk_schema is not None:
-                raw_defs = disk_schema.get("$defs")
-                if not isinstance(raw_defs, Mapping):
-                    raw_defs = disk_schema.get("definitions")
-                defs_map: JsonObject = raw_defs if isinstance(raw_defs, Mapping) else {}
-                _cfg_collect_schema_secret_paths(disk_schema, defs_map, (), secret_paths, 0)
-                root_schemas.append((disk_schema, defs_map))
-            expanded_roots = _cfg_expand_active_schema_nodes(root_schemas)
+            secret_paths, expanded_roots = _cfg_build_secret_context(schema_cls, disk_schema)
             redacted = _cfg_redact_merged_node(
-                merged, frozenset(secret_paths), (), 0, expanded_roots, lit_props
+                merged, secret_paths, (), 0, expanded_roots, lit_props
             )
             return dict(redacted) if isinstance(redacted, Mapping) else {}
+
+    def inspect_module_layers(
+        self,
+        module_id: ModuleId,
+        *,
+        schema_cls: Optional[type[object]] = None,
+    ) -> ModuleConfigLayersSnapshot:
+        """入 module_id, schema_cls -> 持 _guard 分層萃取脫敏 project 層、無機密 local 層與已設定機密鍵名 -> 回快照。"""
+        mod_id = _cfg_require_module_id(module_id)
+        with self._guard:
+            proj_doc = _cfg_read_strict_json_file(
+                self._yscb_root,
+                _CFG_PROJECT_DIRNAME,
+                mod_id.value,
+                _CFG_MOD_PROJECT_FILENAME,
+                required=False,
+            )
+            local_doc = _cfg_read_strict_json_file(
+                self._yscb_root,
+                _CFG_LOCAL_DIRNAME,
+                mod_id.value,
+                _CFG_MOD_LOCAL_FILENAME,
+                required=False,
+            )
+            disk_schema = _cfg_read_strict_json_file(
+                self._yscb_root,
+                _CFG_MODULES_DIRNAME,
+                mod_id.value,
+                _CFG_MOD_SCHEMA_FILENAME,
+                required=False,
+            )
+            _defaults, lit_props = _cfg_extract_schema_defaults_and_literals(disk_schema)
+            proj_norm = _cfg_expand_dotted_layer_keys(proj_doc, literal_schema_props=lit_props)
+            local_norm = _cfg_expand_dotted_layer_keys(local_doc, literal_schema_props=lit_props)
+            secret_paths, expanded_roots = _cfg_build_secret_context(schema_cls, disk_schema)
+            proj_redacted = _cfg_redact_merged_node(
+                proj_norm, secret_paths, (), 0, expanded_roots, lit_props
+            )
+            configured_secrets: set[str] = set()
+            keep_local, local_cleaned = _cfg_strip_local_secrets(
+                local_norm, secret_paths, (), configured_secrets, 0, expanded_roots, lit_props
+            )
+            proj_out = dict(proj_redacted) if isinstance(proj_redacted, Mapping) else {}
+            local_out = dict(local_cleaned) if (keep_local and isinstance(local_cleaned, Mapping)) else {}
+            return ModuleConfigLayersSnapshot(
+                project_layer=proj_out,
+                local_layer=local_out,
+                configured_local_secrets=tuple(sorted(configured_secrets)),
+            )
 
     def deploy_configurable(
         self,

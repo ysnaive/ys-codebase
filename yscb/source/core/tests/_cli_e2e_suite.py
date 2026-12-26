@@ -10796,6 +10796,7 @@ def _run_same_ws_reader_checks(ctx: TaskContext) -> dict[str, object]:
         "cfg_list_mod_ok": cfg_list_mod.ok and "raw-secret-val-999" not in json.dumps(cfg_list_mod.value) and "local-secret-888" not in json.dumps(cfg_list_mod.value),
         "cfg_list_all_ok": cfg_list_all.ok and "raw-secret-val-999" not in json.dumps(cfg_list_all.value) and "local-secret-888" not in json.dumps(cfg_list_all.value),
         "cfg_inspect_eff": cfg_inspect.value.get("data", {}).get("effective") if (cfg_inspect.ok and isinstance(cfg_inspect.value, Mapping)) else None,
+        "cfg_inspect_keys": sorted(cfg_inspect.value.get("data", {}).keys()) if (cfg_inspect.ok and isinstance(cfg_inspect.value, Mapping) and isinstance(cfg_inspect.value.get("data"), Mapping)) else [],
         "cfg_set_code": cfg_set_deny.error.code.value if (not cfg_set_deny.ok and cfg_set_deny.error is not None) else "ok",
         "cfg_unset_code": cfg_unset_deny.error.code.value if (not cfg_unset_deny.ok and cfg_unset_deny.error is not None) else "ok",
         "uri_list_schemes": sorted(item["scheme"] for item in uri_list.value["data"]["schemes"]) if (uri_list.ok and isinstance(uri_list.value, Mapping)) else [],
@@ -10886,10 +10887,37 @@ def _verify_same_ws_boundaries_and_tasks_list(suite_dir: Path) -> None:
             and isinstance(rv.get("cfg_inspect_eff"), Mapping)
             and rv["cfg_inspect_eff"].get("public_opt") == "hello-pub"
             and rv["cfg_inspect_eff"].get("api_key") == "[REDACTED]"
+            and "local_layer" not in (rv.get("cfg_inspect_keys") or [])
+            and "configured_local_secrets" not in (rv.get("cfg_inspect_keys") or [])
+            and "project_layer" not in (rv.get("cfg_inspect_keys") or [])
             and rv.get("cfg_set_code") == "access_denied"
             and rv.get("cfg_unset_code") == "access_denied",
             f"Same-ws redacted config read / write-lock checks failed: {rv}",
         )
+        # Verify top-level caller receives dual-layer provenance with stripped local secrets
+        main_root_hp.path.joinpath("config.local", "targetmod", "config.local.json").write_text(
+            json.dumps({"public_opt": "local-pub-override", "api_key": "local-api-secret-777", "local_secret": "local-secret-888"}),
+            encoding="utf-8",
+        )
+        try:
+            top_insp = main_k.dispatcher.invoke(
+                InvokeRequest(TaskId("core.config.inspect"), {"module": "targetmod"}, main_root_hp, main_host_hp)
+            )
+            top_data = top_insp.value.get("data") if (top_insp.ok and isinstance(top_insp.value, Mapping)) else None
+            check(
+                isinstance(top_data, Mapping)
+                and top_data.get("project_layer") == {"public_opt": "hello-pub", "api_key": "[REDACTED]"}
+                and top_data.get("local_layer") == {"public_opt": "local-pub-override"}
+                and top_data.get("configured_local_secrets") == ["api_key", "local_secret"]
+                and "local-api-secret-777" not in json.dumps(top_data)
+                and "local-secret-888" not in json.dumps(top_data),
+                f"Top-level config.inspect dual-layer provenance failed: {top_data}",
+            )
+        finally:
+            main_root_hp.path.joinpath("config.local", "targetmod", "config.local.json").write_text(
+                json.dumps({"local_secret": "local-secret-888"}),
+                encoding="utf-8",
+            )
         u_list_set = set(rv.get("uri_list_schemes", []))
         u_chk_set = set(rv.get("uri_check_schemes", []))
         denied_schemes = {"config.local", "yscb", "yscb.venv", "snapshot", "module.mirror"}

@@ -1,0 +1,14 @@
+{
+  "json_schemas": {
+    "manifest_meta": {
+      "file_match": ["**/source/*/manifest.json", "**/.modules/*/manifest.json"],
+      "schema_uri": "module://vscode-support/assets/schemas/manifest.schema.json",
+      "description": "Core 2.0 module manifest.json meta-schema."
+    },
+    "yscb_host_config": {
+      "file_match": ["yscb.config.json", "yscb.config.local.json"],
+      "schema_uri": "module://vscode-support/assets/schemas/yscb_config.schema.json",
+      "description": "YS-Codebase 2.0 host workspace yscb.config*.json meta-schema."
+    }
+  }
+}

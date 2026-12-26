@@ -1,0 +1,36 @@
+{
+  "schema_version": 2,
+  "id": "vscode-support",
+  "version": "2.0.0.0",
+  "description": "YS-Codebase 2.0 VS Code workspace projection, Pylance SDK stub bridge, and Route A local workspace extension",
+  "entry": "module_entry.py",
+  "dependencies": {
+    "core": ">=2.0.0.0"
+  },
+  "optional": {
+    "dev": {
+      "version": ">=2.0.0.0",
+      "hint": "Enable dev check validator for vscode-support contributes and extension bundle sync"
+    },
+    "agents-workflow": {
+      "version": ">=2.0.0.0",
+      "hint": "Inject vscode-support quick-reference cards into how-to-yscb and how-to-config-yscb"
+    },
+    "knowledge-db": {
+      "version": ">=2.0.0.0",
+      "hint": "Register LocalWorkspaceExtension and ViewProtocol domain lexicon terms"
+    }
+  },
+  "pip_dependencies": {},
+  "eager_warmup": false,
+  "onboarding": [
+    "yscb vscode status",
+    "yscb vscode sync",
+    "yscb vscode revert"
+  ],
+  "release": {
+    "type": "major",
+    "urgency": "recommended",
+    "summary": "Core 2.0 vscode-support with Route A local workspace extension, Pyright Regular Package SDK bridge, JSONC patching, and declarative ViewProtocol v1"
+  }
+}

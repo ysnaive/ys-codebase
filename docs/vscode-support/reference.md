@@ -1,0 +1,68 @@
+---
+doc_type: "coding.reference"
+status: "active"
+source_paths:
+  - "yscb/source/vscode-support/sdk.py"
+  - "yscb/source/vscode-support/module_entry.py"
+  - "yscb/source/vscode-support/contributes/core.json"
+  - "yscb/source/vscode-support/contributes/dev.json"
+  - "yscb/source/vscode-support/contributes/vscode-support.json"
+  - "yscb/source/vscode-support/contributes/knowledge-db.json"
+  - "yscb/source/vscode-support/contributes/agents-workflow.json"
+related_docs:
+  - "./README.md"
+  - "./spec.md"
+  - "./design.md"
+  - "./DESIGN_NOTES.md"
+last_updated: "2026-12-26"
+---
+
+# `vscode-support` 2.0 精確查表規格 (`reference`)
+
+本手冊彙整 `vscode-support` 2.0 的 CLI 指令、組態契約、`Contributes 2.0` 擴充點與 `ViewProtocol v1` 公開 SDK 簽名。
+
+---
+
+## 1. CLI 指令與事件／驗證器路由
+
+| 入口 | `TaskId` | 安全等級 | 鎖與併發 | 核心行為 |
+| :--- | :--- | :---: | :---: | :--- |
+| `yscb vscode status [--json]` | `vscode-support.status` | `SAFE` | 無鎖唯讀 | 檢查 `.vscode/settings.json` 6 鍵、Schema 數、`typings/yscb/` 模組與本地擴充雜湊 |
+| `yscb vscode sync [--dry-run] [--json]` | `vscode-support.sync` | `CONDITIONAL` | `vscode:sync` (`SERIALIZE`) | 同步 SDK 橋接、Schema、JSONC 設定與路線 A 本地擴充（含停用反向清理） |
+| `yscb vscode revert [--json]` | `vscode-support.revert` | `CONDITIONAL` | `vscode:sync` (`SERIALIZE`) | 移除 2.0 託管設定並刪除 `.vscode/schemas/`、本地擴充與 `cache://@/typings/` |
+| `@on_event(WORKSPACE_RELOADED_EVENT)` | `vscode-support.on_reloaded` | `SAFE` | `vscode:sync` (`SERIALIZE`) | `auto_sync=True` 時執行同步對帳 |
+| `@on_event(CONFIG_CHANGED_EVENT)` | `vscode-support.on_config_changed` | `SAFE` | `vscode:sync` (`SERIALIZE`) | `auto_sync=True` 時執行同步對帳 |
+| `@on_event(MODULE_REMOVING_EVENT)` | `vscode-support.on_self_removing` | `SAFE` | `vscode:sync` (`SERIALIZE`) | 僅當 `"vscode-support" in payload.modules` 時觸發完整 `revert` |
+| `contributes/dev.json` `check_validators` | `vscode-support.validate_contributes_and_bundle` | `SAFE` | 無鎖唯讀 | 校驗 `CONTRIB_ID_PATTERN`、動作 ID 唯一性與 `bundle_manifest.json` 源文件 SHA-256 |
+
+---
+
+## 2. 組態契約 (`VscodeSupportConfig`)
+
+| 欄位 | 型別 | 預設值 | 範圍與約束 |
+| :--- | :--- | :---: | :--- |
+| `auto_sync` | `bool` | `True` | 控制重載／組態變更事件是否自動同步 |
+| `sync_local_extension` | `bool` | `True` | `False` 時自動移除 `.vscode/extensions/yscb-vscode/` |
+| `sync_pylance_stubs` | `bool` | `True` | `False` 時自動移除 `cache://@/typings/` 與受管 `stubPath` |
+| `status_poll_ms` | `int` | `2000` | 必須為純整數且介於 `[500, 30000]`，否則拋 `ValueError` |
+
+---
+
+## 3. `Contributes 2.0` 四大擴充點 (`VSCODE_EXTENSION_POINTS`)
+
+所有擴充點字典鍵名與 `ViewActionSpec.id` 皆強制受 `CONTRIB_ID_PATTERN`（`^[a-z][a-z0-9_]{0,63}$`）約束：
+
+| 擴充點 | `payload_type` | `MergeStrategy` | 說明 |
+| :--- | :--- | :---: | :--- |
+| `views` | `Mapping[str, ContributedViewSpec]` | `MERGE` | 側邊欄原生 TreeView（`title`, `provider_task`, `watch_globs`, `order`, `offline_snapshot_uri`, `header_actions`, `item_actions`） |
+| `status_bar` | `Mapping[str, ContributedStatusBarSpec]` | `MERGE` | 狀態列膠囊徽章（`provider_task`, `watch_globs`, `offline_snapshot_uri`, `alignment`, `priority`） |
+| `json_schemas` | `Mapping[str, JsonSchemaBindingSpec]` | `MERGE` | 自訂 JSON `file_match` 至 `schema_uri` 綁定 |
+| `diagnostics` | `Mapping[str, ContributedDiagnosticsSpec]` | `MERGE` | Problems 面板批次診斷提供者（`title`, `provider_task`, `watch_globs`） |
+
+---
+
+## 4. `yscb.vscode_support.sdk` 公開常數與 DTO
+
+- **常數與驗證器**：`VIEW_PROTOCOL_VERSION = 1`、`MAX_VIEW_TREE_DEPTH = 12`、`MAX_VIEW_TOTAL_NODES = 1000`、`CONTRIB_ID_PATTERN`、`validate_contrib_identifier`。
+- **ViewProtocol v1 回傳 DTO**：`ViewTreeResponse`、`ViewNode`、`ViewNodeCommand`（`open_file` / `open_diff` / `run_task` / `pick_and_run` / `open_config`）、`QuickPickItemSpec`、`StatusBarBadgeResponse`、`WorkspaceDiagnosticsResponse`、`WorkspaceDiagnosticItem`。
+- **任務輸入輸出與 `TaskRef`**：`VscodeSyncInput`、`VscodeProjectionReport`（繼承 `HumanRenderable`）、`VSCODE_STATUS_REF`、`VSCODE_SYNC_REF`、`VSCODE_REVERT_REF`。

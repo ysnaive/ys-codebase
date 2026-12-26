@@ -255,21 +255,29 @@ class ConfigContributesTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def config_inspect(self, req: ConfigInspectInput, ctx: TaskContext) -> SystemResultView:
-        """入req,ctx->輸出組態與Schema->回View"""
+        """入req,ctx->輸出組態與Schema（本機頂層或自查附雙層來源溯源）->回View"""
         kernel = resolve_bound_kernel(self, ctx.workspace_root)
         mid = ModuleId(req.module)
         verify_config_read_access(mid)
+        schema_cls = kernel.resolve_module_config_type(mid)
         merged = mask_cross_ws_core_config(
             mid,
-            kernel.config_store.get_module_redacted_dict(
-                mid, schema_cls=kernel.resolve_module_config_type(mid),
-            ),
+            kernel.config_store.get_module_redacted_dict(mid, schema_cls=schema_cls),
         )
         schema_doc = resolve_module_config_schema(kernel, mid)
-        return SystemResultView(
-            f"Configuration inspection for '{mid}':",
-            {"module": mid.value, "effective": merged, "schema": schema_doc},
-        )
+        payload: MutableJsonObject = {
+            "module": mid.value,
+            "effective": merged,
+            "schema": schema_doc,
+        }
+        caller_mod = resolve_active_caller_module()
+        cross_ws = is_active_cross_workspace_call()
+        if not cross_ws and (caller_mod is None or caller_mod in (CORE_MODULE_ID, mid)):
+            layers = kernel.config_store.inspect_module_layers(mid, schema_cls=schema_cls)
+            payload["project_layer"] = layers.project_layer
+            payload["local_layer"] = layers.local_layer
+            payload["configured_local_secrets"] = list(layers.configured_local_secrets)
+        return SystemResultView(f"Configuration inspection for '{mid}':", payload)
 
     @task(
         cli=("schema", "inspect"),

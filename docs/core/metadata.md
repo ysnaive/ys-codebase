@@ -73,7 +73,7 @@ flowchart TD
 
 - **有效值合併優先序**：`模組 @dataclass 預設值` -> `config.project.json` -> `config.local.json`（雙邊皆為 JSON 物件時遞迴合併；串列與純量由後層整筆取代）。
 - **型別載入與寫前驗證**：`ConfigStore.load_typed` 透過 `DataclassCodec` 還原強型別設定物件；`ConfigStore.set_value` 若傳入 `schema_cls` 會於寫盤前先執行型別／Schema 驗證，非法即拋 `CONFIG_INVALID`。
-- **安全脫敏視圖**：`ConfigStore.get_module_redacted_dict` 僅針對 `secret_field` 標記鍵、點號私密路徑、敏感鍵名與內嵌憑證字串進行遮罩，同時保持 `config.local.json` 中非機密覆寫明文可見。
+- **安全脫敏視圖與雙層來源溯源**：`ConfigStore.get_module_redacted_dict` 僅針對 `secret_field` 標記鍵、點號私密路徑、敏感鍵名與內嵌憑證字串進行遮罩，同時保持 `config.local.json` 中非機密覆寫明文可見；`ConfigStore.inspect_module_layers` 則於 `_guard` 內回傳 `ModuleConfigLayersSnapshot`（含脫敏 `project_layer`、徹底剔除機密鍵之非機密 `local_layer`，以及排序之已設定本機機密鍵名 `configured_local_secrets`），僅供本機頂層 CLI/RPC 或模組自查使用。
 - **原地補齊與 `configurable/*.tmpl` 部署**：
   - `DeepInfiller.infill(existing, template)` 僅遞迴補齊缺失鍵，使用者已修改值 100% 原地保留。
   - `ConfigStore.deploy_configurable` 結合 `extract_json_schema_defaults` 或 `configurable/config.project.json.tmpl` 補齊主組態檔；其餘 `configurable/<rel>.tmpl` 僅於目標不存在時去除 `.tmpl` 複製至 `config/<mod>/<rel>`，已存在則絕不覆蓋。

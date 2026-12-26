@@ -1,0 +1,343 @@
+"""Route A local workspace extension synthesizer (.vscode/extensions/yscb-vscode/)."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+import sys
+from typing import Final
+
+from core.surface.sdk import SemanticUri, TaskContext
+from core.surface.sdk.advanced import JsonValue
+
+from sdk import (
+    ContributedDiagnosticsSpec,
+    ContributedStatusBarSpec,
+    ContributedViewSpec,
+    VIEW_PROTOCOL_VERSION,
+    ViewActionSpec,
+    VscodeSupportConfig,
+    validate_contrib_identifier,
+)
+from vscode_support._paths import (
+    encode_deterministic_json,
+    norm_host_posix,
+    rel_posix_path,
+    sha256_hex,
+    zero_touch_write_bytes,
+)
+
+EXT_ROOT_REL: Final[str] = ".vscode/extensions/yscb-vscode"
+_BUILTIN_VIEWS: Final[tuple[dict[str, str], ...]] = (
+    {"id": "yscb.daemonRuntime", "name": "Daemon & Runtime"},
+    {"id": "yscb.modulesConfig", "name": "Modules & Config"},
+    {"id": "yscb.tasksAndSpaces", "name": "Tasks & Spaces"},
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ExtensionSynthesisResult:
+    """Outcome of synthesizing Route A local workspace extension assets."""
+
+    extension_synced: bool
+    synthesized_views: tuple[str, ...]
+    changed: bool
+    warnings: tuple[str, ...]
+    package_json_sha256: str = ""
+    bundle_sha256: str = ""
+
+
+def _normalize_owner_label(raw_owner: object, fallback_mod: str) -> str:
+    """Normalize contributor owner label from ProvenanceEntry.final_owner."""
+    if isinstance(raw_owner, str):
+        raw = raw_owner.strip()
+        if raw.startswith("module:"):
+            raw = raw[len("module:") :]
+        if raw and raw != "project":
+            return raw
+    return fallback_mod
+
+
+def _collect_uri_mounts(ctx: TaskContext, project_abs: str) -> dict[str, str]:
+    """Query core.uri.list + core.uri.resolve and export visible URI mount roots relative to project://."""
+    list_res = ctx.call("core.uri.list", {})
+    if not list_res.ok or not isinstance(list_res.value, Mapping):
+        return {"project": "."}
+    data = list_res.value.get("data")
+    schemes = data.get("schemes") if isinstance(data, Mapping) else None
+    if not isinstance(schemes, list):
+        return {"project": "."}
+    mounts: dict[str, str] = {}
+    for entry in schemes:
+        if not isinstance(entry, Mapping):
+            continue
+        scheme = entry.get("scheme")
+        if not isinstance(scheme, str) or not scheme:
+            continue
+        res = ctx.call("core.uri.resolve", {"uri": f"{scheme}://"})
+        if not res.ok or not isinstance(res.value, Mapping):
+            continue
+        rdata = res.value.get("data")
+        raw_path = rdata.get("path") if isinstance(rdata, Mapping) else None
+        if not isinstance(raw_path, str) or not raw_path:
+            continue
+        rel = rel_posix_path(project_abs, raw_path)
+        if rel is not None:
+            mounts[scheme] = norm_host_posix(rel)
+    if "project" not in mounts:
+        mounts["project"] = "."
+    return dict(sorted(mounts.items()))
+
+
+def _read_core_agent_env_prefixes(ctx: TaskContext) -> list[str]:
+    """Read core security.agent_env_prefixes if configured; default empty list."""
+    res = ctx.call("core.config.get", {"module": "core", "key": "security.agent_env_prefixes"})
+    if not res.ok or not isinstance(res.value, Mapping):
+        return []
+    data = res.value.get("data")
+    val = data.get("value") if isinstance(data, Mapping) else None
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if isinstance(x, str) and x.strip()]
+    return []
+
+
+def _serialize_action_spec(act: ViewActionSpec) -> dict[str, JsonValue]:
+    out: dict[str, JsonValue] = {
+        "id": act.id,
+        "title": act.title,
+        "task_id": str(act.task_id),
+        "icon": act.icon,
+        "inline": act.inline,
+        "default_args": dict(act.default_args),
+    }
+    if act.confirm_message is not None:
+        out["confirm_message"] = act.confirm_message
+    return out
+
+
+def _build_package_json_and_manifest(
+    ctx: TaskContext,
+) -> tuple[dict[str, object], dict[str, object], tuple[str, ...], list[str]]:
+    """Synthesize deterministic VS Code package.json and extension runtime contributes catalog."""
+    agg = ctx.load_contributes()
+    warnings: list[str] = []
+
+    raw_views = agg.decode_point("views", dict[str, ContributedViewSpec]) if agg.has_point("views") else {}
+    raw_status_bar = (
+        agg.decode_point("status_bar", dict[str, ContributedStatusBarSpec]) if agg.has_point("status_bar") else {}
+    )
+    raw_diags = (
+        agg.decode_point("diagnostics", dict[str, ContributedDiagnosticsSpec]) if agg.has_point("diagnostics") else {}
+    )
+
+    ordered_views: list[tuple[int, str, str, ContributedViewSpec]] = []
+    for vid, vspec in raw_views.items():
+        validate_contrib_identifier(vid, label="views key")
+        origin = agg.provenance.origin_for(f"/views/{vid}")
+        owner = _normalize_owner_label(origin.final_owner if origin is not None else None, vspec.provider_task.module_id.value)
+        ordered_views.append((vspec.order, owner, vid, vspec))
+    ordered_views.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    views_list: list[dict[str, str]] = [dict(v) for v in _BUILTIN_VIEWS]
+    commands_list: list[dict[str, str]] = [
+        {"command": "yscb.startDaemon", "title": "YSCB: Start Daemon", "icon": "$(play)"},
+        {"command": "yscb.reloadDaemon", "title": "YSCB: Reload Daemon", "icon": "$(refresh)"},
+        {"command": "yscb.stopDaemon", "title": "YSCB: Stop Daemon", "icon": "$(debug-stop)"},
+        {"command": "yscb.refreshAll", "title": "YSCB: Refresh All Views", "icon": "$(sync)"},
+        {"command": "yscb.openConfigGui", "title": "YSCB: Open Module Config GUI", "icon": "$(settings-gear)"},
+        {"command": "yscb.syncWorkspace", "title": "YSCB: Sync VS Code Projection", "icon": "$(tools)"},
+    ]
+    view_title_menus: list[dict[str, str]] = [
+        {"command": "yscb.startDaemon", "when": "view == yscb.daemonRuntime", "group": "navigation@1"},
+        {"command": "yscb.reloadDaemon", "when": "view == yscb.daemonRuntime", "group": "navigation@2"},
+        {"command": "yscb.stopDaemon", "when": "view == yscb.daemonRuntime", "group": "navigation@3"},
+        {"command": "yscb.refreshAll", "when": "view == yscb.daemonRuntime", "group": "navigation@4"},
+        {"command": "yscb.openConfigGui", "when": "view == yscb.modulesConfig", "group": "navigation@1"},
+        {"command": "yscb.syncWorkspace", "when": "view == yscb.tasksAndSpaces", "group": "navigation@1"},
+    ]
+    view_item_menus: list[dict[str, str]] = []
+    synthesized_view_ids: list[str] = []
+    runtime_views: list[dict[str, object]] = []
+    for _order, owner, vid, vspec in ordered_views:
+        full_view_id = f"yscb.contrib.{owner}.{vid}"
+        synthesized_view_ids.append(full_view_id)
+        views_list.append({"id": full_view_id, "name": vspec.title})
+        for idx, act in enumerate(vspec.header_actions):
+            cmd_id = f"yscb.action.{owner}.{vid}.hdr.{act.id}"
+            commands_list.append({"command": cmd_id, "title": act.title, "icon": f"$({act.icon})"})
+            view_title_menus.append(
+                {
+                    "command": cmd_id,
+                    "when": f"view == {full_view_id}",
+                    "group": f"navigation@{idx + 1}",
+                }
+            )
+        for idx, act in enumerate(vspec.item_actions):
+            cmd_id = f"yscb.action.{owner}.{vid}.item.{act.id}"
+            commands_list.append({"command": cmd_id, "title": act.title, "icon": f"$({act.icon})"})
+            view_item_menus.append(
+                {
+                    "command": cmd_id,
+                    "when": f"view == {full_view_id} && viewItem =~ /\\bact:{act.id}\\b/",
+                    "group": f"{'inline' if act.inline else '1_actions'}@{idx + 1}",
+                }
+            )
+        runtime_views.append(
+            {
+                "view_id": full_view_id,
+                "owner": owner,
+                "id": vid,
+                "title": vspec.title,
+                "provider_task": str(vspec.provider_task),
+                "watch_globs": list(vspec.watch_globs),
+                "order": vspec.order,
+                "offline_snapshot_uri": str(vspec.offline_snapshot_uri) if vspec.offline_snapshot_uri is not None else None,
+                "header_actions": [_serialize_action_spec(a) for a in vspec.header_actions],
+                "item_actions": [_serialize_action_spec(a) for a in vspec.item_actions],
+            }
+        )
+
+    runtime_status_bars: list[dict[str, object]] = []
+    for sb_id in sorted(raw_status_bar.keys()):
+        validate_contrib_identifier(sb_id, label="status_bar key")
+        sbspec = raw_status_bar[sb_id]
+        origin = agg.provenance.origin_for(f"/status_bar/{sb_id}")
+        owner = _normalize_owner_label(origin.final_owner if origin is not None else None, sbspec.provider_task.module_id.value)
+        runtime_status_bars.append(
+            {
+                "id": f"{owner}.{sb_id}",
+                "owner": owner,
+                "provider_task": str(sbspec.provider_task),
+                "watch_globs": list(sbspec.watch_globs),
+                "offline_snapshot_uri": str(sbspec.offline_snapshot_uri) if sbspec.offline_snapshot_uri is not None else None,
+                "alignment": sbspec.alignment,
+                "priority": sbspec.priority,
+            }
+        )
+
+    runtime_diags: list[dict[str, object]] = []
+    for diag_id in sorted(raw_diags.keys()):
+        validate_contrib_identifier(diag_id, label="diagnostics key")
+        dspec = raw_diags[diag_id]
+        origin = agg.provenance.origin_for(f"/diagnostics/{diag_id}")
+        owner = _normalize_owner_label(origin.final_owner if origin is not None else None, dspec.provider_task.module_id.value)
+        runtime_diags.append(
+            {
+                "id": f"{owner}.{diag_id}",
+                "owner": owner,
+                "title": dspec.title,
+                "provider_task": str(dspec.provider_task),
+                "watch_globs": list(dspec.watch_globs),
+            }
+        )
+
+    package_doc: dict[str, object] = {
+        "name": "yscb-vscode",
+        "displayName": "YS-Codebase Workspace Monitor",
+        "description": "YS-Codebase 2.0 Route A local workspace extension",
+        "version": "2.0.0",
+        "publisher": "yscb-local",
+        "engines": {"vscode": "^1.89.0"},
+        "extensionKind": ["workspace"],
+        "main": "./dist/extension.js",
+        "activationEvents": ["onStartupFinished"],
+        "contributes": {
+            "viewsContainers": {
+                "activitybar": [
+                    {
+                        "id": "yscb-explorer",
+                        "title": "YS-Codebase",
+                        "icon": "resources/yscb-activity.svg",
+                    }
+                ]
+            },
+            "views": {"yscb-explorer": views_list},
+            "commands": commands_list,
+            "menus": {
+                "view/title": view_title_menus,
+                "view/item/context": view_item_menus,
+            },
+        },
+    }
+    runtime_catalog: dict[str, object] = {
+        "views": runtime_views,
+        "status_bar": runtime_status_bars,
+        "diagnostics": runtime_diags,
+    }
+    return (package_doc, runtime_catalog, tuple(synthesized_view_ids), warnings)
+
+
+def synthesize_local_extension(
+    ctx: TaskContext,
+    *,
+    cfg: VscodeSupportConfig,
+    project_abs: str,
+    host_rel: str,
+    yscb_rel: str,
+    dry_run: bool = False,
+) -> ExtensionSynthesisResult:
+    """Materialize Route A local extension in strict 4-step atomic order (assets -> bundle -> workspace -> package)."""
+    ext_root = SemanticUri("project", EXT_ROOT_REL)
+    if not cfg.sync_local_extension:
+        changed = ctx.vfs.exists(ext_root)
+        if changed and not dry_run:
+            ctx.vfs.delete(ext_root, recursive=True)
+        return ExtensionSynthesisResult(
+            extension_synced=False,
+            synthesized_views=(),
+            changed=changed,
+            warnings=(),
+        )
+
+    svg_bytes = ctx.vfs.read_bytes(SemanticUri("module", "vscode-support/assets/extension/resources/yscb-activity.svg"))
+    bundle_bytes = ctx.vfs.read_bytes(SemanticUri("module", "vscode-support/assets/extension/dist/extension.js"))
+    package_doc, runtime_catalog, synthesized_views, warnings = _build_package_json_and_manifest(ctx)
+    pkg_bytes = encode_deterministic_json(package_doc)
+    bundle_sha = sha256_hex(bundle_bytes)
+    pkg_sha = sha256_hex(pkg_bytes)
+
+    yscb_entry_rel = "yscb.py" if norm_host_posix(host_rel) == "." else f"{norm_host_posix(host_rel).rstrip('/')}/yscb.py"
+    ws_manifest_doc: dict[str, object] = {
+        "protocol_version": VIEW_PROTOCOL_VERSION,
+        "host_dir_rel": norm_host_posix(host_rel),
+        "yscb_root_rel": norm_host_posix(yscb_rel),
+        "yscb_entry_rel": yscb_entry_rel,
+        "python_executable_hint": sys.executable,
+        "agent_env_prefixes": _read_core_agent_env_prefixes(ctx),
+        "status_poll_ms": cfg.status_poll_ms,
+        "uri_mounts": _collect_uri_mounts(ctx, project_abs),
+        "contributes": runtime_catalog,
+        "extension_bundle_sha256": bundle_sha,
+        "package_json_sha256": pkg_sha,
+    }
+    ws_bytes = encode_deterministic_json(ws_manifest_doc)
+
+    # Strict 4-step atomic write order: (1) SVG -> (2) dist/extension.js -> (3) yscb-workspace.json -> (4) package.json
+    changed = False
+    ordered_writes: tuple[tuple[str, bytes], ...] = (
+        (f"{EXT_ROOT_REL}/resources/yscb-activity.svg", svg_bytes),
+        (f"{EXT_ROOT_REL}/dist/extension.js", bundle_bytes),
+        (f"{EXT_ROOT_REL}/yscb-workspace.json", ws_bytes),
+        (f"{EXT_ROOT_REL}/package.json", pkg_bytes),
+    )
+    for rel_dst, payload in ordered_writes:
+        if zero_touch_write_bytes(ctx.vfs, SemanticUri("project", rel_dst), payload, dry_run=dry_run):
+            changed = True
+
+    return ExtensionSynthesisResult(
+        extension_synced=True,
+        synthesized_views=synthesized_views,
+        changed=changed,
+        warnings=tuple(warnings),
+        package_json_sha256=pkg_sha,
+        bundle_sha256=bundle_sha,
+    )
+
+
+def remove_local_extension(ctx: TaskContext) -> bool:
+    """Remove project://.vscode/extensions/yscb-vscode/ during revert."""
+    ext_root = SemanticUri("project", EXT_ROOT_REL)
+    if not ctx.vfs.exists(ext_root):
+        return False
+    ctx.vfs.delete(ext_root, recursive=True)
+    return True

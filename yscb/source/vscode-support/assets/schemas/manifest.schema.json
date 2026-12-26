@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "YSCB 2.0 Module Manifest",
+  "type": "object",
+  "required": ["schema_version", "id", "version", "description"],
+  "properties": {
+    "schema_version": { "const": 2 },
+    "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+    "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$" },
+    "description": { "type": "string" },
+    "entry": { "type": "string" },
+    "venv_group": { "type": ["string", "null"] },
+    "eager_warmup": { "type": "boolean" },
+    "dependencies": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "optional": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "version": { "type": "string" },
+          "hint": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "pip_dependencies": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "onboarding": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "release": {
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["major", "minor", "patch", "revision", "feature", "fix"] },
+        "urgency": { "type": "string", "enum": ["optional", "recommended", "required", "critical"] },
+        "summary": { "type": "string" }
+      }
+    }
+  }
+}

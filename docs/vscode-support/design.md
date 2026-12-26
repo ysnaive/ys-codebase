@@ -1,0 +1,76 @@
+---
+doc_type: "coding.design"
+status: "active"
+source_paths:
+  - "yscb/source/vscode-support/vscode_support/_paths.py"
+  - "yscb/source/vscode-support/vscode_support/jsonc.py"
+  - "yscb/source/vscode-support/vscode_support/stub_bridge.py"
+  - "yscb/source/vscode-support/vscode_support/schema_projector.py"
+  - "yscb/source/vscode-support/vscode_support/ext_synthesizer.py"
+  - "yscb/source/vscode-support/vscode_support/workspace_sync.py"
+  - "yscb/source/vscode-support/extension_src/src"
+related_docs:
+  - "./README.md"
+  - "./spec.md"
+  - "./reference.md"
+  - "./DESIGN_NOTES.md"
+last_updated: "2026-12-26"
+---
+
+# `vscode-support` 2.0 內部架構與資料流設計 (`design`)
+
+本文件說明 `vscode-support` 2.0 Python 靜態投影半部（`L0 -> L4`）與 TypeScript 本地擴充半部的內部元件拓撲、狀態機與防禦管線。
+
+---
+
+## 1. Python 半部 `L0 -> L4` 單向分層
+
+```mermaid
+flowchart TD
+    L4["L4 module_entry.py<br/>VscodeSupportModule (CLI / Events / dev validator)"]
+    L3["L3 vscode_support/workspace_sync.py<br/>run_status / run_sync / run_revert / run_validate_contributes_and_bundle"]
+    L2A["L2 vscode_support/schema_projector.py<br/>project_workspace_schemas"]
+    L2B["L2 vscode_support/ext_synthesizer.py<br/>synthesize_local_extension"]
+    L1A["L1 vscode_support/jsonc.py<br/>patch_jsonc_top_level"]
+    L1B["L1 vscode_support/stub_bridge.py<br/>sync_pylance_stub_bridge"]
+    L1C["L1 vscode_support/_paths.py<br/>純字串 POSIX 路徑與 Zero-Touch VFS"]
+    L0["L0 sdk.py<br/>VscodeSupportConfig / ViewProtocol v1 / VSCODE_EXTENSION_POINTS"]
+
+    L4 --> L3
+    L3 --> L2A
+    L3 --> L2B
+    L3 --> L1A
+    L3 --> L1B
+    L2A --> L1C
+    L2B --> L1C
+    L1B --> L1A
+    L1B --> L1C
+    L2A --> L0
+    L2B --> L0
+    L3 --> L0
+    L4 --> L0
+```
+
+- **單點並發鎖**：`sync`、`revert`、`on_reloaded`、`on_config_changed` 與 `on_self_removing` 共持 `@task(lock="vscode:sync", concurrency=ConcurrencyMode.SERIALIZE)`。
+- **四步原子物化**：`synthesize_local_extension` 嚴格依 `resources/yscb-activity.svg` → `dist/extension.js` → `yscb-workspace.json` → 確定性 `package.json`（`sort_keys=True`、LF）順序經 `zero_touch_write_bytes` 落盤，杜絕 VS Code 讀到缺 `main` 入口之半成品。
+- **選配 `dev` 驗證器隔離**：因 `dev` 屬選配依賴，`workspace_sync.py` 定義結構相容之 `DevCheckValidatorInput` / `DevCheckValidatorOutput` 承接 `check_validators` 契約，避免靜態耦合 `yscb.dev.sdk`。
+
+---
+
+## 2. TypeScript 路線 A 擴充內部管線 (`extension_src/src/`)
+
+| 檔案 | 核心職責與不變量 |
+| :--- | :--- |
+| `rpcClient.ts` | `RpcConnectionFsm`（`SLEEPING` / `CONNECTING` / `ONLINE` / `STOPPING`）與單調 `connectionEpoch`；Protocol v2 4-byte Big-Endian 訊框、`stream_id=0` 控制流、`meta.req_id` 配對、奇數 `stream_id` 業務流、斷線重讀 `daemon.json` 零盲目重試 |
+| `offlineStore.ts` | 無狀態短句柄 `readJsonlChunkSafe`（`openSync`/`readSync`/`finally closeSync`、`offset > 0` 先於 `Buffer` 層搜 `0x0A` 防切斷 UTF-8）、`mergePerfTimings`（合併在線 `profiler_summary.by_task` 與磁碟 `ExecutionTraceRecord.trace_id`）、離線零喚醒 Config 讀取 |
+| `viewCoordinator.ts` | `RefreshCoordinator`（`350 ms` debounce、可見性閘門、Single-Flight `dirty` 合併、`MAX_CONCURRENT_BG_VIEWS = 4`）、`isWatchPathExcluded` 硬排除、三大內建樹建構與深度/總節點裁剪（`12` 層 / `1000` 節點） |
+| `configWebview.ts` | Nonce CSP 雙層表單（在線 RPC / 休眠零喚醒直讀 / `--cold --json` `TaskOutcome` 解包）、`project_layer`/`local_layer` 來源顯示、`array`/`object` `JSON.parse` 預轉型、三態 `writeOnly: true` 機密零 `argv` 喚醒寫入 |
+| `safetyRouter.ts` | 兩階段 `resolveSandboxedUri`（`normComparePath` + `isWithinRoot` + 祖先爬升 `lstatSync`/`realpathSync.native` + 機密黑名單）、`PythonExecutableResolver` 四階實跑探針與快取、`buildCliArgvFromTask`（剝離 `core.` 前綴）、`buildSanitizedBaseEnv` 與 `buildSanitizedHumanPtyEnvDelta`（28 鍵 `null`-Overlay） |
+| `extension.ts` | 啟動協調、非阻斷雜湊異動 `[Reload Window]` 提示、焦點節流心跳、三大內建視圖與動態貢獻 `views`/`status_bar`/`diagnostics`（含 `watch_globs` 與 `severity` 背景色）掛載 |
+
+---
+
+## 3. 雙閘門防漂移建置鏈
+
+1. `extension_src/build.mjs` 使用 `esbuild` 產出零第三方依賴單檔 `assets/extension/dist/extension.js`（`< 200 KiB`），並同步寫入涵蓋全部 `extension_src/src/*.ts` SHA-256 與 `dist_sha256` 之 `assets/extension/bundle_manifest.json`。
+2. 開發測試期由 `tests/test_bundle_sync.py` 檢核，靜態合規與發布期由 `contributes/dev.json` 掛載之 `vscode-support.validate_contributes_and_bundle` 雙重守門；於無 `extension_src/` 之已發布封包環境自動略過源碼樹雜湊比對。

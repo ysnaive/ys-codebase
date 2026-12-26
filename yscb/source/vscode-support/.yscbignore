@@ -1,0 +1,6 @@
+# Excluded from packaged .zip releases (development-only TypeScript source & npm deps)
+extension_src/
+node_modules/
+**/__pycache__/
+*.pyc
+*.pyo

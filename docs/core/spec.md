@@ -70,7 +70,7 @@ last_updated: "2026-12-26"
    - 路徑穿越（`..`）、符號連結與 Windows Junction／NTFS 資料流皆於邊界拒絕。
 2. **2×2 組態與範本補齊**：
    - 有效組態嚴格按 `模組預設值 -> config.project.json -> config.local.json` 遞迴合併（物件合併、陣列與純量整筆覆蓋）。
-   - `config set` 寫盤前依模組 Schema 驗證型別，非法即拒寫（`CONFIG_INVALID`）；機密欄位（`secret_field`）與內嵌憑證於檢視與日誌自動遮罩。
+   - `config set` 寫盤前依模組 Schema 驗證型別，非法即拒寫（`CONFIG_INVALID`）；機密欄位（`secret_field`）與內嵌憑證於檢視與日誌自動遮罩；`config inspect` 於本機頂層 CLI/RPC 或模組自查時額外回傳 `project_layer`、徹底剔除機密鍵之 `local_layer` 與排序之 `configured_local_secrets`，跨模組或跨工作區呼叫則嚴格不回傳上述分層明細。
    - 套件部署執行 `configurable/*.tmpl` 補齊時，僅補缺失鍵或建立尚不存在之設定檔，**絕不**覆蓋使用者既有設定；部署完成後 `.modules/<mod>/` 內不應殘留 `configurable/` 或 `.yscbignore`。
 3. **儲存落點、`/readonly` 與 `.gitignore`**：
    - `ModuleDatabase` 與 `BlobVault` 僅允許建立於具備持久實體路徑且非版控的 `storage.local://@/`，禁止落盤於 `cache://`、`storage://`、`config://` 或 `project://`。

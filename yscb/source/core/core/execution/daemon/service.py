@@ -122,14 +122,29 @@ class DaemonStatusSnapshot:
     in_flight_tasks: tuple[JsonObject, ...] = ()
     active_locks: tuple[JsonObject, ...] = ()
     quiesce_state: JsonObject = field(default_factory=dict)
+    daemon_rss_mb: float = 0.0
+    total_in_flight_tasks: int = 0
+    active_background_turns: int = 0
+    queued_background_events: int = 0
+    periodic_schedules: tuple[JsonObject, ...] = ()
 
     def __post_init__(self) -> None:
         """入self->驗非負int/夾限/tuple凍結摘要、背景錯誤與執行現場->回None/拋錯"""
         if not isinstance(self.state, ContainerState):
             raise ValueError(f"DaemonStatusSnapshot.state must be ContainerState, got {self.state!r}")
-        for iv, nm, mx in ((self.pid, "pid", None), (self.port, "port", 65535), (self.active_foreground_calls, "active_foreground_calls", None), (self.tasks_handled, "tasks_handled", None), (self.background_error_count, "background_error_count", None)):
+        for iv, nm, mx in (
+            (self.pid, "pid", None),
+            (self.port, "port", 65535),
+            (self.active_foreground_calls, "active_foreground_calls", None),
+            (self.tasks_handled, "tasks_handled", None),
+            (self.background_error_count, "background_error_count", None),
+            (self.total_in_flight_tasks, "total_in_flight_tasks", None),
+            (self.active_background_turns, "active_background_turns", None),
+            (self.queued_background_events, "queued_background_events", None),
+        ):
             require_pure_int(iv, f"DaemonStatusSnapshot.{nm}", min_val=0, max_val=mx)
         object.__setattr__(self, "uptime_sec", clamp_wait_sec(self.uptime_sec, allow_inf=False, allow_none=False, label="uptime_sec"))
+        object.__setattr__(self, "daemon_rss_mb", clamp_wait_sec(self.daemon_rss_mb, allow_inf=False, allow_none=False, label="daemon_rss_mb"))
         if self.idle_ttl_remaining_sec is not None:
             object.__setattr__(self, "idle_ttl_remaining_sec", clamp_wait_sec(self.idle_ttl_remaining_sec, allow_inf=False, label="idle_ttl_remaining_sec"))
         require_pure_str(self.boot_id, "DaemonStatusSnapshot.boot_id")
@@ -154,6 +169,11 @@ class DaemonStatusSnapshot:
         )
         cloned_quiesce = clone_strict_json_object(self.quiesce_state, label="DaemonStatusSnapshot.quiesce_state")
         object.__setattr__(self, "quiesce_state", MappingProxyType(cloned_quiesce))
+        object.__setattr__(
+            self,
+            "periodic_schedules",
+            _freeze_json_object_tuple(self.periodic_schedules, label="DaemonStatusSnapshot.periodic_schedules"),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -490,6 +510,7 @@ class PeriodicTriggerLoop:
         self._wake_seq, self._stopped, self._starting = 0, True, False
         self._next_due: dict[TaskId, float] = {}
         self._last_base: dict[TaskId, float] = {}
+        self._last_done_utc: dict[TaskId, float] = {}
         self._in_flight: set[TaskId] = set()
         self._thread: Optional[threading.Thread] = None
 
@@ -528,6 +549,11 @@ class PeriodicTriggerLoop:
                 if spec.periodic is None:
                     continue
                 seen_ids.add(spec.task_id)
+                persisted_ts = persisted_utc.get(spec.task_id)
+                if persisted_ts is not None:
+                    prev_ts = self._last_done_utc.get(spec.task_id)
+                    if prev_ts is None or persisted_ts > prev_ts:
+                        self._last_done_utc[spec.task_id] = persisted_ts
                 enabled, interval = self._resolve_periodic_config(spec)
                 if not enabled:
                     self._next_due.pop(spec.task_id, None)
@@ -548,12 +574,50 @@ class PeriodicTriggerLoop:
                                 self._last_base[spec.task_id] = now - (interval - clamped_rem)
                             else:
                                 self._next_due[spec.task_id] = now
-            for stale_tid in tuple(self._next_due.keys() | self._last_base.keys()):
+            for stale_tid in tuple(self._next_due.keys() | self._last_base.keys() | self._last_done_utc.keys()):
                 if stale_tid not in seen_ids:
                     self._next_due.pop(stale_tid, None)
                     self._last_base.pop(stale_tid, None)
+                    self._last_done_utc.pop(stale_tid, None)
             self._wake_seq += 1
             self._cond.notify_all()
+
+    def snapshot_schedules(self) -> tuple[JsonObject, ...]:
+        """入self->無磁碟I/O彙整全部@periodic排程狀態並依task_id升冪排序->回tuple[JsonObject,...]"""
+        specs = [s for s in self._dispatcher.list_route_specs() if s.periodic is not None]
+        if not specs:
+            return ()
+        resolved: list[tuple[TaskId, bool, float]] = []
+        for spec in specs:
+            enabled, interval = self._resolve_periodic_config(spec)
+            resolved.append((spec.task_id, enabled, interval))
+        resolved.sort(key=lambda item: str(item[0]))
+        with self._cond:
+            now = time.monotonic()
+            in_flight_copy = frozenset(self._in_flight)
+            next_due_copy = dict(self._next_due)
+            last_done_copy = dict(self._last_done_utc)
+        rows: list[JsonObject] = []
+        for tid, enabled, interval in resolved:
+            is_in_flight = tid in in_flight_copy
+            done_utc = last_done_copy.get(tid)
+            due_at = next_due_copy.get(tid)
+            next_due_in: Optional[float] = (
+                round(max(0.0, due_at - now), 3)
+                if (enabled and not is_in_flight and due_at is not None)
+                else None
+            )
+            rows.append(
+                {
+                    "task_id": str(tid),
+                    "enabled": enabled,
+                    "interval_sec": round(interval, 3),
+                    "in_flight": is_in_flight,
+                    "last_completed_utc_ms": int(done_utc * 1000.0) if done_utc is not None else None,
+                    "next_due_in_sec": next_due_in,
+                }
+            )
+        return tuple(rows)
 
     def has_long_period_task(self, idle_ttl_sec: float) -> bool:
         """入idle_ttl_sec->查是否存在已啟用且週期嚴格大於idle_ttl_sec之任務->回bool"""
@@ -730,6 +794,8 @@ class PeriodicTriggerLoop:
                     if self._wake_seq != snap_seq:
                         continue
                     self._in_flight.discard(spec.task_id)
+                    if math.isfinite(done_utc) and done_utc > 0.0:
+                        self._last_done_utc[spec.task_id] = done_utc
                     done_now = time.monotonic()
                     if enabled and not self._stopped:
                         self._last_base[spec.task_id], self._next_due[spec.task_id] = done_now, done_now + interval
@@ -1918,11 +1984,20 @@ class WorkspaceDaemon(InboundCallHandler):
         prof_summary = self._profiler_ring_buffer.summarize()
         active_locks, quiesce_state = self._dispatcher.snapshot_execution_state()
         self._sync_long_period_ttl_exemption()
+        periodic_scheds = self._periodic_loop.snapshot_schedules()
+        raw_rss_kb = read_process_rss_kb()
+        daemon_rss_mb = (
+            round(max(0.0, float(raw_rss_kb) / 1024.0), 2)
+            if (isinstance(raw_rss_kb, (int, float)) and not isinstance(raw_rss_kb, bool) and math.isfinite(float(raw_rss_kb)) and raw_rss_kb > 0)
+            else 0.0
+        )
         now = time.monotonic()
         with self._cond:
             eff_ttl_rem = None if self._long_period_ttl_exempt else self._idle_monitor.remaining_sec()
             cur_state = self._effective_state_locked()
             active_fg = self._active_fg_calls
+            active_bg = self._active_bg_turns
+            queued_bg = len(self._deferred_ev_queue)
             tasks_handled = self._tasks_handled
             bg_err_cnt = len(self._bg_error_diags)
             recent_bg_errs = tuple(self._recent_bg_errors)
@@ -1947,6 +2022,9 @@ class WorkspaceDaemon(InboundCallHandler):
             profiler_summary=prof_summary, recent_background_errors=recent_bg_errs,
             in_flight_tasks=tuple(in_flight_rows[:_MAX_IN_FLIGHT_TASKS_SNAPSHOT]),
             active_locks=active_locks, quiesce_state=quiesce_state,
+            daemon_rss_mb=daemon_rss_mb, total_in_flight_tasks=len(in_flight_rows),
+            active_background_turns=active_bg, queued_background_events=queued_bg,
+            periodic_schedules=periodic_scheds,
         )
 
     def on_call(

@@ -3983,3 +3983,63 @@ class TestSurfaceSdk(LogicalTestFixture):
             check(exc.detail.code == ErrorCode.SECURITY_GATED)
             raised_msg = exc.detail.message
         check("CI_PIPELINE" in raised_msg, f"Expected CI_PIPELINE in gate error message, got: {raised_msg!r}")
+
+    def test_config_inspect_dual_layer_provenance_and_isolation(self) -> None:
+        from dataclasses import dataclass as _dc
+        from core.surface.sdk import secret_field as _sf
+
+        @_dc(frozen=True, slots=True)
+        class _ProbeCfg:
+            public_opt: str = "def-pub"
+            api_key: str = _sf(default="def-sec")
+
+        ws = self.temp_dir / "ws_cfg_inspect_layers"
+        yscb_root = ws / ".yscb"
+        (yscb_root / "config" / "core").mkdir(parents=True, exist_ok=True)
+        (yscb_root / "config" / "probe").mkdir(parents=True, exist_ok=True)
+        (yscb_root / "config.local" / "probe").mkdir(parents=True, exist_ok=True)
+        (ws / "yscb.config.json").write_text(json.dumps({"yscb_root": ".yscb", "installed_modules": {}}), encoding="utf-8")
+        (yscb_root / "config" / "core" / "config.project.json").write_text(json.dumps({"project_root": "."}), encoding="utf-8")
+        (yscb_root / "config" / "probe" / "config.project.json").write_text(
+            json.dumps({"public_opt": "proj-val", "api_key": "proj-sec-111"}), encoding="utf-8"
+        )
+        (yscb_root / "config.local" / "probe" / "config.local.json").write_text(
+            json.dumps({"public_opt": "local-val", "api_key": "local-sec-999"}), encoding="utf-8"
+        )
+
+        class _ProbeMod(Module):
+            id = "probe"
+            config_type = _ProbeCfg
+
+        probe_mod = _ProbeMod()
+        def _peek(ctx: TaskContext) -> object:
+            return ctx.call("core.config.inspect", {"module": "probe"}).value
+
+        reader_mod = InMemoryModule("reader")
+        reader_mod.add_task("peek", _peek)
+        kern = WorkspaceKernelFactory.create(HostPath(ws), HostPath(yscb_root), force_cold=True, extra_modules=(probe_mod, reader_mod))
+        try:
+            # Top-level caller receives dual-layer provenance with local secrets stripped
+            top = kern.dispatcher.invoke(InvokeRequest(TaskId("core.config.inspect"), {"module": "probe"}, HostPath(yscb_root), HostPath(ws)))
+            check(top.ok and isinstance(top.value, dict), f"Top-level config.inspect failed: {top}")
+            data = top.value["data"]
+            check(
+                data["project_layer"] == {"public_opt": "proj-val", "api_key": "[REDACTED]"}
+                and data["local_layer"] == {"public_opt": "local-val"}
+                and data["configured_local_secrets"] == ["api_key"]
+                and "local-sec-999" not in json.dumps(data)
+                and "proj-sec-111" not in json.dumps(data),
+                f"Unexpected dual-layer provenance: {data}",
+            )
+            # Other module calling config.inspect must NOT receive project_layer/local_layer/configured_local_secrets
+            other = kern.dispatcher.invoke(InvokeRequest(TaskId("reader.peek"), {}, HostPath(yscb_root), HostPath(ws)))
+            check(other.ok and isinstance(other.value, dict), f"Reader config.inspect failed: {other}")
+            odata = other.value["data"]
+            check(
+                "local_layer" not in odata
+                and "configured_local_secrets" not in odata
+                and "project_layer" not in odata,
+                f"Cross-module config.inspect leaked layers: {odata}",
+            )
+        finally:
+            kern.close()

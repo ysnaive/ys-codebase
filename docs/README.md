@@ -18,6 +18,7 @@ related_docs:
   - "./ast/README.md"
   - "./knowledge-db/README.md"
   - "./agents-workflow/README.md"
+  - "./vscode-support/README.md"
 last_updated: "2026-12-26"
 ---
 
@@ -41,7 +42,7 @@ last_updated: "2026-12-26"
 
 ---
 
-## 2. 六大核心模組 7 類文檔全景矩陣
+## 2. 核心模組 7 類文檔全景矩陣
 
 全倉系統知識庫依 7 類 `coding.*` 讀者視角拆分（`agents-workflow` 與 `agents-workflow-coding` 同歸 `docs/agents-workflow/`）：
 
@@ -52,6 +53,7 @@ last_updated: "2026-12-26"
 | **`ast`**（Tier 1） | [README](./ast/README.md) | [spec](./ast/spec.md) | [engine](./ast/engine.md) | [reference](./ast/reference.md) | — | [DESIGN_NOTES](./ast/DESIGN_NOTES.md) |
 | **`knowledge-db`**（Tier 0） | [README](./knowledge-db/README.md) | [spec](./knowledge-db/spec.md) | [governance](./knowledge-db/governance.md) | [reference](./knowledge-db/reference.md) | — | [DESIGN_NOTES](./knowledge-db/DESIGN_NOTES.md) |
 | **`agents-workflow`** + **`agents-workflow-coding`**（Tier 0） | [README](./agents-workflow/README.md) | [spec](./agents-workflow/spec.md)<br>[coding_pack_spec](./agents-workflow/coding_pack_spec.md) | [compiler](./agents-workflow/compiler.md)<br>[plan_engine](./agents-workflow/plan_engine.md)<br>[coding_pack](./agents-workflow/coding_pack.md) | [reference](./agents-workflow/reference.md) | 見 [_project/GUIDE](./_project/GUIDE.md) | [DESIGN_NOTES](./agents-workflow/DESIGN_NOTES.md) |
+| **`vscode-support`**（Tier 0） | [README](./vscode-support/README.md) | [spec](./vscode-support/spec.md) | [design](./vscode-support/design.md) | [reference](./vscode-support/reference.md) | — | [DESIGN_NOTES](./vscode-support/DESIGN_NOTES.md) |
 
 ---
 

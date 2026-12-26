@@ -31,7 +31,7 @@ last_updated: "2026-12-26"
 
 ```mermaid
 flowchart TD
-    MOD["下游業務模組 (dev / ast / knowledge-db / agents-workflow*)"]
+    MOD["下游業務模組 (dev / ast / knowledge-db / agents-workflow* / vscode-support)"]
     D6["Domain 6: surface/ (bootstrap -> cli -> sdk)"]
     D5["Domain 5: execution/ (daemon -> runtime -> lifecycle, event, rpc)"]
     D4["Domain 4: packaging/ (installer -> env)"]
