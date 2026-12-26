@@ -1076,3 +1076,62 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
             self.assertTrue(r6.ok)
             self.assertIn("project://.agents/skills/fast-skill/SKILL.md", r6.written)
             self.assertEqual(r6.unchanged, ())
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_diagnostics_only_validation_disk_cache_and_isolation(self) -> None:
+        """W12-P1: diagnostics_only disk cache persists and never poisons full compile/release artifacts."""
+        from agents_workflow.dev_validator import DevCheckValidatorInput, DevCheckValidatorOutput
+        from core.surface.sdk import TaskRef
+        from core.surface.sdk.advanced import TaskId
+        from dev.testing import assert_outcome_ok
+
+        aw_mod = self.sandbox.yscb_root / ".modules" / "agents-workflow"
+        aw_src = self.sandbox.yscb_root / "source" / "agents-workflow"
+        if not aw_src.exists():
+            import shutil
+            shutil.copytree(aw_mod, aw_src, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
+        val_ref = TaskRef(
+            TaskId("agents-workflow.validate_module_contributes"),
+            DevCheckValidatorInput,
+            DevCheckValidatorOutput,
+        )
+        release_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
+        val_cache = self.sandbox.yscb_root / ".cache" / "agents-workflow" / "compile_validation_cache.json"
+
+        with self.client() as cli:
+            v1 = assert_outcome_ok(
+                self,
+                cli.call(
+                    val_ref,
+                    DevCheckValidatorInput(
+                        module_id="agents-workflow",
+                        source_root_uri="module.source://agents-workflow",
+                        contributes_targets=("agents-workflow",),
+                    ),
+                ),
+            )
+            self.assertEqual([f for f in v1.findings if f.severity == "FAIL"], [])
+            self.assertTrue(val_cache.is_file(), "Expected compile_validation_cache.json to be persisted")
+            cache_doc = json.loads(val_cache.read_text(encoding="utf-8"))
+            self.assertEqual(cache_doc.get("schema_version"), 1)
+            self.assertTrue(bool(cache_doc.get("entries")))
+
+            # Subsequent full release in same session must NEVER hit empty-artifacts diagnostics_only entry
+            rel = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=True)))
+            self.assertTrue(rel.ok, f"Release failed after validation cache write: {rel.errors}")
+            self.assertTrue(len(rel.written) > 0, "Full release must emit real artifacts, not empty diagnostics_only bundle")
+
+            # Second validation call hits warm validation cache with identical clean findings
+            v2 = assert_outcome_ok(
+                self,
+                cli.call(
+                    val_ref,
+                    DevCheckValidatorInput(
+                        module_id="agents-workflow",
+                        source_root_uri="module.source://agents-workflow",
+                        contributes_targets=("agents-workflow",),
+                    ),
+                ),
+            )
+            self.assertEqual([f for f in v2.findings if f.severity == "FAIL"], [])

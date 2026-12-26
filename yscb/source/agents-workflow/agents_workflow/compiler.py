@@ -33,6 +33,15 @@ from yscb.agents_workflow.sdk import (
 )
 from yscb.ast.sdk import SyntaxRegion
 
+from ._validation_cache import (
+    ValidationDiskEntry,
+    build_validation_disk_entry,
+    compute_validation_env_fp,
+    load_validation_disk_cache,
+    revalidate_validation_disk_entry,
+    save_validation_disk_cache,
+    verify_donor_matches_validation_entry,
+)
 from ._vfs_cache import (
     CompileDependencyRecorder,
     begin_compile_dep_recorder,
@@ -905,14 +914,36 @@ class _CachedBundleEntry:
     config_snapshots: tuple[tuple[str, Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]], ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _BaseStateMemo:
+    """Strong-reference memo preventing id(agg) ABA reuse across reloads."""
+
+    agg_ref: object
+    root_key: str
+    target_filter: Optional[str]
+    aw_cfg: AwConfig
+    base_state: _LoadedPackagingState
+    base_key: str
+
+
 @dataclass(slots=True)
 class CompileBundleCache:
     """Bounded instance-owned compile cache revalidated against non-`module://` VFS reads and config."""
 
     entries: dict[str, _CachedBundleEntry] = field(default_factory=dict)
+    base_memos: list[_BaseStateMemo] = field(default_factory=list)
+    validation_entries: dict[str, ValidationDiskEntry] = field(default_factory=dict)
+    validation_disk_loaded: bool = False
+    validation_env_key: tuple[str, str] = ("", "")
+    validation_env_fp: str = ""
 
     def clear(self) -> None:
         self.entries.clear()
+        self.base_memos.clear()
+        self.validation_entries.clear()
+        self.validation_disk_loaded = False
+        self.validation_env_key = ("", "")
+        self.validation_env_fp = ""
 
 
 _COMPILE_CACHE_VAR: Final[ContextVar[Optional[CompileBundleCache]]] = ContextVar(
@@ -1193,17 +1224,103 @@ def _compile_and_store_cached(
     return (bundle, dep_rec)
 
 
+def _resolve_base_state_and_key(
+    ctx: TaskContext,
+    compile_cache: Optional[CompileBundleCache],
+    root_key: str,
+    target_filter: Optional[str],
+    aw_cfg: AwConfig,
+) -> tuple[_LoadedPackagingState, str]:
+    agg = ctx.load_contributes()
+    if compile_cache is not None and root_key:
+        for memo in compile_cache.base_memos:
+            if (
+                memo.agg_ref is agg
+                and memo.root_key == root_key
+                and memo.target_filter == target_filter
+                and memo.aw_cfg == aw_cfg
+            ):
+                return (memo.base_state, memo.base_key)
+    base_state = _load_packaging_state(ctx, donor_overlay=None)
+    base_key = (
+        _compute_compile_cache_key(ctx, root_key, target_filter, aw_cfg, base_state, None)
+        if (compile_cache is not None and root_key)
+        else ""
+    )
+    if compile_cache is not None and root_key:
+        if len(compile_cache.base_memos) >= _COMPILE_CACHE_MAX_ENTRIES:
+            compile_cache.base_memos.pop(0)
+        compile_cache.base_memos.append(
+            _BaseStateMemo(agg, root_key, target_filter, aw_cfg, base_state, base_key)
+        )
+    return (base_state, base_key)
+
+
+def _diagnostics_only_bundle(diags: tuple[MacroDiagnostic, ...]) -> CompiledWorkspaceBundle:
+    return CompiledWorkspaceBundle(
+        artifacts=(),
+        active_targets=(),
+        live_skills=frozenset(),
+        eff_skill_names={},
+        managed_skill_dir_rels=(),
+        diagnostics=diags,
+    )
+
+
+def _lookup_validation_disk_entry(
+    ctx: TaskContext,
+    compile_cache: CompileBundleCache,
+    root_key: str,
+    aw_cfg: AwConfig,
+    base_key: str,
+) -> tuple[str, Optional[ValidationDiskEntry]]:
+    env_key = (root_key, aw_cfg.language)
+    if compile_cache.validation_env_key != env_key or not compile_cache.validation_env_fp:
+        compile_cache.validation_env_fp = compute_validation_env_fp(ctx, aw_cfg)
+        compile_cache.validation_env_key = env_key
+    if not compile_cache.validation_disk_loaded:
+        compile_cache.validation_entries.update(load_validation_disk_cache(ctx))
+        compile_cache.validation_disk_loaded = True
+    disk_key = f"{compile_cache.validation_env_fp}:{base_key}"
+    return (disk_key, compile_cache.validation_entries.get(disk_key))
+
+
+def _persist_validation_disk_entry(
+    ctx: TaskContext,
+    compile_cache: CompileBundleCache,
+    root_key: str,
+    aw_cfg: AwConfig,
+    base_key: str,
+    bundle: CompiledWorkspaceBundle,
+    deps: CompileDependencyRecorder,
+) -> None:
+    if deps.non_cacheable or not base_key:
+        return
+    disk_key, _existing = _lookup_validation_disk_entry(ctx, compile_cache, root_key, aw_cfg, base_key)
+    entry = build_validation_disk_entry(
+        ctx,
+        bundle.diagnostics,
+        deps,
+        sorted(bundle.config_fingerprints.items()),
+    )
+    if len(compile_cache.validation_entries) >= _COMPILE_CACHE_MAX_ENTRIES and disk_key not in compile_cache.validation_entries:
+        compile_cache.validation_entries.pop(next(iter(compile_cache.validation_entries)))
+    compile_cache.validation_entries[disk_key] = entry
+    save_validation_disk_cache(ctx, compile_cache.validation_entries)
+
+
 def compile_workspace_bundle(
     ctx: TaskContext,
     *,
     target_filter: Optional[str] = None,
     donor_overlay: Optional[DonorCompileOverlay] = None,
+    diagnostics_only: bool = False,
 ) -> CompiledWorkspaceBundle:
     """Compile all Tier 1, Tier 2, and Tier 3 workflow assets purely in memory with 9 static gates."""
     aw_cfg = ctx.load_config(AwConfig)
-    base_state = _load_packaging_state(ctx, donor_overlay=None)
     compile_cache = _COMPILE_CACHE_VAR.get()
     root_key = get_active_module_root_key() if compile_cache is not None else ""
+    base_state, base_key = _resolve_base_state_and_key(ctx, compile_cache, root_key, target_filter, aw_cfg)
 
     if (
         donor_overlay is not None
@@ -1211,13 +1328,41 @@ def compile_workspace_bundle(
         and root_key
         and _is_donor_metadata_equivalent(ctx, base_state, donor_overlay)
     ):
-        base_key = _compute_compile_cache_key(ctx, root_key, target_filter, aw_cfg, base_state, None)
         base_entry = compile_cache.entries.get(base_key)
         if base_entry is not None and _revalidate_compile_entry(ctx, base_entry):
             if not base_entry.bundle.diagnostics and _verify_donor_source_matches_module_deps(
                 ctx, donor_overlay, base_entry.deps
             ):
                 return base_entry.bundle
+        elif diagnostics_only:
+            _dk, val_entry = _lookup_validation_disk_entry(ctx, compile_cache, root_key, aw_cfg, base_key)
+            if (
+                val_entry is not None
+                and not val_entry.diagnostics
+                and revalidate_validation_disk_entry(ctx, val_entry, inspect_module_config_live, compute_config_fingerprint)
+                and verify_donor_matches_validation_entry(
+                    ctx,
+                    donor_overlay.module_id,
+                    donor_overlay.source_root_uri,
+                    donor_overlay.donor_tasks_index is not None,
+                    val_entry,
+                )
+            ):
+                return _diagnostics_only_bundle(val_entry.diagnostics)
+            base_bundle, base_deps = _compile_and_store_cached(
+                ctx,
+                compile_cache=compile_cache,
+                cache_key=base_key,
+                aw_cfg=aw_cfg,
+                state=base_state,
+                target_filter=target_filter,
+                donor_overlay=None,
+            )
+            _persist_validation_disk_entry(ctx, compile_cache, root_key, aw_cfg, base_key, base_bundle, base_deps)
+            if not base_bundle.diagnostics and _verify_donor_source_matches_module_deps(
+                ctx, donor_overlay, base_deps
+            ):
+                return base_bundle
         else:
             base_bundle, base_deps = _compile_and_store_cached(
                 ctx,
@@ -1236,12 +1381,18 @@ def compile_workspace_bundle(
     state = _merge_donor_overlay(base_state, donor_overlay) if donor_overlay is not None else base_state
     cache_key = ""
     if compile_cache is not None and root_key:
-        cache_key = _compute_compile_cache_key(ctx, root_key, target_filter, aw_cfg, state, donor_overlay)
+        cache_key = base_key if donor_overlay is None else _compute_compile_cache_key(ctx, root_key, target_filter, aw_cfg, state, donor_overlay)
         cached_entry = compile_cache.entries.get(cache_key)
         if cached_entry is not None and _revalidate_compile_entry(ctx, cached_entry):
             return cached_entry.bundle
+        if diagnostics_only and donor_overlay is None:
+            _dk, val_entry = _lookup_validation_disk_entry(ctx, compile_cache, root_key, aw_cfg, base_key)
+            if val_entry is not None and revalidate_validation_disk_entry(
+                ctx, val_entry, inspect_module_config_live, compute_config_fingerprint
+            ):
+                return _diagnostics_only_bundle(val_entry.diagnostics)
 
-    bundle, _dep_rec = _compile_and_store_cached(
+    bundle, dep_rec = _compile_and_store_cached(
         ctx,
         compile_cache=compile_cache,
         cache_key=cache_key,
@@ -1250,6 +1401,8 @@ def compile_workspace_bundle(
         target_filter=target_filter,
         donor_overlay=donor_overlay,
     )
+    if diagnostics_only and donor_overlay is None and compile_cache is not None and root_key:
+        _persist_validation_disk_entry(ctx, compile_cache, root_key, aw_cfg, base_key, bundle, dep_rec)
     return bundle
 
 

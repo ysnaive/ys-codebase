@@ -385,7 +385,7 @@ def validate_module_aw_contributes(
         raw_contributes=raw_obj,
         donor_tasks_index=donor_tasks_index,
     )
-    bundle = compile_workspace_bundle(ctx, donor_overlay=overlay)
+    bundle = compile_workspace_bundle(ctx, donor_overlay=overlay, diagnostics_only=True)
     for diag in bundle.diagnostics:
         sev = "WARN" if diag.severity == "WARN" else "FAIL"
         rule = "AW_ORPHAN_REFERENCE" if diag.call_id.startswith("orphan_ref:") else "AW_COMPILE_DIAGNOSTIC"
