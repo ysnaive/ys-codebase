@@ -491,10 +491,25 @@ def run_validate_contributes_and_bundle(
     with ctx.profiler.scope_relative("Vscode/ValidateContributes"):
         contrib_rel = f"{base_rel}/contributes/vscode-support.json" if base_rel else "contributes/vscode-support.json"
         contrib_uri = SemanticUri(root_uri.scheme, contrib_rel)
-        if ctx.vfs.exists(contrib_uri):
+        doc: object = None
+        try:
+            contrib_bytes = ctx.vfs.read_bytes(contrib_uri)
+        except FileNotFoundError:
+            contrib_bytes = None
+        except (OSError, ValueError, YscbError) as exc:
+            findings.append(
+                DevCheckFinding(
+                    rule_id="VSCODE_CONTRIB_JSON_INVALID",
+                    severity="fail",
+                    message=f"Failed to parse contributes/vscode-support.json: {exc}",
+                    file="contributes/vscode-support.json",
+                )
+            )
+            contrib_bytes = None
+        if contrib_bytes is not None:
             try:
-                doc = json.loads(ctx.vfs.read_bytes(contrib_uri).decode("utf-8"))
-            except (OSError, UnicodeDecodeError, ValueError, YscbError) as exc:
+                doc = json.loads(contrib_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
                 findings.append(
                     DevCheckFinding(
                         rule_id="VSCODE_CONTRIB_JSON_INVALID",
@@ -516,7 +531,10 @@ def run_validate_contributes_and_bundle(
                 dist_rel = f"{base_rel}/assets/extension/dist/extension.js" if base_rel else "assets/extension/dist/extension.js"
                 bm_uri = SemanticUri(root_uri.scheme, bm_rel)
                 dist_uri = SemanticUri(root_uri.scheme, dist_rel)
-                if not ctx.vfs.exists(bm_uri) or not ctx.vfs.exists(dist_uri):
+                try:
+                    bm_bytes = ctx.vfs.read_bytes(bm_uri)
+                    dist_bytes = ctx.vfs.read_bytes(dist_uri)
+                except FileNotFoundError:
                     findings.append(
                         DevCheckFinding(
                             rule_id="VSCODE_BUNDLE_MISSING",
@@ -525,10 +543,18 @@ def run_validate_contributes_and_bundle(
                             file="assets/extension/bundle_manifest.json",
                         )
                     )
+                except (OSError, ValueError, YscbError) as exc:
+                    findings.append(
+                        DevCheckFinding(
+                            rule_id="VSCODE_BUNDLE_CHECK_ERROR",
+                            severity="fail",
+                            message=f"Failed to verify extension bundle: {exc}",
+                            file="assets/extension/bundle_manifest.json",
+                        )
+                    )
                 else:
                     try:
-                        bm = json.loads(ctx.vfs.read_bytes(bm_uri).decode("utf-8"))
-                        dist_bytes = ctx.vfs.read_bytes(dist_uri)
+                        bm = json.loads(bm_bytes.decode("utf-8"))
                         if len(dist_bytes) >= 200 * 1024:
                             findings.append(
                                 DevCheckFinding(

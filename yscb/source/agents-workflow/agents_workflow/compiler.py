@@ -11,7 +11,7 @@ import json
 from typing import Final, Literal, Optional, TypeVar
 
 from core.surface.sdk import SemanticUri, TaskContext, TaskRef, YscbError
-from core.surface.sdk.advanced import JsonValue, TaskId
+from core.surface.sdk.advanced import AggregatedContributes, JsonValue, TaskId
 from yscb.agents_workflow.sdk import (
     AssetSpec,
     AwConfig,
@@ -533,21 +533,51 @@ def _decode_uri(raw: JsonValue) -> SemanticUri:
     return SemanticUri.parse(raw)
 
 
+def _remap_donor_uri(raw_val: JsonValue, *, d_mod: str, src_root: SemanticUri) -> SemanticUri:
+    u = _decode_uri(raw_val)
+    if u.scheme == "module":
+        if u.rel_path == d_mod:
+            return src_root
+        if u.rel_path.startswith(f"{d_mod}/"):
+            return src_root.join(u.rel_path[len(d_mod) + 1 :])
+        if u.rel_path.startswith("@/"):
+            return src_root.join(u.rel_path[2:])
+    return u
+
+
+def _build_donor_inserts(
+    raw_inserts: object,
+    *,
+    d_mod: str,
+    src_root: SemanticUri,
+) -> list[InsertSpec]:
+    built: list[InsertSpec] = []
+    if isinstance(raw_inserts, (list, tuple)):
+        for iv in raw_inserts:
+            if not isinstance(iv, Mapping):
+                continue
+            mode_s = str(iv.get("mode", "below"))
+            mode_lit: Literal["above", "replace", "below"] = (
+                "above" if mode_s == "above" else ("replace" if mode_s == "replace" else "below")
+            )
+            built.append(
+                InsertSpec(
+                    token=str(iv.get("token", "")),
+                    mode=mode_lit,
+                    uri=_remap_donor_uri(iv["uri"], d_mod=d_mod, src_root=src_root) if iv.get("uri") is not None else None,
+                    const=str(iv["const"]) if iv.get("const") is not None else None,
+                )
+            )
+    return built
+
+
 def _merge_donor_overlay(state: _LoadedPackagingState, overlay: DonorCompileOverlay) -> _LoadedPackagingState:
     raw = overlay.raw_contributes
     src_root = SemanticUri.parse(overlay.source_root_uri)
     d_mod = overlay.module_id
 
     def _remap_uri(raw_val: JsonValue) -> SemanticUri:
-        u = _decode_uri(raw_val)
-        if u.scheme == "module":
-            if u.rel_path == d_mod:
-                return src_root
-            if u.rel_path.startswith(f"{d_mod}/"):
-                return src_root.join(u.rel_path[len(d_mod) + 1 :])
-            if u.rel_path.startswith("@/"):
-                return src_root.join(u.rel_path[2:])
-        return u
+        return _remap_donor_uri(raw_val, d_mod=d_mod, src_root=src_root)
 
     skills = dict(state.skills)
     standards = dict(state.standards)
@@ -611,24 +641,10 @@ def _merge_donor_overlay(state: _LoadedPackagingState, overlay: DonorCompileOver
             if isinstance(tv, Mapping):
                 tokens[str(tk)] = TokenSpec(description=str(tv.get("description", "")))
 
-    raw_inserts = raw.get("inserts")
-    if isinstance(raw_inserts, (list, tuple)):
-        for iv in raw_inserts:
-            if not isinstance(iv, Mapping):
-                continue
-            mode_s = str(iv.get("mode", "below"))
-            mode_lit: Literal["above", "replace", "below"] = (
-                "above" if mode_s == "above" else ("replace" if mode_s == "replace" else "below")
-            )
-            inserts.append(
-                InsertSpec(
-                    token=str(iv.get("token", "")),
-                    mode=mode_lit,
-                    uri=_remap_uri(iv["uri"]) if iv.get("uri") is not None else None,
-                    const=str(iv["const"]) if iv.get("const") is not None else None,
-                )
-            )
-            owners.append(overlay.module_id)
+    donor_inserts = _build_donor_inserts(raw.get("inserts"), d_mod=d_mod, src_root=src_root)
+    if donor_inserts:
+        inserts.extend(donor_inserts)
+        owners.extend([overlay.module_id] * len(donor_inserts))
 
     raw_macros = raw.get("macros")
     if isinstance(raw_macros, Mapping):
@@ -1101,6 +1117,19 @@ def _is_donor_metadata_equivalent(
         return False
     if not _json_tree_equal(inst_ti, donor_overlay.donor_tasks_index):
         return False
+    raw_ctb = donor_overlay.raw_contributes
+    has_mapping_cats = any(
+        isinstance(raw_ctb.get(cat), Mapping) and raw_ctb.get(cat)
+        for cat in ("skills", "standards", "templates", "tokens", "macros", "targets")
+    )
+    if not has_mapping_cats:
+        base_own_inserts = [ins for ins, own in zip(base_state.inserts, base_state.insert_owners) if own == d_mod]
+        expected_own_inserts = _build_donor_inserts(
+            raw_ctb.get("inserts"),
+            d_mod=d_mod,
+            src_root=SemanticUri("module", d_mod),
+        )
+        return base_own_inserts == expected_own_inserts
     remapped = DonorCompileOverlay(
         module_id=d_mod,
         source_root_uri=f"module://{d_mod}",
@@ -1180,8 +1209,10 @@ def _resolve_base_state_and_key(
     root_key: str,
     target_filter: Optional[str],
     aw_cfg: AwConfig,
+    *,
+    preloaded_agg: Optional[AggregatedContributes] = None,
 ) -> tuple[_LoadedPackagingState, str]:
-    agg = ctx.load_contributes()
+    agg = preloaded_agg if preloaded_agg is not None else ctx.load_contributes()
     if compile_cache is not None and root_key:
         for memo in compile_cache.base_memos:
             if (
@@ -1294,13 +1325,21 @@ def compile_workspace_bundle(
     target_filter: Optional[str] = None,
     donor_overlay: Optional[DonorCompileOverlay] = None,
     diagnostics_only: bool = False,
+    _preloaded_agg: Optional[AggregatedContributes] = None,
 ) -> CompiledWorkspaceBundle:
     """Compile all Tier 1, Tier 2, and Tier 3 workflow assets purely in memory with 9 static gates."""
     with prof_scope(ctx, "Aw/CompileCacheAndState"):
         aw_cfg = ctx.load_config(AwConfig)
         compile_cache = _COMPILE_CACHE_VAR.get()
         root_key = get_active_module_root_key() if compile_cache is not None else ""
-        base_state, base_key = _resolve_base_state_and_key(ctx, compile_cache, root_key, target_filter, aw_cfg)
+        base_state, base_key = _resolve_base_state_and_key(
+            ctx,
+            compile_cache,
+            root_key,
+            target_filter,
+            aw_cfg,
+            preloaded_agg=_preloaded_agg,
+        )
 
     if (
         donor_overlay is not None

@@ -12,7 +12,7 @@ import json
 from typing import Final, Optional
 
 from core.surface.sdk import SemanticUri, TaskContext, TaskRef, YscbError
-from core.surface.sdk.advanced import JsonValue, TaskId
+from core.surface.sdk.advanced import AggregatedContributes, JsonValue, TaskId
 from yscb.agents_workflow.sdk import StepSpec, WireSpec, WorkflowSpec
 
 from ._cli_dtos import (
@@ -76,6 +76,7 @@ def _collect_known_task_ids(
     source_root_uri: str,
     *,
     need_workspace_tasks: bool = True,
+    referenced_task_ids: Optional[frozenset[str]] = None,
 ) -> tuple[set[str], Optional[Mapping[str, JsonValue]]]:
     known: set[str] = set()
     donor_tasks_index: Optional[Mapping[str, JsonValue]] = None
@@ -84,21 +85,27 @@ def _collect_known_task_ids(
     if has_donor_index and cc_out.value is not None:
         donor_tasks_index = cc_out.value.tasks_index
     if need_workspace_tasks:
-        tl_out = ctx.call(_TASKS_LIST_REF, _TasksListReq())
-        if tl_out.ok and isinstance(tl_out.value, Mapping):
-            raw_tasks = tl_out.value.get("tasks")
-            if isinstance(raw_tasks, (list, tuple)):
-                for item in raw_tasks:
-                    if not isinstance(item, Mapping) or type(item.get("task_id")) is not str:
-                        continue
-                    if has_donor_index and item.get("module_id") == target_mod:
-                        continue
-                    known.add(str(item["task_id"]))
         if donor_tasks_index is not None:
             raw_idx_tasks = donor_tasks_index.get("tasks")
             if isinstance(raw_idx_tasks, (list, tuple)):
                 for item in raw_idx_tasks:
                     if isinstance(item, Mapping) and type(item.get("task_id")) is str:
+                        known.add(str(item["task_id"]))
+        need_ws_list = (
+            referenced_task_ids is None
+            or not has_donor_index
+            or bool(referenced_task_ids - known)
+        )
+        if need_ws_list:
+            tl_out = ctx.call(_TASKS_LIST_REF, _TasksListReq())
+            if tl_out.ok and isinstance(tl_out.value, Mapping):
+                raw_tasks = tl_out.value.get("tasks")
+                if isinstance(raw_tasks, (list, tuple)):
+                    for item in raw_tasks:
+                        if not isinstance(item, Mapping) or type(item.get("task_id")) is not str:
+                            continue
+                        if has_donor_index and item.get("module_id") == target_mod:
+                            continue
                         known.add(str(item["task_id"]))
     return (known, donor_tasks_index)
 
@@ -116,6 +123,8 @@ def _validate_donor_workflow_contributes(
     module_id: str,
     raw_obj: Mapping[str, JsonValue],
     findings: list[DevCheckFinding],
+    *,
+    agg: Optional[AggregatedContributes] = None,
 ) -> None:
     for legacy_key, new_key in (("actions", "steps"), ("composites", "workflows")):
         if legacy_key in raw_obj:
@@ -134,34 +143,34 @@ def _validate_donor_workflow_contributes(
     raw_wires = raw_obj.get("wires")
     has_donor_decls = any(isinstance(x, (Mapping, list, tuple)) and x for x in (raw_steps, raw_workflows, raw_wires))
 
-    agg = ctx.load_contributes()
+    eff_agg = agg if agg is not None else ctx.load_contributes()
     active_cache = get_active_module_vfs_cache()
     cached_regs: Optional[_CachedWorkspaceWorkflowRegs] = None
     if active_cache is not None and active_cache.decoded_workflow_regs is not None:
         cached_agg, cached_val = active_cache.decoded_workflow_regs
-        if cached_agg is agg and isinstance(cached_val, _CachedWorkspaceWorkflowRegs):
+        if cached_agg is eff_agg and isinstance(cached_val, _CachedWorkspaceWorkflowRegs):
             cached_regs = cached_val
     if cached_regs is None:
         ws_steps_d: dict[str, StepSpec] = (
-            dict(agg.decode_point("steps", dict[str, StepSpec])) if agg.has_point("steps") else {}
+            dict(eff_agg.decode_point("steps", dict[str, StepSpec])) if eff_agg.has_point("steps") else {}
         )
         ws_workflows_d: dict[str, WorkflowSpec] = (
-            dict(agg.decode_point("workflows", dict[str, WorkflowSpec])) if agg.has_point("workflows") else {}
+            dict(eff_agg.decode_point("workflows", dict[str, WorkflowSpec])) if eff_agg.has_point("workflows") else {}
         )
         ws_wires_d: tuple[WireSpec, ...] = (
-            tuple(agg.decode_point("wires", tuple[WireSpec, ...])) if agg.has_point("wires") else ()
+            tuple(eff_agg.decode_point("wires", tuple[WireSpec, ...])) if eff_agg.has_point("wires") else ()
         )
         owned_mods_set: set[str] = set()
         for sid in ws_steps_d:
-            origin = agg.provenance.origin_for(f"/steps/{sid}")
+            origin = eff_agg.provenance.origin_for(f"/steps/{sid}")
             if origin is not None:
                 owned_mods_set.update(origin.contributors)
         for wid in ws_workflows_d:
-            origin = agg.provenance.origin_for(f"/workflows/{wid}")
+            origin = eff_agg.provenance.origin_for(f"/workflows/{wid}")
             if origin is not None:
                 owned_mods_set.update(origin.contributors)
         for idx in range(len(ws_wires_d)):
-            origin = agg.provenance.origin_for(f"/wires/{idx}")
+            origin = eff_agg.provenance.origin_for(f"/wires/{idx}")
             if origin is not None and origin.final_owner:
                 owned_mods_set.add(origin.final_owner)
         cached_regs = _CachedWorkspaceWorkflowRegs(
@@ -171,7 +180,7 @@ def _validate_donor_workflow_contributes(
             owned_mods=frozenset(owned_mods_set),
         )
         if active_cache is not None:
-            active_cache.decoded_workflow_regs = (agg, cached_regs)
+            active_cache.decoded_workflow_regs = (eff_agg, cached_regs)
     ws_steps = cached_regs.ws_steps
     ws_workflows = cached_regs.ws_workflows
     ws_wires = cached_regs.ws_wires
@@ -180,7 +189,7 @@ def _validate_donor_workflow_contributes(
     steps: dict[str, StepSpec] = {}
     removed_steps: set[str] = set()
     for sid, spec in ws_steps.items():
-        origin = agg.provenance.origin_for(f"/steps/{sid}")
+        origin = eff_agg.provenance.origin_for(f"/steps/{sid}")
         if origin is not None and origin.contributors == (module_id,):
             removed_steps.add(sid)
         else:
@@ -189,14 +198,14 @@ def _validate_donor_workflow_contributes(
     removed_wfs: set[str] = set()
     stripped_chain_wfs: set[str] = set()
     for wid, wspec in ws_workflows.items():
-        origin = agg.provenance.origin_for(f"/workflows/{wid}")
+        origin = eff_agg.provenance.origin_for(f"/workflows/{wid}")
         if origin is not None and origin.contributors == (module_id,):
             removed_wfs.add(wid)
         elif origin is not None and module_id in origin.contributors:
             kept_chain: list[str] = []
             stripped_any = False
             for c_idx, step_ref in enumerate(wspec.chain):
-                el_origin = agg.provenance.origin_for(f"/workflows/{wid}/chain/{c_idx}")
+                el_origin = eff_agg.provenance.origin_for(f"/workflows/{wid}/chain/{c_idx}")
                 if el_origin is not None and el_origin.contributors == (module_id,):
                     stripped_any = True
                 else:
@@ -208,7 +217,7 @@ def _validate_donor_workflow_contributes(
             workflows[wid] = wspec
     merged_wires: list[WireSpec] = []
     for idx, w in enumerate(ws_wires):
-        origin = agg.provenance.origin_for(f"/wires/{idx}")
+        origin = eff_agg.provenance.origin_for(f"/wires/{idx}")
         if origin is None or origin.final_owner != module_id:
             merged_wires.append(w)
 
@@ -325,10 +334,10 @@ def validate_module_aw_contributes(
     """Validate a source module's contributes/agents-workflow.json via dry-run compile & task existence."""
     findings: list[DevCheckFinding] = []
     ctb_uri = SemanticUri.parse(req.source_root_uri).join("contributes").join("agents-workflow.json")
-    if not ctx.vfs.exists(ctb_uri):
-        return DevCheckValidatorOutput()
     try:
         raw_obj = json.loads(ctx.vfs.read_text(ctb_uri))
+    except FileNotFoundError:
+        return DevCheckValidatorOutput()
     except (ValueError, YscbError) as exc:
         return DevCheckValidatorOutput(
             findings=(
@@ -346,16 +355,35 @@ def validate_module_aw_contributes(
 
     raw_steps = raw_obj.get("steps")
     raw_macros = raw_obj.get("macros")
-    need_workspace_tasks = (
-        (isinstance(raw_steps, Mapping) and bool(raw_steps))
-        or (isinstance(raw_macros, Mapping) and bool(raw_macros))
-    )
+    referenced_task_ids: set[str] = set()
+    if isinstance(raw_steps, Mapping):
+        for step_val in raw_steps.values():
+            if not isinstance(step_val, Mapping):
+                continue
+            for hook_k in ("prepare", "on_resume"):
+                tid = step_val.get(hook_k)
+                if type(tid) is str and tid:
+                    referenced_task_ids.add(tid)
+            gates = step_val.get("gates")
+            if isinstance(gates, (list, tuple)):
+                for tid in gates:
+                    if type(tid) is str and tid:
+                        referenced_task_ids.add(tid)
+    if isinstance(raw_macros, Mapping):
+        for m_val in raw_macros.values():
+            if not isinstance(m_val, Mapping):
+                continue
+            tid = m_val.get("task")
+            if type(tid) is str and tid:
+                referenced_task_ids.add(tid)
+    need_workspace_tasks = bool(referenced_task_ids)
     with prof_scope(ctx, "Aw/DevValidateCollectTasks"):
         known_tasks, donor_tasks_index = _collect_known_task_ids(
             ctx,
             req.module_id,
             req.source_root_uri,
             need_workspace_tasks=need_workspace_tasks,
+            referenced_task_ids=frozenset(referenced_task_ids),
         )
     raw_skills = raw_obj.get("skills")
     if isinstance(raw_skills, Mapping):
@@ -440,8 +468,9 @@ def validate_module_aw_contributes(
                     DevCheckFinding("AW_UNKNOWN_TASK", "CONTRACT", f"Macro '{m_name}' task '{tid}' is not registered.", 0, "contributes/agents-workflow.json", "FAIL")
                 )
 
+    preloaded_agg = ctx.load_contributes()
     with prof_scope(ctx, "Aw/DevValidateWorkflowDag"):
-        _validate_donor_workflow_contributes(ctx, req.module_id, raw_obj, findings)
+        _validate_donor_workflow_contributes(ctx, req.module_id, raw_obj, findings, agg=preloaded_agg)
 
     overlay = DonorCompileOverlay(
         module_id=req.module_id,
@@ -450,7 +479,12 @@ def validate_module_aw_contributes(
         donor_tasks_index=donor_tasks_index,
     )
     with prof_scope(ctx, "Aw/DevValidateDryCompile"):
-        bundle = compile_workspace_bundle(ctx, donor_overlay=overlay, diagnostics_only=True)
+        bundle = compile_workspace_bundle(
+            ctx,
+            donor_overlay=overlay,
+            diagnostics_only=True,
+            _preloaded_agg=preloaded_agg,
+        )
     for diag in bundle.diagnostics:
         sev = "WARN" if diag.severity == "WARN" else "FAIL"
         rule = "AW_ORPHAN_REFERENCE" if diag.call_id.startswith("orphan_ref:") else "AW_COMPILE_DIAGNOSTIC"
