@@ -7,8 +7,8 @@
       "offline_snapshot_uri": "cache://agents-workflow/vscode_plans_view.json",
       "watch_globs": [
         "**/plan.md",
-        "**/P*.md",
-        "**/R*.md",
+        "**/P[0-9]*.md",
+        "**/R[0-9]*.md",
         "**/discuss_*.md",
         "**/revision_log.md",
         "**/handoff.md",
@@ -30,8 +30,8 @@
       "watch_globs": [
         "**/plan.md",
         "**/TODO.md",
-        "**/P*.md",
-        "**/R*.md",
+        "**/P[0-9]*.md",
+        "**/R[0-9]*.md",
         "**/discuss_*.md",
         "**/revision_log.md",
         "**/handoff.md",

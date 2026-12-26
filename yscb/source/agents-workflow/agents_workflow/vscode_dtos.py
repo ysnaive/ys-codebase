@@ -9,20 +9,23 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Final, Literal, Optional, TypeAlias
 
 from core.surface.sdk import SemanticUri
 from core.surface.sdk.advanced import JsonValue, TaskId
 
 JsonObject: TypeAlias = Mapping[str, JsonValue]
+_EMPTY_JSON_OBJECT: Final[JsonObject] = MappingProxyType({})
+_EMPTY_NESTED_ARGS: Final[Mapping[str, JsonObject]] = MappingProxyType({})
 
 
 def _empty_json_object() -> JsonObject:
-    return {}
+    return _EMPTY_JSON_OBJECT
 
 
 def _empty_nested_args() -> Mapping[str, JsonObject]:
-    return {}
+    return _EMPTY_NESTED_ARGS
 
 
 @dataclass(frozen=True, slots=True)
