@@ -86,6 +86,10 @@
 | W8-03 | 00:59 | HYG | `core` (6 files) | 清除未用測試匯入／範本 (`W8-H-01/02`)、死 runtime 欄位 (`W8-H-03/04`) 與冗餘 `KernelVfs` 覆寫 (`W8-H-07`) | `-39` 淨行數；`core` 98/98 PASS | PASS | KEEP | `7359346c` |
 | W8-04 | 01:05 | PERF | `core` `execution/runtime`, `surface/cli/index.py` (18 files) | 拆出輕量 `cli_contracts.py` 與 `daemon_wire.py`，切斷 `--help`／暖 CLI 預載 `contracts.py`(1,963L) 與 `event` (`W8-P1`) | `--help` `runtime` 匯入 `28.78 -> 1.76ms`；`core` 98/98 + 架構全審 PASS | PASS | KEEP | `b98f4557` |
 | W8-05 | 01:12 | PERF | `core` `metadata/config/locale_chain.py`, `surface/cli/{entrypoint,fast_session,approval}.py` | 拆出 `locale_chain.py`、暖 CLI 延遲 `ConfigStore`/`fs.lock` 並以預讀字典執行點號合併與輕量漂移檢查 (`W8-P2`) | 暖 CLI 零重型匯入（`05`/`06`/`07`/`08`/`10` 全破歷史紀錄）；`core` 98/98 PASS | PASS | KEEP | `d2266930` |
+| W9-01 | 01:57 | PERF | `core` `packaging/installer/deployer.py`, `yscb.py`, `scripts/bootstrap_cabin.py` | 模組物化期靜默預編譯 `opt=0/1` `__pycache__/*.pyc` 位元組碼快取 (`W9-P1`) | **10/10 全場景破紀錄**：`01` `-30.8%`、`02` `-40.2%`、`03` `-28.8%`、`04` `-13.2%`、`05~10` `-25~34%`；新增雙階預編單測 | PASS | KEEP | `139e8c5f` |
+| W9-02 | 01:58 | BUG+HYG | `core` `database,service,installer/{models,provider},bootstrap/{system_access,groups,module},runtime/{contracts,wire}` | 修復 DDL 守衛 `LIKE '_yscb_%'` 萬用字元誤殺 (`W9-BUG-01` P1) 與 `finally: return` (`W9-BUG-04`)；去重 fd/match/deps (`W9-H-01/03/04`) | 新增 `myscb_items` `ALTER TABLE` 斷言；`core` 99/99 PASS | PASS | KEEP | `69805c7e` |
+| W9-03 | 02:06 | BUG+HYG | `ast` `ast_engine/{store,sync_engine,models,linker,parsers/ts_helpers}.py`, `tests/` | `load_body_only_context` 追蹤鏈式欄位 `type_expr` (`W9-BUG-02` P1)、補齊 6 項 `LanguageSpec` 雜湊 (`W9-BUG-03`)、抽取 `strip_angle_generics` (`W9-H-05`) | 新增 2 項單元回歸測試；`ast` 49/49 PASS | PASS | KEEP | `42a7c979` |
+| W9-04 | 02:06 | HYG | `agents-workflow-coding` `gates.py` | 抽取 `_verify_single_doc` 消除 5 處單檔守門重複 (`W9-H-02`) | `-27` 淨行數；`agents-workflow-coding` 5/5 PASS | PASS | KEEP | `88fda408` |
 
 ---
 
@@ -181,6 +185,21 @@
   - `10_aw_compile_warm`: **`441.29ms`** (`IQR 7.85`，較 Wave 7 `-1.8%`，累計 **-34.5%**)
   - 其餘場景：`01` `342.51ms`、`02` `1135.34ms`、`03` `2043.56ms`、`04` `6632.49ms`、`09` `663.15ms`（`02`/`04` 反應宿主該窗口 ~8% CPU 降頻，無程式碼回歸）。
 - **Wave 8 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**269/269 PASS**（`core` 98/98、`dev` 74/74、`ast` 47/47、`knowledge-db` 12/12、`agents-workflow` 33/33、`agents-workflow-coding` 5/5；新增 2 項單元測試覆蓋 4 項 Wave 8 缺陷），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
+
+### Wave 9 總結（`fe262ec3` -> `88fda408`，4 KEEP / 0 REVERT）
+- **三路盲眼審計 + 盲眼假陽性審批**：合併 10 項候選（`poc/wave9_candidates.md`：效能 1 項全倉型 `W9-P1`、BUG 4 項含 2 項 P1、潔淨度 5 項同子包 copy-paste 去重；未用匯入／死碼／只寫欄位／吞錯持續 0），經盲眼 Devil's Advocate 10/10 複審核准並鎖定關鍵約束（`W9-P1` `quiet=2` + `SyntaxWarning` 靜音 + `opt=(0,1)` 雙編譯 + Windows 原地退避補編；`W9-BUG-02` 僅展開 `chain_member_names` 且檢視既有 `batch` 全部子成員並覆蓋 `_resolve_type_name` 4 路徑；`W9-H-01` 保留 `fd` 關閉保護；`W9-H-04` 保留 `__post_init__` 內 `object.__setattr__`）。另將 `poc/bench_suite.py` 對齊透過真實 `install <mod>@build --force --cold` 物化 6 模組以完整行使 `AtomicPackageDeployer`。
+- **Wave 9 效能總表**（[poc/wave9_after.json](./poc/wave9_after.json)，`sha=88fda408`，Warmup 1× + N=5 中位數，`/tmp/yscb_perf_bench_ws`；**10/10 全場景大幅刷新全閉環歷史最低紀錄**）：
+  - `01_launcher_help_cold`: `342.51 -> 236.97ms` (**-30.8%**，`IQR 6.93`，累計 **-66.0% / 2.94×**)
+  - `02_core_status_cold`: `1037.86 (W7) -> 620.17ms` (**-40.2%**，`IQR 18.37`，累計 **-50.2% / 2.01×**)
+  - `03_dev_check_all_cold`: `1739.29 (W7) -> 1238.14ms` (**-28.8%**，`IQR 35.68`，累計 **-89.3% / 9.38×**)
+  - `04_ast_cold_index`: `6090.95 (W4) -> 5287.35ms` (**-13.2%**，`IQR 42.16`，較 W1 9008ms 累計 **-41.3%**，350 檔)
+  - `05_daemon_warm_list`: `427.28 -> 284.71ms` (**-33.4%**，`IQR 17.09`，累計 **-59.3% / 2.45×**)
+  - `06_ast_grep_multi_warm`: `562.12 -> 414.40ms` (**-26.3%**，`IQR 2.64`，累計 **-75.3% / 4.04×**)
+  - `07_ast_refs_warm`: `448.23 -> 311.35ms` (**-30.5%**，`IQR 3.87`，累計 **-58.2% / 2.39×**)
+  - `08_ast_impact_warm`: `433.79 -> 291.33ms` (**-32.8%**，`IQR 7.70`，累計 **-58.4% / 2.40×**)
+  - `09_kdb_docs_check_warm`: `660.85 (W7) -> 494.54ms` (**-25.2%**，`IQR 22.59`，累計 **-61.1% / 2.57×**，涵蓋 2× 託管文檔)
+  - `10_aw_compile_warm`: `441.29 -> 292.27ms` (**-33.8%**，`IQR 10.55`，累計 **-56.6% / 2.31×**)
+- **Wave 9 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**272/272 PASS**（`core` 99/99、`dev` 74/74、`ast` 49/49、`knowledge-db` 12/12、`agents-workflow` 33/33、`agents-workflow-coding` 5/5；新增 3 項單元測試並收緊 `myscb_items` DDL 斷言），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
 
 ---
 

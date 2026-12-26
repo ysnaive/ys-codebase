@@ -19,7 +19,6 @@ import subprocess
 import sys
 import time
 from typing import Final, Sequence
-import zipfile
 
 REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[4]
 MODULES: Final[tuple[str, ...]] = (
@@ -74,14 +73,6 @@ def _seed_raw_module(src_dir: Path, dst_dir: Path) -> None:
             shutil.copy2(ent, target)
 
 
-def _extract_zip(zip_path: Path, dst_dir: Path) -> None:
-    if dst_dir.exists():
-        shutil.rmtree(dst_dir)
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        zf.extractall(dst_dir)
-
-
 def prepare_mirror_workspace(mirror_root: Path) -> None:
     """Assemble clean /tmp mirror workspace and compile/unpack all 6 modules from yscb/source/."""
     if mirror_root.exists():
@@ -113,9 +104,21 @@ def prepare_mirror_workspace(mirror_root: Path) -> None:
     _run([sys.executable, "-O", "-B", "yscb.py", "status", "--cold"], mirror_root)
     for mod in MODULES:
         _run([sys.executable, "-O", "-B", "yscb.py", "dev", "build", mod, "--no-check", "--cold"], mirror_root)
-        mf = json.loads((mirror_root / "yscb" / "source" / mod / "manifest.json").read_text(encoding="utf-8"))
-        build_zip = mirror_root / "yscb" / ".build" / mod / f"{mf['version']}.build.zip"
-        _extract_zip(build_zip, mods_root / mod)
+    # Materialize via real AtomicPackageDeployer (exercises W9-P1 precompiled bytecode & real install path).
+    _run([sys.executable, "-O", "-B", "yscb.py", "install", "core@build", "--force", "--cold"], mirror_root)
+    _run(
+        [
+            sys.executable,
+            "-O",
+            "-B",
+            "yscb.py",
+            "install",
+            *(f"{m}@build" for m in MODULES if m != "core"),
+            "--force",
+            "--cold",
+        ],
+        mirror_root,
+    )
 
     # Warm AST/KDB indices once before timed benchmarks.
     _run([sys.executable, "-O", "-B", "yscb.py", "ast", "find", "AstService", "-s", "project/module_source", "--sync", "--cold"], mirror_root)

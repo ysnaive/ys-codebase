@@ -1,0 +1,166 @@
+{
+  "timestamp_utc": "2026-12-26T02:08:26Z",
+  "git_sha": "88fda408",
+  "python": "3.12.3",
+  "mirror_root": "/tmp/yscb_perf_bench_ws",
+  "workloads": {
+    "01_launcher_help_cold": {
+      "cmd": "yscb.py --help",
+      "runs": 5,
+      "median_ms": 236.97,
+      "iqr_ms": 6.93,
+      "min_ms": 231.89,
+      "max_ms": 241.87,
+      "samples_ms": [
+        236.97,
+        238.63,
+        234.76,
+        241.87,
+        231.89
+      ],
+      "profile_excerpt": ""
+    },
+    "02_core_status_cold": {
+      "cmd": "yscb.py status --cold",
+      "runs": 5,
+      "median_ms": 620.17,
+      "iqr_ms": 18.37,
+      "min_ms": 605.26,
+      "max_ms": 629.72,
+      "samples_ms": [
+        605.26,
+        610.67,
+        620.17,
+        622.94,
+        629.72
+      ],
+      "profile_excerpt": "Scope                         %Parent  Total ms   Self ms  Calls   Alloc KB  Callers\n------------------------------------------------------------------------------------\ncore.status                    100.0%    452.92      0.00      0     +566.0\n|- Bootstrap                    95.3%    431.63      0.00      0     +541.9\n|  |- CreateKernel              74.0%    319.40      0.83      1     +541.3  lazy_sessions.py:1185\n|  |  \\- Kernel                 99.7%    318.58      0.00      0     +648.0\n|  |     |- ConfigAndVfs        40.5%    129.05    129.05      1     +142.1  factory.py:386\n|  |     |- SpaceAndServices    29.4%     93.66     91.91      1     +199.4  factory.py:433\n|  |     |  \\- Storage           1.9%      1.74      0.00      0      +13.4\n|  |     |     |- ReadSnap      82.2%      1.43      1.43      1       +8.4  database.py:1603\n|  |     |     \\- WriteTx       17.8%      0.31      0.31      2       +5.0  database.py:1657\n|  |     |- Dispatcher          20.2%     64.42     64.42      1     +142.1  factory.py:442\n|  |     |- TasksIndex           8.4%     26.85     26.85      1     +157.5  factory.py:436\n|  |     \\- SpaceDb              1.4%      4.60      3.13      1       +7.0  factory.py:422\n|  |        \\- Storage          32.1%      1.48      0.00      0       +3.3\n|  |           |- Open          94.2%      1.39      1.39      1       +2.6  database.py:1443\n|  |           \\- Migrate        5.8%      0.09      0.09      1       +0.7  database.py:1447\n|  |- Launcher                  26.0%    112.08    112.08      1       +0.0\n|  \\- OpenSession                0.0%      0.15      0.15      1       +0.7  entrypoint.py:1503\n|- Task                          3.8%     17.19      0.00      0      +22.2\n|  \\- core.status              100.0%     17.19     17.19      1      +22.2  module_slot.py:2279\n|- LoadModule                    0.9%      3.97      0.00      0       +2.6\n|  \\- core                     100.0%      3.97      3.97      1       +2.6  module_slot.py:1798\n\\- Runtime                       0.0%      0.13      0.00      0       -0.7\n   |- QuiesceWait               68.5%      0.09      0.09      1       -0.3  dispatcher.py:2009"
+    },
+    "03_dev_check_all_cold": {
+      "cmd": "yscb.py dev check --all --strict --cold",
+      "runs": 5,
+      "median_ms": 1238.14,
+      "iqr_ms": 35.68,
+      "min_ms": 1217.4,
+      "max_ms": 1276.88,
+      "samples_ms": [
+        1217.4,
+        1234.02,
+        1238.14,
+        1245.91,
+        1276.88
+      ],
+      "profile_excerpt": "Scope                                                    %Parent  Total ms   Self ms  Calls   Alloc KB  Callers\n---------------------------------------------------------------------------------------------------------------\ndev.check                                                 100.0%   3348.85      0.00      0   +19587.6\n|- Task                                                    82.0%   2744.63      0.00      0   +18039.4\n|  \\- dev.check                                           100.0%   2744.63    727.72      1   +18039.4  module_slot.py:2279\n|     |- Task                                              63.2%   1735.85      0.00      0    +7374.3\n|     |  |- agents-workflow.validate_module_contributes    87.0%   1509.63   1351.02      5    +6604.0  module_slot.py:2279\n|     |  |  |- Task                                        10.5%    157.98      0.00      0     +667.6\n|     |  |  |  |- core.compile_contracts                   65.1%    102.92    102.92      5     +231.6  module_slot.py:2279\n|     |  |  |  |- core.tasks.list                          22.6%     35.68     35.68      5     +407.7  module_slot.py:2279\n|     |  |  |  \\- core.config.inspect                      12.3%     19.38     19.38      5      +28.3  module_slot.py:2279\n|     |  |  \\- Runtime                                      0.0%      0.63      0.00      0       -0.3\n|     |  |     \\- QuiesceWait                             100.0%      0.63      0.63     15       -0.3  dispatcher.py:2009\n|     |  \\- core.compile_contracts                         13.0%    226.22    226.22      6     +770.3  module_slot.py:2279\n|     |- LoadModule                                        10.2%    280.43      0.00      0    +1456.5\n|     |  |- agents-workflow                                98.6%    276.52    276.52      1    +1454.0  module_slot.py:1798\n|     |  \\- core                                            1.4%      3.91      3.91      1       +2.6  module_slot.py:1798\n|     \\- Runtime                                            0.0%      0.64      0.00      0       +0.4\n|        \\- QuiesceWait                                   100.0%      0.64      0.64     11       +0.4  dispatcher.py:2009\n|- Bootstrap                                               13.1%    440.35      0.00      0     +542.7\n|  |- CreateKernel                                         74.6%    328.68      0.84      1     +542.0  lazy_sessions.py:1185\n|  |  \\- Kernel                                            99.7%    327.83      0.00      0     +648.7\n|  |     |- ConfigAndVfs                                   40.1%    131.56    131.56      1     +142.2  factory.py:386\n|  |     |- SpaceAndServices                               29.8%     97.59     95.79      1     +199.0  factory.py:433\n|  |     |  \\- Storage                                      1.8%      1.80      0.00      0      +13.3"
+    },
+    "04_ast_cold_index": {
+      "cmd": "yscb.py ast find AstService -s project/module_source --sync --cold",
+      "runs": 3,
+      "median_ms": 5287.35,
+      "iqr_ms": 42.16,
+      "min_ms": 5256.57,
+      "max_ms": 5298.73,
+      "samples_ms": [
+        5256.57,
+        5287.35,
+        5298.73
+      ],
+      "profile_excerpt": "[progress] ast.query_nodes > ast.catch_up_sync [parse] (192/352) Parsing files (192/352) (10s)\n[progress] ast.query_nodes > ast.catch_up_sync [link] Linking cross-file symbols (352 files)... (20s)\nScope                              %Parent  Total ms   Self ms  Calls   Alloc KB  Callers\n-----------------------------------------------------------------------------------------\nast.query_nodes                     100.0%  40750.20      0.00      0    +9168.6\n|- WorkerStep                        96.8%  39450.75      0.00      0    +8148.8\n|  |- ast.query_nodes                51.0%  20112.80    280.37      1    +6459.3  worker_pool.py:1130\n|  |  \\- Worker/ast.query_nodes      98.6%  19832.43      0.00      0    +6208.0\n|  |     |- Task                     98.0%  19428.52      0.00      0    +1525.7\n|  |     |  \\- ast.query_nodes      100.0%  19428.52  19417.38      1    +1525.7  module_slot.py:2279\n|  |     |     \\- Storage             0.1%     11.14      0.00      0       +2.8\n|  |     |        \\- ReadSnap       100.0%     11.14     11.14      1       +2.8  database.py:1603\n|  |     \\- LoadModule                2.0%    403.91      0.00      0    +4682.3\n|  |        \\- ast                  100.0%    403.91    403.91      1    +4682.3  module_slot.py:1798\n|  \\- ast.catch_up_sync              49.0%  19337.95     19.37      1    +1689.5  worker_pool.py:1130\n|     \\- Worker/ast.catch_up_sync    99.9%  19318.58      0.00      0    +1464.8\n|        \\- Task                    100.0%  19318.58      0.00      0    +1464.8\n|           \\- ast.catch_up_sync    100.0%  19318.58  17761.80      1    +1464.8  module_slot.py:2279\n|              \\- Storage             8.1%   1556.77      0.00      0    +1306.4\n|                 |- WriteTx         99.4%   1546.95   1546.95      1    +1287.9  database.py:1657\n|                 |- Migrate          0.3%      5.27      5.27      1      +10.7  database.py:1447\n|                 |- Open             0.2%      3.09      3.09      1       +2.8  database.py:1443\n|                 \\- ReadSnap         0.1%      1.47      1.47      1       +4.9  database.py:1603\n|- Task                               1.3%    522.80      0.00      0     +378.5\n|  |- core.space.files               42.7%    223.16    221.59      1     +241.0  module_slot.py:2279"
+    },
+    "05_daemon_warm_list": {
+      "cmd": "yscb.py list",
+      "runs": 5,
+      "median_ms": 284.71,
+      "iqr_ms": 17.09,
+      "min_ms": 279.6,
+      "max_ms": 301.52,
+      "samples_ms": [
+        293.87,
+        301.52,
+        284.71,
+        281.6,
+        279.6
+      ],
+      "profile_excerpt": "Scope                    %Parent  Total ms   Self ms  Calls   Alloc KB  Callers\n-------------------------------------------------------------------------------\ncore.list                 100.0%    117.83      0.00      0       +6.5\n|- Bootstrap               92.9%    109.41      0.00      0       +0.6\n|  |- Launcher             99.9%    109.29    109.29      1       +0.0\n|  \\- OpenSession           0.1%      0.12      0.12      1       +0.6  entrypoint.py:1503\n\\- DaemonRPC                7.1%      8.42      0.00      0       +5.9\n   \\- Daemon/core.list    100.0%      8.42      0.00      0       +5.9\n      |- Task              98.9%      8.33      0.00      0       +6.4\n      |  \\- core.list     100.0%      8.33      8.33      1       +6.4  module_slot.py:2279\n      \\- Runtime            1.1%      0.09      0.00      0       -0.5\n         |- QuiesceWait    73.8%      0.07      0.07      2       -0.1  dispatcher.py:1013\n         \\- Route          26.2%      0.02      0.02      1       -0.4  dispatcher.py:1019"
+    },
+    "06_ast_grep_multi_warm": {
+      "cmd": "yscb.py ast grep SecurityTier TaskOutcome CheckFinding -s project/module_source",
+      "runs": 5,
+      "median_ms": 414.4,
+      "iqr_ms": 2.64,
+      "min_ms": 412.22,
+      "max_ms": 415.54,
+      "samples_ms": [
+        413.38,
+        412.22,
+        414.4,
+        415.34,
+        415.54
+      ],
+      "profile_excerpt": "Scope                             %Parent  Total ms   Self ms  Calls   Alloc KB  Callers\n----------------------------------------------------------------------------------------\nast.grep                           100.0%   1267.63      0.00      0     +817.9\n|- DaemonRPC                        91.2%   1156.18      0.00      0     +817.3\n|  \\- Daemon/ast.grep              100.0%   1156.18      0.00      0     +817.3\n|     |- WorkerStep                 75.7%    875.62      0.00      0     +582.7\n|     |  \\- ast.grep               100.0%    875.62      4.46      1     +582.7  worker_pool.py:1130\n|     |     \\- Worker/ast.grep      99.5%    871.16      0.00      0     +242.0\n|     |        \\- Task             100.0%    871.16      0.00      0     +242.0\n|     |           \\- ast.grep      100.0%    871.16    871.16      1     +242.0  module_slot.py:2279\n|     |- Task                       24.2%    279.58      0.00      0     +234.7\n|     |  |- core.space.files        78.5%    219.52    214.57      1     +229.0  module_slot.py:2279\n|     |  |  \\- Storage               2.3%      4.95      0.00      0     +140.3\n|     |  |     \\- ReadSnap         100.0%      4.95      4.95      1     +140.3  database.py:1603\n|     |  \\- core.space.scan         21.5%     60.06      1.95      1       +5.7  module_slot.py:2279\n|     |     \\- Space                96.8%     58.11      0.00      0       +3.9\n|     |        \\- Scan             100.0%     58.11      0.63      1       +3.9  scanner.py:619\n|     |           |- WalkFiles      94.7%     55.04     55.04      1     +137.7  scanner.py:644\n|     |           |- Storage         4.1%      2.35      0.00      0     +182.4\n|     |           |  \\- ReadSnap   100.0%      2.35      2.35      1     +182.4  database.py:1603\n|     |           \\- HashFiles       0.2%      0.10      0.10      1      +12.8  scanner.py:656\n|     \\- Runtime                     0.1%      0.99      0.00      0       -0.0\n|        |- LockWait                80.9%      0.80      0.80      1       -0.2  coordinator.py:518\n|        |- QuiesceWait             16.4%      0.16      0.16      4       +0.5  dispatcher.py:1013\n|        \\- Route                    2.6%      0.03      0.03      1       -0.4  dispatcher.py:1019"
+    },
+    "07_ast_refs_warm": {
+      "cmd": "yscb.py ast refs CheckFinding -s project/module_source",
+      "runs": 5,
+      "median_ms": 311.35,
+      "iqr_ms": 3.87,
+      "min_ms": 308.58,
+      "max_ms": 314.11,
+      "samples_ms": [
+        313.42,
+        311.35,
+        308.58,
+        314.11,
+        311.21
+      ],
+      "profile_excerpt": "Scope                                %Parent  Total ms   Self ms  Calls   Alloc KB  Callers\n-------------------------------------------------------------------------------------------\nast.refs                              100.0%    181.49      0.00      0     +497.5\n|- Bootstrap                           63.1%    114.45      0.00      0       +0.6\n|  |- Launcher                         99.9%    114.33    114.33      1       +0.0\n|  \\- OpenSession                       0.1%      0.12      0.12      1       +0.6  entrypoint.py:1503\n\\- DaemonRPC                           36.9%     67.04      0.00      0     +497.0\n   \\- Daemon/ast.refs                 100.0%     67.04      0.00      0     +497.0\n      |- WorkerStep                    97.4%     65.28      0.00      0     +493.4\n      |  \\- ast.refs                  100.0%     65.28      9.13      1     +493.4  worker_pool.py:1130\n      |     \\- Worker/ast.refs         86.0%     56.14      0.00      0     +242.0\n      |        \\- Task                100.0%     56.14      0.00      0     +242.0\n      |           \\- ast.refs         100.0%     56.14     37.08      1     +242.0  module_slot.py:2279\n      |              \\- Storage        34.0%     19.07      0.00      0     +138.5\n      |                 \\- ReadSnap   100.0%     19.07     19.07      2     +138.5  database.py:1603\n      |- Task                           2.4%      1.60      0.00      0       +3.6\n      |  \\- core.space.status         100.0%      1.60      1.27      1       +3.6  module_slot.py:2279\n      |     \\- Storage                 20.3%      0.33      0.00      0       +2.9\n      |        \\- ReadSnap            100.0%      0.33      0.33      1       +2.9  database.py:1603\n      \\- Runtime                        0.2%      0.16      0.00      0       -0.1\n         |- QuiesceWait                84.0%      0.13      0.13      3       +0.3  dispatcher.py:1013\n         \\- Route                      16.0%      0.03      0.03      1       -0.4  dispatcher.py:1019"
+    },
+    "08_ast_impact_warm": {
+      "cmd": "yscb.py ast impact AstStore -s project/module_source",
+      "runs": 5,
+      "median_ms": 291.33,
+      "iqr_ms": 7.7,
+      "min_ms": 286.85,
+      "max_ms": 300.29,
+      "samples_ms": [
+        292.36,
+        290.4,
+        291.33,
+        300.29,
+        286.85
+      ],
+      "profile_excerpt": "Scope                                %Parent  Total ms   Self ms  Calls   Alloc KB  Callers\n-------------------------------------------------------------------------------------------\nast.impact                            100.0%    144.49      0.00      0      +78.9\n|- Bootstrap                           77.5%    111.92      0.00      0       +0.6\n|  |- Launcher                         99.9%    111.79    111.79      1       +0.0\n|  \\- OpenSession                       0.1%      0.12      0.12      1       +0.6  entrypoint.py:1503\n\\- DaemonRPC                           22.5%     32.57      0.00      0      +78.3\n   \\- Daemon/ast.impact               100.0%     32.57      0.00      0      +78.3\n      |- WorkerStep                    94.6%     30.81      0.00      0      +75.6\n      |  \\- ast.impact                100.0%     30.81      3.76      1      +75.6  worker_pool.py:1130\n      |     \\- Worker/ast.impact       87.8%     27.05      0.00      0      +42.4\n      |        \\- Task                100.0%     27.05      0.00      0      +42.4\n      |           \\- ast.impact       100.0%     27.05     24.09      1      +42.4  module_slot.py:2279\n      |              \\- Storage        10.9%      2.96      0.00      0      +22.9\n      |                 \\- ReadSnap   100.0%      2.96      2.96      2      +22.9  database.py:1603\n      |- Task                           4.9%      1.61      0.00      0       +2.8\n      |  \\- core.space.status         100.0%      1.61      1.30      1       +2.8  module_slot.py:2279\n      |     \\- Storage                 19.3%      0.31      0.00      0       +2.0\n      |        \\- ReadSnap            100.0%      0.31      0.31      1       +2.0  database.py:1603\n      \\- Runtime                        0.5%      0.16      0.00      0       -0.1\n         |- QuiesceWait                83.3%      0.13      0.13      3       +0.3  dispatcher.py:1013\n         \\- Route                      16.7%      0.03      0.03      1       -0.4  dispatcher.py:1019"
+    },
+    "09_kdb_docs_check_warm": {
+      "cmd": "yscb.py kdb docs check --strict",
+      "runs": 5,
+      "median_ms": 494.54,
+      "iqr_ms": 22.59,
+      "min_ms": 475.51,
+      "max_ms": 509.7,
+      "samples_ms": [
+        494.54,
+        503.26,
+        475.51,
+        509.7,
+        492.28
+      ],
+      "profile_excerpt": "Scope                                          %Parent  Total ms   Self ms  Calls   Alloc KB  Callers\n-----------------------------------------------------------------------------------------------------\nknowledge-db.docs_check                         100.0%   1357.32      0.00      0    +2747.0\n|- DaemonRPC                                     92.0%   1248.29      0.00      0    +2746.4\n|  \\- Daemon/knowledge-db.docs_check            100.0%   1248.29      0.00      0    +2746.4\n|     |- Task                                    99.3%   1240.10      0.00      0    +2741.6\n|     |  |- knowledge-db.docs_check              87.5%   1085.63    505.75      1    +2687.1  module_slot.py:2279\n|     |  |  |- WorkerStep                        45.2%    490.41      0.00      0    +3131.8\n|     |  |  |  |- ast.catch_up_sync              43.5%    213.42      3.28      1     +142.4  worker_pool.py:1130\n|     |  |  |  |  \\- Worker/ast.catch_up_sync    98.5%    210.14      0.00      0      +19.9\n|     |  |  |  |     \\- Task                    100.0%    210.14      0.00      0      +19.9\n|     |  |  |  |        \\- ast.catch_up_sync    100.0%    210.14    209.59      1      +19.9  module_slot.py:2279\n|     |  |  |  |           \\- Storage             0.3%      0.55      0.00      0       +4.2\n|     |  |  |  |              \\- ReadSnap       100.0%      0.55      0.55      2       +4.2  database.py:1603\n|     |  |  |  |- ast.query_nodes                39.5%    193.85     43.81      1    +3583.6  worker_pool.py:1130\n|     |  |  |  |  \\- Worker/ast.query_nodes      77.4%    150.04      0.00      0    +1783.6\n|     |  |  |  |     \\- Task                    100.0%    150.04      0.00      0    +1783.6\n|     |  |  |  |        \\- ast.query_nodes      100.0%    150.04    111.80      1    +1783.6  module_slot.py:2279\n|     |  |  |  |           \\- Storage            25.5%     38.24      0.00      0     +988.2\n|     |  |  |  |              \\- ReadSnap       100.0%     38.24     38.24      2     +988.2  database.py:1603\n|     |  |  |  \\- ast.resolve                    17.0%     83.14      9.71      1     -594.2  worker_pool.py:1130\n|     |  |  |     \\- Worker/ast.resolve          88.3%     73.43      0.00      0     +253.7\n|     |  |  |        \\- Task                    100.0%     73.43      0.00      0     +253.7\n|     |  |  |           \\- ast.resolve          100.0%     73.43     65.16      1     +253.7  module_slot.py:2279\n|     |  |  |              \\- Storage            11.3%      8.27      0.00      0     +152.3"
+    },
+    "10_aw_compile_warm": {
+      "cmd": "yscb.py aw compile",
+      "runs": 5,
+      "median_ms": 292.27,
+      "iqr_ms": 10.55,
+      "min_ms": 284.93,
+      "max_ms": 299.5,
+      "samples_ms": [
+        286.78,
+        293.32,
+        292.27,
+        284.93,
+        299.5
+      ],
+      "profile_excerpt": "Scope                                     %Parent  Total ms   Self ms  Calls   Alloc KB  Callers\n------------------------------------------------------------------------------------------------\nagents-workflow.compile_cmd                100.0%    169.09      0.00      0      +23.1\n|- Bootstrap                                66.4%    112.24      0.00      0       +0.6\n|  |- Launcher                              99.9%    112.12    112.12      1       +0.0\n|  \\- OpenSession                            0.1%      0.12      0.12      1       +0.6  entrypoint.py:1503\n\\- DaemonRPC                                33.6%     56.84      0.00      0      +22.5\n   \\- Daemon/agents-workflow.compile_cmd   100.0%     56.84      0.00      0      +22.5\n      |- Task                               99.7%     56.70      0.00      0      +23.0\n      |  \\- agents-workflow.compile_cmd    100.0%     56.70     53.24      1      +23.0  module_slot.py:2279\n      |     |- Task                          6.0%      3.42      0.00      0       +3.8\n      |     |  \\- core.config.inspect      100.0%      3.42      3.42      1       +3.8  module_slot.py:2279\n      |     \\- Runtime                       0.1%      0.05      0.00      0       -0.4\n      |        \\- QuiesceWait              100.0%      0.05      0.05      1       -0.4  dispatcher.py:2009\n      \\- Runtime                             0.3%      0.14      0.00      0       -0.5\n         |- QuiesceWait                     78.0%      0.11      0.11      2       -0.1  dispatcher.py:1013\n         \\- Route                           22.0%      0.03      0.03      1       -0.4  dispatcher.py:1019"
+    }
+  }
+}
