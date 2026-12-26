@@ -25,8 +25,6 @@ _INT_RE: Final[re.Pattern[str]] = re.compile(r"-?[0-9]+")
 
 @dataclass(frozen=True, slots=True)
 class _RawMarker:
-    raw_name: str
-    base_name: str
     clause: Optional[str]
     start_char: int
     end_char: int
@@ -352,7 +350,7 @@ def parse_macro_invocations(
                     active_span = (sp_name, sp_spec, is_shield, sp_depth - 1, sp_markers)
                     continue
                 is_st, st_s, st_e = _standalone_bounds(text, start_c, end_c)
-                end_m = _RawMarker(raw_name, sp_name, "end", start_c, end_c, line_no, m_args, m_kwargs, st_s, st_e, is_st)
+                end_m = _RawMarker("end", start_c, end_c, line_no, m_args, m_kwargs, st_s, st_e, is_st)
                 if not is_shield:
                     beg_m = sp_markers[0]
                     raw_body = _extract_body_slice(text, beg_m, end_m)
@@ -422,7 +420,7 @@ def parse_macro_invocations(
                     continue
                 pos = end_c
                 is_st, st_s, st_e = _standalone_bounds(text, start_c, end_c)
-                cur_m = _RawMarker(raw_name, sp_name, clause, start_c, end_c, line_no, m_args, m_kwargs, st_s, st_e, is_st)
+                cur_m = _RawMarker(clause, start_c, end_c, line_no, m_args, m_kwargs, st_s, st_e, is_st)
                 if clause == "begin":
                     active_span = (sp_name, sp_spec, is_shield, sp_depth + 1, sp_markers)
                 elif clause == "end":
@@ -534,7 +532,7 @@ def parse_macro_invocations(
                 if p_err is not None:
                     diags.append(p_err)
             is_st, st_s, st_e = _standalone_bounds(text, start_c, end_c)
-            beg_m = _RawMarker(raw_name, base_name, "begin", start_c, end_c, line_no, m_args, m_kwargs, st_s, st_e, is_st)
+            beg_m = _RawMarker("begin", start_c, end_c, line_no, m_args, m_kwargs, st_s, st_e, is_st)
             active_span = (base_name, spec, is_shield_only, 1, [beg_m])
             continue
 

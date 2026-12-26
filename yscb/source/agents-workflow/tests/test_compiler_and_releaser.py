@@ -552,6 +552,24 @@ class TestMacroParserLogic(LogicalTestFixture):
             self.assertFalse(any(".tmpl.md.tmpl.md" in it for it in tmpl_out.items), tmpl_out.items)
             self.assertTrue(any("template://CustomTmpl.tmpl.md " in it for it in tmpl_out.items), tmpl_out.items)
 
+    def test_w8_non_cacheable_release_bypasses_short_circuit(self) -> None:
+        """Verify W8-BUG-04: release_manifest with non_cacheable=True never short-circuits."""
+        from yscb.agents_workflow.sdk import AwConfig
+        from agents_workflow.compiler import _LoadedPackagingState
+        from agents_workflow.releaser import _MANIFEST_SCHEMA_VERSION, _try_short_circuit_release
+
+        empty_state = _LoadedPackagingState({}, {}, {}, {}, (), (), {}, {})
+        prev_doc = {
+            "schema_version": _MANIFEST_SCHEMA_VERSION,
+            "non_cacheable": True,
+            "source_fingerprint": "fp",
+            "config_fingerprints": {},
+            "files": {},
+            "source_files": {},
+            "active_targets": ["antigravity"],
+        }
+        self.assertIsNone(_try_short_circuit_release(None, AwConfig(), empty_state, prev_doc))  # type: ignore[arg-type]
+
 
 class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
     """End-to-end sandbox tests for 2-stage compilation, multi-host release, soft-unmerge, and gates."""

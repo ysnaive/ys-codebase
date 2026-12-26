@@ -114,6 +114,7 @@ class CompiledWorkspaceBundle:
     skill_descriptions: Mapping[str, str] = field(default_factory=dict)
     included_uris: tuple[str, ...] = ()
     config_fingerprints: Mapping[str, str] = field(default_factory=dict)
+    non_cacheable: bool = False
 
 
 _REGION_PRIORITY: Final[dict[str, int]] = {
@@ -1179,6 +1180,8 @@ def _compile_and_store_cached(
             donor_overlay=donor_overlay,
             recorded_configs=recorded_configs,
         )
+    if dep_rec.non_cacheable:
+        bundle = replace(bundle, non_cacheable=True)
     if compile_cache is not None and cache_key and not dep_rec.non_cacheable:
         if len(compile_cache.entries) >= _COMPILE_CACHE_MAX_ENTRIES and cache_key not in compile_cache.entries:
             compile_cache.entries.pop(next(iter(compile_cache.entries)))

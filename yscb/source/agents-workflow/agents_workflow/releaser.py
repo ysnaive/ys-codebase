@@ -361,6 +361,8 @@ def _try_short_circuit_release(
 ) -> Optional[ReleaseReport]:
     if prev_doc.get("schema_version") != _MANIFEST_SCHEMA_VERSION:
         return None
+    if prev_doc.get("non_cacheable") is True:
+        return None
     prev_fp = prev_doc.get("source_fingerprint")
     prev_files = prev_doc.get("files")
     prev_sources = prev_doc.get("source_files")
@@ -621,6 +623,7 @@ def materialize_workspace_bundle(
             "written_at_ns": time.time_ns(),
             "source_fingerprint": source_fp,
             "config_fingerprints": dict(bundle.config_fingerprints),
+            "non_cacheable": bundle.non_cacheable,
             "included_uris": list(bundle.included_uris),
             "warnings": list(warnings),
             "active_targets": list(bundle.active_targets),

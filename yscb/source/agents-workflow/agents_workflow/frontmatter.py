@@ -23,12 +23,11 @@ class ParsedFrontmatter:
     """Parsed frontmatter dictionary plus exact byte/char boundaries for lossless editing."""
 
     fields: Mapping[str, object]
-    body_start_index: int
     name_line_span: Optional[tuple[int, int]]
 
 
-def _find_frontmatter_block(text: str) -> Optional[tuple[int, int, int]]:
-    """Return (content_start, content_end, body_start) character offsets if text starts with --- block."""
+def _find_frontmatter_block(text: str) -> Optional[tuple[int, int]]:
+    """Return (content_start, content_end) character offsets if text starts with --- block."""
     if not text.startswith("---"):
         return None
     lines = text.splitlines(keepends=True)
@@ -39,7 +38,7 @@ def _find_frontmatter_block(text: str) -> Optional[tuple[int, int, int]]:
     for idx in range(1, len(lines)):
         raw_line = lines[idx]
         if _DELIM_LINE_RE.match(raw_line.rstrip("\r\n")) is not None:
-            return (content_start, pos, pos + len(raw_line))
+            return (content_start, pos)
         pos += len(raw_line)
     return None
 
@@ -111,7 +110,7 @@ def parse_frontmatter(text: str) -> ParsedFrontmatter:
     bounds = _find_frontmatter_block(text)
     if bounds is None:
         raise ValueError("Missing or unclosed YAML frontmatter '---' delimiters.")
-    c_start, c_end, body_start = bounds
+    c_start, c_end = bounds
     block_text = text[c_start:c_end]
     lines = block_text.splitlines(keepends=True)
 
@@ -168,7 +167,7 @@ def parse_frontmatter(text: str) -> ParsedFrontmatter:
         char_pos = line_end
         idx += 1
 
-    return ParsedFrontmatter(fields=fields, body_start_index=body_start, name_line_span=name_line_span)
+    return ParsedFrontmatter(fields=fields, name_line_span=name_line_span)
 
 
 def rewrite_frontmatter_name(text: str, new_name: str) -> str:

@@ -1104,6 +1104,45 @@ def _save_py_audit_disk_cache(
         pass
 
 
+def _lookup_py_audit_cache(
+    cache_key: tuple[object, ...],
+    py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]],
+    py_audit_disk_cache: Optional[dict[str, tuple[CheckFinding, ...]]],
+) -> tuple[Optional[tuple[CheckFinding, ...]], Optional[str]]:
+    """依序查詢記憶體與磁碟 Python AST 稽核快取，命中磁碟時回填記憶體並回傳 (findings, disk_key)。"""
+    cached = py_audit_cache.get(cache_key) if py_audit_cache is not None else None
+    disk_key: Optional[str] = None
+    if cached is None and py_audit_disk_cache is not None:
+        disk_key = _py_audit_disk_key(cache_key)
+        cached = py_audit_disk_cache.get(disk_key)
+        if cached is not None and py_audit_cache is not None:
+            if len(py_audit_cache) >= _PY_AUDIT_CACHE_MAX_ENTRIES:
+                py_audit_cache.clear()
+            py_audit_cache[cache_key] = cached
+    return (cached, disk_key)
+
+
+def _store_py_audit_cache(
+    cache_key: tuple[object, ...],
+    disk_key: Optional[str],
+    findings_tuple: tuple[CheckFinding, ...],
+    py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]],
+    py_audit_disk_cache: Optional[dict[str, tuple[CheckFinding, ...]]],
+    py_audit_disk_dirty: Optional[list[bool]],
+) -> None:
+    """寫回記憶體與磁碟 Python AST 稽核快取並在異動時標記 dirty。"""
+    if py_audit_cache is not None:
+        if len(py_audit_cache) >= _PY_AUDIT_CACHE_MAX_ENTRIES:
+            py_audit_cache.clear()
+        py_audit_cache[cache_key] = findings_tuple
+    if py_audit_disk_cache is not None:
+        eff_disk_key = disk_key if disk_key is not None else _py_audit_disk_key(cache_key)
+        if py_audit_disk_cache.get(eff_disk_key) != findings_tuple:
+            py_audit_disk_cache[eff_disk_key] = findings_tuple
+            if py_audit_disk_dirty is not None:
+                py_audit_disk_dirty[0] = True
+
+
 def check_single_module(
     ctx: TaskContext,
     mod_id: str,
@@ -1308,14 +1347,7 @@ def check_single_module(
                     sibling_pkgs,
                     declared_pip_pkgs,
                 )
-            cached_findings = py_audit_cache.get(cache_key) if py_audit_cache is not None else None
-            if cached_findings is None and py_audit_disk_cache is not None:
-                disk_key = _py_audit_disk_key(cache_key)
-                cached_findings = py_audit_disk_cache.get(disk_key)
-                if cached_findings is not None and py_audit_cache is not None:
-                    if len(py_audit_cache) >= _PY_AUDIT_CACHE_MAX_ENTRIES:
-                        py_audit_cache.clear()
-                    py_audit_cache[cache_key] = cached_findings
+            cached_findings, disk_key = _lookup_py_audit_cache(cache_key, py_audit_cache, py_audit_disk_cache)
             if cached_findings is not None:
                 for finding in cached_findings:
                     _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
@@ -1352,17 +1384,14 @@ def check_single_module(
                 )
                 file_findings.extend(audit_python_source(raw_text, tree, audit_ctx))
         if cache_key is not None:
-            findings_tuple = tuple(file_findings)
-            if py_audit_cache is not None:
-                if len(py_audit_cache) >= _PY_AUDIT_CACHE_MAX_ENTRIES:
-                    py_audit_cache.clear()
-                py_audit_cache[cache_key] = findings_tuple
-            if py_audit_disk_cache is not None:
-                eff_disk_key = disk_key if disk_key is not None else _py_audit_disk_key(cache_key)
-                if py_audit_disk_cache.get(eff_disk_key) != findings_tuple:
-                    py_audit_disk_cache[eff_disk_key] = findings_tuple
-                    if py_audit_disk_dirty is not None:
-                        py_audit_disk_dirty[0] = True
+            _store_py_audit_cache(
+                cache_key,
+                disk_key,
+                tuple(file_findings),
+                py_audit_cache,
+                py_audit_disk_cache,
+                py_audit_disk_dirty,
+            )
         for finding in file_findings:
             _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
 
@@ -1460,15 +1489,7 @@ def check_workspace_launcher(
         if py_audit_cache is not None or py_audit_disk_cache is not None:
             content_digest = hashlib.sha256(raw_bytes).hexdigest()
             cache_key = ("__workspace_launcher__", display_path, full_launcher_audit, content_digest)
-            if py_audit_cache is not None:
-                cached_findings = py_audit_cache.get(cache_key)
-            if cached_findings is None and py_audit_disk_cache is not None:
-                disk_key = _py_audit_disk_key(cache_key)
-                cached_findings = py_audit_disk_cache.get(disk_key)
-                if cached_findings is not None and py_audit_cache is not None:
-                    if len(py_audit_cache) >= _PY_AUDIT_CACHE_MAX_ENTRIES:
-                        py_audit_cache.clear()
-                    py_audit_cache[cache_key] = cached_findings
+            cached_findings, disk_key = _lookup_py_audit_cache(cache_key, py_audit_cache, py_audit_disk_cache)
         if cached_findings is not None:
             file_findings = list(cached_findings)
         else:
@@ -1480,17 +1501,14 @@ def check_workspace_launcher(
                 else:
                     file_findings.extend(check_py311_fstring_compat(raw_text, tree))
             if cache_key is not None:
-                findings_tuple = tuple(file_findings)
-                if py_audit_cache is not None:
-                    if len(py_audit_cache) >= _PY_AUDIT_CACHE_MAX_ENTRIES:
-                        py_audit_cache.clear()
-                    py_audit_cache[cache_key] = findings_tuple
-                if py_audit_disk_cache is not None:
-                    eff_disk_key = disk_key if disk_key is not None else _py_audit_disk_key(cache_key)
-                    if py_audit_disk_cache.get(eff_disk_key) != findings_tuple:
-                        py_audit_disk_cache[eff_disk_key] = findings_tuple
-                        if py_audit_disk_dirty is not None:
-                            py_audit_disk_dirty[0] = True
+                _store_py_audit_cache(
+                    cache_key,
+                    disk_key,
+                    tuple(file_findings),
+                    py_audit_cache,
+                    py_audit_disk_cache,
+                    py_audit_disk_dirty,
+                )
         for finding in file_findings:
             _emit_finding(
                 finding,
