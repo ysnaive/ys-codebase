@@ -906,14 +906,36 @@ class KnowledgeDbModule(Module):
                 ),
             )
 
-        report = run_docs_check(
-            ctx,
-            repo,
-            path_prefix=None,
-            strict=False,
-            stamp_watermark=False,
-            max_rendered_issues=cfg.max_rendered_issues,
-        )
+        cached_entry = self._docs_check_cache.get(((), False, cfg.max_rendered_issues))
+        cache_hit = False
+        if cached_entry is not None and ctx.vfs is not None:
+            kdb_db_gen = repo.read_committed_gen()
+            space_ids = tuple(sp.space_id for sp in effective_spaces)
+            space_merkles = tuple(sorted(sync_res.space_merkles.items()))
+            with prof_scope(ctx, "Kdb/DocsCheckCacheProbe"):
+                cache_hit = revalidate_docs_check_cache_entry(
+                    ctx.vfs,
+                    cached_entry,
+                    ast_gen=sync_res.acked_ast_generation,
+                    kdb_db_gen=kdb_db_gen,
+                    ast_sync_ok=sync_res.ast_sync_ok,
+                    ast_relink_mode=sync_res.ast_relink_mode,
+                    ast_total_symbols=sync_res.ast_total_symbols,
+                    ast_total_edges=sync_res.ast_total_edges,
+                    space_ids=space_ids,
+                    space_merkles=space_merkles,
+                )
+        if cached_entry is not None and cache_hit:
+            report = cached_entry.report
+        else:
+            report = run_docs_check(
+                ctx,
+                repo,
+                path_prefix=None,
+                strict=False,
+                stamp_watermark=False,
+                max_rendered_issues=cfg.max_rendered_issues,
+            )
         report = _run_enabled_checkers_and_merge(
             ctx,
             repo,

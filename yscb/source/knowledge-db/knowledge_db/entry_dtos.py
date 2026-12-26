@@ -40,14 +40,22 @@ except ImportError:
         line: Optional[int] = None
 
     @dataclass(frozen=True, slots=True)
+    class _FallbackStepOutputSpec:
+        path: str
+        template: Optional[str] = None
+        description: str = ""
+
+    @dataclass(frozen=True, slots=True)
     class _FallbackPlanGateRequest:
         plan_dir: str
         instance_id: str
         step_id: str
         param: Optional[str] = None
-        instance_key: Optional[str] = None
+        outputs: tuple[_FallbackStepOutputSpec, ...] = ()
         ledger_steps: tuple[_FallbackLedgerStepSnapshot, ...] = ()
+        instance_key: Optional[str] = None
         prior_state: Literal["pending", "active", "passed"] = "active"
+        auto: bool = False
 
     @dataclass(frozen=True, slots=True)
     class _FallbackPlanGateResult:

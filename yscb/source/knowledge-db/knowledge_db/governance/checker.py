@@ -715,6 +715,27 @@ def _validate_single_doc(
     return issues
 
 
+def _resolve_link_path_with_unquote(
+    vfs: ScopedVfs,
+    doc_path: str,
+    path_part: str,
+    vfs_exists_cache: dict[str, bool],
+) -> tuple[Optional[str], bool, bool]:
+    """Resolve relative link path_part against doc_path, falling back to URL-decoded path when missing."""
+    resolved = _normalize_rel_path(doc_path, path_part)
+    if resolved is not None and _vfs_exists_safe(vfs, _to_vfs_uri(resolved), vfs_exists_cache):
+        return (resolved, True, False)
+    if "%" in path_part:
+        decoded = unquote(path_part)
+        if decoded != path_part:
+            if _is_host_absolute(decoded, ""):
+                return (None, False, True)
+            dec_resolved = _normalize_rel_path(doc_path, decoded)
+            if dec_resolved is not None and _vfs_exists_safe(vfs, _to_vfs_uri(dec_resolved), vfs_exists_cache):
+                return (dec_resolved, True, False)
+    return (resolved, False, False)
+
+
 def _validate_doc_links_and_members(
     ctx: TaskContext,
     doc: ManagedDocRow,
@@ -750,7 +771,21 @@ def _validate_doc_links_and_members(
             return
 
         path_part, has_hash, anchor = raw_target.partition("#")
-        resolved = _normalize_rel_path(doc.file_path, path_part)
+        resolved, target_exists, decoded_is_abs = _resolve_link_path_with_unquote(
+            ctx.vfs, doc.file_path, path_part, vfs_exists_cache
+        )
+        if decoded_is_abs:
+            issues.append(
+                DocValidationIssue(
+                    file_path=doc.file_path,
+                    line=line_no,
+                    category=DocCheckCategory.D3_BROKEN_LINK_OR_ANCHOR,
+                    severity=DocIssueSeverity.ERROR,
+                    message=f"連結禁止使用主機絕對路徑或 file:///: '{snippet or raw_target}'",
+                    fix_hint="請改用相對於當前文檔的相對路徑（不含 file:/// 或主機絕對前綴）。",
+                )
+            )
+            return
         if resolved is None:
             issues.append(
                 DocValidationIssue(
@@ -764,8 +799,7 @@ def _validate_doc_links_and_members(
             )
             return
 
-        uri = _to_vfs_uri(resolved)
-        if not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
+        if not target_exists:
             issues.append(
                 DocValidationIssue(
                     file_path=doc.file_path,
@@ -874,14 +908,15 @@ def _collect_doc_anchor_files(
         path_part, has_hash, anchor = raw_target.partition("#")
         if not (has_hash and anchor):
             return
-        resolved = _normalize_rel_path(doc_path, path_part)
-        if resolved is None or "://" in resolved:
+        resolved, target_exists, decoded_is_abs = _resolve_link_path_with_unquote(
+            ctx.vfs, doc_path, path_part, vfs_exists_cache
+        )
+        if decoded_is_abs or not target_exists or resolved is None or "://" in resolved:
             return
         ext = _posix_ext_lower(resolved)
         if ext in _MD_EXTS or _LINE_ANCHOR_RE.match(anchor):
             return
-        if _vfs_exists_safe(ctx.vfs, _to_vfs_uri(resolved), vfs_exists_cache):
-            _add(resolved)
+        _add(resolved)
 
     for doc in managed_rows:
         if doc.status in ("deprecated", "archived"):
