@@ -22,6 +22,8 @@
 | **DA-09** | Public SDK 擴展 (`W3-P6 Part 1`) | `yscb.ast.sdk.SyncOutput`（回報已掃描空間集） | `kdb docs check` 觸發 `AST_CATCH_UP_SYNC_REF` 後無法得知 AST 已掃描哪些空間，仍須重掃文檔空間 (~15-20ms) | 若無 `SyncOutput` 明確回報已掃空間，跳過 `ctx.spaces.scan` 會漏掃 KDB 獨有空間 | 中低收益（-15~20ms）；建議與 `DA-08` 一併納入後續 AST SDK 擴容評估 |
 | **DA-10** | 孤立內部模組清理 (`W5-H-02`) | `agents-workflow/agents_workflow/_byte_patch.py` | 68 行生產碼在全倉 0 生產呼叫者，僅由孤立單測 `test_foundation_and_markdown.py:41-61` 與 `docs/agents-workflow/compiler.md:13` 引用 | 移除須同步刪除既有單測（觸及本閉環測試斷言不變性紅線） | 零效能收益；建議後續常規維護移除並同步清理孤立單測與文檔 frontmatter |
 | **DA-11** | Public SDK 擴展 (`W7-P-Obs`) | `core.surface.sdk.TaskContext` / `ast_engine/parsers/treesitter_driver.py` | 2-thread 平行化 `TreeSitterDriver.parse_file`（利用 `py-tree-sitter` C 層釋放 GIL 與既有 thread-local parser）實測 `2950.8 -> 2427.1ms`（`-523.7ms / -8.6%`） | `dev/ast_rules.py:928-975`（`FORBIDDEN_UNMANAGED_THREAD`）禁業務模組自建執行緒，須由 Core SDK 新增託管平行執行原語 | 中高效益（`04_ast_cold_index` 再降 ~8.6%）；建議未來 SDK 擴容評估 |
+| **DA-12** | 跨子包微克隆 (`W17-H-01`/`W17-H-02`) | `config/matrix.py`↔`cli/entrypoint.py`、`bootstrap/lazy_sessions.py`↔`cli/fast_session.py` | `.modules/` 漂移掃描（~65L，manifest 讀寫具微差）與 `try_fast_hot_invoke` 守門（扣除共用 RPC 後實質重疊 ~25L，flight/config 分支語意不同） | `test_core_architecture.py:1621-1635` 強制跨子包共用須擴充 `core.metadata.config.__all__` / `core.surface.cli.__all__` 公開門面 | 零效能收益 vs 擴張公開門面表面積，建議維持現狀 |
+| **DA-13** | 孤立私有轉發 (`W17-H-03`) | `dev/testing/worker.py:265-268` (`_case_matches_filter`) | 1 行私有薄轉發至 `match_filter_expr`，全倉生產碼 0 引用，僅由 `dev/tests/test_testing_kit.py:398,403,410` 單測直接引用 | 物理移除須同步修改既有單元測試斷言（觸及本閉環測試斷言不變性紅線，性質同 `DA-10`） | 零效能收益；建議後續常規維護移除並改測 `match_filter_expr` |
 
 ---
 
@@ -92,3 +94,15 @@
 - **實測瓶頸證據**：Wave 7 盲審實測 2-thread 平行化 `TreeSitterDriver.parse_file`（`py-tree-sitter` C 層釋放 GIL + 既有 thread-local `GrammarRegistry.get_parser`）可使解析耗時 `2950.8 -> 2427.1ms`（`-523.7ms / -8.6%` on `04_ast_cold_index`）。
 - **為何觸及不變性（Exit B 依據）**：`dev/ast_rules.py:928-975`（`FORBIDDEN_UNMANAGED_THREAD`）明禁業務模組匯入 `concurrent.futures`/`threading.Thread`，須於 Core Public SDK 新增受控並發執行原語。
 - **建議後續處置**：若後續需進一步壓縮大型倉庫冷索引耗時，於 Core SDK 設計受控 worker map 原語時一併納入評估。
+
+### DA-12：Core 跨子包門面邊界重複輔助 (`W17-H-01` / `W17-H-02`)
+- **目標模組 / 符號**：`core/metadata/config/matrix.py:2291-2394`↔`core/surface/cli/entrypoint.py:1158-1220`；`core/surface/bootstrap/lazy_sessions.py:1082-1172`↔`core/surface/cli/fast_session.py:489-559`
+- **實測瓶頸證據**：兩組皆為跨子包內部輔助（第一組讀 manifest 嚴格度有微差；第二組 `external_flight_owner`/`FlightLogRouter` 與組態來源有差異，實質重疊約 25 行）。
+- **為何觸及不變性（Exit B 依據）**：`test_core_architecture.py:1621-1635` 強制跨子包符號匯入必須擴充目標子包公開 `__all__`。
+- **建議後續處置**：比照 `DA-06` 建議維持現狀，或於日後整併內部共用門面時再一併處理。
+
+### DA-13：零生產引用私有薄轉發 `dev/testing/worker.py::_case_matches_filter` (`W17-H-03`)
+- **目標模組 / 符號**：`yscb/source/dev/dev/testing/worker.py:265-268`
+- **實測瓶頸證據**：全倉生產碼 0 引用，僅 `yscb/source/dev/tests/test_testing_kit.py:398,403,410` 直接匯入斷言。
+- **為何觸及不變性（Exit B 依據）**：物理刪除須修改既有單測斷言，違反本閉環測試斷言不變性紅線（同 `DA-10`）。
+- **建議後續處置**：結案後於常規維護移除並將測試改指 `match_filter_expr`。

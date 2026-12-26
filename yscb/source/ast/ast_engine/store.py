@@ -252,6 +252,43 @@ def build_space_key_match(spaces: Sequence[str], col_expr: str = "space_key") ->
     return (" OR ".join(parts), tuple(params))
 
 
+def space_key_matches_targets(space_key: str, target_spaces: Sequence[str]) -> bool:
+    """Return True if normalized space_key matches any exact or '/name' union space target."""
+    norm_key = normalize_space_id(space_key)
+    for sp in target_spaces:
+        norm_t = normalize_space_id(sp)
+        if norm_key == norm_t:
+            return True
+        if norm_t.startswith("/") and norm_key.endswith(norm_t):
+            return True
+    return False
+
+
+def expand_union_target_spaces(
+    target_spaces: Sequence[str],
+    configured_spaces: Sequence[str],
+) -> tuple[str, ...]:
+    """Expand '/name' union targets to matching configured owned spaces unless '/name' is directly configured."""
+    cfg_norm = tuple(normalize_space_id(s) for s in configured_spaces)
+    cfg_set = frozenset(cfg_norm)
+    out: list[str] = []
+    seen: set[str] = set()
+    for sp in target_spaces:
+        norm = normalize_space_id(sp)
+        if norm.startswith("/") and norm not in cfg_set:
+            matched = [c for c in cfg_norm if c != norm and c.endswith(norm)]
+            if matched:
+                for m in matched:
+                    if m not in seen:
+                        seen.add(m)
+                        out.append(m)
+                continue
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return tuple(out)
+
+
 def build_space_filter_clause(
     spaces: Sequence[str],
     file_path_col: str,
@@ -836,6 +873,14 @@ class AstStore:
                     (*chunk, norm),
                 )
         return orphans
+
+    def list_matching_space_keys(self, tx: WriteTransaction, space_keys: Sequence[str]) -> tuple[str, ...]:
+        """Return all distinct file_spaces.space_key values matched by space_keys prior to clean_space."""
+        if not space_keys:
+            return ()
+        cond, params = build_space_key_match(space_keys, "space_key")
+        rows = tx.query_all(f"SELECT DISTINCT space_key FROM file_spaces WHERE {cond} ORDER BY space_key", params)
+        return tuple(str(r[0]) for r in rows if r and r[0])
 
     def clean_space(self, tx: WriteTransaction, space_keys: Sequence[str]) -> tuple[str, ...]:
         """Remove memberships for space_keys and delete files with 0 remaining file_spaces memberships."""

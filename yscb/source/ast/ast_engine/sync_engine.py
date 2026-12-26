@@ -27,7 +27,7 @@ from .models import (
     SyncInput,
     SyncOutput,
 )
-from .store import AstStore, build_space_key_match, graph_to_link_record
+from .store import AstStore, build_space_key_match, expand_union_target_spaces, graph_to_link_record
 
 _CONSUMER_ID: str = "ast"
 _META_CONFIG_HASH_KEY: str = "ast_config_hash"
@@ -468,7 +468,10 @@ def sync_index(
     t0 = time.monotonic()
     ctx.cancel_token.raise_if_cancelled()
     configured_spaces = normalize_space_ids((), fallback=registry.spaces or cfg.default_spaces)
-    target_spaces = normalize_space_ids(req.spaces, fallback=configured_spaces)
+    target_spaces = expand_union_target_spaces(
+        normalize_space_ids(req.spaces, fallback=configured_spaces),
+        configured_spaces,
+    )
     if not target_spaces:
         cur_gen = 0
         total_syms = 0

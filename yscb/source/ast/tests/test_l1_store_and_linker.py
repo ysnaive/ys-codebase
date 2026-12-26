@@ -2449,3 +2449,79 @@ class TestTrack8BStoreAndSync(WorkspaceTestFixture):
             self.assertTrue(all(e.status != ast_sdk.ResolutionStatus.RESOLVED for e in tr_del.edges))
             st_after = assert_outcome_ok(self, cli.call(ast_sdk.AST_STATUS_REF, ast_sdk.StatusInput()))
             self.assertEqual(st_after.total_files, s0.parsed_files - 1)
+
+    @requires(TestRequirement.ISOLATED_SANDBOX)
+    def test_w17_union_space_clean_and_sync_owned_space_parity(self) -> None:
+        """W17-BUG-01: clean -s /union resets owned space watermarks/cursors; sync -s /union --rebuild expands to owned space."""
+        from ast_engine.store import expand_union_target_spaces, space_key_matches_targets
+
+        # 1. Pure helper edge cases (direct union preserved, ad-hoc preserved, owned space expanded)
+        self.assertEqual(
+            expand_union_target_spaces(("/module_source",), ("project/module_source", "project/docs")),
+            ("project/module_source",),
+        )
+        self.assertEqual(
+            expand_union_target_spaces(("/module_source",), ("/module_source", "project/module_source")),
+            ("/module_source",),
+        )
+        self.assertEqual(
+            expand_union_target_spaces(("/adhoc",), ("project/module_source",)),
+            ("/adhoc",),
+        )
+        self.assertTrue(space_key_matches_targets("project/module_source", ("/module_source",)))
+        self.assertFalse(space_key_matches_targets("project/other_module_source", ("/module_source",)))
+
+        # 2. Live workspace with configured owned space 'project/source'
+        _configure_test_ast_space(self.sandbox.yscb_root)
+        src_dir = self.sandbox.project_dir / "src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        (src_dir / "w17_mod.py").write_text("class UnionCheck:\n    def ping(self) -> int:\n        return 42\n", encoding="utf-8", newline="\n")
+
+        with self.client() as cli:
+            s0 = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput(rebuild=True)))
+            self.assertGreaterEqual(s0.parsed_files, 1)
+            st0 = assert_outcome_ok(self, cli.call(ast_sdk.AST_STATUS_REF, ast_sdk.StatusInput()))
+            src_stat0 = next((s for s in st0.spaces if s.space_id == "project/source"), None)
+            self.assertIsNotNone(src_stat0)
+            assert src_stat0 is not None
+            self.assertGreaterEqual(src_stat0.file_count, 1)
+
+            # clean -s /source (union) MUST reset project/source watermark & cursor while keeping purged_spaces=("/source",)
+            cl = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_CLEAN_REF,
+                    ast_sdk.CleanInput(spaces=("/source",)),
+                    force_cold=True,
+                    approval_scope=frozenset({TaskId("ast.clean")}),
+                ),
+            )
+            self.assertEqual(cl.purged_spaces, ("/source",))
+
+            st_clean = assert_outcome_ok(self, cli.call(ast_sdk.AST_STATUS_REF, ast_sdk.StatusInput()))
+            self.assertTrue(st_clean.is_stale, "clean -s /source MUST mark project/source stale instead of silent empty!")
+
+            # Follow-up incremental sync MUST NOT noop; it must re-index project/source
+            s_rec = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput()))
+            self.assertNotEqual(s_rec.relink_mode, "noop")
+            self.assertGreaterEqual(s_rec.parsed_files, 1)
+
+            # sync -s /source --rebuild MUST expand to project/source so stats and owned-space queries stay populated
+            s_reb = assert_outcome_ok(
+                self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput(spaces=("/source",), rebuild=True))
+            )
+            self.assertGreaterEqual(s_reb.parsed_files, 1)
+            st_reb = assert_outcome_ok(self, cli.call(ast_sdk.AST_STATUS_REF, ast_sdk.StatusInput()))
+            src_stat_reb = next((s for s in st_reb.spaces if s.space_id == "project/source"), None)
+            self.assertIsNotNone(src_stat_reb)
+            assert src_stat_reb is not None
+            self.assertGreaterEqual(src_stat_reb.file_count, 1)
+            self.assertGreaterEqual(src_stat_reb.symbol_count, 2)
+            q_owned = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_QUERY_NODES_REF,
+                    ast_sdk.QueryNodesInput(spaces=("project/source",)),
+                ),
+            )
+            self.assertTrue(any(n.name == "UnionCheck" for n in q_owned.nodes))

@@ -59,7 +59,15 @@ from .models import (
 )
 from .selector import SYMBOL_SELECT_COLS, resolve_selectors, row_to_symbol_node, strip_dot_slash
 from .slicer import matches_outline_filter_values
-from .store import DB_URI, SQLITE_IN_CHUNK_SIZE, AstStore, build_space_filter_clause, decode_detail_json, iter_chunks
+from .store import (
+    DB_URI,
+    SQLITE_IN_CHUNK_SIZE,
+    AstStore,
+    build_space_filter_clause,
+    decode_detail_json,
+    iter_chunks,
+    space_key_matches_targets,
+)
 from .sync_engine import (
     _META_CONFIG_HASH_KEY,
     _read_space_dirty_counts,
@@ -1400,9 +1408,19 @@ class AstService:
         target_spaces = normalize_space_ids(req.spaces, fallback=all_spaces)
         ast_gen = 0
         deleted_files: tuple[str, ...] = ()
+        reset_candidates: list[str] = [sp for sp in all_spaces if space_key_matches_targets(sp, target_spaces)]
+        reset_candidates.extend(target_spaces)
         if self._store.db_exists(ctx.vfs):
             db = self._store.get_or_open()
+            with db.read_snapshot() as r_wm:
+                for wm_key in r_wm.list_watermarks():
+                    if wm_key.startswith("space_gen:"):
+                        wm_sp = wm_key[len("space_gen:") :]
+                        if wm_sp and space_key_matches_targets(wm_sp, target_spaces):
+                            reset_candidates.append(wm_sp)
             with db.write_transaction(cancel_token=ctx.cancel_token) as tx:
+                matched_db_spaces = self._store.list_matching_space_keys(tx, target_spaces)
+                reset_spaces = tuple(dict.fromkeys((*matched_db_spaces, *reset_candidates)))
                 deleted_files = self._store.clean_space(tx, target_spaces)
                 if deleted_files:
                     all_records, prev_fps = self._store.load_link_projections(tx)
@@ -1417,11 +1435,13 @@ class AstService:
                     else:
                         self._store.write_folded_and_bindings(tx, (), ())
                         tx.execute("DELETE FROM edges")
-                for sp_id in target_spaces:
+                for sp_id in reset_spaces:
                     tx.set_watermark(f"space_gen:{sp_id}", "0")
                 ast_gen = int(tx.mark_generation_bumped().value)
                 self._store.save_status_stats_cache(tx, ast_gen)
-        for sp_id in target_spaces:
+        else:
+            reset_spaces = tuple(dict.fromkeys(reset_candidates))
+        for sp_id in reset_spaces:
             try:
                 ctx.spaces.reset_cursor(sp_id, consumer=_CONSUMER_ID)
             except YscbError:
