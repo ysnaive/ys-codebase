@@ -43,10 +43,13 @@ __all__ = [
     "run_target_list",
     "run_target_mutate",
 ]
+from .affix import resolve_effective_skill_names
 from .builtins_macros import BuiltinMacroContext, _CoreSystemViewWire
 from .compiler import (
     _load_locale_key_sets,
     _load_packaging_state,
+    _standard_output_name,
+    _template_output_name,
     compile_workspace_bundle,
 )
 from .markdown_verifier import _display_uri_rel_to_project
@@ -76,7 +79,14 @@ def build_standalone_macro_context(ctx: TaskContext) -> BuiltinMacroContext:
     state = _load_packaging_state(ctx)
     def_keys, dialect_keys, _diags = _load_locale_key_sets(ctx, state.targets, aw_cfg.release_targets)
     all_skills = frozenset(state.skills.keys())
-    eff_names = {sid: sid for sid in all_skills}
+    try:
+        eff_names = resolve_effective_skill_names(
+            {sid: spec.apply_affix for sid, spec in state.skills.items()},
+            prefix=aw_cfg.skill_prefix,
+            postfix=aw_cfg.skill_postfix,
+        )
+    except ValueError:
+        eff_names = {sid: sid for sid in all_skills}
     return BuiltinMacroContext(
         ctx=ctx,
         aw_config=aw_cfg,
@@ -235,13 +245,13 @@ def run_aw_list(ctx: TaskContext, req: AwListInput) -> AwListOutput:
         )
     if cat == "standards":
         items = tuple(
-            f"{k} -> {_display_uri_rel_to_project(ctx, SemanticUri('standard', f'{k}.md'))} (src: {v.source})"
+            f"{k} -> {_display_uri_rel_to_project(ctx, SemanticUri('standard', _standard_output_name(k, v)))} (src: {v.source})"
             for k, v in sorted(state.standards.items())
         )
         return AwListOutput("standards", items, {"standards": sorted(state.standards.keys())})
     if cat == "templates":
         items = tuple(
-            f"{k} -> {_display_uri_rel_to_project(ctx, SemanticUri('template', f'{k}.tmpl.md'))} (src: {v.source})"
+            f"{k} -> {_display_uri_rel_to_project(ctx, SemanticUri('template', _template_output_name(k, v)))} (src: {v.source})"
             for k, v in sorted(state.templates.items())
         )
         return AwListOutput("templates", items, {"templates": sorted(state.templates.keys())})

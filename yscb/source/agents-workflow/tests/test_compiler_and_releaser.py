@@ -488,6 +488,70 @@ class TestMacroParserLogic(LogicalTestFixture):
         self.assertNotIn("foreign", res.values)
         self.assertTrue(any(d.call_id == "foreign" for d in res.diagnostics))
 
+    def test_w7_standalone_macro_affix_and_list_output_names(self) -> None:
+        """Verify W7-BUG-04 (standalone macro affix + ValueError fallback) and W7-BUG-05 (run_aw_list output filenames)."""
+        from unittest.mock import patch
+        from core.surface.sdk import SemanticUri
+        from yscb.agents_workflow.sdk import AssetSpec, AwConfig, SkillSpec
+        from agents_workflow._cli_dtos import AwListInput
+        from agents_workflow.compiler import _LoadedPackagingState
+        from agents_workflow.packaging_cli import build_standalone_macro_context, run_aw_list
+
+        fake_state = _LoadedPackagingState(
+            skills={
+                "plan": SkillSpec(source=SemanticUri("module", "agents-workflow/skills/plan"), apply_affix=True),
+                "pinned": SkillSpec(source=SemanticUri("module", "agents-workflow/skills/pinned"), apply_affix=False),
+            },
+            standards={
+                "Guide.md": AssetSpec(source=SemanticUri("module", "m/Guide.md")),
+                "alias_std": AssetSpec(source=SemanticUri("module", "m/CustomStd.md")),
+            },
+            templates={
+                "Plan.tmpl.md": AssetSpec(source=SemanticUri("module", "m/Plan.tmpl.md")),
+                "alias_tmpl": AssetSpec(source=SemanticUri("module", "m/CustomTmpl.tmpl.md")),
+            },
+            tokens={},
+            inserts=(),
+            insert_owners=(),
+            macros={},
+            targets={},
+        )
+
+        class _FakeVfs:
+            def try_get_physical_path(self, _u: SemanticUri) -> None:
+                return None
+
+        class _FakeCtx:
+            vfs = _FakeVfs()
+
+            def __init__(self, cfg: AwConfig) -> None:
+                self._cfg = cfg
+
+            def load_config(self, _tp: object) -> AwConfig:
+                return self._cfg
+
+        with (
+            patch("agents_workflow.packaging_cli._load_packaging_state", return_value=fake_state),
+            patch("agents_workflow.packaging_cli._load_locale_key_sets", return_value=(frozenset(), {}, [])),
+        ):
+            mctx_aff = build_standalone_macro_context(_FakeCtx(AwConfig(skill_prefix="acme", skill_postfix="v2")))  # type: ignore[arg-type]
+            self.assertEqual(mctx_aff.eff_skill_names["plan"], "acme-plan-v2")
+            self.assertEqual(mctx_aff.eff_skill_names["pinned"], "pinned")
+
+            # Invalid affix falls back cleanly to raw skill ids without crashing standalone macros
+            mctx_bad = build_standalone_macro_context(_FakeCtx(AwConfig(skill_prefix="BAD PREFIX!")))  # type: ignore[arg-type]
+            self.assertEqual(mctx_bad.eff_skill_names, {"plan": "plan", "pinned": "pinned"})
+
+            std_out = run_aw_list(_FakeCtx(AwConfig()), AwListInput(category="standards"))  # type: ignore[arg-type]
+            self.assertTrue(any("standard://Guide.md " in it for it in std_out.items), std_out.items)
+            self.assertFalse(any(".md.md" in it for it in std_out.items), std_out.items)
+            self.assertTrue(any("standard://CustomStd.md " in it for it in std_out.items), std_out.items)
+
+            tmpl_out = run_aw_list(_FakeCtx(AwConfig()), AwListInput(category="templates"))  # type: ignore[arg-type]
+            self.assertTrue(any("template://Plan.tmpl.md " in it for it in tmpl_out.items), tmpl_out.items)
+            self.assertFalse(any(".tmpl.md.tmpl.md" in it for it in tmpl_out.items), tmpl_out.items)
+            self.assertTrue(any("template://CustomTmpl.tmpl.md " in it for it in tmpl_out.items), tmpl_out.items)
+
 
 class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
     """End-to-end sandbox tests for 2-stage compilation, multi-host release, soft-unmerge, and gates."""

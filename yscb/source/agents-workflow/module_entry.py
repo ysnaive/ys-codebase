@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Optional
 
 from core.surface.sdk import (
@@ -152,32 +154,38 @@ class AgentsWorkflowModule(Module):
         """Perform lightweight zero-IPC module initialization."""
         _ = env
 
-    @task(cli=("compile",), summary="Dry-run compile all workflow assets and run 9 static gates", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
-    def compile_cmd(self, req: CompileCliInput, ctx: TaskContext) -> CompileCliOutput:
+    @contextmanager
+    def _compile_cache_scope(self, ctx: TaskContext) -> Iterator[None]:
         from agents_workflow._vfs_cache import begin_module_vfs_cache_scope
         from agents_workflow.ast_adapter import begin_region_cache_scope
         from agents_workflow.compiler import begin_compile_cache_scope
-        from agents_workflow.packaging_cli import run_compile_cli
 
         with (
             begin_module_vfs_cache_scope(ctx, self._get_module_vfs_cache()),
             begin_region_cache_scope(self._get_region_cache()),
             begin_compile_cache_scope(self._get_compile_cache()),
         ):
+            yield
+
+    def _rematerialize_on_event(self, ctx: TaskContext) -> None:
+        from agents_workflow.releaser import materialize_workspace_bundle
+
+        self._clear_caches()
+        with self._compile_cache_scope(ctx):
+            materialize_workspace_bundle(ctx, force=False, dry_run=False)
+
+    @task(cli=("compile",), summary="Dry-run compile all workflow assets and run 9 static gates", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def compile_cmd(self, req: CompileCliInput, ctx: TaskContext) -> CompileCliOutput:
+        from agents_workflow.packaging_cli import run_compile_cli
+
+        with self._compile_cache_scope(ctx):
             return run_compile_cli(ctx, req)
 
     @task(cli=("release",), summary="Materialize 3-tier workflow assets with manifest diff & readonly lock", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=RELEASE_LOCK, concurrency=ConcurrencyMode.SERIALIZE)
     def release_cmd(self, req: ReleaseCliInput, ctx: TaskContext) -> ReleaseReport:
-        from agents_workflow._vfs_cache import begin_module_vfs_cache_scope
-        from agents_workflow.ast_adapter import begin_region_cache_scope
-        from agents_workflow.compiler import begin_compile_cache_scope
         from agents_workflow.releaser import materialize_workspace_bundle
 
-        with (
-            begin_module_vfs_cache_scope(ctx, self._get_module_vfs_cache()),
-            begin_region_cache_scope(self._get_region_cache()),
-            begin_compile_cache_scope(self._get_compile_cache()),
-        ):
+        with self._compile_cache_scope(ctx):
             return materialize_workspace_bundle(ctx, force=req.force, dry_run=req.dry_run)
 
     @task(cli=("list",), summary="Inspect aggregated skills, standards, templates, slots, macros, or targets", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
@@ -196,16 +204,9 @@ class AgentsWorkflowModule(Module):
 
     @task(name="validate_module_contributes", summary="External dev check validator for contributes/agents-workflow.json.", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def validate_module_contributes(self, req: DevCheckValidatorInput, ctx: TaskContext) -> DevCheckValidatorOutput:
-        from agents_workflow._vfs_cache import begin_module_vfs_cache_scope
-        from agents_workflow.ast_adapter import begin_region_cache_scope
-        from agents_workflow.compiler import begin_compile_cache_scope
         from agents_workflow.dev_validator import validate_module_aw_contributes
 
-        with (
-            begin_module_vfs_cache_scope(ctx, self._get_module_vfs_cache()),
-            begin_region_cache_scope(self._get_region_cache()),
-            begin_compile_cache_scope(self._get_compile_cache()),
-        ):
+        with self._compile_cache_scope(ctx):
             return validate_module_aw_contributes(ctx, req)
 
     @task(name="macro_ignore", summary="Stage 1 ignore span macro", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
@@ -412,34 +413,12 @@ class AgentsWorkflowModule(Module):
     @on_event(CONFIG_CHANGED_EVENT)
     @task(name="on_config_changed", summary="Re-materialize workflow assets after config change", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=RELEASE_LOCK, concurrency=ConcurrencyMode.SERIALIZE)
     def on_config_changed(self, ctx: TaskContext) -> None:
-        from agents_workflow._vfs_cache import begin_module_vfs_cache_scope
-        from agents_workflow.ast_adapter import begin_region_cache_scope
-        from agents_workflow.compiler import begin_compile_cache_scope
-        from agents_workflow.releaser import materialize_workspace_bundle
-
-        self._clear_caches()
-        with (
-            begin_module_vfs_cache_scope(ctx, self._get_module_vfs_cache()),
-            begin_region_cache_scope(self._get_region_cache()),
-            begin_compile_cache_scope(self._get_compile_cache()),
-        ):
-            materialize_workspace_bundle(ctx, force=False, dry_run=False)
+        self._rematerialize_on_event(ctx)
 
     @on_event(WORKSPACE_RELOADED_EVENT)
     @task(name="on_workspace_reloaded", summary="Re-materialize workflow assets after workspace reload", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=RELEASE_LOCK, concurrency=ConcurrencyMode.SERIALIZE)
     def on_workspace_reloaded(self, ctx: TaskContext) -> None:
-        from agents_workflow._vfs_cache import begin_module_vfs_cache_scope
-        from agents_workflow.ast_adapter import begin_region_cache_scope
-        from agents_workflow.compiler import begin_compile_cache_scope
-        from agents_workflow.releaser import materialize_workspace_bundle
-
-        self._clear_caches()
-        with (
-            begin_module_vfs_cache_scope(ctx, self._get_module_vfs_cache()),
-            begin_region_cache_scope(self._get_region_cache()),
-            begin_compile_cache_scope(self._get_compile_cache()),
-        ):
-            materialize_workspace_bundle(ctx, force=False, dry_run=False)
+        self._rematerialize_on_event(ctx)
 
     @on_event(
         MODULE_REMOVING_EVENT,
