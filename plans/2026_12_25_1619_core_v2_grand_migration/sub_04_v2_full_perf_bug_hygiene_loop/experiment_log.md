@@ -285,8 +285,27 @@
   - 其餘穩守紀錄：`05` `285.90ms`、`07` `312.67ms`、`08` `294.28ms`、`10` `287.65ms`（`01` `270.67ms` / `02` `635.90ms` 為單次 host 背景抖動，`min` 維持 `266.91`/`598.65ms`）。
 - **Wave 16 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**286/286 PASS**（`core` 104/104、`dev` 74/74、`ast` 54/54、`knowledge-db` 13/13、`agents-workflow` 36/36、`agents-workflow-coding` 5/5；新增 3 項回歸測試），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
 
+### Wave 17 總結（`866004a8` -> `6120f294`，1 KEEP / 0 REVERT / 3 Exit B；三軸全面收斂）
+- **三路盲眼收斂審計 + 盲眼假陽性審批**：
+  - **效能盲審**（`60b609d3`）：正式宣告 **`AUDIT_CONVERGED: 0 FINDINGS`**（全 10 項場景 Exit A 已達收斂，剩餘機會均已歸檔 Exit B `DA-04`/`DA-07`/`DA-08`/`DA-09`/`DA-11`）。
+  - **潔淨度盲審**（`944144c1`）：吞錯／過度防禦／測試弱斷言全為 **0 FINDINGS**；提出 3 項候選（`W17-H-01..03`），經盲眼 Devil's Advocate（`0d6a31ff`）全數裁定 **`[DEFER_EXIT_B]`**（涉及公開 `__all__` 擴張或修改既有單測斷言，零改碼登記為 `DA-12`/`DA-13`）。
+  - **BUG 盲審**（`91df88d9`）：揪出最後 1 項真實 P1 缺陷 `W17-BUG-01`（其餘全部子系統 0 FINDINGS），經反方複審 `[VERIFIED_SAFE]` 落地修補：
+    - `6120f294`（`W17-BUG-01` [P1]）：`ast/ast_engine/{store.py, engine.py, sync_engine.py}` 新增 `space_key_matches_targets`、`expand_union_target_spaces` 與 `list_matching_space_keys`；修正 `ast clean -s <union_space>` 未連帶歸零所屬 owned space 水位／游標致永久靜默空索引，以及 `ast sync -s <union_space> --rebuild` 未展開已配置 owned space 致統計快取歸零之缺陷（維持 `CleanOutput.purged_spaces` 契約與直接配置 `/name`／ad-hoc space 不變）。
+- **Wave 17 最終效能驗證**（[poc/wave17_after.json](./poc/wave17_after.json)，`sha=6120f294`，Warmup 1× + N=5 中位數，`/tmp/yscb_perf_bench_ws`；**4 項場景刷新全閉環歷史最低紀錄**）：
+  - `02_core_status_cold`: **`606.02ms`**（`IQR 11.35`，累計 **-51.3% / 2.05×**）
+  - `03_dev_check_all_cold`: **`1083.08ms`**（`IQR 4.67`，累計 **-90.7% / 10.72×**！）
+  - `09_kdb_docs_check_warm`: **`361.64ms`**（累計 **-71.6% / 3.52×**！）
+  - `10_aw_compile_warm`: **`281.29ms`**（累計 **-58.3% / 2.40×**！）
+  - 其餘全綠穩守紀錄：`01` `238.86ms`（**-65.7% / 2.92×**）、`04` `5206.33ms`（**-42.2% vs W1**）、`05` `288.28ms`（**-58.8% / 2.42×**）、`06` `380.57ms`（**-77.3% / 4.40×**）、`07` `306.58ms`（**-58.8% / 2.43×**）、`08` `292.62ms`（**-58.2% / 2.39×**）。
+- **Wave 17 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**287/287 PASS**（`core` 104/104、`dev` 74/74、`ast` 55/55、`knowledge-db` 13/13、`agents-workflow` 36/36、`agents-workflow-coding` 5/5；新增 1 項 AST union/owned space 回歸測試），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
+
 ---
 
 ## 3. 停機原因與收官宣告 (Stop Reason & Loop Closure)
 
-Pending — 閉環執行中（啟動於 2026-12-25 18:55 UTC）。
+- **觸發之簽核停機條件**：**三軸 Exit A 全面收斂 + 14 小時時間預算收官緩衝**（啟動於 `2026-12-25 18:55 UTC`，收官於 `2026-12-26 07:53 UTC`，累計歷時 **12 小時 58 分鐘**，預留約 1 小時完整執行 `code.perf-review` 唯一 1 次全量 `--all-scopes` 終檢回歸，嚴守 `08:55 UTC` 14 小時上限）。
+- **三軸收斂結論**：
+  1. **效能軸**：Wave 17 獨立盲審確認全 10 項場景 Exit A 已收斂（`AUDIT_CONVERGED: 0 FINDINGS`），累計達成 **2.05×–10.72×** 加速（冷全檢 **10.72×**、多詞 grep **4.40×**、KDB 檢核 **3.52×**、啟動 **2.92×**）。
+  2. **潔淨度軸**：Wave 15/16/17 連續三輪確認全倉 254 支 `.py` 檔 Exit A 歸零（無死碼／無寬鬆吞錯／無過度防禦／無測試弱斷言；剩餘跨子包公開 `__all__` 與孤立測試項均已零改碼轉錄 Exit B `DA-12`/`DA-13`）。
+  3. **BUG 軸**：累計修補跨 6 模組數十項 P0/P1/P2 實質缺陷，Wave 17 修畢最後 1 項 `W17-BUG-01` [P1] 後全倉剩餘 0 項未解 P0/P1/P2 缺陷，6 模組 Logical 回歸由基準 **251/252** 提升至 **287/287 全綠（+35 項新增回歸測試）**。
+- **實驗總計**：共完成 **17 個 Wave**、**79 筆原子程式碼 `KEEP` Commit**、**0 次 `REVERT`**、**13 筆 Exit B 登記（`DA-01`..`DA-13`）**。現正式結束 `code.perf-run` 並推進至 `code.perf-review`。
