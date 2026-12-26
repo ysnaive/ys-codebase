@@ -13,7 +13,9 @@ from typing import Final, Optional
 from urllib.parse import unquote
 
 from core.surface.sdk import ProgressEvent, ScopedVfs, SemanticUri, TaskContext, TaskOutcome, TaskRef, YscbError
-from core.surface.sdk.advanced import VfsStat
+from core.surface.sdk.advanced import NullProfiler, Profiler, VfsStat
+
+from .._prof import prof_scope
 from yscb.ast.sdk import (
     AST_QUERY_NODES_REF,
     AST_RESOLVE_REF,
@@ -1203,7 +1205,8 @@ def _prewarm_phase1_resolve_fast_path(
             needed_types.append(t_node)
 
     if needed_files:
-        _batch_query_file_symbols(ctx, needed_files, file_sym_cache)
+        with prof_scope(ctx, "Kdb/PrewarmFileSymbols"):
+            _batch_query_file_symbols(ctx, needed_files, file_sym_cache)
     _prewarm_ancestor_file_symbols(ctx, needed_types, file_sym_cache, ancestor_cache)
     return (doc_own_types, frozenset(direct_hits), {})
 
@@ -1322,45 +1325,48 @@ def _prewarm_docs_ast_caches(
     if not use_type_filter and all_ref_types:
         candidate_files: list[str] = []
         seen_cands: set[str] = set()
-        for doc in managed_rows:
-            if doc.status in ("deprecated", "archived"):
-                continue
-            if not doc_backtick_refs.get(doc.file_path):
-                continue
-            for _raw_sp, uri, rel_path, _anchor, is_abs in parsed_meta_by_doc[doc.file_path].norm_source_paths:
-                if is_abs or not uri or not rel_path or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
+        with prof_scope(ctx, "Kdb/PrewarmDiscoverFiles"):
+            for doc in managed_rows:
+                if doc.status in ("deprecated", "archived"):
                     continue
-                is_dir = _vfs_is_dir_safe(ctx.vfs, uri, vfs_is_dir_cache)
-                if is_dir is False:
-                    if rel_path not in seen_cands and _posix_ext_lower(rel_path) not in _NON_CODE_ASSET_EXTS:
-                        seen_cands.add(rel_path)
-                        candidate_files.append(rel_path)
-                elif is_dir is True:
-                    prefix = rel_path.rstrip("/")
-                    for child_rel in _list_dir_files_cached(ctx.vfs, uri, prefix, dir_files_cache):
-                        if child_rel not in seen_cands and _posix_ext_lower(child_rel) not in _NON_CODE_ASSET_EXTS:
-                            seen_cands.add(child_rel)
-                            candidate_files.append(child_rel)
+                if not doc_backtick_refs.get(doc.file_path):
+                    continue
+                for _raw_sp, uri, rel_path, _anchor, is_abs in parsed_meta_by_doc[doc.file_path].norm_source_paths:
+                    if is_abs or not uri or not rel_path or not _vfs_exists_safe(ctx.vfs, uri, vfs_exists_cache):
+                        continue
+                    is_dir = _vfs_is_dir_safe(ctx.vfs, uri, vfs_is_dir_cache)
+                    if is_dir is False:
+                        if rel_path not in seen_cands and _posix_ext_lower(rel_path) not in _NON_CODE_ASSET_EXTS:
+                            seen_cands.add(rel_path)
+                            candidate_files.append(rel_path)
+                    elif is_dir is True:
+                        prefix = rel_path.rstrip("/")
+                        for child_rel in _list_dir_files_cached(ctx.vfs, uri, prefix, dir_files_cache):
+                            if child_rel not in seen_cands and _posix_ext_lower(child_rel) not in _NON_CODE_ASSET_EXTS:
+                                seen_cands.add(child_rel)
+                                candidate_files.append(child_rel)
         if len(candidate_files) > 16:
-            p1_by_name, p1_by_file, p1_ok = _batch_query_file_type_map(
-                ctx,
-                candidate_files,
-                type_names=tuple(sorted(all_ref_types)),
-            )
-            if p1_ok:
-                return _prewarm_phase1_resolve_fast_path(
+            with prof_scope(ctx, "Kdb/PrewarmPhase1Types"):
+                p1_by_name, p1_by_file, p1_ok = _batch_query_file_type_map(
                     ctx,
-                    managed_rows,
-                    parsed_meta_by_doc,
-                    doc_backtick_refs,
-                    p1_by_name,
-                    p1_by_file,
-                    anchor_files,
-                    file_sym_cache=file_sym_cache,
-                    ancestor_cache=ancestor_cache,
-                    vfs_exists_cache=vfs_exists_cache,
-                    vfs_is_dir_cache=vfs_is_dir_cache,
+                    candidate_files,
+                    type_names=tuple(sorted(all_ref_types)),
                 )
+            if p1_ok:
+                with prof_scope(ctx, "Kdb/PrewarmResolveMembers"):
+                    return _prewarm_phase1_resolve_fast_path(
+                        ctx,
+                        managed_rows,
+                        parsed_meta_by_doc,
+                        doc_backtick_refs,
+                        p1_by_name,
+                        p1_by_file,
+                        anchor_files,
+                        file_sym_cache=file_sym_cache,
+                        ancestor_cache=ancestor_cache,
+                        vfs_exists_cache=vfs_exists_cache,
+                        vfs_is_dir_cache=vfs_is_dir_cache,
+                    )
 
     for doc in managed_rows:
         if doc.status in ("deprecated", "archived"):
@@ -1390,7 +1396,8 @@ def _prewarm_docs_ast_caches(
                         _add_file(child_rel)
 
     if needed_files:
-        _batch_query_file_symbols(ctx, needed_files, file_sym_cache)
+        with prof_scope(ctx, "Kdb/PrewarmFileSymbols"):
+            _batch_query_file_symbols(ctx, needed_files, file_sym_cache)
 
     doc_own_types: dict[str, dict[str, SymbolNode]] = {}
     needed_types: list[SymbolNode] = []
@@ -1530,6 +1537,14 @@ class _ProbeTaskContext:
     def report_progress(self, progress: ProgressEvent) -> None:
         self._inner.report_progress(progress)
 
+    @property
+    def profiler(self) -> Profiler:
+        try:
+            prof = self._inner.profiler
+        except AttributeError:
+            return NullProfiler()
+        return prof if prof is not None else NullProfiler()
+
     def call(self, ref: TaskRef[object, object], payload: object) -> TaskOutcome[object]:
         if isinstance(payload, QueryNodesInput):
             for fp in payload.files:
@@ -1618,86 +1633,89 @@ def _run_docs_check_core(
     max_rendered_issues: int = 25,
 ) -> tuple[DocsCheckOutput, set[str]]:
     """Run deterministic D1-D4 checks over managed_docs and stamp last_docs_check_gen if full & clean."""
-    if path_prefixes:
-        managed_rows, unmanaged_count = repo.load_managed_doc_rows(path_prefixes=path_prefixes)
-    else:
-        managed_rows, unmanaged_count = repo.load_managed_doc_rows(path_prefix=path_prefix)
-    wms = repo.read_watermarks()
-    ast_gen = int(wms.get(WM_ACKED_AST_GEN, "0") or 0)
-    total_docs = len(managed_rows)
-    ctx.report_progress(
-        ProgressEvent(
-            phase="docs_check",
-            completed=0,
-            total=total_docs,
-            message=f"Checked 0/{total_docs} managed docs",
+    with prof_scope(ctx, "Kdb/DocsCheckLoadMeta"):
+        if path_prefixes:
+            managed_rows, unmanaged_count = repo.load_managed_doc_rows(path_prefixes=path_prefixes)
+        else:
+            managed_rows, unmanaged_count = repo.load_managed_doc_rows(path_prefix=path_prefix)
+        wms = repo.read_watermarks()
+        ast_gen = int(wms.get(WM_ACKED_AST_GEN, "0") or 0)
+        total_docs = len(managed_rows)
+        ctx.report_progress(
+            ProgressEvent(
+                phase="docs_check",
+                completed=0,
+                total=total_docs,
+                message=f"Checked 0/{total_docs} managed docs",
+            )
         )
-    )
 
-    slug_cache: dict[str, frozenset[str]] = {}
-    file_sym_cache: dict[str, tuple[SymbolNode, ...]] = {}
-    ancestor_cache: dict[str, tuple[SymbolNode, ...]] = {}
-    vfs_exists_cache: dict[str, bool] = {}
-    dir_files_cache: dict[str, tuple[str, ...]] = {}
+        slug_cache: dict[str, frozenset[str]] = {}
+        file_sym_cache: dict[str, tuple[SymbolNode, ...]] = {}
+        ancestor_cache: dict[str, tuple[SymbolNode, ...]] = {}
+        vfs_exists_cache: dict[str, bool] = {}
+        dir_files_cache: dict[str, tuple[str, ...]] = {}
 
-    parsed_meta_by_doc: dict[str, _ParsedDocMeta] = {
-        doc.file_path: _parse_doc_meta(doc) for doc in managed_rows if doc.status not in ("deprecated", "archived")
-    }
+        parsed_meta_by_doc: dict[str, _ParsedDocMeta] = {
+            doc.file_path: _parse_doc_meta(doc) for doc in managed_rows if doc.status not in ("deprecated", "archived")
+        }
 
-    doc_own_types, direct_member_hits, sql_file_syms = _prewarm_docs_ast_caches(
-        ctx,
-        repo,
-        managed_rows,
-        parsed_meta_by_doc,
-        file_sym_cache=file_sym_cache,
-        ancestor_cache=ancestor_cache,
-        vfs_exists_cache=vfs_exists_cache,
-        dir_files_cache=dir_files_cache,
-        trust_indexed_paths=trust_indexed_paths,
-    )
+    with prof_scope(ctx, "Kdb/DocsCheckPrewarmAst"):
+        doc_own_types, direct_member_hits, sql_file_syms = _prewarm_docs_ast_caches(
+            ctx,
+            repo,
+            managed_rows,
+            parsed_meta_by_doc,
+            file_sym_cache=file_sym_cache,
+            ancestor_cache=ancestor_cache,
+            vfs_exists_cache=vfs_exists_cache,
+            dir_files_cache=dir_files_cache,
+            trust_indexed_paths=trust_indexed_paths,
+        )
 
     all_issues: list[DocValidationIssue] = []
     checked = 0
     last_reported = 0
-    for doc in managed_rows:
-        pmeta = parsed_meta_by_doc.get(doc.file_path)
-        all_issues.extend(
-            _validate_single_doc(
-                ctx,
-                doc,
-                file_sym_cache=file_sym_cache,
-                vfs_exists_cache=vfs_exists_cache,
-                sql_file_syms=sql_file_syms,
-                parsed_meta=pmeta,
-            )
-        )
-        all_issues.extend(
-            _validate_doc_links_and_members(
-                ctx,
-                doc,
-                strict=strict,
-                slug_cache=slug_cache,
-                file_sym_cache=file_sym_cache,
-                ancestor_cache=ancestor_cache,
-                vfs_exists_cache=vfs_exists_cache,
-                dir_files_cache=dir_files_cache,
-                precomputed_own_types=doc_own_types.get(doc.file_path),
-                direct_member_hits=direct_member_hits,
-                sql_file_syms=sql_file_syms,
-                parsed_meta=pmeta,
-            )
-        )
-        checked += 1
-        if checked - last_reported >= _DOCS_CHECK_PROGRESS_BATCH or checked == total_docs:
-            ctx.report_progress(
-                ProgressEvent(
-                    phase="docs_check",
-                    completed=checked,
-                    total=total_docs,
-                    message=f"Checked {checked}/{total_docs} managed docs",
+    with prof_scope(ctx, "Kdb/DocsCheckValidateLoop"):
+        for doc in managed_rows:
+            pmeta = parsed_meta_by_doc.get(doc.file_path)
+            all_issues.extend(
+                _validate_single_doc(
+                    ctx,
+                    doc,
+                    file_sym_cache=file_sym_cache,
+                    vfs_exists_cache=vfs_exists_cache,
+                    sql_file_syms=sql_file_syms,
+                    parsed_meta=pmeta,
                 )
             )
-            last_reported = checked
+            all_issues.extend(
+                _validate_doc_links_and_members(
+                    ctx,
+                    doc,
+                    strict=strict,
+                    slug_cache=slug_cache,
+                    file_sym_cache=file_sym_cache,
+                    ancestor_cache=ancestor_cache,
+                    vfs_exists_cache=vfs_exists_cache,
+                    dir_files_cache=dir_files_cache,
+                    precomputed_own_types=doc_own_types.get(doc.file_path),
+                    direct_member_hits=direct_member_hits,
+                    sql_file_syms=sql_file_syms,
+                    parsed_meta=pmeta,
+                )
+            )
+            checked += 1
+            if checked - last_reported >= _DOCS_CHECK_PROGRESS_BATCH or checked == total_docs:
+                ctx.report_progress(
+                    ProgressEvent(
+                        phase="docs_check",
+                        completed=checked,
+                        total=total_docs,
+                        message=f"Checked {checked}/{total_docs} managed docs",
+                    )
+                )
+                last_reported = checked
 
     err_cnt = sum(1 for i in all_issues if i.severity == DocIssueSeverity.ERROR)
     warn_cnt = sum(1 for i in all_issues if i.severity == DocIssueSeverity.WARN)
@@ -1793,33 +1811,34 @@ def run_docs_check_with_probes(
     ):
         return (report, None)
 
-    all_stat_uris: set[str] = set(probe_ctx.vfs.stat_uris)
-    for fp in ast_touched_files | probe_ctx.ast_source_files:
-        if fp:
-            all_stat_uris.add(f"project://{fp}")
+    with prof_scope(ctx, "Kdb/DocsCheckBuildProbes"):
+        all_stat_uris: set[str] = set(probe_ctx.vfs.stat_uris)
+        for fp in ast_touched_files | probe_ctx.ast_source_files:
+            if fp:
+                all_stat_uris.add(f"project://{fp}")
 
-    now_ns = time.time_ns()
-    stat_probes: list[tuple[str, bool, bool, int, int]] = []
-    racy_hashes: list[tuple[str, str]] = []
-    md_read_uris = probe_ctx.vfs.md_reads
-    try:
-        for uri in sorted(all_stat_uris):
-            if uri in md_read_uris:
-                continue
-            st = ctx.vfs.stat(uri)
-            if not st.exists:
-                stat_probes.append((uri, False, False, 0, 0))
-            elif st.is_dir:
-                stat_probes.append((uri, True, True, 0, 0))
-            else:
-                m_ns = int(st.mtime_ns)
-                sz = int(st.size_bytes)
-                stat_probes.append((uri, True, False, m_ns, sz))
-                if abs(now_ns - m_ns) < _RACY_CLEAN_WINDOW_NS:
-                    h_hex = hashlib.blake2b(ctx.vfs.read_bytes(uri), digest_size=16).hexdigest()
-                    racy_hashes.append((uri, h_hex))
-    except (OSError, ValueError, YscbError):
-        return (report, None)
+        now_ns = time.time_ns()
+        stat_probes: list[tuple[str, bool, bool, int, int]] = []
+        racy_hashes: list[tuple[str, str]] = []
+        md_read_uris = probe_ctx.vfs.md_reads
+        try:
+            for uri in sorted(all_stat_uris):
+                if uri in md_read_uris:
+                    continue
+                st = ctx.vfs.stat(uri)
+                if not st.exists:
+                    stat_probes.append((uri, False, False, 0, 0))
+                elif st.is_dir:
+                    stat_probes.append((uri, True, True, 0, 0))
+                else:
+                    m_ns = int(st.mtime_ns)
+                    sz = int(st.size_bytes)
+                    stat_probes.append((uri, True, False, m_ns, sz))
+                    if abs(now_ns - m_ns) < _RACY_CLEAN_WINDOW_NS:
+                        h_hex = hashlib.blake2b(ctx.vfs.read_bytes(uri), digest_size=16).hexdigest()
+                        racy_hashes.append((uri, h_hex))
+        except (OSError, ValueError, YscbError):
+            return (report, None)
 
     dir_probes = tuple(
         (uri, rec, items)

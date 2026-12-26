@@ -21,6 +21,7 @@ from yscb.ast.sdk import (
     SyncInput,
 )
 
+from .._prof import prof_scope
 from ..store.models import FileDocDelta, ManagedDocRow, UnmanagedDocRow
 from ..store.repository import KdbRepository
 from ..store.schema import WM_ACKED_AST_GEN, WM_CONFIG_HASH, space_gen_watermark_key
@@ -79,21 +80,22 @@ def sync_docs_workspace(
     ast_total_symbols = 0
     ast_total_edges = 0
     ast_scanned_spaces: frozenset[str] = frozenset()
-    if sync_ast:
-        sync_out = ctx.call(AST_CATCH_UP_SYNC_REF, SyncInput())
-        if sync_out.ok and sync_out.value is not None:
-            ast_gen = int(sync_out.value.ast_generation)
-            ast_sync_ok = True
-            ast_relink_mode = str(sync_out.value.relink_mode)
-            ast_total_symbols = int(sync_out.value.total_symbols)
-            ast_total_edges = int(sync_out.value.total_edges)
-            ast_scanned_spaces = frozenset(sync_out.value.scanned_spaces)
+    with prof_scope(ctx, "Kdb/SyncAst"):
+        if sync_ast:
+            sync_out = ctx.call(AST_CATCH_UP_SYNC_REF, SyncInput())
+            if sync_out.ok and sync_out.value is not None:
+                ast_gen = int(sync_out.value.ast_generation)
+                ast_sync_ok = True
+                ast_relink_mode = str(sync_out.value.relink_mode)
+                ast_total_symbols = int(sync_out.value.total_symbols)
+                ast_total_edges = int(sync_out.value.total_edges)
+                ast_scanned_spaces = frozenset(sync_out.value.scanned_spaces)
+            else:
+                ast_st = ctx.call(AST_STATUS_REF, StatusInput())
+                ast_gen = int(ast_st.value.ast_generation) if (ast_st.ok and ast_st.value is not None) else 0
         else:
             ast_st = ctx.call(AST_STATUS_REF, StatusInput())
             ast_gen = int(ast_st.value.ast_generation) if (ast_st.ok and ast_st.value is not None) else 0
-    else:
-        ast_st = ctx.call(AST_STATUS_REF, StatusInput())
-        ast_gen = int(ast_st.value.ast_generation) if (ast_st.ok and ast_st.value is not None) else 0
     if not eff_spaces:
         summ = repo.read_summary()
         return SyncResult(
@@ -116,21 +118,22 @@ def sync_docs_workspace(
     space_merkles: dict[str, str] = {}
     live_gens: dict[str, int] = {}
     changed_spaces: set[str] = set()
-    for sp in eff_spaces:
-        try:
-            if scan_spaces and sp.space_id not in ast_scanned_spaces:
-                ctx.spaces.scan(sp.space_id)
-            st = ctx.spaces.status(sp.space_id)
-            live_gen = int(st.generation.value)
-            live_gens[sp.space_id] = live_gen
-            space_merkles[sp.space_id] = str(st.merkle_root or "")
-            acked_gen = int(wms.get(space_gen_watermark_key(sp.space_id), "0") or 0)
-            if full_rebuild or acked_gen != live_gen:
-                changed_spaces.add(sp.space_id)
-        except YscbError as exc:
-            if exc.detail.code in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
-                continue
-            raise
+    with prof_scope(ctx, "Kdb/ScanDocSpaces"):
+        for sp in eff_spaces:
+            try:
+                if scan_spaces and sp.space_id not in ast_scanned_spaces:
+                    ctx.spaces.scan(sp.space_id)
+                st = ctx.spaces.status(sp.space_id)
+                live_gen = int(st.generation.value)
+                live_gens[sp.space_id] = live_gen
+                space_merkles[sp.space_id] = str(st.merkle_root or "")
+                acked_gen = int(wms.get(space_gen_watermark_key(sp.space_id), "0") or 0)
+                if full_rebuild or acked_gen != live_gen:
+                    changed_spaces.add(sp.space_id)
+            except YscbError as exc:
+                if exc.detail.code in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
+                    continue
+                raise
 
     if not changed_spaces and not full_rebuild:
         if int(wms.get(WM_ACKED_AST_GEN, "0") or 0) != ast_gen:
@@ -152,34 +155,35 @@ def sync_docs_workspace(
 
     live_md_by_space: dict[str, dict[str, str]] = {}
     all_spaces_for_file: dict[str, list[str]] = {}
-    for sp in eff_spaces:
-        md_map: dict[str, str] = {}
-        try:
-            for entry in ctx.spaces.list_files(sp.space_id):
-                rel = str(entry.rel_path).replace("\\", "/")
-                if not rel.lower().endswith(_MD_EXTS):
-                    continue
-                uri = str(ctx.spaces.resolve_uri(sp.space_id, entry.rel_path))
-                md_map[rel] = uri
-                all_spaces_for_file.setdefault(rel, []).append(sp.space_id)
-        except YscbError:
-            pass
-        live_md_by_space[sp.space_id] = md_map
-
-    prev_by_space = repo.list_indexed_files_by_space()
-    deleted_by_space: dict[str, list[str]] = {}
-    dirty_uris: dict[str, str] = {}
-    for sp_id in changed_spaces:
-        live_map = live_md_by_space.get(sp_id, {})
-        prev_set = set(prev_by_space.get(sp_id, ()))
-        vanished = sorted(prev_set - set(live_map.keys()))
-        if vanished:
-            deleted_by_space[sp_id] = vanished
-        for rel, uri in live_map.items():
-            dirty_uris[rel] = uri
-    if full_rebuild:
+    with prof_scope(ctx, "Kdb/CollectDirtyDocs"):
         for sp in eff_spaces:
-            dirty_uris.update(live_md_by_space.get(sp.space_id, {}))
+            md_map: dict[str, str] = {}
+            try:
+                for entry in ctx.spaces.list_files(sp.space_id):
+                    rel = str(entry.rel_path).replace("\\", "/")
+                    if not rel.lower().endswith(_MD_EXTS):
+                        continue
+                    uri = str(ctx.spaces.resolve_uri(sp.space_id, entry.rel_path))
+                    md_map[rel] = uri
+                    all_spaces_for_file.setdefault(rel, []).append(sp.space_id)
+            except YscbError:
+                pass
+            live_md_by_space[sp.space_id] = md_map
+
+        prev_by_space = repo.list_indexed_files_by_space()
+        deleted_by_space: dict[str, list[str]] = {}
+        dirty_uris: dict[str, str] = {}
+        for sp_id in changed_spaces:
+            live_map = live_md_by_space.get(sp_id, {})
+            prev_set = set(prev_by_space.get(sp_id, ()))
+            vanished = sorted(prev_set - set(live_map.keys()))
+            if vanished:
+                deleted_by_space[sp_id] = vanished
+            for rel, uri in live_map.items():
+                dirty_uris[rel] = uri
+        if full_rebuild:
+            for sp in eff_spaces:
+                dirty_uris.update(live_md_by_space.get(sp.space_id, {}))
 
     return _ingest_dirty_markdown(
         ctx, repo, dirty_uris, all_spaces_for_file, deleted_by_space,
@@ -242,64 +246,67 @@ def _ingest_dirty_markdown(
                 fm_k = "other" if str(ur[2]) == "other" else "none"
                 unmanaged_by_fp[str(ur[0])] = UnmanagedDocRow(str(ur[0]), str(ur[1]), fm_k, str(ur[3]))
 
-    for rel in sorted(dirty_uris.keys()):
-        uri = dirty_uris[rel]
-        try:
-            raw_text = ctx.vfs.read_bytes(uri).decode("utf-8", errors="replace")
-        except (YscbError, OSError):
-            continue
-        new_sps = tuple(sorted(set(all_spaces_for_file.get(rel, ()))))
-        if not full_rebuild and prev_hashes.get(rel) == _quick_md_hash(raw_text):
-            if prev_spaces_for_file.get(rel, set()) != set(new_sps):
-                space_only_updates.append(
-                    FileDocDelta(
-                        file_path=rel,
-                        spaces=new_sps,
-                        managed_doc=managed_by_fp.get(rel),
-                        unmanaged_doc=unmanaged_by_fp.get(rel),
+    with prof_scope(ctx, "Kdb/HashDirtyDocs"):
+        for rel in sorted(dirty_uris.keys()):
+            uri = dirty_uris[rel]
+            try:
+                raw_text = ctx.vfs.read_bytes(uri).decode("utf-8", errors="replace")
+            except (YscbError, OSError):
+                continue
+            new_sps = tuple(sorted(set(all_spaces_for_file.get(rel, ()))))
+            if not full_rebuild and prev_hashes.get(rel) == _quick_md_hash(raw_text):
+                if prev_spaces_for_file.get(rel, set()) != set(new_sps):
+                    space_only_updates.append(
+                        FileDocDelta(
+                            file_path=rel,
+                            spaces=new_sps,
+                            managed_doc=managed_by_fp.get(rel),
+                            unmanaged_doc=unmanaged_by_fp.get(rel),
+                        )
                     )
-                )
-            continue
-        to_parse.append((rel, raw_text))
+                continue
+            to_parse.append((rel, raw_text))
 
     upserts: list[FileDocDelta] = list(space_only_updates)
-    for start in range(0, len(to_parse), _PARSE_BATCH_SIZE):
-        chunk = to_parse[start : start + _PARSE_BATCH_SIZE]
-        parse_items = tuple(FileParseItem(target=rel, inline_content=txt) for rel, txt in chunk)
-        p_out = ctx.call(AST_PARSE_FILES_REF, ParseFilesInput(items=parse_items, include_parts=False))
-        if not p_out.ok or p_out.value is None:
-            err_code = p_out.error.code if p_out.error is not None else ErrorCode.BUSINESS_FAILURE
-            err_msg = p_out.error.message if p_out.error is not None else "ast.parse_files failed"
-            raise YscbError(err_code, f"Markdown AST parse failed during knowledge-db sync: {err_msg}")
-        if p_out.value.errors:
-            sample = next(iter(p_out.value.errors.items()))
-            raise YscbError(
-                ErrorCode.BUSINESS_FAILURE,
-                f"Markdown AST parse reported {len(p_out.value.errors)} file error(s), e.g. '{sample[0]}': {sample[1]}",
-            )
-        graphs_by_fp = {g.file_path: g for g in p_out.value.graphs}
-        for rel, txt in chunk:
-            g = graphs_by_fp.get(rel)
-            ref_edges: list[dict[str, object]] = []
-            if g is not None:
-                for edge in g.outgoing_edges:
-                    if edge.kind == EdgeKind.REFERENCES:
-                        ref_edges.append(
-                            {
-                                "target_expr": edge.target_expr,
-                                "snippet": edge.snippet,
-                                "line": edge.span.start_line,
-                            }
+    if to_parse:
+        with prof_scope(ctx, "Kdb/ParseAndClassifyDocs"):
+            for start in range(0, len(to_parse), _PARSE_BATCH_SIZE):
+                chunk = to_parse[start : start + _PARSE_BATCH_SIZE]
+                parse_items = tuple(FileParseItem(target=rel, inline_content=txt) for rel, txt in chunk)
+                p_out = ctx.call(AST_PARSE_FILES_REF, ParseFilesInput(items=parse_items, include_parts=False))
+                if not p_out.ok or p_out.value is None:
+                    err_code = p_out.error.code if p_out.error is not None else ErrorCode.BUSINESS_FAILURE
+                    err_msg = p_out.error.message if p_out.error is not None else "ast.parse_files failed"
+                    raise YscbError(err_code, f"Markdown AST parse failed during knowledge-db sync: {err_msg}")
+                if p_out.value.errors:
+                    sample = next(iter(p_out.value.errors.items()))
+                    raise YscbError(
+                        ErrorCode.BUSINESS_FAILURE,
+                        f"Markdown AST parse reported {len(p_out.value.errors)} file error(s), e.g. '{sample[0]}': {sample[1]}",
+                    )
+                graphs_by_fp = {g.file_path: g for g in p_out.value.graphs}
+                for rel, txt in chunk:
+                    g = graphs_by_fp.get(rel)
+                    ref_edges: list[dict[str, object]] = []
+                    if g is not None:
+                        for edge in g.outgoing_edges:
+                            if edge.kind == EdgeKind.REFERENCES:
+                                ref_edges.append(
+                                    {
+                                        "target_expr": edge.target_expr,
+                                        "snippet": edge.snippet,
+                                        "line": edge.span.start_line,
+                                    }
+                                )
+                    m_doc, u_doc = doc_classifier(rel, txt, ref_edges)
+                    upserts.append(
+                        FileDocDelta(
+                            file_path=rel,
+                            spaces=tuple(sorted(set(all_spaces_for_file.get(rel, ())))),
+                            managed_doc=m_doc,
+                            unmanaged_doc=u_doc,
                         )
-            m_doc, u_doc = doc_classifier(rel, txt, ref_edges)
-            upserts.append(
-                FileDocDelta(
-                    file_path=rel,
-                    spaces=tuple(sorted(set(all_spaces_for_file.get(rel, ())))),
-                    managed_doc=m_doc,
-                    unmanaged_doc=u_doc,
-                )
-            )
+                    )
 
     wm_updates: dict[str, str] = {
         WM_CONFIG_HASH: cfg_hash,
@@ -309,12 +316,13 @@ def _ingest_dirty_markdown(
         wm_updates[space_gen_watermark_key(sp_id)] = str(gen_val)
 
     del_count = sum(len(v) for v in deleted_by_space.values())
-    m_cnt, u_cnt = repo.apply_doc_delta(
-        upserts=upserts,
-        deleted_by_space=deleted_by_space,
-        watermarks=wm_updates,
-        full_replace=full_rebuild,
-    )
+    with prof_scope(ctx, "Kdb/ApplyDocDelta"):
+        m_cnt, u_cnt = repo.apply_doc_delta(
+            upserts=upserts,
+            deleted_by_space=deleted_by_space,
+            watermarks=wm_updates,
+            full_replace=full_rebuild,
+        )
     return SyncResult(
         acked_ast_generation=ast_gen,
         updated_files=len(to_parse),

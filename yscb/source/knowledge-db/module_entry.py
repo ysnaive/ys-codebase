@@ -28,6 +28,7 @@ from core.surface.sdk import (
 )
 from yscb.ast.sdk import AST_INDEX_UPDATED_EVENT, AST_STATUS_REF, AstIndexUpdatedPayload, StatusInput
 
+from .knowledge_db._prof import prof_scope
 from .knowledge_db.config import DocCheckerSpec, KDB_EXTENSION_POINTS, KnowledgeDBConfig, LexiconContribSpec
 from .knowledge_db.entry_dtos import (
     AwPlanGateIssue,
@@ -642,18 +643,22 @@ class KnowledgeDbModule(Module):
         space_merkles = tuple(sorted(sync_res.space_merkles.items()))
         cache_key: tuple[object, ...] = (clean_prefixes, req.strict, cfg.max_rendered_issues)
         cached_entry = self._docs_check_cache.get(cache_key)
-        if cached_entry is not None and revalidate_docs_check_cache_entry(
-            ctx.vfs,
-            cached_entry,
-            ast_gen=sync_res.acked_ast_generation,
-            kdb_db_gen=kdb_db_gen,
-            ast_sync_ok=sync_res.ast_sync_ok,
-            ast_relink_mode=sync_res.ast_relink_mode,
-            ast_total_symbols=sync_res.ast_total_symbols,
-            ast_total_edges=sync_res.ast_total_edges,
-            space_ids=space_ids,
-            space_merkles=space_merkles,
-        ):
+        cache_hit = False
+        if cached_entry is not None:
+            with prof_scope(ctx, "Kdb/DocsCheckCacheProbe"):
+                cache_hit = revalidate_docs_check_cache_entry(
+                    ctx.vfs,
+                    cached_entry,
+                    ast_gen=sync_res.acked_ast_generation,
+                    kdb_db_gen=kdb_db_gen,
+                    ast_sync_ok=sync_res.ast_sync_ok,
+                    ast_relink_mode=sync_res.ast_relink_mode,
+                    ast_total_symbols=sync_res.ast_total_symbols,
+                    ast_total_edges=sync_res.ast_total_edges,
+                    space_ids=space_ids,
+                    space_merkles=space_merkles,
+                )
+        if cached_entry is not None and cache_hit:
             total_docs = cached_entry.report.checked_managed_count
             ctx.report_progress(
                 ProgressEvent(
@@ -694,34 +699,36 @@ class KnowledgeDbModule(Module):
                 self._docs_check_cache[cache_key] = new_entry
             else:
                 self._docs_check_cache.pop(cache_key, None)
-        report = _run_enabled_checkers_and_merge(
-            ctx,
-            repo,
-            cfg,
-            report,
-            checkers=checkers,
-            doc_types=doc_types,
-            path_prefixes=clean_prefixes,
-            strict=req.strict,
-        )
+        with prof_scope(ctx, "Kdb/RunCheckers"):
+            report = _run_enabled_checkers_and_merge(
+                ctx,
+                repo,
+                cfg,
+                report,
+                checkers=checkers,
+                doc_types=doc_types,
+                path_prefixes=clean_prefixes,
+                strict=req.strict,
+            )
         if is_full_check:
-            if report.error_count == 0:
-                docs_root = cfg.paths.docs.rel_path.strip("/") if cfg.paths.docs.scheme == "project" else ""
-                repo.stamp_docs_check_gen(
-                    report.ast_generation,
-                    spaces_sig=_build_stored_non_plan_docs_sig(
-                        ctx,
-                        repo,
-                        eff_spaces,
-                        doc_types,
-                        checkers,
-                        docs_root=docs_root,
-                        pre_merkles=sync_res.space_merkles,
-                    ),
-                )
-                report = replace(report, watermark_stamped=True)
-            else:
-                repo.stamp_docs_check_gen(0)
+            with prof_scope(ctx, "Kdb/StampWatermark"):
+                if report.error_count == 0:
+                    docs_root = cfg.paths.docs.rel_path.strip("/") if cfg.paths.docs.scheme == "project" else ""
+                    repo.stamp_docs_check_gen(
+                        report.ast_generation,
+                        spaces_sig=_build_stored_non_plan_docs_sig(
+                            ctx,
+                            repo,
+                            eff_spaces,
+                            doc_types,
+                            checkers,
+                            docs_root=docs_root,
+                            pre_merkles=sync_res.space_merkles,
+                        ),
+                    )
+                    report = replace(report, watermark_stamped=True)
+                else:
+                    repo.stamp_docs_check_gen(0)
         return report
 
     @task(
@@ -807,7 +814,8 @@ class KnowledgeDbModule(Module):
             prev_gen = int(wms.get(WM_LAST_DOCS_CHECK_GEN, "0") or 0)
             prev_sig = wms.get(WM_LAST_DOCS_CHECK_SIG, "")
             if prev_gen > 0 and prev_sig:
-                live_sig = _scan_non_plan_space_sig(ctx, repo, effective_spaces, doc_types, checkers, docs_root=docs_root)
+                with prof_scope(ctx, "Kdb/GateReverifyScan"):
+                    live_sig = _scan_non_plan_space_sig(ctx, repo, effective_spaces, doc_types, checkers, docs_root=docs_root)
                 if live_sig == prev_sig:
                     fast_summary = (
                         (self_step.summary if self_step is not None else "")
@@ -824,8 +832,9 @@ class KnowledgeDbModule(Module):
             sync_ast=not (not is_passed_reverify and req.prior_state == "pending"),
             pre_resolved_spaces=effective_spaces,
         )
-        affected_docs = _find_plan_affected_managed_docs(ctx, req, repo)
-        affected_hint = _format_affected_docs_hint(affected_docs)
+        with prof_scope(ctx, "Kdb/GateMatchPlanDocs"):
+            affected_docs = _find_plan_affected_managed_docs(ctx, req, repo)
+            affected_hint = _format_affected_docs_hint(affected_docs)
 
         if not is_passed_reverify and req.prior_state == "pending":
             if affected_docs:
