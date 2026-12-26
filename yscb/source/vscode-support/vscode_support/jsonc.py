@@ -283,8 +283,8 @@ def patch_jsonc_top_level(
         if new_keys and last_retained.comma_span is None:
             edits.append((last_retained.value_end, last_retained.value_end, ","))
         elif not new_keys and last_retained.comma_span is not None:
-            # Strip dangling trailing comma on new last property when keys after it were removed
-            if retained_indices[-1] < len(props) - 1:
+            # Strip trailing comma on final property when trailing keys were removed or the final managed key is updated
+            if retained_indices[-1] < len(props) - 1 or last_retained.key_name in updates:
                 edits.append((last_retained.comma_span[0], last_retained.comma_span[1], ""))
 
     if new_keys:
@@ -294,7 +294,7 @@ def patch_jsonc_top_level(
         ]
         block = f",{nl}".join(rendered_new)
         before_close = text[:close_idx]
-        prefix_sep = "" if (before_close.endswith("\n") or close_idx == open_idx + 1 and not before_close) else nl
+        prefix_sep = "" if before_close.endswith("\n") else nl
         if close_idx == open_idx + 1 or (not retained_indices and text[open_idx + 1 : close_idx].strip() == ""):
             insert_text = f"{nl}{block}{nl}"
             edits.append((open_idx + 1, close_idx, insert_text))

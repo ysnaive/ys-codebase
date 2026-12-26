@@ -6,10 +6,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 import sys
-from typing import Final
+from typing import Final, Optional
 
 from core.surface.sdk import SemanticUri, TaskContext, YscbError
-from core.surface.sdk.advanced import JsonValue
+from core.surface.sdk.advanced import AggregatedContributes, JsonValue
 
 from sdk import (
     ContributedDiagnosticsSpec,
@@ -61,7 +61,7 @@ def _normalize_owner_label(raw_owner: object, fallback_mod: str) -> str:
 
 
 def _collect_uri_mounts(ctx: TaskContext, project_abs: str) -> dict[str, str]:
-    """Query core.uri.list + core.uri.resolve and export visible URI mount roots relative to project://."""
+    """Query core.uri.list and export visible URI mount roots relative to project:// without per-scheme RPCs."""
     list_res = ctx.call("core.uri.list", {})
     if not list_res.ok or not isinstance(list_res.value, Mapping):
         return {"project": "."}
@@ -76,11 +76,13 @@ def _collect_uri_mounts(ctx: TaskContext, project_abs: str) -> dict[str, str]:
         scheme = entry.get("scheme")
         if not isinstance(scheme, str) or not scheme:
             continue
-        res = ctx.call("core.uri.resolve", {"uri": f"{scheme}://"})
-        if not res.ok or not isinstance(res.value, Mapping):
-            continue
-        rdata = res.value.get("data")
-        raw_path = rdata.get("path") if isinstance(rdata, Mapping) else None
+        raw_path = entry.get("target_path")
+        if not isinstance(raw_path, str) or not raw_path:
+            try:
+                phys = ctx.vfs.try_get_physical_path(SemanticUri(scheme, ""))
+            except (YscbError, ValueError):
+                phys = None
+            raw_path = str(phys) if phys is not None else None
         if not isinstance(raw_path, str) or not raw_path:
             continue
         rel = rel_posix_path(project_abs, raw_path)
@@ -169,23 +171,25 @@ def _serialize_action_spec(
 
 def _build_package_json_and_manifest(
     ctx: TaskContext,
+    *,
+    agg: Optional[AggregatedContributes] = None,
 ) -> tuple[dict[str, object], dict[str, object], tuple[str, ...], list[str]]:
     """Synthesize deterministic VS Code package.json and extension runtime contributes catalog."""
-    agg = ctx.load_contributes()
+    eff_agg = agg if agg is not None else ctx.load_contributes()
     warnings: list[str] = []
 
-    raw_views = agg.decode_point("views", dict[str, ContributedViewSpec]) if agg.has_point("views") else {}
+    raw_views = eff_agg.decode_point("views", dict[str, ContributedViewSpec]) if eff_agg.has_point("views") else {}
     raw_status_bar = (
-        agg.decode_point("status_bar", dict[str, ContributedStatusBarSpec]) if agg.has_point("status_bar") else {}
+        eff_agg.decode_point("status_bar", dict[str, ContributedStatusBarSpec]) if eff_agg.has_point("status_bar") else {}
     )
     raw_diags = (
-        agg.decode_point("diagnostics", dict[str, ContributedDiagnosticsSpec]) if agg.has_point("diagnostics") else {}
+        eff_agg.decode_point("diagnostics", dict[str, ContributedDiagnosticsSpec]) if eff_agg.has_point("diagnostics") else {}
     )
 
     ordered_views: list[tuple[int, str, str, ContributedViewSpec]] = []
     for vid, vspec in raw_views.items():
         validate_contrib_identifier(vid, label="views key")
-        origin = agg.provenance.origin_for(f"/views/{vid}")
+        origin = eff_agg.provenance.origin_for(f"/views/{vid}")
         owner = _normalize_owner_label(origin.final_owner if origin is not None else None, vspec.provider_task.module_id.value)
         ordered_views.append((vspec.order, owner, vid, vspec))
     ordered_views.sort(key=lambda item: (item[0], item[1], item[2]))
@@ -278,7 +282,7 @@ def _build_package_json_and_manifest(
     for sb_id in sorted(raw_status_bar.keys()):
         validate_contrib_identifier(sb_id, label="status_bar key")
         sbspec = raw_status_bar[sb_id]
-        origin = agg.provenance.origin_for(f"/status_bar/{sb_id}")
+        origin = eff_agg.provenance.origin_for(f"/status_bar/{sb_id}")
         owner = _normalize_owner_label(origin.final_owner if origin is not None else None, sbspec.provider_task.module_id.value)
         runtime_status_bars.append(
             {
@@ -296,7 +300,7 @@ def _build_package_json_and_manifest(
     for diag_id in sorted(raw_diags.keys()):
         validate_contrib_identifier(diag_id, label="diagnostics key")
         dspec = raw_diags[diag_id]
-        origin = agg.provenance.origin_for(f"/diagnostics/{diag_id}")
+        origin = eff_agg.provenance.origin_for(f"/diagnostics/{diag_id}")
         owner = _normalize_owner_label(origin.final_owner if origin is not None else None, dspec.provider_task.module_id.value)
         runtime_diags.append(
             {
@@ -354,6 +358,7 @@ def synthesize_local_extension(
     host_rel: str,
     yscb_rel: str,
     dry_run: bool = False,
+    agg: Optional[AggregatedContributes] = None,
 ) -> ExtensionSynthesisResult:
     """Materialize Route A local extension in strict 4-step atomic order (assets -> bundle -> workspace -> package)."""
     ext_root = SemanticUri("project", EXT_ROOT_REL)
@@ -371,7 +376,7 @@ def synthesize_local_extension(
     svg_bytes = ctx.vfs.read_bytes(SemanticUri("module", "vscode-support/assets/extension/resources/yscb-activity.svg"))
     icon_bytes = ctx.vfs.read_bytes(SemanticUri("module", "vscode-support/assets/extension/resources/yscb-icon.png"))
     bundle_bytes = ctx.vfs.read_bytes(SemanticUri("module", "vscode-support/assets/extension/dist/extension.js"))
-    package_doc, runtime_catalog, synthesized_views, warnings = _build_package_json_and_manifest(ctx)
+    package_doc, runtime_catalog, synthesized_views, warnings = _build_package_json_and_manifest(ctx, agg=agg)
     pkg_bytes = encode_deterministic_json(package_doc)
     bundle_sha = sha256_hex(bundle_bytes)
     pkg_sha = sha256_hex(pkg_bytes)

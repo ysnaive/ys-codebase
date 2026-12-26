@@ -207,6 +207,35 @@ class TestWorkspaceProjectorAndBridge(WorkspaceTestFixture):
         finally:
             (project_root / "pyrightconfig.json").unlink(missing_ok=True)
 
+    def test_managed_final_key_trailing_comma_and_later_pyright_conflict_revert(self) -> None:
+        # 1. Final managed key with trailing comma must strip cleanly on removal/update without CONFIG_INVALID
+        src = '{\n  "python.analysis.stubPath": "./old",\n  "json.schemas": [{"url": "./u.json"}],\n}\n'
+        patched = patch_jsonc_top_level(
+            src,
+            updates={"json.schemas": [{"url": "./u.json"}]},
+            removals=frozenset({"python.analysis.stubPath"}),
+            managed_keys=MANAGED_SETTINGS_KEYS,
+        )
+        self.assertEqual(parse_jsonc_object(patched), {"json.schemas": [{"url": "./u.json"}]})
+        self.assertNotIn("],\n}", patched)
+
+        # 2. If sync writes managed stubPath and pyrightconfig.json is added later, revert still cleans up stubPath
+        project_root = self.sandbox.project_dir
+        settings_path = project_root / ".vscode" / "settings.json"
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        settings_path.write_text('{"editor.tabSize": 2}\n', encoding="utf-8")
+        c = self.client()
+        self.assert_outcome_ok(c.call(VSCODE_SYNC_REF, VscodeSyncInput(dry_run=False)))
+        self.assertIn("python.analysis.stubPath", parse_jsonc_object(settings_path.read_text(encoding="utf-8")))
+        try:
+            (project_root / "pyrightconfig.json").write_text(json.dumps({"stubPath": "./ext_stubs"}), encoding="utf-8")
+            rep2 = self.assert_outcome_ok(c.call(VSCODE_SYNC_REF, VscodeSyncInput(dry_run=False)))
+            self.assertTrue(any("pyrightconfig.json" in w for w in rep2.warnings))
+            self.assert_outcome_ok(c.call(VSCODE_REVERT_REF, Empty()))
+            self.assertNotIn("python.analysis.stubPath", parse_jsonc_object(settings_path.read_text(encoding="utf-8")))
+        finally:
+            (project_root / "pyrightconfig.json").unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

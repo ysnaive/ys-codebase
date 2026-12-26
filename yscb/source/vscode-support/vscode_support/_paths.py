@@ -99,9 +99,11 @@ def zero_touch_write_bytes(
     *,
     dry_run: bool = False,
     retry_permission: bool = False,
+    exists_hint: Optional[bool] = None,
 ) -> bool:
     """Write bytes only when content differs; return True if write occurred (or would occur in dry_run)."""
-    if vfs.exists(uri):
+    exists = vfs.exists(uri) if exists_hint is None else exists_hint
+    if exists:
         try:
             if vfs.read_bytes(uri) == data:
                 return False

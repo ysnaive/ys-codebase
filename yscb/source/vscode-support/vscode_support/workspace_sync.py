@@ -37,6 +37,7 @@ from vscode_support.schema_projector import (
     remove_workspace_schemas,
 )
 from vscode_support.stub_bridge import (
+    inspect_pylance_stub_status,
     remove_pylance_stub_bridge,
     sync_pylance_stub_bridge,
 )
@@ -62,8 +63,6 @@ _DEFAULT_SEARCH_EXCLUDES: Final[tuple[str, ...]] = (
 @dataclass(frozen=True, slots=True)
 class _WorkspaceCoords:
     project_abs: str
-    host_abs: str
-    yscb_abs: str
     host_rel: str
     yscb_rel: str
 
@@ -96,14 +95,13 @@ class DevCheckValidatorOutput:
 
 
 def _resolve_uri_path(ctx: TaskContext, uri_str: str) -> str:
-    res = ctx.call("core.uri.resolve", {"uri": uri_str})
-    if not res.ok or not isinstance(res.value, Mapping):
-        raise YscbError(ErrorCode.URI_UNDEFINED, f"Cannot resolve required URI '{uri_str}'.")
-    data = res.value.get("data")
-    raw_p = data.get("path") if isinstance(data, Mapping) else None
-    if not isinstance(raw_p, str) or not raw_p:
+    try:
+        phys = ctx.vfs.try_get_physical_path(SemanticUri.parse(uri_str))
+    except (YscbError, ValueError) as exc:
+        raise YscbError(ErrorCode.URI_UNDEFINED, f"Cannot resolve required URI '{uri_str}'.") from exc
+    if phys is None:
         raise YscbError(ErrorCode.URI_UNDEFINED, f"Empty physical path for URI '{uri_str}'.")
-    return raw_p
+    return str(phys)
 
 
 def _resolve_workspace_coords(ctx: TaskContext) -> _WorkspaceCoords:
@@ -119,8 +117,6 @@ def _resolve_workspace_coords(ctx: TaskContext) -> _WorkspaceCoords:
     yscb_rel = rel_posix_path(project_abs, yscb_abs) or "yscb"
     return _WorkspaceCoords(
         project_abs=project_abs,
-        host_abs=host_abs,
-        yscb_abs=yscb_abs,
         host_rel=host_rel,
         yscb_rel=yscb_rel,
     )
@@ -191,57 +187,57 @@ def _as_str_list(val: JsonValue) -> list[str]:
 
 def run_status(ctx: TaskContext) -> VscodeProjectionReport:
     """Read-only inspection of current VS Code settings, schemas, SDK bridge, and extension hash."""
-    cfg = ctx.load_config(VscodeSupportConfig)
-    coords = _resolve_workspace_coords(ctx)
     warnings: list[str] = []
+    with ctx.profiler.scope_relative("Vscode/CoordsAndSettings"):
+        cfg = ctx.load_config(VscodeSupportConfig)
+        coords = _resolve_workspace_coords(ctx)
+        existing_text = "{}"
+        if ctx.vfs.exists(SETTINGS_URI):
+            existing_text = ctx.vfs.read_bytes(SETTINGS_URI).decode("utf-8")
+        existing = parse_jsonc_object(existing_text)
+        prev = _read_prev_managed(existing)
+        prev_stub = prev.get("stubPath") if isinstance(prev.get("stubPath"), str) else None
 
-    existing_text = "{}"
-    if ctx.vfs.exists(SETTINGS_URI):
-        existing_text = ctx.vfs.read_bytes(SETTINGS_URI).decode("utf-8")
-    existing = parse_jsonc_object(existing_text)
-    prev = _read_prev_managed(existing)
-    prev_stub = prev.get("stubPath") if isinstance(prev.get("stubPath"), str) else None
+    with ctx.profiler.scope_relative("Vscode/StubBridgeStatus"):
+        bridged_modules, stub_warnings = inspect_pylance_stub_status(
+            ctx,
+            enabled=cfg.sync_pylance_stubs,
+            yscb_rel=coords.yscb_rel,
+            existing_settings=existing,
+            prev_managed_stub_path=prev_stub,
+        )
+        warnings.extend(stub_warnings)
 
-    stub_plan = sync_pylance_stub_bridge(
-        ctx,
-        enabled=cfg.sync_pylance_stubs,
-        project_abs=coords.project_abs,
-        yscb_rel=coords.yscb_rel,
-        existing_settings=existing,
-        prev_managed_stub_path=prev_stub,
-        dry_run=True,
-    )
-    warnings.extend(stub_plan.warnings)
-
-    schemas_root = SemanticUri("project", ".vscode/schemas")
-    projected_schemas = len(list_files_recursive(ctx.vfs, schemas_root))
-    ext_ws_uri = SemanticUri("project", f"{EXT_ROOT_REL}/yscb-workspace.json")
-    ext_pkg_uri = SemanticUri("project", f"{EXT_ROOT_REL}/package.json")
-    ext_synced = ctx.vfs.exists(ext_ws_uri) and ctx.vfs.exists(ext_pkg_uri)
-    synthesized_views: tuple[str, ...] = ()
-    if ext_synced:
-        try:
-            ws_doc = json.loads(ctx.vfs.read_bytes(ext_ws_uri).decode("utf-8"))
-            pkg_bytes = ctx.vfs.read_bytes(ext_pkg_uri)
-            if isinstance(ws_doc, Mapping):
-                exp_pkg_sha = ws_doc.get("package_json_sha256")
-                if isinstance(exp_pkg_sha, str) and exp_pkg_sha != sha256_hex(pkg_bytes):
-                    warnings.append("Local extension package.json hash differs from yscb-workspace.json; run sync.")
-                ctb = ws_doc.get("contributes")
-                raw_v = ctb.get("views") if isinstance(ctb, Mapping) else None
-                if isinstance(raw_v, list):
-                    synthesized_views = tuple(
-                        str(v["view_id"]) for v in raw_v if isinstance(v, Mapping) and isinstance(v.get("view_id"), str)
-                    )
-        except (OSError, UnicodeDecodeError, ValueError, YscbError) as exc:
-            warnings.append(f"Failed to read local extension state: {exc}")
+    with ctx.profiler.scope_relative("Vscode/SchemasAndExtStatus"):
+        schemas_root = SemanticUri("project", ".vscode/schemas")
+        projected_schemas = len(list_files_recursive(ctx.vfs, schemas_root))
+        ext_ws_uri = SemanticUri("project", f"{EXT_ROOT_REL}/yscb-workspace.json")
+        ext_pkg_uri = SemanticUri("project", f"{EXT_ROOT_REL}/package.json")
+        ext_synced = ctx.vfs.exists(ext_ws_uri) and ctx.vfs.exists(ext_pkg_uri)
+        synthesized_views: tuple[str, ...] = ()
+        if ext_synced:
+            try:
+                ws_doc = json.loads(ctx.vfs.read_bytes(ext_ws_uri).decode("utf-8"))
+                pkg_bytes = ctx.vfs.read_bytes(ext_pkg_uri)
+                if isinstance(ws_doc, Mapping):
+                    exp_pkg_sha = ws_doc.get("package_json_sha256")
+                    if isinstance(exp_pkg_sha, str) and exp_pkg_sha != sha256_hex(pkg_bytes):
+                        warnings.append("Local extension package.json hash differs from yscb-workspace.json; run sync.")
+                    ctb = ws_doc.get("contributes")
+                    raw_v = ctb.get("views") if isinstance(ctb, Mapping) else None
+                    if isinstance(raw_v, list):
+                        synthesized_views = tuple(
+                            str(v["view_id"]) for v in raw_v if isinstance(v, Mapping) and isinstance(v.get("view_id"), str)
+                        )
+            except (OSError, UnicodeDecodeError, ValueError, YscbError) as exc:
+                warnings.append(f"Failed to read local extension state: {exc}")
 
     return VscodeProjectionReport(
         ok=True,
         dry_run=True,
         settings_updated=False,
         extension_synced=ext_synced,
-        bridged_sdk_modules=stub_plan.bridged_modules,
+        bridged_sdk_modules=bridged_modules,
         projected_schemas=projected_schemas,
         synthesized_views=synthesized_views,
         warnings=tuple(warnings),
@@ -250,92 +246,106 @@ def run_status(ctx: TaskContext) -> VscodeProjectionReport:
 
 def run_sync(ctx: TaskContext, *, dry_run: bool = False) -> VscodeProjectionReport:
     """Reconcile SDK stubs, JSON schemas, .vscode/settings.json, and Route A local extension."""
-    cfg = ctx.load_config(VscodeSupportConfig)
-    coords = _resolve_workspace_coords(ctx)
     warnings: list[str] = []
+    with ctx.profiler.scope_relative("Vscode/CoordsAndSettings"):
+        cfg = ctx.load_config(VscodeSupportConfig)
+        coords = _resolve_workspace_coords(ctx)
+        settings_existed = ctx.vfs.exists(SETTINGS_URI)
+        existing_text = ctx.vfs.read_bytes(SETTINGS_URI).decode("utf-8") if settings_existed else "{}\n"
+        existing = parse_jsonc_object(existing_text)
+        prev = _read_prev_managed(existing)
+        prev_stub = prev.get("stubPath") if isinstance(prev.get("stubPath"), str) else None
+        agg = ctx.load_contributes()
 
-    existing_text = "{}\n"
-    if ctx.vfs.exists(SETTINGS_URI):
-        existing_text = ctx.vfs.read_bytes(SETTINGS_URI).decode("utf-8")
-    existing = parse_jsonc_object(existing_text)
-    prev = _read_prev_managed(existing)
-    prev_stub = prev.get("stubPath") if isinstance(prev.get("stubPath"), str) else None
+    with ctx.profiler.scope_relative("Vscode/StubBridge"):
+        stub_plan = sync_pylance_stub_bridge(
+            ctx,
+            enabled=cfg.sync_pylance_stubs,
+            project_abs=coords.project_abs,
+            yscb_rel=coords.yscb_rel,
+            existing_settings=existing,
+            prev_managed_stub_path=prev_stub,
+            dry_run=dry_run,
+        )
+        warnings.extend(stub_plan.warnings)
 
-    stub_plan = sync_pylance_stub_bridge(
-        ctx,
-        enabled=cfg.sync_pylance_stubs,
-        project_abs=coords.project_abs,
-        yscb_rel=coords.yscb_rel,
-        existing_settings=existing,
-        prev_managed_stub_path=prev_stub,
-        dry_run=dry_run,
-    )
-    warnings.extend(stub_plan.warnings)
+    with ctx.profiler.scope_relative("Vscode/SchemaProjector"):
+        schema_res = project_workspace_schemas(ctx, yscb_rel=coords.yscb_rel, dry_run=dry_run, agg=agg)
+        warnings.extend(schema_res.warnings)
 
-    schema_res = project_workspace_schemas(ctx, yscb_rel=coords.yscb_rel, dry_run=dry_run)
-    warnings.extend(schema_res.warnings)
+    with ctx.profiler.scope_relative("Vscode/ExtSynthesizer"):
+        ext_res = synthesize_local_extension(
+            ctx,
+            cfg=cfg,
+            project_abs=coords.project_abs,
+            host_rel=coords.host_rel,
+            yscb_rel=coords.yscb_rel,
+            dry_run=dry_run,
+            agg=agg,
+        )
+        warnings.extend(ext_res.warnings)
 
-    ext_res = synthesize_local_extension(
-        ctx,
-        cfg=cfg,
-        project_abs=coords.project_abs,
-        host_rel=coords.host_rel,
-        yscb_rel=coords.yscb_rel,
-        dry_run=dry_run,
-    )
-    warnings.extend(ext_res.warnings)
-
-    updates: dict[str, JsonValue] = {}
-    removals: set[str] = set()
-    if cfg.sync_pylance_stubs and stub_plan.stub_path is not None:
-        updates["python.analysis.stubPath"] = stub_plan.stub_path
-    elif not cfg.sync_pylance_stubs and prev_stub is not None:
+    with ctx.profiler.scope_relative("Vscode/PatchSettings"):
+        updates: dict[str, JsonValue] = {}
+        removals: set[str] = set()
         cur_sp = existing.get("python.analysis.stubPath")
-        if isinstance(cur_sp, str) and norm_host_posix(cur_sp) == norm_host_posix(prev_stub):
-            removals.add("python.analysis.stubPath")
+        managed_stub_record: Optional[str] = stub_plan.stub_path
+        if cfg.sync_pylance_stubs and stub_plan.stub_path is not None:
+            updates["python.analysis.stubPath"] = stub_plan.stub_path
+        elif cfg.sync_pylance_stubs and prev_stub is not None:
+            # Retain revert ownership when an external pyrightconfig/pyproject conflict appears after prior managed sync
+            if isinstance(cur_sp, str) and norm_host_posix(cur_sp) == norm_host_posix(prev_stub):
+                managed_stub_record = prev_stub
+        elif not cfg.sync_pylance_stubs and prev_stub is not None:
+            if isinstance(cur_sp, str) and norm_host_posix(cur_sp) == norm_host_posix(prev_stub):
+                removals.add("python.analysis.stubPath")
 
-    updates["python.analysis.extraPaths"] = _merge_extra_paths(
-        existing.get("python.analysis.extraPaths"),
-        _as_str_list(prev.get("extraPaths")),
-        stub_plan.extra_paths,
-    )
-    updates["files.watcherExclude"] = _merge_bool_map(
-        existing.get("files.watcherExclude"),
-        _as_str_list(prev.get("watcherExclude")),
-        _DEFAULT_WATCHER_EXCLUDES,
-    )
-    updates["search.exclude"] = _merge_bool_map(
-        existing.get("search.exclude"),
-        _as_str_list(prev.get("searchExclude")),
-        _DEFAULT_SEARCH_EXCLUDES,
-    )
-    updates["json.schemas"] = _merge_json_schemas(
-        existing.get("json.schemas"),
-        _as_str_list(prev.get("jsonSchemas")),
-        schema_res.json_schemas,
-    )
-    updates["_yscb_managed"] = {
-        "schema_version": 2,
-        "stubPath": stub_plan.stub_path,
-        "extraPaths": list(stub_plan.extra_paths),
-        "watcherExclude": list(_DEFAULT_WATCHER_EXCLUDES),
-        "searchExclude": list(_DEFAULT_SEARCH_EXCLUDES),
-        "jsonSchemas": [str(item.get("url", "")) for item in schema_res.json_schemas],
-    }
+        updates["python.analysis.extraPaths"] = _merge_extra_paths(
+            existing.get("python.analysis.extraPaths"),
+            _as_str_list(prev.get("extraPaths")),
+            stub_plan.extra_paths,
+        )
+        updates["files.watcherExclude"] = _merge_bool_map(
+            existing.get("files.watcherExclude"),
+            _as_str_list(prev.get("watcherExclude")),
+            _DEFAULT_WATCHER_EXCLUDES,
+        )
+        updates["search.exclude"] = _merge_bool_map(
+            existing.get("search.exclude"),
+            _as_str_list(prev.get("searchExclude")),
+            _DEFAULT_SEARCH_EXCLUDES,
+        )
+        updates["json.schemas"] = _merge_json_schemas(
+            existing.get("json.schemas"),
+            _as_str_list(prev.get("jsonSchemas")),
+            schema_res.json_schemas,
+        )
+        updates["_yscb_managed"] = {
+            "schema_version": 2,
+            "stubPath": managed_stub_record,
+            "extraPaths": list(stub_plan.extra_paths),
+            "watcherExclude": list(_DEFAULT_WATCHER_EXCLUDES),
+            "searchExclude": list(_DEFAULT_SEARCH_EXCLUDES),
+            "jsonSchemas": [str(item.get("url", "")) for item in schema_res.json_schemas],
+        }
 
-    patched_text = patch_jsonc_top_level(
-        existing_text,
-        updates=updates,
-        removals=frozenset(removals),
-        managed_keys=MANAGED_SETTINGS_KEYS,
-    )
-    settings_updated = zero_touch_write_bytes(
-        ctx.vfs,
-        SETTINGS_URI,
-        patched_text.encode("utf-8"),
-        dry_run=dry_run,
-        retry_permission=True,
-    )
+        patched_text = patch_jsonc_top_level(
+            existing_text,
+            updates=updates,
+            removals=frozenset(removals),
+            managed_keys=MANAGED_SETTINGS_KEYS,
+        )
+        if settings_existed and patched_text == existing_text:
+            settings_updated = False
+        else:
+            settings_updated = zero_touch_write_bytes(
+                ctx.vfs,
+                SETTINGS_URI,
+                patched_text.encode("utf-8"),
+                dry_run=dry_run,
+                retry_permission=True,
+                exists_hint=settings_existed,
+            )
 
     return VscodeProjectionReport(
         ok=True,
@@ -352,50 +362,53 @@ def run_sync(ctx: TaskContext, *, dry_run: bool = False) -> VscodeProjectionRepo
 def run_revert(ctx: TaskContext) -> VscodeProjectionReport:
     """Reversibly strip all 2.0 managed settings entries and delete schemas, extension, and typings."""
     settings_updated = False
-    if ctx.vfs.exists(SETTINGS_URI):
-        existing_text = ctx.vfs.read_bytes(SETTINGS_URI).decode("utf-8")
-        existing = parse_jsonc_object(existing_text)
-        prev = _read_prev_managed(existing)
-        if prev:
-            updates: dict[str, JsonValue] = {}
-            removals: set[str] = {"_yscb_managed"}
-            prev_stub = prev.get("stubPath")
-            cur_stub = existing.get("python.analysis.stubPath")
-            if isinstance(prev_stub, str) and isinstance(cur_stub, str) and norm_host_posix(cur_stub) == norm_host_posix(prev_stub):
-                removals.add("python.analysis.stubPath")
-            rem_extra = _merge_extra_paths(existing.get("python.analysis.extraPaths"), _as_str_list(prev.get("extraPaths")), ())
-            if rem_extra:
-                updates["python.analysis.extraPaths"] = rem_extra
-            elif "python.analysis.extraPaths" in existing:
-                removals.add("python.analysis.extraPaths")
-            rem_watch = _merge_bool_map(existing.get("files.watcherExclude"), _as_str_list(prev.get("watcherExclude")), ())
-            if rem_watch:
-                updates["files.watcherExclude"] = rem_watch
-            elif "files.watcherExclude" in existing:
-                removals.add("files.watcherExclude")
-            rem_search = _merge_bool_map(existing.get("search.exclude"), _as_str_list(prev.get("searchExclude")), ())
-            if rem_search:
-                updates["search.exclude"] = rem_search
-            elif "search.exclude" in existing:
-                removals.add("search.exclude")
-            rem_schemas = _merge_json_schemas(existing.get("json.schemas"), _as_str_list(prev.get("jsonSchemas")), ())
-            if rem_schemas:
-                updates["json.schemas"] = rem_schemas
-            elif "json.schemas" in existing:
-                removals.add("json.schemas")
-            patched = patch_jsonc_top_level(
-                existing_text,
-                updates=updates,
-                removals=frozenset(removals),
-                managed_keys=MANAGED_SETTINGS_KEYS,
-            )
-            settings_updated = zero_touch_write_bytes(
-                ctx.vfs, SETTINGS_URI, patched.encode("utf-8"), retry_permission=True
-            )
+    with ctx.profiler.scope_relative("Vscode/RevertSettings"):
+        if ctx.vfs.exists(SETTINGS_URI):
+            existing_text = ctx.vfs.read_bytes(SETTINGS_URI).decode("utf-8")
+            existing = parse_jsonc_object(existing_text)
+            prev = _read_prev_managed(existing)
+            if prev:
+                updates: dict[str, JsonValue] = {}
+                removals: set[str] = {"_yscb_managed"}
+                prev_stub = prev.get("stubPath")
+                cur_stub = existing.get("python.analysis.stubPath")
+                if isinstance(prev_stub, str) and isinstance(cur_stub, str) and norm_host_posix(cur_stub) == norm_host_posix(prev_stub):
+                    removals.add("python.analysis.stubPath")
+                rem_extra = _merge_extra_paths(existing.get("python.analysis.extraPaths"), _as_str_list(prev.get("extraPaths")), ())
+                if rem_extra:
+                    updates["python.analysis.extraPaths"] = rem_extra
+                elif "python.analysis.extraPaths" in existing:
+                    removals.add("python.analysis.extraPaths")
+                rem_watch = _merge_bool_map(existing.get("files.watcherExclude"), _as_str_list(prev.get("watcherExclude")), ())
+                if rem_watch:
+                    updates["files.watcherExclude"] = rem_watch
+                elif "files.watcherExclude" in existing:
+                    removals.add("files.watcherExclude")
+                rem_search = _merge_bool_map(existing.get("search.exclude"), _as_str_list(prev.get("searchExclude")), ())
+                if rem_search:
+                    updates["search.exclude"] = rem_search
+                elif "search.exclude" in existing:
+                    removals.add("search.exclude")
+                rem_schemas = _merge_json_schemas(existing.get("json.schemas"), _as_str_list(prev.get("jsonSchemas")), ())
+                if rem_schemas:
+                    updates["json.schemas"] = rem_schemas
+                elif "json.schemas" in existing:
+                    removals.add("json.schemas")
+                patched = patch_jsonc_top_level(
+                    existing_text,
+                    updates=updates,
+                    removals=frozenset(removals),
+                    managed_keys=MANAGED_SETTINGS_KEYS,
+                )
+                if patched != existing_text:
+                    settings_updated = zero_touch_write_bytes(
+                        ctx.vfs, SETTINGS_URI, patched.encode("utf-8"), retry_permission=True, exists_hint=True
+                    )
 
-    remove_workspace_schemas(ctx)
-    remove_local_extension(ctx)
-    remove_pylance_stub_bridge(ctx)
+    with ctx.profiler.scope_relative("Vscode/RevertArtifacts"):
+        remove_workspace_schemas(ctx)
+        remove_local_extension(ctx)
+        remove_pylance_stub_bridge(ctx)
     return VscodeProjectionReport(
         ok=True,
         dry_run=False,
@@ -464,93 +477,95 @@ def run_validate_contributes_and_bundle(
     root_uri = SemanticUri.parse(req.source_root_uri)
     base_rel = root_uri.rel_path.rstrip("/")
 
-    contrib_rel = f"{base_rel}/contributes/vscode-support.json" if base_rel else "contributes/vscode-support.json"
-    contrib_uri = SemanticUri(root_uri.scheme, contrib_rel)
-    if ctx.vfs.exists(contrib_uri):
-        try:
-            doc = json.loads(ctx.vfs.read_bytes(contrib_uri).decode("utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError, YscbError) as exc:
-            findings.append(
-                DevCheckFinding(
-                    rule_id="VSCODE_CONTRIB_JSON_INVALID",
-                    severity="fail",
-                    message=f"Failed to parse contributes/vscode-support.json: {exc}",
-                    file="contributes/vscode-support.json",
-                )
-            )
-            doc = None
-        if isinstance(doc, Mapping):
-            for pt in ("views", "status_bar", "json_schemas", "diagnostics"):
-                _validate_contrib_id_map(findings, doc, pt, "contributes/vscode-support.json")
-
-    if req.module_id == "vscode-support":
-        ext_src_uri = SemanticUri(root_uri.scheme, f"{base_rel}/extension_src/src" if base_rel else "extension_src/src")
-        if ctx.vfs.exists(ext_src_uri):
-            bm_rel = f"{base_rel}/assets/extension/bundle_manifest.json" if base_rel else "assets/extension/bundle_manifest.json"
-            dist_rel = f"{base_rel}/assets/extension/dist/extension.js" if base_rel else "assets/extension/dist/extension.js"
-            bm_uri = SemanticUri(root_uri.scheme, bm_rel)
-            dist_uri = SemanticUri(root_uri.scheme, dist_rel)
-            if not ctx.vfs.exists(bm_uri) or not ctx.vfs.exists(dist_uri):
+    with ctx.profiler.scope_relative("Vscode/ValidateContributes"):
+        contrib_rel = f"{base_rel}/contributes/vscode-support.json" if base_rel else "contributes/vscode-support.json"
+        contrib_uri = SemanticUri(root_uri.scheme, contrib_rel)
+        if ctx.vfs.exists(contrib_uri):
+            try:
+                doc = json.loads(ctx.vfs.read_bytes(contrib_uri).decode("utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError, YscbError) as exc:
                 findings.append(
                     DevCheckFinding(
-                        rule_id="VSCODE_BUNDLE_MISSING",
+                        rule_id="VSCODE_CONTRIB_JSON_INVALID",
                         severity="fail",
-                        message="assets/extension/bundle_manifest.json or dist/extension.js is missing.",
-                        file="assets/extension/bundle_manifest.json",
+                        message=f"Failed to parse contributes/vscode-support.json: {exc}",
+                        file="contributes/vscode-support.json",
                     )
                 )
-            else:
-                try:
-                    bm = json.loads(ctx.vfs.read_bytes(bm_uri).decode("utf-8"))
-                    dist_bytes = ctx.vfs.read_bytes(dist_uri)
-                    if len(dist_bytes) >= 200 * 1024:
-                        findings.append(
-                            DevCheckFinding(
-                                rule_id="VSCODE_BUNDLE_TOO_LARGE",
-                                severity="fail",
-                                message=f"dist/extension.js ({len(dist_bytes)} bytes) exceeds 200 KiB limit.",
-                                file="assets/extension/dist/extension.js",
-                            )
-                        )
-                    if not isinstance(bm, Mapping) or bm.get("dist_sha256") != sha256_hex(dist_bytes):
-                        findings.append(
-                            DevCheckFinding(
-                                rule_id="VSCODE_BUNDLE_DRIFT",
-                                severity="fail",
-                                message="assets/extension/dist/extension.js SHA-256 mismatches bundle_manifest.json; rebuild extension_src.",
-                                file="assets/extension/bundle_manifest.json",
-                            )
-                        )
-                    recorded = bm.get("sources") if isinstance(bm, Mapping) else None
-                    actual_src_files = list_files_recursive(ctx.vfs, ext_src_uri)
-                    actual_map = {
-                        rel_f: sha256_hex(
-                            ctx.vfs.read_bytes(
-                                SemanticUri(
-                                    root_uri.scheme,
-                                    f"{base_rel}/extension_src/src/{rel_f}" if base_rel else f"extension_src/src/{rel_f}",
-                                )
-                            )
-                        )
-                        for rel_f in actual_src_files
-                        if rel_f.endswith(".ts")
-                    }
-                    if not isinstance(recorded, Mapping) or dict(recorded) != actual_map:
-                        findings.append(
-                            DevCheckFinding(
-                                rule_id="VSCODE_BUNDLE_SRC_DRIFT",
-                                severity="fail",
-                                message="extension_src/src/*.ts hashes mismatch assets/extension/bundle_manifest.json; run extension_src/build.mjs.",
-                                file="assets/extension/bundle_manifest.json",
-                            )
-                        )
-                except (OSError, UnicodeDecodeError, ValueError, YscbError) as exc:
+                doc = None
+            if isinstance(doc, Mapping):
+                for pt in ("views", "status_bar", "json_schemas", "diagnostics"):
+                    _validate_contrib_id_map(findings, doc, pt, "contributes/vscode-support.json")
+
+    if req.module_id == "vscode-support":
+        with ctx.profiler.scope_relative("Vscode/ValidateBundle"):
+            ext_src_uri = SemanticUri(root_uri.scheme, f"{base_rel}/extension_src/src" if base_rel else "extension_src/src")
+            if ctx.vfs.exists(ext_src_uri):
+                bm_rel = f"{base_rel}/assets/extension/bundle_manifest.json" if base_rel else "assets/extension/bundle_manifest.json"
+                dist_rel = f"{base_rel}/assets/extension/dist/extension.js" if base_rel else "assets/extension/dist/extension.js"
+                bm_uri = SemanticUri(root_uri.scheme, bm_rel)
+                dist_uri = SemanticUri(root_uri.scheme, dist_rel)
+                if not ctx.vfs.exists(bm_uri) or not ctx.vfs.exists(dist_uri):
                     findings.append(
                         DevCheckFinding(
-                            rule_id="VSCODE_BUNDLE_CHECK_ERROR",
+                            rule_id="VSCODE_BUNDLE_MISSING",
                             severity="fail",
-                            message=f"Failed to verify extension bundle sync: {exc}",
+                            message="assets/extension/bundle_manifest.json or dist/extension.js is missing.",
                             file="assets/extension/bundle_manifest.json",
                         )
                     )
+                else:
+                    try:
+                        bm = json.loads(ctx.vfs.read_bytes(bm_uri).decode("utf-8"))
+                        dist_bytes = ctx.vfs.read_bytes(dist_uri)
+                        if len(dist_bytes) >= 200 * 1024:
+                            findings.append(
+                                DevCheckFinding(
+                                    rule_id="VSCODE_BUNDLE_TOO_LARGE",
+                                    severity="fail",
+                                    message=f"dist/extension.js ({len(dist_bytes)} bytes) exceeds 200 KiB limit.",
+                                    file="assets/extension/dist/extension.js",
+                                )
+                            )
+                        if not isinstance(bm, Mapping) or bm.get("dist_sha256") != sha256_hex(dist_bytes):
+                            findings.append(
+                                DevCheckFinding(
+                                    rule_id="VSCODE_BUNDLE_DRIFT",
+                                    severity="fail",
+                                    message="assets/extension/dist/extension.js SHA-256 mismatches bundle_manifest.json; rebuild extension_src.",
+                                    file="assets/extension/bundle_manifest.json",
+                                )
+                            )
+                        recorded = bm.get("sources") if isinstance(bm, Mapping) else None
+                        actual_src_files = list_files_recursive(ctx.vfs, ext_src_uri)
+                        actual_map = {
+                            rel_f: sha256_hex(
+                                ctx.vfs.read_bytes(
+                                    SemanticUri(
+                                        root_uri.scheme,
+                                        f"{base_rel}/extension_src/src/{rel_f}" if base_rel else f"extension_src/src/{rel_f}",
+                                    )
+                                )
+                            )
+                            for rel_f in actual_src_files
+                            if rel_f.endswith(".ts")
+                        }
+                        if not isinstance(recorded, Mapping) or dict(recorded) != actual_map:
+                            findings.append(
+                                DevCheckFinding(
+                                    rule_id="VSCODE_BUNDLE_SRC_DRIFT",
+                                    severity="fail",
+                                    message="extension_src/src/*.ts hashes mismatch assets/extension/bundle_manifest.json; run extension_src/build.mjs.",
+                                    file="assets/extension/bundle_manifest.json",
+                                )
+                            )
+                    except (OSError, UnicodeDecodeError, ValueError, YscbError) as exc:
+                        findings.append(
+                            DevCheckFinding(
+                                rule_id="VSCODE_BUNDLE_CHECK_ERROR",
+                                severity="fail",
+                                message=f"Failed to verify extension bundle sync: {exc}",
+                                file="assets/extension/bundle_manifest.json",
+                            )
+                        )
     return DevCheckValidatorOutput(findings=tuple(findings))

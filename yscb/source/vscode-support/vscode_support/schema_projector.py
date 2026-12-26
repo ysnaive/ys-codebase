@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 import json
+from typing import Optional
 
 from core.surface.sdk import SemanticUri, TaskContext, YscbError
-from core.surface.sdk.advanced import JsonValue
+from core.surface.sdk.advanced import AggregatedContributes, JsonValue
 
 from sdk import JsonSchemaBindingSpec, validate_contrib_identifier
 from vscode_support._paths import (
@@ -37,25 +38,24 @@ def _yscb_match_prefix(yscb_rel: str) -> str:
 
 def _prune_orphan_schemas(
     ctx: TaskContext,
+    existing_rel_files: frozenset[str],
     desired_rel_files: frozenset[str],
     *,
     dry_run: bool,
 ) -> bool:
     """Remove stale schema files under project://.vscode/schemas/ not in desired_rel_files."""
-    schemas_root = SemanticUri("project", ".vscode/schemas")
-    if not ctx.vfs.exists(schemas_root):
-        return False
     changed = False
-    for existing in list_files_recursive(ctx.vfs, schemas_root):
-        if existing not in desired_rel_files:
-            changed = True
-            if not dry_run:
-                ctx.vfs.delete(SemanticUri("project", f".vscode/schemas/{existing}"))
+    for existing in sorted(existing_rel_files - desired_rel_files):
+        changed = True
+        if not dry_run:
+            ctx.vfs.delete(SemanticUri("project", f".vscode/schemas/{existing}"))
     if not dry_run:
         for sub in ("config", "contributes", "custom"):
-            sub_u = SemanticUri("project", f".vscode/schemas/{sub}")
-            if ctx.vfs.exists(sub_u) and not list_files_recursive(ctx.vfs, sub_u):
-                ctx.vfs.delete(sub_u, recursive=True)
+            sub_prefix = f"{sub}/"
+            if not any(f.startswith(sub_prefix) for f in desired_rel_files):
+                sub_u = SemanticUri("project", f".vscode/schemas/{sub}")
+                if ctx.vfs.exists(sub_u):
+                    ctx.vfs.delete(sub_u, recursive=True)
     return changed
 
 
@@ -64,6 +64,7 @@ def project_workspace_schemas(
     *,
     yscb_rel: str,
     dry_run: bool = False,
+    agg: Optional[AggregatedContributes] = None,
 ) -> SchemaProjectionResult:
     """Consume core.schema.inspect and json_schemas contributes to materialize .vscode/schemas/."""
     warnings: list[str] = []
@@ -110,10 +111,10 @@ def project_workspace_schemas(
     else:
         warnings.append("core.schema.inspect unavailable; skipping core module schema projection.")
 
-    agg = ctx.load_contributes()
+    eff_agg = agg if agg is not None else ctx.load_contributes()
     contrib_schemas = (
-        agg.decode_point("json_schemas", dict[str, JsonSchemaBindingSpec])
-        if agg.has_point("json_schemas")
+        eff_agg.decode_point("json_schemas", dict[str, JsonSchemaBindingSpec])
+        if eff_agg.has_point("json_schemas")
         else {}
     )
     if isinstance(contrib_schemas, Mapping):
@@ -144,12 +145,20 @@ def project_workspace_schemas(
                 }
             )
 
+    schemas_root = SemanticUri("project", ".vscode/schemas")
+    existing_schemas = frozenset(list_files_recursive(ctx.vfs, schemas_root))
     changed = False
     for rel_file in sorted(desired_files.keys()):
         dst_u = SemanticUri("project", f".vscode/schemas/{rel_file}")
-        if zero_touch_write_bytes(ctx.vfs, dst_u, desired_files[rel_file], dry_run=dry_run):
+        if zero_touch_write_bytes(
+            ctx.vfs,
+            dst_u,
+            desired_files[rel_file],
+            dry_run=dry_run,
+            exists_hint=(rel_file in existing_schemas),
+        ):
             changed = True
-    if _prune_orphan_schemas(ctx, frozenset(desired_files.keys()), dry_run=dry_run):
+    if _prune_orphan_schemas(ctx, existing_schemas, frozenset(desired_files.keys()), dry_run=dry_run):
         changed = True
     bindings.sort(key=lambda b: str(b.get("url", "")))
     return SchemaProjectionResult(

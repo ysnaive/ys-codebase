@@ -8,7 +8,7 @@ import sys
 import tomllib
 from typing import Optional
 
-from core.surface.sdk import SemanticUri, TaskContext, YscbError
+from core.surface.sdk import ScopedVfs, SemanticUri, TaskContext, YscbError
 from core.surface.sdk.advanced import JsonValue
 
 from vscode_support._paths import (
@@ -36,7 +36,7 @@ class StubBridgePlan:
 def _discover_active_module_roots(ctx: TaskContext) -> dict[str, SemanticUri]:
     """Discover active module roots (module.source:// takes precedence over module://)."""
     roots: dict[str, SemanticUri] = {}
-    for scheme in ("module", "module.source"):
+    for scheme in ("module.source", "module"):
         base = SemanticUri(scheme, "")
         if not ctx.vfs.exists(base):
             continue
@@ -46,7 +46,7 @@ def _discover_active_module_roots(ctx: TaskContext) -> dict[str, SemanticUri]:
             continue
         for ent_uri in entries:
             name = ent_uri.rel_path.rsplit("/", 1)[-1]
-            if not name or name.startswith(".") or name == "__pycache__":
+            if not name or name.startswith(".") or name == "__pycache__" or name in roots:
                 continue
             try:
                 if not ctx.vfs.stat(ent_uri).is_dir:
@@ -56,6 +56,47 @@ def _discover_active_module_roots(ctx: TaskContext) -> dict[str, SemanticUri]:
             if ctx.vfs.exists(SemanticUri(scheme, f"{name}/manifest.json")):
                 roots[name] = ent_uri
     return dict(sorted(roots.items()))
+
+
+def _zero_touch_empty_file(vfs: ScopedVfs, uri: SemanticUri, *, dry_run: bool) -> bool:
+    """Zero-touch ensure a 0-byte marker file (such as __init__.py) via a single stat check."""
+    try:
+        st = vfs.stat(uri)
+        if st.exists and not st.is_dir and st.size_bytes == 0:
+            return False
+    except (OSError, YscbError):
+        pass
+    if dry_run:
+        return True
+    vfs.write_bytes(uri, b"")
+    return True
+
+
+def _check_stub_path_conflicts(
+    ctx: TaskContext,
+    *,
+    desired_stub_path: str,
+    existing_settings: Mapping[str, JsonValue],
+    prev_managed_stub_path: Optional[str],
+) -> tuple[bool, list[str]]:
+    """Detect conflicting external pyright/pyproject or non-managed settings.json stubPath entries."""
+    warnings: list[str] = []
+    stub_conflict = False
+    ext_warn = _detect_external_pyright_stub_path(ctx, desired_stub_path)
+    if ext_warn is not None:
+        stub_conflict = True
+        warnings.append(ext_warn)
+    raw_existing_sp = existing_settings.get("python.analysis.stubPath")
+    if isinstance(raw_existing_sp, str) and raw_existing_sp.strip():
+        is_prev_managed = prev_managed_stub_path is not None and norm_host_posix(raw_existing_sp) == norm_host_posix(
+            prev_managed_stub_path
+        )
+        if not is_prev_managed and norm_host_posix(raw_existing_sp) != norm_host_posix(desired_stub_path):
+            stub_conflict = True
+            warnings.append(
+                f".vscode/settings.json sets custom python.analysis.stubPath={raw_existing_sp!r}; keeping user setting."
+            )
+    return (stub_conflict, warnings)
 
 
 def _detect_external_pyright_stub_path(ctx: TaskContext, desired_stub_path: str) -> Optional[str]:
@@ -126,15 +167,14 @@ def _sync_single_module_sdk(
 ) -> tuple[bool, bool]:
     """Mirror single-file sdk.py or sdk/ package into cache://@/typings/yscb/<pkg>/; return (bridged, changed)."""
     src_file = SemanticUri(mod_uri.scheme, f"{mod_uri.rel_path}/sdk.py")
-    src_pkg_init = SemanticUri(mod_uri.scheme, f"{mod_uri.rel_path}/sdk/__init__.py")
     has_file = ctx.vfs.exists(src_file)
-    has_pkg = ctx.vfs.exists(src_pkg_init)
+    has_pkg = False if has_file else ctx.vfs.exists(SemanticUri(mod_uri.scheme, f"{mod_uri.rel_path}/sdk/__init__.py"))
     if not has_file and not has_pkg:
         return (False, False)
 
     changed = False
     pkg_base = f"@/typings/yscb/{pkg_name}"
-    if zero_touch_write_bytes(ctx.vfs, SemanticUri("cache", f"{pkg_base}/__init__.py"), b"", dry_run=dry_run):
+    if _zero_touch_empty_file(ctx.vfs, SemanticUri("cache", f"{pkg_base}/__init__.py"), dry_run=dry_run):
         changed = True
 
     dst_file = SemanticUri("cache", f"{pkg_base}/sdk.py")
@@ -170,6 +210,35 @@ def _sync_single_module_sdk(
     return (True, changed)
 
 
+def inspect_pylance_stub_status(
+    ctx: TaskContext,
+    *,
+    enabled: bool,
+    yscb_rel: str,
+    existing_settings: Mapping[str, JsonValue],
+    prev_managed_stub_path: Optional[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Lightweight read-only status inspection returning (bridged_modules, warnings) without file diff or env check."""
+    if not enabled:
+        return ((), ())
+    active_roots = _discover_active_module_roots(ctx)
+    bridged_mods: list[str] = []
+    for mod_id, mod_uri in active_roots.items():
+        if ctx.vfs.exists(SemanticUri(mod_uri.scheme, f"{mod_uri.rel_path}/sdk.py")) or ctx.vfs.exists(
+            SemanticUri(mod_uri.scheme, f"{mod_uri.rel_path}/sdk/__init__.py")
+        ):
+            bridged_mods.append(mod_id)
+    yscb_prefix = "" if norm_host_posix(yscb_rel) == "." else f"{norm_host_posix(yscb_rel).rstrip('/')}/"
+    desired_stub_path = to_dot_rel_posix(f"{yscb_prefix}.cache/vscode-support/typings")
+    _conflict, warnings = _check_stub_path_conflicts(
+        ctx,
+        desired_stub_path=desired_stub_path,
+        existing_settings=existing_settings,
+        prev_managed_stub_path=prev_managed_stub_path,
+    )
+    return (tuple(bridged_mods), tuple(warnings))
+
+
 def sync_pylance_stub_bridge(
     ctx: TaskContext,
     *,
@@ -181,7 +250,6 @@ def sync_pylance_stub_bridge(
     dry_run: bool = False,
 ) -> StubBridgePlan:
     """Sync Regular Package SDK stubs under cache://@/typings/yscb/ and compute stubPath/extraPaths."""
-    warnings: list[str] = []
     typings_root = SemanticUri("cache", "@/typings")
     if not enabled:
         changed = ctx.vfs.exists(typings_root)
@@ -198,7 +266,7 @@ def sync_pylance_stub_bridge(
 
     changed = False
     yscb_pkg_init = SemanticUri("cache", "@/typings/yscb/__init__.py")
-    if zero_touch_write_bytes(ctx.vfs, yscb_pkg_init, b"", dry_run=dry_run):
+    if _zero_touch_empty_file(ctx.vfs, yscb_pkg_init, dry_run=dry_run):
         changed = True
 
     active_roots = _discover_active_module_roots(ctx)
@@ -216,41 +284,40 @@ def sync_pylance_stub_bridge(
     typings_yscb_dir = SemanticUri("cache", "@/typings/yscb")
     if ctx.vfs.exists(typings_yscb_dir):
         try:
-            for ent_uri in tuple(ctx.vfs.iter_entries(typings_yscb_dir, recursive=False)):
-                name = ent_uri.rel_path.rsplit("/", 1)[-1]
-                if name and name not in active_pkgs and ctx.vfs.stat(ent_uri).is_dir:
+            existing_entries = tuple(ctx.vfs.iter_entries(typings_yscb_dir, recursive=False))
+        except (OSError, YscbError):
+            existing_entries = ()
+        for ent_uri in existing_entries:
+            name = ent_uri.rel_path.rsplit("/", 1)[-1]
+            if not name or name in active_pkgs:
+                continue
+            try:
+                if ctx.vfs.stat(ent_uri).is_dir:
                     changed = True
                     if not dry_run:
                         ctx.vfs.delete(ent_uri, recursive=True)
-        except (OSError, YscbError):
-            pass
+            except (OSError, YscbError):
+                continue
 
     yscb_prefix = "" if norm_host_posix(yscb_rel) == "." else f"{norm_host_posix(yscb_rel).rstrip('/')}/"
     desired_stub_path = to_dot_rel_posix(f"{yscb_prefix}.cache/vscode-support/typings")
-    stub_conflict = False
-    ext_warn = _detect_external_pyright_stub_path(ctx, desired_stub_path)
-    if ext_warn is not None:
-        stub_conflict = True
-        warnings.append(ext_warn)
-    raw_existing_sp = existing_settings.get("python.analysis.stubPath")
-    if isinstance(raw_existing_sp, str) and raw_existing_sp.strip():
-        is_prev_managed = prev_managed_stub_path is not None and norm_host_posix(raw_existing_sp) == norm_host_posix(prev_managed_stub_path)
-        if not is_prev_managed and norm_host_posix(raw_existing_sp) != norm_host_posix(desired_stub_path):
-            stub_conflict = True
-            warnings.append(
-                f".vscode/settings.json sets custom python.analysis.stubPath={raw_existing_sp!r}; keeping user setting."
-            )
+    stub_conflict, warnings = _check_stub_path_conflicts(
+        ctx,
+        desired_stub_path=desired_stub_path,
+        existing_settings=existing_settings,
+        prev_managed_stub_path=prev_managed_stub_path,
+    )
 
     extra_paths: list[str] = [desired_stub_path]
     for mod_id, mod_uri in active_roots.items():
-        res = ctx.call("core.uri.resolve", {"uri": str(mod_uri)})
-        if res.ok and isinstance(res.value, Mapping):
-            data = res.value.get("data")
-            raw_p = data.get("path") if isinstance(data, Mapping) else None
-            if isinstance(raw_p, str) and raw_p:
-                rel = rel_posix_path(project_abs, raw_p)
-                if rel is not None:
-                    extra_paths.append(to_dot_rel_posix(rel))
+        try:
+            phys = ctx.vfs.try_get_physical_path(mod_uri)
+        except (YscbError, ValueError):
+            phys = None
+        if phys is not None:
+            rel = rel_posix_path(project_abs, str(phys))
+            if rel is not None:
+                extra_paths.append(to_dot_rel_posix(rel))
     extra_paths.extend(_collect_tier1_site_packages(ctx, project_abs))
 
     dedup_extra: list[str] = []
