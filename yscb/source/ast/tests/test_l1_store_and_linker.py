@@ -1141,6 +1141,139 @@ class TestL1StoreAndLinkerPerf(LogicalTestFixture):
             )
             self.assertNotEqual(h, base_hash, f"Hash did not change for variant {spec!r}")
 
+    def test_w13_bare_filename_include_markdown_and_no_cross_lang_hijack(self) -> None:
+        """W13-BUG-01: bare C/C++/SPICE includes & Markdown links resolve cleanly without hijacking Python dotted imports."""
+        import json
+        import sqlite3
+        from ast_engine.link_types import LinkFileRecord, LinkRawEdge, LinkSymbolHeader
+        from ast_engine.linker import run_body_only_link, run_full_4pass_link
+        from ast_engine.store import AST_SCHEMA_MIGRATIONS, AstStore
+
+        reg = GrammarRegistry.from_contributes(
+            AstContributesSpec(
+                languages={
+                    "python": LanguageSpec(name="Python", extensions=(".py",), barrel_filenames=("__init__.py",)),
+                    "cpp": LanguageSpec(
+                        name="C++",
+                        extensions=(".cpp", ".h", ".hpp"),
+                        symbol_folding=ast_sdk.SymbolFoldingSpec(
+                            header_extensions=(".h", ".hpp"), impl_extensions=(".cpp",)
+                        ),
+                    ),
+                    "spice": LanguageSpec(name="SPICE", extensions=(".cir", ".lib", ".inc")),
+                    "markdown": LanguageSpec(name="Markdown", extensions=(".md",), is_code_domain=False),
+                }
+            )
+        )
+        sp = Span(0, 12, 1, 0, 1, 12)
+        files = {
+            "foo.h": LinkFileRecord("foo.h", "/src", "cpp", True, False, "h0", (), (), (), ()),
+            "src/foo.h": LinkFileRecord("src/foo.h", "/src", "cpp", True, False, "h1", (), (), (), ()),
+            "include/bar.h": LinkFileRecord("include/bar.h", "/src", "cpp", True, False, "h2", (), (), (), ()),
+            "src/main.cpp": LinkFileRecord(
+                "src/main.cpp", "/src", "cpp", True, False, "h3", (),
+                (
+                    ImportSpec("foo.h", "foo.h", sp, relative_level=1),
+                    ImportSpec("bar.h", "bar.h", sp, relative_level=0),
+                ),
+                (), (),
+            ),
+            "sim/models.lib": LinkFileRecord("sim/models.lib", "/src", "spice", True, False, "h4", (), (), (), ()),
+            "libs/common.inc": LinkFileRecord("libs/common.inc", "/src", "spice", True, False, "h5", (), (), (), ()),
+            "sim/top.cir": LinkFileRecord(
+                "sim/top.cir", "/src", "spice", True, False, "h6", (),
+                (
+                    ImportSpec("models.lib", "models.lib", sp, relative_level=1),
+                    ImportSpec("common.inc", "common.inc", sp, relative_level=1),
+                ),
+                (), (),
+            ),
+            "config.md": LinkFileRecord("config.md", "/docs", "markdown", False, False, "h7", (), (), (), ()),
+            "docs/sub/config.md": LinkFileRecord("docs/sub/config.md", "/docs", "markdown", False, False, "h8", (), (), (), ()),
+            "docs/sub/spec.md": LinkFileRecord(
+                "docs/sub/spec.md", "/docs", "markdown", False, False, "h9", (), (),
+                (LinkSymbolHeader("docs/sub/spec.md::Overview", "docs/sub/spec.md", None, "Overview", "Overview", (), "section", "markdown", False, "public", True, False, sp),),
+                (),
+            ),
+            "docs/sub/guide.md": LinkFileRecord(
+                "docs/sub/guide.md", "/docs", "markdown", False, False, "h10", (), (), (),
+                (
+                    LinkRawEdge(edge_ord=0, source_id="docs/sub/guide.md::__file__", kind=EdgeKind.REFERENCES, is_code_edge=False, target_expr="spec.md", span=sp),
+                    LinkRawEdge(edge_ord=1, source_id="docs/sub/guide.md::__file__", kind=EdgeKind.REFERENCES, is_code_edge=False, target_expr="spec.md#Overview", span=sp),
+                ),
+            ),
+            "config.py": LinkFileRecord(
+                "config.py", "/src", "python", True, False, "h11", ("md",), (),
+                (LinkSymbolHeader("config.py::md", "config.py", None, "md", "md", (), "variable", "python", True, "public", True, False, sp),),
+                (),
+            ),
+            "pkg/app.py": LinkFileRecord(
+                "pkg/app.py", "/src", "python", True, False, "h12", (),
+                (ImportSpec("md", "config.md", sp, relative_level=0),),
+                (), (),
+            ),
+        }
+
+        full = run_full_4pass_link(files, reg)
+        by_src_alias = {(b.source_file, b.local_alias): b for b in full.import_bindings}
+        # Same-dir src/foo.h beats root foo.h; angle-bracket <bar.h> finds include/bar.h
+        self.assertEqual(by_src_alias[("src/main.cpp", "foo.h")].target_file, "src/foo.h")
+        self.assertEqual(by_src_alias[("src/main.cpp", "bar.h")].target_file, "include/bar.h")
+        # SPICE bare includes resolve same-dir and suffix
+        self.assertEqual(by_src_alias[("sim/top.cir", "models.lib")].target_file, "sim/models.lib")
+        self.assertEqual(by_src_alias[("sim/top.cir", "common.inc")].target_file, "libs/common.inc")
+        # Python 'from config import md' must resolve to config.py::md, NOT config.md or docs/sub/config.md
+        self.assertEqual(by_src_alias[("pkg/app.py", "md")].target_file, "config.py")
+        self.assertEqual(by_src_alias[("pkg/app.py", "md")].target_ids, ("config.py::md",))
+        # Markdown bare spec.md and spec.md#Overview resolve cleanly
+        md_edges = {e.target_expr: e for e in full.edges_by_file["docs/sub/guide.md"]}
+        self.assertEqual(md_edges["spec.md"].resolution_status, ResolutionStatus.RESOLVED)
+        self.assertEqual(md_edges["spec.md"].target_id, "docs/sub/spec.md::__file__")
+        self.assertEqual(md_edges["spec.md#Overview"].resolution_status, ResolutionStatus.RESOLVED)
+        self.assertEqual(md_edges["spec.md#Overview"].target_id, "docs/sub/spec.md::Overview")
+
+        # Verify store.load_body_only_context parity for bare Markdown link docs/sub/guide.md -> docs/sub/spec.md
+        conn = sqlite3.connect(":memory:")
+        try:
+            for mig in AST_SCHEMA_MIGRATIONS:
+                for stmt in mig.sql_statements:
+                    conn.execute(stmt)
+            for fp_k, rec in files.items():
+                conn.execute(
+                    "INSERT INTO files (file_path, space_key, language, is_code_domain, content_hash, decl_sig_hash, "
+                    "semantic_hash, is_barrel, module_doc_summary, exported_json, raw_imports_json, file_gen, updated_at_ns) "
+                    "VALUES (?, ?, ?, ?, 'ch', ?, 'sh', 0, '', '[]', '[]', 1, 1)",
+                    (fp_k, rec.space_key, rec.language, 1 if rec.is_code_domain else 0, rec.decl_sig_hash),
+                )
+                for s in rec.symbols:
+                    conn.execute(
+                        "INSERT INTO symbols (symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language, "
+                        "is_code_domain, visibility, is_exported, is_partial, start_byte, end_byte, start_line, start_col, "
+                        "end_line, end_col, line_count, doc_summary, semantic_hash, detail_json) "
+                        "VALUES (?, ?, NULL, ?, ?, '[]', ?, ?, ?, 'public', 1, 0, 0, 12, 1, 0, 1, 12, 1, '', '', ?)",
+                        (s.symbol_id, s.file_path, s.name, s.fqn, s.kind, s.language, 1 if s.is_code_domain else 0, json.dumps({})),
+                    )
+            conn.commit()
+
+            class _Tx:
+                def query_all(self, sql: str, params: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
+                    return conn.execute(sql, tuple(params)).fetchall()
+
+            st = AstStore(lambda: None)  # type: ignore[arg-type,return-value]
+            ctx_files, ctx_binds, ctx_peers, ctx_decls = st.load_body_only_context(
+                _Tx(), {"docs/sub/guide.md": files["docs/sub/guide.md"]}  # type: ignore[arg-type]
+            )
+            self.assertIn("docs/sub/spec.md", ctx_files)
+            body = run_body_only_link(
+                frozenset({"docs/sub/guide.md"}), ctx_files, ctx_binds, reg,
+                preloaded_partial_peers=ctx_peers, preloaded_pair_decls=ctx_decls,
+            )
+            body_md = {e.target_expr: e for e in body["docs/sub/guide.md"]}
+            self.assertEqual(body_md["spec.md"].target_id, "docs/sub/spec.md::__file__")
+            self.assertEqual(body_md["spec.md#Overview"].target_id, "docs/sub/spec.md::Overview")
+        finally:
+            conn.close()
+
 
 from _ast_space_helper import configure_test_ast_space as _configure_test_ast_space
 

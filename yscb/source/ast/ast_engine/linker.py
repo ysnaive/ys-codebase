@@ -263,6 +263,9 @@ def _pass1_folding(
     return (folded_rows, syn_edges, partial_peers)
 
 
+_ResolveCache = dict[tuple[str, str, int, tuple[str, ...]], Optional[str]]
+
+
 def _resolve_module_file(
     source_file: str,
     mod_expr: str,
@@ -271,34 +274,41 @@ def _resolve_module_file(
     exts: tuple[str, ...],
     barrels: tuple[str, ...],
     *,
-    resolve_cache: Optional[dict[tuple[str, str, int], Optional[str]]] = None,
+    lang_exts: tuple[str, ...] = (),
+    resolve_cache: Optional[_ResolveCache] = None,
 ) -> Optional[str]:
     """Resolve a module/header import expression against workspace files."""
     raw = mod_expr.strip()
     if not raw and relative_level <= 0:
         return None
-    if raw and raw in idx.file_set:
-        return raw
 
     is_rel_or_slash = raw.startswith("./") or raw.startswith("../") or "/" in raw
-    cache_key: Optional[tuple[str, str, int]] = None
+    is_bare_rel_file = (
+        relative_level == 1
+        and bool(raw)
+        and not raw.startswith(".")
+        and not is_rel_or_slash
+    )
+    cache_key: Optional[tuple[str, str, int, tuple[str, ...]]] = None
     if resolve_cache is not None:
         if is_rel_or_slash or relative_level > 0:
             slash = source_file.rfind("/")
             src_dir_str = source_file[:slash] if slash >= 0 else ""
-            cache_key = (src_dir_str, raw, relative_level)
+            cache_key = (src_dir_str, raw, relative_level, lang_exts)
         else:
-            cache_key = ("", raw, 0)
+            cache_key = ("", raw, 0, lang_exts)
         if cache_key in resolve_cache:
             return resolve_cache[cache_key]
 
     result: Optional[str] = None
-    # Relative path (JS/TS ./ ../ or C/C++ header relative)
-    if is_rel_or_slash:
+    # Relative path (JS/TS ./ ../, C/C++ #include "foo.h", SPICE .include, or Markdown link)
+    if is_rel_or_slash or is_bare_rel_file:
         norm = normalize_rel_ref_path(source_file, raw)
         if norm in idx.file_set:
             result = norm
-        else:
+        elif raw in idx.file_set:
+            result = raw
+        elif is_rel_or_slash:
             for ext in exts:
                 cand = f"{norm}{ext}"
                 if cand in idx.file_set:
@@ -312,8 +322,11 @@ def _resolve_module_file(
                         break
             if result is None:
                 result = idx.files_by_suffix.get(raw)
-    else:
-        # Dotted module path (Python / C# namespace)
+    elif raw and raw in idx.file_set and (not lang_exts or raw.lower().endswith(lang_exts)):
+        result = raw
+
+    if result is None and not is_rel_or_slash:
+        # Dotted module path (Python / C# namespace) or angle-bracket header/library filename
         clean_mod = raw.lstrip(".")
         parts = [p for p in clean_mod.split(".") if p]
         if relative_level > 0:
@@ -334,6 +347,8 @@ def _resolve_module_file(
                     if cand_bf in idx.file_set:
                         result = cand_bf
                         break
+            if result is None and lang_exts and raw.lower().endswith(lang_exts):
+                result = idx.files_by_suffix.get(raw)
         else:
             mod_slash = "/".join(parts)
             if mod_slash:
@@ -350,15 +365,26 @@ def _resolve_module_file(
                             break
                 if result is None:
                     best_fp: Optional[str] = None
-                    for ext in exts:
-                        cand = idx.files_by_suffix.get(f"{mod_slash}{ext}")
-                        if cand is not None and (best_fp is None or cand < best_fp):
-                            best_fp = cand
-                    for bf in barrels:
-                        cand = idx.files_by_suffix.get(f"{mod_slash}/{bf}")
-                        if cand is not None and (best_fp is None or cand < best_fp):
-                            best_fp = cand
+                    ext_groups: tuple[tuple[str, ...], ...] = (
+                        (lang_exts, tuple(e for e in exts if e not in lang_exts))
+                        if lang_exts
+                        else (exts,)
+                    )
+                    for grp in ext_groups:
+                        for ext in grp:
+                            cand = idx.files_by_suffix.get(f"{mod_slash}{ext}")
+                            if cand is not None and (best_fp is None or cand < best_fp):
+                                best_fp = cand
+                        if best_fp is not None:
+                            break
+                    if best_fp is None:
+                        for bf in barrels:
+                            cand = idx.files_by_suffix.get(f"{mod_slash}/{bf}")
+                            if cand is not None and (best_fp is None or cand < best_fp):
+                                best_fp = cand
                     result = best_fp
+            if result is None and lang_exts and raw.lower().endswith(lang_exts):
+                result = idx.files_by_suffix.get(raw)
 
     if resolve_cache is not None and cache_key is not None:
         resolve_cache[cache_key] = result
@@ -372,16 +398,59 @@ def _pass2_imports(
     cancel_token: Optional[CancellationToken] = None,
 ) -> tuple[list[ImportBindingRow], dict[str, dict[str, ImportBindingRow]]]:
     """Pass 2: Resolve import_bindings, emit IMPORTS edges, and expand multi-hop barrels (max 8 rounds)."""
-    exts = tuple(sorted(registry.indexed_extensions()))
+    all_exts = tuple(sorted(registry.indexed_extensions()))
+    code_exts = tuple(
+        sorted(
+            {
+                e.lower()
+                for rl in registry.all_languages()
+                if rl.spec.is_code_domain
+                for e in (
+                    *rl.spec.extensions,
+                    *rl.spec.symbol_folding.header_extensions,
+                    *rl.spec.symbol_folding.impl_extensions,
+                )
+                if e
+            }
+        )
+    )
     barrels = tuple(sorted(registry.all_barrel_filenames()))
+    lang_exts_cache: dict[str, tuple[str, ...]] = {}
+    eff_exts_cache: dict[tuple[str, bool], tuple[str, ...]] = {}
     bindings_by_file: dict[str, dict[str, ImportBindingRow]] = {}
     import_edge_idx: dict[tuple[str, str], int] = {}
-    resolve_cache: dict[tuple[str, str, int], Optional[str]] = {}
+    resolve_cache: _ResolveCache = {}
 
     for f_idx, fp in enumerate(sorted(idx.files.keys())):
         if cancel_token is not None and (f_idx & 31) == 0:
             cancel_token.raise_if_cancelled()
         rec = idx.files[fp]
+        lang_exts = lang_exts_cache.get(rec.language)
+        if lang_exts is None:
+            reg_lang = registry.get_language_by_id(rec.language)
+            if reg_lang is not None:
+                lang_exts = tuple(
+                    sorted(
+                        {
+                            e.lower()
+                            for e in (
+                                *reg_lang.spec.extensions,
+                                *reg_lang.spec.symbol_folding.header_extensions,
+                                *reg_lang.spec.symbol_folding.impl_extensions,
+                            )
+                            if e
+                        }
+                    )
+                )
+            else:
+                lang_exts = ()
+            lang_exts_cache[rec.language] = lang_exts
+        eff_key = (rec.language, rec.is_code_domain)
+        exts = eff_exts_cache.get(eff_key)
+        if exts is None:
+            base_exts = code_exts if rec.is_code_domain else all_exts
+            exts = (*lang_exts, *(e for e in base_exts if e not in lang_exts)) if lang_exts else base_exts
+            eff_exts_cache[eff_key] = exts
         f_map = bindings_by_file.setdefault(fp, {})
         f_edges = syn_edges.setdefault(fp, [])
         file_scope_id = f"{fp}::__file__"
@@ -397,13 +466,27 @@ def _pass2_imports(
                 mod_part = mod_part[:-1]
                 sym_part = "*"
             target_file = _resolve_module_file(
-                fp, mod_part, imp.relative_level, idx, exts, barrels, resolve_cache=resolve_cache
+                fp,
+                mod_part,
+                imp.relative_level,
+                idx,
+                exts,
+                barrels,
+                lang_exts=lang_exts,
+                resolve_cache=resolve_cache,
             )
-            if target_file is None and "." in mod_part and not mod_part.endswith(exts):
+            if target_file is None and "." in mod_part and not (lang_exts and mod_part.lower().endswith(lang_exts)):
                 parent_mod, maybe_sym = mod_part.rsplit(".", 1)
                 if parent_mod.strip(".") or imp.relative_level > 0:
                     cand_file = _resolve_module_file(
-                        fp, parent_mod, imp.relative_level, idx, exts, barrels, resolve_cache=resolve_cache
+                        fp,
+                        parent_mod,
+                        imp.relative_level,
+                        idx,
+                        exts,
+                        barrels,
+                        lang_exts=lang_exts,
+                        resolve_cache=resolve_cache,
                     )
                     if cand_file is not None:
                         target_file = cand_file
@@ -770,7 +853,7 @@ def _resolve_single_edge(
     super_aliases: frozenset[str],
     active_wildcards: tuple[_WildcardLookup, ...] = (),
     enc_type: Optional[str] = None,
-    ref_resolve_cache: Optional[dict[tuple[str, str, int], Optional[str]]] = None,
+    ref_resolve_cache: Optional[_ResolveCache] = None,
 ) -> tuple[ResolutionStatus, tuple[str, ...]]:
     """Pass 4: 4-tier lexical / type+MRO+field / import / global-or-anchor waterfall."""
     is_simple_ident = target_expr.isidentifier()
@@ -793,8 +876,10 @@ def _resolve_single_edge(
         norm_expr = expr
         parts = [expr]
     else:
-        # File-anchor or Markdown relative link reference (e.g. ./vfs.md#L10 or path#Symbol)
-        if edge_kind == EdgeKind.REFERENCES and ("/" in expr or "#" in expr):
+        # File-anchor or Markdown relative link reference (e.g. ./vfs.md#L10, spec.md, or path#Symbol)
+        if edge_kind == EdgeKind.REFERENCES and (
+            "/" in expr or "#" in expr or (not file_rec.is_code_domain and "." in expr)
+        ):
             path_part, anchor = (expr.split("#", 1) if "#" in expr else (expr, ""))
             if path_part:
                 cand_f = _resolve_module_file(
@@ -933,7 +1018,7 @@ def _expand_resolved_edges(
     partial_peers: Mapping[str, list[str]],
     registry: GrammarRegistry,
     syn_edges: list[ResolvedEdgeRow],
-    ref_resolve_cache: Optional[dict[tuple[str, str, int], Optional[str]]] = None,
+    ref_resolve_cache: Optional[_ResolveCache] = None,
 ) -> tuple[ResolvedEdgeRow, ...]:
     reg_lang = registry.get_language_by_id(file_rec.language)
     self_al = frozenset(reg_lang.spec.receiver_aliases.self_aliases) if reg_lang is not None else frozenset()
@@ -1037,7 +1122,7 @@ def run_full_4pass_link(
     hierarchy = _pass3_type_dag_and_fields(idx, bindings_by_file, partial_peers, cancel_token=cancel_token)
     if cancel_token is not None:
         cancel_token.raise_if_cancelled()
-    ref_resolve_cache: dict[tuple[str, str, int], Optional[str]] = {}
+    ref_resolve_cache: _ResolveCache = {}
     edges_by_file: dict[str, tuple[ResolvedEdgeRow, ...]] = {}
     for f_idx, fp in enumerate(sorted(files.keys())):
         if cancel_token is not None and (f_idx & 31) == 0:
@@ -1124,7 +1209,7 @@ def run_body_only_link(
         hierarchy = _pass3_type_dag_and_fields(idx, existing_bindings, partial_peers, cancel_token=cancel_token)
     else:
         hierarchy = _TypeHierarchyContext(direct_bases={}, field_types={})
-    ref_resolve_cache: dict[tuple[str, str, int], Optional[str]] = {}
+    ref_resolve_cache: _ResolveCache = {}
     out: dict[str, tuple[ResolvedEdgeRow, ...]] = {}
     for f_idx, fp in enumerate(sorted(dirty_paths)):
         if cancel_token is not None and (f_idx & 31) == 0:

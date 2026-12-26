@@ -1293,7 +1293,9 @@ class AstStore:
             for e in (rec.outgoing_edges or rec.raw_edges):
                 raw_e = e.target_expr.strip().replace("?.", ".").replace("->", ".")
                 cl = strip_angle_generics(raw_e)
-                if e.kind == EdgeKind.REFERENCES and ("/" in raw_e or "#" in raw_e):
+                if e.kind == EdgeKind.REFERENCES and (
+                    "/" in raw_e or "#" in raw_e or (not rec.is_code_domain and "." in raw_e)
+                ):
                     p_part, anchor = raw_e.split("#", 1) if "#" in raw_e else (raw_e, "")
                     if p_part and "://" not in p_part:
                         norm_ref = normalize_rel_ref_path(fp, p_part)
