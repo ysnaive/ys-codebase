@@ -699,8 +699,6 @@ def _render_human_outcome(
 
     if outcome.exit_code is not None:
         if not (task_entry.void_output and outcome.value == {}):
-            from core.surface.sdk.advanced import format_output
-
             txt, _unused_rc = format_output(outcome.value)
             if txt:
                 stdout_stream.write(txt if txt.endswith("\n") else f"{txt}\n")
@@ -728,8 +726,6 @@ def _render_human_outcome(
 
     if task_entry.void_output and outcome.value == {}:
         return 0
-
-    from core.surface.sdk.advanced import format_output
 
     txt, exit_code = format_output(outcome.value)
     if txt:
@@ -1665,8 +1661,6 @@ def main(
                     pre_human_txt = ""
                     exit_code = 0
                 else:
-                    from core.surface.sdk.advanced import format_output
-
                     pre_human_txt, exit_code = format_output(outcome.value)
 
             session.close()

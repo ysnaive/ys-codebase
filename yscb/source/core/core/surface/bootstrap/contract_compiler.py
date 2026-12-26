@@ -571,12 +571,16 @@ def _stat_path_entry(path_str: str) -> Optional[FileStatStamp]:
     return FileStatStamp(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino)
 
 
-def _compute_installed_manifests_stamps(yscb_root: HostPath) -> tuple[tuple[str, Optional[FileStatStamp]], ...]:
+def _compute_installed_manifests_stamps(
+    yscb_root: HostPath,
+    *,
+    host_dir: Optional[HostPath] = None,
+) -> tuple[tuple[str, Optional[FileStatStamp]], ...]:
     """收集影響 discover_manifests_fn 結果之設定檔與 .modules/*/manifest.json 指紋。"""
     stamps: list[tuple[str, Optional[FileStatStamp]]] = []
-    host_dir = str(yscb_root.path.parent)
+    eff_host_dir = str(host_dir) if host_dir is not None else str(yscb_root.path.parent)
     for cfg_name in ("yscb.config.json", "yscb.config.local.json"):
-        cfg_p = os.path.join(host_dir, cfg_name)
+        cfg_p = os.path.join(eff_host_dir, cfg_name)
         stamps.append((cfg_p, _stat_path_entry(cfg_p)))
     mods_dir = os.path.join(str(yscb_root), MODULES_DIRNAME)
     stamps.append((mods_dir, _stat_path_entry(mods_dir)))
@@ -595,13 +599,14 @@ def _resolve_installed_manifests_cached(
     yscb_root: HostPath,
     discover_manifests_fn: Callable[[], dict[ModuleId, ModuleManifest]],
     *,
+    host_dir: Optional[HostPath] = None,
     runtime_cache: Optional[ContractsCompileRuntimeCache] = None,
     cache_lock: Optional[threading.RLock] = None,
 ) -> dict[ModuleId, ModuleManifest]:
     """於 runtime_cache 可用時依設定檔與 .modules 指紋重用已安裝模組清單。"""
     if runtime_cache is None:
         return dict(discover_manifests_fn())
-    cur_stamps = _compute_installed_manifests_stamps(yscb_root)
+    cur_stamps = _compute_installed_manifests_stamps(yscb_root, host_dir=host_dir)
     if cache_lock is not None:
         with cache_lock:
             snap = runtime_cache.installed_manifests
@@ -640,6 +645,7 @@ def _build_compile_sdk_catalog(
     target_mf: ModuleManifest,
     target_source_dir: HostPath,
     *,
+    host_dir: Optional[HostPath] = None,
     runtime_cache: Optional[ContractsCompileRuntimeCache] = None,
     cache_lock: Optional[threading.RLock] = None,
 ) -> tuple[tuple[ModuleSdkCatalogEntry, ...], dict[ModuleId, ModuleManifest]]:
@@ -647,6 +653,7 @@ def _build_compile_sdk_catalog(
     manifests: dict[ModuleId, ModuleManifest] = _resolve_installed_manifests_cached(
         yscb_root,
         discover_manifests_fn,
+        host_dir=host_dir,
         runtime_cache=runtime_cache,
         cache_lock=cache_lock,
     )
@@ -1019,6 +1026,7 @@ def compile_module_source_contracts_impl(
     module_id: ModuleId,
     source_dir: HostPath,
     *,
+    host_dir: Optional[HostPath] = None,
     contracts_cache: Optional[dict[tuple[str, str], tuple[str, CompileContractsOutput]]] = None,
     cache_lock: Optional[threading.RLock] = None,
     runtime_cache: Optional[ContractsCompileRuntimeCache] = None,
@@ -1117,6 +1125,7 @@ def compile_module_source_contracts_impl(
         discover_manifests_fn,
         mf,
         source_dir,
+        host_dir=host_dir,
         runtime_cache=runtime_cache,
         cache_lock=cache_lock,
     )

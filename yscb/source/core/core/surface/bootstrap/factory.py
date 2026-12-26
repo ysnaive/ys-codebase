@@ -881,6 +881,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             self._discover_allowed_manifests,
             module_id,
             source_dir,
+            host_dir=self._host_dir,
             runtime_cache=self._contracts_runtime_cache,
             cache_lock=self._reload_lock,
         )

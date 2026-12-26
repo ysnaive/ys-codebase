@@ -673,6 +673,7 @@ _WORKER_CODEX_ENV_KEYS: frozenset[str] = frozenset({
 })
 _WORKER_GEMINI_ENV_KEYS: frozenset[str] = frozenset({"GEMINI_CLI"})
 _WORKER_CURSOR_ENV_KEYS: frozenset[str] = frozenset({"CURSOR_AGENT"})
+_WORKER_OPENCODE_ENV_KEYS: frozenset[str] = frozenset({"OPENCODE"})
 _WORKER_SUPPRESS_DIALECT_MODES: frozenset[str] = frozenset({"non_tty", "noninteractive"})
 _WORKER_EXPLICIT_MODE_RANK: Final[Mapping[str, int]] = MappingProxyType({
     "agent": 5,
@@ -728,6 +729,8 @@ def _infer_env_host_dialect(env_map: dict[str, str]) -> Optional[str]:
         return "nouns-gemini"
     if any(k in upper_keys for k in _WORKER_CURSOR_ENV_KEYS):
         return "nouns-cursor"
+    if any(k in upper_keys for k in _WORKER_OPENCODE_ENV_KEYS):
+        return "nouns-opencode"
     return None
 
 

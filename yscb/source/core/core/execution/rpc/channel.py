@@ -1723,14 +1723,13 @@ def accept_worker_handshake(
     return _open_accepted_peer_channel(conn, boot_id, handler, safe_max)
 
 
-def connect_and_handshake(
+def _connect_and_handshake_socket(
     endpoint: RpcEndpointInfo,
     *,
-    handler: Optional[InboundCallHandler] = None,
     connect_timeout_sec: float = 1.0,
     max_frame_bytes: int = MAX_FRAME_BYTES,
-) -> Optional[MultiplexedChannel]:
-    """入座標->連迴路雙向握手->回通道"""
+) -> Optional[socket.socket]:
+    """入座標->連迴路雙向握手並回傳已認證原始Socket（零執行緒）->回socket或None"""
     safe_timeout = clamp_wait_sec(connect_timeout_sec, min_sec=0.05, allow_inf=False, allow_none=False, label="connect_timeout_sec")
     safe_max = require_pure_int(max_frame_bytes, "max_frame_bytes", min_val=1, max_val=None)
     deadline = time.monotonic() + safe_timeout
@@ -1742,7 +1741,7 @@ def connect_and_handshake(
         _enable_tcp_nodelay(sock)
         rem_send = deadline - time.monotonic()
         if rem_send <= 0.0:
-            sock.close()
+            _shutdown_and_close_sock(sock)
             return None
         sock.settimeout(rem_send)
         hello = _encode_raw_frame(
@@ -1767,29 +1766,46 @@ def connect_and_handshake(
             or ack.payload.get("ok") is not True
             or not _is_valid_protocol_version(ack.payload)
         ):
-            sock.close()
+            _shutdown_and_close_sock(sock)
             return None
         ack_boot = ack.payload.get("boot_id")
         if type(ack_boot) is not str or not _const_time_utf8_eq(ack_boot, endpoint.boot_id):
-            sock.close()
+            _shutdown_and_close_sock(sock)
             return None
+        return sock
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, YscbError):
+        _shutdown_and_close_sock(sock)
+        return None
+    except BaseException:
+        _shutdown_and_close_sock(sock)
+        raise
+
+
+def connect_and_handshake(
+    endpoint: RpcEndpointInfo,
+    *,
+    handler: Optional[InboundCallHandler] = None,
+    connect_timeout_sec: float = 1.0,
+    max_frame_bytes: int = MAX_FRAME_BYTES,
+) -> Optional[MultiplexedChannel]:
+    """入座標->連迴路雙向握手->回通道"""
+    safe_max = require_pure_int(max_frame_bytes, "max_frame_bytes", min_val=1, max_val=None)
+    sock = _connect_and_handshake_socket(
+        endpoint,
+        connect_timeout_sec=connect_timeout_sec,
+        max_frame_bytes=safe_max,
+    )
+    if sock is None:
+        return None
+    try:
         return MultiplexedChannel(
             sock,
             is_initiator=True,
             handler=handler,
             max_frame_bytes=safe_max,
         )
-    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, YscbError):
-        try:
-            sock.close()
-        except OSError:
-            pass
-        return None
     except BaseException:
-        try:
-            sock.close()
-        except OSError:
-            pass
+        _shutdown_and_close_sock(sock)
         raise
 
 
@@ -1849,10 +1865,10 @@ def probe_daemon_endpoint(
     info = read_daemon_endpoint_file(cache_dir, workspace_root)
     if info is None:
         return None
-    ch = connect_and_handshake(info, connect_timeout_sec=safe_timeout)
-    if ch is None:
+    sock = _connect_and_handshake_socket(info, connect_timeout_sec=safe_timeout)
+    if sock is None:
         return None
-    ch.close()
+    _shutdown_and_close_sock(sock)
     return info
 
 
@@ -2273,25 +2289,61 @@ def query_daemon_control(
     *,
     timeout_ms: int = 15000,
 ) -> Optional[JsonObject]:
-    """入路徑型別->握手發控制幀->回字典"""
+    """入路徑型別->握手同步發控制幀（零執行緒）->回字典"""
     safe_ms = require_pure_int(timeout_ms, "timeout_ms", min_val=1, max_val=None)
     if kind not in _INBOUND_CONTROL_KINDS and kind != FrameKind.PING:
         return None
     t0 = time.monotonic()
+    deadline = t0 + ms_to_safe_sec(safe_ms, min_sec=0.001)
     ep = read_daemon_endpoint_file(cache_dir, workspace_root)
     if ep is None:
         return None
     conn_sec = min(1.0, ms_to_safe_sec(safe_ms, min_sec=0.01))
-    ch = connect_and_handshake(ep, connect_timeout_sec=conn_sec)
-    if ch is None:
+    sock = _connect_and_handshake_socket(ep, connect_timeout_sec=conn_sec)
+    if sock is None:
         return None
     try:
-        rem_ms = safe_ms - int((time.monotonic() - t0) * 1000.0)
-        if rem_ms <= 0:
+        req_id = os.urandom(16).hex()
+        expected_ack = FrameKind.PONG if kind == FrameKind.PING else FrameKind.CONTROL_ACK
+        encoded = _encode_outbound_frame(
+            kind,
+            0,
+            payload or {},
+            {"req_id": req_id},
+            max_frame_bytes=MAX_FRAME_BYTES,
+        )
+        rem_send = deadline - time.monotonic()
+        if rem_send <= 0.0:
             return None
-        return ch.send_control(kind, payload or {}, timeout_ms=rem_ms)
+        sock.settimeout(rem_send)
+        sock.sendall(encoded)
+        while True:
+            rem_read = deadline - time.monotonic()
+            if rem_read <= 0.0:
+                return None
+            frame = _read_raw_frame(sock, max_frame_bytes=MAX_FRAME_BYTES, deadline=deadline)
+            if frame is None:
+                return None
+            if frame.kind == FrameKind.PING:
+                pong_bytes = _encode_outbound_frame(
+                    FrameKind.PONG,
+                    0,
+                    {},
+                    frame.meta,
+                    max_frame_bytes=MAX_FRAME_BYTES,
+                    trusted=True,
+                )
+                rem_pong = deadline - time.monotonic()
+                if rem_pong > 0.0:
+                    sock.settimeout(rem_pong)
+                    sock.sendall(pong_bytes)
+                continue
+            if frame.kind == expected_ack and frame.meta.get("req_id") == req_id:
+                return frame.payload
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError, YscbError):
+        return None
     finally:
-        ch.close()
+        _shutdown_and_close_sock(sock)
 
 
 class RpcServerListener:

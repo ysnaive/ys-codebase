@@ -21,6 +21,7 @@ from core.execution.rpc import (
     call_ephemeral_daemon_rpc,
     probe_daemon_endpoint,
     query_daemon_control,
+    read_daemon_endpoint_file,
 )
 from core.execution.runtime import (
     CallPropagationContext,
@@ -499,7 +500,7 @@ def deliver_daemon_sync_pair(
     core_restart: bool,
 ) -> None:
     """入同步旗標->向線上Daemon發停機、恢復或重載控制幀->回None"""
-    if probe_daemon_endpoint(cache_dir, yscb_root) is None:
+    if read_daemon_endpoint_file(cache_dir, yscb_root) is None:
         return
     if core_restart:
         stop_payload = DataclassCodec.encode_object(_daemon.DaemonStopControl(force=False))

@@ -3183,7 +3183,7 @@ class SpaceRegistry:
         matched_internal_key: Optional[str] = None
         if yscb_root is not None:
             yr_key = yscb_root.comparison_key.rstrip("/\\")
-            for sub in (".modules", ".cache", ".venv", ".snapshots", ".mirror", ".config.local", ".storage.local", "storage.local", ".build"):
+            for sub in (".modules", ".cache", ".venv", ".snapshots", ".mirror", ".config.local", "config.local", ".storage.local", "storage.local", ".build"):
                 sub_key = f"{yr_key}{os.sep}{os.path.normcase(sub)}"
                 if dir_key == sub_key or dir_key.startswith(f"{sub_key}{os.sep}"):
                     matched_internal_key = sub_key
