@@ -88,6 +88,7 @@ from core.surface.bootstrap.system_contracts import (
 from core.surface.bootstrap.system_access import (
     build_validated_raw_cli_local_path,
     resolve_cli_path_or_uri,
+    resolve_isolated_match_target,
     verify_control_plane_mutation_access,
     reject_cross_workspace_mutation,
     verify_file_lock_target_access,
@@ -799,22 +800,14 @@ class SpaceGitignoreTaskGroup(TaskGroup):
         cross_ws = is_active_cross_workspace_call()
         enforce_isolation = (caller_mod is not None and caller_mod != CORE_MODULE_ID) or cross_ws
         if enforce_isolation:
-            clean_tgt = require_pure_str(req.target, "target", non_empty=True).strip()
-            if cross_ws:
-                if "://" not in clean_tgt:
-                    raise YscbError(
-                        ErrorCode.ACCESS_DENIED,
-                        "Cross-workspace caller must pass a SemanticUri to 'core.fs.match'.",
-                    )
-                if SemanticUri.parse(clean_tgt).uses_module_placeholder:
-                    raise YscbError(
-                        ErrorCode.ACCESS_DENIED,
-                        f"Unbound module placeholder '@/' in cross-workspace URI: {clean_tgt}",
-                    )
-            caller_vfs = kernel.scoped_vfs_for_module(None if cross_ws else caller_mod)
-            resolved_u = caller_vfs.resolve_caller_uri(clean_tgt, ctx.caller_cwd)
-            target_hp = caller_vfs.try_get_physical_path(resolved_u)
-            verify_uri_inspection_access(kernel, resolved_u, target_hp, action="match")
+            resolved_u, target_hp = resolve_isolated_match_target(
+                kernel,
+                req.target,
+                ctx.caller_cwd,
+                caller_mod,
+                cross_ws,
+                task_name="core.fs.match",
+            )
             explain = kernel.space_registry.match_path(
                 sp_id,
                 target_hp if target_hp is not None else resolved_u,

@@ -862,6 +862,35 @@ def resolve_module_config_schema(kernel: SystemKernelPort, mid: ModuleId) -> Opt
     return None
 
 
+def resolve_isolated_match_target(
+    kernel: SystemKernelPort,
+    raw_target: str,
+    caller_cwd: HostPath,
+    caller_mod: Optional[ModuleId],
+    cross_ws: bool,
+    *,
+    task_name: str,
+) -> tuple[SemanticUri, Optional[HostPath]]:
+    """入k/target/cwd/caller->隔離VFS解析並驗權->回(uri,hp)"""
+    clean_tgt = require_pure_str(raw_target, "target", non_empty=True).strip()
+    if cross_ws:
+        if "://" not in clean_tgt:
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                f"Cross-workspace caller must pass a SemanticUri to '{task_name}'.",
+            )
+        if SemanticUri.parse(clean_tgt).uses_module_placeholder:
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                f"Unbound module placeholder '@/' in cross-workspace URI: {clean_tgt}",
+            )
+    caller_vfs = kernel.scoped_vfs_for_module(None if cross_ws else caller_mod)
+    resolved_u = caller_vfs.resolve_caller_uri(clean_tgt, caller_cwd)
+    target_hp = caller_vfs.try_get_physical_path(resolved_u)
+    verify_uri_inspection_access(kernel, resolved_u, target_hp, action="match")
+    return (resolved_u, target_hp)
+
+
 def lookup_dotted_config_value(doc: JsonObject, dotted_key: str) -> JsonValue:
     """入dict,鍵->查巢狀或平鋪鍵->回值/拋錯"""
     clean = require_pure_str(dotted_key, "config key", non_empty=True).strip()

@@ -1191,18 +1191,36 @@ class ModuleDescriptor:
                 raise ValueError(f"Duplicate task_id '{t.task_id}' in ModuleDescriptor.declared_tasks.")
             seen_tids.add(t.task_id)
         object.__setattr__(self, "declared_tasks", dt_tup)
-        if isinstance(self.direct_dependencies, (str, bytes)) or not isinstance(self.direct_dependencies, Sequence):
-            raise ValueError("ModuleDescriptor.direct_dependencies must be a Sequence of ModuleId.")
-        dd_list: list[ModuleId] = []
-        seen_deps: set[ModuleId] = set()
-        for dep in self.direct_dependencies:
-            if not isinstance(dep, ModuleId):
-                raise ValueError("ModuleDescriptor.direct_dependencies elements must be ModuleId.")
-            if dep == CORE_MODULE_ID or dep == self.module_id or dep in seen_deps:
-                continue
-            seen_deps.add(dep)
-            dd_list.append(dep)
-        object.__setattr__(self, "direct_dependencies", tuple(dd_list))
+        object.__setattr__(
+            self,
+            "direct_dependencies",
+            normalize_direct_dependencies(
+                self.direct_dependencies,
+                self.module_id,
+                owner_label="ModuleDescriptor",
+            ),
+        )
+
+
+def normalize_direct_dependencies(
+    raw_deps: object,
+    owner_module_id: ModuleId,
+    *,
+    owner_label: str,
+) -> tuple[ModuleId, ...]:
+    """入原始依賴與模組ID->驗型別去重濾除自身與core->回tuple[ModuleId,...]"""
+    if isinstance(raw_deps, (str, bytes)) or not isinstance(raw_deps, Sequence):
+        raise ValueError(f"{owner_label}.direct_dependencies must be a Sequence of ModuleId.")
+    dd_list: list[ModuleId] = []
+    seen_deps: set[ModuleId] = set()
+    for dep in raw_deps:
+        if not isinstance(dep, ModuleId):
+            raise ValueError(f"{owner_label}.direct_dependencies elements must be ModuleId.")
+        if dep == CORE_MODULE_ID or dep == owner_module_id or dep in seen_deps:
+            continue
+        seen_deps.add(dep)
+        dd_list.append(dep)
+    return tuple(dd_list)
 
 
 class ModuleProviderPort(Protocol):

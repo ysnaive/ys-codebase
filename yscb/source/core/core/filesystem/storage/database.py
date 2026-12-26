@@ -1183,10 +1183,10 @@ def _stg_assert_no_unauthorized_internal_objects(conn: sqlite3.Connection, uri_t
     rows = _stg_query_all_sql(
         conn,
         "/*_yscb_int*/ SELECT name, tbl_name FROM sqlite_master "
-        "WHERE lower(name) LIKE '_yscb_%' OR lower(tbl_name) LIKE '_yscb_%' "
+        "WHERE substr(lower(name), 1, 6) = '_yscb_' OR substr(lower(tbl_name), 1, 6) = '_yscb_' "
         "UNION ALL "
         "SELECT name, tbl_name FROM sqlite_temp_master "
-        "WHERE lower(name) LIKE '_yscb_%' OR lower(tbl_name) LIKE '_yscb_%'",
+        "WHERE substr(lower(name), 1, 6) = '_yscb_' OR substr(lower(tbl_name), 1, 6) = '_yscb_'",
         (),
         uri_text,
     )

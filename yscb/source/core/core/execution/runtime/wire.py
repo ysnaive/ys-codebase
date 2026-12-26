@@ -7,15 +7,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Mapping, Optional, Sequence
+from typing import Mapping, Optional
 
 from core.execution.event import CausalLineage, RawEventRecord
 from core.execution.runtime.cli_contracts import (
-    CORE_MODULE_ID,
     ClientRoutingPolicy,
     ExecutionPriority,
 )
-from core.execution.runtime.contracts import ModuleDescriptor
+from core.execution.runtime.contracts import ModuleDescriptor, normalize_direct_dependencies
 from core.execution.runtime.daemon_wire import (
     CallPropagationContext,
     _sanitize_profiler_tree_wire,
@@ -90,18 +89,15 @@ class ModuleSdkCatalogEntry:
         """入欄位->驗型別並去重直接依賴->過或拋錯"""
         if not isinstance(self.module_id, ModuleId) or not isinstance(self.module_dir, HostPath):
             raise ValueError("ModuleSdkCatalogEntry requires ModuleId and HostPath.")
-        if isinstance(self.direct_dependencies, (str, bytes)) or not isinstance(self.direct_dependencies, Sequence):
-            raise ValueError("ModuleSdkCatalogEntry.direct_dependencies must be a Sequence of ModuleId.")
-        dd_list: list[ModuleId] = []
-        seen_deps: set[ModuleId] = set()
-        for dep in self.direct_dependencies:
-            if not isinstance(dep, ModuleId):
-                raise ValueError("ModuleSdkCatalogEntry.direct_dependencies elements must be ModuleId.")
-            if dep == CORE_MODULE_ID or dep == self.module_id or dep in seen_deps:
-                continue
-            seen_deps.add(dep)
-            dd_list.append(dep)
-        object.__setattr__(self, "direct_dependencies", tuple(dd_list))
+        object.__setattr__(
+            self,
+            "direct_dependencies",
+            normalize_direct_dependencies(
+                self.direct_dependencies,
+                self.module_id,
+                owner_label="ModuleSdkCatalogEntry",
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)

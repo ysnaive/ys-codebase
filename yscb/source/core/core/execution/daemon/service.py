@@ -738,7 +738,7 @@ class PeriodicTriggerLoop:
                         self._last_base.pop(spec.task_id, None)
                     self._wake_seq += 1
                     self._cond.notify_all()
-                    return
+                    break
 
 
 def _extract_module_id_under(p: HostPath, mods_root: Optional[Path]) -> Optional[ModuleId]:

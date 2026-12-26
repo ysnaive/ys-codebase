@@ -55,6 +55,7 @@ from core.packaging.installer.models import (
     RemoteModuleIndex,
     ins_stat_verified_zip_file,
     ins_assert_not_reserved_module_id,
+    ins_open_verified_regular_fd,
     ins_parse_manifest_dict,
     ins_parse_remote_index,
     ins_open_verified_zip_stream,
@@ -83,11 +84,6 @@ _TEXT_NORMALIZE_EXTS: Final[frozenset[str]] = frozenset(
 _TEXT_NORMALIZE_NAMES: Final[frozenset[str]] = frozenset({".yscbignore", ".gitignore"})
 _DETERMINISTIC_ZIP_DATE: Final[tuple[int, int, int, int, int, int]] = (2020, 1, 1, 0, 0, 0)
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "localhost", "::1"})
-_NOFOLLOW_READ_FLAGS: Final[int] = (
-    os.O_RDONLY
-    | (os.O_BINARY if IS_WINDOWS else 0)
-    | (0 if IS_WINDOWS else os.O_NOFOLLOW | os.O_NONBLOCK)
-)
 _NOFOLLOW_EXCL_WRITE_FLAGS: Final[int] = (
     os.O_WRONLY
     | os.O_CREAT
@@ -728,32 +724,14 @@ def _stream_copy_regular_nofollow(
     max_bytes: int,
 ) -> None:
     """入src/tmp->禁連結複製->拋錯"""
+    src_fd = ins_open_verified_regular_fd(
+        raw_src,
+        lstat_res,
+        max_bytes=max_bytes,
+        open_label="local package zip",
+        item_label="Local package archive",
+    )
     try:
-        src_fd = os.open(raw_src, _NOFOLLOW_READ_FLAGS)
-    except OSError as exc:
-        raise YscbError(
-            ErrorCode.PACKAGE_INTEGRITY_ERROR,
-            f"Failed opening local package zip '{raw_src}': {safe_exception_summary(exc)}",
-        ) from exc
-    try:
-        f_st = os.fstat(src_fd)
-        if not stat.S_ISREG(f_st.st_mode):
-            raise YscbError(
-                ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                f"Local package archive '{raw_src}' is not a regular file.",
-            )
-        if not IS_WINDOWS and (f_st.st_dev, f_st.st_ino) != (lstat_res.st_dev, lstat_res.st_ino):
-            raise YscbError(
-                ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                f"Detected file swap race while opening local package archive '{raw_src}'.",
-            )
-        if f_st.st_size > max_bytes:
-            raise YscbError(
-                ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                f"Local package archive '{raw_src}' exceeds {max_bytes} bytes limit.",
-            )
-        if not IS_WINDOWS:
-            os.set_blocking(src_fd, True)
         dst_fd = os.open(tmp_raw, _NOFOLLOW_EXCL_WRITE_FLAGS, 0o644)
         try:
             dst_file = os.fdopen(dst_fd, "wb")

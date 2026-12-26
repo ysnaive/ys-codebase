@@ -729,19 +729,21 @@ def ins_stat_verified_zip_file(
     return st
 
 
-def ins_open_verified_zip_stream(zip_path: HostPath) -> BinaryIO:
-    """入path->禁連結驗inode->回IO"""
-    if not isinstance(zip_path, HostPath):
-        raise ValueError(f"zip_path must be HostPath, got {zip_path!r}")
-    raw_zip = str(zip_path)
-    st = ins_stat_verified_zip_file(zip_path, max_bytes=INS_MAX_ZIP_ARCHIVE_BYTES)
-
+def ins_open_verified_regular_fd(
+    raw_path: str,
+    lstat_res: os.stat_result,
+    *,
+    max_bytes: int,
+    open_label: str,
+    item_label: str,
+) -> int:
+    """入path/lstat->禁連結開啟並核驗inode與大小->回blocking fd"""
     try:
-        fd = os.open(raw_zip, _ZIP_NOFOLLOW_OPEN_FLAGS)
+        fd = os.open(raw_path, _ZIP_NOFOLLOW_OPEN_FLAGS)
     except OSError as exc:
         raise YscbError(
             ErrorCode.PACKAGE_INTEGRITY_ERROR,
-            f"Failed opening package zip archive '{zip_path}': {safe_exception_summary(exc)}",
+            f"Failed opening {open_label} '{raw_path}': {safe_exception_summary(exc)}",
         ) from exc
     try:
         # Why: 複驗inode防TOCTOU抽換
@@ -749,20 +751,40 @@ def ins_open_verified_zip_stream(zip_path: HostPath) -> BinaryIO:
         if not stat.S_ISREG(f_st.st_mode):
             raise YscbError(
                 ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                f"Package zip archive is not a regular file: '{zip_path}'.",
+                f"{item_label} '{raw_path}' is not a regular file.",
             )
-        if not IS_WINDOWS and (f_st.st_dev, f_st.st_ino) != (st.st_dev, st.st_ino):
+        if not IS_WINDOWS and (f_st.st_dev, f_st.st_ino) != (lstat_res.st_dev, lstat_res.st_ino):
             raise YscbError(
                 ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                f"Detected file swap race while opening zip archive '{zip_path}'.",
+                f"Detected file swap race while opening {open_label} '{raw_path}'.",
             )
-        if f_st.st_size > INS_MAX_ZIP_ARCHIVE_BYTES:
+        if f_st.st_size > max_bytes:
             raise YscbError(
                 ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                f"Package zip archive '{zip_path}' exceeds {INS_MAX_ZIP_ARCHIVE_BYTES} bytes limit.",
+                f"{item_label} '{raw_path}' exceeds {max_bytes} bytes limit.",
             )
         if not IS_WINDOWS:
             os.set_blocking(fd, True)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def ins_open_verified_zip_stream(zip_path: HostPath) -> BinaryIO:
+    """入path->禁連結驗inode->回IO"""
+    if not isinstance(zip_path, HostPath):
+        raise ValueError(f"zip_path must be HostPath, got {zip_path!r}")
+    raw_zip = str(zip_path)
+    st = ins_stat_verified_zip_file(zip_path, max_bytes=INS_MAX_ZIP_ARCHIVE_BYTES)
+    fd = ins_open_verified_regular_fd(
+        raw_zip,
+        st,
+        max_bytes=INS_MAX_ZIP_ARCHIVE_BYTES,
+        open_label="package zip archive",
+        item_label="Package zip archive",
+    )
+    try:
         return os.fdopen(fd, "rb")
     except BaseException:
         os.close(fd)

@@ -80,6 +80,7 @@ from core.surface.bootstrap.system_contracts import (
 from core.surface.bootstrap.system_access import (
     verify_control_plane_mutation_access,
     reject_cross_workspace_mutation,
+    resolve_isolated_match_target,
     verify_uri_inspection_access,
     is_space_file_visible_to_caller,
     filter_caller_space_entries,
@@ -453,22 +454,14 @@ class CoreSystemModule(Module):
         kernel = resolve_bound_kernel(self, ctx.workspace_root)
         caller_mod = resolve_active_caller_module()
         cross_ws = is_active_cross_workspace_call()
-        clean_target = require_pure_str(req.target, "target", non_empty=True).strip()
-        if cross_ws:
-            if "://" not in clean_target:
-                raise YscbError(
-                    ErrorCode.ACCESS_DENIED,
-                    "Cross-workspace caller must pass a SemanticUri to 'core.space.match_spaces'.",
-                )
-            if SemanticUri.parse(clean_target).uses_module_placeholder:
-                raise YscbError(
-                    ErrorCode.ACCESS_DENIED,
-                    f"Unbound module placeholder '@/' in cross-workspace URI: {clean_target}",
-                )
-        caller_vfs = kernel.scoped_vfs_for_module(None if cross_ws else caller_mod)
-        uri = caller_vfs.resolve_caller_uri(clean_target, ctx.caller_cwd)
-        target_hp = caller_vfs.try_get_physical_path(uri)
-        verify_uri_inspection_access(kernel, uri, target_hp, action="match")
+        _uri, target_hp = resolve_isolated_match_target(
+            kernel,
+            req.target,
+            ctx.caller_cwd,
+            caller_mod,
+            cross_ws,
+            task_name="core.space.match_spaces",
+        )
         if target_hp is None:
             raise YscbError(
                 ErrorCode.ACCESS_DENIED,

@@ -3013,6 +3013,8 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
     ) as guarded_db:
         with guarded_db.write_transaction() as gtx:
             _ = gtx.execute("INSERT INTO items (id, v) VALUES (1, 'ok')")
+            _ = gtx.execute("CREATE TABLE myscb_items (id INT)")
+            _ = gtx.execute("ALTER TABLE myscb_items ADD COLUMN tag TEXT")
             gtx.set_watermark("wm_k", "wm_v")
             _ = gtx.mark_generation_bumped()
             expect_yscb_code(lambda: gtx.execute("CREATE TABLE _yscb_rogue (x INT)"), ErrorCode.ACCESS_DENIED)
