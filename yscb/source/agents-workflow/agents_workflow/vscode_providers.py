@@ -18,13 +18,12 @@ from .plan_engine import (
     _classify_ledger_status,
     _evaluate_step_gates,
     _on_resume_step_ids,
-    _read_plan_ledger,
 )
 from .plan_ledger import (
     PLAN_LEDGER_FILENAME,
     PlanState,
-    list_active_plan_dirs,
     normalize_single_frontier,
+    parse_plan_ledger,
     read_active_plan_rel,
 )
 from .vscode_dtos import (
@@ -68,14 +67,28 @@ def _build_plan_file_nodes(
     ctx: TaskContext,
     plan_rel: str,
     plan_u: SemanticUri,
+    *,
+    prescanned_files: Optional[tuple[SemanticUri, ...]] = None,
 ) -> tuple[ViewNode, ...]:
     """List real document files inside plan_u with plan.md pinned first; .md opens in Markdown Preview."""
     entries: list[SemanticUri] = []
-    for ent in ctx.vfs.iter_entries(plan_u, recursive=False):
-        st = ctx.vfs.stat(ent)
-        if not st.exists or st.is_dir or ent.name.startswith("."):
-            continue
-        entries.append(ent)
+    if prescanned_files is not None:
+        entries = list(prescanned_files)
+    else:
+        try:
+            raw_entries = ctx.vfs.iter_entries(plan_u, recursive=False)
+        except (OSError, YscbError):
+            return ()
+        for ent in raw_entries:
+            if ent.name.startswith("."):
+                continue
+            try:
+                st = ctx.vfs.stat(ent)
+            except (OSError, YscbError):
+                continue
+            if not st.exists or st.is_dir:
+                continue
+            entries.append(ent)
     entries.sort(key=lambda u: (0 if u.name == PLAN_LEDGER_FILENAME else 1, u.name.lower(), u.name))
 
     nodes: list[ViewNode] = []
@@ -96,6 +109,61 @@ def _build_plan_file_nodes(
             )
         )
     return tuple(nodes)
+
+
+def _scan_plans_with_files(
+    ctx: TaskContext,
+    aw_cfg: AwConfig,
+) -> list[tuple[str, SemanticUri, tuple[SemanticUri, ...], list[tuple[str, SemanticUri]]]]:
+    """Single-pass scan of plans root collecting top-level files and valid sub-plan directories."""
+    plans_root = aw_cfg.paths.plans
+    try:
+        top_entries = sorted(ctx.vfs.iter_entries(plans_root, recursive=False), key=lambda u: u.name)
+    except (OSError, YscbError):
+        return []
+    archived_str = str(aw_cfg.paths.archived).rstrip("/")
+    roadmap_str = str(aw_cfg.paths.roadmap).rstrip("/")
+    results: list[tuple[str, SemanticUri, tuple[SemanticUri, ...], list[tuple[str, SemanticUri]]]] = []
+
+    for ent in top_entries:
+        ent_s = str(ent).rstrip("/")
+        if ent_s in (archived_str, roadmap_str) or ent.name in ("archived", "roadmap"):
+            continue
+        try:
+            st = ctx.vfs.stat(ent)
+        except (OSError, YscbError):
+            continue
+        if not st.exists or not st.is_dir:
+            continue
+        try:
+            child_entries = sorted(ctx.vfs.iter_entries(ent, recursive=False), key=lambda u: u.name)
+        except (OSError, YscbError):
+            continue
+        has_ledger = False
+        top_files: list[SemanticUri] = []
+        subs: list[tuple[str, SemanticUri]] = []
+        for ch in child_entries:
+            try:
+                ch_st = ctx.vfs.stat(ch)
+            except (OSError, YscbError):
+                continue
+            if not ch_st.exists:
+                continue
+            if ch_st.is_dir:
+                try:
+                    if ctx.vfs.exists(ch.join(PLAN_LEDGER_FILENAME)):
+                        subs.append((f"{ent.name}/{ch.name}", ch))
+                except (OSError, YscbError):
+                    continue
+            else:
+                if ch.name == PLAN_LEDGER_FILENAME:
+                    has_ledger = True
+                if not ch.name.startswith("."):
+                    top_files.append(ch)
+        if not has_ledger:
+            continue
+        results.append((ent.name, ent, tuple(top_files), subs))
+    return results
 
 
 def _safe_plan_file_uri(plan_u: SemanticUri, raw_file: str) -> SemanticUri:
@@ -133,8 +201,12 @@ def _load_plan_status(
     plan_rel: str,
     step_specs: Mapping[str, StepSpec],
     on_resume_steps: frozenset[str],
-) -> tuple[PlanState, Optional[str], int, int]:
-    ld = _read_plan_ledger(ctx, plan_u, plan_rel)
+) -> Optional[tuple[PlanState, Optional[str], int, int]]:
+    try:
+        ledger_text = ctx.vfs.read_text(plan_u.join(PLAN_LEDGER_FILENAME))
+    except (OSError, UnicodeDecodeError, YscbError):
+        return None
+    ld = parse_plan_ledger(ledger_text, fallback_name=plan_rel)
     norm_steps = normalize_single_frontier(ld.steps, on_resume_steps=on_resume_steps)
     return _classify_ledger_status(norm_steps, step_specs, on_resume_steps)
 
@@ -149,11 +221,15 @@ def _build_plan_node(
     display_name: str,
     expanded: bool,
     sub_nodes: tuple[ViewNode, ...] = (),
-) -> ViewNode:
-    p_state, f_id, done, total = _load_plan_status(ctx, plan_u, plan_rel, step_specs, on_resume_steps)
+    prescanned_files: Optional[tuple[SemanticUri, ...]] = None,
+) -> Optional[ViewNode]:
+    status = _load_plan_status(ctx, plan_u, plan_rel, step_specs, on_resume_steps)
+    if status is None:
+        return None
+    p_state, f_id, done, total = status
     icon, color = _plan_visual(p_state)
     desc = f"{p_state} · {f_id} ({done}/{total})" if f_id else f"{p_state} ({done}/{total})"
-    file_nodes = _build_plan_file_nodes(ctx, plan_rel, plan_u)
+    file_nodes = _build_plan_file_nodes(ctx, plan_rel, plan_u, prescanned_files=prescanned_files)
     children = (*file_nodes, *sub_nodes)
     return ViewNode(
         id=f"aw:plan:{plan_rel}",
@@ -170,15 +246,40 @@ def _build_plan_node(
 
 def _build_backlog_section(ctx: TaskContext, aw_cfg: AwConfig) -> Optional[ViewNode]:
     rm_dir = aw_cfg.paths.roadmap
-    if not ctx.vfs.exists(rm_dir):
+    try:
+        rm_entries = sorted(ctx.vfs.iter_entries(rm_dir, recursive=False), key=lambda u: u.name)
+    except (OSError, YscbError):
         return None
+    q_uri: Optional[SemanticUri] = None
+    todo_uri: Optional[SemanticUri] = None
+    roadmap_uris: list[SemanticUri] = []
+    for ent in rm_entries:
+        if not ent.name.endswith(".md"):
+            continue
+        try:
+            st = ctx.vfs.stat(ent)
+        except (OSError, YscbError):
+            continue
+        if not st.exists or st.is_dir:
+            continue
+        low = ent.name.lower()
+        if low == "queue.md":
+            q_uri = ent
+        elif low == "todo.md":
+            todo_uri = ent
+        else:
+            roadmap_uris.append(ent)
+
     groups: list[ViewNode] = []
     total_items = 0
 
-    q_uri = rm_dir.join("QUEUE.md")
-    if ctx.vfs.exists(q_uri):
+    if q_uri is not None:
+        try:
+            q_lines = ctx.vfs.read_text(q_uri).splitlines()
+        except (OSError, UnicodeDecodeError, YscbError):
+            q_lines = []
         q_children: list[ViewNode] = []
-        for line_no, raw_ln in enumerate(ctx.vfs.read_text(q_uri).splitlines(), start=1):
+        for line_no, raw_ln in enumerate(q_lines, start=1):
             m = _QUEUE_ITEM_RE.match(raw_ln)
             if m is not None and m.group(2).strip():
                 entry = m.group(2).strip()
@@ -206,10 +307,13 @@ def _build_backlog_section(ctx: TaskContext, aw_cfg: AwConfig) -> Optional[ViewN
                 )
             )
 
-    todo_uri = rm_dir.join("TODO.md")
-    if ctx.vfs.exists(todo_uri):
+    if todo_uri is not None:
+        try:
+            todo_lines = ctx.vfs.read_text(todo_uri).splitlines()
+        except (OSError, UnicodeDecodeError, YscbError):
+            todo_lines = []
         todo_children: list[ViewNode] = []
-        for line_no, raw_ln in enumerate(ctx.vfs.read_text(todo_uri).splitlines(), start=1):
+        for line_no, raw_ln in enumerate(todo_lines, start=1):
             m = _TODO_OPEN_RE.match(raw_ln)
             if m is None:
                 continue
@@ -241,13 +345,11 @@ def _build_backlog_section(ctx: TaskContext, aw_cfg: AwConfig) -> Optional[ViewN
             )
 
     rm_children: list[ViewNode] = []
-    for ent in sorted(ctx.vfs.iter_entries(rm_dir, recursive=False), key=lambda u: u.name):
-        st = ctx.vfs.stat(ent)
-        if not (st.exists and not st.is_dir and ent.name.endswith(".md")):
+    for ent in roadmap_uris:
+        try:
+            title, doc_status, created_date = _parse_roadmap_summary(ctx.vfs.read_text(ent))
+        except (OSError, UnicodeDecodeError, YscbError):
             continue
-        if ent.name.lower() in ("todo.md", "queue.md"):
-            continue
-        title, doc_status, created_date = _parse_roadmap_summary(ctx.vfs.read_text(ent))
         meta = " | ".join(p for p in (doc_status, created_date) if p)
         rm_children.append(
             ViewNode(
@@ -287,85 +389,102 @@ def _build_backlog_section(ctx: TaskContext, aw_cfg: AwConfig) -> Optional[ViewN
 def build_plans_view_response(ctx: TaskContext) -> ViewTreeResponse:
     """Build the read-only Workflow & Plans TreeView payload (ViewProtocol v1)."""
     with ctx.profiler.scope_relative("Aw/VscodePlansView"):
-        aw_cfg = ctx.load_config(AwConfig)
-        step_specs = _load_step_specs(ctx)
-        on_resume_steps = _on_resume_step_ids(step_specs)
-        active_rel = read_active_plan_rel(ctx)
-        all_plans = list_active_plan_dirs(ctx, aw_cfg)
+        with ctx.profiler.scope_relative("Aw/VscodePlansLoadSpecs"):
+            aw_cfg = ctx.load_config(AwConfig)
+            step_specs = _load_step_specs(ctx)
+            on_resume_steps = _on_resume_step_ids(step_specs)
+            active_rel = read_active_plan_rel(ctx)
 
         active_section: Optional[ViewNode] = None
         other_children: list[ViewNode] = []
-        for top_rel, top_u, subs in all_plans:
-            short_top = _strip_date_prefix(top_rel)
-            matched_sub = next(((sr, su) for sr, su in subs if sr == active_rel), None)
-            if active_rel == top_rel:
-                p_state, f_id, done, total = _load_plan_status(ctx, top_u, top_rel, step_specs, on_resume_steps)
-                status_part = f"{f_id} ({done}/{total})" if f_id else f"{p_state} ({done}/{total})"
-                sub_nodes = tuple(
-                    _build_plan_node(
-                        ctx,
-                        sub_rel,
-                        sub_u,
-                        step_specs,
-                        on_resume_steps,
-                        display_name=_strip_date_prefix(sub_rel.rsplit("/", 1)[-1]),
-                        expanded=False,
+        with ctx.profiler.scope_relative("Aw/VscodePlansScanTrees"):
+            all_plans = _scan_plans_with_files(ctx, aw_cfg)
+            for top_rel, top_u, top_files, subs in all_plans:
+                short_top = _strip_date_prefix(top_rel)
+                matched_sub = next(((sr, su) for sr, su in subs if sr == active_rel), None)
+                if active_rel == top_rel:
+                    top_st = _load_plan_status(ctx, top_u, top_rel, step_specs, on_resume_steps)
+                    if top_st is None:
+                        continue
+                    p_state, f_id, done, total = top_st
+                    status_part = f"{f_id} ({done}/{total})" if f_id else f"{p_state} ({done}/{total})"
+                    sub_nodes = tuple(
+                        n
+                        for sub_rel, sub_u in subs
+                        if (
+                            n := _build_plan_node(
+                                ctx,
+                                sub_rel,
+                                sub_u,
+                                step_specs,
+                                on_resume_steps,
+                                display_name=_strip_date_prefix(sub_rel.rsplit("/", 1)[-1]),
+                                expanded=False,
+                            )
+                        )
+                        is not None
                     )
-                    for sub_rel, sub_u in subs
-                )
-                active_section = ViewNode(
-                    id="aw:section:active",
-                    label="Active Plan",
-                    description=f"{short_top} · {status_part}",
-                    tooltip=f"{top_rel}\n{p_state} · {status_part}",
-                    icon="star-full",
-                    icon_color="blue",
-                    expanded=True,
-                    children=(*_build_plan_file_nodes(ctx, top_rel, top_u), *sub_nodes),
-                )
-                continue
+                    active_section = ViewNode(
+                        id="aw:section:active",
+                        label="Active Plan",
+                        description=f"{short_top} · {status_part}",
+                        tooltip=f"{top_rel}\n{p_state} · {status_part}",
+                        icon="star-full",
+                        icon_color="blue",
+                        expanded=True,
+                        children=(
+                            *_build_plan_file_nodes(ctx, top_rel, top_u, prescanned_files=top_files),
+                            *sub_nodes,
+                        ),
+                    )
+                    continue
 
-            if matched_sub is not None:
-                sub_rel, sub_u = matched_sub
-                short_sub = _strip_date_prefix(sub_rel.rsplit("/", 1)[-1])
-                p_state, f_id, done, total = _load_plan_status(ctx, sub_u, sub_rel, step_specs, on_resume_steps)
-                status_part = f"{f_id} ({done}/{total})" if f_id else f"{p_state} ({done}/{total})"
-                parent_ledger_uri = top_u.join(PLAN_LEDGER_FILENAME)
-                parent_link = ViewNode(
-                    id=f"aw:active:parent:{top_rel}",
-                    label=f"Parent: {short_top}",
-                    description=PLAN_LEDGER_FILENAME,
-                    tooltip=f"Open parent plan {parent_ledger_uri} (Markdown Preview)",
-                    icon="arrow-up",
-                    icon_color="muted",
-                    command=ViewNodeCommand(kind="open_file", target_uri=parent_ledger_uri, preview=True),
-                )
-                active_section = ViewNode(
-                    id="aw:section:active",
-                    label="Active Plan",
-                    description=f"{short_sub} · {status_part}",
-                    tooltip=f"{sub_rel}\n{p_state} · {status_part}",
-                    icon="star-full",
-                    icon_color="blue",
-                    expanded=True,
-                    children=(parent_link, *_build_plan_file_nodes(ctx, sub_rel, sub_u)),
-                )
-                sibling_nodes = tuple(
-                    _build_plan_node(
-                        ctx,
-                        sr,
-                        su,
-                        step_specs,
-                        on_resume_steps,
-                        display_name=_strip_date_prefix(sr.rsplit("/", 1)[-1]),
-                        expanded=False,
+                if matched_sub is not None:
+                    sub_rel, sub_u = matched_sub
+                    short_sub = _strip_date_prefix(sub_rel.rsplit("/", 1)[-1])
+                    sub_st = _load_plan_status(ctx, sub_u, sub_rel, step_specs, on_resume_steps)
+                    if sub_st is not None:
+                        p_state, f_id, done, total = sub_st
+                        status_part = f"{f_id} ({done}/{total})" if f_id else f"{p_state} ({done}/{total})"
+                        parent_ledger_uri = top_u.join(PLAN_LEDGER_FILENAME)
+                        parent_link = ViewNode(
+                            id=f"aw:active:parent:{top_rel}",
+                            label=f"Parent: {short_top}",
+                            description=PLAN_LEDGER_FILENAME,
+                            tooltip=f"Open parent plan {parent_ledger_uri} (Markdown Preview)",
+                            icon="arrow-up",
+                            icon_color="muted",
+                            command=ViewNodeCommand(kind="open_file", target_uri=parent_ledger_uri, preview=True),
+                        )
+                        active_section = ViewNode(
+                            id="aw:section:active",
+                            label="Active Plan",
+                            description=f"{short_sub} · {status_part}",
+                            tooltip=f"{sub_rel}\n{p_state} · {status_part}",
+                            icon="star-full",
+                            icon_color="blue",
+                            expanded=True,
+                            children=(parent_link, *_build_plan_file_nodes(ctx, sub_rel, sub_u)),
+                        )
+                    sibling_nodes = tuple(
+                        n
+                        for sr, su in subs
+                        if sr != sub_rel
+                        and (
+                            n := _build_plan_node(
+                                ctx,
+                                sr,
+                                su,
+                                step_specs,
+                                on_resume_steps,
+                                display_name=_strip_date_prefix(sr.rsplit("/", 1)[-1]),
+                                expanded=False,
+                            )
+                        )
+                        is not None
                     )
-                    for sr, su in subs
-                    if sr != sub_rel
-                )
-                if sibling_nodes:
-                    other_children.append(
-                        _build_plan_node(
+                    if sibling_nodes:
+                        parent_node = _build_plan_node(
                             ctx,
                             top_rel,
                             top_u,
@@ -374,24 +493,29 @@ def build_plans_view_response(ctx: TaskContext) -> ViewTreeResponse:
                             display_name=short_top,
                             expanded=False,
                             sub_nodes=sibling_nodes,
+                            prescanned_files=top_files,
+                        )
+                        if parent_node is not None:
+                            other_children.append(parent_node)
+                    continue
+
+                sub_nodes = tuple(
+                    n
+                    for sub_rel, sub_u in subs
+                    if (
+                        n := _build_plan_node(
+                            ctx,
+                            sub_rel,
+                            sub_u,
+                            step_specs,
+                            on_resume_steps,
+                            display_name=_strip_date_prefix(sub_rel.rsplit("/", 1)[-1]),
+                            expanded=False,
                         )
                     )
-                continue
-
-            sub_nodes = tuple(
-                _build_plan_node(
-                    ctx,
-                    sub_rel,
-                    sub_u,
-                    step_specs,
-                    on_resume_steps,
-                    display_name=_strip_date_prefix(sub_rel.rsplit("/", 1)[-1]),
-                    expanded=False,
+                    is not None
                 )
-                for sub_rel, sub_u in subs
-            )
-            other_children.append(
-                _build_plan_node(
+                top_node = _build_plan_node(
                     ctx,
                     top_rel,
                     top_u,
@@ -400,8 +524,10 @@ def build_plans_view_response(ctx: TaskContext) -> ViewTreeResponse:
                     display_name=short_top,
                     expanded=False,
                     sub_nodes=sub_nodes,
+                    prescanned_files=top_files,
                 )
-            )
+                if top_node is not None:
+                    other_children.append(top_node)
 
         sections: list[ViewNode] = []
         if active_section is not None:
@@ -417,7 +543,8 @@ def build_plans_view_response(ctx: TaskContext) -> ViewTreeResponse:
                     children=tuple(other_children),
                 )
             )
-        backlog_node = _build_backlog_section(ctx, aw_cfg)
+        with ctx.profiler.scope_relative("Aw/VscodePlansBacklog"):
+            backlog_node = _build_backlog_section(ctx, aw_cfg)
         if backlog_node is not None:
             sections.append(backlog_node)
 
@@ -429,29 +556,32 @@ def build_plans_view_response(ctx: TaskContext) -> ViewTreeResponse:
 def build_plan_diagnostics_response(ctx: TaskContext) -> WorkspaceDiagnosticsResponse:
     """Evaluate active frontier gates strictly read-only and map issues to VS Code Problems."""
     with ctx.profiler.scope_relative("Aw/VscodePlanDiagnostics"):
-        active_rel = read_active_plan_rel(ctx)
-        if active_rel is None:
-            return WorkspaceDiagnosticsResponse(items=())
-        aw_cfg = ctx.load_config(AwConfig)
-        plan_u = aw_cfg.paths.plans.join(active_rel)
-        if not ctx.vfs.exists(plan_u.join(PLAN_LEDGER_FILENAME)):
-            return WorkspaceDiagnosticsResponse(items=())
+        with ctx.profiler.scope_relative("Aw/VscodeDiagLoadContext"):
+            active_rel = read_active_plan_rel(ctx)
+            if active_rel is None:
+                return WorkspaceDiagnosticsResponse(items=())
+            aw_cfg = ctx.load_config(AwConfig)
+            plan_u = aw_cfg.paths.plans.join(active_rel)
+            try:
+                ledger_text = ctx.vfs.read_text(plan_u.join(PLAN_LEDGER_FILENAME))
+            except (OSError, UnicodeDecodeError, YscbError):
+                return WorkspaceDiagnosticsResponse(items=())
 
-        step_specs = _load_step_specs(ctx)
-        on_resume_steps = _on_resume_step_ids(step_specs)
-        ld = _read_plan_ledger(ctx, plan_u, active_rel)
-        norm_steps = normalize_single_frontier(ld.steps, on_resume_steps=on_resume_steps)
-        p_state, _f_id, _done, _total = _classify_ledger_status(norm_steps, step_specs, on_resume_steps)
-        if p_state in ("IDLE", "CLOSED"):
-            return WorkspaceDiagnosticsResponse(items=())
+            step_specs = _load_step_specs(ctx)
+            on_resume_steps = _on_resume_step_ids(step_specs)
+            ld = parse_plan_ledger(ledger_text, fallback_name=active_rel)
+            norm_steps = normalize_single_frontier(ld.steps, on_resume_steps=on_resume_steps)
+            p_state, _f_id, _done, _total = _classify_ledger_status(norm_steps, step_specs, on_resume_steps)
+            if p_state in ("IDLE", "CLOSED"):
+                return WorkspaceDiagnosticsResponse(items=())
 
-        f_idx = _active_frontier_index(norm_steps)
-        if f_idx is None:
-            return WorkspaceDiagnosticsResponse(items=())
-        frontier = norm_steps[f_idx]
-        spec = step_specs.get(frontier.step_id)
-        if spec is None or not spec.gates:
-            return WorkspaceDiagnosticsResponse(items=())
+            f_idx = _active_frontier_index(norm_steps)
+            if f_idx is None:
+                return WorkspaceDiagnosticsResponse(items=())
+            frontier = norm_steps[f_idx]
+            spec = step_specs.get(frontier.step_id)
+            if spec is None or not spec.gates:
+                return WorkspaceDiagnosticsResponse(items=())
 
         with ctx.profiler.scope_relative("Aw/VscodeDiagEvalGates"), begin_region_cache_scope():
             _verdict, _summary, _files, issues, _label = _evaluate_step_gates(
@@ -464,34 +594,40 @@ def build_plan_diagnostics_response(ctx: TaskContext) -> WorkspaceDiagnosticsRes
                 auto=False,
             )
 
-        diag_items: list[WorkspaceDiagnosticItem] = []
-        roadmap_todo_uri = aw_cfg.paths.roadmap.join("TODO.md")
-        for issue in issues:
-            raw_issue_file = issue.file.strip()
-            norm_issue_file = raw_issue_file[2:] if raw_issue_file.startswith("./") else raw_issue_file
-            if (
-                norm_issue_file == "TODO.md"
-                and (frontier.step_id == "aw.todo" or (not ctx.vfs.exists(plan_u.join("TODO.md")) and ctx.vfs.exists(roadmap_todo_uri)))
-            ):
-                file_uri = roadmap_todo_uri
-            else:
-                file_uri = _safe_plan_file_uri(plan_u, raw_issue_file)
-            line_no = issue.line if isinstance(issue.line, int) and issue.line >= 1 else 1
-            sev: Literal["error", "warning", "info"] = (
-                "warning" if issue.severity == "WARN" else "info" if issue.severity == "INFO" else "error"
-            )
-            msg = f"{issue.message} — {issue.fix_hint}" if issue.fix_hint else issue.message
-            diag_items.append(
-                WorkspaceDiagnosticItem(
-                    file_uri=file_uri,
-                    message=msg,
-                    line=line_no,
-                    column=1,
-                    severity=sev,
-                    code=f"{frontier.instance_id}:{issue.category}",
+        with ctx.profiler.scope_relative("Aw/VscodeDiagBuildItems"):
+            diag_items: list[WorkspaceDiagnosticItem] = []
+            roadmap_todo_uri = aw_cfg.paths.roadmap.join("TODO.md")
+            use_roadmap_todo: Optional[bool] = None
+            for issue in issues:
+                raw_issue_file = issue.file.strip()
+                norm_issue_file = raw_issue_file[2:] if raw_issue_file.startswith("./") else raw_issue_file
+                if norm_issue_file == "TODO.md":
+                    if frontier.step_id == "aw.todo":
+                        file_uri = roadmap_todo_uri
+                    else:
+                        if use_roadmap_todo is None:
+                            use_roadmap_todo = not ctx.vfs.exists(plan_u.join("TODO.md")) and ctx.vfs.exists(
+                                roadmap_todo_uri
+                            )
+                        file_uri = roadmap_todo_uri if use_roadmap_todo else _safe_plan_file_uri(plan_u, raw_issue_file)
+                else:
+                    file_uri = _safe_plan_file_uri(plan_u, raw_issue_file)
+                line_no = issue.line if isinstance(issue.line, int) and issue.line >= 1 else 1
+                sev: Literal["error", "warning", "info"] = (
+                    "warning" if issue.severity == "WARN" else "info" if issue.severity == "INFO" else "error"
                 )
-            )
-        return WorkspaceDiagnosticsResponse(items=tuple(diag_items))
+                msg = f"{issue.message} — {issue.fix_hint}" if issue.fix_hint else issue.message
+                diag_items.append(
+                    WorkspaceDiagnosticItem(
+                        file_uri=file_uri,
+                        message=msg,
+                        line=line_no,
+                        column=1,
+                        severity=sev,
+                        code=f"{frontier.instance_id}:{issue.category}",
+                    )
+                )
+            return WorkspaceDiagnosticsResponse(items=tuple(diag_items))
 
 
 def _encode_wire_value(val: object) -> object:
@@ -545,17 +681,20 @@ def _encode_node(node: ViewNode) -> dict[str, object]:
 def refresh_vscode_plans_snapshot(ctx: TaskContext) -> None:
     """Persist the latest Workflow & Plans snapshot to cache:// for sleeping VS Code zero-wake reads."""
     with ctx.profiler.scope_relative("Aw/VscodeRefreshSnapshot"):
-        resp = build_plans_view_response(ctx)
-        doc = {
-            "protocol_version": resp.protocol_version,
-            "nodes": [_encode_node(n) for n in resp.nodes],
-            "empty_message": resp.empty_message,
-        }
-        payload = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-        if ctx.vfs.exists(VSCODE_PLANS_SNAPSHOT_URI):
-            try:
-                if ctx.vfs.read_text(VSCODE_PLANS_SNAPSHOT_URI) == payload:
-                    return
-            except (OSError, YscbError):
-                pass
-        ctx.vfs.write_text(VSCODE_PLANS_SNAPSHOT_URI, payload)
+        try:
+            resp = build_plans_view_response(ctx)
+            doc = {
+                "protocol_version": resp.protocol_version,
+                "nodes": [_encode_node(n) for n in resp.nodes],
+                "empty_message": resp.empty_message,
+            }
+            payload = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            if ctx.vfs.exists(VSCODE_PLANS_SNAPSHOT_URI):
+                try:
+                    if ctx.vfs.read_text(VSCODE_PLANS_SNAPSHOT_URI) == payload:
+                        return
+                except (OSError, UnicodeDecodeError, YscbError):
+                    pass
+            ctx.vfs.write_text(VSCODE_PLANS_SNAPSHOT_URI, payload)
+        except (OSError, UnicodeDecodeError, YscbError) as exc:
+            ctx.logger.warning("Failed to refresh VS Code offline plans snapshot: %s", exc)
