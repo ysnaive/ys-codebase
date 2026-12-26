@@ -49,6 +49,7 @@ _STRING_LITERAL_EXACT: frozenset[str] = frozenset(
 _TS_CACHE: list[ModuleType] = []
 _EMPTY_SPAN_QUERY: object = object()
 _SPAN_QUERY_CACHE: dict[int, tuple[object, Optional[object]]] = {}
+_SPAN_PATTERNS_CACHE: dict[int, tuple[object, Optional[tuple[tuple[str, ...], int, int]]]] = {}
 
 
 def _is_comment_kind(ntype: str) -> bool:
@@ -59,7 +60,7 @@ def _is_string_literal_kind(ntype: str) -> bool:
     return ntype in _STRING_LITERAL_EXACT or ntype.endswith(("_string_literal", "_char_literal"))
 
 
-def _is_python_docstring_stmt(node: ts.Node) -> bool:
+def is_python_docstring_stmt(node: ts.Node) -> bool:
     """Return True iff node is a leading expression_statement(string) in a Python module/block."""
     parent = node.parent
     if parent is None or parent.type not in ("module", "block"):
@@ -75,15 +76,16 @@ def _is_python_docstring_stmt(node: ts.Node) -> bool:
     return True
 
 
-def _get_span_query(ts_lang: object) -> Optional[object]:
-    """Return a cached C-level Tree-sitter query capturing @ign, @str, and optional @doc spans."""
-    lang_key = id(ts_lang)
-    cached = _SPAN_QUERY_CACHE.get(lang_key)
-    if cached is not None and cached[0] is ts_lang:
-        return cached[1]
+def _build_span_patterns_and_query(
+    ts_lang: object,
+    *,
+    ign_cap: str,
+    str_cap: str,
+    doc_cap: str,
+) -> tuple[Optional[tuple[tuple[str, ...], int, int]], Optional[object]]:
     ts = _get_ts()
     if not isinstance(ts_lang, ts.Language):
-        return None
+        return (None, None)
     comment_kinds: set[str] = set()
     string_kinds: set[str] = set()
     named_kinds: set[str] = set()
@@ -101,22 +103,59 @@ def _get_span_query(ts_lang: object) -> Optional[object]:
             comment_kinds.add(kind_name)
         elif _is_string_literal_kind(kind_name):
             string_kinds.add(kind_name)
-    base_lines = [f"({k}) @ign" for k in sorted(comment_kinds)] + [f"({k}) @str" for k in sorted(string_kinds)]
+    ign_lines = [f"({k}) @{ign_cap}" for k in sorted(comment_kinds)]
+    str_lines = [f"({k}) @{str_cap}" for k in sorted(string_kinds)]
+    base_lines = ign_lines + str_lines
     if not base_lines:
-        compiled: Optional[object] = None if has_unnamed_special else _EMPTY_SPAN_QUERY
-    else:
-        with_doc = base_lines + (
-            ["(expression_statement (string)) @doc"]
-            if "expression_statement" in named_kinds and "string" in named_kinds
-            else []
-        )
+        if has_unnamed_special:
+            return (None, None)
+        return (((), 0, 0), _EMPTY_SPAN_QUERY)
+    with_doc = base_lines + (
+        [f"(expression_statement (string)) @{doc_cap}"]
+        if "expression_statement" in named_kinds and "string" in named_kinds
+        else []
+    )
+    try:
+        compiled = ts.Query(ts_lang, "\n".join(with_doc))
+        return ((tuple(with_doc), len(ign_lines), len(str_lines)), compiled)
+    except Exception:
         try:
-            compiled = ts.Query(ts_lang, "\n".join(with_doc))
+            compiled = ts.Query(ts_lang, "\n".join(base_lines))
+            return ((tuple(base_lines), len(ign_lines), len(str_lines)), compiled)
         except Exception:
-            try:
-                compiled = ts.Query(ts_lang, "\n".join(base_lines))
-            except Exception:
-                compiled = None
+            return (None, None)
+
+
+def get_span_query_patterns(ts_lang: object) -> Optional[tuple[tuple[str, ...], int, int]]:
+    """Return cached (patterns, n_ign, n_str) with reserved @__yscb_* capture names, or None for cursor fallback."""
+    lang_key = id(ts_lang)
+    cached = _SPAN_PATTERNS_CACHE.get(lang_key)
+    if cached is not None and cached[0] is ts_lang:
+        return cached[1]
+    spec, _compiled = _build_span_patterns_and_query(
+        ts_lang,
+        ign_cap="__yscb_ign",
+        str_cap="__yscb_str",
+        doc_cap="__yscb_doc",
+    )
+    if len(_SPAN_PATTERNS_CACHE) >= 64:
+        _SPAN_PATTERNS_CACHE.clear()
+    _SPAN_PATTERNS_CACHE[lang_key] = (ts_lang, spec)
+    return spec
+
+
+def _get_span_query(ts_lang: object) -> Optional[object]:
+    """Return a cached C-level Tree-sitter query capturing @ign, @str, and optional @doc spans."""
+    lang_key = id(ts_lang)
+    cached = _SPAN_QUERY_CACHE.get(lang_key)
+    if cached is not None and cached[0] is ts_lang:
+        return cached[1]
+    _spec, compiled = _build_span_patterns_and_query(
+        ts_lang,
+        ign_cap="ign",
+        str_cap="str",
+        doc_cap="doc",
+    )
     if len(_SPAN_QUERY_CACHE) >= 64:
         _SPAN_QUERY_CACHE.clear()
     _SPAN_QUERY_CACHE[lang_key] = (ts_lang, compiled)
@@ -202,7 +241,7 @@ class CstTokenStream:
 
 def _compile_span_table(
     raw_ign: list[tuple[int, int]],
-    raw_str: list[tuple[int, int]],
+    raw_str_neg: list[tuple[int, int]],
 ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[bool, ...]]:
     merged_ign: list[tuple[int, int]] = []
     if raw_ign:
@@ -218,10 +257,11 @@ def _compile_span_table(
         merged_ign.append((cs, ce))
 
     dedup_str: list[tuple[int, int]] = []
-    if raw_str:
-        raw_str.sort(key=lambda it: (it[0], -it[1]))
+    if raw_str_neg:
+        raw_str_neg.sort()
         max_e = -1
-        for s, e in raw_str:
+        for s, neg_e in raw_str_neg:
+            e = -neg_e
             if e <= max_e:
                 continue
             if s < max_e:
@@ -263,7 +303,7 @@ def _compile_span_table(
 
 def _collect_spans_via_cursor(root_node: ts.Node) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
     raw_ign: list[tuple[int, int]] = []
-    raw_str: list[tuple[int, int]] = []
+    raw_str_neg: list[tuple[int, int]] = []
     cursor = root_node.walk()
     visited_children = False
     while True:
@@ -273,12 +313,12 @@ def _collect_spans_via_cursor(root_node: ts.Node) -> tuple[list[tuple[int, int]]
                 visited_children = True
                 continue
             ntype = node.type
-            if _is_comment_kind(ntype) or (ntype == "expression_statement" and _is_python_docstring_stmt(node)):
+            if _is_comment_kind(ntype) or (ntype == "expression_statement" and is_python_docstring_stmt(node)):
                 raw_ign.append((node.start_byte, node.end_byte))
                 visited_children = True
                 continue
             if _is_string_literal_kind(ntype):
-                raw_str.append((node.start_byte, node.end_byte))
+                raw_str_neg.append((node.start_byte, -node.end_byte))
             if cursor.goto_first_child():
                 continue
             visited_children = True
@@ -288,7 +328,60 @@ def _collect_spans_via_cursor(root_node: ts.Node) -> tuple[list[tuple[int, int]]
             visited_children = False
         elif not cursor.goto_parent():
             break
-    return (raw_ign, raw_str)
+    return (raw_ign, raw_str_neg)
+
+
+def build_cst_token_stream_from_spans(
+    root_start: int,
+    root_end: int,
+    source_bytes: bytes,
+    raw_ign: list[tuple[int, int]],
+    raw_str_neg: list[tuple[int, int]],
+) -> CstTokenStream:
+    """Build CstTokenStream from pre-collected comment/docstring spans and (sb, -eb) string spans."""
+    if not raw_ign and not raw_str_neg:
+        starts: tuple[int, ...] = ()
+        ends: tuple[int, ...] = ()
+        is_str: tuple[bool, ...] = ()
+    else:
+        starts, ends, is_str = _compile_span_table(raw_ign, raw_str_neg)
+    gap_norms: list[bytes] = []
+    gap_lead_ws: list[bool] = []
+    gap_trail_ws: list[bool] = []
+    prev_end = root_start
+    for sp_s, sp_e in zip(starts, ends):
+        if sp_s > prev_end:
+            chunk = source_bytes[prev_end:sp_s]
+            parts = chunk.split()
+            gap_norms.append(b" ".join(parts) if parts else b"")
+            gap_lead_ws.append(chunk[:1].isspace())
+            gap_trail_ws.append(chunk[-1:].isspace())
+        else:
+            gap_norms.append(b"")
+            gap_lead_ws.append(False)
+            gap_trail_ws.append(False)
+        prev_end = sp_e
+    if root_end > prev_end:
+        chunk = source_bytes[prev_end:root_end]
+        parts = chunk.split()
+        gap_norms.append(b" ".join(parts) if parts else b"")
+        gap_lead_ws.append(chunk[:1].isspace())
+        gap_trail_ws.append(chunk[-1:].isspace())
+    else:
+        gap_norms.append(b"")
+        gap_lead_ws.append(False)
+        gap_trail_ws.append(False)
+    return CstTokenStream(
+        source_bytes=source_bytes,
+        root_start=root_start,
+        root_end=root_end,
+        span_starts=starts,
+        span_ends=ends,
+        span_is_str=is_str,
+        gap_norms=tuple(gap_norms),
+        gap_lead_ws=tuple(gap_lead_ws),
+        gap_trail_ws=tuple(gap_trail_ws),
+    )
 
 
 def build_cst_token_stream(
@@ -302,63 +395,26 @@ def build_cst_token_stream(
     if not isinstance(root_node, ts.Node):
         return None
     raw_ign: list[tuple[int, int]] = []
-    raw_str: list[tuple[int, int]] = []
+    raw_str_neg: list[tuple[int, int]] = []
     query = _get_span_query(ts_lang) if ts_lang is not None else None
-    if query is _EMPTY_SPAN_QUERY:
-        starts: tuple[int, ...] = ()
-        ends: tuple[int, ...] = ()
-        is_str: tuple[bool, ...] = ()
-    else:
+    if query is not _EMPTY_SPAN_QUERY:
         if query is not None:
             caps = ts.QueryCursor(query).captures(root_node)
             for nd in caps.get("ign", ()):
                 raw_ign.append((nd.start_byte, nd.end_byte))
             for nd in caps.get("doc", ()):
-                if _is_python_docstring_stmt(nd):
+                if is_python_docstring_stmt(nd):
                     raw_ign.append((nd.start_byte, nd.end_byte))
             for nd in caps.get("str", ()):
-                raw_str.append((nd.start_byte, nd.end_byte))
+                raw_str_neg.append((nd.start_byte, -nd.end_byte))
         else:
-            raw_ign, raw_str = _collect_spans_via_cursor(root_node)
-        starts, ends, is_str = _compile_span_table(raw_ign, raw_str)
-    r_start = root_node.start_byte
-    r_end = root_node.end_byte
-    gap_norms: list[bytes] = []
-    gap_lead_ws: list[bool] = []
-    gap_trail_ws: list[bool] = []
-    prev_end = r_start
-    for sp_s, sp_e in zip(starts, ends):
-        if sp_s > prev_end:
-            chunk = source_bytes[prev_end:sp_s]
-            parts = chunk.split()
-            gap_norms.append(b" ".join(parts) if parts else b"")
-            gap_lead_ws.append(chunk[:1].isspace())
-            gap_trail_ws.append(chunk[-1:].isspace())
-        else:
-            gap_norms.append(b"")
-            gap_lead_ws.append(False)
-            gap_trail_ws.append(False)
-        prev_end = sp_e
-    if r_end > prev_end:
-        chunk = source_bytes[prev_end:r_end]
-        parts = chunk.split()
-        gap_norms.append(b" ".join(parts) if parts else b"")
-        gap_lead_ws.append(chunk[:1].isspace())
-        gap_trail_ws.append(chunk[-1:].isspace())
-    else:
-        gap_norms.append(b"")
-        gap_lead_ws.append(False)
-        gap_trail_ws.append(False)
-    return CstTokenStream(
-        source_bytes=source_bytes,
-        root_start=r_start,
-        root_end=r_end,
-        span_starts=starts,
-        span_ends=ends,
-        span_is_str=is_str,
-        gap_norms=tuple(gap_norms),
-        gap_lead_ws=tuple(gap_lead_ws),
-        gap_trail_ws=tuple(gap_trail_ws),
+            raw_ign, raw_str_neg = _collect_spans_via_cursor(root_node)
+    return build_cst_token_stream_from_spans(
+        root_node.start_byte,
+        root_node.end_byte,
+        source_bytes,
+        raw_ign,
+        raw_str_neg,
     )
 
 

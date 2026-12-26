@@ -13,10 +13,13 @@ from ..grammar_registry import GrammarRegistry, RegisteredLanguage, parse_tree_b
 from ..hashing import (
     CstTokenStream,
     build_cst_token_stream,
+    build_cst_token_stream_from_spans,
     compute_content_hash,
     compute_cst_semantic_hash,
     compute_decl_sig_hash,
+    get_span_query_patterns,
     hash_cst_token_slice,
+    is_python_docstring_stmt,
 )
 from ..models import (
     CallableDetail,
@@ -434,12 +437,65 @@ def _lookup_enclosing_in_index(
     return best
 
 
+def _fast_call_arg_count(call_node: object, comment_starts: Optional[list[int]]) -> Optional[int]:
+    """Count call arguments using O(1)/O(log C) C-level named_child_count when no CST comment overlaps arguments."""
+    ts = _get_ts()
+    if not isinstance(call_node, ts.Node):
+        return None
+    args_node = call_node.child_by_field_name("arguments")
+    if args_node is None:
+        for ch in call_node.named_children:
+            if ch.type in ("argument_list", "arguments"):
+                args_node = ch
+                break
+    if args_node is None:
+        return None
+    if comment_starts is not None:
+        if not comment_starts:
+            return args_node.named_child_count
+        idx = bisect.bisect_left(comment_starts, args_node.start_byte)
+        if idx >= len(comment_starts) or comment_starts[idx] >= args_node.end_byte:
+            return args_node.named_child_count
+    cnt = 0
+    for ch in args_node.named_children:
+        if ch.type not in ("comment", "line_comment", "block_comment"):
+            cnt += 1
+    return cnt
+
+
 class TreeSitterDriver:
     """Zero-language-branch Tree-sitter parser and SyntaxRegion extractor."""
 
     def __init__(self, registry: GrammarRegistry, query_loader: Callable[[str], str]) -> None:
         self._registry = registry
         self._query_loader = query_loader
+        self._combined_query_cache: dict[tuple[str, str], Optional[tuple[object, int, int, int]]] = {}
+
+    def _get_combined_query_bundle(
+        self,
+        grammar_ref: str,
+        ts_lang: object,
+        q_src: str,
+        span_spec: tuple[tuple[str, ...], int, int],
+    ) -> Optional[tuple[object, int, int, int]]:
+        key = (grammar_ref, q_src)
+        if key in self._combined_query_cache:
+            return self._combined_query_cache[key]
+        ts = _get_ts()
+        base_q = self._registry.get_compiled_query(grammar_ref, q_src)
+        patterns, n_ign, n_str = span_spec
+        if not isinstance(base_q, ts.Query) or not isinstance(ts_lang, ts.Language):
+            return self._combined_query_cache.setdefault(key, None)
+        base_pat_cnt = base_q.pattern_count
+        combined_src = f"{q_src}\n" + "\n".join(patterns)
+        try:
+            comb_q = ts.Query(ts_lang, combined_src)
+        except Exception:
+            comb_q = None
+        if comb_q is None or comb_q.pattern_count != base_pat_cnt + len(patterns):
+            return self._combined_query_cache.setdefault(key, None)
+        bundle = (comb_q, base_pat_cnt, base_pat_cnt + n_ign, base_pat_cnt + n_ign + n_str)
+        return self._combined_query_cache.setdefault(key, bundle)
 
     def _primary_grammar_ref(self, lang: RegisteredLanguage, file_path: str) -> str:
         ext = PurePosixPath(file_path.replace("\\", "/")).suffix.lower()
@@ -580,6 +636,11 @@ class TreeSitterDriver:
         seen_refs: set[tuple[int, int, str]] = set()
         exported_names: list[str] = []
         has_export_syntax = False
+        span_spec = get_span_query_patterns(ts_lang)
+        span_collected = False
+        raw_ign: list[tuple[int, int]] = []
+        raw_str_neg: list[tuple[int, int]] = []
+        comment_starts: list[int] = []
 
         for q_uri in lang.spec.query_files:
             q_src = self._query_loader(str(q_uri))
@@ -587,10 +648,42 @@ class TreeSitterDriver:
                 continue
             if "@export.stmt" in q_src:
                 has_export_syntax = True
-            compiled_q = self._registry.get_compiled_query(grammar_ref, q_src)
-            _q, matches = run_query_matches(ts_lang, q_src, root_node, compiled_query=compiled_q, grammar_ref=grammar_ref)
+            base_pat_cnt = -1
+            ign_end = -1
+            str_end = -1
+            if not span_collected and span_spec is not None:
+                if not span_spec[0]:
+                    span_collected = True
+                    compiled_q = self._registry.get_compiled_query(grammar_ref, q_src)
+                    _q, matches = run_query_matches(ts_lang, q_src, root_node, compiled_query=compiled_q, grammar_ref=grammar_ref)
+                else:
+                    bundle = self._get_combined_query_bundle(grammar_ref, ts_lang, q_src, span_spec)
+                    if bundle is not None:
+                        comb_q, base_pat_cnt, ign_end, str_end = bundle
+                        span_collected = True
+                        matches = ts.QueryCursor(comb_q).matches(root_node)
+                    else:
+                        compiled_q = self._registry.get_compiled_query(grammar_ref, q_src)
+                        _q, matches = run_query_matches(ts_lang, q_src, root_node, compiled_query=compiled_q, grammar_ref=grammar_ref)
+            else:
+                compiled_q = self._registry.get_compiled_query(grammar_ref, q_src)
+                _q, matches = run_query_matches(ts_lang, q_src, root_node, compiled_query=compiled_q, grammar_ref=grammar_ref)
             ts_node_cls = ts.Node
-            for _pat_idx, cap_map in matches:
+            for pat_idx, cap_map in matches:
+                if base_pat_cnt >= 0 and pat_idx >= base_pat_cnt:
+                    if pat_idx < ign_end:
+                        nd = cap_map["__yscb_ign"][0]
+                        sb = nd.start_byte
+                        raw_ign.append((sb, nd.end_byte))
+                        comment_starts.append(sb)
+                    elif pat_idx < str_end:
+                        nd = cap_map["__yscb_str"][0]
+                        raw_str_neg.append((nd.start_byte, -nd.end_byte))
+                    else:
+                        nd = cap_map["__yscb_doc"][0]
+                        if is_python_docstring_stmt(nd):
+                            raw_ign.append((nd.start_byte, nd.end_byte))
+                    continue
                 if "call.site" in cap_map and len(cap_map) <= 2 and ("call.target" in cap_map or "call.name" in cap_map):
                     call_site = cap_map["call.site"][0]
                     fn_list = cap_map.get("call.target") or cap_map.get("call.name")
@@ -616,7 +709,7 @@ class TreeSitterDriver:
                                 if snip_raw.endswith(b"\r"):
                                     snip_raw = snip_raw[:-1]
                                 snip = snip_raw.decode("utf-8", errors="replace")[:140]
-                                raw_calls.append((call_site, target_expr, c_span, extract_call_arg_count(call_site), snip))
+                                raw_calls.append((call_site, target_expr, c_span, -1, snip))
                     continue
                 def_kind: Optional[str] = None
                 def_node: Optional[ts.Node] = None
@@ -776,11 +869,23 @@ class TreeSitterDriver:
                             if snip_raw.endswith(b"\r"):
                                 snip_raw = snip_raw[:-1]
                             snip = snip_raw.decode("utf-8", errors="replace")[:140]
-                            raw_calls.append((call_site, target_expr, c_span, extract_call_arg_count(call_site), snip))
+                            raw_calls.append((call_site, target_expr, c_span, -1, snip))
 
         self._collect_inline_query_edges(lang, root_node, source_bytes, raw_calls, seen_calls, raw_refs, seen_refs)
         nested_raw = _nest_raw_symbols(list(raw_by_key.values()))
-        token_stream = build_cst_token_stream(root_node, source_bytes, ts_lang=ts_lang)
+        if span_collected:
+            comment_starts.sort()
+            token_stream: Optional[CstTokenStream] = build_cst_token_stream_from_spans(
+                root_node.start_byte,
+                root_node.end_byte,
+                source_bytes,
+                raw_ign,
+                raw_str_neg,
+            )
+            resolved_comment_starts: Optional[list[int]] = comment_starts
+        else:
+            token_stream = build_cst_token_stream(root_node, source_bytes, ts_lang=ts_lang)
+            resolved_comment_starts = None
         base_edges: list[RelationEdge] = []
         seen_ids: dict[str, int] = {}
         root_nodes = _freeze_symbol_list(
@@ -794,11 +899,11 @@ class TreeSitterDriver:
                 target_expr=t_expr,
                 kind=EdgeKind.CALLS,
                 span=c_span,
-                arg_count=arg_cnt,
+                arg_count=_fast_call_arg_count(call_nd, resolved_comment_starts) if arg_cnt == -1 else arg_cnt,
                 snippet=snip,
                 status=ResolutionStatus.UNRESOLVED,
             )
-            for _nd, t_expr, c_span, arg_cnt, snip in raw_calls
+            for call_nd, t_expr, c_span, arg_cnt, snip in raw_calls
         ]
         ref_edges = [
             RelationEdge(

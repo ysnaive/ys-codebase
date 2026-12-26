@@ -703,6 +703,7 @@ def sync_index(
                     )
             elif prelinked_full_rebuild and precomputed_outcome is not None:
                 tx.execute("DELETE FROM files")
+                store.drop_secondary_indexes(tx)
                 if report_progress is not None:
                     parsed_count = len(parsed_map)
                     report_progress(
@@ -727,6 +728,7 @@ def sync_index(
                     {},
                     force_files=frozenset(parsed_map.keys()),
                 )
+                store.recreate_secondary_indexes(tx)
             else:
                 if full_rebuild:
                     if req.spaces and not config_changed:

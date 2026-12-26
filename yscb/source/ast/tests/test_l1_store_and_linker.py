@@ -1274,6 +1274,109 @@ class TestL1StoreAndLinkerPerf(LogicalTestFixture):
         finally:
             conn.close()
 
+    def test_w13_single_pass_hashing_arg_count_and_v4_15_index_parity(self) -> None:
+        """W13-P1: single-pass combined query matches standalone hashing & arg_count bit-exact; drop/recreate yields exact 15 v4 indexes."""
+        import sqlite3
+        from pathlib import Path
+        from ast_engine.hashing import build_cst_token_stream, compute_cst_semantic_hash, hash_cst_token_slice
+        from ast_engine.parsers.treesitter_driver import TreeSitterDriver
+        from ast_engine.store import AST_SCHEMA_MIGRATIONS, AstStore
+
+        queries_dir = Path(__file__).resolve().parent.parent / "assets" / "queries"
+        samples = [
+            (
+                "python", "a.py", ".py", "tree_sitter_python", "python.scm",
+                '"""mod doc"""\n# c1\nclass C:\n    """cls doc"""\n    def m(self, x):\n        return f(1, # mid\n            2) + g("a#b", 3)\n',
+            ),
+            (
+                "cpp", "a.cpp", ".cpp", "tree_sitter_cpp", "cpp.scm",
+                '// top\nint run(int a) {\n    /* cmt */\n    return foo(a, /* inline */ 2) + bar("x//y");\n}\n',
+            ),
+            (
+                "javascript", "a.js", ".js", "tree_sitter_javascript", "javascript.scm",
+                '// js\nfunction run(x) {\n  return f(x, /* c */ 1) + g(`hi ${x}`);\n}\n',
+            ),
+            (
+                "typescript", "a.ts", ".ts", "tree_sitter_typescript:language_typescript", "typescript.scm",
+                '// ts\nexport function run(x: number): number {\n  return f(x, /* c */ 1) + g("s", 2);\n}\n',
+            ),
+            (
+                "csharp", "A.cs", ".cs", "tree_sitter_c_sharp", "csharp.scm",
+                '// cs\npublic class A {\n  public int Run(int x) { return F(x, /* c */ 1) + G("s"); }\n}\n',
+            ),
+        ]
+        langs = {
+            lid: LanguageSpec(
+                name=lid,
+                extensions=(ext,),
+                grammar=gram,
+                query_files=(ast_sdk.SemanticUri.parse(f"module://ast/{qfile}"),),
+            )
+            for lid, _fn, ext, gram, qfile, _src in samples
+        }
+        reg = GrammarRegistry.from_contributes(AstContributesSpec(languages=langs))
+        driver = TreeSitterDriver(reg, lambda u: (queries_dir / u.rsplit("/", 1)[-1]).read_text(encoding="utf-8"))
+        for lid, fname, _ext, gram, _qfile, src in samples:
+            src_b = src.encode("utf-8")
+            rlang = reg.get_language_by_id(lid)
+            assert rlang is not None
+            graph = driver.parse_file(rlang, fname, src_b)
+            ts_lang = reg.load_ts_language(gram)
+            from ast_engine.grammar_registry import parse_tree_bytes
+            tree = parse_tree_bytes(ts_lang, src_b, parser=reg.get_parser(gram))
+            expected_stream = build_cst_token_stream(tree.root_node, src_b, ts_lang=ts_lang)
+            assert expected_stream is not None
+            self.assertEqual(graph.semantic_hash, expected_stream.full_hash(), f"file hash mismatch for {lid}")
+            self.assertEqual(graph.semantic_hash, compute_cst_semantic_hash(tree.root_node, src_b, ts_lang=ts_lang))
+            for rn in graph.root_nodes:
+                self.assertEqual(
+                    rn.semantic_hash,
+                    hash_cst_token_slice(expected_stream, rn.span.start_byte, rn.span.end_byte),
+                    f"symbol hash mismatch for {lid}:{rn.name}",
+                )
+            call_counts = {e.target_expr: e.arg_count for e in graph.outgoing_edges if e.kind == EdgeKind.CALLS}
+            self.assertTrue(call_counts, f"expected calls for {lid}")
+            for expr, cnt in call_counts.items():
+                if expr.lower() in ("f", "foo"):
+                    self.assertEqual(cnt, 2, f"comment-containing call arg_count mismatch for {lid}:{expr}")
+                elif expr.lower() in ("g", "bar"):
+                    self.assertIn(cnt, (1, 2), f"comment-free call arg_count mismatch for {lid}:{expr}")
+
+        # Verify drop_secondary_indexes + recreate_secondary_indexes preserves EXACT 15 v4 indexes
+        conn = sqlite3.connect(":memory:")
+        try:
+            for mig in AST_SCHEMA_MIGRATIONS:
+                for stmt in mig.sql_statements:
+                    conn.execute(stmt)
+
+            def _index_map() -> dict[str, str]:
+                rows = conn.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name"
+                ).fetchall()
+                return {str(r[0]): str(r[1]) for r in rows}
+
+            before = _index_map()
+            self.assertEqual(len(before), 15)
+            self.assertNotIn("idx_edges_src_file", before)
+            self.assertNotIn("idx_edges_tgt_file", before)
+            self.assertNotIn("idx_edges_status", before)
+
+            class _DdlTx:
+                def execute(self, sql: str, params: tuple[object, ...] = ()) -> None:
+                    conn.execute(sql, params)
+
+            st = AstStore(lambda: None)  # type: ignore[arg-type,return-value]
+            st.drop_secondary_indexes(_DdlTx())  # type: ignore[arg-type]
+            self.assertEqual(_index_map(), {})
+            st.recreate_secondary_indexes(_DdlTx())  # type: ignore[arg-type]
+            after = _index_map()
+            self.assertEqual(set(after.keys()), set(before.keys()))
+            self.assertEqual(len(after), 15)
+            for name, sql in before.items():
+                self.assertEqual(after[name], sql, f"recreated DDL mismatch for {name}")
+        finally:
+            conn.close()
+
 
 from _ast_space_helper import configure_test_ast_space as _configure_test_ast_space
 

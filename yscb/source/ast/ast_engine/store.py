@@ -176,6 +176,43 @@ _MIGRATION_V4_STATEMENTS: Final[tuple[str, ...]] = (
     "CREATE INDEX IF NOT EXISTS idx_edges_out ON edges(source_id, edge_kind, is_code_edge, target_id, resolution_status) WHERE target_id IS NOT NULL",
 )
 
+# Exact 15 secondary indexes of schema v4 (excludes the 3 v1 indexes dropped in v4).
+_V4_SECONDARY_INDEX_NAMES: Final[tuple[str, ...]] = (
+    "idx_files_lang",
+    "idx_files_barrel",
+    "idx_sym_file",
+    "idx_sym_parent",
+    "idx_sym_fqn",
+    "idx_sym_name_kind",
+    "idx_sym_name_nc",
+    "idx_sym_lines",
+    "idx_sym_file_byte",
+    "idx_folded_sym",
+    "idx_folded_file",
+    "idx_imp_target_file",
+    "idx_edges_out",
+    "idx_edges_in",
+    "idx_file_spaces_space",
+)
+
+_V4_SECONDARY_INDEX_CREATE_SQL: Final[tuple[str, ...]] = (
+    "CREATE INDEX IF NOT EXISTS idx_files_lang ON files(language)",
+    "CREATE INDEX IF NOT EXISTS idx_files_barrel ON files(is_barrel) WHERE is_barrel = 1",
+    "CREATE INDEX IF NOT EXISTS idx_sym_file ON symbols(file_path, start_line)",
+    "CREATE INDEX IF NOT EXISTS idx_sym_parent ON symbols(parent_id)",
+    "CREATE INDEX IF NOT EXISTS idx_sym_fqn ON symbols(fqn)",
+    "CREATE INDEX IF NOT EXISTS idx_sym_name_kind ON symbols(name, kind, visibility)",
+    "CREATE INDEX IF NOT EXISTS idx_sym_name_nc ON symbols(name COLLATE NOCASE)",
+    "CREATE INDEX IF NOT EXISTS idx_sym_lines ON symbols(is_code_domain, line_count DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_sym_file_byte ON symbols(file_path, start_byte)",
+    "CREATE INDEX IF NOT EXISTS idx_folded_sym ON folded_groups(symbol_id)",
+    "CREATE INDEX IF NOT EXISTS idx_folded_file ON folded_groups(file_path)",
+    "CREATE INDEX IF NOT EXISTS idx_imp_target_file ON import_bindings(target_file) WHERE target_file IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_edges_out ON edges(source_id, edge_kind, is_code_edge, target_id, resolution_status) WHERE target_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_edges_in ON edges(target_id, edge_kind, is_code_edge, source_id, resolution_status) WHERE target_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_file_spaces_space ON file_spaces(space_key)",
+)
+
 AST_SCHEMA_MIGRATIONS: Final[tuple[SchemaMigration, ...]] = (
     SchemaMigration(
         version=1,
@@ -816,6 +853,16 @@ class AstStore:
             params,
         )
         return orphans
+
+    def drop_secondary_indexes(self, tx: WriteTransaction) -> None:
+        """Drop all 15 v4 secondary indexes after DELETE FROM files for fast bulk rebuild insertion."""
+        for idx_name in _V4_SECONDARY_INDEX_NAMES:
+            tx.execute(f"DROP INDEX IF EXISTS {idx_name}")
+
+    def recreate_secondary_indexes(self, tx: WriteTransaction) -> None:
+        """Recreate the exact 15 v4 secondary indexes inside the same bulk-rebuild transaction."""
+        for stmt in _V4_SECONDARY_INDEX_CREATE_SQL:
+            tx.execute(stmt)
 
     def bulk_insert_fresh_files_and_symbols(
         self,
