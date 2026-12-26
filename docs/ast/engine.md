@@ -24,7 +24,7 @@ related_docs:
   - "./DESIGN_NOTES.md"
   - "../_project/OVERVIEW.md"
   - "../core/README.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # `ast 2.0` 引擎內部架構、連結管線與查詢語意
@@ -135,7 +135,7 @@ flowchart TD
 | **`rebuild`** | `--rebuild`、冷庫（`ast_generation == 0` 或無水位）或 `ast_config_hash` 漂移 | 全空間列舉解析並重寫全部表與統計快取 |
 
 > [!TIP]
-> 併發鎖分層：`ast.sync` 與 `ast.clean`（`COLD_ONLY`）持 `ast:db` `PREEMPT`；讀路徑追平 `ast.catch_up_sync` 與背景執行 `ast.bg_sync_exec` 持 `ast:db` `SERIALIZE`；背景入口 `ast.bg_sync` 與全數 L0 / L1 查詢皆為 `lock=None` 零鎖設計。
+> 併發鎖分層：`ast.sync` 與 `ast.clean`（`COLD_ONLY`）持 `ast:db` `PREEMPT`；讀路徑追平 `ast.catch_up_sync` 與背景執行 `ast.bg_sync_exec` 持 `ast:db` `SERIALIZE`；背景入口 `ast.bg_sync` 與全數 L0 / L1 查詢皆為 `lock=None` 零鎖設計。`SyncOutput.scanned_spaces` 回報本次 `sync_index` 實際成功執行 `ctx.spaces.scan` 的空間 ID 集合（`skip_scan=True` 或掃描失敗之空間不納入），供下游模組（如 `knowledge-db`）在精確鍵相符時避免重複掃描。
 
 ---
 
@@ -149,7 +149,7 @@ flowchart TD
 
 ### 4.2 結構化符號檢索：`find`（`engine.py`、`query_helpers.py`）
 
-- **正交篩選**：預設排除 `file` 虛擬節點與非程式碼網域（加 `--include-markup` 納入）；`-f` 先做精確路徑匹配，未命中再退回大小寫不敏感子字串匹配並於 0 命中時附 `[WARNING]`；支援 `--orphans-only`（`NOT EXISTS` 非自呼叫外部程式碼入邊，預設排除 `is_exported=1`，可加 `--include-exported-orphans`）、`--min-lines` 與 `--since-gen`。
+- **正交篩選**：預設排除 `file` 虛擬節點與非程式碼網域（加 `--include-markup` 納入）；支援選配 `names` 精確符號名 SQL `s.name IN (...)` 下推（與大量 `files` 併存時自動笛卡爾分塊防超 999 參數上限）；`-f` 先做精確路徑匹配，未命中再退回大小寫不敏感子字串匹配並於 0 命中時附 `[WARNING]`；支援 `--orphans-only`（`NOT EXISTS` 非自呼叫外部程式碼入邊，預設排除 `is_exported=1`，可加 `--include-exported-orphans`）、`--min-lines` 與 `--since-gen`。
 - **分頁前相關度排序與向上折疊**：當 `query` 非空時，先經 `rank_and_collapse_find_nodes` 排序（精確 > 前綴 > 子字串；頂層容器 > 成員）並將父容器已命中的葉子成員折疊回父節點 `collapsed_notes`（如 `(+3 methods)`），避免成員洗版。若 `query` 含 `.` / `::` 或 `-k` 僅篩選成員類型，自動關閉折疊。渲染受 `8,000` 字元預算（保底 10 筆）控管並附 `Top files by hits`。
 
 ### 4.3 無鎖大綱與無損部位切片：`outline` 與 `slice`（`slicer.py`、`l0_service.py`）

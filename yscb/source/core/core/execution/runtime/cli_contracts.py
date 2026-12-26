@@ -41,7 +41,7 @@ from core.foundation.primitives import (
     safe_real_to_float,
     validate_json_primitive,
 )
-from core.foundation.profiler import Profiler
+import core.foundation as _fnd
 
 TOut_co = TypeVar("TOut_co", covariant=True)
 
@@ -458,7 +458,7 @@ def validate_host_task_pairs(raw: object, label: str) -> tuple[tuple[HostPath, T
     return tuple(out)
 
 
-def validate_profiler_contract(prof: Profiler, label: str) -> None:
+def validate_profiler_contract(prof: _fnd.Profiler, label: str) -> None:
     """入prof->驗五剖析方法->過或拋錯"""
     try:
         m_scope = prof.scope

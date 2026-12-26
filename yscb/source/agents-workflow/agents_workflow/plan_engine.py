@@ -515,7 +515,8 @@ def run_plan_status(ctx: TaskContext) -> PlanStatusOutput:
             closed_top_plans.append(((last_ts, ld.created_at, top_rel), top_rel, top_u, ld))
         bracket = _format_plan_status_bracket(ld.steps, step_specs, on_resume_steps, is_top_level=True)
         rows.append(f"{mark} {top_rel} {bracket}")
-        for sub_rel, sub_u in subs:
+        sub_total = len(subs)
+        for idx, (sub_rel, sub_u) in enumerate(subs):
             known_rels.add(sub_rel)
             s_mark = "*" if active_rel == sub_rel else " "
             s_ld = _read_plan_ledger(ctx, sub_u, sub_rel)
@@ -523,7 +524,9 @@ def run_plan_status(ctx: TaskContext) -> PlanStatusOutput:
             if sub_state != "CLOSED":
                 has_open_plan = True
             s_bracket = _format_plan_status_bracket(s_ld.steps, step_specs, on_resume_steps, is_top_level=False)
-            rows.append(f"  {s_mark} {sub_rel} {s_bracket}")
+            sub_name = sub_rel.rsplit("/", 1)[-1]
+            branch = "└─" if idx == sub_total - 1 else "├─"
+            rows.append(f"{s_mark}   {branch} {sub_name} {s_bracket}")
     warning: Optional[str] = None
     if active_rel is not None and active_rel not in known_rels:
         warning = (

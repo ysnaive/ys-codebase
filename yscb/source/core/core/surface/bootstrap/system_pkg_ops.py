@@ -15,16 +15,11 @@ import time
 from pathlib import Path
 from typing import Callable, Final, Mapping, Optional, Sequence
 
-from core.execution.daemon import (
-    DaemonQuiesceControl,
-    DaemonReloadControl,
-    DaemonResumeControl,
-    DaemonStopControl,
-    query_daemon_control,
-)
+import core.execution.daemon as _daemon
 from core.execution.rpc import (
     FrameKind,
     probe_daemon_endpoint,
+    query_daemon_control,
     read_daemon_endpoint_file,
 )
 from core.execution.runtime import (
@@ -69,14 +64,8 @@ from core.foundation import (
 )
 from core.metadata.config import parse_manifest_dict
 from core.metadata.contributes import discover_installed_manifests_map
-from core.packaging.env import ImmutableVenvPool
-from core.packaging.installer import (
-    DeploymentReport,
-    PackageRequest,
-    ProviderClient,
-    PurgeLevel,
-    UpdateChecker,
-)
+import core.packaging.env as _env
+import core.packaging.installer as _installer
 from core.surface.cli import CLI_DEFAULT_PROVIDER_URL, WorkspaceTasksIndexCache
 from core.surface.sdk import (
     MigrationRequest,
@@ -107,7 +96,7 @@ from core.surface.bootstrap.system_access import (
 )
 
 
-def _parse_package_spec_str(raw: str, provider: Optional[str]) -> PackageRequest:
+def _parse_package_spec_str(raw: str, provider: Optional[str]) -> _installer.PackageRequest:
     """入規格->析版本build->回Request/拋錯"""
     clean = require_pure_str(raw, "package spec", non_empty=True).strip()
     is_build = False
@@ -131,7 +120,7 @@ def _parse_package_spec_str(raw: str, provider: Optional[str]) -> PackageRequest
     else:
         mid = ModuleId(clean)
         ver_spec = None
-    return PackageRequest(module_id=mid, version_spec=ver_spec, is_build=is_build, provider_override=provider)
+    return _installer.PackageRequest(module_id=mid, version_spec=ver_spec, is_build=is_build, provider_override=provider)
 
 
 def _normalize_cli_provider_override(
@@ -415,7 +404,7 @@ def quiesce_online_daemon(kernel: SystemKernelPort) -> tuple[bool, Optional[int]
     ep = probe_daemon_endpoint(kernel.cache_dir, kernel.yscb_root)
     if ep is None:
         return (False, None)
-    payload = DataclassCodec.encode_object(DaemonQuiesceControl(lease_sec=300.0, drain_timeout_sec=5.0))
+    payload = DataclassCodec.encode_object(_daemon.DaemonQuiesceControl(lease_sec=300.0, drain_timeout_sec=5.0))
     reply = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_QUIESCE, payload, timeout_ms=8000)
     if reply is not None and reply.get("ok") is True:
         raw_ep = reply.get("epoch")
@@ -444,7 +433,7 @@ def resume_or_shutdown_online_daemon(
     if probe_daemon_endpoint(kernel.cache_dir, kernel.yscb_root) is None:
         return
     if core_mutated:
-        stop_payload = DataclassCodec.encode_object(DaemonStopControl(force=False))
+        stop_payload = DataclassCodec.encode_object(_daemon.DaemonStopControl(force=False))
         reply_stop = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_STOP, stop_payload, timeout_ms=15000)
         if reply_stop is None or reply_stop.get("ok") is not True:
             if probe_daemon_endpoint(kernel.cache_dir, kernel.yscb_root) is not None:
@@ -455,17 +444,17 @@ def resume_or_shutdown_online_daemon(
                 )
         return
     if quiesced:
-        res_payload = DataclassCodec.encode_object(DaemonResumeControl(expected_epoch=quiesce_epoch))
+        res_payload = DataclassCodec.encode_object(_daemon.DaemonResumeControl(expected_epoch=quiesce_epoch))
         reply = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_RESUME, res_payload, timeout_ms=5000)
         if reply is None or reply.get("state") == "quiesced":
             kernel.schedule_post_close_daemon_sync(quiesced=True, quiesce_epoch=quiesce_epoch)
         elif reply.get("reloaded") is False and not reply.get("restart_required"):
-            reload_payload = DataclassCodec.encode_object(DaemonReloadControl(modules=()))
+            reload_payload = DataclassCodec.encode_object(_daemon.DaemonReloadControl(modules=()))
             rel_rep = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_RELOAD, reload_payload, timeout_ms=5000)
             if rel_rep is None or rel_rep.get("deferred") is True:
                 kernel.schedule_post_close_daemon_sync(quiesced=False, quiesce_epoch=None)
     else:
-        reload_payload = DataclassCodec.encode_object(DaemonReloadControl(modules=()))
+        reload_payload = DataclassCodec.encode_object(_daemon.DaemonReloadControl(modules=()))
         reply = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_RELOAD, reload_payload, timeout_ms=5000)
         if reply is None or reply.get("deferred") is True:
             kernel.schedule_post_close_daemon_sync(quiesced=False, quiesce_epoch=None)
@@ -474,13 +463,13 @@ def resume_or_shutdown_online_daemon(
 def _execute_package_transaction(
     kernel: SystemKernelPort,
     ctx: TaskContext,
-    operation_fn: Callable[[], DeploymentReport],
+    operation_fn: Callable[[], _installer.DeploymentReport],
     *,
     removing_modules: Sequence[ModuleId] = (),
     pre_removing_resolver: Optional[Callable[[], Sequence[ModuleId]]] = None,
     force_remove: bool = False,
     force_core_mutated: bool = False,
-) -> DeploymentReport:
+) -> _installer.DeploymentReport:
     """入k,ctx,閉包->持交易鎖編排->回Report"""
     with kernel.installer_transaction_lock(ctx.cancel_token):
         return _execute_package_transaction_locked(
@@ -497,13 +486,13 @@ def _execute_package_transaction(
 def _execute_package_transaction_locked(
     kernel: SystemKernelPort,
     ctx: TaskContext,
-    operation_fn: Callable[[], DeploymentReport],
+    operation_fn: Callable[[], _installer.DeploymentReport],
     *,
     removing_modules: Sequence[ModuleId] = (),
     pre_removing_resolver: Optional[Callable[[], Sequence[ModuleId]]] = None,
     force_remove: bool = False,
     force_core_mutated: bool = False,
-) -> DeploymentReport:
+) -> _installer.DeploymentReport:
     # Why: 持交易鎖先令線上 Daemon 靜默排空並於 finally 喚醒，防物化撕裂。
     """入持鎖k,閉包->靜默部署或回滾->回Report"""
     ctx.report_progress(ProgressEvent(phase="quiesce", completed=0, total=0, message="Quiescing online daemon..."))
@@ -731,7 +720,7 @@ class DaemonTaskGroup(TaskGroup):
         verify_control_plane_mutation_access("stop workspace daemon")
         kernel = resolve_bound_kernel(self, ctx.workspace_root)
         ep_before = probe_daemon_endpoint(kernel.cache_dir, kernel.yscb_root)
-        payload = DataclassCodec.encode_object(DaemonStopControl(force=req.force))
+        payload = DataclassCodec.encode_object(_daemon.DaemonStopControl(force=req.force))
         stop_timeout_ms = 5000 if req.force else 15000
         reply = query_daemon_control(
             kernel.cache_dir,
@@ -789,7 +778,7 @@ class DaemonTaskGroup(TaskGroup):
         verify_control_plane_mutation_access("reload workspace daemon")
         kernel = resolve_bound_kernel(self, ctx.workspace_root)
         mods = tuple(ModuleId(m) for m in req.modules)
-        payload = DataclassCodec.encode_object(DaemonReloadControl(modules=mods))
+        payload = DataclassCodec.encode_object(_daemon.DaemonReloadControl(modules=mods))
         reply = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_RELOAD, payload, timeout_ms=5000)
         if reply is None:
             return SystemResultView(
@@ -836,10 +825,10 @@ class PackageTaskGroup(TaskGroup):
         kernel = resolve_bound_kernel(self, ctx.workspace_root)
         host_cfg = kernel.config_store.load_host_config()
         manifests = kernel.discover_installed_manifests()
-        group_specs = ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
+        group_specs = _env.ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
         rows: list[JsonValue] = []
         prov_url = host_cfg.default_provider.strip() or CLI_DEFAULT_PROVIDER_URL
-        prov_client = ProviderClient(yscb_root=kernel.yscb_root, default_provider=prov_url, host_dir=kernel.host_dir) if req.remote else None
+        prov_client = _installer.ProviderClient(yscb_root=kernel.yscb_root, default_provider=prov_url, host_dir=kernel.host_dir) if req.remote else None
         core_rec = host_cfg.installed_modules.get(CORE_MODULE_ID)
         effective_core: Optional[SemVer4] = (
             core_rec.version if (core_rec is not None and not core_rec.version.is_build) else None
@@ -879,7 +868,7 @@ class PackageTaskGroup(TaskGroup):
                     filtered_rem.sort(reverse=True)
                     entry_doc["remote_versions"] = [str(v) for v in filtered_rem]
                     if not rec.version.is_build:
-                        cand = UpdateChecker.evaluate_module_candidate(
+                        cand = _installer.UpdateChecker.evaluate_module_candidate(
                             mod_id,
                             rec.version,
                             r_idx,
@@ -1090,7 +1079,7 @@ class PackageTaskGroup(TaskGroup):
         verify_control_plane_mutation_access("remove packages")
         kernel = resolve_bound_kernel(self, ctx.workspace_root)
         mods = tuple(ModuleId(m) for m in req.modules)
-        p_level = PurgeLevel.CLEAN if req.clean else PurgeLevel.NONE
+        p_level = _installer.PurgeLevel.CLEAN if req.clean else _installer.PurgeLevel.NONE
         report = _execute_package_transaction(
             kernel,
             ctx,
@@ -1117,7 +1106,7 @@ class PackageTaskGroup(TaskGroup):
         report = _execute_package_transaction(
             kernel,
             ctx,
-            lambda: kernel.package_engine.remove(mods, purge_level=PurgeLevel.PURGE, force=req.force),
+            lambda: kernel.package_engine.remove(mods, purge_level=_installer.PurgeLevel.PURGE, force=req.force),
             removing_modules=mods,
             force_remove=req.force,
         )

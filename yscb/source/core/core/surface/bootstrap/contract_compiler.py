@@ -53,7 +53,7 @@ from core.foundation import (
 )
 from core.metadata.config import ConfigStore, ModuleManifest, extract_json_schema_defaults, parse_manifest_dict
 from core.metadata.contributes import compile_extension_points, core_builtin_extension_points
-from core.packaging.env import ImmutableVenvPool
+import core.packaging.env as _env
 from core.surface.bootstrap.provider_adapter import (
     ProbedModuleArtifacts,
     build_manifest_sdk_catalog,
@@ -891,7 +891,7 @@ def _compute_contracts_cache_fingerprint(
 
 def compile_module_source_contracts_impl(
     yscb_root: HostPath,
-    env_pool: ImmutableVenvPool,
+    env_pool: _env.ImmutableVenvPool,
     discover_manifests_fn: Callable[[], dict[ModuleId, ModuleManifest]],
     module_id: ModuleId,
     source_dir: HostPath,
@@ -1039,7 +1039,7 @@ def compile_module_source_contracts_impl(
         venv_py: Optional[HostPath] = None
         for cand_mfs in candidate_manifest_sets:
             try:
-                group_specs = ImmutableVenvPool.resolve_group_specs(cand_mfs)
+                group_specs = _env.ImmutableVenvPool.resolve_group_specs(cand_mfs)
             except (ValueError, YscbError):
                 continue
             env_spec = group_specs.get(module_id)
@@ -1119,7 +1119,7 @@ def _load_schema_probe_versions(probes_hp: Optional[HostPath]) -> dict[str, str]
 def ensure_installed_tasks_indices_impl(
     yscb_root: HostPath,
     config_store: ConfigStore,
-    env_pool: ImmutableVenvPool,
+    env_pool: _env.ImmutableVenvPool,
     discover_manifests_fn: Callable[[], dict[ModuleId, ModuleManifest]],
     *,
     reload_lock: threading.RLock,
@@ -1135,7 +1135,7 @@ def ensure_installed_tasks_indices_impl(
         if module_ids is not None:
             config_store.reload()
     manifests = dict(initial_manifests) if (initial_manifests is not None and module_ids is None) else discover_manifests_fn()
-    group_specs = ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
+    group_specs = _env.ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
     sdk_catalog = build_manifest_sdk_catalog(yscb_root, manifests)
     ProtectedModuleLoader.register_sdk_catalog(yscb_root.comparison_key, sdk_catalog)
     targets = (

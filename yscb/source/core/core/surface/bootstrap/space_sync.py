@@ -14,20 +14,13 @@ import time
 from typing import Callable, Iterator, Mapping, Optional, Sequence
 import weakref
 
-from core.execution.daemon import (
-    DaemonReloadControl,
-    DaemonResumeControl,
-    DaemonStopControl,
-    DaemonWatcherConfig,
-    SingleFlightDaemonSpawner,
-    WorkspaceDaemon,
-    query_daemon_control,
-)
+import core.execution.daemon as _daemon
 from core.execution.rpc import (
     DAEMON_SUBDIR,
     FrameKind,
     call_ephemeral_daemon_rpc,
     probe_daemon_endpoint,
+    query_daemon_control,
 )
 from core.execution.runtime import (
     CallPropagationContext,
@@ -82,7 +75,7 @@ from core.foundation import (
     safe_real_to_float,
     strict_parse_json_object,
 )
-from core.metadata.config import ConfigStore, SnapshotVault
+from core.metadata.config import ConfigStore
 from core.metadata.contributes import (
     AggregatedContributes,
     ContributesAggregator,
@@ -90,8 +83,6 @@ from core.metadata.contributes import (
     load_workspace_locale_catalog,
     resolve_workspace_project_root,
 )
-from core.packaging.env import ImmutableVenvPool
-from core.packaging.installer import OfflinePackageEngine
 from core.surface.bootstrap.provider_adapter import (
     filter_authorized_readonly_schemes,
     safe_aggregate_core,
@@ -511,7 +502,7 @@ def deliver_daemon_sync_pair(
     if probe_daemon_endpoint(cache_dir, yscb_root) is None:
         return
     if core_restart:
-        stop_payload = DataclassCodec.encode_object(DaemonStopControl(force=False))
+        stop_payload = DataclassCodec.encode_object(_daemon.DaemonStopControl(force=False))
         stop_rep = query_daemon_control(
             cache_dir,
             yscb_root,
@@ -520,7 +511,7 @@ def deliver_daemon_sync_pair(
             timeout_ms=10000,
         )
         if (stop_rep is None or stop_rep.get("ok") is not True) and quiesced:
-            force_payload = DataclassCodec.encode_object(DaemonStopControl(force=True))
+            force_payload = DataclassCodec.encode_object(_daemon.DaemonStopControl(force=True))
             _ = query_daemon_control(
                 cache_dir,
                 yscb_root,
@@ -530,7 +521,7 @@ def deliver_daemon_sync_pair(
             )
         return
     if quiesced:
-        res_payload = DataclassCodec.encode_object(DaemonResumeControl(expected_epoch=quiesce_epoch))
+        res_payload = DataclassCodec.encode_object(_daemon.DaemonResumeControl(expected_epoch=quiesce_epoch))
         res_rep = query_daemon_control(
             cache_dir,
             yscb_root,
@@ -539,7 +530,7 @@ def deliver_daemon_sync_pair(
             timeout_ms=5000,
         )
         if isinstance(res_rep, Mapping) and res_rep.get("reloaded") is False and not res_rep.get("restart_required"):
-            rel_payload = DataclassCodec.encode_object(DaemonReloadControl(modules=()))
+            rel_payload = DataclassCodec.encode_object(_daemon.DaemonReloadControl(modules=()))
             _ = query_daemon_control(
                 cache_dir,
                 yscb_root,
@@ -548,7 +539,7 @@ def deliver_daemon_sync_pair(
                 timeout_ms=5000,
             )
     else:
-        rel_payload = DataclassCodec.encode_object(DaemonReloadControl(modules=()))
+        rel_payload = DataclassCodec.encode_object(_daemon.DaemonReloadControl(modules=()))
         _ = query_daemon_control(
             cache_dir,
             yscb_root,
@@ -643,7 +634,7 @@ def build_daemon_impl(
     flight_log_router: FlightLogRouter,
     daemon_boot_id: str,
     watcher_debounce_sec: float = 0.5,
-) -> WorkspaceDaemon:
+) -> _daemon.WorkspaceDaemon:
     """入組件->組裝監看設定並實例化WorkspaceDaemon->回WorkspaceDaemon"""
     cfg_roots: list[HostPath] = []
     for host_cfg_name in ("yscb.config.json", "yscb.config.local.json"):
@@ -664,7 +655,7 @@ def build_daemon_impl(
                 os.makedirs(str(sub_hp), exist_ok=True)
             cfg_roots.append(sub_hp)
 
-    watch_cfg = DaemonWatcherConfig(
+    watch_cfg = _daemon.DaemonWatcherConfig(
         echo_guard=echo_guard,
         space_watch_roots=space_registry.collect_watch_roots(),
         config_watch_roots=tuple(cfg_roots),
@@ -675,7 +666,7 @@ def build_daemon_impl(
         space_dir_pruner=space_registry.is_watch_dir_pruned,
     )
     use_kernel_router = bool(daemon_boot_id)
-    return WorkspaceDaemon(
+    return _daemon.WorkspaceDaemon(
         workspace_root=yscb_root,
         cache_dir=cache_dir,
         dispatcher=dispatcher,
@@ -689,7 +680,7 @@ def build_daemon_impl(
 def spawn_background_daemon_impl(
     cache_dir: HostPath,
     yscb_root: HostPath,
-    spawner: SingleFlightDaemonSpawner,
+    spawner: _daemon.SingleFlightDaemonSpawner,
 ) -> JsonObject:
     """入spawner->背景拉起或等待上線->回狀態dict"""
     can_spawn = spawner.can_spawn_in_environment()
@@ -723,7 +714,7 @@ def spawn_background_daemon_impl(
 def teardown_kernel_resources(
     *,
     owned_children: Sequence[Callable[[], None]],
-    daemon_refs: Sequence[weakref.ReferenceType[WorkspaceDaemon]],
+    daemon_refs: Sequence[weakref.ReferenceType[_daemon.WorkspaceDaemon]],
     dispatcher: RuntimeDispatcher,
     mark_closed_and_drain_fn: Callable[[], tuple[Sequence[Callable[[], None]], bool]],
     unbind_hooks_fn: Callable[[], None],
@@ -852,10 +843,9 @@ class ReentrantFileLockGuard:
 
 @dataclass(frozen=True, slots=True)
 class SpaceAndServicesBundle:
-    """空間登錄、掃描、忽略、套件引擎、語系與模組服務工廠組合包"""
+    """空間登錄、掃描、忽略、語系與模組服務工廠組合包"""
     space_registry: SpaceRegistry
     gitignore: GitignoreMaterializer
-    package_engine: OfflinePackageEngine
     locale: LocaleCatalog
     svc_factory: Callable[[ModuleId], ModuleRuntimeServices]
     space_scanner: SpaceScanner
@@ -866,8 +856,6 @@ def build_space_and_services_bundle(
     host_dir: HostPath,
     yscb_root: HostPath,
     config_store: ConfigStore,
-    snapshot_vault: SnapshotVault,
-    env_pool: ImmutableVenvPool,
     contributes: ContributesAggregator,
     core_agg: AggregatedContributes,
     vfs_hub: VfsHub,
@@ -881,7 +869,7 @@ def build_space_and_services_bundle(
     locale_getter_fn: Callable[[], LocaleCatalog],
     kernel_profiler: Profiler,
 ) -> SpaceAndServicesBundle:
-    """入組件與貢獻->建置空間、忽略、套件引擎與服務工廠->回組合包"""
+    """入組件與貢獻->建置空間、忽略與服務工廠->回組合包"""
     static_spaces = extract_contributed_spaces(
         core_agg,
         authorized_readonly_schemes=authorized_readonly_schemes,
@@ -893,14 +881,6 @@ def build_space_and_services_bundle(
         authorized_readonly_schemes=authorized_readonly_schemes,
     )
     gitignore = GitignoreMaterializer(space_registry, kernel_vfs)
-    package_engine = OfflinePackageEngine(
-        host_dir=host_dir,
-        yscb_root=yscb_root,
-        config_store=config_store,
-        snapshot_vault=snapshot_vault,
-        env_pool=env_pool,
-        vfs=kernel_vfs,
-    )
     rebind_readonly_matcher_impl(space_registry, readonly_policy, is_reserved_path_fn)
     locale = load_workspace_locale_catalog(
         yscb_root,
@@ -925,7 +905,6 @@ def build_space_and_services_bundle(
     return SpaceAndServicesBundle(
         space_registry=space_registry,
         gitignore=gitignore,
-        package_engine=package_engine,
         locale=locale,
         svc_factory=svc_factory,
         space_scanner=space_scanner,

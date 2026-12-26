@@ -34,7 +34,7 @@ from core.foundation.primitives import (
     require_typed_tuple,
     validate_wire_json_object,
 )
-from core.foundation.profiler import Profiler, ProfilerNodeSnapshot, decode_profiler_snapshot
+import core.foundation as _fnd
 
 _TVal = TypeVar("_TVal")
 
@@ -110,7 +110,7 @@ def _validate_caller_env_map(raw: object) -> Mapping[str, str]:
     return _FrozenEnvMapping(MappingProxyType(frozen_env))
 
 
-def _snapshot_to_wire_dict(snap: ProfilerNodeSnapshot) -> MutableJsonObject:
+def _snapshot_to_wire_dict(snap: _fnd.ProfilerNodeSnapshot) -> MutableJsonObject:
     """入快照->遞迴轉字典->回字典"""
     return {
         "name": snap.name,
@@ -128,7 +128,7 @@ def _sanitize_profiler_tree_wire(raw: Optional[JsonValue]) -> Optional[JsonValue
     if raw is None:
         return None
     # Why: 跨IPC剖析樹先清洗防污染宿主。
-    decoded = decode_profiler_snapshot(raw)
+    decoded = _fnd.decode_profiler_snapshot(raw)
     return _snapshot_to_wire_dict(decoded) if decoded is not None else None
 
 
@@ -189,7 +189,7 @@ class InvokeRequest:
     propagation: CallPropagationContext = field(default_factory=CallPropagationContext)
     profile_mem: bool = False
     external_flight_owner: bool = False
-    active_profiler: Optional[Profiler] = None
+    active_profiler: Optional[_fnd.Profiler] = None
     include_presentation: bool = False
     skip_module_init: bool = False
 

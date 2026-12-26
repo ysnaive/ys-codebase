@@ -394,20 +394,17 @@ class TestWorkspaceIsolatedSandbox(WorkspaceTestFixture):
 class TestFilterExpr(LogicalTestFixture):
     """Verify pytest-style `-k` boolean filter expression parser, precedence, boundaries, and errors."""
 
-    def test_empty_single_term_and_worker_delegate(self) -> None:
-        from dev.testing.worker import _case_matches_filter
-
+    def test_empty_single_term_and_match_filter_expr(self) -> None:
         for empty_expr in (None, "", "   \t\n "):
             self.assertIsNone(compile_filter_expr(empty_expr))
             self.assertTrue(match_filter_expr("test_a.py::Foo.test_bar", empty_expr))
-            self.assertTrue(_case_matches_filter("test_a.py::Foo.test_bar", empty_expr))
 
         node = "test_a.py::FooSuite.test_bar_baz"
         self.assertTrue(match_filter_expr(node, "bar"))
         self.assertTrue(match_filter_expr(node, "FOOSUITE"))
         self.assertTrue(match_filter_expr(node, "test_a.py::FooSuite.test_bar"))
         self.assertFalse(match_filter_expr(node, "qux"))
-        self.assertTrue(_case_matches_filter(node, "foo and not qux"))
+        self.assertTrue(match_filter_expr(node, "foo and not qux"))
 
     def test_boolean_operators_precedence_and_tight_parens(self) -> None:
         # Precedence: `a or b and c` == `a or (b and c)`

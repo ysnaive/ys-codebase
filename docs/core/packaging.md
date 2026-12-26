@@ -11,7 +11,7 @@ related_docs:
   - "./filesystem.md"
   - "./metadata.md"
   - "../_project/ARCHITECTURE.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # `core.packaging`：不可變雜湊虛擬環境池與純離線模組包引擎
@@ -118,7 +118,7 @@ flowchart TD
 
 ### 4.2 套件安全、目錄鎖降級與交易回滾閉環
 - **歸檔安全防線**：下載限額 20 MiB、CRC + SHA-256 校驗、壓縮比與解壓總量（壓縮炸彈）守衛、嚴格 Zip Slip 路徑邊界檢查與 `O_NOFOLLOW` + inode 防 TOCTOU 複驗；任何違規拋 `YscbError(ErrorCode.PACKAGE_INTEGRITY_ERROR)`。
-- **三階段目錄原子替換**：`.modules/<mod>` 與 `.staging_*` 替換遇 `EACCES`/`EBUSY`/Windows 句柄鎖時，依序執行權限剝除 -> `.yscb_probe` 實機探針 -> 逐檔備份原子同步（任一失敗全量還原原檔案）。
+- **目錄原子替換與句柄鎖降級**：`.modules/<mod>` 與 `.staging_*` 雙向替換皆先透過 `_replace_dir_with_lock_retry` 對短暫 `PermissionError`/`EACCES`/`EBUSY`/`EPERM` 執行有界退避重試；若重試後仍受 Windows NTFS 或 `virtiofs` 唯讀句柄阻擋，無論是 `target -> old` 或 `staging -> target` 階段，皆經 `.yscb_probe` 實機可寫探針驗證後降級為逐檔備份原子同步（`_inplace_atomic_sync_directory` + `_precompile_staged_bytecode`，任一失敗全量還原原檔案），並於換版成功後清理死行程 `.old_*`/`.staging_*` 殘留。
 - **批次交易與 `migration_rollback_scope`**：
   - `install` / `update` / `remove` / `restore` 開始前先經 `SnapshotVault.create_snapshot` 建立保護點；執行期間任一環節失敗即還原工作區快照與鏡像日誌並重物化 `.modules/`。
   - 上層執行升級遷移 `Task` 前可開啟 `OfflinePackageEngine.migration_rollback_scope()` 取得 `MigrationRollbackHandle`：先透過 `snapshot_module_storage_local(module_id)` 備份受影響模組之 `storage.local/<mod>/`，若遷移任務失敗呼叫 `restore()`（或直接調用 handle）即可將工作區組態、`.mirror/`、`.modules/` 與該模組 `storage.local/` 一併原子回復至交易前狀態。

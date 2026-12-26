@@ -12,6 +12,7 @@ import py_compile
 import shutil
 import stat
 import threading
+import time
 from typing import BinaryIO, Final, Mapping, Optional
 import warnings
 
@@ -73,6 +74,7 @@ _NOFOLLOW_EXCL_WRITE_FLAGS: Final[int] = (
     | (os.O_BINARY if IS_WINDOWS else 0)
     | (0 if IS_WINDOWS else os.O_NOFOLLOW)
 )
+_DIR_REPLACE_RETRY_DELAYS: Final[tuple[float, ...]] = (0.02, 0.04, 0.08, 0.16, 0.25)
 
 def ins_materialize_module(
     deployer: AtomicPackageDeployer,
@@ -319,6 +321,27 @@ def _ensure_subdir_clearing_blocking_files(base_raw: str, rel_dir: str) -> str:
     return cur
 
 
+def _is_lock_like_dir_rename_error(err: OSError) -> bool:
+    """入err->判目錄鎖碼->回bool"""
+    return isinstance(err, PermissionError) or err.errno in (
+        errno.EACCES,
+        errno.EBUSY,
+        errno.EPERM,
+    )
+
+
+def _replace_dir_with_lock_retry(src_raw: str, dst_raw: str) -> None:
+    """入src/dst->鎖衝突退避重試->拋錯"""
+    for delay_sec in (*_DIR_REPLACE_RETRY_DELAYS, None):
+        try:
+            os.replace(src_raw, dst_raw)
+            return
+        except OSError as exc:
+            if delay_sec is None or not _is_lock_like_dir_rename_error(exc):
+                raise
+            time.sleep(delay_sec)
+
+
 def _is_handle_locked_directory_rename(
     err: OSError,
     parent_raw: str,
@@ -326,11 +349,7 @@ def _is_handle_locked_directory_rename(
     seq: int,
 ) -> bool:
     """入err/dir->測探針->回bool"""
-    if not isinstance(err, PermissionError) and err.errno not in (
-        errno.EACCES,
-        errno.EBUSY,
-        errno.EPERM,
-    ):
+    if not _is_lock_like_dir_rename_error(err):
         return False
     if not os.path.isdir(parent_raw) or not os.path.isdir(target_raw):
         return False
@@ -627,9 +646,9 @@ def _replace_directory_with_exdev_fallback(
     mod_name: str,
     seq: int,
 ) -> None:
-    """入src/dst->EXDEV複製->回None"""
+    """入src/dst->重試與EXDEV複製->回None"""
     try:
-        os.replace(src_raw, dst_raw)
+        _replace_dir_with_lock_retry(src_raw, dst_raw)
     except OSError as exc:
         if exc.errno != errno.EXDEV:
             raise
@@ -638,7 +657,7 @@ def _replace_directory_with_exdev_fallback(
             ins_robust_rmtree(exdev_stage)
         try:
             shutil.copytree(src_raw, exdev_stage, symlinks=False)
-            os.replace(exdev_stage, dst_raw)
+            _replace_dir_with_lock_retry(exdev_stage, dst_raw)
             ins_robust_rmtree(src_raw)
         finally:
             if os.path.lexists(exdev_stage):
@@ -660,6 +679,7 @@ def _atomic_swap_staged_module_dir(
     old_raw = str(old_hp)
 
     moved_old = False
+    created_target_inplace = False
     swap_ok = False
     try:
         if os.path.lexists(old_raw):
@@ -681,7 +701,16 @@ def _atomic_swap_staged_module_dir(
                     swap_ok = True
                     return
                 raise
-        _replace_directory_with_exdev_fallback(staging_raw, target_raw, parent_raw, mod_name, seq)
+        try:
+            _replace_directory_with_exdev_fallback(staging_raw, target_raw, parent_raw, mod_name, seq)
+        except OSError as stage_err:
+            if not _is_handle_locked_directory_rename(stage_err, parent_raw, parent_raw, seq):
+                raise
+            # Why: virtiofs/NTFS 若掃描器仍持 staging 唯讀句柄拒目錄改名，改走就地同步並補編 pyc
+            os.makedirs(target_raw, exist_ok=True)
+            created_target_inplace = not moved_old
+            _inplace_atomic_sync_directory(staging_raw, target_raw, parent_raw, mod_name, seq)
+            _precompile_staged_bytecode(target_raw, target_raw)
         swap_ok = True
     except BaseException as exc:
         if moved_old and os.path.lexists(old_raw):
@@ -689,6 +718,11 @@ def _atomic_swap_staged_module_dir(
                 if os.path.lexists(target_raw):
                     ins_robust_rmtree(target_raw)
                 _replace_directory_with_exdev_fallback(old_raw, target_raw, parent_raw, mod_name, seq)
+            except OSError:
+                pass
+        elif created_target_inplace and os.path.lexists(target_raw):
+            try:
+                ins_robust_rmtree(target_raw)
             except OSError:
                 pass
         if isinstance(exc, OSError) and not isinstance(exc, YscbError):
@@ -704,10 +738,12 @@ def _atomic_swap_staged_module_dir(
             except OSError:
                 pass
         if swap_ok:
+            active_names = {os.path.basename(old_raw), os.path.basename(staging_raw)}
+            sweep_prefixes = (f".old_{mod_name}_", f".staging_{mod_name}_")
             try:
                 with os.scandir(parent_raw) as it:
                     for ent in it:
-                        if ent.name.startswith(f".old_{mod_name}_") and ent.name != os.path.basename(old_raw):
+                        if ent.name.startswith(sweep_prefixes) and ent.name not in active_names:
                             toks = ent.name.split("_")
                             if len(toks) >= 4 and toks[-2].isdigit() and not is_process_alive(int(toks[-2])):
                                 try:
@@ -922,7 +958,10 @@ class AtomicPackageDeployer:
             return manifest
         finally:
             if os.path.lexists(str(staging_hp)):
-                ins_robust_rmtree(str(staging_hp))
+                try:
+                    ins_robust_rmtree(str(staging_hp))
+                except OSError:
+                    pass
 
     def materialize_module(
         self,

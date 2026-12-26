@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
-from core.execution.daemon import DaemonRunState, SingleFlightDaemonSpawner, WorkspaceDaemon
+import core.execution.daemon as _daemon
 from core.execution.rpc import DaemonConnectionConfig, probe_daemon_endpoint
 from core.execution.runtime import (
     CORE_MODULE_ID,
@@ -68,15 +68,8 @@ from core.metadata.contributes import (
     core_builtin_extension_points,
     is_control_plane_reserved_path,
 )
-from core.packaging.env import (
-    EnvGarbageCollector,
-    EnvHealthProbe,
-    EnvSpec,
-    ImmutableVenvPool,
-    acquire_env_lease_for_python,
-    touch_env_last_used,
-)
-from core.packaging.installer import OfflinePackageEngine
+import core.packaging.env as _env
+import core.packaging.installer as _installer
 from core.surface.cli import (
     CliKernelSession,
     IndexedTaskEntry,
@@ -104,6 +97,7 @@ from core.surface.bootstrap.lazy_sessions import (
     DaemonConfigViewAdapter,
     LazySdkKernelPort,
     LazyCliKernelSession,
+    open_sdk_child_dispatcher_pool,
 )
 from core.surface.bootstrap.provider_adapter import (
     filter_authorized_readonly_schemes,
@@ -274,7 +268,7 @@ def _run_deferred_daemon_host(
                 ready_callback=_handle_ready,
             )
         )
-        acquired_lock = ready_fired or daemon.snapshot_status().state != DaemonRunState.BOOTING
+        acquired_lock = ready_fired or daemon.snapshot_status().state != _daemon.DaemonRunState.BOOTING
         post_rc = rc if (ready_fired or not acquired_lock or rc != 0) else 1
         return DeferredDaemonOutcome(acquired_lock=acquired_lock, daemon_rc=rc, post_close_rc=post_rc)
     finally:
@@ -361,7 +355,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         self._retired_custom_mount_roots: list[HostPath] = []
         self._closing = False
         self._closed = False
-        self._built_daemons: list[weakref.ReferenceType[WorkspaceDaemon]] = []
+        self._built_daemons: list[weakref.ReferenceType[_daemon.WorkspaceDaemon]] = []
         self._allow_deferred_daemon_console = bool(allow_deferred_daemon_console)
         self._deferred_daemon_console_mode: Optional[bool] = None
         self._deferred_daemon_ttl_sec: Optional[float] = None
@@ -396,9 +390,10 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 self._snapshot_vault = SnapshotVault(host_dir=host_dir, yscb_root=yscb_root)
                 self._readonly_policy = ReadonlyPolicy()
                 self._echo_guard = VfsEchoGuard()
-                self._env_pool = ImmutableVenvPool(yscb_root=yscb_root, cache_dir=self._cache_dir)
-                self._env_probe = EnvHealthProbe(self._env_pool)
-                self._env_gc = EnvGarbageCollector(self._env_pool)
+                self._env_pool = _env.ImmutableVenvPool(yscb_root=yscb_root, cache_dir=self._cache_dir)
+                self._env_probe: Optional[_env.EnvHealthProbe] = None
+                self._env_gc: Optional[_env.EnvGarbageCollector] = None
+                self._package_engine: Optional[_installer.OfflinePackageEngine] = None
 
                 manifests_map = self._discover_allowed_manifests()
                 init_acc_policy = resolve_vfs_access_policy(self._config_store)
@@ -463,7 +458,11 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                 if not (force_cold and not is_daemon_host):
                     self._applied_tier0_code_fp = compute_tier0_code_fingerprint(self._yscb_root, manifests_map)
                     self._last_notified_cfg_fp = self.config_and_contributes_fingerprint()
-                spawner = build_daemon_spawner_for_workspace(self._host_dir, self._cache_dir, self._resolved_script_path)
+                spawner = (
+                    None
+                    if (force_cold and not is_daemon_host)
+                    else build_daemon_spawner_for_workspace(self._host_dir, self._cache_dir, self._resolved_script_path)
+                )
                 daemon_cfg = load_daemon_connection_config(self._config_store)
                 conn_cfg = DaemonConnectionConfig(
                     enabled=(not is_daemon_host and not force_cold and daemon_cfg.enabled),
@@ -473,6 +472,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                         and daemon_cfg.enabled
                         and daemon_cfg.auto_spawn
                         and bool(allow_auto_spawn)
+                        and spawner is not None
                         and spawner.can_spawn_in_environment()
                     ),
                     strict_hot_dispatch=(
@@ -481,7 +481,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                         and daemon_cfg.strict_hot_dispatch
                     ),
                 )
-                self._spawner = spawner
+                self._spawner: Optional[_daemon.SingleFlightDaemonSpawner] = spawner
                 self._dispatcher = RuntimeDispatcher(
                     workspace_root=yscb_root,
                     cache_dir=self._cache_dir,
@@ -520,14 +520,14 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
 
     def _acquire_env_lease(self, venv_python: HostPath) -> Optional[Callable[[], None]]:
         """入py->取venv租約->回回呼?"""
-        lease = acquire_env_lease_for_python(self._env_pool, venv_python)
+        lease = _env.acquire_env_lease_for_python(self._env_pool, venv_python)
         return lease.release if lease is not None else None
 
     def _touch_env_used_for_python(self, venv_python: HostPath) -> None:
         """入py->刷venv時戳->回None"""
         env_dir = resolve_managed_env_dir_for_python(self._yscb_root, venv_python)
         if env_dir is not None:
-            touch_env_last_used(env_dir)
+            _env.touch_env_last_used(env_dir)
 
     def _rebuild_vfs_from_core_agg(self, core_agg: AggregatedContributes) -> None:
         """入貢獻->建掛載與VfsHub->回None"""
@@ -565,8 +565,6 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             host_dir=self._host_dir,
             yscb_root=self._yscb_root,
             config_store=self._config_store,
-            snapshot_vault=self._snapshot_vault,
-            env_pool=self._env_pool,
             contributes=self._contributes,
             core_agg=core_agg,
             vfs_hub=self._vfs_hub,
@@ -582,7 +580,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         )
         self._space_registry = bundle.space_registry
         self._gitignore = bundle.gitignore
-        self._package_engine = bundle.package_engine
+        self._package_engine = None
         self._locale = bundle.locale
         self._sync_bound_locale_dialect_locked()
         self._svc_factory = bundle.svc_factory
@@ -819,24 +817,37 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             return self._gitignore
 
     @property
-    def env_pool(self) -> ImmutableVenvPool:
+    def env_pool(self) -> _env.ImmutableVenvPool:
         """入->讀環境池->回環境池"""
         return self._env_pool
 
     @property
-    def env_probe(self) -> EnvHealthProbe:
-        """入->讀探測器->回探測器"""
+    def env_probe(self) -> _env.EnvHealthProbe:
+        """入->按需建探測器->回探測器"""
+        if self._env_probe is None:
+            self._env_probe = _env.EnvHealthProbe(self._env_pool)
         return self._env_probe
 
     @property
-    def env_gc(self) -> EnvGarbageCollector:
-        """入->讀回收器->回回收器"""
+    def env_gc(self) -> _env.EnvGarbageCollector:
+        """入->按需建回收器->回回收器"""
+        if self._env_gc is None:
+            self._env_gc = _env.EnvGarbageCollector(self._env_pool)
         return self._env_gc
 
     @property
-    def package_engine(self) -> OfflinePackageEngine:
-        """入->持鎖讀引擎->回引擎"""
+    def package_engine(self) -> _installer.OfflinePackageEngine:
+        """入->持鎖按需建置套件引擎->回引擎"""
         with self._reload_lock:
+            if self._package_engine is None:
+                self._package_engine = _installer.OfflinePackageEngine(
+                    host_dir=self._host_dir,
+                    yscb_root=self._yscb_root,
+                    config_store=self._config_store,
+                    snapshot_vault=self._snapshot_vault,
+                    env_pool=self._env_pool,
+                    vfs=self._kernel_vfs,
+                )
             return self._package_engine
 
     @property
@@ -951,7 +962,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         """入->包唯讀清單->回Mapping"""
         return MappingProxyType(self._discover_allowed_manifests())
 
-    def collect_active_env_specs(self) -> tuple[EnvSpec, ...]:
+    def collect_active_env_specs(self) -> tuple[_env.EnvSpec, ...]:
         """入->去重環境規格->回tuple"""
         return collect_active_env_specs_from_manifests(self._discover_allowed_manifests())
 
@@ -1069,7 +1080,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         with self._reload_lock:
             refs = list(self._built_daemons)
         return any(
-            (d := ref()) is not None and d.snapshot_status().state not in (DaemonRunState.BOOTING, DaemonRunState.STOPPED)
+            (d := ref()) is not None and d.snapshot_status().state not in (_daemon.DaemonRunState.BOOTING, _daemon.DaemonRunState.STOPPED)
             for ref in refs
         )
 
@@ -1321,7 +1332,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         self,
         *,
         watcher_debounce_sec: float = 0.5,
-    ) -> WorkspaceDaemon:
+    ) -> _daemon.WorkspaceDaemon:
         """入p->組裝Daemon->回實例或拋錯"""
         with self._reload_lock:
             if self._closed or self._closing:
@@ -1417,12 +1428,15 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                     ttl_flag,
                 )
 
-            eff_spawner = SingleFlightDaemonSpawner(
+            eff_spawner = _daemon.SingleFlightDaemonSpawner(
                 self._cache_dir,
                 _build_ttl_argv,
                 lease_cooldown_sec=(5.0 if IS_WINDOWS else 1.5),
                 sandbox_restricted=(is_test_sandbox_active() or script_hp is None),
             )
+        elif eff_spawner is None:
+            eff_spawner = build_daemon_spawner_for_workspace(self._host_dir, self._cache_dir, self._resolved_script_path)
+            self._spawner = eff_spawner
         return spawn_background_daemon_impl(self._cache_dir, self._yscb_root, eff_spawner)
 
     def close(self) -> None:
@@ -1554,6 +1568,16 @@ class WorkspaceKernelFactory:
     def builtin_cli_indices() -> tuple[ModuleTasksIndex, ...]:
         """入->編core索引->回tuple"""
         return (compile_tasks_index(CoreSystemModule),)
+
+    @staticmethod
+    def open_sdk_child_dispatcher_pool(
+        host_dir: Optional[HostPath],
+        yscb_root: HostPath,
+    ) -> tuple[Callable[[HostPath], object], Callable[[], None]]:
+        """入p->建立跨工作區子派發器池->回(resolver, close)"""
+        return open_sdk_child_dispatcher_pool(
+            host_dir, yscb_root, kernel_cls=WorkspaceKernel, kernel_type=WorkspaceKernel
+        )
 
 
 __all__: tuple[str, ...] = (

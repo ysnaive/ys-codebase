@@ -11,7 +11,13 @@ import threading
 from typing import Callable, ClassVar, Iterator, Mapping, Optional
 
 import core.execution.runtime as _rt
-from core.foundation import FlightLogRouter, HostPath, ModuleId, NullProfiler, Profiler
+import core.foundation as _fnd
+from core.foundation import HostPath, ModuleId
+
+
+def _default_null_profiler() -> _fnd.Profiler:
+    """無參->按需載入NullProfiler->回Profiler"""
+    return _fnd.NullProfiler()
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,8 +28,8 @@ class InvocationCorrelationContext:
     task_id: str = ""
     exec_mode: str = ""
     daemon_boot_id: str = ""
-    profiler: Profiler = field(default_factory=NullProfiler)
-    flight_log_router: Optional[FlightLogRouter] = None
+    profiler: _fnd.Profiler = field(default_factory=_default_null_profiler)
+    flight_log_router: Optional[_fnd.FlightLogRouter] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,10 +181,10 @@ def resolve_active_correlation() -> Optional[InvocationCorrelationContext]:
     return stack[-1] if stack else None
 
 
-def resolve_active_profiler() -> Profiler:
+def resolve_active_profiler() -> _fnd.Profiler:
     """無參 -> 回傳當前執行緒活躍追蹤關聯之Profiler，棧空時回退NullProfiler -> 回Profiler。"""
     corr = resolve_active_correlation()
-    return corr.profiler if corr is not None else NullProfiler()
+    return corr.profiler if corr is not None else _fnd.NullProfiler()
 
 
 @contextmanager

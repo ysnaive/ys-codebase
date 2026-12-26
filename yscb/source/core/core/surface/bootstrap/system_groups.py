@@ -51,7 +51,7 @@ from core.foundation import (
     YscbError,
     require_pure_str,
 )
-from core.packaging.env import ImmutableVenvPool
+import core.packaging.env as _env
 from core.surface.sdk import (
     TaskGroup,
     task,
@@ -1049,7 +1049,7 @@ class EnvTaskGroup(TaskGroup):
         expose_physical = not cross_ws
         expose_uris = not cross_ws
         manifests = kernel.discover_installed_manifests()
-        group_specs = ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
+        group_specs = _env.ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
         hash_to_mods: dict[str, list[str]] = {}
         dirname_to_mods: dict[str, list[str]] = {}
         for m_id, g_spec in sorted(group_specs.items(), key=lambda kv: kv[0].value):
@@ -1121,7 +1121,7 @@ class EnvTaskGroup(TaskGroup):
         expose_physical = not cross_ws
         kernel = resolve_bound_kernel(self, ctx.workspace_root)
         manifests = kernel.discover_installed_manifests()
-        group_specs = ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
+        group_specs = _env.ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
         if req.module is not None:
             target_mid = ModuleId(req.module)
             single_mf = manifests.get(target_mid)
@@ -1167,7 +1167,7 @@ class EnvTaskGroup(TaskGroup):
         mid = ModuleId(req.module)
         with kernel.installer_transaction_lock(ctx.cancel_token):
             manifests = kernel.discover_installed_manifests()
-            group_specs = ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
+            group_specs = _env.ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
             spec = group_specs.get(mid)
             if spec is None:
                 raise YscbError(ErrorCode.CONFIG_INVALID, f"Module '{mid}' is not an installed Tier 1 module.")

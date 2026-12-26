@@ -514,15 +514,18 @@ def sync_index(
         report_progress(
             ProgressEvent(phase="scan", completed=0, total=0, message="Scanning workspace spaces...")
         )
+    scanned_spaces_list: list[str] = []
     if not skip_scan:
         for sp_id in target_spaces:
             ctx.cancel_token.raise_if_cancelled()
             try:
                 ctx.spaces.scan(sp_id)
+                scanned_spaces_list.append(sp_id)
             except YscbError as exc:
                 if exc.detail.code in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
                     continue
                 raise
+    scanned_spaces_tuple = tuple(dict.fromkeys(scanned_spaces_list))
 
     ack_batches: list[SpaceDiffBatch] = []
     added_set: set[str] = set()
@@ -628,6 +631,7 @@ def sync_index(
             total_symbols=total_syms_noop,
             total_edges=total_edges_noop,
             elapsed_ms=round((time.monotonic() - t0) * 1000.0, 3),
+            scanned_spaces=scanned_spaces_tuple,
         )
 
     parsed_map, vanished_by_space = _parse_dirty_files(
@@ -899,4 +903,5 @@ def sync_index(
         total_symbols=total_syms,
         total_edges=total_edges,
         elapsed_ms=round((time.monotonic() - t0) * 1000.0, 3),
+        scanned_spaces=scanned_spaces_tuple,
     )

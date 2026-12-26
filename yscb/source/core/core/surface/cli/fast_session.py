@@ -32,6 +32,7 @@ from core.execution.runtime import (
     sanitize_caller_env,
 )
 from core.filesystem.fs import resolve_contained_subpath
+import core.foundation as _fnd
 from core.foundation import (
     CancellationToken,
     DataclassCodec,
@@ -43,7 +44,6 @@ from core.foundation import (
     MAX_USER_JSON_DEPTH,
     TaskId,
     YscbError,
-    decode_profiler_snapshot,
     require_pure_bool,
     safe_exception_summary,
     validate_wire_json_object,
@@ -210,7 +210,7 @@ def invoke_ephemeral_daemon_rpc_for_entry(
     except YscbError as exc:
         return TaskOutcome(ok=False, error=exc.detail.with_fallback_task(fallback_task), executed_hot=True)
     if request.active_profiler is not None and reply.profiler_tree is not None:
-        decoded_prof = decode_profiler_snapshot(reply.profiler_tree)
+        decoded_prof = _fnd.decode_profiler_snapshot(reply.profiler_tree)
         if decoded_prof is not None:
             request.active_profiler.merge_subtree(decoded_prof, mount_path="DaemonRPC")
     err = reply.error.with_fallback_task(fallback_task) if reply.error is not None else None

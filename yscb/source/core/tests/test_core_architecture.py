@@ -305,12 +305,17 @@ _ALLOWED_KERNEL_ENVIRON_FILES: Final[frozenset[str]] = frozenset(
 
 _ALLOWED_PEP562_FACADE_INITS: Final[frozenset[str]] = frozenset(
     {
+        "core/execution/daemon/__init__.py",
         "core/execution/runtime/__init__.py",
         "core/filesystem/fs/__init__.py",
         "core/filesystem/space/__init__.py",
         "core/filesystem/vfs/__init__.py",
+        "core/foundation/__init__.py",
         "core/metadata/config/__init__.py",
         "core/metadata/contributes/__init__.py",
+        "core/packaging/env/__init__.py",
+        "core/packaging/installer/__init__.py",
+        "core/surface/bootstrap/__init__.py",
         "core/surface/cli/__init__.py",
         "core/surface/sdk/__init__.py",
     }
@@ -1604,7 +1609,21 @@ def _verify_cross_package_public_exports(py_files: Sequence[Path]) -> None:
     )
     facades = tuple(name for name, _ in facade_pairs)
     pub_all = {name: set(exports) for name, exports in facade_pairs}
-    for fac_mod in (fs_pkg, vfs_pkg, space_pkg, config_pkg, contributes_pkg, runtime_pkg, sdk_pkg, cli_pkg):
+    for fac_mod in (
+        foundation_pkg,
+        fs_pkg,
+        vfs_pkg,
+        space_pkg,
+        config_pkg,
+        contributes_pkg,
+        env_pkg,
+        installer_pkg,
+        runtime_pkg,
+        daemon_pkg,
+        sdk_pkg,
+        cli_pkg,
+        bootstrap_pkg,
+    ):
         fac_static = dict(inspect.getmembers_static(fac_mod))
         lazy_map = fac_static.get("_LAZY_EXPORTS")
         check(
@@ -1968,6 +1987,36 @@ class TestCoreArchitecture(LogicalTestFixture):
 
     def test_core_cross_package_public_exports(self) -> None:
         _verify_cross_package_public_exports(_core_py_files())
+
+    def test_pep562_cold_lazy_isolation_and_cli_facade_cleanup(self) -> None:
+        import subprocess
+        probe = (
+            "import sys\n"
+            "import core.foundation as fnd\n"
+            "assert 'core.foundation.proc' not in sys.modules\n"
+            "assert 'core.foundation.profiler' not in sys.modules\n"
+            "assert 'HostPath' in dir(fnd)\n"
+            "import core.packaging.installer as inst, core.packaging.env as env, core.execution.daemon as dm\n"
+            "assert 'core.packaging.installer.engine' not in sys.modules\n"
+            "assert 'core.packaging.env.pool' not in sys.modules\n"
+            "assert 'core.execution.daemon.service' not in sys.modules\n"
+            "import core.surface.bootstrap as bs\n"
+            "assert 'core.surface.bootstrap.factory' not in sys.modules\n"
+            "assert 'core.packaging.installer.engine' not in sys.modules\n"
+            "assert 'core.execution.daemon.service' not in sys.modules\n"
+            "assert 'WorkspaceKernelFactory' in dir(bs)\n"
+            "import core.surface.cli as cli\n"
+            "assert 'detect_caller_mode' not in cli.__all__\n"
+            "assert not hasattr(cli, 'detect_caller_mode')\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", probe],
+            env={"PYTHONPATH": str(CORE_SRC_ROOT), "PYTHONUTF8": "1"},
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        check(res.returncode == 0, lambda: f"PEP 562 lazy isolation probe failed: {res.stderr}")
 
     def test_core_dag_guard_rejects_violations(self) -> None:
         _verify_dag_guard_rejects_violations(_CORE_FORBIDDEN_BY_PREFIX)

@@ -6736,6 +6736,9 @@ class TestMetadataPackaging(LogicalTestFixture):
     def test_deployer_precompiles_dual_opt_bytecode_quietly(self) -> None:
         _verify_deployer_precompiles_dual_opt_bytecode_quietly(self.temp_dir)
 
+    def test_deployer_staging_rename_lock_retry_and_inplace_fallback(self) -> None:
+        _verify_deployer_staging_rename_lock_retry_and_inplace_fallback(self.temp_dir)
+
     def test_update_checker_throttled_cache_prunes_stale_candidates_and_drift(self) -> None:
         _verify_update_checker_throttled_cache_prunes_stale_candidates_and_drift(self.temp_dir)
 
@@ -7205,6 +7208,128 @@ def _verify_deployer_precompiles_dual_opt_bytecode_quietly(tmp_path: Path) -> No
             code_obj.co_filename == str(installed_py),
             f"Precompiled co_filename must point to final path, got {code_obj.co_filename!r}",
         )
+
+
+def _verify_deployer_staging_rename_lock_retry_and_inplace_fallback(tmp_path: Path) -> None:
+    """Verify virtiofs/NTFS staging->target PermissionError triggers lock retry & inplace fallback."""
+    import errno
+    import core.packaging.installer.deployer as dep_mod
+
+    ws = tmp_path / "staging_lock_ws"
+    yscb_root_path = ws / "yscb"
+    (yscb_root_path / ".modules").mkdir(parents=True, exist_ok=True)
+    host_dir = HostPath(ws)
+    yscb_root = HostPath(yscb_root_path)
+    store = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
+    vfs = VfsHub(
+        UriMountTable(build_standard_mount_rules(host_dir, yscb_root, project_root=host_dir))
+    ).for_kernel()
+    deployer = AtomicPackageDeployer(yscb_root=yscb_root, config_store=store, vfs=vfs)
+
+    v1_bytes, _ = _build_module_zip_bytes(
+        "lockmod",
+        "1.0.0.0",
+        extra_files={"payload.py": b"VER = 1\n", "stale.py": b"OLD = True\n"},
+    )
+    v2_bytes, _ = _build_module_zip_bytes(
+        "lockmod",
+        "2.0.0.0",
+        extra_files={"payload.py": b"VER = 2\n", "fresh.py": b"NEW = True\n"},
+    )
+    v1_zip = tmp_path / "lockmod_v1.zip"
+    v2_zip = tmp_path / "lockmod_v2.zip"
+    v1_zip.write_bytes(v1_bytes)
+    v2_zip.write_bytes(v2_bytes)
+    target_dir = yscb_root_path / ".modules" / "lockmod"
+    orig_replace = os.replace
+
+    # Case 1: Transient EACCES on staging -> target (2 failures, 3rd succeeds via retry without inplace fallback)
+    transient_attempts = 0
+    inplace_called = 0
+    orig_inplace = dep_mod._inplace_atomic_sync_directory
+
+    def _transient_replace(src: str, dst: str) -> None:
+        nonlocal transient_attempts
+        if os.path.basename(str(src)).startswith(".staging_lockmod_") and str(dst) == str(target_dir):
+            transient_attempts += 1
+            if transient_attempts <= 2:
+                raise PermissionError(errno.EACCES, "Permission denied", src, None, dst)
+        orig_replace(src, dst)
+
+    def _counting_inplace(*args: object, **kwargs: object) -> None:
+        nonlocal inplace_called
+        inplace_called += 1
+        orig_inplace(*args, **kwargs)  # type: ignore[arg-type]
+
+    with (
+        mock.patch.object(dep_mod, "_DIR_REPLACE_RETRY_DELAYS", (0.0, 0.0, 0.0)),
+        mock.patch.object(dep_mod.os, "replace", side_effect=_transient_replace),
+        mock.patch.object(dep_mod, "_inplace_atomic_sync_directory", side_effect=_counting_inplace),
+    ):
+        mf1 = deployer.materialize_module(ModuleId("lockmod"), HostPath(v1_zip))
+    check(
+        str(mf1.version) == "1.0.0.0"
+        and transient_attempts == 3
+        and inplace_called == 0
+        and (target_dir / "stale.py").is_file(),
+        f"Transient staging lock must recover via retry without inplace sync: attempts={transient_attempts}, inplace={inplace_called}",
+    )
+
+    # Case 2: Persistent EACCES on staging -> target during upgrade (moved_old=True) + locked staging rmtree
+    orig_rmtree = dep_mod.ins_robust_rmtree
+
+    def _always_lock_staging_replace(src: str, dst: str) -> None:
+        if os.path.basename(str(src)).startswith(".staging_lockmod_") and str(dst) == str(target_dir):
+            raise PermissionError(errno.EACCES, "Permission denied", src, None, dst)
+        orig_replace(src, dst)
+
+    def _locked_staging_rmtree(raw_dir: str) -> None:
+        if os.path.basename(str(raw_dir)).startswith(".staging_lockmod_"):
+            raise PermissionError(errno.EACCES, "Permission denied", raw_dir)
+        orig_rmtree(raw_dir)
+
+    with (
+        mock.patch.object(dep_mod, "_DIR_REPLACE_RETRY_DELAYS", (0.0,)),
+        mock.patch.object(dep_mod.os, "replace", side_effect=_always_lock_staging_replace),
+        mock.patch.object(dep_mod, "ins_robust_rmtree", side_effect=_locked_staging_rmtree),
+    ):
+        mf2 = deployer.materialize_module(ModuleId("lockmod"), HostPath(v2_zip))
+    check(
+        str(mf2.version) == "2.0.0.0"
+        and (target_dir / "fresh.py").is_file()
+        and not (target_dir / "stale.py").exists()
+        and (target_dir / "payload.py").read_text(encoding="utf-8") == "VER = 2\n",
+        "Persistent staging lock during upgrade must fall back cleanly to inplace sync & prune stale files",
+    )
+
+    # Case 3: Persistent EACCES on staging -> target during fresh install (moved_old=False)
+    orig_rmtree(str(target_dir))
+    with (
+        mock.patch.object(dep_mod, "_DIR_REPLACE_RETRY_DELAYS", (0.0,)),
+        mock.patch.object(dep_mod.os, "replace", side_effect=_always_lock_staging_replace),
+    ):
+        mf3 = deployer.materialize_module(ModuleId("lockmod"), HostPath(v1_zip))
+    check(
+        str(mf3.version) == "1.0.0.0"
+        and (target_dir / "stale.py").is_file()
+        and not (target_dir / "fresh.py").exists(),
+        "Persistent staging lock during fresh install must fall back cleanly to inplace sync",
+    )
+
+    # Case 4: Non-lock permission failure (probe returns False) must still fail & roll back old_raw intact
+    with (
+        mock.patch.object(dep_mod, "_DIR_REPLACE_RETRY_DELAYS", (0.0,)),
+        mock.patch.object(dep_mod.os, "replace", side_effect=_always_lock_staging_replace),
+        mock.patch.object(dep_mod, "_is_handle_locked_directory_rename", return_value=False),
+    ):
+        expect_yscb_code(
+            lambda: deployer.materialize_module(ModuleId("lockmod"), HostPath(v2_zip)),
+            ErrorCode.PACKAGE_INTEGRITY_ERROR,
+        )
+    check(
+        (target_dir / "stale.py").is_file() and not (target_dir / "fresh.py").exists(),
+        "Genuine permission failure on staging swap must raise PACKAGE_INTEGRITY_ERROR and restore old_raw intact",
+    )
 
 
 def _verify_update_checker_throttled_cache_prunes_stale_candidates_and_drift(tmp_path: Path) -> None:

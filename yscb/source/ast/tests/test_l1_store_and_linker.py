@@ -2045,6 +2045,23 @@ class TestTrack8BStoreAndSync(WorkspaceTestFixture):
         )
         self.assertEqual(out.relink_mode, "noop")
         self.assertEqual(scan_calls, [])
+        self.assertEqual(out.scanned_spaces, ())
+
+        # 3. Failed scan (SPACE_NOT_FOUND) MUST NOT be recorded in SyncOutput.scanned_spaces
+        class _FailScanSpaces(_FakeSpaces):
+            def scan(self, sp_id: str) -> None:
+                raise YscbError(ErrorCode.SPACE_NOT_FOUND, f"missing {sp_id}")
+
+        out_fail_scan = sync_index(
+            SimpleNamespace(cancel_token=_CancelTok(False), spaces=_FailScanSpaces()),  # type: ignore[arg-type]
+            fake_store,  # type: ignore[arg-type]
+            reg,
+            None,  # type: ignore[arg-type]
+            ast_sdk.AstConfig(),
+            ast_sdk.SyncInput(),
+            skip_scan=False,
+        )
+        self.assertEqual(out_fail_scan.scanned_spaces, ())
 
     def test_bg_sync_ignores_untracked_spaces_and_delegates_serialized_exec(self) -> None:
         import importlib.util
@@ -2525,3 +2542,34 @@ class TestTrack8BStoreAndSync(WorkspaceTestFixture):
                 ),
             )
             self.assertTrue(any(n.name == "UnionCheck" for n in q_owned.nodes))
+
+            # QueryNodesInput.names exact pushdown + >500 names SQLite chunking safety + SyncOutput.scanned_spaces
+            self.assertIn("project/source", s_reb.scanned_spaces)
+            q_exact = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_QUERY_NODES_REF,
+                    ast_sdk.QueryNodesInput(spaces=("project/source",), names=("UnionCheck", "")),
+                ),
+            )
+            self.assertEqual([n.name for n in q_exact.nodes], ["UnionCheck"])
+            many_names = tuple(f"NoSuchSym_{i:04d}" for i in range(520)) + ("UnionCheck",)
+            q_chunked = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_QUERY_NODES_REF,
+                    ast_sdk.QueryNodesInput(spaces=("project/source",), names=many_names),
+                ),
+            )
+            self.assertEqual([n.name for n in q_chunked.nodes], ["UnionCheck"])
+
+            # Cartesian >500 files + >500 names chunking branch
+            many_files = tuple(f"src/no_such_{i:04d}.py" for i in range(520)) + ("src/w17_mod.py",)
+            q_both_chunked = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_QUERY_NODES_REF,
+                    ast_sdk.QueryNodesInput(files=many_files, names=many_names),
+                ),
+            )
+            self.assertEqual([n.name for n in q_both_chunked.nodes], ["UnionCheck"])

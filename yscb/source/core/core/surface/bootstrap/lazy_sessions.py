@@ -73,13 +73,8 @@ from core.metadata.contributes import (
     ExtensionPointSpec,
     probe_workspace_host_dir,
 )
-from core.packaging.env import (
-    EnvGarbageCollector,
-    EnvHealthProbe,
-    EnvSpec,
-    ImmutableVenvPool,
-)
-from core.packaging.installer import OfflinePackageEngine
+import core.packaging.env as _env
+import core.packaging.installer as _installer
 from core.surface.cli import (
     CliDispatcherPort,
     CliKernelSession,
@@ -719,22 +714,22 @@ class LazySdkKernelPort(SystemKernelPort):
         return self._ensure().gitignore_materializer
 
     @property
-    def env_pool(self) -> ImmutableVenvPool:
+    def env_pool(self) -> _env.ImmutableVenvPool:
         """入->_ensure->回環境池"""
         return self._ensure().env_pool
 
     @property
-    def env_probe(self) -> EnvHealthProbe:
+    def env_probe(self) -> _env.EnvHealthProbe:
         """入->_ensure->回探測器"""
         return self._ensure().env_probe
 
     @property
-    def env_gc(self) -> EnvGarbageCollector:
+    def env_gc(self) -> _env.EnvGarbageCollector:
         """入->_ensure->回回收器"""
         return self._ensure().env_gc
 
     @property
-    def package_engine(self) -> OfflinePackageEngine:
+    def package_engine(self) -> _installer.OfflinePackageEngine:
         """入->_ensure->回引擎"""
         return self._ensure().package_engine
 
@@ -870,7 +865,7 @@ class LazySdkKernelPort(SystemKernelPort):
         """入->_ensure->回dict"""
         return self._ensure().sync_gitignore_and_readonly()
 
-    def collect_active_env_specs(self) -> tuple[EnvSpec, ...]:
+    def collect_active_env_specs(self) -> tuple[_env.EnvSpec, ...]:
         """入->_ensure->回tuple"""
         return self._ensure().collect_active_env_specs()
 

@@ -10,7 +10,6 @@ source_paths:
   - "yscb/source/agents-workflow/agents_workflow/frontmatter.py"
   - "yscb/source/agents-workflow/agents_workflow/affix.py"
   - "yscb/source/agents-workflow/agents_workflow/ast_adapter.py"
-  - "yscb/source/agents-workflow/agents_workflow/_byte_patch.py"
   - "yscb/source/agents-workflow/agents_workflow/_vfs_cache.py"
   - "yscb/source/agents-workflow/agents_workflow/dev_validator.py"
   - "yscb/source/agents-workflow/contributes/agents-workflow.json"

@@ -262,12 +262,6 @@ def _iter_test_classes(mod: ModuleType) -> list[type[unittest.TestCase]]:
     return found
 
 
-def _case_matches_filter(node_id: str, filter_expr: Optional[str]) -> bool:
-    from dev.testing.filter_expr import match_filter_expr
-
-    return match_filter_expr(node_id, filter_expr)
-
-
 def _run_discover(cfg: Mapping[str, object]) -> dict[str, object]:
     """掃描受測模組 `tests/test_*.py` 與 Auto-Contract 2.0，輸出分組後之 Discovery JSON 計畫。"""
     from dev.testing.contract import AutoContractTestCase

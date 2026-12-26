@@ -546,6 +546,102 @@ class TestGovernanceUnit(LogicalTestFixture):
         )
         self.assertIsNone(entry_fail)
 
+    def test_phase1_names_pushdown_and_scanned_spaces_dedup(self) -> None:
+        """Verify Phase-1 passes QueryNodesInput.names and sync_docs_workspace skips only safely covered spaces."""
+        import importlib
+        from types import ModuleType
+        from core.surface.sdk import SpaceId, SpaceStatusSnapshot, TaskOutcome, TaskRef
+        from core.surface.sdk.advanced import SnapshotGen
+        from yscb.ast.sdk import AST_CATCH_UP_SYNC_REF, AST_QUERY_NODES_REF, QueryNodesOutput, SyncOutput
+
+        kdb_root = Path(__file__).resolve().parent.parent
+        pkg_name = "_kdb_gov_unit_pkg"
+        if pkg_name not in sys.modules:
+            pkg = ModuleType(pkg_name)
+            pkg.__path__ = [str(kdb_root)]
+            sys.modules[pkg_name] = pkg
+        checker_mod = importlib.import_module(f"{pkg_name}.knowledge_db.governance.checker")
+        sync_mod = importlib.import_module(f"{pkg_name}.knowledge_db.sync.coordinator")
+        spaces_mod = importlib.import_module(f"{pkg_name}.knowledge_db.sync.spaces")
+        fm_mod = importlib.import_module(f"{pkg_name}.knowledge_db.governance.frontmatter")
+
+        # 1. Phase-1 _batch_query_file_type_map forwards deduplicated type_names into QueryNodesInput.names
+        seen_names: list[tuple[str, ...]] = []
+
+        class _NamesCtx:
+            def call(self, ref: TaskRef[object, object], payload: object) -> TaskOutcome[object]:
+                if ref.task_id == AST_QUERY_NODES_REF.task_id:
+                    seen_names.append(tuple(payload.names))  # type: ignore[attr-defined]
+                    return TaskOutcome(ok=True, value=QueryNodesOutput(1, False, 0, 0, ()))
+                raise AssertionError(f"Unexpected RPC: {ref.task_id}")
+
+        checker_mod._batch_query_file_type_map(_NamesCtx(), ("src/a.py",), type_names=("Foo", "Bar", "Foo", ""))
+        self.assertEqual(seen_names, [("Foo", "Bar")])
+
+        # 2. sync_docs_workspace skips scan ONLY for exact target_key matches (never union<->owned cross-skip)
+        scanned_by_kdb: list[str] = []
+
+        class _DedupCtx:
+            class _Sp:
+                def scan(self, sid: str) -> tuple[object, ...]:
+                    scanned_by_kdb.append(sid)
+                    return ()
+
+                def status(self, sid: str) -> SpaceStatusSnapshot:
+                    return SpaceStatusSnapshot(SpaceId.parse(sid), SnapshotGen(1), "cfg", "mk", 0)
+
+                def list_files(self, _sid: str) -> tuple[object, ...]:
+                    return ()
+
+            spaces = _Sp()
+
+            def call(self, ref: TaskRef[object, object], _payload: object) -> TaskOutcome[object]:
+                if ref.task_id == AST_CATCH_UP_SYNC_REF.task_id:
+                    return TaskOutcome(
+                        ok=True,
+                        value=SyncOutput(
+                            ast_generation=4, relink_mode="noop", parsed_files=0, deleted_files=0,
+                            rewritten_edge_files=0, total_symbols=0, total_edges=0, elapsed_ms=1.0,
+                            scanned_spaces=("project/docs", "/shared"),
+                        ),
+                    )
+                raise AssertionError(f"Unexpected RPC: {ref.task_id}")
+
+        class _NoopRepo:
+            def read_watermarks(self) -> dict[str, str]:
+                return {
+                    sync_mod.WM_CONFIG_HASH: sync_mod.compute_config_hash(pre_sps, ("topic",)),
+                    sync_mod.space_gen_watermark_key("project/docs"): "1",
+                    sync_mod.space_gen_watermark_key("mod/shared"): "1",
+                    sync_mod.space_gen_watermark_key("/docs"): "1",
+                    sync_mod.space_gen_watermark_key("project/kdb_only"): "1",
+                    sync_mod.WM_ACKED_AST_GEN: "4",
+                }
+
+            def read_summary(self) -> object:
+                class _S:
+                    managed_doc_count = 0
+                    unmanaged_doc_count = 0
+                return _S()
+
+        pre_sps = (
+            spaces_mod.ResolvedDocSpace("project/docs", ()),
+            spaces_mod.ResolvedDocSpace("mod/shared", ()),
+            spaces_mod.ResolvedDocSpace("/docs", ()),
+            spaces_mod.ResolvedDocSpace("project/kdb_only", ()),
+        )
+        sync_mod.sync_docs_workspace(
+            _DedupCtx(),
+            _NoopRepo(),
+            raw_spaces=("/docs",),
+            doc_types=("topic",),
+            doc_classifier=fm_mod.make_doc_classifier(("topic",)),
+            sync_ast=True,
+            pre_resolved_spaces=pre_sps,
+        )
+        # Only exact match 'project/docs' is skipped; 'mod/shared' (not '/shared'), '/docs', and 'project/kdb_only' MUST scan
+        self.assertEqual(scanned_by_kdb, ["mod/shared", "/docs", "project/kdb_only"])
+
     def test_w2_frontmatter_comment_sync_parse_abort_and_phase1_resolve(self) -> None:
         import importlib
         from types import ModuleType

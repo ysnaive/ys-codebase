@@ -22,7 +22,6 @@ if TYPE_CHECKING:
         CliInputStream,
         CliOutputStream,
         detect_caller_environment,
-        detect_caller_mode,
     )
     from core.surface.cli.entrypoint import (
         CLI_DEFAULT_PROVIDER_URL,
@@ -90,7 +89,6 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "compile_tasks_index": "core.surface.cli.index_compiler",
         "compute_approval_args_hash": "core.surface.cli.approval",
         "detect_caller_environment": "core.surface.cli.caller_mode",
-        "detect_caller_mode": "core.surface.cli.caller_mode",
         "evaluate_security_gate": "core.surface.cli.approval",
         "extract_global_flags": "core.surface.cli.parser",
         "format_canonical_cli_command": "core.surface.cli.parser",
@@ -143,7 +141,6 @@ __all__: tuple[str, ...] = (
     "compile_tasks_index",
     "compute_approval_args_hash",
     "detect_caller_environment",
-    "detect_caller_mode",
     "evaluate_security_gate",
     "extract_global_flags",
     "format_canonical_cli_command",

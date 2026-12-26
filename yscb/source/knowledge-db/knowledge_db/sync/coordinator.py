@@ -82,6 +82,7 @@ def sync_docs_workspace(
     ast_relink_mode = ""
     ast_total_symbols = 0
     ast_total_edges = 0
+    ast_scanned_spaces: frozenset[str] = frozenset()
     if sync_ast:
         sync_out = ctx.call(AST_CATCH_UP_SYNC_REF, SyncInput())
         if sync_out.ok and sync_out.value is not None:
@@ -90,6 +91,7 @@ def sync_docs_workspace(
             ast_relink_mode = str(sync_out.value.relink_mode)
             ast_total_symbols = int(sync_out.value.total_symbols)
             ast_total_edges = int(sync_out.value.total_edges)
+            ast_scanned_spaces = frozenset(sync_out.value.scanned_spaces)
         else:
             ast_st = ctx.call(AST_STATUS_REF, StatusInput())
             ast_gen = int(ast_st.value.ast_generation) if (ast_st.ok and ast_st.value is not None) else 0
@@ -120,7 +122,7 @@ def sync_docs_workspace(
     changed_spaces: set[str] = set()
     for sp in eff_spaces:
         try:
-            if scan_spaces:
+            if scan_spaces and sp.space_id not in ast_scanned_spaces:
                 ctx.spaces.scan(sp.space_id)
             st = ctx.spaces.status(sp.space_id)
             live_gen = int(st.generation.value)

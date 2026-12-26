@@ -9,7 +9,7 @@ related_docs:
   - "./filesystem.md"
   - "./metadata.md"
   - "../_project/ARCHITECTURE.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # `core.foundation`：零依賴底座、編解碼、可觀測性與進程原語
@@ -22,7 +22,7 @@ last_updated: "2026-12-25"
 
 - **允許依賴**：僅 Python 3.11+ 標準庫。
 - **禁止依賴**：`filesystem/*`、`metadata/*`、`packaging/*`、`execution/*`、`surface/*`。
-- **門面不變量**：`core.foundation.__init__` 採純靜態顯式匯入與排序 `__all__`（零執行期 I/O、零全域可變單例、零 `__getattr__` 延遲魔法）。
+- **門面不變量**：`core.foundation.__init__` 採 PEP 562 惰性匯入（`_LAZY_EXPORTS` 與排序 `__all__` 嚴格一致，由 `__getattr__`/`__dir__` 按需載入 `proc`/`profiler`/`codec` 等重型子模組；維持零執行期 I/O 與零全域可變單例）。
 
 ```mermaid
 flowchart TD

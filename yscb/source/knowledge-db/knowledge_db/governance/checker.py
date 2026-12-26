@@ -266,12 +266,15 @@ def _read_heading_slugs_cached(
 def _batch_query_file_type_map(
     ctx: TaskContext,
     rel_paths: Sequence[str],
+    *,
+    type_names: Sequence[str] = (),
 ) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[SymbolNode, ...]], bool]:
     """Phase-1 lightweight AST query fetching only type-kind symbols per candidate file."""
     pending = tuple(dict.fromkeys(fp for fp in rel_paths if fp))
     if not pending:
         return ({}, {}, True)
     type_kinds = tuple(sorted(_TYPE_KINDS))
+    norm_names = tuple(dict.fromkeys(n for n in type_names if n))
     by_name: dict[str, list[str]] = {}
     by_file: dict[str, list[SymbolNode]] = {}
     all_ok = True
@@ -283,6 +286,7 @@ def _batch_query_file_type_map(
             QueryNodesInput(
                 files=batch,
                 kinds=type_kinds,
+                names=norm_names,
                 include_markup=False,
                 sync=False,
                 limit=0,
@@ -1338,7 +1342,11 @@ def _prewarm_docs_ast_caches(
                             seen_cands.add(child_rel)
                             candidate_files.append(child_rel)
         if len(candidate_files) > 16:
-            p1_by_name, p1_by_file, p1_ok = _batch_query_file_type_map(ctx, candidate_files)
+            p1_by_name, p1_by_file, p1_ok = _batch_query_file_type_map(
+                ctx,
+                candidate_files,
+                type_names=tuple(sorted(all_ref_types)),
+            )
             if p1_ok:
                 return _prewarm_phase1_resolve_fast_path(
                     ctx,

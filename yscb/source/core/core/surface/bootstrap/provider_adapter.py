@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Final, Mapping, Optional, Sequence
 
-from core.execution.daemon import SingleFlightDaemonSpawner
+import core.execution.daemon as _daemon
 from core.execution.rpc import DaemonConnectionConfig
 from core.execution.runtime import (
     CORE_MODULE_ID,
@@ -61,7 +61,7 @@ from core.metadata.contributes import (
     hash_workspace_surface_trees,
     probe_workspace_host_dir,
 )
-from core.packaging.env import EnvSpec, ImmutableVenvPool
+import core.packaging.env as _env
 from core.surface.cli import (
     CLI_DEFAULT_PROVIDER_URL,
     CLI_DEFAULT_SELF_UPDATE_URL,
@@ -240,7 +240,7 @@ class ModuleProviderAdapter(ModuleProviderPort):
         self,
         *,
         yscb_root: HostPath,
-        env_pool: ImmutableVenvPool,
+        env_pool: _env.ImmutableVenvPool,
         core_route_specs: Sequence[TaskRouteSpec],
         on_reload: Optional[Callable[[], None]] = None,
         host_dir: Optional[HostPath] = None,
@@ -302,7 +302,7 @@ class ModuleProviderAdapter(ModuleProviderPort):
             )
         active_manifests = {mid: mf for mid, mf in manifests.items() if mid not in self._pending_evicted}
         active_mfs = tuple(active_manifests.values())
-        group_specs = ImmutableVenvPool.resolve_group_specs(active_mfs)
+        group_specs = _env.ImmutableVenvPool.resolve_group_specs(active_mfs)
         init_idx_map = self._initial_tasks_indices
         self._initial_tasks_indices = None
         for mod_id in sorted(manifests.keys(), key=lambda m: m.value):
@@ -397,7 +397,7 @@ class _BootModuleProviderAdapter(ModuleProviderAdapter):
         self,
         *,
         yscb_root: HostPath,
-        env_pool: ImmutableVenvPool,
+        env_pool: _env.ImmutableVenvPool,
         core_route_specs: Sequence[TaskRouteSpec],
         on_reload: Optional[Callable[[], None]] = None,
         host_dir: Optional[HostPath] = None,
@@ -420,7 +420,7 @@ class _BootModuleProviderAdapter(ModuleProviderAdapter):
 def create_boot_module_provider(
     *,
     yscb_root: HostPath,
-    env_pool: ImmutableVenvPool,
+    env_pool: _env.ImmutableVenvPool,
     core_route_specs: Sequence[TaskRouteSpec],
     on_reload: Optional[Callable[[], None]] = None,
     host_dir: Optional[HostPath] = None,
@@ -638,10 +638,10 @@ def discover_allowed_manifests_for_workspace(
 
 def collect_active_env_specs_from_manifests(
     manifests: Mapping[ModuleId, ModuleManifest],
-) -> tuple[EnvSpec, ...]:
+) -> tuple[_env.EnvSpec, ...]:
     """入清單映射->去重推導活躍Tier1虛擬環境規格->回tuple"""
-    group_specs = ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
-    specs: list[EnvSpec] = []
+    group_specs = _env.ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
+    specs: list[_env.EnvSpec] = []
     seen: set[str] = set()
     for mod_id in sorted(group_specs.keys(), key=lambda m: m.value):
         spec = group_specs[mod_id]
@@ -670,7 +670,7 @@ def build_daemon_spawner_for_workspace(
     host_dir: HostPath,
     cache_dir: HostPath,
     resolved_script_path: Optional[HostPath],
-) -> SingleFlightDaemonSpawner:
+) -> _daemon.SingleFlightDaemonSpawner:
     """入路徑->建單飛啟動器(尊重YSCB_FORCE_DAEMON與沙盒旗標)->回Spawner"""
     script_hp = resolved_script_path
     force_daemon = is_public_env_truthy("YSCB_FORCE_DAEMON")
@@ -682,7 +682,7 @@ def build_daemon_spawner_for_workspace(
             return (sys.executable, "-X", "utf8", "-c", "pass")
         return (sys.executable, "-X", "utf8", str(script_hp), host_flag, "daemon", "start", "--supervisor")
 
-    return SingleFlightDaemonSpawner(
+    return _daemon.SingleFlightDaemonSpawner(
         cache_dir,
         _build_argv,
         lease_cooldown_sec=(5.0 if IS_WINDOWS else 1.5),

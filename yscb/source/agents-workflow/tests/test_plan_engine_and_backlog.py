@@ -1155,6 +1155,48 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             )
             self.assertEqual(chk_out.frontier_step, "aw.discuss@init")
 
+    def test_plan_status_subplan_tree_format_omits_parent_prefix(self) -> None:
+        """DR-04: sub-plan rows render tree connectors with short sub_XX name while Active plan keeps full path."""
+        from unittest.mock import patch
+        from core.surface.sdk import SemanticUri
+        from yscb.agents_workflow.sdk import AwConfig, LedgerStepSnapshot
+        from agents_workflow.plan_engine import run_plan_status
+        from agents_workflow.plan_ledger import ParsedPlanLedger
+
+        top_rel = "2026_12_26_0900_umbrella"
+        sub1_rel = f"{top_rel}/sub_01_alpha"
+        sub2_rel = f"{top_rel}/sub_02_beta"
+        top_u = SemanticUri("plans", top_rel)
+        s1_u = SemanticUri("plans", sub1_rel)
+        s2_u = SemanticUri("plans", sub2_rel)
+
+        ld_top = ParsedPlanLedger(top_rel, "2026-12-26", None, (LedgerStepSnapshot("aw.sub-plan@alpha#01", "aw.sub-plan", "alpha", "01", "passed", ""), LedgerStepSnapshot("aw.sub-plan@beta#02", "aw.sub-plan", "beta", "02", "active", "")), ())
+        ld_s1 = ParsedPlanLedger(sub1_rel, "2026-12-26", None, (LedgerStepSnapshot("aw.close", "aw.close", None, None, "passed", ""),), ())
+        ld_s2 = ParsedPlanLedger(sub2_rel, "2026-12-26", None, (LedgerStepSnapshot("aw.discuss@init", "aw.discuss", "init", None, "active", ""),), ())
+        ledgers = {top_rel: ld_top, sub1_rel: ld_s1, sub2_rel: ld_s2}
+
+        class _Ctx:
+            def load_config(self, _cls: object) -> AwConfig:
+                return AwConfig()
+
+        with (
+            patch("agents_workflow.plan_engine._load_workflow_registries", return_value=({}, {}, ())),
+            patch("agents_workflow.plan_engine.read_active_plan_rel", return_value=sub2_rel),
+            patch("agents_workflow.plan_engine.list_active_plan_dirs", return_value=((top_rel, top_u, ((sub1_rel, s1_u), (sub2_rel, s2_u))),)),
+            patch("agents_workflow.plan_engine._read_plan_ledger", side_effect=lambda _c, _u, rel: ledgers[rel]),
+        ):
+            st = run_plan_status(_Ctx())  # type: ignore[arg-type]
+
+        self.assertEqual(st.active_plan, sub2_rel)
+        self.assertEqual(len(st.rows), 3)
+        self.assertTrue(st.rows[0].startswith(f"  {top_rel} "))
+        self.assertTrue(st.rows[1].startswith("    ├─ sub_01_alpha "))
+        self.assertTrue(st.rows[2].startswith("*   └─ sub_02_beta "))
+        self.assertNotIn(top_rel, st.rows[1])
+        self.assertNotIn(top_rel, st.rows[2])
+        rendered = st.render_text()
+        self.assertIn(f"Active plan: {sub2_rel}", rendered)
+
     def test_anti_tamper_and_archive_skip_consumed_on_resume_step(self) -> None:
         """W10-BUG-02: plan check & archive anti-tamper loops skip consumed on_resume steps."""
         from unittest.mock import patch

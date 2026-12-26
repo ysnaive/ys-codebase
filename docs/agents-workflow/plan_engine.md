@@ -15,7 +15,7 @@ related_docs:
   - "./compiler.md"
   - "./coding_pack.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # Axiom-0 計畫狀態機、門禁引擎與儲備排程 (`plan_engine`)
@@ -86,7 +86,7 @@ stateDiagram-v2
 ## 5. 本機焦點、`Recent closed` 指標、`override` 與 `archive`
 
 - **本機顯式焦點（`cache://agents-workflow/active_plan.json`）**：`plan current` 永遠回傳 `EXIT 0`（未綁定輸出 `none`）。除顯式 `-p <plan>`（不改寫快取）外，操作指令嚴格讀取本機焦點、絕不盲猜目錄。
-- **`aw plan status` 與 `Recent closed` 指標**：列示全部頂層計畫與 `sub_XX` 子計畫狀態框（`[ACTIVE]`、`[PAUSED]`、`[IDLE]`、`[CLOSED]`）。當工作區**存在 0 筆開放中（非 `CLOSED`）計畫**但尚有未封存之 `CLOSED` 頂層計畫時，`PlanStatusOutput.recent_closed` 自動計算最近一筆已結案頂層計畫並解析其摘要指標檔（優先序：`P07_walkthrough.md` $\to$ 最後一筆非 `aw.close` 步階之 `.md` 產物 $\to$ `plan.md`）。
+- **`aw plan status` 與 `Recent closed` 指標**：列示全部頂層計畫與 `sub_XX` 子計畫狀態框（`[ACTIVE]`、`[PAUSED]`、`[IDLE]`、`[CLOSED]`）；子計畫列以縮排樹狀符號（`├─`/`└─`）省略父計畫目錄前綴以提升可讀性，頂部 `Active plan:` 與 `PlanStatusOutput.active_plan` 仍保留完整相對路徑。當工作區**存在 0 筆開放中（非 `CLOSED`）計畫**但尚有未封存之 `CLOSED` 頂層計畫時，`PlanStatusOutput.recent_closed` 自動計算最近一筆已結案頂層計畫並解析其摘要指標檔（優先序：`P07_walkthrough.md` $\to$ 最後一筆非 `aw.close` 步階之 `.md` 產物 $\to$ `plan.md`）。
 - **`plan override`（`[GATED]`）**：二元人工干預——必填 `--skip`（標記 `[-]`，可搭配 `--step` 指定實例）或 `--truncate`（截除當前前沿與後方全部尾巴步階），並強制填寫 `-m "<理由>"`（見 [DESIGN_NOTES.md](./DESIGN_NOTES.md) `DN-03`）。
 - **`plan archive <selector>`（`[CONDITIONAL]`）**：僅接受頂層計畫選擇器（指涉子計畫直接拒絕）；強制確認母計畫與全部 `sub_XX` 子計畫均為 `CLOSED` 且通過終局防偽重驗，清理殘留 `handoff.md`、寫入 `ARCHIVE` 審計列，經 `write_bytes_through_readonly` 搬移至 `workflow.archived://<plan_rel>`（失敗時自動清理殘留目標），若焦點指向該案或其子計畫則清空為 `none` 並發送 `AW_PLAN_ARCHIVED_EVENT`。
 - **`plan search <query>`（`[SAFE]`）**：支援跨活躍與封存計畫（含平鋪與歷史 `YYYY/MM` 目錄）全文檢索與 `--dr` 決策紀錄過濾。

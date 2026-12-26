@@ -43,34 +43,22 @@ from core.filesystem.fs import (
     resolve_contained_subpath,
     try_resolve_contained_subpath,
 )
+import core.foundation as _fnd
 from core.foundation import (
     CancellationToken,
-    DailyEventRecord,
     DataclassCodec,
     ErrorCode,
     ErrorDetail,
-    ExecutionTraceRecord,
-    FlightLogConfig,
-    FlightLogRouter,
     HostPath,
     IS_WINDOWS,
     JsonObject,
     JsonValue,
     LogLevel,
-    MemoryTrackingGuard,
     ModuleId,
     MutableJsonObject,
-    ProfilerNodeSnapshot,
-    ProfilerSession,
     SemVer4,
-    SignalWakeupGuard,
     YscbError,
     guard_standard_streams,
-    is_test_sandbox_active,
-    read_process_rss_kb,
-    redact_cli_args,
-    redact_sensitive_value,
-    render_profiler_tree,
     require_pure_bool,
     require_pure_int,
     safe_exception_summary,
@@ -774,7 +762,7 @@ def _load_cli_flight_log_config(
     yscb_root: HostPath,
     *,
     core_doc: Optional[Mapping[str, JsonValue]] = None,
-) -> FlightLogConfig:
+) -> _fnd.FlightLogConfig:
     """入host_dir、yscb_root與可選預載core_doc -> 讀取core.observability解碼FlightLogConfig，異常回退預設值 -> 回FlightLogConfig。"""
     raw_obs: JsonValue = None
     if core_doc is not None:
@@ -784,13 +772,13 @@ def _load_cli_flight_log_config(
             store = _cfg.ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
             raw_obs = store.get_module_value(CORE_MODULE_ID, "observability", default=None)
         except (OSError, ValueError, YscbError):
-            return FlightLogConfig()
+            return _fnd.FlightLogConfig()
     if isinstance(raw_obs, Mapping):
         try:
-            return DataclassCodec.decode(FlightLogConfig, raw_obs)
+            return DataclassCodec.decode(_fnd.FlightLogConfig, raw_obs)
         except (ValueError, TypeError, KeyError, YscbError):
-            return FlightLogConfig()
-    return FlightLogConfig()
+            return _fnd.FlightLogConfig()
+    return _fnd.FlightLogConfig()
 
 
 def _open_cli_flight_router(
@@ -798,14 +786,14 @@ def _open_cli_flight_router(
     yscb_root: HostPath,
     env_map: Mapping[str, str],
     *,
-    config: FlightLogConfig,
-) -> Optional[FlightLogRouter]:
+    config: _fnd.FlightLogConfig,
+) -> Optional[_fnd.FlightLogRouter]:
     """入雙根、環境映射與FlightLogConfig -> 確認工作區已初始化後建立指向.cache/logs之FlightLogRouter -> 回路由器或None。"""
     if not _is_initialized_workspace(host_dir, yscb_root):
         return None
     try:
         logs_root = resolve_contained_subpath(yscb_root, DEFAULT_CACHE_DIRNAME, "logs")
-        return FlightLogRouter(logs_root, config=config, env=env_map)
+        return _fnd.FlightLogRouter(logs_root, config=config, env=env_map)
     except (OSError, ValueError, YscbError):
         return None
 
@@ -826,7 +814,7 @@ _INLINE_QUOTED_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"(?i)(\btoken\s+['
 
 def _scrub_log_text(text: str, *, raw_approve_token: Optional[str] = None) -> str:
     """入原始字串與選配approve權杖 -> 套用通用機密遮罩並抹除行內--approve與引號權杖明文（無I/O） -> 回脫敏字串。"""
-    redacted = redact_sensitive_value(text)
+    redacted = _fnd.redact_sensitive_value(text)
     out = redacted if isinstance(redacted, str) else text
     out = _INLINE_APPROVE_FLAG_RE.sub(r"\1[REDACTED]", out)
     out = _INLINE_QUOTED_TOKEN_RE.sub(r"\1[REDACTED]\3", out)
@@ -846,7 +834,7 @@ def _redacted_error_detail_dict(
     if err is None:
         return None
     raw = DataclassCodec.encode_object(err)
-    redacted = redact_sensitive_value(raw)
+    redacted = _fnd.redact_sensitive_value(raw)
     if not isinstance(redacted, Mapping):
         return None
     cleaned: dict[str, JsonValue] = dict(redacted)
@@ -859,13 +847,13 @@ def _redacted_error_detail_dict(
 
 def _collect_dispatched_tasks_from_tree(
     primary_task_id: str,
-    snap: Optional[ProfilerNodeSnapshot],
+    snap: Optional[_fnd.ProfilerNodeSnapshot],
 ) -> tuple[str, ...]:
     """入主任務ID與選配ProfilerNodeSnapshot -> 深度優先掃描剖析樹提取所有實際派發之子任務名稱保序去重 -> 回任務名元組。"""
     seen: list[str] = [primary_task_id]
     if snap is None:
         return tuple(seen)
-    stack: list[tuple[Optional[str], ProfilerNodeSnapshot]] = [(None, snap)]
+    stack: list[tuple[Optional[str], _fnd.ProfilerNodeSnapshot]] = [(None, snap)]
     while stack:
         parent_name, node = stack.pop()
         if parent_name in ("Task", "WorkerStep") and "." in node.name and node.name not in seen:
@@ -942,7 +930,7 @@ def _record_pre_dispatch_failure(
         mod_name = task_id_str.split(".", 1)[0] if "." in task_id_str else "core"
         pid = os.getpid()
         router.record_daily(
-            DailyEventRecord(
+            _fnd.DailyEventRecord(
                 ts_utc=ts_utc,
                 epoch_ms=epoch_ms,
                 kind="IN",
@@ -957,7 +945,7 @@ def _record_pre_dispatch_failure(
             )
         )
         router.record_daily(
-            DailyEventRecord(
+            _fnd.DailyEventRecord(
                 ts_utc=ts_utc,
                 epoch_ms=epoch_ms,
                 kind="OUT",
@@ -975,21 +963,21 @@ def _record_pre_dispatch_failure(
             )
         )
         router.record_perf(
-            ExecutionTraceRecord(
+            _fnd.ExecutionTraceRecord(
                 ts_utc=ts_utc,
                 epoch_ms=epoch_ms,
                 trace_id=trace_id,
                 daemon_boot_id="",
                 pid=pid,
                 task_id=task_id_str,
-                args=redact_cli_args(argv_tuple),
+                args=_fnd.redact_cli_args(argv_tuple),
                 caller_mode=caller_mode_str,
                 caller_cwd=str(caller_cwd),
                 executed_hot=False,
                 exit_code=exit_code,
                 ok=False,
                 duration_ms=dur_ms,
-                rss_kb=read_process_rss_kb(),
+                rss_kb=_fnd.read_process_rss_kb(),
                 rss_delta_kb=0,
                 mem_tracked=False,
                 dispatched_tasks=(task_id_str,),
@@ -1032,7 +1020,7 @@ def _maybe_emit_update_notice(
     suppress: bool,
 ) -> None:
     """入雙根、環境映射、stderr流與抑制旗標 -> 非抑制且工作區就緒時按12小時週期檢查更新並輸出提示至stderr -> 回None。"""
-    if suppress or is_test_sandbox_active(env_map):
+    if suppress or _fnd.is_test_sandbox_active(env_map):
         return
     if _lookup_env_case_insensitive(env_map, "YSCB_OFFLINE").lower() in _TRUTHY_ENV_VALUES:
         return
@@ -1497,11 +1485,11 @@ def main(
     trace_id = uuid.uuid4().hex
     flight_cfg = _load_cli_flight_log_config(host_dir, yscb_root, core_doc=sec_policy.core_doc)
     flight_router = _open_cli_flight_router(host_dir, yscb_root, env_map, config=flight_cfg)
-    root_profiler = ProfilerSession(root_name=task_entry.task_id.value, track_memory=eff_profile_mem)
+    root_profiler = _fnd.ProfilerSession(root_name=task_entry.task_id.value, track_memory=eff_profile_mem)
     if boot_start_ns is not None:
         launcher_ms = round(max(0.0, (cli_entry_ns - boot_start_ns) / 1_000_000.0), 4)
         root_profiler.merge_subtree(
-            ProfilerNodeSnapshot(
+            _fnd.ProfilerNodeSnapshot(
                 name="Launcher",
                 self_ms=launcher_ms,
                 total_ms=launcher_ms,
@@ -1510,12 +1498,12 @@ def main(
             mount_path="Bootstrap",
         )
     flight_enabled = flight_router is not None and flight_router.enabled
-    rss_before = read_process_rss_kb() if flight_enabled else 0
+    rss_before = _fnd.read_process_rss_kb() if flight_enabled else 0
     initial_boot_id = _read_live_daemon_boot_id(yscb_root) if (flight_enabled and not flags.force_cold) else ""
     if flight_enabled and flight_router is not None:
         in_ts, in_ms = _now_utc_and_epoch_ms()
         flight_router.record_daily(
-            DailyEventRecord(
+            _fnd.DailyEventRecord(
                 ts_utc=in_ts,
                 epoch_ms=in_ms,
                 kind="IN",
@@ -1540,7 +1528,7 @@ def main(
     session_closed = False
     emitted_ready = False
     try:
-        with MemoryTrackingGuard(eff_profile_mem):
+        with _fnd.MemoryTrackingGuard(eff_profile_mem):
             with root_profiler.scope("Bootstrap/OpenSession"):
                 session = eff_factory(host_dir, yscb_root, flags.force_cold)
                 if isinstance(session, FastHotCliSession):
@@ -1607,7 +1595,7 @@ def main(
                 progress_renderer.start()
                 try:
                     if install_signal_guard and threading.current_thread() is threading.main_thread():
-                        sig_guard = SignalWakeupGuard(
+                        sig_guard = _fnd.SignalWakeupGuard(
                             _CLI_CANCEL_SIGNALS,
                             lambda: cancel_token.cancel(reason="Signal interrupt"),
                         )
@@ -1834,7 +1822,7 @@ def main(
 
         snap = root_profiler.snapshot()
         duration_ms = round(max(0.0, (time.perf_counter_ns() - cli_entry_ns) / 1_000_000.0), 4)
-        rss_after = read_process_rss_kb() if flight_enabled else 0
+        rss_after = _fnd.read_process_rss_kb() if flight_enabled else 0
         if not outcome.executed_hot or not flight_enabled:
             eff_boot_id = ""
         elif initial_boot_id and not task_entry.task_id.value.startswith("core.daemon"):
@@ -1850,7 +1838,7 @@ def main(
             if flight_router is not None and flight_router.enabled:
                 out_ts, out_ms = _now_utc_and_epoch_ms()
                 flight_router.record_daily(
-                    DailyEventRecord(
+                    _fnd.DailyEventRecord(
                         ts_utc=out_ts,
                         epoch_ms=out_ms,
                         kind="OUT",
@@ -1872,14 +1860,14 @@ def main(
                     )
                 )
                 flight_router.record_perf(
-                    ExecutionTraceRecord(
+                    _fnd.ExecutionTraceRecord(
                         ts_utc=out_ts,
                         epoch_ms=out_ms,
                         trace_id=trace_id,
                         daemon_boot_id=eff_boot_id,
                         pid=os.getpid(),
                         task_id=task_entry.task_id.value,
-                        args=redact_cli_args(argv_tup),
+                        args=_fnd.redact_cli_args(argv_tup),
                         caller_mode=caller_env.mode.value,
                         caller_cwd=str(eff_cwd),
                         executed_hot=outcome.executed_hot,
@@ -1912,7 +1900,7 @@ def main(
             if flight_router is not None:
                 flight_router.close()
         if show_profile_stderr:
-            _safe_write_cli_stream(eff_err, render_profiler_tree(snap, include_mem=eff_profile_mem) + "\n")
+            _safe_write_cli_stream(eff_err, _fnd.render_profiler_tree(snap, include_mem=eff_profile_mem) + "\n")
 
     scanned_offline: Optional[bool] = None
     for tok in argv_tup[:dd_stop]:

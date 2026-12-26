@@ -314,19 +314,3 @@ def detect_caller_environment(
         return CallerEnvironment(CallerMode.NON_TTY, None, stdin_tty, stdout_tty)
 
     return CallerEnvironment(CallerMode.HUMAN_TTY, None, stdin_tty, stdout_tty)
-
-
-def detect_caller_mode(
-    *,
-    env: Optional[Mapping[str, str]] = None,
-    stdin_stream: Optional[CliInputStream] = None,
-    stdout_stream: Optional[CliOutputStream] = None,
-    extra_agent_env_prefixes: Sequence[str] = (),
-) -> CallerMode:
-    """入選配環境映射、輸入輸出流與擴充前綴 -> 委派detect_caller_environment解析並提取最終CallerMode枚舉 -> 回CallerMode。"""
-    return detect_caller_environment(
-        env=env,
-        stdin_stream=stdin_stream,
-        stdout_stream=stdout_stream,
-        extra_agent_env_prefixes=extra_agent_env_prefixes,
-    ).mode

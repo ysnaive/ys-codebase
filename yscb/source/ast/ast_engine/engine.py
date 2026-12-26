@@ -338,6 +338,15 @@ def _query_nodes_from_snapshot(
         ph = ",".join("?" for _ in norm_kinds)
         where_parts.append(f"s.kind IN ({ph})")
         params.extend(norm_kinds)
+    norm_names = tuple(dict.fromkeys(n.strip() for n in req.names if n and n.strip()))
+    chunked_names: Optional[tuple[str, ...]] = None
+    if norm_names:
+        if chunked_files is None and len(params) + len(norm_names) <= SQLITE_IN_CHUNK_SIZE:
+            ph = ",".join("?" for _ in norm_names)
+            where_parts.append(f"s.name IN ({ph})")
+            params.extend(norm_names)
+        else:
+            chunked_names = norm_names
     vis_clause, vis_params = _visibility_sql(req.visibility)
     if vis_clause:
         where_parts.append(vis_clause.removeprefix(" AND "))
@@ -372,23 +381,49 @@ def _query_nodes_from_snapshot(
     order_sql = " ORDER BY s.file_path, s.start_line, s.start_byte, s.symbol_id"
 
     def _query_all_rows() -> list[Sequence[object]]:
-        if chunked_files is None:
+        if chunked_files is None and chunked_names is None:
             return list(
                 reader.query_all(
                     f"SELECT {SYMBOL_SELECT_COLS} FROM {from_sql} WHERE {where_sql}{order_sql}",
                     tuple(params),
                 )
             )
-        chunk_sz = max(1, SQLITE_IN_CHUNK_SIZE - len(params))
         acc: list[Sequence[object]] = []
-        for f_chunk in iter_chunks(chunked_files, chunk_sz):
-            c_ph = ",".join("?" for _ in f_chunk)
-            acc.extend(
-                reader.query_all(
-                    f"SELECT {SYMBOL_SELECT_COLS} FROM {from_sql} WHERE {where_sql} AND s.file_path IN ({c_ph})",
-                    (*params, *f_chunk),
+        if chunked_files is not None and chunked_names is None:
+            chunk_sz = max(1, SQLITE_IN_CHUNK_SIZE - len(params))
+            for f_chunk in iter_chunks(chunked_files, chunk_sz):
+                c_ph = ",".join("?" for _ in f_chunk)
+                acc.extend(
+                    reader.query_all(
+                        f"SELECT {SYMBOL_SELECT_COLS} FROM {from_sql} WHERE {where_sql} AND s.file_path IN ({c_ph})",
+                        (*params, *f_chunk),
+                    )
                 )
-            )
+        elif chunked_files is None and chunked_names is not None:
+            chunk_sz = max(1, SQLITE_IN_CHUNK_SIZE - len(params))
+            for n_chunk in iter_chunks(chunked_names, chunk_sz):
+                n_ph = ",".join("?" for _ in n_chunk)
+                acc.extend(
+                    reader.query_all(
+                        f"SELECT {SYMBOL_SELECT_COLS} FROM {from_sql} WHERE {where_sql} AND s.name IN ({n_ph})",
+                        (*params, *n_chunk),
+                    )
+                )
+        elif chunked_files is not None and chunked_names is not None:
+            avail = max(2, SQLITE_IN_CHUNK_SIZE - len(params))
+            f_sz = max(1, avail // 2)
+            n_sz = max(1, avail - f_sz)
+            for f_chunk in iter_chunks(chunked_files, f_sz):
+                f_ph = ",".join("?" for _ in f_chunk)
+                for n_chunk in iter_chunks(chunked_names, n_sz):
+                    n_ph = ",".join("?" for _ in n_chunk)
+                    acc.extend(
+                        reader.query_all(
+                            f"SELECT {SYMBOL_SELECT_COLS} FROM {from_sql} "
+                            f"WHERE {where_sql} AND s.file_path IN ({f_ph}) AND s.name IN ({n_ph})",
+                            (*params, *f_chunk, *n_chunk),
+                        )
+                    )
         acc.sort(key=lambda r: (str(r[15]), int(str(r[8])), int(str(r[6])), str(r[0])))
         return acc
 
@@ -423,7 +458,7 @@ def _query_nodes_from_snapshot(
         paged_notes = tuple((pid, txt) for pid, txt in collapsed_notes if pid in paged_ids)
         return (total, paged, file_counts, file_warnings, paged_notes)
 
-    if chunked_files is not None:
+    if chunked_files is not None or chunked_names is not None:
         all_rows = _query_all_rows()
         total = len(all_rows)
         off = max(0, req.offset)

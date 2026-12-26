@@ -8,7 +8,8 @@ from __future__ import annotations
 import locale
 from typing import Final, Optional, Protocol, Sequence
 
-from core.foundation import JsonValue, ModuleId, YscbError, read_host_locale_env
+import core.foundation as _fnd
+from core.foundation import JsonValue, ModuleId, YscbError
 
 _LOC_CORE_ID: Final[ModuleId] = ModuleId("core")
 
@@ -61,7 +62,7 @@ def _cfg_decompose_bcp47_tag(raw_tag: str) -> tuple[str, ...]:
 
 def _cfg_detect_os_locale_tokens() -> Optional[tuple[str, ...]]:
     """無參偵測宿主 OS 語系（LC_ALL -> LC_MESSAGES -> LANG -> locale.getlocale）-> 回 BCP-47 展開鏈或 None。"""
-    raw_os: Optional[str] = read_host_locale_env()
+    raw_os: Optional[str] = _fnd.read_host_locale_env()
     if raw_os is None:
         try:
             loc_code, _enc = locale.getlocale()

@@ -49,13 +49,8 @@ from core.metadata.config import (
     SnapshotVault,
 )
 from core.metadata.contributes import ContributesAggregator
-from core.packaging.env import (
-    EnvGarbageCollector,
-    EnvHealthProbe,
-    EnvSpec,
-    ImmutableVenvPool,
-)
-from core.packaging.installer import OfflinePackageEngine
+import core.packaging.env as _env
+import core.packaging.installer as _installer
 from core.surface.sdk import (
     Arg,
     ExitCodeProvider,
@@ -177,22 +172,22 @@ class SystemKernelPort(Protocol):
         ...
 
     @property
-    def env_pool(self) -> ImmutableVenvPool:
+    def env_pool(self) -> _env.ImmutableVenvPool:
         """入self->取環境池->回ImmutableVenvPool"""
         ...
 
     @property
-    def env_probe(self) -> EnvHealthProbe:
+    def env_probe(self) -> _env.EnvHealthProbe:
         """入self->取環境探針->回EnvHealthProbe"""
         ...
 
     @property
-    def env_gc(self) -> EnvGarbageCollector:
+    def env_gc(self) -> _env.EnvGarbageCollector:
         """入self->取環境回收->回EnvGarbageCollector"""
         ...
 
     @property
-    def package_engine(self) -> OfflinePackageEngine:
+    def package_engine(self) -> _installer.OfflinePackageEngine:
         """入self->取套件引擎->回OfflinePackageEngine"""
         ...
 
@@ -293,7 +288,7 @@ class SystemKernelPort(Protocol):
         """入self->同步忽略唯讀->回JsonObject"""
         ...
 
-    def collect_active_env_specs(self) -> tuple[EnvSpec, ...]:
+    def collect_active_env_specs(self) -> tuple[_env.EnvSpec, ...]:
         """入self->收活躍環境->回EnvSpec元組"""
         ...
 

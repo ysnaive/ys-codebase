@@ -18,7 +18,6 @@ from dev.testing import (
 
 import yscb.agents_workflow.sdk as aw_sdk
 
-from agents_workflow._byte_patch import ByteEdit, apply_byte_edits
 from agents_workflow.affix import normalize_affix_token, resolve_effective_skill_names
 from agents_workflow.builtins_macros import (
     BuiltinMacroContext,
@@ -38,26 +37,7 @@ from agents_workflow.packaging_cli import CompileCliInput, CompileCliOutput
 
 
 class TestAwFoundationPrimitives(LogicalTestFixture):
-    """Pure logic tests for _byte_patch, frontmatter, affix, and extract_active_requirement_ids."""
-
-    def test_byte_patch_and_error_guards(self) -> None:
-        src = b"alpha beta gamma"
-        out = apply_byte_edits(
-            src,
-            (
-                ByteEdit(6, 10, b"BETA"),
-                ByteEdit(0, 5, b"ALPHA"),
-                ByteEdit(16, 16, b"!"),
-            ),
-        )
-        self.assertEqual(out, b"ALPHA BETA gamma!")
-        self.assertEqual(apply_byte_edits(src, ()), src)
-        with self.assertRaises(ValueError):
-            apply_byte_edits(src, (ByteEdit(0, 6, b"x"), ByteEdit(5, 8, b"y")))
-        with self.assertRaises(ValueError):
-            apply_byte_edits(src, (ByteEdit(2, 2, b"a"), ByteEdit(2, 2, b"b")))
-        with self.assertRaises(ValueError):
-            apply_byte_edits(src, (ByteEdit(0, 99, b"x"),))
+    """Pure logic tests for frontmatter, affix, and extract_active_requirement_ids."""
 
     def test_frontmatter_parse_duplicate_reject_and_rewrite(self) -> None:
         raw = (

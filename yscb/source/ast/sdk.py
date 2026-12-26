@@ -1016,6 +1016,7 @@ class SyncOutput(HumanRenderable):
     total_symbols: int
     total_edges: int
     elapsed_ms: float
+    scanned_spaces: tuple[str, ...] = ()
 
     def render_text(self) -> str:
         return (
@@ -1085,6 +1086,7 @@ class QueryNodesInput:
     spaces: Annotated[tuple[str, ...], Option(short="s", summary="Filter by space IDs")] = ()
     languages: Annotated[tuple[str, ...], Option(short="l", summary="Filter by language IDs")] = ()
     kinds: Annotated[tuple[str, ...], Option(short="k", summary="Filter by symbol kinds")] = ()
+    names: Annotated[tuple[str, ...], Option(summary="Filter by exact symbol name(s)")] = ()
     visibility: Annotated[Optional[VisibilityFilter], Option(short="v", summary="Filter by visibility")] = None
     orphans_only: Annotated[
         bool,

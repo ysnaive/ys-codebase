@@ -16,7 +16,7 @@ related_docs:
   - "./README.md"
   - "./DESIGN_NOTES.md"
   - "../ast/README.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # 文檔靜態治理、詞典引擎與同步門禁機制
@@ -59,7 +59,7 @@ last_updated: "2026-12-25"
 flowchart TD
     A["載入目標 managed_docs 與預擷取 doc_refs_json"] --> B["過濾 deprecated/archived 與解析 source_paths/related_docs/backtick/link"]
     B --> C["收集顯式 #Symbol 錨點檔案與 source_paths 綁定檔案"]
-    C --> D["256 檔批次呼叫 AST_QUERY_NODES_REF 預熱檔案符號快取"]
+    C --> D["256 檔批次呼叫 AST_QUERY_NODES_REF (含 names 下推) 預熱檔案符號快取"]
     D --> E["計算各檔 D4 綁定自有型別 (單檔全型別 + 目錄唯一同名型別)"]
     E --> F["64 種子批次呼叫 AST_TRAVERSE_EDGES_REF (INHERITS/IMPLEMENTS/MERGES_WITH, depth<=8)"]
     F --> G["補查祖先型別所在檔案之符號快取"]
@@ -91,7 +91,7 @@ flowchart TD
 ### 4.2 空間解析、增量同步與背景事件管線
 
 1. **零預設空間交集解析 (`spaces.py`)**：`resolve_effective_spaces` 將 `contributes.knowledge-db.spaces` 經 `normalize_space_key` 正規化（如 `docs` $\to$ `/docs`）後，與 `ctx.spaces.list_spaces()` 存活空間做交集（支援完整空間鍵或 `/name` 聯集鍵），未註冊空間靜默略過。
-2. **內容雜湊跳過與批次 L0 解析 (`coordinator.py`)**：僅對 `space_gen` 變動或 `full_rebuild` 的空間列舉 `.md` / `.markdown`，先比對正規化文本之 8-byte `blake2b` `content_hash`：內容未變但所屬空間集合改變時僅更新 `file_spaces`；內容異動檔才以 128 檔為一批（`_PARSE_BATCH_SIZE = 128`）呼叫 `AST_PARSE_FILES_REF(include_parts=False)` 擷取 `EdgeKind.REFERENCES` 邊並透過 `doc_classifier` 分流寫入。
+2. **內容雜湊跳過、精確掃描去重與批次 L0 解析 (`coordinator.py`)**：若本輪已觸發前置 `ast.sync`，僅對 `sp.space_id` 精確命中 `SyncOutput.scanned_spaces` 之空間略過重複 `ctx.spaces.scan`（不跨 union/owned 推斷，避免不同 `target_key` 世代漏掃）；僅對 `space_gen` 變動或 `full_rebuild` 的空間列舉 `.md` / `.markdown`，先比對正規化文本之 8-byte `blake2b` `content_hash`：內容未變但所屬空間集合改變時僅更新 `file_spaces`；內容異動檔才以 128 檔為一批（`_PARSE_BATCH_SIZE = 128`）呼叫 `AST_PARSE_FILES_REF(include_parts=False)` 擷取 `EdgeKind.REFERENCES` 邊並透過 `doc_classifier` 分流寫入。
 3. **多空間引用計數清除 (`clean_space`)**：清除單一空間時僅刪除該 `space_id` 對應的 `file_spaces` 列，再以 `NOT EXISTS (SELECT 1 FROM file_spaces ...)` 回收已無任何空間引用的 `managed_docs` / `unmanaged_docs` 列，並歸零 `space_gen:<space_id>`、`acked_ast_gen`、`last_docs_check_gen` 與 `last_docs_check_sig`。
 4. **背景兩段事件同步 (`module_entry.py`)**：`bg_sync`（`DAEMON_ONLY`、零鎖）訂閱 `AST_INDEX_UPDATED_EVENT` 並透過 `_fold_ast_events` 僅保留 `.md`/`.markdown` 異動與空間清除事件；確認命中已追蹤空間且具實質異動後，再派發持 `kdb:db` 鎖的 `bg_sync_exec` 執行 `sync_docs_workspace(scan_spaces=False, sync_ast=False)`。
 
