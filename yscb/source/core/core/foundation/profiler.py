@@ -28,7 +28,7 @@ import threading
 import time
 import tracemalloc
 from types import MappingProxyType
-from typing import Final, Mapping, Optional, Protocol, Sequence, cast
+from typing import Callable, Final, Mapping, Optional, Protocol, Sequence, cast
 
 from core.foundation.errors import ErrorCode, YscbError, sanitize_utf8_text
 from core.foundation.observability import LogLevel, LogRotator, _is_symlink_path
@@ -1796,8 +1796,7 @@ class FlightLogRouter:
         self._rotator_dates: dict[str, str] = {}
         self._closed = False
         self._daemon_pruned = False
-        self._last_daily_prune_date = ""
-        self._last_perf_prune_date = ""
+        self._last_prune_dates: dict[str, str] = {}
 
     @property
     def enabled(self) -> bool:
@@ -1887,6 +1886,36 @@ class FlightLogRouter:
         except (OSError, YscbError, ValueError):
             return
 
+    def _append_dated_jsonl(
+        self,
+        channel: str,
+        eff_date: str,
+        path_fn: Callable[[], HostPath],
+        payload: MutableJsonObject,
+    ) -> None:
+        """入通道鍵、日期、路徑供應器與負載 -> 持鎖寫入當日JSONL並跨日清理過期檔（失敗fail-open） -> 回None。"""
+        try:
+            with self._lock:
+                if self._closed:
+                    return
+                if self._rotator_dates.get(channel) == eff_date and channel in self._rotators:
+                    target, rot = self._rotators[channel]
+                else:
+                    target = path_fn()
+                    rot = self._get_rotator_locked(channel, target)
+                    self._rotator_dates[channel] = eff_date
+                rot.append_jsonl(payload)
+                if self._last_prune_dates.get(channel) != eff_date:
+                    self._last_prune_dates[channel] = eff_date
+                    _prune_dated_dir(
+                        self._logs_root,
+                        target.path.parent,
+                        ref_date_str=eff_date,
+                        retention_days=self._config.retention_days,
+                    )
+        except (OSError, YscbError, ValueError):
+            return
+
     def record_daily(self, entry: DailyEventRecord) -> None:
         """輸入前提：`entry` 必須為 `DailyEventRecord` 實例。核心轉換與 I/O：對 `fields` 與 `message` 執行機密脫敏後寫入當日 `daily` JSONL，每跨新日期自動執行一次過期日誌清理；I/O 異常 fail-open 吞沒。回傳保證與拋錯條件：回傳 `None`；僅當 `entry` 型別錯誤時拋出 `ValueError`。"""
         if not isinstance(entry, DailyEventRecord):
@@ -1913,27 +1942,7 @@ class FlightLogRouter:
             "message": redacted_msg if isinstance(redacted_msg, str) else entry.message,
             "fields": redacted_fields if isinstance(redacted_fields, Mapping) else {},
         }
-        try:
-            with self._lock:
-                if self._closed:
-                    return
-                if self._rotator_dates.get("daily") == eff_date and "daily" in self._rotators:
-                    target, rot = self._rotators["daily"]
-                else:
-                    target = self.daily_log_path(date_str=eff_date)
-                    rot = self._get_rotator_locked("daily", target)
-                    self._rotator_dates["daily"] = eff_date
-                rot.append_jsonl(payload)
-                if self._last_daily_prune_date != eff_date:
-                    self._last_daily_prune_date = eff_date
-                    _prune_dated_dir(
-                        self._logs_root,
-                        target.path.parent,
-                        ref_date_str=eff_date,
-                        retention_days=self._config.retention_days,
-                    )
-        except (OSError, YscbError, ValueError):
-            return
+        self._append_dated_jsonl("daily", eff_date, lambda: self.daily_log_path(date_str=eff_date), payload)
 
     def record_perf(self, entry: ExecutionTraceRecord) -> None:
         """輸入前提：`entry` 必須為 `ExecutionTraceRecord` 實例。核心轉換與 I/O：對 CLI `args`、`error_detail` 與 `runtime_snapshot` 全面脫敏並編碼 `profiler_tree`，寫入當日 `perf` JSONL 並按日觸發過期清理；I/O 異常 fail-open 吞沒。回傳保證與拋錯條件：回傳 `None`；僅當 `entry` 型別錯誤時拋出 `ValueError`。"""
@@ -1972,27 +1981,7 @@ class FlightLogRouter:
             "error_detail": redacted_err if isinstance(redacted_err, Mapping) else None,
             "runtime_snapshot": redacted_snap if isinstance(redacted_snap, Mapping) else None,
         }
-        try:
-            with self._lock:
-                if self._closed:
-                    return
-                if self._rotator_dates.get("perf") == eff_date and "perf" in self._rotators:
-                    target, rot = self._rotators["perf"]
-                else:
-                    target = self.perf_log_path(date_str=eff_date)
-                    rot = self._get_rotator_locked("perf", target)
-                    self._rotator_dates["perf"] = eff_date
-                rot.append_jsonl(payload)
-                if self._last_perf_prune_date != eff_date:
-                    self._last_perf_prune_date = eff_date
-                    _prune_dated_dir(
-                        self._logs_root,
-                        target.path.parent,
-                        ref_date_str=eff_date,
-                        retention_days=self._config.retention_days,
-                    )
-        except (OSError, YscbError, ValueError):
-            return
+        self._append_dated_jsonl("perf", eff_date, lambda: self.perf_log_path(date_str=eff_date), payload)
 
     def read_recent_perf(
         self,

@@ -3809,3 +3809,104 @@ class TestSurfaceSdk(LogicalTestFixture):
             mock.patch.object(space_sync, "call_ephemeral_daemon_rpc", return_value=None),
         ):
             check(space_sync.notify_dynamic_space_mutation(cache_hp, host_hp, root_hp) is True)
+
+    def test_shared_alias_gated_command_uses_canonical_module_id(self) -> None:
+        """W12-BUG-02: shared-alias GATED command normalizes to canonical module ID for gated_allow_patterns."""
+        import io
+        from unittest import mock
+        from core.surface.cli.entrypoint import main as cli_main
+        from core.surface.cli.index import IndexedTaskEntry, ModuleTasksIndex, TASKS_INDEX_SCHEMA_VERSION
+
+        ws = self.temp_dir / "w12_shared_alias_ws"
+        yscb_root = ws / "yscb"
+        (yscb_root / "config" / "core").mkdir(parents=True, exist_ok=True)
+        (yscb_root / ".cache").mkdir(parents=True, exist_ok=True)
+        (ws / "yscb.config.json").write_text(
+            json.dumps({"yscb_root": "./yscb", "installed_modules": {}}),
+            encoding="utf-8",
+        )
+        (yscb_root / "config" / "core" / "config.project.json").write_text(
+            json.dumps({"security": {"gated_allow_patterns": ["^alpha deploy$"]}}),
+            encoding="utf-8",
+        )
+        alpha_idx = ModuleTasksIndex(
+            module_id=ModuleId("alpha"),
+            module_aliases=("aw",),
+            description="Alpha",
+            tasks=(
+                IndexedTaskEntry(
+                    task_id=TaskId("alpha.deploy"),
+                    command_path=("deploy",),
+                    aliases=(),
+                    exposure=TaskExposure.CLI_AND_SDK,
+                    dispatch_mode=DispatchMode.COLD_ONLY,
+                    security_tier=SecurityTier.GATED,
+                    summary="Deploy alpha",
+                    usage_pros=(),
+                    usage_cons=(),
+                    interactive_tty=False,
+                ),
+            ),
+            schema_version=TASKS_INDEX_SCHEMA_VERSION,
+        )
+        beta_idx = ModuleTasksIndex(
+            module_id=ModuleId("beta"),
+            module_aliases=("aw",),
+            description="Beta",
+            tasks=(
+                IndexedTaskEntry(
+                    task_id=TaskId("beta.other"),
+                    command_path=("other",),
+                    aliases=(),
+                    exposure=TaskExposure.CLI_AND_SDK,
+                    dispatch_mode=DispatchMode.COLD_ONLY,
+                    security_tier=SecurityTier.SAFE,
+                    summary="Other",
+                    usage_pros=(),
+                    usage_cons=(),
+                    interactive_tty=False,
+                ),
+            ),
+            schema_version=TASKS_INDEX_SCHEMA_VERSION,
+        )
+        invoked: list[str] = []
+
+        class _StubDispatcher:
+            def invoke(self, req: object, **_kw: object) -> TaskOutcome[object]:
+                invoked.append(str(req.task_id))  # type: ignore[attr-defined]
+                return TaskOutcome(ok=True, value={"ok": True})
+
+        class _StubSession:
+            dispatcher = _StubDispatcher()
+            config_store = None
+
+            def apply_caller_dialect(self, *_a: object, **_kw: object) -> None:
+                return None
+
+            def resolve_task_presentation(self, *_a: object, **_kw: object) -> tuple[None, None]:
+                return (None, None)
+
+            def has_deferred_daemon(self) -> bool:
+                return False
+
+            def consume_post_close_exit_code(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with mock.patch(
+            "core.surface.cli.entrypoint.WorkspaceTasksIndexCache.load_all",
+            return_value=(alpha_idx, beta_idx),
+        ):
+            rc = cli_main(
+                ["aw", "deploy", "--json"],
+                host_dir=HostPath(ws),
+                yscb_root=HostPath(yscb_root),
+                caller_cwd=HostPath(ws),
+                kernel_factory=lambda _h, _r, _c: _StubSession(),  # type: ignore[arg-type,return-value]
+                stdout_stream=out_buf,
+                stderr_stream=err_buf,
+            )
+        check(rc == 0 and invoked == ["alpha.deploy"], f"Shared-alias GATED command failed allowlist: rc={rc} invoked={invoked} out={out_buf.getvalue()} err={err_buf.getvalue()}")

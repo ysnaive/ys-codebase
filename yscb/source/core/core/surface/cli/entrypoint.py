@@ -1394,8 +1394,13 @@ def main(
         canonical_cmd: Optional[str] = None
         eff_allow_pats: tuple[str, ...] = ()
         if task_entry.security_tier == SecurityTier.GATED:
+            canon_task_path = (
+                task_entry.command_path
+                if task_entry.task_id.module_id == CORE_MODULE_ID
+                else (task_entry.task_id.module_id.value, *task_entry.command_path)
+            )
             canonical_cmd = format_canonical_cli_command(
-                route.node.canonical_path,
+                canon_task_path,
                 task_entry,
                 route.normalized_input,
             )

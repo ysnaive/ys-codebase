@@ -738,6 +738,37 @@ def _restore_contained_dir_from_backup(
                     pass
 
 
+def _restore_storage_local_backups(
+    yscb_root: HostPath,
+    guard_dir: HostPath,
+    backups: Mapping[ModuleId, bool],
+    next_seq: Callable[[], int],
+) -> Optional[BaseException]:
+    """入雙根、備份表與序號產生器->逐一還原storage.local/<mod>並累積首錯->回首個例外或None"""
+    first_err: Optional[BaseException] = None
+    for mod_id, existed in backups.items():
+        try:
+            live_mod_hp = resolve_contained_subpath(yscb_root, "storage.local", mod_id.value)
+            bak_mod_hp = (
+                resolve_contained_subpath(guard_dir, "storage_local", mod_id.value)
+                if existed
+                else None
+            )
+            _restore_contained_dir_from_backup(
+                yscb_root=yscb_root,
+                live_hp=live_mod_hp,
+                bak_area=bak_mod_hp,
+                tag=f"stloc_{mod_id.value}",
+                seq=next_seq(),
+                private_mode=True,
+                private_parent=True,
+            )
+        except BaseException as st_exc:
+            if first_err is None:
+                first_err = st_exc
+    return first_err
+
+
 def _restore_tx_workspace_guard(
     host_dir: HostPath,
     yscb_root: HostPath,
@@ -760,26 +791,11 @@ def _restore_tx_workspace_guard(
             if first_err is None:
                 first_err = area_exc
 
-    for st_mod_id, st_existed in guard.storage_local_backups.items():
-        try:
-            live_mod_hp = resolve_contained_subpath(yscb_root, "storage.local", st_mod_id.value)
-            bak_mod_hp = (
-                resolve_contained_subpath(guard.guard_dir, "storage_local", st_mod_id.value)
-                if st_existed
-                else None
-            )
-            _restore_contained_dir_from_backup(
-                yscb_root=yscb_root,
-                live_hp=live_mod_hp,
-                bak_area=bak_mod_hp,
-                tag=f"stloc_{st_mod_id.value}",
-                seq=seq,
-                private_mode=True,
-                private_parent=True,
-            )
-        except BaseException as st_exc:
-            if first_err is None:
-                first_err = st_exc
+    st_err = _restore_storage_local_backups(
+        yscb_root, guard.guard_dir, guard.storage_local_backups, lambda: seq
+    )
+    if first_err is None and st_err is not None:
+        first_err = st_err
 
     if restore_host_cfg:
         try:
@@ -1037,26 +1053,11 @@ class OfflinePackageEngine:
                     except BaseException as base_exc:
                         if first_err is None:
                             first_err = base_exc
-                    for mod_id, existed in storage_snaps.items():
-                        try:
-                            live_mod_hp = resolve_contained_subpath(self._yscb_root, "storage.local", mod_id.value)
-                            bak_mod_hp = (
-                                resolve_contained_subpath(guard.guard_dir, "storage_local", mod_id.value)
-                                if existed
-                                else None
-                            )
-                            _restore_contained_dir_from_backup(
-                                yscb_root=self._yscb_root,
-                                live_hp=live_mod_hp,
-                                bak_area=bak_mod_hp,
-                                tag=f"stloc_{mod_id.value}",
-                                seq=self._next_tx_seq(),
-                                private_mode=True,
-                                private_parent=True,
-                            )
-                        except BaseException as st_exc:
-                            if first_err is None:
-                                first_err = st_exc
+                    st_err = _restore_storage_local_backups(
+                        self._yscb_root, guard.guard_dir, storage_snaps, self._next_tx_seq
+                    )
+                    if first_err is None and st_err is not None:
+                        first_err = st_err
                     self._config_store.reload()
                     try:
                         self._reconcile_materialized_modules_from_mirror(strict_errors=True)
@@ -1814,6 +1815,21 @@ class OfflinePackageEngine:
             onboarding_hints=onboarding,
         )
 
+    def _build_noop_report(self, host_cfg: HostConfig) -> DeploymentReport:
+        """入HostConfig->載入已裝manifest組裝無異動DeploymentReport->回DeploymentReport"""
+        cur_mfs = [
+            mf
+            for m, r in host_cfg.installed_modules.items()
+            if (mf := self._read_installed_manifest(m, r.version)) is not None
+        ]
+        return DeploymentReport(
+            installed={},
+            removed=(),
+            transitions=(),
+            env_specs=ImmutableVenvPool.resolve_group_specs(cur_mfs),
+            snapshot_id=None,
+        )
+
     def install(
         self,
         requests: Sequence[PackageRequest],
@@ -1836,18 +1852,7 @@ class OfflinePackageEngine:
         with self._engine_tx_lock(cancel_token):
             host_cfg = self._config_store.load_host_config()
             if not req_tuple:
-                cur_mfs = [
-                    mf
-                    for m, r in host_cfg.installed_modules.items()
-                    if (mf := self._read_installed_manifest(m, r.version)) is not None
-                ]
-                return DeploymentReport(
-                    installed={},
-                    removed=(),
-                    transitions=(),
-                    env_specs=ImmutableVenvPool.resolve_group_specs(cur_mfs),
-                    snapshot_id=None,
-                )
+                return self._build_noop_report(host_cfg)
 
             mirror_journal = _InsMirrorTxJournal(self._yscb_root, self._next_tx_seq())
             snap_id = ""
@@ -1950,18 +1955,7 @@ class OfflinePackageEngine:
                 )
 
             if not targets:
-                cur_mfs = [
-                    mf
-                    for m, v in cur_installed.items()
-                    if (mf := self._read_installed_manifest(m, v)) is not None
-                ]
-                return DeploymentReport(
-                    installed={},
-                    removed=(),
-                    transitions=(),
-                    env_specs=ImmutableVenvPool.resolve_group_specs(cur_mfs),
-                    snapshot_id=None,
-                )
+                return self._build_noop_report(host_cfg)
 
             mirror_journal = _InsMirrorTxJournal(self._yscb_root, self._next_tx_seq())
             snap_id = ""
@@ -1999,18 +1993,7 @@ class OfflinePackageEngine:
                 )
 
                 if not staged_items:
-                    cur_mfs = [
-                        mf
-                        for m, v in cur_installed.items()
-                        if (mf := self._read_installed_manifest(m, v)) is not None
-                    ]
-                    return DeploymentReport(
-                        installed={},
-                        removed=(),
-                        transitions=(),
-                        env_specs=ImmutableVenvPool.resolve_group_specs(cur_mfs),
-                        snapshot_id=None,
-                    )
+                    return self._build_noop_report(host_cfg)
 
                 ordered_items = sorted(
                     staged_items,
@@ -2271,19 +2254,7 @@ class OfflinePackageEngine:
 
         with self._engine_tx_lock():
             if not mod_tuple:
-                host_cfg_empty = self._config_store.load_host_config()
-                cur_mfs = [
-                    mf
-                    for m, r in host_cfg_empty.installed_modules.items()
-                    if (mf := self._read_installed_manifest(m, r.version)) is not None
-                ]
-                return DeploymentReport(
-                    installed={},
-                    removed=(),
-                    transitions=(),
-                    env_specs=ImmutableVenvPool.resolve_group_specs(cur_mfs),
-                    snapshot_id=None,
-                )
+                return self._build_noop_report(self._config_store.load_host_config())
 
             deduped = list(self.validate_remove_targets(mod_tuple, force=force))
             host_cfg = self._config_store.load_host_config()
