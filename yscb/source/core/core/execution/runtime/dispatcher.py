@@ -1947,7 +1947,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         deadline = merge_deadlines(turn_guard.deadline if turn_guard is not None else None, spec_dl)
         session = ActiveTurnSession(
             scope=turn_scope, caller_cancel=cancel_token, prio_handle=PriorityHandle(tagged_req.priority),
-            on_progress=on_progress, root_call_tree_id=prop.call_tree_id or tid, primary_task_id=str(tagged_req.task_id),
+            on_progress=on_progress, root_call_tree_id=prop.call_tree_id or tid,
             inherit_call_tree=bool(
                 prop.call_stack
                 or resolve_active_call_tree_id()
@@ -1955,7 +1955,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 or self._tier0_slots.is_lifecycle_owner_tree(prop.call_tree_id)
             ),
             turn_deadline=turn_guard.deadline if turn_guard is not None else None,
-            effective_deadline=deadline, hot_workspaces=prop.hot_workspaces, cold_shared_workspaces=cold_shared,
+            hot_workspaces=prop.hot_workspaces, cold_shared_workspaces=cold_shared,
         )
         try:
             with self._sessions.managed_session(session):

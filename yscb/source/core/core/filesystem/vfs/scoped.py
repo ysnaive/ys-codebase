@@ -2028,24 +2028,6 @@ class KernelVfs(ScopedVfs):
         """接收非根 URI、`data: bytes` 與可選 `executable` → 以 `force_tunnel=True` 經 `_write_bytes_impl` 強制解鎖、覆寫並重鎖唯讀檔 → 回傳 `None`，違規拋 `ValueError`/`YscbError`。"""
         self._write_bytes_impl(uri, data, force_tunnel=True, executable=executable)
 
-    def write_text_through_readonly(
-        self,
-        uri: SemanticUri | str,
-        text: str,
-        *,
-        encoding: str = "utf-8",
-        normalize_lf: bool = True,
-        executable: Optional[bool] = None,
-    ) -> None:
-        """接收 URI、`text: str`、`encoding`、`normalize_lf` 與可選 `executable` → 委派父類 `write_text_through_readonly` 並經 `KernelVfs.write_bytes_through_readonly` 強制寫入 → 違規拋對應例外。"""
-        super().write_text_through_readonly(
-            uri,
-            text,
-            encoding=encoding,
-            normalize_lf=normalize_lf,
-            executable=executable,
-        )
-
 
 def _encode_vfs_text(text: str, *, encoding: str, normalize_lf: bool) -> bytes:
     """接收 `text`、`encoding` 與 `normalize_lf`（零 I/O）→ 驗證純型別並依旗標正規化 LF 後編碼為 `bytes` → 違規拋 `TypeError`/`ValueError`/`LookupError`。"""

@@ -58,13 +58,11 @@ class ActiveTurnSession:
     refs: int = 1
     on_progress: Optional[Callable[[JsonObject], None]] = None
     root_call_tree_id: str = ""
-    primary_task_id: str = ""
     inherit_call_tree: bool = False
     turn_deadline: Optional[float] = None
     turn_deadline_fn: Optional[Callable[[], Optional[float]]] = None
     hot_workspaces: frozenset[HostPath] = frozenset()
     cold_shared_workspaces: frozenset[HostPath] = frozenset()
-    effective_deadline: Optional[float] = None
     cold_slots: Optional[LocalModuleSlotRegistry] = None
     cold_venv_host: Optional[OneShotVenvHost] = None
     closing: bool = False

@@ -81,9 +81,7 @@ class EquivCallContext:
     """凍結等價鍵與映射之回合權杖上下文"""
     turn: Optional[TurnScope] = None
     call_tree_id: str = ""
-    is_nested: bool = False
     cancel_token: Optional[CancellationToken] = None
-    bypass_reload: bool = False
     guard: DeadlineGuard = field(default_factory=DeadlineGuard)
 
 

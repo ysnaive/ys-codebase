@@ -4731,7 +4731,6 @@ def _verify_storage_and_space_performance_invariants(base_root: Path) -> None:
 
 def _verify_residual_wal_checkpoint_and_worker_signal_diagnostics(base_root: Path) -> None:
     import signal
-    import sqlite3
     from core.execution.rpc import RemoteCallOutcome
     from core.execution.runtime.worker_pool import _annotate_transport_lost_outcome
     from core.foundation.errors import ErrorCode

@@ -2129,21 +2129,6 @@ PRIVATE_FATAL_MOD_SRC: Final[str] = (
 )
 
 
-EMBEDDED_MODULE_TEMPLATES: Final[tuple[tuple[str, str], ...]] = (
-    ("space", SPACE_MODULE_SRC),
-    ("broken_opt", BROKEN_OPT_MODULE_SRC),
-    ("vsc", VSC_MODULE_SRC),
-    ("dev", DEV_MODULE_SRC),
-    ("ast", AST_MODULE_SRC),
-    ("kdb", KDB_MODULE_SRC),
-    ("gdrive", GDRIVE_MODULE_SRC),
-    ("cprobe", COORD_PROBE_MOD_SRC),
-    ("xg1", XGRP_OUTER_SRC),
-    ("xg2", XGRP_INNER_SRC),
-    ("pfm", PRIVATE_FATAL_MOD_SRC),
-)
-
-
 def provision_core_tier0_modules(ws: Path) -> None:
     write_module(
         ws,
@@ -2321,7 +2306,6 @@ __all__ = (
     "COORD_PROBE_MOD_SRC",
     "DEV_MODULE_SRC",
     "ECHO_TIER0_META",
-    "EMBEDDED_MODULE_TEMPLATES",
     "EchoInDto",
     "GDRIVE_MODULE_SRC",
     "GdriveOutDto",
