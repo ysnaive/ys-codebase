@@ -91,6 +91,7 @@ from core.surface.sdk.advanced import (
     lookup_compiled_module_contracts,
 )
 from core.surface.bootstrap.contract_compiler import (
+    ContractsCompileRuntimeCache,
     Tier0OutputCacheEntry,
     resolve_task_presentation_impl,
     persist_core_disk_index_if_present,
@@ -369,7 +370,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         self._post_close_exit_code: Optional[int] = None
         self._tier0_loaded_pkgs: list[str] = []
         self._tier0_output_cache: dict[ModuleId, Tier0OutputCacheEntry] = {}
-        self._contracts_compile_cache: dict[tuple[str, str], tuple[str, CompileContractsOutput]] = {}
+        self._contracts_runtime_cache = ContractsCompileRuntimeCache()
         self._child_pool = ChildKernelPool(
             kernel_cls=WorkspaceKernel,
             kernel_type=WorkspaceKernel,
@@ -893,7 +894,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             self._discover_allowed_manifests,
             module_id,
             source_dir,
-            contracts_cache=self._contracts_compile_cache,
+            runtime_cache=self._contracts_runtime_cache,
             cache_lock=self._reload_lock,
         )
 
@@ -967,6 +968,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         """入f->持鎖重載組件->回None"""
         if clear_tier0_output_cache:
             self._evict_cached_tier0_output_pkgs_locked()
+        self._contracts_runtime_cache.clear()
         if self._module_provider_opt is not None:
             self._module_provider_opt.invalidate_cache()
         self._config_store.reload()
