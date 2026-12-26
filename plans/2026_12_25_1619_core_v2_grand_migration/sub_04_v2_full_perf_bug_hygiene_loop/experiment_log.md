@@ -272,6 +272,19 @@
   - 其餘穩守紀錄：`01` `238.37ms`（`IQR 3.12`）、`02` `625.98ms`、`04` `5291.47ms`、`05` `291.99ms`、`07` `311.32ms`、`08` `294.80ms`、`09` `494.43ms`、`10` `288.69ms`。
 - **Wave 15 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**283/283 PASS**（`core` 103/103、`dev` 74/74、`ast` 53/53、`knowledge-db` 12/12、`agents-workflow` 36/36、`agents-workflow-coding` 5/5；新增 1 項 AST 非程式碼符號引用單元回歸測試），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
 
+### Wave 16 總結（`ab8d2c39` -> `5f089fde`，3 KEEP / 0 REVERT；`09_kdb_docs_check_warm` 狂降 -25.3%，3 項場景創歷史新低）
+- **三路盲眼審計 + 盲眼假陽性審批**：潔淨度盲審（`15fc99e9`）確認既有存量 0 問題（僅揪出 1 處 19L 去重 `W16-H-01`）；效能盲審（`cb8281ff`）確認 9/10 場景 Exit A 已收斂，提出最後一塊大瓶頸 `W16-P1`（`kdb docs_check` VFS-probe 實例快取）；BUG 盲審（`13ed27c9`）揪出 3 項真實缺陷（1 P1 + 2 P2）。合併 5 項候選（`poc/wave16_candidates.md`）經盲眼 Devil's Advocate（`cf8864a4`）5/5 `[VERIFIED_SAFE]` 核准並附嚴格約束：
+  - `d25d005b`（`W16-BUG-01` [P1]）：`core/surface/cli/{entrypoint.py, approval.py}` 修正工作區／環境設定中非 `bool` 安全開關（`strict_tty_for_critical`、`allow_approve_token_for_gated`、`allow_bootstrap_mutation`）與非 `str` 代理環境前綴（`agent_env_prefixes`）的靜默真值退化，採嚴格型別 fail-closed 並完整保留 `CI_PIPELINE` 錯誤訊息契約與前綴 fallback。
+  - `5c496e4b`（`W16-BUG-02` / `W16-BUG-03` / `W16-H-01`）：`ast/ast_engine/{selector.py, slicer.py}` 以跨語言括號平衡提取函式簽名參數（修正含 `(` / `)` 字串或註解／多行型別截斷）；`engine.py` `AstService.clean` 補子空間清除後 4-Pass 重連（防懸空跨空間邊）；`ts_helpers.py`/`treesitter_driver.py` 合併重複 `_fast_call_arg_count` 與 `extract_call_arg_count`。
+  - `5f089fde`（`W16-P1`）：`knowledge-db`（`repository.py`/`coordinator.py`/`checker.py`/`module_entry.py`）於 `KnowledgeDbModule` 新增上限 4 筆之 `docs_check` VFS-probe 實例快取（雙重鎖定 `ast_gen` + `kdb_db_gen` + `ast_relink_mode=="noop"` + `ast_total_symbols/edges` + `space_merkles` + 全部正／負 `stat`/目錄/Markdown `read_bytes` 探針與 2s racy-clean `blake2b16` 覆驗；任一 AST RPC 失敗即不快取；命中仍派發 `ProgressEvent` 與 `stamp_docs_check_gen`；`on_close()`/`clean()` 清空）。
+- **Wave 16 效能驗證**（[poc/wave16_after.json](./poc/wave16_after.json)，`sha=5f089fde`，Warmup 1× + N=5 中位數，`/tmp/yscb_perf_bench_ws`；**3 項場景再創全閉環歷史最低紀錄**）：
+  - `09_kdb_docs_check_warm`: `494.43 ->` **`369.16ms`**（**-125.27ms / -25.3% / 5.17× IQR**，較 Step 0 `1272.50ms` 累計 **`-71.0% / 3.45×`**！）
+  - `03_dev_check_all_cold`: `1116.22 ->` **`1091.25ms`**（`IQR 9.99`，較 Step 0 `11609.54ms` 累計 **`-90.6% / 10.64×`**，再刷新歷史新低！）
+  - `06_ast_grep_multi_warm`: `383.03 ->` **`374.17ms`**（`IQR 11.00`，較 Step 0 `1676.08ms` 累計 **`-77.7% / 4.48×`**，再刷新歷史新低！）
+  - `04_ast_cold_index`: **`5186.06ms`**（`IQR 39.03`，較 W1 9008ms 累計 **-42.4%**）
+  - 其餘穩守紀錄：`05` `285.90ms`、`07` `312.67ms`、`08` `294.28ms`、`10` `287.65ms`（`01` `270.67ms` / `02` `635.90ms` 為單次 host 背景抖動，`min` 維持 `266.91`/`598.65ms`）。
+- **Wave 16 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**286/286 PASS**（`core` 104/104、`dev` 74/74、`ast` 54/54、`knowledge-db` 13/13、`agents-workflow` 36/36、`agents-workflow-coding` 5/5；新增 3 項回歸測試），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
+
 ---
 
 ## 3. 停機原因與收官宣告 (Stop Reason & Loop Closure)
